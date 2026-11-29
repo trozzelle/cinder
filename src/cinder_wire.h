@@ -22,7 +22,7 @@ extern "C" {
 #define CINDER_WIRE_MAGIC        0x434E4452u /* "CNDR" */
 #define CINDER_WIRE_VERSION      1u
 #define CINDER_DEFAULT_SOCK_PATH "/tmp/cinderd.sock"
-#define CINDER_DEFAULT_LOCK_PATH "/tmp/cinderd.lock"
+#define CINDER_DEFAULT_LOCK_PATH "/tmp/cinderd.sock.lock"
 #define CINDER_MAX_WIRE_SLABS    16u
 #define CINDER_MAX_MMAP_EXTENTS  4096u
 #define CINDER_MAX_PAYLOAD_BYTES (20u * 1024u * 1024u)
@@ -45,6 +45,9 @@ enum cinder_op {
 	CINDER_OP_LX_MUNMAP        = 7,
 	CINDER_OP_LX_BAR_RW        = 8,
 	CINDER_OP_LX_KFD_TOPOLOGY  = 9,
+
+	/* Daemon telemetry & introspection (AMDGPU_INFO + bridge stats + clients) */
+	CINDER_OP_TELEMETRY        = 0x10,
 
 	/* Path 2: Native Compute / HSA (rt/kfd_session.h / libhsa-runtime64) */
 	CINDER_OP_HSA_INFO         = 0x100,
@@ -201,6 +204,58 @@ struct cinder_sysfs_entry_hdr {
 	uint16_t path_len;
 	uint16_t data_len;
 };
+
+/* ------------------------------------------------------------------------- */
+/* Daemon telemetry payload (CINDER_OP_TELEMETRY)                            */
+/* ------------------------------------------------------------------------- */
+
+#define CINDER_SENSOR_TEMP_VALID   (1u << 0)
+#define CINDER_SENSOR_LOAD_VALID   (1u << 1)
+#define CINDER_SENSOR_POWER_VALID  (1u << 2)
+#define CINDER_SENSOR_SCLK_VALID   (1u << 3)
+#define CINDER_SENSOR_MCLK_VALID   (1u << 4)
+#define CINDER_SENSOR_VDDGFX_VALID (1u << 5)
+#define CINDER_SENSOR_MEM_VALID    (1u << 6)
+
+struct cinder_telemetry_resp {
+	uint16_t vendor_id;
+	uint16_t device_id;
+	uint8_t  revision_id;
+	uint8_t  reserved0[3];
+	uint32_t sensor_valid_mask;
+	uint32_t active_clients;     /* connected GPU clients (excluding self) */
+	uint64_t uptime_ms;
+	int32_t  gpu_temp_mc;        /* millidegrees Celsius (e.g. 42000 = 42.0 C) */
+	uint32_t gpu_load_pct;       /* 0..100 */
+	uint32_t gpu_power_w;        /* Watts (average or input power) */
+	uint32_t gfx_sclk_mhz;
+	uint32_t gfx_mclk_mhz;
+	uint32_t vddgfx_mv;
+	uint64_t vram_total_bytes;
+	uint64_t vram_usable_bytes;
+	uint64_t vram_used_bytes;
+	uint64_t vis_vram_total_bytes;
+	uint64_t vis_vram_used_bytes;
+	uint64_t gtt_total_bytes;
+	uint64_t gtt_used_bytes;
+	uint64_t dart_pool_bytes;
+	uint64_t dart_used_bytes;
+	uint64_t dart_peak_bytes;
+	uint64_t dart_alloc_count;
+	uint64_t dart_free_count;
+	uint64_t irq_handled_count;
+	char     product_name[64];
+	char     client_names[128];  /* comma-separated active client comms */
+	uint64_t reserved_tail[4];
+};
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(struct cinder_telemetry_resp) == 376,
+	      "cinder_telemetry_resp size must be 376 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+_Static_assert(sizeof(struct cinder_telemetry_resp) == 376,
+	       "cinder_telemetry_resp size must be 376 bytes");
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Path 2: Native Compute / HSA payloads                                     */

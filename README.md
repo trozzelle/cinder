@@ -20,21 +20,42 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
 
 ```sh
 make lib-cinder     # one-time: builds third_party/mac_linuxgpu/build-cinder/libmacamgdu-cinder.a
-make all            # builds probe, smoke, cinderd, libdrm-mlg, test_cinder_drm, test_cinder_kfd_lx, libhsa-runtime64, test_cinder_hsa
+make all            # builds probe, smoke, cinderd, cinder-stat, libdrm-mlg, test_cinder_drm, test_cinder_kfd_lx, libhsa-runtime64, test_cinder_hsa
 make radv           # builds Mesa 26.2.4 RADV Vulkan ICD against Cinder libdrm-mlg
 make llama-vulkan   # builds llama.cpp (GGML_VULKAN=ON, Metal/BLAS off)
 make loom-serve     # builds pinned ROCm/hrx-system (libamdf, amdf-info, loom-serve) for macOS arm64
 
 ./build/cinderd &
+./build/cinder-stat             # live GPU temp, power, clocks, VRAM, DART, and clients (--json / --watch)
 ./scripts/cinder-radv.sh vulkaninfo --summary
 ./scripts/cinder-radv.sh ./build/llama-vulkan/bin/llama-bench -m model.gguf -ngl 99 -fa 0
 ./build/test_cinder_hsa
 ./build/test_cinder_kfd_lx
-CINDER_SOCKET=/tmp/cinder.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
-CINDER_SOCKET=/tmp/cinder.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
+CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
+CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
   --model=/path/to/Inkling-2-Mini-loom-serve --preset=chat-r9700 \
   --device='amdgpu://?completion_spin_ns=4294967295' --pool_backing=fixed --listen=127.0.0.1:18080
 ```
+
+## Daily-Driver Services (`launchd`) & Negent Dockr Telemetry
+
+Install persistent user LaunchAgents (`com.cinder.cinderd`, optional `com.cinder.loom-serve`, and optional `com.cinder.dock-agent` for Negent Console v1):
+
+```sh
+./scripts/cinder-service.sh install \
+  --model ~/Development/ml/models/Inkling-2-Mini-loom-serve \
+  --preset chat-r9700 \
+  --listen 127.0.0.1:18080 \
+  --dock-host http://negent-dockr.local \
+  --dock-fallback-host http://<dock-ip>
+
+./scripts/cinder-service.sh status
+./scripts/cinder-service.sh logs
+./scripts/cinder-service.sh restart
+./scripts/cinder-service.sh uninstall
+```
+
+Pass `--no-loom` to run `cinderd` + telemetry only (e.g., when delegating model serving to `llama-swap` or another router). Keep models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume prompts.
 
 ## Layout
 
@@ -45,5 +66,7 @@ CINDER_SOCKET=/tmp/cinder.sock ./third_party/hrx-system/build-cinder/loom/src/lo
 - `docs/HARDWARE.md` — verified Negent Dockr TB5, R9700 (`gfx1201`), Mac Studio (`M5 Ultra`), and stock `TinyGPU.app` ABI facts.
 - `docs/research/2026-11-radeon-r9700-macos-landscape-and-directions.md` — November 2026 ecosystem survey and research roadmap.
 - `patches/hrx-system/` — pinned `ROCm/hrx-system` macOS arm64 + Cinder KFD/DRM patch (`cinder-macos-arm64.patch`).
-- `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `libmlg_drm` Cinder transport, and `libhsa-runtime64` transport.
-- `scripts/` — build, sync, and live hardware validation helpers.
+- `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, and `libhsa-runtime64` transport.
+- `scripts/` — build, `launchd` service management (`cinder-service.sh`), and live hardware validation helpers.
+- `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve` telemetry publisher for Negent Dockr).
+- `tests/` — CPython unit tests for host/telemetry tooling.

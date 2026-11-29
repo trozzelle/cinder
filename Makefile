@@ -70,9 +70,9 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan loom-serve clean
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan loom-serve clean
 
-all: probe smoke cinderd libdrm-mlg test-drm test-kfd-lx hsa test-hsa
+all: probe smoke cinderd cinder-stat libdrm-mlg test-drm test-kfd-lx hsa test-hsa
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -89,6 +89,7 @@ loom-serve:
 probe: build/cinder_probe
 smoke: build/cinder_compute_smoke
 cinderd: build/cinderd
+cinder-stat: build/cinder-stat
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -121,6 +122,11 @@ build/cinder_compute_smoke: src/cinder_compute_smoke.cpp build/tinygpu_bridge.o 
 build/cinderd: build/cinderd.o build/cinderd_hsa.o build/tinygpu_bridge.o $(MLG_LIB)
 	@mkdir -p build
 	$(CXX) build/cinderd.o build/cinderd_hsa.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
+	@echo "Built $@"
+
+build/cinder-stat: src/cinder_stat.c src/cinder_wire.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc src/cinder_stat.c -o $@
 	@echo "Built $@"
 
 $(HSA_OBJ_DIR)/%.o: $(HSA_SRC)/%.cpp
