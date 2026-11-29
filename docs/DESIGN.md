@@ -110,7 +110,7 @@ Apple Silicon maps PCIe BARs as Device memory (where unaligned `memcpy` triggers
 | VRAM bulk host↔device upload/download | Direct SDMA GTT↔VRAM (`rt_kfd_bo_copy` / RADV transfer queue) | `1.51–1.65 GB/s` over TB5 (proven in Stage 1a; ~20× faster than staged writes) |
 | RADV CPU-mappable buffers | Unchanged `radv-apple-silicon-vram.patch` places all host-visible Vulkan buffers in GTT; device-local buffers stay in 32 GiB VRAM | Zero BAR0 mappings ever requested by RADV |
 | HSA queue doorbells (`transport_cinder.cpp`) | `directDoorbell()` returns empty; `kickQueue()` calls `CINDER_OP_HSA_QUEUE_KICK` (optional `NOREPLY`) | `1.1 µs` BAR2 write + ~`5 µs` Unix socket (~`2 µs` async) |
-| Unmodified Linux KFD `mmap` of BAR2 doorbells / BAR5 HDP (`libamdf`) | `LX_MMAP` returns `RT_LX_RANGE_BAR` (`bar`, `offset`, `length`); client maps `PROT_NONE` and decodes scalar ARM64 loads/stores in a `SIGSEGV` handler forwarding to `CINDER_OP_BAR_RW` | ~`6–12 µs` per doorbell write; zero source changes to KFD ring code |
+| Unmodified Linux KFD `mmap` of BAR2 doorbells / BAR5 HDP (`libamdf`) & CPU-mapped VRAM (`transport_cinder`) | `LX_MMAP` / `HSA_BO_MAP_CPU` return `CINDER_RANGE_BAR` (`bar`, `offset`, `length`); client maps `PROT_NONE` and registers with the shared **BAR Fault Trap** (`cinder_bar_trap.c`), which decodes scalar, signed, atomic (`LDAR`/`STLR`/`LDAPR`), and NEON ARM64 accesses in a chained `SIGSEGV`/`SIGBUS` handler forwarding to `CINDER_OP_LX_BAR_RW` | ~`6–12 µs` per doorbell write; zero source changes to KFD ring code |
 
 ---
 

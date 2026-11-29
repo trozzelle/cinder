@@ -6,6 +6,7 @@
  * transport_iokit.cpp — requires zero IOKit/DriverKit calls and keeps SIP ON.
  */
 
+#include "cinder_bar_trap.h"
 #include "cinder_wire.h"
 #include "host_window.h"
 #include "transport.h"
@@ -21,10 +22,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <signal.h>
 #include <string>
 #include <sys/mman.h>
-#include <sys/ucontext.h>
 #include <unistd.h>
 #include <vector>
 
@@ -51,25 +50,6 @@ hsa_status_t status_from_wire(int32_t wire_err) {
     }
 }
 
-class CinderConnection;
-
-struct BarRegion {
-    std::atomic<bool> in_use{false};
-    uintptr_t         va_base = 0;
-    uint64_t          length = 0;
-    uint64_t          bo_handle = 0;
-    uint32_t          bar = 0;
-    uint64_t          bar_offset = 0;
-    CinderConnection *conn = nullptr;
-};
-
-constexpr size_t kMaxBarRegions = 128;
-std::mutex g_bar_regions_lock;
-BarRegion  g_bar_regions[kMaxBarRegions];
-bool       g_bar_sig_installed = false;
-struct sigaction g_prev_segv{};
-struct sigaction g_prev_bus{};
-
 class CinderConnection final : public Connection {
 public:
     CinderConnection() {
@@ -79,14 +59,7 @@ public:
     }
 
     ~CinderConnection() override {
-        {
-            std::lock_guard<std::mutex> lk(g_bar_regions_lock);
-            for (auto &reg : g_bar_regions) {
-                if (reg.in_use.load(std::memory_order_acquire) && reg.conn == this) {
-                    reg.in_use.store(false, std::memory_order_release);
-                }
-            }
-        }
+        cinder_bar_trap_unregister_ctx(this);
         if (hdp_page_) {
             munmap(hdp_page_, hdp_page_bytes_);
             hdp_page_ = nullptr;
@@ -250,22 +223,13 @@ public:
 
     hsa_status_t freeBuffer(const DeviceBuffer &buf) override {
         if (!buf.handle) return HSA_STATUS_SUCCESS;
-        uint64_t mapped_va = 0, mapped_sz = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_bar_regions_lock);
-            for (auto &reg : g_bar_regions) {
-                if (reg.in_use.load(std::memory_order_acquire) &&
-                    reg.conn == this && reg.bo_handle == buf.handle) {
-                    if (!mapped_va) mapped_va = reg.va_base;
-                    mapped_sz += reg.length;
-                    reg.in_use.store(false, std::memory_order_release);
-                }
-            }
-        }
+        uintptr_t mapped_va = 0;
+        uint64_t mapped_sz = 0;
+        cinder_bar_trap_unregister(buf.handle, this, &mapped_va, &mapped_sz);
         if (mapped_va && mapped_sz) {
-            munmap(reinterpret_cast<void *>(uintptr_t(mapped_va)), size_t(mapped_sz));
+            munmap(reinterpret_cast<void *>(mapped_va), size_t(mapped_sz));
             std::lock_guard<std::mutex> wlk(window_lock_);
-            window_.give(mapped_va, mapped_sz);
+            window_.give(uint64_t(mapped_va), mapped_sz);
         }
         cinder_hsa_bo_free_req req{ buf.handle };
         return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE,
@@ -569,8 +533,8 @@ public:
             return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
         }
 
-        ensureBarSigHandler();
-        if (!registerBarRegion(uintptr_t(hpage), resp.bytes, 0, resp.bar, resp.bar_offset)) {
+        if (!cinder_bar_trap_register(uintptr_t(hpage), resp.bytes, 0,
+                                      resp.bar, resp.bar_offset, barRwAdapter, this)) {
             munmap(hpage, size_t(resp.bytes));
             munmap(gpage, 16384);
             if (why) *why = "BAR region table exhausted";
@@ -651,12 +615,12 @@ public:
             return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
         }
 
-        ensureBarSigHandler();
         uint64_t cur = 0;
         bool ok = true;
         for (uint32_t i = 0; i < resp.nextents; ++i) {
-            if (!registerBarRegion(uintptr_t(buf.address + cur), ext[i].bytes,
-                                   buf.handle, ext[i].slab_or_bar, ext[i].offset)) {
+            if (!cinder_bar_trap_register(uintptr_t(buf.address + cur), ext[i].bytes,
+                                          buf.handle, ext[i].slab_or_bar, ext[i].offset,
+                                          barRwAdapter, this)) {
                 ok = false;
                 break;
             }
@@ -664,7 +628,7 @@ public:
         }
         free(rep.part0);
         if (!ok) {
-            unregisterBarHandle(buf.handle);
+            cinder_bar_trap_unregister(buf.handle, this, nullptr, nullptr);
             std::lock_guard<std::mutex> wlk(window_lock_);
             window_.give(buf.address, buf.size);
             return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
@@ -704,34 +668,9 @@ public:
     }
 
 private:
-    static void ensureBarSigHandler();
-
-    bool registerBarRegion(uintptr_t va_base, uint64_t length, uint64_t bo_handle,
-                           uint32_t bar, uint64_t bar_offset) {
-        std::lock_guard<std::mutex> lk(g_bar_regions_lock);
-        for (auto &reg : g_bar_regions) {
-            if (!reg.in_use.load(std::memory_order_acquire)) {
-                reg.va_base    = va_base;
-                reg.length     = length;
-                reg.bo_handle  = bo_handle;
-                reg.bar        = bar;
-                reg.bar_offset = bar_offset;
-                reg.conn       = this;
-                reg.in_use.store(true, std::memory_order_release);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void unregisterBarHandle(uint64_t bo_handle) {
-        std::lock_guard<std::mutex> lk(g_bar_regions_lock);
-        for (auto &reg : g_bar_regions) {
-            if (reg.in_use.load(std::memory_order_acquire) &&
-                reg.conn == this && reg.bo_handle == bo_handle) {
-                reg.in_use.store(false, std::memory_order_release);
-            }
-        }
+    static int barRwAdapter(void *ctx, uint32_t bar, uint64_t offset,
+                            uint32_t width, bool is_write, uint64_t *val) {
+        return static_cast<CinderConnection *>(ctx)->barRw(bar, offset, width, is_write, val);
     }
 
     cinder_client *cli_ = nullptr;
@@ -758,226 +697,6 @@ private:
     void *hdp_page_ = nullptr;
     size_t hdp_page_bytes_ = 0;
 };
-
-#if defined(__aarch64__)
-uint64_t get_xreg(const _STRUCT_ARM_THREAD_STATE64 *ss, unsigned int r, bool sp_ok = false) {
-    if (r == 31) return sp_ok ? ss->__sp : 0;
-    return (r < 29) ? ss->__x[r] : (r == 29 ? ss->__fp : ss->__lr);
-}
-
-void set_xreg(_STRUCT_ARM_THREAD_STATE64 *ss, unsigned int r, uint64_t val, bool sp_ok = false) {
-    if (r == 31) {
-        if (sp_ok) ss->__sp = val;
-        return;
-    }
-    if (r < 29) ss->__x[r] = val;
-    else if (r == 29) ss->__fp = val;
-    else if (r == 30) ss->__lr = val;
-}
-
-bool find_bar_region(uintptr_t addr, CinderConnection **conn_out,
-                     uint32_t *bar_out, uint64_t *off_out) {
-    for (const auto &reg : g_bar_regions) {
-        if (!reg.in_use.load(std::memory_order_acquire)) continue;
-        if (addr >= reg.va_base && addr < reg.va_base + reg.length) {
-            *conn_out = reg.conn;
-            *bar_out  = reg.bar;
-            *off_out  = reg.bar_offset + uint64_t(addr - reg.va_base);
-            return true;
-        }
-    }
-    return false;
-}
-
-void bar_fault_handler(int sig, siginfo_t *si, void *uap) {
-    if (si && uap) {
-        uintptr_t fault = reinterpret_cast<uintptr_t>(si->si_addr);
-        CinderConnection *conn = nullptr;
-        uint32_t bar = 0;
-        uint64_t off = 0;
-        if (find_bar_region(fault, &conn, &bar, &off) && conn) {
-            auto *uc = static_cast<ucontext_t *>(uap);
-            auto *ss = &uc->uc_mcontext->__ss;
-            auto *ns = &uc->uc_mcontext->__ns;
-            uint32_t insn = *reinterpret_cast<const uint32_t *>(uintptr_t(ss->__pc));
-            bool handled = false;
-
-            /* 1. General-purpose single-register load/store (1/2/4/8B) */
-            if ((insn & 0x3B000000u) == 0x39000000u ||
-                (insn & 0x3B200C00u) == 0x38200800u ||
-                (insn & 0x3B200400u) == 0x38000400u ||
-                (insn & 0x3B200C00u) == 0x38000000u) {
-                unsigned int sz_bits = (insn >> 30) & 3u;
-                unsigned int width = 1u << sz_bits;
-                unsigned int opc = (insn >> 22) & 3u;
-                unsigned int rt = insn & 0x1Fu;
-                unsigned int rn = (insn >> 5) & 0x1Fu;
-                if (opc <= 1) {
-                    bool is_write = (opc == 0);
-                    uint64_t v = is_write ? get_xreg(ss, rt) : 0;
-                    if (conn->barRw(bar, off, width, is_write, &v) == 0 && !is_write)
-                        set_xreg(ss, rt, v);
-                    /* Post/pre-index writeback on single-reg imm9 */
-                    if ((insn & 0x3B200400u) == 0x38000400u) {
-                        int32_t imm9 = int32_t((insn >> 12) & 0x1FFu);
-                        if (imm9 & 0x100) imm9 |= ~0x1FF;
-                        set_xreg(ss, rn, uint64_t(int64_t(get_xreg(ss, rn, true)) + imm9), true);
-                    }
-                    handled = true;
-                }
-            }
-            /* 2. LDAR / STLR */
-            else if ((insn & 0x3FBFFC00u) == 0x089FFC00u) {
-                unsigned int width = 1u << ((insn >> 30) & 3u);
-                bool is_write = ((insn >> 22) & 1u) == 0;
-                unsigned int rt = insn & 0x1Fu;
-                uint64_t v = is_write ? get_xreg(ss, rt) : 0;
-                if (conn->barRw(bar, off, width, is_write, &v) == 0 && !is_write)
-                    set_xreg(ss, rt, v);
-                handled = true;
-            }
-            /* 3. GP STP / LDP (W or X, signed/pre/post-index/non-temporal) */
-            else if ((insn & 0x3E000000u) == 0x28000000u) {
-                bool is_64 = ((insn >> 31) & 1u) != 0;
-                bool is_load = ((insn >> 22) & 1u) != 0;
-                unsigned int width = is_64 ? 8u : 4u;
-                unsigned int rt = insn & 0x1Fu;
-                unsigned int rn = (insn >> 5) & 0x1Fu;
-                unsigned int rt2 = (insn >> 10) & 0x1Fu;
-                unsigned int mode = (insn >> 23) & 3u;
-                uint64_t v1 = is_load ? 0 : get_xreg(ss, rt);
-                uint64_t v2 = is_load ? 0 : get_xreg(ss, rt2);
-                conn->barRw(bar, off, width, !is_load, &v1);
-                conn->barRw(bar, off + width, width, !is_load, &v2);
-                if (is_load) {
-                    set_xreg(ss, rt, v1);
-                    set_xreg(ss, rt2, v2);
-                }
-                if (mode == 1 || mode == 3) {
-                    int32_t imm7 = int32_t((insn >> 15) & 0x7Fu);
-                    if (imm7 & 0x40) imm7 |= ~0x7F;
-                    set_xreg(ss, rn, uint64_t(int64_t(get_xreg(ss, rn, true)) + int64_t(imm7) * width), true);
-                }
-                handled = true;
-            }
-            /* 4. SIMD/FP single-register LDR/STR Q (128-bit) or D (64-bit) or S (32-bit) */
-            else if ((insn & 0x3F000000u) == 0x3D000000u ||
-                     (insn & 0x3F200C00u) == 0x3C000000u ||
-                     (insn & 0x3F200400u) == 0x3C000400u ||
-                     (insn & 0x3F200C00u) == 0x3C200800u) {
-                unsigned int sz_bits = (insn >> 30) & 3u;
-                unsigned int opc = (insn >> 22) & 3u;
-                bool is_128 = (sz_bits == 0 && (opc >= 2));
-                bool is_load = (opc & 1u) != 0;
-                unsigned int width = is_128 ? 16u : (1u << sz_bits);
-                unsigned int rt = insn & 0x1Fu;
-                unsigned int rn = (insn >> 5) & 0x1Fu;
-                if (width == 16u) {
-                    uint64_t lo = 0, hi = 0;
-                    if (!is_load) {
-                        std::memcpy(&lo, &ns->__v[rt], 8);
-                        std::memcpy(&hi, reinterpret_cast<const uint8_t *>(&ns->__v[rt]) + 8, 8);
-                    }
-                    conn->barRw(bar, off, 8, !is_load, &lo);
-                    conn->barRw(bar, off + 8, 8, !is_load, &hi);
-                    if (is_load) {
-                        std::memcpy(&ns->__v[rt], &lo, 8);
-                        std::memcpy(reinterpret_cast<uint8_t *>(&ns->__v[rt]) + 8, &hi, 8);
-                    }
-                } else {
-                    uint64_t v = 0;
-                    if (!is_load) std::memcpy(&v, &ns->__v[rt], width);
-                    conn->barRw(bar, off, width, !is_load, &v);
-                    if (is_load) {
-                        std::memset(&ns->__v[rt], 0, 16);
-                        std::memcpy(&ns->__v[rt], &v, width);
-                    }
-                }
-                if ((insn & 0x3F200400u) == 0x3C000400u) {
-                    int32_t imm9 = int32_t((insn >> 12) & 0x1FFu);
-                    if (imm9 & 0x100) imm9 |= ~0x1FF;
-                    set_xreg(ss, rn, uint64_t(int64_t(get_xreg(ss, rn, true)) + imm9), true);
-                }
-                handled = true;
-            }
-            /* 5. SIMD/FP STP/LDP Q/D/S (32/16/8 bytes total) */
-            else if ((insn & 0x3E000000u) == 0x2C000000u) {
-                unsigned int opc = (insn >> 30) & 3u;
-                unsigned int width = (opc == 2) ? 16u : ((opc == 1) ? 8u : 4u);
-                bool is_load = ((insn >> 22) & 1u) != 0;
-                unsigned int rt = insn & 0x1Fu;
-                unsigned int rn = (insn >> 5) & 0x1Fu;
-                unsigned int rt2 = (insn >> 10) & 0x1Fu;
-                unsigned int mode = (insn >> 23) & 3u;
-                unsigned int regs[2] = { rt, rt2 };
-                for (unsigned int k = 0; k < 2; ++k) {
-                    uint64_t cur_off = off + uint64_t(k) * width;
-                    if (width == 16u) {
-                        uint64_t lo = 0, hi = 0;
-                        if (!is_load) {
-                            std::memcpy(&lo, &ns->__v[regs[k]], 8);
-                            std::memcpy(&hi, reinterpret_cast<const uint8_t *>(&ns->__v[regs[k]]) + 8, 8);
-                        }
-                        conn->barRw(bar, cur_off, 8, !is_load, &lo);
-                        conn->barRw(bar, cur_off + 8, 8, !is_load, &hi);
-                        if (is_load) {
-                            std::memcpy(&ns->__v[regs[k]], &lo, 8);
-                            std::memcpy(reinterpret_cast<uint8_t *>(&ns->__v[regs[k]]) + 8, &hi, 8);
-                        }
-                    } else {
-                        uint64_t v = 0;
-                        if (!is_load) std::memcpy(&v, &ns->__v[regs[k]], width);
-                        conn->barRw(bar, cur_off, width, !is_load, &v);
-                        if (is_load) {
-                            std::memset(&ns->__v[regs[k]], 0, 16);
-                            std::memcpy(&ns->__v[regs[k]], &v, width);
-                        }
-                    }
-                }
-                if (mode == 1 || mode == 3) {
-                    int32_t imm7 = int32_t((insn >> 15) & 0x7Fu);
-                    if (imm7 & 0x40) imm7 |= ~0x7F;
-                    set_xreg(ss, rn, uint64_t(int64_t(get_xreg(ss, rn, true)) + int64_t(imm7) * width), true);
-                }
-                handled = true;
-            }
-
-            if (handled) {
-                ss->__pc += 4;
-                return;
-            }
-            fprintf(stderr, "[cinder-hsa] UNHANDLED BAR%u fault insn=0x%08x off=0x%llx\n",
-                    bar, insn, (unsigned long long)off);
-        }
-    }
-
-    struct sigaction *prev = (sig == SIGBUS) ? &g_prev_bus : &g_prev_segv;
-    if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
-        prev->sa_sigaction(sig, si, uap);
-        return;
-    }
-    if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler) {
-        prev->sa_handler(sig);
-        return;
-    }
-    signal(sig, SIG_DFL);
-    raise(sig);
-}
-#endif
-
-void CinderConnection::ensureBarSigHandler() {
-#if defined(__aarch64__)
-    std::lock_guard<std::mutex> lk(g_bar_regions_lock);
-    if (!g_bar_sig_installed) {
-        struct sigaction sa{};
-        sa.sa_sigaction = bar_fault_handler;
-        sa.sa_flags = SA_SIGINFO;
-        sigaction(SIGSEGV, &sa, &g_prev_segv);
-        sigaction(SIGBUS, &sa, &g_prev_bus);
-        g_bar_sig_installed = true;
-    }
-#endif
-}
 
 } // namespace
 

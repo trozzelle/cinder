@@ -7,6 +7,7 @@
  * plain macOS userspace — keeping SIP enabled.
  */
 
+#include "cinder_bar_trap.h"
 #include "cinder_wire.h"
 #include "tinygpu_bridge.h"
 
@@ -657,52 +658,27 @@ static const struct linuxu_aperture_ops g_bar0_ops = {
 	.write = bar0_aperture_write,
 };
 
-#if defined(__aarch64__)
-static inline uint64_t arm64_get_reg(const _STRUCT_ARM_THREAD_STATE64 *ss, unsigned r, bool is_base)
+static int bar0_trap_mmio(void *ctx, uint32_t bar, uint64_t offset,
+			  uint32_t width, bool is_write, uint64_t *val)
 {
-	if (r < 29) return ss->__x[r];
-	if (r == 29) return ss->__fp;
-	if (r == 30) return ss->__lr;
-	return is_base ? ss->__sp : 0ULL;
-}
-
-static inline void arm64_set_reg(_STRUCT_ARM_THREAD_STATE64 *ss, unsigned r, uint64_t v, bool is_base)
-{
-	if (r < 29) ss->__x[r] = v;
-	else if (r == 29) ss->__fp = v;
-	else if (r == 30) ss->__lr = v;
-	else if (is_base) ss->__sp = v;
-}
-
-static int emulate_bar0_load(uint64_t off, unsigned width, bool sign_ext, unsigned dst_bits,
-			     _STRUCT_ARM_THREAD_STATE64 *ss, unsigned rt)
-{
-	uint64_t val = 0;
-	if (rpc_mmio_read(0, off, &val, width) != 0)
-		return -1;
-	if (sign_ext) {
-		if (width == 1) val = (uint64_t)(int64_t)(int8_t)val;
-		else if (width == 2) val = (uint64_t)(int64_t)(int16_t)val;
-		else if (width == 4) val = (uint64_t)(int64_t)(int32_t)val;
-		if (dst_bits == 32) val &= 0xFFFFFFFFULL;
+	(void)ctx;
+	if (is_write) {
+		if (rpc_mmio_write(bar, offset, val, width) != 0)
+			return -1;
+		atomic_fetch_add_explicit(&g_bar0_trap_writes, 1, memory_order_relaxed);
+		return 0;
 	}
-	arm64_set_reg(ss, rt, val, false);
-	atomic_fetch_add_explicit(&g_bar0_trap_reads, 1, memory_order_relaxed);
-	return 0;
-}
-
-static int emulate_bar0_store(uint64_t off, unsigned width,
-			      const _STRUCT_ARM_THREAD_STATE64 *ss, unsigned rt)
-{
-	uint64_t val = arm64_get_reg(ss, rt, false);
-	if (rpc_mmio_write(0, off, &val, width) != 0)
+	uint64_t v = 0;
+	if (rpc_mmio_read(bar, offset, &v, width) != 0)
 		return -1;
-	atomic_fetch_add_explicit(&g_bar0_trap_writes, 1, memory_order_relaxed);
+	*val = v;
+	atomic_fetch_add_explicit(&g_bar0_trap_reads, 1, memory_order_relaxed);
 	return 0;
 }
 
 int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
 {
+#if defined(__aarch64__)
 	siginfo_t *si = (siginfo_t *)siginfo_ptr;
 	ucontext_t *uc = (ucontext_t *)ucontext_ptr;
 	if (!si || !uc || !g_bars[0].present)
@@ -713,103 +689,21 @@ int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
 		return 0;
 
 	uint64_t off = (uint64_t)(fault - CINDER_BAR0_SYNTH_VA);
+	if (cinder_bar_handle_ucontext(uc, 0u, off, bar0_trap_mmio, NULL))
+		return 1;
+
 	_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
 	uint32_t insn = *(const uint32_t *)(uintptr_t)ss->__pc;
-
-	/* 1. Single-register load/store: unsigned-imm, unscaled, pre/post-index, reg-offset */
-	if ((insn & 0x3B000000u) == 0x39000000u ||
-	    ((insn & 0x3B200000u) == 0x38000000u && (insn & 0x00000C00u) != 0x00000800u) ||
-	    (insn & 0x3B200C00u) == 0x38200800u) {
-		unsigned size = (insn >> 30) & 3u;
-		unsigned vbit = (insn >> 26) & 1u;
-		unsigned opc  = (insn >> 22) & 3u;
-		unsigned rn   = (insn >> 5) & 31u;
-		unsigned rt   = insn & 31u;
-		if (vbit == 0) {
-			unsigned width = 1u << size;
-			bool is_store = (opc == 0);
-			bool is_load  = (opc != 0);
-			bool sign_ext = (opc == 2 || opc == 3);
-			unsigned dst_bits = (opc == 3) ? 32u : 64u;
-
-			/* Check pre/post-index writeback (bit 24 == 0, bit 21 == 0, bits 11:10 == 01 or 11) */
-			bool has_wb = ((insn & 0x01200000u) == 0) &&
-				      (((insn >> 10) & 3u) == 1u || ((insn >> 10) & 3u) == 3u);
-			int64_t imm9 = (int32_t)(insn << 11) >> 23;
-
-			int rc = -1;
-			if (is_store)
-				rc = emulate_bar0_store(off, width, ss, rt);
-			else if (is_load)
-				rc = emulate_bar0_load(off, width, sign_ext, dst_bits, ss, rt);
-
-			if (rc == 0) {
-				if (has_wb) {
-					uint64_t base = arm64_get_reg(ss, rn, true);
-					arm64_set_reg(ss, rn, (uint64_t)((int64_t)base + imm9), true);
-				}
-				ss->__pc += 4;
-				return 1;
-			}
-		}
-	}
-
-	/* 2. Load/Store Pair (STP / LDP / STNP / LDNP) — 32-bit or 64-bit GP */
-	if ((insn & 0x3A000000u) == 0x28000000u && ((insn >> 26) & 1u) == 0) {
-		unsigned opc = (insn >> 30) & 3u;
-		unsigned lbit = (insn >> 22) & 1u;
-		unsigned mode = (insn >> 23) & 3u; /* 0=NP, 1=post, 2=signed-off, 3=pre */
-		unsigned rt2 = (insn >> 10) & 31u;
-		unsigned rn  = (insn >> 5) & 31u;
-		unsigned rt  = insn & 31u;
-		unsigned width = (opc == 2) ? 8u : 4u;
-		bool sign_ext = (opc == 1);
-		int64_t imm7 = (int32_t)(insn << 10) >> 25;
-		int64_t scaled = imm7 * (int64_t)width;
-
-		int rc = 0;
-		if (lbit == 0) {
-			rc |= emulate_bar0_store(off, width, ss, rt);
-			rc |= emulate_bar0_store(off + width, width, ss, rt2);
-		} else {
-			rc |= emulate_bar0_load(off, width, sign_ext, 64, ss, rt);
-			rc |= emulate_bar0_load(off + width, width, sign_ext, 64, ss, rt2);
-		}
-		if (rc == 0) {
-			if (mode == 1 || mode == 3) {
-				uint64_t base = arm64_get_reg(ss, rn, true);
-				arm64_set_reg(ss, rn, (uint64_t)((int64_t)base + scaled), true);
-			}
-			ss->__pc += 4;
-			return 1;
-		}
-	}
-
-	/* 3. Load-Acquire / Store-Release (LDAR/STLR/LDARB/STLRB/LDARH/STLRH) */
-	if ((insn & 0x3FBFFC00u) == 0x089FFC00u) {
-		unsigned size = (insn >> 30) & 3u;
-		unsigned lbit = (insn >> 22) & 1u;
-		unsigned rt   = insn & 31u;
-		unsigned width = 1u << size;
-		int rc = lbit ? emulate_bar0_load(off, width, false, 64, ss, rt)
-			      : emulate_bar0_store(off, width, ss, rt);
-		if (rc == 0) {
-			ss->__pc += 4;
-			return 1;
-		}
-	}
-
 	fprintf(stderr, "[cinder] Unhandled BAR0 fault insn=0x%08x at pc=0x%llx off=0x%llx\n",
 		insn, (unsigned long long)ss->__pc, (unsigned long long)off);
 	return 0;
-}
 #else
-int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
-{
-	(void)siginfo_ptr; (void)ucontext_ptr;
+	(void)siginfo_ptr;
+	(void)ucontext_ptr;
+	(void)bar0_trap_mmio;
 	return 0;
-}
 #endif
+}
 
 void *dext_bar0_cpu_map(uint64_t offset, uint64_t size)
 {

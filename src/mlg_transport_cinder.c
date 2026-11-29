@@ -7,6 +7,7 @@
  * libamdf's MAP_FIXED KFD mappings and live KFD sysfs materialization.
  */
 
+#include "cinder_bar_trap.h"
 #include "cinder_mlg_ext.h"
 #include "cinder_wire.h"
 #include "mlg_transport.h"
@@ -16,8 +17,6 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <pthread.h>
-#include <signal.h>
-#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,24 +24,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/ucontext.h>
 #include <unistd.h>
 
 #include <linux/types.h>
 #include <linux/ioctl.h>
 #include <drm/drm.h>
 #include <linux/sync_file.h>
-
-#define CINDER_MAX_BAR_MAPS 128u
-
-struct bar_map_entry {
-	atomic_bool in_use;
-	uintptr_t   va_base;
-	uint64_t    length;
-	uint64_t    handle;
-	uint32_t    bar;
-	uint64_t    bar_offset;
-};
 
 struct fixed_map_rec {
 	struct fixed_map_rec *next;
@@ -54,12 +41,6 @@ struct fixed_map_rec {
 
 static pthread_mutex_t       g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cinder_client *g_client = NULL;
-
-static pthread_mutex_t      g_bar_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct bar_map_entry g_bar_maps[CINDER_MAX_BAR_MAPS];
-static bool                 g_bar_sig_installed = false;
-static struct sigaction     g_prev_segv;
-static struct sigaction     g_prev_bus;
 
 static pthread_mutex_t      g_fixed_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct fixed_map_rec *g_fixed_maps = NULL;
@@ -102,49 +83,13 @@ static struct cinder_client *ensure_client(int *err_out)
 }
 
 /* ------------------------------------------------------------------------- */
-/* ARM64 fault trap for RT_LX_RANGE_BAR (BAR0 VRAM, BAR2 doorbells, BAR5 HDP)*/
+/* BAR Fault Trap MMIO adapter (BAR0 VRAM, BAR2 doorbells, BAR5 HDP)         */
 /* ------------------------------------------------------------------------- */
 
-#if defined(__aarch64__)
-static bool find_bar_mapping(uintptr_t addr, uint32_t *bar_out, uint64_t *off_out)
+static int bar_rw_rpc(void *ctx, uint32_t bar, uint64_t offset,
+		      uint32_t width, bool is_write, uint64_t *val)
 {
-	for (unsigned int i = 0; i < CINDER_MAX_BAR_MAPS; i++) {
-		if (!atomic_load_explicit(&g_bar_maps[i].in_use, memory_order_acquire))
-			continue;
-		if (addr >= g_bar_maps[i].va_base &&
-		    addr < g_bar_maps[i].va_base + g_bar_maps[i].length) {
-			*bar_out = g_bar_maps[i].bar;
-			*off_out = g_bar_maps[i].bar_offset + (uint64_t)(addr - g_bar_maps[i].va_base);
-			return true;
-		}
-	}
-	return false;
-}
-
-static uint64_t get_xreg(const _STRUCT_ARM_THREAD_STATE64 *ss, unsigned int r, bool sp_ok)
-{
-	if (r == 31)
-		return sp_ok ? ss->__sp : 0;
-	return (r < 29) ? ss->__x[r] : (r == 29 ? ss->__fp : ss->__lr);
-}
-
-static void set_xreg(_STRUCT_ARM_THREAD_STATE64 *ss, unsigned int r, uint64_t val, bool sp_ok)
-{
-	if (r == 31) {
-		if (sp_ok)
-			ss->__sp = val;
-		return;
-	}
-	if (r < 29)
-		ss->__x[r] = val;
-	else if (r == 29)
-		ss->__fp = val;
-	else if (r == 30)
-		ss->__lr = val;
-}
-
-static int bar_rw_rpc(uint32_t bar, uint64_t offset, uint32_t width, bool is_write, uint64_t *val)
-{
+	(void)ctx;
 	int err = 0;
 	struct cinder_client *cli = ensure_client(&err);
 	if (!cli)
@@ -168,7 +113,7 @@ static int bar_rw_rpc(uint32_t bar, uint64_t offset, uint32_t width, bool is_wri
 		return cinder_client_call_ex(cli, &rpc, NULL);
 	}
 
-	/* Zero-malloc read path inside SIGSEGV handler */
+	/* Zero-malloc read path inside SIGSEGV/SIGBUS handler */
 	struct cinder_lx_bar_rw_resp resp = {0};
 	int32_t rc = cinder_client_call(cli, CINDER_OP_LX_BAR_RW,
 					&req, sizeof(req), &resp, sizeof(resp));
@@ -177,239 +122,6 @@ static int bar_rw_rpc(uint32_t bar, uint64_t offset, uint32_t width, bool is_wri
 		return 0;
 	}
 	return -CINDER_LX_EIO;
-}
-
-static void bar_fault_handler(int sig, siginfo_t *si, void *uap)
-{
-	if (si && uap) {
-		uintptr_t fault = (uintptr_t)si->si_addr;
-		uint32_t bar = 0;
-		uint64_t off = 0;
-		if (find_bar_mapping(fault, &bar, &off)) {
-			ucontext_t *uc = (ucontext_t *)uap;
-			_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
-			_STRUCT_ARM_NEON_STATE64 *ns = &uc->uc_mcontext->__ns;
-			uint32_t insn = *(const uint32_t *)(uintptr_t)ss->__pc;
-			bool handled = false;
-
-			/* 1. GP single-register load/store (1/2/4/8B) */
-			if ((insn & 0x3B000000u) == 0x39000000u ||
-			    (insn & 0x3B200C00u) == 0x38200800u ||
-			    (insn & 0x3B200400u) == 0x38000400u ||
-			    (insn & 0x3B200C00u) == 0x38000000u) {
-				unsigned int width = 1u << ((insn >> 30) & 3u);
-				unsigned int opc = (insn >> 22) & 3u;
-				unsigned int rt = insn & 0x1Fu;
-				unsigned int rn = (insn >> 5) & 0x1Fu;
-				if (opc <= 1) {
-					bool is_write = (opc == 0);
-					uint64_t v = is_write ? get_xreg(ss, rt, false) : 0;
-					if (bar_rw_rpc(bar, off, width, is_write, &v) == 0 && !is_write)
-						set_xreg(ss, rt, v, false);
-					if ((insn & 0x3B200400u) == 0x38000400u) {
-						int32_t imm9 = (int32_t)((insn >> 12) & 0x1FFu);
-						if (imm9 & 0x100)
-							imm9 |= ~0x1FF;
-						set_xreg(ss, rn, (uint64_t)((int64_t)get_xreg(ss, rn, true) + imm9), true);
-					}
-					handled = true;
-				}
-			}
-			/* 2. LDAR / STLR */
-			else if ((insn & 0x3FBFFC00u) == 0x089FFC00u) {
-				unsigned int width = 1u << ((insn >> 30) & 3u);
-				bool is_write = ((insn >> 22) & 1u) == 0;
-				unsigned int rt = insn & 0x1Fu;
-				uint64_t v = is_write ? get_xreg(ss, rt, false) : 0;
-				if (bar_rw_rpc(bar, off, width, is_write, &v) == 0 && !is_write)
-					set_xreg(ss, rt, v, false);
-				handled = true;
-			}
-			/* 3. GP STP / LDP */
-			else if ((insn & 0x3E000000u) == 0x28000000u) {
-				bool is_64 = ((insn >> 31) & 1u) != 0;
-				bool is_load = ((insn >> 22) & 1u) != 0;
-				unsigned int width = is_64 ? 8u : 4u;
-				unsigned int rt = insn & 0x1Fu;
-				unsigned int rn = (insn >> 5) & 0x1Fu;
-				unsigned int rt2 = (insn >> 10) & 0x1Fu;
-				unsigned int mode = (insn >> 23) & 3u;
-				uint64_t v1 = is_load ? 0 : get_xreg(ss, rt, false);
-				uint64_t v2 = is_load ? 0 : get_xreg(ss, rt2, false);
-				(void)bar_rw_rpc(bar, off, width, !is_load, &v1);
-				(void)bar_rw_rpc(bar, off + width, width, !is_load, &v2);
-				if (is_load) {
-					set_xreg(ss, rt, v1, false);
-					set_xreg(ss, rt2, v2, false);
-				}
-				if (mode == 1 || mode == 3) {
-					int32_t imm7 = (int32_t)((insn >> 15) & 0x7Fu);
-					if (imm7 & 0x40)
-						imm7 |= ~0x7F;
-					set_xreg(ss, rn,
-						 (uint64_t)((int64_t)get_xreg(ss, rn, true) + (int64_t)imm7 * width),
-						 true);
-				}
-				handled = true;
-			}
-			/* 4. SIMD/FP single-register LDR/STR Q/D/S */
-			else if ((insn & 0x3F000000u) == 0x3D000000u ||
-				 (insn & 0x3F200C00u) == 0x3C000000u ||
-				 (insn & 0x3F200400u) == 0x3C000400u ||
-				 (insn & 0x3F200C00u) == 0x3C200800u) {
-				unsigned int sz_bits = (insn >> 30) & 3u;
-				unsigned int opc = (insn >> 22) & 3u;
-				bool is_128 = (sz_bits == 0 && opc >= 2);
-				bool is_load = (opc & 1u) != 0;
-				unsigned int width = is_128 ? 16u : (1u << sz_bits);
-				unsigned int rt = insn & 0x1Fu;
-				unsigned int rn = (insn >> 5) & 0x1Fu;
-				if (width == 16u) {
-					uint64_t lo = 0, hi = 0;
-					if (!is_load) {
-						memcpy(&lo, &ns->__v[rt], 8);
-						memcpy(&hi, (const uint8_t *)&ns->__v[rt] + 8, 8);
-					}
-					(void)bar_rw_rpc(bar, off, 8, !is_load, &lo);
-					(void)bar_rw_rpc(bar, off + 8, 8, !is_load, &hi);
-					if (is_load) {
-						memcpy(&ns->__v[rt], &lo, 8);
-						memcpy((uint8_t *)&ns->__v[rt] + 8, &hi, 8);
-					}
-				} else {
-					uint64_t v = 0;
-					if (!is_load)
-						memcpy(&v, &ns->__v[rt], width);
-					(void)bar_rw_rpc(bar, off, width, !is_load, &v);
-					if (is_load) {
-						memset(&ns->__v[rt], 0, 16);
-						memcpy(&ns->__v[rt], &v, width);
-					}
-				}
-				if ((insn & 0x3F200400u) == 0x3C000400u) {
-					int32_t imm9 = (int32_t)((insn >> 12) & 0x1FFu);
-					if (imm9 & 0x100)
-						imm9 |= ~0x1FF;
-					set_xreg(ss, rn, (uint64_t)((int64_t)get_xreg(ss, rn, true) + imm9), true);
-				}
-				handled = true;
-			}
-			/* 5. SIMD/FP STP/LDP Q/D/S */
-			else if ((insn & 0x3E000000u) == 0x2C000000u) {
-				unsigned int opc = (insn >> 30) & 3u;
-				unsigned int width = (opc == 2) ? 16u : ((opc == 1) ? 8u : 4u);
-				bool is_load = ((insn >> 22) & 1u) != 0;
-				unsigned int rt = insn & 0x1Fu;
-				unsigned int rn = (insn >> 5) & 0x1Fu;
-				unsigned int rt2 = (insn >> 10) & 0x1Fu;
-				unsigned int mode = (insn >> 23) & 3u;
-				unsigned int regs[2] = { rt, rt2 };
-				for (unsigned int k = 0; k < 2; k++) {
-					uint64_t cur_off = off + (uint64_t)k * width;
-					if (width == 16u) {
-						uint64_t lo = 0, hi = 0;
-						if (!is_load) {
-							memcpy(&lo, &ns->__v[regs[k]], 8);
-							memcpy(&hi, (const uint8_t *)&ns->__v[regs[k]] + 8, 8);
-						}
-						(void)bar_rw_rpc(bar, cur_off, 8, !is_load, &lo);
-						(void)bar_rw_rpc(bar, cur_off + 8, 8, !is_load, &hi);
-						if (is_load) {
-							memcpy(&ns->__v[regs[k]], &lo, 8);
-							memcpy((uint8_t *)&ns->__v[regs[k]] + 8, &hi, 8);
-						}
-					} else {
-						uint64_t v = 0;
-						if (!is_load)
-							memcpy(&v, &ns->__v[regs[k]], width);
-						(void)bar_rw_rpc(bar, cur_off, width, !is_load, &v);
-						if (is_load) {
-							memset(&ns->__v[regs[k]], 0, 16);
-							memcpy(&ns->__v[regs[k]], &v, width);
-						}
-					}
-				}
-				if (mode == 1 || mode == 3) {
-					int32_t imm7 = (int32_t)((insn >> 15) & 0x7Fu);
-					if (imm7 & 0x40)
-						imm7 |= ~0x7F;
-					set_xreg(ss, rn,
-						 (uint64_t)((int64_t)get_xreg(ss, rn, true) + (int64_t)imm7 * width),
-						 true);
-				}
-				handled = true;
-			}
-
-			if (handled) {
-				ss->__pc += 4;
-				return;
-			}
-			fprintf(stderr, "[cinder-mlg] UNHANDLED BAR%u fault insn=0x%08x off=0x%llx\n",
-				bar, insn, (unsigned long long)off);
-		}
-	}
-
-	struct sigaction *prev = (sig == SIGBUS) ? &g_prev_bus : &g_prev_segv;
-	if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
-		prev->sa_sigaction(sig, si, uap);
-		return;
-	}
-	if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler) {
-		prev->sa_handler(sig);
-		return;
-	}
-	signal(sig, SIG_DFL);
-	raise(sig);
-}
-#endif
-
-static void ensure_bar_sig_handler(void)
-{
-#if defined(__aarch64__)
-	pthread_mutex_lock(&g_bar_lock);
-	if (!g_bar_sig_installed) {
-		struct sigaction sa;
-		memset(&sa, 0, sizeof(sa));
-		sa.sa_sigaction = bar_fault_handler;
-		sa.sa_flags = SA_SIGINFO;
-		sigaction(SIGSEGV, &sa, &g_prev_segv);
-		sigaction(SIGBUS, &sa, &g_prev_bus);
-		g_bar_sig_installed = true;
-	}
-	pthread_mutex_unlock(&g_bar_lock);
-#endif
-}
-
-static bool register_bar_region(uintptr_t va_base, uint64_t length, uint64_t handle,
-				uint32_t bar, uint64_t bar_offset)
-{
-	pthread_mutex_lock(&g_bar_lock);
-	for (unsigned int i = 0; i < CINDER_MAX_BAR_MAPS; i++) {
-		if (!atomic_load_explicit(&g_bar_maps[i].in_use, memory_order_acquire)) {
-			g_bar_maps[i].va_base    = va_base;
-			g_bar_maps[i].length     = length;
-			g_bar_maps[i].handle     = handle;
-			g_bar_maps[i].bar        = bar;
-			g_bar_maps[i].bar_offset = bar_offset;
-			atomic_store_explicit(&g_bar_maps[i].in_use, true, memory_order_release);
-			pthread_mutex_unlock(&g_bar_lock);
-			return true;
-		}
-	}
-	pthread_mutex_unlock(&g_bar_lock);
-	return false;
-}
-
-static void unregister_bar_handle(uint64_t handle)
-{
-	pthread_mutex_lock(&g_bar_lock);
-	for (unsigned int i = 0; i < CINDER_MAX_BAR_MAPS; i++) {
-		if (atomic_load_explicit(&g_bar_maps[i].in_use, memory_order_acquire) &&
-		    g_bar_maps[i].handle == handle) {
-			atomic_store_explicit(&g_bar_maps[i].in_use, false, memory_order_release);
-		}
-	}
-	pthread_mutex_unlock(&g_bar_lock);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -486,13 +198,12 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 		int mflags = MAP_PRIVATE | MAP_ANON | (fixed_target ? MAP_FIXED : 0);
 		void *base = mmap(fixed_target, (size_t)length, PROT_NONE, mflags, -1, 0);
 		if (base != MAP_FAILED && (!fixed_target || base == fixed_target)) {
-			ensure_bar_sig_handler();
 			uint64_t dst = 0;
 			bool ok = true;
 			for (uint32_t i = 0; i < resp.nextents; i++) {
-				if (!register_bar_region((uintptr_t)base + dst, ext[i].bytes,
-							 resp.handle, ext[i].slab_or_bar,
-							 ext[i].offset)) {
+				if (!cinder_bar_trap_register((uintptr_t)base + dst, ext[i].bytes,
+							      resp.handle, ext[i].slab_or_bar,
+							      ext[i].offset, bar_rw_rpc, NULL)) {
 					ok = false;
 					break;
 				}
@@ -501,7 +212,7 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 			if (ok && dst == length) {
 				mapped = base;
 			} else {
-				unregister_bar_handle(resp.handle);
+				cinder_bar_trap_unregister(resp.handle, NULL, NULL, NULL);
 				if (!fixed_target)
 					munmap(base, (size_t)length);
 			}
@@ -522,7 +233,7 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 	};
 	r = cinder_client_call(cli, CINDER_OP_LX_MMAP_COMMIT, &commit, sizeof(commit), NULL, 0);
 	if (r != 0) {
-		unregister_bar_handle(resp.handle);
+		cinder_bar_trap_unregister(resp.handle, NULL, NULL, NULL);
 		if (!fixed_target)
 			munmap(mapped, (size_t)length);
 		struct cinder_lx_munmap_req un = { .handle = resp.handle };
@@ -618,7 +329,7 @@ static int cinder_mmap(void *ctx, int fd, uint64_t offset, uint64_t length, uint
 static int cinder_munmap(void *ctx, uint64_t handle, void *addr, uint64_t length)
 {
 	(void)ctx;
-	unregister_bar_handle(handle);
+	cinder_bar_trap_unregister(handle, NULL, NULL, NULL);
 	if (addr && length > 0)
 		munmap(addr, (size_t)length);
 
@@ -706,7 +417,7 @@ static void release_fixed_maps_in_range(uintptr_t start, uintptr_t end)
 	while (detached) {
 		struct fixed_map_rec *cur = detached;
 		detached = cur->next;
-		unregister_bar_handle(cur->handle);
+		cinder_bar_trap_unregister(cur->handle, NULL, NULL, NULL);
 		int err = 0;
 		struct cinder_client *cli = ensure_client(&err);
 		if (cli) {
@@ -813,7 +524,7 @@ int cinder_mlg_munmap(void *addr, size_t length)
 		while (detached) {
 			struct fixed_map_rec *cur = detached;
 			detached = cur->next;
-			unregister_bar_handle(cur->handle);
+			cinder_bar_trap_unregister(cur->handle, NULL, NULL, NULL);
 			if (cli) {
 				struct cinder_lx_munmap_req req = { .handle = cur->handle };
 				int32_t r = cinder_client_call(cli, CINDER_OP_LX_MUNMAP,

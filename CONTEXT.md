@@ -23,7 +23,7 @@ The userspace thread in `tinygpu_bridge` polling `amdgpu`'s GTT Interrupt Handle
 _Avoid_: IRQ thread, MSI-X emulator
 
 **BAR Fault Trap**:
-An ARM64 `SIGSEGV`/`SIGBUS` load/store instruction decoder that turns scalar and NEON accesses on `PROT_NONE` BAR0/BAR2/BAR5 mappings into `TinyGPU` MMIO or `Cinder Wire` `LX_BAR_RW` transactions (pipelined `NOREPLY` for writes, synchronous for reads).
+The unified C11 ARM64 load/store instruction decoder, `ucontext_t` emulator, and seqlock region registry (`src/cinder_bar_trap.h/.c`) shared by `tinygpu_bridge`, Path 1 (`libmlg_drm`), and Path 2 (`libhsa-runtime64`), translating scalar, signed, atomic (`LDAR`/`STLR`/`LDAPR`), and NEON accesses on `PROT_NONE` BAR0/BAR2/BAR5 mappings into `TinyGPU` MMIO or `Cinder Wire` `LX_BAR_RW` transactions (pipelined `NOREPLY` for writes, zero-`malloc` synchronous for reads).
 _Avoid_: MMIO emulator, page-fault shim
 
 ### Daemon & Wire Protocol
