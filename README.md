@@ -10,16 +10,21 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
 
 1. **Stage 0 (PASSED 2026-11-28):** Verified unmodified upstream `amdgpu 3.64.0` + `amdkfd` full hardware bring-up (IP discovery, ATOM VBIOS, 32,624 MiB VRAM / 512 MiB GART, PSP v14.0.3, SMU v14.0.3, MES v12, KFD node `1002:7551`, 64 active CUs, GFX/Compute/SDMA0/SDMA1/VCN/JPEG rings, peak `9.65 MiB` DART usage, `2,200+` polled IH interrupts) on a live **AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`)** over stock `TinyGPU.app` on an **M5 Ultra Mac Studio** with SIP enabled.
 2. **Stage 1a (PASSED 2026-11-28):** Verified live compute execution (`build/cinder_compute_smoke`) with SIP enabled — `62.7 GB/s` VRAM→VRAM SDMA, `1.51–1.65 GB/s` TB5 GTT↔VRAM KFD SDMA, MES AQL user queue (`1.1 µs` kick / `37.3 µs` round-trip), and real `gfx1201` CU shader dispatch (`atomic_exchange` + `atomic_fetch_add` in `39.6–42.1 µs`).
-3. **Stage 1b (designed in `docs/DESIGN.md`):** Persistent `cinderd` userspace daemon exposing zero-copy DART slab `shm_fd`s over a Unix socket for `libmlg_drm` (Mesa RADV Vulkan / `llama.cpp` Vulkan + `ROCm/hrx-system` `libamdf` / `loom-serve` → Inkling 2 Mini) and `libhsa-runtime64.dylib`.
+3. **Stage 1b.1 (PASSED 2026-11-28):** Persistent `cinderd` daemon + zero-SIP `libmlg_drm` / `libdrm_mlg` transport over Unix socket + lazy `SCM_RIGHTS` DART slabs — passed `build/test_cinder_drm` live on R9700 (`303 µs` compute PM4 CS round-trip, 4-thread multiplexed RPC, `SIGKILL` crash isolation with 0-byte DART leak, `/dev/kfd` open).
+4. **Stage 1b.2 (PASSED 2026-11-28):** Mesa 26.2.4 RADV Vulkan (`Vulkan 1.4.354`, `AMD Radeon AI Pro R9700 (RADV GFX1201)`) + `llama.cpp` Vulkan (`GGML_VULKAN=ON`, Metal/BLAS off) with SIP enabled — `vulkaninfo --summary` PASS, `test-backend-ops` **`103/103` `ADD`** & **`1132/1132` `MUL_MAT`** (`KHR_coopmat` + `bf16`) PASS, `test-backend-sched-inputs` `4/4` PASS, and live `Qwen2.5-3B-Instruct Q4_K_M` (`ngl=99`, `-fa 0`): **`7,709 tok/s` prefill (`pp512`) / `115.2 tok/s` decode (`tg64`)**.
+5. **Stage 1b.3 (next, see `docs/DESIGN.md`):** Compute runtime for **Inkling 2 Mini** (`ROCm/hrx-system` `libamdf/src/platform/macos` over `libmlg_drm` and/or `libhsa-runtime64.dylib` `transport_cinder.cpp`), followed by Stage 2 zero-copy Metal↔R9700 `IOSurface` DMA.
 
 ## Quick Run (on `studio`)
 
 ```sh
-make lib-cinder   # one-time: builds third_party/mac_linuxgpu/build-cinder/libmacamgdu-cinder.a
-make probe        # builds build/cinder_probe
-./build/cinder_probe --reset --no-pcie-dpm
-make smoke        # builds build/cinder_compute_smoke
-./build/cinder_compute_smoke
+make lib-cinder     # one-time: builds third_party/mac_linuxgpu/build-cinder/libmacamgdu-cinder.a
+make all            # builds cinder_probe, cinder_compute_smoke, cinderd, libdrm-mlg, test_cinder_drm
+make radv           # builds Mesa 26.2.4 RADV Vulkan ICD against Cinder libdrm-mlg
+make llama-vulkan   # builds llama.cpp (GGML_VULKAN=ON, Metal/BLAS off)
+
+./build/cinderd &
+./scripts/cinder-radv.sh vulkaninfo --summary
+./scripts/cinder-radv.sh ./build/llama-vulkan/bin/llama-bench -m model.gguf -ngl 99 -fa 0
 ```
 
 ## Layout

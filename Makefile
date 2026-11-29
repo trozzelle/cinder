@@ -46,12 +46,18 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm clean
+.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm radv llama-vulkan clean
 
 all: probe smoke cinderd libdrm-mlg test-drm
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
+
+radv:
+	bash scripts/build-radv.sh
+
+llama-vulkan:
+	bash scripts/build-llama-vulkan.sh
 
 probe: build/cinder_probe
 smoke: build/cinder_compute_smoke

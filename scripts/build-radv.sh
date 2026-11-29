@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+#
+# scripts/build-radv.sh — build Mesa 26.2.4 RADV Vulkan ICD for macOS (arm64)
+# backed by Cinder's zero-SIP libmlg_drm / libdrm_mlg over cinderd.
+#
+# Reuses third_party/mac_linuxgpu's pinned sparse Mesa checkout and 4 Apple
+# Silicon patches without modifying mac_linuxgpu, and installs a relocatable
+# Vulkan ICD into build/radv/install.
+
+set -euo pipefail
+export PATH="/opt/homebrew/bin:$PATH"
+
+cd "$(dirname "$0")/.."
+ROOT="$(pwd)"
+MLG="$ROOT/third_party/mac_linuxgpu"
+
+buildtype=release
+reconfigure=0
+for arg in "$@"; do
+  case "$arg" in
+    --debug) buildtype=debug ;;
+    --reconfigure) reconfigure=1 ;;
+    -h|--help)
+      echo "Usage: $0 [--debug] [--reconfigure]"
+      exit 0
+      ;;
+    *)
+      echo "build-radv: unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+step() { printf '\n==> %s\n' "$*"; }
+die() { printf '\nbuild-radv: error: %s\n' "$*" >&2; exit 1; }
+
+OUT="$ROOT/build/radv"
+BUILD="$OUT/build"
+PREFIX="$OUT/install"
+LIBDRM="$ROOT/build/libdrm-mlg"
+
+for tool in meson ninja pkg-config glslangValidator; do
+  command -v "$tool" >/dev/null || die "$tool not found (brew install meson ninja pkg-config glslang)"
+done
+
+step "Mesa 26.2.4 sparse checkout + Apple Silicon patches"
+bash "$MLG/scripts/bootstrap.sh" --mesa-only
+
+step "Python generators environment (mako, PyYAML, packaging)"
+python=python3
+if ! python3 -c 'import mako, yaml, packaging' 2>/dev/null; then
+  if [[ ! -x "$OUT/venv/bin/python" ]] || ! "$OUT/venv/bin/python" -c 'import mako, yaml, packaging' 2>/dev/null; then
+    echo "    creating $OUT/venv with mako, PyYAML and packaging"
+    mkdir -p "$OUT"
+    python3 -m venv "$OUT/venv"
+    "$OUT/venv/bin/pip" install --quiet mako pyyaml packaging
+  fi
+  python="$OUT/venv/bin/python"
+  export PATH="$OUT/venv/bin:$PATH"
+fi
+echo "    $("$python" -c 'import sys, mako, yaml; print("python", sys.version.split()[0], "mako", mako.__version__, "PyYAML", yaml.__version__)')"
+
+step "Cinder libdrm-mlg (zero-SIP cinderd transport)"
+make -s libdrm-mlg
+export PKG_CONFIG_PATH="$LIBDRM/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+echo "    libdrm $(pkg-config --modversion libdrm) from $(pkg-config --variable=prefix libdrm)"
+
+step "Configuring Mesa RADV ($buildtype)"
+options=(
+  --buildtype="$buildtype" --prefix="$PREFIX" --libdir=lib
+  -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=macos -Dllvm=disabled
+  -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled
+  -Dgbm=disabled -Dvulkan-layers= -Dtools= -Dvideo-codecs= -Dbuild-tests=false
+  -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dspirv-tools=disabled
+)
+if [[ ! -f "$BUILD/build.ninja" ]]; then
+  meson setup "$BUILD" "$MLG/third_party/mesa" "${options[@]}"
+elif (( reconfigure )); then
+  meson setup --reconfigure "$BUILD" "$MLG/third_party/mesa" "${options[@]}"
+fi
+
+step "Building libvulkan_radeon.dylib"
+ninja -C "$BUILD" src/amd/vulkan/libvulkan_radeon.dylib
+
+step "Installing relocatable Vulkan ICD into build/radv/install"
+mkdir -p "$PREFIX/lib" "$PREFIX/share/vulkan/icd.d"
+install -m 755 "$BUILD/src/amd/vulkan/libvulkan_radeon.dylib" "$PREFIX/lib/"
+install -m 755 "$LIBDRM/lib/libdrm_mlg.dylib" "$LIBDRM/lib/libmlg_drm.dylib" "$PREFIX/lib/"
+
+lib="$PREFIX/lib/libvulkan_radeon.dylib"
+while read -r rpath; do
+  install_name_tool -delete_rpath "$rpath" "$lib" 2>/dev/null || true
+done < <(otool -l "$lib" | awk '/LC_RPATH/ { getline; getline; print $2 }')
+install_name_tool -add_rpath @loader_path "$lib" 2>/dev/null
+for dylib in "$lib" "$PREFIX/lib/libdrm_mlg.dylib" "$PREFIX/lib/libmlg_drm.dylib"; do
+  codesign --force --sign - "$dylib" 2>/dev/null
+done
+
+api_version=$("$python" - "$BUILD/src/amd/vulkan" <<'PY'
+import glob, json, sys
+for path in glob.glob(sys.argv[1] + "/radeon_*icd*.json"):
+    print(json.load(open(path))["ICD"]["api_version"]); break
+else:
+    print("1.4.335")
+PY
+)
+cat > "$PREFIX/share/vulkan/icd.d/radeon_icd.json" <<EOF
+{
+    "ICD": {
+        "api_version": "$api_version",
+        "library_path": "../../../lib/libvulkan_radeon.dylib"
+    },
+    "file_format_version": "1.0.1"
+}
+EOF
+
+step "Verifying symbols and dylib links"
+unresolved=$(nm -mu "$lib" | grep 'dynamically looked up' | grep -v ' weak ' || true)
+[[ -z "$unresolved" ]] || { echo "$unresolved" >&2; die "libvulkan_radeon.dylib has unresolved symbols"; }
+foreign=$(otool -L "$lib" | awk 'NR > 1 { print $1 }' | grep -v -e '^/usr/lib/' -e '^/System/' \
+  -e '^@rpath/libvulkan_radeon' -e '^@rpath/libdrm_mlg.dylib' || true)
+[[ -z "$foreign" ]] || { echo "$foreign" >&2; die "libvulkan_radeon.dylib links foreign libraries"; }
+echo "    every symbol resolves; links only Apple system frameworks and Cinder libdrm_mlg"
+
+step "Cinder RADV ICD ready"
+echo "    $PREFIX/lib/libvulkan_radeon.dylib"
+echo "    ICD: $PREFIX/share/vulkan/icd.d/radeon_icd.json (api $api_version)"
+echo "    run: scripts/cinder-radv.sh vulkaninfo --summary"

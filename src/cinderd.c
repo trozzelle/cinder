@@ -959,7 +959,7 @@ int main(int argc, char **argv)
 		.max_slab_count  = 16,
 		.slab_size_bytes = 64ULL << 20,
 		.reset_on_open   = true,
-		.irq_poll_us     = 200,
+		.irq_poll_us     = 50,
 	};
 
 	const char *env_sock = getenv("CINDER_SOCKET");
