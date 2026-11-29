@@ -67,6 +67,23 @@ EOF
 
 die() { printf 'cinder-service: error: %s\n' "$*" >&2; exit 1; }
 
+require_arg() {
+  local opt="$1"
+  local argc="$2"
+  [[ "$argc" -ge 2 ]] || die "$opt requires a value"
+}
+
+find_python3() {
+  local cand
+  for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    if [[ -x "$cand" ]]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  command -v python3 2>/dev/null || true
+}
+
 xml_escape() {
   local s="$1"
   s="${s//&/&amp;}"
@@ -79,12 +96,19 @@ plist_path() { printf '%s/%s.plist' "$AGENTS_DIR" "$1"; }
 
 bootout_label() {
   local label="$1"
-  local plist
+  local plist i
   plist="$(plist_path "$label")"
   launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
   if [[ -f "$plist" ]]; then
     launchctl bootout "gui/$UID_NUM" "$plist" 2>/dev/null || true
   fi
+  for ((i = 0; i < 60; i++)); do
+    if ! launchctl print "gui/$UID_NUM/$label" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "cinder-service: warning: $label still loaded after 30s" >&2
 }
 
 bootstrap_label() {
@@ -94,35 +118,56 @@ bootstrap_label() {
   [[ -f "$plist" ]] || return 0
   bootout_label "$label"
   launchctl bootstrap "gui/$UID_NUM" "$plist"
-  launchctl kickstart -k "gui/$UID_NUM/$label" 2>/dev/null || true
 }
 
-write_cinderd_plist() {
-  local plist
-  plist="$(plist_path "$LABEL_CINDERD")"
-  cat >"$plist" <<EOF
+# write_plist <label> <process_type> <exit_timeout> <log_path> [KEY=VAL ...] -- <arg0> [arg1 ...]
+write_plist() {
+  local label="$1"
+  local process_type="$2"
+  local exit_timeout="$3"
+  local log_path="$4"
+  shift 4
+
+  local env_pairs=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    env_pairs+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] || die "write_plist: missing -- separator"
+  shift
+
+  local plist arg pair k v
+  plist="$(plist_path "$label")"
+
+  {
+    cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>$(xml_escape "$LABEL_CINDERD")</string>
+	<string>$(xml_escape "$label")</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>$(xml_escape "$ROOT/build/cinderd")</string>
-		<string>--socket</string>
-		<string>$(xml_escape "$SOCK")</string>
-		<string>--slabs</string>
-		<string>$(xml_escape "$SLABS")</string>
-		<string>--max-slabs</string>
-		<string>$(xml_escape "$MAX_SLABS")</string>
-		<string>--slab-mib</string>
-		<string>$(xml_escape "$SLAB_MIB")</string>
+EOF
+    for arg in "$@"; do
+      printf '\t\t<string>%s</string>\n' "$(xml_escape "$arg")"
+    done
+    cat <<EOF
 	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
 		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+EOF
+    if [[ ${#env_pairs[@]} -gt 0 ]]; then
+      for pair in "${env_pairs[@]}"; do
+        k="${pair%%=*}"
+        v="${pair#*=}"
+        printf '\t\t<key>%s</key>\n\t\t<string>%s</string>\n' "$(xml_escape "$k")" "$(xml_escape "$v")"
+      done
+    fi
+    cat <<EOF
 	</dict>
 	<key>WorkingDirectory</key>
 	<string>$(xml_escape "$ROOT")</string>
@@ -132,126 +177,21 @@ write_cinderd_plist() {
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
-	<key>ExitTimeOut</key>
-	<integer>30</integer>
+EOF
+    if [[ -n "$exit_timeout" ]]; then
+      printf '\t<key>ExitTimeOut</key>\n\t<integer>%s</integer>\n' "$(xml_escape "$exit_timeout")"
+    fi
+    cat <<EOF
 	<key>ProcessType</key>
-	<string>Interactive</string>
+	<string>$(xml_escape "$process_type")</string>
 	<key>StandardOutPath</key>
-	<string>$(xml_escape "$LOGS_DIR/cinderd.log")</string>
+	<string>$(xml_escape "$log_path")</string>
 	<key>StandardErrorPath</key>
-	<string>$(xml_escape "$LOGS_DIR/cinderd.log")</string>
+	<string>$(xml_escape "$log_path")</string>
 </dict>
 </plist>
 EOF
-}
-
-write_loom_plist() {
-  local plist
-  plist="$(plist_path "$LABEL_LOOM")"
-  local dev_uri="amdgpu://?completion_spin_ns=${LOOM_SPIN_NS}"
-  cat >"$plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>$(xml_escape "$LABEL_LOOM")</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>$(xml_escape "$ROOT/scripts/run-loom-serve.sh")</string>
-		<string>--model=$(xml_escape "$LOOM_MODEL")</string>
-		<string>--preset=$(xml_escape "$LOOM_PRESET")</string>
-		<string>--device=$(xml_escape "$dev_uri")</string>
-		<string>--pool_backing=$(xml_escape "$LOOM_POOL_BACKING")</string>
-		<string>--listen=$(xml_escape "$LOOM_LISTEN")</string>
-	</array>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>CINDER_SOCKET</key>
-		<string>$(xml_escape "$SOCK")</string>
-		<key>PATH</key>
-		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-	</dict>
-	<key>WorkingDirectory</key>
-	<string>$(xml_escape "$ROOT")</string>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>ThrottleInterval</key>
-	<integer>10</integer>
-	<key>ExitTimeOut</key>
-	<integer>30</integer>
-	<key>ProcessType</key>
-	<string>Interactive</string>
-	<key>StandardOutPath</key>
-	<string>$(xml_escape "$LOGS_DIR/loom-serve.log")</string>
-	<key>StandardErrorPath</key>
-	<string>$(xml_escape "$LOGS_DIR/loom-serve.log")</string>
-</dict>
-</plist>
-EOF
-}
-
-write_dock_plist() {
-  local plist
-  plist="$(plist_path "$LABEL_DOCK")"
-  local pybin
-  pybin="$(command -v python3)"
-  local extra_args=""
-  if [[ -n "$DOCK_FALLBACK_HOST" ]]; then
-    extra_args+=$'\t\t<string>--fallback-host</string>\n\t\t<string>'"$(xml_escape "$DOCK_FALLBACK_HOST")"$'</string>\n'
-  fi
-  if [[ -n "$DOCK_VOLUME" ]]; then
-    extra_args+=$'\t\t<string>--volume</string>\n\t\t<string>'"$(xml_escape "$DOCK_VOLUME")"$'</string>\n'
-  fi
-  local loom_url="http://${LOOM_LISTEN}"
-  cat >"$plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>$(xml_escape "$LABEL_DOCK")</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>$(xml_escape "$pybin")</string>
-		<string>$(xml_escape "$ROOT/tools/cinder_dock_agent.py")</string>
-		<string>--host</string>
-		<string>$(xml_escape "$DOCK_HOST")</string>
-${extra_args}		<string>--socket</string>
-		<string>$(xml_escape "$SOCK")</string>
-		<string>--cinder-stat</string>
-		<string>$(xml_escape "$ROOT/build/cinder-stat")</string>
-		<string>--loom-url</string>
-		<string>$(xml_escape "$loom_url")</string>
-		<string>--interval</string>
-		<string>$(xml_escape "$DOCK_INTERVAL")</string>
-	</array>
-	<key>EnvironmentVariables</key>
-	<dict>
-		<key>PATH</key>
-		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-		<key>PYTHONUNBUFFERED</key>
-		<string>1</string>
-	</dict>
-	<key>WorkingDirectory</key>
-	<string>$(xml_escape "$ROOT")</string>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<true/>
-	<key>ThrottleInterval</key>
-	<integer>10</integer>
-	<key>ProcessType</key>
-	<string>Background</string>
-	<key>StandardOutPath</key>
-	<string>$(xml_escape "$LOGS_DIR/dock-agent.log")</string>
-	<key>StandardErrorPath</key>
-	<string>$(xml_escape "$LOGS_DIR/dock-agent.log")</string>
-</dict>
-</plist>
-EOF
+  } >"$plist"
 }
 
 cmd="${1:-}"
@@ -263,18 +203,18 @@ shift
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --socket) SOCK="$2"; shift 2 ;;
-    --slabs) SLABS="$2"; shift 2 ;;
-    --max-slabs) MAX_SLABS="$2"; shift 2 ;;
-    --slab-mib) SLAB_MIB="$2"; shift 2 ;;
-    --model) LOOM_MODEL="$2"; shift 2 ;;
-    --preset) LOOM_PRESET="$2"; shift 2 ;;
-    --listen) LOOM_LISTEN="$2"; shift 2 ;;
+    --socket) require_arg "$1" $#; SOCK="$2"; shift 2 ;;
+    --slabs) require_arg "$1" $#; SLABS="$2"; shift 2 ;;
+    --max-slabs) require_arg "$1" $#; MAX_SLABS="$2"; shift 2 ;;
+    --slab-mib) require_arg "$1" $#; SLAB_MIB="$2"; shift 2 ;;
+    --model) require_arg "$1" $#; LOOM_MODEL="$2"; shift 2 ;;
+    --preset) require_arg "$1" $#; LOOM_PRESET="$2"; shift 2 ;;
+    --listen) require_arg "$1" $#; LOOM_LISTEN="$2"; shift 2 ;;
     --no-loom) ENABLE_LOOM=0; shift ;;
-    --dock-host) DOCK_HOST="$2"; shift 2 ;;
-    --dock-fallback-host) DOCK_FALLBACK_HOST="$2"; shift 2 ;;
-    --dock-interval) DOCK_INTERVAL="$2"; shift 2 ;;
-    --dock-volume) DOCK_VOLUME="$2"; shift 2 ;;
+    --dock-host) require_arg "$1" $#; DOCK_HOST="$2"; shift 2 ;;
+    --dock-fallback-host) require_arg "$1" $#; DOCK_FALLBACK_HOST="$2"; shift 2 ;;
+    --dock-interval) require_arg "$1" $#; DOCK_INTERVAL="$2"; shift 2 ;;
+    --dock-volume) require_arg "$1" $#; DOCK_VOLUME="$2"; shift 2 ;;
     --no-dock) ENABLE_DOCK=0; shift ;;
     *) die "unknown option: $1" ;;
   esac
@@ -284,17 +224,39 @@ case "$cmd" in
   install)
     [[ -x "$ROOT/build/cinderd" ]] || die "$ROOT/build/cinderd not built (run: make cinderd cinder-stat)"
     [[ -x "$ROOT/build/cinder-stat" ]] || die "$ROOT/build/cinder-stat not built (run: make cinder-stat)"
+    if (( ENABLE_LOOM )); then
+      [[ -n "$LOOM_MODEL" ]] || die "--model PATH is required unless --no-loom is set"
+      [[ -d "$LOOM_MODEL" ]] || die "--model directory does not exist: $LOOM_MODEL"
+      [[ -x "$ROOT/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve" ]] ||
+        die "loom-serve not built (run: make loom-serve)"
+    fi
+    DOCK_PYTHON=""
+    if (( ENABLE_DOCK )); then
+      [[ -f "$ROOT/tools/cinder_dock_agent.py" ]] || die "missing $ROOT/tools/cinder_dock_agent.py"
+      DOCK_PYTHON="$(find_python3)"
+      [[ -n "$DOCK_PYTHON" && -x "$DOCK_PYTHON" ]] || die "python3 not found (required for com.cinder.dock-agent)"
+    fi
+
     mkdir -p "$AGENTS_DIR" "$LOGS_DIR"
 
-    write_cinderd_plist
+    write_plist "$LABEL_CINDERD" "Interactive" "30" "$LOGS_DIR/cinderd.log" -- \
+      "$ROOT/build/cinderd" \
+      --socket "$SOCK" \
+      --slabs "$SLABS" \
+      --max-slabs "$MAX_SLABS" \
+      --slab-mib "$SLAB_MIB"
     echo "Wrote $(plist_path "$LABEL_CINDERD")"
     bootstrap_label "$LABEL_CINDERD"
 
     if (( ENABLE_LOOM )); then
-      [[ -n "$LOOM_MODEL" ]] || die "--model PATH is required unless --no-loom is set"
-      [[ -x "$ROOT/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve" ]] ||
-        die "loom-serve not built (run: make loom-serve)"
-      write_loom_plist
+      write_plist "$LABEL_LOOM" "Interactive" "30" "$LOGS_DIR/loom-serve.log" \
+        "CINDER_SOCKET=$SOCK" -- \
+        "$ROOT/scripts/run-loom-serve.sh" \
+        "--model=$LOOM_MODEL" \
+        "--preset=$LOOM_PRESET" \
+        "--device=amdgpu://?completion_spin_ns=${LOOM_SPIN_NS}" \
+        "--pool_backing=$LOOM_POOL_BACKING" \
+        "--listen=$LOOM_LISTEN"
       echo "Wrote $(plist_path "$LABEL_LOOM")"
       bootstrap_label "$LABEL_LOOM"
     else
@@ -303,8 +265,29 @@ case "$cmd" in
     fi
 
     if (( ENABLE_DOCK )); then
-      [[ -f "$ROOT/tools/cinder_dock_agent.py" ]] || die "missing $ROOT/tools/cinder_dock_agent.py"
-      write_dock_plist
+      dock_loom_url=""
+      if (( ENABLE_LOOM )); then
+        dock_loom_url="http://${LOOM_LISTEN}"
+      fi
+      dock_args=(
+        "$DOCK_PYTHON"
+        "$ROOT/tools/cinder_dock_agent.py"
+        --host "$DOCK_HOST"
+      )
+      if [[ -n "$DOCK_FALLBACK_HOST" ]]; then
+        dock_args+=(--fallback-host "$DOCK_FALLBACK_HOST")
+      fi
+      if [[ -n "$DOCK_VOLUME" ]]; then
+        dock_args+=(--volume "$DOCK_VOLUME")
+      fi
+      dock_args+=(
+        --socket "$SOCK"
+        --cinder-stat "$ROOT/build/cinder-stat"
+        --loom-url "$dock_loom_url"
+        --interval "$DOCK_INTERVAL"
+      )
+      write_plist "$LABEL_DOCK" "Background" "10" "$LOGS_DIR/dock-agent.log" \
+        "PYTHONUNBUFFERED=1" -- "${dock_args[@]}"
       echo "Wrote $(plist_path "$LABEL_DOCK")"
       bootstrap_label "$LABEL_DOCK"
     else
@@ -353,28 +336,50 @@ case "$cmd" in
   status)
     echo "=== launchd services ==="
     for lbl in "$LABEL_CINDERD" "$LABEL_LOOM" "$LABEL_DOCK"; do
-      if launchctl print "gui/$UID_NUM/$lbl" >/tmp/cinder_svc_print.$$ 2>/dev/null; then
-        pid="$(awk '/pid = / {print $3; exit}' /tmp/cinder_svc_print.$$)"
-        state="$(awk '/state = / {print $3; exit}' /tmp/cinder_svc_print.$$)"
+      if out="$(launchctl print "gui/$UID_NUM/$lbl" 2>/dev/null)"; then
+        pid="$(printf '%s\n' "$out" | awk '!found && /pid = / {print $3; found=1}')"
+        state="$(printf '%s\n' "$out" | awk '!found && /state = / {print $3; found=1}')"
         printf '  %-24s state=%-10s pid=%s\n' "$lbl" "${state:-unknown}" "${pid:--}"
       elif [[ -f "$(plist_path "$lbl")" ]]; then
         printf '  %-24s installed (stopped)\n' "$lbl"
       else
         printf '  %-24s not installed\n' "$lbl"
       fi
-      rm -f /tmp/cinder_svc_print.$$
     done
     echo "=== cinder-stat ==="
     if [[ -x "$ROOT/build/cinder-stat" ]]; then
       "$ROOT/build/cinder-stat" --socket "$SOCK" || true
     fi
     echo "=== loom-serve ($LOOM_LISTEN) ==="
-    if curl -sS -m 2 "http://${LOOM_LISTEN}/v1/status" >/tmp/cinder_loom_st.$$ 2>/dev/null; then
-      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); ms=d.get("data",[]); print("  ready models:", [(m.get("id"), m.get("loom",{}).get("registration"), m.get("loom",{}).get("status",{}).get("phase")) for m in ms])' /tmp/cinder_loom_st.$$
+    if loom_json="$(curl -fsS -m 2 "http://${LOOM_LISTEN}/v1/status" 2>/dev/null)"; then
+      pybin="$(find_python3)"
+      if [[ -n "$pybin" && -x "$pybin" ]]; then
+        printf '%s\n' "$loom_json" | "$pybin" -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    ms = d.get("data", [])
+    if not isinstance(ms, list):
+        raise TypeError("unexpected data field")
+    summary = [
+        (
+            m.get("id"),
+            (m.get("loom") or {}).get("registration"),
+            ((m.get("loom") or {}).get("status") or {}).get("phase"),
+        )
+        for m in ms
+        if isinstance(m, dict)
+    ]
+    print("  ready models:", summary)
+except (ValueError, KeyError, TypeError, AttributeError):
+    print("  unexpected response")
+'
+      else
+        echo "  reachable (python3 unavailable to parse JSON)"
+      fi
     else
       echo "  unreachable"
     fi
-    rm -f /tmp/cinder_loom_st.$$
     ;;
 
   logs)

@@ -6,19 +6,31 @@
 set -euo pipefail
 export PATH="/opt/homebrew/bin:$PATH"
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SOCK="${CINDER_SOCKET:-/tmp/cinderd.sock}"
 WAIT_SECS="${CINDER_WAIT_SECS:-60}"
-BIN="${LOOM_SERVE_BIN:-$(cd "$(dirname "$0")/.." && pwd)/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve}"
+STAT_BIN="${CINDER_STAT_BIN:-$ROOT/build/cinder-stat}"
+BIN="${LOOM_SERVE_BIN:-$ROOT/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve}"
 
+cinderd_ready() {
+  if [[ -x "$STAT_BIN" ]]; then
+    "$STAT_BIN" --socket "$SOCK" >/dev/null 2>&1
+  else
+    [[ -S "$SOCK" ]]
+  fi
+}
+
+ready=0
 for ((i = 0; i < WAIT_SECS * 2; i++)); do
-  if [[ -S "$SOCK" ]]; then
+  if cinderd_ready; then
+    ready=1
     break
   fi
   sleep 0.5
 done
 
-if [[ ! -S "$SOCK" ]]; then
-  echo "run-loom-serve: timed out waiting for cinderd socket: $SOCK" >&2
+if (( ! ready )); then
+  echo "run-loom-serve: timed out waiting for live cinderd on socket: $SOCK" >&2
   exit 1
 fi
 

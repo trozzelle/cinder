@@ -22,7 +22,7 @@ extern "C" {
 #define CINDER_WIRE_MAGIC        0x434E4452u /* "CNDR" */
 #define CINDER_WIRE_VERSION      1u
 #define CINDER_DEFAULT_SOCK_PATH "/tmp/cinderd.sock"
-#define CINDER_DEFAULT_LOCK_PATH "/tmp/cinderd.lock"
+#define CINDER_DEFAULT_LOCK_PATH "/tmp/cinderd.sock.lock"
 #define CINDER_MAX_WIRE_SLABS    16u
 #define CINDER_MAX_MMAP_EXTENTS  4096u
 #define CINDER_MAX_PAYLOAD_BYTES (20u * 1024u * 1024u)
@@ -246,6 +246,7 @@ struct cinder_telemetry_resp {
 	uint64_t irq_handled_count;
 	char     product_name[64];
 	char     client_names[128];  /* comma-separated active client comms */
+	uint64_t reserved_tail[4];
 };
 
 /* ------------------------------------------------------------------------- */

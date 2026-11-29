@@ -10,8 +10,11 @@ Negent Console v1 dock over HTTP.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import http.client
+import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -62,10 +65,11 @@ def parse_vm_stat(vm_text: str, total_mem_bytes: int) -> float:
 
 
 def parse_cpu_top(top_text: str) -> float:
-    m = re.search(r"CPU usage:\s+([0-9.]+)%\s+user,\s+([0-9.]+)%\s+sys", top_text)
-    if not m:
+    matches = re.findall(r"CPU usage:\s+([0-9.]+)%\s+user,\s+([0-9.]+)%\s+sys", top_text)
+    if not matches:
         return 0.0
-    return round(min(100.0, float(m.group(1)) + float(m.group(2))), 1)
+    user_pct, sys_pct = matches[-1]
+    return round(min(100.0, float(user_pct) + float(sys_pct)), 1)
 
 
 def parse_df_volume(df_text: str, vol_path: str | None = None) -> tuple[str, float]:
@@ -82,7 +86,7 @@ def parse_df_volume(df_text: str, vol_path: str | None = None) -> tuple[str, flo
             avail_kb = int(parts[3])
         except ValueError:
             continue
-        name = Path(mount).name
+        name = Path(mount).name or "/"
         return name, round(avail_kb / (1024 * 1024), 1)
     return "", 0.0
 
@@ -101,21 +105,79 @@ def parse_iostat_mbs(iostat_text: str) -> float:
     return round(total, 1)
 
 
+def _tb_marker_window(tb_text: str, idx: int, radius: int = 200) -> str:
+    lines = tb_text.splitlines(keepends=True)
+    if not lines:
+        return ""
+    pos = 0
+    line_idx = 0
+    for i, ln in enumerate(lines):
+        if pos <= idx < pos + len(ln):
+            line_idx = i
+            break
+        pos += len(ln)
+
+    cur_line = lines[line_idx]
+    cur_stripped = cur_line.strip()
+    cur_indent = len(cur_line) - len(cur_line.lstrip())
+    has_section_header = False
+
+    if cur_stripped.endswith(":"):
+        has_section_header = True
+        start_i = line_idx
+        end_i = line_idx + 1
+        while end_i < len(lines):
+            s = lines[end_i].strip()
+            if s and (len(lines[end_i]) - len(lines[end_i].lstrip())) <= cur_indent:
+                break
+            end_i += 1
+    else:
+        start_i = line_idx
+        while start_i > 0:
+            prev = lines[start_i - 1]
+            ps = prev.strip()
+            if ps and (len(prev) - len(prev.lstrip())) < cur_indent:
+                start_i -= 1
+                break
+            start_i -= 1
+        header_line = lines[start_i]
+        has_section_header = header_line.strip().endswith(":")
+        header_indent = len(header_line) - len(header_line.lstrip()) if has_section_header else cur_indent
+        end_i = line_idx + 1
+        while end_i < len(lines):
+            s = lines[end_i].strip()
+            if s:
+                ind = len(lines[end_i]) - len(lines[end_i].lstrip())
+                if ind <= header_indent and (header_indent < cur_indent or s.endswith(":")):
+                    break
+            end_i += 1
+
+    sec_start = sum(len(ln) for ln in lines[:start_i])
+    sec_end = sum(len(ln) for ln in lines[:end_i])
+    if has_section_header and (sec_end - sec_start) <= 2000:
+        return tb_text[sec_start:sec_end]
+    return tb_text[max(sec_start, idx - radius) : min(sec_end, idx + radius)]
+
+
 def parse_tb_and_pcie(tb_text: str, pci_text: str) -> dict[str, Any]:
     tb_speed = ""
-    for marker in ("TBT5 eGPU", "NEGENT", "JH-9001", "80 Gb/s"):
+    for marker in ("TBT5 eGPU", "NEGENT", "JH-9001", "TBGAA", "80 Gb/s"):
         if marker in tb_text:
             idx = tb_text.find(marker)
-            window = tb_text[max(0, idx - 400) : idx + 400]
-            m = re.search(r"Speed:\s*([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
+            window = _tb_marker_window(tb_text, idx, radius=200)
+            m = re.search(r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
             tb_speed = m.group(1) if m else "TB5"
             break
 
     pcie_dev = ""
-    if "0x7551" in pci_text or "7551" in pci_text:
+    if re.search(r"\b0x7551\b", pci_text, re.IGNORECASE) or "Radeon AI PRO R9700" in pci_text:
         pcie_dev = "Radeon R9700"
     elif "Thunderbolt@" in pci_text:
-        m = re.search(r"^\s{4}([^\n:]+):\s*\n(?:[^\n]*\n){1,10}\s*Slot:\s*Thunderbolt@", pci_text, re.MULTILINE)
+        m = re.search(
+            r"^\s{2,8}([^\n:]+):\s*\n(?:[^\n]*\n){1,12}\s*Slot:\s*Thunderbolt@",
+            pci_text,
+            re.MULTILINE,
+        )
         if m:
             pcie_dev = m.group(1).strip()
 
@@ -137,24 +199,43 @@ def shorten_model_name(model_id: str, max_len: int = 24) -> str:
     return name
 
 
+_PROM_LINE_RE = re.compile(
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(?:[^"{}]|"(?:[^"\\]|\\.)*")*\})?\s+([^\s]+)(?:\s+[^\s]+)?$'
+)
+
+
 def parse_prometheus_metrics(text: str) -> dict[str, float]:
-    """Parse Prometheus text exposition lines into summed metric values by name."""
+    """Parse Prometheus text exposition lines into summed finite metric values by name."""
     totals: dict[str, float] = {}
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
-        if len(parts) < 2:
+        m = _PROM_LINE_RE.match(line)
+        if not m:
             continue
-        metric_key = parts[0]
-        name = metric_key.split("{", 1)[0]
+        name = m.group(1)
         try:
-            val = float(parts[1])
+            val = float(m.group(2))
         except ValueError:
+            continue
+        if not math.isfinite(val):
             continue
         totals[name] = totals.get(name, 0.0) + val
     return totals
+
+
+_CINDER_STAT_FIELDS: tuple[tuple[str, str, Any], ...] = (
+    ("vram_pct", "inf.vram_pct", lambda v: round(float(v), 1)),
+    ("gpu_temp_c", "inf.gpu_temp_c", lambda v: round(float(v), 1)),
+    ("gpu_power_w", "gpu.power_w", int),
+    ("gpu_load_pct", "gpu.load_pct", int),
+    ("gfx_sclk_mhz", "gpu.sclk_mhz", int),
+    ("gfx_mclk_mhz", "gpu.mclk_mhz", int),
+    ("vram_used_bytes", "gpu.vram_used_gb", lambda v: round(float(v) / (1024**3), 2)),
+    ("vram_total_bytes", "gpu.vram_total_gb", lambda v: round(float(v) / (1024**3), 2)),
+    ("active_clients", "gpu.clients", int),
+)
 
 
 def parse_cinder_stat_json(raw_json: str) -> dict[str, Any]:
@@ -165,28 +246,17 @@ def parse_cinder_stat_json(raw_json: str) -> dict[str, Any]:
         data = json.loads(raw_json)
     except ValueError:
         return {}
-    if not data.get("ok"):
+    if not isinstance(data, dict) or not data.get("ok"):
         return {}
 
     out: dict[str, Any] = {}
-    if data.get("vram_pct") is not None:
-        out["inf.vram_pct"] = round(float(data["vram_pct"]), 1)
-    if data.get("gpu_temp_c") is not None:
-        out["inf.gpu_temp_c"] = round(float(data["gpu_temp_c"]), 1)
-    if data.get("gpu_power_w") is not None:
-        out["gpu.power_w"] = int(data["gpu_power_w"])
-    if data.get("gpu_load_pct") is not None:
-        out["gpu.load_pct"] = int(data["gpu_load_pct"])
-    if data.get("gfx_sclk_mhz") is not None:
-        out["gpu.sclk_mhz"] = int(data["gfx_sclk_mhz"])
-    if data.get("gfx_mclk_mhz") is not None:
-        out["gpu.mclk_mhz"] = int(data["gfx_mclk_mhz"])
-    if data.get("vram_used_bytes") is not None:
-        out["gpu.vram_used_gb"] = round(float(data["vram_used_bytes"]) / (1024**3), 2)
-    if data.get("vram_total_bytes") is not None:
-        out["gpu.vram_total_gb"] = round(float(data["vram_total_bytes"]) / (1024**3), 2)
-    if data.get("active_clients") is not None:
-        out["gpu.clients"] = int(data["active_clients"])
+    for src_key, dst_key, conv in _CINDER_STAT_FIELDS:
+        val = data.get(src_key)
+        if val is not None:
+            try:
+                out[dst_key] = conv(val)
+            except (TypeError, ValueError):
+                continue
     if data.get("product_name"):
         out["gpu.name"] = str(data["product_name"])
     return out
@@ -203,8 +273,21 @@ class LoomMetricsTracker:
         self._last_nonzero_tok_s: float = 0.0
         self._last_nonzero_ts: float = 0.0
 
+    def _reset(self) -> None:
+        self._prev_ts = None
+        self._prev_out_tokens = None
+        self._prev_req_dur_sum = None
+        self._last_nonzero_tok_s = 0.0
+        self._last_nonzero_ts = 0.0
+
     def update(self, status_obj: dict[str, Any] | None, prom_text: str | None, now: float) -> dict[str, Any]:
         if status_obj is None and prom_text is None:
+            self._reset()
+            return {}
+
+        prom = parse_prometheus_metrics(prom_text or "")
+        if status_obj is None and not any(k.startswith("loom_serve_") for k in prom):
+            self._reset()
             return {}
 
         out: dict[str, Any] = {}
@@ -226,7 +309,6 @@ class LoomMetricsTracker:
                 active_reqs = int(st.get("active_requests") or 0)
                 queued_reqs = int(st.get("queued_requests") or 0)
 
-        prom = parse_prometheus_metrics(prom_text or "")
         out_tokens = prom.get("loom_serve_server_output_tokens_total")
         if out_tokens is None:
             out_tokens = prom.get("loom_serve_model_output_tokens_total")
@@ -241,21 +323,27 @@ class LoomMetricsTracker:
             if self._prev_ts is not None and self._prev_out_tokens is not None:
                 dt = max(0.05, now - self._prev_ts)
                 d_tok = out_tokens - self._prev_out_tokens
-                d_dur = 0.0
-                if req_dur_sum is not None and self._prev_req_dur_sum is not None:
-                    d_dur = max(0.0, req_dur_sum - self._prev_req_dur_sum)
-                if d_tok > 0:
-                    # For fast sub-interval completions, prefer server request duration if shorter than dt.
-                    denom = d_dur if (active_reqs == 0 and 0.01 < d_dur < dt) else dt
-                    tok_s = round(d_tok / denom, 1)
-                    self._last_nonzero_tok_s = tok_s
-                    self._last_nonzero_ts = now
-                elif active_reqs > 0 and self._last_nonzero_tok_s > 0:
-                    tok_s = self._last_nonzero_tok_s
-                elif self._last_nonzero_tok_s > 0 and (now - self._last_nonzero_ts) <= self.tok_hold_s:
-                    tok_s = self._last_nonzero_tok_s
-                else:
+                if d_tok < 0:
+                    # Counter reset (e.g. loom-serve restarted): clear held rate and re-baseline.
                     self._last_nonzero_tok_s = 0.0
+                    self._last_nonzero_ts = 0.0
+                    tok_s = 0.0
+                else:
+                    d_dur = 0.0
+                    if req_dur_sum is not None and self._prev_req_dur_sum is not None:
+                        d_dur = max(0.0, req_dur_sum - self._prev_req_dur_sum)
+                    if d_tok > 0:
+                        # For fast sub-interval completions, prefer server request duration if shorter than dt.
+                        denom = d_dur if (active_reqs == 0 and 0.01 < d_dur < dt) else dt
+                        tok_s = round(d_tok / denom, 1)
+                        self._last_nonzero_tok_s = tok_s
+                        self._last_nonzero_ts = now
+                    elif active_reqs > 0 and self._last_nonzero_tok_s > 0:
+                        tok_s = self._last_nonzero_tok_s
+                    elif self._last_nonzero_tok_s > 0 and (now - self._last_nonzero_ts) <= self.tok_hold_s:
+                        tok_s = self._last_nonzero_tok_s
+                    else:
+                        self._last_nonzero_tok_s = 0.0
             self._prev_ts = now
             self._prev_out_tokens = out_tokens
             self._prev_req_dur_sum = req_dur_sum
@@ -280,55 +368,127 @@ class LoomMetricsTracker:
         return out
 
 
+_DNS_CACHE_TTL_S = 30.0
+_DNS_LOCK = threading.Lock()
+_DNS_CACHE: dict[tuple[str, int], tuple[str, float]] = {}
+_DNS_INFLIGHT: dict[tuple[str, int], concurrent.futures.Future[str]] = {}
+_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _get_dns_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="dock-dns"
+        )
+    return _DNS_EXECUTOR
+
+
+def _format_host_for_url(host: str) -> str:
+    try:
+        if ipaddress.ip_address(host).version == 6:
+            return f"[{host}]"
+    except ValueError:
+        pass
+    return host
+
+
+def _validate_base_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Invalid dock URL (must use http:// or https:// with a host): {url!r}")
+    _ = parsed.port
+    return cleaned
+
+
 def _resolve_host_bounded(hostname: str, port: int, timeout: float = 1.5) -> str:
     """Resolve hostname with a strict wall-clock cap (macOS mDNS ignores socket timeouts)."""
     try:
-        socket.inet_aton(hostname)
+        ipaddress.ip_address(hostname)
         return hostname
-    except OSError:
+    except ValueError:
         pass
-    result: dict[str, Any] = {}
 
-    def _worker() -> None:
-        try:
-            infos = socket.getaddrinfo(hostname, port, socket.AF_INET, socket.SOCK_STREAM)
-            if infos:
-                result["ip"] = infos[0][4][0]
-        except OSError as exc:
-            result["err"] = exc
+    key = (hostname, port)
+    now = time.monotonic()
+    created_fut = False
+    with _DNS_LOCK:
+        cached = _DNS_CACHE.get(key)
+        if cached is not None and cached[1] > now:
+            return cached[0]
+        fut = _DNS_INFLIGHT.get(key)
+        if fut is None or fut.done():
+            def _lookup() -> str:
+                infos = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+                if not infos:
+                    raise socket.gaierror(f"No address info for {hostname}")
+                ip = ""
+                for fam, _, _, _, sockaddr in infos:
+                    if fam == socket.AF_INET:
+                        ip = str(sockaddr[0])
+                        break
+                if not ip:
+                    ip = str(infos[0][4][0])
+                with _DNS_LOCK:
+                    _DNS_CACHE[key] = (ip, time.monotonic() + _DNS_CACHE_TTL_S)
+                return ip
 
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout)
-    if "ip" in result:
-        return str(result["ip"])
-    if "err" in result:
-        raise result["err"]
-    raise TimeoutError(f"DNS resolution timed out for {hostname}")
+            fut = _get_dns_executor().submit(_lookup)
+            _DNS_INFLIGHT[key] = fut
+            created_fut = True
+
+    if created_fut:
+        def _clear_inflight(
+            done_fut: concurrent.futures.Future[str],
+            k: tuple[str, int] = key,
+        ) -> None:
+            with _DNS_LOCK:
+                if _DNS_INFLIGHT.get(k) is done_fut:
+                    _DNS_INFLIGHT.pop(k, None)
+
+        fut.add_done_callback(_clear_inflight)
+
+    try:
+        return fut.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        raise TimeoutError(f"DNS resolution timed out for {hostname}") from None
 
 
 class DockPoster:
     """HTTP poster to Negent Console with automatic primary -> fallback failover."""
 
     def __init__(self, primary: str, fallback: str = "", token: str = "", timeout: float = 2.0):
-        self.primary = primary.rstrip("/")
-        self.fallback = fallback.rstrip("/") if fallback else ""
+        self.primary = _validate_base_url(primary)
+        self.fallback = _validate_base_url(fallback) if fallback.strip() else ""
         self.token = token
         self.timeout = timeout
         self._active_url = self.primary
         self._last_primary_retry = 0.0
 
     def _post_url(self, base_url: str, body: dict[str, Any]) -> dict[str, Any]:
-        parsed = urllib.parse.urlparse(base_url)
+        validated = _validate_base_url(base_url)
+        parsed = urllib.parse.urlparse(validated)
+        scheme = parsed.scheme
         host = parsed.hostname or ""
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        default_port = 443 if scheme == "https" else 80
+        port = parsed.port or default_port
         resolved_ip = _resolve_host_bounded(host, port, timeout=min(1.5, self.timeout))
-        netloc = f"{resolved_ip}:{port}" if parsed.port else resolved_ip
-        target_url = urllib.parse.urlunparse((parsed.scheme or "http", netloc, "/api/v1/metrics", "", "", ""))
 
-        headers = {"Content-Type": "application/json"}
-        if host:
-            headers["Host"] = host
+        host_label = _format_host_for_url(host)
+        if scheme == "https":
+            # Keep original hostname intact so TLS SNI and certificate validation work.
+            netloc = f"{host_label}:{port}" if parsed.port else host_label
+        else:
+            resolved_label = _format_host_for_url(resolved_ip)
+            netloc = f"{resolved_label}:{port}" if parsed.port else resolved_label
+        target_url = urllib.parse.urlunparse((scheme, netloc, "/api/v1/metrics", "", "", ""))
+
+        host_header = f"{host_label}:{port}" if (parsed.port and parsed.port != default_port) else host_label
+        headers = {
+            "Content-Type": "application/json",
+            "Host": host_header,
+        }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         req = urllib.request.Request(
@@ -387,7 +547,7 @@ class CinderDockCollector:
         self.loom_url = loom_url.rstrip("/") if loom_url else None
         self.volume = volume
         self.topology_refresh_s = topology_refresh_s
-        self._last_topo = 0.0
+        self._last_topo: float | None = None
         self._topo_cache: dict[str, Any] = {}
         self._loom = LoomMetricsTracker(tok_hold_s=tok_hold_s)
         raw_mem = _run(["sysctl", "-n", "hw.memsize"]).strip()
@@ -395,7 +555,7 @@ class CinderDockCollector:
 
     def sample(self) -> dict[str, Any]:
         now = time.monotonic()
-        if now - self._last_topo >= self.topology_refresh_s:
+        if self._last_topo is None or (now - self._last_topo) >= self.topology_refresh_s:
             tb_txt = _run(["system_profiler", "SPThunderboltDataType"], timeout=6.0)
             pci_txt = _run(["system_profiler", "SPPCIDataType"], timeout=6.0)
             self._topo_cache = parse_tb_and_pcie(tb_txt, pci_txt)
@@ -403,10 +563,10 @@ class CinderDockCollector:
 
         metrics: dict[str, Any] = dict(self._topo_cache)
         metrics["host.mem_pct"] = parse_vm_stat(_run(["vm_stat"]), self.total_mem_bytes)
-        metrics["host.cpu_pct"] = parse_cpu_top(_run(["top", "-l", "1", "-n", "0", "-s", "0"], timeout=5.0))
+        metrics["host.cpu_pct"] = parse_cpu_top(_run(["top", "-l", "2", "-n", "0", "-s", "0"], timeout=5.0))
         metrics["host.disk_io_mbs"] = parse_iostat_mbs(_run(["iostat", "-d", "-c", "2", "-w", "1"], timeout=4.0))
 
-        vol_name, free_gb = parse_df_volume(_run(["df", "-k"]), self.volume)
+        vol_name, free_gb = parse_df_volume(_run(["df", "-Pk"]), self.volume)
         if vol_name:
             metrics["host.disk_name"] = vol_name
             metrics["host.disk_free_gb"] = free_gb
@@ -421,13 +581,14 @@ class CinderDockCollector:
         if self.loom_url:
             st_raw = _http_get_text(self.loom_url + "/v1/status", timeout=1.5)
             prom_raw = _http_get_text(self.loom_url + "/metrics", timeout=1.5)
+            loom_now = time.monotonic()
             st_obj = None
             if st_raw:
                 try:
                     st_obj = json.loads(st_raw)
                 except ValueError:
                     st_obj = None
-            loom_m = self._loom.update(st_obj, prom_raw, now)
+            loom_m = self._loom.update(st_obj, prom_raw, loom_now)
             metrics.update(loom_m)
 
         return metrics
@@ -459,6 +620,7 @@ def main(argv=None) -> None:
     backoff = float(max(1, args.interval))
     last_logged_url = ""
     while True:
+        tick_start = time.monotonic()
         try:
             metrics = collector.sample()
             if args.dry_run:
@@ -479,7 +641,10 @@ def main(argv=None) -> None:
                 raise
             print(f"[cinder-dock-agent] push warning: {exc}", file=sys.stderr, flush=True)
             backoff = min(30.0, backoff * 2.0)
-        time.sleep(backoff)
+        next_tick = tick_start + backoff
+        sleep_s = next_tick - time.monotonic()
+        if sleep_s > 0:
+            time.sleep(sleep_s)
 
 
 if __name__ == "__main__":

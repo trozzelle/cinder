@@ -9,6 +9,8 @@
 #include "cinder_wire.h"
 
 #include <errno.h>
+#include <math.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static int send_all(int fd, const void *buf, size_t len)
@@ -29,8 +32,10 @@ static int send_all(int fd, const void *buf, size_t len)
 				continue;
 			return -1;
 		}
-		if (n == 0)
+		if (n == 0) {
+			errno = ECONNRESET;
 			return -1;
+		}
 		p += (size_t)n;
 		len -= (size_t)n;
 	}
@@ -47,12 +52,74 @@ static int recv_all(int fd, void *buf, size_t len)
 				continue;
 			return -1;
 		}
-		if (n == 0)
+		if (n == 0) {
+			errno = ECONNRESET;
 			return -1;
+		}
 		p += (size_t)n;
 		len -= (size_t)n;
 	}
 	return 0;
+}
+
+static const char *cinder_err_str(int err_code, char *buf, size_t bufsz)
+{
+	if (!buf || bufsz == 0)
+		return "unknown error";
+	if (err_code == 0) {
+		snprintf(buf, bufsz, "ok");
+		return buf;
+	}
+	if (err_code > 0) {
+		snprintf(buf, bufsz, "protocol error (%d)", err_code);
+		return buf;
+	}
+
+	/* Compute unsigned magnitude safely without negating INT32_MIN */
+	uint32_t code = (uint32_t)(-(err_code + 1)) + 1u;
+	const char *msg = NULL;
+	switch (code) {
+	case 1:   msg = "Operation not permitted"; break;
+	case 2:   msg = "No such file or directory"; break;
+	case 4:   msg = "Interrupted system call"; break;
+	case 5:   msg = "Input/output error"; break;
+	case 9:   msg = "Bad file descriptor"; break;
+	case 11:  msg = "Resource temporarily unavailable"; break; /* Linux EAGAIN */
+	case 12:  msg = "Cannot allocate memory"; break;
+	case 13:  msg = "Permission denied"; break;
+	case 14:  msg = "Bad address"; break;
+	case 16:  msg = "Device or resource busy"; break;
+	case 19:  msg = "No such device"; break;
+	case 20:  msg = "Not a directory"; break;
+	case 22:  msg = "Invalid argument"; break;
+	case 25:  msg = "Inappropriate ioctl for device"; break;
+	case 32:  msg = "Broken pipe"; break;
+	case 95:  msg = "Operation not supported"; break;          /* Linux EOPNOTSUPP */
+	case 104: msg = "Connection reset by peer"; break;         /* Linux ECONNRESET */
+	case 110: msg = "Connection timed out"; break;             /* Linux ETIMEDOUT */
+	case 111: msg = "Connection refused"; break;               /* Linux ECONNREFUSED */
+	default:
+		if (code == (uint32_t)EAGAIN)
+			msg = "Resource temporarily unavailable";
+		else if (code == (uint32_t)ECONNRESET)
+			msg = "Connection reset by peer";
+		else if (code == (uint32_t)ETIMEDOUT)
+			msg = "Connection timed out";
+		else if (code == (uint32_t)ECONNREFUSED)
+			msg = "Connection refused";
+		else if (code == (uint32_t)ENAMETOOLONG)
+			msg = "File name too long";
+		else if (code == (uint32_t)EPROTO)
+			msg = "Protocol error";
+		else if (code == (uint32_t)EOPNOTSUPP)
+			msg = "Operation not supported";
+		break;
+	}
+	if (msg)
+		snprintf(buf, bufsz, "%s", msg);
+	else
+		snprintf(buf, bufsz, "error %d", err_code);
+	return buf;
 }
 
 static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *out)
@@ -61,6 +128,10 @@ static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *
 	if (fd < 0)
 		return -errno;
 
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 	struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -101,7 +172,8 @@ static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *
 		close(fd);
 		return -e;
 	}
-	if (rep.magic != CINDER_WIRE_MAGIC || rep.version != CINDER_WIRE_VERSION) {
+	if (rep.magic != CINDER_WIRE_MAGIC || rep.version != CINDER_WIRE_VERSION ||
+	    rep.op != req.op || rep.req_id != req.req_id) {
 		close(fd);
 		return -EPROTO;
 	}
@@ -118,6 +190,8 @@ static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *
 		close(fd);
 		return -e;
 	}
+	out->product_name[sizeof(out->product_name) - 1] = '\0';
+	out->client_names[sizeof(out->client_names) - 1] = '\0';
 	close(fd);
 	return 0;
 }
@@ -137,16 +211,39 @@ static void print_json_escaped(const char *s, size_t max_len)
 	putchar('"');
 }
 
+static void print_json_opt_u32(const char *key, bool valid, uint32_t val)
+{
+	if (valid)
+		printf(",\"%s\":%u", key, val);
+	else
+		printf(",\"%s\":null", key);
+}
+
+static void print_json_opt_u64(const char *key, bool valid, uint64_t val)
+{
+	if (valid)
+		printf(",\"%s\":%llu", key, (unsigned long long)val);
+	else
+		printf(",\"%s\":null", key);
+}
+
+static void print_json_opt_f1(const char *key, bool valid, double val)
+{
+	if (valid)
+		printf(",\"%s\":%.1f", key, val);
+	else
+		printf(",\"%s\":null", key);
+}
+
 static void print_json(const struct cinder_telemetry_resp *t)
 {
-	double vram_pct = 0.0;
-	if ((t->sensor_valid_mask & CINDER_SENSOR_MEM_VALID) && t->vram_total_bytes > 0) {
-		vram_pct = (double)t->vram_used_bytes * 100.0 / (double)t->vram_total_bytes;
-	}
+	uint32_t mask = t->sensor_valid_mask;
+	bool mem_valid = (mask & CINDER_SENSOR_MEM_VALID) != 0;
+	double vram_pct = (mem_valid && t->vram_total_bytes > 0)
+			      ? (double)t->vram_used_bytes * 100.0 / (double)t->vram_total_bytes
+			      : 0.0;
 
-	printf("{");
-	printf("\"ok\":true");
-	printf(",\"product_name\":");
+	printf("{\"ok\":true,\"product_name\":");
 	print_json_escaped(t->product_name, sizeof(t->product_name));
 	printf(",\"pci_id\":\"%04x:%04x\",\"revision\":\"0x%02x\"",
 	       t->vendor_id, t->device_id, t->revision_id);
@@ -155,43 +252,20 @@ static void print_json(const struct cinder_telemetry_resp *t)
 	printf(",\"client_names\":");
 	print_json_escaped(t->client_names, sizeof(t->client_names));
 
-	if (t->sensor_valid_mask & CINDER_SENSOR_TEMP_VALID)
-		printf(",\"gpu_temp_c\":%.1f", (double)t->gpu_temp_mc / 1000.0);
-	else
-		printf(",\"gpu_temp_c\":null");
+	print_json_opt_f1("gpu_temp_c", (mask & CINDER_SENSOR_TEMP_VALID) != 0,
+			  (double)t->gpu_temp_mc / 1000.0);
+	print_json_opt_u32("gpu_load_pct", (mask & CINDER_SENSOR_LOAD_VALID) != 0, t->gpu_load_pct);
+	print_json_opt_u32("gpu_power_w", (mask & CINDER_SENSOR_POWER_VALID) != 0, t->gpu_power_w);
+	print_json_opt_u32("gfx_sclk_mhz", (mask & CINDER_SENSOR_SCLK_VALID) != 0, t->gfx_sclk_mhz);
+	print_json_opt_u32("gfx_mclk_mhz", (mask & CINDER_SENSOR_MCLK_VALID) != 0, t->gfx_mclk_mhz);
+	print_json_opt_u32("vddgfx_mv", (mask & CINDER_SENSOR_VDDGFX_VALID) != 0, t->vddgfx_mv);
 
-	if (t->sensor_valid_mask & CINDER_SENSOR_LOAD_VALID)
-		printf(",\"gpu_load_pct\":%u", t->gpu_load_pct);
-	else
-		printf(",\"gpu_load_pct\":null");
+	print_json_opt_u64("vram_total_bytes", mem_valid, t->vram_total_bytes);
+	print_json_opt_u64("vram_used_bytes", mem_valid, t->vram_used_bytes);
+	print_json_opt_f1("vram_pct", mem_valid, vram_pct);
+	print_json_opt_u64("gtt_total_bytes", mem_valid, t->gtt_total_bytes);
+	print_json_opt_u64("gtt_used_bytes", mem_valid, t->gtt_used_bytes);
 
-	if (t->sensor_valid_mask & CINDER_SENSOR_POWER_VALID)
-		printf(",\"gpu_power_w\":%u", t->gpu_power_w);
-	else
-		printf(",\"gpu_power_w\":null");
-
-	if (t->sensor_valid_mask & CINDER_SENSOR_SCLK_VALID)
-		printf(",\"gfx_sclk_mhz\":%u", t->gfx_sclk_mhz);
-	else
-		printf(",\"gfx_sclk_mhz\":null");
-
-	if (t->sensor_valid_mask & CINDER_SENSOR_MCLK_VALID)
-		printf(",\"gfx_mclk_mhz\":%u", t->gfx_mclk_mhz);
-	else
-		printf(",\"gfx_mclk_mhz\":null");
-
-	if (t->sensor_valid_mask & CINDER_SENSOR_VDDGFX_VALID)
-		printf(",\"vddgfx_mv\":%u", t->vddgfx_mv);
-	else
-		printf(",\"vddgfx_mv\":null");
-
-	printf(",\"vram_total_bytes\":%llu,\"vram_used_bytes\":%llu,\"vram_pct\":%.1f",
-	       (unsigned long long)t->vram_total_bytes,
-	       (unsigned long long)t->vram_used_bytes,
-	       vram_pct);
-	printf(",\"gtt_total_bytes\":%llu,\"gtt_used_bytes\":%llu",
-	       (unsigned long long)t->gtt_total_bytes,
-	       (unsigned long long)t->gtt_used_bytes);
 	printf(",\"dart_pool_bytes\":%llu,\"dart_used_bytes\":%llu,\"dart_peak_bytes\":%llu",
 	       (unsigned long long)t->dart_pool_bytes,
 	       (unsigned long long)t->dart_used_bytes,
@@ -204,53 +278,60 @@ static void print_json(const struct cinder_telemetry_resp *t)
 	fflush(stdout);
 }
 
+static void print_human_opt_u32(bool valid, uint32_t val, const char *unit)
+{
+	if (valid)
+		printf("%u%s", val, unit);
+	else
+		printf("--%s", unit);
+}
+
+static void print_human_opt_f1(bool valid, double val, const char *unit)
+{
+	if (valid)
+		printf("%.1f%s", val, unit);
+	else
+		printf("--%s", unit);
+}
+
 static void print_human(const struct cinder_telemetry_resp *t)
 {
 	const double gib = 1024.0 * 1024.0 * 1024.0;
 	const double mib = 1024.0 * 1024.0;
-	double vram_pct = t->vram_total_bytes > 0
-			      ? (double)t->vram_used_bytes * 100.0 / (double)t->vram_total_bytes
-			      : 0.0;
+	uint32_t mask = t->sensor_valid_mask;
 
 	printf("GPU:     %s (PCI %04x:%04x rev 0x%02x)\n",
 	       t->product_name[0] ? t->product_name : "AMD GPU",
 	       t->vendor_id, t->device_id, t->revision_id);
 
 	printf("Sensors: ");
-	if (t->sensor_valid_mask & CINDER_SENSOR_TEMP_VALID)
-		printf("%.1f C", (double)t->gpu_temp_mc / 1000.0);
-	else
-		printf("-- C");
+	print_human_opt_f1((mask & CINDER_SENSOR_TEMP_VALID) != 0,
+			   (double)t->gpu_temp_mc / 1000.0, " C");
 	printf(" | ");
-	if (t->sensor_valid_mask & CINDER_SENSOR_POWER_VALID)
-		printf("%u W", t->gpu_power_w);
-	else
-		printf("-- W");
+	print_human_opt_u32((mask & CINDER_SENSOR_POWER_VALID) != 0, t->gpu_power_w, " W");
 	printf(" | load ");
-	if (t->sensor_valid_mask & CINDER_SENSOR_LOAD_VALID)
-		printf("%u%%", t->gpu_load_pct);
-	else
-		printf("--%%");
+	print_human_opt_u32((mask & CINDER_SENSOR_LOAD_VALID) != 0, t->gpu_load_pct, "%");
 	printf(" | sclk ");
-	if (t->sensor_valid_mask & CINDER_SENSOR_SCLK_VALID)
-		printf("%u MHz", t->gfx_sclk_mhz);
-	else
-		printf("-- MHz");
+	print_human_opt_u32((mask & CINDER_SENSOR_SCLK_VALID) != 0, t->gfx_sclk_mhz, " MHz");
 	printf(" | mclk ");
-	if (t->sensor_valid_mask & CINDER_SENSOR_MCLK_VALID)
-		printf("%u MHz", t->gfx_mclk_mhz);
-	else
-		printf("-- MHz");
-	if (t->sensor_valid_mask & CINDER_SENSOR_VDDGFX_VALID)
+	print_human_opt_u32((mask & CINDER_SENSOR_MCLK_VALID) != 0, t->gfx_mclk_mhz, " MHz");
+	if (mask & CINDER_SENSOR_VDDGFX_VALID)
 		printf(" | vddgfx %u mV", t->vddgfx_mv);
 	printf("\n");
 
-	printf("VRAM:    %.2f / %.2f GiB (%.1f%%) | GTT: %.2f / %.2f GiB\n",
-	       (double)t->vram_used_bytes / gib,
-	       (double)t->vram_total_bytes / gib,
-	       vram_pct,
-	       (double)t->gtt_used_bytes / gib,
-	       (double)t->gtt_total_bytes / gib);
+	if (mask & CINDER_SENSOR_MEM_VALID) {
+		double vram_pct = t->vram_total_bytes > 0
+				      ? (double)t->vram_used_bytes * 100.0 / (double)t->vram_total_bytes
+				      : 0.0;
+		printf("VRAM:    %.2f / %.2f GiB (%.1f%%) | GTT: %.2f / %.2f GiB\n",
+		       (double)t->vram_used_bytes / gib,
+		       (double)t->vram_total_bytes / gib,
+		       vram_pct,
+		       (double)t->gtt_used_bytes / gib,
+		       (double)t->gtt_total_bytes / gib);
+	} else {
+		printf("VRAM:    -- | GTT: --\n");
+	}
 
 	printf("DART:    %.1f / %.1f MiB (peak %.1f MiB, allocs=%llu frees=%llu, IH=%llu)\n",
 	       (double)t->dart_used_bytes / mib,
@@ -273,6 +354,22 @@ static void print_human(const struct cinder_telemetry_resp *t)
 	fflush(stdout);
 }
 
+static void sleep_seconds(double sec)
+{
+	struct timespec ts;
+	time_t whole = (time_t)sec;
+	long nsec = (long)((sec - (double)whole) * 1000000000.0);
+	if (nsec < 0)
+		nsec = 0;
+	if (nsec >= 1000000000L) {
+		whole += 1;
+		nsec -= 1000000000L;
+	}
+	ts.tv_sec = whole;
+	ts.tv_nsec = nsec;
+	(void)nanosleep(&ts, NULL);
+}
+
 static void usage(const char *argv0)
 {
 	fprintf(stderr, "Usage: %s [--socket PATH] [--json] [--watch [SEC]]\n", argv0);
@@ -280,6 +377,8 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+	signal(SIGPIPE, SIG_IGN);
+
 	const char *sock_path = getenv("CINDER_SOCKET");
 	if (!sock_path || !sock_path[0])
 		sock_path = CINDER_DEFAULT_SOCK_PATH;
@@ -296,9 +395,22 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--watch") == 0) {
 			watch = true;
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
-				interval_s = strtod(argv[++i], NULL);
-				if (interval_s < 0.2)
-					interval_s = 0.2;
+				const char *arg = argv[++i];
+				char *endptr = NULL;
+				errno = 0;
+				double val = strtod(arg, &endptr);
+				if (errno == ERANGE || endptr == arg || *endptr != '\0' ||
+				    !isfinite(val) || val <= 0.0) {
+					fprintf(stderr,
+						"cinder-stat: invalid --watch interval: %s\n", arg);
+					usage(argv[0]);
+					return 2;
+				}
+				if (val < 0.2)
+					val = 0.2;
+				else if (val > 3600.0)
+					val = 3600.0;
+				interval_s = val;
 			}
 		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
 			usage(argv[0]);
@@ -314,12 +426,18 @@ int main(int argc, char **argv)
 		memset(&t, 0, sizeof(t));
 		int r = query_telemetry(sock_path, &t);
 		if (r != 0) {
+			char errbuf[128];
+			const char *emsg = cinder_err_str(r, errbuf, sizeof(errbuf));
 			if (as_json) {
-				printf("{\"ok\":false,\"error\":\"%s\",\"socket\":\"%s\"}\n",
-				       strerror(-r), sock_path);
+				printf("{\"ok\":false,\"error\":");
+				print_json_escaped(emsg, strlen(emsg));
+				printf(",\"socket\":");
+				print_json_escaped(sock_path, strlen(sock_path));
+				printf("}\n");
+				fflush(stdout);
 			} else {
 				fprintf(stderr, "cinder-stat: failed to query %s: %s\n",
-					sock_path, strerror(-r));
+					sock_path, emsg);
 			}
 			if (!watch)
 				return 1;
@@ -332,7 +450,7 @@ int main(int argc, char **argv)
 				print_human(&t);
 		}
 		if (watch)
-			usleep((useconds_t)(interval_s * 1000000.0));
+			sleep_seconds(interval_s);
 	} while (watch);
 
 	return 0;
