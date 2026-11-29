@@ -3,7 +3,7 @@ MLG_DIR ?= third_party/mac_linuxgpu
 MLG_LIB := $(MLG_DIR)/build-cinder/libmacamgdu-cinder.a
 MLG_INC := $(MLG_DIR)/linuxu/headers
 
-CFLAGS := -O2 -Wall -Wextra -std=gnu11 -Isrc -I$(MLG_INC)
+CFLAGS := -O2 -g -Wall -Wextra -std=gnu11 -Isrc -I$(MLG_INC)
 LDFLAGS := -framework IOKit -framework CoreFoundation -lpthread
 
 .PHONY: all lib-cinder probe clean

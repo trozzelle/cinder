@@ -28,9 +28,12 @@ struct cinder_bridge_stats {
 	uint64_t dart_free_count;
 	uint64_t irq_poll_ticks;
 	uint64_t irq_handled_count;
+	uint64_t bar0_trap_reads;
+	uint64_t bar0_trap_writes;
 };
 
 int  cinder_bridge_open(const struct cinder_bridge_config *cfg);
+int  cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr);
 int  cinder_bridge_start_irq_poller(void);
 void cinder_bridge_stop_irq_poller(void);
 void cinder_bridge_get_stats(struct cinder_bridge_stats *out);
