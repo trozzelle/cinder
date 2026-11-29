@@ -62,71 +62,98 @@ static int recv_all(int fd, void *buf, size_t len)
 	return 0;
 }
 
-static const char *cinder_err_str(int err_code, char *buf, size_t bufsz)
+struct cinder_query_err {
+	bool    is_wire;
+	int32_t code; /* local macOS errno (is_wire=false) or wire rep.status (is_wire=true) */
+};
+
+static const char *cinder_err_str(struct cinder_query_err err, char *buf, size_t bufsz)
 {
 	if (!buf || bufsz == 0)
 		return "unknown error";
-	if (err_code == 0) {
+	if (err.code == 0) {
 		snprintf(buf, bufsz, "ok");
 		return buf;
 	}
-	if (err_code > 0) {
-		snprintf(buf, bufsz, "protocol error (%d)", err_code);
+
+	if (!err.is_wire) {
+		buf[0] = '\0';
+		if (strerror_r((int)err.code, buf, bufsz) != 0 || !buf[0])
+			snprintf(buf, bufsz, "local error %d", (int)err.code);
+		return buf;
+	}
+
+	if (err.code > 0) {
+		snprintf(buf, bufsz, "wire protocol error (%d)", (int)err.code);
 		return buf;
 	}
 
 	/* Compute unsigned magnitude safely without negating INT32_MIN */
-	uint32_t code = (uint32_t)(-(err_code + 1)) + 1u;
+	uint32_t lx_err = (uint32_t)(-(err.code + 1)) + 1u;
 	const char *msg = NULL;
-	switch (code) {
+	switch (lx_err) {
 	case 1:   msg = "Operation not permitted"; break;
 	case 2:   msg = "No such file or directory"; break;
 	case 4:   msg = "Interrupted system call"; break;
 	case 5:   msg = "Input/output error"; break;
+	case 6:   msg = "No such device or address"; break;
+	case 7:   msg = "Argument list too long"; break;
 	case 9:   msg = "Bad file descriptor"; break;
 	case 11:  msg = "Resource temporarily unavailable"; break; /* Linux EAGAIN */
 	case 12:  msg = "Cannot allocate memory"; break;
 	case 13:  msg = "Permission denied"; break;
 	case 14:  msg = "Bad address"; break;
 	case 16:  msg = "Device or resource busy"; break;
+	case 17:  msg = "File exists"; break;
 	case 19:  msg = "No such device"; break;
 	case 20:  msg = "Not a directory"; break;
 	case 22:  msg = "Invalid argument"; break;
 	case 25:  msg = "Inappropriate ioctl for device"; break;
+	case 28:  msg = "No space left on device"; break;
 	case 32:  msg = "Broken pipe"; break;
+	case 35:  msg = "Resource deadlock avoided"; break;        /* Linux EDEADLK */
+	case 36:  msg = "File name too long"; break;               /* Linux ENAMETOOLONG */
+	case 38:  msg = "Function not implemented"; break;         /* Linux ENOSYS */
+	case 71:  msg = "Protocol error"; break;                   /* Linux EPROTO */
 	case 95:  msg = "Operation not supported"; break;          /* Linux EOPNOTSUPP */
 	case 104: msg = "Connection reset by peer"; break;         /* Linux ECONNRESET */
 	case 110: msg = "Connection timed out"; break;             /* Linux ETIMEDOUT */
 	case 111: msg = "Connection refused"; break;               /* Linux ECONNREFUSED */
-	default:
-		if (code == (uint32_t)EAGAIN)
-			msg = "Resource temporarily unavailable";
-		else if (code == (uint32_t)ECONNRESET)
-			msg = "Connection reset by peer";
-		else if (code == (uint32_t)ETIMEDOUT)
-			msg = "Connection timed out";
-		else if (code == (uint32_t)ECONNREFUSED)
-			msg = "Connection refused";
-		else if (code == (uint32_t)ENAMETOOLONG)
-			msg = "File name too long";
-		else if (code == (uint32_t)EPROTO)
-			msg = "Protocol error";
-		else if (code == (uint32_t)EOPNOTSUPP)
-			msg = "Operation not supported";
-		break;
+	case 125: msg = "Operation canceled"; break;               /* Linux ECANCELED */
+	default:  break;
 	}
 	if (msg)
 		snprintf(buf, bufsz, "%s", msg);
 	else
-		snprintf(buf, bufsz, "error %d", err_code);
+		snprintf(buf, bufsz, "daemon error %d", (int)err.code);
 	return buf;
 }
 
-static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *out)
+static struct cinder_query_err query_telemetry(const char *sock_path,
+					       struct cinder_telemetry_resp *out)
 {
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0)
-		return -errno;
+	struct cinder_query_err err = { .is_wire = false, .code = 0 };
+	int fd = -1;
+
+	if (!sock_path || !sock_path[0]) {
+		err.code = EINVAL;
+		goto out;
+	}
+
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+		err.code = ENAMETOOLONG;
+		goto out;
+	}
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+
+	fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) {
+		err.code = errno ? errno : EIO;
+		goto out;
+	}
 
 #ifdef SO_NOSIGPIPE
 	int one = 1;
@@ -136,19 +163,9 @@ static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-	struct sockaddr_un addr;
-	memset(&addr, 0, sizeof(addr));
-	addr.sun_family = AF_UNIX;
-	if (strlen(sock_path) >= sizeof(addr.sun_path)) {
-		close(fd);
-		return -ENAMETOOLONG;
-	}
-	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-		int e = errno;
-		close(fd);
-		return -e;
+		err.code = errno ? errno : EIO;
+		goto out;
 	}
 
 	struct cinder_msg_hdr req = {
@@ -161,39 +178,40 @@ static int query_telemetry(const char *sock_path, struct cinder_telemetry_resp *
 		.status      = 0,
 	};
 	if (send_all(fd, &req, sizeof(req)) != 0) {
-		int e = errno ? errno : EIO;
-		close(fd);
-		return -e;
+		err.code = errno ? errno : EIO;
+		goto out;
 	}
 
 	struct cinder_msg_hdr rep;
 	if (recv_all(fd, &rep, sizeof(rep)) != 0) {
-		int e = errno ? errno : EIO;
-		close(fd);
-		return -e;
+		err.code = errno ? errno : EIO;
+		goto out;
 	}
 	if (rep.magic != CINDER_WIRE_MAGIC || rep.version != CINDER_WIRE_VERSION ||
 	    rep.op != req.op || rep.req_id != req.req_id) {
-		close(fd);
-		return -EPROTO;
+		err.code = EPROTO;
+		goto out;
 	}
 	if (rep.status != 0) {
-		close(fd);
-		return rep.status;
+		err.is_wire = true;
+		err.code = rep.status;
+		goto out;
 	}
 	if (rep.payload_len < sizeof(*out)) {
-		close(fd);
-		return -EPROTO;
+		err.code = EPROTO;
+		goto out;
 	}
 	if (recv_all(fd, out, sizeof(*out)) != 0) {
-		int e = errno ? errno : EIO;
-		close(fd);
-		return -e;
+		err.code = errno ? errno : EIO;
+		goto out;
 	}
 	out->product_name[sizeof(out->product_name) - 1] = '\0';
 	out->client_names[sizeof(out->client_names) - 1] = '\0';
-	close(fd);
-	return 0;
+
+out:
+	if (fd >= 0)
+		close(fd);
+	return err;
 }
 
 static void print_json_escaped(const char *s, size_t max_len)
@@ -424,8 +442,8 @@ int main(int argc, char **argv)
 	do {
 		struct cinder_telemetry_resp t;
 		memset(&t, 0, sizeof(t));
-		int r = query_telemetry(sock_path, &t);
-		if (r != 0) {
+		struct cinder_query_err r = query_telemetry(sock_path, &t);
+		if (r.code != 0) {
 			char errbuf[128];
 			const char *emsg = cinder_err_str(r, errbuf, sizeof(errbuf));
 			if (as_json) {

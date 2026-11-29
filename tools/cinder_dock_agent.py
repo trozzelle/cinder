@@ -16,6 +16,7 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
 import socket
 import subprocess
@@ -72,19 +73,19 @@ def parse_cpu_top(top_text: str) -> float:
     return round(min(100.0, float(user_pct) + float(sys_pct)), 1)
 
 
+_DF_LINE_RE = re.compile(r"\s+\d+\s+\d+\s+(\d+)\s+\d+%\s+(.+)$")
+
+
 def parse_df_volume(df_text: str, vol_path: str | None = None) -> tuple[str, float]:
     for line in df_text.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) < 6:
+        m = _DF_LINE_RE.search(line.rstrip())
+        if not m:
             continue
-        mount = " ".join(parts[5:])
+        avail_kb = int(m.group(1))
+        mount = m.group(2)
         if vol_path and mount != vol_path:
             continue
         if not vol_path and not mount.startswith("/Volumes/"):
-            continue
-        try:
-            avail_kb = int(parts[3])
-        except ValueError:
             continue
         name = Path(mount).name or "/"
         return name, round(avail_kb / (1024 * 1024), 1)
@@ -118,39 +119,33 @@ def _tb_marker_window(tb_text: str, idx: int, radius: int = 200) -> str:
         pos += len(ln)
 
     cur_line = lines[line_idx]
-    cur_stripped = cur_line.strip()
     cur_indent = len(cur_line) - len(cur_line.lstrip())
-    has_section_header = False
+    is_cur_header = cur_line.strip().endswith(":")
 
-    if cur_stripped.endswith(":"):
-        has_section_header = True
-        start_i = line_idx
-        end_i = line_idx + 1
-        while end_i < len(lines):
-            s = lines[end_i].strip()
-            if s and (len(lines[end_i]) - len(lines[end_i].lstrip())) <= cur_indent:
-                break
-            end_i += 1
-    else:
-        start_i = line_idx
+    start_i = line_idx
+    if not is_cur_header:
         while start_i > 0:
             prev = lines[start_i - 1]
-            ps = prev.strip()
-            if ps and (len(prev) - len(prev.lstrip())) < cur_indent:
+            if prev.strip() and (len(prev) - len(prev.lstrip())) < cur_indent:
                 start_i -= 1
                 break
             start_i -= 1
-        header_line = lines[start_i]
-        has_section_header = header_line.strip().endswith(":")
-        header_indent = len(header_line) - len(header_line.lstrip()) if has_section_header else cur_indent
-        end_i = line_idx + 1
-        while end_i < len(lines):
-            s = lines[end_i].strip()
-            if s:
-                ind = len(lines[end_i]) - len(lines[end_i].lstrip())
-                if ind <= header_indent and (header_indent < cur_indent or s.endswith(":")):
-                    break
-            end_i += 1
+
+    header_line = lines[start_i]
+    has_section_header = is_cur_header or header_line.strip().endswith(":")
+    header_indent = (
+        len(header_line) - len(header_line.lstrip()) if has_section_header else cur_indent
+    )
+    stop_on_any = is_cur_header or header_indent < cur_indent
+
+    end_i = line_idx + 1
+    while end_i < len(lines):
+        s = lines[end_i].strip()
+        if s:
+            ind = len(lines[end_i]) - len(lines[end_i].lstrip())
+            if ind <= header_indent and (stop_on_any or s.endswith(":")):
+                break
+        end_i += 1
 
     sec_start = sum(len(ln) for ln in lines[:start_i])
     sec_end = sum(len(ln) for ln in lines[:end_i])
@@ -262,31 +257,81 @@ def parse_cinder_stat_json(raw_json: str) -> dict[str, Any]:
     return out
 
 
+def _safe_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+
 class LoomMetricsTracker:
     """Tracks loom-serve /v1/status + /metrics across polls to compute live tok/s."""
 
     def __init__(self, tok_hold_s: float = 4.0):
         self.tok_hold_s = tok_hold_s
+        self._reset()
+
+    def _reset(self) -> None:
         self._prev_ts: float | None = None
         self._prev_out_tokens: float | None = None
         self._prev_req_dur_sum: float | None = None
         self._last_nonzero_tok_s: float = 0.0
         self._last_nonzero_ts: float = 0.0
 
-    def _reset(self) -> None:
-        self._prev_ts = None
-        self._prev_out_tokens = None
-        self._prev_req_dur_sum = None
-        self._last_nonzero_tok_s = 0.0
-        self._last_nonzero_ts = 0.0
+    def _compute_tok_s(
+        self,
+        out_tokens: float | None,
+        req_dur_sum: float | None,
+        active_reqs: int,
+        now: float,
+    ) -> float:
+        if out_tokens is None:
+            return 0.0
 
-    def update(self, status_obj: dict[str, Any] | None, prom_text: str | None, now: float) -> dict[str, Any]:
-        if status_obj is None and prom_text is None:
+        tok_s = 0.0
+        if self._prev_ts is not None and self._prev_out_tokens is not None:
+            dt = max(0.05, now - self._prev_ts)
+            d_tok = out_tokens - self._prev_out_tokens
+            if d_tok < 0:
+                # Counter reset (e.g. loom-serve restarted): clear held rate and re-baseline.
+                self._last_nonzero_tok_s = 0.0
+                self._last_nonzero_ts = 0.0
+            elif d_tok > 0:
+                d_dur = 0.0
+                if req_dur_sum is not None and self._prev_req_dur_sum is not None:
+                    d_dur = max(0.0, req_dur_sum - self._prev_req_dur_sum)
+                # For fast sub-interval completions, prefer server request duration if shorter than dt.
+                denom = d_dur if (active_reqs == 0 and 0.01 < d_dur < dt) else dt
+                tok_s = round(d_tok / denom, 1)
+                self._last_nonzero_tok_s = tok_s
+                self._last_nonzero_ts = now
+            elif active_reqs > 0 and self._last_nonzero_tok_s > 0:
+                tok_s = self._last_nonzero_tok_s
+            elif self._last_nonzero_tok_s > 0 and (now - self._last_nonzero_ts) <= self.tok_hold_s:
+                tok_s = self._last_nonzero_tok_s
+            else:
+                self._last_nonzero_tok_s = 0.0
+
+        self._prev_ts = now
+        self._prev_out_tokens = out_tokens
+        self._prev_req_dur_sum = req_dur_sum
+        return tok_s
+
+    def update(self, status_obj: Any, prom_text: str | None, now: float) -> dict[str, Any]:
+        valid_models: list[Any] | None = None
+        if isinstance(status_obj, dict) and isinstance(status_obj.get("data"), list):
+            models = status_obj["data"]
+            if not models or isinstance(models[0], dict):
+                valid_models = models
+
+        if valid_models is None and prom_text is None:
             self._reset()
             return {}
 
         prom = parse_prometheus_metrics(prom_text or "")
-        if status_obj is None and not any(k.startswith("loom_serve_") for k in prom):
+        if valid_models is None and not any(k.startswith("loom_serve_") for k in prom):
             self._reset()
             return {}
 
@@ -297,17 +342,17 @@ class LoomMetricsTracker:
         active_reqs = 0
         queued_reqs = 0
 
-        if isinstance(status_obj, dict):
-            models = status_obj.get("data") or []
-            if models:
-                m0 = models[0]
-                model_id = str(m0.get("id") or "")
-                loom = m0.get("loom") or {}
+        if valid_models:
+            m0 = valid_models[0]
+            model_id = str(m0.get("id") or "")
+            loom = m0.get("loom")
+            if isinstance(loom, dict):
                 registration = str(loom.get("registration") or "")
-                st = loom.get("status") or {}
-                phase = str(st.get("phase") or "")
-                active_reqs = int(st.get("active_requests") or 0)
-                queued_reqs = int(st.get("queued_requests") or 0)
+                st = loom.get("status")
+                if isinstance(st, dict):
+                    phase = str(st.get("phase") or "")
+                    active_reqs = _safe_int(st.get("active_requests"))
+                    queued_reqs = _safe_int(st.get("queued_requests"))
 
         out_tokens = prom.get("loom_serve_server_output_tokens_total")
         if out_tokens is None:
@@ -316,37 +361,9 @@ class LoomMetricsTracker:
         if req_dur_sum is None:
             req_dur_sum = prom.get("loom_serve_model_request_duration_seconds_sum")
         if active_reqs == 0 and prom.get("loom_serve_model_active_requests"):
-            active_reqs = int(prom["loom_serve_model_active_requests"])
+            active_reqs = _safe_int(prom["loom_serve_model_active_requests"])
 
-        tok_s = 0.0
-        if out_tokens is not None:
-            if self._prev_ts is not None and self._prev_out_tokens is not None:
-                dt = max(0.05, now - self._prev_ts)
-                d_tok = out_tokens - self._prev_out_tokens
-                if d_tok < 0:
-                    # Counter reset (e.g. loom-serve restarted): clear held rate and re-baseline.
-                    self._last_nonzero_tok_s = 0.0
-                    self._last_nonzero_ts = 0.0
-                    tok_s = 0.0
-                else:
-                    d_dur = 0.0
-                    if req_dur_sum is not None and self._prev_req_dur_sum is not None:
-                        d_dur = max(0.0, req_dur_sum - self._prev_req_dur_sum)
-                    if d_tok > 0:
-                        # For fast sub-interval completions, prefer server request duration if shorter than dt.
-                        denom = d_dur if (active_reqs == 0 and 0.01 < d_dur < dt) else dt
-                        tok_s = round(d_tok / denom, 1)
-                        self._last_nonzero_tok_s = tok_s
-                        self._last_nonzero_ts = now
-                    elif active_reqs > 0 and self._last_nonzero_tok_s > 0:
-                        tok_s = self._last_nonzero_tok_s
-                    elif self._last_nonzero_tok_s > 0 and (now - self._last_nonzero_ts) <= self.tok_hold_s:
-                        tok_s = self._last_nonzero_tok_s
-                    else:
-                        self._last_nonzero_tok_s = 0.0
-            self._prev_ts = now
-            self._prev_out_tokens = out_tokens
-            self._prev_req_dur_sum = req_dur_sum
+        tok_s = self._compute_tok_s(out_tokens, req_dur_sum, active_reqs, now)
 
         if model_id:
             out["inf.model"] = shorten_model_name(model_id)
@@ -369,19 +386,77 @@ class LoomMetricsTracker:
 
 
 _DNS_CACHE_TTL_S = 30.0
+_DNS_WORKERS = 2
 _DNS_LOCK = threading.Lock()
 _DNS_CACHE: dict[tuple[str, int], tuple[str, float]] = {}
 _DNS_INFLIGHT: dict[tuple[str, int], concurrent.futures.Future[str]] = {}
-_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_DNS_QUEUE: queue.Queue[tuple[str, int, concurrent.futures.Future[str]]] = queue.Queue()
+_DNS_THREADS: list[threading.Thread] = []
+
+_MAX_DOCK_RESP_BYTES = 64 * 1024
+_MAX_LOOM_RESP_BYTES = 1024 * 1024
 
 
-def _get_dns_executor() -> concurrent.futures.ThreadPoolExecutor:
-    global _DNS_EXECUTOR
-    if _DNS_EXECUTOR is None:
-        _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="dock-dns"
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def _refuse(self, req, fp, code, msg, headers):
+        if fp is not None:
+            fp.close()
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, None)
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._refuse(req, fp, code, msg, headers)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        self._refuse(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_DOCK_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _dns_worker() -> None:
+    while True:
+        hostname, port, fut = _DNS_QUEUE.get()
+        key = (hostname, port)
+        try:
+            infos = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            if not infos:
+                raise socket.gaierror(f"No address info for {hostname}")
+            ip = ""
+            for fam, _, _, _, sockaddr in infos:
+                if fam == socket.AF_INET:
+                    ip = str(sockaddr[0])
+                    break
+            if not ip:
+                ip = str(infos[0][4][0])
+            with _DNS_LOCK:
+                _DNS_CACHE[key] = (ip, time.monotonic() + _DNS_CACHE_TTL_S)
+                if _DNS_INFLIGHT.get(key) is fut:
+                    _DNS_INFLIGHT.pop(key, None)
+            if not fut.done():
+                fut.set_result(ip)
+        except Exception as exc:
+            with _DNS_LOCK:
+                if _DNS_INFLIGHT.get(key) is fut:
+                    _DNS_INFLIGHT.pop(key, None)
+            if not fut.done():
+                fut.set_exception(exc)
+        finally:
+            _DNS_QUEUE.task_done()
+
+
+def _ensure_dns_workers_locked() -> None:
+    # Caller must hold _DNS_LOCK. Daemon threads avoid ThreadPoolExecutor's atexit join hang.
+    _DNS_THREADS[:] = [t for t in _DNS_THREADS if t.is_alive()]
+    while len(_DNS_THREADS) < _DNS_WORKERS:
+        t = threading.Thread(
+            target=_dns_worker,
+            name=f"dock-dns-{len(_DNS_THREADS)}",
+            daemon=True,
         )
-    return _DNS_EXECUTOR
+        t.start()
+        _DNS_THREADS.append(t)
 
 
 def _format_host_for_url(host: str) -> str:
@@ -393,11 +468,11 @@ def _format_host_for_url(host: str) -> str:
     return host
 
 
-def _validate_base_url(url: str) -> str:
+def _validate_base_url(url: str, label: str = "URL") -> str:
     cleaned = url.strip().rstrip("/")
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError(f"Invalid dock URL (must use http:// or https:// with a host): {url!r}")
+        raise ValueError(f"Invalid {label} (must use http:// or https:// with a host): {url!r}")
     _ = parsed.port
     return cleaned
 
@@ -412,42 +487,16 @@ def _resolve_host_bounded(hostname: str, port: int, timeout: float = 1.5) -> str
 
     key = (hostname, port)
     now = time.monotonic()
-    created_fut = False
     with _DNS_LOCK:
         cached = _DNS_CACHE.get(key)
         if cached is not None and cached[1] > now:
             return cached[0]
         fut = _DNS_INFLIGHT.get(key)
         if fut is None or fut.done():
-            def _lookup() -> str:
-                infos = socket.getaddrinfo(hostname, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
-                if not infos:
-                    raise socket.gaierror(f"No address info for {hostname}")
-                ip = ""
-                for fam, _, _, _, sockaddr in infos:
-                    if fam == socket.AF_INET:
-                        ip = str(sockaddr[0])
-                        break
-                if not ip:
-                    ip = str(infos[0][4][0])
-                with _DNS_LOCK:
-                    _DNS_CACHE[key] = (ip, time.monotonic() + _DNS_CACHE_TTL_S)
-                return ip
-
-            fut = _get_dns_executor().submit(_lookup)
+            _ensure_dns_workers_locked()
+            fut = concurrent.futures.Future()
             _DNS_INFLIGHT[key] = fut
-            created_fut = True
-
-    if created_fut:
-        def _clear_inflight(
-            done_fut: concurrent.futures.Future[str],
-            k: tuple[str, int] = key,
-        ) -> None:
-            with _DNS_LOCK:
-                if _DNS_INFLIGHT.get(k) is done_fut:
-                    _DNS_INFLIGHT.pop(k, None)
-
-        fut.add_done_callback(_clear_inflight)
+            _DNS_QUEUE.put((hostname, port, fut))
 
     try:
         return fut.result(timeout=timeout)
@@ -459,16 +508,22 @@ class DockPoster:
     """HTTP poster to Negent Console with automatic primary -> fallback failover."""
 
     def __init__(self, primary: str, fallback: str = "", token: str = "", timeout: float = 2.0):
-        self.primary = _validate_base_url(primary)
-        self.fallback = _validate_base_url(fallback) if fallback.strip() else ""
+        self.primary = _validate_base_url(primary, label="dock URL")
+        self.fallback = _validate_base_url(fallback, label="dock URL") if fallback.strip() else ""
+        self._parsed_urls: dict[str, urllib.parse.ParseResult] = {
+            self.primary: urllib.parse.urlparse(self.primary),
+        }
+        if self.fallback:
+            self._parsed_urls[self.fallback] = urllib.parse.urlparse(self.fallback)
         self.token = token
         self.timeout = timeout
         self._active_url = self.primary
         self._last_primary_retry = 0.0
 
     def _post_url(self, base_url: str, body: dict[str, Any]) -> dict[str, Any]:
-        validated = _validate_base_url(base_url)
-        parsed = urllib.parse.urlparse(validated)
+        parsed = self._parsed_urls.get(base_url)
+        if parsed is None:
+            parsed = urllib.parse.urlparse(_validate_base_url(base_url, label="dock URL"))
         scheme = parsed.scheme
         host = parsed.hostname or ""
         default_port = 443 if scheme == "https" else 80
@@ -476,12 +531,9 @@ class DockPoster:
         resolved_ip = _resolve_host_bounded(host, port, timeout=min(1.5, self.timeout))
 
         host_label = _format_host_for_url(host)
-        if scheme == "https":
-            # Keep original hostname intact so TLS SNI and certificate validation work.
-            netloc = f"{host_label}:{port}" if parsed.port else host_label
-        else:
-            resolved_label = _format_host_for_url(resolved_ip)
-            netloc = f"{resolved_label}:{port}" if parsed.port else resolved_label
+        # Keep original hostname intact for HTTPS so TLS SNI and certificate validation work.
+        connect_label = host_label if scheme == "https" else _format_host_for_url(resolved_ip)
+        netloc = f"{connect_label}:{port}" if parsed.port else connect_label
         target_url = urllib.parse.urlunparse((scheme, netloc, "/api/v1/metrics", "", "", ""))
 
         host_header = f"{host_label}:{port}" if (parsed.port and parsed.port != default_port) else host_label
@@ -497,19 +549,24 @@ class DockPoster:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with _DOCK_OPENER.open(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read(_MAX_DOCK_RESP_BYTES).decode("utf-8"))
 
     def push(self, metrics: dict[str, Any], ttl_s: int = 10) -> tuple[dict[str, Any], str]:
         body = {"ttl_s": ttl_s, "metrics": metrics}
         now = time.monotonic()
-        # Periodically retry primary (e.g. mDNS hostname) when running on fallback IP.
-        candidates = [self._active_url]
-        if self._active_url != self.primary and (now - self._last_primary_retry) >= 60.0:
-            candidates = [self.primary, self._active_url]
-            self._last_primary_retry = now
-        elif self.fallback and self.fallback not in candidates:
-            candidates.append(self.fallback)
+        # Periodically retry primary (e.g. mDNS hostname) when running on fallback IP,
+        # and immediately fail back to primary if fallback errors inside the retry window.
+        if self._active_url != self.primary:
+            if (now - self._last_primary_retry) >= 60.0:
+                candidates = [self.primary, self._active_url]
+                self._last_primary_retry = now
+            else:
+                candidates = [self._active_url, self.primary]
+        else:
+            candidates = [self.primary]
+            if self.fallback and self.fallback != self.primary:
+                candidates.append(self.fallback)
 
         last_err: Exception | None = None
         for url in candidates:
@@ -527,7 +584,7 @@ class DockPoster:
 def _http_get_text(url: str, timeout: float = 1.5) -> str | None:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            return resp.read(_MAX_LOOM_RESP_BYTES).decode("utf-8", errors="replace")
     except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError):
         return None
 
@@ -544,7 +601,9 @@ class CinderDockCollector:
     ):
         self.cinder_stat_bin = cinder_stat_bin
         self.cinder_socket = cinder_socket
-        self.loom_url = loom_url.rstrip("/") if loom_url else None
+        self.loom_url = (
+            _validate_base_url(loom_url, label="loom URL") if (loom_url and loom_url.strip()) else None
+        )
         self.volume = volume
         self.topology_refresh_s = topology_refresh_s
         self._last_topo: float | None = None

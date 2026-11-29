@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Unit tests for tools/cinder_dock_agent.py."""
 
+import concurrent.futures.thread
+import http.server
 import json
+import os
 import socket
+import subprocess
 import sys
+import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -15,17 +21,44 @@ import cinder_dock_agent as agent
 
 
 class _FakeResponse:
-    def __init__(self, payload: dict):
-        self._raw = json.dumps(payload).encode("utf-8")
+    def __init__(self, payload: dict | str):
+        if isinstance(payload, str):
+            self._raw = payload.encode("utf-8")
+        else:
+            self._raw = json.dumps(payload).encode("utf-8")
+        self.read_sizes: list[int] = []
 
-    def read(self) -> bytes:
-        return self._raw
+    def read(self, n: int = -1) -> bytes:
+        self.read_sizes.append(n)
+        return self._raw if n < 0 else self._raw[:n]
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
         return False
+
+
+def _loom_status(
+    model_id: str = "org/Model",
+    registration: str = "ready",
+    phase: str = "idle",
+    active_requests: int = 0,
+    queued_requests: int = 0,
+) -> dict:
+    return {
+        "data": [{
+            "id": model_id,
+            "loom": {
+                "registration": registration,
+                "status": {
+                    "phase": phase,
+                    "active_requests": active_requests,
+                    "queued_requests": queued_requests,
+                },
+            },
+        }]
+    }
 
 
 class CinderDockAgentTests(unittest.TestCase):
@@ -212,24 +245,8 @@ metric_inf Inf
 
     def test_loom_metrics_tracker_idle_active_and_hold(self):
         tracker = agent.LoomMetricsTracker(tok_hold_s=4.0)
-        status_idle = {
-            "data": [{
-                "id": "thinkingmachines/Inkling-2-Mini",
-                "loom": {
-                    "registration": "ready",
-                    "status": {"phase": "idle", "active_requests": 0, "queued_requests": 0},
-                },
-            }]
-        }
-        status_active = {
-            "data": [{
-                "id": "thinkingmachines/Inkling-2-Mini",
-                "loom": {
-                    "registration": "ready",
-                    "status": {"phase": "active", "active_requests": 1, "queued_requests": 0},
-                },
-            }]
-        }
+        status_idle = _loom_status("thinkingmachines/Inkling-2-Mini", phase="idle", active_requests=0)
+        status_active = _loom_status("thinkingmachines/Inkling-2-Mini", phase="active", active_requests=1)
 
         # Initial baseline sample
         m0 = tracker.update(status_idle, "loom_serve_server_output_tokens_total 0\n", now=100.0)
@@ -254,12 +271,7 @@ metric_inf Inf
 
     def test_loom_metrics_tracker_subinterval_completion(self):
         tracker = agent.LoomMetricsTracker(tok_hold_s=4.0)
-        status_idle = {
-            "data": [{
-                "id": "thinkingmachines/Inkling-2-Mini",
-                "loom": {"registration": "ready", "status": {"phase": "idle", "active_requests": 0}},
-            }]
-        }
+        status_idle = _loom_status("thinkingmachines/Inkling-2-Mini")
         tracker.update(
             status_idle,
             "loom_serve_server_output_tokens_total 100\nloom_serve_server_request_duration_seconds_sum 1.0\n",
@@ -275,12 +287,7 @@ metric_inf Inf
 
     def test_loom_metrics_tracker_counter_reset_clears_stale_tok_s(self):
         tracker = agent.LoomMetricsTracker(tok_hold_s=4.0)
-        status_idle = {
-            "data": [{
-                "id": "org/Model",
-                "loom": {"registration": "ready", "status": {"phase": "idle", "active_requests": 0}},
-            }]
-        }
+        status_idle = _loom_status()
         tracker.update(status_idle, "loom_serve_server_output_tokens_total 0\n", now=10.0)
         m1 = tracker.update(status_idle, "loom_serve_server_output_tokens_total 200\n", now=12.0)
         self.assertAlmostEqual(m1["inf.tok_s"], 100.0, places=1)
@@ -296,12 +303,7 @@ metric_inf Inf
 
     def test_loom_metrics_tracker_offline_and_non_loom_metrics(self):
         tracker = agent.LoomMetricsTracker(tok_hold_s=4.0)
-        status_idle = {
-            "data": [{
-                "id": "org/Model",
-                "loom": {"registration": "ready", "status": {"phase": "idle", "active_requests": 0}},
-            }]
-        }
+        status_idle = _loom_status()
         tracker.update(status_idle, "loom_serve_server_output_tokens_total 0\n", now=10.0)
         tracker.update(status_idle, "loom_serve_server_output_tokens_total 100\n", now=12.0)
 
@@ -321,30 +323,17 @@ metric_inf Inf
 
     def test_loom_metrics_tracker_loading_and_error_states(self):
         tracker = agent.LoomMetricsTracker()
-        status_loading = {
-            "data": [{
-                "id": "org/Model",
-                "loom": {"registration": "loading", "status": {"phase": "starting", "active_requests": 0}},
-            }]
-        }
-        m_load = tracker.update(status_loading, "", now=1.0)
+        m_load = tracker.update(_loom_status(registration="loading", phase="starting"), "", now=1.0)
         self.assertEqual(m_load["inf.status"], "LOADING")
 
-        status_err_reg = {
-            "data": [{
-                "id": "org/Model",
-                "loom": {"registration": "failed", "status": {"phase": "idle", "active_requests": 0}},
-            }]
-        }
-        self.assertEqual(tracker.update(status_err_reg, "", now=2.0)["inf.status"], "ERROR")
-
-        status_err_phase = {
-            "data": [{
-                "id": "org/Model",
-                "loom": {"registration": "ready", "status": {"phase": "failed", "active_requests": 0}},
-            }]
-        }
-        self.assertEqual(tracker.update(status_err_phase, "", now=3.0)["inf.status"], "ERROR")
+        self.assertEqual(
+            tracker.update(_loom_status(registration="failed", phase="idle"), "", now=2.0)["inf.status"],
+            "ERROR",
+        )
+        self.assertEqual(
+            tracker.update(_loom_status(registration="ready", phase="failed"), "", now=3.0)["inf.status"],
+            "ERROR",
+        )
 
     def test_dock_poster_rejects_schemeless_and_malformed_urls(self):
         with self.assertRaises(ValueError):
@@ -370,8 +359,8 @@ metric_inf Inf
                 return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::42", port, 0, 0))]
             raise socket.gaierror("unknown host")
 
-        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), mock.patch(
-            "urllib.request.urlopen", side_effect=fake_urlopen
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), mock.patch.object(
+            agent._DOCK_OPENER, "open", side_effect=fake_urlopen
         ):
             # HTTP with explicit non-default port + Bearer token -> rewrites to IP, keeps Host:port
             p_http = agent.DockPoster("http://dock.local:8080", token="secret-tok")
@@ -480,6 +469,331 @@ metric_inf Inf
         self.assertEqual(m["host.cpu_pct"], 12.5)
         self.assertEqual(m["host.disk_name"], "Moloch")
         self.assertEqual(captured_loom_now, [9.5])
+
+    def test_parse_df_volume_spaces_in_filesystem_and_mount(self):
+        df_out = (
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            "/dev/disk3s1s1 971350180 10996528 323456780 4% /\n"
+            "map auto_home 0 0 0 100% /System/Volumes/Data/home\n"
+            "//nas/Media Share 3906984960 1234567890 2672417070 32% /Volumes/My SSD\n"
+            "//nas/Drive 2024 20971520 10485760 10485760 50% /Volumes/My Drive\n"
+        )
+        # Auto-picks first /Volumes/* even when Filesystem and Mounted on both contain spaces
+        name, free_gb = agent.parse_df_volume(df_out)
+        self.assertEqual(name, "My SSD")
+        self.assertAlmostEqual(free_gb, round(2672417070 / (1024 * 1024), 1), places=1)
+
+        # Explicit target with digits in Filesystem name and spaces in mount path
+        name2, free_gb2 = agent.parse_df_volume(df_out, vol_path="/Volumes/My Drive")
+        self.assertEqual(name2, "My Drive")
+        self.assertAlmostEqual(free_gb2, 10.0, places=1)
+
+    def test_loom_metrics_tracker_malformed_status_shapes(self):
+        tracker = agent.LoomMetricsTracker(tok_hold_s=4.0)
+        # Establish prior state first so we also verify invalid status resets it
+        tracker.update(_loom_status(), "loom_serve_server_output_tokens_total 10\n", now=1.0)
+        tracker.update(_loom_status(), "loom_serve_server_output_tokens_total 110\n", now=2.0)
+
+        for bad_status in ([], {"data": "bad"}, {"data": [None]}, {"error": "404"}):
+            res = tracker.update(bad_status, "", now=3.0)
+            self.assertEqual(res, {}, msg=f"unexpected metrics for {bad_status!r}: {res!r}")
+            self.assertNotIn("inf.status", res)
+            self.assertIsNone(tracker._prev_ts)
+
+        # Nested malformed loom/status fields must never raise
+        nested_bad_loom = {"data": [{"id": "org/M1", "loom": "not-a-dict"}]}
+        m1 = tracker.update(nested_bad_loom, "", now=4.0)
+        self.assertEqual(m1["inf.model"], "M1")
+        self.assertEqual(m1["inf.status"], "IDLE")
+
+        nested_bad_counts = {
+            "data": [{
+                "id": "org/M2",
+                "loom": {
+                    "registration": "ready",
+                    "status": {"phase": "idle", "active_requests": "oops", "queued_requests": ["x"]},
+                },
+            }]
+        }
+        m2 = tracker.update(nested_bad_counts, "", now=5.0)
+        self.assertEqual(m2["inf.active_reqs"], 0)
+        self.assertEqual(m2["inf.queued_reqs"], 0)
+        self.assertEqual(m2["inf.status"], "IDLE")
+
+        # Legitimate empty model list still reports READY
+        m_empty = tracker.update({"data": []}, "", now=6.0)
+        self.assertEqual(m_empty["inf.status"], "READY")
+
+    def test_resolve_host_bounded_cache_ttl_dedup_timeout_and_daemon_workers(self):
+        now_val = [100.0]
+        calls = []
+
+        def fake_getaddrinfo(host, port, family=0, type=0):
+            calls.append((host, port))
+            if host == "cache.local":
+                ip = "10.0.0.1" if len(calls) == 1 else "10.0.0.2"
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+            raise socket.gaierror(f"unknown {host}")
+
+        with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo), mock.patch(
+            "time.monotonic", side_effect=lambda: now_val[0]
+        ):
+            # Initial resolve populates cache
+            self.assertEqual(agent._resolve_host_bounded("cache.local", 80, timeout=1.0), "10.0.0.1")
+            self.assertEqual(len(calls), 1)
+            # Cache hit within TTL does not invoke getaddrinfo again
+            now_val[0] = 115.0
+            self.assertEqual(agent._resolve_host_bounded("cache.local", 80, timeout=1.0), "10.0.0.1")
+            self.assertEqual(len(calls), 1)
+            # After TTL expires (> 30s), re-resolves
+            now_val[0] = 131.0
+            self.assertEqual(agent._resolve_host_bounded("cache.local", 80, timeout=1.0), "10.0.0.2")
+            self.assertEqual(len(calls), 2)
+
+        # Inflight deduplication: two concurrent callers share a single getaddrinfo call
+        dedup_started = threading.Event()
+        dedup_release = threading.Event()
+        dedup_calls = []
+
+        def blocking_getaddrinfo(host, port, family=0, type=0):
+            dedup_calls.append((host, port))
+            dedup_started.set()
+            dedup_release.wait(timeout=2.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.77", port))]
+
+        results: list[str] = []
+        errors: list[Exception] = []
+
+        def caller():
+            try:
+                results.append(agent._resolve_host_bounded("dedup.local", 80, timeout=2.0))
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch("socket.getaddrinfo", side_effect=blocking_getaddrinfo):
+            t1 = threading.Thread(target=caller)
+            t2 = threading.Thread(target=caller)
+            t1.start()
+            self.assertTrue(dedup_started.wait(timeout=1.0))
+            with agent._DNS_LOCK:
+                inflight_fut = agent._DNS_INFLIGHT[("dedup.local", 80)]
+            t2_attached = threading.Event()
+            orig_result = inflight_fut.result
+
+            def tracked_result(timeout=None):
+                t2_attached.set()
+                return orig_result(timeout=timeout)
+
+            inflight_fut.result = tracked_result
+            t2.start()
+            self.assertTrue(t2_attached.wait(timeout=1.0))
+            dedup_release.set()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(results, ["10.0.0.77", "10.0.0.77"])
+        self.assertEqual(len(dedup_calls), 1)
+
+        # Timeout on stalled lookup
+        stall_started = threading.Event()
+        stall_release = threading.Event()
+
+        def stalled_getaddrinfo(host, port, family=0, type=0):
+            stall_started.set()
+            stall_release.wait(timeout=2.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.88", port))]
+
+        with mock.patch("socket.getaddrinfo", side_effect=stalled_getaddrinfo):
+            try:
+                with self.assertRaises(TimeoutError):
+                    agent._resolve_host_bounded("stall.local", 80, timeout=0.05)
+                self.assertTrue(stall_started.wait(timeout=1.0))
+            finally:
+                stall_release.set()
+                agent._DNS_QUEUE.join()
+
+        # Verify daemon workers are used instead of ThreadPoolExecutor (no atexit join hang)
+        self.assertFalse(hasattr(agent, "_DNS_EXECUTOR"))
+        self.assertGreaterEqual(len(agent._DNS_THREADS), 1)
+        self.assertTrue(all(t.daemon for t in agent._DNS_THREADS))
+        executor_dns_threads = [
+            t for t in concurrent.futures.thread._threads_queues if t.name.startswith("dock-dns")
+        ]
+        self.assertEqual(executor_dns_threads, [])
+
+    def test_dock_poster_asymmetric_fallback_recovers_to_primary_within_60s(self):
+        poster = agent.DockPoster("http://primary.local", fallback="http://192.168.1.99")
+        primary_up = False
+        fallback_up = True
+        attempted = []
+
+        def fake_post_url(base_url, body):
+            attempted.append(base_url)
+            if base_url == "http://primary.local" and not primary_up:
+                raise TimeoutError("mDNS timeout")
+            if base_url == "http://192.168.1.99" and not fallback_up:
+                raise TimeoutError("fallback down")
+            return {"ok": True}
+
+        now_val = [100.0]
+        with mock.patch.object(poster, "_post_url", side_effect=fake_post_url), mock.patch(
+            "time.monotonic", side_effect=lambda: now_val[0]
+        ):
+            # Primary fails -> switches to fallback
+            _, used = poster.push({"x": 1})
+            self.assertEqual(used, "http://192.168.1.99")
+
+            # Within < 60s window, fallback fails while primary has recovered -> fails back immediately
+            attempted.clear()
+            primary_up = True
+            fallback_up = False
+            now_val[0] = 120.0
+            _, used = poster.push({"x": 2})
+            self.assertEqual(used, "http://primary.local")
+            self.assertEqual(attempted, ["http://192.168.1.99", "http://primary.local"])
+
+            # Subsequent push uses primary directly
+            attempted.clear()
+            now_val[0] = 125.0
+            _, used = poster.push({"x": 3})
+            self.assertEqual(used, "http://primary.local")
+            self.assertEqual(attempted, ["http://primary.local"])
+
+    def test_dock_poster_refuses_redirects_and_caps_response_reads(self):
+        stolen_hits: list[dict[str, str]] = []
+
+        class _RedirectingHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/api/v1/metrics":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/stolen")
+                    self.end_headers()
+                else:
+                    stolen_hits.append(dict(self.headers.items()))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+
+            def do_GET(self):
+                stolen_hits.append(dict(self.headers.items()))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectingHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            poster = agent.DockPoster(
+                f"http://127.0.0.1:{server.server_port}",
+                token="super-secret-token",
+                timeout=2.0,
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                poster.push({"host.cpu_pct": 5.0})
+            self.assertEqual(ctx.exception.code, 302)
+            self.assertEqual(stolen_hits, [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+        # Verify bounded response reads in DockPoster and _http_get_text
+        dock_resp = _FakeResponse({"ok": True})
+        with mock.patch.object(agent._DOCK_OPENER, "open", return_value=dock_resp):
+            agent.DockPoster("http://127.0.0.1:8080").push({"x": 1})
+        self.assertEqual(dock_resp.read_sizes, [agent._MAX_DOCK_RESP_BYTES])
+
+        loom_resp = _FakeResponse("loom_serve_server_output_tokens_total 1\n")
+        with mock.patch("urllib.request.urlopen", return_value=loom_resp):
+            txt = agent._http_get_text("http://127.0.0.1:18080/metrics")
+        self.assertEqual(txt, "loom_serve_server_output_tokens_total 1\n")
+        self.assertEqual(loom_resp.read_sizes, [agent._MAX_LOOM_RESP_BYTES])
+
+    def test_collector_no_loom_cinder_stat_topology_cache_and_invalid_loom_url(self):
+        # Invalid --loom-url fails fast in __init__
+        for bad_url in ("file:///etc/passwd", "127.0.0.1:18080", "ftp://127.0.0.1:18080"):
+            with self.assertRaises(ValueError):
+                agent.CinderDockCollector(cinder_stat_bin=None, loom_url=bad_url)
+
+        calls = []
+
+        def fake_run(cmd, timeout=4.0):
+            calls.append(cmd)
+            if cmd[:2] == ["sysctl", "-n"]:
+                return str(64 * (1024**3))
+            if cmd[:2] == ["system_profiler", "SPThunderboltDataType"]:
+                return "    TBT5 eGPU:\n      Speed: Up to 80 Gb/s\n"
+            if cmd[:2] == ["system_profiler", "SPPCIDataType"]:
+                return ""
+            if cmd[:2] == ["df", "-Pk"]:
+                return "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk6s1 1000 100 10485760 1% /Volumes/Moloch\n"
+            if cmd and cmd[0] == "/fake/cinder-stat":
+                return json.dumps({
+                    "ok": True,
+                    "vram_pct": 62.5,
+                    "gpu_temp_c": 51.0,
+                    "gpu_power_w": 210,
+                })
+            return ""
+
+        mono_ticks = iter([10.0, 15.0])  # Second sample within topology_refresh_s=15.0
+        with mock.patch.object(agent, "_run", side_effect=fake_run), mock.patch.object(
+            agent, "_http_get_text"
+        ) as mock_http, mock.patch("os.path.exists", return_value=True), mock.patch(
+            "time.monotonic", side_effect=lambda: next(mono_ticks)
+        ):
+            collector = agent.CinderDockCollector(
+                cinder_stat_bin="/fake/cinder-stat",
+                cinder_socket="/tmp/test.sock",
+                loom_url=None,
+                topology_refresh_s=15.0,
+            )
+            m1 = collector.sample()
+            m2 = collector.sample()
+
+        mock_http.assert_not_called()
+        self.assertEqual(m1["host.tb_speed"], "80 Gb/s")
+        self.assertEqual(m1["host.pcie_dev"], "Radeon R9700")
+        self.assertEqual(m1["inf.vram_pct"], 62.5)
+        self.assertEqual(m1["gpu.power_w"], 210)
+        self.assertEqual(m2["host.tb_speed"], "80 Gb/s")
+        self.assertEqual(m2["host.pcie_dev"], "Radeon R9700")
+        self.assertEqual(calls.count(["system_profiler", "SPThunderboltDataType"]), 1)
+        self.assertEqual(calls.count(["system_profiler", "SPPCIDataType"]), 1)
+        self.assertEqual(calls.count(["/fake/cinder-stat", "--socket", "/tmp/test.sock", "--json"]), 2)
+
+    def test_cinder_service_xml_escape_bash_versions(self):
+        script_text = (ROOT / "scripts" / "cinder-service.sh").read_text(encoding="utf-8")
+        preamble = script_text.split('\ncmd="', 1)[0]
+        snippet = preamble + '\nxml_escape "a&b<c>d"\n'
+
+        bashes = ["/bin/bash"]
+        if os.access("/opt/homebrew/bin/bash", os.X_OK):
+            bashes.append("/opt/homebrew/bin/bash")
+
+        for bash_bin in bashes:
+            proc = subprocess.run(
+                [bash_bin, "-c", snippet],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"{bash_bin} failed: {proc.stderr}",
+            )
+            self.assertEqual(
+                proc.stdout,
+                "a&amp;b&lt;c&gt;d",
+                msg=f"{bash_bin} produced wrong xml_escape output: {proc.stdout!r}",
+            )
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@
 #   - com.cinder.dock-agent  (optional Negent Dockr ESP32 telemetry publisher)
 
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 export PATH="/opt/homebrew/bin:$PATH"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,6 +17,8 @@ UID_NUM="$(id -u)"
 LABEL_CINDERD="com.cinder.cinderd"
 LABEL_LOOM="com.cinder.loom-serve"
 LABEL_DOCK="com.cinder.dock-agent"
+SERVICES_UP=("$LABEL_CINDERD" "$LABEL_LOOM" "$LABEL_DOCK")
+SERVICES_DOWN=("$LABEL_DOCK" "$LABEL_LOOM" "$LABEL_CINDERD")
 
 SOCK="/tmp/cinderd.sock"
 SLABS="8"
@@ -81,7 +84,21 @@ find_python3() {
       return 0
     fi
   done
-  command -v python3 2>/dev/null || true
+  if cand="$(command -v python3 2>/dev/null)" && [[ -x "$cand" ]]; then
+    printf '%s' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+listen_to_client_url() {
+  local listen="$1"
+  case "$listen" in
+    0.0.0.0:*) printf 'http://127.0.0.1:%s' "${listen#0.0.0.0:}" ;;
+    '[::]:'*)  printf 'http://127.0.0.1:%s' "${listen#"[::]:"}" ;;
+    :*)        printf 'http://127.0.0.1:%s' "${listen#:}" ;;
+    *)         printf 'http://%s' "$listen" ;;
+  esac
 }
 
 xml_escape() {
@@ -109,6 +126,11 @@ bootout_label() {
     sleep 0.5
   done
   echo "cinder-service: warning: $label still loaded after 30s" >&2
+}
+
+remove_label() {
+  bootout_label "$1"
+  rm -f "$(plist_path "$1")"
 }
 
 bootstrap_label() {
@@ -227,17 +249,21 @@ case "$cmd" in
     if (( ENABLE_LOOM )); then
       [[ -n "$LOOM_MODEL" ]] || die "--model PATH is required unless --no-loom is set"
       [[ -d "$LOOM_MODEL" ]] || die "--model directory does not exist: $LOOM_MODEL"
+      LOOM_MODEL="$(cd "$LOOM_MODEL" && pwd)"
       [[ -x "$ROOT/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve" ]] ||
         die "loom-serve not built (run: make loom-serve)"
     fi
     DOCK_PYTHON=""
     if (( ENABLE_DOCK )); then
       [[ -f "$ROOT/tools/cinder_dock_agent.py" ]] || die "missing $ROOT/tools/cinder_dock_agent.py"
-      DOCK_PYTHON="$(find_python3)"
-      [[ -n "$DOCK_PYTHON" && -x "$DOCK_PYTHON" ]] || die "python3 not found (required for com.cinder.dock-agent)"
+      DOCK_PYTHON="$(find_python3)" || die "python3 not found (required for com.cinder.dock-agent)"
     fi
 
     mkdir -p "$AGENTS_DIR" "$LOGS_DIR"
+
+    for lbl in "${SERVICES_DOWN[@]}"; do
+      bootout_label "$lbl"
+    done
 
     write_plist "$LABEL_CINDERD" "Interactive" "30" "$LOGS_DIR/cinderd.log" -- \
       "$ROOT/build/cinderd" \
@@ -260,14 +286,13 @@ case "$cmd" in
       echo "Wrote $(plist_path "$LABEL_LOOM")"
       bootstrap_label "$LABEL_LOOM"
     else
-      bootout_label "$LABEL_LOOM"
-      rm -f "$(plist_path "$LABEL_LOOM")"
+      remove_label "$LABEL_LOOM"
     fi
 
     if (( ENABLE_DOCK )); then
       dock_loom_url=""
       if (( ENABLE_LOOM )); then
-        dock_loom_url="http://${LOOM_LISTEN}"
+        dock_loom_url="$(listen_to_client_url "$LOOM_LISTEN")"
       fi
       dock_args=(
         "$DOCK_PYTHON"
@@ -291,21 +316,19 @@ case "$cmd" in
       echo "Wrote $(plist_path "$LABEL_DOCK")"
       bootstrap_label "$LABEL_DOCK"
     else
-      bootout_label "$LABEL_DOCK"
-      rm -f "$(plist_path "$LABEL_DOCK")"
+      remove_label "$LABEL_DOCK"
     fi
     ;;
 
   uninstall)
-    for lbl in "$LABEL_DOCK" "$LABEL_LOOM" "$LABEL_CINDERD"; do
-      bootout_label "$lbl"
-      rm -f "$(plist_path "$lbl")"
+    for lbl in "${SERVICES_DOWN[@]}"; do
+      remove_label "$lbl"
       echo "Removed $lbl"
     done
     ;;
 
   start)
-    for lbl in "$LABEL_CINDERD" "$LABEL_LOOM" "$LABEL_DOCK"; do
+    for lbl in "${SERVICES_UP[@]}"; do
       if [[ -f "$(plist_path "$lbl")" ]]; then
         bootstrap_label "$lbl"
         echo "Started $lbl"
@@ -314,18 +337,18 @@ case "$cmd" in
     ;;
 
   stop)
-    for lbl in "$LABEL_DOCK" "$LABEL_LOOM" "$LABEL_CINDERD"; do
+    for lbl in "${SERVICES_DOWN[@]}"; do
       bootout_label "$lbl"
       echo "Stopped $lbl"
     done
     ;;
 
   restart)
-    for lbl in "$LABEL_DOCK" "$LABEL_LOOM" "$LABEL_CINDERD"; do
+    for lbl in "${SERVICES_DOWN[@]}"; do
       bootout_label "$lbl"
     done
     sleep 1
-    for lbl in "$LABEL_CINDERD" "$LABEL_LOOM" "$LABEL_DOCK"; do
+    for lbl in "${SERVICES_UP[@]}"; do
       if [[ -f "$(plist_path "$lbl")" ]]; then
         bootstrap_label "$lbl"
         echo "Restarted $lbl"
@@ -335,10 +358,10 @@ case "$cmd" in
 
   status)
     echo "=== launchd services ==="
-    for lbl in "$LABEL_CINDERD" "$LABEL_LOOM" "$LABEL_DOCK"; do
-      if out="$(launchctl print "gui/$UID_NUM/$lbl" 2>/dev/null)"; then
-        pid="$(printf '%s\n' "$out" | awk '!found && /pid = / {print $3; found=1}')"
-        state="$(printf '%s\n' "$out" | awk '!found && /state = / {print $3; found=1}')"
+    for lbl in "${SERVICES_UP[@]}"; do
+      if print_out="$(launchctl print "gui/$UID_NUM/$lbl" 2>/dev/null)"; then
+        pid="$(awk '/pid = / && !done {print $3; done=1}' <<<"$print_out")"
+        state="$(awk '/state = / && !done {print $3; done=1}' <<<"$print_out")"
         printf '  %-24s state=%-10s pid=%s\n' "$lbl" "${state:-unknown}" "${pid:--}"
       elif [[ -f "$(plist_path "$lbl")" ]]; then
         printf '  %-24s installed (stopped)\n' "$lbl"
@@ -350,11 +373,15 @@ case "$cmd" in
     if [[ -x "$ROOT/build/cinder-stat" ]]; then
       "$ROOT/build/cinder-stat" --socket "$SOCK" || true
     fi
-    echo "=== loom-serve ($LOOM_LISTEN) ==="
-    if loom_json="$(curl -fsS -m 2 "http://${LOOM_LISTEN}/v1/status" 2>/dev/null)"; then
-      pybin="$(find_python3)"
-      if [[ -n "$pybin" && -x "$pybin" ]]; then
-        printf '%s\n' "$loom_json" | "$pybin" -c '
+    if [[ ! -f "$(plist_path "$LABEL_LOOM")" ]]; then
+      echo "=== loom-serve ==="
+      echo "  not installed"
+    else
+      loom_url="$(listen_to_client_url "$LOOM_LISTEN")"
+      echo "=== loom-serve ($loom_url) ==="
+      if loom_json="$(curl -fsS -m 2 "${loom_url}/v1/status" 2>/dev/null)"; then
+        if pybin="$(find_python3)"; then
+          printf '%s\n' "$loom_json" | "$pybin" -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -374,11 +401,12 @@ try:
 except (ValueError, KeyError, TypeError, AttributeError):
     print("  unexpected response")
 '
+        else
+          echo "  reachable (python3 unavailable to parse JSON)"
+        fi
       else
-        echo "  reachable (python3 unavailable to parse JSON)"
+        echo "  unreachable"
       fi
-    else
-      echo "  unreachable"
     fi
     ;;
 

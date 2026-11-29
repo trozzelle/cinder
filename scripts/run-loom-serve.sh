@@ -20,19 +20,16 @@ cinderd_ready() {
   fi
 }
 
-ready=0
-for ((i = 0; i < WAIT_SECS * 2; i++)); do
+export CINDER_SOCKET="$SOCK"
+
+SECONDS=0
+while true; do
   if cinderd_ready; then
-    ready=1
-    break
+    exec "$BIN" "$@"
   fi
+  (( SECONDS < WAIT_SECS )) || break
   sleep 0.5
 done
 
-if (( ! ready )); then
-  echo "run-loom-serve: timed out waiting for live cinderd on socket: $SOCK" >&2
-  exit 1
-fi
-
-export CINDER_SOCKET="$SOCK"
-exec "$BIN" "$@"
+echo "run-loom-serve: timed out waiting for live cinderd on socket: $SOCK" >&2
+exit 1

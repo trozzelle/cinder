@@ -249,6 +249,14 @@ struct cinder_telemetry_resp {
 	uint64_t reserved_tail[4];
 };
 
+#if defined(__cplusplus) && __cplusplus >= 201103L
+static_assert(sizeof(struct cinder_telemetry_resp) == 376,
+	      "cinder_telemetry_resp size must be 376 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+_Static_assert(sizeof(struct cinder_telemetry_resp) == 376,
+	       "cinder_telemetry_resp size must be 376 bytes");
+#endif
+
 /* ------------------------------------------------------------------------- */
 /* Path 2: Native Compute / HSA payloads                                     */
 /* ------------------------------------------------------------------------- */
