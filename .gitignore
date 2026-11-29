@@ -6,3 +6,5 @@ third_party/
 *.dylib
 *.dSYM/
 *.log
+__pycache__/
+*.pyc

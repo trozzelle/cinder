@@ -28,9 +28,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <rt/bootstrap.h>
+#include <rt/drm_info.h>
 #include <rt/klog.h>
 #include <rt/lx_abi.h>
 #include <rt/lx_files.h>
@@ -55,13 +57,46 @@ extern unsigned int      amdgpu_pp_feature_mask;
 /* Global daemon state                                                       */
 /* ------------------------------------------------------------------------- */
 
-static struct pci_dev *g_pdev = NULL;
-static int             g_listen_fd = -1;
-static int             g_lock_fd = -1;
-static char            g_sock_path[256] = CINDER_DEFAULT_SOCK_PATH;
-static char            g_lock_path[256] = CINDER_DEFAULT_LOCK_PATH;
-static atomic_bool     g_stopping = false;
-static uint64_t        g_klog_cur = 0;
+static struct pci_dev     *g_pdev = NULL;
+static struct rt_drm_info *g_drm_info = NULL;
+static uint64_t            g_start_ns = 0;
+static int                 g_listen_fd = -1;
+static int                 g_lock_fd = -1;
+static char                g_sock_path[256] = CINDER_DEFAULT_SOCK_PATH;
+static char                g_lock_path[256] = CINDER_DEFAULT_LOCK_PATH;
+static atomic_bool         g_stopping = false;
+static uint64_t            g_klog_cur = 0;
+
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Matches Linux UAPI drm/amdgpu_drm.h query IDs and memory_info layout */
+#define CINDER_AMDGPU_INFO_MEMORY            0x19u
+#define CINDER_AMDGPU_INFO_SENSOR            0x1Du
+#define CINDER_AMDGPU_SENSOR_GFX_SCLK        0x1u
+#define CINDER_AMDGPU_SENSOR_GFX_MCLK        0x2u
+#define CINDER_AMDGPU_SENSOR_GPU_TEMP        0x3u
+#define CINDER_AMDGPU_SENSOR_GPU_LOAD        0x4u
+#define CINDER_AMDGPU_SENSOR_GPU_AVG_POWER   0x5u
+#define CINDER_AMDGPU_SENSOR_VDDGFX          0x7u
+#define CINDER_AMDGPU_SENSOR_GPU_INPUT_POWER 0xCu
+
+struct cinder_amdgpu_heap_info {
+	uint64_t total_heap_size;
+	uint64_t usable_heap_size;
+	uint64_t heap_usage;
+	uint64_t max_allocation;
+};
+
+struct cinder_amdgpu_memory_info {
+	struct cinder_amdgpu_heap_info vram;
+	struct cinder_amdgpu_heap_info cpu_accessible_vram;
+	struct cinder_amdgpu_heap_info gtt;
+};
 
 struct cinder_conn {
 	struct cinder_conn       *next;
@@ -938,6 +973,124 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		return;
 	}
 
+	case CINDER_OP_TELEMETRY: {
+		struct cinder_telemetry_resp resp;
+		memset(&resp, 0, sizeof(resp));
+
+		struct cinder_bridge_stats st;
+		cinder_bridge_get_stats(&st);
+		resp.vendor_id         = st.vendor_id;
+		resp.device_id         = st.device_id;
+		resp.revision_id       = st.revision_id;
+		resp.dart_pool_bytes   = st.dart_pool_bytes;
+		resp.dart_used_bytes   = st.dart_used_bytes;
+		resp.dart_peak_bytes   = st.dart_peak_bytes;
+		resp.dart_alloc_count  = st.dart_alloc_count;
+		resp.dart_free_count   = st.dart_free_count;
+		resp.irq_handled_count = st.irq_handled_count;
+
+		uint64_t now_ns = monotonic_ns();
+		resp.uptime_ms = (now_ns >= g_start_ns) ? ((now_ns - g_start_ns) / 1000000ULL) : 0;
+
+		if (st.vendor_id == 0x1002 && st.device_id == 0x7551) {
+			snprintf(resp.product_name, sizeof(resp.product_name),
+				 "AMD Radeon AI PRO R9700");
+		} else {
+			snprintf(resp.product_name, sizeof(resp.product_name),
+				 "AMD GPU (%04x:%04x)", st.vendor_id, st.device_id);
+		}
+
+		if (g_drm_info) {
+			uint32_t q = 0;
+			int32_t temp_mc = 0;
+			uint32_t uval = 0;
+
+			q = CINDER_AMDGPU_SENSOR_GPU_TEMP;
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+					      &q, sizeof(q), &temp_mc, sizeof(temp_mc)) == 0) {
+				resp.gpu_temp_mc = temp_mc;
+				resp.sensor_valid_mask |= CINDER_SENSOR_TEMP_VALID;
+			}
+			q = CINDER_AMDGPU_SENSOR_GPU_LOAD;
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+					      &q, sizeof(q), &uval, sizeof(uval)) == 0) {
+				resp.gpu_load_pct = uval;
+				resp.sensor_valid_mask |= CINDER_SENSOR_LOAD_VALID;
+			}
+			q = CINDER_AMDGPU_SENSOR_GPU_AVG_POWER;
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+					      &q, sizeof(q), &uval, sizeof(uval)) == 0) {
+				resp.gpu_power_w = uval;
+				resp.sensor_valid_mask |= CINDER_SENSOR_POWER_VALID;
+			} else {
+				q = CINDER_AMDGPU_SENSOR_GPU_INPUT_POWER;
+				if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+						      &q, sizeof(q), &uval, sizeof(uval)) == 0) {
+					resp.gpu_power_w = uval;
+					resp.sensor_valid_mask |= CINDER_SENSOR_POWER_VALID;
+				}
+			}
+			q = CINDER_AMDGPU_SENSOR_GFX_SCLK;
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+					      &q, sizeof(q), &uval, sizeof(uval)) == 0) {
+				resp.gfx_sclk_mhz = uval;
+				resp.sensor_valid_mask |= CINDER_SENSOR_SCLK_VALID;
+			}
+			q = CINDER_AMDGPU_SENSOR_GFX_MCLK;
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+					      &q, sizeof(q), &uval, sizeof(uval)) == 0) {
+				resp.gfx_mclk_mhz = uval;
+				resp.sensor_valid_mask |= CINDER_SENSOR_MCLK_VALID;
+			}
+			q = CINDER_AMDGPU_SENSOR_VDDGFX;
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_SENSOR,
+					      &q, sizeof(q), &uval, sizeof(uval)) == 0) {
+				resp.vddgfx_mv = uval;
+				resp.sensor_valid_mask |= CINDER_SENSOR_VDDGFX_VALID;
+			}
+
+			struct cinder_amdgpu_memory_info mem;
+			memset(&mem, 0, sizeof(mem));
+			if (rt_drm_info_query(g_drm_info, CINDER_AMDGPU_INFO_MEMORY,
+					      NULL, 0, &mem, sizeof(mem)) == 0) {
+				resp.vram_total_bytes     = mem.vram.total_heap_size;
+				resp.vram_usable_bytes    = mem.vram.usable_heap_size;
+				resp.vram_used_bytes      = mem.vram.heap_usage;
+				resp.vis_vram_total_bytes = mem.cpu_accessible_vram.total_heap_size;
+				resp.vis_vram_used_bytes  = mem.cpu_accessible_vram.heap_usage;
+				resp.gtt_total_bytes      = mem.gtt.total_heap_size;
+				resp.gtt_used_bytes       = mem.gtt.heap_usage;
+				resp.sensor_valid_mask |= CINDER_SENSOR_MEM_VALID;
+			}
+		}
+
+		/* Count and list other active connections (exclude this telemetry query) */
+		size_t pos = 0;
+		pthread_mutex_lock(&g_conns_lock);
+		for (struct cinder_conn *c = g_conns; c; c = c->next) {
+			if (c == conn || atomic_load(&c->closed))
+				continue;
+			resp.active_clients++;
+			const char *name = c->peer_comm[0] ? c->peer_comm : "client";
+			if (pos + 2 < sizeof(resp.client_names)) {
+				int w = snprintf(resp.client_names + pos,
+						 sizeof(resp.client_names) - pos,
+						 "%s%s", pos ? "," : "", name);
+				if (w > 0) {
+					size_t adv = (size_t)w;
+					if (pos + adv >= sizeof(resp.client_names))
+						pos = sizeof(resp.client_names) - 1;
+					else
+						pos += adv;
+				}
+			}
+		}
+		pthread_mutex_unlock(&g_conns_lock);
+
+		send_reply(conn, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		return;
+	}
+
 	default:
 		if (hdr->op >= CINDER_OP_HSA_INFO && hdr->op < CINDER_OP_IMPORT_IOSURF) {
 			cinderd_hsa_handle(conn, &conn->hsa, (int)conn->peer_pid,
@@ -1104,8 +1257,10 @@ int main(int argc, char **argv)
 	};
 
 	const char *env_sock = getenv("CINDER_SOCKET");
-	if (env_sock && env_sock[0])
+	if (env_sock && env_sock[0]) {
 		snprintf(g_sock_path, sizeof(g_sock_path), "%s", env_sock);
+		snprintf(g_lock_path, sizeof(g_lock_path), "%s.lock", g_sock_path);
+	}
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -1193,7 +1348,17 @@ int main(int argc, char **argv)
 		fprintf(stderr, "[cinderd] Warning: HSA/KFD compute subsystem unavailable (DRM-only mode)\n");
 	}
 
+	if (rt_drm_info_open(g_pdev, &g_drm_info) != 0) {
+		fprintf(stderr, "[cinderd] Warning: rt_drm_info_open failed; sensor telemetry limited\n");
+		g_drm_info = NULL;
+	}
+	g_start_ns = monotonic_ns();
+
 	if (open_lock_and_socket() != 0) {
+		if (g_drm_info) {
+			rt_drm_info_close(g_drm_info);
+			g_drm_info = NULL;
+		}
 		cinderd_hsa_global_shutdown();
 		linuxu_driver_shutdown();
 		cinder_bridge_stop_irq_poller();
@@ -1292,6 +1457,10 @@ int main(int argc, char **argv)
 	pthread_mutex_unlock(&g_conns_lock);
 
 	rt_lx_retire_drain();
+	if (g_drm_info) {
+		rt_drm_info_close(g_drm_info);
+		g_drm_info = NULL;
+	}
 	cinderd_hsa_global_shutdown();
 	dump_klog(&g_klog_cur);
 
