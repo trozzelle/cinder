@@ -154,8 +154,11 @@ static unsigned int g_dma_bits = 44;
 
 /* DART slab allocator */
 static pthread_mutex_t  g_dma_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t  g_slab_grow_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct dma_slab  g_slabs[CINDER_MAX_SLABS];
 static size_t           g_slab_count = 0;
+static size_t           g_max_slab_count = 0;
+static size_t           g_default_slab_size = 64ULL << 20;
 static struct dma_block *g_blocks = NULL;
 static uint64_t         g_pool_bytes = 0;
 static uint64_t         g_used_bytes = 0;
@@ -338,7 +341,10 @@ static int add_free_extent_locked(uint8_t *cpu, uint64_t iova, size_t size)
 
 static int allocate_dart_slab(size_t slab_size)
 {
-	if (g_slab_count >= CINDER_MAX_SLABS)
+	pthread_mutex_lock(&g_dma_lock);
+	bool full = (g_slab_count >= CINDER_MAX_SLABS);
+	pthread_mutex_unlock(&g_dma_lock);
+	if (full)
 		return -1;
 	slab_size = align_up(slab_size, CINDER_PAGE_SIZE);
 	if (slab_size < 2 * CINDER_PAGE_SIZE)
@@ -373,14 +379,21 @@ static int allocate_dart_slab(size_t slab_size)
 	memcpy(segs, base, sizeof(segs));
 	memset(base, 0, CINDER_PAGE_SIZE);
 
-	g_slabs[g_slab_count].cpu_base = base;
-	g_slabs[g_slab_count].size     = mapped_sz;
-	g_slabs[g_slab_count].shm_fd   = shm_fd;
-	g_slab_count++;
-
 	size_t off = 0;
 	unsigned seg_idx = 0;
 	pthread_mutex_lock(&g_dma_lock);
+	if (g_slab_count >= CINDER_MAX_SLABS) {
+		pthread_mutex_unlock(&g_dma_lock);
+		munmap(base, mapped_sz);
+		close(shm_fd);
+		return -1;
+	}
+	size_t slab_id = g_slab_count;
+	g_slabs[slab_id].cpu_base = base;
+	g_slabs[slab_id].size     = mapped_sz;
+	g_slabs[slab_id].shm_fd   = shm_fd;
+	g_slab_count++;
+
 	while (seg_idx < 32) {
 		uint64_t iova = segs[seg_idx * 2];
 		uint64_t len  = segs[seg_idx * 2 + 1];
@@ -391,7 +404,7 @@ static int allocate_dart_slab(size_t slab_size)
 		add_free_extent_locked(base + off, iova, (size_t)len);
 		fprintf(stderr,
 			"[cinder] DART slab #%zu seg %u: cpu=%p iova=0x%012llx len=%llu MiB\n",
-			g_slab_count - 1, seg_idx, (void *)(base + off),
+			slab_id, seg_idx, (void *)(base + off),
 			(unsigned long long)iova, (unsigned long long)(len >> 20));
 		off += (size_t)len;
 		seg_idx++;
@@ -411,49 +424,67 @@ int dext_dma_alloc_coherent(size_t size, void **cpu_addr, uint64_t *iova)
 		return -1;
 	size_t need = align_up(size, CINDER_PAGE_SIZE);
 
-	pthread_mutex_lock(&g_dma_lock);
-	struct dma_block *best = NULL;
-	for (struct dma_block *b = g_blocks; b; b = b->next) {
-		if (b->used || b->size < need)
-			continue;
-		if (!best || b->size < best->size)
-			best = b;
-	}
-	if (!best) {
-		pthread_mutex_unlock(&g_dma_lock);
-		fprintf(stderr, "[cinder] DART slab OOM: requested=%zu (used=%llu / pool=%llu)\n",
-			need, (unsigned long long)g_used_bytes, (unsigned long long)g_pool_bytes);
-		return -1;
-	}
-
-	if (best->size > need) {
-		struct dma_block *rem = calloc(1, sizeof(*rem));
-		if (!rem) {
+	for (int attempt = 0; attempt < 2; attempt++) {
+		pthread_mutex_lock(&g_dma_lock);
+		struct dma_block *best = NULL;
+		for (struct dma_block *b = g_blocks; b; b = b->next) {
+			if (b->used || b->size < need)
+				continue;
+			if (!best || b->size < best->size)
+				best = b;
+		}
+		if (!best) {
+			size_t cur_slabs = g_slab_count;
+			size_t max_slabs = g_max_slab_count;
+			size_t grow_sz = (need > g_default_slab_size) ? need : g_default_slab_size;
 			pthread_mutex_unlock(&g_dma_lock);
+
+			if (attempt == 0 && cur_slabs < max_slabs) {
+				pthread_mutex_lock(&g_slab_grow_lock);
+				pthread_mutex_lock(&g_dma_lock);
+				bool still_need = (g_slab_count == cur_slabs && g_slab_count < g_max_slab_count);
+				pthread_mutex_unlock(&g_dma_lock);
+				int grc = still_need ? allocate_dart_slab(grow_sz) : 0;
+				pthread_mutex_unlock(&g_slab_grow_lock);
+				if (grc == 0)
+					continue;
+			}
+			fprintf(stderr, "[cinder] DART slab OOM: requested=%zu (used=%llu / pool=%llu, slabs=%zu/%zu)\n",
+				need, (unsigned long long)g_used_bytes, (unsigned long long)g_pool_bytes,
+				cur_slabs, max_slabs);
 			return -1;
 		}
-		rem->cpu  = best->cpu + need;
-		rem->iova = best->iova + need;
-		rem->size = best->size - need;
-		rem->used = false;
-		rem->prev = best;
-		rem->next = best->next;
-		if (best->next)
-			best->next->prev = rem;
-		best->next = rem;
-		best->size = need;
-	}
 
-	best->used = true;
-	memset(best->cpu, 0, need);
-	g_used_bytes += need;
-	if (g_used_bytes > g_peak_bytes)
-		g_peak_bytes = g_used_bytes;
-	g_alloc_count++;
-	*cpu_addr = best->cpu;
-	*iova = best->iova;
-	pthread_mutex_unlock(&g_dma_lock);
-	return 0;
+		if (best->size > need) {
+			struct dma_block *rem = calloc(1, sizeof(*rem));
+			if (!rem) {
+				pthread_mutex_unlock(&g_dma_lock);
+				return -1;
+			}
+			rem->cpu  = best->cpu + need;
+			rem->iova = best->iova + need;
+			rem->size = best->size - need;
+			rem->used = false;
+			rem->prev = best;
+			rem->next = best->next;
+			if (best->next)
+				best->next->prev = rem;
+			best->next = rem;
+			best->size = need;
+		}
+
+		best->used = true;
+		memset(best->cpu, 0, need);
+		g_used_bytes += need;
+		if (g_used_bytes > g_peak_bytes)
+			g_peak_bytes = g_used_bytes;
+		g_alloc_count++;
+		*cpu_addr = best->cpu;
+		*iova = best->iova;
+		pthread_mutex_unlock(&g_dma_lock);
+		return 0;
+	}
+	return -1;
 }
 
 int dext_dma_free_coherent(void *cpu_addr, size_t size)
@@ -1118,8 +1149,17 @@ static int spawn_and_connect_tinygpu(void)
 int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 {
 	size_t slab_count = (cfg && cfg->slab_count) ? cfg->slab_count : 4;
+	size_t max_slabs  = (cfg && cfg->max_slab_count) ? cfg->max_slab_count : slab_count;
 	size_t slab_size  = (cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64ULL << 20);
-	g_irq_poll_us     = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
+	if (slab_count > CINDER_MAX_SLABS)
+		slab_count = CINDER_MAX_SLABS;
+	if (max_slabs < slab_count)
+		max_slabs = slab_count;
+	if (max_slabs > CINDER_MAX_SLABS)
+		max_slabs = CINDER_MAX_SLABS;
+	g_max_slab_count    = max_slabs;
+	g_default_slab_size = slab_size;
+	g_irq_poll_us       = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
 
 	if (spawn_and_connect_tinygpu() != 0) {
 		cinder_bridge_close();
@@ -1237,6 +1277,77 @@ void cinder_bridge_get_stats(struct cinder_bridge_stats *out)
 	out->irq_handled_count = atomic_load(&g_irq_handled);
 	out->bar0_trap_reads   = atomic_load(&g_bar0_trap_reads);
 	out->bar0_trap_writes  = atomic_load(&g_bar0_trap_writes);
+}
+
+void cinder_bridge_get_identity(struct cinder_pci_identity *out)
+{
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->vendor_id    = g_vendor_id;
+	out->device_id    = g_device_id;
+	out->subvendor_id = g_subsys_vendor;
+	out->subdevice_id = g_subsys_device;
+	out->revision_id  = g_revision_id;
+}
+
+int cinder_bridge_va_to_slab(const void *va, uint32_t *slab_id, uint64_t *slab_off,
+			     uint64_t *slab_rem)
+{
+	if (!va)
+		return -1;
+	uintptr_t p = (uintptr_t)va;
+	pthread_mutex_lock(&g_dma_lock);
+	for (size_t i = 0; i < g_slab_count; i++) {
+		uintptr_t base = (uintptr_t)g_slabs[i].cpu_base;
+		if (p >= base && p < base + g_slabs[i].size) {
+			uint64_t off = (uint64_t)(p - base);
+			if (slab_id)
+				*slab_id = (uint32_t)i;
+			if (slab_off)
+				*slab_off = off;
+			if (slab_rem)
+				*slab_rem = (uint64_t)g_slabs[i].size - off;
+			pthread_mutex_unlock(&g_dma_lock);
+			return 0;
+		}
+	}
+	pthread_mutex_unlock(&g_dma_lock);
+	return -1;
+}
+
+int cinder_bridge_slab_fd(uint32_t slab_id, size_t *slab_size)
+{
+	pthread_mutex_lock(&g_dma_lock);
+	if (slab_id >= g_slab_count) {
+		pthread_mutex_unlock(&g_dma_lock);
+		return -1;
+	}
+	int fd = g_slabs[slab_id].shm_fd;
+	if (slab_size)
+		*slab_size = g_slabs[slab_id].size;
+	pthread_mutex_unlock(&g_dma_lock);
+	return fd;
+}
+
+int cinder_bridge_bar_rw(uint32_t bar, uint64_t offset, uint32_t width,
+			 bool is_write, uint64_t *val)
+{
+	if (!val || bar >= 6 || !g_bars[bar].present)
+		return -1;
+	if (width != 1 && width != 2 && width != 4 && width != 8)
+		return -1;
+	if (offset > g_bars[bar].size || width > g_bars[bar].size - offset)
+		return -1;
+	if (is_write) {
+		uint64_t v = *val;
+		return rpc_mmio_write(bar, offset, &v, width);
+	}
+	uint64_t v = 0;
+	if (rpc_mmio_read(bar, offset, &v, width) != 0)
+		return -1;
+	*val = v;
+	return 0;
 }
 
 void cinder_bridge_close(void)
