@@ -5,11 +5,29 @@ LINUX_DIR := $(MLG_DIR)/third_party/linux
 MLG_LIB := $(MLG_DIR)/build-cinder/libmacamgdu-cinder.a
 MLG_INC := $(MLG_DIR)/linuxu/headers
 HSA_INC := $(MLG_DIR)/hsa/third_party/hsa/include
+HSA_PUB := $(MLG_DIR)/hsa/include
 HSA_SRC := $(MLG_DIR)/hsa/src
+AMDGPU_INC := $(MLG_DIR)/dext/amdgpu
 
 CFLAGS := -O2 -g -Wall -Wextra -std=gnu11 -Isrc -I$(MLG_INC)
-CXXFLAGS := -O2 -g -Wall -Wextra -std=c++20 -Isrc -I$(MLG_INC) -I$(HSA_INC) -I$(HSA_SRC)
+CXXFLAGS := -O2 -g -Wall -Wextra -std=c++20 -Isrc -I$(MLG_INC) -I$(HSA_INC) -I$(HSA_SRC) -I$(AMDGPU_INC)
 LDFLAGS := -framework IOKit -framework CoreFoundation -lpthread
+
+# libhsa-runtime64.dylib backed by Cinder (zero-SIP cinderd transport)
+HSA_OUT_DIR := build/hsa
+HSA_OBJ_DIR := build/hsa/obj
+HSA_DYLIB := $(HSA_OUT_DIR)/libhsa-runtime64.0.1.0.dylib
+HSA_RT_SRCS := \
+	runtime.cpp gpu_signals.cpp gpu_signal_service.cpp memory.cpp \
+	bar_writes.cpp queues.cpp power.cpp device_init.cpp isa.cpp \
+	isa_target.cpp signal_kernels.cpp code_object.cpp code_heap.cpp \
+	executable.cpp virtual_memory.cpp host_services.cpp host_window.cpp \
+	allocation_census.cpp ipc_memory.cpp ipc_signal.cpp \
+	platform_extensions.cpp transport_fake.cpp
+HSA_RT_OBJS := $(addprefix $(HSA_OBJ_DIR)/,$(HSA_RT_SRCS:.cpp=.o)) $(HSA_OBJ_DIR)/transport_cinder.o
+HSA_RT_CXXFLAGS := -std=c++20 -O2 -g -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
+	-Wall -Wextra -Werror -DHSA_EXPORT \
+	-Isrc -I$(HSA_PUB) -I$(HSA_INC) -I$(HSA_SRC) -I$(MLG_DIR)/host -I$(MLG_DIR)/dext/sources
 
 # libmlg_drm + libdrm_mlg backed by Cinder (zero-SIP Unix socket transport)
 LIBDRM_MLG := build/libdrm-mlg
@@ -46,9 +64,9 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm radv llama-vulkan clean
+.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm hsa test-hsa radv llama-vulkan clean
 
-all: probe smoke cinderd libdrm-mlg test-drm
+all: probe smoke cinderd libdrm-mlg test-drm hsa test-hsa
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -65,10 +83,20 @@ cinderd: build/cinderd
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
+hsa: $(HSA_DYLIB)
+test-hsa: build/test_cinder_hsa
 
 build/tinygpu_bridge.o: src/tinygpu_bridge.c src/tinygpu_bridge.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/tinygpu_bridge.c -o $@
+
+build/cinderd.o: src/cinderd.c src/cinder_wire.h src/cinderd_hsa.h src/tinygpu_bridge.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c src/cinderd.c -o $@
+
+build/cinderd_hsa.o: src/cinderd_hsa.cpp src/cinderd_hsa.h src/cinder_wire.h src/tinygpu_bridge.h
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) -c src/cinderd_hsa.cpp -o $@
 
 build/cinder_probe: src/cinder_probe.c build/tinygpu_bridge.o $(MLG_LIB)
 	@mkdir -p build
@@ -80,9 +108,33 @@ build/cinder_compute_smoke: src/cinder_compute_smoke.cpp build/tinygpu_bridge.o 
 	$(CXX) $(CXXFLAGS) src/cinder_compute_smoke.cpp build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
 	@echo "Built $@"
 
-build/cinderd: src/cinderd.c src/cinder_wire.h build/tinygpu_bridge.o $(MLG_LIB)
+build/cinderd: build/cinderd.o build/cinderd_hsa.o build/tinygpu_bridge.o $(MLG_LIB)
 	@mkdir -p build
-	$(CC) $(CFLAGS) src/cinderd.c build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
+	$(CXX) build/cinderd.o build/cinderd_hsa.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
+	@echo "Built $@"
+
+$(HSA_OBJ_DIR)/%.o: $(HSA_SRC)/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(HSA_RT_CXXFLAGS) -c $< -o $@
+
+$(HSA_OBJ_DIR)/transport_cinder.o: src/transport_cinder.cpp src/cinder_wire.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(HSA_RT_CXXFLAGS) -c $< -o $@
+
+$(HSA_DYLIB): $(HSA_RT_OBJS)
+	@mkdir -p $(HSA_OUT_DIR)
+	$(CXX) -dynamiclib -install_name @rpath/libhsa-runtime64.1.dylib $(HSA_RT_OBJS) \
+		-compatibility_version 1.0 -current_version 0.1.0 -lpthread -o $@
+	ln -sf libhsa-runtime64.0.1.0.dylib $(HSA_OUT_DIR)/libhsa-runtime64.1.dylib
+	ln -sf libhsa-runtime64.1.dylib $(HSA_OUT_DIR)/libhsa-runtime64.dylib
+	codesign --force --sign - $@ 2>/dev/null || true
+	@echo "Built $@ (zero-SIP cinderd HSA runtime)"
+
+build/test_cinder_hsa: src/test_cinder_hsa.cpp $(HSA_DYLIB)
+	@mkdir -p build
+	$(CXX) -std=c++20 -O2 -g -Wall -Wextra -I$(HSA_PUB) -I$(HSA_INC) \
+		src/test_cinder_hsa.cpp -L$(HSA_OUT_DIR) -lhsa-runtime64 \
+		-Wl,-rpath,@executable_path/hsa -lpthread -o $@
 	@echo "Built $@"
 
 $(MLG_DRM_OBJ_DIR)/mlg_drm.o: $(MLG_DIR)/libmlg_drm/src/mlg_drm.c

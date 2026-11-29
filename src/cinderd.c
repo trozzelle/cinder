@@ -9,6 +9,7 @@
  */
 
 #include "cinder_wire.h"
+#include "cinderd_hsa.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
@@ -60,16 +61,17 @@ static atomic_bool     g_stopping = false;
 static uint64_t        g_klog_cur = 0;
 
 struct cinder_conn {
-	struct cinder_conn *next;
-	int                 fd;
-	pid_t               peer_pid;
-	char                peer_comm[32];
-	struct rt_lx_client *lx;
-	pthread_mutex_t     lx_lock;
-	pthread_mutex_t     write_lock;
-	uint32_t            sent_slabs_mask;
-	atomic_bool         closed;
-	pthread_t           thread;
+	struct cinder_conn       *next;
+	int                       fd;
+	pid_t                     peer_pid;
+	char                      peer_comm[32];
+	struct rt_lx_client      *lx;
+	struct cinder_hsa_client *hsa;
+	pthread_mutex_t           lx_lock;
+	pthread_mutex_t           write_lock;
+	uint32_t                  sent_slabs_mask;
+	atomic_bool               closed;
+	pthread_t                 thread;
 };
 
 static pthread_mutex_t    g_conns_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -231,6 +233,75 @@ static void send_reply(struct cinder_conn *conn, uint16_t op, uint32_t req_id,
 	pthread_mutex_lock(&conn->write_lock);
 	(void)send_reply_locked(conn, op, 0, req_id, status, payload, payload_len, NULL, 0);
 	pthread_mutex_unlock(&conn->write_lock);
+}
+
+void cinderd_conn_send_reply(struct cinder_conn *conn, uint16_t op,
+			     uint32_t req_id, int32_t status,
+			     const void *payload, uint32_t payload_len)
+{
+	send_reply(conn, op, req_id, status, payload, payload_len);
+}
+
+int cinderd_conn_send_bo_alloc_reply(struct cinder_conn *conn, uint16_t op,
+				     uint32_t req_id,
+				     const struct cinder_hsa_bo_alloc_resp *base_resp,
+				     const struct cinder_mmap_extent *extents,
+				     uint32_t nextents, uint32_t slab_mask)
+{
+	pthread_mutex_lock(&conn->write_lock);
+	uint32_t new_mask = slab_mask & ~conn->sent_slabs_mask;
+	struct cinder_slab_desc slab_descs[CINDER_MAX_WIRE_SLABS];
+	int slab_fds[CINDER_MAX_WIRE_SLABS];
+	unsigned int nslabs = 0;
+
+	for (uint32_t s = 0; s < CINDER_MAX_WIRE_SLABS; s++) {
+		if (!(new_mask & (1u << s)))
+			continue;
+		size_t ssz = 0;
+		int sfd = cinder_bridge_slab_fd(s, &ssz);
+		if (sfd < 0) {
+			pthread_mutex_unlock(&conn->write_lock);
+			send_reply(conn, op, req_id, -MLG_LX_EFAULT, NULL, 0);
+			return -1;
+		}
+		slab_descs[nslabs].slab_id   = s;
+		slab_descs[nslabs].reserved  = 0;
+		slab_descs[nslabs].slab_size = (uint64_t)ssz;
+		slab_fds[nslabs]             = sfd;
+		nslabs++;
+	}
+
+	size_t payload_sz = sizeof(struct cinder_hsa_bo_alloc_resp) +
+			    nslabs * sizeof(struct cinder_slab_desc) +
+			    nextents * sizeof(struct cinder_mmap_extent);
+	uint8_t *payload = (uint8_t *)malloc(payload_sz);
+	if (!payload) {
+		pthread_mutex_unlock(&conn->write_lock);
+		send_reply(conn, op, req_id, -MLG_LX_ENOMEM, NULL, 0);
+		return -1;
+	}
+
+	struct cinder_hsa_bo_alloc_resp resp = *base_resp;
+	resp.nslab_fds = nslabs;
+	resp.nextents  = nextents;
+
+	uint8_t *p = payload;
+	memcpy(p, &resp, sizeof(resp));
+	p += sizeof(resp);
+	if (nslabs > 0) {
+		memcpy(p, slab_descs, nslabs * sizeof(struct cinder_slab_desc));
+		p += nslabs * sizeof(struct cinder_slab_desc);
+	}
+	if (nextents > 0 && extents)
+		memcpy(p, extents, nextents * sizeof(struct cinder_mmap_extent));
+
+	int sret = send_reply_locked(conn, op, 0, req_id, 0,
+				     payload, (uint32_t)payload_sz, slab_fds, nslabs);
+	if (sret == 0)
+		conn->sent_slabs_mask |= new_mask;
+	pthread_mutex_unlock(&conn->write_lock);
+	free(payload);
+	return sret;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -809,6 +880,11 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 	}
 
 	default:
+		if (hdr->op >= CINDER_OP_HSA_INFO && hdr->op < CINDER_OP_IMPORT_IOSURF) {
+			cinderd_hsa_handle(conn, &conn->hsa, (int)conn->peer_pid,
+					   conn->peer_comm, hdr, payload);
+			return;
+		}
 		send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOTTY, NULL, 0);
 		return;
 	}
@@ -867,6 +943,12 @@ static void *conn_thread_main(void *arg)
 		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down rt_lx_client\n",
 			(int)conn->peer_pid, conn->peer_comm);
 		rt_lx_client_destroy(lx);
+	}
+	if (conn->hsa) {
+		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down KFD session\n",
+			(int)conn->peer_pid, conn->peer_comm);
+		cinderd_hsa_destroy(conn->hsa);
+		conn->hsa = NULL;
 	}
 
 	pthread_mutex_lock(&conn->write_lock);
@@ -1048,7 +1130,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (cinderd_hsa_global_init(g_pdev) != 0) {
+		fprintf(stderr, "[cinderd] Warning: HSA/KFD compute subsystem unavailable (DRM-only mode)\n");
+	}
+
 	if (open_lock_and_socket() != 0) {
+		cinderd_hsa_global_shutdown();
 		linuxu_driver_shutdown();
 		cinder_bridge_stop_irq_poller();
 		rt_device_free(rdev);
@@ -1146,6 +1233,7 @@ int main(int argc, char **argv)
 	pthread_mutex_unlock(&g_conns_lock);
 
 	rt_lx_retire_drain();
+	cinderd_hsa_global_shutdown();
 	dump_klog(&g_klog_cur);
 
 	cinder_bridge_get_stats(&st);
