@@ -70,7 +70,7 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan clean
+.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan loom-serve clean
 
 all: probe smoke cinderd libdrm-mlg test-drm test-kfd-lx hsa test-hsa
 
@@ -82,6 +82,9 @@ radv:
 
 llama-vulkan:
 	bash scripts/build-llama-vulkan.sh
+
+loom-serve:
+	bash scripts/build-loom-serve.sh
 
 probe: build/cinder_probe
 smoke: build/cinder_compute_smoke
