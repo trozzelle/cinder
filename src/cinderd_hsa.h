@@ -17,7 +17,8 @@ extern "C" {
 #endif
 
 struct pci_dev;
-struct cinder_conn;
+struct cinder_peer;
+struct cinder_slab_ops;
 struct cinder_hsa_client;
 
 /* Global compute context lifecycle (opened once by cinderd on startup) */
@@ -29,22 +30,13 @@ int  cinderd_hsa_get_hdp_flush(uint32_t *bar, uint64_t *bar_offset, uint64_t *by
 int  cinderd_build_kfd_sysfs_blob(uint8_t **out_buf, size_t *out_len, uint32_t *gpu_id_out);
 
 /* Per-connection HSA/KFD session lifecycle */
-void cinderd_hsa_handle(struct cinder_conn *conn,
+void cinderd_hsa_handle(struct cinder_peer *peer,
+			const struct cinder_slab_ops *slab_ops,
 			struct cinder_hsa_client **slot,
 			int peer_pid, const char *peer_comm,
 			const struct cinder_msg_hdr *hdr,
 			const uint8_t *payload);
 void cinderd_hsa_destroy(struct cinder_hsa_client *client);
-
-/* Callbacks provided by cinderd.c for replying to a connection */
-void cinderd_conn_send_reply(struct cinder_conn *conn, uint16_t op,
-			     uint32_t req_id, int32_t status,
-			     const void *payload, uint32_t payload_len);
-int  cinderd_conn_send_bo_alloc_reply(struct cinder_conn *conn, uint16_t op,
-				      uint32_t req_id,
-				      const struct cinder_hsa_bo_alloc_resp *base_resp,
-				      const struct cinder_mmap_extent *extents,
-				      uint32_t nextents, uint32_t slab_mask);
 
 #ifdef __cplusplus
 }

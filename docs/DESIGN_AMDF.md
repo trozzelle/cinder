@@ -101,6 +101,12 @@ All 54 operations in `libamdf/src/gpu/umd/api_operations.inc` map cleanly onto `
 2. **Phase 3a.2 — `ROCm/hrx-system` macOS build (`libamdf` + `loom-serve`):**
    - Clone pinned `ROCm/hrx-system` under `third_party/hrx-system` (gitignored), apply `patches/hrx-system/` (`platform/macos/` + `umd/kfd/` portability + `BUILD.bazel` macOS/arm64 selects), and build `libamdf` + `loom-serve` with CMake + Ninja.
    - **Gate:** Pass live `libamdf` endpoint enumeration, device open, memory allocation/reservation, and AQL/SDMA user-queue execution tests on R9700 over `cinderd` (SIP ON).
-3. **Phase 3a.3 — Live `Inkling 2 Mini` on `loom-serve` (R9700, SIP ON):**
-   - Fetch `Geramy/Inkling-2-Mini-loom-serve` (`chat-r9700` preset + `unsloth/Inkling-2-Mini-GGUF` `UD-Q4_K_XL`) and start `loom-serve --device='amdgpu://?completion_spin_ns=4294967295' --pool_backing=fixed --parameter_mode=preload`.
-   - **Gate:** Verified coherent `/v1/chat/completions` output on R9700 with SIP enabled, measured short/2k decode and 1k/2k prefill `tok/s` compared against Linux R9700 baseline (`104.8 tok/s` / `3,869 tok/s`), and byte-exact 0-byte DART leak on shutdown.
+## 7. Shipped Implementation Notes & Live Results (Passed 2026-11-29)
+
+The shipped Track 3a implementation (`patches/hrx-system/cinder-macos-arm64.patch` against pinned `ROCm/hrx-system @ 5fbb30ba`, built via `make loom-serve`) refined several details discovered during live R9700 bring-up:
+
+- **Opcode & platform tree:** Shipped as `CINDER_OP_LX_KFD_TOPOLOGY = 9` (TLV sysfs bundle) and reused `libamdf/src/platform/linux/` with `#if defined(__APPLE__)` + `host_cache_arm64.c` rather than duplicating a `platform/macos/` tree (every `umd/kfd/` file directly includes `platform/linux/*.h`).
+- **16 KiB Apple Silicon KFD geometry:** `code_queue.c` passes `.ring_byte_length = 0` so `libamdf` selects the family minimum (`16384` on macOS arm64, `4096` on Linux); `kfd/target/{pm4,aql,sdma}_queue.c` accept `16384`-byte rings and `max(8192, page_size)` doorbells; `compute_storage.c` validates 4 KiB-aligned `ctl_stack_size` (`28672` bytes on R9700).
+- **ARM64 publish barriers:** `runtime/src/iree/hal/memory_scope_host_generic.c` executes outer-shareable `dmb oshst` / `dmb osh` barriers on `__aarch64__` before BAR2 doorbell writes.
+- **Zero-`USERPTR` weight streaming:** Disabled `AMDF_MEMORY_PROFILE_ROLE_REGISTER` (KFD `USERPTR`, which requires Linux MMU notifiers) on `__APPLE__` and advertised `AMDF_MEMORY_FLAG_HOST_FILE_IO` / `AMDF_HOST_MAPPING_FEATURE_FILE_IO` on owned GTT profiles (since Cinder GTT slabs are regular `MAP_SHARED` RAM pages), letting `file_staging` stream `16.4 GiB` weights directly through `16 MiB` DART lanes into R9700 GDDR6 in `10.76 s`.
+- **Live R9700 results (`thinkingmachines/Inkling-2-Mini` `UD-Q4_K_XL`, `chat-r9700`, SIP ON):** `1.39 s` Loom JIT compile (`2,118` entries), **`111.3 tok/s`** short decode (`+6.2%` vs Linux baseline), **`3,346 / 3,746 / 4,781 tok/s`** prefill (`~1k / ~2k / ~8k`), **`237.1–243.1 tok/s`** 4-stream aggregate decode, `224 MiB` peak DART, `0`-byte leak on teardown.

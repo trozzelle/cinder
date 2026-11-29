@@ -7,6 +7,7 @@
  * plain macOS userspace — keeping SIP enabled.
  */
 
+#include "cinder_wire.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
@@ -69,6 +70,8 @@ typedef struct __attribute__((packed)) {
 
 #define CINDER_PAGE_SIZE      16384ULL
 #define CINDER_MAX_SLABS      16
+CINDER_STATIC_ASSERT(CINDER_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
+		     "CINDER_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
 #define CINDER_MAX_VMAPS      1024
 #define CINDER_BAR0_SYNTH_VA  0x0000600000000000ULL
 #define TINYGPU_BIN_PATH      "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"

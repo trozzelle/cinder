@@ -16,7 +16,6 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,12 +24,8 @@
 #include <signal.h>
 #include <string>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <sys/ucontext.h>
-#include <sys/un.h>
-#include <thread>
 #include <unistd.h>
-#include <unordered_map>
 #include <vector>
 
 namespace mac_hsa {
@@ -40,107 +35,21 @@ constexpr uint64_t kCinderReportedDriverBuild = 267;
 constexpr uint64_t kCinderDefaultMaxWindow    = 4ULL << 30;
 constexpr size_t   kMaxRpcChunkBytes          = 16ULL << 20;
 
-int send_all(int fd, const void *buf, size_t len) {
-    const auto *p = static_cast<const uint8_t *>(buf);
-    while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        p += size_t(n);
-        len -= size_t(n);
-    }
-    return 0;
-}
-
-int recv_all(int fd, void *buf, size_t len) {
-    auto *p = static_cast<uint8_t *>(buf);
-    while (len > 0) {
-        ssize_t n = recv(fd, p, len, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) return -1;
-        p += size_t(n);
-        len -= size_t(n);
-    }
-    return 0;
-}
-
-int recv_hdr_with_fds(int fd, cinder_msg_hdr *hdr, int *fds, unsigned int *nfds) {
-    auto *dst = reinterpret_cast<uint8_t *>(hdr);
-    size_t got = 0;
-    unsigned int fcount = 0;
-
-    while (got < sizeof(*hdr)) {
-        struct iovec iov{};
-        iov.iov_base = dst + got;
-        iov.iov_len = sizeof(*hdr) - got;
-        uint8_t cbuf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
-        struct msghdr msg{};
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-
-        ssize_t n = recvmsg(fd, &msg, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            for (unsigned int i = 0; i < fcount; ++i) close(fds[i]);
-            return -1;
-        }
-        if (n == 0) {
-            for (unsigned int i = 0; i < fcount; ++i) close(fds[i]);
-            return -1;
-        }
-        got += size_t(n);
-
-        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-                size_t bytes = cm->cmsg_len - CMSG_LEN(0);
-                size_t count = bytes / sizeof(int);
-                const auto *in_fds = reinterpret_cast<const int *>(CMSG_DATA(cm));
-                for (size_t i = 0; i < count; ++i) {
-                    if (fcount < CINDER_MAX_WIRE_SLABS)
-                        fds[fcount++] = in_fds[i];
-                    else
-                        close(in_fds[i]);
-                }
-            }
-        }
-    }
-
-    *nfds = fcount;
-    return 0;
-}
-
-hsa_status_t status_from_errno(int err) {
-    if (err == 0) return HSA_STATUS_SUCCESS;
-    int e = err < 0 ? -err : err;
+hsa_status_t status_from_wire(int32_t wire_err) {
+    if (wire_err == 0) return HSA_STATUS_SUCCESS;
+    int32_t host = cinder_wire_errno(wire_err, CINDER_ERRNO_WIRE_TO_HOST);
+    int e = host < 0 ? -host : host;
     switch (e) {
     case ENOMEM:
-    case ENOSPC: return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+    case ENOSPC:
+    case EBUSY:
+    case EAGAIN: return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
     case EINVAL:
     case ENOENT: return HSA_STATUS_ERROR_INVALID_ARGUMENT;
     case EFAULT: return static_cast<hsa_status_t>(HSA_STATUS_ERROR_MEMORY_FAULT);
-    case EBUSY:
-    case EAGAIN: return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
     default:     return HSA_STATUS_ERROR;
     }
 }
-
-struct PendingReq {
-    PendingReq            *next = nullptr;
-    uint32_t               req_id = 0;
-    std::condition_variable cv;
-    bool                   done = false;
-    int                    err = 0;
-    cinder_msg_hdr         rhdr{};
-    std::vector<uint8_t>   rpayload;
-};
 
 class CinderConnection;
 
@@ -164,7 +73,6 @@ struct sigaction g_prev_bus{};
 class CinderConnection final : public Connection {
 public:
     CinderConnection() {
-        slab_fds_.fill(-1);
         power_.words[amdgpu::power::Version] = amdgpu::power::kVersion;
         power_.words[amdgpu::power::Generation] = 1;
         power_.words[amdgpu::power::Flags] = amdgpu::power::VRAMPreserved;
@@ -187,48 +95,25 @@ public:
             __atomic_store_n(&gate_page_->retired, 1u, __ATOMIC_SEQ_CST);
             __atomic_store_n(&gate_page_->open, 0u, __ATOMIC_SEQ_CST);
         }
-        closeSocket();
+        cinder_client_close(cli_);
+        cli_ = nullptr;
         window_.clear();
-        for (int fd : slab_fds_) {
-            if (fd >= 0) close(fd);
-        }
     }
 
     hsa_status_t connectAndInit() {
-        const char *path = std::getenv("CINDER_SOCKET");
-        if (!path || !path[0]) path = CINDER_DEFAULT_SOCK_PATH;
-
-        int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (fd < 0) return HSA_STATUS_ERROR;
-
-        struct sockaddr_un addr{};
-        addr.sun_family = AF_UNIX;
-        if (std::strlen(path) >= sizeof(addr.sun_path)) {
-            close(fd);
-            return HSA_STATUS_ERROR_INVALID_ARGUMENT;
-        }
-        std::strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
-        if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) != 0) {
-            close(fd);
-            return HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS;
+        int32_t rc = cinder_client_open(nullptr, &cli_);
+        if (rc != 0) {
+            if (rc == -CINDER_LX_ENAMETOOLONG || rc == -CINDER_LX_EINVAL)
+                return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+            if (rc == -CINDER_LX_ENOENT || rc == -CINDER_LX_ECONNREFUSED)
+                return HSA_STATUS_ERROR_INCOMPATIBLE_ARGUMENTS;
+            return HSA_STATUS_ERROR;
         }
 
-        int one = 1;
-        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-        int bufsize = 4 << 20;
-        (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
-
-        sock_ = fd;
-        reader_ = std::thread([this]() { readerLoop(); });
-
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_INFO, 0, nullptr, 0, nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_info_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
-
-        std::memcpy(&info_, rpayload.data(), sizeof(info_));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_INFO,
+                                       nullptr, 0, &info_, sizeof(info_));
+        if (r != 0)
+            return status_from_wire(r);
 
         // Populate DeviceSnapshot & DeviceProperties
         snapshot_.registryID  = info_.registry_id;
@@ -297,10 +182,8 @@ public:
                 continue;
             if (window_.reserve(aligned, sz) == sz) {
                 cinder_hsa_set_window_req wreq{ aligned, sz };
-                cinder_msg_hdr whdr{};
-                int wr = rpcCall(CINDER_OP_HSA_SET_WINDOW, 0, &wreq, sizeof(wreq),
-                                 nullptr, 0, &whdr, nullptr);
-                if (wr == 0 && whdr.status == 0) {
+                if (cinder_client_call(cli_, CINDER_OP_HSA_SET_WINDOW,
+                                       &wreq, sizeof(wreq), nullptr, 0) == 0) {
                     win_base = aligned;
                     window_size_ = sz;
                     break;
@@ -339,13 +222,11 @@ public:
     }
 
     hsa_status_t memoryAvailable(uint64_t &out) override {
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_MEM_USAGE, 0, nullptr, 0, nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_mem_usage_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
         cinder_hsa_mem_usage_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_MEM_USAGE,
+                                       nullptr, 0, &resp, sizeof(resp));
+        if (r != 0)
+            return status_from_wire(r);
         out = resp.free_bytes;
         return HSA_STATUS_SUCCESS;
     }
@@ -358,13 +239,11 @@ public:
     hsa_status_t allocateBuffer(uint64_t size, DeviceBuffer &out) override {
         if (!size) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         cinder_hsa_bo_alloc_req req{ size, 16384, CINDER_HSA_DOMAIN_VRAM, 0 };
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_BO_ALLOC, 0, &req, sizeof(req), nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_bo_alloc_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
         cinder_hsa_bo_alloc_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_BO_ALLOC,
+                                       &req, sizeof(req), &resp, sizeof(resp));
+        if (r != 0)
+            return status_from_wire(r);
         out = { resp.handle, resp.gpu_va, resp.size };
         return HSA_STATUS_SUCCESS;
     }
@@ -389,9 +268,8 @@ public:
             window_.give(mapped_va, mapped_sz);
         }
         cinder_hsa_bo_free_req req{ buf.handle };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_BO_FREE, 0, &req, sizeof(req), nullptr, 0, &rhdr, nullptr);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE,
+                                                   &req, sizeof(req), nullptr, 0));
     }
 
     hsa_status_t readBuffer(const DeviceBuffer &buf, uint64_t offset, void *dst, size_t size) override {
@@ -401,12 +279,10 @@ public:
         while (done < size) {
             size_t chunk = std::min(size - done, kMaxRpcChunkBytes);
             cinder_hsa_bo_read_req req{ buf.handle, offset + done, chunk };
-            cinder_msg_hdr rhdr{};
-            std::vector<uint8_t> rpayload;
-            int r = rpcCall(CINDER_OP_HSA_BO_READ, 0, &req, sizeof(req), nullptr, 0, &rhdr, &rpayload);
-            if (r != 0 || rhdr.status != 0 || rpayload.size() < chunk)
-                return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
-            std::memcpy(out + done, rpayload.data(), chunk);
+            int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_BO_READ,
+                                           &req, sizeof(req), out + done, uint32_t(chunk));
+            if (r != 0)
+                return status_from_wire(r);
             done += chunk;
         }
         return HSA_STATUS_SUCCESS;
@@ -419,11 +295,17 @@ public:
         while (done < size) {
             size_t chunk = std::min(size - done, kMaxRpcChunkBytes);
             cinder_hsa_bo_write_req req{ buf.handle, offset + done, chunk };
-            cinder_msg_hdr rhdr{};
-            int r = rpcCall(CINDER_OP_HSA_BO_WRITE, 0, &req, sizeof(req),
-                            in + done, chunk, &rhdr, nullptr);
-            if (r != 0 || rhdr.status != 0)
-                return status_from_errno(r ? r : rhdr.status);
+            cinder_rpc_req rpc{};
+            rpc.op        = CINDER_OP_HSA_BO_WRITE;
+            rpc.part0     = &req;
+            rpc.part0_len = sizeof(req);
+            rpc.part1     = in + done;
+            rpc.part1_len = uint32_t(chunk);
+            cinder_rpc_reply rep{};
+            int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
+            free(rep.part0);
+            if (r != 0 || rep.status != 0)
+                return status_from_wire(r ? r : rep.status);
             done += chunk;
         }
         return HSA_STATUS_SUCCESS;
@@ -431,80 +313,70 @@ public:
 
     hsa_status_t invalidateCodeCaches() override {
         cinder_hsa_code_sync_req req{ 200000, 0 };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_CODE_SYNC, 0, &req, sizeof(req), nullptr, 0, &rhdr, nullptr);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_CODE_SYNC,
+                                                   &req, sizeof(req), nullptr, 0));
     }
 
     hsa_status_t allocateSharedBuffer(uint64_t size, SharedBuffer &out) override {
         if (!size) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         cinder_hsa_bo_alloc_req req{ size, 16384, CINDER_HSA_DOMAIN_GTT, 0 };
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_BO_ALLOC, 0, &req, sizeof(req), nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_bo_alloc_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
+        cinder_rpc_req rpc{};
+        rpc.op        = CINDER_OP_HSA_BO_ALLOC;
+        rpc.part0     = &req;
+        rpc.part0_len = sizeof(req);
+        cinder_rpc_reply rep{};
+        int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
+        if (r != 0 || rep.status != 0 || !rep.part0 ||
+            rep.payload_len < sizeof(cinder_hsa_bo_alloc_resp)) {
+            free(rep.part0);
+            return status_from_wire(r ? r : (rep.status ? rep.status : -CINDER_LX_EIO));
+        }
 
         cinder_hsa_bo_alloc_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
-        size_t need = sizeof(resp) +
-                      resp.nslab_fds * sizeof(cinder_slab_desc) +
-                      resp.nextents * sizeof(cinder_mmap_extent);
-        if (rpayload.size() < need || resp.nextents == 0) {
+        std::memcpy(&resp, rep.part0, sizeof(resp));
+        size_t need = sizeof(resp) + size_t(resp.nextents) * sizeof(cinder_mmap_extent);
+        if (rep.payload_len < need || resp.nextents == 0) {
+            free(rep.part0);
             cinder_hsa_bo_free_req freq{ resp.handle };
-            (void)rpcCall(CINDER_OP_HSA_BO_FREE, 0, &freq, sizeof(freq), nullptr, 0, nullptr, nullptr);
+            (void)cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE, &freq, sizeof(freq), nullptr, 0);
             return HSA_STATUS_ERROR;
         }
 
-        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(
-            rpayload.data() + sizeof(resp) + resp.nslab_fds * sizeof(cinder_slab_desc));
+        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rep.part0 + sizeof(resp));
 
         {
             std::lock_guard<std::mutex> wlk(window_lock_);
             if (!window_.take(resp.gpu_va, resp.size)) {
+                free(rep.part0);
                 cinder_hsa_bo_free_req freq{ resp.handle };
-                (void)rpcCall(CINDER_OP_HSA_BO_FREE, 0, &freq, sizeof(freq), nullptr, 0, nullptr, nullptr);
+                (void)cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE, &freq, sizeof(freq), nullptr, 0);
                 return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
             }
         }
 
-        uint64_t dst_off = 0;
-        bool ok = true;
-        for (uint32_t i = 0; i < resp.nextents; ++i) {
-            uint32_t sid = ext[i].slab_or_bar;
-            int sfd = -1;
-            {
-                std::lock_guard<std::mutex> lk(lock_);
-                if (sid < CINDER_MAX_WIRE_SLABS) sfd = slab_fds_[sid];
-            }
-            if (sfd < 0 || dst_off + ext[i].bytes > resp.size) {
-                ok = false;
-                break;
-            }
-            void *target = reinterpret_cast<void *>(uintptr_t(resp.gpu_va + dst_off));
-            void *p = mmap(target, size_t(ext[i].bytes), PROT_READ | PROT_WRITE,
-                           MAP_SHARED | MAP_FIXED, sfd, off_t(ext[i].offset));
-            if (p != target) {
-                ok = false;
-                break;
-            }
-            dst_off += ext[i].bytes;
-        }
+        void *mapped = nullptr;
+        cinder_map_req mreq{};
+        mreq.fixed_target = reinterpret_cast<void *>(uintptr_t(resp.gpu_va));
+        mreq.length       = resp.size;
+        mreq.prot         = PROT_READ | PROT_WRITE;
+        mreq.flags        = CINDER_MAP_ROLLBACK_RESTORE_NONE;
+        mreq.extents      = ext;
+        mreq.nextents     = resp.nextents;
+        int32_t mr = cinder_client_map(cli_, &mreq, &mapped);
+        free(rep.part0);
 
-        if (!ok || dst_off != resp.size) {
-            if (dst_off > 0)
-                munmap(reinterpret_cast<void *>(uintptr_t(resp.gpu_va)), size_t(dst_off));
+        if (mr != 0) {
             {
                 std::lock_guard<std::mutex> wlk(window_lock_);
                 window_.give(resp.gpu_va, resp.size);
             }
             cinder_hsa_bo_free_req freq{ resp.handle };
-            (void)rpcCall(CINDER_OP_HSA_BO_FREE, 0, &freq, sizeof(freq), nullptr, 0, nullptr, nullptr);
+            (void)cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE, &freq, sizeof(freq), nullptr, 0);
             return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
         }
 
         out.device = { resp.handle, resp.gpu_va, resp.size };
-        out.host = reinterpret_cast<void *>(uintptr_t(resp.gpu_va));
+        out.host = mapped;
         out.memoryType = 0;
         return HSA_STATUS_SUCCESS;
     }
@@ -526,14 +398,11 @@ public:
                              uint32_t packets, uint64_t &handle) override {
         if (queueSlotsExhausted()) return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
         cinder_hsa_queue_create_req req{ ring.device.handle, metadata.device.handle, packets, 0 };
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_QUEUE_CREATE, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_queue_create_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
         cinder_hsa_queue_create_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_QUEUE_CREATE,
+                                       &req, sizeof(req), &resp, sizeof(resp));
+        if (r != 0)
+            return status_from_wire(r);
         handle = resp.queue_handle;
         active_queues_.fetch_add(1, std::memory_order_acq_rel);
         return HSA_STATUS_SUCCESS;
@@ -541,22 +410,23 @@ public:
 
     hsa_status_t kickQueue(uint64_t handle, uint64_t packet) override {
         cinder_hsa_queue_kick_req req{ handle, packet };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_QUEUE_KICK, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, nullptr);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_QUEUE_KICK,
+                                                   &req, sizeof(req), nullptr, 0));
     }
 
     hsa_status_t serviceQueue(uint64_t handle, uint64_t &inactive) override {
         cinder_hsa_queue_service_req req{ handle };
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_QUEUE_SERVICE, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, &rpayload);
-        if (r != 0) return status_from_errno(r);
-        if (rpayload.size() >= sizeof(cinder_hsa_queue_service_resp)) {
-            cinder_hsa_queue_service_resp resp{};
-            std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        cinder_hsa_queue_service_resp resp{};
+        cinder_rpc_req rpc{};
+        rpc.op        = CINDER_OP_HSA_QUEUE_SERVICE;
+        rpc.part0     = &req;
+        rpc.part0_len = sizeof(req);
+        cinder_rpc_reply rep{};
+        rep.part0     = reinterpret_cast<uint8_t *>(&resp);
+        rep.part0_cap = sizeof(resp);
+        int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
+        if (r != 0) return status_from_wire(r);
+        if (rep.payload_len >= sizeof(resp)) {
             inactive = resp.inactive_value;
             if (resp.fault_flags & 1u) {
                 std::lock_guard<std::mutex> lk(fault_lock_);
@@ -565,7 +435,7 @@ public:
                 fault_.reason = (resp.fault_flags >> 1);
             }
         }
-        return status_from_errno(rhdr.status);
+        return status_from_wire(rep.status);
     }
 
     bool memoryFault(MemoryFault &out) override {
@@ -576,32 +446,26 @@ public:
                 return true;
             }
         }
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        if (rpcCall(CINDER_OP_HSA_FAULT_QUERY, 0, nullptr, 0, nullptr, 0, &rhdr, &rpayload) == 0 &&
-            rhdr.status == 0 && rpayload.size() >= sizeof(cinder_hsa_fault_resp)) {
-            cinder_hsa_fault_resp resp{};
-            std::memcpy(&resp, rpayload.data(), sizeof(resp));
-            if (resp.faulted) {
-                std::lock_guard<std::mutex> lk(fault_lock_);
-                has_fault_ = true;
-                fault_.address = resp.fault_va;
-                fault_.reason = resp.reason_flags;
-                out = fault_;
-                return true;
-            }
+        cinder_hsa_fault_resp resp{};
+        if (cinder_client_call(cli_, CINDER_OP_HSA_FAULT_QUERY,
+                               nullptr, 0, &resp, sizeof(resp)) == 0 && resp.faulted) {
+            std::lock_guard<std::mutex> lk(fault_lock_);
+            has_fault_ = true;
+            fault_.address = resp.fault_va;
+            fault_.reason = resp.reason_flags;
+            out = fault_;
+            return true;
         }
         return false;
     }
 
     hsa_status_t destroyQueue(uint64_t handle) override {
         cinder_hsa_queue_destroy_req req{ handle };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_QUEUE_DESTROY, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, nullptr);
-        if (r == 0 && rhdr.status == 0)
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_QUEUE_DESTROY,
+                                       &req, sizeof(req), nullptr, 0);
+        if (r == 0)
             active_queues_.fetch_sub(1, std::memory_order_acq_rel);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(r);
     }
 
     hsa_status_t copyBuffers(const DeviceBuffer &src, uint64_t srcOffset,
@@ -609,10 +473,8 @@ public:
                              size_t size) override {
         if (!size) return HSA_STATUS_SUCCESS;
         cinder_hsa_bo_copy_req req{ src.handle, srcOffset, dst.handle, dstOffset, size };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_BO_COPY, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, nullptr);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_BO_COPY,
+                                                   &req, sizeof(req), nullptr, 0));
     }
 
     uint64_t maxCopyBytes() override {
@@ -625,33 +487,27 @@ public:
     }
 
     hsa_status_t createSignalEvent(SignalEvent &out, std::string *why) override {
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_EVENT_CREATE, 0, nullptr, 0, nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_event_create_resp)) {
-            if (why) *why = "cinderd signal event creation failed";
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
-        }
         cinder_hsa_event_create_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_EVENT_CREATE,
+                                       nullptr, 0, &resp, sizeof(resp));
+        if (r != 0) {
+            if (why) *why = "cinderd signal event creation failed";
+            return status_from_wire(r);
+        }
         out = { resp.id, resp.trigger, resp.mailbox_va };
         return HSA_STATUS_SUCCESS;
     }
 
     hsa_status_t destroySignalEvent(uint32_t id) override {
         cinder_hsa_event_id_req req{ id, 0 };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_EVENT_DESTROY, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, nullptr);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_EVENT_DESTROY,
+                                                   &req, sizeof(req), nullptr, 0));
     }
 
     hsa_status_t setSignalEvent(uint32_t id) override {
         cinder_hsa_event_id_req req{ id, 0 };
-        cinder_msg_hdr rhdr{};
-        int r = rpcCall(CINDER_OP_HSA_EVENT_SET, 0, &req, sizeof(req),
-                        nullptr, 0, &rhdr, nullptr);
-        return status_from_errno(r ? r : rhdr.status);
+        return status_from_wire(cinder_client_call(cli_, CINDER_OP_HSA_EVENT_SET,
+                                                   &req, sizeof(req), nullptr, 0));
     }
 
     hsa_status_t waitSignalEvents(const uint32_t *ids, uint32_t count, uint32_t timeoutMs,
@@ -662,14 +518,18 @@ public:
         req.all = 0;
         req.timeout_ms = timeoutMs ? timeoutMs : 1u;
         std::memcpy(req.ids, ids, count * sizeof(uint32_t));
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_EVENT_WAIT, CINDER_FLAG_ASYNC, &req, sizeof(req),
-                        nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_event_wait_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
         cinder_hsa_event_wait_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        cinder_rpc_req rpc{};
+        rpc.op        = CINDER_OP_HSA_EVENT_WAIT;
+        rpc.flags     = CINDER_FLAG_ASYNC;
+        rpc.part0     = &req;
+        rpc.part0_len = sizeof(req);
+        cinder_rpc_reply rep{};
+        rep.part0     = reinterpret_cast<uint8_t *>(&resp);
+        rep.part0_cap = sizeof(resp);
+        int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
+        if (r != 0 || rep.status != 0 || rep.payload_len < sizeof(resp))
+            return status_from_wire(r ? r : (rep.status ? rep.status : -CINDER_LX_EIO));
         result = (resp.result == 0) ? EventWaitResult::Fired : EventWaitResult::TimedOut;
         return HSA_STATUS_SUCCESS;
     }
@@ -681,16 +541,13 @@ public:
             return HSA_STATUS_SUCCESS;
         }
 
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_BAR_ENABLE, 0, nullptr, 0, nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_bar_enable_resp)) {
-            if (why) *why = "cinderd HDP flush query failed";
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
-        }
-
         cinder_hsa_bar_enable_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_BAR_ENABLE,
+                                       nullptr, 0, &resp, sizeof(resp));
+        if (r != 0) {
+            if (why) *why = "cinderd HDP flush query failed";
+            return status_from_wire(r);
+        }
 
         // Allocate an open doorbell gate page (kept alive until process exit)
         void *gpage = mmap(nullptr, 16384, PROT_READ | PROT_WRITE,
@@ -740,13 +597,11 @@ public:
     hsa_status_t allocateHostableBuffer(uint64_t size, DeviceBuffer &out) override {
         if (!size) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
         cinder_hsa_bo_alloc_req req{ size, 16384, CINDER_HSA_DOMAIN_VRAM_HOSTABLE, 0 };
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_BO_ALLOC, 0, &req, sizeof(req), nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_bo_alloc_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
         cinder_hsa_bo_alloc_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        int32_t r = cinder_client_call(cli_, CINDER_OP_HSA_BO_ALLOC,
+                                       &req, sizeof(req), &resp, sizeof(resp));
+        if (r != 0)
+            return status_from_wire(r);
         out = { resp.handle, resp.gpu_va, resp.size };
         return HSA_STATUS_SUCCESS;
     }
@@ -756,30 +611,41 @@ public:
             return HSA_STATUS_ERROR_INVALID_ARGUMENT;
 
         cinder_hsa_bo_map_cpu_req req{ buf.handle };
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_HSA_BO_MAP_CPU, 0, &req, sizeof(req), nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_hsa_bo_map_cpu_resp))
-            return status_from_errno(r ? r : (rhdr.status ? rhdr.status : -EIO));
+        cinder_rpc_req rpc{};
+        rpc.op        = CINDER_OP_HSA_BO_MAP_CPU;
+        rpc.part0     = &req;
+        rpc.part0_len = sizeof(req);
+        cinder_rpc_reply rep{};
+        int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
+        if (r != 0 || rep.status != 0 || !rep.part0 ||
+            rep.payload_len < sizeof(cinder_hsa_bo_map_cpu_resp)) {
+            free(rep.part0);
+            return status_from_wire(r ? r : (rep.status ? rep.status : -CINDER_LX_EIO));
+        }
 
         cinder_hsa_bo_map_cpu_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        std::memcpy(&resp, rep.part0, sizeof(resp));
         if (resp.nextents == 0 ||
-            rpayload.size() < sizeof(resp) + resp.nextents * sizeof(cinder_mmap_extent))
+            rep.payload_len < sizeof(resp) + size_t(resp.nextents) * sizeof(cinder_mmap_extent)) {
+            free(rep.part0);
             return HSA_STATUS_ERROR;
+        }
 
-        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rpayload.data() + sizeof(resp));
+        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rep.part0 + sizeof(resp));
 
         {
             std::lock_guard<std::mutex> wlk(window_lock_);
-            if (!window_.take(buf.address, buf.size))
+            if (!window_.take(buf.address, buf.size)) {
+                free(rep.part0);
                 return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+            }
         }
 
         void *target = reinterpret_cast<void *>(uintptr_t(buf.address));
         void *p = mmap(target, size_t(buf.size), PROT_NONE,
                        MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
         if (p != target) {
+            free(rep.part0);
             std::lock_guard<std::mutex> wlk(window_lock_);
             window_.give(buf.address, buf.size);
             return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
@@ -787,18 +653,27 @@ public:
 
         ensureBarSigHandler();
         uint64_t cur = 0;
+        bool ok = true;
         for (uint32_t i = 0; i < resp.nextents; ++i) {
             if (!registerBarRegion(uintptr_t(buf.address + cur), ext[i].bytes,
                                    buf.handle, ext[i].slab_or_bar, ext[i].offset)) {
-                return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+                ok = false;
+                break;
             }
             cur += ext[i].bytes;
+        }
+        free(rep.part0);
+        if (!ok) {
+            unregisterBarHandle(buf.handle);
+            std::lock_guard<std::mutex> wlk(window_lock_);
+            window_.give(buf.address, buf.size);
+            return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
         }
         return HSA_STATUS_SUCCESS;
     }
 
     hsa_status_t barWriteWait(unsigned) override {
-        return gone_.load(std::memory_order_acquire)
+        return cinder_client_is_gone(cli_)
             ? static_cast<hsa_status_t>(HSA_STATUS_ERROR_OUT_OF_RESOURCES)
             : HSA_STATUS_SUCCESS;
     }
@@ -813,15 +688,17 @@ public:
             .value    = is_write ? *val : 0u,
         };
         if (is_write) {
-            return rpcSendNoReply(CINDER_OP_LX_BAR_RW, &req, sizeof(req));
+            cinder_rpc_req rpc{};
+            rpc.op        = CINDER_OP_LX_BAR_RW;
+            rpc.flags     = CINDER_FLAG_NOREPLY;
+            rpc.part0     = &req;
+            rpc.part0_len = sizeof(req);
+            return cinder_client_call_ex(cli_, &rpc, nullptr);
         }
-        cinder_msg_hdr rhdr{};
-        std::vector<uint8_t> rpayload;
-        int r = rpcCall(CINDER_OP_LX_BAR_RW, 0, &req, sizeof(req), nullptr, 0, &rhdr, &rpayload);
-        if (r != 0 || rhdr.status != 0 || rpayload.size() < sizeof(cinder_lx_bar_rw_resp))
-            return -EIO;
         cinder_lx_bar_rw_resp resp{};
-        std::memcpy(&resp, rpayload.data(), sizeof(resp));
+        if (cinder_client_call(cli_, CINDER_OP_LX_BAR_RW,
+                               &req, sizeof(req), &resp, sizeof(resp)) != 0)
+            return -CINDER_LX_EIO;
         *val = resp.value;
         return 0;
     }
@@ -847,188 +724,17 @@ private:
         return false;
     }
 
-    int rpcSendNoReply(uint16_t op, const void *p1, size_t len1) {
-        int sock = -1;
-        {
-            std::lock_guard<std::mutex> lk(lock_);
-            if (sock_ < 0 || gone_.load(std::memory_order_acquire))
-                return -ENODEV;
-            sock = sock_;
-        }
-        cinder_msg_hdr hdr{};
-        hdr.magic       = CINDER_WIRE_MAGIC;
-        hdr.version     = CINDER_WIRE_VERSION;
-        hdr.op          = op;
-        hdr.flags       = CINDER_FLAG_NOREPLY;
-        hdr.req_id      = 0;
-        hdr.payload_len = uint32_t(len1);
-
-        std::lock_guard<std::mutex> slk(send_lock_);
-        int sr = send_all(sock, &hdr, sizeof(hdr));
-        if (sr == 0 && len1 > 0) sr = send_all(sock, p1, len1);
-        return sr == 0 ? 0 : -ENODEV;
-    }
-    void closeSocket() {
-        gone_.store(true, std::memory_order_release);
-        int fd = -1;
-        {
-            std::lock_guard<std::mutex> lk(lock_);
-            fd = sock_;
-            sock_ = -1;
-        }
-        if (fd >= 0) {
-            shutdown(fd, SHUT_RDWR);
-            close(fd);
-        }
-        if (reader_.joinable()) reader_.join();
-    }
-
-    void readerLoop() {
-        for (;;) {
-            int fd = -1;
-            {
-                std::lock_guard<std::mutex> lk(lock_);
-                fd = sock_;
+    void unregisterBarHandle(uint64_t bo_handle) {
+        std::lock_guard<std::mutex> lk(g_bar_regions_lock);
+        for (auto &reg : g_bar_regions) {
+            if (reg.in_use.load(std::memory_order_acquire) &&
+                reg.conn == this && reg.bo_handle == bo_handle) {
+                reg.in_use.store(false, std::memory_order_release);
             }
-            if (fd < 0) break;
-
-            cinder_msg_hdr hdr{};
-            int rfds[CINDER_MAX_WIRE_SLABS];
-            unsigned int nrfds = 0;
-            if (recv_hdr_with_fds(fd, &hdr, rfds, &nrfds) != 0) break;
-            if (hdr.magic != CINDER_WIRE_MAGIC || hdr.version != CINDER_WIRE_VERSION ||
-                hdr.payload_len > CINDER_MAX_PAYLOAD_BYTES) {
-                for (unsigned int i = 0; i < nrfds; ++i) close(rfds[i]);
-                break;
-            }
-
-            std::vector<uint8_t> payload(hdr.payload_len);
-            if (hdr.payload_len > 0 && recv_all(fd, payload.data(), hdr.payload_len) != 0) {
-                for (unsigned int i = 0; i < nrfds; ++i) close(rfds[i]);
-                break;
-            }
-
-            std::lock_guard<std::mutex> lk(lock_);
-            if (nrfds > 0) {
-                bool paired = false;
-                if (hdr.op == CINDER_OP_HSA_BO_ALLOC && hdr.status == 0 &&
-                    payload.size() >= sizeof(cinder_hsa_bo_alloc_resp)) {
-                    cinder_hsa_bo_alloc_resp br{};
-                    std::memcpy(&br, payload.data(), sizeof(br));
-                    if (br.nslab_fds == nrfds &&
-                        payload.size() >= sizeof(br) + br.nslab_fds * sizeof(cinder_slab_desc)) {
-                        const auto *descs = reinterpret_cast<const cinder_slab_desc *>(
-                            payload.data() + sizeof(br));
-                        for (unsigned int i = 0; i < nrfds; ++i) {
-                            uint32_t sid = descs[i].slab_id;
-                            if (sid < CINDER_MAX_WIRE_SLABS) {
-                                if (slab_fds_[sid] >= 0) close(slab_fds_[sid]);
-                                slab_fds_[sid] = rfds[i];
-                            } else {
-                                close(rfds[i]);
-                            }
-                        }
-                        paired = true;
-                    }
-                }
-                if (!paired) {
-                    for (unsigned int i = 0; i < nrfds; ++i) close(rfds[i]);
-                }
-            }
-
-            PendingReq *match = nullptr;
-            for (PendingReq **link = &pending_; *link; link = &(*link)->next) {
-                if ((*link)->req_id == hdr.req_id) {
-                    match = *link;
-                    *link = match->next;
-                    break;
-                }
-            }
-            if (match) {
-                match->rhdr = hdr;
-                match->rpayload = std::move(payload);
-                match->err = 0;
-                match->done = true;
-                match->cv.notify_one();
-            }
-        }
-
-        gone_.store(true, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(lock_);
-        while (pending_) {
-            PendingReq *p = pending_;
-            pending_ = p->next;
-            p->err = -ENODEV;
-            p->done = true;
-            p->cv.notify_one();
         }
     }
 
-    int rpcCall(uint16_t op, uint32_t flags,
-                const void *p1, size_t len1,
-                const void *p2, size_t len2,
-                cinder_msg_hdr *rhdr_out, std::vector<uint8_t> *rpayload_out) {
-        PendingReq req;
-        int sock = -1;
-        {
-            std::lock_guard<std::mutex> lk(lock_);
-            if (sock_ < 0 || gone_.load(std::memory_order_acquire))
-                return -ENODEV;
-            sock = sock_;
-            uint32_t id = next_req_id_++;
-            if (next_req_id_ == 0) next_req_id_ = 1;
-            req.req_id = id;
-            req.next = pending_;
-            pending_ = &req;
-        }
-
-        cinder_msg_hdr hdr{};
-        hdr.magic       = CINDER_WIRE_MAGIC;
-        hdr.version     = CINDER_WIRE_VERSION;
-        hdr.op          = op;
-        hdr.flags       = flags;
-        hdr.req_id      = req.req_id;
-        hdr.payload_len = uint32_t(len1 + len2);
-
-        int sr = 0;
-        {
-            std::lock_guard<std::mutex> slk(send_lock_);
-            sr = send_all(sock, &hdr, sizeof(hdr));
-            if (sr == 0 && len1 > 0) sr = send_all(sock, p1, len1);
-            if (sr == 0 && len2 > 0) sr = send_all(sock, p2, len2);
-        }
-
-        if (sr != 0) {
-            gone_.store(true, std::memory_order_release);
-            std::lock_guard<std::mutex> lk(lock_);
-            for (PendingReq **link = &pending_; *link; link = &(*link)->next) {
-                if (*link == &req) {
-                    *link = req.next;
-                    break;
-                }
-            }
-            return -ENODEV;
-        }
-
-        {
-            std::unique_lock<std::mutex> lk(lock_);
-            req.cv.wait(lk, [&]() { return req.done; });
-        }
-
-        if (req.err != 0) return req.err;
-        if (rhdr_out) *rhdr_out = req.rhdr;
-        if (rpayload_out) *rpayload_out = std::move(req.rpayload);
-        return 0;
-    }
-
-    std::mutex lock_;
-    std::mutex send_lock_;
-    int sock_ = -1;
-    std::thread reader_;
-    std::atomic<bool> gone_{false};
-    uint32_t next_req_id_ = 1;
-    PendingReq *pending_ = nullptr;
-    std::array<int, CINDER_MAX_WIRE_SLABS> slab_fds_{};
+    cinder_client *cli_ = nullptr;
 
     cinder_hsa_info_resp info_{};
     DeviceSnapshot snapshot_{};
