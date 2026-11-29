@@ -8,8 +8,16 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
 
 **Cinder** keeps **stock, Apple-signed, notarized `TinyGPU.app`** unmodified as a thin PCIe/BAR/DART transport (so **SIP stays enabled**) and runs upstream Linux `amdgpu` + `amdkfd` + DRM/TTM (`mac_linuxgpu`'s host-built `linuxu`) in a normal macOS userspace process (`cinderd`), targeting:
 
-1. **Stage 0 (active spike):** Prove unmodified upstream `amdgpu_pci_probe` + firmware load + IP discovery + KFD/SDMA/GFX12 bring-up on a live **AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`)** over stock `TinyGPU.app` on an **M5 Ultra Mac Studio** with SIP enabled.
-2. **Stage 1 (inference frontier):** Serve **Inkling 2 Mini** (26.4B looped MoE) at SOTA speed on the R9700 over macOS (`libamdf` / Loom, Mesa RADV Vulkan, or TensorFold), and explore **zero-copy `IOSurface` / `MTLBuffer` ↔ R9700 DART DMA** for heterogeneous M5 Ultra + R9700 serving.
+1. **Stage 0 (PASSED 2026-11-28):** Verified unmodified upstream `amdgpu 3.64.0` + `amdkfd` full hardware bring-up (IP discovery, ATOM VBIOS, 32,624 MiB VRAM / 512 MiB GART, PSP v14.0.3, SMU v14.0.3, MES v12, KFD node `1002:7551`, 64 active CUs, GFX/Compute/SDMA0/SDMA1/VCN/JPEG rings, peak `9.65 MiB` DART usage, `2,200+` polled IH interrupts) on a live **AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`)** over stock `TinyGPU.app` on an **M5 Ultra Mac Studio** with SIP enabled.
+2. **Stage 1 (next):** Real GPU compute (`cinderd` daemon exposing `libhsa-runtime64.dylib` + `libmlg_drm` / Mesa RADV Vulkan + `libamdf` / Loom) targeting SOTA **Inkling 2 Mini** serving on R9700 and zero-copy `IOSurface` / `MTLBuffer` ↔ R9700 DART DMA for heterogeneous M5 Ultra + R9700 serving.
+
+## Quick Run (on `studio`)
+
+```sh
+make lib-cinder   # one-time: builds third_party/mac_linuxgpu/build-cinder/libmacamgdu-cinder.a
+make probe        # builds build/cinder_probe
+./build/cinder_probe --reset --no-pcie-dpm
+```
 
 ## Layout
 

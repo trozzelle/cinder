@@ -15,11 +15,14 @@ Cinder builds a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and 
    - **`ANX7415` Boot-Latch Quirk:** Powering the dock on with a TB5 cable attached while no host completes PD negotiation wedges `ANX7415` (`1f29:7406`). Always power on with the dock-side TB5 port empty, or unplug/replug the dock end.
    - **PCIe / TB5 Constraints:** No PCIe atomics over TB5 (use upstream non-atomic firmware path); **256 MiB BAR0 aperture** (no ReBAR API); **~2,047 MiB Apple DART IOVA window** (`16 KB` DART page granularity).
 3. **Stock Apple-Signed `TinyGPU.app` Invariants (`org.tinygrad.tinygpu.driver2`):**
-   - Treated as an **immutable, unmodified Apple-signed binary** (`TeamIdentifier=9YG3G8543N`).
-   - Supported `IOUserClient` primitives: `CopyClientMemoryForType(0..5)` (BAR map), `CopyClientMemoryForType(size >= 6)` (`CreateDMA`), `ReadCfg`, `WriteCfg`, `Reset` (FLR → HotReset), `PrepareDMA` (`>= 4097` bytes, up to 32 DART segments).
-   - **Critical gotcha:** Stock `TinyGPU.app` has **NO `UnprepareDMA`/`FreeDMA`** selector (DMA handles release only on `IOUserClient` close) and **NO MSI-X interrupt source**. All `linuxu` DART allocations MUST suballocate from a fixed recycled slab pool; all `amdgpu` interrupts MUST be driven by userspace IH-ring polling.
+   - Treated as an **immutable, unmodified Apple-signed binary** (`TeamIdentifier=9YG3G8543N`), installed and approved on `studio` (`[activated enabled]`).
+   - Direct `IOServiceOpen("tinygpu")` from other processes returns `0xe00002e2` (`kIOReturnNotPermitted`) because `TinyGPU.app` holds `com.apple.developer.driverkit.userclient-access` for its own bundle. `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` and speaks its Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ/WRITE`, `CMD_RESET`, `CMD_MMIO_READ/WRITE`).
+   - **Critical hardware/driver invariants proved in Stage 0:**
+     - Stock `TinyGPU.app` has **no `UnprepareDMA`/`FreeDMA`** and **no MSI-X interrupt source**. All `linuxu` coherent/GTT allocations suballocate from a fixed `256 MiB` (`4 × 64 MiB`) DART slab pool; all `amdgpu` interrupts are driven by a `200 µs` userspace IH-ring poller calling `linuxu_rt_inject_irq(0)`.
+     - Bulk BAR0 accesses route through `linuxu_aperture_ops`; direct scalar struct reads/writes to the synthetic BAR0 VA (`0x600000000000`) are transparently trapped and forwarded by the ARM64 load/store decoder in `src/tinygpu_bridge.c`.
+     - **SMU PCIe DPM (`PP_PCIE_DPM_MASK = 0x4`) MUST stay cleared** (`--no-pcie-dpm`, default in `cinder_probe`) so SMU `EnableAllSmuFeatures` does not trigger a PCIe link-speed retrain across the `JHL9480` TB5 tunnel.
 4. **Upstream Submodule Hygiene (`mac_linuxgpu`):**
-   - Keep `third_party/mac_linuxgpu` unmodified (or track minimal patches explicitly). Build host-mode `libmacamgdu.a` via `make lib` and link Cinder's `tinygpu_bridge` against it.
+   - Keep `third_party/mac_linuxgpu` unmodified on `studio` (`~/Development/ml/tools/cinder/third_party/mac_linuxgpu`). Build host-mode hardware archive `build-cinder/libmacamgdu-cinder.a` via `mk/cinder_lib.mk` (`-DLINUXU_DEXT_DK=1`, excluding the 6 DriverKit-libc stubs `linuxu/src/shims/dext_*.c`) and link `cinder` against it.
 
 ## Evidence & Verification Discipline
 
