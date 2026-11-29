@@ -44,6 +44,7 @@ enum cinder_op {
 	CINDER_OP_LX_MMAP_COMMIT   = 6,
 	CINDER_OP_LX_MUNMAP        = 7,
 	CINDER_OP_LX_BAR_RW        = 8,
+	CINDER_OP_LX_KFD_TOPOLOGY  = 9,
 
 	/* Path 2: Native Compute / HSA (rt/kfd_session.h / libhsa-runtime64) */
 	CINDER_OP_HSA_INFO         = 0x100,
@@ -181,6 +182,24 @@ struct cinder_lx_bar_rw_req {
 
 struct cinder_lx_bar_rw_resp {
 	uint64_t value;
+};
+
+/*
+ * LX_KFD_TOPOLOGY reply payload layout:
+ *   struct cinder_lx_kfd_topology_resp
+ *   repeated nfiles times:
+ *     struct cinder_sysfs_entry_hdr
+ *     char path[path_len]   (relative to sysfs root, NUL-free)
+ *     char data[data_len]   (UTF-8/ASCII attribute file contents)
+ */
+struct cinder_lx_kfd_topology_resp {
+	uint32_t nfiles;
+	uint32_t gpu_id;
+};
+
+struct cinder_sysfs_entry_hdr {
+	uint16_t path_len;
+	uint16_t data_len;
 };
 
 /* ------------------------------------------------------------------------- */

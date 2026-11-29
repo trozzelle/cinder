@@ -24,6 +24,10 @@ struct cinder_hsa_client;
 int  cinderd_hsa_global_init(struct pci_dev *pdev);
 void cinderd_hsa_global_shutdown(void);
 
+/* Shared KFD metadata helpers for Path 1 (libamdf / libmlg_drm) */
+int  cinderd_hsa_get_hdp_flush(uint32_t *bar, uint64_t *bar_offset, uint64_t *bytes);
+int  cinderd_build_kfd_sysfs_blob(uint8_t **out_buf, size_t *out_len, uint32_t *gpu_id_out);
+
 /* Per-connection HSA/KFD session lifecycle */
 void cinderd_hsa_handle(struct cinder_conn *conn,
 			struct cinder_hsa_client **slot,

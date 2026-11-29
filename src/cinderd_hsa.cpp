@@ -72,6 +72,13 @@ static_assert(sizeof(mlg_device_spec_wire) <= 32 * sizeof(uint64_t));
 struct rt_compute_ctx *g_compute_ctx = nullptr;
 struct amdgpu_device  *g_adev        = nullptr;
 
+/* Cached static KFD facts populated once during cinderd_hsa_global_init() */
+struct rt_kfd_apertures    g_kfd_ap{};
+struct rt_kfd_queue_limits g_kfd_qlim{};
+struct rt_kfd_hdp_flush    g_kfd_hdp{};
+bool                       g_kfd_facts_valid = false;
+bool                       g_kfd_hdp_valid   = false;
+
 struct HsaBoRec {
 	struct rt_kfd_bo *bo     = nullptr;
 	uint64_t          va     = 0;
@@ -398,7 +405,254 @@ extern "C" int cinderd_hsa_global_init(struct pci_dev *pdev)
 		g_adev = nullptr;
 		return -ENODEV;
 	}
-	fprintf(stderr, "[cinderd] HSA/KFD compute subsystem ready (host memory verified)\n");
+
+	/* Probe static KFD apertures, queue limits, and HDP flush once via a brief session */
+	struct rt_kfd_session *probe_sess = nullptr;
+	if (rt_kfd_session_open(g_adev, g_compute_ctx, 0, "cinderd-probe", &probe_sess) == 0) {
+		if (rt_kfd_session_apertures(probe_sess, &g_kfd_ap) == 0 &&
+		    rt_kfd_session_queue_limits(probe_sess, &g_kfd_qlim) == 0) {
+			g_kfd_facts_valid = true;
+		}
+		if (rt_kfd_session_hdp_flush(probe_sess, &g_kfd_hdp) == 0) {
+			g_kfd_hdp_valid = true;
+		}
+		(void)rt_kfd_session_close(probe_sess);
+	}
+
+	fprintf(stderr,
+		"[cinderd] HSA/KFD compute subsystem ready (gpu_id=0x%x, hdp=%s)\n",
+		g_kfd_ap.gpu_id, g_kfd_hdp_valid ? "ok" : "unavailable");
+	return 0;
+}
+
+extern "C" int cinderd_hsa_get_hdp_flush(uint32_t *bar, uint64_t *bar_offset, uint64_t *bytes)
+{
+	if (!g_kfd_hdp_valid)
+		return -ENODEV;
+	if (bar)        *bar = g_kfd_hdp.bar;
+	if (bar_offset) *bar_offset = g_kfd_hdp.bar_offset;
+	if (bytes)      *bytes = g_kfd_hdp.bytes;
+	return 0;
+}
+
+extern "C" int cinderd_build_kfd_sysfs_blob(uint8_t **out_buf, size_t *out_len, uint32_t *gpu_id_out)
+{
+	if (!out_buf || !out_len || !g_compute_ctx || !g_adev || !g_kfd_facts_valid)
+		return -ENODEV;
+
+	struct rt_compute_properties props{};
+	struct rt_compute_topology topo{};
+	struct rt_compute_memory_usage mem{};
+	struct rt_queue_geometry geom{};
+	struct cinder_pci_identity id{};
+	cinder_bridge_get_identity(&id);
+
+	if (rt_compute_properties(g_compute_ctx, &props) != 0 ||
+	    rt_device_topology(g_adev, &topo) != 0 ||
+	    rt_compute_memory_usage(g_compute_ctx, &mem) != 0 ||
+	    rt_queue_device_geometry(g_adev, &geom) != 0)
+		return -ENODEV;
+
+	std::vector<std::pair<std::string, std::string>> files;
+	auto add = [&](const std::string &path, const std::string &data) {
+		files.emplace_back(path, data);
+	};
+
+	auto fmt_u64 = [](uint64_t v) {
+		char b[32];
+		snprintf(b, sizeof(b), "%llu\n", (unsigned long long)v);
+		return std::string(b);
+	};
+
+	const uint32_t gpu_id = g_kfd_ap.gpu_id;
+	const uint32_t simd_per_cu = topo.simd_per_cu ? topo.simd_per_cu : (props.simd_per_cu ? props.simd_per_cu : 2u);
+	const uint32_t cus = props.cu_count ? props.cu_count : geom.compute_units;
+	const uint32_t simd_count = cus * simd_per_cu;
+	const uint32_t shader_engines = props.shader_engines ? props.shader_engines : geom.engines;
+	const uint32_t sa_per_se = props.shader_arrays_per_engine ? props.shader_arrays_per_engine : 2u;
+	const uint32_t array_count = shader_engines * sa_per_se;
+	const uint32_t cu_per_sa = array_count ? (cus / array_count) : 8u;
+	const uint32_t xcc_count = topo.xcc_count ? topo.xcc_count : 1u;
+	const uint32_t lds_kb = topo.lds_bytes ? (topo.lds_bytes / 1024u) : 64u;
+	const uint32_t wave_size = props.wavefront_size ? props.wavefront_size : 32u;
+	const uint32_t max_waves_per_simd = topo.max_waves_per_simd ? topo.max_waves_per_simd :
+					    (props.max_waves_per_simd ? props.max_waves_per_simd : 16u);
+	const uint32_t scratch_slots = topo.scratch_slots_per_cu ? topo.scratch_slots_per_cu : 32u;
+	const uint32_t location_id = (uint32_t(id.bus) << 8) | (uint32_t(id.dev) << 3) | id.func;
+	/* HSA_CAP_DOORBELL_TYPE_2_0 (2 << 18) | HSA_CAP_AQL_QUEUE_DOUBLE_MAP(0) |
+	 * HSA_CAP_MEM_EDCSUPPORTED(0) | revision in bits [7:4] */
+	const uint32_t capability = (2u << 18) | ((uint32_t(props.chip_revision) & 0xFu) << 4);
+	const uint64_t gtt_total = props.gart_bytes ? props.gart_bytes : (512ULL << 20);
+	const uint64_t vram_total = mem.total_bytes ? mem.total_bytes : props.vram_bytes;
+	const uint64_t vis_vram = mem.visible_bytes ? mem.visible_bytes : props.visible_vram_bytes;
+
+	add("class/kfd/kfd/topology/generation_id", "1\n");
+
+	/* Node 0: host CPU node */
+	add("class/kfd/kfd/topology/nodes/0/gpu_id", "0\n");
+	add("class/kfd/kfd/topology/nodes/0/properties",
+	    "cpu_cores_count 36\n"
+	    "simd_count 0\n"
+	    "mem_banks_count 1\n"
+	    "caches_count 0\n"
+	    "io_links_count 1\n"
+	    "p2p_links_count 0\n"
+	    "cpu_core_id_base 0\n"
+	    "simd_id_base 0\n"
+	    "max_waves_per_simd 0\n"
+	    "lds_size_in_kb 0\n"
+	    "gds_size_in_kb 0\n"
+	    "num_gws 0\n"
+	    "wave_front_size 0\n"
+	    "array_count 0\n"
+	    "simd_arrays_per_engine 0\n"
+	    "cu_per_simd_array 0\n"
+	    "simd_per_cu 0\n"
+	    "max_slots_scratch_cu 0\n"
+	    "gfx_target_version 0\n"
+	    "vendor_id 0\n"
+	    "device_id 0\n"
+	    "location_id 0\n"
+	    "domain 0\n"
+	    "drm_render_minor 0\n"
+	    "capability 0\n");
+	add("class/kfd/kfd/topology/nodes/0/io_links/0/properties",
+	    "type 2\n"
+	    "version_major 0\n"
+	    "version_minor 0\n"
+	    "node_from 0\n"
+	    "node_to 1\n"
+	    "weight 20\n"
+	    "min_latency 0\n"
+	    "max_latency 0\n"
+	    "min_bandwidth 0\n"
+	    "max_bandwidth 0\n"
+	    "recommended_transfer_size 0\n"
+	    "recommended_sdma_engine_id_mask 0\n"
+	    "flags 6\n");
+
+	/* Node 1: live RDNA 4 GPU node */
+	add("class/kfd/kfd/topology/nodes/1/gpu_id", fmt_u64(gpu_id));
+	char props_buf[2048];
+	snprintf(props_buf, sizeof(props_buf),
+		 "cpu_cores_count 0\n"
+		 "simd_count %u\n"
+		 "mem_banks_count 1\n"
+		 "caches_count 0\n"
+		 "io_links_count 1\n"
+		 "p2p_links_count 0\n"
+		 "cpu_core_id_base 0\n"
+		 "simd_id_base 2147483648\n"
+		 "max_waves_per_simd %u\n"
+		 "lds_size_in_kb %u\n"
+		 "gds_size_in_kb 0\n"
+		 "num_gws 0\n"
+		 "wave_front_size %u\n"
+		 "array_count %u\n"
+		 "simd_arrays_per_engine %u\n"
+		 "cu_per_simd_array %u\n"
+		 "simd_per_cu %u\n"
+		 "max_slots_scratch_cu %u\n"
+		 "gfx_target_version %u\n"
+		 "vendor_id %u\n"
+		 "device_id %u\n"
+		 "location_id %u\n"
+		 "domain %u\n"
+		 "drm_render_minor 128\n"
+		 "hive_id 0\n"
+		 "num_sdma_engines 2\n"
+		 "num_sdma_xgmi_engines 0\n"
+		 "num_sdma_queues_per_engine 8\n"
+		 "num_cp_queues %u\n"
+		 "cwsr_size %u\n"
+		 "ctl_stack_size %u\n"
+		 "eop_buffer_size %u\n"
+		 "debug_memory_size %u\n"
+		 "max_engine_clk_fcompute %u\n"
+		 "local_mem_size %llu\n"
+		 "capability %u\n"
+		 "capability2 0\n"
+		 "debug_prop 0\n"
+		 "unique_id 1\n"
+		 "num_xcc %u\n",
+		 simd_count, max_waves_per_simd, lds_kb, wave_size,
+		 array_count, sa_per_se, cu_per_sa, simd_per_cu,
+		 scratch_slots, topo.gfx_target_version,
+		 id.vendor_id, id.device_id, location_id, id.domain,
+		 g_kfd_qlim.slots, g_kfd_qlim.ctx_save_bytes, g_kfd_qlim.ctl_stack_bytes,
+		 g_kfd_qlim.eop_bytes, g_kfd_qlim.debug_bytes,
+		 topo.max_engine_clock_mhz, (unsigned long long)vram_total,
+		 capability, xcc_count);
+	add("class/kfd/kfd/topology/nodes/1/properties", props_buf);
+
+	/* PCIe IO link (flags 6 = NO_ATOMICS_32_BIT | NO_ATOMICS_64_BIT over TB5) */
+	add("class/kfd/kfd/topology/nodes/1/io_links/0/properties",
+	    "type 2\n"
+	    "version_major 0\n"
+	    "version_minor 0\n"
+	    "node_from 1\n"
+	    "node_to 0\n"
+	    "weight 20\n"
+	    "min_latency 0\n"
+	    "max_latency 0\n"
+	    "min_bandwidth 0\n"
+	    "max_bandwidth 0\n"
+	    "recommended_transfer_size 0\n"
+	    "recommended_sdma_engine_id_mask 0\n"
+	    "flags 6\n");
+
+	char mem_buf[256];
+	snprintf(mem_buf, sizeof(mem_buf),
+		 "heap_type 1\n"
+		 "size_in_bytes %llu\n"
+		 "flags 0\n"
+		 "width 256\n"
+		 "mem_clk_max 1250\n",
+		 (unsigned long long)vram_total);
+	add("class/kfd/kfd/topology/nodes/1/mem_banks/0/properties", mem_buf);
+
+	/* DRM device memory totals and IP discovery (HWID 11 = GC, HWID 42 = SDMA) */
+	add("dev/char/226:128/device/mem_info_vram_total", fmt_u64(vram_total));
+	add("dev/char/226:128/device/mem_info_vis_vram_total", fmt_u64(vis_vram));
+	add("dev/char/226:128/device/mem_info_gtt_total", fmt_u64(gtt_total));
+
+	const uint32_t gc_ip = props.ip_versions[0];
+	add("dev/char/226:128/device/ip_discovery/die/0/11/0/major", fmt_u64((gc_ip >> 24) & 0xFFu));
+	add("dev/char/226:128/device/ip_discovery/die/0/11/0/minor", fmt_u64((gc_ip >> 16) & 0xFFu));
+	add("dev/char/226:128/device/ip_discovery/die/0/11/0/revision", fmt_u64((gc_ip >> 8) & 0xFFu));
+
+	const uint32_t sdma_ip = props.ip_versions[1];
+	add("dev/char/226:128/device/ip_discovery/die/0/42/0/major", fmt_u64((sdma_ip >> 24) & 0xFFu));
+	add("dev/char/226:128/device/ip_discovery/die/0/42/0/minor", fmt_u64((sdma_ip >> 16) & 0xFFu));
+	add("dev/char/226:128/device/ip_discovery/die/0/42/0/revision", fmt_u64((sdma_ip >> 8) & 0xFFu));
+
+	/* Serialize into wire payload */
+	size_t total = sizeof(cinder_lx_kfd_topology_resp);
+	for (const auto &kv : files)
+		total += sizeof(cinder_sysfs_entry_hdr) + kv.first.size() + kv.second.size();
+
+	uint8_t *buf = static_cast<uint8_t *>(std::malloc(total));
+	if (!buf)
+		return -ENOMEM;
+
+	cinder_lx_kfd_topology_resp hdr{ uint32_t(files.size()), gpu_id };
+	uint8_t *p = buf;
+	std::memcpy(p, &hdr, sizeof(hdr));
+	p += sizeof(hdr);
+	for (const auto &kv : files) {
+		cinder_sysfs_entry_hdr eh{ uint16_t(kv.first.size()), uint16_t(kv.second.size()) };
+		std::memcpy(p, &eh, sizeof(eh));
+		p += sizeof(eh);
+		std::memcpy(p, kv.first.data(), kv.first.size());
+		p += kv.first.size();
+		std::memcpy(p, kv.second.data(), kv.second.size());
+		p += kv.second.size();
+	}
+
+	*out_buf = buf;
+	*out_len = total;
+	if (gpu_id_out)
+		*gpu_id_out = gpu_id;
 	return 0;
 }
 

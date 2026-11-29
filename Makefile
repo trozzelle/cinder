@@ -53,9 +53,15 @@ LIBDRM_MLG_SRCS := $(wildcard $(MLG_DIR)/libmlg_drm/libdrm/src/*.c)
 LIBDRM_MLG_OBJS := $(addprefix $(LIBDRM_MLG)/obj/,$(notdir $(LIBDRM_MLG_SRCS:.c=.o)))
 LIBDRM_MLG_UAPI := drm.h drm_mode.h drm_fourcc.h amdgpu_drm.h
 LIBDRM_MLG_VERSION := 2.4.133
+CINDER_UAPI_DIR := $(LIBDRM_MLG)/include/cinder-uapi
+CINDER_UAPI_HEADERS := \
+	$(addprefix $(CINDER_UAPI_DIR)/drm/,$(LIBDRM_MLG_UAPI)) \
+	$(addprefix $(CINDER_UAPI_DIR)/linux/,kfd_ioctl.h kfd_sysfs.h sync_file.h bits.h const.h ioctl.h types.h) \
+	$(CINDER_UAPI_DIR)/asm/ioctl.h
 LIBDRM_MLG_HEADERS := \
 	$(addprefix $(LIBDRM_MLG)/include/libdrm/,$(LIBDRM_MLG_UAPI) linux/bits.h linux/const.h) \
-	$(LIBDRM_MLG)/include/rt/lx_abi.h
+	$(LIBDRM_MLG)/include/rt/lx_abi.h \
+	$(CINDER_UAPI_HEADERS)
 
 LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(MLG_DIR)/libmlg_drm/libdrm/include \
@@ -64,9 +70,9 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm hsa test-hsa radv llama-vulkan clean
+.PHONY: all lib-cinder probe smoke cinderd libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan clean
 
-all: probe smoke cinderd libdrm-mlg test-drm hsa test-hsa
+all: probe smoke cinderd libdrm-mlg test-drm test-kfd-lx hsa test-hsa
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -83,6 +89,7 @@ cinderd: build/cinderd
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
+test-kfd-lx: build/test_cinder_kfd_lx
 hsa: $(HSA_DYLIB)
 test-hsa: build/test_cinder_hsa
 
@@ -141,7 +148,7 @@ $(MLG_DRM_OBJ_DIR)/mlg_drm.o: $(MLG_DIR)/libmlg_drm/src/mlg_drm.c
 	@mkdir -p $(dir $@)
 	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
 
-$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o: src/mlg_transport_cinder.c src/cinder_wire.h
+$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o: src/mlg_transport_cinder.c src/cinder_wire.h src/cinder_mlg_ext.h
 	@mkdir -p $(dir $@)
 	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
 
@@ -173,6 +180,38 @@ $(LIBDRM_MLG)/include/rt/lx_abi.h: $(MLG_INC)/rt/lx_abi.h
 	@mkdir -p $(dir $@)
 	cp $< $@
 
+$(CINDER_UAPI_DIR)/drm/%.h: $(LINUX_DIR)/include/uapi/drm/%.h
+	@mkdir -p $(dir $@)
+	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
+
+$(CINDER_UAPI_DIR)/linux/kfd_%.h: $(LINUX_DIR)/include/uapi/linux/kfd_%.h
+	@mkdir -p $(dir $@)
+	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
+
+$(CINDER_UAPI_DIR)/linux/sync_file.h: $(LINUX_DIR)/include/uapi/linux/sync_file.h
+	@mkdir -p $(dir $@)
+	sed -E -e 's/([[:space:](])(__user|__force|__iomem)[[:space:]]/\1/g' $< > $@
+
+$(CINDER_UAPI_DIR)/linux/bits.h: $(LINUX_DIR)/include/uapi/linux/bits.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(CINDER_UAPI_DIR)/linux/const.h: $(LINUX_DIR)/include/uapi/linux/const.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(CINDER_UAPI_DIR)/linux/ioctl.h: $(MLG_DIR)/libmlg_drm/compat/linux/ioctl.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(CINDER_UAPI_DIR)/linux/types.h: $(MLG_DIR)/libmlg_drm/compat/linux/types.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(CINDER_UAPI_DIR)/asm/ioctl.h: $(MLG_DIR)/libmlg_drm/compat/asm/ioctl.h
+	@mkdir -p $(dir $@)
+	cp $< $@
+
 $(LIBDRM_MLG)/obj/%.o: $(MLG_DIR)/libmlg_drm/libdrm/src/%.c $(LIBDRM_MLG_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CC) $(LIBDRM_MLG_CFLAGS) -c $< -o $@
@@ -188,6 +227,7 @@ $(LIBDRM_MLG)/lib/libdrm_mlg.dylib: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib $(LIBDRM
 	cp $(MLG_DIR)/libmlg_drm/libdrm/include/libsync.h $(LIBDRM_MLG)/include/libdrm/
 	cp $(MLG_DIR)/libmlg_drm/libdrm/include/amdgpu.h $(LIBDRM_MLG)/include/libdrm/
 	cp $(MLG_DIR)/libmlg_drm/include/mlg_drm.h $(LIBDRM_MLG)/include/
+	cp src/cinder_mlg_ext.h $(LIBDRM_MLG)/include/
 	@root=$$(cd $(LIBDRM_MLG) && pwd); \
 	printf 'prefix=%s\nlibdir=$${prefix}/lib\nincludedir=$${prefix}/include\n\nName: libdrm\nDescription: libdrm for Cinder (libmlg_drm over cinderd)\nVersion: $(LIBDRM_MLG_VERSION)\nLibs: -L$${libdir} -ldrm_mlg\nCflags: -I$${includedir} -I$${includedir}/libdrm\n' "$$root" \
 		> $(LIBDRM_MLG)/lib/pkgconfig/libdrm.pc; \
@@ -201,6 +241,16 @@ build/test_cinder_drm: src/test_cinder_drm.c $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 		-I$(LIBDRM_MLG)/include -I$(LIBDRM_MLG)/include/libdrm \
 		src/test_cinder_drm.c \
 		-L$(LIBDRM_MLG)/lib -ldrm_mlg -lmlg_drm \
+		-Wl,-rpath,@executable_path/libdrm-mlg/lib \
+		-lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_kfd_lx: src/test_cinder_kfd_lx.c $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
+	@mkdir -p build
+	$(CC) -std=gnu11 -Wall -Wextra -O2 -g \
+		-I$(LIBDRM_MLG)/include -I$(CINDER_UAPI_DIR) -I$(HSA_INC) \
+		src/test_cinder_kfd_lx.c \
+		-L$(LIBDRM_MLG)/lib -lmlg_drm \
 		-Wl,-rpath,@executable_path/libdrm-mlg/lib \
 		-lpthread -o $@
 	@echo "Built $@"

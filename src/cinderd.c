@@ -47,6 +47,9 @@ extern size_t            fw_table_count(void);
 extern unsigned int      amdgpu_pp_feature_mask;
 
 #define CINDER_PP_PCIE_DPM_MASK 0x4u
+#define CINDER_SYNTH_HDP_HANDLE 0xC1D3484450000001ULL
+#define CINDER_KFD_MMAP_TYPE_MASK (0x3ULL << 62)
+#define CINDER_KFD_MMAP_TYPE_MMIO (0x0ULL << 62)
 
 /* ------------------------------------------------------------------------- */
 /* Global daemon state                                                       */
@@ -340,6 +343,8 @@ struct async_op_ctx {
 	struct rt_lx_client *lx;
 	uint16_t             op;
 	uint32_t             req_id;
+	uint64_t             mmap_offset;
+	uint64_t             mmap_length;
 };
 
 static void on_lx_open_done(void *vctx, uint64_t token, int64_t result,
@@ -481,6 +486,37 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 	(void)token;
 
 	if (result < 0) {
+		/*
+		 * Upstream kfd_mmio_mmap() assumes 4 KiB pages and rejects 16 KiB
+		 * Apple Silicon pages. Fall back to our verified BAR5 HDP remap
+		 * extent when the caller requested KFD_MMAP_TYPE_MMIO | gpu_id.
+		 */
+		if ((ctx->mmap_offset & CINDER_KFD_MMAP_TYPE_MASK) == CINDER_KFD_MMAP_TYPE_MMIO &&
+		    ((ctx->mmap_offset >> 46) & 0xFFFFu) != 0) {
+			uint32_t hbar = 0;
+			uint64_t hoff = 0, hbytes = 0;
+			if (cinderd_hsa_get_hdp_flush(&hbar, &hoff, &hbytes) == 0 &&
+			    ctx->mmap_length <= hbytes) {
+				struct {
+					struct cinder_lx_mmap_resp resp;
+					struct cinder_mmap_extent  ext;
+				} __attribute__((packed)) pkt;
+				memset(&pkt, 0, sizeof(pkt));
+				pkt.resp.handle   = CINDER_SYNTH_HDP_HANDLE;
+				pkt.resp.length   = ctx->mmap_length;
+				pkt.resp.backing  = RT_LX_RANGE_BAR;
+				pkt.resp.cache    = RT_LX_CACHE_UNCACHED;
+				pkt.resp.nslab_fds = 0;
+				pkt.resp.nextents = 1;
+				pkt.ext.backing   = RT_LX_RANGE_BAR;
+				pkt.ext.slab_or_bar = hbar;
+				pkt.ext.offset    = hoff;
+				pkt.ext.bytes     = ctx->mmap_length;
+				send_reply(ctx->conn, ctx->op, ctx->req_id, 0, &pkt, sizeof(pkt));
+				free(ctx);
+				return;
+			}
+		}
 		send_reply(ctx->conn, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 		free(ctx);
 		return;
@@ -795,6 +831,8 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		ctx->lx = lx;
 		ctx->op = hdr->op;
 		ctx->req_id = hdr->req_id;
+		ctx->mmap_offset = req.offset;
+		ctx->mmap_length = req.length;
 		uint64_t in[MLG_LX_OP_MMAP_ARGS] = {
 			MLG_LX_OP_MMAP, (uint64_t)(int64_t)req.fd,
 			req.offset, req.length, req.prot, req.flags
@@ -821,6 +859,10 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		}
 		struct cinder_lx_mmap_commit_req req;
 		memcpy(&req, payload, sizeof(req));
+		if (req.handle == CINDER_SYNTH_HDP_HANDLE) {
+			send_reply(conn, hdr->op, hdr->req_id, 0, NULL, 0);
+			return;
+		}
 		int r = rt_lx_mmap_commit(lx, req.handle, req.client_va);
 		send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
 		return;
@@ -839,6 +881,10 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		}
 		struct cinder_lx_munmap_req req;
 		memcpy(&req, payload, sizeof(req));
+		if (req.handle == CINDER_SYNTH_HDP_HANDLE) {
+			send_reply(conn, hdr->op, hdr->req_id, 0, NULL, 0);
+			return;
+		}
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
 			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
@@ -876,6 +922,19 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 			struct cinder_lx_bar_rw_resp resp = { .value = val };
 			send_reply(conn, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		}
+		return;
+	}
+
+	case CINDER_OP_LX_KFD_TOPOLOGY: {
+		uint8_t *blob = NULL;
+		size_t blen = 0;
+		int r = cinderd_build_kfd_sysfs_blob(&blob, &blen, NULL);
+		if (r != 0 || !blob) {
+			send_reply(conn, hdr->op, hdr->req_id, r ? r : -MLG_LX_ENODEV, NULL, 0);
+			return;
+		}
+		send_reply(conn, hdr->op, hdr->req_id, 0, blob, (uint32_t)blen);
+		free(blob);
 		return;
 	}
 
