@@ -64,8 +64,9 @@ private:
 	static constexpr std::string_view kOpenTag  = "<think>";
 	static constexpr std::string_view kCloseTag = "</think>";
 
-	bool        enabled_ = true;
-	State       state_   = State::Init;
+	bool        enabled_            = true;
+	State       state_              = State::Init;
+	bool        strip_post_think_nl_ = false;
 	std::string pending_;
 
 	static size_t trailing_prefix_len(std::string_view buf, std::string_view tag)
@@ -127,9 +128,7 @@ private:
 				if (pos != std::string::npos) {
 					out.reasoning.append(pending_, 0, pos);
 					pending_.erase(0, pos + kCloseTag.size());
-					/* Strip single immediate newline after </think> if present. */
-					if (!pending_.empty() && pending_[0] == '\n')
-						pending_.erase(0, 1);
+					strip_post_think_nl_ = true;
 					state_ = State::AfterThink;
 					continue;
 				}
@@ -148,6 +147,13 @@ private:
 			}
 
 			/* State::AfterThink */
+			if (strip_post_think_nl_) {
+				if (pending_[0] == '\n')
+					pending_.erase(0, 1);
+				strip_post_think_nl_ = false;
+				if (pending_.empty())
+					return;
+			}
 			out.content.append(pending_);
 			pending_.clear();
 			return;

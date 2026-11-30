@@ -1,0 +1,629 @@
+/*
+ * Cinder Stage 2b.3a: tests/test_engine_mlx.cpp
+ *
+ * Offline unit & Metal 4 parity test suite for MlxSafetensorsStore, HF
+ * tokenizer.json, interleaved MLX_Q4/Q8_G{32,64,128} affine quantization,
+ * mixed-bit overrides, multi-shard safetensors, Qwen3.5/Qwen3.5-MoE transforms,
+ * and StateSnapshot round-trip.
+ */
+#include "backend.h"
+#include "json.h"
+#include "mlx_safetensors.h"
+#include "model_store.h"
+#include "tokenizer.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace cinder;
+
+namespace {
+
+int g_fails = 0;
+
+#define CHECK(cond, msg) do {                                             \
+	if (!(cond)) {                                                    \
+		std::fprintf(stderr, "[FAIL] %s:%d: %s\n",                \
+			     __FILE__, __LINE__, (msg));                  \
+		g_fails++;                                                \
+		return;                                                   \
+	}                                                                 \
+} while (0)
+
+uint16_t f32_to_bf16(float f)
+{
+	uint32_t u = 0;
+	std::memcpy(&u, &f, 4);
+	return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+uint16_t f32_to_f16(float f)
+{
+	uint32_t u = 0;
+	std::memcpy(&u, &f, 4);
+	uint32_t sign = (u >> 16) & 0x8000u;
+	int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+	uint32_t mant = (u >> 13) & 0x03FFu;
+	if (exp <= 0)
+		return static_cast<uint16_t>(sign);
+	if (exp >= 31)
+		return static_cast<uint16_t>(sign | 0x7C00u);
+	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+}
+
+struct SfTensor {
+	std::string           name;
+	std::string           dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t>  bytes;
+};
+
+void write_safetensors_file(const fs::path &path, const std::vector<SfTensor> &tensors)
+{
+	JsonValue hdr = JsonValue::make_object();
+	size_t off = 0;
+	for (const auto &t : tensors) {
+		JsonValue entry = JsonValue::make_object();
+		entry["dtype"] = t.dtype;
+		JsonValue sh = JsonValue::make_array();
+		for (uint64_t d : t.shape)
+			sh.push_back(static_cast<int64_t>(d));
+		entry["shape"] = std::move(sh);
+		JsonValue offs = JsonValue::make_array();
+		offs.push_back(static_cast<int64_t>(off));
+		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
+		entry["data_offsets"] = std::move(offs);
+		hdr[t.name] = std::move(entry);
+		off += t.bytes.size();
+	}
+	std::string hstr = json_stringify(hdr);
+	while ((hstr.size() % 8u) != 0u)
+		hstr.push_back(' ');
+
+	std::ofstream f(path, std::ios::binary);
+	uint64_t hlen = hstr.size();
+	f.write(reinterpret_cast<const char *>(&hlen), 8);
+	f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+	for (const auto &t : tensors)
+		f.write(reinterpret_cast<const char *>(t.bytes.data()),
+			static_cast<std::streamsize>(t.bytes.size()));
+}
+
+void write_text(const fs::path &path, const std::string &s)
+{
+	std::ofstream f(path, std::ios::binary);
+	f.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+void add_f32_tensor(std::vector<SfTensor> &list,
+		    const std::string &name,
+		    const std::vector<uint64_t> &shape,
+		    const std::vector<float> &vals,
+		    const std::string &dtype = "BF16")
+{
+	SfTensor t;
+	t.name  = name;
+	t.dtype = dtype;
+	t.shape = shape;
+	if (dtype == "F32") {
+		t.bytes.resize(vals.size() * 4u);
+		std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+	} else if (dtype == "F16") {
+		t.bytes.resize(vals.size() * 2u);
+		for (size_t i = 0; i < vals.size(); i++) {
+			uint16_t h = f32_to_f16(vals[i]);
+			std::memcpy(t.bytes.data() + i * 2u, &h, 2u);
+		}
+	} else {
+		t.bytes.resize(vals.size() * 2u);
+		for (size_t i = 0; i < vals.size(); i++) {
+			uint16_t h = f32_to_bf16(vals[i]);
+			std::memcpy(t.bytes.data() + i * 2u, &h, 2u);
+		}
+	}
+	list.push_back(std::move(t));
+}
+
+void add_mlx_quant_tensor(std::vector<SfTensor> &list,
+			  const std::string &stem,
+			  const std::vector<uint64_t> &logical_shape, /* [..., out, in] */
+			  uint32_t bits,
+			  uint32_t group_size,
+			  const std::string &scale_dtype,
+			  std::mt19937 &rng)
+{
+	uint64_t in_dim = logical_shape.back();
+	uint64_t rows = 1u;
+	for (size_t i = 0; i + 1u < logical_shape.size(); i++)
+		rows *= logical_shape[i];
+	uint32_t pack = 32u / bits;
+	uint64_t w_cols = in_dim / pack;
+	uint64_t n_groups = in_dim / group_size;
+
+	std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+	std::vector<uint32_t> w_u32(static_cast<size_t>(rows * w_cols), 0u);
+	std::vector<float> scales_f(static_cast<size_t>(rows * n_groups), 0.0f);
+	std::vector<float> biases_f(static_cast<size_t>(rows * n_groups), 0.0f);
+	const uint32_t qmax = (1u << bits) - 1u;
+
+	for (uint64_t r = 0; r < rows; r++) {
+		for (uint64_t g = 0; g < n_groups; g++) {
+			float lo = 1e9f, hi = -1e9f;
+			std::vector<float> vals(group_size);
+			for (uint32_t i = 0; i < group_size; i++) {
+				vals[i] = dist(rng);
+				lo = std::min(lo, vals[i]);
+				hi = std::max(hi, vals[i]);
+			}
+			float sc = (hi > lo) ? ((hi - lo) / static_cast<float>(qmax)) : 1e-4f;
+			float bi = lo;
+			scales_f[static_cast<size_t>(r * n_groups + g)] = sc;
+			biases_f[static_cast<size_t>(r * n_groups + g)] = bi;
+			uint32_t w_per_g = group_size / pack;
+			for (uint32_t i = 0; i < group_size; i++) {
+				int q = static_cast<int>(std::lround((vals[i] - bi) / sc));
+				q = std::max(0, std::min(static_cast<int>(qmax), q));
+				uint32_t w_idx = static_cast<uint32_t>(r * w_cols + g * w_per_g + (i / pack));
+				uint32_t shift = (i % pack) * bits;
+				w_u32[w_idx] |= (static_cast<uint32_t>(q) << shift);
+			}
+		}
+	}
+
+	auto w_shape = logical_shape;
+	w_shape.back() = w_cols;
+	auto s_shape = logical_shape;
+	s_shape.back() = n_groups;
+
+	SfTensor wt;
+	wt.name  = stem + ".weight";
+	wt.dtype = "U32";
+	wt.shape = w_shape;
+	wt.bytes.resize(w_u32.size() * 4u);
+	std::memcpy(wt.bytes.data(), w_u32.data(), wt.bytes.size());
+	list.push_back(std::move(wt));
+
+	add_f32_tensor(list, stem + ".scales", s_shape, scales_f, scale_dtype);
+	add_f32_tensor(list, stem + ".biases", s_shape, biases_f, scale_dtype);
+}
+
+void write_tiny_hf_tokenizer(const fs::path &dir, uint32_t vocab_size)
+{
+	JsonValue vocab = JsonValue::make_object();
+	/* Basic ASCII printable tokens + ChatML special tokens */
+	const char *base_toks[] = {
+		"a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+		"k", "l", "m", "n", "o", "p", "q", "r", "s", "t",
+		"u", "v", "w", "x", "y", "z", " ", "H", "!", "\n",
+		"he", "ll", "lo", "hello", "world", "system", "user", "assistant",
+		"Ġhello", "Ġworld",
+	};
+	uint32_t id = 0;
+	for (const char *t : base_toks)
+		vocab[t] = static_cast<int64_t>(id++);
+	while (id + 4u < vocab_size) {
+		vocab["tok_" + std::to_string(id)] = static_cast<int64_t>(id);
+		id++;
+	}
+
+	JsonValue merges = JsonValue::make_array();
+	{
+		JsonValue m1 = JsonValue::make_array();
+		m1.push_back("h"); m1.push_back("e");
+		merges.push_back(std::move(m1));
+	}
+	merges.push_back("l l");
+	merges.push_back("l o");
+
+	JsonValue added = JsonValue::make_array();
+	auto add_sp = [&](uint32_t tid, const char *content) {
+		JsonValue a = JsonValue::make_object();
+		a["id"] = static_cast<int64_t>(tid);
+		a["content"] = content;
+		a["special"] = true;
+		added.push_back(std::move(a));
+	};
+	add_sp(vocab_size - 4u, "<|im_start|>");
+	add_sp(vocab_size - 3u, "<|im_end|>");
+	add_sp(vocab_size - 2u, "<think>");
+	add_sp(vocab_size - 1u, "</think>");
+
+	JsonValue model = JsonValue::make_object();
+	model["type"]   = "BPE";
+	model["vocab"]  = std::move(vocab);
+	model["merges"] = std::move(merges);
+
+	JsonValue dec = JsonValue::make_object();
+	dec["type"] = "ByteLevel";
+
+	JsonValue root = JsonValue::make_object();
+	root["model"]        = std::move(model);
+	root["added_tokens"] = std::move(added);
+	root["decoder"]      = std::move(dec);
+	write_text(dir / "tokenizer.json", json_stringify(root));
+
+	JsonValue tc = JsonValue::make_object();
+	tc["eos_token"] = "<|im_end|>";
+	write_text(dir / "tokenizer_config.json", json_stringify(tc));
+}
+
+struct TempDir {
+	fs::path path;
+	explicit TempDir(const std::string &tag)
+	{
+		path = fs::temp_directory_path() /
+		       ("cinder_mlx_test_" + tag + "_" + std::to_string(getpid()));
+		fs::remove_all(path);
+		fs::create_directories(path);
+	}
+	~TempDir() { fs::remove_all(path); }
+};
+
+void test_corrupt_and_tokenizer()
+{
+	TempDir td("corrupt");
+	/* Truncated safetensors */
+	write_text(td.path / "config.json", R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32})");
+	write_text(td.path / "model.safetensors", "short");
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	int rc = open_model_store(td.path.string(), store, &err);
+	CHECK(rc != 0, "truncated safetensors must fail");
+
+	/* HF tokenizer + format_messages system checkpoint */
+	write_tiny_hf_tokenizer(td.path, 64u);
+	Tokenizer tok;
+	CHECK(tok.load_from_hf_json(td.path.string(), &err) == 0, "load_from_hf_json failed");
+	CHECK(tok.is_eos(61), "<|im_end|> should be EOS");
+
+	std::vector<ChatMessage> msgs = {
+		{"system", "hello"},
+		{"user", "world"},
+	};
+	std::vector<int32_t> ids;
+	uint32_t sys_len = 0u;
+	tok.format_messages(ArchKind::Qwen35, msgs, true, true, ids, &sys_len, nullptr);
+	CHECK(sys_len > 0u && sys_len < ids.size(), "system prefix length must split messages cleanly");
+
+	std::vector<int32_t> ids_nothink;
+	tok.format_messages(ArchKind::Qwen35, msgs, true, false, ids_nothink, nullptr, nullptr);
+	CHECK(ids_nothink.size() > ids.size(), "enable_thinking=false should append empty think block");
+	std::printf("[PASS] mlx_corrupt_and_hf_tokenizer\n");
+}
+
+void test_qwen3_all_mlx_quants_and_mixed_bit(uint32_t bits, uint32_t gs,
+					     const std::string &scale_dt,
+					     bool multi_shard,
+					     bool mixed_head_8bit)
+{
+	const uint32_t V = 64u, D = 128u, FF = 128u, NH = 4u, NKV = 2u, HD = 32u, L = 1u;
+	TempDir td("q3_" + std::to_string(bits) + "_" + std::to_string(gs) +
+		   (multi_shard ? "_ms" : "") + (mixed_head_8bit ? "_mx" : ""));
+	std::mt19937 rng(1234u + bits * 100u + gs);
+
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["bits"]       = static_cast<int64_t>(bits);
+	qcfg["group_size"] = static_cast<int64_t>(gs);
+	qcfg["mode"]       = "affine";
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"]          = "qwen3";
+	cfg["vocab_size"]          = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"]   = static_cast<int64_t>(L);
+	cfg["hidden_size"]         = static_cast<int64_t>(D);
+	cfg["intermediate_size"]   = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+	cfg["head_dim"]            = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"]        = 1e-6;
+	cfg["rope_theta"]          = 10000.0;
+	cfg["tie_word_embeddings"] = false;
+	cfg["quantization"]        = std::move(qcfg);
+	write_text(td.path / "config.json", json_stringify(cfg));
+	write_tiny_hf_tokenizer(td.path, V);
+
+	std::vector<SfTensor> s0, s1;
+	auto &target_s1 = multi_shard ? s1 : s0;
+
+	add_mlx_quant_tensor(s0, "model.embed_tokens", {V, D}, bits, gs, scale_dt, rng);
+	add_f32_tensor(s0, "model.layers.0.input_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+	add_f32_tensor(s0, "model.layers.0.post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+	add_f32_tensor(s0, "model.layers.0.self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f), "BF16");
+	add_f32_tensor(s0, "model.layers.0.self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f), "BF16");
+	add_mlx_quant_tensor(s0, "model.layers.0.self_attn.q_proj", {NH * HD, D}, bits, gs, scale_dt, rng);
+	add_mlx_quant_tensor(s0, "model.layers.0.self_attn.k_proj", {NKV * HD, D}, bits, gs, scale_dt, rng);
+	add_mlx_quant_tensor(s0, "model.layers.0.self_attn.v_proj", {NKV * HD, D}, bits, gs, scale_dt, rng);
+	add_mlx_quant_tensor(target_s1, "model.layers.0.self_attn.o_proj", {D, NH * HD}, bits, gs, scale_dt, rng);
+	add_mlx_quant_tensor(target_s1, "model.layers.0.mlp.gate_proj", {FF, D}, bits, gs, scale_dt, rng);
+	add_mlx_quant_tensor(target_s1, "model.layers.0.mlp.up_proj", {FF, D}, bits, gs, scale_dt, rng);
+	add_mlx_quant_tensor(target_s1, "model.layers.0.mlp.down_proj", {D, FF}, bits, gs, scale_dt, rng);
+	add_f32_tensor(target_s1, "model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+
+	if (mixed_head_8bit) {
+		/* Mixed-bit override: 8-bit group 32 lm_head while trunk is 4-bit! */
+		add_mlx_quant_tensor(target_s1, "lm_head", {V, D}, 8u, 32u, "F16", rng);
+	} else {
+		add_mlx_quant_tensor(target_s1, "lm_head", {V, D}, bits, gs, scale_dt, rng);
+	}
+
+	if (multi_shard) {
+		write_safetensors_file(td.path / "model-00001-of-00002.safetensors", s0);
+		write_safetensors_file(td.path / "model-00002-of-00002.safetensors", s1);
+		JsonValue wm = JsonValue::make_object();
+		for (const auto &t : s0) wm[t.name] = "model-00001-of-00002.safetensors";
+		for (const auto &t : s1) wm[t.name] = "model-00002-of-00002.safetensors";
+		JsonValue idx = JsonValue::make_object();
+		idx["weight_map"] = std::move(wm);
+		write_text(td.path / "model.safetensors.index.json", json_stringify(idx));
+	} else {
+		write_safetensors_file(td.path / "model.safetensors", s0);
+	}
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+	CHECK(store->shard_count() == (multi_shard ? 2u : 1u), "wrong shard count");
+
+	ModelConfig mcfg;
+	CHECK(store->parse_model_config(mcfg, &err) == 0, err.c_str());
+	if (mixed_head_8bit) {
+		const TensorView *hv = store->find_tensor("output.weight");
+		CHECK(hv && hv->type == GgmlType::MLX_Q8_G32, "mixed-bit lm_head should infer MLX_Q8_G32");
+	}
+
+	auto cpu = create_cpu_backend();
+	CHECK(cpu->load_model(*store, mcfg, 0u, L, true, true) == 0, "cpu load_model failed");
+	CHECK(cpu->alloc_state(32u) == 0, "cpu alloc_state failed");
+
+	std::vector<int32_t> toks = {1, 5, 9, 12};
+	std::vector<float> cpu_logits(V, 0.0f);
+	CHECK(cpu->embed_tokens(toks.data(), 4u) == 0, "cpu embed");
+	CHECK(cpu->run_layer_range(0u, L, 0u, 4u) == 0, "cpu layers");
+	CHECK(cpu->final_norm_and_lm_head(4u, true, cpu_logits.data()) == 0, "cpu lm_head");
+
+	/* Verify StateSnapshot round-trip on CPU */
+	StateSnapshot snap;
+	CHECK(cpu->capture_state_snapshot(4u, 0u, snap) == 0, "cpu capture snapshot");
+	int32_t next_tok = 7;
+	std::vector<float> cpu_step1(V, 0.0f), cpu_step2(V, 0.0f);
+	CHECK(cpu->embed_tokens(&next_tok, 1u) == 0 && cpu->run_layer_range(0u, L, 4u, 1u) == 0 &&
+	      cpu->final_norm_and_lm_head(1u, true, cpu_step1.data()) == 0, "cpu step1");
+	CHECK(cpu->restore_state_snapshot(snap) == 0, "cpu restore snapshot");
+	CHECK(cpu->embed_tokens(&next_tok, 1u) == 0 && cpu->run_layer_range(0u, L, 4u, 1u) == 0 &&
+	      cpu->final_norm_and_lm_head(1u, true, cpu_step2.data()) == 0, "cpu step2");
+	for (uint32_t i = 0; i < V; i++)
+		CHECK(std::fabs(cpu_step1[i] - cpu_step2[i]) < 1e-6f, "cpu snapshot restore mismatch");
+
+#ifndef CINDER_MLX_TEST_CPU_ONLY
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(mtl != nullptr, "create_metal_backend failed");
+	CHECK(mtl->load_model(*store, mcfg, 0u, L, true, true) == 0, "metal load_model failed");
+	CHECK(mtl->alloc_state(32u) == 0, "metal alloc_state failed");
+
+	std::vector<float> mtl_logits(V, 0.0f);
+	CHECK(mtl->embed_tokens(toks.data(), 4u) == 0, "metal embed");
+	CHECK(mtl->run_layer_range(0u, L, 0u, 4u) == 0, "metal layers");
+	CHECK(mtl->final_norm_and_lm_head(4u, true, mtl_logits.data()) == 0, "metal lm_head");
+	CHECK(mtl->sync() == 0, "metal sync");
+
+	float max_err = 0.0f;
+	for (uint32_t i = 0; i < V; i++)
+		max_err = std::max(max_err, std::fabs(cpu_logits[i] - mtl_logits[i]));
+	CHECK(max_err < 1e-3f, "MLX Cpu vs Metal logit error >= 1e-3");
+
+	/* Metal StateSnapshot round-trip */
+	StateSnapshot msnap;
+	CHECK(mtl->capture_state_snapshot(4u, 0u, msnap) == 0, "metal capture snapshot");
+	std::vector<float> mtl_s1(V, 0.0f), mtl_s2(V, 0.0f);
+	CHECK(mtl->embed_tokens(&next_tok, 1u) == 0 && mtl->run_layer_range(0u, L, 4u, 1u) == 0 &&
+	      mtl->final_norm_and_lm_head(1u, true, mtl_s1.data()) == 0 && mtl->sync() == 0, "mtl s1");
+	CHECK(mtl->restore_state_snapshot(msnap) == 0, "metal restore snapshot");
+	CHECK(mtl->embed_tokens(&next_tok, 1u) == 0 && mtl->run_layer_range(0u, L, 4u, 1u) == 0 &&
+	      mtl->final_norm_and_lm_head(1u, true, mtl_s2.data()) == 0 && mtl->sync() == 0, "mtl s2");
+	float snap_err = 0.0f;
+	for (uint32_t i = 0; i < V; i++)
+		snap_err = std::max(snap_err, std::fabs(mtl_s1[i] - mtl_s2[i]));
+	CHECK(snap_err < 1e-5f, "metal snapshot restore mismatch");
+
+	std::printf("[PASS] mlx qwen3 Q%u_G%u (%s%s%s) Cpu vs Metal: max_err=%.3e snap_err=%.3e\n",
+		    bits, gs, scale_dt.c_str(),
+		    multi_shard ? ",2-shard" : "",
+		    mixed_head_8bit ? ",mixed-8b-head" : "",
+		    max_err, snap_err);
+#else
+	std::printf("[PASS] mlx qwen3 Q%u_G%u (%s%s%s) CPU+snapshot\n",
+		    bits, gs, scale_dt.c_str(),
+		    multi_shard ? ",2-shard" : "",
+		    mixed_head_8bit ? ",mixed-8b-head" : "");
+#endif
+}
+
+void test_qwen35_and_moe_mlx()
+{
+	/* Synthetic VLM-wrapped Qwen3.5-MoE (1 linear + 1 full layer, switch_mlp + shared_expert) */
+	const uint32_t V = 64u, D = 128u, NH = 4u, NKV = 2u, HD = 32u;
+	const uint32_t SKH = 2u, SVH = 2u, SKD = 32u, SVD = 32u;
+	const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD; /* 192 */
+	const uint32_t SINN = SVH * SVD;                  /* 64 */
+	const uint32_t NE = 4u, NK = 2u, DFF_E = 64u, DFF_S = 64u;
+
+	TempDir td("q35moe");
+	std::mt19937 rng(9876u);
+
+	JsonValue tc = JsonValue::make_object();
+	tc["model_type"]                      = "qwen3_5_moe_text";
+	tc["vocab_size"]                      = static_cast<int64_t>(V);
+	tc["num_hidden_layers"]               = 2;
+	tc["hidden_size"]                     = static_cast<int64_t>(D);
+	tc["num_attention_heads"]             = static_cast<int64_t>(NH);
+	tc["num_key_value_heads"]             = static_cast<int64_t>(NKV);
+	tc["head_dim"]                        = static_cast<int64_t>(HD);
+	tc["rms_norm_eps"]                    = 1e-6;
+	tc["tie_word_embeddings"]             = true;
+	tc["attn_output_gate"]                = true;
+	tc["full_attention_interval"]         = 2;
+	tc["linear_conv_kernel_dim"]          = 4;
+	tc["linear_num_key_heads"]            = static_cast<int64_t>(SKH);
+	tc["linear_num_value_heads"]          = static_cast<int64_t>(SVH);
+	tc["linear_key_head_dim"]             = static_cast<int64_t>(SKD);
+	tc["linear_value_head_dim"]           = static_cast<int64_t>(SVD);
+	tc["num_experts"]                     = static_cast<int64_t>(NE);
+	tc["num_experts_per_tok"]             = static_cast<int64_t>(NK);
+	tc["moe_intermediate_size"]           = static_cast<int64_t>(DFF_E);
+	tc["shared_expert_intermediate_size"] = static_cast<int64_t>(DFF_S);
+	JsonValue lt = JsonValue::make_array();
+	lt.push_back("linear_attention");
+	lt.push_back("full_attention");
+	tc["layer_types"] = std::move(lt);
+	JsonValue rp = JsonValue::make_object();
+	rp["rope_theta"] = 10000000.0;
+	rp["partial_rotary_factor"] = 0.25;
+	tc["rope_parameters"] = std::move(rp);
+
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["bits"] = 4; qcfg["group_size"] = 64; qcfg["mode"] = "affine";
+
+	JsonValue root = JsonValue::make_object();
+	root["model_type"] = "qwen3_5_moe";
+	root["quantization"] = std::move(qcfg);
+	root["text_config"] = std::move(tc);
+	write_text(td.path / "config.json", json_stringify(root));
+	write_tiny_hf_tokenizer(td.path, V);
+
+	std::vector<SfTensor> ts;
+	/* Also add a vision tensor to verify vision keys are cleanly ignored */
+	add_f32_tensor(ts, "vision_tower.patch_embed.weight", {16}, std::vector<float>(16, 0.5f), "BF16");
+
+	add_mlx_quant_tensor(ts, "language_model.model.embed_tokens", {V, D}, 4u, 64u, "BF16", rng);
+	/* Zero-centered RMSNorm weights (0.0 -> materialized as 1.0!) */
+	add_f32_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+
+	/* Layer 0: LinearAttention + switch_mlp MoE */
+	std::string p0 = "language_model.model.layers.0.";
+	add_f32_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+	add_f32_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_qkv", {SQKV, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_z", {SINN, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_a", {SVH, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_b", {SVH, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "linear_attn.out_proj", {D, SINN}, 4u, 64u, "BF16", rng);
+	add_f32_tensor(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f), "BF16");
+	add_f32_tensor(ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f), "F32");
+	add_f32_tensor(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f), "BF16");
+	add_f32_tensor(ts, p0 + "linear_attn.norm.weight", {SVD}, std::vector<float>(SVD, 1.0f), "BF16");
+
+	add_f32_tensor(ts, p0 + "mlp.gate.weight", {NE, D}, std::vector<float>(NE * D, 0.02f), "BF16");
+	add_mlx_quant_tensor(ts, p0 + "mlp.switch_mlp.gate_proj", {NE, DFF_E, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "mlp.switch_mlp.up_proj", {NE, DFF_E, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "mlp.switch_mlp.down_proj", {NE, D, DFF_E}, 4u, 64u, "BF16", rng);
+	add_f32_tensor(ts, p0 + "mlp.shared_expert_gate.weight", {1u, D}, std::vector<float>(D, 0.01f), "BF16");
+	add_mlx_quant_tensor(ts, p0 + "mlp.shared_expert.gate_proj", {DFF_S, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "mlp.shared_expert.up_proj", {DFF_S, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p0 + "mlp.shared_expert.down_proj", {D, DFF_S}, 4u, 64u, "BF16", rng);
+
+	/* Layer 1: FullAttention (gated Q) + per-expert experts.{e}.* stacking */
+	std::string p1 = "language_model.model.layers.1.";
+	add_f32_tensor(ts, p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+	add_f32_tensor(ts, p1 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+	add_f32_tensor(ts, p1 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.0f), "BF16");
+	add_f32_tensor(ts, p1 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.0f), "BF16");
+	add_mlx_quant_tensor(ts, p1 + "self_attn.q_proj", {2u * NH * HD, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p1 + "self_attn.k_proj", {NKV * HD, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p1 + "self_attn.v_proj", {NKV * HD, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p1 + "self_attn.o_proj", {D, NH * HD}, 4u, 64u, "BF16", rng);
+
+	add_f32_tensor(ts, p1 + "mlp.gate.weight", {NE, D}, std::vector<float>(NE * D, 0.03f), "BF16");
+	for (uint32_t e = 0; e < NE; e++) {
+		std::string ep = p1 + "mlp.experts." + std::to_string(e) + ".";
+		add_mlx_quant_tensor(ts, ep + "gate_proj", {DFF_E, D}, 4u, 64u, "BF16", rng);
+		add_mlx_quant_tensor(ts, ep + "up_proj", {DFF_E, D}, 4u, 64u, "BF16", rng);
+		add_mlx_quant_tensor(ts, ep + "down_proj", {D, DFF_E}, 4u, 64u, "BF16", rng);
+	}
+	add_f32_tensor(ts, p1 + "mlp.shared_expert_gate.weight", {1u, D}, std::vector<float>(D, 0.01f), "BF16");
+	add_mlx_quant_tensor(ts, p1 + "mlp.shared_expert.gate_proj", {DFF_S, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p1 + "mlp.shared_expert.up_proj", {DFF_S, D}, 4u, 64u, "BF16", rng);
+	add_mlx_quant_tensor(ts, p1 + "mlp.shared_expert.down_proj", {D, DFF_S}, 4u, 64u, "BF16", rng);
+
+	write_safetensors_file(td.path / "model.safetensors", ts);
+
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+
+	ModelConfig mcfg;
+	CHECK(store->parse_model_config(mcfg, &err) == 0, err.c_str());
+	CHECK(mcfg.arch == ArchKind::Qwen35Moe, "arch must be Qwen35Moe");
+	CHECK(mcfg.has_attn_output_gate && mcfg.has_qk_norm && mcfg.tied_embeddings, "qwen35moe flags");
+
+	/* Verify exact +1.0 zero-centered RMSNorm & -exp(A_log) transforms */
+	std::vector<uint8_t> scratch;
+	const uint8_t *p = nullptr;
+	size_t nb = 0u;
+	const TensorView *onorm = store->find_tensor("output_norm.weight");
+	CHECK(onorm != nullptr && store->materialize_tensor(*onorm, scratch, &p, &nb) == 0, "materialize output_norm");
+	float v0 = 0.0f; std::memcpy(&v0, p, 4u);
+	CHECK(std::fabs(v0 - 1.0f) < 1e-5f, "zero-centered norm must materialize as 1.0f");
+
+	const TensorView *ssma = store->find_tensor("blk.0.ssm_a");
+	CHECK(ssma != nullptr && store->materialize_tensor(*ssma, scratch, &p, &nb) == 0, "materialize ssm_a");
+	float a0 = 0.0f; std::memcpy(&a0, p, 4u);
+	CHECK(std::fabs(a0 - (-std::exp(-1.0f))) < 1e-5f, "A_log must materialize as -exp(A_log)");
+
+	auto cpu = create_cpu_backend();
+	CHECK(cpu->load_model(*store, mcfg, 0u, 2u, true, true) == 0, "cpu load qwen35moe");
+	CHECK(cpu->alloc_state(32u) == 0, "cpu alloc_state");
+
+	std::vector<int32_t> toks = {2, 4, 6, 8};
+	std::vector<float> cpu_logits(V, 0.0f);
+	CHECK(cpu->embed_tokens(toks.data(), 4u) == 0 && cpu->run_layer_range(0u, 2u, 0u, 4u) == 0 &&
+	      cpu->final_norm_and_lm_head(4u, true, cpu_logits.data()) == 0, "cpu forward qwen35moe");
+
+#ifndef CINDER_MLX_TEST_CPU_ONLY
+	auto mtl = create_metal_backend(nullptr);
+	CHECK(mtl && mtl->load_model(*store, mcfg, 0u, 2u, true, true) == 0 &&
+	      mtl->alloc_state(32u) == 0, "metal load qwen35moe");
+	std::vector<float> mtl_logits(V, 0.0f);
+	CHECK(mtl->embed_tokens(toks.data(), 4u) == 0 && mtl->run_layer_range(0u, 2u, 0u, 4u) == 0 &&
+	      mtl->final_norm_and_lm_head(4u, true, mtl_logits.data()) == 0 && mtl->sync() == 0, "metal forward");
+
+	float max_err = 0.0f;
+	for (uint32_t i = 0; i < V; i++)
+		max_err = std::max(max_err, std::fabs(cpu_logits[i] - mtl_logits[i]));
+	CHECK(max_err < 1e-3f, "MLX qwen35moe Cpu vs Metal error >= 1e-3");
+	std::printf("[PASS] mlx qwen35moe (VLM + switch_mlp + stacked experts) Cpu vs Metal: max_err=%.3e\n", max_err);
+#else
+	std::printf("[PASS] mlx qwen35moe (VLM + switch_mlp + stacked experts) CPU\n");
+#endif
+}
+
+} /* namespace */
+
+int main()
+{
+	test_corrupt_and_tokenizer();
+	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 32u,  "BF16", false, false);
+	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 64u,  "BF16", true,  true);
+	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 128u, "F16",  false, false);
+	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 32u,  "BF16", false, false);
+	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 64u,  "F16",  true,  false);
+	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 128u, "BF16", false, false);
+	test_qwen35_and_moe_mlx();
+
+	if (g_fails != 0) {
+		std::fprintf(stderr, "test_engine_mlx: %d FAILURES\n", g_fails);
+		return 1;
+	}
+	std::printf("test_engine_mlx: ALL TESTS PASSED\n");
+	return 0;
+}
