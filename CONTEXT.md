@@ -44,6 +44,10 @@ _Avoid_: RPC layer, socket helpers, wire glue
 The uniform Wire v2 payload prefix (`nslab_fds` + `cinder_slab_desc[]`) prepended whenever `CINDER_FLAG_HAS_SLAB_FDS` is set, pairing `SCM_RIGHTS` slab `shm_fd`s with `slab_id`s identically across every slab-returning opcode (`LX_MMAP`, `HSA_BO_ALLOC`, and future Stage 2 `IMPORT_IOSURF`).
 _Avoid_: fd trailer, mmap header
 
+**KFD Sysfs Codec**:
+The shared zero-dependency C11 module (`src/cinder_kfd_sysfs.h/.c`) owning the normalized `cinder_kfd_device_facts` model plus both halves of `CINDER_OP_LX_KFD_TOPOLOGY` (daemon TLV encode and client path-validated materialization/cleanup), paired with `cinderd_device` (`src/cinderd_device.h/.c`) so Path 1 (`cinderd.c` / `libmlg_drm`) and Path 2 (`cinderd_hsa.cpp`) share one device-facts snapshot without cross-path coupling.
+_Avoid_: sysfs helper, topology serializer
+
 ### Client Paths & Operations
 
 **Path 1 (LX DRM/KFD)**:

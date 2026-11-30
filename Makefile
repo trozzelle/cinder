@@ -49,6 +49,7 @@ MLG_DRM_OBJS := \
 	$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o \
 	$(MLG_DRM_OBJ_DIR)/cinder_wire.o \
 	$(MLG_DRM_OBJ_DIR)/cinder_bar_trap.o \
+	$(MLG_DRM_OBJ_DIR)/cinder_kfd_sysfs.o \
 	$(MLG_DRM_OBJ_DIR)/lx_frame.o \
 	$(MLG_DRM_OBJ_DIR)/lx_describe.o
 
@@ -73,9 +74,9 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan loom-serve clean
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan loom-serve clean
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool libdrm-mlg test-drm test-kfd-lx hsa test-hsa
+all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs libdrm-mlg test-drm test-kfd-lx hsa test-hsa
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -99,6 +100,8 @@ test-bar-trap: build/test_cinder_bar_trap
 	./build/test_cinder_bar_trap
 test-slab-pool: build/test_cinder_slab_pool
 	./build/test_cinder_slab_pool
+test-kfd-sysfs: build/test_cinder_kfd_sysfs
+	./build/test_cinder_kfd_sysfs
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -126,11 +129,19 @@ build/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
 	@mkdir -p build
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc -c src/cinder_bar_trap.c -o $@
 
-build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_wire.h src/cinderd_hsa.h src/tinygpu_bridge.h
+build/cinder_kfd_sysfs.o: src/cinder_kfd_sysfs.c src/cinder_kfd_sysfs.h src/cinder_wire.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc -c src/cinder_kfd_sysfs.c -o $@
+
+build/cinderd_device.o: src/cinderd_device.c src/cinderd_device.h src/cinder_kfd_sysfs.h src/cinder_wire.h src/tinygpu_bridge.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -c src/cinderd_device.c -o $@
+
+build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_kfd_sysfs.h src/cinder_wire.h src/cinderd_device.h src/cinderd_hsa.h src/tinygpu_bridge.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/cinderd.c -o $@
 
-build/cinderd_hsa.o: src/cinderd_hsa.cpp src/cinderd_hsa.h src/cinder_wire.h src/tinygpu_bridge.h
+build/cinderd_hsa.o: src/cinderd_hsa.cpp src/cinderd_hsa.h src/cinderd_device.h src/cinder_kfd_sysfs.h src/cinder_wire.h src/tinygpu_bridge.h
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -c src/cinderd_hsa.cpp -o $@
 
@@ -144,9 +155,9 @@ build/cinder_compute_smoke: src/cinder_compute_smoke.cpp build/cinder_gpu_host.o
 	$(CXX) $(CXXFLAGS) src/cinder_compute_smoke.cpp build/cinder_gpu_host.o build/tinygpu_bridge.o build/cinder_slab_pool.o build/cinder_bar_trap.o $(MLG_LIB) $(LDFLAGS) -o $@
 	@echo "Built $@"
 
-build/cinderd: build/cinderd.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB)
+build/cinderd: build/cinderd.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB)
 	@mkdir -p build
-	$(CXX) build/cinderd.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
+	$(CXX) build/cinderd.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
 	@echo "Built $@"
 
 build/cinder-stat: src/cinder_stat.c build/cinder_wire.o src/cinder_wire.h
@@ -167,6 +178,11 @@ build/test_cinder_bar_trap: tests/test_cinder_bar_trap.c build/cinder_bar_trap.o
 build/test_cinder_slab_pool: tests/test_cinder_slab_pool.c build/cinder_slab_pool.o src/cinder_slab_pool.h
 	@mkdir -p build
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc tests/test_cinder_slab_pool.c build/cinder_slab_pool.o -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_kfd_sysfs: tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o src/cinder_kfd_sysfs.h src/cinder_wire.h
+	@mkdir -p build
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o -o $@
 	@echo "Built $@"
 
 $(HSA_OBJ_DIR)/%.o: $(HSA_SRC)/%.cpp
@@ -205,7 +221,7 @@ $(MLG_DRM_OBJ_DIR)/mlg_drm.o: $(MLG_DIR)/libmlg_drm/src/mlg_drm.c
 	@mkdir -p $(dir $@)
 	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
 
-$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o: src/mlg_transport_cinder.c src/cinder_wire.h src/cinder_bar_trap.h src/cinder_mlg_ext.h
+$(MLG_DRM_OBJ_DIR)/mlg_transport_cinder.o: src/mlg_transport_cinder.c src/cinder_wire.h src/cinder_bar_trap.h src/cinder_kfd_sysfs.h src/cinder_mlg_ext.h
 	@mkdir -p $(dir $@)
 	$(CC) $(MLG_DRM_CFLAGS) -c $< -o $@
 
@@ -214,6 +230,10 @@ $(MLG_DRM_OBJ_DIR)/cinder_wire.o: src/cinder_wire.c src/cinder_wire.h
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -fPIC -Isrc -c $< -o $@
 
 $(MLG_DRM_OBJ_DIR)/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
+	@mkdir -p $(dir $@)
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -fPIC -Isrc -c $< -o $@
+
+$(MLG_DRM_OBJ_DIR)/cinder_kfd_sysfs.o: src/cinder_kfd_sysfs.c src/cinder_kfd_sysfs.h src/cinder_wire.h
 	@mkdir -p $(dir $@)
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g -fPIC -Isrc -c $< -o $@
 

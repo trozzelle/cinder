@@ -8,6 +8,7 @@
  */
 
 #include "cinder_bar_trap.h"
+#include "cinder_kfd_sysfs.h"
 #include "cinder_mlg_ext.h"
 #include "cinder_wire.h"
 #include "mlg_transport.h"
@@ -15,7 +16,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,7 +23,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <linux/types.h>
@@ -626,22 +625,6 @@ int cinder_mlg_ioctl(int fd, uint32_t linux_cmd, void *arg)
 	return mlg_ioctl(fd, linux_cmd, arg);
 }
 
-static int mkdirs_parent(const char *fullpath)
-{
-	char tmp[512];
-	if (strlen(fullpath) >= sizeof(tmp))
-		return -1;
-	strcpy(tmp, fullpath);
-	for (char *p = tmp + 1; *p; p++) {
-		if (*p == '/') {
-			*p = '\0';
-			(void)mkdir(tmp, 0755);
-			*p = '/';
-		}
-	}
-	return 0;
-}
-
 int cinder_mlg_materialize_kfd_sysfs(char *dir_out, size_t dir_cap, uint32_t *gpu_id_out)
 {
 	if (!dir_out || dir_cap < 32) {
@@ -665,66 +648,15 @@ int cinder_mlg_materialize_kfd_sysfs(char *dir_out, size_t dir_cap, uint32_t *gp
 		return -1;
 	}
 
-	char tmpl[64];
-	snprintf(tmpl, sizeof(tmpl), "/tmp/cinder-sysfs-XXXXXX");
-	char *root = mkdtemp(tmpl);
-	if (!root) {
-		free(rep.part0);
-		return -1;
-	}
-	if (strlen(root) + 1 > dir_cap) {
-		free(rep.part0);
-		cinder_mlg_cleanup_kfd_sysfs(root);
-		errno = ENAMETOOLONG;
-		return -1;
-	}
-
-	struct cinder_lx_kfd_topology_resp resp;
-	memcpy(&resp, rep.part0, sizeof(resp));
-	const uint8_t *p = rep.part0 + sizeof(resp);
-	const uint8_t *end = rep.part0 + rep.payload_len;
-
-	for (uint32_t i = 0; i < resp.nfiles; i++) {
-		if ((size_t)(end - p) < sizeof(struct cinder_sysfs_entry_hdr))
-			break;
-		struct cinder_sysfs_entry_hdr eh;
-		memcpy(&eh, p, sizeof(eh));
-		p += sizeof(eh);
-		if ((size_t)(end - p) < (size_t)eh.path_len + (size_t)eh.data_len)
-			break;
-
-		char full[512];
-		int n = snprintf(full, sizeof(full), "%s/%.*s", root, (int)eh.path_len, (const char *)p);
-		p += eh.path_len;
-		if (n > 0 && (size_t)n < sizeof(full)) {
-			mkdirs_parent(full);
-			int f = open(full, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-			if (f >= 0) {
-				ssize_t w = write(f, p, eh.data_len);
-				(void)w;
-				close(f);
-			}
-		}
-		p += eh.data_len;
-	}
-
+	int rc = cinder_kfd_sysfs_materialize(rep.part0, rep.payload_len,
+					      dir_out, dir_cap, gpu_id_out);
+	int saved = errno;
 	free(rep.part0);
-	strcpy(dir_out, root);
-	if (gpu_id_out)
-		*gpu_id_out = resp.gpu_id;
-	return 0;
-}
-
-static int unlink_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf)
-{
-	(void)sb;
-	(void)typeflag;
-	(void)ftwbuf;
-	return remove(fpath);
+	errno = saved;
+	return rc;
 }
 
 void cinder_mlg_cleanup_kfd_sysfs(const char *dir)
 {
-	if (dir && strncmp(dir, "/tmp/cinder-sysfs-", 18) == 0)
-		(void)nftw(dir, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);
+	cinder_kfd_sysfs_cleanup(dir);
 }

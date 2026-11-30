@@ -9,7 +9,9 @@
  */
 
 #include "cinder_gpu_host.h"
+#include "cinder_kfd_sysfs.h"
 #include "cinder_wire.h"
+#include "cinderd_device.h"
 #include "cinderd_hsa.h"
 #include "tinygpu_bridge.h"
 
@@ -293,7 +295,7 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 		    ((ctx->mmap_offset >> 46) & 0xFFFFu) != 0) {
 			uint32_t hbar = 0;
 			uint64_t hoff = 0, hbytes = 0;
-			if (cinderd_hsa_get_hdp_flush(&hbar, &hoff, &hbytes) == 0 &&
+			if (cinderd_device_get_hdp_flush(&hbar, &hoff, &hbytes) == 0 &&
 			    ctx->mmap_length <= hbytes) {
 				struct cinder_lx_mmap_resp resp = {
 					.handle   = CINDER_SYNTH_HDP_HANDLE,
@@ -821,9 +823,12 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 	}
 
 	case CINDER_OP_LX_KFD_TOPOLOGY: {
+		struct cinder_kfd_device_facts facts;
+		int r = cinderd_device_snapshot_facts(&facts);
 		uint8_t *blob = NULL;
 		size_t blen = 0;
-		int r = cinderd_build_kfd_sysfs_blob(&blob, &blen, NULL);
+		if (r == 0)
+			r = cinder_kfd_sysfs_encode(&facts, &blob, &blen);
 		if (r != 0 || !blob) {
 			send_reply(peer, hdr->op, hdr->req_id, r ? r : -CINDER_LX_ENODEV, NULL, 0);
 			return;
@@ -1112,8 +1117,8 @@ int main(int argc, char **argv)
 		goto err_lock;
 	g_pdev = cinder_gpu_host_pdev(host);
 
-	if (cinderd_hsa_global_init(g_pdev) != 0) {
-		fprintf(stderr, "[cinderd] Warning: HSA/KFD compute subsystem unavailable (DRM-only mode)\n");
+	if (cinderd_device_init(g_pdev) != 0) {
+		fprintf(stderr, "[cinderd] Warning: KFD compute device unavailable (DRM-only mode)\n");
 	}
 
 	if (rt_drm_info_open(g_pdev, &g_drm_info) != 0) {
@@ -1230,7 +1235,7 @@ int main(int argc, char **argv)
 
 	rt_lx_retire_drain();
 	close_drm_info();
-	cinderd_hsa_global_shutdown();
+	cinderd_device_shutdown();
 	cinder_gpu_host_dump_klog(host);
 
 	cinder_bridge_get_stats(&st);
@@ -1250,7 +1255,7 @@ int main(int argc, char **argv)
 
 err_drm_info:
 	close_drm_info();
-	cinderd_hsa_global_shutdown();
+	cinderd_device_shutdown();
 	cinder_gpu_host_close(host);
 err_lock:
 	release_instance_lock();

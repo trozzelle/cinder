@@ -69,7 +69,7 @@ Stage 1a ran in a single standalone process (`cinder_compute_smoke`) that initia
 
 1. Validate `$CINDER_SOCKET` / `--socket` path length, then acquire the exclusive per-GPU lockfile (`/tmp/cinderd.sock.lock` via `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW` + `fstat()` regular-file/UID check + `flock`) *before* touching `TinyGPU server` so a second daemon cannot reset the live GPU. Never unlink the lockfile on exit.
 2. Call `cinder_gpu_host_open()` (`src/cinder_gpu_host.c`), which runs the shared 9-step bring-up: installs the BAR0-trapping `SIGSEGV`/`SIGBUS`/`SIGABRT` crash handler, initializes `tinygpu_bridge` (spawns `TinyGPU server` with child `stdout`/`stderr` redirected to `/dev/null`, creates the stateful **DART Slab Pool** via `cinder_slab_pool_create()` with `8 × 64 MiB` initial / `16 × 64 MiB` max slabs, issues `CMD_RESET`, restores `PCI_COMMAND |= 0x07`), allocates `rt_device`, starts the `50 µs` IH-ring poller, disables display (`amdgpu.dc=0`) and clears `PP_PCIE_DPM_MASK` (`0x4`) on `amdgpu_pp_feature_mask` (mandatory over `JHL9480` TB5), registers embedded firmware (`fw_table_register_embedded`), runs `linuxu_driver_bootstrap()`, and drains probe `klog`. On failure, `cinder_gpu_host_open()` executes the exact reverse 5-step teardown before returning.
-3. Initialize HSA/KFD device facts (`cinderd_hsa_global_init`) and open the `rt_drm_info` telemetry reader.
+3. Initialize shared compute device & cached KFD facts (`cinderd_device_init`) and open the `rt_drm_info` telemetry reader.
 4. Bind `$CINDER_SOCKET` (default `/tmp/cinderd.sock`, mode `0600`, `FD_CLOEXEC`) and enter the `poll()` accept loop (multiplexed with a non-blocking `FD_CLOEXEC` self-pipe written from `SIGINT`/`SIGTERM` for deterministic macOS XNU wakeup). Each accepted client gets a `struct cinder_conn`.
 
 ### Per-Client Concurrency & Crash Isolation
@@ -151,7 +151,7 @@ Directly serves `libmlg_drm`'s `struct mlg_transport` (`libmlg_drm/include/mlg_d
 | `LX_MMAP_COMMIT` | `type`, `client_va` | `0` | `rt_lx_mmap_commit()` |
 | `LX_MUNMAP` | `type` | `0` | `rt_lx_munmap()` |
 | `LX_BAR_RW` | `bar`, `offset`, `width` (`1/2/4/8`), `is_write`, `val` | `val` (for reads) | `cinder_bridge_bar_rw()` |
-| `LX_KFD_TOPOLOGY` (`9`) | — | TLV KFD sysfs attribute bundle | `cinderd_build_kfd_sysfs_blob()` |
+| `LX_KFD_TOPOLOGY` (`9`) | — | TLV KFD sysfs attribute bundle | `cinderd_device_snapshot_facts()` + `cinder_kfd_sysfs_encode()` |
 | `TELEMETRY` (`0x10`) | — | `struct cinder_telemetry_resp` (376 B, 250 ms SMU cache) | `rt_drm_info_query()` + bridge stats |
 
 **Client library (`src/mlg_transport_cinder.c`):** Implements the 7 callbacks of `struct mlg_transport` (`open`, `close`, `ioctl`, `mmap`, `munmap`, `identity`, `gone`) and installs them into `libmlg_drm` (via `mlg_drm_set_transport()` or as the default transport when `CINDER_SOCKET` is set / built for Cinder). `libdrm_mlg.dylib` and Mesa RADV require **zero patches** beyond `mac_linuxgpu`'s existing 4 Mesa patches.
