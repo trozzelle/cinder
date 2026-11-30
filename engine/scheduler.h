@@ -171,16 +171,16 @@ struct RunStats {
 using TokenCallback = std::function<void(int32_t token_id, const std::string &piece)>;
 
 /* Auto-placement resolvers (exposed for unit testing). */
-uint32_t resolve_split_layer(const GgufFile &gguf,
+uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
-uint32_t resolve_hip_experts(const GgufFile &gguf,
+uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
 
 class DualGpuEngine {
 public:
-	DualGpuEngine() = default;
+	DualGpuEngine();
 	~DualGpuEngine();
 
 	DualGpuEngine(const DualGpuEngine &) = delete;
@@ -241,21 +241,6 @@ private:
 			   uint32_t layer_start,
 			   uint32_t layer_end,
 			   uint32_t &last_n_out);
-	bool emit_token(int32_t tok,
-			uint32_t max_tokens,
-			RunStats &stats,
-			const TokenCallback &on_token);
-	int decode_single_backend(ComputeBackend *backend,
-				  const ModelConfig &cfg,
-				  int32_t cur_tok,
-				  uint32_t pos,
-				  uint32_t max_tokens,
-				  std::vector<float> &logits,
-				  std::mt19937_64 &rng,
-				  RunStats &stats,
-				  const TokenCallback &on_token,
-				  std::string *err,
-				  const char *err_prefix);
 
 	int run_single(const GenerateRequest &req,
 		       RunStats &stats,

@@ -29,9 +29,9 @@ void print_usage(const char *prog)
 	std::fprintf(stderr,
 		"Usage: %s --model <path> [options]\n\n"
 		"Model & Mode:\n"
-		"  --model <path>              GGUF v2/v3 target model path (required)\n"
-		"  --draft-model <path>        GGUF draft model path (speculative external mode)\n"
-		"  --mtp-model <path>          Optional separate MTP GGUF path (--draft-mode mtp)\n"
+		"  --model <path>              GGUF file or MLX safetensors directory path (required)\n"
+		"  --draft-model <path>        Draft model path (GGUF or MLX, speculative external mode)\n"
+		"  --mtp-model <path>          Optional separate MTP model path (--draft-mode mtp)\n"
 		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
 		"                              (default: single-metal)\n\n"
@@ -60,7 +60,9 @@ void print_usage(const char *prog)
 		"  --temp <float>              Sampling temperature, 0 = greedy (default: 0.0)\n"
 		"  --top-k <N>                 Top-k filter when temp > 0 (default: 40)\n"
 		"  --top-p <float>             Top-p nucleus filter when temp > 0 (default: 0.95)\n"
-		"  --seed <N>                  RNG seed (default: 42)\n\n"
+		"  --seed <N>                  RNG seed (default: 42)\n"
+		"  --prefix-cache-slots <N>    Max prefix cache entries (0 disables, default: 4)\n"
+		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n\n"
 		"Fabric & Diagnostics:\n"
 		"  --wire-f32                  Transfer FP32 hidden states instead of FP16\n"
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
@@ -360,6 +362,20 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --top-k\n");
 				return 2;
 			}
+		} else if (arg == "--prefix-cache-slots") {
+			const char *v = require_arg(i, "--prefix-cache-slots");
+			if (!v || !parse_u32(v, opts.prefix_cache_slots)) {
+				std::fprintf(stderr, "Error: invalid --prefix-cache-slots\n");
+				return 2;
+			}
+		} else if (arg == "--prefix-cache-mb") {
+			const char *v = require_arg(i, "--prefix-cache-mb");
+			uint32_t mb = 0u;
+			if (!v || !parse_u32(v, mb)) {
+				std::fprintf(stderr, "Error: invalid --prefix-cache-mb\n");
+				return 2;
+			}
+			opts.prefix_cache_mb = mb;
 		} else if (arg == "--top-p") {
 			const char *v = require_arg(i, "--top-p");
 			if (!v || !parse_f32(v, opts.top_p) || opts.top_p <= 0.0f || opts.top_p > 1.0f) {
