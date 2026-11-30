@@ -1,0 +1,268 @@
+/*
+ * Cinder Stage 2b.1: tests/mock_hip.c
+ *
+ * Minimal mock libamdhip64.dylib for offline unit & ASan/UBSan testing of
+ * HipBackend (init/error rollback, HSACO validation, alloc_state OOM sync-before-free,
+ * stream_dirty_ sync elision, and zero-leak VRAM teardown).
+ */
+#include "mock_hip.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int   hipError_t;
+typedef void *hipModule_t;
+typedef void *hipFunction_t;
+typedef void *hipStream_t;
+typedef void *hipEvent_t;
+
+static struct mock_hip_state g_st = {
+	.fail_init = 0,
+	.device_count = 1,
+	.fail_set_device = 0,
+	.fail_get_fn_index = -1,
+	.fail_malloc_after = -1,
+	.fail_memcpy_after = -1,
+	.fail_launch_after = -1,
+};
+
+struct mock_hip_state *mock_hip_get_state(void)
+{
+	return &g_st;
+}
+
+void mock_hip_reset_state(void)
+{
+	memset(&g_st, 0, sizeof(g_st));
+	g_st.device_count = 1;
+	g_st.fail_get_fn_index = -1;
+	g_st.fail_malloc_after = -1;
+	g_st.fail_memcpy_after = -1;
+	g_st.fail_launch_after = -1;
+}
+
+hipError_t hipInit(unsigned int flags)
+{
+	(void)flags;
+	return g_st.fail_init ? 1 : 0;
+}
+
+hipError_t hipGetDeviceCount(int *count)
+{
+	if (!count)
+		return 1;
+	*count = g_st.device_count;
+	return 0;
+}
+
+hipError_t hipSetDevice(int dev)
+{
+	(void)dev;
+	return g_st.fail_set_device ? 1 : 0;
+}
+
+hipError_t hipDeviceGetName(char *name, int len, int dev)
+{
+	(void)dev;
+	if (!name || len <= 0)
+		return 1;
+	const char *s = "Mock R9700 (gfx1201)";
+	size_t n = strlen(s);
+	if (n >= (size_t)len)
+		n = (size_t)len - 1u;
+	memcpy(name, s, n);
+	name[n] = '\0';
+	return 0;
+}
+
+const char *hipGetErrorName(hipError_t err)
+{
+	return err == 0 ? "hipSuccess" : "hipErrorMock";
+}
+
+hipError_t hipMalloc(void **ptr, size_t size)
+{
+	if (!ptr)
+		return 1;
+	if (g_st.fail_malloc_after >= 0) {
+		if (g_st.fail_malloc_after == 0) {
+			*ptr = NULL;
+			return 2; /* hipErrorOutOfMemory */
+		}
+		g_st.fail_malloc_after--;
+	}
+	void *p = calloc(1u, size > 0u ? size : 16u);
+	if (!p)
+		return 2;
+	*ptr = p;
+	g_st.malloc_count++;
+	g_st.active_allocs++;
+	return 0;
+}
+
+hipError_t hipFree(void *ptr)
+{
+	if (!ptr)
+		return 0;
+	if (g_st.pending_async_ops > 0)
+		g_st.free_while_async_pending++;
+	free(ptr);
+	g_st.free_count++;
+	g_st.active_allocs--;
+	return 0;
+}
+
+hipError_t hipHostMalloc(void **ptr, size_t size, unsigned int flags)
+{
+	(void)flags;
+	if (!ptr)
+		return 1;
+	void *p = NULL;
+	if (posix_memalign(&p, 16384u, size > 0u ? size : 16384u) != 0 || !p)
+		return 2;
+	memset(p, 0, size > 0u ? size : 16384u);
+	*ptr = p;
+	g_st.host_malloc_count++;
+	return 0;
+}
+
+hipError_t hipHostGetDevicePointer(void **dev_ptr, void *host_ptr, unsigned int flags)
+{
+	(void)flags;
+	if (!dev_ptr)
+		return 1;
+	*dev_ptr = host_ptr;
+	return 0;
+}
+
+hipError_t hipHostFree(void *ptr)
+{
+	if (!ptr)
+		return 0;
+	free(ptr);
+	g_st.host_free_count++;
+	return 0;
+}
+
+hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hipStream_t stream)
+{
+	(void)kind;
+	(void)stream;
+	if (g_st.fail_memcpy_after >= 0) {
+		if (g_st.fail_memcpy_after == 0)
+			return 1;
+		g_st.fail_memcpy_after--;
+	}
+	if (dst && src && size > 0u)
+		memcpy(dst, src, size);
+	g_st.memcpy_count++;
+	g_st.pending_async_ops++;
+	return 0;
+}
+
+hipError_t hipMemsetAsync(void *dst, int value, size_t size, hipStream_t stream)
+{
+	(void)stream;
+	if (dst && size > 0u)
+		memset(dst, value, size);
+	g_st.memset_count++;
+	g_st.pending_async_ops++;
+	return 0;
+}
+
+hipError_t hipModuleLoadData(hipModule_t *mod, const void *image)
+{
+	if (!mod || !image)
+		return 1;
+	*mod = (hipModule_t)(uintptr_t)0x1000u;
+	g_st.module_load_count++;
+	g_st.get_fn_calls = 0;
+	return 0;
+}
+
+hipError_t hipModuleUnload(hipModule_t mod)
+{
+	(void)mod;
+	g_st.module_unload_count++;
+	return 0;
+}
+
+hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t mod, const char *name)
+{
+	(void)mod;
+	(void)name;
+	if (!fn)
+		return 1;
+	int idx = g_st.get_fn_calls++;
+	if (g_st.fail_get_fn_index >= 0 && idx == g_st.fail_get_fn_index) {
+		*fn = NULL;
+		return 500;
+	}
+	*fn = (hipFunction_t)(uintptr_t)(0x2000u + (uintptr_t)idx);
+	return 0;
+}
+
+hipError_t hipModuleLaunchKernel(hipFunction_t fn,
+				 unsigned int gx, unsigned int gy, unsigned int gz,
+				 unsigned int bx, unsigned int by, unsigned int bz,
+				 unsigned int shared, hipStream_t stream,
+				 void **params, void **extra)
+{
+	(void)fn; (void)gx; (void)gy; (void)gz;
+	(void)bx; (void)by; (void)bz; (void)shared;
+	(void)stream; (void)params; (void)extra;
+	if (g_st.fail_launch_after >= 0) {
+		if (g_st.fail_launch_after == 0)
+			return 1;
+		g_st.fail_launch_after--;
+	}
+	g_st.launch_count++;
+	g_st.pending_async_ops++;
+	return 0;
+}
+
+hipError_t hipStreamCreateWithFlags(hipStream_t *stream, unsigned int flags)
+{
+	g_st.last_stream_flags = flags;
+	if (!stream)
+		return 1;
+	*stream = (hipStream_t)(uintptr_t)0x3000u;
+	return 0;
+}
+
+hipError_t hipStreamDestroy(hipStream_t stream)
+{
+	(void)stream;
+	return 0;
+}
+
+hipError_t hipEventCreateWithFlags(hipEvent_t *ev, unsigned int flags)
+{
+	g_st.last_event_flags = flags;
+	if (!ev)
+		return 1;
+	*ev = (hipEvent_t)(uintptr_t)0x4000u;
+	return 0;
+}
+
+hipError_t hipEventDestroy(hipEvent_t ev)
+{
+	(void)ev;
+	return 0;
+}
+
+hipError_t hipEventRecord(hipEvent_t ev, hipStream_t stream)
+{
+	(void)ev; (void)stream;
+	g_st.event_record_count++;
+	return 0;
+}
+
+hipError_t hipEventSynchronize(hipEvent_t ev)
+{
+	(void)ev;
+	g_st.event_sync_count++;
+	g_st.pending_async_ops = 0;
+	return 0;
+}

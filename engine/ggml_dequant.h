@@ -1,0 +1,149 @@
+/*
+ * Cinder Stage 2b.1: engine/ggml_dequant.h
+ *
+ * Shared IEEE-754 FP16/BF16 conversions, alignment-safe GGML block
+ * dequantization (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K), and tensor
+ * validation helpers shared across CPU, Metal 4, and R9700 HIP backends.
+ */
+#ifndef CINDER_ENGINE_GGML_DEQUANT_H
+#define CINDER_ENGINE_GGML_DEQUANT_H
+
+#include "model_config.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace cinder {
+
+inline uint16_t read_u16_le(const uint8_t *p)
+{
+	return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+				     (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline void write_u16_le(uint8_t *p, uint16_t v)
+{
+	p[0] = static_cast<uint8_t>(v & 0xFFu);
+	p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+inline float f16_to_f32(uint16_t h)
+{
+	uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+	uint32_t exp  = (h >> 10) & 0x1Fu;
+	uint32_t mant = h & 0x3FFu;
+	uint32_t bits = 0u;
+
+	if (exp == 0u) {
+		if (mant == 0u) {
+			bits = sign;
+		} else {
+			int32_t e = 1;
+			while ((mant & 0x400u) == 0u) {
+				mant <<= 1;
+				e--;
+			}
+			mant &= 0x3FFu;
+			bits = sign | (static_cast<uint32_t>(e + 112) << 23) | (mant << 13);
+		}
+	} else if (exp == 31u) {
+		bits = sign | 0x7F800000u | (mant << 13);
+	} else {
+		bits = sign | ((exp + 112u) << 23) | (mant << 13);
+	}
+
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
+inline uint16_t f32_to_f16(float f)
+{
+	uint32_t bits = 0u;
+	std::memcpy(&bits, &f, sizeof(bits));
+
+	uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+	uint32_t exp  = (bits >> 23) & 0xFFu;
+	uint32_t mant = bits & 0x7FFFFFu;
+
+	if (exp == 0xFFu) {
+		if (mant != 0u)
+			return static_cast<uint16_t>(sign | 0x7E00u | static_cast<uint16_t>(mant >> 13));
+		return static_cast<uint16_t>(sign | 0x7C00u);
+	}
+
+	int32_t e = static_cast<int32_t>(exp) - 112;
+	if (e <= 0) {
+		if (e < -10)
+			return sign;
+		uint32_t m = mant | 0x800000u;
+		uint32_t shift = static_cast<uint32_t>(14 - e);
+		uint32_t round_bit = 1u << (shift - 1u);
+		uint32_t sticky = (m & (round_bit - 1u)) != 0u ? 1u : 0u;
+		uint32_t half_m = m >> shift;
+		if ((m & round_bit) != 0u && (sticky != 0u || (half_m & 1u) != 0u))
+			half_m++;
+		return static_cast<uint16_t>(sign | half_m);
+	}
+
+	if (e >= 31)
+		return static_cast<uint16_t>(sign | 0x7C00u);
+
+	uint32_t round_bit = 0x1000u;
+	uint32_t sticky = (mant & 0x0FFFu) != 0u ? 1u : 0u;
+	uint32_t half_m = mant >> 13;
+	if ((mant & round_bit) != 0u && (sticky != 0u || (half_m & 1u) != 0u)) {
+		half_m++;
+		if (half_m == 0x400u) {
+			half_m = 0u;
+			e++;
+			if (e >= 31)
+				return static_cast<uint16_t>(sign | 0x7C00u);
+		}
+	}
+
+	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | half_m);
+}
+
+inline float bf16_to_f32(uint16_t b)
+{
+	uint32_t bits = static_cast<uint32_t>(b) << 16;
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(out));
+	return out;
+}
+
+inline uint16_t f32_to_bf16(float f)
+{
+	uint32_t bits = 0u;
+	std::memcpy(&bits, &f, sizeof(bits));
+	if ((bits & 0x7FFFFFFFu) > 0x7F800000u)
+		return static_cast<uint16_t>((bits >> 16) | 0x0040u);
+	uint32_t rounding = 0x7FFFu + ((bits >> 16) & 1u);
+	return static_cast<uint16_t>((bits + rounding) >> 16);
+}
+
+inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
+{
+	if (j < 4) {
+		d = static_cast<uint8_t>(q[j] & 63u);
+		m = static_cast<uint8_t>(q[j + 4] & 63u);
+	} else {
+		d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+		m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+	}
+}
+
+void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *out);
+int  load_tensor_f32(const TensorView *tv, std::vector<float> &out);
+int  validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out);
+int  load_conv1d_weight_f32(const TensorView *conv,
+			    uint32_t ssm_conv_kernel,
+			    uint32_t ssm_qkv_dim,
+			    std::vector<float> &out);
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_GGML_DEQUANT_H */

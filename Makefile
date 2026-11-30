@@ -80,9 +80,24 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 METAL_OUT_DIR := build/metal
 METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal radv llama-vulkan loom-serve clean
+# cinder-infer (Stage 2b.1 dual-GPU GGUF inference engine)
+ENGINE_OBJ_DIR := build/engine/obj
+ENGINE_METAL_EMBED := build/engine/metal_ops_embedded.inc
+ENGINE_METALLIB := build/engine/metal_ops.metallib
+ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
+ENGINE_CORE_OBJS := \
+	$(ENGINE_OBJ_DIR)/gguf.o \
+	$(ENGINE_OBJ_DIR)/ggml_dequant.o \
+	$(ENGINE_OBJ_DIR)/tokenizer.o \
+	$(ENGINE_OBJ_DIR)/backend_cpu.o \
+	$(ENGINE_OBJ_DIR)/backend_metal.o \
+	$(ENGINE_OBJ_DIR)/backend_hip.o \
+	$(ENGINE_OBJ_DIR)/scheduler.o
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine engine-hsaco test-engine-gguf test-engine-parity test-engine-hip-mock radv llama-vulkan loom-serve clean
+
+all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine test-engine-gguf test-engine-parity test-engine-hip-mock
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -120,7 +135,7 @@ test-metal-offline: build/test_cinder_metal_offline
 	./build/test_cinder_metal_offline
 test-metal-adapters: build/test_cinder_metal_adapters
 	./build/test_cinder_metal_adapters
-test-asan:
+test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/backend_metal.o
 	@mkdir -p build/asan
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_wire.c src/cinder_wire.c -lpthread -o build/asan/test_cinder_wire
@@ -132,11 +147,27 @@ test-asan:
 		tests/test_cinder_kfd_sysfs.c src/cinder_kfd_sysfs.c -o build/asan/test_cinder_kfd_sysfs
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_metal_ring.c src/cinder_metal_ring.c -lpthread -o build/asan/test_cinder_metal_ring
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_engine_gguf.cpp engine/gguf.cpp engine/tokenizer.cpp -o build/asan/test_engine_gguf
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/mock_hip.c -o build/asan/test_mock_hip.dylib
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_engine_hip_mock.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/backend_hip.cpp \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_hip_mock
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_engine_parity.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp \
+		engine/backend_cpu.cpp engine/backend_hip.cpp engine/scheduler.cpp $(ENGINE_OBJ_DIR)/backend_metal.o \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_parity
 	./build/asan/test_cinder_wire
 	./build/asan/test_cinder_bar_trap
 	./build/asan/test_cinder_slab_pool
 	./build/asan/test_cinder_kfd_sysfs
 	./build/asan/test_cinder_metal_ring
+	./build/asan/test_engine_gguf
+	./build/asan/test_engine_hip_mock ./build/asan/test_mock_hip.dylib
+	./build/asan/test_engine_parity --cpu-only
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -424,6 +455,108 @@ build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/ci
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) src/test_cinder_metal_dual.c \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
+	@echo "Built $@"
+
+engine: build/cinder-infer $(ENGINE_METALLIB)
+
+engine-hsaco: build/engine/r9700_ops.hsaco
+
+$(ENGINE_METAL_EMBED): engine/kernels/metal_ops.metal engine/kernels/metal_params.h
+	@mkdir -p build/engine
+	python3 -c 'import pathlib; \
+		params = pathlib.Path("engine/kernels/metal_params.h").read_text(); \
+		src = pathlib.Path("engine/kernels/metal_ops.metal").read_text().replace("#include \"metal_params.h\"", params).encode("utf-8") + b"\0"; \
+		rows = [",".join(str(b) for b in src[i:i+24]) for i in range(0, len(src), 24)]; \
+		pathlib.Path("$@").write_text("static const unsigned char kEmbeddedMetalOpsSource[] = {\n" + ",\n".join(rows) + "\n};\n")'
+
+$(ENGINE_METALLIB): engine/kernels/metal_ops.metal engine/kernels/metal_params.h
+	@mkdir -p build/engine
+	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then \
+		xcrun metal -std=metal3.1 -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal_ops.metal -o build/engine/metal_ops.air && \
+		xcrun metallib build/engine/metal_ops.air -o $@ && \
+		rm -f build/engine/metal_ops.air && \
+		echo "Built $@ (Metal 4 MSL kernels)"; \
+	else \
+		echo "Note: xcrun metal toolchain not installed; MetalBackend will use compiled-in MSL source"; \
+	fi
+
+build/engine/r9700_ops.hsaco: engine/kernels/r9700_ops.hip scripts/cinder-hipcc.sh
+	@mkdir -p build/engine
+	bash scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Wall -Wextra -Werror \
+		engine/kernels/r9700_ops.hip -o $@
+	@echo "Built $@ (R9700 gfx1201 HIP kernels)"
+
+test-engine-gguf: build/test_engine_gguf
+	./build/test_engine_gguf
+
+test-engine-parity: build/test_engine_parity
+	./build/test_engine_parity
+
+test-engine-hip-mock: build/test_engine_hip_mock build/test_mock_hip.dylib
+	./build/test_engine_hip_mock ./build/test_mock_hip.dylib
+
+$(ENGINE_OBJ_DIR)/gguf.o: engine/gguf.cpp engine/gguf.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/ggml_dequant.o: engine/ggml_dequant.cpp engine/ggml_dequant.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/gguf.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/ggml_dequant.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/ggml_dequant.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/ggml_dequant.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/backend.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/scheduler.h engine/backend.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/tokenizer.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/tokenizer.o -o $@
+	@echo "Built $@"
+
+build/test_engine_parity: tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
+	@echo "Built $@"
+
+build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp \
+		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/backend_hip.o \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
 clean:
