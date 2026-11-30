@@ -957,8 +957,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			}
 
 			const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-			const size_t h_bytes = static_cast<size_t>(opts_.draft_tokens + 1u) *
-					       cfg_.residual_dim() * elem_bytes;
+			const size_t max_h_rows = std::max<size_t>(
+				static_cast<size_t>(opts_.draft_tokens) + 1u,
+				static_cast<size_t>(std::max<uint32_t>(1u, opts_.prefill_chunk)) + 1u);
+			const size_t h_bytes = max_h_rows * cfg_.residual_dim() * elem_bytes;
 			const size_t slot_stride = align_up(std::max<size_t>(h_bytes, CINDER_METAL_PAGE_SIZE),
 							    CINDER_METAL_PAGE_SIZE);
 			rc = alloc_shared_arena(slot_stride, 1u, slot_stride, err);
@@ -1741,15 +1743,96 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 	int target_rc = 0;
 	int draft_rc  = 0;
 
+	const size_t elem_bytes  = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t h_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+	bool mtp_prefilled_h     = false;
+
 	if (is_mtp) {
-		int rc = primary_->bind_thread();
-		uint32_t last_n = 0u;
+		struct cinder_metal_buf_info pf_info{};
+		int rc = cinder_metal_buf_get_info(shared_, &pf_info);
+		if (rc == 0 && !pf_info.cpu_ptr)
+			rc = -EIO;
 		if (rc == 0)
-			rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
-		if (rc == 0)
-			rc = primary_->final_norm_and_lm_head(last_n, true, target_logits.data());
-		if (rc == 0)
-			rc = primary_->sync();
+			rc = primary_->bind_thread();
+		if (rc == 0) {
+			const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
+			uint32_t p = 0u;
+			uint32_t last_n = 0u;
+			std::vector<float> mtp_pf_logits;
+			bool has_prev_h = false;
+
+			while (p < prompt_len) {
+				const uint32_t n = std::min(chunk, prompt_len - p);
+				rc = primary_->bind_thread();
+				if (rc == 0 && cfg_.has_ple())
+					rc = primary_->set_ple_tokens(prompt_ids.data() + p, p, n);
+				if (rc == 0)
+					rc = primary_->embed_tokens(prompt_ids.data() + p, n);
+				if (rc == 0)
+					rc = primary_->run_layer_range(0u, cfg_.n_layers, p, n);
+				if (rc != 0)
+					break;
+
+				const bool is_last_chunk = (p + n == prompt_len);
+				if (is_last_chunk) {
+					rc = primary_->final_norm_and_lm_head(n, true, target_logits.data());
+					if (rc != 0)
+						break;
+				}
+
+				/* Export chunk h_nextn so MTP prefills its KV cache for 0..prompt_len-2 */
+				const size_t dst_off = has_prev_h ? h_row_bytes : 0u;
+				rc = primary_->export_mtp_hidden(shared_, dst_off, n, opts_.wire_f32);
+				if (rc == 0)
+					rc = primary_->sync();
+				if (rc == 0) {
+					rc = sync_shared_direction(shared_, primary_->kind(),
+								   secondary_->kind(),
+								   dst_off, static_cast<size_t>(n) * h_row_bytes);
+				}
+				if (rc != 0)
+					break;
+
+				const uint32_t mtp_n = has_prev_h ? n : (n > 1u ? (n - 1u) : 0u);
+				if (mtp_n > 0u) {
+					const uint32_t mtp_pos = has_prev_h ? (p - 1u) : 0u;
+					const int32_t *mtp_toks = has_prev_h
+								  ? (prompt_ids.data() + p)
+								  : (prompt_ids.data() + 1u);
+					if (mtp_pf_logits.size() < static_cast<size_t>(mtp_n) * V)
+						mtp_pf_logits.resize(static_cast<size_t>(mtp_n) * V);
+					rc = secondary_->bind_thread();
+					if (rc == 0) {
+						rc = secondary_->run_mtp_step(
+							mtp_toks, mtp_pos, mtp_n,
+							shared_, 0u, opts_.wire_f32,
+							mtp_pf_logits.data());
+					}
+					if (rc == 0)
+						rc = secondary_->sync();
+					if (rc != 0)
+						break;
+				}
+
+				/* Keep last row h[p + n - 1] in slot 0 for next chunk or decode round 0 */
+				const size_t last_row_off = dst_off + static_cast<size_t>(n - 1u) * h_row_bytes;
+				if (last_row_off > 0u) {
+					std::memmove(pf_info.cpu_ptr,
+						     static_cast<const uint8_t *>(pf_info.cpu_ptr) + last_row_off,
+						     h_row_bytes);
+					rc = sync_shared_direction(shared_, BackendKind::Cpu,
+								   secondary_->kind(),
+								   0u, h_row_bytes);
+					if (rc != 0)
+						break;
+				}
+				has_prev_h = true;
+				mtp_prefilled_h = true;
+				p += n;
+				last_n = n;
+			}
+			(void)last_n;
+		}
 		target_rc = rc;
 	} else {
 		std::thread t_target([&]() {
@@ -1834,11 +1917,9 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		}
 	} hist_guard{primary_.get(), secondary_.get(), target_zero_replay, draft_zero_replay};
 
-	/* Initial h_nextn export for native MTP mode */
-	const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t h_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+	/* Initial h_nextn export for native MTP mode (already exported during prefill if mtp_prefilled_h) */
 	size_t cur_mtp_h_offset = 0u;
-	if (is_mtp) {
+	if (is_mtp && !mtp_prefilled_h) {
 		const auto th0 = SteadyClock::now();
 		int rc = primary_->bind_thread();
 		if (rc == 0)
@@ -1946,8 +2027,9 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		int32_t d_in = cur_tok;
 		for (uint32_t i = 0; i < K; i++) {
 			if (is_mtp) {
+				const uint32_t mtp_pos = (pos > 0u) ? (pos - 1u + i) : i;
 				rc = secondary_->run_mtp_step(
-					&d_in, pos + i, 1u,
+					&d_in, mtp_pos, 1u,
 					(i == 0u) ? shared_ : nullptr,
 					(i == 0u) ? cur_mtp_h_offset : 0u,
 					opts_.wire_f32,

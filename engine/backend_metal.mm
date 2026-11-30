@@ -1677,8 +1677,13 @@ public:
 			}
 
 			uint32_t e_cat_dim = e_dim;
-			if (e_dim == cfg_.d_model && h_dim == cfg_.residual_dim() &&
-			    eh_in_dim == 2u * cfg_.residual_dim() && cfg_.has_mhc()) {
+			const bool per_stream_eh = (cfg_.has_mhc() &&
+						    e_dim == cfg_.d_model &&
+						    h_dim == cfg_.residual_dim() &&
+						    eh_in_dim == 2u * cfg_.d_model &&
+						    mtp_.eh_proj.R == cfg_.d_model);
+			if (cfg_.has_mhc() && e_dim == cfg_.d_model && h_dim == cfg_.residual_dim() &&
+			    (eh_in_dim == 2u * cfg_.residual_dim() || per_stream_eh)) {
 				MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
 				[enc setComputePipelineState:pso_mhc_broadcast_];
 				[enc setBuffer:mtp_e_buf_ offset:0 atIndex:0];
@@ -1722,26 +1727,39 @@ public:
 
 			/* 3. Concat [e_norm, h_norm] -> mtp_eh_buf_ and project via eh_proj */
 			id<MTLBuffer> h_src = (mtp_.hnorm_w != nil) ? mtp_h_norm_buf_ : mtp_h_buf_;
-			Concat2dParams cp{n_tokens, e_cat_dim, h_dim};
-			[enc setComputePipelineState:pso_concat_2d_];
-			[enc setBuffer:e_src offset:0 atIndex:0];
-			[enc setBuffer:h_src offset:0 atIndex:1];
-			[enc setBuffer:mtp_eh_buf_ offset:0 atIndex:2];
-			[enc setBytes:&cp length:sizeof(cp) atIndex:3];
-			dispatch_1d(enc, pso_concat_2d_, n_tokens * (e_cat_dim + h_dim));
-
 			const bool mtp_uses_mhc = mtp_.layer.hc_attn.valid;
-			id<MTLBuffer> proj_dst = (mtp_uses_mhc && mtp_.eh_proj.R == cfg_.d_model)
-						 ? x_norm_buf_ : mtp_hidden_buf_;
-			encode_matmul(enc, mtp_eh_buf_, n_tokens, mtp_.eh_proj, nil, proj_dst);
+			if (per_stream_eh) {
+				/* Real qwen4exp MTP: per hc stream concat [enorm(e), hnorm(h)_s] -> eh_proj */
+				const uint32_t n_rows = n_tokens * cfg_.hc_mult;
+				Concat2dParams cp{n_rows, cfg_.d_model, cfg_.d_model};
+				[enc setComputePipelineState:pso_concat_2d_];
+				[enc setBuffer:e_src offset:0 atIndex:0];
+				[enc setBuffer:h_src offset:0 atIndex:1];
+				[enc setBuffer:mtp_eh_buf_ offset:0 atIndex:2];
+				[enc setBytes:&cp length:sizeof(cp) atIndex:3];
+				dispatch_1d(enc, pso_concat_2d_, n_rows * 2u * cfg_.d_model);
+				encode_matmul(enc, mtp_eh_buf_, n_rows, mtp_.eh_proj, nil, mtp_hidden_buf_);
+			} else {
+				Concat2dParams cp{n_tokens, e_cat_dim, h_dim};
+				[enc setComputePipelineState:pso_concat_2d_];
+				[enc setBuffer:e_src offset:0 atIndex:0];
+				[enc setBuffer:h_src offset:0 atIndex:1];
+				[enc setBuffer:mtp_eh_buf_ offset:0 atIndex:2];
+				[enc setBytes:&cp length:sizeof(cp) atIndex:3];
+				dispatch_1d(enc, pso_concat_2d_, n_tokens * (e_cat_dim + h_dim));
 
-			if (mtp_uses_mhc && mtp_.eh_proj.R == cfg_.d_model) {
-				MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
-				[enc setComputePipelineState:pso_mhc_broadcast_];
-				[enc setBuffer:proj_dst offset:0 atIndex:0];
-				[enc setBuffer:mtp_hidden_buf_ offset:0 atIndex:1];
-				[enc setBytes:&bp length:sizeof(bp) atIndex:2];
-				dispatch_1d(enc, pso_mhc_broadcast_, n_tokens * cfg_.residual_dim());
+				id<MTLBuffer> proj_dst = (mtp_uses_mhc && mtp_.eh_proj.R == cfg_.d_model)
+							 ? x_norm_buf_ : mtp_hidden_buf_;
+				encode_matmul(enc, mtp_eh_buf_, n_tokens, mtp_.eh_proj, nil, proj_dst);
+
+				if (mtp_uses_mhc && mtp_.eh_proj.R == cfg_.d_model) {
+					MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
+					[enc setComputePipelineState:pso_mhc_broadcast_];
+					[enc setBuffer:proj_dst offset:0 atIndex:0];
+					[enc setBuffer:mtp_hidden_buf_ offset:0 atIndex:1];
+					[enc setBytes:&bp length:sizeof(bp) atIndex:2];
+					dispatch_1d(enc, pso_mhc_broadcast_, n_tokens * cfg_.residual_dim());
+				}
 			}
 
 			/* 4. Run 1-layer MTP decoder block using mtp_hidden_buf_ without touching trunk hidden_buf_ */
@@ -3226,7 +3244,13 @@ private:
 				return rc;
 		}
 
-		if ((eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
+		const bool per_stream_eh = (cfg_.has_mhc() &&
+					    e_dim == cfg_.d_model &&
+					    h_dim == cfg_.residual_dim() &&
+					    eh->dims[0] == 2u * static_cast<uint64_t>(cfg_.d_model) &&
+					    eh->dims[1] == cfg_.d_model);
+		if ((!per_stream_eh &&
+		     eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
 		     eh->dims[0] != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
 		    (eh->dims[1] != cfg_.d_model && eh->dims[1] != cfg_.residual_dim()))
 			return -EINVAL;

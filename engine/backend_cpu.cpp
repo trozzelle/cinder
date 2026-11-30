@@ -1587,45 +1587,64 @@ public:
 
 		const uint32_t eh_in_dim  = static_cast<uint32_t>(mtp_eh_proj_.dims[0]);
 		const uint32_t eh_out_dim = static_cast<uint32_t>(mtp_eh_proj_.dims[1]);
-		std::vector<float> eh_in(static_cast<size_t>(n_tokens) * eh_in_dim);
+		const bool per_stream_eh = (cfg_.has_mhc() && enorm_dim == d &&
+					    hnorm_dim == res_dim &&
+					    eh_in_dim == 2u * d && eh_out_dim == d);
+		const uint32_t mtp_res_dim = mtp_layer_.uses_mhc ? res_dim : d;
+		std::vector<float> mtp_hidden(static_cast<size_t>(n_tokens) * mtp_res_dim);
 
-		for (uint32_t t = 0; t < n_tokens; t++) {
-			float *dst = eh_in.data() + static_cast<size_t>(t) * eh_in_dim;
-			if (enorm_dim + hnorm_dim == eh_in_dim) {
-				std::memcpy(dst, e_norm.data() + static_cast<size_t>(t) * enorm_dim,
-					    enorm_dim * sizeof(float));
-				std::memcpy(dst + enorm_dim, h_norm.data() + static_cast<size_t>(t) * hnorm_dim,
-					    hnorm_dim * sizeof(float));
-			} else if (enorm_dim == d && hnorm_dim == res_dim && eh_in_dim == 2u * res_dim) {
+		if (per_stream_eh) {
+			/* Real qwen4exp MTP: for each token & hc stream, concat [enorm(e), hnorm(h)_s] -> eh_proj */
+			const uint32_t n_rows = n_tokens * hc;
+			std::vector<float> eh_in(static_cast<size_t>(n_rows) * eh_in_dim);
+			for (uint32_t t = 0; t < n_tokens; t++) {
 				for (uint32_t c = 0; c < hc; c++) {
-					std::memcpy(dst + static_cast<size_t>(c) * d,
-						    e_norm.data() + static_cast<size_t>(t) * d,
+					float *dst = eh_in.data() + (static_cast<size_t>(t) * hc + c) * eh_in_dim;
+					std::memcpy(dst, e_norm.data() + static_cast<size_t>(t) * d,
+						    d * sizeof(float));
+					std::memcpy(dst + d, h_norm.data() + (static_cast<size_t>(t) * hc + c) * d,
 						    d * sizeof(float));
 				}
-				std::memcpy(dst + res_dim, h_norm.data() + static_cast<size_t>(t) * res_dim,
-					    res_dim * sizeof(float));
+			}
+			matmul(eh_in.data(), n_rows, mtp_eh_proj_, nullptr, mtp_hidden.data());
+		} else {
+			std::vector<float> eh_in(static_cast<size_t>(n_tokens) * eh_in_dim);
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				float *dst = eh_in.data() + static_cast<size_t>(t) * eh_in_dim;
+				if (enorm_dim + hnorm_dim == eh_in_dim) {
+					std::memcpy(dst, e_norm.data() + static_cast<size_t>(t) * enorm_dim,
+						    enorm_dim * sizeof(float));
+					std::memcpy(dst + enorm_dim, h_norm.data() + static_cast<size_t>(t) * hnorm_dim,
+						    hnorm_dim * sizeof(float));
+				} else if (enorm_dim == d && hnorm_dim == res_dim && eh_in_dim == 2u * res_dim) {
+					for (uint32_t c = 0; c < hc; c++) {
+						std::memcpy(dst + static_cast<size_t>(c) * d,
+							    e_norm.data() + static_cast<size_t>(t) * d,
+							    d * sizeof(float));
+					}
+					std::memcpy(dst + res_dim, h_norm.data() + static_cast<size_t>(t) * res_dim,
+						    res_dim * sizeof(float));
+				} else {
+					return -EINVAL;
+				}
+			}
+
+			std::vector<float> eh_out(static_cast<size_t>(n_tokens) * eh_out_dim);
+			matmul(eh_in.data(), n_tokens, mtp_eh_proj_, nullptr, eh_out.data());
+
+			/* 4. Prepare MTP hidden buffer */
+			if (eh_out_dim == mtp_res_dim) {
+				mtp_hidden = std::move(eh_out);
+			} else if (eh_out_dim == d && mtp_layer_.uses_mhc) {
+				for (uint32_t t = 0; t < n_tokens; t++) {
+					const float *src = eh_out.data() + static_cast<size_t>(t) * d;
+					float *dst = mtp_hidden.data() + static_cast<size_t>(t) * res_dim;
+					for (uint32_t c = 0; c < hc; c++)
+						std::memcpy(dst + static_cast<size_t>(c) * d, src, d * sizeof(float));
+				}
 			} else {
 				return -EINVAL;
 			}
-		}
-
-		std::vector<float> eh_out(static_cast<size_t>(n_tokens) * eh_out_dim);
-		matmul(eh_in.data(), n_tokens, mtp_eh_proj_, nullptr, eh_out.data());
-
-		/* 4. Prepare MTP hidden buffer */
-		const uint32_t mtp_res_dim = mtp_layer_.uses_mhc ? res_dim : d;
-		std::vector<float> mtp_hidden(static_cast<size_t>(n_tokens) * mtp_res_dim);
-		if (eh_out_dim == mtp_res_dim) {
-			mtp_hidden = std::move(eh_out);
-		} else if (eh_out_dim == d && mtp_layer_.uses_mhc) {
-			for (uint32_t t = 0; t < n_tokens; t++) {
-				const float *src = eh_out.data() + static_cast<size_t>(t) * d;
-				float *dst = mtp_hidden.data() + static_cast<size_t>(t) * res_dim;
-				for (uint32_t c = 0; c < hc; c++)
-					std::memcpy(dst + static_cast<size_t>(c) * d, src, d * sizeof(float));
-			}
-		} else {
-			return -EINVAL;
 		}
 
 		/* 5. Run 1 FullAttention + FFN/MoE block */
@@ -2306,7 +2325,13 @@ private:
 
 		const uint64_t expected_eh_in = eh->dims[0];
 		const uint64_t expected_eh_out = eh->dims[1];
-		if ((expected_eh_in != mtp_enorm_w_.size() + mtp_hnorm_w_.size() &&
+		const bool per_stream_eh = (cfg_.has_mhc() &&
+					    mtp_enorm_w_.size() == cfg_.d_model &&
+					    mtp_hnorm_w_.size() == cfg_.residual_dim() &&
+					    expected_eh_in == 2u * static_cast<uint64_t>(cfg_.d_model) &&
+					    expected_eh_out == cfg_.d_model);
+		if ((!per_stream_eh &&
+		     expected_eh_in != mtp_enorm_w_.size() + mtp_hnorm_w_.size() &&
 		     expected_eh_in != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
 		    (expected_eh_out != cfg_.d_model && expected_eh_out != cfg_.residual_dim()))
 			return -EINVAL;
