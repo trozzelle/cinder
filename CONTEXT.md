@@ -51,8 +51,12 @@ _Avoid_: sysfs helper, topology serializer
 ### Client Paths & Operations
 
 **Path 1 (LX DRM/KFD)**:
-The Linux-file DRM/KFD client surface (`CINDER_OP_LX_*`, `libmlg_drm.dylib`, `cinder_mlg_ext.h`) backed by `linuxu` `rt/lx_files.h`, serving Mesa RADV Vulkan (`llama.cpp` Vulkan) and `ROCm/hrx-system` (`libamdf` + `loom-serve`).
+The Linux-file DRM/KFD client surface (`CINDER_OP_LX_*`, `libmlg_drm.dylib`, `cinder_mlg_ext.h`) backed by `linuxu` `rt/lx_files.h`, serving Mesa RADV Vulkan (`llama.cpp` Vulkan) and `ROCm/hrx-system` (`libamdf`, `loom-serve`, and the native macOS `libhrx` `libamdhip64.dylib` HIP 7 runtime).
 _Avoid_: Vulkan path, DRM bridge
+
+**Cinder HIP (`libamdhip64.dylib` + `cinder-hipcc.sh`)**:
+The native macOS arm64 HIP 7 runtime (`ROCm/hrx-system` `libhrx` over `libamdf` + `libmlg_drm` + `cinderd`, staged under `build/hip/`) paired with `scripts/cinder-hipcc.sh` (Homebrew LLVM/LLD + extracted ROCm 7.0.51831 headers and device bitcode) for compiling and executing `gfx1201` HSACO kernels and HIP 7 applications such as TensorFold with SIP enabled.
+_Avoid_: ROCm port, HIP emulator
 
 **Path 2 (HSA Compute)**:
 The native compute session surface (`CINDER_OP_HSA_*`, `libhsa-runtime64.dylib`, `transport_cinder.cpp`) backed by `rt/kfd_session.h` and `rt/compute.h`, serving ROCm/HSA runtimes such as `LSE`.
