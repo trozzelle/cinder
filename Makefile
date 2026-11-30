@@ -80,9 +80,21 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 METAL_OUT_DIR := build/metal
 METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal radv llama-vulkan loom-serve clean
+# cinder-infer (Stage 2b.1 dual-GPU GGUF inference engine)
+ENGINE_OBJ_DIR := build/engine/obj
+ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS)
+ENGINE_CORE_OBJS := \
+	$(ENGINE_OBJ_DIR)/gguf.o \
+	$(ENGINE_OBJ_DIR)/tokenizer.o \
+	$(ENGINE_OBJ_DIR)/backend_cpu.o \
+	$(ENGINE_OBJ_DIR)/backend_metal.o \
+	$(ENGINE_OBJ_DIR)/backend_hip.o \
+	$(ENGINE_OBJ_DIR)/scheduler.o
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine test-engine-gguf test-engine-parity radv llama-vulkan loom-serve clean
+
+all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine test-engine-gguf test-engine-parity
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -132,11 +144,14 @@ test-asan:
 		tests/test_cinder_kfd_sysfs.c src/cinder_kfd_sysfs.c -o build/asan/test_cinder_kfd_sysfs
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_metal_ring.c src/cinder_metal_ring.c -lpthread -o build/asan/test_cinder_metal_ring
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_engine_gguf.cpp engine/gguf.cpp engine/tokenizer.cpp -o build/asan/test_engine_gguf
 	./build/asan/test_cinder_wire
 	./build/asan/test_cinder_bar_trap
 	./build/asan/test_cinder_slab_pool
 	./build/asan/test_cinder_kfd_sysfs
 	./build/asan/test_cinder_metal_ring
+	./build/asan/test_engine_gguf
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -424,6 +439,61 @@ build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/ci
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) src/test_cinder_metal_dual.c \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
+	@echo "Built $@"
+
+engine: build/cinder-infer
+
+test-engine-gguf: build/test_engine_gguf
+	./build/test_engine_gguf
+
+test-engine-parity: build/test_engine_parity
+	./build/test_engine_parity
+
+$(ENGINE_OBJ_DIR)/gguf.o: engine/gguf.cpp engine/gguf.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/gguf.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/gguf.h engine/model_config.h src/cinder_metal.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/gguf.h engine/model_config.h src/cinder_metal.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/backend.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/scheduler.h engine/backend.h engine/gguf.h engine/tokenizer.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/tokenizer.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/tokenizer.o -o $@
+	@echo "Built $@"
+
+build/test_engine_parity: tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
 clean:
