@@ -182,7 +182,7 @@ Directly serves `mac_hsa::Connection` (`hsa/src/transport.h`) without duplicatin
 - **Queue submission:** ~`2 µs` fire-and-forget `HSA_QUEUE_KICK` (or ~`6–10 µs` synchronous round-trip), well inside the `37.3 µs` live AQL barrier round-trip measured in Stage 1a.
 - **Weight & activation transfer:** `1.51–1.65 GB/s` via direct SDMA from zero-copy GTT slabs (`~10 ms` per `16 MiB` chunk).
 
-### Stage 2: Zero-Copy Metal ↔ R9700 Fabric (Stage 2a Shipped) & Dual-GPU Engine (Stage 2b.1 Shipped)
+### Stage 2: Zero-Copy Metal ↔ R9700 Fabric (Stage 2a Shipped) & Dual-GPU Engine (Stage 2b.1–2b.2 Shipped)
 
 Stock Apple-signed `TinyGPU.app` allocates DART-pinned `16 KiB`-aligned `MAP_SHARED` `shm_fd` slabs via `CMD_MAP_SYSMEM_FD` (and has no `.dext` `IOSurfaceLookup` RPC). **Stage 2a (shipped)** achieves true zero-copy shared memory between Apple Silicon Metal 4 and R9700 GPUVM with **SIP enabled** and zero changes to `TinyGPU.app` or `cinder_wire` v2 in the **Cinder-allocates → Metal-wraps** direction:
 
@@ -192,9 +192,9 @@ Stock Apple-signed `TinyGPU.app` allocates DART-pinned `16 KiB`-aligned `MAP_SHA
 
 *(The wire protocol also retains `CINDER_OP_IMPORT_IOSURFACE` and `~1 GiB` of DART headroom if future cross-process Metal↔R9700 sharing is added.)*
 
-**Stage 2b.1 (shipped) — Self-Contained Dual-GPU Inference Engine (`cinder-infer`):** Built directly on `libcinder_metal` + Metal 4 + Cinder HIP 7, supporting configurable heterogeneous execution across M5 Ultra (256 GB unified memory @ ~1.2 TB/s) and R9700 (32 GB GDDR6 @ 640 GB/s) over TB5:
-1. **Drafter/Prefill + Target/Decode split** (`prefill-decode` and `speculative` modes — e.g., R9700 fast speculative draft or prefill + M5 Ultra target verification/decode over low-latency `~490 µs` ping-pong handoff).
-2. **Layer split** (`layer-split` mode — pipelined activation streaming over `cinder_metal_ring` at `~2.6 GB/s` overlapped with compute on both GPUs; MoE-expert split follows in Stage 2b.2).
+**Stage 2b.1–2b.2 (shipped) — Self-Contained Dual-GPU Inference Engine (`cinder-infer`):** Built directly on `libcinder_metal` + Metal 4 + Cinder HIP 7, supporting configurable heterogeneous execution across M5 Ultra (256 GB unified memory @ ~1.2 TB/s) and R9700 (32 GB GDDR6 @ 640 GB/s) over TB5:
+1. **Drafter/Prefill + Target/Decode split** (`prefill-decode` and `speculative` modes — external drafter or native embedded/standalone `--draft-mode mtp` with zero-replay `K+1` recurrent DeltaNet/PLE rollback over low-latency zero-copy handoff).
+2. **Layer & MoE-expert split** (`layer-split` with VRAM-aware asymmetric placement and `expert-split` offloading routed MoE experts across the zero-copy `cinder_metal_ring` overlapped with local trunk/shared-expert compute).
 
 ---
 

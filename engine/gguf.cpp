@@ -867,7 +867,6 @@ int GgufFile::open_single_shard(const std::string &path,
 		}
 		if ((pt.rel_offset % static_cast<uint64_t>(shard_align)) != 0) {
 			set_err(err, "tensor '" + pt.view.name + "' offset is not aligned to general.alignment");
-			close();
 			return -EINVAL;
 		}
 		size_t abs_off = tensor_data_base + static_cast<size_t>(pt.rel_offset);

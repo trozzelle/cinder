@@ -374,6 +374,12 @@ public:
 			return -EINVAL;
 		if (cfg.d_model == 0u || cfg.vocab_size == 0u)
 			return -EINVAL;
+		if (slice.experts_only && !cfg.is_moe())
+			return -EINVAL;
+		const uint32_t req_exp_start = cfg.is_moe() ? std::min(slice.exp_start, cfg.n_experts) : 0u;
+		const uint32_t req_exp_end   = cfg.is_moe() ? std::min(slice.exp_end, cfg.n_experts) : 0u;
+		if (req_exp_end < req_exp_start)
+			return -EINVAL;
 
 		(void)sync();
 
@@ -387,10 +393,8 @@ public:
 			layer_start_     = layer_start;
 			layer_end_       = layer_end;
 			experts_only_    = slice.experts_only;
-			exp_start_       = cfg_.is_moe() ? std::min(slice.exp_start, cfg_.n_experts) : 0u;
-			exp_end_         = cfg_.is_moe() ? std::min(slice.exp_end, cfg_.n_experts) : 0u;
-			if (exp_end_ < exp_start_)
-				exp_end_ = exp_start_;
+			exp_start_       = req_exp_start;
+			exp_end_         = req_exp_end;
 
 			const bool need_embed = (!experts_only_ && load_embed) || slice.load_mtp;
 			const bool need_head  = (!experts_only_ && load_head)  || slice.load_mtp;
@@ -475,35 +479,50 @@ public:
 
 			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM) */
 			if (!experts_only_ && cfg_.has_ple()) {
-				const TensorView *ple_t = find_tensor_any(gguf, "", {
-					"per_layer_token_embd.weight",
-					"per_layer_tok_embd.weight",
-				});
-				if (ple_t && ple_t->data && ggml_type_supported(ple_t->type)) {
+				bool owns_ple = false;
+				for (uint32_t l = layer_start_; l < layer_end_; l++) {
+					if (cfg_.is_ple_layer(l)) {
+						owns_ple = true;
+						break;
+					}
+				}
+				if (owns_ple) {
+					const TensorView *ple_t = find_tensor_any(gguf, "", {
+						"per_layer_token_embd.weight",
+						"per_layer_tok_embd.weight",
+					});
+					if (!ple_t || !ple_t->data || ple_t->ndims < 2u ||
+					    !ggml_type_supported(ple_t->type) ||
+					    ple_t->dims[0] != cfg_.ple_head_dim) {
+						rc = ple_t ? -EINVAL : -ENOENT;
+						goto fail;
+					}
 					const size_t rb = ggml_row_nbytes(ple_t->type, ple_t->dims[0]);
-					const uint64_t rows = (ple_t->ndims >= 2u) ? ple_t->dims[1] : 1u;
+					const uint64_t rows = ple_t->dims[1];
 					uint64_t total_b = 0u;
-					if (rb > 0u && ple_t->dims[0] == cfg_.ple_head_dim &&
-					    !__builtin_mul_overflow(rows, static_cast<uint64_t>(rb), &total_b) &&
-					    total_b <= ple_t->nbytes) {
-						ple_table_data_      = ple_t->data;
-						ple_table_type_      = ple_t->type;
-						ple_table_row_bytes_ = static_cast<uint32_t>(rb);
-						ple_table_dim_       = static_cast<uint32_t>(ple_t->dims[0]);
-						ple_table_rows_      = rows;
-					} else {
+					if (rb == 0u ||
+					    __builtin_mul_overflow(rows, static_cast<uint64_t>(rb), &total_b) ||
+					    total_b > ple_t->nbytes) {
 						rc = -EINVAL;
 						goto fail;
 					}
-				}
-				ple_table_scale_ = 1.0f;
-				if (const TensorView *ps = find_tensor_any(gguf, "", {
-					"per_layer_token_embd.scale",
-					"per_layer_tok_embd.scale",
-				})) {
-					std::vector<float> sv;
-					if (load_tensor_f32(ps, sv) == 0 && !sv.empty())
+					ple_table_data_      = ple_t->data;
+					ple_table_type_      = ple_t->type;
+					ple_table_row_bytes_ = static_cast<uint32_t>(rb);
+					ple_table_rows_      = rows;
+
+					ple_table_scale_ = 1.0f;
+					if (const TensorView *ps = find_tensor_any(gguf, "", {
+						"per_layer_token_embd.scale",
+						"per_layer_tok_embd.scale",
+					})) {
+						std::vector<float> sv;
+						if (load_tensor_f32(ps, sv) != 0 || sv.empty()) {
+							rc = -EINVAL;
+							goto fail;
+						}
 						ple_table_scale_ = sv[0];
+					}
 				}
 			}
 
@@ -1122,6 +1141,8 @@ public:
 			return -EINVAL;
 		if (route_offset > info.size || route_bytes > info.size - route_offset)
 			return -EINVAL;
+		if (wire_f32 && (in_offset & 3u) != 0u)
+			return -EINVAL;
 		if (!wire_f32 && (in_offset & 1u) != 0u)
 			return -EINVAL;
 
@@ -1364,6 +1385,8 @@ public:
 		if (out_offset > info.size || x_bytes > info.size - out_offset)
 			return -EINVAL;
 		if (route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if (wire_f32 && ((in_offset & 3u) != 0u || (out_offset & 3u) != 0u))
 			return -EINVAL;
 		if (!wire_f32 && ((in_offset & 1u) != 0u || (out_offset & 1u) != 0u))
 			return -EINVAL;
@@ -2275,26 +2298,30 @@ private:
 		for (auto &lw : layers_)
 			release_layer_weights(lw);
 		layers_.clear();
-		layer_start_    = 0u;
-		layer_end_      = 0u;
-		has_embed_      = false;
-		has_head_       = false;
-		has_any_full_   = false;
-		has_any_linear_ = false;
-		has_any_gate_   = false;
-		has_any_moe_    = false;
-		has_any_shexp_  = false;
-		has_any_qsa_    = false;
-		has_any_ple_    = false;
-		experts_only_   = false;
-		min_qsa_kpool_  = 0u;
-		max_d_ff_       = 0u;
-		max_d_ff_shared_ = 0u;
-		mtp_h_tokens_   = 0u;
-		h_nextn_tokens_ = 0u;
+		layer_start_        = 0u;
+		layer_end_          = 0u;
+		exp_start_          = 0u;
+		exp_end_            = 0u;
+		max_hc_low_rank_    = 0u;
+		has_embed_          = false;
+		has_head_           = false;
+		has_any_full_       = false;
+		has_any_linear_     = false;
+		has_any_gate_       = false;
+		has_any_moe_        = false;
+		has_any_shexp_      = false;
+		has_any_qsa_        = false;
+		has_any_ple_        = false;
+		experts_only_       = false;
+		min_qsa_kpool_      = 0u;
+		max_d_ff_           = 0u;
+		max_d_ff_shared_    = 0u;
+		mtp_h_tokens_       = 0u;
+		h_nextn_tokens_     = 0u;
+		h_nextn_first_t_    = 0u;
 		last_hidden_tokens_ = 0u;
 		release_buf(mtp_h_buf_);
-		mtp_h_cap_      = 0u;
+		mtp_h_cap_          = 0u;
 
 		release_buf(mtp_.enorm_w);
 		release_buf(mtp_.hnorm_w);
@@ -2303,13 +2330,13 @@ private:
 		release_mhc_weights(mtp_.hc_head);
 		release_layer_weights(mtp_.layer);
 		mtp_.loaded    = false;
+		mtp_.enorm_dim = 0u;
 		mtp_.hnorm_dim = 0u;
 
 		ple_table_data_      = nullptr;
 		ple_table_type_      = GgmlType::Unknown;
 		ple_table_row_bytes_ = 0u;
 		ple_table_rows_      = 0u;
-		ple_table_dim_       = 0u;
 		ple_table_scale_     = 1.0f;
 	}
 
@@ -3254,21 +3281,6 @@ private:
 				return rc;
 		}
 
-		const bool per_stream_eh = (cfg_.has_mhc() &&
-					    e_dim == cfg_.d_model &&
-					    h_dim == cfg_.residual_dim() &&
-					    eh->dims[0] == 2u * static_cast<uint64_t>(cfg_.d_model) &&
-					    eh->dims[1] == cfg_.d_model);
-		if ((!per_stream_eh &&
-		     eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
-		     eh->dims[0] != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
-		    (eh->dims[1] != cfg_.d_model && eh->dims[1] != cfg_.residual_dim()))
-			return -EINVAL;
-		if ((rc = upload_matrix_weight(*eh, mtp_.eh_proj)) != 0)
-			return rc;
-		mtp_.enorm_dim = e_dim;
-		mtp_.hnorm_dim = h_dim;
-
 		const TensorView *shn = gguf.find_tensor(blk_pfx + "nextn.shared_head_norm.weight");
 		if (!shn) shn = gguf.find_tensor("nextn.shared_head_norm.weight");
 		if (!shn) shn = gguf.find_tensor("mtp.shared_head_norm.weight");
@@ -3295,6 +3307,22 @@ private:
 				0u, cfg_.n_experts, mtp_.layer);
 		if (rc != 0)
 			return rc;
+
+		const bool mtp_uses_mhc = cfg_.has_mhc() && mtp_.layer.hc_attn.valid;
+		const bool per_stream_eh = (mtp_uses_mhc &&
+					    e_dim == cfg_.d_model &&
+					    h_dim == cfg_.residual_dim() &&
+					    eh->dims[0] == 2u * static_cast<uint64_t>(cfg_.d_model) &&
+					    eh->dims[1] == cfg_.d_model);
+		if ((!per_stream_eh &&
+		     eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
+		     eh->dims[0] != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
+		    (eh->dims[1] != cfg_.d_model && eh->dims[1] != cfg_.residual_dim()))
+			return -EINVAL;
+		if ((rc = upload_matrix_weight(*eh, mtp_.eh_proj)) != 0)
+			return rc;
+		mtp_.enorm_dim = e_dim;
+		mtp_.hnorm_dim = h_dim;
 
 		mtp_.loaded = true;
 		return 0;
@@ -4804,7 +4832,6 @@ private:
 	GgmlType           ple_table_type_      = GgmlType::Unknown;
 	uint32_t           ple_table_row_bytes_ = 0u;
 	uint64_t           ple_table_rows_      = 0u;
-	uint32_t           ple_table_dim_       = 0u;
 	float              ple_table_scale_     = 1.0f;
 	std::vector<int32_t> ple_token_history_;
 

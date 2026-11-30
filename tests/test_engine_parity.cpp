@@ -1711,12 +1711,13 @@ static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = fal
 
 static void test_qwen35moe_all_modes()
 {
-	std::string target_path = write_synthetic_qwen35moe(1337u, false);
-	std::string draft_path  = write_synthetic_qwen35moe(1337u, true);
+	ScopedFile target_sf(write_synthetic_qwen35moe(1337u, false));
+	ScopedFile draft_sf(write_synthetic_qwen35moe(1337u, true));
 	const std::vector<int32_t> prompt = {4, 15, 22, 9, 48, 12, 33};
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
 
 	EngineOptions base;
-	base.model_path    = target_path;
+	base.model_path    = target_sf.path;
 	base.context_len   = 128;
 	base.max_tokens    = 8;
 	base.prefill_chunk = 4;
@@ -1725,18 +1726,24 @@ static void test_qwen35moe_all_modes()
 
 	EngineOptions cpu_opts = base;
 	cpu_opts.mode = ExecMode::SingleCpu;
-	EngineOptions mtl_opts = base;
-	mtl_opts.mode = ExecMode::SingleMetal;
 
-	RunStats cpu_st, mtl_st;
+	RunStats cpu_st;
 	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen35moe SingleCpu");
-	run_engine_or_fail(mtl_opts, prompt, mtl_st, "qwen35moe SingleMetal");
 
-	float err_single = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
-	std::printf("[PASS] qwen35moe SingleCpu vs SingleMetal: max_logit_err=%.3e gen=%u\n",
-		    err_single, mtl_st.generated_tokens);
-	if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids) || err_single >= 1e-3f)
-		fail("qwen35moe SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+	RunStats ref_st = cpu_st;
+	if (!g_cpu_only) {
+		EngineOptions mtl_opts = base;
+		mtl_opts.mode = ExecMode::SingleMetal;
+		run_engine_or_fail(mtl_opts, prompt, ref_st, "qwen35moe SingleMetal");
+
+		float err_single = max_abs_diff(cpu_st.last_logits, ref_st.last_logits);
+		std::printf("[PASS] qwen35moe SingleCpu vs SingleMetal: max_logit_err=%.3e gen=%u\n",
+			    err_single, ref_st.generated_tokens);
+		if (!tokens_equal(cpu_st.generated_ids, ref_st.generated_ids) || err_single >= 1e-3f)
+			fail("qwen35moe SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+	} else {
+		std::printf("[PASS] qwen35moe SingleCpu (cpu-only): gen=%u\n", cpu_st.generated_tokens);
+	}
 
 	/* LayerSplit */
 	{
@@ -1744,38 +1751,39 @@ static void test_qwen35moe_all_modes()
 		ls.mode        = ExecMode::LayerSplit;
 		ls.split_layer = 2;
 		ls.first_gpu   = GpuChoice::Cpu;
-		ls.second_gpu  = GpuChoice::Metal;
+		ls.second_gpu  = peer_gpu;
 		ls.wire_f32    = true;
 		RunStats ls_st;
 		run_engine_or_fail(ls, prompt, ls_st, "qwen35moe LayerSplit");
-		float err_ls = max_abs_diff(mtl_st.last_logits, ls_st.last_logits);
+		float err_ls = max_abs_diff(ref_st.last_logits, ls_st.last_logits);
 		std::printf("[PASS] qwen35moe LayerSplit(f32): max_logit_err=%.3e\n", err_ls);
-		if (!tokens_equal(mtl_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
+		if (!tokens_equal(ref_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
 			fail("qwen35moe LayerSplit mismatch");
 	}
 
-	/* ExpertSplit (both directions: Metal trunk + Cpu worker, and Cpu trunk + Metal worker; f32 & f16 wire) */
-	for (int cfg_i = 0; cfg_i < 3; cfg_i++) {
+	/* ExpertSplit (both directions: peer trunk + Cpu worker, and Cpu trunk + peer worker; f32 & f16 wire) */
+	const int n_es_cfgs = g_cpu_only ? 2 : 3;
+	for (int cfg_i = 0; cfg_i < n_es_cfgs; cfg_i++) {
 		EngineOptions es = base;
 		es.mode         = ExecMode::ExpertSplit;
-		es.first_gpu    = (cfg_i == 2) ? GpuChoice::Cpu : GpuChoice::Metal;
-		es.second_gpu   = (cfg_i == 2) ? GpuChoice::Metal : GpuChoice::Cpu;
+		es.first_gpu    = (cfg_i == 2) ? GpuChoice::Cpu : peer_gpu;
+		es.second_gpu   = (cfg_i == 2) ? peer_gpu : GpuChoice::Cpu;
 		es.expert_ratio = 0.375f; /* 3 of 8 experts on worker */
 		es.wire_f32     = (cfg_i != 1);
 
 		RunStats es_st;
-		std::string lbl = cfg_i == 0 ? "qwen35moe ExpertSplit(Mtl+Cpu,f32)"
-				: cfg_i == 1 ? "qwen35moe ExpertSplit(Mtl+Cpu,f16)"
+		std::string lbl = cfg_i == 0 ? "qwen35moe ExpertSplit(peer+Cpu,f32)"
+				: cfg_i == 1 ? "qwen35moe ExpertSplit(peer+Cpu,f16)"
 					     : "qwen35moe ExpertSplit(Cpu+Mtl,f32)";
 		run_engine_or_fail(es, prompt, es_st, lbl);
 
-		float err_es = max_abs_diff(mtl_st.last_logits, es_st.last_logits);
+		float err_es = max_abs_diff(ref_st.last_logits, es_st.last_logits);
 		float tol    = es.wire_f32 ? 1e-3f : 5e-3f;
 		std::printf("[PASS] %s: max_logit_err=%.3e active=%llu skip=%llu\n",
 			    lbl.c_str(), err_es,
 			    static_cast<unsigned long long>(es_st.expert_split_active_layers),
 			    static_cast<unsigned long long>(es_st.expert_split_skip_layers));
-		if (!tokens_equal(mtl_st.generated_ids, es_st.generated_ids) || err_es >= tol)
+		if (!tokens_equal(ref_st.generated_ids, es_st.generated_ids) || err_es >= tol)
 			fail(lbl + " mismatch: " + std::to_string(err_es));
 		if (es_st.expert_split_active_layers == 0)
 			fail(lbl + " expected expert_split_active_layers > 0");
@@ -1786,56 +1794,61 @@ static void test_qwen35moe_all_modes()
 		EngineOptions sp = base;
 		sp.mode             = ExecMode::Speculative;
 		sp.draft_mode       = DraftMode::External;
-		sp.draft_model_path = draft_path;
+		sp.draft_model_path = draft_sf.path;
 		sp.draft_gpu        = GpuChoice::Cpu;
-		sp.target_gpu       = GpuChoice::Metal;
+		sp.target_gpu       = peer_gpu;
 		sp.draft_tokens     = 4;
 		RunStats sp_st;
 		run_engine_or_fail(sp, prompt, sp_st, "qwen35moe ZeroReplaySpec(reject)");
-		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
 		std::printf("[PASS] qwen35moe ZeroReplaySpec(reject): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
 			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
 			    static_cast<unsigned long long>(sp_st.spec_drafted),
 			    static_cast<unsigned long long>(sp_st.spec_accepted));
 		if (!sp_st.spec_zero_replay)
 			fail("qwen35moe expected spec_zero_replay == true");
-		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+		if (sp_st.spec_drafted == 0)
+			fail("qwen35moe ZeroReplaySpec(reject) expected drafted > 0");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
 			fail("qwen35moe ZeroReplaySpec(reject) mismatch");
 		if (sp_st.spec_accepted >= sp_st.spec_drafted)
 			fail("qwen35moe ZeroReplaySpec(reject) expected forced rejections");
 	}
 
-	/* Native Embedded MTP Speculative (Cpu->Metal, Metal->Metal zero-copy, and Metal->Metal staged) */
-	for (int mtp_cfg = 0; mtp_cfg < 3; mtp_cfg++) {
+	/* Native Embedded MTP Speculative (Cpu->peer, plus Metal->Metal zero-copy & staged when !g_cpu_only) */
+	const int n_mtp_cfgs = g_cpu_only ? 1 : 3;
+	for (int mtp_cfg = 0; mtp_cfg < n_mtp_cfgs; mtp_cfg++) {
 		EngineOptions sp = base;
 		sp.mode         = ExecMode::Speculative;
 		sp.draft_mode   = DraftMode::Mtp;
 		sp.draft_gpu    = (mtp_cfg == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
-		sp.target_gpu   = GpuChoice::Metal;
+		sp.target_gpu   = peer_gpu;
 		sp.draft_tokens = 3;
 		sp.force_staged = (mtp_cfg == 2);
-		std::string lbl = (mtp_cfg == 0) ? "qwen35moe NativeMTP(Cpu->Metal)"
+		std::string lbl = (mtp_cfg == 0) ? "qwen35moe NativeMTP(Cpu->peer)"
 				: (mtp_cfg == 1) ? "qwen35moe NativeMTP(Metal->Metal)"
 						 : "qwen35moe NativeMTP(Metal->Metal,staged)";
 		RunStats sp_st;
 		run_engine_or_fail(sp, prompt, sp_st, lbl);
-		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
 		std::printf("[PASS] %s: max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
 			    lbl.c_str(), err_sp, sp_st.spec_zero_replay ? 1 : 0,
 			    static_cast<unsigned long long>(sp_st.spec_drafted),
 			    static_cast<unsigned long long>(sp_st.spec_accepted));
-		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+		if (!sp_st.spec_zero_replay)
+			fail(lbl + " expected spec_zero_replay == true");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
 			fail(lbl + " mismatch");
 		if (sp_st.spec_drafted == 0)
 			fail(lbl + " expected drafted > 0");
 	}
 
 	/* Direct CpuRefBackend vs MetalBackend run_mtp_step parity: batched (logits=nullptr) -> chained (h_shared=nullptr) */
-	{
+	if (!g_cpu_only) {
 		GgufFile g;
 		ModelConfig cfg;
 		std::string err;
-		if (g.open(target_path, &err) != 0 || g.parse_model_config(cfg, &err) != 0)
+		if (g.open(target_sf.path, &err) != 0 || g.parse_model_config(cfg, &err) != 0)
 			fail("direct MTP open/parse failed: " + err);
 
 		cinder_metal_ctx_t *mctx = nullptr;
@@ -1916,45 +1929,46 @@ static void test_qwen35moe_all_modes()
 
 	/* Native MTP high-acceptance (n_accepted == K across multiple rounds, verifying zero KV hole!) */
 	{
-		std::string hiacc_path = write_synthetic_qwen35moe(2026u, false, true);
-		ScopedFile sf_hi(hiacc_path);
+		ScopedFile sf_hi(write_synthetic_qwen35moe(2026u, false, true));
 
 		EngineOptions hi_base = base;
-		hi_base.model_path    = hiacc_path;
+		hi_base.model_path    = sf_hi.path;
 		hi_base.max_tokens    = 12;
 		hi_base.prefill_chunk = 4;
 
-		EngineOptions hi_mtl = hi_base;
-		hi_mtl.mode = ExecMode::SingleMetal;
-		RunStats hi_mtl_st;
-		run_engine_or_fail(hi_mtl, prompt, hi_mtl_st, "qwen35moe hiacc SingleMetal");
+		EngineOptions hi_ref = hi_base;
+		hi_ref.mode = g_cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+		RunStats hi_ref_st;
+		run_engine_or_fail(hi_ref, prompt, hi_ref_st,
+				   g_cpu_only ? "qwen35moe hiacc SingleCpu" : "qwen35moe hiacc SingleMetal");
 
-		for (int d_i = 0; d_i < 2; d_i++) {
+		const int n_hi_drafters = g_cpu_only ? 1 : 2;
+		for (int d_i = 0; d_i < n_hi_drafters; d_i++) {
 			EngineOptions sp = hi_base;
 			sp.mode         = ExecMode::Speculative;
 			sp.draft_mode   = DraftMode::Mtp;
 			sp.draft_gpu    = (d_i == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
-			sp.target_gpu   = GpuChoice::Metal;
+			sp.target_gpu   = peer_gpu;
 			sp.draft_tokens = 3;
-			std::string lbl = (d_i == 0) ? "qwen35moe NativeMTP(hiacc,Cpu->Metal)"
+			std::string lbl = (d_i == 0) ? "qwen35moe NativeMTP(hiacc,Cpu->peer)"
 						     : "qwen35moe NativeMTP(hiacc,Metal->Metal)";
 			RunStats sp_st;
 			run_engine_or_fail(sp, prompt, sp_st, lbl);
-			float err_hi = max_abs_diff(hi_mtl_st.last_logits, sp_st.last_logits);
+			float err_hi = max_abs_diff(hi_ref_st.last_logits, sp_st.last_logits);
 			std::printf("[PASS] %s: max_logit_err=%.3e rounds=%llu drafted=%llu accepted=%llu\n",
 				    lbl.c_str(), err_hi,
 				    static_cast<unsigned long long>(sp_st.spec_rounds),
 				    static_cast<unsigned long long>(sp_st.spec_drafted),
 				    static_cast<unsigned long long>(sp_st.spec_accepted));
-			if (!tokens_equal(hi_mtl_st.generated_ids, sp_st.generated_ids) || err_hi >= 1e-3f)
+			if (!sp_st.spec_zero_replay)
+				fail(lbl + " expected spec_zero_replay == true");
+			if (!tokens_equal(hi_ref_st.generated_ids, sp_st.generated_ids) || err_hi >= 1e-3f)
 				fail(lbl + " mismatch");
-			if (sp_st.spec_rounds < 2u || sp_st.spec_accepted != sp_st.spec_drafted)
+			if (sp_st.spec_rounds < 2u || sp_st.spec_drafted == 0 ||
+			    sp_st.spec_accepted != sp_st.spec_drafted)
 				fail(lbl + " expected 100% acceptance (n_accepted == K) across multiple rounds");
 		}
 	}
-
-	unlink(target_path.c_str());
-	unlink(draft_path.c_str());
 }
 
 static std::string write_synthetic_qwen4exp(uint32_t seed, bool flip_head = false, bool use_fused = false)
@@ -2246,13 +2260,14 @@ static std::string write_synthetic_qwen4exp_standalone_mtp(uint32_t seed, uint32
 
 static void test_qwen4exp_all_modes()
 {
-	std::string target_path = write_synthetic_qwen4exp(4242u, false);
-	std::string draft_path  = write_synthetic_qwen4exp(4242u, true);
+	ScopedFile target_sf(write_synthetic_qwen4exp(4242u, false));
+	ScopedFile draft_sf(write_synthetic_qwen4exp(4242u, true));
 	/* 9 tokens > indexer_top_k (4) so sparse QSA block selection actively fires! */
 	const std::vector<int32_t> prompt = {5, 19, 31, 7, 42, 13, 28, 3, 55};
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
 
 	EngineOptions base;
-	base.model_path    = target_path;
+	base.model_path    = target_sf.path;
 	base.context_len   = 128;
 	base.max_tokens    = 6;
 	base.prefill_chunk = 5;
@@ -2261,18 +2276,25 @@ static void test_qwen4exp_all_modes()
 
 	EngineOptions cpu_opts = base;
 	cpu_opts.mode = ExecMode::SingleCpu;
-	EngineOptions mtl_opts = base;
-	mtl_opts.mode = ExecMode::SingleMetal;
 
-	RunStats cpu_st, mtl_st;
+	RunStats cpu_st;
 	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen4exp SingleCpu");
-	run_engine_or_fail(mtl_opts, prompt, mtl_st, "qwen4exp SingleMetal");
 
-	float err_single = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
-	std::printf("[PASS] qwen4exp SingleCpu vs SingleMetal (mHC+QSA+PLE+MoE): max_logit_err=%.3e gen=%u\n",
-		    err_single, mtl_st.generated_tokens);
-	if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids) || err_single >= 1e-3f)
-		fail("qwen4exp SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+	RunStats ref_st = cpu_st;
+	if (!g_cpu_only) {
+		EngineOptions mtl_opts = base;
+		mtl_opts.mode = ExecMode::SingleMetal;
+		run_engine_or_fail(mtl_opts, prompt, ref_st, "qwen4exp SingleMetal");
+
+		float err_single = max_abs_diff(cpu_st.last_logits, ref_st.last_logits);
+		std::printf("[PASS] qwen4exp SingleCpu vs SingleMetal (mHC+QSA+PLE+MoE): max_logit_err=%.3e gen=%u\n",
+			    err_single, ref_st.generated_tokens);
+		if (!tokens_equal(cpu_st.generated_ids, ref_st.generated_ids) || err_single >= 1e-3f)
+			fail("qwen4exp SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+	} else {
+		std::printf("[PASS] qwen4exp SingleCpu (cpu-only, mHC+QSA+PLE+MoE): gen=%u\n",
+			    cpu_st.generated_tokens);
+	}
 
 	/* LayerSplit (4x mHC hidden transfer!) */
 	{
@@ -2280,47 +2302,51 @@ static void test_qwen4exp_all_modes()
 		ls.mode        = ExecMode::LayerSplit;
 		ls.split_layer = 2;
 		ls.first_gpu   = GpuChoice::Cpu;
-		ls.second_gpu  = GpuChoice::Metal;
+		ls.second_gpu  = peer_gpu;
 		ls.wire_f32    = true;
 		RunStats ls_st;
 		run_engine_or_fail(ls, prompt, ls_st, "qwen4exp LayerSplit(4x mHC)");
-		float err_ls = max_abs_diff(mtl_st.last_logits, ls_st.last_logits);
+		float err_ls = max_abs_diff(ref_st.last_logits, ls_st.last_logits);
 		std::printf("[PASS] qwen4exp LayerSplit(4x mHC,f32): max_logit_err=%.3e\n", err_ls);
-		if (!tokens_equal(mtl_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
+		if (!tokens_equal(ref_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
 			fail("qwen4exp LayerSplit mismatch: " + std::to_string(err_ls));
 	}
 
-	/* ExpertSplit (Metal trunk + Cpu worker on qwen4exp mHC+PLE+QSA+MoE) */
+	/* ExpertSplit (peer trunk + Cpu worker on qwen4exp mHC+PLE+QSA+MoE) */
 	{
 		EngineOptions es = base;
 		es.mode         = ExecMode::ExpertSplit;
-		es.first_gpu    = GpuChoice::Metal;
+		es.first_gpu    = peer_gpu;
 		es.second_gpu   = GpuChoice::Cpu;
 		es.expert_ratio = 0.375f;
 		es.wire_f32     = true;
 		RunStats es_st;
-		run_engine_or_fail(es, prompt, es_st, "qwen4exp ExpertSplit(Mtl+Cpu)");
-		float err_es = max_abs_diff(mtl_st.last_logits, es_st.last_logits);
-		std::printf("[PASS] qwen4exp ExpertSplit(Mtl+Cpu,f32): max_logit_err=%.3e active=%llu\n",
+		run_engine_or_fail(es, prompt, es_st, "qwen4exp ExpertSplit(peer+Cpu)");
+		float err_es = max_abs_diff(ref_st.last_logits, es_st.last_logits);
+		std::printf("[PASS] qwen4exp ExpertSplit(peer+Cpu,f32): max_logit_err=%.3e active=%llu\n",
 			    err_es, static_cast<unsigned long long>(es_st.expert_split_active_layers));
-		if (!tokens_equal(mtl_st.generated_ids, es_st.generated_ids) || err_es >= 1e-3f)
+		if (!tokens_equal(ref_st.generated_ids, es_st.generated_ids) || err_es >= 1e-3f)
 			fail("qwen4exp ExpertSplit mismatch: " + std::to_string(err_es));
+		if (es_st.expert_split_active_layers == 0)
+			fail("qwen4exp ExpertSplit expected expert_split_active_layers > 0");
 	}
 
-	/* PrefillDecode (Cpu -> Metal: exports KV + QSA keys + DeltaNet + PLE conv state!) */
+	/* PrefillDecode (Cpu -> peer: exports KV + QSA keys + DeltaNet + PLE conv state!) */
 	{
 		EngineOptions pd = base;
 		pd.mode          = ExecMode::PrefillDecode;
 		pd.prefill_gpu   = GpuChoice::Cpu;
-		pd.decode_gpu    = GpuChoice::Metal;
+		pd.decode_gpu    = peer_gpu;
 		pd.prefill_chunk = 16;
 		RunStats pd_st;
-		run_engine_or_fail(pd, prompt, pd_st, "qwen4exp PrefillDecode(Cpu->Metal)");
-		float err_pd = max_abs_diff(mtl_st.last_logits, pd_st.last_logits);
-		std::printf("[PASS] qwen4exp PrefillDecode(Cpu->Metal): max_logit_err=%.3e state_bytes=%zu\n",
+		run_engine_or_fail(pd, prompt, pd_st, "qwen4exp PrefillDecode(Cpu->peer)");
+		float err_pd = max_abs_diff(ref_st.last_logits, pd_st.last_logits);
+		std::printf("[PASS] qwen4exp PrefillDecode(Cpu->peer): max_logit_err=%.3e state_bytes=%zu\n",
 			    err_pd, pd_st.state_transfer_bytes);
-		if (!tokens_equal(mtl_st.generated_ids, pd_st.generated_ids) || err_pd >= 1e-3f)
+		if (!tokens_equal(ref_st.generated_ids, pd_st.generated_ids) || err_pd >= 1e-3f)
 			fail("qwen4exp PrefillDecode mismatch: " + std::to_string(err_pd));
+		if (pd_st.state_transfer_bytes == 0)
+			fail("qwen4exp PrefillDecode expected state_transfer_bytes > 0");
 	}
 
 	/* Zero-Replay Speculative (forced rejection verifying BOTH DeltaNet + PLE dilated-conv rollback!) */
@@ -2328,20 +2354,22 @@ static void test_qwen4exp_all_modes()
 		EngineOptions sp = base;
 		sp.mode             = ExecMode::Speculative;
 		sp.draft_mode       = DraftMode::External;
-		sp.draft_model_path = draft_path;
+		sp.draft_model_path = draft_sf.path;
 		sp.draft_gpu        = GpuChoice::Cpu;
-		sp.target_gpu       = GpuChoice::Metal;
+		sp.target_gpu       = peer_gpu;
 		sp.draft_tokens     = 3;
 		RunStats sp_st;
 		run_engine_or_fail(sp, prompt, sp_st, "qwen4exp ZeroReplaySpec(PLE+GDN rollback)");
-		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
 		std::printf("[PASS] qwen4exp ZeroReplaySpec(PLE+GDN): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
 			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
 			    static_cast<unsigned long long>(sp_st.spec_drafted),
 			    static_cast<unsigned long long>(sp_st.spec_accepted));
 		if (!sp_st.spec_zero_replay)
 			fail("qwen4exp expected spec_zero_replay == true");
-		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+		if (sp_st.spec_drafted == 0)
+			fail("qwen4exp ZeroReplaySpec expected drafted > 0");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
 			fail("qwen4exp ZeroReplaySpec mismatch: " + std::to_string(err_sp));
 		if (sp_st.spec_accepted >= sp_st.spec_drafted)
 			fail("qwen4exp ZeroReplaySpec expected forced rejections");
@@ -2350,24 +2378,29 @@ static void test_qwen4exp_all_modes()
 	/* Standalone qwen4exp --mtp-model (per_stream_eh + mHC + dense SwiGLU MTP, Cpu & Metal drafters) */
 	{
 		ScopedFile mtp_sf(write_synthetic_qwen4exp_standalone_mtp(7777u, 256u));
-		for (int d_i = 0; d_i < 2; d_i++) {
+		const int n_mtp_drafters = g_cpu_only ? 1 : 2;
+		for (int d_i = 0; d_i < n_mtp_drafters; d_i++) {
 			EngineOptions sp = base;
 			sp.mode           = ExecMode::Speculative;
 			sp.draft_mode     = DraftMode::Mtp;
 			sp.mtp_model_path = mtp_sf.path;
 			sp.draft_gpu      = (d_i == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
-			sp.target_gpu     = GpuChoice::Metal;
+			sp.target_gpu     = peer_gpu;
 			sp.draft_tokens   = 3;
-			std::string lbl   = (d_i == 0) ? "qwen4exp StandaloneMTP(Cpu->Metal)"
+			std::string lbl   = (d_i == 0) ? "qwen4exp StandaloneMTP(Cpu->peer)"
 						       : "qwen4exp StandaloneMTP(Metal->Metal)";
 			RunStats sp_st;
 			run_engine_or_fail(sp, prompt, sp_st, lbl);
-			float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
-			std::printf("[PASS] %s: max_logit_err=%.3e drafted=%llu accepted=%llu\n",
-				    lbl.c_str(), err_sp,
+			float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
+			std::printf("[PASS] %s: max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+				    lbl.c_str(), err_sp, sp_st.spec_zero_replay ? 1 : 0,
 				    static_cast<unsigned long long>(sp_st.spec_drafted),
 				    static_cast<unsigned long long>(sp_st.spec_accepted));
-			if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			if (!sp_st.spec_zero_replay)
+				fail(lbl + " expected spec_zero_replay == true");
+			if (sp_st.spec_drafted == 0)
+				fail(lbl + " expected drafted > 0");
+			if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
 				fail(lbl + " mismatch");
 		}
 
@@ -2378,7 +2411,7 @@ static void test_qwen4exp_all_modes()
 		bad_sp.draft_mode     = DraftMode::Mtp;
 		bad_sp.mtp_model_path = bad_mtp_sf.path;
 		bad_sp.draft_gpu      = GpuChoice::Cpu;
-		bad_sp.target_gpu     = GpuChoice::Metal;
+		bad_sp.target_gpu     = peer_gpu;
 		DualGpuEngine bad_eng;
 		std::string err;
 		if (bad_eng.init(bad_sp, &err) != -EINVAL)
@@ -2387,18 +2420,22 @@ static void test_qwen4exp_all_modes()
 
 		/* EngineOptions NaN/Inf validation for hip_vram_budget_gb and expert_ratio */
 		EngineOptions nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
 		nan_opts.hip_vram_budget_gb = std::numeric_limits<float>::quiet_NaN();
 		if (bad_eng.init(nan_opts, &err) != -EINVAL)
 			fail("expected -EINVAL for NaN hip_vram_budget_gb");
 		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
 		nan_opts.hip_vram_budget_gb = std::numeric_limits<float>::infinity();
 		if (bad_eng.init(nan_opts, &err) != -EINVAL)
 			fail("expected -EINVAL for Inf hip_vram_budget_gb");
 		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
 		nan_opts.expert_ratio = std::numeric_limits<float>::quiet_NaN();
 		if (bad_eng.init(nan_opts, &err) != -EINVAL)
 			fail("expected -EINVAL for NaN expert_ratio");
 		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
 		nan_opts.expert_ratio = 1.5f;
 		if (bad_eng.init(nan_opts, &err) != -EINVAL)
 			fail("expected -EINVAL for out-of-range expert_ratio");
@@ -2414,32 +2451,229 @@ static void test_qwen4exp_all_modes()
 		EngineOptions fcpu = base;
 		fcpu.model_path = fused_sf.path;
 		fcpu.mode       = ExecMode::SingleCpu;
-		EngineOptions fmtl = fcpu;
-		fmtl.mode       = ExecMode::SingleMetal;
 		EngineOptions fes = fcpu;
 		fes.mode         = ExecMode::ExpertSplit;
-		fes.first_gpu    = GpuChoice::Metal;
+		fes.first_gpu    = peer_gpu;
 		fes.second_gpu   = GpuChoice::Cpu;
 		fes.expert_ratio = 0.375f;
 		fes.wire_f32     = true;
 
-		RunStats fcpu_st, fmtl_st, fes_st;
+		RunStats fcpu_st, fes_st;
 		run_engine_or_fail(fcpu, bnd_prompt, fcpu_st, "qwen4exp fused+PLE-boundary SingleCpu");
-		run_engine_or_fail(fmtl, bnd_prompt, fmtl_st, "qwen4exp fused+PLE-boundary SingleMetal");
-		run_engine_or_fail(fes,  bnd_prompt, fes_st,  "qwen4exp fused+PLE-boundary ExpertSplit");
-
-		float err_fm = max_abs_diff(fcpu_st.last_logits, fmtl_st.last_logits);
-		float err_fe = max_abs_diff(fmtl_st.last_logits, fes_st.last_logits);
-		std::printf("[PASS] qwen4exp fused tensors + PLE boundary tokens: cpu_vs_mtl=%.3e es_err=%.3e\n",
-			    err_fm, err_fe);
-		if (!tokens_equal(fcpu_st.generated_ids, fmtl_st.generated_ids) || err_fm >= 1e-3f)
-			fail("qwen4exp fused SingleCpu vs SingleMetal mismatch: " + std::to_string(err_fm));
-		if (!tokens_equal(fmtl_st.generated_ids, fes_st.generated_ids) || err_fe >= 1e-3f)
+		RunStats fref_st = fcpu_st;
+		float err_fm = 0.0f;
+		if (!g_cpu_only) {
+			EngineOptions fmtl = fcpu;
+			fmtl.mode = ExecMode::SingleMetal;
+			run_engine_or_fail(fmtl, bnd_prompt, fref_st, "qwen4exp fused+PLE-boundary SingleMetal");
+			err_fm = max_abs_diff(fcpu_st.last_logits, fref_st.last_logits);
+			if (!tokens_equal(fcpu_st.generated_ids, fref_st.generated_ids) || err_fm >= 1e-3f)
+				fail("qwen4exp fused SingleCpu vs SingleMetal mismatch: " + std::to_string(err_fm));
+		}
+		run_engine_or_fail(fes, bnd_prompt, fes_st, "qwen4exp fused+PLE-boundary ExpertSplit");
+		float err_fe = max_abs_diff(fref_st.last_logits, fes_st.last_logits);
+		std::printf("[PASS] qwen4exp fused tensors + PLE boundary tokens: cpu_vs_ref=%.3e es_err=%.3e active=%llu\n",
+			    err_fm, err_fe, static_cast<unsigned long long>(fes_st.expert_split_active_layers));
+		if (!tokens_equal(fref_st.generated_ids, fes_st.generated_ids) || err_fe >= 1e-3f)
 			fail("qwen4exp fused ExpertSplit mismatch: " + std::to_string(err_fe));
+		if (fes_st.expert_split_active_layers == 0)
+			fail("qwen4exp fused ExpertSplit expected expert_split_active_layers > 0");
+	}
+}
+
+static void test_auto_placement_and_invalidation()
+{
+	/* 1. Unit tests for resolve_split_layer() & resolve_hip_experts() (forward, reverse, state VRAM) */
+	{
+		ScopedFile sf(write_synthetic_qwen35moe(8080u, false));
+		GgufFile g;
+		ModelConfig cfg;
+		std::string err;
+		if (g.open(sf.path, &err) != 0 || g.parse_model_config(cfg, &err) != 0)
+			fail("auto-placement GGUF open/parse failed: " + err);
+
+		/* Synthetic model with 16 layers and big KV/state footprint to exercise budget limits */
+		ModelConfig big_cfg = cfg;
+		big_cfg.n_layers       = 16u;
+		big_cfg.n_kv_heads     = 16u;
+		big_cfg.head_dim       = 256u;
+		big_cfg.max_seq_len    = 65536u;
+		big_cfg.layer_kinds.assign(16u, LayerKind::FullAttention);
+		big_cfg.n_experts      = 16u;
+
+		/* Forward (Hip -> Metal) vs Reverse (Metal -> Hip) under ample budget: 35% BW share on HIP */
+		EngineOptions opt_fwd;
+		opt_fwd.first_gpu          = GpuChoice::Hip;
+		opt_fwd.second_gpu         = GpuChoice::Metal;
+		opt_fwd.hip_vram_budget_gb = 28.0f;
+		opt_fwd.context_len        = 512u;
+		const uint32_t sp_fwd = resolve_split_layer(g, big_cfg, opt_fwd);
+		if (sp_fwd != 6u) /* round(0.35 * 16) = 6 */
+			fail("resolve_split_layer fwd ample expected 6, got " + std::to_string(sp_fwd));
+
+		EngineOptions opt_rev = opt_fwd;
+		opt_rev.first_gpu  = GpuChoice::Metal;
+		opt_rev.second_gpu = GpuChoice::Hip;
+		const uint32_t sp_rev = resolve_split_layer(g, big_cfg, opt_rev);
+		if (sp_rev != 10u) /* 16 - 6 = 10 tail layers on HIP */
+			fail("resolve_split_layer rev ample expected 10, got " + std::to_string(sp_rev));
+
+		/* Tight budget with huge KV context_len: state VRAM must shrink HIP's layer count in BOTH directions */
+		EngineOptions opt_tight_fwd = opt_fwd;
+		opt_tight_fwd.hip_vram_budget_gb = 1.0f; /* 0.9 GB budget; each FullAttn layer KV @ 32768 = 512 MB! */
+		opt_tight_fwd.context_len        = 32768u;
+		const uint32_t sp_tight_fwd = resolve_split_layer(g, big_cfg, opt_tight_fwd);
+		if (sp_tight_fwd >= sp_fwd)
+			fail("resolve_split_layer fwd tight KV budget did not shrink HIP layers: " +
+			     std::to_string(sp_tight_fwd));
+
+		EngineOptions opt_tight_rev = opt_tight_fwd;
+		opt_tight_rev.first_gpu  = GpuChoice::Metal;
+		opt_tight_rev.second_gpu = GpuChoice::Hip;
+		const uint32_t sp_tight_rev = resolve_split_layer(g, big_cfg, opt_tight_rev);
+		if (sp_tight_rev <= sp_rev)
+			fail("resolve_split_layer rev tight KV budget did not shrink HIP tail layers: " +
+			     std::to_string(sp_tight_rev));
+
+		/* resolve_hip_experts: reverse placement (Hip trunk + Metal worker) under tight KV budget must offload more experts */
+		EngineOptions exp_fwd;
+		exp_fwd.first_gpu          = GpuChoice::Metal;
+		exp_fwd.second_gpu         = GpuChoice::Hip;
+		exp_fwd.hip_vram_budget_gb = 28.0f;
+		exp_fwd.context_len        = 512u;
+		const uint32_t w_ample = resolve_hip_experts(g, big_cfg, exp_fwd);
+		if (w_ample != 6u) /* round(0.35 * 16) = 6 */
+			fail("resolve_hip_experts ample expected 6, got " + std::to_string(w_ample));
+
+		EngineOptions exp_rev_tight = exp_fwd;
+		exp_rev_tight.first_gpu          = GpuChoice::Hip;
+		exp_rev_tight.second_gpu         = GpuChoice::Metal;
+		exp_rev_tight.hip_vram_budget_gb = 1.0f;
+		exp_rev_tight.context_len        = 32768u; /* 16 layers * 512 MB KV >> 0.9 GB trunk budget */
+		const uint32_t w_rev_tight = resolve_hip_experts(g, big_cfg, exp_rev_tight);
+		if (w_rev_tight != big_cfg.n_experts - 1u)
+			fail("resolve_hip_experts rev tight budget expected max offload (" +
+			     std::to_string(big_cfg.n_experts - 1u) + "), got " + std::to_string(w_rev_tight));
+
+		std::printf("[PASS] resolve_split_layer/resolve_hip_experts (fwd=%u/%u rev=%u/%u exp_rev_tight=%u)\n",
+			    sp_fwd, sp_tight_fwd, sp_rev, sp_tight_rev, w_rev_tight);
 	}
 
-	unlink(target_path.c_str());
-	unlink(draft_path.c_str());
+	/* 2. CpuRefBackend h_nextn_tokens_ invalidation on embed_tokens after final_norm_and_lm_head */
+	{
+		ScopedFile sf(write_synthetic_qwen35moe(8081u, false));
+		GgufFile g;
+		ModelConfig cfg;
+		if (g.open(sf.path) != 0 || g.parse_model_config(cfg) != 0)
+			fail("h_nextn invalidation GGUF open failed");
+
+		auto cpu = create_cpu_backend();
+		if (cpu->load_model(g, cfg, 0u, cfg.n_layers, true, true) != 0 ||
+		    cpu->alloc_state(32u) != 0)
+			fail("h_nextn invalidation cpu load/alloc failed");
+
+		cinder_metal_ctx_t *mctx = nullptr;
+		if (cinder_metal_ctx_create(&mctx) != 0)
+			fail("cinder_metal_ctx_create failed");
+
+		const size_t elem_bytes = cfg.residual_dim() * sizeof(float);
+		const size_t buf_sz = ((elem_bytes + CINDER_METAL_PAGE_SIZE - 1u) /
+				       CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		void *raw = nullptr;
+		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, buf_sz) != 0 || !raw) {
+			cinder_metal_ctx_destroy(mctx);
+			fail("posix_memalign failed");
+		}
+		cinder_metal_buf_t *sh = nullptr;
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		if (cinder_metal_buf_wrap(mctx, raw, 0u, buf_sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+					  free_raw, nullptr, &sh) != 0) {
+			std::free(raw);
+			cinder_metal_ctx_destroy(mctx);
+			fail("cinder_metal_buf_wrap failed");
+		}
+		cinder_metal_buf_info bi{};
+		cinder_metal_buf_get_info(sh, &bi);
+
+		const int32_t tok_a = 4;
+		const int32_t tok_b = 15;
+		std::vector<float> logits(cfg.vocab_size, 0.0f);
+		if (cpu->embed_tokens(&tok_a, 1u) != 0 ||
+		    cpu->run_layer_range(0u, cfg.n_layers, 0u, 1u) != 0 ||
+		    cpu->final_norm_and_lm_head(1u, true, logits.data()) != 0 ||
+		    cpu->export_mtp_hidden(sh, 0u, 1u, true) != 0) {
+			cinder_metal_buf_destroy(sh);
+			cinder_metal_ctx_destroy(mctx);
+			fail("h_nextn step A failed");
+		}
+		std::vector<float> h_a(cfg.residual_dim());
+		std::memcpy(h_a.data(), bi.cpu_ptr, elem_bytes);
+
+		/* Mutate hidden_ with a different token WITHOUT calling final_norm_and_lm_head */
+		if (cpu->embed_tokens(&tok_b, 1u) != 0 ||
+		    cpu->export_mtp_hidden(sh, 0u, 1u, true) != 0) {
+			cinder_metal_buf_destroy(sh);
+			cinder_metal_ctx_destroy(mctx);
+			fail("h_nextn step B failed");
+		}
+		std::vector<float> h_b(cfg.residual_dim());
+		std::memcpy(h_b.data(), bi.cpu_ptr, elem_bytes);
+
+		if (max_abs_diff(h_a, h_b) < 1e-4f) {
+			cinder_metal_buf_destroy(sh);
+			cinder_metal_ctx_destroy(mctx);
+			fail("CpuRefBackend export_mtp_hidden returned stale h_nextn_ after embed_tokens!");
+		}
+		std::printf("[PASS] CpuRefBackend h_nextn_tokens_ invalidated on hidden mutation\n");
+
+		if (!g_cpu_only) {
+			auto mtl = create_metal_backend(mctx);
+			if (!mtl) {
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("create_metal_backend failed");
+			}
+			ExpertSlice bad_sl{};
+			bad_sl.exp_start = 4u;
+			bad_sl.exp_end   = 2u;
+			if (mtl->load_model(g, cfg, 0u, cfg.n_layers, true, true, bad_sl) != -EINVAL) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend expected -EINVAL for exp_end < exp_start");
+			}
+			ModelConfig dense_cfg = cfg;
+			dense_cfg.n_experts = 0u;
+			ExpertSlice exp_only{};
+			exp_only.experts_only = true;
+			if (mtl->load_model(g, dense_cfg, 0u, cfg.n_layers, false, false, exp_only) != -EINVAL) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend expected -EINVAL for experts_only on non-MoE");
+			}
+			if (mtl->load_model(g, cfg, 0u, cfg.n_layers, true, true) != 0 ||
+			    mtl->alloc_state(32u) != 0 || mtl->embed_tokens(&tok_a, 1u) != 0) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend wire_f32 alignment setup failed");
+			}
+			uint32_t remote_active = 0u;
+			if (mtl->run_layer_split_moe_begin(0u, 0u, 1u, 0u, 2u, sh, 2u, 2048u, true, &remote_active) != -EINVAL ||
+			    mtl->run_moe_experts_from_shared(0u, 1u, sh, 2u, 2048u, 4096u, true) != -EINVAL) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend expected -EINVAL for unaligned wire_f32 MoE offset");
+			}
+			mtl.reset();
+			std::printf("[PASS] MetalBackend slice validation & 4-byte wire_f32 alignment checks\n");
+		}
+
+		cinder_metal_buf_destroy(sh);
+		cinder_metal_ctx_destroy(mctx);
+	}
 }
 
 } /* namespace */
@@ -2457,6 +2691,7 @@ int main(int argc, char **argv)
 		test_hardening_and_telemetry();
 		test_qwen35moe_all_modes();
 		test_qwen4exp_all_modes();
+		test_auto_placement_and_invalidation();
 	} catch (const std::exception &e) {
 		std::fprintf(stderr, "FAIL: %s\n", e.what());
 		return 1;

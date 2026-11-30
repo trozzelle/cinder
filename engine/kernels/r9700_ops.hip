@@ -1959,7 +1959,7 @@ extern "C" __global__ __launch_bounds__(256) void add_residual(float       *h,
 	h[gid] += x[gid];
 }
 
-extern "C" __global__ void zero_f32(float   *dst,
+extern "C" __global__ __launch_bounds__(256) void zero_f32(float   *dst,
 				    uint32_t count)
 {
 	const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1968,7 +1968,7 @@ extern "C" __global__ void zero_f32(float   *dst,
 	dst[gid] = 0.0f;
 }
 
-extern "C" __global__ void concat_2d(const float *a,
+extern "C" __global__ __launch_bounds__(256) void concat_2d(const float *a,
 				     const float *b,
 				     float       *out,
 				     uint32_t     n_tokens,
@@ -2284,7 +2284,7 @@ extern "C" __global__ __launch_bounds__(256) void unpack_fp16_to_fp32(const uint
 	dst[gid] = f16_bits_to_f32(src[half_offset + static_cast<uint64_t>(gid)]);
 }
 
-extern "C" __global__ void add_fp16_to_fp32(const uint16_t *src,
+extern "C" __global__ __launch_bounds__(256) void add_fp16_to_fp32(const uint16_t *src,
 					    float          *dst,
 					    uint64_t        half_offset,
 					    uint32_t        count)
@@ -2304,7 +2304,7 @@ extern "C" __global__ void add_fp16_to_fp32(const uint16_t *src,
  *   Grid: (n_tokens, 1, 1), Block: (128, 1, 1) (4 wave32 warps)
  *   Dynamic shared memory: n_experts * sizeof(float)
  */
-extern "C" __global__ void moe_router_topk(const float *logits,
+extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *logits,
 					   int32_t     *expert_ids,
 					   float       *expert_weights,
 					   uint32_t     n_tokens,
@@ -2469,7 +2469,7 @@ __device__ __forceinline__ void moe_gate_up_swiglu_impl(const float   *X,
 }
 
 #define DEFINE_MOE_GATE_UP_HIP(NAME, QTYPE)                                         \
-extern "C" __global__ void NAME(const float   *X,                                   \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,            \
 				const uint8_t *gate_w,                              \
 				const uint8_t *up_w,                                \
 				const int32_t *expert_ids,                          \
@@ -2505,7 +2505,7 @@ DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q5_k,   GGML_Q5_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q6_k,   GGML_Q6_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_iq4_nl, GGML_IQ4_NL)
 
-extern "C" __global__ void moe_gate_up_swiglu_generic(const float   *X,
+extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_generic(const float   *X,
 						      const uint8_t *gate_w,
 						      const uint8_t *up_w,
 						      const int32_t *expert_ids,
@@ -2596,7 +2596,7 @@ __device__ __forceinline__ void moe_down_weighted_reduce_impl(const float   *moe
 }
 
 #define DEFINE_MOE_DOWN_HIP(NAME, QTYPE)                                             \
-extern "C" __global__ void NAME(const float   *moe_act,                              \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float   *moe_act,       \
 				const uint8_t *down_w,                               \
 				const int32_t *expert_ids,                           \
 				const float   *expert_weights,                       \
@@ -2633,7 +2633,7 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_nl, GGML_IQ4_NL)
  * shared_expert_gate_add:
  *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
  */
-extern "C" __global__ void shared_expert_gate_add(const float *x_norm,
+extern "C" __global__ __launch_bounds__(256) void shared_expert_gate_add(const float *x_norm,
 						  const float *gate_w,
 						  const float *shexp_out,
 						  float       *moe_out,
@@ -2682,7 +2682,7 @@ extern "C" __global__ void shared_expert_gate_add(const float *x_norm,
 /* 11. Qwen4Exp mHC (Low-Rank Hyper-Connections) Kernels                      */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void mhc_broadcast_embed(const float *emb,
+extern "C" __global__ __launch_bounds__(256) void mhc_broadcast_embed(const float *emb,
 					       float       *res_hc,
 					       uint32_t     n_tokens,
 					       uint32_t     hc_mult,
@@ -2698,7 +2698,7 @@ extern "C" __global__ void mhc_broadcast_embed(const float *emb,
 	res_hc[gid] = emb[static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model) + static_cast<uint64_t>(d)];
 }
 
-extern "C" __global__ void mhc_rmsnorm(const float *res_hc,
+extern "C" __global__ __launch_bounds__(256) void mhc_rmsnorm(const float *res_hc,
 				       const float *w_norm,
 				       float       *xn,
 				       uint32_t     n_tokens,
@@ -2747,7 +2747,7 @@ extern "C" __global__ void mhc_rmsnorm(const float *res_hc,
 		yr[i] = xr[i] * inv * wr[i];
 }
 
-extern "C" __global__ void mhc_split_scale_silu(const float *fused,
+extern "C" __global__ __launch_bounds__(256) void mhc_split_scale_silu(const float *fused,
 						float       *lo,
 						float       *inject,
 						uint32_t     n_tokens,
@@ -2780,7 +2780,7 @@ extern "C" __global__ void mhc_split_scale_silu(const float *fused,
 	}
 }
 
-extern "C" __global__ void mhc_mix_gated(const float *xn,
+extern "C" __global__ __launch_bounds__(256) void mhc_mix_gated(const float *xn,
 					 const float *gate,
 					 float       *mixed,
 					 uint32_t     n_tokens,
@@ -2804,7 +2804,7 @@ extern "C" __global__ void mhc_mix_gated(const float *xn,
 	mixed[gid] = acc / static_cast<float>(hc_mult);
 }
 
-extern "C" __global__ void mhc_post_combine(float       *res_hc,
+extern "C" __global__ __launch_bounds__(256) void mhc_post_combine(float       *res_hc,
 					    const float *block_out,
 					    const float *inject,
 					    uint32_t     n_tokens,
@@ -2823,7 +2823,7 @@ extern "C" __global__ void mhc_post_combine(float       *res_hc,
 	res_hc[gid] = fmaf(scale, block_out[static_cast<uint64_t>(t) * d_model + d], res_hc[gid]);
 }
 
-extern "C" __global__ void mhc_mean_collapse(const float *res_hc,
+extern "C" __global__ __launch_bounds__(256) void mhc_mean_collapse(const float *res_hc,
 					     float       *out,
 					     uint32_t     n_tokens,
 					     uint32_t     hc_mult,
@@ -2847,7 +2847,7 @@ extern "C" __global__ void mhc_mean_collapse(const float *res_hc,
 /* 12. Qwen4Exp QSA (Sparse Indexer Attention) Kernels                        */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void qsa_write_raw_k(const float *k_idx,
+extern "C" __global__ __launch_bounds__(256) void qsa_write_raw_k(const float *k_idx,
 					   float       *idx_k_raw,
 					   uint32_t     n_tokens,
 					   uint32_t     idx_dim,
@@ -2867,7 +2867,7 @@ extern "C" __global__ void qsa_write_raw_k(const float *k_idx,
  *   Grid: (n_blocks, 1, 1), Block: (128, 1, 1)
  *   Dynamic shared memory: idx_dim * sizeof(float)
  */
-extern "C" __global__ void qsa_pool_keys(const float *idx_k_raw,
+extern "C" __global__ __launch_bounds__(256) void qsa_pool_keys(const float *idx_k_raw,
 					 const float *k_norm_w,
 					 float       *idx_k_pool,
 					 uint32_t     b_start,
@@ -2949,7 +2949,7 @@ extern "C" __global__ void qsa_pool_keys(const float *idx_k_raw,
  * qsa_select_blocks:
  *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
  */
-extern "C" __global__ void qsa_select_blocks(const float *q_idx,
+extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float *q_idx,
 					     const float *idx_k_pool,
 					     float       *scores_buf,
 					     uint32_t    *sel_blocks,
@@ -2999,7 +2999,6 @@ extern "C" __global__ void qsa_select_blocks(const float *q_idx,
 		}
 		sc_row[b] = s_sum * scale;
 	}
-	__threadfence_block();
 	__syncthreads();
 
 	if (warp == 0u) {
@@ -3042,7 +3041,7 @@ extern "C" __global__ void qsa_select_blocks(const float *q_idx,
  *   Grid: (n_heads, n_tokens, 1), Block: (128, 1, 1) (4 wave32 warps)
  *   Dynamic shared memory: 4 * head_dim * sizeof(float)
  */
-extern "C" __global__ void gqa_attention_sparse(const float    *q,
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const float    *q,
 						const uint16_t *k_cache,
 						const uint16_t *v_cache,
 						const float    *gate,
@@ -3175,7 +3174,7 @@ extern "C" __global__ void gqa_attention_sparse(const float    *q,
  * ple_gate_value:
  *   Grid: (hc_mult * n_groups, n_tokens, 1), Block: (<= 256, 1, 1)
  */
-extern "C" __global__ void ple_gate_value(const float *ple_key,
+extern "C" __global__ __launch_bounds__(256) void ple_gate_value(const float *ple_key,
 					  const float *ple_val,
 					  const float *hidden,
 					  const float *k_norm_w,
@@ -3282,7 +3281,7 @@ extern "C" __global__ void ple_gate_value(const float *ple_key,
 		dv[i] = vv[i] * gate;
 }
 
-extern "C" __global__ void ple_dilated_conv1d_silu(const float *x_in,
+extern "C" __global__ __launch_bounds__(256) void ple_dilated_conv1d_silu(const float *x_in,
 						   const float *conv_w,
 						   float       *conv_state,
 						   float       *x_out,
@@ -3330,7 +3329,7 @@ extern "C" __global__ void ple_dilated_conv1d_silu(const float *x_in,
 	}
 }
 
-extern "C" __global__ void ple_add_residual(float       *hidden,
+extern "C" __global__ __launch_bounds__(256) void ple_add_residual(float       *hidden,
 					    const float *gated,
 					    const float *conv_out,
 					    uint32_t     n_tokens,

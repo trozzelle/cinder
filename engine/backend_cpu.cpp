@@ -575,7 +575,6 @@ public:
 		cfg_          = cfg;
 		layer_start_  = layer_start;
 		layer_end_    = layer_end;
-		slice_        = slice;
 		experts_only_ = slice.experts_only;
 		exp_start_    = cfg.is_moe() ? std::min(slice.exp_start, cfg.n_experts) : 0u;
 		exp_end_      = cfg.is_moe() ? std::min(slice.exp_end, cfg.n_experts) : 0u;
@@ -851,6 +850,7 @@ public:
 		const size_t res_dim = cfg_.residual_dim();
 		const size_t row_bytes = ggml_row_nbytes(token_embd_.type, d);
 		hidden_.resize(static_cast<size_t>(n_tokens) * res_dim);
+		h_nextn_tokens_ = 0u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			int32_t id = token_ids[t];
@@ -888,6 +888,8 @@ public:
 		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
 		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
 		std::vector<float> inject;
+		if (layer_start < layer_end)
+			h_nextn_tokens_ = 0u;
 
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
@@ -1035,6 +1037,7 @@ public:
 		hidden_.resize(n_elems);
 		read_floats_wire(static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset,
 				 hidden_.data(), n_elems, wire_f32);
+		h_nextn_tokens_ = 0u;
 		return 0;
 	}
 
@@ -1210,6 +1213,7 @@ public:
 			return -EINVAL;
 
 		if (lw.has_ple) {
+			h_nextn_tokens_ = 0u;
 			int rc = run_ple(lw, st, hidden_.data(), pos, n_tokens);
 			if (rc != 0)
 				return rc;
@@ -1242,6 +1246,7 @@ public:
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		}
+		h_nextn_tokens_ = 0u;
 
 		/* Pre-FFN norm / mHC mix saved for local + remote experts */
 		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
@@ -1372,6 +1377,7 @@ public:
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
 		}
+		h_nextn_tokens_ = 0u;
 		return 0;
 	}
 
@@ -1743,7 +1749,6 @@ private:
 		layers_.clear();
 		layer_start_  = 0u;
 		layer_end_    = 0u;
-		slice_        = ExpertSlice{};
 		experts_only_ = false;
 		exp_start_    = 0u;
 		exp_end_      = 0u;
@@ -2316,19 +2321,6 @@ private:
 
 		const uint64_t expected_eh_in = eh->dims[0];
 		const uint64_t expected_eh_out = eh->dims[1];
-		const bool per_stream_eh = (cfg_.has_mhc() &&
-					    mtp_enorm_w_.size() == cfg_.d_model &&
-					    mtp_hnorm_w_.size() == cfg_.residual_dim() &&
-					    expected_eh_in == 2u * static_cast<uint64_t>(cfg_.d_model) &&
-					    expected_eh_out == cfg_.d_model);
-		if ((!per_stream_eh &&
-		     expected_eh_in != mtp_enorm_w_.size() + mtp_hnorm_w_.size() &&
-		     expected_eh_in != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
-		    (expected_eh_out != cfg_.d_model && expected_eh_out != cfg_.residual_dim()))
-			return -EINVAL;
-		if (validate_matrix_tensor(eh, expected_eh_in, expected_eh_out) != 0)
-			return -EINVAL;
-		mtp_eh_proj_ = *eh;
 
 		if (const TensorView *shn = gguf.find_tensor(pfx + "nextn.shared_head_norm.weight")) {
 			if (load_tensor_f32(shn, mtp_shared_head_norm_w_) != 0 ||
@@ -2344,7 +2336,24 @@ private:
 			mtp_has_hc_head_ = true;
 		}
 
-		return load_layer(gguf, mtp_l, mtp_layer_, true);
+		int rc = load_layer(gguf, mtp_l, mtp_layer_, true);
+		if (rc != 0)
+			return rc;
+
+		const bool per_stream_eh = (cfg_.has_mhc() && mtp_layer_.uses_mhc &&
+					    mtp_enorm_w_.size() == cfg_.d_model &&
+					    mtp_hnorm_w_.size() == cfg_.residual_dim() &&
+					    expected_eh_in == 2u * static_cast<uint64_t>(cfg_.d_model) &&
+					    expected_eh_out == cfg_.d_model);
+		if ((!per_stream_eh &&
+		     expected_eh_in != mtp_enorm_w_.size() + mtp_hnorm_w_.size() &&
+		     expected_eh_in != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
+		    (expected_eh_out != cfg_.d_model && expected_eh_out != cfg_.residual_dim()))
+			return -EINVAL;
+		if (validate_matrix_tensor(eh, expected_eh_in, expected_eh_out) != 0)
+			return -EINVAL;
+		mtp_eh_proj_ = *eh;
+		return 0;
 	}
 
 	void alloc_layer_state(const CpuLayerWeights &lw, CpuLayerState &st, uint32_t max_seq) const
@@ -3185,7 +3194,6 @@ private:
 	}
 
 	ModelConfig cfg_;
-	ExpertSlice slice_;
 	uint32_t    layer_start_  = 0u;
 	uint32_t    layer_end_    = 0u;
 	uint32_t    exp_start_    = 0u;

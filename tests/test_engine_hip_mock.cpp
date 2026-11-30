@@ -264,6 +264,200 @@ void write_minimal_qwen35_gguf(const TempFile &tf)
 	(void)tf.write_bytes(out.data(), out.size());
 }
 
+/* Minimal valid 1-layer Qwen3.5 MoE + embedded blk.1.nextn MTP GGUF for Stage 2b.2 mock-HIP tests */
+void write_minimal_qwen35moe_gguf(const TempFile &tf)
+{
+	std::vector<uint8_t> out;
+	auto push_pod = [&](auto v) {
+		uint8_t b[sizeof(v)];
+		std::memcpy(b, &v, sizeof(v));
+		out.insert(out.end(), b, b + sizeof(v));
+	};
+	auto push_str = [&](const std::string &s) {
+		push_pod(static_cast<uint64_t>(s.size()));
+		out.insert(out.end(), s.begin(), s.end());
+	};
+	auto add_kv_str = [&](const std::string &k, const std::string &v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::String));
+		push_str(v);
+	};
+	auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+		push_pod(v);
+	};
+
+	const uint32_t d = 32, nh = 2, nkv = 2, hd = 16, vocab = 16;
+	const uint32_t n_layers = 1, n_exp = 4, top_k = 2, d_ff_exp = 32, d_ff_sh = 32;
+
+	struct TSpec {
+		std::string name;
+		std::vector<uint64_t> dims;
+		size_t nbytes;
+	};
+	std::vector<TSpec> tensors;
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+		size_t n = 1;
+		for (uint64_t v : dims) n *= static_cast<size_t>(v);
+		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+	};
+	auto add_moe_layer = [&](const std::string &p) {
+		add_t(p + "attn_norm.weight", {d});
+		add_t(p + "post_attention_norm.weight", {d});
+		add_t(p + "attn_q.weight", {d, nh * hd});
+		add_t(p + "attn_k.weight", {d, nkv * hd});
+		add_t(p + "attn_v.weight", {d, nkv * hd});
+		add_t(p + "attn_output.weight", {nh * hd, d});
+		add_t(p + "ffn_gate_inp.weight", {d, n_exp});
+		add_t(p + "ffn_gate_exps.weight", {d, d_ff_exp, n_exp});
+		add_t(p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp});
+		add_t(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp});
+		add_t(p + "ffn_gate_shexp.weight", {d, d_ff_sh});
+		add_t(p + "ffn_up_shexp.weight", {d, d_ff_sh});
+		add_t(p + "ffn_down_shexp.weight", {d_ff_sh, d});
+	};
+
+	add_t("token_embd.weight", {d, vocab});
+	add_t("output_norm.weight", {d});
+	add_t("output.weight", {d, vocab});
+	add_moe_layer("blk.0.");
+
+	/* Embedded MTP at blk.1. */
+	add_t("blk.1.nextn.enorm.weight", {d});
+	add_t("blk.1.nextn.hnorm.weight", {d});
+	add_t("blk.1.nextn.eh_proj.weight", {2u * d, d});
+	add_t("blk.1.nextn.shared_head_norm.weight", {d});
+	add_moe_layer("blk.1.");
+
+	push_pod(static_cast<uint32_t>(0x46554747u));
+	push_pod(static_cast<uint32_t>(3u));
+	push_pod(static_cast<uint64_t>(tensors.size()));
+	push_pod(static_cast<uint64_t>(12u));
+
+	add_kv_str("general.architecture", "qwen35moe");
+	add_kv_u32("qwen35moe.block_count", n_layers);
+	add_kv_u32("qwen35moe.nextn_predict_layers", 1u);
+	add_kv_u32("qwen35moe.embedding_length", d);
+	add_kv_u32("qwen35moe.attention.head_count", nh);
+	add_kv_u32("qwen35moe.attention.head_count_kv", nkv);
+	add_kv_u32("qwen35moe.attention.key_length", hd);
+	add_kv_u32("qwen35moe.full_attention_interval", 1u);
+	add_kv_u32("qwen35moe.expert_count", n_exp);
+	add_kv_u32("qwen35moe.expert_used_count", top_k);
+	add_kv_u32("qwen35moe.expert_feed_forward_length", d_ff_exp);
+	add_kv_u32("qwen35moe.expert_shared_feed_forward_length", d_ff_sh);
+
+	size_t rel = 0;
+	for (const auto &t : tensors) {
+		push_str(t.name);
+		push_pod(static_cast<uint32_t>(t.dims.size()));
+		for (uint64_t dim : t.dims) push_pod(dim);
+		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint64_t>(rel));
+		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
+	}
+	while ((out.size() % 32u) != 0u)
+		out.push_back(0);
+	out.resize(out.size() + rel, 0);
+	(void)tf.write_bytes(out.data(), out.size());
+}
+
+/* Minimal standalone qwen4exp MTP GGUF (optional malformed output_hc_norm or oversized head_dim) */
+void write_minimal_qwen4exp_mtp_gguf(const TempFile &tf, bool bad_hc_head_norm, uint32_t hd = 16u)
+{
+	std::vector<uint8_t> out;
+	auto push_pod = [&](auto v) {
+		uint8_t b[sizeof(v)];
+		std::memcpy(b, &v, sizeof(v));
+		out.insert(out.end(), b, b + sizeof(v));
+	};
+	auto push_str = [&](const std::string &s) {
+		push_pod(static_cast<uint64_t>(s.size()));
+		out.insert(out.end(), s.begin(), s.end());
+	};
+	auto add_kv_str = [&](const std::string &k, const std::string &v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::String));
+		push_str(v);
+	};
+	auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+		push_pod(v);
+	};
+
+	const uint32_t d = 32, nh = 1, nkv = 1, vocab = 16, hc = 4, d_ff = 64;
+	const uint32_t res_d = d * hc;
+
+	struct TSpec {
+		std::string name;
+		std::vector<uint64_t> dims;
+		size_t nbytes;
+	};
+	std::vector<TSpec> tensors;
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+		size_t n = 1;
+		for (uint64_t v : dims) n *= static_cast<size_t>(v);
+		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+	};
+
+	add_t("token_embd.weight", {d, vocab});
+	add_t("output.weight", {d, vocab});
+	add_t("output_norm.weight", {d});
+	if (bad_hc_head_norm) {
+		/* Present complete output_hc_* set with wrong norm length (d instead of res_d) to trigger -EINVAL */
+		add_t("output_hc_norm.weight", {d});
+		add_t("output_hc_down.weight", {res_d, 4u});
+		add_t("output_hc_up.weight", {4u, res_d});
+	}
+	add_t("blk.0.nextn.enorm.weight", {d});
+	add_t("blk.0.nextn.hnorm.weight", {res_d});
+	add_t("blk.0.nextn.eh_proj.weight", {d + res_d, d});
+	add_t("blk.0.attn_norm.weight", {d});
+	add_t("blk.0.post_attention_norm.weight", {d});
+	add_t("blk.0.attn_q.weight", {d, nh * hd});
+	add_t("blk.0.attn_k.weight", {d, nkv * hd});
+	add_t("blk.0.attn_v.weight", {d, nkv * hd});
+	add_t("blk.0.attn_output.weight", {nh * hd, d});
+	add_t("blk.0.ffn_gate.weight", {d, d_ff});
+	add_t("blk.0.ffn_up.weight", {d, d_ff});
+	add_t("blk.0.ffn_down.weight", {d_ff, d});
+
+	push_pod(static_cast<uint32_t>(0x46554747u));
+	push_pod(static_cast<uint32_t>(3u));
+	push_pod(static_cast<uint64_t>(tensors.size()));
+	push_pod(static_cast<uint64_t>(13u));
+
+	add_kv_str("general.architecture", "qwen4exp");
+	add_kv_u32("qwen4exp.block_count", 1u);
+	add_kv_u32("qwen4exp.nextn_predict_layers", 1u);
+	add_kv_u32("qwen4exp.embedding_length", d);
+	add_kv_u32("qwen4exp.feed_forward_length", d_ff);
+	add_kv_u32("qwen4exp.attention.head_count", nh);
+	add_kv_u32("qwen4exp.attention.head_count_kv", nkv);
+	add_kv_u32("qwen4exp.attention.key_length", hd);
+	add_kv_u32("qwen4exp.full_attention_interval", 1u);
+	add_kv_u32("qwen4exp.hyper_connection.count", hc);
+	add_kv_u32("qwen4exp.expert_count", 4u);
+	add_kv_u32("qwen4exp.expert_used_count", 2u);
+	add_kv_u32("qwen4exp.expert_feed_forward_length", 32u);
+
+	size_t rel = 0;
+	for (const auto &t : tensors) {
+		push_str(t.name);
+		push_pod(static_cast<uint32_t>(t.dims.size()));
+		for (uint64_t dim : t.dims) push_pod(dim);
+		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint64_t>(rel));
+		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
+	}
+	while ((out.size() % 32u) != 0u)
+		out.push_back(0);
+	out.resize(out.size() + rel, 0);
+	(void)tf.write_bytes(out.data(), out.size());
+}
+
 void run_tests(const std::string &mock_lib_path)
 {
 	/* Load mock dylib in test harness so we can inspect/control mock state */
@@ -493,6 +687,103 @@ void run_tests(const std::string &mock_lib_path)
 		ModelConfig bad_dn_cfg = q35_cfg;
 		bad_dn_cfg.ssm_key_dim = 8192u; /* (2*8192 + 8) * 4 + 256 > 64 KiB */
 		CHECK(hip->load_model(q35_gguf, bad_dn_cfg, 0u, 1u, false, false) == -EINVAL);
+	}
+
+	/* 10. Stage 2b.2 MoE expert-split, history ring, native MTP, 4-byte wire_f32 guard, & standalone qwen4exp MTP */
+	{
+		TempFile moe_tf;
+		write_minimal_qwen35moe_gguf(moe_tf);
+		GgufFile moe_gguf;
+		ModelConfig moe_cfg;
+		CHECK(moe_gguf.open(moe_tf.path) == 0);
+		CHECK(moe_gguf.parse_model_config(moe_cfg) == 0);
+
+		auto hip_trunk  = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		auto hip_worker = create_hip_backend(mock_lib_path, elf_hsaco.path);
+		CHECK(hip_trunk != nullptr && hip_worker != nullptr);
+
+		ExpertSlice trunk_sl{};
+		trunk_sl.exp_start = 2u;
+		trunk_sl.exp_end   = moe_cfg.n_experts;
+		trunk_sl.load_mtp  = true;
+		CHECK(hip_trunk->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true, trunk_sl) == 0);
+		CHECK(hip_trunk->alloc_state(32u) == 0);
+
+		ExpertSlice worker_sl{};
+		worker_sl.exp_start    = 0u;
+		worker_sl.exp_end      = 2u;
+		worker_sl.experts_only = true;
+		CHECK(hip_worker->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, false, false, worker_sl) == 0);
+		CHECK(hip_worker->alloc_state(32u) == 0);
+
+		cinder_metal_ctx_t *mctx = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
+					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+
+		/* 4-byte wire_f32 alignment check rejects unaligned byte offsets */
+		const int32_t toks[2] = {1, 2};
+		CHECK(hip_trunk->embed_tokens(toks, 2u) == 0);
+		uint32_t remote_active = 0u;
+		CHECK(hip_trunk->run_layer_split_moe_begin(0u, 0u, 2u, 0u, 2u, shared, 2u, 4096u, true, &remote_active) == -EINVAL);
+		CHECK(hip_trunk->run_layer_split_moe_begin(0u, 0u, 2u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == 0);
+		CHECK(hip_trunk->run_layer_split_moe_local(0u, 2u) == 0);
+		CHECK(hip_trunk->run_layer_split_moe_finish(0u, 2u, shared, 2u, true, true) == -EINVAL);
+		CHECK(hip_trunk->run_layer_split_moe_finish(0u, 2u, shared, 8192u, false, true) == 0);
+
+		/* Worker unaligned wire_f32 rejected; valid route header executes cleanly */
+		struct cinder_metal_buf_info bi{};
+		CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+		MoeRouteHeader hdr{};
+		hdr.n_tokens = 2u;
+		hdr.top_k    = moe_cfg.n_experts_used;
+		std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
+		CHECK(hip_worker->run_moe_experts_from_shared(0u, 2u, shared, 2u, 4096u, 8192u, true) == -EINVAL);
+		CHECK(hip_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
+
+		/* History mode & MTP export/step (batched -> chained) */
+		CHECK(hip_trunk->set_recurrent_history_mode(true, 4u) == 0);
+		CHECK(hip_trunk->commit_recurrent_slot(0u) == 0);
+		CHECK(hip_trunk->set_recurrent_history_mode(false, 0u) == 0);
+
+		CHECK(hip_trunk->export_mtp_hidden(shared, 2u, 1u, true) == -EINVAL);
+		CHECK(hip_trunk->export_mtp_hidden(shared, 0u, 2u, true) == 0);
+		CHECK(hip_trunk->run_mtp_step(toks, 0u, 2u, shared, 0u, true, nullptr) == 0);
+		std::vector<float> logits(moe_cfg.vocab_size, 0.0f);
+		const int32_t dec_tok = 3;
+		CHECK(hip_trunk->run_mtp_step(&dec_tok, 2u, 1u, nullptr, 0u, true, logits.data()) == 0);
+
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+
+		/* Standalone qwen4exp MTP: output_norm fallback succeeds; malformed output_hc_norm returns -EINVAL;
+		 * oversized standalone MTP head_dim rejected by post-load LDS check */
+		TempFile q4_ok_tf;
+		write_minimal_qwen4exp_mtp_gguf(q4_ok_tf, /*bad_hc_head_norm=*/false);
+		GgufFile q4_ok_gguf;
+		ModelConfig q4_ok_cfg;
+		CHECK(q4_ok_gguf.open(q4_ok_tf.path) == 0);
+		CHECK(q4_ok_gguf.parse_model_config(q4_ok_cfg) == 0);
+		ExpertSlice mtp_only{};
+		mtp_only.load_mtp = true;
+		CHECK(hip_trunk->load_model(q4_ok_gguf, q4_ok_cfg, 0u, 0u, true, true, mtp_only) == 0);
+
+		TempFile q4_bad_hc_tf;
+		write_minimal_qwen4exp_mtp_gguf(q4_bad_hc_tf, /*bad_hc_head_norm=*/true);
+		GgufFile q4_bad_hc_gguf;
+		ModelConfig q4_bad_hc_cfg;
+		CHECK(q4_bad_hc_gguf.open(q4_bad_hc_tf.path) == 0);
+		CHECK(q4_bad_hc_gguf.parse_model_config(q4_bad_hc_cfg) == 0);
+		CHECK(hip_trunk->load_model(q4_bad_hc_gguf, q4_bad_hc_cfg, 0u, 0u, true, true, mtp_only) == -EINVAL);
+
+		TempFile q4_lds_tf;
+		write_minimal_qwen4exp_mtp_gguf(q4_lds_tf, /*bad_hc_head_norm=*/false, /*hd=*/4100u);
+		GgufFile q4_lds_gguf;
+		ModelConfig q4_lds_cfg;
+		CHECK(q4_lds_gguf.open(q4_lds_tf.path) == 0);
+		CHECK(q4_lds_gguf.parse_model_config(q4_lds_cfg) == 0);
+		CHECK(hip_trunk->load_model(q4_lds_gguf, q4_lds_cfg, 0u, 0u, true, true, mtp_only) == -EINVAL);
 	}
 
 	/* Verify zero VRAM and host leaks on teardown */

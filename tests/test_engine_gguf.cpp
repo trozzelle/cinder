@@ -1907,7 +1907,7 @@ void test_stage2b2_dequant_known_vectors()
 
 void test_metadata_overflow_bounds()
 {
-	auto make_base = [](const std::string &arch) {
+	auto make_base = [](const std::string &arch, uint32_t hc_mult = 4u) {
 		GgufBuilder b(3, 32);
 		b.add_string("general.architecture", arch);
 		b.add_u32(arch + ".block_count", 2);
@@ -1917,14 +1917,34 @@ void test_metadata_overflow_bounds()
 		b.add_u32(arch + ".attention.head_count_kv", 2);
 		b.add_u32(arch + ".attention.key_length", 16);
 		b.add_u32(arch + ".context_length", 128);
+		b.add_u32(arch + ".full_attention_interval", 1);
+		if (arch == "qwen35moe" || arch == "qwen4exp") {
+			b.add_u32(arch + ".expert_count", 8);
+			b.add_u32(arch + ".expert_used_count", 2);
+			b.add_u32(arch + ".expert_feed_forward_length", 32);
+		}
+		if (arch == "qwen4exp") {
+			b.add_u32(arch + ".hyper_connection.count", hc_mult);
+		}
 		b.add_string_array("tokenizer.ggml.tokens", {"a", "b", "c", "d"});
 		return b;
 	};
 
+	/* 0. Sanity: valid qwen4exp baseline parses cleanly (prevents false-positive failures below) */
+	{
+		auto b = make_base("qwen4exp", 4u);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile g;
+		std::string err;
+		CHECK_EQ(g.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK_EQ(g.parse_model_config(cfg, &err), 0);
+	}
+
 	/* 1. Overflowing hc_mult (d_model * hc_mult wraps uint32_t and exceeds bound) */
 	{
-		auto b = make_base("qwen4exp");
-		b.add_u32("qwen4exp.hyper_connection.count", 0x04000001u);
+		auto b = make_base("qwen4exp", 0x04000001u);
 		TempFile tf;
 		CHECK(tf.write_all(b.build()));
 		cinder::GgufFile g;
@@ -1932,12 +1952,12 @@ void test_metadata_overflow_bounds()
 		CHECK_EQ(g.open(tf.path, &err), 0);
 		cinder::ModelConfig cfg;
 		CHECK_EQ(g.parse_model_config(cfg, &err), -EINVAL);
+		CHECK(err.find("hyper_connection.count") != std::string::npos);
 	}
 
 	/* 2. Excessive hc_mult (> 64) */
 	{
-		auto b = make_base("qwen4exp");
-		b.add_u32("qwen4exp.hyper_connection.count", 128u);
+		auto b = make_base("qwen4exp", 128u);
 		TempFile tf;
 		CHECK(tf.write_all(b.build()));
 		cinder::GgufFile g;
@@ -1945,6 +1965,7 @@ void test_metadata_overflow_bounds()
 		CHECK_EQ(g.open(tf.path, &err), 0);
 		cinder::ModelConfig cfg;
 		CHECK_EQ(g.parse_model_config(cfg, &err), -EINVAL);
+		CHECK(err.find("hyper_connection.count") != std::string::npos);
 	}
 
 	/* 3. Excessive nextn_predict_layers (> 64) */
@@ -1958,13 +1979,16 @@ void test_metadata_overflow_bounds()
 		CHECK_EQ(g.open(tf.path, &err), 0);
 		cinder::ModelConfig cfg;
 		CHECK_EQ(g.parse_model_config(cfg, &err), -EINVAL);
+		CHECK(err.find("nextn_predict_layers") != std::string::npos);
 	}
 
 	/* 4. Excessive ple.ngram_size (> 64) */
 	{
-		auto b = make_base("qwen4exp");
+		auto b = make_base("qwen4exp", 4u);
+		b.add_u32_array("qwen4exp.ple.layers", {0u});
 		b.add_u32("qwen4exp.ple.ngram_size", 100u);
 		b.add_u32("qwen4exp.ple.heads_per_ngram", 2u);
+		b.add_u32("qwen4exp.embedding_length_per_layer_input", 16u);
 		TempFile tf;
 		CHECK(tf.write_all(b.build()));
 		cinder::GgufFile g;
@@ -1972,6 +1996,7 @@ void test_metadata_overflow_bounds()
 		CHECK_EQ(g.open(tf.path, &err), 0);
 		cinder::ModelConfig cfg;
 		CHECK_EQ(g.parse_model_config(cfg, &err), -EINVAL);
+		CHECK(err.find("PLE ngram_size") != std::string::npos);
 	}
 }
 

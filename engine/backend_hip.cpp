@@ -635,15 +635,16 @@ public:
 		cfg_             = cfg;
 		layer_start_     = layer_start;
 		layer_end_       = layer_end;
-		slice_           = slice;
 		experts_only_    = slice.experts_only;
 		exp_start_       = cfg.is_moe() ? std::min(slice.exp_start, cfg.n_experts) : 0u;
 		exp_end_         = cfg.is_moe() ? std::min(slice.exp_end, cfg.n_experts) : 0u;
-		if (exp_start_ > exp_end_)
+		if (exp_start_ > exp_end_) {
+			clear_weights();
 			return -EINVAL;
+		}
 
-		has_embed_       = load_embed && !experts_only_;
-		has_head_        = load_head && !experts_only_;
+		has_embed_       = (!experts_only_ && (load_embed || slice.load_mtp));
+		has_head_        = (!experts_only_ && (load_head || slice.load_mtp));
 		max_seq_len_     = 0u;
 		has_any_full_    = false;
 		has_any_linear_  = false;
@@ -658,80 +659,51 @@ public:
 		max_d_ff_shared_ = 0u;
 		ple_table_data_      = nullptr;
 		ple_table_type_      = GgmlType::Unknown;
-		ple_table_dim_       = 0u;
 		ple_table_rows_      = 0u;
 		ple_table_row_bytes_ = 0u;
 		ple_table_scale_     = 1.0f;
 
-		/* Validate per-workgroup LDS footprint against RDNA 4 (gfx1201) 64 KiB LDS limit */
-		if (!experts_only_) {
-			constexpr size_t kMaxLdsBytes = 65536u;
-			bool range_has_full = false;
-			bool range_has_linear = false;
-			for (uint32_t l = layer_start_; l < layer_end_; l++) {
-				const LayerKind k = (l < cfg_.layer_kinds.size())
-					? cfg_.layer_kinds[l]
-					: LayerKind::FullAttention;
-				if (k == LayerKind::LinearAttention)
-					range_has_linear = true;
-				else
-					range_has_full = true;
-			}
-			if (range_has_full) {
-				const size_t attn_dyn =
-					(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float) + 15u) & ~size_t{15u};
-				const size_t attn_lds = attn_dyn + 16u * sizeof(float); /* sh_m[8] + sh_l[8] */
-				if (attn_lds > kMaxLdsBytes) {
-					std::fprintf(stderr,
-						     "HipBackend: head_dim=%u requires %zu B LDS (max %zu B)\n",
-						     cfg_.head_dim, attn_lds, kMaxLdsBytes);
-					rc = -EINVAL;
-					goto fail;
-				}
-			}
-			if (range_has_linear) {
-				const size_t dn_dyn =
-					((2u * static_cast<size_t>(cfg_.ssm_key_dim) +
-					  static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float) + 15u) &
-					~size_t{15u};
-				const size_t dn_lds = dn_dyn + 64u * sizeof(float); /* sh_red0[32] + sh_red1[32] */
-				if (dn_lds > kMaxLdsBytes) {
-					std::fprintf(stderr,
-						     "HipBackend: DeltaNet requires %zu B LDS (max %zu B)\n",
-						     dn_lds, kMaxLdsBytes);
-					rc = -EINVAL;
-					goto fail;
-				}
-			}
-		}
-
 		if (!experts_only_ && cfg_.has_ple()) {
-			const TensorView *pt = gguf.find_tensor("per_layer_token_embd.weight");
-			if (!pt)
-				pt = gguf.find_tensor("per_layer_tok_embd.weight");
-			if (pt && pt->data && pt->ndims >= 2u && ggml_type_supported(pt->type)) {
+			bool owns_ple = false;
+			for (uint32_t l = layer_start_; l < layer_end_; l++) {
+				if (cfg_.is_ple_layer(l)) {
+					owns_ple = true;
+					break;
+				}
+			}
+			if (owns_ple) {
+				const TensorView *pt = gguf.find_tensor("per_layer_token_embd.weight");
+				if (!pt)
+					pt = gguf.find_tensor("per_layer_tok_embd.weight");
+				if (!pt || !pt->data || pt->ndims < 2u || !ggml_type_supported(pt->type) ||
+				    pt->dims[0] != cfg_.ple_head_dim) {
+					rc = pt ? -EINVAL : -ENOENT;
+					goto fail;
+				}
 				const size_t rb = ggml_row_nbytes(pt->type, pt->dims[0]);
 				uint64_t total_b = 0u;
-				if (rb > 0u && pt->dims[0] == cfg_.ple_head_dim &&
-				    !__builtin_mul_overflow(pt->dims[1], static_cast<uint64_t>(rb), &total_b) &&
-				    total_b <= pt->nbytes) {
-					ple_table_data_      = pt->data;
-					ple_table_type_      = pt->type;
-					ple_table_dim_       = static_cast<uint32_t>(pt->dims[0]);
-					ple_table_rows_      = pt->dims[1];
-					ple_table_row_bytes_ = rb;
-				} else {
+				if (rb == 0u ||
+				    __builtin_mul_overflow(pt->dims[1], static_cast<uint64_t>(rb), &total_b) ||
+				    total_b > pt->nbytes) {
 					rc = -EINVAL;
 					goto fail;
 				}
-			}
-			const TensorView *ps = gguf.find_tensor("per_layer_token_embd.scale");
-			if (!ps)
-				ps = gguf.find_tensor("per_layer_tok_embd.scale");
-			if (ps) {
-				std::vector<float> sv;
-				if (load_tensor_f32(ps, sv) == 0 && !sv.empty())
+				ple_table_data_      = pt->data;
+				ple_table_type_      = pt->type;
+				ple_table_rows_      = pt->dims[1];
+				ple_table_row_bytes_ = rb;
+
+				const TensorView *ps = gguf.find_tensor("per_layer_token_embd.scale");
+				if (!ps)
+					ps = gguf.find_tensor("per_layer_tok_embd.scale");
+				if (ps) {
+					std::vector<float> sv;
+					if (load_tensor_f32(ps, sv) != 0 || sv.empty()) {
+						rc = -EINVAL;
+						goto fail;
+					}
 					ple_table_scale_ = sv[0];
+				}
 			}
 		}
 
@@ -748,25 +720,29 @@ public:
 		}
 
 		if (has_head_) {
+			bool loaded_head_norm = false;
 			if (cfg_.has_mhc()) {
 				rc = load_mhc_block(gguf, "", "output_hc_", false, hc_head_);
 				if (rc == -ENOENT)
 					rc = load_mhc_block(gguf, "", "hc_head_", false, hc_head_);
 				if (rc == 0 && hc_head_.valid) {
+					loaded_head_norm = true;
 					if (hc_head_.low_rank > max_hc_low_rank_)
 						max_hc_low_rank_ = hc_head_.low_rank;
-				} else if (!slice.load_mtp) {
+				} else if (rc != -ENOENT) {
 					goto fail;
 				}
-			} else {
+			}
+			if (!loaded_head_norm) {
 				const TensorView *onorm = gguf.find_tensor("output_norm.weight");
+				if (!onorm && !slice.load_mtp) {
+					rc = -ENOENT;
+					goto fail;
+				}
 				if (onorm) {
 					rc = upload_f32_tensor(onorm, cfg_.d_model, output_norm_w_);
 					if (rc != 0)
 						goto fail;
-				} else if (!slice.load_mtp) {
-					rc = -ENOENT;
-					goto fail;
 				}
 			}
 
@@ -809,6 +785,70 @@ public:
 			rc = load_mtp_block(gguf);
 			if (rc != 0)
 				goto fail;
+		}
+
+		/* Validate per-workgroup LDS footprint against RDNA 4 (gfx1201) 64 KiB LDS limit */
+		if (!experts_only_) {
+			constexpr size_t kMaxLdsBytes = 65536u;
+			const bool need_full_lds = has_any_full_ ||
+				(mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention);
+			const bool need_linear_lds = has_any_linear_ ||
+				(mtp_.loaded && mtp_.layer.kind == LayerKind::LinearAttention);
+			const bool need_moe_router_lds = has_any_moe_ ||
+				(mtp_.loaded && mtp_.layer.is_moe);
+			const bool need_qsa_lds = has_any_qsa_ ||
+				(mtp_.loaded && mtp_.layer.has_qsa);
+
+			if (need_full_lds) {
+				const size_t attn_dyn =
+					(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float) + 15u) & ~size_t{15u};
+				const size_t attn_lds = attn_dyn + 16u * sizeof(float); /* sh_m[8] + sh_l[8] */
+				if (attn_lds > kMaxLdsBytes) {
+					std::fprintf(stderr,
+						     "HipBackend: head_dim=%u requires %zu B LDS (max %zu B)\n",
+						     cfg_.head_dim, attn_lds, kMaxLdsBytes);
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
+			if (need_linear_lds) {
+				const size_t dn_dyn =
+					((2u * static_cast<size_t>(cfg_.ssm_key_dim) +
+					  static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float) + 15u) &
+					~size_t{15u};
+				const size_t dn_lds = dn_dyn + 64u * sizeof(float); /* sh_red0[32] + sh_red1[32] */
+				if (dn_lds > kMaxLdsBytes) {
+					std::fprintf(stderr,
+						     "HipBackend: DeltaNet requires %zu B LDS (max %zu B)\n",
+						     dn_lds, kMaxLdsBytes);
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
+			if (need_moe_router_lds) {
+				const size_t router_dyn =
+					(static_cast<size_t>(cfg_.n_experts) * sizeof(float) + 15u) & ~size_t{15u};
+				const size_t router_lds = router_dyn + 64u * sizeof(float); /* sh_red[32] + sh_red2[32] */
+				if (router_lds > kMaxLdsBytes) {
+					std::fprintf(stderr,
+						     "HipBackend: moe_router_topk n_experts=%u requires %zu B LDS (max %zu B)\n",
+						     cfg_.n_experts, router_lds, kMaxLdsBytes);
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
+			if (need_qsa_lds) {
+				const size_t qsa_dyn =
+					(static_cast<size_t>(cfg_.indexer_head_dim) * sizeof(float) + 15u) & ~size_t{15u};
+				const size_t qsa_lds = qsa_dyn + 32u * sizeof(float); /* sh_red[32] */
+				if (qsa_lds > kMaxLdsBytes) {
+					std::fprintf(stderr,
+						     "HipBackend: qsa_pool_keys indexer_head_dim=%u requires %zu B LDS (max %zu B)\n",
+						     cfg_.indexer_head_dim, qsa_lds, kMaxLdsBytes);
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
 		}
 
 		return 0;
@@ -882,8 +922,9 @@ public:
 			const int32_t fill = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
 			std::fill(ple_token_history_.begin(), ple_token_history_.end(), fill);
 		}
-		h_nextn_tokens_ = 0u;
-		mtp_h_tokens_   = 0u;
+		h_nextn_tokens_     = 0u;
+		last_hidden_tokens_ = 0u;
+		mtp_h_tokens_       = 0u;
 		(void)sync();
 	}
 
@@ -1029,8 +1070,11 @@ public:
 					  host_ple_emb_.data() + off_floats,
 					  copy_bytes,
 					  kHipMemcpyHostToDevice);
-			if (rc != 0)
+			if (rc != 0) {
+				if (pl_idx > 0u)
+					(void)sync();
 				return rc;
+			}
 		}
 		return sync();
 	}
@@ -1075,8 +1119,10 @@ public:
 
 		if (cfg_.has_mhc())
 			rc = launch_mhc_broadcast(x_norm_buf_, hidden_buf_, n_tokens);
-		if (rc == 0)
-			h_nextn_tokens_ = 0u;
+		if (rc == 0) {
+			h_nextn_tokens_     = 0u;
+			last_hidden_tokens_ = n_tokens;
+		}
 		return rc;
 	}
 
@@ -1208,8 +1254,10 @@ public:
 
 		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
 		rc = import_f32_buf_from_shared(shared, byte_offset, hidden_buf_, n_elems, wire_f32);
-		if (rc == 0)
-			h_nextn_tokens_ = 0u;
+		if (rc == 0) {
+			h_nextn_tokens_     = 0u;
+			last_hidden_tokens_ = n_tokens;
+		}
 		return rc;
 	}
 
@@ -1305,6 +1353,8 @@ public:
 			return -EINVAL;
 		if (route_offset > info.size || route_bytes > info.size - route_offset)
 			return -EINVAL;
+		if (wire_f32 && (in_offset & 3u) != 0u)
+			return -EINVAL;
 		if (!wire_f32 && (in_offset & 1u) != 0u)
 			return -EINVAL;
 
@@ -1344,12 +1394,16 @@ public:
 		host_moe_weights_.resize(total_tk);
 		rc = memcpy_async(host_moe_ids_.data(), moe_exp_ids_buf_,
 				  total_tk * sizeof(int32_t), kHipMemcpyDeviceToHost);
-		if (rc != 0)
+		if (rc != 0) {
+			(void)sync();
 			return rc;
+		}
 		rc = memcpy_async(host_moe_weights_.data(), moe_exp_weights_buf_,
 				  total_tk * sizeof(float), kHipMemcpyDeviceToHost);
-		if (rc != 0)
+		if (rc != 0) {
+			(void)sync();
 			return rc;
+		}
 		rc = sync();
 		if (rc != 0)
 			return rc;
@@ -1430,6 +1484,8 @@ public:
 				return rc;
 			const size_t out_bytes = out_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 			if (out_offset > info.size || out_bytes > info.size - out_offset)
+				return -EINVAL;
+			if (wire_f32 && (out_offset & 3u) != 0u)
 				return -EINVAL;
 			if (!wire_f32 && (out_offset & 1u) != 0u)
 				return -EINVAL;
@@ -1517,6 +1573,8 @@ public:
 			return -EINVAL;
 		if (route_offset > info.size || route_bytes > info.size - route_offset)
 			return -EINVAL;
+		if (wire_f32 && ((in_offset & 3u) != 0u || (out_offset & 3u) != 0u))
+			return -EINVAL;
 		if (!wire_f32 && ((in_offset & 1u) != 0u || (out_offset & 1u) != 0u))
 			return -EINVAL;
 
@@ -1542,8 +1600,10 @@ public:
 			rc = memcpy_async(moe_exp_weights_buf_,
 					  reinterpret_cast<const void *>(static_cast<uintptr_t>(info.r9700_gpuva + wts_off)),
 					  total_tk * sizeof(float), kHipMemcpyDeviceToDevice);
-			if (rc != 0)
+			if (rc != 0) {
+				(void)sync();
 				return rc;
+			}
 		} else {
 			rc = memcpy_async(moe_exp_ids_buf_, rp + sizeof(MoeRouteHeader),
 					  total_tk * sizeof(int32_t), kHipMemcpyHostToDevice);
@@ -1552,24 +1612,32 @@ public:
 			rc = memcpy_async(moe_exp_weights_buf_,
 					  rp + sizeof(MoeRouteHeader) + total_tk * sizeof(int32_t),
 					  total_tk * sizeof(float), kHipMemcpyHostToDevice);
-			if (rc != 0)
+			if (rc != 0) {
+				(void)sync();
 				return rc;
+			}
 		}
 
 		/* Import x_in -> x_norm_buf_ */
 		rc = enqueue_import_f32_from_shared(info, in_offset, x_norm_buf_, x_elems, wire_f32);
-		if (rc != 0)
+		if (rc != 0) {
+			(void)sync();
 			return rc;
+		}
 
 		/* Execute local expert slice -> proj_buf_ */
 		rc = run_moe_local_experts(lw, n_tokens, proj_buf_);
-		if (rc != 0)
+		if (rc != 0) {
+			(void)sync();
 			return rc;
+		}
 
 		/* Export partial sum -> shared@out_offset and sync */
 		rc = enqueue_export_f32_to_shared(proj_buf_, x_elems, info, out_offset, wire_f32);
-		if (rc != 0)
+		if (rc != 0) {
+			(void)sync();
 			return rc;
+		}
 		return sync();
 	}
 
@@ -1595,14 +1663,23 @@ public:
 		if (h_nextn_buf_ && h_nextn_tokens_ >= n_tokens) {
 			src_buf      = h_nextn_buf_;
 			src_elem_off = static_cast<size_t>(h_nextn_tokens_ - n_tokens) * h_dim;
-		} else if (!cfg_.has_mhc()) {
-			if (!output_norm_w_)
-				return -EINVAL;
-			int rc = launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
-						n_tokens, cfg_.d_model, cfg_.rms_eps);
-			if (rc != 0)
-				return rc;
-			src_buf = x_norm_buf_;
+		} else {
+			const uint32_t row_off = (last_hidden_tokens_ >= n_tokens)
+						 ? (last_hidden_tokens_ - n_tokens) : 0u;
+			if (!cfg_.has_mhc()) {
+				if (!output_norm_w_)
+					return -EINVAL;
+				int rc = launch_rmsnorm(hidden_buf_, row_off * cfg_.d_model,
+							output_norm_w_, x_norm_buf_,
+							n_tokens, cfg_.d_model, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+				src_buf      = x_norm_buf_;
+				src_elem_off = 0u;
+			} else {
+				src_buf      = hidden_buf_;
+				src_elem_off = static_cast<size_t>(row_off) * h_dim;
+			}
 		}
 
 		return export_f32_buf_to_shared(ptr_add_bytes(src_buf, src_elem_off * sizeof(float)),
@@ -2241,25 +2318,35 @@ private:
 		for (auto &lw : layers_)
 			release_layer_weights(lw);
 		layers_.clear();
-		layer_start_    = 0u;
-		layer_end_      = 0u;
-		has_embed_      = false;
-		has_head_       = false;
-		has_any_full_   = false;
-		has_any_linear_ = false;
-		has_any_gate_   = false;
-		has_any_moe_    = false;
-		has_any_shexp_  = false;
-		has_any_qsa_    = false;
-		has_any_ple_    = false;
-		experts_only_   = false;
-		min_qsa_kpool_  = 0u;
-		max_d_ff_       = 0u;
-		max_d_ff_shared_ = 0u;
-		h_nextn_tokens_ = 0u;
-		mtp_h_tokens_   = 0u;
+		layer_start_         = 0u;
+		layer_end_           = 0u;
+		exp_start_           = 0u;
+		exp_end_             = 0u;
+		max_hc_low_rank_     = 0u;
+		has_embed_           = false;
+		has_head_            = false;
+		has_any_full_        = false;
+		has_any_linear_      = false;
+		has_any_gate_        = false;
+		has_any_moe_         = false;
+		has_any_shexp_       = false;
+		has_any_qsa_         = false;
+		has_any_ple_         = false;
+		experts_only_        = false;
+		min_qsa_kpool_       = 0u;
+		max_d_ff_            = 0u;
+		max_d_ff_shared_     = 0u;
+		h_nextn_tokens_      = 0u;
+		last_hidden_tokens_  = 0u;
+		mtp_h_tokens_        = 0u;
 		free_dev(mtp_h_buf_);
-		mtp_h_cap_      = 0u;
+		mtp_h_cap_           = 0u;
+
+		ple_table_data_      = nullptr;
+		ple_table_type_      = GgmlType::Unknown;
+		ple_table_rows_      = 0u;
+		ple_table_row_bytes_ = 0u;
+		ple_table_scale_     = 1.0f;
 
 		free_dev(mtp_.enorm_w);
 		free_dev(mtp_.hnorm_w);
@@ -2295,8 +2382,9 @@ private:
 		states_.clear();
 		release_layer_state(mtp_state_);
 		ple_token_history_.clear();
-		max_seq_len_ = 0u;
-		h_nextn_tokens_ = 0u;
+		max_seq_len_        = 0u;
+		h_nextn_tokens_     = 0u;
+		last_hidden_tokens_ = 0u;
 	}
 
 	void free_history_buffers()
@@ -2486,6 +2574,8 @@ private:
 		free_dev(mtp_eh_buf_);
 		free_dev(mtp_hidden_buf_);
 		scratch_tokens_     = 0u;
+		h_nextn_tokens_     = 0u;
+		last_hidden_tokens_ = 0u;
 		qsa_scores_max_blk_ = 0u;
 		qsa_sel_max_blk_    = 0u;
 	}
@@ -3314,21 +3404,6 @@ private:
 				return rc;
 		}
 
-		const bool per_stream_eh = (cfg_.has_mhc() &&
-					    e_dim == cfg_.d_model &&
-					    h_dim == cfg_.residual_dim() &&
-					    eh->dims[0] == 2u * static_cast<uint64_t>(cfg_.d_model) &&
-					    eh->dims[1] == cfg_.d_model);
-		if ((!per_stream_eh &&
-		     eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
-		     eh->dims[0] != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
-		    (eh->dims[1] != cfg_.d_model && eh->dims[1] != cfg_.residual_dim()))
-			return -EINVAL;
-		if ((rc = upload_matrix_weight(*eh, mtp_.eh_proj)) != 0)
-			return rc;
-		mtp_.enorm_dim = e_dim;
-		mtp_.hnorm_dim = h_dim;
-
 		const TensorView *shn = gguf.find_tensor(blk_pfx + "nextn.shared_head_norm.weight");
 		if (!shn) shn = gguf.find_tensor("nextn.shared_head_norm.weight");
 		if (!shn) shn = gguf.find_tensor("mtp.shared_head_norm.weight");
@@ -3355,6 +3430,22 @@ private:
 				0u, cfg_.n_experts, mtp_.layer);
 		if (rc != 0)
 			return rc;
+
+		const bool mtp_uses_mhc = cfg_.has_mhc() && mtp_.layer.hc_attn.valid;
+		const bool per_stream_eh = (mtp_uses_mhc &&
+					    e_dim == cfg_.d_model &&
+					    h_dim == cfg_.residual_dim() &&
+					    eh->dims[0] == 2u * static_cast<uint64_t>(cfg_.d_model) &&
+					    eh->dims[1] == cfg_.d_model);
+		if ((!per_stream_eh &&
+		     eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
+		     eh->dims[0] != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
+		    (eh->dims[1] != cfg_.d_model && eh->dims[1] != cfg_.residual_dim()))
+			return -EINVAL;
+		if ((rc = upload_matrix_weight(*eh, mtp_.eh_proj)) != 0)
+			return rc;
+		mtp_.enorm_dim = e_dim;
+		mtp_.hnorm_dim = h_dim;
 
 		mtp_.loaded = true;
 		return 0;
@@ -4254,6 +4345,8 @@ private:
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
 			return -EINVAL;
+		if (wire_f32 && (byte_offset & 3u) != 0u)
+			return -EINVAL;
 		if (!wire_f32 && (byte_offset & 1u) != 0u)
 			return -EINVAL;
 
@@ -4299,6 +4392,8 @@ private:
 			return -EINVAL;
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
+			return -EINVAL;
+		if (wire_f32 && (byte_offset & 3u) != 0u)
 			return -EINVAL;
 		if (!wire_f32 && (byte_offset & 1u) != 0u)
 			return -EINVAL;
@@ -4614,7 +4709,6 @@ private:
 
 	/* Model metadata & layer / expert slice */
 	ModelConfig cfg_;
-	ExpertSlice slice_{};
 	uint32_t    layer_start_           = 0u;
 	uint32_t    layer_end_             = 0u;
 	uint32_t    exp_start_             = 0u;
@@ -4625,6 +4719,7 @@ private:
 	uint32_t    max_d_ff_              = 0u;
 	uint32_t    max_d_ff_shared_       = 0u;
 	uint32_t    h_nextn_tokens_        = 0u;
+	uint32_t    last_hidden_tokens_    = 0u;
 	uint32_t    mtp_h_tokens_          = 0u;
 	size_t      mtp_h_cap_             = 0u;
 	size_t      qsa_scores_max_blk_    = 0u;
@@ -4646,7 +4741,6 @@ private:
 	/* Lazy host-mmap PLE table view */
 	const uint8_t       *ple_table_data_      = nullptr;
 	GgmlType             ple_table_type_      = GgmlType::Unknown;
-	uint32_t             ple_table_dim_       = 0u;
 	uint64_t             ple_table_rows_      = 0u;
 	size_t               ple_table_row_bytes_ = 0u;
 	float                ple_table_scale_     = 1.0f;

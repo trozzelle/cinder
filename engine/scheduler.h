@@ -131,6 +131,14 @@ struct RunStats {
 
 using TokenCallback = std::function<void(int32_t token_id, const std::string &piece)>;
 
+/* Auto-placement resolvers (exposed for unit testing). */
+uint32_t resolve_split_layer(const GgufFile &gguf,
+			     const ModelConfig &cfg,
+			     const EngineOptions &opts);
+uint32_t resolve_hip_experts(const GgufFile &gguf,
+			     const ModelConfig &cfg,
+			     const EngineOptions &opts);
+
 class DualGpuEngine {
 public:
 	DualGpuEngine() = default;

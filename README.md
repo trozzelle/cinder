@@ -29,7 +29,7 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
 
 ```sh
 make lib-cinder     # one-time: builds third_party/mac_linuxgpu/build-cinder/libmacamgdu-cinder.a
-make all            # builds probe, smoke, cinderd, cinder-stat, libdrm-mlg, libhsa-runtime64, libcinder_metal, and all C tests
+make all            # builds probe, smoke, cinderd, cinder-stat, libdrm-mlg, libhsa-runtime64, libcinder_metal, cinder-infer, and C/C++ tests
 make radv           # builds Mesa 26.2.4 RADV Vulkan ICD against Cinder libdrm-mlg
 make llama-vulkan   # builds llama.cpp (GGML_VULKAN=ON, Metal/BLAS off)
 make loom-serve     # builds pinned ROCm/hrx-system (libamdf, amdf-info, loom-serve) for macOS arm64
@@ -113,7 +113,7 @@ Pass `--no-loom` to run `cinderd` + telemetry only (e.g., when delegating model 
 - `docs/research/2026-11-radeon-r9700-macos-landscape-and-directions.md` — November 2026 ecosystem survey and research roadmap.
 - `patches/hrx-system/` — pinned `ROCm/hrx-system` macOS arm64 + Cinder KFD/DRM patch (`cinder-macos-arm64.patch`).
 - `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, Stage 2a `libcinder_metal` + `cinder_metal_ring` + HIP/HSA adapters, and live hardware tests (`test_cinder_drm`, `test_cinder_kfd_lx`, `test_cinder_hsa`, `test_cinder_hip`, `test_cinder_metal_dual`).
-- `engine/` — Stage 2b.1 `cinder-infer` dual-GPU GGUF inference engine (`gguf`, `tokenizer`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `main`).
+- `engine/` — Stage 2b.1–2b.2 `cinder-infer` dual-GPU GGUF inference engine (`gguf`, `ggml_dequant`, `model_config`, `tokenizer`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `main`).
 - `scripts/` — build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service management (`cinder-service.sh`), and live hardware validation helpers.
 - `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve` telemetry publisher for Negent Dockr).
-- `tests/` — CPython unit tests for host/telemetry tooling.
+- `tests/` — C/C++ unit, parity, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_parity`, `test_engine_hip_mock`) plus CPython unit tests for host/telemetry tooling.
