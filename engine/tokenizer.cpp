@@ -5,6 +5,7 @@
  * SentencePiece (Llama) tokenizer loaded directly from GGUF metadata.
  */
 #include "tokenizer.h"
+#include "json.h"
 
 #include <algorithm>
 #include <array>
@@ -12,8 +13,10 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <queue>
+#include <sstream>
 
 namespace cinder {
 
@@ -928,6 +931,395 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 	}
 	}
 	return user_prompt;
+}
+
+namespace {
+
+bool read_text_file(const std::string &path, std::string &out)
+{
+	std::ifstream f(path, std::ios::binary);
+	if (!f.is_open())
+		return false;
+	std::ostringstream ss;
+	ss << f.rdbuf();
+	out = ss.str();
+	return true;
+}
+
+std::string join_path(const std::string &dir, const std::string &name)
+{
+	if (dir.empty())
+		return name;
+	if (dir.back() == '/')
+		return dir + name;
+	return dir + "/" + name;
+}
+
+} /* namespace */
+
+int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
+{
+	vocab_.clear();
+	scores_.clear();
+	token_types_.clear();
+	token_to_id_.clear();
+	merge_ranks_.clear();
+	special_tokens_.clear();
+	special_list_.clear();
+	eos_ids_.clear();
+	bos_id_ = -1;
+	eos_id_ = -1;
+	is_gpt2_ = true;
+	add_bos_default_ = false;
+
+	std::string tok_raw;
+	std::string tok_path = join_path(dir_path, "tokenizer.json");
+	if (!read_text_file(tok_path, tok_raw)) {
+		set_err(err, "failed to read " + tok_path);
+		return -ENOENT;
+	}
+
+	JsonValue root;
+	int rc = json_parse(tok_raw, root, err);
+	if (rc != 0 || !root.is_object()) {
+		if (err && err->empty())
+			set_err(err, "invalid tokenizer.json root object");
+		return -EINVAL;
+	}
+
+	const JsonValue *model = root.find("model");
+	if (!model || !model->is_object()) {
+		set_err(err, "tokenizer.json missing model object");
+		return -EINVAL;
+	}
+
+	std::string model_type;
+	if (const JsonValue *mt = model->find("type"); mt && mt->is_string())
+		model_type = mt->as_string();
+	is_gpt2_ = (model_type != "Unigram");
+
+	/* Detect SentencePiece metaspace pre-tokenizer for non-GPT2 BPE/Unigram */
+	if (const JsonValue *pt = root.find("pre_tokenizer"); pt && pt->is_object()) {
+		if (const JsonValue *ptt = pt->find("type"); ptt && ptt->is_string() &&
+		    ptt->as_string() == "Metaspace") {
+			is_gpt2_ = false;
+		}
+	}
+	if (const JsonValue *dec = root.find("decoder"); dec && dec->is_object()) {
+		if (const JsonValue *dt = dec->find("type"); dt && dt->is_string()) {
+			if (dt->as_string() == "ByteLevel")
+				is_gpt2_ = true;
+			else if (dt->as_string() == "Metaspace")
+				is_gpt2_ = false;
+		}
+	}
+
+	int64_t max_id = -1;
+	const JsonValue *vocab = model->find("vocab");
+	if (!vocab) {
+		set_err(err, "tokenizer.json missing model.vocab");
+		return -EINVAL;
+	}
+	if (vocab->is_object()) {
+		for (const auto &kv : vocab->as_object()) {
+			if (kv.second.is_number())
+				max_id = std::max(max_id, kv.second.as_int(-1));
+		}
+	} else if (vocab->is_array()) {
+		max_id = static_cast<int64_t>(vocab->as_array().size()) - 1;
+	} else {
+		set_err(err, "tokenizer.json model.vocab must be object or array");
+		return -EINVAL;
+	}
+
+	const JsonValue *added = root.find("added_tokens");
+	if (added && added->is_array()) {
+		for (const JsonValue &entry : added->as_array()) {
+			if (!entry.is_object())
+				continue;
+			if (const JsonValue *idv = entry.find("id"); idv && idv->is_number())
+				max_id = std::max(max_id, idv->as_int(-1));
+		}
+	}
+
+	if (max_id < 0 || max_id > 4000000) {
+		set_err(err, "invalid tokenizer.json vocabulary size");
+		return -EINVAL;
+	}
+
+	size_t n_vocab = static_cast<size_t>(max_id) + 1u;
+	vocab_.assign(n_vocab, "");
+	scores_.assign(n_vocab, 0.0f);
+	token_types_.assign(n_vocab, 1);
+
+	if (vocab->is_object()) {
+		for (const auto &kv : vocab->as_object()) {
+			if (!kv.second.is_number())
+				continue;
+			int64_t id = kv.second.as_int(-1);
+			if (id < 0 || static_cast<size_t>(id) >= n_vocab)
+				continue;
+			vocab_[static_cast<size_t>(id)] = kv.first;
+			token_to_id_[kv.first] = static_cast<int32_t>(id);
+		}
+	} else {
+		const auto &arr = vocab->as_array();
+		for (size_t i = 0; i < arr.size(); i++) {
+			if (!arr[i].is_array() || arr[i].as_array().empty())
+				continue;
+			const auto &pair = arr[i].as_array();
+			if (!pair[0].is_string())
+				continue;
+			vocab_[i] = pair[0].as_string();
+			token_to_id_[vocab_[i]] = static_cast<int32_t>(i);
+			if (pair.size() >= 2 && pair[1].is_number())
+				scores_[i] = static_cast<float>(pair[1].as_double(0.0));
+		}
+	}
+
+	if (added && added->is_array()) {
+		for (const JsonValue &entry : added->as_array()) {
+			if (!entry.is_object())
+				continue;
+			const JsonValue *idv = entry.find("id");
+			const JsonValue *cv = entry.find("content");
+			if (!idv || !idv->is_number() || !cv || !cv->is_string())
+				continue;
+			int64_t id = idv->as_int(-1);
+			if (id < 0 || static_cast<size_t>(id) >= n_vocab)
+				continue;
+			const std::string &content = cv->as_string();
+			vocab_[static_cast<size_t>(id)] = content;
+			token_to_id_[content] = static_cast<int32_t>(id);
+			bool is_sp = false;
+			if (const JsonValue *sp = entry.find("special"); sp && sp->is_bool())
+				is_sp = sp->as_bool(false);
+			if (is_sp || is_special_pattern(content)) {
+				token_types_[static_cast<size_t>(id)] = 3;
+				if (!content.empty())
+					special_tokens_[content] = static_cast<int32_t>(id);
+			}
+		}
+	}
+
+	/* Also capture any special-looking tokens present in base vocab */
+	for (size_t i = 0; i < vocab_.size(); i++) {
+		if (!vocab_[i].empty() && is_special_pattern(vocab_[i]) &&
+		    special_tokens_.find(vocab_[i]) == special_tokens_.end()) {
+			special_tokens_[vocab_[i]] = static_cast<int32_t>(i);
+		}
+	}
+
+	/* Load BPE merges (handles both "a b" strings and ["a", "b"] 2-element arrays). */
+	if (const JsonValue *merges = model->find("merges"); merges && merges->is_array()) {
+		const auto &marr = merges->as_array();
+		merge_ranks_.reserve(marr.size() * 2u + 16u);
+		uint32_t rank = 0;
+		for (const JsonValue &m : marr) {
+			if (m.is_string()) {
+				const std::string &s = m.as_string();
+				size_t sp = s.find(' ');
+				if (sp != std::string::npos && sp > 0 && sp + 1 < s.size()) {
+					merge_ranks_.emplace(
+						make_merge_key(s.substr(0, sp), s.substr(sp + 1)),
+						rank);
+				}
+			} else if (m.is_array() && m.as_array().size() == 2u &&
+				   m.as_array()[0].is_string() && m.as_array()[1].is_string()) {
+				merge_ranks_.emplace(
+					make_merge_key(m.as_array()[0].as_string(),
+						       m.as_array()[1].as_string()),
+					rank);
+			}
+			rank++;
+		}
+	}
+
+	/* Optional tokenizer_config.json + config.json for BOS/EOS token IDs */
+	auto register_eos_by_str = [&](const std::string &s) {
+		auto it = token_to_id_.find(s);
+		if (it != token_to_id_.end()) {
+			if (eos_id_ < 0)
+				eos_id_ = it->second;
+			eos_ids_.insert(it->second);
+		}
+	};
+
+	std::string tc_raw;
+	if (read_text_file(join_path(dir_path, "tokenizer_config.json"), tc_raw)) {
+		JsonValue tc;
+		if (json_parse(tc_raw, tc, nullptr) == 0 && tc.is_object()) {
+			if (const JsonValue *add_bos = tc.find("add_bos_token");
+			    add_bos && add_bos->is_bool())
+				add_bos_default_ = add_bos->as_bool(false);
+
+			auto extract_tok_str = [](const JsonValue *v, std::string &out) -> bool {
+				if (!v)
+					return false;
+				if (v->is_string()) {
+					out = v->as_string();
+					return !out.empty();
+				}
+				if (v->is_object()) {
+					if (const JsonValue *c = v->find("content"); c && c->is_string()) {
+						out = c->as_string();
+						return !out.empty();
+					}
+				}
+				return false;
+			};
+
+			std::string bos_str, eos_str;
+			if (extract_tok_str(tc.find("bos_token"), bos_str)) {
+				auto it = token_to_id_.find(bos_str);
+				if (it != token_to_id_.end())
+					bos_id_ = it->second;
+			}
+			if (extract_tok_str(tc.find("eos_token"), eos_str))
+				register_eos_by_str(eos_str);
+		}
+	}
+
+	std::string cfg_raw;
+	if (read_text_file(join_path(dir_path, "config.json"), cfg_raw)) {
+		JsonValue cfg;
+		if (json_parse(cfg_raw, cfg, nullptr) == 0 && cfg.is_object()) {
+			auto scan_eos = [&](const JsonValue &obj) {
+				if (const JsonValue *ev = obj.find("eos_token_id")) {
+					if (ev->is_number()) {
+						int32_t id = static_cast<int32_t>(ev->as_int(-1));
+						if (id >= 0) {
+							if (eos_id_ < 0)
+								eos_id_ = id;
+							eos_ids_.insert(id);
+						}
+					} else if (ev->is_array()) {
+						for (const JsonValue &e : ev->as_array()) {
+							if (e.is_number()) {
+								int32_t id = static_cast<int32_t>(e.as_int(-1));
+								if (id >= 0) {
+									if (eos_id_ < 0)
+										eos_id_ = id;
+									eos_ids_.insert(id);
+								}
+							}
+						}
+					}
+				}
+				if (bos_id_ < 0) {
+					if (const JsonValue *bv = obj.find("bos_token_id");
+					    bv && bv->is_number()) {
+						int32_t id = static_cast<int32_t>(bv->as_int(-1));
+						if (id >= 0)
+							bos_id_ = id;
+					}
+				}
+			};
+			scan_eos(cfg);
+			if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object())
+				scan_eos(*tc);
+		}
+	}
+
+	/* Standard stop tokens */
+	const char *kCommonEos[] = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>"};
+	for (const char *s : kCommonEos)
+		register_eos_by_str(s);
+
+	special_list_.reserve(special_tokens_.size());
+	for (const auto &kv : special_tokens_)
+		special_list_.push_back(kv.first);
+	std::sort(special_list_.begin(), special_list_.end(),
+		  [](const std::string &a, const std::string &b) {
+			  return a.size() != b.size() ? a.size() > b.size() : a < b;
+		  });
+
+	return 0;
+}
+
+void Tokenizer::format_messages(ArchKind arch,
+				const std::vector<ChatMessage> &messages,
+				bool add_generation_prompt,
+				bool enable_thinking,
+				std::vector<int32_t> &out_ids,
+				uint32_t *out_system_prefix_len,
+				bool *out_starts_in_think) const
+{
+	out_ids.clear();
+	if (out_system_prefix_len)
+		*out_system_prefix_len = 0u;
+	if (out_starts_in_think)
+		*out_starts_in_think = false;
+
+	const bool is_qwen = (arch == ArchKind::Qwen2 || arch == ArchKind::Qwen3 ||
+			      arch == ArchKind::Qwen35 || arch == ArchKind::Qwen35Moe ||
+			      arch == ArchKind::Qwen4Exp);
+	const bool is_qwen_thinking_arch = (arch == ArchKind::Qwen3 || arch == ArchKind::Qwen35 ||
+					    arch == ArchKind::Qwen35Moe || arch == ArchKind::Qwen4Exp);
+	const bool is_llama3 = (arch == ArchKind::Llama &&
+				token_to_id_.find("<|begin_of_text|>") != token_to_id_.end() &&
+				token_to_id_.find("<|start_header_id|>") != token_to_id_.end());
+
+	auto append_msg = [&](std::string &dst, const ChatMessage &m) {
+		if (is_qwen) {
+			dst += "<|im_start|>";
+			dst += m.role.empty() ? "user" : m.role;
+			dst += "\n";
+			dst += m.content;
+			dst += "<|im_end|>\n";
+		} else if (is_llama3) {
+			dst += "<|start_header_id|>";
+			dst += m.role.empty() ? "user" : m.role;
+			dst += "<|end_header_id|>\n\n";
+			dst += m.content;
+			dst += "<|eot_id|>";
+		} else {
+			if (!m.role.empty()) {
+				dst += m.role;
+				dst += ": ";
+			}
+			dst += m.content;
+			dst += "\n";
+		}
+	};
+
+	size_t sys_end = 0;
+	while (sys_end < messages.size() && messages[sys_end].role == "system")
+		sys_end++;
+
+	std::string sys_part;
+	if (is_llama3)
+		sys_part += "<|begin_of_text|>";
+	for (size_t i = 0; i < sys_end; i++)
+		append_msg(sys_part, messages[i]);
+
+	std::string rest_part;
+	for (size_t i = sys_end; i < messages.size(); i++)
+		append_msg(rest_part, messages[i]);
+
+	if (add_generation_prompt) {
+		if (is_qwen) {
+			rest_part += "<|im_start|>assistant\n";
+			if (is_qwen_thinking_arch && !enable_thinking)
+				rest_part += "<think>\n\n</think>\n\n";
+		} else if (is_llama3) {
+			rest_part += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+		}
+	}
+
+	if (!sys_part.empty() && sys_end > 0) {
+		std::vector<int32_t> sys_ids = encode(sys_part, add_bos_default_ && !is_llama3);
+		if (out_system_prefix_len)
+			*out_system_prefix_len = static_cast<uint32_t>(sys_ids.size());
+		out_ids = std::move(sys_ids);
+		if (!rest_part.empty()) {
+			std::vector<int32_t> rest_ids = encode(rest_part, false);
+			out_ids.insert(out_ids.end(), rest_ids.begin(), rest_ids.end());
+		}
+	} else {
+		std::string full = sys_part + rest_part;
+		out_ids = encode(full, add_bos_default_ && !is_llama3);
+	}
 }
 
 } /* namespace cinder */

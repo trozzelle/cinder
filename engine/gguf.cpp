@@ -6,6 +6,7 @@
  * Qwen3.8-Flash-Next (qwen4exp) checkpoints.
  */
 #include "gguf.h"
+#include "tokenizer.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1706,6 +1707,26 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
+	return 0;
+}
+
+int GgufFile::load_tokenizer(Tokenizer &tok, std::string *err) const
+{
+	return tok.load_from_gguf(*this, err);
+}
+
+int GgufFile::materialize_tensor(const TensorView &tv,
+				 std::vector<uint8_t> & /*scratch*/,
+				 const uint8_t **out_ptr,
+				 size_t *out_nbytes,
+				 std::string *err) const
+{
+	if (!tv.data || tv.nbytes == 0u || !out_ptr || !out_nbytes) {
+		set_err(err, "invalid tensor view in GgufFile::materialize_tensor");
+		return -EINVAL;
+	}
+	*out_ptr = tv.data;
+	*out_nbytes = tv.nbytes;
 	return 0;
 }
 
