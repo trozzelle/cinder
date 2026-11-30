@@ -15,17 +15,19 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
 5. **Stage 1b.3 Track 3b (PASSED 2026-11-28):** Zero-SIP `libhsa-runtime64.0.1.0.dylib` (`src/transport_cinder.cpp` + `src/cinderd_hsa.cpp` over KFD sessions, zero-copy `CPU VA == GPU VA` DART slabs, `16 MiB` SDMA copies, MES AQL queues + scratch, KFD interrupt signal events, and HDP/BAR0 kernarg write support) — passed `build/test_cinder_hsa` (`1.27 GB/s` SDMA, `38.8 µs/pkt` AQL barrier, `HSA_WAIT_STATE_BLOCKED`) AND ran **prebuilt unmodified `Geramy/LSE v0.6.2`** (`libhrx.0.dylib` + `libloomc.0.dylib`, `113` Loom `gfx1201` JIT compiles, `82,828` kernel launches, `65.43 tok/s` on `Qwen3.5-0.8B-4bit`, 0-byte DART leak) live on R9700 with SIP enabled.
 6. **Stage 1b.3 Track 3a (PASSED 2026-11-29):** Native macOS arm64 **`ROCm/hrx-system`** (`libamdf` + IREE AMD GPU HAL + Loom JIT + `loom-serve`, pinned `5fbb30ba` + `patches/hrx-system/cinder-macos-arm64.patch`, zero LLVM/ROCm) over `cinderd` + `libmlg_drm` with SIP enabled — `test_cinder_kfd_lx` `6/6` PASS (`58.0 µs` AQL barrier), `amdf-info --activate --details` PASS (PM4/AQL/SDMA user queues), and live **`thinkingmachines/Inkling-2-Mini` (`UD-Q4_K_XL`, `chat-r9700` preset, `294K` context, 2,118 Loom `gfx1201` entries compiled in `1.39 s`)**: **`111.3 tok/s`** short decode (`+6.2%` vs `104.8 tok/s` Linux R9700 baseline), **`3,346 / 3,746 / 4,781 tok/s`** prefill (`~1k / ~2k / ~8k` docs), **`237.1–243.1 tok/s`** 4-stream aggregate decode (`60.8 tok/s × 4`), `10.76 s` `16.4 GiB` TB5 weight load (`224 MiB` peak DART, `0`-byte leak).
 7. **Stage 1b.3 Track 3c (PASSED 2026-11-29):** Native macOS arm64 **HIP 7 runtime (`libamdhip64.dylib` + `hrx-info`)** from `ROCm/hrx-system` `libhrx` over `libamdf` + `cinderd`, paired with `scripts/cinder-hipcc.sh` (Homebrew LLVM 22 / LLD 22 + extracted ROCm 7.0.51831 headers and device bitcode) — `build/test_cinder_hip` PASS (`hipInit`, `4 MiB` HtoD/DtoH, `gfx1201` HSACO kernel launch), **unmodified TensorFold HIP 7** `hip-gpu-test` **`38/38` PASS** (`166 ms`), `hip-affine-test` **`28/30` PASS** (`0` math/golden mismatches across all 30 tests; the 2 non-blocking stream observer checks reflect `libhrx` synchronous `hipMemcpy` draining the context), and live **`Qwen3.5-0.8B-4bit`** served via `tensorfold-native` (`TENSORFOLD_HIP=build/hip/libamdhip64.dylib`, SIP ON): **`558.6–593.8 tok/s`** decode (`17–37 ms` TTFT, `1.2 s` cold load, `0`-byte DART leak on exit).
-8. **Stage 2 (next):** Zero-copy Metal↔R9700 `IOSurface` DMA (`CINDER_OP_IMPORT_IOSURFACE`) and heterogeneous Apple Silicon (Metal 4) + R9700 (Cinder HIP/HSA) inference — both validating against existing runtimes (TensorFold HIP / `loom-serve`) and evaluating a lean custom dual-GPU inference engine built directly on Metal + Cinder HIP/HSA.
+8. **Stage 2a (PASSED 2026-11-29):** Zero-copy **Apple Silicon Metal 4 ↔ AMD R9700 (`gfx1201`)** shared-memory & cross-GPU handoff fabric (`build/metal/libcinder_metal.dylib` + `cinder_metal_ring` + header-only `cinder_metal_hip.h`/`cinder_metal_hsa.h`, linking only `Metal` + `Foundation`, SIP ON, zero changes to `TinyGPU.app`) — wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs via `newBufferWithBytesNoCopy:` (`zero_copy=1` verified on both HIP 7 `hipHostMallocMapped` and HSA fine-grained host pools, including multi-VMA stitched mappings on macOS 27.2.1). Live M5 Ultra + R9700 verification (`build/test_cinder_metal_dual`): **`16 KiB`–`16 MiB` bit-exact `Metal 4 → R9700 gfx1201 → Metal 4` zero-copy sweep** (`4,194,304/4,194,304` exact in `13.84 ms`, **1.17×–1.49× faster** than staged copy at `256 KiB–16 MiB`), **`371 µs` min / `494–500 µs` median** full dual-GPU ping-pong (`16–64 KiB`), **`2.60 GB/s` sustained bidirectional** overlapped 4-slot ring streaming (`1.06×–1.19×` overlap speedup), **`1,048,576/1,048,576` exact HSA 4 MiB `Metal → R9700 VRAM → Metal` SDMA**, and **`0`-byte DART leak**.
+9. **Stage 2b (next):** Lean custom heterogeneous dual-GPU inference engine built on `libcinder_metal` + Metal 4 + Cinder HIP/HSA, supporting both drafter/prefill + target/decode split and layer/MoE-expert split across Apple Silicon and R9700.
 
 ## Quick Run
 
 ```sh
 make lib-cinder     # one-time: builds third_party/mac_linuxgpu/build-cinder/libmacamgdu-cinder.a
-make all            # builds probe, smoke, cinderd, cinder-stat, libdrm-mlg, test_cinder_drm, test_cinder_kfd_lx, libhsa-runtime64, test_cinder_hsa, test_cinder_hip
+make all            # builds probe, smoke, cinderd, cinder-stat, libdrm-mlg, libhsa-runtime64, libcinder_metal, and all C tests
 make radv           # builds Mesa 26.2.4 RADV Vulkan ICD against Cinder libdrm-mlg
 make llama-vulkan   # builds llama.cpp (GGML_VULKAN=ON, Metal/BLAS off)
 make loom-serve     # builds pinned ROCm/hrx-system (libamdf, amdf-info, loom-serve) for macOS arm64
 make hip            # builds libamdhip64.dylib + hrx-info (build/hip/) and fetches ROCm 7.0.51831 sysroot
+make metal          # builds build/metal/libcinder_metal.dylib (zero-copy Metal <-> R9700 fabric)
 
 ./build/cinderd &
 ./build/cinder-stat             # live GPU temp, power, clocks, VRAM, DART, and clients (--json / --watch)
@@ -34,6 +36,8 @@ make hip            # builds libamdhip64.dylib + hrx-info (build/hip/) and fetch
 ./build/test_cinder_hsa
 ./build/test_cinder_kfd_lx
 ./build/test_cinder_hip
+./build/test_cinder_metal_dual --hip    # live M5 Ultra Metal 4 <-> R9700 zero-copy HIP 7 sweep & ring benchmarks
+./build/test_cinder_metal_dual --hsa    # live M5 Ultra Metal 4 <-> R9700 zero-copy HSA VRAM round-trip
 CINDER_SOCKET=/tmp/cinderd.sock ./build/hip/hrx-info
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
@@ -91,7 +95,7 @@ Pass `--no-loom` to run `cinderd` + telemetry only (e.g., when delegating model 
 - `docs/HARDWARE.md` — verified Negent Dockr TB5, R9700 (`gfx1201`), Mac Studio (`M5 Ultra`), and stock `TinyGPU.app` ABI facts.
 - `docs/research/2026-11-radeon-r9700-macos-landscape-and-directions.md` — November 2026 ecosystem survey and research roadmap.
 - `patches/hrx-system/` — pinned `ROCm/hrx-system` macOS arm64 + Cinder KFD/DRM patch (`cinder-macos-arm64.patch`).
-- `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, and live smoke tests (`test_cinder_drm`, `test_cinder_kfd_lx`, `test_cinder_hsa`, `test_cinder_hip`).
+- `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, Stage 2a `libcinder_metal` + `cinder_metal_ring` + HIP/HSA adapters, and live hardware tests (`test_cinder_drm`, `test_cinder_kfd_lx`, `test_cinder_hsa`, `test_cinder_hip`, `test_cinder_metal_dual`).
 - `scripts/` — build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service management (`cinder-service.sh`), and live hardware validation helpers.
 - `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve` telemetry publisher for Negent Dockr).
 - `tests/` — CPython unit tests for host/telemetry tooling.
