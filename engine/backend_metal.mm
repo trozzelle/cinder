@@ -5,7 +5,7 @@
  * @autoreleasepool, manual retain/release) matching CpuRefBackend across:
  *   - Llama, Qwen2, Qwen3 (full GQA attention)
  *   - Qwen3.5 / Qwen3.6 (hybrid Gated DeltaNet linear + gated full attention)
- *   - GGML types: F32, F16, BF16, Q8_0, Q4_K, Q6_K
+ *   - GGML types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K
  *   - Zero-copy Stage 2a cinder_metal_buf_t hidden & per-layer state transfer
  */
 
@@ -13,6 +13,9 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
+#include "ggml_dequant.h"
+#include "kernels/metal_params.h"
+#include "metal_ops_embedded.inc"
 
 #include <algorithm>
 #include <cerrno>
@@ -22,312 +25,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <mach-o/dyld.h>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace cinder {
 namespace {
-
-/* -------------------------------------------------------------------------- */
-/* Exact kernel parameter structs (matching engine/kernels/metal_ops.metal)   */
-/* -------------------------------------------------------------------------- */
-
-struct EmbedParams {
-	uint32_t n_tokens;
-	uint32_t d_model;
-	uint32_t row_bytes;
-	uint32_t ggml_type;
-};
-
-struct RmsNormParams {
-	uint32_t n_rows;
-	uint32_t dim;
-	float    eps;
-	uint32_t x_elem_offset;
-};
-
-struct MatmulParams {
-	uint32_t n_tokens;
-	uint32_t K;
-	uint32_t R;
-	uint32_t row_bytes;
-	uint32_t has_bias;
-};
-
-struct SplitQGateParams {
-	uint32_t n_tokens;
-	uint32_t n_heads;
-	uint32_t head_dim;
-};
-
-struct RopeParams {
-	uint32_t n_tokens;
-	uint32_t n_heads;
-	uint32_t head_dim;
-	uint32_t rotary_dim;
-	uint32_t pos;
-	float    rope_theta;
-	uint32_t rope_neox;
-};
-
-struct KvWriteParams {
-	uint32_t n_tokens;
-	uint32_t n_kv_heads;
-	uint32_t head_dim;
-	uint32_t pos;
-};
-
-struct AttnParams {
-	uint32_t n_tokens;
-	uint32_t n_heads;
-	uint32_t n_kv_heads;
-	uint32_t head_dim;
-	uint32_t pos;
-	uint32_t has_output_gate;
-	float    scale;
-};
-
-struct ElemParams {
-	uint32_t count;
-};
-
-struct Conv1dParams {
-	uint32_t n_tokens;
-	uint32_t qkv_dim;
-	uint32_t conv_k;
-};
-
-struct DeltaNetParams {
-	uint32_t n_tokens;
-	uint32_t qkv_dim;
-	uint32_t inner_dim;
-	uint32_t k_heads;
-	uint32_t v_heads;
-	uint32_t k_dim;
-	uint32_t v_dim;
-	float    rms_eps;
-};
-
-struct CastWireParams {
-	uint64_t half_offset;
-	uint32_t count;
-	uint32_t pad;
-};
-
-/* -------------------------------------------------------------------------- */
-/* CPU dequant helpers for 1D norm / bias / conv1d weight upload              */
-/* -------------------------------------------------------------------------- */
-
-inline uint16_t read_u16_le(const uint8_t *p)
-{
-	return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-				     (static_cast<uint16_t>(p[1]) << 8));
-}
-
-inline float f16_to_f32(uint16_t h)
-{
-	uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-	uint32_t exp  = (h >> 10) & 0x1Fu;
-	uint32_t mant = h & 0x3FFu;
-	uint32_t bits = 0u;
-
-	if (exp == 0u) {
-		if (mant == 0u) {
-			bits = sign;
-		} else {
-			int32_t e = 1;
-			while ((mant & 0x400u) == 0u) {
-				mant <<= 1;
-				e--;
-			}
-			mant &= 0x3FFu;
-			bits = sign | (static_cast<uint32_t>(e + 112) << 23) | (mant << 13);
-		}
-	} else if (exp == 31u) {
-		bits = sign | 0x7F800000u | (mant << 13);
-	} else {
-		bits = sign | ((exp + 112u) << 23) | (mant << 13);
-	}
-
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-inline float bf16_to_f32(uint16_t b)
-{
-	uint32_t bits = static_cast<uint32_t>(b) << 16;
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
-{
-	if (j < 4) {
-		d = static_cast<uint8_t>(q[j] & 63u);
-		m = static_cast<uint8_t>(q[j + 4] & 63u);
-	} else {
-		d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
-		m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-	}
-}
-
-void dequantize_row_cpu(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *out)
-{
-	switch (type) {
-	case GgmlType::F32:
-		std::memcpy(out, row_ptr, static_cast<size_t>(ne0) * sizeof(float));
-		return;
-	case GgmlType::F16:
-		for (uint64_t i = 0; i < ne0; i++)
-			out[i] = f16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return;
-	case GgmlType::BF16:
-		for (uint64_t i = 0; i < ne0; i++)
-			out[i] = bf16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return;
-	case GgmlType::Q8_0: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 34u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			float *dst = out + b * 32u;
-			for (int i = 0; i < 32; i++)
-				dst[i] = d * static_cast<float>(qs[i]);
-		}
-		return;
-	}
-	case GgmlType::Q4_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 144u;
-			const float d    = f16_to_f32(read_u16_le(blk));
-			const float dmin = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qs     = blk + 16u;
-			float *dst = out + b * 256u;
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2 * j,     scales, sc0, m0);
-				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				float *y = dst + j * 64;
-				for (int l = 0; l < 32; l++)
-					y[l] = d1 * static_cast<float>(q[l] & 0x0Fu) - min1;
-				for (int l = 0; l < 32; l++)
-					y[32 + l] = d2 * static_cast<float>(q[l] >> 4) - min2;
-			}
-		}
-		return;
-	}
-	case GgmlType::Q5_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk    = row_ptr + b * 176u;
-			const float d         = f16_to_f32(read_u16_le(blk));
-			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qh     = blk + 16u;
-			const uint8_t *qs     = blk + 48u;
-			float *dst = out + b * 256u;
-			uint8_t u1 = 1u, u2 = 2u;
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2 * j,     scales, sc0, m0);
-				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				float *y = dst + j * 64;
-				for (int l = 0; l < 32; l++)
-					y[l] = d1 * static_cast<float>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u)) - min1;
-				for (int l = 0; l < 32; l++)
-					y[32 + l] = d2 * static_cast<float>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u)) - min2;
-				u1 <<= 2;
-				u2 <<= 2;
-			}
-		}
-		return;
-	}
-	case GgmlType::Q6_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 210u;
-			const uint8_t *ql = blk;
-			const uint8_t *qh = blk + 128u;
-			const auto *sc = reinterpret_cast<const int8_t *>(blk + 192u);
-			const float d = f16_to_f32(read_u16_le(blk + 208u));
-			float *dst = out + b * 256u;
-			for (int n = 0; n < 2; n++) {
-				const uint8_t *qlp = ql + n * 64;
-				const uint8_t *qhp = qh + n * 32;
-				const int8_t  *scp = sc + n * 8;
-				float *y = dst + n * 128;
-				for (int l = 0; l < 32; l++) {
-					const int is = l / 16;
-					const int q1 = static_cast<int>((qlp[l + 0] & 0x0Fu) |
-									(((qhp[l] >> 0) & 3u) << 4)) - 32;
-					const int q2 = static_cast<int>((qlp[l + 32] & 0x0Fu) |
-									(((qhp[l] >> 2) & 3u) << 4)) - 32;
-					const int q3 = static_cast<int>((qlp[l + 0] >> 4) |
-									(((qhp[l] >> 4) & 3u) << 4)) - 32;
-					const int q4 = static_cast<int>((qlp[l + 32] >> 4) |
-									(((qhp[l] >> 6) & 3u) << 4)) - 32;
-					y[l + 0]  = d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1);
-					y[l + 32] = d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2);
-					y[l + 64] = d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3);
-					y[l + 96] = d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4);
-				}
-			}
-		}
-		return;
-	}
-	default:
-		std::memset(out, 0, static_cast<size_t>(ne0) * sizeof(float));
-		return;
-	}
-}
-
-int load_tensor_f32_cpu(const TensorView *tv, std::vector<float> &out)
-{
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
-		return -EINVAL;
-	const uint64_t ne0 = tv->dims[0];
-	const uint64_t nelements = tv->nelements();
-	if (ne0 == 0u || (nelements % ne0) != 0u)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, ne0);
-	const uint64_t nrows = nelements / ne0;
-	if (row_bytes == 0u || nrows * row_bytes > tv->nbytes)
-		return -EINVAL;
-
-	out.resize(static_cast<size_t>(nelements));
-	for (uint64_t r = 0; r < nrows; r++)
-		dequantize_row_cpu(tv->type, tv->data + r * row_bytes, ne0, out.data() + r * ne0);
-	return 0;
-}
-
-int validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out)
-{
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
-		return -EINVAL;
-	if (tv->ndims < 2u || tv->dims[0] != expected_in || tv->dims[1] != expected_out)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, tv->dims[0]);
-	if (row_bytes == 0u || tv->dims[1] * row_bytes > tv->nbytes)
-		return -EINVAL;
-	return 0;
-}
 
 inline size_t align16(size_t n)
 {
@@ -361,34 +68,49 @@ bool read_file_to_string(const std::string &path, std::string &out)
 	return !out.empty();
 }
 
-std::string load_metal_kernel_source(std::string &resolved_path)
+std::string executable_dir()
 {
-	std::vector<std::string> candidates;
+	uint32_t sz = 0u;
+	(void)_NSGetExecutablePath(nullptr, &sz);
+	if (sz == 0u)
+		return {};
+	std::string buf(sz, '\0');
+	if (_NSGetExecutablePath(buf.data(), &sz) != 0)
+		return {};
+	buf.resize(std::strlen(buf.c_str()));
+	char resolved[PATH_MAX];
+	if (::realpath(buf.c_str(), resolved) != nullptr)
+		buf = resolved;
+	const size_t slash = buf.find_last_of('/');
+	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
+}
 
-	const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
-	if (env_path && env_path[0] != '\0')
-		candidates.emplace_back(env_path);
+std::string inline_metal_params_if_needed(const std::string &src, const std::string &source_path)
+{
+	const std::string needle = "#include \"metal_params.h\"";
+	const size_t pos = src.find(needle);
+	if (pos == std::string::npos)
+		return src;
+	const size_t slash = source_path.find_last_of('/');
+	const std::string params_path =
+		(slash != std::string::npos)
+			? (source_path.substr(0, slash) + "/metal_params.h")
+			: std::string("metal_params.h");
+	std::string hdr;
+	if (!read_file_to_string(params_path, hdr))
+		return src;
+	std::string merged;
+	merged.reserve(src.size() + hdr.size());
+	merged.append(src, 0, pos);
+	merged.append(hdr);
+	merged.append(src, pos + needle.size(), std::string::npos);
+	return merged;
+}
 
-	candidates.emplace_back("engine/kernels/metal_ops.metal");
-	candidates.emplace_back("../engine/kernels/metal_ops.metal");
-	candidates.emplace_back("../../engine/kernels/metal_ops.metal");
-
-	/* Compile-time path relative to this source file */
-	std::string self_path(__FILE__);
-	size_t slash = self_path.find_last_of('/');
-	if (slash != std::string::npos)
-		candidates.emplace_back(self_path.substr(0, slash) + "/kernels/metal_ops.metal");
-	else
-		candidates.emplace_back("kernels/metal_ops.metal");
-
-	std::string src;
-	for (const auto &p : candidates) {
-		if (read_file_to_string(p, src)) {
-			resolved_path = p;
-			return src;
-		}
-	}
-	return {};
+bool ends_with(const std::string &s, const char *suffix)
+{
+	const size_t n = std::strlen(suffix);
+	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -617,6 +339,32 @@ public:
 					goto fail;
 			}
 
+			{
+				const NSUInteger max_tg_mem = [device_ maxThreadgroupMemoryLength];
+				if (has_any_full_) {
+					const size_t attn_tg = align16(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+					if (attn_tg > static_cast<size_t>(max_tg_mem)) {
+						std::fprintf(stderr,
+							     "MetalBackend: head_dim=%u requires %zu B threadgroup memory (max %zu B)\n",
+							     cfg_.head_dim, attn_tg, static_cast<size_t>(max_tg_mem));
+						rc = -EINVAL;
+						goto fail;
+					}
+				}
+				if (has_any_linear_) {
+					const size_t dn_tg = align16(
+						(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
+						 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
+					if (dn_tg > static_cast<size_t>(max_tg_mem)) {
+						std::fprintf(stderr,
+							     "MetalBackend: DeltaNet requires %zu B threadgroup memory (max %zu B)\n",
+							     dn_tg, static_cast<size_t>(max_tg_mem));
+						rc = -EINVAL;
+						goto fail;
+					}
+				}
+			}
+
 			return 0;
 
 		fail:
@@ -789,6 +537,11 @@ public:
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil)
 			return -EINVAL;
+		if (static_cast<uint64_t>(n_tokens) * cfg_.d_model > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.d_ff > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.n_heads * cfg_.head_dim >
+			    std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
 		if (layer_start == layer_end)
 			return 0;
 
@@ -892,9 +645,14 @@ public:
 		if (rc != 0 || !info.mtl_buffer)
 			return rc != 0 ? rc : -EIO;
 
-		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const uint64_t n_elems64 = static_cast<uint64_t>(n_tokens) * cfg_.d_model;
+		if (n_elems64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const size_t n_elems = static_cast<size_t>(n_elems64);
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
+			return -EINVAL;
+		if (wire_f32 && ((byte_offset & 3u) != 0u || (n_bytes & 3u) != 0u))
 			return -EINVAL;
 		if (!wire_f32 && (byte_offset & 1u) != 0u)
 			return -EINVAL;
@@ -949,9 +707,14 @@ public:
 		if (rc != 0 || !info.mtl_buffer)
 			return rc != 0 ? rc : -EIO;
 
-		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const uint64_t n_elems64 = static_cast<uint64_t>(n_tokens) * cfg_.d_model;
+		if (n_elems64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const size_t n_elems = static_cast<size_t>(n_elems64);
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
+			return -EINVAL;
+		if (wire_f32 && ((byte_offset & 3u) != 0u || (n_bytes & 3u) != 0u))
 			return -EINVAL;
 		if (!wire_f32 && (byte_offset & 1u) != 0u)
 			return -EINVAL;
@@ -999,19 +762,7 @@ public:
 
 	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const override
 	{
-		if (layer >= cfg_.n_layers)
-			return 0u;
-		if (cfg_.layer_kind(layer) == LayerKind::FullAttention) {
-			return 2u * static_cast<size_t>(n_tokens) *
-			       cfg_.n_kv_heads * cfg_.head_dim * sizeof(uint16_t);
-		}
-		const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-					 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-					 : 0u;
-		const size_t conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
-		const size_t s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
-				       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
-		return (conv_elems + s_elems) * sizeof(float);
+		return cfg_.layer_state_bytes(layer, n_tokens);
 	}
 
 	int export_layer_state(uint32_t layer,
@@ -1034,15 +785,18 @@ public:
 
 	int sync() override
 	{
-		int rc = 0;
+		int rc = pending_error_ ? -EIO : 0;
+		pending_error_ = false;
 		@autoreleasepool {
-			if (last_cb_ != nil) {
-				[last_cb_ waitUntilCompleted];
-				if ([last_cb_ status] != MTLCommandBufferStatusCompleted)
+			for (id<MTLCommandBuffer> cb : pending_cbs_) {
+				if (cb == nil)
+					continue;
+				[cb waitUntilCompleted];
+				if ([cb status] != MTLCommandBufferStatusCompleted)
 					rc = -EIO;
-				[last_cb_ release];
-				last_cb_ = nil;
+				[cb release];
 			}
+			pending_cbs_.clear();
 		}
 		return rc;
 	}
@@ -1051,6 +805,37 @@ private:
 	/* ------------------------------------------------------------------ */
 	/* Pipeline compilation & teardown                                    */
 	/* ------------------------------------------------------------------ */
+
+	struct PsoSpec {
+		const char *name;
+		id<MTLComputePipelineState> MetalBackend::*slot;
+	};
+
+	static const std::vector<PsoSpec> &pso_table()
+	{
+		static const std::vector<PsoSpec> kTable = {
+			{"embed_lookup",             &MetalBackend::pso_embed_},
+			{"rmsnorm",                  &MetalBackend::pso_rmsnorm_},
+			{"matmul_f32",               &MetalBackend::pso_matmul_f32_},
+			{"matmul_f16",               &MetalBackend::pso_matmul_f16_},
+			{"matmul_bf16",              &MetalBackend::pso_matmul_bf16_},
+			{"matmul_q8_0",              &MetalBackend::pso_matmul_q8_0_},
+			{"matmul_q4_k",              &MetalBackend::pso_matmul_q4_k_},
+			{"matmul_q5_k",              &MetalBackend::pso_matmul_q5_k_},
+			{"matmul_q6_k",              &MetalBackend::pso_matmul_q6_k_},
+			{"split_q_gate",             &MetalBackend::pso_split_q_},
+			{"rope_apply",               &MetalBackend::pso_rope_},
+			{"kv_cache_write",           &MetalBackend::pso_kv_write_},
+			{"gqa_attention",            &MetalBackend::pso_gqa_attn_},
+			{"swiglu_mul",               &MetalBackend::pso_swiglu_},
+			{"add_residual",             &MetalBackend::pso_add_res_},
+			{"deltanet_conv1d_silu",     &MetalBackend::pso_conv1d_},
+			{"deltanet_recurrence_norm", &MetalBackend::pso_deltanet_},
+			{"pack_fp32_to_fp16",        &MetalBackend::pso_pack_f16_},
+			{"unpack_fp16_to_fp32",      &MetalBackend::pso_unpack_f16_},
+		};
+		return kTable;
+	}
 
 	id<MTLComputePipelineState> make_pso(const char *fn_name)
 	{
@@ -1072,59 +857,96 @@ private:
 		return pso;
 	}
 
-	int compile_pipelines()
+	int load_metallib_file(const std::string &path)
 	{
-		std::string resolved_path;
-		std::string src = load_metal_kernel_source(resolved_path);
-		if (src.empty()) {
-			std::fprintf(stderr,
-				     "MetalBackend: could not locate engine/kernels/metal_ops.metal "
-				     "(set CINDER_METAL_KERNELS_PATH to override)\n");
-			return -ENOENT;
+		NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
+		if (ns_path == nil)
+			return -EINVAL;
+		NSURL *url = [NSURL fileURLWithPath:ns_path];
+		if (url == nil)
+			return -EINVAL;
+		NSError *err = nil;
+		library_ = [device_ newLibraryWithURL:url error:&err];
+		if (library_ == nil) {
+			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
+						      : "metallib load failed";
+			std::fprintf(stderr, "MetalBackend: loading %s failed: %s\n",
+				     path.c_str(), desc);
+			return -EINVAL;
 		}
+		return 0;
+	}
 
+	int compile_msl_source(const std::string &src, const std::string &label)
+	{
 		NSString *ns_src = [NSString stringWithUTF8String:src.c_str()];
 		if (ns_src == nil)
 			return -EINVAL;
-
 		NSError *err = nil;
 		library_ = [device_ newLibraryWithSource:ns_src options:nil error:&err];
 		if (library_ == nil) {
 			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
 						      : "Metal library compile failed";
 			std::fprintf(stderr, "MetalBackend: compiling %s failed:\n%s\n",
-				     resolved_path.c_str(), desc);
+				     label.c_str(), desc);
 			return -EINVAL;
 		}
+		return 0;
+	}
 
-		pso_embed_       = make_pso("embed_lookup");
-		pso_rmsnorm_     = make_pso("rmsnorm");
-		pso_matmul_f32_  = make_pso("matmul_f32");
-		pso_matmul_f16_  = make_pso("matmul_f16");
-		pso_matmul_bf16_ = make_pso("matmul_bf16");
-		pso_matmul_q8_0_ = make_pso("matmul_q8_0");
-		pso_matmul_q4_k_ = make_pso("matmul_q4_k");
-		pso_matmul_q5_k_ = make_pso("matmul_q5_k");
-		pso_matmul_q6_k_ = make_pso("matmul_q6_k");
-		pso_split_q_     = make_pso("split_q_gate");
-		pso_rope_        = make_pso("rope_apply");
-		pso_kv_write_    = make_pso("kv_cache_write");
-		pso_gqa_attn_    = make_pso("gqa_attention");
-		pso_swiglu_      = make_pso("swiglu_mul");
-		pso_add_res_     = make_pso("add_residual");
-		pso_conv1d_      = make_pso("deltanet_conv1d_silu");
-		pso_deltanet_    = make_pso("deltanet_recurrence_norm");
-		pso_pack_f16_    = make_pso("pack_fp32_to_fp16");
-		pso_unpack_f16_  = make_pso("unpack_fp16_to_fp32");
+	int compile_pipelines()
+	{
+		int rc = -ENOENT;
+		const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
+		if (env_path && env_path[0] != '\0') {
+			std::string p(env_path);
+			if (ends_with(p, ".metallib")) {
+				rc = load_metallib_file(p);
+			} else {
+				std::string src;
+				if (!read_file_to_string(p, src)) {
+					std::fprintf(stderr,
+						     "MetalBackend: failed reading CINDER_METAL_KERNELS_PATH '%s'\n",
+						     p.c_str());
+					return -ENOENT;
+				}
+				src = inline_metal_params_if_needed(src, p);
+				rc = compile_msl_source(src, p);
+			}
+			if (rc != 0)
+				return rc;
+		} else {
+			/* 1. Try precompiled .metallib relative to executable */
+			const std::string exe_dir = executable_dir();
+			if (!exe_dir.empty()) {
+				const std::string lib_candidates[] = {
+					exe_dir + "/engine/metal_ops.metallib",
+					exe_dir + "/metal_ops.metallib",
+				};
+				for (const auto &p : lib_candidates) {
+					if (access(p.c_str(), R_OK) == 0 &&
+					    load_metallib_file(p) == 0) {
+						rc = 0;
+						break;
+					}
+				}
+			}
+			/* 2. Fallback to compiled-in MSL source (CWD-independent) */
+			if (rc != 0) {
+				std::string embedded(kEmbeddedMetalOpsSource,
+						     sizeof(kEmbeddedMetalOpsSource) - 1u);
+				rc = compile_msl_source(embedded, "<embedded metal_ops.metal>");
+				if (rc != 0)
+					return rc;
+			}
+		}
 
-		if (!pso_embed_ || !pso_rmsnorm_ ||
-		    !pso_matmul_f32_ || !pso_matmul_f16_ || !pso_matmul_bf16_ ||
-		    !pso_matmul_q8_0_ || !pso_matmul_q4_k_ || !pso_matmul_q5_k_ || !pso_matmul_q6_k_ ||
-		    !pso_split_q_ || !pso_rope_ || !pso_kv_write_ || !pso_gqa_attn_ ||
-		    !pso_swiglu_ || !pso_add_res_ || !pso_conv1d_ || !pso_deltanet_ ||
-		    !pso_pack_f16_ || !pso_unpack_f16_) {
-			release_pipelines();
-			return -EINVAL;
+		for (const auto &spec : pso_table()) {
+			this->*(spec.slot) = make_pso(spec.name);
+			if (this->*(spec.slot) == nil) {
+				release_pipelines();
+				return -EINVAL;
+			}
 		}
 
 		return 0;
@@ -1132,25 +954,8 @@ private:
 
 	void release_pipelines()
 	{
-		release_pso(pso_embed_);
-		release_pso(pso_rmsnorm_);
-		release_pso(pso_matmul_f32_);
-		release_pso(pso_matmul_f16_);
-		release_pso(pso_matmul_bf16_);
-		release_pso(pso_matmul_q8_0_);
-		release_pso(pso_matmul_q4_k_);
-		release_pso(pso_matmul_q5_k_);
-		release_pso(pso_matmul_q6_k_);
-		release_pso(pso_split_q_);
-		release_pso(pso_rope_);
-		release_pso(pso_kv_write_);
-		release_pso(pso_gqa_attn_);
-		release_pso(pso_swiglu_);
-		release_pso(pso_add_res_);
-		release_pso(pso_conv1d_);
-		release_pso(pso_deltanet_);
-		release_pso(pso_pack_f16_);
-		release_pso(pso_unpack_f16_);
+		for (const auto &spec : pso_table())
+			release_pso(this->*(spec.slot));
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1202,7 +1007,7 @@ private:
 	int upload_f32_tensor(const TensorView *tv, size_t expected_elems, id<MTLBuffer> &out_buf)
 	{
 		std::vector<float> tmp;
-		int rc = load_tensor_f32_cpu(tv, tmp);
+		int rc = load_tensor_f32(tv, tmp);
 		if (rc != 0)
 			return rc;
 		if (expected_elems > 0u && tmp.size() != expected_elems)
@@ -1256,6 +1061,13 @@ private:
 			release_weight(lw.ffn_down);
 		}
 		layers_.clear();
+		layer_start_    = 0u;
+		layer_end_      = 0u;
+		has_embed_      = false;
+		has_head_       = false;
+		has_any_full_   = false;
+		has_any_linear_ = false;
+		has_any_gate_   = false;
 	}
 
 	void clear_state()
@@ -1272,7 +1084,7 @@ private:
 		max_seq_len_ = 0u;
 	}
 
-	void clear_scratch()
+	void clear_token_scratch()
 	{
 		release_buf(token_ids_buf_);
 		release_buf(hidden_buf_);
@@ -1292,9 +1104,14 @@ private:
 		release_buf(lin_y_buf_);
 		release_buf(ffn_gate_buf_);
 		release_buf(ffn_up_buf_);
-		release_buf(logits_buf_);
 		scratch_tokens_ = 0u;
-		logits_cap_     = 0u;
+	}
+
+	void clear_scratch()
+	{
+		clear_token_scratch();
+		release_buf(logits_buf_);
+		logits_cap_ = 0u;
 	}
 
 	int ensure_scratch(uint32_t n_tokens)
@@ -1313,38 +1130,20 @@ private:
 		const size_t kv_dim = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
 		@autoreleasepool {
-			release_buf(token_ids_buf_);
-			release_buf(hidden_buf_);
-			release_buf(x_norm_buf_);
-			release_buf(proj_buf_);
-			release_buf(q_raw_buf_);
-			release_buf(q_buf_);
-			release_buf(gate_buf_);
-			release_buf(k_buf_);
-			release_buf(v_buf_);
-			release_buf(attn_out_buf_);
-			release_buf(lin_qkv_buf_);
-			release_buf(lin_qkv_conv_buf_);
-			release_buf(lin_z_buf_);
-			release_buf(lin_a_buf_);
-			release_buf(lin_b_buf_);
-			release_buf(lin_y_buf_);
-			release_buf(ffn_gate_buf_);
-			release_buf(ffn_up_buf_);
-			scratch_tokens_ = 0u;
+			clear_token_scratch();
 
 			token_ids_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * sizeof(int32_t));
 			hidden_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * d * sizeof(float));
 			x_norm_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * d * sizeof(float));
 			proj_buf_      = alloc_shared_buf(static_cast<size_t>(cap) * d * sizeof(float));
 			if (!token_ids_buf_ || !hidden_buf_ || !x_norm_buf_ || !proj_buf_)
-				return -ENOMEM;
+				goto oom;
 
 			if (d_ff > 0u && !layers_.empty()) {
 				ffn_gate_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * d_ff * sizeof(float));
 				ffn_up_buf_   = alloc_shared_buf(static_cast<size_t>(cap) * d_ff * sizeof(float));
 				if (!ffn_gate_buf_ || !ffn_up_buf_)
-					return -ENOMEM;
+					goto oom;
 			}
 
 			if (has_any_full_) {
@@ -1354,12 +1153,12 @@ private:
 				v_buf_        = alloc_shared_buf(static_cast<size_t>(cap) * kv_dim * sizeof(float));
 				attn_out_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * q_dim * sizeof(float));
 				if (!q_raw_buf_ || !k_buf_ || !v_buf_ || !attn_out_buf_)
-					return -ENOMEM;
+					goto oom;
 				if (has_any_gate_) {
 					q_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * q_dim * sizeof(float));
 					gate_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * q_dim * sizeof(float));
 					if (!q_buf_ || !gate_buf_)
-						return -ENOMEM;
+						goto oom;
 				}
 			}
 
@@ -1375,12 +1174,16 @@ private:
 				lin_y_buf_        = alloc_shared_buf(static_cast<size_t>(cap) * inner_d * sizeof(float));
 				if (!lin_qkv_buf_ || !lin_qkv_conv_buf_ || !lin_z_buf_ ||
 				    !lin_a_buf_ || !lin_b_buf_ || !lin_y_buf_)
-					return -ENOMEM;
+					goto oom;
 			}
 
 			scratch_tokens_ = cap;
+			return 0;
+
+		oom:
+			clear_token_scratch();
+			return -ENOMEM;
 		}
-		return 0;
 	}
 
 	int ensure_logits_buf(size_t needed_bytes)
@@ -1534,26 +1337,10 @@ private:
 			    (rc = upload_f32_tensor(snorm, cfg_.ssm_val_dim, lw.ssm_norm_w)) != 0)
 				return rc;
 
-			std::vector<float> conv_raw;
-			if (load_tensor_f32_cpu(conv, conv_raw) != 0 ||
-			    conv_raw.size() != static_cast<size_t>(cfg_.ssm_conv_kernel) * cfg_.ssm_qkv_dim)
-				return -EINVAL;
-
 			std::vector<float> conv_ordered;
-			if (conv->dims[0] == cfg_.ssm_conv_kernel) {
-				conv_ordered = std::move(conv_raw);
-			} else if (conv->dims[0] == cfg_.ssm_qkv_dim &&
-				   conv->dims[1] == cfg_.ssm_conv_kernel) {
-				conv_ordered.resize(conv_raw.size());
-				for (uint32_t c = 0; c < cfg_.ssm_qkv_dim; c++) {
-					for (uint32_t m = 0; m < cfg_.ssm_conv_kernel; m++) {
-						conv_ordered[static_cast<size_t>(c) * cfg_.ssm_conv_kernel + m] =
-							conv_raw[static_cast<size_t>(m) * cfg_.ssm_qkv_dim + c];
-					}
-				}
-			} else {
+			if (load_conv1d_weight_f32(conv, cfg_.ssm_conv_kernel, cfg_.ssm_qkv_dim,
+						   conv_ordered) != 0)
 				return -EINVAL;
-			}
 
 			lw.ssm_conv1d_w = upload_raw_buf(conv_ordered.data(),
 							 conv_ordered.size() * sizeof(float));
@@ -1583,25 +1370,38 @@ private:
 	/* Command buffer tracking helpers                                    */
 	/* ------------------------------------------------------------------ */
 
+	void prune_completed_cbs()
+	{
+		size_t write_idx = 0u;
+		for (size_t i = 0; i < pending_cbs_.size(); i++) {
+			id<MTLCommandBuffer> cb = pending_cbs_[i];
+			if (cb == nil)
+				continue;
+			const MTLCommandBufferStatus st = [cb status];
+			if (st == MTLCommandBufferStatusCompleted ||
+			    st == MTLCommandBufferStatusError) {
+				if (st == MTLCommandBufferStatusError)
+					pending_error_ = true;
+				[cb release];
+			} else {
+				pending_cbs_[write_idx++] = cb;
+			}
+		}
+		pending_cbs_.resize(write_idx);
+	}
+
 	void track_cb(id<MTLCommandBuffer> cb)
 	{
-		if (last_cb_ != nil) {
-			[last_cb_ release];
-			last_cb_ = nil;
-		}
+		prune_completed_cbs();
 		if (cb != nil)
-			last_cb_ = [cb retain];
+			pending_cbs_.push_back([cb retain]);
 	}
 
 	int commit_and_wait(id<MTLCommandBuffer> cb)
 	{
 		[cb commit];
-		[cb waitUntilCompleted];
-		if (last_cb_ != nil) {
-			[last_cb_ release];
-			last_cb_ = nil;
-		}
-		return ([cb status] == MTLCommandBufferStatusCompleted) ? 0 : -EIO;
+		track_cb(cb);
+		return sync();
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1969,12 +1769,41 @@ private:
 		const size_t need = layer_state_bytes(layer, n_tokens);
 		if (byte_offset > info.size || need > info.size - byte_offset)
 			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
+			return -EINVAL;
 
 		if (lw.kind == LayerKind::FullAttention) {
 			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 				return -EINVAL;
 			if (n_tokens == 0u)
 				return sync();
+
+			const size_t stride     = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+			const size_t half_bytes = static_cast<size_t>(n_tokens) * stride * sizeof(uint16_t);
+			const size_t kv_off     = static_cast<size_t>(pos_start) * stride * sizeof(uint16_t);
+			/*
+			 * macOS MTLBlitCommandEncoder requires 4-byte aligned offsets and sizes.
+			 * For odd (n_tokens * n_kv_heads * head_dim) FP16 slices, fall back to
+			 * synced CPU memcpy on MTLResourceStorageModeShared buffers.
+			 */
+			if (half_bytes > 0u && ((kv_off & 3u) != 0u || (half_bytes & 3u) != 0u)) {
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				if (!info.cpu_ptr)
+					return -EINVAL;
+				auto *shared_p = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
+				auto *k_p      = static_cast<uint8_t *>([st.k_cache contents]) + kv_off;
+				auto *v_p      = static_cast<uint8_t *>([st.v_cache contents]) + kv_off;
+				if (is_export) {
+					std::memcpy(shared_p, k_p, half_bytes);
+					std::memcpy(shared_p + half_bytes, v_p, half_bytes);
+				} else {
+					std::memcpy(k_p, shared_p, half_bytes);
+					std::memcpy(v_p, shared_p + half_bytes, half_bytes);
+				}
+				return 0;
+			}
 		}
 
 		@autoreleasepool {
@@ -2062,11 +1891,12 @@ private:
 	bool                owns_mctx_ = false;
 	std::string         device_name_;
 
-	id<MTLDevice>        device_   = nil;
-	id<MTLCommandQueue>  queue_    = nil;
-	id<MTLLibrary>       library_  = nil;
-	id<MTLCommandBuffer> last_cb_  = nil;
-	id<MTLBuffer>        dummy_buf_ = nil;
+	id<MTLDevice>                    device_        = nil;
+	id<MTLCommandQueue>              queue_         = nil;
+	id<MTLLibrary>                   library_       = nil;
+	std::vector<id<MTLCommandBuffer>> pending_cbs_;
+	bool                             pending_error_ = false;
+	id<MTLBuffer>                    dummy_buf_     = nil;
 
 	/* Compiled compute pipelines */
 	id<MTLComputePipelineState> pso_embed_       = nil;

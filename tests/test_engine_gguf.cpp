@@ -363,7 +363,7 @@ void test_qwen3_gguf_and_all_quants()
 	b.add_i32_array("test.iarr", {-5, 0, 7});
 	b.add_nested_array("test.nested");
 
-	/* All 6 supported quant types */
+	/* All 7 supported quant types (including Q5_K) */
 	b.add_tensor("token_embd.weight", cinder::GgmlType::Q6_K, {256, 128}, 0x10);
 	b.add_tensor("output_norm.weight", cinder::GgmlType::F32, {256}, 0x20);
 	b.add_tensor("output.weight", cinder::GgmlType::Q8_0, {256, 128}, 0x30);
@@ -372,7 +372,7 @@ void test_qwen3_gguf_and_all_quants()
 	b.add_tensor("blk.0.attn_q.weight", cinder::GgmlType::Q4_K, {256, 256}, 0x41);
 	b.add_tensor("blk.0.attn_k.weight", cinder::GgmlType::F16, {256, 64}, 0x42);
 	b.add_tensor("blk.0.attn_v.weight", cinder::GgmlType::BF16, {256, 64}, 0x43);
-	b.add_tensor("blk.0.attn_output.weight", cinder::GgmlType::Q8_0, {256, 256}, 0x44);
+	b.add_tensor("blk.0.attn_output.weight", cinder::GgmlType::Q5_K, {256, 256}, 0x44);
 	b.add_tensor("blk.0.attn_q_norm.weight", cinder::GgmlType::F32, {32}, 0x45);
 	b.add_tensor("blk.0.attn_k_norm.weight", cinder::GgmlType::F32, {32}, 0x46);
 	b.add_tensor("blk.0.ffn_gate.weight", cinder::GgmlType::Q4_K, {256, 512}, 0x47);
@@ -415,7 +415,7 @@ void test_qwen3_gguf_and_all_quants()
 	CHECK(gguf.get_i32_array("test.iarr", iarr) && iarr.size() == 3 && iarr[2] == 7);
 	CHECK(gguf.find_meta("test.nested") != nullptr);
 
-	/* Verify tensor byte sizes and alignment across all 6 quant types */
+	/* Verify tensor byte sizes and alignment across all 7 quant types */
 	struct Expect {
 		const char *name;
 		cinder::GgmlType type;
@@ -423,12 +423,13 @@ void test_qwen3_gguf_and_all_quants()
 		uint8_t fill;
 	};
 	const Expect expects[] = {
-		{"output_norm.weight",   cinder::GgmlType::F32,  256 * 4,        0x20},
-		{"blk.0.attn_k.weight",  cinder::GgmlType::F16,  256 * 2 * 64,   0x42},
-		{"blk.0.attn_v.weight",  cinder::GgmlType::BF16, 256 * 2 * 64,   0x43},
-		{"output.weight",        cinder::GgmlType::Q8_0, (256 / 32) * 34 * 128, 0x30},
-		{"blk.0.attn_q.weight",  cinder::GgmlType::Q4_K, (256 / 256) * 144 * 256, 0x41},
-		{"token_embd.weight",    cinder::GgmlType::Q6_K, (256 / 256) * 210 * 128, 0x10},
+		{"output_norm.weight",      cinder::GgmlType::F32,  256 * 4,        0x20},
+		{"blk.0.attn_k.weight",     cinder::GgmlType::F16,  256 * 2 * 64,   0x42},
+		{"blk.0.attn_v.weight",     cinder::GgmlType::BF16, 256 * 2 * 64,   0x43},
+		{"output.weight",           cinder::GgmlType::Q8_0, (256 / 32) * 34 * 128, 0x30},
+		{"blk.0.attn_q.weight",     cinder::GgmlType::Q4_K, (256 / 256) * 144 * 256, 0x41},
+		{"blk.0.attn_output.weight",cinder::GgmlType::Q5_K, (256 / 256) * 176 * 256, 0x44},
+		{"token_embd.weight",       cinder::GgmlType::Q6_K, (256 / 256) * 210 * 128, 0x10},
 	};
 	for (const auto &e : expects) {
 		const cinder::TensorView *tv = gguf.find_tensor(e.name);
@@ -702,6 +703,55 @@ void test_corrupt_and_truncated_gguf()
 		cinder::ModelConfig cfg;
 		CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
 	}
+
+	/* 10. Crafted 0x80000000 SSM group_count/state_size (must not div-by-zero / wrap 32-bit) */
+	{
+		GgufBuilder b(3, 32);
+		b.add_string("general.architecture", "qwen35");
+		b.add_u32("qwen35.block_count", 1);
+		b.add_u32("qwen35.embedding_length", 32);
+		b.add_u32("qwen35.feed_forward_length", 64);
+		b.add_u32("qwen35.attention.head_count", 2);
+		b.add_u32("qwen35.attention.key_length", 16);
+		b.add_u32("qwen35.ssm.group_count", 0x80000000u);
+		b.add_u32("qwen35.ssm.time_step_rank", 2);
+		b.add_u32("qwen35.ssm.inner_size", 16);
+		b.add_tensor("token_embd.weight", cinder::GgmlType::F32, {32, 16});
+		b.add_tensor("blk.0.ssm_conv1d.weight", cinder::GgmlType::F32, {4, 48});
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) < 0);
+	}
+
+	/* 11. Unbounded block_count DoS rejected cleanly without huge allocation */
+	{
+		GgufBuilder b(3, 32);
+		b.add_string("general.architecture", "llama");
+		b.add_u32("llama.block_count", 0xFFFFFFFFu);
+		b.add_u32("llama.embedding_length", 32);
+		b.add_u32("llama.feed_forward_length", 64);
+		b.add_u32("llama.attention.head_count", 2);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::ModelConfig cfg;
+		CHECK_EQ(gguf.parse_model_config(cfg, &err), -EINVAL);
+	}
+
+	/* 12. Misaligned tensor rel_offset rejected cleanly */
+	{
+		GgufBuilder b(3, 32);
+		b.add_tensor("w", cinder::GgmlType::F32, {4});
+		std::vector<uint8_t> raw = b.build();
+		raw.resize(raw.size() + 32, 0); /* extra slack so range check passes */
+		uint64_t misaligned_off = 3ull; /* not divisible by alignment=32 */
+		std::memcpy(raw.data() + 49, &misaligned_off, sizeof(misaligned_off));
+		TempFile tf;
+		CHECK(tf.write_all(raw));
+		CHECK_EQ(gguf.open(tf.path, &err), -EINVAL);
+	}
 }
 
 void test_gpt2_bpe_tokenizer()
@@ -913,6 +963,101 @@ void test_sentencepiece_tokenizer()
 	/* Llama chat passthrough when Llama-3 header tokens are absent */
 	CHECK_EQ(tok.format_chat_prompt(cinder::ArchKind::Llama, "Hi", "Sys"),
 		 std::string("Hi"));
+
+	/* BOS policy: Llama-2 SPM adds BOS unless text already starts with <s> */
+	CHECK(tok.add_bos_default());
+	CHECK(tok.should_add_bos("Hi"));
+	CHECK(!tok.should_add_bos("<s>Hi"));
+
+	/* Long-string SPM priority-queue merge stress test */
+	std::string long_spm;
+	for (int i = 0; i < 300; i++)
+		long_spm += (i > 0 ? " " : "") + std::string("Hello world");
+	std::vector<int32_t> long_ids = tok.encode(long_spm, false);
+	CHECK_EQ(long_ids.size(), 600u);
+	CHECK_EQ(tok.decode(long_ids), long_spm);
+}
+
+void test_tokenizer_bos_and_unk_and_long_bpe()
+{
+	/* 1. SPM without byte fallbacks must emit <unk> rather than silently dropping chars */
+	{
+		std::vector<std::string> tokens = {"<unk>", "<s>", "</s>", "\xe2\x96\x81", "a", "b"};
+		std::vector<float> scores       = {0.0f, 0.0f, 0.0f, -1.0f, -1.0f, -1.0f};
+		std::vector<int32_t> types      = {2, 3, 3, 1, 1, 1};
+
+		GgufBuilder b(3, 32);
+		b.add_string("general.architecture", "llama");
+		b.add_string("tokenizer.ggml.model", "llama");
+		b.add_string_array("tokenizer.ggml.tokens", tokens);
+		b.add_f32_array("tokenizer.ggml.scores", scores);
+		b.add_i32_array("tokenizer.ggml.token_type", types);
+		b.add_u32("tokenizer.ggml.bos_token_id", 1);
+		b.add_u32("tokenizer.ggml.eos_token_id", 2);
+
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		cinder::Tokenizer tok;
+		CHECK_EQ(gguf.open(tf.path), 0);
+		CHECK_EQ(tok.load_from_gguf(gguf), 0);
+
+		/* 'Z' is absent and no <0x5A> byte fallback -> must emit <unk> (id=0) */
+		std::vector<int32_t> ids = tok.encode("aZb", false);
+		bool saw_unk = false;
+		for (int32_t id : ids) {
+			if (id == 0)
+				saw_unk = true;
+		}
+		CHECK(saw_unk);
+	}
+
+	/* 2. Llama-3 GPT-2 BPE with add_bos_token=true: adds BOS on --raw, avoids double BOS on --chat */
+	{
+		std::vector<std::string> tokens;
+		std::vector<int32_t> types;
+		for (uint32_t b = 0; b < 256; b++) {
+			tokens.push_back(gpt2_encode_byte(static_cast<uint8_t>(b)));
+			types.push_back(1);
+		}
+		int32_t id_bos = static_cast<int32_t>(tokens.size());
+		tokens.push_back("<|begin_of_text|>"); types.push_back(3);
+		tokens.push_back("<|start_header_id|>"); types.push_back(3);
+		tokens.push_back("<|end_header_id|>"); types.push_back(3);
+		tokens.push_back("<|eot_id|>"); types.push_back(3);
+		tokens.push_back("aa"); types.push_back(1);
+		tokens.push_back("aaaa"); types.push_back(1);
+
+		std::vector<std::string> merges = {"a a", "aa aa"};
+
+		GgufBuilder b(3, 32);
+		b.add_string("general.architecture", "llama");
+		b.add_string("tokenizer.ggml.model", "gpt2");
+		b.add_string("tokenizer.ggml.pre", "llama-bpe");
+		b.add_string_array("tokenizer.ggml.tokens", tokens);
+		b.add_i32_array("tokenizer.ggml.token_type", types);
+		b.add_string_array("tokenizer.ggml.merges", merges);
+		b.add_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(id_bos));
+		b.add_bool("tokenizer.ggml.add_bos_token", true);
+
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		cinder::Tokenizer tok;
+		CHECK_EQ(gguf.open(tf.path), 0);
+		CHECK_EQ(tok.load_from_gguf(gguf), 0);
+
+		CHECK(tok.add_bos_default());
+		CHECK(tok.should_add_bos("raw prompt"));
+		std::string l3_chat = tok.format_chat_prompt(cinder::ArchKind::Llama, "Hi", "");
+		CHECK(!tok.should_add_bos(l3_chat)); /* already starts with <|begin_of_text|> */
+
+		/* Long-string BPE priority-queue merge check: 2048 'a's -> 512 "aaaa" tokens */
+		std::string big(2048, 'a');
+		std::vector<int32_t> big_ids = tok.encode(big, false);
+		CHECK_EQ(big_ids.size(), 512u);
+		CHECK_EQ(tok.decode(big_ids), big);
+	}
 }
 
 } /* namespace */
@@ -924,6 +1069,7 @@ int main()
 	test_corrupt_and_truncated_gguf();
 	test_gpt2_bpe_tokenizer();
 	test_sentencepiece_tokenizer();
+	test_tokenizer_bos_and_unk_and_long_bpe();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gguf: %d FAILED\n", g_failures);

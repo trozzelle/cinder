@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -32,11 +33,7 @@ enum class ExecMode : uint32_t {
 	PrefillDecode = 5,
 };
 
-enum class GpuChoice : uint32_t {
-	Cpu   = 0,
-	Metal = 1,
-	Hip   = 2,
-};
+using GpuChoice = BackendKind;
 
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
@@ -99,7 +96,9 @@ struct RunStats {
 	}
 	double decode_tok_s() const
 	{
-		return decode_ms > 0.0 ? (static_cast<double>(generated_tokens) * 1e3 / decode_ms) : 0.0;
+		return (decode_ms > 0.0 && generated_tokens > 1u)
+			       ? (static_cast<double>(generated_tokens - 1u) * 1e3 / decode_ms)
+			       : 0.0;
 	}
 	double mean_handoff_us() const
 	{
@@ -149,10 +148,31 @@ private:
 	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft */
 
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
+	void sync_backends();
 	int alloc_shared_arena(size_t arena_bytes,
 			       uint32_t slot_count,
 			       size_t slot_stride,
 			       std::string *err);
+	int prefill_chunks(ComputeBackend *backend,
+			   const std::vector<int32_t> &prompt_ids,
+			   uint32_t layer_start,
+			   uint32_t layer_end,
+			   uint32_t &last_n_out);
+	bool emit_token(int32_t tok,
+			uint32_t max_tokens,
+			RunStats &stats,
+			const TokenCallback &on_token);
+	int decode_single_backend(ComputeBackend *backend,
+				  const ModelConfig &cfg,
+				  int32_t cur_tok,
+				  uint32_t pos,
+				  uint32_t max_tokens,
+				  std::vector<float> &logits,
+				  std::mt19937_64 &rng,
+				  RunStats &stats,
+				  const TokenCallback &on_token,
+				  std::string *err,
+				  const char *err_prefix);
 
 	int run_single(const std::vector<int32_t> &prompt_ids,
 		       uint32_t max_tokens,

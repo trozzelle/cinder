@@ -5,7 +5,7 @@
  * matching the exact numerical contract of CpuRefBackend and MetalBackend:
  *   - Llama, Qwen2, Qwen3 (full GQA attention)
  *   - Qwen3.5 / Qwen3.6 (hybrid Gated DeltaNet linear + gated full attention)
- *   - GGML types: F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q6_K (14), BF16 (30)
+ *   - GGML types: F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
  *
  * Compiled offline to HSACO:
  *   scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 \
@@ -113,7 +113,7 @@ __device__ __forceinline__ float wave32_sum_all(float v)
 /*    If single_tok_id >= 0 (decode fast path), avoids host->device id copy.  */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void embed_lookup(const uint8_t *emb_w,
+extern "C" __global__ __launch_bounds__(256) void embed_lookup(const uint8_t *emb_w,
 					const int32_t *token_ids,
 					float         *out,
 					uint32_t       n_tokens,
@@ -271,7 +271,7 @@ extern "C" __global__ void embed_lookup(const uint8_t *emb_w,
 /*    Grid: (n_rows, 1, 1), Block: (128 or 256, 1, 1) (4 or 8 wave32 warps)   */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void rmsnorm(const float *x,
+extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
 				   const float *w,
 				   float       *out,
 				   uint32_t     n_rows,
@@ -326,15 +326,68 @@ extern "C" __global__ void rmsnorm(const float *x,
 
 static constexpr uint32_t MATMUL_TILE_T = 8u;
 
-extern "C" __global__ void matmul_f32(const float   *X,
-				      const uint8_t *W,
-				      const float   *bias,
-				      float         *Y,
-				      uint32_t       n_tokens,
-				      uint32_t       K,
-				      uint32_t       R,
-				      uint32_t       row_bytes,
-				      uint32_t       has_bias)
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_store_tile(float (&sum)[TILE],
+						  const float *bias,
+						  float *Y,
+						  uint32_t t0,
+						  uint32_t r,
+						  uint32_t nt,
+						  uint32_t R,
+						  uint32_t has_bias,
+						  uint32_t lane)
+{
+	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++) {
+		if (FULL_TILE || ti < nt) {
+			const float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) +
+				  static_cast<uint64_t>(r)] = total + bv;
+		}
+	}
+}
+
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_f32_tile(const float *xbase,
+						const float *wr,
+						const float *bias,
+						float *Y,
+						uint32_t t0,
+						uint32_t r,
+						uint32_t nt,
+						uint32_t K,
+						uint32_t R,
+						uint32_t has_bias,
+						uint32_t lane)
+{
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
+
+	for (uint32_t i = lane; i < K; i += 32u) {
+		const float wv = wr[i];
+#pragma unroll
+		for (uint32_t ti = 0u; ti < TILE; ti++) {
+			if (FULL_TILE || ti < nt)
+				sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + i] * wv;
+		}
+	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
+}
+
+extern "C" __global__ __launch_bounds__(128) void matmul_f32(const float   *X,
+							     const uint8_t *W,
+							     const float   *bias,
+							     float         *Y,
+							     uint32_t       n_tokens,
+							     uint32_t       K,
+							     uint32_t       R,
+							     uint32_t       row_bytes,
+							     uint32_t       has_bias)
 {
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
@@ -344,97 +397,57 @@ extern "C" __global__ void matmul_f32(const float   *X,
 	if (r >= R || t0 >= n_tokens)
 		return;
 	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
-	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const float *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
 	const float *wr = reinterpret_cast<const float *>(
 		W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes));
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t i = lane; i < K; i += 32u)
-			sum += xbase[i] * wr[i];
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
-
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-	for (uint32_t i = lane; i < K; i += 32u) {
-		const float wv = wr[i];
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + i] * wv;
-	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	if (nt == 1u)
+		matmul_f32_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_f32_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_f32_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
 }
 
-extern "C" __global__ void matmul_f16(const float   *X,
-				      const uint8_t *W,
-				      const float   *bias,
-				      float         *Y,
-				      uint32_t       n_tokens,
-				      uint32_t       K,
-				      uint32_t       R,
-				      uint32_t       row_bytes,
-				      uint32_t       has_bias)
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_f16_tile(const float *xbase,
+						const uint16_t *wr,
+						const float *bias,
+						float *Y,
+						uint32_t t0,
+						uint32_t r,
+						uint32_t nt,
+						uint32_t K,
+						uint32_t R,
+						uint32_t has_bias,
+						uint32_t lane)
 {
-	const uint32_t warp    = threadIdx.x >> 5;
-	const uint32_t lane    = threadIdx.x & 31u;
-	const uint32_t n_warps = blockDim.x >> 5;
-	const uint32_t r       = blockIdx.x * n_warps + warp;
-	const uint32_t t0      = blockIdx.y * MATMUL_TILE_T;
-	if (r >= R || t0 >= n_tokens)
-		return;
-	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
 	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float    *xbase = X + static_cast<uint64_t>(t0) * K64;
-	const uint16_t *wr = reinterpret_cast<const uint16_t *>(
-		W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes));
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t i = lane; i < K; i += 32u)
-			sum += xbase[i] * f16_bits_to_f32(wr[i]);
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
-
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t i = lane; i < K; i += 32u) {
 		const float wv = f16_bits_to_f32(wr[i]);
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + i] * wv;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < TILE; ti++) {
+			if (FULL_TILE || ti < nt)
+				sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + i] * wv;
+		}
 	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
 }
 
-extern "C" __global__ void matmul_bf16(const float   *X,
-				       const uint8_t *W,
-				       const float   *bias,
-				       float         *Y,
-				       uint32_t       n_tokens,
-				       uint32_t       K,
-				       uint32_t       R,
-				       uint32_t       row_bytes,
-				       uint32_t       has_bias)
+extern "C" __global__ __launch_bounds__(128) void matmul_f16(const float   *X,
+							     const uint8_t *W,
+							     const float   *bias,
+							     float         *Y,
+							     uint32_t       n_tokens,
+							     uint32_t       K,
+							     uint32_t       R,
+							     uint32_t       row_bytes,
+							     uint32_t       has_bias)
 {
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
@@ -444,47 +457,57 @@ extern "C" __global__ void matmul_bf16(const float   *X,
 	if (r >= R || t0 >= n_tokens)
 		return;
 	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
-	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float    *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const float    *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
 	const uint16_t *wr = reinterpret_cast<const uint16_t *>(
 		W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes));
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t i = lane; i < K; i += 32u)
-			sum += xbase[i] * bf16_bits_to_f32(wr[i]);
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
+	if (nt == 1u)
+		matmul_f16_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_f16_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_f16_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
+}
 
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_bf16_tile(const float *xbase,
+						 const uint16_t *wr,
+						 const float *bias,
+						 float *Y,
+						 uint32_t t0,
+						 uint32_t r,
+						 uint32_t nt,
+						 uint32_t K,
+						 uint32_t R,
+						 uint32_t has_bias,
+						 uint32_t lane)
+{
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
+
 	for (uint32_t i = lane; i < K; i += 32u) {
 		const float wv = bf16_bits_to_f32(wr[i]);
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + i] * wv;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < TILE; ti++) {
+			if (FULL_TILE || ti < nt)
+				sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + i] * wv;
+		}
 	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
 }
 
-extern "C" __global__ void matmul_q8_0(const float   *X,
-				       const uint8_t *W,
-				       const float   *bias,
-				       float         *Y,
-				       uint32_t       n_tokens,
-				       uint32_t       K,
-				       uint32_t       R,
-				       uint32_t       row_bytes,
-				       uint32_t       has_bias)
+extern "C" __global__ __launch_bounds__(128) void matmul_bf16(const float   *X,
+							      const uint8_t *W,
+							      const float   *bias,
+							      float         *Y,
+							      uint32_t       n_tokens,
+							      uint32_t       K,
+							      uint32_t       R,
+							      uint32_t       row_bytes,
+							      uint32_t       has_bias)
 {
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
@@ -494,53 +517,61 @@ extern "C" __global__ void matmul_q8_0(const float   *X,
 	if (r >= R || t0 >= n_tokens)
 		return;
 	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
+	const float    *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
+	const uint16_t *wr = reinterpret_cast<const uint16_t *>(
+		W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes));
+
+	if (nt == 1u)
+		matmul_bf16_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_bf16_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_bf16_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
+}
+
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_q8_0_tile(const float *xbase,
+						 const uint8_t *wr,
+						 const float *bias,
+						 float *Y,
+						 uint32_t t0,
+						 uint32_t r,
+						 uint32_t nt,
+						 uint32_t K,
+						 uint32_t R,
+						 uint32_t has_bias,
+						 uint32_t lane)
+{
 	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float   *xbase = X + static_cast<uint64_t>(t0) * K64;
-	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
-	const uint32_t nb = K >> 5;
+	const uint32_t nb  = K >> 5;
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t b = 0u; b < nb; b++) {
-			const uint8_t *blk = wr + static_cast<uint64_t>(b) * 34ull;
-			const float d = read_f16_le(blk);
-			const int32_t q = static_cast<int32_t>(static_cast<int8_t>(blk[2u + lane]));
-			sum += d * (xbase[b * 32u + lane] * static_cast<float>(q));
-		}
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
-
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk = wr + static_cast<uint64_t>(b) * 34ull;
-		const float wv = read_f16_le(blk) * static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(blk[2u + lane])));
+		const float wv = read_f16_le(blk) *
+				 static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(blk[2u + lane])));
 		const uint32_t idx = b * 32u + lane;
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + idx] * wv;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < TILE; ti++) {
+			if (FULL_TILE || ti < nt)
+				sum[ti] += xbase[static_cast<uint64_t>(ti) * K64 + idx] * wv;
+		}
 	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
 }
 
-extern "C" __global__ void matmul_q4_k(const float   *X,
-				       const uint8_t *W,
-				       const float   *bias,
-				       float         *Y,
-				       uint32_t       n_tokens,
-				       uint32_t       K,
-				       uint32_t       R,
-				       uint32_t       row_bytes,
-				       uint32_t       has_bias)
+extern "C" __global__ __launch_bounds__(128) void matmul_q8_0(const float   *X,
+							      const uint8_t *W,
+							      const float   *bias,
+							      float         *Y,
+							      uint32_t       n_tokens,
+							      uint32_t       K,
+							      uint32_t       R,
+							      uint32_t       row_bytes,
+							      uint32_t       has_bias)
 {
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
@@ -550,48 +581,37 @@ extern "C" __global__ void matmul_q4_k(const float   *X,
 	if (r >= R || t0 >= n_tokens)
 		return;
 	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
-	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float   *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const float   *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
 	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
-	const uint32_t nb = K >> 8;
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t b = 0u; b < nb; b++) {
-			const uint8_t *blk    = wr + static_cast<uint64_t>(b) * 144ull;
-			const float    d      = read_f16_le(blk);
-			const float    dmin   = read_f16_le(blk + 2u);
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qs     = blk + 16u;
-			const float   *xb     = xbase + static_cast<uint64_t>(b) * 256ull;
+	if (nt == 1u)
+		matmul_q8_0_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_q8_0_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_q8_0_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
+}
 
-			for (uint32_t j = 0u; j < 4u; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2u * j,      scales, sc0, m0);
-				get_scale_min_k4(2u * j + 1u, scales, sc1, m1);
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_q4_k_tile(const float *xbase,
+						 const uint8_t *wr,
+						 const float *bias,
+						 float *Y,
+						 uint32_t t0,
+						 uint32_t r,
+						 uint32_t nt,
+						 uint32_t K,
+						 uint32_t R,
+						 uint32_t has_bias,
+						 uint32_t lane)
+{
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	const uint32_t nb  = K >> 8;
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
 
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-
-				const uint8_t qbyte = qs[j * 32u + lane];
-				const float x0 = xb[j * 64u + lane];
-				const float x1 = xb[j * 64u + 32u + lane];
-				sum += x0 * (d1 * static_cast<float>(qbyte & 0x0Fu) - min1);
-				sum += x1 * (d2 * static_cast<float>(qbyte >> 4)    - min2);
-			}
-		}
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
-
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk    = wr + static_cast<uint64_t>(b) * 144ull;
 		const float    d      = read_f16_le(blk);
@@ -612,29 +632,27 @@ extern "C" __global__ void matmul_q4_k(const float   *X,
 					 (dmin * static_cast<float>(m1));
 			const uint64_t idx0 = b_off + j * 64u + lane;
 			const uint64_t idx1 = idx0 + 32ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < TILE; ti++) {
+				if (FULL_TILE || ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+				}
 			}
 		}
 	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
 }
 
-extern "C" __global__ void matmul_q5_k(const float   *X,
-				       const uint8_t *W,
-				       const float   *bias,
-				       float         *Y,
-				       uint32_t       n_tokens,
-				       uint32_t       K,
-				       uint32_t       R,
-				       uint32_t       row_bytes,
-				       uint32_t       has_bias)
+extern "C" __global__ __launch_bounds__(128) void matmul_q4_k(const float   *X,
+							      const uint8_t *W,
+							      const float   *bias,
+							      float         *Y,
+							      uint32_t       n_tokens,
+							      uint32_t       K,
+							      uint32_t       R,
+							      uint32_t       row_bytes,
+							      uint32_t       has_bias)
 {
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
@@ -644,56 +662,37 @@ extern "C" __global__ void matmul_q5_k(const float   *X,
 	if (r >= R || t0 >= n_tokens)
 		return;
 	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
-	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float   *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const float   *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
 	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
-	const uint32_t nb = K >> 8;
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t b = 0u; b < nb; b++) {
-			const uint8_t *blk    = wr + static_cast<uint64_t>(b) * 176ull;
-			const float    d      = read_f16_le(blk);
-			const float    dmin   = read_f16_le(blk + 2u);
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qh     = blk + 16u;
-			const uint8_t *qs     = blk + 48u;
-			const float   *xb     = xbase + static_cast<uint64_t>(b) * 256ull;
-			const uint8_t  qhb    = qh[lane];
+	if (nt == 1u)
+		matmul_q4_k_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_q4_k_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_q4_k_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
+}
 
-			uint8_t u1 = 1u;
-			uint8_t u2 = 2u;
-			for (uint32_t j = 0u; j < 4u; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2u * j,      scales, sc0, m0);
-				get_scale_min_k4(2u * j + 1u, scales, sc1, m1);
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_q5_k_tile(const float *xbase,
+						 const uint8_t *wr,
+						 const float *bias,
+						 float *Y,
+						 uint32_t t0,
+						 uint32_t r,
+						 uint32_t nt,
+						 uint32_t K,
+						 uint32_t R,
+						 uint32_t has_bias,
+						 uint32_t lane)
+{
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	const uint32_t nb  = K >> 8;
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
 
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-
-				const uint8_t  qbyte = qs[j * 32u + lane];
-				const uint32_t q1 = static_cast<uint32_t>(qbyte & 0x0Fu) + ((qhb & u1) ? 16u : 0u);
-				const uint32_t q2 = static_cast<uint32_t>(qbyte >> 4)    + ((qhb & u2) ? 16u : 0u);
-				const float x0 = xb[j * 64u + lane];
-				const float x1 = xb[j * 64u + 32u + lane];
-				sum += x0 * (d1 * static_cast<float>(q1) - min1);
-				sum += x1 * (d2 * static_cast<float>(q2) - min2);
-				u1 <<= 2;
-				u2 <<= 2;
-			}
-		}
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
-
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk    = wr + static_cast<uint64_t>(b) * 176ull;
 		const float    d      = read_f16_le(blk);
@@ -720,31 +719,29 @@ extern "C" __global__ void matmul_q5_k(const float   *X,
 					 (dmin * static_cast<float>(m1));
 			const uint64_t idx0 = b_off + j * 64u + lane;
 			const uint64_t idx1 = idx0 + 32ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < TILE; ti++) {
+				if (FULL_TILE || ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+				}
 			}
 			u1 <<= 2;
 			u2 <<= 2;
 		}
 	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
 }
 
-extern "C" __global__ void matmul_q6_k(const float   *X,
-				       const uint8_t *W,
-				       const float   *bias,
-				       float         *Y,
-				       uint32_t       n_tokens,
-				       uint32_t       K,
-				       uint32_t       R,
-				       uint32_t       row_bytes,
-				       uint32_t       has_bias)
+extern "C" __global__ __launch_bounds__(128) void matmul_q5_k(const float   *X,
+							      const uint8_t *W,
+							      const float   *bias,
+							      float         *Y,
+							      uint32_t       n_tokens,
+							      uint32_t       K,
+							      uint32_t       R,
+							      uint32_t       row_bytes,
+							      uint32_t       has_bias)
 {
 	const uint32_t warp    = threadIdx.x >> 5;
 	const uint32_t lane    = threadIdx.x & 31u;
@@ -754,53 +751,38 @@ extern "C" __global__ void matmul_q6_k(const float   *X,
 	if (r >= R || t0 >= n_tokens)
 		return;
 	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
-	const uint64_t K64 = static_cast<uint64_t>(K);
-	const float   *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const float   *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
 	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
-	const uint32_t nb = K >> 8;
-	const uint32_t is = lane >> 4;
 
-	if (nt == 1u) {
-		float sum = 0.0f;
-		for (uint32_t b = 0u; b < nb; b++) {
-			const uint8_t *blk = wr + static_cast<uint64_t>(b) * 210ull;
-			const uint8_t *ql  = blk;
-			const uint8_t *qh  = blk + 128u;
-			const int8_t  *sc  = reinterpret_cast<const int8_t *>(blk + 192u);
-			const float    d   = read_f16_le(blk + 208u);
-			const float   *xb  = xbase + static_cast<uint64_t>(b) * 256ull;
+	if (nt == 1u)
+		matmul_q5_k_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_q5_k_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_q5_k_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
+}
 
-			for (uint32_t n = 0u; n < 2u; n++) {
-				const uint8_t *qlp = ql + n * 64u;
-				const uint8_t *qhp = qh + n * 32u;
-				const int8_t  *scp = sc + n * 8u;
-				const float   *xn  = xb + n * 128u;
+template <uint32_t TILE, bool FULL_TILE>
+__device__ __forceinline__ void matmul_q6_k_tile(const float *xbase,
+						 const uint8_t *wr,
+						 const float *bias,
+						 float *Y,
+						 uint32_t t0,
+						 uint32_t r,
+						 uint32_t nt,
+						 uint32_t K,
+						 uint32_t R,
+						 uint32_t has_bias,
+						 uint32_t lane)
+{
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	const uint32_t nb  = K >> 8;
+	const uint32_t is  = lane >> 4;
+	float sum[TILE];
+#pragma unroll
+	for (uint32_t ti = 0u; ti < TILE; ti++)
+		sum[ti] = 0.0f;
 
-				const uint8_t ql0 = qlp[lane];
-				const uint8_t ql1 = qlp[lane + 32u];
-				const uint8_t qhv = qhp[lane];
-
-				const int32_t q1 = static_cast<int32_t>((ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4)) - 32;
-				const int32_t q2 = static_cast<int32_t>((ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4)) - 32;
-				const int32_t q3 = static_cast<int32_t>((ql0 >> 4)    | (((qhv >> 4) & 3u) << 4)) - 32;
-				const int32_t q4 = static_cast<int32_t>((ql1 >> 4)    | (((qhv >> 6) & 3u) << 4)) - 32;
-
-				sum += xn[lane +  0u] * (d * static_cast<float>(scp[is + 0u]) * static_cast<float>(q1));
-				sum += xn[lane + 32u] * (d * static_cast<float>(scp[is + 2u]) * static_cast<float>(q2));
-				sum += xn[lane + 64u] * (d * static_cast<float>(scp[is + 4u]) * static_cast<float>(q3));
-				sum += xn[lane + 96u] * (d * static_cast<float>(scp[is + 6u]) * static_cast<float>(q4));
-			}
-		}
-		float total = wave32_sum(sum);
-		if (lane == 0u) {
-			if (has_bias != 0u)
-				total += bias[r];
-			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
-		}
-		return;
-	}
-
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk = wr + static_cast<uint64_t>(b) * 210ull;
 		const uint8_t *ql  = blk;
@@ -828,28 +810,55 @@ extern "C" __global__ void matmul_q6_k(const float   *X,
 			const float w2 = d * static_cast<float>(scp[is + 4u]) * static_cast<float>(q3);
 			const float w3 = d * static_cast<float>(scp[is + 6u]) * static_cast<float>(q4);
 			const uint64_t base = b_off + n * 128ull + lane;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[base +  0ull] * w0 +
-					   xt[base + 32ull] * w1 +
-					   xt[base + 64ull] * w2 +
-					   xt[base + 96ull] * w3;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < TILE; ti++) {
+				if (FULL_TILE || ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[base +  0ull] * w0 +
+						   xt[base + 32ull] * w1 +
+						   xt[base + 64ull] * w2 +
+						   xt[base + 96ull] * w3;
+				}
 			}
 		}
 	}
-	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
-	}
+	matmul_store_tile<TILE, FULL_TILE>(sum, bias, Y, t0, r, nt, R, has_bias, lane);
+}
+
+extern "C" __global__ __launch_bounds__(128) void matmul_q6_k(const float   *X,
+							      const uint8_t *W,
+							      const float   *bias,
+							      float         *Y,
+							      uint32_t       n_tokens,
+							      uint32_t       K,
+							      uint32_t       R,
+							      uint32_t       row_bytes,
+							      uint32_t       has_bias)
+{
+	const uint32_t warp    = threadIdx.x >> 5;
+	const uint32_t lane    = threadIdx.x & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const uint32_t r       = blockIdx.x * n_warps + warp;
+	const uint32_t t0      = blockIdx.y * MATMUL_TILE_T;
+	if (r >= R || t0 >= n_tokens)
+		return;
+	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
+	const float   *xbase = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
+	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
+
+	if (nt == 1u)
+		matmul_q6_k_tile<1u, true>(xbase, wr, bias, Y, t0, r, 1u, K, R, has_bias, lane);
+	else if (nt == MATMUL_TILE_T)
+		matmul_q6_k_tile<MATMUL_TILE_T, true>(xbase, wr, bias, Y, t0, r, MATMUL_TILE_T, K, R, has_bias, lane);
+	else
+		matmul_q6_k_tile<MATMUL_TILE_T, false>(xbase, wr, bias, Y, t0, r, nt, K, R, has_bias, lane);
 }
 
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void split_q_gate(const float *q_raw,
+extern "C" __global__ __launch_bounds__(256) void split_q_gate(const float *q_raw,
 					float       *q_out,
 					float       *gate_out,
 					uint32_t     n_tokens,
@@ -868,7 +877,7 @@ extern "C" __global__ void split_q_gate(const float *q_raw,
 	gate_out[gid] = q_raw[src_base + head_dim + d];
 }
 
-extern "C" __global__ void rope_apply(float   *vec,
+extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
 				      uint32_t n_tokens,
 				      uint32_t n_heads,
 				      uint32_t head_dim,
@@ -904,7 +913,7 @@ extern "C" __global__ void rope_apply(float   *vec,
 	vec[base + idx1] = x0 * s + x1 * c;
 }
 
-extern "C" __global__ void kv_cache_write(const float *k_in,
+extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_in,
 					  const float *v_in,
 					  uint16_t    *k_cache,
 					  uint16_t    *v_cache,
@@ -933,7 +942,7 @@ extern "C" __global__ void kv_cache_write(const float *k_in,
 /*    Dynamic shared memory: 4 * head_dim * sizeof(float)                     */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void gqa_attention(const float    *q,
+extern "C" __global__ __launch_bounds__(128) void gqa_attention(const float    *q,
 					 const uint16_t *k_cache,
 					 const uint16_t *v_cache,
 					 const float    *gate,
@@ -1042,10 +1051,10 @@ extern "C" __global__ void gqa_attention(const float    *q,
 /* 6 & 7. swiglu_mul and add_residual                                         */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void swiglu_mul(const float *gate,
-				      const float *up,
-				      float       *out,
-				      uint32_t     count)
+extern "C" __global__ __launch_bounds__(256) void swiglu_mul(const float *gate,
+							     const float *up,
+							     float       *out,
+							     uint32_t     count)
 {
 	const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
 	if (gid >= count)
@@ -1053,9 +1062,9 @@ extern "C" __global__ void swiglu_mul(const float *gate,
 	out[gid] = silu_f32(gate[gid]) * up[gid];
 }
 
-extern "C" __global__ void add_residual(float       *h,
-					const float *x,
-					uint32_t     count)
+extern "C" __global__ __launch_bounds__(256) void add_residual(float       *h,
+							       const float *x,
+							       uint32_t     count)
 {
 	const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
 	if (gid >= count)
@@ -1068,7 +1077,7 @@ extern "C" __global__ void add_residual(float       *h,
 /*    Grid: 1D over c in [0, qkv_dim), Block: (256, 1, 1)                     */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void deltanet_conv1d_silu(const float *qkv_in,
+extern "C" __global__ __launch_bounds__(256) void deltanet_conv1d_silu(const float *qkv_in,
 						const float *conv_w,
 						float       *conv_state,
 						float       *qkv_out,
@@ -1135,7 +1144,7 @@ extern "C" __global__ void deltanet_conv1d_silu(const float *qkv_in,
 /*    Dynamic shared memory: (2 * k_dim + v_dim) * sizeof(float)              */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void deltanet_recurrence_norm(const float *qkv_conv,
+extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const float *qkv_conv,
 						    const float *z_all,
 						    const float *a_all,
 						    const float *b_all,
@@ -1288,10 +1297,10 @@ extern "C" __global__ void deltanet_recurrence_norm(const float *qkv_conv,
 /* 10. Zero-copy wire conversion directly against shared Stage 2a r9700_gpuva */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ void pack_fp32_to_fp16(const float *src,
-					     uint16_t    *dst,
-					     uint64_t     half_offset,
-					     uint32_t     count)
+extern "C" __global__ __launch_bounds__(256) void pack_fp32_to_fp16(const float *src,
+								    uint16_t    *dst,
+								    uint64_t     half_offset,
+								    uint32_t     count)
 {
 	const uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
 	if (gid >= count)
@@ -1299,7 +1308,7 @@ extern "C" __global__ void pack_fp32_to_fp16(const float *src,
 	dst[half_offset + static_cast<uint64_t>(gid)] = f32_to_f16_bits(src[gid]);
 }
 
-extern "C" __global__ void unpack_fp16_to_fp32(const uint16_t *src,
+extern "C" __global__ __launch_bounds__(256) void unpack_fp16_to_fp32(const uint16_t *src,
 					       float          *dst,
 					       uint64_t        half_offset,
 					       uint32_t        count)

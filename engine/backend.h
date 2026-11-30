@@ -37,6 +37,11 @@ public:
 	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
 	 * load_embed == true and output_norm + lm_head if load_head == true.
+	 *
+	 * Lifetime note: MetalBackend and HipBackend copy weights into GPU memory,
+	 * whereas CpuRefBackend retains non-owning TensorView pointers into gguf's
+	 * mmap'd region; callers must keep gguf open for the lifetime of a loaded
+	 * CpuRefBackend.
 	 */
 	virtual int load_model(const GgufFile &gguf,
 			       const ModelConfig &cfg,

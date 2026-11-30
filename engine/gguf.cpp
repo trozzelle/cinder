@@ -430,7 +430,6 @@ bool raw_ggml_row_nbytes(uint32_t raw, uint64_t ne0, size_t &out_bytes)
 		case 9:  bs = 32;  ts = 36;  break; /* Q8_1 */
 		case 10: bs = 256; ts = 84;  break; /* Q2_K */
 		case 11: bs = 256; ts = 110; break; /* Q3_K */
-		case 13: bs = 256; ts = 176; break; /* Q5_K */
 		case 15: bs = 256; ts = 292; break; /* Q8_K */
 		case 24: bs = 1;   ts = 1;   break; /* I8 */
 		case 25: bs = 1;   ts = 2;   break; /* I16 */
@@ -740,6 +739,11 @@ int GgufFile::open(const std::string &path, std::string *err)
 			close();
 			return -EOVERFLOW;
 		}
+		if ((pt.rel_offset % static_cast<uint64_t>(alignment_)) != 0) {
+			set_err(err, "tensor '" + pt.view.name + "' offset is not aligned to general.alignment");
+			close();
+			return -EINVAL;
+		}
 		size_t abs_off = tensor_data_base + static_cast<size_t>(pt.rel_offset);
 		if (pt.view.nbytes > file_size_ - abs_off) {
 			set_err(err, "tensor '" + pt.view.name + "' data range exceeds file size");
@@ -946,8 +950,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 	const std::string p = out.arch_name + ".";
 
-	if (!get_u32(p + "block_count", out.n_layers) || out.n_layers == 0) {
-		set_err(err, "missing or zero '" + p + "block_count'");
+	constexpr uint32_t kMaxLayers = 4096u;
+	if (!get_u32(p + "block_count", out.n_layers) || out.n_layers == 0 ||
+	    out.n_layers > kMaxLayers) {
+		set_err(err, "missing, zero, or excessive '" + p + "block_count'");
 		return -EINVAL;
 	}
 
@@ -1101,23 +1107,41 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			out.ssm_val_dim = out.ssm_inner_dim / out.ssm_val_heads;
 
 		if (qkv_from_tensor > out.ssm_inner_dim) {
-			uint32_t qk_total = qkv_from_tensor - out.ssm_inner_dim;
-			if (out.ssm_key_dim == 0 && out.ssm_key_heads > 0 &&
-			    (qk_total % (2u * out.ssm_key_heads)) == 0) {
-				out.ssm_key_dim = qk_total / (2u * out.ssm_key_heads);
-			} else if (out.ssm_key_heads == 0 && out.ssm_key_dim > 0 &&
-				   (qk_total % (2u * out.ssm_key_dim)) == 0) {
-				out.ssm_key_heads = qk_total / (2u * out.ssm_key_dim);
+			const uint64_t qk_total = static_cast<uint64_t>(qkv_from_tensor - out.ssm_inner_dim);
+			if (out.ssm_key_dim == 0 && out.ssm_key_heads > 0) {
+				const uint64_t denom = 2ull * static_cast<uint64_t>(out.ssm_key_heads);
+				if ((qk_total % denom) == 0) {
+					const uint64_t q = qk_total / denom;
+					if (q <= std::numeric_limits<uint32_t>::max())
+						out.ssm_key_dim = static_cast<uint32_t>(q);
+				}
+			} else if (out.ssm_key_heads == 0 && out.ssm_key_dim > 0) {
+				const uint64_t denom = 2ull * static_cast<uint64_t>(out.ssm_key_dim);
+				if ((qk_total % denom) == 0) {
+					const uint64_t q = qk_total / denom;
+					if (q <= std::numeric_limits<uint32_t>::max())
+						out.ssm_key_heads = static_cast<uint32_t>(q);
+				}
 			} else if (out.ssm_key_heads == 0 && out.ssm_key_dim == 0 &&
-				   out.ssm_val_dim > 0 &&
-				   (qk_total % (2u * out.ssm_val_dim)) == 0) {
-				out.ssm_key_dim = out.ssm_val_dim;
-				out.ssm_key_heads = qk_total / (2u * out.ssm_key_dim);
+				   out.ssm_val_dim > 0) {
+				const uint64_t denom = 2ull * static_cast<uint64_t>(out.ssm_val_dim);
+				if ((qk_total % denom) == 0) {
+					const uint64_t q = qk_total / denom;
+					if (q <= std::numeric_limits<uint32_t>::max()) {
+						out.ssm_key_dim = out.ssm_val_dim;
+						out.ssm_key_heads = static_cast<uint32_t>(q);
+					}
+				}
 			}
 		}
 
-		uint64_t qkv_calc = 2ull * out.ssm_key_heads * out.ssm_key_dim + out.ssm_inner_dim;
-		if (qkv_calc > std::numeric_limits<uint32_t>::max()) {
+		uint64_t kh_kd = 0;
+		uint64_t qkv_calc = 0;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(out.ssm_key_heads),
+					   static_cast<uint64_t>(out.ssm_key_dim), &kh_kd) ||
+		    __builtin_mul_overflow(2ull, kh_kd, &qkv_calc) ||
+		    __builtin_add_overflow(qkv_calc, static_cast<uint64_t>(out.ssm_inner_dim), &qkv_calc) ||
+		    qkv_calc > std::numeric_limits<uint32_t>::max()) {
 			set_err(err, "computed ssm_qkv_dim overflows uint32_t");
 			return -EOVERFLOW;
 		}
@@ -1159,11 +1183,21 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	}
 
 	if (has_linear) {
+		const uint64_t expect_inner =
+			static_cast<uint64_t>(out.ssm_val_heads) * static_cast<uint64_t>(out.ssm_val_dim);
+		uint64_t kh_kd = 0;
+		uint64_t expect_qkv = 0;
+		const bool qkv_overflow =
+			__builtin_mul_overflow(static_cast<uint64_t>(out.ssm_key_heads),
+					       static_cast<uint64_t>(out.ssm_key_dim), &kh_kd) ||
+			__builtin_mul_overflow(2ull, kh_kd, &expect_qkv) ||
+			__builtin_add_overflow(expect_qkv, expect_inner, &expect_qkv);
 		if (out.ssm_conv_kernel == 0 || out.ssm_key_heads == 0 ||
 		    out.ssm_val_heads == 0 || out.ssm_key_dim == 0 ||
 		    out.ssm_val_dim == 0 || out.ssm_inner_dim == 0 ||
-		    out.ssm_inner_dim != out.ssm_val_heads * out.ssm_val_dim ||
-		    out.ssm_qkv_dim != 2u * out.ssm_key_heads * out.ssm_key_dim + out.ssm_inner_dim) {
+		    qkv_overflow ||
+		    static_cast<uint64_t>(out.ssm_inner_dim) != expect_inner ||
+		    static_cast<uint64_t>(out.ssm_qkv_dim) != expect_qkv) {
 			set_err(err, "incomplete or inconsistent Qwen3.5 SSM dimensions");
 			return -EINVAL;
 		}

@@ -5,97 +5,13 @@
  * contract of CpuRefBackend across:
  *   - Llama, Qwen2, Qwen3 (full GQA attention)
  *   - Qwen3.5 / Qwen3.6 (hybrid Gated DeltaNet linear + gated full attention)
- *   - GGML types: F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q6_K (14), BF16 (30)
+ *   - GGML types: F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
  */
 
 #include <metal_stdlib>
 using namespace metal;
 
-/* -------------------------------------------------------------------------- */
-/* Parameter structs (exact ABI shared with engine/backend_metal.mm)          */
-/* -------------------------------------------------------------------------- */
-
-struct EmbedParams {
-	uint n_tokens;
-	uint d_model;
-	uint row_bytes;
-	uint ggml_type;
-};
-
-struct RmsNormParams {
-	uint  n_rows;
-	uint  dim;
-	float eps;
-	uint  x_elem_offset;
-};
-
-struct MatmulParams {
-	uint n_tokens;
-	uint K;
-	uint R;
-	uint row_bytes;
-	uint has_bias;
-};
-
-struct SplitQGateParams {
-	uint n_tokens;
-	uint n_heads;
-	uint head_dim;
-};
-
-struct RopeParams {
-	uint  n_tokens;
-	uint  n_heads;
-	uint  head_dim;
-	uint  rotary_dim;
-	uint  pos;
-	float rope_theta;
-	uint  rope_neox;
-};
-
-struct KvWriteParams {
-	uint n_tokens;
-	uint n_kv_heads;
-	uint head_dim;
-	uint pos;
-};
-
-struct AttnParams {
-	uint  n_tokens;
-	uint  n_heads;
-	uint  n_kv_heads;
-	uint  head_dim;
-	uint  pos;
-	uint  has_output_gate;
-	float scale;
-};
-
-struct ElemParams {
-	uint count;
-};
-
-struct Conv1dParams {
-	uint n_tokens;
-	uint qkv_dim;
-	uint conv_k;
-};
-
-struct DeltaNetParams {
-	uint  n_tokens;
-	uint  qkv_dim;
-	uint  inner_dim;
-	uint  k_heads;
-	uint  v_heads;
-	uint  k_dim;
-	uint  v_dim;
-	float rms_eps;
-};
-
-struct CastWireParams {
-	ulong half_offset;
-	uint  count;
-	uint  pad;
-};
+#include "metal_params.h"
 
 /* -------------------------------------------------------------------------- */
 /* Math & GGML block helpers                                                  */

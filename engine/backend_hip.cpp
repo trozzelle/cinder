@@ -6,12 +6,13 @@
  * exact numerical and binary layout contract of CpuRefBackend and MetalBackend:
  *   - Llama, Qwen2, Qwen3 (full GQA attention)
  *   - Qwen3.5 / Qwen3.6 (hybrid Gated DeltaNet linear + gated full attention)
- *   - GGML types: F32, F16, BF16, Q8_0, Q4_K, Q6_K
+ *   - GGML types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K
  *   - Async-only libhrx execution (hipStreamNonBlocking + hipEventDisableTiming)
  *   - Zero-copy Stage 2a shared arena reads/writes directly against r9700_gpuva
  */
 
 #include "backend.h"
+#include "ggml_dequant.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -22,6 +23,8 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
+#include <limits>
+#include <mach-o/dyld.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,6 +111,23 @@ const char *hip_err_str(const HipApi *api, hipError_t err)
 	return "hipError";
 }
 
+std::string executable_dir()
+{
+	uint32_t sz = 0u;
+	(void)_NSGetExecutablePath(nullptr, &sz);
+	if (sz == 0u)
+		return {};
+	std::string buf(sz, '\0');
+	if (_NSGetExecutablePath(buf.data(), &sz) != 0)
+		return {};
+	buf.resize(std::strlen(buf.c_str()));
+	char resolved[PATH_MAX];
+	if (::realpath(buf.c_str(), resolved) != nullptr)
+		buf = resolved;
+	const size_t slash = buf.find_last_of('/');
+	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
+}
+
 std::string resolve_hip_lib_path(const std::string &explicit_path)
 {
 	std::vector<std::string> candidates;
@@ -115,6 +135,14 @@ std::string resolve_hip_lib_path(const std::string &explicit_path)
 		candidates.push_back(explicit_path);
 	if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
 		candidates.emplace_back(env);
+
+	const std::string exe_dir = executable_dir();
+	if (!exe_dir.empty()) {
+		candidates.emplace_back(exe_dir + "/hip/libamdhip64.dylib");
+		candidates.emplace_back(exe_dir + "/libamdhip64.dylib");
+		candidates.emplace_back(exe_dir + "/../build/hip/libamdhip64.dylib");
+		candidates.emplace_back(exe_dir + "/../third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib");
+	}
 
 	candidates.emplace_back("./build/hip/libamdhip64.dylib");
 	candidates.emplace_back("../build/hip/libamdhip64.dylib");
@@ -139,6 +167,13 @@ std::string resolve_hsaco_path(const std::string &explicit_path)
 		candidates.push_back(explicit_path);
 	if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
 		candidates.emplace_back(env);
+
+	const std::string exe_dir = executable_dir();
+	if (!exe_dir.empty()) {
+		candidates.emplace_back(exe_dir + "/engine/r9700_ops.hsaco");
+		candidates.emplace_back(exe_dir + "/r9700_ops.hsaco");
+		candidates.emplace_back(exe_dir + "/../build/engine/r9700_ops.hsaco");
+	}
 
 	candidates.emplace_back("./build/engine/r9700_ops.hsaco");
 	candidates.emplace_back("../build/engine/r9700_ops.hsaco");
@@ -243,7 +278,7 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 	if (hrc != kHipSuccess || count < 1) {
 		std::fprintf(stderr, "HipBackend: hipGetDeviceCount failed: rc=%d count=%d\n",
 			     hrc, count);
-		dlclose(dl);
+		/* Avoid dlclose() after hipInit(0) succeeded to prevent libhrx teardown races. */
 		return nullptr;
 	}
 
@@ -251,7 +286,6 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 	if (hrc != kHipSuccess) {
 		std::fprintf(stderr, "HipBackend: hipSetDevice(0) failed: %d (%s)\n",
 			     hrc, hip_err_str(&api, hrc));
-		dlclose(dl);
 		return nullptr;
 	}
 
@@ -268,219 +302,6 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 	g_ready = true;
 	device_name_out = g_dev_name;
 	return &g_api;
-}
-
-/* -------------------------------------------------------------------------- */
-/* CPU dequant helpers for 1D norm / bias / conv1d weight upload              */
-/* -------------------------------------------------------------------------- */
-
-inline uint16_t read_u16_le(const uint8_t *p)
-{
-	return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-				     (static_cast<uint16_t>(p[1]) << 8));
-}
-
-inline float f16_to_f32(uint16_t h)
-{
-	uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-	uint32_t exp  = (h >> 10) & 0x1Fu;
-	uint32_t mant = h & 0x3FFu;
-	uint32_t bits = 0u;
-
-	if (exp == 0u) {
-		if (mant == 0u) {
-			bits = sign;
-		} else {
-			int32_t e = 1;
-			while ((mant & 0x400u) == 0u) {
-				mant <<= 1;
-				e--;
-			}
-			mant &= 0x3FFu;
-			bits = sign | (static_cast<uint32_t>(e + 112) << 23) | (mant << 13);
-		}
-	} else if (exp == 31u) {
-		bits = sign | 0x7F800000u | (mant << 13);
-	} else {
-		bits = sign | ((exp + 112u) << 23) | (mant << 13);
-	}
-
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-inline float bf16_to_f32(uint16_t b)
-{
-	uint32_t bits = static_cast<uint32_t>(b) << 16;
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-inline void get_scale_min_k4_cpu(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
-{
-	if (j < 4) {
-		d = static_cast<uint8_t>(q[j] & 63u);
-		m = static_cast<uint8_t>(q[j + 4] & 63u);
-	} else {
-		d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
-		m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-	}
-}
-
-void dequantize_row_cpu(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *out)
-{
-	switch (type) {
-	case GgmlType::F32:
-		std::memcpy(out, row_ptr, static_cast<size_t>(ne0) * sizeof(float));
-		return;
-	case GgmlType::F16:
-		for (uint64_t i = 0; i < ne0; i++)
-			out[i] = f16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return;
-	case GgmlType::BF16:
-		for (uint64_t i = 0; i < ne0; i++)
-			out[i] = bf16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return;
-	case GgmlType::Q8_0: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 34u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			float *dst = out + b * 32u;
-			for (int i = 0; i < 32; i++)
-				dst[i] = d * static_cast<float>(qs[i]);
-		}
-		return;
-	}
-	case GgmlType::Q4_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 144u;
-			const float d    = f16_to_f32(read_u16_le(blk));
-			const float dmin = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qs     = blk + 16u;
-			float *dst = out + b * 256u;
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4_cpu(2 * j,     scales, sc0, m0);
-				get_scale_min_k4_cpu(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				float *y = dst + j * 64;
-				for (int l = 0; l < 32; l++)
-					y[l] = d1 * static_cast<float>(q[l] & 0x0Fu) - min1;
-				for (int l = 0; l < 32; l++)
-					y[32 + l] = d2 * static_cast<float>(q[l] >> 4) - min2;
-			}
-		}
-		return;
-	}
-	case GgmlType::Q5_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk    = row_ptr + b * 176u;
-			const float d         = f16_to_f32(read_u16_le(blk));
-			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qh     = blk + 16u;
-			const uint8_t *qs     = blk + 48u;
-			float *dst = out + b * 256u;
-			uint8_t u1 = 1u, u2 = 2u;
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4_cpu(2 * j,     scales, sc0, m0);
-				get_scale_min_k4_cpu(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				float *y = dst + j * 64;
-				for (int l = 0; l < 32; l++)
-					y[l] = d1 * static_cast<float>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u)) - min1;
-				for (int l = 0; l < 32; l++)
-					y[32 + l] = d2 * static_cast<float>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u)) - min2;
-				u1 <<= 2;
-				u2 <<= 2;
-			}
-		}
-		return;
-	}
-	case GgmlType::Q6_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 210u;
-			const uint8_t *ql = blk;
-			const uint8_t *qh = blk + 128u;
-			const auto *sc = reinterpret_cast<const int8_t *>(blk + 192u);
-			const float d = f16_to_f32(read_u16_le(blk + 208u));
-			float *dst = out + b * 256u;
-			for (int n = 0; n < 2; n++) {
-				const uint8_t *qlp = ql + n * 64;
-				const uint8_t *qhp = qh + n * 32;
-				const int8_t  *scp = sc + n * 8;
-				float *y = dst + n * 128;
-				for (int l = 0; l < 32; l++) {
-					const int is = l / 16;
-					const int q1 = static_cast<int>((qlp[l + 0] & 0x0Fu) |
-									(((qhp[l] >> 0) & 3u) << 4)) - 32;
-					const int q2 = static_cast<int>((qlp[l + 32] & 0x0Fu) |
-									(((qhp[l] >> 2) & 3u) << 4)) - 32;
-					const int q3 = static_cast<int>((qlp[l + 0] >> 4) |
-									(((qhp[l] >> 4) & 3u) << 4)) - 32;
-					const int q4 = static_cast<int>((qlp[l + 32] >> 4) |
-									(((qhp[l] >> 6) & 3u) << 4)) - 32;
-					y[l + 0]  = d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1);
-					y[l + 32] = d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2);
-					y[l + 64] = d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3);
-					y[l + 96] = d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4);
-				}
-			}
-		}
-		return;
-	}
-	default:
-		std::memset(out, 0, static_cast<size_t>(ne0) * sizeof(float));
-		return;
-	}
-}
-
-int load_tensor_f32_cpu(const TensorView *tv, std::vector<float> &out)
-{
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
-		return -EINVAL;
-	const uint64_t ne0 = tv->dims[0];
-	const uint64_t nelements = tv->nelements();
-	if (ne0 == 0u || (nelements % ne0) != 0u)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, ne0);
-	const uint64_t nrows = nelements / ne0;
-	if (row_bytes == 0u || nrows * row_bytes > tv->nbytes)
-		return -EINVAL;
-
-	out.resize(static_cast<size_t>(nelements));
-	for (uint64_t r = 0; r < nrows; r++)
-		dequantize_row_cpu(tv->type, tv->data + r * row_bytes, ne0, out.data() + r * ne0);
-	return 0;
-}
-
-int validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out)
-{
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
-		return -EINVAL;
-	if (tv->ndims < 2u || tv->dims[0] != expected_in || tv->dims[1] != expected_out)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, tv->dims[0]);
-	if (row_bytes == 0u || tv->dims[1] * row_bytes > tv->nbytes)
-		return -EINVAL;
-	return 0;
 }
 
 inline unsigned int align16_u32(size_t n)
@@ -635,6 +456,20 @@ public:
 			std::fprintf(stderr, "HipBackend: failed reading HSACO '%s'\n",
 				     resolved_hsaco.c_str());
 			return -ENOENT;
+		}
+		const bool is_elf = (hsaco_bytes.size() >= 64u &&
+				     hsaco_bytes[0] == 0x7Fu && hsaco_bytes[1] == 'E' &&
+				     hsaco_bytes[2] == 'L'   && hsaco_bytes[3] == 'F');
+		const bool is_clang_bundle = (hsaco_bytes.size() >= 64u &&
+					      std::memcmp(hsaco_bytes.data(),
+							  "__CLANG_OFFLOAD_BUNDLE__", 24u) == 0);
+		const bool is_ccob = (hsaco_bytes.size() >= 24u &&
+				      std::memcmp(hsaco_bytes.data(), "CCOB", 4u) == 0);
+		if (!is_elf && !is_clang_bundle && !is_ccob) {
+			std::fprintf(stderr,
+				     "HipBackend: invalid HSACO/offload-bundle header (%zu bytes) in '%s'\n",
+				     hsaco_bytes.size(), resolved_hsaco.c_str());
+			return -EINVAL;
 		}
 
 		hrc = hip_->hipModuleLoadData(&module_, hsaco_bytes.data());
@@ -801,13 +636,13 @@ public:
 					st.k_cache = alloc_dev(kv_bytes);
 					st.v_cache = alloc_dev(kv_bytes);
 					if (!st.k_cache || !st.v_cache) {
-						clear_state();
-						return -ENOMEM;
+						rc = -ENOMEM;
+						goto fail;
 					}
 					if (memset_async(st.k_cache, 0, kv_bytes) != 0 ||
 					    memset_async(st.v_cache, 0, kv_bytes) != 0) {
-						clear_state();
-						return -EIO;
+						rc = -EIO;
+						goto fail;
 					}
 				}
 			} else {
@@ -817,26 +652,26 @@ public:
 					st.conv_state      = alloc_dev(conv_bytes);
 					st.snap_conv_state = alloc_dev(conv_bytes);
 					if (!st.conv_state || !st.snap_conv_state) {
-						clear_state();
-						return -ENOMEM;
+						rc = -ENOMEM;
+						goto fail;
 					}
 					if (memset_async(st.conv_state, 0, conv_bytes) != 0 ||
 					    memset_async(st.snap_conv_state, 0, conv_bytes) != 0) {
-						clear_state();
-						return -EIO;
+						rc = -EIO;
+						goto fail;
 					}
 				}
 				if (s_bytes > 0u) {
 					st.delta_s      = alloc_dev(s_bytes);
 					st.snap_delta_s = alloc_dev(s_bytes);
 					if (!st.delta_s || !st.snap_delta_s) {
-						clear_state();
-						return -ENOMEM;
+						rc = -ENOMEM;
+						goto fail;
 					}
 					if (memset_async(st.delta_s, 0, s_bytes) != 0 ||
 					    memset_async(st.snap_delta_s, 0, s_bytes) != 0) {
-						clear_state();
-						return -EIO;
+						rc = -EIO;
+						goto fail;
 					}
 				}
 			}
@@ -848,6 +683,12 @@ public:
 			return rc;
 		}
 		return 0;
+
+	fail:
+		/* Drain any prior layers' hipMemsetAsync before freeing VRAM buffers. */
+		(void)sync();
+		clear_state();
+		return rc;
 	}
 
 	void reset_state() override
@@ -914,19 +755,10 @@ public:
 			token_ids_pending_ = true;
 		}
 
-		void    *emb_w     = token_embd_.buf;
-		void    *tok_ptr   = token_ids_buf_;
-		void    *out_ptr   = hidden_buf_;
-		uint32_t n_tok     = n_tokens;
-		uint32_t d_model   = cfg_.d_model;
-		uint32_t row_bytes = token_embd_.row_bytes;
-		uint32_t gtype     = static_cast<uint32_t>(token_embd_.type);
-
-		void *params[] = {
-			&emb_w, &tok_ptr, &out_ptr,
-			&n_tok, &d_model, &row_bytes, &gtype, &single_tok_id
-		};
-		return launch_kernel(fn_embed_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_embed_, n_tokens, 1u, 256u, 0u,
+			      token_embd_.buf, token_ids_buf_, hidden_buf_,
+			      n_tokens, cfg_.d_model, token_embd_.row_bytes,
+			      static_cast<uint32_t>(token_embd_.type), single_tok_id);
 	}
 
 	int run_layer_range(uint32_t layer_start,
@@ -942,6 +774,11 @@ public:
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || !hidden_buf_)
+			return -EINVAL;
+		if (static_cast<uint64_t>(n_tokens) * cfg_.d_model > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.d_ff > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_tokens) * cfg_.n_heads * cfg_.head_dim >
+			    std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
 		if (layer_start == layer_end)
 			return 0;
@@ -1032,7 +869,10 @@ public:
 		if (rc != 0)
 			return rc;
 
-		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const uint64_t n_elems64 = static_cast<uint64_t>(n_tokens) * cfg_.d_model;
+		if (n_elems64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const size_t n_elems = static_cast<size_t>(n_elems64);
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
 			return -EINVAL;
@@ -1092,7 +932,10 @@ public:
 		if (rc != 0)
 			return rc;
 
-		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const uint64_t n_elems64 = static_cast<uint64_t>(n_tokens) * cfg_.d_model;
+		if (n_elems64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const size_t n_elems = static_cast<size_t>(n_elems64);
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
 			return -EINVAL;
@@ -1145,19 +988,7 @@ public:
 
 	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const override
 	{
-		if (layer >= cfg_.n_layers)
-			return 0u;
-		if (cfg_.layer_kind(layer) == LayerKind::FullAttention) {
-			return 2u * static_cast<size_t>(n_tokens) *
-			       cfg_.n_kv_heads * cfg_.head_dim * sizeof(uint16_t);
-		}
-		const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-					 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-					 : 0u;
-		const size_t conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
-		const size_t s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
-				       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
-		return (conv_elems + s_elems) * sizeof(float);
+		return cfg_.layer_state_bytes(layer, n_tokens);
 	}
 
 	int export_layer_state(uint32_t layer,
@@ -1182,6 +1013,8 @@ public:
 	{
 		if (!hip_ || !stream_ || !sync_ev_)
 			return -ENODEV;
+		if (!stream_dirty_)
+			return 0;
 		hipError_t hrc = hip_->hipEventRecord(sync_ev_, stream_);
 		if (hrc != kHipSuccess) {
 			std::fprintf(stderr, "HipBackend: hipEventRecord failed: %d (%s)\n",
@@ -1194,6 +1027,7 @@ public:
 				     hrc, hip_err_str(hip_, hrc));
 			return -EIO;
 		}
+		stream_dirty_      = false;
 		token_ids_pending_ = false;
 		return 0;
 	}
@@ -1202,6 +1036,11 @@ private:
 	/* ------------------------------------------------------------------ */
 	/* Kernel symbol lookup                                               */
 	/* ------------------------------------------------------------------ */
+
+	struct KernelSpec {
+		const char *name;
+		hipFunction_t HipBackend::*slot;
+	};
 
 	int get_kernel(const char *name, hipFunction_t &out)
 	{
@@ -1218,26 +1057,30 @@ private:
 
 	int resolve_kernels()
 	{
-		if (get_kernel("embed_lookup",             fn_embed_)       != 0 ||
-		    get_kernel("rmsnorm",                  fn_rmsnorm_)     != 0 ||
-		    get_kernel("matmul_f32",               fn_matmul_f32_)  != 0 ||
-		    get_kernel("matmul_f16",               fn_matmul_f16_)  != 0 ||
-		    get_kernel("matmul_bf16",              fn_matmul_bf16_) != 0 ||
-		    get_kernel("matmul_q8_0",              fn_matmul_q8_0_) != 0 ||
-		    get_kernel("matmul_q4_k",              fn_matmul_q4_k_) != 0 ||
-		    get_kernel("matmul_q5_k",              fn_matmul_q5_k_) != 0 ||
-		    get_kernel("matmul_q6_k",              fn_matmul_q6_k_) != 0 ||
-		    get_kernel("split_q_gate",             fn_split_q_)     != 0 ||
-		    get_kernel("rope_apply",               fn_rope_)        != 0 ||
-		    get_kernel("kv_cache_write",           fn_kv_write_)    != 0 ||
-		    get_kernel("gqa_attention",            fn_gqa_attn_)    != 0 ||
-		    get_kernel("swiglu_mul",               fn_swiglu_)      != 0 ||
-		    get_kernel("add_residual",             fn_add_res_)     != 0 ||
-		    get_kernel("deltanet_conv1d_silu",     fn_conv1d_)      != 0 ||
-		    get_kernel("deltanet_recurrence_norm", fn_deltanet_)    != 0 ||
-		    get_kernel("pack_fp32_to_fp16",        fn_pack_f16_)    != 0 ||
-		    get_kernel("unpack_fp16_to_fp32",      fn_unpack_f16_)  != 0) {
-			return -EINVAL;
+		static const KernelSpec kSpecs[] = {
+			{"embed_lookup",             &HipBackend::fn_embed_},
+			{"rmsnorm",                  &HipBackend::fn_rmsnorm_},
+			{"matmul_f32",               &HipBackend::fn_matmul_f32_},
+			{"matmul_f16",               &HipBackend::fn_matmul_f16_},
+			{"matmul_bf16",              &HipBackend::fn_matmul_bf16_},
+			{"matmul_q8_0",              &HipBackend::fn_matmul_q8_0_},
+			{"matmul_q4_k",              &HipBackend::fn_matmul_q4_k_},
+			{"matmul_q5_k",              &HipBackend::fn_matmul_q5_k_},
+			{"matmul_q6_k",              &HipBackend::fn_matmul_q6_k_},
+			{"split_q_gate",             &HipBackend::fn_split_q_},
+			{"rope_apply",               &HipBackend::fn_rope_},
+			{"kv_cache_write",           &HipBackend::fn_kv_write_},
+			{"gqa_attention",            &HipBackend::fn_gqa_attn_},
+			{"swiglu_mul",               &HipBackend::fn_swiglu_},
+			{"add_residual",             &HipBackend::fn_add_res_},
+			{"deltanet_conv1d_silu",     &HipBackend::fn_conv1d_},
+			{"deltanet_recurrence_norm", &HipBackend::fn_deltanet_},
+			{"pack_fp32_to_fp16",        &HipBackend::fn_pack_f16_},
+			{"unpack_fp16_to_fp32",      &HipBackend::fn_unpack_f16_},
+		};
+		for (const auto &spec : kSpecs) {
+			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
+				return -EINVAL;
 		}
 		return 0;
 	}
@@ -1279,6 +1122,7 @@ private:
 				     bytes, kind, hrc, hip_err_str(hip_, hrc));
 			return -EIO;
 		}
+		stream_dirty_ = true;
 		return 0;
 	}
 
@@ -1293,6 +1137,7 @@ private:
 				     bytes, hrc, hip_err_str(hip_, hrc));
 			return -EIO;
 		}
+		stream_dirty_ = true;
 		return 0;
 	}
 
@@ -1338,7 +1183,18 @@ private:
 				     hrc, hip_err_str(hip_, hrc));
 			return -EIO;
 		}
+		stream_dirty_ = true;
 		return 0;
+	}
+
+	template <typename... Args>
+	int launch(hipFunction_t fn,
+		   unsigned int gx, unsigned int gy, unsigned int bx,
+		   unsigned int shared_bytes,
+		   Args... args) const
+	{
+		void *params[] = { const_cast<void *>(static_cast<const void *>(&args))... };
+		return launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, shared_bytes, params);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1365,7 +1221,7 @@ private:
 	int upload_f32_tensor(const TensorView *tv, size_t expected_elems, void *&out_buf)
 	{
 		std::vector<float> tmp;
-		int rc = load_tensor_f32_cpu(tv, tmp);
+		int rc = load_tensor_f32(tv, tmp);
 		if (rc != 0)
 			return rc;
 		if (expected_elems > 0u && tmp.size() != expected_elems)
@@ -1424,6 +1280,13 @@ private:
 			release_weight(lw.ffn_down);
 		}
 		layers_.clear();
+		layer_start_    = 0u;
+		layer_end_      = 0u;
+		has_embed_      = false;
+		has_head_       = false;
+		has_any_full_   = false;
+		has_any_linear_ = false;
+		has_any_gate_   = false;
 	}
 
 	void clear_state()
@@ -1440,7 +1303,7 @@ private:
 		max_seq_len_ = 0u;
 	}
 
-	void clear_scratch()
+	void clear_token_scratch()
 	{
 		free_dev(token_ids_buf_);
 		free_dev(hidden_buf_);
@@ -1460,11 +1323,16 @@ private:
 		free_dev(lin_y_buf_);
 		free_dev(ffn_gate_buf_);
 		free_dev(ffn_up_buf_);
+		scratch_tokens_ = 0u;
+	}
+
+	void clear_scratch()
+	{
+		clear_token_scratch();
 		free_dev(logits_buf_);
 		free_dev(wire_f16_buf_);
-		scratch_tokens_ = 0u;
-		logits_cap_     = 0u;
-		wire_f16_cap_   = 0u;
+		logits_cap_   = 0u;
+		wire_f16_cap_ = 0u;
 		host_token_ids_.clear();
 		token_ids_pending_ = false;
 	}
@@ -1484,38 +1352,20 @@ private:
 		const size_t   q_dim  = static_cast<size_t>(cfg_.n_heads) * cfg_.head_dim;
 		const size_t   kv_dim = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
-		free_dev(token_ids_buf_);
-		free_dev(hidden_buf_);
-		free_dev(x_norm_buf_);
-		free_dev(proj_buf_);
-		free_dev(q_raw_buf_);
-		free_dev(q_buf_);
-		free_dev(gate_buf_);
-		free_dev(k_buf_);
-		free_dev(v_buf_);
-		free_dev(attn_out_buf_);
-		free_dev(lin_qkv_buf_);
-		free_dev(lin_qkv_conv_buf_);
-		free_dev(lin_z_buf_);
-		free_dev(lin_a_buf_);
-		free_dev(lin_b_buf_);
-		free_dev(lin_y_buf_);
-		free_dev(ffn_gate_buf_);
-		free_dev(ffn_up_buf_);
-		scratch_tokens_ = 0u;
+		clear_token_scratch();
 
 		token_ids_buf_ = alloc_dev(static_cast<size_t>(cap) * sizeof(int32_t));
 		hidden_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
 		x_norm_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
 		proj_buf_      = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
 		if (!token_ids_buf_ || !hidden_buf_ || !x_norm_buf_ || !proj_buf_)
-			return -ENOMEM;
+			goto oom;
 
 		if (d_ff > 0u && !layers_.empty()) {
 			ffn_gate_buf_ = alloc_dev(static_cast<size_t>(cap) * d_ff * sizeof(float));
 			ffn_up_buf_   = alloc_dev(static_cast<size_t>(cap) * d_ff * sizeof(float));
 			if (!ffn_gate_buf_ || !ffn_up_buf_)
-				return -ENOMEM;
+				goto oom;
 		}
 
 		if (has_any_full_) {
@@ -1525,12 +1375,12 @@ private:
 			v_buf_        = alloc_dev(static_cast<size_t>(cap) * kv_dim * sizeof(float));
 			attn_out_buf_ = alloc_dev(static_cast<size_t>(cap) * q_dim * sizeof(float));
 			if (!q_raw_buf_ || !k_buf_ || !v_buf_ || !attn_out_buf_)
-				return -ENOMEM;
+				goto oom;
 			if (has_any_gate_) {
 				q_buf_    = alloc_dev(static_cast<size_t>(cap) * q_dim * sizeof(float));
 				gate_buf_ = alloc_dev(static_cast<size_t>(cap) * q_dim * sizeof(float));
 				if (!q_buf_ || !gate_buf_)
-					return -ENOMEM;
+					goto oom;
 			}
 		}
 
@@ -1546,11 +1396,15 @@ private:
 			lin_y_buf_        = alloc_dev(static_cast<size_t>(cap) * inner_d * sizeof(float));
 			if (!lin_qkv_buf_ || !lin_qkv_conv_buf_ || !lin_z_buf_ ||
 			    !lin_a_buf_ || !lin_b_buf_ || !lin_y_buf_)
-				return -ENOMEM;
+				goto oom;
 		}
 
 		scratch_tokens_ = cap;
 		return 0;
+
+	oom:
+		clear_token_scratch();
+		return -ENOMEM;
 	}
 
 	int ensure_logits_buf(size_t needed_bytes)
@@ -1720,26 +1574,10 @@ private:
 			    (rc = upload_f32_tensor(snorm, cfg_.ssm_val_dim, lw.ssm_norm_w)) != 0)
 				return rc;
 
-			std::vector<float> conv_raw;
-			if (load_tensor_f32_cpu(conv, conv_raw) != 0 ||
-			    conv_raw.size() != static_cast<size_t>(cfg_.ssm_conv_kernel) * cfg_.ssm_qkv_dim)
-				return -EINVAL;
-
 			std::vector<float> conv_ordered;
-			if (conv->dims[0] == cfg_.ssm_conv_kernel) {
-				conv_ordered = std::move(conv_raw);
-			} else if (conv->dims[0] == cfg_.ssm_qkv_dim &&
-				   conv->dims[1] == cfg_.ssm_conv_kernel) {
-				conv_ordered.resize(conv_raw.size());
-				for (uint32_t c = 0; c < cfg_.ssm_qkv_dim; c++) {
-					for (uint32_t m = 0; m < cfg_.ssm_conv_kernel; m++) {
-						conv_ordered[static_cast<size_t>(c) * cfg_.ssm_conv_kernel + m] =
-							conv_raw[static_cast<size_t>(m) * cfg_.ssm_qkv_dim + c];
-					}
-				}
-			} else {
+			if (load_conv1d_weight_f32(conv, cfg_.ssm_conv_kernel, cfg_.ssm_qkv_dim,
+						   conv_ordered) != 0)
 				return -EINVAL;
-			}
 
 			lw.ssm_conv1d_w = upload_raw_dev(conv_ordered.data(),
 							 conv_ordered.size() * sizeof(float));
@@ -1794,10 +1632,8 @@ private:
 		if (n_rows == 0u || dim == 0u)
 			return 0;
 		const unsigned int block = (dim <= 128u) ? 128u : 256u;
-		void *params[] = {
-			&x, &w, &out, &n_rows, &dim, &eps, &x_elem_offset
-		};
-		return launch_kernel(fn_rmsnorm_, n_rows, 1u, 1u, block, 1u, 1u, 0u, params);
+		return launch(fn_rmsnorm_, n_rows, 1u, block, 0u,
+			      x, w, out, n_rows, dim, eps, x_elem_offset);
 	}
 
 	int launch_matmul(void *x,
@@ -1812,48 +1648,35 @@ private:
 		if (!fn)
 			return -EINVAL;
 
-		void    *w_ptr     = w.buf;
-		void    *b_ptr     = bias ? bias : dummy_buf_;
-		uint32_t K         = w.K;
-		uint32_t R         = w.R;
-		uint32_t row_bytes = w.row_bytes;
-		uint32_t has_bias  = bias ? 1u : 0u;
-
-		void *params[] = {
-			&x, &w_ptr, &b_ptr, &y,
-			&n_tokens, &K, &R, &row_bytes, &has_bias
-		};
 		/* 4 wave32 warps (128 threads) per block -> 4 rows x up to 8 tokens per block */
 		const unsigned int row_blocks = (w.R + 3u) / 4u;
 		const unsigned int tok_blocks = (n_tokens + 7u) / 8u;
-		return launch_kernel(fn, row_blocks, tok_blocks, 1u, 128u, 1u, 1u, 0u, params);
+		return launch(fn, row_blocks, tok_blocks, 128u, 0u,
+			      x, w.buf, bias ? bias : dummy_buf_, y,
+			      n_tokens, w.K, w.R, w.row_bytes, bias ? 1u : 0u);
 	}
 
 	int launch_add_residual(void *h, void *delta, uint32_t count) const
 	{
 		if (count == 0u)
 			return 0;
-		const unsigned int blocks = (count + 255u) / 256u;
-		void *params[] = { &h, &delta, &count };
-		return launch_kernel(fn_add_res_, blocks, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_add_res_, (count + 255u) / 256u, 1u, 256u, 0u, h, delta, count);
 	}
 
 	int launch_pack_f16(void *src_f32, void *dst_f16_base, uint64_t half_offset, uint32_t count) const
 	{
 		if (count == 0u)
 			return 0;
-		const unsigned int blocks = (count + 255u) / 256u;
-		void *params[] = { &src_f32, &dst_f16_base, &half_offset, &count };
-		return launch_kernel(fn_pack_f16_, blocks, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_pack_f16_, (count + 255u) / 256u, 1u, 256u, 0u,
+			      src_f32, dst_f16_base, half_offset, count);
 	}
 
 	int launch_unpack_f16(void *src_f16_base, void *dst_f32, uint64_t half_offset, uint32_t count) const
 	{
 		if (count == 0u)
 			return 0;
-		const unsigned int blocks = (count + 255u) / 256u;
-		void *params[] = { &src_f16_base, &dst_f32, &half_offset, &count };
-		return launch_kernel(fn_unpack_f16_, blocks, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return launch(fn_unpack_f16_, (count + 255u) / 256u, 1u, 256u, 0u,
+			      src_f16_base, dst_f32, half_offset, count);
 	}
 
 	int run_full_attention(const HipLayerWeights &lw,
@@ -1878,17 +1701,10 @@ private:
 
 		void *q_active = q_raw_buf_;
 		if (lw.has_output_gate) {
-			void    *q_raw    = q_raw_buf_;
-			void    *q_out    = q_buf_;
-			void    *gate_out = gate_buf_;
-			uint32_t nt       = n_tokens;
-			uint32_t n_h      = nh;
-			uint32_t h_d      = hd;
-			const uint32_t total = nt * n_h * h_d;
+			const uint32_t total = n_tokens * nh * hd;
 			if (total > 0u) {
-				void *params[] = { &q_raw, &q_out, &gate_out, &nt, &n_h, &h_d };
-				rc = launch_kernel(fn_split_q_, (total + 255u) / 256u, 1u, 1u,
-						   256u, 1u, 1u, 0u, params);
+				rc = launch(fn_split_q_, (total + 255u) / 256u, 1u, 256u, 0u,
+					    q_raw_buf_, q_buf_, gate_buf_, n_tokens, nh, hd);
 				if (rc != 0)
 					return rc;
 			}
@@ -1910,79 +1726,47 @@ private:
 
 		if (rdim >= 2u) {
 			const uint32_t half_r = rdim >> 1;
-			uint32_t nt     = n_tokens;
-			uint32_t n_h    = nh;
-			uint32_t h_d    = hd;
-			uint32_t r_d    = rdim;
-			uint32_t p_pos  = pos;
-			float    theta  = cfg_.rope_theta;
-			uint32_t neox   = cfg_.rope_neox ? 1u : 0u;
+			const uint32_t neox   = cfg_.rope_neox ? 1u : 0u;
 
-			const uint32_t q_total = nt * n_h * half_r;
+			const uint32_t q_total = n_tokens * nh * half_r;
 			if (q_total > 0u) {
-				void *vec = q_active;
-				void *params[] = { &vec, &nt, &n_h, &h_d, &r_d, &p_pos, &theta, &neox };
-				rc = launch_kernel(fn_rope_, (q_total + 255u) / 256u, 1u, 1u,
-						   256u, 1u, 1u, 0u, params);
+				rc = launch(fn_rope_, (q_total + 255u) / 256u, 1u, 256u, 0u,
+					    q_active, n_tokens, nh, hd, rdim, pos,
+					    cfg_.rope_theta, neox);
 				if (rc != 0)
 					return rc;
 			}
 
-			uint32_t n_kvh = nkvh;
-			const uint32_t k_total = nt * n_kvh * half_r;
+			const uint32_t k_total = n_tokens * nkvh * half_r;
 			if (k_total > 0u) {
-				void *vec = k_buf_;
-				void *params[] = { &vec, &nt, &n_kvh, &h_d, &r_d, &p_pos, &theta, &neox };
-				rc = launch_kernel(fn_rope_, (k_total + 255u) / 256u, 1u, 1u,
-						   256u, 1u, 1u, 0u, params);
+				rc = launch(fn_rope_, (k_total + 255u) / 256u, 1u, 256u, 0u,
+					    k_buf_, n_tokens, nkvh, hd, rdim, pos,
+					    cfg_.rope_theta, neox);
 				if (rc != 0)
 					return rc;
 			}
 		}
 
 		/* Write K, V as FP16 into KV cache at pos..pos+n_tokens-1 */
-		{
-			void    *k_in   = k_buf_;
-			void    *v_in   = v_buf_;
-			void    *kc     = st.k_cache;
-			void    *vc     = st.v_cache;
-			uint32_t nt     = n_tokens;
-			uint32_t n_kvh  = nkvh;
-			uint32_t h_d    = hd;
-			uint32_t p_pos  = pos;
-			const uint32_t total = nt * n_kvh * h_d;
-			if (total > 0u) {
-				void *params[] = { &k_in, &v_in, &kc, &vc, &nt, &n_kvh, &h_d, &p_pos };
-				rc = launch_kernel(fn_kv_write_, (total + 255u) / 256u, 1u, 1u,
-						   256u, 1u, 1u, 0u, params);
-				if (rc != 0)
-					return rc;
-			}
+		const uint32_t kv_total = n_tokens * nkvh * hd;
+		if (kv_total > 0u) {
+			rc = launch(fn_kv_write_, (kv_total + 255u) / 256u, 1u, 256u, 0u,
+				    k_buf_, v_buf_, st.k_cache, st.v_cache,
+				    n_tokens, nkvh, hd, pos);
+			if (rc != 0)
+				return rc;
 		}
 
 		/* Causal GQA attention + optional output gate */
 		{
-			void    *q_ptr    = q_active;
-			void    *kc       = st.k_cache;
-			void    *vc       = st.v_cache;
-			void    *g_ptr    = lw.has_output_gate ? gate_buf_ : dummy_buf_;
-			void    *out_ptr  = attn_out_buf_;
-			uint32_t nt       = n_tokens;
-			uint32_t n_h      = nh;
-			uint32_t n_kvh    = nkvh;
-			uint32_t h_d      = hd;
-			uint32_t p_pos    = pos;
-			uint32_t has_gate = lw.has_output_gate ? 1u : 0u;
-			float    scale    = 1.0f / std::sqrtf(static_cast<float>(hd));
-
-			void *params[] = {
-				&q_ptr, &kc, &vc, &g_ptr, &out_ptr,
-				&nt, &n_h, &n_kvh, &h_d, &p_pos, &has_gate, &scale
-			};
 			const unsigned int shared_bytes = align16_u32(
 				4u * static_cast<size_t>(hd) * sizeof(float));
-			rc = launch_kernel(fn_gqa_attn_, nh, n_tokens, 1u,
-					   128u, 1u, 1u, shared_bytes, params);
+			rc = launch(fn_gqa_attn_, nh, n_tokens, 128u, shared_bytes,
+				    q_active, st.k_cache, st.v_cache,
+				    lw.has_output_gate ? gate_buf_ : dummy_buf_,
+				    attn_out_buf_, n_tokens, nh, nkvh, hd, pos,
+				    lw.has_output_gate ? 1u : 0u,
+				    1.0f / std::sqrtf(static_cast<float>(hd)));
 			if (rc != 0)
 				return rc;
 		}
@@ -2012,54 +1796,27 @@ private:
 			return rc;
 
 		/* Causal depthwise conv1d + rolling conv_state update + SiLU */
-		{
-			void    *qkv_in   = lin_qkv_buf_;
-			void    *conv_w   = lw.ssm_conv1d_w;
-			void    *c_state  = st.conv_state ? st.conv_state : dummy_buf_;
-			void    *qkv_out  = lin_qkv_conv_buf_;
-			uint32_t nt       = n_tokens;
-			uint32_t qkv_dim  = cfg_.ssm_qkv_dim;
-			uint32_t conv_k   = cfg_.ssm_conv_kernel;
-			if (qkv_dim > 0u) {
-				void *params[] = { &qkv_in, &conv_w, &c_state, &qkv_out,
-						   &nt, &qkv_dim, &conv_k };
-				rc = launch_kernel(fn_conv1d_, (qkv_dim + 255u) / 256u, 1u, 1u,
-						   256u, 1u, 1u, 0u, params);
-				if (rc != 0)
-					return rc;
-			}
+		if (cfg_.ssm_qkv_dim > 0u) {
+			rc = launch(fn_conv1d_, (cfg_.ssm_qkv_dim + 255u) / 256u, 1u, 256u, 0u,
+				    lin_qkv_buf_, lw.ssm_conv1d_w,
+				    st.conv_state ? st.conv_state : dummy_buf_,
+				    lin_qkv_conv_buf_, n_tokens, cfg_.ssm_qkv_dim,
+				    cfg_.ssm_conv_kernel);
+			if (rc != 0)
+				return rc;
 		}
 
 		/* Gated DeltaNet recurrence + per-head RMSNorm + SiLU(z) gate */
 		{
-			void    *qkv_conv  = lin_qkv_conv_buf_;
-			void    *z_all     = lin_z_buf_;
-			void    *a_all     = lin_a_buf_;
-			void    *b_all     = lin_b_buf_;
-			void    *dt_bias   = lw.ssm_dt_bias;
-			void    *ssm_a     = lw.ssm_a;
-			void    *norm_w    = lw.ssm_norm_w;
-			void    *delta_s   = st.delta_s;
-			void    *y_out     = lin_y_buf_;
-			uint32_t nt        = n_tokens;
-			uint32_t qkv_dim   = cfg_.ssm_qkv_dim;
-			uint32_t inner_dim = cfg_.ssm_inner_dim;
-			uint32_t k_heads   = cfg_.ssm_key_heads;
-			uint32_t v_heads   = cfg_.ssm_val_heads;
-			uint32_t k_dim     = cfg_.ssm_key_dim;
-			uint32_t v_dim     = cfg_.ssm_val_dim;
-			float    rms_eps   = cfg_.rms_eps;
-
-			void *params[] = {
-				&qkv_conv, &z_all, &a_all, &b_all,
-				&dt_bias, &ssm_a, &norm_w, &delta_s, &y_out,
-				&nt, &qkv_dim, &inner_dim, &k_heads, &v_heads, &k_dim, &v_dim, &rms_eps
-			};
 			const unsigned int shared_bytes = align16_u32(
-				(2u * static_cast<size_t>(k_dim) + static_cast<size_t>(v_dim)) *
-				sizeof(float));
-			rc = launch_kernel(fn_deltanet_, v_heads, 1u, 1u,
-					   128u, 1u, 1u, shared_bytes, params);
+				(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
+				 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
+			rc = launch(fn_deltanet_, cfg_.ssm_val_heads, 1u, 128u, shared_bytes,
+				    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
+				    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, st.delta_s, lin_y_buf_,
+				    n_tokens, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
+				    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
+				    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps);
 			if (rc != 0)
 				return rc;
 		}
@@ -2083,13 +1840,8 @@ private:
 			return rc;
 
 		if (n_ff > 0u) {
-			void    *gate_ptr = ffn_gate_buf_;
-			void    *up_ptr   = ffn_up_buf_;
-			void    *out_ptr  = ffn_gate_buf_;
-			uint32_t count    = n_ff;
-			void *params[] = { &gate_ptr, &up_ptr, &out_ptr, &count };
-			rc = launch_kernel(fn_swiglu_, (count + 255u) / 256u, 1u, 1u,
-					   256u, 1u, 1u, 0u, params);
+			rc = launch(fn_swiglu_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
+				    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff);
 			if (rc != 0)
 				return rc;
 		}
@@ -2192,27 +1944,35 @@ private:
 			if (half_bytes > 0u) {
 				rc = copy_vram_and_shared(ptr_add_bytes(st.k_cache, kv_off),
 							  info, byte_offset, half_bytes, is_export);
-				if (rc != 0)
+				if (rc != 0) {
+					(void)sync();
 					return rc;
+				}
 				rc = copy_vram_and_shared(ptr_add_bytes(st.v_cache, kv_off),
 							  info, byte_offset + half_bytes, half_bytes,
 							  is_export);
-				if (rc != 0)
+				if (rc != 0) {
+					(void)sync();
 					return rc;
+				}
 			}
 		} else {
 			if (st.conv_bytes > 0u && st.conv_state) {
 				rc = copy_vram_and_shared(st.conv_state, info,
 							  byte_offset, st.conv_bytes, is_export);
-				if (rc != 0)
+				if (rc != 0) {
+					(void)sync();
 					return rc;
+				}
 			}
 			if (st.s_bytes > 0u && st.delta_s) {
 				rc = copy_vram_and_shared(st.delta_s, info,
 							  byte_offset + st.conv_bytes, st.s_bytes,
 							  is_export);
-				if (rc != 0)
+				if (rc != 0) {
+					(void)sync();
 					return rc;
+				}
 			}
 		}
 
@@ -2227,10 +1987,11 @@ private:
 	std::string                 device_name_;
 	struct cinder_metal_hip_fns hip_alloc_fns_{};
 
-	hipModule_t module_    = nullptr;
-	hipStream_t stream_    = nullptr;
-	hipEvent_t  sync_ev_   = nullptr;
-	void       *dummy_buf_ = nullptr;
+	hipModule_t  module_       = nullptr;
+	hipStream_t  stream_       = nullptr;
+	hipEvent_t   sync_ev_      = nullptr;
+	void        *dummy_buf_    = nullptr;
+	mutable bool stream_dirty_ = false;
 
 	/* Resolved HSACO kernel functions */
 	hipFunction_t fn_embed_       = nullptr;

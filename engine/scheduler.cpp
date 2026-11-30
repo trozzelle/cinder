@@ -40,6 +40,37 @@ inline double elapsed_us(SteadyClock::time_point t0, SteadyClock::time_point t1)
 	return std::chrono::duration<double, std::micro>(t1 - t0).count();
 }
 
+using TimeInterval = std::pair<SteadyClock::time_point, SteadyClock::time_point>;
+
+double merged_intervals_us(std::vector<TimeInterval> intervals)
+{
+	if (intervals.empty())
+		return 0.0;
+	std::sort(intervals.begin(), intervals.end(),
+		  [](const TimeInterval &a, const TimeInterval &b) {
+			  if (a.first != b.first)
+				  return a.first < b.first;
+			  return a.second < b.second;
+		  });
+	double total_us = 0.0;
+	auto cur_start = intervals[0].first;
+	auto cur_end   = std::max(intervals[0].first, intervals[0].second);
+	for (size_t i = 1; i < intervals.size(); i++) {
+		const auto s = intervals[i].first;
+		const auto e = std::max(s, intervals[i].second);
+		if (s <= cur_end) {
+			if (e > cur_end)
+				cur_end = e;
+		} else {
+			total_us += elapsed_us(cur_start, cur_end);
+			cur_start = s;
+			cur_end   = e;
+		}
+	}
+	total_us += elapsed_us(cur_start, cur_end);
+	return total_us;
+}
+
 inline size_t align_up(size_t val, size_t align)
 {
 	return (val + align - 1u) & ~(align - 1u);
@@ -99,11 +130,16 @@ int32_t argmax_token(const float *logits, uint32_t vocab_size)
 	if (!logits || vocab_size == 0u)
 		return 0;
 	int32_t best_id = 0;
-	float best_val = logits[0];
-	for (uint32_t i = 1; i < vocab_size; i++) {
-		if (logits[i] > best_val) {
-			best_val = logits[i];
+	float best_val = -std::numeric_limits<float>::infinity();
+	bool found = false;
+	for (uint32_t i = 0; i < vocab_size; i++) {
+		const float v = logits[i];
+		if (std::isnan(v))
+			continue;
+		if (!found || v > best_val) {
+			best_val = v;
 			best_id  = static_cast<int32_t>(i);
+			found    = true;
 		}
 	}
 	return best_id;
@@ -120,28 +156,45 @@ void build_filtered_probs(const float *logits,
 	if (vocab_size == 0u)
 		return;
 
-	if (temperature <= 0.0f) {
+	if (!std::isfinite(temperature) || temperature <= 0.0f) {
 		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
 		return;
 	}
 
 	const float inv_t = 1.0f / temperature;
 	float max_l = -std::numeric_limits<float>::infinity();
+	bool has_finite = false;
 	for (uint32_t i = 0; i < vocab_size; i++) {
-		float v = logits[i] * inv_t;
-		if (v > max_l)
+		if (!std::isfinite(logits[i]))
+			continue;
+		const float v = logits[i] * inv_t;
+		if (std::isfinite(v) && (!has_finite || v > max_l)) {
 			max_l = v;
+			has_finite = true;
+		}
+	}
+	if (!has_finite) {
+		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
+		return;
 	}
 
 	std::vector<std::pair<float, uint32_t>> cand;
 	cand.reserve(vocab_size);
 	double sum = 0.0;
 	for (uint32_t i = 0; i < vocab_size; i++) {
-		float p = std::expf(logits[i] * inv_t - max_l);
+		float p = 0.0f;
+		if (std::isfinite(logits[i])) {
+			const float scaled = logits[i] * inv_t;
+			if (std::isfinite(scaled)) {
+				const float e = std::expf(scaled - max_l);
+				if (std::isfinite(e) && e > 0.0f)
+					p = e;
+			}
+		}
 		cand.emplace_back(p, i);
 		sum += static_cast<double>(p);
 	}
-	if (sum <= 0.0) {
+	if (!(sum > 0.0) || !std::isfinite(sum)) {
 		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
 		return;
 	}
@@ -272,8 +325,27 @@ DualGpuEngine::~DualGpuEngine()
 	shutdown();
 }
 
+void DualGpuEngine::sync_backends()
+{
+	if (primary_) {
+		(void)primary_->bind_thread();
+		(void)primary_->sync();
+	}
+	if (secondary_) {
+		(void)secondary_->bind_thread();
+		(void)secondary_->sync();
+	}
+}
+
 void DualGpuEngine::shutdown()
 {
+	/*
+	 * Drain all GPU queues BEFORE resetting the ring or releasing the shared
+	 * zero-copy arena (cinder_metal_ring_reset / cinder_metal_buf_destroy
+	 * require idle GPUs so no in-flight DMA/compute touches r9700_gpuva or MTLBuffer).
+	 */
+	sync_backends();
+
 	/* Strict reverse teardown: ring -> shared buf -> backends -> metal ctx -> ggufs */
 	if (ring_) {
 		(void)cinder_metal_ring_reset(ring_);
@@ -292,6 +364,81 @@ void DualGpuEngine::shutdown()
 	}
 	draft_gguf_.close();
 	gguf_.close();
+}
+
+int DualGpuEngine::prefill_chunks(ComputeBackend *backend,
+				  const std::vector<int32_t> &prompt_ids,
+				  uint32_t layer_start,
+				  uint32_t layer_end,
+				  uint32_t &last_n_out)
+{
+	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
+	uint32_t pos = 0u;
+	uint32_t last_n = 0u;
+	while (pos < prompt_len) {
+		const uint32_t n = std::min(chunk, prompt_len - pos);
+		int rc = backend->embed_tokens(prompt_ids.data() + pos, n);
+		if (rc == 0)
+			rc = backend->run_layer_range(layer_start, layer_end, pos, n);
+		if (rc != 0)
+			return rc;
+		pos += n;
+		last_n = n;
+	}
+	last_n_out = last_n;
+	return 0;
+}
+
+bool DualGpuEngine::emit_token(int32_t tok,
+			       uint32_t max_tokens,
+			       RunStats &stats,
+			       const TokenCallback &on_token)
+{
+	stats.generated_ids.push_back(tok);
+	stats.generated_tokens++;
+	if (on_token)
+		on_token(tok, tok_.decode_token(tok));
+	return tok_.is_eos(tok) || stats.generated_tokens >= max_tokens;
+}
+
+int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
+					 const ModelConfig &cfg,
+					 int32_t cur_tok,
+					 uint32_t pos,
+					 uint32_t max_tokens,
+					 std::vector<float> &logits,
+					 std::mt19937_64 &rng,
+					 RunStats &stats,
+					 const TokenCallback &on_token,
+					 std::string *err,
+					 const char *err_prefix)
+{
+	const auto t_dec0 = SteadyClock::now();
+	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+		int rc = backend->embed_tokens(&cur_tok, 1u);
+		if (rc == 0)
+			rc = backend->run_layer_range(0u, cfg.n_layers, pos, 1u);
+		if (rc == 0)
+			rc = backend->final_norm_and_lm_head(1u, true, logits.data());
+		if (rc == 0)
+			rc = backend->sync();
+		if (rc != 0) {
+			set_err(err, std::string(err_prefix) + " (" + std::to_string(rc) + ")");
+			return rc;
+		}
+		pos++;
+
+		if (opts_.dump_logits)
+			stats.last_logits = logits;
+
+		cur_tok = sample_token(logits.data(), cfg.vocab_size, opts_, rng);
+		if (emit_token(cur_tok, max_tokens, stats, on_token))
+			break;
+	}
+	const auto t_dec1 = SteadyClock::now();
+	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
+	return 0;
 }
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
@@ -504,9 +651,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
+		/* Keep LayerSplit 4-slot arena inside a single 64 MiB Cinder DART slab. */
+		constexpr size_t kMaxLayerSplitSlot = 16u * 1024u * 1024u;
 		const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-		const size_t raw_slot = static_cast<size_t>(opts_.prefill_chunk) *
-					cfg_.d_model * elem_bytes;
+		const size_t per_tok_bytes = static_cast<size_t>(cfg_.d_model) * elem_bytes;
+		if (per_tok_bytes > 0u) {
+			const uint32_t max_chunk = std::max<uint32_t>(
+				1u, static_cast<uint32_t>(kMaxLayerSplitSlot / per_tok_bytes));
+			if (opts_.prefill_chunk > max_chunk)
+				opts_.prefill_chunk = max_chunk;
+		}
+		const size_t raw_slot = static_cast<size_t>(opts_.prefill_chunk) * per_tok_bytes;
 		const size_t slot_stride = align_up(std::max<size_t>(raw_slot, CINDER_METAL_PAGE_SIZE),
 						    CINDER_METAL_PAGE_SIZE);
 		const uint32_t slot_count = 4u;
@@ -539,6 +694,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
+		if (draft_cfg_.max_seq_len > 0u && opts_.context_len > draft_cfg_.max_seq_len)
+			opts_.context_len = draft_cfg_.max_seq_len;
 
 		primary_   = make_backend(opts_.target_gpu, err);
 		secondary_ = make_backend(opts_.draft_gpu, err);
@@ -651,6 +808,7 @@ int DualGpuEngine::generate(const std::vector<int32_t> &prompt_ids,
 			stats.shared_zero_copy = info.is_zero_copy;
 	}
 
+	sync_backends();
 	primary_->reset_state();
 	if (secondary_)
 		secondary_->reset_state();
@@ -687,24 +845,15 @@ int DualGpuEngine::run_single(const std::vector<int32_t> &prompt_ids,
 	}
 
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
-	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 	std::vector<float> logits(cfg_.vocab_size);
 	std::mt19937_64 rng(opts_.seed);
 
 	const auto t_pf0 = SteadyClock::now();
-	uint32_t pos = 0u;
 	uint32_t last_n = 0u;
-	while (pos < prompt_len) {
-		const uint32_t n = std::min(chunk, prompt_len - pos);
-		rc = primary_->embed_tokens(prompt_ids.data() + pos, n);
-		if (rc == 0)
-			rc = primary_->run_layer_range(0u, cfg_.n_layers, pos, n);
-		if (rc != 0) {
-			set_err(err, "single prefill failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-		pos += n;
-		last_n = n;
+	rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
+	if (rc != 0) {
+		set_err(err, "single prefill failed (" + std::to_string(rc) + ")");
+		return rc;
 	}
 
 	rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
@@ -723,43 +872,12 @@ int DualGpuEngine::run_single(const std::vector<int32_t> &prompt_ids,
 		return 0;
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens)
+	if (emit_token(cur_tok, max_tokens, stats, on_token))
 		return 0;
 
-	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
-		rc = primary_->embed_tokens(&cur_tok, 1u);
-		if (rc == 0)
-			rc = primary_->run_layer_range(0u, cfg_.n_layers, pos, 1u);
-		if (rc == 0)
-			rc = primary_->final_norm_and_lm_head(1u, true, logits.data());
-		if (rc == 0)
-			rc = primary_->sync();
-		if (rc != 0) {
-			set_err(err, "single decode failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-		pos++;
-
-		if (opts_.dump_logits)
-			stats.last_logits = logits;
-
-		cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok))
-			break;
-	}
-	const auto t_dec1 = SteadyClock::now();
-	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
-
-	return 0;
+	return decode_single_backend(primary_.get(), cfg_, cur_tok, prompt_len,
+				     max_tokens, logits, rng, stats, on_token,
+				     err, "single decode failed");
 }
 
 int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
@@ -787,9 +905,11 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		std::atomic<bool> failed{false};
 		int prod_rc = 0;
 		int cons_rc = 0;
-		double prod_handoff_us = 0.0;
 		uint64_t prod_handoffs = 0u;
-		double cons_handoff_us = 0.0;
+		std::vector<TimeInterval> prod_intervals;
+		std::vector<TimeInterval> cons_intervals;
+		prod_intervals.reserve(n_chunks);
+		cons_intervals.reserve(n_chunks);
 
 		std::thread producer([&]() {
 			int rc = primary_->bind_thread();
@@ -834,7 +954,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 					rc = cinder_metal_ring_publish(ring_, slot.slot_index, payload, dir, tag);
 				}
 				const auto th1 = SteadyClock::now();
-				prod_handoff_us += elapsed_us(th0, th1);
+				prod_intervals.emplace_back(th0, th1);
 				prod_handoffs++;
 
 				if (rc != 0) {
@@ -870,7 +990,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 				if (rc == 0)
 					rc = secondary_->sync();
 				const auto th1 = SteadyClock::now();
-				cons_handoff_us += elapsed_us(th0, th1);
+				cons_intervals.emplace_back(th0, th1);
 
 				int rel_rc = cinder_metal_ring_release_read(ring_, slot.slot_index);
 				if (rc == 0 && rel_rc != 0)
@@ -894,13 +1014,15 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		consumer.join();
 
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
+			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
 			int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
 			set_err(err, "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
 
-		stats.handoff_total_us += prod_handoff_us + cons_handoff_us;
+		prod_intervals.insert(prod_intervals.end(), cons_intervals.begin(), cons_intervals.end());
+		stats.handoff_total_us += merged_intervals_us(std::move(prod_intervals));
 		stats.handoff_count    += prod_handoffs;
 	} else {
 		/* Single-chunk prefill */
@@ -954,6 +1076,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		if (rc == 0)
 			rc = secondary_->sync();
 		if (rc != 0) {
+			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
 			set_err(err, "layer-split secondary prefill failed (" + std::to_string(rc) + ")");
 			return rc;
@@ -969,11 +1092,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		return 0;
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens)
+	if (emit_token(cur_tok, max_tokens, stats, on_token))
 		return 0;
 
 	uint32_t pos = prompt_len;
@@ -1030,6 +1149,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		if (rc == 0)
 			rc = secondary_->sync();
 		if (rc != 0) {
+			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
 			set_err(err, "layer-split secondary decode failed (" + std::to_string(rc) + ")");
 			return rc;
@@ -1040,11 +1160,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 			stats.last_logits = logits;
 
 		cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok))
+		if (emit_token(cur_tok, max_tokens, stats, on_token))
 			break;
 	}
 	const auto t_dec1 = SteadyClock::now();
@@ -1060,7 +1176,6 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				   std::string *err)
 {
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
-	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 	const uint32_t V = cfg_.vocab_size;
 	const bool target_has_linear = has_linear_layers(cfg_);
 	const bool draft_has_linear  = has_linear_layers(draft_cfg_);
@@ -1075,25 +1190,11 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 
 	std::thread t_target([&]() {
 		int rc = primary_->bind_thread();
-		if (rc != 0) {
-			target_rc = rc;
-			return;
-		}
-		uint32_t p = 0u;
 		uint32_t last_n = 0u;
-		while (p < prompt_len) {
-			uint32_t n = std::min(chunk, prompt_len - p);
-			rc = primary_->embed_tokens(prompt_ids.data() + p, n);
-			if (rc == 0)
-				rc = primary_->run_layer_range(0u, cfg_.n_layers, p, n);
-			if (rc != 0) {
-				target_rc = rc;
-				return;
-			}
-			p += n;
-			last_n = n;
-		}
-		rc = primary_->final_norm_and_lm_head(last_n, true, target_logits.data());
+		if (rc == 0)
+			rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
+		if (rc == 0)
+			rc = primary_->final_norm_and_lm_head(last_n, true, target_logits.data());
 		if (rc == 0)
 			rc = primary_->sync();
 		target_rc = rc;
@@ -1101,23 +1202,12 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 
 	std::thread t_draft([&]() {
 		int rc = secondary_->bind_thread();
-		if (rc != 0) {
-			draft_rc = rc;
-			return;
-		}
-		uint32_t p = 0u;
-		while (p < prompt_len) {
-			uint32_t n = std::min(chunk, prompt_len - p);
-			rc = secondary_->embed_tokens(prompt_ids.data() + p, n);
-			if (rc == 0)
-				rc = secondary_->run_layer_range(0u, draft_cfg_.n_layers, p, n);
-			if (rc != 0) {
-				draft_rc = rc;
-				return;
-			}
-			p += n;
-		}
-		draft_rc = secondary_->sync();
+		uint32_t last_n = 0u;
+		if (rc == 0)
+			rc = prefill_chunks(secondary_.get(), prompt_ids, 0u, draft_cfg_.n_layers, last_n);
+		if (rc == 0)
+			rc = secondary_->sync();
+		draft_rc = rc;
 	});
 
 	t_target.join();
@@ -1137,11 +1227,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		return 0;
 
 	int32_t cur_tok = sample_token(target_logits.data(), V, opts_, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens)
+	if (emit_token(cur_tok, max_tokens, stats, on_token))
 		return 0;
 
 	struct cinder_metal_buf_info shared_info;
@@ -1276,6 +1362,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		stats.handoff_count++;
 
 		if (rc != 0) {
+			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
 			set_err(err, "speculative draft ring handoff failed");
 			return rc;
@@ -1517,9 +1604,11 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		std::atomic<bool> failed{false};
 		int prod_rc = 0;
 		int cons_rc = 0;
-		double prod_xfer_us = 0.0;
-		double cons_xfer_us = 0.0;
 		uint64_t xfer_hops = 0u;
+		std::vector<TimeInterval> prod_intervals;
+		std::vector<TimeInterval> cons_intervals;
+		prod_intervals.reserve(jobs.size());
+		cons_intervals.reserve(jobs.size());
 
 		std::thread producer([&]() {
 			int rc = primary_->bind_thread();
@@ -1564,7 +1653,7 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 						rc = cinder_metal_ring_publish(ring_, slot.slot_index,
 									       jobs[j].bytes, dir, j);
 					const auto tx1 = SteadyClock::now();
-					prod_xfer_us += elapsed_us(tx0, tx1);
+					prod_intervals.emplace_back(tx0, tx1);
 					xfer_hops++;
 
 					if (rc != 0) {
@@ -1616,7 +1705,7 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 				if (rc == 0)
 					rc = secondary_->sync();
 				const auto tx1 = SteadyClock::now();
-				cons_xfer_us += elapsed_us(tx0, tx1);
+				cons_intervals.emplace_back(tx0, tx1);
 
 				int rel_rc = cinder_metal_ring_release_read(ring_, slot.slot_index);
 				if (rc == 0 && rel_rc != 0)
@@ -1633,15 +1722,18 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		consumer.join();
 
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
+			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
 			int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
 			set_err(err, "prefill-decode overlapped prefill failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
 
-		stats.state_transfer_ms    = (prod_xfer_us + cons_xfer_us) * 1e-3;
+		prod_intervals.insert(prod_intervals.end(), cons_intervals.begin(), cons_intervals.end());
+		const double wall_xfer_us = merged_intervals_us(std::move(prod_intervals));
+		stats.state_transfer_ms    = wall_xfer_us * 1e-3;
 		stats.state_transfer_bytes = total_state_bytes;
-		stats.handoff_total_us     = prod_xfer_us + cons_xfer_us;
+		stats.handoff_total_us     = wall_xfer_us;
 		stats.handoff_count        = xfer_hops;
 	} else {
 		/* Chunked prefill on primary_, followed by 4-slot pipelined state streaming */
@@ -1650,19 +1742,11 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 			set_err(err, "prefill-decode primary bind_thread failed");
 			return rc;
 		}
-		uint32_t p = 0u;
 		uint32_t last_n = 0u;
-		while (p < prompt_len) {
-			const uint32_t n = std::min(chunk, prompt_len - p);
-			rc = primary_->embed_tokens(prompt_ids.data() + p, n);
-			if (rc == 0)
-				rc = primary_->run_layer_range(0u, cfg_.n_layers, p, n);
-			if (rc != 0) {
-				set_err(err, "prefill-decode chunked prefill failed (" + std::to_string(rc) + ")");
-				return rc;
-			}
-			p += n;
-			last_n = n;
+		rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
+		if (rc != 0) {
+			set_err(err, "prefill-decode chunked prefill failed (" + std::to_string(rc) + ")");
+			return rc;
 		}
 		rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
 		if (rc == 0)
@@ -1753,6 +1837,7 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		const auto t_tx1 = SteadyClock::now();
 
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
+			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
 			int trc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
 			set_err(err, "prefill-decode state transfer failed (" + std::to_string(trc) + ")");
@@ -1774,11 +1859,7 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		return 0;
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens)
+	if (emit_token(cur_tok, max_tokens, stats, on_token))
 		return 0;
 
 	int rc = secondary_->bind_thread();
@@ -1787,37 +1868,9 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		return rc;
 	}
 
-	uint32_t pos = prompt_len;
-	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
-		rc = secondary_->embed_tokens(&cur_tok, 1u);
-		if (rc == 0)
-			rc = secondary_->run_layer_range(0u, cfg_.n_layers, pos, 1u);
-		if (rc == 0)
-			rc = secondary_->final_norm_and_lm_head(1u, true, logits.data());
-		if (rc == 0)
-			rc = secondary_->sync();
-		if (rc != 0) {
-			set_err(err, "prefill-decode decode step failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-		pos++;
-
-		if (opts_.dump_logits)
-			stats.last_logits = logits;
-
-		cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok))
-			break;
-	}
-	const auto t_dec1 = SteadyClock::now();
-	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
-
-	return 0;
+	return decode_single_backend(secondary_.get(), cfg_, cur_tok, prompt_len,
+				     max_tokens, logits, rng, stats, on_token,
+				     err, "prefill-decode decode step failed");
 }
 
 } /* namespace cinder */

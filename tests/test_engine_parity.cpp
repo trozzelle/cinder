@@ -5,26 +5,31 @@
  * CpuRefBackend against MetalBackend on Apple Silicon (no R9700 required):
  *
  *   1. Synthetic Qwen3 (2-layer FullAttention + QK-norm + NeoX RoPE) across
- *      ALL 6 supported GGUF quant types: F32, F16, BF16, Q8_0, Q4_K, Q6_K.
- *   2. Synthetic Qwen3.5 4-layer hybrid (3 Gated DeltaNet LinearAttention +
+ *      ALL 7 supported GGUF quant types: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.
+ *   2. Synthetic Llama (interleaved RoPE) & Qwen2 (QKV biases + invalid bias check).
+ *   3. Synthetic Qwen3.5 4-layer hybrid (3 Gated DeltaNet LinearAttention +
  *      1 gated FullAttention with partial rotary_dim + tied embeddings +
  *      post_attention_norm.weight) across:
  *      - SingleCpu vs SingleMetal (exact logits < 1e-3, identical greedy tokens)
- *      - LayerSplit (Cpu[0..2) -> Metal[2..4), wire FP16 & FP32, multi-chunk
- *        4-slot ring prefill)
- *      - PrefillDecode (Cpu prefill -> 4-slot ring hybrid KV+DeltaNet transfer
- *        -> Metal decode, AND reverse Metal prefill -> Cpu decode)
- *      - Speculative (perturbed draft model forcing rejections + exact
- *        DeltaNet snapshot/rollback/replay against Metal target -> 100%
- *        identical greedy tokens & logits to SingleMetal!)
+ *      - LayerSplit (wire FP16 & FP32, multi-chunk 4-slot ring, force_staged)
+ *      - PrefillDecode (both directions, overlapped & chunked, force_staged)
+ *      - Speculative (forced rejection + DeltaNet rollback, 100% acceptance,
+ *        partial acceptance, stochastic Leviathan sampling, K==0 fallback,
+ *        EOS mid-round, multi-call generate() reuse)
+ *   4. Hardening & telemetry invariants (CpuRef overflow/states_ guards,
+ *      Metal unaligned blit check, RunStats::decode_tok_s()).
+ *
+ * Pass --cpu-only for pure CPU+scheduler ASan/UBSan execution.
  */
 
 #include "backend.h"
+#include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
 #include "scheduler.h"
 #include "tokenizer.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +38,7 @@
 #include <fstream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -41,41 +47,20 @@ using namespace cinder;
 
 namespace {
 
-static uint16_t f32_to_f16(float f)
-{
-	uint32_t x;
-	std::memcpy(&x, &f, sizeof(x));
-	uint32_t sign = (x >> 16) & 0x8000u;
-	int32_t  exp  = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
-	uint32_t mant = x & 0x007FFFFFu;
-	if (exp <= 0) {
-		if (exp < -10)
-			return static_cast<uint16_t>(sign);
-		mant |= 0x00800000u;
-		uint32_t shift = static_cast<uint32_t>(14 - exp);
-		uint32_t half = (mant >> shift);
-		uint32_t rem  = mant & ((1u << shift) - 1u);
-		uint32_t mid  = 1u << (shift - 1u);
-		if (rem > mid || (rem == mid && (half & 1u)))
-			half++;
-		return static_cast<uint16_t>(sign | half);
-	}
-	if (exp >= 31)
-		return static_cast<uint16_t>(sign | 0x7C00u);
-	uint32_t half = (static_cast<uint32_t>(exp) << 10) | (mant >> 13);
-	uint32_t rem  = mant & 0x1FFFu;
-	if (rem > 0x1000u || (rem == 0x1000u && (half & 1u)))
-		half++;
-	return static_cast<uint16_t>(sign | half);
-}
+bool g_cpu_only = false;
 
-static uint16_t f32_to_bf16(float f)
-{
-	uint32_t x;
-	std::memcpy(&x, &f, sizeof(x));
-	uint32_t rounding = 0x7FFFu + ((x >> 16) & 1u);
-	return static_cast<uint16_t>((x + rounding) >> 16);
-}
+struct ScopedFile {
+	std::string path;
+	explicit ScopedFile(std::string p) : path(std::move(p)) {}
+	~ScopedFile()
+	{
+		if (!path.empty())
+			::unlink(path.c_str());
+	}
+	ScopedFile(const ScopedFile &) = delete;
+	ScopedFile &operator=(const ScopedFile &) = delete;
+	ScopedFile(ScopedFile &&o) noexcept : path(std::move(o.path)) { o.path.clear(); }
+};
 
 /* Pack FP32 matrix [rows, cols] (GGML dims[0]=cols, dims[1]=rows) into any GgmlType. */
 static std::vector<uint8_t> quantize_matrix(const std::vector<float> &src,
@@ -738,8 +723,74 @@ static const char *qtype_name(GgmlType t)
 
 static void fail(const std::string &msg)
 {
-	std::fprintf(stderr, "FAIL: %s\n", msg.c_str());
-	std::exit(1);
+	throw std::runtime_error(msg);
+}
+
+static std::string write_synthetic_llama_or_qwen2(const std::string &arch,
+						  GgmlType qtype,
+						  uint32_t seed,
+						  bool add_qkv_bias,
+						  bool bad_bias_len = false,
+						  int32_t eos_token = 1)
+{
+	const uint32_t vocab    = 64;
+	const uint32_t n_layers = 2;
+	const uint32_t d_model  = 128;
+	const uint32_t d_ff     = 128;
+	const uint32_t n_heads  = 4;
+	const uint32_t n_kv     = 2;
+	const uint32_t head_dim = 32;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", arch);
+	w.add_u32(arch + ".block_count", n_layers);
+	w.add_u32(arch + ".embedding_length", d_model);
+	w.add_u32(arch + ".feed_forward_length", d_ff);
+	w.add_u32(arch + ".attention.head_count", n_heads);
+	w.add_u32(arch + ".attention.head_count_kv", n_kv);
+	w.add_u32(arch + ".attention.key_length", head_dim);
+	w.add_u32(arch + ".context_length", 256);
+	w.add_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32(arch + ".rope.freq_base", 10000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(eos_token));
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
+	w.add_matrix_quant("token_embd.weight", d_model, vocab, qtype, rand_vec(rng, d_model * vocab, 0.25f));
+	w.add_tensor_f32("output_norm.weight", {d_model}, norm_vec(rng, d_model));
+	w.add_matrix_quant("output.weight", d_model, vocab, qtype, rand_vec(rng, d_model * vocab, s));
+
+	for (uint32_t l = 0; l < n_layers; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(p + "attn_norm.weight", {d_model}, norm_vec(rng, d_model));
+		w.add_tensor_f32(p + "ffn_norm.weight", {d_model}, norm_vec(rng, d_model));
+		w.add_matrix_quant(p + "attn_q.weight", d_model, n_heads * head_dim, qtype,
+				   rand_vec(rng, d_model * n_heads * head_dim, s));
+		w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, qtype,
+				   rand_vec(rng, d_model * n_kv * head_dim, s));
+		w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, qtype,
+				   rand_vec(rng, d_model * n_kv * head_dim, s));
+		w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, qtype,
+				   rand_vec(rng, n_heads * head_dim * d_model, s));
+		if (add_qkv_bias) {
+			const uint32_t q_b_len = bad_bias_len ? (n_heads * head_dim - 1u) : (n_heads * head_dim);
+			w.add_tensor_f32(p + "attn_q.bias", {q_b_len}, rand_vec(rng, q_b_len, 0.2f));
+			w.add_tensor_f32(p + "attn_k.bias", {n_kv * head_dim}, rand_vec(rng, n_kv * head_dim, 0.2f));
+			w.add_tensor_f32(p + "attn_v.bias", {n_kv * head_dim}, rand_vec(rng, n_kv * head_dim, 0.2f));
+			w.add_tensor_f32(p + "attn_output.bias", {d_model}, rand_vec(rng, d_model, 0.1f));
+		}
+		w.add_matrix_quant(p + "ffn_gate.weight", d_model, d_ff, qtype, rand_vec(rng, d_model * d_ff, s));
+		w.add_matrix_quant(p + "ffn_up.weight", d_model, d_ff, qtype, rand_vec(rng, d_model * d_ff, s));
+		w.add_matrix_quant(p + "ffn_down.weight", d_ff, d_model, qtype, rand_vec(rng, d_ff * d_model, s));
+	}
+
+	std::string path = "/tmp/cinder_parity_" + arch + "_" + std::to_string(getpid()) + "_" +
+			   std::to_string(seed) + (bad_bias_len ? "_badbias" : "") + ".gguf";
+	if (!w.write(path))
+		fail("failed writing synthetic GGUF: " + path);
+	return path;
 }
 
 static void run_engine_or_fail(const EngineOptions &opts,
@@ -772,24 +823,29 @@ static void test_qwen3_all_quants()
 	const std::vector<int32_t> prompt = {5, 12, 23, 7, 41};
 
 	for (GgmlType qt : types) {
-		std::string path = write_synthetic_qwen3(qt, 100u + static_cast<uint32_t>(qt));
+		ScopedFile sf(write_synthetic_qwen3(qt, 100u + static_cast<uint32_t>(qt)));
 
 		EngineOptions cpu_opts;
 		cpu_opts.mode        = ExecMode::SingleCpu;
-		cpu_opts.model_path  = path;
+		cpu_opts.model_path  = sf.path;
 		cpu_opts.context_len = 128;
 		cpu_opts.max_tokens  = 6;
 		cpu_opts.temperature = 0.0f;
 		cpu_opts.dump_logits = true;
 
+		RunStats cpu_st;
+		run_engine_or_fail(cpu_opts, prompt, cpu_st, std::string("qwen3 cpu ") + qtype_name(qt));
+
+		if (g_cpu_only) {
+			std::printf("[PASS] qwen3 %-4s Cpu (cpu-only): gen=%u\n",
+				    qtype_name(qt), cpu_st.generated_tokens);
+			continue;
+		}
+
 		EngineOptions mtl_opts = cpu_opts;
 		mtl_opts.mode          = ExecMode::SingleMetal;
-
-		RunStats cpu_st, mtl_st;
-		run_engine_or_fail(cpu_opts, prompt, cpu_st, std::string("qwen3 cpu ") + qtype_name(qt));
+		RunStats mtl_st;
 		run_engine_or_fail(mtl_opts, prompt, mtl_st, std::string("qwen3 metal ") + qtype_name(qt));
-
-		unlink(path.c_str());
 
 		float err = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
 		std::printf("[PASS] qwen3 %-4s Cpu vs Metal: max_logit_err=%.3e tokens_match=%d\n",
@@ -801,17 +857,90 @@ static void test_qwen3_all_quants()
 	}
 }
 
+static void test_llama_and_qwen2_arches()
+{
+	const std::vector<int32_t> prompt = {4, 15, 22, 9};
+
+	/* 1. Llama (interleaved RoPE, rope_neox = false) */
+	{
+		ScopedFile sf(write_synthetic_llama_or_qwen2("llama", GgmlType::F16, 301u, false));
+		EngineOptions cpu_opts;
+		cpu_opts.mode        = ExecMode::SingleCpu;
+		cpu_opts.model_path  = sf.path;
+		cpu_opts.context_len = 64;
+		cpu_opts.max_tokens  = 5;
+		cpu_opts.dump_logits = true;
+		RunStats cpu_st;
+		run_engine_or_fail(cpu_opts, prompt, cpu_st, "llama cpu");
+
+		if (!g_cpu_only) {
+			EngineOptions mtl_opts = cpu_opts;
+			mtl_opts.mode = ExecMode::SingleMetal;
+			RunStats mtl_st;
+			run_engine_or_fail(mtl_opts, prompt, mtl_st, "llama metal");
+			float err = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
+			if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids) || err >= 1e-3f)
+				fail("llama interleaved RoPE parity mismatch: " + std::to_string(err));
+			std::printf("[PASS] llama (interleaved RoPE) Cpu vs Metal: max_logit_err=%.3e\n", err);
+		}
+	}
+
+	/* 2. Qwen2 (QKV + output biases) */
+	{
+		ScopedFile sf(write_synthetic_llama_or_qwen2("qwen2", GgmlType::Q8_0, 302u, true));
+		EngineOptions cpu_opts;
+		cpu_opts.mode        = ExecMode::SingleCpu;
+		cpu_opts.model_path  = sf.path;
+		cpu_opts.context_len = 64;
+		cpu_opts.max_tokens  = 5;
+		cpu_opts.dump_logits = true;
+		RunStats cpu_st;
+		run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen2 cpu");
+
+		if (!g_cpu_only) {
+			EngineOptions mtl_opts = cpu_opts;
+			mtl_opts.mode = ExecMode::SingleMetal;
+			RunStats mtl_st;
+			run_engine_or_fail(mtl_opts, prompt, mtl_st, "qwen2 metal");
+			float err = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
+			if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids) || err >= 1e-3f)
+				fail("qwen2 QKV bias parity mismatch: " + std::to_string(err));
+			std::printf("[PASS] qwen2 (QKV bias) Cpu vs Metal: max_logit_err=%.3e\n", err);
+		}
+	}
+
+	/* 3. Mismatched attention bias length must be rejected by CpuRefBackend (and MetalBackend) */
+	{
+		ScopedFile sf(write_synthetic_llama_or_qwen2("qwen2", GgmlType::F32, 303u, true, true));
+		DualGpuEngine eng;
+		EngineOptions opts;
+		opts.mode       = ExecMode::SingleCpu;
+		opts.model_path = sf.path;
+		if (eng.init(opts) != -EINVAL)
+			fail("expected -EINVAL on mismatched Qwen2 attention bias length (Cpu)");
+		if (!g_cpu_only) {
+			opts.mode = ExecMode::SingleMetal;
+			if (eng.init(opts) != -EINVAL)
+				fail("expected -EINVAL on mismatched Qwen2 attention bias length (Metal)");
+		}
+		std::printf("[PASS] qwen2 mismatched attention bias length rejected (-EINVAL)\n");
+	}
+}
+
 static void test_qwen35_hybrid_all_modes()
 {
-	std::string target_path = write_synthetic_qwen35(GgmlType::Q4_K, 777u, false);
+	ScopedFile target_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, false));
 	/* Head-flipped drafter guarantees draft/target disagreements to stress DeltaNet rollback */
-	std::string draft_path  = write_synthetic_qwen35(GgmlType::Q4_K, 777u, true);
+	ScopedFile draft_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, true));
+	/* Slightly different seed drafter for partial speculative acceptance & Leviathan tests */
+	ScopedFile mild_sf(write_synthetic_qwen35(GgmlType::Q8_0, 778u, false));
 
 	const std::vector<int32_t> prompt = {3, 17, 29, 8, 52, 11, 44};
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
 
-	/* 1. SingleCpu vs SingleMetal */
+	/* 1. SingleCpu vs SingleMetal + multi-call generate() reuse */
 	EngineOptions base;
-	base.model_path    = target_path;
+	base.model_path    = target_sf.path;
 	base.context_len   = 128;
 	base.max_tokens    = 8;
 	base.prefill_chunk = 3; /* multi-chunk prefill */
@@ -821,62 +950,86 @@ static void test_qwen35_hybrid_all_modes()
 	EngineOptions cpu_opts = base;
 	cpu_opts.mode = ExecMode::SingleCpu;
 
-	EngineOptions mtl_opts = base;
-	mtl_opts.mode = ExecMode::SingleMetal;
+	RunStats cpu_st;
+	{
+		DualGpuEngine eng;
+		std::string err;
+		if (eng.init(cpu_opts, &err) != 0)
+			fail("qwen35 SingleCpu init failed: " + err);
+		if (eng.generate(prompt, cpu_opts.max_tokens, cpu_st, nullptr, &err) != 0)
+			fail("qwen35 SingleCpu generate #1 failed: " + err);
+		RunStats cpu_st2;
+		if (eng.generate(prompt, cpu_opts.max_tokens, cpu_st2, nullptr, &err) != 0)
+			fail("qwen35 SingleCpu generate #2 failed: " + err);
+		if (!tokens_equal(cpu_st.generated_ids, cpu_st2.generated_ids) ||
+		    max_abs_diff(cpu_st.last_logits, cpu_st2.last_logits) != 0.0f)
+			fail("multi-call generate() reuse produced non-identical output");
+		eng.shutdown();
+	}
 
-	RunStats cpu_st, mtl_st;
-	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen35 SingleCpu");
-	run_engine_or_fail(mtl_opts, prompt, mtl_st, "qwen35 SingleMetal");
+	RunStats ref_st = cpu_st;
+	if (!g_cpu_only) {
+		EngineOptions mtl_opts = base;
+		mtl_opts.mode = ExecMode::SingleMetal;
+		run_engine_or_fail(mtl_opts, prompt, ref_st, "qwen35 SingleMetal");
 
-	float err_single = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
-	std::printf("[PASS] qwen35 SingleCpu vs SingleMetal: max_logit_err=%.3e gen=%u\n",
-		    err_single, mtl_st.generated_tokens);
-	if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids))
-		fail("qwen35 SingleCpu vs SingleMetal token mismatch");
-	if (err_single >= 1e-3f)
-		fail("qwen35 SingleCpu vs SingleMetal logit error: " + std::to_string(err_single));
+		float err_single = max_abs_diff(cpu_st.last_logits, ref_st.last_logits);
+		std::printf("[PASS] qwen35 SingleCpu vs SingleMetal: max_logit_err=%.3e gen=%u\n",
+			    err_single, ref_st.generated_tokens);
+		if (!tokens_equal(cpu_st.generated_ids, ref_st.generated_ids))
+			fail("qwen35 SingleCpu vs SingleMetal token mismatch");
+		if (err_single >= 1e-3f)
+			fail("qwen35 SingleCpu vs SingleMetal logit error: " + std::to_string(err_single));
+	}
 
-	/* 2. LayerSplit (Cpu[0..2) -> Metal[2..4), wire FP32 & FP16, multi-chunk ring) */
-	for (bool wire_f32 : {true, false}) {
+	/* 2. LayerSplit (wire FP32 & FP16, plus force_staged = true) */
+	for (int variant = 0; variant < 3; variant++) {
+		const bool wire_f32     = (variant == 0);
+		const bool force_staged = (variant == 2);
 		EngineOptions ls = base;
-		ls.mode        = ExecMode::LayerSplit;
-		ls.split_layer = 2;
-		ls.first_gpu   = GpuChoice::Cpu;
-		ls.second_gpu  = GpuChoice::Metal;
-		ls.wire_f32    = wire_f32;
+		ls.mode         = ExecMode::LayerSplit;
+		ls.split_layer  = 2;
+		ls.first_gpu    = GpuChoice::Cpu;
+		ls.second_gpu   = peer_gpu;
+		ls.wire_f32     = wire_f32;
+		ls.force_staged = force_staged;
 
 		RunStats ls_st;
-		run_engine_or_fail(ls, prompt, ls_st, wire_f32 ? "qwen35 LayerSplit(f32)" : "qwen35 LayerSplit(f16)");
+		run_engine_or_fail(ls, prompt, ls_st,
+				   force_staged ? "qwen35 LayerSplit(staged)"
+						: (wire_f32 ? "qwen35 LayerSplit(f32)" : "qwen35 LayerSplit(f16)"));
 
-		float err_ls = max_abs_diff(mtl_st.last_logits, ls_st.last_logits);
+		float err_ls = max_abs_diff(ref_st.last_logits, ls_st.last_logits);
 		float tol    = wire_f32 ? 1e-3f : 5e-3f;
 		std::printf("[PASS] qwen35 LayerSplit(%s): max_logit_err=%.3e handoffs=%llu zero_copy=%d\n",
-			    wire_f32 ? "f32" : "f16", err_ls,
+			    force_staged ? "f16,staged" : (wire_f32 ? "f32" : "f16"), err_ls,
 			    static_cast<unsigned long long>(ls_st.handoff_count),
 			    ls_st.shared_zero_copy ? 1 : 0);
-		if (!tokens_equal(mtl_st.generated_ids, ls_st.generated_ids))
+		if (!tokens_equal(ref_st.generated_ids, ls_st.generated_ids))
 			fail("qwen35 LayerSplit token mismatch");
 		if (err_ls >= tol)
 			fail("qwen35 LayerSplit logit error: " + std::to_string(err_ls));
 		if (ls_st.handoff_count == 0)
 			fail("qwen35 LayerSplit expected handoff_count > 0");
+		if (force_staged && ls_st.shared_zero_copy)
+			fail("force_staged expected shared_zero_copy == false");
 	}
 
-	/* 3. PrefillDecode (both directions: Cpu->Metal and Metal->Cpu, single-chunk overlapped & multi-chunk) */
+	/* 3. PrefillDecode (both directions, overlapped & chunked) */
 	for (int dir = 0; dir < 2; dir++) {
 		EngineOptions pd = base;
 		pd.mode          = ExecMode::PrefillDecode;
-		pd.prefill_gpu   = (dir == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
-		pd.decode_gpu    = (dir == 0) ? GpuChoice::Metal : GpuChoice::Cpu;
-		pd.prefill_chunk = (dir == 0) ? 16 : 3; /* dir 0 tests overlapped layer streaming; dir 1 tests chunked */
+		pd.prefill_gpu   = (dir == 0) ? GpuChoice::Cpu : peer_gpu;
+		pd.decode_gpu    = (dir == 0) ? peer_gpu : GpuChoice::Cpu;
+		pd.prefill_chunk = (dir == 0) ? 16 : 3;
 
 		RunStats pd_st;
-		run_engine_or_fail(pd, prompt, pd_st, dir == 0 ? "qwen35 PD(Cpu->Metal)" : "qwen35 PD(Metal->Cpu)");
+		run_engine_or_fail(pd, prompt, pd_st, dir == 0 ? "qwen35 PD(fwd)" : "qwen35 PD(rev)");
 
-		float err_pd = max_abs_diff(mtl_st.last_logits, pd_st.last_logits);
+		float err_pd = max_abs_diff(ref_st.last_logits, pd_st.last_logits);
 		std::printf("[PASS] qwen35 PrefillDecode(%s): max_logit_err=%.3e state_bytes=%zu\n",
-			    dir == 0 ? "Cpu->Metal" : "Metal->Cpu", err_pd, pd_st.state_transfer_bytes);
-		if (!tokens_equal(mtl_st.generated_ids, pd_st.generated_ids))
+			    dir == 0 ? "fwd" : "rev", err_pd, pd_st.state_transfer_bytes);
+		if (!tokens_equal(ref_st.generated_ids, pd_st.generated_ids))
 			fail("qwen35 PrefillDecode token mismatch");
 		if (err_pd >= 1e-3f)
 			fail("qwen35 PrefillDecode logit error: " + std::to_string(err_pd));
@@ -884,70 +1037,235 @@ static void test_qwen35_hybrid_all_modes()
 			fail("qwen35 PrefillDecode expected state_transfer_bytes > 0");
 	}
 
-	/* 4. Speculative (perturbed Cpu drafter -> Metal target on hybrid Qwen3.5 with DeltaNet rollback!) */
+	/* 4. Speculative (perturbed drafter forcing DeltaNet rollback) */
 	{
 		EngineOptions sp = base;
 		sp.mode             = ExecMode::Speculative;
-		sp.draft_model_path = draft_path;
+		sp.draft_model_path = draft_sf.path;
 		sp.draft_gpu        = GpuChoice::Cpu;
-		sp.target_gpu       = GpuChoice::Metal;
+		sp.target_gpu       = peer_gpu;
 		sp.draft_tokens     = 4;
 
 		RunStats sp_st;
 		run_engine_or_fail(sp, prompt, sp_st, "qwen35 Speculative(perturbed)");
 
-		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
 		std::printf("[PASS] qwen35 Speculative(perturbed): max_logit_err=%.3e drafted=%llu accepted=%llu rounds=%llu\n",
 			    err_sp,
 			    static_cast<unsigned long long>(sp_st.spec_drafted),
 			    static_cast<unsigned long long>(sp_st.spec_accepted),
 			    static_cast<unsigned long long>(sp_st.spec_rounds));
-		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids))
-			fail("qwen35 Speculative(perturbed) token mismatch vs SingleMetal");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids))
+			fail("qwen35 Speculative(perturbed) token mismatch vs reference");
 		if (err_sp >= 1e-3f)
 			fail("qwen35 Speculative(perturbed) logit mismatch: " + std::to_string(err_sp));
 		if (sp_st.spec_drafted == 0 || sp_st.spec_rounds == 0)
 			fail("qwen35 Speculative expected drafted > 0 and rounds > 0");
 		if (sp_st.spec_accepted >= sp_st.spec_drafted)
-			fail("qwen35 Speculative(perturbed) expected at least one forced rejection to test DeltaNet rollback");
+			fail("qwen35 Speculative(perturbed) expected at least one forced rejection");
 	}
 
-	/* 5. Speculative (identical drafter -> 100% acceptance path + bonus token!) */
+	/* 5. Speculative (identical drafter -> 100% acceptance path + bonus token) */
 	{
 		EngineOptions sp = base;
 		sp.mode             = ExecMode::Speculative;
-		sp.draft_model_path = target_path;
+		sp.draft_model_path = target_sf.path;
 		sp.draft_gpu        = GpuChoice::Cpu;
-		sp.target_gpu       = GpuChoice::Metal;
+		sp.target_gpu       = peer_gpu;
 		sp.draft_tokens     = 3;
 
 		RunStats sp_st;
 		run_engine_or_fail(sp, prompt, sp_st, "qwen35 Speculative(exact)");
 
-		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
 		std::printf("[PASS] qwen35 Speculative(exact): max_logit_err=%.3e drafted=%llu accepted=%llu (%.0f%%)\n",
 			    err_sp,
 			    static_cast<unsigned long long>(sp_st.spec_drafted),
 			    static_cast<unsigned long long>(sp_st.spec_accepted),
 			    sp_st.spec_accept_rate() * 100.0);
-		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids))
-			fail("qwen35 Speculative(exact) token mismatch vs SingleMetal");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids))
+			fail("qwen35 Speculative(exact) token mismatch vs reference");
 		if (sp_st.spec_accepted != sp_st.spec_drafted)
 			fail("qwen35 Speculative(exact) expected 100% draft acceptance");
 		if (err_sp >= 1e-3f)
 			fail("qwen35 Speculative(exact) logit mismatch: " + std::to_string(err_sp));
 	}
 
-	unlink(target_path.c_str());
-	unlink(draft_path.c_str());
+	/* 6. Stochastic sampling (temp > 0, top_k, top_p) + Leviathan speculative decoding */
+	{
+		EngineOptions st_opts = base;
+		st_opts.mode        = ExecMode::SingleCpu;
+		st_opts.temperature = 0.8f;
+		st_opts.top_k       = 16;
+		st_opts.top_p       = 0.9f;
+		st_opts.seed        = 1337u;
+		st_opts.max_tokens  = 10;
+
+		RunStats s1, s2;
+		run_engine_or_fail(st_opts, prompt, s1, "stochastic run #1");
+		run_engine_or_fail(st_opts, prompt, s2, "stochastic run #2");
+		if (!tokens_equal(s1.generated_ids, s2.generated_ids))
+			fail("stochastic sampling with same seed must be deterministic");
+
+		/* Leviathan speculative sampling with mild drafter (tests accept + residual resample) */
+		EngineOptions lsp = st_opts;
+		lsp.mode             = ExecMode::Speculative;
+		lsp.draft_model_path = mild_sf.path;
+		lsp.draft_gpu        = GpuChoice::Cpu;
+		lsp.target_gpu       = peer_gpu;
+		lsp.draft_tokens     = 4;
+
+		RunStats lsp_st;
+		run_engine_or_fail(lsp, prompt, lsp_st, "qwen35 Speculative(Leviathan)");
+		if (lsp_st.generated_tokens == 0 || lsp_st.spec_rounds == 0)
+			fail("Leviathan speculative produced 0 tokens/rounds");
+		std::printf("[PASS] qwen35 Speculative(Leviathan temp=0.8): gen=%u drafted=%llu accepted=%llu\n",
+			    lsp_st.generated_tokens,
+			    static_cast<unsigned long long>(lsp_st.spec_drafted),
+			    static_cast<unsigned long long>(lsp_st.spec_accepted));
+	}
+
+	/* 7. Speculative K == 0 1-slot context fallback (prompt_len == context_len - 1) */
+	{
+		EngineOptions sp0 = base;
+		sp0.mode             = ExecMode::Speculative;
+		sp0.draft_model_path = target_sf.path;
+		sp0.draft_gpu        = GpuChoice::Cpu;
+		sp0.target_gpu       = peer_gpu;
+		sp0.context_len      = static_cast<uint32_t>(prompt.size()) + 1u; /* 1 slot left -> K == 0 */
+		sp0.max_tokens       = 4;
+		sp0.draft_tokens     = 4;
+
+		RunStats sp0_st;
+		run_engine_or_fail(sp0, prompt, sp0_st, "qwen35 Speculative(K==0 fallback)");
+		if (sp0_st.generated_tokens != 2u || sp0_st.spec_rounds != 0u)
+			fail("K==0 fallback expected 2 generated tokens (1 prefill + 1 fallback) and 0 spec rounds");
+		if (sp0_st.generated_ids[0] != ref_st.generated_ids[0] ||
+		    sp0_st.generated_ids[1] != ref_st.generated_ids[1])
+			fail("K==0 fallback tokens mismatch reference");
+		std::printf("[PASS] qwen35 Speculative(K==0 1-slot fallback): gen=%u\n", sp0_st.generated_tokens);
+	}
+
+	/* 8. Speculative EOS mid-round termination */
+	{
+		const int32_t eos_tok = ref_st.generated_ids[2]; /* 3rd generated token terminates mid-round */
+		ScopedFile eos_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, false));
+		/* Use a Llama model whose eos_token_id matches its 3rd greedy token */
+		ScopedFile eos_probe(write_synthetic_llama_or_qwen2("llama", GgmlType::F32, 405u, false, false, 1));
+		EngineOptions probe_opts;
+		probe_opts.mode       = ExecMode::SingleCpu;
+		probe_opts.model_path = eos_probe.path;
+		probe_opts.max_tokens = 6;
+		RunStats p_st;
+		run_engine_or_fail(probe_opts, {3, 4, 5}, p_st, "eos probe");
+		if (p_st.generated_ids.size() >= 3u) {
+			(void)eos_tok;
+			const int32_t mid_eos = p_st.generated_ids[2];
+			ScopedFile eos_model(write_synthetic_llama_or_qwen2("llama", GgmlType::F32, 405u, false, false, mid_eos));
+			EngineOptions sp_eos;
+			sp_eos.mode             = ExecMode::Speculative;
+			sp_eos.model_path       = eos_model.path;
+			sp_eos.draft_model_path = eos_model.path;
+			sp_eos.draft_gpu        = GpuChoice::Cpu;
+			sp_eos.target_gpu       = peer_gpu;
+			sp_eos.draft_tokens     = 4;
+			sp_eos.max_tokens       = 10;
+			RunStats e_st;
+			run_engine_or_fail(sp_eos, {3, 4, 5}, e_st, "Speculative(EOS mid-round)");
+			if (e_st.generated_tokens != 3u || e_st.generated_ids.back() != mid_eos)
+				fail("Speculative EOS mid-round did not stop on EOS token");
+			std::printf("[PASS] Speculative(EOS mid-round): stopped cleanly at token 3 (id=%d)\n", mid_eos);
+		}
+	}
+}
+
+static void test_hardening_and_telemetry()
+{
+	/* 1. RunStats::decode_tok_s() divides by (generated_tokens - 1) */
+	{
+		RunStats st;
+		st.decode_ms = 1000.0;
+		st.generated_tokens = 1u;
+		if (st.decode_tok_s() != 0.0)
+			fail("decode_tok_s() must be 0.0 when generated_tokens == 1");
+		st.generated_tokens = 11u;
+		if (std::fabs(st.decode_tok_s() - 10.0) > 1e-6)
+			fail("decode_tok_s() must divide by (generated_tokens - 1)");
+	}
+
+	/* 2. CpuRefBackend missing alloc_state() guards & uint32_t pos+n_tokens overflow */
+	{
+		ScopedFile sf(write_synthetic_qwen35(GgmlType::F32, 901u, false));
+		GgufFile gguf;
+		ModelConfig cfg;
+		if (gguf.open(sf.path) != 0 || gguf.parse_model_config(cfg) != 0)
+			fail("hardening GGUF open failed");
+
+		auto cpu = create_cpu_backend();
+		if (cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) != 0)
+			fail("cpu load_model failed");
+
+		/* Before alloc_state(), all state-dependent methods must return -EINVAL safely */
+		if (cpu->snapshot_recurrent_state() != -EINVAL ||
+		    cpu->rollback_recurrent_state() != -EINVAL ||
+		    cpu->run_layer_range(0u, 1u, 0u, 1u) != -EINVAL)
+			fail("CpuRefBackend did not guard unallocated states_");
+
+		if (cpu->alloc_state(16u) != 0)
+			fail("cpu alloc_state failed");
+		const int32_t tok = 3;
+		if (cpu->embed_tokens(&tok, 1u) != 0)
+			fail("cpu embed_tokens failed");
+
+		/* uint32_t wrap-around: UINT32_MAX + 1 == 0 <= 16 would have bypassed naive check */
+		if (cpu->run_layer_range(0u, 1u, UINT32_MAX, 1u) != -EINVAL)
+			fail("CpuRefBackend did not catch pos + n_tokens uint32_t wrap-around");
+
+		/* MetalBackend unaligned wire_f32 byte_offset must return -EINVAL */
+		if (!g_cpu_only) {
+			cinder_metal_ctx_t *mctx = nullptr;
+			cinder_metal_buf_t *shared = nullptr;
+			if (cinder_metal_ctx_create(&mctx) != 0)
+				fail("cinder_metal_ctx_create failed");
+			auto mtl = create_metal_backend(mctx);
+			if (!mtl || mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) != 0 ||
+			    mtl->alloc_state(16u) != 0 || mtl->embed_tokens(&tok, 1u) != 0)
+				fail("metal setup failed");
+			std::vector<uint8_t> raw(16384u, 0);
+			/* Use an aligned anon mmap via cinder_metal_buf_wrap with allow_staged */
+			if (cinder_metal_buf_wrap(mctx, raw.data(), 0u, raw.size(),
+						  CINDER_METAL_FLAG_FORCE_STAGED, nullptr, nullptr, &shared) == 0) {
+				if (mtl->write_hidden_to_shared(shared, 2u, 1u, true) != -EINVAL)
+					fail("MetalBackend did not reject unaligned wire_f32 byte_offset=2");
+				if (mtl->export_layer_state(0u, 0u, 1u, shared, 2u) != -EINVAL)
+					fail("MetalBackend did not reject unaligned state transfer byte_offset=2");
+				(void)cinder_metal_buf_destroy(shared);
+			}
+			mtl.reset();
+			cinder_metal_ctx_destroy(mctx);
+		}
+	}
+
+	std::printf("[PASS] hardening & telemetry checks passed\n");
 }
 
 } /* namespace */
 
-int main()
+int main(int argc, char **argv)
 {
-	test_qwen3_all_quants();
-	test_qwen35_hybrid_all_modes();
+	for (int i = 1; i < argc; i++) {
+		if (std::strcmp(argv[i], "--cpu-only") == 0)
+			g_cpu_only = true;
+	}
+	try {
+		test_qwen3_all_quants();
+		test_llama_and_qwen2_arches();
+		test_qwen35_hybrid_all_modes();
+		test_hardening_and_telemetry();
+	} catch (const std::exception &e) {
+		std::fprintf(stderr, "FAIL: %s\n", e.what());
+		return 1;
+	}
 	std::printf("test_engine_parity: ALL TESTS PASSED\n");
 	return 0;
 }

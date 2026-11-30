@@ -153,6 +153,23 @@ struct ModelConfig {
 			return layer_kinds[l];
 		return LayerKind::FullAttention;
 	}
+
+	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const
+	{
+		if (layer >= n_layers)
+			return 0u;
+		if (layer_kind(layer) == LayerKind::FullAttention) {
+			return 2u * static_cast<size_t>(n_tokens) *
+			       n_kv_heads * head_dim * sizeof(uint16_t);
+		}
+		const size_t conv_hist = (ssm_conv_kernel > 1u)
+					 ? static_cast<size_t>(ssm_conv_kernel - 1u)
+					 : 0u;
+		const size_t conv_elems = static_cast<size_t>(ssm_qkv_dim) * conv_hist;
+		const size_t s_elems = static_cast<size_t>(ssm_val_heads) *
+				       ssm_key_dim * ssm_val_dim;
+		return (conv_elems + s_elems) * sizeof(float);
+	}
 };
 
 } /* namespace cinder */

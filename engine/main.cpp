@@ -8,7 +8,9 @@
 #include "scheduler.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -123,7 +125,7 @@ bool parse_gpu(const std::string &s, GpuChoice &out)
 
 bool parse_u32(const char *s, uint32_t &out)
 {
-	if (!s || *s == '\0')
+	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
 		return false;
 	char *end = nullptr;
 	errno = 0;
@@ -136,7 +138,7 @@ bool parse_u32(const char *s, uint32_t &out)
 
 bool parse_u64(const char *s, uint64_t &out)
 {
-	if (!s || *s == '\0')
+	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
 		return false;
 	char *end = nullptr;
 	errno = 0;
@@ -154,7 +156,7 @@ bool parse_f32(const char *s, float &out)
 	char *end = nullptr;
 	errno = 0;
 	float v = std::strtof(s, &end);
-	if (errno != 0 || end == s || *end != '\0')
+	if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v))
 		return false;
 	out = v;
 	return true;
@@ -357,7 +359,7 @@ int main(int argc, char **argv)
 	std::string formatted = use_chat
 					? tok.format_chat_prompt(cfg.arch, prompt, system_prompt)
 					: prompt;
-	const bool add_bos = !use_chat && !tok.is_gpt2_bpe() && tok.bos_id() >= 0;
+	const bool add_bos = tok.should_add_bos(formatted);
 	std::vector<int32_t> prompt_ids = tok.encode(formatted, add_bos);
 	if (prompt_ids.empty()) {
 		std::fprintf(stderr, "Error: prompt tokenized to 0 tokens\n");
@@ -413,6 +415,10 @@ int main(int argc, char **argv)
 			top.emplace_back(stats.last_logits[i], static_cast<uint32_t>(i));
 		std::partial_sort(top.begin(), top.begin() + static_cast<ptrdiff_t>(k), top.end(),
 				  [](const auto &a, const auto &b) {
+					  const bool an = std::isnan(a.first);
+					  const bool bn = std::isnan(b.first);
+					  if (an != bn)
+						  return !an;
 					  if (a.first != b.first)
 						  return a.first > b.first;
 					  return a.second < b.second;

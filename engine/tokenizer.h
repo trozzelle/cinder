@@ -37,6 +37,8 @@ public:
 	int32_t  eos_id() const { return eos_id_; }
 	bool     is_eos(int32_t id) const;
 	bool     is_gpt2_bpe() const { return is_gpt2_; }
+	bool     add_bos_default() const { return add_bos_default_; }
+	bool     should_add_bos(const std::string &text) const;
 
 private:
 	std::vector<std::string>            vocab_;

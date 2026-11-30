@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <limits>
+#include <queue>
 
 namespace cinder {
 
@@ -339,43 +340,84 @@ std::vector<std::string> pretokenize_gpt2(const std::string &seg)
 	return chunks;
 }
 
+struct MergeNode {
+	std::string text;
+	int         prev    = -1;
+	int         next    = -1;
+	uint32_t    version = 0u;
+	bool        alive   = true;
+};
+
 void apply_rank_merges(std::vector<std::string> &syms,
 		       const std::unordered_map<std::string, uint32_t> &merge_ranks)
 {
-	if (merge_ranks.empty())
+	if (merge_ranks.empty() || syms.size() < 2)
 		return;
 
-	while (syms.size() >= 2) {
-		uint32_t best_rank = std::numeric_limits<uint32_t>::max();
-		size_t best_idx = syms.size();
+	const size_t n = syms.size();
+	std::vector<MergeNode> nodes(n);
+	for (size_t i = 0; i < n; i++) {
+		nodes[i].text = std::move(syms[i]);
+		nodes[i].prev = (i > 0) ? static_cast<int>(i - 1) : -1;
+		nodes[i].next = (i + 1 < n) ? static_cast<int>(i + 1) : -1;
+	}
 
-		for (size_t i = 0; i + 1 < syms.size(); i++) {
-			auto it = merge_ranks.find(make_merge_key(syms[i], syms[i + 1]));
-			if (it != merge_ranks.end() && it->second < best_rank) {
-				best_rank = it->second;
-				best_idx = i;
-			}
+	struct Cand {
+		uint32_t rank;
+		int      left;
+		int      right;
+		uint32_t left_ver;
+		uint32_t right_ver;
+		bool operator>(const Cand &o) const
+		{
+			if (rank != o.rank)
+				return rank > o.rank;
+			return left > o.left;
 		}
-		if (best_idx == syms.size())
-			break;
+	};
 
-		std::string first = syms[best_idx];
-		std::string second = syms[best_idx + 1];
-		std::string merged = first + second;
+	std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+	auto try_push = [&](int l, int r) {
+		if (l < 0 || r < 0)
+			return;
+		auto it = merge_ranks.find(make_merge_key(nodes[l].text, nodes[r].text));
+		if (it != merge_ranks.end())
+			pq.push(Cand{it->second, l, r, nodes[l].version, nodes[r].version});
+	};
 
-		std::vector<std::string> next;
-		next.reserve(syms.size());
-		size_t i = 0;
-		while (i < syms.size()) {
-			if (i + 1 < syms.size() && syms[i] == first && syms[i + 1] == second) {
-				next.push_back(merged);
-				i += 2;
-			} else {
-				next.push_back(std::move(syms[i]));
-				i += 1;
-			}
+	for (size_t i = 0; i + 1 < n; i++)
+		try_push(static_cast<int>(i), static_cast<int>(i + 1));
+
+	while (!pq.empty()) {
+		Cand c = pq.top();
+		pq.pop();
+
+		MergeNode &ln = nodes[c.left];
+		MergeNode &rn = nodes[c.right];
+		if (!ln.alive || !rn.alive || ln.next != c.right ||
+		    ln.version != c.left_ver || rn.version != c.right_ver) {
+			continue;
 		}
-		syms = std::move(next);
+
+		ln.text += rn.text;
+		ln.version++;
+		rn.alive = false;
+
+		int nxt = rn.next;
+		ln.next = nxt;
+		if (nxt >= 0)
+			nodes[nxt].prev = c.left;
+
+		if (ln.prev >= 0)
+			try_push(ln.prev, c.left);
+		if (ln.next >= 0)
+			try_push(c.left, ln.next);
+	}
+
+	syms.clear();
+	for (int cur = 0; cur >= 0; cur = nodes[cur].next) {
+		if (nodes[cur].alive)
+			syms.push_back(std::move(nodes[cur].text));
 	}
 }
 
@@ -444,7 +486,11 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 		bos_id_ = static_cast<int32_t>(tmp);
 	if (gguf.get_u32("tokenizer.ggml.eos_token_id", tmp) && tmp < vocab_.size())
 		eos_id_ = static_cast<int32_t>(tmp);
-	gguf.get_bool("tokenizer.ggml.add_bos_token", add_bos_default_);
+	bool explicit_add_bos = false;
+	if (gguf.get_bool("tokenizer.ggml.add_bos_token", explicit_add_bos))
+		add_bos_default_ = explicit_add_bos;
+	else
+		add_bos_default_ = (!is_gpt2_ && bos_id_ >= 0);
 
 	if (eos_id_ >= 0)
 		eos_ids_.insert(eos_id_);
@@ -488,6 +534,18 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 bool Tokenizer::is_eos(int32_t id) const
 {
 	return eos_ids_.find(id) != eos_ids_.end();
+}
+
+bool Tokenizer::should_add_bos(const std::string &text) const
+{
+	if (!add_bos_default_ || bos_id_ < 0 ||
+	    static_cast<size_t>(bos_id_) >= vocab_.size())
+		return false;
+	const std::string &bos_tok = vocab_[static_cast<size_t>(bos_id_)];
+	if (!bos_tok.empty() && text.size() >= bos_tok.size() &&
+	    text.compare(0, bos_tok.size(), bos_tok) == 0)
+		return false;
+	return true;
 }
 
 std::vector<int32_t> Tokenizer::encode_segment_gpt2(const std::string &seg) const
@@ -547,6 +605,7 @@ std::vector<int32_t> Tokenizer::encode_segment_spm(const std::string &seg) const
 			norm.push_back(c);
 	}
 
+	const bool has_unk = (token_to_id_.find("<unk>") != token_to_id_.end());
 	auto push_byte_fallbacks = [&](const std::string &bytes, std::vector<std::string> &dst) {
 		for (unsigned char b : bytes) {
 			std::string btok = format_spm_byte_token(b);
@@ -556,6 +615,8 @@ std::vector<int32_t> Tokenizer::encode_segment_spm(const std::string &seg) const
 				std::string raw(1, static_cast<char>(b));
 				if (token_to_id_.find(raw) != token_to_id_.end())
 					dst.push_back(std::move(raw));
+				else if (has_unk)
+					dst.emplace_back("<unk>");
 			}
 		}
 	};
@@ -581,33 +642,77 @@ std::vector<int32_t> Tokenizer::encode_segment_spm(const std::string &seg) const
 
 	if (!merge_ranks_.empty()) {
 		apply_rank_merges(syms, merge_ranks_);
-	} else {
-		while (syms.size() >= 2) {
-			float best_score = -std::numeric_limits<float>::infinity();
-			size_t best_idx = syms.size();
-			std::string best_merged;
+	} else if (syms.size() >= 2) {
+		const size_t n = syms.size();
+		std::vector<MergeNode> nodes(n);
+		for (size_t i = 0; i < n; i++) {
+			nodes[i].text = std::move(syms[i]);
+			nodes[i].prev = (i > 0) ? static_cast<int>(i - 1) : -1;
+			nodes[i].next = (i + 1 < n) ? static_cast<int>(i + 1) : -1;
+		}
 
-			for (size_t i = 0; i + 1 < syms.size(); i++) {
-				std::string cand = syms[i] + syms[i + 1];
-				auto it = token_to_id_.find(cand);
-				if (it == token_to_id_.end())
-					continue;
-				int32_t id = it->second;
-				float sc = (static_cast<size_t>(id) < scores_.size())
-					? scores_[static_cast<size_t>(id)]
-					: -static_cast<float>(id);
-				if (best_idx == syms.size() || sc > best_score) {
-					best_score = sc;
-					best_idx = i;
-					best_merged = std::move(cand);
-				}
+		struct ScoreCand {
+			float    score;
+			int      left;
+			int      right;
+			uint32_t left_ver;
+			uint32_t right_ver;
+			bool operator<(const ScoreCand &o) const
+			{
+				if (score != o.score)
+					return score < o.score;
+				return left > o.left;
+			}
+		};
+
+		std::priority_queue<ScoreCand> pq;
+		auto try_push = [&](int l, int r) {
+			if (l < 0 || r < 0)
+				return;
+			std::string cand = nodes[l].text + nodes[r].text;
+			auto it = token_to_id_.find(cand);
+			if (it == token_to_id_.end())
+				return;
+			int32_t id = it->second;
+			float sc = (static_cast<size_t>(id) < scores_.size())
+				? scores_[static_cast<size_t>(id)]
+				: -static_cast<float>(id);
+			pq.push(ScoreCand{sc, l, r, nodes[l].version, nodes[r].version});
+		};
+
+		for (size_t i = 0; i + 1 < n; i++)
+			try_push(static_cast<int>(i), static_cast<int>(i + 1));
+
+		while (!pq.empty()) {
+			ScoreCand c = pq.top();
+			pq.pop();
+
+			MergeNode &ln = nodes[c.left];
+			MergeNode &rn = nodes[c.right];
+			if (!ln.alive || !rn.alive || ln.next != c.right ||
+			    ln.version != c.left_ver || rn.version != c.right_ver) {
+				continue;
 			}
 
-			if (best_idx == syms.size())
-				break;
+			ln.text += rn.text;
+			ln.version++;
+			rn.alive = false;
 
-			syms[best_idx] = std::move(best_merged);
-			syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+			int nxt = rn.next;
+			ln.next = nxt;
+			if (nxt >= 0)
+				nodes[nxt].prev = c.left;
+
+			if (ln.prev >= 0)
+				try_push(ln.prev, c.left);
+			if (ln.next >= 0)
+				try_push(c.left, ln.next);
+		}
+
+		syms.clear();
+		for (int cur = 0; cur >= 0; cur = nodes[cur].next) {
+			if (nodes[cur].alive)
+				syms.push_back(std::move(nodes[cur].text));
 		}
 	}
 

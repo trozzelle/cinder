@@ -5,10 +5,11 @@
  * offline numerical oracle for MetalBackend and HipBackend across:
  *   - Llama, Qwen2, Qwen3 (full GQA attention)
  *   - Qwen3.5 / Qwen3.6 (hybrid Gated DeltaNet linear + gated full attention)
- *   - GGML quantization formats: F32, F16, BF16, Q8_0, Q4_K, Q6_K
+ *   - GGML quantization formats: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K
  */
 
 #include "backend.h"
+#include "ggml_dequant.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -27,102 +28,6 @@
 namespace cinder {
 namespace {
 
-/* -------------------------------------------------------------------------- */
-/* Exact IEEE-754 FP16 <-> FP32 and BF16 -> FP32 conversions                  */
-/* -------------------------------------------------------------------------- */
-
-inline float f16_to_f32(uint16_t h)
-{
-	uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-	uint32_t exp  = (h >> 10) & 0x1Fu;
-	uint32_t mant = h & 0x3FFu;
-	uint32_t bits = 0u;
-
-	if (exp == 0u) {
-		if (mant == 0u) {
-			bits = sign;
-		} else {
-			int32_t e = 1;
-			while ((mant & 0x400u) == 0u) {
-				mant <<= 1;
-				e--;
-			}
-			mant &= 0x3FFu;
-			bits = sign | (static_cast<uint32_t>(e + 112) << 23) | (mant << 13);
-		}
-	} else if (exp == 31u) {
-		bits = sign | 0x7F800000u | (mant << 13);
-	} else {
-		bits = sign | ((exp + 112u) << 23) | (mant << 13);
-	}
-
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-inline uint16_t f32_to_f16(float f)
-{
-	uint32_t bits = 0u;
-	std::memcpy(&bits, &f, sizeof(bits));
-
-	uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000u);
-	uint32_t exp  = (bits >> 23) & 0xFFu;
-	uint32_t mant = bits & 0x7FFFFFu;
-
-	if (exp == 0xFFu) {
-		if (mant != 0u)
-			return static_cast<uint16_t>(sign | 0x7E00u | static_cast<uint16_t>(mant >> 13));
-		return static_cast<uint16_t>(sign | 0x7C00u);
-	}
-
-	int32_t e = static_cast<int32_t>(exp) - 112;
-	if (e <= 0) {
-		if (e < -10)
-			return sign;
-		uint32_t m = mant | 0x800000u;
-		uint32_t shift = static_cast<uint32_t>(14 - e);
-		uint32_t round_bit = 1u << (shift - 1u);
-		uint32_t sticky = (m & (round_bit - 1u)) != 0u ? 1u : 0u;
-		uint32_t half_m = m >> shift;
-		if ((m & round_bit) != 0u && (sticky != 0u || (half_m & 1u) != 0u))
-			half_m++;
-		return static_cast<uint16_t>(sign | half_m);
-	}
-
-	if (e >= 31)
-		return static_cast<uint16_t>(sign | 0x7C00u);
-
-	uint32_t round_bit = 0x1000u;
-	uint32_t sticky = (mant & 0x0FFFu) != 0u ? 1u : 0u;
-	uint32_t half_m = mant >> 13;
-	if ((mant & round_bit) != 0u && (sticky != 0u || (half_m & 1u) != 0u)) {
-		half_m++;
-		if (half_m == 0x400u) {
-			half_m = 0u;
-			e++;
-			if (e >= 31)
-				return static_cast<uint16_t>(sign | 0x7C00u);
-		}
-	}
-
-	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | half_m);
-}
-
-inline float bf16_to_f32(uint16_t b)
-{
-	uint32_t bits = static_cast<uint32_t>(b) << 16;
-	float out = 0.0f;
-	std::memcpy(&out, &bits, sizeof(out));
-	return out;
-}
-
-inline uint16_t read_u16_le(const uint8_t *p)
-{
-	return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-				     (static_cast<uint16_t>(p[1]) << 8));
-}
-
 inline float silu_f32(float x)
 {
 	return x / (1.0f + std::expf(-x));
@@ -133,170 +38,17 @@ inline float sigmoid_f32(float x)
 	return 1.0f / (1.0f + std::expf(-x));
 }
 
-/* -------------------------------------------------------------------------- */
-/* Exact upstream ggml block dequantization                                   */
-/* -------------------------------------------------------------------------- */
-
-inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
-{
-	if (j < 4) {
-		d = static_cast<uint8_t>(q[j] & 63u);
-		m = static_cast<uint8_t>(q[j + 4] & 63u);
-	} else {
-		d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
-		m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
-	}
-}
-
-void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *out)
-{
-	switch (type) {
-	case GgmlType::F32:
-		std::memcpy(out, row_ptr, static_cast<size_t>(ne0) * sizeof(float));
-		return;
-
-	case GgmlType::F16:
-		for (uint64_t i = 0; i < ne0; i++)
-			out[i] = f16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return;
-
-	case GgmlType::BF16:
-		for (uint64_t i = 0; i < ne0; i++)
-			out[i] = bf16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return;
-
-	case GgmlType::Q8_0: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 34u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			float *dst = out + b * 32u;
-			for (int i = 0; i < 32; i++)
-				dst[i] = d * static_cast<float>(qs[i]);
-		}
-		return;
-	}
-
-	case GgmlType::Q4_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 144u;
-			const float d    = f16_to_f32(read_u16_le(blk));
-			const float dmin = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qs     = blk + 16u;
-			float *dst = out + b * 256u;
-
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2 * j,     scales, sc0, m0);
-				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				float *y = dst + j * 64;
-				for (int l = 0; l < 32; l++)
-					y[l] = d1 * static_cast<float>(q[l] & 0x0Fu) - min1;
-				for (int l = 0; l < 32; l++)
-					y[32 + l] = d2 * static_cast<float>(q[l] >> 4) - min2;
-			}
-		}
-		return;
-	}
-
-	case GgmlType::Q5_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk    = row_ptr + b * 176u;
-			const float d         = f16_to_f32(read_u16_le(blk));
-			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qh     = blk + 16u;
-			const uint8_t *qs     = blk + 48u;
-			float *dst = out + b * 256u;
-
-			uint8_t u1 = 1u;
-			uint8_t u2 = 2u;
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2 * j,     scales, sc0, m0);
-				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				float *y = dst + j * 64;
-				for (int l = 0; l < 32; l++) {
-					const uint8_t q1 = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
-					y[l] = d1 * static_cast<float>(q1) - min1;
-				}
-				for (int l = 0; l < 32; l++) {
-					const uint8_t q2 = static_cast<uint8_t>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
-					y[32 + l] = d2 * static_cast<float>(q2) - min2;
-				}
-				u1 <<= 2;
-				u2 <<= 2;
-			}
-		}
-		return;
-	}
-
-	case GgmlType::Q6_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 210u;
-			const uint8_t *ql = blk;
-			const uint8_t *qh = blk + 128u;
-			const auto *sc = reinterpret_cast<const int8_t *>(blk + 192u);
-			const float d = f16_to_f32(read_u16_le(blk + 208u));
-			float *dst = out + b * 256u;
-
-			for (int n = 0; n < 2; n++) {
-				const uint8_t *qlp = ql + n * 64;
-				const uint8_t *qhp = qh + n * 32;
-				const int8_t  *scp = sc + n * 8;
-				float *y = dst + n * 128;
-
-				for (int l = 0; l < 32; l++) {
-					const int is = l / 16;
-					const int q1 = static_cast<int>((qlp[l + 0] & 0x0Fu) |
-									(((qhp[l] >> 0) & 3u) << 4)) - 32;
-					const int q2 = static_cast<int>((qlp[l + 32] & 0x0Fu) |
-									(((qhp[l] >> 2) & 3u) << 4)) - 32;
-					const int q3 = static_cast<int>((qlp[l + 0] >> 4) |
-									(((qhp[l] >> 4) & 3u) << 4)) - 32;
-					const int q4 = static_cast<int>((qlp[l + 32] >> 4) |
-									(((qhp[l] >> 6) & 3u) << 4)) - 32;
-
-					y[l + 0]  = d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1);
-					y[l + 32] = d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2);
-					y[l + 64] = d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3);
-					y[l + 96] = d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4);
-				}
-			}
-		}
-		return;
-	}
-
-	default:
-		std::memset(out, 0, static_cast<size_t>(ne0) * sizeof(float));
-		return;
-	}
-}
-
 float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint64_t ne0)
 {
 	float sum = 0.0f;
 
 	switch (type) {
 	case GgmlType::F32: {
-		const auto *w = reinterpret_cast<const float *>(row_ptr);
-		for (uint64_t i = 0; i < ne0; i++)
-			sum += x[i] * w[i];
+		for (uint64_t i = 0; i < ne0; i++) {
+			float w = 0.0f;
+			std::memcpy(&w, row_ptr + i * sizeof(float), sizeof(float));
+			sum += x[i] * w;
+		}
 		return sum;
 	}
 
@@ -434,37 +186,6 @@ float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint6
 	default:
 		return 0.0f;
 	}
-}
-
-int load_tensor_f32(const TensorView *tv, std::vector<float> &out)
-{
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
-		return -EINVAL;
-	const uint64_t ne0 = tv->dims[0];
-	const uint64_t nelements = tv->nelements();
-	if (ne0 == 0u || (nelements % ne0) != 0u)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, ne0);
-	const uint64_t nrows = nelements / ne0;
-	if (row_bytes == 0u || nrows * row_bytes > tv->nbytes)
-		return -EINVAL;
-
-	out.resize(static_cast<size_t>(nelements));
-	for (uint64_t r = 0; r < nrows; r++)
-		dequantize_row(tv->type, tv->data + r * row_bytes, ne0, out.data() + r * ne0);
-	return 0;
-}
-
-int validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out)
-{
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
-		return -EINVAL;
-	if (tv->ndims < 2u || tv->dims[0] != expected_in || tv->dims[1] != expected_out)
-		return -EINVAL;
-	const size_t row_bytes = ggml_row_nbytes(tv->type, tv->dims[0]);
-	if (row_bytes == 0u || tv->dims[1] * row_bytes > tv->nbytes)
-		return -EINVAL;
-	return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -657,50 +378,64 @@ public:
 		if (cfg.d_model == 0u || cfg.vocab_size == 0u)
 			return -EINVAL;
 
+		clear_weights();
+		states_.clear();
+		max_seq_len_ = 0u;
+
 		cfg_         = cfg;
 		layer_start_ = layer_start;
 		layer_end_   = layer_end;
 		has_embed_   = load_embed;
 		has_head_    = load_head;
-		layers_.clear();
-		states_.clear();
-		max_seq_len_ = 0u;
 
+		int rc = 0;
 		if (load_embed) {
 			const TensorView *emb = gguf.find_tensor("token_embd.weight");
-			int rc = validate_matrix_tensor(emb, cfg_.d_model, cfg_.vocab_size);
-			if (rc != 0)
-				return emb ? rc : -ENOENT;
+			rc = validate_matrix_tensor(emb, cfg_.d_model, cfg_.vocab_size);
+			if (rc != 0) {
+				rc = emb ? rc : -ENOENT;
+				goto fail;
+			}
 			token_embd_ = *emb;
 		}
 
 		if (load_head) {
 			const TensorView *onorm = gguf.find_tensor("output_norm.weight");
-			if (!onorm)
-				return -ENOENT;
-			int rc = load_tensor_f32(onorm, output_norm_w_);
-			if (rc != 0 || output_norm_w_.size() != cfg_.d_model)
-				return -EINVAL;
+			if (!onorm) {
+				rc = -ENOENT;
+				goto fail;
+			}
+			rc = load_tensor_f32(onorm, output_norm_w_);
+			if (rc != 0 || output_norm_w_.size() != cfg_.d_model) {
+				rc = -EINVAL;
+				goto fail;
+			}
 
 			const TensorView *head = gguf.find_tensor("output.weight");
 			if (!head && cfg_.tied_embeddings)
 				head = gguf.find_tensor("token_embd.weight");
-			if (!head)
-				return -ENOENT;
+			if (!head) {
+				rc = -ENOENT;
+				goto fail;
+			}
 			rc = validate_matrix_tensor(head, cfg_.d_model, cfg_.vocab_size);
 			if (rc != 0)
-				return rc;
+				goto fail;
 			lm_head_ = *head;
 		}
 
 		layers_.resize(layer_end_ - layer_start_);
 		for (uint32_t l = layer_start_; l < layer_end_; l++) {
-			int rc = load_layer(gguf, l, layers_[l - layer_start_]);
+			rc = load_layer(gguf, l, layers_[l - layer_start_]);
 			if (rc != 0)
-				return rc;
+				goto fail;
 		}
 
 		return 0;
+
+	fail:
+		clear_weights();
+		return rc;
 	}
 
 	int alloc_state(uint32_t max_seq_len) override
@@ -750,6 +485,8 @@ public:
 
 	int snapshot_recurrent_state() override
 	{
+		if (states_.size() != layers_.size())
+			return -EINVAL;
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
 			if (layers_[idx].kind == LayerKind::LinearAttention) {
 				states_[idx].snap_conv_state = states_[idx].conv_state;
@@ -761,6 +498,8 @@ public:
 
 	int rollback_recurrent_state() override
 	{
+		if (states_.size() != layers_.size())
+			return -EINVAL;
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
 			if (layers_[idx].kind == LayerKind::LinearAttention) {
 				states_[idx].conv_state = states_[idx].snap_conv_state;
@@ -798,7 +537,9 @@ public:
 		if (layer_start < layer_start_ || layer_end > layer_end_ ||
 		    layer_start > layer_end || n_tokens == 0u)
 			return -EINVAL;
-		if (pos + n_tokens > max_seq_len_)
+		if (states_.size() != layers_.size())
+			return -EINVAL;
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
 		if (hidden_.size() < static_cast<size_t>(n_tokens) * cfg_.d_model)
 			return -EINVAL;
@@ -880,9 +621,8 @@ public:
 		if (wire_f32) {
 			std::memcpy(dst, hidden_.data(), n_bytes);
 		} else {
-			auto *dst16 = reinterpret_cast<uint16_t *>(dst);
 			for (size_t i = 0; i < n_elems; i++)
-				dst16[i] = f32_to_f16(hidden_[i]);
+				write_u16_le(dst + i * 2u, f32_to_f16(hidden_[i]));
 		}
 		return 0;
 	}
@@ -910,28 +650,15 @@ public:
 		if (wire_f32) {
 			std::memcpy(hidden_.data(), src, n_bytes);
 		} else {
-			const auto *src16 = reinterpret_cast<const uint16_t *>(src);
 			for (size_t i = 0; i < n_elems; i++)
-				hidden_[i] = f16_to_f32(src16[i]);
+				hidden_[i] = f16_to_f32(read_u16_le(src + i * 2u));
 		}
 		return 0;
 	}
 
 	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const override
 	{
-		if (layer >= cfg_.n_layers)
-			return 0u;
-		if (cfg_.layer_kind(layer) == LayerKind::FullAttention) {
-			return 2u * static_cast<size_t>(n_tokens) *
-			       cfg_.n_kv_heads * cfg_.head_dim * sizeof(uint16_t);
-		}
-		const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-					 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-					 : 0u;
-		const size_t conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
-		const size_t s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
-				       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
-		return (conv_elems + s_elems) * sizeof(float);
+		return cfg_.layer_state_bytes(layer, n_tokens);
 	}
 
 	int export_layer_state(uint32_t layer,
@@ -941,6 +668,8 @@ public:
 			       size_t byte_offset) override
 	{
 		if (!shared || layer < layer_start_ || layer >= layer_end_)
+			return -EINVAL;
+		if (states_.size() != layers_.size())
 			return -EINVAL;
 
 		struct cinder_metal_buf_info info;
@@ -958,7 +687,7 @@ public:
 		auto *dst = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
 
 		if (lw.kind == LayerKind::FullAttention) {
-			if (pos_start + n_tokens > max_seq_len_)
+			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 				return -EINVAL;
 			const size_t stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 			const size_t elems  = static_cast<size_t>(n_tokens) * stride;
@@ -987,6 +716,8 @@ public:
 	{
 		if (!shared || layer < layer_start_ || layer >= layer_end_)
 			return -EINVAL;
+		if (states_.size() != layers_.size())
+			return -EINVAL;
 
 		struct cinder_metal_buf_info info;
 		int rc = cinder_metal_buf_get_info(shared, &info);
@@ -1003,7 +734,7 @@ public:
 		const auto *src = static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset;
 
 		if (lw.kind == LayerKind::FullAttention) {
-			if (pos_start + n_tokens > max_seq_len_)
+			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 				return -EINVAL;
 			const size_t stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 			const size_t elems  = static_cast<size_t>(n_tokens) * stride;
@@ -1027,6 +758,18 @@ public:
 	int sync() override { return 0; }
 
 private:
+	void clear_weights()
+	{
+		token_embd_ = TensorView{};
+		lm_head_    = TensorView{};
+		output_norm_w_.clear();
+		layers_.clear();
+		layer_start_ = 0u;
+		layer_end_   = 0u;
+		has_embed_   = false;
+		has_head_    = false;
+	}
+
 	static void rmsnorm_vec(const float *x, const float *w, float *out, uint32_t n, float eps)
 	{
 		float ss = 0.0f;
@@ -1155,19 +898,23 @@ private:
 			lw.attn_output = *wo;
 
 			if (const TensorView *bq = gguf.find_tensor(pfx + "attn_q.bias")) {
-				if (load_tensor_f32(bq, lw.attn_q_bias) != 0)
+				if (load_tensor_f32(bq, lw.attn_q_bias) != 0 ||
+				    lw.attn_q_bias.size() != static_cast<size_t>(expected_q_out))
 					return -EINVAL;
 			}
 			if (const TensorView *bk = gguf.find_tensor(pfx + "attn_k.bias")) {
-				if (load_tensor_f32(bk, lw.attn_k_bias) != 0)
+				if (load_tensor_f32(bk, lw.attn_k_bias) != 0 ||
+				    lw.attn_k_bias.size() != static_cast<size_t>(kv_dim))
 					return -EINVAL;
 			}
 			if (const TensorView *bv = gguf.find_tensor(pfx + "attn_v.bias")) {
-				if (load_tensor_f32(bv, lw.attn_v_bias) != 0)
+				if (load_tensor_f32(bv, lw.attn_v_bias) != 0 ||
+				    lw.attn_v_bias.size() != static_cast<size_t>(kv_dim))
 					return -EINVAL;
 			}
 			if (const TensorView *bo = gguf.find_tensor(pfx + "attn_output.bias")) {
-				if (load_tensor_f32(bo, lw.attn_output_bias) != 0)
+				if (load_tensor_f32(bo, lw.attn_output_bias) != 0 ||
+				    lw.attn_output_bias.size() != cfg_.d_model)
 					return -EINVAL;
 			}
 			if (const TensorView *qn = gguf.find_tensor(pfx + "attn_q_norm.weight")) {
@@ -1228,25 +975,9 @@ private:
 			    lw.ssm_norm_w.size() != cfg_.ssm_val_dim)
 				return -EINVAL;
 
-			std::vector<float> conv_raw;
-			if (load_tensor_f32(conv, conv_raw) != 0 ||
-			    conv_raw.size() != static_cast<size_t>(cfg_.ssm_conv_kernel) * cfg_.ssm_qkv_dim)
+			if (load_conv1d_weight_f32(conv, cfg_.ssm_conv_kernel, cfg_.ssm_qkv_dim,
+						   lw.ssm_conv1d_w) != 0)
 				return -EINVAL;
-
-			if (conv->dims[0] == cfg_.ssm_conv_kernel) {
-				lw.ssm_conv1d_w = std::move(conv_raw);
-			} else if (conv->dims[0] == cfg_.ssm_qkv_dim &&
-				   conv->dims[1] == cfg_.ssm_conv_kernel) {
-				lw.ssm_conv1d_w.resize(conv_raw.size());
-				for (uint32_t c = 0; c < cfg_.ssm_qkv_dim; c++) {
-					for (uint32_t m = 0; m < cfg_.ssm_conv_kernel; m++) {
-						lw.ssm_conv1d_w[static_cast<size_t>(c) * cfg_.ssm_conv_kernel + m] =
-							conv_raw[static_cast<size_t>(m) * cfg_.ssm_qkv_dim + c];
-					}
-				}
-			} else {
-				return -EINVAL;
-			}
 		}
 
 		const TensorView *fg = gguf.find_tensor(pfx + "ffn_gate.weight");
