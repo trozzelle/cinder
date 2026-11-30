@@ -1,18 +1,29 @@
 /*
  * Cinder Stage 1b: cinder_wire.h
  *
- * Framed little-endian binary RPC over AF_UNIX SOCK_STREAM between cinderd
- * and macOS client libraries (mlg_transport_cinder, transport_cinder).
+ * Deepened C11 Cinder Wire v2 module: framed little-endian binary RPC over
+ * AF_UNIX SOCK_STREAM between cinderd and macOS clients (libmlg_drm,
+ * libhsa-runtime64, cinder-stat, and offline socketpair tests).
+ *
+ * Zero mac_linuxgpu or tinygpu_bridge header dependencies.
  *
  * Framing invariant for SCM_RIGHTS alignment on SOCK_STREAM:
- *   - Every message begins with one sendmsg()/recvmsg() of exactly
+ *   - Every message begins with one header sendmsg()/recvmsg() of exactly
  *     sizeof(struct cinder_msg_hdr) bytes; any SCM_RIGHTS fds are attached
  *     exclusively to that header sendmsg().
- *   - Immediately after the header, exactly hdr.payload_len bytes follow.
+ *   - Whenever (hdr.flags & CINDER_FLAG_HAS_SLAB_FDS) is set on a reply,
+ *     the wire payload begins with the uniform Wire v2 Slab Bundle prefix:
+ *       struct cinder_slab_bundle_hdr  bundle;
+ *       struct cinder_slab_desc        descs[bundle.nslab_fds]; // 1:1 with SCM_RIGHTS fds
+ *       uint8_t                        op_payload[...];         // stripped view delivered to callers
+ *   - Immediately after the Slab Bundle prefix (or at byte 0 when no slabs are
+ *     attached), the op-specific payload bytes follow.
  */
 #ifndef CINDER_WIRE_H
 #define CINDER_WIRE_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -20,7 +31,7 @@ extern "C" {
 #endif
 
 #define CINDER_WIRE_MAGIC        0x434E4452u /* "CNDR" */
-#define CINDER_WIRE_VERSION      1u
+#define CINDER_WIRE_VERSION      2u
 #define CINDER_DEFAULT_SOCK_PATH "/tmp/cinderd.sock"
 #define CINDER_DEFAULT_LOCK_PATH "/tmp/cinderd.sock.lock"
 #define CINDER_MAX_WIRE_SLABS    16u
@@ -32,35 +43,100 @@ extern "C" {
 #define CINDER_FLAG_NOREPLY      (1u << 1)
 #define CINDER_FLAG_HAS_SLAB_FDS (1u << 2)
 
+/* Wire extent backing values (matches RT_LX_RANGE_CPU / RT_LX_RANGE_BAR) */
+#define CINDER_RANGE_CPU         1u
+#define CINDER_RANGE_BAR         2u
+
+/* Canonical Linux asm-generic wire errno magnitudes (wire status is 0 or -CINDER_LX_*) */
+#define CINDER_LX_EPERM          1
+#define CINDER_LX_ENOENT         2
+#define CINDER_LX_ESRCH          3
+#define CINDER_LX_EINTR          4
+#define CINDER_LX_EIO            5
+#define CINDER_LX_ENXIO          6
+#define CINDER_LX_E2BIG          7
+#define CINDER_LX_ENOEXEC        8
+#define CINDER_LX_EBADF          9
+#define CINDER_LX_ECHILD         10
+#define CINDER_LX_EAGAIN         11
+#define CINDER_LX_ENOMEM         12
+#define CINDER_LX_EACCES         13
+#define CINDER_LX_EFAULT         14
+#define CINDER_LX_EBUSY          16
+#define CINDER_LX_EEXIST         17
+#define CINDER_LX_EXDEV          18
+#define CINDER_LX_ENODEV         19
+#define CINDER_LX_ENOTDIR        20
+#define CINDER_LX_EISDIR         21
+#define CINDER_LX_EINVAL         22
+#define CINDER_LX_ENFILE         23
+#define CINDER_LX_EMFILE         24
+#define CINDER_LX_ENOTTY         25
+#define CINDER_LX_EFBIG          27
+#define CINDER_LX_ENOSPC         28
+#define CINDER_LX_ESPIPE         29
+#define CINDER_LX_EROFS          30
+#define CINDER_LX_EMLINK         31
+#define CINDER_LX_EPIPE          32
+#define CINDER_LX_EDOM           33
+#define CINDER_LX_ERANGE         34
+#define CINDER_LX_EDEADLK        35
+#define CINDER_LX_ENAMETOOLONG   36
+#define CINDER_LX_ENOSYS         38
+#define CINDER_LX_ETIME          62
+#define CINDER_LX_EPROTO         71
+#define CINDER_LX_EOVERFLOW      75
+#define CINDER_LX_ENOTSOCK       88
+#define CINDER_LX_EMSGSIZE       90
+#define CINDER_LX_EOPNOTSUPP     95
+#define CINDER_LX_ECONNABORTED   103
+#define CINDER_LX_ECONNRESET     104
+#define CINDER_LX_ENOBUFS        105
+#define CINDER_LX_ESHUTDOWN      108
+#define CINDER_LX_ETIMEDOUT      110
+#define CINDER_LX_ECONNREFUSED   111
+#define CINDER_LX_EALREADY       114
+#define CINDER_LX_EINPROGRESS    115
+#define CINDER_LX_EDQUOT         122
+#define CINDER_LX_ECANCELED      125
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+#define CINDER_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+#define CINDER_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#define CINDER_STATIC_ASSERT(cond, msg)
+#endif
+
 enum cinder_op {
-	CINDER_OP_PING             = 0,
+	CINDER_OP_PING              = 0,
 
 	/* Path 1: Linux-file DRM/KFD (rt/lx_files.h / libmlg_drm) */
-	CINDER_OP_LX_IDENTITY      = 1,
-	CINDER_OP_LX_OPEN          = 2,
-	CINDER_OP_LX_CLOSE         = 3,
-	CINDER_OP_LX_IOCTL         = 4,
-	CINDER_OP_LX_MMAP          = 5,
-	CINDER_OP_LX_MMAP_COMMIT   = 6,
-	CINDER_OP_LX_MUNMAP        = 7,
-	CINDER_OP_LX_BAR_RW        = 8,
-	CINDER_OP_LX_KFD_TOPOLOGY  = 9,
+	CINDER_OP_LX_IDENTITY       = 1,
+	CINDER_OP_LX_OPEN           = 2,
+	CINDER_OP_LX_CLOSE          = 3,
+	CINDER_OP_LX_IOCTL          = 4,
+	CINDER_OP_LX_MMAP           = 5,
+	CINDER_OP_LX_MMAP_COMMIT    = 6,
+	CINDER_OP_LX_MUNMAP         = 7,
+	CINDER_OP_LX_BAR_RW         = 8,
+	CINDER_OP_LX_KFD_TOPOLOGY   = 9,
 
 	/* Daemon telemetry & introspection (AMDGPU_INFO + bridge stats + clients) */
-	CINDER_OP_TELEMETRY        = 0x10,
+	CINDER_OP_TELEMETRY         = 0x10,
 
 	/* Path 2: Native Compute / HSA (rt/kfd_session.h / libhsa-runtime64) */
-	CINDER_OP_HSA_INFO         = 0x100,
-	CINDER_OP_HSA_SET_WINDOW   = 0x101,
-	CINDER_OP_HSA_MEM_USAGE    = 0x102,
-	CINDER_OP_HSA_BO_ALLOC     = 0x103, /* VRAM (private) or GTT (window, returns extents + slab fds) */
-	CINDER_OP_HSA_BO_FREE      = 0x104,
-	CINDER_OP_HSA_BO_READ      = 0x105,
-	CINDER_OP_HSA_BO_WRITE     = 0x106,
-	CINDER_OP_HSA_BO_COPY      = 0x107,
-	CINDER_OP_HSA_CODE_SYNC    = 0x108,
-	CINDER_OP_HSA_QUEUE_CREATE = 0x109,
-	CINDER_OP_HSA_QUEUE_KICK   = 0x10A,
+	CINDER_OP_HSA_INFO          = 0x100,
+	CINDER_OP_HSA_SET_WINDOW    = 0x101,
+	CINDER_OP_HSA_MEM_USAGE     = 0x102,
+	CINDER_OP_HSA_BO_ALLOC      = 0x103, /* VRAM (private) or GTT (window, returns extents + slabs) */
+	CINDER_OP_HSA_BO_FREE       = 0x104,
+	CINDER_OP_HSA_BO_READ       = 0x105,
+	CINDER_OP_HSA_BO_WRITE      = 0x106,
+	CINDER_OP_HSA_BO_COPY       = 0x107,
+	CINDER_OP_HSA_CODE_SYNC     = 0x108,
+	CINDER_OP_HSA_QUEUE_CREATE  = 0x109,
+	CINDER_OP_HSA_QUEUE_KICK    = 0x10A,
 	CINDER_OP_HSA_QUEUE_SERVICE = 0x10B,
 	CINDER_OP_HSA_QUEUE_DESTROY = 0x10C,
 	CINDER_OP_HSA_EVENT_CREATE  = 0x10D,
@@ -72,7 +148,7 @@ enum cinder_op {
 	CINDER_OP_HSA_BO_MAP_CPU    = 0x113,
 
 	/* Reserved for Stage 2 (IOSurface zero-copy) */
-	CINDER_OP_IMPORT_IOSURF    = 0x200,
+	CINDER_OP_IMPORT_IOSURF     = 0x200,
 };
 
 struct cinder_msg_hdr {
@@ -82,8 +158,35 @@ struct cinder_msg_hdr {
 	uint32_t flags;
 	uint32_t req_id;
 	uint32_t payload_len;
-	int32_t  status; /* reply: 0 or negated Linux errno */
+	int32_t  status; /* reply: 0 or negated Linux errno (-CINDER_LX_*) */
 };
+
+struct cinder_slab_bundle_hdr {
+	uint32_t nslab_fds; /* 1..CINDER_MAX_WIRE_SLABS */
+	uint32_t reserved;  /* 0 */
+};
+
+struct cinder_slab_desc {
+	uint32_t slab_id;
+	uint32_t reserved;
+	uint64_t slab_size;
+};
+
+struct cinder_mmap_extent {
+	uint32_t backing;     /* CINDER_RANGE_CPU (1) or CINDER_RANGE_BAR (2) */
+	uint32_t slab_or_bar; /* slab_id for CPU, bar index for BAR */
+	uint64_t offset;      /* byte offset in slab shm_fd or in BAR */
+	uint64_t bytes;
+};
+
+CINDER_STATIC_ASSERT(sizeof(struct cinder_msg_hdr) == 24,
+		     "cinder_msg_hdr must be 24 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_slab_bundle_hdr) == 8,
+		     "cinder_slab_bundle_hdr must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_slab_desc) == 16,
+		     "cinder_slab_desc must be 16 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_mmap_extent) == 24,
+		     "cinder_mmap_extent must be 24 bytes");
 
 /* ------------------------------------------------------------------------- */
 /* Path 1: Linux-file DRM/KFD payloads                                       */
@@ -137,23 +240,9 @@ struct cinder_lx_mmap_req {
 	uint64_t length;
 };
 
-struct cinder_slab_desc {
-	uint32_t slab_id;
-	uint32_t reserved;
-	uint64_t slab_size;
-};
-
-struct cinder_mmap_extent {
-	uint32_t backing;     /* RT_LX_RANGE_CPU (1) or RT_LX_RANGE_BAR (2) */
-	uint32_t slab_or_bar; /* slab_id for CPU, bar index for BAR */
-	uint64_t offset;      /* byte offset in slab shm_fd or in BAR */
-	uint64_t bytes;
-};
-
 /*
- * LX_MMAP reply payload layout:
+ * Wire v2 LX_MMAP op-specific reply payload (after uniform Slab Bundle strip):
  *   struct cinder_lx_mmap_resp
- *   struct cinder_slab_desc[nslab_fds]   (matches SCM_RIGHTS fds in order)
  *   struct cinder_mmap_extent[nextents]
  */
 struct cinder_lx_mmap_resp {
@@ -161,7 +250,7 @@ struct cinder_lx_mmap_resp {
 	uint64_t length;
 	uint32_t backing;
 	uint32_t cache;
-	uint32_t nslab_fds;
+	uint32_t reserved;  /* 0 (was nslab_fds in Wire v1) */
 	uint32_t nextents;
 };
 
@@ -249,13 +338,8 @@ struct cinder_telemetry_resp {
 	uint64_t reserved_tail[4];
 };
 
-#if defined(__cplusplus) && __cplusplus >= 201103L
-static_assert(sizeof(struct cinder_telemetry_resp) == 376,
-	      "cinder_telemetry_resp size must be 376 bytes");
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
-_Static_assert(sizeof(struct cinder_telemetry_resp) == 376,
-	       "cinder_telemetry_resp size must be 376 bytes");
-#endif
+CINDER_STATIC_ASSERT(sizeof(struct cinder_telemetry_resp) == 376,
+		     "cinder_telemetry_resp size must be 376 bytes");
 
 /* ------------------------------------------------------------------------- */
 /* Path 2: Native Compute / HSA payloads                                     */
@@ -328,21 +412,20 @@ struct cinder_hsa_mem_usage_resp {
 struct cinder_hsa_bo_alloc_req {
 	uint64_t size;
 	uint64_t alignment;
-	uint32_t domain;   /* CINDER_HSA_DOMAIN_GTT or _VRAM */
+	uint32_t domain;   /* CINDER_HSA_DOMAIN_GTT, _VRAM, or _VRAM_HOSTABLE */
 	uint32_t reserved;
 };
 
 /*
- * HSA_BO_ALLOC reply payload layout:
+ * Wire v2 HSA_BO_ALLOC op-specific reply payload (after uniform Slab Bundle strip):
  *   struct cinder_hsa_bo_alloc_resp
- *   struct cinder_slab_desc[nslab_fds]   (GTT only, matches SCM_RIGHTS fds)
  *   struct cinder_mmap_extent[nextents]  (GTT only)
  */
 struct cinder_hsa_bo_alloc_resp {
 	uint64_t handle;
 	uint64_t gpu_va;
 	uint64_t size;
-	uint32_t nslab_fds;
+	uint32_t reserved; /* 0 (was nslab_fds in Wire v1) */
 	uint32_t nextents;
 };
 
@@ -456,6 +539,192 @@ struct cinder_hsa_bo_map_cpu_resp {
 	uint32_t nextents;
 	uint32_t reserved;
 };
+
+/* ------------------------------------------------------------------------- */
+/* Cinder Wire Module Interface: Codec & Inline-16 Extent Coalescer (5)      */
+/* ------------------------------------------------------------------------- */
+
+enum cinder_errno_dir {
+	CINDER_ERRNO_HOST_TO_WIRE = 0, /* Darwin host errno -> Linux wire errno (sign-preserving) */
+	CINDER_ERRNO_WIRE_TO_HOST = 1, /* Linux wire errno -> Darwin host errno (sign-preserving) */
+};
+
+/* Adapter decoupling Cinder Wire from DART Slab Pool / tinygpu_bridge */
+struct cinder_slab_ops {
+	void *ctx;
+	int (*va_to_slab)(void *ctx, const void *va,
+			  uint32_t *slab_id_out, uint64_t *slab_off_out,
+			  uint64_t *slab_rem_out);
+	int (*slab_fd)(void *ctx, uint32_t slab_id, size_t *slab_size_out);
+};
+
+#define CINDER_EXTENTS_INLINE_CAP 16u
+
+/* Stack-allocatable extent coalescer: zero heap alloc for <= 16 coalesced extents. */
+struct cinder_extents {
+	struct cinder_mmap_extent    *items;
+	uint32_t                      count;
+	uint32_t                      slab_mask;
+	int32_t                       err; /* sticky first negative Linux wire errno */
+	/* Private fields owned by Cinder Wire implementation */
+	uint32_t                      cap_;
+	const struct cinder_slab_ops *slab_ops_;
+	struct cinder_mmap_extent     inline_buf_[CINDER_EXTENTS_INLINE_CAP];
+};
+
+/* 1. Bidirectional sign-preserving Darwin <-> Linux errno translation (INT32_MIN-safe). */
+int32_t cinder_wire_errno(int32_t err, enum cinder_errno_dir dir);
+
+/* 2. Thread-safe, INT32_MIN-safe formatter for Linux wire status (0, <0, or >0). */
+const char *cinder_wire_strerror(int32_t wire_status, char *buf, size_t bufsz);
+
+/* 3-5. Extent coalescer lifecycle & range push (coalesces before capacity check). */
+void    cinder_extents_init(struct cinder_extents *ext, const struct cinder_slab_ops *slab_ops);
+int32_t cinder_extents_add(struct cinder_extents *ext, uint32_t backing, uint32_t bar,
+			   uint64_t addr_or_off, uint64_t bytes);
+void    cinder_extents_destroy(struct cinder_extents *ext);
+
+/* ------------------------------------------------------------------------- */
+/* Cinder Wire Module Interface: Daemon Peer Seam (3)                        */
+/* ------------------------------------------------------------------------- */
+
+struct cinder_peer; /* opaque per-connection daemon handle */
+
+struct cinder_peer_callbacks {
+	/* Optional; called on serving thread after peer init and before first recv. */
+	void (*on_open)(struct cinder_peer *peer, void *user_ctx);
+
+	/* Required; called per validated request frame. payload is owned by Cinder Wire
+	 * and valid only for the duration of on_request (NULL if hdr->payload_len == 0). */
+	void (*on_request)(struct cinder_peer *peer,
+			   const struct cinder_msg_hdr *hdr,
+			   const uint8_t *payload,
+			   void *user_ctx);
+
+	/* Optional; called after peer is marked closed + shutdown(fd, SHUT_RDWR), BEFORE
+	 * closing fd or destroying write_lock. Safe window to join async workers. */
+	void (*on_disconnect)(struct cinder_peer *peer, int32_t reason, void *user_ctx);
+};
+
+struct cinder_reply_spec {
+	uint16_t    op;
+	uint32_t    req_id;
+	uint32_t    flags;     /* extra flags; CINDER_FLAG_HAS_SLAB_FDS managed internally */
+	int32_t     status;    /* 0 or negated Linux wire errno (-CINDER_LX_*) */
+	const void *part0;     /* optional fixed op response struct */
+	uint32_t    part0_len;
+	const void *part1;     /* optional variable tail (extents[], ioctl reply, BO bytes) */
+	uint32_t    part1_len;
+	uint32_t    slab_mask; /* bitmask of CPU slab IDs referenced by this reply (0 if none) */
+};
+
+/* 6. Own accepted/socketpair fd, run framed recv loop with reusable scratch buffer,
+ *    enforce two-phase teardown via on_disconnect, then close fd and release peer. */
+int32_t cinder_peer_serve(int fd,
+			  const struct cinder_slab_ops *slab_ops,
+			  const struct cinder_peer_callbacks *cb,
+			  void *user_ctx);
+
+/* 7. Thread-safe serialized scatter-gather reply with lazy sent_slabs_mask diffing,
+ *    Wire v2 Slab Bundle prefixing, and SCM_RIGHTS delivery. Zero bytes written on
+ *    pre-send slab/bounds error. */
+int32_t cinder_peer_reply(struct cinder_peer *peer, const struct cinder_reply_spec *spec);
+
+/* 7b. Convenience wrapper around cinder_peer_reply() for single-part replies without slabs. */
+int32_t cinder_peer_reply_simple(struct cinder_peer *peer, uint16_t op,
+				 uint32_t req_id, int32_t status,
+				 const void *payload, uint32_t payload_len);
+
+/* 8. Thread-safe, idempotent cancellation (marks closed + shutdown(fd, SHUT_RDWR)). */
+void cinder_peer_shutdown(struct cinder_peer *peer);
+
+/* ------------------------------------------------------------------------- */
+/* Cinder Wire Module Interface: Client Seam (7)                             */
+/* ------------------------------------------------------------------------- */
+
+struct cinder_client; /* opaque client session handle */
+
+#define CINDER_CLIENT_SYNC_ONLY (1u << 0) /* no reader thread; single-threaded sync I/O */
+#define CINDER_CLIENT_ADOPT_FD  (1u << 1) /* adopt opts->adopted_fd instead of dialing */
+
+struct cinder_client_opts {
+	const char *sock_path;      /* NULL/empty -> $CINDER_SOCKET or CINDER_DEFAULT_SOCK_PATH */
+	int         adopted_fd;     /* used only when flags & CINDER_CLIENT_ADOPT_FD */
+	uint32_t    flags;          /* CINDER_CLIENT_* bitmask */
+	uint32_t    timeout_ms;     /* > 0: SO_RCVTIMEO/SO_SNDTIMEO (sync) or per-call wait/SO_SNDTIMEO (async); both return -CINDER_LX_ETIMEDOUT */
+	uint32_t    sock_buf_bytes; /* 0: 4 MiB (async) or OS default (sync) */
+};
+
+struct cinder_rpc_req {
+	uint16_t    op;
+	uint32_t    flags;     /* 0, CINDER_FLAG_ASYNC, or CINDER_FLAG_NOREPLY */
+	const void *part0;     /* optional request head */
+	uint32_t    part0_len;
+	const void *part1;     /* optional request tail (ioctl frame, BO write data) */
+	uint32_t    part1_len;
+};
+
+struct cinder_rpc_reply {
+	int32_t  status;      /* OUT: daemon hdr.status (0 or -CINDER_LX_*) */
+	uint32_t flags;       /* OUT: reply hdr.flags */
+	uint32_t payload_len; /* OUT: op-specific payload bytes (Slab Bundle stripped) */
+	uint8_t *part0;       /* IN/OUT: caller buffer if part0_cap > 0; else malloc'd (caller free()) */
+	uint32_t part0_cap;   /* IN: caller head capacity (0 => heap alloc mode) */
+	uint8_t *part1;       /* IN: optional caller tail buffer (used when part0_cap > 0) */
+	uint32_t part1_cap;   /* IN: caller tail capacity */
+};
+
+#define CINDER_MAP_ROLLBACK_UNMAP        0u        /* munmap mapped prefix on partial failure */
+#define CINDER_MAP_ROLLBACK_RESTORE_NONE (1u << 0) /* restore PROT_NONE over fixed_target on failure */
+
+struct cinder_map_req {
+	void                            *fixed_target; /* NULL = reserve VA; non-NULL = MAP_FIXED */
+	uint64_t                         length;       /* total byte length (> 0) */
+	int                              prot;         /* host POSIX PROT_READ | PROT_WRITE */
+	uint32_t                         flags;        /* CINDER_MAP_ROLLBACK_* */
+	const struct cinder_mmap_extent *extents;      /* array of CINDER_RANGE_CPU extents */
+	uint32_t                         nextents;     /* 1..CINDER_MAX_MMAP_EXTENTS */
+};
+
+/* 9. Connect (or adopt connected fd when CINDER_CLIENT_ADOPT_FD is set).
+ *    opts == NULL uses defaults (multiplexed async connection to CINDER_SOCKET). */
+int32_t cinder_client_open(const struct cinder_client_opts *opts, struct cinder_client **out);
+
+/* 10. Full scatter-gather / 2-part-reply / NOREPLY / heap-alloc RPC entry point.
+ *     Returns 0 when a valid wire reply arrived (inspect rep->status) or on NOREPLY send;
+ *     returns negative Linux wire errno on transport/protocol/buffer-overflow failure. */
+int32_t cinder_client_call_ex(struct cinder_client *cli,
+			      const struct cinder_rpc_req *req,
+			      struct cinder_rpc_reply *rep);
+
+/* 11. 90% fixed-struct synchronous RPC helper (flags = 0).
+ *     Returns 0 on success, or negative Linux wire errno on transport or daemon error. */
+int32_t cinder_client_call(struct cinder_client *cli, uint16_t op,
+			   const void *req, uint32_t req_len,
+			   void *resp, uint32_t resp_len);
+
+/* 11b. Zero-malloc BAR MMIO read/write helper over CINDER_OP_LX_BAR_RW.
+ *      Writes use CINDER_FLAG_NOREPLY; returns 0 on success or -1 on failure. */
+int     cinder_client_bar_rw(struct cinder_client *cli, uint32_t bar,
+			     uint64_t offset, uint32_t width,
+			     bool is_write, uint64_t *val);
+
+/* 12. One-shot sync RPC (connect -> call -> close) with timeout, no reader thread. */
+int32_t cinder_rpc_once(const char *sock_path, uint32_t timeout_ms, uint16_t op,
+			const void *req, uint32_t req_len,
+			void *resp, uint32_t resp_len);
+
+/* 13. Pre-validated contiguous CPU slab extent stitching via MAP_SHARED | MAP_FIXED. */
+int32_t cinder_client_map(struct cinder_client *cli,
+			  const struct cinder_map_req *req,
+			  void **va_out);
+
+/* 14. True once the client transport has disconnected or hit a fatal framing error. */
+bool cinder_client_is_gone(const struct cinder_client *cli);
+
+/* 15. Mark closing, wake waiters with -CINDER_LX_ENODEV, shut down socket, join reader thread,
+ *     wait for active callers to drain, close cached slab fds, and free client. Safe with NULL. */
+void cinder_client_close(struct cinder_client *cli);
 
 #ifdef __cplusplus
 }

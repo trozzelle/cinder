@@ -57,6 +57,7 @@ int  cinder_bridge_slab_fd(uint32_t slab_id, size_t *slab_size);
 int  cinder_bridge_bar_rw(uint32_t bar, uint64_t offset, uint32_t width,
 			  bool is_write, uint64_t *val);
 void cinder_bridge_close(void);
+void cinder_bridge_crash_cleanup_async_safe(void);
 
 #ifdef __cplusplus
 }

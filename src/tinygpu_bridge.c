@@ -7,6 +7,8 @@
  * plain macOS userspace — keeping SIP enabled.
  */
 
+#include "cinder_bar_trap.h"
+#include "cinder_slab_pool.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
@@ -67,8 +69,7 @@ typedef struct __attribute__((packed)) {
 	uint64_t resp1;
 } tgpu_resp_t;
 
-#define CINDER_PAGE_SIZE      16384ULL
-#define CINDER_MAX_SLABS      16
+#define CINDER_PAGE_SIZE      CINDER_SLAB_PAGE_SIZE
 #define CINDER_MAX_VMAPS      1024
 #define CINDER_BAR0_SYNTH_VA  0x0000600000000000ULL
 #define TINYGPU_BIN_PATH      "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"
@@ -117,21 +118,6 @@ struct bar_info_rec {
 	uint64_t size;
 };
 
-struct dma_slab {
-	uint8_t *cpu_base;
-	size_t   size;
-	int      shm_fd;
-};
-
-struct dma_block {
-	uint8_t  *cpu;
-	uint64_t  iova;
-	size_t    size;
-	bool      used;
-	struct dma_block *next;
-	struct dma_block *prev;
-};
-
 struct vmap_record {
 	bool              in_use;
 	mach_vm_address_t addr;
@@ -140,7 +126,8 @@ struct vmap_record {
 
 static pthread_mutex_t g_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             g_sock = -1;
-static pid_t           g_server_pid = -1;
+static _Atomic pid_t   g_server_pid = -1;
+static atomic_bool     g_sock_path_ready = false;
 static char            g_sock_path[128];
 
 static struct bar_info_rec g_bars[6];
@@ -152,20 +139,8 @@ static uint64_t g_transport_fault_offset = 0;
 static void   (*g_fault_hook)(int) = NULL;
 static unsigned int g_dma_bits = 44;
 
-/* DART slab allocator */
-static pthread_mutex_t  g_dma_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t  g_slab_grow_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct dma_slab  g_slabs[CINDER_MAX_SLABS];
-static size_t           g_slab_count = 0;
-static size_t           g_max_slab_count = 0;
-static size_t           g_default_slab_size = 64ULL << 20;
-static struct dma_block *g_blocks = NULL;
-static uint64_t         g_pool_bytes = 0;
-static uint64_t         g_used_bytes = 0;
-static uint64_t         g_peak_bytes = 0;
-static uint64_t         g_alloc_count = 0;
-static uint64_t         g_free_count = 0;
-static uint64_t         g_max_iova_end = 0;
+/* Stateful DART slab pool (backed by TinyGPU CMD_MAP_SYSMEM_FD adapter) */
+static struct cinder_slab_pool *g_slab_pool = NULL;
 
 /* vmap tracker */
 static pthread_mutex_t    g_vmap_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -227,13 +202,16 @@ static int recv_response_fd(int fd, tgpu_resp_t *resp, int *out_fd)
 	size_t got = 0;
 	while (got < sizeof(*resp)) {
 		struct iovec iov = { dst + got, sizeof(*resp) - got };
-		char cmsgbuf[CMSG_SPACE(sizeof(int))];
+		union {
+			struct cmsghdr align;
+			uint8_t buf[CMSG_SPACE(sizeof(int))];
+		} cmsgbuf;
 		struct msghdr msg = {0};
 		msg.msg_iov = &iov;
 		msg.msg_iovlen = 1;
 		if (got == 0 && out_fd) {
-			msg.msg_control = cmsgbuf;
-			msg.msg_controllen = sizeof(cmsgbuf);
+			msg.msg_control = cmsgbuf.buf;
+			msg.msg_controllen = sizeof(cmsgbuf.buf);
 		}
 		ssize_t n = recvmsg(fd, &msg, 0);
 		if (n <= 0) {
@@ -243,9 +221,10 @@ static int recv_response_fd(int fd, tgpu_resp_t *resp, int *out_fd)
 		}
 		if (got == 0 && out_fd) {
 			for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-				if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+				if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+				    cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
 					int rfd = -1;
-					memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
+					memcpy(&rfd, CMSG_DATA(cm), sizeof(rfd));
 					*out_fd = rfd;
 				}
 			}
@@ -317,39 +296,13 @@ static int rpc_mmio_write(uint32_t bar, uint64_t off, const void *src, size_t le
 }
 
 /* ------------------------------------------------------------------------- */
-/* DART Slab Pool over CMD_MAP_SYSMEM_FD                                     */
+/* DART Slab Pool adapter over TinyGPU CMD_MAP_SYSMEM_FD                     */
 /* ------------------------------------------------------------------------- */
 
-static int add_free_extent_locked(uint8_t *cpu, uint64_t iova, size_t size)
+static int tinygpu_alloc_dart_slab(void *ctx, size_t slab_size,
+				   struct cinder_slab_backing *out)
 {
-	struct dma_block *b = calloc(1, sizeof(*b));
-	if (!b)
-		return -1;
-	b->cpu = cpu;
-	b->iova = iova;
-	b->size = size;
-	b->used = false;
-	b->next = g_blocks;
-	if (g_blocks)
-		g_blocks->prev = b;
-	g_blocks = b;
-	g_pool_bytes += size;
-	if (iova + size > g_max_iova_end)
-		g_max_iova_end = iova + size;
-	return 0;
-}
-
-static int allocate_dart_slab(size_t slab_size)
-{
-	pthread_mutex_lock(&g_dma_lock);
-	bool full = (g_slab_count >= CINDER_MAX_SLABS);
-	pthread_mutex_unlock(&g_dma_lock);
-	if (full)
-		return -1;
-	slab_size = align_up(slab_size, CINDER_PAGE_SIZE);
-	if (slab_size < 2 * CINDER_PAGE_SIZE)
-		slab_size = 2 * CINDER_PAGE_SIZE;
-
+	(void)ctx;
 	tgpu_req_t req = {
 		.cmd  = CMD_MAP_SYSMEM_FD,
 		.arg0 = slab_size,
@@ -366,6 +319,12 @@ static int allocate_dart_slab(size_t slab_size)
 	}
 
 	size_t mapped_sz = (size_t)resp.resp0;
+	if (mapped_sz < CINDER_PAGE_SIZE) {
+		fprintf(stderr, "[cinder] CMD_MAP_SYSMEM_FD returned undersized slab (%zu bytes)\n",
+			mapped_sz);
+		close(shm_fd);
+		return -1;
+	}
 	void *ptr = mmap(NULL, mapped_sz, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
 	if (ptr == MAP_FAILED) {
 		perror("[cinder] mmap(sysmem shm_fd)");
@@ -375,164 +334,44 @@ static int allocate_dart_slab(size_t slab_size)
 
 	uint8_t *base = (uint8_t *)ptr;
 	/* server.c copies PrepareDMA's [iova0, len0, ..., 0, 0] to offset 0 */
-	uint64_t segs[64];
+	uint64_t segs[CINDER_SLAB_MAX_SEGMENTS * 2];
 	memcpy(segs, base, sizeof(segs));
 	memset(base, 0, CINDER_PAGE_SIZE);
 
-	size_t off = 0;
-	unsigned seg_idx = 0;
-	pthread_mutex_lock(&g_dma_lock);
-	if (g_slab_count >= CINDER_MAX_SLABS) {
-		pthread_mutex_unlock(&g_dma_lock);
-		munmap(base, mapped_sz);
-		close(shm_fd);
-		return -1;
-	}
-	size_t slab_id = g_slab_count;
-	g_slabs[slab_id].cpu_base = base;
-	g_slabs[slab_id].size     = mapped_sz;
-	g_slabs[slab_id].shm_fd   = shm_fd;
-	g_slab_count++;
+	out->cpu_base  = base;
+	out->size      = mapped_sz;
+	out->shm_fd    = shm_fd;
+	out->nsegments = 0;
 
-	while (seg_idx < 32) {
+	size_t off = 0;
+	for (size_t seg_idx = 0; seg_idx < CINDER_SLAB_MAX_SEGMENTS; seg_idx++) {
 		uint64_t iova = segs[seg_idx * 2];
 		uint64_t len  = segs[seg_idx * 2 + 1];
-		if (len == 0)
+		if (len == 0 || len > (uint64_t)(mapped_sz - off))
 			break;
-		if (off + len > mapped_sz)
-			break;
-		add_free_extent_locked(base + off, iova, (size_t)len);
-		fprintf(stderr,
-			"[cinder] DART slab #%zu seg %u: cpu=%p iova=0x%012llx len=%llu MiB\n",
-			slab_id, seg_idx, (void *)(base + off),
-			(unsigned long long)iova, (unsigned long long)(len >> 20));
+		out->segments[out->nsegments].iova = iova;
+		out->segments[out->nsegments].len  = len;
+		out->nsegments++;
 		off += (size_t)len;
-		seg_idx++;
-	}
-	pthread_mutex_unlock(&g_dma_lock);
-
-	if (seg_idx == 0) {
-		fprintf(stderr, "[cinder] CMD_MAP_SYSMEM_FD returned 0 DMA segments\n");
-		return -1;
 	}
 	return 0;
 }
 
+static const struct cinder_slab_allocator_ops g_tinygpu_slab_ops = {
+	.ctx          = NULL,
+	.alloc_slab   = tinygpu_alloc_dart_slab,
+	.release_slab = NULL, /* default munmap + close */
+};
+
 int dext_dma_alloc_coherent(size_t size, void **cpu_addr, uint64_t *iova)
 {
-	if (!size || !cpu_addr || !iova)
-		return -1;
-	size_t need = align_up(size, CINDER_PAGE_SIZE);
-
-	for (int attempt = 0; attempt < 2; attempt++) {
-		pthread_mutex_lock(&g_dma_lock);
-		struct dma_block *best = NULL;
-		for (struct dma_block *b = g_blocks; b; b = b->next) {
-			if (b->used || b->size < need)
-				continue;
-			if (!best || b->size < best->size)
-				best = b;
-		}
-		if (!best) {
-			size_t cur_slabs = g_slab_count;
-			size_t max_slabs = g_max_slab_count;
-			size_t grow_sz = (need > g_default_slab_size) ? need : g_default_slab_size;
-			pthread_mutex_unlock(&g_dma_lock);
-
-			if (attempt == 0 && cur_slabs < max_slabs) {
-				pthread_mutex_lock(&g_slab_grow_lock);
-				pthread_mutex_lock(&g_dma_lock);
-				bool still_need = (g_slab_count == cur_slabs && g_slab_count < g_max_slab_count);
-				pthread_mutex_unlock(&g_dma_lock);
-				int grc = still_need ? allocate_dart_slab(grow_sz) : 0;
-				pthread_mutex_unlock(&g_slab_grow_lock);
-				if (grc == 0)
-					continue;
-			}
-			fprintf(stderr, "[cinder] DART slab OOM: requested=%zu (used=%llu / pool=%llu, slabs=%zu/%zu)\n",
-				need, (unsigned long long)g_used_bytes, (unsigned long long)g_pool_bytes,
-				cur_slabs, max_slabs);
-			return -1;
-		}
-
-		if (best->size > need) {
-			struct dma_block *rem = calloc(1, sizeof(*rem));
-			if (!rem) {
-				pthread_mutex_unlock(&g_dma_lock);
-				return -1;
-			}
-			rem->cpu  = best->cpu + need;
-			rem->iova = best->iova + need;
-			rem->size = best->size - need;
-			rem->used = false;
-			rem->prev = best;
-			rem->next = best->next;
-			if (best->next)
-				best->next->prev = rem;
-			best->next = rem;
-			best->size = need;
-		}
-
-		best->used = true;
-		memset(best->cpu, 0, need);
-		g_used_bytes += need;
-		if (g_used_bytes > g_peak_bytes)
-			g_peak_bytes = g_used_bytes;
-		g_alloc_count++;
-		*cpu_addr = best->cpu;
-		*iova = best->iova;
-		pthread_mutex_unlock(&g_dma_lock);
-		return 0;
-	}
-	return -1;
+	return cinder_slab_pool_alloc(g_slab_pool, size, cpu_addr, iova);
 }
 
 int dext_dma_free_coherent(void *cpu_addr, size_t size)
 {
 	(void)size;
-	if (!cpu_addr)
-		return -1;
-
-	pthread_mutex_lock(&g_dma_lock);
-	struct dma_block *b = NULL;
-	for (struct dma_block *cur = g_blocks; cur; cur = cur->next) {
-		if (cur->cpu == (uint8_t *)cpu_addr && cur->used) {
-			b = cur;
-			break;
-		}
-	}
-	if (!b) {
-		pthread_mutex_unlock(&g_dma_lock);
-		return -1;
-	}
-
-	b->used = false;
-	g_used_bytes -= b->size;
-	g_free_count++;
-
-	if (b->next && !b->next->used &&
-	    b->cpu + b->size == b->next->cpu &&
-	    b->iova + b->size == b->next->iova) {
-		struct dma_block *n = b->next;
-		b->size += n->size;
-		b->next = n->next;
-		if (n->next)
-			n->next->prev = b;
-		free(n);
-	}
-	if (b->prev && !b->prev->used &&
-	    b->prev->cpu + b->prev->size == b->cpu &&
-	    b->prev->iova + b->prev->size == b->iova) {
-		struct dma_block *p = b->prev;
-		p->size += b->size;
-		p->next = b->next;
-		if (b->next)
-			b->next->prev = p;
-		free(b);
-	}
-
-	pthread_mutex_unlock(&g_dma_lock);
-	return 0;
+	return cinder_slab_pool_free(g_slab_pool, cpu_addr);
 }
 
 int dext_dma_set_address_bits(unsigned int bits)
@@ -549,10 +388,7 @@ unsigned int dext_dma_address_bits(void)
 
 int dext_dma_platform_supports_bits(unsigned int bits)
 {
-	if (bits >= 64)
-		return 1;
-	uint64_t limit = 1ULL << bits;
-	return (g_max_iova_end > 0 && g_max_iova_end <= limit) ? 1 : 0;
+	return cinder_slab_pool_supports_bits(g_slab_pool, bits);
 }
 
 void *dext_cpu_alloc_pages(size_t size)
@@ -600,16 +436,23 @@ void *dext_dma_vmap_pages(const void *const *pages, size_t count)
 		}
 	}
 
+	bool recorded = false;
 	pthread_mutex_lock(&g_vmap_lock);
 	for (size_t i = 0; i < CINDER_MAX_VMAPS; i++) {
 		if (!g_vmaps[i].in_use) {
 			g_vmaps[i].in_use = true;
 			g_vmaps[i].addr = base;
 			g_vmaps[i].size = total;
+			recorded = true;
 			break;
 		}
 	}
 	pthread_mutex_unlock(&g_vmap_lock);
+	if (!recorded) {
+		fprintf(stderr, "[cinder] vmap table full (%d entries)\n", CINDER_MAX_VMAPS);
+		mach_vm_deallocate(mach_task_self(), base, total);
+		return NULL;
+	}
 	return (void *)(uintptr_t)base;
 }
 
@@ -654,159 +497,102 @@ static const struct linuxu_aperture_ops g_bar0_ops = {
 	.write = bar0_aperture_write,
 };
 
-#if defined(__aarch64__)
-static inline uint64_t arm64_get_reg(const _STRUCT_ARM_THREAD_STATE64 *ss, unsigned r, bool is_base)
+static int bar0_trap_mmio(void *ctx, uint32_t bar, uint64_t offset,
+			  uint32_t width, bool is_write, uint64_t *val)
 {
-	if (r < 29) return ss->__x[r];
-	if (r == 29) return ss->__fp;
-	if (r == 30) return ss->__lr;
-	return is_base ? ss->__sp : 0ULL;
-}
-
-static inline void arm64_set_reg(_STRUCT_ARM_THREAD_STATE64 *ss, unsigned r, uint64_t v, bool is_base)
-{
-	if (r < 29) ss->__x[r] = v;
-	else if (r == 29) ss->__fp = v;
-	else if (r == 30) ss->__lr = v;
-	else if (is_base) ss->__sp = v;
-}
-
-static int emulate_bar0_load(uint64_t off, unsigned width, bool sign_ext, unsigned dst_bits,
-			     _STRUCT_ARM_THREAD_STATE64 *ss, unsigned rt)
-{
-	uint64_t val = 0;
-	if (rpc_mmio_read(0, off, &val, width) != 0)
-		return -1;
-	if (sign_ext) {
-		if (width == 1) val = (uint64_t)(int64_t)(int8_t)val;
-		else if (width == 2) val = (uint64_t)(int64_t)(int16_t)val;
-		else if (width == 4) val = (uint64_t)(int64_t)(int32_t)val;
-		if (dst_bits == 32) val &= 0xFFFFFFFFULL;
+	(void)ctx;
+	int rc = cinder_bridge_bar_rw(bar, offset, width, is_write, val);
+	if (rc == 0) {
+		if (is_write)
+			atomic_fetch_add_explicit(&g_bar0_trap_writes, 1, memory_order_relaxed);
+		else
+			atomic_fetch_add_explicit(&g_bar0_trap_reads, 1, memory_order_relaxed);
 	}
-	arm64_set_reg(ss, rt, val, false);
-	atomic_fetch_add_explicit(&g_bar0_trap_reads, 1, memory_order_relaxed);
-	return 0;
+	return rc;
 }
 
-static int emulate_bar0_store(uint64_t off, unsigned width,
-			      const _STRUCT_ARM_THREAD_STATE64 *ss, unsigned rt)
+#if defined(__aarch64__)
+static void write_all_stderr_async(const void *buf, size_t len)
 {
-	uint64_t val = arm64_get_reg(ss, rt, false);
-	if (rpc_mmio_write(0, off, &val, width) != 0)
-		return -1;
-	atomic_fetch_add_explicit(&g_bar0_trap_writes, 1, memory_order_relaxed);
-	return 0;
+	const uint8_t *p = (const uint8_t *)buf;
+	while (len > 0) {
+		ssize_t n = write(STDERR_FILENO, p, len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
 }
+
+static char *append_lit(char *dst, char *end, const char *s)
+{
+	while (*s && dst < end)
+		*dst++ = *s++;
+	return dst;
+}
+
+static char *append_hex64(char *dst, char *end, uint64_t val, int min_digits)
+{
+	static const char hex[] = "0123456789abcdef";
+	char tmp[16];
+	int n = 0;
+	do {
+		tmp[n++] = hex[val & 0xfu];
+		val >>= 4;
+	} while (val > 0 || n < min_digits);
+	while (n > 0 && dst < end)
+		*dst++ = tmp[--n];
+	return dst;
+}
+#endif
 
 int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
 {
+#if defined(__aarch64__)
 	siginfo_t *si = (siginfo_t *)siginfo_ptr;
 	ucontext_t *uc = (ucontext_t *)ucontext_ptr;
-	if (!si || !uc || !g_bars[0].present)
+	if (!si || !uc || !uc->uc_mcontext || !g_bars[0].present)
 		return 0;
 
 	uintptr_t fault = (uintptr_t)si->si_addr;
 	if (fault < CINDER_BAR0_SYNTH_VA || fault >= CINDER_BAR0_SYNTH_VA + g_bars[0].size)
 		return 0;
 
-	uint64_t off = (uint64_t)(fault - CINDER_BAR0_SYNTH_VA);
 	_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
-	uint32_t insn = *(const uint32_t *)(uintptr_t)ss->__pc;
+	uint64_t pc = ss->__pc;
+	if (pc == 0 || (pc & 3u) != 0 || fault == (uintptr_t)pc)
+		return 0;
 
-	/* 1. Single-register load/store: unsigned-imm, unscaled, pre/post-index, reg-offset */
-	if ((insn & 0x3B000000u) == 0x39000000u ||
-	    ((insn & 0x3B200000u) == 0x38000000u && (insn & 0x00000C00u) != 0x00000800u) ||
-	    (insn & 0x3B200C00u) == 0x38200800u) {
-		unsigned size = (insn >> 30) & 3u;
-		unsigned vbit = (insn >> 26) & 1u;
-		unsigned opc  = (insn >> 22) & 3u;
-		unsigned rn   = (insn >> 5) & 31u;
-		unsigned rt   = insn & 31u;
-		if (vbit == 0) {
-			unsigned width = 1u << size;
-			bool is_store = (opc == 0);
-			bool is_load  = (opc != 0);
-			bool sign_ext = (opc == 2 || opc == 3);
-			unsigned dst_bits = (opc == 3) ? 32u : 64u;
+	uint64_t off = (uint64_t)(fault - CINDER_BAR0_SYNTH_VA);
+	if (cinder_bar_handle_ucontext_bounded(uc, 0u, off, g_bars[0].size - off,
+					       bar0_trap_mmio, NULL))
+		return 1;
 
-			/* Check pre/post-index writeback (bit 24 == 0, bit 21 == 0, bits 11:10 == 01 or 11) */
-			bool has_wb = ((insn & 0x01200000u) == 0) &&
-				      (((insn >> 10) & 3u) == 1u || ((insn >> 10) & 3u) == 3u);
-			int64_t imm9 = (int32_t)(insn << 11) >> 23;
-
-			int rc = -1;
-			if (is_store)
-				rc = emulate_bar0_store(off, width, ss, rt);
-			else if (is_load)
-				rc = emulate_bar0_load(off, width, sign_ext, dst_bits, ss, rt);
-
-			if (rc == 0) {
-				if (has_wb) {
-					uint64_t base = arm64_get_reg(ss, rn, true);
-					arm64_set_reg(ss, rn, (uint64_t)((int64_t)base + imm9), true);
-				}
-				ss->__pc += 4;
-				return 1;
-			}
-		}
-	}
-
-	/* 2. Load/Store Pair (STP / LDP / STNP / LDNP) — 32-bit or 64-bit GP */
-	if ((insn & 0x3A000000u) == 0x28000000u && ((insn >> 26) & 1u) == 0) {
-		unsigned opc = (insn >> 30) & 3u;
-		unsigned lbit = (insn >> 22) & 1u;
-		unsigned mode = (insn >> 23) & 3u; /* 0=NP, 1=post, 2=signed-off, 3=pre */
-		unsigned rt2 = (insn >> 10) & 31u;
-		unsigned rn  = (insn >> 5) & 31u;
-		unsigned rt  = insn & 31u;
-		unsigned width = (opc == 2) ? 8u : 4u;
-		bool sign_ext = (opc == 1);
-		int64_t imm7 = (int32_t)(insn << 10) >> 25;
-		int64_t scaled = imm7 * (int64_t)width;
-
-		int rc = 0;
-		if (lbit == 0) {
-			rc |= emulate_bar0_store(off, width, ss, rt);
-			rc |= emulate_bar0_store(off + width, width, ss, rt2);
-		} else {
-			rc |= emulate_bar0_load(off, width, sign_ext, 64, ss, rt);
-			rc |= emulate_bar0_load(off + width, width, sign_ext, 64, ss, rt2);
-		}
-		if (rc == 0) {
-			if (mode == 1 || mode == 3) {
-				uint64_t base = arm64_get_reg(ss, rn, true);
-				arm64_set_reg(ss, rn, (uint64_t)((int64_t)base + scaled), true);
-			}
-			ss->__pc += 4;
-			return 1;
-		}
-	}
-
-	/* 3. Load-Acquire / Store-Release (LDAR/STLR/LDARB/STLRB/LDARH/STLRH) */
-	if ((insn & 0x3FBFFC00u) == 0x089FFC00u) {
-		unsigned size = (insn >> 30) & 3u;
-		unsigned lbit = (insn >> 22) & 1u;
-		unsigned rt   = insn & 31u;
-		unsigned width = 1u << size;
-		int rc = lbit ? emulate_bar0_load(off, width, false, 64, ss, rt)
-			      : emulate_bar0_store(off, width, ss, rt);
-		if (rc == 0) {
-			ss->__pc += 4;
-			return 1;
-		}
-	}
-
-	fprintf(stderr, "[cinder] Unhandled BAR0 fault insn=0x%08x at pc=0x%llx off=0x%llx\n",
-		insn, (unsigned long long)ss->__pc, (unsigned long long)off);
+	uint32_t insn = *(const uint32_t *)(uintptr_t)pc;
+	char buf[128];
+	char *p = buf;
+	char *end = buf + sizeof(buf);
+	p = append_lit(p, end, "[cinder] Unhandled BAR0 fault insn=0x");
+	p = append_hex64(p, end, insn, 8);
+	p = append_lit(p, end, " at pc=0x");
+	p = append_hex64(p, end, pc, 1);
+	p = append_lit(p, end, " off=0x");
+	p = append_hex64(p, end, off, 1);
+	p = append_lit(p, end, "\n");
+	write_all_stderr_async(buf, (size_t)(p - buf));
 	return 0;
-}
 #else
-int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
-{
-	(void)siginfo_ptr; (void)ucontext_ptr;
+	(void)siginfo_ptr;
+	(void)ucontext_ptr;
+	(void)bar0_trap_mmio;
 	return 0;
-}
 #endif
+}
 
 void *dext_bar0_cpu_map(uint64_t offset, uint64_t size)
 {
@@ -917,14 +703,16 @@ int dext_mem_write64(uint32_t token, uint64_t off, uint64_t value)
 
 int dext_pci_bar_read32(unsigned int bar, uint64_t offset, uint32_t *value)
 {
-	if (bar >= 6 || !g_bars[bar].present || !value || offset + 4 > g_bars[bar].size)
+	if (bar >= 6 || !g_bars[bar].present || !value ||
+	    offset > g_bars[bar].size || 4 > g_bars[bar].size - offset)
 		return -1;
 	return rpc_mmio_read(bar, offset, value, 4);
 }
 
 int dext_pci_bar_write32(unsigned int bar, uint64_t offset, uint32_t value)
 {
-	if (bar >= 6 || !g_bars[bar].present || offset + 4 > g_bars[bar].size)
+	if (bar >= 6 || !g_bars[bar].present ||
+	    offset > g_bars[bar].size || 4 > g_bars[bar].size - offset)
 		return -1;
 	return rpc_mmio_write(bar, offset, &value, 4);
 }
@@ -1046,7 +834,12 @@ void dext_pci_transport_record_fault(int fault, uint64_t offset)
 void dext_pci_set_fault_hook(void (*hook)(int fault)) { g_fault_hook = hook; }
 
 /* Unused lifecycle hooks */
-int dext_dma_live_count(void) { return (int)(g_alloc_count - g_free_count); }
+int dext_dma_live_count(void)
+{
+	struct cinder_slab_pool_stats pst;
+	cinder_slab_pool_get_stats(g_slab_pool, &pst);
+	return (int)(pst.alloc_count - pst.free_count);
+}
 int dext_dma_begin_probe(void) { return 0; }
 int dext_dma_commit_probe(void) { return 0; }
 int dext_dma_begin_shutdown(void) { return 0; }
@@ -1108,18 +901,21 @@ static int spawn_and_connect_tinygpu(void)
 {
 	snprintf(g_sock_path, sizeof(g_sock_path), "/tmp/cinder-tinygpu-%d.sock", (int)getpid());
 	unlink(g_sock_path);
+	atomic_store_explicit(&g_sock_path_ready, true, memory_order_release);
 
 	char *argv[] = { (char *)TINYGPU_BIN_PATH, (char *)"server", g_sock_path, NULL };
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
 	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-	int rc = posix_spawn(&g_server_pid, TINYGPU_BIN_PATH, &fa, NULL, argv, environ);
+	pid_t child_pid = -1;
+	int rc = posix_spawn(&child_pid, TINYGPU_BIN_PATH, &fa, NULL, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	if (rc != 0) {
 		fprintf(stderr, "[cinder] posix_spawn(%s) failed: %s\n", TINYGPU_BIN_PATH, strerror(rc));
 		return -1;
 	}
+	atomic_store_explicit(&g_server_pid, child_pid, memory_order_release);
 
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
@@ -1151,15 +947,7 @@ int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 	size_t slab_count = (cfg && cfg->slab_count) ? cfg->slab_count : 4;
 	size_t max_slabs  = (cfg && cfg->max_slab_count) ? cfg->max_slab_count : slab_count;
 	size_t slab_size  = (cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64ULL << 20);
-	if (slab_count > CINDER_MAX_SLABS)
-		slab_count = CINDER_MAX_SLABS;
-	if (max_slabs < slab_count)
-		max_slabs = slab_count;
-	if (max_slabs > CINDER_MAX_SLABS)
-		max_slabs = CINDER_MAX_SLABS;
-	g_max_slab_count    = max_slabs;
-	g_default_slab_size = slab_size;
-	g_irq_poll_us       = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
+	g_irq_poll_us     = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
 
 	if (spawn_and_connect_tinygpu() != 0) {
 		cinder_bridge_close();
@@ -1242,15 +1030,16 @@ int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 	linuxu_aperture_set(CINDER_BAR0_SYNTH_VA, g_bars[0].size);
 	linuxu_aperture_set_ops(&g_bar0_ops);
 
-	for (size_t i = 0; i < slab_count; i++) {
-		if (allocate_dart_slab(slab_size) != 0) {
-			fprintf(stderr, "[cinder] Failed to allocate DART slab %zu/%zu\n", i, slab_count);
-			if (i == 0) {
-				cinder_bridge_close();
-				return -1;
-			}
-			break;
-		}
+	struct cinder_slab_pool_config pcfg = {
+		.initial_slabs   = slab_count,
+		.max_slabs       = max_slabs,
+		.slab_size_bytes = slab_size,
+		.page_size       = CINDER_PAGE_SIZE,
+		.verbose         = true,
+	};
+	if (cinder_slab_pool_create(&pcfg, &g_tinygpu_slab_ops, &g_slab_pool) != 0) {
+		cinder_bridge_close();
+		return -1;
 	}
 
 	return 0;
@@ -1266,13 +1055,13 @@ void cinder_bridge_get_stats(struct cinder_bridge_stats *out)
 	out->revision_id = g_revision_id;
 	for (int i = 0; i < 6; i++)
 		out->bar_size[i] = g_bars[i].present ? g_bars[i].size : 0;
-	pthread_mutex_lock(&g_dma_lock);
-	out->dart_pool_bytes  = g_pool_bytes;
-	out->dart_used_bytes  = g_used_bytes;
-	out->dart_peak_bytes  = g_peak_bytes;
-	out->dart_alloc_count = g_alloc_count;
-	out->dart_free_count  = g_free_count;
-	pthread_mutex_unlock(&g_dma_lock);
+	struct cinder_slab_pool_stats pst;
+	cinder_slab_pool_get_stats(g_slab_pool, &pst);
+	out->dart_pool_bytes   = pst.pool_bytes;
+	out->dart_used_bytes   = pst.used_bytes;
+	out->dart_peak_bytes   = pst.peak_bytes;
+	out->dart_alloc_count  = pst.alloc_count;
+	out->dart_free_count   = pst.free_count;
 	out->irq_poll_ticks    = atomic_load(&g_irq_ticks);
 	out->irq_handled_count = atomic_load(&g_irq_handled);
 	out->bar0_trap_reads   = atomic_load(&g_bar0_trap_reads);
@@ -1294,40 +1083,12 @@ void cinder_bridge_get_identity(struct cinder_pci_identity *out)
 int cinder_bridge_va_to_slab(const void *va, uint32_t *slab_id, uint64_t *slab_off,
 			     uint64_t *slab_rem)
 {
-	if (!va)
-		return -1;
-	uintptr_t p = (uintptr_t)va;
-	pthread_mutex_lock(&g_dma_lock);
-	for (size_t i = 0; i < g_slab_count; i++) {
-		uintptr_t base = (uintptr_t)g_slabs[i].cpu_base;
-		if (p >= base && p < base + g_slabs[i].size) {
-			uint64_t off = (uint64_t)(p - base);
-			if (slab_id)
-				*slab_id = (uint32_t)i;
-			if (slab_off)
-				*slab_off = off;
-			if (slab_rem)
-				*slab_rem = (uint64_t)g_slabs[i].size - off;
-			pthread_mutex_unlock(&g_dma_lock);
-			return 0;
-		}
-	}
-	pthread_mutex_unlock(&g_dma_lock);
-	return -1;
+	return cinder_slab_pool_va_to_slab(g_slab_pool, va, slab_id, slab_off, slab_rem);
 }
 
 int cinder_bridge_slab_fd(uint32_t slab_id, size_t *slab_size)
 {
-	pthread_mutex_lock(&g_dma_lock);
-	if (slab_id >= g_slab_count) {
-		pthread_mutex_unlock(&g_dma_lock);
-		return -1;
-	}
-	int fd = g_slabs[slab_id].shm_fd;
-	if (slab_size)
-		*slab_size = g_slabs[slab_id].size;
-	pthread_mutex_unlock(&g_dma_lock);
-	return fd;
+	return cinder_slab_pool_slab_fd(g_slab_pool, slab_id, slab_size);
 }
 
 int cinder_bridge_bar_rw(uint32_t bar, uint64_t offset, uint32_t width,
@@ -1360,21 +1121,40 @@ void cinder_bridge_close(void)
 	}
 	pthread_mutex_unlock(&g_rpc_lock);
 
-	for (size_t i = 0; i < g_slab_count; i++) {
-		if (g_slabs[i].cpu_base)
-			munmap(g_slabs[i].cpu_base, g_slabs[i].size);
-		if (g_slabs[i].shm_fd >= 0)
-			close(g_slabs[i].shm_fd);
+	pthread_mutex_lock(&g_vmap_lock);
+	for (size_t i = 0; i < CINDER_MAX_VMAPS; i++) {
+		if (g_vmaps[i].in_use) {
+			mach_vm_deallocate(mach_task_self(), g_vmaps[i].addr, g_vmaps[i].size);
+			g_vmaps[i].in_use = false;
+			g_vmaps[i].addr = 0;
+			g_vmaps[i].size = 0;
+		}
 	}
-	g_slab_count = 0;
+	pthread_mutex_unlock(&g_vmap_lock);
 
-	if (g_server_pid > 0) {
-		kill(g_server_pid, SIGTERM);
-		waitpid(g_server_pid, NULL, 0);
-		g_server_pid = -1;
+	if (g_slab_pool) {
+		cinder_slab_pool_destroy(g_slab_pool);
+		g_slab_pool = NULL;
 	}
+
+	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
+	if (pid > 0) {
+		kill(pid, SIGTERM);
+		waitpid(pid, NULL, 0);
+	}
+	atomic_store_explicit(&g_sock_path_ready, false, memory_order_release);
 	if (g_sock_path[0]) {
 		unlink(g_sock_path);
 		g_sock_path[0] = '\0';
 	}
+}
+
+void cinder_bridge_crash_cleanup_async_safe(void)
+{
+	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
+	if (pid > 0)
+		(void)kill(pid, SIGTERM);
+	if (atomic_exchange_explicit(&g_sock_path_ready, false, memory_order_acq_rel) &&
+	    g_sock_path[0])
+		(void)unlink(g_sock_path);
 }

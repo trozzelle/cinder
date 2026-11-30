@@ -47,7 +47,7 @@ Stage 1a ran in a single standalone process (`cinder_compute_smoke`) that initia
   │  │ libmacamgdu-cinder.a  (upstream Linux amdgpu 3.64.0 + amdkfd + DRM/TTM + 34 firmware blobs)  │  │
   │  └────────────────────────────────────────────────────────────┬──────────────────────────────────┘  │
   │  ┌────────────────────────────────────────────────────────────▼──────────────────────────────────┐  │
-  │  │ tinygpu_bridge.c  • DART Slab Pool (8×64 MiB shm_fds, growable)  • 200 µs IH-ring poller     │  │
+  │  │ tinygpu_bridge.c  • DART Slab Pool (8..16×64 MiB shm_fds, growable) • 50 µs IH-ring poller   │  │
   │  │                   • BAR0/BAR2/BAR5 RPC + ARM64 BAR0 fault decoder • SMU PCIe DPM masked       │  │
   │  └────────────────────────────────────────────────────────────┬──────────────────────────────────┘  │
   └───────────────────────────────────────────────────────────────┼─────────────────────────────────────┘
@@ -67,17 +67,17 @@ Stage 1a ran in a single standalone process (`cinder_compute_smoke`) that initia
 
 `cinderd` owns a single GPU lifecycle from startup until `SIGINT`/`SIGTERM`:
 
-1. Acquire an exclusive lockfile (`/tmp/cinderd.lock` via `flock`) so two daemons cannot race on `TinyGPU server`. Unlink any stale socket path and bind `$CINDER_SOCKET` (default `/tmp/cinderd.sock`, mode `0660`).
-2. Initialize `tinygpu_bridge`: spawn `TinyGPU server` (with child `stdout`/`stderr` redirected to `/dev/null`), pre-allocate the initial DART slab pool, issue `CMD_RESET`, restore `PCI_COMMAND |= 0x07`, and install the `SIGSEGV`/`SIGBUS` BAR0 fault handler (`cinder_bridge_handle_bar0_fault`).
-3. Register embedded firmware (`fw_table_register_embedded`), clear `PP_PCIE_DPM_MASK` (`0x4`) on `amdgpu_pp_feature_mask` (mandatory over `JHL9480` TB5), run `amdgpu_pci_probe`, and start the `200 µs` IH-ring poller (`cinder_bridge_start_irq_poller`).
-4. Enter the accept loop. Each accepted client gets a `struct cinder_conn` with an explicit connection state (`HANDSHAKE` → `ACTIVE` → `CLOSING`).
+1. Validate `$CINDER_SOCKET` / `--socket` path length, then acquire the exclusive per-GPU lockfile (`/tmp/cinderd.sock.lock` via `O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW` + `fstat()` regular-file/UID check + `flock`) *before* touching `TinyGPU server` so a second daemon cannot reset the live GPU. Never unlink the lockfile on exit.
+2. Call `cinder_gpu_host_open()` (`src/cinder_gpu_host.c`), which runs the shared 9-step bring-up: installs the BAR0-trapping `SIGSEGV`/`SIGBUS`/`SIGABRT` crash handler, initializes `tinygpu_bridge` (spawns `TinyGPU server` with child `stdout`/`stderr` redirected to `/dev/null`, creates the stateful **DART Slab Pool** via `cinder_slab_pool_create()` with `8 × 64 MiB` initial / `16 × 64 MiB` max slabs, issues `CMD_RESET`, restores `PCI_COMMAND |= 0x07`), allocates `rt_device`, starts the `50 µs` IH-ring poller, disables display (`amdgpu.dc=0`) and clears `PP_PCIE_DPM_MASK` (`0x4`) on `amdgpu_pp_feature_mask` (mandatory over `JHL9480` TB5), registers embedded firmware (`fw_table_register_embedded`), runs `linuxu_driver_bootstrap()`, and drains probe `klog`. On failure, `cinder_gpu_host_open()` executes the exact reverse 5-step teardown before returning.
+3. Initialize shared compute device & cached KFD facts (`cinderd_device_init`) and open the `rt_drm_info` telemetry reader.
+4. Bind `$CINDER_SOCKET` (default `/tmp/cinderd.sock`, mode `0600`, `FD_CLOEXEC`) and enter the `poll()` accept loop (multiplexed with a non-blocking `FD_CLOEXEC` self-pipe written from `SIGINT`/`SIGTERM` for deterministic macOS XNU wakeup). Each accepted client gets a `struct cinder_conn`.
 
 ### Per-Client Concurrency & Crash Isolation
 
 - **One client context per connection:** A connection lazily creates at most one `struct rt_lx_client` (on first `CINDER_OP_LX_*` call) and/or one `struct rt_kfd_session` (on first `CINDER_OP_HSA_*` call), tagged with the peer's PID (`LOCAL_PEERPID`) and process name for diagnostics.
 - **Non-blocking multiplexed RPC:** Each connection has a dedicated reader thread and a mutex-guarded writer. Non-sleeping calls (`!mlg_lx_cmd_sleeps()`, `HSA_QUEUE_KICK`, metadata queries) execute inline; sleeping calls (`rt_lx_ioctl_async`, `rt_lx_op_async`, `HSA_BO_COPY`, `HSA_EVENT_WAIT`) run on `linuxu` worker threads or a bounded connection worker pool and write their reply tagged with `req_id` when complete. Multiple client threads can share one socket cleanly without head-of-line blocking on fence/event waits.
-- **Crash teardown without GPU reset:** On peer `EOF` or socket error, `cinderd` closes the fd, tears down any `rt_kfd_session` (`rt_kfd_session_close`, freeing its queues, BOs, and events), and calls `rt_lx_client_retire()` (which cancels blocking waits, drains async workers, unmaps client VMAs, and runs DRM `postclose` / KFD process release). Other connected clients and the live `amdgpu` instance continue undisturbed.
-- **Clean daemon shutdown:** On `SIGINT`/`SIGTERM`, stop accepting new connections, close active client sockets, call `rt_lx_retire_drain()`, stop the IH-ring poller, run `amdgpu_pci_remove` + `linuxu_driver_shutdown`, and call `cinder_bridge_close()`. The Apple-signed `.dext` is never killed or restarted.
+- **Crash teardown without GPU reset:** On peer `EOF` or socket error, `cinder_peer_serve()` closes the connection via `on_peer_disconnect()`, which tears down any `rt_kfd_session` (`cinderd_hsa_destroy()` → `rt_kfd_session_close()`, freeing its queues, BOs, and events) and calls `rt_lx_client_destroy()` (which cancels blocking waits, drains async workers, unmaps client VMAs, and runs DRM `postclose` / KFD process release). Other connected clients and the live `amdgpu` instance continue undisturbed.
+- **Clean daemon shutdown:** On `SIGINT`/`SIGTERM`, stop accepting new connections, close active client sockets, call `rt_lx_retire_drain()`, run `linuxu_driver_shutdown()` (`amdgpu_pci_remove`) before stopping the IH-ring poller (`cinder_bridge_stop_irq_poller()`), and call `cinder_bridge_close()`. The Apple-signed `.dext` is never killed or restarted.
 
 ---
 
@@ -85,19 +85,20 @@ Stage 1a ran in a single standalone process (`cinder_compute_smoke`) that initia
 
 ### Why GTT & AQL Memory Is Already Zero-Copy
 
-In `third_party/mac_linuxgpu` compiled with `-DLINUXU_DEXT_DK=1`, both `alloc_pages_backing()` (`linuxu/src/mm/page.c`) and TTM (`linuxu/src/drm/ttm.c`) allocate every DMA-capable page through `linuxu_dma_alloc_coherent()`. In Cinder, `tinygpu_bridge.c` satisfies `linuxu_dma_alloc_coherent()` from its DART slab pool (`g_slabs[i]`), where every slab is already a `16 KiB`-aligned POSIX `MAP_SHARED` `shm_fd` created by `TinyGPU server`'s `CMD_MAP_SYSMEM_FD` with `g_slabs[i].cpu_base` mapped at file offset `0`.
+In `third_party/mac_linuxgpu` compiled with `-DLINUXU_DEXT_DK=1`, both `alloc_pages_backing()` (`linuxu/src/mm/page.c`) and TTM (`linuxu/src/drm/ttm.c`) allocate every DMA-capable page through `linuxu_dma_alloc_coherent()`. In Cinder, `tinygpu_bridge.c` satisfies `linuxu_dma_alloc_coherent()` from its DART slab pool (`g_slab_pool` managed by `src/cinder_slab_pool.c`), where every slab is already a `16 KiB`-aligned POSIX `MAP_SHARED` `shm_fd` created by `TinyGPU server`'s `CMD_MAP_SYSMEM_FD` and mapped at file offset `0`.
 
 `cinderd` turns this into zero-copy client shared memory with **two 10-line helpers** in `tinygpu_bridge.h`:
 
 ```c
-int cinder_bridge_va_to_slab(const void *va, uint32_t *slab_id, uint64_t *slab_off);
+int cinder_bridge_va_to_slab(const void *va, uint32_t *slab_id, uint64_t *slab_off,
+                             uint64_t *slab_rem);
 int cinder_bridge_slab_fd(uint32_t slab_id, size_t *slab_size);
 ```
 
-- **Slab sizing & growth:** Default `8 × 64 MiB = 512 MiB` (`--slab-count`, `--slab-size-mib`), dynamically growing via `allocate_dart_slab()` up to a configurable ceiling (default `1024 MiB`, keeping ~1 GiB headroom under Apple's `~2,047 MiB` DART IOVA window for future Stage 2 `IOSurface` pins).
-- **Lazy `SCM_RIGHTS` slab delivery:** Each `cinder_conn` tracks a `uint32_t sent_slabs_mask`. Whenever a reply (`LX_MMAP` or `HSA_BO_ALLOC`) references a `slab_id` whose bit is `0`, `cinderd` attaches `g_slabs[slab_id].shm_fd` via `SCM_RIGHTS` on that reply and sets the bit. Steady-state `mmap` calls transfer **zero file descriptors**.
+- **Slab sizing & growth:** Managed by `src/cinder_slab_pool.c` (default `8 × 64 MiB = 512 MiB` via `--slabs`, `--max-slabs`, `--slab-mib`), dynamically growing through its `TinyGPU` `CMD_MAP_SYSMEM_FD` adapter (`tinygpu_alloc_dart_slab()`) up to a configurable ceiling (default `16 × 64 MiB = 1024 MiB`, keeping ~1 GiB headroom under Apple's `~2,047 MiB` DART IOVA window for future Stage 2 `IOSurface` pins).
+- **Lazy `SCM_RIGHTS` slab delivery:** Each `cinder_peer` (in `src/cinder_wire.c`) tracks a `uint32_t sent_slabs_mask`. Whenever a reply (`LX_MMAP` or `HSA_BO_ALLOC`) references a `slab_id` whose bit is `0`, `cinder_peer_reply()` attaches `slab_fd` via `SCM_RIGHTS` with a Wire v2 Slab Bundle prefix and sets the bit. Steady-state `mmap` calls transfer **zero file descriptors**.
 - **Contiguous multi-range client `mmap`:** For `rt_lx_mmap()`, `cinderd` walks `rt_lx_map_ranges()` and translates each `RT_LX_RANGE_CPU` `(addr, bytes)` extent into `(slab_id, slab_off, bytes)`. The client reserves one contiguous `length`-byte VA range via `mmap(NULL, length, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0)` and maps each extent in place via `mmap(base + dst, bytes, prot, MAP_SHARED | MAP_FIXED, slab_fds[slab_id], slab_off)`. Because macOS arm64 VM pages and DART extents are both `16 KiB`-aligned, every multi-segment GTT BO maps contiguously into client memory with zero copies.
-- **Defensive `cpu_only` backing:** If `dext_cpu_alloc_pages()` is ever mapped to a client via `RT_LX_RANGE_CPU`, back it from a dedicated `shm_open` arena slab so `va_to_slab()` succeeds uniformly.
+- **Kernel-internal CPU pages (`dext_cpu_alloc_pages`):** Backed by `16 KiB`-aligned `posix_memalign()` rather than consuming one of the `16` wire slab IDs, because all client-mappable GTT/TTM/KFD allocations go through `linuxu_dma_alloc_coherent()` and the **DART Slab Pool**.
 
 ### VRAM Transfers & BAR Mappings (`RT_LX_RANGE_BAR`)
 
@@ -109,7 +110,7 @@ Apple Silicon maps PCIe BARs as Device memory (where unaligned `memcpy` triggers
 | VRAM bulk host↔device upload/download | Direct SDMA GTT↔VRAM (`rt_kfd_bo_copy` / RADV transfer queue) | `1.51–1.65 GB/s` over TB5 (proven in Stage 1a; ~20× faster than staged writes) |
 | RADV CPU-mappable buffers | Unchanged `radv-apple-silicon-vram.patch` places all host-visible Vulkan buffers in GTT; device-local buffers stay in 32 GiB VRAM | Zero BAR0 mappings ever requested by RADV |
 | HSA queue doorbells (`transport_cinder.cpp`) | `directDoorbell()` returns empty; `kickQueue()` calls `CINDER_OP_HSA_QUEUE_KICK` (optional `NOREPLY`) | `1.1 µs` BAR2 write + ~`5 µs` Unix socket (~`2 µs` async) |
-| Unmodified Linux KFD `mmap` of BAR2 doorbells / BAR5 HDP (`libamdf`) | `LX_MMAP` returns `RT_LX_RANGE_BAR` (`bar`, `offset`, `length`); client maps `PROT_NONE` and decodes scalar ARM64 loads/stores in a `SIGSEGV` handler forwarding to `CINDER_OP_BAR_RW` | ~`6–12 µs` per doorbell write; zero source changes to KFD ring code |
+| Unmodified Linux KFD `mmap` of BAR2 doorbells / BAR5 HDP (`libamdf`) & CPU-mapped VRAM (`transport_cinder`) | `LX_MMAP` / `HSA_BO_MAP_CPU` return `CINDER_RANGE_BAR` (`bar`, `offset`, `length`); client maps `PROT_NONE` and registers with the shared **BAR Fault Trap** (`cinder_bar_trap.c`), which decodes scalar, signed, atomic (`LDAR`/`STLR`/`LDAPR`), and NEON ARM64 accesses in a chained `SIGSEGV`/`SIGBUS` handler forwarding to `CINDER_OP_LX_BAR_RW` | ~`6–12 µs` per doorbell write; zero source changes to KFD ring code |
 
 ---
 
@@ -121,7 +122,7 @@ All traffic over `/tmp/cinderd.sock` uses one little-endian binary envelope (plu
 
 ```c
 #define CINDER_WIRE_MAGIC   0x434E4452u /* "CNDR" */
-#define CINDER_WIRE_VERSION 1u
+#define CINDER_WIRE_VERSION 2u
 
 struct cinder_msg_hdr {
 	uint32_t magic;
@@ -134,20 +135,24 @@ struct cinder_msg_hdr {
 };
 ```
 
-### Surface A: Linux-File DRM/KFD (`CINDER_OP_LX_*`)
+In Wire v2 (see `docs/adr/0001-uniform-slab-bundle-wire-v2.md`), whenever `hdr.flags & CINDER_FLAG_HAS_SLAB_FDS` is set, the payload begins with a uniform **Slab Bundle** (`uint32_t nslab_fds`, `uint32_t reserved`, `struct cinder_slab_desc[nslab_fds]`) paired in order with the header's `SCM_RIGHTS` fds, followed immediately by the op-specific reply payload.
 
-Directly serves `libmlg_drm`'s `struct mlg_transport` (`libmlg_drm/include/mlg_drm.h`):
+### Surface A: Linux-File DRM/KFD (`CINDER_OP_LX_*`) & Daemon Telemetry
+
+Directly serves `libmlg_drm`'s `struct mlg_transport` (`libmlg_drm/include/mlg_drm.h`) and `cinder-stat`:
 
 | Opcode | Request Payload | Reply Payload | `linuxu` Call |
 | --- | --- | --- | --- |
-| `LX_IDENTITY` | — | `struct mlg_pci_identity` + driver caps | `cinder_bridge_get_identity()` |
+| `LX_IDENTITY` | — | `struct cinder_lx_identity_resp` | `cinder_bridge_get_identity()` |
 | `LX_OPEN` | `dev` (`MLG_LX_DEV_RENDER`/`KFD`), `linux_flags` | `fd` (or `-errno`) | `rt_lx_open()` |
 | `LX_CLOSE` | `fd` | `0` | `rt_lx_close()` |
 | `LX_IOCTL` | `fd`, `cmd`, `mlg_lx_frame` bytes (`flags & ASYNC`) | `int64_t result` + `mlg_lx_reply` bytes | `rt_lx_ioctl_nosleep()` / `rt_lx_ioctl_async()` |
-| `LX_MMAP` | `fd`, `offset`, `length`, `prot`, `flags` | `type` (handle), `backing`, `cache`, `nranges`, `range[]` (+ lazy slab `shm_fd`s) | `rt_lx_mmap()` + `rt_lx_map_ranges()` |
+| `LX_MMAP` | `fd`, `offset`, `length`, `prot`, `flags` | `[Slab Bundle?]` + `cinder_lx_mmap_resp` + `cinder_mmap_extent[]` | `rt_lx_mmap()` + `rt_lx_map_ranges()` |
 | `LX_MMAP_COMMIT` | `type`, `client_va` | `0` | `rt_lx_mmap_commit()` |
 | `LX_MUNMAP` | `type` | `0` | `rt_lx_munmap()` |
 | `LX_BAR_RW` | `bar`, `offset`, `width` (`1/2/4/8`), `is_write`, `val` | `val` (for reads) | `cinder_bridge_bar_rw()` |
+| `LX_KFD_TOPOLOGY` (`9`) | — | TLV KFD sysfs attribute bundle | `cinderd_device_snapshot_facts()` + `cinder_kfd_sysfs_encode()` |
+| `TELEMETRY` (`0x10`) | — | `struct cinder_telemetry_resp` (376 B, 250 ms SMU cache) | `rt_drm_info_query()` + bridge stats |
 
 **Client library (`src/mlg_transport_cinder.c`):** Implements the 7 callbacks of `struct mlg_transport` (`open`, `close`, `ioctl`, `mmap`, `munmap`, `identity`, `gone`) and installs them into `libmlg_drm` (via `mlg_drm_set_transport()` or as the default transport when `CINDER_SOCKET` is set / built for Cinder). `libdrm_mlg.dylib` and Mesa RADV require **zero patches** beyond `mac_linuxgpu`'s existing 4 Mesa patches.
 
@@ -157,15 +162,15 @@ Directly serves `mac_hsa::Connection` (`hsa/src/transport.h`) without duplicatin
 
 | Opcode | Purpose | `linuxu` Call |
 | --- | --- | --- |
-| `HSA_TOPOLOGY` | Query `gfx_target`, CU count, VRAM, clocks, queue slots, GPUVM range | `rt_compute_device_topology()` + `rt_kfd_session_open()` |
-| `HSA_BO_ALLOC` / `FREE` | Allocate VRAM or zero-copy GTT (`shm_fd` + `slab_off`) BO at client-visible GPUVA | `rt_kfd_bo_alloc()` / `rt_kfd_bo_free()` |
-| `HSA_BO_COPY` | Direct SDMA VRAM↔VRAM or GTT↔VRAM (up to `16 MiB` per call) | `rt_kfd_bo_copy()` |
-| `HSA_CODE_SYNC` | Invalidate instruction caches after shader upload | `rt_compute_code_sync()` |
-| `HSA_QUEUE_CREATE` / `KICK` / `DESTROY` | MES AQL user queue lifecycle and BAR2 doorbell ring (supports `NOREPLY`) | `rt_kfd_queue_create()` / `rt_kfd_queue_kick()` / `destroy` |
+| `HSA_INFO` / `SET_WINDOW` / `MEM_USAGE` | Query `gfx_target`, CU count, VRAM, clocks, GPUVM window, and live memory usage | `rt_device_topology()` + `rt_kfd_session_*()` |
+| `HSA_BO_ALLOC` / `FREE` / `BO_MAP_CPU` | Allocate VRAM or zero-copy GTT (`[Slab Bundle?]` + extents) BO at client-visible GPUVA | `rt_kfd_bo_alloc()` / `rt_kfd_bo_free()` |
+| `HSA_BO_READ` / `WRITE` / `COPY` | Direct host I/O or SDMA VRAM↔VRAM / GTT↔VRAM (up to `16 MiB` per call) | `rt_kfd_bo_read/write/copy()` |
+| `HSA_CODE_SYNC` | Invalidate instruction caches after shader upload | `rt_compute_cache_sync()` |
+| `HSA_QUEUE_CREATE` / `KICK` / `SERVICE` / `DESTROY` | MES AQL user queue lifecycle, scratch service, and BAR2 doorbell ring (supports `NOREPLY`) | `rt_kfd_queue_*()` |
 | `HSA_EVENT_CREATE` / `SET` / `WAIT` / `DESTROY` | Interrupt-driven HSA signal waits backed by IH-ring poller | `rt_kfd_event_*()` |
-| `HSA_BO_EXPORT` / `IMPORT` | Cross-client BO sharing tokens | `rt_kfd_bo_export()` / `import` |
+| `HSA_FAULT_QUERY` / `BAR_ENABLE` | Query GPUVM faults and BAR0/BAR5 HDP kernarg write geometry | `rt_kfd_session_*()` |
 
-**Client library (`transport_cinder.cpp`):** Implements `mac_hsa::Connection` and `mac_hsa::discover()` over `cinderd`, declining `directDoorbell()` and `enableBarWrites()` so `libhsa-runtime64.dylib` automatically routes kicks through `HSA_QUEUE_KICK` and data movement through zero-copy GTT + SDMA `copyBuffers()`.
+**Client library (`transport_cinder.cpp`):** Implements `mac_hsa::Connection` and `mac_hsa::discover()` over `cinderd`, declining `directDoorbell()` so `libhsa-runtime64.dylib` routes kicks through `HSA_QUEUE_KICK`, while `enableBarWrites()` maps BAR5 HDP flush registers and `mapBufferForCPU()` maps BAR0 visible VRAM through the shared **BAR Fault Trap** (`cinder_bar_trap.c`).
 
 ---
 

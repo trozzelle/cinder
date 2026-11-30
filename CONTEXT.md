@@ -1,18 +1,74 @@
-# CONTEXT — Cinder Domain Language
+# Cinder
 
-Canonical terminology and architectural boundaries for **Cinder**.
+Zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and LLM inference stack for Apple Silicon Macs over Thunderbolt 5, running unmodified upstream Linux GPU drivers in a normal macOS process on top of stock Apple-signed `TinyGPU.app`.
 
-## Core Components
+## Language
 
-- **TinyGPU Transport (`TinyGPU.app`):** Unmodified, Apple-signed, notarized `PCIDriverKit` extension (`org.tinygrad.tinygpu.driver2`) that owns PCIe attachment on macOS with SIP enabled and exposes BAR mapping, PCI config space R/W, device reset, and DART DMA pinning to userspace.
-- **`tinygpu_bridge`:** Cinder's userspace shim implementing `mac_linuxgpu`'s `linuxu` hardware seams (`rt/dext_pci.h`, `rt/dext_dma.h`, `rt/fw_mailbox.h`, and `rt_pci_irq_request` / IH-ring polling) on top of the stock `TinyGPU.app` `IOUserClient`.
-- **DART Slab Pool:** Fixed pre-allocated `CreateDMA` region(s) (e.g., 256–512 MiB, 16 KB-aligned) managed by `tinygpu_bridge` in userspace so `amdgpu` GTT/ring/MQD/staging allocations recycle without leaking Apple's ~2,047 MiB DART IOVA window.
-- **IH-Ring Poller:** Userspace thread monitoring `amdgpu`'s GTT Interrupt Handler ring (`ih->wptr != ih->rptr`) and dispatching `amdgpu`'s registered IRQ handler in place of hardware MSI-X interrupts.
-- **`cinder_probe` (Stage 0):** Minimal userspace bring-up binary linking `tinygpu_bridge` + `mac_linuxgpu`'s host-built `libmacamgdu.a` to prove full upstream `amdgpu_pci_probe` (IP discovery, firmware load, PSP, SMU, GMC, GFX12, SDMA, MES, KFD) on live R9700 hardware over stock `TinyGPU.app`.
-- **`cinderd` (Stage 1+):** Persistent userspace daemon owning the `TinyGPU.app` `IOUserClient` and serving client runtimes (`libmlg_drm` / Mesa RADV Vulkan, `libhsa-runtime64.dylib`, `libamdf` / Loom, or TensorFold) over Unix sockets + shared memory / `IOSurface`.
+### Hardware & Bring-Up
 
-## Non-Goals (Stage 0)
+**TinyGPU Transport**:
+The unmodified, Apple-signed, notarized `PCIDriverKit` extension (`TinyGPU.app`, `org.tinygrad.tinygpu.driver2`) that owns PCIe attachment with SIP enabled and serves BAR mapping, PCI config R/W, FLR/HotReset, and DART DMA allocation over a local Unix socket.
+_Avoid_: Custom dext, patched TinyGPU, kext
 
-- Do not modify, re-sign, or fork `TinyGPU.app`.
-- Do not reimplement AMD IP init (PSP/SMU/GMC/GFX12/SDMA/MES) from scratch; reuse unmodified upstream Linux `amdgpu`/`amdkfd` via `mac_linuxgpu`'s `linuxu`.
-- Do not disable SIP on `studio` unless Stage 0 hits an unresolvable hardware blocker in stock `TinyGPU.app` and formally triggers the fallback gate.
+**`tinygpu_bridge`**:
+The host module implementing `mac_linuxgpu`'s `linuxu` hardware seams (`dext_pci`, `dext_dma`, `fw_mailbox`, BAR0 traps) against the TinyGPU Transport.
+_Avoid_: PCI shim, DriverKit wrapper
+
+**DART Slab Pool**:
+The stateful C11 best-fit suballocator (`src/cinder_slab_pool.h/.c`, zero `mac_linuxgpu`/`TinyGPU` dependencies) managing persistent, `16 KiB`-aligned POSIX `MAP_SHARED` `shm_fd` slabs (`8 × 64 MiB` initial, growable to `16 × 64 MiB = 1 GiB`) through an injected slab-backing adapter (`TinyGPU` `CMD_MAP_SYSMEM_FD` in production, `shm_open` in offline tests) so `amdgpu` GTT, ring, MQD, and staging buffers recycle without leaking Apple's `~2,047 MiB` DART IOVA window.
+_Avoid_: DMA heap, GTT cache
+
+**GPU Host**:
+The shared C11 bring-up and teardown module (`src/cinder_gpu_host.h/.c`) used by `cinderd`, `cinder_probe`, and `cinder_compute_smoke` to own the 9-step `TinyGPU` + `linuxu` `amdgpu`/`amdkfd` initialization, TB5 `PP_PCIE_DPM_MASK` invariant, BAR0-trapping fatal signal handler, `klog` draining, and exact reverse 5-step shutdown.
+_Avoid_: Driver bootstrap helper, init wrapper
+
+**IH-Ring Poller**:
+The userspace thread in `tinygpu_bridge` polling `amdgpu`'s GTT Interrupt Handler ring (`50 µs` default in `cinderd`) and invoking `amdgpu`'s IRQ handler in place of hardware MSI-X interrupts.
+_Avoid_: IRQ thread, MSI-X emulator
+
+**BAR Fault Trap**:
+The unified C11 ARM64 load/store instruction decoder, `ucontext_t` emulator, and seqlock region registry (`src/cinder_bar_trap.h/.c`) shared by `tinygpu_bridge`, Path 1 (`libmlg_drm`), and Path 2 (`libhsa-runtime64`), translating scalar, signed, atomic (`LDAR`/`STLR`/`LDAPR`), and NEON accesses on `PROT_NONE` BAR0/BAR2/BAR5 mappings into `TinyGPU` MMIO or `Cinder Wire` `LX_BAR_RW` transactions (pipelined `NOREPLY` for writes, zero-`malloc` synchronous for reads).
+_Avoid_: MMIO emulator, page-fault shim
+
+### Daemon & Wire Protocol
+
+**`cinderd`**:
+The persistent macOS userspace daemon that holds an exclusive per-GPU lockfile (`/tmp/cinderd.sock.lock`), owns the single live `amdgpu` + `amdkfd` instance, and serves client processes over a `0600` Unix domain socket (`/tmp/cinderd.sock`) with crash isolation and zero-byte DART leak teardown.
+_Avoid_: GPU server, driver service
+
+**Cinder Wire**:
+The deep C11 protocol and transport module shared by `cinderd` and its clients, owning `SOCK_STREAM` `SCM_RIGHTS` framing, lazy Slab Bundle delivery, contiguous extent coalescing/stitching, multiplexed `req_id` RPC, and Linux↔Darwin wire errno normalization.
+_Avoid_: RPC layer, socket helpers, wire glue
+
+**Slab Bundle**:
+The uniform Wire v2 payload prefix (`nslab_fds` + `cinder_slab_desc[]`) prepended whenever `CINDER_FLAG_HAS_SLAB_FDS` is set, pairing `SCM_RIGHTS` slab `shm_fd`s with `slab_id`s identically across every slab-returning opcode (`LX_MMAP`, `HSA_BO_ALLOC`, and future Stage 2 `IMPORT_IOSURF`).
+_Avoid_: fd trailer, mmap header
+
+**KFD Sysfs Codec**:
+The shared zero-dependency C11 module (`src/cinder_kfd_sysfs.h/.c`) owning the normalized `cinder_kfd_device_facts` model plus both halves of `CINDER_OP_LX_KFD_TOPOLOGY` (daemon TLV encode and client path-validated materialization/cleanup), paired with `cinderd_device` (`src/cinderd_device.h/.c`) so Path 1 (`cinderd.c` / `libmlg_drm`) and Path 2 (`cinderd_hsa.cpp`) share one device-facts snapshot without cross-path coupling.
+_Avoid_: sysfs helper, topology serializer
+
+### Client Paths & Operations
+
+**Path 1 (LX DRM/KFD)**:
+The Linux-file DRM/KFD client surface (`CINDER_OP_LX_*`, `libmlg_drm.dylib`, `cinder_mlg_ext.h`) backed by `linuxu` `rt/lx_files.h`, serving Mesa RADV Vulkan (`llama.cpp` Vulkan) and `ROCm/hrx-system` (`libamdf` + `loom-serve`).
+_Avoid_: Vulkan path, DRM bridge
+
+**Path 2 (HSA Compute)**:
+The native compute session surface (`CINDER_OP_HSA_*`, `libhsa-runtime64.dylib`, `transport_cinder.cpp`) backed by `rt/kfd_session.h` and `rt/compute.h`, serving ROCm/HSA runtimes such as `LSE`.
+_Avoid_: ROCm shim, KFD path
+
+**`cinder-stat`**:
+The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
+_Avoid_: GPU monitor, metrics tool
+
+**Dock Telemetry Agent**:
+The zero-dependency Python collector (`tools/cinder_dock_agent.py`) that aggregates macOS host stats, `cinderd` GPU telemetry, and `loom-serve` `/v1/status` + `/metrics` into Negent Console v1 metrics with bounded mDNS failover.
+_Avoid_: Dashboard service, metrics daemon
+
+## Invariants
+
+- Never modify, re-sign, or fork `TinyGPU.app`; keep SIP enabled on host Macs.
+- Keep `third_party/mac_linuxgpu` unmodified; link `libmacamgdu-cinder.a` via `mk/cinder_lib.mk`.
+- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe.
+- Keep `PP_PCIE_DPM_MASK` (`0x4`) cleared on `amdgpu_pp_feature_mask` over `JHL9480` Thunderbolt 5 tunnels.

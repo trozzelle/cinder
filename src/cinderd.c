@@ -8,12 +8,15 @@
  * slab shared memory (SCM_RIGHTS).
  */
 
+#include "cinder_gpu_host.h"
+#include "cinder_kfd_sysfs.h"
+#include "cinder_slab_pool.h"
 #include "cinder_wire.h"
+#include "cinderd_device.h"
 #include "cinderd_hsa.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
-#include <execinfo.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <poll.h>
@@ -32,27 +35,16 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <rt/bootstrap.h>
 #include <rt/drm_info.h>
-#include <rt/klog.h>
 #include <rt/lx_abi.h>
 #include <rt/lx_files.h>
 
-struct rt_device;
-struct pci_dev;
-
-extern struct rt_device *rt_device_alloc(void);
-extern void              rt_device_free(struct rt_device *dev);
-extern struct pci_dev   *rt_device_get_pdev(struct rt_device *dev);
-extern int               rt_pci_probe_result(struct pci_dev *dev);
-extern int               fw_table_register_embedded(void);
-extern size_t            fw_table_count(void);
-extern unsigned int      amdgpu_pp_feature_mask;
-
-#define CINDER_PP_PCIE_DPM_MASK 0x4u
 #define CINDER_SYNTH_HDP_HANDLE 0xC1D3484450000001ULL
 #define CINDER_KFD_MMAP_TYPE_MASK (0x3ULL << 62)
 #define CINDER_KFD_MMAP_TYPE_MMIO (0x0ULL << 62)
+
+CINDER_STATIC_ASSERT(CINDER_SLAB_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
+		     "CINDER_SLAB_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
 
 /* ------------------------------------------------------------------------- */
 /* Global daemon state                                                       */
@@ -67,7 +59,6 @@ static int                 g_lock_fd = -1;
 static int                 g_stop_pipe[2] = { -1, -1 };
 static char                g_sock_path[256] = CINDER_DEFAULT_SOCK_PATH;
 static atomic_bool         g_stopping = false;
-static uint64_t            g_klog_cur = 0;
 
 #define CINDER_TELEMETRY_CACHE_NS (250ULL * 1000000ULL)
 
@@ -112,14 +103,13 @@ struct cinder_amdgpu_memory_info {
 
 struct cinder_conn {
 	struct cinder_conn       *next;
-	int                       fd;
+	int                       initial_fd;
+	struct cinder_peer       *peer;
 	pid_t                     peer_pid;
 	char                      peer_comm[32];
 	struct rt_lx_client      *lx;
 	struct cinder_hsa_client *hsa;
 	pthread_mutex_t           lx_lock;
-	pthread_mutex_t           write_lock;
-	uint32_t                  sent_slabs_mask;
 	atomic_bool               closed;
 	atomic_bool               has_gpu_session;
 	pthread_t                 thread;
@@ -129,42 +119,6 @@ static pthread_mutex_t    g_conns_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t     g_conns_cv   = PTHREAD_COND_INITIALIZER;
 static struct cinder_conn *g_conns     = NULL;
 static unsigned int       g_conn_count = 0;
-
-static void dump_klog(uint64_t *cursor)
-{
-	char buf[LINUXU_KLOG_CAPACITY + 1];
-	uint64_t end = 0;
-	for (;;) {
-		size_t n = klog_read(cursor, buf, LINUXU_KLOG_CAPACITY, &end);
-		if (n == 0)
-			break;
-		fwrite(buf, 1, n, stderr);
-		if (*cursor >= end)
-			break;
-	}
-	fflush(stderr);
-}
-
-static void event_sink(const char *text)
-{
-	if (text)
-		fprintf(stderr, "[klog-event] %s\n", text);
-}
-
-static void crash_handler(int sig, siginfo_t *si, void *uap)
-{
-	if ((sig == SIGSEGV || sig == SIGBUS) && cinder_bridge_handle_bar0_fault(si, uap))
-		return;
-	fprintf(stderr, "\n=== cinderd CRASH: signal %d si_code=%d fault_addr=%p ===\n",
-		sig, si ? si->si_code : 0, si ? si->si_addr : NULL);
-	void *frames[32];
-	int nf = backtrace(frames, 32);
-	backtrace_symbols_fd(frames, nf, STDERR_FILENO);
-	fprintf(stderr, "\n=== klog up to crash ===\n");
-	dump_klog(&g_klog_cur);
-	cinder_bridge_close();
-	_exit(128 + sig);
-}
 
 static void stop_signal_handler(int sig)
 {
@@ -178,185 +132,27 @@ static void stop_signal_handler(int sig)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Socket I/O helpers (strictly aligned SCM_RIGHTS on header sendmsg)        */
+/* DART Slab Pool adapter & Cinder Wire reply helper                         */
 /* ------------------------------------------------------------------------- */
 
-static int send_all(int fd, const void *buf, size_t len)
+static int dart_va_to_slab(void *ctx, const void *va,
+			   uint32_t *slab_id, uint64_t *slab_off, uint64_t *slab_rem)
 {
-	const uint8_t *p = (const uint8_t *)buf;
-	while (len > 0) {
-		ssize_t n = send(fd, p, len, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (n == 0)
-			return -1;
-		p += (size_t)n;
-		len -= (size_t)n;
-	}
-	return 0;
+	(void)ctx;
+	return cinder_bridge_va_to_slab(va, slab_id, slab_off, slab_rem);
 }
 
-static int recv_all(int fd, void *buf, size_t len)
+static int dart_slab_fd(void *ctx, uint32_t slab_id, size_t *slab_size)
 {
-	uint8_t *p = (uint8_t *)buf;
-	while (len > 0) {
-		ssize_t n = recv(fd, p, len, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (n == 0)
-			return -1;
-		p += (size_t)n;
-		len -= (size_t)n;
-	}
-	return 0;
+	(void)ctx;
+	return cinder_bridge_slab_fd(slab_id, slab_size);
 }
 
-static int send_reply_locked(struct cinder_conn *conn, uint16_t op, uint32_t flags,
-			     uint32_t req_id, int32_t status,
-			     const void *payload, uint32_t payload_len,
-			     const int *fds, unsigned int nfds)
-{
-	if (atomic_load(&conn->closed))
-		return -1;
-
-	struct cinder_msg_hdr hdr = {
-		.magic       = CINDER_WIRE_MAGIC,
-		.version     = CINDER_WIRE_VERSION,
-		.op          = op,
-		.flags       = flags | (nfds > 0 ? CINDER_FLAG_HAS_SLAB_FDS : 0u),
-		.req_id      = req_id,
-		.payload_len = payload_len,
-		.status      = status,
-	};
-
-	if (nfds > 0) {
-		struct iovec iov = { .iov_base = &hdr, .iov_len = sizeof(hdr) };
-		uint8_t cbuf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
-		memset(cbuf, 0, sizeof(cbuf));
-		struct msghdr msg = {0};
-		msg.msg_iov = &iov;
-		msg.msg_iovlen = 1;
-		msg.msg_control = cbuf;
-		msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * nfds);
-
-		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-		cm->cmsg_level = SOL_SOCKET;
-		cm->cmsg_type  = SCM_RIGHTS;
-		cm->cmsg_len   = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
-		memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
-
-		size_t sent = 0;
-		while (sent < sizeof(hdr)) {
-			ssize_t n;
-			if (sent == 0) {
-				n = sendmsg(conn->fd, &msg, 0);
-			} else {
-				n = send(conn->fd, (const uint8_t *)&hdr + sent,
-					 sizeof(hdr) - sent, 0);
-			}
-			if (n < 0) {
-				if (errno == EINTR)
-					continue;
-				return -1;
-			}
-			if (n == 0)
-				return -1;
-			sent += (size_t)n;
-		}
-	} else {
-		if (send_all(conn->fd, &hdr, sizeof(hdr)) != 0)
-			return -1;
-	}
-
-	if (payload_len > 0 && payload) {
-		if (send_all(conn->fd, payload, payload_len) != 0)
-			return -1;
-	}
-	return 0;
-}
-
-static void send_reply(struct cinder_conn *conn, uint16_t op, uint32_t req_id,
-		       int32_t status, const void *payload, uint32_t payload_len)
-{
-	pthread_mutex_lock(&conn->write_lock);
-	(void)send_reply_locked(conn, op, 0, req_id, status, payload, payload_len, NULL, 0);
-	pthread_mutex_unlock(&conn->write_lock);
-}
-
-void cinderd_conn_send_reply(struct cinder_conn *conn, uint16_t op,
-			     uint32_t req_id, int32_t status,
-			     const void *payload, uint32_t payload_len)
-{
-	send_reply(conn, op, req_id, status, payload, payload_len);
-}
-
-int cinderd_conn_send_bo_alloc_reply(struct cinder_conn *conn, uint16_t op,
-				     uint32_t req_id,
-				     const struct cinder_hsa_bo_alloc_resp *base_resp,
-				     const struct cinder_mmap_extent *extents,
-				     uint32_t nextents, uint32_t slab_mask)
-{
-	pthread_mutex_lock(&conn->write_lock);
-	uint32_t new_mask = slab_mask & ~conn->sent_slabs_mask;
-	struct cinder_slab_desc slab_descs[CINDER_MAX_WIRE_SLABS];
-	int slab_fds[CINDER_MAX_WIRE_SLABS];
-	unsigned int nslabs = 0;
-
-	for (uint32_t s = 0; s < CINDER_MAX_WIRE_SLABS; s++) {
-		if (!(new_mask & (1u << s)))
-			continue;
-		size_t ssz = 0;
-		int sfd = cinder_bridge_slab_fd(s, &ssz);
-		if (sfd < 0) {
-			pthread_mutex_unlock(&conn->write_lock);
-			send_reply(conn, op, req_id, -MLG_LX_EFAULT, NULL, 0);
-			return -1;
-		}
-		slab_descs[nslabs].slab_id   = s;
-		slab_descs[nslabs].reserved  = 0;
-		slab_descs[nslabs].slab_size = (uint64_t)ssz;
-		slab_fds[nslabs]             = sfd;
-		nslabs++;
-	}
-
-	size_t payload_sz = sizeof(struct cinder_hsa_bo_alloc_resp) +
-			    nslabs * sizeof(struct cinder_slab_desc) +
-			    nextents * sizeof(struct cinder_mmap_extent);
-	uint8_t *payload = (uint8_t *)malloc(payload_sz);
-	if (!payload) {
-		pthread_mutex_unlock(&conn->write_lock);
-		send_reply(conn, op, req_id, -MLG_LX_ENOMEM, NULL, 0);
-		return -1;
-	}
-
-	struct cinder_hsa_bo_alloc_resp resp = *base_resp;
-	resp.nslab_fds = nslabs;
-	resp.nextents  = nextents;
-
-	uint8_t *p = payload;
-	memcpy(p, &resp, sizeof(resp));
-	p += sizeof(resp);
-	if (nslabs > 0) {
-		memcpy(p, slab_descs, nslabs * sizeof(struct cinder_slab_desc));
-		p += nslabs * sizeof(struct cinder_slab_desc);
-	}
-	if (nextents > 0 && extents)
-		memcpy(p, extents, nextents * sizeof(struct cinder_mmap_extent));
-
-	int sret = send_reply_locked(conn, op, 0, req_id, 0,
-				     payload, (uint32_t)payload_sz, slab_fds, nslabs);
-	if (sret == 0)
-		conn->sent_slabs_mask |= new_mask;
-	pthread_mutex_unlock(&conn->write_lock);
-	free(payload);
-	return sret;
-}
+static const struct cinder_slab_ops g_dart_slabs = {
+	.ctx        = NULL,
+	.va_to_slab = dart_va_to_slab,
+	.slab_fd    = dart_slab_fd,
+};
 
 /* ------------------------------------------------------------------------- */
 /* Lazy rt_lx_client creation per connection                                 */
@@ -391,7 +187,7 @@ static struct rt_lx_client *ensure_lx_client(struct cinder_conn *conn, int *err_
 /* ------------------------------------------------------------------------- */
 
 struct async_op_ctx {
-	struct cinder_conn  *conn;
+	struct cinder_peer  *peer;
 	struct rt_lx_client *lx;
 	uint16_t             op;
 	uint32_t             req_id;
@@ -408,10 +204,10 @@ static void on_lx_open_done(void *vctx, uint64_t token, int64_t result,
 	(void)reply_bytes;
 
 	if (result < 0) {
-		send_reply(ctx->conn, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 	} else {
 		struct cinder_lx_open_resp resp = { .fd = (int32_t)result, .reserved = 0 };
-		send_reply(ctx->conn, ctx->op, ctx->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, 0, &resp, sizeof(resp));
 	}
 	free(ctx);
 }
@@ -424,7 +220,7 @@ static void on_lx_simple_done(void *vctx, uint64_t token, int64_t result,
 	(void)rbuf;
 	(void)reply_bytes;
 
-	send_reply(ctx->conn, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
+	(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 	free(ctx);
 }
 
@@ -439,96 +235,49 @@ static void on_lx_ioctl_done(void *vctx, uint64_t token, int64_t result,
 	if (!rbuf && reply_bytes > 0) {
 		kept_buf = (uint8_t *)malloc(reply_bytes);
 		if (!kept_buf) {
-			send_reply(ctx->conn, ctx->op, ctx->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			free(ctx);
 			return;
 		}
 		int r = rt_lx_result(ctx->lx, token, kept_buf, reply_bytes, &out_len, &result);
 		if (r != 0) {
 			free(kept_buf);
-			send_reply(ctx->conn, ctx->op, ctx->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, r, NULL, 0);
 			free(ctx);
 			return;
 		}
 		out_ptr = kept_buf;
 	}
 
-	size_t total = sizeof(struct cinder_lx_ioctl_resp) + out_len;
-	uint8_t *payload = (uint8_t *)malloc(total);
-	if (!payload) {
+	if (out_len > CINDER_MAX_PAYLOAD_BYTES - sizeof(struct cinder_lx_ioctl_resp)) {
 		free(kept_buf);
-		send_reply(ctx->conn, ctx->op, ctx->req_id, -MLG_LX_ENOMEM, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id,
+					       -CINDER_LX_E2BIG, NULL, 0);
 		free(ctx);
 		return;
 	}
-	struct cinder_lx_ioctl_resp resp = { .result = result };
-	memcpy(payload, &resp, sizeof(resp));
-	if (out_len > 0 && out_ptr)
-		memcpy(payload + sizeof(resp), out_ptr, out_len);
 
-	send_reply(ctx->conn, ctx->op, ctx->req_id, 0, payload, (uint32_t)total);
-	free(payload);
+	struct cinder_lx_ioctl_resp resp = { .result = result };
+	struct cinder_reply_spec rs = {
+		.op        = ctx->op,
+		.req_id    = ctx->req_id,
+		.status    = 0,
+		.part0     = &resp,
+		.part0_len = sizeof(resp),
+		.part1     = out_len > 0 ? out_ptr : NULL,
+		.part1_len = (uint32_t)out_len,
+	};
+	int32_t sr = cinder_peer_reply(ctx->peer, &rs);
+	if (sr != 0)
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, sr, NULL, 0);
 	free(kept_buf);
 	free(ctx);
 }
 
-struct mmap_collect_ctx {
-	struct cinder_mmap_extent *extents;
-	uint32_t                   count;
-	uint32_t                   cap;
-	uint32_t                   slab_mask;
-	int                        err;
-};
-
 static int collect_mmap_range(void *arg, uint32_t backing, uint32_t bar,
 			      uint64_t addr, uint64_t bytes)
 {
-	struct mmap_collect_ctx *mc = (struct mmap_collect_ctx *)arg;
-	if (mc->count >= mc->cap) {
-		mc->err = -MLG_LX_E2BIG;
-		return mc->err;
-	}
-
-	struct cinder_mmap_extent ext = {0};
-	ext.backing = backing;
-	ext.bytes   = bytes;
-
-	if (backing == RT_LX_RANGE_CPU) {
-		uint32_t slab_id = 0;
-		uint64_t slab_off = 0, slab_rem = 0;
-		if (cinder_bridge_va_to_slab((const void *)(uintptr_t)addr,
-					     &slab_id, &slab_off, &slab_rem) != 0 ||
-		    bytes > slab_rem || slab_id >= CINDER_MAX_WIRE_SLABS) {
-			fprintf(stderr,
-				"[cinderd] mmap CPU range va=0x%llx bytes=%llu not inside DART slab\n",
-				(unsigned long long)addr, (unsigned long long)bytes);
-			mc->err = -MLG_LX_EFAULT;
-			return mc->err;
-		}
-		ext.slab_or_bar = slab_id;
-		ext.offset      = slab_off;
-		mc->slab_mask  |= (1u << slab_id);
-	} else if (backing == RT_LX_RANGE_BAR) {
-		ext.slab_or_bar = bar;
-		ext.offset      = addr;
-	} else {
-		mc->err = -MLG_LX_EINVAL;
-		return mc->err;
-	}
-
-	/* Coalesce contiguous extents inside the same slab or BAR */
-	if (mc->count > 0) {
-		struct cinder_mmap_extent *prev = &mc->extents[mc->count - 1];
-		if (prev->backing == ext.backing &&
-		    prev->slab_or_bar == ext.slab_or_bar &&
-		    prev->offset + prev->bytes == ext.offset) {
-			prev->bytes += ext.bytes;
-			return 0;
-		}
-	}
-
-	mc->extents[mc->count++] = ext;
-	return 0;
+	return cinder_extents_add((struct cinder_extents *)arg, backing, bar, addr, bytes);
 }
 
 static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
@@ -547,34 +296,42 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 		    ((ctx->mmap_offset >> 46) & 0xFFFFu) != 0) {
 			uint32_t hbar = 0;
 			uint64_t hoff = 0, hbytes = 0;
-			if (cinderd_hsa_get_hdp_flush(&hbar, &hoff, &hbytes) == 0 &&
-			    ctx->mmap_length <= hbytes) {
-				struct {
-					struct cinder_lx_mmap_resp resp;
-					struct cinder_mmap_extent  ext;
-				} __attribute__((packed)) pkt;
-				memset(&pkt, 0, sizeof(pkt));
-				pkt.resp.handle   = CINDER_SYNTH_HDP_HANDLE;
-				pkt.resp.length   = ctx->mmap_length;
-				pkt.resp.backing  = RT_LX_RANGE_BAR;
-				pkt.resp.cache    = RT_LX_CACHE_UNCACHED;
-				pkt.resp.nslab_fds = 0;
-				pkt.resp.nextents = 1;
-				pkt.ext.backing   = RT_LX_RANGE_BAR;
-				pkt.ext.slab_or_bar = hbar;
-				pkt.ext.offset    = hoff;
-				pkt.ext.bytes     = ctx->mmap_length;
-				send_reply(ctx->conn, ctx->op, ctx->req_id, 0, &pkt, sizeof(pkt));
+			if (cinderd_device_get_hdp_flush(&hbar, &hoff, &hbytes) == 0 &&
+			    ctx->mmap_length > 0 && ctx->mmap_length <= hbytes) {
+				struct cinder_lx_mmap_resp resp = {
+					.handle   = CINDER_SYNTH_HDP_HANDLE,
+					.length   = ctx->mmap_length,
+					.backing  = CINDER_RANGE_BAR,
+					.cache    = RT_LX_CACHE_UNCACHED,
+					.reserved = 0,
+					.nextents = 1,
+				};
+				struct cinder_mmap_extent ext = {
+					.backing     = CINDER_RANGE_BAR,
+					.slab_or_bar = hbar,
+					.offset      = hoff,
+					.bytes       = ctx->mmap_length,
+				};
+				struct cinder_reply_spec rs = {
+					.op        = ctx->op,
+					.req_id    = ctx->req_id,
+					.status    = 0,
+					.part0     = &resp,
+					.part0_len = sizeof(resp),
+					.part1     = &ext,
+					.part1_len = sizeof(ext),
+				};
+				(void)cinder_peer_reply(ctx->peer, &rs);
 				free(ctx);
 				return;
 			}
 		}
-		send_reply(ctx->conn, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 		free(ctx);
 		return;
 	}
 	if (!rbuf || reply_bytes < MLG_LX_OP_MMAP_WORDS * sizeof(uint64_t)) {
-		send_reply(ctx->conn, ctx->op, ctx->req_id, -5 /* EIO */, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, -CINDER_LX_EIO, NULL, 0);
 		free(ctx);
 		return;
 	}
@@ -586,110 +343,48 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 	int r = rt_lx_map_info(ctx->lx, handle, &info);
 	if (r != 0) {
 		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->conn, ctx->op, ctx->req_id, r, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, r, NULL, 0);
 		free(ctx);
 		return;
 	}
 
-	uint32_t cap = info.ranges ? info.ranges : 1;
-	if (cap > CINDER_MAX_MMAP_EXTENTS) {
+	struct cinder_extents ext;
+	cinder_extents_init(&ext, &g_dart_slabs);
+	r = rt_lx_map_ranges(ctx->lx, handle, collect_mmap_range, &ext);
+	if (r != 0 || ext.err != 0 || ext.count == 0) {
+		int32_t err = ext.err ? ext.err : (r ? r : -CINDER_LX_EINVAL);
+		cinder_extents_destroy(&ext);
 		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->conn, ctx->op, ctx->req_id, -MLG_LX_E2BIG, NULL, 0);
-		free(ctx);
-		return;
-	}
-
-	struct cinder_mmap_extent *extents =
-		(struct cinder_mmap_extent *)calloc(cap, sizeof(*extents));
-	if (!extents) {
-		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->conn, ctx->op, ctx->req_id, -MLG_LX_ENOMEM, NULL, 0);
-		free(ctx);
-		return;
-	}
-
-	struct mmap_collect_ctx mc = {
-		.extents   = extents,
-		.count     = 0,
-		.cap       = cap,
-		.slab_mask = 0,
-		.err       = 0,
-	};
-	r = rt_lx_map_ranges(ctx->lx, handle, collect_mmap_range, &mc);
-	if (r != 0 || mc.err != 0 || mc.count == 0) {
-		int err = mc.err ? mc.err : (r ? r : -MLG_LX_EINVAL);
-		free(extents);
-		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->conn, ctx->op, ctx->req_id, err, NULL, 0);
-		free(ctx);
-		return;
-	}
-
-	/* Acquire write_lock before deciding which slab fds are new to this client */
-	pthread_mutex_lock(&ctx->conn->write_lock);
-	uint32_t new_mask = mc.slab_mask & ~ctx->conn->sent_slabs_mask;
-	struct cinder_slab_desc slab_descs[CINDER_MAX_WIRE_SLABS];
-	int slab_fds[CINDER_MAX_WIRE_SLABS];
-	unsigned int nslabs = 0;
-
-	for (uint32_t s = 0; s < CINDER_MAX_WIRE_SLABS; s++) {
-		if (!(new_mask & (1u << s)))
-			continue;
-		size_t ssz = 0;
-		int sfd = cinder_bridge_slab_fd(s, &ssz);
-		if (sfd < 0) {
-			pthread_mutex_unlock(&ctx->conn->write_lock);
-			free(extents);
-			(void)rt_lx_munmap(ctx->lx, handle);
-			send_reply(ctx->conn, ctx->op, ctx->req_id, -MLG_LX_EFAULT, NULL, 0);
-			free(ctx);
-			return;
-		}
-		slab_descs[nslabs].slab_id   = s;
-		slab_descs[nslabs].reserved  = 0;
-		slab_descs[nslabs].slab_size = (uint64_t)ssz;
-		slab_fds[nslabs]             = sfd;
-		nslabs++;
-	}
-
-	size_t payload_sz = sizeof(struct cinder_lx_mmap_resp) +
-			    nslabs * sizeof(struct cinder_slab_desc) +
-			    mc.count * sizeof(struct cinder_mmap_extent);
-	uint8_t *payload = (uint8_t *)malloc(payload_sz);
-	if (!payload) {
-		pthread_mutex_unlock(&ctx->conn->write_lock);
-		free(extents);
-		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->conn, ctx->op, ctx->req_id, -MLG_LX_ENOMEM, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, err, NULL, 0);
 		free(ctx);
 		return;
 	}
 
 	struct cinder_lx_mmap_resp resp = {
-		.handle    = handle,
-		.length    = info.length,
-		.backing   = info.backing,
-		.cache     = info.cache,
-		.nslab_fds = nslabs,
-		.nextents  = mc.count,
+		.handle   = handle,
+		.length   = info.length,
+		.backing  = info.backing,
+		.cache    = info.cache,
+		.reserved = 0,
+		.nextents = ext.count,
 	};
-	uint8_t *p = payload;
-	memcpy(p, &resp, sizeof(resp));
-	p += sizeof(resp);
-	if (nslabs > 0) {
-		memcpy(p, slab_descs, nslabs * sizeof(struct cinder_slab_desc));
-		p += nslabs * sizeof(struct cinder_slab_desc);
+	struct cinder_reply_spec rs = {
+		.op        = ctx->op,
+		.req_id    = ctx->req_id,
+		.status    = 0,
+		.part0     = &resp,
+		.part0_len = sizeof(resp),
+		.part1     = ext.items,
+		.part1_len = ext.count * (uint32_t)sizeof(*ext.items),
+		.slab_mask = ext.slab_mask,
+	};
+	int32_t sr = cinder_peer_reply(ctx->peer, &rs);
+	cinder_extents_destroy(&ext);
+	if (sr != 0) {
+		(void)rt_lx_munmap(ctx->lx, handle);
+		/* Safe no-op if peer closed; emits clean error if pre-send slab lookup failed */
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, sr, NULL, 0);
 	}
-	memcpy(p, extents, mc.count * sizeof(struct cinder_mmap_extent));
-
-	int sret = send_reply_locked(ctx->conn, ctx->op, 0, ctx->req_id, 0,
-				     payload, (uint32_t)payload_sz, slab_fds, nslabs);
-	if (sret == 0)
-		ctx->conn->sent_slabs_mask |= new_mask;
-	pthread_mutex_unlock(&ctx->conn->write_lock);
-
-	free(payload);
-	free(extents);
 	free(ctx);
 }
 
@@ -728,7 +423,8 @@ static void close_drm_info(void)
 	pthread_mutex_unlock(&g_drm_info_lock);
 }
 
-static void handle_telemetry(struct cinder_conn *conn, const struct cinder_msg_hdr *hdr)
+static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
+			     const struct cinder_msg_hdr *hdr)
 {
 	struct cinder_telemetry_resp resp;
 	memset(&resp, 0, sizeof(resp));
@@ -831,19 +527,21 @@ static void handle_telemetry(struct cinder_conn *conn, const struct cinder_msg_h
 	}
 	pthread_mutex_unlock(&g_conns_lock);
 
-	send_reply(conn, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+	(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 }
 
 /* ------------------------------------------------------------------------- */
 /* Request dispatcher                                                        */
 /* ------------------------------------------------------------------------- */
 
-static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr *hdr,
-			   const uint8_t *payload)
+static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr *hdr,
+			   const uint8_t *payload, void *user_ctx)
 {
+	struct cinder_conn *conn = (struct cinder_conn *)user_ctx;
+
 	switch (hdr->op) {
 	case CINDER_OP_PING:
-		send_reply(conn, hdr->op, hdr->req_id, 0, NULL, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 		return;
 
 	case CINDER_OP_LX_IDENTITY: {
@@ -861,29 +559,29 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 			.subdevice_id = id.subdevice_id,
 			.reserved     = 0,
 		};
-		send_reply(conn, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_LX_OPEN: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_open_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(conn, hdr->op, hdr->req_id, err ? err : -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		struct cinder_lx_open_req req;
 		memcpy(&req, payload, sizeof(req));
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
-		ctx->conn = conn;
+		ctx->peer = peer;
 		ctx->lx = lx;
 		ctx->op = hdr->op;
 		ctx->req_id = hdr->req_id;
@@ -892,30 +590,30 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_OPEN_ARGS, on_lx_open_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_CLOSE: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_close_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_close_req req;
 		memcpy(&req, payload, sizeof(req));
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
-		ctx->conn = conn;
+		ctx->peer = peer;
 		ctx->lx = lx;
 		ctx->op = hdr->op;
 		ctx->req_id = hdr->req_id;
@@ -926,20 +624,20 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_CLOSE_ARGS, on_lx_simple_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_IOCTL: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_ioctl_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(conn, hdr->op, hdr->req_id, err ? err : -MLG_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_ioctl_req req;
@@ -952,32 +650,45 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 			uint64_t out_bytes = 0;
 			int chk = mlg_lx_frame_check(frame, frame_bytes, req.cmd, &out_bytes);
 			if (chk != 0) {
-				send_reply(conn, hdr->op, hdr->req_id, chk, NULL, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, chk, NULL, 0);
 				return;
 			}
 			uint64_t rcap = mlg_lx_reply_bytes(out_bytes);
-			size_t total = sizeof(struct cinder_lx_ioctl_resp) + (size_t)rcap;
-			uint8_t *rpayload = (uint8_t *)malloc(total);
-			if (!rpayload) {
-				send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			uint8_t *rbuf = rcap ? (uint8_t *)malloc((size_t)rcap) : NULL;
+			if (rcap && !rbuf) {
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 				return;
 			}
 			size_t reply_bytes = 0;
 			int64_t result = 0;
 			int r = rt_lx_ioctl_nosleep(lx, req.fd, req.cmd, frame, frame_bytes,
-						    rpayload + sizeof(struct cinder_lx_ioctl_resp),
-						    (size_t)rcap, &reply_bytes, &result);
+						    rbuf, (size_t)rcap, &reply_bytes, &result);
 			if (r == 0) {
+				if (reply_bytes > CINDER_MAX_PAYLOAD_BYTES - sizeof(struct cinder_lx_ioctl_resp)) {
+					free(rbuf);
+					(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+								       -CINDER_LX_E2BIG, NULL, 0);
+					return;
+				}
 				struct cinder_lx_ioctl_resp resp = { .result = result };
-				memcpy(rpayload, &resp, sizeof(resp));
-				send_reply(conn, hdr->op, hdr->req_id, 0, rpayload,
-					   (uint32_t)(sizeof(resp) + reply_bytes));
-				free(rpayload);
+				struct cinder_reply_spec rs = {
+					.op        = hdr->op,
+					.req_id    = hdr->req_id,
+					.status    = 0,
+					.part0     = &resp,
+					.part0_len = sizeof(resp),
+					.part1     = reply_bytes > 0 ? rbuf : NULL,
+					.part1_len = (uint32_t)reply_bytes,
+				};
+				int32_t sr = cinder_peer_reply(peer, &rs);
+				free(rbuf);
+				if (sr != 0)
+					(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, sr, NULL, 0);
 				return;
 			}
-			free(rpayload);
-			if (r != -35 /* EDEADLK */) {
-				send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+			free(rbuf);
+			if (r != -CINDER_LX_EDEADLK) {
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 				return;
 			}
 			/* Fall through to async worker if call may sleep */
@@ -985,10 +696,10 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
-		ctx->conn = conn;
+		ctx->peer = peer;
 		ctx->lx = lx;
 		ctx->op = hdr->op;
 		ctx->req_id = hdr->req_id;
@@ -997,30 +708,30 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 					  on_lx_ioctl_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_MMAP: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_mmap_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(conn, hdr->op, hdr->req_id, err ? err : -MLG_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_mmap_req req;
 		memcpy(&req, payload, sizeof(req));
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
-		ctx->conn = conn;
+		ctx->peer = peer;
 		ctx->lx = lx;
 		ctx->op = hdr->op;
 		ctx->req_id = hdr->req_id;
@@ -1034,56 +745,56 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_MMAP_ARGS, on_lx_mmap_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_MMAP_COMMIT: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_mmap_commit_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_mmap_commit_req req;
 		memcpy(&req, payload, sizeof(req));
 		if (req.handle == CINDER_SYNTH_HDP_HANDLE) {
-			send_reply(conn, hdr->op, hdr->req_id, 0, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 			return;
 		}
 		int r = rt_lx_mmap_commit(lx, req.handle, req.client_va);
-		send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		return;
 	}
 
 	case CINDER_OP_LX_MUNMAP: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_munmap_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_munmap_req req;
 		memcpy(&req, payload, sizeof(req));
 		if (req.handle == CINDER_SYNTH_HDP_HANDLE) {
-			send_reply(conn, hdr->op, hdr->req_id, 0, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 			return;
 		}
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
-		ctx->conn = conn;
+		ctx->peer = peer;
 		ctx->lx = lx;
 		ctx->op = hdr->op;
 		ctx->req_id = hdr->req_id;
@@ -1092,14 +803,15 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_MUNMAP_ARGS, on_lx_simple_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(conn, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_BAR_RW: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_bar_rw_req)) {
-			send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_EINVAL, NULL, 0);
+			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		struct cinder_lx_bar_rw_req req;
@@ -1108,91 +820,85 @@ static void handle_request(struct cinder_conn *conn, const struct cinder_msg_hdr
 		int r = cinder_bridge_bar_rw(req.bar, req.offset, req.width,
 					     req.is_write != 0, &val);
 		if (r != 0) {
-			send_reply(conn, hdr->op, hdr->req_id, -5 /* EIO */, NULL, 0);
+			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EIO, NULL, 0);
 			return;
 		}
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY)) {
 			struct cinder_lx_bar_rw_resp resp = { .value = val };
-			send_reply(conn, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_KFD_TOPOLOGY: {
+		struct cinder_kfd_device_facts facts;
+		int r = cinderd_device_snapshot_facts(&facts);
 		uint8_t *blob = NULL;
 		size_t blen = 0;
-		int r = cinderd_build_kfd_sysfs_blob(&blob, &blen, NULL);
+		if (r == 0)
+			r = cinder_kfd_sysfs_encode(&facts, &blob, &blen);
 		if (r != 0 || !blob) {
-			send_reply(conn, hdr->op, hdr->req_id, r ? r : -MLG_LX_ENODEV, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r ? r : -CINDER_LX_ENODEV, NULL, 0);
 			return;
 		}
-		send_reply(conn, hdr->op, hdr->req_id, 0, blob, (uint32_t)blen);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, blob, (uint32_t)blen);
 		free(blob);
 		return;
 	}
 
 	case CINDER_OP_TELEMETRY:
-		handle_telemetry(conn, hdr);
+		handle_telemetry(conn, peer, hdr);
 		return;
 
 	default:
 		if (hdr->op >= CINDER_OP_HSA_INFO && hdr->op < CINDER_OP_IMPORT_IOSURF) {
-			cinderd_hsa_handle(conn, &conn->hsa, (int)conn->peer_pid,
+			cinderd_hsa_handle(peer, &g_dart_slabs, &conn->hsa, (int)conn->peer_pid,
 					   conn->peer_comm, hdr, payload);
 			if (conn->hsa != NULL)
 				atomic_store_explicit(&conn->has_gpu_session, true,
 						      memory_order_release);
 			return;
 		}
-		send_reply(conn, hdr->op, hdr->req_id, -MLG_LX_ENOTTY, NULL, 0);
+		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, NULL, 0);
 		return;
 	}
 }
 
 /* ------------------------------------------------------------------------- */
-/* Connection thread                                                         */
+/* Connection thread (scoped via cinder_peer_serve two-phase teardown)       */
 /* ------------------------------------------------------------------------- */
 
-static void *conn_thread_main(void *arg)
+static void on_peer_open(struct cinder_peer *peer, void *user_ctx)
 {
-	struct cinder_conn *conn = (struct cinder_conn *)arg;
+	struct cinder_conn *conn = (struct cinder_conn *)user_ctx;
+	pthread_mutex_lock(&g_conns_lock);
+	conn->peer = peer;
+	if (atomic_load(&g_stopping) || atomic_load(&conn->closed))
+		cinder_peer_shutdown(peer);
+	pthread_mutex_unlock(&g_conns_lock);
+}
 
-	for (;;) {
-		struct cinder_msg_hdr hdr;
-		if (recv_all(conn->fd, &hdr, sizeof(hdr)) != 0)
-			break;
-		if (hdr.magic != CINDER_WIRE_MAGIC || hdr.version != CINDER_WIRE_VERSION ||
-		    hdr.payload_len > CINDER_MAX_PAYLOAD_BYTES) {
-			fprintf(stderr,
-				"[cinderd] client pid=%d invalid header magic=0x%08x ver=%u len=%u\n",
-				(int)conn->peer_pid, hdr.magic, hdr.version, hdr.payload_len);
-			break;
-		}
-
-		uint8_t *payload = NULL;
-		if (hdr.payload_len > 0) {
-			payload = (uint8_t *)malloc(hdr.payload_len);
-			if (!payload)
-				break;
-			if (recv_all(conn->fd, payload, hdr.payload_len) != 0) {
-				free(payload);
-				break;
-			}
-		}
-
-		handle_request(conn, &hdr, payload);
-		free(payload);
+static void on_peer_disconnect(struct cinder_peer *peer, int32_t reason, void *user_ctx)
+{
+	(void)peer;
+	struct cinder_conn *conn = (struct cinder_conn *)user_ctx;
+	if (reason == -CINDER_LX_EPROTO) {
+		fprintf(stderr, "[cinderd] client pid=%d (%s) wire protocol error\n",
+			(int)conn->peer_pid, conn->peer_comm);
 	}
 
+	pthread_mutex_lock(&g_conns_lock);
+	conn->peer = NULL;
 	atomic_store(&conn->closed, true);
 	atomic_store_explicit(&conn->has_gpu_session, false, memory_order_release);
-	shutdown(conn->fd, SHUT_RDWR);
+	pthread_mutex_unlock(&g_conns_lock);
 
 	/*
-	 * Destroy rt_lx_client synchronously on this per-connection thread:
-	 * kills the client's linuxu process (interrupting blocking waits),
-	 * joins all of its async workers (so no callback touches conn after
-	 * this returns), unmaps VMAs, and closes DRM/KFD files.
+	 * Destroy rt_lx_client and cinderd_hsa synchronously while cinder_peer_serve
+	 * holds the peer alive (marked closed + SHUT_RDWR): joins all async workers
+	 * before cinder_peer_serve closes the fd and destroys write_lock.
 	 */
 	pthread_mutex_lock(&conn->lx_lock);
 	struct rt_lx_client *lx = conn->lx;
@@ -1210,11 +916,18 @@ static void *conn_thread_main(void *arg)
 		cinderd_hsa_destroy(conn->hsa);
 		conn->hsa = NULL;
 	}
+}
 
-	pthread_mutex_lock(&conn->write_lock);
-	close(conn->fd);
-	conn->fd = -1;
-	pthread_mutex_unlock(&conn->write_lock);
+static void *conn_thread_main(void *arg)
+{
+	struct cinder_conn *conn = (struct cinder_conn *)arg;
+	static const struct cinder_peer_callbacks cb = {
+		.on_open       = on_peer_open,
+		.on_request    = handle_request,
+		.on_disconnect = on_peer_disconnect,
+	};
+
+	(void)cinder_peer_serve(conn->initial_fd, &g_dart_slabs, &cb, conn);
 
 	pthread_mutex_lock(&g_conns_lock);
 	for (struct cinder_conn **link = &g_conns; *link; link = &(*link)->next) {
@@ -1229,7 +942,6 @@ static void *conn_thread_main(void *arg)
 	pthread_mutex_unlock(&g_conns_lock);
 
 	pthread_mutex_destroy(&conn->lx_lock);
-	pthread_mutex_destroy(&conn->write_lock);
 	free(conn);
 	return NULL;
 }
@@ -1352,14 +1064,16 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
-	struct cinder_bridge_config cfg = {
-		.slab_count      = 8,
-		.max_slab_count  = 16,
-		.slab_size_bytes = 64ULL << 20,
-		.reset_on_open   = true,
-		.irq_poll_us     = 50,
-	};
-	struct rt_device *rdev = NULL;
+	struct cinder_gpu_host_config hcfg;
+	cinder_gpu_host_config_init(&hcfg);
+	hcfg.tag                    = "cinderd";
+	hcfg.bridge.slab_count      = 8;
+	hcfg.bridge.max_slab_count  = 16;
+	hcfg.bridge.slab_size_bytes = 64ULL << 20;
+	hcfg.bridge.reset_on_open   = true;
+	hcfg.bridge.irq_poll_us     = 50;
+
+	struct cinder_gpu_host *host = NULL;
 
 	const char *env_sock = getenv("CINDER_SOCKET");
 	if (env_sock && env_sock[0])
@@ -1369,17 +1083,17 @@ int main(int argc, char **argv)
 		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
 			snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
 		} else if (strcmp(argv[i], "--reset") == 0) {
-			cfg.reset_on_open = true;
+			hcfg.bridge.reset_on_open = true;
 		} else if (strcmp(argv[i], "--no-reset") == 0) {
-			cfg.reset_on_open = false;
+			hcfg.bridge.reset_on_open = false;
 		} else if (strcmp(argv[i], "--slabs") == 0 && i + 1 < argc) {
-			cfg.slab_count = (size_t)strtoull(argv[++i], NULL, 0);
+			hcfg.bridge.slab_count = (size_t)strtoull(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--max-slabs") == 0 && i + 1 < argc) {
-			cfg.max_slab_count = (size_t)strtoull(argv[++i], NULL, 0);
+			hcfg.bridge.max_slab_count = (size_t)strtoull(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--slab-mib") == 0 && i + 1 < argc) {
-			cfg.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
+			hcfg.bridge.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
 		} else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc) {
-			cfg.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
+			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
 		} else {
 			usage(argv[0]);
 			return 2;
@@ -1397,14 +1111,6 @@ int main(int argc, char **argv)
 
 	signal(SIGPIPE, SIG_IGN);
 
-	struct sigaction sa_crash;
-	memset(&sa_crash, 0, sizeof(sa_crash));
-	sa_crash.sa_sigaction = crash_handler;
-	sa_crash.sa_flags = SA_SIGINFO;
-	sigaction(SIGSEGV, &sa_crash, NULL);
-	sigaction(SIGBUS, &sa_crash, NULL);
-	sigaction(SIGABRT, &sa_crash, NULL);
-
 	struct sigaction sa_stop;
 	memset(&sa_stop, 0, sizeof(sa_stop));
 	sa_stop.sa_handler = stop_signal_handler;
@@ -1416,44 +1122,12 @@ int main(int argc, char **argv)
 	if (acquire_instance_lock() != 0)
 		goto err_stop_pipe;
 
-	if (cinder_bridge_open(&cfg) != 0)
+	if (cinder_gpu_host_open(&hcfg, &host, NULL) != 0)
 		goto err_lock;
+	g_pdev = cinder_gpu_host_pdev(host);
 
-	rdev = rt_device_alloc();
-	if (!rdev) {
-		fprintf(stderr, "[cinderd] rt_device_alloc() failed\n");
-		goto err_bridge;
-	}
-
-	if (cinder_bridge_start_irq_poller() != 0) {
-		fprintf(stderr, "[cinderd] Failed to start IH-ring poller\n");
-		goto err_rdev;
-	}
-
-	(void)linuxu_driver_set_display(0);
-	amdgpu_pp_feature_mask &= ~CINDER_PP_PCIE_DPM_MASK;
-	klog_set_event_sink(event_sink);
-	g_klog_cur = 0;
-
-	int fw_errs = fw_table_register_embedded();
-	fprintf(stderr, "[cinderd] Registered %zu embedded firmware images (errs=%d)\n",
-		fw_table_count(), fw_errs);
-
-	int boot_rc = linuxu_driver_bootstrap();
-	g_pdev = rt_device_get_pdev(rdev);
-	int probe_rc = (boot_rc == 0) ? rt_pci_probe_result(g_pdev) : boot_rc;
-	dump_klog(&g_klog_cur);
-
-	if (boot_rc != 0 || probe_rc != 0) {
-		fprintf(stderr, "[cinderd] GPU probe failed: boot_rc=%d probe_rc=%d\n",
-			boot_rc, probe_rc);
-		if (boot_rc == 0)
-			goto err_driver;
-		goto err_irq_poller;
-	}
-
-	if (cinderd_hsa_global_init(g_pdev) != 0) {
-		fprintf(stderr, "[cinderd] Warning: HSA/KFD compute subsystem unavailable (DRM-only mode)\n");
+	if (cinderd_device_init(g_pdev) != 0) {
+		fprintf(stderr, "[cinderd] Warning: KFD compute device unavailable (DRM-only mode)\n");
 	}
 
 	if (rt_drm_info_open(g_pdev, &g_drm_info) != 0) {
@@ -1506,20 +1180,12 @@ int main(int argc, char **argv)
 			perror("[cinderd] accept");
 			break;
 		}
-		(void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-
-		int one = 1;
-		(void)setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-		int bufsize = 4 << 20;
-		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
-		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
-
 		struct cinder_conn *conn = (struct cinder_conn *)calloc(1, sizeof(*conn));
 		if (!conn) {
 			close(cfd);
 			continue;
 		}
-		conn->fd = cfd;
+		conn->initial_fd = cfd;
 		socklen_t plen = sizeof(conn->peer_pid);
 		if (getsockopt(cfd, SOL_LOCAL, LOCAL_PEERPID, &conn->peer_pid, &plen) != 0)
 			conn->peer_pid = 0;
@@ -1529,7 +1195,6 @@ int main(int argc, char **argv)
 			snprintf(conn->peer_comm, sizeof(conn->peer_comm), "pid-%d", (int)conn->peer_pid);
 
 		pthread_mutex_init(&conn->lx_lock, NULL);
-		pthread_mutex_init(&conn->write_lock, NULL);
 		atomic_store(&conn->closed, false);
 		atomic_store(&conn->has_gpu_session, false);
 
@@ -1553,13 +1218,13 @@ int main(int argc, char **argv)
 			g_conn_count--;
 			pthread_mutex_unlock(&g_conns_lock);
 			pthread_mutex_destroy(&conn->lx_lock);
-			pthread_mutex_destroy(&conn->write_lock);
 			close(cfd);
 			free(conn);
 		}
 		pthread_attr_destroy(&attr);
 	}
 
+	atomic_store(&g_stopping, true);
 	fprintf(stderr, "[cinderd] Shutting down...\n");
 	if (g_listen_fd >= 0) {
 		close(g_listen_fd);
@@ -1571,8 +1236,8 @@ int main(int argc, char **argv)
 	pthread_mutex_lock(&g_conns_lock);
 	for (struct cinder_conn *c = g_conns; c; c = c->next) {
 		atomic_store(&c->closed, true);
-		if (c->fd >= 0)
-			shutdown(c->fd, SHUT_RDWR);
+		if (c->peer)
+			cinder_peer_shutdown(c->peer);
 	}
 	while (g_conn_count > 0)
 		pthread_cond_wait(&g_conns_cv, &g_conns_lock);
@@ -1580,8 +1245,8 @@ int main(int argc, char **argv)
 
 	rt_lx_retire_drain();
 	close_drm_info();
-	cinderd_hsa_global_shutdown();
-	dump_klog(&g_klog_cur);
+	cinderd_device_shutdown();
+	cinder_gpu_host_dump_klog(host);
 
 	cinder_bridge_get_stats(&st);
 	fprintf(stderr,
@@ -1592,10 +1257,7 @@ int main(int argc, char **argv)
 		(unsigned long long)st.dart_free_count,
 		(unsigned long long)st.irq_handled_count);
 
-	linuxu_driver_shutdown();
-	cinder_bridge_stop_irq_poller();
-	rt_device_free(rdev);
-	cinder_bridge_close();
+	cinder_gpu_host_close(host);
 	release_instance_lock();
 	close_stop_pipe();
 	fprintf(stderr, "[cinderd] Exited cleanly.\n");
@@ -1603,15 +1265,8 @@ int main(int argc, char **argv)
 
 err_drm_info:
 	close_drm_info();
-	cinderd_hsa_global_shutdown();
-err_driver:
-	linuxu_driver_shutdown();
-err_irq_poller:
-	cinder_bridge_stop_irq_poller();
-err_rdev:
-	rt_device_free(rdev);
-err_bridge:
-	cinder_bridge_close();
+	cinderd_device_shutdown();
+	cinder_gpu_host_close(host);
 err_lock:
 	release_instance_lock();
 err_stop_pipe:

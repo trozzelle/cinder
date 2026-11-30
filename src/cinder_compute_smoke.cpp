@@ -11,7 +11,7 @@
  *   5. Real gfx1201 shader execution (signal_operation: atomic exchange + fetch_add)
  */
 
-#include "tinygpu_bridge.h"
+#include "cinder_gpu_host.h"
 
 #include <atomic>
 #include <chrono>
@@ -20,8 +20,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <execinfo.h>
-#include <signal.h>
 #include <unistd.h>
 #include <vector>
 
@@ -29,59 +27,11 @@
 #include <hsa/amd_hsa_signal.h>
 #include <hsa/hsa.h>
 
-#include <rt/bootstrap.h>
 #include <rt/compute.h>
 #include <rt/kfd_session.h>
-#include <rt/klog.h>
 
 /* Precompiled gfx12-generic signal_operations HSACO ELF from mac_linuxgpu */
 #include "signal_kernels_code.h"
-
-extern "C" {
-struct rt_device;
-struct pci_dev;
-extern struct rt_device *rt_device_alloc(void);
-extern void              rt_device_free(struct rt_device *dev);
-extern struct pci_dev   *rt_device_get_pdev(struct rt_device *dev);
-extern int               rt_pci_probe_result(struct pci_dev *dev);
-extern int               fw_table_register_embedded(void);
-extern size_t            fw_table_count(void);
-extern unsigned int      amdgpu_pp_feature_mask;
-}
-
-#define CINDER_PP_PCIE_DPM_MASK 0x4u
-
-static uint64_t g_klog_cur = 0;
-
-static void dump_klog(void)
-{
-	char buf[LINUXU_KLOG_CAPACITY + 1];
-	uint64_t end = 0;
-	for (;;) {
-		size_t n = klog_read(&g_klog_cur, buf, LINUXU_KLOG_CAPACITY, &end);
-		if (n == 0)
-			break;
-		fwrite(buf, 1, n, stderr);
-		if (g_klog_cur >= end)
-			break;
-	}
-	fflush(stderr);
-}
-
-static void crash_handler(int sig, siginfo_t *si, void *uap)
-{
-	if ((sig == SIGSEGV || sig == SIGBUS) && cinder_bridge_handle_bar0_fault(si, uap))
-		return;
-	fprintf(stderr, "\n=== CRASH: signal %d si_code=%d fault_addr=%p ===\n",
-		sig, si ? si->si_code : 0, si ? si->si_addr : nullptr);
-	void *frames[32];
-	int nf = backtrace(frames, 32);
-	backtrace_symbols_fd(frames, nf, STDERR_FILENO);
-	fprintf(stderr, "\n=== klog ===\n");
-	dump_klog();
-	cinder_bridge_close();
-	_exit(128 + sig);
-}
 
 static double now_us(void)
 {
@@ -260,56 +210,34 @@ out:
 
 int main(int argc, char **argv)
 {
-	struct cinder_bridge_config cfg = {
-		.slab_count = 4,
-		.slab_size_bytes = 64ULL << 20,
-		.reset_on_open = true,
-		.irq_poll_us = 100,
-	};
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--no-reset") == 0) cfg.reset_on_open = false;
-		else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc)
-			cfg.irq_poll_us = (unsigned int)strtoul(argv[++i], nullptr, 0);
-	}
+	struct cinder_gpu_host_config hcfg;
+	cinder_gpu_host_config_init(&hcfg);
+	hcfg.tag                  = "cinder_smoke";
+	hcfg.bridge.reset_on_open = true;
+	hcfg.bridge.irq_poll_us   = 100;
+	hcfg.log_klog_events      = false;
 
-	struct sigaction sa{};
-	sa.sa_sigaction = crash_handler;
-	sa.sa_flags = SA_SIGINFO;
-	sigaction(SIGSEGV, &sa, nullptr);
-	sigaction(SIGBUS, &sa, nullptr);
-	sigaction(SIGABRT, &sa, nullptr);
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--no-reset") == 0) hcfg.bridge.reset_on_open = false;
+		else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc)
+			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], nullptr, 0);
+	}
 
 	fprintf(stderr, "=== Cinder Stage 1a: Live R9700 SDMA + KFD + gfx1201 Shader Smoke ===\n");
 
-	if (cinder_bridge_open(&cfg) != 0)
+	struct cinder_gpu_host *host = nullptr;
+	if (cinder_gpu_host_open(&hcfg, &host, nullptr) != 0)
 		return 1;
 
-	struct rt_device *rdev = rt_device_alloc();
-	if (!rdev) { cinder_bridge_close(); return 1; }
-	if (cinder_bridge_start_irq_poller() != 0) {
-		rt_device_free(rdev); cinder_bridge_close(); return 1;
-	}
-
-	(void)linuxu_driver_set_display(0);
-	amdgpu_pp_feature_mask &= ~CINDER_PP_PCIE_DPM_MASK;
-	fw_table_register_embedded();
-
-	int boot_rc = linuxu_driver_bootstrap();
-	struct pci_dev *pdev = rt_device_get_pdev(rdev);
-	int probe_rc = (boot_rc == 0) ? rt_pci_probe_result(pdev) : boot_rc;
-	if (probe_rc != 0) {
-		fprintf(stderr, "[FAIL] probe failed: boot=%d probe=%d\n", boot_rc, probe_rc);
-		dump_klog();
-		cinder_bridge_close();
-		return 1;
-	}
+	struct pci_dev *pdev = cinder_gpu_host_pdev(host);
 
 	/* ---------------- Proof 1: Properties & Topology ---------------- */
 	struct rt_compute_ctx *ctx = nullptr;
 	int rc = rt_compute_open(pdev, &ctx);
 	if (rc != 0 || !ctx) {
 		fprintf(stderr, "[FAIL] rt_compute_open rc=%d\n", rc);
-		dump_klog();
+		cinder_gpu_host_dump_klog(host);
+		cinder_gpu_host_close(host);
 		return 1;
 	}
 
@@ -334,7 +262,7 @@ int main(int argc, char **argv)
 	rc = rt_compute_verify_host_memory(ctx);
 	if (rc != 0) {
 		fprintf(stderr, "[FAIL] rt_compute_verify_host_memory rc=%d\n", rc);
-		dump_klog();
+		cinder_gpu_host_dump_klog(host);
 		goto cleanup;
 	}
 	fprintf(stderr, "[PASS] rt_compute_verify_host_memory (upstream dual-SDMA readback)\n");
@@ -353,7 +281,7 @@ int main(int argc, char **argv)
 		rc = rt_kfd_session_open(adev, ctx, (int)getpid(), "cinder_smoke", &sess);
 		if (rc != 0 || !sess) {
 			fprintf(stderr, "[FAIL] rt_kfd_session_open rc=%d\n", rc);
-			dump_klog();
+			cinder_gpu_host_dump_klog(host);
 			goto cleanup;
 		}
 		struct rt_kfd_apertures ap{};
@@ -430,7 +358,7 @@ int main(int argc, char **argv)
 		rc = rt_kfd_queue_create(sess, &qdesc, &queue);
 		if (rc != 0 || !queue) {
 			fprintf(stderr, "[FAIL] rt_kfd_queue_create rc=%d\n", rc);
-			dump_klog();
+			cinder_gpu_host_dump_klog(host);
 			rt_kfd_session_close(sess);
 			goto cleanup;
 		}
@@ -487,7 +415,7 @@ int main(int argc, char **argv)
 				n_barriers, kick_total_us / n_barriers, wait_total_us / n_barriers,
 				(unsigned long long)qabi->read_dispatch_id);
 		} else {
-			dump_klog();
+			cinder_gpu_host_dump_klog(host);
 			rt_kfd_queue_destroy(sess, queue);
 			rt_kfd_session_close(sess);
 			goto cleanup;
@@ -682,9 +610,6 @@ cleanup:
 	}
 
 	rt_compute_close(ctx);
-	linuxu_driver_shutdown();
-	cinder_bridge_stop_irq_poller();
-	rt_device_free(rdev);
-	cinder_bridge_close();
+	cinder_gpu_host_close(host);
 	return (rc == 0) ? 0 : 1;
 }
