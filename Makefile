@@ -92,7 +92,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
 	$(ENGINE_OBJ_DIR)/scheduler.o
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine test-engine-gguf test-engine-parity radv llama-vulkan loom-serve clean
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine engine-hsaco test-engine-gguf test-engine-parity radv llama-vulkan loom-serve clean
 
 all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine test-engine-gguf test-engine-parity
 
@@ -442,6 +442,14 @@ build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/ci
 	@echo "Built $@"
 
 engine: build/cinder-infer
+
+engine-hsaco: build/engine/r9700_ops.hsaco
+
+build/engine/r9700_ops.hsaco: engine/kernels/r9700_ops.hip scripts/cinder-hipcc.sh
+	@mkdir -p build/engine
+	bash scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Wall -Wextra \
+		engine/kernels/r9700_ops.hip -o $@
+	@echo "Built $@ (R9700 gfx1201 HIP kernels)"
 
 test-engine-gguf: build/test_engine_gguf
 	./build/test_engine_gguf

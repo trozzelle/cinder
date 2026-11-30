@@ -228,6 +228,37 @@ void dequantize_row_cpu(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, flo
 		}
 		return;
 	}
+	case GgmlType::Q5_K: {
+		const uint64_t nb = ne0 / 256u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk    = row_ptr + b * 176u;
+			const float d         = f16_to_f32(read_u16_le(blk));
+			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
+			const uint8_t *scales = blk + 4u;
+			const uint8_t *qh     = blk + 16u;
+			const uint8_t *qs     = blk + 48u;
+			float *dst = out + b * 256u;
+			uint8_t u1 = 1u, u2 = 2u;
+			for (int j = 0; j < 4; j++) {
+				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+				get_scale_min_k4(2 * j,     scales, sc0, m0);
+				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
+				const float d1   = d * static_cast<float>(sc0);
+				const float min1 = dmin * static_cast<float>(m0);
+				const float d2   = d * static_cast<float>(sc1);
+				const float min2 = dmin * static_cast<float>(m1);
+				const uint8_t *q = qs + j * 32;
+				float *y = dst + j * 64;
+				for (int l = 0; l < 32; l++)
+					y[l] = d1 * static_cast<float>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u)) - min1;
+				for (int l = 0; l < 32; l++)
+					y[32 + l] = d2 * static_cast<float>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u)) - min2;
+				u1 <<= 2;
+				u2 <<= 2;
+			}
+		}
+		return;
+	}
 	case GgmlType::Q6_K: {
 		const uint64_t nb = ne0 / 256u;
 		for (uint64_t b = 0; b < nb; b++) {
@@ -1073,6 +1104,7 @@ private:
 		pso_matmul_bf16_ = make_pso("matmul_bf16");
 		pso_matmul_q8_0_ = make_pso("matmul_q8_0");
 		pso_matmul_q4_k_ = make_pso("matmul_q4_k");
+		pso_matmul_q5_k_ = make_pso("matmul_q5_k");
 		pso_matmul_q6_k_ = make_pso("matmul_q6_k");
 		pso_split_q_     = make_pso("split_q_gate");
 		pso_rope_        = make_pso("rope_apply");
@@ -1087,7 +1119,7 @@ private:
 
 		if (!pso_embed_ || !pso_rmsnorm_ ||
 		    !pso_matmul_f32_ || !pso_matmul_f16_ || !pso_matmul_bf16_ ||
-		    !pso_matmul_q8_0_ || !pso_matmul_q4_k_ || !pso_matmul_q6_k_ ||
+		    !pso_matmul_q8_0_ || !pso_matmul_q4_k_ || !pso_matmul_q5_k_ || !pso_matmul_q6_k_ ||
 		    !pso_split_q_ || !pso_rope_ || !pso_kv_write_ || !pso_gqa_attn_ ||
 		    !pso_swiglu_ || !pso_add_res_ || !pso_conv1d_ || !pso_deltanet_ ||
 		    !pso_pack_f16_ || !pso_unpack_f16_) {
@@ -1107,6 +1139,7 @@ private:
 		release_pso(pso_matmul_bf16_);
 		release_pso(pso_matmul_q8_0_);
 		release_pso(pso_matmul_q4_k_);
+		release_pso(pso_matmul_q5_k_);
 		release_pso(pso_matmul_q6_k_);
 		release_pso(pso_split_q_);
 		release_pso(pso_rope_);
@@ -1600,6 +1633,7 @@ private:
 		case GgmlType::BF16: return pso_matmul_bf16_;
 		case GgmlType::Q8_0: return pso_matmul_q8_0_;
 		case GgmlType::Q4_K: return pso_matmul_q4_k_;
+		case GgmlType::Q5_K: return pso_matmul_q5_k_;
 		case GgmlType::Q6_K: return pso_matmul_q6_k_;
 		default:             return nil;
 		}
@@ -1657,9 +1691,10 @@ private:
 		[enc setBuffer:y offset:0 atIndex:3];
 		[enc setBytes:&p length:sizeof(p) atIndex:4];
 
-		/* 4 simdgroups (128 threads) per threadgroup -> 4 output rows per TG */
+		/* 4 simdgroups (128 threads) per TG -> 4 rows x up to 4 tokens per TG */
 		const uint32_t row_tgs = (w.R + 3u) / 4u;
-		[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens, 1u)
+		const uint32_t tok_tgs = (n_tokens + 3u) / 4u;
+		[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
 
@@ -2041,6 +2076,7 @@ private:
 	id<MTLComputePipelineState> pso_matmul_bf16_ = nil;
 	id<MTLComputePipelineState> pso_matmul_q8_0_ = nil;
 	id<MTLComputePipelineState> pso_matmul_q4_k_ = nil;
+	id<MTLComputePipelineState> pso_matmul_q5_k_ = nil;
 	id<MTLComputePipelineState> pso_matmul_q6_k_ = nil;
 	id<MTLComputePipelineState> pso_split_q_     = nil;
 	id<MTLComputePipelineState> pso_rope_        = nil;

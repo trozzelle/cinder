@@ -34,6 +34,7 @@ enum class GgmlType : uint32_t {
 	Q4_0 = 2,
 	Q8_0 = 8,
 	Q4_K = 12,
+	Q5_K = 13,
 	Q6_K = 14,
 	BF16 = 30,
 	Unknown = 0xFFFFFFFFu,
@@ -48,6 +49,7 @@ inline uint32_t ggml_block_size(GgmlType t)
 	case GgmlType::Q4_0:
 	case GgmlType::Q8_0: return 32u;
 	case GgmlType::Q4_K:
+	case GgmlType::Q5_K:
 	case GgmlType::Q6_K: return 256u;
 	default:             return 0u;
 	}
@@ -62,6 +64,7 @@ inline size_t ggml_type_size(GgmlType t)
 	case GgmlType::Q4_0: return 18u;  /* fp16 d + 16 B nibbles */
 	case GgmlType::Q8_0: return 34u;  /* fp16 d + 32 B int8 */
 	case GgmlType::Q4_K: return 144u; /* fp16 d, dmin + 12 B scales + 128 B qs */
+	case GgmlType::Q5_K: return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
 	case GgmlType::Q6_K: return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
 	default:             return 0u;
 	}
@@ -75,6 +78,7 @@ inline bool ggml_type_supported(GgmlType t)
 	case GgmlType::BF16:
 	case GgmlType::Q8_0:
 	case GgmlType::Q4_K:
+	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:
 		return true;
 	default:

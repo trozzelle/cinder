@@ -207,6 +207,44 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 		return;
 	}
 
+	case GgmlType::Q5_K: {
+		const uint64_t nb = ne0 / 256u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk    = row_ptr + b * 176u;
+			const float d         = f16_to_f32(read_u16_le(blk));
+			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
+			const uint8_t *scales = blk + 4u;
+			const uint8_t *qh     = blk + 16u;
+			const uint8_t *qs     = blk + 48u;
+			float *dst = out + b * 256u;
+
+			uint8_t u1 = 1u;
+			uint8_t u2 = 2u;
+			for (int j = 0; j < 4; j++) {
+				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+				get_scale_min_k4(2 * j,     scales, sc0, m0);
+				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
+				const float d1   = d * static_cast<float>(sc0);
+				const float min1 = dmin * static_cast<float>(m0);
+				const float d2   = d * static_cast<float>(sc1);
+				const float min2 = dmin * static_cast<float>(m1);
+				const uint8_t *q = qs + j * 32;
+				float *y = dst + j * 64;
+				for (int l = 0; l < 32; l++) {
+					const uint8_t q1 = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+					y[l] = d1 * static_cast<float>(q1) - min1;
+				}
+				for (int l = 0; l < 32; l++) {
+					const uint8_t q2 = static_cast<uint8_t>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
+					y[32 + l] = d2 * static_cast<float>(q2) - min2;
+				}
+				u1 <<= 2;
+				u2 <<= 2;
+			}
+		}
+		return;
+	}
+
 	case GgmlType::Q6_K: {
 		const uint64_t nb = ne0 / 256u;
 		for (uint64_t b = 0; b < nb; b++) {
@@ -312,6 +350,45 @@ float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint6
 					sum += xj[l] * (d1 * static_cast<float>(q[l] & 0x0Fu) - min1);
 				for (int l = 0; l < 32; l++)
 					sum += xj[32 + l] * (d2 * static_cast<float>(q[l] >> 4) - min2);
+			}
+		}
+		return sum;
+	}
+
+	case GgmlType::Q5_K: {
+		const uint64_t nb = ne0 / 256u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk    = row_ptr + b * 176u;
+			const float d         = f16_to_f32(read_u16_le(blk));
+			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
+			const uint8_t *scales = blk + 4u;
+			const uint8_t *qh     = blk + 16u;
+			const uint8_t *qs     = blk + 48u;
+			const float *xb = x + b * 256u;
+
+			uint8_t u1 = 1u;
+			uint8_t u2 = 2u;
+			for (int j = 0; j < 4; j++) {
+				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+				get_scale_min_k4(2 * j,     scales, sc0, m0);
+				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
+				const float d1   = d * static_cast<float>(sc0);
+				const float min1 = dmin * static_cast<float>(m0);
+				const float d2   = d * static_cast<float>(sc1);
+				const float min2 = dmin * static_cast<float>(m1);
+				const uint8_t *q = qs + j * 32;
+				const float *xj = xb + j * 64;
+
+				for (int l = 0; l < 32; l++) {
+					const uint8_t q1 = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+					sum += xj[l] * (d1 * static_cast<float>(q1) - min1);
+				}
+				for (int l = 0; l < 32; l++) {
+					const uint8_t q2 = static_cast<uint8_t>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
+					sum += xj[32 + l] * (d2 * static_cast<float>(q2) - min2);
+				}
+				u1 <<= 2;
+				u2 <<= 2;
 			}
 		}
 		return sum;
@@ -1325,7 +1402,6 @@ private:
 		const uint32_t conv_k    = cfg_.ssm_conv_kernel;
 		const uint32_t conv_hist = (conv_k > 1u) ? (conv_k - 1u) : 0u;
 		const uint32_t qk_total  = k_heads * k_dim;
-		const uint32_t v_per_k   = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
 		const float    q_scale   = 1.0f / std::sqrtf(static_cast<float>(k_dim));
 
 		std::vector<float> qkv_all(static_cast<size_t>(n_tokens) * qkv_dim);
@@ -1393,7 +1469,8 @@ private:
 
 			/* 4. Per-head Gated DeltaNet recurrent update + gated RMSNorm */
 			for (uint32_t vh = 0; vh < v_heads; vh++) {
-				const uint32_t kh = std::min(vh / v_per_k, k_heads - 1u);
+				/* Matches ggml_gated_delta_net cyclic head mapping (iq1 = iv1 % neq1). */
+				const uint32_t kh = (k_heads > 0u) ? (vh % k_heads) : 0u;
 				const float *qh   = q_ptr + static_cast<size_t>(kh) * k_dim;
 				const float *kh_p = k_ptr + static_cast<size_t>(kh) * k_dim;
 				const float *vh_p = v_ptr + static_cast<size_t>(vh) * v_dim;

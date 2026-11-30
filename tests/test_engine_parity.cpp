@@ -200,6 +200,87 @@ static std::vector<uint8_t> quantize_matrix(const std::vector<float> &src,
 			break;
 		}
 
+		case GgmlType::Q5_K: {
+			uint32_t nb = cols / 256;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 256;
+				uint8_t *blk = dst + b * 176;
+				std::memset(blk, 0, 176);
+
+				float sb_scale[8];
+				float sb_min[8];
+				float max_sc = 0.0f;
+				float max_mn = 0.0f;
+
+				for (int sb = 0; sb < 8; sb++) {
+					const float *xs = x + sb * 32;
+					float vmin = xs[0], vmax = xs[0];
+					for (int i = 1; i < 32; i++) {
+						vmin = std::min(vmin, xs[i]);
+						vmax = std::max(vmax, xs[i]);
+					}
+					float m = vmin < 0.0f ? -vmin : 0.0f;
+					float s = (vmax + m) / 31.0f;
+					sb_scale[sb] = s;
+					sb_min[sb]   = m;
+					max_sc = std::max(max_sc, s);
+					max_mn = std::max(max_mn, m);
+				}
+
+				float d    = max_sc / 63.0f;
+				float dmin = max_mn / 63.0f;
+				uint16_t dh    = f32_to_f16(d);
+				uint16_t dminh = f32_to_f16(dmin);
+				std::memcpy(blk + 0, &dh, 2);
+				std::memcpy(blk + 2, &dminh, 2);
+
+				uint8_t qsc[8], qmn[8];
+				for (int sb = 0; sb < 8; sb++) {
+					qsc[sb] = static_cast<uint8_t>(
+						std::min(63, std::max(0, d > 0.0f ? static_cast<int>(std::lround(sb_scale[sb] / d)) : 0)));
+					qmn[sb] = static_cast<uint8_t>(
+						std::min(63, std::max(0, dmin > 0.0f ? static_cast<int>(std::lround(sb_min[sb] / dmin)) : 0)));
+				}
+
+				uint8_t *sc = blk + 4;
+				for (int j = 0; j < 4; j++) {
+					sc[j]     = (qsc[j] & 63) | ((qsc[j + 4] >> 4) << 6);
+					sc[j + 4] = (qmn[j] & 63) | ((qmn[j + 4] >> 4) << 6);
+					sc[j + 8] = (qsc[j + 4] & 0xF) | ((qmn[j + 4] & 0xF) << 4);
+				}
+
+				uint8_t *qh = blk + 16;
+				uint8_t *qs = blk + 48;
+				uint8_t u1 = 1u, u2 = 2u;
+				for (int j = 0; j < 4; j++) {
+					float d1 = d * qsc[2 * j];
+					float m1 = dmin * qmn[2 * j];
+					float d2 = d * qsc[2 * j + 1];
+					float m2 = dmin * qmn[2 * j + 1];
+					const float *x1 = x + (2 * j) * 32;
+					const float *x2 = x + (2 * j + 1) * 32;
+					for (int l = 0; l < 32; l++) {
+						int q1 = d1 > 0.0f ? static_cast<int>(std::lround((x1[l] + m1) / d1)) : 0;
+						int q2 = d2 > 0.0f ? static_cast<int>(std::lround((x2[l] + m2) / d2)) : 0;
+						q1 = std::max(0, std::min(31, q1));
+						q2 = std::max(0, std::min(31, q2));
+						if (q1 >= 16) {
+							qh[l] |= u1;
+							q1 -= 16;
+						}
+						if (q2 >= 16) {
+							qh[l] |= u2;
+							q2 -= 16;
+						}
+						qs[j * 32 + l] = static_cast<uint8_t>((q1 & 0xF) | ((q2 & 0xF) << 4));
+					}
+					u1 <<= 2;
+					u2 <<= 2;
+				}
+			}
+			break;
+		}
+
 		case GgmlType::Q6_K: {
 			uint32_t nb = cols / 256;
 			for (uint32_t b = 0; b < nb; b++) {
@@ -649,6 +730,7 @@ static const char *qtype_name(GgmlType t)
 	case GgmlType::BF16: return "BF16";
 	case GgmlType::Q8_0: return "Q8_0";
 	case GgmlType::Q4_K: return "Q4_K";
+	case GgmlType::Q5_K: return "Q5_K";
 	case GgmlType::Q6_K: return "Q6_K";
 	default:             return "UNKNOWN";
 	}
@@ -684,6 +766,7 @@ static void test_qwen3_all_quants()
 		GgmlType::BF16,
 		GgmlType::Q8_0,
 		GgmlType::Q4_K,
+		GgmlType::Q5_K,
 		GgmlType::Q6_K,
 	};
 	const std::vector<int32_t> prompt = {5, 12, 23, 7, 41};

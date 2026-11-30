@@ -400,6 +400,7 @@ GgmlType decode_ggml_type(uint32_t raw)
 	case 2:  return GgmlType::Q4_0;
 	case 8:  return GgmlType::Q8_0;
 	case 12: return GgmlType::Q4_K;
+	case 13: return GgmlType::Q5_K;
 	case 14: return GgmlType::Q6_K;
 	case 30: return GgmlType::BF16;
 	default: return GgmlType::Unknown;
