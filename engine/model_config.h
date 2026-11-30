@@ -241,8 +241,13 @@ struct ModelConfig {
 		if (layer >= n_layers)
 			return 0u;
 		if (layer_kind(layer) == LayerKind::FullAttention) {
-			return 2u * static_cast<size_t>(n_tokens) *
-			       n_kv_heads * head_dim * sizeof(uint16_t);
+			size_t bytes = 2u * static_cast<size_t>(n_tokens) *
+				       n_kv_heads * head_dim * sizeof(uint16_t);
+			if (qsa_compress_ratio(layer) > 0u && indexer_head_dim > 0u) {
+				bytes += static_cast<size_t>(n_tokens) *
+					 indexer_head_dim * sizeof(float);
+			}
+			return bytes;
 		}
 		const size_t conv_hist = (ssm_conv_kernel > 1u)
 					 ? static_cast<size_t>(ssm_conv_kernel - 1u)
@@ -250,7 +255,12 @@ struct ModelConfig {
 		const size_t conv_elems = static_cast<size_t>(ssm_qkv_dim) * conv_hist;
 		const size_t s_elems = static_cast<size_t>(ssm_val_heads) *
 				       ssm_key_dim * ssm_val_dim;
-		return (conv_elems + s_elems) * sizeof(float);
+		size_t ple_elems = 0u;
+		if (is_ple_layer(layer) && ple_conv_kernel > 1u && ple_ngram_size > 0u) {
+			ple_elems = static_cast<size_t>(residual_dim()) *
+				    (ple_conv_kernel - 1u) * ple_ngram_size;
+		}
+		return (conv_elems + s_elems + ple_elems) * sizeof(float);
 	}
 
 	bool is_ple_layer(uint32_t l) const

@@ -513,7 +513,8 @@ public:
 		       uint32_t layer_start,
 		       uint32_t layer_end,
 		       bool load_embed,
-		       bool load_head) override
+		       bool load_head,
+		       const ExpertSlice & /*slice*/) override
 	{
 		if (layer_start > layer_end || layer_end > cfg.n_layers)
 			return -EINVAL;

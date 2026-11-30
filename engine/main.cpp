@@ -1,8 +1,9 @@
 /*
- * Cinder Stage 2b.1: engine/main.cpp
+ * Cinder Stage 2b.1 / 2b.2: engine/main.cpp
  *
  * CLI frontend (`cinder-infer`) for DualGpuEngine supporting single-cpu,
- * single-metal, single-hip, layer-split, speculative, and prefill-decode modes.
+ * single-metal, single-hip, layer-split, expert-split, speculative
+ * (external & native MTP), and prefill-decode modes.
  */
 
 #include "scheduler.h"
@@ -29,16 +30,22 @@ void print_usage(const char *prog)
 		"Usage: %s --model <path> [options]\n\n"
 		"Model & Mode:\n"
 		"  --model <path>              GGUF v2/v3 target model path (required)\n"
-		"  --draft-model <path>        GGUF draft model path (speculative mode)\n"
+		"  --draft-model <path>        GGUF draft model path (speculative external mode)\n"
+		"  --mtp-model <path>          Optional separate MTP GGUF path (--draft-mode mtp)\n"
 		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
-		"                              layer-split | speculative | prefill-decode\n"
+		"                              layer-split | expert-split | speculative | prefill-decode\n"
 		"                              (default: single-metal)\n\n"
 		"Multi-GPU Placement:\n"
-		"  --split-layer <N>           Layer split index (0 = auto n_layers/2)\n"
-		"  --first-gpu <dev>           First stage GPU for layer-split (cpu|metal|hip, default: hip)\n"
-		"  --second-gpu <dev>          Second stage GPU for layer-split (cpu|metal|hip, default: metal)\n"
+		"  --split-layer <N>           Layer split index (0 = auto VRAM/bandwidth aware)\n"
+		"  --hip-vram-budget-gb <GB>   R9700 VRAM budget for auto layer/expert split (default: 28.0)\n"
+		"  --expert-ratio <float>      Fraction of routed experts on worker GPU (0 = auto)\n"
+		"  --first-gpu <dev>           Primary/first GPU (cpu|metal|hip; default: hip for layer-split,\n"
+		"                              metal for expert-split)\n"
+		"  --second-gpu <dev>          Secondary/worker GPU (cpu|metal|hip; default: metal for layer-split,\n"
+		"                              hip for expert-split)\n"
 		"  --prefill-gpu <dev>         Prefill GPU for prefill-decode (default: hip)\n"
 		"  --decode-gpu <dev>          Decode GPU for prefill-decode (default: metal)\n"
+		"  --draft-mode <mode>         Speculative drafter: external | mtp (default: external)\n"
 		"  --draft-gpu <dev>           Draft GPU for speculative (default: hip)\n"
 		"  --target-gpu <dev>          Target GPU for speculative (default: metal)\n"
 		"  --draft-tokens <K>          Draft tokens per speculative round (default: 4)\n\n"
@@ -82,6 +89,10 @@ bool parse_mode(const std::string &s, ExecMode &out)
 		out = ExecMode::LayerSplit;
 		return true;
 	}
+	if (s == "expert-split") {
+		out = ExecMode::ExpertSplit;
+		return true;
+	}
 	if (s == "speculative") {
 		out = ExecMode::Speculative;
 		return true;
@@ -100,10 +111,24 @@ const char *mode_name(ExecMode m)
 	case ExecMode::SingleMetal:   return "single-metal";
 	case ExecMode::SingleHip:     return "single-hip";
 	case ExecMode::LayerSplit:    return "layer-split";
+	case ExecMode::ExpertSplit:   return "expert-split";
 	case ExecMode::Speculative:   return "speculative";
 	case ExecMode::PrefillDecode: return "prefill-decode";
 	}
 	return "unknown";
+}
+
+bool parse_draft_mode(const std::string &s, DraftMode &out)
+{
+	if (s == "external") {
+		out = DraftMode::External;
+		return true;
+	}
+	if (s == "mtp") {
+		out = DraftMode::Mtp;
+		return true;
+	}
+	return false;
 }
 
 bool parse_gpu(const std::string &s, GpuChoice &out)
@@ -167,10 +192,12 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 	if (!cfg.arch_name.empty())
 		return cfg.arch_name.c_str();
 	switch (cfg.arch) {
-	case ArchKind::Llama:  return "llama";
-	case ArchKind::Qwen2:  return "qwen2";
-	case ArchKind::Qwen3:  return "qwen3";
-	case ArchKind::Qwen35: return "qwen35";
+	case ArchKind::Llama:     return "llama";
+	case ArchKind::Qwen2:     return "qwen2";
+	case ArchKind::Qwen3:     return "qwen3";
+	case ArchKind::Qwen35:    return "qwen35";
+	case ArchKind::Qwen35Moe: return "qwen35moe";
+	case ArchKind::Qwen4Exp:  return "qwen4exp";
 	}
 	return "unknown";
 }
@@ -183,6 +210,8 @@ int main(int argc, char **argv)
 	std::string prompt = "Hello";
 	std::string system_prompt;
 	bool use_chat = true;
+	bool first_gpu_set  = false;
+	bool second_gpu_set = false;
 
 	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"))
 		opts.hip_lib_path = env_hip;
@@ -210,6 +239,10 @@ int main(int argc, char **argv)
 			const char *v = require_arg(i, "--draft-model");
 			if (!v) return 2;
 			opts.draft_model_path = v;
+		} else if (arg == "--mtp-model") {
+			const char *v = require_arg(i, "--mtp-model");
+			if (!v) return 2;
+			opts.mtp_model_path = v;
 		} else if (arg == "--mode") {
 			const char *v = require_arg(i, "--mode");
 			if (!v || !parse_mode(v, opts.mode)) {
@@ -222,18 +255,39 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --split-layer\n");
 				return 2;
 			}
+		} else if (arg == "--hip-vram-budget-gb") {
+			const char *v = require_arg(i, "--hip-vram-budget-gb");
+			if (!v || !parse_f32(v, opts.hip_vram_budget_gb) || opts.hip_vram_budget_gb <= 0.0f) {
+				std::fprintf(stderr, "Error: invalid --hip-vram-budget-gb\n");
+				return 2;
+			}
+		} else if (arg == "--expert-ratio") {
+			const char *v = require_arg(i, "--expert-ratio");
+			if (!v || !parse_f32(v, opts.expert_ratio) ||
+			    opts.expert_ratio < 0.0f || opts.expert_ratio > 1.0f) {
+				std::fprintf(stderr, "Error: invalid --expert-ratio (must be in [0.0, 1.0])\n");
+				return 2;
+			}
+		} else if (arg == "--draft-mode") {
+			const char *v = require_arg(i, "--draft-mode");
+			if (!v || !parse_draft_mode(v, opts.draft_mode)) {
+				std::fprintf(stderr, "Error: invalid --draft-mode '%s'\n", v ? v : "");
+				return 2;
+			}
 		} else if (arg == "--first-gpu") {
 			const char *v = require_arg(i, "--first-gpu");
 			if (!v || !parse_gpu(v, opts.first_gpu)) {
 				std::fprintf(stderr, "Error: invalid --first-gpu\n");
 				return 2;
 			}
+			first_gpu_set = true;
 		} else if (arg == "--second-gpu") {
 			const char *v = require_arg(i, "--second-gpu");
 			if (!v || !parse_gpu(v, opts.second_gpu)) {
 				std::fprintf(stderr, "Error: invalid --second-gpu\n");
 				return 2;
 			}
+			second_gpu_set = true;
 		} else if (arg == "--prefill-gpu") {
 			const char *v = require_arg(i, "--prefill-gpu");
 			if (!v || !parse_gpu(v, opts.prefill_gpu)) {
@@ -339,6 +393,14 @@ int main(int argc, char **argv)
 		}
 	}
 
+	/* Default expert-split placement: Metal primary trunk + HIP worker experts */
+	if (opts.mode == ExecMode::ExpertSplit) {
+		if (!first_gpu_set)
+			opts.first_gpu = GpuChoice::Metal;
+		if (!second_gpu_set)
+			opts.second_gpu = GpuChoice::Hip;
+	}
+
 	if (opts.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model <path> is required\n");
 		print_usage(argv[0]);
@@ -394,7 +456,8 @@ int main(int argc, char **argv)
 	std::fprintf(stderr,
 		"[cinder-infer] mode=%s arch=%s prompt_tokens=%u generated_tokens=%u "
 		"prefill_tok_s=%.2f decode_tok_s=%.2f handoff_us=%.1f "
-		"state_transfer_ms=%.2f spec_accept_rate=%.3f zero_copy=%s\n",
+		"state_transfer_ms=%.2f spec_accept_rate=%.3f spec_zero_replay=%s "
+		"expert_split_active=%llu expert_split_skip=%llu zero_copy=%s\n",
 		mode_name(opts.mode),
 		arch_fallback_name(cfg),
 		stats.prompt_tokens,
@@ -404,6 +467,9 @@ int main(int argc, char **argv)
 		stats.mean_handoff_us(),
 		stats.state_transfer_ms,
 		stats.spec_accept_rate(),
+		stats.spec_zero_replay ? "true" : "false",
+		static_cast<unsigned long long>(stats.expert_split_active_layers),
+		static_cast<unsigned long long>(stats.expert_split_skip_layers),
 		stats.shared_zero_copy ? "true" : "false");
 
 	if (opts.dump_logits && !stats.last_logits.empty()) {

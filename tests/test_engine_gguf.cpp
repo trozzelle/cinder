@@ -1,5 +1,5 @@
 /*
- * Cinder Stage 2b.1: tests/test_engine_gguf.cpp
+ * Cinder Stage 2b.1 / 2b.2: tests/test_engine_gguf.cpp
  *
  * Offline unit & ASan/UBSan test suite for engine/gguf.cpp and
  * engine/tokenizer.cpp using an in-process synthetic GGUF v2/v3 writer.
@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -79,6 +80,57 @@ struct TempFile {
 		}
 		::close(fd);
 		return true;
+	}
+};
+
+struct TempDir {
+	std::string dir;
+	std::vector<std::string> files;
+
+	TempDir()
+	{
+		char tmpl[] = "/tmp/cinder_test_gguf_dir_XXXXXX";
+		char *res = ::mkdtemp(tmpl);
+		if (res)
+			dir = res;
+	}
+
+	~TempDir()
+	{
+		for (const auto &f : files)
+			::unlink(f.c_str());
+		if (!dir.empty())
+			::rmdir(dir.c_str());
+	}
+
+	std::string path_for(const std::string &name) const
+	{
+		return dir + "/" + name;
+	}
+
+	bool write_file(const std::string &name, const std::vector<uint8_t> &buf)
+	{
+		std::string full = path_for(name);
+		int fd = ::open(full.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0)
+			return false;
+		size_t off = 0;
+		while (off < buf.size()) {
+			ssize_t w = ::write(fd, buf.data() + off, buf.size() - off);
+			if (w <= 0) {
+				::close(fd);
+				return false;
+			}
+			off += static_cast<size_t>(w);
+		}
+		::close(fd);
+		files.push_back(full);
+		return true;
+	}
+
+	void remove_file(const std::string &name)
+	{
+		::unlink(path_for(name).c_str());
 	}
 };
 
@@ -188,6 +240,44 @@ public:
 			append_pod(e.payload, v);
 		kvs_.push_back(std::move(e));
 	}
+	void add_u32_array(const std::string &k, const std::vector<uint32_t> &arr)
+	{
+		KvEntry e{k, cinder::GgufValType::Array, {}};
+		append_pod(e.payload, static_cast<uint32_t>(cinder::GgufValType::Uint32));
+		append_pod(e.payload, static_cast<uint64_t>(arr.size()));
+		for (uint32_t v : arr)
+			append_pod(e.payload, v);
+		kvs_.push_back(std::move(e));
+	}
+	void add_u64_array(const std::string &k, const std::vector<uint64_t> &arr)
+	{
+		KvEntry e{k, cinder::GgufValType::Array, {}};
+		append_pod(e.payload, static_cast<uint32_t>(cinder::GgufValType::Uint64));
+		append_pod(e.payload, static_cast<uint64_t>(arr.size()));
+		for (uint64_t v : arr)
+			append_pod(e.payload, v);
+		kvs_.push_back(std::move(e));
+	}
+	void add_i64_array(const std::string &k, const std::vector<int64_t> &arr)
+	{
+		KvEntry e{k, cinder::GgufValType::Array, {}};
+		append_pod(e.payload, static_cast<uint32_t>(cinder::GgufValType::Int64));
+		append_pod(e.payload, static_cast<uint64_t>(arr.size()));
+		for (int64_t v : arr)
+			append_pod(e.payload, v);
+		kvs_.push_back(std::move(e));
+	}
+	void add_bool_array(const std::string &k, const std::vector<bool> &arr)
+	{
+		KvEntry e{k, cinder::GgufValType::Array, {}};
+		append_pod(e.payload, static_cast<uint32_t>(cinder::GgufValType::Bool));
+		append_pod(e.payload, static_cast<uint64_t>(arr.size()));
+		for (bool v : arr) {
+			uint8_t b = v ? 1u : 0u;
+			append_pod(e.payload, b);
+		}
+		kvs_.push_back(std::move(e));
+	}
 	void add_nested_array(const std::string &k)
 	{
 		KvEntry e{k, cinder::GgufValType::Array, {}};
@@ -208,14 +298,23 @@ public:
 			uint8_t fill_byte = 0xA5)
 	{
 		size_t row = cinder::ggml_row_nbytes(type, dims[0]);
+		add_raw_tensor(name, static_cast<uint32_t>(type), dims, row, fill_byte);
+	}
+
+	void add_raw_tensor(const std::string &name,
+			    uint32_t raw_type,
+			    const std::vector<uint64_t> &dims,
+			    size_t row_bytes,
+			    uint8_t fill_byte = 0xA5)
+	{
 		uint64_t rows = 1;
 		for (size_t i = 1; i < dims.size(); i++)
 			rows *= dims[i];
 		TensorEntry te;
 		te.name = name;
-		te.raw_type = static_cast<uint32_t>(type);
+		te.raw_type = raw_type;
 		te.dims = dims;
-		te.data.assign(row * static_cast<size_t>(rows), fill_byte);
+		te.data.assign(row_bytes * static_cast<size_t>(rows), fill_byte);
 		if (!te.data.empty()) {
 			te.data.front() = static_cast<uint8_t>(fill_byte ^ 0x11u);
 			te.data.back()  = static_cast<uint8_t>(fill_byte ^ 0x22u);
@@ -687,16 +786,17 @@ void test_corrupt_and_truncated_gguf()
 		CHECK_EQ(gguf.open(tf.path, &err), -EOVERFLOW);
 	}
 
-	/* 9. Unsupported model quant type (Q4_0) caught in parse_model_config */
+	/* 9. Unsupported model quant type (Q2_K = 10) caught in parse_model_config */
 	{
 		GgufBuilder b(3, 32);
 		b.add_string("general.architecture", "llama");
 		b.add_u32("llama.block_count", 1);
-		b.add_u32("llama.embedding_length", 32);
-		b.add_u32("llama.feed_forward_length", 64);
-		b.add_u32("llama.attention.head_count", 2);
-		b.add_tensor("token_embd.weight", cinder::GgmlType::F16, {32, 16});
-		b.add_tensor("blk.0.attn_q.weight", cinder::GgmlType::Q4_0, {32, 32});
+		b.add_u32("llama.embedding_length", 256);
+		b.add_u32("llama.feed_forward_length", 512);
+		b.add_u32("llama.attention.head_count", 4);
+		b.add_tensor("token_embd.weight", cinder::GgmlType::F16, {256, 16});
+		/* Q2_K (raw_type=10): block_size=256, type_size=84 */
+		b.add_raw_tensor("blk.0.attn_q.weight", 10u, {256, 256}, 84u, 0x77);
 		TempFile tf;
 		CHECK(tf.write_all(b.build()));
 		CHECK_EQ(gguf.open(tf.path, &err), 0);
@@ -778,6 +878,16 @@ void test_corrupt_and_truncated_gguf()
 				CHECK_EQ(gguf.parse_model_config(cfg, &err), -EINVAL);
 			}
 		}
+	}
+
+	/* 14. Completely unknown GGML type (raw_type=99) rejected in open() */
+	{
+		GgufBuilder b(3, 32);
+		b.add_raw_tensor("w", 99u, {32}, 16u, 0x55);
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		CHECK_EQ(gguf.open(tf.path, &err), -EINVAL);
+		CHECK(!gguf.is_open());
 	}
 }
 
@@ -1139,6 +1249,514 @@ void test_tokenizer_bos_and_unk_and_long_bpe()
 	}
 }
 
+void test_multi_shard_gguf()
+{
+	TempDir td;
+	CHECK(!td.dir.empty());
+
+	const std::string s1 = "testmodel-00001-of-00003.gguf";
+	const std::string s2 = "testmodel-00002-of-00003.gguf";
+	const std::string s3 = "testmodel-00003-of-00003.gguf";
+
+	/* Shard 1: metadata only (0 tensors), matching real Qwen3.8-Flash-Next layout */
+	GgufBuilder b1(3, 32);
+	b1.add_u16("split.no", 0);
+	b1.add_u16("split.count", 3);
+	b1.add_i32("split.tensors.count", 4);
+	b1.add_string("general.architecture", "llama");
+	b1.add_u32("llama.block_count", 1);
+	b1.add_u32("llama.embedding_length", 64);
+	b1.add_u32("llama.feed_forward_length", 128);
+	b1.add_u32("llama.attention.head_count", 2);
+
+	/* Shard 2: holds 2 tensors with custom alignment=64 */
+	GgufBuilder b2(3, 64);
+	b2.add_u32("general.alignment", 64);
+	b2.add_u16("split.no", 1);
+	b2.add_u16("split.count", 3);
+	b2.add_tensor("token_embd.weight", cinder::GgmlType::F16, {64, 32}, 0x21);
+	b2.add_tensor("blk.0.attn_q.weight", cinder::GgmlType::Q4_0, {64, 64}, 0x22);
+
+	/* Shard 3: holds 2 tensors with default alignment=32 */
+	GgufBuilder b3(3, 32);
+	b3.add_u16("split.no", 2);
+	b3.add_u16("split.count", 3);
+	b3.add_tensor("blk.0.ffn_gate.weight", cinder::GgmlType::Q5_0, {64, 128}, 0x31);
+	b3.add_tensor("output_norm.weight", cinder::GgmlType::F32, {64}, 0x32);
+
+	std::vector<uint8_t> d1 = b1.build();
+	std::vector<uint8_t> d2 = b2.build();
+	std::vector<uint8_t> d3 = b3.build();
+	CHECK(td.write_file(s1, d1));
+	CHECK(td.write_file(s2, d2));
+	CHECK(td.write_file(s3, d3));
+
+	/* 1. Open from shard 1 */
+	{
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(td.path_for(s1), &err), 0);
+		CHECK(gguf.is_open());
+		CHECK(gguf.is_multi_shard());
+		CHECK_EQ(gguf.shard_count(), 3u);
+		CHECK_EQ(gguf.tensor_count(), 4u);
+		CHECK_EQ(gguf.file_size(), d1.size() + d2.size() + d3.size());
+
+		const cinder::TensorView *t_emb = gguf.find_tensor("token_embd.weight");
+		const cinder::TensorView *t_q   = gguf.find_tensor("blk.0.attn_q.weight");
+		const cinder::TensorView *t_ffn = gguf.find_tensor("blk.0.ffn_gate.weight");
+		const cinder::TensorView *t_nrm = gguf.find_tensor("output_norm.weight");
+		CHECK(t_emb != nullptr && t_q != nullptr && t_ffn != nullptr && t_nrm != nullptr);
+		CHECK_EQ(t_emb->data[0], static_cast<uint8_t>(0x21u ^ 0x11u));
+		CHECK_EQ(t_q->data[t_q->nbytes - 1], static_cast<uint8_t>(0x22u ^ 0x22u));
+		CHECK_EQ(t_ffn->data[0], static_cast<uint8_t>(0x31u ^ 0x11u));
+		CHECK_EQ(t_nrm->data[t_nrm->nbytes - 1], static_cast<uint8_t>(0x32u ^ 0x22u));
+
+		cinder::ModelConfig cfg;
+		CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
+		CHECK_EQ(cfg.vocab_size, 32u);
+		CHECK_EQ(cfg.d_model, 64u);
+	}
+
+	/* 2. Open starting from shard 2 directly (must reload metadata from shard 1) */
+	{
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(td.path_for(s2), &err), 0);
+		CHECK(gguf.is_multi_shard());
+		CHECK_EQ(gguf.shard_count(), 3u);
+		CHECK_EQ(gguf.tensor_count(), 4u);
+		std::string arch;
+		CHECK(gguf.get_string("general.architecture", arch) && arch == "llama");
+		CHECK(gguf.find_tensor("output_norm.weight") != nullptr);
+	}
+
+	/* 3. Duplicate tensor name across shards rejected cleanly */
+	{
+		GgufBuilder b3_dup(3, 32);
+		b3_dup.add_u16("split.no", 2);
+		b3_dup.add_u16("split.count", 3);
+		b3_dup.add_tensor("blk.0.attn_q.weight", cinder::GgmlType::Q4_0, {64, 64}, 0x99);
+		b3_dup.add_tensor("output_norm.weight", cinder::GgmlType::F32, {64}, 0x32);
+		CHECK(td.write_file(s3, b3_dup.build()));
+
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(td.path_for(s1), &err), -EINVAL);
+		CHECK(!gguf.is_open());
+		CHECK_EQ(gguf.shard_count(), 0u);
+	}
+
+	/* 4. split.tensors.count mismatch rejected cleanly */
+	{
+		GgufBuilder b3_short(3, 32);
+		b3_short.add_u16("split.no", 2);
+		b3_short.add_u16("split.count", 3);
+		b3_short.add_tensor("output_norm.weight", cinder::GgmlType::F32, {64}, 0x32);
+		CHECK(td.write_file(s3, b3_short.build()));
+
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(td.path_for(s1), &err), -EINVAL);
+		CHECK(!gguf.is_open());
+	}
+
+	/* 5. Truncated shard 3 rejected cleanly */
+	{
+		std::vector<uint8_t> d3_trunc(d3.begin(), d3.end() - 1);
+		CHECK(td.write_file(s3, d3_trunc));
+
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(td.path_for(s1), &err), -EOVERFLOW);
+		CHECK(!gguf.is_open());
+		CHECK_EQ(gguf.shard_count(), 0u);
+	}
+
+	/* 6. Missing shard 3 rejected cleanly */
+	{
+		td.remove_file(s3);
+		cinder::GgufFile gguf;
+		std::string err;
+		CHECK_EQ(gguf.open(td.path_for(s1), &err), -ENOENT);
+		CHECK(!gguf.is_open());
+		CHECK_EQ(gguf.shard_count(), 0u);
+	}
+}
+
+void test_all_11_quant_types()
+{
+	GgufBuilder b(/*version=*/3, /*alignment=*/32);
+	b.add_string("general.architecture", "llama");
+	b.add_u32("llama.block_count", 1);
+	b.add_u32("llama.embedding_length", 256);
+	b.add_u32("llama.feed_forward_length", 256);
+	b.add_u32("llama.attention.head_count", 4);
+
+	/* Test u32/u64 array accessors including type conversions & error rejections */
+	b.add_u32_array("arr.u32", {10u, 20u, 30u});
+	b.add_u64_array("arr.u64_small", {100ull, 200ull});
+	b.add_u64_array("arr.u64_big", {0x100000001ull, 0x9E3779B97F4A7C15ull});
+	b.add_i32_array("arr.i32_pos", {1, 2, 3});
+	b.add_i32_array("arr.i32_neg", {1, -2, 3});
+	b.add_i64_array("arr.i64_neg", {5, -1});
+	b.add_bool_array("arr.bool", {true, false, true});
+
+	/* All 11 supported GgmlTypes */
+	struct QuantCase {
+		const char *name;
+		cinder::GgmlType type;
+		uint64_t ne0;
+		uint64_t ne1;
+		size_t expected_nbytes;
+		uint8_t fill;
+	};
+	const QuantCase cases[] = {
+		{"token_embd.weight",      cinder::GgmlType::F32,    256, 8,  256 * 4 * 8,             0x11},
+		{"output_norm.weight",     cinder::GgmlType::F16,    256, 1,  256 * 2,                 0x12},
+		{"output.weight",          cinder::GgmlType::BF16,   256, 8,  256 * 2 * 8,             0x13},
+		{"blk.0.attn_q.weight",    cinder::GgmlType::Q4_0,   256, 4,  (256 / 32) * 18 * 4,     0x14},
+		{"blk.0.attn_k.weight",    cinder::GgmlType::Q5_0,   256, 4,  (256 / 32) * 22 * 4,     0x15},
+		{"blk.0.attn_v.weight",    cinder::GgmlType::Q5_1,   256, 4,  (256 / 32) * 24 * 4,     0x16},
+		{"blk.0.attn_output.weight", cinder::GgmlType::Q8_0, 256, 4,  (256 / 32) * 34 * 4,     0x17},
+		{"blk.0.ffn_gate.weight",  cinder::GgmlType::Q4_K,   256, 4,  (256 / 256) * 144 * 4,   0x18},
+		{"blk.0.ffn_up.weight",    cinder::GgmlType::Q5_K,   256, 4,  (256 / 256) * 176 * 4,   0x19},
+		{"blk.0.ffn_down.weight",  cinder::GgmlType::Q6_K,   256, 4,  (256 / 256) * 210 * 4,   0x1A},
+		{"per_layer_token_embd.weight", cinder::GgmlType::IQ4_NL, 256, 4, (256 / 32) * 18 * 4, 0x1B},
+	};
+
+	for (const auto &c : cases) {
+		if (c.ne1 == 1)
+			b.add_tensor(c.name, c.type, {c.ne0}, c.fill);
+		else
+			b.add_tensor(c.name, c.type, {c.ne0, c.ne1}, c.fill);
+	}
+
+	TempFile tf;
+	CHECK(tf.write_all(b.build()));
+
+	cinder::GgufFile gguf;
+	std::string err;
+	CHECK_EQ(gguf.open(tf.path, &err), 0);
+	CHECK(!gguf.is_multi_shard());
+	CHECK_EQ(gguf.shard_count(), 1u);
+	CHECK_EQ(gguf.tensor_count(), 11u);
+
+	/* Verify get_u32_array & get_u64_array */
+	std::vector<uint32_t> u32v;
+	std::vector<uint64_t> u64v;
+	CHECK(gguf.get_u32_array("arr.u32", u32v) && u32v.size() == 3u && u32v[2] == 30u);
+	CHECK(gguf.get_u32_array("arr.u64_small", u32v) && u32v.size() == 2u && u32v[1] == 200u);
+	CHECK(!gguf.get_u32_array("arr.u64_big", u32v));
+	CHECK(gguf.get_u64_array("arr.u64_big", u64v) && u64v.size() == 2u &&
+	      u64v[1] == 0x9E3779B97F4A7C15ull);
+	CHECK(gguf.get_u32_array("arr.i32_pos", u32v) && u32v.size() == 3u && u32v[0] == 1u);
+	CHECK(!gguf.get_u32_array("arr.i32_neg", u32v));
+	CHECK(!gguf.get_u64_array("arr.i64_neg", u64v));
+	CHECK(gguf.get_u32_array("arr.bool", u32v) && u32v.size() == 3u &&
+	      u32v[0] == 1u && u32v[1] == 0u && u32v[2] == 1u);
+
+	const uint8_t *prev_end = nullptr;
+	for (const auto &c : cases) {
+		const cinder::TensorView *tv = gguf.find_tensor(c.name);
+		CHECK(tv != nullptr);
+		CHECK_EQ(static_cast<uint32_t>(tv->type), static_cast<uint32_t>(c.type));
+		CHECK_EQ(tv->nbytes, c.expected_nbytes);
+		CHECK(tv->data != nullptr);
+		if (prev_end != nullptr)
+			CHECK(tv->data >= prev_end);
+		CHECK_EQ(tv->data[0], static_cast<uint8_t>(c.fill ^ 0x11u));
+		CHECK_EQ(tv->data[tv->nbytes - 1], static_cast<uint8_t>(c.fill ^ 0x22u));
+		prev_end = tv->data + tv->nbytes;
+	}
+
+	cinder::ModelConfig cfg;
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
+	CHECK_EQ(cfg.vocab_size, 8u);
+}
+
+void test_qwen35moe_with_mtp()
+{
+	/* Convention A (matches real Qwen3.6-35B-A3B): block_count=5 includes 1 MTP layer at blk.4 */
+	GgufBuilder b(3, 32);
+	b.add_string("general.architecture", "qwen35moe");
+	b.add_u32("qwen35moe.block_count", 5);
+	b.add_u32("qwen35moe.nextn_predict_layers", 1);
+	b.add_u32("qwen35moe.embedding_length", 64);
+	/* Intentionally omit qwen35moe.feed_forward_length (absent on real MoE checkpoints) */
+	b.add_u32("qwen35moe.expert_count", 8);
+	b.add_u32("qwen35moe.expert_used_count", 2);
+	b.add_u32_array("qwen35moe.expert_feed_forward_length", {32u, 32u, 32u, 32u});
+	b.add_u32("qwen35moe.expert_shared_feed_forward_length", 48);
+	b.add_f32("qwen35moe.expert_weights_scale", 0.5f);
+	b.add_bool("qwen35moe.expert_weights_norm", false);
+	b.add_u32("qwen35moe.attention.head_count", 4);
+	b.add_u32("qwen35moe.attention.head_count_kv", 2);
+	b.add_u32("qwen35moe.attention.key_length", 16);
+	b.add_u32("qwen35moe.rope.dimension_count", 8);
+	b.add_u32("qwen35moe.full_attention_interval", 4);
+	b.add_u32("qwen35moe.ssm.conv_kernel", 4);
+	b.add_u32("qwen35moe.ssm.state_size", 16);
+	b.add_u32("qwen35moe.ssm.group_count", 2);
+	b.add_u32("qwen35moe.ssm.time_step_rank", 4);
+	b.add_u32("qwen35moe.ssm.inner_size", 64);
+
+	b.add_tensor("token_embd.weight", cinder::GgmlType::Q8_0, {64, 64});
+	b.add_tensor("output_norm.weight", cinder::GgmlType::F32, {64});
+	b.add_tensor("output.weight", cinder::GgmlType::Q8_0, {64, 64});
+
+	/* blk.0..2: LinearAttention + MoE */
+	for (uint32_t l = 0; l < 3; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		b.add_tensor(p + "attn_qkv.weight", cinder::GgmlType::Q8_0, {64, 128});
+		b.add_tensor(p + "ssm_conv1d.weight", cinder::GgmlType::F32, {4, 128});
+		b.add_tensor(p + "ssm_a", cinder::GgmlType::F32, {4});
+		b.add_tensor(p + "ssm_out.weight", cinder::GgmlType::Q8_0, {64, 64});
+		b.add_tensor(p + "ffn_gate_exps.weight", cinder::GgmlType::Q4_0, {64, 32, 8});
+		b.add_tensor(p + "ffn_gate_shexp.weight", cinder::GgmlType::Q4_0, {64, 48});
+	}
+	/* blk.3: FullAttention (gated Q) + MoE */
+	b.add_tensor("blk.3.attn_q.weight", cinder::GgmlType::Q8_0, {64, 128});
+	b.add_tensor("blk.3.attn_q_norm.weight", cinder::GgmlType::F32, {16});
+	b.add_tensor("blk.3.ffn_gate_exps.weight", cinder::GgmlType::Q4_0, {64, 32, 8});
+	b.add_tensor("blk.3.ffn_gate_shexp.weight", cinder::GgmlType::Q4_0, {64, 48});
+
+	/* blk.4: MTP nextn layer */
+	b.add_tensor("blk.4.nextn.eh_proj.weight", cinder::GgmlType::Q8_0, {128, 64});
+	b.add_tensor("blk.4.nextn.enorm.weight", cinder::GgmlType::F32, {64});
+	b.add_tensor("blk.4.nextn.hnorm.weight", cinder::GgmlType::F32, {64});
+
+	TempFile tf;
+	CHECK(tf.write_all(b.build()));
+
+	cinder::GgufFile gguf;
+	std::string err;
+	CHECK_EQ(gguf.open(tf.path, &err), 0);
+
+	cinder::ModelConfig cfg;
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
+	CHECK_EQ(static_cast<uint32_t>(cfg.arch), static_cast<uint32_t>(cinder::ArchKind::Qwen35Moe));
+	CHECK_EQ(cfg.n_layers, 4u);
+	CHECK_EQ(cfg.n_mtp_layers, 1u);
+	CHECK(cfg.has_mtp());
+	CHECK_EQ(cfg.mtp_layer_idx(), 4u);
+	CHECK(cfg.is_moe());
+	CHECK_EQ(cfg.n_experts, 8u);
+	CHECK_EQ(cfg.n_experts_used, 2u);
+	CHECK_EQ(cfg.d_ff_expert, 32u);
+	CHECK_EQ(cfg.d_ff_shared, 48u);
+	CHECK_EQ(cfg.d_ff, 48u);
+	CHECK(cfg.has_shared_expert);
+	CHECK(!cfg.expert_weights_norm);
+	CHECK(std::fabs(cfg.expert_weights_scale - 0.5f) < 1e-6f);
+	CHECK(cfg.rope_neox);
+	CHECK(!cfg.ssm_gate_sigmoid);
+	CHECK(cfg.has_attn_output_gate);
+	CHECK(cfg.has_qk_norm);
+	CHECK(!cfg.has_mhc());
+	CHECK_EQ(cfg.hc_mult, 1u);
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(0)),
+		 static_cast<uint32_t>(cinder::LayerKind::LinearAttention));
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(2)),
+		 static_cast<uint32_t>(cinder::LayerKind::LinearAttention));
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(3)),
+		 static_cast<uint32_t>(cinder::LayerKind::FullAttention));
+
+	/* Convention B: block_count=4 already excludes MTP (blk.4.nextn.eh_proj.weight),
+	 * and omit expert_feed_forward_length / expert_shared_feed_forward_length to test tensor fallbacks. */
+	GgufBuilder b2(3, 32);
+	b2.add_string("general.architecture", "qwen35moe");
+	b2.add_u32("qwen35moe.block_count", 4);
+	b2.add_u32("qwen35moe.nextn_predict_layers", 1);
+	b2.add_u32("qwen35moe.embedding_length", 64);
+	b2.add_u32("qwen35moe.expert_count", 8);
+	b2.add_u32("qwen35moe.expert_used_count", 2);
+	b2.add_u32("qwen35moe.attention.head_count", 4);
+	b2.add_u32("qwen35moe.attention.head_count_kv", 2);
+	b2.add_u32("qwen35moe.attention.key_length", 16);
+	b2.add_u32("qwen35moe.ssm.group_count", 2);
+	b2.add_tensor("token_embd.weight", cinder::GgmlType::F16, {64, 32});
+	b2.add_tensor("blk.0.attn_qkv.weight", cinder::GgmlType::F16, {64, 128});
+	b2.add_tensor("blk.0.ssm_conv1d.weight", cinder::GgmlType::F32, {4, 128});
+	b2.add_tensor("blk.0.ssm_a", cinder::GgmlType::F32, {4});
+	b2.add_tensor("blk.0.ssm_out.weight", cinder::GgmlType::F16, {64, 64});
+	b2.add_tensor("blk.0.ffn_gate_exps.weight", cinder::GgmlType::Q4_0, {64, 32, 8});
+	b2.add_tensor("blk.0.ffn_gate_shexp.weight", cinder::GgmlType::Q4_0, {64, 48});
+	b2.add_tensor("blk.3.attn_q.weight", cinder::GgmlType::F16, {64, 64});
+	b2.add_tensor("blk.4.nextn.eh_proj.weight", cinder::GgmlType::F16, {128, 64});
+
+	TempFile tf2;
+	CHECK(tf2.write_all(b2.build()));
+	cinder::GgufFile gguf2;
+	CHECK_EQ(gguf2.open(tf2.path, &err), 0);
+	cinder::ModelConfig cfg2;
+	CHECK_EQ(gguf2.parse_model_config(cfg2, &err), 0);
+	CHECK_EQ(cfg2.n_layers, 4u);
+	CHECK_EQ(cfg2.n_mtp_layers, 1u);
+	CHECK_EQ(cfg2.d_ff_expert, 32u);
+	CHECK_EQ(cfg2.d_ff_shared, 48u);
+	CHECK(cfg2.has_shared_expert);
+	CHECK(cfg2.expert_weights_norm);
+	CHECK(std::fabs(cfg2.expert_weights_scale - 1.0f) < 1e-6f);
+}
+
+void test_qwen4exp_multishard_config()
+{
+	TempDir td;
+	CHECK(!td.dir.empty());
+
+	const std::string s1 = "Qwen3.8-Flash-Next-00001-of-00003.gguf";
+	const std::string s2 = "Qwen3.8-Flash-Next-00002-of-00003.gguf";
+	const std::string s3 = "Qwen3.8-Flash-Next-00003-of-00003.gguf";
+
+	/* Shard 1: metadata only (0 tensors) */
+	GgufBuilder b1(3, 32);
+	b1.add_u16("split.no", 0);
+	b1.add_u16("split.count", 3);
+	b1.add_u32("split.tensors.count", 15);
+	b1.add_string("general.architecture", "qwen4exp");
+	b1.add_u32("qwen4exp.block_count", 4);
+	b1.add_u32("qwen4exp.embedding_length", 64);
+	b1.add_u32("qwen4exp.attention.head_count", 4);
+	b1.add_u32("qwen4exp.attention.head_count_kv", 2);
+	b1.add_u32("qwen4exp.attention.key_length", 16);
+	b1.add_u32("qwen4exp.rope.dimension_count", 8);
+	b1.add_bool_array("qwen4exp.attention.recurrent_layers", {true, true, true, false});
+	b1.add_u32("qwen4exp.ssm.conv_kernel", 4);
+	b1.add_u32("qwen4exp.ssm.state_size", 16);
+	b1.add_u32("qwen4exp.ssm.group_count", 2);
+	b1.add_u32("qwen4exp.ssm.time_step_rank", 4);
+	b1.add_u32("qwen4exp.ssm.inner_size", 64);
+
+	/* MoE */
+	b1.add_u32("qwen4exp.expert_count", 8);
+	b1.add_u32("qwen4exp.expert_used_count", 2);
+	b1.add_u32("qwen4exp.expert_feed_forward_length", 32);
+	b1.add_u32("qwen4exp.expert_shared_feed_forward_length", 48);
+
+	/* mHC */
+	b1.add_u32("qwen4exp.hyper_connection.count", 4);
+	b1.add_u32("qwen4exp.hyper_connection.low_rank", 64);
+
+	/* QSA */
+	b1.add_u32("qwen4exp.attention.indexer.head_count", 4);
+	b1.add_u32("qwen4exp.attention.indexer.key_length", 16);
+	b1.add_u32("qwen4exp.attention.indexer.top_k", 128);
+	b1.add_i32_array("qwen4exp.attention.compress_ratios", {0, 0, 0, 16});
+
+	/* PLE (with u64 multipliers, offsets, and vocab sizes) */
+	b1.add_u32_array("qwen4exp.ple.layers", {1u});
+	b1.add_u32("qwen4exp.ple.ngram_size", 3);
+	b1.add_u32("qwen4exp.ple.heads_per_ngram", 4);
+	b1.add_u32("qwen4exp.embedding_length_per_layer_input", 32);
+	b1.add_u32("qwen4exp.ple.conv_kernel", 4);
+	b1.add_u32("qwen4exp.ple.eos_token_id", 151645);
+	b1.add_u64_array("qwen4exp.ple.layer_multipliers",
+			 {0x9E3779B97F4A7C15ull, 0xBF58476D1CE4E5B9ull});
+	b1.add_u64_array("qwen4exp.ple.head_offsets",
+			 {0ull, 1024ull, 2048ull, 3072ull, 4096ull, 5120ull, 6144ull, 7168ull});
+	b1.add_u64_array("qwen4exp.ple.head_vocab_sizes",
+			 {1024ull, 1024ull, 1024ull, 1024ull, 1024ull, 1024ull, 1024ull, 1024ull});
+
+	/* Shard 2: embeddings + PLE IQ4_NL table + GDN layers 0..1 (with fused attn_qkvz) */
+	GgufBuilder b2(3, 32);
+	b2.add_u16("split.no", 1);
+	b2.add_u16("split.count", 3);
+	b2.add_tensor("token_embd.weight", cinder::GgmlType::Q8_0, {64, 128}, 0x51);
+	b2.add_tensor("per_layer_token_embd.weight", cinder::GgmlType::IQ4_NL, {32, 8192}, 0x52);
+	b2.add_tensor("blk.0.attn_qkvz.weight", cinder::GgmlType::Q4_0, {64, 192}, 0x53);
+	b2.add_tensor("blk.0.ssm_conv1d.weight", cinder::GgmlType::F32, {4, 128}, 0x54);
+	b2.add_tensor("blk.0.ssm_a", cinder::GgmlType::F32, {4}, 0x55);
+	b2.add_tensor("blk.0.ssm_out.weight", cinder::GgmlType::Q5_0, {64, 64}, 0x56);
+	b2.add_tensor("blk.0.ffn_gate_exps.weight", cinder::GgmlType::Q4_0, {64, 32, 8}, 0x57);
+	b2.add_tensor("blk.0.ffn_gate_shexp.weight", cinder::GgmlType::Q5_1, {64, 48}, 0x58);
+
+	/* Shard 3: QSA FullAttention layer 3 + mHC output head (NO output_norm.weight!) */
+	GgufBuilder b3(3, 32);
+	b3.add_u16("split.no", 2);
+	b3.add_u16("split.count", 3);
+	b3.add_tensor("blk.1.ssm_conv1d.weight", cinder::GgmlType::F32, {4, 128}, 0x61);
+	b3.add_tensor("blk.2.ssm_conv1d.weight", cinder::GgmlType::F32, {4, 128}, 0x62);
+	b3.add_tensor("blk.3.attn_q.weight", cinder::GgmlType::Q8_0, {64, 128}, 0x63);
+	b3.add_tensor("output_hc_norm.weight", cinder::GgmlType::F32, {64, 4}, 0x64);
+	b3.add_tensor("output_hc_down.weight", cinder::GgmlType::F32, {256, 64}, 0x65);
+	b3.add_tensor("output_hc_up.weight", cinder::GgmlType::F32, {64, 4}, 0x66);
+	b3.add_tensor("output.weight", cinder::GgmlType::Q8_0, {64, 128}, 0x67);
+
+	CHECK(td.write_file(s1, b1.build()));
+	CHECK(td.write_file(s2, b2.build()));
+	CHECK(td.write_file(s3, b3.build()));
+
+	cinder::GgufFile gguf;
+	std::string err;
+	CHECK_EQ(gguf.open(td.path_for(s1), &err), 0);
+	CHECK(gguf.is_multi_shard());
+	CHECK_EQ(gguf.shard_count(), 3u);
+	CHECK_EQ(gguf.tensor_count(), 15u);
+	CHECK(gguf.find_tensor("output_norm.weight") == nullptr);
+
+	const cinder::TensorView *ple_tbl = gguf.find_tensor("per_layer_token_embd.weight");
+	CHECK(ple_tbl != nullptr);
+	CHECK_EQ(static_cast<uint32_t>(ple_tbl->type),
+		 static_cast<uint32_t>(cinder::GgmlType::IQ4_NL));
+	CHECK_EQ(ple_tbl->nbytes, static_cast<size_t>(18u * 8192u));
+
+	cinder::ModelConfig cfg;
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
+	CHECK_EQ(static_cast<uint32_t>(cfg.arch), static_cast<uint32_t>(cinder::ArchKind::Qwen4Exp));
+	CHECK_EQ(cfg.n_layers, 4u);
+	CHECK_EQ(cfg.vocab_size, 128u);
+	CHECK(cfg.rope_neox);
+	CHECK(cfg.ssm_gate_sigmoid);
+	CHECK(cfg.has_attn_output_gate);
+	CHECK(cfg.is_moe());
+	CHECK(cfg.has_shared_expert);
+
+	/* mHC */
+	CHECK(cfg.has_mhc());
+	CHECK_EQ(cfg.hc_mult, 4u);
+	CHECK_EQ(cfg.hc_low_rank, 64u);
+	CHECK_EQ(cfg.residual_dim(), 256u);
+
+	/* QSA */
+	CHECK_EQ(cfg.indexer_n_heads, 4u);
+	CHECK_EQ(cfg.indexer_head_dim, 16u);
+	CHECK_EQ(cfg.indexer_top_k, 128u);
+	CHECK_EQ(cfg.indexer_kpool, 16u);
+	CHECK_EQ(cfg.qsa_compress_ratio(0), 0u);
+	CHECK_EQ(cfg.qsa_compress_ratio(3), 16u);
+
+	/* PLE */
+	CHECK(cfg.has_ple());
+	CHECK(!cfg.is_ple_layer(0));
+	CHECK(cfg.is_ple_layer(1));
+	CHECK(!cfg.is_ple_layer(3));
+	CHECK_EQ(cfg.ple_ngram_size, 3u);
+	CHECK_EQ(cfg.ple_heads_per_ngram, 4u);
+	CHECK_EQ(cfg.ple_n_heads, 8u);
+	CHECK_EQ(cfg.ple_head_dim, 32u);
+	CHECK_EQ(cfg.ple_conv_kernel, 4u);
+	CHECK_EQ(cfg.ple_eos_token_id, 151645);
+	CHECK_EQ(cfg.ple_image_token_id, 151645);
+	CHECK_EQ(cfg.ple_layer_multipliers.size(), 2u);
+	CHECK_EQ(cfg.ple_layer_multipliers[0], 0x9E3779B97F4A7C15ull);
+	CHECK_EQ(cfg.ple_layer_multipliers[1], 0xBF58476D1CE4E5B9ull);
+	CHECK_EQ(cfg.ple_head_offsets.size(), 8u);
+	CHECK_EQ(cfg.ple_head_offsets[7], 7168u);
+	CHECK_EQ(cfg.ple_head_vocab_sizes.size(), 8u);
+	CHECK_EQ(cfg.ple_head_vocab_sizes[0], 1024u);
+
+	/* Layer kinds from recurrent_layers bool array */
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(0)),
+		 static_cast<uint32_t>(cinder::LayerKind::LinearAttention));
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(1)),
+		 static_cast<uint32_t>(cinder::LayerKind::LinearAttention));
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(2)),
+		 static_cast<uint32_t>(cinder::LayerKind::LinearAttention));
+	CHECK_EQ(static_cast<uint32_t>(cfg.layer_kind(3)),
+		 static_cast<uint32_t>(cinder::LayerKind::FullAttention));
+}
+
 } /* namespace */
 
 int main()
@@ -1149,6 +1767,10 @@ int main()
 	test_gpt2_bpe_tokenizer();
 	test_sentencepiece_tokenizer();
 	test_tokenizer_bos_and_unk_and_long_bpe();
+	test_multi_shard_gguf();
+	test_all_11_quant_types();
+	test_qwen35moe_with_mtp();
+	test_qwen4exp_multishard_config();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gguf: %d FAILED\n", g_failures);

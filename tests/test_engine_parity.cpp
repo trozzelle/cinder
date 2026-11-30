@@ -324,6 +324,115 @@ static std::vector<uint8_t> quantize_matrix(const std::vector<float> &src,
 			break;
 		}
 
+		case GgmlType::Q4_0: {
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float amax = 0.0f;
+				for (int i = 0; i < 32; i++)
+					amax = std::max(amax, std::fabs(x[i]));
+				float d = amax / 7.0f;
+				float id = d > 0.0f ? (1.0f / d) : 0.0f;
+				uint8_t *blk = dst + b * 18;
+				uint16_t dh = f32_to_f16(d);
+				std::memcpy(blk, &dh, 2);
+				for (int l = 0; l < 16; l++) {
+					int q0 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l] * id)) + 8));
+					int q1 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l + 16] * id)) + 8));
+					blk[2 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+			}
+			break;
+		}
+
+		case GgmlType::Q5_0: {
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float amax = 0.0f;
+				for (int i = 0; i < 32; i++)
+					amax = std::max(amax, std::fabs(x[i]));
+				float d = amax / 15.0f;
+				float id = d > 0.0f ? (1.0f / d) : 0.0f;
+				uint8_t *blk = dst + b * 22;
+				uint16_t dh = f32_to_f16(d);
+				std::memcpy(blk, &dh, 2);
+				uint32_t qh = 0;
+				for (int l = 0; l < 16; l++) {
+					int q0 = std::max(0, std::min(31, static_cast<int>(std::lround(x[l] * id)) + 16));
+					int q1 = std::max(0, std::min(31, static_cast<int>(std::lround(x[l + 16] * id)) + 16));
+					if (q0 & 16) qh |= (1u << l);
+					if (q1 & 16) qh |= (1u << (l + 16));
+					blk[6 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+				std::memcpy(blk + 2, &qh, 4);
+			}
+			break;
+		}
+
+		case GgmlType::Q5_1: {
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float vmin = x[0], vmax = x[0];
+				for (int i = 1; i < 32; i++) {
+					vmin = std::min(vmin, x[i]);
+					vmax = std::max(vmax, x[i]);
+				}
+				float d = (vmax - vmin) / 31.0f;
+				float id = d > 0.0f ? (1.0f / d) : 0.0f;
+				uint8_t *blk = dst + b * 24;
+				uint16_t dh = f32_to_f16(d);
+				uint16_t mh = f32_to_f16(vmin);
+				std::memcpy(blk + 0, &dh, 2);
+				std::memcpy(blk + 2, &mh, 2);
+				uint32_t qh = 0;
+				for (int l = 0; l < 16; l++) {
+					int q0 = std::max(0, std::min(31, static_cast<int>(std::lround((x[l] - vmin) * id))));
+					int q1 = std::max(0, std::min(31, static_cast<int>(std::lround((x[l + 16] - vmin) * id))));
+					if (q0 & 16) qh |= (1u << l);
+					if (q1 & 16) qh |= (1u << (l + 16));
+					blk[8 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+				std::memcpy(blk + 4, &qh, 4);
+			}
+			break;
+		}
+
+		case GgmlType::IQ4_NL: {
+			static constexpr int8_t kvals[16] = {
+				-127, -104, -83, -65, -49, -35, -22, -10,
+				   1,   13,  25,  38,  53,  69,  89, 113
+			};
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float amax = 0.0f;
+				for (int i = 0; i < 32; i++)
+					amax = std::max(amax, std::fabs(x[i]));
+				float d = amax / 127.0f;
+				uint8_t *blk = dst + b * 18;
+				uint16_t dh = f32_to_f16(d);
+				std::memcpy(blk, &dh, 2);
+				auto nearest = [&](float v) -> uint8_t {
+					if (d == 0.0f) return 8;
+					float best = 1e30f;
+					uint8_t bi = 8;
+					for (uint8_t k = 0; k < 16; k++) {
+						float diff = std::fabs(v - d * static_cast<float>(kvals[k]));
+						if (diff < best) { best = diff; bi = k; }
+					}
+					return bi;
+				};
+				for (int l = 0; l < 16; l++) {
+					uint8_t q0 = nearest(x[l]);
+					uint8_t q1 = nearest(x[l + 16]);
+					blk[2 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+			}
+			break;
+		}
+
 		default:
 			std::abort();
 		}
@@ -336,10 +445,13 @@ public:
 	struct Kv {
 		std::string key;
 		GgufValType type;
+		GgufValType elem_type = GgufValType::String;
 		uint32_t    u32 = 0;
 		float       f32 = 0.0f;
 		std::string str;
 		std::vector<std::string> str_arr;
+		std::vector<uint32_t>    u32_arr;
+		std::vector<uint64_t>    u64_arr;
 	};
 	struct Tensor {
 		std::string name;
@@ -375,9 +487,28 @@ public:
 	void add_string_array(const std::string &k, const std::vector<std::string> &v)
 	{
 		Kv kv;
-		kv.key     = k;
-		kv.type    = GgufValType::Array;
-		kv.str_arr = v;
+		kv.key       = k;
+		kv.type      = GgufValType::Array;
+		kv.elem_type = GgufValType::String;
+		kv.str_arr   = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void add_u32_array(const std::string &k, const std::vector<uint32_t> &v)
+	{
+		Kv kv;
+		kv.key       = k;
+		kv.type      = GgufValType::Array;
+		kv.elem_type = GgufValType::Uint32;
+		kv.u32_arr   = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void add_u64_array(const std::string &k, const std::vector<uint64_t> &v)
+	{
+		Kv kv;
+		kv.key       = k;
+		kv.type      = GgufValType::Array;
+		kv.elem_type = GgufValType::Uint64;
+		kv.u64_arr   = v;
 		kvs_.push_back(std::move(kv));
 	}
 
@@ -405,6 +536,21 @@ public:
 		t.type  = type;
 		t.dims  = {cols, rows};
 		t.bytes = quantize_matrix(vals, cols, rows, type);
+		tensors_.push_back(std::move(t));
+	}
+
+	void add_tensor_3d_quant(const std::string &name,
+				 uint32_t cols,
+				 uint32_t rows,
+				 uint32_t depth,
+				 GgmlType type,
+				 const std::vector<float> &vals)
+	{
+		Tensor t;
+		t.name  = name;
+		t.type  = type;
+		t.dims  = {cols, rows, depth};
+		t.bytes = quantize_matrix(vals, cols, rows * depth, type);
 		tensors_.push_back(std::move(t));
 	}
 
@@ -450,10 +596,22 @@ public:
 				put_f32(kv.f32);
 				break;
 			case GgufValType::Array:
-				put_u32(static_cast<uint32_t>(GgufValType::String));
-				put_u64(kv.str_arr.size());
-				for (const auto &s : kv.str_arr)
-					put_str(s);
+				put_u32(static_cast<uint32_t>(kv.elem_type));
+				if (kv.elem_type == GgufValType::String) {
+					put_u64(kv.str_arr.size());
+					for (const auto &s : kv.str_arr)
+						put_str(s);
+				} else if (kv.elem_type == GgufValType::Uint32) {
+					put_u64(kv.u32_arr.size());
+					for (uint32_t v : kv.u32_arr)
+						put_u32(v);
+				} else if (kv.elem_type == GgufValType::Uint64) {
+					put_u64(kv.u64_arr.size());
+					for (uint64_t v : kv.u64_arr)
+						put_u64(v);
+				} else {
+					return false;
+				}
 				break;
 			default:
 				return false;
@@ -716,13 +874,17 @@ static bool tokens_equal(const std::vector<int32_t> &a, const std::vector<int32_
 static const char *qtype_name(GgmlType t)
 {
 	switch (t) {
-	case GgmlType::F32:  return "F32";
-	case GgmlType::F16:  return "F16";
-	case GgmlType::BF16: return "BF16";
-	case GgmlType::Q8_0: return "Q8_0";
-	case GgmlType::Q4_K: return "Q4_K";
-	case GgmlType::Q5_K: return "Q5_K";
-	case GgmlType::Q6_K: return "Q6_K";
+	case GgmlType::F32:    return "F32";
+	case GgmlType::F16:    return "F16";
+	case GgmlType::BF16:   return "BF16";
+	case GgmlType::Q4_0:   return "Q4_0";
+	case GgmlType::Q5_0:   return "Q5_0";
+	case GgmlType::Q5_1:   return "Q5_1";
+	case GgmlType::Q8_0:   return "Q8_0";
+	case GgmlType::Q4_K:   return "Q4_K";
+	case GgmlType::Q5_K:   return "Q5_K";
+	case GgmlType::Q6_K:   return "Q6_K";
+	case GgmlType::IQ4_NL: return "IQ4_NL";
 	default:             return "UNKNOWN";
 	}
 }
@@ -881,10 +1043,14 @@ static void test_qwen3_all_quants()
 		GgmlType::F32,
 		GgmlType::F16,
 		GgmlType::BF16,
+		GgmlType::Q4_0,
+		GgmlType::Q5_0,
+		GgmlType::Q5_1,
 		GgmlType::Q8_0,
 		GgmlType::Q4_K,
 		GgmlType::Q5_K,
 		GgmlType::Q6_K,
+		GgmlType::IQ4_NL,
 	};
 	const std::vector<int32_t> prompt = {5, 12, 23, 7, 41};
 
@@ -1387,6 +1553,543 @@ static void test_hardening_and_telemetry()
 	std::printf("[PASS] hardening & telemetry checks passed\n");
 }
 
+static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = false)
+{
+	const uint32_t vocab        = 64;
+	const uint32_t n_trunk      = 4; /* 0..2 Linear, 3 Full */
+	const uint32_t n_mtp        = 1; /* blk.4.nextn.* embedded MTP */
+	const uint32_t d_model      = 256;
+	const uint32_t n_experts    = 8;
+	const uint32_t top_k        = 2;
+	const uint32_t d_ff_exp     = 256;
+	const uint32_t d_ff_sh      = 256;
+	const uint32_t n_heads      = 4;
+	const uint32_t n_kv         = 2;
+	const uint32_t head_dim     = 64;
+	const uint32_t rotary_dim   = 32;
+	const uint32_t conv_k       = 4;
+	const uint32_t ssm_kh       = 2;
+	const uint32_t ssm_vh       = 4;
+	const uint32_t ssm_kd       = 64;
+	const uint32_t ssm_vd       = 64;
+	const uint32_t ssm_inner    = ssm_vh * ssm_vd;
+	const uint32_t ssm_qkv_dim  = 2 * ssm_kh * ssm_kd + ssm_inner;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", "qwen35moe");
+	w.add_u32("qwen35moe.block_count", n_trunk + n_mtp);
+	w.add_u32("qwen35moe.nextn_predict_layers", n_mtp);
+	w.add_u32("qwen35moe.embedding_length", d_model);
+	w.add_u32("qwen35moe.expert_count", n_experts);
+	w.add_u32("qwen35moe.expert_used_count", top_k);
+	w.add_u32("qwen35moe.expert_feed_forward_length", d_ff_exp);
+	w.add_u32("qwen35moe.expert_shared_feed_forward_length", d_ff_sh);
+	w.add_u32("qwen35moe.attention.head_count", n_heads);
+	w.add_u32("qwen35moe.attention.head_count_kv", n_kv);
+	w.add_u32("qwen35moe.attention.key_length", head_dim);
+	w.add_u32("qwen35moe.rope.dimension_count", rotary_dim);
+	w.add_u32("qwen35moe.full_attention_interval", 4);
+	w.add_u32("qwen35moe.ssm.conv_kernel", conv_k);
+	w.add_u32("qwen35moe.ssm.state_size", ssm_kd);
+	w.add_u32("qwen35moe.ssm.group_count", ssm_kh);
+	w.add_u32("qwen35moe.ssm.time_step_rank", ssm_vh);
+	w.add_u32("qwen35moe.ssm.inner_size", ssm_inner);
+	w.add_u32("qwen35moe.context_length", 512);
+	w.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen35moe.rope.freq_base", 10000000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1);
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
+	w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, 0.30f));
+	auto out_norm = norm_vec(rng, d_model);
+	if (flip_head) {
+		for (float &x : out_norm)
+			x = -x;
+	}
+	w.add_tensor_f32("output_norm.weight", {d_model}, out_norm);
+	w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::Q6_K, rand_vec(rng, d_model * vocab, s * 2.0f));
+
+	auto add_moe_ffn = [&](const std::string &p) {
+		w.add_matrix_quant(p + "ffn_gate_inp.weight", d_model, n_experts, GgmlType::F32,
+				   rand_vec(rng, d_model * n_experts, 0.25f));
+		w.add_tensor_3d_quant(p + "ffn_gate_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+				      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		w.add_tensor_3d_quant(p + "ffn_up_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+				      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		w.add_tensor_3d_quant(p + "ffn_down_exps.weight", d_ff_exp, d_model, n_experts, GgmlType::Q5_K,
+				      rand_vec(rng, d_ff_exp * d_model * n_experts, s * 2.0f));
+		w.add_tensor_f32(p + "ffn_gate_inp_shexp.weight", {d_model}, rand_vec(rng, d_model, 0.2f));
+		w.add_matrix_quant(p + "ffn_gate_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_up_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_down_shexp.weight", d_ff_sh, d_model, GgmlType::Q8_0,
+				   rand_vec(rng, d_ff_sh * d_model, s * 2.0f));
+	};
+
+	for (uint32_t l = 0; l < n_trunk + n_mtp; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(p + "attn_norm.weight", {d_model}, norm_vec(rng, d_model));
+		w.add_tensor_f32(p + "post_attention_norm.weight", {d_model}, norm_vec(rng, d_model));
+
+		if (l < 3) {
+			w.add_matrix_quant(p + "attn_qkv.weight", d_model, ssm_qkv_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * ssm_qkv_dim, s));
+			w.add_matrix_quant(p + "attn_gate.weight", d_model, ssm_inner, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * ssm_inner, s));
+			w.add_matrix_quant(p + "ssm_alpha.weight", d_model, ssm_vh, GgmlType::F32,
+					   rand_vec(rng, d_model * ssm_vh, s));
+			w.add_matrix_quant(p + "ssm_beta.weight", d_model, ssm_vh, GgmlType::F32,
+					   rand_vec(rng, d_model * ssm_vh, s));
+			w.add_tensor_f32(p + "ssm_dt.bias", {ssm_vh}, rand_vec(rng, ssm_vh, 0.2f));
+			std::vector<float> ssm_a(ssm_vh);
+			for (uint32_t h = 0; h < ssm_vh; h++)
+				ssm_a[h] = -0.35f - 0.12f * static_cast<float>(h);
+			w.add_tensor_f32(p + "ssm_a", {ssm_vh}, ssm_a);
+			w.add_tensor_f32(p + "ssm_conv1d.weight", {conv_k, ssm_qkv_dim},
+					 rand_vec(rng, conv_k * ssm_qkv_dim, 0.3f));
+			w.add_tensor_f32(p + "ssm_norm.weight", {ssm_vd}, norm_vec(rng, ssm_vd));
+			w.add_matrix_quant(p + "ssm_out.weight", ssm_inner, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, ssm_inner * d_model, s * 2.0f));
+		} else {
+			w.add_tensor_f32(p + "attn_q_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_tensor_f32(p + "attn_k_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_matrix_quant(p + "attn_q.weight", d_model, 2 * n_heads * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * 2 * n_heads * head_dim, s));
+			w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, n_heads * head_dim * d_model, s * 2.0f));
+		}
+		if (l == n_trunk) {
+			w.add_matrix_quant(p + "nextn.eh_proj.weight", 2 * d_model, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, 2 * d_model * d_model, s));
+			w.add_tensor_f32(p + "nextn.enorm.weight", {d_model}, norm_vec(rng, d_model));
+			w.add_tensor_f32(p + "nextn.hnorm.weight", {d_model}, norm_vec(rng, d_model));
+			w.add_tensor_f32(p + "nextn.shared_head_norm.weight", {d_model}, norm_vec(rng, d_model));
+		}
+		add_moe_ffn(p);
+	}
+
+	std::string path = "/tmp/cinder_parity_qwen35moe_" + std::to_string(getpid()) + "_" +
+			   (flip_head ? "draft" : "target") + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+static void test_qwen35moe_all_modes()
+{
+	std::string target_path = write_synthetic_qwen35moe(1337u, false);
+	std::string draft_path  = write_synthetic_qwen35moe(1337u, true);
+	const std::vector<int32_t> prompt = {4, 15, 22, 9, 48, 12, 33};
+
+	EngineOptions base;
+	base.model_path    = target_path;
+	base.context_len   = 128;
+	base.max_tokens    = 8;
+	base.prefill_chunk = 4;
+	base.temperature   = 0.0f;
+	base.dump_logits   = true;
+
+	EngineOptions cpu_opts = base;
+	cpu_opts.mode = ExecMode::SingleCpu;
+	EngineOptions mtl_opts = base;
+	mtl_opts.mode = ExecMode::SingleMetal;
+
+	RunStats cpu_st, mtl_st;
+	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen35moe SingleCpu");
+	run_engine_or_fail(mtl_opts, prompt, mtl_st, "qwen35moe SingleMetal");
+
+	float err_single = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
+	std::printf("[PASS] qwen35moe SingleCpu vs SingleMetal: max_logit_err=%.3e gen=%u\n",
+		    err_single, mtl_st.generated_tokens);
+	if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids) || err_single >= 1e-3f)
+		fail("qwen35moe SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+
+	/* LayerSplit */
+	{
+		EngineOptions ls = base;
+		ls.mode        = ExecMode::LayerSplit;
+		ls.split_layer = 2;
+		ls.first_gpu   = GpuChoice::Cpu;
+		ls.second_gpu  = GpuChoice::Metal;
+		ls.wire_f32    = true;
+		RunStats ls_st;
+		run_engine_or_fail(ls, prompt, ls_st, "qwen35moe LayerSplit");
+		float err_ls = max_abs_diff(mtl_st.last_logits, ls_st.last_logits);
+		std::printf("[PASS] qwen35moe LayerSplit(f32): max_logit_err=%.3e\n", err_ls);
+		if (!tokens_equal(mtl_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
+			fail("qwen35moe LayerSplit mismatch");
+	}
+
+	/* ExpertSplit (both directions: Metal trunk + Cpu worker, and Cpu trunk + Metal worker; f32 & f16 wire) */
+	for (int cfg_i = 0; cfg_i < 3; cfg_i++) {
+		EngineOptions es = base;
+		es.mode         = ExecMode::ExpertSplit;
+		es.first_gpu    = (cfg_i == 2) ? GpuChoice::Cpu : GpuChoice::Metal;
+		es.second_gpu   = (cfg_i == 2) ? GpuChoice::Metal : GpuChoice::Cpu;
+		es.expert_ratio = 0.375f; /* 3 of 8 experts on worker */
+		es.wire_f32     = (cfg_i != 1);
+
+		RunStats es_st;
+		std::string lbl = cfg_i == 0 ? "qwen35moe ExpertSplit(Mtl+Cpu,f32)"
+				: cfg_i == 1 ? "qwen35moe ExpertSplit(Mtl+Cpu,f16)"
+					     : "qwen35moe ExpertSplit(Cpu+Mtl,f32)";
+		run_engine_or_fail(es, prompt, es_st, lbl);
+
+		float err_es = max_abs_diff(mtl_st.last_logits, es_st.last_logits);
+		float tol    = es.wire_f32 ? 1e-3f : 5e-3f;
+		std::printf("[PASS] %s: max_logit_err=%.3e active=%llu skip=%llu\n",
+			    lbl.c_str(), err_es,
+			    static_cast<unsigned long long>(es_st.expert_split_active_layers),
+			    static_cast<unsigned long long>(es_st.expert_split_skip_layers));
+		if (!tokens_equal(mtl_st.generated_ids, es_st.generated_ids) || err_es >= tol)
+			fail(lbl + " mismatch: " + std::to_string(err_es));
+		if (es_st.expert_split_active_layers == 0)
+			fail(lbl + " expected expert_split_active_layers > 0");
+	}
+
+	/* Zero-Replay Speculative (forced rejection!) */
+	{
+		EngineOptions sp = base;
+		sp.mode             = ExecMode::Speculative;
+		sp.draft_mode       = DraftMode::External;
+		sp.draft_model_path = draft_path;
+		sp.draft_gpu        = GpuChoice::Cpu;
+		sp.target_gpu       = GpuChoice::Metal;
+		sp.draft_tokens     = 4;
+		RunStats sp_st;
+		run_engine_or_fail(sp, prompt, sp_st, "qwen35moe ZeroReplaySpec(reject)");
+		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		std::printf("[PASS] qwen35moe ZeroReplaySpec(reject): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
+			    static_cast<unsigned long long>(sp_st.spec_drafted),
+			    static_cast<unsigned long long>(sp_st.spec_accepted));
+		if (!sp_st.spec_zero_replay)
+			fail("qwen35moe expected spec_zero_replay == true");
+		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			fail("qwen35moe ZeroReplaySpec(reject) mismatch");
+		if (sp_st.spec_accepted >= sp_st.spec_drafted)
+			fail("qwen35moe ZeroReplaySpec(reject) expected forced rejections");
+	}
+
+	/* Native Embedded MTP Speculative (Cpu MTP drafter -> Metal trunk target) */
+	{
+		EngineOptions sp = base;
+		sp.mode         = ExecMode::Speculative;
+		sp.draft_mode   = DraftMode::Mtp;
+		sp.draft_gpu    = GpuChoice::Cpu;
+		sp.target_gpu   = GpuChoice::Metal;
+		sp.draft_tokens = 3;
+		RunStats sp_st;
+		run_engine_or_fail(sp, prompt, sp_st, "qwen35moe NativeMTP(Cpu->Metal)");
+		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		std::printf("[PASS] qwen35moe NativeMTP(Cpu->Metal): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
+			    static_cast<unsigned long long>(sp_st.spec_drafted),
+			    static_cast<unsigned long long>(sp_st.spec_accepted));
+		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			fail("qwen35moe NativeMTP mismatch");
+		if (sp_st.spec_drafted == 0)
+			fail("qwen35moe NativeMTP expected drafted > 0");
+	}
+
+	unlink(target_path.c_str());
+	unlink(draft_path.c_str());
+}
+
+static std::string write_synthetic_qwen4exp(uint32_t seed, bool flip_head = false)
+{
+	const uint32_t vocab        = 64;
+	const uint32_t n_layers     = 4; /* 0,1,2 Linear (layer 1 has PLE), 3 Full + QSA */
+	const uint32_t d_model      = 256;
+	const uint32_t hc_mult      = 4;
+	const uint32_t hc_dim       = d_model * hc_mult; /* 1024 */
+	const uint32_t hc_lr        = 64;
+	const uint32_t n_experts    = 8;
+	const uint32_t top_k        = 2;
+	const uint32_t d_ff_exp     = 160; /* non-multiple of 256 -> Q5_1 just like real Flash-Next (640)! */
+	const uint32_t d_ff_sh      = 160;
+	const uint32_t n_heads      = 4;
+	const uint32_t n_kv         = 2;
+	const uint32_t head_dim     = 64;
+	const uint32_t rotary_dim   = 32;
+	const uint32_t conv_k       = 4;
+	const uint32_t ssm_kh       = 2;
+	const uint32_t ssm_vh       = 4;
+	const uint32_t ssm_kd       = 64;
+	const uint32_t ssm_vd       = 64;
+	const uint32_t ssm_inner    = ssm_vh * ssm_vd;
+	const uint32_t ssm_qkv_dim  = 2 * ssm_kh * ssm_kd + ssm_inner;
+	const uint32_t idx_nh       = 2;
+	const uint32_t idx_hd       = 64;
+	const uint32_t idx_topk     = 4; /* small so prompt_len=9 triggers sparse QSA! */
+	const uint32_t idx_kpool    = 2;
+	const uint32_t ple_ngram    = 3;
+	const uint32_t ple_hpg      = 2;
+	const uint32_t ple_nh       = (ple_ngram - 1) * ple_hpg; /* 4 */
+	const uint32_t ple_hd       = 32;
+	const uint32_t ple_emb_dim  = ple_nh * ple_hd; /* 128 */
+	const uint32_t ple_ck       = 4;
+	const uint32_t ple_rows     = 256;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", "qwen4exp");
+	w.add_u32("qwen4exp.block_count", n_layers);
+	w.add_u32("qwen4exp.embedding_length", d_model);
+	w.add_u32("qwen4exp.expert_count", n_experts);
+	w.add_u32("qwen4exp.expert_used_count", top_k);
+	w.add_u32("qwen4exp.expert_feed_forward_length", d_ff_exp);
+	w.add_u32("qwen4exp.expert_shared_feed_forward_length", d_ff_sh);
+	w.add_u32("qwen4exp.attention.head_count", n_heads);
+	w.add_u32("qwen4exp.attention.head_count_kv", n_kv);
+	w.add_u32("qwen4exp.attention.key_length", head_dim);
+	w.add_u32("qwen4exp.rope.dimension_count", rotary_dim);
+	w.add_u32("qwen4exp.full_attention_interval", 4);
+	w.add_u32("qwen4exp.ssm.conv_kernel", conv_k);
+	w.add_u32("qwen4exp.ssm.state_size", ssm_kd);
+	w.add_u32("qwen4exp.ssm.group_count", ssm_kh);
+	w.add_u32("qwen4exp.ssm.time_step_rank", ssm_vh);
+	w.add_u32("qwen4exp.ssm.inner_size", ssm_inner);
+	w.add_u32("qwen4exp.hyper_connection.count", hc_mult);
+	w.add_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+	w.add_u32("qwen4exp.attention.indexer.head_count", idx_nh);
+	w.add_u32("qwen4exp.attention.indexer.key_length", idx_hd);
+	w.add_u32("qwen4exp.attention.indexer.top_k", idx_topk);
+	w.add_u32_array("qwen4exp.attention.compress_ratios", {0u, 0u, 0u, idx_kpool});
+	w.add_u32_array("qwen4exp.ple.layers", {1u});
+	w.add_u32("qwen4exp.ple.ngram_size", ple_ngram);
+	w.add_u32("qwen4exp.ple.heads_per_ngram", ple_hpg);
+	w.add_u32("qwen4exp.ple.conv_kernel", ple_ck);
+	w.add_u32("qwen4exp.ple.eos_token_id", 1u);
+	w.add_u32("qwen4exp.ple.image_token_id", 2u);
+	w.add_u32("qwen4exp.embedding_length_per_layer_input", ple_hd);
+	w.add_u64_array("qwen4exp.ple.layer_multipliers", {23703573157769ull, 20109073645365ull, 8052911324071ull});
+	w.add_u64_array("qwen4exp.ple.head_offsets", {0ull, 61ull, 120ull, 181ull});
+	w.add_u64_array("qwen4exp.ple.head_vocab_sizes", {61ull, 59ull, 61ull, 67ull});
+	w.add_u32("qwen4exp.context_length", 512);
+	w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1);
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
+	const float shc = 1.0f / std::sqrt(static_cast<float>(hc_dim));
+	w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, 0.30f));
+	auto head_norm = norm_vec(rng, hc_dim);
+	if (flip_head) {
+		for (float &x : head_norm)
+			x = -x;
+	}
+	w.add_tensor_f32("output_hc_norm.weight", {hc_dim}, head_norm);
+	w.add_matrix_quant("output_hc_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+	w.add_matrix_quant("output_hc_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+	w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, s * 2.0f));
+	w.add_matrix_quant("per_layer_token_embd.weight", ple_hd, ple_rows, GgmlType::IQ4_NL,
+			   rand_vec(rng, ple_hd * ple_rows, 0.25f));
+
+	for (uint32_t l = 0; l < n_layers; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(p + "hc_attn_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+		w.add_matrix_quant(p + "hc_attn_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+		w.add_matrix_quant(p + "hc_attn_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+		w.add_matrix_quant(p + "hc_attn_inject.weight", hc_dim, hc_mult, GgmlType::F32, rand_vec(rng, hc_dim * hc_mult, shc));
+
+		w.add_tensor_f32(p + "hc_ffn_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+		w.add_matrix_quant(p + "hc_ffn_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+		w.add_matrix_quant(p + "hc_ffn_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+		w.add_matrix_quant(p + "hc_ffn_inject.weight", hc_dim, hc_mult, GgmlType::F32, rand_vec(rng, hc_dim * hc_mult, shc));
+
+		if (l == 1) {
+			w.add_matrix_quant(p + "ple_key.weight", ple_emb_dim, hc_dim, GgmlType::Q8_0,
+					   rand_vec(rng, ple_emb_dim * hc_dim, s));
+			w.add_matrix_quant(p + "ple_value.weight", ple_emb_dim, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, ple_emb_dim * d_model, s));
+			w.add_tensor_f32(p + "ple_norm_key.weight", {hc_dim}, norm_vec(rng, hc_dim));
+			w.add_tensor_f32(p + "ple_norm_query.weight", {hc_dim}, norm_vec(rng, hc_dim));
+			w.add_tensor_f32(p + "ple_norm_conv.weight", {hc_dim}, norm_vec(rng, hc_dim));
+			w.add_tensor_f32(p + "ple_conv1d.weight", {ple_ck, hc_dim}, rand_vec(rng, ple_ck * hc_dim, 0.25f));
+		}
+
+		if (l < 3) {
+			w.add_matrix_quant(p + "attn_qkv.weight", d_model, ssm_qkv_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * ssm_qkv_dim, s));
+			w.add_matrix_quant(p + "attn_gate.weight", d_model, ssm_inner, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * ssm_inner, s));
+			w.add_matrix_quant(p + "ssm_alpha.weight", d_model, ssm_vh, GgmlType::F32,
+					   rand_vec(rng, d_model * ssm_vh, s));
+			w.add_matrix_quant(p + "ssm_beta.weight", d_model, ssm_vh, GgmlType::F32,
+					   rand_vec(rng, d_model * ssm_vh, s));
+			w.add_tensor_f32(p + "ssm_dt.bias", {ssm_vh}, rand_vec(rng, ssm_vh, 0.2f));
+			std::vector<float> ssm_a(ssm_vh);
+			for (uint32_t h = 0; h < ssm_vh; h++)
+				ssm_a[h] = -0.35f - 0.12f * static_cast<float>(h);
+			w.add_tensor_f32(p + "ssm_a", {ssm_vh}, ssm_a);
+			w.add_tensor_f32(p + "ssm_conv1d.weight", {conv_k, ssm_qkv_dim},
+					 rand_vec(rng, conv_k * ssm_qkv_dim, 0.3f));
+			w.add_tensor_f32(p + "ssm_norm.weight", {ssm_vd}, norm_vec(rng, ssm_vd));
+			w.add_matrix_quant(p + "ssm_out.weight", ssm_inner, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, ssm_inner * d_model, s * 2.0f));
+		} else {
+			w.add_tensor_f32(p + "attn_q_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_tensor_f32(p + "attn_k_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_matrix_quant(p + "attn_q.weight", d_model, 2 * n_heads * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * 2 * n_heads * head_dim, s));
+			w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, n_heads * head_dim * d_model, s * 2.0f));
+			/* QSA Indexer */
+			w.add_matrix_quant(p + "indexer.q_proj.weight", d_model, idx_nh * idx_hd, GgmlType::BF16,
+					   rand_vec(rng, d_model * idx_nh * idx_hd, s));
+			w.add_matrix_quant(p + "indexer.k_proj.weight", d_model, idx_hd, GgmlType::BF16,
+					   rand_vec(rng, d_model * idx_hd, s));
+			w.add_tensor_f32(p + "indexer.q_norm.weight", {idx_hd}, norm_vec(rng, idx_hd));
+			w.add_tensor_f32(p + "indexer.k_norm.weight", {idx_hd}, norm_vec(rng, idx_hd));
+		}
+
+		/* MoE FFN with Q5_1 down_exps (just like real Flash-Next ne0=640!) */
+		w.add_matrix_quant(p + "ffn_gate_inp.weight", d_model, n_experts, GgmlType::F32,
+				   rand_vec(rng, d_model * n_experts, 0.25f));
+		w.add_tensor_3d_quant(p + "ffn_gate_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+				      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		w.add_tensor_3d_quant(p + "ffn_up_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+				      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		w.add_tensor_3d_quant(p + "ffn_down_exps.weight", d_ff_exp, d_model, n_experts, GgmlType::Q5_1,
+				      rand_vec(rng, d_ff_exp * d_model * n_experts, s * 2.0f));
+		w.add_tensor_f32(p + "ffn_gate_inp_shexp.weight", {d_model}, rand_vec(rng, d_model, 0.2f));
+		w.add_matrix_quant(p + "ffn_gate_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_up_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_down_shexp.weight", d_ff_sh, d_model, GgmlType::Q8_0,
+				   rand_vec(rng, d_ff_sh * d_model, s * 2.0f));
+	}
+
+	std::string path = "/tmp/cinder_parity_qwen4exp_" + std::to_string(getpid()) + "_" +
+			   (flip_head ? "draft" : "target") + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+static void test_qwen4exp_all_modes()
+{
+	std::string target_path = write_synthetic_qwen4exp(4242u, false);
+	std::string draft_path  = write_synthetic_qwen4exp(4242u, true);
+	/* 9 tokens > indexer_top_k (4) so sparse QSA block selection actively fires! */
+	const std::vector<int32_t> prompt = {5, 19, 31, 7, 42, 13, 28, 3, 55};
+
+	EngineOptions base;
+	base.model_path    = target_path;
+	base.context_len   = 128;
+	base.max_tokens    = 6;
+	base.prefill_chunk = 5;
+	base.temperature   = 0.0f;
+	base.dump_logits   = true;
+
+	EngineOptions cpu_opts = base;
+	cpu_opts.mode = ExecMode::SingleCpu;
+	EngineOptions mtl_opts = base;
+	mtl_opts.mode = ExecMode::SingleMetal;
+
+	RunStats cpu_st, mtl_st;
+	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen4exp SingleCpu");
+	run_engine_or_fail(mtl_opts, prompt, mtl_st, "qwen4exp SingleMetal");
+
+	float err_single = max_abs_diff(cpu_st.last_logits, mtl_st.last_logits);
+	std::printf("[PASS] qwen4exp SingleCpu vs SingleMetal (mHC+QSA+PLE+MoE): max_logit_err=%.3e gen=%u\n",
+		    err_single, mtl_st.generated_tokens);
+	if (!tokens_equal(cpu_st.generated_ids, mtl_st.generated_ids) || err_single >= 1e-3f)
+		fail("qwen4exp SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+
+	/* LayerSplit (4x mHC hidden transfer!) */
+	{
+		EngineOptions ls = base;
+		ls.mode        = ExecMode::LayerSplit;
+		ls.split_layer = 2;
+		ls.first_gpu   = GpuChoice::Cpu;
+		ls.second_gpu  = GpuChoice::Metal;
+		ls.wire_f32    = true;
+		RunStats ls_st;
+		run_engine_or_fail(ls, prompt, ls_st, "qwen4exp LayerSplit(4x mHC)");
+		float err_ls = max_abs_diff(mtl_st.last_logits, ls_st.last_logits);
+		std::printf("[PASS] qwen4exp LayerSplit(4x mHC,f32): max_logit_err=%.3e\n", err_ls);
+		if (!tokens_equal(mtl_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
+			fail("qwen4exp LayerSplit mismatch: " + std::to_string(err_ls));
+	}
+
+	/* ExpertSplit (Metal trunk + Cpu worker on qwen4exp mHC+PLE+QSA+MoE) */
+	{
+		EngineOptions es = base;
+		es.mode         = ExecMode::ExpertSplit;
+		es.first_gpu    = GpuChoice::Metal;
+		es.second_gpu   = GpuChoice::Cpu;
+		es.expert_ratio = 0.375f;
+		es.wire_f32     = true;
+		RunStats es_st;
+		run_engine_or_fail(es, prompt, es_st, "qwen4exp ExpertSplit(Mtl+Cpu)");
+		float err_es = max_abs_diff(mtl_st.last_logits, es_st.last_logits);
+		std::printf("[PASS] qwen4exp ExpertSplit(Mtl+Cpu,f32): max_logit_err=%.3e active=%llu\n",
+			    err_es, static_cast<unsigned long long>(es_st.expert_split_active_layers));
+		if (!tokens_equal(mtl_st.generated_ids, es_st.generated_ids) || err_es >= 1e-3f)
+			fail("qwen4exp ExpertSplit mismatch: " + std::to_string(err_es));
+	}
+
+	/* PrefillDecode (Cpu -> Metal: exports KV + QSA keys + DeltaNet + PLE conv state!) */
+	{
+		EngineOptions pd = base;
+		pd.mode          = ExecMode::PrefillDecode;
+		pd.prefill_gpu   = GpuChoice::Cpu;
+		pd.decode_gpu    = GpuChoice::Metal;
+		pd.prefill_chunk = 16;
+		RunStats pd_st;
+		run_engine_or_fail(pd, prompt, pd_st, "qwen4exp PrefillDecode(Cpu->Metal)");
+		float err_pd = max_abs_diff(mtl_st.last_logits, pd_st.last_logits);
+		std::printf("[PASS] qwen4exp PrefillDecode(Cpu->Metal): max_logit_err=%.3e state_bytes=%zu\n",
+			    err_pd, pd_st.state_transfer_bytes);
+		if (!tokens_equal(mtl_st.generated_ids, pd_st.generated_ids) || err_pd >= 1e-3f)
+			fail("qwen4exp PrefillDecode mismatch: " + std::to_string(err_pd));
+	}
+
+	/* Zero-Replay Speculative (forced rejection verifying BOTH DeltaNet + PLE dilated-conv rollback!) */
+	{
+		EngineOptions sp = base;
+		sp.mode             = ExecMode::Speculative;
+		sp.draft_mode       = DraftMode::External;
+		sp.draft_model_path = draft_path;
+		sp.draft_gpu        = GpuChoice::Cpu;
+		sp.target_gpu       = GpuChoice::Metal;
+		sp.draft_tokens     = 3;
+		RunStats sp_st;
+		run_engine_or_fail(sp, prompt, sp_st, "qwen4exp ZeroReplaySpec(PLE+GDN rollback)");
+		float err_sp = max_abs_diff(mtl_st.last_logits, sp_st.last_logits);
+		std::printf("[PASS] qwen4exp ZeroReplaySpec(PLE+GDN): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
+			    static_cast<unsigned long long>(sp_st.spec_drafted),
+			    static_cast<unsigned long long>(sp_st.spec_accepted));
+		if (!sp_st.spec_zero_replay)
+			fail("qwen4exp expected spec_zero_replay == true");
+		if (!tokens_equal(mtl_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			fail("qwen4exp ZeroReplaySpec mismatch: " + std::to_string(err_sp));
+		if (sp_st.spec_accepted >= sp_st.spec_drafted)
+			fail("qwen4exp ZeroReplaySpec expected forced rejections");
+	}
+
+	unlink(target_path.c_str());
+	unlink(draft_path.c_str());
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1400,6 +2103,8 @@ int main(int argc, char **argv)
 		test_llama_and_qwen2_arches();
 		test_qwen35_hybrid_all_modes();
 		test_hardening_and_telemetry();
+		test_qwen35moe_all_modes();
+		test_qwen4exp_all_modes();
 	} catch (const std::exception &e) {
 		std::fprintf(stderr, "FAIL: %s\n", e.what());
 		return 1;

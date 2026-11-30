@@ -1,8 +1,8 @@
 /*
- * Cinder Stage 2b.1: engine/ggml_dequant.cpp
+ * Cinder Stage 2b.1 / 2b.2: engine/ggml_dequant.cpp
  *
- * Shared GGML dequantization (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K) and
- * tensor validation helpers.
+ * Shared GGML dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K,
+ * Q5_K, Q6_K, IQ4_NL) and tensor validation helpers.
  */
 
 #include "ggml_dequant.h"
@@ -29,6 +29,79 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 		for (uint64_t i = 0; i < ne0; i++)
 			out[i] = bf16_to_f32(read_u16_le(row_ptr + i * 2u));
 		return;
+
+	case GgmlType::Q4_0: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const int q0 = static_cast<int>(qs[l] & 0x0Fu) - 8;
+				const int q1 = static_cast<int>(qs[l] >> 4) - 8;
+				dst[l]      = d * static_cast<float>(q0);
+				dst[l + 16] = d * static_cast<float>(q1);
+			}
+		}
+		return;
+	}
+
+	case GgmlType::Q5_0: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 22u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint32_t qh = read_u32_le(blk + 2u);
+			const uint8_t *qs = blk + 6u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
+				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
+				const int q0 = static_cast<int>((qs[l] & 0x0Fu) | xh0) - 16;
+				const int q1 = static_cast<int>((qs[l] >> 4) | xh1) - 16;
+				dst[l]      = d * static_cast<float>(q0);
+				dst[l + 16] = d * static_cast<float>(q1);
+			}
+		}
+		return;
+	}
+
+	case GgmlType::Q5_1: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 24u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const float m = f16_to_f32(read_u16_le(blk + 2u));
+			const uint32_t qh = read_u32_le(blk + 4u);
+			const uint8_t *qs = blk + 8u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
+				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
+				const uint32_t q0 = (qs[l] & 0x0Fu) | xh0;
+				const uint32_t q1 = (qs[l] >> 4) | xh1;
+				dst[l]      = d * static_cast<float>(q0) + m;
+				dst[l + 16] = d * static_cast<float>(q1) + m;
+			}
+		}
+		return;
+	}
+
+	case GgmlType::IQ4_NL: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				dst[l]      = d * static_cast<float>(kvalues_iq4nl[qs[l] & 0x0Fu]);
+				dst[l + 16] = d * static_cast<float>(kvalues_iq4nl[qs[l] >> 4]);
+			}
+		}
+		return;
+	}
 
 	case GgmlType::Q8_0: {
 		const uint64_t nb = ne0 / 32u;

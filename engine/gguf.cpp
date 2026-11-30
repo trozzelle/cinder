@@ -1,14 +1,16 @@
 /*
- * Cinder Stage 2b.1: engine/gguf.cpp
+ * Cinder Stage 2b.1 / 2b.2: engine/gguf.cpp
  *
- * Zero-dependency, mmap-backed GGUF v2/v3 reader and ModelConfig parser for
- * Llama, Qwen2, Qwen3, and Qwen3.5/3.6 hybrid Gated DeltaNet checkpoints.
+ * Zero-dependency, mmap-backed single- and multi-shard GGUF v2/v3 reader and
+ * ModelConfig parser for Llama, Qwen2, Qwen3, Qwen3.5/3.6 (dense + MoE), and
+ * Qwen3.8-Flash-Next (qwen4exp) checkpoints.
  */
 #include "gguf.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -400,10 +402,13 @@ GgmlType decode_ggml_type(uint32_t raw)
 	case 0:  return GgmlType::F32;
 	case 1:  return GgmlType::F16;
 	case 2:  return GgmlType::Q4_0;
+	case 6:  return GgmlType::Q5_0;
+	case 7:  return GgmlType::Q5_1;
 	case 8:  return GgmlType::Q8_0;
 	case 12: return GgmlType::Q4_K;
 	case 13: return GgmlType::Q5_K;
 	case 14: return GgmlType::Q6_K;
+	case 20: return GgmlType::IQ4_NL;
 	case 30: return GgmlType::BF16;
 	default: return GgmlType::Unknown;
 	}
@@ -427,8 +432,6 @@ bool raw_ggml_row_nbytes(uint32_t raw, uint64_t ne0, size_t &out_bytes)
 	} else {
 		switch (raw) {
 		case 3:  bs = 32;  ts = 20;  break; /* Q4_1 */
-		case 6:  bs = 32;  ts = 22;  break; /* Q5_0 */
-		case 7:  bs = 32;  ts = 24;  break; /* Q5_1 */
 		case 9:  bs = 32;  ts = 36;  break; /* Q8_1 */
 		case 10: bs = 256; ts = 84;  break; /* Q2_K */
 		case 11: bs = 256; ts = 110; break; /* Q3_K */
@@ -467,11 +470,123 @@ bool align_up_checked(size_t value, size_t alignment, size_t &out)
 	return true;
 }
 
-bool is_model_tensor_name(const std::string &name, uint32_t n_layers)
+struct ShardPathInfo {
+	std::string prefix;
+	std::string suffix_after_idx;
+	uint32_t    shard_idx_1based = 0;
+	uint32_t    shard_total      = 0;
+	size_t      idx_width        = 5;
+};
+
+bool parse_u32_digits(const std::string &s, size_t start, size_t end, uint32_t &out)
+{
+	if (start >= end)
+		return false;
+	uint64_t val = 0;
+	for (size_t i = start; i < end; i++) {
+		char c = s[i];
+		if (c < '0' || c > '9')
+			return false;
+		val = val * 10u + static_cast<uint64_t>(c - '0');
+		if (val > std::numeric_limits<uint32_t>::max())
+			return false;
+	}
+	out = static_cast<uint32_t>(val);
+	return true;
+}
+
+/* Parse standard GGUF multi-shard naming: <prefix>-XXXXX-of-YYYYY.gguf */
+bool parse_shard_path(const std::string &path, ShardPathInfo &info)
+{
+	const std::string ext = ".gguf";
+	const std::string sep = "-of-";
+	if (path.size() <= ext.size() + sep.size() + 3)
+		return false;
+	if (path.compare(path.size() - ext.size(), ext.size(), ext) != 0)
+		return false;
+
+	size_t total_end = path.size() - ext.size();
+	size_t total_start = total_end;
+	while (total_start > 0 && path[total_start - 1] >= '0' && path[total_start - 1] <= '9')
+		total_start--;
+	if (total_start == total_end)
+		return false;
+
+	if (total_start < sep.size() + 2)
+		return false;
+	size_t sep_pos = total_start - sep.size();
+	if (path.compare(sep_pos, sep.size(), sep) != 0)
+		return false;
+
+	size_t idx_end = sep_pos;
+	size_t idx_start = idx_end;
+	while (idx_start > 0 && path[idx_start - 1] >= '0' && path[idx_start - 1] <= '9')
+		idx_start--;
+	if (idx_start == idx_end || idx_start == 0 || path[idx_start - 1] != '-')
+		return false;
+
+	uint32_t shard_idx = 0;
+	uint32_t shard_total = 0;
+	if (!parse_u32_digits(path, idx_start, idx_end, shard_idx) ||
+	    !parse_u32_digits(path, total_start, total_end, shard_total))
+		return false;
+	if (shard_idx == 0 || shard_total == 0 || shard_idx > shard_total)
+		return false;
+
+	info.prefix = path.substr(0, idx_start - 1);
+	info.suffix_after_idx = path.substr(sep_pos);
+	info.shard_idx_1based = shard_idx;
+	info.shard_total = shard_total;
+	info.idx_width = idx_end - idx_start;
+	return true;
+}
+
+std::string make_shard_path(const ShardPathInfo &info, uint32_t idx_1based)
+{
+	char buf[32];
+	int width = static_cast<int>(std::min<size_t>(info.idx_width, 16u));
+	std::snprintf(buf, sizeof(buf), "%0*u", width, idx_1based);
+	return info.prefix + "-" + buf + info.suffix_after_idx;
+}
+
+bool meta_entry_to_u32(const GgufMetaEntry &e, uint32_t &out)
+{
+	switch (e.type) {
+	case GgufValType::Uint8:
+	case GgufValType::Uint16:
+	case GgufValType::Uint32:
+	case GgufValType::Uint64:
+		if (e.u64 > std::numeric_limits<uint32_t>::max())
+			return false;
+		out = static_cast<uint32_t>(e.u64);
+		return true;
+	case GgufValType::Int8:
+	case GgufValType::Int16:
+	case GgufValType::Int32:
+	case GgufValType::Int64:
+		if (e.i64 < 0 ||
+		    static_cast<uint64_t>(e.i64) > std::numeric_limits<uint32_t>::max())
+			return false;
+		out = static_cast<uint32_t>(e.i64);
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool is_model_tensor_name(const std::string &name, uint32_t total_blocks)
 {
 	if (name == "token_embd.weight" ||
 	    name == "output_norm.weight" ||
-	    name == "output.weight")
+	    name == "output.weight" ||
+	    name == "output_hc_norm.weight" ||
+	    name == "output_hc_down.weight" ||
+	    name == "output_hc_up.weight" ||
+	    name == "hc_head_norm.weight" ||
+	    name == "hc_head_down.weight" ||
+	    name == "hc_head_up.weight" ||
+	    name == "per_layer_token_embd.weight" ||
+	    name == "per_layer_tok_embd.weight")
 		return true;
 
 	if (name.rfind("blk.", 0) == 0) {
@@ -486,7 +601,7 @@ bool is_model_tensor_name(const std::string &name, uint32_t n_layers)
 					break;
 				}
 				layer = layer * 10 + static_cast<uint64_t>(c - '0');
-				if (layer >= n_layers) {
+				if (layer >= total_blocks) {
 					ok = false;
 					break;
 				}
@@ -507,15 +622,14 @@ GgufFile::~GgufFile()
 
 void GgufFile::close()
 {
-	if (mapped_ != nullptr) {
-		::munmap(mapped_, file_size_);
-		mapped_ = nullptr;
+	for (ShardMapping &s : shards_) {
+		if (s.mapped != nullptr)
+			::munmap(s.mapped, s.size);
+		if (s.fd >= 0)
+			::close(s.fd);
 	}
-	if (fd_ >= 0) {
-		::close(fd_);
-		fd_ = -1;
-	}
-	file_size_ = 0;
+	shards_.clear();
+	total_file_size_ = 0;
 	version_ = 0;
 	alignment_ = 32;
 	meta_.clear();
@@ -523,10 +637,10 @@ void GgufFile::close()
 	tensor_index_.clear();
 }
 
-int GgufFile::open(const std::string &path, std::string *err)
+int GgufFile::open_single_shard(const std::string &path,
+				bool load_metadata,
+				std::string *err)
 {
-	close();
-
 	int fd = ::open(path.c_str(), O_RDONLY);
 	if (fd < 0) {
 		int e = errno ? errno : EIO;
@@ -556,6 +670,12 @@ int GgufFile::open(const std::string &path, std::string *err)
 	}
 
 	size_t fsize = static_cast<size_t>(st.st_size);
+	if (fsize > std::numeric_limits<size_t>::max() - total_file_size_) {
+		::close(fd);
+		set_err(err, "GGUF total mapped size overflow on '" + path + "'");
+		return -EOVERFLOW;
+	}
+
 	void *ptr = ::mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
 	if (ptr == MAP_FAILED) {
 		int e = errno ? errno : ENOMEM;
@@ -564,11 +684,11 @@ int GgufFile::open(const std::string &path, std::string *err)
 		return -e;
 	}
 
-	fd_ = fd;
-	mapped_ = static_cast<uint8_t *>(ptr);
-	file_size_ = fsize;
+	uint8_t *mapped = static_cast<uint8_t *>(ptr);
+	shards_.push_back(ShardMapping{fd, mapped, fsize});
+	total_file_size_ += fsize;
 
-	BufReader r(mapped_, file_size_);
+	BufReader r(mapped, fsize);
 
 	uint32_t magic = 0;
 	uint32_t ver = 0;
@@ -576,73 +696,85 @@ int GgufFile::open(const std::string &path, std::string *err)
 	uint64_t n_kv = 0;
 	if (!r.read_pod(magic) || !r.read_pod(ver) ||
 	    !r.read_pod(n_tensors) || !r.read_pod(n_kv)) {
-		set_err(err, "truncated GGUF header");
-		close();
+		set_err(err, "truncated GGUF header in '" + path + "'");
 		return -EOVERFLOW;
 	}
 
 	if (magic != kGgufMagic) {
 		set_err(err, "invalid GGUF magic (expected 0x46554747 'GGUF')");
-		close();
 		return -EINVAL;
 	}
 	if (ver != 2u && ver != 3u) {
 		set_err(err, "unsupported GGUF version " + std::to_string(ver) +
 			     " (expected 2 or 3)");
-		close();
 		return -EINVAL;
 	}
-	version_ = ver;
+	if (load_metadata) {
+		version_ = ver;
+	}
 
 	if (n_kv > r.remaining() / 12) {
 		set_err(err, "GGUF KV count exceeds file bounds");
-		close();
 		return -EOVERFLOW;
 	}
 	if (n_tensors > r.remaining() / 24) {
 		set_err(err, "GGUF tensor count exceeds file bounds");
-		close();
 		return -EOVERFLOW;
 	}
 
-	meta_.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull)));
+	size_t shard_align = 32;
+	if (load_metadata) {
+		meta_.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull)));
+	}
 	for (uint64_t i = 0; i < n_kv; i++) {
 		std::string key;
 		uint32_t raw_type = 0;
 		if (!r.read_string(key) || !r.read_pod(raw_type)) {
 			set_err(err, "truncated GGUF metadata entry " + std::to_string(i));
-			close();
 			return -EOVERFLOW;
 		}
 		if (!is_valid_val_type(raw_type)) {
 			set_err(err, "invalid GGUF metadata value type " +
 				     std::to_string(raw_type) + " for key '" + key + "'");
-			close();
 			return -EINVAL;
 		}
 
-		GgufMetaEntry entry;
-		int rc = read_meta_value(r, static_cast<GgufValType>(raw_type), entry, err);
-		if (rc != 0) {
-			if (err && err->empty()) {
-				set_err(err, "truncated GGUF metadata value for key '" + key + "'");
+		auto vt = static_cast<GgufValType>(raw_type);
+		if (load_metadata || key == "general.alignment") {
+			GgufMetaEntry entry;
+			int rc = read_meta_value(r, vt, entry, err);
+			if (rc != 0) {
+				if (err && err->empty()) {
+					set_err(err, "truncated GGUF metadata value for key '" + key + "'");
+				}
+				return rc;
 			}
-			close();
-			return rc;
+			if (key == "general.alignment") {
+				uint32_t align_u32 = 0;
+				if (!meta_entry_to_u32(entry, align_u32) ||
+				    align_u32 == 0 || (align_u32 & (align_u32 - 1)) != 0) {
+					set_err(err, "invalid general.alignment (must be power of two >= 1)");
+					return -EINVAL;
+				}
+				shard_align = static_cast<size_t>(align_u32);
+			}
+			if (load_metadata) {
+				meta_[std::move(key)] = std::move(entry);
+			}
+		} else {
+			int rc = skip_value(r, vt, 0, err);
+			if (rc != 0) {
+				if (err && err->empty()) {
+					set_err(err, "truncated GGUF metadata value for key '" + key + "'");
+				}
+				return rc;
+			}
 		}
-		meta_[std::move(key)] = std::move(entry);
 	}
 
-	uint32_t align_u32 = 32;
-	if (find_meta("general.alignment") != nullptr) {
-		if (!get_u32("general.alignment", align_u32) ||
-		    align_u32 == 0 || (align_u32 & (align_u32 - 1)) != 0) {
-			set_err(err, "invalid general.alignment (must be power of two >= 1)");
-			close();
-			return -EINVAL;
-		}
+	if (load_metadata) {
+		alignment_ = shard_align;
 	}
-	alignment_ = static_cast<size_t>(align_u32);
 
 	struct PendingTensor {
 		TensorView view;
@@ -656,13 +788,11 @@ int GgufFile::open(const std::string &path, std::string *err)
 		uint32_t ndims = 0;
 		if (!r.read_string(pt.view.name) || !r.read_pod(ndims)) {
 			set_err(err, "truncated GGUF tensor header " + std::to_string(i));
-			close();
 			return -EOVERFLOW;
 		}
 		if (ndims == 0 || ndims > 4) {
 			set_err(err, "invalid tensor ndims " + std::to_string(ndims) +
 				     " for '" + pt.view.name + "'");
-			close();
 			return -EINVAL;
 		}
 		pt.view.ndims = ndims;
@@ -671,12 +801,10 @@ int GgufFile::open(const std::string &path, std::string *err)
 		for (uint32_t d = 0; d < ndims; d++) {
 			if (!r.read_pod(pt.view.dims[d])) {
 				set_err(err, "truncated GGUF tensor dims for '" + pt.view.name + "'");
-				close();
 				return -EOVERFLOW;
 			}
 			if (pt.view.dims[d] == 0) {
 				set_err(err, "zero tensor dimension in '" + pt.view.name + "'");
-				close();
 				return -EINVAL;
 			}
 		}
@@ -684,7 +812,6 @@ int GgufFile::open(const std::string &path, std::string *err)
 		uint32_t raw_type = 0;
 		if (!r.read_pod(raw_type) || !r.read_pod(pt.rel_offset)) {
 			set_err(err, "truncated GGUF tensor type/offset for '" + pt.view.name + "'");
-			close();
 			return -EOVERFLOW;
 		}
 		pt.view.type = decode_ggml_type(raw_type);
@@ -694,7 +821,6 @@ int GgufFile::open(const std::string &path, std::string *err)
 			set_err(err, "invalid GGML type " + std::to_string(raw_type) +
 				     " or row width " + std::to_string(pt.view.dims[0]) +
 				     " for tensor '" + pt.view.name + "'");
-			close();
 			return -EINVAL;
 		}
 
@@ -702,7 +828,6 @@ int GgufFile::open(const std::string &path, std::string *err)
 		for (uint32_t d = 1; d < ndims; d++) {
 			if (__builtin_mul_overflow(n_rows, pt.view.dims[d], &n_rows)) {
 				set_err(err, "tensor row count overflow for '" + pt.view.name + "'");
-				close();
 				return -EOVERFLOW;
 			}
 		}
@@ -711,7 +836,6 @@ int GgufFile::open(const std::string &path, std::string *err)
 		if (__builtin_mul_overflow(static_cast<uint64_t>(row_bytes), n_rows, &total_bytes) ||
 		    total_bytes > std::numeric_limits<size_t>::max()) {
 			set_err(err, "tensor byte size overflow for '" + pt.view.name + "'");
-			close();
 			return -EOVERFLOW;
 		}
 		pt.view.nbytes = static_cast<size_t>(total_bytes);
@@ -719,26 +843,26 @@ int GgufFile::open(const std::string &path, std::string *err)
 		pending.push_back(std::move(pt));
 	}
 
+	if (pending.empty())
+		return 0;
+
 	size_t tensor_data_base = 0;
-	if (!align_up_checked(r.pos(), alignment_, tensor_data_base)) {
+	if (!align_up_checked(r.pos(), shard_align, tensor_data_base)) {
 		set_err(err, "tensor data alignment overflow");
-		close();
 		return -EOVERFLOW;
 	}
-	if (!pending.empty() && tensor_data_base > file_size_) {
+	if (tensor_data_base > fsize) {
 		set_err(err, "GGUF tensor data base exceeds file size");
-		close();
 		return -EOVERFLOW;
 	}
 
-	tensors_.reserve(pending.size());
-	tensor_index_.reserve(pending.size());
+	tensors_.reserve(tensors_.size() + pending.size());
+	tensor_index_.reserve(tensor_index_.size() + pending.size());
 
 	for (size_t i = 0; i < pending.size(); i++) {
 		PendingTensor &pt = pending[i];
-		if (pt.rel_offset > static_cast<uint64_t>(file_size_ - tensor_data_base)) {
+		if (pt.rel_offset > static_cast<uint64_t>(fsize - tensor_data_base)) {
 			set_err(err, "tensor '" + pt.view.name + "' offset exceeds file size");
-			close();
 			return -EOVERFLOW;
 		}
 		if ((pt.rel_offset % static_cast<uint64_t>(alignment_)) != 0) {
@@ -747,20 +871,106 @@ int GgufFile::open(const std::string &path, std::string *err)
 			return -EINVAL;
 		}
 		size_t abs_off = tensor_data_base + static_cast<size_t>(pt.rel_offset);
-		if (pt.view.nbytes > file_size_ - abs_off) {
+		if (pt.view.nbytes > fsize - abs_off) {
 			set_err(err, "tensor '" + pt.view.name + "' data range exceeds file size");
-			close();
 			return -EOVERFLOW;
 		}
-		pt.view.data = mapped_ + abs_off;
+		pt.view.data = mapped + abs_off;
 
 		auto [it, inserted] = tensor_index_.emplace(pt.view.name, tensors_.size());
 		if (!inserted) {
 			set_err(err, "duplicate GGUF tensor name '" + pt.view.name + "'");
-			close();
 			return -EINVAL;
 		}
 		tensors_.push_back(std::move(pt.view));
+	}
+
+	return 0;
+}
+
+int GgufFile::open(const std::string &path, std::string *err)
+{
+	close();
+
+	int rc = open_single_shard(path, /*load_metadata=*/true, err);
+	if (rc != 0) {
+		close();
+		return rc;
+	}
+
+	ShardPathInfo shard_info;
+	bool has_shard_name = parse_shard_path(path, shard_info);
+
+	uint32_t split_count = 0;
+	bool has_split_count = get_u32("split.count", split_count);
+	if (!has_split_count && has_shard_name && shard_info.shard_total > 1u) {
+		split_count = shard_info.shard_total;
+	}
+
+	if (split_count <= 1u)
+		return 0;
+
+	if (!has_shard_name) {
+		set_err(err, "multi-shard GGUF (split.count=" + std::to_string(split_count) +
+			     ") requires '*-XXXXX-of-YYYYY.gguf' shard naming: " + path);
+		close();
+		return -EINVAL;
+	}
+
+	if (has_split_count && shard_info.shard_total != split_count) {
+		set_err(err, "multi-shard GGUF split.count (" + std::to_string(split_count) +
+			     ") disagrees with filename shard total (" +
+			     std::to_string(shard_info.shard_total) + ")");
+		close();
+		return -EINVAL;
+	}
+
+	uint32_t split_no = 0;
+	bool has_split_no = get_u32("split.no", split_no);
+	if (has_split_no && split_no >= split_count) {
+		set_err(err, "invalid split.no (" + std::to_string(split_no) +
+			     ") for split.count (" + std::to_string(split_count) + ")");
+		close();
+		return -EINVAL;
+	}
+
+	/* If caller opened shard k > 1, reload starting from shard 1 for full metadata. */
+	if ((has_split_no && split_no != 0u) || shard_info.shard_idx_1based != 1u) {
+		std::string shard1_path = make_shard_path(shard_info, 1u);
+		close();
+		rc = open_single_shard(shard1_path, /*load_metadata=*/true, err);
+		if (rc != 0) {
+			close();
+			return rc;
+		}
+		uint32_t shard1_count = 0;
+		if (get_u32("split.count", shard1_count) && shard1_count != split_count) {
+			set_err(err, "shard 1 split.count (" + std::to_string(shard1_count) +
+				     ") disagrees with split.count (" +
+				     std::to_string(split_count) + ")");
+			close();
+			return -EINVAL;
+		}
+	}
+
+	for (uint32_t s = 2u; s <= split_count; s++) {
+		std::string sibling = make_shard_path(shard_info, s);
+		rc = open_single_shard(sibling, /*load_metadata=*/false, err);
+		if (rc != 0) {
+			close();
+			return rc;
+		}
+	}
+
+	uint32_t expected_tensors = 0;
+	if (get_u32("split.tensors.count", expected_tensors) && expected_tensors > 0u) {
+		if (tensors_.size() != static_cast<size_t>(expected_tensors)) {
+			set_err(err, "merged tensor count (" + std::to_string(tensors_.size()) +
+				     ") does not match split.tensors.count (" +
+				     std::to_string(expected_tensors) + ")");
+			close();
+			return -EINVAL;
+		}
 	}
 
 	return 0;
@@ -894,8 +1104,10 @@ bool GgufFile::get_i32_array(const std::string &key, std::vector<int32_t> &out) 
 		out.resize(e->i64_arr.size());
 		for (size_t i = 0; i < e->i64_arr.size(); i++) {
 			if (e->i64_arr[i] < std::numeric_limits<int32_t>::min() ||
-			    e->i64_arr[i] > std::numeric_limits<int32_t>::max())
+			    e->i64_arr[i] > std::numeric_limits<int32_t>::max()) {
+				out.clear();
 				return false;
+			}
 			out[i] = static_cast<int32_t>(e->i64_arr[i]);
 		}
 		return true;
@@ -903,11 +1115,86 @@ bool GgufFile::get_i32_array(const std::string &key, std::vector<int32_t> &out) 
 	case GgufValType::Uint16:
 	case GgufValType::Uint32:
 	case GgufValType::Uint64:
+	case GgufValType::Bool:
 		out.resize(e->u64_arr.size());
 		for (size_t i = 0; i < e->u64_arr.size(); i++) {
-			if (e->u64_arr[i] > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+			if (e->u64_arr[i] > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+				out.clear();
 				return false;
+			}
 			out[i] = static_cast<int32_t>(e->u64_arr[i]);
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool GgufFile::get_u32_array(const std::string &key, std::vector<uint32_t> &out) const
+{
+	const GgufMetaEntry *e = find_meta(key);
+	if (!e || e->type != GgufValType::Array)
+		return false;
+
+	switch (e->elem_type) {
+	case GgufValType::Uint8:
+	case GgufValType::Uint16:
+	case GgufValType::Uint32:
+	case GgufValType::Uint64:
+	case GgufValType::Bool:
+		out.resize(e->u64_arr.size());
+		for (size_t i = 0; i < e->u64_arr.size(); i++) {
+			if (e->u64_arr[i] > std::numeric_limits<uint32_t>::max()) {
+				out.clear();
+				return false;
+			}
+			out[i] = static_cast<uint32_t>(e->u64_arr[i]);
+		}
+		return true;
+	case GgufValType::Int8:
+	case GgufValType::Int16:
+	case GgufValType::Int32:
+	case GgufValType::Int64:
+		out.resize(e->i64_arr.size());
+		for (size_t i = 0; i < e->i64_arr.size(); i++) {
+			if (e->i64_arr[i] < 0 ||
+			    static_cast<uint64_t>(e->i64_arr[i]) > std::numeric_limits<uint32_t>::max()) {
+				out.clear();
+				return false;
+			}
+			out[i] = static_cast<uint32_t>(e->i64_arr[i]);
+		}
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool GgufFile::get_u64_array(const std::string &key, std::vector<uint64_t> &out) const
+{
+	const GgufMetaEntry *e = find_meta(key);
+	if (!e || e->type != GgufValType::Array)
+		return false;
+
+	switch (e->elem_type) {
+	case GgufValType::Uint8:
+	case GgufValType::Uint16:
+	case GgufValType::Uint32:
+	case GgufValType::Uint64:
+	case GgufValType::Bool:
+		out = e->u64_arr;
+		return true;
+	case GgufValType::Int8:
+	case GgufValType::Int16:
+	case GgufValType::Int32:
+	case GgufValType::Int64:
+		out.resize(e->i64_arr.size());
+		for (size_t i = 0; i < e->i64_arr.size(); i++) {
+			if (e->i64_arr[i] < 0) {
+				out.clear();
+				return false;
+			}
+			out[i] = static_cast<uint64_t>(e->i64_arr[i]);
 		}
 		return true;
 	default:
@@ -945,18 +1232,60 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Qwen3;
 	} else if (out.arch_name == "qwen35") {
 		out.arch = ArchKind::Qwen35;
+	} else if (out.arch_name == "qwen35moe") {
+		out.arch = ArchKind::Qwen35Moe;
+	} else if (out.arch_name == "qwen4exp") {
+		out.arch = ArchKind::Qwen4Exp;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
 	}
 
 	const std::string p = out.arch_name + ".";
+	const bool is_hybrid_arch = (out.arch == ArchKind::Qwen35 ||
+				     out.arch == ArchKind::Qwen35Moe ||
+				     out.arch == ArchKind::Qwen4Exp);
 
 	constexpr uint32_t kMaxLayers = 4096u;
-	if (!get_u32(p + "block_count", out.n_layers) || out.n_layers == 0 ||
-	    out.n_layers > kMaxLayers) {
+	auto get_u32_or_first = [&](const std::string &key, uint32_t &dst) -> bool {
+		if (get_u32(key, dst))
+			return true;
+		std::vector<uint32_t> arr;
+		if (get_u32_array(key, arr) && !arr.empty()) {
+			dst = arr[0];
+			return true;
+		}
+		return false;
+	};
+
+	uint32_t block_count = 0;
+	if (!get_u32(p + "block_count", block_count) || block_count == 0 ||
+	    block_count > kMaxLayers) {
 		set_err(err, "missing, zero, or excessive '" + p + "block_count'");
 		return -EINVAL;
+	}
+
+	out.n_mtp_layers = 0;
+	get_u32(p + "nextn_predict_layers", out.n_mtp_layers);
+	out.n_layers = block_count;
+	if (out.n_mtp_layers > 0u) {
+		auto has_nextn_block = [&](uint32_t idx) -> bool {
+			std::string prefix = "blk." + std::to_string(idx) + ".nextn.";
+			if (find_tensor(prefix + "eh_proj.weight") != nullptr)
+				return true;
+			for (const TensorView &tv : tensors_) {
+				if (tv.name.rfind(prefix, 0) == 0)
+					return true;
+			}
+			return false;
+		};
+
+		if (out.n_mtp_layers < block_count &&
+		    has_nextn_block(block_count - out.n_mtp_layers)) {
+			out.n_layers = block_count - out.n_mtp_layers;
+		} else if (has_nextn_block(block_count)) {
+			out.n_layers = block_count;
+		}
 	}
 
 	if (!get_u32(p + "embedding_length", out.d_model)) {
@@ -966,7 +1295,7 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
-	if (!get_u32(p + "feed_forward_length", out.d_ff)) {
+	if (!get_u32_or_first(p + "feed_forward_length", out.d_ff)) {
 		if (const TensorView *gate = find_tensor("blk.0.ffn_gate.weight");
 		    gate && gate->ndims >= 2 &&
 		    gate->dims[1] <= std::numeric_limits<uint32_t>::max()) {
@@ -974,8 +1303,50 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
-	get_u32(p + "attention.head_count", out.n_heads);
-	if (!get_u32(p + "attention.head_count_kv", out.n_kv_heads))
+	/* MoE fields (qwen35moe / qwen4exp) */
+	get_u32(p + "expert_count", out.n_experts);
+	get_u32(p + "expert_used_count", out.n_experts_used);
+
+	if (!get_u32_or_first(p + "expert_feed_forward_length", out.d_ff_expert)) {
+		if (const TensorView *exp_gate = find_tensor("blk.0.ffn_gate_exps.weight");
+		    exp_gate && exp_gate->ndims >= 2 &&
+		    exp_gate->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff_expert = static_cast<uint32_t>(exp_gate->dims[1]);
+		} else if (const TensorView *exp_gu = find_tensor("blk.0.ffn_gate_up_exps.weight");
+			   exp_gu && exp_gu->ndims >= 2 && (exp_gu->dims[1] % 2u) == 0u &&
+			   (exp_gu->dims[1] / 2u) <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff_expert = static_cast<uint32_t>(exp_gu->dims[1] / 2u);
+		} else if (const TensorView *exp_down = find_tensor("blk.0.ffn_down_exps.weight");
+			   exp_down && exp_down->ndims >= 2 &&
+			   exp_down->dims[0] <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff_expert = static_cast<uint32_t>(exp_down->dims[0]);
+		}
+	}
+
+	const TensorView *shexp_gate = find_tensor("blk.0.ffn_gate_shexp.weight");
+	if (!get_u32_or_first(p + "expert_shared_feed_forward_length", out.d_ff_shared)) {
+		if (shexp_gate && shexp_gate->ndims >= 2 &&
+		    shexp_gate->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff_shared = static_cast<uint32_t>(shexp_gate->dims[1]);
+		} else if (const TensorView *shexp_down = find_tensor("blk.0.ffn_down_shexp.weight");
+			   shexp_down && shexp_down->ndims >= 2 &&
+			   shexp_down->dims[0] <= std::numeric_limits<uint32_t>::max()) {
+			out.d_ff_shared = static_cast<uint32_t>(shexp_down->dims[0]);
+		}
+	}
+	out.has_shared_expert = (shexp_gate != nullptr);
+
+	out.expert_weights_scale = 1.0f;
+	get_f32(p + "expert_weights_scale", out.expert_weights_scale);
+	out.expert_weights_norm = true;
+	get_bool(p + "expert_weights_norm", out.expert_weights_norm);
+
+	if (out.d_ff == 0 && out.is_moe()) {
+		out.d_ff = (out.d_ff_shared > 0u) ? out.d_ff_shared : out.d_ff_expert;
+	}
+
+	get_u32_or_first(p + "attention.head_count", out.n_heads);
+	if (!get_u32_or_first(p + "attention.head_count_kv", out.n_kv_heads))
 		out.n_kv_heads = out.n_heads;
 
 	out.max_seq_len = 4096;
@@ -1008,7 +1379,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 	out.rope_neox = (out.arch == ArchKind::Qwen2 ||
 			 out.arch == ArchKind::Qwen3 ||
-			 out.arch == ArchKind::Qwen35);
+			 out.arch == ArchKind::Qwen35 ||
+			 out.arch == ArchKind::Qwen35Moe ||
+			 out.arch == ArchKind::Qwen4Exp);
 
 	if (const TensorView *emb = find_tensor("token_embd.weight");
 	    emb && emb->ndims >= 2 &&
@@ -1025,12 +1398,15 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	out.tied_embeddings = (find_tensor("output.weight") == nullptr);
 
 	/* Classify per-layer attention kind and inspect attention weight shapes. */
-	out.full_attention_interval = (out.arch == ArchKind::Qwen35) ? 4u : 1u;
+	out.full_attention_interval = is_hybrid_arch ? 4u : 1u;
 	get_u32(p + "full_attention_interval", out.full_attention_interval);
 	if (out.full_attention_interval == 0) {
 		set_err(err, "invalid zero '" + p + "full_attention_interval'");
 		return -EINVAL;
 	}
+
+	std::vector<uint32_t> recurrent_layers;
+	bool has_recurrent_arr = get_u32_array(p + "attention.recurrent_layers", recurrent_layers);
 
 	out.layer_kinds.resize(out.n_layers, LayerKind::FullAttention);
 	bool has_linear = false;
@@ -1040,7 +1416,11 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		std::string blk = "blk." + std::to_string(l) + ".";
 		LayerKind kind = LayerKind::FullAttention;
 
-		if (out.arch == ArchKind::Qwen35) {
+		if (has_recurrent_arr && l < recurrent_layers.size()) {
+			kind = (recurrent_layers[l] != 0u)
+				? LayerKind::LinearAttention
+				: LayerKind::FullAttention;
+		} else if (is_hybrid_arch) {
 			if (find_tensor(blk + "ssm_conv1d.weight") != nullptr) {
 				kind = LayerKind::LinearAttention;
 			} else if (find_tensor(blk + "attn_q.weight") != nullptr) {
@@ -1073,8 +1453,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
-	/* Parse Qwen3.5 Gated DeltaNet SSM fields with tensor-shape cross-check/fallback. */
-	if (out.arch == ArchKind::Qwen35 || has_linear) {
+	/* Parse Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet SSM fields with tensor fallback. */
+	out.ssm_gate_sigmoid = (out.arch == ArchKind::Qwen4Exp);
+	if (is_hybrid_arch || has_linear) {
 		std::string lin_blk = "blk." + std::to_string(first_linear_layer) + ".";
 		const TensorView *conv_w = has_linear ? find_tensor(lin_blk + "ssm_conv1d.weight") : nullptr;
 		const TensorView *qkv_w  = has_linear ? find_tensor(lin_blk + "attn_qkv.weight") : nullptr;
@@ -1178,8 +1559,51 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
+	/* Low-rank Hyper-Connections (qwen4exp mHC) */
+	out.hc_mult = 1u;
+	get_u32(p + "hyper_connection.count", out.hc_mult);
+	if (!get_u32(p + "hyper_connection.low_rank", out.hc_low_rank)) {
+		if (const TensorView *hc_down = find_tensor("blk.0.hc_attn_down.weight");
+		    hc_down && hc_down->ndims >= 2 &&
+		    hc_down->dims[1] <= std::numeric_limits<uint32_t>::max()) {
+			out.hc_low_rank = static_cast<uint32_t>(hc_down->dims[1]);
+		}
+	}
+
+	/* Sparse Indexer Attention (qwen4exp QSA) */
+	get_u32(p + "attention.indexer.head_count", out.indexer_n_heads);
+	get_u32(p + "attention.indexer.key_length", out.indexer_head_dim);
+	get_u32(p + "attention.indexer.top_k", out.indexer_top_k);
+	if (get_u32_array(p + "attention.compress_ratios", out.compress_ratios)) {
+		for (uint32_t ratio : out.compress_ratios) {
+			if (ratio > 0u) {
+				out.indexer_kpool = ratio;
+				break;
+			}
+		}
+	}
+
+	/* Per-Layer N-Gram Hash Embeddings (qwen4exp PLE) */
+	if (get_u32_array(p + "ple.layers", out.ple_layers) && !out.ple_layers.empty()) {
+		get_u32(p + "ple.ngram_size", out.ple_ngram_size);
+		get_u32(p + "ple.heads_per_ngram", out.ple_heads_per_ngram);
+		if (out.ple_ngram_size > 1u && out.ple_heads_per_ngram > 0u) {
+			out.ple_n_heads = (out.ple_ngram_size - 1u) * out.ple_heads_per_ngram;
+		}
+		get_u32(p + "embedding_length_per_layer_input", out.ple_head_dim);
+		get_u32(p + "ple.conv_kernel", out.ple_conv_kernel);
+		get_i32(p + "ple.eos_token_id", out.ple_eos_token_id);
+		if (!get_i32(p + "ple.image_token_id", out.ple_image_token_id)) {
+			out.ple_image_token_id = out.ple_eos_token_id;
+		}
+		get_u64_array(p + "ple.layer_multipliers", out.ple_layer_multipliers);
+		get_u32_array(p + "ple.head_offsets", out.ple_head_offsets);
+		get_u32_array(p + "ple.head_vocab_sizes", out.ple_head_vocab_sizes);
+	}
+
 	/* Validate core dimensions. */
-	if (out.vocab_size == 0 || out.d_model == 0 || out.d_ff == 0 ||
+	if (out.vocab_size == 0 || out.d_model == 0 ||
+	    (!out.is_moe() && out.d_ff == 0) ||
 	    out.n_heads == 0 || out.n_kv_heads == 0 || out.head_dim == 0 ||
 	    out.rotary_dim == 0 || out.max_seq_len == 0) {
 		set_err(err, "one or more required model dimensions are zero");
@@ -1194,6 +1618,26 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	if (out.rotary_dim > out.head_dim || (out.rotary_dim % 2) != 0) {
 		set_err(err, "invalid rotary_dim (" + std::to_string(out.rotary_dim) +
 			     ") for head_dim (" + std::to_string(out.head_dim) + ")");
+		return -EINVAL;
+	}
+
+	if (out.is_moe() || out.arch == ArchKind::Qwen35Moe || out.arch == ArchKind::Qwen4Exp) {
+		if (out.n_experts == 0 || out.n_experts_used == 0 ||
+		    out.n_experts_used > out.n_experts || out.d_ff_expert == 0) {
+			set_err(err, "incomplete or inconsistent MoE dimensions");
+			return -EINVAL;
+		}
+	}
+
+	if (out.hc_mult == 0 || (out.arch == ArchKind::Qwen4Exp && out.hc_mult <= 1u)) {
+		set_err(err, "invalid hyper_connection.count (" +
+			     std::to_string(out.hc_mult) + ") for architecture '" +
+			     out.arch_name + "'");
+		return -EINVAL;
+	}
+
+	if (!out.ple_layers.empty() && (out.ple_n_heads == 0 || out.ple_head_dim == 0)) {
+		set_err(err, "incomplete PLE configuration (ple.ngram_size / ple.heads_per_ngram / embedding_length_per_layer_input)");
 		return -EINVAL;
 	}
 
@@ -1219,8 +1663,9 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	}
 
 	/* Verify every model tensor uses a supported GgmlType. */
+	const uint32_t total_blocks = out.n_layers + out.n_mtp_layers;
 	for (const TensorView &tv : tensors_) {
-		if (!is_model_tensor_name(tv.name, out.n_layers))
+		if (!is_model_tensor_name(tv.name, total_blocks))
 			continue;
 		if (!ggml_type_supported(tv.type)) {
 			set_err(err, "unsupported GGML quant type for model tensor '" +
