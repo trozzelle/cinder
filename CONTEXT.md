@@ -70,6 +70,10 @@ _Avoid_: IOSurface shim, Metal bridge hack
 The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_ring.h/.c`, offline ASan/UBSan/TSan verified) providing explicit slot ownership states, ARM64 outer-shareable coherence barriers (`dmb oshst` / `dmb oshld`), and injected `cinder_metal_ring_ops` for both low-latency ping-pong (drafter/target) and overlapped streaming (layer/MoE split).
 _Avoid_: Transfer queue, lockless buffer
 
+**Dual-GPU Inference Engine (`cinder-infer`)**:
+The Stage 2b.1 self-contained C++20/ObjC++ GGUF inference engine (`engine/` → `build/cinder-infer` + `build/engine/r9700_ops.hsaco`) built directly on `libcinder_metal`, `cinder_metal_ring`, Metal 4 MSL (`engine/kernels/metal_ops.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/r9700_ops.hip`), implementing a symmetric `ComputeBackend` (`CpuRef`, `Metal`, `Hip`) and `DualGpuEngine` scheduler for `Qwen3.5/3.6` hybrid Gated DeltaNet + Full Attention and classic `llama`/`qwen2`/`qwen3` across `single-metal`, `single-hip`, `layer-split`, `prefill-decode`, and `speculative` modes.
+_Avoid_: llama.cpp wrapper, runtime fork
+
 **`cinder-stat`**:
 The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
 _Avoid_: GPU monitor, metrics tool
