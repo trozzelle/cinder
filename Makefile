@@ -80,9 +80,9 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 METAL_OUT_DIR := build/metal
 METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal radv llama-vulkan loom-serve clean
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal radv llama-vulkan loom-serve clean
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters
+all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -145,6 +145,7 @@ hsa: $(HSA_DYLIB)
 test-hsa: build/test_cinder_hsa
 test-hip: build/test_cinder_hip
 metal: $(METAL_DYLIB)
+test-metal-dual: build/test_cinder_metal_dual
 
 build/tinygpu_bridge.o: src/tinygpu_bridge.c src/tinygpu_bridge.h src/cinder_slab_pool.h src/cinder_bar_trap.h
 	@mkdir -p build
@@ -416,6 +417,12 @@ build/test_cinder_metal_offline: tests/test_cinder_metal_offline.c $(METAL_DYLIB
 build/test_cinder_metal_adapters: tests/test_cinder_metal_adapters.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_hip.h src/cinder_metal_hsa.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_adapters.c \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h src/cinder_metal_hsa.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) src/test_cinder_metal_dual.c \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
 	@echo "Built $@"
 
