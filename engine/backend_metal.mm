@@ -342,7 +342,9 @@ public:
 			{
 				const NSUInteger max_tg_mem = [device_ maxThreadgroupMemoryLength];
 				if (has_any_full_) {
-					const size_t attn_tg = align16(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+					const size_t attn_dyn = align16(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
+					const size_t attn_static = static_cast<size_t>([pso_gqa_attn_ staticThreadgroupMemoryLength]);
+					const size_t attn_tg = attn_dyn + attn_static;
 					if (attn_tg > static_cast<size_t>(max_tg_mem)) {
 						std::fprintf(stderr,
 							     "MetalBackend: head_dim=%u requires %zu B threadgroup memory (max %zu B)\n",
@@ -352,9 +354,11 @@ public:
 					}
 				}
 				if (has_any_linear_) {
-					const size_t dn_tg = align16(
+					const size_t dn_dyn = align16(
 						(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
 						 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
+					const size_t dn_static = static_cast<size_t>([pso_deltanet_ staticThreadgroupMemoryLength]);
+					const size_t dn_tg = dn_dyn + dn_static;
 					if (dn_tg > static_cast<size_t>(max_tg_mem)) {
 						std::fprintf(stderr,
 							     "MetalBackend: DeltaNet requires %zu B threadgroup memory (max %zu B)\n",
@@ -595,6 +599,9 @@ public:
 
 		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
 		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		const uint64_t x_off64    = static_cast<uint64_t>(first_t) * cfg_.d_model;
+		if (x_off64 > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
 		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
 					    cfg_.vocab_size * sizeof(float);
 
@@ -613,7 +620,7 @@ public:
 
 			encode_rmsnorm(enc,
 				       hidden_buf_,
-				       first_t * cfg_.d_model,
+				       static_cast<uint32_t>(x_off64),
 				       output_norm_w_,
 				       x_norm_buf_,
 				       out_tokens,
@@ -792,8 +799,16 @@ public:
 				if (cb == nil)
 					continue;
 				[cb waitUntilCompleted];
-				if ([cb status] != MTLCommandBufferStatusCompleted)
+				if ([cb status] != MTLCommandBufferStatusCompleted) {
+					NSError *cb_err = [cb error];
+					const char *desc = cb_err != nil
+						? [[cb_err localizedDescription] UTF8String]
+						: "unknown Metal command buffer error";
+					std::fprintf(stderr,
+						     "MetalBackend: command buffer failed (status=%lu): %s\n",
+						     static_cast<unsigned long>([cb status]), desc);
 					rc = -EIO;
+				}
 				[cb release];
 			}
 			pending_cbs_.clear();
@@ -933,8 +948,9 @@ private:
 			}
 			/* 2. Fallback to compiled-in MSL source (CWD-independent) */
 			if (rc != 0) {
-				std::string embedded(kEmbeddedMetalOpsSource,
-						     sizeof(kEmbeddedMetalOpsSource) - 1u);
+				std::string embedded(
+					reinterpret_cast<const char *>(kEmbeddedMetalOpsSource),
+					sizeof(kEmbeddedMetalOpsSource) - 1u);
 				rc = compile_msl_source(embedded, "<embedded metal_ops.metal>");
 				if (rc != 0)
 					return rc;
@@ -1380,8 +1396,18 @@ private:
 			const MTLCommandBufferStatus st = [cb status];
 			if (st == MTLCommandBufferStatusCompleted ||
 			    st == MTLCommandBufferStatusError) {
-				if (st == MTLCommandBufferStatusError)
+				if (st == MTLCommandBufferStatusError) {
+					@autoreleasepool {
+						NSError *cb_err = [cb error];
+						const char *desc = cb_err != nil
+							? [[cb_err localizedDescription] UTF8String]
+							: "unknown Metal command buffer error";
+						std::fprintf(stderr,
+							     "MetalBackend: async command buffer error: %s\n",
+							     desc);
+					}
 					pending_error_ = true;
+				}
 				[cb release];
 			} else {
 				pending_cbs_[write_idx++] = cb;
@@ -1784,23 +1810,31 @@ private:
 			/*
 			 * macOS MTLBlitCommandEncoder requires 4-byte aligned offsets and sizes.
 			 * For odd (n_tokens * n_kv_heads * head_dim) FP16 slices, fall back to
-			 * synced CPU memcpy on MTLResourceStorageModeShared buffers.
+			 * synced CPU memcpy against the Metal-side MTLBuffer contents (which
+			 * aliases info.cpu_ptr in zero-copy mode and targets the staged buffer
+			 * in staged mode so cinder_metal_ring_publish copies the right bytes).
 			 */
 			if (half_bytes > 0u && ((kv_off & 3u) != 0u || (half_bytes & 3u) != 0u)) {
 				rc = sync();
 				if (rc != 0)
 					return rc;
-				if (!info.cpu_ptr)
-					return -EINVAL;
-				auto *shared_p = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
-				auto *k_p      = static_cast<uint8_t *>([st.k_cache contents]) + kv_off;
-				auto *v_p      = static_cast<uint8_t *>([st.v_cache contents]) + kv_off;
-				if (is_export) {
-					std::memcpy(shared_p, k_p, half_bytes);
-					std::memcpy(shared_p + half_bytes, v_p, half_bytes);
-				} else {
-					std::memcpy(k_p, shared_p, half_bytes);
-					std::memcpy(v_p, shared_p + half_bytes, half_bytes);
+				@autoreleasepool {
+					id<MTLBuffer> shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
+					void *shared_base = [shared_mtl contents];
+					void *k_base      = [st.k_cache contents];
+					void *v_base      = [st.v_cache contents];
+					if (!shared_base || !k_base || !v_base)
+						return -EIO;
+					auto *shared_p = static_cast<uint8_t *>(shared_base) + byte_offset;
+					auto *k_p      = static_cast<uint8_t *>(k_base) + kv_off;
+					auto *v_p      = static_cast<uint8_t *>(v_base) + kv_off;
+					if (is_export) {
+						std::memcpy(shared_p, k_p, half_bytes);
+						std::memcpy(shared_p + half_bytes, v_p, half_bytes);
+					} else {
+						std::memcpy(k_p, shared_p, half_bytes);
+						std::memcpy(v_p, shared_p + half_bytes, half_bytes);
+					}
 				}
 				return 0;
 			}

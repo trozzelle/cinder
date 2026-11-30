@@ -5,6 +5,8 @@
  * HipBackend (init/error rollback, HSACO validation, alloc_state OOM sync-before-free,
  * stream_dirty_ sync elision, and zero-leak VRAM teardown).
  */
+#include "mock_hip.h"
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,30 +17,6 @@ typedef void *hipFunction_t;
 typedef void *hipStream_t;
 typedef void *hipEvent_t;
 
-struct mock_hip_state {
-	int      fail_init;
-	int      device_count;
-	int      fail_set_device;
-	int      fail_get_fn_index; /* -1 = none */
-	int      fail_malloc_after; /* -1 = never; 0 = fail next */
-	int      fail_memcpy_after; /* -1 = never */
-	int      malloc_count;
-	int      free_count;
-	int      active_allocs;
-	int      host_malloc_count;
-	int      host_free_count;
-	int      memcpy_count;
-	int      memset_count;
-	int      launch_count;
-	int      event_record_count;
-	int      event_sync_count;
-	int      module_load_count;
-	int      module_unload_count;
-	int      pending_async_ops;
-	int      free_while_async_pending;
-	int      get_fn_calls;
-};
-
 static struct mock_hip_state g_st = {
 	.fail_init = 0,
 	.device_count = 1,
@@ -46,6 +24,7 @@ static struct mock_hip_state g_st = {
 	.fail_get_fn_index = -1,
 	.fail_malloc_after = -1,
 	.fail_memcpy_after = -1,
+	.fail_launch_after = -1,
 };
 
 struct mock_hip_state *mock_hip_get_state(void)
@@ -60,6 +39,7 @@ void mock_hip_reset_state(void)
 	g_st.fail_get_fn_index = -1;
 	g_st.fail_malloc_after = -1;
 	g_st.fail_memcpy_after = -1;
+	g_st.fail_launch_after = -1;
 }
 
 hipError_t hipInit(unsigned int flags)
@@ -232,6 +212,11 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 	(void)fn; (void)gx; (void)gy; (void)gz;
 	(void)bx; (void)by; (void)bz; (void)shared;
 	(void)stream; (void)params; (void)extra;
+	if (g_st.fail_launch_after >= 0) {
+		if (g_st.fail_launch_after == 0)
+			return 1;
+		g_st.fail_launch_after--;
+	}
 	g_st.launch_count++;
 	g_st.pending_async_ops++;
 	return 0;
@@ -239,7 +224,7 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 
 hipError_t hipStreamCreateWithFlags(hipStream_t *stream, unsigned int flags)
 {
-	(void)flags;
+	g_st.last_stream_flags = flags;
 	if (!stream)
 		return 1;
 	*stream = (hipStream_t)(uintptr_t)0x3000u;
@@ -254,7 +239,7 @@ hipError_t hipStreamDestroy(hipStream_t stream)
 
 hipError_t hipEventCreateWithFlags(hipEvent_t *ev, unsigned int flags)
 {
-	(void)flags;
+	g_st.last_event_flags = flags;
 	if (!ev)
 		return 1;
 	*ev = (hipEvent_t)(uintptr_t)0x4000u;

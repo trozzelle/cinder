@@ -268,8 +268,10 @@ private:
 				n_rows = cur_rows_;
 			}
 
-			const uint32_t r0 = (n_rows * tid) / total;
-			const uint32_t r1 = (n_rows * (tid + 1u)) / total;
+			const uint32_t r0 = static_cast<uint32_t>(
+				(static_cast<uint64_t>(n_rows) * tid) / total);
+			const uint32_t r1 = static_cast<uint32_t>(
+				(static_cast<uint64_t>(n_rows) * (tid + 1u)) / total);
 			if (fn && r1 > r0)
 				(*fn)(r0, r1);
 
@@ -1146,7 +1148,6 @@ private:
 		matmul(x_norm, n_tokens, lw.ssm_beta,  nullptr, b_all.data());
 
 		std::vector<float> qkv_conv(qkv_dim);
-		std::vector<float> pred(v_dim);
 		std::vector<float> delta(v_dim);
 		std::vector<float> y_head(v_dim);
 		std::vector<float> y_out(static_cast<size_t>(n_tokens) * inner_dim);
@@ -1221,7 +1222,6 @@ private:
 					float s = 0.0f;
 					for (uint32_t i = 0; i < k_dim; i++)
 						s += S[static_cast<size_t>(i) * v_dim + j] * kh_p[i];
-					pred[j] = s;
 					delta[j] = beta * (vh_p[j] - s);
 				}
 

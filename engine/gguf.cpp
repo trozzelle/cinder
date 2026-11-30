@@ -6,7 +6,9 @@
  */
 #include "gguf.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -603,7 +605,7 @@ int GgufFile::open(const std::string &path, std::string *err)
 		return -EOVERFLOW;
 	}
 
-	meta_.reserve(static_cast<size_t>(n_kv));
+	meta_.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 65536ull)));
 	for (uint64_t i = 0; i < n_kv; i++) {
 		std::string key;
 		uint32_t raw_type = 0;
@@ -647,7 +649,7 @@ int GgufFile::open(const std::string &path, std::string *err)
 		uint64_t   rel_offset = 0;
 	};
 	std::vector<PendingTensor> pending;
-	pending.reserve(static_cast<size_t>(n_tensors));
+	pending.reserve(static_cast<size_t>(std::min<uint64_t>(n_tensors, 65536ull)));
 
 	for (uint64_t i = 0; i < n_tensors; i++) {
 		PendingTensor pt;
@@ -981,9 +983,18 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 	out.rms_eps = 1e-6f;
 	get_f32(p + "attention.layer_norm_rms_epsilon", out.rms_eps);
+	if (!std::isfinite(out.rms_eps) || out.rms_eps <= 0.0f) {
+		set_err(err, "invalid non-positive or non-finite '" + p +
+			     "attention.layer_norm_rms_epsilon'");
+		return -EINVAL;
+	}
 
 	out.rope_theta = 10000.0f;
 	get_f32(p + "rope.freq_base", out.rope_theta);
+	if (!std::isfinite(out.rope_theta) || out.rope_theta <= 0.0f) {
+		set_err(err, "invalid non-positive or non-finite '" + p + "rope.freq_base'");
+		return -EINVAL;
+	}
 
 	if (!get_u32(p + "attention.key_length", out.head_dim)) {
 		if (!get_u32(p + "attention.value_length", out.head_dim)) {
@@ -1073,6 +1084,10 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 		out.ssm_conv_kernel = 4;
 		if (!get_u32(p + "ssm.conv_kernel", out.ssm_conv_kernel) && conv_w) {
+			if (conv_w->dims[0] > std::numeric_limits<uint32_t>::max()) {
+				set_err(err, "ssm_conv1d.weight dims[0] overflows uint32_t");
+				return -EOVERFLOW;
+			}
 			out.ssm_conv_kernel = static_cast<uint32_t>(conv_w->dims[0]);
 		}
 

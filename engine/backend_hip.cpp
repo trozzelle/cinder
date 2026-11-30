@@ -130,12 +130,12 @@ std::string executable_dir()
 
 std::string resolve_hip_lib_path(const std::string &explicit_path)
 {
-	std::vector<std::string> candidates;
 	if (!explicit_path.empty())
-		candidates.push_back(explicit_path);
+		return explicit_path;
 	if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
-		candidates.emplace_back(env);
+		return std::string(env);
 
+	std::vector<std::string> candidates;
 	const std::string exe_dir = executable_dir();
 	if (!exe_dir.empty()) {
 		candidates.emplace_back(exe_dir + "/hip/libamdhip64.dylib");
@@ -153,21 +153,17 @@ std::string resolve_hip_lib_path(const std::string &explicit_path)
 		if (access(p.c_str(), R_OK) == 0)
 			return p;
 	}
-	if (!explicit_path.empty())
-		return explicit_path;
-	if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
-		return std::string(env);
 	return {};
 }
 
 std::string resolve_hsaco_path(const std::string &explicit_path)
 {
-	std::vector<std::string> candidates;
 	if (!explicit_path.empty())
-		candidates.push_back(explicit_path);
+		return explicit_path;
 	if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
-		candidates.emplace_back(env);
+		return std::string(env);
 
+	std::vector<std::string> candidates;
 	const std::string exe_dir = executable_dir();
 	if (!exe_dir.empty()) {
 		candidates.emplace_back(exe_dir + "/engine/r9700_ops.hsaco");
@@ -188,11 +184,12 @@ std::string resolve_hsaco_path(const std::string &explicit_path)
 
 bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
 {
+	constexpr std::streamoff kMaxHsacoBytes = 64 * 1024 * 1024;
 	std::ifstream ifs(path, std::ios::in | std::ios::binary | std::ios::ate);
 	if (!ifs.is_open())
 		return false;
 	const std::streamoff sz = ifs.tellg();
-	if (sz <= 0)
+	if (sz <= 0 || sz > kMaxHsacoBytes)
 		return false;
 	out.resize(static_cast<size_t>(sz));
 	ifs.seekg(0, std::ios::beg);
@@ -541,6 +538,48 @@ public:
 		has_any_full_   = false;
 		has_any_linear_ = false;
 		has_any_gate_   = false;
+
+		/* Validate per-workgroup LDS footprint against RDNA 4 (gfx1201) 64 KiB LDS limit */
+		{
+			constexpr size_t kMaxLdsBytes = 65536u;
+			bool range_has_full = false;
+			bool range_has_linear = false;
+			for (uint32_t l = layer_start_; l < layer_end_; l++) {
+				const LayerKind k = (l < cfg_.layer_kinds.size())
+					? cfg_.layer_kinds[l]
+					: LayerKind::FullAttention;
+				if (k == LayerKind::LinearAttention)
+					range_has_linear = true;
+				else
+					range_has_full = true;
+			}
+			if (range_has_full) {
+				const size_t attn_dyn =
+					(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float) + 15u) & ~size_t{15u};
+				const size_t attn_lds = attn_dyn + 16u * sizeof(float); /* sh_m[8] + sh_l[8] */
+				if (attn_lds > kMaxLdsBytes) {
+					std::fprintf(stderr,
+						     "HipBackend: head_dim=%u requires %zu B LDS (max %zu B)\n",
+						     cfg_.head_dim, attn_lds, kMaxLdsBytes);
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
+			if (range_has_linear) {
+				const size_t dn_dyn =
+					((2u * static_cast<size_t>(cfg_.ssm_key_dim) +
+					  static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float) + 15u) &
+					~size_t{15u};
+				const size_t dn_lds = dn_dyn + 64u * sizeof(float); /* sh_red0[32] + sh_red1[32] */
+				if (dn_lds > kMaxLdsBytes) {
+					std::fprintf(stderr,
+						     "HipBackend: DeltaNet requires %zu B LDS (max %zu B)\n",
+						     dn_lds, kMaxLdsBytes);
+					rc = -EINVAL;
+					goto fail;
+				}
+			}
+		}
 
 		if (load_embed) {
 			const TensorView *emb = gguf.find_tensor("token_embd.weight");
@@ -913,6 +952,10 @@ public:
 				return rc;
 			rc = memcpy_async(dst_host, wire_f16_buf_, n_bytes,
 					  kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
 		}
 		if (rc != 0)
 			return rc;
@@ -980,6 +1023,10 @@ public:
 				return rc;
 			rc = launch_unpack_f16(wire_f16_buf_, hidden_buf_, 0u,
 					       static_cast<uint32_t>(n_elems));
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
 		}
 		if (rc != 0)
 			return rc;

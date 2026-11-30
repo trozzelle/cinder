@@ -161,15 +161,13 @@ void build_filtered_probs(const float *logits,
 		return;
 	}
 
-	const float inv_t = 1.0f / temperature;
-	float max_l = -std::numeric_limits<float>::infinity();
+	float max_raw = -std::numeric_limits<float>::infinity();
 	bool has_finite = false;
 	for (uint32_t i = 0; i < vocab_size; i++) {
 		if (!std::isfinite(logits[i]))
 			continue;
-		const float v = logits[i] * inv_t;
-		if (std::isfinite(v) && (!has_finite || v > max_l)) {
-			max_l = v;
+		if (!has_finite || logits[i] > max_raw) {
+			max_raw = logits[i];
 			has_finite = true;
 		}
 	}
@@ -178,18 +176,21 @@ void build_filtered_probs(const float *logits,
 		return;
 	}
 
+	const double temp_d = static_cast<double>(temperature);
+	const double max_d  = static_cast<double>(max_raw);
+
 	std::vector<std::pair<float, uint32_t>> cand;
 	cand.reserve(vocab_size);
 	double sum = 0.0;
 	for (uint32_t i = 0; i < vocab_size; i++) {
 		float p = 0.0f;
 		if (std::isfinite(logits[i])) {
-			const float scaled = logits[i] * inv_t;
-			if (std::isfinite(scaled)) {
-				const float e = std::expf(scaled - max_l);
-				if (std::isfinite(e) && e > 0.0f)
-					p = e;
-			}
+			/* Subtract max_raw before dividing by temperature so tiny temperatures
+			 * (e.g. 1e-38) never overflow the largest logit to +inf and invert argmax. */
+			const double scaled = (static_cast<double>(logits[i]) - max_d) / temp_d;
+			const double e = std::exp(scaled);
+			if (std::isfinite(e) && e > 0.0)
+				p = static_cast<float>(e);
 		}
 		cand.emplace_back(p, i);
 		sum += static_cast<double>(p);
@@ -268,7 +269,7 @@ int32_t sample_token(const float *logits,
 		     std::mt19937_64 &rng,
 		     std::vector<float> *out_probs = nullptr)
 {
-	if (opts.temperature <= 0.0f) {
+	if (!std::isfinite(opts.temperature) || opts.temperature <= 0.0f) {
 		int32_t tok = argmax_token(logits, vocab_size);
 		if (out_probs) {
 			out_probs->assign(vocab_size, 0.0f);
@@ -1294,8 +1295,9 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		}
 
 		/* 2. Draft K tokens autoregressively on secondary_ */
+		const bool stochastic = std::isfinite(opts_.temperature) && opts_.temperature > 0.0f;
 		draft_ids.resize(K);
-		if (opts_.temperature > 0.0f)
+		if (stochastic)
 			draft_probs.resize(K);
 		else
 			draft_probs.clear();
@@ -1315,7 +1317,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			}
 
 			int32_t next_d = sample_token(draft_logits.data(), V, opts_, rng,
-						      opts_.temperature > 0.0f ? &draft_probs[i] : nullptr);
+						      stochastic ? &draft_probs[i] : nullptr);
 			draft_ids[i] = next_d;
 			d_in = next_d;
 		}
@@ -1393,7 +1395,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			const float *t_logits = verify_logits.data() + static_cast<size_t>(i) * V;
 			const int32_t d_tok = verify_tokens[i + 1u];
 
-			if (opts_.temperature <= 0.0f) {
+			if (!stochastic) {
 				const int32_t t_tok = argmax_token(t_logits, V);
 				if (t_tok == d_tok) {
 					n_accepted++;

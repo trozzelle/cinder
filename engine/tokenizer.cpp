@@ -10,6 +10,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <queue>
@@ -453,6 +454,10 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 		token_to_id_.try_emplace(vocab_[i], static_cast<int32_t>(i));
 
 	gguf.get_f32_array("tokenizer.ggml.scores", scores_);
+	for (float &sc : scores_) {
+		if (std::isnan(sc))
+			sc = -std::numeric_limits<float>::infinity();
+	}
 	gguf.get_i32_array("tokenizer.ggml.token_type", token_types_);
 
 	std::vector<std::string> merges;

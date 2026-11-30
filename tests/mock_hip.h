@@ -1,0 +1,48 @@
+/*
+ * Cinder Stage 2b.1: tests/mock_hip.h
+ *
+ * Shared state ABI between tests/mock_hip.c (build/test_mock_hip.dylib)
+ * and tests/test_engine_hip_mock.cpp.
+ */
+#ifndef CINDER_TEST_MOCK_HIP_H
+#define CINDER_TEST_MOCK_HIP_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct mock_hip_state {
+	int          fail_init;
+	int          device_count;
+	int          fail_set_device;
+	int          fail_get_fn_index; /* -1 = none */
+	int          fail_malloc_after; /* -1 = never; 0 = fail next */
+	int          fail_memcpy_after; /* -1 = never */
+	int          fail_launch_after; /* -1 = never */
+	int          malloc_count;
+	int          free_count;
+	int          active_allocs;
+	int          host_malloc_count;
+	int          host_free_count;
+	int          memcpy_count;
+	int          memset_count;
+	int          launch_count;
+	int          event_record_count;
+	int          event_sync_count;
+	int          module_load_count;
+	int          module_unload_count;
+	int          pending_async_ops;
+	int          free_while_async_pending;
+	int          get_fn_calls;
+	unsigned int last_stream_flags;
+	unsigned int last_event_flags;
+};
+
+struct mock_hip_state *mock_hip_get_state(void);
+void mock_hip_reset_state(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CINDER_TEST_MOCK_HIP_H */

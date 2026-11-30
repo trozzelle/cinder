@@ -499,6 +499,13 @@ private:
 	std::vector<Tensor> tensors_;
 };
 
+static std::string next_temp_gguf_path(const std::string &tag)
+{
+	static uint64_t seq = 0;
+	return "/tmp/cinder_parity_" + tag + "_" + std::to_string(getpid()) + "_" +
+	       std::to_string(++seq) + ".gguf";
+}
+
 static std::vector<float> rand_vec(std::mt19937 &rng, size_t n, float scale)
 {
 	std::uniform_real_distribution<float> dist(-scale, scale);
@@ -575,8 +582,7 @@ static std::string write_synthetic_qwen3(GgmlType qtype, uint32_t seed)
 		w.add_matrix_quant(p + "ffn_down.weight", d_ff, d_model, qtype, rand_vec(rng, d_ff * d_model, s));
 	}
 
-	std::string path = "/tmp/cinder_parity_qwen3_" + std::to_string(getpid()) + "_" +
-			   std::to_string(static_cast<uint32_t>(qtype)) + ".gguf";
+	std::string path = next_temp_gguf_path("qwen3_" + std::to_string(static_cast<uint32_t>(qtype)));
 	if (!w.write(path))
 		std::abort();
 	return path;
@@ -681,9 +687,9 @@ static std::string write_synthetic_qwen35(GgmlType qtype, uint32_t seed, bool fl
 		w.add_matrix_quant(p + "ffn_down.weight", d_ff, d_model, qtype, rand_vec(rng, d_ff * d_model, s * 2.5f));
 	}
 
-	std::string path = "/tmp/cinder_parity_qwen35_" + std::to_string(getpid()) + "_" +
-			   std::to_string(static_cast<uint32_t>(qtype)) + "_" +
-			   (flip_head ? "draft" : "target") + ".gguf";
+	std::string path = next_temp_gguf_path(
+		"qwen35_" + std::to_string(static_cast<uint32_t>(qtype)) + "_" +
+		(flip_head ? "draft" : "target"));
 	if (!w.write(path))
 		std::abort();
 	return path;
@@ -786,10 +792,70 @@ static std::string write_synthetic_llama_or_qwen2(const std::string &arch,
 		w.add_matrix_quant(p + "ffn_down.weight", d_ff, d_model, qtype, rand_vec(rng, d_ff * d_model, s));
 	}
 
-	std::string path = "/tmp/cinder_parity_" + arch + "_" + std::to_string(getpid()) + "_" +
-			   std::to_string(seed) + (bad_bias_len ? "_badbias" : "") + ".gguf";
+	std::string path = next_temp_gguf_path(
+		arch + "_" + std::to_string(seed) + (bad_bias_len ? "_badbias" : "") +
+		"_eos" + std::to_string(eos_token));
 	if (!w.write(path))
 		fail("failed writing synthetic GGUF: " + path);
+	return path;
+}
+
+/* Synthetic Llama model with odd (n_kv * head_dim == 3) so odd-length FP16 KV slices
+ * are not 4-byte aligned (half_bytes = 3 * n_tokens * 2), exercising MetalBackend's
+ * unaligned transfer_layer_state() fallback in both zero-copy and staged modes. */
+static std::string write_synthetic_odd_kv_llama(uint32_t seed)
+{
+	const uint32_t vocab      = 32;
+	const uint32_t n_layers   = 2;
+	const uint32_t d_model    = 32;
+	const uint32_t d_ff       = 32;
+	const uint32_t n_heads    = 2;
+	const uint32_t n_kv       = 1;
+	const uint32_t head_dim   = 3;
+	const uint32_t rotary_dim = 2;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", "llama");
+	w.add_u32("llama.block_count", n_layers);
+	w.add_u32("llama.embedding_length", d_model);
+	w.add_u32("llama.feed_forward_length", d_ff);
+	w.add_u32("llama.attention.head_count", n_heads);
+	w.add_u32("llama.attention.head_count_kv", n_kv);
+	w.add_u32("llama.attention.key_length", head_dim);
+	w.add_u32("llama.rope.dimension_count", rotary_dim);
+	w.add_u32("llama.context_length", 128);
+	w.add_f32("llama.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("llama.rope.freq_base", 10000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1);
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
+	w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::F32, rand_vec(rng, d_model * vocab, 0.25f));
+	w.add_tensor_f32("output_norm.weight", {d_model}, norm_vec(rng, d_model));
+	w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::F32, rand_vec(rng, d_model * vocab, s));
+
+	for (uint32_t l = 0; l < n_layers; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(p + "attn_norm.weight", {d_model}, norm_vec(rng, d_model));
+		w.add_tensor_f32(p + "ffn_norm.weight", {d_model}, norm_vec(rng, d_model));
+		w.add_matrix_quant(p + "attn_q.weight", d_model, n_heads * head_dim, GgmlType::F32,
+				   rand_vec(rng, d_model * n_heads * head_dim, s));
+		w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, GgmlType::F32,
+				   rand_vec(rng, d_model * n_kv * head_dim, s));
+		w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, GgmlType::F32,
+				   rand_vec(rng, d_model * n_kv * head_dim, s));
+		w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, GgmlType::F32,
+				   rand_vec(rng, n_heads * head_dim * d_model, s));
+		w.add_matrix_quant(p + "ffn_gate.weight", d_model, d_ff, GgmlType::F32, rand_vec(rng, d_model * d_ff, s));
+		w.add_matrix_quant(p + "ffn_up.weight", d_model, d_ff, GgmlType::F32, rand_vec(rng, d_model * d_ff, s));
+		w.add_matrix_quant(p + "ffn_down.weight", d_ff, d_model, GgmlType::F32, rand_vec(rng, d_ff * d_model, s));
+	}
+
+	std::string path = next_temp_gguf_path("odd_kv_llama_" + std::to_string(seed));
+	if (!w.write(path))
+		fail("failed writing synthetic odd-KV GGUF: " + path);
 	return path;
 }
 
@@ -1148,8 +1214,6 @@ static void test_qwen35_hybrid_all_modes()
 
 	/* 8. Speculative EOS mid-round termination */
 	{
-		const int32_t eos_tok = ref_st.generated_ids[2]; /* 3rd generated token terminates mid-round */
-		ScopedFile eos_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, false));
 		/* Use a Llama model whose eos_token_id matches its 3rd greedy token */
 		ScopedFile eos_probe(write_synthetic_llama_or_qwen2("llama", GgmlType::F32, 405u, false, false, 1));
 		EngineOptions probe_opts;
@@ -1159,7 +1223,6 @@ static void test_qwen35_hybrid_all_modes()
 		RunStats p_st;
 		run_engine_or_fail(probe_opts, {3, 4, 5}, p_st, "eos probe");
 		if (p_st.generated_ids.size() >= 3u) {
-			(void)eos_tok;
 			const int32_t mid_eos = p_st.generated_ids[2];
 			ScopedFile eos_model(write_synthetic_llama_or_qwen2("llama", GgmlType::F32, 405u, false, false, mid_eos));
 			EngineOptions sp_eos;
@@ -1175,6 +1238,54 @@ static void test_qwen35_hybrid_all_modes()
 			if (e_st.generated_tokens != 3u || e_st.generated_ids.back() != mid_eos)
 				fail("Speculative EOS mid-round did not stop on EOS token");
 			std::printf("[PASS] Speculative(EOS mid-round): stopped cleanly at token 3 (id=%d)\n", mid_eos);
+		}
+	}
+
+	/* 9. Speculative NaN temperature falls back cleanly to greedy (no OOB on draft_probs) */
+	{
+		EngineOptions sp_nan = base;
+		sp_nan.mode             = ExecMode::Speculative;
+		sp_nan.draft_model_path = target_sf.path;
+		sp_nan.draft_gpu        = GpuChoice::Cpu;
+		sp_nan.target_gpu       = peer_gpu;
+		sp_nan.draft_tokens     = 3;
+		sp_nan.temperature      = std::numeric_limits<float>::quiet_NaN();
+
+		RunStats nan_st;
+		run_engine_or_fail(sp_nan, prompt, nan_st, "qwen35 Speculative(NaN temp)");
+		if (!tokens_equal(nan_st.generated_ids, ref_st.generated_ids))
+			fail("Speculative(NaN temp) tokens diverged from greedy reference");
+		std::printf("[PASS] qwen35 Speculative(NaN temp -> greedy): gen=%u\n", nan_st.generated_tokens);
+	}
+
+	/* 10. PrefillDecode with force_staged=true on odd-element FP16 KV slice (both directions) */
+	{
+		ScopedFile odd_sf(write_synthetic_odd_kv_llama(606u));
+		const std::vector<int32_t> odd_prompt = {2, 5, 9}; /* 3 tokens * 3 elems * 2 B = 18 B (unaligned!) */
+
+		EngineOptions odd_ref_opts;
+		odd_ref_opts.mode        = ExecMode::SingleCpu;
+		odd_ref_opts.model_path  = odd_sf.path;
+		odd_ref_opts.max_tokens  = 4;
+		odd_ref_opts.dump_logits = true;
+		RunStats odd_ref;
+		run_engine_or_fail(odd_ref_opts, odd_prompt, odd_ref, "odd-KV SingleCpu");
+
+		for (int dir = 0; dir < 2; dir++) {
+			EngineOptions pd_st_opts = odd_ref_opts;
+			pd_st_opts.mode         = ExecMode::PrefillDecode;
+			pd_st_opts.prefill_gpu  = (dir == 0) ? peer_gpu : GpuChoice::Cpu;
+			pd_st_opts.decode_gpu   = (dir == 0) ? GpuChoice::Cpu : peer_gpu;
+			pd_st_opts.force_staged = true;
+
+			RunStats pd_st;
+			const char *label = (dir == 0) ? "odd-KV PrefillDecode(peer->CPU, staged)"
+						       : "odd-KV PrefillDecode(CPU->peer, staged)";
+			run_engine_or_fail(pd_st_opts, odd_prompt, pd_st, label);
+			const float diff = max_abs_diff(odd_ref.last_logits, pd_st.last_logits);
+			if (!tokens_equal(odd_ref.generated_ids, pd_st.generated_ids) || diff > 5e-3f)
+				fail(std::string(label) + " parity mismatch: diff=" + std::to_string(diff));
+			std::printf("[PASS] %s: max_diff=%.6g\n", label, diff);
 		}
 	}
 }
@@ -1221,6 +1332,25 @@ static void test_hardening_and_telemetry()
 		if (cpu->run_layer_range(0u, 1u, UINT32_MAX, 1u) != -EINVAL)
 			fail("CpuRefBackend did not catch pos + n_tokens uint32_t wrap-around");
 
+		/* Extreme-small positive temperature must converge cleanly to greedy argmax (no +inf inversion) */
+		{
+			EngineOptions greedy_o;
+			greedy_o.mode       = ExecMode::SingleCpu;
+			greedy_o.model_path = sf.path;
+			greedy_o.max_tokens = 4;
+			greedy_o.temperature = 0.0f;
+			RunStats g_st;
+			run_engine_or_fail(greedy_o, {3, 4, 5}, g_st, "tiny-temp greedy ref");
+
+			EngineOptions tiny_o = greedy_o;
+			tiny_o.temperature = 1e-38f;
+			tiny_o.seed        = 123u;
+			RunStats t_st;
+			run_engine_or_fail(tiny_o, {3, 4, 5}, t_st, "tiny-temp 1e-38");
+			if (!tokens_equal(g_st.generated_ids, t_st.generated_ids))
+				fail("temperature=1e-38f inverted/diverged from greedy argmax");
+		}
+
 		/* MetalBackend unaligned wire_f32 byte_offset must return -EINVAL */
 		if (!g_cpu_only) {
 			cinder_metal_ctx_t *mctx = nullptr;
@@ -1231,16 +1361,24 @@ static void test_hardening_and_telemetry()
 			if (!mtl || mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) != 0 ||
 			    mtl->alloc_state(16u) != 0 || mtl->embed_tokens(&tok, 1u) != 0)
 				fail("metal setup failed");
-			std::vector<uint8_t> raw(16384u, 0);
-			/* Use an aligned anon mmap via cinder_metal_buf_wrap with allow_staged */
-			if (cinder_metal_buf_wrap(mctx, raw.data(), 0u, raw.size(),
-						  CINDER_METAL_FLAG_FORCE_STAGED, nullptr, nullptr, &shared) == 0) {
-				if (mtl->write_hidden_to_shared(shared, 2u, 1u, true) != -EINVAL)
-					fail("MetalBackend did not reject unaligned wire_f32 byte_offset=2");
-				if (mtl->export_layer_state(0u, 0u, 1u, shared, 2u) != -EINVAL)
-					fail("MetalBackend did not reject unaligned state transfer byte_offset=2");
-				(void)cinder_metal_buf_destroy(shared);
-			}
+
+			void *raw = nullptr;
+			if (posix_memalign(&raw, 16384u, 16384u) != 0 || !raw)
+				fail("posix_memalign(16384) failed");
+			std::memset(raw, 0, 16384u);
+			struct AlignedGuard {
+				void *p;
+				~AlignedGuard() { std::free(p); }
+			} raw_guard{raw};
+
+			if (cinder_metal_buf_wrap(mctx, raw, 0u, 16384u,
+						  CINDER_METAL_FLAG_FORCE_STAGED, nullptr, nullptr, &shared) != 0)
+				fail("cinder_metal_buf_wrap(16 KiB aligned, FORCE_STAGED) failed");
+			if (mtl->write_hidden_to_shared(shared, 2u, 1u, true) != -EINVAL)
+				fail("MetalBackend did not reject unaligned wire_f32 byte_offset=2");
+			if (mtl->export_layer_state(0u, 0u, 1u, shared, 2u) != -EINVAL)
+				fail("MetalBackend did not reject unaligned state transfer byte_offset=2");
+			(void)cinder_metal_buf_destroy(shared);
 			mtl.reset();
 			cinder_metal_ctx_destroy(mctx);
 		}

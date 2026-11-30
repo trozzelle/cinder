@@ -752,6 +752,33 @@ void test_corrupt_and_truncated_gguf()
 		CHECK(tf.write_all(raw));
 		CHECK_EQ(gguf.open(tf.path, &err), -EINVAL);
 	}
+
+	/* 13. Non-positive and NaN rms_eps / rope_theta rejected cleanly */
+	{
+		const float bad_vals[] = {0.0f, -1e-5f, std::numeric_limits<float>::quiet_NaN()};
+		for (float bad : bad_vals) {
+			for (int which = 0; which < 2; which++) {
+				GgufBuilder b(3, 32);
+				b.add_string("general.architecture", "qwen3");
+				b.add_u32("qwen3.block_count", 1);
+				b.add_u32("qwen3.embedding_length", 32);
+				b.add_u32("qwen3.feed_forward_length", 64);
+				b.add_u32("qwen3.attention.head_count", 2);
+				b.add_u32("qwen3.attention.head_count_kv", 2);
+				b.add_u32("qwen3.attention.key_length", 16);
+				b.add_u32("qwen3.vocab_size", 16);
+				if (which == 0)
+					b.add_f32("qwen3.attention.layer_norm_rms_epsilon", bad);
+				else
+					b.add_f32("qwen3.rope.freq_base", bad);
+				TempFile tf;
+				CHECK(tf.write_all(b.build()));
+				CHECK_EQ(gguf.open(tf.path, &err), 0);
+				cinder::ModelConfig cfg;
+				CHECK_EQ(gguf.parse_model_config(cfg, &err), -EINVAL);
+			}
+		}
+	}
 }
 
 void test_gpt2_bpe_tokenizer()
@@ -1057,6 +1084,58 @@ void test_tokenizer_bos_and_unk_and_long_bpe()
 		std::vector<int32_t> big_ids = tok.encode(big, false);
 		CHECK_EQ(big_ids.size(), 512u);
 		CHECK_EQ(tok.decode(big_ids), big);
+
+		/* PQ leftmost tie-break & staleness cascade: "aaa" -> ["aa", "a"] */
+		std::vector<int32_t> aaa_ids = tok.encode("aaa", false);
+		CHECK_EQ(aaa_ids.size(), 2u);
+		CHECK_EQ(tok.decode_token(aaa_ids[0]), std::string("aa"));
+		CHECK_EQ(tok.decode_token(aaa_ids[1]), std::string("a"));
+	}
+
+	/* 3. SPM PQ equal-score tie-breaking, staleness cascade, and NaN score sanitization */
+	{
+		const float nan_val = std::numeric_limits<float>::quiet_NaN();
+		std::vector<std::string> tokens = {
+			"<unk>", "<s>", "</s>",
+			"\xe2\x96\x81", "a", "b", "aa", "ab", "ba"
+		};
+		/* "aa" has finite score -1.0; "ab" has NaN (must be sanitized to -inf); "ba" ties at -1.0 */
+		std::vector<float> scores = {
+			0.0f, 0.0f, 0.0f,
+			-5.0f, -5.0f, -5.0f, -1.0f, nan_val, -1.0f
+		};
+		std::vector<int32_t> types = {2, 3, 3, 1, 1, 1, 1, 1, 1};
+
+		GgufBuilder b(3, 32);
+		b.add_string("general.architecture", "llama");
+		b.add_string("tokenizer.ggml.model", "llama");
+		b.add_string_array("tokenizer.ggml.tokens", tokens);
+		b.add_f32_array("tokenizer.ggml.scores", scores);
+		b.add_i32_array("tokenizer.ggml.token_type", types);
+		b.add_u32("tokenizer.ggml.bos_token_id", 1);
+		b.add_u32("tokenizer.ggml.eos_token_id", 2);
+
+		TempFile tf;
+		CHECK(tf.write_all(b.build()));
+		cinder::GgufFile gguf;
+		cinder::Tokenizer tok;
+		CHECK_EQ(gguf.open(tf.path), 0);
+		CHECK_EQ(tok.load_from_gguf(gguf), 0);
+
+		/* "aaa" -> ["▁", "aa", "a"] (leftmost tie-break on equal-score "aa" candidates) */
+		std::vector<int32_t> spm_aaa = tok.encode("aaa", false);
+		CHECK_EQ(spm_aaa.size(), 3u);
+		CHECK_EQ(spm_aaa[0], 3); /* "▁" */
+		CHECK_EQ(spm_aaa[1], 6); /* "aa" */
+		CHECK_EQ(spm_aaa[2], 4); /* "a" */
+
+		/* "aba": "ab" has sanitized -inf (was NaN), "ba" has -1.0 -> merges "ba" cleanly without UB */
+		std::vector<int32_t> spm_aba = tok.encode("aba", false);
+		CHECK_EQ(spm_aba.size(), 3u);
+		CHECK_EQ(spm_aba[0], 3); /* "▁" */
+		CHECK_EQ(spm_aba[1], 4); /* "a" */
+		CHECK_EQ(spm_aba[2], 8); /* "ba" */
+		CHECK_EQ(tok.decode(spm_aba), std::string("aba"));
 	}
 }
 
