@@ -15,8 +15,12 @@ The host module implementing `mac_linuxgpu`'s `linuxu` hardware seams (`dext_pci
 _Avoid_: PCI shim, DriverKit wrapper
 
 **DART Slab Pool**:
-A pool of persistent, `16 KiB`-aligned POSIX `MAP_SHARED` `shm_fd` regions (`8 × 64 MiB` initial, growable to `16 × 64 MiB = 1 GiB`) allocated via `TinyGPU` `CMD_MAP_SYSMEM_FD` and suballocated in userspace so `amdgpu` GTT, ring, MQD, and staging buffers recycle without leaking Apple's `~2,047 MiB` DART IOVA window.
+The stateful C11 best-fit suballocator (`src/cinder_slab_pool.h/.c`, zero `mac_linuxgpu`/`TinyGPU` dependencies) managing persistent, `16 KiB`-aligned POSIX `MAP_SHARED` `shm_fd` slabs (`8 × 64 MiB` initial, growable to `16 × 64 MiB = 1 GiB`) through an injected slab-backing adapter (`TinyGPU` `CMD_MAP_SYSMEM_FD` in production, `shm_open` in offline tests) so `amdgpu` GTT, ring, MQD, and staging buffers recycle without leaking Apple's `~2,047 MiB` DART IOVA window.
 _Avoid_: DMA heap, GTT cache
+
+**GPU Host**:
+The shared C11 bring-up and teardown module (`src/cinder_gpu_host.h/.c`) used by `cinderd`, `cinder_probe`, and `cinder_compute_smoke` to own the 9-step `TinyGPU` + `linuxu` `amdgpu`/`amdkfd` initialization, TB5 `PP_PCIE_DPM_MASK` invariant, BAR0-trapping fatal signal handler, `klog` draining, and exact reverse 5-step shutdown.
+_Avoid_: Driver bootstrap helper, init wrapper
 
 **IH-Ring Poller**:
 The userspace thread in `tinygpu_bridge` polling `amdgpu`'s GTT Interrupt Handler ring (`50 µs` default in `cinderd`) and invoking `amdgpu`'s IRQ handler in place of hardware MSI-X interrupts.

@@ -8,6 +8,7 @@
  */
 
 #include "cinder_bar_trap.h"
+#include "cinder_slab_pool.h"
 #include "cinder_wire.h"
 #include "tinygpu_bridge.h"
 
@@ -69,10 +70,9 @@ typedef struct __attribute__((packed)) {
 	uint64_t resp1;
 } tgpu_resp_t;
 
-#define CINDER_PAGE_SIZE      16384ULL
-#define CINDER_MAX_SLABS      16
-CINDER_STATIC_ASSERT(CINDER_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
-		     "CINDER_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
+#define CINDER_PAGE_SIZE      CINDER_SLAB_PAGE_SIZE
+CINDER_STATIC_ASSERT(CINDER_SLAB_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
+		     "CINDER_SLAB_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
 #define CINDER_MAX_VMAPS      1024
 #define CINDER_BAR0_SYNTH_VA  0x0000600000000000ULL
 #define TINYGPU_BIN_PATH      "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"
@@ -121,21 +121,6 @@ struct bar_info_rec {
 	uint64_t size;
 };
 
-struct dma_slab {
-	uint8_t *cpu_base;
-	size_t   size;
-	int      shm_fd;
-};
-
-struct dma_block {
-	uint8_t  *cpu;
-	uint64_t  iova;
-	size_t    size;
-	bool      used;
-	struct dma_block *next;
-	struct dma_block *prev;
-};
-
 struct vmap_record {
 	bool              in_use;
 	mach_vm_address_t addr;
@@ -156,20 +141,8 @@ static uint64_t g_transport_fault_offset = 0;
 static void   (*g_fault_hook)(int) = NULL;
 static unsigned int g_dma_bits = 44;
 
-/* DART slab allocator */
-static pthread_mutex_t  g_dma_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t  g_slab_grow_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct dma_slab  g_slabs[CINDER_MAX_SLABS];
-static size_t           g_slab_count = 0;
-static size_t           g_max_slab_count = 0;
-static size_t           g_default_slab_size = 64ULL << 20;
-static struct dma_block *g_blocks = NULL;
-static uint64_t         g_pool_bytes = 0;
-static uint64_t         g_used_bytes = 0;
-static uint64_t         g_peak_bytes = 0;
-static uint64_t         g_alloc_count = 0;
-static uint64_t         g_free_count = 0;
-static uint64_t         g_max_iova_end = 0;
+/* Stateful DART slab pool (backed by TinyGPU CMD_MAP_SYSMEM_FD adapter) */
+static struct cinder_slab_pool *g_slab_pool = NULL;
 
 /* vmap tracker */
 static pthread_mutex_t    g_vmap_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -321,39 +294,13 @@ static int rpc_mmio_write(uint32_t bar, uint64_t off, const void *src, size_t le
 }
 
 /* ------------------------------------------------------------------------- */
-/* DART Slab Pool over CMD_MAP_SYSMEM_FD                                     */
+/* DART Slab Pool adapter over TinyGPU CMD_MAP_SYSMEM_FD                     */
 /* ------------------------------------------------------------------------- */
 
-static int add_free_extent_locked(uint8_t *cpu, uint64_t iova, size_t size)
+static int tinygpu_alloc_dart_slab(void *ctx, size_t slab_size,
+				   struct cinder_slab_backing *out)
 {
-	struct dma_block *b = calloc(1, sizeof(*b));
-	if (!b)
-		return -1;
-	b->cpu = cpu;
-	b->iova = iova;
-	b->size = size;
-	b->used = false;
-	b->next = g_blocks;
-	if (g_blocks)
-		g_blocks->prev = b;
-	g_blocks = b;
-	g_pool_bytes += size;
-	if (iova + size > g_max_iova_end)
-		g_max_iova_end = iova + size;
-	return 0;
-}
-
-static int allocate_dart_slab(size_t slab_size)
-{
-	pthread_mutex_lock(&g_dma_lock);
-	bool full = (g_slab_count >= CINDER_MAX_SLABS);
-	pthread_mutex_unlock(&g_dma_lock);
-	if (full)
-		return -1;
-	slab_size = align_up(slab_size, CINDER_PAGE_SIZE);
-	if (slab_size < 2 * CINDER_PAGE_SIZE)
-		slab_size = 2 * CINDER_PAGE_SIZE;
-
+	(void)ctx;
 	tgpu_req_t req = {
 		.cmd  = CMD_MAP_SYSMEM_FD,
 		.arg0 = slab_size,
@@ -379,164 +326,44 @@ static int allocate_dart_slab(size_t slab_size)
 
 	uint8_t *base = (uint8_t *)ptr;
 	/* server.c copies PrepareDMA's [iova0, len0, ..., 0, 0] to offset 0 */
-	uint64_t segs[64];
+	uint64_t segs[CINDER_SLAB_MAX_SEGMENTS * 2];
 	memcpy(segs, base, sizeof(segs));
 	memset(base, 0, CINDER_PAGE_SIZE);
 
-	size_t off = 0;
-	unsigned seg_idx = 0;
-	pthread_mutex_lock(&g_dma_lock);
-	if (g_slab_count >= CINDER_MAX_SLABS) {
-		pthread_mutex_unlock(&g_dma_lock);
-		munmap(base, mapped_sz);
-		close(shm_fd);
-		return -1;
-	}
-	size_t slab_id = g_slab_count;
-	g_slabs[slab_id].cpu_base = base;
-	g_slabs[slab_id].size     = mapped_sz;
-	g_slabs[slab_id].shm_fd   = shm_fd;
-	g_slab_count++;
+	out->cpu_base  = base;
+	out->size      = mapped_sz;
+	out->shm_fd    = shm_fd;
+	out->nsegments = 0;
 
-	while (seg_idx < 32) {
+	size_t off = 0;
+	for (size_t seg_idx = 0; seg_idx < CINDER_SLAB_MAX_SEGMENTS; seg_idx++) {
 		uint64_t iova = segs[seg_idx * 2];
 		uint64_t len  = segs[seg_idx * 2 + 1];
-		if (len == 0)
+		if (len == 0 || len > (uint64_t)(mapped_sz - off))
 			break;
-		if (off + len > mapped_sz)
-			break;
-		add_free_extent_locked(base + off, iova, (size_t)len);
-		fprintf(stderr,
-			"[cinder] DART slab #%zu seg %u: cpu=%p iova=0x%012llx len=%llu MiB\n",
-			slab_id, seg_idx, (void *)(base + off),
-			(unsigned long long)iova, (unsigned long long)(len >> 20));
+		out->segments[out->nsegments].iova = iova;
+		out->segments[out->nsegments].len  = len;
+		out->nsegments++;
 		off += (size_t)len;
-		seg_idx++;
-	}
-	pthread_mutex_unlock(&g_dma_lock);
-
-	if (seg_idx == 0) {
-		fprintf(stderr, "[cinder] CMD_MAP_SYSMEM_FD returned 0 DMA segments\n");
-		return -1;
 	}
 	return 0;
 }
 
+static const struct cinder_slab_allocator_ops g_tinygpu_slab_ops = {
+	.ctx          = NULL,
+	.alloc_slab   = tinygpu_alloc_dart_slab,
+	.release_slab = NULL, /* default munmap + close */
+};
+
 int dext_dma_alloc_coherent(size_t size, void **cpu_addr, uint64_t *iova)
 {
-	if (!size || !cpu_addr || !iova)
-		return -1;
-	size_t need = align_up(size, CINDER_PAGE_SIZE);
-
-	for (int attempt = 0; attempt < 2; attempt++) {
-		pthread_mutex_lock(&g_dma_lock);
-		struct dma_block *best = NULL;
-		for (struct dma_block *b = g_blocks; b; b = b->next) {
-			if (b->used || b->size < need)
-				continue;
-			if (!best || b->size < best->size)
-				best = b;
-		}
-		if (!best) {
-			size_t cur_slabs = g_slab_count;
-			size_t max_slabs = g_max_slab_count;
-			size_t grow_sz = (need > g_default_slab_size) ? need : g_default_slab_size;
-			pthread_mutex_unlock(&g_dma_lock);
-
-			if (attempt == 0 && cur_slabs < max_slabs) {
-				pthread_mutex_lock(&g_slab_grow_lock);
-				pthread_mutex_lock(&g_dma_lock);
-				bool still_need = (g_slab_count == cur_slabs && g_slab_count < g_max_slab_count);
-				pthread_mutex_unlock(&g_dma_lock);
-				int grc = still_need ? allocate_dart_slab(grow_sz) : 0;
-				pthread_mutex_unlock(&g_slab_grow_lock);
-				if (grc == 0)
-					continue;
-			}
-			fprintf(stderr, "[cinder] DART slab OOM: requested=%zu (used=%llu / pool=%llu, slabs=%zu/%zu)\n",
-				need, (unsigned long long)g_used_bytes, (unsigned long long)g_pool_bytes,
-				cur_slabs, max_slabs);
-			return -1;
-		}
-
-		if (best->size > need) {
-			struct dma_block *rem = calloc(1, sizeof(*rem));
-			if (!rem) {
-				pthread_mutex_unlock(&g_dma_lock);
-				return -1;
-			}
-			rem->cpu  = best->cpu + need;
-			rem->iova = best->iova + need;
-			rem->size = best->size - need;
-			rem->used = false;
-			rem->prev = best;
-			rem->next = best->next;
-			if (best->next)
-				best->next->prev = rem;
-			best->next = rem;
-			best->size = need;
-		}
-
-		best->used = true;
-		memset(best->cpu, 0, need);
-		g_used_bytes += need;
-		if (g_used_bytes > g_peak_bytes)
-			g_peak_bytes = g_used_bytes;
-		g_alloc_count++;
-		*cpu_addr = best->cpu;
-		*iova = best->iova;
-		pthread_mutex_unlock(&g_dma_lock);
-		return 0;
-	}
-	return -1;
+	return cinder_slab_pool_alloc(g_slab_pool, size, cpu_addr, iova);
 }
 
 int dext_dma_free_coherent(void *cpu_addr, size_t size)
 {
 	(void)size;
-	if (!cpu_addr)
-		return -1;
-
-	pthread_mutex_lock(&g_dma_lock);
-	struct dma_block *b = NULL;
-	for (struct dma_block *cur = g_blocks; cur; cur = cur->next) {
-		if (cur->cpu == (uint8_t *)cpu_addr && cur->used) {
-			b = cur;
-			break;
-		}
-	}
-	if (!b) {
-		pthread_mutex_unlock(&g_dma_lock);
-		return -1;
-	}
-
-	b->used = false;
-	g_used_bytes -= b->size;
-	g_free_count++;
-
-	if (b->next && !b->next->used &&
-	    b->cpu + b->size == b->next->cpu &&
-	    b->iova + b->size == b->next->iova) {
-		struct dma_block *n = b->next;
-		b->size += n->size;
-		b->next = n->next;
-		if (n->next)
-			n->next->prev = b;
-		free(n);
-	}
-	if (b->prev && !b->prev->used &&
-	    b->prev->cpu + b->prev->size == b->cpu &&
-	    b->prev->iova + b->prev->size == b->iova) {
-		struct dma_block *p = b->prev;
-		p->size += b->size;
-		p->next = b->next;
-		if (b->next)
-			b->next->prev = p;
-		free(b);
-	}
-
-	pthread_mutex_unlock(&g_dma_lock);
-	return 0;
+	return cinder_slab_pool_free(g_slab_pool, cpu_addr);
 }
 
 int dext_dma_set_address_bits(unsigned int bits)
@@ -553,10 +380,7 @@ unsigned int dext_dma_address_bits(void)
 
 int dext_dma_platform_supports_bits(unsigned int bits)
 {
-	if (bits >= 64)
-		return 1;
-	uint64_t limit = 1ULL << bits;
-	return (g_max_iova_end > 0 && g_max_iova_end <= limit) ? 1 : 0;
+	return cinder_slab_pool_supports_bits(g_slab_pool, bits);
 }
 
 void *dext_cpu_alloc_pages(size_t size)
@@ -604,16 +428,23 @@ void *dext_dma_vmap_pages(const void *const *pages, size_t count)
 		}
 	}
 
+	bool recorded = false;
 	pthread_mutex_lock(&g_vmap_lock);
 	for (size_t i = 0; i < CINDER_MAX_VMAPS; i++) {
 		if (!g_vmaps[i].in_use) {
 			g_vmaps[i].in_use = true;
 			g_vmaps[i].addr = base;
 			g_vmaps[i].size = total;
+			recorded = true;
 			break;
 		}
 	}
 	pthread_mutex_unlock(&g_vmap_lock);
+	if (!recorded) {
+		fprintf(stderr, "[cinder] vmap table full (%d entries)\n", CINDER_MAX_VMAPS);
+		mach_vm_deallocate(mach_task_self(), base, total);
+		return NULL;
+	}
 	return (void *)(uintptr_t)base;
 }
 
@@ -943,7 +774,12 @@ void dext_pci_transport_record_fault(int fault, uint64_t offset)
 void dext_pci_set_fault_hook(void (*hook)(int fault)) { g_fault_hook = hook; }
 
 /* Unused lifecycle hooks */
-int dext_dma_live_count(void) { return (int)(g_alloc_count - g_free_count); }
+int dext_dma_live_count(void)
+{
+	struct cinder_slab_pool_stats pst;
+	cinder_slab_pool_get_stats(g_slab_pool, &pst);
+	return (int)(pst.alloc_count - pst.free_count);
+}
 int dext_dma_begin_probe(void) { return 0; }
 int dext_dma_commit_probe(void) { return 0; }
 int dext_dma_begin_shutdown(void) { return 0; }
@@ -1048,15 +884,7 @@ int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 	size_t slab_count = (cfg && cfg->slab_count) ? cfg->slab_count : 4;
 	size_t max_slabs  = (cfg && cfg->max_slab_count) ? cfg->max_slab_count : slab_count;
 	size_t slab_size  = (cfg && cfg->slab_size_bytes) ? cfg->slab_size_bytes : (64ULL << 20);
-	if (slab_count > CINDER_MAX_SLABS)
-		slab_count = CINDER_MAX_SLABS;
-	if (max_slabs < slab_count)
-		max_slabs = slab_count;
-	if (max_slabs > CINDER_MAX_SLABS)
-		max_slabs = CINDER_MAX_SLABS;
-	g_max_slab_count    = max_slabs;
-	g_default_slab_size = slab_size;
-	g_irq_poll_us       = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
+	g_irq_poll_us     = (cfg && cfg->irq_poll_us) ? cfg->irq_poll_us : 200;
 
 	if (spawn_and_connect_tinygpu() != 0) {
 		cinder_bridge_close();
@@ -1139,15 +967,16 @@ int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 	linuxu_aperture_set(CINDER_BAR0_SYNTH_VA, g_bars[0].size);
 	linuxu_aperture_set_ops(&g_bar0_ops);
 
-	for (size_t i = 0; i < slab_count; i++) {
-		if (allocate_dart_slab(slab_size) != 0) {
-			fprintf(stderr, "[cinder] Failed to allocate DART slab %zu/%zu\n", i, slab_count);
-			if (i == 0) {
-				cinder_bridge_close();
-				return -1;
-			}
-			break;
-		}
+	struct cinder_slab_pool_config pcfg = {
+		.initial_slabs   = slab_count,
+		.max_slabs       = max_slabs,
+		.slab_size_bytes = slab_size,
+		.page_size       = CINDER_PAGE_SIZE,
+		.verbose         = true,
+	};
+	if (cinder_slab_pool_create(&pcfg, &g_tinygpu_slab_ops, &g_slab_pool) != 0) {
+		cinder_bridge_close();
+		return -1;
 	}
 
 	return 0;
@@ -1163,13 +992,13 @@ void cinder_bridge_get_stats(struct cinder_bridge_stats *out)
 	out->revision_id = g_revision_id;
 	for (int i = 0; i < 6; i++)
 		out->bar_size[i] = g_bars[i].present ? g_bars[i].size : 0;
-	pthread_mutex_lock(&g_dma_lock);
-	out->dart_pool_bytes  = g_pool_bytes;
-	out->dart_used_bytes  = g_used_bytes;
-	out->dart_peak_bytes  = g_peak_bytes;
-	out->dart_alloc_count = g_alloc_count;
-	out->dart_free_count  = g_free_count;
-	pthread_mutex_unlock(&g_dma_lock);
+	struct cinder_slab_pool_stats pst;
+	cinder_slab_pool_get_stats(g_slab_pool, &pst);
+	out->dart_pool_bytes   = pst.pool_bytes;
+	out->dart_used_bytes   = pst.used_bytes;
+	out->dart_peak_bytes   = pst.peak_bytes;
+	out->dart_alloc_count  = pst.alloc_count;
+	out->dart_free_count   = pst.free_count;
 	out->irq_poll_ticks    = atomic_load(&g_irq_ticks);
 	out->irq_handled_count = atomic_load(&g_irq_handled);
 	out->bar0_trap_reads   = atomic_load(&g_bar0_trap_reads);
@@ -1191,40 +1020,12 @@ void cinder_bridge_get_identity(struct cinder_pci_identity *out)
 int cinder_bridge_va_to_slab(const void *va, uint32_t *slab_id, uint64_t *slab_off,
 			     uint64_t *slab_rem)
 {
-	if (!va)
-		return -1;
-	uintptr_t p = (uintptr_t)va;
-	pthread_mutex_lock(&g_dma_lock);
-	for (size_t i = 0; i < g_slab_count; i++) {
-		uintptr_t base = (uintptr_t)g_slabs[i].cpu_base;
-		if (p >= base && p < base + g_slabs[i].size) {
-			uint64_t off = (uint64_t)(p - base);
-			if (slab_id)
-				*slab_id = (uint32_t)i;
-			if (slab_off)
-				*slab_off = off;
-			if (slab_rem)
-				*slab_rem = (uint64_t)g_slabs[i].size - off;
-			pthread_mutex_unlock(&g_dma_lock);
-			return 0;
-		}
-	}
-	pthread_mutex_unlock(&g_dma_lock);
-	return -1;
+	return cinder_slab_pool_va_to_slab(g_slab_pool, va, slab_id, slab_off, slab_rem);
 }
 
 int cinder_bridge_slab_fd(uint32_t slab_id, size_t *slab_size)
 {
-	pthread_mutex_lock(&g_dma_lock);
-	if (slab_id >= g_slab_count) {
-		pthread_mutex_unlock(&g_dma_lock);
-		return -1;
-	}
-	int fd = g_slabs[slab_id].shm_fd;
-	if (slab_size)
-		*slab_size = g_slabs[slab_id].size;
-	pthread_mutex_unlock(&g_dma_lock);
-	return fd;
+	return cinder_slab_pool_slab_fd(g_slab_pool, slab_id, slab_size);
 }
 
 int cinder_bridge_bar_rw(uint32_t bar, uint64_t offset, uint32_t width,
@@ -1257,13 +1058,21 @@ void cinder_bridge_close(void)
 	}
 	pthread_mutex_unlock(&g_rpc_lock);
 
-	for (size_t i = 0; i < g_slab_count; i++) {
-		if (g_slabs[i].cpu_base)
-			munmap(g_slabs[i].cpu_base, g_slabs[i].size);
-		if (g_slabs[i].shm_fd >= 0)
-			close(g_slabs[i].shm_fd);
+	pthread_mutex_lock(&g_vmap_lock);
+	for (size_t i = 0; i < CINDER_MAX_VMAPS; i++) {
+		if (g_vmaps[i].in_use) {
+			mach_vm_deallocate(mach_task_self(), g_vmaps[i].addr, g_vmaps[i].size);
+			g_vmaps[i].in_use = false;
+			g_vmaps[i].addr = 0;
+			g_vmaps[i].size = 0;
+		}
 	}
-	g_slab_count = 0;
+	pthread_mutex_unlock(&g_vmap_lock);
+
+	if (g_slab_pool) {
+		cinder_slab_pool_destroy(g_slab_pool);
+		g_slab_pool = NULL;
+	}
 
 	if (g_server_pid > 0) {
 		kill(g_server_pid, SIGTERM);

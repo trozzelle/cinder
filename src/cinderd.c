@@ -8,12 +8,12 @@
  * slab shared memory (SCM_RIGHTS).
  */
 
+#include "cinder_gpu_host.h"
 #include "cinder_wire.h"
 #include "cinderd_hsa.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
-#include <execinfo.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <poll.h>
@@ -32,24 +32,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <rt/bootstrap.h>
 #include <rt/drm_info.h>
-#include <rt/klog.h>
 #include <rt/lx_abi.h>
 #include <rt/lx_files.h>
 
-struct rt_device;
-struct pci_dev;
-
-extern struct rt_device *rt_device_alloc(void);
-extern void              rt_device_free(struct rt_device *dev);
-extern struct pci_dev   *rt_device_get_pdev(struct rt_device *dev);
-extern int               rt_pci_probe_result(struct pci_dev *dev);
-extern int               fw_table_register_embedded(void);
-extern size_t            fw_table_count(void);
-extern unsigned int      amdgpu_pp_feature_mask;
-
-#define CINDER_PP_PCIE_DPM_MASK 0x4u
 #define CINDER_SYNTH_HDP_HANDLE 0xC1D3484450000001ULL
 #define CINDER_KFD_MMAP_TYPE_MASK (0x3ULL << 62)
 #define CINDER_KFD_MMAP_TYPE_MMIO (0x0ULL << 62)
@@ -67,7 +53,6 @@ static int                 g_lock_fd = -1;
 static int                 g_stop_pipe[2] = { -1, -1 };
 static char                g_sock_path[256] = CINDER_DEFAULT_SOCK_PATH;
 static atomic_bool         g_stopping = false;
-static uint64_t            g_klog_cur = 0;
 
 #define CINDER_TELEMETRY_CACHE_NS (250ULL * 1000000ULL)
 
@@ -128,42 +113,6 @@ static pthread_mutex_t    g_conns_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t     g_conns_cv   = PTHREAD_COND_INITIALIZER;
 static struct cinder_conn *g_conns     = NULL;
 static unsigned int       g_conn_count = 0;
-
-static void dump_klog(uint64_t *cursor)
-{
-	char buf[LINUXU_KLOG_CAPACITY + 1];
-	uint64_t end = 0;
-	for (;;) {
-		size_t n = klog_read(cursor, buf, LINUXU_KLOG_CAPACITY, &end);
-		if (n == 0)
-			break;
-		fwrite(buf, 1, n, stderr);
-		if (*cursor >= end)
-			break;
-	}
-	fflush(stderr);
-}
-
-static void event_sink(const char *text)
-{
-	if (text)
-		fprintf(stderr, "[klog-event] %s\n", text);
-}
-
-static void crash_handler(int sig, siginfo_t *si, void *uap)
-{
-	if ((sig == SIGSEGV || sig == SIGBUS) && cinder_bridge_handle_bar0_fault(si, uap))
-		return;
-	fprintf(stderr, "\n=== cinderd CRASH: signal %d si_code=%d fault_addr=%p ===\n",
-		sig, si ? si->si_code : 0, si ? si->si_addr : NULL);
-	void *frames[32];
-	int nf = backtrace(frames, 32);
-	backtrace_symbols_fd(frames, nf, STDERR_FILENO);
-	fprintf(stderr, "\n=== klog up to crash ===\n");
-	dump_klog(&g_klog_cur);
-	cinder_bridge_close();
-	_exit(128 + sig);
-}
 
 static void stop_signal_handler(int sig)
 {
@@ -1101,14 +1050,16 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
-	struct cinder_bridge_config cfg = {
-		.slab_count      = 8,
-		.max_slab_count  = 16,
-		.slab_size_bytes = 64ULL << 20,
-		.reset_on_open   = true,
-		.irq_poll_us     = 50,
-	};
-	struct rt_device *rdev = NULL;
+	struct cinder_gpu_host_config hcfg;
+	cinder_gpu_host_config_init(&hcfg);
+	hcfg.tag                    = "cinderd";
+	hcfg.bridge.slab_count      = 8;
+	hcfg.bridge.max_slab_count  = 16;
+	hcfg.bridge.slab_size_bytes = 64ULL << 20;
+	hcfg.bridge.reset_on_open   = true;
+	hcfg.bridge.irq_poll_us     = 50;
+
+	struct cinder_gpu_host *host = NULL;
 
 	const char *env_sock = getenv("CINDER_SOCKET");
 	if (env_sock && env_sock[0])
@@ -1118,17 +1069,17 @@ int main(int argc, char **argv)
 		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
 			snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
 		} else if (strcmp(argv[i], "--reset") == 0) {
-			cfg.reset_on_open = true;
+			hcfg.bridge.reset_on_open = true;
 		} else if (strcmp(argv[i], "--no-reset") == 0) {
-			cfg.reset_on_open = false;
+			hcfg.bridge.reset_on_open = false;
 		} else if (strcmp(argv[i], "--slabs") == 0 && i + 1 < argc) {
-			cfg.slab_count = (size_t)strtoull(argv[++i], NULL, 0);
+			hcfg.bridge.slab_count = (size_t)strtoull(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--max-slabs") == 0 && i + 1 < argc) {
-			cfg.max_slab_count = (size_t)strtoull(argv[++i], NULL, 0);
+			hcfg.bridge.max_slab_count = (size_t)strtoull(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--slab-mib") == 0 && i + 1 < argc) {
-			cfg.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
+			hcfg.bridge.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
 		} else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc) {
-			cfg.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
+			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
 		} else {
 			usage(argv[0]);
 			return 2;
@@ -1146,14 +1097,6 @@ int main(int argc, char **argv)
 
 	signal(SIGPIPE, SIG_IGN);
 
-	struct sigaction sa_crash;
-	memset(&sa_crash, 0, sizeof(sa_crash));
-	sa_crash.sa_sigaction = crash_handler;
-	sa_crash.sa_flags = SA_SIGINFO;
-	sigaction(SIGSEGV, &sa_crash, NULL);
-	sigaction(SIGBUS, &sa_crash, NULL);
-	sigaction(SIGABRT, &sa_crash, NULL);
-
 	struct sigaction sa_stop;
 	memset(&sa_stop, 0, sizeof(sa_stop));
 	sa_stop.sa_handler = stop_signal_handler;
@@ -1165,41 +1108,9 @@ int main(int argc, char **argv)
 	if (acquire_instance_lock() != 0)
 		goto err_stop_pipe;
 
-	if (cinder_bridge_open(&cfg) != 0)
+	if (cinder_gpu_host_open(&hcfg, &host, NULL) != 0)
 		goto err_lock;
-
-	rdev = rt_device_alloc();
-	if (!rdev) {
-		fprintf(stderr, "[cinderd] rt_device_alloc() failed\n");
-		goto err_bridge;
-	}
-
-	if (cinder_bridge_start_irq_poller() != 0) {
-		fprintf(stderr, "[cinderd] Failed to start IH-ring poller\n");
-		goto err_rdev;
-	}
-
-	(void)linuxu_driver_set_display(0);
-	amdgpu_pp_feature_mask &= ~CINDER_PP_PCIE_DPM_MASK;
-	klog_set_event_sink(event_sink);
-	g_klog_cur = 0;
-
-	int fw_errs = fw_table_register_embedded();
-	fprintf(stderr, "[cinderd] Registered %zu embedded firmware images (errs=%d)\n",
-		fw_table_count(), fw_errs);
-
-	int boot_rc = linuxu_driver_bootstrap();
-	g_pdev = rt_device_get_pdev(rdev);
-	int probe_rc = (boot_rc == 0) ? rt_pci_probe_result(g_pdev) : boot_rc;
-	dump_klog(&g_klog_cur);
-
-	if (boot_rc != 0 || probe_rc != 0) {
-		fprintf(stderr, "[cinderd] GPU probe failed: boot_rc=%d probe_rc=%d\n",
-			boot_rc, probe_rc);
-		if (boot_rc == 0)
-			goto err_driver;
-		goto err_irq_poller;
-	}
+	g_pdev = cinder_gpu_host_pdev(host);
 
 	if (cinderd_hsa_global_init(g_pdev) != 0) {
 		fprintf(stderr, "[cinderd] Warning: HSA/KFD compute subsystem unavailable (DRM-only mode)\n");
@@ -1320,7 +1231,7 @@ int main(int argc, char **argv)
 	rt_lx_retire_drain();
 	close_drm_info();
 	cinderd_hsa_global_shutdown();
-	dump_klog(&g_klog_cur);
+	cinder_gpu_host_dump_klog(host);
 
 	cinder_bridge_get_stats(&st);
 	fprintf(stderr,
@@ -1331,10 +1242,7 @@ int main(int argc, char **argv)
 		(unsigned long long)st.dart_free_count,
 		(unsigned long long)st.irq_handled_count);
 
-	linuxu_driver_shutdown();
-	cinder_bridge_stop_irq_poller();
-	rt_device_free(rdev);
-	cinder_bridge_close();
+	cinder_gpu_host_close(host);
 	release_instance_lock();
 	close_stop_pipe();
 	fprintf(stderr, "[cinderd] Exited cleanly.\n");
@@ -1343,14 +1251,7 @@ int main(int argc, char **argv)
 err_drm_info:
 	close_drm_info();
 	cinderd_hsa_global_shutdown();
-err_driver:
-	linuxu_driver_shutdown();
-err_irq_poller:
-	cinder_bridge_stop_irq_poller();
-err_rdev:
-	rt_device_free(rdev);
-err_bridge:
-	cinder_bridge_close();
+	cinder_gpu_host_close(host);
 err_lock:
 	release_instance_lock();
 err_stop_pipe:
