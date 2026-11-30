@@ -1,9 +1,9 @@
 /*
- * Cinder Stage 2b.1: engine/model_config.h
+ * Cinder Stage 2b.1 / 2b.2: engine/model_config.h
  *
- * Plain-data model configuration, GGUF quantization metadata, and tensor
- * descriptors shared across the GGUF reader, CPU reference backend,
- * Apple Silicon Metal 4 backend, R9700 HIP 7 backend, and DualGpuEngine.
+ * Plain-data model configuration, GGUF quantization metadata, tensor
+ * descriptors, MoE expert-split wire structures, and Qwen3.5/3.6/3.8
+ * (qwen35, qwen35moe, qwen4exp) hyperparameters shared across all backends.
  */
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
@@ -16,27 +16,32 @@
 namespace cinder {
 
 enum class ArchKind : uint32_t {
-	Llama  = 0,
-	Qwen2  = 1,
-	Qwen3  = 2,
-	Qwen35 = 3,
+	Llama     = 0,
+	Qwen2     = 1,
+	Qwen3     = 2,
+	Qwen35    = 3,
+	Qwen35Moe = 4, /* Qwen3.5/3.6-35B-A3B hybrid DeltaNet + FullAttn + MoE */
+	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
 };
 
 enum class LayerKind : uint32_t {
 	FullAttention   = 0,
-	LinearAttention = 1, /* Qwen3.5 / Qwen3.6 Gated DeltaNet */
+	LinearAttention = 1, /* Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet */
 };
 
 /* Matches upstream ggml_type numeric IDs in GGUF v2/v3 */
 enum class GgmlType : uint32_t {
-	F32  = 0,
-	F16  = 1,
-	Q4_0 = 2,
-	Q8_0 = 8,
-	Q4_K = 12,
-	Q5_K = 13,
-	Q6_K = 14,
-	BF16 = 30,
+	F32     = 0,
+	F16     = 1,
+	Q4_0    = 2,
+	Q5_0    = 6,
+	Q5_1    = 7,
+	Q8_0    = 8,
+	Q4_K    = 12,
+	Q5_K    = 13,
+	Q6_K    = 14,
+	IQ4_NL  = 20, /* Used on qwen4exp lazy-gathered PLE table */
+	BF16    = 30,
 	Unknown = 0xFFFFFFFFu,
 };
 
@@ -45,28 +50,34 @@ inline uint32_t ggml_block_size(GgmlType t)
 	switch (t) {
 	case GgmlType::F32:
 	case GgmlType::F16:
-	case GgmlType::BF16: return 1u;
+	case GgmlType::BF16:   return 1u;
 	case GgmlType::Q4_0:
-	case GgmlType::Q8_0: return 32u;
+	case GgmlType::Q5_0:
+	case GgmlType::Q5_1:
+	case GgmlType::Q8_0:
+	case GgmlType::IQ4_NL: return 32u;
 	case GgmlType::Q4_K:
 	case GgmlType::Q5_K:
-	case GgmlType::Q6_K: return 256u;
-	default:             return 0u;
+	case GgmlType::Q6_K:   return 256u;
+	default:               return 0u;
 	}
 }
 
 inline size_t ggml_type_size(GgmlType t)
 {
 	switch (t) {
-	case GgmlType::F32:  return 4u;
-	case GgmlType::F16:  return 2u;
-	case GgmlType::BF16: return 2u;
-	case GgmlType::Q4_0: return 18u;  /* fp16 d + 16 B nibbles */
-	case GgmlType::Q8_0: return 34u;  /* fp16 d + 32 B int8 */
-	case GgmlType::Q4_K: return 144u; /* fp16 d, dmin + 12 B scales + 128 B qs */
-	case GgmlType::Q5_K: return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
-	case GgmlType::Q6_K: return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
-	default:             return 0u;
+	case GgmlType::F32:    return 4u;
+	case GgmlType::F16:    return 2u;
+	case GgmlType::BF16:   return 2u;
+	case GgmlType::Q4_0:   return 18u;  /* fp16 d + 16 B nibbles */
+	case GgmlType::Q5_0:   return 22u;  /* fp16 d + 4 B qh + 16 B qs */
+	case GgmlType::Q5_1:   return 24u;  /* fp16 d, m + 4 B qh + 16 B qs */
+	case GgmlType::Q8_0:   return 34u;  /* fp16 d + 32 B int8 */
+	case GgmlType::Q4_K:   return 144u; /* fp16 d, dmin + 12 B scales + 128 B qs */
+	case GgmlType::Q5_K:   return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
+	case GgmlType::Q6_K:   return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
+	case GgmlType::IQ4_NL: return 18u;  /* fp16 d + 16 B nibbles (16-entry non-linear LUT) */
+	default:               return 0u;
 	}
 }
 
@@ -76,10 +87,14 @@ inline bool ggml_type_supported(GgmlType t)
 	case GgmlType::F32:
 	case GgmlType::F16:
 	case GgmlType::BF16:
+	case GgmlType::Q4_0:
+	case GgmlType::Q5_0:
+	case GgmlType::Q5_1:
 	case GgmlType::Q8_0:
 	case GgmlType::Q4_K:
 	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:
+	case GgmlType::IQ4_NL:
 		return true;
 	default:
 		return false;
@@ -112,12 +127,38 @@ struct TensorView {
 	}
 };
 
+/*
+ * ExpertSlice controls MoE routed-expert ownership during load_model().
+ * Defaults preserve full Stage 2b.1 behavior (all experts loaded on backend).
+ */
+struct ExpertSlice {
+	uint32_t exp_start    = 0u;
+	uint32_t exp_end      = 0xFFFFFFFFu;
+	bool     experts_only = false; /* Worker GPU holds ONLY routed experts [exp_start, exp_end) */
+	bool     load_mtp     = false; /* Also load nextn MTP draft block if present */
+};
+
+/*
+ * Fixed-layout routing packet stored at route_offset inside a Stage 2a
+ * zero-copy shared slot for ExecMode::ExpertSplit.
+ * Immediately followed in memory by:
+ *   int32_t expert_ids[n_tokens * top_k]
+ *   float   expert_weights[n_tokens * top_k]
+ */
+struct MoeRouteHeader {
+	uint32_t n_tokens        = 0u;
+	uint32_t top_k           = 0u;
+	uint32_t n_active_remote = 0u;
+	uint32_t reserved        = 0u;
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
 
 	uint32_t vocab_size    = 0;
-	uint32_t n_layers      = 0;
+	uint32_t n_layers      = 0; /* Trunk decoder layers (excludes MTP nextn blocks) */
+	uint32_t n_mtp_layers  = 0; /* Number of nextn MTP layers (e.g. 1 in Qwen3.6-MTP) */
 	uint32_t d_model       = 0;
 	uint32_t d_ff          = 0;
 	uint32_t n_heads       = 0;
@@ -128,24 +169,65 @@ struct ModelConfig {
 
 	float    rms_eps       = 1e-6f;
 	float    rope_theta    = 10000.0f;
-	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 */
+	bool     rope_neox     = false; /* true for qwen2 / qwen3 / qwen35 / qwen35moe / qwen4exp */
 
 	bool     has_qkv_bias         = false;
 	bool     has_qk_norm          = false;
-	bool     has_attn_output_gate = false; /* qwen35 full-attn gated Q projection */
+	bool     has_attn_output_gate = false; /* qwen35/35moe/4exp full-attn gated Q projection */
 	bool     tied_embeddings      = false;
 
-	/* Qwen3.5 / Qwen3.6 hybrid Gated DeltaNet fields */
+	/* Qwen3.5 / Qwen3.6 / Qwen3.8 hybrid Gated DeltaNet fields */
 	uint32_t full_attention_interval = 1;
 	std::vector<LayerKind> layer_kinds;
 
-	uint32_t ssm_conv_kernel = 4;  /* k=4 causal depthwise conv */
-	uint32_t ssm_key_heads   = 0;  /* number of Q/K linear heads (group_count) */
-	uint32_t ssm_val_heads   = 0;  /* number of V/output linear heads (time_step_rank) */
-	uint32_t ssm_key_dim     = 0;  /* per-head key dim (state_size, e.g. 128) */
-	uint32_t ssm_val_dim     = 0;  /* per-head val dim (inner_size / val_heads, e.g. 128) */
-	uint32_t ssm_qkv_dim     = 0;  /* 2 * key_heads * key_dim + val_heads * val_dim */
-	uint32_t ssm_inner_dim   = 0;  /* val_heads * val_dim */
+	uint32_t ssm_conv_kernel  = 4;
+	uint32_t ssm_key_heads    = 0; /* group_count */
+	uint32_t ssm_val_heads    = 0; /* time_step_rank */
+	uint32_t ssm_key_dim      = 0; /* state_size */
+	uint32_t ssm_val_dim      = 0; /* inner_size / val_heads */
+	uint32_t ssm_qkv_dim      = 0; /* 2 * key_heads * key_dim + val_heads * val_dim */
+	uint32_t ssm_inner_dim    = 0; /* val_heads * val_dim */
+	bool     ssm_gate_sigmoid = false; /* true for qwen4exp (sigmoid(z)), false for qwen35 (silu(z)) */
+
+	/* MoE fields (qwen35moe / qwen4exp) */
+	uint32_t n_experts            = 0;
+	uint32_t n_experts_used       = 0;
+	uint32_t d_ff_expert          = 0;
+	uint32_t d_ff_shared          = 0;
+	bool     has_shared_expert    = false;
+	bool     expert_weights_norm  = true;
+	float    expert_weights_scale = 1.0f;
+
+	/* Low-rank Hyper-Connections (qwen4exp mHC) */
+	uint32_t hc_mult     = 1; /* 1 for standard residual, 4 for qwen4exp */
+	uint32_t hc_low_rank = 0;
+
+	/* Sparse Indexer Attention (qwen4exp QSA) */
+	uint32_t indexer_n_heads = 0;
+	uint32_t indexer_head_dim = 0;
+	uint32_t indexer_top_k   = 0;
+	uint32_t indexer_kpool   = 0; /* common compress_ratio across QSA layers */
+	std::vector<uint32_t> compress_ratios; /* per-layer compress ratio (0 = dense attn) */
+
+	/* Per-Layer N-Gram Hash Embeddings (qwen4exp PLE) */
+	uint32_t ple_ngram_size       = 0;
+	uint32_t ple_heads_per_ngram  = 0;
+	uint32_t ple_n_heads          = 0;
+	uint32_t ple_head_dim         = 0;
+	uint32_t ple_conv_kernel      = 0;
+	int32_t  ple_eos_token_id     = -1;
+	int32_t  ple_image_token_id   = -1;
+	std::vector<uint32_t> ple_layers;
+	std::vector<uint64_t> ple_layer_multipliers;
+	std::vector<uint32_t> ple_head_offsets;
+	std::vector<uint32_t> ple_head_vocab_sizes;
+
+	bool is_moe() const { return n_experts > 0u; }
+	bool has_mhc() const { return hc_mult > 1u; }
+	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
+	bool has_mtp() const { return n_mtp_layers > 0u; }
+	uint32_t mtp_layer_idx() const { return n_layers; }
+	uint32_t residual_dim() const { return d_model * hc_mult; }
 
 	LayerKind layer_kind(uint32_t l) const
 	{
@@ -169,6 +251,22 @@ struct ModelConfig {
 		const size_t s_elems = static_cast<size_t>(ssm_val_heads) *
 				       ssm_key_dim * ssm_val_dim;
 		return (conv_elems + s_elems) * sizeof(float);
+	}
+
+	bool is_ple_layer(uint32_t l) const
+	{
+		for (uint32_t pl : ple_layers) {
+			if (pl == l)
+				return true;
+		}
+		return false;
+	}
+
+	uint32_t qsa_compress_ratio(uint32_t l) const
+	{
+		if (l < compress_ratios.size())
+			return compress_ratios[l];
+		return 0u;
 	}
 };
 

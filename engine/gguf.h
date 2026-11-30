@@ -1,8 +1,9 @@
 /*
- * Cinder Stage 2b.1: engine/gguf.h
+ * Cinder Stage 2b.1 / 2b.2: engine/gguf.h
  *
- * Zero-dependency, mmap-backed GGUF v2/v3 reader for Llama, Qwen2, Qwen3,
- * and Qwen3.5/3.6 hybrid Gated DeltaNet checkpoints.
+ * Zero-dependency, mmap-backed single- and multi-shard GGUF v2/v3 reader for
+ * Llama, Qwen2, Qwen3, Qwen3.5/3.6 (dense + MoE), and Qwen3.8-Flash-Next
+ * (qwen4exp) checkpoints.
  */
 #ifndef CINDER_ENGINE_GGUF_H
 #define CINDER_ENGINE_GGUF_H
@@ -55,13 +56,19 @@ public:
 	GgufFile(const GgufFile &) = delete;
 	GgufFile &operator=(const GgufFile &) = delete;
 
-	/* Open and validate a GGUF v2/v3 file. Returns 0 on success or negative errno. */
+	/*
+	 * Open and validate a GGUF v2/v3 file. Automatically discovers and mmaps
+	 * sibling shards when split.count > 1 (or *-00001-of-0000N.gguf naming).
+	 * Returns 0 on success or negative errno.
+	 */
 	int  open(const std::string &path, std::string *err = nullptr);
 	void close();
 
-	bool     is_open() const { return mapped_ != nullptr; }
+	bool     is_open() const { return !shards_.empty(); }
 	uint32_t version() const { return version_; }
-	size_t   file_size() const { return file_size_; }
+	size_t   file_size() const { return total_file_size_; }
+	size_t   shard_count() const { return shards_.size(); }
+	bool     is_multi_shard() const { return shards_.size() > 1u; }
 	size_t   tensor_count() const { return tensors_.size(); }
 
 	const GgufMetaEntry *find_meta(const std::string &key) const;
@@ -73,6 +80,8 @@ public:
 	bool get_string_array(const std::string &key, std::vector<std::string> &out) const;
 	bool get_f32_array(const std::string &key, std::vector<float> &out) const;
 	bool get_i32_array(const std::string &key, std::vector<int32_t> &out) const;
+	bool get_u32_array(const std::string &key, std::vector<uint32_t> &out) const;
+	bool get_u64_array(const std::string &key, std::vector<uint64_t> &out) const;
 
 	const TensorView *find_tensor(const std::string &name) const;
 	const std::vector<TensorView> &tensors() const { return tensors_; }
@@ -81,15 +90,24 @@ public:
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const;
 
 private:
-	int            fd_        = -1;
-	uint8_t       *mapped_    = nullptr;
-	size_t         file_size_ = 0;
-	uint32_t       version_   = 0;
-	size_t         alignment_ = 32;
+	struct ShardMapping {
+		int      fd     = -1;
+		uint8_t *mapped = nullptr;
+		size_t   size   = 0;
+	};
+
+	std::vector<ShardMapping>                      shards_;
+	size_t                                         total_file_size_ = 0;
+	uint32_t                                       version_         = 0;
+	size_t                                         alignment_       = 32;
 
 	std::unordered_map<std::string, GgufMetaEntry> meta_;
 	std::vector<TensorView>                        tensors_;
 	std::unordered_map<std::string, size_t>        tensor_index_;
+
+	int open_single_shard(const std::string &path,
+			      bool load_metadata,
+			      std::string *err);
 };
 
 } /* namespace cinder */

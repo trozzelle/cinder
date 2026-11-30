@@ -1,9 +1,10 @@
 /*
- * Cinder Stage 2b.1: engine/scheduler.h
+ * Cinder Stage 2b.1 / 2b.2: engine/scheduler.h
  *
- * DualGpuEngine orchestrating all 5 execution modes (single-metal, single-hip,
- * layer-split, speculative, prefill-decode) plus single-cpu reference over
- * ComputeBackend + Stage 2a libcinder_metal / cinder_metal_ring.
+ * DualGpuEngine orchestrating all 6 execution modes (single-metal, single-hip,
+ * layer-split, expert-split, speculative [external & native MTP], prefill-decode)
+ * plus single-cpu reference over ComputeBackend + Stage 2a libcinder_metal /
+ * cinder_metal_ring.
  */
 #ifndef CINDER_ENGINE_SCHEDULER_H
 #define CINDER_ENGINE_SCHEDULER_H
@@ -31,25 +32,37 @@ enum class ExecMode : uint32_t {
 	LayerSplit    = 3,
 	Speculative   = 4,
 	PrefillDecode = 5,
+	ExpertSplit   = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
 };
 
 using GpuChoice = BackendKind;
+
+enum class DraftMode : uint32_t {
+	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
+	Mtp      = 1, /* Native nextn MTP block (embedded or separate mtp GGUF) */
+};
 
 struct EngineOptions {
 	ExecMode    mode          = ExecMode::SingleMetal;
 	std::string model_path;
 	std::string draft_model_path;
+	std::string mtp_model_path; /* Optional separate MTP GGUF (e.g. Flash-Next MTP) */
 
 	/* Layer-split options */
-	uint32_t  split_layer = 0; /* 0 = auto n_layers / 2 */
-	GpuChoice first_gpu   = GpuChoice::Hip;
-	GpuChoice second_gpu  = GpuChoice::Metal;
+	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
+	float     hip_vram_budget_gb = 28.0f; /* R9700 VRAM cap for auto layer/expert split */
+	GpuChoice first_gpu          = GpuChoice::Hip;
+	GpuChoice second_gpu         = GpuChoice::Metal;
+
+	/* Expert-split options (Stage 2b.2 MoE) */
+	float     expert_ratio = 0.0f; /* Fraction of routed experts on secondary GPU (0 = auto) */
 
 	/* Prefill-decode options */
 	GpuChoice prefill_gpu = GpuChoice::Hip;
 	GpuChoice decode_gpu  = GpuChoice::Metal;
 
 	/* Speculative decoding options */
+	DraftMode draft_mode   = DraftMode::External;
 	GpuChoice draft_gpu    = GpuChoice::Hip;
 	GpuChoice target_gpu   = GpuChoice::Metal;
 	uint32_t  draft_tokens = 4;
@@ -85,6 +98,12 @@ struct RunStats {
 	uint64_t spec_drafted       = 0;
 	uint64_t spec_accepted      = 0;
 	uint64_t spec_rounds        = 0;
+	bool     spec_zero_replay   = false;
+
+	/* Expert-split stats */
+	uint64_t expert_split_active_layers = 0;
+	uint64_t expert_split_skip_layers   = 0;
+	uint32_t expert_split_count         = 0; /* Experts hosted on secondary GPU */
 
 	bool     shared_zero_copy   = false;
 	std::vector<int32_t> generated_ids;
@@ -144,8 +163,14 @@ private:
 	cinder_metal_buf_t  *shared_    = nullptr;
 	cinder_metal_ring_t *ring_      = nullptr;
 
-	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target */
-	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft */
+	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target / expert-primary */
+	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft / expert-worker */
+
+	uint32_t resolved_split_layer_  = 0;
+	uint32_t resolved_hip_experts_  = 0;
+	size_t   expert_in_offset_      = 0;
+	size_t   expert_route_offset_   = 0;
+	size_t   expert_out_offset_     = 0;
 
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
 	void sync_backends();
@@ -184,6 +209,11 @@ private:
 			    RunStats &stats,
 			    const TokenCallback &on_token,
 			    std::string *err);
+	int run_expert_split(const std::vector<int32_t> &prompt_ids,
+			     uint32_t max_tokens,
+			     RunStats &stats,
+			     const TokenCallback &on_token,
+			     std::string *err);
 	int run_speculative(const std::vector<int32_t> &prompt_ids,
 			    uint32_t max_tokens,
 			    RunStats &stats,
