@@ -182,9 +182,14 @@ Directly serves `mac_hsa::Connection` (`hsa/src/transport.h`) without duplicatin
 - **Queue submission:** ~`2 µs` fire-and-forget `HSA_QUEUE_KICK` (or ~`6–10 µs` synchronous round-trip), well inside the `37.3 µs` live AQL barrier round-trip measured in Stage 1a.
 - **Weight & activation transfer:** `1.51–1.65 GB/s` via direct SDMA from zero-copy GTT slabs (`~10 ms` per `16 MiB` chunk).
 
-### Forward Hook for Stage 2 (`IOSurface` / Metal ↔ R9700)
+### Forward Hook for Stage 2 (`IOSurface` / Metal ↔ R9700) & Dual-GPU Engine Roadmap
 
 Stage 2 heterogeneous M5 Ultra + R9700 serving needs zero-copy transfer of KV/activation tensors between Apple Metal (`MTLBuffer` / `IOSurface`) and R9700 GPUVM. `cinderd`'s wire protocol reserves `CINDER_OP_IMPORT_IOSURFACE` (`iosurface_id`, `length`, `gpuva_flags`) and keeps `~1 GiB` of DART IOVA headroom so a future `IOSurfaceLookup` → recycled `PrepareDMA` pin → `dma-buf` / `rt_kfd_bo` import drops in without changing Stage 1b opcodes or slab layout.
+
+Two complementary Stage 2 execution tracks sit directly on top of that zero-copy bridge:
+
+1. **Existing-stack testbed (`libamdhip64.dylib` / TensorFold HIP + `loom-serve`):** Native macOS HIP 7 (`libhrx`) and `libamdf` give immediate, unmodified single-GPU baselines and drop-in test harnesses to validate `IOSurface` import correctness, bandwidth, and zero-leak lifecycle under real workloads.
+2. **Lean custom dual-GPU inference engine / harness (Metal 4 + Cinder HIP/HSA):** A purpose-built engine speaking Apple Metal directly on the host GPU (256 GB unified memory @ ~1.2 TB/s) and Cinder HIP/HSA directly on the R9700 (32 GB GDDR6 @ 640 GB/s) over `IOSurface` buffers, explicitly scheduled around the Thunderbolt 5 link budget (`~1.6–5 GB/s` transfer ceiling) — targeting low-traffic cross-GPU splits such as **prefill-on-R9700 / decode-on-Metal**, **speculative draft on R9700 + target verification on M5 Ultra**, or **coarse pipeline/layer partitioning** without heavyweight multi-backend framework glue.
 
 ---
 
@@ -199,6 +204,7 @@ Every phase runs on live R9700 hardware with SIP enabled and passes its gate bef
 2. **Phase 1b.2 — Mesa 26.2.4 RADV Vulkan + `llama.cpp` Vulkan:**
    - Build `libdrm_mlg.dylib`, `libvulkan_radeon.dylib` (Mesa 26.2.4 with `mac_linuxgpu`'s 4 patches), and `llama.cpp` (`GGML_VULKAN`) linked against Cinder's `libmlg_drm`.
    - **Gate:** `vulkaninfo --summary` reports `AMD Radeon AI PRO R9700 (RADV GFX1201)` with SIP enabled; `llama.cpp` `test-backend-ops` passes `ADD` and `MUL_MAT`; live GGUF token generation completes on R9700 with measured `tok/s`.
-3. **Phase 1b.3 — Compute Runtime for Inkling 2 Mini (`libamdf` / `loom-serve` and/or `libhsa-runtime64.dylib`):**
-   - **Track 3a (`libamdf`):** Prototype `libamdf/src/platform/macos` over `libmlg_drm` (`/dev/dri/renderD128` + `/dev/kfd` + `LX_BAR_RW` trap for doorbells/HDP) and verify `libamdf` endpoint/queue/memory tests on live R9700 toward `loom-serve` + Inkling 2 Mini.
+3. **Phase 1b.3 — Compute Runtime (`libamdf` / `loom-serve`, `libhsa-runtime64.dylib`, and `libhrx` HIP 7):**
+   - **Track 3a (`libamdf`):** Build `libamdf` + `loom-serve` over `libmlg_drm` (`/dev/dri/renderD128` + `/dev/kfd` + `LX_BAR_RW` trap for doorbells/HDP) and verify live Inkling 2 Mini serving on R9700.
    - **Track 3b (`HSA`):** Implement `CINDER_OP_HSA_*` + `transport_cinder.cpp` for `libhsa-runtime64.dylib` and verify HSA agent discovery, SDMA copy, and AQL shader dispatch against live `cinderd`.
+   - **Track 3c (`HIP 7`):** Enable `ROCm/hrx-system` `libhrx` (`libamdhip64.dylib` + `hrx-info`) on macOS arm64, add `scripts/cinder-hipcc.sh` + `scripts/fetch-rocm-sysroot.sh` + `build/test_cinder_hip`, and verify live `gfx1201` HSACO execution and unmodified TensorFold HIP 7 model serving on R9700 with SIP enabled.

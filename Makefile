@@ -76,9 +76,9 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa radv llama-vulkan loom-serve clean
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip radv llama-vulkan loom-serve clean
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs libdrm-mlg test-drm test-kfd-lx hsa test-hsa
+all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -91,6 +91,12 @@ llama-vulkan:
 
 loom-serve:
 	bash scripts/build-loom-serve.sh
+
+hip:
+	bash scripts/build-hip.sh
+
+rocm-sysroot:
+	bash scripts/fetch-rocm-sysroot.sh
 
 probe: build/cinder_probe
 smoke: build/cinder_compute_smoke
@@ -124,6 +130,7 @@ test-drm: build/test_cinder_drm
 test-kfd-lx: build/test_cinder_kfd_lx
 hsa: $(HSA_DYLIB)
 test-hsa: build/test_cinder_hsa
+test-hip: build/test_cinder_hip
 
 build/tinygpu_bridge.o: src/tinygpu_bridge.c src/tinygpu_bridge.h src/cinder_slab_pool.h src/cinder_bar_trap.h
 	@mkdir -p build
@@ -354,6 +361,11 @@ build/test_cinder_kfd_lx: src/test_cinder_kfd_lx.c $(LIBDRM_MLG)/lib/libdrm_mlg.
 		-L$(LIBDRM_MLG)/lib -lmlg_drm \
 		-Wl,-rpath,@executable_path/libdrm-mlg/lib \
 		-lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_hip: src/test_cinder_hip.c
+	@mkdir -p build
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g src/test_cinder_hip.c -o $@
 	@echo "Built $@"
 
 clean:

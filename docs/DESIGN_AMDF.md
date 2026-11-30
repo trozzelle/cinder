@@ -110,3 +110,17 @@ The shipped Track 3a implementation (`patches/hrx-system/cinder-macos-arm64.patc
 - **ARM64 publish barriers:** `runtime/src/iree/hal/memory_scope_host_generic.c` executes outer-shareable `dmb oshst` / `dmb osh` barriers on `__aarch64__` before BAR2 doorbell writes.
 - **Zero-`USERPTR` weight streaming:** Disabled `AMDF_MEMORY_PROFILE_ROLE_REGISTER` (KFD `USERPTR`, which requires Linux MMU notifiers) on `__APPLE__` and advertised `AMDF_MEMORY_FLAG_HOST_FILE_IO` / `AMDF_HOST_MAPPING_FEATURE_FILE_IO` on owned GTT profiles (since Cinder GTT slabs are regular `MAP_SHARED` RAM pages), letting `file_staging` stream `16.4 GiB` weights directly through `16 MiB` DART lanes into R9700 GDDR6 in `10.76 s`.
 - **Live R9700 results (`thinkingmachines/Inkling-2-Mini` `UD-Q4_K_XL`, `chat-r9700`, SIP ON):** `1.39 s` Loom JIT compile (`2,118` entries), **`111.3 tok/s`** short decode (`+6.2%` vs Linux baseline), **`3,346 / 3,746 / 4,781 tok/s`** prefill (`~1k / ~2k / ~8k`), **`237.1–243.1 tok/s`** 4-stream aggregate decode, `224 MiB` peak DART, `0`-byte leak on teardown.
+
+---
+
+## 8. Native macOS HIP 7 Runtime (`libhrx` / Stage 1b.3 Track 3c, Passed 2026-11-29)
+
+Because `ROCm/hrx-system`'s `libhrx` HIP 7 binding layers directly over the IREE AMD GPU HAL and `libamdf`, enabling native macOS arm64 `libamdhip64.dylib` required only two surgical additions in `patches/hrx-system/cinder-macos-arm64.patch`:
+
+1. **`libhrx/src/binding/hip/BUILD.bazel`:** Added `@platforms//os:macos` compatibility (`_HIP_SHIM_COMPATIBILITY`) for `amdhip64` and its 7 non-ELF helper targets, and gated Linux-only linker flags (`-Wl,--undefined-version`, `-Wl,--version-script`) to `@platforms//os:linux` (`HIPAPI` already exports symbols via `__attribute__((visibility("default")))`).
+2. **`libhrx/src/binding/hip/api.c`:** Enabled `mincore()` residency probing on `__APPLE__` (`char` vs Linux `unsigned char` vector element type) and fixed two Darwin LP64 `uint64_t *` vs `iree_device_size_t *` pointer-width mismatches in `iree_hip_array_row_device_pointer` and `iree_hip_array_enqueue_packed_row_batch`.
+
+Paired with `scripts/build-hip.sh`, `scripts/fetch-rocm-sysroot.sh` (ROCm `7.0.51831` `hip-dev` headers + `rocm-device-libs` bitcode), and `scripts/cinder-hipcc.sh` (Homebrew LLVM/LLD `--genco` driver injecting `-O3` by default to match ROCm `hipcc`), live R9700 verification with SIP enabled passed:
+
+- **`./build/test_cinder_hip`:** `HIP runtime 70051831`, `32,624 MiB` VRAM, 4 MiB HtoD `3.25 ms` / DtoH `2.53 ms`, `gfx1201` HSACO kernel dispatch `256/256` exact, `0`-byte DART leak.
+- **Unmodified TensorFold HIP 7:** `hip-gpu-test` **`38/38` PASS** (`166 ms`); `hip-affine-test` **`28/30` PASS** (`0` math/golden mismatches across all 30 tests — the 2 `observed_partial_progress` checks reflect `libhrx` synchronous `hipMemcpy` calling `iree_hal_streaming_context_synchronize()` across all streams including `hipStreamNonBlocking`); and live **`Qwen3.5-0.8B-4bit`** served via `tensorfold-native` (`TENSORFOLD_HIP=build/hip/libamdhip64.dylib`) at **`558.6–593.8 tok/s`** decode (`17–37 ms` TTFT, `1.2 s` cold load, `0`-byte DART leak on exit).

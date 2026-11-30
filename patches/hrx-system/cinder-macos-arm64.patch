@@ -2278,6 +2278,171 @@ index bea45990..773c5d08 100644
  
  bool amdf_info_platform_has_color(FILE* file) {
    return isatty(fileno(file)) != 0;
+diff --git a/libhrx/src/binding/hip/BUILD.bazel b/libhrx/src/binding/hip/BUILD.bazel
+index 98ecc621..4ce5b938 100644
+--- a/libhrx/src/binding/hip/BUILD.bazel
++++ b/libhrx/src/binding/hip/BUILD.bazel
+@@ -27,6 +27,12 @@ package(
+ # its loader and symbol-export mechanisms before relaxing this constraint.
+ _LINUX_COMPATIBILITY = ["@platforms//os:linux"]
+ 
++_HIP_SHIM_COMPATIBILITY = select({
++    "@platforms//os:linux": [],
++    "@platforms//os:macos": [],
++    "//conditions:default": ["@platforms//:incompatible"],
++})
++
+ # HIP GPU tests require the native AMD GPU backend before runtime device
+ # discovery.
+ _HIP_GPU_COMPATIBILITY = _LINUX_COMPATIBILITY + select({
+@@ -111,7 +117,7 @@ hrx_cc_library(
+     srcs = ["printf_format.c"],
+     hdrs = ["printf_format.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         "//runtime/src/iree/base",
+         "//runtime/src/iree/base/internal",
+@@ -122,7 +128,7 @@ hrx_cc_library(
+     name = "hostcall_packet",
+     hdrs = ["hostcall_packet.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         "//runtime/src/iree/base",
+         "//runtime/src/iree/base/internal",
+@@ -134,7 +140,7 @@ hrx_cc_library(
+     srcs = ["hostcall_message.c"],
+     hdrs = ["hostcall_message.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         ":hostcall_packet",
+         "//runtime/src/iree/base",
+@@ -147,7 +153,7 @@ hrx_cc_library(
+     srcs = ["blocking_printf_protocol.c"],
+     hdrs = ["blocking_printf_protocol.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         ":hostcall_message",
+         ":printf_format",
+@@ -161,7 +167,7 @@ hrx_cc_library(
+     srcs = ["blocking_printf_provider.c"],
+     hdrs = ["blocking_printf_provider.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         ":blocking_printf_protocol",
+         "//runtime/src/iree/base",
+@@ -307,7 +313,7 @@ hrx_cc_library(
+     srcs = ["peer.c"],
+     hdrs = ["peer.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         "//runtime/src/iree/base",
+         "//runtime/src/iree/hal",
+@@ -341,7 +347,7 @@ hrx_cc_library(
+     srcs = ["linker_compiler.c"],
+     hdrs = ["linker_compiler.h"],
+     includes = ["../.."],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         "//runtime/src/iree/base",
+         "//runtime/src/iree/base/internal:dynamic_library",
+@@ -467,11 +473,14 @@ hrx_cc_shared_library(
+         "../../../include",
+         "../../libhrx",
+     ],
+-    linkopts = [
+-        "-Wl,--undefined-version",
+-        "-Wl,--version-script=$(location :amdhip64.map)",
+-    ],
+-    target_compatible_with = _LINUX_COMPATIBILITY,
++    linkopts = select({
++        "@platforms//os:linux": [
++            "-Wl,--undefined-version",
++            "-Wl,--version-script=$(location :amdhip64.map)",
++        ],
++        "//conditions:default": [],
++    }),
++    target_compatible_with = _HIP_SHIM_COMPATIBILITY,
+     deps = [
+         ":array_lifetime",
+         ":blocking_printf_provider",
+diff --git a/libhrx/src/binding/hip/api.c b/libhrx/src/binding/hip/api.c
+index 4e8777fc..f2c69ed6 100644
+--- a/libhrx/src/binding/hip/api.c
++++ b/libhrx/src/binding/hip/api.c
+@@ -21,7 +21,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #endif
+@@ -8605,10 +8605,12 @@ static hipError_t iree_hip_array_row_device_pointer(
+           range_start > array_info->allocation_size)) {
+     return hipErrorInvalidValue;
+   }
++  iree_device_size_t resolved_device_ptr = 0;
+   if (IREE_UNLIKELY(!iree_device_size_checked_add(
+-          array_info->device_ptr, range_start, out_device_ptr))) {
++          array_info->device_ptr, range_start, &resolved_device_ptr))) {
+     return hipErrorInvalidValue;
+   }
++  *out_device_ptr = (iree_hal_streaming_deviceptr_t)resolved_device_ptr;
+   return hipSuccess;
+ }
+ 
+@@ -8657,13 +8659,13 @@ static hipError_t iree_hip_array_enqueue_packed_row_batch(
+     return result;
+   }
+ 
+-  iree_hal_streaming_deviceptr_t batch_external_address = 0;
++  iree_device_size_t batch_external_address = 0;
+   if (IREE_UNLIKELY(!iree_device_size_checked_add(
+-          (iree_hal_streaming_deviceptr_t)external_ptr, external_offset,
++          (iree_device_size_t)(uintptr_t)external_ptr, external_offset,
+           &batch_external_address))) {
+     return hipErrorInvalidValue;
+   }
+-  void* batch_external_ptr = (void*)batch_external_address;
++  void* batch_external_ptr = (void*)(uintptr_t)batch_external_address;
+   const iree_hal_streaming_buffer_ref_t array_ref = {
+       .buffer = array_info->buffer,
+       .offset = row_offset * array_info->pitch,
+@@ -17269,7 +17271,7 @@ static hipMemoryType iree_hip_memory_type_for_buffer(
+ }
+ 
+ static bool iree_hip_pointer_is_cpu_mapped(const void* ptr) {
+-#ifdef __linux__
++#if defined(__linux__) || defined(__APPLE__)
+   if (!ptr) {
+     return false;
+   }
+@@ -17279,7 +17281,11 @@ static bool iree_hip_pointer_is_cpu_mapped(const void* ptr) {
+   }
+   const uintptr_t address = (uintptr_t)ptr;
+   const uintptr_t page_address = address - (address % (uintptr_t)page_size);
++#if defined(__APPLE__)
++  char residency = 0;
++#else
+   unsigned char residency = 0;
++#endif
+   errno = 0;
+   return mincore((void*)page_address, 1, &residency) == 0;
+ #else
 diff --git a/loom/src/loom/runtime/parameter/weights.c b/loom/src/loom/runtime/parameter/weights.c
 index 118d631c..8c1d2755 100644
 --- a/loom/src/loom/runtime/parameter/weights.c
