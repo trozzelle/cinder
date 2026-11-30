@@ -71,7 +71,7 @@ The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_r
 _Avoid_: Transfer queue, lockless buffer
 
 **Dual-GPU Inference Engine (`cinder-infer`)**:
-The Stage 2b.1 self-contained C++20/ObjC++ GGUF inference engine (`engine/` → `build/cinder-infer` + `build/engine/r9700_ops.hsaco`) built directly on `libcinder_metal`, `cinder_metal_ring`, Metal 4 MSL (`engine/kernels/metal_ops.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/r9700_ops.hip`), implementing a symmetric `ComputeBackend` (`CpuRef`, `Metal`, `Hip`) and `DualGpuEngine` scheduler for `Qwen3.5/3.6` hybrid Gated DeltaNet + Full Attention and classic `llama`/`qwen2`/`qwen3` across `single-metal`, `single-hip`, `layer-split`, `prefill-decode`, and `speculative` modes.
+The Stage 2b.1 / 2b.2 self-contained C++20/ObjC++ multi-shard GGUF inference engine (`engine/` → `build/cinder-infer` + `build/engine/r9700_ops.hsaco`) built directly on `libcinder_metal`, `cinder_metal_ring`, vectorized Metal 4 MSL (`engine/kernels/metal_ops.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/r9700_ops.hip`), implementing a symmetric `ComputeBackend` (`CpuRef`, `Metal`, `Hip`) and `DualGpuEngine` scheduler across 11 GGML quants (`F32`/`F16`/`BF16`/`Q4_0`/`Q5_0`/`Q5_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`) for `llama`/`qwen2`/`qwen3`, `qwen35`, `qwen35moe` (routed top-K + gated shared expert + embedded `nextn` MTP), and `qwen4exp` (`mHC` 4-stream + `QSA` sparse indexer + lazy host-mmap `PLE` `IQ4_NL` + `Q5_1` MoE + standalone/embedded MTP) in all 6 modes (`single-*`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` with external drafters or native `--draft-mode mtp`).
 _Avoid_: llama.cpp wrapper, runtime fork
 
 **`cinder-stat`**:

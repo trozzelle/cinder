@@ -19,7 +19,11 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
 9. **Stage 2b.1 (PASSED 2026-11-30):** Self-contained C++20/ObjC++ heterogeneous dual-GPU GGUF inference engine (`engine/` → `build/cinder-infer` + `build/engine/r9700_ops.hsaco`, zero external ML dependencies) over Stage 2a `libcinder_metal` + `cinder_metal_ring` + Metal 4 + Cinder HIP 7 (`libamdhip64.dylib`), supporting **Qwen3.5/3.6 hybrid Gated DeltaNet + gated Full Attention (`qwen35`)** and classic **`llama` / `qwen2` / `qwen3`** across **`F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`** in all 5 modes (`single-metal`, `single-hip`, `layer-split`, `prefill-decode`, `speculative` with DeltaNet snapshot/rollback). Live M5 Ultra + R9700 verification (SIP ON, `0`-byte DART leak):
    - **`Qwen3.5-0.8B-Q8_0`**: 100% identical greedy output across all modes (`single-metal` `187.6 tok/s`, `single-hip` `163.1 tok/s`, `Δ=1.7e-5` top-1 logit; `layer-split` R9700→M5 `170.9 tok/s` / `370 µs` zero-copy handoff; `prefill-decode` `178.5 tok/s` / `24.2 ms` 24-layer hybrid KV+DeltaNet transfer; `speculative` `100%` accept / `0.8 µs` handoff).
    - **`Qwen3.5-9B-Q4_K_M` + `0.8B-Q8_0` drafter** (`Q4_K` + `Q5_K` + `Q6_K` + `Q8_0` + `F32`, 32 layers): 100% identical 160-token output across all modes (`single-metal` `220.9 tok/s` prefill / `58.0 tok/s` decode; `single-hip` `120.0 tok/s` prefill / `58.2 tok/s` decode, `Δ=1.7e-5` top-1 logit; `layer-split` R9700 `[0..16)`→M5 `[16..32)` `145.6 tok/s` prefill / `54.7 tok/s` decode, `zero_copy=true`; `prefill-decode` R9700→M5 `57.2 tok/s` decode / `64.5 ms` 32-layer KV+DeltaNet transfer; `speculative` R9700 `0.8B`→M5 `9B` `K=4`: `222.5 tok/s` prefill / `51.0 tok/s` decode, `67.4%` accept rate, `0.3 µs` draft handoff, `Δ=1.1e-5` logit parity across live DeltaNet rollbacks).
-10. **Stage 2b.2 (next):** Per-token DeltaNet snapshot verify (zero-replay speculative decode), MLX 4-bit affine safetensors (`q4g64`/`q8g64`), MoE `expert-split` (`qwen35moe`), and OpenAI HTTP streaming server (`cinder-serve`).
+10. **Stage 2b.2 (PASSED 2026-11-30):** Multi-shard GGUF (`-00001-of-0000N.gguf` / `split.count`), 11 GGML quant types (`+Q4_0`, `Q5_0`, `Q5_1`, `IQ4_NL`), **`qwen35moe`** (routed top-K + sigmoid-gated shared expert + embedded `nextn` MTP), **`qwen4exp`** (`mHC` 4-stream low-rank hyper-connections + `QSA` sparse indexer attention + lazy host-mmap `PLE` `IQ4_NL` n-gram hash & dilated conv1d + `sigmoid(z)` GDN + `Q5_1` MoE + standalone/embedded MTP), heterogeneous **`expert-split`** (`--mode expert-split`), VRAM-aware asymmetric `layer-split` (`--hip-vram-budget-gb`), **zero-replay per-token recurrent state ring** (`K+1` DeltaNet + PLE slots), **native `--draft-mode mtp`** (with MTP prompt KV prefill), and vectorized Metal 4 + R9700 `gfx1201` kernels. Live M5 Ultra + R9700 verification (SIP ON, `0`-byte DART leak across all runs):
+    - **`Qwen3.5-9B-Q4_K_M` + `0.8B-Q8_0`** (`qwen35`): `single-metal` **`90.7 tok/s`** decode (**+56.3%** vs 2b.1); `single-hip` **`67.8 tok/s`** (**+16.5%**, `Δ=3.3e-4`); `layer-split` **`76.2 tok/s`** (**+39.4%**, `zero_copy=true`); zero-replay `speculative` (`R9700 0.8B`→`M5 9B`, `K=4`) **`82.4 tok/s`** (**+61.5%** vs 2b.1, `71.2%` accept, `spec_zero_replay=true`, `0.3 µs` handoff, `Δ=1.1e-4`).
+    - **`Qwen3.6-35B-A3B-UD-Q4_K_M`** (`qwen35moe`, `22.66 GB`, embedded `blk.40.nextn` MTP): 100% identical 60-token output across all 6 modes — `single-metal` `133.9` prefill / `111.4 tok/s` decode; `single-hip` **`198.6 tok/s` prefill (+48.3% vs M5 Ultra)** / `79.9 tok/s` decode (`Δ=4.4e-5`); `layer-split` `141.6` / `92.6 tok/s`; `expert-split` (M5 trunk + R9700 experts) **`176.2 tok/s` prefill (+31.6% vs M5 Ultra)** / `66.9 tok/s` decode (`2,314` active / `86` skipped, `111.7 µs` handoff, `Δ=4.2e-4`); `prefill-decode` `147.2` / `89.4 tok/s` (`71.0 ms` state transfer); **native MTP (`R9700`→`M5 Ultra`, `K=2`)** **`131.0 tok/s` decode (+17.6% vs M5 Ultra solo, `68.0%` accept, `spec_zero_replay=true`, `Δ=6.3e-5`)**.
+    - **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (`qwen4exp`, **177B 4-shard**, `111.33 GB` + `2.79 GB` standalone MTP): 100% identical 48-token output across all 4 modes — `single-metal` `41.5` prefill / `46.7 tok/s` decode; VRAM-aware `layer-split` (R9700 prefix→M5 Ultra, 4× `mHC` handoff) **`47.3 tok/s` prefill (+14.0%)** / `40.7 tok/s` decode (`zero_copy=true`, `Δ=5.3e-5`); `expert-split` (M5 trunk + R9700 experts) **`61.0 tok/s` prefill (+47.1% vs M5 Ultra)** / `34.4 tok/s` decode (`2,272` active / `32` skipped, `134.0 µs` handoff, `Δ=6.0e-4`); **native standalone MTP (`R9700 MTP`→`M5 Ultra 177B`, `K=3`)** **`60.3 tok/s` decode (+29.1% vs M5 Ultra solo, `63.3%` accept, `spec_zero_replay=true`, `171.9 µs` handoff, `Δ=3.4e-5`)**.
+11. **Stage 2b.3 (next):** MLX 4-bit/8-bit affine safetensors (`q4g64`/`q8g64`), continuous batching, and OpenAI HTTP streaming server (`cinder-serve`).
 
 ## Quick Run
 
@@ -31,7 +35,7 @@ make llama-vulkan   # builds llama.cpp (GGML_VULKAN=ON, Metal/BLAS off)
 make loom-serve     # builds pinned ROCm/hrx-system (libamdf, amdf-info, loom-serve) for macOS arm64
 make hip            # builds libamdhip64.dylib + hrx-info (build/hip/) and fetches ROCm 7.0.51831 sysroot
 make metal          # builds build/metal/libcinder_metal.dylib (zero-copy Metal <-> R9700 fabric)
-make engine         # builds build/cinder-infer (Stage 2b.1 dual-GPU GGUF inference engine)
+make engine         # builds build/cinder-infer (Stage 2b.1/2b.2 dual-GPU GGUF inference engine)
 make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r9700_ops.hsaco (gfx1201)
 
 ./build/cinderd &
@@ -43,11 +47,14 @@ make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r970
 ./build/test_cinder_hip
 ./build/test_cinder_metal_dual --hip    # live M5 Ultra Metal 4 <-> R9700 zero-copy HIP 7 sweep & ring benchmarks
 ./build/test_cinder_metal_dual --hsa    # live M5 Ultra Metal 4 <-> R9700 zero-copy HSA VRAM round-trip
-./build/cinder-infer --mode layer-split --first-gpu hip --second-gpu metal \
-  --model /path/to/Qwen3.5-9B-Q4_K_M.gguf --prompt "Explain Thunderbolt 5." --max-tokens 128
-./build/cinder-infer --mode speculative --draft-gpu hip --target-gpu metal \
-  --draft-model /path/to/Qwen3.5-0.8B-Q8_0.gguf --model /path/to/Qwen3.5-9B-Q4_K_M.gguf \
-  --draft-tokens 4 --prompt "Write a C++20 Fibonacci function." --max-tokens 160
+./build/cinder-infer --mode expert-split --first-gpu metal --second-gpu hip \
+  --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --prompt "Explain Thunderbolt 5." --max-tokens 128
+./build/cinder-infer --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal \
+  --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
+./build/cinder-infer --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal \
+  --model /path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+  --mtp-model /path/to/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf \
+  --draft-tokens 3 --prompt "Explain Thunderbolt 5." --max-tokens 128
 CINDER_SOCKET=/tmp/cinderd.sock ./build/hip/hrx-info
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
