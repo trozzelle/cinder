@@ -1247,23 +1247,15 @@ public:
 	{
 		if (seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
 			return -EINVAL;
+		if (!experts_only_ && states_.size() != layers_.size())
+			return -EINVAL;
 		out = StateSnapshot{};
 		out.seq_len     = seq_len;
 		out.mtp_seq_len = has_mtp_ ? mtp_seq_len : 0u;
 
-		struct CpuSnapHdr {
-			uint32_t magic;
-			uint32_t version;
-			uint32_t layer_start;
-			uint32_t layer_end;
-			uint32_t seq_len;
-			uint32_t mtp_seq_len;
-			uint32_t has_mtp;
-			uint32_t experts_only;
-		};
-		CpuSnapHdr hdr{0x43534E50u, 1u, layer_start_, layer_end_,
-			       seq_len, out.mtp_seq_len, has_mtp_ ? 1u : 0u,
-			       experts_only_ ? 1u : 0u};
+		StateSnapshotHeader hdr{kSnapMagicCpu, 1u, layer_start_, layer_end_,
+					seq_len, out.mtp_seq_len, has_mtp_ ? 1u : 0u,
+					experts_only_ ? 1u : 0u};
 
 		auto append_bytes = [&](const void *p, size_t n) {
 			if (n == 0u)
@@ -1316,35 +1308,55 @@ public:
 	int restore_state_snapshot(const StateSnapshot &snap,
 				   uint32_t restore_seq_len = 0u) override
 	{
-		struct CpuSnapHdr {
-			uint32_t magic;
-			uint32_t version;
-			uint32_t layer_start;
-			uint32_t layer_end;
-			uint32_t seq_len;
-			uint32_t mtp_seq_len;
-			uint32_t has_mtp;
-			uint32_t experts_only;
-		};
-		if (snap.payload.size() < sizeof(CpuSnapHdr))
+		if (snap.payload.size() < sizeof(StateSnapshotHeader))
 			return -EINVAL;
 
-		CpuSnapHdr hdr{};
+		StateSnapshotHeader hdr{};
 		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-		if (hdr.magic != 0x43534E50u || hdr.version != 1u ||
+		if (hdr.magic != kSnapMagicCpu || hdr.version != 1u ||
 		    hdr.layer_start != layer_start_ || hdr.layer_end != layer_end_ ||
 		    hdr.has_mtp != (has_mtp_ ? 1u : 0u) ||
 		    hdr.experts_only != (experts_only_ ? 1u : 0u))
 			return -EINVAL;
 
-		const uint32_t copy_seq = (restore_seq_len > 0u && restore_seq_len <= hdr.seq_len)
-					  ? restore_seq_len : hdr.seq_len;
-		if (copy_seq > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
+		if (experts_only_) {
+			reset_state();
+			return 0;
+		}
+		if (states_.size() != layers_.size())
+			return -EINVAL;
+
+		auto has_owned_recurrent = [&]() {
+			for (const auto &lw : layers_) {
+				if (lw.kind == LayerKind::LinearAttention || lw.has_ple)
+					return true;
+			}
+			return false;
+		};
+
+		uint32_t copy_seq = 0u;
+		uint32_t mtp_copy = 0u;
+		if (hdr.seq_len > 0u) {
+			if (restore_seq_len > hdr.seq_len)
+				return -EINVAL;
+			copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
+			if (copy_seq < hdr.seq_len && has_owned_recurrent())
+				return -EINVAL;
+			if (has_mtp_ && hdr.mtp_seq_len > 0u)
+				mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
+		} else if (has_mtp_ && hdr.mtp_seq_len > 0u) {
+			const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
+			if (want_mtp > hdr.mtp_seq_len)
+				return -EINVAL;
+			mtp_copy = want_mtp;
+		} else if (restore_seq_len > 0u) {
+			return -EINVAL;
+		}
+
+		if (copy_seq > max_seq_len_ || mtp_copy > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
 			return -EINVAL;
 
 		reset_state();
-		if (experts_only_)
-			return 0;
 
 		size_t off = sizeof(hdr);
 		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
@@ -1391,8 +1403,6 @@ public:
 		}
 
 		if (has_mtp_ && hdr.mtp_seq_len > 0u) {
-			const uint32_t mtp_copy = std::min(hdr.mtp_seq_len,
-							   copy_seq > 0u ? copy_seq - 1u : 0u);
 			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
 			const size_t copy_kv   = static_cast<size_t>(mtp_copy) * kv_stride * sizeof(uint16_t);
 			if (!skip_or_copy(mtp_state_.k_cache.data(), copy_kv, stored_kv) ||

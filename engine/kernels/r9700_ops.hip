@@ -1860,7 +1860,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q6_k(const float   *X,
 	}
 }
 
-template <uint32_t QTYPE>
+template <uint32_t QTYPE, uint32_t G, bool IS_Q8>
 __device__ __forceinline__ void matmul_mlx_hip_impl(const float   *X,
 						    const uint8_t *W,
 						    const float   *bias,
@@ -1882,15 +1882,68 @@ __device__ __forceinline__ void matmul_mlx_hip_impl(const float   *X,
 	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
 
-	for (uint32_t dt = 0u; dt < nt; dt++) {
-		const float *xt = X + static_cast<uint64_t>(t0 + dt) * static_cast<uint64_t>(K);
+	if (nt == 1u) {
+		const float *xt = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
 		const float s = dot_quant_row_wave32<QTYPE>(xt, wr, K, lane);
 		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + dt) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = s + bv;
+			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = s + bv;
+		return;
+	}
+
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	const float *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const uint32_t nb = K / G;
+	const uint64_t blk_bytes = IS_Q8 ? (8ull + static_cast<uint64_t>(G))
+					 : (8ull + static_cast<uint64_t>(G >> 1));
+	const uint32_t elems_per_lane = G >> 5;
+
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
+	for (uint32_t b = 0u; b < nb; b++) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(b) * blk_bytes;
+		const float sc = *reinterpret_cast<const float *>(blk);
+		const float bi = *reinterpret_cast<const float *>(blk + 4u);
+		const uint64_t b_off = static_cast<uint64_t>(b) * static_cast<uint64_t>(G);
+
+		if (IS_Q8) {
+			const uint8_t *qb = blk + 8u;
+			for (uint32_t e = 0u; e < elems_per_lane; e++) {
+				const uint32_t i = lane * elems_per_lane + e;
+				const float wf = fmaf(sc, static_cast<float>(qb[i]), bi);
+				const uint64_t idx = b_off + static_cast<uint64_t>(i);
+#pragma unroll
+				for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+					if (ti < nt)
+						sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
+				}
+			}
+		} else {
+			const uint32_t *qs = reinterpret_cast<const uint32_t *>(blk + 8u);
+			for (uint32_t e = 0u; e < elems_per_lane; e++) {
+				const uint32_t i = lane * elems_per_lane + e;
+				const uint32_t w = qs[i >> 3];
+				const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
+				const float wf = fmaf(sc, static_cast<float>(q), bi);
+				const uint64_t idx = b_off + static_cast<uint64_t>(i);
+#pragma unroll
+				for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+					if (ti < nt)
+						sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
+				}
+			}
+		}
+	}
+
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
-#define DEFINE_MATMUL_MLX_HIP(NAME, QTYPE)                                           \
+#define DEFINE_MATMUL_MLX_HIP(NAME, QTYPE, G, IS_Q8)                                 \
 extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,             \
 				const uint8_t *W,                                    \
 				const float   *bias,                                 \
@@ -1901,15 +1954,15 @@ extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,        
 				uint32_t       row_bytes,                            \
 				uint32_t       has_bias)                             \
 {                                                                                    \
-	matmul_mlx_hip_impl<QTYPE>(X, W, bias, Y, n_tokens, K, R, row_bytes, has_bias); \
+	matmul_mlx_hip_impl<QTYPE, G, IS_Q8>(X, W, bias, Y, n_tokens, K, R, row_bytes, has_bias); \
 }
 
-DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g32,  GGML_MLX_Q4_G32)
-DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g64,  GGML_MLX_Q4_G64)
-DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g128, GGML_MLX_Q4_G128)
-DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g32,  GGML_MLX_Q8_G32)
-DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g64,  GGML_MLX_Q8_G64)
-DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g128, GGML_MLX_Q8_G128)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g32,  GGML_MLX_Q4_G32,  32u,  false)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g64,  GGML_MLX_Q4_G64,  64u,  false)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g128, GGML_MLX_Q4_G128, 128u, false)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g32,  GGML_MLX_Q8_G32,  32u,  true)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g64,  GGML_MLX_Q8_G64,  64u,  true)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g128, GGML_MLX_Q8_G128, 128u, true)
 
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */

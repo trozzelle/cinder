@@ -215,6 +215,7 @@ private:
 	ModelConfig                 draft_cfg_;
 	Tokenizer                   tok_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
+	std::vector<uint8_t>        cached_mtp_boundary_h_;
 	bool                        shared_zero_copy_ = false;
 
 	cinder_metal_ctx_t  *mctx_      = nullptr;
@@ -240,7 +241,33 @@ private:
 			   const std::vector<int32_t> &prompt_ids,
 			   uint32_t layer_start,
 			   uint32_t layer_end,
-			   uint32_t &last_n_out);
+			   uint32_t &last_n_out,
+			   const std::atomic<bool> *cancel_flag = nullptr);
+
+	bool emit_token(int32_t tok_id,
+			const GenerateRequest &req,
+			RunStats &stats,
+			const TokenCallback &on_token) const;
+
+	void save_prefix_snapshot(const std::vector<int32_t> &toks,
+				  uint32_t seq_n,
+				  bool include_secondary,
+				  bool is_mtp = false,
+				  const uint8_t *mtp_boundary_h = nullptr,
+				  size_t mtp_boundary_bytes = 0u);
+
+	int decode_single_backend(ComputeBackend *backend,
+				  int32_t cur_tok,
+				  uint32_t &pos,
+				  std::vector<int32_t> *processed,
+				  const GenerateRequest &req,
+				  const EngineOptions &eff,
+				  std::vector<float> &logits,
+				  std::mt19937_64 &rng,
+				  RunStats &stats,
+				  const TokenCallback &on_token,
+				  const char *err_prefix,
+				  std::string *err);
 
 	int run_single(const GenerateRequest &req,
 		       RunStats &stats,

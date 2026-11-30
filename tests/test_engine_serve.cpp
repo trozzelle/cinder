@@ -16,6 +16,8 @@
 #include "server.h"
 
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +28,7 @@
 #include <random>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -230,7 +233,45 @@ void test_json()
 
 	CHECK(json_parse("{bad", v2, &err) != 0, "malformed must fail");
 	CHECK(json_parse("[1,2] trailing", v2, &err) != 0, "trailing must fail");
+
+	/* Out-of-range floats must not cause UB in as_int() */
+	CHECK(json_parse(R"({"big":1e30,"neg":-1e30,"sub":1e-320})", v2, &err) == 0,
+	      "huge and subnormal floats must parse");
+	CHECK(v2.find("big")->as_int(77) == 77, "out-of-range positive float as_int must return default");
+	CHECK(v2.find("neg")->as_int(88) == 88, "out-of-range negative float as_int must return default");
+	CHECK(std::isfinite(v2.find("sub")->as_double(1.0)), "subnormal float must remain finite");
 	std::printf("[PASS] json_parser_and_serializer\n");
+}
+
+bool is_valid_utf8(std::string_view s)
+{
+	size_t i = 0;
+	while (i < s.size()) {
+		unsigned char c = static_cast<unsigned char>(s[i]);
+		if (c < 0x80u) {
+			i++;
+		} else if ((c & 0xE0u) == 0xC0u) {
+			if (i + 1 >= s.size() || (static_cast<unsigned char>(s[i + 1]) & 0xC0u) != 0x80u)
+				return false;
+			i += 2;
+		} else if ((c & 0xF0u) == 0xE0u) {
+			if (i + 2 >= s.size() ||
+			    (static_cast<unsigned char>(s[i + 1]) & 0xC0u) != 0x80u ||
+			    (static_cast<unsigned char>(s[i + 2]) & 0xC0u) != 0x80u)
+				return false;
+			i += 3;
+		} else if ((c & 0xF8u) == 0xF0u) {
+			if (i + 3 >= s.size() ||
+			    (static_cast<unsigned char>(s[i + 1]) & 0xC0u) != 0x80u ||
+			    (static_cast<unsigned char>(s[i + 2]) & 0xC0u) != 0x80u ||
+			    (static_cast<unsigned char>(s[i + 3]) & 0xC0u) != 0x80u)
+				return false;
+			i += 4;
+		} else {
+			return false;
+		}
+	}
+	return true;
 }
 
 void test_reasoning_and_stop_filters()
@@ -264,14 +305,26 @@ void test_reasoning_and_stop_filters()
 		out.append(sf.feed(tok));
 	CHECK(sf.stopped() && sf.matched_stop() == "STOP", "stop sequence not triggered");
 	CHECK(out == "Hello ", "stop sequence leaked bytes");
+
+	/* Multibyte UTF-8 safety: 1-byte feeding must never split UTF-8 codepoints across chunks */
+	StopSequenceFilter sf_u8({"STOP_LONG_SEQ"});
+	std::string u8_in = "Hi \xF0\x9F\x98\x80 ok \xE4\xB8\xAD STOP_LONG_SEQ tail";
+	std::string u8_out;
+	for (char ch : u8_in) {
+		std::string piece = sf_u8.feed(std::string_view(&ch, 1));
+		CHECK(is_valid_utf8(piece), "StopSequenceFilter emitted split UTF-8 chunk");
+		u8_out.append(piece);
+	}
+	CHECK(sf_u8.stopped() && u8_out == "Hi \xF0\x9F\x98\x80 ok \xE4\xB8\xAD ",
+	      "UTF-8 StopSequenceFilter output mismatch");
 	std::printf("[PASS] reasoning_parser_and_stop_filter\n");
 }
 
-void test_hybrid_prefix_cache_parity(const fs::path &model_dir)
+void test_hybrid_prefix_cache_parity(const fs::path &model_dir, bool cpu_only)
 {
 	EngineOptions opts;
 	opts.model_path         = model_dir.string();
-	opts.mode               = ExecMode::SingleMetal;
+	opts.mode               = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
 	opts.context_len        = 64u;
 	opts.prefill_chunk      = 4u;
 	opts.temperature        = 0.0f;
@@ -341,8 +394,429 @@ void test_hybrid_prefix_cache_parity(const fs::path &model_dir)
 		mt_err = std::max(mt_err, std::fabs(st3_cached.last_logits[i] - st3_uncached.last_logits[i]));
 	CHECK(mt_err < 1e-4f, "multi-turn prefix cache hit logit error >= 1e-4");
 
-	std::printf("[PASS] hybrid_prefix_cache_parity (qwen35 Metal): sys_err=%.3e turn_err=%.3e\n",
-		    max_err, mt_err);
+	std::printf("[PASS] hybrid_prefix_cache_parity (qwen35 %s): sys_err=%.3e turn_err=%.3e\n",
+		    cpu_only ? "CPU" : "Metal", max_err, mt_err);
+}
+
+/* Create a tiny pure-attention Qwen3 dir (for partial-prefix & EOS+stop tests) */
+void create_tiny_qwen3_dir(const fs::path &dir, bool force_eos_on_second_step = false)
+{
+	fs::create_directories(dir);
+	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	std::mt19937 rng(555u);
+	std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> r(n);
+		for (float &x : r) x = dist(rng);
+		return r;
+	};
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"]          = "qwen3";
+	cfg["vocab_size"]          = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"]   = 2;
+	cfg["hidden_size"]         = static_cast<int64_t>(D);
+	cfg["intermediate_size"]   = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+	cfg["head_dim"]            = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"]        = 1e-6;
+	cfg["rope_theta"]          = 10000.0;
+	cfg["tie_word_embeddings"] = false;
+	write_text(dir / "config.json", json_stringify(cfg));
+
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0; i < V - 4u; i++) {
+		std::string s = (i < 26u) ? std::string(1, static_cast<char>('a' + i))
+					  : ("w" + std::to_string(i));
+		vocab[s] = static_cast<int64_t>(i);
+	}
+	JsonValue added = JsonValue::make_array();
+	auto sp = [&](uint32_t id, const char *s, bool is_sp) {
+		JsonValue a = JsonValue::make_object();
+		a["id"] = static_cast<int64_t>(id);
+		a["content"] = s;
+		a["special"] = is_sp;
+		added.push_back(std::move(a));
+	};
+	sp(V - 4u, "<|im_start|>", true);
+	sp(V - 3u, "<|im_end|>", true);
+	sp(V - 2u, "<think>", false);
+	sp(V - 1u, "</think>", false);
+
+	JsonValue m = JsonValue::make_object();
+	m["type"] = "BPE"; m["vocab"] = std::move(vocab); m["merges"] = JsonValue::make_array();
+	JsonValue dec = JsonValue::make_object(); dec["type"] = "ByteLevel";
+	JsonValue tj = JsonValue::make_object();
+	tj["model"] = std::move(m); tj["added_tokens"] = std::move(added); tj["decoder"] = std::move(dec);
+	write_text(dir / "tokenizer.json", json_stringify(tj));
+
+	std::vector<SfT> ts;
+	std::vector<float> emb = rvec(V * D);
+	std::vector<float> head = rvec(V * D);
+	if (force_eos_on_second_step) {
+		/* Token 0 ("a") has positive dim 0; token 1 ("b") has negative dim 0.
+		 * Head row 1 ("b") reads +dim0, head row V-3 ("<|im_end|>") reads -dim0.
+		 * With zero layer weights (identity residual), prompt [0] emits "b" then "<|im_end|>"! */
+		std::fill(emb.begin(), emb.end(), 0.0f);
+		std::fill(head.begin(), head.end(), 0.0f);
+		emb[0u * D + 0u] =  2.0f;
+		emb[1u * D + 0u] = -2.0f;
+		head[1u * D + 0u]       =  5.0f;
+		head[(V - 3u) * D + 0u] = -5.0f;
+	}
+	add_bf16(ts, "model.embed_tokens.weight", {V, D}, emb);
+	add_bf16(ts, "lm_head.weight", {V, D}, head);
+	add_bf16(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+
+	for (uint32_t l = 0; l < 2u; l++) {
+		std::string pl = "model.layers." + std::to_string(l) + ".";
+		auto wvec = [&](size_t n) { return force_eos_on_second_step ? std::vector<float>(n, 0.0f) : rvec(n); };
+		add_bf16(ts, pl + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16(ts, pl + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16(ts, pl + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16(ts, pl + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16(ts, pl + "self_attn.q_proj.weight", {NH * HD, D}, wvec(NH * HD * D));
+		add_bf16(ts, pl + "self_attn.k_proj.weight", {NKV * HD, D}, wvec(NKV * HD * D));
+		add_bf16(ts, pl + "self_attn.v_proj.weight", {NKV * HD, D}, wvec(NKV * HD * D));
+		add_bf16(ts, pl + "self_attn.o_proj.weight", {D, NH * HD}, wvec(D * NH * HD));
+		add_bf16(ts, pl + "mlp.gate_proj.weight", {FF, D}, wvec(FF * D));
+		add_bf16(ts, pl + "mlp.up_proj.weight", {FF, D}, wvec(FF * D));
+		add_bf16(ts, pl + "mlp.down_proj.weight", {D, FF}, wvec(D * FF));
+	}
+	write_sf(dir / "model.safetensors", ts);
+}
+
+/* Create a tiny Qwen3.5 + embedded Native MTP block directory */
+void create_tiny_qwen35_mtp_dir(const fs::path &dir)
+{
+	create_tiny_qwen35_dir(dir);
+	/* Rewrite config.json with mtp_num_hidden_layers = 1 and append mtp.* tensors */
+	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	const uint32_t SKH = 2u, SVH = 2u, SKD = 16u, SVD = 16u;
+	const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD;
+	const uint32_t SINN = SVH * SVD;
+
+	std::mt19937 rng(777u);
+	std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+	auto rvec = [&](size_t n) {
+		std::vector<float> r(n);
+		for (float &x : r) x = dist(rng);
+		return r;
+	};
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"]              = "qwen3_5";
+	cfg["vocab_size"]              = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"]       = 2;
+	cfg["hidden_size"]             = static_cast<int64_t>(D);
+	cfg["intermediate_size"]       = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"]     = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"]     = static_cast<int64_t>(NKV);
+	cfg["head_dim"]                = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"]            = 1e-6;
+	cfg["rope_theta"]              = 10000.0;
+	cfg["tie_word_embeddings"]     = true;
+	cfg["attn_output_gate"]        = true;
+	cfg["full_attention_interval"] = 2;
+	cfg["linear_conv_kernel_dim"]  = 4;
+	cfg["linear_num_key_heads"]    = static_cast<int64_t>(SKH);
+	cfg["linear_num_value_heads"]  = static_cast<int64_t>(SVH);
+	cfg["linear_key_head_dim"]     = static_cast<int64_t>(SKD);
+	cfg["linear_value_head_dim"]   = static_cast<int64_t>(SVD);
+	cfg["mtp_num_hidden_layers"]   = 1;
+	write_text(dir / "config.json", json_stringify(cfg));
+
+	std::vector<SfT> ts;
+	add_bf16(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
+	add_bf16(ts, "model.norm.weight", {D}, std::vector<float>(D, 0.0f));
+
+	std::string p0 = "model.layers.0.";
+	add_bf16(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p0 + "linear_attn.in_proj_qkv.weight", {SQKV, D}, rvec(SQKV * D));
+	add_bf16(ts, p0 + "linear_attn.in_proj_z.weight", {SINN, D}, rvec(SINN * D));
+	add_bf16(ts, p0 + "linear_attn.in_proj_a.weight", {SVH, D}, rvec(SVH * D));
+	add_bf16(ts, p0 + "linear_attn.in_proj_b.weight", {SVH, D}, rvec(SVH * D));
+	add_bf16(ts, p0 + "linear_attn.out_proj.weight", {D, SINN}, rvec(D * SINN));
+	add_bf16(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f));
+	add_f32 (ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f));
+	add_bf16(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f));
+	add_bf16(ts, p0 + "linear_attn.norm.weight", {SVD}, std::vector<float>(SVD, 1.0f));
+	add_bf16(ts, p0 + "mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p0 + "mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p0 + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+
+	std::string p1 = "model.layers.1.";
+	add_bf16(ts, p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p1 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, p1 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+	add_bf16(ts, p1 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+	add_bf16(ts, p1 + "self_attn.q_proj.weight", {2u * NH * HD, D}, rvec(2u * NH * HD * D));
+	add_bf16(ts, p1 + "self_attn.k_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+	add_bf16(ts, p1 + "self_attn.v_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+	add_bf16(ts, p1 + "self_attn.o_proj.weight", {D, NH * HD}, rvec(D * NH * HD));
+	add_bf16(ts, p1 + "mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p1 + "mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, p1 + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+
+	/* Embedded MTP nextn block (mapped to blk.2.*) */
+	add_bf16(ts, "mtp.pre_fc_norm_embedding.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, "mtp.pre_fc_norm_hidden.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, "mtp.fc.weight", {D, 2u * D}, rvec(D * 2u * D));
+	add_bf16(ts, "mtp.norm.weight", {D}, std::vector<float>(D, 0.0f));
+	std::string pm = "mtp.layers.0.";
+	add_bf16(ts, pm + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, pm + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f));
+	add_bf16(ts, pm + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+	add_bf16(ts, pm + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.0f));
+	add_bf16(ts, pm + "self_attn.q_proj.weight", {2u * NH * HD, D}, rvec(2u * NH * HD * D));
+	add_bf16(ts, pm + "self_attn.k_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+	add_bf16(ts, pm + "self_attn.v_proj.weight", {NKV * HD, D}, rvec(NKV * HD * D));
+	add_bf16(ts, pm + "self_attn.o_proj.weight", {D, NH * HD}, rvec(D * NH * HD));
+	add_bf16(ts, pm + "mlp.gate_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, pm + "mlp.up_proj.weight", {FF, D}, rvec(FF * D));
+	add_bf16(ts, pm + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
+
+	write_sf(dir / "model.safetensors", ts);
+}
+
+void test_stop_filter_with_eos(const fs::path &tmp_root)
+{
+	fs::path dir = tmp_root / "q3_eos";
+	create_tiny_qwen3_dir(dir, true);
+
+	EngineOptions opts;
+	opts.model_path         = dir.string();
+	opts.mode               = ExecMode::SingleCpu;
+	opts.context_len        = 32u;
+	opts.temperature        = 0.0f;
+	opts.prefix_cache_slots = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	/* Model emits token 1 ("b") then EOS token 45 ("<|im_end|>").
+	 * Use stop_strings = {"bx"} so "b" is held back when EOS arrives!
+	 * Without the fix, "b" was dropped and EOS tail ("<|im_end|>") leaked. */
+	GenerateRequest req;
+	req.prompt_ids   = {0};
+	req.max_tokens   = 8u;
+	req.stop_strings = {"bx"};
+
+	std::string emitted;
+	RunStats st;
+	int rc = eng.generate(req, st, [&](int32_t tok_id, const std::string &piece) {
+		if (tok_id >= 0 && eng.tokenizer().is_eos(tok_id))
+			return;
+		emitted.append(piece);
+	}, &err);
+	CHECK(rc == 0, err.c_str());
+	CHECK(!st.stopped_by_sequence, "should stop on EOS, not stop sequence");
+	CHECK(emitted == "b", "held-back valid token must flush without dropping or leaking EOS");
+	std::printf("[PASS] stop_filter_with_eos (emitted='%s')\n", emitted.c_str());
+}
+
+void test_prefix_cache_extended(const fs::path &tmp_root, const fs::path &q35_dir, bool cpu_only)
+{
+	/* 1. PrefixCache LRU slot & byte eviction + record_hit/record_miss */
+	{
+		PrefixCache pc(2u, 256u);
+		StateSnapshot s1; s1.seq_len = 2u; s1.payload.assign(64u, 1u);
+		StateSnapshot s2; s2.seq_len = 2u; s2.payload.assign(64u, 2u);
+		StateSnapshot s3; s3.seq_len = 2u; s3.payload.assign(64u, 3u);
+		pc.insert({1, 2}, s1, StateSnapshot{});
+		pc.insert({3, 4}, s2, StateSnapshot{});
+		uint32_t mlen = 0u;
+		const PrefixCacheEntry *e = pc.find_best_match({1, 2, 9}, true, mlen);
+		CHECK(e != nullptr && mlen == 2u, "LRU hit on {1,2}");
+		/* Before record_hit, hits must still be 0 */
+		CHECK(pc.stats().hits == 0u, "find_best_match must not prematurely increment hits");
+		pc.record_hit(e, mlen); /* bumps {1,2} MRU */
+		CHECK(pc.stats().hits == 1u && pc.stats().saved_tokens == 2u, "record_hit updates counters");
+		/* Inserting {5,6} must evict LRU {3,4}, preserving {1,2} */
+		pc.insert({5, 6}, s3, StateSnapshot{});
+		CHECK(pc.stats().entries == 2u, "slot cap must evict to 2 entries");
+		CHECK(pc.find_best_match({3, 4, 9}, true, mlen) == nullptr, "LRU entry {3,4} must be evicted");
+		CHECK(pc.find_best_match({1, 2, 9}, true, mlen) != nullptr, "MRU entry {1,2} must remain");
+	}
+
+	/* 2. Pure-attention Qwen3 partial prefix matching + parity */
+	{
+		fs::path q3_dir = tmp_root / "q3_partial";
+		create_tiny_qwen3_dir(q3_dir, false);
+
+		EngineOptions opts;
+		opts.model_path         = q3_dir.string();
+		opts.mode               = ExecMode::SingleCpu;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 4u;
+		opts.temperature        = 0.0f;
+		opts.dump_logits        = true;
+		opts.prefix_cache_slots = 4u;
+		opts.prefix_cache_mb    = 64u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		GenerateRequest r1;
+		r1.prompt_ids = {1, 2, 3, 4, 5, 6, 7, 8};
+		r1.max_tokens = 2u;
+		RunStats s1;
+		CHECK(eng.generate(r1, s1, nullptr, &err) == 0, err.c_str());
+
+		/* Prompt shares first 5 tokens with cached 9-token snapshot -> partial match len=5 */
+		GenerateRequest r2;
+		r2.prompt_ids = {1, 2, 3, 4, 5, 20, 21};
+		r2.max_tokens = 4u;
+		RunStats s2_hit, s2_cold;
+		CHECK(eng.generate(r2, s2_hit, nullptr, &err) == 0, err.c_str());
+		CHECK(s2_hit.prefix_cache_hit && s2_hit.cached_prompt_tokens == 5u,
+		      "pure-attention model should partial-match 5 tokens");
+		eng.clear_prefix_cache();
+		CHECK(eng.generate(r2, s2_cold, nullptr, &err) == 0, err.c_str());
+		CHECK(s2_hit.generated_ids == s2_cold.generated_ids, "partial-prefix generated_ids mismatch");
+		float perr = 0.0f;
+		for (size_t i = 0; i < s2_hit.last_logits.size(); i++)
+			perr = std::max(perr, std::fabs(s2_hit.last_logits[i] - s2_cold.last_logits[i]));
+		CHECK(perr < 1e-5f, "partial-prefix logit error >= 1e-5");
+	}
+
+	/* 3. LayerSplit PrefixCache parity */
+	{
+		EngineOptions opts;
+		opts.model_path         = q35_dir.string();
+		opts.mode               = ExecMode::LayerSplit;
+		opts.split_layer        = 1u;
+		opts.first_gpu          = GpuChoice::Cpu;
+		opts.second_gpu         = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		opts.wire_f32           = true;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 4u;
+		opts.temperature        = 0.0f;
+		opts.dump_logits        = true;
+		opts.prefix_cache_slots = 4u;
+		opts.prefix_cache_mb    = 64u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		GenerateRequest r1;
+		r1.prompt_ids = {1, 2, 3, 4, 5, 6};
+		r1.max_tokens = 4u;
+		r1.prefix_checkpoint_pos = 3u;
+		RunStats s1;
+		CHECK(eng.generate(r1, s1, nullptr, &err) == 0, err.c_str());
+
+		GenerateRequest r2;
+		r2.prompt_ids = {1, 2, 3, 9, 10, 11};
+		r2.max_tokens = 4u;
+		RunStats s2_hit, s2_cold;
+		CHECK(eng.generate(r2, s2_hit, nullptr, &err) == 0, err.c_str());
+		CHECK(s2_hit.prefix_cache_hit && s2_hit.cached_prompt_tokens == 3u, "LayerSplit cache hit");
+		eng.clear_prefix_cache();
+		CHECK(eng.generate(r2, s2_cold, nullptr, &err) == 0, err.c_str());
+		CHECK(s2_hit.generated_ids == s2_cold.generated_ids, "LayerSplit cached generated_ids mismatch");
+		float lerr = 0.0f;
+		for (size_t i = 0; i < s2_hit.last_logits.size(); i++)
+			lerr = std::max(lerr, std::fabs(s2_hit.last_logits[i] - s2_cold.last_logits[i]));
+		CHECK(lerr < 1e-4f, "LayerSplit cached logit error >= 1e-4");
+	}
+
+	/* 4. Native MTP Speculative PrefixCache bit-exact parity (both prefill ckpt & turn-end ckpt!) */
+	{
+		fs::path mtp_dir = tmp_root / "q35_mtp";
+		create_tiny_qwen35_mtp_dir(mtp_dir);
+
+		EngineOptions opts;
+		opts.model_path         = mtp_dir.string();
+		opts.mode               = ExecMode::Speculative;
+		opts.draft_mode         = DraftMode::Mtp;
+		opts.target_gpu         = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		opts.draft_gpu          = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		opts.draft_tokens       = 2u;
+		opts.wire_f32           = true;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 4u;
+		opts.temperature        = 0.0f;
+		opts.dump_logits        = true;
+		opts.prefix_cache_slots = 4u;
+		opts.prefix_cache_mb    = 64u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		/* Turn 1 creates system checkpoint at pos=3 AND turn-end checkpoint */
+		GenerateRequest r1;
+		r1.prompt_ids            = {1, 2, 3, 4, 5, 6};
+		r1.max_tokens            = 5u;
+		r1.prefix_checkpoint_pos = 3u;
+		RunStats s1;
+		CHECK(eng.generate(r1, s1, nullptr, &err) == 0, err.c_str());
+		CHECK(eng.prefix_cache_stats().entries == 2u, "MTP should store sys + turn-end checkpoints");
+
+		/* Turn 2a: system-prefix hit at pos=3 */
+		GenerateRequest r2;
+		r2.prompt_ids = {1, 2, 3, 9, 10, 11};
+		r2.max_tokens = 5u;
+		RunStats s2_hit, s2_cold;
+		CHECK(eng.generate(r2, s2_hit, nullptr, &err) == 0, err.c_str());
+		CHECK(s2_hit.prefix_cache_hit && s2_hit.cached_prompt_tokens == 3u, "MTP sys cache hit");
+
+		/* Turn 2b: extend turn 2a's end-of-turn checkpoint (proves turn-end MTP KV + boundary h!) */
+		std::vector<int32_t> turn3 = r2.prompt_ids;
+		for (size_t i = 0; i + 1u < s2_hit.generated_ids.size(); i++)
+			turn3.push_back(s2_hit.generated_ids[i]);
+		turn3.push_back(14);
+		turn3.push_back(15);
+		GenerateRequest r3;
+		r3.prompt_ids = turn3;
+		r3.max_tokens = 5u;
+		RunStats s3_hit, s3_cold;
+		CHECK(eng.generate(r3, s3_hit, nullptr, &err) == 0, err.c_str());
+		CHECK(s3_hit.prefix_cache_hit && s3_hit.cached_prompt_tokens == turn3.size() - 2u,
+		      "MTP turn-end cache hit");
+
+		/* Compare both against cold runs (including draft/accept counts, proving MTP KV matched!) */
+		eng.clear_prefix_cache();
+		CHECK(eng.generate(r2, s2_cold, nullptr, &err) == 0, err.c_str());
+		CHECK(s2_hit.generated_ids == s2_cold.generated_ids &&
+		      s2_hit.spec_drafted == s2_cold.spec_drafted &&
+		      s2_hit.spec_accepted == s2_cold.spec_accepted,
+		      "MTP sys-checkpoint cached vs cold mismatch");
+
+		eng.clear_prefix_cache();
+		CHECK(eng.generate(r3, s3_cold, nullptr, &err) == 0, err.c_str());
+		CHECK(s3_hit.generated_ids == s3_cold.generated_ids &&
+		      s3_hit.spec_drafted == s3_cold.spec_drafted &&
+		      s3_hit.spec_accepted == s3_cold.spec_accepted,
+		      "MTP turn-end-checkpoint cached vs cold mismatch");
+	}
+
+	/* 5. StateSnapshot error hardening (oversized restore_seq_len & partial recurrent restore) */
+	{
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(q35_dir.string(), store, &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
+		auto cpu = create_cpu_backend();
+		CHECK(cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0, "cpu load");
+		CHECK(cpu->alloc_state(32u) == 0, "cpu alloc");
+		std::vector<int32_t> toks = {1, 2, 3, 4};
+		CHECK(cpu->embed_tokens(toks.data(), 4u) == 0 && cpu->run_layer_range(0u, cfg.n_layers, 0u, 4u) == 0, "run");
+		StateSnapshot snap;
+		CHECK(cpu->capture_state_snapshot(4u, 0u, snap) == 0, "capture");
+		CHECK(cpu->restore_state_snapshot(snap, 6u) == -EINVAL, "restore_seq_len > hdr.seq_len must fail");
+		CHECK(cpu->restore_state_snapshot(snap, 2u) == -EINVAL, "partial restore on recurrent model must fail");
+		CHECK(cpu->restore_state_snapshot(snap, 4u) == 0, "exact restore on recurrent model must succeed");
+	}
+
+	std::printf("[PASS] prefix_cache_extended (LRU/partial-attn/LayerSplit/NativeMTP/error-hardening)\n");
 }
 
 std::string http_request(uint16_t port, const std::string &raw_req)
@@ -439,8 +913,18 @@ void test_loopback_http_server(const fs::path &model_dir)
 	CHECK(r_cmp.find("200 OK") != std::string::npos &&
 	      http_body(r_cmp).find("\"object\":\"text_completion\"") != std::string::npos, "/v1/completions check");
 
-	/* 6. Client disconnect mid-stream cancellation */
+	/* 6. Client disconnect mid-stream cancellation (verify worker actually stops early) */
 	{
+		auto parse_metric_u64 = [&](const char *metric_name) -> uint64_t {
+			std::string m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			std::string key = std::string("\n") + metric_name + " ";
+			size_t p = m.find(key);
+			if (p == std::string::npos)
+				return 0u;
+			return std::strtoull(m.c_str() + p + key.size(), nullptr, 10);
+		};
+		const uint64_t before_toks = parse_metric_u64("cinder_serve_output_tokens_total");
+
 		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 		CHECK(fd >= 0, "disconnect test socket");
 		struct sockaddr_in sa{};
@@ -450,7 +934,7 @@ void test_loopback_http_server(const fs::path &model_dir)
 		CHECK(::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0,
 		      "disconnect test connect");
 		std::string disc_body =
-			R"({"model":"test-qwen35","messages":[{"role":"user","content":"abc"}],"max_tokens":48,"temperature":0,"stream":true})";
+			R"({"model":"test-qwen35","messages":[{"role":"user","content":"abc"}],"max_tokens":96,"temperature":0,"stream":true})";
 		std::string disc_req =
 			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
 			std::to_string(disc_body.size()) + "\r\n\r\n" + disc_body;
@@ -460,38 +944,188 @@ void test_loopback_http_server(const fs::path &model_dir)
 		CHECK(n > 0, "disconnect test should receive initial SSE header/chunk");
 		::close(fd); /* abruptly disconnect mid-stream */
 
-		/* Server must cancel cleanly and stay responsive */
-		std::string r_after = http_request(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-		CHECK(r_after.find("200 OK") != std::string::npos,
-		      "/health must return 200 after client disconnect");
+		/* Wait for worker to finish cancelling and return active_requests to 0 */
+		for (int w = 0; w < 100; w++) {
+			if (parse_metric_u64("cinder_serve_active_requests") == 0u &&
+			    parse_metric_u64("cinder_serve_output_tokens_total") > before_toks)
+				break;
+			usleep(10000);
+		}
+		const uint64_t after_toks = parse_metric_u64("cinder_serve_output_tokens_total");
+		CHECK(parse_metric_u64("cinder_serve_active_requests") == 0u,
+		      "active_requests must return to 0 after disconnect");
+		CHECK(after_toks - before_toks < 96u,
+		      "worker should cancel mid-stream instead of generating all 96 tokens");
 	}
 
-	/* 7. GET /v1/status & /metrics */
+	/* 7. Transfer-Encoding: chunked & Expect: 100-continue */
+	{
+		std::string body =
+			R"({"model":"test-qwen35","messages":[{"role":"user","content":"abc"}],"max_tokens":2,"temperature":0})";
+		std::string p1 = body.substr(0, 20);
+		std::string p2 = body.substr(20);
+		char h1[32], h2[32];
+		std::snprintf(h1, sizeof(h1), "%zx\r\n", p1.size());
+		std::snprintf(h2, sizeof(h2), "%zx\r\n", p2.size());
+		std::string chunked_req =
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+			"Content-Type: application/json\r\n"
+			"Transfer-Encoding: chunked\r\n\r\n" +
+			std::string(h1) + p1 + "\r\n" +
+			std::string(h2) + p2 + "\r\n0\r\n\r\n";
+		std::string r_chk = http_request(port, chunked_req);
+		CHECK(r_chk.find("200 OK") != std::string::npos, "chunked POST must return 200 OK");
+
+		std::string exp_req =
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+			"Content-Type: application/json\r\n"
+			"Expect: 100-continue\r\n"
+			"Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+		std::string r_exp = http_request(port, exp_req);
+		CHECK(r_exp.find("100 Continue") != std::string::npos &&
+		      r_exp.find("200 OK") != std::string::npos, "Expect: 100-continue must succeed");
+	}
+
+	/* 8. Negative HTTP framing & status codes (400 / 404 / 405 / 413) */
+	{
+		std::string r400_dup = http_request(port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+			"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}");
+		CHECK(r400_dup.find("400 Bad Request") != std::string::npos, "duplicate Content-Length -> 400");
+
+		std::string r400_neg = http_request(port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+			"Content-Length: -1\r\n\r\n");
+		CHECK(r400_neg.find("400 Bad Request") != std::string::npos, "negative Content-Length -> 400");
+
+		std::string r400_plus = http_request(port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+			"Content-Length: +2\r\n\r\n{}");
+		CHECK(r400_plus.find("400 Bad Request") != std::string::npos, "signed Content-Length -> 400");
+
+		std::string r400_both = http_request(port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+			"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+		CHECK(r400_both.find("400 Bad Request") != std::string::npos, "TE+CL smuggling -> 400");
+
+		std::string r405 = http_request(port, "GET /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r405.find("405 Method Not Allowed") != std::string::npos, "wrong method -> 405");
+
+		std::string r404 = http_request(port, "GET /v1/nonexistent HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r404.find("404 Not Found") != std::string::npos, "unknown route -> 404");
+
+		std::string big_hdr(70000u, 'a');
+		std::string r413 = http_request(port, "GET /health HTTP/1.1\r\nX-Pad: " + big_hdr + "\r\n\r\n");
+		CHECK(r413.find("413 Payload Too Large") != std::string::npos, "oversized header -> 413");
+	}
+
+	/* 9. GET /v1/status & /metrics + concurrent stats polling while generating */
+	{
+		std::atomic<bool> stop_poll{false};
+		std::thread poller([&]() {
+			while (!stop_poll.load(std::memory_order_relaxed)) {
+				(void)http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+				(void)http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+			}
+		});
+		for (int k = 0; k < 3; k++) {
+			std::string b =
+				R"({"model":"test-qwen35","messages":[{"role":"system","content":"abc"},{"role":"user","content":"def"}],"max_tokens":4,"temperature":0})";
+			std::string resp = http_request(port,
+				"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+				std::to_string(b.size()) + "\r\n\r\n" + b);
+			CHECK(resp.find("200 OK") != std::string::npos, "concurrent chat 200");
+		}
+		stop_poll.store(true, std::memory_order_relaxed);
+		poller.join();
+	}
+
 	std::string r_st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
 	CHECK(r_st.find("200 OK") != std::string::npos &&
 	      http_body(r_st).find("\"cinder\"") != std::string::npos, "/v1/status check");
 	std::string r_m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
 	CHECK(r_m.find("200 OK") != std::string::npos &&
 	      r_m.find("cinder_serve_output_tokens_total") != std::string::npos &&
-	      r_m.find("cinder_serve_prefix_cache_hits_total 1") != std::string::npos, "/metrics check");
+	      r_m.find("cinder_serve_prefix_cache_hits_total") != std::string::npos, "/metrics check");
 
+	/* 10. Clean fast stop() even while an idle client socket is still open */
+	int idle_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	CHECK(idle_fd >= 0, "idle socket");
+	struct sockaddr_in sa_idle{};
+	sa_idle.sin_family = AF_INET;
+	sa_idle.sin_port   = htons(port);
+	inet_pton(AF_INET, "127.0.0.1", &sa_idle.sin_addr);
+	CHECK(::connect(idle_fd, reinterpret_cast<struct sockaddr *>(&sa_idle), sizeof(sa_idle)) == 0,
+	      "idle connect");
+	/* Send partial HTTP request so handler thread is blocked in recv() */
+	(void)::send(idle_fd, "GET /health", 11, 0);
+	usleep(20000);
+
+	auto t_stop0 = std::chrono::steady_clock::now();
 	srv.stop();
-	std::printf("[PASS] loopback_http_server (health/models/chat/sse/completions/disconnect/status/metrics/stop)\n");
+	auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - t_stop0).count();
+	::close(idle_fd);
+	CHECK(stop_ms < 2000, "srv.stop() hung on idle client socket");
+
+	/* 11. /v1/completions stream+echo under queue-full 503 must NOT emit 200 OK SSE headers */
+	{
+		ServerOptions qopts = sopts;
+		qopts.max_queue = 1u;
+		CinderServer qsrv;
+		CHECK(qsrv.start(qopts, &err) == 0 && qsrv.wait_ready(15000u, &err) == 0, "q-full server");
+		const uint16_t qport = qsrv.bound_port();
+
+		std::string slow_body =
+			R"({"model":"test-qwen35","prompt":"abc","max_tokens":64,"temperature":0,"stream":true,"echo":true})";
+		std::string req_str =
+			"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(slow_body.size()) + "\r\n\r\n" + slow_body;
+
+		std::vector<std::string> resps(4);
+		std::vector<std::thread> ths;
+		for (size_t i = 0; i < resps.size(); i++) {
+			ths.emplace_back([&, i]() { resps[i] = http_request(qport, req_str); });
+		}
+		for (auto &t : ths) t.join();
+		for (const auto &r : resps) {
+			if (r.find("503 Service Unavailable") != std::string::npos) {
+				CHECK(r.rfind("HTTP/1.1 503", 0) == 0,
+				      "503 under stream+echo must not prepend 200 OK SSE headers");
+			} else {
+				CHECK(r.find("HTTP/1.1 200 OK") == 0 &&
+				      r.find("data: [DONE]") != std::string::npos,
+				      "admitted stream+echo completion must be valid SSE");
+			}
+		}
+		qsrv.stop();
+	}
+
+	std::printf("[PASS] loopback_http_server (health/models/chat/sse/chunked/100-continue/errors/queue503/races/fast-stop)\n");
 }
 
 } /* namespace */
 
-int main()
+int main(int argc, char **argv)
 {
+	bool cpu_only = false;
+	for (int i = 1; i < argc; i++) {
+		if (std::strcmp(argv[i], "--cpu-only") == 0)
+			cpu_only = true;
+	}
+
 	test_json();
 	test_reasoning_and_stop_filters();
 
 	fs::path tmp_dir = fs::temp_directory_path() / ("cinder_serve_test_" + std::to_string(getpid()));
 	fs::remove_all(tmp_dir);
-	create_tiny_qwen35_dir(tmp_dir);
+	fs::path q35_dir = tmp_dir / "q35";
+	create_tiny_qwen35_dir(q35_dir);
 
-	test_hybrid_prefix_cache_parity(tmp_dir);
-	test_loopback_http_server(tmp_dir);
+	test_stop_filter_with_eos(tmp_dir);
+	test_hybrid_prefix_cache_parity(q35_dir, cpu_only);
+	test_prefix_cache_extended(tmp_dir, q35_dir, cpu_only);
+	test_loopback_http_server(q35_dir);
 
 	fs::remove_all(tmp_dir);
 

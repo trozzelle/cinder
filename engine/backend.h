@@ -30,6 +30,25 @@ enum class BackendKind : uint32_t {
 };
 
 /*
+ * Shared binary header written at the start of StateSnapshot::payload across
+ * CpuRefBackend, MetalBackend, and HipBackend.
+ */
+struct StateSnapshotHeader {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t layer_start;
+	uint32_t layer_end;
+	uint32_t seq_len;
+	uint32_t mtp_seq_len;
+	uint32_t has_mtp;
+	uint32_t experts_only;
+};
+
+inline constexpr uint32_t kSnapMagicCpu   = 0x43534E50u; /* "CSNP" */
+inline constexpr uint32_t kSnapMagicMetal = 0x4D534E50u; /* "MSNP" */
+inline constexpr uint32_t kSnapMagicHip   = 0x48534E50u; /* "HSNP" */
+
+/*
  * Host-RAM serialized snapshot of a backend's owned KV cache + recurrent
  * (DeltaNet / PLE / QSA / MTP) state at an exact token sequence length.
  */
@@ -38,11 +57,15 @@ struct StateSnapshot {
 	uint32_t             mtp_seq_len = 0u;
 	std::vector<uint8_t> payload;
 	std::vector<int32_t> ple_tail_tokens;
+	/* Boundary trunk hidden state h[seq_len - 1] (wire format) for native/standalone MTP */
+	std::vector<uint8_t> mtp_boundary_h;
 
 	bool   empty() const { return payload.empty(); }
 	size_t byte_size() const
 	{
-		return payload.size() + ple_tail_tokens.size() * sizeof(int32_t);
+		return payload.size() +
+		       ple_tail_tokens.size() * sizeof(int32_t) +
+		       mtp_boundary_h.size();
 	}
 };
 

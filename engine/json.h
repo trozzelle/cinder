@@ -8,6 +8,7 @@
 #ifndef CINDER_ENGINE_JSON_H
 #define CINDER_ENGINE_JSON_H
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -60,8 +61,15 @@ public:
 	{
 		if (type_ == Type::Int)
 			return i_;
-		if (type_ == Type::Number)
+		if (type_ == Type::Number) {
+			/* -2^63 is exact in IEEE-754 double; +2^63 is the first out-of-range value. */
+			if (!std::isfinite(d_) ||
+			    d_ < -9223372036854775808.0 ||
+			    d_ >= 9223372036854775808.0) {
+				return def;
+			}
 			return static_cast<int64_t>(d_);
+		}
 		return def;
 	}
 	double as_double(double def = 0.0) const

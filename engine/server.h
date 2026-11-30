@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace cinder {
@@ -91,7 +92,7 @@ private:
 	uint16_t                 bound_port_  = 0u;
 
 	std::atomic<Phase>       phase_{Phase::Loading};
-	std::mutex               phase_mu_;
+	mutable std::mutex       phase_mu_;
 	std::condition_variable  phase_cv_;
 	std::string              init_error_;
 
@@ -99,16 +100,18 @@ private:
 	std::thread              worker_thread_;
 	std::thread              accept_thread_;
 
-	std::mutex               queue_mu_;
+	mutable std::mutex       queue_mu_;
 	std::condition_variable  queue_cv_;
 	std::deque<std::shared_ptr<PendingJob>> queue_;
 	std::shared_ptr<PendingJob>             active_job_;
 	std::atomic<bool>        stop_requested_{false};
 
-	/* Active HTTP client handler threads */
+	/* Active HTTP client handler threads & sockets */
 	std::mutex               conn_mu_;
 	std::condition_variable  conn_cv_;
 	uint32_t                 active_conns_ = 0u;
+	uint32_t                 max_conns_    = 64u;
+	std::unordered_set<int>  active_fds_;
 
 	/* Prometheus telemetry counters */
 	std::atomic<uint64_t>    requests_total_{0u};
@@ -129,6 +132,11 @@ private:
 	std::string format_status_json() const;
 	std::string format_models_json() const;
 	std::string format_health_json(int &http_code) const;
+
+	int enqueue_and_wait(int fd,
+			     const std::shared_ptr<PendingJob> &job,
+			     std::atomic<bool> &cancel_flag,
+			     const char *&reject_msg);
 
 	void handle_chat_completions(int fd, const std::string &body);
 	void handle_completions(int fd, const std::string &body);

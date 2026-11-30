@@ -1,0 +1,330 @@
+/*
+ * Cinder Stage 2b.3a: engine/cli_options.h
+ *
+ * Shared EngineOptions CLI flag and environment parsing helpers used by both
+ * `cinder-infer` (engine/main.cpp) and `cinder-serve` (engine/serve_main.cpp).
+ */
+#ifndef CINDER_ENGINE_CLI_OPTIONS_H
+#define CINDER_ENGINE_CLI_OPTIONS_H
+
+#include "scheduler.h"
+
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace cinder::cli {
+
+inline bool parse_mode(const std::string &s, ExecMode &out)
+{
+	if (s == "single-cpu" || s == "cpu")     { out = ExecMode::SingleCpu;     return true; }
+	if (s == "single-metal" || s == "metal") { out = ExecMode::SingleMetal;   return true; }
+	if (s == "single-hip" || s == "hip")     { out = ExecMode::SingleHip;     return true; }
+	if (s == "layer-split")                  { out = ExecMode::LayerSplit;    return true; }
+	if (s == "expert-split")                 { out = ExecMode::ExpertSplit;   return true; }
+	if (s == "speculative")                  { out = ExecMode::Speculative;   return true; }
+	if (s == "prefill-decode")               { out = ExecMode::PrefillDecode; return true; }
+	return false;
+}
+
+inline const char *mode_name(ExecMode m)
+{
+	switch (m) {
+	case ExecMode::SingleCpu:     return "single-cpu";
+	case ExecMode::SingleMetal:   return "single-metal";
+	case ExecMode::SingleHip:     return "single-hip";
+	case ExecMode::LayerSplit:    return "layer-split";
+	case ExecMode::ExpertSplit:   return "expert-split";
+	case ExecMode::Speculative:   return "speculative";
+	case ExecMode::PrefillDecode: return "prefill-decode";
+	}
+	return "unknown";
+}
+
+inline bool parse_draft_mode(const std::string &s, DraftMode &out)
+{
+	if (s == "external") { out = DraftMode::External; return true; }
+	if (s == "mtp")      { out = DraftMode::Mtp;      return true; }
+	return false;
+}
+
+inline bool parse_gpu(const std::string &s, GpuChoice &out)
+{
+	if (s == "cpu")                  { out = GpuChoice::Cpu;   return true; }
+	if (s == "metal")                { out = GpuChoice::Metal; return true; }
+	if (s == "hip" || s == "r9700")  { out = GpuChoice::Hip;   return true; }
+	return false;
+}
+
+inline bool parse_u32(const char *s, uint32_t &out)
+{
+	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	unsigned long v = std::strtoul(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0' || v > 0xFFFFFFFFul)
+		return false;
+	out = static_cast<uint32_t>(v);
+	return true;
+}
+
+inline bool parse_u64(const char *s, uint64_t &out)
+{
+	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	unsigned long long v = std::strtoull(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0')
+		return false;
+	out = static_cast<uint64_t>(v);
+	return true;
+}
+
+inline bool parse_f32(const char *s, float &out)
+{
+	if (!s || *s == '\0')
+		return false;
+	char *end = nullptr;
+	errno = 0;
+	float v = std::strtof(s, &end);
+	if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v))
+		return false;
+	out = v;
+	return true;
+}
+
+inline void apply_engine_env_defaults(EngineOptions &opts)
+{
+	if (const char *env_hip = std::getenv("CINDER_HIP_LIB"))
+		opts.hip_lib_path = env_hip;
+	if (const char *env_hsaco = std::getenv("CINDER_HSACO"))
+		opts.hsaco_path = env_hsaco;
+}
+
+struct EngineCliState {
+	bool first_gpu_set  = false;
+	bool second_gpu_set = false;
+};
+
+/*
+ * Try to parse a shared EngineOptions CLI flag at argv[i].
+ * Returns:
+ *   1  if flag was recognized and parsed cleanly
+ *   0  if flag is not a shared EngineOptions flag
+ *  -1  if flag was recognized but invalid (error already printed to stderr)
+ */
+inline int try_parse_engine_flag(int argc, char **argv, int &i,
+				 EngineOptions &opts, EngineCliState &state)
+{
+	auto require_arg = [&](const char *flag) -> const char * {
+		if (i + 1 >= argc) {
+			std::fprintf(stderr, "Error: %s requires a value\n", flag);
+			return nullptr;
+		}
+		return argv[++i];
+	};
+
+	const std::string arg(argv[i]);
+	if (arg == "--model" || arg == "-m") {
+		const char *v = require_arg(arg.c_str());
+		if (!v) return -1;
+		opts.model_path = v;
+		return 1;
+	}
+	if (arg == "--draft-model") {
+		const char *v = require_arg("--draft-model");
+		if (!v) return -1;
+		opts.draft_model_path = v;
+		return 1;
+	}
+	if (arg == "--mtp-model") {
+		const char *v = require_arg("--mtp-model");
+		if (!v) return -1;
+		opts.mtp_model_path = v;
+		return 1;
+	}
+	if (arg == "--mode") {
+		const char *v = require_arg("--mode");
+		if (!v || !parse_mode(v, opts.mode)) {
+			std::fprintf(stderr, "Error: invalid --mode '%s'\n", v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--split-layer") {
+		const char *v = require_arg("--split-layer");
+		if (!v || !parse_u32(v, opts.split_layer)) {
+			std::fprintf(stderr, "Error: invalid --split-layer\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--hip-vram-budget-gb") {
+		const char *v = require_arg("--hip-vram-budget-gb");
+		if (!v || !parse_f32(v, opts.hip_vram_budget_gb) || opts.hip_vram_budget_gb <= 0.0f) {
+			std::fprintf(stderr, "Error: invalid --hip-vram-budget-gb\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--expert-ratio") {
+		const char *v = require_arg("--expert-ratio");
+		if (!v || !parse_f32(v, opts.expert_ratio) ||
+		    opts.expert_ratio < 0.0f || opts.expert_ratio > 1.0f) {
+			std::fprintf(stderr, "Error: invalid --expert-ratio (must be in [0.0, 1.0])\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--draft-mode") {
+		const char *v = require_arg("--draft-mode");
+		if (!v || !parse_draft_mode(v, opts.draft_mode)) {
+			std::fprintf(stderr, "Error: invalid --draft-mode '%s'\n", v ? v : "");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--first-gpu") {
+		const char *v = require_arg("--first-gpu");
+		if (!v || !parse_gpu(v, opts.first_gpu)) {
+			std::fprintf(stderr, "Error: invalid --first-gpu\n");
+			return -1;
+		}
+		state.first_gpu_set = true;
+		return 1;
+	}
+	if (arg == "--second-gpu") {
+		const char *v = require_arg("--second-gpu");
+		if (!v || !parse_gpu(v, opts.second_gpu)) {
+			std::fprintf(stderr, "Error: invalid --second-gpu\n");
+			return -1;
+		}
+		state.second_gpu_set = true;
+		return 1;
+	}
+	if (arg == "--prefill-gpu") {
+		const char *v = require_arg("--prefill-gpu");
+		if (!v || !parse_gpu(v, opts.prefill_gpu)) {
+			std::fprintf(stderr, "Error: invalid --prefill-gpu\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--decode-gpu") {
+		const char *v = require_arg("--decode-gpu");
+		if (!v || !parse_gpu(v, opts.decode_gpu)) {
+			std::fprintf(stderr, "Error: invalid --decode-gpu\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--draft-gpu") {
+		const char *v = require_arg("--draft-gpu");
+		if (!v || !parse_gpu(v, opts.draft_gpu)) {
+			std::fprintf(stderr, "Error: invalid --draft-gpu\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--target-gpu") {
+		const char *v = require_arg("--target-gpu");
+		if (!v || !parse_gpu(v, opts.target_gpu)) {
+			std::fprintf(stderr, "Error: invalid --target-gpu\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--draft-tokens") {
+		const char *v = require_arg("--draft-tokens");
+		if (!v || !parse_u32(v, opts.draft_tokens) || opts.draft_tokens == 0u) {
+			std::fprintf(stderr, "Error: invalid --draft-tokens\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--max-tokens") {
+		const char *v = require_arg("--max-tokens");
+		if (!v || !parse_u32(v, opts.max_tokens)) {
+			std::fprintf(stderr, "Error: invalid --max-tokens\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--context-len" || arg == "--context") {
+		const char *v = require_arg(arg.c_str());
+		if (!v || !parse_u32(v, opts.context_len) || opts.context_len == 0u) {
+			std::fprintf(stderr, "Error: invalid %s\n", arg.c_str());
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--prefill-chunk") {
+		const char *v = require_arg("--prefill-chunk");
+		if (!v || !parse_u32(v, opts.prefill_chunk) || opts.prefill_chunk == 0u) {
+			std::fprintf(stderr, "Error: invalid --prefill-chunk\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--prefix-cache-slots") {
+		const char *v = require_arg("--prefix-cache-slots");
+		if (!v || !parse_u32(v, opts.prefix_cache_slots)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-slots\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--prefix-cache-mb") {
+		const char *v = require_arg("--prefix-cache-mb");
+		uint32_t mb = 0u;
+		if (!v || !parse_u32(v, mb)) {
+			std::fprintf(stderr, "Error: invalid --prefix-cache-mb\n");
+			return -1;
+		}
+		opts.prefix_cache_mb = mb;
+		return 1;
+	}
+	if (arg == "--wire-f32") {
+		opts.wire_f32 = true;
+		return 1;
+	}
+	if (arg == "--force-staged") {
+		opts.force_staged = true;
+		return 1;
+	}
+	if (arg == "--hip-lib") {
+		const char *v = require_arg("--hip-lib");
+		if (!v) return -1;
+		opts.hip_lib_path = v;
+		return 1;
+	}
+	if (arg == "--hsaco") {
+		const char *v = require_arg("--hsaco");
+		if (!v) return -1;
+		opts.hsaco_path = v;
+		return 1;
+	}
+	return 0;
+}
+
+inline void finalize_engine_options(EngineOptions &opts, const EngineCliState &state)
+{
+	/* Default expert-split placement: Metal primary trunk + HIP worker experts */
+	if (opts.mode == ExecMode::ExpertSplit) {
+		if (!state.first_gpu_set)
+			opts.first_gpu = GpuChoice::Metal;
+		if (!state.second_gpu_set)
+			opts.second_gpu = GpuChoice::Hip;
+	}
+}
+
+} /* namespace cinder::cli */
+
+#endif /* CINDER_ENGINE_CLI_OPTIONS_H */

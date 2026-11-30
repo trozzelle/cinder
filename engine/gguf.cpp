@@ -1210,6 +1210,15 @@ const TensorView *GgufFile::find_tensor(const std::string &name) const
 	return &tensors_[it->second];
 }
 
+void GgufFile::for_each_tensor(
+	const std::function<void(const std::string &, const TensorView &)> &fn) const
+{
+	if (!fn)
+		return;
+	for (const TensorView &tv : tensors_)
+		fn(tv.name, tv);
+}
+
 int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 {
 	out = ModelConfig{};

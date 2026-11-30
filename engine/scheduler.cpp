@@ -109,27 +109,24 @@ bool has_recurrent_state(const ModelConfig &cfg)
 
 std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, uint32_t n_layers)
 {
-	static const char *const kSuffixes[] = {
-		"attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
-		"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
-		"attn_qkv.weight", "attn_qkvz.weight", "attn_gate.weight",
-		"ssm_alpha.weight", "ssm_beta.weight", "ssm_ba.weight", "ssm_out.weight",
-		"ssm_conv1d.weight", "ssm_a", "ssm_dt.bias", "ssm_norm.weight",
-		"ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
-		"ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight",
-		"ffn_gate_up_exps.weight", "ffn_down_exps.weight",
-		"ffn_gate_inp_shexp.weight", "ffn_gate_shexp.weight",
-		"ffn_up_shexp.weight", "ffn_down_shexp.weight",
-		"ple_key.weight", "ple_value.weight",
-	};
 	std::vector<uint64_t> per_layer(n_layers, 0u);
-	for (uint32_t l = 0; l < n_layers; l++) {
-		const std::string pfx = "blk." + std::to_string(l) + ".";
-		for (const char *suf : kSuffixes) {
-			if (const TensorView *tv = store.find_tensor(pfx + suf))
-				per_layer[l] += tv->nbytes;
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (name.size() <= 4u || name.compare(0u, 4u, "blk.") != 0)
+			return;
+		size_t dot = name.find('.', 4u);
+		if (dot == std::string::npos || dot == 4u)
+			return;
+		uint64_t l = 0u;
+		for (size_t i = 4u; i < dot; i++) {
+			char c = name[i];
+			if (c < '0' || c > '9')
+				return;
+			l = l * 10u + static_cast<uint64_t>(c - '0');
+			if (l >= n_layers)
+				return;
 		}
-	}
+		per_layer[static_cast<size_t>(l)] += tv.nbytes;
+	});
 	return per_layer;
 }
 
@@ -768,13 +765,16 @@ int DualGpuEngine::prefill_chunks(ComputeBackend *backend,
 				  const std::vector<int32_t> &prompt_ids,
 				  uint32_t layer_start,
 				  uint32_t layer_end,
-				  uint32_t &last_n_out)
+				  uint32_t &last_n_out,
+				  const std::atomic<bool> *cancel_flag)
 {
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 	uint32_t pos = 0u;
 	uint32_t last_n = 0u;
 	while (pos < prompt_len) {
+		if (cancel_flag && cancel_flag->load(std::memory_order_relaxed))
+			return -ECANCELED;
 		const uint32_t n = std::min(chunk, prompt_len - pos);
 		int rc = cfg_.has_ple() ? backend->set_ple_tokens(prompt_ids.data() + pos, pos, n) : 0;
 		if (rc == 0)
@@ -787,6 +787,100 @@ int DualGpuEngine::prefill_chunks(ComputeBackend *backend,
 		last_n = n;
 	}
 	last_n_out = last_n;
+	return 0;
+}
+
+bool DualGpuEngine::emit_token(int32_t tok_id,
+			       const GenerateRequest &req,
+			       RunStats &stats,
+			       const TokenCallback &on_token) const
+{
+	stats.generated_ids.push_back(tok_id);
+	stats.generated_tokens++;
+	if (on_token)
+		on_token(tok_id, tok_.decode_token(tok_id));
+	if (tok_.is_eos(tok_id) || stats.generated_tokens >= req.max_tokens || is_req_stopped(req, stats)) {
+		if (is_req_cancelled(req))
+			stats.cancelled = true;
+		return true;
+	}
+	return false;
+}
+
+void DualGpuEngine::save_prefix_snapshot(const std::vector<int32_t> &toks,
+					 uint32_t seq_n,
+					 bool include_secondary,
+					 bool is_mtp,
+					 const uint8_t *mtp_boundary_h,
+					 size_t mtp_boundary_bytes)
+{
+	if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
+		return;
+	StateSnapshot ps, ss;
+	if (primary_->bind_thread() != 0 ||
+	    primary_->capture_state_snapshot(seq_n, 0u, ps) != 0 || ps.empty())
+		return;
+	if (include_secondary && secondary_) {
+		const uint32_t mtp_n = (is_mtp && seq_n > 0u) ? (seq_n - 1u) : 0u;
+		if (secondary_->bind_thread() != 0 ||
+		    secondary_->capture_state_snapshot(is_mtp ? 0u : seq_n, mtp_n, ss) != 0 ||
+		    ss.empty())
+			return;
+		if (is_mtp && mtp_boundary_h && mtp_boundary_bytes > 0u)
+			ss.mtp_boundary_h.assign(mtp_boundary_h, mtp_boundary_h + mtp_boundary_bytes);
+	}
+	std::vector<int32_t> key(toks.begin(), toks.begin() + seq_n);
+	prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss));
+}
+
+int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
+					 int32_t cur_tok,
+					 uint32_t &pos,
+					 std::vector<int32_t> *processed,
+					 const GenerateRequest &req,
+					 const EngineOptions &eff,
+					 std::vector<float> &logits,
+					 std::mt19937_64 &rng,
+					 RunStats &stats,
+					 const TokenCallback &on_token,
+					 const char *err_prefix,
+					 std::string *err)
+{
+	const auto t_dec0 = SteadyClock::now();
+	while (stats.generated_tokens < req.max_tokens && pos < opts_.context_len) {
+		if (is_req_stopped(req, stats)) {
+			if (is_req_cancelled(req))
+				stats.cancelled = true;
+			break;
+		}
+		int rc = 0;
+		if (cfg_.has_ple())
+			rc = backend->set_ple_tokens(&cur_tok, pos, 1u);
+		if (rc == 0)
+			rc = backend->embed_tokens(&cur_tok, 1u);
+		if (rc == 0)
+			rc = backend->run_layer_range(0u, cfg_.n_layers, pos, 1u);
+		if (rc == 0)
+			rc = backend->final_norm_and_lm_head(1u, true, logits.data());
+		if (rc == 0)
+			rc = backend->sync();
+		if (rc != 0) {
+			set_err(err, std::string(err_prefix) + " (" + std::to_string(rc) + ")");
+			return rc;
+		}
+		if (processed)
+			processed->push_back(cur_tok);
+		pos++;
+
+		if (opts_.dump_logits)
+			stats.last_logits = logits;
+
+		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+		if (emit_token(cur_tok, req, stats, on_token))
+			break;
+	}
+	const auto t_dec1 = SteadyClock::now();
+	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 	return 0;
 }
 
@@ -1366,24 +1460,35 @@ int DualGpuEngine::generate(const GenerateRequest &req,
 	sync_backends();
 
 	/* Attempt hybrid/full-attn prefix cache restore (all modes except PrefillDecode) */
+	cached_mtp_boundary_h_.clear();
 	uint32_t cached_len = 0u;
 	if (prefix_cache_ && prefix_cache_->enabled() && opts_.mode != ExecMode::PrefillDecode) {
+		const bool is_mtp_spec = (opts_.mode == ExecMode::Speculative &&
+					  opts_.draft_mode == DraftMode::Mtp);
 		const bool is_hybrid = has_recurrent_state(cfg_) ||
+				       is_mtp_spec ||
 				       (opts_.mode == ExecMode::Speculative &&
 				        opts_.draft_mode == DraftMode::External &&
 				        has_recurrent_state(draft_cfg_));
 		const PrefixCacheEntry *hit =
 			prefix_cache_->find_best_match(req.prompt_ids, is_hybrid, cached_len);
 		if (hit && cached_len > 0u) {
-			int rrc = primary_->restore_state_snapshot(hit->primary_snap, cached_len);
+			const bool mtp_ok = !is_mtp_spec || !hit->secondary_snap.mtp_boundary_h.empty();
+			int rrc = mtp_ok ? primary_->restore_state_snapshot(hit->primary_snap, cached_len) : -EINVAL;
 			if (rrc == 0 && secondary_ && !hit->secondary_snap.empty())
 				rrc = secondary_->restore_state_snapshot(hit->secondary_snap, cached_len);
 			if (rrc == 0) {
+				if (is_mtp_spec)
+					cached_mtp_boundary_h_ = hit->secondary_snap.mtp_boundary_h;
+				prefix_cache_->record_hit(hit, cached_len);
 				stats.prefix_cache_hit     = true;
 				stats.cached_prompt_tokens = cached_len;
 			} else {
+				prefix_cache_->record_miss();
 				cached_len = 0u;
 			}
+		} else {
+			prefix_cache_->record_miss();
 		}
 	}
 
@@ -1401,6 +1506,8 @@ int DualGpuEngine::generate(const GenerateRequest &req,
 	TokenCallback eff_cb = on_token;
 	if (stop_filter.active()) {
 		eff_cb = [&](int32_t tok_id, const std::string &piece) {
+			if (tok_id >= 0 && tok_.is_eos(tok_id))
+				return;
 			std::string safe = stop_filter.feed(piece);
 			if (!safe.empty() && on_token)
 				on_token(tok_id, safe);
@@ -1470,16 +1577,6 @@ int DualGpuEngine::run_single(const GenerateRequest &req,
 	std::vector<float> logits(cfg_.vocab_size);
 	std::mt19937_64 rng(eff.seed);
 
-	auto save_ckpt = [&](const std::vector<int32_t> &toks, uint32_t seq_n) {
-		if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
-			return;
-		StateSnapshot ps;
-		if (primary_->capture_state_snapshot(seq_n, 0u, ps) == 0 && !ps.empty()) {
-			std::vector<int32_t> key(toks.begin(), toks.begin() + seq_n);
-			prefix_cache_->insert(std::move(key), std::move(ps), StateSnapshot{});
-		}
-	};
-
 	const auto t_pf0 = SteadyClock::now();
 	uint32_t pos = stats.cached_prompt_tokens;
 	uint32_t last_n = 0u;
@@ -1504,7 +1601,7 @@ int DualGpuEngine::run_single(const GenerateRequest &req,
 		pos += n;
 		last_n = n;
 		if (ckpt > 0u && pos == ckpt)
-			save_ckpt(prompt_ids, ckpt);
+			save_prefix_snapshot(prompt_ids, ckpt, false);
 	}
 
 	rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
@@ -1520,68 +1617,26 @@ int DualGpuEngine::run_single(const GenerateRequest &req,
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
 	if (max_tokens == 0u) {
-		save_ckpt(prompt_ids, pos);
+		save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
 	}
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-		if (is_req_cancelled(req))
-			stats.cancelled = true;
-		else if (!stats.stopped_by_sequence)
-			save_ckpt(prompt_ids, pos);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
 	}
 
 	std::vector<int32_t> processed = prompt_ids;
-	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
-		if (is_req_stopped(req, stats)) {
-			if (is_req_cancelled(req))
-				stats.cancelled = true;
-			break;
-		}
-		rc = 0;
-		if (cfg_.has_ple())
-			rc = primary_->set_ple_tokens(&cur_tok, pos, 1u);
-		if (rc == 0)
-			rc = primary_->embed_tokens(&cur_tok, 1u);
-		if (rc == 0)
-			rc = primary_->run_layer_range(0u, cfg_.n_layers, pos, 1u);
-		if (rc == 0)
-			rc = primary_->final_norm_and_lm_head(1u, true, logits.data());
-		if (rc == 0)
-			rc = primary_->sync();
-		if (rc != 0) {
-			set_err(err, "single decode failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-		processed.push_back(cur_tok);
-		pos++;
-
-		if (opts_.dump_logits)
-			stats.last_logits = logits;
-
-		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok) || is_req_stopped(req, stats)) {
-			if (is_req_cancelled(req))
-				stats.cancelled = true;
-			break;
-		}
-	}
-	const auto t_dec1 = SteadyClock::now();
-	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
+	rc = decode_single_backend(primary_.get(), cur_tok, pos, &processed,
+				   req, eff, logits, rng, stats, on_token,
+				   "single decode failed", err);
+	if (rc != 0)
+		return rc;
 
 	if (!stats.cancelled && !stats.stopped_by_sequence)
-		save_ckpt(processed, pos);
+		save_prefix_snapshot(processed, pos, false);
 
 	return 0;
 }
@@ -1598,7 +1653,6 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 	const uint32_t split = resolved_split_layer_;
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t start_pos = stats.cached_prompt_tokens;
-	const uint32_t prefill_n = prompt_len - start_pos;
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 	const uint32_t ckpt = (prefix_cache_ && prefix_cache_->enabled() &&
 			       req.prefix_checkpoint_pos > start_pos &&
@@ -1612,19 +1666,6 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 
 	std::vector<float> logits(cfg_.vocab_size);
 	std::mt19937_64 rng(eff.seed);
-
-	auto save_ckpt = [&](const std::vector<int32_t> &toks, uint32_t seq_n) {
-		if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
-			return;
-		StateSnapshot ps, ss;
-		if (primary_->bind_thread() == 0 &&
-		    primary_->capture_state_snapshot(seq_n, 0u, ps) == 0 && !ps.empty() &&
-		    secondary_->bind_thread() == 0 &&
-		    secondary_->capture_state_snapshot(seq_n, 0u, ss) == 0 && !ss.empty()) {
-			std::vector<int32_t> key(toks.begin(), toks.begin() + seq_n);
-			prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss));
-		}
-	};
 
 	const auto t_pf0 = SteadyClock::now();
 
@@ -1839,12 +1880,11 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 		return 0;
 	};
 
-	(void)prefill_n;
 	if (ckpt > 0u) {
 		int rc = run_prefill_segment(start_pos, ckpt, false);
 		if (rc != 0 || stats.cancelled)
 			return rc;
-		save_ckpt(prompt_ids, ckpt);
+		save_prefix_snapshot(prompt_ids, ckpt, true);
 		rc = run_prefill_segment(ckpt, prompt_len, true);
 		if (rc != 0 || stats.cancelled)
 			return rc;
@@ -1860,20 +1900,14 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
 	if (max_tokens == 0u) {
-		save_ckpt(prompt_ids, prompt_len);
+		save_prefix_snapshot(prompt_ids, prompt_len, true);
 		return 0;
 	}
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-		if (is_req_cancelled(req))
-			stats.cancelled = true;
-		else if (!stats.stopped_by_sequence)
-			save_ckpt(prompt_ids, prompt_len);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_prefix_snapshot(prompt_ids, prompt_len, true);
 		return 0;
 	}
 
@@ -1953,21 +1987,14 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 			stats.last_logits = logits;
 
 		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok) || is_req_stopped(req, stats)) {
-			if (is_req_cancelled(req))
-				stats.cancelled = true;
+		if (emit_token(cur_tok, req, stats, on_token))
 			break;
-		}
 	}
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 
 	if (!stats.cancelled && !stats.stopped_by_sequence)
-		save_ckpt(processed, pos);
+		save_prefix_snapshot(processed, pos, true);
 
 	return 0;
 }
@@ -2142,16 +2169,6 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 	std::vector<float> logits(cfg_.vocab_size);
 	std::mt19937_64 rng(eff.seed);
 
-	auto save_ckpt = [&](const std::vector<int32_t> &toks, uint32_t seq_n) {
-		if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
-			return;
-		StateSnapshot ps;
-		if (primary_->capture_state_snapshot(seq_n, 0u, ps) == 0 && !ps.empty()) {
-			std::vector<int32_t> key(toks.begin(), toks.begin() + seq_n);
-			prefix_cache_->insert(std::move(key), std::move(ps), StateSnapshot{});
-		}
-	};
-
 	const auto t_pf0 = SteadyClock::now();
 	uint32_t pos = stats.cached_prompt_tokens;
 	uint32_t last_n = 0u;
@@ -2176,7 +2193,7 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 		pos += n;
 		last_n = n;
 		if (ckpt > 0u && pos == ckpt)
-			save_ckpt(prompt_ids, ckpt);
+			save_prefix_snapshot(prompt_ids, ckpt, false);
 	}
 
 	rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
@@ -2192,20 +2209,14 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
 	if (max_tokens == 0u) {
-		save_ckpt(prompt_ids, pos);
+		save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
 	}
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-		if (is_req_cancelled(req))
-			stats.cancelled = true;
-		else if (!stats.stopped_by_sequence)
-			save_ckpt(prompt_ids, pos);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
 	}
 
@@ -2239,21 +2250,14 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 			stats.last_logits = logits;
 
 		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok) || is_req_stopped(req, stats)) {
-			if (is_req_cancelled(req))
-				stats.cancelled = true;
+		if (emit_token(cur_tok, req, stats, on_token))
 			break;
-		}
 	}
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 
 	if (!stats.cancelled && !stats.stopped_by_sequence)
-		save_ckpt(processed, pos);
+		save_prefix_snapshot(processed, pos, false);
 
 	return 0;
 }
@@ -2282,27 +2286,36 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 	std::vector<float> target_logits(V);
 	std::mt19937_64 rng(eff.seed);
 
-	auto save_ckpt = [&](const std::vector<int32_t> &toks, uint32_t seq_n) {
+	const size_t elem_bytes  = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t h_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+
+	auto save_spec_ckpt = [&](const std::vector<int32_t> &toks,
+				  uint32_t seq_n,
+				  size_t boundary_h_off) {
 		if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
 			return;
-		StateSnapshot ps, ss;
-		const uint32_t mtp_n = (is_mtp && seq_n > 0u) ? (seq_n - 1u) : 0u;
-		if (primary_->bind_thread() == 0 &&
-		    primary_->capture_state_snapshot(seq_n, 0u, ps) == 0 && !ps.empty() &&
-		    secondary_->bind_thread() == 0 &&
-		    secondary_->capture_state_snapshot(is_mtp ? 0u : seq_n, mtp_n, ss) == 0 && !ss.empty()) {
-			std::vector<int32_t> key(toks.begin(), toks.begin() + seq_n);
-			prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss));
+		const uint8_t *bh_ptr = nullptr;
+		size_t bh_bytes = 0u;
+		if (is_mtp) {
+			struct cinder_metal_buf_info info{};
+			if (cinder_metal_buf_get_info(shared_, &info) != 0 || !info.cpu_ptr)
+				return;
+			if (primary_->kind() == BackendKind::Metal &&
+			    secondary_->kind() == BackendKind::Metal &&
+			    !info.is_zero_copy) {
+				if (cinder_metal_buf_sync_to_r9700(shared_, boundary_h_off, h_row_bytes) != 0)
+					return;
+			}
+			bh_ptr   = static_cast<const uint8_t *>(info.cpu_ptr) + boundary_h_off;
+			bh_bytes = h_row_bytes;
 		}
+		save_prefix_snapshot(toks, seq_n, true, is_mtp, bh_ptr, bh_bytes);
 	};
 
 	/* 1. Prompt prefill (target + parallel external draft when !is_mtp) */
 	const auto t_pf0 = SteadyClock::now();
 	int target_rc = 0;
 	int draft_rc  = 0;
-
-	const size_t elem_bytes  = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t h_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
 
 	if (is_mtp) {
 		struct cinder_metal_buf_info pf_info{};
@@ -2315,7 +2328,16 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 			uint32_t p = start_pos;
 			bool has_prev_h = false;
 
-			while (p < prompt_len) {
+			/* Restore cached boundary h_trunk[start_pos - 1] so MTP KV slot start_pos - 1 is populated. */
+			if (start_pos > 0u && cached_mtp_boundary_h_.size() == h_row_bytes) {
+				std::memcpy(pf_info.cpu_ptr, cached_mtp_boundary_h_.data(), h_row_bytes);
+				rc = sync_shared_direction(shared_, BackendKind::Cpu,
+							   secondary_->kind(), 0u, h_row_bytes);
+				if (rc == 0)
+					has_prev_h = true;
+			}
+
+			while (rc == 0 && p < prompt_len) {
 				if (is_req_cancelled(req)) {
 					stats.cancelled = true;
 					return 0;
@@ -2394,7 +2416,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 				has_prev_h = true;
 				p += n;
 				if (ckpt > 0u && p == ckpt)
-					save_ckpt(prompt_ids, ckpt);
+					save_spec_ckpt(prompt_ids, ckpt, 0u);
 			}
 		}
 		target_rc = rc;
@@ -2462,7 +2484,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 			int seg_rc = run_ext_segment(start_pos, ckpt, false);
 			if (seg_rc != 0 || stats.cancelled)
 				return seg_rc;
-			save_ckpt(prompt_ids, ckpt);
+			save_spec_ckpt(prompt_ids, ckpt, 0u);
 			seg_rc = run_ext_segment(ckpt, prompt_len, true);
 			if (seg_rc != 0 || stats.cancelled)
 				return seg_rc;
@@ -2484,20 +2506,14 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 	if (opts_.dump_logits)
 		stats.last_logits = target_logits;
 	if (max_tokens == 0u) {
-		save_ckpt(prompt_ids, prompt_len);
+		save_spec_ckpt(prompt_ids, prompt_len, 0u);
 		return 0;
 	}
 
 	int32_t cur_tok = sample_token(target_logits.data(), V, eff, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-		if (is_req_cancelled(req))
-			stats.cancelled = true;
-		else if (!stats.stopped_by_sequence)
-			save_ckpt(prompt_ids, prompt_len);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_spec_ckpt(prompt_ids, prompt_len, 0u);
 		return 0;
 	}
 
@@ -2593,10 +2609,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 			if (opts_.dump_logits)
 				stats.last_logits = target_logits;
 			cur_tok = sample_token(target_logits.data(), V, eff, rng);
-			stats.generated_ids.push_back(cur_tok);
-			stats.generated_tokens++;
-			if (on_token)
-				on_token(cur_tok, tok_.decode_token(cur_tok));
+			(void)emit_token(cur_tok, req, stats, on_token);
 			break;
 		}
 
@@ -2808,30 +2821,17 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 
 		for (uint32_t i = 0; i < n_accepted; i++) {
 			const int32_t tok = verify_tokens[i + 1u];
-			stats.generated_ids.push_back(tok);
-			stats.generated_tokens++;
 			last_logit_idx = i;
-			if (on_token)
-				on_token(tok, tok_.decode_token(tok));
-			if (tok_.is_eos(tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-				if (is_req_cancelled(req))
-					stats.cancelled = true;
+			if (emit_token(tok, req, stats, on_token)) {
 				done = true;
 				break;
 			}
 		}
 
 		if (!done && stats.generated_tokens < max_tokens) {
-			stats.generated_ids.push_back(bonus_tok);
-			stats.generated_tokens++;
 			last_logit_idx = n_accepted;
-			if (on_token)
-				on_token(bonus_tok, tok_.decode_token(bonus_tok));
-			if (tok_.is_eos(bonus_tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-				if (is_req_cancelled(req))
-					stats.cancelled = true;
+			if (emit_token(bonus_tok, req, stats, on_token))
 				done = true;
-			}
 		}
 
 		if (opts_.dump_logits) {
@@ -2844,8 +2844,15 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 			     !prefix_cache_ || !prefix_cache_->enabled()))
 			break;
 
-		/* For native MTP, export trunk h_nextn BEFORE any rollback/commit */
-		if (is_mtp && !done) {
+		/*
+		 * Commit index for state synchronization: [cur_tok, d_0, ..., d_{commit_idx-1}].
+		 * For native MTP, export trunk h_nextn BEFORE any rollback/commit, including on
+		 * the final turn when prefix caching will snapshot the completed turn boundary.
+		 */
+		const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
+		const uint32_t accepted_prefix_len = commit_idx + 1u;
+
+		if (is_mtp) {
 			const auto th0 = SteadyClock::now();
 			rc = primary_->bind_thread();
 			if (rc == 0)
@@ -2864,21 +2871,21 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 						     std::to_string(rc) + ")");
 				return rc;
 			}
-			cur_mtp_h_offset = static_cast<size_t>(n_accepted) * h_row_bytes;
+			cur_mtp_h_offset = static_cast<size_t>(commit_idx) * h_row_bytes;
 
 			/*
-			 * Refresh MTP KV slots [pos .. pos + n_accepted - 1] using the
-			 * verified trunk hidden states h_trunk[pos .. pos + n_accepted - 1]
-			 * (shared_[0 .. n_accepted - 1]) paired with accepted draft tokens
-			 * verify_tokens[1 .. n_accepted]. This closes the unpopulated KV
+			 * Refresh MTP KV slots [pos .. pos + commit_idx - 1] using the
+			 * verified trunk hidden states h_trunk[pos .. pos + commit_idx - 1]
+			 * (shared_[0 .. commit_idx - 1]) paired with accepted draft tokens
+			 * verify_tokens[1 .. commit_idx]. This closes the unpopulated KV
 			 * hole at pos + K - 1 when n_accepted == K and replaces chained
 			 * draft h_mtp KV entries with exact trunk hidden states.
 			 */
-			if (n_accepted > 0u) {
+			if (commit_idx > 0u) {
 				rc = secondary_->bind_thread();
 				if (rc == 0) {
 					rc = secondary_->run_mtp_step(
-						verify_tokens.data() + 1u, pos, n_accepted,
+						verify_tokens.data() + 1u, pos, commit_idx,
 						shared_, 0u, opts_.wire_f32, nullptr);
 				}
 				if (rc == 0)
@@ -2890,13 +2897,6 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 				}
 			}
 		}
-
-		/*
-		 * Synchronize target recurrent state to exact prefix length
-		 * (pos + commit_idx + 1): [cur_tok, d_0, ..., d_{commit_idx-1}].
-		 */
-		const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
-		const uint32_t accepted_prefix_len = commit_idx + 1u;
 
 		rc = primary_->bind_thread();
 		if (rc == 0) {
@@ -2972,8 +2972,8 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 
-	if (!stats.cancelled && !stats.stopped_by_sequence)
-		save_ckpt(processed, pos);
+	if (!stats.cancelled && !stats.stopped_by_sequence && pos < opts_.context_len)
+		save_spec_ckpt(processed, pos, cur_mtp_h_offset);
 
 	return 0;
 }
@@ -3062,8 +3062,13 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 			}
 
 			for (uint32_t l = 0; l < cfg_.n_layers; l++) {
-				if (failed.load(std::memory_order_acquire))
+				if (failed.load(std::memory_order_acquire) || is_req_cancelled(req)) {
+					if (is_req_cancelled(req)) {
+						prod_rc = -ECANCELED;
+						failed.store(true, std::memory_order_release);
+					}
 					return;
+				}
 				rc = primary_->run_layer_range(l, l + 1u, 0u, prompt_len);
 				if (rc == 0)
 					rc = primary_->sync();
@@ -3162,6 +3167,12 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 		producer.join();
 		consumer.join();
 
+		if (is_req_cancelled(req)) {
+			sync_backends();
+			(void)cinder_metal_ring_reset(ring_);
+			stats.cancelled = true;
+			return 0;
+		}
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
 			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
@@ -3184,7 +3195,11 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 			return rc;
 		}
 		uint32_t last_n = 0u;
-		rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
+		rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n, req.cancel_flag);
+		if (rc == -ECANCELED || is_req_cancelled(req)) {
+			stats.cancelled = true;
+			return 0;
+		}
 		if (rc != 0) {
 			set_err(err, "prefill-decode chunked prefill failed (" + std::to_string(rc) + ")");
 			return rc;
@@ -3300,15 +3315,8 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 		return 0;
 
 	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens || is_req_stopped(req, stats)) {
-		if (is_req_cancelled(req))
-			stats.cancelled = true;
+	if (emit_token(cur_tok, req, stats, on_token))
 		return 0;
-	}
 
 	int rc = secondary_->bind_thread();
 	if (rc == 0 && cfg_.has_ple())
@@ -3319,48 +3327,9 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 	}
 
 	uint32_t pos = prompt_len;
-	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
-		if (is_req_stopped(req, stats)) {
-			if (is_req_cancelled(req))
-				stats.cancelled = true;
-			break;
-		}
-		rc = 0;
-		if (cfg_.has_ple())
-			rc = secondary_->set_ple_tokens(&cur_tok, pos, 1u);
-		if (rc == 0)
-			rc = secondary_->embed_tokens(&cur_tok, 1u);
-		if (rc == 0)
-			rc = secondary_->run_layer_range(0u, cfg_.n_layers, pos, 1u);
-		if (rc == 0)
-			rc = secondary_->final_norm_and_lm_head(1u, true, logits.data());
-		if (rc == 0)
-			rc = secondary_->sync();
-		if (rc != 0) {
-			set_err(err, "prefill-decode decode step failed (" + std::to_string(rc) + ")");
-			return rc;
-		}
-		pos++;
-
-		if (opts_.dump_logits)
-			stats.last_logits = logits;
-
-		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok) || is_req_stopped(req, stats)) {
-			if (is_req_cancelled(req))
-				stats.cancelled = true;
-			break;
-		}
-	}
-	const auto t_dec1 = SteadyClock::now();
-	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
-
-	return 0;
+	return decode_single_backend(secondary_.get(), cur_tok, pos, nullptr,
+				     req, eff, logits, rng, stats, on_token,
+				     "prefill-decode decode step failed", err);
 }
 
 } /* namespace cinder */

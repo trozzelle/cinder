@@ -162,18 +162,17 @@ private:
 };
 
 /*
- * Holds back at most (max_stop_len - 1) trailing bytes during streaming so
- * stop sequences are detected and trimmed without ever leaking to the client.
+ * Holds back only bytes that match a trailing prefix of any configured stop
+ * sequence (plus any trailing incomplete UTF-8 sequence) so stop sequences
+ * are trimmed cleanly without leaking bytes or splitting multibyte UTF-8.
  */
 class StopSequenceFilter {
 public:
 	explicit StopSequenceFilter(std::vector<std::string> stops = {})
 	{
 		for (auto &s : stops) {
-			if (!s.empty()) {
-				max_stop_len_ = std::max(max_stop_len_, s.size());
+			if (!s.empty())
 				stops_.push_back(std::move(s));
-			}
 		}
 	}
 
@@ -205,10 +204,23 @@ public:
 			stopped_ = true;
 			return emit;
 		}
-		size_t hold = max_stop_len_ > 1u ? (max_stop_len_ - 1u) : 0u;
+
+		size_t hold = 0u;
+		for (const std::string &st : stops_) {
+			const size_t max_k = std::min(buf_.size(), st.size() - 1u);
+			for (size_t k = max_k; k > hold; k--) {
+				if (buf_.compare(buf_.size() - k, k, st, 0u, k) == 0) {
+					hold = k;
+					break;
+				}
+			}
+		}
+
 		if (buf_.size() <= hold)
 			return {};
-		size_t emit_len = buf_.size() - hold;
+		size_t emit_len = utf8_safe_prefix_len(buf_, buf_.size() - hold);
+		if (emit_len == 0u)
+			return {};
 		std::string emit = buf_.substr(0, emit_len);
 		buf_.erase(0, emit_len);
 		return emit;
@@ -224,8 +236,44 @@ public:
 	}
 
 private:
+	static size_t utf8_safe_prefix_len(const std::string &s, size_t max_len)
+	{
+		if (max_len == 0u)
+			return 0u;
+		if (max_len > s.size())
+			max_len = s.size();
+
+		/* Back up if max_len lands inside a multibyte UTF-8 sequence. */
+		size_t n = max_len;
+		while (n > 0u && n < s.size() &&
+		       (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
+			n--;
+		}
+		if (n == 0u)
+			return 0u;
+
+		/* Also check if s[0..n) ends with a truncated UTF-8 lead/continuation sequence. */
+		size_t back = 0u;
+		while (back < 3u && back < n &&
+		       (static_cast<unsigned char>(s[n - 1u - back]) & 0xC0u) == 0x80u) {
+			back++;
+		}
+		if (back < n) {
+			unsigned char lead = static_cast<unsigned char>(s[n - 1u - back]);
+			size_t expected = 1u;
+			if ((lead & 0xE0u) == 0xC0u)
+				expected = 2u;
+			else if ((lead & 0xF0u) == 0xE0u)
+				expected = 3u;
+			else if ((lead & 0xF8u) == 0xF0u)
+				expected = 4u;
+			if (expected > 1u && (back + 1u) < expected)
+				n -= (back + 1u);
+		}
+		return n;
+	}
+
 	std::vector<std::string> stops_;
-	size_t                   max_stop_len_ = 0;
 	std::string              buf_;
 	bool                     stopped_ = false;
 	std::string              matched_stop_;

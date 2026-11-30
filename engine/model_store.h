@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,8 @@ public:
 	virtual size_t shard_count() const = 0;
 
 	virtual const TensorView *find_tensor(const std::string &name) const = 0;
+	virtual void for_each_tensor(
+		const std::function<void(const std::string &, const TensorView &)> &fn) const = 0;
 	virtual int parse_model_config(ModelConfig &out, std::string *err = nullptr) const = 0;
 	virtual int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const = 0;
 

@@ -1115,6 +1115,8 @@ public:
 	{
 		if (seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
 			return -EINVAL;
+		if (!experts_only_ && states_.size() != layers_.size())
+			return -EINVAL;
 		int rc = sync();
 		if (rc != 0)
 			return rc;
@@ -1123,19 +1125,9 @@ public:
 		out.seq_len     = seq_len;
 		out.mtp_seq_len = mtp_.loaded ? mtp_seq_len : 0u;
 
-		struct MtlSnapHdr {
-			uint32_t magic;
-			uint32_t version;
-			uint32_t layer_start;
-			uint32_t layer_end;
-			uint32_t seq_len;
-			uint32_t mtp_seq_len;
-			uint32_t has_mtp;
-			uint32_t experts_only;
-		};
-		MtlSnapHdr hdr{0x4D534E50u, 1u, layer_start_, layer_end_,
-			       seq_len, out.mtp_seq_len, mtp_.loaded ? 1u : 0u,
-			       experts_only_ ? 1u : 0u};
+		StateSnapshotHeader hdr{kSnapMagicMetal, 1u, layer_start_, layer_end_,
+					seq_len, out.mtp_seq_len, mtp_.loaded ? 1u : 0u,
+					experts_only_ ? 1u : 0u};
 
 		auto append_bytes = [&](const void *p, size_t n) {
 			if (n == 0u || !p)
@@ -1190,34 +1182,55 @@ public:
 	int restore_state_snapshot(const StateSnapshot &snap,
 				   uint32_t restore_seq_len = 0u) override
 	{
-		struct MtlSnapHdr {
-			uint32_t magic;
-			uint32_t version;
-			uint32_t layer_start;
-			uint32_t layer_end;
-			uint32_t seq_len;
-			uint32_t mtp_seq_len;
-			uint32_t has_mtp;
-			uint32_t experts_only;
-		};
-		if (snap.payload.size() < sizeof(MtlSnapHdr))
+		if (snap.payload.size() < sizeof(StateSnapshotHeader))
 			return -EINVAL;
-		MtlSnapHdr hdr{};
+		StateSnapshotHeader hdr{};
 		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-		if (hdr.magic != 0x4D534E50u || hdr.version != 1u ||
+		if (hdr.magic != kSnapMagicMetal || hdr.version != 1u ||
 		    hdr.layer_start != layer_start_ || hdr.layer_end != layer_end_ ||
 		    hdr.has_mtp != (mtp_.loaded ? 1u : 0u) ||
 		    hdr.experts_only != (experts_only_ ? 1u : 0u))
 			return -EINVAL;
 
-		const uint32_t copy_seq = (restore_seq_len > 0u && restore_seq_len <= hdr.seq_len)
-					  ? restore_seq_len : hdr.seq_len;
-		if (copy_seq > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
+		if (experts_only_) {
+			reset_state();
+			return 0;
+		}
+		if (states_.size() != layers_.size())
+			return -EINVAL;
+
+		auto has_owned_recurrent = [&]() {
+			for (size_t i = 0; i < layers_.size(); i++) {
+				if (layers_[i].kind == LayerKind::LinearAttention ||
+				    states_[i].ple_conv_bytes > 0u)
+					return true;
+			}
+			return false;
+		};
+
+		uint32_t copy_seq = 0u;
+		uint32_t mtp_copy = 0u;
+		if (hdr.seq_len > 0u) {
+			if (restore_seq_len > hdr.seq_len)
+				return -EINVAL;
+			copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
+			if (copy_seq < hdr.seq_len && has_owned_recurrent())
+				return -EINVAL;
+			if (mtp_.loaded && hdr.mtp_seq_len > 0u)
+				mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
+		} else if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
+			const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
+			if (want_mtp > hdr.mtp_seq_len)
+				return -EINVAL;
+			mtp_copy = want_mtp;
+		} else if (restore_seq_len > 0u) {
+			return -EINVAL;
+		}
+
+		if (copy_seq > max_seq_len_ || mtp_copy > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
 			return -EINVAL;
 
 		reset_state();
-		if (experts_only_)
-			return 0;
 
 		size_t off = sizeof(hdr);
 		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
@@ -1265,8 +1278,6 @@ public:
 		}
 
 		if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
-			const uint32_t mtp_copy = std::min(hdr.mtp_seq_len,
-							   copy_seq > 0u ? copy_seq - 1u : 0u);
 			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
 			const size_t copy_kv   = static_cast<size_t>(mtp_copy) * kv_stride * sizeof(uint16_t);
 			if (!skip_or_copy(mtp_state_.k_cache ? [mtp_state_.k_cache contents] : nullptr,
@@ -2331,6 +2342,48 @@ private:
 		return 0;
 	}
 
+	int upload_matrix_split_rows(const TensorView &tv,
+				     uint32_t rows_a,
+				     uint32_t rows_b,
+				     MetalWeight &out_a,
+				     MetalWeight &out_b)
+	{
+		const size_t row_bytes = ggml_row_nbytes(tv.type, tv.dims[0]);
+		const size_t bytes_a = static_cast<size_t>(rows_a) * row_bytes;
+		const size_t bytes_b = static_cast<size_t>(rows_b) * row_bytes;
+		if (row_bytes == 0u || bytes_a == 0u || bytes_b == 0u)
+			return -EINVAL;
+		const uint8_t *src_ptr = tv.data;
+		size_t src_bytes = tv.nbytes;
+		if (active_store_) {
+			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
+			if (rc != 0)
+				return rc;
+		}
+		if (!src_ptr || bytes_a + bytes_b > src_bytes)
+			return -EINVAL;
+		id<MTLBuffer> buf_a = upload_raw_buf(src_ptr, bytes_a);
+		if (buf_a == nil)
+			return -ENOMEM;
+		id<MTLBuffer> buf_b = upload_raw_buf(src_ptr + bytes_a, bytes_b);
+		if (buf_b == nil) {
+			[buf_a release];
+			return -ENOMEM;
+		}
+		out_a.buf       = buf_a;
+		out_a.type      = tv.type;
+		out_a.K         = static_cast<uint32_t>(tv.dims[0]);
+		out_a.R         = rows_a;
+		out_a.row_bytes = static_cast<uint32_t>(row_bytes);
+
+		out_b.buf       = buf_b;
+		out_b.type      = tv.type;
+		out_b.K         = static_cast<uint32_t>(tv.dims[0]);
+		out_b.R         = rows_b;
+		out_b.row_bytes = static_cast<uint32_t>(row_bytes);
+		return 0;
+	}
+
 	int upload_expert_slice(const TensorView &tv,
 				uint32_t exp_start,
 				uint32_t exp_end,
@@ -3114,16 +3167,10 @@ private:
 				if (sgu && (!sg || !su)) {
 					if (validate_matrix_tensor(sgu, cfg_.d_model, 2u * d_sh) != 0)
 						return -EINVAL;
-					const size_t rb = ggml_row_nbytes(sgu->type, sgu->dims[0]);
-					const size_t half_b = static_cast<size_t>(d_sh) * rb;
-					lw.ffn_gate_shexp.buf = upload_raw_buf(sgu->data, half_b);
-					lw.ffn_up_shexp.buf   = upload_raw_buf(sgu->data + half_b, half_b);
-					if (!lw.ffn_gate_shexp.buf || !lw.ffn_up_shexp.buf)
-						return -ENOMEM;
-					lw.ffn_gate_shexp.type = lw.ffn_up_shexp.type = sgu->type;
-					lw.ffn_gate_shexp.K = lw.ffn_up_shexp.K = cfg_.d_model;
-					lw.ffn_gate_shexp.R = lw.ffn_up_shexp.R = d_sh;
-					lw.ffn_gate_shexp.row_bytes = lw.ffn_up_shexp.row_bytes = static_cast<uint32_t>(rb);
+					if ((rc = upload_matrix_split_rows(*sgu, d_sh, d_sh,
+									   lw.ffn_gate_shexp,
+									   lw.ffn_up_shexp)) != 0)
+						return rc;
 				} else {
 					if (validate_matrix_tensor(sg, cfg_.d_model, d_sh) != 0 ||
 					    validate_matrix_tensor(su, cfg_.d_model, d_sh) != 0)
@@ -3419,18 +3466,9 @@ private:
 				if (validate_matrix_tensor(qkvz, cfg_.d_model,
 							   static_cast<uint64_t>(cfg_.ssm_qkv_dim) + cfg_.ssm_inner_dim) != 0)
 					return -EINVAL;
-				const size_t rb = ggml_row_nbytes(qkvz->type, qkvz->dims[0]);
-				const size_t qkv_b = static_cast<size_t>(cfg_.ssm_qkv_dim) * rb;
-				const size_t z_b   = static_cast<size_t>(cfg_.ssm_inner_dim) * rb;
-				lw.attn_qkv.buf  = upload_raw_buf(qkvz->data, qkv_b);
-				lw.attn_gate.buf = upload_raw_buf(qkvz->data + qkv_b, z_b);
-				if (!lw.attn_qkv.buf || !lw.attn_gate.buf)
-					return -ENOMEM;
-				lw.attn_qkv.type = lw.attn_gate.type = qkvz->type;
-				lw.attn_qkv.K    = lw.attn_gate.K    = cfg_.d_model;
-				lw.attn_qkv.R    = cfg_.ssm_qkv_dim;
-				lw.attn_gate.R   = cfg_.ssm_inner_dim;
-				lw.attn_qkv.row_bytes = lw.attn_gate.row_bytes = static_cast<uint32_t>(rb);
+				if ((rc = upload_matrix_split_rows(*qkvz, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
+								   lw.attn_qkv, lw.attn_gate)) != 0)
+					return rc;
 			} else {
 				if (validate_matrix_tensor(qkv, cfg_.d_model, cfg_.ssm_qkv_dim) != 0 ||
 				    validate_matrix_tensor(gate, cfg_.d_model, cfg_.ssm_inner_dim) != 0)
@@ -3443,16 +3481,9 @@ private:
 			if (ba) {
 				if (validate_matrix_tensor(ba, cfg_.d_model, 2u * cfg_.ssm_val_heads) != 0)
 					return -EINVAL;
-				const size_t rb   = ggml_row_nbytes(ba->type, ba->dims[0]);
-				const size_t half = static_cast<size_t>(cfg_.ssm_val_heads) * rb;
-				lw.ssm_beta.buf  = upload_raw_buf(ba->data, half);
-				lw.ssm_alpha.buf = upload_raw_buf(ba->data + half, half);
-				if (!lw.ssm_beta.buf || !lw.ssm_alpha.buf)
-					return -ENOMEM;
-				lw.ssm_beta.type = lw.ssm_alpha.type = ba->type;
-				lw.ssm_beta.K    = lw.ssm_alpha.K    = cfg_.d_model;
-				lw.ssm_beta.R    = lw.ssm_alpha.R    = cfg_.ssm_val_heads;
-				lw.ssm_beta.row_bytes = lw.ssm_alpha.row_bytes = static_cast<uint32_t>(rb);
+				if ((rc = upload_matrix_split_rows(*ba, cfg_.ssm_val_heads, cfg_.ssm_val_heads,
+								   lw.ssm_beta, lw.ssm_alpha)) != 0)
+					return rc;
 			} else {
 				if (validate_matrix_tensor(alpha, cfg_.d_model, cfg_.ssm_val_heads) != 0 ||
 				    validate_matrix_tensor(beta, cfg_.d_model, cfg_.ssm_val_heads) != 0)

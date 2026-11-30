@@ -85,6 +85,8 @@ public:
 	bool get_u64_array(const std::string &key, std::vector<uint64_t> &out) const;
 
 	const TensorView *find_tensor(const std::string &name) const override;
+	void for_each_tensor(
+		const std::function<void(const std::string &, const TensorView &)> &fn) const override;
 	const std::vector<TensorView> &tensors() const { return tensors_; }
 
 	/* Populate ModelConfig from GGUF metadata + tensor shape inspection. */

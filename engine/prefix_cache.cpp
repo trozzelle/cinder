@@ -1,7 +1,7 @@
 /*
  * Cinder Stage 2b.3a: engine/prefix_cache.cpp
  *
- * Bounded LRU host-RAM snapshot cache for hybrid and pure-attention models.
+ * Thread-safe bounded LRU host-RAM snapshot cache for hybrid and pure-attention models.
  */
 #include "prefix_cache.h"
 
@@ -16,11 +16,10 @@ const PrefixCacheEntry *PrefixCache::find_best_match(const std::vector<int32_t> 
 						     bool is_hybrid,
 						     uint32_t &out_match_len)
 {
+	std::lock_guard<std::mutex> lk(mu_);
 	out_match_len = 0u;
-	if (!enabled() || prompt_ids.size() < 2u) {
-		misses_++;
+	if (!enabled() || prompt_ids.size() < 2u)
 		return nullptr;
-	}
 
 	const size_t max_usable = prompt_ids.size() - 1u;
 	size_t best_idx = entries_.size();
@@ -52,22 +51,39 @@ const PrefixCacheEntry *PrefixCache::find_best_match(const std::vector<int32_t> 
 		}
 	}
 
-	if (best_idx == entries_.size() || best_len == 0u) {
-		misses_++;
+	if (best_idx == entries_.size() || best_len == 0u)
 		return nullptr;
-	}
 
-	entries_[best_idx].last_used_seq = ++use_clock_;
-	hits_++;
-	saved_tokens_ += static_cast<uint64_t>(best_len);
 	out_match_len = static_cast<uint32_t>(best_len);
 	return &entries_[best_idx];
+}
+
+void PrefixCache::record_hit(const PrefixCacheEntry *entry, uint32_t saved_tokens)
+{
+	std::lock_guard<std::mutex> lk(mu_);
+	if (entry) {
+		for (auto &e : entries_) {
+			if (&e == entry) {
+				e.last_used_seq = ++use_clock_;
+				break;
+			}
+		}
+	}
+	hits_++;
+	saved_tokens_ += static_cast<uint64_t>(saved_tokens);
+}
+
+void PrefixCache::record_miss()
+{
+	std::lock_guard<std::mutex> lk(mu_);
+	misses_++;
 }
 
 void PrefixCache::insert(std::vector<int32_t> tokens,
 			 StateSnapshot primary_snap,
 			 StateSnapshot secondary_snap)
 {
+	std::lock_guard<std::mutex> lk(mu_);
 	if (!enabled() || tokens.empty() || primary_snap.empty())
 		return;
 
@@ -113,12 +129,14 @@ void PrefixCache::evict_if_needed()
 
 void PrefixCache::clear()
 {
+	std::lock_guard<std::mutex> lk(mu_);
 	entries_.clear();
 	cur_bytes_ = 0u;
 }
 
 PrefixCacheStats PrefixCache::stats() const
 {
+	std::lock_guard<std::mutex> lk(mu_);
 	PrefixCacheStats s{};
 	s.entries      = entries_.size();
 	s.bytes        = cur_bytes_;

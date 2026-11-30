@@ -535,7 +535,7 @@ inline float dot_mlx_q4_simd(device const float *x,
 {
 	const uint nb = K / G;
 	const ulong blk_bytes = 8ul + ulong(G >> 1);
-	const uint words_per_blk = G >> 3;
+	const uint elems_per_lane = G >> 5;
 	float sum = 0.0f;
 
 	for (uint b = 0u; b < nb; b++) {
@@ -547,26 +547,14 @@ inline float dot_mlx_q4_simd(device const float *x,
 
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
-		if (G == 32u) {
-			/* 1 element per lane */
-			const uint w = qs[lane >> 3];
-			const uint q = (w >> ((lane & 7u) * 4u)) & 0xFu;
-			const float xv = xb[lane];
-			acc_q = xv * float(q);
-			acc_x = xv;
-		} else {
-			/* 2 elems/lane for G=64, 4 elems/lane for G=128 */
-			const uint elems_per_lane = G >> 5;
-			for (uint e = 0u; e < elems_per_lane; e++) {
-				const uint i = lane * elems_per_lane + e;
-				const uint w = qs[i >> 3];
-				const uint q = (w >> ((i & 7u) * 4u)) & 0xFu;
-				const float xv = xb[i];
-				acc_q = fma(xv, float(q), acc_q);
-				acc_x += xv;
-			}
+		for (uint e = 0u; e < elems_per_lane; e++) {
+			const uint i = lane * elems_per_lane + e;
+			const uint w = qs[i >> 3];
+			const uint q = (w >> ((i & 7u) * 4u)) & 0xFu;
+			const float xv = xb[i];
+			acc_q = fma(xv, float(q), acc_q);
+			acc_x += xv;
 		}
-		(void)words_per_blk;
 		sum = fma(sc, acc_q, fma(bi, acc_x, sum));
 	}
 	return simd_sum(sum);
@@ -1769,7 +1757,7 @@ kernel void matmul_q6_k(device const float   *X    [[buffer(0)]],
 	}
 }
 
-template <uint QTYPE>
+template <uint QTYPE, uint G, bool IS_Q8>
 inline void matmul_mlx_impl(device const float   *X,
 			    device const uchar   *W,
 			    device const float   *bias,
@@ -1788,15 +1776,68 @@ inline void matmul_mlx_impl(device const float   *X,
 	device const uchar *wr = W + ulong(r) * ulong(p.row_bytes);
 	const float bv = (p.has_bias != 0u) ? bias[r] : 0.0f;
 
-	for (uint dt = 0u; dt < nt; dt++) {
-		device const float *xt = X + ulong(t0 + dt) * ulong(p.K);
+	if (nt == 1u) {
+		device const float *xt = X + ulong(t0) * ulong(p.K);
 		const float s = dot_quant_row_simd<QTYPE>(xt, wr, p.K, lane);
 		if (lane == 0u)
-			Y[ulong(t0 + dt) * ulong(p.R) + ulong(r)] = s + bv;
+			Y[ulong(t0) * ulong(p.R) + ulong(r)] = s + bv;
+		return;
+	}
+
+	const ulong K64 = ulong(p.K);
+	device const float *x0 = X + ulong(t0 + 0u) * K64;
+	device const float *x1 = X + ulong(t0 + (nt > 1u ? 1u : 0u)) * K64;
+	device const float *x2 = X + ulong(t0 + (nt > 2u ? 2u : 0u)) * K64;
+	device const float *x3 = X + ulong(t0 + (nt > 3u ? 3u : 0u)) * K64;
+
+	const uint nb = p.K / G;
+	const ulong blk_bytes = IS_Q8 ? (8ul + ulong(G)) : (8ul + ulong(G >> 1));
+	const uint elems_per_lane = G >> 5;
+
+	float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+	for (uint b = 0u; b < nb; b++) {
+		device const uchar *blk = wr + ulong(b) * blk_bytes;
+		const float sc = *(device const float *)blk;
+		const float bi = *(device const float *)(blk + 4u);
+		const ulong b_off = ulong(b) * ulong(G);
+
+		if (IS_Q8) {
+			device const uchar *qb = blk + 8u;
+			for (uint e = 0u; e < elems_per_lane; e++) {
+				const uint i = lane * elems_per_lane + e;
+				const float wf = fma(sc, float(qb[i]), bi);
+				const ulong idx = b_off + ulong(i);
+				s0 = fma(x0[idx], wf, s0);
+				s1 = fma(x1[idx], wf, s1);
+				s2 = fma(x2[idx], wf, s2);
+				s3 = fma(x3[idx], wf, s3);
+			}
+		} else {
+			device const uint *qs = (device const uint *)(blk + 8u);
+			for (uint e = 0u; e < elems_per_lane; e++) {
+				const uint i = lane * elems_per_lane + e;
+				const uint w = qs[i >> 3];
+				const uint q = (w >> ((i & 7u) * 4u)) & 0xFu;
+				const float wf = fma(sc, float(q), bi);
+				const ulong idx = b_off + ulong(i);
+				s0 = fma(x0[idx], wf, s0);
+				s1 = fma(x1[idx], wf, s1);
+				s2 = fma(x2[idx], wf, s2);
+				s3 = fma(x3[idx], wf, s3);
+			}
+		}
+	}
+
+	s0 = simd_sum(s0); s1 = simd_sum(s1); s2 = simd_sum(s2); s3 = simd_sum(s3);
+	if (lane == 0u) {
+		Y[ulong(t0 + 0u) * ulong(p.R) + ulong(r)] = s0 + bv;
+		if (nt > 1u) Y[ulong(t0 + 1u) * ulong(p.R) + ulong(r)] = s1 + bv;
+		if (nt > 2u) Y[ulong(t0 + 2u) * ulong(p.R) + ulong(r)] = s2 + bv;
+		if (nt > 3u) Y[ulong(t0 + 3u) * ulong(p.R) + ulong(r)] = s3 + bv;
 	}
 }
 
-#define DEFINE_MATMUL_MLX_KERNEL(NAME, QTYPE)                                      \
+#define DEFINE_MATMUL_MLX_KERNEL(NAME, QTYPE, G, IS_Q8)                            \
 kernel void NAME(device const float   *X    [[buffer(0)]],                         \
 		 device const uchar   *W    [[buffer(1)]],                         \
 		 device const float   *bias [[buffer(2)]],                         \
@@ -1807,15 +1848,15 @@ kernel void NAME(device const float   *X    [[buffer(0)]],                      
 		 uint  lane                 [[thread_index_in_simdgroup]],         \
 		 uint  n_sg                 [[simdgroups_per_threadgroup]])        \
 {                                                                                  \
-	matmul_mlx_impl<QTYPE>(X, W, bias, Y, p, tgid, sg, lane, n_sg);            \
+	matmul_mlx_impl<QTYPE, G, IS_Q8>(X, W, bias, Y, p, tgid, sg, lane, n_sg);  \
 }
 
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g32,  GGML_MLX_Q4_G32)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g64,  GGML_MLX_Q4_G64)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g128, GGML_MLX_Q4_G128)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g32,  GGML_MLX_Q8_G32)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g64,  GGML_MLX_Q8_G64)
-DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g128, GGML_MLX_Q8_G128)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g32,  GGML_MLX_Q4_G32,  32u,  false)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g64,  GGML_MLX_Q4_G64,  64u,  false)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q4_g128, GGML_MLX_Q4_G128, 128u, false)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g32,  GGML_MLX_Q8_G32,  32u,  true)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g64,  GGML_MLX_Q8_G64,  64u,  true)
+DEFINE_MATMUL_MLX_KERNEL(matmul_mlx_q8_g128, GGML_MLX_Q8_G128, 128u, true)
 
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */

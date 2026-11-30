@@ -39,6 +39,8 @@ public:
 	size_t shard_count() const override { return shards_.size(); }
 
 	const TensorView *find_tensor(const std::string &name) const override;
+	void for_each_tensor(
+		const std::function<void(const std::string &, const TensorView &)> &fn) const override;
 	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
 	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
 
@@ -60,13 +62,12 @@ private:
 	};
 
 	enum class TransformKind : uint8_t {
-		Direct            = 0, /* zero-copy mmap view */
-		MlxAffine         = 1, /* interleave (weight, scales, biases) -> MLX_Q{4,8}_G{32,64,128} */
-		NormAddOneF32     = 2, /* F32(x) + 1.0f for zero-centered Qwen3.5+ RMSNorm */
-		NegExpF32         = 3, /* -expf(F32(x)) for linear_attn.A_log -> ssm_a */
-		Conv1dTransposeF32 = 4, /* [C, K, 1] or [C, 1, K] -> [K, C] F32 */
-		CastF32           = 5, /* F16/BF16 -> F32 (e.g. dt_bias, ssm_norm) */
-		StackedExperts    = 6, /* per-expert experts.{e}.* stacked into 3D [in, out, E] */
+		Direct         = 0, /* zero-copy mmap view */
+		MlxAffine      = 1, /* interleave (weight, scales, biases) -> MLX_Q{4,8}_G{32,64,128} */
+		NormAddOneF32  = 2, /* F32(x) + 1.0f for zero-centered Qwen3.5+ RMSNorm */
+		NegExpF32      = 3, /* -expf(F32(x)) for linear_attn.A_log -> ssm_a */
+		CastF32        = 4, /* F16/BF16 -> F32 (e.g. dt_bias, ssm_norm, conv1d) */
+		StackedExperts = 5, /* per-expert experts.{e}.* stacked into 3D [in, out, E] */
 	};
 
 	struct ShardMapping {

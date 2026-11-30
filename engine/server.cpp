@@ -11,10 +11,12 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <limits>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -191,11 +193,210 @@ bool start_sse_response(int fd)
 	return send_all(fd, hdr, std::strlen(hdr));
 }
 
+struct SseStream {
+	int fd;
+	std::atomic<bool> &cancel_flag;
+	bool started = false;
+	bool ok      = true;
+
+	bool ensure_started()
+	{
+		if (!ok)
+			return false;
+		if (!started) {
+			started = true;
+			if (!start_sse_response(fd)) {
+				ok = false;
+				cancel_flag.store(true, std::memory_order_relaxed);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool send_json(const JsonValue &chunk)
+	{
+		if (!ensure_started())
+			return false;
+		std::string line = "data: " + json_stringify(chunk) + "\n\n";
+		if (!send_chunk(fd, line)) {
+			ok = false;
+			cancel_flag.store(true, std::memory_order_relaxed);
+			return false;
+		}
+		return true;
+	}
+
+	void finish_done()
+	{
+		if (ok) {
+			(void)send_chunk(fd, "data: [DONE]\n\n");
+			(void)send_chunk_eof(fd);
+		}
+	}
+
+	void finish_eof()
+	{
+		if (started && ok)
+			(void)send_chunk_eof(fd);
+	}
+};
+
+JsonValue build_usage_json(const RunStats &st)
+{
+	JsonValue usage = JsonValue::make_object();
+	usage["prompt_tokens"]     = static_cast<int64_t>(st.prompt_tokens);
+	usage["completion_tokens"] = static_cast<int64_t>(st.generated_tokens);
+	usage["total_tokens"]      = static_cast<int64_t>(st.prompt_tokens + st.generated_tokens);
+	if (st.cached_prompt_tokens > 0u) {
+		JsonValue ptd = JsonValue::make_object();
+		ptd["cached_tokens"] = static_cast<int64_t>(st.cached_prompt_tokens);
+		usage["prompt_tokens_details"] = std::move(ptd);
+	}
+	return usage;
+}
+
+const char *compute_finish_reason(const GenerateRequest &req,
+				  const RunStats &st,
+				  const Tokenizer &tok)
+{
+	const bool hit_len = (st.generated_tokens >= req.max_tokens &&
+			      !st.stopped_by_sequence &&
+			      (st.generated_ids.empty() || !tok.is_eos(st.generated_ids.back())));
+	return hit_len ? "length" : "stop";
+}
+
 struct HttpRequest {
 	std::string method;
 	std::string path;
 	std::string body;
 };
+
+int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out_body)
+{
+	char tmp[4096];
+	auto ensure_bytes = [&](size_t need) -> int {
+		while (buf.size() - cursor < need) {
+			if (cursor > 0u && cursor >= 4096u) {
+				buf.erase(0u, cursor);
+				cursor = 0u;
+			}
+			ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+			if (n == 0)
+				return -1;
+			buf.append(tmp, static_cast<size_t>(n));
+		}
+		return 0;
+	};
+
+	auto read_crlf_line = [&](std::string &line, size_t max_len) -> int {
+		for (;;) {
+			size_t pos = buf.find("\r\n", cursor);
+			if (pos != std::string::npos) {
+				if (pos - cursor > max_len)
+					return 400;
+				line.assign(buf, cursor, pos - cursor);
+				cursor = pos + 2u;
+				return 0;
+			}
+			if (buf.size() - cursor > max_len + 2u)
+				return 400;
+			if (cursor > 0u && cursor >= 4096u) {
+				buf.erase(0u, cursor);
+				cursor = 0u;
+			}
+			ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				return -1;
+			}
+			if (n == 0)
+				return -1;
+			buf.append(tmp, static_cast<size_t>(n));
+		}
+	};
+
+	out_body.clear();
+	for (;;) {
+		std::string size_line;
+		int lrc = read_crlf_line(size_line, 1024u);
+		if (lrc != 0)
+			return lrc;
+		size_t semi = size_line.find(';');
+		std::string hex_s = trim_ws(semi == std::string::npos
+						    ? std::string_view(size_line)
+						    : std::string_view(size_line).substr(0u, semi));
+		if (hex_s.empty())
+			return 400;
+		uint64_t chunk_len = 0u;
+		for (char c : hex_s) {
+			uint64_t d = 0u;
+			if (c >= '0' && c <= '9')      d = static_cast<uint64_t>(c - '0');
+			else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(10 + (c - 'a'));
+			else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(10 + (c - 'A'));
+			else return 400;
+			if (chunk_len > (kMaxHttpBodyBytes - d) / 16u)
+				return 413;
+			chunk_len = (chunk_len << 4) | d;
+		}
+
+		if (chunk_len == 0u) {
+			/* Consume optional trailer headers up to empty line. */
+			size_t trailer_bytes = 0u;
+			for (;;) {
+				std::string tline;
+				int trc = read_crlf_line(tline, kMaxHttpHeaderBytes);
+				if (trc != 0)
+					return trc;
+				if (tline.empty())
+					return 0;
+				trailer_bytes += tline.size() + 2u;
+				if (trailer_bytes > kMaxHttpHeaderBytes)
+					return 413;
+			}
+		}
+
+		if (chunk_len > kMaxHttpBodyBytes - out_body.size())
+			return 413;
+
+		size_t rem = static_cast<size_t>(chunk_len);
+		while (rem > 0u) {
+			if (cursor == buf.size()) {
+				buf.clear();
+				cursor = 0u;
+				size_t want = std::min(sizeof(tmp), rem);
+				ssize_t n = ::recv(fd, tmp, want, 0);
+				if (n < 0) {
+					if (errno == EINTR)
+						continue;
+					return -1;
+				}
+				if (n == 0)
+					return -1;
+				out_body.append(tmp, static_cast<size_t>(n));
+				rem -= static_cast<size_t>(n);
+			} else {
+				size_t take = std::min(rem, buf.size() - cursor);
+				out_body.append(buf.data() + cursor, take);
+				cursor += take;
+				rem -= take;
+			}
+		}
+
+		int crc = ensure_bytes(2u);
+		if (crc != 0)
+			return crc;
+		if (buf[cursor] != '\r' || buf[cursor + 1u] != '\n')
+			return 400;
+		cursor += 2u;
+	}
+}
 
 /* Returns 0 on valid request, >0 HTTP error code on client error, -1 on EOF/IO error. */
 int read_http_request(int fd, HttpRequest &out)
@@ -216,7 +417,8 @@ int read_http_request(int fd, HttpRequest &out)
 			return -1;
 		buf.append(tmp, static_cast<size_t>(n));
 		hdr_end = buf.find("\r\n\r\n");
-		if (hdr_end == std::string::npos && buf.size() > kMaxHttpHeaderBytes)
+		const size_t hdr_bytes = (hdr_end == std::string::npos) ? buf.size() : hdr_end;
+		if (hdr_bytes > kMaxHttpHeaderBytes)
 			return 413;
 	}
 
@@ -225,10 +427,10 @@ int read_http_request(int fd, HttpRequest &out)
 	std::string_view req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
 
 	size_t sp1 = req_line.find(' ');
-	if (sp1 == std::string::npos)
+	if (sp1 == std::string::npos || sp1 == 0u)
 		return 400;
 	size_t sp2 = req_line.find(' ', sp1 + 1u);
-	if (sp2 == std::string::npos)
+	if (sp2 == std::string::npos || sp2 == sp1 + 1u)
 		return 400;
 
 	out.method = std::string(req_line.substr(0, sp1));
@@ -236,6 +438,9 @@ int read_http_request(int fd, HttpRequest &out)
 	size_t qmark = raw_path.find('?');
 	out.path = (qmark == std::string::npos) ? raw_path : raw_path.substr(0, qmark);
 
+	bool has_content_len = false;
+	bool is_chunked = false;
+	bool expect_continue = false;
 	size_t content_len = 0u;
 	if (line_end != std::string::npos) {
 		size_t pos = line_end + 2u;
@@ -249,14 +454,30 @@ int read_http_request(int fd, HttpRequest &out)
 				std::string k = lower_ascii(trim_ws(line.substr(0, colon)));
 				std::string v = trim_ws(line.substr(colon + 1u));
 				if (k == "content-length") {
+					if (has_content_len || v.empty())
+						return 400;
+					for (char c : v) {
+						if (c < '0' || c > '9')
+							return 400;
+					}
 					char *ep = nullptr;
 					errno = 0;
 					unsigned long long cl = std::strtoull(v.c_str(), &ep, 10);
 					if (errno != 0 || !ep || *ep != '\0')
-						return 400;
+						return 413;
 					if (cl > kMaxHttpBodyBytes)
 						return 413;
 					content_len = static_cast<size_t>(cl);
+					has_content_len = true;
+				} else if (k == "transfer-encoding") {
+					std::string te = lower_ascii(v);
+					if (te == "chunked")
+						is_chunked = true;
+					else
+						return 400;
+				} else if (k == "expect") {
+					if (lower_ascii(v) == "100-continue")
+						expect_continue = true;
 				}
 			}
 			if (next == std::string::npos)
@@ -265,7 +486,19 @@ int read_http_request(int fd, HttpRequest &out)
 		}
 	}
 
+	if (is_chunked && has_content_len)
+		return 400;
+
+	if (expect_continue) {
+		static constexpr const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+		if (!send_all(fd, kContinue, sizeof(kContinue) - 1u))
+			return -1;
+	}
+
 	size_t body_start = hdr_end + 4u;
+	if (is_chunked)
+		return read_chunked_body(fd, buf, body_start, out.body);
+
 	out.body.clear();
 	out.body.reserve(content_len);
 	if (buf.size() > body_start) {
@@ -289,18 +522,30 @@ int read_http_request(int fd, HttpRequest &out)
 
 void parse_common_sampling(const JsonValue &j, GenerateRequest &req, uint32_t default_max_tokens)
 {
+	constexpr int64_t kMaxInt32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
 	req.max_tokens = default_max_tokens;
-	if (const JsonValue *mt = j.find("max_completion_tokens"); mt && mt->is_number())
-		req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, mt->as_int(default_max_tokens)));
-	else if (const JsonValue *mt2 = j.find("max_tokens"); mt2 && mt2->is_number())
-		req.max_tokens = static_cast<uint32_t>(std::max<int64_t>(0, mt2->as_int(default_max_tokens)));
+	if (const JsonValue *mt = j.find("max_completion_tokens"); mt && mt->is_number()) {
+		int64_t v = std::clamp<int64_t>(mt->as_int(default_max_tokens), 0, kMaxInt32);
+		req.max_tokens = static_cast<uint32_t>(v);
+	} else if (const JsonValue *mt2 = j.find("max_tokens"); mt2 && mt2->is_number()) {
+		int64_t v = std::clamp<int64_t>(mt2->as_int(default_max_tokens), 0, kMaxInt32);
+		req.max_tokens = static_cast<uint32_t>(v);
+	}
 
-	if (const JsonValue *t = j.find("temperature"); t && t->is_number())
-		req.temperature = static_cast<float>(std::max(0.0, t->as_double(0.0)));
-	if (const JsonValue *tp = j.find("top_p"); tp && tp->is_number())
-		req.top_p = static_cast<float>(std::clamp(tp->as_double(0.95), 0.01, 1.0));
-	if (const JsonValue *tk = j.find("top_k"); tk && tk->is_number())
-		req.top_k = static_cast<int32_t>(std::max<int64_t>(0, tk->as_int(40)));
+	if (const JsonValue *t = j.find("temperature"); t && t->is_number()) {
+		double tv = t->as_double(0.0);
+		if (std::isfinite(tv))
+			req.temperature = static_cast<float>(std::clamp(tv, 0.0, 100.0));
+	}
+	if (const JsonValue *tp = j.find("top_p"); tp && tp->is_number()) {
+		double pv = tp->as_double(0.95);
+		if (std::isfinite(pv))
+			req.top_p = static_cast<float>(std::clamp(pv, 0.01, 1.0));
+	}
+	if (const JsonValue *tk = j.find("top_k"); tk && tk->is_number()) {
+		int64_t kv = std::clamp<int64_t>(tk->as_int(40), 0, kMaxInt32);
+		req.top_k = static_cast<int32_t>(kv);
+	}
 	if (const JsonValue *sd = j.find("seed"); sd && sd->is_number()) {
 		req.seed = static_cast<uint64_t>(sd->as_int(42));
 		req.has_seed = true;
@@ -360,6 +605,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 		       : opts_.model_alias;
 	if (opts_.max_queue == 0u)
 		opts_.max_queue = 16u;
+	max_conns_ = std::max<uint32_t>(64u, opts_.max_queue * 4u + 16u);
 
 	if (::pipe(wake_pipe_) != 0) {
 		set_err(err, "pipe() failed");
@@ -485,14 +731,19 @@ void CinderServer::stop()
 	if (accept_thread_.joinable())
 		accept_thread_.join();
 
-	/* Wait for active HTTP connection threads to finish before closing engine */
+	/* Interrupt any idle/trickling client sockets and wait for active HTTP threads */
 	{
 		std::unique_lock<std::mutex> lk(conn_mu_);
+		for (int cfd : active_fds_)
+			(void)::shutdown(cfd, SHUT_RDWR);
 		conn_cv_.wait(lk, [&]() { return active_conns_ == 0u; });
 	}
 
 	if (worker_thread_.joinable())
 		worker_thread_.join();
+
+	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
+	engine_.shutdown();
 
 	if (listen_fd_ >= 0) {
 		::close(listen_fd_);
@@ -525,10 +776,8 @@ void CinderServer::worker_loop()
 	}
 	phase_cv_.notify_all();
 
-	if (rc != 0) {
-		engine_.shutdown();
+	if (rc != 0)
 		return;
-	}
 
 	for (;;) {
 		std::shared_ptr<PendingJob> job;
@@ -544,22 +793,30 @@ void CinderServer::worker_loop()
 			active_job_ = job;
 		}
 
-		active_requests_.fetch_add(1u, std::memory_order_relaxed);
-		requests_total_.fetch_add(1u, std::memory_order_relaxed);
-
-		const auto t0 = std::chrono::steady_clock::now();
+		int jrc = 0;
 		std::string jerr;
-		int jrc = engine_.generate(job->req, job->stats, job->on_token, &jerr);
-		const auto t1 = std::chrono::steady_clock::now();
-		const uint64_t dur_us = static_cast<uint64_t>(
-			std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+		if (job->req.cancel_flag &&
+		    job->req.cancel_flag->load(std::memory_order_relaxed)) {
+			job->stats.cancelled = true;
+			jrc = -ECANCELED;
+			jerr = "request cancelled before execution";
+		} else {
+			active_requests_.fetch_add(1u, std::memory_order_relaxed);
+			requests_total_.fetch_add(1u, std::memory_order_relaxed);
 
-		active_requests_.fetch_sub(1u, std::memory_order_relaxed);
-		prompt_tokens_total_.fetch_add(job->stats.prompt_tokens, std::memory_order_relaxed);
-		output_tokens_total_.fetch_add(job->stats.generated_tokens, std::memory_order_relaxed);
-		request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
-		spec_drafted_total_.fetch_add(job->stats.spec_drafted, std::memory_order_relaxed);
-		spec_accepted_total_.fetch_add(job->stats.spec_accepted, std::memory_order_relaxed);
+			const auto t0 = std::chrono::steady_clock::now();
+			jrc = engine_.generate(job->req, job->stats, job->on_token, &jerr);
+			const auto t1 = std::chrono::steady_clock::now();
+			const uint64_t dur_us = static_cast<uint64_t>(
+				std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+
+			active_requests_.fetch_sub(1u, std::memory_order_relaxed);
+			prompt_tokens_total_.fetch_add(job->stats.prompt_tokens, std::memory_order_relaxed);
+			output_tokens_total_.fetch_add(job->stats.generated_tokens, std::memory_order_relaxed);
+			request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
+			spec_drafted_total_.fetch_add(job->stats.spec_drafted, std::memory_order_relaxed);
+			spec_accepted_total_.fetch_add(job->stats.spec_accepted, std::memory_order_relaxed);
+		}
 
 		{
 			std::lock_guard<std::mutex> lk(queue_mu_);
@@ -573,8 +830,6 @@ void CinderServer::worker_loop()
 			job->cv.notify_all();
 		}
 	}
-
-	engine_.shutdown();
 }
 
 void CinderServer::accept_loop()
@@ -614,19 +869,43 @@ void CinderServer::accept_loop()
 			(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 			(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
+			bool admitted = false;
 			{
 				std::lock_guard<std::mutex> lk(conn_mu_);
-				active_conns_++;
+				if (!stop_requested_.load(std::memory_order_acquire) &&
+				    active_conns_ < max_conns_) {
+					active_conns_++;
+					active_fds_.insert(cfd);
+					admitted = true;
+				}
 			}
-			std::thread([this, cfd]() {
-				handle_connection(cfd);
+			if (!admitted) {
+				send_json_error(cfd, 503, "too many concurrent connections", "service_unavailable");
 				::close(cfd);
+				continue;
+			}
+
+			try {
+				std::thread([this, cfd]() {
+					handle_connection(cfd);
+					{
+						std::lock_guard<std::mutex> lk(conn_mu_);
+						active_fds_.erase(cfd);
+						::close(cfd);
+						active_conns_--;
+					}
+					conn_cv_.notify_all();
+				}).detach();
+			} catch (...) {
 				{
 					std::lock_guard<std::mutex> lk(conn_mu_);
+					active_fds_.erase(cfd);
 					active_conns_--;
 				}
 				conn_cv_.notify_all();
-			}).detach();
+				send_json_error(cfd, 503, "unable to spawn connection handler", "service_unavailable");
+				::close(cfd);
+			}
 		}
 	}
 }
@@ -658,6 +937,7 @@ std::string CinderServer::format_health_json(int &http_code) const
 	} else if (p == Phase::Failed) {
 		http_code      = 500;
 		root["status"] = "error";
+		std::lock_guard<std::mutex> lk(phase_mu_);
 		root["error"]  = init_error_;
 	} else {
 		http_code      = 503;
@@ -691,7 +971,7 @@ std::string CinderServer::format_status_json() const
 	uint64_t active = active_requests_.load(std::memory_order_relaxed);
 	size_t queued = 0u;
 	{
-		std::lock_guard<std::mutex> lk(const_cast<std::mutex &>(queue_mu_));
+		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size();
 	}
 	const char *ph = (p == Phase::Failed) ? "failed" :
@@ -739,7 +1019,7 @@ std::string CinderServer::format_metrics() const
 	uint64_t active = active_requests_.load(std::memory_order_relaxed);
 	size_t queued = 0u;
 	{
-		std::lock_guard<std::mutex> lk(const_cast<std::mutex &>(queue_mu_));
+		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size();
 	}
 	PrefixCacheStats pcs{};
@@ -786,34 +1066,89 @@ void CinderServer::handle_connection(int fd)
 		send_http_response(fd, 204, "text/plain", "");
 		return;
 	}
-	if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+	if (req.path == "/health" || req.path == "/v1/health") {
+		if (req.method != "GET") {
+			send_json_error(fd, 405, "method not allowed");
+			return;
+		}
 		int code = 200;
 		std::string body = format_health_json(code);
 		send_http_response(fd, code, "application/json", body);
 		return;
 	}
-	if (req.method == "GET" && req.path == "/v1/models") {
+	if (req.path == "/v1/models") {
+		if (req.method != "GET") {
+			send_json_error(fd, 405, "method not allowed");
+			return;
+		}
 		send_http_response(fd, 200, "application/json", format_models_json());
 		return;
 	}
-	if (req.method == "GET" && req.path == "/v1/status") {
+	if (req.path == "/v1/status") {
+		if (req.method != "GET") {
+			send_json_error(fd, 405, "method not allowed");
+			return;
+		}
 		send_http_response(fd, 200, "application/json", format_status_json());
 		return;
 	}
-	if (req.method == "GET" && req.path == "/metrics") {
+	if (req.path == "/metrics") {
+		if (req.method != "GET") {
+			send_json_error(fd, 405, "method not allowed");
+			return;
+		}
 		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", format_metrics());
 		return;
 	}
-	if (req.method == "POST" && req.path == "/v1/chat/completions") {
+	if (req.path == "/v1/chat/completions") {
+		if (req.method != "POST") {
+			send_json_error(fd, 405, "method not allowed");
+			return;
+		}
 		handle_chat_completions(fd, req.body);
 		return;
 	}
-	if (req.method == "POST" && req.path == "/v1/completions") {
+	if (req.path == "/v1/completions") {
+		if (req.method != "POST") {
+			send_json_error(fd, 405, "method not allowed");
+			return;
+		}
 		handle_completions(fd, req.body);
 		return;
 	}
 
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
+}
+
+int CinderServer::enqueue_and_wait(int fd,
+				   const std::shared_ptr<PendingJob> &job,
+				   std::atomic<bool> &cancel_flag,
+				   const char *&reject_msg)
+{
+	reject_msg = nullptr;
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			reject_msg = "server shutting down";
+			return 503;
+		}
+		if (queue_.size() >= opts_.max_queue) {
+			reject_msg = "inference queue full";
+			return 503;
+		}
+		queue_.push_back(job);
+	}
+	queue_cv_.notify_one();
+
+	/* Wait for completion, checking client disconnect periodically */
+	std::unique_lock<std::mutex> jlk(job->mu);
+	while (!job->done) {
+		job->cv.wait_for(jlk, std::chrono::milliseconds(25));
+		if (!job->done && peer_disconnected(fd))
+			cancel_flag.store(true, std::memory_order_relaxed);
+	}
+	return 0;
 }
 
 void CinderServer::handle_chat_completions(int fd, const std::string &body)
@@ -871,10 +1206,9 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 
 	uint32_t sys_prefix_len = 0u;
-	bool starts_in_think = false;
 	engine_.tokenizer().format_messages(
 		engine_.config().arch, messages, true, enable_thinking,
-		job->req.prompt_ids, &sys_prefix_len, &starts_in_think);
+		job->req.prompt_ids, &sys_prefix_len);
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
 
 	if (job->req.prompt_ids.empty()) {
@@ -893,27 +1227,18 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 	const bool split_reason   = reasoning_enabled_for_model() && enable_thinking;
 
-	ReasoningStreamParser rparser(split_reason, starts_in_think);
+	ReasoningStreamParser rparser(split_reason, false);
 	std::string full_reasoning;
 	std::string full_content;
 	bool sent_role = false;
-	bool sse_started = false;
-	bool sse_ok = true;
+	SseStream sse{fd, cancel_flag};
 
 	auto send_sse_delta = [&](const std::string &reasoning,
 				  const std::string &content,
 				  const char *finish_reason,
 				  const JsonValue *usage_obj) {
-		if (!sse_ok)
+		if (!sse.ok)
 			return;
-		if (!sse_started) {
-			sse_started = true;
-			if (!start_sse_response(fd)) {
-				sse_ok = false;
-				cancel_flag.store(true, std::memory_order_relaxed);
-				return;
-			}
-		}
 		JsonValue chunk = JsonValue::make_object();
 		chunk["id"]      = comp_id;
 		chunk["object"]  = "chat.completion.chunk";
@@ -941,12 +1266,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		chunk["choices"] = std::move(choices);
 		if (usage_obj != nullptr)
 			chunk["usage"] = *usage_obj;
-
-		std::string line = "data: " + json_stringify(chunk) + "\n\n";
-		if (!send_chunk(fd, line)) {
-			sse_ok = false;
-			cancel_flag.store(true, std::memory_order_relaxed);
-		}
+		(void)sse.send_json(chunk);
 	};
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
@@ -954,7 +1274,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 			return;
 		if (peer_disconnected(fd)) {
 			cancel_flag.store(true, std::memory_order_relaxed);
-			sse_ok = false;
+			sse.ok = false;
 			return;
 		}
 		ReasoningDelta d = rparser.feed(piece);
@@ -967,61 +1287,27 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		}
 	};
 
-	/* Enqueue onto bounded FIFO queue */
-	{
-		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			send_json_error(fd, 503, "server shutting down", "service_unavailable");
-			return;
-		}
-		if (queue_.size() >= opts_.max_queue) {
-			send_json_error(fd, 503, "inference queue full", "service_unavailable");
-			return;
-		}
-		queue_.push_back(job);
-	}
-	queue_cv_.notify_one();
-
-	/* Wait for completion, checking client disconnect periodically */
-	{
-		std::unique_lock<std::mutex> jlk(job->mu);
-		while (!job->done) {
-			job->cv.wait_for(jlk, std::chrono::milliseconds(25));
-			if (!job->done && peer_disconnected(fd))
-				cancel_flag.store(true, std::memory_order_relaxed);
-		}
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_and_wait(fd, job, cancel_flag, reject_msg); rej != 0) {
+		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
+		return;
 	}
 
-	if (job->stats.cancelled || !sse_ok) {
-		if (sse_started && sse_ok)
-			(void)send_chunk_eof(fd);
+	if (job->stats.cancelled || !sse.ok) {
+		sse.finish_eof();
 		return;
 	}
 	if (job->rc != 0) {
-		if (!sse_started)
+		if (!sse.started)
 			send_json_error(fd, 500, job->err.empty() ? "generation failed" : job->err, "server_error");
 		else
-			(void)send_chunk_eof(fd);
+			sse.finish_eof();
 		return;
 	}
 
 	ReasoningDelta tail = rparser.finish();
-	const bool hit_len = (job->stats.generated_tokens >= job->req.max_tokens &&
-			      !job->stats.stopped_by_sequence &&
-			      (job->stats.generated_ids.empty() ||
-			       !engine_.tokenizer().is_eos(job->stats.generated_ids.back())));
-	const char *finish_reason = hit_len ? "length" : "stop";
-
-	JsonValue usage = JsonValue::make_object();
-	usage["prompt_tokens"]     = static_cast<int64_t>(job->stats.prompt_tokens);
-	usage["completion_tokens"] = static_cast<int64_t>(job->stats.generated_tokens);
-	usage["total_tokens"]      = static_cast<int64_t>(job->stats.prompt_tokens + job->stats.generated_tokens);
-	if (job->stats.cached_prompt_tokens > 0u) {
-		JsonValue ptd = JsonValue::make_object();
-		ptd["cached_tokens"] = static_cast<int64_t>(job->stats.cached_prompt_tokens);
-		usage["prompt_tokens_details"] = std::move(ptd);
-	}
+	const char *finish_reason = compute_finish_reason(job->req, job->stats, engine_.tokenizer());
+	JsonValue usage = build_usage_json(job->stats);
 
 	if (stream) {
 		if (!tail.reasoning.empty() || !tail.content.empty())
@@ -1029,10 +1315,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		send_sse_delta("", "", finish_reason, nullptr);
 		if (include_usage)
 			send_sse_delta("", "", nullptr, &usage);
-		if (sse_ok) {
-			(void)send_chunk(fd, "data: [DONE]\n\n");
-			(void)send_chunk_eof(fd);
-		}
+		sse.finish_done();
 		return;
 	}
 
@@ -1091,6 +1374,11 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	bool echo = false;
 	if (const JsonValue *ev = j.find("echo"); ev && ev->is_bool())
 		echo = ev->as_bool(false);
+	bool include_usage = false;
+	if (const JsonValue *so = j.find("stream_options"); so && so->is_object()) {
+		if (const JsonValue *iu = so->find("include_usage"); iu && iu->is_bool())
+			include_usage = iu->as_bool(false);
+	}
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
@@ -1111,109 +1399,84 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 
 	std::string full_text = echo ? prompt_text : "";
-	bool sse_started = false;
-	bool sse_ok = true;
+	bool echo_sent = false;
+	SseStream sse{fd, cancel_flag};
 
-	auto send_sse_text = [&](const std::string &txt, const char *finish_reason) {
-		if (!sse_ok)
+	auto send_sse_text = [&](const std::string &txt,
+				 const char *finish_reason,
+				 const JsonValue *usage_obj) {
+		if (!sse.ok)
 			return;
-		if (!sse_started) {
-			sse_started = true;
-			if (!start_sse_response(fd)) {
-				sse_ok = false;
-				cancel_flag.store(true, std::memory_order_relaxed);
-				return;
-			}
-		}
-		JsonValue ch = JsonValue::make_object();
-		ch["index"]         = 0;
-		ch["text"]          = txt;
-		ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
-		JsonValue choices = JsonValue::make_array();
-		choices.push_back(std::move(ch));
-
 		JsonValue chunk = JsonValue::make_object();
 		chunk["id"]      = comp_id;
 		chunk["object"]  = "text_completion";
 		chunk["created"] = created_ts;
 		chunk["model"]   = model_alias_;
-		chunk["choices"] = std::move(choices);
 
-		std::string line = "data: " + json_stringify(chunk) + "\n\n";
-		if (!send_chunk(fd, line)) {
-			sse_ok = false;
-			cancel_flag.store(true, std::memory_order_relaxed);
+		JsonValue choices = JsonValue::make_array();
+		if (usage_obj == nullptr) {
+			JsonValue ch = JsonValue::make_object();
+			ch["index"]         = 0;
+			ch["text"]          = txt;
+			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
+			choices.push_back(std::move(ch));
 		}
+		chunk["choices"] = std::move(choices);
+		if (usage_obj != nullptr)
+			chunk["usage"] = *usage_obj;
+		(void)sse.send_json(chunk);
 	};
-
-	if (stream && echo)
-		send_sse_text(prompt_text, nullptr);
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 			return;
 		if (peer_disconnected(fd)) {
 			cancel_flag.store(true, std::memory_order_relaxed);
-			sse_ok = false;
+			sse.ok = false;
 			return;
 		}
 		if (stream) {
+			if (echo && !echo_sent) {
+				echo_sent = true;
+				send_sse_text(prompt_text, nullptr, nullptr);
+			}
 			if (!piece.empty())
-				send_sse_text(piece, nullptr);
+				send_sse_text(piece, nullptr, nullptr);
 		} else {
 			full_text.append(piece);
 		}
 	};
 
-	{
-		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (stop_requested_.load(std::memory_order_acquire) ||
-		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
-			send_json_error(fd, 503, "server shutting down", "service_unavailable");
-			return;
-		}
-		if (queue_.size() >= opts_.max_queue) {
-			send_json_error(fd, 503, "inference queue full", "service_unavailable");
-			return;
-		}
-		queue_.push_back(job);
-	}
-	queue_cv_.notify_one();
-
-	{
-		std::unique_lock<std::mutex> jlk(job->mu);
-		while (!job->done) {
-			job->cv.wait_for(jlk, std::chrono::milliseconds(25));
-			if (!job->done && peer_disconnected(fd))
-				cancel_flag.store(true, std::memory_order_relaxed);
-		}
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_and_wait(fd, job, cancel_flag, reject_msg); rej != 0) {
+		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
+		return;
 	}
 
-	if (job->stats.cancelled || !sse_ok) {
-		if (sse_started && sse_ok)
-			(void)send_chunk_eof(fd);
+	if (job->stats.cancelled || !sse.ok) {
+		sse.finish_eof();
 		return;
 	}
 	if (job->rc != 0) {
-		if (!sse_started)
+		if (!sse.started)
 			send_json_error(fd, 500, job->err.empty() ? "generation failed" : job->err, "server_error");
 		else
-			(void)send_chunk_eof(fd);
+			sse.finish_eof();
 		return;
 	}
 
-	const bool hit_len = (job->stats.generated_tokens >= job->req.max_tokens &&
-			      !job->stats.stopped_by_sequence &&
-			      (job->stats.generated_ids.empty() ||
-			       !engine_.tokenizer().is_eos(job->stats.generated_ids.back())));
-	const char *finish_reason = hit_len ? "length" : "stop";
+	const char *finish_reason = compute_finish_reason(job->req, job->stats, engine_.tokenizer());
+	JsonValue usage = build_usage_json(job->stats);
 
 	if (stream) {
-		send_sse_text("", finish_reason);
-		if (sse_ok) {
-			(void)send_chunk(fd, "data: [DONE]\n\n");
-			(void)send_chunk_eof(fd);
+		if (echo && !echo_sent) {
+			echo_sent = true;
+			send_sse_text(prompt_text, nullptr, nullptr);
 		}
+		send_sse_text("", finish_reason, nullptr);
+		if (include_usage)
+			send_sse_text("", nullptr, &usage);
+		sse.finish_done();
 		return;
 	}
 
@@ -1224,11 +1487,6 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 
 	JsonValue choices = JsonValue::make_array();
 	choices.push_back(std::move(ch));
-
-	JsonValue usage = JsonValue::make_object();
-	usage["prompt_tokens"]     = static_cast<int64_t>(job->stats.prompt_tokens);
-	usage["completion_tokens"] = static_cast<int64_t>(job->stats.generated_tokens);
-	usage["total_tokens"]      = static_cast<int64_t>(job->stats.prompt_tokens + job->stats.generated_tokens);
 
 	JsonValue resp = JsonValue::make_object();
 	resp["id"]      = comp_id;

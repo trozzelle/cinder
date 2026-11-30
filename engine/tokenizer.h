@@ -30,7 +30,9 @@ public:
 	int load_from_gguf(const GgufFile &gguf, std::string *err = nullptr);
 	int load_from_hf_json(const std::string &dir_path, std::string *err = nullptr);
 
-	std::vector<int32_t> encode(const std::string &text, bool add_bos = false) const;
+	std::vector<int32_t> encode(const std::string &text,
+				    bool add_bos = false,
+				    bool parse_special = true) const;
 	std::string          decode_token(int32_t token_id) const;
 	std::string          decode(const std::vector<int32_t> &ids) const;
 
@@ -48,8 +50,7 @@ public:
 			     bool add_generation_prompt,
 			     bool enable_thinking,
 			     std::vector<int32_t> &out_ids,
-			     uint32_t *out_system_prefix_len = nullptr,
-			     bool *out_starts_in_think = nullptr) const;
+			     uint32_t *out_system_prefix_len = nullptr) const;
 
 	uint32_t vocab_size() const { return static_cast<uint32_t>(vocab_.size()); }
 	int32_t  bos_id() const { return bos_id_; }

@@ -5,6 +5,7 @@
  * open_model_store() auto-detector.
  */
 #include "mlx_safetensors.h"
+#include "ggml_dequant.h"
 #include "gguf.h"
 #include "tokenizer.h"
 
@@ -15,6 +16,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <sys/mman.h>
@@ -84,40 +86,19 @@ bool is_safe_relative_filename(const std::string &name)
 	return true;
 }
 
-float fp16_to_f32(uint16_t h)
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t &out)
 {
-	uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-	uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
-	uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-	uint32_t bits = 0;
-	if (exp == 0u) {
-		if (mant == 0u) {
-			bits = sign;
-		} else {
-			exp = 127u - 14u;
-			while ((mant & 0x0400u) == 0u) {
-				mant <<= 1;
-				exp--;
-			}
-			mant &= 0x03FFu;
-			bits = sign | (exp << 23) | (mant << 13);
-		}
-	} else if (exp == 31u) {
-		bits = sign | 0x7F800000u | (mant << 13);
-	} else {
-		bits = sign | ((exp + 112u) << 23) | (mant << 13);
-	}
-	float f = 0.0f;
-	std::memcpy(&f, &bits, sizeof(f));
-	return f;
+	return !__builtin_mul_overflow(a, b, &out);
 }
 
-float bf16_to_f32(uint16_t b)
+bool checked_mul_size(size_t a, size_t b, size_t &out)
 {
-	uint32_t bits = static_cast<uint32_t>(b) << 16;
-	float f = 0.0f;
-	std::memcpy(&f, &bits, sizeof(f));
-	return f;
+	return !__builtin_mul_overflow(a, b, &out);
+}
+
+bool is_float_raw_dtype_u8(uint8_t dt)
+{
+	return dt == 1u || dt == 2u || dt == 3u; /* F32 / F16 / BF16 */
 }
 
 size_t raw_dtype_bytes(uint8_t dt)
@@ -143,7 +124,7 @@ float read_scalar_f32(const uint8_t *p, uint8_t dt, size_t idx)
 	if (dt == 2) { /* F16 */
 		uint16_t h = 0;
 		std::memcpy(&h, p + idx * 2u, 2u);
-		return fp16_to_f32(h);
+		return f16_to_f32(h);
 	}
 	if (dt == 3) { /* BF16 */
 		uint16_t b = 0;
@@ -284,11 +265,14 @@ uint64_t expected_in_dim_for_canonical(const std::string &canon, const ModelConf
 		return cfg.d_model;
 	if (ends_with(canon, ".attn_q.weight") || ends_with(canon, ".attn_k.weight") ||
 	    ends_with(canon, ".attn_v.weight") || ends_with(canon, ".attn_qkv.weight") ||
-	    ends_with(canon, ".attn_gate.weight") || ends_with(canon, ".ssm_alpha.weight") ||
-	    ends_with(canon, ".ssm_beta.weight") || ends_with(canon, ".ffn_gate.weight") ||
+	    ends_with(canon, ".attn_qkvz.weight") || ends_with(canon, ".attn_gate.weight") ||
+	    ends_with(canon, ".ssm_alpha.weight") || ends_with(canon, ".ssm_beta.weight") ||
+	    ends_with(canon, ".ssm_ba.weight") || ends_with(canon, ".ffn_gate.weight") ||
 	    ends_with(canon, ".ffn_up.weight") || ends_with(canon, ".ffn_gate_inp.weight") ||
 	    ends_with(canon, ".ffn_gate_exps.weight") || ends_with(canon, ".ffn_up_exps.weight") ||
+	    ends_with(canon, ".ffn_gate_up_exps.weight") ||
 	    ends_with(canon, ".ffn_gate_shexp.weight") || ends_with(canon, ".ffn_up_shexp.weight") ||
+	    ends_with(canon, ".ffn_gate_up_shexp.weight") ||
 	    ends_with(canon, ".ffn_gate_inp_shexp.weight")) {
 		return cfg.d_model;
 	}
@@ -436,7 +420,8 @@ bool map_hf_to_canonical(const std::string &stripped,
 	}
 
 	/* qwen4exp mHC / QSA / PLE pass-through canonical names if present in safetensors */
-	if (starts_with(sub, "hc_") || starts_with(sub, "ple_") || starts_with(sub, "indexer_")) {
+	if (starts_with(sub, "hc_") || starts_with(sub, "ple_") ||
+	    starts_with(sub, "indexer_") || starts_with(sub, "indexer.")) {
 		out_canon = pfx + sub;
 		return true;
 	}
@@ -555,8 +540,14 @@ int MlxSafetensorsStore::open_shard(const std::string &file_path, std::string *e
 		else if (dts == "I32")  dt = RawDtype::I32;
 		else if (dts == "U8")   dt = RawDtype::U8;
 
-		int64_t off0 = offv->as_array()[0].as_int(-1);
-		int64_t off1 = offv->as_array()[1].as_int(-1);
+		const JsonValue &off0_v = offv->as_array()[0];
+		const JsonValue &off1_v = offv->as_array()[1];
+		if (!off0_v.is_int() || !off1_v.is_int()) {
+			set_err(err, "non-integer data_offsets in tensor '" + kv.first + "'");
+			return -EINVAL;
+		}
+		int64_t off0 = off0_v.as_int(-1);
+		int64_t off1 = off1_v.as_int(-1);
 		if (off0 < 0 || off1 < off0 || static_cast<uint64_t>(off1) > data_max) {
 			set_err(err, "tensor '" + kv.first + "' offsets out of bounds");
 			return -EINVAL;
@@ -567,21 +558,32 @@ int MlxSafetensorsStore::open_shard(const std::string &file_path, std::string *e
 		rt.dtype    = dt;
 		uint64_t nelem = 1u;
 		for (const JsonValue &d : shv->as_array()) {
+			if (!d.is_int()) {
+				set_err(err, "non-integer dimension in tensor '" + kv.first + "'");
+				return -EINVAL;
+			}
 			int64_t dv = d.as_int(-1);
 			if (dv < 0) {
 				set_err(err, "negative dimension in tensor '" + kv.first + "'");
 				return -EINVAL;
 			}
 			rt.shape.push_back(static_cast<uint64_t>(dv));
-			nelem *= static_cast<uint64_t>(dv);
+			if (!checked_mul_u64(nelem, static_cast<uint64_t>(dv), nelem)) {
+				set_err(err, "element count overflow in tensor '" + kv.first + "'");
+				return -EINVAL;
+			}
 		}
 		rt.nbytes = static_cast<size_t>(off1 - off0);
 		rt.data   = base + data_base + static_cast<size_t>(off0);
 
 		size_t eb = raw_dtype_bytes(static_cast<uint8_t>(dt));
-		if (eb > 0u && rt.nbytes != static_cast<size_t>(nelem) * eb) {
-			set_err(err, "byte size mismatch for tensor '" + kv.first + "'");
-			return -EINVAL;
+		if (eb > 0u) {
+			uint64_t expected_bytes = 0u;
+			if (!checked_mul_u64(nelem, static_cast<uint64_t>(eb), expected_bytes) ||
+			    expected_bytes != static_cast<uint64_t>(rt.nbytes)) {
+				set_err(err, "byte size mismatch for tensor '" + kv.first + "'");
+				return -EINVAL;
+			}
 		}
 		raw_tensors_[kv.first] = std::move(rt);
 	}
@@ -724,13 +726,35 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 	const JsonValue *qcfg = config_json_.find("quantization");
 	if (!qcfg || !qcfg->is_object())
 		qcfg = config_json_.find("quantization_config");
-	const bool has_mlx_quant = (qcfg != nullptr && qcfg->is_object());
-	if (has_mlx_quant) {
-		if (const JsonValue *bv = qcfg->find("bits"); bv && bv->is_number())
+
+	bool qcfg_is_mlx_affine = false;
+	if (qcfg && qcfg->is_object()) {
+		const JsonValue *bv = qcfg->find("bits");
+		const JsonValue *gv = qcfg->find("group_size");
+		const JsonValue *qm = qcfg->find("quant_method");
+		const bool non_mlx_method = (qm && qm->is_string() &&
+					     qm->as_string() != "affine" &&
+					     qm->as_string() != "mlx");
+		if (!non_mlx_method && bv && bv->is_number() && gv && gv->is_number()) {
+			qcfg_is_mlx_affine = true;
 			def_bits = static_cast<uint32_t>(bv->as_int(4));
-		if (const JsonValue *gv = qcfg->find("group_size"); gv && gv->is_number())
 			def_group = static_cast<uint32_t>(gv->as_int(64));
+		}
 	}
+	bool has_mlx_affine_tensors = false;
+	for (const auto &kv : raw_tensors_) {
+		if (ends_with(kv.first, ".biases")) {
+			std::string stem = kv.first.substr(0u, kv.first.size() - 7u);
+			auto it_w = raw_tensors_.find(stem + ".weight");
+			auto it_s = raw_tensors_.find(stem + ".scales");
+			if (it_w != raw_tensors_.end() && it_w->second.dtype == RawDtype::U32 &&
+			    it_s != raw_tensors_.end()) {
+				has_mlx_affine_tensors = true;
+				break;
+			}
+		}
+	}
+	const bool has_mlx_quant = qcfg_is_mlx_affine || has_mlx_affine_tensors;
 
 	auto infer_quant = [&](const std::string &raw_stem,
 			       const std::string &canon,
@@ -740,10 +764,21 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			       uint32_t &out_group) -> bool {
 		if (w.shape.size() < 2u || sc.shape.size() != w.shape.size())
 			return false;
+		for (size_t i = 0; i + 1u < w.shape.size(); i++) {
+			if (sc.shape[i] != w.shape[i])
+				return false;
+		}
 		uint64_t w_cols = w.shape.back();
 		uint64_t s_cols = sc.shape.back();
 		if (w_cols == 0u || s_cols == 0u)
 			return false;
+
+		auto dims_match = [&](uint32_t b, uint32_t g) -> bool {
+			uint64_t in_w = 0u, in_s = 0u;
+			return checked_mul_u64(w_cols, static_cast<uint64_t>(32u / b), in_w) &&
+			       checked_mul_u64(s_cols, static_cast<uint64_t>(g), in_s) &&
+			       in_w == in_s;
+		};
 
 		/* 1. Per-tensor explicit override in config.json quantization map */
 		if (qcfg && qcfg->is_object()) {
@@ -760,14 +795,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 					ob = static_cast<uint32_t>(b->as_int(def_bits));
 				if (const JsonValue *g = ov->find("group_size"); g && g->is_number())
 					og = static_cast<uint32_t>(g->as_int(def_group));
-				if ((ob == 4u || ob == 8u) && (og == 32u || og == 64u || og == 128u)) {
-					uint64_t in_w = w_cols * (32u / ob);
-					uint64_t in_s = s_cols * og;
-					if (in_w == in_s) {
-						out_bits = ob;
-						out_group = og;
-						return true;
-					}
+				if ((ob == 4u || ob == 8u) && (og == 32u || og == 64u || og == 128u) &&
+				    dims_match(ob, og)) {
+					out_bits = ob;
+					out_group = og;
+					return true;
 				}
 			}
 		}
@@ -786,12 +818,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 		/* 3. Default bits/group_size from config.json */
 		if ((def_bits == 4u || def_bits == 8u) &&
-		    (def_group == 32u || def_group == 64u || def_group == 128u)) {
-			if (w_cols * (32u / def_bits) == s_cols * def_group) {
-				out_bits = def_bits;
-				out_group = def_group;
-				return true;
-			}
+		    (def_group == 32u || def_group == 64u || def_group == 128u) &&
+		    dims_match(def_bits, def_group)) {
+			out_bits = def_bits;
+			out_group = def_group;
+			return true;
 		}
 
 		/* 4. Fallback scan over supported (bits, group_size) pairs */
@@ -799,7 +830,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		const uint32_t kGroups[] = {64u, 32u, 128u};
 		for (uint32_t b : kBits) {
 			for (uint32_t g : kGroups) {
-				if (w_cols * (32u / b) == s_cols * g) {
+				if (dims_match(b, g)) {
 					out_bits = b;
 					out_group = g;
 					return true;
@@ -839,6 +870,15 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "quantized weight '" + raw_name + "' missing .scales or .biases");
 				return -EINVAL;
 			}
+			if (!is_float_raw_dtype_u8(static_cast<uint8_t>(it_s->second.dtype)) ||
+			    !is_float_raw_dtype_u8(static_cast<uint8_t>(it_b->second.dtype))) {
+				set_err(err, "unsupported .scales/.biases dtype on '" + raw_name + "'");
+				return -EINVAL;
+			}
+			if (it_b->second.shape != it_s->second.shape) {
+				set_err(err, "mismatched .scales and .biases shape on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			uint32_t bits = 0, gs = 0;
 			if (!infer_quant(raw_stem, canon, rt, it_s->second, bits, gs)) {
 				set_err(err, "unsupported MLX affine quant shape on '" + raw_name + "'");
@@ -855,25 +895,40 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.bits       = bits;
 			rec.group_size = gs;
 
-			uint64_t in_dim = rt.shape.back() * (32u / bits);
+			uint64_t in_dim = 0u;
+			if (!checked_mul_u64(rt.shape.back(), static_cast<uint64_t>(32u / bits), in_dim)) {
+				set_err(err, "quantized input dim overflow on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			rec.view.type   = gt;
 			rec.view.ndims  = static_cast<uint32_t>(rt.shape.size());
+			const size_t row_b = ggml_row_nbytes(gt, in_dim);
 			if (rt.shape.size() == 2u) {
+				uint64_t total_b = 0u;
+				if (!checked_mul_u64(row_b, rt.shape[0], total_b) ||
+				    total_b > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+					set_err(err, "quantized tensor byte size overflow on '" + raw_name + "'");
+					return -EINVAL;
+				}
 				rec.view.dims[0] = in_dim;
 				rec.view.dims[1] = rt.shape[0];
 				rec.view.dims[2] = 1u;
 				rec.view.dims[3] = 1u;
-				rec.view.nbytes  = ggml_row_nbytes(gt, in_dim) *
-						   static_cast<size_t>(rt.shape[0]);
+				rec.view.nbytes  = static_cast<size_t>(total_b);
 			} else if (rt.shape.size() == 3u) {
 				/* [E, out, in_packed] -> GGML {in, out, E} */
+				uint64_t rows_e = 0u, total_b = 0u;
+				if (!checked_mul_u64(rt.shape[0], rt.shape[1], rows_e) ||
+				    !checked_mul_u64(row_b, rows_e, total_b) ||
+				    total_b > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+					set_err(err, "quantized 3D tensor byte size overflow on '" + raw_name + "'");
+					return -EINVAL;
+				}
 				rec.view.dims[0] = in_dim;
 				rec.view.dims[1] = rt.shape[1];
 				rec.view.dims[2] = rt.shape[0];
 				rec.view.dims[3] = 1u;
-				rec.view.nbytes  = ggml_row_nbytes(gt, in_dim) *
-						   static_cast<size_t>(rt.shape[1]) *
-						   static_cast<size_t>(rt.shape[0]);
+				rec.view.nbytes  = static_cast<size_t>(total_b);
 			} else {
 				set_err(err, "unexpected quantized tensor rank on '" + raw_name + "'");
 				return -EINVAL;
@@ -883,12 +938,31 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		}
 
 		/* Case 2: Special numerical transforms for Qwen3.5+ */
+		if (ends_with(canon, ".ssm_a") || ends_with(canon, ".ssm_conv1d.weight") ||
+		    is_zero_centered_norm(cfg_.arch, canon) ||
+		    ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+			if (!is_float_raw_dtype_u8(static_cast<uint8_t>(rt.dtype))) {
+				set_err(err, "unsupported non-float dtype on transformed tensor '" + raw_name + "'");
+				return -EINVAL;
+			}
+		}
+
 		if (ends_with(canon, ".ssm_a")) {
+			if (rt.shape.size() != 1u) {
+				set_err(err, "unexpected ssm_a rank on '" + raw_name + "'");
+				return -EINVAL;
+			}
+			uint64_t nb = 0u;
+			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
+			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+				set_err(err, "ssm_a byte size overflow on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			rec.transform    = TransformKind::NegExpF32;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape.empty() ? 0u : rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(rec.view.dims[0]) * 4u;
+			rec.view.dims[0] = rt.shape[0];
+			rec.view.nbytes  = static_cast<size_t>(nb);
 			rec.view.data    = rt.data;
 			return 0;
 		}
@@ -898,19 +972,45 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				return -EINVAL;
 			}
 			uint64_t C = rt.shape[0];
-			uint64_t K = (rt.shape.size() == 3u)
-				? (rt.shape[1] > 1u ? rt.shape[1] : rt.shape[2])
-				: rt.shape[1];
-			rec.transform    = TransformKind::Conv1dTransposeF32;
+			uint64_t K = 0u;
+			if (rt.shape.size() == 3u) {
+				if (rt.shape[1] == 1u)
+					K = rt.shape[2];
+				else if (rt.shape[2] == 1u)
+					K = rt.shape[1];
+				else {
+					set_err(err, "3D conv1d weight must have a singleton dim on '" + raw_name + "'");
+					return -EINVAL;
+				}
+			} else {
+				K = rt.shape[1];
+			}
+			uint64_t kc = 0u, nb = 0u;
+			if (!checked_mul_u64(K, C, kc) || !checked_mul_u64(kc, 4u, nb) ||
+			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+				set_err(err, "conv1d byte size overflow on '" + raw_name + "'");
+				return -EINVAL;
+			}
+			rec.transform    = TransformKind::CastF32;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 2u;
 			rec.view.dims[0] = K;
 			rec.view.dims[1] = C;
-			rec.view.nbytes  = static_cast<size_t>(K * C) * 4u;
+			rec.view.nbytes  = static_cast<size_t>(nb);
 			rec.view.data    = rt.data;
 			return 0;
 		}
 		if (is_zero_centered_norm(cfg_.arch, canon)) {
+			if (rt.shape.size() != 1u) {
+				set_err(err, "unexpected RMSNorm rank on '" + raw_name + "'");
+				return -EINVAL;
+			}
+			uint64_t nb = 0u;
+			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
+			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+				set_err(err, "RMSNorm byte size overflow on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			/*
 			 * mlx-lm / mlx-vlm pre-bakes +1.0 into Qwen3.5+ RMSNorm weights during
 			 * MLX conversion (verified against Qwen3.5-0.8B GGUF). Unquantized raw
@@ -920,17 +1020,27 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 							 : TransformKind::NormAddOneF32;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape.empty() ? 0u : rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(rec.view.dims[0]) * 4u;
+			rec.view.dims[0] = rt.shape[0];
+			rec.view.nbytes  = static_cast<size_t>(nb);
 			rec.view.data    = rt.data;
 			return 0;
 		}
 		if (ends_with(canon, ".ssm_dt.bias") || ends_with(canon, ".ssm_norm.weight")) {
+			if (rt.shape.size() != 1u) {
+				set_err(err, "unexpected 1D SSM tensor rank on '" + raw_name + "'");
+				return -EINVAL;
+			}
+			uint64_t nb = 0u;
+			if (!checked_mul_u64(rt.shape[0], 4u, nb) ||
+			    nb > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+				set_err(err, "1D SSM tensor byte size overflow on '" + raw_name + "'");
+				return -EINVAL;
+			}
 			rec.transform    = TransformKind::CastF32;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 1u;
-			rec.view.dims[0] = rt.shape.empty() ? 0u : rt.shape[0];
-			rec.view.nbytes  = static_cast<size_t>(rec.view.dims[0]) * 4u;
+			rec.view.dims[0] = rt.shape[0];
+			rec.view.nbytes  = static_cast<size_t>(nb);
 			rec.view.data    = rt.data;
 			return 0;
 		}
@@ -995,6 +1105,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		const TensorRecipe &first = emap.begin()->second;
 		std::string canon = "blk." + std::to_string(ek.layer) + ".ffn_" + ek.kind + "_exps.weight";
 
+		size_t stacked_bytes = 0u;
+		if (!checked_mul_size(first.view.nbytes, static_cast<size_t>(E), stacked_bytes)) {
+			set_err(err, "stacked expert byte size overflow for " + canon);
+			return -EINVAL;
+		}
 		TensorRecipe stacked;
 		stacked.transform    = TransformKind::StackedExperts;
 		stacked.view.name    = canon;
@@ -1004,7 +1119,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		stacked.view.dims[1] = first.view.dims[1];
 		stacked.view.dims[2] = E;
 		stacked.view.dims[3] = 1u;
-		stacked.view.nbytes  = first.view.nbytes * E;
+		stacked.view.nbytes  = stacked_bytes;
 		stacked.view.data    = first.view.data;
 		stacked.expert_recipes.reserve(E);
 		for (uint32_t e = 0; e < E; e++) {
@@ -1167,6 +1282,15 @@ const TensorView *MlxSafetensorsStore::find_tensor(const std::string &name) cons
 	return &recipes_[it->second].view;
 }
 
+void MlxSafetensorsStore::for_each_tensor(
+	const std::function<void(const std::string &, const TensorView &)> &fn) const
+{
+	if (!fn)
+		return;
+	for (const TensorRecipe &rec : recipes_)
+		fn(rec.view.name, rec.view);
+}
+
 int MlxSafetensorsStore::parse_model_config(ModelConfig &out, std::string *err) const
 {
 	if (!is_open()) {
@@ -1205,23 +1329,47 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 		const size_t   blk_bytes     = 8u + static_cast<size_t>(words_per_blk) * 4u;
 
 		uint64_t total_rows = 1u;
-		for (size_t i = 0; i + 1u < rec.primary.shape.size(); i++)
-			total_rows *= rec.primary.shape[i];
-		uint64_t n_groups = rec.scales.shape.back();
-		uint64_t w_cols   = rec.primary.shape.back();
-		if (w_cols != n_groups * words_per_blk) {
+		for (size_t i = 0; i + 1u < rec.primary.shape.size(); i++) {
+			if (!checked_mul_u64(total_rows, rec.primary.shape[i], total_rows)) {
+				set_err(err, "MLX affine row count overflow on " + rec.view.name);
+				return -EINVAL;
+			}
+		}
+		const uint64_t n_groups = rec.scales.shape.back();
+		const uint64_t w_cols   = rec.primary.shape.back();
+		uint64_t expected_w_cols = 0u;
+		if (!checked_mul_u64(n_groups, static_cast<uint64_t>(words_per_blk), expected_w_cols) ||
+		    w_cols != expected_w_cols) {
 			set_err(err, "MLX affine block count mismatch on " + rec.view.name);
 			return -EINVAL;
 		}
 
-		const size_t out_bytes = static_cast<size_t>(total_rows * n_groups) * blk_bytes;
+		uint64_t total_blks = 0u, out_bytes_u64 = 0u, total_w_u32 = 0u, total_w_bytes = 0u;
+		const uint8_t s_dt = static_cast<uint8_t>(rec.scales.dtype);
+		const uint8_t b_dt = static_cast<uint8_t>(rec.biases.dtype);
+		const size_t  s_eb = raw_dtype_bytes(s_dt);
+		const size_t  b_eb = raw_dtype_bytes(b_dt);
+		uint64_t s_need = 0u, b_need = 0u;
+		if (!is_float_raw_dtype_u8(s_dt) || !is_float_raw_dtype_u8(b_dt) ||
+		    !checked_mul_u64(total_rows, n_groups, total_blks) ||
+		    !checked_mul_u64(total_blks, static_cast<uint64_t>(blk_bytes), out_bytes_u64) ||
+		    out_bytes_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+		    !checked_mul_u64(total_blks, static_cast<uint64_t>(s_eb), s_need) ||
+		    !checked_mul_u64(total_blks, static_cast<uint64_t>(b_eb), b_need) ||
+		    !checked_mul_u64(total_rows, w_cols, total_w_u32) ||
+		    !checked_mul_u64(total_w_u32, 4u, total_w_bytes) ||
+		    s_need > rec.scales.nbytes || b_need > rec.biases.nbytes ||
+		    total_w_bytes > rec.primary.nbytes) {
+			set_err(err, "MLX affine tensor bounds check failed on " + rec.view.name);
+			return -EINVAL;
+		}
+
+		const size_t out_bytes = static_cast<size_t>(out_bytes_u64);
 		scratch.resize(out_bytes);
 		uint8_t *dst = scratch.data();
 		const uint8_t *w_ptr = rec.primary.data;
 		const uint8_t *s_ptr = rec.scales.data;
 		const uint8_t *b_ptr = rec.biases.data;
-		const uint8_t  s_dt  = static_cast<uint8_t>(rec.scales.dtype);
-		const uint8_t  b_dt  = static_cast<uint8_t>(rec.biases.dtype);
 
 		for (uint64_t r = 0; r < total_rows; r++) {
 			for (uint64_t g = 0; g < n_groups; g++) {
@@ -1245,10 +1393,27 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 	case TransformKind::NormAddOneF32:
 	case TransformKind::NegExpF32:
 	case TransformKind::CastF32: {
-		size_t n = static_cast<size_t>(rec.view.dims[0]);
-		scratch.resize(n * 4u);
-		float *dst = reinterpret_cast<float *>(scratch.data());
+		uint64_t n_u64 = 1u;
+		for (uint32_t d = 0u; d < rec.view.ndims; d++) {
+			if (!checked_mul_u64(n_u64, rec.view.dims[d], n_u64)) {
+				set_err(err, "element count overflow on " + rec.view.name);
+				return -EINVAL;
+			}
+		}
 		uint8_t dt = static_cast<uint8_t>(rec.primary.dtype);
+		size_t eb = raw_dtype_bytes(dt);
+		uint64_t in_need = 0u, out_need = 0u;
+		if (!is_float_raw_dtype_u8(dt) ||
+		    !checked_mul_u64(n_u64, static_cast<uint64_t>(eb), in_need) ||
+		    !checked_mul_u64(n_u64, 4u, out_need) ||
+		    in_need > rec.primary.nbytes ||
+		    out_need > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+			set_err(err, "F32 cast bounds check failed on " + rec.view.name);
+			return -EINVAL;
+		}
+		const size_t n = static_cast<size_t>(n_u64);
+		scratch.resize(static_cast<size_t>(out_need));
+		float *dst = reinterpret_cast<float *>(scratch.data());
 		for (size_t i = 0; i < n; i++) {
 			float v = read_scalar_f32(rec.primary.data, dt, i);
 			if (rec.transform == TransformKind::NormAddOneF32)
@@ -1258,25 +1423,7 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 			dst[i] = v;
 		}
 		*out_ptr    = scratch.data();
-		*out_nbytes = n * 4u;
-		return 0;
-	}
-
-	case TransformKind::Conv1dTransposeF32: {
-		/* Input is [C, K, 1] or [C, 1, K] or [C, K] row-major; output is [K, C] (dims={K, C}) */
-		size_t K = static_cast<size_t>(rec.view.dims[0]);
-		size_t C = static_cast<size_t>(rec.view.dims[1]);
-		scratch.resize(K * C * 4u);
-		float *dst = reinterpret_cast<float *>(scratch.data());
-		uint8_t dt = static_cast<uint8_t>(rec.primary.dtype);
-		for (size_t c = 0; c < C; c++) {
-			for (size_t k = 0; k < K; k++) {
-				/* GGML dims={K, C}: row c has K elements contiguous -> dst[c*K + k] */
-				dst[c * K + k] = read_scalar_f32(rec.primary.data, dt, c * K + k);
-			}
-		}
-		*out_ptr    = scratch.data();
-		*out_nbytes = K * C * 4u;
+		*out_nbytes = static_cast<size_t>(out_need);
 		return 0;
 	}
 

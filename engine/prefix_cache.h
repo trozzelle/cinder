@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace cinder {
@@ -40,6 +41,8 @@ public:
 	/*
 	 * Find the longest reusable cached prefix strictly shorter than prompt_ids.size()
 	 * (leaving at least 1 uncached token so fresh logits are computed).
+	 * Does not mutate hit/miss telemetry; caller invokes record_hit() once
+	 * restore_state_snapshot() succeeds or record_miss() otherwise.
 	 *
 	 * - Hybrid models (is_hybrid == true): requires exact match of entry.tokens
 	 *   against prompt_ids[0..entry.tokens.size()) so recurrent DeltaNet/PLE/MTP
@@ -50,6 +53,9 @@ public:
 	const PrefixCacheEntry *find_best_match(const std::vector<int32_t> &prompt_ids,
 						bool is_hybrid,
 						uint32_t &out_match_len);
+
+	void record_hit(const PrefixCacheEntry *entry, uint32_t saved_tokens);
+	void record_miss();
 
 	/*
 	 * Insert or update a snapshot at exact token boundary `tokens`.
@@ -63,6 +69,7 @@ public:
 	PrefixCacheStats stats() const;
 
 private:
+	mutable std::mutex mu_;
 	uint32_t max_slots_ = 0u;
 	size_t   max_bytes_ = 0u;
 	size_t   cur_bytes_ = 0u;

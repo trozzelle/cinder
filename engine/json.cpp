@@ -201,7 +201,7 @@ private:
 		errno = 0;
 		char *endp = nullptr;
 		double d = std::strtod(tmp.c_str(), &endp);
-		if (errno == ERANGE || !endp || *endp != '\0' || !std::isfinite(d))
+		if (!endp || *endp != '\0' || !std::isfinite(d))
 			return fail("number out of range");
 		out = JsonValue(d);
 		return 0;
