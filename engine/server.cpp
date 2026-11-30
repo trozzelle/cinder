@@ -714,8 +714,10 @@ int CinderServer::wait_ready(uint32_t timeout_ms, std::string *err)
 
 void CinderServer::stop()
 {
+	bool was_ready = false;
 	{
 		std::lock_guard<std::mutex> lk(phase_mu_);
+		was_ready = (phase_.load(std::memory_order_acquire) == Phase::Ready);
 		stop_requested_.store(true, std::memory_order_release);
 		phase_.store(Phase::Stopping, std::memory_order_release);
 	}
@@ -727,7 +729,9 @@ void CinderServer::stop()
 		(void)::write(wake_pipe_[1], &b, 1);
 	}
 
-	/* Cancel active job & fail queued jobs */
+	/* Cancel active job(s) & fail queued jobs (only touch batcher if init finished) */
+	if (was_ready)
+		engine_.cancel_all_batch_requests();
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		if (active_job_ && active_job_->req.cancel_flag)
@@ -794,6 +798,87 @@ void CinderServer::worker_loop()
 
 	if (rc != 0)
 		return;
+
+	if (engine_.max_batch_slots() > 1u) {
+		bool more_work = false;
+		for (;;) {
+			/* Drain any queued HTTP jobs into ContinuousBatcher */
+			std::deque<std::shared_ptr<PendingJob>> newly_queued;
+			{
+				std::unique_lock<std::mutex> lk(queue_mu_);
+				if (!more_work && queue_.empty() &&
+				    !stop_requested_.load(std::memory_order_acquire)) {
+					queue_cv_.wait(lk, [&]() {
+						return stop_requested_.load(std::memory_order_acquire) ||
+						       !queue_.empty();
+					});
+				}
+				if (stop_requested_.load(std::memory_order_acquire)) {
+					engine_.cancel_all_batch_requests();
+					while (!queue_.empty()) {
+						auto j = queue_.front();
+						queue_.pop_front();
+						std::lock_guard<std::mutex> jlk(j->mu);
+						j->rc   = -ECANCELED;
+						j->err  = "server shutting down";
+						j->done = true;
+						j->cv.notify_all();
+					}
+				} else {
+					newly_queued.swap(queue_);
+				}
+			}
+
+			for (auto &job : newly_queued) {
+				requests_total_.fetch_add(1u, std::memory_order_relaxed);
+				const auto t0 = std::chrono::steady_clock::now();
+				BatchSubmitItem bitem{};
+				bitem.req      = job->req;
+				bitem.on_token = job->on_token;
+				bitem.on_done  = [this, job, t0](int jrc,
+								 const RunStats &st,
+								 const std::string &jerr) {
+					const auto t1 = std::chrono::steady_clock::now();
+					const uint64_t dur_us = static_cast<uint64_t>(
+						std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+					prompt_tokens_total_.fetch_add(st.prompt_tokens, std::memory_order_relaxed);
+					output_tokens_total_.fetch_add(st.generated_tokens, std::memory_order_relaxed);
+					request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
+					spec_drafted_total_.fetch_add(st.spec_drafted, std::memory_order_relaxed);
+					spec_accepted_total_.fetch_add(st.spec_accepted, std::memory_order_relaxed);
+					{
+						std::lock_guard<std::mutex> jlk(job->mu);
+						job->stats = st;
+						job->rc    = jrc;
+						job->err   = jerr;
+						job->done  = true;
+					}
+					job->cv.notify_all();
+				};
+				int src = engine_.submit_batch_request(std::move(bitem));
+				if (src != 0) {
+					std::lock_guard<std::mutex> jlk(job->mu);
+					job->rc   = src;
+					job->err  = "failed to submit batch request";
+					job->done = true;
+					job->cv.notify_all();
+				} else {
+					more_work = true;
+				}
+			}
+
+			if (more_work) {
+				std::string berr;
+				more_work = engine_.step_batch(&berr);
+				active_requests_.store(engine_.batch_status().active_slots,
+						       std::memory_order_relaxed);
+			} else if (stop_requested_.load(std::memory_order_acquire)) {
+				break;
+			}
+		}
+		active_requests_.store(0u, std::memory_order_relaxed);
+		return;
+	}
 
 	for (;;) {
 		std::shared_ptr<PendingJob> job;
@@ -1008,8 +1093,12 @@ std::string CinderServer::format_status_json() const
 			 (active > 0u) ? "active" : "idle";
 
 	PrefixCacheStats pcs{};
-	if (p == Phase::Ready)
+	BatchRuntimeStatus bs{};
+	bs.max_slots = opts_.engine.max_batch_size;
+	if (p == Phase::Ready) {
 		pcs = engine_.prefix_cache_stats();
+		bs  = engine_.batch_status();
+	}
 
 	JsonValue st = JsonValue::make_object();
 	st["phase"]           = ph;
@@ -1023,12 +1112,20 @@ std::string CinderServer::format_status_json() const
 	pc["misses"]       = static_cast<int64_t>(pcs.misses);
 	pc["saved_tokens"] = static_cast<int64_t>(pcs.saved_tokens);
 
+	JsonValue bo = JsonValue::make_object();
+	bo["batch_size"]       = static_cast<int64_t>(bs.active_slots);
+	bo["max_batch_size"]   = static_cast<int64_t>(bs.max_slots);
+	bo["decoding_slots"]   = static_cast<int64_t>(bs.decoding_slots);
+	bo["prefilling_slots"] = static_cast<int64_t>(bs.prefilling_slots);
+	bo["spec_mode_active"] = bs.spec_mode_active;
+
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;
 	cobj["mode"]         = exec_mode_name(opts_.engine.mode);
 	cobj["zero_copy"]    = (p == Phase::Ready) ? engine_.is_zero_copy() : false;
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
+	cobj["batch"]        = std::move(bo);
 
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
@@ -1052,8 +1149,12 @@ std::string CinderServer::format_metrics() const
 		queued = queue_.size();
 	}
 	PrefixCacheStats pcs{};
-	if (phase_.load(std::memory_order_acquire) == Phase::Ready)
+	BatchRuntimeStatus bs{};
+	bs.max_slots = opts_.engine.max_batch_size;
+	if (phase_.load(std::memory_order_acquire) == Phase::Ready) {
 		pcs = engine_.prefix_cache_stats();
+		bs  = engine_.batch_status();
+	}
 
 	double dur_s = static_cast<double>(request_duration_us_total_.load(std::memory_order_relaxed)) * 1e-6;
 	std::ostringstream ss;
@@ -1063,6 +1164,12 @@ std::string CinderServer::format_metrics() const
 	   << "cinder_serve_active_requests " << active << "\n"
 	   << "# TYPE cinder_serve_queued_requests gauge\n"
 	   << "cinder_serve_queued_requests " << queued << "\n"
+	   << "# TYPE cinder_serve_batch_size gauge\n"
+	   << "cinder_serve_batch_size " << bs.active_slots << "\n"
+	   << "# TYPE cinder_serve_max_batch_size gauge\n"
+	   << "cinder_serve_max_batch_size " << bs.max_slots << "\n"
+	   << "# TYPE cinder_serve_spec_mode_active gauge\n"
+	   << "cinder_serve_spec_mode_active " << (bs.spec_mode_active ? 1 : 0) << "\n"
 	   << "# TYPE cinder_serve_prompt_tokens_total counter\n"
 	   << "cinder_serve_prompt_tokens_total " << prompt_tokens_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_output_tokens_total counter\n"

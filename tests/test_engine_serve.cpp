@@ -1379,6 +1379,158 @@ void test_utf8_streaming_no_stop(const fs::path &tmp_root)
 	std::printf("[PASS] utf8_streaming_no_stop (ByteLevel BPE split CJK over chat & completions SSE)\n");
 }
 
+std::string extract_sse_content(const std::string &raw)
+{
+	std::string out;
+	size_t pos = 0u;
+	while ((pos = raw.find("data: {", pos)) != std::string::npos) {
+		size_t eol = raw.find('\n', pos);
+		std::string line = (eol == std::string::npos)
+				   ? raw.substr(pos + 6u)
+				   : raw.substr(pos + 6u, eol - (pos + 6u));
+		if (!line.empty() && line.back() == '\r')
+			line.pop_back();
+		JsonValue j;
+		if (json_parse(line, j) == 0 && j.is_object()) {
+			const JsonValue *choices = j.find("choices");
+			if (choices && choices->is_array() && !choices->as_array().empty()) {
+				const JsonValue *delta = choices->as_array()[0].find("delta");
+				if (delta && delta->is_object()) {
+					if (const JsonValue *c = delta->find("content"); c && c->is_string())
+						out.append(c->as_string());
+					if (const JsonValue *r = delta->find("reasoning_content"); r && r->is_string())
+						out.append(r->as_string());
+				}
+			}
+		}
+		if (eol == std::string::npos)
+			break;
+		pos = eol + 1u;
+	}
+	return out;
+}
+
+void test_loopback_concurrent_batch_sse(const fs::path &model_dir, bool cpu_only)
+{
+	ServerOptions sopts;
+	sopts.host                    = "127.0.0.1";
+	sopts.port                    = 0u;
+	sopts.model_alias             = "batch-qwen35";
+	sopts.engine.mode             = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+	sopts.engine.model_path       = model_dir.string();
+	sopts.engine.context_len      = 128u;
+	sopts.engine.prefill_chunk    = 4u;
+	sopts.engine.max_tokens       = 16u;
+	sopts.engine.max_batch_size   = 4u;
+	sopts.engine.prefix_cache_slots = 4u;
+	sopts.engine.prefix_cache_mb  = 64u;
+	sopts.reasoning_format        = ReasoningFormat::None;
+
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(sopts, &err) == 0, err.c_str());
+	CHECK(srv.wait_ready(10000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* Check batch telemetry in /v1/status and /metrics */
+	std::string r_st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	CHECK(r_st.find("\"max_batch_size\":4") != std::string::npos, "/v1/status max_batch_size=4");
+	std::string r_m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	CHECK(r_m.find("cinder_serve_max_batch_size 4") != std::string::npos &&
+	      r_m.find("cinder_serve_batch_size 0") != std::string::npos &&
+	      r_m.find("cinder_serve_spec_mode_active 0") != std::string::npos,
+	      "/metrics batch gauges");
+
+	const std::vector<std::string> prompts = {"abc", "def", "ghi", "abcdef"};
+	auto make_sse_req = [&](const std::string &prompt, int max_tok) {
+		std::string body =
+			"{\"model\":\"batch-qwen35\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+			prompt + "\"}],\"max_tokens\":" + std::to_string(max_tok) +
+			",\"temperature\":0,\"stream\":true}";
+		return "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+		       std::to_string(body.size()) + "\r\n\r\n" + body;
+	};
+
+	/* 1. Solo baseline for each prompt */
+	std::vector<std::string> baseline(4u);
+	for (size_t i = 0u; i < 4u; i++) {
+		std::string resp = http_request(port, make_sse_req(prompts[i], 8));
+		CHECK(resp.find("200 OK") != std::string::npos &&
+		      resp.find("data: [DONE]") != std::string::npos, "baseline SSE ok");
+		baseline[i] = extract_sse_content(resp);
+		CHECK(!baseline[i].empty(), "baseline content non-empty");
+	}
+
+	/* 2. Four concurrent SSE clients */
+	{
+		std::vector<std::string> got(4u);
+		std::vector<bool> ok(4u, false);
+		std::vector<std::thread> clients;
+		for (size_t i = 0u; i < 4u; i++) {
+			clients.emplace_back([&, i]() {
+				std::string resp = http_request(port, make_sse_req(prompts[i], 8));
+				ok[i]  = (resp.find("200 OK") != std::string::npos &&
+					  resp.find("data: [DONE]") != std::string::npos);
+				got[i] = extract_sse_content(resp);
+			});
+		}
+		for (auto &t : clients)
+			t.join();
+		for (size_t i = 0u; i < 4u; i++) {
+			CHECK(ok[i], "concurrent SSE client failed");
+			CHECK(got[i] == baseline[i], "concurrent SSE output diverged from solo baseline");
+		}
+	}
+
+	/* 3. Four concurrent SSE clients where client 1 abruptly disconnects mid-stream */
+	{
+		std::vector<std::string> got(4u);
+		std::vector<bool> ok(4u, false);
+		std::vector<std::thread> clients;
+		for (size_t i = 0u; i < 4u; i++) {
+			if (i == 1u) {
+				clients.emplace_back([&, i]() {
+					int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+					if (fd < 0) return;
+					struct sockaddr_in sa{};
+					sa.sin_family = AF_INET;
+					sa.sin_port   = htons(port);
+					inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+					if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0) {
+						std::string req = make_sse_req(prompts[i], 32);
+						(void)::send(fd, req.data(), req.size(), 0);
+						char buf[128];
+						(void)::recv(fd, buf, sizeof(buf), 0);
+						ok[i] = true;
+					}
+					::close(fd);
+				});
+			} else {
+				clients.emplace_back([&, i]() {
+					std::string resp = http_request(port, make_sse_req(prompts[i], 8));
+					ok[i]  = (resp.find("200 OK") != std::string::npos &&
+						  resp.find("data: [DONE]") != std::string::npos);
+					got[i] = extract_sse_content(resp);
+				});
+			}
+		}
+		for (auto &t : clients)
+			t.join();
+		CHECK(ok[1], "disconnect client connected");
+		for (size_t i : {0u, 2u, 3u}) {
+			CHECK(ok[i], "surviving concurrent SSE client failed");
+			CHECK(got[i] == baseline[i], "surviving SSE client output diverged");
+		}
+	}
+
+	/* Verify server drained cleanly back to batch_size == 0 */
+	std::string r_m2 = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	CHECK(r_m2.find("cinder_serve_batch_size 0") != std::string::npos, "batch_size must drain to 0");
+
+	srv.stop();
+	std::printf("[PASS] loopback_concurrent_batch_sse (4-client SSE + 1-of-4 disconnect + metrics)\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1402,6 +1554,7 @@ int main(int argc, char **argv)
 	test_prefix_cache_extended(tmp_dir, q35_dir, cpu_only);
 	test_loopback_http_server(q35_dir);
 	test_utf8_streaming_no_stop(tmp_dir);
+	test_loopback_concurrent_batch_sse(q35_dir, cpu_only);
 
 	fs::remove_all(tmp_dir);
 
