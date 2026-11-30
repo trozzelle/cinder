@@ -865,7 +865,7 @@ int GgufFile::open_single_shard(const std::string &path,
 			set_err(err, "tensor '" + pt.view.name + "' offset exceeds file size");
 			return -EOVERFLOW;
 		}
-		if ((pt.rel_offset % static_cast<uint64_t>(alignment_)) != 0) {
+		if ((pt.rel_offset % static_cast<uint64_t>(shard_align)) != 0) {
 			set_err(err, "tensor '" + pt.view.name + "' offset is not aligned to general.alignment");
 			close();
 			return -EINVAL;
@@ -1267,6 +1267,12 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 
 	out.n_mtp_layers = 0;
 	get_u32(p + "nextn_predict_layers", out.n_mtp_layers);
+	constexpr uint32_t kMaxMtpLayers = 64u;
+	if (out.n_mtp_layers > kMaxMtpLayers) {
+		set_err(err, "excessive '" + p + "nextn_predict_layers' (" +
+			     std::to_string(out.n_mtp_layers) + ")");
+		return -EINVAL;
+	}
 	out.n_layers = block_count;
 	if (out.n_mtp_layers > 0u) {
 		auto has_nextn_block = [&](uint32_t idx) -> bool {
@@ -1587,11 +1593,30 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	if (get_u32_array(p + "ple.layers", out.ple_layers) && !out.ple_layers.empty()) {
 		get_u32(p + "ple.ngram_size", out.ple_ngram_size);
 		get_u32(p + "ple.heads_per_ngram", out.ple_heads_per_ngram);
+		constexpr uint32_t kMaxPleNgram = 64u;
+		constexpr uint32_t kMaxPleHeadsPerNgram = 256u;
+		constexpr uint32_t kMaxPleConvKernel = 64u;
+		if (out.ple_ngram_size > kMaxPleNgram ||
+		    out.ple_heads_per_ngram > kMaxPleHeadsPerNgram) {
+			set_err(err, "excessive PLE ngram_size/heads_per_ngram");
+			return -EINVAL;
+		}
 		if (out.ple_ngram_size > 1u && out.ple_heads_per_ngram > 0u) {
-			out.ple_n_heads = (out.ple_ngram_size - 1u) * out.ple_heads_per_ngram;
+			uint32_t n_heads_tmp = 0u;
+			if (__builtin_mul_overflow(out.ple_ngram_size - 1u,
+						   out.ple_heads_per_ngram, &n_heads_tmp)) {
+				set_err(err, "PLE head count overflow");
+				return -EINVAL;
+			}
+			out.ple_n_heads = n_heads_tmp;
 		}
 		get_u32(p + "embedding_length_per_layer_input", out.ple_head_dim);
 		get_u32(p + "ple.conv_kernel", out.ple_conv_kernel);
+		if (out.ple_conv_kernel > kMaxPleConvKernel) {
+			set_err(err, "excessive PLE conv_kernel (" +
+				     std::to_string(out.ple_conv_kernel) + ")");
+			return -EINVAL;
+		}
 		get_i32(p + "ple.eos_token_id", out.ple_eos_token_id);
 		if (!get_i32(p + "ple.image_token_id", out.ple_image_token_id)) {
 			out.ple_image_token_id = out.ple_eos_token_id;
@@ -1629,7 +1654,11 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
-	if (out.hc_mult == 0 || (out.arch == ArchKind::Qwen4Exp && out.hc_mult <= 1u)) {
+	constexpr uint32_t kMaxHcMult = 64u;
+	uint32_t res_dim_check = 0u;
+	if (out.hc_mult == 0 || out.hc_mult > kMaxHcMult ||
+	    (out.arch == ArchKind::Qwen4Exp && out.hc_mult <= 1u) ||
+	    __builtin_mul_overflow(out.d_model, out.hc_mult, &res_dim_check)) {
 		set_err(err, "invalid hyper_connection.count (" +
 			     std::to_string(out.hc_mult) + ") for architecture '" +
 			     out.arch_name + "'");
@@ -1663,7 +1692,11 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 	}
 
 	/* Verify every model tensor uses a supported GgmlType. */
-	const uint32_t total_blocks = out.n_layers + out.n_mtp_layers;
+	uint32_t total_blocks = 0u;
+	if (__builtin_add_overflow(out.n_layers, out.n_mtp_layers, &total_blocks)) {
+		set_err(err, "block count + MTP layer count overflow");
+		return -EINVAL;
+	}
 	for (const TensorView &tv : tensors_) {
 		if (!is_model_tensor_name(tv.name, total_blocks))
 			continue;

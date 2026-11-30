@@ -105,20 +105,6 @@ struct CastWireParams {
 	cinder_u32 pad;
 };
 
-struct SplitQkvzParams {
-	cinder_u32 n_tokens;
-	cinder_u32 k_heads;
-	cinder_u32 v_heads;
-	cinder_u32 k_dim;
-	cinder_u32 v_dim;
-};
-
-struct SplitBaParams {
-	cinder_u32 n_tokens;
-	cinder_u32 k_heads;
-	cinder_u32 v_heads;
-};
-
 struct MoeRouterParams {
 	cinder_u32 n_tokens;
 	cinder_u32 n_experts;

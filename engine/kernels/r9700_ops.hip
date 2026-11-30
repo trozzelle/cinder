@@ -941,17 +941,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_f32(const float   *X,
 	}
 
 	const float *wr = reinterpret_cast<const float *>(wraw);
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t i = lane; i < K; i += 32u) {
 		const float wv = wr[i];
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + i], wv, sum[ti]);
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt)
+				sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + i], wv, sum[ti]);
+		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -988,17 +994,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_f16(const float   *X,
 	}
 
 	const uint16_t *wr = reinterpret_cast<const uint16_t *>(wraw);
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t i = lane; i < K; i += 32u) {
 		const float wv = f16_bits_to_f32(wr[i]);
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + i], wv, sum[ti]);
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt)
+				sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + i], wv, sum[ti]);
+		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1035,17 +1047,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_bf16(const float   *X,
 	}
 
 	const uint16_t *wr = reinterpret_cast<const uint16_t *>(wraw);
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t i = lane; i < K; i += 32u) {
 		const float wv = bf16_bits_to_f32(wr[i]);
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + i], wv, sum[ti]);
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt)
+				sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + i], wv, sum[ti]);
+		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1084,7 +1102,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q4_0(const float   *X,
 	const uint32_t nb = K >> 5;
 	const uint32_t lane_b = lane >> 3;
 	const uint32_t l2 = (lane & 7u) * 2u;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 	uint32_t b0 = 0u;
 	for (; b0 + 4u <= nb; b0 += 4u) {
@@ -1100,11 +1118,14 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q4_0(const float   *X,
 		const float whi1 = d * static_cast<float>(static_cast<int32_t>(q1 >> 4) - 8);
 		const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + l2;
 		const uint64_t idx1 = idx0 + 16ull;
-		for (uint32_t ti = 0u; ti < nt; ti++) {
-			const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-			const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
-			const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
-			sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt) {
+				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+				const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
+				const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
+				sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+			}
 		}
 	}
 	for (uint32_t b = b0; b < nb; b++) {
@@ -1116,17 +1137,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q4_0(const float   *X,
 			const float w1 = d * static_cast<float>(static_cast<int32_t>(q >> 4) - 8);
 			const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + lane;
 			const uint64_t idx1 = idx0 + 16ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+				}
 			}
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1165,7 +1192,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_iq4_nl(const float   *X
 	const uint32_t nb = K >> 5;
 	const uint32_t lane_b = lane >> 3;
 	const uint32_t l2 = (lane & 7u) * 2u;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 	uint32_t b0 = 0u;
 	for (; b0 + 4u <= nb; b0 += 4u) {
@@ -1181,11 +1208,14 @@ extern "C" __global__ __launch_bounds__(128) void matmul_iq4_nl(const float   *X
 		const float whi1 = d * static_cast<float>(static_cast<int32_t>(kvalues_iq4nl[q1 >> 4]));
 		const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + l2;
 		const uint64_t idx1 = idx0 + 16ull;
-		for (uint32_t ti = 0u; ti < nt; ti++) {
-			const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-			const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
-			const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
-			sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt) {
+				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+				const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
+				const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
+				sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+			}
 		}
 	}
 	for (uint32_t b = b0; b < nb; b++) {
@@ -1197,17 +1227,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_iq4_nl(const float   *X
 			const float w1 = d * static_cast<float>(static_cast<int32_t>(kvalues_iq4nl[q >> 4]));
 			const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + lane;
 			const uint64_t idx1 = idx0 + 16ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+				}
 			}
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1246,7 +1282,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_0(const float   *X,
 	const uint32_t nb = K >> 5;
 	const uint32_t lane_b = lane >> 3;
 	const uint32_t l2 = (lane & 7u) * 2u;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 	uint32_t b0 = 0u;
 	for (; b0 + 4u <= nb; b0 += 4u) {
@@ -1267,11 +1303,14 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_0(const float   *X,
 		const float whi1 = d * (static_cast<float>((q1 >> 4) | xh1_1) - 16.0f);
 		const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + l2;
 		const uint64_t idx1 = idx0 + 16ull;
-		for (uint32_t ti = 0u; ti < nt; ti++) {
-			const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-			const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
-			const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
-			sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt) {
+				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+				const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
+				const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
+				sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+			}
 		}
 	}
 	for (uint32_t b = b0; b < nb; b++) {
@@ -1286,17 +1325,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_0(const float   *X,
 			const float w1 = d * (static_cast<float>((q >> 4) | xh1) - 16.0f);
 			const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + lane;
 			const uint64_t idx1 = idx0 + 16ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+				}
 			}
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1335,7 +1380,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_1(const float   *X,
 	const uint32_t nb = K >> 5;
 	const uint32_t lane_b = lane >> 3;
 	const uint32_t l2 = (lane & 7u) * 2u;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 
 	uint32_t b0 = 0u;
 	for (; b0 + 4u <= nb; b0 += 4u) {
@@ -1357,11 +1402,14 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_1(const float   *X,
 		const float whi1 = d * static_cast<float>((q1 >> 4) | xh1_1) + m;
 		const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + l2;
 		const uint64_t idx1 = idx0 + 16ull;
-		for (uint32_t ti = 0u; ti < nt; ti++) {
-			const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-			const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
-			const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
-			sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt) {
+				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+				const float2 xlo = *reinterpret_cast<const float2 *>(xt + idx0);
+				const float2 xhi = *reinterpret_cast<const float2 *>(xt + idx1);
+				sum[ti] += xlo.x * wlo0 + xlo.y * wlo1 + xhi.x * whi0 + xhi.y * whi1;
+			}
 		}
 	}
 	for (uint32_t b = b0; b < nb; b++) {
@@ -1377,17 +1425,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_1(const float   *X,
 			const float w1 = d * static_cast<float>((q >> 4) | xh1) + m;
 			const uint64_t idx0 = static_cast<uint64_t>(b) * 32ull + lane;
 			const uint64_t idx1 = idx0 + 16ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[idx0] * w0 + xt[idx1] * w1;
+				}
 			}
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1424,19 +1478,25 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q8_0(const float   *X,
 	}
 
 	const uint32_t nb = K >> 5;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk = wr + static_cast<uint64_t>(b) * 34ull;
 		const float wv = read_f16_le(blk) * static_cast<float>(static_cast<int32_t>(static_cast<int8_t>(blk[2u + lane])));
 		const uint32_t idx = b * 32u + lane;
-		for (uint32_t ti = 0u; ti < nt; ti++)
-			sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wv, sum[ti]);
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt)
+				sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wv, sum[ti]);
+		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1473,7 +1533,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q4_k(const float   *X,
 	}
 
 	const uint32_t nb = K >> 8;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk    = wr + static_cast<uint64_t>(b) * 144ull;
 		const float    d      = read_f16_le(blk);
@@ -1494,17 +1554,23 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q4_k(const float   *X,
 					 (dmin * static_cast<float>(m1));
 			const uint64_t idx0 = b_off + j * 64u + lane;
 			const uint64_t idx1 = idx0 + 32ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] = fmaf(xt[idx0], w0, fmaf(xt[idx1], w1, sum[ti]));
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] = fmaf(xt[idx0], w0, fmaf(xt[idx1], w1, sum[ti]));
+				}
 			}
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1541,7 +1607,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_k(const float   *X,
 	}
 
 	const uint32_t nb = K >> 8;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk    = wr + static_cast<uint64_t>(b) * 176ull;
 		const float    d      = read_f16_le(blk);
@@ -1568,19 +1634,25 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q5_k(const float   *X,
 					 (dmin * static_cast<float>(m1));
 			const uint64_t idx0 = b_off + j * 64u + lane;
 			const uint64_t idx1 = idx0 + 32ull;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] = fmaf(xt[idx0], w0, fmaf(xt[idx1], w1, sum[ti]));
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] = fmaf(xt[idx0], w0, fmaf(xt[idx1], w1, sum[ti]));
+				}
 			}
 			u1 <<= 2;
 			u2 <<= 2;
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1618,7 +1690,7 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q6_k(const float   *X,
 
 	const uint32_t nb = K >> 8;
 	const uint32_t is = lane >> 4;
-	float sum[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
 	for (uint32_t b = 0u; b < nb; b++) {
 		const uint8_t *blk = wr + static_cast<uint64_t>(b) * 210ull;
 		const uint8_t *ql  = blk;
@@ -1646,20 +1718,26 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q6_k(const float   *X,
 			const float w2 = d * static_cast<float>(scp[is + 4u]) * static_cast<float>(q3);
 			const float w3 = d * static_cast<float>(scp[is + 6u]) * static_cast<float>(q4);
 			const uint64_t base = b_off + n * 128ull + lane;
-			for (uint32_t ti = 0u; ti < nt; ti++) {
-				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
-				sum[ti] += xt[base +  0ull] * w0 +
-					   xt[base + 32ull] * w1 +
-					   xt[base + 64ull] * w2 +
-					   xt[base + 96ull] * w3;
+#pragma unroll
+			for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+				if (ti < nt) {
+					const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+					sum[ti] += xt[base +  0ull] * w0 +
+						   xt[base + 32ull] * w1 +
+						   xt[base + 64ull] * w2 +
+						   xt[base + 96ull] * w3;
+				}
 			}
 		}
 	}
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
-	for (uint32_t ti = 0u; ti < nt; ti++) {
-		float total = wave32_sum(sum[ti]);
-		if (lane == 0u)
-			Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
 	}
 }
 
@@ -1911,74 +1989,8 @@ extern "C" __global__ void concat_2d(const float *a,
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. Gated DeltaNet: fused QKVZ/BA splitters + Conv1d + Recurrence + History */
+/* 8. Gated DeltaNet: Conv1d + Recurrence + History                           */
 /* -------------------------------------------------------------------------- */
-
-extern "C" __global__ void split_qkvz_grouped(const float *qkvz,
-					      float       *qkv,
-					      float       *z,
-					      uint32_t     n_tokens,
-					      uint32_t     k_heads,
-					      uint32_t     v_heads,
-					      uint32_t     k_dim,
-					      uint32_t     v_dim)
-{
-	const uint32_t gid       = blockIdx.x * blockDim.x + threadIdx.x;
-	const uint32_t v_per_k   = (k_heads > 0u) ? (v_heads / k_heads) : 1u;
-	const uint32_t qk_total  = k_heads * k_dim;
-	const uint32_t inner_dim = v_heads * v_dim;
-	const uint32_t qkv_dim   = 2u * qk_total + inner_dim;
-	const uint32_t total_dim = qkv_dim + inner_dim;
-	const uint32_t total     = n_tokens * total_dim;
-	if (gid >= total)
-		return;
-
-	const uint32_t t     = gid / total_dim;
-	const uint32_t rem   = gid % total_dim;
-	const uint32_t grp_w = 2u * k_dim + 2u * v_per_k * v_dim;
-	const uint32_t kh    = rem / grp_w;
-	const uint32_t off   = rem % grp_w;
-	const float    val   = qkvz[gid];
-
-	if (off < k_dim) {
-		qkv[static_cast<uint64_t>(t) * qkv_dim + static_cast<uint64_t>(kh) * k_dim + off] = val;
-	} else if (off < 2u * k_dim) {
-		qkv[static_cast<uint64_t>(t) * qkv_dim + qk_total + static_cast<uint64_t>(kh) * k_dim + (off - k_dim)] = val;
-	} else if (off < 2u * k_dim + v_per_k * v_dim) {
-		const uint32_t v_off = off - 2u * k_dim;
-		qkv[static_cast<uint64_t>(t) * qkv_dim + 2ull * qk_total + static_cast<uint64_t>(kh) * (v_per_k * v_dim) + v_off] = val;
-	} else {
-		const uint32_t z_off = off - (2u * k_dim + v_per_k * v_dim);
-		z[static_cast<uint64_t>(t) * inner_dim + static_cast<uint64_t>(kh) * (v_per_k * v_dim) + z_off] = val;
-	}
-}
-
-extern "C" __global__ void split_ba_grouped(const float *ba,
-					    float       *b,
-					    float       *a,
-					    uint32_t     n_tokens,
-					    uint32_t     k_heads,
-					    uint32_t     v_heads)
-{
-	const uint32_t gid       = blockIdx.x * blockDim.x + threadIdx.x;
-	const uint32_t v_per_k   = (k_heads > 0u) ? (v_heads / k_heads) : 1u;
-	const uint32_t total_dim = 2u * v_heads;
-	const uint32_t total     = n_tokens * total_dim;
-	if (gid >= total)
-		return;
-
-	const uint32_t t   = gid / total_dim;
-	const uint32_t rem = gid % total_dim;
-	const uint32_t grp = 2u * v_per_k;
-	const uint32_t kh  = rem / grp;
-	const uint32_t off = rem % grp;
-	const float    val = ba[gid];
-
-	if (off < v_per_k)
-		b[static_cast<uint64_t>(t) * v_heads + static_cast<uint64_t>(kh * v_per_k + off)] = val;
-	else
-		a[static_cast<uint64_t>(t) * v_heads + static_cast<uint64_t>(kh * v_per_k + (off - v_per_k))] = val;
-}
 
 extern "C" __global__ __launch_bounds__(256) void deltanet_conv1d_silu(const float *qkv_in,
 						const float *conv_w,
@@ -2313,6 +2325,7 @@ extern "C" __global__ void moe_router_topk(const float *logits,
 
 	extern __shared__ float sh_probs[];
 	__shared__ float sh_red[32];
+	__shared__ float sh_red2[32];
 
 	const float *row = logits + static_cast<uint64_t>(t) * static_cast<uint64_t>(n_experts);
 
@@ -2343,17 +2356,17 @@ extern "C" __global__ void moe_router_topk(const float *logits,
 	}
 	lsum = wave32_sum(lsum);
 	if (lane == 0u)
-		sh_red[warp] = lsum;
+		sh_red2[warp] = lsum;
 	__syncthreads();
 
 	if (warp == 0u) {
-		float v = (lane < n_warps) ? sh_red[lane] : 0.0f;
+		float v = (lane < n_warps) ? sh_red2[lane] : 0.0f;
 		v = wave32_sum(v);
 		if (lane == 0u)
-			sh_red[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+			sh_red2[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
 	}
 	__syncthreads();
-	const float inv_sum = sh_red[0];
+	const float inv_sum = sh_red2[0];
 
 	for (uint32_t e = tid; e < n_experts; e += tg_size)
 		sh_probs[e] *= inv_sum;
@@ -2755,7 +2768,7 @@ extern "C" __global__ void mhc_split_scale_silu(const float *fused,
 		const float v = fused[gid] * inv_hc;
 		if (c < low_rank)
 			lo[static_cast<uint64_t>(t) * low_rank + c] = silu_f32(v);
-		else
+		else if (has_inject != 0u)
 			inject[static_cast<uint64_t>(t) * hc_mult + (c - low_rank)] = v;
 	} else {
 		const uint32_t n_lo = n_tokens * low_rank;
@@ -2986,7 +2999,7 @@ extern "C" __global__ void qsa_select_blocks(const float *q_idx,
 		}
 		sc_row[b] = s_sum * scale;
 	}
-	__threadfence();
+	__threadfence_block();
 	__syncthreads();
 
 	if (warp == 0u) {
@@ -3203,6 +3216,7 @@ extern "C" __global__ void ple_gate_value(const float *ple_key,
 
 	__shared__ float sh_k[32];
 	__shared__ float sh_h[32];
+	__shared__ float sh_dot[32];
 
 	float k_ss = 0.0f;
 	float h_ss = 0.0f;
@@ -3249,21 +3263,21 @@ extern "C" __global__ void ple_gate_value(const float *ple_key,
 	}
 	dot_kh = wave32_sum(dot_kh);
 	if (lane == 0u)
-		sh_k[warp] = dot_kh;
+		sh_dot[warp] = dot_kh;
 	__syncthreads();
 
 	if (warp == 0u) {
-		float vd = (lane < n_warps) ? sh_k[lane] : 0.0f;
+		float vd = (lane < n_warps) ? sh_dot[lane] : 0.0f;
 		vd = wave32_sum(vd);
 		if (lane == 0u) {
 			const float z = vd * rsqrtf(static_cast<float>(group_dim));
 			const float sgn = (z > 0.0f) ? 1.0f : ((z < 0.0f) ? -1.0f : 0.0f);
-			sh_k[0] = sigmoid_f32(sgn * sqrtf(fmaxf(fabsf(z), 1e-6f)));
+			sh_dot[0] = sigmoid_f32(sgn * sqrtf(fmaxf(fabsf(z), 1e-6f)));
 		}
 	}
 	__syncthreads();
 
-	const float gate = sh_k[0];
+	const float gate = sh_dot[0];
 	for (uint32_t i = tid; i < group_dim; i += tg_size)
 		dv[i] = vv[i] * gate;
 }

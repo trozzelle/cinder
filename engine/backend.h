@@ -41,10 +41,12 @@ public:
 	 * ExpertSlice optionally restricts MoE routed experts to [exp_start, exp_end)
 	 * and/or loads only routed experts (experts_only) or the MTP draft block.
 	 *
-	 * Lifetime note: MetalBackend and HipBackend copy weights into GPU memory,
-	 * whereas CpuRefBackend retains non-owning TensorView pointers into gguf's
-	 * mmap'd region; callers must keep gguf open for the lifetime of a loaded
-	 * CpuRefBackend.
+	 * Lifetime note: CpuRefBackend retains non-owning TensorView pointers into
+	 * gguf's mmap'd region; MetalBackend and HipBackend copy dense/MoE weights
+	 * into GPU memory, except for qwen4exp's lazy host-mmap PLE table
+	 * (`per_layer_token_embd.weight`) which remains mmap-backed when
+	 * `cfg.has_ple()`. Callers must therefore keep `gguf` open for the lifetime
+	 * of a loaded CpuRefBackend or any PLE-enabled GPU backend.
 	 */
 	virtual int load_model(const GgufFile &gguf,
 			       const ModelConfig &cfg,
@@ -186,7 +188,9 @@ public:
 	 *     ([n_tokens, d_model] for qwen35/35moe, [n_tokens, hc_mult * d_model] for qwen4exp)
 	 *     into shared@byte_offset.
 	 *   - run_mtp_step(): runs the 1-layer nextn block on token_ids + h_nextn from shared
-	 *     (or internal previous MTP hidden state if h_shared == nullptr) and outputs logits_out.
+	 *     (or internal previous MTP hidden state if h_shared == nullptr). Updates MTP KV
+	 *     and saves post-MTP hidden for chaining; if logits_out != nullptr, computes and
+	 *     writes [n_tokens, vocab_size] logits (when nullptr, skips lm_head projection).
 	 */
 	virtual int export_mtp_hidden(cinder_metal_buf_t * /*shared*/,
 				      size_t /*byte_offset*/,

@@ -1865,68 +1865,8 @@ kernel void concat_2d(device const float      *a   [[buffer(0)]],
 }
 
 /* -------------------------------------------------------------------------- */
-/* 8. Gated DeltaNet: fused QKVZ/BA splitters + Conv1d + Recurrence + History */
+/* 8. Gated DeltaNet: Conv1d + Recurrence + History                           */
 /* -------------------------------------------------------------------------- */
-
-kernel void split_qkvz_grouped(device const float       *qkvz [[buffer(0)]],
-			       device float             *qkv  [[buffer(1)]],
-			       device float             *z    [[buffer(2)]],
-			       constant SplitQkvzParams &p    [[buffer(3)]],
-			       uint gid                       [[thread_position_in_grid]])
-{
-	const uint v_per_k    = (p.k_heads > 0u) ? (p.v_heads / p.k_heads) : 1u;
-	const uint qk_total   = p.k_heads * p.k_dim;
-	const uint inner_dim  = p.v_heads * p.v_dim;
-	const uint qkv_dim    = 2u * qk_total + inner_dim;
-	const uint total_dim  = qkv_dim + inner_dim;
-	const uint total      = p.n_tokens * total_dim;
-	if (gid >= total)
-		return;
-
-	const uint t   = gid / total_dim;
-	const uint rem = gid % total_dim;
-	const uint grp_w = 2u * p.k_dim + 2u * v_per_k * p.v_dim;
-	const uint kh  = rem / grp_w;
-	const uint off = rem % grp_w;
-	const float val = qkvz[gid];
-
-	if (off < p.k_dim) {
-		qkv[ulong(t) * ulong(qkv_dim) + ulong(kh) * ulong(p.k_dim) + ulong(off)] = val;
-	} else if (off < 2u * p.k_dim) {
-		qkv[ulong(t) * ulong(qkv_dim) + ulong(qk_total) + ulong(kh) * ulong(p.k_dim) + ulong(off - p.k_dim)] = val;
-	} else if (off < 2u * p.k_dim + v_per_k * p.v_dim) {
-		const uint v_off = off - 2u * p.k_dim;
-		qkv[ulong(t) * ulong(qkv_dim) + ulong(2u * qk_total) + ulong(kh) * ulong(v_per_k * p.v_dim) + ulong(v_off)] = val;
-	} else {
-		const uint z_off = off - (2u * p.k_dim + v_per_k * p.v_dim);
-		z[ulong(t) * ulong(inner_dim) + ulong(kh) * ulong(v_per_k * p.v_dim) + ulong(z_off)] = val;
-	}
-}
-
-kernel void split_ba_grouped(device const float     *ba [[buffer(0)]],
-			     device float           *b  [[buffer(1)]],
-			     device float           *a  [[buffer(2)]],
-			     constant SplitBaParams &p  [[buffer(3)]],
-			     uint gid                   [[thread_position_in_grid]])
-{
-	const uint v_per_k   = (p.k_heads > 0u) ? (p.v_heads / p.k_heads) : 1u;
-	const uint total_dim = 2u * p.v_heads;
-	const uint total     = p.n_tokens * total_dim;
-	if (gid >= total)
-		return;
-
-	const uint t   = gid / total_dim;
-	const uint rem = gid % total_dim;
-	const uint grp = 2u * v_per_k;
-	const uint kh  = rem / grp;
-	const uint off = rem % grp;
-	const float val = ba[gid];
-
-	if (off < v_per_k)
-		b[ulong(t) * ulong(p.v_heads) + ulong(kh * v_per_k + off)] = val;
-	else
-		a[ulong(t) * ulong(p.v_heads) + ulong(kh * v_per_k + (off - v_per_k))] = val;
-}
 
 kernel void deltanet_conv1d_silu(device const float  *qkv_in     [[buffer(0)]],
 				 device const float  *conv_w     [[buffer(1)]],
@@ -2228,6 +2168,7 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 
 	device const float *row = logits + ulong(t) * ulong(p.n_experts);
 	threadgroup float tg_red[32];
+	threadgroup float tg_red2[32];
 
 	/* 1. Parallel max */
 	float lmax = -INFINITY;
@@ -2256,17 +2197,17 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 	}
 	lsum = simd_sum(lsum);
 	if (lane == 0u)
-		tg_red[sg] = lsum;
+		tg_red2[sg] = lsum;
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
 	if (sg == 0u) {
-		float v = (lane < n_sg) ? tg_red[lane] : 0.0f;
+		float v = (lane < n_sg) ? tg_red2[lane] : 0.0f;
 		v = simd_sum(v);
 		if (lane == 0u)
-			tg_red[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
+			tg_red2[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
-	const float inv_sum = tg_red[0];
+	const float inv_sum = tg_red2[0];
 
 	for (uint e = tid; e < p.n_experts; e += tg_size)
 		tg_probs[e] *= inv_sum;
@@ -2624,7 +2565,7 @@ kernel void mhc_split_scale_silu(device const float         *fused  [[buffer(0)]
 		const float v = fused[gid] * inv_hc;
 		if (c < p.low_rank)
 			lo[ulong(t) * ulong(p.low_rank) + ulong(c)] = silu_f32(v);
-		else
+		else if (p.has_inject != 0u)
 			inject[ulong(t) * ulong(p.hc_mult) + ulong(c - p.low_rank)] = v;
 	} else {
 		const uint n_lo = p.n_tokens * p.low_rank;
@@ -3044,6 +2985,7 @@ kernel void ple_gate_value(device const float         *ple_key   [[buffer(0)]],
 
 	threadgroup float tg_k[32];
 	threadgroup float tg_h[32];
+	threadgroup float tg_dot[32];
 
 	float k_ss = 0.0f;
 	float h_ss = 0.0f;
@@ -3090,21 +3032,21 @@ kernel void ple_gate_value(device const float         *ple_key   [[buffer(0)]],
 	}
 	dot_kh = simd_sum(dot_kh);
 	if (lane == 0u)
-		tg_k[sg] = dot_kh;
+		tg_dot[sg] = dot_kh;
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
 	if (sg == 0u) {
-		float vd = (lane < n_sg) ? tg_k[lane] : 0.0f;
+		float vd = (lane < n_sg) ? tg_dot[lane] : 0.0f;
 		vd = simd_sum(vd);
 		if (lane == 0u) {
 			const float z = vd * rsqrt(float(group_dim));
 			const float sgn = (z > 0.0f) ? 1.0f : ((z < 0.0f) ? -1.0f : 0.0f);
-			tg_k[0] = sigmoid_f32(sgn * sqrt(max(fabs(z), 1e-6f)));
+			tg_dot[0] = sigmoid_f32(sgn * sqrt(max(fabs(z), 1e-6f)));
 		}
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
-	const float gate = tg_k[0];
+	const float gate = tg_dot[0];
 	for (uint i = tid; i < group_dim; i += tg_size)
 		dv[i] = vv[i] * gate;
 }

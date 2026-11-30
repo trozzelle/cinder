@@ -153,10 +153,25 @@ inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
 void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *out);
 int  load_tensor_f32(const TensorView *tv, std::vector<float> &out);
 int  validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out);
+int  validate_expert_tensor(const TensorView *tv,
+			    uint64_t expected_in,
+			    uint64_t expected_out,
+			    uint64_t expected_experts);
 int  load_conv1d_weight_f32(const TensorView *conv,
 			    uint32_t ssm_conv_kernel,
 			    uint32_t ssm_qkv_dim,
 			    std::vector<float> &out);
+int  gather_ple_ngram_embeddings(const ModelConfig &cfg,
+				 const std::vector<int32_t> &tok_hist,
+				 uint32_t pos,
+				 uint32_t n_tokens,
+				 size_t ple_layer_idx,
+				 GgmlType table_type,
+				 const uint8_t *table_data,
+				 uint64_t table_rows,
+				 size_t table_row_bytes,
+				 float table_scale,
+				 float *dst_out);
 
 } /* namespace cinder */
 

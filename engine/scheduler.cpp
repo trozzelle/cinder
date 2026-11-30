@@ -167,8 +167,12 @@ uint32_t resolve_split_layer(const GgufFile &gguf,
 	if (opts.first_gpu != GpuChoice::Hip)
 		return std::max<uint32_t>(1u, cfg.n_layers / 2u);
 
+	const float budget_gb =
+		(std::isfinite(opts.hip_vram_budget_gb) && opts.hip_vram_budget_gb > 0.0f)
+			? opts.hip_vram_budget_gb
+			: 28.0f;
 	const double budget_bytes =
-		static_cast<double>(std::max(1.0f, opts.hip_vram_budget_gb)) * 1e9 * 0.90;
+		static_cast<double>(std::max(1.0f, budget_gb)) * 1e9 * 0.90;
 
 	uint64_t embed_bytes = 0u;
 	if (const TensorView *emb = gguf.find_tensor("token_embd.weight"))
@@ -204,13 +208,17 @@ uint32_t resolve_hip_experts(const GgufFile &gguf,
 	const uint32_t max_exp = (cfg.n_experts > 1u) ? (cfg.n_experts - 1u) : 1u;
 	double ratio = 0.35;
 
-	if (opts.expert_ratio > 0.0f) {
-		ratio = static_cast<double>(opts.expert_ratio);
+	if (std::isfinite(opts.expert_ratio) && opts.expert_ratio > 0.0f) {
+		ratio = std::clamp(static_cast<double>(opts.expert_ratio), 0.0, 1.0);
 	} else if (opts.second_gpu == GpuChoice::Hip) {
 		const uint64_t total_exp_bytes = estimate_total_expert_bytes(gguf, cfg.n_layers);
 		if (total_exp_bytes > 0u) {
+			const float budget_gb =
+				(std::isfinite(opts.hip_vram_budget_gb) && opts.hip_vram_budget_gb > 0.0f)
+					? opts.hip_vram_budget_gb
+					: 28.0f;
 			const double budget_bytes =
-				static_cast<double>(std::max(1.0f, opts.hip_vram_budget_gb)) * 1e9 * 0.90;
+				static_cast<double>(std::max(1.0f, budget_gb)) * 1e9 * 0.90;
 			ratio = std::min(0.35, budget_bytes / static_cast<double>(total_exp_bytes));
 		}
 	}
@@ -703,6 +711,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "model_path is empty");
 		return -EINVAL;
 	}
+	if (!std::isfinite(opts_.hip_vram_budget_gb) || opts_.hip_vram_budget_gb <= 0.0f) {
+		set_err(err, "hip_vram_budget_gb must be finite and > 0");
+		return -EINVAL;
+	}
+	if (!std::isfinite(opts_.expert_ratio) || opts_.expert_ratio < 0.0f ||
+	    opts_.expert_ratio > 1.0f) {
+		set_err(err, "expert_ratio must be finite and in [0, 1]");
+		return -EINVAL;
+	}
 	if (opts_.prefill_chunk == 0u)
 		opts_.prefill_chunk = 128u;
 	if (opts_.draft_tokens == 0u)
@@ -874,8 +891,20 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		const size_t max_n = std::max<uint32_t>(1u, opts_.prefill_chunk);
+		/* Keep ExpertSplit shared slab inside a single 64 MiB Cinder DART slab. */
+		constexpr size_t kMaxDartSlab = 64u * 1024u * 1024u;
 		const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+		const size_t per_tok_bytes =
+			2u * static_cast<size_t>(cfg_.d_model) * elem_bytes +
+			static_cast<size_t>(cfg_.n_experts_used) * (sizeof(int32_t) + sizeof(float));
+		const size_t slab_overhead = sizeof(MoeRouteHeader) + 2u * 64u + CINDER_METAL_PAGE_SIZE;
+		if (per_tok_bytes > 0u && kMaxDartSlab > slab_overhead) {
+			const uint32_t max_chunk = std::max<uint32_t>(
+				1u, static_cast<uint32_t>((kMaxDartSlab - slab_overhead) / per_tok_bytes));
+			if (opts_.prefill_chunk > max_chunk)
+				opts_.prefill_chunk = max_chunk;
+		}
+		const size_t max_n = std::max<uint32_t>(1u, opts_.prefill_chunk);
 		const size_t in_bytes = max_n * cfg_.d_model * elem_bytes;
 		const size_t route_bytes = sizeof(MoeRouteHeader) +
 					   max_n * cfg_.n_experts_used * (sizeof(int32_t) + sizeof(float));
@@ -910,6 +939,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				}
 				if (draft_cfg_.vocab_size != 0u && draft_cfg_.vocab_size != cfg_.vocab_size) {
 					set_err(err, "MTP and target models must share the same vocab_size");
+					shutdown();
+					return -EINVAL;
+				}
+				if (draft_cfg_.d_model != cfg_.d_model ||
+				    draft_cfg_.residual_dim() != cfg_.residual_dim()) {
+					set_err(err, "MTP and target models must share the same d_model and residual_dim");
 					shutdown();
 					return -EINVAL;
 				}
@@ -956,11 +991,22 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 
+			/* Keep MTP shared hidden-state slab inside a single 64 MiB Cinder DART slab. */
+			constexpr size_t kMaxDartSlab = 64u * 1024u * 1024u;
 			const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+			const size_t per_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+			if (per_row_bytes > 0u && kMaxDartSlab > CINDER_METAL_PAGE_SIZE) {
+				const size_t max_rows =
+					(kMaxDartSlab - CINDER_METAL_PAGE_SIZE) / per_row_bytes;
+				const uint32_t max_chunk =
+					(max_rows > 1u) ? static_cast<uint32_t>(max_rows - 1u) : 1u;
+				if (opts_.prefill_chunk > max_chunk)
+					opts_.prefill_chunk = max_chunk;
+			}
 			const size_t max_h_rows = std::max<size_t>(
 				static_cast<size_t>(opts_.draft_tokens) + 1u,
 				static_cast<size_t>(std::max<uint32_t>(1u, opts_.prefill_chunk)) + 1u);
-			const size_t h_bytes = max_h_rows * cfg_.residual_dim() * elem_bytes;
+			const size_t h_bytes = max_h_rows * per_row_bytes;
 			const size_t slot_stride = align_up(std::max<size_t>(h_bytes, CINDER_METAL_PAGE_SIZE),
 							    CINDER_METAL_PAGE_SIZE);
 			rc = alloc_shared_arena(slot_stride, 1u, slot_stride, err);
@@ -1572,7 +1618,6 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 		const size_t route_bytes = sizeof(MoeRouteHeader) +
 					   static_cast<size_t>(n) * cfg_.n_experts_used *
 						   (sizeof(int32_t) + sizeof(float));
-		const size_t req_sync_bytes = (expert_route_offset_ + route_bytes) - expert_in_offset_;
 
 		for (uint32_t l = 0; l < cfg_.n_layers; l++) {
 			uint32_t remote_active = 0u;
@@ -1587,7 +1632,11 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 				lrc = primary_->sync();
 				if (lrc == 0) {
 					lrc = sync_shared_direction(shared_, prim_kind, sec_kind,
-								    expert_in_offset_, req_sync_bytes);
+								    expert_in_offset_, io_bytes);
+				}
+				if (lrc == 0) {
+					lrc = sync_shared_direction(shared_, prim_kind, sec_kind,
+								    expert_route_offset_, route_bytes);
 				}
 				if (lrc != 0)
 					return lrc;
@@ -1758,7 +1807,6 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 			uint32_t p = 0u;
 			uint32_t last_n = 0u;
-			std::vector<float> mtp_pf_logits;
 			bool has_prev_h = false;
 
 			while (p < prompt_len) {
@@ -1799,14 +1847,12 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 					const int32_t *mtp_toks = has_prev_h
 								  ? (prompt_ids.data() + p)
 								  : (prompt_ids.data() + 1u);
-					if (mtp_pf_logits.size() < static_cast<size_t>(mtp_n) * V)
-						mtp_pf_logits.resize(static_cast<size_t>(mtp_n) * V);
 					rc = secondary_->bind_thread();
 					if (rc == 0) {
 						rc = secondary_->run_mtp_step(
 							mtp_toks, mtp_pos, mtp_n,
 							shared_, 0u, opts_.wire_f32,
-							mtp_pf_logits.data());
+							nullptr);
 					}
 					if (rc == 0)
 						rc = secondary_->sync();
@@ -1817,6 +1863,14 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				/* Keep last row h[p + n - 1] in slot 0 for next chunk or decode round 0 */
 				const size_t last_row_off = dst_off + static_cast<size_t>(n - 1u) * h_row_bytes;
 				if (last_row_off > 0u) {
+					if (primary_->kind() == BackendKind::Metal &&
+					    secondary_->kind() == BackendKind::Metal &&
+					    !pf_info.is_zero_copy) {
+						rc = cinder_metal_buf_sync_to_r9700(
+							shared_, last_row_off, h_row_bytes);
+						if (rc != 0)
+							break;
+					}
 					std::memmove(pf_info.cpu_ptr,
 						     static_cast<const uint8_t *>(pf_info.cpu_ptr) + last_row_off,
 						     h_row_bytes);
@@ -2248,6 +2302,30 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				return rc;
 			}
 			cur_mtp_h_offset = static_cast<size_t>(n_accepted) * h_row_bytes;
+
+			/*
+			 * Refresh MTP KV slots [pos .. pos + n_accepted - 1] using the
+			 * verified trunk hidden states h_trunk[pos .. pos + n_accepted - 1]
+			 * (shared_[0 .. n_accepted - 1]) paired with accepted draft tokens
+			 * verify_tokens[1 .. n_accepted]. This closes the unpopulated KV
+			 * hole at pos + K - 1 when n_accepted == K and replaces chained
+			 * draft h_mtp KV entries with exact trunk hidden states.
+			 */
+			if (n_accepted > 0u) {
+				rc = secondary_->bind_thread();
+				if (rc == 0) {
+					rc = secondary_->run_mtp_step(
+						verify_tokens.data() + 1u, pos, n_accepted,
+						shared_, 0u, opts_.wire_f32, nullptr);
+				}
+				if (rc == 0)
+					rc = secondary_->sync();
+				if (rc != 0) {
+					set_err(err, "speculative MTP KV refresh failed (" +
+							     std::to_string(rc) + ")");
+					return rc;
+				}
+			}
 		}
 
 		/*
