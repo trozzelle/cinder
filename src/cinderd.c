@@ -10,6 +10,7 @@
 
 #include "cinder_gpu_host.h"
 #include "cinder_kfd_sysfs.h"
+#include "cinder_slab_pool.h"
 #include "cinder_wire.h"
 #include "cinderd_device.h"
 #include "cinderd_hsa.h"
@@ -41,6 +42,9 @@
 #define CINDER_SYNTH_HDP_HANDLE 0xC1D3484450000001ULL
 #define CINDER_KFD_MMAP_TYPE_MASK (0x3ULL << 62)
 #define CINDER_KFD_MMAP_TYPE_MMIO (0x0ULL << 62)
+
+CINDER_STATIC_ASSERT(CINDER_SLAB_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
+		     "CINDER_SLAB_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
 
 /* ------------------------------------------------------------------------- */
 /* Global daemon state                                                       */
@@ -150,19 +154,6 @@ static const struct cinder_slab_ops g_dart_slabs = {
 	.slab_fd    = dart_slab_fd,
 };
 
-static void send_reply(struct cinder_peer *peer, uint16_t op, uint32_t req_id,
-		       int32_t status, const void *payload, uint32_t payload_len)
-{
-	struct cinder_reply_spec rs = {
-		.op        = op,
-		.req_id    = req_id,
-		.status    = status,
-		.part0     = payload,
-		.part0_len = payload_len,
-	};
-	(void)cinder_peer_reply(peer, &rs);
-}
-
 /* ------------------------------------------------------------------------- */
 /* Lazy rt_lx_client creation per connection                                 */
 /* ------------------------------------------------------------------------- */
@@ -213,10 +204,10 @@ static void on_lx_open_done(void *vctx, uint64_t token, int64_t result,
 	(void)reply_bytes;
 
 	if (result < 0) {
-		send_reply(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 	} else {
 		struct cinder_lx_open_resp resp = { .fd = (int32_t)result, .reserved = 0 };
-		send_reply(ctx->peer, ctx->op, ctx->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, 0, &resp, sizeof(resp));
 	}
 	free(ctx);
 }
@@ -229,7 +220,7 @@ static void on_lx_simple_done(void *vctx, uint64_t token, int64_t result,
 	(void)rbuf;
 	(void)reply_bytes;
 
-	send_reply(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
+	(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 	free(ctx);
 }
 
@@ -244,18 +235,26 @@ static void on_lx_ioctl_done(void *vctx, uint64_t token, int64_t result,
 	if (!rbuf && reply_bytes > 0) {
 		kept_buf = (uint8_t *)malloc(reply_bytes);
 		if (!kept_buf) {
-			send_reply(ctx->peer, ctx->op, ctx->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			free(ctx);
 			return;
 		}
 		int r = rt_lx_result(ctx->lx, token, kept_buf, reply_bytes, &out_len, &result);
 		if (r != 0) {
 			free(kept_buf);
-			send_reply(ctx->peer, ctx->op, ctx->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, r, NULL, 0);
 			free(ctx);
 			return;
 		}
 		out_ptr = kept_buf;
+	}
+
+	if (out_len > CINDER_MAX_PAYLOAD_BYTES - sizeof(struct cinder_lx_ioctl_resp)) {
+		free(kept_buf);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id,
+					       -CINDER_LX_E2BIG, NULL, 0);
+		free(ctx);
+		return;
 	}
 
 	struct cinder_lx_ioctl_resp resp = { .result = result };
@@ -268,7 +267,9 @@ static void on_lx_ioctl_done(void *vctx, uint64_t token, int64_t result,
 		.part1     = out_len > 0 ? out_ptr : NULL,
 		.part1_len = (uint32_t)out_len,
 	};
-	(void)cinder_peer_reply(ctx->peer, &rs);
+	int32_t sr = cinder_peer_reply(ctx->peer, &rs);
+	if (sr != 0)
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, sr, NULL, 0);
 	free(kept_buf);
 	free(ctx);
 }
@@ -325,12 +326,12 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 				return;
 			}
 		}
-		send_reply(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, (int32_t)result, NULL, 0);
 		free(ctx);
 		return;
 	}
 	if (!rbuf || reply_bytes < MLG_LX_OP_MMAP_WORDS * sizeof(uint64_t)) {
-		send_reply(ctx->peer, ctx->op, ctx->req_id, -CINDER_LX_EIO, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, -CINDER_LX_EIO, NULL, 0);
 		free(ctx);
 		return;
 	}
@@ -342,7 +343,7 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 	int r = rt_lx_map_info(ctx->lx, handle, &info);
 	if (r != 0) {
 		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->peer, ctx->op, ctx->req_id, r, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, r, NULL, 0);
 		free(ctx);
 		return;
 	}
@@ -354,7 +355,7 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 		int32_t err = ext.err ? ext.err : (r ? r : -CINDER_LX_EINVAL);
 		cinder_extents_destroy(&ext);
 		(void)rt_lx_munmap(ctx->lx, handle);
-		send_reply(ctx->peer, ctx->op, ctx->req_id, err, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, err, NULL, 0);
 		free(ctx);
 		return;
 	}
@@ -382,7 +383,7 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 	if (sr != 0) {
 		(void)rt_lx_munmap(ctx->lx, handle);
 		/* Safe no-op if peer closed; emits clean error if pre-send slab lookup failed */
-		send_reply(ctx->peer, ctx->op, ctx->req_id, sr, NULL, 0);
+		(void)cinder_peer_reply_simple(ctx->peer, ctx->op, ctx->req_id, sr, NULL, 0);
 	}
 	free(ctx);
 }
@@ -526,7 +527,7 @@ static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
 	}
 	pthread_mutex_unlock(&g_conns_lock);
 
-	send_reply(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+	(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -540,7 +541,7 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 
 	switch (hdr->op) {
 	case CINDER_OP_PING:
-		send_reply(peer, hdr->op, hdr->req_id, 0, NULL, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 		return;
 
 	case CINDER_OP_LX_IDENTITY: {
@@ -558,26 +559,26 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 			.subdevice_id = id.subdevice_id,
 			.reserved     = 0,
 		};
-		send_reply(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_LX_OPEN: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_open_req)) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		struct cinder_lx_open_req req;
 		memcpy(&req, payload, sizeof(req));
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		ctx->peer = peer;
@@ -589,27 +590,27 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_OPEN_ARGS, on_lx_open_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_CLOSE: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_close_req)) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_close_req req;
 		memcpy(&req, payload, sizeof(req));
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		ctx->peer = peer;
@@ -623,20 +624,20 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_CLOSE_ARGS, on_lx_simple_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_IOCTL: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_ioctl_req)) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_ioctl_req req;
@@ -649,13 +650,13 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 			uint64_t out_bytes = 0;
 			int chk = mlg_lx_frame_check(frame, frame_bytes, req.cmd, &out_bytes);
 			if (chk != 0) {
-				send_reply(peer, hdr->op, hdr->req_id, chk, NULL, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, chk, NULL, 0);
 				return;
 			}
 			uint64_t rcap = mlg_lx_reply_bytes(out_bytes);
 			uint8_t *rbuf = rcap ? (uint8_t *)malloc((size_t)rcap) : NULL;
 			if (rcap && !rbuf) {
-				send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 				return;
 			}
 			size_t reply_bytes = 0;
@@ -663,6 +664,12 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 			int r = rt_lx_ioctl_nosleep(lx, req.fd, req.cmd, frame, frame_bytes,
 						    rbuf, (size_t)rcap, &reply_bytes, &result);
 			if (r == 0) {
+				if (reply_bytes > CINDER_MAX_PAYLOAD_BYTES - sizeof(struct cinder_lx_ioctl_resp)) {
+					free(rbuf);
+					(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+								       -CINDER_LX_E2BIG, NULL, 0);
+					return;
+				}
 				struct cinder_lx_ioctl_resp resp = { .result = result };
 				struct cinder_reply_spec rs = {
 					.op        = hdr->op,
@@ -673,13 +680,15 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 					.part1     = reply_bytes > 0 ? rbuf : NULL,
 					.part1_len = (uint32_t)reply_bytes,
 				};
-				(void)cinder_peer_reply(peer, &rs);
+				int32_t sr = cinder_peer_reply(peer, &rs);
 				free(rbuf);
+				if (sr != 0)
+					(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, sr, NULL, 0);
 				return;
 			}
 			free(rbuf);
 			if (r != -CINDER_LX_EDEADLK) {
-				send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 				return;
 			}
 			/* Fall through to async worker if call may sleep */
@@ -687,7 +696,7 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		ctx->peer = peer;
@@ -699,27 +708,27 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 					  on_lx_ioctl_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_MMAP: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_mmap_req)) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err ? err : -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_mmap_req req;
 		memcpy(&req, payload, sizeof(req));
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		ctx->peer = peer;
@@ -736,53 +745,53 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_MMAP_ARGS, on_lx_mmap_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_LX_MMAP_COMMIT: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_mmap_commit_req)) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_mmap_commit_req req;
 		memcpy(&req, payload, sizeof(req));
 		if (req.handle == CINDER_SYNTH_HDP_HANDLE) {
-			send_reply(peer, hdr->op, hdr->req_id, 0, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 			return;
 		}
 		int r = rt_lx_mmap_commit(lx, req.handle, req.client_va);
-		send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		return;
 	}
 
 	case CINDER_OP_LX_MUNMAP: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_munmap_req)) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		int err = 0;
 		struct rt_lx_client *lx = ensure_lx_client(conn, &err);
 		if (!lx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EBADF, NULL, 0);
 			return;
 		}
 		struct cinder_lx_munmap_req req;
 		memcpy(&req, payload, sizeof(req));
 		if (req.handle == CINDER_SYNTH_HDP_HANDLE) {
-			send_reply(peer, hdr->op, hdr->req_id, 0, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 			return;
 		}
 		struct async_op_ctx *ctx = (struct async_op_ctx *)calloc(1, sizeof(*ctx));
 		if (!ctx) {
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOMEM, NULL, 0);
 			return;
 		}
 		ctx->peer = peer;
@@ -794,7 +803,7 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		int r = rt_lx_op_async(lx, in, MLG_LX_OP_MUNMAP_ARGS, on_lx_simple_done, ctx, &token);
 		if (r != 0) {
 			free(ctx);
-			send_reply(peer, hdr->op, hdr->req_id, r, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, NULL, 0);
 		}
 		return;
 	}
@@ -802,7 +811,7 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 	case CINDER_OP_LX_BAR_RW: {
 		if (hdr->payload_len < sizeof(struct cinder_lx_bar_rw_req)) {
 			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-				send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
 		struct cinder_lx_bar_rw_req req;
@@ -812,12 +821,12 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 					     req.is_write != 0, &val);
 		if (r != 0) {
 			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-				send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_EIO, NULL, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EIO, NULL, 0);
 			return;
 		}
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY)) {
 			struct cinder_lx_bar_rw_resp resp = { .value = val };
-			send_reply(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		}
 		return;
 	}
@@ -830,10 +839,10 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		if (r == 0)
 			r = cinder_kfd_sysfs_encode(&facts, &blob, &blen);
 		if (r != 0 || !blob) {
-			send_reply(peer, hdr->op, hdr->req_id, r ? r : -CINDER_LX_ENODEV, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r ? r : -CINDER_LX_ENODEV, NULL, 0);
 			return;
 		}
-		send_reply(peer, hdr->op, hdr->req_id, 0, blob, (uint32_t)blen);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, blob, (uint32_t)blen);
 		free(blob);
 		return;
 	}
@@ -852,7 +861,7 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 			return;
 		}
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-			send_reply(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, NULL, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, NULL, 0);
 		return;
 	}
 }
@@ -866,7 +875,7 @@ static void on_peer_open(struct cinder_peer *peer, void *user_ctx)
 	struct cinder_conn *conn = (struct cinder_conn *)user_ctx;
 	pthread_mutex_lock(&g_conns_lock);
 	conn->peer = peer;
-	if (atomic_load(&g_stopping))
+	if (atomic_load(&g_stopping) || atomic_load(&conn->closed))
 		cinder_peer_shutdown(peer);
 	pthread_mutex_unlock(&g_conns_lock);
 }
@@ -1215,6 +1224,7 @@ int main(int argc, char **argv)
 		pthread_attr_destroy(&attr);
 	}
 
+	atomic_store(&g_stopping, true);
 	fprintf(stderr, "[cinderd] Shutting down...\n");
 	if (g_listen_fd >= 0) {
 		close(g_listen_fd);

@@ -19,6 +19,7 @@ struct slab_block {
 	uint8_t           *cpu;
 	uint64_t           iova;
 	size_t             size;
+	uint32_t           slab_id;
 	bool               used;
 	struct slab_block *next;
 	struct slab_block *prev;
@@ -89,8 +90,11 @@ static struct slab_block *find_best_fit_locked(struct cinder_slab_pool *pool, si
  * Request a new slab from the backing adapter and atomically install it plus
  * all of its free extents. On any validation or allocation failure, roll back
  * completely and release the backing slab without mutating pool state.
+ * When max_seg_added is non-NULL, outputs the largest single usable segment
+ * installed by this slab.
  */
-static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
+static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes,
+		    size_t *max_seg_added)
 {
 	pthread_mutex_lock(&pool->dma_lock);
 	bool full = (pool->slab_count >= pool->max_slab_count);
@@ -111,6 +115,13 @@ static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
 	if (pool->ops.alloc_slab(pool->ops.ctx, slab_size, &backing) != 0)
 		return -1;
 
+	struct slab_block *new_nodes[CINDER_SLAB_MAX_SEGMENTS];
+	size_t nvalid = 0;
+	size_t off = 0;
+	uint64_t added_bytes = 0;
+	uint64_t max_end = 0;
+	size_t max_seg = 0;
+
 	if (!backing.cpu_base || backing.size == 0 ||
 	    backing.nsegments == 0 || backing.nsegments > CINDER_SLAB_MAX_SEGMENTS) {
 		if (pool->verbose) {
@@ -118,17 +129,10 @@ static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
 				"[cinder] slab adapter returned invalid slab (base=%p size=%zu nseg=%zu)\n",
 				(void *)backing.cpu_base, backing.size, backing.nsegments);
 		}
-		release_backing(&pool->ops, &backing);
-		return -1;
+		goto err;
 	}
 
 	/* Build all free-extent nodes up front before mutating pool state */
-	struct slab_block *new_nodes[CINDER_SLAB_MAX_SEGMENTS];
-	size_t nvalid = 0;
-	size_t off = 0;
-	uint64_t added_bytes = 0;
-	uint64_t max_end = 0;
-
 	for (size_t i = 0; i < backing.nsegments; i++) {
 		uint64_t iova = backing.segments[i].iova;
 		uint64_t len  = backing.segments[i].len;
@@ -136,17 +140,13 @@ static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
 			break;
 		if (len > (uint64_t)(backing.size - off))
 			break;
-		if (iova > UINT64_MAX - len) {
-			nvalid = 0;
-			break;
-		}
+		if (iova > UINT64_MAX - len)
+			goto err;
+
 		struct slab_block *b = (struct slab_block *)calloc(1, sizeof(*b));
-		if (!b) {
-			for (size_t k = 0; k < nvalid; k++)
-				free(new_nodes[k]);
-			release_backing(&pool->ops, &backing);
-			return -1;
-		}
+		if (!b)
+			goto err;
+
 		b->cpu  = backing.cpu_base + off;
 		b->iova = iova;
 		b->size = (size_t)len;
@@ -156,23 +156,21 @@ static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
 		added_bytes += len;
 		if (iova + len > max_end)
 			max_end = iova + len;
+		if ((size_t)len > max_seg)
+			max_seg = (size_t)len;
 		off += (size_t)len;
 	}
 
 	if (nvalid == 0) {
 		if (pool->verbose)
 			fprintf(stderr, "[cinder] slab adapter returned 0 usable DMA segments\n");
-		release_backing(&pool->ops, &backing);
-		return -1;
+		goto err;
 	}
 
 	pthread_mutex_lock(&pool->dma_lock);
 	if (pool->slab_count >= pool->max_slab_count) {
 		pthread_mutex_unlock(&pool->dma_lock);
-		for (size_t k = 0; k < nvalid; k++)
-			free(new_nodes[k]);
-		release_backing(&pool->ops, &backing);
-		return -1;
+		goto err;
 	}
 
 	size_t slab_id = pool->slab_count;
@@ -181,6 +179,7 @@ static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
 
 	for (size_t k = 0; k < nvalid; k++) {
 		struct slab_block *b = new_nodes[k];
+		b->slab_id = (uint32_t)slab_id;
 		b->next = pool->blocks;
 		if (pool->blocks)
 			pool->blocks->prev = b;
@@ -197,7 +196,16 @@ static int add_slab(struct cinder_slab_pool *pool, size_t requested_bytes)
 	if (max_end > pool->max_iova_end)
 		pool->max_iova_end = max_end;
 	pthread_mutex_unlock(&pool->dma_lock);
+
+	if (max_seg_added)
+		*max_seg_added = max_seg;
 	return 0;
+
+err:
+	for (size_t k = 0; k < nvalid; k++)
+		free(new_nodes[k]);
+	release_backing(&pool->ops, &backing);
+	return -1;
 }
 
 int cinder_slab_pool_create(const struct cinder_slab_pool_config *cfg,
@@ -245,7 +253,7 @@ int cinder_slab_pool_create(const struct cinder_slab_pool_config *cfg,
 	pool->verbose           = cfg ? cfg->verbose : false;
 
 	for (size_t i = 0; i < initial_slabs; i++) {
-		if (add_slab(pool, slab_size) != 0) {
+		if (add_slab(pool, slab_size, NULL) != 0) {
 			if (pool->verbose) {
 				fprintf(stderr,
 					"[cinder] Failed to allocate DART slab %zu/%zu\n",
@@ -293,12 +301,13 @@ static int claim_block_locked(struct cinder_slab_pool *pool,
 		struct slab_block *rem = (struct slab_block *)calloc(1, sizeof(*rem));
 		if (!rem)
 			return -1;
-		rem->cpu  = best->cpu + need;
-		rem->iova = best->iova + need;
-		rem->size = best->size - need;
-		rem->used = false;
-		rem->prev = best;
-		rem->next = best->next;
+		rem->cpu     = best->cpu + need;
+		rem->iova    = best->iova + need;
+		rem->size    = best->size - need;
+		rem->slab_id = best->slab_id;
+		rem->used    = false;
+		rem->prev    = best;
+		rem->next    = best->next;
 		if (best->next)
 			best->next->prev = rem;
 		best->next = rem;
@@ -306,7 +315,6 @@ static int claim_block_locked(struct cinder_slab_pool *pool,
 	}
 
 	best->used = true;
-	memset(best->cpu, 0, need);
 	pool->used_bytes += need;
 	if (pool->used_bytes > pool->peak_bytes)
 		pool->peak_bytes = pool->used_bytes;
@@ -314,6 +322,26 @@ static int claim_block_locked(struct cinder_slab_pool *pool,
 	*cpu_addr = best->cpu;
 	*iova = best->iova;
 	return 0;
+}
+
+/*
+ * Attempt to claim an existing free extent under dma_lock without zeroing.
+ * Returns:  1 if claimed (caller exclusively owns *cpu_addr and must zero it),
+ *           0 if no free extent fits,
+ *          -1 on internal metadata allocation failure.
+ */
+static int try_claim_existing(struct cinder_slab_pool *pool, size_t need,
+			      void **cpu_addr, uint64_t *iova)
+{
+	pthread_mutex_lock(&pool->dma_lock);
+	struct slab_block *best = find_best_fit_locked(pool, need);
+	if (!best) {
+		pthread_mutex_unlock(&pool->dma_lock);
+		return 0;
+	}
+	int rc = claim_block_locked(pool, best, need, cpu_addr, iova);
+	pthread_mutex_unlock(&pool->dma_lock);
+	return (rc == 0) ? 1 : -1;
 }
 
 int cinder_slab_pool_alloc(struct cinder_slab_pool *pool, size_t size,
@@ -326,27 +354,28 @@ int cinder_slab_pool_alloc(struct cinder_slab_pool *pool, size_t size,
 	if (!align_up_checked(size, pool->page_size, &need))
 		return -1;
 
-	/* Fast path: satisfy from existing free extents without taking grow_lock */
-	pthread_mutex_lock(&pool->dma_lock);
-	struct slab_block *best = find_best_fit_locked(pool, need);
-	if (best) {
-		int rc = claim_block_locked(pool, best, need, cpu_addr, iova);
-		pthread_mutex_unlock(&pool->dma_lock);
-		return rc;
-	}
-	pthread_mutex_unlock(&pool->dma_lock);
+	void *claimed_cpu = NULL;
+	uint64_t claimed_iova = 0;
 
-	/* Slow path: serialize dynamic slab growth; retry while headroom remains */
+	/* Fast path: satisfy from existing free extents without taking grow_lock */
+	int rc = try_claim_existing(pool, need, &claimed_cpu, &claimed_iova);
+	if (rc > 0)
+		goto done;
+	if (rc < 0)
+		return -1;
+
+	/* Slow path: serialize dynamic slab growth; bail if a new slab cannot fit need */
 	pthread_mutex_lock(&pool->grow_lock);
 	for (;;) {
-		pthread_mutex_lock(&pool->dma_lock);
-		best = find_best_fit_locked(pool, need);
-		if (best) {
-			int rc = claim_block_locked(pool, best, need, cpu_addr, iova);
-			pthread_mutex_unlock(&pool->dma_lock);
+		rc = try_claim_existing(pool, need, &claimed_cpu, &claimed_iova);
+		if (rc != 0) {
 			pthread_mutex_unlock(&pool->grow_lock);
-			return rc;
+			if (rc > 0)
+				goto done;
+			return -1;
 		}
+
+		pthread_mutex_lock(&pool->dma_lock);
 		size_t cur_slabs = pool->slab_count;
 		size_t max_slabs = pool->max_slab_count;
 		uint64_t used_now = pool->used_bytes;
@@ -354,17 +383,47 @@ int cinder_slab_pool_alloc(struct cinder_slab_pool *pool, size_t size,
 		size_t grow_sz = (need > pool->default_slab_size) ? need : pool->default_slab_size;
 		pthread_mutex_unlock(&pool->dma_lock);
 
-		if (cur_slabs >= max_slabs || add_slab(pool, grow_sz) != 0) {
+		size_t max_seg_added = 0;
+		if (cur_slabs >= max_slabs ||
+		    add_slab(pool, grow_sz, &max_seg_added) != 0 ||
+		    max_seg_added < need) {
 			if (pool->verbose) {
 				fprintf(stderr,
-					"[cinder] DART slab OOM: requested=%zu (used=%llu / pool=%llu, slabs=%zu/%zu)\n",
+					"[cinder] DART slab OOM: requested=%zu (used=%llu / pool=%llu, slabs=%zu/%zu, max_seg=%zu)\n",
 					need, (unsigned long long)used_now,
-					(unsigned long long)pool_now, cur_slabs, max_slabs);
+					(unsigned long long)pool_now, cur_slabs, max_slabs,
+					max_seg_added);
 			}
 			pthread_mutex_unlock(&pool->grow_lock);
 			return -1;
 		}
 	}
+
+done:
+	/* Block is exclusively owned; zero outside dma_lock and grow_lock */
+	memset(claimed_cpu, 0, need);
+	*cpu_addr = claimed_cpu;
+	*iova = claimed_iova;
+	return 0;
+}
+
+static void coalesce_with_next_locked(struct slab_block *a)
+{
+	if (!a || !a->next)
+		return;
+	struct slab_block *n = a->next;
+	if (a->used || n->used)
+		return;
+	if (a->slab_id != n->slab_id)
+		return;
+	if (a->cpu + a->size != n->cpu || a->iova + a->size != n->iova)
+		return;
+
+	a->size += n->size;
+	a->next = n->next;
+	if (n->next)
+		n->next->prev = a;
+	free(n);
 }
 
 int cinder_slab_pool_free(struct cinder_slab_pool *pool, void *cpu_addr)
@@ -389,26 +448,8 @@ int cinder_slab_pool_free(struct cinder_slab_pool *pool, void *cpu_addr)
 	pool->used_bytes -= b->size;
 	pool->free_count++;
 
-	if (b->next && !b->next->used &&
-	    b->cpu + b->size == b->next->cpu &&
-	    b->iova + b->size == b->next->iova) {
-		struct slab_block *n = b->next;
-		b->size += n->size;
-		b->next = n->next;
-		if (n->next)
-			n->next->prev = b;
-		free(n);
-	}
-	if (b->prev && !b->prev->used &&
-	    b->prev->cpu + b->prev->size == b->cpu &&
-	    b->prev->iova + b->prev->size == b->iova) {
-		struct slab_block *p = b->prev;
-		p->size += b->size;
-		p->next = b->next;
-		if (b->next)
-			b->next->prev = p;
-		free(b);
-	}
+	coalesce_with_next_locked(b);
+	coalesce_with_next_locked(b->prev);
 
 	pthread_mutex_unlock(&pool->dma_lock);
 	return 0;

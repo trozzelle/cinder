@@ -26,8 +26,6 @@
 struct sysfs_file_rec {
 	const char *path;
 	const char *data;
-	size_t      path_len;
-	size_t      data_len;
 };
 
 static uint32_t detect_host_cpu_cores(void)
@@ -238,26 +236,26 @@ int cinder_kfd_sysfs_encode(const struct cinder_kfd_device_facts *facts_in,
 		return -CINDER_LX_EOVERFLOW;
 
 	const struct sysfs_file_rec files[] = {
-		{ "class/kfd/kfd/topology/generation_id", "1\n", 0, 0 },
+		{ "class/kfd/kfd/topology/generation_id", "1\n" },
 		/* Node 0: host CPU node */
-		{ "class/kfd/kfd/topology/nodes/0/gpu_id", "0\n", 0, 0 },
-		{ "class/kfd/kfd/topology/nodes/0/properties", node0_props, 0, 0 },
-		{ "class/kfd/kfd/topology/nodes/0/io_links/0/properties", k_io_link_0_to_1, 0, 0 },
+		{ "class/kfd/kfd/topology/nodes/0/gpu_id", "0\n" },
+		{ "class/kfd/kfd/topology/nodes/0/properties", node0_props },
+		{ "class/kfd/kfd/topology/nodes/0/io_links/0/properties", k_io_link_0_to_1 },
 		/* Node 1: live GPU node */
-		{ "class/kfd/kfd/topology/nodes/1/gpu_id", s_gpu_id, 0, 0 },
-		{ "class/kfd/kfd/topology/nodes/1/properties", node1_props, 0, 0 },
-		{ "class/kfd/kfd/topology/nodes/1/io_links/0/properties", k_io_link_1_to_0, 0, 0 },
-		{ "class/kfd/kfd/topology/nodes/1/mem_banks/0/properties", mem_buf, 0, 0 },
+		{ "class/kfd/kfd/topology/nodes/1/gpu_id", s_gpu_id },
+		{ "class/kfd/kfd/topology/nodes/1/properties", node1_props },
+		{ "class/kfd/kfd/topology/nodes/1/io_links/0/properties", k_io_link_1_to_0 },
+		{ "class/kfd/kfd/topology/nodes/1/mem_banks/0/properties", mem_buf },
 		/* DRM memory totals & IP discovery (HWID 11 = GC, HWID 42 = SDMA) */
-		{ "dev/char/226:128/device/mem_info_vram_total", s_vram, 0, 0 },
-		{ "dev/char/226:128/device/mem_info_vis_vram_total", s_vis_vram, 0, 0 },
-		{ "dev/char/226:128/device/mem_info_gtt_total", s_gtt, 0, 0 },
-		{ "dev/char/226:128/device/ip_discovery/die/0/11/0/major", s_gc_maj, 0, 0 },
-		{ "dev/char/226:128/device/ip_discovery/die/0/11/0/minor", s_gc_min, 0, 0 },
-		{ "dev/char/226:128/device/ip_discovery/die/0/11/0/revision", s_gc_rev, 0, 0 },
-		{ "dev/char/226:128/device/ip_discovery/die/0/42/0/major", s_sdma_maj, 0, 0 },
-		{ "dev/char/226:128/device/ip_discovery/die/0/42/0/minor", s_sdma_min, 0, 0 },
-		{ "dev/char/226:128/device/ip_discovery/die/0/42/0/revision", s_sdma_rev, 0, 0 },
+		{ "dev/char/226:128/device/mem_info_vram_total", s_vram },
+		{ "dev/char/226:128/device/mem_info_vis_vram_total", s_vis_vram },
+		{ "dev/char/226:128/device/mem_info_gtt_total", s_gtt },
+		{ "dev/char/226:128/device/ip_discovery/die/0/11/0/major", s_gc_maj },
+		{ "dev/char/226:128/device/ip_discovery/die/0/11/0/minor", s_gc_min },
+		{ "dev/char/226:128/device/ip_discovery/die/0/11/0/revision", s_gc_rev },
+		{ "dev/char/226:128/device/ip_discovery/die/0/42/0/major", s_sdma_maj },
+		{ "dev/char/226:128/device/ip_discovery/die/0/42/0/minor", s_sdma_min },
+		{ "dev/char/226:128/device/ip_discovery/die/0/42/0/revision", s_sdma_rev },
 	};
 	const size_t nfiles = sizeof(files) / sizeof(files[0]);
 
@@ -363,24 +361,58 @@ static int validate_sysfs_blob(const uint8_t *blob, size_t blob_len,
 	return 0;
 }
 
-static int mkdirs_parent(const char *fullpath)
+static int open_leaf_under_root(int root_fd, const uint8_t *rel_path, size_t rel_len)
 {
-	char tmp[512];
-	size_t len = strlen(fullpath);
-	if (len >= sizeof(tmp)) {
+	if (rel_len == 0 || rel_len >= CINDER_SYSFS_MAX_REL_PATH) {
 		errno = ENAMETOOLONG;
 		return -1;
 	}
-	memcpy(tmp, fullpath, len + 1);
-	for (char *p = tmp + 1; *p; p++) {
-		if (*p == '/') {
-			*p = '\0';
-			if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
-				return -1;
-			*p = '/';
+
+	char rel[CINDER_SYSFS_MAX_REL_PATH];
+	memcpy(rel, rel_path, rel_len);
+	rel[rel_len] = '\0';
+
+	int dir_fd = root_fd;
+	char *comp = rel;
+	for (;;) {
+		char *slash = strchr(comp, '/');
+		if (!slash)
+			break;
+		*slash = '\0';
+
+		if (mkdirat(dir_fd, comp, 0700) != 0 && errno != EEXIST) {
+			int saved = errno;
+			if (dir_fd != root_fd)
+				close(dir_fd);
+			errno = saved;
+			return -1;
 		}
+
+		int next_fd = openat(dir_fd, comp,
+				     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		int saved = errno;
+		if (dir_fd != root_fd)
+			close(dir_fd);
+		if (next_fd < 0) {
+			errno = saved;
+			return -1;
+		}
+
+		dir_fd = next_fd;
+		comp = slash + 1;
 	}
-	return 0;
+
+	int leaf_fd = openat(dir_fd, comp,
+			     O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+			     0600);
+	int saved = errno;
+	if (dir_fd != root_fd)
+		close(dir_fd);
+	if (leaf_fd < 0) {
+		errno = saved;
+		return -1;
+	}
+	return leaf_fd;
 }
 
 static int write_all_fd(int fd, const uint8_t *buf, size_t len)
@@ -414,8 +446,22 @@ static int unlink_cb(const char *fpath, const struct stat *sb,
 void cinder_kfd_sysfs_cleanup(const char *dir)
 {
 	const size_t plen = sizeof(CINDER_SYSFS_PREFIX) - 1u;
-	if (dir && strncmp(dir, CINDER_SYSFS_PREFIX, plen) == 0 && dir[plen] != '\0')
-		(void)nftw(dir, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);
+	if (!dir || strncmp(dir, CINDER_SYSFS_PREFIX, plen) != 0 || dir[plen] == '\0')
+		return;
+
+	const char *suffix = dir + plen;
+	if (strchr(suffix, '/') != NULL ||
+	    strcmp(suffix, ".") == 0 ||
+	    strcmp(suffix, "..") == 0)
+		return;
+
+	struct stat st;
+	if (lstat(dir, &st) != 0)
+		return;
+	if (!S_ISDIR(st.st_mode) || st.st_uid != getuid())
+		return;
+
+	(void)nftw(dir, unlink_cb, 16, FTW_DEPTH | FTW_PHYS);
 }
 
 int cinder_kfd_sysfs_materialize(const uint8_t *blob, size_t blob_len,
@@ -439,11 +485,20 @@ int cinder_kfd_sysfs_materialize(const uint8_t *blob, size_t blob_len,
 	if (!root)
 		return -1;
 
+	int root_fd = -1;
+	int leaf_fd = -1;
+	int saved_errno = 0;
+
 	size_t root_len = strlen(root);
 	if (root_len + 1 > dir_cap) {
-		cinder_kfd_sysfs_cleanup(root);
-		errno = ENAMETOOLONG;
-		return -1;
+		saved_errno = ENAMETOOLONG;
+		goto err;
+	}
+
+	root_fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (root_fd < 0) {
+		saved_errno = errno;
+		goto err;
 	}
 
 	const uint8_t *p = blob + sizeof(hdr);
@@ -457,44 +512,40 @@ int cinder_kfd_sysfs_materialize(const uint8_t *blob, size_t blob_len,
 		const uint8_t *data = p;
 		p += eh.data_len;
 
-		char full[512];
-		int n = snprintf(full, sizeof(full), "%s/%.*s",
-				 root, (int)eh.path_len, (const char *)path);
-		if (n <= 0 || (size_t)n >= sizeof(full)) {
-			cinder_kfd_sysfs_cleanup(root);
-			errno = ENAMETOOLONG;
-			return -1;
+		leaf_fd = open_leaf_under_root(root_fd, path, eh.path_len);
+		if (leaf_fd < 0) {
+			saved_errno = errno;
+			goto err;
 		}
-		if (mkdirs_parent(full) != 0) {
-			int saved = errno;
-			cinder_kfd_sysfs_cleanup(root);
-			errno = saved;
-			return -1;
+		if (write_all_fd(leaf_fd, data, eh.data_len) != 0) {
+			saved_errno = errno;
+			goto err;
 		}
-		int f = open(full, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW, 0644);
-		if (f < 0) {
-			int saved = errno;
-			cinder_kfd_sysfs_cleanup(root);
-			errno = saved;
-			return -1;
+		if (close(leaf_fd) != 0) {
+			saved_errno = errno;
+			leaf_fd = -1;
+			goto err;
 		}
-		if (write_all_fd(f, data, eh.data_len) != 0) {
-			int saved = errno;
-			close(f);
-			cinder_kfd_sysfs_cleanup(root);
-			errno = saved;
-			return -1;
-		}
-		if (close(f) != 0) {
-			int saved = errno;
-			cinder_kfd_sysfs_cleanup(root);
-			errno = saved;
-			return -1;
-		}
+		leaf_fd = -1;
+	}
+
+	if (close(root_fd) != 0) {
+		saved_errno = errno;
+		root_fd = -1;
+		goto err;
 	}
 
 	memcpy(dir_out, root, root_len + 1);
 	if (gpu_id_out)
 		*gpu_id_out = hdr.gpu_id;
 	return 0;
+
+err:
+	if (leaf_fd >= 0)
+		close(leaf_fd);
+	if (root_fd >= 0)
+		close(root_fd);
+	cinder_kfd_sysfs_cleanup(root);
+	errno = saved_errno ? saved_errno : EIO;
+	return -1;
 }

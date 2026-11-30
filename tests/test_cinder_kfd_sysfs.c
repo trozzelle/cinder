@@ -9,6 +9,7 @@
 #include "cinder_kfd_sysfs.h"
 #include "cinder_wire.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(cond)                                                              \
 	do {                                                                     \
@@ -81,6 +83,11 @@ static int test_roundtrip_materialize(void)
 	CHECK(cinder_kfd_sysfs_encode(&facts, &blob, &blen) == 0);
 	CHECK(blob != NULL && blen > sizeof(struct cinder_lx_kfd_topology_resp));
 
+	struct cinder_lx_kfd_topology_resp resp_hdr;
+	memcpy(&resp_hdr, blob, sizeof(resp_hdr));
+	CHECK(resp_hdr.nfiles == 17);
+	CHECK(resp_hdr.gpu_id == 36736);
+
 	char dir[256] = {0};
 	uint32_t gpu_id = 0;
 	CHECK(cinder_kfd_sysfs_materialize(blob, blen, dir, sizeof(dir), &gpu_id) == 0);
@@ -88,15 +95,31 @@ static int test_roundtrip_materialize(void)
 	CHECK(strncmp(dir, "/tmp/cinder-sysfs-", 18) == 0);
 
 	char buf[2048];
+	/* 1. generation_id */
 	CHECK(read_file_str(dir, "class/kfd/kfd/topology/generation_id", buf, sizeof(buf)) > 0);
 	CHECK(strcmp(buf, "1\n") == 0);
 
+	/* 2. nodes/0/gpu_id */
+	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/0/gpu_id", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "0\n") == 0);
+
+	/* 3. nodes/0/properties */
 	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/0/properties", buf, sizeof(buf)) > 0);
 	CHECK(strstr(buf, "cpu_cores_count 24\n") != NULL);
+	CHECK(strstr(buf, "simd_count 0\n") != NULL);
+	CHECK(strstr(buf, "io_links_count 1\n") != NULL);
 
+	/* 4. nodes/0/io_links/0/properties */
+	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/0/io_links/0/properties", buf, sizeof(buf)) > 0);
+	CHECK(strstr(buf, "node_from 0\n") != NULL);
+	CHECK(strstr(buf, "node_to 1\n") != NULL);
+	CHECK(strstr(buf, "flags 6\n") != NULL);
+
+	/* 5. nodes/1/gpu_id */
 	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/1/gpu_id", buf, sizeof(buf)) > 0);
 	CHECK(strcmp(buf, "36736\n") == 0);
 
+	/* 6. nodes/1/properties */
 	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/1/properties", buf, sizeof(buf)) > 0);
 	CHECK(strstr(buf, "simd_count 128\n") != NULL);
 	CHECK(strstr(buf, "array_count 8\n") != NULL);
@@ -107,20 +130,41 @@ static int test_roundtrip_materialize(void)
 	CHECK(strstr(buf, "ctl_stack_size 28672\n") != NULL);
 	CHECK(strstr(buf, "eop_buffer_size 4096\n") != NULL);
 	CHECK(strstr(buf, "debug_memory_size 65536\n") != NULL);
+	CHECK(strstr(buf, "local_mem_size 34359738368\n") != NULL);
 
-	/* PCIe TB5 no-atomics flag (6) preserved on both IO links */
-	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/0/io_links/0/properties", buf, sizeof(buf)) > 0);
-	CHECK(strstr(buf, "flags 6\n") != NULL);
+	/* 7. nodes/1/io_links/0/properties */
 	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/1/io_links/0/properties", buf, sizeof(buf)) > 0);
+	CHECK(strstr(buf, "node_from 1\n") != NULL);
+	CHECK(strstr(buf, "node_to 0\n") != NULL);
 	CHECK(strstr(buf, "flags 6\n") != NULL);
 
-	/* IP discovery major/minor/rev */
+	/* 8. nodes/1/mem_banks/0/properties */
+	CHECK(read_file_str(dir, "class/kfd/kfd/topology/nodes/1/mem_banks/0/properties", buf, sizeof(buf)) > 0);
+	CHECK(strstr(buf, "heap_type 1\n") != NULL);
+	CHECK(strstr(buf, "size_in_bytes 34359738368\n") != NULL);
+	CHECK(strstr(buf, "width 256\n") != NULL);
+
+	/* 9-11. DRM memory totals */
+	CHECK(read_file_str(dir, "dev/char/226:128/device/mem_info_vram_total", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "34359738368\n") == 0);
+	CHECK(read_file_str(dir, "dev/char/226:128/device/mem_info_vis_vram_total", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "268435456\n") == 0);
+	CHECK(read_file_str(dir, "dev/char/226:128/device/mem_info_gtt_total", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "137438953472\n") == 0);
+
+	/* 12-17. GC (11) & SDMA (42) IP discovery major/minor/revision */
 	CHECK(read_file_str(dir, "dev/char/226:128/device/ip_discovery/die/0/11/0/major", buf, sizeof(buf)) > 0);
 	CHECK(strcmp(buf, "12\n") == 0);
+	CHECK(read_file_str(dir, "dev/char/226:128/device/ip_discovery/die/0/11/0/minor", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "0\n") == 0);
 	CHECK(read_file_str(dir, "dev/char/226:128/device/ip_discovery/die/0/11/0/revision", buf, sizeof(buf)) > 0);
 	CHECK(strcmp(buf, "1\n") == 0);
 	CHECK(read_file_str(dir, "dev/char/226:128/device/ip_discovery/die/0/42/0/major", buf, sizeof(buf)) > 0);
 	CHECK(strcmp(buf, "7\n") == 0);
+	CHECK(read_file_str(dir, "dev/char/226:128/device/ip_discovery/die/0/42/0/minor", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "0\n") == 0);
+	CHECK(read_file_str(dir, "dev/char/226:128/device/ip_discovery/die/0/42/0/revision", buf, sizeof(buf)) > 0);
+	CHECK(strcmp(buf, "1\n") == 0);
 
 	/* Cleanup removes temp directory completely */
 	cinder_kfd_sysfs_cleanup(dir);
@@ -233,15 +277,138 @@ static int test_malformed_and_traversal_rejected(void)
 	return 0;
 }
 
+/* Suite 4: Cleanup rejects path traversal, nested paths, and symlinks */
+static int test_cleanup_traversal_and_symlink_rejected(void)
+{
+	char victim_tmpl[] = "/tmp/cinder-victim-XXXXXX";
+	char *victim_dir = mkdtemp(victim_tmpl);
+	CHECK(victim_dir != NULL);
+
+	char victim_file[256];
+	snprintf(victim_file, sizeof(victim_file), "%s/keep.txt", victim_dir);
+	FILE *f = fopen(victim_file, "wb");
+	CHECK(f != NULL);
+	fputs("keep\n", f);
+	fclose(f);
+
+	char valid_tmpl[] = "/tmp/cinder-sysfs-XXXXXX";
+	char *valid_dir = mkdtemp(valid_tmpl);
+	CHECK(valid_dir != NULL);
+
+	char child_dir[256];
+	snprintf(child_dir, sizeof(child_dir), "%s/child", valid_dir);
+	CHECK(mkdir(child_dir, 0700) == 0);
+
+	/* Reject traversal and nested slash paths */
+	cinder_kfd_sysfs_cleanup("/tmp/cinder-sysfs-x/..");
+	cinder_kfd_sysfs_cleanup("/tmp/cinder-sysfs-a/b");
+	cinder_kfd_sysfs_cleanup("/tmp/cinder-sysfs-.");
+	cinder_kfd_sysfs_cleanup("/tmp/cinder-sysfs-..");
+	cinder_kfd_sysfs_cleanup(child_dir);
+
+	char escape_path[256];
+	const char *victim_base = strrchr(victim_dir, '/');
+	CHECK(victim_base != NULL);
+	snprintf(escape_path, sizeof(escape_path), "%s/..%s", valid_dir, victim_base);
+	cinder_kfd_sysfs_cleanup(escape_path);
+
+	struct stat st;
+	CHECK(stat(child_dir, &st) == 0 && S_ISDIR(st.st_mode));
+	CHECK(stat(victim_file, &st) == 0 && S_ISREG(st.st_mode));
+
+	/* Valid top-level /tmp/cinder-sysfs-* directory still cleans up properly */
+	cinder_kfd_sysfs_cleanup(valid_dir);
+	CHECK(lstat(valid_dir, &st) != 0 && errno == ENOENT);
+
+	/* Symlink at /tmp/cinder-sysfs-symlink-test must NOT delete target directory */
+	const char *sym_path = "/tmp/cinder-sysfs-symlink-test";
+	(void)unlink(sym_path);
+	CHECK(symlink(victim_dir, sym_path) == 0);
+
+	cinder_kfd_sysfs_cleanup(sym_path);
+	CHECK(lstat(sym_path, &st) == 0 && S_ISLNK(st.st_mode));
+	CHECK(stat(victim_dir, &st) == 0 && S_ISDIR(st.st_mode));
+	CHECK(stat(victim_file, &st) == 0 && S_ISREG(st.st_mode));
+
+	/* Clean up test fixtures */
+	CHECK(unlink(sym_path) == 0);
+	CHECK(unlink(victim_file) == 0);
+	CHECK(rmdir(victim_dir) == 0);
+	return 0;
+}
+
+static int count_cinder_sysfs_entries(void)
+{
+	DIR *d = opendir("/tmp");
+	if (!d)
+		return -1;
+	int count = 0;
+	struct dirent *de;
+	while ((de = readdir(d)) != NULL) {
+		if (strncmp(de->d_name, "cinder-sysfs-", 13) == 0)
+			count++;
+	}
+	closedir(d);
+	return count;
+}
+
+/* Suite 5: Mid-materialization failure rolls back with zero /tmp/cinder-sysfs-* residue */
+static int test_mid_materialize_failure_rollback(void)
+{
+	const char *p0 = "a/b";
+	const char *d0 = "regular-file\n";
+	const char *p1 = "a/b/c";
+	const char *d1 = "cannot-mkdir-under-file\n";
+
+	size_t p0_len = strlen(p0), d0_len = strlen(d0);
+	size_t p1_len = strlen(p1), d1_len = strlen(d1);
+
+	uint8_t raw[512];
+	struct cinder_lx_kfd_topology_resp hdr = { .nfiles = 2, .gpu_id = 99 };
+	struct cinder_sysfs_entry_hdr e0 = {
+		.path_len = (uint16_t)p0_len,
+		.data_len = (uint16_t)d0_len,
+	};
+	struct cinder_sysfs_entry_hdr e1 = {
+		.path_len = (uint16_t)p1_len,
+		.data_len = (uint16_t)d1_len,
+	};
+
+	uint8_t *cur = raw;
+	memcpy(cur, &hdr, sizeof(hdr)); cur += sizeof(hdr);
+	memcpy(cur, &e0, sizeof(e0));   cur += sizeof(e0);
+	memcpy(cur, p0, p0_len);        cur += p0_len;
+	memcpy(cur, d0, d0_len);        cur += d0_len;
+	memcpy(cur, &e1, sizeof(e1));   cur += sizeof(e1);
+	memcpy(cur, p1, p1_len);        cur += p1_len;
+	memcpy(cur, d1, d1_len);        cur += d1_len;
+	size_t total = (size_t)(cur - raw);
+
+	int before = count_cinder_sysfs_entries();
+	CHECK(before >= 0);
+
+	char dir[256] = {0};
+	errno = 0;
+	CHECK(cinder_kfd_sysfs_materialize(raw, total, dir, sizeof(dir), NULL) == -1);
+	CHECK(errno == ENOTDIR);
+	CHECK(dir[0] == '\0');
+
+	int after = count_cinder_sysfs_entries();
+	CHECK(after == before);
+	return 0;
+}
+
 int main(void)
 {
 	struct {
 		const char *name;
 		int (*fn)(void);
 	} suites[] = {
-		{ "roundtrip_materialize",         test_roundtrip_materialize },
-		{ "normalize_defaults",            test_normalize_defaults },
-		{ "malformed_traversal_rejected",  test_malformed_and_traversal_rejected },
+		{ "roundtrip_materialize",           test_roundtrip_materialize },
+		{ "normalize_defaults",              test_normalize_defaults },
+		{ "malformed_traversal_rejected",    test_malformed_and_traversal_rejected },
+		{ "cleanup_traversal_and_symlink",   test_cleanup_traversal_and_symlink_rejected },
+		{ "mid_materialize_rollback",        test_mid_materialize_failure_rollback },
 	};
 
 	for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

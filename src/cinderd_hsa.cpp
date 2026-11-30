@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <rt/compute.h>
 #include <rt/dispatch.h>
@@ -86,8 +87,6 @@ struct HsaQueueRec {
 	uint64_t             metadata_va = 0;
 	uint64_t             storage_va  = 0;
 	uint32_t             packets     = 0;
-	uint64_t             last_db     = 0;
-	bool                 published   = false;
 };
 
 } // namespace
@@ -111,18 +110,6 @@ struct cinder_hsa_client {
 };
 
 namespace {
-
-void peer_reply_simple(struct cinder_peer *peer, uint16_t op, uint32_t req_id,
-		       int32_t status, const void *payload, uint32_t payload_len)
-{
-	cinder_reply_spec rs{};
-	rs.op        = op;
-	rs.req_id    = req_id;
-	rs.status    = status;
-	rs.part0     = payload;
-	rs.part0_len = payload_len;
-	(void)cinder_peer_reply(peer, &rs);
-}
 
 int scratch_allocate(cinder_hsa_client *c, HsaQueueRec &q, amd_queue_t &m, uint32_t lane_bytes)
 {
@@ -268,7 +255,7 @@ void handle_hsa_info(cinder_hsa_client *c, uint32_t req_id)
 	struct cinder_kfd_device_facts facts{};
 	int fr = cinderd_device_snapshot_facts(&facts);
 	if (fr != 0) {
-		peer_reply_simple(c->peer, CINDER_OP_HSA_INFO, req_id, fr, nullptr, 0);
+		(void)cinder_peer_reply_simple(c->peer, CINDER_OP_HSA_INFO, req_id, fr, nullptr, 0);
 		return;
 	}
 
@@ -338,7 +325,7 @@ void handle_hsa_info(cinder_hsa_client *c, uint32_t req_id)
 		std::memcpy(resp.device_spec_words, &w, sizeof(w));
 	}
 
-	peer_reply_simple(c->peer, CINDER_OP_HSA_INFO, req_id, 0,
+	(void)cinder_peer_reply_simple(c->peer, CINDER_OP_HSA_INFO, req_id, 0,
 			  &resp, sizeof(resp));
 }
 
@@ -399,7 +386,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 	cinder_hsa_client *c = ensure_hsa_client(peer, slot, peer_pid, peer_comm, &err);
 	if (!c) {
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-			peer_reply_simple(peer, hdr->op, hdr->req_id,
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
 					  err ? err : -CINDER_LX_ENODEV, nullptr, 0);
 		return;
 	}
@@ -411,13 +398,13 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 
 	case CINDER_OP_HSA_SET_WINDOW: {
 		if (hdr->payload_len < sizeof(cinder_hsa_set_window_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_set_window_req req{};
 		std::memcpy(&req, payload, sizeof(req));
 		int r = rt_kfd_session_set_window(c->session, req.base, req.size);
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
@@ -426,7 +413,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		struct rt_compute_memory_usage mem{};
 		int r = cctx ? rt_compute_memory_usage(cctx, &mem) : -CINDER_LX_ENODEV;
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 		struct cinder_bridge_stats st{};
@@ -438,13 +425,13 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		resp.free_bytes     = mem.free_bytes;
 		resp.gtt_pool_bytes = st.dart_pool_bytes;
 		resp.gtt_used_bytes = st.dart_used_bytes;
-		peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_HSA_BO_ALLOC: {
 		if (hdr->payload_len < sizeof(cinder_hsa_bo_alloc_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_alloc_req req{};
@@ -452,7 +439,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		if (req.size == 0 || (req.domain != CINDER_HSA_DOMAIN_GTT &&
 				      req.domain != CINDER_HSA_DOMAIN_VRAM &&
 				      req.domain != CINDER_HSA_DOMAIN_VRAM_HOSTABLE)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 
@@ -466,14 +453,14 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 					in_window ? RT_KFD_PLACE_WINDOW : RT_KFD_PLACE_PRIVATE,
 					&bo);
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 		struct rt_kfd_bo_info bi{};
 		r = rt_kfd_bo_info(c->session, bo, &bi);
 		if (r != 0) {
 			(void)rt_kfd_bo_free(c->session, bo);
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 
@@ -485,7 +472,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 				int32_t err_code = ext.err ? ext.err : (r ? r : -CINDER_LX_EFAULT);
 				cinder_extents_destroy(&ext);
 				(void)rt_kfd_bo_free(c->session, bo);
-				peer_reply_simple(peer, hdr->op, hdr->req_id, err_code, nullptr, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err_code, nullptr, 0);
 				return;
 			}
 		}
@@ -523,14 +510,14 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 				c->bos.erase(handle);
 			}
 			(void)rt_kfd_bo_free(c->session, bo);
-			peer_reply_simple(peer, hdr->op, hdr->req_id, sr, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, sr, nullptr, 0);
 		}
 		return;
 	}
 
 	case CINDER_OP_HSA_BO_FREE: {
 		if (hdr->payload_len < sizeof(cinder_hsa_bo_free_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_free_req req{};
@@ -545,23 +532,23 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			}
 		}
 		if (!bo) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		int r = rt_kfd_bo_free(c->session, bo);
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
 	case CINDER_OP_HSA_BO_READ: {
 		if (hdr->payload_len < sizeof(cinder_hsa_bo_read_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_read_req req{};
 		std::memcpy(&req, payload, sizeof(req));
 		if (req.size > CINDER_MAX_PAYLOAD_BYTES) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_E2BIG, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_E2BIG, nullptr, 0);
 			return;
 		}
 		struct rt_kfd_bo *bo = nullptr;
@@ -571,27 +558,27 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			if (it != c->bos.end()) bo = it->second.bo;
 		}
 		if (!bo) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		std::vector<uint8_t> buf(req.size);
 		int r = rt_kfd_bo_read(c->session, bo, req.offset, buf.data(), buf.size());
 		if (r != 0)
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		else
-			peer_reply_simple(peer, hdr->op, hdr->req_id, 0, buf.data(), uint32_t(buf.size()));
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, buf.data(), uint32_t(buf.size()));
 		return;
 	}
 
 	case CINDER_OP_HSA_BO_WRITE: {
 		if (hdr->payload_len < sizeof(cinder_hsa_bo_write_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_write_req req{};
 		std::memcpy(&req, payload, sizeof(req));
 		if (hdr->payload_len - sizeof(req) < req.size) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		struct rt_kfd_bo *bo = nullptr;
@@ -601,17 +588,17 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			if (it != c->bos.end()) bo = it->second.bo;
 		}
 		if (!bo) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		int r = rt_kfd_bo_write(c->session, bo, req.offset, payload + sizeof(req), size_t(req.size));
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
 	case CINDER_OP_HSA_BO_COPY: {
 		if (hdr->payload_len < sizeof(cinder_hsa_bo_copy_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_copy_req req{};
@@ -625,11 +612,11 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			if (id != c->bos.end()) dst = id->second.bo;
 		}
 		if (!src || !dst) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		int r = rt_kfd_bo_copy(c->session, src, req.src_offset, dst, req.dst_offset, req.size);
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
@@ -644,13 +631,13 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		struct rt_compute_ctx *cctx = cinderd_device_compute_ctx();
 		uint64_t seq = 0;
 		int r = cctx ? rt_compute_cache_sync(cctx, timeout_us, &seq) : -CINDER_LX_ENODEV;
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
 	case CINDER_OP_HSA_QUEUE_CREATE: {
 		if (hdr->payload_len < sizeof(cinder_hsa_queue_create_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_queue_create_req req{};
@@ -658,7 +645,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		if (req.packets < kDefaultMinPackets || req.packets > kDefaultMaxPackets ||
 		    (req.packets & (req.packets - 1)) != 0 ||
 		    req.ring_handle == req.metadata_handle) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 
@@ -668,7 +655,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			auto ir = c->bos.find(req.ring_handle);
 			auto im = c->bos.find(req.metadata_handle);
 			if (ir == c->bos.end() || im == c->bos.end()) {
-				peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 				return;
 			}
 			ring_rec = ir->second;
@@ -679,14 +666,14 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		    meta_rec.domain != CINDER_HSA_DOMAIN_GTT ||
 		    ring_rec.size < uint64_t(req.packets) * 64u ||
 		    meta_rec.size < sizeof(amd_queue_t)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 
 		amd_queue_t m{};
 		int r = rt_kfd_bo_read(c->session, meta_rec.bo, 0, &m, sizeof(m));
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 
@@ -730,7 +717,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		if (r != 0) {
 			if (q.scratch) (void)rt_kfd_bo_free(c->session, q.scratch);
 			if (q.storage) (void)rt_kfd_bo_free(c->session, q.storage);
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 
@@ -741,14 +728,14 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			c->queues[qh] = q;
 		}
 		cinder_hsa_queue_create_resp resp{ .queue_handle = qh };
-		peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_HSA_QUEUE_KICK: {
 		if (hdr->payload_len < sizeof(cinder_hsa_queue_kick_req)) {
 			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-				peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_queue_kick_req req{};
@@ -762,20 +749,20 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		}
 		if (!kq) {
 			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-				peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		int r = rt_kfd_queue_kick_nowait(c->session, kq, req.packet_index);
 		if (r == -CINDER_LX_EAGAIN)
 			r = rt_kfd_queue_kick(c->session, kq, req.packet_index);
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
 	case CINDER_OP_HSA_QUEUE_SERVICE: {
 		if (hdr->payload_len < sizeof(cinder_hsa_queue_service_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_queue_service_req req{};
@@ -791,14 +778,14 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 				(fault.read_only   ? 4u : 0u) |
 				(fault.no_execute  ? 8u : 0u) |
 				(fault.imprecise   ? 16u : 0u);
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EFAULT, &resp, sizeof(resp));
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EFAULT, &resp, sizeof(resp));
 			return;
 		}
 
 		std::lock_guard<std::mutex> lk(c->lock);
 		auto it = c->queues.find(req.queue_handle);
 		if (it == c->queues.end()) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		HsaQueueRec &q = it->second;
@@ -806,13 +793,13 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		int r = rt_kfd_bo_read(c->session, q.storage, kAQLInactiveOffset + 8, &inactive, 8);
 		if (r != 0 || inactive == 0) {
 			resp.inactive_value = inactive;
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, &resp, sizeof(resp));
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, &resp, sizeof(resp));
 			return;
 		}
 
 		if (!(inactive & 0x401u) || (inactive & ~uint64_t(0x401u))) {
 			resp.inactive_value = inactive;
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOEXEC, &resp, sizeof(resp));
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOEXEC, &resp, sizeof(resp));
 			return;
 		}
 
@@ -845,13 +832,13 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			}
 		}
 		resp.inactive_value = inactive;
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_HSA_QUEUE_DESTROY: {
 		if (hdr->payload_len < sizeof(cinder_hsa_queue_destroy_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_queue_destroy_req req{};
@@ -868,7 +855,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			}
 		}
 		if (!found) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		int r = rt_kfd_queue_destroy(c->session, q.queue);
@@ -876,7 +863,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			if (q.scratch) (void)rt_kfd_bo_free(c->session, q.scratch);
 			if (q.storage) (void)rt_kfd_bo_free(c->session, q.storage);
 		}
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
@@ -884,7 +871,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		struct rt_kfd_event ev{};
 		int r = rt_kfd_event_create(c->session, &ev);
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 		cinder_hsa_event_create_resp resp{
@@ -892,49 +879,50 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			.trigger    = ev.trigger,
 			.mailbox_va = ev.mailbox_va,
 		};
-		peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_HSA_EVENT_DESTROY: {
 		if (hdr->payload_len < sizeof(cinder_hsa_event_id_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_event_id_req req{};
 		std::memcpy(&req, payload, sizeof(req));
 		int r = rt_kfd_event_destroy(c->session, req.id);
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
 	case CINDER_OP_HSA_EVENT_SET: {
 		if (hdr->payload_len < sizeof(cinder_hsa_event_id_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_event_id_req req{};
 		std::memcpy(&req, payload, sizeof(req));
 		int r = rt_kfd_event_set(c->session, req.id);
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 		return;
 	}
 
 	case CINDER_OP_HSA_EVENT_WAIT: {
 		if (hdr->payload_len < sizeof(cinder_hsa_event_wait_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_event_wait_req req{};
 		std::memcpy(&req, payload, sizeof(req));
-		if (req.count == 0 || req.count > RT_KFD_WAIT_EVENTS_MAX) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+		if (req.count == 0 || req.count > RT_KFD_WAIT_EVENTS_MAX ||
+		    req.count > (sizeof(req.ids) / sizeof(req.ids[0]))) {
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		struct rt_kfd_wait *w = nullptr;
 		int r = rt_kfd_wait_begin(c->session, req.ids, req.count, int(req.all), req.timeout_ms, &w);
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 
@@ -942,7 +930,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			std::lock_guard<std::mutex> lk(c->wait_lock);
 			if (c->closing) {
 				rt_kfd_wait_cancel(w);
-				peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ESHUTDOWN, nullptr, 0);
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ESHUTDOWN, nullptr, 0);
 				return;
 			}
 			c->active_waits++;
@@ -954,7 +942,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			uint32_t wres = 0;
 			int wr = rt_kfd_wait_run(w, &wres);
 			cinder_hsa_event_wait_resp resp{ .result = wres, .reserved = 0 };
-			peer_reply_simple(peer, op, req_id, wr, &resp, sizeof(resp));
+			(void)cinder_peer_reply_simple(peer, op, req_id, wr, &resp, sizeof(resp));
 			{
 				std::lock_guard<std::mutex> lk(c->wait_lock);
 				c->active_waits--;
@@ -978,7 +966,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 				(fault.no_execute  ? 4u : 0u) |
 				(fault.imprecise   ? 8u : 0u);
 		}
-		peer_reply_simple(peer, hdr->op, hdr->req_id, r < 0 ? r : 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r < 0 ? r : 0, &resp, sizeof(resp));
 		return;
 	}
 
@@ -986,7 +974,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		struct rt_kfd_hdp_flush hdp{};
 		int r = rt_kfd_session_hdp_flush(c->session, &hdp);
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bar_enable_resp resp{};
@@ -996,13 +984,13 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		resp.bar_offset   = hdp.bar_offset;
 		resp.bytes        = hdp.bytes;
 		resp.visible_vram = hdp.visible_vram;
-		peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 		return;
 	}
 
 	case CINDER_OP_HSA_BO_MAP_CPU: {
 		if (hdr->payload_len < sizeof(cinder_hsa_bo_map_cpu_req)) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_EINVAL, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_map_cpu_req req{};
@@ -1014,12 +1002,12 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 			if (it != c->bos.end()) bo = it->second.bo;
 		}
 		if (!bo) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOENT, nullptr, 0);
 			return;
 		}
 		int r = rt_kfd_bo_make_cpu_visible(c->session, bo);
 		if (r != 0) {
-			peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r, nullptr, 0);
 			return;
 		}
 		cinder_extents ext;
@@ -1034,7 +1022,7 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		if (r != 0 || ext.err != 0 || ext.count == 0) {
 			int32_t err_code = ext.err ? ext.err : (r ? r : -CINDER_LX_EINVAL);
 			cinder_extents_destroy(&ext);
-			peer_reply_simple(peer, hdr->op, hdr->req_id, err_code, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, err_code, nullptr, 0);
 			return;
 		}
 		cinder_hsa_bo_map_cpu_resp resp{ ext.count, 0 };
@@ -1046,14 +1034,16 @@ extern "C" void cinderd_hsa_handle(struct cinder_peer *peer,
 		rs.part0_len = sizeof(resp);
 		rs.part1     = ext.items;
 		rs.part1_len = ext.count * uint32_t(sizeof(*ext.items));
-		(void)cinder_peer_reply(peer, &rs);
+		int32_t sr = cinder_peer_reply(peer, &rs);
 		cinder_extents_destroy(&ext);
+		if (sr != 0)
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, sr, nullptr, 0);
 		return;
 	}
 
 	default:
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
-			peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, nullptr, 0);
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, nullptr, 0);
 		return;
 	}
 }

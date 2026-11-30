@@ -7,9 +7,11 @@
 
 #include "cinder_gpu_host.h"
 
+#include <errno.h>
 #include <execinfo.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,14 +36,70 @@ struct cinder_gpu_host {
 	struct pci_dev   *pdev;
 	uint64_t          klog_cur;
 	bool              bootstrapped;
+	bool              log_klog_events;
 	bool              crash_handlers_installed;
 	struct sigaction  prev_segv;
 	struct sigaction  prev_bus;
 	struct sigaction  prev_abrt;
 };
 
-static struct cinder_gpu_host *g_active_host = NULL;
-static atomic_bool             g_in_crash_handler = false;
+static _Atomic(struct cinder_gpu_host *) g_active_host = NULL;
+static atomic_bool                       g_in_crash_handler = false;
+
+static void write_all_stderr(const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	while (len > 0) {
+		ssize_t n = write(STDERR_FILENO, p, len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
+}
+
+static void write_str_stderr(const char *s)
+{
+	if (!s)
+		return;
+	size_t n = 0;
+	while (s[n] != '\0')
+		n++;
+	write_all_stderr(s, n);
+}
+
+static void write_dec_stderr(int v)
+{
+	char tmp[24];
+	size_t pos = sizeof(tmp);
+	unsigned int mag = (v < 0) ? (0u - (unsigned int)v) : (unsigned int)v;
+	do {
+		tmp[--pos] = (char)('0' + (mag % 10u));
+		mag /= 10u;
+	} while (mag > 0);
+	if (v < 0)
+		tmp[--pos] = '-';
+	write_all_stderr(tmp + pos, sizeof(tmp) - pos);
+}
+
+static void write_hex_stderr(uintptr_t v)
+{
+	static const char hex[] = "0123456789abcdef";
+	char tmp[2 + sizeof(uintptr_t) * 2];
+	size_t pos = sizeof(tmp);
+	do {
+		tmp[--pos] = hex[v & 0xfu];
+		v >>= 4;
+	} while (v > 0);
+	tmp[--pos] = 'x';
+	tmp[--pos] = '0';
+	write_all_stderr(tmp + pos, sizeof(tmp) - pos);
+}
 
 static void dump_klog_cursor(uint64_t *cursor)
 {
@@ -56,6 +114,20 @@ static void dump_klog_cursor(uint64_t *cursor)
 			break;
 	}
 	fflush(stderr);
+}
+
+static void dump_klog_cursor_async_safe(uint64_t *cursor)
+{
+	static char buf[LINUXU_KLOG_CAPACITY];
+	uint64_t end = 0;
+	for (;;) {
+		size_t n = klog_read(cursor, buf, sizeof(buf), &end);
+		if (n == 0)
+			break;
+		write_all_stderr(buf, n);
+		if (*cursor >= end)
+			break;
+	}
 }
 
 static void host_klog_event_sink(const char *text)
@@ -73,18 +145,26 @@ static void host_crash_handler(int sig, siginfo_t *si, void *uap)
 	if (atomic_exchange(&g_in_crash_handler, true))
 		_exit(128 + sig);
 
-	struct cinder_gpu_host *h = g_active_host;
+	struct cinder_gpu_host *h =
+		atomic_load_explicit(&g_active_host, memory_order_acquire);
 	const char *tag = (h && h->tag[0]) ? h->tag : "cinder";
-	fprintf(stderr, "\n=== %s CRASH: signal %d si_code=%d fault_addr=%p ===\n",
-		tag, sig, si ? si->si_code : 0, si ? si->si_addr : NULL);
+	write_str_stderr("\n=== ");
+	write_str_stderr(tag);
+	write_str_stderr(" CRASH: signal ");
+	write_dec_stderr(sig);
+	write_str_stderr(" si_code=");
+	write_dec_stderr(si ? si->si_code : 0);
+	write_str_stderr(" fault_addr=");
+	write_hex_stderr(si ? (uintptr_t)si->si_addr : 0u);
+	write_str_stderr(" ===\n");
 	void *frames[32];
 	int nf = backtrace(frames, 32);
 	backtrace_symbols_fd(frames, nf, STDERR_FILENO);
 	if (h) {
-		fprintf(stderr, "\n=== klog up to crash ===\n");
-		dump_klog_cursor(&h->klog_cur);
+		write_str_stderr("\n=== klog up to crash ===\n");
+		dump_klog_cursor_async_safe(&h->klog_cur);
 	}
-	cinder_bridge_close();
+	cinder_bridge_crash_cleanup_async_safe();
 	_exit(128 + sig);
 }
 
@@ -121,14 +201,18 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 			 struct cinder_gpu_host **out,
 			 struct cinder_gpu_host_open_info *info_out)
 {
-	if (!out || g_active_host != NULL)
-		return -1;
-	*out = NULL;
-
 	struct cinder_gpu_host_open_info local_info;
 	memset(&local_info, 0, sizeof(local_info));
 	local_info.boot_rc  = -1;
 	local_info.probe_rc = -1;
+	if (info_out)
+		*info_out = local_info;
+
+	if (!out)
+		return -1;
+	*out = NULL;
+	if (atomic_load_explicit(&g_active_host, memory_order_acquire) != NULL)
+		return -1;
 
 	struct cinder_gpu_host_config eff;
 	if (cfg) {
@@ -143,7 +227,13 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 	if (!host)
 		return -1;
 	snprintf(host->tag, sizeof(host->tag), "%s", tag);
-	g_active_host = host;
+	struct cinder_gpu_host *expected = NULL;
+	if (!atomic_compare_exchange_strong_explicit(&g_active_host, &expected, host,
+						     memory_order_acq_rel,
+						     memory_order_acquire)) {
+		free(host);
+		return -1;
+	}
 
 	/* 1. Install fatal + BAR0-trapping signal handlers before touching BAR0 */
 	if (eff.install_crash_handlers) {
@@ -184,8 +274,10 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 	local_info.pp_feature_mask = amdgpu_pp_feature_mask;
 
 	/* 6. Wire klog event sink & cursor */
-	if (eff.log_klog_events)
+	if (eff.log_klog_events) {
 		klog_set_event_sink(host_klog_event_sink);
+		host->log_klog_events = true;
+	}
 	host->klog_cur = 0;
 
 	/* 7. Register embedded Linux firmware images */
@@ -226,9 +318,14 @@ err_rdev:
 err_bridge:
 	cinder_bridge_close();
 err_handlers:
+	if (host->log_klog_events) {
+		klog_set_event_sink(NULL);
+		host->log_klog_events = false;
+	}
 	if (info_out)
 		*info_out = local_info;
-	g_active_host = NULL;
+	if (atomic_load_explicit(&g_active_host, memory_order_acquire) == host)
+		atomic_store_explicit(&g_active_host, NULL, memory_order_release);
 	restore_crash_handlers(host);
 	free(host);
 	return -1;
@@ -260,8 +357,12 @@ void cinder_gpu_host_close(struct cinder_gpu_host *host)
 		host->rdev = NULL;
 	}
 	cinder_bridge_close();
-	if (g_active_host == host)
-		g_active_host = NULL;
+	if (host->log_klog_events) {
+		klog_set_event_sink(NULL);
+		host->log_klog_events = false;
+	}
+	if (atomic_load_explicit(&g_active_host, memory_order_acquire) == host)
+		atomic_store_explicit(&g_active_host, NULL, memory_order_release);
 	restore_crash_handlers(host);
 	free(host);
 }

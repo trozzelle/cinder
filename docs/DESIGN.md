@@ -77,7 +77,7 @@ Stage 1a ran in a single standalone process (`cinder_compute_smoke`) that initia
 - **One client context per connection:** A connection lazily creates at most one `struct rt_lx_client` (on first `CINDER_OP_LX_*` call) and/or one `struct rt_kfd_session` (on first `CINDER_OP_HSA_*` call), tagged with the peer's PID (`LOCAL_PEERPID`) and process name for diagnostics.
 - **Non-blocking multiplexed RPC:** Each connection has a dedicated reader thread and a mutex-guarded writer. Non-sleeping calls (`!mlg_lx_cmd_sleeps()`, `HSA_QUEUE_KICK`, metadata queries) execute inline; sleeping calls (`rt_lx_ioctl_async`, `rt_lx_op_async`, `HSA_BO_COPY`, `HSA_EVENT_WAIT`) run on `linuxu` worker threads or a bounded connection worker pool and write their reply tagged with `req_id` when complete. Multiple client threads can share one socket cleanly without head-of-line blocking on fence/event waits.
 - **Crash teardown without GPU reset:** On peer `EOF` or socket error, `cinderd` closes the fd, tears down any `rt_kfd_session` (`rt_kfd_session_close`, freeing its queues, BOs, and events), and calls `rt_lx_client_retire()` (which cancels blocking waits, drains async workers, unmaps client VMAs, and runs DRM `postclose` / KFD process release). Other connected clients and the live `amdgpu` instance continue undisturbed.
-- **Clean daemon shutdown:** On `SIGINT`/`SIGTERM`, stop accepting new connections, close active client sockets, call `rt_lx_retire_drain()`, stop the IH-ring poller, run `amdgpu_pci_remove` + `linuxu_driver_shutdown`, and call `cinder_bridge_close()`. The Apple-signed `.dext` is never killed or restarted.
+- **Clean daemon shutdown:** On `SIGINT`/`SIGTERM`, stop accepting new connections, close active client sockets, call `rt_lx_retire_drain()`, run `linuxu_driver_shutdown()` (`amdgpu_pci_remove`) before stopping the IH-ring poller (`cinder_bridge_stop_irq_poller()`), and call `cinder_bridge_close()`. The Apple-signed `.dext` is never killed or restarted.
 
 ---
 
@@ -170,7 +170,7 @@ Directly serves `mac_hsa::Connection` (`hsa/src/transport.h`) without duplicatin
 | `HSA_EVENT_CREATE` / `SET` / `WAIT` / `DESTROY` | Interrupt-driven HSA signal waits backed by IH-ring poller | `rt_kfd_event_*()` |
 | `HSA_FAULT_QUERY` / `BAR_ENABLE` | Query GPUVM faults and BAR0/BAR5 HDP kernarg write geometry | `rt_kfd_session_*()` |
 
-**Client library (`transport_cinder.cpp`):** Implements `mac_hsa::Connection` and `mac_hsa::discover()` over `cinderd`, declining `directDoorbell()` and `enableBarWrites()` so `libhsa-runtime64.dylib` automatically routes kicks through `HSA_QUEUE_KICK` and data movement through zero-copy GTT + SDMA `copyBuffers()`.
+**Client library (`transport_cinder.cpp`):** Implements `mac_hsa::Connection` and `mac_hsa::discover()` over `cinderd`, declining `directDoorbell()` so `libhsa-runtime64.dylib` routes kicks through `HSA_QUEUE_KICK`, while `enableBarWrites()` maps BAR5 HDP flush registers and `mapBufferForCPU()` maps BAR0 visible VRAM through the shared **BAR Fault Trap** (`cinder_bar_trap.c`).
 
 ---
 

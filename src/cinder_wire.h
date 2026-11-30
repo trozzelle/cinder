@@ -630,6 +630,11 @@ int32_t cinder_peer_serve(int fd,
  *    pre-send slab/bounds error. */
 int32_t cinder_peer_reply(struct cinder_peer *peer, const struct cinder_reply_spec *spec);
 
+/* 7b. Convenience wrapper around cinder_peer_reply() for single-part replies without slabs. */
+int32_t cinder_peer_reply_simple(struct cinder_peer *peer, uint16_t op,
+				 uint32_t req_id, int32_t status,
+				 const void *payload, uint32_t payload_len);
+
 /* 8. Thread-safe, idempotent cancellation (marks closed + shutdown(fd, SHUT_RDWR)). */
 void cinder_peer_shutdown(struct cinder_peer *peer);
 
@@ -646,7 +651,7 @@ struct cinder_client_opts {
 	const char *sock_path;      /* NULL/empty -> $CINDER_SOCKET or CINDER_DEFAULT_SOCK_PATH */
 	int         adopted_fd;     /* used only when flags & CINDER_CLIENT_ADOPT_FD */
 	uint32_t    flags;          /* CINDER_CLIENT_* bitmask */
-	uint32_t    timeout_ms;     /* > 0: SO_RCVTIMEO & SO_SNDTIMEO */
+	uint32_t    timeout_ms;     /* > 0: SO_RCVTIMEO/SO_SNDTIMEO (sync) or per-call wait/SO_SNDTIMEO (async) */
 	uint32_t    sock_buf_bytes; /* 0: 4 MiB (async) or OS default (sync) */
 };
 
@@ -698,6 +703,12 @@ int32_t cinder_client_call(struct cinder_client *cli, uint16_t op,
 			   const void *req, uint32_t req_len,
 			   void *resp, uint32_t resp_len);
 
+/* 11b. Zero-malloc BAR MMIO read/write helper over CINDER_OP_LX_BAR_RW.
+ *      Writes use CINDER_FLAG_NOREPLY; returns 0 on success or -1 on failure. */
+int     cinder_client_bar_rw(struct cinder_client *cli, uint32_t bar,
+			     uint64_t offset, uint32_t width,
+			     bool is_write, uint64_t *val);
+
 /* 12. One-shot sync RPC (connect -> call -> close) with timeout, no reader thread. */
 int32_t cinder_rpc_once(const char *sock_path, uint32_t timeout_ms, uint16_t op,
 			const void *req, uint32_t req_len,
@@ -711,8 +722,8 @@ int32_t cinder_client_map(struct cinder_client *cli,
 /* 14. True once the client transport has disconnected or hit a fatal framing error. */
 bool cinder_client_is_gone(const struct cinder_client *cli);
 
-/* 15. Shut down socket, wake waiters with -CINDER_LX_ENODEV, join reader thread,
- *     close cached slab fds, and free client. Safe with cli == NULL. */
+/* 15. Mark closing, wake waiters with -CINDER_LX_ENODEV, shut down socket, join reader thread,
+ *     wait for active callers to drain, close cached slab fds, and free client. Safe with NULL. */
 void cinder_client_close(struct cinder_client *cli);
 
 #ifdef __cplusplus

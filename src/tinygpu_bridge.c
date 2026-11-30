@@ -9,7 +9,6 @@
 
 #include "cinder_bar_trap.h"
 #include "cinder_slab_pool.h"
-#include "cinder_wire.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
@@ -71,8 +70,6 @@ typedef struct __attribute__((packed)) {
 } tgpu_resp_t;
 
 #define CINDER_PAGE_SIZE      CINDER_SLAB_PAGE_SIZE
-CINDER_STATIC_ASSERT(CINDER_SLAB_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
-		     "CINDER_SLAB_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
 #define CINDER_MAX_VMAPS      1024
 #define CINDER_BAR0_SYNTH_VA  0x0000600000000000ULL
 #define TINYGPU_BIN_PATH      "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"
@@ -129,7 +126,8 @@ struct vmap_record {
 
 static pthread_mutex_t g_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             g_sock = -1;
-static pid_t           g_server_pid = -1;
+static _Atomic pid_t   g_server_pid = -1;
+static atomic_bool     g_sock_path_ready = false;
 static char            g_sock_path[128];
 
 static struct bar_info_rec g_bars[6];
@@ -317,6 +315,12 @@ static int tinygpu_alloc_dart_slab(void *ctx, size_t slab_size,
 	}
 
 	size_t mapped_sz = (size_t)resp.resp0;
+	if (mapped_sz < CINDER_PAGE_SIZE) {
+		fprintf(stderr, "[cinder] CMD_MAP_SYSMEM_FD returned undersized slab (%zu bytes)\n",
+			mapped_sz);
+		close(shm_fd);
+		return -1;
+	}
 	void *ptr = mmap(NULL, mapped_sz, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
 	if (ptr == MAP_FAILED) {
 		perror("[cinder] mmap(sysmem shm_fd)");
@@ -493,6 +497,10 @@ static int bar0_trap_mmio(void *ctx, uint32_t bar, uint64_t offset,
 			  uint32_t width, bool is_write, uint64_t *val)
 {
 	(void)ctx;
+	if (!val || bar >= 6 || !g_bars[bar].present ||
+	    (width != 1 && width != 2 && width != 4 && width != 8) ||
+	    offset > g_bars[bar].size || width > g_bars[bar].size - offset)
+		return -1;
 	if (is_write) {
 		if (rpc_mmio_write(bar, offset, val, width) != 0)
 			return -1;
@@ -520,7 +528,8 @@ int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
 		return 0;
 
 	uint64_t off = (uint64_t)(fault - CINDER_BAR0_SYNTH_VA);
-	if (cinder_bar_handle_ucontext(uc, 0u, off, bar0_trap_mmio, NULL))
+	if (cinder_bar_handle_ucontext_bounded(uc, 0u, off, g_bars[0].size - off,
+					       bar0_trap_mmio, NULL))
 		return 1;
 
 	_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
@@ -841,18 +850,21 @@ static int spawn_and_connect_tinygpu(void)
 {
 	snprintf(g_sock_path, sizeof(g_sock_path), "/tmp/cinder-tinygpu-%d.sock", (int)getpid());
 	unlink(g_sock_path);
+	atomic_store_explicit(&g_sock_path_ready, true, memory_order_release);
 
 	char *argv[] = { (char *)TINYGPU_BIN_PATH, (char *)"server", g_sock_path, NULL };
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
 	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-	int rc = posix_spawn(&g_server_pid, TINYGPU_BIN_PATH, &fa, NULL, argv, environ);
+	pid_t child_pid = -1;
+	int rc = posix_spawn(&child_pid, TINYGPU_BIN_PATH, &fa, NULL, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	if (rc != 0) {
 		fprintf(stderr, "[cinder] posix_spawn(%s) failed: %s\n", TINYGPU_BIN_PATH, strerror(rc));
 		return -1;
 	}
+	atomic_store_explicit(&g_server_pid, child_pid, memory_order_release);
 
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (fd < 0)
@@ -1074,13 +1086,24 @@ void cinder_bridge_close(void)
 		g_slab_pool = NULL;
 	}
 
-	if (g_server_pid > 0) {
-		kill(g_server_pid, SIGTERM);
-		waitpid(g_server_pid, NULL, 0);
-		g_server_pid = -1;
+	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
+	if (pid > 0) {
+		kill(pid, SIGTERM);
+		waitpid(pid, NULL, 0);
 	}
+	atomic_store_explicit(&g_sock_path_ready, false, memory_order_release);
 	if (g_sock_path[0]) {
 		unlink(g_sock_path);
 		g_sock_path[0] = '\0';
 	}
+}
+
+void cinder_bridge_crash_cleanup_async_safe(void)
+{
+	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
+	if (pid > 0)
+		(void)kill(pid, SIGTERM);
+	if (atomic_exchange_explicit(&g_sock_path_ready, false, memory_order_acq_rel) &&
+	    g_sock_path[0])
+		(void)unlink(g_sock_path);
 }

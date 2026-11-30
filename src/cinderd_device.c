@@ -30,6 +30,8 @@ int cinderd_device_init(struct pci_dev *pdev)
 {
 	if (!pdev)
 		return -CINDER_LX_EINVAL;
+	if (g_compute_ctx)
+		return -CINDER_LX_EBUSY;
 
 	int r = rt_compute_open(pdev, &g_compute_ctx);
 	if (r != 0) {
@@ -69,6 +71,12 @@ int cinderd_device_init(struct pci_dev *pdev)
 			g_kfd_hdp_valid = true;
 		}
 		(void)rt_kfd_session_close(probe_sess);
+	}
+
+	if (!g_kfd_facts_valid) {
+		fprintf(stderr, "[cinderd] Failed to probe static KFD device facts\n");
+		cinderd_device_shutdown();
+		return -CINDER_LX_ENODEV;
 	}
 
 	fprintf(stderr,

@@ -25,6 +25,7 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CINDER_SCRATCH_RETAIN_MAX (256u * 1024u)
@@ -34,68 +35,71 @@
 /* Bidirectional Darwin <-> Linux asm-generic errno translation              */
 /* ------------------------------------------------------------------------- */
 
-struct errno_pair {
-	int host_err;
-	int lx_err;
+struct errno_entry {
+	int         host_err;
+	int         lx_err;
+	const char *msg;
 };
 
-static const struct errno_pair k_errno_map[] = {
-	{ EPERM,        CINDER_LX_EPERM        },
-	{ ENOENT,       CINDER_LX_ENOENT       },
-	{ ESRCH,        CINDER_LX_ESRCH        },
-	{ EINTR,        CINDER_LX_EINTR        },
-	{ EIO,          CINDER_LX_EIO          },
-	{ ENXIO,        CINDER_LX_ENXIO        },
-	{ E2BIG,        CINDER_LX_E2BIG        },
-	{ ENOEXEC,      CINDER_LX_ENOEXEC      },
-	{ EBADF,        CINDER_LX_EBADF        },
-	{ ECHILD,       CINDER_LX_ECHILD       },
-	{ EAGAIN,       CINDER_LX_EAGAIN       },
-	{ ENOMEM,       CINDER_LX_ENOMEM       },
-	{ EACCES,       CINDER_LX_EACCES       },
-	{ EFAULT,       CINDER_LX_EFAULT       },
-	{ EBUSY,        CINDER_LX_EBUSY        },
-	{ EEXIST,       CINDER_LX_EEXIST       },
-	{ EXDEV,        CINDER_LX_EXDEV        },
-	{ ENODEV,       CINDER_LX_ENODEV       },
-	{ ENOTDIR,      CINDER_LX_ENOTDIR      },
-	{ EISDIR,       CINDER_LX_EISDIR       },
-	{ EINVAL,       CINDER_LX_EINVAL       },
-	{ ENFILE,       CINDER_LX_ENFILE       },
-	{ EMFILE,       CINDER_LX_EMFILE       },
-	{ ENOTTY,       CINDER_LX_ENOTTY       },
-	{ EFBIG,        CINDER_LX_EFBIG        },
-	{ ENOSPC,       CINDER_LX_ENOSPC       },
-	{ ESPIPE,       CINDER_LX_ESPIPE       },
-	{ EROFS,        CINDER_LX_EROFS        },
-	{ EMLINK,       CINDER_LX_EMLINK       },
-	{ EPIPE,        CINDER_LX_EPIPE        },
-	{ EDOM,         CINDER_LX_EDOM         },
-	{ ERANGE,       CINDER_LX_ERANGE       },
-	{ EDEADLK,      CINDER_LX_EDEADLK      },
-	{ ENAMETOOLONG, CINDER_LX_ENAMETOOLONG },
-	{ ENOSYS,       CINDER_LX_ENOSYS       },
+static const struct errno_entry k_errno_table[] = {
+	{ EPERM,        CINDER_LX_EPERM,        "Operation not permitted" },
+	{ ENOENT,       CINDER_LX_ENOENT,       "No such file or directory" },
+	{ ESRCH,        CINDER_LX_ESRCH,        "No such process" },
+	{ EINTR,        CINDER_LX_EINTR,        "Interrupted system call" },
+	{ EIO,          CINDER_LX_EIO,          "Input/output error" },
+	{ ENXIO,        CINDER_LX_ENXIO,        "No such device or address" },
+	{ E2BIG,        CINDER_LX_E2BIG,        "Argument list too long" },
+	{ ENOEXEC,      CINDER_LX_ENOEXEC,      "Exec format error" },
+	{ EBADF,        CINDER_LX_EBADF,        "Bad file descriptor" },
+	{ ECHILD,       CINDER_LX_ECHILD,       "No child processes" },
+	{ EAGAIN,       CINDER_LX_EAGAIN,       "Resource temporarily unavailable" },
+	{ ENOMEM,       CINDER_LX_ENOMEM,       "Cannot allocate memory" },
+	{ EACCES,       CINDER_LX_EACCES,       "Permission denied" },
+	{ EFAULT,       CINDER_LX_EFAULT,       "Bad address" },
+	{ EBUSY,        CINDER_LX_EBUSY,        "Device or resource busy" },
+	{ EEXIST,       CINDER_LX_EEXIST,       "File exists" },
+	{ EXDEV,        CINDER_LX_EXDEV,        "Invalid cross-device link" },
+	{ ENODEV,       CINDER_LX_ENODEV,       "No such device" },
+	{ ENOTDIR,      CINDER_LX_ENOTDIR,      "Not a directory" },
+	{ EISDIR,       CINDER_LX_EISDIR,       "Is a directory" },
+	{ EINVAL,       CINDER_LX_EINVAL,       "Invalid argument" },
+	{ ENFILE,       CINDER_LX_ENFILE,       "Too many open files in system" },
+	{ EMFILE,       CINDER_LX_EMFILE,       "Too many open files" },
+	{ ENOTTY,       CINDER_LX_ENOTTY,       "Inappropriate ioctl for device" },
+	{ EFBIG,        CINDER_LX_EFBIG,        "File too large" },
+	{ ENOSPC,       CINDER_LX_ENOSPC,       "No space left on device" },
+	{ ESPIPE,       CINDER_LX_ESPIPE,       "Illegal seek" },
+	{ EROFS,        CINDER_LX_EROFS,        "Read-only file system" },
+	{ EMLINK,       CINDER_LX_EMLINK,       "Too many links" },
+	{ EPIPE,        CINDER_LX_EPIPE,        "Broken pipe" },
+	{ EDOM,         CINDER_LX_EDOM,         "Numerical argument out of domain" },
+	{ ERANGE,       CINDER_LX_ERANGE,       "Numerical result out of range" },
+	{ EDEADLK,      CINDER_LX_EDEADLK,      "Resource deadlock avoided" },
+	{ ENAMETOOLONG, CINDER_LX_ENAMETOOLONG, "File name too long" },
+	{ ENOSYS,       CINDER_LX_ENOSYS,       "Function not implemented" },
 #ifdef ETIME
-	{ ETIME,        CINDER_LX_ETIME        },
+	{ ETIME,        CINDER_LX_ETIME,        "Timer expired" },
+#else
+	{ -1,           CINDER_LX_ETIME,        "Timer expired" },
 #endif
-	{ EPROTO,       CINDER_LX_EPROTO       },
-	{ EOVERFLOW,    CINDER_LX_EOVERFLOW    },
-	{ ENOTSOCK,     CINDER_LX_ENOTSOCK     },
-	{ EMSGSIZE,     CINDER_LX_EMSGSIZE     },
-	{ EOPNOTSUPP,   CINDER_LX_EOPNOTSUPP   },
+	{ EPROTO,       CINDER_LX_EPROTO,       "Protocol error" },
+	{ EOVERFLOW,    CINDER_LX_EOVERFLOW,    "Value too large for defined data type" },
+	{ ENOTSOCK,     CINDER_LX_ENOTSOCK,     "Socket operation on non-socket" },
+	{ EMSGSIZE,     CINDER_LX_EMSGSIZE,     "Message too long" },
+	{ EOPNOTSUPP,   CINDER_LX_EOPNOTSUPP,   "Operation not supported" },
 #if defined(ENOTSUP) && (ENOTSUP != EOPNOTSUPP)
-	{ ENOTSUP,      CINDER_LX_EOPNOTSUPP   },
+	{ ENOTSUP,      CINDER_LX_EOPNOTSUPP,   "Operation not supported" },
 #endif
-	{ ECONNABORTED, CINDER_LX_ECONNABORTED },
-	{ ECONNRESET,   CINDER_LX_ECONNRESET   },
-	{ ENOBUFS,      CINDER_LX_ENOBUFS      },
-	{ ESHUTDOWN,    CINDER_LX_ESHUTDOWN    },
-	{ ETIMEDOUT,    CINDER_LX_ETIMEDOUT    },
-	{ ECONNREFUSED, CINDER_LX_ECONNREFUSED },
-	{ EALREADY,     CINDER_LX_EALREADY     },
-	{ EINPROGRESS,  CINDER_LX_EINPROGRESS  },
-	{ EDQUOT,       CINDER_LX_EDQUOT       },
-	{ ECANCELED,    CINDER_LX_ECANCELED    },
+	{ ECONNABORTED, CINDER_LX_ECONNABORTED, "Software caused connection abort" },
+	{ ECONNRESET,   CINDER_LX_ECONNRESET,   "Connection reset by peer" },
+	{ ENOBUFS,      CINDER_LX_ENOBUFS,      "No buffer space available" },
+	{ ESHUTDOWN,    CINDER_LX_ESHUTDOWN,    "Cannot send after transport endpoint shutdown" },
+	{ ETIMEDOUT,    CINDER_LX_ETIMEDOUT,    "Connection timed out" },
+	{ ECONNREFUSED, CINDER_LX_ECONNREFUSED, "Connection refused" },
+	{ EALREADY,     CINDER_LX_EALREADY,     "Operation already in progress" },
+	{ EINPROGRESS,  CINDER_LX_EINPROGRESS,  "Operation now in progress" },
+	{ EDQUOT,       CINDER_LX_EDQUOT,       "Disk quota exceeded" },
+	{ ECANCELED,    CINDER_LX_ECANCELED,    "Operation canceled" },
 };
 
 int32_t cinder_wire_errno(int32_t err, enum cinder_errno_dir dir)
@@ -107,15 +111,17 @@ int32_t cinder_wire_errno(int32_t err, enum cinder_errno_dir dir)
 	uint32_t mag = neg ? ((uint32_t)(-(err + 1)) + 1u) : (uint32_t)err;
 	int mapped = (dir == CINDER_ERRNO_HOST_TO_WIRE) ? CINDER_LX_EIO : EIO;
 
-	for (size_t i = 0; i < sizeof(k_errno_map) / sizeof(k_errno_map[0]); i++) {
+	for (size_t i = 0; i < sizeof(k_errno_table) / sizeof(k_errno_table[0]); i++) {
+		if (k_errno_table[i].host_err <= 0)
+			continue;
 		if (dir == CINDER_ERRNO_HOST_TO_WIRE) {
-			if ((uint32_t)k_errno_map[i].host_err == mag) {
-				mapped = k_errno_map[i].lx_err;
+			if ((uint32_t)k_errno_table[i].host_err == mag) {
+				mapped = k_errno_table[i].lx_err;
 				break;
 			}
 		} else {
-			if ((uint32_t)k_errno_map[i].lx_err == mag) {
-				mapped = k_errno_map[i].host_err;
+			if ((uint32_t)k_errno_table[i].lx_err == mag) {
+				mapped = k_errno_table[i].host_err;
 				break;
 			}
 		}
@@ -148,59 +154,11 @@ const char *cinder_wire_strerror(int32_t wire_status, char *buf, size_t bufsz)
 
 	uint32_t lx_err = (uint32_t)(-(wire_status + 1)) + 1u;
 	const char *msg = NULL;
-	switch (lx_err) {
-	case CINDER_LX_EPERM:        msg = "Operation not permitted"; break;
-	case CINDER_LX_ENOENT:       msg = "No such file or directory"; break;
-	case CINDER_LX_ESRCH:        msg = "No such process"; break;
-	case CINDER_LX_EINTR:        msg = "Interrupted system call"; break;
-	case CINDER_LX_EIO:          msg = "Input/output error"; break;
-	case CINDER_LX_ENXIO:        msg = "No such device or address"; break;
-	case CINDER_LX_E2BIG:        msg = "Argument list too long"; break;
-	case CINDER_LX_ENOEXEC:      msg = "Exec format error"; break;
-	case CINDER_LX_EBADF:        msg = "Bad file descriptor"; break;
-	case CINDER_LX_ECHILD:       msg = "No child processes"; break;
-	case CINDER_LX_EAGAIN:       msg = "Resource temporarily unavailable"; break;
-	case CINDER_LX_ENOMEM:       msg = "Cannot allocate memory"; break;
-	case CINDER_LX_EACCES:       msg = "Permission denied"; break;
-	case CINDER_LX_EFAULT:       msg = "Bad address"; break;
-	case CINDER_LX_EBUSY:        msg = "Device or resource busy"; break;
-	case CINDER_LX_EEXIST:       msg = "File exists"; break;
-	case CINDER_LX_EXDEV:        msg = "Invalid cross-device link"; break;
-	case CINDER_LX_ENODEV:       msg = "No such device"; break;
-	case CINDER_LX_ENOTDIR:      msg = "Not a directory"; break;
-	case CINDER_LX_EISDIR:       msg = "Is a directory"; break;
-	case CINDER_LX_EINVAL:       msg = "Invalid argument"; break;
-	case CINDER_LX_ENFILE:       msg = "Too many open files in system"; break;
-	case CINDER_LX_EMFILE:       msg = "Too many open files"; break;
-	case CINDER_LX_ENOTTY:       msg = "Inappropriate ioctl for device"; break;
-	case CINDER_LX_EFBIG:        msg = "File too large"; break;
-	case CINDER_LX_ENOSPC:       msg = "No space left on device"; break;
-	case CINDER_LX_ESPIPE:       msg = "Illegal seek"; break;
-	case CINDER_LX_EROFS:        msg = "Read-only file system"; break;
-	case CINDER_LX_EMLINK:       msg = "Too many links"; break;
-	case CINDER_LX_EPIPE:        msg = "Broken pipe"; break;
-	case CINDER_LX_EDOM:         msg = "Numerical argument out of domain"; break;
-	case CINDER_LX_ERANGE:       msg = "Numerical result out of range"; break;
-	case CINDER_LX_EDEADLK:      msg = "Resource deadlock avoided"; break;
-	case CINDER_LX_ENAMETOOLONG: msg = "File name too long"; break;
-	case CINDER_LX_ENOSYS:       msg = "Function not implemented"; break;
-	case CINDER_LX_ETIME:        msg = "Timer expired"; break;
-	case CINDER_LX_EPROTO:       msg = "Protocol error"; break;
-	case CINDER_LX_EOVERFLOW:    msg = "Value too large for defined data type"; break;
-	case CINDER_LX_ENOTSOCK:     msg = "Socket operation on non-socket"; break;
-	case CINDER_LX_EMSGSIZE:     msg = "Message too long"; break;
-	case CINDER_LX_EOPNOTSUPP:   msg = "Operation not supported"; break;
-	case CINDER_LX_ECONNABORTED: msg = "Software caused connection abort"; break;
-	case CINDER_LX_ECONNRESET:   msg = "Connection reset by peer"; break;
-	case CINDER_LX_ENOBUFS:      msg = "No buffer space available"; break;
-	case CINDER_LX_ESHUTDOWN:    msg = "Cannot send after transport endpoint shutdown"; break;
-	case CINDER_LX_ETIMEDOUT:    msg = "Connection timed out"; break;
-	case CINDER_LX_ECONNREFUSED: msg = "Connection refused"; break;
-	case CINDER_LX_EALREADY:     msg = "Operation already in progress"; break;
-	case CINDER_LX_EINPROGRESS:  msg = "Operation now in progress"; break;
-	case CINDER_LX_EDQUOT:       msg = "Disk quota exceeded"; break;
-	case CINDER_LX_ECANCELED:    msg = "Operation canceled"; break;
-	default: break;
+	for (size_t i = 0; i < sizeof(k_errno_table) / sizeof(k_errno_table[0]); i++) {
+		if ((uint32_t)k_errno_table[i].lx_err == lx_err) {
+			msg = k_errno_table[i].msg;
+			break;
+		}
 	}
 	if (msg)
 		snprintf(buf, bufsz, "%s", msg);
@@ -326,7 +284,8 @@ void cinder_extents_destroy(struct cinder_extents *ext)
 /* Internal SOCK_STREAM + SCM_RIGHTS framing helpers                         */
 /* ------------------------------------------------------------------------- */
 
-static void configure_socket(int fd, uint32_t sock_buf_bytes, uint32_t timeout_ms)
+static void configure_socket(int fd, uint32_t sock_buf_bytes, uint32_t timeout_ms,
+			     bool apply_rcvtimeo)
 {
 	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
@@ -342,7 +301,8 @@ static void configure_socket(int fd, uint32_t sock_buf_bytes, uint32_t timeout_m
 		struct timeval tv;
 		tv.tv_sec  = (time_t)(timeout_ms / 1000u);
 		tv.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u);
-		(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		if (apply_rcvtimeo)
+			(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	}
 }
@@ -414,14 +374,17 @@ static int32_t send_hdr_with_fds(int fd, const struct cinder_msg_hdr *hdr,
 		.iov_base = (void *)hdr,
 		.iov_len  = sizeof(*hdr),
 	};
-	uint8_t cbuf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
-	memset(cbuf, 0, sizeof(cbuf));
+	union {
+		struct cmsghdr align;
+		uint8_t        buf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
+	} cbuf;
+	memset(&cbuf, 0, sizeof(cbuf));
 
 	struct msghdr msg;
 	memset(&msg, 0, sizeof(msg));
 	msg.msg_iov        = &iov;
 	msg.msg_iovlen     = 1;
-	msg.msg_control    = cbuf;
+	msg.msg_control    = cbuf.buf;
 	msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * nfds);
 
 	struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
@@ -483,6 +446,8 @@ static int32_t recv_discard(int fd, size_t len, bool has_timeout)
 
 static void close_fd_array(int *fds, unsigned int nfds)
 {
+	if (!fds)
+		return;
 	for (unsigned int i = 0; i < nfds; i++) {
 		if (fds[i] >= 0) {
 			close(fds[i]);
@@ -505,13 +470,17 @@ static int32_t recv_hdr_with_fds(int fd, struct cinder_msg_hdr *hdr,
 			.iov_base = dst + got,
 			.iov_len  = sizeof(*hdr) - got,
 		};
-		uint8_t cbuf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
+		union {
+			struct cmsghdr align;
+			uint8_t        buf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
+		} cbuf;
+		memset(&cbuf, 0, sizeof(cbuf));
 		struct msghdr msg;
 		memset(&msg, 0, sizeof(msg));
 		msg.msg_iov        = &iov;
 		msg.msg_iovlen     = 1;
-		msg.msg_control    = cbuf;
-		msg.msg_controllen = sizeof(cbuf);
+		msg.msg_control    = cbuf.buf;
+		msg.msg_controllen = sizeof(cbuf.buf);
 
 		ssize_t n = recvmsg(fd, &msg, 0);
 		if (n < 0) {
@@ -538,13 +507,15 @@ static int32_t recv_hdr_with_fds(int fd, struct cinder_msg_hdr *hdr,
 				}
 				size_t bytes = (size_t)(cm->cmsg_len - CMSG_LEN(0));
 				size_t count = bytes / sizeof(int);
-				const int *in_fds = (const int *)CMSG_DATA(cm);
+				const uint8_t *data = (const uint8_t *)CMSG_DATA(cm);
 				for (size_t i = 0; i < count; i++) {
+					int rfd = -1;
+					memcpy(&rfd, data + i * sizeof(int), sizeof(int));
 					if (fds && fcount < max_fds && !proto_err) {
-						(void)fcntl(in_fds[i], F_SETFD, FD_CLOEXEC);
-						fds[fcount++] = in_fds[i];
+						(void)fcntl(rfd, F_SETFD, FD_CLOEXEC);
+						fds[fcount++] = rfd;
 					} else {
-						close(in_fds[i]);
+						close(rfd);
 						proto_err = true;
 					}
 				}
@@ -566,7 +537,7 @@ static int32_t recv_hdr_with_fds(int fd, struct cinder_msg_hdr *hdr,
 /* ------------------------------------------------------------------------- */
 
 struct cinder_peer {
-	int                           fd;
+	atomic_int                    fd;
 	const struct cinder_slab_ops *slab_ops;
 	pthread_mutex_t               write_lock;
 	uint32_t                      sent_slabs_mask;
@@ -584,11 +555,11 @@ int32_t cinder_peer_serve(int fd,
 		return -CINDER_LX_EINVAL;
 	}
 
-	configure_socket(fd, CINDER_DEFAULT_SOCK_BUF, 0);
+	configure_socket(fd, CINDER_DEFAULT_SOCK_BUF, 0, false);
 
 	struct cinder_peer peer;
 	memset(&peer, 0, sizeof(peer));
-	peer.fd       = fd;
+	atomic_init(&peer.fd, fd);
 	peer.slab_ops = slab_ops;
 	pthread_mutex_init(&peer.write_lock, NULL);
 	atomic_store(&peer.closed, false);
@@ -602,17 +573,10 @@ int32_t cinder_peer_serve(int fd,
 
 	for (;;) {
 		struct cinder_msg_hdr hdr;
-		int stray_fds[CINDER_MAX_WIRE_SLABS];
-		unsigned int nstray = 0;
-		int32_t rc = recv_hdr_with_fds(peer.fd, &hdr, stray_fds,
-					       CINDER_MAX_WIRE_SLABS, &nstray, false);
+		/* Client requests never carry SCM_RIGHTS; recv_hdr_with_fds closes any stray fds */
+		int32_t rc = recv_hdr_with_fds(fd, &hdr, NULL, 0, NULL, false);
 		if (rc != 0) {
 			exit_reason = rc;
-			break;
-		}
-		if (nstray > 0) {
-			close_fd_array(stray_fds, nstray);
-			exit_reason = -CINDER_LX_EPROTO;
 			break;
 		}
 		if (hdr.magic != CINDER_WIRE_MAGIC ||
@@ -633,7 +597,7 @@ int32_t cinder_peer_serve(int fd,
 				scratch = next;
 				scratch_cap = hdr.payload_len;
 			}
-			rc = recv_all(peer.fd, scratch, hdr.payload_len, false);
+			rc = recv_all(fd, scratch, hdr.payload_len, false);
 			if (rc != 0) {
 				exit_reason = rc;
 				break;
@@ -652,17 +616,16 @@ int32_t cinder_peer_serve(int fd,
 
 	/* Phase 1: mark closed and wake any blocked I/O before joining async workers */
 	atomic_store_explicit(&peer.closed, true, memory_order_release);
-	(void)shutdown(peer.fd, SHUT_RDWR);
+	(void)shutdown(fd, SHUT_RDWR);
 
 	if (cb->on_disconnect)
 		cb->on_disconnect(&peer, exit_reason, user_ctx);
 
 	/* Phase 2: all async workers have joined; safe to close fd and destroy mutex */
 	pthread_mutex_lock(&peer.write_lock);
-	if (peer.fd >= 0) {
-		close(peer.fd);
-		peer.fd = -1;
-	}
+	int close_fd = atomic_exchange_explicit(&peer.fd, -1, memory_order_acq_rel);
+	if (close_fd >= 0)
+		close(close_fd);
 	pthread_mutex_unlock(&peer.write_lock);
 
 	pthread_mutex_destroy(&peer.write_lock);
@@ -678,9 +641,14 @@ int32_t cinder_peer_reply(struct cinder_peer *peer, const struct cinder_reply_sp
 	if ((spec->part0_len > 0 && !spec->part0) ||
 	    (spec->part1_len > 0 && !spec->part1))
 		return -CINDER_LX_EINVAL;
+#if CINDER_MAX_WIRE_SLABS < 32
+	if ((spec->slab_mask >> CINDER_MAX_WIRE_SLABS) != 0)
+		return -CINDER_LX_EINVAL;
+#endif
 
 	pthread_mutex_lock(&peer->write_lock);
-	if (atomic_load_explicit(&peer->closed, memory_order_acquire) || peer->fd < 0) {
+	int fd = atomic_load_explicit(&peer->fd, memory_order_acquire);
+	if (atomic_load_explicit(&peer->closed, memory_order_acquire) || fd < 0) {
 		pthread_mutex_unlock(&peer->write_lock);
 		return -CINDER_LX_ECONNRESET;
 	}
@@ -736,7 +704,7 @@ int32_t cinder_peer_reply(struct cinder_peer *peer, const struct cinder_reply_sp
 		.status      = spec->status,
 	};
 
-	int32_t rc = send_hdr_with_fds(peer->fd, &hdr, slab_fds, nslabs, false);
+	int32_t rc = send_hdr_with_fds(fd, &hdr, slab_fds, nslabs, false);
 	if (rc == 0 && total_payload > 0) {
 		struct iovec iov[4];
 		int iovcnt = 0;
@@ -758,7 +726,7 @@ int32_t cinder_peer_reply(struct cinder_peer *peer, const struct cinder_reply_sp
 			iov[iovcnt].iov_len  = spec->part1_len;
 			iovcnt++;
 		}
-		rc = send_iov_all(peer->fd, iov, iovcnt, false);
+		rc = send_iov_all(fd, iov, iovcnt, false);
 	}
 
 	if (rc == 0) {
@@ -766,11 +734,29 @@ int32_t cinder_peer_reply(struct cinder_peer *peer, const struct cinder_reply_sp
 	} else {
 		/* Transport failed mid-frame; close stream so no corrupt trailing bytes follow */
 		atomic_store_explicit(&peer->closed, true, memory_order_release);
-		(void)shutdown(peer->fd, SHUT_RDWR);
+		(void)shutdown(fd, SHUT_RDWR);
 	}
 
 	pthread_mutex_unlock(&peer->write_lock);
 	return rc;
+}
+
+int32_t cinder_peer_reply_simple(struct cinder_peer *peer, uint16_t op,
+				 uint32_t req_id, int32_t status,
+				 const void *payload, uint32_t payload_len)
+{
+	struct cinder_reply_spec spec = {
+		.op        = op,
+		.req_id    = req_id,
+		.flags     = 0,
+		.status    = status,
+		.part0     = payload,
+		.part0_len = payload_len,
+		.part1     = NULL,
+		.part1_len = 0,
+		.slab_mask = 0,
+	};
+	return cinder_peer_reply(peer, &spec);
 }
 
 void cinder_peer_shutdown(struct cinder_peer *peer)
@@ -778,7 +764,7 @@ void cinder_peer_shutdown(struct cinder_peer *peer)
 	if (!peer)
 		return;
 	atomic_store_explicit(&peer->closed, true, memory_order_release);
-	int fd = peer->fd;
+	int fd = atomic_load_explicit(&peer->fd, memory_order_acquire);
 	if (fd >= 0)
 		(void)shutdown(fd, SHUT_RDWR);
 }
@@ -800,10 +786,13 @@ struct pending_req {
 struct cinder_client {
 	int                 sock;
 	bool                sync_only;
-	bool                has_timeout;
 	bool                reader_started;
+	bool                closing;
+	uint32_t            timeout_ms;
+	unsigned int        active_calls;
 	pthread_t           reader_thread;
 	pthread_mutex_t     lock;
+	pthread_cond_t      close_cv;
 	pthread_mutex_t     send_lock;
 	pthread_mutex_t     slab_lock;
 	atomic_bool         gone;
@@ -816,6 +805,61 @@ struct cinder_client {
 static bool is_recoverable_payload_err(int32_t rc)
 {
 	return rc == -CINDER_LX_ENOSPC || rc == -CINDER_LX_ENOMEM || rc == -CINDER_LX_EINVAL;
+}
+
+static struct cinder_msg_hdr make_req_hdr(uint16_t op, uint32_t flags,
+					  uint32_t req_id, uint32_t payload_len)
+{
+	struct cinder_msg_hdr hdr = {
+		.magic       = CINDER_WIRE_MAGIC,
+		.version     = CINDER_WIRE_VERSION,
+		.op          = op,
+		.flags       = flags,
+		.req_id      = req_id,
+		.payload_len = payload_len,
+		.status      = 0,
+	};
+	return hdr;
+}
+
+static uint32_t alloc_req_id_locked(struct cinder_client *cli)
+{
+	uint32_t id = cli->next_req_id++;
+	if (cli->next_req_id == 0)
+		cli->next_req_id = 1;
+	return id;
+}
+
+static int32_t client_enter_call(struct cinder_client *cli)
+{
+	pthread_mutex_lock(&cli->lock);
+	if (cli->closing) {
+		pthread_mutex_unlock(&cli->lock);
+		return -CINDER_LX_ESHUTDOWN;
+	}
+	cli->active_calls++;
+	pthread_mutex_unlock(&cli->lock);
+	return 0;
+}
+
+static void client_leave_call(struct cinder_client *cli)
+{
+	pthread_mutex_lock(&cli->lock);
+	cli->active_calls--;
+	if (cli->active_calls == 0)
+		pthread_cond_broadcast(&cli->close_cv);
+	pthread_mutex_unlock(&cli->lock);
+}
+
+static void unlink_pending_locked(struct cinder_client *cli, struct pending_req *target)
+{
+	for (struct pending_req **link = &cli->pending; *link; link = &(*link)->next) {
+		if (*link == target) {
+			*link = target->next;
+			break;
+		}
+	}
+	target->in_list = false;
 }
 
 static int32_t read_and_install_slabs(struct cinder_client *cli, int fd,
@@ -859,18 +903,33 @@ static int32_t read_and_install_slabs(struct cinder_client *cli, int fd,
 		return rc;
 	}
 
+	uint32_t seen_mask = 0;
 	for (unsigned int i = 0; i < nrfds; i++) {
-		if (descs[i].slab_id >= CINDER_MAX_WIRE_SLABS || descs[i].slab_size == 0) {
+		uint32_t sid = descs[i].slab_id;
+		if (sid >= CINDER_MAX_WIRE_SLABS ||
+		    descs[i].reserved != 0 ||
+		    descs[i].slab_size == 0 ||
+		    (seen_mask & (1u << sid)) != 0) {
+			close_fd_array(rfds, nrfds);
+			return -CINDER_LX_EPROTO;
+		}
+		seen_mask |= (1u << sid);
+	}
+
+	/*
+	 * Slab slots are write-once for the life of the client connection so
+	 * concurrent cinder_client_map() snapshots can never race against close().
+	 */
+	pthread_mutex_lock(&cli->slab_lock);
+	for (unsigned int i = 0; i < nrfds; i++) {
+		if (cli->slab_fds[descs[i].slab_id] >= 0) {
+			pthread_mutex_unlock(&cli->slab_lock);
 			close_fd_array(rfds, nrfds);
 			return -CINDER_LX_EPROTO;
 		}
 	}
-
-	pthread_mutex_lock(&cli->slab_lock);
 	for (unsigned int i = 0; i < nrfds; i++) {
 		uint32_t sid = descs[i].slab_id;
-		if (cli->slab_fds[sid] >= 0)
-			close(cli->slab_fds[sid]);
 		cli->slab_fds[sid]   = rfds[i];
 		cli->slab_sizes[sid] = descs[i].slab_size;
 		rfds[i] = -1;
@@ -879,6 +938,30 @@ static int32_t read_and_install_slabs(struct cinder_client *cli, int fd,
 
 	*op_len_out = hdr->payload_len - (uint32_t)bundle_bytes;
 	return 0;
+}
+
+static int32_t recv_reply_head(struct cinder_client *cli, int fd,
+			       bool check_match, uint16_t expected_op, uint32_t expected_id,
+			       struct cinder_msg_hdr *hdr_out, uint32_t *op_len_out,
+			       bool has_timeout)
+{
+	int rfds[CINDER_MAX_WIRE_SLABS];
+	unsigned int nrfds = 0;
+
+	int32_t rc = recv_hdr_with_fds(fd, hdr_out, rfds, CINDER_MAX_WIRE_SLABS,
+				       &nrfds, has_timeout);
+	if (rc != 0)
+		return rc;
+
+	if (hdr_out->magic != CINDER_WIRE_MAGIC ||
+	    hdr_out->version != CINDER_WIRE_VERSION ||
+	    hdr_out->payload_len > CINDER_MAX_PAYLOAD_BYTES ||
+	    (check_match && (hdr_out->op != expected_op || hdr_out->req_id != expected_id))) {
+		close_fd_array(rfds, nrfds);
+		return -CINDER_LX_EPROTO;
+	}
+
+	return read_and_install_slabs(cli, fd, hdr_out, rfds, nrfds, op_len_out, has_timeout);
 }
 
 static int32_t read_op_payload(int fd, uint32_t op_len,
@@ -941,27 +1024,14 @@ static void *client_reader_main(void *arg)
 
 	for (;;) {
 		struct cinder_msg_hdr hdr;
-		int rfds[CINDER_MAX_WIRE_SLABS];
-		unsigned int nrfds = 0;
-
-		int32_t rc = recv_hdr_with_fds(fd, &hdr, rfds, CINDER_MAX_WIRE_SLABS,
-					       &nrfds, false);
-		if (rc != 0)
-			break;
-		if (hdr.magic != CINDER_WIRE_MAGIC ||
-		    hdr.version != CINDER_WIRE_VERSION ||
-		    hdr.payload_len > CINDER_MAX_PAYLOAD_BYTES) {
-			close_fd_array(rfds, nrfds);
-			break;
-		}
+		uint32_t op_len = 0;
 
 		/*
 		 * Always install Wire v2 Slab Bundle BEFORE req_id demux so
 		 * cached slab fds stay synchronized with cinderd's sent_slabs_mask
 		 * and are visible before the waiter wakes up.
 		 */
-		uint32_t op_len = 0;
-		rc = read_and_install_slabs(cli, fd, &hdr, rfds, nrfds, &op_len, false);
+		int32_t rc = recv_reply_head(cli, fd, false, 0, 0, &hdr, &op_len, false);
 		if (rc != 0)
 			break;
 
@@ -1006,7 +1076,7 @@ static void *client_reader_main(void *arg)
 		p->in_list = false;
 		p->err     = -CINDER_LX_ENODEV;
 		p->done    = true;
-		pthread_cond_signal(&p->cv);
+		pthread_cond_broadcast(&p->cv);
 	}
 	pthread_mutex_unlock(&cli->lock);
 	return NULL;
@@ -1057,7 +1127,8 @@ int32_t cinder_client_open(const struct cinder_client_opts *opts, struct cinder_
 	uint32_t buf_bytes = opts->sock_buf_bytes;
 	if (buf_bytes == 0 && !sync_only)
 		buf_bytes = CINDER_DEFAULT_SOCK_BUF;
-	configure_socket(fd, buf_bytes, opts->timeout_ms);
+	/* Apply SO_RCVTIMEO only in sync-only mode; async mode uses per-call timedwait */
+	configure_socket(fd, buf_bytes, opts->timeout_ms, sync_only);
 
 	struct cinder_client *cli = (struct cinder_client *)calloc(1, sizeof(*cli));
 	if (!cli) {
@@ -1068,10 +1139,11 @@ int32_t cinder_client_open(const struct cinder_client_opts *opts, struct cinder_
 
 	cli->sock        = fd;
 	cli->sync_only   = sync_only;
-	cli->has_timeout = (opts->timeout_ms > 0);
+	cli->timeout_ms  = opts->timeout_ms;
 	cli->next_req_id = 1;
 	atomic_store(&cli->gone, false);
 	pthread_mutex_init(&cli->lock, NULL);
+	pthread_cond_init(&cli->close_cv, NULL);
 	pthread_mutex_init(&cli->send_lock, NULL);
 	pthread_mutex_init(&cli->slab_lock, NULL);
 	for (unsigned int i = 0; i < CINDER_MAX_WIRE_SLABS; i++) {
@@ -1083,6 +1155,7 @@ int32_t cinder_client_open(const struct cinder_client_opts *opts, struct cinder_
 		if (pthread_create(&cli->reader_thread, NULL, client_reader_main, cli) != 0) {
 			pthread_mutex_destroy(&cli->slab_lock);
 			pthread_mutex_destroy(&cli->send_lock);
+			pthread_cond_destroy(&cli->close_cv);
 			pthread_mutex_destroy(&cli->lock);
 			if (!adopt_fd)
 				close(fd);
@@ -1117,122 +1190,113 @@ static int32_t send_request_frame(int fd, const struct cinder_msg_hdr *hdr,
 	return send_iov_all(fd, iov, iovcnt, has_timeout);
 }
 
-int32_t cinder_client_call_ex(struct cinder_client *cli,
-			      const struct cinder_rpc_req *req,
-			      struct cinder_rpc_reply *rep)
+static int wait_pending_locked(struct pending_req *p, pthread_mutex_t *lock,
+			       uint32_t timeout_ms)
 {
-	if (!cli || !req)
-		return -CINDER_LX_EINVAL;
-	if ((req->part0_len > 0 && !req->part0) ||
-	    (req->part1_len > 0 && !req->part1))
-		return -CINDER_LX_EINVAL;
-	uint64_t total_req = (uint64_t)req->part0_len + (uint64_t)req->part1_len;
-	if (total_req > CINDER_MAX_PAYLOAD_BYTES)
-		return -CINDER_LX_E2BIG;
-
-	bool noreply = (req->flags & CINDER_FLAG_NOREPLY) != 0;
-	if (!noreply && !rep)
-		return -CINDER_LX_EINVAL;
-	if (!noreply) {
-		rep->status      = 0;
-		rep->flags       = 0;
-		rep->payload_len = 0;
-		if (rep->part0_cap == 0)
-			rep->part0 = NULL;
+	if (timeout_ms == 0) {
+		while (!p->done)
+			pthread_cond_wait(&p->cv, lock);
+		return 0;
 	}
 
-	if (cli->sync_only) {
-		pthread_mutex_lock(&cli->send_lock);
-		if (atomic_load_explicit(&cli->gone, memory_order_acquire) || cli->sock < 0) {
-			pthread_mutex_unlock(&cli->send_lock);
-			return -CINDER_LX_ENODEV;
-		}
-
-		uint32_t id = 0;
-		if (!noreply) {
-			id = cli->next_req_id++;
-			if (cli->next_req_id == 0)
-				cli->next_req_id = 1;
-		}
-		struct cinder_msg_hdr hdr = {
-			.magic       = CINDER_WIRE_MAGIC,
-			.version     = CINDER_WIRE_VERSION,
-			.op          = req->op,
-			.flags       = req->flags,
-			.req_id      = id,
-			.payload_len = (uint32_t)total_req,
-			.status      = 0,
+#ifdef __APPLE__
+	struct timespec start;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	uint64_t deadline_ns = (uint64_t)start.tv_sec * 1000000000ULL +
+			       (uint64_t)start.tv_nsec +
+			       (uint64_t)timeout_ms * 1000000ULL;
+	while (!p->done) {
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ULL +
+				  (uint64_t)now.tv_nsec;
+		if (now_ns >= deadline_ns)
+			return ETIMEDOUT;
+		uint64_t rem_ns = deadline_ns - now_ns;
+		struct timespec rel = {
+			.tv_sec  = (time_t)(rem_ns / 1000000000ULL),
+			.tv_nsec = (long)(rem_ns % 1000000000ULL),
 		};
+		int wrc = pthread_cond_timedwait_relative_np(&p->cv, lock, &rel);
+		if (wrc == ETIMEDOUT && !p->done)
+			return ETIMEDOUT;
+	}
+	return 0;
+#else
+	struct timespec abs_ts;
+	clock_gettime(CLOCK_REALTIME, &abs_ts);
+	uint64_t ns = (uint64_t)abs_ts.tv_nsec +
+		      (uint64_t)(timeout_ms % 1000u) * 1000000ULL;
+	abs_ts.tv_sec  += (time_t)(timeout_ms / 1000u) + (time_t)(ns / 1000000000ULL);
+	abs_ts.tv_nsec  = (long)(ns % 1000000000ULL);
+	while (!p->done) {
+		int wrc = pthread_cond_timedwait(&p->cv, lock, &abs_ts);
+		if (wrc == ETIMEDOUT && !p->done)
+			return ETIMEDOUT;
+	}
+	return 0;
+#endif
+}
 
-		int32_t rc = send_request_frame(cli->sock, &hdr, req, cli->has_timeout);
-		if (rc != 0) {
-			atomic_store_explicit(&cli->gone, true, memory_order_release);
-			pthread_mutex_unlock(&cli->send_lock);
-			return rc;
-		}
-		if (noreply) {
-			pthread_mutex_unlock(&cli->send_lock);
-			return 0;
-		}
+static int32_t client_call_sync(struct cinder_client *cli,
+				const struct cinder_rpc_req *req,
+				struct cinder_rpc_reply *rep,
+				uint32_t total_req, bool noreply)
+{
+	bool has_timeout = (cli->timeout_ms > 0);
+	pthread_mutex_lock(&cli->send_lock);
+	if (atomic_load_explicit(&cli->gone, memory_order_acquire) || cli->sock < 0) {
+		pthread_mutex_unlock(&cli->send_lock);
+		return -CINDER_LX_ENODEV;
+	}
 
-		struct cinder_msg_hdr rhdr;
-		int rfds[CINDER_MAX_WIRE_SLABS];
-		unsigned int nrfds = 0;
-		rc = recv_hdr_with_fds(cli->sock, &rhdr, rfds, CINDER_MAX_WIRE_SLABS,
-				       &nrfds, cli->has_timeout);
-		if (rc != 0) {
-			atomic_store_explicit(&cli->gone, true, memory_order_release);
-			pthread_mutex_unlock(&cli->send_lock);
-			return rc;
-		}
-		if (rhdr.magic != CINDER_WIRE_MAGIC ||
-		    rhdr.version != CINDER_WIRE_VERSION ||
-		    rhdr.op != req->op ||
-		    rhdr.req_id != id ||
-		    rhdr.payload_len > CINDER_MAX_PAYLOAD_BYTES) {
-			close_fd_array(rfds, nrfds);
-			atomic_store_explicit(&cli->gone, true, memory_order_release);
-			pthread_mutex_unlock(&cli->send_lock);
-			return -CINDER_LX_EPROTO;
-		}
+	uint32_t id = noreply ? 0u : alloc_req_id_locked(cli);
+	struct cinder_msg_hdr hdr = make_req_hdr(req->op, req->flags, id, total_req);
 
-		uint32_t op_len = 0;
-		rc = read_and_install_slabs(cli, cli->sock, &rhdr, rfds, nrfds,
-					    &op_len, cli->has_timeout);
-		if (rc != 0) {
-			atomic_store_explicit(&cli->gone, true, memory_order_release);
-			pthread_mutex_unlock(&cli->send_lock);
-			return rc;
-		}
+	int32_t rc = send_request_frame(cli->sock, &hdr, req, has_timeout);
+	if (rc != 0) {
+		atomic_store_explicit(&cli->gone, true, memory_order_release);
+		pthread_mutex_unlock(&cli->send_lock);
+		return rc;
+	}
+	if (noreply) {
+		pthread_mutex_unlock(&cli->send_lock);
+		return 0;
+	}
 
-		rep->status = rhdr.status;
-		rep->flags  = rhdr.flags;
-		rc = read_op_payload(cli->sock, op_len, rep, cli->has_timeout);
-		if (rc != 0 && !is_recoverable_payload_err(rc))
-			atomic_store_explicit(&cli->gone, true, memory_order_release);
+	struct cinder_msg_hdr rhdr;
+	uint32_t op_len = 0;
+	rc = recv_reply_head(cli, cli->sock, true, req->op, id, &rhdr, &op_len, has_timeout);
+	if (rc != 0) {
+		atomic_store_explicit(&cli->gone, true, memory_order_release);
 		pthread_mutex_unlock(&cli->send_lock);
 		return rc;
 	}
 
-	/* Multiplexed async mode */
+	rep->status = rhdr.status;
+	rep->flags  = rhdr.flags;
+	rc = read_op_payload(cli->sock, op_len, rep, has_timeout);
+	if (rc != 0 && !is_recoverable_payload_err(rc))
+		atomic_store_explicit(&cli->gone, true, memory_order_release);
+	pthread_mutex_unlock(&cli->send_lock);
+	return rc;
+}
+
+static int32_t client_call_async(struct cinder_client *cli,
+				 const struct cinder_rpc_req *req,
+				 struct cinder_rpc_reply *rep,
+				 uint32_t total_req, bool noreply)
+{
+	bool has_timeout = (cli->timeout_ms > 0);
 	if (noreply) {
 		if (atomic_load_explicit(&cli->gone, memory_order_acquire) || cli->sock < 0)
 			return -CINDER_LX_ENODEV;
 
-		struct cinder_msg_hdr hdr = {
-			.magic       = CINDER_WIRE_MAGIC,
-			.version     = CINDER_WIRE_VERSION,
-			.op          = req->op,
-			.flags       = req->flags,
-			.req_id      = 0,
-			.payload_len = (uint32_t)total_req,
-			.status      = 0,
-		};
-
+		struct cinder_msg_hdr hdr = make_req_hdr(req->op, req->flags, 0u, total_req);
 		pthread_mutex_lock(&cli->send_lock);
 		int32_t sr = -CINDER_LX_ENODEV;
 		if (!atomic_load_explicit(&cli->gone, memory_order_acquire) && cli->sock >= 0) {
-			sr = send_request_frame(cli->sock, &hdr, req, cli->has_timeout);
+			sr = send_request_frame(cli->sock, &hdr, req, has_timeout);
 			if (sr != 0) {
 				atomic_store_explicit(&cli->gone, true, memory_order_release);
 				(void)shutdown(cli->sock, SHUT_RDWR);
@@ -1249,32 +1313,27 @@ int32_t cinder_client_call_ex(struct cinder_client *cli,
 	pending.rep = rep;
 
 	pthread_mutex_lock(&cli->lock);
+	if (cli->closing) {
+		pthread_mutex_unlock(&cli->lock);
+		pthread_cond_destroy(&pending.cv);
+		return -CINDER_LX_ESHUTDOWN;
+	}
 	if (atomic_load_explicit(&cli->gone, memory_order_acquire) || cli->sock < 0) {
 		pthread_mutex_unlock(&cli->lock);
 		pthread_cond_destroy(&pending.cv);
 		return -CINDER_LX_ENODEV;
 	}
-	uint32_t id = cli->next_req_id++;
-	if (cli->next_req_id == 0)
-		cli->next_req_id = 1;
+	uint32_t id = alloc_req_id_locked(cli);
 	pending.req_id  = id;
 	pending.in_list = true;
 	pending.next    = cli->pending;
 	cli->pending    = &pending;
 	pthread_mutex_unlock(&cli->lock);
 
-	struct cinder_msg_hdr hdr = {
-		.magic       = CINDER_WIRE_MAGIC,
-		.version     = CINDER_WIRE_VERSION,
-		.op          = req->op,
-		.flags       = req->flags,
-		.req_id      = id,
-		.payload_len = (uint32_t)total_req,
-		.status      = 0,
-	};
+	struct cinder_msg_hdr hdr = make_req_hdr(req->op, req->flags, id, total_req);
 
 	pthread_mutex_lock(&cli->send_lock);
-	int32_t sr = send_request_frame(cli->sock, &hdr, req, cli->has_timeout);
+	int32_t sr = send_request_frame(cli->sock, &hdr, req, has_timeout);
 	if (sr != 0) {
 		atomic_store_explicit(&cli->gone, true, memory_order_release);
 		(void)shutdown(cli->sock, SHUT_RDWR);
@@ -1284,14 +1343,7 @@ int32_t cinder_client_call_ex(struct cinder_client *cli,
 	if (sr != 0) {
 		pthread_mutex_lock(&cli->lock);
 		if (pending.in_list) {
-			for (struct pending_req **link = &cli->pending; *link;
-			     link = &(*link)->next) {
-				if (*link == &pending) {
-					*link = pending.next;
-					break;
-				}
-			}
-			pending.in_list = false;
+			unlink_pending_locked(cli, &pending);
 			pthread_mutex_unlock(&cli->lock);
 			pthread_cond_destroy(&pending.cv);
 			return -CINDER_LX_ENODEV;
@@ -1301,15 +1353,68 @@ int32_t cinder_client_call_ex(struct cinder_client *cli,
 			pthread_cond_wait(&pending.cv, &cli->lock);
 		pthread_mutex_unlock(&cli->lock);
 		pthread_cond_destroy(&pending.cv);
+		if (rep->part0_cap == 0 && rep->part0) {
+			free(rep->part0);
+			rep->part0 = NULL;
+		}
 		return pending.err ? pending.err : -CINDER_LX_ENODEV;
 	}
 
 	pthread_mutex_lock(&cli->lock);
-	while (!pending.done)
-		pthread_cond_wait(&pending.cv, &cli->lock);
+	int wrc = wait_pending_locked(&pending, &cli->lock, cli->timeout_ms);
+	if (wrc == ETIMEDOUT && !pending.done) {
+		if (pending.in_list) {
+			unlink_pending_locked(cli, &pending);
+			pthread_mutex_unlock(&cli->lock);
+			pthread_cond_destroy(&pending.cv);
+			return -CINDER_LX_ETIME;
+		}
+		/* Reader already claimed pending and is reading payload into rep; let it finish */
+		while (!pending.done)
+			pthread_cond_wait(&pending.cv, &cli->lock);
+	}
 	pthread_mutex_unlock(&cli->lock);
 	pthread_cond_destroy(&pending.cv);
 	return pending.err;
+}
+
+int32_t cinder_client_call_ex(struct cinder_client *cli,
+			      const struct cinder_rpc_req *req,
+			      struct cinder_rpc_reply *rep)
+{
+	if (!cli || !req)
+		return -CINDER_LX_EINVAL;
+	if ((req->part0_len > 0 && !req->part0) ||
+	    (req->part1_len > 0 && !req->part1))
+		return -CINDER_LX_EINVAL;
+	uint64_t total_req = (uint64_t)req->part0_len + (uint64_t)req->part1_len;
+	if (total_req > CINDER_MAX_PAYLOAD_BYTES)
+		return -CINDER_LX_E2BIG;
+
+	bool noreply = (req->flags & CINDER_FLAG_NOREPLY) != 0;
+	if (!noreply) {
+		if (!rep)
+			return -CINDER_LX_EINVAL;
+		if (rep->part0_cap > 0 &&
+		    (!rep->part0 || (rep->part1_cap > 0 && !rep->part1)))
+			return -CINDER_LX_EINVAL;
+		rep->status      = 0;
+		rep->flags       = 0;
+		rep->payload_len = 0;
+		if (rep->part0_cap == 0)
+			rep->part0 = NULL;
+	}
+
+	int32_t erc = client_enter_call(cli);
+	if (erc != 0)
+		return erc;
+
+	int32_t rc = cli->sync_only
+		? client_call_sync(cli, req, rep, (uint32_t)total_req, noreply)
+		: client_call_async(cli, req, rep, (uint32_t)total_req, noreply);
+
+	client_leave_call(cli);
+	return rc;
 }
 
 int32_t cinder_client_call(struct cinder_client *cli, uint16_t op,
@@ -1341,6 +1446,42 @@ int32_t cinder_client_call(struct cinder_client *cli, uint16_t op,
 	return 0;
 }
 
+int cinder_client_bar_rw(struct cinder_client *cli, uint32_t bar,
+			 uint64_t offset, uint32_t width,
+			 bool is_write, uint64_t *val)
+{
+	if (!cli || !val)
+		return -1;
+	if (width != 1u && width != 2u && width != 4u && width != 8u)
+		return -1;
+
+	struct cinder_lx_bar_rw_req req = {
+		.bar      = bar,
+		.width    = width,
+		.is_write = is_write ? 1u : 0u,
+		.reserved = 0,
+		.offset   = offset,
+		.value    = is_write ? *val : 0u,
+	};
+	if (is_write) {
+		struct cinder_rpc_req rpc = {
+			.op        = CINDER_OP_LX_BAR_RW,
+			.flags     = CINDER_FLAG_NOREPLY,
+			.part0     = &req,
+			.part0_len = sizeof(req),
+		};
+		return (cinder_client_call_ex(cli, &rpc, NULL) == 0) ? 0 : -1;
+	}
+
+	struct cinder_lx_bar_rw_resp resp = {0};
+	if (cinder_client_call(cli, CINDER_OP_LX_BAR_RW,
+			       &req, sizeof(req),
+			       &resp, sizeof(resp)) != 0)
+		return -1;
+	*val = resp.value;
+	return 0;
+}
+
 int32_t cinder_rpc_once(const char *sock_path, uint32_t timeout_ms, uint16_t op,
 			const void *req, uint32_t req_len,
 			void *resp, uint32_t resp_len)
@@ -1360,16 +1501,10 @@ int32_t cinder_rpc_once(const char *sock_path, uint32_t timeout_ms, uint16_t op,
 	return rc;
 }
 
-int32_t cinder_client_map(struct cinder_client *cli,
-			  const struct cinder_map_req *req,
-			  void **va_out)
+static int32_t client_map_impl(struct cinder_client *cli,
+			       const struct cinder_map_req *req,
+			       void **va_out)
 {
-	if (!cli || !req || !va_out)
-		return -CINDER_LX_EINVAL;
-	if (req->length == 0 || req->nextents == 0 ||
-	    req->nextents > CINDER_MAX_MMAP_EXTENTS || !req->extents)
-		return -CINDER_LX_EINVAL;
-
 	/* Snapshot slab fds & sizes once so pre-validation and mmap run lock-free */
 	int fds[CINDER_MAX_WIRE_SLABS];
 	uint64_t sizes[CINDER_MAX_WIRE_SLABS];
@@ -1449,6 +1584,26 @@ int32_t cinder_client_map(struct cinder_client *cli,
 	return 0;
 }
 
+int32_t cinder_client_map(struct cinder_client *cli,
+			  const struct cinder_map_req *req,
+			  void **va_out)
+{
+	if (!cli || !req || !va_out)
+		return -CINDER_LX_EINVAL;
+	if (req->length == 0 || req->nextents == 0 ||
+	    req->nextents > CINDER_MAX_MMAP_EXTENTS || !req->extents)
+		return -CINDER_LX_EINVAL;
+
+	int32_t erc = client_enter_call(cli);
+	if (erc != 0)
+		return erc;
+
+	int32_t rc = client_map_impl(cli, req, va_out);
+
+	client_leave_call(cli);
+	return rc;
+}
+
 bool cinder_client_is_gone(const struct cinder_client *cli)
 {
 	if (!cli)
@@ -1461,7 +1616,19 @@ void cinder_client_close(struct cinder_client *cli)
 	if (!cli)
 		return;
 
+	pthread_mutex_lock(&cli->lock);
+	cli->closing = true;
 	atomic_store_explicit(&cli->gone, true, memory_order_release);
+	while (cli->pending) {
+		struct pending_req *p = cli->pending;
+		cli->pending = p->next;
+		p->in_list = false;
+		p->err     = -CINDER_LX_ENODEV;
+		p->done    = true;
+		pthread_cond_broadcast(&p->cv);
+	}
+	pthread_mutex_unlock(&cli->lock);
+
 	if (cli->sock >= 0)
 		(void)shutdown(cli->sock, SHUT_RDWR);
 
@@ -1470,20 +1637,20 @@ void cinder_client_close(struct cinder_client *cli)
 		cli->reader_started = false;
 	}
 
+	pthread_mutex_lock(&cli->lock);
+	while (cli->active_calls > 0)
+		pthread_cond_wait(&cli->close_cv, &cli->lock);
+	pthread_mutex_unlock(&cli->lock);
+
 	if (cli->sock >= 0) {
 		close(cli->sock);
 		cli->sock = -1;
 	}
-
-	for (unsigned int i = 0; i < CINDER_MAX_WIRE_SLABS; i++) {
-		if (cli->slab_fds[i] >= 0) {
-			close(cli->slab_fds[i]);
-			cli->slab_fds[i] = -1;
-		}
-	}
+	close_fd_array(cli->slab_fds, CINDER_MAX_WIRE_SLABS);
 
 	pthread_mutex_destroy(&cli->slab_lock);
 	pthread_mutex_destroy(&cli->send_lock);
+	pthread_cond_destroy(&cli->close_cv);
 	pthread_mutex_destroy(&cli->lock);
 	free(cli);
 }

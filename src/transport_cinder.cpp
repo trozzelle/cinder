@@ -618,6 +618,10 @@ public:
         uint64_t cur = 0;
         bool ok = true;
         for (uint32_t i = 0; i < resp.nextents; ++i) {
+            if (ext[i].bytes == 0 || ext[i].bytes > buf.size - cur) {
+                ok = false;
+                break;
+            }
             if (!cinder_bar_trap_register(uintptr_t(buf.address + cur), ext[i].bytes,
                                           buf.handle, ext[i].slab_or_bar, ext[i].offset,
                                           barRwAdapter, this)) {
@@ -627,7 +631,7 @@ public:
             cur += ext[i].bytes;
         }
         free(rep.part0);
-        if (!ok) {
+        if (!ok || cur != buf.size) {
             cinder_bar_trap_unregister(buf.handle, this, nullptr, nullptr);
             std::lock_guard<std::mutex> wlk(window_lock_);
             window_.give(buf.address, buf.size);
@@ -643,28 +647,7 @@ public:
     }
 
     int barRw(uint32_t bar, uint64_t offset, uint32_t width, bool is_write, uint64_t *val) {
-        cinder_lx_bar_rw_req req{
-            .bar      = bar,
-            .width    = width,
-            .is_write = is_write ? 1u : 0u,
-            .reserved = 0,
-            .offset   = offset,
-            .value    = is_write ? *val : 0u,
-        };
-        if (is_write) {
-            cinder_rpc_req rpc{};
-            rpc.op        = CINDER_OP_LX_BAR_RW;
-            rpc.flags     = CINDER_FLAG_NOREPLY;
-            rpc.part0     = &req;
-            rpc.part0_len = sizeof(req);
-            return cinder_client_call_ex(cli_, &rpc, nullptr);
-        }
-        cinder_lx_bar_rw_resp resp{};
-        if (cinder_client_call(cli_, CINDER_OP_LX_BAR_RW,
-                               &req, sizeof(req), &resp, sizeof(resp)) != 0)
-            return -CINDER_LX_EIO;
-        *val = resp.value;
-        return 0;
+        return cinder_client_bar_rw(cli_, bar, offset, width, is_write, val);
     }
 
 private:

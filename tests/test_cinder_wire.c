@@ -240,13 +240,15 @@ static void test_extent_coalescer(void)
 /* ------------------------------------------------------------------------- */
 
 enum {
-	TEST_OP_ECHO         = 0x301,
-	TEST_OP_SLOW_ECHO    = 0x302,
-	TEST_OP_NOREPLY_PING = 0x303,
-	TEST_OP_FAULT_REPLY  = 0x304,
-	TEST_OP_SLAB_EXTENTS = 0x305,
-	TEST_OP_FAIL_SLAB    = 0x306,
-	TEST_OP_STALL        = 0x307,
+	TEST_OP_ECHO             = 0x301,
+	TEST_OP_SLOW_ECHO        = 0x302,
+	TEST_OP_NOREPLY_PING     = 0x303,
+	TEST_OP_FAULT_REPLY      = 0x304,
+	TEST_OP_SLAB_EXTENTS     = 0x305,
+	TEST_OP_FAIL_SLAB        = 0x306,
+	TEST_OP_STALL            = 0x307,
+	TEST_OP_DELAYED_ECHO     = 0x308,
+	TEST_OP_DEFENSIVE_CHECKS = 0x309,
 };
 
 struct mock_server_ctx {
@@ -257,31 +259,68 @@ struct mock_server_ctx {
 	atomic_uint            noreply_count;
 	atomic_bool            disconnect_seen;
 	atomic_int             late_reply_rc;
+	atomic_int             serve_rc;
 	pthread_mutex_t        async_lock;
+	pthread_cond_t         state_cv;
+	bool                   opened;
+	unsigned int           stall_seen;
+	uint64_t               bar_val;
 	pthread_t              slow_thread;
 	bool                   slow_started;
 };
+
+static void mock_server_init(struct mock_server_ctx *s, int fd, struct fake_slab_pool *pool)
+{
+	memset(s, 0, sizeof(*s));
+	s->fd   = fd;
+	s->pool = pool;
+	if (pool) {
+		s->slab_ops.ctx        = pool;
+		s->slab_ops.va_to_slab = fake_va_to_slab;
+		s->slab_ops.slab_fd    = fake_slab_fd;
+	}
+	pthread_mutex_init(&s->async_lock, NULL);
+	pthread_cond_init(&s->state_cv, NULL);
+}
+
+static void mock_server_destroy(struct mock_server_ctx *s)
+{
+	pthread_cond_destroy(&s->state_cv);
+	pthread_mutex_destroy(&s->async_lock);
+}
+
+static struct cinder_peer *mock_server_wait_peer(struct mock_server_ctx *s)
+{
+	pthread_mutex_lock(&s->async_lock);
+	while (!s->opened)
+		pthread_cond_wait(&s->state_cv, &s->async_lock);
+	struct cinder_peer *p = s->peer;
+	pthread_mutex_unlock(&s->async_lock);
+	return p;
+}
+
+static void mock_server_wait_stalls(struct mock_server_ctx *s, unsigned int count)
+{
+	pthread_mutex_lock(&s->async_lock);
+	while (s->stall_seen < count)
+		pthread_cond_wait(&s->state_cv, &s->async_lock);
+	pthread_mutex_unlock(&s->async_lock);
+}
 
 struct slow_reply_arg {
 	struct cinder_peer *peer;
 	uint16_t            op;
 	uint32_t            req_id;
 	uint32_t            val;
+	useconds_t          delay_us;
 };
 
 static void *slow_reply_worker(void *varg)
 {
 	struct slow_reply_arg *a = (struct slow_reply_arg *)varg;
-	usleep(25000); /* 25 ms so fast replies overtake us out of order */
+	usleep(a->delay_us);
 	uint32_t out = a->val ^ 0x5A5A5A5Au;
-	struct cinder_reply_spec rs = {
-		.op        = a->op,
-		.req_id    = a->req_id,
-		.status    = 0,
-		.part0     = &out,
-		.part0_len = sizeof(out),
-	};
-	(void)cinder_peer_reply(a->peer, &rs);
+	(void)cinder_peer_reply_simple(a->peer, a->op, a->req_id, 0, &out, sizeof(out));
 	free(a);
 	return NULL;
 }
@@ -289,7 +328,11 @@ static void *slow_reply_worker(void *varg)
 static void mock_on_open(struct cinder_peer *peer, void *vctx)
 {
 	struct mock_server_ctx *s = (struct mock_server_ctx *)vctx;
-	s->peer = peer;
+	pthread_mutex_lock(&s->async_lock);
+	s->peer   = peer;
+	s->opened = true;
+	pthread_cond_broadcast(&s->state_cv);
+	pthread_mutex_unlock(&s->async_lock);
 }
 
 static void mock_on_disconnect(struct cinder_peer *peer, int32_t reason, void *vctx)
@@ -304,8 +347,7 @@ static void mock_on_disconnect(struct cinder_peer *peer, int32_t reason, void *v
 		pthread_join(s->slow_thread, NULL);
 
 	/* Verify a late reply inside on_disconnect cleanly returns -ECONNRESET */
-	struct cinder_reply_spec rs = { .op = CINDER_OP_PING, .req_id = 999, .status = 0 };
-	int32_t late = cinder_peer_reply(peer, &rs);
+	int32_t late = cinder_peer_reply_simple(peer, CINDER_OP_PING, 999, 0, NULL, 0);
 	atomic_store(&s->late_reply_rc, late);
 	atomic_store(&s->disconnect_seen, true);
 }
@@ -318,41 +360,86 @@ static void mock_on_request(struct cinder_peer *peer,
 	struct mock_server_ctx *s = (struct mock_server_ctx *)vctx;
 
 	switch (hdr->op) {
-	case CINDER_OP_PING: {
-		struct cinder_reply_spec rs = { .op = hdr->op, .req_id = hdr->req_id };
-		(void)cinder_peer_reply(peer, &rs);
+	case CINDER_OP_PING:
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
 		return;
-	}
+
 	case TEST_OP_NOREPLY_PING:
 		atomic_fetch_add(&s->noreply_count, 1u);
 		return;
 
-	case TEST_OP_ECHO: {
-		struct cinder_reply_spec rs = {
-			.op        = hdr->op,
-			.req_id    = hdr->req_id,
-			.part0     = payload,
-			.part0_len = hdr->payload_len,
-		};
-		(void)cinder_peer_reply(peer, &rs);
+	case TEST_OP_ECHO:
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0,
+					       payload, hdr->payload_len);
 		return;
-	}
 
-	case TEST_OP_SLOW_ECHO: {
+	case TEST_OP_SLOW_ECHO:
+	case TEST_OP_DELAYED_ECHO: {
 		uint32_t val = 0;
 		if (hdr->payload_len >= sizeof(val))
 			memcpy(&val, payload, sizeof(val));
 		struct slow_reply_arg *a = (struct slow_reply_arg *)calloc(1, sizeof(*a));
-		a->peer   = peer;
-		a->op     = hdr->op;
-		a->req_id = hdr->req_id;
-		a->val    = val;
+		a->peer     = peer;
+		a->op       = hdr->op;
+		a->req_id   = hdr->req_id;
+		a->val      = val;
+		a->delay_us = (hdr->op == TEST_OP_DELAYED_ECHO) ? 120000u : 25000u;
 		pthread_mutex_lock(&s->async_lock);
+		if (s->slow_started) {
+			pthread_t prev = s->slow_thread;
+			s->slow_started = false;
+			pthread_mutex_unlock(&s->async_lock);
+			pthread_join(prev, NULL);
+			pthread_mutex_lock(&s->async_lock);
+		}
 		if (pthread_create(&s->slow_thread, NULL, slow_reply_worker, a) == 0)
 			s->slow_started = true;
 		else
 			free(a);
 		pthread_mutex_unlock(&s->async_lock);
+		return;
+	}
+
+	case CINDER_OP_LX_BAR_RW: {
+		if (hdr->payload_len < sizeof(struct cinder_lx_bar_rw_req)) {
+			if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+				(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+							       -CINDER_LX_EINVAL, NULL, 0);
+			return;
+		}
+		struct cinder_lx_bar_rw_req breq;
+		memcpy(&breq, payload, sizeof(breq));
+		if (breq.is_write) {
+			s->bar_val = breq.value ^ ((uint64_t)breq.bar << 32) ^ breq.offset;
+			return;
+		}
+		struct cinder_lx_bar_rw_resp bresp = { .value = s->bar_val };
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0,
+					       &bresp, sizeof(bresp));
+		return;
+	}
+
+	case TEST_OP_DEFENSIVE_CHECKS: {
+		/* Verify cinder_peer_reply() rejects bad inputs without writing bytes */
+		struct cinder_reply_spec bad_part0 = {
+			.op = hdr->op, .req_id = hdr->req_id,
+			.part0 = NULL, .part0_len = 8,
+		};
+		struct cinder_reply_spec bad_part1 = {
+			.op = hdr->op, .req_id = hdr->req_id,
+			.part1 = NULL, .part1_len = 8,
+		};
+		struct cinder_reply_spec bad_mask = {
+			.op = hdr->op, .req_id = hdr->req_id,
+			.slab_mask = (1u << CINDER_MAX_WIRE_SLABS),
+		};
+		int32_t r0 = cinder_peer_reply(peer, &bad_part0);
+		int32_t r1 = cinder_peer_reply(peer, &bad_part1);
+		int32_t r2 = cinder_peer_reply(peer, &bad_mask);
+		int32_t ok = (r0 == -CINDER_LX_EINVAL &&
+			      r1 == -CINDER_LX_EINVAL &&
+			      r2 == -CINDER_LX_EINVAL) ? 0 : -CINDER_LX_EIO;
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, ok, NULL, 0);
 		return;
 	}
 
@@ -430,17 +517,16 @@ static void mock_on_request(struct cinder_peer *peer,
 
 	case TEST_OP_STALL:
 		/* Intentionally hold without replying so sync timeout or shutdown fires */
+		pthread_mutex_lock(&s->async_lock);
+		s->stall_seen++;
+		pthread_cond_broadcast(&s->state_cv);
+		pthread_mutex_unlock(&s->async_lock);
 		return;
 
-	default: {
-		struct cinder_reply_spec rs = {
-			.op     = hdr->op,
-			.req_id = hdr->req_id,
-			.status = -CINDER_LX_ENOTTY,
-		};
-		(void)cinder_peer_reply(peer, &rs);
+	default:
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+					       -CINDER_LX_ENOTTY, NULL, 0);
 		return;
-	}
 	}
 }
 
@@ -452,7 +538,8 @@ static void *mock_server_thread(void *arg)
 		.on_request    = mock_on_request,
 		.on_disconnect = mock_on_disconnect,
 	};
-	(void)cinder_peer_serve(s->fd, &s->slab_ops, &cb, s);
+	int32_t rc = cinder_peer_serve(s->fd, s->pool ? &s->slab_ops : NULL, &cb, s);
+	atomic_store(&s->serve_rc, rc);
 	return NULL;
 }
 
@@ -485,13 +572,7 @@ static void test_multiplex_and_framing(void)
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 
 	struct mock_server_ctx srv;
-	memset(&srv, 0, sizeof(srv));
-	srv.fd                  = sv[0];
-	srv.pool                = &pool;
-	srv.slab_ops.ctx        = &pool;
-	srv.slab_ops.va_to_slab = fake_va_to_slab;
-	srv.slab_ops.slab_fd    = fake_slab_fd;
-	pthread_mutex_init(&srv.async_lock, NULL);
+	mock_server_init(&srv, sv[0], &pool);
 
 	pthread_t st;
 	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server");
@@ -577,7 +658,7 @@ static void test_multiplex_and_framing(void)
 	CHECK(atomic_load(&srv.late_reply_rc) == -CINDER_LX_ECONNRESET,
 	      "late reply inside on_disconnect -> -ECONNRESET");
 
-	pthread_mutex_destroy(&srv.async_lock);
+	mock_server_destroy(&srv);
 	fake_pool_destroy(&pool);
 }
 
@@ -601,13 +682,7 @@ static void test_slab_bundle_and_map(void)
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 
 	struct mock_server_ctx srv;
-	memset(&srv, 0, sizeof(srv));
-	srv.fd                  = sv[0];
-	srv.pool                = &pool;
-	srv.slab_ops.ctx        = &pool;
-	srv.slab_ops.va_to_slab = fake_va_to_slab;
-	srv.slab_ops.slab_fd    = fake_slab_fd;
-	pthread_mutex_init(&srv.async_lock, NULL);
+	mock_server_init(&srv, sv[0], &pool);
 
 	pthread_t st;
 	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server");
@@ -721,7 +796,7 @@ static void test_slab_bundle_and_map(void)
 
 	cinder_client_close(cli);
 	pthread_join(st, NULL);
-	pthread_mutex_destroy(&srv.async_lock);
+	mock_server_destroy(&srv);
 	fake_pool_destroy(&pool);
 }
 
@@ -747,16 +822,14 @@ static void *once_accept_thread(void *varg)
 	int cfd = accept(lfd, NULL, NULL);
 	if (cfd >= 0) {
 		struct mock_server_ctx srv;
-		memset(&srv, 0, sizeof(srv));
-		srv.fd = cfd;
-		pthread_mutex_init(&srv.async_lock, NULL);
+		mock_server_init(&srv, cfd, NULL);
 		static const struct cinder_peer_callbacks cb = {
 			.on_open       = mock_on_open,
 			.on_request    = mock_on_request,
 			.on_disconnect = mock_on_disconnect,
 		};
 		(void)cinder_peer_serve(cfd, NULL, &cb, &srv);
-		pthread_mutex_destroy(&srv.async_lock);
+		mock_server_destroy(&srv);
 	}
 	return NULL;
 }
@@ -767,9 +840,7 @@ static void test_sync_timeout_disconnect_and_once(void)
 	int sv[2];
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 	struct mock_server_ctx srv;
-	memset(&srv, 0, sizeof(srv));
-	srv.fd = sv[0];
-	pthread_mutex_init(&srv.async_lock, NULL);
+	mock_server_init(&srv, sv[0], NULL);
 	pthread_t st;
 	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server");
 
@@ -788,13 +859,11 @@ static void test_sync_timeout_disconnect_and_once(void)
 	      "subsequent sync call fails fast with -ENODEV");
 	cinder_client_close(cli);
 	pthread_join(st, NULL);
-	pthread_mutex_destroy(&srv.async_lock);
+	mock_server_destroy(&srv);
 
 	/* 5b. Abrupt daemon shutdown wakes blocked async client with -ENODEV */
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 2");
-	memset(&srv, 0, sizeof(srv));
-	srv.fd = sv[0];
-	pthread_mutex_init(&srv.async_lock, NULL);
+	mock_server_init(&srv, sv[0], NULL);
 	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server 2");
 
 	struct cinder_client_opts aopts = {
@@ -802,17 +871,18 @@ static void test_sync_timeout_disconnect_and_once(void)
 		.flags      = CINDER_CLIENT_ADOPT_FD,
 	};
 	CHECK(cinder_client_open(&aopts, &cli) == 0, "async open");
+	struct cinder_peer *peer = mock_server_wait_peer(&srv);
 	struct stall_waiter_arg wa = { .cli = cli };
 	pthread_t wt;
 	CHECK(pthread_create(&wt, NULL, stall_waiter_thread, &wa) == 0, "spawn waiter");
-	usleep(20000);
-	cinder_peer_shutdown(srv.peer);
+	mock_server_wait_stalls(&srv, 1u);
+	cinder_peer_shutdown(peer);
 	pthread_join(wt, NULL);
 	CHECK(wa.rc == -CINDER_LX_ENODEV, "disconnect wakes waiter with -ENODEV (got %d)", wa.rc);
 	CHECK(cinder_client_is_gone(cli), "client marked gone");
 	cinder_client_close(cli);
 	pthread_join(st, NULL);
-	pthread_mutex_destroy(&srv.async_lock);
+	mock_server_destroy(&srv);
 
 	/* 5c. Bad wire version (v1) rejected with -EPROTO */
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 3");
@@ -861,6 +931,451 @@ static void test_sync_timeout_disconnect_and_once(void)
 	unlink(sock_path);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Test 6: Concurrent cinder_client_close() with blocked RPC callers         */
+/* ------------------------------------------------------------------------- */
+
+static void test_concurrent_close_under_active_calls(void)
+{
+	/* 6a. Multiplexed async client with 4 concurrent blocked callers */
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+	struct mock_server_ctx srv;
+	mock_server_init(&srv, sv[0], NULL);
+	pthread_t st;
+	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server");
+
+	struct cinder_client *cli = NULL;
+	struct cinder_client_opts aopts = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_ADOPT_FD,
+	};
+	CHECK(cinder_client_open(&aopts, &cli) == 0, "async open");
+
+	struct stall_waiter_arg args[4];
+	pthread_t wt[4];
+	for (int i = 0; i < 4; i++) {
+		args[i].cli = cli;
+		args[i].rc  = 0;
+		CHECK(pthread_create(&wt[i], NULL, stall_waiter_thread, &args[i]) == 0,
+		      "spawn waiter %d", i);
+	}
+	mock_server_wait_stalls(&srv, 4u);
+
+	/* Must wait for all 4 active callers to wake & exit before freeing cli */
+	cinder_client_close(cli);
+
+	for (int i = 0; i < 4; i++) {
+		pthread_join(wt[i], NULL);
+		CHECK(args[i].rc == -CINDER_LX_ENODEV || args[i].rc == -CINDER_LX_ESHUTDOWN,
+		      "caller %d woke cleanly (rc=%d)", i, args[i].rc);
+	}
+	pthread_join(st, NULL);
+	mock_server_destroy(&srv);
+
+	/* 6b. Sync-only client with blocked caller during concurrent close */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair sync");
+	mock_server_init(&srv, sv[0], NULL);
+	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn sync server");
+
+	struct cinder_client_opts sopts = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_SYNC_ONLY | CINDER_CLIENT_ADOPT_FD,
+	};
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "sync open");
+
+	struct stall_waiter_arg sw = { .cli = cli, .rc = 0 };
+	pthread_t swt;
+	CHECK(pthread_create(&swt, NULL, stall_waiter_thread, &sw) == 0, "spawn sync waiter");
+	mock_server_wait_stalls(&srv, 1u);
+
+	cinder_client_close(cli);
+
+	pthread_join(swt, NULL);
+	CHECK(sw.rc < 0, "sync caller woke with error (rc=%d)", sw.rc);
+	pthread_join(st, NULL);
+	mock_server_destroy(&srv);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Test 7: Async client with timeout_ms > 0 survives idle & per-call timeout */
+/* ------------------------------------------------------------------------- */
+
+static void test_async_idle_and_per_call_timeout(void)
+{
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
+	struct mock_server_ctx srv;
+	mock_server_init(&srv, sv[0], NULL);
+	pthread_t st;
+	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server");
+
+	struct cinder_client *cli = NULL;
+	struct cinder_client_opts opts = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_ADOPT_FD,
+		.timeout_ms = 50,
+	};
+	CHECK(cinder_client_open(&opts, &cli) == 0, "async timed open");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == 0, "initial ping");
+
+	/* Stay completely idle for 120 ms (> 2x timeout_ms): connection must stay alive! */
+	usleep(120000);
+	CHECK(!cinder_client_is_gone(cli), "async client still alive after idle > timeout_ms");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == 0,
+	      "ping succeeds after 120ms idle");
+
+	/* Server delays reply by 120 ms -> per-call timeout returns -ETIME without teardown */
+	uint32_t in = 0x11223344u, out = 0;
+	int32_t rc = cinder_client_call(cli, TEST_OP_DELAYED_ECHO,
+					&in, sizeof(in), &out, sizeof(out));
+	CHECK(rc == -CINDER_LX_ETIME, "delayed reply timed out with -ETIME (got %d)", rc);
+	CHECK(!cinder_client_is_gone(cli), "connection preserved after per-call timeout");
+
+	/* Let the late delayed reply arrive and be drained by reader thread */
+	usleep(150000);
+
+	/* Subsequent RPC must succeed with intact framing */
+	uint32_t echo_in = 0xDEADBEEFu, echo_out = 0;
+	CHECK(cinder_client_call(cli, TEST_OP_ECHO,
+				 &echo_in, sizeof(echo_in),
+				 &echo_out, sizeof(echo_out)) == 0,
+	      "echo succeeds after late timed-out reply drained");
+	CHECK(echo_out == echo_in, "echo payload matches after drain");
+
+	cinder_client_close(cli);
+	pthread_join(st, NULL);
+	mock_server_destroy(&srv);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Test 8: Adversarial SCM_RIGHTS, Slab Bundle validation, & FD_CLOEXEC      */
+/* ------------------------------------------------------------------------- */
+
+static int send_raw_hdr_with_fds(int fd, const struct cinder_msg_hdr *hdr,
+				 const int *fds, unsigned int nfds)
+{
+	struct iovec iov = {
+		.iov_base = (void *)hdr,
+		.iov_len  = sizeof(*hdr),
+	};
+	union {
+		struct cmsghdr align;
+		uint8_t        buf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
+	} cbuf;
+	memset(&cbuf, 0, sizeof(cbuf));
+
+	struct msghdr msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov    = &iov;
+	msg.msg_iovlen = 1;
+	if (nfds > 0) {
+		msg.msg_control    = cbuf.buf;
+		msg.msg_controllen = (socklen_t)CMSG_SPACE(sizeof(int) * nfds);
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+		cm->cmsg_level = SOL_SOCKET;
+		cm->cmsg_type  = SCM_RIGHTS;
+		cm->cmsg_len   = (socklen_t)CMSG_LEN(sizeof(int) * nfds);
+		memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
+	}
+	return (sendmsg(fd, &msg, 0) == (ssize_t)sizeof(*hdr)) ? 0 : -1;
+}
+
+static void snapshot_open_fds(uint8_t *open_map, int max_fd)
+{
+	for (int i = 0; i < max_fd; i++)
+		open_map[i] = (fcntl(i, F_GETFD) != -1) ? 1u : 0u;
+}
+
+static void test_adversarial_scm_rights_and_cloexec(void)
+{
+	struct fake_slab_pool pool;
+	CHECK(fake_pool_init(&pool) == 0, "fake_pool_init");
+	pool.vas[0][0] = 0x77;
+
+	/* 8a. Stray SCM_RIGHTS fd sent to cinder_peer_serve() -> -EPROTO */
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8a");
+	struct mock_server_ctx srv;
+	mock_server_init(&srv, sv[0], &pool);
+	pthread_t st;
+	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server 8a");
+	struct cinder_msg_hdr req_hdr = {
+		.magic   = CINDER_WIRE_MAGIC,
+		.version = CINDER_WIRE_VERSION,
+		.op      = CINDER_OP_PING,
+		.req_id  = 1u,
+	};
+	CHECK(send_raw_hdr_with_fds(sv[1], &req_hdr, &pool.fds[0], 1u) == 0, "send stray fd to server");
+	pthread_join(st, NULL);
+	CHECK(atomic_load(&srv.serve_rc) == -CINDER_LX_EPROTO,
+	      "server rejects stray SCM_RIGHTS with -EPROTO (got %d)", atomic_load(&srv.serve_rc));
+	close(sv[1]);
+	mock_server_destroy(&srv);
+
+	/* 8b. Stray fd sent to client without CINDER_FLAG_HAS_SLAB_FDS -> -EPROTO */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8b");
+	struct cinder_client *cli = NULL;
+	struct cinder_client_opts sopts = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_SYNC_ONLY | CINDER_CLIENT_ADOPT_FD,
+		.timeout_ms = 500,
+	};
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8b");
+	struct cinder_msg_hdr rep_hdr = {
+		.magic   = CINDER_WIRE_MAGIC,
+		.version = CINDER_WIRE_VERSION,
+		.op      = CINDER_OP_PING,
+		.flags   = 0,
+		.req_id  = 1u,
+	};
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, &pool.fds[0], 1u) == 0, "inject stray reply fd");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "stray fd without HAS_SLAB_FDS -> -EPROTO");
+	cinder_client_close(cli);
+	close(sv[0]);
+
+	/* 8c. Mismatched nslab_fds (2) vs attached fds (1) -> -EPROTO */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8c");
+	sopts.adopted_fd = sv[1];
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8c");
+	struct cinder_slab_bundle_hdr bad_bh = { .nslab_fds = 2u, .reserved = 0 };
+	struct cinder_slab_desc descs2[2] = {
+		{ .slab_id = 0, .reserved = 0, .slab_size = FAKE_SLAB_BYTES },
+		{ .slab_id = 1, .reserved = 0, .slab_size = FAKE_SLAB_BYTES },
+	};
+	rep_hdr.flags       = CINDER_FLAG_HAS_SLAB_FDS;
+	rep_hdr.payload_len = (uint32_t)(sizeof(bad_bh) + sizeof(descs2));
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, &pool.fds[0], 1u) == 0, "inject mismatched hdr");
+	CHECK(send(sv[0], &bad_bh, sizeof(bad_bh), 0) == (ssize_t)sizeof(bad_bh), "send bad_bh");
+	CHECK(send(sv[0], descs2, sizeof(descs2), 0) == (ssize_t)sizeof(descs2), "send descs2");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "mismatched nslab_fds vs attached fds -> -EPROTO");
+	cinder_client_close(cli);
+	close(sv[0]);
+
+	/* 8d. Duplicate slab_id in same bundle -> -EPROTO */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8d");
+	sopts.adopted_fd = sv[1];
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8d");
+	struct cinder_slab_bundle_hdr dup_bh = { .nslab_fds = 2u, .reserved = 0 };
+	struct cinder_slab_desc dup_descs[2] = {
+		{ .slab_id = 0, .reserved = 0, .slab_size = FAKE_SLAB_BYTES },
+		{ .slab_id = 0, .reserved = 0, .slab_size = FAKE_SLAB_BYTES },
+	};
+	int dup_fds[2] = { pool.fds[0], pool.fds[1] };
+	rep_hdr.flags       = CINDER_FLAG_HAS_SLAB_FDS;
+	rep_hdr.payload_len = (uint32_t)(sizeof(dup_bh) + sizeof(dup_descs));
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, dup_fds, 2u) == 0, "inject dup hdr");
+	CHECK(send(sv[0], &dup_bh, sizeof(dup_bh), 0) == (ssize_t)sizeof(dup_bh), "send dup_bh");
+	CHECK(send(sv[0], dup_descs, sizeof(dup_descs), 0) == (ssize_t)sizeof(dup_descs), "send dup_descs");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "duplicate slab_id in bundle -> -EPROTO");
+	cinder_client_close(cli);
+	close(sv[0]);
+
+	/* 8e. descs[i].reserved != 0 -> -EPROTO */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8e");
+	sopts.adopted_fd = sv[1];
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8e");
+	struct cinder_slab_bundle_hdr rsv_bh = { .nslab_fds = 1u, .reserved = 0 };
+	struct cinder_slab_desc rsv_desc = {
+		.slab_id = 0, .reserved = 1u, .slab_size = FAKE_SLAB_BYTES,
+	};
+	rep_hdr.flags       = CINDER_FLAG_HAS_SLAB_FDS;
+	rep_hdr.payload_len = (uint32_t)(sizeof(rsv_bh) + sizeof(rsv_desc));
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, &pool.fds[0], 1u) == 0, "inject reserved hdr");
+	CHECK(send(sv[0], &rsv_bh, sizeof(rsv_bh), 0) == (ssize_t)sizeof(rsv_bh), "send rsv_bh");
+	CHECK(send(sv[0], &rsv_desc, sizeof(rsv_desc), 0) == (ssize_t)sizeof(rsv_desc), "send rsv_desc");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "descs[0].reserved != 0 -> -EPROTO");
+	cinder_client_close(cli);
+	close(sv[0]);
+
+	/* 8f. Install slab 0, verify FD_CLOEXEC, then reject overwrite without closing slab 0 */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8f");
+	sopts.adopted_fd = sv[1];
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8f");
+
+	uint8_t fds_before[512];
+	uint8_t fds_after[512];
+	snapshot_open_fds(fds_before, 512);
+
+	struct cinder_slab_bundle_hdr ok_bh = { .nslab_fds = 1u, .reserved = 0 };
+	struct cinder_slab_desc ok_desc = {
+		.slab_id = 0, .reserved = 0, .slab_size = FAKE_SLAB_BYTES,
+	};
+	rep_hdr.req_id      = 1u;
+	rep_hdr.flags       = CINDER_FLAG_HAS_SLAB_FDS;
+	rep_hdr.payload_len = (uint32_t)(sizeof(ok_bh) + sizeof(ok_desc));
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, &pool.fds[0], 1u) == 0, "send valid slab 0");
+	CHECK(send(sv[0], &ok_bh, sizeof(ok_bh), 0) == (ssize_t)sizeof(ok_bh), "send ok_bh");
+	CHECK(send(sv[0], &ok_desc, sizeof(ok_desc), 0) == (ssize_t)sizeof(ok_desc), "send ok_desc");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == 0, "install slab 0");
+
+	/* Drain client's request bytes from sv[0] */
+	struct cinder_msg_hdr sink_req;
+	CHECK(recv(sv[0], &sink_req, sizeof(sink_req), MSG_WAITALL) == (ssize_t)sizeof(sink_req),
+	      "drain req 1");
+
+	/* Verify newly installed slab fd has FD_CLOEXEC set */
+	snapshot_open_fds(fds_after, 512);
+	int new_fd_count = 0;
+	for (int i = 0; i < 512; i++) {
+		if (!fds_before[i] && fds_after[i]) {
+			int flags = fcntl(i, F_GETFD);
+			CHECK(flags != -1 && (flags & FD_CLOEXEC) != 0,
+			      "installed slab fd %d has FD_CLOEXEC", i);
+			new_fd_count++;
+		}
+	}
+	CHECK(new_fd_count == 1, "exactly 1 new slab fd installed (got %d)", new_fd_count);
+
+	/* Now inject reply attempting to overwrite already-installed slab 0 with slab 1's fd */
+	rep_hdr.req_id = 2u;
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, &pool.fds[1], 1u) == 0, "send overwrite slab 0");
+	CHECK(send(sv[0], &ok_bh, sizeof(ok_bh), 0) == (ssize_t)sizeof(ok_bh), "send ow_bh");
+	CHECK(send(sv[0], &ok_desc, sizeof(ok_desc), 0) == (ssize_t)sizeof(ok_desc), "send ow_desc");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "overwrite of installed slab_id -> -EPROTO");
+
+	/* Verify original slab 0 fd is STILL valid and readable via cinder_client_map() */
+	struct cinder_mmap_extent ext0 = {
+		.backing     = CINDER_RANGE_CPU,
+		.slab_or_bar = 0,
+		.offset      = 0,
+		.bytes       = 16384u,
+	};
+	struct cinder_map_req mreq0 = {
+		.fixed_target = NULL,
+		.length       = 16384u,
+		.prot         = PROT_READ,
+		.extents      = &ext0,
+		.nextents     = 1,
+	};
+	void *va0 = NULL;
+	CHECK(cinder_client_map(cli, &mreq0, &va0) == 0 && va0 != NULL,
+	      "original slab 0 still mappable after rejected overwrite");
+	CHECK(((const uint8_t *)va0)[0] == 0x77, "original slab 0 bytes intact");
+	munmap(va0, 16384u);
+
+	/* Verify rejected overwrite leaked 0 fds */
+	uint8_t fds_post_ow[512];
+	snapshot_open_fds(fds_post_ow, 512);
+	int leaked = 0;
+	for (int i = 0; i < 512; i++) {
+		if (!fds_after[i] && fds_post_ow[i])
+			leaked++;
+	}
+	CHECK(leaked == 0, "rejected overwrite leaked 0 fds (got %d)", leaked);
+
+	cinder_client_close(cli);
+	close(sv[0]);
+	fake_pool_destroy(&pool);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Test 9: Split 1-byte header recv, bar_rw helper, & defensive checks       */
+/* ------------------------------------------------------------------------- */
+
+static void *split_byte_server_thread(void *varg)
+{
+	int fd = (int)(intptr_t)varg;
+	struct cinder_msg_hdr req;
+	if (recv(fd, &req, sizeof(req), MSG_WAITALL) != (ssize_t)sizeof(req))
+		return NULL;
+	uint32_t val = 0;
+	if (req.payload_len == sizeof(val)) {
+		if (recv(fd, &val, sizeof(val), MSG_WAITALL) != (ssize_t)sizeof(val))
+			return NULL;
+	}
+	struct cinder_msg_hdr rep = {
+		.magic       = CINDER_WIRE_MAGIC,
+		.version     = CINDER_WIRE_VERSION,
+		.op          = req.op,
+		.flags       = 0,
+		.req_id      = req.req_id,
+		.payload_len = sizeof(val),
+		.status      = 0,
+	};
+	/* Send reply header 1 byte at a time to exercise partial-header loop */
+	const uint8_t *p = (const uint8_t *)&rep;
+	for (size_t i = 0; i < sizeof(rep); i++) {
+		if (send(fd, p + i, 1, 0) != 1)
+			return NULL;
+		usleep(500);
+	}
+	uint32_t out = val ^ 0x13579BDFu;
+	(void)send(fd, &out, sizeof(out), 0);
+	return NULL;
+}
+
+static void test_split_header_and_helpers(void)
+{
+	/* 9a. Split 1-byte header recv */
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 9a");
+	pthread_t st;
+	CHECK(pthread_create(&st, NULL, split_byte_server_thread, (void *)(intptr_t)sv[0]) == 0,
+	      "spawn split server");
+
+	struct cinder_client *cli = NULL;
+	struct cinder_client_opts aopts = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_ADOPT_FD,
+		.timeout_ms = 2000,
+	};
+	CHECK(cinder_client_open(&aopts, &cli) == 0, "open 9a");
+	uint32_t in = 0x2468ACE0u, out = 0;
+	CHECK(cinder_client_call(cli, TEST_OP_ECHO, &in, sizeof(in), &out, sizeof(out)) == 0,
+	      "1-byte split header rpc");
+	CHECK(out == (in ^ 0x13579BDFu), "split header payload match");
+	cinder_client_close(cli);
+	pthread_join(st, NULL);
+	close(sv[0]);
+
+	/* 9b. cinder_client_bar_rw() + cinder_peer_reply() & call_ex() defensive checks */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 9b");
+	struct mock_server_ctx srv;
+	mock_server_init(&srv, sv[0], NULL);
+	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server 9b");
+
+	struct cinder_client_opts opts9b = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_ADOPT_FD,
+	};
+	CHECK(cinder_client_open(&opts9b, &cli) == 0, "open 9b");
+
+	/* Invalid bar_rw arguments */
+	uint64_t bv = 0xCAFEu;
+	CHECK(cinder_client_bar_rw(NULL, 0, 0, 4, false, &bv) == -1, "bar_rw NULL cli");
+	CHECK(cinder_client_bar_rw(cli, 0, 0, 4, false, NULL) == -1, "bar_rw NULL val");
+	CHECK(cinder_client_bar_rw(cli, 0, 0, 3, false, &bv) == -1, "bar_rw invalid width 3");
+
+	/* Write (NOREPLY) followed by read (zero-malloc stack response) */
+	uint64_t wval = 0x1122334455667788ULL;
+	CHECK(cinder_client_bar_rw(cli, 5, 0x1040u, 8, true, &wval) == 0, "bar_rw write");
+	uint64_t rval = 0;
+	CHECK(cinder_client_bar_rw(cli, 5, 0x1040u, 8, false, &rval) == 0, "bar_rw read");
+	CHECK(rval == (wval ^ (5ULL << 32) ^ 0x1040ULL), "bar_rw read matches written value");
+
+	/* Server-side defensive checks (bad part0/part1 & upper slab_mask bits) */
+	CHECK(cinder_client_call(cli, TEST_OP_DEFENSIVE_CHECKS, NULL, 0, NULL, 0) == 0,
+	      "cinder_peer_reply defensive checks passed");
+
+	/* Client-side pre-validation of rep->part0 / rep->part1 */
+	struct cinder_rpc_req preq = { .op = CINDER_OP_PING };
+	struct cinder_rpc_reply bad_rep = { .part0 = NULL, .part0_cap = 16 };
+	CHECK(cinder_client_call_ex(cli, &preq, &bad_rep) == -CINDER_LX_EINVAL,
+	      "call_ex rejects NULL rep->part0 with part0_cap > 0");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == 0,
+	      "connection healthy after call_ex -EINVAL");
+
+	cinder_client_close(cli);
+	pthread_join(st, NULL);
+	mock_server_destroy(&srv);
+}
+
 int main(void)
 {
 	test_errno_and_strerror();
@@ -868,9 +1383,13 @@ int main(void)
 	test_multiplex_and_framing();
 	test_slab_bundle_and_map();
 	test_sync_timeout_disconnect_and_once();
+	test_concurrent_close_under_active_calls();
+	test_async_idle_and_per_call_timeout();
+	test_adversarial_scm_rights_and_cloexec();
+	test_split_header_and_helpers();
 
 	if (g_failures == 0) {
-		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (5/5 suites)\n");
+		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (9/9 suites)\n");
 		return 0;
 	}
 	fprintf(stderr, "CINDER WIRE v2 TESTS FAILED (%d failures)\n", g_failures);

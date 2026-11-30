@@ -33,16 +33,23 @@
 struct fixed_map_rec {
 	struct fixed_map_rec *next;
 	void                 *addr;
-	uint64_t              length;
 	uint64_t              span;
 	uint64_t              handle;
 };
 
 static pthread_mutex_t       g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cinder_client *g_client = NULL;
+static char                  g_mlg_bar_ctx;
 
 static pthread_mutex_t      g_fixed_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct fixed_map_rec *g_fixed_maps = NULL;
+
+static int wire_err_to_host_errno(int32_t err)
+{
+	int32_t mag = (err == INT32_MIN) ? CINDER_LX_EIO : (err < 0 ? -err : err);
+	int he = cinder_wire_errno(mag, CINDER_ERRNO_WIRE_TO_HOST);
+	return he > 0 ? he : EIO;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Lazy Cinder Wire client session                                           */
@@ -93,34 +100,7 @@ static int bar_rw_rpc(void *ctx, uint32_t bar, uint64_t offset,
 	struct cinder_client *cli = ensure_client(&err);
 	if (!cli)
 		return err;
-
-	struct cinder_lx_bar_rw_req req = {
-		.bar      = bar,
-		.width    = width,
-		.is_write = is_write ? 1u : 0u,
-		.reserved = 0,
-		.offset   = offset,
-		.value    = is_write ? *val : 0u,
-	};
-	if (is_write) {
-		struct cinder_rpc_req rpc = {
-			.op        = CINDER_OP_LX_BAR_RW,
-			.flags     = CINDER_FLAG_NOREPLY,
-			.part0     = &req,
-			.part0_len = sizeof(req),
-		};
-		return cinder_client_call_ex(cli, &rpc, NULL);
-	}
-
-	/* Zero-malloc read path inside SIGSEGV/SIGBUS handler */
-	struct cinder_lx_bar_rw_resp resp = {0};
-	int32_t rc = cinder_client_call(cli, CINDER_OP_LX_BAR_RW,
-					&req, sizeof(req), &resp, sizeof(resp));
-	if (rc == 0) {
-		*val = resp.value;
-		return 0;
-	}
-	return -CINDER_LX_EIO;
+	return cinder_client_bar_rw(cli, bar, offset, width, is_write, val);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -186,7 +166,8 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 			.fixed_target = fixed_target,
 			.length       = length,
 			.prot         = mac_prot,
-			.flags        = CINDER_MAP_ROLLBACK_UNMAP,
+			.flags        = fixed_target ? CINDER_MAP_ROLLBACK_RESTORE_NONE
+						     : CINDER_MAP_ROLLBACK_UNMAP,
 			.extents      = ext,
 			.nextents     = resp.nextents,
 		};
@@ -202,7 +183,8 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 			for (uint32_t i = 0; i < resp.nextents; i++) {
 				if (!cinder_bar_trap_register((uintptr_t)base + dst, ext[i].bytes,
 							      resp.handle, ext[i].slab_or_bar,
-							      ext[i].offset, bar_rw_rpc, NULL)) {
+							      ext[i].offset, bar_rw_rpc,
+							      &g_mlg_bar_ctx)) {
 					ok = false;
 					break;
 				}
@@ -211,7 +193,7 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 			if (ok && dst == length) {
 				mapped = base;
 			} else {
-				cinder_bar_trap_unregister(resp.handle, NULL, NULL, NULL);
+				cinder_bar_trap_unregister(resp.handle, &g_mlg_bar_ctx, NULL, NULL);
 				if (!fixed_target)
 					munmap(base, (size_t)length);
 			}
@@ -232,9 +214,13 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 	};
 	r = cinder_client_call(cli, CINDER_OP_LX_MMAP_COMMIT, &commit, sizeof(commit), NULL, 0);
 	if (r != 0) {
-		cinder_bar_trap_unregister(resp.handle, NULL, NULL, NULL);
-		if (!fixed_target)
+		cinder_bar_trap_unregister(resp.handle, &g_mlg_bar_ctx, NULL, NULL);
+		if (fixed_target != NULL) {
+			(void)mmap(mapped, (size_t)length, PROT_NONE,
+				   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+		} else {
 			munmap(mapped, (size_t)length);
+		}
 		struct cinder_lx_munmap_req un = { .handle = resp.handle };
 		(void)cinder_client_call(cli, CINDER_OP_LX_MUNMAP, &un, sizeof(un), NULL, 0);
 		return r;
@@ -281,6 +267,8 @@ static int cinder_ioctl(void *ctx, int fd, uint32_t cmd, const void *frame, size
 			int async)
 {
 	(void)ctx;
+	if (frame_bytes > CINDER_MAX_PAYLOAD_BYTES || rbuf_cap > CINDER_MAX_PAYLOAD_BYTES)
+		return -CINDER_LX_E2BIG;
 	int err = 0;
 	struct cinder_client *cli = ensure_client(&err);
 	if (!cli)
@@ -328,7 +316,7 @@ static int cinder_mmap(void *ctx, int fd, uint64_t offset, uint64_t length, uint
 static int cinder_munmap(void *ctx, uint64_t handle, void *addr, uint64_t length)
 {
 	(void)ctx;
-	cinder_bar_trap_unregister(handle, NULL, NULL, NULL);
+	cinder_bar_trap_unregister(handle, &g_mlg_bar_ctx, NULL, NULL);
 	if (addr && length > 0)
 		munmap(addr, (size_t)length);
 
@@ -416,7 +404,7 @@ static void release_fixed_maps_in_range(uintptr_t start, uintptr_t end)
 	while (detached) {
 		struct fixed_map_rec *cur = detached;
 		detached = cur->next;
-		cinder_bar_trap_unregister(cur->handle, NULL, NULL, NULL);
+		cinder_bar_trap_unregister(cur->handle, &g_mlg_bar_ctx, NULL, NULL);
 		int err = 0;
 		struct cinder_client *cli = ensure_client(&err);
 		if (cli) {
@@ -468,7 +456,7 @@ void *cinder_mlg_mmap(void *addr, size_t length, int prot, int flags, int fd, of
 	int r = cinder_mmap_impl(fixed_target, fd, (uint64_t)offset, span, lprot,
 				 MLG_LX_MAP_SHARED, &mapped, &handle);
 	if (r != 0) {
-		errno = mlg_errno_from_linux(-r);
+		errno = wire_err_to_host_errno(r);
 		return MAP_FAILED;
 	}
 
@@ -479,7 +467,6 @@ void *cinder_mlg_mmap(void *addr, size_t length, int prot, int flags, int fd, of
 		return MAP_FAILED;
 	}
 	rec->addr   = mapped;
-	rec->length = length;
 	rec->span   = span;
 	rec->handle = handle;
 	pthread_mutex_lock(&g_fixed_lock);
@@ -523,7 +510,7 @@ int cinder_mlg_munmap(void *addr, size_t length)
 		while (detached) {
 			struct fixed_map_rec *cur = detached;
 			detached = cur->next;
-			cinder_bar_trap_unregister(cur->handle, NULL, NULL, NULL);
+			cinder_bar_trap_unregister(cur->handle, &g_mlg_bar_ctx, NULL, NULL);
 			if (cli) {
 				struct cinder_lx_munmap_req req = { .handle = cur->handle };
 				int32_t r = cinder_client_call(cli, CINDER_OP_LX_MUNMAP,
@@ -537,7 +524,7 @@ int cinder_mlg_munmap(void *addr, size_t length)
 		if (ur != 0)
 			return ur;
 		if (err != 0) {
-			errno = mlg_errno_from_linux(-err);
+			errno = wire_err_to_host_errno(err);
 			return -1;
 		}
 		return 0;
@@ -634,7 +621,7 @@ int cinder_mlg_materialize_kfd_sysfs(char *dir_out, size_t dir_cap, uint32_t *gp
 	int err = 0;
 	struct cinder_client *cli = ensure_client(&err);
 	if (!cli) {
-		errno = cinder_wire_errno(-err, CINDER_ERRNO_WIRE_TO_HOST);
+		errno = wire_err_to_host_errno(err);
 		return -1;
 	}
 	struct cinder_rpc_req rpc = { .op = CINDER_OP_LX_KFD_TOPOLOGY };
@@ -644,7 +631,7 @@ int cinder_mlg_materialize_kfd_sysfs(char *dir_out, size_t dir_cap, uint32_t *gp
 	    rep.payload_len < sizeof(struct cinder_lx_kfd_topology_resp)) {
 		free(rep.part0);
 		int32_t werr = r ? r : (rep.status ? rep.status : -CINDER_LX_EIO);
-		errno = cinder_wire_errno(-werr, CINDER_ERRNO_WIRE_TO_HOST);
+		errno = wire_err_to_host_errno(werr);
 		return -1;
 	}
 

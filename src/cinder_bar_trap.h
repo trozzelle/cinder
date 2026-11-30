@@ -7,9 +7,9 @@
  *
  * Plain C11 (extern "C") with zero mac_linuxgpu or cinder_wire dependencies:
  *   - Pure in-process ARM64 load/store instruction decoder & emulator
- *     (GP single-reg unsigned/signed + pre/post writeback, GP STP/LDP/LDPSW,
- *     LDAR/STLR/LDAPR, SIMD/FP single-reg B/H/S/D/Q + pre/post writeback,
- *     SIMD/FP STP/LDP S/D/Q).
+ *     (GP single-reg unsigned/signed + pre/post writeback, GP STP/LDP/STNP/LDNP/LDPSW,
+ *     LDAR/STLR/LDAPR/LDAPUR/STLUR, SIMD/FP single-reg B/H/S/D/Q + pre/post writeback,
+ *     SIMD/FP STP/LDP/STNP/LDNP S/D/Q).
  *   - Direct ucontext_t helper for callers owning a custom crash_handler
  *     (cinderd / tinygpu_bridge).
  *   - Lock-free seqlock BAR region registry + SIGSEGV/SIGBUS handler chaining
@@ -47,17 +47,36 @@ struct cinder_arm64_state {
 };
 
 /*
- * Decode and emulate a single ARM64 load/store instruction against (bar, offset).
- * On success: commits register updates and advances state->pc += 4, returns true.
- * On unsupported instruction or mmio_rw failure: leaves state->pc untouched and returns false.
+ * Decode and emulate a single ARM64 load/store instruction against (bar, offset)
+ * with an optional upper bound max_bytes on the instruction's total access span
+ * (0 = unbounded).
+ * On success: commits register updates and advances st->pc += 4, returns true.
+ * On unsupported instruction, out-of-bounds span, offset wraparound, or mmio_rw
+ * failure: leaves st untouched (including pc) and returns false.
+ */
+bool cinder_bar_emulate_insn_bounded(uint32_t insn, uint32_t bar, uint64_t offset,
+				     uint64_t max_bytes,
+				     struct cinder_arm64_state *st,
+				     cinder_bar_mmio_fn mmio_rw, void *mmio_ctx);
+
+/*
+ * Unbounded wrapper around cinder_bar_emulate_insn_bounded() (max_bytes = 0).
  */
 bool cinder_bar_emulate_insn(uint32_t insn, uint32_t bar, uint64_t offset,
 			     struct cinder_arm64_state *state,
 			     cinder_bar_mmio_fn mmio_rw, void *mmio_ctx);
 
 /*
- * Emulate the faulting ARM64 instruction in a Darwin ucontext_t against (bar, offset).
+ * Emulate the faulting ARM64 instruction in a Darwin ucontext_t against (bar, offset)
+ * with an optional upper bound max_bytes on the total access span (0 = unbounded).
  * On non-aarch64 hosts, returns false.
+ */
+bool cinder_bar_handle_ucontext_bounded(void *ucontext_ptr, uint32_t bar,
+					uint64_t offset, uint64_t max_bytes,
+					cinder_bar_mmio_fn mmio_rw, void *mmio_ctx);
+
+/*
+ * Unbounded wrapper around cinder_bar_handle_ucontext_bounded() (max_bytes = 0).
  */
 bool cinder_bar_handle_ucontext(void *ucontext_ptr, uint32_t bar, uint64_t offset,
 				cinder_bar_mmio_fn mmio_rw, void *mmio_ctx);
