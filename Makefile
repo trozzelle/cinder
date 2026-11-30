@@ -164,7 +164,7 @@ test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/backend_metal.o
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_hip_mock
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_batch.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp engine/backend_cpu.cpp \
+		-Isrc -Iengine -DCINDER_BATCH_TEST_CPU_ONLY=1 tests/test_engine_batch.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp engine/backend_cpu.cpp \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_batch
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_parity.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp \

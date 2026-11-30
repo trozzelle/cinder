@@ -1909,6 +1909,36 @@ kernel void rope_apply(device float       *vec [[buffer(0)]],
 	vec[base + idx1] = x0 * s + x1 * c;
 }
 
+kernel void rope_apply_batched(device float        *vec       [[buffer(0)]],
+			       constant uint       *positions [[buffer(1)]],
+			       constant RopeParams &p         [[buffer(2)]],
+			       uint gid                       [[thread_position_in_grid]])
+{
+	const uint half_r = p.rotary_dim >> 1;
+	const uint total = p.n_tokens * p.n_heads * half_r;
+	if (gid >= total)
+		return;
+
+	const uint i  = gid % half_r;
+	const uint th = gid / half_r;
+	const uint t  = th / p.n_heads;
+	const uint h  = th % p.n_heads;
+
+	const float freq = 1.0f / pow(p.rope_theta, 2.0f * float(i) / float(p.rotary_dim));
+	const float ang  = float(positions[t]) * freq;
+	const float c    = cos(ang);
+	const float s    = sin(ang);
+
+	const ulong base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
+	const uint idx0  = (p.rope_neox != 0u) ? i : (2u * i);
+	const uint idx1  = (p.rope_neox != 0u) ? (i + half_r) : (2u * i + 1u);
+
+	const float x0 = vec[base + idx0];
+	const float x1 = vec[base + idx1];
+	vec[base + idx0] = x0 * c - x1 * s;
+	vec[base + idx1] = x0 * s + x1 * c;
+}
+
 kernel void kv_cache_write(device const float    *k_in    [[buffer(0)]],
 			   device const float    *v_in    [[buffer(1)]],
 			   device half           *k_cache [[buffer(2)]],
@@ -1924,6 +1954,28 @@ kernel void kv_cache_write(device const float    *k_in    [[buffer(0)]],
 	const uint t   = gid / stride;
 	const uint rem = gid % stride;
 	const ulong dst = ulong(p.pos + t) * ulong(stride) + ulong(rem);
+	k_cache[dst] = half(k_in[gid]);
+	v_cache[dst] = half(v_in[gid]);
+}
+
+kernel void kv_cache_write_batched(device const float           *k_in      [[buffer(0)]],
+				   device const float           *v_in      [[buffer(1)]],
+				   device half                  *k_cache   [[buffer(2)]],
+				   device half                  *v_cache   [[buffer(3)]],
+				   constant uint                *slot_ids  [[buffer(4)]],
+				   constant uint                *positions [[buffer(5)]],
+				   constant KvWriteBatchedParams &p        [[buffer(6)]],
+				   uint gid                                [[thread_position_in_grid]])
+{
+	const uint stride = p.n_kv_heads * p.head_dim;
+	const uint total  = p.n_items * stride;
+	if (gid >= total)
+		return;
+
+	const uint t   = gid / stride;
+	const uint rem = gid % stride;
+	const ulong dst = ulong(slot_ids[t]) * p.kv_slot_elems +
+			  ulong(positions[t]) * ulong(stride) + ulong(rem);
 	k_cache[dst] = half(k_in[gid]);
 	v_cache[dst] = half(v_in[gid]);
 }
@@ -1974,6 +2026,107 @@ kernel void gqa_attention(device const float *q       [[buffer(0)]],
 	for (uint s = sg; s < seq_len; s += n_sg) {
 		device const half *ks = k_cache + ulong(s) * kv_stride + kvh_off;
 		device const half *vs = v_cache + ulong(s) * kv_stride + kvh_off;
+
+		float d_acc = 0.0f;
+		for (uint i = lane; i < hd; i += 32u)
+			d_acc = fma(qh[i], float(ks[i]), d_acc);
+		const float sc = simd_sum(d_acc) * p.scale;
+
+		const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+		const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+		const float w     = exp(sc - m_new);
+
+		l_sg = l_sg * alpha + w;
+		m_sg = m_new;
+
+		for (uint i = lane; i < hd; i += 32u)
+			my_o[i] = fma(w, float(vs[i]), my_o[i] * alpha);
+	}
+
+	threadgroup float tg_m[8];
+	threadgroup float tg_l[8];
+	if (lane == 0u) {
+		tg_m[sg] = m_sg;
+		tg_l[sg] = l_sg;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	bool  have_m   = false;
+	float m_global = 0.0f;
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			m_global = have_m ? max(m_global, tg_m[k]) : tg_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[8];
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			float w = exp(tg_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += tg_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+	for (uint i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint k = 0u; k < n_sg; k++)
+			acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+		float val = acc * inv_l;
+		if (p.has_output_gate != 0u)
+			val *= sigmoid_f32(gate[q_base + i]);
+		out[q_base + i] = val;
+	}
+}
+
+kernel void gqa_attention_batched(device const float        *q         [[buffer(0)]],
+				  device const half         *k_cache   [[buffer(1)]],
+				  device const half         *v_cache   [[buffer(2)]],
+				  device const float        *gate      [[buffer(3)]],
+				  device float              *out       [[buffer(4)]],
+				  constant AttnBatchedParams &p        [[buffer(5)]],
+				  constant uint             *slot_ids  [[buffer(6)]],
+				  constant uint             *positions [[buffer(7)]],
+				  threadgroup float         *tg_o      [[threadgroup(0)]],
+				  uint2 tgid                           [[threadgroup_position_in_grid]],
+				  uint  tid                            [[thread_index_in_threadgroup]],
+				  uint2 tg_size2                       [[threads_per_threadgroup]],
+				  uint  sg                             [[simdgroup_index_in_threadgroup]],
+				  uint  lane                           [[thread_index_in_simdgroup]],
+				  uint  n_sg                           [[simdgroups_per_threadgroup]])
+{
+	const uint h = tgid.x;
+	const uint t = tgid.y;
+	if (h >= p.n_heads || t >= p.n_items)
+		return;
+
+	const uint tg_size   = tg_size2.x * tg_size2.y;
+	const uint hd        = p.head_dim;
+	const uint seq_len   = positions[t] + 1u;
+	const ulong slot_base = ulong(slot_ids[t]) * p.kv_slot_elems;
+	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
+	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const ulong q_base    = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+	const ulong kv_stride = ulong(p.n_kv_heads) * ulong(hd);
+	const ulong kvh_off   = ulong(kvh) * ulong(hd);
+	device const float *qh = q + q_base;
+
+	threadgroup float *my_o = tg_o + sg * hd;
+	for (uint i = lane; i < hd; i += 32u)
+		my_o[i] = 0.0f;
+
+	float m_sg = 0.0f;
+	float l_sg = 0.0f;
+
+	for (uint s = sg; s < seq_len; s += n_sg) {
+		device const half *ks = k_cache + slot_base + ulong(s) * kv_stride + kvh_off;
+		device const half *vs = v_cache + slot_base + ulong(s) * kv_stride + kvh_off;
 
 		float d_acc = 0.0f;
 		for (uint i = lane; i < hd; i += 32u)
@@ -2161,6 +2314,55 @@ kernel void deltanet_conv1d_silu(device const float  *qkv_in     [[buffer(0)]],
 	}
 }
 
+kernel void deltanet_conv1d_silu_batched(device const float    *qkv_in     [[buffer(0)]],
+					 device const float    *conv_w     [[buffer(1)]],
+					 device float          *conv_state [[buffer(2)]],
+					 device float          *qkv_out    [[buffer(3)]],
+					 constant Conv1dParams &p          [[buffer(4)]],
+					 constant uint         *slot_ids   [[buffer(5)]],
+					 uint2 gid                         [[thread_position_in_grid]])
+{
+	const uint c = gid.x;
+	const uint t = gid.y;
+	if (c >= p.qkv_dim || t >= p.n_tokens)
+		return;
+
+	const uint conv_k      = p.conv_k;
+	const uint conv_hist   = (conv_k > 1u) ? (conv_k - 1u) : 0u;
+	const ulong slot_stride = ulong(p.qkv_dim) * ulong(conv_hist);
+	const ulong slot_base  = ulong(slot_ids[t]) * slot_stride;
+	device const float *wc = conv_w + ulong(c) * ulong(conv_k);
+	const ulong idx        = ulong(t) * ulong(p.qkv_dim) + ulong(c);
+	const float x_cur      = qkv_in[idx];
+
+	if (conv_k == 4u) {
+		device float *cs = conv_state + slot_base + ulong(c) * 3ul;
+		const float s0 = cs[0];
+		const float s1 = cs[1];
+		const float s2 = cs[2];
+		const float acc = fma(x_cur, wc[3], fma(s2, wc[2], fma(s1, wc[1], s0 * wc[0])));
+		cs[0] = s1;
+		cs[1] = s2;
+		cs[2] = x_cur;
+		qkv_out[idx] = silu_f32(acc);
+		return;
+	}
+
+	float acc = 0.0f;
+	if (conv_hist > 0u) {
+		device float *cs = conv_state + slot_base + ulong(c) * ulong(conv_hist);
+		for (uint m = 0u; m < conv_hist; m++)
+			acc = fma(cs[m], wc[m], acc);
+		acc = fma(x_cur, wc[conv_hist], acc);
+		for (uint m = 0u; m + 1u < conv_hist; m++)
+			cs[m] = cs[m + 1u];
+		cs[conv_hist - 1u] = x_cur;
+	} else {
+		acc = x_cur * wc[0];
+	}
+	qkv_out[idx] = silu_f32(acc);
+}
+
 kernel void deltanet_recurrence_norm(device const float    *qkv_conv    [[buffer(0)]],
 				     device const float    *z_all       [[buffer(1)]],
 				     device const float    *a_all       [[buffer(2)]],
@@ -2325,6 +2527,160 @@ kernel void deltanet_recurrence_norm(device const float    *qkv_conv    [[buffer
 			y_out[out_base + j] = y_sh[j] * y_inv * ssm_norm_w[j] * g_val;
 		}
 		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+}
+
+kernel void deltanet_recurrence_norm_batched(device const float      *qkv_conv    [[buffer(0)]],
+					     device const float      *z_all       [[buffer(1)]],
+					     device const float      *a_all       [[buffer(2)]],
+					     device const float      *b_all       [[buffer(3)]],
+					     device const float      *ssm_dt_bias [[buffer(4)]],
+					     device const float      *ssm_a       [[buffer(5)]],
+					     device const float      *ssm_norm_w  [[buffer(6)]],
+					     device float            *delta_s     [[buffer(7)]],
+					     device float            *y_out       [[buffer(8)]],
+					     constant DeltaNetParams &p           [[buffer(9)]],
+					     constant uint           *slot_ids    [[buffer(10)]],
+					     threadgroup float       *tg_mem      [[threadgroup(0)]],
+					     uint2 tgid                           [[threadgroup_position_in_grid]],
+					     uint  tid                            [[thread_index_in_threadgroup]],
+					     uint2 tg_size2                       [[threads_per_threadgroup]],
+					     uint  sg                             [[simdgroup_index_in_threadgroup]],
+					     uint  lane                           [[thread_index_in_simdgroup]],
+					     uint  n_sg                           [[simdgroups_per_threadgroup]])
+{
+	const uint vh      = tgid.x;
+	const uint t       = tgid.y;
+	const uint tg_size = tg_size2.x * tg_size2.y;
+	if (vh >= p.v_heads || t >= p.n_tokens)
+		return;
+
+	threadgroup float *q_sh = tg_mem;
+	threadgroup float *k_sh = tg_mem + p.k_dim;
+	threadgroup float *y_sh = tg_mem + 2u * p.k_dim;
+	threadgroup float tg_red0[32];
+	threadgroup float tg_red1[32];
+
+	const uint qk_total     = p.k_heads * p.k_dim;
+	const uint kh           = (p.k_heads > 0u) ? (vh % p.k_heads) : 0u;
+	const float q_scale     = rsqrt(float(p.k_dim));
+	const ulong head_s_size = ulong(p.k_dim) * ulong(p.v_dim);
+	const ulong slot_s_size = ulong(p.v_heads) * head_s_size;
+	const ulong s_base      = ulong(slot_ids[t]) * slot_s_size + ulong(vh) * head_s_size;
+	const uint k_dim4       = p.k_dim & ~3u;
+
+	device const float *qkv_t = qkv_conv + ulong(t) * ulong(p.qkv_dim);
+	device const float *qh_in = qkv_t + ulong(kh) * ulong(p.k_dim);
+	device const float *kh_in = qkv_t + ulong(qk_total) + ulong(kh) * ulong(p.k_dim);
+	device const float *vh_in = qkv_t + ulong(2u * qk_total) + ulong(vh) * ulong(p.v_dim);
+
+	float q_ss = 0.0f;
+	float k_ss = 0.0f;
+	for (uint i = tid; i < p.k_dim; i += tg_size) {
+		const float qv = qh_in[i];
+		const float kv = kh_in[i];
+		q_sh[i] = qv;
+		k_sh[i] = kv;
+		q_ss = fma(qv, qv, q_ss);
+		k_ss = fma(kv, kv, k_ss);
+	}
+	q_ss = simd_sum(q_ss);
+	k_ss = simd_sum(k_ss);
+	if (lane == 0u) {
+		tg_red0[sg] = q_ss;
+		tg_red1[sg] = k_ss;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	if (sg == 0u) {
+		float vq = (lane < n_sg) ? tg_red0[lane] : 0.0f;
+		float vk = (lane < n_sg) ? tg_red1[lane] : 0.0f;
+		vq = simd_sum(vq);
+		vk = simd_sum(vk);
+		if (lane == 0u) {
+			tg_red0[0] = q_scale * rsqrt(vq + 1e-6f);
+			tg_red1[0] = rsqrt(vk + 1e-6f);
+		}
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	const float q_inv = tg_red0[0];
+	const float k_inv = tg_red1[0];
+	for (uint i = tid; i < p.k_dim; i += tg_size) {
+		q_sh[i] *= q_inv;
+		k_sh[i] *= k_inv;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	const float a_in  = a_all[ulong(t) * ulong(p.v_heads) + ulong(vh)] + ssm_dt_bias[vh];
+	const float sp    = softplus_f32(a_in);
+	const float decay = exp(ssm_a[vh] * sp);
+	const float beta  = sigmoid_f32(b_all[ulong(t) * ulong(p.v_heads) + ulong(vh)]);
+
+	float y_ss = 0.0f;
+	const ulong vd = ulong(p.v_dim);
+	for (uint j = tid; j < p.v_dim; j += tg_size) {
+		device float *scol = delta_s + s_base + ulong(j);
+		float pred_raw = 0.0f;
+		uint i = 0u;
+		for (; i < k_dim4; i += 4u) {
+			pred_raw = fma(scol[ulong(i + 0u) * vd], k_sh[i + 0u], pred_raw);
+			pred_raw = fma(scol[ulong(i + 1u) * vd], k_sh[i + 1u], pred_raw);
+			pred_raw = fma(scol[ulong(i + 2u) * vd], k_sh[i + 2u], pred_raw);
+			pred_raw = fma(scol[ulong(i + 3u) * vd], k_sh[i + 3u], pred_raw);
+		}
+		for (; i < p.k_dim; i++)
+			pred_raw = fma(scol[ulong(i) * vd], k_sh[i], pred_raw);
+
+		const float pred  = pred_raw * decay;
+		const float delta = beta * (vh_in[j] - pred);
+		float y_val = 0.0f;
+
+		i = 0u;
+		for (; i < k_dim4; i += 4u) {
+			const ulong o0 = ulong(i + 0u) * vd;
+			const ulong o1 = ulong(i + 1u) * vd;
+			const ulong o2 = ulong(i + 2u) * vd;
+			const ulong o3 = ulong(i + 3u) * vd;
+			const float sn0 = fma(scol[o0], decay, k_sh[i + 0u] * delta);
+			const float sn1 = fma(scol[o1], decay, k_sh[i + 1u] * delta);
+			const float sn2 = fma(scol[o2], decay, k_sh[i + 2u] * delta);
+			const float sn3 = fma(scol[o3], decay, k_sh[i + 3u] * delta);
+			scol[o0] = sn0; scol[o1] = sn1; scol[o2] = sn2; scol[o3] = sn3;
+			y_val = fma(sn0, q_sh[i + 0u], y_val);
+			y_val = fma(sn1, q_sh[i + 1u], y_val);
+			y_val = fma(sn2, q_sh[i + 2u], y_val);
+			y_val = fma(sn3, q_sh[i + 3u], y_val);
+		}
+		for (; i < p.k_dim; i++) {
+			const ulong oi = ulong(i) * vd;
+			const float sn = fma(scol[oi], decay, k_sh[i] * delta);
+			scol[oi] = sn;
+			y_val = fma(sn, q_sh[i], y_val);
+		}
+		y_sh[j] = y_val;
+		y_ss = fma(y_val, y_val, y_ss);
+	}
+
+	y_ss = simd_sum(y_ss);
+	if (lane == 0u)
+		tg_red0[sg] = y_ss;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	if (sg == 0u) {
+		float vy = (lane < n_sg) ? tg_red0[lane] : 0.0f;
+		vy = simd_sum(vy);
+		if (lane == 0u)
+			tg_red0[0] = rsqrt(vy / float(p.v_dim) + p.rms_eps);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	const float y_inv = tg_red0[0];
+	const ulong out_base = ulong(t) * ulong(p.inner_dim) + ulong(vh) * ulong(p.v_dim);
+	for (uint j = tid; j < p.v_dim; j += tg_size) {
+		const float z_val = z_all[out_base + j];
+		const float g_val = (p.gate_sigmoid != 0u) ? sigmoid_f32(z_val) : silu_f32(z_val);
+		y_out[out_base + j] = y_sh[j] * y_inv * ssm_norm_w[j] * g_val;
 	}
 }
 
