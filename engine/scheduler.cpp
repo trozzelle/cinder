@@ -8,6 +8,7 @@
  */
 
 #include "scheduler.h"
+#include "batch_scheduler.h"
 #include "prefix_cache.h"
 #include "reasoning_parser.h"
 
@@ -718,13 +719,14 @@ void DualGpuEngine::sync_backends()
 
 void DualGpuEngine::shutdown()
 {
+	/* Stop batcher worker before draining GPU queues and tearing down shared arena / backends */
+	batcher_.reset();
 	/*
 	 * Drain all GPU queues BEFORE resetting the ring or releasing the shared
 	 * zero-copy arena (cinder_metal_ring_reset / cinder_metal_buf_destroy
 	 * require idle GPUs so no in-flight DMA/compute touches r9700_gpuva or MTLBuffer).
 	 */
 	sync_backends();
-
 	/* Strict reverse teardown: ring -> shared buf -> backends -> metal ctx -> ggufs */
 	if (ring_) {
 		(void)cinder_metal_ring_reset(ring_);
@@ -745,6 +747,7 @@ void DualGpuEngine::shutdown()
 	store_.reset();
 	prefix_cache_.reset();
 	shared_zero_copy_     = false;
+	effective_slots_      = 1u;
 	resolved_split_layer_ = 0u;
 	resolved_hip_experts_ = 0u;
 	expert_in_offset_     = 0u;
@@ -886,6 +889,36 @@ int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 	return 0;
+}
+
+int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
+{
+	if (!batcher_)
+		return -ENOTSUP;
+	return batcher_->submit(std::move(item));
+}
+
+bool DualGpuEngine::step_batch(std::string *err)
+{
+	if (!batcher_)
+		return false;
+	return batcher_->step_once(err);
+}
+
+void DualGpuEngine::cancel_all_batch_requests()
+{
+	if (batcher_)
+		batcher_->cancel_all();
+}
+
+BatchRuntimeStatus DualGpuEngine::batch_status() const
+{
+	if (!batcher_) {
+		BatchRuntimeStatus st{};
+		st.max_slots = effective_slots_;
+		return st;
+	}
+	return batcher_->status();
 }
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
@@ -1046,6 +1079,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	else if (cfg_.max_seq_len > 0u && opts_.context_len > cfg_.max_seq_len)
 		opts_.context_len = cfg_.max_seq_len;
 
+	effective_slots_ = (opts_.mode == ExecMode::PrefillDecode)
+				   ? 1u
+				   : std::clamp(opts_.max_batch_size, 1u, kMaxBatchSlots);
+
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -1067,12 +1104,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc != 0) {
-			set_err(err, "primary alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "primary alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
+		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
 		return 0;
 	}
 
@@ -1109,11 +1147,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc == 0)
-			rc = secondary_->alloc_state(opts_.context_len);
+			rc = secondary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc != 0) {
-			set_err(err, "layer-split alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "layer-split alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1128,7 +1166,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.prefill_chunk > max_chunk)
 				opts_.prefill_chunk = max_chunk;
 		}
-		const size_t raw_slot = static_cast<size_t>(opts_.prefill_chunk) * per_tok_bytes;
+		const size_t max_toks = std::max<size_t>(opts_.prefill_chunk, effective_slots_);
+		const size_t raw_slot = max_toks * per_tok_bytes;
 		const size_t slot_stride = align_up(std::max<size_t>(raw_slot, CINDER_METAL_PAGE_SIZE),
 						    CINDER_METAL_PAGE_SIZE);
 		const uint32_t slot_count = 4u;
@@ -1137,6 +1176,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
+		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
 		return 0;
 	}
 
@@ -1180,11 +1220,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
 		if (rc != 0) {
-			set_err(err, "expert-split alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "expert-split alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1202,7 +1242,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.prefill_chunk > max_chunk)
 				opts_.prefill_chunk = max_chunk;
 		}
-		const size_t max_n = std::max<uint32_t>(1u, opts_.prefill_chunk);
+		const size_t max_n = std::max<size_t>({1u, opts_.prefill_chunk, effective_slots_});
 		const size_t in_bytes = max_n * cfg_.d_model * elem_bytes;
 		const size_t route_bytes = sizeof(MoeRouteHeader) +
 					   max_n * cfg_.n_experts_used * (sizeof(int32_t) + sizeof(float));
@@ -1218,6 +1258,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
+		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
 		return 0;
 	}
 
@@ -1280,11 +1321,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 
-			rc = primary_->alloc_state(opts_.context_len);
+			rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 			if (rc == 0)
 				rc = secondary_->alloc_state(opts_.context_len);
 			if (rc != 0) {
-				set_err(err, "speculative MTP alloc_state failed (" + std::to_string(rc) + ")");
+				set_err(err, "speculative MTP alloc_state_slots failed (" + std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
@@ -1312,6 +1353,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return rc;
 			}
+			batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
 			return 0;
 		}
 
@@ -1359,11 +1401,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
 		if (rc != 0) {
-			set_err(err, "speculative alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "speculative alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1373,6 +1415,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
+		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
 		return 0;
 	}
 
