@@ -5,9 +5,12 @@
  *      + option validation, pre/post writeback + unsigned wraparound, FP/LR/XZR,
  *      STP/LDP/STNP/LDNP/LDPSW, LDAR/STLR/LDAPR, ARMv8.4 LDAPUR/STLUR,
  *      SIMD B/H/S/D/Q single & S/D/Q pair + V31, error non-advance & non-writeback).
- *   2. Bounded extent checks (cinder_bar_emulate_insn_bounded & offset wraparound).
+ *   2. Bounded extent checks (cinder_bar_emulate_insn_bounded & offset wraparound),
+ *      negative decoder rejection (LDTR/STTR, MTE STG/STZG/LDG, STGP), and
+ *      ucontext validation (NULL ucontext, NULL uc_mcontext, zero/unaligned PC).
  *   3. Live macOS arm64 PROT_NONE SIGSEGV trapping with real compiler-generated
  *      scalar, signed, atomic, and NEON memcpy accesses + prior-handler chaining,
+ *      live Instruction-Abort & bounded OOB span chaining,
  *      cinder_bar_trap_unregister_ctx(), and multi-threaded register/unregister
  *      + live PROT_NONE fault & UAF-drain stress.
  */
@@ -25,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 static int g_failures = 0;
@@ -543,9 +547,76 @@ static void test_bounded_extents(void)
 	CHECK(memcmp(st.v[3], fb.mem + 16u, 16) == 0 && memcmp(st.v[4], fb.mem + 32u, 16) == 0 && st.pc == 0x4008,
 	      "32B LDP Q exact-fit data");
 
-	/* Null ucontext rejected cleanly */
+	/* Negative decoder tests: LDTR/STTR, MTE (STG/STZG/LDG), and STGP must be rejected with 0 MMIO ops */
+	static const uint32_t rejected_insns[] = {
+		0xF8000841u, /* sttr x1, [x2] */
+		0xF8400841u, /* ldtr x1, [x2] */
+		0xB8408841u, /* ldtr w1, [x2, #8] */
+		0x38400841u, /* ldtrb w1, [x2] */
+		0xB8800841u, /* ldtrsw x1, [x2] */
+		0xD9200841u, /* stg x1, [x2] */
+		0xD9201C41u, /* stg x1, [x2, #16]! */
+		0xD9201441u, /* stg x1, [x2], #16 */
+		0xD9600841u, /* stzg x1, [x2] */
+		0xD9600041u, /* ldg x1, [x2] */
+		0x69000861u, /* stgp x1, x2, [x3] */
+		0x69808861u, /* stgp x1, x2, [x3, #16]! */
+		0x68808861u, /* stgp x1, x2, [x3], #16 */
+	};
+	uint64_t pc_neg = st.pc;
+	uint64_t ops_neg = atomic_load(&fb.reads) + atomic_load(&fb.writes);
+	struct cinder_arm64_state snap_neg = st;
+	for (size_t i = 0; i < sizeof(rejected_insns) / sizeof(rejected_insns[0]); i++) {
+		CHECK(!cinder_bar_emulate_insn_bounded(rejected_insns[i], 0, 0, 64u, &st, fake_mmio, &fb),
+		      "unsupported insn 0x%08x rejected", rejected_insns[i]);
+	}
+	CHECK(st.pc == pc_neg && memcmp(&st, &snap_neg, sizeof(st)) == 0 &&
+	      (atomic_load(&fb.reads) + atomic_load(&fb.writes)) == ops_neg,
+	      "LDTR/STTR, MTE, and STGP left state untouched with 0 MMIO calls");
+
+	/* ucontext validation: NULL ucontext, NULL uc_mcontext, zero PC, unaligned PC */
 	CHECK(!cinder_bar_handle_ucontext_bounded(NULL, 0, 0, 16u, fake_mmio, &fb),
 	      "NULL ucontext rejected");
+
+	ucontext_t uc;
+	memset(&uc, 0, sizeof(uc));
+	uc.uc_mcontext = NULL;
+	CHECK(!cinder_bar_handle_ucontext_bounded(&uc, 0, 0, 16u, fake_mmio, &fb),
+	      "ucontext with NULL uc_mcontext rejected");
+
+#if defined(__aarch64__)
+	uint32_t insn_buf[2] = {
+		enc_single_uimm(2, 0, 1, 0, 2, 1), /* ldr w1, [x2] */
+		0u,
+	};
+	struct __darwin_mcontext64 mc;
+	memset(&mc, 0, sizeof(mc));
+	uc.uc_mcontext = &mc;
+
+	uint64_t ops_uc = atomic_load(&fb.reads) + atomic_load(&fb.writes);
+	mc.__ss.__pc = 0u;
+	CHECK(!cinder_bar_handle_ucontext_bounded(&uc, 0, 0, 16u, fake_mmio, &fb),
+	      "ucontext with pc == 0 rejected");
+
+	for (uintptr_t misalign = 1u; misalign <= 3u; misalign++) {
+		mc.__ss.__pc = (uint64_t)((uintptr_t)insn_buf + misalign);
+		CHECK(!cinder_bar_handle_ucontext_bounded(&uc, 0, 0, 16u, fake_mmio, &fb),
+		      "ucontext with unaligned pc (+%lu) rejected", (unsigned long)misalign);
+	}
+	CHECK((atomic_load(&fb.reads) + atomic_load(&fb.writes)) == ops_uc,
+	      "rejected ucontext checks performed 0 MMIO calls");
+
+	/* Valid aligned synthetic ucontext succeeds (zeroed __es allowed for direct helper) */
+	mc.__ss.__pc = (uint64_t)(uintptr_t)&insn_buf[0];
+	mc.__ss.__x[1] = ~0ULL;
+	CHECK(cinder_bar_handle_ucontext_bounded(&uc, 0, 0, 16u, fake_mmio, &fb),
+	      "valid synthetic ucontext succeeds");
+	uint32_t expected_w1 = 0;
+	memcpy(&expected_w1, fb.mem, sizeof(expected_w1));
+	CHECK(mc.__ss.__x[1] == (uint64_t)expected_w1 &&
+	      mc.__ss.__pc == (uint64_t)(uintptr_t)&insn_buf[0] + 4u,
+	      "synthetic ucontext updated Rt and advanced PC");
+#endif
 }
 
 /* ------------------------------------------------------------------------- */
@@ -881,6 +952,104 @@ static void test_live_multithread_stress(void)
 	munmap(page_churn, 16384u);
 }
 
+static bool probe_exec_chains_to_prior(void *code_addr)
+{
+	tls_chain_called = 0;
+	if (sigsetjmp(tls_chain_jmp, 1) == 0) {
+		tls_catch_segv = 1;
+		atomic_signal_fence(memory_order_seq_cst);
+		void (*fn)(void) = NULL;
+		uintptr_t target = (uintptr_t)code_addr;
+		memcpy(&fn, &target, sizeof(fn));
+		fn();
+		atomic_signal_fence(memory_order_seq_cst);
+		tls_catch_segv = 0;
+	} else {
+		tls_catch_segv = 0;
+	}
+	return tls_chain_called == 1;
+}
+
+static bool probe_read64_chains_to_prior(void *addr)
+{
+	tls_chain_called = 0;
+	if (sigsetjmp(tls_chain_jmp, 1) == 0) {
+		tls_catch_segv = 1;
+		atomic_signal_fence(memory_order_seq_cst);
+		volatile uint64_t *p = (volatile uint64_t *)addr;
+		(void)*p;
+		atomic_signal_fence(memory_order_seq_cst);
+		tls_catch_segv = 0;
+	} else {
+		tls_catch_segv = 0;
+	}
+	return tls_chain_called == 1;
+}
+
+static bool probe_read128_chains_to_prior(void *addr)
+{
+	tls_chain_called = 0;
+	if (sigsetjmp(tls_chain_jmp, 1) == 0) {
+		tls_catch_segv = 1;
+		atomic_signal_fence(memory_order_seq_cst);
+		__asm__ volatile("ldr q0, [%0]" :: "r"(addr) : "v0", "memory");
+		atomic_signal_fence(memory_order_seq_cst);
+		tls_catch_segv = 0;
+	} else {
+		tls_catch_segv = 0;
+	}
+	return tls_chain_called == 1;
+}
+
+static void test_live_insn_abort_and_oob_chaining(void)
+{
+	/* 1. Live Instruction-Abort on a registered PROT_NONE BAR page must NOT emulate BAR */
+	void *code_page = mmap(NULL, 16384u, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	CHECK(code_page != MAP_FAILED, "mmap PROT_NONE code page");
+
+	struct fake_bar fb_exec = { .expected_bar = 0, .fail_after = -1 };
+	CHECK(cinder_bar_trap_register((uintptr_t)code_page, 4096u, 701u, 0u, 0u, fake_mmio, &fb_exec),
+	      "register PROT_NONE page for instruction-abort test");
+
+	CHECK(probe_exec_chains_to_prior(code_page),
+	      "live Instruction-Abort (EC=0x20 / fault==pc) chained cleanly to prior handler");
+	CHECK(atomic_load(&fb_exec.reads) == 0u && atomic_load(&fb_exec.writes) == 0u,
+	      "Instruction-Abort triggered 0 MMIO calls");
+
+	cinder_bar_trap_unregister(701u, &fb_exec, NULL, NULL);
+	munmap(code_page, 16384u);
+
+	/* 2. Live bounded OOB span rejection: 4-byte BAR region in PROT_NONE page */
+	void *oob_page = mmap(NULL, 16384u, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	CHECK(oob_page != MAP_FAILED, "mmap PROT_NONE oob page");
+
+	struct fake_bar fb_oob = { .expected_bar = 2, .fail_after = -1 };
+	CHECK(cinder_bar_trap_register((uintptr_t)oob_page, 4u, 702u, 2u, 0u, fake_mmio, &fb_oob),
+	      "register 4-byte BAR region");
+
+	/* Sanity check: 4-byte access at offset 0 succeeds */
+	volatile uint32_t *p32 = (volatile uint32_t *)oob_page;
+	*p32 = 0x13572468u;
+	CHECK(*p32 == 0x13572468u, "in-bounds 4B access on 4B BAR region succeeded");
+
+	uint64_t ops_before = atomic_load(&fb_oob.reads) + atomic_load(&fb_oob.writes);
+
+	/* 8-byte LDR X at offset 0 exceeds 4-byte region -> must reject & chain */
+	CHECK(probe_read64_chains_to_prior(oob_page),
+	      "8-byte LDR X on 4-byte BAR region rejected and chained to prior handler");
+	CHECK((atomic_load(&fb_oob.reads) + atomic_load(&fb_oob.writes)) == ops_before,
+	      "OOB 8-byte LDR X performed 0 MMIO calls");
+
+	/* 16-byte LDR Q at offset 0 exceeds 4-byte region -> must reject & chain */
+	CHECK(probe_read128_chains_to_prior(oob_page),
+	      "16-byte LDR Q on 4-byte BAR region rejected and chained to prior handler");
+	CHECK((atomic_load(&fb_oob.reads) + atomic_load(&fb_oob.writes)) == ops_before,
+	      "OOB 16-byte LDR Q performed 0 MMIO calls");
+
+	cinder_bar_trap_unregister(702u, &fb_oob, NULL, NULL);
+	munmap(oob_page, 16384u);
+}
+
 static void run_live_arm64_suites(void)
 {
 	/* Install prior SIGSEGV + SIGBUS handler ONCE before cinder_bar_trap_install() */
@@ -892,6 +1061,7 @@ static void run_live_arm64_suites(void)
 	CHECK(sigaction(SIGBUS, &sa_prior, &sa_orig_bus) == 0, "install prior SIGBUS");
 
 	test_live_prot_none_trap_and_chaining();
+	test_live_insn_abort_and_oob_chaining();
 	test_live_unregister_ctx();
 	test_live_multithread_stress();
 
@@ -911,7 +1081,7 @@ int main(void)
 #endif
 
 	if (g_failures == 0) {
-		printf("ALL CINDER BAR FAULT TRAP OFFLINE TESTS PASSED (7/7 suites)\n");
+		printf("ALL CINDER BAR FAULT TRAP OFFLINE TESTS PASSED (8/8 suites)\n");
 		return 0;
 	}
 	fprintf(stderr, "CINDER BAR FAULT TRAP TESTS FAILED (%d failures)\n", g_failures);

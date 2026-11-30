@@ -76,12 +76,6 @@ bool cinder_bar_handle_ucontext_bounded(void *ucontext_ptr, uint32_t bar,
 					cinder_bar_mmio_fn mmio_rw, void *mmio_ctx);
 
 /*
- * Unbounded wrapper around cinder_bar_handle_ucontext_bounded() (max_bytes = 0).
- */
-bool cinder_bar_handle_ucontext(void *ucontext_ptr, uint32_t bar, uint64_t offset,
-				cinder_bar_mmio_fn mmio_rw, void *mmio_ctx);
-
-/*
  * Install the chained SIGSEGV/SIGBUS fault handler (idempotent, thread-safe).
  * Automatically invoked by cinder_bar_trap_register().
  */

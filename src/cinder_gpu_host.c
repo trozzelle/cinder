@@ -35,6 +35,8 @@ struct cinder_gpu_host {
 	struct rt_device *rdev;
 	struct pci_dev   *pdev;
 	uint64_t          klog_cur;
+	bool              bridge_opened;
+	bool              irq_poller_started;
 	bool              bootstrapped;
 	bool              log_klog_events;
 	bool              crash_handlers_installed;
@@ -145,6 +147,10 @@ static void host_crash_handler(int sig, siginfo_t *si, void *uap)
 	if (atomic_exchange(&g_in_crash_handler, true))
 		_exit(128 + sig);
 
+	/* Terminate TinyGPU server and unlink its socket immediately before any
+	 * diagnostic backtrace/klog calls that might fault or deadlock. */
+	cinder_bridge_crash_cleanup_async_safe();
+
 	struct cinder_gpu_host *h =
 		atomic_load_explicit(&g_active_host, memory_order_acquire);
 	const char *tag = (h && h->tag[0]) ? h->tag : "cinder";
@@ -164,7 +170,6 @@ static void host_crash_handler(int sig, siginfo_t *si, void *uap)
 		write_str_stderr("\n=== klog up to crash ===\n");
 		dump_klog_cursor_async_safe(&h->klog_cur);
 	}
-	cinder_bridge_crash_cleanup_async_safe();
 	_exit(128 + sig);
 }
 
@@ -249,20 +254,22 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 
 	/* 2. Open TinyGPU server bridge + DART slab pool */
 	if (cinder_bridge_open(&eff.bridge) != 0)
-		goto err_handlers;
+		goto err;
+	host->bridge_opened = true;
 
 	/* 3. Allocate linuxu PCI device slot */
 	host->rdev = rt_device_alloc();
 	if (!host->rdev) {
 		fprintf(stderr, "[%s] rt_device_alloc() failed\n", host->tag);
-		goto err_bridge;
+		goto err;
 	}
 
 	/* 4. Start userspace IH-ring poller before amdgpu_pci_probe */
 	if (cinder_bridge_start_irq_poller() != 0) {
 		fprintf(stderr, "[%s] Failed to start IH-ring poller\n", host->tag);
-		goto err_rdev;
+		goto err;
 	}
+	host->irq_poller_started = true;
 
 	/* 5. Configure display mode and TB5 PCIe DPM mask */
 	(void)linuxu_driver_set_display(eff.enable_display ? 1 : 0);
@@ -303,31 +310,16 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 	if (local_info.boot_rc != 0 || local_info.probe_rc != 0) {
 		fprintf(stderr, "[%s] GPU probe failed: boot_rc=%d probe_rc=%d\n",
 			host->tag, local_info.boot_rc, local_info.probe_rc);
-		if (host->bootstrapped)
-			linuxu_driver_shutdown();
-		goto err_irq;
+		goto err;
 	}
 
 	*out = host;
 	return 0;
 
-err_irq:
-	cinder_bridge_stop_irq_poller();
-err_rdev:
-	rt_device_free(host->rdev);
-err_bridge:
-	cinder_bridge_close();
-err_handlers:
-	if (host->log_klog_events) {
-		klog_set_event_sink(NULL);
-		host->log_klog_events = false;
-	}
+err:
 	if (info_out)
 		*info_out = local_info;
-	if (atomic_load_explicit(&g_active_host, memory_order_acquire) == host)
-		atomic_store_explicit(&g_active_host, NULL, memory_order_release);
-	restore_crash_handlers(host);
-	free(host);
+	cinder_gpu_host_close(host);
 	return -1;
 }
 
@@ -351,18 +343,24 @@ void cinder_gpu_host_close(struct cinder_gpu_host *host)
 		linuxu_driver_shutdown();
 		host->bootstrapped = false;
 	}
-	cinder_bridge_stop_irq_poller();
+	if (host->irq_poller_started) {
+		cinder_bridge_stop_irq_poller();
+		host->irq_poller_started = false;
+	}
 	if (host->rdev) {
 		rt_device_free(host->rdev);
 		host->rdev = NULL;
 	}
-	cinder_bridge_close();
+	if (host->bridge_opened) {
+		cinder_bridge_close();
+		host->bridge_opened = false;
+	}
 	if (host->log_klog_events) {
 		klog_set_event_sink(NULL);
 		host->log_klog_events = false;
 	}
+	restore_crash_handlers(host);
 	if (atomic_load_explicit(&g_active_host, memory_order_acquire) == host)
 		atomic_store_explicit(&g_active_host, NULL, memory_order_release);
-	restore_crash_handlers(host);
 	free(host);
 }

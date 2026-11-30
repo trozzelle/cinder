@@ -232,6 +232,12 @@ static void test_extent_coalescer(void)
 	      "bad va -> -EFAULT");
 	cinder_extents_destroy(&ext);
 
+	/* Uninitialized zeroed struct -> -EINVAL without dereferencing NULL items */
+	struct cinder_extents uninit;
+	memset(&uninit, 0, sizeof(uninit));
+	CHECK(cinder_extents_add(&uninit, CINDER_RANGE_BAR, 0, 0, 4096) == -CINDER_LX_EINVAL,
+	      "uninitialized zeroed extents -> -EINVAL");
+
 	fake_pool_destroy(&pool);
 }
 
@@ -249,6 +255,7 @@ enum {
 	TEST_OP_STALL            = 0x307,
 	TEST_OP_DELAYED_ECHO     = 0x308,
 	TEST_OP_DEFENSIVE_CHECKS = 0x309,
+	TEST_OP_DELAYED_SLAB     = 0x30A,
 };
 
 struct mock_server_ctx {
@@ -312,6 +319,7 @@ struct slow_reply_arg {
 	uint16_t            op;
 	uint32_t            req_id;
 	uint32_t            val;
+	uint32_t            slab_mask;
 	useconds_t          delay_us;
 };
 
@@ -320,7 +328,14 @@ static void *slow_reply_worker(void *varg)
 	struct slow_reply_arg *a = (struct slow_reply_arg *)varg;
 	usleep(a->delay_us);
 	uint32_t out = a->val ^ 0x5A5A5A5Au;
-	(void)cinder_peer_reply_simple(a->peer, a->op, a->req_id, 0, &out, sizeof(out));
+	struct cinder_reply_spec rs = {
+		.op        = a->op,
+		.req_id    = a->req_id,
+		.part0     = &out,
+		.part0_len = sizeof(out),
+		.slab_mask = a->slab_mask,
+	};
+	(void)cinder_peer_reply(a->peer, &rs);
 	free(a);
 	return NULL;
 }
@@ -374,16 +389,19 @@ static void mock_on_request(struct cinder_peer *peer,
 		return;
 
 	case TEST_OP_SLOW_ECHO:
-	case TEST_OP_DELAYED_ECHO: {
+	case TEST_OP_DELAYED_ECHO:
+	case TEST_OP_DELAYED_SLAB: {
 		uint32_t val = 0;
 		if (hdr->payload_len >= sizeof(val))
 			memcpy(&val, payload, sizeof(val));
 		struct slow_reply_arg *a = (struct slow_reply_arg *)calloc(1, sizeof(*a));
-		a->peer     = peer;
-		a->op       = hdr->op;
-		a->req_id   = hdr->req_id;
-		a->val      = val;
-		a->delay_us = (hdr->op == TEST_OP_DELAYED_ECHO) ? 120000u : 25000u;
+		a->peer      = peer;
+		a->op        = hdr->op;
+		a->req_id    = hdr->req_id;
+		a->val       = val;
+		a->slab_mask = (hdr->op == TEST_OP_DELAYED_SLAB && val < FAKE_SLAB_COUNT)
+			       ? (1u << val) : 0u;
+		a->delay_us  = (hdr->op == TEST_OP_SLOW_ECHO) ? 25000u : 120000u;
 		pthread_mutex_lock(&s->async_lock);
 		if (s->slow_started) {
 			pthread_t prev = s->slow_thread;
@@ -997,12 +1015,29 @@ static void test_concurrent_close_under_active_calls(void)
 	mock_server_destroy(&srv);
 }
 
+static void snapshot_open_fds(uint8_t *open_map, int max_fd)
+{
+	for (int i = 0; i < max_fd; i++)
+		open_map[i] = (fcntl(i, F_GETFD) != -1) ? 1u : 0u;
+}
+
+static int count_new_fds(const uint8_t *before, const uint8_t *after, int max_fd)
+{
+	int leaked = 0;
+	for (int i = 0; i < max_fd; i++) {
+		if (!before[i] && after[i])
+			leaked++;
+	}
+	return leaked;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Test 7: Async client with timeout_ms > 0 survives idle & per-call timeout */
 /* ------------------------------------------------------------------------- */
 
 static void test_async_idle_and_per_call_timeout(void)
 {
+	/* 7a. Idle survival + per-call timeout returns unified -ETIMEDOUT */
 	int sv[2];
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
 	struct mock_server_ctx srv;
@@ -1025,11 +1060,11 @@ static void test_async_idle_and_per_call_timeout(void)
 	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == 0,
 	      "ping succeeds after 120ms idle");
 
-	/* Server delays reply by 120 ms -> per-call timeout returns -ETIME without teardown */
+	/* Server delays reply by 120 ms -> per-call timeout returns -ETIMEDOUT without teardown */
 	uint32_t in = 0x11223344u, out = 0;
 	int32_t rc = cinder_client_call(cli, TEST_OP_DELAYED_ECHO,
 					&in, sizeof(in), &out, sizeof(out));
-	CHECK(rc == -CINDER_LX_ETIME, "delayed reply timed out with -ETIME (got %d)", rc);
+	CHECK(rc == -CINDER_LX_ETIMEDOUT, "delayed reply timed out with -ETIMEDOUT (got %d)", rc);
 	CHECK(!cinder_client_is_gone(cli), "connection preserved after per-call timeout");
 
 	/* Let the late delayed reply arrive and be drained by reader thread */
@@ -1046,6 +1081,78 @@ static void test_async_idle_and_per_call_timeout(void)
 	cinder_client_close(cli);
 	pthread_join(st, NULL);
 	mock_server_destroy(&srv);
+
+	/* 7b. Timed-out async RPC whose late reply carries a NEW Wire v2 Slab Bundle */
+	struct fake_slab_pool pool;
+	CHECK(fake_pool_init(&pool) == 0, "fake_pool_init 7b");
+	pool.vas[2][0] = 0x99;
+
+	uint8_t fds_before[512];
+	snapshot_open_fds(fds_before, 512);
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 7b");
+	mock_server_init(&srv, sv[0], &pool);
+	CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0, "spawn server 7b");
+
+	opts.adopted_fd = sv[1];
+	opts.timeout_ms = 50;
+	cli = NULL;
+	CHECK(cinder_client_open(&opts, &cli) == 0, "async timed open 7b");
+
+	uint32_t slab_id = 2u, late_out = 0;
+	rc = cinder_client_call(cli, TEST_OP_DELAYED_SLAB,
+				&slab_id, sizeof(slab_id), &late_out, sizeof(late_out));
+	CHECK(rc == -CINDER_LX_ETIMEDOUT,
+	      "delayed slab rpc timed out with -ETIMEDOUT (got %d)", rc);
+	CHECK(!cinder_client_is_gone(cli), "client stays alive after delayed slab timeout");
+
+	/* Wait for late reply carrying slab 2 bundle to arrive and be installed */
+	usleep(160000);
+
+	/* Subsequent RPC succeeds with intact framing */
+	echo_in = 0x55AA1234u;
+	echo_out = 0;
+	CHECK(cinder_client_call(cli, TEST_OP_ECHO,
+				 &echo_in, sizeof(echo_in),
+				 &echo_out, sizeof(echo_out)) == 0,
+	      "echo succeeds after late slab bundle installed");
+	CHECK(echo_out == echo_in, "echo payload matches after late slab bundle");
+
+	/* Verify slab 2 is already cached (daemon does NOT re-send HAS_SLAB_FDS) and mappable */
+	uint32_t pair2[2] = { 2, 2 };
+	struct cinder_rpc_req sreq = {
+		.op = TEST_OP_SLAB_EXTENTS, .part0 = pair2, .part0_len = sizeof(pair2),
+	};
+	struct cinder_rpc_reply srep = {0};
+	CHECK(cinder_client_call_ex(cli, &sreq, &srep) == 0 && srep.status == 0,
+	      "slab extents rpc on slab 2 succeeds");
+	CHECK((srep.flags & CINDER_FLAG_HAS_SLAB_FDS) == 0,
+	      "slab 2 already cached from late timed-out reply");
+	free(srep.part0);
+
+	struct cinder_mmap_extent ext2 = {
+		.backing = CINDER_RANGE_CPU, .slab_or_bar = 2, .offset = 0, .bytes = 16384u,
+	};
+	struct cinder_map_req mreq2 = {
+		.fixed_target = NULL, .length = 16384u, .prot = PROT_READ,
+		.extents = &ext2, .nextents = 1,
+	};
+	void *va2 = NULL;
+	CHECK(cinder_client_map(cli, &mreq2, &va2) == 0 && va2 != NULL,
+	      "slab 2 installed by late reply is mappable");
+	CHECK(((const uint8_t *)va2)[0] == 0x99, "slab 2 bytes match");
+	munmap(va2, 16384u);
+
+	cinder_client_close(cli);
+	pthread_join(st, NULL);
+	mock_server_destroy(&srv);
+
+	uint8_t fds_after[512];
+	snapshot_open_fds(fds_after, 512);
+	CHECK(count_new_fds(fds_before, fds_after, 512) == 0,
+	      "late slab bundle leaked 0 fds after close");
+
+	fake_pool_destroy(&pool);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1055,13 +1162,15 @@ static void test_async_idle_and_per_call_timeout(void)
 static int send_raw_hdr_with_fds(int fd, const struct cinder_msg_hdr *hdr,
 				 const int *fds, unsigned int nfds)
 {
+	if (nfds > 80u)
+		return -1;
 	struct iovec iov = {
 		.iov_base = (void *)hdr,
 		.iov_len  = sizeof(*hdr),
 	};
 	union {
 		struct cmsghdr align;
-		uint8_t        buf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
+		uint8_t        buf[CMSG_SPACE(sizeof(int) * 80u)];
 	} cbuf;
 	memset(&cbuf, 0, sizeof(cbuf));
 
@@ -1079,12 +1188,6 @@ static int send_raw_hdr_with_fds(int fd, const struct cinder_msg_hdr *hdr,
 		memcpy(CMSG_DATA(cm), fds, sizeof(int) * nfds);
 	}
 	return (sendmsg(fd, &msg, 0) == (ssize_t)sizeof(*hdr)) ? 0 : -1;
-}
-
-static void snapshot_open_fds(uint8_t *open_map, int max_fd)
-{
-	for (int i = 0; i < max_fd; i++)
-		open_map[i] = (fcntl(i, F_GETFD) != -1) ? 1u : 0u;
 }
 
 static void test_adversarial_scm_rights_and_cloexec(void)
@@ -1262,15 +1365,148 @@ static void test_adversarial_scm_rights_and_cloexec(void)
 	/* Verify rejected overwrite leaked 0 fds */
 	uint8_t fds_post_ow[512];
 	snapshot_open_fds(fds_post_ow, 512);
-	int leaked = 0;
-	for (int i = 0; i < 512; i++) {
-		if (!fds_after[i] && fds_post_ow[i])
-			leaked++;
-	}
+	int leaked = count_new_fds(fds_after, fds_post_ow, 512);
 	CHECK(leaked == 0, "rejected overwrite leaked 0 fds (got %d)", leaked);
 
 	cinder_client_close(cli);
 	close(sv[0]);
+
+	/* 8g. MSG_CTRUNC: > CINDER_MAX_WIRE_SLABS (20) fds -> -EPROTO and 0 leaked fds */
+	int many_fds[20];
+	for (unsigned int i = 0; i < 20u; i++)
+		many_fds[i] = pool.fds[i % FAKE_SLAB_COUNT];
+
+	uint8_t fds_ctrunc_before[512];
+	uint8_t fds_ctrunc_after[512];
+	snapshot_open_fds(fds_ctrunc_before, 512);
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8g");
+	sopts.adopted_fd = sv[1];
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8g");
+	rep_hdr.req_id      = 1u;
+	rep_hdr.op          = CINDER_OP_PING;
+	rep_hdr.flags       = CINDER_FLAG_HAS_SLAB_FDS;
+	rep_hdr.payload_len = 0;
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, many_fds, 20u) == 0,
+	      "send 20 fds (> CINDER_MAX_WIRE_SLABS) to trigger MSG_CTRUNC");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "MSG_CTRUNC (20 fds) rejected with -EPROTO");
+	CHECK(cinder_client_is_gone(cli), "MSG_CTRUNC marks client gone");
+	cinder_client_close(cli);
+	close(sv[0]);
+
+	snapshot_open_fds(fds_ctrunc_after, 512);
+	CHECK(count_new_fds(fds_ctrunc_before, fds_ctrunc_after, 512) == 0,
+	      "excess fds (20) leaked 0 fds");
+
+	/* 8h. Kernel MSG_CTRUNC (70 fds > 64-fd recv cmsg buffer): must reject with -EPROTO
+	 *     and NOT stack-buffer-overflow under ASan when Darwin leaves cm->cmsg_len untruncated. */
+	int huge_fds[70];
+	for (unsigned int i = 0; i < 70u; i++)
+		huge_fds[i] = pool.fds[i % FAKE_SLAB_COUNT];
+
+	snapshot_open_fds(fds_ctrunc_before, 512);
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair 8h");
+	sopts.adopted_fd = sv[1];
+	CHECK(cinder_client_open(&sopts, &cli) == 0, "open 8h");
+	CHECK(send_raw_hdr_with_fds(sv[0], &rep_hdr, huge_fds, 70u) == 0,
+	      "send 70 fds to trigger kernel MSG_CTRUNC");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "kernel MSG_CTRUNC (70 fds) rejected with -EPROTO without stack overflow");
+	CHECK(cinder_client_is_gone(cli), "kernel MSG_CTRUNC marks client gone");
+	cinder_client_close(cli);
+	close(sv[0]);
+
+	/* Close any fds XNU's unp_externalize() installed beyond truncated msg_controllen */
+	snapshot_open_fds(fds_ctrunc_after, 512);
+	for (int i = 0; i < 512; i++) {
+		if (!fds_ctrunc_before[i] && fds_ctrunc_after[i])
+			close(i);
+	}
+
+	fake_pool_destroy(&pool);
+}
+
+struct bad_reply_srv_arg {
+	int      fd;
+	uint16_t override_op;
+	int     *fds;
+	unsigned int nfds;
+};
+
+static void *bad_reply_server_thread(void *varg)
+{
+	struct bad_reply_srv_arg *a = (struct bad_reply_srv_arg *)varg;
+	struct cinder_msg_hdr req;
+	if (recv(a->fd, &req, sizeof(req), MSG_WAITALL) != (ssize_t)sizeof(req))
+		return NULL;
+	struct cinder_msg_hdr rep = {
+		.magic       = CINDER_WIRE_MAGIC,
+		.version     = CINDER_WIRE_VERSION,
+		.op          = a->override_op ? a->override_op : req.op,
+		.flags       = (a->nfds > 0) ? CINDER_FLAG_HAS_SLAB_FDS : 0u,
+		.req_id      = req.req_id,
+		.payload_len = 0,
+		.status      = 0,
+	};
+	(void)send_raw_hdr_with_fds(a->fd, &rep, a->fds, a->nfds);
+	return NULL;
+}
+
+static void test_async_protocol_errors(void)
+{
+	struct fake_slab_pool pool;
+	CHECK(fake_pool_init(&pool) == 0, "fake_pool_init async proto");
+
+	/* Async MSG_CTRUNC (20 fds) -> -EPROTO and 0 leaked fds */
+	int many_fds[20];
+	for (unsigned int i = 0; i < 20u; i++)
+		many_fds[i] = pool.fds[i % FAKE_SLAB_COUNT];
+
+	uint8_t fds_before[512], fds_after[512];
+	snapshot_open_fds(fds_before, 512);
+
+	int sv[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair async ctrunc");
+	struct bad_reply_srv_arg barg = {
+		.fd = sv[0], .override_op = 0, .fds = many_fds, .nfds = 20u,
+	};
+	pthread_t st;
+	CHECK(pthread_create(&st, NULL, bad_reply_server_thread, &barg) == 0, "spawn ctrunc srv");
+	struct cinder_client *cli = NULL;
+	struct cinder_client_opts aopts = {
+		.adopted_fd = sv[1],
+		.flags      = CINDER_CLIENT_ADOPT_FD,
+		.timeout_ms = 2000,
+	};
+	CHECK(cinder_client_open(&aopts, &cli) == 0, "open async ctrunc");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "async MSG_CTRUNC rejected with -EPROTO");
+	CHECK(cinder_client_is_gone(cli), "async MSG_CTRUNC marks client gone");
+	cinder_client_close(cli);
+	pthread_join(st, NULL);
+	close(sv[0]);
+
+	snapshot_open_fds(fds_after, 512);
+	CHECK(count_new_fds(fds_before, fds_after, 512) == 0,
+	      "async MSG_CTRUNC leaked 0 fds");
+
+	/* Async mismatched reply opcode -> -EPROTO and terminates reader */
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair bad op");
+	struct bad_reply_srv_arg op_arg = {
+		.fd = sv[0], .override_op = TEST_OP_ECHO, .fds = NULL, .nfds = 0,
+	};
+	CHECK(pthread_create(&st, NULL, bad_reply_server_thread, &op_arg) == 0, "spawn bad op srv");
+	aopts.adopted_fd = sv[1];
+	cli = NULL;
+	CHECK(cinder_client_open(&aopts, &cli) == 0, "open async bad op");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == -CINDER_LX_EPROTO,
+	      "async mismatched hdr.op rejected with -EPROTO");
+	CHECK(cinder_client_is_gone(cli), "async mismatched hdr.op terminates reader");
+	cinder_client_close(cli);
+	pthread_join(st, NULL);
+	close(sv[0]);
+
 	fake_pool_destroy(&pool);
 }
 
@@ -1368,12 +1604,177 @@ static void test_split_header_and_helpers(void)
 	struct cinder_rpc_reply bad_rep = { .part0 = NULL, .part0_cap = 16 };
 	CHECK(cinder_client_call_ex(cli, &preq, &bad_rep) == -CINDER_LX_EINVAL,
 	      "call_ex rejects NULL rep->part0 with part0_cap > 0");
+
+	/* Early validation failure with non-NULL stack resp and resp_len == 0 must NOT free(stack_buf) */
+	uint8_t stack_buf[32] = {0};
+	CHECK(cinder_client_call(NULL, CINDER_OP_PING, NULL, 0, stack_buf, 0) == -CINDER_LX_EINVAL,
+	      "cinder_client_call(NULL, ..., stack_buf, 0) -> -EINVAL without freeing stack_buf");
+	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 8, stack_buf, 0) == -CINDER_LX_EINVAL,
+	      "cinder_client_call(cli, ..., NULL, 8, stack_buf, 0) -> -EINVAL without freeing stack_buf");
+
 	CHECK(cinder_client_call(cli, CINDER_OP_PING, NULL, 0, NULL, 0) == 0,
 	      "connection healthy after call_ex -EINVAL");
 
 	cinder_client_close(cli);
 	pthread_join(st, NULL);
 	mock_server_destroy(&srv);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Test 10: Concurrent cinder_client_close() + cinder_client_map() stress    */
+/* ------------------------------------------------------------------------- */
+
+#define MAP_STRESS_WORKERS 4
+#define MAP_STRESS_EXTENTS 1024u
+
+struct map_stress_shared {
+	struct cinder_client           *cli;
+	const struct cinder_mmap_extent *extents;
+	uint32_t                        nextents;
+	uint64_t                        length;
+	pthread_mutex_t                 gate_lock;
+	pthread_cond_t                  gate_cv;
+	int                             ready_count;
+};
+
+struct map_stress_worker_arg {
+	struct map_stress_shared *sh;
+	int32_t                   rc;
+	bool                      bad_bytes;
+};
+
+static void *map_stress_worker(void *varg)
+{
+	struct map_stress_worker_arg *a = (struct map_stress_worker_arg *)varg;
+	struct map_stress_shared *sh = a->sh;
+
+	/* Warm up on CPU with a 1-extent map before racing against close */
+	struct cinder_map_req warm = {
+		.fixed_target = NULL,
+		.length       = 16384u,
+		.prot         = PROT_READ,
+		.flags        = CINDER_MAP_ROLLBACK_UNMAP,
+		.extents      = sh->extents,
+		.nextents     = 1,
+	};
+	void *wva = NULL;
+	if (cinder_client_map(sh->cli, &warm, &wva) == 0 && wva != NULL)
+		munmap(wva, 16384u);
+
+	struct cinder_map_req big = {
+		.fixed_target = NULL,
+		.length       = sh->length,
+		.prot         = PROT_READ,
+		.flags        = CINDER_MAP_ROLLBACK_UNMAP,
+		.extents      = sh->extents,
+		.nextents     = sh->nextents,
+	};
+
+	pthread_mutex_lock(&sh->gate_lock);
+	sh->ready_count++;
+	if (sh->ready_count == MAP_STRESS_WORKERS)
+		pthread_cond_broadcast(&sh->gate_cv);
+	pthread_mutex_unlock(&sh->gate_lock);
+
+	void *va = NULL;
+	int32_t rc = cinder_client_map(sh->cli, &big, &va);
+	a->rc = rc;
+	if (rc == 0 && va != NULL) {
+		const uint8_t *p = (const uint8_t *)va;
+		if (p[0] != 0xAB || p[16384u] != 0xCD)
+			a->bad_bytes = true;
+		munmap(va, (size_t)sh->length);
+	}
+	return NULL;
+}
+
+static void test_concurrent_close_and_map_stress(void)
+{
+	struct fake_slab_pool pool;
+	CHECK(fake_pool_init(&pool) == 0, "fake_pool_init stress");
+	pool.vas[0][0] = 0xAB;
+	pool.vas[1][0] = 0xCD;
+
+	struct cinder_mmap_extent *extents =
+		(struct cinder_mmap_extent *)calloc(MAP_STRESS_EXTENTS, sizeof(*extents));
+	CHECK(extents != NULL, "alloc stress extents");
+	for (uint32_t i = 0; i < MAP_STRESS_EXTENTS; i++) {
+		extents[i].backing     = CINDER_RANGE_CPU;
+		extents[i].slab_or_bar = i & 1u;
+		extents[i].offset      = 0;
+		extents[i].bytes       = 16384u;
+	}
+
+	for (int round = 0; round < 6; round++) {
+		int sv[2];
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair stress %d", round);
+		struct mock_server_ctx srv;
+		mock_server_init(&srv, sv[0], &pool);
+		pthread_t st;
+		CHECK(pthread_create(&st, NULL, mock_server_thread, &srv) == 0,
+		      "spawn stress server %d", round);
+
+		struct cinder_client *cli = NULL;
+		struct cinder_client_opts aopts = {
+			.adopted_fd = sv[1],
+			.flags      = CINDER_CLIENT_ADOPT_FD,
+		};
+		CHECK(cinder_client_open(&aopts, &cli) == 0, "open stress %d", round);
+
+		/* Install slabs 0 and 1 into client cache */
+		uint32_t pair[2] = { 0, 1 };
+		struct cinder_rpc_req r = {
+			.op = TEST_OP_SLAB_EXTENTS, .part0 = pair, .part0_len = sizeof(pair),
+		};
+		struct cinder_rpc_reply rep = {0};
+		CHECK(cinder_client_call_ex(cli, &r, &rep) == 0 && rep.status == 0,
+		      "install slabs stress %d", round);
+		free(rep.part0);
+
+		struct map_stress_shared sh = {
+			.cli         = cli,
+			.extents     = extents,
+			.nextents    = MAP_STRESS_EXTENTS,
+			.length      = (uint64_t)MAP_STRESS_EXTENTS * 16384u,
+			.ready_count = 0,
+		};
+		pthread_mutex_init(&sh.gate_lock, NULL);
+		pthread_cond_init(&sh.gate_cv, NULL);
+
+		struct map_stress_worker_arg wargs[MAP_STRESS_WORKERS];
+		pthread_t wt[MAP_STRESS_WORKERS];
+		for (int i = 0; i < MAP_STRESS_WORKERS; i++) {
+			memset(&wargs[i], 0, sizeof(wargs[i]));
+			wargs[i].sh = &sh;
+			CHECK(pthread_create(&wt[i], NULL, map_stress_worker, &wargs[i]) == 0,
+			      "spawn map worker %d.%d", round, i);
+		}
+
+		pthread_mutex_lock(&sh.gate_lock);
+		while (sh.ready_count < MAP_STRESS_WORKERS)
+			pthread_cond_wait(&sh.gate_cv, &sh.gate_lock);
+		pthread_mutex_unlock(&sh.gate_lock);
+
+		/* Let all 4 hot workers enter the 1024-extent mmap loop, then race close() */
+		usleep(1000);
+		cinder_client_close(cli);
+
+		for (int i = 0; i < MAP_STRESS_WORKERS; i++) {
+			pthread_join(wt[i], NULL);
+			CHECK(wargs[i].rc == 0 || wargs[i].rc == -CINDER_LX_ESHUTDOWN,
+			      "stress %d.%d rc=%d (expected 0 or -ESHUTDOWN, never -EBADF)",
+			      round, i, wargs[i].rc);
+			CHECK(!wargs[i].bad_bytes, "stress %d.%d mapped bytes intact", round, i);
+		}
+
+		pthread_cond_destroy(&sh.gate_cv);
+		pthread_mutex_destroy(&sh.gate_lock);
+		pthread_join(st, NULL);
+		mock_server_destroy(&srv);
+	}
+
+	free(extents);
+	fake_pool_destroy(&pool);
 }
 
 int main(void)
@@ -1386,10 +1787,12 @@ int main(void)
 	test_concurrent_close_under_active_calls();
 	test_async_idle_and_per_call_timeout();
 	test_adversarial_scm_rights_and_cloexec();
+	test_async_protocol_errors();
 	test_split_header_and_helpers();
+	test_concurrent_close_and_map_stress();
 
 	if (g_failures == 0) {
-		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (9/9 suites)\n");
+		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (11/11 suites)\n");
 		return 0;
 	}
 	fprintf(stderr, "CINDER WIRE v2 TESTS FAILED (%d failures)\n", g_failures);

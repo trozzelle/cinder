@@ -34,6 +34,11 @@ constexpr uint64_t kCinderReportedDriverBuild = 267;
 constexpr uint64_t kCinderDefaultMaxWindow    = 4ULL << 30;
 constexpr size_t   kMaxRpcChunkBytes          = 16ULL << 20;
 
+struct FreeDeleter {
+    void operator()(uint8_t *p) const noexcept { std::free(p); }
+};
+using WireBuf = std::unique_ptr<uint8_t, FreeDeleter>;
+
 hsa_status_t status_from_wire(int32_t wire_err) {
     if (wire_err == 0) return HSA_STATUS_SUCCESS;
     int32_t host = cinder_wire_errno(wire_err, CINDER_ERRNO_WIRE_TO_HOST);
@@ -267,7 +272,7 @@ public:
             rpc.part1_len = uint32_t(chunk);
             cinder_rpc_reply rep{};
             int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
-            free(rep.part0);
+            WireBuf rep_buf(rep.part0);
             if (r != 0 || rep.status != 0)
                 return status_from_wire(r ? r : rep.status);
             done += chunk;
@@ -290,28 +295,26 @@ public:
         rpc.part0_len = sizeof(req);
         cinder_rpc_reply rep{};
         int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
-        if (r != 0 || rep.status != 0 || !rep.part0 ||
+        WireBuf rep_buf(rep.part0);
+        if (r != 0 || rep.status != 0 || !rep_buf ||
             rep.payload_len < sizeof(cinder_hsa_bo_alloc_resp)) {
-            free(rep.part0);
             return status_from_wire(r ? r : (rep.status ? rep.status : -CINDER_LX_EIO));
         }
 
         cinder_hsa_bo_alloc_resp resp{};
-        std::memcpy(&resp, rep.part0, sizeof(resp));
+        std::memcpy(&resp, rep_buf.get(), sizeof(resp));
         size_t need = sizeof(resp) + size_t(resp.nextents) * sizeof(cinder_mmap_extent);
         if (rep.payload_len < need || resp.nextents == 0) {
-            free(rep.part0);
             cinder_hsa_bo_free_req freq{ resp.handle };
             (void)cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE, &freq, sizeof(freq), nullptr, 0);
             return HSA_STATUS_ERROR;
         }
 
-        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rep.part0 + sizeof(resp));
+        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rep_buf.get() + sizeof(resp));
 
         {
             std::lock_guard<std::mutex> wlk(window_lock_);
             if (!window_.take(resp.gpu_va, resp.size)) {
-                free(rep.part0);
                 cinder_hsa_bo_free_req freq{ resp.handle };
                 (void)cinder_client_call(cli_, CINDER_OP_HSA_BO_FREE, &freq, sizeof(freq), nullptr, 0);
                 return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
@@ -327,7 +330,7 @@ public:
         mreq.extents      = ext;
         mreq.nextents     = resp.nextents;
         int32_t mr = cinder_client_map(cli_, &mreq, &mapped);
-        free(rep.part0);
+        rep_buf.reset();
 
         if (mr != 0) {
             {
@@ -494,8 +497,15 @@ public:
         int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
         if (r != 0 || rep.status != 0 || rep.payload_len < sizeof(resp))
             return status_from_wire(r ? r : (rep.status ? rep.status : -CINDER_LX_EIO));
-        result = (resp.result == 0) ? EventWaitResult::Fired : EventWaitResult::TimedOut;
-        return HSA_STATUS_SUCCESS;
+        if (resp.result == 0) {
+            result = EventWaitResult::Fired;
+            return HSA_STATUS_SUCCESS;
+        }
+        if (resp.result == 1) {
+            result = EventWaitResult::TimedOut;
+            return HSA_STATUS_SUCCESS;
+        }
+        return HSA_STATUS_ERROR;
     }
 
     hsa_status_t enableBarWrites(BarWrites &out, std::string *why) override {
@@ -511,6 +521,13 @@ public:
         if (r != 0) {
             if (why) *why = "cinderd HDP flush query failed";
             return status_from_wire(r);
+        }
+        if (resp.bytes < sizeof(uint32_t) || resp.bytes > SIZE_MAX ||
+            resp.mem_flush > resp.bytes - sizeof(uint32_t) ||
+            resp.reg_flush > resp.bytes - sizeof(uint32_t) ||
+            resp.bar_offset > UINT64_MAX - resp.bytes) {
+            if (why) *why = "cinderd returned invalid HDP flush geometry";
+            return HSA_STATUS_ERROR;
         }
 
         // Allocate an open doorbell gate page (kept alive until process exit)
@@ -581,26 +598,24 @@ public:
         rpc.part0_len = sizeof(req);
         cinder_rpc_reply rep{};
         int32_t r = cinder_client_call_ex(cli_, &rpc, &rep);
-        if (r != 0 || rep.status != 0 || !rep.part0 ||
+        WireBuf rep_buf(rep.part0);
+        if (r != 0 || rep.status != 0 || !rep_buf ||
             rep.payload_len < sizeof(cinder_hsa_bo_map_cpu_resp)) {
-            free(rep.part0);
             return status_from_wire(r ? r : (rep.status ? rep.status : -CINDER_LX_EIO));
         }
 
         cinder_hsa_bo_map_cpu_resp resp{};
-        std::memcpy(&resp, rep.part0, sizeof(resp));
+        std::memcpy(&resp, rep_buf.get(), sizeof(resp));
         if (resp.nextents == 0 ||
             rep.payload_len < sizeof(resp) + size_t(resp.nextents) * sizeof(cinder_mmap_extent)) {
-            free(rep.part0);
             return HSA_STATUS_ERROR;
         }
 
-        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rep.part0 + sizeof(resp));
+        const auto *ext = reinterpret_cast<const cinder_mmap_extent *>(rep_buf.get() + sizeof(resp));
 
         {
             std::lock_guard<std::mutex> wlk(window_lock_);
             if (!window_.take(buf.address, buf.size)) {
-                free(rep.part0);
                 return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
             }
         }
@@ -609,7 +624,6 @@ public:
         void *p = mmap(target, size_t(buf.size), PROT_NONE,
                        MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
         if (p != target) {
-            free(rep.part0);
             std::lock_guard<std::mutex> wlk(window_lock_);
             window_.give(buf.address, buf.size);
             return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
@@ -618,7 +632,10 @@ public:
         uint64_t cur = 0;
         bool ok = true;
         for (uint32_t i = 0; i < resp.nextents; ++i) {
-            if (ext[i].bytes == 0 || ext[i].bytes > buf.size - cur) {
+            if (ext[i].backing != CINDER_RANGE_BAR ||
+                ext[i].bytes == 0 ||
+                ext[i].bytes > buf.size - cur ||
+                ext[i].offset > UINT64_MAX - ext[i].bytes) {
                 ok = false;
                 break;
             }
@@ -630,7 +647,7 @@ public:
             }
             cur += ext[i].bytes;
         }
-        free(rep.part0);
+        rep_buf.reset();
         if (!ok || cur != buf.size) {
             cinder_bar_trap_unregister(buf.handle, this, nullptr, nullptr);
             std::lock_guard<std::mutex> wlk(window_lock_);

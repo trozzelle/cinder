@@ -297,7 +297,7 @@ static void on_lx_mmap_done(void *vctx, uint64_t token, int64_t result,
 			uint32_t hbar = 0;
 			uint64_t hoff = 0, hbytes = 0;
 			if (cinderd_device_get_hdp_flush(&hbar, &hoff, &hbytes) == 0 &&
-			    ctx->mmap_length <= hbytes) {
+			    ctx->mmap_length > 0 && ctx->mmap_length <= hbytes) {
 				struct cinder_lx_mmap_resp resp = {
 					.handle   = CINDER_SYNTH_HDP_HANDLE,
 					.length   = ctx->mmap_length,

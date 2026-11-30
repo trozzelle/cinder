@@ -202,13 +202,16 @@ static int recv_response_fd(int fd, tgpu_resp_t *resp, int *out_fd)
 	size_t got = 0;
 	while (got < sizeof(*resp)) {
 		struct iovec iov = { dst + got, sizeof(*resp) - got };
-		char cmsgbuf[CMSG_SPACE(sizeof(int))];
+		union {
+			struct cmsghdr align;
+			uint8_t buf[CMSG_SPACE(sizeof(int))];
+		} cmsgbuf;
 		struct msghdr msg = {0};
 		msg.msg_iov = &iov;
 		msg.msg_iovlen = 1;
 		if (got == 0 && out_fd) {
-			msg.msg_control = cmsgbuf;
-			msg.msg_controllen = sizeof(cmsgbuf);
+			msg.msg_control = cmsgbuf.buf;
+			msg.msg_controllen = sizeof(cmsgbuf.buf);
 		}
 		ssize_t n = recvmsg(fd, &msg, 0);
 		if (n <= 0) {
@@ -218,9 +221,10 @@ static int recv_response_fd(int fd, tgpu_resp_t *resp, int *out_fd)
 		}
 		if (got == 0 && out_fd) {
 			for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-				if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+				if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+				    cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
 					int rfd = -1;
-					memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
+					memcpy(&rfd, CMSG_DATA(cm), sizeof(rfd));
 					*out_fd = rfd;
 				}
 			}
@@ -497,34 +501,71 @@ static int bar0_trap_mmio(void *ctx, uint32_t bar, uint64_t offset,
 			  uint32_t width, bool is_write, uint64_t *val)
 {
 	(void)ctx;
-	if (!val || bar >= 6 || !g_bars[bar].present ||
-	    (width != 1 && width != 2 && width != 4 && width != 8) ||
-	    offset > g_bars[bar].size || width > g_bars[bar].size - offset)
-		return -1;
-	if (is_write) {
-		if (rpc_mmio_write(bar, offset, val, width) != 0)
-			return -1;
-		atomic_fetch_add_explicit(&g_bar0_trap_writes, 1, memory_order_relaxed);
-		return 0;
+	int rc = cinder_bridge_bar_rw(bar, offset, width, is_write, val);
+	if (rc == 0) {
+		if (is_write)
+			atomic_fetch_add_explicit(&g_bar0_trap_writes, 1, memory_order_relaxed);
+		else
+			atomic_fetch_add_explicit(&g_bar0_trap_reads, 1, memory_order_relaxed);
 	}
-	uint64_t v = 0;
-	if (rpc_mmio_read(bar, offset, &v, width) != 0)
-		return -1;
-	*val = v;
-	atomic_fetch_add_explicit(&g_bar0_trap_reads, 1, memory_order_relaxed);
-	return 0;
+	return rc;
 }
+
+#if defined(__aarch64__)
+static void write_all_stderr_async(const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	while (len > 0) {
+		ssize_t n = write(STDERR_FILENO, p, len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (n == 0)
+			break;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
+}
+
+static char *append_lit(char *dst, char *end, const char *s)
+{
+	while (*s && dst < end)
+		*dst++ = *s++;
+	return dst;
+}
+
+static char *append_hex64(char *dst, char *end, uint64_t val, int min_digits)
+{
+	static const char hex[] = "0123456789abcdef";
+	char tmp[16];
+	int n = 0;
+	do {
+		tmp[n++] = hex[val & 0xfu];
+		val >>= 4;
+	} while (val > 0 || n < min_digits);
+	while (n > 0 && dst < end)
+		*dst++ = tmp[--n];
+	return dst;
+}
+#endif
 
 int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
 {
 #if defined(__aarch64__)
 	siginfo_t *si = (siginfo_t *)siginfo_ptr;
 	ucontext_t *uc = (ucontext_t *)ucontext_ptr;
-	if (!si || !uc || !g_bars[0].present)
+	if (!si || !uc || !uc->uc_mcontext || !g_bars[0].present)
 		return 0;
 
 	uintptr_t fault = (uintptr_t)si->si_addr;
 	if (fault < CINDER_BAR0_SYNTH_VA || fault >= CINDER_BAR0_SYNTH_VA + g_bars[0].size)
+		return 0;
+
+	_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
+	uint64_t pc = ss->__pc;
+	if (pc == 0 || (pc & 3u) != 0 || fault == (uintptr_t)pc)
 		return 0;
 
 	uint64_t off = (uint64_t)(fault - CINDER_BAR0_SYNTH_VA);
@@ -532,10 +573,18 @@ int cinder_bridge_handle_bar0_fault(void *siginfo_ptr, void *ucontext_ptr)
 					       bar0_trap_mmio, NULL))
 		return 1;
 
-	_STRUCT_ARM_THREAD_STATE64 *ss = &uc->uc_mcontext->__ss;
-	uint32_t insn = *(const uint32_t *)(uintptr_t)ss->__pc;
-	fprintf(stderr, "[cinder] Unhandled BAR0 fault insn=0x%08x at pc=0x%llx off=0x%llx\n",
-		insn, (unsigned long long)ss->__pc, (unsigned long long)off);
+	uint32_t insn = *(const uint32_t *)(uintptr_t)pc;
+	char buf[128];
+	char *p = buf;
+	char *end = buf + sizeof(buf);
+	p = append_lit(p, end, "[cinder] Unhandled BAR0 fault insn=0x");
+	p = append_hex64(p, end, insn, 8);
+	p = append_lit(p, end, " at pc=0x");
+	p = append_hex64(p, end, pc, 1);
+	p = append_lit(p, end, " off=0x");
+	p = append_hex64(p, end, off, 1);
+	p = append_lit(p, end, "\n");
+	write_all_stderr_async(buf, (size_t)(p - buf));
 	return 0;
 #else
 	(void)siginfo_ptr;
@@ -654,14 +703,16 @@ int dext_mem_write64(uint32_t token, uint64_t off, uint64_t value)
 
 int dext_pci_bar_read32(unsigned int bar, uint64_t offset, uint32_t *value)
 {
-	if (bar >= 6 || !g_bars[bar].present || !value || offset + 4 > g_bars[bar].size)
+	if (bar >= 6 || !g_bars[bar].present || !value ||
+	    offset > g_bars[bar].size || 4 > g_bars[bar].size - offset)
 		return -1;
 	return rpc_mmio_read(bar, offset, value, 4);
 }
 
 int dext_pci_bar_write32(unsigned int bar, uint64_t offset, uint32_t value)
 {
-	if (bar >= 6 || !g_bars[bar].present || offset + 4 > g_bars[bar].size)
+	if (bar >= 6 || !g_bars[bar].present ||
+	    offset > g_bars[bar].size || 4 > g_bars[bar].size - offset)
 		return -1;
 	return rpc_mmio_write(bar, offset, &value, 4);
 }

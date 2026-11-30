@@ -357,12 +357,6 @@ bool cinder_bar_handle_ucontext_bounded(void *ucontext_ptr, uint32_t bar,
 #endif
 }
 
-bool cinder_bar_handle_ucontext(void *ucontext_ptr, uint32_t bar, uint64_t offset,
-				cinder_bar_mmio_fn mmio_rw, void *mmio_ctx)
-{
-	return cinder_bar_handle_ucontext_bounded(ucontext_ptr, bar, offset, 0u, mmio_rw, mmio_ctx);
-}
-
 /* ------------------------------------------------------------------------- */
 /* Lock-free seqlock BAR region registry & SIGSEGV/SIGBUS handler chaining   */
 /* ------------------------------------------------------------------------- */
@@ -388,20 +382,28 @@ static struct sigaction     g_prev_segv;
 static struct sigaction     g_prev_bus;
 #endif
 
-static void clear_slot_locked(struct bar_trap_slot *slot)
+static void write_slot_locked(struct bar_trap_slot *slot, bool in_use,
+			      uintptr_t va_base, uint64_t length, uint64_t handle,
+			      uint32_t bar, uint64_t bar_offset,
+			      cinder_bar_mmio_fn mmio_rw, void *mmio_ctx)
 {
 	unsigned int seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
 	atomic_store_explicit(&slot->seq, seq + 1u, memory_order_relaxed);
 	atomic_thread_fence(memory_order_release);
-	atomic_store_explicit(&slot->in_use, false, memory_order_relaxed);
-	atomic_store_explicit(&slot->va_base, 0, memory_order_relaxed);
-	atomic_store_explicit(&slot->length, 0, memory_order_relaxed);
-	atomic_store_explicit(&slot->handle, 0, memory_order_relaxed);
-	atomic_store_explicit(&slot->bar, 0, memory_order_relaxed);
-	atomic_store_explicit(&slot->bar_offset, 0, memory_order_relaxed);
-	atomic_store_explicit(&slot->mmio_rw, NULL, memory_order_relaxed);
-	atomic_store_explicit(&slot->mmio_ctx, NULL, memory_order_relaxed);
+	atomic_store_explicit(&slot->in_use, in_use, memory_order_relaxed);
+	atomic_store_explicit(&slot->va_base, va_base, memory_order_relaxed);
+	atomic_store_explicit(&slot->length, length, memory_order_relaxed);
+	atomic_store_explicit(&slot->handle, handle, memory_order_relaxed);
+	atomic_store_explicit(&slot->bar, bar, memory_order_relaxed);
+	atomic_store_explicit(&slot->bar_offset, bar_offset, memory_order_relaxed);
+	atomic_store_explicit(&slot->mmio_rw, mmio_rw, memory_order_relaxed);
+	atomic_store_explicit(&slot->mmio_ctx, mmio_ctx, memory_order_relaxed);
 	atomic_store_explicit(&slot->seq, seq + 2u, memory_order_release);
+}
+
+static void clear_slot_locked(struct bar_trap_slot *slot)
+{
+	write_slot_locked(slot, false, 0, 0, 0, 0, 0, NULL, NULL);
 }
 
 static void drain_active_faults(void)
@@ -508,9 +510,14 @@ static void bar_trap_sig_handler(int sig, siginfo_t *si, void *uap)
 		if (uc->uc_mcontext != NULL) {
 			uintptr_t fault = (uintptr_t)si->si_addr;
 			uintptr_t pc    = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+#if defined(__APPLE__)
+			bool is_data_abort = ((uc->uc_mcontext->__es.__esr >> 26) == 0x24u);
+#else
+			bool is_data_abort = true;
+#endif
 
-			/* Reject Instruction-Abort faults where fault address equals PC */
-			if (fault != pc) {
+			/* Reject non-Data-Abort faults (e.g. Instruction Abort EC=0x20) and fault == pc */
+			if (is_data_abort && fault != pc) {
 				uint32_t bar = 0;
 				uint64_t off = 0;
 				uint64_t rem = 0;
@@ -520,6 +527,8 @@ static void bar_trap_sig_handler(int sig, siginfo_t *si, void *uap)
 				bool matched = false;
 
 				atomic_fetch_add_explicit(&g_active_faults, 1u, memory_order_acq_rel);
+				/* Full Store-Load barrier (dmb ish) preventing ARMv8.3+ LDADDAL -> LDAPR reordering */
+				atomic_thread_fence(memory_order_seq_cst);
 				matched = lookup_bar_region(fault, &bar, &off, &rem, &fn, &ctx);
 				if (matched)
 					handled = cinder_bar_handle_ucontext_bounded(uap, bar, off, rem, fn, ctx);
@@ -557,6 +566,9 @@ static void install_signals_locked(void)
 	if (!g_sig_installed) {
 		struct sigaction sa;
 		memset(&sa, 0, sizeof(sa));
+		sigemptyset(&sa.sa_mask);
+		sigaddset(&sa.sa_mask, SIGSEGV);
+		sigaddset(&sa.sa_mask, SIGBUS);
 		sa.sa_sigaction = bar_trap_sig_handler;
 		sa.sa_flags     = SA_SIGINFO;
 		sigaction(SIGSEGV, &sa, &g_prev_segv);
@@ -586,18 +598,8 @@ bool cinder_bar_trap_register(uintptr_t va_base, uint64_t length, uint64_t handl
 	for (unsigned int i = 0; i < CINDER_BAR_TRAP_MAX_REGIONS; i++) {
 		struct bar_trap_slot *slot = &g_trap_slots[i];
 		if (!atomic_load_explicit(&slot->in_use, memory_order_relaxed)) {
-			unsigned int seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
-			atomic_store_explicit(&slot->seq, seq + 1u, memory_order_relaxed);
-			atomic_thread_fence(memory_order_release);
-			atomic_store_explicit(&slot->va_base, va_base, memory_order_relaxed);
-			atomic_store_explicit(&slot->length, length, memory_order_relaxed);
-			atomic_store_explicit(&slot->handle, handle, memory_order_relaxed);
-			atomic_store_explicit(&slot->bar, bar, memory_order_relaxed);
-			atomic_store_explicit(&slot->bar_offset, bar_offset, memory_order_relaxed);
-			atomic_store_explicit(&slot->mmio_rw, mmio_rw, memory_order_relaxed);
-			atomic_store_explicit(&slot->mmio_ctx, mmio_ctx, memory_order_relaxed);
-			atomic_store_explicit(&slot->in_use, true, memory_order_relaxed);
-			atomic_store_explicit(&slot->seq, seq + 2u, memory_order_release);
+			write_slot_locked(slot, true, va_base, length, handle,
+					  bar, bar_offset, mmio_rw, mmio_ctx);
 			pthread_mutex_unlock(&g_trap_lock);
 			return true;
 		}
@@ -633,8 +635,8 @@ void cinder_bar_trap_unregister(uint64_t handle, void *mmio_ctx,
 	}
 	pthread_mutex_unlock(&g_trap_lock);
 
-	if (found)
-		drain_active_faults();
+	/* Drain unconditionally so concurrent unregisters cannot race past an active drain */
+	drain_active_faults();
 
 	if (va_out)
 		*va_out = found ? min_va : 0;
@@ -647,18 +649,16 @@ void cinder_bar_trap_unregister_ctx(void *mmio_ctx)
 	if (!mmio_ctx)
 		return;
 
-	bool found = false;
 	pthread_mutex_lock(&g_trap_lock);
 	for (unsigned int i = 0; i < CINDER_BAR_TRAP_MAX_REGIONS; i++) {
 		struct bar_trap_slot *slot = &g_trap_slots[i];
 		if (atomic_load_explicit(&slot->in_use, memory_order_relaxed) &&
 		    atomic_load_explicit(&slot->mmio_ctx, memory_order_relaxed) == mmio_ctx) {
-			found = true;
 			clear_slot_locked(slot);
 		}
 	}
 	pthread_mutex_unlock(&g_trap_lock);
 
-	if (found)
-		drain_active_faults();
+	/* Drain unconditionally so concurrent unregisters cannot race past an active drain */
+	drain_active_faults();
 }

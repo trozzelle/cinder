@@ -30,6 +30,7 @@
 
 #define CINDER_SCRATCH_RETAIN_MAX (256u * 1024u)
 #define CINDER_DEFAULT_SOCK_BUF   (4u << 20)
+#define CINDER_RECV_CMSG_MAX_FDS  64u
 
 /* ------------------------------------------------------------------------- */
 /* Bidirectional Darwin <-> Linux asm-generic errno translation              */
@@ -188,6 +189,10 @@ int32_t cinder_extents_add(struct cinder_extents *ext, uint32_t backing, uint32_
 {
 	if (!ext)
 		return -CINDER_LX_EINVAL;
+	if (ext->cap_ == 0 || !ext->items) {
+		ext->err = -CINDER_LX_EINVAL;
+		return ext->err;
+	}
 	if (ext->err != 0)
 		return ext->err;
 	if (bytes == 0)
@@ -472,7 +477,7 @@ static int32_t recv_hdr_with_fds(int fd, struct cinder_msg_hdr *hdr,
 		};
 		union {
 			struct cmsghdr align;
-			uint8_t        buf[CMSG_SPACE(sizeof(int) * CINDER_MAX_WIRE_SLABS)];
+			uint8_t        buf[CMSG_SPACE(sizeof(int) * CINDER_RECV_CMSG_MAX_FDS)];
 		} cbuf;
 		memset(&cbuf, 0, sizeof(cbuf));
 		struct msghdr msg;
@@ -499,15 +504,26 @@ static int32_t recv_hdr_with_fds(int fd, struct cinder_msg_hdr *hdr,
 		if (msg.msg_flags & MSG_CTRUNC)
 			proto_err = true;
 
+		/*
+		 * Clamp cm->cmsg_len to msg_controllen: on Darwin/XNU, MSG_CTRUNC
+		 * leaves cm->cmsg_len at the untruncated sender length even though
+		 * msg_controllen stops at sizeof(cbuf.buf).
+		 */
+		const uint8_t *ctrl_end = (const uint8_t *)msg.msg_control + msg.msg_controllen;
 		for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+			const uint8_t *cm_base = (const uint8_t *)cm;
+			if (cm_base + CMSG_LEN(0) > ctrl_end || cm->cmsg_len < CMSG_LEN(0)) {
+				proto_err = true;
+				break;
+			}
 			if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-				if (cm->cmsg_len < CMSG_LEN(0)) {
-					proto_err = true;
-					continue;
-				}
-				size_t bytes = (size_t)(cm->cmsg_len - CMSG_LEN(0));
-				size_t count = bytes / sizeof(int);
 				const uint8_t *data = (const uint8_t *)CMSG_DATA(cm);
+				size_t max_avail = (size_t)(ctrl_end - data);
+				size_t claimed = (size_t)(cm->cmsg_len - CMSG_LEN(0));
+				if (claimed > max_avail)
+					proto_err = true;
+				size_t bytes = (claimed < max_avail) ? claimed : max_avail;
+				size_t count = bytes / sizeof(int);
 				for (size_t i = 0; i < count; i++) {
 					int rfd = -1;
 					memcpy(&rfd, data + i * sizeof(int), sizeof(int));
@@ -519,8 +535,12 @@ static int32_t recv_hdr_with_fds(int fd, struct cinder_msg_hdr *hdr,
 						proto_err = true;
 					}
 				}
+				if (claimed > max_avail)
+					break;
 			}
 		}
+		if (proto_err)
+			break;
 	}
 
 	if (proto_err) {
@@ -572,6 +592,10 @@ int32_t cinder_peer_serve(int fd,
 	int32_t exit_reason = 0;
 
 	for (;;) {
+		if (atomic_load_explicit(&peer.closed, memory_order_acquire)) {
+			exit_reason = -CINDER_LX_ECONNRESET;
+			break;
+		}
 		struct cinder_msg_hdr hdr;
 		/* Client requests never carry SCM_RIGHTS; recv_hdr_with_fds closes any stray fds */
 		int32_t rc = recv_hdr_with_fds(fd, &hdr, NULL, 0, NULL, false);
@@ -776,6 +800,7 @@ void cinder_peer_shutdown(struct cinder_peer *peer)
 struct pending_req {
 	struct pending_req      *next;
 	uint32_t                 req_id;
+	uint16_t                 op;
 	pthread_cond_t           cv;
 	bool                     in_list;
 	bool                     done;
@@ -860,6 +885,18 @@ static void unlink_pending_locked(struct cinder_client *cli, struct pending_req 
 		}
 	}
 	target->in_list = false;
+}
+
+static void fail_all_pending_locked(struct cinder_client *cli, int32_t err)
+{
+	while (cli->pending) {
+		struct pending_req *p = cli->pending;
+		cli->pending = p->next;
+		p->in_list = false;
+		p->err     = err;
+		p->done    = true;
+		pthread_cond_broadcast(&p->cv);
+	}
 }
 
 static int32_t read_and_install_slabs(struct cinder_client *cli, int fd,
@@ -1021,6 +1058,7 @@ static void *client_reader_main(void *arg)
 {
 	struct cinder_client *cli = (struct cinder_client *)arg;
 	int fd = cli->sock;
+	int32_t fail_err = -CINDER_LX_ENODEV;
 
 	for (;;) {
 		struct cinder_msg_hdr hdr;
@@ -1032,8 +1070,11 @@ static void *client_reader_main(void *arg)
 		 * and are visible before the waiter wakes up.
 		 */
 		int32_t rc = recv_reply_head(cli, fd, false, 0, 0, &hdr, &op_len, false);
-		if (rc != 0)
+		if (rc != 0) {
+			if (rc == -CINDER_LX_EPROTO)
+				fail_err = -CINDER_LX_EPROTO;
 			break;
+		}
 
 		/* Claim matching pending waiter while keeping its stack buffers alive */
 		struct pending_req *match = NULL;
@@ -1047,6 +1088,16 @@ static void *client_reader_main(void *arg)
 			}
 		}
 		pthread_mutex_unlock(&cli->lock);
+
+		if (match && hdr.op != match->op) {
+			pthread_mutex_lock(&cli->lock);
+			match->err  = -CINDER_LX_EPROTO;
+			match->done = true;
+			pthread_cond_signal(&match->cv);
+			pthread_mutex_unlock(&cli->lock);
+			fail_err = -CINDER_LX_EPROTO;
+			break;
+		}
 
 		struct cinder_rpc_reply *rep = match ? match->rep : NULL;
 		if (rep) {
@@ -1069,15 +1120,10 @@ static void *client_reader_main(void *arg)
 	}
 
 	atomic_store_explicit(&cli->gone, true, memory_order_release);
+	if (fd >= 0)
+		(void)shutdown(fd, SHUT_RDWR);
 	pthread_mutex_lock(&cli->lock);
-	while (cli->pending) {
-		struct pending_req *p = cli->pending;
-		cli->pending = p->next;
-		p->in_list = false;
-		p->err     = -CINDER_LX_ENODEV;
-		p->done    = true;
-		pthread_cond_broadcast(&p->cv);
-	}
+	fail_all_pending_locked(cli, fail_err);
 	pthread_mutex_unlock(&cli->lock);
 	return NULL;
 }
@@ -1310,18 +1356,21 @@ static int32_t client_call_async(struct cinder_client *cli,
 	struct pending_req pending;
 	memset(&pending, 0, sizeof(pending));
 	pthread_cond_init(&pending.cv, NULL);
+	pending.op  = req->op;
 	pending.rep = rep;
+
+	int32_t rc = 0;
 
 	pthread_mutex_lock(&cli->lock);
 	if (cli->closing) {
 		pthread_mutex_unlock(&cli->lock);
-		pthread_cond_destroy(&pending.cv);
-		return -CINDER_LX_ESHUTDOWN;
+		rc = -CINDER_LX_ESHUTDOWN;
+		goto out;
 	}
 	if (atomic_load_explicit(&cli->gone, memory_order_acquire) || cli->sock < 0) {
 		pthread_mutex_unlock(&cli->lock);
-		pthread_cond_destroy(&pending.cv);
-		return -CINDER_LX_ENODEV;
+		rc = -CINDER_LX_ENODEV;
+		goto out;
 	}
 	uint32_t id = alloc_req_id_locked(cli);
 	pending.req_id  = id;
@@ -1340,42 +1389,45 @@ static int32_t client_call_async(struct cinder_client *cli,
 	}
 	pthread_mutex_unlock(&cli->send_lock);
 
+	pthread_mutex_lock(&cli->lock);
 	if (sr != 0) {
-		pthread_mutex_lock(&cli->lock);
 		if (pending.in_list) {
 			unlink_pending_locked(cli, &pending);
 			pthread_mutex_unlock(&cli->lock);
-			pthread_cond_destroy(&pending.cv);
-			return -CINDER_LX_ENODEV;
+			rc = -CINDER_LX_ENODEV;
+			goto out;
 		}
 		/* Reader thread already claimed pending; wait until it finishes touching rep */
 		while (!pending.done)
 			pthread_cond_wait(&pending.cv, &cli->lock);
+		int32_t perr = pending.err;
 		pthread_mutex_unlock(&cli->lock);
-		pthread_cond_destroy(&pending.cv);
 		if (rep->part0_cap == 0 && rep->part0) {
 			free(rep->part0);
 			rep->part0 = NULL;
 		}
-		return pending.err ? pending.err : -CINDER_LX_ENODEV;
+		rc = perr ? perr : -CINDER_LX_ENODEV;
+		goto out;
 	}
 
-	pthread_mutex_lock(&cli->lock);
 	int wrc = wait_pending_locked(&pending, &cli->lock, cli->timeout_ms);
 	if (wrc == ETIMEDOUT && !pending.done) {
 		if (pending.in_list) {
 			unlink_pending_locked(cli, &pending);
 			pthread_mutex_unlock(&cli->lock);
-			pthread_cond_destroy(&pending.cv);
-			return -CINDER_LX_ETIME;
+			rc = -CINDER_LX_ETIMEDOUT;
+			goto out;
 		}
 		/* Reader already claimed pending and is reading payload into rep; let it finish */
 		while (!pending.done)
 			pthread_cond_wait(&pending.cv, &cli->lock);
 	}
+	rc = pending.err;
 	pthread_mutex_unlock(&cli->lock);
+
+out:
 	pthread_cond_destroy(&pending.cv);
-	return pending.err;
+	return rc;
 }
 
 int32_t cinder_client_call_ex(struct cinder_client *cli,
@@ -1430,7 +1482,7 @@ int32_t cinder_client_call(struct cinder_client *cli, uint16_t op,
 		.part1_len = 0,
 	};
 	struct cinder_rpc_reply rep = {
-		.part0     = (uint8_t *)resp,
+		.part0     = (resp_len > 0) ? (uint8_t *)resp : NULL,
 		.part0_cap = resp_len,
 	};
 
@@ -1619,14 +1671,7 @@ void cinder_client_close(struct cinder_client *cli)
 	pthread_mutex_lock(&cli->lock);
 	cli->closing = true;
 	atomic_store_explicit(&cli->gone, true, memory_order_release);
-	while (cli->pending) {
-		struct pending_req *p = cli->pending;
-		cli->pending = p->next;
-		p->in_list = false;
-		p->err     = -CINDER_LX_ENODEV;
-		p->done    = true;
-		pthread_cond_broadcast(&p->cv);
-	}
+	fail_all_pending_locked(cli, -CINDER_LX_ENODEV);
 	pthread_mutex_unlock(&cli->lock);
 
 	if (cli->sock >= 0)

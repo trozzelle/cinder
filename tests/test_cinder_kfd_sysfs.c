@@ -320,18 +320,19 @@ static int test_cleanup_traversal_and_symlink_rejected(void)
 	cinder_kfd_sysfs_cleanup(valid_dir);
 	CHECK(lstat(valid_dir, &st) != 0 && errno == ENOENT);
 
-	/* Symlink at /tmp/cinder-sysfs-symlink-test must NOT delete target directory */
-	const char *sym_path = "/tmp/cinder-sysfs-symlink-test";
-	(void)unlink(sym_path);
-	CHECK(symlink(victim_dir, sym_path) == 0);
+	/* Symlink at /tmp/cinder-sysfs-symlink-<pid> must NOT delete target directory */
+	char link_path[128];
+	snprintf(link_path, sizeof(link_path), "/tmp/cinder-sysfs-symlink-%d", (int)getpid());
+	(void)unlink(link_path);
+	CHECK(symlink(victim_dir, link_path) == 0);
 
-	cinder_kfd_sysfs_cleanup(sym_path);
-	CHECK(lstat(sym_path, &st) == 0 && S_ISLNK(st.st_mode));
+	cinder_kfd_sysfs_cleanup(link_path);
+	CHECK(lstat(link_path, &st) == 0 && S_ISLNK(st.st_mode));
 	CHECK(stat(victim_dir, &st) == 0 && S_ISDIR(st.st_mode));
 	CHECK(stat(victim_file, &st) == 0 && S_ISREG(st.st_mode));
 
 	/* Clean up test fixtures */
-	CHECK(unlink(sym_path) == 0);
+	CHECK(unlink(link_path) == 0);
 	CHECK(unlink(victim_file) == 0);
 	CHECK(rmdir(victim_dir) == 0);
 	return 0;

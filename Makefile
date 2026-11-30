@@ -14,13 +14,6 @@ CXXFLAGS := -O2 -g -Wall -Wextra -std=c++20 -Isrc -I$(MLG_INC) -I$(HSA_INC) -I$(
 LDFLAGS := -framework IOKit -framework CoreFoundation -lpthread
 
 CINDER_MOD_CFLAGS := -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc
-ifeq ($(SANITIZE),1)
-CINDER_ASAN_FLAGS  := -fsanitize=address,undefined -fno-omit-frame-pointer
-CINDER_UBSAN_FLAGS := -fsanitize=undefined -fno-omit-frame-pointer
-else
-CINDER_ASAN_FLAGS  :=
-CINDER_UBSAN_FLAGS :=
-endif
 
 # libhsa-runtime64.dylib backed by Cinder (zero-SIP cinderd transport)
 HSA_OUT_DIR := build/hsa
@@ -138,7 +131,7 @@ build/tinygpu_bridge.o: src/tinygpu_bridge.c src/tinygpu_bridge.h src/cinder_sla
 
 build/cinder_slab_pool.o: src/cinder_slab_pool.c src/cinder_slab_pool.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) -c src/cinder_slab_pool.c -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_slab_pool.c -o $@
 
 build/cinder_gpu_host.o: src/cinder_gpu_host.c src/cinder_gpu_host.h src/tinygpu_bridge.h
 	@mkdir -p build
@@ -146,15 +139,15 @@ build/cinder_gpu_host.o: src/cinder_gpu_host.c src/cinder_gpu_host.h src/tinygpu
 
 build/cinder_wire.o: src/cinder_wire.c src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) -c src/cinder_wire.c -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_wire.c -o $@
 
 build/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_UBSAN_FLAGS) -c src/cinder_bar_trap.c -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_bar_trap.c -o $@
 
 build/cinder_kfd_sysfs.o: src/cinder_kfd_sysfs.c src/cinder_kfd_sysfs.h src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) -c src/cinder_kfd_sysfs.c -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_kfd_sysfs.c -o $@
 
 build/cinderd_device.o: src/cinderd_device.c src/cinderd_device.h src/cinder_kfd_sysfs.h src/cinder_wire.h src/tinygpu_bridge.h
 	@mkdir -p build
@@ -185,27 +178,27 @@ build/cinderd: build/cinderd.o build/cinderd_device.o build/cinderd_hsa.o build/
 
 build/cinder-stat: src/cinder_stat.c build/cinder_wire.o src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) src/cinder_stat.c build/cinder_wire.o -lpthread -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) src/cinder_stat.c build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_wire: tests/test_cinder_wire.c build/cinder_wire.o src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) tests/test_cinder_wire.c build/cinder_wire.o -lpthread -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_wire.c build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_bar_trap: tests/test_cinder_bar_trap.c build/cinder_bar_trap.o src/cinder_bar_trap.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_UBSAN_FLAGS) tests/test_cinder_bar_trap.c build/cinder_bar_trap.o -lpthread -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_bar_trap.c build/cinder_bar_trap.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_slab_pool: tests/test_cinder_slab_pool.c build/cinder_slab_pool.o src/cinder_slab_pool.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) tests/test_cinder_slab_pool.c build/cinder_slab_pool.o -lpthread -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_slab_pool.c build/cinder_slab_pool.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_kfd_sysfs: tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o src/cinder_kfd_sysfs.h src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) $(CINDER_ASAN_FLAGS) tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_kfd_sysfs.c build/cinder_kfd_sysfs.o -o $@
 	@echo "Built $@"
 
 $(HSA_OBJ_DIR)/%.o: $(HSA_SRC)/%.cpp

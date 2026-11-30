@@ -651,7 +651,7 @@ struct cinder_client_opts {
 	const char *sock_path;      /* NULL/empty -> $CINDER_SOCKET or CINDER_DEFAULT_SOCK_PATH */
 	int         adopted_fd;     /* used only when flags & CINDER_CLIENT_ADOPT_FD */
 	uint32_t    flags;          /* CINDER_CLIENT_* bitmask */
-	uint32_t    timeout_ms;     /* > 0: SO_RCVTIMEO/SO_SNDTIMEO (sync) or per-call wait/SO_SNDTIMEO (async) */
+	uint32_t    timeout_ms;     /* > 0: SO_RCVTIMEO/SO_SNDTIMEO (sync) or per-call wait/SO_SNDTIMEO (async); both return -CINDER_LX_ETIMEDOUT */
 	uint32_t    sock_buf_bytes; /* 0: 4 MiB (async) or OS default (sync) */
 };
 

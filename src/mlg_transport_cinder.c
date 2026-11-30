@@ -181,6 +181,13 @@ static int cinder_mmap_impl(void *fixed_target, int fd, uint64_t offset, uint64_
 			uint64_t dst = 0;
 			bool ok = true;
 			for (uint32_t i = 0; i < resp.nextents; i++) {
+				if (ext[i].backing != CINDER_RANGE_BAR ||
+				    ext[i].bytes == 0 ||
+				    ext[i].bytes > length - dst ||
+				    ext[i].offset > UINT64_MAX - ext[i].bytes) {
+					ok = false;
+					break;
+				}
 				if (!cinder_bar_trap_register((uintptr_t)base + dst, ext[i].bytes,
 							      resp.handle, ext[i].slab_or_bar,
 							      ext[i].offset, bar_rw_rpc,
@@ -423,10 +430,17 @@ void *cinder_mlg_mmap(void *addr, size_t length, int prot, int flags, int fd, of
 	 * any tracked KFD/DRM fixed mappings overwritten by MAP_FIXED. */
 	if (fd < 0 || (flags & MAP_ANON)) {
 		if ((flags & MAP_FIXED) && addr && length > 0) {
-			const uint64_t page = (uint64_t)getpagesize();
-			const uint64_t span = ((uint64_t)length + page - 1) & ~(page - 1);
-			release_fixed_maps_in_range((uintptr_t)addr,
-						    (uintptr_t)addr + (uintptr_t)span);
+			const size_t ps = (size_t)getpagesize();
+			if (length > SIZE_MAX - (ps - 1u)) {
+				errno = ENOMEM;
+				return MAP_FAILED;
+			}
+			const size_t span = (length + (ps - 1u)) & ~(ps - 1u);
+			const uintptr_t ustart = (uintptr_t)addr;
+			const uintptr_t uend = (span > UINTPTR_MAX - ustart)
+						       ? UINTPTR_MAX
+						       : (ustart + (uintptr_t)span);
+			release_fixed_maps_in_range(ustart, uend);
 		}
 		return mmap(addr, length, prot, flags, fd, offset);
 	}
@@ -443,12 +457,20 @@ void *cinder_mlg_mmap(void *addr, size_t length, int prot, int flags, int fd, of
 	if (prot & PROT_WRITE)
 		lprot |= MLG_LX_PROT_WRITE;
 
-	const uint64_t page = (uint64_t)getpagesize();
-	const uint64_t span = ((uint64_t)length + page - 1) & ~(page - 1);
+	const size_t ps = (size_t)getpagesize();
+	if (length > SIZE_MAX - (ps - 1u)) {
+		errno = ENOMEM;
+		return MAP_FAILED;
+	}
+	const uint64_t span = (uint64_t)((length + (ps - 1u)) & ~(ps - 1u));
 	if (fixed_target) {
+		const uintptr_t ustart = (uintptr_t)fixed_target;
+		if (span > UINTPTR_MAX - ustart) {
+			errno = ENOMEM;
+			return MAP_FAILED;
+		}
 		/* Release any prior fixed KFD/DRM mapping at this VA before replacing. */
-		release_fixed_maps_in_range((uintptr_t)fixed_target,
-					    (uintptr_t)fixed_target + (uintptr_t)span);
+		release_fixed_maps_in_range(ustart, ustart + (uintptr_t)span);
 	}
 
 	void *mapped = NULL;
@@ -462,7 +484,20 @@ void *cinder_mlg_mmap(void *addr, size_t length, int prot, int flags, int fd, of
 
 	struct fixed_map_rec *rec = (struct fixed_map_rec *)calloc(1, sizeof(*rec));
 	if (!rec) {
-		(void)cinder_munmap(NULL, handle, mapped, span);
+		if (fixed_target != NULL) {
+			cinder_bar_trap_unregister(handle, &g_mlg_bar_ctx, NULL, NULL);
+			(void)mmap(mapped, (size_t)span, PROT_NONE,
+				   MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+			int cerr = 0;
+			struct cinder_client *cli = ensure_client(&cerr);
+			if (cli) {
+				struct cinder_lx_munmap_req un = { .handle = handle };
+				(void)cinder_client_call(cli, CINDER_OP_LX_MUNMAP,
+							 &un, sizeof(un), NULL, 0);
+			}
+		} else {
+			(void)cinder_munmap(NULL, handle, mapped, span);
+		}
 		errno = ENOMEM;
 		return MAP_FAILED;
 	}
@@ -482,9 +517,17 @@ int cinder_mlg_munmap(void *addr, size_t length)
 		errno = EINVAL;
 		return -1;
 	}
-	const uint64_t page = (uint64_t)getpagesize();
-	const uint64_t span = ((uint64_t)length + page - 1) & ~(page - 1);
+	const size_t ps = (size_t)getpagesize();
+	if (length > SIZE_MAX - (ps - 1u)) {
+		errno = EINVAL;
+		return -1;
+	}
+	const uint64_t span = (uint64_t)((length + (ps - 1u)) & ~(ps - 1u));
 	uintptr_t ustart = (uintptr_t)addr;
+	if (span > UINTPTR_MAX - ustart) {
+		errno = EINVAL;
+		return -1;
+	}
 	uintptr_t uend = ustart + (uintptr_t)span;
 
 	struct fixed_map_rec *detached = NULL;
