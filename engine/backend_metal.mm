@@ -40,7 +40,7 @@
 namespace cinder {
 namespace {
 
-const TensorView *find_tensor_any(const GgufFile &gguf,
+const TensorView *find_tensor_any(const ModelStore &gguf,
 				  const std::string &prefix,
 				  std::initializer_list<const char *> suffixes)
 {
@@ -362,7 +362,7 @@ public:
 	BackendKind kind() const override { return BackendKind::Metal; }
 	std::string device_name() const override { return device_name_; }
 
-	int load_model(const GgufFile &gguf,
+	int load_model(const ModelStore &gguf,
 		       const ModelConfig &cfg,
 		       uint32_t layer_start,
 		       uint32_t layer_end,
@@ -382,6 +382,13 @@ public:
 			return -EINVAL;
 
 		(void)sync();
+
+		active_store_ = &gguf;
+		struct StoreGuard {
+			const ModelStore *&s;
+			std::vector<uint8_t> &sc;
+			~StoreGuard() { s = nullptr; sc.clear(); sc.shrink_to_fit(); }
+		} store_guard{active_store_, upload_scratch_};
 
 		int rc = 0;
 		@autoreleasepool {
@@ -517,7 +524,7 @@ public:
 						"per_layer_tok_embd.scale",
 					})) {
 						std::vector<float> sv;
-						if (load_tensor_f32(ps, sv) != 0 || sv.empty()) {
+						if (load_tensor_f32_store(ps, sv) != 0 || sv.empty()) {
 							rc = -EINVAL;
 							goto fail;
 						}
@@ -1100,6 +1107,206 @@ public:
 			       size_t byte_offset) override
 	{
 		return transfer_layer_state(layer, pos_start, n_tokens, shared, byte_offset, false);
+	}
+
+	int capture_state_snapshot(uint32_t seq_len,
+				   uint32_t mtp_seq_len,
+				   StateSnapshot &out) override
+	{
+		if (seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
+			return -EINVAL;
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		out = StateSnapshot{};
+		out.seq_len     = seq_len;
+		out.mtp_seq_len = mtp_.loaded ? mtp_seq_len : 0u;
+
+		struct MtlSnapHdr {
+			uint32_t magic;
+			uint32_t version;
+			uint32_t layer_start;
+			uint32_t layer_end;
+			uint32_t seq_len;
+			uint32_t mtp_seq_len;
+			uint32_t has_mtp;
+			uint32_t experts_only;
+		};
+		MtlSnapHdr hdr{0x4D534E50u, 1u, layer_start_, layer_end_,
+			       seq_len, out.mtp_seq_len, mtp_.loaded ? 1u : 0u,
+			       experts_only_ ? 1u : 0u};
+
+		auto append_bytes = [&](const void *p, size_t n) {
+			if (n == 0u || !p)
+				return;
+			size_t cur = out.payload.size();
+			out.payload.resize(cur + n);
+			std::memcpy(out.payload.data() + cur, p, n);
+		};
+
+		append_bytes(&hdr, sizeof(hdr));
+
+		if (!experts_only_) {
+			const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+			for (size_t i = 0; i < layers_.size(); i++) {
+				const auto &lw = layers_[i];
+				const auto &st = states_[i];
+				if (lw.kind == LayerKind::FullAttention) {
+					const size_t kv_bytes = static_cast<size_t>(seq_len) * kv_stride * sizeof(uint16_t);
+					if (kv_bytes > 0u) {
+						append_bytes([st.k_cache contents], kv_bytes);
+						append_bytes([st.v_cache contents], kv_bytes);
+					}
+					if (lw.has_qsa && st.idx_k_raw != nil && seq_len > 0u) {
+						const size_t idx_bytes = static_cast<size_t>(seq_len) *
+									 cfg_.indexer_head_dim * sizeof(float);
+						append_bytes([st.idx_k_raw contents], idx_bytes);
+					}
+				} else {
+					if (st.conv_bytes > 0u && st.conv_state != nil)
+						append_bytes([st.conv_state contents], st.conv_bytes);
+					if (st.s_bytes > 0u && st.delta_s != nil)
+						append_bytes([st.delta_s contents], st.s_bytes);
+				}
+				if (st.ple_conv_bytes > 0u && st.ple_conv_state != nil)
+					append_bytes([st.ple_conv_state contents], st.ple_conv_bytes);
+			}
+
+			if (mtp_.loaded && mtp_seq_len > 0u) {
+				const size_t mtp_kv_bytes = static_cast<size_t>(mtp_seq_len) * kv_stride * sizeof(uint16_t);
+				append_bytes([mtp_state_.k_cache contents], mtp_kv_bytes);
+				append_bytes([mtp_state_.v_cache contents], mtp_kv_bytes);
+			}
+
+			if (cfg_.has_ple() && seq_len > 0u && seq_len <= ple_token_history_.size()) {
+				out.ple_tail_tokens.assign(ple_token_history_.begin(),
+							   ple_token_history_.begin() + seq_len);
+			}
+		}
+		return 0;
+	}
+
+	int restore_state_snapshot(const StateSnapshot &snap,
+				   uint32_t restore_seq_len = 0u) override
+	{
+		struct MtlSnapHdr {
+			uint32_t magic;
+			uint32_t version;
+			uint32_t layer_start;
+			uint32_t layer_end;
+			uint32_t seq_len;
+			uint32_t mtp_seq_len;
+			uint32_t has_mtp;
+			uint32_t experts_only;
+		};
+		if (snap.payload.size() < sizeof(MtlSnapHdr))
+			return -EINVAL;
+		MtlSnapHdr hdr{};
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		if (hdr.magic != 0x4D534E50u || hdr.version != 1u ||
+		    hdr.layer_start != layer_start_ || hdr.layer_end != layer_end_ ||
+		    hdr.has_mtp != (mtp_.loaded ? 1u : 0u) ||
+		    hdr.experts_only != (experts_only_ ? 1u : 0u))
+			return -EINVAL;
+
+		const uint32_t copy_seq = (restore_seq_len > 0u && restore_seq_len <= hdr.seq_len)
+					  ? restore_seq_len : hdr.seq_len;
+		if (copy_seq > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
+			return -EINVAL;
+
+		reset_state();
+		if (experts_only_)
+			return 0;
+
+		size_t off = sizeof(hdr);
+		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
+			if (off + stored_bytes > snap.payload.size())
+				return false;
+			if (copy_bytes > 0u && dst)
+				std::memcpy(dst, snap.payload.data() + off, copy_bytes);
+			off += stored_bytes;
+			return true;
+		};
+
+		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+		bool need_qsa_repool = false;
+		for (size_t i = 0; i < layers_.size(); i++) {
+			const auto &lw = layers_[i];
+			auto &st = states_[i];
+			if (lw.kind == LayerKind::FullAttention) {
+				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+				const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
+				if (!skip_or_copy(st.k_cache ? [st.k_cache contents] : nullptr, copy_kv, stored_kv) ||
+				    !skip_or_copy(st.v_cache ? [st.v_cache contents] : nullptr, copy_kv, stored_kv))
+					return -EINVAL;
+				if (lw.has_qsa && st.idx_k_raw != nil && hdr.seq_len > 0u) {
+					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					const size_t copy_idx   = static_cast<size_t>(copy_seq) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					if (!skip_or_copy([st.idx_k_raw contents], copy_idx, stored_idx))
+						return -EINVAL;
+					if (copy_seq >= lw.qsa_kpool && lw.qsa_kpool > 0u)
+						need_qsa_repool = true;
+				}
+			} else {
+				if (!skip_or_copy(st.conv_state ? [st.conv_state contents] : nullptr,
+						  st.conv_bytes, st.conv_bytes) ||
+				    !skip_or_copy(st.delta_s ? [st.delta_s contents] : nullptr,
+						  st.s_bytes, st.s_bytes))
+					return -EINVAL;
+			}
+			if (st.ple_conv_bytes > 0u && st.ple_conv_state != nil) {
+				if (!skip_or_copy([st.ple_conv_state contents],
+						  st.ple_conv_bytes, st.ple_conv_bytes))
+					return -EINVAL;
+			}
+		}
+
+		if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
+			const uint32_t mtp_copy = std::min(hdr.mtp_seq_len,
+							   copy_seq > 0u ? copy_seq - 1u : 0u);
+			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+			const size_t copy_kv   = static_cast<size_t>(mtp_copy) * kv_stride * sizeof(uint16_t);
+			if (!skip_or_copy(mtp_state_.k_cache ? [mtp_state_.k_cache contents] : nullptr,
+					  copy_kv, stored_kv) ||
+			    !skip_or_copy(mtp_state_.v_cache ? [mtp_state_.v_cache contents] : nullptr,
+					  copy_kv, stored_kv))
+				return -EINVAL;
+		}
+
+		if (cfg_.has_ple() && !snap.ple_tail_tokens.empty()) {
+			size_t n = std::min<size_t>(copy_seq, snap.ple_tail_tokens.size());
+			if (n <= ple_token_history_.size())
+				std::memcpy(ple_token_history_.data(), snap.ple_tail_tokens.data(),
+					    n * sizeof(int32_t));
+		}
+
+		if (need_qsa_repool) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				if (cb == nil)
+					return -ENOMEM;
+				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+				if (enc == nil)
+					return -ENOMEM;
+				for (size_t i = 0; i < layers_.size(); i++) {
+					const auto &lw = layers_[i];
+					auto &st = states_[i];
+					if (lw.kind == LayerKind::FullAttention && lw.has_qsa && lw.qsa_kpool > 0u) {
+						uint32_t b_end = copy_seq / lw.qsa_kpool;
+						if (b_end > 0u)
+							encode_qsa_pool_range(enc, lw, st, 0u, b_end);
+					}
+				}
+				[enc endEncoding];
+				int rc = commit_and_wait(cb);
+				if (rc != 0)
+					return rc;
+			}
+		}
+		return 0;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1874,6 +2081,12 @@ private:
 			{"matmul_q5_k",                   &MetalBackend::pso_matmul_q5_k_},
 			{"matmul_q6_k",                   &MetalBackend::pso_matmul_q6_k_},
 			{"matmul_iq4_nl",                 &MetalBackend::pso_matmul_iq4_nl_},
+			{"matmul_mlx_q4_g32",             &MetalBackend::pso_matmul_mlx_q4_g32_},
+			{"matmul_mlx_q4_g64",             &MetalBackend::pso_matmul_mlx_q4_g64_},
+			{"matmul_mlx_q4_g128",            &MetalBackend::pso_matmul_mlx_q4_g128_},
+			{"matmul_mlx_q8_g32",             &MetalBackend::pso_matmul_mlx_q8_g32_},
+			{"matmul_mlx_q8_g64",             &MetalBackend::pso_matmul_mlx_q8_g64_},
+			{"matmul_mlx_q8_g128",            &MetalBackend::pso_matmul_mlx_q8_g128_},
 			{"split_q_gate",                  &MetalBackend::pso_split_q_},
 			{"rope_apply",                    &MetalBackend::pso_rope_},
 			{"kv_cache_write",                &MetalBackend::pso_kv_write_},
@@ -1899,6 +2112,12 @@ private:
 			{"moe_gate_up_swiglu_q5_k",       &MetalBackend::pso_moe_gu_q5_k_},
 			{"moe_gate_up_swiglu_q6_k",       &MetalBackend::pso_moe_gu_q6_k_},
 			{"moe_gate_up_swiglu_iq4_nl",     &MetalBackend::pso_moe_gu_iq4_nl_},
+			{"moe_gate_up_swiglu_mlx_q4_g32", &MetalBackend::pso_moe_gu_mlx_q4_g32_},
+			{"moe_gate_up_swiglu_mlx_q4_g64", &MetalBackend::pso_moe_gu_mlx_q4_g64_},
+			{"moe_gate_up_swiglu_mlx_q4_g128",&MetalBackend::pso_moe_gu_mlx_q4_g128_},
+			{"moe_gate_up_swiglu_mlx_q8_g32", &MetalBackend::pso_moe_gu_mlx_q8_g32_},
+			{"moe_gate_up_swiglu_mlx_q8_g64", &MetalBackend::pso_moe_gu_mlx_q8_g64_},
+			{"moe_gate_up_swiglu_mlx_q8_g128",&MetalBackend::pso_moe_gu_mlx_q8_g128_},
 			{"moe_gate_up_swiglu_generic",    &MetalBackend::pso_moe_gu_generic_},
 			{"moe_down_weighted_reduce_f32",  &MetalBackend::pso_moe_down_f32_},
 			{"moe_down_weighted_reduce_f16",  &MetalBackend::pso_moe_down_f16_},
@@ -1911,6 +2130,12 @@ private:
 			{"moe_down_weighted_reduce_q5_k", &MetalBackend::pso_moe_down_q5_k_},
 			{"moe_down_weighted_reduce_q6_k", &MetalBackend::pso_moe_down_q6_k_},
 			{"moe_down_weighted_reduce_iq4_nl", &MetalBackend::pso_moe_down_iq4_nl_},
+			{"moe_down_weighted_reduce_mlx_q4_g32",  &MetalBackend::pso_moe_down_mlx_q4_g32_},
+			{"moe_down_weighted_reduce_mlx_q4_g64",  &MetalBackend::pso_moe_down_mlx_q4_g64_},
+			{"moe_down_weighted_reduce_mlx_q4_g128", &MetalBackend::pso_moe_down_mlx_q4_g128_},
+			{"moe_down_weighted_reduce_mlx_q8_g32",  &MetalBackend::pso_moe_down_mlx_q8_g32_},
+			{"moe_down_weighted_reduce_mlx_q8_g64",  &MetalBackend::pso_moe_down_mlx_q8_g64_},
+			{"moe_down_weighted_reduce_mlx_q8_g128", &MetalBackend::pso_moe_down_mlx_q8_g128_},
 			{"shared_expert_gate_add",        &MetalBackend::pso_shexp_gate_add_},
 			{"mhc_broadcast_embed",           &MetalBackend::pso_mhc_broadcast_},
 			{"mhc_rmsnorm",                   &MetalBackend::pso_mhc_rmsnorm_},
@@ -2084,9 +2309,18 @@ private:
 	{
 		const size_t row_bytes = ggml_row_nbytes(tv.type, tv.dims[0]);
 		const size_t total_bytes = static_cast<size_t>(tv.dims[1]) * row_bytes;
-		if (row_bytes == 0u || total_bytes == 0u || total_bytes > tv.nbytes)
+		if (row_bytes == 0u || total_bytes == 0u)
 			return -EINVAL;
-		id<MTLBuffer> buf = upload_raw_buf(tv.data, total_bytes);
+		const uint8_t *src_ptr = tv.data;
+		size_t src_bytes = tv.nbytes;
+		if (active_store_) {
+			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
+			if (rc != 0)
+				return rc;
+		}
+		if (!src_ptr || total_bytes > src_bytes)
+			return -EINVAL;
+		id<MTLBuffer> buf = upload_raw_buf(src_ptr, total_bytes);
 		if (buf == nil)
 			return -ENOMEM;
 		out.buf       = buf;
@@ -2121,22 +2355,46 @@ private:
 			out.buf = nil;
 			return 0;
 		}
+		const uint8_t *src_ptr = tv.data;
+		size_t src_bytes = tv.nbytes;
+		if (active_store_) {
+			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
+			if (rc != 0)
+				return rc;
+		}
 		const size_t slice_bytes = static_cast<size_t>(out.n_experts) * exp_bytes;
 		const size_t byte_off    = static_cast<size_t>(exp_start) * exp_bytes;
-		if (byte_off > tv.nbytes || slice_bytes > tv.nbytes - byte_off)
+		if (!src_ptr || byte_off > src_bytes || slice_bytes > src_bytes - byte_off)
 			return -EINVAL;
 
-		id<MTLBuffer> buf = upload_raw_buf(tv.data + byte_off, slice_bytes);
+		id<MTLBuffer> buf = upload_raw_buf(src_ptr + byte_off, slice_bytes);
 		if (buf == nil)
 			return -ENOMEM;
 		out.buf = buf;
 		return 0;
 	}
 
+	int load_tensor_f32_store(const TensorView *tv, std::vector<float> &out)
+	{
+		if (!tv)
+			return -EINVAL;
+		TensorView mv = *tv;
+		if (active_store_) {
+			const uint8_t *ptr = nullptr;
+			size_t nbytes = 0u;
+			int rc = active_store_->materialize_tensor(*tv, upload_scratch_, &ptr, &nbytes, nullptr);
+			if (rc != 0)
+				return rc;
+			mv.data   = ptr;
+			mv.nbytes = nbytes;
+		}
+		return load_tensor_f32(&mv, out);
+	}
+
 	int upload_f32_tensor(const TensorView *tv, size_t expected_elems, id<MTLBuffer> &out_buf)
 	{
 		std::vector<float> tmp;
-		int rc = load_tensor_f32(tv, tmp);
+		int rc = load_tensor_f32_store(tv, tmp);
 		if (rc != 0)
 			return rc;
 		if (expected_elems > 0u && tmp.size() != expected_elems)
@@ -2695,7 +2953,7 @@ private:
 	/* Per-layer, mHC, QSA, PLE, MoE & MTP weight loaders                 */
 	/* ------------------------------------------------------------------ */
 
-	int load_mhc_block(const GgufFile &gguf,
+	int load_mhc_block(const ModelStore &gguf,
 			   const std::string &blk_pfx,
 			   const std::string &hc_pfx,
 			   bool require_inject,
@@ -2772,8 +3030,20 @@ private:
 				   uint32_t conv_k,
 				   id<MTLBuffer> &out_buf)
 	{
+		if (!conv)
+			return -EINVAL;
+		TensorView mv = *conv;
+		if (active_store_) {
+			const uint8_t *ptr = nullptr;
+			size_t nbytes = 0u;
+			int rc = active_store_->materialize_tensor(*conv, upload_scratch_, &ptr, &nbytes, nullptr);
+			if (rc != 0)
+				return rc;
+			mv.data   = ptr;
+			mv.nbytes = nbytes;
+		}
 		std::vector<float> conv_ordered;
-		int rc = load_conv1d_weight_f32(conv, conv_k, channels, conv_ordered);
+		int rc = load_conv1d_weight_f32(&mv, conv_k, channels, conv_ordered);
 		if (rc != 0)
 			return rc;
 
@@ -2781,7 +3051,7 @@ private:
 		return (out_buf != nil) ? 0 : -ENOMEM;
 	}
 
-	int load_moe_weights(const GgufFile &gguf,
+	int load_moe_weights(const ModelStore &gguf,
 			     const std::string &pfx,
 			     bool experts_only,
 			     uint32_t exp_start,
@@ -2880,7 +3150,7 @@ private:
 		return 0;
 	}
 
-	int load_layer(const GgufFile &gguf,
+	int load_layer(const ModelStore &gguf,
 		       uint32_t l,
 		       const std::string &pfx,
 		       bool experts_only,
@@ -3235,7 +3505,7 @@ private:
 		return 0;
 	}
 
-	int load_mtp_block(const GgufFile &gguf)
+	int load_mtp_block(const ModelStore &gguf)
 	{
 		uint32_t mtp_l = cfg_.mtp_layer_idx();
 		if (!gguf.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
@@ -3410,44 +3680,62 @@ private:
 		case GgmlType::Q4_K:   return pso_matmul_q4_k_;
 		case GgmlType::Q5_K:   return pso_matmul_q5_k_;
 		case GgmlType::Q6_K:   return pso_matmul_q6_k_;
-		case GgmlType::IQ4_NL: return pso_matmul_iq4_nl_;
-		default:               return nil;
+		case GgmlType::IQ4_NL:      return pso_matmul_iq4_nl_;
+		case GgmlType::MLX_Q4_G32:  return pso_matmul_mlx_q4_g32_;
+		case GgmlType::MLX_Q4_G64:  return pso_matmul_mlx_q4_g64_;
+		case GgmlType::MLX_Q4_G128: return pso_matmul_mlx_q4_g128_;
+		case GgmlType::MLX_Q8_G32:  return pso_matmul_mlx_q8_g32_;
+		case GgmlType::MLX_Q8_G64:  return pso_matmul_mlx_q8_g64_;
+		case GgmlType::MLX_Q8_G128: return pso_matmul_mlx_q8_g128_;
+		default:                    return nil;
 		}
 	}
 
 	id<MTLComputePipelineState> moe_gate_up_pso_for(GgmlType type) const
 	{
 		switch (type) {
-		case GgmlType::F32:    return pso_moe_gu_f32_;
-		case GgmlType::F16:    return pso_moe_gu_f16_;
-		case GgmlType::BF16:   return pso_moe_gu_bf16_;
-		case GgmlType::Q4_0:   return pso_moe_gu_q4_0_;
-		case GgmlType::Q5_0:   return pso_moe_gu_q5_0_;
-		case GgmlType::Q5_1:   return pso_moe_gu_q5_1_;
-		case GgmlType::Q8_0:   return pso_moe_gu_q8_0_;
-		case GgmlType::Q4_K:   return pso_moe_gu_q4_k_;
-		case GgmlType::Q5_K:   return pso_moe_gu_q5_k_;
-		case GgmlType::Q6_K:   return pso_moe_gu_q6_k_;
-		case GgmlType::IQ4_NL: return pso_moe_gu_iq4_nl_;
-		default:               return nil;
+		case GgmlType::F32:         return pso_moe_gu_f32_;
+		case GgmlType::F16:         return pso_moe_gu_f16_;
+		case GgmlType::BF16:        return pso_moe_gu_bf16_;
+		case GgmlType::Q4_0:        return pso_moe_gu_q4_0_;
+		case GgmlType::Q5_0:        return pso_moe_gu_q5_0_;
+		case GgmlType::Q5_1:        return pso_moe_gu_q5_1_;
+		case GgmlType::Q8_0:        return pso_moe_gu_q8_0_;
+		case GgmlType::Q4_K:        return pso_moe_gu_q4_k_;
+		case GgmlType::Q5_K:        return pso_moe_gu_q5_k_;
+		case GgmlType::Q6_K:        return pso_moe_gu_q6_k_;
+		case GgmlType::IQ4_NL:      return pso_moe_gu_iq4_nl_;
+		case GgmlType::MLX_Q4_G32:  return pso_moe_gu_mlx_q4_g32_;
+		case GgmlType::MLX_Q4_G64:  return pso_moe_gu_mlx_q4_g64_;
+		case GgmlType::MLX_Q4_G128: return pso_moe_gu_mlx_q4_g128_;
+		case GgmlType::MLX_Q8_G32:  return pso_moe_gu_mlx_q8_g32_;
+		case GgmlType::MLX_Q8_G64:  return pso_moe_gu_mlx_q8_g64_;
+		case GgmlType::MLX_Q8_G128: return pso_moe_gu_mlx_q8_g128_;
+		default:                    return nil;
 		}
 	}
 
 	id<MTLComputePipelineState> moe_down_pso_for(GgmlType type) const
 	{
 		switch (type) {
-		case GgmlType::F32:    return pso_moe_down_f32_;
-		case GgmlType::F16:    return pso_moe_down_f16_;
-		case GgmlType::BF16:   return pso_moe_down_bf16_;
-		case GgmlType::Q4_0:   return pso_moe_down_q4_0_;
-		case GgmlType::Q5_0:   return pso_moe_down_q5_0_;
-		case GgmlType::Q5_1:   return pso_moe_down_q5_1_;
-		case GgmlType::Q8_0:   return pso_moe_down_q8_0_;
-		case GgmlType::Q4_K:   return pso_moe_down_q4_k_;
-		case GgmlType::Q5_K:   return pso_moe_down_q5_k_;
-		case GgmlType::Q6_K:   return pso_moe_down_q6_k_;
-		case GgmlType::IQ4_NL: return pso_moe_down_iq4_nl_;
-		default:               return nil;
+		case GgmlType::F32:         return pso_moe_down_f32_;
+		case GgmlType::F16:         return pso_moe_down_f16_;
+		case GgmlType::BF16:        return pso_moe_down_bf16_;
+		case GgmlType::Q4_0:        return pso_moe_down_q4_0_;
+		case GgmlType::Q5_0:        return pso_moe_down_q5_0_;
+		case GgmlType::Q5_1:        return pso_moe_down_q5_1_;
+		case GgmlType::Q8_0:        return pso_moe_down_q8_0_;
+		case GgmlType::Q4_K:        return pso_moe_down_q4_k_;
+		case GgmlType::Q5_K:        return pso_moe_down_q5_k_;
+		case GgmlType::Q6_K:        return pso_moe_down_q6_k_;
+		case GgmlType::IQ4_NL:      return pso_moe_down_iq4_nl_;
+		case GgmlType::MLX_Q4_G32:  return pso_moe_down_mlx_q4_g32_;
+		case GgmlType::MLX_Q4_G64:  return pso_moe_down_mlx_q4_g64_;
+		case GgmlType::MLX_Q4_G128: return pso_moe_down_mlx_q4_g128_;
+		case GgmlType::MLX_Q8_G32:  return pso_moe_down_mlx_q8_g32_;
+		case GgmlType::MLX_Q8_G64:  return pso_moe_down_mlx_q8_g64_;
+		case GgmlType::MLX_Q8_G128: return pso_moe_down_mlx_q8_g128_;
+		default:                    return nil;
 		}
 	}
 
@@ -4716,9 +5004,11 @@ private:
 	/* Member fields                                                      */
 	/* ------------------------------------------------------------------ */
 
-	cinder_metal_ctx_t *mctx_      = nullptr;
-	bool                owns_mctx_ = false;
-	std::string         device_name_;
+	cinder_metal_ctx_t  *mctx_         = nullptr;
+	bool                 owns_mctx_    = false;
+	std::string          device_name_;
+	const ModelStore    *active_store_ = nullptr;
+	std::vector<uint8_t> upload_scratch_;
 
 	id<MTLDevice>                     device_        = nil;
 	id<MTLCommandQueue>               queue_         = nil;
@@ -4740,7 +5030,13 @@ private:
 	id<MTLComputePipelineState> pso_matmul_q4_k_   = nil;
 	id<MTLComputePipelineState> pso_matmul_q5_k_   = nil;
 	id<MTLComputePipelineState> pso_matmul_q6_k_   = nil;
-	id<MTLComputePipelineState> pso_matmul_iq4_nl_ = nil;
+	id<MTLComputePipelineState> pso_matmul_iq4_nl_      = nil;
+	id<MTLComputePipelineState> pso_matmul_mlx_q4_g32_  = nil;
+	id<MTLComputePipelineState> pso_matmul_mlx_q4_g64_  = nil;
+	id<MTLComputePipelineState> pso_matmul_mlx_q4_g128_ = nil;
+	id<MTLComputePipelineState> pso_matmul_mlx_q8_g32_  = nil;
+	id<MTLComputePipelineState> pso_matmul_mlx_q8_g64_  = nil;
+	id<MTLComputePipelineState> pso_matmul_mlx_q8_g128_ = nil;
 	id<MTLComputePipelineState> pso_split_q_       = nil;
 	id<MTLComputePipelineState> pso_rope_          = nil;
 	id<MTLComputePipelineState> pso_kv_write_      = nil;
@@ -4766,8 +5062,14 @@ private:
 	id<MTLComputePipelineState> pso_moe_gu_q4_k_      = nil;
 	id<MTLComputePipelineState> pso_moe_gu_q5_k_      = nil;
 	id<MTLComputePipelineState> pso_moe_gu_q6_k_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_iq4_nl_    = nil;
-	id<MTLComputePipelineState> pso_moe_gu_generic_   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_iq4_nl_       = nil;
+	id<MTLComputePipelineState> pso_moe_gu_mlx_q4_g32_   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_mlx_q4_g64_   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_mlx_q4_g128_  = nil;
+	id<MTLComputePipelineState> pso_moe_gu_mlx_q8_g32_   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_mlx_q8_g64_   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_mlx_q8_g128_  = nil;
+	id<MTLComputePipelineState> pso_moe_gu_generic_      = nil;
 	id<MTLComputePipelineState> pso_moe_down_f32_     = nil;
 	id<MTLComputePipelineState> pso_moe_down_f16_     = nil;
 	id<MTLComputePipelineState> pso_moe_down_bf16_    = nil;
@@ -4778,7 +5080,13 @@ private:
 	id<MTLComputePipelineState> pso_moe_down_q4_k_    = nil;
 	id<MTLComputePipelineState> pso_moe_down_q5_k_    = nil;
 	id<MTLComputePipelineState> pso_moe_down_q6_k_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_iq4_nl_  = nil;
+	id<MTLComputePipelineState> pso_moe_down_iq4_nl_      = nil;
+	id<MTLComputePipelineState> pso_moe_down_mlx_q4_g32_  = nil;
+	id<MTLComputePipelineState> pso_moe_down_mlx_q4_g64_  = nil;
+	id<MTLComputePipelineState> pso_moe_down_mlx_q4_g128_ = nil;
+	id<MTLComputePipelineState> pso_moe_down_mlx_q8_g32_  = nil;
+	id<MTLComputePipelineState> pso_moe_down_mlx_q8_g64_  = nil;
+	id<MTLComputePipelineState> pso_moe_down_mlx_q8_g128_ = nil;
 	id<MTLComputePipelineState> pso_shexp_gate_add_   = nil;
 
 	id<MTLComputePipelineState> pso_mhc_broadcast_      = nil;

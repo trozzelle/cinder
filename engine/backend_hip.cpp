@@ -300,7 +300,7 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 	return &g_api;
 }
 
-const TensorView *find_tensor_any(const GgufFile &gguf,
+const TensorView *find_tensor_any(const ModelStore &gguf,
 				  const std::string &pfx,
 				  std::initializer_list<const char *> suffixes)
 {
@@ -608,7 +608,7 @@ public:
 		return 0;
 	}
 
-	int load_model(const GgufFile &gguf,
+	int load_model(const ModelStore &gguf,
 		       const ModelConfig &cfg,
 		       uint32_t layer_start,
 		       uint32_t layer_end,
@@ -631,6 +631,13 @@ public:
 		clear_state();
 		clear_scratch();
 		clear_weights();
+
+		active_store_ = &gguf;
+		struct StoreGuard {
+			const ModelStore *&s;
+			std::vector<uint8_t> &sc;
+			~StoreGuard() { s = nullptr; sc.clear(); sc.shrink_to_fit(); }
+		} store_guard{active_store_, upload_scratch_};
 
 		cfg_             = cfg;
 		layer_start_     = layer_start;
@@ -698,7 +705,7 @@ public:
 					ps = gguf.find_tensor("per_layer_tok_embd.scale");
 				if (ps) {
 					std::vector<float> sv;
-					if (load_tensor_f32(ps, sv) != 0 || sv.empty()) {
+					if (load_tensor_f32_store(ps, sv) != 0 || sv.empty()) {
 						rc = -EINVAL;
 						goto fail;
 					}
@@ -1312,6 +1319,219 @@ public:
 			       size_t byte_offset) override
 	{
 		return transfer_layer_state(layer, pos_start, n_tokens, shared, byte_offset, false);
+	}
+
+	int capture_state_snapshot(uint32_t seq_len,
+				   uint32_t mtp_seq_len,
+				   StateSnapshot &out) override
+	{
+		if (seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
+			return -EINVAL;
+		int rc = bind_thread();
+		if (rc != 0)
+			return rc;
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		out = StateSnapshot{};
+		out.seq_len     = seq_len;
+		out.mtp_seq_len = mtp_.loaded ? mtp_seq_len : 0u;
+
+		struct HipSnapHdr {
+			uint32_t magic;
+			uint32_t version;
+			uint32_t layer_start;
+			uint32_t layer_end;
+			uint32_t seq_len;
+			uint32_t mtp_seq_len;
+			uint32_t has_mtp;
+			uint32_t experts_only;
+		};
+		HipSnapHdr hdr{0x48534E50u, 1u, layer_start_, layer_end_,
+			       seq_len, out.mtp_seq_len, mtp_.loaded ? 1u : 0u,
+			       experts_only_ ? 1u : 0u};
+
+		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+		size_t total_bytes = sizeof(hdr);
+		if (!experts_only_) {
+			for (size_t i = 0; i < layers_.size(); i++) {
+				const auto &lw = layers_[i];
+				const auto &st = states_[i];
+				if (lw.kind == LayerKind::FullAttention) {
+					total_bytes += 2u * static_cast<size_t>(seq_len) * kv_stride * sizeof(uint16_t);
+					if (lw.has_qsa && st.idx_k_raw && seq_len > 0u)
+						total_bytes += static_cast<size_t>(seq_len) * cfg_.indexer_head_dim * sizeof(float);
+				} else {
+					total_bytes += st.conv_bytes + st.s_bytes;
+				}
+				total_bytes += st.ple_conv_bytes;
+			}
+			if (mtp_.loaded && mtp_seq_len > 0u)
+				total_bytes += 2u * static_cast<size_t>(mtp_seq_len) * kv_stride * sizeof(uint16_t);
+		}
+
+		out.payload.resize(total_bytes);
+		std::memcpy(out.payload.data(), &hdr, sizeof(hdr));
+		size_t off = sizeof(hdr);
+
+		auto copy_d2h = [&](void *dev_ptr, size_t n) -> int {
+			if (n == 0u)
+				return 0;
+			if (!dev_ptr)
+				return -EINVAL;
+			int c_rc = memcpy_async(out.payload.data() + off, dev_ptr, n, kHipMemcpyDeviceToHost);
+			if (c_rc != 0)
+				return c_rc;
+			off += n;
+			return 0;
+		};
+
+		if (!experts_only_) {
+			for (size_t i = 0; i < layers_.size(); i++) {
+				const auto &lw = layers_[i];
+				const auto &st = states_[i];
+				if (lw.kind == LayerKind::FullAttention) {
+					const size_t kv_bytes = static_cast<size_t>(seq_len) * kv_stride * sizeof(uint16_t);
+					if ((rc = copy_d2h(st.k_cache, kv_bytes)) != 0 ||
+					    (rc = copy_d2h(st.v_cache, kv_bytes)) != 0)
+						return rc;
+					if (lw.has_qsa && st.idx_k_raw && seq_len > 0u) {
+						const size_t idx_bytes = static_cast<size_t>(seq_len) *
+									 cfg_.indexer_head_dim * sizeof(float);
+						if ((rc = copy_d2h(st.idx_k_raw, idx_bytes)) != 0)
+							return rc;
+					}
+				} else {
+					if ((rc = copy_d2h(st.conv_state, st.conv_bytes)) != 0 ||
+					    (rc = copy_d2h(st.delta_s, st.s_bytes)) != 0)
+						return rc;
+				}
+				if (st.ple_conv_bytes > 0u) {
+					if ((rc = copy_d2h(st.ple_conv_state, st.ple_conv_bytes)) != 0)
+						return rc;
+				}
+			}
+
+			if (mtp_.loaded && mtp_seq_len > 0u) {
+				const size_t mtp_kv_bytes = static_cast<size_t>(mtp_seq_len) * kv_stride * sizeof(uint16_t);
+				if ((rc = copy_d2h(mtp_state_.k_cache, mtp_kv_bytes)) != 0 ||
+				    (rc = copy_d2h(mtp_state_.v_cache, mtp_kv_bytes)) != 0)
+					return rc;
+			}
+
+			if (cfg_.has_ple() && seq_len > 0u && seq_len <= ple_token_history_.size()) {
+				out.ple_tail_tokens.assign(ple_token_history_.begin(),
+							   ple_token_history_.begin() + seq_len);
+			}
+		}
+
+		return sync();
+	}
+
+	int restore_state_snapshot(const StateSnapshot &snap,
+				   uint32_t restore_seq_len = 0u) override
+	{
+		struct HipSnapHdr {
+			uint32_t magic;
+			uint32_t version;
+			uint32_t layer_start;
+			uint32_t layer_end;
+			uint32_t seq_len;
+			uint32_t mtp_seq_len;
+			uint32_t has_mtp;
+			uint32_t experts_only;
+		};
+		if (snap.payload.size() < sizeof(HipSnapHdr))
+			return -EINVAL;
+		HipSnapHdr hdr{};
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		if (hdr.magic != 0x48534E50u || hdr.version != 1u ||
+		    hdr.layer_start != layer_start_ || hdr.layer_end != layer_end_ ||
+		    hdr.has_mtp != (mtp_.loaded ? 1u : 0u) ||
+		    hdr.experts_only != (experts_only_ ? 1u : 0u))
+			return -EINVAL;
+
+		const uint32_t copy_seq = (restore_seq_len > 0u && restore_seq_len <= hdr.seq_len)
+					  ? restore_seq_len : hdr.seq_len;
+		if (copy_seq > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
+			return -EINVAL;
+
+		int rc = bind_thread();
+		if (rc != 0)
+			return rc;
+		reset_state();
+		if (experts_only_)
+			return 0;
+
+		size_t off = sizeof(hdr);
+		auto copy_h2d = [&](void *dev_ptr, size_t copy_n, size_t stored_n) -> int {
+			if (off + stored_n > snap.payload.size())
+				return -EINVAL;
+			if (copy_n > 0u) {
+				if (!dev_ptr)
+					return -EINVAL;
+				int c_rc = memcpy_async(dev_ptr, snap.payload.data() + off,
+							copy_n, kHipMemcpyHostToDevice);
+				if (c_rc != 0)
+					return c_rc;
+			}
+			off += stored_n;
+			return 0;
+		};
+
+		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+		for (size_t i = 0; i < layers_.size(); i++) {
+			const auto &lw = layers_[i];
+			auto &st = states_[i];
+			if (lw.kind == LayerKind::FullAttention) {
+				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+				const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
+				if ((rc = copy_h2d(st.k_cache, copy_kv, stored_kv)) != 0 ||
+				    (rc = copy_h2d(st.v_cache, copy_kv, stored_kv)) != 0)
+					return rc;
+				if (lw.has_qsa && st.idx_k_raw && hdr.seq_len > 0u) {
+					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					const size_t copy_idx   = static_cast<size_t>(copy_seq) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					if ((rc = copy_h2d(st.idx_k_raw, copy_idx, stored_idx)) != 0)
+						return rc;
+					if (lw.qsa_kpool > 0u && copy_seq >= lw.qsa_kpool) {
+						rc = run_qsa_pool_range(lw, st, 0u, copy_seq / lw.qsa_kpool);
+						if (rc != 0)
+							return rc;
+					}
+				}
+			} else {
+				if ((rc = copy_h2d(st.conv_state, st.conv_bytes, st.conv_bytes)) != 0 ||
+				    (rc = copy_h2d(st.delta_s, st.s_bytes, st.s_bytes)) != 0)
+					return rc;
+			}
+			if (st.ple_conv_bytes > 0u) {
+				if ((rc = copy_h2d(st.ple_conv_state, st.ple_conv_bytes, st.ple_conv_bytes)) != 0)
+					return rc;
+			}
+		}
+
+		if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
+			const uint32_t mtp_copy = std::min(hdr.mtp_seq_len,
+							   copy_seq > 0u ? copy_seq - 1u : 0u);
+			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+			const size_t copy_kv   = static_cast<size_t>(mtp_copy) * kv_stride * sizeof(uint16_t);
+			if ((rc = copy_h2d(mtp_state_.k_cache, copy_kv, stored_kv)) != 0 ||
+			    (rc = copy_h2d(mtp_state_.v_cache, copy_kv, stored_kv)) != 0)
+				return rc;
+		}
+
+		if (cfg_.has_ple() && !snap.ple_tail_tokens.empty()) {
+			size_t n = std::min<size_t>(copy_seq, snap.ple_tail_tokens.size());
+			if (n <= ple_token_history_.size())
+				std::memcpy(ple_token_history_.data(), snap.ple_tail_tokens.data(),
+					    n * sizeof(int32_t));
+		}
+
+		return sync();
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1969,70 +2189,88 @@ private:
 	int resolve_kernels()
 	{
 		static const KernelSpec kSpecs[] = {
-			{"embed_lookup",                  &HipBackend::fn_embed_},
-			{"rmsnorm",                       &HipBackend::fn_rmsnorm_},
-			{"matmul_f32",                    &HipBackend::fn_matmul_f32_},
-			{"matmul_f16",                    &HipBackend::fn_matmul_f16_},
-			{"matmul_bf16",                   &HipBackend::fn_matmul_bf16_},
-			{"matmul_q4_0",                   &HipBackend::fn_matmul_q4_0_},
-			{"matmul_q5_0",                   &HipBackend::fn_matmul_q5_0_},
-			{"matmul_q5_1",                   &HipBackend::fn_matmul_q5_1_},
-			{"matmul_q8_0",                   &HipBackend::fn_matmul_q8_0_},
-			{"matmul_q4_k",                   &HipBackend::fn_matmul_q4_k_},
-			{"matmul_q5_k",                   &HipBackend::fn_matmul_q5_k_},
-			{"matmul_q6_k",                   &HipBackend::fn_matmul_q6_k_},
-			{"matmul_iq4_nl",                 &HipBackend::fn_matmul_iq4_nl_},
-			{"split_q_gate",                  &HipBackend::fn_split_q_},
-			{"rope_apply",                    &HipBackend::fn_rope_},
-			{"kv_cache_write",                &HipBackend::fn_kv_write_},
-			{"gqa_attention",                 &HipBackend::fn_gqa_attn_},
-			{"swiglu_mul",                    &HipBackend::fn_swiglu_},
-			{"add_residual",                  &HipBackend::fn_add_res_},
-			{"zero_f32",                      &HipBackend::fn_zero_f32_},
-			{"concat_2d",                     &HipBackend::fn_concat_2d_},
-			{"deltanet_conv1d_silu",          &HipBackend::fn_conv1d_},
-			{"deltanet_recurrence_norm",      &HipBackend::fn_deltanet_},
-			{"pack_fp32_to_fp16",             &HipBackend::fn_pack_f16_},
-			{"unpack_fp16_to_fp32",           &HipBackend::fn_unpack_f16_},
-			{"add_fp16_to_fp32",              &HipBackend::fn_add_f16_},
-			{"moe_router_topk",               &HipBackend::fn_moe_router_},
-			{"moe_gate_up_swiglu_f32",        &HipBackend::fn_moe_gu_f32_},
-			{"moe_gate_up_swiglu_f16",        &HipBackend::fn_moe_gu_f16_},
-			{"moe_gate_up_swiglu_bf16",       &HipBackend::fn_moe_gu_bf16_},
-			{"moe_gate_up_swiglu_q4_0",       &HipBackend::fn_moe_gu_q4_0_},
-			{"moe_gate_up_swiglu_q5_0",       &HipBackend::fn_moe_gu_q5_0_},
-			{"moe_gate_up_swiglu_q5_1",       &HipBackend::fn_moe_gu_q5_1_},
-			{"moe_gate_up_swiglu_q8_0",       &HipBackend::fn_moe_gu_q8_0_},
-			{"moe_gate_up_swiglu_q4_k",       &HipBackend::fn_moe_gu_q4_k_},
-			{"moe_gate_up_swiglu_q5_k",       &HipBackend::fn_moe_gu_q5_k_},
-			{"moe_gate_up_swiglu_q6_k",       &HipBackend::fn_moe_gu_q6_k_},
-			{"moe_gate_up_swiglu_iq4_nl",     &HipBackend::fn_moe_gu_iq4_nl_},
-			{"moe_gate_up_swiglu_generic",    &HipBackend::fn_moe_gu_generic_},
-			{"moe_down_weighted_reduce_f32",  &HipBackend::fn_moe_dn_f32_},
-			{"moe_down_weighted_reduce_f16",  &HipBackend::fn_moe_dn_f16_},
-			{"moe_down_weighted_reduce_bf16", &HipBackend::fn_moe_dn_bf16_},
-			{"moe_down_weighted_reduce_q4_0", &HipBackend::fn_moe_dn_q4_0_},
-			{"moe_down_weighted_reduce_q5_0", &HipBackend::fn_moe_dn_q5_0_},
-			{"moe_down_weighted_reduce_q5_1", &HipBackend::fn_moe_dn_q5_1_},
-			{"moe_down_weighted_reduce_q8_0", &HipBackend::fn_moe_dn_q8_0_},
-			{"moe_down_weighted_reduce_q4_k", &HipBackend::fn_moe_dn_q4_k_},
-			{"moe_down_weighted_reduce_q5_k", &HipBackend::fn_moe_dn_q5_k_},
-			{"moe_down_weighted_reduce_q6_k", &HipBackend::fn_moe_dn_q6_k_},
-			{"moe_down_weighted_reduce_iq4_nl", &HipBackend::fn_moe_dn_iq4_nl_},
-			{"shared_expert_gate_add",        &HipBackend::fn_shexp_gate_add_},
-			{"mhc_broadcast_embed",           &HipBackend::fn_mhc_broadcast_},
-			{"mhc_rmsnorm",                   &HipBackend::fn_mhc_rmsnorm_},
-			{"mhc_split_scale_silu",          &HipBackend::fn_mhc_scale_silu_},
-			{"mhc_mix_gated",                 &HipBackend::fn_mhc_mix_gated_},
-			{"mhc_post_combine",              &HipBackend::fn_mhc_post_combine_},
-			{"mhc_mean_collapse",             &HipBackend::fn_mhc_mean_collapse_},
-			{"qsa_write_raw_k",               &HipBackend::fn_qsa_write_raw_},
-			{"qsa_pool_keys",                 &HipBackend::fn_qsa_pool_},
-			{"qsa_select_blocks",             &HipBackend::fn_qsa_select_},
-			{"gqa_attention_sparse",          &HipBackend::fn_gqa_attn_sparse_},
-			{"ple_gate_value",                &HipBackend::fn_ple_gate_value_},
-			{"ple_dilated_conv1d_silu",       &HipBackend::fn_ple_conv1d_},
-			{"ple_add_residual",              &HipBackend::fn_ple_add_res_},
+			{"embed_lookup",                      &HipBackend::fn_embed_},
+			{"rmsnorm",                           &HipBackend::fn_rmsnorm_},
+			{"matmul_f32",                        &HipBackend::fn_matmul_f32_},
+			{"matmul_f16",                        &HipBackend::fn_matmul_f16_},
+			{"matmul_bf16",                       &HipBackend::fn_matmul_bf16_},
+			{"matmul_q4_0",                       &HipBackend::fn_matmul_q4_0_},
+			{"matmul_q5_0",                       &HipBackend::fn_matmul_q5_0_},
+			{"matmul_q5_1",                       &HipBackend::fn_matmul_q5_1_},
+			{"matmul_q8_0",                       &HipBackend::fn_matmul_q8_0_},
+			{"matmul_q4_k",                       &HipBackend::fn_matmul_q4_k_},
+			{"matmul_q5_k",                       &HipBackend::fn_matmul_q5_k_},
+			{"matmul_q6_k",                       &HipBackend::fn_matmul_q6_k_},
+			{"matmul_iq4_nl",                     &HipBackend::fn_matmul_iq4_nl_},
+			{"matmul_mlx_q4_g32",                 &HipBackend::fn_matmul_mlx_q4_g32_},
+			{"matmul_mlx_q4_g64",                 &HipBackend::fn_matmul_mlx_q4_g64_},
+			{"matmul_mlx_q4_g128",                &HipBackend::fn_matmul_mlx_q4_g128_},
+			{"matmul_mlx_q8_g32",                 &HipBackend::fn_matmul_mlx_q8_g32_},
+			{"matmul_mlx_q8_g64",                 &HipBackend::fn_matmul_mlx_q8_g64_},
+			{"matmul_mlx_q8_g128",                &HipBackend::fn_matmul_mlx_q8_g128_},
+			{"split_q_gate",                      &HipBackend::fn_split_q_},
+			{"rope_apply",                        &HipBackend::fn_rope_},
+			{"kv_cache_write",                    &HipBackend::fn_kv_write_},
+			{"gqa_attention",                     &HipBackend::fn_gqa_attn_},
+			{"swiglu_mul",                        &HipBackend::fn_swiglu_},
+			{"add_residual",                      &HipBackend::fn_add_res_},
+			{"zero_f32",                          &HipBackend::fn_zero_f32_},
+			{"concat_2d",                         &HipBackend::fn_concat_2d_},
+			{"deltanet_conv1d_silu",              &HipBackend::fn_conv1d_},
+			{"deltanet_recurrence_norm",          &HipBackend::fn_deltanet_},
+			{"pack_fp32_to_fp16",                 &HipBackend::fn_pack_f16_},
+			{"unpack_fp16_to_fp32",               &HipBackend::fn_unpack_f16_},
+			{"add_fp16_to_fp32",                  &HipBackend::fn_add_f16_},
+			{"moe_router_topk",                   &HipBackend::fn_moe_router_},
+			{"moe_gate_up_swiglu_f32",            &HipBackend::fn_moe_gu_f32_},
+			{"moe_gate_up_swiglu_f16",            &HipBackend::fn_moe_gu_f16_},
+			{"moe_gate_up_swiglu_bf16",           &HipBackend::fn_moe_gu_bf16_},
+			{"moe_gate_up_swiglu_q4_0",           &HipBackend::fn_moe_gu_q4_0_},
+			{"moe_gate_up_swiglu_q5_0",           &HipBackend::fn_moe_gu_q5_0_},
+			{"moe_gate_up_swiglu_q5_1",           &HipBackend::fn_moe_gu_q5_1_},
+			{"moe_gate_up_swiglu_q8_0",           &HipBackend::fn_moe_gu_q8_0_},
+			{"moe_gate_up_swiglu_q4_k",           &HipBackend::fn_moe_gu_q4_k_},
+			{"moe_gate_up_swiglu_q5_k",           &HipBackend::fn_moe_gu_q5_k_},
+			{"moe_gate_up_swiglu_q6_k",           &HipBackend::fn_moe_gu_q6_k_},
+			{"moe_gate_up_swiglu_iq4_nl",         &HipBackend::fn_moe_gu_iq4_nl_},
+			{"moe_gate_up_swiglu_mlx_q4_g32",     &HipBackend::fn_moe_gu_mlx_q4_g32_},
+			{"moe_gate_up_swiglu_mlx_q4_g64",     &HipBackend::fn_moe_gu_mlx_q4_g64_},
+			{"moe_gate_up_swiglu_mlx_q4_g128",    &HipBackend::fn_moe_gu_mlx_q4_g128_},
+			{"moe_gate_up_swiglu_mlx_q8_g32",     &HipBackend::fn_moe_gu_mlx_q8_g32_},
+			{"moe_gate_up_swiglu_mlx_q8_g64",     &HipBackend::fn_moe_gu_mlx_q8_g64_},
+			{"moe_gate_up_swiglu_mlx_q8_g128",    &HipBackend::fn_moe_gu_mlx_q8_g128_},
+			{"moe_gate_up_swiglu_generic",        &HipBackend::fn_moe_gu_generic_},
+			{"moe_down_weighted_reduce_f32",      &HipBackend::fn_moe_dn_f32_},
+			{"moe_down_weighted_reduce_f16",      &HipBackend::fn_moe_dn_f16_},
+			{"moe_down_weighted_reduce_bf16",     &HipBackend::fn_moe_dn_bf16_},
+			{"moe_down_weighted_reduce_q4_0",     &HipBackend::fn_moe_dn_q4_0_},
+			{"moe_down_weighted_reduce_q5_0",     &HipBackend::fn_moe_dn_q5_0_},
+			{"moe_down_weighted_reduce_q5_1",     &HipBackend::fn_moe_dn_q5_1_},
+			{"moe_down_weighted_reduce_q8_0",     &HipBackend::fn_moe_dn_q8_0_},
+			{"moe_down_weighted_reduce_q4_k",     &HipBackend::fn_moe_dn_q4_k_},
+			{"moe_down_weighted_reduce_q5_k",     &HipBackend::fn_moe_dn_q5_k_},
+			{"moe_down_weighted_reduce_q6_k",     &HipBackend::fn_moe_dn_q6_k_},
+			{"moe_down_weighted_reduce_iq4_nl",   &HipBackend::fn_moe_dn_iq4_nl_},
+			{"moe_down_weighted_reduce_mlx_q4_g32",  &HipBackend::fn_moe_dn_mlx_q4_g32_},
+			{"moe_down_weighted_reduce_mlx_q4_g64",  &HipBackend::fn_moe_dn_mlx_q4_g64_},
+			{"moe_down_weighted_reduce_mlx_q4_g128", &HipBackend::fn_moe_dn_mlx_q4_g128_},
+			{"moe_down_weighted_reduce_mlx_q8_g32",  &HipBackend::fn_moe_dn_mlx_q8_g32_},
+			{"moe_down_weighted_reduce_mlx_q8_g64",  &HipBackend::fn_moe_dn_mlx_q8_g64_},
+			{"moe_down_weighted_reduce_mlx_q8_g128", &HipBackend::fn_moe_dn_mlx_q8_g128_},
+			{"shared_expert_gate_add",            &HipBackend::fn_shexp_gate_add_},
+			{"mhc_broadcast_embed",               &HipBackend::fn_mhc_broadcast_},
+			{"mhc_rmsnorm",                       &HipBackend::fn_mhc_rmsnorm_},
+			{"mhc_split_scale_silu",              &HipBackend::fn_mhc_scale_silu_},
+			{"mhc_mix_gated",                     &HipBackend::fn_mhc_mix_gated_},
+			{"mhc_post_combine",                  &HipBackend::fn_mhc_post_combine_},
+			{"mhc_mean_collapse",                 &HipBackend::fn_mhc_mean_collapse_},
+			{"qsa_write_raw_k",                   &HipBackend::fn_qsa_write_raw_},
+			{"qsa_pool_keys",                     &HipBackend::fn_qsa_pool_},
+			{"qsa_select_blocks",                 &HipBackend::fn_qsa_select_},
+			{"gqa_attention_sparse",              &HipBackend::fn_gqa_attn_sparse_},
+			{"ple_gate_value",                    &HipBackend::fn_ple_gate_value_},
+			{"ple_dilated_conv1d_silu",           &HipBackend::fn_ple_conv1d_},
+			{"ple_add_residual",                  &HipBackend::fn_ple_add_res_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -2161,9 +2399,18 @@ private:
 	{
 		const size_t row_bytes   = ggml_row_nbytes(tv.type, tv.dims[0]);
 		const size_t total_bytes = static_cast<size_t>(tv.dims[1]) * row_bytes;
-		if (row_bytes == 0u || total_bytes == 0u || total_bytes > tv.nbytes)
+		if (row_bytes == 0u || total_bytes == 0u)
 			return -EINVAL;
-		void *buf = upload_raw_dev(tv.data, total_bytes);
+		const uint8_t *src_ptr = tv.data;
+		size_t src_bytes = tv.nbytes;
+		if (active_store_) {
+			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
+			if (rc != 0)
+				return rc;
+		}
+		if (!src_ptr || total_bytes > src_bytes)
+			return -EINVAL;
+		void *buf = upload_raw_dev(src_ptr, total_bytes);
 		if (!buf)
 			return -ENOMEM;
 		out.buf       = buf;
@@ -2195,18 +2442,42 @@ private:
 		if (out.n_local == 0u)
 			return 0;
 
+		const uint8_t *src_ptr = tv.data;
+		size_t src_bytes = tv.nbytes;
+		if (active_store_) {
+			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
+			if (rc != 0)
+				return rc;
+		}
 		const size_t slice_off   = static_cast<size_t>(exp_start) * static_cast<size_t>(exp_stride);
 		const size_t slice_bytes = static_cast<size_t>(out.n_local) * static_cast<size_t>(exp_stride);
-		if (slice_off + slice_bytes > tv.nbytes)
+		if (!src_ptr || slice_off > src_bytes || slice_bytes > src_bytes - slice_off)
 			return -EINVAL;
-		out.buf = upload_raw_dev(tv.data + slice_off, slice_bytes);
+		out.buf = upload_raw_dev(src_ptr + slice_off, slice_bytes);
 		return out.buf ? 0 : -ENOMEM;
+	}
+
+	int load_tensor_f32_store(const TensorView *tv, std::vector<float> &out)
+	{
+		if (!tv)
+			return -EINVAL;
+		TensorView mv = *tv;
+		if (active_store_) {
+			const uint8_t *ptr = nullptr;
+			size_t nbytes = 0u;
+			int rc = active_store_->materialize_tensor(*tv, upload_scratch_, &ptr, &nbytes, nullptr);
+			if (rc != 0)
+				return rc;
+			mv.data   = ptr;
+			mv.nbytes = nbytes;
+		}
+		return load_tensor_f32(&mv, out);
 	}
 
 	int upload_f32_tensor(const TensorView *tv, size_t expected_elems, void *&out_buf)
 	{
 		std::vector<float> tmp;
-		int rc = load_tensor_f32(tv, tmp);
+		int rc = load_tensor_f32_store(tv, tmp);
 		if (rc != 0)
 			return rc;
 		if (expected_elems > 0u && tmp.size() != expected_elems)
@@ -2223,8 +2494,20 @@ private:
 				   uint32_t conv_k,
 				   void *&out_buf)
 	{
+		if (!conv)
+			return -EINVAL;
+		TensorView mv = *conv;
+		if (active_store_) {
+			const uint8_t *ptr = nullptr;
+			size_t nbytes = 0u;
+			int rc = active_store_->materialize_tensor(*conv, upload_scratch_, &ptr, &nbytes, nullptr);
+			if (rc != 0)
+				return rc;
+			mv.data   = ptr;
+			mv.nbytes = nbytes;
+		}
 		std::vector<float> conv_ordered;
-		int rc = load_conv1d_weight_f32(conv, conv_k, channels, conv_ordered);
+		int rc = load_conv1d_weight_f32(&mv, conv_k, channels, conv_ordered);
 		if (rc != 0)
 			return rc;
 
@@ -2845,7 +3128,7 @@ private:
 	/* Per-layer, mHC, QSA, PLE, MoE & MTP weight loaders                 */
 	/* ------------------------------------------------------------------ */
 
-	int load_mhc_block(const GgufFile &gguf,
+	int load_mhc_block(const ModelStore &gguf,
 			   const std::string &blk_pfx,
 			   const std::string &hc_pfx,
 			   bool require_inject,
@@ -2917,7 +3200,7 @@ private:
 		return rc;
 	}
 
-	int load_moe_weights(const GgufFile &gguf,
+	int load_moe_weights(const ModelStore &gguf,
 			     const std::string &pfx,
 			     bool experts_only,
 			     uint32_t exp_start,
@@ -3016,7 +3299,7 @@ private:
 		return 0;
 	}
 
-	int load_layer(const GgufFile &gguf,
+	int load_layer(const ModelStore &gguf,
 		       uint32_t l,
 		       const std::string &pfx,
 		       bool experts_only,
@@ -3360,7 +3643,7 @@ private:
 		return 0;
 	}
 
-	int load_mtp_block(const GgufFile &gguf)
+	int load_mtp_block(const ModelStore &gguf)
 	{
 		uint32_t mtp_l = cfg_.mtp_layer_idx();
 		if (!gguf.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
@@ -3468,44 +3751,62 @@ private:
 		case GgmlType::Q4_K:   return fn_matmul_q4_k_;
 		case GgmlType::Q5_K:   return fn_matmul_q5_k_;
 		case GgmlType::Q6_K:   return fn_matmul_q6_k_;
-		case GgmlType::IQ4_NL: return fn_matmul_iq4_nl_;
-		default:               return nullptr;
+		case GgmlType::IQ4_NL:      return fn_matmul_iq4_nl_;
+		case GgmlType::MLX_Q4_G32:  return fn_matmul_mlx_q4_g32_;
+		case GgmlType::MLX_Q4_G64:  return fn_matmul_mlx_q4_g64_;
+		case GgmlType::MLX_Q4_G128: return fn_matmul_mlx_q4_g128_;
+		case GgmlType::MLX_Q8_G32:  return fn_matmul_mlx_q8_g32_;
+		case GgmlType::MLX_Q8_G64:  return fn_matmul_mlx_q8_g64_;
+		case GgmlType::MLX_Q8_G128: return fn_matmul_mlx_q8_g128_;
+		default:                    return nullptr;
 		}
 	}
 
 	hipFunction_t moe_gu_fn_for(GgmlType type) const
 	{
 		switch (type) {
-		case GgmlType::F32:    return fn_moe_gu_f32_;
-		case GgmlType::F16:    return fn_moe_gu_f16_;
-		case GgmlType::BF16:   return fn_moe_gu_bf16_;
-		case GgmlType::Q4_0:   return fn_moe_gu_q4_0_;
-		case GgmlType::Q5_0:   return fn_moe_gu_q5_0_;
-		case GgmlType::Q5_1:   return fn_moe_gu_q5_1_;
-		case GgmlType::Q8_0:   return fn_moe_gu_q8_0_;
-		case GgmlType::Q4_K:   return fn_moe_gu_q4_k_;
-		case GgmlType::Q5_K:   return fn_moe_gu_q5_k_;
-		case GgmlType::Q6_K:   return fn_moe_gu_q6_k_;
-		case GgmlType::IQ4_NL: return fn_moe_gu_iq4_nl_;
-		default:               return nullptr;
+		case GgmlType::F32:         return fn_moe_gu_f32_;
+		case GgmlType::F16:         return fn_moe_gu_f16_;
+		case GgmlType::BF16:        return fn_moe_gu_bf16_;
+		case GgmlType::Q4_0:        return fn_moe_gu_q4_0_;
+		case GgmlType::Q5_0:        return fn_moe_gu_q5_0_;
+		case GgmlType::Q5_1:        return fn_moe_gu_q5_1_;
+		case GgmlType::Q8_0:        return fn_moe_gu_q8_0_;
+		case GgmlType::Q4_K:        return fn_moe_gu_q4_k_;
+		case GgmlType::Q5_K:        return fn_moe_gu_q5_k_;
+		case GgmlType::Q6_K:        return fn_moe_gu_q6_k_;
+		case GgmlType::IQ4_NL:      return fn_moe_gu_iq4_nl_;
+		case GgmlType::MLX_Q4_G32:  return fn_moe_gu_mlx_q4_g32_;
+		case GgmlType::MLX_Q4_G64:  return fn_moe_gu_mlx_q4_g64_;
+		case GgmlType::MLX_Q4_G128: return fn_moe_gu_mlx_q4_g128_;
+		case GgmlType::MLX_Q8_G32:  return fn_moe_gu_mlx_q8_g32_;
+		case GgmlType::MLX_Q8_G64:  return fn_moe_gu_mlx_q8_g64_;
+		case GgmlType::MLX_Q8_G128: return fn_moe_gu_mlx_q8_g128_;
+		default:                    return nullptr;
 		}
 	}
 
 	hipFunction_t moe_dn_fn_for(GgmlType type) const
 	{
 		switch (type) {
-		case GgmlType::F32:    return fn_moe_dn_f32_;
-		case GgmlType::F16:    return fn_moe_dn_f16_;
-		case GgmlType::BF16:   return fn_moe_dn_bf16_;
-		case GgmlType::Q4_0:   return fn_moe_dn_q4_0_;
-		case GgmlType::Q5_0:   return fn_moe_dn_q5_0_;
-		case GgmlType::Q5_1:   return fn_moe_dn_q5_1_;
-		case GgmlType::Q8_0:   return fn_moe_dn_q8_0_;
-		case GgmlType::Q4_K:   return fn_moe_dn_q4_k_;
-		case GgmlType::Q5_K:   return fn_moe_dn_q5_k_;
-		case GgmlType::Q6_K:   return fn_moe_dn_q6_k_;
-		case GgmlType::IQ4_NL: return fn_moe_dn_iq4_nl_;
-		default:               return nullptr;
+		case GgmlType::F32:         return fn_moe_dn_f32_;
+		case GgmlType::F16:         return fn_moe_dn_f16_;
+		case GgmlType::BF16:        return fn_moe_dn_bf16_;
+		case GgmlType::Q4_0:        return fn_moe_dn_q4_0_;
+		case GgmlType::Q5_0:        return fn_moe_dn_q5_0_;
+		case GgmlType::Q5_1:        return fn_moe_dn_q5_1_;
+		case GgmlType::Q8_0:        return fn_moe_dn_q8_0_;
+		case GgmlType::Q4_K:        return fn_moe_dn_q4_k_;
+		case GgmlType::Q5_K:        return fn_moe_dn_q5_k_;
+		case GgmlType::Q6_K:        return fn_moe_dn_q6_k_;
+		case GgmlType::IQ4_NL:      return fn_moe_dn_iq4_nl_;
+		case GgmlType::MLX_Q4_G32:  return fn_moe_dn_mlx_q4_g32_;
+		case GgmlType::MLX_Q4_G64:  return fn_moe_dn_mlx_q4_g64_;
+		case GgmlType::MLX_Q4_G128: return fn_moe_dn_mlx_q4_g128_;
+		case GgmlType::MLX_Q8_G32:  return fn_moe_dn_mlx_q8_g32_;
+		case GgmlType::MLX_Q8_G64:  return fn_moe_dn_mlx_q8_g64_;
+		case GgmlType::MLX_Q8_G128: return fn_moe_dn_mlx_q8_g128_;
+		default:                    return nullptr;
 		}
 	}
 
@@ -4654,7 +4955,13 @@ private:
 	hipFunction_t fn_matmul_q4_k_       = nullptr;
 	hipFunction_t fn_matmul_q5_k_       = nullptr;
 	hipFunction_t fn_matmul_q6_k_       = nullptr;
-	hipFunction_t fn_matmul_iq4_nl_     = nullptr;
+	hipFunction_t fn_matmul_iq4_nl_      = nullptr;
+	hipFunction_t fn_matmul_mlx_q4_g32_  = nullptr;
+	hipFunction_t fn_matmul_mlx_q4_g64_  = nullptr;
+	hipFunction_t fn_matmul_mlx_q4_g128_ = nullptr;
+	hipFunction_t fn_matmul_mlx_q8_g32_  = nullptr;
+	hipFunction_t fn_matmul_mlx_q8_g64_  = nullptr;
+	hipFunction_t fn_matmul_mlx_q8_g128_ = nullptr;
 	hipFunction_t fn_split_q_           = nullptr;
 	hipFunction_t fn_rope_              = nullptr;
 	hipFunction_t fn_kv_write_          = nullptr;
@@ -4679,8 +4986,14 @@ private:
 	hipFunction_t fn_moe_gu_q4_k_       = nullptr;
 	hipFunction_t fn_moe_gu_q5_k_       = nullptr;
 	hipFunction_t fn_moe_gu_q6_k_       = nullptr;
-	hipFunction_t fn_moe_gu_iq4_nl_     = nullptr;
-	hipFunction_t fn_moe_gu_generic_    = nullptr;
+	hipFunction_t fn_moe_gu_iq4_nl_      = nullptr;
+	hipFunction_t fn_moe_gu_mlx_q4_g32_  = nullptr;
+	hipFunction_t fn_moe_gu_mlx_q4_g64_  = nullptr;
+	hipFunction_t fn_moe_gu_mlx_q4_g128_ = nullptr;
+	hipFunction_t fn_moe_gu_mlx_q8_g32_  = nullptr;
+	hipFunction_t fn_moe_gu_mlx_q8_g64_  = nullptr;
+	hipFunction_t fn_moe_gu_mlx_q8_g128_ = nullptr;
+	hipFunction_t fn_moe_gu_generic_     = nullptr;
 	hipFunction_t fn_moe_dn_f32_        = nullptr;
 	hipFunction_t fn_moe_dn_f16_        = nullptr;
 	hipFunction_t fn_moe_dn_bf16_       = nullptr;
@@ -4691,7 +5004,13 @@ private:
 	hipFunction_t fn_moe_dn_q4_k_       = nullptr;
 	hipFunction_t fn_moe_dn_q5_k_       = nullptr;
 	hipFunction_t fn_moe_dn_q6_k_       = nullptr;
-	hipFunction_t fn_moe_dn_iq4_nl_     = nullptr;
+	hipFunction_t fn_moe_dn_iq4_nl_      = nullptr;
+	hipFunction_t fn_moe_dn_mlx_q4_g32_  = nullptr;
+	hipFunction_t fn_moe_dn_mlx_q4_g64_  = nullptr;
+	hipFunction_t fn_moe_dn_mlx_q4_g128_ = nullptr;
+	hipFunction_t fn_moe_dn_mlx_q8_g32_  = nullptr;
+	hipFunction_t fn_moe_dn_mlx_q8_g64_  = nullptr;
+	hipFunction_t fn_moe_dn_mlx_q8_g128_ = nullptr;
 	hipFunction_t fn_shexp_gate_add_    = nullptr;
 	hipFunction_t fn_mhc_broadcast_     = nullptr;
 	hipFunction_t fn_mhc_rmsnorm_       = nullptr;
@@ -4708,6 +5027,8 @@ private:
 	hipFunction_t fn_ple_add_res_       = nullptr;
 
 	/* Model metadata & layer / expert slice */
+	const ModelStore    *active_store_ = nullptr;
+	std::vector<uint8_t> upload_scratch_;
 	ModelConfig cfg_;
 	uint32_t    layer_start_           = 0u;
 	uint32_t    layer_end_             = 0u;
