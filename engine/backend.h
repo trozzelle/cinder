@@ -11,14 +11,15 @@
 
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
-#include "gguf.h"
 #include "model_config.h"
+#include "model_store.h"
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace cinder {
 
@@ -26,6 +27,23 @@ enum class BackendKind : uint32_t {
 	Cpu   = 0,
 	Metal = 1,
 	Hip   = 2,
+};
+
+/*
+ * Host-RAM serialized snapshot of a backend's owned KV cache + recurrent
+ * (DeltaNet / PLE / QSA / MTP) state at an exact token sequence length.
+ */
+struct StateSnapshot {
+	uint32_t             seq_len     = 0u;
+	uint32_t             mtp_seq_len = 0u;
+	std::vector<uint8_t> payload;
+	std::vector<int32_t> ple_tail_tokens;
+
+	bool   empty() const { return payload.empty(); }
+	size_t byte_size() const
+	{
+		return payload.size() + ple_tail_tokens.size() * sizeof(int32_t);
+	}
 };
 
 class ComputeBackend {
@@ -48,7 +66,7 @@ public:
 	 * `cfg.has_ple()`. Callers must therefore keep `gguf` open for the lifetime
 	 * of a loaded CpuRefBackend or any PLE-enabled GPU backend.
 	 */
-	virtual int load_model(const GgufFile &gguf,
+	virtual int load_model(const ModelStore &store,
 			       const ModelConfig &cfg,
 			       uint32_t layer_start,
 			       uint32_t layer_end,
@@ -59,6 +77,23 @@ public:
 	/* Allocate FP16 KV cache (full-attn), QSA indexer cache, and DeltaNet/PLE states. */
 	virtual int  alloc_state(uint32_t max_seq_len) = 0;
 	virtual void reset_state() = 0;
+
+	/*
+	 * Stage 2b.3a host-RAM state snapshot/restore for hybrid PrefixCache.
+	 * Captures owned layers [layer_start, layer_end) KV[0..seq_len) + recurrent
+	 * states (+ MTP KV[0..mtp_seq_len) if MTP block is loaded).
+	 */
+	virtual int capture_state_snapshot(uint32_t /*seq_len*/,
+					   uint32_t /*mtp_seq_len*/,
+					   StateSnapshot & /*out*/)
+	{
+		return -ENOSYS;
+	}
+	virtual int restore_state_snapshot(const StateSnapshot & /*snap*/,
+					   uint32_t /*restore_seq_len*/ = 0u)
+	{
+		return -ENOSYS;
+	}
 
 	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility). */
 	virtual int snapshot_recurrent_state() = 0;

@@ -12,10 +12,11 @@
 #include "backend.h"
 #include "cinder_metal.h"
 #include "cinder_metal_ring.h"
-#include "gguf.h"
 #include "model_config.h"
+#include "model_store.h"
 #include "tokenizer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -24,6 +25,16 @@
 #include <vector>
 
 namespace cinder {
+
+class PrefixCache;
+
+struct PrefixCacheStats {
+	size_t   entries      = 0u;
+	size_t   bytes        = 0u;
+	uint64_t hits         = 0u;
+	uint64_t misses       = 0u;
+	uint64_t saved_tokens = 0u;
+};
 
 enum class ExecMode : uint32_t {
 	SingleCpu     = 0,
@@ -79,9 +90,29 @@ struct EngineOptions {
 	bool        force_staged  = false; /* CINDER_METAL_FLAG_FORCE_STAGED A/B */
 	bool        dump_logits   = false;
 
+	/* Stage 2b.3a Prefix cache options */
+	uint32_t    prefix_cache_slots = 4u;    /* 0 disables prefix cache */
+	size_t      prefix_cache_mb    = 4096u; /* host RAM cap in MiB */
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
+};
+
+struct GenerateRequest {
+	std::vector<int32_t> prompt_ids;
+	uint32_t             max_tokens            = 64u;
+	uint32_t             prefix_checkpoint_pos = 0u; /* optional system-prompt boundary */
+
+	/* Optional per-request sampling overrides (negative / 0 = use EngineOptions default) */
+	float    temperature    = -1.0f;
+	float    top_p          = -1.0f;
+	int32_t  top_k          = -1;
+	uint64_t seed           = 0u;
+	bool     has_seed       = false;
+
+	std::vector<std::string> stop_strings;
+	std::atomic<bool>       *cancel_flag = nullptr;
 };
 
 struct RunStats {
@@ -93,6 +124,14 @@ struct RunStats {
 	uint64_t handoff_count      = 0;
 	double   state_transfer_ms  = 0.0;
 	size_t   state_transfer_bytes = 0;
+
+	/* Prefix cache stats (Stage 2b.3a) */
+	bool     prefix_cache_hit        = false;
+	uint32_t cached_prompt_tokens    = 0;
+	uint32_t prefill_tokens_computed = 0;
+	bool     cancelled               = false;
+	bool     stopped_by_sequence     = false;
+	std::string matched_stop;
 
 	/* Speculative stats */
 	uint64_t spec_drafted       = 0;
@@ -152,6 +191,10 @@ public:
 
 	const ModelConfig &config() const { return cfg_; }
 	const Tokenizer   &tokenizer() const { return tok_; }
+	const EngineOptions &options() const { return opts_; }
+	bool               is_zero_copy() const { return shared_zero_copy_; }
+	PrefixCacheStats   prefix_cache_stats() const;
+	void               clear_prefix_cache();
 
 	int generate(const std::vector<int32_t> &prompt_ids,
 		     uint32_t max_tokens,
@@ -159,13 +202,20 @@ public:
 		     const TokenCallback &on_token = nullptr,
 		     std::string *err = nullptr);
 
+	int generate(const GenerateRequest &req,
+		     RunStats &stats,
+		     const TokenCallback &on_token = nullptr,
+		     std::string *err = nullptr);
+
 private:
-	EngineOptions opts_;
-	GgufFile      gguf_;
-	GgufFile      draft_gguf_;
-	ModelConfig   cfg_;
-	ModelConfig   draft_cfg_;
-	Tokenizer     tok_;
+	EngineOptions               opts_;
+	std::unique_ptr<ModelStore> store_;
+	std::unique_ptr<ModelStore> draft_store_;
+	ModelConfig                 cfg_;
+	ModelConfig                 draft_cfg_;
+	Tokenizer                   tok_;
+	std::unique_ptr<PrefixCache> prefix_cache_;
+	bool                        shared_zero_copy_ = false;
 
 	cinder_metal_ctx_t  *mctx_      = nullptr;
 	cinder_metal_buf_t  *shared_    = nullptr;
@@ -207,28 +257,23 @@ private:
 				  std::string *err,
 				  const char *err_prefix);
 
-	int run_single(const std::vector<int32_t> &prompt_ids,
-		       uint32_t max_tokens,
+	int run_single(const GenerateRequest &req,
 		       RunStats &stats,
 		       const TokenCallback &on_token,
 		       std::string *err);
-	int run_layer_split(const std::vector<int32_t> &prompt_ids,
-			    uint32_t max_tokens,
+	int run_layer_split(const GenerateRequest &req,
 			    RunStats &stats,
 			    const TokenCallback &on_token,
 			    std::string *err);
-	int run_expert_split(const std::vector<int32_t> &prompt_ids,
-			     uint32_t max_tokens,
+	int run_expert_split(const GenerateRequest &req,
 			     RunStats &stats,
 			     const TokenCallback &on_token,
 			     std::string *err);
-	int run_speculative(const std::vector<int32_t> &prompt_ids,
-			    uint32_t max_tokens,
+	int run_speculative(const GenerateRequest &req,
 			    RunStats &stats,
 			    const TokenCallback &on_token,
 			    std::string *err);
-	int run_prefill_decode(const std::vector<int32_t> &prompt_ids,
-			       uint32_t max_tokens,
+	int run_prefill_decode(const GenerateRequest &req,
 			       RunStats &stats,
 			       const TokenCallback &on_token,
 			       std::string *err);
