@@ -182,14 +182,19 @@ Directly serves `mac_hsa::Connection` (`hsa/src/transport.h`) without duplicatin
 - **Queue submission:** ~`2 µs` fire-and-forget `HSA_QUEUE_KICK` (or ~`6–10 µs` synchronous round-trip), well inside the `37.3 µs` live AQL barrier round-trip measured in Stage 1a.
 - **Weight & activation transfer:** `1.51–1.65 GB/s` via direct SDMA from zero-copy GTT slabs (`~10 ms` per `16 MiB` chunk).
 
-### Forward Hook for Stage 2 (`IOSurface` / Metal ↔ R9700) & Dual-GPU Engine Roadmap
+### Stage 2: Zero-Copy Metal ↔ R9700 Fabric (Stage 2a Shipped) & Dual-GPU Engine Roadmap (Stage 2b)
 
-Stage 2 heterogeneous M5 Ultra + R9700 serving needs zero-copy transfer of KV/activation tensors between Apple Metal (`MTLBuffer` / `IOSurface`) and R9700 GPUVM. `cinderd`'s wire protocol reserves `CINDER_OP_IMPORT_IOSURFACE` (`iosurface_id`, `length`, `gpuva_flags`) and keeps `~1 GiB` of DART IOVA headroom so a future `IOSurfaceLookup` → recycled `PrepareDMA` pin → `dma-buf` / `rt_kfd_bo` import drops in without changing Stage 1b opcodes or slab layout.
+Stock Apple-signed `TinyGPU.app` allocates DART-pinned `16 KiB`-aligned `MAP_SHARED` `shm_fd` slabs via `CMD_MAP_SYSMEM_FD` (and has no `.dext` `IOSurfaceLookup` RPC). **Stage 2a (shipped)** achieves true zero-copy shared memory between Apple Silicon Metal 4 and R9700 GPUVM with **SIP enabled** and zero changes to `TinyGPU.app` or `cinder_wire` v2 in the **Cinder-allocates → Metal-wraps** direction:
 
-Two complementary Stage 2 execution tracks sit directly on top of that zero-copy bridge:
+- **`build/metal/libcinder_metal.dylib` (`src/cinder_metal.h/.mm`):** Links only `Metal.framework` and `Foundation.framework`; wraps `16 KiB`-aligned Cinder DART GTT allocations from HIP 7 (`hipHostMallocMapped` via `src/cinder_metal_hip.h`) or HSA (`hsa_amd_memory_pool_allocate` via `src/cinder_metal_hsa.h`) directly into `MTLBuffer` (`newBufferWithBytesNoCopy:MTLResourceStorageModeShared`) with strict `@autoreleasepool` release-before-free teardown.
+- **`src/cinder_metal_ring.h/.c`:** Dependency-free C11 N-slot FIFO handoff ring with ARM64 `dmb oshst` / `dmb oshld` coherence barriers and injected `cinder_metal_ring_ops`, supporting both 1-slot ping-pong (drafter/target) and 4-slot overlapped streaming (layer/MoE split).
+- **Verified live on M5 Ultra + R9700 (`build/test_cinder_metal_dual`, SIP ON):** `zero_copy=1` across `16 KiB..16 MiB` bit-exact `Metal 4 → R9700 gfx1201 → Metal 4` compute (`13.84 ms` at `16 MiB`, `1.17×–1.49×` faster than staged copy), `371 µs` min / `494–500 µs` median full dual-GPU ping-pong, `2.60 GB/s` sustained bidirectional overlapped 4-slot ring streaming, `1,048,576/1,048,576` exact HSA `4 MiB` `Metal → R9700 VRAM → Metal`, and `0`-byte DART leak.
 
-1. **Existing-stack testbed (`libamdhip64.dylib` / TensorFold HIP + `loom-serve`):** Native macOS HIP 7 (`libhrx`) and `libamdf` give immediate, unmodified single-GPU baselines and drop-in test harnesses to validate `IOSurface` import correctness, bandwidth, and zero-leak lifecycle under real workloads.
-2. **Lean custom dual-GPU inference engine / harness (Metal 4 + Cinder HIP/HSA):** A purpose-built engine speaking Apple Metal directly on the host GPU (256 GB unified memory @ ~1.2 TB/s) and Cinder HIP/HSA directly on the R9700 (32 GB GDDR6 @ 640 GB/s) over `IOSurface` buffers, explicitly scheduled around the Thunderbolt 5 link budget (`~1.6–5 GB/s` transfer ceiling) — targeting low-traffic cross-GPU splits such as **prefill-on-R9700 / decode-on-Metal**, **speculative draft on R9700 + target verification on M5 Ultra**, or **coarse pipeline/layer partitioning** without heavyweight multi-backend framework glue.
+*(The wire protocol also retains `CINDER_OP_IMPORT_IOSURFACE` and `~1 GiB` of DART headroom if future cross-process Metal↔R9700 sharing is added.)*
+
+**Stage 2b (next) — Lean Custom Dual-GPU Inference Engine:** Built directly on `libcinder_metal` + Metal 4 + Cinder HIP/HSA, supporting configurable heterogeneous execution across M5 Ultra (256 GB unified memory @ ~1.2 TB/s) and R9700 (32 GB GDDR6 @ 640 GB/s) over TB5:
+1. **Drafter/Prefill + Target/Decode split** (e.g., R9700 fast speculative draft or prefill + M5 Ultra target verification/decode over low-latency `~490 µs` ping-pong handoff).
+2. **Layer / MoE-expert split** (pipelined activation/expert streaming over `cinder_metal_ring` at `~2.6 GB/s` overlapped with compute on both GPUs).
 
 ---
 

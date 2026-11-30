@@ -76,9 +76,13 @@ LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(LIBDRM_MLG)/include/libdrm \
 	-I$(LIBDRM_MLG)/include
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip radv llama-vulkan loom-serve clean
+# libcinder_metal.dylib (Stage 2a zero-copy Metal <-> R9700 fabric; Metal + Foundation only)
+METAL_OUT_DIR := build/metal
+METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal radv llama-vulkan loom-serve clean
+
+all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -110,6 +114,12 @@ test-slab-pool: build/test_cinder_slab_pool
 	./build/test_cinder_slab_pool
 test-kfd-sysfs: build/test_cinder_kfd_sysfs
 	./build/test_cinder_kfd_sysfs
+test-metal-ring: build/test_cinder_metal_ring
+	./build/test_cinder_metal_ring
+test-metal-offline: build/test_cinder_metal_offline
+	./build/test_cinder_metal_offline
+test-metal-adapters: build/test_cinder_metal_adapters
+	./build/test_cinder_metal_adapters
 test-asan:
 	@mkdir -p build/asan
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -120,10 +130,13 @@ test-asan:
 		tests/test_cinder_slab_pool.c src/cinder_slab_pool.c -lpthread -o build/asan/test_cinder_slab_pool
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_kfd_sysfs.c src/cinder_kfd_sysfs.c -o build/asan/test_cinder_kfd_sysfs
+	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
+		tests/test_cinder_metal_ring.c src/cinder_metal_ring.c -lpthread -o build/asan/test_cinder_metal_ring
 	./build/asan/test_cinder_wire
 	./build/asan/test_cinder_bar_trap
 	./build/asan/test_cinder_slab_pool
 	./build/asan/test_cinder_kfd_sysfs
+	./build/asan/test_cinder_metal_ring
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -131,6 +144,8 @@ test-kfd-lx: build/test_cinder_kfd_lx
 hsa: $(HSA_DYLIB)
 test-hsa: build/test_cinder_hsa
 test-hip: build/test_cinder_hip
+metal: $(METAL_DYLIB)
+test-metal-dual: build/test_cinder_metal_dual
 
 build/tinygpu_bridge.o: src/tinygpu_bridge.c src/tinygpu_bridge.h src/cinder_slab_pool.h src/cinder_bar_trap.h
 	@mkdir -p build
@@ -366,6 +381,49 @@ build/test_cinder_kfd_lx: src/test_cinder_kfd_lx.c $(LIBDRM_MLG)/lib/libdrm_mlg.
 build/test_cinder_hip: src/test_cinder_hip.c
 	@mkdir -p build
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -g src/test_cinder_hip.c -o $@
+	@echo "Built $@"
+
+build/cinder_metal_ring.o: src/cinder_metal_ring.c src/cinder_metal_ring.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_metal_ring.c -o $@
+
+build/test_cinder_metal_ring: tests/test_cinder_metal_ring.c build/cinder_metal_ring.o src/cinder_metal_ring.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_ring.c build/cinder_metal_ring.o -lpthread -o $@
+	@echo "Built $@"
+
+$(METAL_OUT_DIR)/cinder_metal_ring.o: src/cinder_metal_ring.c src/cinder_metal_ring.h
+	@mkdir -p $(METAL_OUT_DIR)
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -c src/cinder_metal_ring.c -o $@
+
+$(METAL_OUT_DIR)/cinder_metal.o: src/cinder_metal.mm src/cinder_metal.h src/cinder_metal_ring.h
+	@mkdir -p $(METAL_OUT_DIR)
+	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -fPIC -O2 -g -Isrc -c src/cinder_metal.mm -o $@
+
+$(METAL_DYLIB): $(METAL_OUT_DIR)/cinder_metal.o $(METAL_OUT_DIR)/cinder_metal_ring.o
+	@mkdir -p $(METAL_OUT_DIR)
+	$(CXX) -dynamiclib -install_name @rpath/libcinder_metal.dylib \
+		$(METAL_OUT_DIR)/cinder_metal.o $(METAL_OUT_DIR)/cinder_metal_ring.o \
+		-framework Metal -framework Foundation -o $@
+	codesign --force --sign - $@ 2>/dev/null || true
+	@echo "Built $@ (Stage 2a zero-copy Metal fabric)"
+
+build/test_cinder_metal_offline: tests/test_cinder_metal_offline.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_ring.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_offline.c \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_metal_adapters: tests/test_cinder_metal_adapters.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_hip.h src/cinder_metal_hsa.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_metal_adapters.c \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h src/cinder_metal_hsa.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) src/test_cinder_metal_dual.c \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
 	@echo "Built $@"
 
 clean:

@@ -62,6 +62,14 @@ _Avoid_: ROCm port, HIP emulator
 The native compute session surface (`CINDER_OP_HSA_*`, `libhsa-runtime64.dylib`, `transport_cinder.cpp`) backed by `rt/kfd_session.h` and `rt/compute.h`, serving ROCm/HSA runtimes such as `LSE`.
 _Avoid_: ROCm shim, KFD path
 
+**Cinder Metal Fabric (`libcinder_metal`)**:
+The Stage 2a C11/ObjC++ shared library (`src/cinder_metal.h/.mm` → `build/metal/libcinder_metal.dylib`, linking only `Metal` and `Foundation`) plus header-only HIP/HSA adapters (`src/cinder_metal_hip.h`, `src/cinder_metal_hsa.h`) that wrap `16 KiB`-aligned Cinder DART `MAP_SHARED` GTT slabs into zero-copy `MTLBuffer`s (`newBufferWithBytesNoCopy:MTLResourceStorageModeShared`) with strict `@autoreleasepool` release-before-free teardown and staged A/B benchmarking mode.
+_Avoid_: IOSurface shim, Metal bridge hack
+
+**Cross-GPU Handoff Ring (`cinder_metal_ring`)**:
+The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_ring.h/.c`, offline ASan/UBSan/TSan verified) providing explicit slot ownership states, ARM64 outer-shareable coherence barriers (`dmb oshst` / `dmb oshld`), and injected `cinder_metal_ring_ops` for both low-latency ping-pong (drafter/target) and overlapped streaming (layer/MoE split).
+_Avoid_: Transfer queue, lockless buffer
+
 **`cinder-stat`**:
 The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
 _Avoid_: GPU monitor, metrics tool
