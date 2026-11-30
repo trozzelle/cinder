@@ -724,7 +724,8 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 	const JsonValue *qcfg = config_json_.find("quantization");
 	if (!qcfg || !qcfg->is_object())
 		qcfg = config_json_.find("quantization_config");
-	if (qcfg && qcfg->is_object()) {
+	const bool has_mlx_quant = (qcfg != nullptr && qcfg->is_object());
+	if (has_mlx_quant) {
 		if (const JsonValue *bv = qcfg->find("bits"); bv && bv->is_number())
 			def_bits = static_cast<uint32_t>(bv->as_int(4));
 		if (const JsonValue *gv = qcfg->find("group_size"); gv && gv->is_number())
@@ -910,7 +911,13 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			return 0;
 		}
 		if (is_zero_centered_norm(cfg_.arch, canon)) {
-			rec.transform    = TransformKind::NormAddOneF32;
+			/*
+			 * mlx-lm / mlx-vlm pre-bakes +1.0 into Qwen3.5+ RMSNorm weights during
+			 * MLX conversion (verified against Qwen3.5-0.8B GGUF). Unquantized raw
+			 * HF PyTorch safetensors checkpoints store zero-centered weights.
+			 */
+			rec.transform    = has_mlx_quant ? TransformKind::CastF32
+							 : TransformKind::NormAddOneF32;
 			rec.view.type    = GgmlType::F32;
 			rec.view.ndims   = 1u;
 			rec.view.dims[0] = rt.shape.empty() ? 0u : rt.shape[0];

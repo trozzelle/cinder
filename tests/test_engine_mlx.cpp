@@ -506,13 +506,13 @@ void test_qwen35_and_moe_mlx()
 	add_f32_tensor(ts, "vision_tower.patch_embed.weight", {16}, std::vector<float>(16, 0.5f), "BF16");
 
 	add_mlx_quant_tensor(ts, "language_model.model.embed_tokens", {V, D}, 4u, 64u, "BF16", rng);
-	/* Zero-centered RMSNorm weights (0.0 -> materialized as 1.0!) */
-	add_f32_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+	/* MLX-converted Qwen3.5+ checkpoints pre-bake +1.0 into RMSNorm weights */
+	add_f32_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
 
 	/* Layer 0: LinearAttention + switch_mlp MoE */
 	std::string p0 = "language_model.model.layers.0.";
-	add_f32_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
-	add_f32_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+	add_f32_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+	add_f32_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
 	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_qkv", {SQKV, D}, 4u, 64u, "BF16", rng);
 	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_z", {SINN, D}, 4u, 64u, "BF16", rng);
 	add_mlx_quant_tensor(ts, p0 + "linear_attn.in_proj_a", {SVH, D}, 4u, 64u, "BF16", rng);
@@ -534,10 +534,10 @@ void test_qwen35_and_moe_mlx()
 
 	/* Layer 1: FullAttention (gated Q) + per-expert experts.{e}.* stacking */
 	std::string p1 = "language_model.model.layers.1.";
-	add_f32_tensor(ts, p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
-	add_f32_tensor(ts, p1 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
-	add_f32_tensor(ts, p1 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 0.0f), "BF16");
-	add_f32_tensor(ts, p1 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 0.0f), "BF16");
+	add_f32_tensor(ts, p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+	add_f32_tensor(ts, p1 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+	add_f32_tensor(ts, p1 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f), "BF16");
+	add_f32_tensor(ts, p1 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f), "BF16");
 	add_mlx_quant_tensor(ts, p1 + "self_attn.q_proj", {2u * NH * HD, D}, 4u, 64u, "BF16", rng);
 	add_mlx_quant_tensor(ts, p1 + "self_attn.k_proj", {NKV * HD, D}, 4u, 64u, "BF16", rng);
 	add_mlx_quant_tensor(ts, p1 + "self_attn.v_proj", {NKV * HD, D}, 4u, 64u, "BF16", rng);

@@ -1781,10 +1781,10 @@ inline void matmul_mlx_impl(device const float   *X,
 			    uint  n_sg)
 {
 	const uint r = tgid.x * n_sg + sg;
-	const uint t0 = tgid.y * 4u;
+	const uint t0 = tgid.y * MATMUL_TILE_T;
 	if (r >= p.R || t0 >= p.n_tokens)
 		return;
-	const uint nt = min(4u, p.n_tokens - t0);
+	const uint nt = min(MATMUL_TILE_T, p.n_tokens - t0);
 	device const uchar *wr = W + ulong(r) * ulong(p.row_bytes);
 	const float bv = (p.has_bias != 0u) ? bias[r] : 0.0f;
 

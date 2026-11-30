@@ -1875,10 +1875,10 @@ __device__ __forceinline__ void matmul_mlx_hip_impl(const float   *X,
 	const uint32_t sg   = threadIdx.x >> 5;
 	const uint32_t lane = threadIdx.x & 31u;
 	const uint32_t r    = blockIdx.x * n_sg + sg;
-	const uint32_t t0   = blockIdx.y * 4u;
+	const uint32_t t0   = blockIdx.y * MATMUL_TILE_T;
 	if (r >= R || t0 >= n_tokens)
 		return;
-	const uint32_t nt = (n_tokens - t0 < 4u) ? (n_tokens - t0) : 4u;
+	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
 	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
 	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
 
