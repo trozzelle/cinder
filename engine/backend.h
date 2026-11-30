@@ -31,6 +31,17 @@ enum class BackendKind : uint32_t {
 	Hip   = 2,
 };
 
+static constexpr uint32_t kMaxBatchSlots = 16u;
+
+/*
+ * Per-token descriptor for Stage 2b.3b continuous-batching decode forward passes.
+ * Each item selects an independent state slot [0, max_slots) and sequence position.
+ */
+struct BatchItem {
+	uint32_t slot_id = 0u;
+	uint32_t pos     = 0u;
+};
+
 /*
  * Shared binary header written at the start of StateSnapshot::payload across
  * CpuRefBackend, MetalBackend, and HipBackend.
@@ -181,13 +192,25 @@ public:
 			       const ExpertSlice &slice = {}) = 0;
 
 	/* Allocate FP16 KV cache (full-attn), QSA indexer cache, and DeltaNet/PLE states. */
-	virtual int  alloc_state(uint32_t max_seq_len) = 0;
-	virtual void reset_state() = 0;
+	virtual int      alloc_state(uint32_t max_seq_len) = 0;
+	virtual int      alloc_state_slots(uint32_t max_seq_len, uint32_t max_slots)
+	{
+		if (max_slots == 0u || max_slots > kMaxBatchSlots)
+			return -EINVAL;
+		return (max_slots == 1u) ? alloc_state(max_seq_len) : -ENOSYS;
+	}
+	virtual uint32_t max_slots() const { return 1u; }
+	virtual void     reset_state() = 0;
+	virtual void     reset_slot(uint32_t slot_id)
+	{
+		if (slot_id == 0u)
+			reset_state();
+	}
 
 	/*
-	 * Stage 2b.3a host-RAM state snapshot/restore for hybrid PrefixCache.
+	 * Stage 2b.3a/2b.3b host-RAM state snapshot/restore for hybrid PrefixCache.
 	 * Captures owned layers [layer_start, layer_end) KV[0..seq_len) + recurrent
-	 * states (+ MTP KV[0..mtp_seq_len) if MTP block is loaded).
+	 * states (+ MTP KV[0..mtp_seq_len) if MTP block is loaded on slot 0).
 	 */
 	virtual int capture_state_snapshot(uint32_t /*seq_len*/,
 					   uint32_t /*mtp_seq_len*/,
@@ -199,6 +222,19 @@ public:
 					   uint32_t /*restore_seq_len*/ = 0u)
 	{
 		return -ENOSYS;
+	}
+	virtual int capture_state_snapshot_slot(uint32_t slot_id,
+						uint32_t seq_len,
+						uint32_t mtp_seq_len,
+						StateSnapshot &out)
+	{
+		return (slot_id == 0u) ? capture_state_snapshot(seq_len, mtp_seq_len, out) : -ENOSYS;
+	}
+	virtual int restore_state_snapshot_slot(uint32_t slot_id,
+						const StateSnapshot &snap,
+						uint32_t restore_seq_len = 0u)
+	{
+		return (slot_id == 0u) ? restore_state_snapshot(snap, restore_seq_len) : -ENOSYS;
 	}
 
 	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility). */
@@ -231,6 +267,25 @@ public:
 	{
 		return 0;
 	}
+	virtual int set_ple_tokens_slot(uint32_t slot_id,
+					const int32_t *token_ids,
+					uint32_t pos,
+					uint32_t n_tokens)
+	{
+		return (slot_id == 0u) ? set_ple_tokens(token_ids, pos, n_tokens) : -ENOSYS;
+	}
+	virtual int set_ple_tokens_batched(const BatchItem *items,
+					   const int32_t *token_ids,
+					   uint32_t n_items)
+	{
+		if (n_items == 0u)
+			return 0;
+		if (!items || !token_ids)
+			return -EINVAL;
+		if (n_items == 1u && items[0].slot_id == 0u)
+			return set_ple_tokens(token_ids, items[0].pos, 1u);
+		return -ENOSYS;
+	}
 
 	/* Forward primitives on internal backend-owned FP32 hidden buffer [n_tokens, hc_mult * d_model]. */
 	virtual int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) = 0;
@@ -238,6 +293,27 @@ public:
 				    uint32_t layer_end,
 				    uint32_t pos,
 				    uint32_t n_tokens) = 0;
+	virtual int run_layer_range_slot(uint32_t layer_start,
+					 uint32_t layer_end,
+					 uint32_t slot_id,
+					 uint32_t pos,
+					 uint32_t n_tokens)
+	{
+		return (slot_id == 0u) ? run_layer_range(layer_start, layer_end, pos, n_tokens) : -ENOSYS;
+	}
+	virtual int run_layer_range_batched(uint32_t layer_start,
+					    uint32_t layer_end,
+					    const BatchItem *items,
+					    uint32_t n_items)
+	{
+		if (n_items == 0u)
+			return 0;
+		if (!items)
+			return -EINVAL;
+		if (n_items == 1u && items[0].slot_id == 0u)
+			return run_layer_range(layer_start, layer_end, items[0].pos, 1u);
+		return -ENOSYS;
+	}
 	virtual int final_norm_and_lm_head(uint32_t n_tokens,
 					   bool last_token_only,
 					   float *logits_out) = 0;
@@ -297,6 +373,50 @@ public:
 					      bool /*wire_f32*/,
 					      uint32_t * /*out_remote_active*/)
 	{
+		return -ENOSYS;
+	}
+	virtual int run_layer_split_moe_begin_slot(uint32_t layer,
+						   uint32_t slot_id,
+						   uint32_t pos,
+						   uint32_t n_tokens,
+						   uint32_t remote_exp_start,
+						   uint32_t remote_exp_end,
+						   cinder_metal_buf_t *shared,
+						   size_t in_offset,
+						   size_t route_offset,
+						   bool wire_f32,
+						   uint32_t *out_remote_active)
+	{
+		return (slot_id == 0u)
+			? run_layer_split_moe_begin(layer, pos, n_tokens,
+						    remote_exp_start, remote_exp_end,
+						    shared, in_offset, route_offset,
+						    wire_f32, out_remote_active)
+			: -ENOSYS;
+	}
+	virtual int run_layer_split_moe_begin_batched(uint32_t layer,
+						      const BatchItem *items,
+						      uint32_t n_items,
+						      uint32_t remote_exp_start,
+						      uint32_t remote_exp_end,
+						      cinder_metal_buf_t *shared,
+						      size_t in_offset,
+						      size_t route_offset,
+						      bool wire_f32,
+						      uint32_t *out_remote_active)
+	{
+		if (n_items == 0u) {
+			if (out_remote_active)
+				*out_remote_active = 0u;
+			return 0;
+		}
+		if (!items)
+			return -EINVAL;
+		if (n_items == 1u && items[0].slot_id == 0u)
+			return run_layer_split_moe_begin(layer, items[0].pos, 1u,
+							 remote_exp_start, remote_exp_end,
+							 shared, in_offset, route_offset,
+							 wire_f32, out_remote_active);
 		return -ENOSYS;
 	}
 	virtual int run_layer_split_moe_local(uint32_t /*layer*/, uint32_t /*n_tokens*/)
