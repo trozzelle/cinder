@@ -2023,6 +2023,42 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
 	vec[base + idx1] = x0 * s + x1 * c;
 }
 
+extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float          *vec,
+					      const uint32_t *positions,
+					      uint32_t        n_items,
+					      uint32_t        n_heads,
+					      uint32_t        head_dim,
+					      uint32_t        rotary_dim,
+					      float           rope_theta,
+					      uint32_t        rope_neox)
+{
+	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t half_r = rotary_dim >> 1;
+	const uint32_t total  = n_items * n_heads * half_r;
+	if (gid >= total)
+		return;
+
+	const uint32_t i  = gid % half_r;
+	const uint32_t th = gid / half_r;
+	const uint32_t t  = th / n_heads;
+	const uint32_t h  = th % n_heads;
+
+	const float freq = 1.0f / powf(rope_theta, 2.0f * static_cast<float>(i) / static_cast<float>(rotary_dim));
+	const float ang  = static_cast<float>(positions[t]) * freq;
+	const float c    = cosf(ang);
+	const float s    = sinf(ang);
+
+	const uint64_t base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+			       static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
+	const uint32_t idx0 = (rope_neox != 0u) ? i : (2u * i);
+	const uint32_t idx1 = (rope_neox != 0u) ? (i + half_r) : (2u * i + 1u);
+
+	const float x0 = vec[base + idx0];
+	const float x1 = vec[base + idx1];
+	vec[base + idx0] = x0 * c - x1 * s;
+	vec[base + idx1] = x0 * s + x1 * c;
+}
+
 extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_in,
 					  const float *v_in,
 					  uint16_t    *k_cache,
@@ -2041,6 +2077,32 @@ extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_
 	const uint32_t t   = gid / stride;
 	const uint32_t rem = gid % stride;
 	const uint64_t dst = static_cast<uint64_t>(pos + t) * static_cast<uint64_t>(stride) +
+			     static_cast<uint64_t>(rem);
+	k_cache[dst] = f32_to_f16_bits(k_in[gid]);
+	v_cache[dst] = f32_to_f16_bits(v_in[gid]);
+}
+
+extern "C" __global__ void kv_cache_write_batched(const float    *k_in,
+						  const float    *v_in,
+						  uint16_t       *k_cache,
+						  uint16_t       *v_cache,
+						  const uint32_t *slot_ids,
+						  const uint32_t *positions,
+						  uint64_t        kv_slot_elems,
+						  uint32_t        n_items,
+						  uint32_t        n_kv_heads,
+						  uint32_t        head_dim)
+{
+	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t stride = n_kv_heads * head_dim;
+	const uint32_t total  = n_items * stride;
+	if (gid >= total)
+		return;
+
+	const uint32_t t   = gid / stride;
+	const uint32_t rem = gid % stride;
+	const uint64_t dst = static_cast<uint64_t>(slot_ids[t]) * kv_slot_elems +
+			     static_cast<uint64_t>(positions[t]) * static_cast<uint64_t>(stride) +
 			     static_cast<uint64_t>(rem);
 	k_cache[dst] = f32_to_f16_bits(k_in[gid]);
 	v_cache[dst] = f32_to_f16_bits(v_in[gid]);
@@ -2099,6 +2161,114 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention(const float    *
 	for (uint32_t s = warp; s < seq_len; s += n_warps) {
 		const uint16_t *ks = k_cache + static_cast<uint64_t>(s) * kv_stride + kvh_off;
 		const uint16_t *vs = v_cache + static_cast<uint64_t>(s) * kv_stride + kvh_off;
+
+		float dot = 0.0f;
+		for (uint32_t i = lane; i < hd; i += 32u)
+			dot = fmaf(qh[i], f16_bits_to_f32(ks[i]), dot);
+		const float sc = wave32_sum_all(dot) * scale;
+
+		const float m_new = (l_sg > 0.0f) ? fmaxf(m_sg, sc) : sc;
+		const float alpha = (l_sg > 0.0f) ? expf(m_sg - m_new) : 0.0f;
+		const float w     = expf(sc - m_new);
+
+		l_sg = l_sg * alpha + w;
+		m_sg = m_new;
+
+		for (uint32_t i = lane; i < hd; i += 32u)
+			my_o[i] = fmaf(w, f16_bits_to_f32(vs[i]), my_o[i] * alpha);
+	}
+
+	__shared__ float sh_m[8];
+	__shared__ float sh_l[8];
+	if (lane == 0u) {
+		sh_m[warp] = m_sg;
+		sh_l[warp] = l_sg;
+	}
+	__syncthreads();
+
+	bool  have_m   = false;
+	float m_global = 0.0f;
+	for (uint32_t k = 0u; k < n_warps; k++) {
+		if (sh_l[k] > 0.0f) {
+			m_global = have_m ? fmaxf(m_global, sh_m[k]) : sh_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[8];
+	for (uint32_t k = 0u; k < n_warps; k++) {
+		if (sh_l[k] > 0.0f) {
+			const float w = expf(sh_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += sh_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+	for (uint32_t i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint32_t k = 0u; k < n_warps; k++)
+			acc = fmaf(sh_o[k * hd + i], sg_scale[k], acc);
+		float val = acc * inv_l;
+		if (has_output_gate != 0u)
+			val *= sigmoid_f32(gate[q_base + i]);
+		out[q_base + i] = val;
+	}
+}
+
+extern "C" __global__ void gqa_attention_batched(const float    *q,
+						 const uint16_t *k_cache,
+						 const uint16_t *v_cache,
+						 const float    *gate,
+						 float          *out,
+						 const uint32_t *slot_ids,
+						 const uint32_t *positions,
+						 uint64_t        kv_slot_elems,
+						 uint32_t        n_items,
+						 uint32_t        n_heads,
+						 uint32_t        n_kv_heads,
+						 uint32_t        head_dim,
+						 uint32_t        has_output_gate,
+						 float           scale)
+{
+	const uint32_t h       = blockIdx.x;
+	const uint32_t t       = blockIdx.y;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (h >= n_heads || t >= n_items)
+		return;
+
+	extern __shared__ float sh_o[];
+
+	const uint32_t hd        = head_dim;
+	const uint32_t seq_len   = positions[t] + 1u;
+	const uint64_t slot_base = static_cast<uint64_t>(slot_ids[t]) * kv_slot_elems;
+	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const uint64_t q_base    = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+				    static_cast<uint64_t>(h)) * static_cast<uint64_t>(hd);
+	const uint64_t kv_stride = static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(hd);
+	const uint64_t kvh_off   = static_cast<uint64_t>(kvh) * static_cast<uint64_t>(hd);
+	const float   *qh        = q + q_base;
+
+	float *my_o = sh_o + warp * hd;
+	for (uint32_t i = lane; i < hd; i += 32u)
+		my_o[i] = 0.0f;
+
+	float m_sg = 0.0f;
+	float l_sg = 0.0f;
+
+	for (uint32_t s = warp; s < seq_len; s += n_warps) {
+		const uint16_t *ks = k_cache + slot_base + static_cast<uint64_t>(s) * kv_stride + kvh_off;
+		const uint16_t *vs = v_cache + slot_base + static_cast<uint64_t>(s) * kv_stride + kvh_off;
 
 		float dot = 0.0f;
 		for (uint32_t i = lane; i < hd; i += 32u)
@@ -2296,6 +2466,56 @@ extern "C" __global__ __launch_bounds__(256) void deltanet_conv1d_silu(const flo
 	}
 }
 
+extern "C" __global__ __launch_bounds__(256) void deltanet_conv1d_silu_batched(const float    *qkv_in,
+							const float    *conv_w,
+							float          *conv_state,
+							float          *qkv_out,
+							const uint32_t *slot_ids,
+							uint32_t        n_items,
+							uint32_t        qkv_dim,
+							uint32_t        conv_k)
+{
+	const uint32_t gid   = blockIdx.x * blockDim.x + threadIdx.x;
+	const uint32_t total = n_items * qkv_dim;
+	if (gid >= total)
+		return;
+
+	const uint32_t t         = gid / qkv_dim;
+	const uint32_t c         = gid % qkv_dim;
+	const uint32_t conv_hist = (conv_k > 1u) ? (conv_k - 1u) : 0u;
+	const uint64_t slot_off  = static_cast<uint64_t>(slot_ids[t]) *
+				   static_cast<uint64_t>(qkv_dim) * static_cast<uint64_t>(conv_hist);
+	const float   *wc        = conv_w + static_cast<uint64_t>(c) * static_cast<uint64_t>(conv_k);
+	const float    x_cur     = qkv_in[gid];
+
+	if (conv_k == 4u) {
+		float *cs = conv_state + slot_off + static_cast<uint64_t>(c) * 3ull;
+		const float s0 = cs[0];
+		const float s1 = cs[1];
+		const float s2 = cs[2];
+		const float acc = fmaf(x_cur, wc[3], fmaf(s2, wc[2], fmaf(s1, wc[1], s0 * wc[0])));
+		cs[0] = s1;
+		cs[1] = s2;
+		cs[2] = x_cur;
+		qkv_out[gid] = silu_f32(acc);
+		return;
+	}
+
+	float acc = 0.0f;
+	if (conv_hist > 0u) {
+		float *cs = conv_state + slot_off + static_cast<uint64_t>(c) * static_cast<uint64_t>(conv_hist);
+		for (uint32_t m = 0u; m < conv_hist; m++)
+			acc = fmaf(cs[m], wc[m], acc);
+		acc = fmaf(x_cur, wc[conv_hist], acc);
+		for (uint32_t m = 0u; m + 1u < conv_hist; m++)
+			cs[m] = cs[m + 1u];
+		cs[conv_hist - 1u] = x_cur;
+	} else {
+		acc = x_cur * wc[0];
+	}
+	qkv_out[gid] = silu_f32(acc);
+}
+
 extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const float *qkv_conv,
 						    const float *z_all,
 						    const float *a_all,
@@ -2478,6 +2698,174 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const
 			y_out[out_base + j] = y_sh[j] * y_inv * ssm_norm_w[j] * g_val;
 		}
 		__syncthreads();
+	}
+}
+
+extern "C" __global__ void deltanet_recurrence_norm_batched(const float    *qkv_conv,
+							    const float    *z_all,
+							    const float    *a_all,
+							    const float    *b_all,
+							    const float    *ssm_dt_bias,
+							    const float    *ssm_a,
+							    const float    *ssm_norm_w,
+							    float          *delta_s,
+							    float          *y_out,
+							    const uint32_t *slot_ids,
+							    uint32_t        n_items,
+							    uint32_t        qkv_dim,
+							    uint32_t        inner_dim,
+							    uint32_t        k_heads,
+							    uint32_t        v_heads,
+							    uint32_t        k_dim,
+							    uint32_t        v_dim,
+							    float           rms_eps,
+							    uint32_t        gate_sigmoid)
+{
+	const uint32_t vh      = blockIdx.x;
+	const uint32_t t       = blockIdx.y;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (vh >= v_heads || t >= n_items)
+		return;
+
+	extern __shared__ float sh_mem[];
+	float *q_sh = sh_mem;
+	float *k_sh = sh_mem + k_dim;
+	float *y_sh = sh_mem + 2u * k_dim;
+
+	__shared__ float sh_red0[32];
+	__shared__ float sh_red1[32];
+
+	const uint32_t qk_total    = k_heads * k_dim;
+	const uint32_t kh          = (k_heads > 0u) ? (vh % k_heads) : 0u;
+	const float    q_scale     = rsqrtf(static_cast<float>(k_dim));
+	const uint64_t head_s_size = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim);
+	const uint64_t slot_s_size = static_cast<uint64_t>(v_heads) * head_s_size;
+	const uint64_t s_base      = static_cast<uint64_t>(slot_ids[t]) * slot_s_size +
+				     static_cast<uint64_t>(vh) * head_s_size;
+	const uint32_t k_dim4      = k_dim & ~3u;
+
+	const float *qkv_t = qkv_conv + static_cast<uint64_t>(t) * static_cast<uint64_t>(qkv_dim);
+	const float *qh_in = qkv_t + static_cast<uint64_t>(kh) * static_cast<uint64_t>(k_dim);
+	const float *kh_in = qkv_t + static_cast<uint64_t>(qk_total) +
+			     static_cast<uint64_t>(kh) * static_cast<uint64_t>(k_dim);
+	const float *vh_in = qkv_t + static_cast<uint64_t>(2u * qk_total) +
+			     static_cast<uint64_t>(vh) * static_cast<uint64_t>(v_dim);
+
+	float q_ss = 0.0f;
+	float k_ss = 0.0f;
+	for (uint32_t i = tid; i < k_dim; i += tg_size) {
+		const float qv = qh_in[i];
+		const float kv = kh_in[i];
+		q_sh[i] = qv;
+		k_sh[i] = kv;
+		q_ss = fmaf(qv, qv, q_ss);
+		k_ss = fmaf(kv, kv, k_ss);
+	}
+	q_ss = wave32_sum(q_ss);
+	k_ss = wave32_sum(k_ss);
+	if (lane == 0u) {
+		sh_red0[warp] = q_ss;
+		sh_red1[warp] = k_ss;
+	}
+	__syncthreads();
+
+	if (warp == 0u) {
+		float vq = (lane < n_warps) ? sh_red0[lane] : 0.0f;
+		float vk = (lane < n_warps) ? sh_red1[lane] : 0.0f;
+		vq = wave32_sum(vq);
+		vk = wave32_sum(vk);
+		if (lane == 0u) {
+			sh_red0[0] = q_scale * rsqrtf(vq + 1e-6f);
+			sh_red1[0] = rsqrtf(vk + 1e-6f);
+		}
+	}
+	__syncthreads();
+
+	const float q_inv = sh_red0[0];
+	const float k_inv = sh_red1[0];
+	for (uint32_t i = tid; i < k_dim; i += tg_size) {
+		q_sh[i] *= q_inv;
+		k_sh[i] *= k_inv;
+	}
+	__syncthreads();
+
+	const float a_in  = a_all[static_cast<uint64_t>(t) * static_cast<uint64_t>(v_heads) +
+				  static_cast<uint64_t>(vh)] + ssm_dt_bias[vh];
+	const float sp    = softplus_f32(a_in);
+	const float decay = expf(ssm_a[vh] * sp);
+	const float beta  = sigmoid_f32(b_all[static_cast<uint64_t>(t) * static_cast<uint64_t>(v_heads) +
+					      static_cast<uint64_t>(vh)]);
+
+	float y_ss = 0.0f;
+	const uint64_t vd = static_cast<uint64_t>(v_dim);
+	for (uint32_t j = tid; j < v_dim; j += tg_size) {
+		float *scol = delta_s + s_base + static_cast<uint64_t>(j);
+		float pred_raw = 0.0f;
+		uint32_t i = 0u;
+		for (; i < k_dim4; i += 4u) {
+			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 0u) * vd], k_sh[i + 0u], pred_raw);
+			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 1u) * vd], k_sh[i + 1u], pred_raw);
+			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 2u) * vd], k_sh[i + 2u], pred_raw);
+			pred_raw = fmaf(scol[static_cast<uint64_t>(i + 3u) * vd], k_sh[i + 3u], pred_raw);
+		}
+		for (; i < k_dim; i++)
+			pred_raw = fmaf(scol[static_cast<uint64_t>(i) * vd], k_sh[i], pred_raw);
+
+		const float pred  = pred_raw * decay;
+		const float delta = beta * (vh_in[j] - pred);
+		float y_val = 0.0f;
+
+		i = 0u;
+		for (; i < k_dim4; i += 4u) {
+			const uint64_t o0 = static_cast<uint64_t>(i + 0u) * vd;
+			const uint64_t o1 = static_cast<uint64_t>(i + 1u) * vd;
+			const uint64_t o2 = static_cast<uint64_t>(i + 2u) * vd;
+			const uint64_t o3 = static_cast<uint64_t>(i + 3u) * vd;
+			const float sn0 = fmaf(scol[o0], decay, k_sh[i + 0u] * delta);
+			const float sn1 = fmaf(scol[o1], decay, k_sh[i + 1u] * delta);
+			const float sn2 = fmaf(scol[o2], decay, k_sh[i + 2u] * delta);
+			const float sn3 = fmaf(scol[o3], decay, k_sh[i + 3u] * delta);
+			scol[o0] = sn0; scol[o1] = sn1; scol[o2] = sn2; scol[o3] = sn3;
+			y_val = fmaf(sn0, q_sh[i + 0u], y_val);
+			y_val = fmaf(sn1, q_sh[i + 1u], y_val);
+			y_val = fmaf(sn2, q_sh[i + 2u], y_val);
+			y_val = fmaf(sn3, q_sh[i + 3u], y_val);
+		}
+		for (; i < k_dim; i++) {
+			const uint64_t oi = static_cast<uint64_t>(i) * vd;
+			const float sn = fmaf(scol[oi], decay, k_sh[i] * delta);
+			scol[oi] = sn;
+			y_val = fmaf(sn, q_sh[i], y_val);
+		}
+		y_sh[j] = y_val;
+		y_ss = fmaf(y_val, y_val, y_ss);
+	}
+
+	y_ss = wave32_sum(y_ss);
+	if (lane == 0u)
+		sh_red0[warp] = y_ss;
+	__syncthreads();
+
+	if (warp == 0u) {
+		float vy = (lane < n_warps) ? sh_red0[lane] : 0.0f;
+		vy = wave32_sum(vy);
+		if (lane == 0u)
+			sh_red0[0] = rsqrtf(vy / static_cast<float>(v_dim) + rms_eps);
+	}
+	__syncthreads();
+
+	const float y_inv = sh_red0[0];
+	const uint64_t out_base = static_cast<uint64_t>(t) * static_cast<uint64_t>(inner_dim) +
+				  static_cast<uint64_t>(vh) * static_cast<uint64_t>(v_dim);
+	for (uint32_t j = tid; j < v_dim; j += tg_size) {
+		const float z_val = z_all[out_base + j];
+		const float g_val = (gate_sigmoid != 0u) ? sigmoid_f32(z_val) : silu_f32(z_val);
+		y_out[out_base + j] = y_sh[j] * y_inv * ssm_norm_w[j] * g_val;
 	}
 }
 
