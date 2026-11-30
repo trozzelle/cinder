@@ -23,7 +23,11 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
     - **`Qwen3.5-9B-Q4_K_M` + `0.8B-Q8_0`** (`qwen35`): `single-metal` **`90.7 tok/s`** decode (**+56.3%** vs 2b.1); `single-hip` **`67.8 tok/s`** (**+16.5%**, `Δ=3.3e-4`); `layer-split` **`76.2 tok/s`** (**+39.4%**, `zero_copy=true`); zero-replay `speculative` (`R9700 0.8B`→`M5 9B`, `K=4`) **`82.4 tok/s`** (**+61.5%** vs 2b.1, `71.2%` accept, `spec_zero_replay=true`, `0.3 µs` handoff, `Δ=1.1e-4`).
     - **`Qwen3.6-35B-A3B-UD-Q4_K_M`** (`qwen35moe`, `22.66 GB`, embedded `blk.40.nextn` MTP): 100% identical 60-token output across all 6 modes — `single-metal` `133.9` prefill / `111.4 tok/s` decode; `single-hip` **`198.6 tok/s` prefill (+48.3% vs M5 Ultra)** / `79.9 tok/s` decode (`Δ=4.4e-5`); `layer-split` `141.6` / `92.6 tok/s`; `expert-split` (M5 trunk + R9700 experts) **`176.2 tok/s` prefill (+31.6% vs M5 Ultra)** / `66.9 tok/s` decode (`2,314` active / `86` skipped, `111.7 µs` handoff, `Δ=4.2e-4`); `prefill-decode` `147.2` / `89.4 tok/s` (`71.0 ms` state transfer); **native MTP (`R9700`→`M5 Ultra`, `K=2`)** **`131.0 tok/s` decode (+17.6% vs M5 Ultra solo, `68.0%` accept, `spec_zero_replay=true`, `Δ=6.3e-5`)**.
     - **`Qwen3.8-Flash-Next-UD-Q4_K_XL`** (`qwen4exp`, **177B 4-shard**, `111.33 GB` + `2.79 GB` standalone MTP): 100% identical 48-token output across all 4 modes — `single-metal` `41.5` prefill / `46.7 tok/s` decode; VRAM-aware `layer-split` (R9700 prefix→M5 Ultra, 4× `mHC` handoff) **`47.3 tok/s` prefill (+14.0%)** / `40.7 tok/s` decode (`zero_copy=true`, `Δ=5.3e-5`); `expert-split` (M5 trunk + R9700 experts) **`61.0 tok/s` prefill (+47.1% vs M5 Ultra)** / `34.4 tok/s` decode (`2,272` active / `32` skipped, `134.0 µs` handoff, `Δ=6.0e-4`); **native standalone MTP (`R9700 MTP`→`M5 Ultra 177B`, `K=3`)** **`60.3 tok/s` decode (+29.1% vs M5 Ultra solo, `63.3%` accept, `spec_zero_replay=true`, `171.9 µs` handoff, `Δ=3.4e-5`)**.
-11. **Stage 2b.3 (next):** MLX 4-bit/8-bit affine safetensors (`q4g64`/`q8g64`), continuous batching, and OpenAI HTTP streaming server (`cinder-serve`).
+11. **Stage 2b.3a (PASSED 2026-11-30):** Unified `ModelStore` + **native MLX 4-bit/8-bit Affine safetensors loader** (`MLX_Q4_G{32,64,128}` / `MLX_Q8_G{32,64,128}`, single-file & multi-shard `model.safetensors.index.json`, per-tensor mixed-bit overrides, VLM prefix stripping, HF `tokenizer.json`, vectorized Metal 4 + R9700 `gfx1201` kernels), bounded LRU host-RAM **hybrid `PrefixCache`** (system-prompt & multi-turn KV + DeltaNet + PLE + QSA + MTP state snapshots across all execution modes, `0`-byte DART pressure), and zero-dependency OpenAI HTTP/SSE server (**`build/cinder-serve`**: `/health` `503→200`, `/v1/models`, `/v1/chat/completions` streaming SSE with `<think>` → `reasoning_content` & `stream_options.include_usage`, `/v1/completions`, `/v1/status`, Prometheus `/metrics`, disconnect cancellation, clean `SIGTERM` drain for `llama-swap`, and Negent Dockr `tools/cinder_dock_agent.py` integration). Live M5 Ultra + R9700 verification (SIP ON, `0`-byte DART leak across all runs):
+    - **`mlx-community/Qwen3.5-0.8B-4bit`** (real 4-bit MLX Affine safetensors VLM checkpoint): 100% identical greedy output across all 4 modes — `single-metal` `605.6` prefill / `299.4 tok/s` decode; `single-hip` (R9700) **`666.6 tok/s` prefill** / `217.7 tok/s` decode (**`Δ=1.14e-4`** top-1 logit vs Metal 4); `layer-split` (R9700→M5 Ultra) `247.6 tok/s` (`zero_copy=true`, `Δ=2.46e-4`); `prefill-decode` `228.3 tok/s` (`Δ=1.37e-4`); plus **cross-format speculative** (MLX `0.8B-4bit` on R9700 → GGUF `Qwen3.5-9B-Q4_K_M` on M5 Ultra): **`94.0 tok/s` decode** (`81.8%` accept, `spec_zero_replay=true`, `0.4 µs` handoff).
+    - **`cinder-serve` on `Qwen3.6-35B-A3B` Native MTP (`R9700 → M5 Ultra`, `K=2`)**: `/health` `503→200` in `5 s`, streaming SSE + reasoning + `include_usage`, system-prompt **prefix cache hit (`246/267` cached tokens)** cuts TTFT **`10.6×`** (`867.8 ms` → **`81.8 ms`**) at `~120 tok/s` decode (`77.9%` MTP accept), mid-stream client disconnect cancels cleanly, `LoomMetricsTracker` parses `/v1/status` + `/metrics`, `SIGTERM` exits `0` with `0` leaked DART allocations.
+    - **`cinder-serve` on `Qwen3.8-Flash-Next` 177B 4-shard + Standalone MTP (`R9700 → M5 Ultra`, `K=3`)**: ready in `13 s`, streaming `<think>` → `reasoning_content` + `content`, system-prompt **prefix cache hit (`262/285` cached tokens)** cuts TTFT **`10.9×`** (`1,929.8 ms` → **`176.7 ms`**) at **`84.1 tok/s` decode** (`36/36 = 100%` MTP accept), `SIGTERM` exits `0` with `0` leaked DART allocations.
+12. **Stage 2b.3b (next):** Multi-request continuous batching inside `cinder-serve`.
 
 ## Quick Run
 
@@ -35,7 +39,8 @@ make llama-vulkan   # builds llama.cpp (GGML_VULKAN=ON, Metal/BLAS off)
 make loom-serve     # builds pinned ROCm/hrx-system (libamdf, amdf-info, loom-serve) for macOS arm64
 make hip            # builds libamdhip64.dylib + hrx-info (build/hip/) and fetches ROCm 7.0.51831 sysroot
 make metal          # builds build/metal/libcinder_metal.dylib (zero-copy Metal <-> R9700 fabric)
-make engine         # builds build/cinder-infer (Stage 2b.1/2b.2 dual-GPU GGUF inference engine)
+make engine         # builds build/cinder-infer (Stage 2b dual-GPU GGUF + MLX safetensors CLI)
+make serve          # builds build/cinder-serve (Stage 2b.3a zero-dependency OpenAI HTTP/SSE server)
 make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r9700_ops.hsaco (gfx1201)
 
 ./build/cinderd &
@@ -55,6 +60,10 @@ make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r970
   --model /path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
   --mtp-model /path/to/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf \
   --draft-tokens 3 --prompt "Explain Thunderbolt 5." --max-tokens 128
+./build/cinder-infer --mode single-hip --model /path/to/mlx-Qwen3.5-0.8B-4bit --prompt "Hello" --max-tokens 64
+./build/cinder-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --model-alias qwen3.6-35b-a3b \
+  --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2 \
+  --context-len 8192 --prefix-cache-slots 4 --prefix-cache-mb 4096 --host 127.0.0.1 --port 18080
 CINDER_SOCKET=/tmp/cinderd.sock ./build/hip/hrx-info
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
@@ -103,6 +112,23 @@ Install persistent user LaunchAgents (`com.cinder.cinderd`, optional `com.cinder
 
 Pass `--no-loom` to run `cinderd` + telemetry only (e.g., when delegating model serving to `llama-swap` or another router). Keep models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC external-volume prompts.
 
+### Using `cinder-serve` Behind `llama-swap`
+
+`build/cinder-serve` exposes `/health` (`503` while loading → `200` when ready), `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/status`, and Prometheus `/metrics`, and drains cleanly on `SIGTERM` with `0` leaked DART allocations:
+
+```yaml
+models:
+  "qwen3.6-35b-a3b":
+    cmd: >
+      /path/to/cinder/build/cinder-serve
+      --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+      --model-alias qwen3.6-35b-a3b
+      --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2
+      --context-len 8192 --prefix-cache-slots 4 --prefix-cache-mb 4096
+      --host 127.0.0.1 --port ${PORT}
+    checkEndpoint: /health
+```
+
 ## Layout
 
 - `AGENTS.md` — concise hardware, host, and engineering invariants.
@@ -113,7 +139,7 @@ Pass `--no-loom` to run `cinderd` + telemetry only (e.g., when delegating model 
 - `docs/research/2026-11-radeon-r9700-macos-landscape-and-directions.md` — November 2026 ecosystem survey and research roadmap.
 - `patches/hrx-system/` — pinned `ROCm/hrx-system` macOS arm64 + Cinder KFD/DRM patch (`cinder-macos-arm64.patch`).
 - `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, Stage 2a `libcinder_metal` + `cinder_metal_ring` + HIP/HSA adapters, and live hardware tests (`test_cinder_drm`, `test_cinder_kfd_lx`, `test_cinder_hsa`, `test_cinder_hip`, `test_cinder_metal_dual`).
-- `engine/` — Stage 2b.1–2b.2 `cinder-infer` dual-GPU GGUF inference engine (`gguf`, `ggml_dequant`, `model_config`, `tokenizer`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `main`).
+- `engine/` — Stage 2b dual-GPU inference engine (`model_store`, `gguf`, `ggml_dequant`, `mlx_safetensors`, `json`, `model_config`, `tokenizer`, `prefix_cache`, `reasoning_parser`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `main` → `cinder-infer`, `server`/`serve_main` → `cinder-serve`).
 - `scripts/` — build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service management (`cinder-service.sh`), and live hardware validation helpers.
-- `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve` telemetry publisher for Negent Dockr).
-- `tests/` — C/C++ unit, parity, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_parity`, `test_engine_hip_mock`) plus CPython unit tests for host/telemetry tooling.
+- `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve`/`cinder-serve` telemetry publisher for Negent Dockr).
+- `tests/` — C/C++ unit, parity, MLX, server, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_mlx`, `test_engine_parity`, `test_engine_hip_mock`, `test_engine_serve`) plus CPython unit tests for host/telemetry tooling.

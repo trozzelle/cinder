@@ -70,16 +70,24 @@ _Avoid_: IOSurface shim, Metal bridge hack
 The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_ring.h/.c`, offline ASan/UBSan/TSan verified) providing explicit slot ownership states, ARM64 outer-shareable coherence barriers (`dmb oshst` / `dmb oshld`), and injected `cinder_metal_ring_ops` for both low-latency ping-pong (drafter/target) and overlapped streaming (layer/MoE split).
 _Avoid_: Transfer queue, lockless buffer
 
-**Dual-GPU Inference Engine (`cinder-infer`)**:
-The Stage 2b.1 / 2b.2 self-contained C++20/ObjC++ multi-shard GGUF inference engine (`engine/` → `build/cinder-infer` + `build/engine/r9700_ops.hsaco`) built directly on `libcinder_metal`, `cinder_metal_ring`, vectorized Metal 4 MSL (`engine/kernels/metal_ops.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/r9700_ops.hip`), implementing a symmetric `ComputeBackend` (`CpuRef`, `Metal`, `Hip`) and `DualGpuEngine` scheduler across 11 GGML quants (`F32`/`F16`/`BF16`/`Q4_0`/`Q5_0`/`Q5_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_NL`) for `llama`/`qwen2`/`qwen3`, `qwen35`, `qwen35moe` (routed top-K + gated shared expert + embedded `nextn` MTP), and `qwen4exp` (`mHC` 4-stream + `QSA` sparse indexer + lazy host-mmap `PLE` `IQ4_NL` + `Q5_1` MoE + standalone/embedded MTP) in all 6 modes (`single-*`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` with external drafters or native `--draft-mode mtp`).
+**Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`)**:
+The Stage 2b self-contained C++20/ObjC++ heterogeneous inference stack (`engine/` → `build/cinder-infer`, `build/cinder-serve`, and `build/engine/r9700_ops.hsaco`) built directly on `libcinder_metal`, `cinder_metal_ring`, vectorized Metal 4 MSL (`engine/kernels/metal_ops.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/r9700_ops.hip`). Reads both multi-shard GGUF (11 GGML quants) and native MLX 4-bit/8-bit Affine safetensors (`MLX_Q4_G{32,64,128}` / `MLX_Q8_G{32,64,128}`) through a unified **ModelStore** seam (`engine/model_store.h`), runs `llama`/`qwen2`/`qwen3`, `qwen35`, `qwen35moe`, and `qwen4exp` (`mHC` + `QSA` + `PLE` + `GDN` + `MoE` + MTP) across all 6 modes (`single-*`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` with external or native MTP drafters), accelerates multi-turn & system-prompt reuse via a bounded host-RAM **PrefixCache** (`engine/prefix_cache.h/.cpp`), and serves OpenAI HTTP/SSE clients via `cinder-serve` (`engine/server.h/.cpp`).
 _Avoid_: llama.cpp wrapper, runtime fork
+
+**ModelStore**:
+The format-agnostic engine seam (`engine/model_store.h`) implemented by `GgufFile` (multi-shard GGUF) and `MlxSafetensorsStore` (single/multi-shard MLX Affine safetensors + HF `tokenizer.json`), providing canonical GGML-named `TensorView`s and streaming `materialize_tensor()` uploads directly to CPU, Metal 4, and R9700 HIP 7 backends.
+_Avoid_: Weight loader helper, format wrapper
+
+**PrefixCache**:
+The bounded LRU host-RAM snapshot cache (`engine/prefix_cache.h/.cpp`) storing serialized `StateSnapshot`s (KV + Gated DeltaNet + PLE + QSA + MTP state) across all execution modes (`0`-byte DART pressure), supporting exact-boundary reuse for hybrid recurrent models and partial-prefix reuse for pure-attention models.
+_Avoid_: KV cache pool, prompt cache hack
 
 **`cinder-stat`**:
 The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
 _Avoid_: GPU monitor, metrics tool
 
 **Dock Telemetry Agent**:
-The zero-dependency Python collector (`tools/cinder_dock_agent.py`) that aggregates macOS host stats, `cinderd` GPU telemetry, and `loom-serve` `/v1/status` + `/metrics` into Negent Console v1 metrics with bounded mDNS failover.
+The zero-dependency Python collector (`tools/cinder_dock_agent.py`) that aggregates macOS host stats, `cinderd` GPU telemetry, and `loom-serve` or `cinder-serve` `/v1/status` + `/metrics` into Negent Console v1 metrics with bounded mDNS failover.
 _Avoid_: Dashboard service, metrics daemon
 
 ## Invariants
