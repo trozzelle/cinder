@@ -78,7 +78,7 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, uint32_t n_l
 			if (l >= n_layers)
 				return;
 		}
-		per_layer[static_cast<size_t>(l)] += tv.nbytes;
+		per_layer[static_cast<size_t>(l)] += tv.total_nbytes();
 	});
 	return per_layer;
 }
@@ -96,7 +96,7 @@ uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
 		const std::string pfx = "blk." + std::to_string(l) + ".";
 		for (const char *suf : kExpSuffixes) {
 			if (const TensorView *tv = store.find_tensor(pfx + suf))
-				total += tv->nbytes;
+				total += tv->total_nbytes();
 		}
 	}
 	return total;
@@ -120,16 +120,16 @@ uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &
 
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
 		if (name == "output.weight") {
-			bytes += tv.nbytes;
+			bytes += tv.total_nbytes();
 			has_output = true;
 		} else if (name == "token_embd.weight") {
-			emb_bytes = tv.nbytes;
+			emb_bytes = tv.total_nbytes();
 		} else if (name == "output_norm.weight") {
-			bytes += tv.nbytes;
+			bytes += tv.total_nbytes();
 		} else if (want_mhc &&
 			   (name.compare(0u, 10u, "output_hc_") == 0 ||
 			    name.compare(0u, 8u, "hc_head_") == 0)) {
-			bytes += tv.nbytes;
+			bytes += tv.total_nbytes();
 		}
 	});
 	if (!has_output && cfg.tied_embeddings && !has_embed)
@@ -316,7 +316,7 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 				cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len);
 			if (hip_has_embed) {
 				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-					fixed_bytes += emb->nbytes;
+					fixed_bytes += emb->total_nbytes();
 			}
 			if (hip_has_head)
 				fixed_bytes += estimate_head_weight_bytes(store, cfg, hip_has_embed);
@@ -431,7 +431,7 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	if (first_is_hip) {
 		uint64_t fixed_bytes = scratch_bytes;
 		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			fixed_bytes += emb->nbytes;
+			fixed_bytes += emb->total_nbytes();
 
 		if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes) {
 			const uint32_t bw_cap = static_cast<uint32_t>(
@@ -501,7 +501,7 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 				uint64_t trunk_fixed = estimate_scratch_vram_bytes(
 					cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
 				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-					trunk_fixed += emb->nbytes;
+					trunk_fixed += emb->total_nbytes();
 				trunk_fixed += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
 
 				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);

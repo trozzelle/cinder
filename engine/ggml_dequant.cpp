@@ -223,56 +223,6 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 		return;
 	}
 
-	case GgmlType::MLX_Q4_G32:
-	case GgmlType::MLX_Q4_G64:
-	case GgmlType::MLX_Q4_G128: {
-		const uint32_t gs = ggml_block_size(type);
-		const size_t blk_bytes = ggml_type_size(type);
-		const uint32_t n_words = gs / 8u;
-		const uint64_t nb = ne0 / gs;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * blk_bytes;
-			float sc = 0.0f, bi = 0.0f;
-			std::memcpy(&sc, blk, 4u);
-			std::memcpy(&bi, blk + 4u, 4u);
-			float *dst = out + b * gs;
-			for (uint32_t w = 0; w < n_words; w++) {
-				uint32_t word = 0u;
-				std::memcpy(&word, blk + 8u + w * 4u, 4u);
-				for (uint32_t j = 0; j < 8u; j++) {
-					uint32_t q = (word >> (j * 4u)) & 0xFu;
-					dst[w * 8u + j] = std::fmaf(static_cast<float>(q), sc, bi);
-				}
-			}
-		}
-		return;
-	}
-
-	case GgmlType::MLX_Q8_G32:
-	case GgmlType::MLX_Q8_G64:
-	case GgmlType::MLX_Q8_G128: {
-		const uint32_t gs = ggml_block_size(type);
-		const size_t blk_bytes = ggml_type_size(type);
-		const uint32_t n_words = gs / 4u;
-		const uint64_t nb = ne0 / gs;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * blk_bytes;
-			float sc = 0.0f, bi = 0.0f;
-			std::memcpy(&sc, blk, 4u);
-			std::memcpy(&bi, blk + 4u, 4u);
-			float *dst = out + b * gs;
-			for (uint32_t w = 0; w < n_words; w++) {
-				uint32_t word = 0u;
-				std::memcpy(&word, blk + 8u + w * 4u, 4u);
-				for (uint32_t j = 0; j < 4u; j++) {
-					uint32_t q = (word >> (j * 8u)) & 0xFFu;
-					dst[w * 4u + j] = std::fmaf(static_cast<float>(q), sc, bi);
-				}
-			}
-		}
-		return;
-	}
-
 	default:
 		std::memset(out, 0, static_cast<size_t>(ne0) * sizeof(float));
 		return;
