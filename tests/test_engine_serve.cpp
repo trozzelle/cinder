@@ -1102,11 +1102,17 @@ void test_loopback_http_server(const fs::path &model_dir)
 
 	std::string r_st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
 	CHECK(r_st.find("200 OK") != std::string::npos &&
-	      http_body(r_st).find("\"cinder\"") != std::string::npos, "/v1/status check");
+	      http_body(r_st).find("\"cinder\"") != std::string::npos &&
+	      http_body(r_st).find("\"kv_pool\"") != std::string::npos, "/v1/status check");
 	std::string r_m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
 	CHECK(r_m.find("200 OK") != std::string::npos &&
 	      r_m.find("cinder_serve_output_tokens_total") != std::string::npos &&
-	      r_m.find("cinder_serve_prefix_cache_hits_total") != std::string::npos, "/metrics check");
+	      r_m.find("cinder_serve_prefix_cache_hits_total") != std::string::npos &&
+	      r_m.find("cinder_serve_kv_blocks_total") != std::string::npos &&
+	      r_m.find("cinder_serve_kv_blocks_used") != std::string::npos &&
+	      r_m.find("cinder_serve_kv_blocks_warm") != std::string::npos &&
+	      r_m.find("cinder_serve_kv_shared_hits_total") != std::string::npos &&
+	      r_m.find("cinder_serve_kv_preemptions_total") != std::string::npos, "/metrics check");
 
 	/* 10. Clean fast stop() even while an idle client socket is still open */
 	int idle_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1845,6 +1851,108 @@ void test_batched_stop_under_active_load(const fs::path &model_dir)
 		    static_cast<long long>(stop_ms));
 }
 
+void test_serve_kv_pool_quant_and_enospc(const fs::path &model_dir, bool cpu_only)
+{
+	ServerOptions sopts;
+	sopts.host                      = "127.0.0.1";
+	sopts.port                      = 0u;
+	sopts.model_alias               = "kv-q8-qwen35";
+	sopts.engine.model_path         = model_dir.string();
+	sopts.engine.mode               = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+	sopts.engine.context_len        = 128u;
+	sopts.engine.max_tokens         = 8u;
+	sopts.engine.max_batch_size     = 2u;
+	sopts.engine.kv_type_k          = KvCacheType::Q8_0;
+	sopts.engine.kv_type_v          = KvCacheType::Q8_0;
+	sopts.engine.kv_pool_tokens     = 32u; /* 2 blocks */
+	sopts.engine.prefix_cache_slots = 0u;
+	sopts.reasoning_format          = ReasoningFormat::None;
+
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(sopts, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+
+	/* 1. Validate /v1/status cinder.kv_pool schema */
+	{
+		std::string r_st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_st.find("200 OK") != std::string::npos, "kv_pool /v1/status 200");
+		JsonValue root;
+		CHECK(json_parse(http_body(r_st), root, &err) == 0 && root.is_object(), "kv_pool status JSON");
+		const JsonValue *data = root.find("data");
+		CHECK(data && data->is_array() && !data->as_array().empty(), "kv_pool status data");
+		const JsonValue *cobj = data->as_array()[0].find("cinder");
+		CHECK(cobj && cobj->is_object(), "kv_pool status cinder");
+		const JsonValue *kv = cobj->find("kv_pool");
+		CHECK(kv && kv->is_object(), "cinder.kv_pool object missing");
+		CHECK(kv->find("block_size") && kv->find("block_size")->as_int(-1) == 16, "block_size==16");
+		CHECK(kv->find("total_blocks") && kv->find("total_blocks")->as_int(-1) == 2, "total_blocks==2");
+		CHECK(kv->find("used_blocks") && kv->find("used_blocks")->as_int(-1) == 0, "used_blocks==0");
+		CHECK(kv->find("warm_blocks") && kv->find("warm_blocks")->as_int(-1) == 0, "warm_blocks==0");
+		CHECK(kv->find("free_blocks") && kv->find("free_blocks")->as_int(-1) == 2, "free_blocks==2");
+		CHECK(kv->find("shared_block_hits") && kv->find("shared_block_hits")->as_int(-1) == 0, "shared_hits==0");
+		CHECK(kv->find("block_evictions") && kv->find("block_evictions")->as_int(-1) == 0, "evictions==0");
+		CHECK(kv->find("preemptions") && kv->find("preemptions")->as_int(-1) == 0, "preemptions==0");
+		CHECK(kv->find("kv_type_k") && kv->find("kv_type_k")->as_string() == "q8_0", "kv_type_k==q8_0");
+		CHECK(kv->find("kv_type_v") && kv->find("kv_type_v")->as_string() == "q8_0", "kv_type_v==q8_0");
+	}
+
+	/* 2. Validate /metrics emits all 5 cinder_serve_kv_* lines */
+	{
+		std::string r_m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_m.find("200 OK") != std::string::npos, "kv /metrics 200");
+		CHECK(r_m.find("cinder_serve_kv_blocks_total 2\n") != std::string::npos, "kv_blocks_total");
+		CHECK(r_m.find("cinder_serve_kv_blocks_used 0\n") != std::string::npos, "kv_blocks_used");
+		CHECK(r_m.find("cinder_serve_kv_blocks_warm 0\n") != std::string::npos, "kv_blocks_warm");
+		CHECK(r_m.find("cinder_serve_kv_shared_hits_total 0\n") != std::string::npos, "kv_shared_hits");
+		CHECK(r_m.find("cinder_serve_kv_preemptions_total 0\n") != std::string::npos, "kv_preemptions");
+	}
+
+	/* 3. Streaming Q8_0 completion end-to-end */
+	{
+		std::string body =
+			R"({"model":"kv-q8-qwen35","messages":[{"role":"user","content":"abcd"}],"max_tokens":4,"temperature":0,"stream":true})";
+		std::string resp = http_request(
+			port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(body.size()) + "\r\n\r\n" + body);
+		CHECK(resp.rfind("HTTP/1.1 200 OK", 0) == 0 &&
+		      resp.find("text/event-stream") != std::string::npos &&
+		      resp.find("data: [DONE]") != std::string::npos,
+		      "Q8_0 streaming chat completion must succeed");
+	}
+
+	/* 4. Oversized prompt exceeding tight kv_pool_tokens (40 tokens > 32) maps to HTTP 400 */
+	{
+		const std::string long_prompt(40u, 'a');
+		std::string cmp_body =
+			"{\"model\":\"kv-q8-qwen35\",\"prompt\":\"" + long_prompt +
+			"\",\"max_tokens\":4,\"temperature\":0,\"stream\":true}";
+		std::string r_cmp = http_request(
+			port,
+			"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(cmp_body.size()) + "\r\n\r\n" + cmp_body);
+		CHECK(r_cmp.rfind("HTTP/1.1 400 Bad Request", 0) == 0 &&
+		      http_body(r_cmp).find("\"invalid_request_error\"") != std::string::npos,
+		      "/v1/completions oversized prompt must map -ENOSPC to HTTP 400 invalid_request_error");
+
+		std::string chat_body =
+			"{\"model\":\"kv-q8-qwen35\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+			long_prompt + "\"}],\"max_tokens\":4,\"temperature\":0}";
+		std::string r_chat = http_request(
+			port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(chat_body.size()) + "\r\n\r\n" + chat_body);
+		CHECK(r_chat.rfind("HTTP/1.1 400 Bad Request", 0) == 0 &&
+		      http_body(r_chat).find("\"invalid_request_error\"") != std::string::npos,
+		      "/v1/chat/completions oversized prompt must map -ENOSPC to HTTP 400 invalid_request_error");
+	}
+
+	srv.stop();
+	std::printf("[PASS] serve_kv_pool_quant_and_enospc (%s): /v1/status + /metrics + Q8_0 SSE + 400 -ENOSPC ok\n",
+		    cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1871,6 +1979,9 @@ int main(int argc, char **argv)
 	test_loopback_concurrent_batch_sse(q35_dir, cpu_only);
 	test_batched_backpressure_and_queued_cancel(q35_dir);
 	test_batched_stop_under_active_load(q35_dir);
+	test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/true);
+	if (!cpu_only)
+		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 
 	fs::remove_all(tmp_dir);
 

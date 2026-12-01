@@ -3451,6 +3451,402 @@ void test_sampling_edge_cases()
 	std::printf("[PASS] sampling_edge_cases: temps/null/+Inf/NaN/-Inf/top_k/top_p/subnormal ok\n");
 }
 
+void test_batch_cow_prefix_sharing(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1401u, 2u, 2u, false, 4u, 32u));
+	const ExecMode mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	/* Shared 48-token prefix (3 full 16-token blocks) + 4 distinct tail tokens each */
+	std::vector<int32_t> shared_pfx(48u);
+	for (uint32_t i = 0u; i < 48u; i++)
+		shared_pfx[i] = static_cast<int32_t>(3u + (i % 37u));
+
+	std::vector<std::vector<int32_t>> prompts(4u);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		prompts[r] = shared_pfx;
+		prompts[r].push_back(static_cast<int32_t>(10u + r * 3u));
+		prompts[r].push_back(static_cast<int32_t>(11u + r * 3u));
+		prompts[r].push_back(static_cast<int32_t>(12u + r * 3u));
+		prompts[r].push_back(static_cast<int32_t>(13u + r * 3u));
+	}
+	constexpr uint32_t kGen = 8u;
+
+	/* Solo reference runs */
+	std::vector<std::vector<int32_t>> ref_ids(4u);
+	{
+		EngineOptions ro{};
+		ro.mode               = mode;
+		ro.model_path         = tmp.path();
+		ro.context_len        = 128u;
+		ro.prefill_chunk      = 64u;
+		ro.temperature        = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 4u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0, err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	/* 4 concurrent requests in ContinuousBatcher sharing 3 full blocks in VRAM */
+	EngineOptions bo{};
+	bo.mode               = mode;
+	bo.model_path         = tmp.path();
+	bo.context_len        = 128u;
+	bo.prefill_chunk      = 64u;
+	bo.temperature        = 0.0f;
+	bo.max_batch_size     = 4u;
+	bo.prefix_cache_slots = 0u; /* pure in-VRAM CoW without host-RAM PrefixCache */
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+	std::vector<RunStats> stats(4u);
+	std::vector<bool>     done(4u, false);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[r];
+		item.req.max_tokens = kGen;
+		item.on_done = [&, r](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "CoW batch request failed");
+			stats[r] = st;
+			done[r]  = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "CoW submit");
+	}
+
+	uint32_t guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 512u) {}
+	CHECK(guard < 512u, "CoW batcher did not converge");
+
+	for (uint32_t r = 0u; r < 4u; r++) {
+		CHECK(done[r], "CoW request did not finish");
+		CHECK(stats[r].generated_ids == ref_ids[r], "CoW greedy tokens diverged from solo ref");
+	}
+	const KvPoolRuntimeStats kvs = eng.kv_pool_stats();
+	CHECK(kvs.pool.shared_block_hits >= 9u,
+	      "expected >= 9 in-VRAM CoW shared_block_hits across 4 requests x 3 prefix blocks");
+	CHECK(kvs.pool.used_blocks == 0u, "immediate block reclamation must leave used_blocks == 0 after finish");
+	CHECK(kvs.pool.warm_blocks >= 3u, "sealed prefix blocks must remain in Warm LRU after finish");
+
+	std::printf("[PASS] batch_cow_prefix_sharing (%s): shared_hits=%llu warm=%u used=%u\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(kvs.pool.shared_block_hits),
+		    kvs.pool.warm_blocks, kvs.pool.used_blocks);
+}
+
+void test_batch_forced_preemption(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1402u, 2u, 2u, false, 4u, 32u));
+	const ExecMode mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	/* 4 distinct 24-token prompts generating 20 tokens each (44 tokens = 3 blocks each -> 12 > 6) */
+	std::vector<std::vector<int32_t>> prompts(4u);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		prompts[r].resize(24u);
+		for (uint32_t i = 0u; i < 24u; i++)
+			prompts[r][i] = static_cast<int32_t>(3u + ((i * 7u + r * 11u + 1u) % 40u));
+	}
+	constexpr uint32_t kGen = 20u;
+
+	std::vector<std::vector<int32_t>> ref_ids(4u);
+	{
+		EngineOptions ro{};
+		ro.mode               = mode;
+		ro.model_path         = tmp.path();
+		ro.context_len        = 128u;
+		ro.prefill_chunk      = 32u;
+		ro.temperature        = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 4u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0, err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	EngineOptions bo{};
+	bo.mode               = mode;
+	bo.model_path         = tmp.path();
+	bo.context_len        = 128u;
+	bo.prefill_chunk      = 32u;
+	bo.temperature        = 0.0f;
+	bo.max_batch_size     = 4u;
+	bo.kv_pool_tokens     = 96u; /* 6 blocks total across 4 slots */
+	bo.prefix_cache_slots = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(bo, &err) == 0, err.c_str());
+	CHECK(eng.kv_pool_stats().pool.total_blocks == 6u, "expected 6 blocks for kv_pool_tokens=96");
+
+	std::vector<RunStats> stats(4u);
+	std::vector<bool>     done(4u, false);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[r];
+		item.req.max_tokens = kGen;
+		item.on_done = [&, r](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "preemption batch request failed");
+			stats[r] = st;
+			done[r]  = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "preempt submit");
+	}
+
+	uint32_t guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 1024u) {}
+	CHECK(guard < 1024u, "forced preemption batcher did not converge");
+
+	for (uint32_t r = 0u; r < 4u; r++) {
+		CHECK(done[r], "forced preemption request did not finish");
+		CHECK(stats[r].generated_ids == ref_ids[r],
+		      "forced preemption greedy tokens diverged from solo ref");
+	}
+	const KvPoolRuntimeStats kvs = eng.kv_pool_stats();
+	CHECK(kvs.preemptions >= 1u, "expected >= 1 KV preemption under tight 96-token pool");
+	CHECK(kvs.pool.used_blocks == 0u, "used_blocks must return to 0 after all requests finish");
+
+	std::printf("[PASS] batch_forced_preemption (%s): preemptions=%llu 4/4 exact greedy parity\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(kvs.preemptions));
+}
+
+void test_batch_preempt_cancelled(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1403u, 2u, 2u, false, 4u, 32u));
+	const ExecMode mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	std::vector<std::vector<int32_t>> prompts(3u);
+	for (uint32_t r = 0u; r < 3u; r++) {
+		prompts[r].resize(24u);
+		for (uint32_t i = 0u; i < 24u; i++)
+			prompts[r][i] = static_cast<int32_t>(4u + ((i * 5u + r * 13u) % 39u));
+	}
+	constexpr uint32_t kGen = 20u;
+
+	std::vector<std::vector<int32_t>> ref_ids(2u);
+	{
+		EngineOptions ro{};
+		ro.mode               = mode;
+		ro.model_path         = tmp.path();
+		ro.context_len        = 128u;
+		ro.prefill_chunk      = 32u;
+		ro.temperature        = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 2u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0, err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	EngineOptions bo{};
+	bo.mode               = mode;
+	bo.model_path         = tmp.path();
+	bo.context_len        = 128u;
+	bo.prefill_chunk      = 32u;
+	bo.temperature        = 0.0f;
+	bo.max_batch_size     = 3u;
+	bo.kv_pool_tokens     = 64u; /* 4 blocks total: 3rd prompt (slot 2) will be preempted */
+	bo.prefix_cache_slots = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+	std::atomic<bool> cancel_2{false};
+	std::vector<RunStats> stats(3u);
+	std::vector<bool>     done(3u, false);
+	for (uint32_t r = 0u; r < 3u; r++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[r];
+		item.req.max_tokens = kGen;
+		if (r == 2u)
+			item.req.cancel_flag = &cancel_2;
+		item.on_done = [&, r](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "preempt-cancel request rc");
+			stats[r] = st;
+			done[r]  = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "preempt-cancel submit");
+	}
+
+	bool cancelled_while_preempted = false;
+	uint32_t guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 512u) {
+		if (!cancelled_while_preempted &&
+		    eng.kv_pool_stats().preemptions >= 1u &&
+		    eng.batch_status().pending_slots >= 1u && !done[2]) {
+			cancel_2.store(true, std::memory_order_relaxed);
+			cancelled_while_preempted = true;
+			/* Next step must immediately sweep slot 2 out of preempted_ */
+			(void)eng.step_batch(&err);
+			CHECK(done[2] && stats[2].cancelled,
+			      "preempted request must complete immediately as cancelled on next sweep");
+		}
+	}
+	CHECK(cancelled_while_preempted, "test must observe preemption before cancelling");
+	CHECK(done[0] && done[1] && done[2], "all requests must complete");
+	CHECK(stats[2].cancelled, "slot 2 must be marked cancelled");
+	CHECK(!stats[0].cancelled && stats[0].generated_ids == ref_ids[0], "slot 0 greedy parity");
+	CHECK(!stats[1].cancelled && stats[1].generated_ids == ref_ids[1], "slot 1 greedy parity");
+	CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "used_blocks must be 0 after drain");
+
+	std::printf("[PASS] batch_preempt_cancelled (%s): preemptions=%llu cancelled-in-preempted ok\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(eng.kv_pool_stats().preemptions));
+}
+
+void test_batch_layersplit_hybrid_preemption(bool cpu_only)
+{
+	/* Hybrid Qwen35: layer 0 = DeltaNet linear (primary), layer 1 = FullAttention (secondary) */
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 1404u, 2u, 2u, false, 4u, 32u));
+
+	std::vector<std::vector<int32_t>> prompts(4u);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		prompts[r].resize(24u);
+		for (uint32_t i = 0u; i < 24u; i++)
+			prompts[r][i] = static_cast<int32_t>(3u + ((i * 9u + r * 7u + 2u) % 40u));
+	}
+	constexpr uint32_t kGen = 20u;
+
+	EngineOptions base{};
+	base.mode               = ExecMode::LayerSplit;
+	base.model_path         = tmp.path();
+	base.split_layer        = 1u;
+	base.first_gpu          = GpuChoice::Cpu;
+	base.second_gpu         = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	base.wire_f32           = true;
+	base.context_len        = 128u;
+	base.prefill_chunk      = 32u;
+	base.temperature        = 0.0f;
+	base.prefix_cache_slots = 0u;
+
+	std::vector<std::vector<int32_t>> ref_ids(4u);
+	{
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(base, &err) == 0, err.c_str());
+		for (uint32_t r = 0u; r < 4u; r++) {
+			RunStats st{};
+			CHECK(reng.generate(prompts[r], kGen, st, nullptr, &err) == 0, err.c_str());
+			ref_ids[r] = st.generated_ids;
+		}
+	}
+
+	EngineOptions bo = base;
+	bo.max_batch_size = 4u;
+	bo.kv_pool_tokens = 96u; /* 6 blocks total across 4 hybrid LayerSplit slots */
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(bo, &err) == 0, err.c_str());
+	CHECK(eng.kv_pool_stats().pool.total_blocks == 6u, "LayerSplit hybrid pool blocks == 6");
+
+	std::vector<RunStats> stats(4u);
+	std::vector<bool>     done(4u, false);
+	for (uint32_t r = 0u; r < 4u; r++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[r];
+		item.req.max_tokens = kGen;
+		item.on_done = [&, r](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "LayerSplit hybrid preemption request failed");
+			stats[r] = st;
+			done[r]  = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "LS hybrid submit");
+	}
+
+	uint32_t guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 1024u) {}
+	CHECK(guard < 1024u, "LayerSplit hybrid preemption did not converge");
+
+	for (uint32_t r = 0u; r < 4u; r++) {
+		CHECK(done[r], "LS hybrid request did not finish");
+		CHECK(stats[r].generated_ids == ref_ids[r],
+		      "LayerSplit hybrid preemption greedy tokens diverged from solo ref");
+	}
+	const KvPoolRuntimeStats kvs = eng.kv_pool_stats();
+	CHECK(kvs.preemptions >= 1u, "expected >= 1 preemption in LayerSplit hybrid test");
+	CHECK(kvs.pool.used_blocks == 0u, "LayerSplit hybrid used_blocks must be 0 after drain");
+
+	std::printf("[PASS] batch_layersplit_hybrid_preemption (%s): preemptions=%llu 4/4 exact greedy parity\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(kvs.preemptions));
+}
+
+void test_batch_oversized_prompt_enospc(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1405u, 2u, 2u, false, 4u, 32u));
+	EngineOptions bo{};
+	bo.mode               = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+	bo.model_path         = tmp.path();
+	bo.context_len        = 128u;
+	bo.prefill_chunk      = 32u;
+	bo.temperature        = 0.0f;
+	bo.max_batch_size     = 2u;
+	bo.kv_pool_tokens     = 32u; /* 2 blocks total */
+	bo.prefix_cache_slots = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(bo, &err) == 0, err.c_str());
+
+	/* 40-token prompt needs 3 blocks > 2 total_blocks -> immediate -ENOSPC */
+	int bad_rc = 0;
+	std::string bad_err;
+	bool bad_done = false;
+	{
+		BatchSubmitItem item{};
+		item.req.prompt_ids.assign(40u, 5);
+		item.req.max_tokens = 4u;
+		item.on_done = [&](int rc, const RunStats &, const std::string &e) {
+			bad_rc   = rc;
+			bad_err  = e;
+			bad_done = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "oversized submit");
+	}
+	uint32_t guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 64u) {}
+	CHECK(bad_done && bad_rc == -ENOSPC && bad_err.find("kv-pool-tokens") != std::string::npos,
+	      "oversized prompt must fail immediately with -ENOSPC");
+
+	/* Subsequent valid 20-token prompt (2 blocks <= 2) must still succeed */
+	int ok_rc = -1;
+	bool ok_done = false;
+	RunStats ok_st{};
+	{
+		BatchSubmitItem item{};
+		item.req.prompt_ids.assign(20u, 6);
+		item.req.max_tokens = 4u;
+		item.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			ok_rc   = rc;
+			ok_st   = st;
+			ok_done = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "followup submit");
+	}
+	guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 64u) {}
+	CHECK(ok_done && ok_rc == 0 && ok_st.generated_tokens == 4u,
+	      "subsequent valid prompt after -ENOSPC rejection must succeed");
+
+	std::printf("[PASS] batch_oversized_prompt_enospc (%s): -ENOSPC rejected & followup ok\n",
+		    cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -3473,6 +3869,11 @@ int main()
 	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/true);
 	test_batcher_sampling_and_boundaries(/*cpu_only=*/true);
 	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/true);
+	test_batch_cow_prefix_sharing(/*cpu_only=*/true);
+	test_batch_forced_preemption(/*cpu_only=*/true);
+	test_batch_preempt_cancelled(/*cpu_only=*/true);
+	test_batch_layersplit_hybrid_preemption(/*cpu_only=*/true);
+	test_batch_oversized_prompt_enospc(/*cpu_only=*/true);
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	cinder_metal_ctx_t *mctx = nullptr;
@@ -3497,6 +3898,11 @@ int main()
 	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/false);
 	test_batcher_sampling_and_boundaries(/*cpu_only=*/false);
 	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/false);
+	test_batch_cow_prefix_sharing(/*cpu_only=*/false);
+	test_batch_forced_preemption(/*cpu_only=*/false);
+	test_batch_preempt_cancelled(/*cpu_only=*/false);
+	test_batch_layersplit_hybrid_preemption(/*cpu_only=*/false);
+	test_batch_oversized_prompt_enospc(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

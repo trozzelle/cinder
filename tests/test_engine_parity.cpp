@@ -23,6 +23,7 @@
  */
 
 #include "backend.h"
+#include "cli_options.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
@@ -2613,6 +2614,111 @@ static void test_auto_placement_and_invalidation()
 
 		std::printf("[PASS] multi-slot VRAM scaling (fwd=%u/%u/%u rev=%u/%u/%u exp=%u/%u/%u)\n",
 			    sp_b1, sp_b4, sp_b8, rev_b1, rev_b4, rev_b8, exp_b1, exp_b4, exp_b8);
+
+		/* Stage 2b.4: paged F16 / Q8_0 / Q4_0 + --kv-pool-tokens auto-placement sanity */
+		{
+			EngineOptions kv_opt = opt_fwd;
+			kv_opt.hip_vram_budget_gb = 3.0f; /* 2.70 GB budget */
+			kv_opt.context_len        = 8192u;
+			kv_opt.max_batch_size     = 8u;   /* F16 KV = 1 GiB/layer -> tight */
+
+			kv_opt.kv_type_k = KvCacheType::F16;
+			kv_opt.kv_type_v = KvCacheType::F16;
+			const uint32_t sp_f16 = resolve_split_layer(g, big_cfg, kv_opt);
+
+			kv_opt.kv_type_k = KvCacheType::Q8_0;
+			kv_opt.kv_type_v = KvCacheType::Q8_0;
+			const uint32_t sp_q8 = resolve_split_layer(g, big_cfg, kv_opt);
+
+			kv_opt.kv_type_k = KvCacheType::Q4_0;
+			kv_opt.kv_type_v = KvCacheType::Q4_0;
+			const uint32_t sp_q4 = resolve_split_layer(g, big_cfg, kv_opt);
+
+			if (!(sp_f16 < sp_q8 && sp_q8 < sp_q4)) {
+				fail("paged KV quantization auto-placement expected sp_f16 < sp_q8 < sp_q4, got " +
+				     std::to_string(sp_f16) + "/" + std::to_string(sp_q8) + "/" +
+				     std::to_string(sp_q4));
+			}
+
+			EngineOptions kv_capped = opt_fwd;
+			kv_capped.hip_vram_budget_gb = 3.0f;
+			kv_capped.context_len        = 8192u;
+			kv_capped.max_batch_size     = 8u;
+			kv_capped.kv_type_k          = KvCacheType::F16;
+			kv_capped.kv_type_v          = KvCacheType::F16;
+			kv_capped.kv_pool_tokens     = 8192u; /* cap pool to 1x ctx instead of 8x */
+			const uint32_t sp_cap = resolve_split_layer(g, big_cfg, kv_capped);
+			if (sp_cap <= sp_f16) {
+				fail("explicit tight kv_pool_tokens should fit more HIP layers than full 8x F16: " +
+				     std::to_string(sp_cap) + " vs " + std::to_string(sp_f16));
+			}
+
+			/* CLI flag parsing for --kv-type, --kv-type-k, --kv-type-v, --kv-pool-tokens */
+			KvCacheType parsed{};
+			if (!cli::parse_kv_type("f16", parsed) || parsed != KvCacheType::F16 ||
+			    !cli::parse_kv_type("q8_0", parsed) || parsed != KvCacheType::Q8_0 ||
+			    !cli::parse_kv_type("q4_0", parsed) || parsed != KvCacheType::Q4_0 ||
+			    cli::parse_kv_type("fp8", parsed) || cli::parse_kv_type("", parsed)) {
+				fail("cli::parse_kv_type validation failed");
+			}
+
+			auto parse_args = [](std::vector<std::string> args, EngineOptions &out) -> int {
+				std::vector<char *> argv;
+				argv.reserve(args.size());
+				for (auto &s : args)
+					argv.push_back(s.data());
+				cli::EngineCliState st{};
+				for (int i = 1; i < static_cast<int>(argv.size()); i++) {
+					int rc = cli::try_parse_engine_flag(
+						static_cast<int>(argv.size()), argv.data(), i, out, st);
+					if (rc <= 0)
+						return rc;
+				}
+				return 1;
+			};
+
+			EngineOptions o1{};
+			if (parse_args({"prog", "--kv-type", "q8_0", "--kv-type-v", "f16", "--kv-pool-tokens", "4096"}, o1) != 1 ||
+			    o1.kv_type_k != KvCacheType::Q8_0 || o1.kv_type_v != KvCacheType::F16 ||
+			    o1.kv_pool_tokens != 4096u) {
+				fail("CLI --kv-type + --kv-type-v + --kv-pool-tokens parsing failed");
+			}
+
+			EngineOptions o2{};
+			if (parse_args({"prog", "--kv-type-k", "q4_0", "--kv-type", "q8_0"}, o2) != 1 ||
+			    o2.kv_type_k != KvCacheType::Q4_0 || o2.kv_type_v != KvCacheType::Q8_0) {
+				fail("CLI order-independent --kv-type-k + --kv-type override failed");
+			}
+
+			EngineOptions o3{};
+			if (parse_args({"prog", "--kv-type", "q4_0", "--kv-type", "f16"}, o3) != 1 ||
+			    o3.kv_type_k != KvCacheType::F16 || o3.kv_type_v != KvCacheType::F16) {
+				fail("CLI repeated --kv-type last-wins parsing failed");
+			}
+
+			EngineOptions obad{};
+			if (parse_args({"prog", "--kv-type", "invalid"}, obad) != -1 ||
+			    parse_args({"prog", "--kv-type-k", "q5_0"}, obad) != -1 ||
+			    parse_args({"prog", "--kv-type-v", "bad"}, obad) != -1 ||
+			    parse_args({"prog", "--kv-pool-tokens", "-5"}, obad) != -1) {
+				fail("CLI invalid KV flags must return -1");
+			}
+
+			/* Reject quantized KV on head_dim % 32 != 0 with -EINVAL */
+			ScopedFile odd_sf(write_synthetic_odd_kv_llama(9099u));
+			EngineOptions odd_q{};
+			odd_q.mode       = ExecMode::SingleCpu;
+			odd_q.model_path = odd_sf.path;
+			odd_q.kv_type_k  = KvCacheType::Q8_0;
+			odd_q.kv_type_v  = KvCacheType::F16;
+			DualGpuEngine odd_eng;
+			std::string odd_err;
+			if (odd_eng.init(odd_q, &odd_err) != -EINVAL)
+				fail("DualGpuEngine::init expected -EINVAL for Q8_0 on head_dim % 32 != 0");
+
+			std::printf("[PASS] stage2b4 CLI & paged quant auto-placement (f16=%u q8=%u q4=%u cap=%u)\n",
+				    sp_f16, sp_q8, sp_q4, sp_cap);
+		}
 	}
 
 	/* 2. CpuRefBackend h_nextn_tokens_ invalidation on embed_tokens after final_norm_and_lm_head */
