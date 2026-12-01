@@ -659,6 +659,7 @@ void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 	const std::vector<int32_t> p1 = {5, 14, 27, 9};
 	const uint32_t V = cfg.vocab_size;
 
+	uint32_t remote_hits_slot = 0u;
 	auto run_split_slot = [&](uint32_t s, const std::vector<int32_t> &toks, uint32_t pos) {
 		const uint32_t n = static_cast<uint32_t>(toks.size());
 		CHECK(pri->set_ple_tokens_slot(s, toks.data(), pos, n) == 0, "split slot ple");
@@ -670,6 +671,7 @@ void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 				      sh.buf(), in_off, route_off, true, &rem) == 0,
 			      "split begin slot");
 			if (rem > 0u) {
+				remote_hits_slot += rem;
 				CHECK(sec->run_moe_experts_from_shared(
 					      l, n, sh.buf(), in_off, route_off, out_off, true) == 0,
 				      "sec remote slot");
@@ -704,6 +706,7 @@ void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 	      mono->run_layer_range_batched(0u, cfg.n_layers, dec_items, 2u) == 0 &&
 	      mono->final_norm_and_lm_head(2u, false, mono_lg.data()) == 0, "mono batched dec");
 
+	uint32_t remote_hits_batched = 0u;
 	CHECK(pri->set_ple_tokens_batched(dec_items, dec_toks, 2u) == 0 &&
 	      pri->embed_tokens(dec_toks, 2u) == 0, "split batched embed");
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
@@ -713,6 +716,7 @@ void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 			      sh.buf(), in_off, route_off, true, &rem) == 0,
 		      "split begin batched");
 		if (rem > 0u) {
+			remote_hits_batched += rem;
 			CHECK(sec->run_moe_experts_from_shared(
 				      l, 2u, sh.buf(), in_off, route_off, out_off, true) == 0,
 			      "sec remote batched");
@@ -721,6 +725,10 @@ void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 		CHECK(pri->run_layer_split_moe_finish(l, 2u, sh.buf(), out_off, rem > 0u, true) == 0,
 		      "split finish batched");
 	}
+	CHECK(remote_hits_slot > 0u && remote_hits_batched > 0u,
+	      "split MoE test must exercise remote expert execution path (rem > 0)");
+	CHECK(pri->run_layer_split_moe_finish(cfg.n_layers - 1u, 2u, sh.buf(), out_off, false, true) == -EINVAL,
+	      "duplicate split_finish after completion must fail (state disarmed)");
 	CHECK(pri->final_norm_and_lm_head(2u, false, split_lg.data()) == 0, "split batched head");
 
 	float worst = 0.0f;
@@ -743,6 +751,11 @@ void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 	CHECK(pri->run_layer_split_moe_begin_batched(
 		      0u, arm_item, 1u, sec_sl.exp_start, sec_sl.exp_end,
 		      sh.buf(), in_off, route_off, true, &rem) == 0, "arm layer 0");
+	CHECK(pri->run_layer_split_moe_local(0u, 1u) == 0, "arm local layer 0");
+	CHECK(pri->run_layer_split_moe_finish(0u, 1u, sh.buf(), out_off + 2u, true, true) == -EINVAL,
+	      "unaligned wire_f32 out_offset must fail with -EINVAL");
+	CHECK(pri->run_layer_split_moe_finish(0u, 1u, sh.buf(), out_off + 1u, true, false) == -EINVAL,
+	      "unaligned f16 out_offset must fail with -EINVAL");
 
 	/* Now trigger failure with unaligned in_offset (2u with wire_f32=true) */
 	rem = 77u;
@@ -822,8 +835,8 @@ void test_cpu_qwen4exp_snapshot_and_chunked_prefill()
 	CHECK(be->restore_state_snapshot_slot(1u, trunc_snap) == -EINVAL,
 	      "truncated snapshot must fail with -EINVAL");
 
-	/* Partially invalid set_ple_tokens_batched (item 0 valid slot 1, item 1 OOB pos) must NOT mutate slot 1 */
-	const BatchItem bad_ple_items[2] = {{1u, 0u}, {1u, 64u}};
+	/* Partially invalid set_ple_tokens_batched (item 0 valid slot 1 at in-window pos, item 1 OOB pos) must NOT mutate slot 1 */
+	const BatchItem bad_ple_items[2] = {{1u, static_cast<uint32_t>(p1.size()) - 1u}, {1u, 64u}};
 	const int32_t   bad_ple_toks[2]  = {42, 43};
 	CHECK(be->set_ple_tokens_batched(bad_ple_items, bad_ple_toks, 2u) == -EINVAL,
 	      "partial-invalid set_ple_tokens_batched must reject before mutating slot 1");
@@ -1166,8 +1179,9 @@ void test_base_contract_defaults()
 	CHECK(d.set_ple_tokens_batched(nullptr, toks, 1u) == -EINVAL, "base ple null items");
 	CHECK(d.set_ple_tokens_batched(s0, nullptr, 1u) == -EINVAL, "base ple null toks");
 	CHECK(d.run_layer_range_batched(0u, 1u, nullptr, 1u) == -EINVAL, "base layer null items");
-	CHECK(d.run_layer_split_moe_begin_batched(0u, nullptr, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -EINVAL,
-	      "base split null items");
+	rem = 77u;
+	CHECK(d.run_layer_split_moe_begin_batched(0u, nullptr, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -EINVAL &&
+	      rem == 0u, "base split null items must zero out_remote_active");
 
 	/* n_items == 1 forwards via *_slot (slot 0 succeeds, slot 1 returns -ENOSYS) */
 	CHECK(d.set_ple_tokens_batched(s0, toks, 1u) == 0 && d.ple_calls == 1u &&
@@ -1183,10 +1197,11 @@ void test_base_contract_defaults()
 	rem = 0u;
 	CHECK(d.run_layer_split_moe_begin_batched(0u, s0, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == 0 &&
 	      d.split_calls == 1u && rem == 1u, "base split n==1 slot 0 forward");
-	CHECK(d.run_layer_split_moe_begin_batched(0u, s1, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -ENOSYS,
-	      "base split n==1 slot 1 -ENOSYS");
-	CHECK(d.run_layer_split_moe_begin_batched(0u, s2, 2u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -ENOSYS,
-	      "base split n==2 -ENOSYS");
+	CHECK(d.run_layer_split_moe_begin_batched(0u, s1, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -ENOSYS &&
+	      rem == 0u, "base split n==1 slot 1 -ENOSYS must zero out_remote_active");
+	rem = 1u;
+	CHECK(d.run_layer_split_moe_begin_batched(0u, s2, 2u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -ENOSYS &&
+	      rem == 0u, "base split n==2 -ENOSYS must zero out_remote_active");
 
 	/* validate_batch_items direct unit checks */
 	CHECK(validate_batch_items(nullptr, 0u, 4u, 64u, true) == 0, "vbi n==0");
@@ -1197,6 +1212,7 @@ void test_base_contract_defaults()
 	CHECK(validate_batch_items(s0, 1u, 0u, 64u, true) == -EINVAL, "vbi max_slots==0");
 	CHECK(validate_batch_items(s0, 1u, kMaxBatchSlots + 1u, 64u, true) == -EINVAL,
 	      "vbi max_slots>kMaxBatchSlots");
+	CHECK(validate_batch_items(s0, 1u, 4u, 0u, true) == -EINVAL, "vbi max_seq_len==0");
 	CHECK(validate_batch_items(s0, 1u, 4u, 7u, true) == -EINVAL, "vbi pos >= max_seq_len");
 
 	/* validate_state_snapshot_header MTP & prefix-truncation edge cases */
@@ -1224,7 +1240,7 @@ void test_base_contract_defaults()
 						     32u, 0u, out_hdr, copy_seq, mtp_copy, false) == 0 &&
 		      copy_seq == 12u && mtp_copy == 0u,
 		      "vsh slot > 0 restore must skip MTP when hdr.mtp_seq_len > max_seq_len");
-		/* MTP-only snapshot with hdr.mtp_seq_len=40 > max_seq_len=32: fails on slot 0, succeeds on slot > 0 */
+		/* MTP-only snapshot with hdr.mtp_seq_len=40 > max_seq_len=32: fails on slot 0, succeeds on slot > 0 only when restore_seq_len==0 */
 		StateSnapshotHeader in_hdr3{kSnapMagicCpu, 1u, 0u, 2u, 0u, 40u, 1u, 0u};
 		std::memcpy(s.payload.data(), &in_hdr3, sizeof(in_hdr3));
 		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
@@ -1233,7 +1249,10 @@ void test_base_contract_defaults()
 		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
 						     32u, 0u, out_hdr, copy_seq, mtp_copy, false) == 0 &&
 		      copy_seq == 0u && mtp_copy == 0u,
-		      "vsh slot > 0 MTP-only skips MTP cleanly");
+		      "vsh slot > 0 MTP-only skips MTP cleanly when restore_seq_len==0");
+		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
+						     32u, 5u, out_hdr, copy_seq, mtp_copy, false) == -EINVAL,
+		      "vsh slot > 0 MTP-only with restore_seq_len > 0 must fail");
 	}
 
 	std::printf("[PASS] base_contract_defaults_and_validate_batch_items\n");

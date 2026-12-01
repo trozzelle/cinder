@@ -57,7 +57,7 @@ inline int validate_batch_items(const BatchItem *items,
 {
 	if (n_items == 0u)
 		return 0;
-	if (!items || max_slots == 0u || max_slots > kMaxBatchSlots)
+	if (!items || max_slots == 0u || max_slots > kMaxBatchSlots || max_seq_len == 0u)
 		return -EINVAL;
 	if (require_unique_slots && n_items > max_slots)
 		return -EINVAL;
@@ -66,7 +66,7 @@ inline int validate_batch_items(const BatchItem *items,
 		const uint32_t sid = items[i].slot_id;
 		if (sid >= max_slots)
 			return -EINVAL;
-		if (max_seq_len > 0u && items[i].pos >= max_seq_len)
+		if (items[i].pos >= max_seq_len)
 			return -EINVAL;
 		if (require_unique_slots) {
 			const uint32_t bit = 1u << sid;
@@ -164,11 +164,11 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 			return -EINVAL;
 		if (has_mtp && restore_mtp && hdr.mtp_seq_len > 0u)
 			mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
-	} else if (has_mtp && hdr.mtp_seq_len > 0u) {
+	} else if (has_mtp && restore_mtp && hdr.mtp_seq_len > 0u) {
 		const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
 		if (want_mtp > hdr.mtp_seq_len)
 			return -EINVAL;
-		mtp_copy = restore_mtp ? want_mtp : 0u;
+		mtp_copy = want_mtp;
 	} else if (restore_seq_len > 0u) {
 		return -EINVAL;
 	}
@@ -416,7 +416,8 @@ public:
 	 *      router top-K. If any active expert falls in [remote_exp_start, remote_exp_end),
 	 *      writes normalized FFN input to shared@in_offset and MoeRouteHeader+ids+weights
 	 *      to shared@route_offset, setting *out_remote_active > 0. On dense layers
-	 *      (!is_moe), skips routing/shared writes, sets *out_remote_active = 0, and returns 0.
+	 *      (!is_moe), still validates shared/offsets, skips routing/shared writes, sets
+	 *      *out_remote_active = 0, and returns 0.
 	 *   2. In parallel:
 	 *      - secondary_->run_moe_experts_from_shared(): reads shared@in_offset & route_offset,
 	 *        executes its local [exp_start, exp_end) experts, writes partial sum to out_offset.
@@ -455,6 +456,8 @@ public:
 						   bool wire_f32,
 						   uint32_t *out_remote_active)
 	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
 		return (slot_id == 0u)
 			? run_layer_split_moe_begin(layer, pos, n_tokens,
 						    remote_exp_start, remote_exp_end,
@@ -473,11 +476,10 @@ public:
 						      bool wire_f32,
 						      uint32_t *out_remote_active)
 	{
-		if (n_items == 0u) {
-			if (out_remote_active)
-				*out_remote_active = 0u;
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		if (n_items == 0u)
 			return 0;
-		}
 		if (!items)
 			return -EINVAL;
 		if (n_items == 1u)

@@ -1412,98 +1412,71 @@ public:
 		auto &sstates = slot_states_[slot_id];
 		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
-		/* Pre-validate exact required payload byte length before mutating slot state */
-		size_t check_off = sizeof(hdr);
-		auto check_avail = [&](size_t stored_bytes) -> bool {
-			if (stored_bytes > snap.payload.size() - check_off)
-				return false;
-			check_off += stored_bytes;
-			return true;
-		};
-		for (size_t i = 0; i < layers_.size(); i++) {
-			const auto &lw = layers_[i];
-			const auto &st = sstates[i];
-			if (lw.kind == LayerKind::FullAttention) {
-				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
-				if (!check_avail(stored_kv) || !check_avail(stored_kv))
-					return -EINVAL;
-				if (lw.has_qsa && !st.idx_k_raw.empty()) {
-					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
-								  cfg_.indexer_head_dim * sizeof(float);
-					if (!check_avail(stored_idx))
+		auto walk_payload = [&](bool do_copy) -> int {
+			size_t off = sizeof(hdr);
+			auto step = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
+				if (stored_bytes > snap.payload.size() - off)
+					return false;
+				if (do_copy && copy_bytes > 0u && dst)
+					std::memcpy(dst, snap.payload.data() + off, copy_bytes);
+				off += stored_bytes;
+				return true;
+			};
+
+			for (size_t i = 0; i < layers_.size(); i++) {
+				const auto &lw = layers_[i];
+				auto &st = sstates[i];
+				if (lw.kind == LayerKind::FullAttention) {
+					const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+					const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
+					if (!step(st.k_cache.data(), copy_kv, stored_kv) ||
+					    !step(st.v_cache.data(), copy_kv, stored_kv))
+						return -EINVAL;
+					if (lw.has_qsa && !st.idx_k_raw.empty()) {
+						const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+									  cfg_.indexer_head_dim * sizeof(float);
+						const size_t copy_idx   = static_cast<size_t>(copy_seq) *
+									  cfg_.indexer_head_dim * sizeof(float);
+						if (!step(st.idx_k_raw.data(), copy_idx, stored_idx))
+							return -EINVAL;
+						if (do_copy && copy_seq > 0u)
+							update_qsa_kpool(lw, st, 0u, copy_seq);
+					}
+				} else {
+					const size_t conv_b = st.conv_state.size() * sizeof(float);
+					const size_t s_b    = st.delta_s.size() * sizeof(float);
+					if (!step(st.conv_state.data(), conv_b, conv_b) ||
+					    !step(st.delta_s.data(), s_b, s_b))
 						return -EINVAL;
 				}
-			} else {
-				const size_t conv_b = st.conv_state.size() * sizeof(float);
-				const size_t s_b    = st.delta_s.size() * sizeof(float);
-				if (!check_avail(conv_b) || !check_avail(s_b))
+				if (lw.has_ple && !st.ple_conv_state.empty()) {
+					const size_t ple_b = st.ple_conv_state.size() * sizeof(float);
+					if (!step(st.ple_conv_state.data(), ple_b, ple_b))
+						return -EINVAL;
+				}
+			}
+
+			if (has_mtp_ && hdr.mtp_seq_len > 0u) {
+				const uint32_t eff_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
+				const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+				const size_t copy_kv   = static_cast<size_t>(eff_mtp_copy) * kv_stride * sizeof(uint16_t);
+				if (!step(slot_id == 0u ? mtp_state_.k_cache.data() : nullptr, copy_kv, stored_kv) ||
+				    !step(slot_id == 0u ? mtp_state_.v_cache.data() : nullptr, copy_kv, stored_kv))
 					return -EINVAL;
 			}
-			if (lw.has_ple && !st.ple_conv_state.empty()) {
-				const size_t ple_b = st.ple_conv_state.size() * sizeof(float);
-				if (!check_avail(ple_b))
-					return -EINVAL;
-			}
-		}
-		if (has_mtp_ && hdr.mtp_seq_len > 0u) {
-			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
-			if (!check_avail(stored_kv) || !check_avail(stored_kv))
-				return -EINVAL;
-		}
+			return 0;
+		};
+
+		/* Pre-validate exact required payload byte length before mutating slot state */
+		int prc = walk_payload(false);
+		if (prc != 0)
+			return prc;
 
 		reset_slot(slot_id);
 
-		size_t off = sizeof(hdr);
-		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
-			if (stored_bytes > snap.payload.size() - off)
-				return false;
-			if (copy_bytes > 0u && dst)
-				std::memcpy(dst, snap.payload.data() + off, copy_bytes);
-			off += stored_bytes;
-			return true;
-		};
-
-		for (size_t i = 0; i < layers_.size(); i++) {
-			const auto &lw = layers_[i];
-			auto &st = sstates[i];
-			if (lw.kind == LayerKind::FullAttention) {
-				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
-				const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
-				if (!skip_or_copy(st.k_cache.data(), copy_kv, stored_kv) ||
-				    !skip_or_copy(st.v_cache.data(), copy_kv, stored_kv))
-					return -EINVAL;
-				if (lw.has_qsa && !st.idx_k_raw.empty()) {
-					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
-								  cfg_.indexer_head_dim * sizeof(float);
-					const size_t copy_idx   = static_cast<size_t>(copy_seq) *
-								  cfg_.indexer_head_dim * sizeof(float);
-					if (!skip_or_copy(st.idx_k_raw.data(), copy_idx, stored_idx))
-						return -EINVAL;
-					if (copy_seq > 0u)
-						update_qsa_kpool(lw, st, 0u, copy_seq);
-				}
-			} else {
-				const size_t conv_b = st.conv_state.size() * sizeof(float);
-				const size_t s_b    = st.delta_s.size() * sizeof(float);
-				if (!skip_or_copy(st.conv_state.data(), conv_b, conv_b) ||
-				    !skip_or_copy(st.delta_s.data(), s_b, s_b))
-					return -EINVAL;
-			}
-			if (lw.has_ple && !st.ple_conv_state.empty()) {
-				const size_t ple_b = st.ple_conv_state.size() * sizeof(float);
-				if (!skip_or_copy(st.ple_conv_state.data(), ple_b, ple_b))
-					return -EINVAL;
-			}
-		}
-
-		if (has_mtp_ && hdr.mtp_seq_len > 0u) {
-			const uint32_t eff_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
-			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
-			const size_t copy_kv   = static_cast<size_t>(eff_mtp_copy) * kv_stride * sizeof(uint16_t);
-			if (!skip_or_copy(slot_id == 0u ? mtp_state_.k_cache.data() : nullptr, copy_kv, stored_kv) ||
-			    !skip_or_copy(slot_id == 0u ? mtp_state_.v_cache.data() : nullptr, copy_kv, stored_kv))
-				return -EINVAL;
-		}
+		prc = walk_payload(true);
+		if (prc != 0)
+			return prc;
 
 		auto &hist = slot_ple_tok_hist_[slot_id];
 		if (cfg_.has_ple() && !snap.ple_tail_tokens.empty()) {
@@ -1550,54 +1523,41 @@ public:
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
-		auto disarm = [&]() {
-			split_layer_    = 0xFFFFFFFFu;
-			split_n_tokens_ = 0u;
-		};
+		split_layer_    = 0xFFFFFFFFu;
+		split_n_tokens_ = 0u;
+		split_local_out_.clear();
 		if (experts_only_ || !shared || !out_remote_active || n_tokens == 0u ||
-		    slot_id >= slot_states_.size()) {
-			disarm();
+		    slot_id >= slot_states_.size())
 			return -EINVAL;
-		}
 		if (layer < layer_start_ || layer >= layer_end_ ||
-		    slot_states_[slot_id].size() != layers_.size()) {
-			disarm();
+		    slot_states_[slot_id].size() != layers_.size())
 			return -EINVAL;
-		}
-		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos) {
-			disarm();
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
-		}
 
 		const size_t idx = layer - layer_start_;
 		const auto &lw = layers_[idx];
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t res_dim = cfg_.residual_dim();
-		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim) {
-			disarm();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
-		}
 
 		struct cinder_metal_buf_info info;
 		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
-		if (vrc != 0) {
-			disarm();
+		if (vrc != 0)
 			return vrc;
-		}
 
 		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
 		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
 		std::vector<float> attn_inject;
 
 		int rc = run_layer_attn_slot(idx, slot_id, pos, n_tokens, x_norm, block_out, attn_inject);
-		if (rc != 0) {
-			disarm();
+		if (rc != 0)
 			return rc;
-		}
 
 		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_tokens,
-					      remote_exp_start, remote_exp_end, shared,
+					      remote_exp_start, remote_exp_end, info,
 					      in_offset, route_offset, wire_f32, out_remote_active);
 	}
 
@@ -1616,28 +1576,19 @@ public:
 			*out_remote_active = 0u;
 		if (n_items == 0u)
 			return 0;
-		auto disarm = [&]() {
-			split_layer_    = 0xFFFFFFFFu;
-			split_n_tokens_ = 0u;
-		};
-		if (experts_only_ || !shared || !out_remote_active || slot_states_.empty()) {
-			disarm();
+		split_layer_    = 0xFFFFFFFFu;
+		split_n_tokens_ = 0u;
+		split_local_out_.clear();
+		if (experts_only_ || !shared || !out_remote_active || slot_states_.empty())
 			return -EINVAL;
-		}
-		if (layer < layer_start_ || layer >= layer_end_) {
-			disarm();
+		if (layer < layer_start_ || layer >= layer_end_)
 			return -EINVAL;
-		}
 		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
-		if (vrc != 0) {
-			disarm();
+		if (vrc != 0)
 			return vrc;
-		}
 		for (uint32_t i = 0u; i < n_items; i++) {
-			if (slot_states_[items[i].slot_id].size() != layers_.size()) {
-				disarm();
+			if (slot_states_[items[i].slot_id].size() != layers_.size())
 				return -EINVAL;
-			}
 		}
 
 		const size_t idx = layer - layer_start_;
@@ -1645,30 +1596,24 @@ public:
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t res_dim = cfg_.residual_dim();
-		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim) {
-			disarm();
+		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim)
 			return -EINVAL;
-		}
 
 		struct cinder_metal_buf_info info;
 		vrc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
-		if (vrc != 0) {
-			disarm();
+		if (vrc != 0)
 			return vrc;
-		}
 
 		std::vector<float> x_norm(static_cast<size_t>(n_items) * d);
 		std::vector<float> block_out(static_cast<size_t>(n_items) * d);
 		std::vector<float> attn_inject;
 
 		int rc = run_layer_attn_batched(idx, items, n_items, x_norm, block_out, attn_inject);
-		if (rc != 0) {
-			disarm();
+		if (rc != 0)
 			return rc;
-		}
 
 		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_items,
-					      remote_exp_start, remote_exp_end, shared,
+					      remote_exp_start, remote_exp_end, info,
 					      in_offset, route_offset, wire_f32, out_remote_active);
 	}
 
@@ -1712,7 +1657,8 @@ public:
 		const auto &lw = layers_[layer - layer_start_];
 		const uint32_t d = cfg_.d_model;
 		const size_t n_elems = static_cast<size_t>(n_tokens) * d;
-		if (split_local_out_.size() != n_elems)
+		if (split_local_out_.size() != n_elems ||
+		    hidden_.size() < static_cast<size_t>(n_tokens) * cfg_.residual_dim())
 			return -EINVAL;
 
 		if (has_remote) {
@@ -1725,6 +1671,10 @@ public:
 
 			const size_t out_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 			if (out_offset > info.size || out_bytes > info.size - out_offset)
+				return -EINVAL;
+			if (wire_f32 && (out_offset & 3u) != 0u)
+				return -EINVAL;
+			if (!wire_f32 && (out_offset & 1u) != 0u)
 				return -EINVAL;
 
 			std::vector<float> remote_out(n_elems);
@@ -1742,6 +1692,9 @@ public:
 				hidden_[i] += split_local_out_[i];
 		}
 		h_nextn_tokens_ = 0u;
+		split_layer_    = 0xFFFFFFFFu;
+		split_n_tokens_ = 0u;
+		split_local_out_.clear();
 		return 0;
 	}
 
@@ -2267,22 +2220,13 @@ private:
 				   uint32_t n_tokens,
 				   uint32_t remote_exp_start,
 				   uint32_t remote_exp_end,
-				   cinder_metal_buf_t *shared,
+				   const struct cinder_metal_buf_info &info,
 				   size_t in_offset,
 				   size_t route_offset,
 				   bool wire_f32,
 				   uint32_t *out_remote_active)
 	{
 		const uint32_t d = cfg_.d_model;
-		struct cinder_metal_buf_info info;
-		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
-		if (vrc != 0) {
-			if (out_remote_active)
-				*out_remote_active = 0u;
-			split_layer_    = 0xFFFFFFFFu;
-			split_n_tokens_ = 0u;
-			return vrc;
-		}
 
 		if (lw.uses_mhc) {
 			run_hc_combine(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
