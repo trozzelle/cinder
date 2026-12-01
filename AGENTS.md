@@ -30,8 +30,40 @@ Cinder builds a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and 
 - Never claim hardware bring-up without live output from the R9700 on `studio`.
 - Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting Cinder's userspace probe/daemon is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
 
-## Git Workflow
+## Git, Parallel Development & PR Review Strategy
 
-- Base branch is `main`. Develop non-trivial changes on feature branches (`feat/<topic>`, `spike/<topic>`).
+### Branching & Commit Hygiene
+
+- Base branch is `main`. Never commit directly to `main`; develop all changes on typed branches (e.g., `feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `test/<topic>`, `docs/<topic>`, `spike/<topic>`).
 - Use **Conventional Commits** for both commit messages and PR titles: `<type>(<scope>): <summary>` (or `<type>: <summary>` when repo-wide), e.g., `feat(engine): ...`, `fix(ops): ...`, `docs: ...`, `refactor(metal): ...`, `test(engine): ...`.
-- Never commit local-only notes, plans, or session logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
+- Write PR descriptions, review comments, and commit messages in **product terms only**: never include machine-local or scratch paths (e.g., home directories, ad-hoc temp directories; documented runtime paths like `/tmp/cinderd.sock` are fine), personal hostnames (`studio`, `adas-Mac-Studio`), `.superpowers/` links, or AI/agent references.
+- Never commit local-only notes, plans, or review logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
+
+### Feature Splitting (Shallow 2-Level Fan-Out + Integration)
+
+- Split non-trivial features along **contract seams** into small, self-contained PRs (`~300–800 LOC` each) touching **disjoint files**, rather than monolithic PRs or deep linear chains (`≤ 3` open stack levels):
+  1. **PR 1 (`feat/<topic>-1-<contracts>` → `main`):** Shared contracts/headers, pure zero-GPU helpers, CPU reference oracle, and standalone unit tests.
+  2. **PR 2a / 2b / ... (parallel off PR 1 in isolated `git worktree`s):** Independent backend or subsystem slices (e.g., Metal 4 kernels vs. R9700 HIP 7 kernels) touching disjoint files so they can be implemented, tested, and reviewed concurrently.
+  3. **PR 3 (integration):** Scheduler/server wiring, documentation, and live hardware verification gates. Because GitHub PRs have a single base branch, either open PR 3 directly against `main` after PR 2a/2b merge (developing locally in a worktree in the meantime), or if opened concurrently on a local integration merge of `2a + 2b`, scope Round 1 review to `git diff <integration-base>...<pr3-head>` and rebase/re-verify PR 3 onto `main` (`git rebase --onto main <integration-base>`) after PR 2a/2b finish Phase 2 and merge.
+- Every **code or build-affecting PR** (standalone or stacked) must compile cleanly (`-Wall -Wextra -Werror`) and pass offline unit tests + `make test-asan` standalone. Docs-only PRs verify technical accuracy, internal consistency, and diff cleanliness.
+- Propagate updates from PR 1 upward in a single restack: run `git rebase <pr-1-branch>` independently in each parallel worktree (reserve `git rebase --update-refs` for linear stacks without per-branch worktrees), then push with `--force-with-lease`.
+- When retargeting stacked PRs after a base PR merges, use `gh api -X PATCH repos/{owner}/{repo}/pulls/<N> -f base=main` (`gh pr edit --base` fails on GitHub's deprecated `projectCards` GraphQL field) **before** deleting the merged base branch. Remove temporary `git worktree`s and prune merged branches once merged.
+
+### Mandatory 3-Phase PR Review, Remediation & Merge Gate
+
+Every PR — standalone or stacked — MUST complete this workflow before merging:
+
+1. **Phase 1 — Formal Round 1 Review (Parallel, Read-Only):**
+   - Open PR(s) without merging.
+   - Perform a formal code review on each PR (in parallel across a stack, strictly scoped to `git diff <pr-base>...<pr-head>` — or `git diff <integration-base>...<pr3-head>` for a concurrent diamond integration PR — so parent commits are not re-reviewed).
+   - **Post the formal review on GitHub** (`gh pr review <N> --comment`) with concrete findings or explicit clean approval.
+2. **Phase 2 — Partitioned Remediation & Change Summary Comment:**
+   - Evaluate every finding with technical rigor (fix valid issues; justify any declined suggestion with evidence).
+   - For stacked PRs, batch shared contract/header fixes on **PR 1** first, verify, and push; restack dependent PRs once; then remediate **PR 2a / 2b in parallel** in their isolated worktrees (re-integrating/rebasing **PR 3** once PR 2a/2b fixes land so PR 3 never carries stale sibling SHAs).
+   - Re-verify all modified or restacked PRs (offline tests + `make test-asan` + live hardware gates where applicable for code PRs; accuracy and diff check for docs-only PRs) and push (`--force-with-lease`).
+   - **Post a PR comment** (`gh pr comment <N>`) on each remediated PR outlining all changes made and verification results.
+   - If Round 1 gave clean approval with zero findings and no subsequent commits or restacks occurred, Phase 2 and the Round 2 re-review are satisfied as no-ops; proceed directly to explicit merge approval in Phase 3.
+3. **Phase 3 — Formal Round 2 Re-Review & Explicit User Merge Approval:**
+   - Run parallel Round 2 re-reviews on remediated or restacked PRs confirming clean resolution of all findings and post the Round 2 sign-off on GitHub (`gh pr review <N> --comment`). If Round 2 uncovers unresolved issues or regressions, loop back to Phase 2 until Round 2 signs off cleanly.
+   - **NEVER merge any PR into `main` without explicit user go-ahead.**
+   - Once approved by the user, merge bottom-up using `gh pr merge <N> --merge` (do not squash/rebase base PRs with open child PRs so parent SHAs remain ancestors of `main`), retargeting stacked child PRs to `main` via `gh api -X PATCH` before deleting merged base branches.
