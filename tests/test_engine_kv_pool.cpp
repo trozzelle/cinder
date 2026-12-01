@@ -2569,7 +2569,7 @@ void test_metal_cow_safety_restore_atomicity_and_split_moe(cinder_metal_ctx_t *m
 	}
 
 	/* 2. [C-1] & [I-2]: restore_state_snapshot_slot(0 < skip_kv_blocks < cur_blks) CoW protection,
-	 *    run_layer_range CoW write guard, export upfront validation, and import -EPERM CoW guard */
+	 *    run_layer_range CoW write guard, export upfront validation, and import -EINVAL CoW guard */
 	{
 		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 9202u, 64u));
 		GgufFile gguf;
@@ -2643,7 +2643,7 @@ void test_metal_cow_safety_restore_atomicity_and_split_moe(cinder_metal_ctx_t *m
 		      "I-2: metal run_layer_range_slot rejects overwrite of sealed block");
 
 		/* [I-2] export_layer_state upfront block validation (zero bytes mutated on failure)
-		 * and import_layer_state -EPERM guard when overwriting sealed/shared slot 0 blocks */
+		 * and import_layer_state -EINVAL guard when overwriting sealed/shared slot 0 blocks */
 		ScopedSharedBuf sbuf;
 		CHECK(sbuf.init(128u * 1024u), "init shared buf for I-2");
 		struct cinder_metal_buf_info sinfo{};
@@ -2670,9 +2670,9 @@ void test_metal_cow_safety_restore_atomicity_and_split_moe(cinder_metal_ctx_t *m
 		}
 		CHECK(sentinel_intact, "I-2: failed export_layer_state wrote zero bytes to shared buffer");
 
-		/* import_layer_state onto mtl slot 0 (whose blocks [0..3) are sealed/shared!) returns -EPERM */
-		CHECK(mtl->import_layer_state(0u, 0u, 16u, sbuf.buf(), 0u) == -EPERM,
-		      "I-2: metal import_layer_state returns -EPERM on sealed/shared block");
+		/* import_layer_state onto mtl slot 0 (whose blocks [0..3) are sealed/shared!) returns -EINVAL */
+		CHECK(mtl->import_layer_state(0u, 0u, 16u, sbuf.buf(), 0u) == -EINVAL,
+		      "I-2: metal import_layer_state returns -EINVAL on sealed/shared block");
 	}
 
 	/* 3. [C-1] Hybrid Qwen35 restore -ENOSPC atomicity (skip_kv_blocks == 0 and == 1) on Metal */
