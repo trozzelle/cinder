@@ -19,6 +19,7 @@
  */
 
 #include "backend.h"
+#include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "kv_block_pool.h"
@@ -1617,21 +1618,21 @@ void test_backend_defaults_and_snapshot_v2_validation()
 {
 	class StubBackend final : public ComputeBackend {
 	public:
-		uint32_t last_alloc_seq = 0u;
+		KvPoolConfig last_alloc_cfg{};
 		BackendKind kind() const override { return BackendKind::Cpu; }
 		std::string device_name() const override { return "stub"; }
 		int load_model(const ModelStore &, const ModelConfig &, uint32_t, uint32_t,
 			       bool, bool, const ExpertSlice &) override { return 0; }
-		int alloc_state(uint32_t max_seq_len) override
+		int alloc_state_paged(const KvPoolConfig &cfg) override
 		{
-			last_alloc_seq = max_seq_len;
+			last_alloc_cfg = cfg;
 			return 0;
 		}
 		void reset_state() override {}
 		int snapshot_recurrent_state() override { return 0; }
 		int rollback_recurrent_state() override { return 0; }
 		int embed_tokens(const int32_t *, uint32_t) override { return 0; }
-		int run_layer_range(uint32_t, uint32_t, uint32_t, uint32_t) override { return 0; }
+		int run_layer_range_slot(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override { return 0; }
 		int final_norm_and_lm_head(uint32_t, bool, float *) override { return 0; }
 		int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
 		int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
@@ -1642,16 +1643,18 @@ void test_backend_defaults_and_snapshot_v2_validation()
 	};
 
 	StubBackend stub;
-	CHECK(stub.alloc_state_paged({0u, 1u, 0u, KvCacheType::F16, KvCacheType::F16}) == -EINVAL,
-	      "base alloc_state_paged rejects max_seq_len==0");
-	CHECK(stub.alloc_state_paged({32u, 1u, 0u, static_cast<KvCacheType>(77u), KvCacheType::F16}) == -EINVAL,
-	      "base alloc_state_paged rejects invalid enum");
-	CHECK(stub.alloc_state_paged({32u, 1u, 0u, KvCacheType::Q8_0, KvCacheType::F16}) == -ENOSYS,
-	      "base alloc_state_paged returns -ENOSYS for Q8_0");
-	CHECK(stub.alloc_state_paged({32u, 1u, 0u, KvCacheType::F16, KvCacheType::Q4_0}) == -ENOSYS,
-	      "base alloc_state_paged returns -ENOSYS for Q4_0");
-	CHECK(stub.alloc_state_paged({32u, 1u, 0u, KvCacheType::F16, KvCacheType::F16}) == 0 &&
-	      stub.last_alloc_seq == 32u, "base alloc_state_paged delegates F16");
+	CHECK(stub.alloc_state_slots(0u, 1u) == -EINVAL,
+	      "base alloc_state_slots rejects max_seq_len==0");
+	CHECK(stub.alloc_state_slots(32u, 0u) == -EINVAL,
+	      "base alloc_state_slots rejects max_slots==0");
+	CHECK(stub.alloc_state_slots(32u, kMaxBatchSlots + 1u) == -EINVAL,
+	      "base alloc_state_slots rejects max_slots > kMaxBatchSlots");
+	CHECK(stub.alloc_state(32u) == 0 &&
+	      stub.last_alloc_cfg.max_seq_len == 32u &&
+	      stub.last_alloc_cfg.max_slots == 1u &&
+	      stub.last_alloc_cfg.kv_type_k == KvCacheType::F16 &&
+	      stub.last_alloc_cfg.kv_type_v == KvCacheType::F16,
+	      "base alloc_state forwards non-virtually to alloc_state_paged");
 	CHECK(stub.can_reserve_batch_kv_blocks(nullptr, 0u), "base can_reserve_batch_kv_blocks default true");
 	CHECK(stub.reserve_batch_kv_blocks(nullptr, 0u) == 0, "base reserve_batch_kv_blocks default 0");
 	CHECK(stub.count_matching_prefix_blocks(nullptr, 0u) == 0u, "base count_matching_prefix_blocks default 0");
@@ -1662,8 +1665,10 @@ void test_backend_defaults_and_snapshot_v2_validation()
 	CHECK(stub.kv_pool_stats().total_blocks == 0u, "base kv_pool_stats default empty");
 
 	StateSnapshot dummy_snap;
+	CHECK(stub.restore_state_snapshot(dummy_snap, 0u) == -ENOSYS,
+	      "base restore_state_snapshot forwards to restore_state_snapshot_slot (-ENOSYS)");
 	CHECK(stub.restore_state_snapshot_slot(0u, dummy_snap, 0u, 1u) == -ENOSYS,
-	      "base restore_state_snapshot_slot rejects skip_kv_blocks > 0 with -ENOSYS");
+	      "base restore_state_snapshot_slot default -ENOSYS");
 
 	/* MetalBackend now implements paged KV & skip_kv_blocks > 0 natively;
 	 * verify invalid KvCacheType enum is still rejected with -EINVAL. */
@@ -1711,6 +1716,248 @@ void test_backend_defaults_and_snapshot_v2_validation()
 	      copy_seq == 16u, "matching v2 snapshot accepted");
 
 	std::printf("[PASS] test_backend_defaults_and_snapshot_v2_validation\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/* Direct BackendStateCoordinator test suite against an in-memory fake seam   */
+/* (zero GPUs, zero GGUF files, deterministic fault injection)                */
+/* -------------------------------------------------------------------------- */
+void test_backend_state_coordinator_with_fake_adapter()
+{
+	class FakeDeviceStateAdapter final : public DeviceStateAdapter {
+	public:
+		int      fail_alloc_rc       = 0;
+		int      fail_transfer_rc    = 0;
+		uint32_t transfer_calls      = 0u;
+		uint32_t reset_slot_calls    = 0u;
+		uint32_t reset_all_calls     = 0u;
+		uint32_t qsa_repool_calls    = 0u;
+		uint32_t last_qsa_pool_start = 0u;
+		uint32_t last_qsa_pool_end   = 0u;
+
+		/* Backing memory for 2 layers: layer 0 FullAttention + QSA + PLE, layer 1 Linear + PLE */
+		std::vector<uint8_t>              k_pool;
+		std::vector<uint8_t>              v_pool;
+		std::vector<std::vector<uint8_t>> qsa_idx;
+		std::vector<std::vector<uint8_t>> conv_st;
+		std::vector<std::vector<uint8_t>> delta_s;
+		std::vector<std::vector<uint8_t>> ple_l0;
+		std::vector<std::vector<uint8_t>> ple_l1;
+		std::vector<uint8_t>              mtp_k;
+		std::vector<uint8_t>              mtp_v;
+		std::vector<std::vector<int32_t>> ple_hist;
+
+		int alloc_device_state(const DeviceStateAllocPlan &plan,
+				       const KvBlockPool & /*initial_pool*/) override
+		{
+			if (fail_alloc_rc != 0)
+				return fail_alloc_rc;
+			k_pool.assign(plan.k_pool_bytes, 0u);
+			v_pool.assign(plan.v_pool_bytes, 0u);
+			qsa_idx.assign(plan.max_slots, std::vector<uint8_t>(plan.max_seq_len * 8u * sizeof(float), 0u));
+			conv_st.assign(plan.max_slots, std::vector<uint8_t>(64u, 0u));
+			delta_s.assign(plan.max_slots, std::vector<uint8_t>(128u, 0u));
+			ple_l0.assign(plan.max_slots, std::vector<uint8_t>(32u, 0u));
+			ple_l1.assign(plan.max_slots, std::vector<uint8_t>(32u, 0u));
+			mtp_k.assign(plan.max_seq_len * 2u * 32u * sizeof(uint16_t), 0u);
+			mtp_v.assign(plan.max_seq_len * 2u * 32u * sizeof(uint16_t), 0u);
+			ple_hist.assign(plan.max_slots, std::vector<int32_t>(plan.max_seq_len, -1));
+			return 0;
+		}
+
+		void reset_slot_non_kv(uint32_t slot_id, bool /*do_sync*/) override
+		{
+			reset_slot_calls++;
+			if (slot_id < qsa_idx.size()) {
+				std::fill(qsa_idx[slot_id].begin(), qsa_idx[slot_id].end(), 0u);
+				std::fill(conv_st[slot_id].begin(), conv_st[slot_id].end(), 0u);
+				std::fill(delta_s[slot_id].begin(), delta_s[slot_id].end(), 0u);
+				std::fill(ple_l0[slot_id].begin(), ple_l0[slot_id].end(), 0u);
+				std::fill(ple_l1[slot_id].begin(), ple_l1[slot_id].end(), 0u);
+				std::fill(ple_hist[slot_id].begin(), ple_hist[slot_id].end(), -1);
+			}
+			if (slot_id == 0u) {
+				std::fill(mtp_k.begin(), mtp_k.end(), 0u);
+				std::fill(mtp_v.begin(), mtp_v.end(), 0u);
+			}
+		}
+
+		void reset_all_non_kv() override
+		{
+			reset_all_calls++;
+			for (uint32_t s = 0u; s < qsa_idx.size(); s++)
+				reset_slot_non_kv(s, false);
+		}
+
+		int transfer_batch(const StateTransferBatch &batch) override
+		{
+			transfer_calls++;
+			if (fail_transfer_rc != 0)
+				return fail_transfer_rc;
+			for (const auto &op : batch.ops) {
+				if (op.kind == StateTransferKind::KvRange) {
+					transfer_kv_range_direct(batch, op, k_pool.data(), v_pool.data());
+				} else if (op.kind == StateTransferKind::AuxSlice) {
+					std::vector<uint8_t> *vec = nullptr;
+					switch (op.aux_kind) {
+					case StateAuxKind::QsaIdxK:   vec = &qsa_idx[op.slot_id]; break;
+					case StateAuxKind::ConvState: vec = &conv_st[op.slot_id]; break;
+					case StateAuxKind::DeltaS:    vec = &delta_s[op.slot_id]; break;
+					case StateAuxKind::PleConv:
+						vec = (op.layer_idx == 0u) ? &ple_l0[op.slot_id] : &ple_l1[op.slot_id];
+						break;
+					case StateAuxKind::MtpK: vec = &mtp_k; break;
+					case StateAuxKind::MtpV: vec = &mtp_v; break;
+					}
+					if (!vec || !op.host_ptr || op.dev_byte_offset + op.bytes > vec->size())
+						return -EINVAL;
+					if (batch.is_read)
+						std::memcpy(op.host_ptr, vec->data() + op.dev_byte_offset, op.bytes);
+					else
+						std::memcpy(vec->data() + op.dev_byte_offset, op.host_ptr, op.bytes);
+				} else if (op.kind == StateTransferKind::QsaRepool) {
+					qsa_repool_calls++;
+					last_qsa_pool_start = op.pool_start;
+					last_qsa_pool_end   = op.pool_end;
+				}
+			}
+			return 0;
+		}
+
+		void capture_ple_history(uint32_t slot_id, uint32_t seq_len,
+					 std::vector<int32_t> &out) const override
+		{
+			if (slot_id < ple_hist.size() && seq_len <= ple_hist[slot_id].size())
+				out.assign(ple_hist[slot_id].begin(), ple_hist[slot_id].begin() + seq_len);
+		}
+
+		void restore_ple_history(uint32_t slot_id, uint32_t copy_seq,
+					 const std::vector<int32_t> &tokens) override
+		{
+			if (slot_id >= ple_hist.size())
+				return;
+			size_t n = std::min<size_t>(copy_seq, tokens.size());
+			std::memcpy(ple_hist[slot_id].data(), tokens.data(), n * sizeof(int32_t));
+		}
+	};
+
+	BackendStateCoordinator coord;
+	FakeDeviceStateAdapter  fake;
+
+	BackendStateGeometry geom{};
+	geom.magic            = kSnapMagicCpu;
+	geom.layer_start      = 0u;
+	geom.layer_end        = 2u;
+	geom.n_kv_heads       = 2u;
+	geom.head_dim         = 32u;
+	geom.indexer_head_dim = 8u;
+	geom.has_mtp          = true;
+	geom.has_ple          = true;
+	geom.require_4b_align = true;
+	geom.layers = {
+		StateLayerDesc{LayerKind::FullAttention, true, 4u, 0u, 0u, 32u},
+		StateLayerDesc{LayerKind::LinearAttention, false, 0u, 64u, 128u, 32u},
+	};
+	coord.configure(geom);
+
+	CHECK(coord.alloc_state_paged({0u, 2u, 0u, KvCacheType::Q8_0, KvCacheType::Q4_0}, fake) == -EINVAL,
+	      "coord rejects max_seq_len==0");
+	CHECK(coord.alloc_state_paged({36u, 2u, 0u, static_cast<KvCacheType>(99u), KvCacheType::F16}, fake) == -EINVAL,
+	      "coord rejects invalid KvCacheType enum");
+	CHECK(coord.alloc_state_paged({36u, 2u, 0u, KvCacheType::Q8_0, KvCacheType::Q4_0}, fake) == 0 &&
+	      coord.kv_pool_stats().total_blocks == 6u,
+	      "coord allocates exact 2*ceil(36/16)=6 blocks for Q8_0/Q4_0");
+	fake.fail_alloc_rc = -EINVAL;
+	CHECK(coord.alloc_state_paged({36u, 2u, 0u, KvCacheType::F16, KvCacheType::F16}, fake) == -EINVAL &&
+	      coord.is_allocated() && coord.kv_pool_stats().total_blocks == 6u,
+	      "coord preserves prior allocation on adapter -EINVAL");
+	fake.fail_alloc_rc = -ENOMEM;
+	CHECK(coord.alloc_state_paged({36u, 2u, 0u, KvCacheType::F16, KvCacheType::F16}, fake) == -ENOMEM &&
+	      !coord.is_allocated(),
+	      "coord clears allocation on adapter -ENOMEM");
+	fake.fail_alloc_rc = 0;
+
+	CHECK(coord.alloc_state_paged({64u, 2u, 64u, KvCacheType::Q8_0, KvCacheType::Q4_0}, fake) == 0 &&
+	      coord.kv_pool_stats().total_blocks == 4u,
+	      "coord allocates tight 4-block Q8_0/Q4_0 pool");
+
+	std::vector<int32_t> toks(32u);
+	for (uint32_t t = 0u; t < 32u; t++)
+		toks[t] = 100 + static_cast<int32_t>(t);
+	CHECK(coord.ensure_writable_slot_blocks(0u, 0u, 32u) == 0, "reserve 2 blocks on slot 0");
+	for (uint32_t b = 0u; b < 2u; b++) {
+		uint32_t phys = coord.kv_pool().lookup_block(0u, b);
+		for (uint32_t kvh = 0u; kvh < 2u; kvh++) {
+			for (uint32_t off = 0u; off < kKvBlockSize; off++) {
+				uint8_t tag = static_cast<uint8_t>(17u + b * 40u + kvh * 16u + off);
+				std::memset(fake.k_pool.data() + kv_pool_row_offset(phys, kvh, off, 2u, coord.k_row_bytes()),
+					    tag, coord.k_row_bytes());
+				std::memset(fake.v_pool.data() + kv_pool_row_offset(phys, kvh, off, 2u, coord.v_row_bytes()),
+					    static_cast<uint8_t>(tag ^ 0x5Au), coord.v_row_bytes());
+			}
+		}
+	}
+	std::memset(fake.qsa_idx[0].data(), 0x31, 32u * 8u * sizeof(float));
+	std::memset(fake.conv_st[0].data(), 0x42, 64u);
+	std::memset(fake.delta_s[0].data(), 0x53, 128u);
+	std::memset(fake.ple_l0[0].data(), 0x64, 32u);
+	std::memset(fake.ple_l1[0].data(), 0x75, 32u);
+	std::memset(fake.mtp_k.data(), 0x86, 16u * 2u * 32u * sizeof(uint16_t));
+	std::memset(fake.mtp_v.data(), 0x97, 16u * 2u * 32u * sizeof(uint16_t));
+	for (uint32_t t = 0u; t < 32u; t++)
+		fake.ple_hist[0][t] = toks[t];
+
+	CHECK(coord.commit_full_kv_blocks(0u, toks.data(), 0u, 32u) == 0, "commit 2 full blocks");
+	CHECK(coord.ensure_writable_slot_blocks(0u, 0u, 4u) == -EINVAL,
+	      "coord blocks overwrite of sealed CoW block");
+
+	fake.transfer_calls = 0u;
+	StateSnapshot snap;
+	CHECK(coord.capture_state_snapshot_slot(0u, 32u, 16u, snap, fake) == 0 &&
+	      fake.transfer_calls == 1u &&
+	      snap.ple_tail_tokens.size() == 32u,
+	      "capture_state_snapshot_slot executes in 1 atomic transfer_batch");
+
+	fake.fail_transfer_rc = -EIO;
+	StateSnapshot bad_snap;
+	CHECK(coord.capture_state_snapshot_slot(0u, 32u, 16u, bad_snap, fake) == -EIO &&
+	      bad_snap.payload.empty(),
+	      "capture failure clears snapshot payload");
+	fake.fail_transfer_rc = 0;
+
+	uint32_t matched = 0u;
+	CHECK(coord.match_and_pin_prefix_blocks(1u, toks.data(), 32u, matched) == 0 && matched == 32u,
+	      "slot 1 pins 32 shared CoW tokens");
+	const uint32_t shared_blk1_phys = coord.kv_pool().lookup_block(0u, 1u);
+	fake.transfer_calls   = 0u;
+	fake.qsa_repool_calls = 0u;
+	CHECK(coord.restore_state_snapshot_slot(1u, snap, 32u, /*skip_kv_blocks=*/1u, fake) == 0 &&
+	      fake.transfer_calls == 1u &&
+	      fake.qsa_repool_calls == 1u &&
+	      fake.last_qsa_pool_start == 0u && fake.last_qsa_pool_end == 8u,
+	      "restore with skip_kv_blocks=1 succeeds in 1 batch and repools QSA [0..8)");
+	CHECK(coord.kv_pool().lookup_block(1u, 1u) != shared_blk1_phys,
+	      "restore with 0 < skip_kv_blocks < cur_blks allocated fresh private block 1");
+	CHECK(fake.conv_st[1][0] == 0x42 && fake.delta_s[1][0] == 0x53 &&
+	      fake.ple_l0[1][0] == 0x64 && fake.ple_l1[1][0] == 0x75 &&
+	      fake.ple_hist[1][31] == toks[31],
+	      "restore populated all aux buffers and PLE history on slot 1");
+
+	/* Exhaust the remaining 1 free block on slot 0 (block 2) so slot 0 holds 3 blocks
+	 * and slot 1 holds [shared blk 0, private blk 1] (only 1 exclusive reclaimable block).
+	 * Restoring 32-token snapshot (2 blocks) onto slot 1 with skip_kv_blocks=0 must return -ENOSPC
+	 * with zero mutation to slot 1's non-KV state. */
+	CHECK(coord.ensure_writable_slot_blocks(0u, 32u, 16u) == 0 &&
+	      coord.kv_pool_stats().free_blocks == 0u,
+	      "pool exhausted (0 free blocks)");
+	fake.conv_st[1][0] = 0xAA;
+	const uint32_t pre_reset_calls = fake.reset_slot_calls;
+	CHECK(coord.restore_state_snapshot_slot(1u, snap, 32u, 0u, fake) == -ENOSPC &&
+	      fake.reset_slot_calls == pre_reset_calls &&
+	      fake.conv_st[1][0] == 0xAA,
+	      "restore -ENOSPC leaves slot 1 non-KV state untouched");
+
+	std::printf("[PASS] test_backend_state_coordinator_with_fake_adapter (0 GPUs, 1-batch atomic transfer + fault injection)\n");
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2911,6 +3158,7 @@ int main(int argc, char **argv)
 	test_cpu_qsa_paged_and_tight_pool_enospc();
 	test_cpu_cow_protection_restore_atomicity_and_alloc_compat();
 	test_backend_defaults_and_snapshot_v2_validation();
+	test_backend_state_coordinator_with_fake_adapter();
 
 	if (!cpu_only) {
 		cinder_metal_ctx_t *mctx = nullptr;
