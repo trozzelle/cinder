@@ -56,161 +56,6 @@ inline uint64_t kv_pool_row_offset(uint32_t phys_blk,
 	       static_cast<uint64_t>(off_in_blk) * row_bytes;
 }
 
-inline void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
-{
-	switch (t) {
-	case KvCacheType::F16:
-		for (uint32_t i = 0u; i < hd; i++)
-			write_u16_le(dst + static_cast<size_t>(i) * 2u, f32_to_f16(src[i]));
-		return;
-
-	case KvCacheType::Q8_0: {
-		const uint32_t ng = hd / 32u;
-		for (uint32_t g = 0u; g < ng; g++) {
-			const float *x = src + static_cast<size_t>(g) * 32u;
-			uint8_t *blk   = dst + static_cast<size_t>(g) * 34u;
-			float amax = 0.0f;
-			for (uint32_t j = 0u; j < 32u; j++) {
-				const float a = std::fabs(x[j]);
-				if (a > amax)
-					amax = a;
-			}
-			const float d  = amax / 127.0f;
-			const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
-			write_u16_le(blk, f32_to_f16(d));
-			auto *qs = reinterpret_cast<int8_t *>(blk + 2u);
-			for (uint32_t j = 0u; j < 32u; j++) {
-				float scaled = x[j] * id;
-				if (!std::isfinite(scaled))
-					scaled = 0.0f;
-				else if (scaled < -127.0f)
-					scaled = -127.0f;
-				else if (scaled > 127.0f)
-					scaled = 127.0f;
-				const long q = std::lrintf(scaled);
-				qs[j] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
-			}
-		}
-		return;
-	}
-
-	case KvCacheType::Q4_0: {
-		const uint32_t ng = hd / 32u;
-		for (uint32_t g = 0u; g < ng; g++) {
-			const float *x = src + static_cast<size_t>(g) * 32u;
-			uint8_t *blk   = dst + static_cast<size_t>(g) * 18u;
-			float amax = 0.0f;
-			float amax_signed = 0.0f;
-			for (uint32_t j = 0u; j < 32u; j++) {
-				const float a = std::fabs(x[j]);
-				if (a > amax) {
-					amax = a;
-					amax_signed = x[j];
-				}
-			}
-			const float d  = amax_signed / -8.0f;
-			const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-			write_u16_le(blk, f32_to_f16(d));
-			uint8_t *qs = blk + 2u;
-			for (uint32_t j = 0u; j < 16u; j++) {
-				const float f0 = x[j] * id + 8.5f;
-				const float f1 = x[j + 16u] * id + 8.5f;
-				const int lo = !(f0 > 0.0f) ? 0 : ((f0 >= 15.0f) ? 15 : static_cast<int>(f0));
-				const int hi = !(f1 > 0.0f) ? 0 : ((f1 >= 15.0f) ? 15 : static_cast<int>(f1));
-				qs[j] = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
-			}
-		}
-		return;
-	}
-	}
-}
-
-inline float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
-{
-	float sum = 0.0f;
-	switch (t) {
-	case KvCacheType::F16:
-		for (uint32_t i = 0u; i < hd; i++)
-			sum += q[i] * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
-		return sum;
-
-	case KvCacheType::Q8_0: {
-		const uint32_t ng = hd / 32u;
-		for (uint32_t g = 0u; g < ng; g++) {
-			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			const float *qg = q + static_cast<size_t>(g) * 32u;
-			float bsum = 0.0f;
-			for (uint32_t j = 0u; j < 32u; j++)
-				bsum += qg[j] * static_cast<float>(qs[j]);
-			sum += d * bsum;
-		}
-		return sum;
-	}
-
-	case KvCacheType::Q4_0: {
-		const uint32_t ng = hd / 32u;
-		for (uint32_t g = 0u; g < ng; g++) {
-			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const uint8_t *qs = blk + 2u;
-			const float *qg = q + static_cast<size_t>(g) * 32u;
-			float bsum = 0.0f;
-			for (uint32_t j = 0u; j < 16u; j++) {
-				const int q0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
-				const int q1 = static_cast<int>(qs[j] >> 4) - 8;
-				bsum += qg[j] * static_cast<float>(q0) +
-					qg[j + 16u] * static_cast<float>(q1);
-			}
-			sum += d * bsum;
-		}
-		return sum;
-	}
-	}
-	return 0.0f;
-}
-
-inline void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_t hd)
-{
-	switch (t) {
-	case KvCacheType::F16:
-		for (uint32_t i = 0u; i < hd; i++)
-			acc[i] += w * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
-		return;
-
-	case KvCacheType::Q8_0: {
-		const uint32_t ng = hd / 32u;
-		for (uint32_t g = 0u; g < ng; g++) {
-			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
-			const float wd = w * f16_to_f32(read_u16_le(blk));
-			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			float *ag = acc + static_cast<size_t>(g) * 32u;
-			for (uint32_t j = 0u; j < 32u; j++)
-				ag[j] += wd * static_cast<float>(qs[j]);
-		}
-		return;
-	}
-
-	case KvCacheType::Q4_0: {
-		const uint32_t ng = hd / 32u;
-		for (uint32_t g = 0u; g < ng; g++) {
-			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
-			const float wd = w * f16_to_f32(read_u16_le(blk));
-			const uint8_t *qs = blk + 2u;
-			float *ag = acc + static_cast<size_t>(g) * 32u;
-			for (uint32_t j = 0u; j < 16u; j++) {
-				const int q0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
-				const int q1 = static_cast<int>(qs[j] >> 4) - 8;
-				ag[j]       += wd * static_cast<float>(q0);
-				ag[j + 16u] += wd * static_cast<float>(q1);
-			}
-		}
-		return;
-	}
-	}
-}
-
 float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint64_t ne0)
 {
 	float sum = 0.0f;
@@ -948,6 +793,8 @@ public:
 	{
 		if (cfg.max_seq_len == 0u || cfg.max_slots == 0u || cfg.max_slots > kMaxBatchSlots)
 			return -EINVAL;
+		if (!kv_type_is_valid(cfg.kv_type_k) || !kv_type_is_valid(cfg.kv_type_v))
+			return -EINVAL;
 
 		bool owns_full_attn = false;
 		if (!experts_only_) {
@@ -972,16 +819,10 @@ public:
 		size_t k_pool_bytes = 0u;
 		size_t v_pool_bytes = 0u;
 		if (owns_full_attn) {
-			const uint64_t default_tokens =
-				static_cast<uint64_t>(cfg.max_seq_len) * cfg.max_slots;
-			const uint64_t pool_tokens = (cfg.kv_pool_tokens > 0u)
-							     ? static_cast<uint64_t>(cfg.kv_pool_tokens)
-							     : default_tokens;
-			const uint64_t num_blocks_u64 = std::max<uint64_t>(
-				1u, (pool_tokens + kKvBlockSize - 1u) / kKvBlockSize);
-			if (num_blocks_u64 > 0xFFFFFFFFULL)
+			const uint32_t num_blocks = KvBlockPool::default_pool_blocks(
+				cfg.max_slots, cfg.max_seq_len, cfg.kv_pool_tokens);
+			if (num_blocks == 0u)
 				return -EINVAL;
-			const uint32_t num_blocks = static_cast<uint32_t>(num_blocks_u64);
 
 			uint64_t bh = 0u, bht = 0u, kb = 0u, vb = 0u;
 			if (__builtin_mul_overflow(static_cast<uint64_t>(num_blocks),
@@ -1046,6 +887,13 @@ public:
 		return 0;
 	}
 
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		if (n_items == 0u || experts_only_ || !has_full_attn_)
+			return true;
+		return kv_pool_.can_ensure_batch_blocks(items, n_items);
+	}
+
 	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
 	{
 		if (n_items == 0u)
@@ -1053,6 +901,13 @@ public:
 		if (experts_only_ || !has_full_attn_)
 			return 0;
 		return kv_pool_.ensure_batch_blocks(items, n_items);
+	}
+
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const override
+	{
+		if (experts_only_ || !has_full_attn_ || !token_ids || n_tokens == 0u)
+			return 0u;
+		return kv_pool_.count_matching_prefix_blocks(token_ids, n_tokens);
 	}
 
 	int match_and_pin_prefix_blocks(uint32_t slot_id,
@@ -1063,16 +918,16 @@ public:
 		matched_tokens_out = 0u;
 		if (slot_id >= slot_states_.size())
 			return -EINVAL;
-		if (n_tokens == 0u || experts_only_ || !has_full_attn_)
-			return 0;
-		if (!token_ids)
+		if (n_tokens > 0u && !token_ids)
 			return -EINVAL;
+		if (experts_only_ || !has_full_attn_)
+			return 0;
 		matched_tokens_out = kv_pool_.match_and_pin_prefix(slot_id, token_ids, n_tokens);
 		return 0;
 	}
 
 	int commit_full_kv_blocks(uint32_t slot_id,
-				  const int32_t *token_ids,
+				  const int32_t *all_token_ids,
 				  uint32_t pos_start,
 				  uint32_t n_tokens) override
 	{
@@ -1080,9 +935,9 @@ public:
 			return -EINVAL;
 		if (n_tokens == 0u || experts_only_ || !has_full_attn_)
 			return 0;
-		if (!token_ids || pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
+		if (!all_token_ids || pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 			return -EINVAL;
-		kv_pool_.commit_full_blocks(slot_id, token_ids, pos_start, n_tokens);
+		kv_pool_.commit_full_blocks(slot_id, all_token_ids, pos_start, n_tokens);
 		return 0;
 	}
 
@@ -1319,6 +1174,8 @@ public:
 			return -EINVAL;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
+			if (!kv_range_writable(slot_id, pos, n_tokens))
+				return -EINVAL;
 			int erc = kv_pool_.ensure_slot_blocks(slot_id, pos + n_tokens);
 			if (erc != 0)
 				return erc;
@@ -1368,6 +1225,10 @@ public:
 			return -EINVAL;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
+			for (uint32_t i = 0u; i < n_items; i++) {
+				if (!kv_range_writable(items[i].slot_id, items[i].pos, 1u))
+					return -EINVAL;
+			}
 			int erc = kv_pool_.ensure_batch_blocks(items, n_items);
 			if (erc != 0)
 				return erc;
@@ -1537,6 +1398,9 @@ public:
 			const size_t k_bytes = static_cast<size_t>(n_tokens) * nkvh * k_row_bytes_;
 			const size_t v_bytes = static_cast<size_t>(n_tokens) * nkvh * v_row_bytes_;
 			if (n_tokens > 0u) {
+				if (kv_pool_.slot_num_blocks(0u) <
+				    KvBlockPool::blocks_for_tokens(pos_start + n_tokens))
+					return -EINVAL;
 				uint8_t *dst_k = dst + cur_off;
 				uint8_t *dst_v = dst + cur_off + k_bytes;
 				for (uint32_t t = 0u; t < n_tokens; t++) {
@@ -1622,6 +1486,8 @@ public:
 			const size_t k_bytes = static_cast<size_t>(n_tokens) * nkvh * k_row_bytes_;
 			const size_t v_bytes = static_cast<size_t>(n_tokens) * nkvh * v_row_bytes_;
 			if (n_tokens > 0u) {
+				if (!kv_range_writable(0u, pos_start, n_tokens))
+					return -EINVAL;
 				int erc = kv_pool_.ensure_slot_blocks(0u, pos_start + n_tokens);
 				if (erc != 0)
 					return erc;
@@ -1629,7 +1495,10 @@ public:
 				const uint8_t *src_v = src + cur_off + k_bytes;
 				for (uint32_t t = 0u; t < n_tokens; t++) {
 					const uint32_t p = pos_start + t;
-					const uint32_t phys = kv_pool_.lookup_block(0u, p >> kKvBlockShift);
+					const uint32_t blk = p >> kKvBlockShift;
+					if (!kv_pool_.is_block_writable(0u, blk))
+						return -EINVAL;
+					const uint32_t phys = kv_pool_.lookup_block(0u, blk);
 					if (phys == kInvalidKvBlock)
 						return -EINVAL;
 					const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
@@ -1695,7 +1564,7 @@ public:
 		if (!experts_only_ && slot_states_[slot_id].size() != layers_.size())
 			return -EINVAL;
 		if (!experts_only_ && has_full_attn_ && seq_len > 0u) {
-			const uint32_t need_blks = (seq_len + kKvBlockSize - 1u) >> kKvBlockShift;
+			const uint32_t need_blks = KvBlockPool::blocks_for_tokens(seq_len);
 			if (kv_pool_.slot_num_blocks(slot_id) < need_blks)
 				return -EINVAL;
 		}
@@ -1739,6 +1608,8 @@ public:
 						for (uint32_t t = 0u; t < seq_len; t++) {
 							const uint32_t phys = kv_pool_.lookup_block(
 								slot_id, t >> kKvBlockShift);
+							if (phys == kInvalidKvBlock)
+								return -EINVAL;
 							const uint32_t off_in_blk = t & (kKvBlockSize - 1u);
 							for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
 								const uint64_t k_off = kv_pool_row_offset(
@@ -1862,8 +1733,11 @@ public:
 					if (do_copy && copy_seq > start_tok) {
 						auto &pk = paged_kv_layers_[i];
 						for (uint32_t t = start_tok; t < copy_seq; t++) {
+							const uint32_t blk = t >> kKvBlockShift;
+							if (!kv_pool_.is_block_writable(slot_id, blk))
+								return -EINVAL;
 							const uint32_t phys = kv_pool_.lookup_block(
-								slot_id, t >> kKvBlockShift);
+								slot_id, blk);
 							if (phys == kInvalidKvBlock)
 								return -EINVAL;
 							const uint32_t off_in_blk = t & (kKvBlockSize - 1u);
@@ -1921,23 +1795,18 @@ public:
 		if (prc != 0)
 			return prc;
 
-		if (skip_kv_blocks == 0u) {
-			reset_slot(slot_id);
-			if (has_full_attn_ && copy_seq > 0u) {
-				int erc = kv_pool_.ensure_slot_blocks(slot_id, copy_seq);
-				if (erc != 0)
-					return erc;
-			}
-		} else {
-			/* Preserve pinned [0..skip_kv_blocks), allocate trailing blocks atomically before mutating */
-			int erc = kv_pool_.ensure_slot_blocks(slot_id, copy_seq);
+		if (has_full_attn_) {
+			/*
+			 * Atomically validate capacity & prepare [skip_kv_blocks .. need_blks) as
+			 * fresh private unhashed refcount==1 blocks BEFORE mutating any non-KV
+			 * state. Preserves pinned CoW blocks [0 .. skip_kv_blocks) and guarantees
+			 * zero mutation on -ENOSPC or -EINVAL.
+			 */
+			int erc = kv_pool_.prepare_restore_blocks(slot_id, skip_kv_blocks, copy_seq);
 			if (erc != 0)
 				return erc;
-			const uint32_t need_blks = (copy_seq + kKvBlockSize - 1u) >> kKvBlockShift;
-			if (kv_pool_.slot_num_blocks(slot_id) > need_blks)
-				kv_pool_.truncate_slot(slot_id, need_blks);
-			reset_slot_non_kv(slot_id);
 		}
+		reset_slot_non_kv(slot_id);
 
 		prc = walk_payload(true);
 		if (prc != 0)
@@ -2014,6 +1883,8 @@ public:
 			return vrc;
 
 		if (lw.kind == LayerKind::FullAttention && has_full_attn_) {
+			if (!kv_range_writable(slot_id, pos, n_tokens))
+				return -EINVAL;
 			int erc = kv_pool_.ensure_slot_blocks(slot_id, pos + n_tokens);
 			if (erc != 0)
 				return erc;
@@ -2076,6 +1947,10 @@ public:
 			return vrc;
 
 		if (lw.kind == LayerKind::FullAttention && has_full_attn_) {
+			for (uint32_t i = 0u; i < n_items; i++) {
+				if (!kv_range_writable(items[i].slot_id, items[i].pos, 1u))
+					return -EINVAL;
+			}
 			int erc = kv_pool_.ensure_batch_blocks(items, n_items);
 			if (erc != 0)
 				return erc;
@@ -2561,6 +2436,20 @@ private:
 				return true;
 		}
 		return false;
+	}
+
+	bool kv_range_writable(uint32_t slot_id, uint32_t pos, uint32_t n_tokens) const
+	{
+		if (n_tokens == 0u)
+			return true;
+		const uint32_t cur_blks = kv_pool_.slot_num_blocks(slot_id);
+		const uint32_t b_first  = pos >> kKvBlockShift;
+		const uint32_t b_last   = (pos + n_tokens - 1u) >> kKvBlockShift;
+		for (uint32_t b = b_first; b <= b_last && b < cur_blks; b++) {
+			if (!kv_pool_.is_block_writable(slot_id, b))
+				return false;
+		}
+		return true;
 	}
 
 	void reset_mtp_state()
@@ -3794,7 +3683,10 @@ private:
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
-			const uint32_t phys_blk = kv_pool_.lookup_block(slot_id, cur_pos >> kKvBlockShift);
+			const uint32_t blk = cur_pos >> kKvBlockShift;
+			if (!kv_pool_.is_block_writable(slot_id, blk))
+				return -EINVAL;
+			const uint32_t phys_blk = kv_pool_.lookup_block(slot_id, blk);
 			if (phys_blk == kInvalidKvBlock)
 				return -EINVAL;
 			const uint32_t off_in_blk = cur_pos & (kKvBlockSize - 1u);

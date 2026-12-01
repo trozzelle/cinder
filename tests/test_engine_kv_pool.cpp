@@ -3,13 +3,17 @@
  *
  * Unit & integration tests for:
  *   - Standalone KvBlockPool (alloc/free/truncate/dirty ranges, CoW prefix
- *     sharing, exact 16-token collision protection, warm LRU eviction,
- *     concurrent block deduplication, atomic batch -ENOSPC reservation)
+ *     sharing, token-content mismatch verification, warm LRU eviction,
+ *     concurrent & warm block deduplication, incremental pos_start > 0 commit,
+ *     atomic prepare_restore_blocks & batch -ENOSPC reservation)
+ *   - Reference F16/Q8_0/Q4_0 quantization row primitives (zeros, negative-max,
+ *     alternating signs, NaN clamping) and ComputeBackend defaults / v2 headers
  *   - CpuRefBackend paged KV & F16/Q8_0/Q4_0/mixed quantization oracle:
- *     * Logit parity across F16/Q8_0/Q4_0/mixed + head_dim % 32 validation
- *     * CoW shared prefix bit-exact logits across concurrent slots
- *     * Hybrid qwen35 StateSnapshot v2 + skip_kv_blocks partial restore
- *     * PrefillDecode export_layer_state/import_layer_state in F16/Q8_0/Q4_0
+ *     * Logit parity across F16/Q8_0/Q4_0/mixed + head_dim % 32 & enum validation
+ *     * alloc_state_slots non-multiple-of-16 multi-slot pool sizing
+ *     * CoW shared prefix bit-exact logits & immutability write-guards
+ *     * Hybrid qwen35 StateSnapshot v2 + skip_kv_blocks CoW protection & -ENOSPC atomicity
+ *     * PrefillDecode full & chunked cross-boundary export/import in F16/Q8_0/Q4_0
  *     * qwen4exp QSA sparse attention over paged Q8_0 KV
  *     * Tight kv_pool_tokens -ENOSPC slot & recurrent-state preservation
  */
@@ -28,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -1113,6 +1118,601 @@ void test_cpu_qsa_paged_and_tight_pool_enospc()
 	std::printf("[PASS] test_cpu_qsa_paged_and_tight_pool_enospc\n");
 }
 
+void test_pool_incremental_commit_warm_dedup_and_helpers()
+{
+	/* Static sizing & enum validation helpers */
+	CHECK(KvBlockPool::blocks_for_tokens(0u) == 0u, "blocks_for_tokens(0)==0");
+	CHECK(KvBlockPool::blocks_for_tokens(1u) == 1u, "blocks_for_tokens(1)==1");
+	CHECK(KvBlockPool::blocks_for_tokens(16u) == 1u, "blocks_for_tokens(16)==1");
+	CHECK(KvBlockPool::blocks_for_tokens(17u) == 2u, "blocks_for_tokens(17)==2");
+	CHECK(KvBlockPool::blocks_for_tokens(0xFFFFFFFFu) == 0x10000000u,
+	      "blocks_for_tokens 64-bit overflow safe");
+	CHECK(KvBlockPool::default_pool_blocks(4u, 20u, 0u) == 8u,
+	      "default_pool_blocks(4, 20, 0) == 8");
+	CHECK(KvBlockPool::default_pool_blocks(16u, 1u, 0u) == 16u,
+	      "default_pool_blocks(16, 1, 0) == 16");
+	CHECK(KvBlockPool::default_pool_blocks(4u, 64u, 32u) == 2u,
+	      "default_pool_blocks explicit budget 32 -> 2");
+	CHECK(KvBlockPool::default_pool_blocks(4u, 64u, 1u) == 1u,
+	      "default_pool_blocks explicit budget 1 -> 1");
+
+	const auto bad_type = static_cast<KvCacheType>(99u);
+	CHECK(!kv_type_is_valid(bad_type), "invalid KvCacheType enum rejected by kv_type_is_valid");
+	CHECK(!kv_type_valid_for_head_dim(bad_type, 64u),
+	      "invalid KvCacheType enum rejected even when head_dim % 32 == 0");
+
+	KvBlockPool pool;
+	CHECK(pool.init(4u, 64u, 8u, bad_type, KvCacheType::F16) == -EINVAL,
+	      "KvBlockPool::init rejects invalid kv_type_k");
+	CHECK(pool.init(4u, 64u, 8u, KvCacheType::F16, bad_type) == -EINVAL,
+	      "KvBlockPool::init rejects invalid kv_type_v");
+	CHECK(pool.init(4u, 64u, 8u) == 0, "pool init");
+
+	std::vector<int32_t> toks(48u);
+	for (uint32_t i = 0u; i < 48u; i++)
+		toks[i] = static_cast<int32_t>(1000u + i);
+
+	/* 1. Chunked prefill crossing block boundaries with pos_start > 0 */
+	CHECK(pool.ensure_slot_blocks(0u, 10u) == 0, "slot 0 chunk [0..10)");
+	CHECK(pool.is_block_writable(0u, 0u), "uncommitted private blk 0 writable");
+	CHECK(!pool.is_block_writable(0u, 1u), "unallocated blk 1 not writable");
+	pool.commit_full_blocks(0u, toks.data(), 0u, 10u);
+	CHECK(pool.is_block_writable(0u, 0u), "incomplete blk 0 stays writable");
+	CHECK(pool.count_matching_prefix_blocks(toks.data(), 48u) == 0u, "no full blocks yet");
+
+	CHECK(pool.ensure_slot_blocks(0u, 22u) == 0, "slot 0 chunk [10..22)");
+	pool.commit_full_blocks(0u, toks.data(), 10u, 12u);
+	CHECK(!pool.is_block_writable(0u, 0u), "completed blk 0 sealed & immutable");
+	CHECK(pool.is_block_writable(0u, 1u), "partial blk 1 still writable");
+	CHECK(pool.count_matching_prefix_blocks(toks.data(), 48u) == 1u, "1 full block resident");
+
+	CHECK(pool.ensure_slot_blocks(0u, 32u) == 0, "slot 0 chunk [22..32)");
+	pool.commit_full_blocks(0u, toks.data(), 22u, 10u);
+	CHECK(!pool.is_block_writable(0u, 1u), "completed blk 1 sealed via pos_start=22");
+	CHECK(pool.count_matching_prefix_blocks(toks.data(), 48u) == 2u, "2 full blocks resident");
+
+	/* 2. Single-token decode completing a block (pos_start = 15, n_tokens = 1) */
+	std::vector<int32_t> toks_b(32u);
+	for (uint32_t i = 0u; i < 32u; i++)
+		toks_b[i] = static_cast<int32_t>(2000u + i);
+	CHECK(pool.ensure_slot_blocks(1u, 16u) == 0, "slot 1 alloc blk 0");
+	pool.commit_full_blocks(1u, toks_b.data(), 15u, 1u);
+	CHECK(!pool.is_block_writable(1u, 0u), "pos_start=15, n_tokens=1 seals blk 0");
+	CHECK(pool.count_matching_prefix_blocks(toks_b.data(), 32u) == 1u, "toks_b blk 0 resident");
+
+	/* 3. Pin blk 0 on slot 2, extend and commit blk 1 via pos_start = 16 */
+	CHECK(pool.match_and_pin_prefix(2u, toks_b.data(), 16u) == 16u, "slot 2 pin blk 0");
+	CHECK(!pool.is_block_writable(2u, 0u), "pinned blk 0 not writable");
+	CHECK(pool.ensure_slot_blocks(2u, 32u) == 0, "slot 2 alloc blk 1");
+	CHECK(pool.is_block_writable(2u, 1u), "fresh blk 1 writable");
+	pool.commit_full_blocks(2u, toks_b.data(), 16u, 16u);
+	CHECK(!pool.is_block_writable(2u, 1u), "blk 1 sealed after pinning blk 0");
+	CHECK(pool.count_matching_prefix_blocks(toks_b.data(), 32u) == 2u, "toks_b 2 blocks resident");
+
+	/* 4. match_and_pin_prefix(slot, nullptr, 0u) frees existing blocks consistently */
+	CHECK(pool.match_and_pin_prefix(2u, nullptr, 0u) == 0u, "match_and_pin 0 tokens");
+	CHECK(pool.slot_num_blocks(2u) == 0u, "match_and_pin 0 tokens freed slot 2");
+
+	/* 5. Warm-block deduplication */
+	pool.reset_all();
+	CHECK(pool.ensure_slot_blocks(0u, 16u) == 0, "warm dedup slot 0 alloc");
+	const uint32_t p_warm = pool.lookup_block(0u, 0u);
+	pool.commit_full_blocks(0u, toks.data(), 0u, 16u);
+	pool.free_slot(0u);
+	auto st = pool.stats();
+	CHECK(st.used_blocks == 0u && st.warm_blocks == 1u && st.free_blocks == 7u,
+	      "blk 0 moved to warm_list");
+	/* count_matching_prefix_blocks sees warm block without promoting it */
+	const uint64_t hits_before = pool.stats().shared_block_hits;
+	CHECK(pool.count_matching_prefix_blocks(toks.data(), 16u) == 1u,
+	      "count_matching_prefix_blocks sees warm block");
+	CHECK(pool.stats().warm_blocks == 1u && pool.stats().used_blocks == 0u &&
+	      pool.stats().shared_block_hits == hits_before,
+	      "count_matching_prefix_blocks is strictly read-only");
+
+	CHECK(pool.ensure_slot_blocks(1u, 16u) == 0, "warm dedup slot 1 private alloc");
+	CHECK(pool.lookup_block(1u, 0u) != p_warm, "slot 1 took free block (not warm)");
+	pool.commit_full_blocks(1u, toks.data(), 0u, 16u);
+	CHECK(pool.lookup_block(1u, 0u) == p_warm, "slot 1 deduplicated onto warm physical block");
+	st = pool.stats();
+	CHECK(st.used_blocks == 1u && st.warm_blocks == 0u && st.free_blocks == 7u &&
+	      st.used_blocks + st.warm_blocks + st.free_blocks == st.total_blocks,
+	      "warm dedup conserves used + warm + free == total");
+
+	/* 6. can_ensure_batch_blocks read-only preflight + prepare_restore_blocks atomicity */
+	KvBlockPool tight;
+	CHECK(tight.init(3u, 64u, 4u) == 0, "tight pool 4 blocks");
+	CHECK(tight.ensure_slot_blocks(0u, 48u) == 0, "slot 0 takes 3 blocks");
+	tight.commit_full_blocks(0u, toks.data(), 0u, 48u);
+	const uint32_t s0_b0 = tight.lookup_block(0u, 0u);
+	const uint32_t s0_b1 = tight.lookup_block(0u, 1u);
+	const uint32_t s0_b2 = tight.lookup_block(0u, 2u);
+	CHECK(tight.avail_blocks() == 1u, "1 block available");
+
+	const BatchItem ok_batch[1]  = {{1u, 0u}};
+	const BatchItem bad_batch[2] = {{1u, 0u}, {2u, 0u}};
+	tight.clear_dirty();
+	CHECK(tight.can_ensure_batch_blocks(ok_batch, 1u), "can_ensure true for 1 needed");
+	CHECK(!tight.can_ensure_batch_blocks(bad_batch, 2u), "can_ensure false for 2 needed");
+	CHECK(!tight.any_dirty() && tight.avail_blocks() == 1u, "can_ensure is read-only");
+
+	/* Slot 1 pins all 3 shared blocks [0, 1, 2]; prepare_restore_blocks(1, skip=2, copy_seq=37)
+	 * must NOT overwrite s0_b2, must allocate the 1 free block as private writable blk 2! */
+	CHECK(tight.match_and_pin_prefix(1u, toks.data(), 48u) == 48u, "slot 1 pins 3 shared blks");
+	CHECK(tight.lookup_block(1u, 2u) == s0_b2, "slot 1 shares blk 2 before restore");
+	CHECK(tight.prepare_restore_blocks(1u, 2u, 37u) == 0, "prepare_restore_blocks succeeds");
+	CHECK(tight.lookup_block(1u, 0u) == s0_b0 && tight.lookup_block(1u, 1u) == s0_b1,
+	      "skip_kv_blocks=2 preserved pinned [0, 1]");
+	CHECK(tight.lookup_block(1u, 2u) != s0_b2 && tight.is_block_writable(1u, 2u),
+	      "blk 2 replaced with fresh private writable block");
+	CHECK(tight.lookup_block(0u, 2u) == s0_b2 && !tight.is_block_writable(0u, 2u),
+	      "slot 0 shared blk 2 untouched & still sealed");
+
+	/* Now avail_blocks()==0; slot 1 holds [s0_b0(rc=2), s0_b1(rc=2), priv(rc=1)].
+	 * prepare_restore_blocks(1, skip=0, copy_seq=32) needs 2 blocks but only 1 is reclaimable -> -ENOSPC
+	 * with zero mutation! */
+	CHECK(tight.avail_blocks() == 0u, "pool full");
+	const uint32_t s1_priv = tight.lookup_block(1u, 2u);
+	CHECK(tight.prepare_restore_blocks(1u, 0u, 32u) == -ENOSPC,
+	      "prepare_restore_blocks(skip=0) rejects -ENOSPC without mutating slot 1");
+	CHECK(tight.slot_num_blocks(1u) == 3u && tight.lookup_block(1u, 2u) == s1_priv,
+	      "slot 1 unchanged after -ENOSPC");
+
+	/* Reclaiming slot 1's own exclusive block allows copy_seq=16 (needs 1 block) to succeed! */
+	CHECK(tight.prepare_restore_blocks(1u, 0u, 16u) == 0,
+	      "prepare_restore_blocks reclaims slot 1 exclusive block");
+	CHECK(tight.slot_num_blocks(1u) == 1u && tight.is_block_writable(1u, 0u),
+	      "slot 1 now has 1 private writable block");
+
+	std::printf("[PASS] test_pool_incremental_commit_warm_dedup_and_helpers\n");
+}
+
+void test_quant_row_edge_cases()
+{
+	const uint32_t hd = 64u;
+	std::vector<float> q_ones(hd, 1.0f);
+
+	/* 1. All-zero groups across F16, Q8_0, Q4_0 */
+	std::vector<float> zeros(hd, 0.0f);
+	for (KvCacheType kt : {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0}) {
+		std::vector<uint8_t> row(kv_row_bytes(kt, hd), 0xAAu);
+		quantize_kv_row(kt, zeros.data(), row.data(), hd);
+		CHECK(dot_kv_row(kt, row.data(), q_ones.data(), hd) == 0.0f,
+		      "all-zero row dot == 0");
+		std::vector<float> acc(hd, 0.0f);
+		axpy_kv_row(kt, row.data(), 1.0f, acc.data(), hd);
+		for (float v : acc)
+			CHECK(v == 0.0f, "all-zero row axpy == 0");
+	}
+
+	/* 2. Negative-max Q4_0 group (amax_signed < 0) */
+	{
+		std::vector<float> neg_max(hd, 0.0f);
+		neg_max[0]  = -4.0f;
+		neg_max[17] =  3.5f;
+		neg_max[32] = -2.0f;
+		neg_max[49] =  1.75f;
+		std::vector<uint8_t> row(kv_row_bytes(KvCacheType::Q4_0, hd), 0u);
+		quantize_kv_row(KvCacheType::Q4_0, neg_max.data(), row.data(), hd);
+		std::vector<float> deq(hd, 0.0f);
+		axpy_kv_row(KvCacheType::Q4_0, row.data(), 1.0f, deq.data(), hd);
+		CHECK(std::fabs(deq[0]  - (-4.0f)) < 1e-3f, "Q4_0 neg-max lane 0 exact");
+		CHECK(std::fabs(deq[17] -   3.5f ) < 1e-3f, "Q4_0 neg-max lane 17 exact");
+		CHECK(std::fabs(deq[32] - (-2.0f)) < 1e-3f, "Q4_0 neg-max lane 32 exact");
+		CHECK(std::fabs(deq[49] -  1.75f ) < 1e-3f, "Q4_0 neg-max lane 49 exact");
+		const float dot_ref = -4.0f + 3.5f - 2.0f + 1.75f;
+		CHECK(std::fabs(dot_kv_row(KvCacheType::Q4_0, row.data(), q_ones.data(), hd) - dot_ref) < 1e-2f,
+		      "Q4_0 neg-max dot matches");
+	}
+
+	/* 3. Alternating signs across split-half nibbles in Q8_0 and Q4_0 */
+	{
+		std::vector<float> alt(hd);
+		for (uint32_t i = 0u; i < hd; i++)
+			alt[i] = (i & 1u) ? -2.0f : 2.0f;
+		for (KvCacheType kt : {KvCacheType::Q8_0, KvCacheType::Q4_0}) {
+			std::vector<uint8_t> row(kv_row_bytes(kt, hd), 0u);
+			quantize_kv_row(kt, alt.data(), row.data(), hd);
+			std::vector<float> deq(hd, 0.0f);
+			axpy_kv_row(kt, row.data(), 1.0f, deq.data(), hd);
+			const float tol = (kt == KvCacheType::Q8_0) ? 0.05f : 0.30f;
+			for (uint32_t i = 0u; i < hd; i++) {
+				CHECK(std::isfinite(deq[i]) && std::fabs(deq[i] - alt[i]) <= tol,
+				      "alternating sign dequant within tol");
+				CHECK((alt[i] > 0.0f) == (deq[i] > 0.0f), "alternating sign preserved");
+			}
+		}
+	}
+
+	/* 4. NaN clamping (all-NaN and mixed finite + NaN): zero UB, strictly finite outputs */
+	{
+		const float qnan = std::numeric_limits<float>::quiet_NaN();
+		std::vector<float> all_nan(hd, qnan);
+		std::vector<float> mix_nan(hd, 1.0f);
+		mix_nan[3]  = qnan;
+		mix_nan[19] = qnan;
+		mix_nan[40] = qnan;
+		for (KvCacheType kt : {KvCacheType::Q8_0, KvCacheType::Q4_0}) {
+			std::vector<uint8_t> r1(kv_row_bytes(kt, hd), 0u);
+			std::vector<uint8_t> r2(kv_row_bytes(kt, hd), 0u);
+			quantize_kv_row(kt, all_nan.data(), r1.data(), hd);
+			quantize_kv_row(kt, mix_nan.data(), r2.data(), hd);
+			CHECK(std::isfinite(dot_kv_row(kt, r1.data(), q_ones.data(), hd)),
+			      "all-NaN row dot finite");
+			CHECK(std::isfinite(dot_kv_row(kt, r2.data(), q_ones.data(), hd)),
+			      "mixed-NaN row dot finite");
+			std::vector<float> a1(hd, 0.0f), a2(hd, 0.0f);
+			axpy_kv_row(kt, r1.data(), 1.0f, a1.data(), hd);
+			axpy_kv_row(kt, r2.data(), 1.0f, a2.data(), hd);
+			for (uint32_t i = 0u; i < hd; i++) {
+				CHECK(std::isfinite(a1[i]) && std::isfinite(a2[i]),
+				      "NaN row axpy finite");
+			}
+		}
+	}
+
+	std::printf("[PASS] test_quant_row_edge_cases\n");
+}
+
+void test_cpu_cow_protection_restore_atomicity_and_alloc_compat()
+{
+	ScopedTempFile tmp_q3(write_tiny_model(ArchKind::Qwen3, 404u, 64u));
+	GgufFile gguf_q3;
+	std::string err;
+	CHECK(gguf_q3.open(tmp_q3.path(), &err) == 0, err.c_str());
+	ModelConfig cfg_q3;
+	CHECK(gguf_q3.parse_model_config(cfg_q3, &err) == 0, err.c_str());
+
+	/* 1. alloc_state_slots(20, 4) & (1, 16) backward compatibility (C2 regression) */
+	{
+		auto be = create_cpu_backend();
+		CHECK(be->load_model(gguf_q3, cfg_q3, 0u, cfg_q3.n_layers, true, true) == 0, "load q3");
+		CHECK(be->alloc_state_paged({64u, 2u, 0u, static_cast<KvCacheType>(99u), KvCacheType::F16}) == -EINVAL,
+		      "CpuRefBackend rejects invalid KvCacheType enum");
+
+		CHECK(be->alloc_state_slots(20u, 4u) == 0, "alloc_state_slots(20, 4)");
+		CHECK(be->kv_pool_stats().total_blocks == 8u, "alloc_state_slots(20, 4) allocates 4*2=8 blocks");
+		std::vector<int32_t> p20(20u, 5);
+		for (uint32_t s = 0u; s < 4u; s++) {
+			CHECK(be->embed_tokens(p20.data(), 20u) == 0 &&
+			      be->run_layer_range_slot(0u, cfg_q3.n_layers, s, 0u, 20u) == 0,
+			      "all 4 slots reach max_seq_len=20 without -ENOSPC");
+		}
+		CHECK(be->kv_pool_stats().used_blocks == 8u && be->kv_pool_stats().free_blocks == 0u,
+		      "all 8 blocks used cleanly");
+
+		CHECK(be->alloc_state_slots(1u, 16u) == 0, "alloc_state_slots(1, 16)");
+		CHECK(be->kv_pool_stats().total_blocks == 16u, "alloc_state_slots(1, 16) allocates 16 blocks");
+	}
+
+	/* 2. CoW write-guard + match_and_pin(n=0) + restore with 0 < skip_kv_blocks < cur_blks (C1) */
+	{
+		auto be = create_cpu_backend();
+		auto be_ref = create_cpu_backend();
+		CHECK(be->load_model(gguf_q3, cfg_q3, 0u, cfg_q3.n_layers, true, true) == 0 &&
+		      be_ref->load_model(gguf_q3, cfg_q3, 0u, cfg_q3.n_layers, true, true) == 0, "load q3");
+		CHECK(be->alloc_state_paged({64u, 4u, 256u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      be_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "alloc paged");
+
+		std::vector<int32_t> prompt_a(48u), prompt_b(37u);
+		for (uint32_t i = 0u; i < 48u; i++)
+			prompt_a[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg_q3.vocab_size - 4u));
+		for (uint32_t i = 0u; i < 32u; i++)
+			prompt_b[i] = prompt_a[i];
+		for (uint32_t i = 32u; i < 37u; i++)
+			prompt_b[i] = static_cast<int32_t>(4u + ((i * 7u + 11u) % (cfg_q3.vocab_size - 5u)));
+
+		/* Slot 0 prefills 48 tokens (3 full blocks) and seals all 3 blocks */
+		CHECK(be->embed_tokens(prompt_a.data(), 48u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 0u, 0u, 48u) == 0 &&
+		      be->commit_full_kv_blocks(0u, prompt_a.data(), 0u, 48u) == 0, "slot 0 prefill & commit");
+		CHECK(be_ref->embed_tokens(prompt_a.data(), 48u) == 0 &&
+		      be_ref->run_layer_range_slot(0u, cfg_q3.n_layers, 0u, 0u, 48u) == 0, "ref prefill A");
+		CHECK(be->count_matching_prefix_blocks(prompt_a.data(), 48u) == 3u,
+		      "CpuRefBackend::count_matching_prefix_blocks == 3");
+
+		/* CoW immutability write-guard: writing into committed block 0 or 2 must fail with -EINVAL */
+		const int32_t dummy_tok = 6;
+		CHECK(be->embed_tokens(&dummy_tok, 1u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 0u, 15u, 1u) == -EINVAL,
+		      "CoW write-guard rejects run_layer_range_slot on committed blk 0");
+		const int32_t btoks2[2] = {6, 7};
+		const BatchItem bitems2[2] = {{0u, 47u}, {3u, 0u}};
+		CHECK(be->embed_tokens(btoks2, 2u) == 0 &&
+		      be->run_layer_range_batched(0u, cfg_q3.n_layers, bitems2, 2u) == -EINVAL,
+		      "CoW write-guard rejects run_layer_range_batched on committed blk 2");
+		CHECK(be->kv_pool_stats().used_blocks == 3u,
+		      "batched CoW rejection did not allocate blocks for slot 3");
+
+		/* import_layer_state over committed slot 0 block 0 must fail with -EINVAL */
+		ScopedSharedBuf sbuf;
+		CHECK(sbuf.init(64u * 1024u), "init shared buf");
+		CHECK(be->export_layer_state(0u, 0u, 16u, sbuf.buf(), 0u) == 0, "export committed blk 0 ok");
+		CHECK(be->import_layer_state(0u, 0u, 16u, sbuf.buf(), 0u) == -EINVAL,
+		      "CoW write-guard rejects import_layer_state onto committed blk 0");
+		CHECK(be->export_layer_state(0u, 48u, 4u, sbuf.buf(), 0u) == -EINVAL,
+		      "export_layer_state upfront check rejects unallocated range");
+
+		/* Slot 1 prefills prompt_b (37 tokens, shares [0..32), diverges [32..37)) and captures snap_b */
+		CHECK(be->embed_tokens(prompt_b.data(), 37u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 1u, 0u, 37u) == 0, "slot 1 prefill B");
+		StateSnapshot snap_b;
+		CHECK(be->capture_state_snapshot_slot(1u, 37u, 0u, snap_b) == 0, "capture snap_b");
+
+		/* C1 test: Slot 2 pins ALL 3 blocks [0, 1, 2] of prompt_a, then restores snap_b with skip_kv_blocks=2! */
+		uint32_t matched = 0u;
+		CHECK(be->match_and_pin_prefix_blocks(2u, prompt_a.data(), 48u, matched) == 0 &&
+		      matched == 48u, "slot 2 pins 3 shared blocks");
+		CHECK(be->restore_state_snapshot_slot(2u, snap_b, 37u, 2u) == 0,
+		      "restore snap_b onto slot 2 with 0 < skip_kv_blocks(2) < cur_blks(3)");
+
+		/* Verify BOTH slot 2 matches slot 1 AND slot 0's shared block 2 was NOT corrupted! */
+		const int32_t next_tok = 11;
+		std::vector<float> lg0(cfg_q3.vocab_size), lg0_ref(cfg_q3.vocab_size);
+		std::vector<float> lg1(cfg_q3.vocab_size), lg2(cfg_q3.vocab_size);
+		CHECK(be->embed_tokens(&next_tok, 1u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 0u, 48u, 1u) == 0 &&
+		      be->final_norm_and_lm_head(1u, true, lg0.data()) == 0, "slot 0 decode");
+		CHECK(be_ref->embed_tokens(&next_tok, 1u) == 0 &&
+		      be_ref->run_layer_range_slot(0u, cfg_q3.n_layers, 0u, 48u, 1u) == 0 &&
+		      be_ref->final_norm_and_lm_head(1u, true, lg0_ref.data()) == 0, "ref slot 0 decode");
+		CHECK(max_abs_diff(lg0, lg0_ref) == 0.0f,
+		      "C1: slot 0 shared block 2 completely uncorrupted after slot 2 restore");
+
+		CHECK(be->embed_tokens(&next_tok, 1u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 1u, 37u, 1u) == 0 &&
+		      be->final_norm_and_lm_head(1u, true, lg1.data()) == 0, "slot 1 decode");
+		CHECK(be->embed_tokens(&next_tok, 1u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 2u, 37u, 1u) == 0 &&
+		      be->final_norm_and_lm_head(1u, true, lg2.data()) == 0, "slot 2 decode");
+		CHECK(max_abs_diff(lg1, lg2) == 0.0f,
+		      "C1: slot 2 restored trailing [32..37) matches slot 1 bit-exact");
+
+		/* Truncated Qwen3 restore at exact block boundary copy_seq == skip_kv_blocks * 16 */
+		CHECK(be->match_and_pin_prefix_blocks(3u, prompt_a.data(), 48u, matched) == 0 &&
+		      matched == 48u, "slot 3 pins 3 blocks");
+		CHECK(be->restore_state_snapshot_slot(3u, snap_b, 32u, 2u) == 0,
+		      "truncated Qwen3 restore with copy_seq == skip_kv_blocks * 16");
+		std::vector<float> lg3(cfg_q3.vocab_size), lg3_ref(cfg_q3.vocab_size);
+		CHECK(be->embed_tokens(&next_tok, 1u) == 0 &&
+		      be->run_layer_range_slot(0u, cfg_q3.n_layers, 3u, 32u, 1u) == 0 &&
+		      be->final_norm_and_lm_head(1u, true, lg3.data()) == 0, "slot 3 decode at pos 32");
+		CHECK(be_ref->embed_tokens(prompt_a.data(), 32u) == 0 &&
+		      be_ref->run_layer_range_slot(0u, cfg_q3.n_layers, 1u, 0u, 32u) == 0 &&
+		      be_ref->embed_tokens(&next_tok, 1u) == 0 &&
+		      be_ref->run_layer_range_slot(0u, cfg_q3.n_layers, 1u, 32u, 1u) == 0 &&
+		      be_ref->final_norm_and_lm_head(1u, true, lg3_ref.data()) == 0, "ref pos 32 decode");
+		CHECK(max_abs_diff(lg3, lg3_ref) == 0.0f, "truncated exact-boundary restore bit-exact");
+
+		/* match_and_pin_prefix_blocks(slot, nullptr, 0) frees slot; (nullptr, 16) returns -EINVAL */
+		CHECK(be->match_and_pin_prefix_blocks(3u, nullptr, 16u, matched) == -EINVAL,
+		      "nullptr with n_tokens>0 returns -EINVAL");
+		CHECK(be->match_and_pin_prefix_blocks(3u, nullptr, 0u, matched) == 0 && matched == 0u,
+		      "n_tokens==0 with nullptr clears slot 3");
+	}
+
+	/* 3. Hybrid Qwen35 restore -ENOSPC atomicity for both skip_kv_blocks == 0 and > 0 (I2 regression) */
+	{
+		ScopedTempFile tmp_q35(write_tiny_model(ArchKind::Qwen35, 606u, 64u));
+		GgufFile gguf_q35;
+		CHECK(gguf_q35.open(tmp_q35.path(), &err) == 0, err.c_str());
+		ModelConfig cfg_q35;
+		CHECK(gguf_q35.parse_model_config(cfg_q35, &err) == 0, err.c_str());
+
+		auto be_src   = create_cpu_backend();
+		auto be_tight = create_cpu_backend();
+		auto be_ref   = create_cpu_backend();
+		CHECK(be_src->load_model(gguf_q35, cfg_q35, 0u, cfg_q35.n_layers, true, true) == 0 &&
+		      be_tight->load_model(gguf_q35, cfg_q35, 0u, cfg_q35.n_layers, true, true) == 0 &&
+		      be_ref->load_model(gguf_q35, cfg_q35, 0u, cfg_q35.n_layers, true, true) == 0,
+		      "load qwen35");
+		CHECK(be_src->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      be_tight->alloc_state_paged({64u, 2u, 32u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      be_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "alloc qwen35 tight=2 blocks");
+
+		std::vector<int32_t> p37(37u);
+		for (uint32_t i = 0u; i < 37u; i++)
+			p37[i] = static_cast<int32_t>(3u + (i * 9u) % (cfg_q35.vocab_size - 4u));
+		CHECK(be_src->embed_tokens(p37.data(), 37u) == 0 &&
+		      be_src->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 0u, 37u) == 0, "src prefill 37");
+		StateSnapshot snap_3blk;
+		CHECK(be_src->capture_state_snapshot_slot(0u, 37u, 0u, snap_3blk) == 0, "capture 3-blk snap");
+
+		/* Fill both blocks in be_tight: slot 0 has 16 tokens (committed), slot 1 has 10 tokens */
+		CHECK(be_tight->embed_tokens(p37.data(), 16u) == 0 &&
+		      be_tight->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 0u, 16u) == 0 &&
+		      be_tight->commit_full_kv_blocks(0u, p37.data(), 0u, 16u) == 0, "tight slot 0 prefill 16");
+		CHECK(be_ref->embed_tokens(p37.data(), 16u) == 0 &&
+		      be_ref->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 0u, 16u) == 0, "ref slot 0 prefill 16");
+		CHECK(be_tight->embed_tokens(p37.data(), 10u) == 0 &&
+		      be_tight->run_layer_range_slot(0u, cfg_q35.n_layers, 1u, 0u, 10u) == 0, "tight slot 1 prefill 10");
+		CHECK(be_tight->kv_pool_stats().free_blocks == 0u, "tight pool full (2/2)");
+
+		const BatchItem probe_fail[1] = {{0u, 16u}};
+		CHECK(!be_tight->can_reserve_batch_kv_blocks(probe_fail, 1u),
+		      "can_reserve_batch_kv_blocks false when pool full");
+
+		/* Restore needing 3 blocks with skip_kv_blocks == 0 -> -ENOSPC with ZERO mutation of slot 0! */
+		CHECK(be_tight->restore_state_snapshot_slot(0u, snap_3blk, 37u, 0u) == -ENOSPC,
+		      "I2: restore(skip=0) returns -ENOSPC");
+		/* Restore needing 2 more blocks with skip_kv_blocks == 1 -> -ENOSPC with ZERO mutation! */
+		CHECK(be_tight->restore_state_snapshot_slot(0u, snap_3blk, 37u, 1u) == -ENOSPC,
+		      "I2: restore(skip=1) returns -ENOSPC");
+
+		/* Free slot 1 so slot 0 can decode pos 16; if slot 0's KV or DeltaNet state was wiped,
+		 * logits at pos 16 would diverge from be_ref! */
+		be_tight->reset_slot(1u);
+		const int32_t tok16 = 13;
+		std::vector<float> lg_t(cfg_q35.vocab_size), lg_r(cfg_q35.vocab_size);
+		CHECK(be_tight->embed_tokens(&tok16, 1u) == 0 &&
+		      be_tight->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 16u, 1u) == 0 &&
+		      be_tight->final_norm_and_lm_head(1u, true, lg_t.data()) == 0, "tight slot 0 decode");
+		CHECK(be_ref->embed_tokens(&tok16, 1u) == 0 &&
+		      be_ref->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 16u, 1u) == 0 &&
+		      be_ref->final_norm_and_lm_head(1u, true, lg_r.data()) == 0, "ref slot 0 decode");
+		CHECK(max_abs_diff(lg_t, lg_r) == 0.0f,
+		      "I2: slot 0 KV + DeltaNet state completely intact after -ENOSPC restore(skip=0 & 1)");
+	}
+
+	/* 4. Chunked export/import across a 16-token block boundary + -ENOSPC on import */
+	{
+		ScopedTempFile tmp_q35(write_tiny_model(ArchKind::Qwen35, 707u, 64u));
+		GgufFile gguf_q35;
+		CHECK(gguf_q35.open(tmp_q35.path(), &err) == 0, err.c_str());
+		ModelConfig cfg_q35;
+		CHECK(gguf_q35.parse_model_config(cfg_q35, &err) == 0, err.c_str());
+
+		auto p_be   = create_cpu_backend();
+		auto d_be   = create_cpu_backend();
+		auto tiny_d = create_cpu_backend();
+		CHECK(p_be->load_model(gguf_q35, cfg_q35, 0u, cfg_q35.n_layers, true, true) == 0 &&
+		      d_be->load_model(gguf_q35, cfg_q35, 0u, cfg_q35.n_layers, true, true) == 0 &&
+		      tiny_d->load_model(gguf_q35, cfg_q35, 0u, cfg_q35.n_layers, true, true) == 0,
+		      "load chunked export/import backends");
+		CHECK(p_be->alloc_state_paged({64u, 1u, 64u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      d_be->alloc_state_paged({64u, 1u, 64u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      tiny_d->alloc_state_paged({64u, 1u, 16u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "alloc chunked backends (tiny_d has 1 block)");
+
+		std::vector<int32_t> p25(25u);
+		for (uint32_t i = 0u; i < 25u; i++)
+			p25[i] = static_cast<int32_t>(2u + (i * 11u) % (cfg_q35.vocab_size - 3u));
+		CHECK(p_be->embed_tokens(p25.data(), 25u) == 0 &&
+		      p_be->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 0u, 25u) == 0, "prefill 25");
+
+		ScopedSharedBuf sbuf;
+		CHECK(sbuf.init(128u * 1024u), "shared buf");
+		/* Export/import layer 0 (recurrent) once, layer 1 (full attn) in two chunks [0..12) and [12..25) */
+		CHECK(p_be->export_layer_state(0u, 0u, 25u, sbuf.buf(), 0u) == 0 &&
+		      d_be->import_layer_state(0u, 0u, 25u, sbuf.buf(), 0u) == 0, "layer 0 transfer");
+		CHECK(p_be->export_layer_state(1u, 0u, 12u, sbuf.buf(), 0u) == 0 &&
+		      d_be->import_layer_state(1u, 0u, 12u, sbuf.buf(), 0u) == 0, "layer 1 chunk [0..12)");
+		CHECK(p_be->export_layer_state(1u, 12u, 13u, sbuf.buf(), 0u) == 0 &&
+		      d_be->import_layer_state(1u, 12u, 13u, sbuf.buf(), 0u) == 0, "layer 1 chunk [12..25)");
+
+		/* tiny_d (1 block) must fail with -ENOSPC importing chunk [12..25) */
+		CHECK(tiny_d->import_layer_state(1u, 12u, 13u, sbuf.buf(), 0u) == -ENOSPC,
+		      "import_layer_state returns -ENOSPC when target pool too small");
+
+		const int32_t tok25 = 15;
+		std::vector<float> lg_p(cfg_q35.vocab_size), lg_d(cfg_q35.vocab_size);
+		CHECK(p_be->embed_tokens(&tok25, 1u) == 0 &&
+		      p_be->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 25u, 1u) == 0 &&
+		      p_be->final_norm_and_lm_head(1u, true, lg_p.data()) == 0, "p_be decode");
+		CHECK(d_be->embed_tokens(&tok25, 1u) == 0 &&
+		      d_be->run_layer_range_slot(0u, cfg_q35.n_layers, 0u, 25u, 1u) == 0 &&
+		      d_be->final_norm_and_lm_head(1u, true, lg_d.data()) == 0, "d_be decode");
+		CHECK(max_abs_diff(lg_p, lg_d) == 0.0f, "chunked cross-boundary export/import bit-exact");
+	}
+
+	std::printf("[PASS] test_cpu_cow_protection_restore_atomicity_and_alloc_compat\n");
+}
+
+void test_backend_defaults_and_snapshot_v2_validation()
+{
+	class StubBackend final : public ComputeBackend {
+	public:
+		uint32_t last_alloc_seq = 0u;
+		BackendKind kind() const override { return BackendKind::Cpu; }
+		std::string device_name() const override { return "stub"; }
+		int load_model(const ModelStore &, const ModelConfig &, uint32_t, uint32_t,
+			       bool, bool, const ExpertSlice &) override { return 0; }
+		int alloc_state(uint32_t max_seq_len) override
+		{
+			last_alloc_seq = max_seq_len;
+			return 0;
+		}
+		void reset_state() override {}
+		int snapshot_recurrent_state() override { return 0; }
+		int rollback_recurrent_state() override { return 0; }
+		int embed_tokens(const int32_t *, uint32_t) override { return 0; }
+		int run_layer_range(uint32_t, uint32_t, uint32_t, uint32_t) override { return 0; }
+		int final_norm_and_lm_head(uint32_t, bool, float *) override { return 0; }
+		int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+		int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+		size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
+		int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+		int import_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+		int sync() override { return 0; }
+	};
+
+	StubBackend stub;
+	CHECK(stub.alloc_state_paged({0u, 1u, 0u, KvCacheType::F16, KvCacheType::F16}) == -EINVAL,
+	      "base alloc_state_paged rejects max_seq_len==0");
+	CHECK(stub.alloc_state_paged({32u, 1u, 0u, static_cast<KvCacheType>(77u), KvCacheType::F16}) == -EINVAL,
+	      "base alloc_state_paged rejects invalid enum");
+	CHECK(stub.alloc_state_paged({32u, 1u, 0u, KvCacheType::Q8_0, KvCacheType::F16}) == -ENOSYS,
+	      "base alloc_state_paged returns -ENOSYS for Q8_0");
+	CHECK(stub.alloc_state_paged({32u, 1u, 0u, KvCacheType::F16, KvCacheType::Q4_0}) == -ENOSYS,
+	      "base alloc_state_paged returns -ENOSYS for Q4_0");
+	CHECK(stub.alloc_state_paged({32u, 1u, 0u, KvCacheType::F16, KvCacheType::F16}) == 0 &&
+	      stub.last_alloc_seq == 32u, "base alloc_state_paged delegates F16");
+	CHECK(stub.can_reserve_batch_kv_blocks(nullptr, 0u), "base can_reserve_batch_kv_blocks default true");
+	CHECK(stub.reserve_batch_kv_blocks(nullptr, 0u) == 0, "base reserve_batch_kv_blocks default 0");
+	CHECK(stub.count_matching_prefix_blocks(nullptr, 0u) == 0u, "base count_matching_prefix_blocks default 0");
+	uint32_t m = 99u;
+	CHECK(stub.match_and_pin_prefix_blocks(0u, nullptr, 0u, m) == 0 && m == 0u,
+	      "base match_and_pin_prefix_blocks resets matched=0");
+	CHECK(stub.commit_full_kv_blocks(0u, nullptr, 0u, 0u) == 0, "base commit_full_kv_blocks default 0");
+	CHECK(stub.kv_pool_stats().total_blocks == 0u, "base kv_pool_stats default empty");
+
+	StateSnapshot dummy_snap;
+	CHECK(stub.restore_state_snapshot_slot(0u, dummy_snap, 0u, 1u) == -ENOSYS,
+	      "base restore_state_snapshot_slot rejects skip_kv_blocks > 0 with -ENOSYS");
+
+	/* If a Metal device is available, verify MetalBackend v2 bridge rejects skip_kv_blocks > 0 & Q8_0 */
+	cinder_metal_ctx_t *mctx = nullptr;
+	if (cinder_metal_ctx_create(&mctx) == 0 && mctx) {
+		auto metal_be = create_metal_backend(mctx);
+		if (metal_be) {
+			CHECK(metal_be->restore_state_snapshot_slot(0u, dummy_snap, 0u, 1u) == -ENOSYS,
+			      "MetalBackend rejects skip_kv_blocks > 0 with -ENOSYS");
+			CHECK(metal_be->alloc_state_paged({32u, 1u, 0u, KvCacheType::Q8_0, KvCacheType::F16}) == -ENOSYS,
+			      "MetalBackend rejects Q8_0 with -ENOSYS");
+			CHECK(metal_be->alloc_state_paged({32u, 1u, 0u, static_cast<KvCacheType>(99u), KvCacheType::F16}) == -EINVAL,
+			      "MetalBackend rejects invalid KvCacheType enum with -EINVAL");
+		}
+		metal_be.reset();
+		cinder_metal_ctx_destroy(mctx);
+	}
+
+	/* validate_state_snapshot_header: reject v1, K-only mismatch, V-only mismatch; accept v2 */
+	auto make_snap = [](uint32_t ver, KvCacheType tk, KvCacheType tv) {
+		StateSnapshot s;
+		StateSnapshotHeader h{kSnapMagicCpu, ver, 0u, 2u, 16u, 0u, 0u, 0u,
+				      static_cast<uint32_t>(tk), static_cast<uint32_t>(tv)};
+		s.payload.resize(sizeof(h));
+		std::memcpy(s.payload.data(), &h, sizeof(h));
+		return s;
+	};
+	StateSnapshotHeader hdr_out{};
+	uint32_t copy_seq = 0u, mtp_copy = 0u;
+	CHECK(validate_state_snapshot_header(make_snap(1u, KvCacheType::F16, KvCacheType::F16),
+					     kSnapMagicCpu, 0u, 2u, false, false, false, 64u, 0u,
+					     hdr_out, copy_seq, mtp_copy, true,
+					     KvCacheType::F16, KvCacheType::F16) == -EINVAL,
+	      "v1 snapshot rejected");
+	CHECK(validate_state_snapshot_header(make_snap(2u, KvCacheType::Q8_0, KvCacheType::F16),
+					     kSnapMagicCpu, 0u, 2u, false, false, false, 64u, 0u,
+					     hdr_out, copy_seq, mtp_copy, true,
+					     KvCacheType::F16, KvCacheType::F16) == -EINVAL,
+	      "kv_type_k mismatch rejected");
+	CHECK(validate_state_snapshot_header(make_snap(2u, KvCacheType::F16, KvCacheType::Q4_0),
+					     kSnapMagicCpu, 0u, 2u, false, false, false, 64u, 0u,
+					     hdr_out, copy_seq, mtp_copy, true,
+					     KvCacheType::F16, KvCacheType::F16) == -EINVAL,
+	      "kv_type_v mismatch rejected");
+	CHECK(validate_state_snapshot_header(make_snap(2u, KvCacheType::Q8_0, KvCacheType::Q4_0),
+					     kSnapMagicCpu, 0u, 2u, false, false, false, 64u, 0u,
+					     hdr_out, copy_seq, mtp_copy, true,
+					     KvCacheType::Q8_0, KvCacheType::Q4_0) == 0 &&
+	      copy_seq == 16u, "matching v2 snapshot accepted");
+
+	std::printf("[PASS] test_backend_defaults_and_snapshot_v2_validation\n");
+}
+
 } /* anonymous namespace */
 
 int main()
@@ -1121,11 +1721,15 @@ int main()
 	test_pool_cow_prefix_share_and_warm_lru();
 	test_pool_concurrent_dedup();
 	test_pool_enospc_atomicity();
+	test_pool_incremental_commit_warm_dedup_and_helpers();
+	test_quant_row_edge_cases();
 	test_cpu_quant_parity_and_head_dim_validation();
 	test_cpu_cow_bit_exact_logits();
 	test_cpu_hybrid_qwen35_skip_kv_blocks_restore();
 	test_cpu_prefill_decode_export_import_quant();
 	test_cpu_qsa_paged_and_tight_pool_enospc();
+	test_cpu_cow_protection_restore_atomicity_and_alloc_compat();
+	test_backend_defaults_and_snapshot_v2_validation();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_kv_pool: %d failure(s)\n", g_fails);

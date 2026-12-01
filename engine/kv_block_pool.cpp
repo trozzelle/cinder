@@ -7,8 +7,10 @@
 
 #include "kv_block_pool.h"
 #include "backend.h"
+#include "ggml_dequant.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace cinder {
@@ -23,14 +25,162 @@ inline uint64_t splitmix64(uint64_t x)
 	return x ^ (x >> 31);
 }
 
-inline uint32_t ceil_div_blocks(uint32_t n_tokens)
+} /* anonymous namespace */
+
+void quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd)
 {
-	if (n_tokens == 0u)
-		return 0u;
-	return static_cast<uint32_t>((static_cast<uint64_t>(n_tokens) + kKvBlockSize - 1u) >> kKvBlockShift);
+	switch (t) {
+	case KvCacheType::F16:
+		for (uint32_t i = 0u; i < hd; i++)
+			write_u16_le(dst + static_cast<size_t>(i) * 2u, f32_to_f16(src[i]));
+		return;
+
+	case KvCacheType::Q8_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const float *x = src + static_cast<size_t>(g) * 32u;
+			uint8_t *blk   = dst + static_cast<size_t>(g) * 34u;
+			float amax = 0.0f;
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const float a = std::fabs(x[j]);
+				if (a > amax)
+					amax = a;
+			}
+			const float d  = amax / 127.0f;
+			const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+			write_u16_le(blk, f32_to_f16(d));
+			auto *qs = reinterpret_cast<int8_t *>(blk + 2u);
+			for (uint32_t j = 0u; j < 32u; j++) {
+				float scaled = x[j] * id;
+				if (!std::isfinite(scaled))
+					scaled = 0.0f;
+				else if (scaled < -127.0f)
+					scaled = -127.0f;
+				else if (scaled > 127.0f)
+					scaled = 127.0f;
+				const long q = std::lrintf(scaled);
+				qs[j] = static_cast<int8_t>(std::clamp<long>(q, -127L, 127L));
+			}
+		}
+		return;
+	}
+
+	case KvCacheType::Q4_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const float *x = src + static_cast<size_t>(g) * 32u;
+			uint8_t *blk   = dst + static_cast<size_t>(g) * 18u;
+			float amax = 0.0f;
+			float amax_signed = 0.0f;
+			for (uint32_t j = 0u; j < 32u; j++) {
+				const float a = std::fabs(x[j]);
+				if (a > amax) {
+					amax = a;
+					amax_signed = x[j];
+				}
+			}
+			const float d  = amax_signed / -8.0f;
+			const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+			write_u16_le(blk, f32_to_f16(d));
+			uint8_t *qs = blk + 2u;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				const float f0 = x[j] * id + 8.5f;
+				const float f1 = x[j + 16u] * id + 8.5f;
+				const int lo = !(f0 > 0.0f) ? 0 : ((f0 >= 15.0f) ? 15 : static_cast<int>(f0));
+				const int hi = !(f1 > 0.0f) ? 0 : ((f1 >= 15.0f) ? 15 : static_cast<int>(f1));
+				qs[j] = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+			}
+		}
+		return;
+	}
+	}
 }
 
-} /* anonymous namespace */
+float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd)
+{
+	float sum = 0.0f;
+	switch (t) {
+	case KvCacheType::F16:
+		for (uint32_t i = 0u; i < hd; i++)
+			sum += q[i] * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return sum;
+
+	case KvCacheType::Q8_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
+			const float *qg = q + static_cast<size_t>(g) * 32u;
+			float bsum = 0.0f;
+			for (uint32_t j = 0u; j < 32u; j++)
+				bsum += qg[j] * static_cast<float>(qs[j]);
+			sum += d * bsum;
+		}
+		return sum;
+	}
+
+	case KvCacheType::Q4_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			const float *qg = q + static_cast<size_t>(g) * 32u;
+			float bsum = 0.0f;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				const int q0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
+				const int q1 = static_cast<int>(qs[j] >> 4) - 8;
+				bsum += qg[j] * static_cast<float>(q0) +
+					qg[j + 16u] * static_cast<float>(q1);
+			}
+			sum += d * bsum;
+		}
+		return sum;
+	}
+	}
+	return 0.0f;
+}
+
+void axpy_kv_row(KvCacheType t, const uint8_t *row, float w, float *acc, uint32_t hd)
+{
+	switch (t) {
+	case KvCacheType::F16:
+		for (uint32_t i = 0u; i < hd; i++)
+			acc[i] += w * f16_to_f32(read_u16_le(row + static_cast<size_t>(i) * 2u));
+		return;
+
+	case KvCacheType::Q8_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 34u;
+			const float wd = w * f16_to_f32(read_u16_le(blk));
+			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
+			float *ag = acc + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 32u; j++)
+				ag[j] += wd * static_cast<float>(qs[j]);
+		}
+		return;
+	}
+
+	case KvCacheType::Q4_0: {
+		const uint32_t ng = hd / 32u;
+		for (uint32_t g = 0u; g < ng; g++) {
+			const uint8_t *blk = row + static_cast<size_t>(g) * 18u;
+			const float wd = w * f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *ag = acc + static_cast<size_t>(g) * 32u;
+			for (uint32_t j = 0u; j < 16u; j++) {
+				const int q0 = static_cast<int>(qs[j] & 0x0Fu) - 8;
+				const int q1 = static_cast<int>(qs[j] >> 4) - 8;
+				ag[j]       += wd * static_cast<float>(q0);
+				ag[j + 16u] += wd * static_cast<float>(q1);
+			}
+		}
+		return;
+	}
+	}
+}
 
 uint64_t hash_kv_block(uint64_t parent_hash, const int32_t *tokens_16)
 {
@@ -51,10 +201,11 @@ int KvBlockPool::init(uint32_t max_slots,
 		      KvCacheType kv_type_v)
 {
 	if (max_slots == 0u || max_slots > kMaxBatchSlots ||
-	    max_seq_len == 0u || num_blocks == 0u)
+	    max_seq_len == 0u || num_blocks == 0u ||
+	    !kv_type_is_valid(kv_type_k) || !kv_type_is_valid(kv_type_v))
 		return -EINVAL;
 
-	const uint32_t blks_per_slot = ceil_div_blocks(max_seq_len);
+	const uint32_t blks_per_slot = blocks_for_tokens(max_seq_len);
 	if (blks_per_slot == 0u)
 		return -EINVAL;
 
@@ -151,26 +302,50 @@ int KvBlockPool::ensure_slot_blocks(uint32_t slot_id, uint32_t end_pos)
 	if (end_pos == 0u)
 		return 0;
 
-	const uint32_t need_blks = ceil_div_blocks(end_pos);
+	const uint32_t need_blks = blocks_for_tokens(end_pos);
 	const uint32_t cur_blks  = slot_num_blocks_[slot_id];
 	if (need_blks <= cur_blks)
 		return 0;
 
-	const uint32_t add   = need_blks - cur_blks;
-	const uint64_t avail = static_cast<uint64_t>(free_list_.size()) + warm_blocks_;
-	if (add > avail)
+	const uint32_t add = need_blks - cur_blks;
+	if (add > avail_blocks())
 		return -ENOSPC;
 
 	const size_t base = static_cast<size_t>(slot_id) * max_blocks_per_slot_;
 	for (uint32_t b = cur_blks; b < need_blks; b++) {
 		const uint32_t phys = alloc_one_block();
-		if (phys == kInvalidKvBlock)
-			return -ENOSPC;
 		block_tables_[base + b] = phys;
 		mark_dirty(slot_id, b);
 	}
 	slot_num_blocks_[slot_id] = need_blks;
 	return 0;
+}
+
+bool KvBlockPool::can_ensure_batch_blocks(const BatchItem *items, uint32_t n_items) const
+{
+	if (n_items == 0u)
+		return true;
+	if (!items || max_slots_ == 0u)
+		return false;
+
+	uint32_t need_per_slot[kMaxBatchSlots] = {};
+	for (uint32_t i = 0u; i < n_items; i++) {
+		const uint32_t sid = items[i].slot_id;
+		const uint32_t pos = items[i].pos;
+		if (sid >= max_slots_ || pos >= max_seq_len_)
+			return false;
+		const uint32_t need_blks = blocks_for_tokens(pos + 1u);
+		if (need_blks > need_per_slot[sid])
+			need_per_slot[sid] = need_blks;
+	}
+
+	uint64_t total_add = 0u;
+	for (uint32_t s = 0u; s < max_slots_; s++) {
+		if (need_per_slot[s] > slot_num_blocks_[s])
+			total_add += static_cast<uint64_t>(need_per_slot[s] - slot_num_blocks_[s]);
+	}
+
+	return total_add <= static_cast<uint64_t>(avail_blocks());
 }
 
 int KvBlockPool::ensure_batch_blocks(const BatchItem *items, uint32_t n_items)
@@ -186,7 +361,7 @@ int KvBlockPool::ensure_batch_blocks(const BatchItem *items, uint32_t n_items)
 		const uint32_t pos = items[i].pos;
 		if (sid >= max_slots_ || pos >= max_seq_len_)
 			return -EINVAL;
-		const uint32_t need_blks = ceil_div_blocks(pos + 1u);
+		const uint32_t need_blks = blocks_for_tokens(pos + 1u);
 		if (need_blks > need_per_slot[sid])
 			need_per_slot[sid] = need_blks;
 	}
@@ -197,8 +372,7 @@ int KvBlockPool::ensure_batch_blocks(const BatchItem *items, uint32_t n_items)
 			total_add += static_cast<uint64_t>(need_per_slot[s] - slot_num_blocks_[s]);
 	}
 
-	const uint64_t avail = static_cast<uint64_t>(free_list_.size()) + warm_blocks_;
-	if (total_add > avail)
+	if (total_add > static_cast<uint64_t>(avail_blocks()))
 		return -ENOSPC;
 
 	for (uint32_t s = 0u; s < max_slots_; s++) {
@@ -216,14 +390,92 @@ int KvBlockPool::ensure_batch_blocks(const BatchItem *items, uint32_t n_items)
 	return 0;
 }
 
+int KvBlockPool::prepare_restore_blocks(uint32_t slot_id,
+					uint32_t skip_kv_blocks,
+					uint32_t copy_seq)
+{
+	if (slot_id >= max_slots_ || copy_seq > max_seq_len_)
+		return -EINVAL;
+	const uint32_t cur_blks = slot_num_blocks_[slot_id];
+	if (skip_kv_blocks > cur_blks)
+		return -EINVAL;
+	if (static_cast<uint64_t>(skip_kv_blocks) * kKvBlockSize > copy_seq)
+		return -EINVAL;
+
+	const uint32_t need_blks = blocks_for_tokens(copy_seq);
+	const uint32_t keep      = skip_kv_blocks;
+	const uint32_t new_blks  = (need_blks > keep) ? (need_blks - keep) : 0u;
+
+	/* Count blocks currently held by slot_id in [keep .. cur_blks) with refcount == 1,
+	 * which become reclaimable (free or warm) once released by truncate_slot(). */
+	uint64_t reclaimable = 0u;
+	const size_t base = static_cast<size_t>(slot_id) * max_blocks_per_slot_;
+	for (uint32_t b = keep; b < cur_blks; b++) {
+		const uint32_t phys = block_tables_[base + b];
+		if (phys != kInvalidKvBlock && phys < num_blocks_ &&
+		    meta_[phys].refcount == 1u)
+			reclaimable++;
+	}
+
+	const uint64_t avail = static_cast<uint64_t>(avail_blocks()) + reclaimable;
+	if (new_blks > avail)
+		return -ENOSPC;
+
+	truncate_slot(slot_id, keep);
+	if (need_blks > keep) {
+		int rc = ensure_slot_blocks(slot_id, copy_seq);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+uint32_t KvBlockPool::count_matching_prefix_blocks(const int32_t *token_ids,
+						   uint32_t max_tokens) const
+{
+	if (!token_ids || max_slots_ == 0u)
+		return 0u;
+
+	const uint32_t clamped   = std::min(max_tokens, max_seq_len_);
+	const uint32_t full_blks = clamped >> kKvBlockShift;
+	if (full_blks == 0u)
+		return 0u;
+
+	uint64_t parent_hash = kKvHashSeed;
+	uint32_t matched = 0u;
+	for (uint32_t b = 0u; b < full_blks; b++) {
+		const int32_t *blk_toks = token_ids + static_cast<size_t>(b) * kKvBlockSize;
+		const uint64_t h = hash_kv_block(parent_hash, blk_toks);
+		auto it = hash_to_block_.find(h);
+		if (it == hash_to_block_.end())
+			break;
+
+		const uint32_t phys = it->second;
+		if (phys >= num_blocks_)
+			break;
+		const auto &m = meta_[phys];
+		if (!m.hashed || m.parent_hash != parent_hash ||
+		    std::memcmp(m.tokens.data(), blk_toks, kKvBlockSize * sizeof(int32_t)) != 0)
+			break;
+
+		parent_hash = h;
+		matched++;
+	}
+	return matched;
+}
+
 uint32_t KvBlockPool::match_and_pin_prefix(uint32_t slot_id,
 					   const int32_t *token_ids,
 					   uint32_t max_tokens)
 {
-	if (slot_id >= max_slots_ || !token_ids)
+	if (slot_id >= max_slots_)
+		return 0u;
+	if (max_tokens > 0u && !token_ids)
 		return 0u;
 	if (slot_num_blocks_[slot_id] > 0u)
 		free_slot(slot_id);
+	if (max_tokens == 0u)
+		return 0u;
 
 	const uint32_t clamped   = std::min(max_tokens, max_seq_len_);
 	const uint32_t full_blks = clamped >> kKvBlockShift;
@@ -266,11 +518,11 @@ uint32_t KvBlockPool::match_and_pin_prefix(uint32_t slot_id,
 }
 
 void KvBlockPool::commit_full_blocks(uint32_t slot_id,
-				     const int32_t *token_ids,
+				     const int32_t *all_token_ids,
 				     uint32_t pos_start,
 				     uint32_t n_tokens)
 {
-	if (slot_id >= max_slots_ || !token_ids || n_tokens == 0u)
+	if (slot_id >= max_slots_ || !all_token_ids || n_tokens == 0u)
 		return;
 	if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 		return;
@@ -301,7 +553,7 @@ void KvBlockPool::commit_full_blocks(uint32_t slot_id,
 			parent_hash = meta_[prev_phys].prefix_hash;
 		}
 
-		const int32_t *blk_toks = token_ids + static_cast<size_t>(b) * kKvBlockSize;
+		const int32_t *blk_toks = all_token_ids + static_cast<size_t>(b) * kKvBlockSize;
 		const uint64_t h = hash_kv_block(parent_hash, blk_toks);
 
 		auto it = hash_to_block_.find(h);
@@ -341,6 +593,15 @@ uint32_t KvBlockPool::lookup_block(uint32_t slot_id, uint32_t logical_blk) const
 	if (slot_id >= max_slots_ || logical_blk >= slot_num_blocks_[slot_id])
 		return kInvalidKvBlock;
 	return block_tables_[static_cast<size_t>(slot_id) * max_blocks_per_slot_ + logical_blk];
+}
+
+bool KvBlockPool::is_block_writable(uint32_t slot_id, uint32_t logical_blk) const
+{
+	const uint32_t phys = lookup_block(slot_id, logical_blk);
+	if (phys == kInvalidKvBlock || phys >= num_blocks_)
+		return false;
+	const auto &m = meta_[phys];
+	return !m.hashed && m.refcount == 1u;
 }
 
 uint32_t KvBlockPool::slot_num_blocks(uint32_t slot_id) const
