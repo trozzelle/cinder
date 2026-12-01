@@ -16,6 +16,7 @@
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
 #include "model_weight_manifest.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -47,315 +48,14 @@ inline float sigmoid_f32(float x)
 	return 1.0f / (1.0f + std::expf(-x));
 }
 
-float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint64_t ne0)
-{
-	float sum = 0.0f;
-
-	switch (type) {
-	case GgmlType::F32: {
-		for (uint64_t i = 0; i < ne0; i++) {
-			float w = 0.0f;
-			std::memcpy(&w, row_ptr + i * sizeof(float), sizeof(float));
-			sum += x[i] * w;
-		}
-		return sum;
-	}
-
-	case GgmlType::F16:
-		for (uint64_t i = 0; i < ne0; i++)
-			sum += x[i] * f16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return sum;
-
-	case GgmlType::BF16:
-		for (uint64_t i = 0; i < ne0; i++)
-			sum += x[i] * bf16_to_f32(read_u16_le(row_ptr + i * 2u));
-		return sum;
-
-	case GgmlType::Q4_0: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 18u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const uint8_t *qs = blk + 2u;
-			const float *xb = x + b * 32u;
-			float bsum = 0.0f;
-			for (int l = 0; l < 16; l++) {
-				const int q0 = static_cast<int>(qs[l] & 0x0Fu) - 8;
-				const int q1 = static_cast<int>(qs[l] >> 4) - 8;
-				bsum += xb[l] * static_cast<float>(q0) +
-					xb[l + 16] * static_cast<float>(q1);
-			}
-			sum += d * bsum;
-		}
-		return sum;
-	}
-
-	case GgmlType::Q5_0: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 22u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const uint32_t qh = read_u32_le(blk + 2u);
-			const uint8_t *qs = blk + 6u;
-			const float *xb = x + b * 32u;
-			float bsum = 0.0f;
-			for (int l = 0; l < 16; l++) {
-				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
-				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
-				const int q0 = static_cast<int>((qs[l] & 0x0Fu) | xh0) - 16;
-				const int q1 = static_cast<int>((qs[l] >> 4) | xh1) - 16;
-				bsum += xb[l] * static_cast<float>(q0) +
-					xb[l + 16] * static_cast<float>(q1);
-			}
-			sum += d * bsum;
-		}
-		return sum;
-	}
-
-	case GgmlType::Q5_1: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 24u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const float m = f16_to_f32(read_u16_le(blk + 2u));
-			const uint32_t qh = read_u32_le(blk + 4u);
-			const uint8_t *qs = blk + 8u;
-			const float *xb = x + b * 32u;
-			for (int l = 0; l < 16; l++) {
-				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
-				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
-				const uint32_t q0 = (qs[l] & 0x0Fu) | xh0;
-				const uint32_t q1 = (qs[l] >> 4) | xh1;
-				sum += xb[l] * (d * static_cast<float>(q0) + m) +
-				       xb[l + 16] * (d * static_cast<float>(q1) + m);
-			}
-		}
-		return sum;
-	}
-
-	case GgmlType::IQ4_NL: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 18u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const uint8_t *qs = blk + 2u;
-			const float *xb = x + b * 32u;
-			float bsum = 0.0f;
-			for (int l = 0; l < 16; l++) {
-				bsum += xb[l] * static_cast<float>(kvalues_iq4nl[qs[l] & 0x0Fu]) +
-					xb[l + 16] * static_cast<float>(kvalues_iq4nl[qs[l] >> 4]);
-			}
-			sum += d * bsum;
-		}
-		return sum;
-	}
-
-	case GgmlType::Q8_0: {
-		const uint64_t nb = ne0 / 32u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 34u;
-			const float d = f16_to_f32(read_u16_le(blk));
-			const auto *qs = reinterpret_cast<const int8_t *>(blk + 2u);
-			const float *xb = x + b * 32u;
-			float bsum = 0.0f;
-			for (int i = 0; i < 32; i++)
-				bsum += xb[i] * static_cast<float>(qs[i]);
-			sum += d * bsum;
-		}
-		return sum;
-	}
-
-	case GgmlType::Q4_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 144u;
-			const float d    = f16_to_f32(read_u16_le(blk));
-			const float dmin = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qs     = blk + 16u;
-			const float *xb = x + b * 256u;
-
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2 * j,     scales, sc0, m0);
-				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				const float *xj = xb + j * 64;
-
-				for (int l = 0; l < 32; l++)
-					sum += xj[l] * (d1 * static_cast<float>(q[l] & 0x0Fu) - min1);
-				for (int l = 0; l < 32; l++)
-					sum += xj[32 + l] * (d2 * static_cast<float>(q[l] >> 4) - min2);
-			}
-		}
-		return sum;
-	}
-
-	case GgmlType::Q5_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk    = row_ptr + b * 176u;
-			const float d         = f16_to_f32(read_u16_le(blk));
-			const float dmin      = f16_to_f32(read_u16_le(blk + 2u));
-			const uint8_t *scales = blk + 4u;
-			const uint8_t *qh     = blk + 16u;
-			const uint8_t *qs     = blk + 48u;
-			const float *xb = x + b * 256u;
-
-			uint8_t u1 = 1u;
-			uint8_t u2 = 2u;
-			for (int j = 0; j < 4; j++) {
-				uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
-				get_scale_min_k4(2 * j,     scales, sc0, m0);
-				get_scale_min_k4(2 * j + 1, scales, sc1, m1);
-				const float d1   = d * static_cast<float>(sc0);
-				const float min1 = dmin * static_cast<float>(m0);
-				const float d2   = d * static_cast<float>(sc1);
-				const float min2 = dmin * static_cast<float>(m1);
-				const uint8_t *q = qs + j * 32;
-				const float *xj = xb + j * 64;
-
-				for (int l = 0; l < 32; l++) {
-					const uint8_t q1 = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
-					sum += xj[l] * (d1 * static_cast<float>(q1) - min1);
-				}
-				for (int l = 0; l < 32; l++) {
-					const uint8_t q2 = static_cast<uint8_t>((q[l] >> 4) + ((qh[l] & u2) ? 16u : 0u));
-					sum += xj[32 + l] * (d2 * static_cast<float>(q2) - min2);
-				}
-				u1 <<= 2;
-				u2 <<= 2;
-			}
-		}
-		return sum;
-	}
-
-	case GgmlType::Q6_K: {
-		const uint64_t nb = ne0 / 256u;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * 210u;
-			const uint8_t *ql = blk;
-			const uint8_t *qh = blk + 128u;
-			const auto *sc = reinterpret_cast<const int8_t *>(blk + 192u);
-			const float d = f16_to_f32(read_u16_le(blk + 208u));
-			const float *xb = x + b * 256u;
-
-			for (int n = 0; n < 2; n++) {
-				const uint8_t *qlp = ql + n * 64;
-				const uint8_t *qhp = qh + n * 32;
-				const int8_t  *scp = sc + n * 8;
-				const float   *xn  = xb + n * 128;
-
-				for (int l = 0; l < 32; l++) {
-					const int is = l / 16;
-					const int q1 = static_cast<int>((qlp[l + 0] & 0x0Fu) |
-									(((qhp[l] >> 0) & 3u) << 4)) - 32;
-					const int q2 = static_cast<int>((qlp[l + 32] & 0x0Fu) |
-									(((qhp[l] >> 2) & 3u) << 4)) - 32;
-					const int q3 = static_cast<int>((qlp[l + 0] >> 4) |
-									(((qhp[l] >> 4) & 3u) << 4)) - 32;
-					const int q4 = static_cast<int>((qlp[l + 32] >> 4) |
-									(((qhp[l] >> 6) & 3u) << 4)) - 32;
-
-					sum += xn[l + 0]  * (d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1));
-					sum += xn[l + 32] * (d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2));
-					sum += xn[l + 64] * (d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3));
-					sum += xn[l + 96] * (d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4));
-				}
-			}
-		}
-		return sum;
-	}
-
-	case GgmlType::MLX_Q4_G32:
-	case GgmlType::MLX_Q4_G64:
-	case GgmlType::MLX_Q4_G128: {
-		const uint32_t gs = ggml_block_size(type);
-		const size_t blk_bytes = ggml_type_size(type);
-		const uint32_t n_words = gs / 8u;
-		const uint64_t nb = ne0 / gs;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * blk_bytes;
-			float sc = 0.0f, bi = 0.0f;
-			std::memcpy(&sc, blk, 4u);
-			std::memcpy(&bi, blk + 4u, 4u);
-			const float *xb = x + b * gs;
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			for (uint32_t w = 0; w < n_words; w++) {
-				uint32_t word = 0u;
-				std::memcpy(&word, blk + 8u + w * 4u, 4u);
-				const float *xw = xb + w * 8u;
-				for (uint32_t j = 0; j < 8u; j++) {
-					uint32_t q = (word >> (j * 4u)) & 0xFu;
-					acc_q += xw[j] * static_cast<float>(q);
-					acc_x += xw[j];
-				}
-			}
-			sum += sc * acc_q + bi * acc_x;
-		}
-		return sum;
-	}
-
-	case GgmlType::MLX_Q8_G32:
-	case GgmlType::MLX_Q8_G64:
-	case GgmlType::MLX_Q8_G128: {
-		const uint32_t gs = ggml_block_size(type);
-		const size_t blk_bytes = ggml_type_size(type);
-		const uint32_t n_words = gs / 4u;
-		const uint64_t nb = ne0 / gs;
-		for (uint64_t b = 0; b < nb; b++) {
-			const uint8_t *blk = row_ptr + b * blk_bytes;
-			float sc = 0.0f, bi = 0.0f;
-			std::memcpy(&sc, blk, 4u);
-			std::memcpy(&bi, blk + 4u, 4u);
-			const float *xb = x + b * gs;
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			for (uint32_t w = 0; w < n_words; w++) {
-				uint32_t word = 0u;
-				std::memcpy(&word, blk + 8u + w * 4u, 4u);
-				const float *xw = xb + w * 4u;
-				for (uint32_t j = 0; j < 4u; j++) {
-					uint32_t q = (word >> (j * 8u)) & 0xFFu;
-					acc_q += xw[j] * static_cast<float>(q);
-					acc_x += xw[j];
-				}
-			}
-			sum += sc * acc_q + bi * acc_x;
-		}
-		return sum;
-	}
-
-	default:
-		return 0.0f;
-	}
-}
-
 inline TensorView expert_slice_2d(const TensorView &t3d,
 				  uint32_t expert_idx,
 				  uint64_t row_off = 0u,
 				  uint64_t n_rows = 0u)
 {
-	const uint64_t K = t3d.dims[0];
-	const uint64_t R = t3d.dims[1];
-	const uint64_t rows = (n_rows > 0u) ? n_rows : R;
-	const size_t row_bytes = ggml_row_nbytes(t3d.type, K);
-	const size_t exp_bytes = static_cast<size_t>(R) * row_bytes;
 	TensorView v{};
-	v.type    = t3d.type;
-	v.ndims   = 2u;
-	v.dims[0] = K;
-	v.dims[1] = rows;
-	v.dims[2] = 1u;
-	v.dims[3] = 1u;
-	v.data    = t3d.data + static_cast<size_t>(expert_idx) * exp_bytes +
-		    static_cast<size_t>(row_off) * row_bytes;
-	v.nbytes  = static_cast<size_t>(rows) * row_bytes;
+	if (slice_weight_expert_2d(t3d, expert_idx, row_off, n_rows, v) == 0)
+		return v;
 	return v;
 }
 /* -------------------------------------------------------------------------- */
@@ -935,7 +635,7 @@ public:
 		const size_t d = cfg_.d_model;
 		const size_t hc = cfg_.hc_mult;
 		const size_t res_dim = cfg_.residual_dim();
-		const size_t row_bytes = ggml_row_nbytes(token_embd_.type, d);
+		const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
 		hidden_.resize(static_cast<size_t>(n_tokens) * res_dim);
 		h_nextn_tokens_ = 0u;
 
@@ -943,10 +643,8 @@ public:
 			int32_t id = token_ids[t];
 			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
 				return -EINVAL;
-			const uint8_t *row_ptr = token_embd_.data +
-						 static_cast<size_t>(id) * row_bytes;
 			float *dst0 = hidden_.data() + static_cast<size_t>(t) * res_dim;
-			dequantize_row(token_embd_.type, row_ptr, d, dst0);
+			dequant_weight_row(emb_b, static_cast<uint64_t>(id), d, dst0);
 			for (size_t c = 1; c < hc; c++)
 				std::memcpy(dst0 + c * d, dst0, d * sizeof(float));
 		}
@@ -1504,7 +1202,7 @@ public:
 		const uint32_t d = cfg_.d_model;
 		const uint32_t hc = cfg_.hc_mult;
 		const uint32_t res_dim = cfg_.residual_dim();
-		const size_t emb_row_bytes = ggml_row_nbytes(token_embd_.type, d);
+		const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
 
 		/* 1. Embed token_ids into [n_tokens, d] */
 		std::vector<float> e_raw(static_cast<size_t>(n_tokens) * d);
@@ -1512,9 +1210,8 @@ public:
 			const int32_t id = token_ids[t];
 			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
 				return -EINVAL;
-			dequantize_row(token_embd_.type,
-				       token_embd_.data + static_cast<size_t>(id) * emb_row_bytes,
-				       d, e_raw.data() + static_cast<size_t>(t) * d);
+			dequant_weight_row(emb_b, static_cast<uint64_t>(id),
+					   d, e_raw.data() + static_cast<size_t>(t) * d);
 		}
 
 		/* 2. Load h from shared buffer or previous MTP hidden state */
@@ -2232,17 +1929,17 @@ private:
 	{
 		const uint64_t K = w.dims[0];
 		const uint32_t R = static_cast<uint32_t>(w.dims[1]);
-		const size_t row_bytes = ggml_row_nbytes(w.type, K);
+		const WeightBundle wb = weight_bundle_from_tensor_view(w);
+		const QuantCpuOps *ops = find_quant_cpu_ops(wb.format);
 		const float *bias_ptr = (bias && bias->size() == R) ? bias->data() : nullptr;
 
 		pool_->parallel_rows(R, [&](uint32_t r0, uint32_t r1) {
 			for (uint32_t r = r0; r < r1; r++) {
-				const uint8_t *row_ptr = w.data + static_cast<size_t>(r) * row_bytes;
 				const float b = bias_ptr ? bias_ptr[r] : 0.0f;
 				for (uint32_t t = 0; t < n_tokens; t++) {
 					const float *xt = x + static_cast<size_t>(t) * K;
 					y[static_cast<size_t>(t) * R + r] =
-						dot_quant_row(w.type, row_ptr, xt, K) + b;
+						(ops ? ops->dot_row(wb, r, xt, K) : 0.0f) + b;
 				}
 			}
 		});
@@ -2290,19 +1987,59 @@ private:
 		auto it = resolved_cache_.find(tv);
 		if (it != resolved_cache_.end())
 			return it->second;
-		std::vector<uint8_t> scratch;
-		const uint8_t *ptr = nullptr;
-		size_t nbytes = 0u;
-		if (store.materialize_tensor(*tv, scratch, &ptr, &nbytes, nullptr) != 0)
+		std::vector<std::vector<uint8_t>> plane_scratch;
+		WeightBundle wb{};
+		if (store.materialize_bundle(*tv, plane_scratch, wb, nullptr) != 0)
 			return nullptr;
-		if (ptr == tv->data && nbytes == tv->nbytes) {
+
+		auto bundle_matches_view = [&](const WeightBundle &b) -> bool {
+			if (!b.materialized || !tv->bundle.materialized)
+				return false;
+			if (b.format != tv->bundle.format ||
+			    b.ggml_type != tv->bundle.ggml_type ||
+			    b.n_planes != tv->bundle.n_planes ||
+			    b.bits != tv->bundle.bits ||
+			    b.group_size != tv->bundle.group_size ||
+			    b.n_planes == 0u)
+				return false;
+			for (uint32_t p = 0u; p < b.n_planes; p++) {
+				const WeightPlane &a = b.planes[p];
+				const WeightPlane &c = tv->bundle.planes[p];
+				if (a.data != c.data || a.nbytes != c.nbytes ||
+				    a.row_bytes != c.row_bytes ||
+				    a.expert_stride != c.expert_stride ||
+				    a.dtype != c.dtype)
+					return false;
+			}
+			return b.planes[0].data == tv->data && b.planes[0].nbytes == tv->nbytes;
+		};
+
+		if (plane_scratch.empty() && bundle_matches_view(wb)) {
 			resolved_cache_[tv] = tv;
 			return tv;
 		}
-		owned_blobs_.push_back(std::move(scratch));
+
 		TensorView mv = *tv;
-		mv.data   = owned_blobs_.back().data();
-		mv.nbytes = nbytes;
+		mv.bundle = wb;
+		for (auto &buf : plane_scratch) {
+			if (buf.empty())
+				continue;
+			const uint8_t *old_base = buf.data();
+			const size_t   old_size = buf.size();
+			owned_blobs_.push_back(std::move(buf));
+			const uint8_t *new_base = owned_blobs_.back().data();
+			for (uint32_t p = 0u; p < mv.bundle.n_planes; p++) {
+				const uint8_t *pd = mv.bundle.planes[p].data;
+				if (pd >= old_base && pd <= old_base + old_size) {
+					const size_t off = static_cast<size_t>(pd - old_base);
+					mv.bundle.planes[p].data = new_base + off;
+				}
+			}
+		}
+		if (mv.bundle.n_planes > 0u) {
+			mv.data   = mv.bundle.planes[0].data;
+			mv.nbytes = mv.bundle.planes[0].nbytes;
+		}
 		materialized_views_.push_back(std::move(mv));
 		const TensorView *res = &materialized_views_.back();
 		resolved_cache_[tv] = res;
@@ -2314,7 +2051,7 @@ private:
 		const TensorView *mv = materialize_view(store, tv);
 		if (!mv)
 			return -EIO;
-		return load_tensor_f32(mv, out);
+		return load_weight_f32(mv, out);
 	}
 
 	int load_ple_norm_tiled(const ModelStore &store, const TensorView *tv,

@@ -134,13 +134,70 @@ inline size_t ggml_row_nbytes(GgmlType t, uint64_t ne0)
 	return static_cast<size_t>(ne0 / bs) * ts;
 }
 
+inline constexpr uint32_t kMaxWeightPlanes = 4u;
+
+enum class WeightFormat : uint32_t {
+	GgmlBlock = 0, /* 1-plane 1D GGML block layout (F32..IQ4_NL, BF16) */
+	MlxAffine = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
+	Unknown   = 0xFFFFFFFFu,
+};
+
+enum class PlaneDtype : uint8_t {
+	Unknown  = 0,
+	F32      = 1,
+	F16      = 2,
+	BF16     = 3,
+	U32      = 4,
+	I32      = 5,
+	U8       = 6,
+	RawBlock = 7, /* packed GGML block bytes */
+};
+
+inline size_t plane_dtype_bytes(PlaneDtype dt)
+{
+	switch (dt) {
+	case PlaneDtype::F32:  return 4u;
+	case PlaneDtype::F16:  return 2u;
+	case PlaneDtype::BF16: return 2u;
+	case PlaneDtype::U32:  return 4u;
+	case PlaneDtype::I32:  return 4u;
+	case PlaneDtype::U8:   return 1u;
+	default:               return 0u;
+	}
+}
+
+inline bool plane_dtype_is_float(PlaneDtype dt)
+{
+	return dt == PlaneDtype::F32 || dt == PlaneDtype::F16 || dt == PlaneDtype::BF16;
+}
+
+struct WeightPlane {
+	const uint8_t *data          = nullptr;
+	size_t         nbytes        = 0u;
+	uint32_t       row_bytes     = 0u;
+	uint64_t       expert_stride = 0u;
+	PlaneDtype     dtype         = PlaneDtype::Unknown;
+};
+
+struct WeightBundle {
+	WeightFormat format       = WeightFormat::GgmlBlock;
+	GgmlType     ggml_type    = GgmlType::Unknown;
+	uint32_t     n_planes     = 0u;
+	uint32_t     bits         = 0u;
+	uint32_t     group_size   = 0u;
+	bool         materialized = true;
+	WeightPlane  planes[kMaxWeightPlanes]{};
+};
+
 struct TensorView {
 	std::string    name;
+	WeightFormat   format = WeightFormat::GgmlBlock;
 	GgmlType       type   = GgmlType::Unknown;
 	uint32_t       ndims  = 0;
 	uint64_t       dims[4] = {1, 1, 1, 1}; /* GGML order: dims[0] is innermost / row width */
 	const uint8_t *data   = nullptr;
 	size_t         nbytes = 0;
+	WeightBundle   bundle{};
 
 	uint64_t nelements() const
 	{
