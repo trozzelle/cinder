@@ -256,17 +256,16 @@ bool ggml_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 		return false;
 	if (ggml_moe_down_pso(st, w.type) == nil)
 		return false;
-	if (w.n_experts == 0u)
-		return true;
 	const size_t min_rb = ggml_row_nbytes(w.type, w.K);
 	uint64_t min_stride = 0u;
 	if (w.n_planes != 1u || w.plane_layouts[0] != PlaneLayout::RowMajor ||
-	    w.bufs[0] == nil || w.K == 0u || w.R == 0u ||
+	    w.K == 0u || w.R == 0u ||
 	    min_rb == 0u || static_cast<size_t>(w.row_bytes[0]) < min_rb ||
 	    __builtin_mul_overflow(static_cast<uint64_t>(w.R),
-				   static_cast<uint64_t>(w.row_bytes[0]), &min_stride))
+				   static_cast<uint64_t>(w.row_bytes[0]), &min_stride) ||
+	    w.expert_stride[0] < min_stride)
 		return false;
-	return w.expert_stride[0] >= min_stride;
+	return (w.n_experts == 0u) || (w.bufs[0] != nil);
 }
 
 int ggml_encode_embed(const void *raw,
@@ -698,16 +697,15 @@ bool mlx_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 	if (mlx_moe_down_pso(st, w.bits, w.group_size) == nil ||
 	    mlx_moe_gu_pso(st, w.bits, w.group_size) == nil)
 		return false;
-	if (w.n_experts == 0u)
-		return true;
 	if (w.n_planes != 3u || w.R == 0u ||
 	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
 	    w.plane_layouts[1] != PlaneLayout::RowMajor ||
 	    w.plane_layouts[2] != PlaneLayout::RowMajor ||
-	    w.bufs[0] == nil || w.bufs[1] == nil || w.bufs[2] == nil ||
 	    !mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes))
 		return false;
 	for (uint32_t p = 0u; p < 3u; p++) {
+		if (w.n_experts > 0u && w.bufs[p] == nil)
+			return false;
 		const uint64_t eb = static_cast<uint64_t>(plane_dtype_bytes(w.plane_dtypes[p]));
 		uint64_t min_stride = 0u;
 		if (eb == 0u ||

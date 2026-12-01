@@ -494,6 +494,7 @@ public:
 			free_dev(dummy_buf_);
 			free_dev(batch_slots_buf_);
 			free_dev(batch_positions_buf_);
+			quant_registry_.reset();
 
 			if (sync_ev_) {
 				(void)hip_->hipEventDestroy(sync_ev_);
@@ -503,7 +504,6 @@ public:
 				(void)hip_->hipStreamDestroy(stream_);
 				stream_ = nullptr;
 			}
-			quant_registry_.reset();
 			if (module_) {
 				(void)hip_->hipModuleUnload(module_);
 				module_ = nullptr;
@@ -2421,8 +2421,7 @@ private:
 	{
 		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) >
-			    std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
 		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
 			return -EINVAL;
 
@@ -2431,7 +2430,7 @@ private:
 		if (rc != 0)
 			return rc;
 		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-						     rows_a + rows_b, false);
+						     static_cast<uint32_t>(tv.dims[1]), false);
 		if (rc != 0)
 			return rc;
 

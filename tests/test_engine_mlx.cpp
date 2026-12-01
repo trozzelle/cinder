@@ -1474,6 +1474,76 @@ void test_format_seam_zero_copy_bundle_and_factory()
 		exl_tv.bundle.planes[2]        = p_svh;
 		CHECK(exl_tv.total_nbytes() == tile_buf.size() + suh_buf.size() + svh_buf.size(),
 		      "EXL3-shaped 3-plane bundle total_nbytes() sums Tiled2D + InputVec + OutputVec");
+
+		/* 6f. Edge cases: zero tile_r/tile_k, unknown PlaneLayout, 3D Tiled2D/OpaqueBlob, n_local==0, RowMajor guards */
+		WeightPlane bad_t = p_tiled;
+		bad_t.tile_r = 0u;
+		CHECK(weight_plane_byte_span(bad_t, 64u, false, span) == -EINVAL &&
+		      weight_plane_row_slice_span(bad_t, 64u, 0u, 16u, off, len) == -EINVAL,
+		      "Tiled2D tile_r==0 rejected");
+		bad_t = p_tiled;
+		bad_t.tile_k = 0u;
+		CHECK(weight_plane_byte_span(bad_t, 64u, false, span) == -EINVAL &&
+		      weight_plane_row_slice_span(bad_t, 64u, 0u, 16u, off, len) == -EINVAL,
+		      "Tiled2D tile_k==0 rejected");
+
+		WeightPlane bad_layout = p_tiled;
+		bad_layout.layout = static_cast<PlaneLayout>(99u);
+		CHECK(weight_plane_byte_span(bad_layout, 64u, false, span) == -EINVAL &&
+		      weight_plane_row_slice_span(bad_layout, 64u, 0u, 16u, off, len) == -EINVAL &&
+		      weight_plane_expert_slice_span(bad_layout, 64u, 0u, 1u, exp_stride, off, len) == -EINVAL,
+		      "unknown PlaneLayout rejected across all span helpers");
+
+		/* 3D Tiled2D expert slicing (derived stride + n_local==0 + padded stride) */
+		std::vector<uint8_t> tile_3d(3u * 4u * 256u, 0xCCu);
+		WeightPlane p_tiled_3d = p_tiled;
+		p_tiled_3d.data   = tile_3d.data();
+		p_tiled_3d.nbytes = tile_3d.size();
+		CHECK(weight_plane_expert_slice_span(p_tiled_3d, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 1024u && off == 1024u && len == 2048u,
+		      "Tiled2D 3D expert slicing");
+		CHECK(weight_plane_expert_slice_span(p_tiled_3d, 64u, 2u, 0u, exp_stride, off, len) == 0 &&
+		      exp_stride == 1024u && off == 0u && len == 0u,
+		      "Tiled2D 3D n_local==0 normalizes off=0 len=0");
+		CHECK(weight_plane_expert_slice_span(p_tiled_3d, 64u, 4u, 0u, exp_stride, off, len) == -EINVAL,
+		      "Tiled2D 3D n_local==0 rejects OOB exp_start");
+
+		/* 3D OpaqueBlob shared vs per-expert + n_local==0 + rows==0 rejection */
+		CHECK(weight_plane_expert_slice_span(p_blob, 0u, 0u, 1u, exp_stride, off, len) == -EINVAL,
+		      "OpaqueBlob 3D rejects rows==0");
+		CHECK(weight_plane_expert_slice_span(p_blob, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 0u && off == 0u && len == blob.size(),
+		      "OpaqueBlob 3D shared across experts when expert_stride==0");
+		std::vector<uint8_t> blob_3d(3u * 64u, 0x88u);
+		WeightPlane p_blob_3d = p_blob;
+		p_blob_3d.data          = blob_3d.data();
+		p_blob_3d.nbytes        = blob_3d.size();
+		p_blob_3d.expert_stride = 64u;
+		CHECK(weight_plane_expert_slice_span(p_blob_3d, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 64u && off == 64u && len == 128u,
+		      "OpaqueBlob 3D per-expert slicing");
+		CHECK(weight_plane_expert_slice_span(p_blob_3d, 64u, 2u, 0u, exp_stride, off, len) == 0 &&
+		      exp_stride == 64u && off == 0u && len == 0u,
+		      "OpaqueBlob 3D n_local==0 normalizes off=0 len=0");
+		p_blob_3d.expert_stride = blob_3d.size() + 1u;
+		CHECK(weight_plane_expert_slice_span(p_blob_3d, 64u, 0u, 0u, exp_stride, off, len) == -EINVAL,
+		      "OpaqueBlob 3D rejects expert_stride > nbytes even at exp_start=0 n_local=0");
+
+		/* Built-in CPU GgmlBlock validator rejects non-RowMajor layout */
+		std::vector<uint8_t> gg_buf(16u * 72u, 0u);
+		TensorView gg_tv{};
+		gg_tv.format                   = WeightFormat::GgmlBlock;
+		gg_tv.type                     = GgmlType::Q4_0;
+		gg_tv.ndims                    = 2u;
+		gg_tv.dims[0]                  = 128u;
+		gg_tv.dims[1]                  = 16u;
+		gg_tv.data                     = gg_buf.data();
+		gg_tv.nbytes                   = gg_buf.size();
+		gg_tv.bundle                   = weight_bundle_from_tensor_view(gg_tv);
+		CHECK(validate_weight_matrix(&gg_tv, 128u, 16u) == 0, "valid GGML RowMajor bundle");
+		gg_tv.bundle.planes[0].layout  = PlaneLayout::Tiled2D;
+		CHECK(validate_weight_matrix(&gg_tv, 128u, 16u) == -EINVAL,
+		      "CPU GGML validator rejects Tiled2D layout");
 	}
 
 	std::printf("[PASS] format_seam_zero_copy_bundle_and_factory (factory -ENOTSUP, 0-copy 3-plane F16/BF16/F32, slicing, StackedExperts, Tiled2D/aux, registry ok)\n");

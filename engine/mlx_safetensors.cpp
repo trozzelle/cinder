@@ -558,9 +558,12 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 			for (uint32_t p = 0u; p < ev.bundle.n_planes; p++) {
 				if (ev.bundle.planes[p].dtype != first.view.bundle.planes[p].dtype ||
+				    ev.bundle.planes[p].layout != first.view.bundle.planes[p].layout ||
+				    ev.bundle.planes[p].tile_r != first.view.bundle.planes[p].tile_r ||
+				    ev.bundle.planes[p].tile_k != first.view.bundle.planes[p].tile_k ||
 				    ev.bundle.planes[p].row_bytes != first.view.bundle.planes[p].row_bytes ||
 				    ev.bundle.planes[p].nbytes != first.view.bundle.planes[p].nbytes) {
-					set_err(err, "heterogeneous expert plane dtype/size inside " + canon);
+					set_err(err, "heterogeneous expert plane layout/dtype/size inside " + canon);
 					return -EINVAL;
 				}
 			}

@@ -46,7 +46,8 @@ bool plane_row_bounds_ok(const WeightPlane &pl,
 			 uint64_t min_row_bytes,
 			 size_t &out_offset)
 {
-	if (!pl.data || pl.row_bytes == 0u || static_cast<uint64_t>(pl.row_bytes) < min_row_bytes)
+	if (!pl.data || pl.layout != PlaneLayout::RowMajor ||
+	    pl.row_bytes == 0u || static_cast<uint64_t>(pl.row_bytes) < min_row_bytes)
 		return false;
 	uint64_t row_off = 0u, row_end = 0u;
 	if (!checked_mul_u64(row_idx, static_cast<uint64_t>(pl.row_bytes), row_off) ||
@@ -78,6 +79,7 @@ int ggml_validate_matrix(const TensorView &tv,
 
 	if (tv.bundle.n_planes > 0u) {
 		if (tv.bundle.format != WeightFormat::GgmlBlock || tv.bundle.n_planes != 1u ||
+		    tv.bundle.planes[0].layout != PlaneLayout::RowMajor ||
 		    tv.bundle.planes[0].row_bytes != row_bytes ||
 		    total_bytes > tv.bundle.planes[0].nbytes)
 			return -EINVAL;
@@ -111,6 +113,7 @@ int ggml_validate_expert(const TensorView &tv,
 
 	if (tv.bundle.n_planes > 0u) {
 		if (tv.bundle.format != WeightFormat::GgmlBlock || tv.bundle.n_planes != 1u ||
+		    tv.bundle.planes[0].layout != PlaneLayout::RowMajor ||
 		    tv.bundle.planes[0].row_bytes != row_bytes ||
 		    tv.bundle.planes[0].expert_stride != exp_bytes ||
 		    total_bytes > tv.bundle.planes[0].nbytes)
@@ -552,6 +555,8 @@ bool mlx_bundle_geometry_valid(const WeightBundle &b,
 
 	for (uint32_t p = 0u; p < 3u; p++) {
 		uint64_t need = 0u;
+		if (b.planes[p].layout != PlaneLayout::RowMajor)
+			return false;
 		if ((require_materialized || b.materialized) && !b.planes[p].data)
 			return false;
 		if (!checked_mul_u64(total_rows, b.planes[p].row_bytes, need) ||
@@ -958,7 +963,7 @@ int weight_plane_byte_span(const WeightPlane &pl,
 	}
 
 	case PlaneLayout::Tiled2D: {
-		if (pl.tile_r == 0u || pl.row_bytes == 0u)
+		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u)
 			return -EINVAL;
 		const uint64_t tr = static_cast<uint64_t>(pl.tile_r);
 		const uint64_t tile_rows = (rows / tr) + ((rows % tr) != 0u ? 1u : 0u);
@@ -1021,7 +1026,7 @@ int weight_plane_row_slice_span(const WeightPlane &pl,
 	}
 
 	case PlaneLayout::Tiled2D: {
-		if (pl.tile_r == 0u || pl.row_bytes == 0u)
+		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u)
 			return -EINVAL;
 		const uint64_t tr = static_cast<uint64_t>(pl.tile_r);
 		if ((row_off % tr) != 0u)
@@ -1071,6 +1076,8 @@ int weight_plane_expert_slice_span(const WeightPlane &pl,
 	out_exp_stride = 0u;
 	out_byte_off   = 0u;
 	out_byte_len   = 0u;
+	if (rows == 0u)
+		return -EINVAL;
 
 	if (pl.layout == PlaneLayout::InputVec || pl.layout == PlaneLayout::OpaqueBlob) {
 		if (pl.nbytes == 0u)
@@ -1082,6 +1089,8 @@ int weight_plane_expert_slice_span(const WeightPlane &pl,
 			out_byte_len   = (n_local == 0u) ? 0u : pl.nbytes;
 			return 0;
 		}
+		if (pl.expert_stride > pl.nbytes)
+			return -EINVAL;
 		uint64_t off = 0u, len = 0u;
 		if (!checked_mul_u64(static_cast<uint64_t>(exp_start), pl.expert_stride, off) ||
 		    !checked_mul_u64(static_cast<uint64_t>(n_local), pl.expert_stride, len) ||
@@ -1090,7 +1099,7 @@ int weight_plane_expert_slice_span(const WeightPlane &pl,
 		    len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
 			return -EINVAL;
 		out_exp_stride = pl.expert_stride;
-		out_byte_off   = static_cast<size_t>(off);
+		out_byte_off   = (n_local == 0u) ? 0u : static_cast<size_t>(off);
 		out_byte_len   = static_cast<size_t>(len);
 		return 0;
 	}
@@ -1101,24 +1110,19 @@ int weight_plane_expert_slice_span(const WeightPlane &pl,
 		return rc;
 
 	const uint64_t stride = (pl.expert_stride > 0u) ? pl.expert_stride : min_stride;
-	if (stride < min_stride)
+	if (stride < min_stride || stride > pl.nbytes)
 		return -EINVAL;
-	if (n_local == 0u) {
-		out_exp_stride = stride;
-		return 0;
-	}
 
 	uint64_t off = 0u, len = 0u;
 	if (!checked_mul_u64(static_cast<uint64_t>(exp_start), stride, off) ||
 	    !checked_mul_u64(static_cast<uint64_t>(n_local), stride, len) ||
-	    len == 0u ||
 	    off > pl.nbytes || len > pl.nbytes - off ||
 	    off > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
 	    len > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
 		return -EINVAL;
 
 	out_exp_stride = stride;
-	out_byte_off   = static_cast<size_t>(off);
+	out_byte_off   = (n_local == 0u) ? 0u : static_cast<size_t>(off);
 	out_byte_len   = static_cast<size_t>(len);
 	return 0;
 }

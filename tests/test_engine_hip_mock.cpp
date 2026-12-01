@@ -1310,6 +1310,60 @@ void test_hip_quant_registry()
 		wb_mlx.bits             = 4u;
 		wb_mlx.planes[1].layout = PlaneLayout::InputVec;
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
+
+		/* Built-in HIP launchers reject non-RowMajor plane layouts */
+		HipWeight bad_gg{};
+		bad_gg.format           = WeightFormat::GgmlBlock;
+		bad_gg.type             = GgmlType::Q4_0;
+		bad_gg.n_planes         = 1u;
+		bad_gg.plane_layouts[0] = PlaneLayout::Tiled2D;
+		bad_gg.bufs[0]          = fake_ptr(0x10u);
+		bad_gg.row_bytes[0]     = 72u;
+		bad_gg.K                = 128u;
+		bad_gg.R                = 16u;
+		CHECK(reg.launch_embed(lc, bad_gg, nullptr, fake_ptr(40u), 1u, 128u, 0) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad_gg, nullptr, fake_ptr(20u)) == -EINVAL);
+		HipExpertWeight bad_gge = gge;
+		bad_gge.plane_layouts[0] = PlaneLayout::Tiled2D;
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), bad_gge, fake_ptr(20u),
+					  fake_ptr(30u), fake_ptr(40u), 1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+
+		/* Fused MoE gate+up with empty up{} aliases gate cleanly on both GGML and MLX */
+		HipExpertWeight empty_up{};
+		empty_up.format = WeightFormat::Unknown;
+		HipExpertWeight fused_gg = gge;
+		fused_gg.R               = 32u;
+		fused_gg.expert_stride[0] = 32u * 72u;
+		cap.mode = 0;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), fused_gg, empty_up, true,
+					     fake_ptr(20u), fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == 0);
+
+		HipExpertWeight fused_mlx{};
+		fused_mlx.format           = WeightFormat::MlxAffine;
+		fused_mlx.n_planes         = 3u;
+		fused_mlx.bits             = 4u;
+		fused_mlx.group_size       = 64u;
+		fused_mlx.plane_dtypes[0]  = PlaneDtype::U32;  fused_mlx.row_bytes[0] = 64u; fused_mlx.expert_stride[0] = 32u * 64u;
+		fused_mlx.plane_dtypes[1]  = PlaneDtype::F16;  fused_mlx.row_bytes[1] = 4u;  fused_mlx.expert_stride[1] = 32u * 4u;
+		fused_mlx.plane_dtypes[2]  = PlaneDtype::BF16; fused_mlx.row_bytes[2] = 4u;  fused_mlx.expert_stride[2] = 32u * 4u;
+		fused_mlx.bufs[0]          = fake_ptr(0x100u);
+		fused_mlx.bufs[1]          = fake_ptr(0x200u);
+		fused_mlx.bufs[2]          = fake_ptr(0x300u);
+		fused_mlx.K                = 128u;
+		fused_mlx.R                = 32u;
+		fused_mlx.n_local          = 2u;
+		cap.mode = 3;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), fused_mlx, empty_up, true,
+					     fake_ptr(20u), fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == 0);
+		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_q4_g64");
+		/* Confirm MLX launcher rejects non-RowMajor layout */
+		HipExpertWeight bad_mlx = fused_mlx;
+		bad_mlx.plane_layouts[1] = PlaneLayout::InputVec;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), bad_mlx, empty_up, true,
+					     fake_ptr(20u), fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
 	}
 
 	/* 6. Custom HipQuantOps registration + HipQuantDeviceOps shared LUT lifecycle + 2D tiled/aux bundle */
@@ -1393,59 +1447,74 @@ void test_hip_quant_registry()
 						uint32_t, uint32_t, uint32_t, uint32_t,
 						uint32_t, uint32_t) { return 0; };
 
-		HipQuantRegistry reg2;
-		HipQuantOps bad_ops{};
-		CHECK(reg2.register_ops(bad_ops, &custom_st) == -EINVAL);
-		CHECK(reg2.register_ops(custom_ops, &custom_st) == 0);
-		CHECK(reg2.register_ops(custom_ops, &custom_st) == -EEXIST);
-
 		FakeDevCtx dev_ctx{};
 		HipQuantDeviceOps dev_ops{&dev_ctx, fake_alloc_upload, fake_free_dev};
 		MockLoader loader2{};
-		CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
-		CHECK(custom_st.loaded == 1 && custom_st.lut_dev != nullptr &&
-		      dev_ctx.allocs == 1 && dev_ctx.frees == 0);
 
-		WeightBundle wb_exl{};
-		wb_exl.format            = kCustomFmt;
-		wb_exl.n_planes          = 3u;
-		wb_exl.bits              = 4u;
-		wb_exl.format_flags      = 0x5u;
-		wb_exl.format_meta[0]    = 0xCAFEull;
-		wb_exl.planes[0].layout  = PlaneLayout::Tiled2D;
-		wb_exl.planes[0].tile_r  = 16u;
-		wb_exl.planes[0].tile_k  = 16u;
-		wb_exl.planes[0].row_bytes = 256u;
-		wb_exl.planes[1].layout  = PlaneLayout::InputVec;
-		wb_exl.planes[2].layout  = PlaneLayout::OutputVec;
-		wb_exl.planes[2].row_bytes = 2u;
-		CHECK(reg2.validate_bundle(wb_exl, 128u, 64u, false) == 0);
+		/* Inner scope guarantees dev_ctx & custom_st outlive HipQuantRegistry for destructor test */
+		{
+			HipQuantRegistry reg2;
+			HipQuantOps bad_ops{};
+			CHECK(reg2.register_ops(bad_ops, &custom_st) == -EINVAL);
+			CHECK(reg2.register_ops(custom_ops, &custom_st) == 0);
+			CHECK(reg2.register_ops(custom_ops, &custom_st) == -EEXIST);
 
-		HipWeight hw{};
-		hw.format           = kCustomFmt;
-		hw.n_planes         = 3u;
-		hw.format_flags     = 0x5u;
-		hw.format_meta[0]   = 0xCAFEull;
-		hw.plane_layouts[0] = PlaneLayout::Tiled2D;
-		hw.plane_layouts[1] = PlaneLayout::InputVec;
-		hw.plane_layouts[2] = PlaneLayout::OutputVec;
-		hw.bufs[0]          = fake_ptr(0x10u);
-		hw.bufs[1]          = fake_ptr(0x20u);
-		hw.bufs[2]          = fake_ptr(0x30u);
-		CHECK(reg2.launch_matmul(lc, fake_ptr(0x40u), 1u, hw, nullptr, fake_ptr(0x50u)) == 0);
+			/* Asymmetric HipQuantDeviceOps (alloc without free or vice-versa) rejected */
+			HipQuantDeviceOps asym_a{&dev_ctx, fake_alloc_upload, nullptr};
+			HipQuantDeviceOps asym_b{&dev_ctx, nullptr, fake_free_dev};
+			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &asym_a) == -EINVAL);
+			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &asym_b) == -EINVAL);
 
-		/* Failure during reload rolls back cleanly with zero leaked LUT allocs */
-		dev_ctx.fail_alloc = true;
-		CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == -ENOMEM);
-		CHECK(custom_st.loaded == 0 && custom_st.lut_dev == nullptr &&
-		      dev_ctx.allocs == 1 && dev_ctx.frees == 1);
+			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
+			CHECK(custom_st.loaded == 1 && custom_st.lut_dev != nullptr &&
+			      dev_ctx.allocs == 1 && dev_ctx.frees == 0);
 
-		/* Re-load succeeds and destructor frees shared LUT cleanly */
-		dev_ctx.fail_alloc = false;
-		CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
-		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 1);
-		reg2.reset();
-		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 2 && custom_st.lut_dev == nullptr);
+			WeightBundle wb_exl{};
+			wb_exl.format              = kCustomFmt;
+			wb_exl.n_planes            = 3u;
+			wb_exl.bits                = 4u;
+			wb_exl.format_flags        = 0x5u;
+			wb_exl.format_meta[0]      = 0xCAFEull;
+			wb_exl.planes[0].layout    = PlaneLayout::Tiled2D;
+			wb_exl.planes[0].tile_r    = 16u;
+			wb_exl.planes[0].tile_k    = 16u;
+			wb_exl.planes[0].row_bytes = 256u;
+			wb_exl.planes[1].layout    = PlaneLayout::InputVec;
+			wb_exl.planes[2].layout    = PlaneLayout::OutputVec;
+			wb_exl.planes[2].row_bytes = 2u;
+			CHECK(reg2.validate_bundle(wb_exl, 128u, 64u, false) == 0);
+
+			HipWeight hw{};
+			hw.format           = kCustomFmt;
+			hw.n_planes         = 3u;
+			hw.format_flags     = 0x5u;
+			hw.format_meta[0]   = 0xCAFEull;
+			hw.plane_layouts[0] = PlaneLayout::Tiled2D;
+			hw.plane_layouts[1] = PlaneLayout::InputVec;
+			hw.plane_layouts[2] = PlaneLayout::OutputVec;
+			hw.bufs[0]          = fake_ptr(0x10u);
+			hw.bufs[1]          = fake_ptr(0x20u);
+			hw.bufs[2]          = fake_ptr(0x30u);
+			CHECK(reg2.launch_matmul(lc, fake_ptr(0x40u), 1u, hw, nullptr, fake_ptr(0x50u)) == 0);
+
+			/* Failure during reload rolls back cleanly with zero leaked LUT allocs */
+			dev_ctx.fail_alloc = true;
+			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == -ENOMEM);
+			CHECK(custom_st.loaded == 0 && custom_st.lut_dev == nullptr &&
+			      dev_ctx.allocs == 1 && dev_ctx.frees == 1);
+
+			/* Double reset() is idempotent */
+			reg2.reset();
+			reg2.reset();
+			CHECK(dev_ctx.allocs == 1 && dev_ctx.frees == 1);
+
+			/* Re-load succeeds; exiting scope exercises ~HipQuantRegistry() cleanup */
+			dev_ctx.fail_alloc = false;
+			CHECK(reg2.load_functions(&loader2, +mock_get_fn, &dev_ops) == 0);
+			CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 1 && custom_st.lut_dev != nullptr);
+		}
+		CHECK(dev_ctx.allocs == 2 && dev_ctx.frees == 2 &&
+		      custom_st.lut_dev == nullptr && custom_st.loaded == 0);
 	}
 }
 

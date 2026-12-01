@@ -2377,8 +2377,7 @@ private:
 		out_b.release();
 		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
-		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) >
-			    std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
 		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
 			return -EINVAL;
 
@@ -2389,7 +2388,7 @@ private:
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
 		rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
-						rows_a + rows_b, false);
+						static_cast<uint32_t>(tv.dims[1]), false);
 		if (rc != 0)
 			return rc;
 
@@ -2499,14 +2498,25 @@ private:
 			out.R              = static_cast<uint32_t>(tv.dims[1]);
 			out.n_experts      = 0u;
 			for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++) {
+				uint64_t derived_stride = meta.planes[p].expert_stride;
+				size_t dummy_off = 0u, dummy_len = 0u;
+				if (weight_plane_expert_slice_span(meta.planes[p], tv.dims[1], exp_start, 0u,
+								   derived_stride, dummy_off, dummy_len) != 0) {
+					out.release();
+					return -EINVAL;
+				}
 				out.plane_dtypes[p]  = meta.planes[p].dtype;
 				out.plane_layouts[p] = meta.planes[p].layout;
 				out.row_bytes[p]     = meta.planes[p].row_bytes;
 				out.tile_r[p]        = meta.planes[p].tile_r;
 				out.tile_k[p]        = meta.planes[p].tile_k;
-				out.expert_stride[p] = meta.planes[p].expert_stride;
+				out.expert_stride[p] = derived_stride;
 			}
-			return quant_reg_.supports_expert_weight(out) ? 0 : -ENOTSUP;
+			if (!quant_reg_.supports_expert_weight(out)) {
+				out.release();
+				return -ENOTSUP;
+			}
+			return 0;
 		}
 
 		WeightBundle wb{};
