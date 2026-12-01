@@ -11,6 +11,7 @@
 
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
+#include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
 
@@ -80,7 +81,7 @@ inline int validate_batch_items(const BatchItem *items,
 
 /*
  * Shared binary header written at the start of StateSnapshot::payload across
- * CpuRefBackend, MetalBackend, and HipBackend.
+ * CpuRefBackend, MetalBackend, and HipBackend (v2: Stage 2b.4 KV quant types).
  */
 struct StateSnapshotHeader {
 	uint32_t magic;
@@ -91,7 +92,10 @@ struct StateSnapshotHeader {
 	uint32_t mtp_seq_len;
 	uint32_t has_mtp;
 	uint32_t experts_only;
+	uint32_t kv_type_k;
+	uint32_t kv_type_v;
 };
+static_assert(sizeof(StateSnapshotHeader) == 40u, "StateSnapshotHeader v2 must be 40 bytes");
 
 inline constexpr uint32_t kSnapMagicCpu   = 0x43534E50u; /* "CSNP" */
 inline constexpr uint32_t kSnapMagicMetal = 0x4D534E50u; /* "MSNP" */
@@ -135,7 +139,9 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 					  StateSnapshotHeader &hdr_out,
 					  uint32_t &copy_seq_out,
 					  uint32_t &mtp_copy_out,
-					  bool restore_mtp = true)
+					  bool restore_mtp = true,
+					  KvCacheType expected_kv_k = KvCacheType::F16,
+					  KvCacheType expected_kv_v = KvCacheType::F16)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
@@ -144,10 +150,12 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 
 	StateSnapshotHeader hdr{};
 	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-	if (hdr.magic != expected_magic || hdr.version != 1u ||
+	if (hdr.magic != expected_magic || hdr.version != 2u ||
 	    hdr.layer_start != layer_start || hdr.layer_end != layer_end ||
 	    hdr.has_mtp != (has_mtp ? 1u : 0u) ||
-	    hdr.experts_only != (experts_only ? 1u : 0u))
+	    hdr.experts_only != (experts_only ? 1u : 0u) ||
+	    hdr.kv_type_k != static_cast<uint32_t>(expected_kv_k) ||
+	    hdr.kv_type_v != static_cast<uint32_t>(expected_kv_v))
 		return -EINVAL;
 
 	hdr_out = hdr;
@@ -229,7 +237,8 @@ public:
 			       const ExpertSlice &slice = {}) = 0;
 
 	/*
-	 * Allocate FP16 KV cache (full-attn), QSA indexer cache, and DeltaNet/PLE states.
+	 * Allocate full-attention KV cache (F16 / Q8_0 / Q4_0 paged pool or legacy contiguous
+	 * F16), QSA indexer cache, and DeltaNet/PLE states.
 	 * alloc_state_slots() rejects max_seq_len == 0, max_slots == 0, or max_slots > kMaxBatchSlots
 	 * with -EINVAL. max_slots() always returns >= 1 (1 prior to allocation or on single-slot
 	 * backends).
@@ -244,6 +253,72 @@ public:
 			return -EINVAL;
 		return (max_slots == 1u) ? alloc_state(max_seq_len) : -ENOSYS;
 	}
+
+	/*
+	 * Stage 2b.4 Paged & Quantized KV Pool primitives:
+	 *   - alloc_state_paged(): allocates paged F16/Q8_0/Q4_0 KV pool and per-slot states.
+	 *     Default delegates F16 to alloc_state_slots() and returns -ENOSYS for Q8_0/Q4_0
+	 *     (-EINVAL for invalid KvCacheType enum values or invalid geometry).
+	 *   - can_reserve_batch_kv_blocks(): read-only preflight check (zero mutation) used
+	 *     by multi-backend schedulers (e.g. LayerSplit) before reserving across backends.
+	 *   - reserve_batch_kv_blocks(): atomically reserves physical KV blocks for all
+	 *     BatchItems (-ENOSPC with zero partial mutation).
+	 *   - count_matching_prefix_blocks(): read-only count of currently resident (Active or
+	 *     Warm) full 16-token prefix blocks matching token_ids[0..n_tokens).
+	 *   - match_and_pin_prefix_blocks(): frees any prior blocks on slot_id and pins the
+	 *     longest matching prefix of full 16-token blocks in token_ids[0..n_tokens),
+	 *     writing matched token count (multiple of kKvBlockSize) to matched_tokens_out.
+	 *   - commit_full_kv_blocks(): seals completed 16-token blocks covered by
+	 *     [pos_start, pos_start + n_tokens) as immutable content-addressed CoW blocks.
+	 *     IMPORTANT CONTRACT: `all_token_ids` MUST point to position 0 of slot_id's full
+	 *     token history (length >= pos_start + n_tokens), NOT a slice starting at pos_start
+	 *     (unlike set_ple_tokens_slot which takes a slice pointer at pos).
+	 *   - truncate_slot_kv_blocks(): releases logical blocks [keep_blocks..end) on slot_id.
+	 *   - kv_pool_stats(): returns live block pool utilization and hit/eviction counters.
+	 */
+	virtual int      alloc_state_paged(const KvPoolConfig &cfg)
+	{
+		if (cfg.max_seq_len == 0u || cfg.max_slots == 0u || cfg.max_slots > kMaxBatchSlots)
+			return -EINVAL;
+		if (!kv_type_is_valid(cfg.kv_type_k) || !kv_type_is_valid(cfg.kv_type_v))
+			return -EINVAL;
+		if (cfg.kv_type_k != KvCacheType::F16 || cfg.kv_type_v != KvCacheType::F16)
+			return -ENOSYS;
+		return alloc_state_slots(cfg.max_seq_len, cfg.max_slots);
+	}
+	virtual bool     can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const
+	{
+		(void)items;
+		(void)n_items;
+		return true;
+	}
+	virtual int      reserve_batch_kv_blocks(const BatchItem * /*items*/, uint32_t /*n_items*/)
+	{
+		return 0;
+	}
+	virtual uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const
+	{
+		(void)token_ids;
+		(void)n_tokens;
+		return 0u;
+	}
+	virtual int      match_and_pin_prefix_blocks(uint32_t /*slot_id*/,
+						     const int32_t * /*token_ids*/,
+						     uint32_t /*n_tokens*/,
+						     uint32_t &matched_tokens_out)
+	{
+		matched_tokens_out = 0u;
+		return 0;
+	}
+	virtual int      commit_full_kv_blocks(uint32_t /*slot_id*/,
+					       const int32_t * /*all_token_ids*/,
+					       uint32_t /*pos_start*/,
+					       uint32_t /*n_tokens*/)
+	{
+		return 0;
+	}
+	virtual void     truncate_slot_kv_blocks(uint32_t /*slot_id*/, uint32_t /*keep_blocks*/) {}
+	virtual KvPoolStats kv_pool_stats() const { return KvPoolStats{}; }
 	virtual uint32_t max_slots() const { return 1u; }
 	virtual void     reset_state() = 0;
 	virtual void     reset_slot(uint32_t slot_id)
@@ -253,10 +328,10 @@ public:
 	}
 
 	/*
-	 * Stage 2b.3a/2b.3b host-RAM state snapshot/restore for hybrid PrefixCache.
-	 * Captures owned layers [layer_start, layer_end) KV[0..seq_len) + recurrent
-	 * states (+ MTP KV[0..mtp_seq_len) if MTP block is loaded on slot 0; non-zero
-	 * slot snapshots ignore mtp_seq_len).
+	 * Stage 2b.3a/2b.3b/2b.4 host-RAM state snapshot/restore for hybrid PrefixCache
+	 * and graceful preemption. Captures owned layers [layer_start, layer_end)
+	 * KV[0..seq_len) + recurrent states (+ MTP KV[0..mtp_seq_len) if MTP block is
+	 * loaded on slot 0; non-zero slot snapshots ignore mtp_seq_len).
 	 */
 	virtual int capture_state_snapshot(uint32_t /*seq_len*/,
 					   uint32_t /*mtp_seq_len*/,
@@ -278,8 +353,11 @@ public:
 	}
 	virtual int restore_state_snapshot_slot(uint32_t slot_id,
 						const StateSnapshot &snap,
-						uint32_t restore_seq_len = 0u)
+						uint32_t restore_seq_len = 0u,
+						uint32_t skip_kv_blocks = 0u)
 	{
+		if (skip_kv_blocks > 0u)
+			return -ENOSYS;
 		return (slot_id == 0u) ? restore_state_snapshot(snap, restore_seq_len) : -ENOSYS;
 	}
 
@@ -395,7 +473,8 @@ public:
 
 	/*
 	 * Per-layer state export/import for prefill-decode mode (slot-0-only primitives):
-	 *   - FullAttention:   FP16 K + V (plus QSA indexer keys if enabled)
+	 *   - FullAttention:   K + V in the backend's configured KV format (F16 / Q8_0 / Q4_0,
+	 *                      plus QSA indexer keys if enabled)
 	 *   - LinearAttention: fixed-size FP32 conv1d + DeltaNet S (+ PLE conv if PLE layer)
 	 */
 	virtual size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const = 0;

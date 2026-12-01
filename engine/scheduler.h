@@ -112,6 +112,11 @@ struct EngineOptions {
 	/* Stage 2b.3b Continuous batching options */
 	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
 
+	/* Stage 2b.4 Paged & quantized KV cache options */
+	KvCacheType kv_type_k          = KvCacheType::F16;
+	KvCacheType kv_type_v          = KvCacheType::F16;
+	uint32_t    kv_pool_tokens     = 0u;    /* 0 = auto */
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
