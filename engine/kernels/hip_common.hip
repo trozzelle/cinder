@@ -1,0 +1,182 @@
+/*
+ * Cinder: engine/kernels/hip_common.hip
+ *
+ * Shared HIP 7 (gfx1201, RDNA 4, Wave32) constants, numeric conversions,
+ * wave32 shuffle reductions, and multi-plane scalar readers included by
+ * per-format quantization kernel modules and core model kernels.
+ */
+#ifndef CINDER_HIP_COMMON_HIP
+#define CINDER_HIP_COMMON_HIP
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+/* -------------------------------------------------------------------------- */
+/* GGML type ID constants & PlaneDtype scalar tags                            */
+/* -------------------------------------------------------------------------- */
+
+static constexpr uint32_t GGML_F32    = 0u;
+static constexpr uint32_t GGML_F16    = 1u;
+static constexpr uint32_t GGML_Q4_0   = 2u;
+static constexpr uint32_t GGML_Q5_0   = 6u;
+static constexpr uint32_t GGML_Q5_1   = 7u;
+static constexpr uint32_t GGML_Q8_0   = 8u;
+static constexpr uint32_t GGML_Q4_K   = 12u;
+static constexpr uint32_t GGML_Q5_K   = 13u;
+static constexpr uint32_t GGML_Q6_K   = 14u;
+static constexpr uint32_t GGML_IQ4_NL = 20u;
+static constexpr uint32_t GGML_BF16   = 30u;
+
+/* Matches cinder::PlaneDtype in engine/model_config.h */
+static constexpr uint32_t PLANE_F32  = 1u;
+static constexpr uint32_t PLANE_F16  = 2u;
+static constexpr uint32_t PLANE_BF16 = 3u;
+
+static constexpr uint32_t MATMUL_TILE_T = 8u;
+
+__device__ static constexpr int8_t kvalues_iq4nl[16] = {
+	-127, -104, -83, -65, -49, -35, -22, -10,
+	   1,   13,  25,  38,  53,  69,  89, 113
+};
+
+/* -------------------------------------------------------------------------- */
+/* Bit-exact float conversions & little-endian loads/stores                   */
+/* -------------------------------------------------------------------------- */
+
+__device__ __forceinline__ float f16_bits_to_f32(uint16_t bits)
+{
+	return __half2float(__ushort_as_half(bits));
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16_bits(float v)
+{
+	return __half_as_ushort(__float2half_rn(v));
+}
+
+__device__ __forceinline__ float bf16_bits_to_f32(uint16_t bits)
+{
+	return __uint_as_float(static_cast<uint32_t>(bits) << 16);
+}
+
+__device__ __forceinline__ uint16_t read_u16_le(const uint8_t *p)
+{
+	return static_cast<uint16_t>(p[0]) |
+	       static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+}
+
+__device__ __forceinline__ uint32_t read_u32_le(const uint8_t *p)
+{
+	return static_cast<uint32_t>(p[0]) |
+	       (static_cast<uint32_t>(p[1]) << 8) |
+	       (static_cast<uint32_t>(p[2]) << 16) |
+	       (static_cast<uint32_t>(p[3]) << 24);
+}
+
+__device__ __forceinline__ float read_f16_le(const uint8_t *p)
+{
+	return f16_bits_to_f32(read_u16_le(p));
+}
+
+__device__ __forceinline__ void write_u16_le(uint8_t *p, uint16_t v)
+{
+	p[0] = static_cast<uint8_t>(v & 0xFFu);
+	p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+/*
+ * Read element `idx` from a naturally-aligned F16 / BF16 / F32 plane buffer
+ * (e.g. MLX Affine per-group scales or biases) and decode directly to FP32.
+ */
+__device__ __forceinline__ float read_plane_scalar_f32(const uint8_t *base,
+						       uint32_t       dtype,
+						       uint64_t       idx)
+{
+	if (dtype == PLANE_F16)
+		return f16_bits_to_f32(reinterpret_cast<const uint16_t *>(base)[idx]);
+	if (dtype == PLANE_BF16)
+		return bf16_bits_to_f32(reinterpret_cast<const uint16_t *>(base)[idx]);
+	if (dtype == PLANE_F32)
+		return reinterpret_cast<const float *>(base)[idx];
+	return 0.0f;
+}
+
+__device__ __forceinline__ void get_scale_min_k4(uint32_t j,
+						 const uint8_t *q,
+						 uint8_t &d,
+						 uint8_t &m)
+{
+	if (j < 4u) {
+		d = static_cast<uint8_t>(q[j] & 63u);
+		m = static_cast<uint8_t>(q[j + 4u] & 63u);
+	} else {
+		d = static_cast<uint8_t>((q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4));
+		m = static_cast<uint8_t>((q[j + 4u] >> 4) | ((q[j] >> 6) << 4));
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scalar activations & Wave32 shuffle reductions                             */
+/* -------------------------------------------------------------------------- */
+
+__device__ __forceinline__ float silu_f32(float x)
+{
+	return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float sigmoid_f32(float x)
+{
+	return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float softplus_f32(float x)
+{
+	if (x > 20.0f)
+		return x;
+	if (x < -20.0f)
+		return expf(x);
+	return logf(1.0f + expf(x));
+}
+
+/* Wave32 reduction: valid in lane 0 */
+__device__ __forceinline__ float wave32_sum(float v)
+{
+	v += __shfl_down(v, 16, 32);
+	v += __shfl_down(v,  8, 32);
+	v += __shfl_down(v,  4, 32);
+	v += __shfl_down(v,  2, 32);
+	v += __shfl_down(v,  1, 32);
+	return v;
+}
+
+/* Wave32 reduction broadcast to all 32 lanes (matches Metal simd_sum) */
+__device__ __forceinline__ float wave32_sum_all(float v)
+{
+	v = wave32_sum(v);
+	return __shfl(v, 0, 32);
+}
+
+/* Wave32 butterfly reduction via __shfl_xor (all 32 lanes receive the sum) */
+__device__ __forceinline__ float warp_sum_32(float v)
+{
+	v += __shfl_xor(v, 16, 32);
+	v += __shfl_xor(v,  8, 32);
+	v += __shfl_xor(v,  4, 32);
+	v += __shfl_xor(v,  2, 32);
+	v += __shfl_xor(v,  1, 32);
+	return v;
+}
+
+/* Wave32 max: valid in lane 0 */
+__device__ __forceinline__ float wave32_max(float v)
+{
+	v = fmaxf(v, __shfl_down(v, 16, 32));
+	v = fmaxf(v, __shfl_down(v,  8, 32));
+	v = fmaxf(v, __shfl_down(v,  4, 32));
+	v = fmaxf(v, __shfl_down(v,  2, 32));
+	v = fmaxf(v, __shfl_down(v,  1, 32));
+	return v;
+}
+
+#endif /* CINDER_HIP_COMMON_HIP */
