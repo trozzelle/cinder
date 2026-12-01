@@ -680,6 +680,8 @@ public:
 	{
 		if (cfg.max_seq_len == 0u || cfg.max_slots == 0u || cfg.max_slots > kMaxBatchSlots)
 			return -EINVAL;
+		if (!kv_type_is_valid(cfg.kv_type_k) || !kv_type_is_valid(cfg.kv_type_v))
+			return -EINVAL;
 
 		bool owns_full_attn = false;
 		if (!experts_only_) {
@@ -707,16 +709,10 @@ public:
 		size_t splitk_o_bytes = 0u;
 		size_t splitk_ml_bytes = 0u;
 		if (owns_full_attn) {
-			const uint64_t default_tokens =
-				static_cast<uint64_t>(cfg.max_seq_len) * cfg.max_slots;
-			const uint64_t pool_tokens = (cfg.kv_pool_tokens > 0u)
-							     ? static_cast<uint64_t>(cfg.kv_pool_tokens)
-							     : default_tokens;
-			const uint64_t num_blocks_u64 = std::max<uint64_t>(
-				1u, (pool_tokens + kKvBlockSize - 1u) / kKvBlockSize);
-			if (num_blocks_u64 > 0xFFFFFFFFULL)
+			const uint32_t num_blocks = KvBlockPool::default_pool_blocks(
+				cfg.max_slots, cfg.max_seq_len, cfg.kv_pool_tokens);
+			if (num_blocks == 0u)
 				return -EINVAL;
-			const uint32_t num_blocks = static_cast<uint32_t>(num_blocks_u64);
 
 			uint64_t bh = 0u, bht = 0u, kb = 0u, vb = 0u;
 			if (__builtin_mul_overflow(static_cast<uint64_t>(num_blocks),
@@ -830,6 +826,13 @@ public:
 		return 0;
 	}
 
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		if (n_items == 0u || experts_only_ || !has_paged_kv_)
+			return true;
+		return kv_pool_.can_ensure_batch_blocks(items, n_items);
+	}
+
 	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
 	{
 		if (n_items == 0u)
@@ -837,6 +840,13 @@ public:
 		if (experts_only_ || !has_paged_kv_)
 			return 0;
 		return kv_pool_.ensure_batch_blocks(items, n_items);
+	}
+
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const override
+	{
+		if (experts_only_ || !has_paged_kv_ || !token_ids || n_tokens == 0u)
+			return 0u;
+		return kv_pool_.count_matching_prefix_blocks(token_ids, n_tokens);
 	}
 
 	int match_and_pin_prefix_blocks(uint32_t slot_id,
@@ -847,16 +857,16 @@ public:
 		matched_tokens_out = 0u;
 		if (slot_id >= max_slots_)
 			return -EINVAL;
-		if (n_tokens == 0u || experts_only_ || !has_paged_kv_)
-			return 0;
-		if (!token_ids)
+		if (n_tokens > 0u && !token_ids)
 			return -EINVAL;
+		if (experts_only_ || !has_paged_kv_)
+			return 0;
 		matched_tokens_out = kv_pool_.match_and_pin_prefix(slot_id, token_ids, n_tokens);
 		return 0;
 	}
 
 	int commit_full_kv_blocks(uint32_t slot_id,
-				  const int32_t *token_ids,
+				  const int32_t *all_token_ids,
 				  uint32_t pos_start,
 				  uint32_t n_tokens) override
 	{
@@ -864,9 +874,9 @@ public:
 			return -EINVAL;
 		if (n_tokens == 0u || experts_only_ || !has_paged_kv_)
 			return 0;
-		if (!token_ids || pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
+		if (!all_token_ids || pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 			return -EINVAL;
-		kv_pool_.commit_full_blocks(slot_id, token_ids, pos_start, n_tokens);
+		kv_pool_.commit_full_blocks(slot_id, all_token_ids, pos_start, n_tokens);
 		return 0;
 	}
 
@@ -1289,6 +1299,8 @@ public:
 			return 0;
 
 		if (has_paged_kv_ && range_has_full_attn(layer_start, layer_end)) {
+			if (!spec_kv_writable(spec))
+				return -EINVAL;
 			int erc = ensure_spec_kv_blocks(spec);
 			if (erc != 0)
 				return erc;
@@ -1494,7 +1506,7 @@ public:
 		if (!experts_only_ && states_.size() != layers_.size())
 			return -EINVAL;
 		if (!experts_only_ && has_paged_kv_ && seq_len > 0u) {
-			const uint32_t need_blks = (seq_len + kKvBlockSize - 1u) >> kKvBlockShift;
+			const uint32_t need_blks = KvBlockPool::blocks_for_tokens(seq_len);
 			if (kv_pool_.slot_num_blocks(slot_id) < need_blks)
 				return -EINVAL;
 		}
@@ -1674,8 +1686,11 @@ public:
 						if (!k_base || !v_base)
 							return false;
 						for (uint32_t t = start_tok; t < copy_seq; t++) {
+							const uint32_t blk = t >> kKvBlockShift;
+							if (!kv_pool_.is_block_writable(slot_id, blk))
+								return false;
 							const uint32_t phys = kv_pool_.lookup_block(
-								slot_id, t >> kKvBlockShift);
+								slot_id, blk);
 							if (phys == kInvalidKvBlock)
 								return false;
 							const uint32_t off_in_blk = t & (kKvBlockSize - 1u);
@@ -1739,28 +1754,19 @@ public:
 		if (rc != 0)
 			return rc;
 
-		if (skip_kv_blocks == 0u) {
-			if (has_paged_kv_)
-				kv_pool_.free_slot(slot_id);
-			@autoreleasepool {
-				reset_slot_locked(slot_id);
-			}
-			if (has_paged_kv_ && copy_seq > 0u) {
-				int erc = kv_pool_.ensure_slot_blocks(slot_id, copy_seq);
-				if (erc != 0)
-					return erc;
-			}
-		} else {
-			/* Preserve pinned [0..skip_kv_blocks), allocate trailing blocks atomically before mutating */
-			int erc = kv_pool_.ensure_slot_blocks(slot_id, copy_seq);
+		if (has_paged_kv_) {
+			/*
+			 * Atomically validate capacity & prepare [skip_kv_blocks .. need_blks) as
+			 * fresh private unhashed refcount==1 blocks BEFORE mutating any non-KV
+			 * state. Preserves pinned CoW blocks [0 .. skip_kv_blocks) and guarantees
+			 * zero mutation on -ENOSPC or -EINVAL.
+			 */
+			int erc = kv_pool_.prepare_restore_blocks(slot_id, skip_kv_blocks, copy_seq);
 			if (erc != 0)
 				return erc;
-			const uint32_t need_blks = (copy_seq + kKvBlockSize - 1u) >> kKvBlockShift;
-			if (kv_pool_.slot_num_blocks(slot_id) > need_blks)
-				kv_pool_.truncate_slot(slot_id, need_blks);
-			@autoreleasepool {
-				reset_slot_locked(slot_id);
-			}
+		}
+		@autoreleasepool {
+			reset_slot_locked(slot_id);
 		}
 
 		if (!traverse_payload(true))
@@ -1917,13 +1923,17 @@ public:
 
 		*out_remote_active = 0u;
 
-		if (has_paged_kv_ && lw.kind == LayerKind::FullAttention) {
+		if (has_paged_kv_) {
+			if (!spec_kv_writable(spec))
+				return -EINVAL;
 			int erc = ensure_spec_kv_blocks(spec);
 			if (erc != 0)
 				return erc;
-			int brc = sync_block_tables();
-			if (brc != 0)
-				return brc;
+			if (lw.kind == LayerKind::FullAttention) {
+				int brc = sync_block_tables();
+				if (brc != 0)
+					return brc;
+			}
 		}
 
 		@autoreleasepool {
@@ -2718,8 +2728,6 @@ private:
 			{"ple_dilated_conv1d_silu",       &MetalBackend::pso_ple_conv1d_},
 			{"ple_add_residual",              &MetalBackend::pso_ple_add_res_},
 			{"rope_apply_batched",            &MetalBackend::pso_rope_batched_},
-			{"kv_cache_write_batched",        &MetalBackend::pso_kv_write_batched_},
-			{"gqa_attention_batched",         &MetalBackend::pso_gqa_attn_batched_},
 			{"deltanet_conv1d_silu_batched",  &MetalBackend::pso_conv1d_batched_},
 			{"deltanet_recurrence_norm_batched", &MetalBackend::pso_deltanet_batched_},
 			{"kv_cache_write_paged",          &MetalBackend::pso_kv_write_paged_},
@@ -4772,6 +4780,33 @@ private:
 		return false;
 	}
 
+	bool kv_range_writable(uint32_t slot_id, uint32_t pos, uint32_t n_tokens) const
+	{
+		if (!has_paged_kv_ || n_tokens == 0u)
+			return true;
+		const uint32_t cur_blks = kv_pool_.slot_num_blocks(slot_id);
+		const uint32_t b_first  = pos >> kKvBlockShift;
+		const uint32_t b_last   = (pos + n_tokens - 1u) >> kKvBlockShift;
+		for (uint32_t b = b_first; b <= b_last && b < cur_blks; b++) {
+			if (!kv_pool_.is_block_writable(slot_id, b))
+				return false;
+		}
+		return true;
+	}
+
+	bool spec_kv_writable(const SlotBatchSpec &spec) const
+	{
+		if (!has_paged_kv_ || spec.n_tokens == 0u)
+			return true;
+		if (!spec.is_batched())
+			return kv_range_writable(spec.slot_id, spec.pos, spec.n_tokens);
+		for (uint32_t i = 0u; i < spec.n_tokens; i++) {
+			if (!kv_range_writable(spec.batch_slot_ids[i], spec.batch_positions[i], 1u))
+				return false;
+		}
+		return true;
+	}
+
 	int ensure_spec_kv_blocks(const SlotBatchSpec &spec)
 	{
 		if (!has_paged_kv_ || spec.n_tokens == 0u)
@@ -5136,7 +5171,7 @@ private:
 		}
 
 		bool handled_attn = false;
-		if (lw.has_qsa) {
+		if (lw.has_qsa && is_paged) {
 			const uint32_t idx_nh = cfg_.indexer_n_heads;
 			const uint32_t idx_hd = cfg_.indexer_head_dim;
 
@@ -5777,10 +5812,23 @@ private:
 			if (rc != 0)
 				return rc;
 
+			if (is_export && n_tokens > 0u) {
+				if (kv_pool_.slot_num_blocks(0u) <
+				    KvBlockPool::blocks_for_tokens(pos_start + n_tokens))
+					return -EINVAL;
+			}
 			if (!is_export && n_tokens > 0u) {
+				if (!kv_range_writable(0u, pos_start, n_tokens))
+					return -EPERM;
 				int erc = kv_pool_.ensure_slot_blocks(0u, pos_start + n_tokens);
 				if (erc != 0)
 					return erc;
+				const uint32_t b_first = pos_start >> kKvBlockShift;
+				const uint32_t b_end   = KvBlockPool::blocks_for_tokens(pos_start + n_tokens);
+				for (uint32_t b = b_first; b < b_end; b++) {
+					if (!kv_pool_.is_block_writable(0u, b))
+						return -EPERM;
+				}
 			}
 
 			const uint32_t nkvh    = cfg_.n_kv_heads;
@@ -6042,8 +6090,6 @@ private:
 	id<MTLComputePipelineState> pso_ple_add_res_      = nil;
 
 	id<MTLComputePipelineState> pso_rope_batched_     = nil;
-	id<MTLComputePipelineState> pso_kv_write_batched_ = nil;
-	id<MTLComputePipelineState> pso_gqa_attn_batched_ = nil;
 	id<MTLComputePipelineState> pso_conv1d_batched_   = nil;
 	id<MTLComputePipelineState> pso_deltanet_batched_ = nil;
 

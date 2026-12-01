@@ -61,30 +61,12 @@ struct KvWriteParams {
 	cinder_u32 pos;
 };
 
-struct KvWriteBatchedParams {
-	cinder_u64 kv_slot_elems;
-	cinder_u32 n_items;
-	cinder_u32 n_kv_heads;
-	cinder_u32 head_dim;
-	cinder_u32 pad;
-};
-
 struct AttnParams {
 	cinder_u32 n_tokens;
 	cinder_u32 n_heads;
 	cinder_u32 n_kv_heads;
 	cinder_u32 head_dim;
 	cinder_u32 pos;
-	cinder_u32 has_output_gate;
-	float      scale;
-};
-
-struct AttnBatchedParams {
-	cinder_u64 kv_slot_elems;
-	cinder_u32 n_items;
-	cinder_u32 n_heads;
-	cinder_u32 n_kv_heads;
-	cinder_u32 head_dim;
 	cinder_u32 has_output_gate;
 	float      scale;
 };

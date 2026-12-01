@@ -1955,28 +1955,6 @@ kernel void kv_cache_write(device const float    *k_in    [[buffer(0)]],
 	v_cache[dst] = half(v_in[gid]);
 }
 
-kernel void kv_cache_write_batched(device const float           *k_in      [[buffer(0)]],
-				   device const float           *v_in      [[buffer(1)]],
-				   device half                  *k_cache   [[buffer(2)]],
-				   device half                  *v_cache   [[buffer(3)]],
-				   constant uint                *slot_ids  [[buffer(4)]],
-				   constant uint                *positions [[buffer(5)]],
-				   constant KvWriteBatchedParams &p        [[buffer(6)]],
-				   uint gid                                [[thread_position_in_grid]])
-{
-	const uint stride = p.n_kv_heads * p.head_dim;
-	const uint total  = p.n_items * stride;
-	if (gid >= total)
-		return;
-
-	const uint t   = gid / stride;
-	const uint rem = gid % stride;
-	const ulong dst = ulong(slot_ids[t]) * p.kv_slot_elems +
-			  ulong(positions[t]) * ulong(stride) + ulong(rem);
-	k_cache[dst] = half(k_in[gid]);
-	v_cache[dst] = half(v_in[gid]);
-}
-
 /* -------------------------------------------------------------------------- */
 /* 4b. Stage 2b.4 Paged KV (F16 / Q8_0 / Q4_0) & Adaptive Split-K Helpers     */
 /* -------------------------------------------------------------------------- */
@@ -2015,7 +1993,7 @@ inline void kv_pack_group32(uint kv_type,
 				amax = a;
 		}
 		const float d  = precise::divide(amax, 127.0f);
-		const float id = (d > 0.0f) ? precise::divide(1.0f, d) : 0.0f;
+		const float id = (d >= 1e-30f) ? precise::divide(1.0f, d) : 0.0f;
 		*(device half *)dst = half(d);
 		device char *qs = (device char *)(dst + 2u);
 		for (uint j = 0u; j < 32u; j++) {
@@ -2042,7 +2020,7 @@ inline void kv_pack_group32(uint kv_type,
 		}
 	}
 	const float d  = precise::divide(amax_signed, -8.0f);
-	const float id = (d != 0.0f) ? precise::divide(1.0f, d) : 0.0f;
+	const float id = (fabs(d) >= 1e-30f) ? precise::divide(1.0f, d) : 0.0f;
 	*(device half *)dst = half(d);
 	device uchar *qs = dst + 2u;
 	for (uint j = 0u; j < 16u; j++) {
@@ -2262,35 +2240,6 @@ kernel void gqa_attention(device const float *q       [[buffer(0)]],
 	threadgroup float tg_l[8];
 	gqa_attention_core(q, k_cache, v_cache, gate, out, tg_o, tg_m, tg_l,
 			   h, t, p.pos + t + 1u, p.n_heads, p.n_kv_heads, p.head_dim,
-			   p.has_output_gate, p.scale, tid, tg_size2.x * tg_size2.y, sg, lane, n_sg);
-}
-
-kernel void gqa_attention_batched(device const float        *q         [[buffer(0)]],
-				  device const half         *k_cache   [[buffer(1)]],
-				  device const half         *v_cache   [[buffer(2)]],
-				  device const float        *gate      [[buffer(3)]],
-				  device float              *out       [[buffer(4)]],
-				  constant AttnBatchedParams &p        [[buffer(5)]],
-				  constant uint             *slot_ids  [[buffer(6)]],
-				  constant uint             *positions [[buffer(7)]],
-				  threadgroup float         *tg_o      [[threadgroup(0)]],
-				  uint2 tgid                           [[threadgroup_position_in_grid]],
-				  uint  tid                            [[thread_index_in_threadgroup]],
-				  uint2 tg_size2                       [[threads_per_threadgroup]],
-				  uint  sg                             [[simdgroup_index_in_threadgroup]],
-				  uint  lane                           [[thread_index_in_simdgroup]],
-				  uint  n_sg                           [[simdgroups_per_threadgroup]])
-{
-	const uint h = tgid.x;
-	const uint t = tgid.y;
-	if (h >= p.n_heads || t >= p.n_items)
-		return;
-
-	const ulong slot_base = ulong(slot_ids[t]) * p.kv_slot_elems;
-	threadgroup float tg_m[8];
-	threadgroup float tg_l[8];
-	gqa_attention_core(q, k_cache + slot_base, v_cache + slot_base, gate, out, tg_o, tg_m, tg_l,
-			   h, t, positions[t] + 1u, p.n_heads, p.n_kv_heads, p.head_dim,
 			   p.has_output_gate, p.scale, tid, tg_size2.x * tg_size2.y, sg, lane, n_sg);
 }
 
@@ -2540,7 +2489,7 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 {
 	const uint h = tgid.x;
 	const uint t = tgid.y;
-	if (h >= p.n_heads || t >= p.n_items)
+	if (h >= p.n_heads || t >= p.n_items || p.n_splits == 0u || p.n_splits > 32u)
 		return;
 
 	const uint tg_size   = tg_size2.x * tg_size2.y;

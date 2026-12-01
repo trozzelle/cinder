@@ -276,9 +276,11 @@ std::string write_tiny_model(ArchKind arch,
 			     uint32_t head_dim = 64u,
 			     uint32_t idx_topk = 16u,
 			     uint32_t idx_kpool = 4u,
-			     uint32_t context_len = 128u)
+			     uint32_t context_len = 128u,
+			     uint32_t n_heads = 4u,
+			     uint32_t n_kv_heads = 2u)
 {
-	const uint32_t NH = 4u, NKV = 2u;
+	const uint32_t NH = n_heads, NKV = n_kv_heads;
 	const uint32_t HD = head_dim;
 	const uint32_t D  = NH * HD;
 	const uint32_t FF = D;
@@ -1838,8 +1840,46 @@ void test_metal_paged_quant_parity(cinder_metal_ctx_t *mctx)
 	CHECK(err48 < 1e-3f && argmax_vec(lg_c48) == argmax_vec(lg_m48),
 	      "metal hd=48 F16 fallback matches CPU");
 
-	std::printf("[PASS] test_metal_paged_quant_parity (f16=%.3e quant=%.3e hd48=%.3e)\n",
-		    worst_f16, worst_q, err48);
+	/* 3. head_dim = 320 (> 256): exercises multi-iteration i += 128 / i += 32 loops & dynamic tg_o */
+	ScopedTempFile tmp320(write_tiny_model(ArchKind::Qwen3, 3201u, 320u, 16u, 4u, 128u, 2u, 1u));
+	GgufFile gguf320;
+	CHECK(gguf320.open(tmp320.path(), &err) == 0, err.c_str());
+	ModelConfig cfg320;
+	CHECK(gguf320.parse_model_config(cfg320, &err) == 0, err.c_str());
+
+	float worst_320 = 0.0f;
+	const KvCacheType types320[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+	for (KvCacheType kt : types320) {
+		auto cpu320 = create_cpu_backend();
+		auto mtl320 = create_metal_backend(mctx);
+		CHECK(cpu320 && mtl320, "create hd=320 backends");
+		CHECK(cpu320->load_model(gguf320, cfg320, 0u, cfg320.n_layers, true, true) == 0 &&
+		      mtl320->load_model(gguf320, cfg320, 0u, cfg320.n_layers, true, true) == 0 &&
+		      cpu320->alloc_state_paged({64u, 2u, 0u, kt, kt}) == 0 &&
+		      mtl320->alloc_state_paged({64u, 2u, 0u, kt, kt}) == 0,
+		      "init hd=320 backends");
+		CHECK(cpu320->embed_tokens(prompt0.data(), 24u) == 0 &&
+		      cpu320->run_layer_range_slot(0u, cfg320.n_layers, 0u, 0u, 24u) == 0 &&
+		      mtl320->embed_tokens(prompt0.data(), 24u) == 0 &&
+		      mtl320->run_layer_range_slot(0u, cfg320.n_layers, 0u, 0u, 24u) == 0,
+		      "hd=320 prefill 24");
+		const int32_t tok = 13;
+		std::vector<float> lg_c320(cfg320.vocab_size), lg_m320(cfg320.vocab_size);
+		CHECK(cpu320->embed_tokens(&tok, 1u) == 0 &&
+		      cpu320->run_layer_range_slot(0u, cfg320.n_layers, 0u, 24u, 1u) == 0 &&
+		      cpu320->final_norm_and_lm_head(1u, true, lg_c320.data()) == 0, "cpu hd=320 decode");
+		CHECK(mtl320->embed_tokens(&tok, 1u) == 0 &&
+		      mtl320->run_layer_range_slot(0u, cfg320.n_layers, 0u, 24u, 1u) == 0 &&
+		      mtl320->final_norm_and_lm_head(1u, true, lg_m320.data()) == 0, "metal hd=320 decode");
+		const float e320 = max_abs_diff(lg_c320, lg_m320);
+		const float tol320 = (kt == KvCacheType::F16) ? 1e-3f : 5e-3f;
+		CHECK(e320 < tol320 && argmax_vec(lg_c320) == argmax_vec(lg_m320),
+		      "metal hd=320 (>256) paged parity matches CPU");
+		worst_320 = std::max(worst_320, e320);
+	}
+
+	std::printf("[PASS] test_metal_paged_quant_parity (f16=%.3e quant=%.3e hd48=%.3e hd320=%.3e)\n",
+		    worst_f16, worst_q, err48, worst_320);
 }
 
 void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
@@ -1851,6 +1891,7 @@ void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
 
 	float worst_single = 0.0f;
 	float worst_batch  = 0.0f;
+	float worst_sk_sp  = 0.0f;
 
 	for (uint32_t ai = 0u; ai < 2u; ai++) {
 		const ArchKind arch = archs[ai];
@@ -1864,8 +1905,9 @@ void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
 		std::vector<int32_t> long_prompt(640u);
 		for (uint32_t i = 0u; i < 640u; i++)
 			long_prompt[i] = static_cast<int32_t>(2u + (i * 13u + 5u) % (cfg.vocab_size - 3u));
-		std::vector<int32_t> short_prompt(30u);
-		for (uint32_t i = 0u; i < 30u; i++)
+		/* 10 tokens -> pos=10, seq_len=11 -> total_blks=1 so split=1 genuinely enters b0 >= total_blks! */
+		std::vector<int32_t> short_prompt(10u);
+		for (uint32_t i = 0u; i < 10u; i++)
 			short_prompt[i] = static_cast<int32_t>(4u + (i * 7u) % (cfg.vocab_size - 5u));
 
 		for (KvCacheType kt : types) {
@@ -1888,12 +1930,30 @@ void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
 				      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, off, 128u) == 0,
 				      "metal prefill chunk");
 			}
-			/* Short prompt (30 tokens) on slot 1 to exercise empty splits in batched Split-K! */
-			CHECK(cpu->embed_tokens(short_prompt.data(), 30u) == 0 &&
-			      cpu->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 30u) == 0 &&
-			      mtl->embed_tokens(short_prompt.data(), 30u) == 0 &&
-			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 30u) == 0,
-			      "short slot 1 prefill");
+			/* Pre-dirty splitk_o_buf_ for item t=1 via a 2-slot long Split-K step before resetting slot 1
+			 * to 10 tokens so stale data in empty split 1 would immediately surface if unguarded. */
+			{
+				StateSnapshot snap640;
+				CHECK(mtl->capture_state_snapshot_slot(0u, 640u, 0u, snap640) == 0 &&
+				      mtl->restore_state_snapshot_slot(1u, snap640, 640u, 0u) == 0,
+				      "mirror slot 0 -> slot 1 to pre-dirty splitk_o_buf_[t=1]");
+				const int32_t dt[2] = {5, 6};
+				const BatchItem dirty_items[2] = {{0u, 640u}, {1u, 640u}};
+				CHECK(mtl->embed_tokens(dt, 2u) == 0 &&
+				      mtl->run_layer_range_batched(0u, cfg.n_layers, dirty_items, 2u) == 0,
+				      "pre-dirty splitk_o_buf_ across both batch items");
+				/* Restore slot 0 back to exact seq_len=640 and reset slot 1 for 10-token prompt */
+				CHECK(mtl->restore_state_snapshot_slot(0u, snap640, 640u, 0u) == 0,
+				      "restore slot 0 to seq_len=640");
+				mtl->reset_slot(1u);
+			}
+
+			/* Short prompt (10 tokens -> total_blks=1) on slot 1 to genuinely exercise b0 >= total_blks */
+			CHECK(cpu->embed_tokens(short_prompt.data(), 10u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 10u) == 0 &&
+			      mtl->embed_tokens(short_prompt.data(), 10u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 10u) == 0,
+			      "short slot 1 prefill (10 tokens, 1 block)");
 
 			/* Single-slot decode at pos = 640 (triggers Split-K!) */
 			const int32_t tok0 = 15;
@@ -1913,9 +1973,9 @@ void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
 			      "metal Split-K single decode matches CPU oracle");
 			worst_single = std::max(worst_single, d_single);
 
-			/* Batched decode with slot 0 (pos=641, long -> Split-K) & slot 1 (pos=30, short -> empty splits!) */
+			/* Batched decode with slot 0 (pos=641, n_splits=2) & slot 1 (pos=10, total_blks=1 -> empty split 1!) */
 			const int32_t btoks[2]    = {argmax_vec(lg_c), 19};
-			const BatchItem bitems[2] = {{0u, 641u}, {1u, 30u}};
+			const BatchItem bitems[2] = {{0u, 641u}, {1u, 10u}};
 			std::vector<float> blg_c(2u * cfg.vocab_size), blg_m(2u * cfg.vocab_size);
 			CHECK(cpu->embed_tokens(btoks, 2u) == 0 &&
 			      cpu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
@@ -1939,8 +1999,76 @@ void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
 		}
 	}
 
-	std::printf("[PASS] test_metal_splitk_exactness (seq=640, qwen3+qwen35, F16/Q8_0/Q4_0: single=%.3e batch=%.3e)\n",
-		    worst_single, worst_batch);
+	/* Direct Metal Split-K (n_splits >= 2) vs Metal single-pass (n_splits == 1) exactness (< 1e-5)
+	 * on identical GPU-quantized seq_len=640 KV caches (NH=16, NKV=4, HD=32: B=1 -> wg=16 < 160 -> Split-K;
+	 * B=10 -> wg=160 >= 160 -> single-pass!). Tests both ungated (Qwen3) and gated (Qwen35). */
+	for (uint32_t ai = 0u; ai < 2u; ai++) {
+		const ArchKind arch = archs[ai];
+		ScopedTempFile tmp(write_tiny_model(arch, 1640u + ai * 29u, /*head_dim=*/32u,
+						    16u, 4u, /*context_len=*/768u,
+						    /*n_heads=*/16u, /*n_kv_heads=*/4u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> prompt640(640u);
+		for (uint32_t i = 0u; i < 640u; i++)
+			prompt640[i] = static_cast<int32_t>(2u + (i * 11u + 3u) % (cfg.vocab_size - 3u));
+
+		for (KvCacheType kt : types) {
+			auto mtl_sk = create_metal_backend(mctx);
+			auto mtl_sp = create_metal_backend(mctx);
+			CHECK(mtl_sk && mtl_sp, "create Split-K vs single-pass Metal backends");
+			CHECK(mtl_sk->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_sp->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_sk->alloc_state_paged({768u, 2u, 1024u, kt, kt}) == 0 &&
+			      mtl_sp->alloc_state_paged({768u, 10u, 1024u, kt, kt}) == 0,
+			      "init Split-K vs single-pass Metal backends");
+
+			for (uint32_t off = 0u; off < 640u; off += 128u) {
+				CHECK(mtl_sk->embed_tokens(prompt640.data() + off, 128u) == 0 &&
+				      mtl_sk->run_layer_range_slot(0u, cfg.n_layers, 0u, off, 128u) == 0,
+				      "prefill 640 on mtl_sk");
+			}
+			/* Copy bit-identical GPU KV + recurrent state to mtl_sp slot 0 */
+			StateSnapshot snap640;
+			CHECK(mtl_sk->capture_state_snapshot_slot(0u, 640u, 0u, snap640) == 0 &&
+			      mtl_sp->restore_state_snapshot_slot(0u, snap640, 640u, 0u) == 0,
+			      "mirror GPU state to single-pass backend");
+
+			const int32_t dec_tok = 17;
+			std::vector<float> lg_sk(cfg.vocab_size);
+			CHECK(mtl_sk->embed_tokens(&dec_tok, 1u) == 0 &&
+			      mtl_sk->run_layer_range_slot(0u, cfg.n_layers, 0u, 640u, 1u) == 0 &&
+			      mtl_sk->final_norm_and_lm_head(1u, true, lg_sk.data()) == 0,
+			      "Metal Split-K (B=1, wg=16, n_splits=2) decode at pos=640");
+
+			int32_t btoks10[10];
+			BatchItem bitems10[10];
+			btoks10[0]  = dec_tok;
+			bitems10[0] = {0u, 640u};
+			for (uint32_t s = 1u; s < 10u; s++) {
+				btoks10[s]  = static_cast<int32_t>(3u + s);
+				bitems10[s] = {s, 0u};
+			}
+			std::vector<float> lg_sp_all(10u * cfg.vocab_size);
+			CHECK(mtl_sp->embed_tokens(btoks10, 10u) == 0 &&
+			      mtl_sp->run_layer_range_batched(0u, cfg.n_layers, bitems10, 10u) == 0 &&
+			      mtl_sp->final_norm_and_lm_head(10u, false, lg_sp_all.data()) == 0,
+			      "Metal single-pass (B=10, wg=160, n_splits=1) decode at pos=640");
+
+			std::vector<float> lg_sp(lg_sp_all.begin(), lg_sp_all.begin() + cfg.vocab_size);
+			const float sk_sp_diff = max_abs_diff(lg_sk, lg_sp);
+			CHECK(sk_sp_diff < 1e-5f,
+			      "Metal Split-K vs Metal single-pass max abs diff < 1e-5 at seq_len=640");
+			worst_sk_sp = std::max(worst_sk_sp, sk_sp_diff);
+		}
+	}
+
+	std::printf("[PASS] test_metal_splitk_exactness (seq=640, qwen3+qwen35, F16/Q8_0/Q4_0: single=%.3e batch=%.3e sk_vs_sp=%.3e)\n",
+		    worst_single, worst_batch, worst_sk_sp);
 }
 
 void test_metal_cow_and_snapshot_skip_kv_blocks(cinder_metal_ctx_t *mctx)
@@ -2010,7 +2138,7 @@ void test_metal_cow_and_snapshot_skip_kv_blocks(cinder_metal_ctx_t *mctx)
 			prompt[i] = static_cast<int32_t>(4u + (i * 11u) % (cfg.vocab_size - 5u));
 		const int32_t next_tok = 17;
 
-		const KvCacheType types[2] = {KvCacheType::F16, KvCacheType::Q8_0};
+		const KvCacheType types[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
 		for (KvCacheType kt : types) {
 			auto mtl = create_metal_backend(mctx);
 			CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
@@ -2064,6 +2192,147 @@ void test_metal_cow_and_snapshot_skip_kv_blocks(cinder_metal_ctx_t *mctx)
 			CHECK(max_abs_diff(lg1, lg2) == 0.0f,
 			      "metal qwen35 skip_kv_blocks=2 matches full restore bit-for-bit");
 		}
+	}
+
+	/* 3. Concurrent commit_full_kv_blocks dedup + dirty block-table sync + truncate_slot_kv_blocks on Metal */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 4321u, 64u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> prompt(35u);
+		for (uint32_t i = 0u; i < 35u; i++)
+			prompt[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+		std::vector<int32_t> alt_suffix(8u);
+		for (uint32_t i = 0u; i < 8u; i++)
+			alt_suffix[i] = static_cast<int32_t>(12u + (i * 7u) % (cfg.vocab_size - 13u));
+
+		auto mtl = create_metal_backend(mctx);
+		CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl->alloc_state_paged({64u, 3u, 192u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "init metal dedup/truncate");
+
+		/* Both slots prefill independently without prior prefix matching */
+		CHECK(mtl->embed_tokens(prompt.data(), 35u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 35u) == 0 &&
+		      mtl->embed_tokens(prompt.data(), 35u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 35u) == 0,
+		      "metal independent prefill slot 0 & slot 1");
+		CHECK(mtl->kv_pool_stats().used_blocks == 6u, "6 blocks used before dedup");
+
+		/* Slot 0 commits -> seals [0..2); slot 1 commits -> deduplicates [0..2) and marks dirty! */
+		CHECK(mtl->commit_full_kv_blocks(0u, prompt.data(), 0u, 35u) == 0 &&
+		      mtl->commit_full_kv_blocks(1u, prompt.data(), 0u, 35u) == 0,
+		      "metal concurrent commit dedup");
+		const auto st_dedup = mtl->kv_pool_stats();
+		CHECK(st_dedup.used_blocks == 4u && st_dedup.free_blocks == st_dedup.total_blocks - 4u,
+		      "metal concurrent commit deduplicated 2 blocks (6 -> 4 used)");
+		CHECK(mtl->count_matching_prefix_blocks(prompt.data(), 35u) == 2u,
+		      "metal count_matching_prefix_blocks reports 2 blocks");
+
+		/* Batched decode triggers dirty block-table upload to GPU; logits must match bit-for-bit */
+		const int32_t btoks[2] = {9, 9};
+		const BatchItem bitems[2] = {{0u, 35u}, {1u, 35u}};
+		std::vector<float> lg_both(2u * cfg.vocab_size);
+		CHECK(mtl->embed_tokens(btoks, 2u) == 0 &&
+		      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+		      mtl->final_norm_and_lm_head(2u, false, lg_both.data()) == 0,
+		      "metal post-dedup dirty-sync batched decode");
+		std::vector<float> lg0(lg_both.begin(), lg_both.begin() + cfg.vocab_size);
+		std::vector<float> lg1(lg_both.begin() + cfg.vocab_size, lg_both.end());
+		CHECK(max_abs_diff(lg0, lg1) == 0.0f,
+		      "metal concurrent dedup + dirty block-table sync bit-exact");
+
+		/* truncate_slot_kv_blocks(1, 1) releases blocks [1..3) on slot 1, then re-allocate & decode */
+		mtl->truncate_slot_kv_blocks(1u, 1u);
+		CHECK(mtl->kv_pool_stats().used_blocks == 3u,
+		      "metal truncate_slot_kv_blocks released slot 1 private block");
+		CHECK(mtl->embed_tokens(alt_suffix.data(), 8u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 16u, 8u) == 0,
+		      "metal slot 1 re-allocate after truncate");
+
+		std::vector<int32_t> ref_seq(prompt.begin(), prompt.begin() + 16u);
+		ref_seq.insert(ref_seq.end(), alt_suffix.begin(), alt_suffix.end());
+		CHECK(mtl->embed_tokens(ref_seq.data(), 24u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 2u, 0u, 24u) == 0,
+		      "metal slot 2 fresh reference prefill");
+
+		const int32_t tok24 = 15;
+		std::vector<float> lg_t1(cfg.vocab_size), lg_t2(cfg.vocab_size);
+		CHECK(mtl->embed_tokens(&tok24, 1u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 24u, 1u) == 0 &&
+		      mtl->final_norm_and_lm_head(1u, true, lg_t1.data()) == 0, "metal slot 1 decode");
+		CHECK(mtl->embed_tokens(&tok24, 1u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 2u, 24u, 1u) == 0 &&
+		      mtl->final_norm_and_lm_head(1u, true, lg_t2.data()) == 0, "metal slot 2 decode");
+		CHECK(max_abs_diff(lg_t1, lg_t2) < 1e-5f,
+		      "metal truncate_slot_kv_blocks + re-alloc matches fresh prefill");
+
+		/* match_and_pin_prefix_blocks(slot, nullptr, 0) frees slot; (nullptr, 16) returns -EINVAL */
+		uint32_t matched = 99u;
+		CHECK(mtl->match_and_pin_prefix_blocks(2u, nullptr, 16u, matched) == -EINVAL,
+		      "metal nullptr with n_tokens>0 returns -EINVAL");
+		CHECK(mtl->match_and_pin_prefix_blocks(2u, nullptr, 0u, matched) == 0 && matched == 0u,
+		      "metal n_tokens==0 with nullptr clears slot 2");
+	}
+
+	/* 4. Warm-block LRU eviction & physical block reuse on Metal (zero stale KV leak) */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 5432u, 64u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto mtl     = create_metal_backend(mctx);
+		auto mtl_ref = create_metal_backend(mctx);
+		CHECK(mtl && mtl_ref &&
+		      mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl->alloc_state_paged({64u, 1u, 48u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      mtl_ref->alloc_state_paged({64u, 1u, 64u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "init metal warm-evict (3 blocks) & ref");
+
+		std::vector<int32_t> prompt_a(32u), prompt_b(47u);
+		for (uint32_t i = 0u; i < 32u; i++)
+			prompt_a[i] = static_cast<int32_t>(2u + (i * 3u) % (cfg.vocab_size - 3u));
+		for (uint32_t i = 0u; i < 47u; i++)
+			prompt_b[i] = static_cast<int32_t>(7u + (i * 11u) % (cfg.vocab_size - 8u));
+
+		/* Fill 2 blocks with prompt A, commit, reset -> 2 warm blocks + 1 free block */
+		CHECK(mtl->embed_tokens(prompt_a.data(), 32u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 32u) == 0 &&
+		      mtl->commit_full_kv_blocks(0u, prompt_a.data(), 0u, 32u) == 0,
+		      "metal warm-evict prefill prompt A");
+		mtl->reset_slot(0u);
+		const auto st_warm = mtl->kv_pool_stats();
+		CHECK(st_warm.warm_blocks == 2u && st_warm.free_blocks == 1u && st_warm.used_blocks == 0u,
+		      "metal 2 warm blocks + 1 free block after reset");
+
+		/* Prefill 47 tokens (3 blocks) of prompt B -> forces eviction of BOTH warm blocks! */
+		CHECK(mtl->embed_tokens(prompt_b.data(), 47u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 47u) == 0 &&
+		      mtl_ref->embed_tokens(prompt_b.data(), 47u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 47u) == 0,
+		      "metal prefill prompt B forcing warm LRU eviction");
+		const auto st_evict = mtl->kv_pool_stats();
+		CHECK(st_evict.block_evictions >= 2u && st_evict.used_blocks == 3u && st_evict.warm_blocks == 0u,
+		      "metal warm LRU evicted 2 blocks for physical reuse");
+
+		const int32_t tok47 = 19;
+		std::vector<float> lg_ev(cfg.vocab_size), lg_rf(cfg.vocab_size);
+		CHECK(mtl->embed_tokens(&tok47, 1u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 47u, 1u) == 0 &&
+		      mtl->final_norm_and_lm_head(1u, true, lg_ev.data()) == 0, "metal evicted-block decode");
+		CHECK(mtl_ref->embed_tokens(&tok47, 1u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 47u, 1u) == 0 &&
+		      mtl_ref->final_norm_and_lm_head(1u, true, lg_rf.data()) == 0, "metal ref decode");
+		CHECK(max_abs_diff(lg_ev, lg_rf) == 0.0f,
+		      "metal warm LRU eviction & physical block reuse bit-exact (zero stale KV leak)");
 	}
 
 	std::printf("[PASS] test_metal_cow_and_snapshot_skip_kv_blocks (max_err=0.000e+00)\n");
@@ -2269,6 +2538,346 @@ void test_metal_qsa_prefill_decode_and_enospc(cinder_metal_ctx_t *mctx)
 	std::printf("[PASS] test_metal_qsa_prefill_decode_and_enospc\n");
 }
 
+void test_metal_cow_safety_restore_atomicity_and_split_moe(cinder_metal_ctx_t *mctx)
+{
+	std::string err;
+
+	/* 1. alloc_state_slots default pool sizing (max_seq_len % 16 != 0 never under-allocates) */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 9101u, 64u));
+		GgufFile gguf;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto mtl = create_metal_backend(mctx);
+		CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl->alloc_state_slots(20u, 4u) == 0, "metal alloc_state_slots(20, 4)");
+		CHECK(mtl->kv_pool_stats().total_blocks == 8u,
+		      "metal alloc_state_slots(20, 4) allocates 4 * ceil(20/16) = 8 blocks");
+
+		std::vector<int32_t> p20(20u);
+		for (uint32_t i = 0u; i < 20u; i++)
+			p20[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+		for (uint32_t s = 0u; s < 4u; s++) {
+			CHECK(mtl->embed_tokens(p20.data(), 20u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, s, 0u, 20u) == 0,
+			      "metal all 4 slots prefill full max_seq_len=20 without -ENOSPC");
+		}
+		CHECK(mtl->kv_pool_stats().used_blocks == 8u && mtl->kv_pool_stats().free_blocks == 0u,
+		      "metal 4 slots consume all 8 blocks cleanly");
+	}
+
+	/* 2. [C-1] & [I-2]: restore_state_snapshot_slot(0 < skip_kv_blocks < cur_blks) CoW protection,
+	 *    run_layer_range CoW write guard, export upfront validation, and import -EPERM CoW guard */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 9202u, 64u));
+		GgufFile gguf;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto mtl     = create_metal_backend(mctx);
+		auto mtl_ref = create_metal_backend(mctx);
+		CHECK(mtl && mtl_ref &&
+		      mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl->alloc_state_paged({64u, 4u, 192u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      mtl_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "init metal C-1 CoW restore test");
+
+		std::vector<int32_t> prompt_a(48u), prompt_b(40u);
+		for (uint32_t i = 0u; i < 48u; i++)
+			prompt_a[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+		for (uint32_t i = 0u; i < 32u; i++)
+			prompt_b[i] = prompt_a[i];
+		for (uint32_t i = 32u; i < 40u; i++)
+			prompt_b[i] = static_cast<int32_t>(17u + (i * 7u) % (cfg.vocab_size - 18u));
+
+		/* Slot 0 prefills & commits 3 blocks of prompt_a; mtl_ref slot 0 mirrors prompt_a, slot 1 prompt_b */
+		CHECK(mtl->embed_tokens(prompt_a.data(), 48u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 48u) == 0 &&
+		      mtl->commit_full_kv_blocks(0u, prompt_a.data(), 0u, 48u) == 0,
+		      "metal slot 0 prefill & commit 3 blocks");
+		CHECK(mtl_ref->embed_tokens(prompt_a.data(), 48u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 48u) == 0 &&
+		      mtl_ref->embed_tokens(prompt_b.data(), 40u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 40u) == 0,
+		      "metal ref prefill prompt_a & prompt_b");
+
+		StateSnapshot snap_b;
+		CHECK(mtl_ref->capture_state_snapshot_slot(1u, 40u, 0u, snap_b) == 0, "capture metal snap_b");
+
+		/* Slot 1 pins all 3 blocks [0, 1, 2] of prompt_a, then restores snap_b(seq=40) with skip_kv_blocks=2
+		 * (0 < skip_kv_blocks < cur_blks == 3). Must allocate fresh private block 2, NEVER corrupt slot 0! */
+		uint32_t matched = 0u;
+		CHECK(mtl->match_and_pin_prefix_blocks(1u, prompt_a.data(), 48u, matched) == 0 &&
+		      matched == 48u, "metal slot 1 pins all 3 blocks");
+		CHECK(mtl->restore_state_snapshot_slot(1u, snap_b, 40u, 2u) == 0,
+		      "C-1: metal restore_state_snapshot_slot(skip=2 < cur_blks=3) succeeds");
+
+		const int32_t dec_tok = 11;
+		std::vector<float> lg0(cfg.vocab_size), lg0_ref(cfg.vocab_size);
+		std::vector<float> lg1(cfg.vocab_size), lg1_ref(cfg.vocab_size);
+		CHECK(mtl->embed_tokens(&dec_tok, 1u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 48u, 1u) == 0 &&
+		      mtl->final_norm_and_lm_head(1u, true, lg0.data()) == 0, "metal slot 0 decode");
+		CHECK(mtl_ref->embed_tokens(&dec_tok, 1u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 48u, 1u) == 0 &&
+		      mtl_ref->final_norm_and_lm_head(1u, true, lg0_ref.data()) == 0, "metal ref slot 0 decode");
+		CHECK(max_abs_diff(lg0, lg0_ref) == 0.0f,
+		      "C-1: slot 0 shared block 2 completely uncorrupted in VRAM");
+
+		CHECK(mtl->embed_tokens(&dec_tok, 1u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 40u, 1u) == 0 &&
+		      mtl->final_norm_and_lm_head(1u, true, lg1.data()) == 0, "metal slot 1 decode");
+		CHECK(mtl_ref->embed_tokens(&dec_tok, 1u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 1u, 40u, 1u) == 0 &&
+		      mtl_ref->final_norm_and_lm_head(1u, true, lg1_ref.data()) == 0, "metal ref slot 1 decode");
+		CHECK(max_abs_diff(lg1, lg1_ref) == 0.0f,
+		      "C-1: slot 1 restored prompt_b bit-exact");
+
+		/* CoW write guard: run_layer_range_slot overwriting committed block 0 returns -EINVAL */
+		CHECK(mtl->embed_tokens(prompt_b.data(), 4u) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == -EINVAL,
+		      "I-2: metal run_layer_range_slot rejects overwrite of sealed block");
+
+		/* [I-2] export_layer_state upfront block validation (zero bytes mutated on failure)
+		 * and import_layer_state -EPERM guard when overwriting sealed/shared slot 0 blocks */
+		ScopedSharedBuf sbuf;
+		CHECK(sbuf.init(128u * 1024u), "init shared buf for I-2");
+		struct cinder_metal_buf_info sinfo{};
+		CHECK(cinder_metal_buf_get_info(sbuf.buf(), &sinfo) == 0 && sinfo.cpu_ptr != nullptr,
+		      "get shared buf info");
+		std::memset(sinfo.cpu_ptr, 0xA5, 4096u);
+		/* Slot 0 has 4 blocks (pos 0..48 -> 49 tokens -> 4 blocks), requesting 65 tokens (5 blocks > 4) fails upfront */
+		CHECK(mtl->export_layer_state(0u, 0u, 64u, sbuf.buf(), 0u) == 0, "export 64 fits 4 blocks");
+		/* Now test a fresh slot 0 with only 1 block (16 tokens) trying to export 32 tokens (2 blocks) */
+		mtl_ref->reset_slot(0u);
+		CHECK(mtl_ref->embed_tokens(prompt_a.data(), 16u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 16u) == 0,
+		      "mtl_ref slot 0 prefill 16");
+		std::memset(sinfo.cpu_ptr, 0x5A, 4096u);
+		CHECK(mtl_ref->export_layer_state(0u, 0u, 32u, sbuf.buf(), 0u) == -EINVAL,
+		      "I-2: metal export_layer_state rejects out-of-range block count upfront");
+		const auto *sbytes = static_cast<const uint8_t *>(sinfo.cpu_ptr);
+		bool sentinel_intact = true;
+		for (size_t i = 0u; i < 4096u; i++) {
+			if (sbytes[i] != 0x5Au) {
+				sentinel_intact = false;
+				break;
+			}
+		}
+		CHECK(sentinel_intact, "I-2: failed export_layer_state wrote zero bytes to shared buffer");
+
+		/* import_layer_state onto mtl slot 0 (whose blocks [0..3) are sealed/shared!) returns -EPERM */
+		CHECK(mtl->import_layer_state(0u, 0u, 16u, sbuf.buf(), 0u) == -EPERM,
+		      "I-2: metal import_layer_state returns -EPERM on sealed/shared block");
+	}
+
+	/* 3. [C-1] Hybrid Qwen35 restore -ENOSPC atomicity (skip_kv_blocks == 0 and == 1) on Metal */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 9303u, 64u));
+		GgufFile gguf;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto mtl_src   = create_metal_backend(mctx);
+		auto mtl_tight = create_metal_backend(mctx);
+		auto mtl_ref   = create_metal_backend(mctx);
+		CHECK(mtl_src && mtl_tight && mtl_ref &&
+		      mtl_src->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_tight->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_src->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      mtl_tight->alloc_state_paged({64u, 2u, 32u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      mtl_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "init metal hybrid restore -ENOSPC test");
+
+		std::vector<int32_t> p37(37u);
+		for (uint32_t i = 0u; i < 37u; i++)
+			p37[i] = static_cast<int32_t>(3u + (i * 9u) % (cfg.vocab_size - 4u));
+		CHECK(mtl_src->embed_tokens(p37.data(), 37u) == 0 &&
+		      mtl_src->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 37u) == 0, "src prefill 37");
+		StateSnapshot snap_3blk;
+		CHECK(mtl_src->capture_state_snapshot_slot(0u, 37u, 0u, snap_3blk) == 0, "capture metal 3-blk snap");
+
+		CHECK(mtl_tight->embed_tokens(p37.data(), 16u) == 0 &&
+		      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 16u) == 0 &&
+		      mtl_tight->commit_full_kv_blocks(0u, p37.data(), 0u, 16u) == 0, "tight slot 0 prefill 16");
+		CHECK(mtl_ref->embed_tokens(p37.data(), 16u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 16u) == 0, "ref slot 0 prefill 16");
+		CHECK(mtl_tight->embed_tokens(p37.data(), 10u) == 0 &&
+		      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 10u) == 0, "tight slot 1 prefill 10");
+		CHECK(mtl_tight->kv_pool_stats().free_blocks == 0u, "metal tight pool full (2/2)");
+
+		const BatchItem probe_fail[1] = {{0u, 16u}};
+		CHECK(!mtl_tight->can_reserve_batch_kv_blocks(probe_fail, 1u),
+		      "metal can_reserve_batch_kv_blocks false when pool full");
+		CHECK(mtl_tight->restore_state_snapshot_slot(0u, snap_3blk, 37u, 0u) == -ENOSPC,
+		      "C-1: metal restore(skip=0) returns -ENOSPC atomically");
+		CHECK(mtl_tight->restore_state_snapshot_slot(0u, snap_3blk, 37u, 1u) == -ENOSPC,
+		      "C-1: metal restore(skip=1) returns -ENOSPC atomically");
+
+		mtl_tight->reset_slot(1u);
+		const int32_t tok16 = 13;
+		std::vector<float> lg_t(cfg.vocab_size), lg_r(cfg.vocab_size);
+		CHECK(mtl_tight->embed_tokens(&tok16, 1u) == 0 &&
+		      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 0u, 16u, 1u) == 0 &&
+		      mtl_tight->final_norm_and_lm_head(1u, true, lg_t.data()) == 0, "tight slot 0 decode");
+		CHECK(mtl_ref->embed_tokens(&tok16, 1u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 16u, 1u) == 0 &&
+		      mtl_ref->final_norm_and_lm_head(1u, true, lg_r.data()) == 0, "ref slot 0 decode");
+		CHECK(max_abs_diff(lg_t, lg_r) == 0.0f,
+		      "C-1: metal slot 0 KV + DeltaNet completely intact after -ENOSPC restore(skip=0 & 1)");
+	}
+
+	/* 4. [I-3] ExpertSplit (run_layer_split_moe_begin_slot / _batched) paged Q8_0 parity
+	 *    + atomic -ENOSPC on hybrid MoE layer 0 (LinearAttention + PLE) on Metal */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 9404u, 64u, /*idx_topk=*/12u, /*idx_kpool=*/4u));
+		GgufFile gguf;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		ScopedSharedBuf sbuf;
+		CHECK(sbuf.init(256u * 1024u), "init ExpertSplit shared buf");
+
+		/* 4a. Paged Q8_0 ExpertSplit single-slot & batched parity vs run_layer_range */
+		{
+			auto mtl_es  = create_metal_backend(mctx);
+			auto mtl_ref = create_metal_backend(mctx);
+			CHECK(mtl_es && mtl_ref &&
+			      mtl_es->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_es->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+			      mtl_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+			      "init metal ExpertSplit parity");
+
+			std::vector<int32_t> p0(20u), p1(18u);
+			for (uint32_t i = 0u; i < 20u; i++)
+				p0[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+			for (uint32_t i = 0u; i < 18u; i++)
+				p1[i] = static_cast<int32_t>(7u + (i * 9u) % (cfg.vocab_size - 8u));
+
+			auto run_es_slot = [&](uint32_t sid, const int32_t *toks, uint32_t pos, uint32_t n) {
+				CHECK(mtl_es->set_ple_tokens_slot(sid, toks, pos, n) == 0 &&
+				      mtl_es->embed_tokens(toks, n) == 0, "es embed");
+				for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+					uint32_t rem = 99u;
+					CHECK(mtl_es->run_layer_split_moe_begin_slot(
+						      l, sid, pos, n, cfg.n_experts, cfg.n_experts,
+						      sbuf.buf(), 0u, 65536u, false, &rem) == 0 &&
+					      rem == 0u &&
+					      mtl_es->run_layer_split_moe_local(l, n) == 0 &&
+					      mtl_es->run_layer_split_moe_finish(l, n, nullptr, 0u, false, false) == 0,
+					      "es slot layer");
+				}
+			};
+			run_es_slot(0u, p0.data(), 0u, 20u);
+			run_es_slot(1u, p1.data(), 0u, 18u);
+
+			CHECK(mtl_ref->set_ple_tokens_slot(0u, p0.data(), 0u, 20u) == 0 &&
+			      mtl_ref->embed_tokens(p0.data(), 20u) == 0 &&
+			      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 20u) == 0 &&
+			      mtl_ref->set_ple_tokens_slot(1u, p1.data(), 0u, 18u) == 0 &&
+			      mtl_ref->embed_tokens(p1.data(), 18u) == 0 &&
+			      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 18u) == 0,
+			      "ref prefill");
+
+			const int32_t btoks[2] = {11, 14};
+			const BatchItem bitems[2] = {{0u, 20u}, {1u, 18u}};
+			CHECK(mtl_es->set_ple_tokens_slot(0u, &btoks[0], 20u, 1u) == 0 &&
+			      mtl_es->set_ple_tokens_slot(1u, &btoks[1], 18u, 1u) == 0 &&
+			      mtl_es->embed_tokens(btoks, 2u) == 0, "es batch embed");
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				uint32_t rem = 99u;
+				CHECK(mtl_es->run_layer_split_moe_begin_batched(
+					      l, bitems, 2u, cfg.n_experts, cfg.n_experts,
+					      sbuf.buf(), 0u, 65536u, false, &rem) == 0 &&
+				      rem == 0u &&
+				      mtl_es->run_layer_split_moe_local(l, 2u) == 0 &&
+				      mtl_es->run_layer_split_moe_finish(l, 2u, nullptr, 0u, false, false) == 0,
+				      "es batch layer");
+			}
+			std::vector<float> lg_es(2u * cfg.vocab_size), lg_ref(2u * cfg.vocab_size);
+			CHECK(mtl_es->final_norm_and_lm_head(2u, false, lg_es.data()) == 0, "es batch lm_head");
+
+			CHECK(mtl_ref->set_ple_tokens_slot(0u, &btoks[0], 20u, 1u) == 0 &&
+			      mtl_ref->set_ple_tokens_slot(1u, &btoks[1], 18u, 1u) == 0 &&
+			      mtl_ref->embed_tokens(btoks, 2u) == 0 &&
+			      mtl_ref->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+			      mtl_ref->final_norm_and_lm_head(2u, false, lg_ref.data()) == 0, "ref batch");
+			CHECK(max_abs_diff(lg_es, lg_ref) < 1e-5f,
+			      "I-3: metal ExpertSplit paged Q8_0 single & batched parity");
+		}
+
+		/* 4b. Tight-pool -ENOSPC on layer 0 (LinearAttention + PLE) leaves slot 0 recurrent state intact */
+		{
+			auto mtl_tight = create_metal_backend(mctx);
+			auto mtl_ref   = create_metal_backend(mctx);
+			CHECK(mtl_tight && mtl_ref &&
+			      mtl_tight->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_tight->alloc_state_paged({64u, 2u, 32u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+			      mtl_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+			      "init metal ExpertSplit tight (2 blocks)");
+
+			std::vector<int32_t> p20(20u);
+			for (uint32_t i = 0u; i < 20u; i++)
+				p20[i] = static_cast<int32_t>(3u + (i * 3u) % (cfg.vocab_size - 4u));
+			CHECK(mtl_tight->set_ple_tokens_slot(0u, p20.data(), 0u, 20u) == 0 &&
+			      mtl_tight->embed_tokens(p20.data(), 20u) == 0 &&
+			      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 20u) == 0 &&
+			      mtl_ref->set_ple_tokens_slot(0u, p20.data(), 0u, 20u) == 0 &&
+			      mtl_ref->embed_tokens(p20.data(), 20u) == 0 &&
+			      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 20u) == 0,
+			      "metal tight slot 0 prefill 20 (fills 2/2 blocks)");
+
+			/* Call run_layer_split_moe_begin_* on layer 0 (LinearAttention + PLE!) */
+			uint32_t rem = 0u;
+			CHECK(mtl_tight->set_ple_tokens_slot(1u, p20.data(), 0u, 4u) == 0 &&
+			      mtl_tight->embed_tokens(p20.data(), 4u) == 0 &&
+			      mtl_tight->run_layer_split_moe_begin_slot(
+				      0u, 1u, 0u, 4u, cfg.n_experts, cfg.n_experts,
+				      sbuf.buf(), 0u, 65536u, false, &rem) == -ENOSPC,
+			      "I-3: run_layer_split_moe_begin_slot fails atomically on LinearAttention layer 0");
+
+			const int32_t btoks[2] = {10, 11};
+			const BatchItem bitems[2] = {{0u, 20u}, {1u, 0u}};
+			CHECK(mtl_tight->set_ple_tokens_slot(0u, &btoks[0], 20u, 1u) == 0 &&
+			      mtl_tight->set_ple_tokens_slot(1u, &btoks[1], 0u, 1u) == 0 &&
+			      mtl_tight->embed_tokens(btoks, 2u) == 0 &&
+			      mtl_tight->run_layer_split_moe_begin_batched(
+				      0u, bitems, 2u, cfg.n_experts, cfg.n_experts,
+				      sbuf.buf(), 0u, 65536u, false, &rem) == -ENOSPC,
+			      "I-3: run_layer_split_moe_begin_batched fails atomically on layer 0 without mutating slot 0");
+
+			std::vector<float> lg_t(cfg.vocab_size), lg_r(cfg.vocab_size);
+			for (uint32_t step = 0u; step < 3u; step++) {
+				const int32_t tok  = static_cast<int32_t>(10u + step);
+				const uint32_t pos = 20u + step;
+				CHECK(mtl_tight->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0 &&
+				      mtl_tight->embed_tokens(&tok, 1u) == 0 &&
+				      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, 1u) == 0 &&
+				      mtl_tight->final_norm_and_lm_head(1u, true, lg_t.data()) == 0,
+				      "tight slot 0 decode after ExpertSplit -ENOSPC");
+				CHECK(mtl_ref->set_ple_tokens_slot(0u, &tok, pos, 1u) == 0 &&
+				      mtl_ref->embed_tokens(&tok, 1u) == 0 &&
+				      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, 1u) == 0 &&
+				      mtl_ref->final_norm_and_lm_head(1u, true, lg_r.data()) == 0,
+				      "ref slot 0 decode");
+				CHECK(max_abs_diff(lg_t, lg_r) == 0.0f,
+				      "I-3: slot 0 DeltaNet + PLE state 100% intact after layer-0 ExpertSplit -ENOSPC");
+			}
+		}
+	}
+
+	std::printf("[PASS] test_metal_cow_safety_restore_atomicity_and_split_moe\n");
+}
+
 } /* anonymous namespace */
 
 int main(int argc, char **argv)
@@ -2313,6 +2922,7 @@ int main(int argc, char **argv)
 		test_metal_splitk_exactness(mctx);
 		test_metal_cow_and_snapshot_skip_kv_blocks(mctx);
 		test_metal_qsa_prefill_decode_and_enospc(mctx);
+		test_metal_cow_safety_restore_atomicity_and_split_moe(mctx);
 		cinder_metal_ctx_destroy(mctx);
 	}
 
