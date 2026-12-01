@@ -408,7 +408,7 @@ bool ContinuousBatcher::should_stop_slot(const SlotCtx &slot, int32_t tok_id, bo
 {
 	return eng_.tok_.is_eos(tok_id) ||
 	       slot.stats.generated_tokens >= slot.item.req.max_tokens ||
-	       (check_context && slot.pos >= eng_.opts_.context_len) ||
+	       (check_context && slot.pos >= eng_.effective_kv_seq_limit()) ||
 	       slot.stats.stopped_by_sequence ||
 	       is_req_cancelled(slot.item.req);
 }
