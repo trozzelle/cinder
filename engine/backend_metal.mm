@@ -714,16 +714,8 @@ public:
 	{
 		(void)sync();
 		@autoreleasepool {
-			for (uint32_t s = 0u; s < max_slots_; s++)
+			for (uint32_t s = 0u; s < max_slots(); s++)
 				reset_slot_locked(s);
-			if (max_slots_ == 0u) {
-				if (mtp_.loaded)
-					zero_layer_state_slot(mtp_state_, 0u);
-				h_nextn_first_t_    = 0u;
-				h_nextn_tokens_     = 0u;
-				last_hidden_tokens_ = 0u;
-				mtp_h_tokens_       = 0u;
-			}
 		}
 	}
 
@@ -1058,44 +1050,16 @@ public:
 	{
 		if (experts_only_ || slot_id >= max_slots_)
 			return -EINVAL;
-		if (layer_start < layer_start_ || layer_end > layer_end_ ||
-		    layer_start > layer_end || n_tokens == 0u)
-			return -EINVAL;
-		if (states_.size() != layers_.size())
-			return -EINVAL;
-		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
-			return -EINVAL;
-		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil)
+		if (n_tokens == 0u || pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
 		if (static_cast<uint64_t>(n_tokens) * cfg_.d_model > std::numeric_limits<uint32_t>::max() ||
 		    static_cast<uint64_t>(n_tokens) * cfg_.d_ff > std::numeric_limits<uint32_t>::max() ||
 		    static_cast<uint64_t>(n_tokens) * cfg_.n_heads * cfg_.head_dim >
 			    std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
-		if (layer_start == layer_end)
-			return 0;
 
-		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			if (cb == nil)
-				return -ENOMEM;
-
-			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-			if (enc == nil)
-				return -ENOMEM;
-
-			for (uint32_t l = layer_start; l < layer_end; l++) {
-				const size_t idx = l - layer_start_;
-				encode_full_layer(enc, layers_[idx], states_[idx], pos, n_tokens, slot_id);
-			}
-
-			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
-		}
-
-		h_nextn_tokens_ = 0u;
-		return 0;
+		return run_layer_range_impl(layer_start, layer_end,
+					    SlotBatchSpec::single(slot_id, pos, n_tokens));
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -1107,23 +1071,32 @@ public:
 			return 0;
 		if (experts_only_ || max_slots_ == 0u || max_seq_len_ == 0u)
 			return -EINVAL;
-		if (layer_start < layer_start_ || layer_end > layer_end_ ||
-		    layer_start > layer_end)
-			return -EINVAL;
-		if (states_.size() != layers_.size())
-			return -EINVAL;
 		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_,
 					       /*require_unique_slots=*/true);
 		if (vrc != 0)
 			return vrc;
-		if (scratch_tokens_ < n_items || hidden_buf_ == nil)
-			return -EINVAL;
-		if (layer_start == layer_end)
-			return 0;
 
 		uint32_t slot_ids[kMaxBatchSlots]{};
 		uint32_t positions[kMaxBatchSlots]{};
 		unpack_batch_items(items, n_items, slot_ids, positions);
+
+		return run_layer_range_impl(layer_start, layer_end,
+					    SlotBatchSpec::batched(slot_ids, positions, n_items));
+	}
+
+	int run_layer_range_impl(uint32_t layer_start,
+				 uint32_t layer_end,
+				 const SlotBatchSpec &spec)
+	{
+		if (layer_start < layer_start_ || layer_end > layer_end_ ||
+		    layer_start > layer_end || spec.n_tokens == 0u)
+			return -EINVAL;
+		if (states_.size() != layers_.size())
+			return -EINVAL;
+		if (scratch_tokens_ < spec.n_tokens || hidden_buf_ == nil)
+			return -EINVAL;
+		if (layer_start == layer_end)
+			return 0;
 
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -1136,8 +1109,7 @@ public:
 
 			for (uint32_t l = layer_start; l < layer_end; l++) {
 				const size_t idx = l - layer_start_;
-				encode_full_layer_batched(enc, layers_[idx], states_[idx],
-							  slot_ids, positions, n_items);
+				encode_full_layer_impl(enc, layers_[idx], states_[idx], spec);
 			}
 
 			[enc endEncoding];
@@ -1421,98 +1393,73 @@ public:
 
 		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
-		/* Pre-validate exact required payload byte length before mutating slot state */
-		size_t check_off = sizeof(hdr);
-		auto check_avail = [&](size_t stored_bytes) -> bool {
-			if (stored_bytes > snap.payload.size() - check_off)
-				return false;
-			check_off += stored_bytes;
+		bool need_qsa_repool = false;
+		auto traverse_payload = [&](bool apply) -> bool {
+			size_t off = sizeof(hdr);
+			auto step = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
+				if (stored_bytes > snap.payload.size() - off)
+					return false;
+				if (apply && copy_bytes > 0u && dst)
+					std::memcpy(dst, snap.payload.data() + off, copy_bytes);
+				off += stored_bytes;
+				return true;
+			};
+
+			for (size_t i = 0; i < layers_.size(); i++) {
+				const auto &lw = layers_[i];
+				auto &st = states_[i];
+				if (lw.kind == LayerKind::FullAttention) {
+					const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+					const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
+					if (!step(apply ? slot_ptr(st.k_cache, slot_id, st.kv_bytes) : nullptr, copy_kv, stored_kv) ||
+					    !step(apply ? slot_ptr(st.v_cache, slot_id, st.kv_bytes) : nullptr, copy_kv, stored_kv))
+						return false;
+					if (lw.has_qsa && st.idx_k_raw != nil && hdr.seq_len > 0u) {
+						const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+									  cfg_.indexer_head_dim * sizeof(float);
+						const size_t copy_idx   = static_cast<size_t>(copy_seq) *
+									  cfg_.indexer_head_dim * sizeof(float);
+						if (!step(apply ? slot_ptr(st.idx_k_raw, slot_id, st.idx_k_raw_bytes) : nullptr,
+							  copy_idx, stored_idx))
+							return false;
+						if (apply && copy_seq >= lw.qsa_kpool && lw.qsa_kpool > 0u)
+							need_qsa_repool = true;
+					}
+				} else {
+					if (!step(apply ? slot_ptr(st.conv_state, slot_id, st.conv_bytes) : nullptr,
+						  st.conv_bytes, st.conv_bytes) ||
+					    !step(apply ? slot_ptr(st.delta_s, slot_id, st.s_bytes) : nullptr,
+						  st.s_bytes, st.s_bytes))
+						return false;
+				}
+				if (st.ple_conv_bytes > 0u && st.ple_conv_state != nil) {
+					if (!step(apply ? slot_ptr(st.ple_conv_state, slot_id, st.ple_conv_bytes) : nullptr,
+						  st.ple_conv_bytes, st.ple_conv_bytes))
+						return false;
+				}
+			}
+
+			if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
+				const uint32_t eff_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
+				const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+				const size_t copy_kv   = static_cast<size_t>(eff_mtp_copy) * kv_stride * sizeof(uint16_t);
+				if (!step((apply && slot_id == 0u && mtp_state_.k_cache) ? [mtp_state_.k_cache contents] : nullptr,
+					  copy_kv, stored_kv) ||
+				    !step((apply && slot_id == 0u && mtp_state_.v_cache) ? [mtp_state_.v_cache contents] : nullptr,
+					  copy_kv, stored_kv))
+					return false;
+			}
 			return true;
 		};
-		for (size_t i = 0; i < layers_.size(); i++) {
-			const auto &lw = layers_[i];
-			const auto &st = states_[i];
-			if (lw.kind == LayerKind::FullAttention) {
-				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
-				if (!check_avail(stored_kv) || !check_avail(stored_kv))
-					return -EINVAL;
-				if (lw.has_qsa && st.idx_k_raw != nil && hdr.seq_len > 0u) {
-					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
-								  cfg_.indexer_head_dim * sizeof(float);
-					if (!check_avail(stored_idx))
-						return -EINVAL;
-				}
-			} else {
-				if (!check_avail(st.conv_bytes) || !check_avail(st.s_bytes))
-					return -EINVAL;
-			}
-			if (st.ple_conv_bytes > 0u && st.ple_conv_state != nil) {
-				if (!check_avail(st.ple_conv_bytes))
-					return -EINVAL;
-			}
-		}
-		if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
-			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
-			if (!check_avail(stored_kv) || !check_avail(stored_kv))
-				return -EINVAL;
-		}
+
+		/* Pre-validate exact required payload byte length before mutating slot state */
+		if (!traverse_payload(false))
+			return -EINVAL;
 
 		reset_slot(slot_id);
 
-		size_t off = sizeof(hdr);
-		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
-			if (stored_bytes > snap.payload.size() - off)
-				return false;
-			if (copy_bytes > 0u && dst)
-				std::memcpy(dst, snap.payload.data() + off, copy_bytes);
-			off += stored_bytes;
-			return true;
-		};
-
-		bool need_qsa_repool = false;
-		for (size_t i = 0; i < layers_.size(); i++) {
-			const auto &lw = layers_[i];
-			auto &st = states_[i];
-			if (lw.kind == LayerKind::FullAttention) {
-				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
-				const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
-				if (!skip_or_copy(slot_ptr(st.k_cache, slot_id, st.kv_bytes), copy_kv, stored_kv) ||
-				    !skip_or_copy(slot_ptr(st.v_cache, slot_id, st.kv_bytes), copy_kv, stored_kv))
-					return -EINVAL;
-				if (lw.has_qsa && st.idx_k_raw != nil && hdr.seq_len > 0u) {
-					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
-								  cfg_.indexer_head_dim * sizeof(float);
-					const size_t copy_idx   = static_cast<size_t>(copy_seq) *
-								  cfg_.indexer_head_dim * sizeof(float);
-					if (!skip_or_copy(slot_ptr(st.idx_k_raw, slot_id, st.idx_k_raw_bytes), copy_idx, stored_idx))
-						return -EINVAL;
-					if (copy_seq >= lw.qsa_kpool && lw.qsa_kpool > 0u)
-						need_qsa_repool = true;
-				}
-			} else {
-				if (!skip_or_copy(slot_ptr(st.conv_state, slot_id, st.conv_bytes),
-						  st.conv_bytes, st.conv_bytes) ||
-				    !skip_or_copy(slot_ptr(st.delta_s, slot_id, st.s_bytes),
-						  st.s_bytes, st.s_bytes))
-					return -EINVAL;
-			}
-			if (st.ple_conv_bytes > 0u && st.ple_conv_state != nil) {
-				if (!skip_or_copy(slot_ptr(st.ple_conv_state, slot_id, st.ple_conv_bytes),
-						  st.ple_conv_bytes, st.ple_conv_bytes))
-					return -EINVAL;
-			}
-		}
-
-		if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
-			const uint32_t eff_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
-			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
-			const size_t copy_kv   = static_cast<size_t>(eff_mtp_copy) * kv_stride * sizeof(uint16_t);
-			if (!skip_or_copy((slot_id == 0u && mtp_state_.k_cache) ? [mtp_state_.k_cache contents] : nullptr,
-					  copy_kv, stored_kv) ||
-			    !skip_or_copy((slot_id == 0u && mtp_state_.v_cache) ? [mtp_state_.v_cache contents] : nullptr,
-					  copy_kv, stored_kv))
-				return -EINVAL;
-		}
+		if (!traverse_payload(true))
+			return -EINVAL;
 
 		if (cfg_.has_ple() && slot_id < ple_token_history_slots_.size() && !snap.ple_tail_tokens.empty()) {
 			auto &hist = ple_token_history_slots_[slot_id];
@@ -2881,12 +2828,14 @@ private:
 
 	void reset_slot_locked(uint32_t slot_id)
 	{
-		for (auto &st : states_)
-			zero_layer_state_slot(st, slot_id);
-		if (slot_id < ple_token_history_slots_.size() && !ple_token_history_slots_[slot_id].empty()) {
-			const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
-			std::fill(ple_token_history_slots_[slot_id].begin(),
-				  ple_token_history_slots_[slot_id].end(), fill_tok);
+		if (slot_id < max_slots_) {
+			for (auto &st : states_)
+				zero_layer_state_slot(st, slot_id);
+			if (slot_id < ple_token_history_slots_.size() && !ple_token_history_slots_[slot_id].empty()) {
+				const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
+				std::fill(ple_token_history_slots_[slot_id].begin(),
+					  ple_token_history_slots_[slot_id].end(), fill_tok);
+			}
 		}
 		if (slot_id == 0u) {
 			if (mtp_.loaded)
@@ -4643,40 +4592,28 @@ private:
 
 			encode_matmul(enc, x_norm_buf_, n_tokens, lw.idx_k, nil, qsa_k_buf_);
 			bool any_sparse = false;
-			if (batched) {
-				for (uint32_t i = 0u; i < n_tokens; i++) {
-					const uint32_t sid   = spec.batch_slot_ids[i];
-					const uint32_t pos_i = spec.batch_positions[i];
-					QsaWriteRawParams wp{1u, idx_hd, pos_i};
-					[enc setComputePipelineState:pso_qsa_write_raw_];
-					[enc setBuffer:qsa_k_buf_
-						offset:static_cast<NSUInteger>(i) * idx_hd * sizeof(float) atIndex:0];
-					[enc setBuffer:st.idx_k_raw
-						offset:static_cast<NSUInteger>(sid) * st.idx_k_raw_bytes atIndex:1];
-					[enc setBytes:&wp length:sizeof(wp) atIndex:2];
-					dispatch_1d(enc, pso_qsa_write_raw_, idx_hd);
-
-					const uint32_t b_start = pos_i / lw.qsa_kpool;
-					const uint32_t b_end   = (pos_i + 1u) / lw.qsa_kpool;
-					if (b_end > b_start)
-						encode_qsa_pool_range(enc, lw, st, b_start, b_end, sid);
-					if (should_run_qsa_sparse(lw, pos_i + 1u))
-						any_sparse = true;
-				}
-			} else {
-				QsaWriteRawParams wp{n_tokens, idx_hd, spec.pos};
+			auto update_qsa_k = [&](uint32_t tok_idx, uint32_t sid, uint32_t pos_i, uint32_t count) {
+				QsaWriteRawParams wp{count, idx_hd, pos_i};
 				[enc setComputePipelineState:pso_qsa_write_raw_];
-				[enc setBuffer:qsa_k_buf_ offset:0 atIndex:0];
+				[enc setBuffer:qsa_k_buf_
+					offset:static_cast<NSUInteger>(tok_idx) * idx_hd * sizeof(float) atIndex:0];
 				[enc setBuffer:st.idx_k_raw
-					offset:static_cast<NSUInteger>(spec.slot_id) * st.idx_k_raw_bytes atIndex:1];
+					offset:static_cast<NSUInteger>(sid) * st.idx_k_raw_bytes atIndex:1];
 				[enc setBytes:&wp length:sizeof(wp) atIndex:2];
-				dispatch_1d(enc, pso_qsa_write_raw_, n_tokens * idx_hd);
+				dispatch_1d(enc, pso_qsa_write_raw_, count * idx_hd);
 
-				const uint32_t b_start = spec.pos / lw.qsa_kpool;
-				const uint32_t b_end   = (spec.pos + n_tokens) / lw.qsa_kpool;
+				const uint32_t b_start = pos_i / lw.qsa_kpool;
+				const uint32_t b_end   = (pos_i + count) / lw.qsa_kpool;
 				if (b_end > b_start)
-					encode_qsa_pool_range(enc, lw, st, b_start, b_end, spec.slot_id);
-				any_sparse = should_run_qsa_sparse(lw, spec.pos + n_tokens);
+					encode_qsa_pool_range(enc, lw, st, b_start, b_end, sid);
+				if (should_run_qsa_sparse(lw, pos_i + count))
+					any_sparse = true;
+			};
+			if (batched) {
+				for (uint32_t i = 0u; i < n_tokens; i++)
+					update_qsa_k(i, spec.batch_slot_ids[i], spec.batch_positions[i], 1u);
+			} else {
+				update_qsa_k(0u, spec.slot_id, spec.pos, n_tokens);
 			}
 
 			if (any_sparse) {
@@ -5068,16 +5005,6 @@ private:
 			       uint32_t slot_id = 0u) const
 	{
 		encode_full_layer_impl(enc, lw, st, SlotBatchSpec::single(slot_id, pos, n_tokens));
-	}
-
-	void encode_full_layer_batched(id<MTLComputeCommandEncoder> enc,
-				       const MetalLayerWeights &lw,
-				       MetalLayerState &st,
-				       const uint32_t *slot_ids,
-				       const uint32_t *positions,
-				       uint32_t n_items) const
-	{
-		encode_full_layer_impl(enc, lw, st, SlotBatchSpec::batched(slot_ids, positions, n_items));
 	}
 
 	void encode_full_layer_impl(id<MTLComputeCommandEncoder> enc,

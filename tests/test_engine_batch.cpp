@@ -1847,7 +1847,8 @@ void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
 	      "reset_slot(1u) must NOT clear slot-0 mtp_h_tokens_");
 
 	/* Capture slot-0 snapshot with MTP KV (mtp_seq_len=3) and restore into slot 1;
-	 * slot-0 MTP state must stay unperturbed and hdr.mtp_seq_len > max_seq_len_ must fail. */
+	 * slot-0 MTP state must stay unperturbed, payload truncation must fail on slot 1,
+	 * and oversized mtp_copy > max_seq_len_ must fail header validation on slot 0. */
 	const int32_t s0_pf[4] = {3, 7, 11, 15};
 	CHECK(mtl->embed_tokens(s0_pf, 4u) == 0 &&
 	      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0 &&
@@ -1857,14 +1858,24 @@ void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
 	      mtp_snap.mtp_seq_len == 3u, "mtl capture slot 0 with mtp");
 	CHECK(mtl->restore_state_snapshot_slot(1u, mtp_snap) == 0,
 	      "mtl restore mtp snapshot into slot 1 must succeed and skip MTP KV");
-	/* Craft a header with hdr.mtp_seq_len > max_seq_len_ (65 > 64) -> must reject on slot 1 too */
+	/* Claim hdr.mtp_seq_len = 65 without growing payload -> verifies payload-length truncation rejection on slot 1 */
 	StateSnapshot bad_mtp_snap = mtp_snap;
 	StateSnapshotHeader bad_hdr{};
 	std::memcpy(&bad_hdr, bad_mtp_snap.payload.data(), sizeof(bad_hdr));
 	bad_hdr.mtp_seq_len = 65u;
 	std::memcpy(bad_mtp_snap.payload.data(), &bad_hdr, sizeof(bad_hdr));
 	CHECK(mtl->restore_state_snapshot_slot(1u, bad_mtp_snap) == -EINVAL,
-	      "mtl restore_state_snapshot_slot must reject hdr.mtp_seq_len > max_seq_len_");
+	      "mtl restore_state_snapshot_slot on slot 1 must reject truncated MTP payload");
+	/* MTP-only snapshot with hdr.mtp_seq_len = 65 > max_seq_len_ (64) and ample payload ->
+	 * verifies header-level mtp_copy > max_seq_len_ rejection on slot 0 before mutating state */
+	StateSnapshot oversized_mtp_snap = mtp_snap;
+	const size_t kv_row_bytes = static_cast<size_t>(cfg.n_kv_heads) * cfg.head_dim * sizeof(uint16_t);
+	oversized_mtp_snap.payload.resize(mtp_snap.payload.size() + 2u * 65u * kv_row_bytes, 0u);
+	bad_hdr.seq_len     = 0u;
+	bad_hdr.mtp_seq_len = 65u;
+	std::memcpy(oversized_mtp_snap.payload.data(), &bad_hdr, sizeof(bad_hdr));
+	CHECK(mtl->restore_state_snapshot_slot(0u, oversized_mtp_snap) == -EINVAL,
+	      "mtl restore_state_snapshot_slot on slot 0 must reject hdr mtp_copy > max_seq_len_");
 
 	mtl->reset_slot(0u);
 	CHECK(mtl->run_mtp_step(&mtp_t, 0u, 1u, nullptr, 0u, true, mtp_lg.data()) == -EINVAL,
@@ -1958,8 +1969,8 @@ void test_metal_qwen4exp_snapshot_and_ple_contracts(cinder_metal_ctx_t *mctx)
 	CHECK(be->restore_state_snapshot_slot(1u, trunc_snap) == -EINVAL,
 	      "mtl truncated snapshot must fail with -EINVAL");
 
-	/* Partially invalid set_ple_tokens_batched must NOT mutate slot 1 PLE history */
-	const BatchItem bad_ple[2] = {{1u, 0u}, {1u, 64u}};
+	/* Partially invalid set_ple_tokens_batched (item 0 valid slot 1 at in-window pos, item 1 OOB pos) must NOT mutate slot 1 PLE history */
+	const BatchItem bad_ple[2] = {{1u, static_cast<uint32_t>(p1.size()) - 1u}, {1u, 64u}};
 	const int32_t   bad_tok[2] = {42, 43};
 	CHECK(be->set_ple_tokens_batched(bad_ple, bad_tok, 2u) == -EINVAL,
 	      "mtl partial-invalid set_ple_tokens_batched must reject before mutating slot 1");
