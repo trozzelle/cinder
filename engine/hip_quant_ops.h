@@ -1,0 +1,205 @@
+/*
+ * Cinder: engine/hip_quant_ops.h
+ *
+ * Multi-plane HIP weight descriptors (HipWeight, HipExpertWeight),
+ * per-format HIP quantization vtable (HipQuantOps), and HipQuantRegistry
+ * owning all quant hipFunction_t handles for WeightFormat::GgmlBlock and
+ * WeightFormat::MlxAffine (native zero-copy 3-plane).
+ */
+#ifndef CINDER_ENGINE_HIP_QUANT_OPS_H
+#define CINDER_ENGINE_HIP_QUANT_OPS_H
+
+#include "model_config.h"
+
+#include <cstdint>
+#include <memory>
+
+namespace cinder {
+
+/* Minimal dynamic HIP 7 handle typedefs (zero compile-time ROCm header dependency) */
+using hipError_t    = int;
+using hipModule_t   = void *;
+using hipFunction_t = void *;
+using hipStream_t   = void *;
+using hipEvent_t    = void *;
+
+struct HipWeight {
+	WeightFormat format                         = WeightFormat::GgmlBlock;
+	GgmlType     type                           = GgmlType::Unknown;
+	uint32_t     n_planes                       = 0u;
+	uint32_t     bits                           = 0u;
+	uint32_t     group_size                     = 0u;
+	PlaneDtype   plane_dtypes[kMaxWeightPlanes] = {};
+	void        *bufs[kMaxWeightPlanes]         = {};
+	uint32_t     row_bytes[kMaxWeightPlanes]    = {};
+	uint32_t     K                              = 0u;
+	uint32_t     R                              = 0u;
+
+	bool valid() const
+	{
+		if (n_planes == 0u || n_planes > kMaxWeightPlanes)
+			return false;
+		for (uint32_t p = 0u; p < n_planes; p++) {
+			if (!bufs[p])
+				return false;
+		}
+		return true;
+	}
+};
+
+struct HipExpertWeight {
+	WeightFormat format                          = WeightFormat::GgmlBlock;
+	GgmlType     type                            = GgmlType::Unknown;
+	uint32_t     n_planes                        = 0u;
+	uint32_t     bits                            = 0u;
+	uint32_t     group_size                      = 0u;
+	PlaneDtype   plane_dtypes[kMaxWeightPlanes]  = {};
+	void        *bufs[kMaxWeightPlanes]          = {};
+	uint32_t     row_bytes[kMaxWeightPlanes]     = {};
+	uint64_t     expert_stride[kMaxWeightPlanes] = {};
+	uint32_t     K                               = 0u;
+	uint32_t     R                               = 0u;
+	uint32_t     n_local                         = 0u;
+
+	bool valid() const
+	{
+		if (n_planes == 0u || n_planes > kMaxWeightPlanes)
+			return false;
+		for (uint32_t p = 0u; p < n_planes; p++) {
+			if (!bufs[p])
+				return false;
+		}
+		return true;
+	}
+};
+
+struct HipQuantLaunchCtx {
+	void *ctx       = nullptr;
+	void *dummy_buf = nullptr;
+	int (*launch_kernel)(void *ctx,
+			     hipFunction_t fn,
+			     unsigned int gx, unsigned int gy, unsigned int gz,
+			     unsigned int bx, unsigned int by, unsigned int bz,
+			     unsigned int shared_bytes,
+			     void **params) = nullptr;
+};
+
+using HipQuantGetFn = int (*)(void *loader_ctx, const char *name, hipFunction_t &out);
+
+struct HipQuantOps {
+	WeightFormat format = WeightFormat::Unknown;
+	const char  *name   = nullptr;
+
+	int (*load_functions)(void *state, void *loader_ctx, HipQuantGetFn get_fn) = nullptr;
+	void (*reset)(void *state) = nullptr;
+
+	int (*launch_embed)(const void *state,
+			    const HipQuantLaunchCtx &lc,
+			    const HipWeight &emb,
+			    void *token_ids_buf,
+			    void *out_ptr,
+			    uint32_t n_tokens,
+			    uint32_t d_model,
+			    int32_t single_tok_id) = nullptr;
+
+	int (*launch_matmul)(const void *state,
+			     const HipQuantLaunchCtx &lc,
+			     void *x,
+			     uint32_t n_tokens,
+			     const HipWeight &w,
+			     void *bias,
+			     void *y) = nullptr;
+
+	int (*launch_moe_gate_up)(const void *state,
+				  const HipQuantLaunchCtx &lc,
+				  void *x,
+				  const HipExpertWeight &gate,
+				  const HipExpertWeight &up,
+				  bool fused_gate_up,
+				  void *expert_ids,
+				  void *moe_act,
+				  uint32_t n_tokens,
+				  uint32_t d_model,
+				  uint32_t d_ff_exp,
+				  uint32_t top_k,
+				  uint32_t exp_start,
+				  uint32_t exp_end) = nullptr;
+
+	int (*launch_moe_down)(const void *state,
+			       const HipQuantLaunchCtx &lc,
+			       void *moe_act,
+			       const HipExpertWeight &down,
+			       void *expert_ids,
+			       void *expert_weights,
+			       void *out,
+			       uint32_t n_tokens,
+			       uint32_t d_model,
+			       uint32_t d_ff_exp,
+			       uint32_t top_k,
+			       uint32_t exp_start,
+			       uint32_t exp_end) = nullptr;
+};
+
+class HipQuantRegistry {
+public:
+	HipQuantRegistry();
+	~HipQuantRegistry();
+
+	HipQuantRegistry(const HipQuantRegistry &) = delete;
+	HipQuantRegistry &operator=(const HipQuantRegistry &) = delete;
+
+	int  load_functions(void *loader_ctx, HipQuantGetFn get_fn);
+	void reset();
+
+	const HipQuantOps *find(WeightFormat fmt) const;
+
+	int launch_embed(const HipQuantLaunchCtx &lc,
+			 const HipWeight &emb,
+			 void *token_ids_buf,
+			 void *out_ptr,
+			 uint32_t n_tokens,
+			 uint32_t d_model,
+			 int32_t single_tok_id) const;
+
+	int launch_matmul(const HipQuantLaunchCtx &lc,
+			  void *x,
+			  uint32_t n_tokens,
+			  const HipWeight &w,
+			  void *bias,
+			  void *y) const;
+
+	int launch_moe_gate_up(const HipQuantLaunchCtx &lc,
+			       void *x,
+			       const HipExpertWeight &gate,
+			       const HipExpertWeight &up,
+			       bool fused_gate_up,
+			       void *expert_ids,
+			       void *moe_act,
+			       uint32_t n_tokens,
+			       uint32_t d_model,
+			       uint32_t d_ff_exp,
+			       uint32_t top_k,
+			       uint32_t exp_start,
+			       uint32_t exp_end) const;
+
+	int launch_moe_down(const HipQuantLaunchCtx &lc,
+			    void *moe_act,
+			    const HipExpertWeight &down,
+			    void *expert_ids,
+			    void *expert_weights,
+			    void *out,
+			    uint32_t n_tokens,
+			    uint32_t d_model,
+			    uint32_t d_ff_exp,
+			    uint32_t top_k,
+			    uint32_t exp_start,
+			    uint32_t exp_end) const;
+
+private:
+	struct Impl;
+	std::unique_ptr<Impl> impl_;
+};
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_HIP_QUANT_OPS_H */

@@ -19,7 +19,9 @@
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
+#include "hip_quant_ops.h"
 #include "model_weight_manifest.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -45,12 +47,6 @@ namespace {
 /* -------------------------------------------------------------------------- */
 /* Minimal dynamic HIP 7 ABI (zero compile-time ROCm header dependency)       */
 /* -------------------------------------------------------------------------- */
-
-using hipError_t    = int;
-using hipModule_t   = void *;
-using hipFunction_t = void *;
-using hipStream_t   = void *;
-using hipEvent_t    = void *;
 
 constexpr hipError_t   kHipSuccess              = 0;
 constexpr int          kHipMemcpyHostToDevice   = 1;
@@ -337,26 +333,8 @@ inline uint32_t choose_split_k(uint32_t max_seq,
 }
 
 /* -------------------------------------------------------------------------- */
-/* HIP VRAM weight & state structs                                            */
+/* HIP VRAM weight & state structs (HipWeight / HipExpertWeight in header)    */
 /* -------------------------------------------------------------------------- */
-
-struct HipWeight {
-	void     *buf       = nullptr;
-	GgmlType  type      = GgmlType::Unknown;
-	uint32_t  K         = 0u;
-	uint32_t  R         = 0u;
-	uint32_t  row_bytes = 0u;
-};
-
-struct HipExpertWeight {
-	void     *buf           = nullptr;
-	GgmlType  type          = GgmlType::Unknown;
-	uint32_t  K             = 0u;
-	uint32_t  R             = 0u;
-	uint32_t  n_local       = 0u;
-	uint32_t  row_bytes     = 0u;
-	uint64_t  expert_stride = 0u;
-};
 
 struct HipMhcWeights {
 	void     *norm_w   = nullptr;
@@ -525,6 +503,7 @@ public:
 				(void)hip_->hipStreamDestroy(stream_);
 				stream_ = nullptr;
 			}
+			quant_registry_.reset();
 			if (module_) {
 				(void)hip_->hipModuleUnload(module_);
 				module_ = nullptr;
@@ -660,8 +639,16 @@ public:
 		struct StoreGuard {
 			const ModelStore *&s;
 			std::vector<uint8_t> &sc;
-			~StoreGuard() { s = nullptr; sc.clear(); sc.shrink_to_fit(); }
-		} store_guard{active_store_, upload_scratch_};
+			std::vector<std::vector<uint8_t>> &psc;
+			~StoreGuard()
+			{
+				s = nullptr;
+				sc.clear();
+				sc.shrink_to_fit();
+				psc.clear();
+				psc.shrink_to_fit();
+			}
+		} store_guard{active_store_, upload_scratch_, plane_scratch_};
 
 		cfg_                 = cfg;
 		layer_start_         = layer_start;
@@ -714,7 +701,7 @@ public:
 					goto fail;
 			}
 
-			if (manifest.tied_lm_head && token_embd_.buf != nullptr) {
+			if (manifest.tied_lm_head && token_embd_.valid()) {
 				lm_head_         = token_embd_;
 				lm_head_aliased_ = true;
 			} else {
@@ -1101,7 +1088,7 @@ public:
 
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
-		if (!has_embed_ || !token_ids || n_tokens == 0u || !token_embd_.buf)
+		if (!has_embed_ || !token_ids || n_tokens == 0u || !token_embd_.valid())
 			return -EINVAL;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -1251,7 +1238,7 @@ public:
 				   bool last_token_only,
 				   float *logits_out) override
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.buf)
+		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
 			return -EINVAL;
 		if (!cfg_.has_mhc() && !output_norm_w_)
 			return -EINVAL;
@@ -1853,9 +1840,9 @@ public:
 			 bool wire_f32,
 			 float *logits_out) override
 	{
-		if (!mtp_.loaded || !token_ids || n_tokens == 0u || !token_embd_.buf)
+		if (!mtp_.loaded || !token_ids || n_tokens == 0u || !token_embd_.valid())
 			return -EINVAL;
-		if (logits_out != nullptr && !lm_head_.buf)
+		if (logits_out != nullptr && !lm_head_.valid())
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
@@ -2127,28 +2114,39 @@ private:
 		return 0;
 	}
 
+	static int get_kernel_thunk(void *ctx, const char *name, hipFunction_t &out)
+	{
+		return static_cast<HipBackend *>(ctx)->get_kernel(name, out);
+	}
+
+	static int launch_kernel_thunk(void *ctx,
+				       hipFunction_t fn,
+				       unsigned int gx, unsigned int gy, unsigned int gz,
+				       unsigned int bx, unsigned int by, unsigned int bz,
+				       unsigned int shared_bytes,
+				       void **params)
+	{
+		return static_cast<const HipBackend *>(ctx)->launch_kernel(
+			fn, gx, gy, gz, bx, by, bz, shared_bytes, params);
+	}
+
+	HipQuantLaunchCtx quant_launch_ctx() const
+	{
+		HipQuantLaunchCtx lc{};
+		lc.ctx           = const_cast<HipBackend *>(this);
+		lc.dummy_buf     = dummy_buf_;
+		lc.launch_kernel = &HipBackend::launch_kernel_thunk;
+		return lc;
+	}
+
 	int resolve_kernels()
 	{
+		if (get_kernel("rmsnorm", fn_rmsnorm_) != 0)
+			return -EINVAL;
+		if (quant_registry_.load_functions(this, &HipBackend::get_kernel_thunk) != 0)
+			return -EINVAL;
+
 		static const KernelSpec kSpecs[] = {
-			{"embed_lookup",                      &HipBackend::fn_embed_},
-			{"rmsnorm",                           &HipBackend::fn_rmsnorm_},
-			{"matmul_f32",                        &HipBackend::fn_matmul_f32_},
-			{"matmul_f16",                        &HipBackend::fn_matmul_f16_},
-			{"matmul_bf16",                       &HipBackend::fn_matmul_bf16_},
-			{"matmul_q4_0",                       &HipBackend::fn_matmul_q4_0_},
-			{"matmul_q5_0",                       &HipBackend::fn_matmul_q5_0_},
-			{"matmul_q5_1",                       &HipBackend::fn_matmul_q5_1_},
-			{"matmul_q8_0",                       &HipBackend::fn_matmul_q8_0_},
-			{"matmul_q4_k",                       &HipBackend::fn_matmul_q4_k_},
-			{"matmul_q5_k",                       &HipBackend::fn_matmul_q5_k_},
-			{"matmul_q6_k",                       &HipBackend::fn_matmul_q6_k_},
-			{"matmul_iq4_nl",                     &HipBackend::fn_matmul_iq4_nl_},
-			{"matmul_mlx_q4_g32",                 &HipBackend::fn_matmul_mlx_q4_g32_},
-			{"matmul_mlx_q4_g64",                 &HipBackend::fn_matmul_mlx_q4_g64_},
-			{"matmul_mlx_q4_g128",                &HipBackend::fn_matmul_mlx_q4_g128_},
-			{"matmul_mlx_q8_g32",                 &HipBackend::fn_matmul_mlx_q8_g32_},
-			{"matmul_mlx_q8_g64",                 &HipBackend::fn_matmul_mlx_q8_g64_},
-			{"matmul_mlx_q8_g128",                &HipBackend::fn_matmul_mlx_q8_g128_},
 			{"split_q_gate",                      &HipBackend::fn_split_q_},
 			{"rope_apply",                        &HipBackend::fn_rope_},
 			{"rope_apply_batched",                &HipBackend::fn_rope_batched_},
@@ -2170,41 +2168,6 @@ private:
 			{"unpack_fp16_to_fp32",               &HipBackend::fn_unpack_f16_},
 			{"add_fp16_to_fp32",                  &HipBackend::fn_add_f16_},
 			{"moe_router_topk",                   &HipBackend::fn_moe_router_},
-			{"moe_gate_up_swiglu_f32",            &HipBackend::fn_moe_gu_f32_},
-			{"moe_gate_up_swiglu_f16",            &HipBackend::fn_moe_gu_f16_},
-			{"moe_gate_up_swiglu_bf16",           &HipBackend::fn_moe_gu_bf16_},
-			{"moe_gate_up_swiglu_q4_0",           &HipBackend::fn_moe_gu_q4_0_},
-			{"moe_gate_up_swiglu_q5_0",           &HipBackend::fn_moe_gu_q5_0_},
-			{"moe_gate_up_swiglu_q5_1",           &HipBackend::fn_moe_gu_q5_1_},
-			{"moe_gate_up_swiglu_q8_0",           &HipBackend::fn_moe_gu_q8_0_},
-			{"moe_gate_up_swiglu_q4_k",           &HipBackend::fn_moe_gu_q4_k_},
-			{"moe_gate_up_swiglu_q5_k",           &HipBackend::fn_moe_gu_q5_k_},
-			{"moe_gate_up_swiglu_q6_k",           &HipBackend::fn_moe_gu_q6_k_},
-			{"moe_gate_up_swiglu_iq4_nl",         &HipBackend::fn_moe_gu_iq4_nl_},
-			{"moe_gate_up_swiglu_mlx_q4_g32",     &HipBackend::fn_moe_gu_mlx_q4_g32_},
-			{"moe_gate_up_swiglu_mlx_q4_g64",     &HipBackend::fn_moe_gu_mlx_q4_g64_},
-			{"moe_gate_up_swiglu_mlx_q4_g128",    &HipBackend::fn_moe_gu_mlx_q4_g128_},
-			{"moe_gate_up_swiglu_mlx_q8_g32",     &HipBackend::fn_moe_gu_mlx_q8_g32_},
-			{"moe_gate_up_swiglu_mlx_q8_g64",     &HipBackend::fn_moe_gu_mlx_q8_g64_},
-			{"moe_gate_up_swiglu_mlx_q8_g128",    &HipBackend::fn_moe_gu_mlx_q8_g128_},
-			{"moe_gate_up_swiglu_generic",        &HipBackend::fn_moe_gu_generic_},
-			{"moe_down_weighted_reduce_f32",      &HipBackend::fn_moe_dn_f32_},
-			{"moe_down_weighted_reduce_f16",      &HipBackend::fn_moe_dn_f16_},
-			{"moe_down_weighted_reduce_bf16",     &HipBackend::fn_moe_dn_bf16_},
-			{"moe_down_weighted_reduce_q4_0",     &HipBackend::fn_moe_dn_q4_0_},
-			{"moe_down_weighted_reduce_q5_0",     &HipBackend::fn_moe_dn_q5_0_},
-			{"moe_down_weighted_reduce_q5_1",     &HipBackend::fn_moe_dn_q5_1_},
-			{"moe_down_weighted_reduce_q8_0",     &HipBackend::fn_moe_dn_q8_0_},
-			{"moe_down_weighted_reduce_q4_k",     &HipBackend::fn_moe_dn_q4_k_},
-			{"moe_down_weighted_reduce_q5_k",     &HipBackend::fn_moe_dn_q5_k_},
-			{"moe_down_weighted_reduce_q6_k",     &HipBackend::fn_moe_dn_q6_k_},
-			{"moe_down_weighted_reduce_iq4_nl",   &HipBackend::fn_moe_dn_iq4_nl_},
-			{"moe_down_weighted_reduce_mlx_q4_g32",  &HipBackend::fn_moe_dn_mlx_q4_g32_},
-			{"moe_down_weighted_reduce_mlx_q4_g64",  &HipBackend::fn_moe_dn_mlx_q4_g64_},
-			{"moe_down_weighted_reduce_mlx_q4_g128", &HipBackend::fn_moe_dn_mlx_q4_g128_},
-			{"moe_down_weighted_reduce_mlx_q8_g32",  &HipBackend::fn_moe_dn_mlx_q8_g32_},
-			{"moe_down_weighted_reduce_mlx_q8_g64",  &HipBackend::fn_moe_dn_mlx_q8_g64_},
-			{"moe_down_weighted_reduce_mlx_q8_g128", &HipBackend::fn_moe_dn_mlx_q8_g128_},
 			{"shared_expert_gate_add",            &HipBackend::fn_shexp_gate_add_},
 			{"mhc_broadcast_embed",               &HipBackend::fn_mhc_broadcast_},
 			{"mhc_rmsnorm",                       &HipBackend::fn_mhc_rmsnorm_},
@@ -2297,18 +2260,27 @@ private:
 		return ptr;
 	}
 
-	void *upload_raw_dev(const void *data, size_t bytes)
+	int upload_raw_dev_rc(const void *data, size_t bytes, void *&out_ptr)
 	{
+		out_ptr = nullptr;
 		if (!data || bytes == 0u)
-			return nullptr;
+			return -EINVAL;
 		void *ptr = alloc_dev(bytes);
 		if (!ptr)
-			return nullptr;
-		if (memcpy_async(ptr, data, bytes, kHipMemcpyHostToDevice) != 0 || sync() != 0) {
+			return -ENOMEM;
+		int rc = memcpy_async(ptr, data, bytes, kHipMemcpyHostToDevice);
+		if (rc != 0) {
+			(void)sync();
 			free_dev(ptr);
-			return nullptr;
+			return rc;
 		}
-		return ptr;
+		rc = sync();
+		if (rc != 0) {
+			free_dev(ptr);
+			return rc;
+		}
+		out_ptr = ptr;
+		return 0;
 	}
 
 	int launch_kernel(hipFunction_t fn,
@@ -2350,30 +2322,71 @@ private:
 	}
 
 	/* ------------------------------------------------------------------ */
-	/* Weight upload & cleanup helpers                                    */
+	/* Weight upload & cleanup helpers (zero-copy multi-plane aware)      */
 	/* ------------------------------------------------------------------ */
+
+	int materialize_weight_bundle(const TensorView &tv, WeightBundle &wb)
+	{
+		plane_scratch_.clear();
+		if (active_store_) {
+			int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
+			if (rc != 0)
+				return rc;
+		} else {
+			wb = weight_bundle_from_tensor_view(tv);
+		}
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
+			return -EINVAL;
+		return 0;
+	}
 
 	int upload_matrix_weight(const TensorView &tv, HipWeight &out)
 	{
-		const size_t row_bytes   = ggml_row_nbytes(tv.type, tv.dims[0]);
-		const size_t total_bytes = static_cast<size_t>(tv.dims[1]) * row_bytes;
-		if (row_bytes == 0u || total_bytes == 0u)
+		if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
-		const uint8_t *src_ptr = nullptr;
-		size_t src_bytes = 0u;
-		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+
+		WeightBundle wb{};
+		int rc = materialize_weight_bundle(tv, wb);
 		if (rc != 0)
 			return rc;
-		if (!src_ptr || total_bytes > src_bytes)
-			return -EINVAL;
-		void *buf = upload_raw_dev(src_ptr, total_bytes);
-		if (!buf)
-			return -ENOMEM;
-		out.buf       = buf;
-		out.type      = tv.type;
-		out.K         = static_cast<uint32_t>(tv.dims[0]);
-		out.R         = static_cast<uint32_t>(tv.dims[1]);
-		out.row_bytes = static_cast<uint32_t>(row_bytes);
+		if (!quant_registry_.find(wb.format))
+			return -ENOTSUP;
+
+		size_t plane_bytes[kMaxWeightPlanes]{};
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t total = 0u;
+			if (!pl.data || pl.row_bytes == 0u ||
+			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &total) ||
+			    total == 0u || total > pl.nbytes ||
+			    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+				return -EINVAL;
+			plane_bytes[p] = static_cast<size_t>(total);
+		}
+
+		HipWeight tmp{};
+		tmp.format     = wb.format;
+		tmp.type       = wb.ggml_type;
+		tmp.n_planes   = wb.n_planes;
+		tmp.bits       = wb.bits;
+		tmp.group_size = wb.group_size;
+		tmp.K          = static_cast<uint32_t>(tv.dims[0]);
+		tmp.R          = static_cast<uint32_t>(tv.dims[1]);
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			tmp.plane_dtypes[p] = wb.planes[p].dtype;
+			tmp.row_bytes[p]    = wb.planes[p].row_bytes;
+			rc = upload_raw_dev_rc(wb.planes[p].data, plane_bytes[p], tmp.bufs[p]);
+			if (rc != 0) {
+				release_weight(tmp);
+				return rc;
+			}
+		}
+
+		release_weight(out);
+		out = tmp;
 		return 0;
 	}
 
@@ -2383,37 +2396,67 @@ private:
 				     HipWeight &out_a,
 				     HipWeight &out_b)
 	{
-		const size_t row_bytes = ggml_row_nbytes(tv.type, tv.dims[0]);
-		const size_t bytes_a = static_cast<size_t>(rows_a) * row_bytes;
-		const size_t bytes_b = static_cast<size_t>(rows_b) * row_bytes;
-		if (row_bytes == 0u || bytes_a == 0u || bytes_b == 0u)
+		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
 			return -EINVAL;
-		const uint8_t *src_ptr = nullptr;
-		size_t src_bytes = 0u;
-		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+
+		WeightBundle wb{};
+		int rc = materialize_weight_bundle(tv, wb);
 		if (rc != 0)
 			return rc;
-		if (!src_ptr || bytes_a + bytes_b > src_bytes)
-			return -EINVAL;
-		void *buf_a = upload_raw_dev(src_ptr, bytes_a);
-		if (!buf_a)
-			return -ENOMEM;
-		void *buf_b = upload_raw_dev(src_ptr + bytes_a, bytes_b);
-		if (!buf_b) {
-			free_dev(buf_a);
-			return -ENOMEM;
-		}
-		out_a.buf       = buf_a;
-		out_a.type      = tv.type;
-		out_a.K         = static_cast<uint32_t>(tv.dims[0]);
-		out_a.R         = rows_a;
-		out_a.row_bytes = static_cast<uint32_t>(row_bytes);
+		if (!quant_registry_.find(wb.format))
+			return -ENOTSUP;
 
-		out_b.buf       = buf_b;
-		out_b.type      = tv.type;
-		out_b.K         = static_cast<uint32_t>(tv.dims[0]);
-		out_b.R         = rows_b;
-		out_b.row_bytes = static_cast<uint32_t>(row_bytes);
+		size_t bytes_a[kMaxWeightPlanes]{};
+		size_t bytes_b[kMaxWeightPlanes]{};
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t ba = 0u, bb = 0u, tot = 0u;
+			if (!pl.data || pl.row_bytes == 0u ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(rows_a), static_cast<uint64_t>(pl.row_bytes), &ba) ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(rows_b), static_cast<uint64_t>(pl.row_bytes), &bb) ||
+			    __builtin_add_overflow(ba, bb, &tot) ||
+			    ba == 0u || bb == 0u || tot > pl.nbytes ||
+			    tot > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+				return -EINVAL;
+			bytes_a[p] = static_cast<size_t>(ba);
+			bytes_b[p] = static_cast<size_t>(bb);
+		}
+
+		HipWeight tmp_a{};
+		HipWeight tmp_b{};
+		tmp_a.format     = tmp_b.format     = wb.format;
+		tmp_a.type       = tmp_b.type       = wb.ggml_type;
+		tmp_a.n_planes   = tmp_b.n_planes   = wb.n_planes;
+		tmp_a.bits       = tmp_b.bits       = wb.bits;
+		tmp_a.group_size = tmp_b.group_size = wb.group_size;
+		tmp_a.K          = tmp_b.K          = static_cast<uint32_t>(tv.dims[0]);
+		tmp_a.R          = rows_a;
+		tmp_b.R          = rows_b;
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			tmp_a.plane_dtypes[p] = tmp_b.plane_dtypes[p] = wb.planes[p].dtype;
+			tmp_a.row_bytes[p]    = tmp_b.row_bytes[p]    = wb.planes[p].row_bytes;
+
+			rc = upload_raw_dev_rc(wb.planes[p].data, bytes_a[p], tmp_a.bufs[p]);
+			if (rc != 0) {
+				release_weight(tmp_a);
+				release_weight(tmp_b);
+				return rc;
+			}
+			rc = upload_raw_dev_rc(wb.planes[p].data + bytes_a[p], bytes_b[p], tmp_b.bufs[p]);
+			if (rc != 0) {
+				release_weight(tmp_a);
+				release_weight(tmp_b);
+				return rc;
+			}
+		}
+
+		release_weight(out_a);
+		release_weight(out_b);
+		out_a = tmp_a;
+		out_b = tmp_b;
 		return 0;
 	}
 
@@ -2422,33 +2465,86 @@ private:
 				uint32_t exp_end,
 				HipExpertWeight &out)
 	{
-		const size_t   row_bytes  = ggml_row_nbytes(tv.type, tv.dims[0]);
-		const uint64_t exp_stride = tv.dims[1] * static_cast<uint64_t>(row_bytes);
-		if (row_bytes == 0u || exp_stride == 0u || exp_end > tv.dims[2])
+		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
+		    exp_end > tv.dims[2])
 			return -EINVAL;
 
-		out.type          = tv.type;
-		out.K             = static_cast<uint32_t>(tv.dims[0]);
-		out.R             = static_cast<uint32_t>(tv.dims[1]);
-		out.n_local       = (exp_end > exp_start) ? (exp_end - exp_start) : 0u;
-		out.row_bytes     = static_cast<uint32_t>(row_bytes);
-		out.expert_stride = exp_stride;
-		out.buf           = nullptr;
-
-		if (out.n_local == 0u)
+		const uint32_t n_local = (exp_end > exp_start) ? (exp_end - exp_start) : 0u;
+		if (n_local == 0u) {
+			const WeightBundle meta = weight_bundle_from_tensor_view(tv);
+			if (meta.n_planes == 0u || meta.n_planes > kMaxWeightPlanes)
+				return -EINVAL;
+			release_expert_weight(out);
+			out.format     = meta.format;
+			out.type       = meta.ggml_type;
+			out.n_planes   = meta.n_planes;
+			out.bits       = meta.bits;
+			out.group_size = meta.group_size;
+			out.K          = static_cast<uint32_t>(tv.dims[0]);
+			out.R          = static_cast<uint32_t>(tv.dims[1]);
+			out.n_local    = 0u;
+			for (uint32_t p = 0u; p < meta.n_planes; p++) {
+				out.plane_dtypes[p]  = meta.planes[p].dtype;
+				out.row_bytes[p]     = meta.planes[p].row_bytes;
+				out.expert_stride[p] = meta.planes[p].expert_stride;
+			}
 			return 0;
+		}
 
-		const uint8_t *src_ptr = nullptr;
-		size_t src_bytes = 0u;
-		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+		WeightBundle wb{};
+		int rc = materialize_weight_bundle(tv, wb);
 		if (rc != 0)
 			return rc;
-		const size_t slice_off   = static_cast<size_t>(exp_start) * static_cast<size_t>(exp_stride);
-		const size_t slice_bytes = static_cast<size_t>(out.n_local) * static_cast<size_t>(exp_stride);
-		if (!src_ptr || slice_off > src_bytes || slice_bytes > src_bytes - slice_off)
-			return -EINVAL;
-		out.buf = upload_raw_dev(src_ptr + slice_off, slice_bytes);
-		return out.buf ? 0 : -ENOMEM;
+		if (!quant_registry_.find(wb.format))
+			return -ENOTSUP;
+
+		uint64_t exp_strides[kMaxWeightPlanes]{};
+		size_t   slice_offs[kMaxWeightPlanes]{};
+		size_t   slice_bytes[kMaxWeightPlanes]{};
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t exp_stride = 0u, off = 0u, sbytes = 0u;
+			if (!pl.data || pl.row_bytes == 0u ||
+			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &exp_stride) ||
+			    exp_stride == 0u ||
+			    (pl.expert_stride != 0u && pl.expert_stride != exp_stride) ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(exp_start), exp_stride, &off) ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(n_local), exp_stride, &sbytes) ||
+			    off > pl.nbytes || sbytes > pl.nbytes - off ||
+			    off > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+			    sbytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+				return -EINVAL;
+			exp_strides[p] = exp_stride;
+			slice_offs[p]  = static_cast<size_t>(off);
+			slice_bytes[p] = static_cast<size_t>(sbytes);
+		}
+
+		HipExpertWeight tmp{};
+		tmp.format     = wb.format;
+		tmp.type       = wb.ggml_type;
+		tmp.n_planes   = wb.n_planes;
+		tmp.bits       = wb.bits;
+		tmp.group_size = wb.group_size;
+		tmp.K          = static_cast<uint32_t>(tv.dims[0]);
+		tmp.R          = static_cast<uint32_t>(tv.dims[1]);
+		tmp.n_local    = n_local;
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			tmp.plane_dtypes[p]  = wb.planes[p].dtype;
+			tmp.row_bytes[p]     = wb.planes[p].row_bytes;
+			tmp.expert_stride[p] = exp_strides[p];
+			rc = upload_raw_dev_rc(wb.planes[p].data + slice_offs[p], slice_bytes[p], tmp.bufs[p]);
+			if (rc != 0) {
+				release_expert_weight(tmp);
+				return rc;
+			}
+		}
+
+		release_expert_weight(out);
+		out = tmp;
+		return 0;
 	}
 
 	int upload_f32_tensor(const TensorView *tv, size_t expected_elems, void *&out_buf)
@@ -2459,9 +2555,10 @@ private:
 			return rc;
 		if (expected_elems > 0u && tmp.size() != expected_elems)
 			return -EINVAL;
-		void *buf = upload_raw_dev(tmp.data(), tmp.size() * sizeof(float));
-		if (!buf)
-			return -ENOMEM;
+		void *buf = nullptr;
+		rc = upload_raw_dev_rc(tmp.data(), tmp.size() * sizeof(float), buf);
+		if (rc != 0)
+			return rc;
 		out_buf = buf;
 		return 0;
 	}
@@ -2476,19 +2573,20 @@ private:
 						    upload_scratch_, conv_ordered);
 		if (rc != 0)
 			return rc;
-		out_buf = upload_raw_dev(conv_ordered.data(), conv_ordered.size() * sizeof(float));
-		return out_buf ? 0 : -ENOMEM;
+		return upload_raw_dev_rc(conv_ordered.data(), conv_ordered.size() * sizeof(float), out_buf);
 	}
 
 	void release_weight(HipWeight &w)
 	{
-		free_dev(w.buf);
+		for (uint32_t p = 0u; p < kMaxWeightPlanes; p++)
+			free_dev(w.bufs[p]);
 		w = HipWeight{};
 	}
 
 	void release_expert_weight(HipExpertWeight &w)
 	{
-		free_dev(w.buf);
+		for (uint32_t p = 0u; p < kMaxWeightPlanes; p++)
+			free_dev(w.bufs[p]);
 		w = HipExpertWeight{};
 	}
 
@@ -3461,90 +3559,11 @@ private:
 	/* Kernel dispatch primitives (all enqueue onto stream_)              */
 	/* ------------------------------------------------------------------ */
 
-	hipFunction_t matmul_fn_for(GgmlType type) const
-	{
-		switch (type) {
-		case GgmlType::F32:    return fn_matmul_f32_;
-		case GgmlType::F16:    return fn_matmul_f16_;
-		case GgmlType::BF16:   return fn_matmul_bf16_;
-		case GgmlType::Q4_0:   return fn_matmul_q4_0_;
-		case GgmlType::Q5_0:   return fn_matmul_q5_0_;
-		case GgmlType::Q5_1:   return fn_matmul_q5_1_;
-		case GgmlType::Q8_0:   return fn_matmul_q8_0_;
-		case GgmlType::Q4_K:   return fn_matmul_q4_k_;
-		case GgmlType::Q5_K:   return fn_matmul_q5_k_;
-		case GgmlType::Q6_K:   return fn_matmul_q6_k_;
-		case GgmlType::IQ4_NL:      return fn_matmul_iq4_nl_;
-		case GgmlType::MLX_Q4_G32:  return fn_matmul_mlx_q4_g32_;
-		case GgmlType::MLX_Q4_G64:  return fn_matmul_mlx_q4_g64_;
-		case GgmlType::MLX_Q4_G128: return fn_matmul_mlx_q4_g128_;
-		case GgmlType::MLX_Q8_G32:  return fn_matmul_mlx_q8_g32_;
-		case GgmlType::MLX_Q8_G64:  return fn_matmul_mlx_q8_g64_;
-		case GgmlType::MLX_Q8_G128: return fn_matmul_mlx_q8_g128_;
-		default:                    return nullptr;
-		}
-	}
-
-	hipFunction_t moe_gu_fn_for(GgmlType type) const
-	{
-		switch (type) {
-		case GgmlType::F32:         return fn_moe_gu_f32_;
-		case GgmlType::F16:         return fn_moe_gu_f16_;
-		case GgmlType::BF16:        return fn_moe_gu_bf16_;
-		case GgmlType::Q4_0:        return fn_moe_gu_q4_0_;
-		case GgmlType::Q5_0:        return fn_moe_gu_q5_0_;
-		case GgmlType::Q5_1:        return fn_moe_gu_q5_1_;
-		case GgmlType::Q8_0:        return fn_moe_gu_q8_0_;
-		case GgmlType::Q4_K:        return fn_moe_gu_q4_k_;
-		case GgmlType::Q5_K:        return fn_moe_gu_q5_k_;
-		case GgmlType::Q6_K:        return fn_moe_gu_q6_k_;
-		case GgmlType::IQ4_NL:      return fn_moe_gu_iq4_nl_;
-		case GgmlType::MLX_Q4_G32:  return fn_moe_gu_mlx_q4_g32_;
-		case GgmlType::MLX_Q4_G64:  return fn_moe_gu_mlx_q4_g64_;
-		case GgmlType::MLX_Q4_G128: return fn_moe_gu_mlx_q4_g128_;
-		case GgmlType::MLX_Q8_G32:  return fn_moe_gu_mlx_q8_g32_;
-		case GgmlType::MLX_Q8_G64:  return fn_moe_gu_mlx_q8_g64_;
-		case GgmlType::MLX_Q8_G128: return fn_moe_gu_mlx_q8_g128_;
-		default:                    return nullptr;
-		}
-	}
-
-	hipFunction_t moe_dn_fn_for(GgmlType type) const
-	{
-		switch (type) {
-		case GgmlType::F32:         return fn_moe_dn_f32_;
-		case GgmlType::F16:         return fn_moe_dn_f16_;
-		case GgmlType::BF16:        return fn_moe_dn_bf16_;
-		case GgmlType::Q4_0:        return fn_moe_dn_q4_0_;
-		case GgmlType::Q5_0:        return fn_moe_dn_q5_0_;
-		case GgmlType::Q5_1:        return fn_moe_dn_q5_1_;
-		case GgmlType::Q8_0:        return fn_moe_dn_q8_0_;
-		case GgmlType::Q4_K:        return fn_moe_dn_q4_k_;
-		case GgmlType::Q5_K:        return fn_moe_dn_q5_k_;
-		case GgmlType::Q6_K:        return fn_moe_dn_q6_k_;
-		case GgmlType::IQ4_NL:      return fn_moe_dn_iq4_nl_;
-		case GgmlType::MLX_Q4_G32:  return fn_moe_dn_mlx_q4_g32_;
-		case GgmlType::MLX_Q4_G64:  return fn_moe_dn_mlx_q4_g64_;
-		case GgmlType::MLX_Q4_G128: return fn_moe_dn_mlx_q4_g128_;
-		case GgmlType::MLX_Q8_G32:  return fn_moe_dn_mlx_q8_g32_;
-		case GgmlType::MLX_Q8_G64:  return fn_moe_dn_mlx_q8_g64_;
-		case GgmlType::MLX_Q8_G128: return fn_moe_dn_mlx_q8_g128_;
-		default:                    return nullptr;
-		}
-	}
-
 	int launch_embed(void *out_ptr, uint32_t n_tokens, int32_t single_tok_id) const
 	{
-		void    *emb_w     = token_embd_.buf;
-		void    *tok_ptr   = token_ids_buf_;
-		uint32_t d_model   = cfg_.d_model;
-		uint32_t row_bytes = token_embd_.row_bytes;
-		uint32_t gtype     = static_cast<uint32_t>(token_embd_.type);
-		void *params[] = {
-			&emb_w, &tok_ptr, &out_ptr,
-			&n_tokens, &d_model, &row_bytes, &gtype, &single_tok_id
-		};
-		return launch_kernel(fn_embed_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		return quant_registry_.launch_embed(
+			quant_launch_ctx(), token_embd_, token_ids_buf_, out_ptr,
+			n_tokens, cfg_.d_model, single_tok_id);
 	}
 
 	int launch_rmsnorm(void *x,
@@ -3568,18 +3587,8 @@ private:
 			  void *bias,
 			  void *y) const
 	{
-		if (n_tokens == 0u || w.R == 0u || w.K == 0u)
-			return 0;
-		hipFunction_t fn = matmul_fn_for(w.type);
-		if (!fn)
-			return -EINVAL;
-
-		/* 4 wave32 warps (128 threads) per block -> 4 rows x up to 8 tokens per block */
-		const unsigned int row_blocks = (w.R + 3u) / 4u;
-		const unsigned int tok_blocks = (n_tokens + 7u) / 8u;
-		return launch(fn, row_blocks, tok_blocks, 128u, 0u,
-			      x, w.buf, bias ? bias : dummy_buf_, y,
-			      n_tokens, w.K, w.R, w.row_bytes, bias ? 1u : 0u);
+		return quant_registry_.launch_matmul(
+			quant_launch_ctx(), x, n_tokens, w, bias, y);
 	}
 
 	int launch_add_residual(void *h, void *delta, uint32_t count) const
@@ -3688,7 +3697,7 @@ private:
 		uint32_t lr       = hc.low_rank;
 		uint32_t hc_mult  = cfg_.hc_mult;
 		uint32_t is_fused = hc.is_fused ? 1u : 0u;
-		uint32_t has_inj  = (inject_out != nullptr && (hc.is_fused || hc.inject.buf != nullptr)) ? 1u : 0u;
+		uint32_t has_inj  = (inject_out != nullptr && (hc.is_fused || hc.inject.valid())) ? 1u : 0u;
 
 		if (hc.is_fused) {
 			rc = launch_matmul(mhc_xn_buf_, n_tokens, hc.down_inject, nullptr, mhc_fused_buf_);
@@ -4539,86 +4548,26 @@ private:
 
 	int run_moe_local_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf) const
 	{
-		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.buf)
+		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return launch_zero_f32(out_buf, n_tokens * cfg_.d_model);
 
-		const uint32_t top_k    = cfg_.n_experts_used;
-		const uint32_t d_ff_exp = cfg_.d_ff_expert;
+		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
-		{
-			void *x_p   = x_norm_buf_;
-			void *g_buf = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.buf : lw.ffn_gate_exps.buf;
-			void *u_buf = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.buf : lw.ffn_up_exps.buf;
-			void *ids   = moe_exp_ids_buf_;
-			void *act   = moe_act_buf_;
-
-			const GgmlType g_type = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.type : lw.ffn_gate_exps.type;
-			const GgmlType u_type = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.type : lw.ffn_up_exps.type;
-
-			uint32_t nt     = n_tokens;
-			uint32_t dm     = cfg_.d_model;
-			uint32_t dfe    = d_ff_exp;
-			uint32_t tk     = top_k;
-			uint32_t es     = lw.exp_start;
-			uint32_t ee     = lw.exp_end;
-			uint32_t grb    = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.row_bytes : lw.ffn_gate_exps.row_bytes;
-			uint32_t urb    = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.row_bytes : lw.ffn_up_exps.row_bytes;
-			uint64_t gstr   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.expert_stride : lw.ffn_gate_exps.expert_stride;
-			uint64_t ustr   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.expert_stride : lw.ffn_up_exps.expert_stride;
-			uint64_t uoff   = lw.moe_fused_gate_up ? (static_cast<uint64_t>(d_ff_exp) * lw.ffn_gate_up_exps.row_bytes) : 0ull;
-			const unsigned int row_blocks = (d_ff_exp + 3u) / 4u;
-
-			int rc = 0;
-			if (g_type == u_type) {
-				hipFunction_t fn = moe_gu_fn_for(g_type);
-				if (!fn)
-					return -ENOTSUP;
-				void *params[] = {
-					&x_p, &g_buf, &u_buf, &ids, &act,
-					&nt, &dm, &dfe, &tk, &es, &ee, &grb, &urb, &gstr, &ustr, &uoff
-				};
-				rc = launch_kernel(fn, row_blocks, n_tokens * top_k, 1u,
-						   128u, 1u, 1u, 0u, params);
-			} else {
-				uint32_t gt = static_cast<uint32_t>(g_type);
-				uint32_t ut = static_cast<uint32_t>(u_type);
-				void *params[] = {
-					&x_p, &g_buf, &u_buf, &ids, &act,
-					&nt, &dm, &dfe, &tk, &es, &ee, &gt, &ut, &grb, &urb, &gstr, &ustr, &uoff
-				};
-				rc = launch_kernel(fn_moe_gu_generic_, row_blocks, n_tokens * top_k, 1u,
-						   128u, 1u, 1u, 0u, params);
-			}
-			if (rc != 0)
-				return rc;
-		}
+		int rc = quant_registry_.launch_moe_gate_up(
+			lc, x_norm_buf_, gate_w, up_w, lw.moe_fused_gate_up,
+			moe_exp_ids_buf_, moe_act_buf_, n_tokens, cfg_.d_model,
+			cfg_.d_ff_expert, cfg_.n_experts_used, lw.exp_start, lw.exp_end);
+		if (rc != 0)
+			return rc;
 
 		/* 2. Down projection + weighted reduction over active local experts */
-		{
-			hipFunction_t fn = moe_dn_fn_for(lw.ffn_down_exps.type);
-			if (!fn)
-				return -EINVAL;
-			void    *act  = moe_act_buf_;
-			void    *dw   = lw.ffn_down_exps.buf;
-			void    *ids  = moe_exp_ids_buf_;
-			void    *wts  = moe_exp_weights_buf_;
-			uint32_t nt   = n_tokens;
-			uint32_t dm   = cfg_.d_model;
-			uint32_t dfe  = d_ff_exp;
-			uint32_t tk   = top_k;
-			uint32_t es   = lw.exp_start;
-			uint32_t ee   = lw.exp_end;
-			uint32_t drb  = lw.ffn_down_exps.row_bytes;
-			uint64_t dstr = lw.ffn_down_exps.expert_stride;
-			const unsigned int row_blocks = (cfg_.d_model + 3u) / 4u;
-
-			void *params[] = {
-				&act, &dw, &ids, &wts, &out_buf,
-				&nt, &dm, &dfe, &tk, &es, &ee, &drb, &dstr
-			};
-			return launch_kernel(fn, row_blocks, n_tokens, 1u, 128u, 1u, 1u, 0u, params);
-		}
+		return quant_registry_.launch_moe_down(
+			lc, moe_act_buf_, lw.ffn_down_exps, moe_exp_ids_buf_,
+			moe_exp_weights_buf_, out_buf, n_tokens, cfg_.d_model,
+			cfg_.d_ff_expert, cfg_.n_experts_used, lw.exp_start, lw.exp_end);
 	}
 
 	int run_shared_expert_add(const HipLayerWeights &lw, uint32_t n_tokens, void *moe_out) const
@@ -5269,26 +5218,9 @@ private:
 	void        *dummy_buf_    = nullptr;
 	mutable bool stream_dirty_ = false;
 
-	/* Resolved HSACO kernel functions */
-	hipFunction_t fn_embed_             = nullptr;
+	/* Resolved HSACO kernel functions (format-specific quant kernels live in quant_registry_) */
+	HipQuantRegistry quant_registry_;
 	hipFunction_t fn_rmsnorm_           = nullptr;
-	hipFunction_t fn_matmul_f32_        = nullptr;
-	hipFunction_t fn_matmul_f16_        = nullptr;
-	hipFunction_t fn_matmul_bf16_       = nullptr;
-	hipFunction_t fn_matmul_q4_0_       = nullptr;
-	hipFunction_t fn_matmul_q5_0_       = nullptr;
-	hipFunction_t fn_matmul_q5_1_       = nullptr;
-	hipFunction_t fn_matmul_q8_0_       = nullptr;
-	hipFunction_t fn_matmul_q4_k_       = nullptr;
-	hipFunction_t fn_matmul_q5_k_       = nullptr;
-	hipFunction_t fn_matmul_q6_k_       = nullptr;
-	hipFunction_t fn_matmul_iq4_nl_      = nullptr;
-	hipFunction_t fn_matmul_mlx_q4_g32_  = nullptr;
-	hipFunction_t fn_matmul_mlx_q4_g64_  = nullptr;
-	hipFunction_t fn_matmul_mlx_q4_g128_ = nullptr;
-	hipFunction_t fn_matmul_mlx_q8_g32_  = nullptr;
-	hipFunction_t fn_matmul_mlx_q8_g64_  = nullptr;
-	hipFunction_t fn_matmul_mlx_q8_g128_ = nullptr;
 	hipFunction_t fn_split_q_           = nullptr;
 	hipFunction_t fn_rope_              = nullptr;
 	hipFunction_t fn_kv_write_          = nullptr;
@@ -5303,41 +5235,6 @@ private:
 	hipFunction_t fn_unpack_f16_        = nullptr;
 	hipFunction_t fn_add_f16_           = nullptr;
 	hipFunction_t fn_moe_router_        = nullptr;
-	hipFunction_t fn_moe_gu_f32_        = nullptr;
-	hipFunction_t fn_moe_gu_f16_        = nullptr;
-	hipFunction_t fn_moe_gu_bf16_       = nullptr;
-	hipFunction_t fn_moe_gu_q4_0_       = nullptr;
-	hipFunction_t fn_moe_gu_q5_0_       = nullptr;
-	hipFunction_t fn_moe_gu_q5_1_       = nullptr;
-	hipFunction_t fn_moe_gu_q8_0_       = nullptr;
-	hipFunction_t fn_moe_gu_q4_k_       = nullptr;
-	hipFunction_t fn_moe_gu_q5_k_       = nullptr;
-	hipFunction_t fn_moe_gu_q6_k_       = nullptr;
-	hipFunction_t fn_moe_gu_iq4_nl_      = nullptr;
-	hipFunction_t fn_moe_gu_mlx_q4_g32_  = nullptr;
-	hipFunction_t fn_moe_gu_mlx_q4_g64_  = nullptr;
-	hipFunction_t fn_moe_gu_mlx_q4_g128_ = nullptr;
-	hipFunction_t fn_moe_gu_mlx_q8_g32_  = nullptr;
-	hipFunction_t fn_moe_gu_mlx_q8_g64_  = nullptr;
-	hipFunction_t fn_moe_gu_mlx_q8_g128_ = nullptr;
-	hipFunction_t fn_moe_gu_generic_     = nullptr;
-	hipFunction_t fn_moe_dn_f32_        = nullptr;
-	hipFunction_t fn_moe_dn_f16_        = nullptr;
-	hipFunction_t fn_moe_dn_bf16_       = nullptr;
-	hipFunction_t fn_moe_dn_q4_0_       = nullptr;
-	hipFunction_t fn_moe_dn_q5_0_       = nullptr;
-	hipFunction_t fn_moe_dn_q5_1_       = nullptr;
-	hipFunction_t fn_moe_dn_q8_0_       = nullptr;
-	hipFunction_t fn_moe_dn_q4_k_       = nullptr;
-	hipFunction_t fn_moe_dn_q5_k_       = nullptr;
-	hipFunction_t fn_moe_dn_q6_k_       = nullptr;
-	hipFunction_t fn_moe_dn_iq4_nl_      = nullptr;
-	hipFunction_t fn_moe_dn_mlx_q4_g32_  = nullptr;
-	hipFunction_t fn_moe_dn_mlx_q4_g64_  = nullptr;
-	hipFunction_t fn_moe_dn_mlx_q4_g128_ = nullptr;
-	hipFunction_t fn_moe_dn_mlx_q8_g32_  = nullptr;
-	hipFunction_t fn_moe_dn_mlx_q8_g64_  = nullptr;
-	hipFunction_t fn_moe_dn_mlx_q8_g128_ = nullptr;
 	hipFunction_t fn_shexp_gate_add_    = nullptr;
 	hipFunction_t fn_mhc_broadcast_     = nullptr;
 	hipFunction_t fn_mhc_rmsnorm_       = nullptr;
@@ -5361,8 +5258,9 @@ private:
 	hipFunction_t fn_deltanet_batched_  = nullptr;
 
 	/* Model metadata & layer / expert slice */
-	const ModelStore    *active_store_ = nullptr;
-	std::vector<uint8_t> upload_scratch_;
+	const ModelStore                 *active_store_ = nullptr;
+	std::vector<uint8_t>              upload_scratch_;
+	std::vector<std::vector<uint8_t>> plane_scratch_;
 	ModelConfig cfg_;
 	uint32_t    layer_start_           = 0u;
 	uint32_t    layer_end_             = 0u;

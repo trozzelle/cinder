@@ -15,17 +15,26 @@
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
 #include "gguf.h"
+#include "hip_quant_ops.h"
+#include "json.h"
 #include "mock_hip.h"
+#include "model_store.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 using namespace cinder;
@@ -606,6 +615,898 @@ void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf, uint32_t hd = 16u)
 		out.push_back(0);
 	out.resize(out.size() + rel, 0);
 	(void)tf.write_bytes(out.data(), out.size());
+}
+
+/* -------------------------------------------------------------------------- */
+/* Helpers for synthetic MLX Safetensors checkpoints & HipQuantRegistry tests */
+/* -------------------------------------------------------------------------- */
+
+namespace fs = std::filesystem;
+
+struct TempDir {
+	fs::path path;
+	explicit TempDir(const char *tag)
+	{
+		std::string tmpl = std::string("/tmp/cinder_hip_mlx_") + tag + "_XXXXXX";
+		std::vector<char> buf(tmpl.begin(), tmpl.end());
+		buf.push_back('\0');
+		char *d = ::mkdtemp(buf.data());
+		if (d)
+			path = d;
+	}
+	~TempDir()
+	{
+		if (!path.empty()) {
+			std::error_code ec;
+			fs::remove_all(path, ec);
+		}
+	}
+};
+
+uint16_t hip_test_f32_to_bf16(float f)
+{
+	uint32_t u = 0u;
+	std::memcpy(&u, &f, 4u);
+	return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+uint16_t hip_test_f32_to_f16(float f)
+{
+	uint32_t u = 0u;
+	std::memcpy(&u, &f, 4u);
+	uint32_t sign = (u >> 16) & 0x8000u;
+	int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+	uint32_t mant = (u >> 13) & 0x03FFu;
+	if (exp <= 0)
+		return static_cast<uint16_t>(sign);
+	if (exp >= 31)
+		return static_cast<uint16_t>(sign | 0x7C00u);
+	return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+}
+
+struct MlxSfTensor {
+	std::string           name;
+	std::string           dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t>  bytes;
+};
+
+void write_mlx_safetensors(const fs::path &path, const std::vector<MlxSfTensor> &tensors)
+{
+	JsonValue hdr = JsonValue::make_object();
+	size_t off = 0u;
+	for (const auto &t : tensors) {
+		JsonValue entry = JsonValue::make_object();
+		entry["dtype"] = t.dtype;
+		JsonValue sh = JsonValue::make_array();
+		for (uint64_t d : t.shape)
+			sh.push_back(static_cast<int64_t>(d));
+		entry["shape"] = std::move(sh);
+		JsonValue offs = JsonValue::make_array();
+		offs.push_back(static_cast<int64_t>(off));
+		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
+		entry["data_offsets"] = std::move(offs);
+		hdr[t.name] = std::move(entry);
+		off += t.bytes.size();
+	}
+	std::string hstr = json_stringify(hdr);
+	while ((hstr.size() % 8u) != 0u)
+		hstr.push_back(' ');
+
+	std::ofstream f(path, std::ios::binary);
+	uint64_t hlen = hstr.size();
+	f.write(reinterpret_cast<const char *>(&hlen), 8);
+	f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+	for (const auto &t : tensors)
+		f.write(reinterpret_cast<const char *>(t.bytes.data()),
+			static_cast<std::streamsize>(t.bytes.size()));
+}
+
+void write_mlx_text(const fs::path &path, const std::string &s)
+{
+	std::ofstream f(path, std::ios::binary);
+	f.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+void add_mlx_float_tensor(std::vector<MlxSfTensor> &list,
+			  const std::string &name,
+			  const std::vector<uint64_t> &shape,
+			  const std::vector<float> &vals,
+			  const std::string &dtype = "BF16")
+{
+	MlxSfTensor t;
+	t.name  = name;
+	t.dtype = dtype;
+	t.shape = shape;
+	if (dtype == "F32") {
+		t.bytes.resize(vals.size() * 4u);
+		std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
+	} else if (dtype == "F16") {
+		t.bytes.resize(vals.size() * 2u);
+		for (size_t i = 0; i < vals.size(); i++) {
+			uint16_t h = hip_test_f32_to_f16(vals[i]);
+			std::memcpy(t.bytes.data() + i * 2u, &h, 2u);
+		}
+	} else {
+		t.bytes.resize(vals.size() * 2u);
+		for (size_t i = 0; i < vals.size(); i++) {
+			uint16_t h = hip_test_f32_to_bf16(vals[i]);
+			std::memcpy(t.bytes.data() + i * 2u, &h, 2u);
+		}
+	}
+	list.push_back(std::move(t));
+}
+
+void add_mlx_affine_tensor(std::vector<MlxSfTensor> &list,
+			   const std::string &stem,
+			   const std::vector<uint64_t> &logical_shape,
+			   uint32_t bits,
+			   uint32_t group_size,
+			   const std::string &scale_dtype,
+			   const std::string &bias_dtype,
+			   std::mt19937 &rng)
+{
+	const uint64_t in_dim   = logical_shape.back();
+	uint64_t rows = 1u;
+	for (size_t i = 0; i + 1u < logical_shape.size(); i++)
+		rows *= logical_shape[i];
+	const uint32_t pack     = 32u / bits;
+	const uint64_t w_cols   = in_dim / pack;
+	const uint64_t n_groups = in_dim / group_size;
+
+	std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+	std::vector<uint32_t> w_u32(static_cast<size_t>(rows * w_cols), 0u);
+	std::vector<float> scales_f(static_cast<size_t>(rows * n_groups), 0.0f);
+	std::vector<float> biases_f(static_cast<size_t>(rows * n_groups), 0.0f);
+	const uint32_t qmax = (1u << bits) - 1u;
+
+	for (uint64_t r = 0; r < rows; r++) {
+		for (uint64_t g = 0; g < n_groups; g++) {
+			float lo = 1e9f, hi = -1e9f;
+			std::vector<float> vals(group_size);
+			for (uint32_t i = 0; i < group_size; i++) {
+				vals[i] = dist(rng);
+				lo = std::min(lo, vals[i]);
+				hi = std::max(hi, vals[i]);
+			}
+			const float sc = (hi > lo) ? ((hi - lo) / static_cast<float>(qmax)) : 1e-4f;
+			const float bi = lo;
+			scales_f[static_cast<size_t>(r * n_groups + g)] = sc;
+			biases_f[static_cast<size_t>(r * n_groups + g)] = bi;
+			const uint32_t w_per_g = group_size / pack;
+			for (uint32_t i = 0; i < group_size; i++) {
+				int q = static_cast<int>(std::lround((vals[i] - bi) / sc));
+				q = std::max(0, std::min(static_cast<int>(qmax), q));
+				const uint32_t w_idx = static_cast<uint32_t>(r * w_cols + g * w_per_g + (i / pack));
+				const uint32_t shift = (i % pack) * bits;
+				w_u32[w_idx] |= (static_cast<uint32_t>(q) << shift);
+			}
+		}
+	}
+
+	auto w_shape = logical_shape;
+	w_shape.back() = w_cols;
+	auto s_shape = logical_shape;
+	s_shape.back() = n_groups;
+
+	MlxSfTensor wt;
+	wt.name  = stem + ".weight";
+	wt.dtype = "U32";
+	wt.shape = w_shape;
+	wt.bytes.resize(w_u32.size() * 4u);
+	std::memcpy(wt.bytes.data(), w_u32.data(), wt.bytes.size());
+	list.push_back(std::move(wt));
+
+	add_mlx_float_tensor(list, stem + ".scales", s_shape, scales_f, scale_dtype);
+	add_mlx_float_tensor(list, stem + ".biases", s_shape, biases_f, bias_dtype);
+}
+
+void write_mlx_tiny_tokenizer(const fs::path &dir, uint32_t vocab_size)
+{
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0; i < vocab_size; i++)
+		vocab["t" + std::to_string(i)] = static_cast<int64_t>(i);
+	JsonValue model = JsonValue::make_object();
+	model["type"]   = "BPE";
+	model["vocab"]  = std::move(vocab);
+	model["merges"] = JsonValue::make_array();
+	JsonValue root  = JsonValue::make_object();
+	root["model"]   = std::move(model);
+	write_mlx_text(dir / "tokenizer.json", json_stringify(root));
+}
+
+/* Direct unit tests for HipQuantRegistry vtable, symbol loading, and 3-plane MLX dispatch */
+void test_hip_quant_registry()
+{
+	struct MockLoader {
+		std::vector<std::string>                       names;
+		std::unordered_map<hipFunction_t, std::string> fn_to_name;
+		int                                            fail_at = -1;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto &ml = *static_cast<MockLoader *>(ctx);
+		const int idx = static_cast<int>(ml.names.size());
+		if (ml.fail_at == idx)
+			return -ENOENT;
+		ml.names.emplace_back(name);
+		hipFunction_t handle = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(idx + 1));
+		ml.fn_to_name[handle] = name;
+		out = handle;
+		return 0;
+	};
+
+	struct LaunchCapture {
+		const MockLoader *loader = nullptr;
+		std::string       fn_name;
+		unsigned int      gx = 0u, gy = 0u, gz = 0u;
+		unsigned int      bx = 0u, by = 0u, bz = 0u;
+		unsigned int      shared_bytes = 0u;
+		/* Captured typed copies of param values for the most recent launch */
+		std::vector<uintptr_t> ptrs;
+		std::vector<uint32_t>  u32s;
+		std::vector<uint64_t>  u64s;
+		int32_t                single_tok = -1;
+		int                    mode = 0; /* 1=mlx_embed, 2=mlx_matmul, 3=mlx_moe_gu, 4=mlx_moe_gu_gen, 5=mlx_moe_dn */
+	};
+	auto capture_launch = [](void *ctx,
+				 hipFunction_t fn,
+				 unsigned int gx, unsigned int gy, unsigned int gz,
+				 unsigned int bx, unsigned int by, unsigned int bz,
+				 unsigned int shared_bytes,
+				 void **params) -> int {
+		auto &cap = *static_cast<LaunchCapture *>(ctx);
+		auto it = cap.loader->fn_to_name.find(fn);
+		cap.fn_name = (it != cap.loader->fn_to_name.end()) ? it->second : "<unknown>";
+		cap.gx = gx; cap.gy = gy; cap.gz = gz;
+		cap.bx = bx; cap.by = by; cap.bz = bz;
+		cap.shared_bytes = shared_bytes;
+		cap.ptrs.clear();
+		cap.u32s.clear();
+		cap.u64s.clear();
+		auto get_ptr = [&](int i) { return reinterpret_cast<uintptr_t>(*static_cast<void *const *>(params[i])); };
+		auto get_u32 = [&](int i) { return *static_cast<const uint32_t *>(params[i]); };
+		auto get_u64 = [&](int i) { return *static_cast<const uint64_t *>(params[i]); };
+		if (cap.mode == 1) { /* embed_lookup_mlx */
+			for (int i = 0; i < 5; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 5; i < 14; i++) cap.u32s.push_back(get_u32(i));
+			cap.single_tok = *static_cast<const int32_t *>(params[14]);
+		} else if (cap.mode == 2) { /* matmul_mlx_* */
+			for (int i = 0; i < 6; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 6; i < 15; i++) cap.u32s.push_back(get_u32(i));
+		} else if (cap.mode == 3) { /* moe_gate_up_swiglu_mlx_q* */
+			for (int i = 0; i < 9; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 9; i < 25; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 25; i < 31; i++) cap.u64s.push_back(get_u64(i));
+			cap.u32s.push_back(get_u32(31)); /* up_row_offset */
+		} else if (cap.mode == 4) { /* moe_gate_up_swiglu_mlx_generic */
+			for (int i = 0; i < 9; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 9; i < 29; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 29; i < 35; i++) cap.u64s.push_back(get_u64(i));
+			cap.u32s.push_back(get_u32(35)); /* up_row_offset */
+		} else if (cap.mode == 5) { /* moe_down_weighted_reduce_mlx_q* */
+			for (int i = 0; i < 7; i++) cap.ptrs.push_back(get_ptr(i));
+			for (int i = 7; i < 18; i++) cap.u32s.push_back(get_u32(i));
+			for (int i = 18; i < 21; i++) cap.u64s.push_back(get_u64(i));
+		}
+		return 0;
+	};
+
+	HipQuantRegistry reg;
+	CHECK(reg.find(WeightFormat::GgmlBlock) != nullptr);
+	CHECK(std::strcmp(reg.find(WeightFormat::GgmlBlock)->name, "ggml_block") == 0);
+	CHECK(reg.find(WeightFormat::MlxAffine) != nullptr);
+	CHECK(std::strcmp(reg.find(WeightFormat::MlxAffine)->name, "mlx_affine") == 0);
+	CHECK(reg.find(WeightFormat::Unknown) == nullptr);
+
+	/* Mid-load failure must reset all handles cleanly */
+	MockLoader fail_loader;
+	fail_loader.fail_at = 40;
+	CHECK(reg.load_functions(&fail_loader, mock_get_fn) == -ENOENT);
+
+	/* Full load resolves all 35 GGML + 20 MLX = 55 quant symbols */
+	MockLoader loader;
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == 55u);
+	CHECK(loader.names[0] == "embed_lookup");
+	CHECK(loader.names[4] == "matmul_q4_0");
+	CHECK(loader.names[35] == "embed_lookup_mlx");
+
+	LaunchCapture cap;
+	cap.loader = &loader;
+	int dummy_sentinel = 0;
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.dummy_buf     = &dummy_sentinel;
+	lc.launch_kernel = capture_launch;
+
+	auto fake_ptr = [](uintptr_t v) -> void * { return reinterpret_cast<void *>(v); };
+
+	/* 1. embed_lookup_mlx with independent F16 scales & BF16 biases */
+	{
+		HipWeight emb{};
+		emb.format          = WeightFormat::MlxAffine;
+		emb.type            = GgmlType::MLX_Q4_G64;
+		emb.n_planes        = 3u;
+		emb.bits            = 4u;
+		emb.group_size      = 64u;
+		emb.plane_dtypes[0] = PlaneDtype::U32;
+		emb.plane_dtypes[1] = PlaneDtype::F16;
+		emb.plane_dtypes[2] = PlaneDtype::BF16;
+		emb.bufs[0]         = fake_ptr(0x1000u);
+		emb.bufs[1]         = fake_ptr(0x2000u);
+		emb.bufs[2]         = fake_ptr(0x3000u);
+		emb.row_bytes[0]    = 64u;  /* 128 * 4 / 8 */
+		emb.row_bytes[1]    = 4u;   /* 2 * 2B F16 */
+		emb.row_bytes[2]    = 4u;   /* 2 * 2B BF16 */
+		emb.K               = 128u;
+		emb.R               = 64u;
+
+		cap.mode = 1;
+		CHECK(reg.launch_embed(lc, emb, nullptr, fake_ptr(0x4000u), 1u, 128u, 7) == 0);
+		CHECK(cap.fn_name == "embed_lookup_mlx");
+		CHECK(cap.gx == 1u && cap.gy == 1u && cap.bx == 256u);
+		CHECK(cap.ptrs[0] == 0x1000u && cap.ptrs[1] == 0x2000u && cap.ptrs[2] == 0x3000u);
+		CHECK(cap.ptrs[3] == reinterpret_cast<uintptr_t>(&dummy_sentinel));
+		CHECK(cap.ptrs[4] == 0x4000u);
+		CHECK(cap.u32s[0] == 1u && cap.u32s[1] == 128u && cap.u32s[2] == 4u && cap.u32s[3] == 64u);
+		CHECK(cap.u32s[4] == static_cast<uint32_t>(PlaneDtype::F16));
+		CHECK(cap.u32s[5] == static_cast<uint32_t>(PlaneDtype::BF16));
+		CHECK(cap.u32s[6] == 64u && cap.u32s[7] == 4u && cap.u32s[8] == 4u);
+		CHECK(cap.single_tok == 7);
+	}
+
+	/* 2. All 6 matmul_mlx_q{4,8}_g{32,64,128} variants + independent scale/bias dtypes + decode/prefill */
+	struct VariantSpec {
+		uint32_t    bits;
+		uint32_t    gs;
+		const char *matmul_name;
+		const char *moe_gu_name;
+		const char *moe_dn_name;
+		PlaneDtype  s_dt;
+		PlaneDtype  b_dt;
+	};
+	static const VariantSpec kVariants[6] = {
+		{4u,  32u, "matmul_mlx_q4_g32",  "moe_gate_up_swiglu_mlx_q4_g32",  "moe_down_weighted_reduce_mlx_q4_g32",  PlaneDtype::F16,  PlaneDtype::BF16},
+		{4u,  64u, "matmul_mlx_q4_g64",  "moe_gate_up_swiglu_mlx_q4_g64",  "moe_down_weighted_reduce_mlx_q4_g64",  PlaneDtype::BF16, PlaneDtype::F32},
+		{4u, 128u, "matmul_mlx_q4_g128", "moe_gate_up_swiglu_mlx_q4_g128", "moe_down_weighted_reduce_mlx_q4_g128", PlaneDtype::F32,  PlaneDtype::F16},
+		{8u,  32u, "matmul_mlx_q8_g32",  "moe_gate_up_swiglu_mlx_q8_g32",  "moe_down_weighted_reduce_mlx_q8_g32",  PlaneDtype::BF16, PlaneDtype::F16},
+		{8u,  64u, "matmul_mlx_q8_g64",  "moe_gate_up_swiglu_mlx_q8_g64",  "moe_down_weighted_reduce_mlx_q8_g64",  PlaneDtype::F16,  PlaneDtype::F32},
+		{8u, 128u, "matmul_mlx_q8_g128", "moe_gate_up_swiglu_mlx_q8_g128", "moe_down_weighted_reduce_mlx_q8_g128", PlaneDtype::F32,  PlaneDtype::BF16},
+	};
+
+	for (const auto &vs : kVariants) {
+		const uint32_t K = 256u, R = 17u;
+		HipWeight w{};
+		w.format          = WeightFormat::MlxAffine;
+		w.n_planes        = 3u;
+		w.bits            = vs.bits;
+		w.group_size      = vs.gs;
+		w.plane_dtypes[0] = PlaneDtype::U32;
+		w.plane_dtypes[1] = vs.s_dt;
+		w.plane_dtypes[2] = vs.b_dt;
+		w.bufs[0]         = fake_ptr(0x1100u);
+		w.bufs[1]         = fake_ptr(0x1200u);
+		w.bufs[2]         = fake_ptr(0x1300u);
+		w.row_bytes[0]    = (K / (32u / vs.bits)) * 4u;
+		w.row_bytes[1]    = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.s_dt));
+		w.row_bytes[2]    = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
+		w.K               = K;
+		w.R               = R;
+
+		cap.mode = 2;
+		/* Prefill nt=10 with bias */
+		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 10u, w, fake_ptr(0xB000u), fake_ptr(0xC000u)) == 0);
+		CHECK(cap.fn_name == vs.matmul_name);
+		CHECK(cap.gx == (R + 3u) / 4u && cap.gy == 2u && cap.bx == 128u);
+		CHECK(cap.ptrs[1] == 0x1100u && cap.ptrs[2] == 0x1200u && cap.ptrs[3] == 0x1300u);
+		CHECK(cap.ptrs[4] == 0xB000u && cap.u32s[8] == 1u);
+		CHECK(cap.u32s[3] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[4] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u32s[5] == w.row_bytes[0] && cap.u32s[6] == w.row_bytes[1] && cap.u32s[7] == w.row_bytes[2]);
+
+		/* Decode nt=1 without bias -> dummy_buf & has_bias==0 */
+		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, w, nullptr, fake_ptr(0xC000u)) == 0);
+		CHECK(cap.fn_name == vs.matmul_name && cap.gy == 1u);
+		CHECK(cap.ptrs[4] == reinterpret_cast<uintptr_t>(&dummy_sentinel) && cap.u32s[8] == 0u);
+
+		/* MoE gate+up same-variant (both split and fused_gate_up) */
+		HipExpertWeight g{}, u{}, d{};
+		g.format = u.format = d.format = WeightFormat::MlxAffine;
+		g.n_planes = u.n_planes = d.n_planes = 3u;
+		g.bits = u.bits = d.bits = vs.bits;
+		g.group_size = u.group_size = d.group_size = vs.gs;
+		g.plane_dtypes[0] = u.plane_dtypes[0] = d.plane_dtypes[0] = PlaneDtype::U32;
+		g.plane_dtypes[1] = d.plane_dtypes[1] = vs.s_dt;
+		g.plane_dtypes[2] = d.plane_dtypes[2] = vs.b_dt;
+		u.plane_dtypes[1] = vs.b_dt; /* flipped vs gate to verify independent up dtypes */
+		u.plane_dtypes[2] = vs.s_dt;
+		g.bufs[0] = fake_ptr(0x2100u); g.bufs[1] = fake_ptr(0x2200u); g.bufs[2] = fake_ptr(0x2300u);
+		u.bufs[0] = fake_ptr(0x3100u); u.bufs[1] = fake_ptr(0x3200u); u.bufs[2] = fake_ptr(0x3300u);
+		d.bufs[0] = fake_ptr(0x4100u); d.bufs[1] = fake_ptr(0x4200u); d.bufs[2] = fake_ptr(0x4300u);
+		for (int p = 0; p < 3; p++) {
+			g.row_bytes[p] = w.row_bytes[p];
+			d.row_bytes[p] = w.row_bytes[p];
+		}
+		u.row_bytes[0] = w.row_bytes[0];
+		u.row_bytes[1] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(u.plane_dtypes[1]));
+		u.row_bytes[2] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(u.plane_dtypes[2]));
+		for (int p = 0; p < 3; p++) {
+			g.expert_stride[p] = static_cast<uint64_t>(g.row_bytes[p]) * 128u;
+			u.expert_stride[p] = static_cast<uint64_t>(u.row_bytes[p]) * 128u;
+			d.expert_stride[p] = static_cast<uint64_t>(d.row_bytes[p]) * 256u;
+		}
+		g.K = u.K = d.K = K;
+		g.R = u.R = 128u;
+		d.R = 256u;
+		g.n_local = u.n_local = d.n_local = 2u;
+
+		cap.mode = 3;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g, u, false,
+					     fake_ptr(0x6000u), fake_ptr(0x7000u),
+					     2u, K, 128u, 2u, 1u, 3u) == 0);
+		CHECK(cap.fn_name == vs.moe_gu_name);
+		CHECK(cap.gx == 32u && cap.gy == 4u && cap.bx == 128u);
+		CHECK(cap.ptrs[1] == 0x2100u && cap.ptrs[2] == 0x2200u && cap.ptrs[3] == 0x2300u);
+		CHECK(cap.ptrs[4] == 0x3100u && cap.ptrs[5] == 0x3200u && cap.ptrs[6] == 0x3300u);
+		CHECK(cap.u32s[6] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u32s[8] == static_cast<uint32_t>(u.plane_dtypes[1]));
+		CHECK(cap.u32s[9] == static_cast<uint32_t>(u.plane_dtypes[2]));
+		CHECK(cap.u32s.back() == 0u); /* split: up_row_offset == 0 */
+
+		/* Fused gate+up sets up_row_offset == d_ff_exp */
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g, g, true,
+					     fake_ptr(0x6000u), fake_ptr(0x7000u),
+					     2u, K, 128u, 2u, 1u, 3u) == 0);
+		CHECK(cap.fn_name == vs.moe_gu_name);
+		CHECK(cap.u32s.back() == 128u);
+
+		/* MoE down */
+		cap.mode = 5;
+		CHECK(reg.launch_moe_down(lc, fake_ptr(0x7000u), d, fake_ptr(0x6000u),
+					  fake_ptr(0x8000u), fake_ptr(0x9000u),
+					  2u, 256u, K, 2u, 1u, 3u) == 0);
+		CHECK(cap.fn_name == vs.moe_dn_name);
+		CHECK(cap.gx == 64u && cap.gy == 2u && cap.bx == 128u);
+		CHECK(cap.ptrs[1] == 0x4100u && cap.ptrs[2] == 0x4200u && cap.ptrs[3] == 0x4300u);
+		CHECK(cap.u32s[6] == static_cast<uint32_t>(vs.s_dt));
+		CHECK(cap.u32s[7] == static_cast<uint32_t>(vs.b_dt));
+		CHECK(cap.u64s[0] == d.expert_stride[0] &&
+		      cap.u64s[1] == d.expert_stride[1] &&
+		      cap.u64s[2] == d.expert_stride[2]);
+	}
+
+	/* 3. Mixed-parameter MLX MoE gate+up (Q4_G64 + Q8_G32) dispatches to generic fallback */
+	{
+		HipExpertWeight g{}, u{};
+		g.format = u.format = WeightFormat::MlxAffine;
+		g.n_planes = u.n_planes = 3u;
+		g.bits = 4u; g.group_size = 64u;
+		u.bits = 8u; u.group_size = 32u;
+		g.plane_dtypes[0] = u.plane_dtypes[0] = PlaneDtype::U32;
+		g.plane_dtypes[1] = PlaneDtype::F16;  g.plane_dtypes[2] = PlaneDtype::BF16;
+		u.plane_dtypes[1] = PlaneDtype::BF16; u.plane_dtypes[2] = PlaneDtype::F32;
+		g.bufs[0] = fake_ptr(0x5100u); g.bufs[1] = fake_ptr(0x5200u); g.bufs[2] = fake_ptr(0x5300u);
+		u.bufs[0] = fake_ptr(0x6100u); u.bufs[1] = fake_ptr(0x6200u); u.bufs[2] = fake_ptr(0x6300u);
+		g.row_bytes[0] = 64u; g.row_bytes[1] = 4u;  g.row_bytes[2] = 4u;
+		u.row_bytes[0] = 128u; u.row_bytes[1] = 8u; u.row_bytes[2] = 16u;
+		for (int p = 0; p < 3; p++) {
+			g.expert_stride[p] = static_cast<uint64_t>(g.row_bytes[p]) * 64u;
+			u.expert_stride[p] = static_cast<uint64_t>(u.row_bytes[p]) * 64u;
+		}
+		g.K = u.K = 128u; g.R = u.R = 64u; g.n_local = u.n_local = 2u;
+
+		cap.mode = 4;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), g, u, false,
+					     fake_ptr(0x20u), fake_ptr(0x30u),
+					     1u, 128u, 64u, 2u, 0u, 2u) == 0);
+		CHECK(cap.fn_name == "moe_gate_up_swiglu_mlx_generic");
+		CHECK(cap.u32s[6] == 4u && cap.u32s[7] == 64u && cap.u32s[8] == 8u && cap.u32s[9] == 32u);
+		CHECK(cap.u32s[10] == static_cast<uint32_t>(PlaneDtype::F16));
+		CHECK(cap.u32s[11] == static_cast<uint32_t>(PlaneDtype::BF16));
+		CHECK(cap.u32s[12] == static_cast<uint32_t>(PlaneDtype::BF16));
+		CHECK(cap.u32s[13] == static_cast<uint32_t>(PlaneDtype::F32));
+
+		/* Cross-format (GgmlBlock + MlxAffine) must fail with -ENOTSUP */
+		HipExpertWeight gg{};
+		gg.format = WeightFormat::GgmlBlock;
+		gg.type = GgmlType::Q4_0;
+		gg.n_planes = 1u;
+		gg.bufs[0] = fake_ptr(0x7100u);
+		gg.row_bytes[0] = 72u;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), gg, u, false,
+					     fake_ptr(0x20u), fake_ptr(0x30u),
+					     1u, 128u, 64u, 2u, 0u, 2u) == -ENOTSUP);
+	}
+
+	/* 4. Invalid plane descriptors, dtypes, and alignments fail cleanly */
+	{
+		HipWeight bad{};
+		bad.format = WeightFormat::MlxAffine;
+		bad.n_planes = 2u; /* must be 3 */
+		bad.bits = 4u; bad.group_size = 64u;
+		bad.plane_dtypes[0] = PlaneDtype::U32;
+		bad.plane_dtypes[1] = PlaneDtype::F16;
+		bad.plane_dtypes[2] = PlaneDtype::F16;
+		bad.bufs[0] = fake_ptr(1u); bad.bufs[1] = fake_ptr(2u); bad.bufs[2] = fake_ptr(3u);
+		bad.row_bytes[0] = 64u; bad.row_bytes[1] = 4u; bad.row_bytes[2] = 4u;
+		bad.K = 128u; bad.R = 16u;
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		bad.n_planes = 3u;
+		bad.bufs[2] = nullptr;
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		bad.bufs[2] = fake_ptr(3u);
+		bad.bits = 3u;
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		bad.bits = 4u;
+		bad.K = 96u; /* not divisible by group_size=64 */
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		bad.K = 128u;
+		bad.row_bytes[0] = 66u; /* not 4-byte aligned */
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+	}
+}
+
+/* End-to-end HipBackend + MlxSafetensorsStore + mock HIP tests (zero-copy 3-plane + rollback) */
+void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
+			     const std::string &hsaco_path,
+			     mock_hip_state *(*get_state)(),
+			     void (*reset_state)())
+{
+	/* 13a. 2D MLX Affine + split-row fused (in_proj_qkvz + in_proj_ba) Qwen3.5 checkpoint */
+	{
+		const uint32_t V = 64u, D = 128u, FF = 128u, NH = 4u, NKV = 2u, HD = 32u;
+		const uint32_t SKH = 2u, SVH = 2u, SKD = 32u, SVD = 32u;
+		const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD; /* 192 */
+		const uint32_t SINN = SVH * SVD;                  /* 64 */
+
+		TempDir td("q35_fused");
+		CHECK(!td.path.empty());
+		std::mt19937 rng(4321u);
+
+		JsonValue qcfg = JsonValue::make_object();
+		qcfg["bits"] = 4; qcfg["group_size"] = 64; qcfg["mode"] = "affine";
+		JsonValue cfg = JsonValue::make_object();
+		cfg["model_type"]              = "qwen3_5";
+		cfg["vocab_size"]              = static_cast<int64_t>(V);
+		cfg["num_hidden_layers"]       = 1;
+		cfg["hidden_size"]             = static_cast<int64_t>(D);
+		cfg["intermediate_size"]       = static_cast<int64_t>(FF);
+		cfg["num_attention_heads"]     = static_cast<int64_t>(NH);
+		cfg["num_key_value_heads"]     = static_cast<int64_t>(NKV);
+		cfg["head_dim"]                = static_cast<int64_t>(HD);
+		cfg["rms_norm_eps"]            = 1e-6;
+		cfg["tie_word_embeddings"]     = true;
+		cfg["full_attention_interval"] = 4;
+		cfg["linear_conv_kernel_dim"]  = 4;
+		cfg["linear_num_key_heads"]    = static_cast<int64_t>(SKH);
+		cfg["linear_num_value_heads"]  = static_cast<int64_t>(SVH);
+		cfg["linear_key_head_dim"]     = static_cast<int64_t>(SKD);
+		cfg["linear_value_head_dim"]   = static_cast<int64_t>(SVD);
+		cfg["quantization"]            = std::move(qcfg);
+		write_mlx_text(td.path / "config.json", json_stringify(cfg));
+		write_mlx_tiny_tokenizer(td.path, V);
+
+		std::vector<MlxSfTensor> ts;
+		/* Independent F16 scales + BF16 biases across MLX 2D & fused split-row weights */
+		add_mlx_affine_tensor(ts, "model.embed_tokens", {V, D}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_float_tensor(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		const std::string p0 = "model.layers.0.";
+		add_mlx_float_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.in_proj_qkvz", {SQKV + SINN, D}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.in_proj_ba", {2u * SVH, D}, 4u, 64u, "BF16", "F32", rng);
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.out_proj", {D, SINN}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_float_tensor(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f), "F32");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.norm.weight", {SVD}, std::vector<float>(SVD, 1.0f), "BF16");
+		add_mlx_affine_tensor(ts, p0 + "mlp.gate_proj", {FF, D}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "mlp.up_proj", {FF, D}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "mlp.down_proj", {D, FF}, 4u, 64u, "F16", "BF16", rng);
+		write_mlx_safetensors(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0);
+		ModelConfig mcfg;
+		CHECK(store->parse_model_config(mcfg, &err) == 0);
+
+		/* Exact expected 3-plane H2D byte total vs naive F32-repacked bytes */
+		auto mlx_bytes = [](uint32_t rows, uint32_t K, uint32_t bits, uint32_t gs,
+				    size_t s_elem, size_t b_elem) -> size_t {
+			const size_t w_rb = static_cast<size_t>(K / (32u / bits)) * 4u;
+			const size_t s_rb = static_cast<size_t>(K / gs) * s_elem;
+			const size_t b_rb = static_cast<size_t>(K / gs) * b_elem;
+			return static_cast<size_t>(rows) * (w_rb + s_rb + b_rb);
+		};
+		const size_t expected_mlx_bytes =
+			mlx_bytes(V, D, 4u, 64u, 2u, 2u) +            /* embed_tokens */
+			mlx_bytes(SQKV + SINN, D, 4u, 64u, 2u, 2u) +  /* in_proj_qkvz (split into 2x3 planes) */
+			mlx_bytes(2u * SVH, D, 4u, 64u, 2u, 4u) +     /* in_proj_ba (split into 2x3 planes, BF16+F32) */
+			mlx_bytes(D, SINN, 4u, 64u, 2u, 2u) +         /* out_proj */
+			mlx_bytes(FF, D, 4u, 64u, 2u, 2u) +           /* gate_proj */
+			mlx_bytes(FF, D, 4u, 64u, 2u, 2u) +           /* up_proj */
+			mlx_bytes(D, FF, 4u, 64u, 2u, 2u);            /* down_proj */
+		const size_t expected_f32_norms_bytes =
+			(static_cast<size_t>(D) * 3u + static_cast<size_t>(SQKV) * 4u +
+			 static_cast<size_t>(SVH) * 2u + static_cast<size_t>(SVD)) * sizeof(float);
+		const size_t expected_total_h2d = expected_mlx_bytes + expected_f32_norms_bytes;
+		const size_t naive_f32_mlx_bytes =
+			(static_cast<size_t>(V) * D + static_cast<size_t>(SQKV + SINN) * D +
+			 static_cast<size_t>(2u * SVH) * D + static_cast<size_t>(D) * SINN +
+			 static_cast<size_t>(FF) * D * 2u + static_cast<size_t>(D) * FF) * sizeof(float);
+		CHECK(expected_mlx_bytes < naive_f32_mlx_bytes / 4u);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			mock_hip_state *st = get_state();
+			const int base_allocs = st->active_allocs;
+			const int base_mallocs = st->malloc_count;
+			const int base_h2d_cnt = st->h2d_memcpy_count;
+			const size_t base_h2d_bytes = st->h2d_memcpy_bytes;
+
+			CHECK(hip->load_model(*store, mcfg, 0u, 1u, true, true) == 0);
+			const int load_mallocs = st->malloc_count - base_mallocs;
+			const int load_h2d_cnt = st->h2d_memcpy_count - base_h2d_cnt;
+			const size_t load_h2d_bytes = st->h2d_memcpy_bytes - base_h2d_bytes;
+
+			/* 5 normal 2D MLX weights (15 planes) + 2 split-row MLX weights (12 planes) + 7 F32 1D weights = 34 allocs */
+			CHECK(load_mallocs == 34);
+			CHECK(load_h2d_cnt == 34);
+			CHECK(load_h2d_bytes == expected_total_h2d);
+
+			/* Exhaustively inject mid-plane hipMalloc & hipMemcpyAsync failures across every plane */
+			for (int k = 0; k < load_mallocs; k++) {
+				st->free_while_async_pending = 0;
+				st->fail_malloc_after = k;
+				CHECK(hip->load_model(*store, mcfg, 0u, 1u, true, true) == -ENOMEM);
+				st->fail_malloc_after = -1;
+				CHECK(st->active_allocs == base_allocs);
+				CHECK(st->free_while_async_pending == 0);
+				CHECK(st->pending_async_ops == 0);
+			}
+			for (int k = 0; k < load_h2d_cnt; k++) {
+				st->free_while_async_pending = 0;
+				st->fail_memcpy_after = k;
+				CHECK(hip->load_model(*store, mcfg, 0u, 1u, true, true) == -EIO);
+				st->fail_memcpy_after = -1;
+				CHECK(st->active_allocs == base_allocs);
+				CHECK(st->free_while_async_pending == 0);
+				CHECK(st->pending_async_ops == 0);
+			}
+
+			/* Reload cleanly and run single-token + multi-token embed & forward */
+			CHECK(hip->load_model(*store, mcfg, 0u, 1u, true, true) == 0);
+			CHECK(hip->alloc_state(32u) == 0);
+			const int launches_before = st->launch_count;
+			const int32_t single_tok = 3;
+			CHECK(hip->embed_tokens(&single_tok, 1u) == 0);
+			const int32_t toks[2] = {1, 5};
+			CHECK(hip->embed_tokens(toks, 2u) == 0);
+			CHECK(hip->run_layer_range(0u, 1u, 0u, 2u) == 0);
+			std::vector<float> logits(V, 0.0f);
+			CHECK(hip->final_norm_and_lm_head(2u, true, logits.data()) == 0);
+			CHECK(st->launch_count > launches_before);
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
+
+	/* 13b. 3D switch_mlp (layer 0, Q4_G64) + StackedExperts (layer 1, Q8_G32) Qwen3.5-MoE MLX checkpoint */
+	{
+		const uint32_t V = 64u, D = 128u, NH = 4u, NKV = 2u, HD = 32u;
+		const uint32_t SKH = 2u, SVH = 2u, SKD = 32u, SVD = 32u;
+		const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD; /* 192 */
+		const uint32_t SINN = SVH * SVD;                  /* 64 */
+		const uint32_t NE = 4u, NK = 2u, DFF_E = 64u, DFF_S = 64u;
+
+		TempDir td("q35_moe");
+		CHECK(!td.path.empty());
+		std::mt19937 rng(9876u);
+
+		JsonValue tc = JsonValue::make_object();
+		tc["model_type"]                      = "qwen3_5_moe_text";
+		tc["vocab_size"]                      = static_cast<int64_t>(V);
+		tc["num_hidden_layers"]               = 2;
+		tc["hidden_size"]                     = static_cast<int64_t>(D);
+		tc["num_attention_heads"]             = static_cast<int64_t>(NH);
+		tc["num_key_value_heads"]             = static_cast<int64_t>(NKV);
+		tc["head_dim"]                        = static_cast<int64_t>(HD);
+		tc["rms_norm_eps"]                    = 1e-6;
+		tc["tie_word_embeddings"]             = true;
+		tc["attn_output_gate"]                = true;
+		tc["full_attention_interval"]         = 2;
+		tc["linear_conv_kernel_dim"]          = 4;
+		tc["linear_num_key_heads"]            = static_cast<int64_t>(SKH);
+		tc["linear_num_value_heads"]          = static_cast<int64_t>(SVH);
+		tc["linear_key_head_dim"]             = static_cast<int64_t>(SKD);
+		tc["linear_value_head_dim"]           = static_cast<int64_t>(SVD);
+		tc["num_experts"]                     = static_cast<int64_t>(NE);
+		tc["num_experts_per_tok"]             = static_cast<int64_t>(NK);
+		tc["moe_intermediate_size"]           = static_cast<int64_t>(DFF_E);
+		tc["shared_expert_intermediate_size"] = static_cast<int64_t>(DFF_S);
+		JsonValue lt = JsonValue::make_array();
+		lt.push_back("linear_attention");
+		lt.push_back("full_attention");
+		tc["layer_types"] = std::move(lt);
+		JsonValue rp = JsonValue::make_object();
+		rp["rope_theta"] = 10000000.0;
+		rp["partial_rotary_factor"] = 0.25;
+		tc["rope_parameters"] = std::move(rp);
+
+		JsonValue qcfg = JsonValue::make_object();
+		qcfg["bits"] = 4; qcfg["group_size"] = 64; qcfg["mode"] = "affine";
+
+		JsonValue root = JsonValue::make_object();
+		root["model_type"]   = "qwen3_5_moe";
+		root["quantization"] = std::move(qcfg);
+		root["text_config"]  = std::move(tc);
+		write_mlx_text(td.path / "config.json", json_stringify(root));
+		write_mlx_tiny_tokenizer(td.path, V);
+
+		std::vector<MlxSfTensor> ts;
+		add_mlx_affine_tensor(ts, "language_model.model.embed_tokens", {V, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_float_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+
+		/* Layer 0: LinearAttention + 3D switch_mlp (Q4_G64, F16 scales + BF16 biases) */
+		const std::string p0 = "language_model.model.layers.0.";
+		add_mlx_float_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.in_proj_qkv", {SQKV, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.in_proj_z", {SINN, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.in_proj_a", {SVH, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.in_proj_b", {SVH, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "linear_attn.out_proj", {D, SINN}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_float_tensor(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f), "F32");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.norm.weight", {SVD}, std::vector<float>(SVD, 1.0f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "mlp.gate.weight", {NE, D}, std::vector<float>(NE * D, 0.02f), "BF16");
+		add_mlx_affine_tensor(ts, p0 + "mlp.switch_mlp.gate_proj", {NE, DFF_E, D}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "mlp.switch_mlp.up_proj", {NE, DFF_E, D}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "mlp.switch_mlp.down_proj", {NE, D, DFF_E}, 4u, 64u, "F16", "BF16", rng);
+		add_mlx_float_tensor(ts, p0 + "mlp.shared_expert_gate.weight", {1u, D}, std::vector<float>(D, 0.01f), "BF16");
+		add_mlx_affine_tensor(ts, p0 + "mlp.shared_expert.gate_proj", {DFF_S, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "mlp.shared_expert.up_proj", {DFF_S, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p0 + "mlp.shared_expert.down_proj", {D, DFF_S}, 4u, 64u, "BF16", "BF16", rng);
+
+		/* Layer 1: FullAttention + per-expert experts.{e}.* StackedExperts (Q8_G32, BF16 scales + F32 biases) */
+		const std::string p1 = "language_model.model.layers.1.";
+		add_mlx_float_tensor(ts, p1 + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		add_mlx_float_tensor(ts, p1 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
+		add_mlx_float_tensor(ts, p1 + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f), "BF16");
+		add_mlx_float_tensor(ts, p1 + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f), "BF16");
+		add_mlx_affine_tensor(ts, p1 + "self_attn.q_proj", {2u * NH * HD, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p1 + "self_attn.k_proj", {NKV * HD, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p1 + "self_attn.v_proj", {NKV * HD, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p1 + "self_attn.o_proj", {D, NH * HD}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_float_tensor(ts, p1 + "mlp.gate.weight", {NE, D}, std::vector<float>(NE * D, 0.03f), "BF16");
+		for (uint32_t e = 0; e < NE; e++) {
+			const std::string ep = p1 + "mlp.experts." + std::to_string(e) + ".";
+			add_mlx_affine_tensor(ts, ep + "gate_proj", {DFF_E, D}, 8u, 32u, "BF16", "F32", rng);
+			add_mlx_affine_tensor(ts, ep + "up_proj", {DFF_E, D}, 8u, 32u, "BF16", "F32", rng);
+			add_mlx_affine_tensor(ts, ep + "down_proj", {D, DFF_E}, 8u, 32u, "BF16", "F32", rng);
+		}
+		add_mlx_float_tensor(ts, p1 + "mlp.shared_expert_gate.weight", {1u, D}, std::vector<float>(D, 0.01f), "BF16");
+		add_mlx_affine_tensor(ts, p1 + "mlp.shared_expert.gate_proj", {DFF_S, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p1 + "mlp.shared_expert.up_proj", {DFF_S, D}, 4u, 64u, "BF16", "BF16", rng);
+		add_mlx_affine_tensor(ts, p1 + "mlp.shared_expert.down_proj", {D, DFF_S}, 4u, 64u, "BF16", "BF16", rng);
+
+		write_mlx_safetensors(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0);
+		ModelConfig mcfg;
+		CHECK(store->parse_model_config(mcfg, &err) == 0);
+		CHECK(mcfg.arch == ArchKind::Qwen35Moe);
+
+		/* Full model load + forward across both switch_mlp & StackedExperts */
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(*store, mcfg, 0u, 2u, true, true) == 0);
+			CHECK(hip->alloc_state(32u) == 0);
+			const int32_t toks[4] = {2, 4, 6, 8};
+			std::vector<float> logits(V, 0.0f);
+			const int launches_before = get_state()->launch_count;
+			CHECK(hip->embed_tokens(toks, 4u) == 0);
+			CHECK(hip->run_layer_range(0u, 2u, 0u, 4u) == 0);
+			CHECK(hip->final_norm_and_lm_head(4u, true, logits.data()) == 0);
+			CHECK(get_state()->launch_count > launches_before);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* Sliced experts_only worker [1, 3): exact 3-plane slice bytes + exhaustive rollback + shared MoE run */
+		auto exp_slice_bytes = [](uint32_t n_local, uint32_t R, uint32_t K,
+					  uint32_t bits, uint32_t gs,
+					  size_t s_elem, size_t b_elem) -> size_t {
+			const size_t w_rb = static_cast<size_t>(K / (32u / bits)) * 4u;
+			const size_t s_rb = static_cast<size_t>(K / gs) * s_elem;
+			const size_t b_rb = static_cast<size_t>(K / gs) * b_elem;
+			return static_cast<size_t>(n_local) * static_cast<size_t>(R) * (w_rb + s_rb + b_rb);
+		};
+		const size_t expected_worker_bytes =
+			/* Layer 0 switch_mlp (2 experts, Q4_G64, F16 + BF16) */
+			exp_slice_bytes(2u, DFF_E, D, 4u, 64u, 2u, 2u) * 2u +
+			exp_slice_bytes(2u, D, DFF_E, 4u, 64u, 2u, 2u) +
+			/* Layer 1 StackedExperts (2 experts, Q8_G32, BF16 + F32) */
+			exp_slice_bytes(2u, DFF_E, D, 8u, 32u, 2u, 4u) * 2u +
+			exp_slice_bytes(2u, D, DFF_E, 8u, 32u, 2u, 4u);
+
+		reset_state();
+		{
+			auto worker = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(worker != nullptr);
+			mock_hip_state *st = get_state();
+			const int base_allocs = st->active_allocs;
+			const int base_mallocs = st->malloc_count;
+			const int base_h2d_cnt = st->h2d_memcpy_count;
+			const size_t base_h2d_bytes = st->h2d_memcpy_bytes;
+
+			ExpertSlice es{};
+			es.exp_start    = 1u;
+			es.exp_end      = 3u;
+			es.experts_only = true;
+			CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == 0);
+			/* 2 layers * 3 expert weights * 3 planes = 18 allocs / 18 H2D copies */
+			CHECK((st->malloc_count - base_mallocs) == 18);
+			CHECK((st->h2d_memcpy_count - base_h2d_cnt) == 18);
+			CHECK((st->h2d_memcpy_bytes - base_h2d_bytes) == expected_worker_bytes);
+
+			/* Exhaustive mid-plane failure rollback for both switch_mlp and StackedExperts */
+			for (int k = 0; k < 18; k++) {
+				st->free_while_async_pending = 0;
+				st->fail_malloc_after = k;
+				CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == -ENOMEM);
+				st->fail_malloc_after = -1;
+				CHECK(st->active_allocs == base_allocs);
+				CHECK(st->free_while_async_pending == 0);
+				CHECK(st->pending_async_ops == 0);
+			}
+			for (int k = 0; k < 18; k++) {
+				st->free_while_async_pending = 0;
+				st->fail_memcpy_after = k;
+				CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == -EIO);
+				st->fail_memcpy_after = -1;
+				CHECK(st->active_allocs == base_allocs);
+				CHECK(st->free_while_async_pending == 0);
+				CHECK(st->pending_async_ops == 0);
+			}
+
+			/* Reload cleanly and execute both layer 0 (switch_mlp) & layer 1 (StackedExperts) */
+			CHECK(worker->load_model(*store, mcfg, 0u, 2u, false, false, es) == 0);
+			CHECK(worker->alloc_state(32u) == 0);
+
+			cinder_metal_ctx_t *mctx = nullptr;
+			cinder_metal_buf_t *shared = nullptr;
+			CHECK(cinder_metal_ctx_create(&mctx) == 0);
+			CHECK(cinder_metal_hip_alloc(mctx, worker->hip_alloc_fns(), 65536u,
+						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct cinder_metal_buf_info bi{};
+			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			MoeRouteHeader hdr{};
+			hdr.n_tokens = 2u;
+			hdr.top_k    = mcfg.n_experts_used;
+			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
+
+			const int launches_before = st->launch_count;
+			CHECK(worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
+			CHECK(worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
+			CHECK(st->launch_count > launches_before);
+
+			CHECK(cinder_metal_buf_destroy(shared) == 0);
+			cinder_metal_ctx_destroy(mctx);
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
 }
 
 void run_tests(const std::string &mock_lib_path)
@@ -1964,10 +2865,14 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(get_state()->active_allocs == 0);
 	}
 
+	/* 13. Direct HipQuantRegistry vtable/dispatch + native 3-plane MLX Affine HipBackend tests */
+	test_hip_quant_registry();
+	test_hip_mlx_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
-	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/paged-kv/zero-leak checks passed\n");
+	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/paged-kv/mlx-3plane/zero-leak checks passed\n");
 }
 
 } /* namespace */
