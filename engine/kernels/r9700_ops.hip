@@ -125,7 +125,7 @@ __device__ __forceinline__ void kv_pack_group32(uint32_t     kv_type,
 				amax = a;
 		}
 		const float d  = amax / 127.0f;
-		const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+		const float id = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
 		write_u16_le(dst, f32_to_f16_bits(d));
 		int8_t *qs = reinterpret_cast<int8_t *>(dst + 2u);
 		for (uint32_t j = 0u; j < 32u; j++) {
@@ -154,7 +154,7 @@ __device__ __forceinline__ void kv_pack_group32(uint32_t     kv_type,
 			}
 		}
 		const float d  = amax_signed / -8.0f;
-		const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+		const float id = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
 		write_u16_le(dst, f32_to_f16_bits(d));
 		uint8_t *qs = dst + 2u;
 		for (uint32_t j = 0u; j < 16u; j++) {
@@ -2204,32 +2204,6 @@ extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_
 	v_cache[dst] = f32_to_f16_bits(v_in[gid]);
 }
 
-extern "C" __global__ __launch_bounds__(256) void kv_cache_write_batched(const float    *k_in,
-						  const float    *v_in,
-						  uint16_t       *k_cache,
-						  uint16_t       *v_cache,
-						  const uint32_t *slot_ids,
-						  const uint32_t *positions,
-						  uint64_t        kv_slot_elems,
-						  uint32_t        n_items,
-						  uint32_t        n_kv_heads,
-						  uint32_t        head_dim)
-{
-	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
-	const uint32_t stride = n_kv_heads * head_dim;
-	const uint32_t total  = n_items * stride;
-	if (gid >= total)
-		return;
-
-	const uint32_t t   = gid / stride;
-	const uint32_t rem = gid % stride;
-	const uint64_t dst = static_cast<uint64_t>(slot_ids[t]) * kv_slot_elems +
-			     static_cast<uint64_t>(positions[t]) * static_cast<uint64_t>(stride) +
-			     static_cast<uint64_t>(rem);
-	k_cache[dst] = f32_to_f16_bits(k_in[gid]);
-	v_cache[dst] = f32_to_f16_bits(v_in[gid]);
-}
-
 /* -------------------------------------------------------------------------- */
 /* 5. gqa_attention: causal GQA over FP16 KV cache + optional sigmoid(gate)   */
 /*    Grid: (n_heads, n_tokens, 1), Block: (128, 1, 1) (4 wave32 warps)       */
@@ -2360,36 +2334,6 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention(const float    *
 	gqa_attention_head(q, k_cache, v_cache, gate, out, sh_o, sh_m, sh_l,
 			   h, t, pos + t + 1u, n_heads, n_kv_heads, head_dim,
 			   has_output_gate, scale);
-}
-
-extern "C" __global__ __launch_bounds__(128) void gqa_attention_batched(const float    *q,
-						 const uint16_t *k_cache,
-						 const uint16_t *v_cache,
-						 const float    *gate,
-						 float          *out,
-						 const uint32_t *slot_ids,
-						 const uint32_t *positions,
-						 uint64_t        kv_slot_elems,
-						 uint32_t        n_items,
-						 uint32_t        n_heads,
-						 uint32_t        n_kv_heads,
-						 uint32_t        head_dim,
-						 uint32_t        has_output_gate,
-						 float           scale)
-{
-	const uint32_t h = blockIdx.x;
-	const uint32_t t = blockIdx.y;
-	if (h >= n_heads || t >= n_items)
-		return;
-
-	extern __shared__ float sh_o[];
-	__shared__ float sh_m[8];
-	__shared__ float sh_l[8];
-
-	const uint64_t slot_base = static_cast<uint64_t>(slot_ids[t]) * kv_slot_elems;
-	gqa_attention_head(q, k_cache + slot_base, v_cache + slot_base, gate, out,
-			   sh_o, sh_m, sh_l, h, t, positions[t] + 1u,
-			   n_heads, n_kv_heads, head_dim, has_output_gate, scale);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2615,8 +2559,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 		return;
 
 	extern __shared__ float sh_o[];
-	__shared__ float sh_m[8];
-	__shared__ float sh_l[8];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
 
 	const uint32_t tid        = threadIdx.x;
 	const uint32_t tg_size    = blockDim.x;
@@ -2681,7 +2625,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	const uint32_t h     = blockIdx.x;
 	const uint32_t t     = blockIdx.y;
 	const uint32_t split = blockIdx.z;
-	if (h >= n_heads || t >= n_items || split >= n_splits)
+	if (h >= n_heads || t >= n_items || n_splits == 0u || n_splits > 32u || split >= n_splits)
 		return;
 
 	const uint32_t tid     = threadIdx.x;
@@ -2708,8 +2652,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	}
 
 	extern __shared__ float sh_o[];
-	__shared__ float sh_m[8];
-	__shared__ float sh_l[8];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
 
 	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
 	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
@@ -2756,12 +2700,12 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 {
 	const uint32_t h = blockIdx.x;
 	const uint32_t t = blockIdx.y;
-	if (h >= n_heads || t >= n_items)
+	if (h >= n_heads || t >= n_items || n_splits == 0u || n_splits > 32u)
 		return;
 
 	const uint32_t tid     = threadIdx.x;
 	const uint32_t tg_size = blockDim.x;
-	const uint32_t ns      = (n_splits <= 32u) ? n_splits : 32u;
+	const uint32_t ns      = n_splits;
 
 	__shared__ float sh_m[32];
 	__shared__ float sh_l[32];
@@ -4170,8 +4114,8 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 			my_o[i] = fmaf(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
 	}
 
-	__shared__ float sh_m[8];
-	__shared__ float sh_l[8];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
 	if (lane == 0u) {
 		sh_m[warp] = m_sg;
 		sh_l[warp] = l_sg;
@@ -4188,7 +4132,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_sparse(const flo
 	}
 
 	float l_global = 0.0f;
-	float sg_scale[8];
+	float sg_scale[4];
 	for (uint32_t k = 0u; k < n_warps; k++) {
 		if (sh_l[k] > 0.0f) {
 			const float w = expf(sh_m[k] - m_global);
