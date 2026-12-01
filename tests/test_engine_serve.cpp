@@ -1747,6 +1747,104 @@ void test_batched_backpressure_and_queued_cancel(const fs::path &model_dir)
 	std::printf("[PASS] batched_backpressure_and_queued_cancel (max_batch=2 max_queue=2 503/metrics/queued-cancel)\n");
 }
 
+void test_batched_stop_under_active_load(const fs::path &model_dir)
+{
+	ServerOptions sopts;
+	sopts.host                      = "127.0.0.1";
+	sopts.port                      = 0u;
+	sopts.model_alias               = "stop-load-qwen35";
+	sopts.max_queue                 = 8u;
+	sopts.engine.mode               = ExecMode::SingleCpu;
+	sopts.engine.model_path         = model_dir.string();
+	sopts.engine.context_len        = 2048u;
+	sopts.engine.prefill_chunk      = 4u;
+	sopts.engine.max_tokens         = 16u;
+	sopts.engine.max_batch_size     = 4u;
+	sopts.engine.prefix_cache_slots = 0u;
+	sopts.reasoning_format          = ReasoningFormat::None;
+
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(sopts, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+
+	auto parse_metric_u64 = [&](const char *metric_name) -> uint64_t {
+		std::string m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		std::string key = std::string("\n") + metric_name + " ";
+		size_t p = m.find(key);
+		if (p == std::string::npos)
+			return 0u;
+		return std::strtoull(m.c_str() + p + key.size(), nullptr, 10);
+	};
+
+	std::string body =
+		R"({"model":"stop-load-qwen35","messages":[{"role":"user","content":"abc"}],"max_tokens":1500,"temperature":0,"stream":true})";
+	std::string req_str =
+		"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+		std::to_string(body.size()) + "\r\n\r\n" + body;
+
+	/* Launch 6 concurrent streaming clients (4 active batch slots + 2 queued waiters) */
+	constexpr size_t kClients = 6u;
+	std::vector<std::thread> clients;
+	std::atomic<size_t> connected{0u};
+	std::atomic<bool> go{false};
+	for (size_t i = 0u; i < kClients; i++) {
+		clients.emplace_back([&]() {
+			int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+			if (fd < 0)
+				return;
+			struct sockaddr_in sa{};
+			sa.sin_family = AF_INET;
+			sa.sin_port   = htons(port);
+			inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+			if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+				::close(fd);
+				return;
+			}
+			connected.fetch_add(1u, std::memory_order_release);
+			while (!go.load(std::memory_order_acquire))
+				usleep(100);
+			(void)::send(fd, req_str.data(), req_str.size(), 0);
+			char buf[4096];
+			for (;;) {
+				ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+			}
+			::close(fd);
+		});
+	}
+
+	while (connected.load(std::memory_order_acquire) < kClients)
+		usleep(200);
+	go.store(true, std::memory_order_release);
+
+	/* Wait until all 4 batch slots are active and >=1 waiter is queued */
+	bool saw_loaded = false;
+	for (int w = 0; w < 600; w++) {
+		if (parse_metric_u64("cinder_serve_batch_size") == 4u &&
+		    parse_metric_u64("cinder_serve_queued_requests") >= 1u) {
+			saw_loaded = true;
+			break;
+		}
+		usleep(500);
+	}
+	CHECK(saw_loaded, "expected 4 active batch slots + >=1 queued waiter before stop()");
+
+	auto t0 = std::chrono::steady_clock::now();
+	srv.stop();
+	auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - t0).count();
+
+	for (auto &t : clients)
+		t.join();
+
+	CHECK(!srv.is_ready(), "stopped multi-slot server must not report is_ready()");
+	CHECK(stop_ms < 2000, "CinderServer::stop() under active 4-slot load + queued waiters took >= 2s");
+	std::printf("[PASS] batched_stop_under_active_load (4 active + 2 queued drained in %lld ms)\n",
+		    static_cast<long long>(stop_ms));
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1772,6 +1870,7 @@ int main(int argc, char **argv)
 	test_utf8_streaming_no_stop(tmp_dir);
 	test_loopback_concurrent_batch_sse(q35_dir, cpu_only);
 	test_batched_backpressure_and_queued_cancel(q35_dir);
+	test_batched_stop_under_active_load(q35_dir);
 
 	fs::remove_all(tmp_dir);
 

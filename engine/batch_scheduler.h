@@ -110,8 +110,11 @@ private:
 	void update_status_gauges(bool has_external_waiters = false);
 	uint32_t count_active_slots() const;
 	bool pending_empty() const;
+	bool is_solo_spec_ready(bool has_external_waiters, bool require_decoding = true) const;
+	bool should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const;
 
 	void sweep_cancelled();
+	uint32_t try_restore_slot_prefix(SlotCtx &slot, bool solo_spec);
 	void admit_pending(bool has_external_waiters);
 	void finish_slot(uint32_t slot_id, int rc, const std::string &err_msg);
 	void emit_token(SlotCtx &slot, int32_t tok_id);
@@ -121,8 +124,21 @@ private:
 	void disable_spec_history_mode(SlotCtx &slot);
 	void transition_slot0_from_spec(SlotCtx &slot);
 
+	int run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n);
+	int arm_solo_spec_slot0(SlotCtx &slot, std::string *err);
 	int run_prefill_chunk(SlotCtx &slot, std::string *err);
 	int run_decode_batch(const std::vector<uint32_t> &dec_slots, std::string *err);
+	void verify_speculative_drafts(SlotCtx &slot,
+				       const std::vector<int32_t> &verify_tokens,
+				       uint32_t K,
+				       bool stochastic,
+				       uint32_t &out_n_accepted,
+				       int32_t &out_bonus_tok);
+	int commit_speculative_round_state(SlotCtx &slot,
+					   const std::vector<int32_t> &verify_tokens,
+					   uint32_t K,
+					   uint32_t commit_idx,
+					   std::string *err);
 	int run_speculative_round_slot0(SlotCtx &slot, std::string *err);
 
 	int run_expert_split_layers(const BatchItem *items, uint32_t slot_id,

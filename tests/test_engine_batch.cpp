@@ -3090,7 +3090,76 @@ void test_batcher_sampling_and_boundaries(bool cpu_only)
 		      "prompt_len == context_len must not be cached in PrefixCache");
 	}
 
-	std::printf("[PASS] batcher_sampling_and_boundaries (%s): subnorm/NaN/stop/max0/full-ctx ok\n",
+	/* 5. Stochastic top_k/top_p multi-slot parity with independent per-slot seeds */
+	{
+		const std::vector<std::vector<int32_t>> sprompts = {
+			{3, 7, 11},
+			{3, 7, 11},       /* identical prompt, distinct seed -> verifies per-slot RNG isolation */
+			{5, 13, 19, 23},
+			{2, 4, 6, 8, 10},
+		};
+		const uint64_t seeds[4] = {101u, 202u, 303u, 404u};
+		constexpr float    kTemp = 0.85f;
+		constexpr int32_t  kTopK = 12;
+		constexpr float    kTopP = 0.90f;
+		constexpr uint32_t kGen  = 6u;
+
+		/* Ground-truth independent single-slot stochastic runs */
+		std::vector<std::vector<int32_t>> ref_stoch(4u);
+		{
+			EngineOptions ro = opts;
+			ro.max_batch_size     = 1u;
+			ro.prefix_cache_slots = 0u;
+			DualGpuEngine reng;
+			CHECK(reng.init(ro, &err) == 0, err.c_str());
+			for (size_t i = 0u; i < 4u; i++) {
+				GenerateRequest gr{};
+				gr.prompt_ids  = sprompts[i];
+				gr.max_tokens  = kGen;
+				gr.temperature = kTemp;
+				gr.top_k       = kTopK;
+				gr.top_p       = kTopP;
+				gr.seed        = seeds[i];
+				gr.has_seed    = true;
+				RunStats rst{};
+				CHECK(reng.generate(gr, rst, nullptr, &err) == 0, err.c_str());
+				ref_stoch[i] = rst.generated_ids;
+			}
+		}
+
+		eng.clear_prefix_cache();
+		std::vector<std::vector<int32_t>> got_stoch(4u);
+		std::vector<bool> done_s(4u, false);
+		std::vector<int> rcs_s(4u, -1);
+		for (size_t i = 0u; i < 4u; i++) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids  = sprompts[i];
+			item.req.max_tokens  = kGen;
+			item.req.temperature = kTemp;
+			item.req.top_k       = kTopK;
+			item.req.top_p       = kTopP;
+			item.req.seed        = seeds[i];
+			item.req.has_seed    = true;
+			item.on_done = [&, i](int rc, const RunStats &st, const std::string &) {
+				rcs_s[i]     = rc;
+				got_stoch[i] = st.generated_ids;
+				done_s[i]    = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0, "stoch batch submit");
+		}
+		uint32_t g = 0u;
+		while (eng.step_batch(&err) && g++ < 256u) {}
+		CHECK(g < 256u, "stoch batch drain");
+		for (size_t i = 0u; i < 4u; i++) {
+			CHECK(done_s[i] && rcs_s[i] == 0, "stoch batch item rc");
+			CHECK(got_stoch[i] == ref_stoch[i],
+			      "stochastic top_k/top_p batched tokens must match independent per-slot seeded ref");
+		}
+		CHECK(got_stoch[0] != got_stoch[1],
+		      "distinct per-slot seeds on identical prompt must produce independent stochastic draws");
+	}
+
+	std::printf("[PASS] batcher_sampling_and_boundaries (%s): subnorm/NaN/stop/max0/full-ctx/stoch-seeds ok\n",
 		    cpu_only ? "cpu" : "metal");
 }
 

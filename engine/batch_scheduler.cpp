@@ -274,6 +274,26 @@ bool ContinuousBatcher::has_work() const
 	return !pending_empty();
 }
 
+bool ContinuousBatcher::is_solo_spec_ready(bool has_external_waiters, bool require_decoding) const
+{
+	if (eng_.opts_.mode != ExecMode::Speculative || count_active_slots() != 1u)
+		return false;
+	const auto &s0 = *slots_[0];
+	const bool state_ok = require_decoding
+				      ? (s0.state == SlotState::Decoding)
+				      : (s0.state != SlotState::Empty);
+	return state_ok && s0.speculative_eligible && !has_external_waiters && pending_empty();
+}
+
+bool ContinuousBatcher::should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const
+{
+	return eng_.tok_.is_eos(tok_id) ||
+	       slot.stats.generated_tokens >= slot.item.req.max_tokens ||
+	       (check_context && slot.pos >= eng_.opts_.context_len) ||
+	       slot.stats.stopped_by_sequence ||
+	       is_req_cancelled(slot.item.req);
+}
+
 void ContinuousBatcher::update_status_gauges(bool has_external_waiters)
 {
 	uint32_t act = 0u, dec = 0u, pf = 0u;
@@ -289,11 +309,8 @@ void ContinuousBatcher::update_status_gauges(bool has_external_waiters)
 	active_slots_.store(act, std::memory_order_relaxed);
 	decoding_slots_.store(dec, std::memory_order_relaxed);
 	prefilling_slots_.store(pf, std::memory_order_relaxed);
-	const bool spec_on = (eng_.opts_.mode == ExecMode::Speculative &&
-			      act == 1u && slots_[0]->state != SlotState::Empty &&
-			      slots_[0]->speculative_eligible &&
-			      !has_external_waiters && pending_empty());
-	spec_mode_active_.store(spec_on, std::memory_order_relaxed);
+	spec_mode_active_.store(is_solo_spec_ready(has_external_waiters, /*require_decoding=*/false),
+				std::memory_order_relaxed);
 }
 
 void ContinuousBatcher::disable_spec_history_mode(SlotCtx &slot)
@@ -470,6 +487,80 @@ void ContinuousBatcher::sweep_cancelled()
 	}
 }
 
+uint32_t ContinuousBatcher::try_restore_slot_prefix(SlotCtx &slot, bool solo_spec)
+{
+	if (!eng_.prefix_cache_ || !eng_.prefix_cache_->enabled() ||
+	    eng_.opts_.mode == ExecMode::PrefillDecode) {
+		return 0u;
+	}
+
+	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool is_hybrid = has_recurrent_state(eng_.cfg_) ||
+			       is_mtp_spec ||
+			       (solo_spec &&
+				eng_.opts_.draft_mode == DraftMode::External &&
+				has_recurrent_state(eng_.draft_cfg_));
+	const bool require_sec = solo_spec || (eng_.opts_.mode == ExecMode::LayerSplit);
+
+	uint32_t cached_len = 0u;
+	std::shared_ptr<const PrefixCacheEntry> hit = eng_.prefix_cache_->find_best_match(
+		slot.item.req.prompt_ids, is_hybrid, cached_len, require_sec);
+	if (!hit || cached_len == 0u) {
+		eng_.prefix_cache_->record_miss();
+		return 0u;
+	}
+
+	const size_t expected_h_row_bytes =
+		static_cast<size_t>(eng_.cfg_.residual_dim()) *
+		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
+	if ((require_sec && hit->secondary_snap.empty()) ||
+	    (is_mtp_spec && hit->secondary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
+		eng_.prefix_cache_->record_miss();
+		return 0u;
+	}
+
+	int rrc = eng_.primary_->bind_thread();
+	if (rrc == 0)
+		rrc = eng_.primary_->restore_state_snapshot_slot(slot.id, hit->primary_snap, cached_len);
+
+	if (rrc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+		rrc = eng_.secondary_->bind_thread();
+		if (rrc == 0)
+			rrc = eng_.secondary_->restore_state_snapshot_slot(slot.id, hit->secondary_snap, cached_len);
+	} else if (rrc == 0 && solo_spec && eng_.secondary_) {
+		rrc = eng_.secondary_->bind_thread();
+		if (rrc == 0)
+			rrc = eng_.secondary_->restore_state_snapshot_slot(0u, hit->secondary_snap, cached_len);
+		if (rrc == 0 && is_mtp_spec && eng_.shared_) {
+			struct cinder_metal_buf_info bi{};
+			rrc = cinder_metal_buf_get_info(eng_.shared_, &bi);
+			if (rrc == 0 && (!bi.cpu_ptr || bi.size < expected_h_row_bytes))
+				rrc = -EIO;
+			if (rrc == 0) {
+				std::memcpy(bi.cpu_ptr,
+					    hit->secondary_snap.mtp_boundary_h.data(),
+					    expected_h_row_bytes);
+				rrc = sync_shared_direction(eng_.shared_, BackendKind::Cpu,
+							    eng_.secondary_->kind(),
+							    0u, expected_h_row_bytes);
+			}
+			if (rrc == 0) {
+				slot.mtp_has_prev_h  = true;
+				slot.mtp_prefilled_h = true;
+			}
+		}
+	}
+
+	if (rrc != 0) {
+		eng_.prefix_cache_->record_miss();
+		return 0u;
+	}
+	eng_.prefix_cache_->record_hit(hit, cached_len);
+	slot.stats.prefix_cache_hit     = true;
+	slot.stats.cached_prompt_tokens = cached_len;
+	return cached_len;
+}
+
 void ContinuousBatcher::admit_pending(bool has_external_waiters)
 {
 	for (;;) {
@@ -545,87 +636,7 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 			slot.stats.expert_split_count = eng_.resolved_hip_experts_;
 		slot.speculative_eligible = solo_spec;
 
-		/* PrefixCache lookup & per-slot restore */
-		uint32_t cached_len = 0u;
-		if (eng_.prefix_cache_ && eng_.prefix_cache_->enabled() &&
-		    eng_.opts_.mode != ExecMode::PrefillDecode) {
-			const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
-			const bool is_hybrid = has_recurrent_state(eng_.cfg_) ||
-					       is_mtp_spec ||
-					       (solo_spec &&
-					        eng_.opts_.draft_mode == DraftMode::External &&
-					        has_recurrent_state(eng_.draft_cfg_));
-			const bool require_sec = solo_spec || (eng_.opts_.mode == ExecMode::LayerSplit);
-			std::shared_ptr<const PrefixCacheEntry> hit = eng_.prefix_cache_->find_best_match(
-				slot.item.req.prompt_ids, is_hybrid, cached_len, require_sec);
-			if (hit && cached_len > 0u) {
-				const size_t expected_h_row_bytes =
-					static_cast<size_t>(eng_.cfg_.residual_dim()) *
-					(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
-				bool ok = true;
-				if (solo_spec && hit->secondary_snap.empty()) {
-					/* Require paired draft/MTP snapshot when running solo speculative */
-					ok = false;
-				}
-				if (ok && is_mtp_spec &&
-				    hit->secondary_snap.mtp_boundary_h.size() != expected_h_row_bytes) {
-					ok = false;
-				}
-				if (ok && eng_.opts_.mode == ExecMode::LayerSplit && hit->secondary_snap.empty()) {
-					ok = false;
-				}
-				if (ok) {
-					int rrc = eng_.primary_->bind_thread();
-					if (rrc == 0)
-						rrc = eng_.primary_->restore_state_snapshot_slot(
-							free_sid, hit->primary_snap, cached_len);
-					if (rrc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
-						rrc = eng_.secondary_->bind_thread();
-						if (rrc == 0)
-							rrc = eng_.secondary_->restore_state_snapshot_slot(
-								free_sid, hit->secondary_snap, cached_len);
-					} else if (rrc == 0 && solo_spec && eng_.secondary_) {
-						rrc = eng_.secondary_->bind_thread();
-						if (rrc == 0)
-							rrc = eng_.secondary_->restore_state_snapshot_slot(
-								0u, hit->secondary_snap, cached_len);
-						if (rrc == 0 && is_mtp_spec && eng_.shared_) {
-							struct cinder_metal_buf_info bi{};
-							rrc = cinder_metal_buf_get_info(eng_.shared_, &bi);
-							if (rrc == 0 && (!bi.cpu_ptr || bi.size < expected_h_row_bytes))
-								rrc = -EIO;
-							if (rrc == 0) {
-								std::memcpy(bi.cpu_ptr,
-									    hit->secondary_snap.mtp_boundary_h.data(),
-									    expected_h_row_bytes);
-								rrc = sync_shared_direction(
-									eng_.shared_, BackendKind::Cpu,
-									eng_.secondary_->kind(),
-									0u, expected_h_row_bytes);
-							}
-							if (rrc == 0) {
-								slot.mtp_has_prev_h  = true;
-								slot.mtp_prefilled_h = true;
-							}
-						}
-					}
-					if (rrc == 0) {
-						eng_.prefix_cache_->record_hit(hit, cached_len);
-						slot.stats.prefix_cache_hit     = true;
-						slot.stats.cached_prompt_tokens = cached_len;
-					} else {
-						eng_.prefix_cache_->record_miss();
-						cached_len = 0u;
-					}
-				} else {
-					eng_.prefix_cache_->record_miss();
-					cached_len = 0u;
-				}
-			} else {
-				eng_.prefix_cache_->record_miss();
-			}
-		}
-
+		const uint32_t cached_len = try_restore_slot_prefix(slot, solo_spec);
 		if (cached_len == 0u) {
 			if (eng_.primary_->bind_thread() == 0)
 				eng_.primary_->reset_slot(free_sid);
@@ -794,6 +805,111 @@ int ContinuousBatcher::run_expert_split_layers(const BatchItem *items,
 	return 0;
 }
 
+int ContinuousBatcher::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n)
+{
+	const auto &prompt_ids = slot.item.req.prompt_ids;
+	struct cinder_metal_buf_info pf_info{};
+	int rc = cinder_metal_buf_get_info(eng_.shared_, &pf_info);
+	if (rc == 0 && !pf_info.cpu_ptr)
+		rc = -EIO;
+	const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
+	const size_t dst_off     = slot.mtp_has_prev_h ? h_row_bytes : 0u;
+	if (rc == 0)
+		rc = eng_.primary_->export_mtp_hidden(eng_.shared_, dst_off, n, eng_.opts_.wire_f32);
+	if (rc == 0)
+		rc = eng_.primary_->sync();
+	if (rc == 0)
+		rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(),
+					   eng_.secondary_->kind(),
+					   dst_off, static_cast<size_t>(n) * h_row_bytes);
+	if (rc == 0) {
+		const uint32_t mtp_n = slot.mtp_has_prev_h ? n : (n > 1u ? (n - 1u) : 0u);
+		if (mtp_n > 0u) {
+			const uint32_t mtp_pos  = slot.mtp_has_prev_h ? (p - 1u) : p;
+			const int32_t *mtp_toks = slot.mtp_has_prev_h
+						  ? (prompt_ids.data() + p)
+						  : (prompt_ids.data() + p + 1u);
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0)
+				rc = eng_.secondary_->run_mtp_step(
+					mtp_toks, mtp_pos, mtp_n,
+					eng_.shared_, 0u, eng_.opts_.wire_f32,
+					nullptr);
+			if (rc == 0)
+				rc = eng_.secondary_->sync();
+		}
+	}
+	if (rc != 0)
+		return rc;
+
+	const size_t last_row_off = dst_off + static_cast<size_t>(n - 1u) * h_row_bytes;
+	if (last_row_off > 0u) {
+		if (eng_.primary_->kind() == BackendKind::Metal &&
+		    eng_.secondary_->kind() == BackendKind::Metal &&
+		    !pf_info.is_zero_copy) {
+			rc = cinder_metal_buf_sync_to_r9700(eng_.shared_, last_row_off, h_row_bytes);
+		}
+		if (rc == 0) {
+			std::memmove(pf_info.cpu_ptr,
+				     static_cast<const uint8_t *>(pf_info.cpu_ptr) + last_row_off,
+				     h_row_bytes);
+			rc = sync_shared_direction(eng_.shared_, BackendKind::Cpu,
+						   eng_.secondary_->kind(),
+						   0u, h_row_bytes);
+		}
+	}
+	if (rc == 0) {
+		slot.mtp_has_prev_h   = true;
+		slot.mtp_prefilled_h  = true;
+		slot.cur_mtp_h_offset = 0u;
+	}
+	return rc;
+}
+
+int ContinuousBatcher::arm_solo_spec_slot0(SlotCtx &slot, std::string *err)
+{
+	const bool is_mtp = (eng_.opts_.draft_mode == DraftMode::Mtp);
+	const uint32_t hist_slots = eng_.opts_.draft_tokens + 1u;
+	if (eng_.primary_->bind_thread() == 0 &&
+	    eng_.primary_->set_recurrent_history_mode(true, hist_slots) == 0) {
+		slot.target_zero_replay = true;
+	}
+	if (!is_mtp && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0 &&
+		    eng_.secondary_->set_recurrent_history_mode(true, hist_slots) == 0) {
+			slot.draft_zero_replay = true;
+		}
+		slot.stats.spec_zero_replay = slot.target_zero_replay && slot.draft_zero_replay;
+	} else {
+		slot.stats.spec_zero_replay = slot.target_zero_replay;
+	}
+
+	if (is_mtp && !slot.mtp_prefilled_h && eng_.secondary_) {
+		const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+		const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
+		const auto th0 = SteadyClock::now();
+		int mrc = eng_.primary_->bind_thread();
+		if (mrc == 0)
+			mrc = eng_.primary_->export_mtp_hidden(eng_.shared_, 0u, 1u, eng_.opts_.wire_f32);
+		if (mrc == 0)
+			mrc = eng_.primary_->sync();
+		if (mrc == 0)
+			mrc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(),
+						    eng_.secondary_->kind(), 0u, h_row_bytes);
+		const auto th1 = SteadyClock::now();
+		slot.stats.handoff_total_us += elapsed_us(th0, th1);
+		slot.stats.handoff_count++;
+		if (mrc != 0) {
+			set_err(err, "batcher MTP initial export_mtp_hidden failed");
+			return mrc;
+		}
+		slot.mtp_has_prev_h   = true;
+		slot.cur_mtp_h_offset = 0u;
+	}
+	return 0;
+}
+
 int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 {
 	const auto &prompt_ids = slot.item.req.prompt_ids;
@@ -881,62 +997,7 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 
 		if (rc == 0 && slot.speculative_eligible && slot.id == 0u && eng_.secondary_) {
 			if (is_mtp) {
-				struct cinder_metal_buf_info pf_info{};
-				rc = cinder_metal_buf_get_info(eng_.shared_, &pf_info);
-				if (rc == 0 && !pf_info.cpu_ptr)
-					rc = -EIO;
-				const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-				const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
-				const size_t dst_off     = slot.mtp_has_prev_h ? h_row_bytes : 0u;
-				if (rc == 0)
-					rc = eng_.primary_->export_mtp_hidden(eng_.shared_, dst_off, n, eng_.opts_.wire_f32);
-				if (rc == 0)
-					rc = eng_.primary_->sync();
-				if (rc == 0)
-					rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(),
-								   eng_.secondary_->kind(),
-								   dst_off, static_cast<size_t>(n) * h_row_bytes);
-				if (rc == 0) {
-					const uint32_t mtp_n = slot.mtp_has_prev_h ? n : (n > 1u ? (n - 1u) : 0u);
-					if (mtp_n > 0u) {
-						const uint32_t mtp_pos = slot.mtp_has_prev_h ? (p - 1u) : p;
-						const int32_t *mtp_toks = slot.mtp_has_prev_h
-									  ? (prompt_ids.data() + p)
-									  : (prompt_ids.data() + p + 1u);
-						rc = eng_.secondary_->bind_thread();
-						if (rc == 0)
-							rc = eng_.secondary_->run_mtp_step(
-								mtp_toks, mtp_pos, mtp_n,
-								eng_.shared_, 0u, eng_.opts_.wire_f32,
-								nullptr);
-						if (rc == 0)
-							rc = eng_.secondary_->sync();
-					}
-				}
-				if (rc == 0) {
-					const size_t last_row_off = dst_off + static_cast<size_t>(n - 1u) * h_row_bytes;
-					if (last_row_off > 0u) {
-						if (eng_.primary_->kind() == BackendKind::Metal &&
-						    eng_.secondary_->kind() == BackendKind::Metal &&
-						    !pf_info.is_zero_copy) {
-							rc = cinder_metal_buf_sync_to_r9700(
-								eng_.shared_, last_row_off, h_row_bytes);
-						}
-						if (rc == 0) {
-							std::memmove(pf_info.cpu_ptr,
-								     static_cast<const uint8_t *>(pf_info.cpu_ptr) + last_row_off,
-								     h_row_bytes);
-							rc = sync_shared_direction(eng_.shared_, BackendKind::Cpu,
-										   eng_.secondary_->kind(),
-										   0u, h_row_bytes);
-						}
-					}
-					if (rc == 0) {
-						slot.mtp_has_prev_h   = true;
-						slot.mtp_prefilled_h  = true;
-						slot.cur_mtp_h_offset = 0u;
-					}
-				}
+				rc = run_mtp_prefill_chunk(slot, p, n);
 			} else {
 				/* External draft prefill for same chunk on slot 0 */
 				rc = eng_.primary_->sync();
@@ -987,8 +1048,7 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 	if (eng_.opts_.dump_logits)
 		slot.stats.last_logits.assign(batch_logits_.begin(), batch_logits_.begin() + V);
 
-	const uint32_t max_tokens = slot.item.req.max_tokens;
-	if (max_tokens == 0u) {
+	if (slot.item.req.max_tokens == 0u) {
 		save_slot_checkpoint(slot, slot.pos, slot.speculative_eligible, slot.cur_mtp_h_offset);
 		finish_slot(slot.id, 0, "");
 		return 0;
@@ -998,11 +1058,7 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 	emit_token(slot, first_tok);
 	slot.cur_tok = first_tok;
 
-	if (eng_.tok_.is_eos(first_tok) ||
-	    slot.stats.generated_tokens >= max_tokens ||
-	    slot.pos >= eng_.opts_.context_len ||
-	    slot.stats.stopped_by_sequence ||
-	    is_req_cancelled(slot.item.req)) {
+	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
 		if (is_req_cancelled(slot.item.req))
 			slot.stats.cancelled = true;
 		else if (!slot.stats.stopped_by_sequence)
@@ -1011,51 +1067,193 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 		return 0;
 	}
 
-	/* If solo speculative on slot 0, arm zero-replay history ring & initial MTP hidden */
 	if (slot.speculative_eligible && slot.id == 0u && eng_.opts_.mode == ExecMode::Speculative) {
-		const uint32_t hist_slots = eng_.opts_.draft_tokens + 1u;
-		if (eng_.primary_->bind_thread() == 0 &&
-		    eng_.primary_->set_recurrent_history_mode(true, hist_slots) == 0) {
-			slot.target_zero_replay = true;
-		}
-		if (!is_mtp && eng_.secondary_) {
-			if (eng_.secondary_->bind_thread() == 0 &&
-			    eng_.secondary_->set_recurrent_history_mode(true, hist_slots) == 0) {
-				slot.draft_zero_replay = true;
-			}
-			slot.stats.spec_zero_replay = slot.target_zero_replay && slot.draft_zero_replay;
-		} else {
-			slot.stats.spec_zero_replay = slot.target_zero_replay;
-		}
-
-		if (is_mtp && !slot.mtp_prefilled_h && eng_.secondary_) {
-			const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-			const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
-			const auto th0 = SteadyClock::now();
-			int mrc = eng_.primary_->bind_thread();
-			if (mrc == 0)
-				mrc = eng_.primary_->export_mtp_hidden(eng_.shared_, 0u, 1u, eng_.opts_.wire_f32);
-			if (mrc == 0)
-				mrc = eng_.primary_->sync();
-			if (mrc == 0)
-				mrc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(),
-							    eng_.secondary_->kind(), 0u, h_row_bytes);
-			const auto th1 = SteadyClock::now();
-			slot.stats.handoff_total_us += elapsed_us(th0, th1);
-			slot.stats.handoff_count++;
-			if (mrc != 0) {
-				set_err(err, "batcher MTP initial export_mtp_hidden failed");
-				return mrc;
-			}
-			slot.mtp_has_prev_h   = true;
-			slot.cur_mtp_h_offset = 0u;
-		}
+		int arm_rc = arm_solo_spec_slot0(slot, err);
+		if (arm_rc != 0)
+			return arm_rc;
 	}
 
 	slot.state         = SlotState::Decoding;
 	slot.decode_t0     = SteadyClock::now();
 	slot.decode_timing = true;
 	update_status_gauges();
+	return 0;
+}
+
+void ContinuousBatcher::verify_speculative_drafts(SlotCtx &slot,
+						  const std::vector<int32_t> &verify_tokens,
+						  uint32_t K,
+						  bool stochastic,
+						  uint32_t &out_n_accepted,
+						  int32_t &out_bonus_tok)
+{
+	const uint32_t V = eng_.cfg_.vocab_size;
+	out_n_accepted = 0u;
+	out_bonus_tok  = 0;
+	bool all_accepted = true;
+
+	for (uint32_t i = 0u; i < K; i++) {
+		const float *t_logits = verify_logits_.data() + static_cast<size_t>(i) * V;
+		const int32_t d_tok = verify_tokens[i + 1u];
+		if (!stochastic) {
+			const int32_t t_tok = argmax_token(t_logits, V);
+			if (t_tok == d_tok) {
+				out_n_accepted++;
+			} else {
+				out_bonus_tok = t_tok;
+				all_accepted = false;
+				break;
+			}
+		} else {
+			build_filtered_probs(t_logits, V, slot.eff_opts.temperature,
+					     slot.eff_opts.top_k, slot.eff_opts.top_p, target_p_);
+			const float px = target_p_[static_cast<size_t>(d_tok)];
+			const float qx = draft_probs_[i][static_cast<size_t>(d_tok)];
+			const float accept_prob = (qx > 0.0f) ? std::min(1.0f, px / qx)
+							      : (px > 0.0f ? 1.0f : 0.0f);
+			std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+			if (dist(slot.rng) < accept_prob) {
+				out_n_accepted++;
+			} else {
+				residual_p_.resize(V);
+				double rsum = 0.0;
+				for (uint32_t v = 0u; v < V; v++) {
+					float diff = target_p_[v] - draft_probs_[i][v];
+					float pos_d = diff > 0.0f ? diff : 0.0f;
+					residual_p_[v] = pos_d;
+					rsum += static_cast<double>(pos_d);
+				}
+				if (rsum > 0.0) {
+					const float inv = static_cast<float>(1.0 / rsum);
+					for (uint32_t v = 0u; v < V; v++)
+						residual_p_[v] *= inv;
+					out_bonus_tok = sample_from_probs(residual_p_, slot.rng);
+				} else {
+					out_bonus_tok = sample_from_probs(target_p_, slot.rng);
+				}
+				all_accepted = false;
+				break;
+			}
+		}
+	}
+
+	if (all_accepted) {
+		const float *last_t_logits = verify_logits_.data() + static_cast<size_t>(K) * V;
+		out_bonus_tok = sample_token(last_t_logits, V, slot.eff_opts, slot.rng);
+	}
+}
+
+int ContinuousBatcher::commit_speculative_round_state(SlotCtx &slot,
+						      const std::vector<int32_t> &verify_tokens,
+						      uint32_t K,
+						      uint32_t commit_idx,
+						      std::string *err)
+{
+	const bool is_mtp            = (eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool target_has_rec    = has_recurrent_state(eng_.cfg_);
+	const bool draft_has_rec     = !is_mtp && has_recurrent_state(eng_.draft_cfg_);
+	const uint32_t accepted_len  = commit_idx + 1u;
+	const size_t elem_bytes      = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t h_row_bytes     = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
+	int rc = 0;
+
+	if (is_mtp) {
+		const auto th0 = SteadyClock::now();
+		rc = eng_.primary_->bind_thread();
+		if (rc == 0)
+			rc = eng_.primary_->export_mtp_hidden(eng_.shared_, 0u, K + 1u, eng_.opts_.wire_f32);
+		if (rc == 0)
+			rc = eng_.primary_->sync();
+		if (rc == 0)
+			rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(), eng_.secondary_->kind(),
+						   0u, static_cast<size_t>(K + 1u) * h_row_bytes);
+		const auto th1 = SteadyClock::now();
+		slot.stats.handoff_total_us += elapsed_us(th0, th1);
+		slot.stats.handoff_count++;
+		if (rc != 0) {
+			set_err(err, "speculative MTP export_mtp_hidden failed");
+			return rc;
+		}
+		slot.cur_mtp_h_offset = static_cast<size_t>(commit_idx) * h_row_bytes;
+		slot.mtp_has_prev_h   = true;
+
+		/*
+		 * Refresh MTP KV slots [slot.pos .. slot.pos + commit_idx - 1] with
+		 * verified trunk hidden states (fixes n_accepted == K hole and chained drift).
+		 */
+		if (commit_idx > 0u) {
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0) {
+				rc = eng_.secondary_->run_mtp_step(
+					verify_tokens.data() + 1u, slot.pos, commit_idx,
+					eng_.shared_, 0u, eng_.opts_.wire_f32, nullptr);
+			}
+			if (rc == 0)
+				rc = eng_.secondary_->sync();
+			if (rc != 0) {
+				set_err(err, "speculative MTP KV refresh failed (" + std::to_string(rc) + ")");
+				return rc;
+			}
+		}
+	}
+
+	rc = eng_.primary_->bind_thread();
+	if (rc == 0) {
+		if (slot.target_zero_replay) {
+			rc = eng_.primary_->commit_recurrent_slot(commit_idx);
+		} else if (commit_idx < K && target_has_rec) {
+			rc = eng_.primary_->rollback_recurrent_state();
+			if (rc == 0 && eng_.cfg_.has_ple())
+				rc = eng_.primary_->set_ple_tokens(verify_tokens.data(), slot.pos, accepted_len);
+			if (rc == 0)
+				rc = eng_.primary_->embed_tokens(verify_tokens.data(), accepted_len);
+			if (rc == 0)
+				rc = eng_.primary_->run_layer_range(0u, eng_.cfg_.n_layers, slot.pos, accepted_len);
+			if (rc == 0)
+				rc = eng_.primary_->sync();
+		}
+	}
+	if (rc != 0) {
+		set_err(err, "speculative target state sync failed");
+		return rc;
+	}
+
+	if (!is_mtp) {
+		rc = eng_.secondary_->bind_thread();
+		if (rc == 0) {
+			if (commit_idx == K) {
+				if (slot.draft_zero_replay)
+					rc = eng_.secondary_->commit_recurrent_slot(K - 1u);
+				const int32_t last_d = verify_tokens[K];
+				if (rc == 0 && eng_.draft_cfg_.has_ple())
+					rc = eng_.secondary_->set_ple_tokens(&last_d, slot.pos + K, 1u);
+				if (rc == 0)
+					rc = eng_.secondary_->embed_tokens(&last_d, 1u);
+				if (rc == 0)
+					rc = eng_.secondary_->run_layer_range(0u, eng_.draft_cfg_.n_layers, slot.pos + K, 1u);
+				if (rc == 0 && slot.draft_zero_replay)
+					rc = eng_.secondary_->commit_recurrent_slot(0u);
+				if (rc == 0)
+					rc = eng_.secondary_->sync();
+			} else if (slot.draft_zero_replay) {
+				rc = eng_.secondary_->commit_recurrent_slot(commit_idx);
+			} else if (accepted_len < K && draft_has_rec) {
+				rc = eng_.secondary_->rollback_recurrent_state();
+				if (rc == 0 && eng_.draft_cfg_.has_ple())
+					rc = eng_.secondary_->set_ple_tokens(verify_tokens.data(), slot.pos, accepted_len);
+				if (rc == 0)
+					rc = eng_.secondary_->embed_tokens(verify_tokens.data(), accepted_len);
+				if (rc == 0)
+					rc = eng_.secondary_->run_layer_range(0u, eng_.draft_cfg_.n_layers, slot.pos, accepted_len);
+				if (rc == 0)
+					rc = eng_.secondary_->sync();
+			}
+		}
+		if (rc != 0) {
+			set_err(err, "speculative draft state sync failed");
+			return rc;
+		}
+	}
 	return 0;
 }
 
@@ -1080,13 +1278,8 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 		return run_decode_batch({0u}, err);
 	}
 
-	const bool target_has_rec = has_recurrent_state(eng_.cfg_);
-	const bool draft_has_rec  = !is_mtp && has_recurrent_state(eng_.draft_cfg_);
-	const size_t elem_bytes   = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t h_row_bytes  = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
-
 	int rc = 0;
-	if (!slot.target_zero_replay && target_has_rec) {
+	if (!slot.target_zero_replay && has_recurrent_state(eng_.cfg_)) {
 		rc = eng_.primary_->bind_thread();
 		if (rc == 0)
 			rc = eng_.primary_->snapshot_recurrent_state();
@@ -1095,7 +1288,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 			return rc;
 		}
 	}
-	if (!is_mtp && !slot.draft_zero_replay && draft_has_rec) {
+	if (!is_mtp && !slot.draft_zero_replay && has_recurrent_state(eng_.draft_cfg_)) {
 		rc = eng_.secondary_->bind_thread();
 		if (rc == 0)
 			rc = eng_.secondary_->snapshot_recurrent_state();
@@ -1177,57 +1370,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 
 	uint32_t n_accepted = 0u;
 	int32_t bonus_tok = 0;
-	bool all_accepted = true;
-
-	for (uint32_t i = 0u; i < K; i++) {
-		const float *t_logits = verify_logits_.data() + static_cast<size_t>(i) * V;
-		const int32_t d_tok = verify_tokens[i + 1u];
-		if (!stochastic) {
-			const int32_t t_tok = argmax_token(t_logits, V);
-			if (t_tok == d_tok) {
-				n_accepted++;
-			} else {
-				bonus_tok = t_tok;
-				all_accepted = false;
-				break;
-			}
-		} else {
-			build_filtered_probs(t_logits, V, slot.eff_opts.temperature,
-					     slot.eff_opts.top_k, slot.eff_opts.top_p, target_p_);
-			const float px = target_p_[static_cast<size_t>(d_tok)];
-			const float qx = draft_probs_[i][static_cast<size_t>(d_tok)];
-			const float accept_prob = (qx > 0.0f) ? std::min(1.0f, px / qx)
-							      : (px > 0.0f ? 1.0f : 0.0f);
-			std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-			if (dist(slot.rng) < accept_prob) {
-				n_accepted++;
-			} else {
-				residual_p_.resize(V);
-				double rsum = 0.0;
-				for (uint32_t v = 0u; v < V; v++) {
-					float diff = target_p_[v] - draft_probs_[i][v];
-					float pos_d = diff > 0.0f ? diff : 0.0f;
-					residual_p_[v] = pos_d;
-					rsum += static_cast<double>(pos_d);
-				}
-				if (rsum > 0.0) {
-					const float inv = static_cast<float>(1.0 / rsum);
-					for (uint32_t v = 0u; v < V; v++)
-						residual_p_[v] *= inv;
-					bonus_tok = sample_from_probs(residual_p_, slot.rng);
-				} else {
-					bonus_tok = sample_from_probs(target_p_, slot.rng);
-				}
-				all_accepted = false;
-				break;
-			}
-		}
-	}
-
-	if (all_accepted) {
-		const float *last_t_logits = verify_logits_.data() + static_cast<size_t>(K) * V;
-		bonus_tok = sample_token(last_t_logits, V, slot.eff_opts, slot.rng);
-	}
+	verify_speculative_drafts(slot, verify_tokens, K, stochastic, n_accepted, bonus_tok);
 
 	slot.stats.spec_rounds++;
 	slot.stats.spec_drafted  += K;
@@ -1240,8 +1383,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 		const int32_t tok = verify_tokens[i + 1u];
 		last_logit_idx = i;
 		emit_token(slot, tok);
-		if (eng_.tok_.is_eos(tok) || slot.stats.generated_tokens >= max_tokens ||
-		    slot.stats.stopped_by_sequence || is_req_cancelled(slot.item.req)) {
+		if (should_stop_slot(slot, tok, /*check_context=*/false)) {
 			if (is_req_cancelled(slot.item.req))
 				slot.stats.cancelled = true;
 			done = true;
@@ -1252,8 +1394,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	if (!done && slot.stats.generated_tokens < max_tokens) {
 		last_logit_idx = n_accepted;
 		emit_token(slot, bonus_tok);
-		if (eng_.tok_.is_eos(bonus_tok) || slot.stats.generated_tokens >= max_tokens ||
-		    slot.stats.stopped_by_sequence || is_req_cancelled(slot.item.req)) {
+		if (should_stop_slot(slot, bonus_tok, /*check_context=*/false)) {
 			if (is_req_cancelled(slot.item.req))
 				slot.stats.cancelled = true;
 			done = true;
@@ -1270,103 +1411,9 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 
 	if (!done || (!slot.stats.cancelled && !slot.stats.stopped_by_sequence &&
 		      eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
-		if (is_mtp) {
-			const auto th0 = SteadyClock::now();
-			rc = eng_.primary_->bind_thread();
-			if (rc == 0)
-				rc = eng_.primary_->export_mtp_hidden(eng_.shared_, 0u, K + 1u, eng_.opts_.wire_f32);
-			if (rc == 0)
-				rc = eng_.primary_->sync();
-			if (rc == 0)
-				rc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(), eng_.secondary_->kind(),
-							   0u, static_cast<size_t>(K + 1u) * h_row_bytes);
-			const auto th1 = SteadyClock::now();
-			slot.stats.handoff_total_us += elapsed_us(th0, th1);
-			slot.stats.handoff_count++;
-			if (rc != 0) {
-				set_err(err, "speculative MTP export_mtp_hidden failed");
-				return rc;
-			}
-			slot.cur_mtp_h_offset = static_cast<size_t>(commit_idx) * h_row_bytes;
-			slot.mtp_has_prev_h   = true;
-
-			/*
-			 * Refresh MTP KV slots [slot.pos .. slot.pos + commit_idx - 1] with
-			 * verified trunk hidden states (fixes n_accepted == K hole and chained drift).
-			 */
-			if (commit_idx > 0u) {
-				rc = eng_.secondary_->bind_thread();
-				if (rc == 0) {
-					rc = eng_.secondary_->run_mtp_step(
-						verify_tokens.data() + 1u, slot.pos, commit_idx,
-						eng_.shared_, 0u, eng_.opts_.wire_f32, nullptr);
-				}
-				if (rc == 0)
-					rc = eng_.secondary_->sync();
-				if (rc != 0) {
-					set_err(err, "speculative MTP KV refresh failed (" + std::to_string(rc) + ")");
-					return rc;
-				}
-			}
-		}
-
-		rc = eng_.primary_->bind_thread();
-		if (rc == 0) {
-			if (slot.target_zero_replay) {
-				rc = eng_.primary_->commit_recurrent_slot(commit_idx);
-			} else if (commit_idx < K && target_has_rec) {
-				rc = eng_.primary_->rollback_recurrent_state();
-				if (rc == 0 && eng_.cfg_.has_ple())
-					rc = eng_.primary_->set_ple_tokens(verify_tokens.data(), slot.pos, accepted_prefix_len);
-				if (rc == 0)
-					rc = eng_.primary_->embed_tokens(verify_tokens.data(), accepted_prefix_len);
-				if (rc == 0)
-					rc = eng_.primary_->run_layer_range(0u, eng_.cfg_.n_layers, slot.pos, accepted_prefix_len);
-				if (rc == 0)
-					rc = eng_.primary_->sync();
-			}
-		}
-		if (rc != 0) {
-			set_err(err, "speculative target state sync failed");
+		rc = commit_speculative_round_state(slot, verify_tokens, K, commit_idx, err);
+		if (rc != 0)
 			return rc;
-		}
-
-		if (!is_mtp) {
-			rc = eng_.secondary_->bind_thread();
-			if (rc == 0) {
-				if (commit_idx == K) {
-					if (slot.draft_zero_replay)
-						rc = eng_.secondary_->commit_recurrent_slot(K - 1u);
-					const int32_t last_d = verify_tokens[K];
-					if (rc == 0 && eng_.draft_cfg_.has_ple())
-						rc = eng_.secondary_->set_ple_tokens(&last_d, slot.pos + K, 1u);
-					if (rc == 0)
-						rc = eng_.secondary_->embed_tokens(&last_d, 1u);
-					if (rc == 0)
-						rc = eng_.secondary_->run_layer_range(0u, eng_.draft_cfg_.n_layers, slot.pos + K, 1u);
-					if (rc == 0 && slot.draft_zero_replay)
-						rc = eng_.secondary_->commit_recurrent_slot(0u);
-					if (rc == 0)
-						rc = eng_.secondary_->sync();
-				} else if (slot.draft_zero_replay) {
-					rc = eng_.secondary_->commit_recurrent_slot(commit_idx);
-				} else if (accepted_prefix_len < K && draft_has_rec) {
-					rc = eng_.secondary_->rollback_recurrent_state();
-					if (rc == 0 && eng_.draft_cfg_.has_ple())
-						rc = eng_.secondary_->set_ple_tokens(verify_tokens.data(), slot.pos, accepted_prefix_len);
-					if (rc == 0)
-						rc = eng_.secondary_->embed_tokens(verify_tokens.data(), accepted_prefix_len);
-					if (rc == 0)
-						rc = eng_.secondary_->run_layer_range(0u, eng_.draft_cfg_.n_layers, slot.pos, accepted_prefix_len);
-					if (rc == 0)
-						rc = eng_.secondary_->sync();
-				}
-			}
-			if (rc != 0) {
-				set_err(err, "speculative draft state sync failed");
-				return rc;
-			}
-		}
 	}
 
 	for (uint32_t j = 0u; j < accepted_prefix_len; j++)
@@ -1493,12 +1540,7 @@ int ContinuousBatcher::run_decode_batch(const std::vector<uint32_t> &dec_slots, 
 		emit_token(slot, next_tok);
 		slot.cur_tok = next_tok;
 
-		const uint32_t max_tokens = slot.item.req.max_tokens;
-		if (eng_.tok_.is_eos(next_tok) ||
-		    slot.stats.generated_tokens >= max_tokens ||
-		    slot.pos >= eng_.opts_.context_len ||
-		    slot.stats.stopped_by_sequence ||
-		    is_req_cancelled(slot.item.req)) {
+		if (should_stop_slot(slot, next_tok, /*check_context=*/true)) {
 			if (is_req_cancelled(slot.item.req))
 				slot.stats.cancelled = true;
 			else if (!slot.stats.stopped_by_sequence)
@@ -1524,12 +1566,7 @@ bool ContinuousBatcher::step_once(std::string *err, bool has_external_waiters)
 	}
 
 	/* 3. Option 2 Hybrid Speculative Auto-Switch: solo eligible slot 0 decoding */
-	const bool any_waiters = has_external_waiters || !pending_empty();
-	if (eng_.opts_.mode == ExecMode::Speculative &&
-	    count_active_slots() == 1u &&
-	    slots_[0]->state == SlotState::Decoding &&
-	    slots_[0]->speculative_eligible &&
-	    !any_waiters) {
+	if (is_solo_spec_ready(has_external_waiters, /*require_decoding=*/true)) {
 		spec_mode_active_.store(true, std::memory_order_relaxed);
 		std::string step_err;
 		int rc = run_speculative_round_slot0(*slots_[0], &step_err);
@@ -1556,7 +1593,7 @@ bool ContinuousBatcher::step_once(std::string *err, bool has_external_waiters)
 		if (slots_[s]->state == SlotState::Prefilling) {
 			prefill_rr_cursor_ = (s + 1u) % max_slots_;
 			if (s == 0u && slots_[0]->speculative_eligible &&
-			    (count_active_slots() > 1u || has_external_waiters || !pending_empty())) {
+			    !is_solo_spec_ready(has_external_waiters, /*require_decoding=*/false)) {
 				transition_slot0_from_spec(*slots_[0]);
 			}
 			std::string step_err;
@@ -1580,14 +1617,7 @@ bool ContinuousBatcher::step_once(std::string *err, bool has_external_waiters)
 
 	if (!dec_slots.empty()) {
 		/* If we just finished prefill of solo speculative slot 0, let next step_once run spec round */
-		const bool defer_solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
-					      dec_slots.size() == 1u &&
-					      dec_slots[0] == 0u &&
-					      count_active_slots() == 1u &&
-					      slots_[0]->speculative_eligible &&
-					      !has_external_waiters &&
-					      pending_empty());
-		if (!defer_solo_spec) {
+		if (!is_solo_spec_ready(has_external_waiters, /*require_decoding=*/true)) {
 			if (slots_[0]->state == SlotState::Decoding && slots_[0]->speculative_eligible)
 				transition_slot0_from_spec(*slots_[0]);
 			spec_mode_active_.store(false, std::memory_order_relaxed);

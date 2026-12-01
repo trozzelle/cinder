@@ -712,6 +712,29 @@ int CinderServer::wait_ready(uint32_t timeout_ms, std::string *err)
 	return -EIO;
 }
 
+void CinderServer::fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
+				     const char *err_msg) const
+{
+	for (auto &j : jobs) {
+		std::lock_guard<std::mutex> jlk(j->mu);
+		j->stats.cancelled = true;
+		j->rc              = -ECANCELED;
+		j->err             = err_msg ? err_msg : "request cancelled";
+		j->done            = true;
+		j->cv.notify_all();
+	}
+	jobs.clear();
+}
+
+void CinderServer::record_job_metrics(const RunStats &st, uint64_t dur_us)
+{
+	prompt_tokens_total_.fetch_add(st.prompt_tokens, std::memory_order_relaxed);
+	output_tokens_total_.fetch_add(st.generated_tokens, std::memory_order_relaxed);
+	request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
+	spec_drafted_total_.fetch_add(st.spec_drafted, std::memory_order_relaxed);
+	spec_accepted_total_.fetch_add(st.spec_accepted, std::memory_order_relaxed);
+}
+
 void CinderServer::stop()
 {
 	bool was_ready = false;
@@ -732,20 +755,14 @@ void CinderServer::stop()
 	/* Cancel active job(s) & fail queued jobs (only touch batcher if init finished) */
 	if (was_ready)
 		engine_.cancel_all_batch_requests();
+	std::deque<std::shared_ptr<PendingJob>> drained_queue;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		if (active_job_ && active_job_->req.cancel_flag)
 			active_job_->req.cancel_flag->store(true, std::memory_order_relaxed);
-		while (!queue_.empty()) {
-			auto j = queue_.front();
-			queue_.pop_front();
-			std::lock_guard<std::mutex> jlk(j->mu);
-			j->rc   = -ECANCELED;
-			j->err  = "server shutting down";
-			j->done = true;
-			j->cv.notify_all();
-		}
+		drained_queue.swap(queue_);
 	}
+	fail_pending_jobs(drained_queue, "server shutting down");
 	queue_cv_.notify_all();
 
 	if (accept_thread_.joinable())
@@ -856,16 +873,10 @@ void CinderServer::worker_loop()
 				}
 			}
 
-			for (auto &j : cancelled_queued) {
-				std::lock_guard<std::mutex> jlk(j->mu);
-				j->stats.cancelled = true;
-				j->rc   = -ECANCELED;
-				j->err  = stop_requested_.load(std::memory_order_acquire)
+			fail_pending_jobs(cancelled_queued,
+					  stop_requested_.load(std::memory_order_acquire)
 						  ? "server shutting down"
-						  : "request cancelled while queued";
-				j->done = true;
-				j->cv.notify_all();
-			}
+						  : "request cancelled while queued");
 
 			uint32_t submitted = 0u;
 			for (auto &job : newly_queued) {
@@ -880,11 +891,7 @@ void CinderServer::worker_loop()
 					const auto t1 = std::chrono::steady_clock::now();
 					const uint64_t dur_us = static_cast<uint64_t>(
 						std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-					prompt_tokens_total_.fetch_add(st.prompt_tokens, std::memory_order_relaxed);
-					output_tokens_total_.fetch_add(st.generated_tokens, std::memory_order_relaxed);
-					request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
-					spec_drafted_total_.fetch_add(st.spec_drafted, std::memory_order_relaxed);
-					spec_accepted_total_.fetch_add(st.spec_accepted, std::memory_order_relaxed);
+					record_job_metrics(st, dur_us);
 					{
 						std::lock_guard<std::mutex> jlk(job->mu);
 						job->stats = st;
@@ -955,11 +962,7 @@ void CinderServer::worker_loop()
 				std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
 
 			active_requests_.fetch_sub(1u, std::memory_order_relaxed);
-			prompt_tokens_total_.fetch_add(job->stats.prompt_tokens, std::memory_order_relaxed);
-			output_tokens_total_.fetch_add(job->stats.generated_tokens, std::memory_order_relaxed);
-			request_duration_us_total_.fetch_add(dur_us, std::memory_order_relaxed);
-			spec_drafted_total_.fetch_add(job->stats.spec_drafted, std::memory_order_relaxed);
-			spec_accepted_total_.fetch_add(job->stats.spec_accepted, std::memory_order_relaxed);
+			record_job_metrics(job->stats, dur_us);
 		}
 
 		{
@@ -1319,7 +1322,6 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 
 int CinderServer::enqueue_and_wait(int fd,
 				   const std::shared_ptr<PendingJob> &job,
-				   std::atomic<bool> &cancel_flag,
 				   const char *&reject_msg)
 {
 	reject_msg = nullptr;
@@ -1341,7 +1343,8 @@ int CinderServer::enqueue_and_wait(int fd,
 	/*
 	 * Wait for tokens and completion on the client's own HTTP handler thread,
 	 * draining job->token_queue outside job->mu so worker_thread_ never blocks
-	 * in ::send() on a slow or stalled client socket.
+	 * in ::send() on a slow or stalled client socket. Always wait for job->done
+	 * even after cancellation/error so the worker releases the slot cleanly.
 	 */
 	std::deque<std::pair<int32_t, std::string>> local_tokens;
 	for (;;) {
@@ -1359,11 +1362,16 @@ int CinderServer::enqueue_and_wait(int fd,
 		}
 
 		if (!local_tokens.empty()) {
-			for (const auto &tk : local_tokens) {
-				if (cancel_flag.load(std::memory_order_relaxed))
-					break;
-				if (job->on_token)
-					job->on_token(tk.first, tk.second);
+			try {
+				for (const auto &tk : local_tokens) {
+					if (job->cancel_flag.load(std::memory_order_relaxed))
+						break;
+					if (job->on_token)
+						job->on_token(tk.first, tk.second);
+				}
+			} catch (...) {
+				job->cancel_flag.store(true, std::memory_order_relaxed);
+				queue_cv_.notify_one();
 			}
 			local_tokens.clear();
 		}
@@ -1371,8 +1379,10 @@ int CinderServer::enqueue_and_wait(int fd,
 		if (is_done)
 			break;
 
-		if (!cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd))
-			cancel_flag.store(true, std::memory_order_relaxed);
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			queue_cv_.notify_one();
+		}
 	}
 	return 0;
 }
@@ -1438,8 +1448,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		return;
 	}
 
-	std::atomic<bool> cancel_flag{false};
-	job->req.cancel_flag = &cancel_flag;
+	job->req.cancel_flag = &job->cancel_flag;
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -1450,7 +1459,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	std::string full_reasoning;
 	std::string full_content;
 	bool sent_role = false;
-	SseStream sse{fd, cancel_flag};
+	SseStream sse{fd, job->cancel_flag};
 
 	auto send_sse_delta = [&](const std::string &reasoning,
 				  const std::string &content,
@@ -1492,7 +1501,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 			return;
 		if (peer_disconnected(fd)) {
-			cancel_flag.store(true, std::memory_order_relaxed);
+			job->cancel_flag.store(true, std::memory_order_relaxed);
 			sse.ok = false;
 			return;
 		}
@@ -1511,12 +1520,12 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	};
 
 	const char *reject_msg = nullptr;
-	if (int rej = enqueue_and_wait(fd, job, cancel_flag, reject_msg); rej != 0) {
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
 		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
 		return;
 	}
 
-	if (job->stats.cancelled || !sse.ok) {
+	if (job->stats.cancelled || job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
 		sse.finish_eof();
 		return;
 	}
@@ -1618,8 +1627,7 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 		return;
 	}
 
-	std::atomic<bool> cancel_flag{false};
-	job->req.cancel_flag = &cancel_flag;
+	job->req.cancel_flag = &job->cancel_flag;
 
 	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -1627,7 +1635,7 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	Utf8StreamBuffer utf8_buf;
 	std::string full_text = echo ? prompt_text : "";
 	bool echo_sent = false;
-	SseStream sse{fd, cancel_flag};
+	SseStream sse{fd, job->cancel_flag};
 
 	auto send_sse_text = [&](const std::string &txt,
 				 const char *finish_reason,
@@ -1658,7 +1666,7 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
 			return;
 		if (peer_disconnected(fd)) {
-			cancel_flag.store(true, std::memory_order_relaxed);
+			job->cancel_flag.store(true, std::memory_order_relaxed);
 			sse.ok = false;
 			return;
 		}
@@ -1676,12 +1684,12 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	};
 
 	const char *reject_msg = nullptr;
-	if (int rej = enqueue_and_wait(fd, job, cancel_flag, reject_msg); rej != 0) {
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
 		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
 		return;
 	}
 
-	if (job->stats.cancelled || !sse.ok) {
+	if (job->stats.cancelled || job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
 		sse.finish_eof();
 		return;
 	}

@@ -80,6 +80,7 @@ private:
 		GenerateRequest req;
 		RunStats        stats;
 		TokenCallback   on_token;
+		std::atomic<bool> cancel_flag{false};
 		std::mutex      mu;
 		std::condition_variable cv;
 		std::deque<std::pair<int32_t, std::string>> token_queue;
@@ -136,9 +137,12 @@ private:
 	std::string format_models_json() const;
 	std::string format_health_json(int &http_code) const;
 
+	void fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
+			       const char *err_msg) const;
+	void record_job_metrics(const RunStats &st, uint64_t dur_us);
+
 	int enqueue_and_wait(int fd,
 			     const std::shared_ptr<PendingJob> &job,
-			     std::atomic<bool> &cancel_flag,
 			     const char *&reject_msg);
 	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out);
 

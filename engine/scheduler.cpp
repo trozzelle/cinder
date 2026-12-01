@@ -965,8 +965,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
-		return 0;
+		break;
 	}
 
 	case ExecMode::LayerSplit: {
@@ -1031,8 +1030,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
-		return 0;
+		break;
 	}
 
 	case ExecMode::ExpertSplit: {
@@ -1113,8 +1111,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
-		return 0;
+		break;
 	}
 
 	case ExecMode::Speculative: {
@@ -1208,8 +1205,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return rc;
 			}
-			batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
-			return 0;
+			break;
 		}
 
 		/* DraftMode::External */
@@ -1270,8 +1266,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
-		return 0;
+		break;
 	}
 
 	case ExecMode::PrefillDecode: {
@@ -1314,11 +1309,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 		return 0;
 	}
+
+	default:
+		set_err(err, "unsupported ExecMode");
+		shutdown();
+		return -EINVAL;
 	}
 
-	set_err(err, "unsupported ExecMode");
-	shutdown();
-	return -EINVAL;
+	batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
+	return 0;
 }
 
 int DualGpuEngine::generate(const std::vector<int32_t> &prompt_ids,
