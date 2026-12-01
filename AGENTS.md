@@ -30,6 +30,18 @@ Cinder builds a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and 
 - Never claim hardware bring-up without live output from the R9700 on `studio`.
 - Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting Cinder's userspace probe/daemon is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
 
+## Inference Engine Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`)
+
+When implementing a new weight format (e.g., EXL3, FP8, AWQ, GPTQ, ParoQuant) or modifying an existing one (GGUF, MLX Affine), you MUST preserve these non-negotiable architectural seams:
+
+1. **Keep `GgmlType` pure GGUF:** Never add non-GGUF enum values (`>= 100` or private format IDs) to `enum class GgmlType` in `engine/model_config.h`. Non-GGUF formats use `WeightFormat::<Fmt>` + `GgmlType::Unknown` and carry layout/metadata in `WeightBundle` (`PlaneLayout`, `tile_r`/`tile_k`, `bits`, `group_size`, `format_flags`, `format_meta[2]`).
+2. **Keep backends, manifest, and scheduler format-agnostic:** Never add `WeightFormat::*` branches or hardcoded per-format geometry/alignment checks to `engine/backend_cpu.cpp`, `engine/backend_metal.mm`, `engine/backend_hip.cpp`, `engine/model_weight_manifest.cpp`, `engine/scheduler.cpp`, or `engine/scheduler_exec.cpp`. Route all format validation, slicing, dequantization, and dispatch through `QuantCpuOps`, `MetalQuantOps`/`MetalQuantRegistry`, `HipQuantOps`/`HipQuantRegistry`, and the shared `weight_plane_*_span()` helpers in `engine/quant_format.{h,cpp}`.
+3. **Native multi-plane & 2D layouts — no boot-time 1D repacking:** Expose multi-tensor or 2D tiled formats natively via `ModelStore::materialize_bundle()` using `PlaneLayout` (`RowMajor`, `Tiled2D`, `InputVec`, `OutputVec`, `OpaqueBlob`). Fail fast with `-ENOTSUP` before reserving scratch in `materialize_tensor()` for non-1-plane formats.
+4. **Multi-plane VRAM accounting:** Always use `TensorView::total_nbytes()` (never raw `tv.nbytes`) for weight-size/VRAM estimation in `engine/scheduler.cpp` or any planner.
+5. **Compose shared container plumbing & keep loaders isolated:** Reuse `SafetensorsHfArchive` (`engine/safetensors_hf.{h,cpp}`) for new safetensors-backed formats and wire detection strictly in `open_model_store()` (`engine/model_store.cpp`); never couple `gguf.cpp`, `safetensors_hf.cpp`, or `mlx_safetensors.cpp` to other format loaders.
+6. **Modular per-format GPU kernels & shared device tables:** Put format kernels in dedicated `engine/kernels/quant_<fmt>.{metal,hip}` files (`#include`d from `metal_ops.metal` / `r9700_ops.hip`), and keep format-owned shared LUTs/codebooks inside each handler's opaque `state` (`MTLDevice` in `MetalQuantOps::init_pipelines`, `HipQuantDeviceOps` in `HipQuantOps::load_functions`/`reset`).
+7. **Mechanical guard:** Run `make check-format-seams` (also enforced automatically inside `make test-asan`). Read `docs/adr/0002-weight-format-encapsulation-contract.md` in full before editing format or backend upload code.
+
 ## Git, Parallel Development & PR Review Strategy
 
 ### Branching & Commit Hygiene
