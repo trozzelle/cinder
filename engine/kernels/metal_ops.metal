@@ -2190,6 +2190,23 @@ kernel void concat_2d(device const float      *a   [[buffer(0)]],
 /* 8. Gated DeltaNet: Conv1d + Recurrence + History                           */
 /* -------------------------------------------------------------------------- */
 
+inline float deltanet_conv1d_step_general(device float       *cs,
+					  device const float *wc,
+					  float               x_cur,
+					  uint                conv_hist)
+{
+	if (conv_hist == 0u)
+		return silu_f32(x_cur * wc[0]);
+	float acc = 0.0f;
+	for (uint m = 0u; m < conv_hist; m++)
+		acc = fma(cs[m], wc[m], acc);
+	acc = fma(x_cur, wc[conv_hist], acc);
+	for (uint m = 0u; m + 1u < conv_hist; m++)
+		cs[m] = cs[m + 1u];
+	cs[conv_hist - 1u] = x_cur;
+	return silu_f32(acc);
+}
+
 kernel void deltanet_conv1d_silu(device const float  *qkv_in     [[buffer(0)]],
 				 device const float  *conv_w     [[buffer(1)]],
 				 device float        *conv_state [[buffer(2)]],
@@ -2241,25 +2258,15 @@ kernel void deltanet_conv1d_silu(device const float  *qkv_in     [[buffer(0)]],
 	device float *cs = conv_state + ulong(c) * ulong(conv_hist);
 	for (uint t = 0u; t < p.n_tokens; t++) {
 		const ulong idx = ulong(t) * ulong(p.qkv_dim) + ulong(c);
-		const float x_cur = qkv_in[idx];
-		float acc = 0.0f;
+		qkv_out[idx] = deltanet_conv1d_step_general(cs, wc, qkv_in[idx], conv_hist);
 		if (conv_hist > 0u) {
-			for (uint m = 0u; m < conv_hist; m++)
-				acc = fma(cs[m], wc[m], acc);
-			acc = fma(x_cur, wc[conv_hist], acc);
-			for (uint m = 0u; m + 1u < conv_hist; m++)
-				cs[m] = cs[m + 1u];
-			cs[conv_hist - 1u] = x_cur;
 			const uint slot = p.hist_slot_offset + t;
 			if (p.record_history != 0u && slot < p.max_hist_slots) {
 				device float *hs = hist_conv + ulong(slot) * slot_stride + ulong(c) * ulong(conv_hist);
 				for (uint m = 0u; m < conv_hist; m++)
 					hs[m] = cs[m];
 			}
-		} else {
-			acc = x_cur * wc[0];
 		}
-		qkv_out[idx] = silu_f32(acc);
 	}
 }
 
@@ -2297,19 +2304,8 @@ kernel void deltanet_conv1d_silu_batched(device const float    *qkv_in     [[buf
 		return;
 	}
 
-	float acc = 0.0f;
-	if (conv_hist > 0u) {
-		device float *cs = conv_state + slot_base + ulong(c) * ulong(conv_hist);
-		for (uint m = 0u; m < conv_hist; m++)
-			acc = fma(cs[m], wc[m], acc);
-		acc = fma(x_cur, wc[conv_hist], acc);
-		for (uint m = 0u; m + 1u < conv_hist; m++)
-			cs[m] = cs[m + 1u];
-		cs[conv_hist - 1u] = x_cur;
-	} else {
-		acc = x_cur * wc[0];
-	}
-	qkv_out[idx] = silu_f32(acc);
+	device float *cs = conv_state + slot_base + ulong(c) * ulong(conv_hist);
+	qkv_out[idx] = deltanet_conv1d_step_general(cs, wc, x_cur, conv_hist);
 }
 
 template <bool RECORD_HISTORY>

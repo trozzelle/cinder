@@ -11,6 +11,7 @@
  *     validation, and ComputeBackend base-class defaults.
  */
 #include "backend.h"
+#include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
 
@@ -162,6 +163,130 @@ public:
 		std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
 		tensors_.push_back(std::move(t));
 	}
+	void add_matrix_quant(const std::string &name,
+			      uint32_t cols,
+			      uint32_t rows,
+			      GgmlType qtype,
+			      const std::vector<float> &vals)
+	{
+		T t{name, {cols, rows}, static_cast<uint32_t>(qtype),
+		    quantize_matrix_2d(vals, cols, rows, qtype)};
+		tensors_.push_back(std::move(t));
+	}
+
+	static std::vector<uint8_t> quantize_matrix_2d(const std::vector<float> &src,
+						       uint32_t cols,
+						       uint32_t rows,
+						       GgmlType type)
+	{
+		const size_t row_bytes = ggml_row_nbytes(type, cols);
+		std::vector<uint8_t> out(row_bytes * rows, 0u);
+		for (uint32_t r = 0u; r < rows; r++) {
+			const float *row = src.data() + static_cast<size_t>(r) * cols;
+			uint8_t *dst     = out.data() + static_cast<size_t>(r) * row_bytes;
+			switch (type) {
+			case GgmlType::F32:
+				std::memcpy(dst, row, static_cast<size_t>(cols) * sizeof(float));
+				break;
+			case GgmlType::Q4_0: {
+				const uint32_t nb = cols / 32u;
+				for (uint32_t b = 0u; b < nb; b++) {
+					const float *x = row + b * 32u;
+					float amax = 0.0f;
+					for (int i = 0; i < 32; i++)
+						amax = std::max(amax, std::fabs(x[i]));
+					const float d  = amax / 7.0f;
+					const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+					uint8_t *blk   = dst + b * 18u;
+					const uint16_t dh = f32_to_f16(d);
+					std::memcpy(blk, &dh, 2u);
+					for (int l = 0; l < 16; l++) {
+						int q0 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l] * id)) + 8));
+						int q1 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l + 16] * id)) + 8));
+						blk[2 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+					}
+				}
+				break;
+			}
+			case GgmlType::Q8_0: {
+				const uint32_t nb = cols / 32u;
+				for (uint32_t b = 0u; b < nb; b++) {
+					const float *x = row + b * 32u;
+					float amax = 0.0f;
+					for (int i = 0; i < 32; i++)
+						amax = std::max(amax, std::fabs(x[i]));
+					const float d  = amax / 127.0f;
+					const float id = d > 0.0f ? (1.0f / d) : 0.0f;
+					uint8_t *blk   = dst + b * 34u;
+					const uint16_t dh = f32_to_f16(d);
+					std::memcpy(blk, &dh, 2u);
+					for (int i = 0; i < 32; i++) {
+						int q = std::max(-127, std::min(127, static_cast<int>(std::lround(x[i] * id))));
+						blk[2 + i] = static_cast<uint8_t>(static_cast<int8_t>(q));
+					}
+				}
+				break;
+			}
+			case GgmlType::Q4_K: {
+				const uint32_t nb = cols / 256u;
+				for (uint32_t b = 0u; b < nb; b++) {
+					const float *x = row + b * 256u;
+					uint8_t *blk   = dst + b * 144u;
+					float sb_scale[8], sb_min[8];
+					float max_sc = 0.0f, max_mn = 0.0f;
+					for (int sb = 0; sb < 8; sb++) {
+						const float *xs = x + sb * 32;
+						float vmin = xs[0], vmax = xs[0];
+						for (int i = 1; i < 32; i++) {
+							vmin = std::min(vmin, xs[i]);
+							vmax = std::max(vmax, xs[i]);
+						}
+						const float m = vmin < 0.0f ? -vmin : 0.0f;
+						const float s = (vmax + m) / 15.0f;
+						sb_scale[sb] = s;
+						sb_min[sb]   = m;
+						max_sc = std::max(max_sc, s);
+						max_mn = std::max(max_mn, m);
+					}
+					const float d    = max_sc / 63.0f;
+					const float dmin = max_mn / 63.0f;
+					const uint16_t dh    = f32_to_f16(d);
+					const uint16_t dminh = f32_to_f16(dmin);
+					std::memcpy(blk + 0, &dh, 2u);
+					std::memcpy(blk + 2, &dminh, 2u);
+					uint8_t qsc[8], qmn[8];
+					for (int sb = 0; sb < 8; sb++) {
+						qsc[sb] = static_cast<uint8_t>(std::min(63, std::max(0, d > 0.0f ? static_cast<int>(std::lround(sb_scale[sb] / d)) : 0)));
+						qmn[sb] = static_cast<uint8_t>(std::min(63, std::max(0, dmin > 0.0f ? static_cast<int>(std::lround(sb_min[sb] / dmin)) : 0)));
+					}
+					uint8_t *sc = blk + 4;
+					std::memset(sc, 0, 12u);
+					for (int j = 0; j < 4; j++) {
+						sc[j]     = static_cast<uint8_t>((qsc[j] & 63) | ((qsc[j + 4] >> 4) << 6));
+						sc[j + 4] = static_cast<uint8_t>((qmn[j] & 63) | ((qmn[j + 4] >> 4) << 6));
+						sc[j + 8] = static_cast<uint8_t>((qsc[j + 4] & 0xF) | ((qmn[j + 4] & 0xF) << 4));
+					}
+					uint8_t *qs = blk + 16;
+					for (int j = 0; j < 4; j++) {
+						const float d1 = d * qsc[2 * j],     m1 = dmin * qmn[2 * j];
+						const float d2 = d * qsc[2 * j + 1], m2 = dmin * qmn[2 * j + 1];
+						const float *x1 = x + (2 * j) * 32;
+						const float *x2 = x + (2 * j + 1) * 32;
+						for (int l = 0; l < 32; l++) {
+							int q1 = std::max(0, std::min(15, d1 > 0.0f ? static_cast<int>(std::lround((x1[l] + m1) / d1)) : 0));
+							int q2 = std::max(0, std::min(15, d2 > 0.0f ? static_cast<int>(std::lround((x2[l] + m2) / d2)) : 0));
+							qs[j * 32 + l] = static_cast<uint8_t>((q1 & 0xF) | ((q2 & 0xF) << 4));
+						}
+					}
+				}
+				break;
+			}
+			default:
+				std::abort();
+			}
+		}
+		return out;
+	}
 
 	bool write(const std::string &path) const
 	{
@@ -264,10 +389,17 @@ std::string write_tiny_model(ArchKind arch,
 			     uint32_t seed,
 			     uint32_t idx_topk_override = 2u,
 			     uint32_t idx_kpool_override = 2u,
-			     bool with_mtp = false)
+			     bool with_mtp = false,
+			     uint32_t conv_k_override = 4u,
+			     uint32_t head_dim_override = 16u,
+			     GgmlType qtype = GgmlType::F32)
 {
-	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 4u, NKV = 2u, HD = 16u;
-	const uint32_t R = 16u;
+	const uint32_t NH = 4u, NKV = 2u;
+	const uint32_t HD = head_dim_override;
+	const uint32_t D  = NH * HD;
+	const uint32_t FF = D;
+	const uint32_t V  = 48u;
+	const uint32_t R  = HD;
 	std::mt19937 rng(seed);
 	MiniGgufWriter w;
 	const float s = 1.0f / std::sqrt(static_cast<float>(D));
@@ -290,12 +422,16 @@ std::string write_tiny_model(ArchKind arch,
 	w.add_u32(a + ".attention.head_count", NH);
 	w.add_u32(a + ".attention.head_count_kv", NKV);
 	w.add_u32(a + ".attention.key_length", HD);
-	w.add_u32(a + ".rope.dimension_count", (arch == ArchKind::Qwen3) ? R : 8u);
+	w.add_u32(a + ".rope.dimension_count", (arch == ArchKind::Qwen3) ? R : (HD / 2u));
 	w.add_u32(a + ".context_length", 128u);
 	w.add_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
 	w.add_f32(a + ".rope.freq_base", 10000.0f);
 
-	const uint32_t conv_k = 4u, ssm_kh = 2u, ssm_vh = 2u, ssm_kd = 16u, ssm_vd = 16u;
+	const uint32_t conv_k = conv_k_override;
+	const uint32_t ssm_kh = 2u;
+	const uint32_t ssm_vh = (HD > 32u) ? 4u : 2u;
+	const uint32_t ssm_kd = HD;
+	const uint32_t ssm_vd = HD;
 	const uint32_t ssm_in = ssm_vh * ssm_vd;
 	const uint32_t ssm_qkv = 2u * ssm_kh * ssm_kd + ssm_in;
 	const uint32_t NE = 4u, TOPK = 2u, DFF_E = 32u, DFF_S = 32u;
@@ -344,17 +480,17 @@ std::string write_tiny_model(ArchKind arch,
 		w.add_u64_arr(a + ".ple.head_vocab_sizes", {31ull, 29ull, 29ull, 31ull});
 	}
 
-	w.add_f32_tensor("token_embd.weight", {D, V}, rvec(rng, D * V, 0.25f));
+	w.add_matrix_quant("token_embd.weight", D, V, qtype, rvec(rng, D * V, 0.25f));
 	if (arch == ArchKind::Qwen4Exp) {
 		const float shc = 1.0f / std::sqrt(static_cast<float>(hc_dim));
 		w.add_f32_tensor("output_hc_norm.weight", {hc_dim}, nvec(rng, hc_dim));
 		w.add_f32_tensor("output_hc_down.weight", {hc_dim, hc_lr}, rvec(rng, hc_dim * hc_lr, shc));
 		w.add_f32_tensor("output_hc_up.weight", {hc_lr, hc_dim}, rvec(rng, hc_lr * hc_dim, 0.15f));
-		w.add_f32_tensor("output.weight", {D, V}, rvec(rng, D * V, s * 2.0f));
+		w.add_matrix_quant("output.weight", D, V, qtype, rvec(rng, D * V, s * 2.0f));
 		w.add_f32_tensor("per_layer_token_embd.weight", {ple_hd, ple_rows}, rvec(rng, ple_hd * ple_rows, 0.25f));
 	} else {
 		w.add_f32_tensor("output_norm.weight", {D}, nvec(rng, D));
-		w.add_f32_tensor("output.weight", {D, V}, rvec(rng, D * V, s * 2.0f));
+		w.add_matrix_quant("output.weight", D, V, qtype, rvec(rng, D * V, s * 2.0f));
 	}
 
 	for (uint32_t l = 0; l < n_layers; l++) {
@@ -385,23 +521,26 @@ std::string write_tiny_model(ArchKind arch,
 
 		bool is_lin = (arch != ArchKind::Qwen3) && (l == 0u);
 		if (is_lin) {
-			w.add_f32_tensor(p + "attn_qkv.weight", {D, ssm_qkv}, rvec(rng, D * ssm_qkv, s));
-			w.add_f32_tensor(p + "attn_gate.weight", {D, ssm_in}, rvec(rng, D * ssm_in, s));
+			w.add_matrix_quant(p + "attn_qkv.weight", D, ssm_qkv, qtype, rvec(rng, D * ssm_qkv, s));
+			w.add_matrix_quant(p + "attn_gate.weight", D, ssm_in, qtype, rvec(rng, D * ssm_in, s));
 			w.add_f32_tensor(p + "ssm_alpha.weight", {D, ssm_vh}, rvec(rng, D * ssm_vh, s));
 			w.add_f32_tensor(p + "ssm_beta.weight", {D, ssm_vh}, rvec(rng, D * ssm_vh, s));
 			w.add_f32_tensor(p + "ssm_dt.bias", {ssm_vh}, rvec(rng, ssm_vh, 0.2f));
-			w.add_f32_tensor(p + "ssm_a", {ssm_vh}, {-0.35f, -0.50f});
+			std::vector<float> a_vals(ssm_vh);
+			for (uint32_t i = 0u; i < ssm_vh; i++)
+				a_vals[i] = -0.35f - 0.15f * static_cast<float>(i);
+			w.add_f32_tensor(p + "ssm_a", {ssm_vh}, a_vals);
 			w.add_f32_tensor(p + "ssm_conv1d.weight", {conv_k, ssm_qkv}, rvec(rng, conv_k * ssm_qkv, 0.25f));
 			w.add_f32_tensor(p + "ssm_norm.weight", {ssm_vd}, nvec(rng, ssm_vd));
-			w.add_f32_tensor(p + "ssm_out.weight", {ssm_in, D}, rvec(rng, ssm_in * D, s * 2.0f));
+			w.add_matrix_quant(p + "ssm_out.weight", ssm_in, D, qtype, rvec(rng, ssm_in * D, s * 2.0f));
 		} else {
 			w.add_f32_tensor(p + "attn_q_norm.weight", {HD}, nvec(rng, HD));
 			w.add_f32_tensor(p + "attn_k_norm.weight", {HD}, nvec(rng, HD));
 			uint32_t q_out = (arch == ArchKind::Qwen3) ? (NH * HD) : (2u * NH * HD);
-			w.add_f32_tensor(p + "attn_q.weight", {D, q_out}, rvec(rng, D * q_out, s));
-			w.add_f32_tensor(p + "attn_k.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
-			w.add_f32_tensor(p + "attn_v.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
-			w.add_f32_tensor(p + "attn_output.weight", {NH * HD, D}, rvec(rng, NH * HD * D, s * 2.0f));
+			w.add_matrix_quant(p + "attn_q.weight", D, q_out, qtype, rvec(rng, D * q_out, s));
+			w.add_matrix_quant(p + "attn_k.weight", D, NKV * HD, qtype, rvec(rng, D * NKV * HD, s));
+			w.add_matrix_quant(p + "attn_v.weight", D, NKV * HD, qtype, rvec(rng, D * NKV * HD, s));
+			w.add_matrix_quant(p + "attn_output.weight", NH * HD, D, qtype, rvec(rng, NH * HD * D, s * 2.0f));
 			if (arch == ArchKind::Qwen4Exp) {
 				w.add_f32_tensor(p + "indexer.q_proj.weight", {D, idx_nh * idx_hd}, rvec(rng, D * idx_nh * idx_hd, s));
 				w.add_f32_tensor(p + "indexer.k_proj.weight", {D, idx_hd}, rvec(rng, D * idx_hd, s));
@@ -418,9 +557,9 @@ std::string write_tiny_model(ArchKind arch,
 		}
 
 		if (arch == ArchKind::Qwen3 || arch == ArchKind::Qwen35) {
-			w.add_f32_tensor(p + "ffn_gate.weight", {D, FF}, rvec(rng, D * FF, s));
-			w.add_f32_tensor(p + "ffn_up.weight", {D, FF}, rvec(rng, D * FF, s));
-			w.add_f32_tensor(p + "ffn_down.weight", {FF, D}, rvec(rng, FF * D, s * 2.0f));
+			w.add_matrix_quant(p + "ffn_gate.weight", D, FF, qtype, rvec(rng, D * FF, s));
+			w.add_matrix_quant(p + "ffn_up.weight", D, FF, qtype, rvec(rng, D * FF, s));
+			w.add_matrix_quant(p + "ffn_down.weight", FF, D, qtype, rvec(rng, FF * D, s * 2.0f));
 		} else {
 			w.add_f32_tensor(p + "ffn_gate_inp.weight", {D, NE}, rvec(rng, D * NE, 0.25f));
 			w.add_f32_tensor(p + "ffn_gate_exps.weight", {D, DFF_E, NE}, rvec(rng, D * DFF_E * NE, s));
@@ -1706,6 +1845,27 @@ void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
 	mtl->reset_slot(1u);
 	CHECK(mtl->run_mtp_step(&mtp_t, 2u, 1u, nullptr, 0u, true, mtp_lg.data()) == 0,
 	      "reset_slot(1u) must NOT clear slot-0 mtp_h_tokens_");
+
+	/* Capture slot-0 snapshot with MTP KV (mtp_seq_len=3) and restore into slot 1;
+	 * slot-0 MTP state must stay unperturbed and hdr.mtp_seq_len > max_seq_len_ must fail. */
+	const int32_t s0_pf[4] = {3, 7, 11, 15};
+	CHECK(mtl->embed_tokens(s0_pf, 4u) == 0 &&
+	      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0 &&
+	      mtl->sync() == 0, "mtl mtp snap prefill");
+	StateSnapshot mtp_snap;
+	CHECK(mtl->capture_state_snapshot_slot(0u, 4u, 3u, mtp_snap) == 0 &&
+	      mtp_snap.mtp_seq_len == 3u, "mtl capture slot 0 with mtp");
+	CHECK(mtl->restore_state_snapshot_slot(1u, mtp_snap) == 0,
+	      "mtl restore mtp snapshot into slot 1 must succeed and skip MTP KV");
+	/* Craft a header with hdr.mtp_seq_len > max_seq_len_ (65 > 64) -> must reject on slot 1 too */
+	StateSnapshot bad_mtp_snap = mtp_snap;
+	StateSnapshotHeader bad_hdr{};
+	std::memcpy(&bad_hdr, bad_mtp_snap.payload.data(), sizeof(bad_hdr));
+	bad_hdr.mtp_seq_len = 65u;
+	std::memcpy(bad_mtp_snap.payload.data(), &bad_hdr, sizeof(bad_hdr));
+	CHECK(mtl->restore_state_snapshot_slot(1u, bad_mtp_snap) == -EINVAL,
+	      "mtl restore_state_snapshot_slot must reject hdr.mtp_seq_len > max_seq_len_");
+
 	mtl->reset_slot(0u);
 	CHECK(mtl->run_mtp_step(&mtp_t, 0u, 1u, nullptr, 0u, true, mtp_lg.data()) == -EINVAL,
 	      "reset_slot(0u) must clear mtp_h_tokens_ so chained h_shared==nullptr fails");
@@ -1964,6 +2124,298 @@ void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 	std::printf("[PASS] metal_snapshot_isolation_and_batched_expert_split: diff_02=%.3e diff_1=%.3e es_err=%.3e\n",
 		    diff_02, diff_1, max_es);
 }
+
+void test_metal_conv_k_head_dim_quant_and_realloc(cinder_metal_ctx_t *mctx)
+{
+	/* 1. DeltaNet conv_k != 4 (conv_k=3 & conv_k=1 where conv_state==nil) + alloc_state_slots grow/shrink */
+	for (uint32_t ck : {3u, 1u}) {
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 810u + ck, 2u, 2u, false, ck));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.ssm_conv_kernel == ck, "conv_k config check");
+
+		auto ref_cpu = create_cpu_backend();
+		auto ref_mtl = create_metal_backend(mctx);
+		auto bat     = create_metal_backend(mctx);
+		CHECK(ref_cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_cpu->alloc_state(64u) == 0, "ck cpu init");
+		CHECK(ref_mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_mtl->alloc_state(64u) == 0, "ck mtl init");
+		CHECK(bat->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      bat->alloc_state_slots(64u, 4u) == 0 && bat->max_slots() == 4u, "ck bat init");
+
+		std::string lbl_m = "metal qwen35 conv_k=" + std::to_string(ck) + " vs metal-single";
+		std::string lbl_c = "metal qwen35 conv_k=" + std::to_string(ck) + " vs cpu-ref";
+		/* B>1 tiled matmul vs B==1 float4 matmul can differ by ~2e-5 across FP16 KV boundaries */
+		run_multislot_suite(lbl_m.c_str(), *ref_mtl, *bat, cfg, 1e-4f);
+		run_multislot_suite(lbl_c.c_str(), *ref_cpu, *bat, cfg, 1e-3f);
+
+		if (ck == 1u) {
+			/* Regression check: run_layer_split_moe_begin_batched on dense (!lw.is_moe)
+			 * layer must still invalidate h_nextn_tokens_ so export_mtp_hidden recomputes
+			 * output_norm instead of exporting stale pre-FFN x_norm_buf_. */
+			ScopedSharedBuf sh_a, sh_b;
+			CHECK(sh_a.init(65536u) && sh_b.init(65536u), "dense split h_nextn shared buf");
+			bat->reset_state();
+			ref_mtl->reset_state();
+			const int32_t t1 = 9;
+			std::vector<float> tmp_lg(cfg.vocab_size, 0.0f);
+			/* Embed t1 on both; arm h_nextn_tokens_=1 ONLY on bat via final_norm_and_lm_head
+			 * (which does not mutate hidden_buf_). Then run dense layer 0 via split_moe_begin. */
+			CHECK(bat->embed_tokens(&t1, 1u) == 0 &&
+			      bat->final_norm_and_lm_head(1u, true, tmp_lg.data()) == 0, "arm h_nextn");
+			const BatchItem item1[1] = {{1u, 0u}};
+			uint32_t rem_a = 99u, rem_b = 99u;
+			CHECK(bat->run_layer_split_moe_begin_batched(0u, item1, 1u, 0u, 0u, sh_a.buf(), 0u, 16384u, true, &rem_a) == 0 &&
+			      rem_a == 0u, "dense split begin bat");
+			CHECK(ref_mtl->embed_tokens(&t1, 1u) == 0 &&
+			      ref_mtl->run_layer_split_moe_begin_slot(0u, 0u, 0u, 1u, 0u, 0u, sh_b.buf(), 0u, 16384u, true, &rem_b) == 0 &&
+			      rem_b == 0u, "dense split begin ref");
+			/* Export post-output_norm hidden from both; must match exactly */
+			CHECK(bat->export_mtp_hidden(sh_a.buf(), 32768u, 1u, true) == 0 && bat->sync() == 0 &&
+			      ref_mtl->export_mtp_hidden(sh_b.buf(), 32768u, 1u, true) == 0 && ref_mtl->sync() == 0,
+			      "export_mtp_hidden after dense split begin");
+			struct cinder_metal_buf_info ia{}, ib{};
+			CHECK(cinder_metal_buf_get_info(sh_a.buf(), &ia) == 0 &&
+			      cinder_metal_buf_get_info(sh_b.buf(), &ib) == 0, "buf info");
+			const float *pa = reinterpret_cast<const float *>(static_cast<const uint8_t *>(ia.cpu_ptr) + 32768u);
+			const float *pb = reinterpret_cast<const float *>(static_cast<const uint8_t *>(ib.cpu_ptr) + 32768u);
+			float h_err = 0.0f;
+			CHECK(compare_logits_finite(pa, pb, cfg.d_model, h_err) && h_err <= 1e-6f,
+			      "dense split_moe_begin_batched failed to invalidate h_nextn_tokens_");
+			std::printf("[PASS] metal_dense_split_moe_begin_invalidates_h_nextn: err=%.3e\n", h_err);
+		}
+
+		if (ck == 3u) {
+			/* Grow 4 -> 8 slots, run batched decode across high slots {7, 5, 0} */
+			CHECK(bat->alloc_state_slots(64u, 8u) == 0 && bat->max_slots() == 8u, "grow 4->8");
+			const int32_t t0[3] = {4, 9, 14};
+			const BatchItem b0[3] = {{7u, 0u}, {5u, 0u}, {0u, 0u}};
+			const int32_t t1[3] = {11, 21, 31};
+			const BatchItem b1[3] = {{5u, 1u}, {0u, 1u}, {7u, 1u}};
+			const uint32_t V = cfg.vocab_size;
+			std::vector<float> lg_grow(3u * V, 0.0f);
+			CHECK(bat->embed_tokens(t0, 3u) == 0 &&
+			      bat->run_layer_range_batched(0u, cfg.n_layers, b0, 3u) == 0 &&
+			      bat->embed_tokens(t1, 3u) == 0 &&
+			      bat->run_layer_range_batched(0u, cfg.n_layers, b1, 3u) == 0 &&
+			      bat->final_norm_and_lm_head(3u, false, lg_grow.data()) == 0 &&
+			      bat->sync() == 0, "grow batched run");
+
+			float grow_err = 0.0f;
+			const int32_t seq_for_b1[3][2] = {{9, 11}, {14, 21}, {4, 31}};
+			for (int i = 0; i < 3; i++) {
+				std::vector<float> rl(V, 0.0f);
+				ref_mtl->reset_state();
+				CHECK(ref_mtl->embed_tokens(&seq_for_b1[i][0], 1u) == 0 &&
+				      ref_mtl->run_layer_range(0u, cfg.n_layers, 0u, 1u) == 0 &&
+				      ref_mtl->embed_tokens(&seq_for_b1[i][1], 1u) == 0 &&
+				      ref_mtl->run_layer_range(0u, cfg.n_layers, 1u, 1u) == 0 &&
+				      ref_mtl->final_norm_and_lm_head(1u, true, rl.data()) == 0 &&
+				      ref_mtl->sync() == 0, "grow ref");
+				CHECK(compare_logits_finite(lg_grow.data() + static_cast<size_t>(i) * V,
+							    rl.data(), V, grow_err),
+				      "non-finite logit after grow");
+			}
+			CHECK(grow_err <= 1e-4f, "grow 4->8 parity exceeded tol");
+
+			/* Shrink 8 -> 2 slots: slot 2 must now be OOB, slots {1, 0} must work cleanly */
+			CHECK(bat->alloc_state_slots(32u, 2u) == 0 && bat->max_slots() == 2u, "shrink 8->2");
+			const BatchItem oob_after_shrink[1] = {{2u, 0u}};
+			CHECK(bat->embed_tokens(t0, 2u) == 0 &&
+			      bat->run_layer_range_batched(0u, cfg.n_layers, oob_after_shrink, 1u) == -EINVAL,
+			      "slot 2 must be rejected after shrink to 2 slots");
+			const BatchItem s2_b0[2] = {{1u, 0u}, {0u, 0u}};
+			const int32_t   s2_t0[2] = {6, 12};
+			std::vector<float> lg_shrink(2u * V, 0.0f);
+			CHECK(bat->embed_tokens(s2_t0, 2u) == 0 &&
+			      bat->run_layer_range_batched(0u, cfg.n_layers, s2_b0, 2u) == 0 &&
+			      bat->final_norm_and_lm_head(2u, false, lg_shrink.data()) == 0 &&
+			      bat->sync() == 0, "shrink batched run");
+			float shrink_err = 0.0f;
+			for (int i = 0; i < 2; i++) {
+				std::vector<float> rl(V, 0.0f);
+				ref_mtl->reset_state();
+				CHECK(ref_mtl->embed_tokens(&s2_t0[i], 1u) == 0 &&
+				      ref_mtl->run_layer_range(0u, cfg.n_layers, 0u, 1u) == 0 &&
+				      ref_mtl->final_norm_and_lm_head(1u, true, rl.data()) == 0 &&
+				      ref_mtl->sync() == 0, "shrink ref");
+				CHECK(compare_logits_finite(lg_shrink.data() + static_cast<size_t>(i) * V,
+							    rl.data(), V, shrink_err),
+				      "non-finite logit after shrink");
+			}
+			CHECK(shrink_err <= 1e-4f, "shrink 8->2 parity exceeded tol");
+			std::printf("[PASS] metal_alloc_state_slots_grow_shrink (4->8->2): grow_err=%.3e shrink_err=%.3e\n",
+				    grow_err, shrink_err);
+		}
+	}
+
+	/* 2. head_dim = 64 (> 32) + quantized weights (Q4_0, Q8_0, Q4_K) in batched Metal decode */
+	const struct { GgmlType qt; const char *name; float cpu_tol; } qcases[] = {
+		{GgmlType::Q4_0, "Q4_0", 2e-3f},
+		{GgmlType::Q8_0, "Q8_0", 2e-3f},
+		{GgmlType::Q4_K, "Q4_K", 2e-3f},
+	};
+	for (size_t qi = 0u; qi < sizeof(qcases) / sizeof(qcases[0]); qi++) {
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 850u + static_cast<uint32_t>(qi),
+						    2u, 2u, false, 4u, /*head_dim=*/64u, qcases[qi].qt));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.head_dim == 64u && cfg.d_model == 256u, "hd64 quant cfg check");
+
+		auto ref_cpu = create_cpu_backend();
+		auto ref_mtl = create_metal_backend(mctx);
+		auto bat     = create_metal_backend(mctx);
+		CHECK(ref_cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_cpu->alloc_state(64u) == 0, "quant cpu init");
+		CHECK(ref_mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_mtl->alloc_state(64u) == 0, "quant mtl init");
+		CHECK(bat->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      bat->alloc_state_slots(64u, 4u) == 0, "quant bat init");
+
+		std::string lbl_m = std::string("metal qwen35 hd64 ") + qcases[qi].name + " vs metal-single";
+		std::string lbl_c = std::string("metal qwen35 hd64 ") + qcases[qi].name + " vs cpu-ref";
+		run_multislot_suite(lbl_m.c_str(), *ref_mtl, *bat, cfg, 2e-4f);
+		run_multislot_suite(lbl_c.c_str(), *ref_cpu, *bat, cfg, qcases[qi].cpu_tol);
+	}
+}
+
+void test_metal_expert_split_fp16_qwen4exp_and_edges(cinder_metal_ctx_t *mctx)
+{
+	/* 1. Batched ExpertSplit with FP16 wire (wire_f32=false) on Qwen35Moe & Qwen4Exp (mHC+PLE+QSA) */
+	const struct { ArchKind arch; bool wire_f32; const char *label; float tol; } cases[] = {
+		{ArchKind::Qwen35Moe, false, "metal_split_moe_qwen35moe_fp16", 3e-3f},
+		{ArchKind::Qwen4Exp,  true,  "metal_split_moe_qwen4exp_f32",   2e-4f},
+		{ArchKind::Qwen4Exp,  false, "metal_split_moe_qwen4exp_fp16",  3e-3f},
+	};
+
+	for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+		const auto &tc = cases[ci];
+		ScopedTempFile tmp(write_tiny_model(tc.arch, 900u + static_cast<uint32_t>(ci)));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		const uint32_t V = cfg.vocab_size;
+		auto mono = create_metal_backend(mctx);
+		auto pri  = create_metal_backend(mctx);
+		auto sec  = create_cpu_backend();
+
+		ExpertSlice pri_sl{0u, 2u, false, false};
+		ExpertSlice sec_sl{2u, 4u, true,  false};
+		CHECK(mono->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mono->alloc_state_slots(64u, 3u) == 0, "es mono init");
+		CHECK(pri->load_model(gguf, cfg, 0u, cfg.n_layers, true, true, pri_sl) == 0 &&
+		      pri->alloc_state_slots(64u, 3u) == 0, "es pri init");
+		CHECK(sec->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sec_sl) == 0 &&
+		      sec->alloc_state_slots(64u, 3u) == 0, "es sec init");
+
+		ScopedSharedBuf sh;
+		CHECK(sh.init(256u * 1024u), "es shared buf");
+
+		/* Check experts_only_ edge cases on a Metal experts_only backend once */
+		if (ci == 0u) {
+			auto mtl_sec = create_metal_backend(mctx);
+			CHECK(mtl_sec->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sec_sl) == 0 &&
+			      mtl_sec->alloc_state_slots(64u, 2u) == 0, "mtl experts_only init");
+			uint32_t rem = 42u;
+			CHECK(mtl_sec->run_layer_range_batched(0u, cfg.n_layers, nullptr, 0u) == 0,
+			      "experts_only run_layer_range_batched n_items==0 must return 0");
+			CHECK(mtl_sec->run_layer_split_moe_begin_batched(0u, nullptr, 0u, 2u, 4u,
+									 sh.buf(), 0u, 65536u, false, &rem) == 0 &&
+			      rem == 0u,
+			      "experts_only split_moe_begin_batched n_items==0 must return 0 & zero rem");
+			const BatchItem one[1] = {{0u, 0u}};
+			CHECK(mtl_sec->run_layer_range_batched(0u, cfg.n_layers, one, 1u) == -EINVAL,
+			      "experts_only run_layer_range_batched n_items>0 must return -EINVAL");
+			rem = 13u;
+			CHECK(mtl_sec->run_layer_split_moe_begin_batched(0u, one, 1u, 2u, 4u,
+									 sh.buf(), 0u, 65536u, false, &rem) == -EINVAL &&
+			      rem == 0u,
+			      "experts_only split_moe_begin_batched n_items>0 must return -EINVAL & zero rem");
+		}
+
+		/* Prefill slots 0 & 2 (len 5 > idx_topk=2 for QSA sparse activation on Qwen4Exp) */
+		const std::vector<int32_t> p0 = {3, 7, 11, 15, 19};
+		const std::vector<int32_t> p2 = {5, 13, 21, 29, 37, 41};
+
+		auto prefill_both = [&](uint32_t s, const std::vector<int32_t> &pr) {
+			const uint32_t n = static_cast<uint32_t>(pr.size());
+			CHECK(mono->set_ple_tokens_slot(s, pr.data(), 0u, n) == 0 &&
+			      mono->embed_tokens(pr.data(), n) == 0 &&
+			      mono->run_layer_range_slot(0u, cfg.n_layers, s, 0u, n) == 0 &&
+			      mono->sync() == 0, "mono pf");
+
+			CHECK(pri->set_ple_tokens_slot(s, pr.data(), 0u, n) == 0 &&
+			      pri->embed_tokens(pr.data(), n) == 0, "pri pf embed");
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				uint32_t rem = 0u;
+				CHECK(pri->run_layer_split_moe_begin_slot(
+					      l, s, 0u, n, 2u, 4u, sh.buf(), 0u, 65536u, tc.wire_f32, &rem) == 0,
+				      "pri pf split begin");
+				if (rem > 0u) {
+					CHECK(sec->run_moe_experts_from_shared(
+						      l, n, sh.buf(), 0u, 65536u, 131072u, tc.wire_f32) == 0,
+					      "sec pf split");
+				}
+				CHECK(pri->run_layer_split_moe_local(l, n) == 0 &&
+				      pri->run_layer_split_moe_finish(l, n, sh.buf(), 131072u,
+								      rem > 0u, tc.wire_f32) == 0,
+				      "pri pf split finish");
+			}
+			CHECK(pri->sync() == 0, "pri pf sync");
+		};
+		prefill_both(0u, p0);
+		prefill_both(2u, p2);
+
+		/* Batched decode in permuted order {2, 0} */
+		const int32_t   bt[2] = {23, 31};
+		const BatchItem bi[2] = {{2u, static_cast<uint32_t>(p2.size())},
+					 {0u, static_cast<uint32_t>(p0.size())}};
+		std::vector<float> mono_lg(2u * V, 0.0f);
+		std::vector<float> split_lg(2u * V, 0.0f);
+
+		CHECK(mono->set_ple_tokens_batched(bi, bt, 2u) == 0 &&
+		      mono->embed_tokens(bt, 2u) == 0 &&
+		      mono->run_layer_range_batched(0u, cfg.n_layers, bi, 2u) == 0 &&
+		      mono->final_norm_and_lm_head(2u, false, mono_lg.data()) == 0 &&
+		      mono->sync() == 0, "mono batched dec");
+
+		CHECK(pri->set_ple_tokens_batched(bi, bt, 2u) == 0 &&
+		      pri->embed_tokens(bt, 2u) == 0, "pri batched embed");
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			uint32_t rem = 0u;
+			CHECK(pri->run_layer_split_moe_begin_batched(
+				      l, bi, 2u, 2u, 4u, sh.buf(), 0u, 65536u, tc.wire_f32, &rem) == 0,
+			      "pri batched split begin");
+			if (rem > 0u) {
+				CHECK(sec->run_moe_experts_from_shared(
+					      l, 2u, sh.buf(), 0u, 65536u, 131072u, tc.wire_f32) == 0,
+				      "sec batched split");
+			}
+			CHECK(pri->run_layer_split_moe_local(l, 2u) == 0 &&
+			      pri->run_layer_split_moe_finish(l, 2u, sh.buf(), 131072u,
+							      rem > 0u, tc.wire_f32) == 0,
+			      "pri batched split finish");
+		}
+		CHECK(pri->final_norm_and_lm_head(2u, false, split_lg.data()) == 0 &&
+		      pri->sync() == 0, "pri batched head");
+
+		float max_err = 0.0f;
+		CHECK(compare_logits_finite(mono_lg.data(), split_lg.data(), 2u * V, max_err),
+		      "non-finite logit in fp16/qwen4exp split-moe");
+		CHECK(max_err <= tc.tol, "fp16/qwen4exp split-moe error exceeded tol");
+		std::printf("[PASS] %s: max_err=%.3e\n", tc.label, max_err);
+	}
+}
 #endif
 
 } /* namespace */
@@ -1996,6 +2448,8 @@ int main()
 	test_metal_negative_mtp_and_history(mctx);
 	test_metal_qwen4exp_snapshot_and_ple_contracts(mctx);
 	test_metal_snapshot_isolation_and_expert_split(mctx);
+	test_metal_conv_k_head_dim_quant_and_realloc(mctx);
+	test_metal_expert_split_fp16_qwen4exp_and_edges(mctx);
 	cinder_metal_ctx_destroy(mctx);
 #endif
 
