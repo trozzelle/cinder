@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -212,7 +213,13 @@ struct BatchRuntimeStatus {
 	uint32_t max_slots        = 1u;
 	uint32_t decoding_slots   = 0u;
 	uint32_t prefilling_slots = 0u;
+	uint32_t pending_slots    = 0u; /* queued in batcher pending_ + preempted_ */
 	bool     spec_mode_active = false;
+};
+
+struct KvPoolRuntimeStats {
+	KvPoolStats pool;
+	uint64_t    preemptions = 0u;
 };
 
 class DualGpuEngine {
@@ -250,6 +257,7 @@ public:
 	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
+	KvPoolRuntimeStats kv_pool_stats() const;
 
 private:
 	friend class ContinuousBatcher;
@@ -272,6 +280,10 @@ private:
 
 	std::unique_ptr<ComputeBackend> primary_;   /* single / first / prefill / target / expert-primary */
 	std::unique_ptr<ComputeBackend> secondary_; /* second / decode / draft / expert-worker */
+
+	mutable std::mutex              kv_stats_mu_;
+	KvPoolStats                     cached_kv_stats_{};
+	void                            refresh_kv_pool_stats();
 
 	uint32_t resolved_split_layer_  = 0;
 	uint32_t resolved_hip_experts_  = 0;
