@@ -18,6 +18,7 @@
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
+#include "model_weight_manifest.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
 
@@ -40,17 +41,6 @@
 
 namespace cinder {
 namespace {
-
-const TensorView *find_tensor_any(const ModelStore &gguf,
-				  const std::string &prefix,
-				  std::initializer_list<const char *> suffixes)
-{
-	for (const char *sfx : suffixes) {
-		if (const TensorView *tv = gguf.find_tensor(prefix + sfx))
-			return tv;
-	}
-	return nullptr;
-}
 
 inline size_t align16(size_t n)
 {
@@ -423,16 +413,11 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		if (layer_start > layer_end || layer_end > cfg.n_layers)
-			return -EINVAL;
-		if (cfg.d_model == 0u || cfg.vocab_size == 0u)
-			return -EINVAL;
-		if (slice.experts_only && !cfg.is_moe())
-			return -EINVAL;
-		const uint32_t req_exp_start = cfg.is_moe() ? std::min(slice.exp_start, cfg.n_experts) : 0u;
-		const uint32_t req_exp_end   = cfg.is_moe() ? std::min(slice.exp_end, cfg.n_experts) : 0u;
-		if (req_exp_end < req_exp_start)
-			return -EINVAL;
+		ModelWeightManifest manifest;
+		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
+		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
+		if (rc != 0)
+			return rc;
 
 		(void)sync();
 
@@ -443,7 +428,6 @@ public:
 			~StoreGuard() { s = nullptr; sc.clear(); sc.shrink_to_fit(); }
 		} store_guard{active_store_, upload_scratch_};
 
-		int rc = 0;
 		@autoreleasepool {
 			clear_state();
 			clear_scratch();
@@ -452,151 +436,69 @@ public:
 			cfg_             = cfg;
 			layer_start_     = layer_start;
 			layer_end_       = layer_end;
-			experts_only_    = slice.experts_only;
-			exp_start_       = req_exp_start;
-			exp_end_         = req_exp_end;
-
-			const bool need_embed = (!experts_only_ && load_embed) || slice.load_mtp;
-			const bool need_head  = (!experts_only_ && load_head)  || slice.load_mtp;
-			has_embed_       = need_embed;
-			has_head_        = need_head;
+			experts_only_    = manifest.experts_only;
+			exp_start_       = manifest.exp_start;
+			exp_end_         = manifest.exp_end;
+			has_embed_       = manifest.has_embed;
+			has_head_        = manifest.has_head;
 			max_seq_len_     = 0u;
-			has_any_full_    = false;
-			has_any_linear_  = false;
-			has_any_gate_    = false;
-			has_any_moe_     = false;
-			has_any_shexp_   = false;
-			has_any_qsa_     = false;
-			has_any_ple_     = false;
-			max_hc_low_rank_ = cfg_.hc_low_rank;
-			min_qsa_kpool_   = 0u;
-			max_d_ff_        = 0u;
-			max_d_ff_shared_ = 0u;
+			has_any_full_    = manifest.has_any_full;
+			has_any_linear_  = manifest.has_any_linear;
+			has_any_gate_    = manifest.has_any_gate;
+			has_any_moe_     = manifest.has_any_moe;
+			has_any_shexp_   = manifest.has_any_shexp;
+			has_any_qsa_     = manifest.has_any_qsa;
+			has_any_ple_     = manifest.has_any_ple;
+			max_hc_low_rank_ = manifest.max_hc_low_rank;
+			min_qsa_kpool_   = manifest.min_qsa_kpool;
+			max_d_ff_        = manifest.max_d_ff;
+			max_d_ff_shared_ = manifest.max_d_ff_shared;
 
-			if (need_embed) {
-				const TensorView *emb = gguf.find_tensor("token_embd.weight");
-				rc = validate_matrix_tensor(emb, cfg_.d_model, cfg_.vocab_size);
-				if (rc != 0) {
-					rc = emb ? rc : -ENOENT;
-					goto fail;
-				}
-				rc = upload_matrix_weight(*emb, token_embd_);
+			if (manifest.has_embed) {
+				rc = upload_matrix_weight(*manifest.token_embd, token_embd_);
 				if (rc != 0)
 					goto fail;
 			}
 
-			if (need_head) {
-				bool loaded_head_norm = false;
-				if (cfg_.has_mhc()) {
-					rc = load_mhc_block(gguf, "", "output_hc_", false, hc_head_);
-					if (rc == -ENOENT)
-						rc = load_mhc_block(gguf, "", "hc_head_", false, hc_head_);
-					if (rc == 0 && hc_head_.valid) {
-						loaded_head_norm = true;
-						if (hc_head_.low_rank > max_hc_low_rank_)
-							max_hc_low_rank_ = hc_head_.low_rank;
-					} else if (rc != -ENOENT) {
+			if (manifest.has_head) {
+				if (manifest.hc_head.valid) {
+					rc = upload_mhc_block(manifest.hc_head, hc_head_);
+					if (rc != 0)
 						goto fail;
-					}
-				}
-				if (!loaded_head_norm) {
-					const TensorView *onorm = gguf.find_tensor("output_norm.weight");
-					if (!onorm && !slice.load_mtp) {
-						rc = -ENOENT;
+				} else if (manifest.output_norm) {
+					rc = upload_f32_tensor(manifest.output_norm, cfg_.d_model, output_norm_w_);
+					if (rc != 0)
 						goto fail;
-					}
-					if (onorm) {
-						rc = upload_f32_tensor(onorm, cfg_.d_model, output_norm_w_);
-						if (rc != 0)
-							goto fail;
-					}
 				}
 
-				const TensorView *head = gguf.find_tensor("output.weight");
-				bool tied_to_embed = false;
-				if (!head && cfg_.tied_embeddings) {
-					head = gguf.find_tensor("token_embd.weight");
-					tied_to_embed = (head != nullptr && need_embed &&
-							 token_embd_.buf != nil);
-				}
-				if (!head) {
-					rc = -ENOENT;
-					goto fail;
-				}
-				rc = validate_matrix_tensor(head, cfg_.d_model, cfg_.vocab_size);
-				if (rc != 0)
-					goto fail;
-
-				if (tied_to_embed) {
+				if (manifest.tied_lm_head && token_embd_.buf != nil) {
 					lm_head_ = token_embd_;
 					[lm_head_.buf retain];
 				} else {
-					rc = upload_matrix_weight(*head, lm_head_);
+					rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 					if (rc != 0)
 						goto fail;
 				}
 			}
 
 			/* Lazy mmap-backed PLE table on host (NEVER uploaded to Metal VRAM) */
-			if (!experts_only_ && cfg_.has_ple()) {
-				bool owns_ple = false;
-				for (uint32_t l = layer_start_; l < layer_end_; l++) {
-					if (cfg_.is_ple_layer(l)) {
-						owns_ple = true;
-						break;
-					}
-				}
-				if (owns_ple) {
-					const TensorView *ple_t = find_tensor_any(gguf, "", {
-						"per_layer_token_embd.weight",
-						"per_layer_tok_embd.weight",
-					});
-					if (!ple_t || !ple_t->data || ple_t->ndims < 2u ||
-					    !ggml_type_supported(ple_t->type) ||
-					    ple_t->dims[0] != cfg_.ple_head_dim) {
-						rc = ple_t ? -EINVAL : -ENOENT;
-						goto fail;
-					}
-					const size_t rb = ggml_row_nbytes(ple_t->type, ple_t->dims[0]);
-					const uint64_t rows = ple_t->dims[1];
-					uint64_t total_b = 0u;
-					if (rb == 0u ||
-					    __builtin_mul_overflow(rows, static_cast<uint64_t>(rb), &total_b) ||
-					    total_b > ple_t->nbytes) {
-						rc = -EINVAL;
-						goto fail;
-					}
-					ple_table_data_      = ple_t->data;
-					ple_table_type_      = ple_t->type;
-					ple_table_row_bytes_ = static_cast<uint32_t>(rb);
-					ple_table_rows_      = rows;
-
-					ple_table_scale_ = 1.0f;
-					if (const TensorView *ps = find_tensor_any(gguf, "", {
-						"per_layer_token_embd.scale",
-						"per_layer_tok_embd.scale",
-					})) {
-						std::vector<float> sv;
-						if (load_tensor_f32_store(ps, sv) != 0 || sv.empty()) {
-							rc = -EINVAL;
-							goto fail;
-						}
-						ple_table_scale_ = sv[0];
-					}
-				}
+			if (manifest.has_ple_table) {
+				ple_table_data_      = manifest.ple_table->data;
+				ple_table_type_      = manifest.ple_table->type;
+				ple_table_row_bytes_ = static_cast<uint32_t>(manifest.ple_table_row_bytes);
+				ple_table_rows_      = manifest.ple_table->dims[1];
+				ple_table_scale_     = manifest.ple_table_scale;
 			}
 
-			layers_.resize(layer_end_ - layer_start_);
-			for (uint32_t l = layer_start_; l < layer_end_; l++) {
-				rc = load_layer(gguf, l, "blk." + std::to_string(l) + ".",
-						experts_only_, exp_start_, exp_end_,
-						layers_[l - layer_start_]);
+			layers_.resize(manifest.layers.size());
+			for (size_t i = 0u; i < manifest.layers.size(); i++) {
+				rc = upload_layer(manifest.layers[i], layers_[i]);
 				if (rc != 0)
 					goto fail;
 			}
 
-			if (slice.load_mtp) {
-				rc = load_mtp_block(gguf);
+			if (manifest.mtp.present) {
+				rc = upload_mtp_block(manifest.mtp);
 				if (rc != 0)
 					goto fail;
 			}
@@ -2459,21 +2361,10 @@ private:
 		return 0;
 	}
 
-	int load_tensor_f32_store(const TensorView *tv, std::vector<float> &out)
-	{
-		if (!tv)
-			return -EINVAL;
-		TensorView mv = *tv;
-		int rc = materialize_tensor_view(active_store_, *tv, upload_scratch_, &mv.data, &mv.nbytes);
-		if (rc != 0)
-			return rc;
-		return load_tensor_f32(&mv, out);
-	}
-
 	int upload_f32_tensor(const TensorView *tv, size_t expected_elems, id<MTLBuffer> &out_buf)
 	{
 		std::vector<float> tmp;
-		int rc = load_tensor_f32_store(tv, tmp);
+		int rc = load_tensor_f32_from_store(active_store_, tv, upload_scratch_, tmp);
 		if (rc != 0)
 			return rc;
 		if (expected_elems > 0u && tmp.size() != expected_elems)
@@ -3079,620 +2970,242 @@ private:
 	/* Per-layer, mHC, QSA, PLE, MoE & MTP weight loaders                 */
 	/* ------------------------------------------------------------------ */
 
-	int load_mhc_block(const ModelStore &gguf,
-			   const std::string &blk_pfx,
-			   const std::string &hc_pfx,
-			   bool require_inject,
-			   MetalMhcWeights &out)
+	int upload_mhc_block(const MhcWeightManifest &m, MetalMhcWeights &out)
 	{
-		const std::string p = blk_pfx + hc_pfx;
-		const TensorView *norm_tv = gguf.find_tensor(p + "norm.weight");
-		const TensorView *di_tv   = gguf.find_tensor(p + "down_inject.weight");
-		const TensorView *dn_tv   = gguf.find_tensor(p + "down.weight");
-		const TensorView *up_tv   = gguf.find_tensor(p + "up.weight");
-		const TensorView *in_tv   = gguf.find_tensor(p + "inject.weight");
-
-		if (!norm_tv || !up_tv || (!di_tv && !dn_tv))
-			return -ENOENT;
-		if (!di_tv && !in_tv && require_inject)
-			return -ENOENT;
-
-		const size_t res_d = cfg_.residual_dim();
-		uint32_t lr = cfg_.hc_low_rank;
-		if (di_tv) {
-			if (di_tv->ndims < 2u || di_tv->dims[0] != res_d || di_tv->dims[1] <= cfg_.hc_mult)
-				return -EINVAL;
-			if (lr == 0u)
-				lr = static_cast<uint32_t>(di_tv->dims[1] - cfg_.hc_mult);
-			if (validate_matrix_tensor(di_tv, res_d, static_cast<uint64_t>(lr) + cfg_.hc_mult) != 0)
-				return -EINVAL;
-		} else {
-			if (dn_tv->ndims < 2u || dn_tv->dims[0] != res_d)
-				return -EINVAL;
-			if (lr == 0u)
-				lr = static_cast<uint32_t>(dn_tv->dims[1]);
-			if (validate_matrix_tensor(dn_tv, res_d, lr) != 0)
-				return -EINVAL;
-			if (in_tv && validate_matrix_tensor(in_tv, res_d, cfg_.hc_mult) != 0)
-				return -EINVAL;
-		}
-		if (validate_matrix_tensor(up_tv, lr, res_d) != 0)
-			return -EINVAL;
-
 		release_mhc_weights(out);
-
-		int rc = upload_f32_tensor(norm_tv, res_d, out.norm_w);
+		int rc = upload_f32_tensor(m.norm, cfg_.residual_dim(), out.norm_w);
 		if (rc != 0)
 			goto fail;
-
-		if (di_tv) {
-			if ((rc = upload_matrix_weight(*di_tv, out.down_inject)) != 0)
+		if (m.is_fused) {
+			if ((rc = upload_matrix_weight(*m.down_inject, out.down_inject)) != 0)
 				goto fail;
 			out.is_fused = true;
 		} else {
-			if ((rc = upload_matrix_weight(*dn_tv, out.down)) != 0)
+			if ((rc = upload_matrix_weight(*m.down, out.down)) != 0)
 				goto fail;
-			if (in_tv) {
-				if ((rc = upload_matrix_weight(*in_tv, out.inject)) != 0)
-					goto fail;
-			}
+			if (m.has_inject && (rc = upload_matrix_weight(*m.inject, out.inject)) != 0)
+				goto fail;
 			out.is_fused = false;
 		}
-
-		if ((rc = upload_matrix_weight(*up_tv, out.up)) != 0)
+		if ((rc = upload_matrix_weight(*m.up, out.up)) != 0)
 			goto fail;
-
-		out.low_rank = lr;
+		out.low_rank = m.low_rank;
 		out.valid    = true;
 		return 0;
-
 	fail:
 		release_mhc_weights(out);
 		return rc;
 	}
 
-	int load_conv1d_transposed(const TensorView *conv,
-				   uint32_t channels,
-				   uint32_t conv_k,
-				   id<MTLBuffer> &out_buf)
+	int upload_conv1d_transposed(const TensorView *conv,
+				     uint32_t channels,
+				     uint32_t conv_k,
+				     id<MTLBuffer> &out_buf)
 	{
-		if (!conv)
-			return -EINVAL;
-		TensorView mv = *conv;
-		int rc = materialize_tensor_view(active_store_, *conv, upload_scratch_, &mv.data, &mv.nbytes);
-		if (rc != 0)
-			return rc;
 		std::vector<float> conv_ordered;
-		rc = load_conv1d_weight_f32(&mv, conv_k, channels, conv_ordered);
+		int rc = load_conv1d_f32_from_store(active_store_, conv, conv_k, channels,
+						    upload_scratch_, conv_ordered);
 		if (rc != 0)
 			return rc;
-
 		out_buf = upload_raw_buf(conv_ordered.data(), conv_ordered.size() * sizeof(float));
 		return (out_buf != nil) ? 0 : -ENOMEM;
 	}
 
-	int load_moe_weights(const ModelStore &gguf,
-			     const std::string &pfx,
-			     bool experts_only,
-			     uint32_t exp_start,
-			     uint32_t exp_end,
-			     MetalLayerWeights &lw)
+	int upload_moe_weights(const MoeWeightManifest &m, MetalLayerWeights &lw)
 	{
 		lw.is_moe    = true;
-		lw.exp_start = exp_start;
-		lw.exp_end   = exp_end;
-		has_any_moe_ = true;
+		lw.exp_start = m.exp_start;
+		lw.exp_end   = m.exp_end;
 
 		int rc = 0;
-		if (!experts_only) {
-			const TensorView *router = gguf.find_tensor(pfx + "ffn_gate_inp.weight");
-			if (!router)
-				return -ENOENT;
-			if (validate_matrix_tensor(router, cfg_.d_model, cfg_.n_experts) != 0)
-				return -EINVAL;
-			if ((rc = upload_matrix_weight(*router, lw.ffn_gate_inp)) != 0)
-				return rc;
-		}
+		if (m.router && (rc = upload_matrix_weight(*m.router, lw.ffn_gate_inp)) != 0)
+			return rc;
 
-		const TensorView *gu_exps = gguf.find_tensor(pfx + "ffn_gate_up_exps.weight");
-		const TensorView *g_exps  = gguf.find_tensor(pfx + "ffn_gate_exps.weight");
-		const TensorView *u_exps  = gguf.find_tensor(pfx + "ffn_up_exps.weight");
-		const TensorView *d_exps  = gguf.find_tensor(pfx + "ffn_down_exps.weight");
-		if (!d_exps || (!gu_exps && (!g_exps || !u_exps)))
-			return -ENOENT;
-
-		if (gu_exps) {
-			if (validate_expert_tensor(gu_exps, cfg_.d_model, 2u * cfg_.d_ff_expert, cfg_.n_experts) != 0)
-				return -EINVAL;
-			if ((rc = upload_expert_slice(*gu_exps, exp_start, exp_end, lw.ffn_gate_up_exps)) != 0)
+		if (m.fused_gate_up) {
+			if ((rc = upload_expert_slice(*m.gate_up_exps, m.exp_start, m.exp_end,
+						      lw.ffn_gate_up_exps)) != 0)
 				return rc;
 			lw.moe_fused_gate_up = true;
 		} else {
-			if (validate_expert_tensor(g_exps, cfg_.d_model, cfg_.d_ff_expert, cfg_.n_experts) != 0 ||
-			    validate_expert_tensor(u_exps, cfg_.d_model, cfg_.d_ff_expert, cfg_.n_experts) != 0)
-				return -EINVAL;
-			if ((rc = upload_expert_slice(*g_exps, exp_start, exp_end, lw.ffn_gate_exps)) != 0 ||
-			    (rc = upload_expert_slice(*u_exps, exp_start, exp_end, lw.ffn_up_exps)) != 0)
+			if ((rc = upload_expert_slice(*m.gate_exps, m.exp_start, m.exp_end, lw.ffn_gate_exps)) != 0 ||
+			    (rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end, lw.ffn_up_exps)) != 0)
 				return rc;
 			lw.moe_fused_gate_up = false;
 		}
-
-		if (validate_expert_tensor(d_exps, cfg_.d_ff_expert, cfg_.d_model, cfg_.n_experts) != 0)
-			return -EINVAL;
-		if ((rc = upload_expert_slice(*d_exps, exp_start, exp_end, lw.ffn_down_exps)) != 0)
+		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)
 			return rc;
 
-		if (!experts_only) {
-			const TensorView *sg  = gguf.find_tensor(pfx + "ffn_gate_shexp.weight");
-			const TensorView *su  = gguf.find_tensor(pfx + "ffn_up_shexp.weight");
-			const TensorView *sgu = gguf.find_tensor(pfx + "ffn_gate_up_shexp.weight");
-			const TensorView *sd  = gguf.find_tensor(pfx + "ffn_down_shexp.weight");
-			if (sd && ((sg && su) || sgu)) {
-				const uint32_t d_sh = (cfg_.d_ff_shared > 0u)
-						      ? cfg_.d_ff_shared
-						      : static_cast<uint32_t>(sd->dims[0]);
-				if (sgu && (!sg || !su)) {
-					if (validate_matrix_tensor(sgu, cfg_.d_model, 2u * d_sh) != 0)
-						return -EINVAL;
-					if ((rc = upload_matrix_split_rows(*sgu, d_sh, d_sh,
-									   lw.ffn_gate_shexp,
-									   lw.ffn_up_shexp)) != 0)
-						return rc;
-				} else {
-					if (validate_matrix_tensor(sg, cfg_.d_model, d_sh) != 0 ||
-					    validate_matrix_tensor(su, cfg_.d_model, d_sh) != 0)
-						return -EINVAL;
-					if ((rc = upload_matrix_weight(*sg, lw.ffn_gate_shexp)) != 0 ||
-					    (rc = upload_matrix_weight(*su, lw.ffn_up_shexp)) != 0)
-						return rc;
-				}
-				if (validate_matrix_tensor(sd, d_sh, cfg_.d_model) != 0)
-					return -EINVAL;
-				if ((rc = upload_matrix_weight(*sd, lw.ffn_down_shexp)) != 0)
+		if (m.has_shared_expert) {
+			if (m.shared_fused_gate_up) {
+				if ((rc = upload_matrix_split_rows(*m.shared_gate_up, m.d_ff_shared, m.d_ff_shared,
+								   lw.ffn_gate_shexp, lw.ffn_up_shexp)) != 0)
 					return rc;
-				if (const TensorView *sginp = gguf.find_tensor(pfx + "ffn_gate_inp_shexp.weight")) {
-					if ((rc = upload_f32_tensor(sginp, cfg_.d_model, lw.ffn_gate_inp_shexp)) != 0)
-						return rc;
-				}
-				lw.has_shared_expert = true;
-				has_any_shexp_ = true;
-				if (d_sh > max_d_ff_shared_)
-					max_d_ff_shared_ = d_sh;
+			} else {
+				if ((rc = upload_matrix_weight(*m.shared_gate, lw.ffn_gate_shexp)) != 0 ||
+				    (rc = upload_matrix_weight(*m.shared_up, lw.ffn_up_shexp)) != 0)
+					return rc;
 			}
+			if ((rc = upload_matrix_weight(*m.shared_down, lw.ffn_down_shexp)) != 0)
+				return rc;
+			if (m.shared_gate_inp &&
+			    (rc = upload_f32_tensor(m.shared_gate_inp, cfg_.d_model, lw.ffn_gate_inp_shexp)) != 0)
+				return rc;
+			lw.has_shared_expert = true;
 		}
-
 		return 0;
 	}
 
-	int load_layer(const ModelStore &gguf,
-		       uint32_t l,
-		       const std::string &pfx,
-		       bool experts_only,
-		       uint32_t exp_start,
-		       uint32_t exp_end,
-		       MetalLayerWeights &lw)
+	int upload_layer(const LayerWeightManifest &m, MetalLayerWeights &lw)
 	{
-		const bool is_mtp_layer = (l >= cfg_.n_layers);
-		lw.kind = is_mtp_layer ? LayerKind::FullAttention : cfg_.layer_kind(l);
-
-		if (experts_only) {
-			if (!cfg_.is_moe())
-				return -EINVAL;
-			return load_moe_weights(gguf, pfx, true, exp_start, exp_end, lw);
-		}
+		lw.kind = m.kind;
+		if (m.experts_only)
+			return upload_moe_weights(m.moe, lw);
 
 		int rc = 0;
-
-		/* Pre-attention and pre-FFN norms (or mHC blocks on qwen4exp) */
-		if (cfg_.has_mhc()) {
-			rc = load_mhc_block(gguf, pfx, "hc_attn_", true, lw.hc_attn);
-			if (rc == 0 && lw.hc_attn.valid) {
-				if (lw.hc_attn.low_rank > max_hc_low_rank_)
-					max_hc_low_rank_ = lw.hc_attn.low_rank;
-			} else if (rc != -ENOENT) {
+		if (m.hc_attn.valid) {
+			if ((rc = upload_mhc_block(m.hc_attn, lw.hc_attn)) != 0)
 				return rc;
-			}
-			rc = load_mhc_block(gguf, pfx, "hc_ffn_", true, lw.hc_ffn);
-			if (rc == 0 && lw.hc_ffn.valid) {
-				if (lw.hc_ffn.low_rank > max_hc_low_rank_)
-					max_hc_low_rank_ = lw.hc_ffn.low_rank;
-			} else if (rc != -ENOENT) {
-				return rc;
-			}
-		}
-
-		if (!lw.hc_attn.valid) {
-			const TensorView *anorm = gguf.find_tensor(pfx + "attn_norm.weight");
-			if (!anorm)
-				return -ENOENT;
-			if ((rc = upload_f32_tensor(anorm, cfg_.d_model, lw.attn_norm_w)) != 0)
+		} else {
+			if ((rc = upload_f32_tensor(m.attn_norm, cfg_.d_model, lw.attn_norm_w)) != 0)
 				return rc;
 		}
-		if (!lw.hc_ffn.valid) {
-			const TensorView *fnorm = gguf.find_tensor(pfx + "ffn_norm.weight");
-			if (!fnorm)
-				fnorm = gguf.find_tensor(pfx + "post_attention_norm.weight");
-			if (!fnorm)
-				return -ENOENT;
-			if ((rc = upload_f32_tensor(fnorm, cfg_.d_model, lw.ffn_norm_w)) != 0)
+		if (m.hc_ffn.valid) {
+			if ((rc = upload_mhc_block(m.hc_ffn, lw.hc_ffn)) != 0)
+				return rc;
+		} else {
+			if ((rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
 				return rc;
 		}
 
-		/* Optional PLE per-layer weights */
-		if (!is_mtp_layer && cfg_.is_ple_layer(l)) {
-			const TensorView *pk = find_tensor_any(gguf, pfx, {
-				"ple_key.weight", "ple_k.weight", "ple_key_proj.weight",
-			});
-			const TensorView *pv = find_tensor_any(gguf, pfx, {
-				"ple_value.weight", "ple_v.weight", "ple_value_proj.weight",
-			});
-			const TensorView *pc = find_tensor_any(gguf, pfx, {
-				"ple_conv1d.weight", "ple_conv.weight",
-			});
-			if (pk && pv) {
-				const uint64_t emb_dim = static_cast<uint64_t>(cfg_.ple_n_heads) * cfg_.ple_head_dim;
-				const uint32_t k_streams = (pk->dims[1] == cfg_.residual_dim()) ? cfg_.hc_mult : 1u;
-				if (validate_matrix_tensor(pk, emb_dim, static_cast<uint64_t>(k_streams) * cfg_.d_model) != 0 ||
-				    validate_matrix_tensor(pv, emb_dim, cfg_.d_model) != 0)
-					return -EINVAL;
-				if ((rc = upload_matrix_weight(*pk, lw.ple_key)) != 0 ||
-				    (rc = upload_matrix_weight(*pv, lw.ple_value)) != 0)
-					return rc;
-				lw.ple_key_streams = k_streams;
-
-				if (const TensorView *pkn = find_tensor_any(gguf, pfx, {
-					"ple_norm_key.weight", "ple_key_norm.weight", "ple_k_norm.weight",
-				})) {
-					const uint64_t ne = pkn->nelements();
-					if (ne != cfg_.d_model && ne != cfg_.residual_dim())
-						return -EINVAL;
-					if ((rc = upload_f32_tensor(pkn, static_cast<size_t>(ne), lw.ple_key_norm_w)) != 0)
-						return rc;
-					lw.ple_k_norm_per_stream = (ne == cfg_.residual_dim() && cfg_.hc_mult > 1u);
-				}
-				if (const TensorView *phn = find_tensor_any(gguf, pfx, {
-					"ple_norm_query.weight", "ple_hidden_norm.weight",
-					"ple_q_norm.weight", "ple_query_norm.weight", "ple_norm.weight",
-				})) {
-					const uint64_t ne = phn->nelements();
-					if (ne != cfg_.d_model && ne != cfg_.residual_dim())
-						return -EINVAL;
-					if ((rc = upload_f32_tensor(phn, static_cast<size_t>(ne), lw.ple_hidden_norm_w)) != 0)
-						return rc;
-					lw.ple_h_norm_per_stream = (ne == cfg_.residual_dim() && cfg_.hc_mult > 1u);
-				}
-				if (const TensorView *pcn = find_tensor_any(gguf, pfx, {
-					"ple_norm_conv.weight", "ple_conv_norm.weight",
-				})) {
-					const uint64_t ne = pcn->nelements();
-					if (ne != cfg_.d_model && ne != cfg_.residual_dim())
-						return -EINVAL;
-					if ((rc = upload_f32_tensor(pcn, static_cast<size_t>(ne), lw.ple_conv_norm_w)) != 0)
-						return rc;
-					lw.ple_c_norm_per_stream = (ne == cfg_.residual_dim() && cfg_.hc_mult > 1u);
-				}
-				if (pc && cfg_.ple_conv_kernel > 0u) {
-					const uint64_t ne = pc->nelements();
-					const uint32_t ch = static_cast<uint32_t>(ne / cfg_.ple_conv_kernel);
-					lw.ple_conv_streams = (ch == cfg_.residual_dim()) ? cfg_.hc_mult : 1u;
-					if ((rc = load_conv1d_transposed(pc,
-									 lw.ple_conv_streams * cfg_.d_model,
-									 cfg_.ple_conv_kernel,
-									 lw.ple_conv1d_w)) != 0)
-						return rc;
-				}
-				for (size_t pi = 0; pi < cfg_.ple_layers.size(); pi++) {
-					if (cfg_.ple_layers[pi] == l) {
-						lw.ple_layer_idx = static_cast<uint32_t>(pi);
-						break;
-					}
-				}
-				lw.has_ple = true;
-				has_any_ple_ = true;
-			}
+		if (m.ple.present) {
+			if ((rc = upload_matrix_weight(*m.ple.key, lw.ple_key)) != 0 ||
+			    (rc = upload_matrix_weight(*m.ple.value, lw.ple_value)) != 0)
+				return rc;
+			lw.ple_key_streams       = m.ple.key_streams;
+			lw.ple_conv_streams      = m.ple.conv_streams;
+			lw.ple_k_norm_per_stream = m.ple.key_norm_per_stream;
+			lw.ple_h_norm_per_stream = m.ple.hidden_norm_per_stream;
+			lw.ple_c_norm_per_stream = m.ple.conv_norm_per_stream;
+			lw.ple_layer_idx         = m.ple.ple_layer_idx;
+			if (m.ple.key_norm &&
+			    (rc = upload_f32_tensor(m.ple.key_norm, static_cast<size_t>(m.ple.key_norm->nelements()),
+						    lw.ple_key_norm_w)) != 0)
+				return rc;
+			if (m.ple.hidden_norm &&
+			    (rc = upload_f32_tensor(m.ple.hidden_norm, static_cast<size_t>(m.ple.hidden_norm->nelements()),
+						    lw.ple_hidden_norm_w)) != 0)
+				return rc;
+			if (m.ple.conv_norm &&
+			    (rc = upload_f32_tensor(m.ple.conv_norm, static_cast<size_t>(m.ple.conv_norm->nelements()),
+						    lw.ple_conv_norm_w)) != 0)
+				return rc;
+			if (m.ple.conv1d &&
+			    (rc = upload_conv1d_transposed(m.ple.conv1d, m.ple.conv_streams * cfg_.d_model,
+							   cfg_.ple_conv_kernel, lw.ple_conv1d_w)) != 0)
+				return rc;
+			lw.has_ple = true;
 		}
 
-		/* Attention or LinearAttention (Gated DeltaNet) */
-		if (lw.kind == LayerKind::FullAttention) {
-			has_any_full_ = true;
-			if (cfg_.n_heads == 0u || cfg_.n_kv_heads == 0u || cfg_.head_dim == 0u)
-				return -EINVAL;
-			const uint64_t q_dim  = static_cast<uint64_t>(cfg_.n_heads) * cfg_.head_dim;
-			const uint64_t kv_dim = static_cast<uint64_t>(cfg_.n_kv_heads) * cfg_.head_dim;
-
-			const TensorView *wq = gguf.find_tensor(pfx + "attn_q.weight");
-			const TensorView *wk = gguf.find_tensor(pfx + "attn_k.weight");
-			const TensorView *wv = gguf.find_tensor(pfx + "attn_v.weight");
-			const TensorView *wo = gguf.find_tensor(pfx + "attn_output.weight");
-			if (!wq || !wk || !wv || !wo)
-				return -ENOENT;
-
-			lw.has_output_gate = (wq->dims[1] == 2u * q_dim);
-			if (lw.has_output_gate)
-				has_any_gate_ = true;
-			const uint64_t expected_q_out = lw.has_output_gate ? (2u * q_dim) : q_dim;
-			if (validate_matrix_tensor(wq, cfg_.d_model, expected_q_out) != 0 ||
-			    validate_matrix_tensor(wk, cfg_.d_model, kv_dim) != 0 ||
-			    validate_matrix_tensor(wv, cfg_.d_model, kv_dim) != 0 ||
-			    validate_matrix_tensor(wo, q_dim, cfg_.d_model) != 0)
-				return -EINVAL;
-
-			if ((rc = upload_matrix_weight(*wq, lw.attn_q)) != 0 ||
-			    (rc = upload_matrix_weight(*wk, lw.attn_k)) != 0 ||
-			    (rc = upload_matrix_weight(*wv, lw.attn_v)) != 0 ||
-			    (rc = upload_matrix_weight(*wo, lw.attn_output)) != 0)
+		if (m.kind == LayerKind::FullAttention) {
+			lw.has_output_gate = m.full_attn.has_output_gate;
+			if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
+			    (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
+			    (rc = upload_matrix_weight(*m.full_attn.v, lw.attn_v)) != 0 ||
+			    (rc = upload_matrix_weight(*m.full_attn.output, lw.attn_output)) != 0)
 				return rc;
-
-			if (const TensorView *bq = gguf.find_tensor(pfx + "attn_q.bias")) {
-				if ((rc = upload_f32_tensor(bq, static_cast<size_t>(expected_q_out),
-							    lw.attn_q_bias)) != 0)
+			if (m.full_attn.q_bias &&
+			    (rc = upload_f32_tensor(m.full_attn.q_bias, static_cast<size_t>(m.full_attn.q_bias->nelements()),
+						    lw.attn_q_bias)) != 0)
+				return rc;
+			if (m.full_attn.k_bias &&
+			    (rc = upload_f32_tensor(m.full_attn.k_bias, static_cast<size_t>(m.full_attn.k_bias->nelements()),
+						    lw.attn_k_bias)) != 0)
+				return rc;
+			if (m.full_attn.v_bias &&
+			    (rc = upload_f32_tensor(m.full_attn.v_bias, static_cast<size_t>(m.full_attn.v_bias->nelements()),
+						    lw.attn_v_bias)) != 0)
+				return rc;
+			if (m.full_attn.output_bias &&
+			    (rc = upload_f32_tensor(m.full_attn.output_bias, cfg_.d_model, lw.attn_output_bias)) != 0)
+				return rc;
+			if (m.full_attn.q_norm &&
+			    (rc = upload_f32_tensor(m.full_attn.q_norm, cfg_.head_dim, lw.attn_q_norm_w)) != 0)
+				return rc;
+			if (m.full_attn.k_norm &&
+			    (rc = upload_f32_tensor(m.full_attn.k_norm, cfg_.head_dim, lw.attn_k_norm_w)) != 0)
+				return rc;
+			if (m.full_attn.qsa.present) {
+				if ((rc = upload_matrix_weight(*m.full_attn.qsa.idx_q, lw.idx_q)) != 0 ||
+				    (rc = upload_matrix_weight(*m.full_attn.qsa.idx_k, lw.idx_k)) != 0)
 					return rc;
-			}
-			if (const TensorView *bk = gguf.find_tensor(pfx + "attn_k.bias")) {
-				if ((rc = upload_f32_tensor(bk, static_cast<size_t>(kv_dim),
-							    lw.attn_k_bias)) != 0)
+				if (m.full_attn.qsa.idx_q_norm &&
+				    (rc = upload_f32_tensor(m.full_attn.qsa.idx_q_norm, cfg_.indexer_head_dim,
+							    lw.idx_q_norm_w)) != 0)
 					return rc;
-			}
-			if (const TensorView *bv = gguf.find_tensor(pfx + "attn_v.bias")) {
-				if ((rc = upload_f32_tensor(bv, static_cast<size_t>(kv_dim),
-							    lw.attn_v_bias)) != 0)
+				if (m.full_attn.qsa.idx_k_norm &&
+				    (rc = upload_f32_tensor(m.full_attn.qsa.idx_k_norm, cfg_.indexer_head_dim,
+							    lw.idx_k_norm_w)) != 0)
 					return rc;
-			}
-			if (const TensorView *bo = gguf.find_tensor(pfx + "attn_output.bias")) {
-				if ((rc = upload_f32_tensor(bo, cfg_.d_model,
-							    lw.attn_output_bias)) != 0)
-					return rc;
-			}
-			if (const TensorView *qn = gguf.find_tensor(pfx + "attn_q_norm.weight")) {
-				if ((rc = upload_f32_tensor(qn, cfg_.head_dim,
-							    lw.attn_q_norm_w)) != 0)
-					return rc;
-			}
-			if (const TensorView *kn = gguf.find_tensor(pfx + "attn_k_norm.weight")) {
-				if ((rc = upload_f32_tensor(kn, cfg_.head_dim,
-							    lw.attn_k_norm_w)) != 0)
-					return rc;
-			}
-
-			/* Optional QSA Sparse Indexer weights (qwen4exp) */
-			const uint32_t kpool = is_mtp_layer ? 0u : cfg_.qsa_compress_ratio(l);
-			if (kpool > 0u && cfg_.indexer_n_heads > 0u && cfg_.indexer_head_dim > 0u) {
-				const TensorView *iq = find_tensor_any(gguf, pfx, {
-					"indexer.q_proj.weight", "index_q.weight", "indexer_q.weight",
-					"attn_index_q.weight", "attn_indexer_q.weight", "qsa_index_q.weight",
-				});
-				const TensorView *ik = find_tensor_any(gguf, pfx, {
-					"indexer.k_proj.weight", "index_k.weight", "indexer_k.weight",
-					"attn_index_k.weight", "attn_indexer_k.weight", "qsa_index_k.weight",
-				});
-				if (iq || ik) {
-					if (!iq || !ik)
-						return -ENOENT;
-					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
-								   cfg_.indexer_head_dim;
-					if (validate_matrix_tensor(iq, cfg_.d_model, idx_q_out) != 0 ||
-					    validate_matrix_tensor(ik, cfg_.d_model, cfg_.indexer_head_dim) != 0)
-						return -EINVAL;
-					if ((rc = upload_matrix_weight(*iq, lw.idx_q)) != 0 ||
-					    (rc = upload_matrix_weight(*ik, lw.idx_k)) != 0)
-						return rc;
-					if (const TensorView *iqn = find_tensor_any(gguf, pfx, {
-						"indexer.q_norm.weight", "index_q_norm.weight", "indexer_q_norm.weight",
-						"attn_index_q_norm.weight", "attn_indexer_q_norm.weight", "qsa_index_q_norm.weight",
-					})) {
-						if ((rc = upload_f32_tensor(iqn, cfg_.indexer_head_dim,
-									    lw.idx_q_norm_w)) != 0)
-							return rc;
-					}
-					if (const TensorView *ikn = find_tensor_any(gguf, pfx, {
-						"indexer.k_norm.weight", "index_k_norm.weight", "indexer_k_norm.weight",
-						"attn_index_k_norm.weight", "attn_indexer_k_norm.weight", "qsa_index_k_norm.weight",
-					})) {
-						if ((rc = upload_f32_tensor(ikn, cfg_.indexer_head_dim,
-									    lw.idx_k_norm_w)) != 0)
-							return rc;
-					}
-					lw.has_qsa   = true;
-					lw.qsa_kpool = kpool;
-					has_any_qsa_ = true;
-					if (min_qsa_kpool_ == 0u || kpool < min_qsa_kpool_)
-						min_qsa_kpool_ = kpool;
-				}
+				lw.has_qsa   = true;
+				lw.qsa_kpool = m.full_attn.qsa.kpool;
 			}
 		} else {
-			has_any_linear_ = true;
-			if (cfg_.ssm_key_heads == 0u || cfg_.ssm_val_heads == 0u ||
-			    cfg_.ssm_key_dim == 0u || cfg_.ssm_val_dim == 0u ||
-			    cfg_.ssm_conv_kernel == 0u)
-				return -EINVAL;
-			const uint64_t expect_qkv =
-				2u * static_cast<uint64_t>(cfg_.ssm_key_heads) * cfg_.ssm_key_dim +
-				static_cast<uint64_t>(cfg_.ssm_val_heads) * cfg_.ssm_val_dim;
-			const uint64_t expect_inner =
-				static_cast<uint64_t>(cfg_.ssm_val_heads) * cfg_.ssm_val_dim;
-			if (cfg_.ssm_qkv_dim != expect_qkv || cfg_.ssm_inner_dim != expect_inner)
-				return -EINVAL;
-
-			const TensorView *qkvz  = gguf.find_tensor(pfx + "attn_qkvz.weight");
-			const TensorView *qkv   = gguf.find_tensor(pfx + "attn_qkv.weight");
-			const TensorView *gate  = gguf.find_tensor(pfx + "attn_gate.weight");
-			const TensorView *ba    = gguf.find_tensor(pfx + "ssm_ba.weight");
-			const TensorView *alpha = gguf.find_tensor(pfx + "ssm_alpha.weight");
-			const TensorView *beta  = gguf.find_tensor(pfx + "ssm_beta.weight");
-			const TensorView *dt_b  = gguf.find_tensor(pfx + "ssm_dt.bias");
-			const TensorView *ssm_a = gguf.find_tensor(pfx + "ssm_a");
-			const TensorView *conv  = gguf.find_tensor(pfx + "ssm_conv1d.weight");
-			const TensorView *snorm = gguf.find_tensor(pfx + "ssm_norm.weight");
-			const TensorView *sout  = gguf.find_tensor(pfx + "ssm_out.weight");
-
-			if ((!qkvz && (!qkv || !gate)) || (!ba && (!alpha || !beta)) ||
-			    !dt_b || !ssm_a || !conv || !snorm || !sout)
-				return -ENOENT;
-
-			if (qkvz) {
-				if (validate_matrix_tensor(qkvz, cfg_.d_model,
-							   static_cast<uint64_t>(cfg_.ssm_qkv_dim) + cfg_.ssm_inner_dim) != 0)
-					return -EINVAL;
-				if ((rc = upload_matrix_split_rows(*qkvz, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
-								   lw.attn_qkv, lw.attn_gate)) != 0)
+			if (m.linear_attn.fused_qkvz) {
+				if ((rc = upload_matrix_split_rows(*m.linear_attn.qkvz, cfg_.ssm_qkv_dim,
+								   cfg_.ssm_inner_dim, lw.attn_qkv, lw.attn_gate)) != 0)
 					return rc;
 			} else {
-				if (validate_matrix_tensor(qkv, cfg_.d_model, cfg_.ssm_qkv_dim) != 0 ||
-				    validate_matrix_tensor(gate, cfg_.d_model, cfg_.ssm_inner_dim) != 0)
-					return -EINVAL;
-				if ((rc = upload_matrix_weight(*qkv, lw.attn_qkv)) != 0 ||
-				    (rc = upload_matrix_weight(*gate, lw.attn_gate)) != 0)
+				if ((rc = upload_matrix_weight(*m.linear_attn.qkv, lw.attn_qkv)) != 0 ||
+				    (rc = upload_matrix_weight(*m.linear_attn.gate, lw.attn_gate)) != 0)
 					return rc;
 			}
-
-			if (ba) {
-				if (validate_matrix_tensor(ba, cfg_.d_model, 2u * cfg_.ssm_val_heads) != 0)
-					return -EINVAL;
-				if ((rc = upload_matrix_split_rows(*ba, cfg_.ssm_val_heads, cfg_.ssm_val_heads,
-								   lw.ssm_beta, lw.ssm_alpha)) != 0)
+			if (m.linear_attn.fused_ba) {
+				if ((rc = upload_matrix_split_rows(*m.linear_attn.ba, cfg_.ssm_val_heads,
+								   cfg_.ssm_val_heads, lw.ssm_beta, lw.ssm_alpha)) != 0)
 					return rc;
 			} else {
-				if (validate_matrix_tensor(alpha, cfg_.d_model, cfg_.ssm_val_heads) != 0 ||
-				    validate_matrix_tensor(beta, cfg_.d_model, cfg_.ssm_val_heads) != 0)
-					return -EINVAL;
-				if ((rc = upload_matrix_weight(*alpha, lw.ssm_alpha)) != 0 ||
-				    (rc = upload_matrix_weight(*beta, lw.ssm_beta)) != 0)
+				if ((rc = upload_matrix_weight(*m.linear_attn.alpha, lw.ssm_alpha)) != 0 ||
+				    (rc = upload_matrix_weight(*m.linear_attn.beta, lw.ssm_beta)) != 0)
 					return rc;
 			}
-
-			if (validate_matrix_tensor(sout, cfg_.ssm_inner_dim, cfg_.d_model) != 0)
-				return -EINVAL;
-			if ((rc = upload_matrix_weight(*sout, lw.ssm_out)) != 0)
-				return rc;
-
-			if ((rc = upload_f32_tensor(dt_b, cfg_.ssm_val_heads, lw.ssm_dt_bias)) != 0 ||
-			    (rc = upload_f32_tensor(ssm_a, cfg_.ssm_val_heads, lw.ssm_a)) != 0 ||
-			    (rc = upload_f32_tensor(snorm, cfg_.ssm_val_dim, lw.ssm_norm_w)) != 0)
-				return rc;
-
-			if ((rc = load_conv1d_transposed(conv, cfg_.ssm_qkv_dim, cfg_.ssm_conv_kernel,
-							 lw.ssm_conv1d_w)) != 0)
+			if ((rc = upload_matrix_weight(*m.linear_attn.out, lw.ssm_out)) != 0 ||
+			    (rc = upload_f32_tensor(m.linear_attn.dt_bias, cfg_.ssm_val_heads, lw.ssm_dt_bias)) != 0 ||
+			    (rc = upload_f32_tensor(m.linear_attn.ssm_a, cfg_.ssm_val_heads, lw.ssm_a)) != 0 ||
+			    (rc = upload_f32_tensor(m.linear_attn.norm, cfg_.ssm_val_dim, lw.ssm_norm_w)) != 0 ||
+			    (rc = upload_conv1d_transposed(m.linear_attn.conv1d, cfg_.ssm_qkv_dim,
+							   cfg_.ssm_conv_kernel, lw.ssm_conv1d_w)) != 0)
 				return rc;
 		}
 
-		/* FFN: MoE vs Dense SwiGLU */
-		const bool layer_has_moe = cfg_.is_moe() &&
-					   (gguf.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr);
-		if (layer_has_moe) {
-			return load_moe_weights(gguf, pfx, false, exp_start, exp_end, lw);
-		}
+		if (m.moe.present)
+			return upload_moe_weights(m.moe, lw);
 
-		const TensorView *fg = gguf.find_tensor(pfx + "ffn_gate.weight");
-		const TensorView *fu = gguf.find_tensor(pfx + "ffn_up.weight");
-		const TensorView *fd = gguf.find_tensor(pfx + "ffn_down.weight");
-		if (!fg || !fu || !fd)
-			return -ENOENT;
-		const uint32_t d_ff = (cfg_.d_ff > 0u) ? cfg_.d_ff : static_cast<uint32_t>(fg->dims[1]);
-		if (validate_matrix_tensor(fg, cfg_.d_model, d_ff) != 0 ||
-		    validate_matrix_tensor(fu, cfg_.d_model, d_ff) != 0 ||
-		    validate_matrix_tensor(fd, d_ff, cfg_.d_model) != 0)
-			return -EINVAL;
-
-		if ((rc = upload_matrix_weight(*fg, lw.ffn_gate)) != 0 ||
-		    (rc = upload_matrix_weight(*fu, lw.ffn_up)) != 0 ||
-		    (rc = upload_matrix_weight(*fd, lw.ffn_down)) != 0)
+		if ((rc = upload_matrix_weight(*m.dense_ffn.gate, lw.ffn_gate)) != 0 ||
+		    (rc = upload_matrix_weight(*m.dense_ffn.up, lw.ffn_up)) != 0 ||
+		    (rc = upload_matrix_weight(*m.dense_ffn.down, lw.ffn_down)) != 0)
 			return rc;
-		if (d_ff > max_d_ff_)
-			max_d_ff_ = d_ff;
-
 		return 0;
 	}
 
-	int load_mtp_block(const ModelStore &gguf)
+	int upload_mtp_block(const MtpWeightManifest &m)
 	{
-		uint32_t mtp_l = cfg_.mtp_layer_idx();
-		if (!gguf.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
-		    gguf.find_tensor("blk.0.nextn.eh_proj.weight")) {
-			mtp_l = 0u;
-		}
-		const std::string blk_pfx = "blk." + std::to_string(mtp_l) + ".";
-
-		const TensorView *eh = gguf.find_tensor(blk_pfx + "nextn.eh_proj.weight");
-		if (!eh)
-			eh = gguf.find_tensor("nextn.eh_proj.weight");
-		if (!eh)
-			eh = gguf.find_tensor("mtp.eh_proj.weight");
-		if (!eh || eh->ndims < 2u)
-			return -ENOENT;
-
-		const TensorView *en = gguf.find_tensor(blk_pfx + "nextn.enorm.weight");
-		if (!en) en = gguf.find_tensor("nextn.enorm.weight");
-		if (!en) en = gguf.find_tensor("mtp.enorm.weight");
-
-		const TensorView *hn = gguf.find_tensor(blk_pfx + "nextn.hnorm.weight");
-		if (!hn) hn = gguf.find_tensor("nextn.hnorm.weight");
-		if (!hn) hn = gguf.find_tensor("mtp.hnorm.weight");
-
 		int rc = 0;
-		uint32_t e_dim = cfg_.d_model;
-		if (en) {
-			const uint64_t ne = en->nelements();
-			if (ne != cfg_.d_model && ne != cfg_.residual_dim())
-				return -EINVAL;
-			e_dim = static_cast<uint32_t>(ne);
-			if ((rc = upload_f32_tensor(en, e_dim, mtp_.enorm_w)) != 0)
-				return rc;
-		}
-
-		uint32_t h_dim = (eh->dims[0] > e_dim) ? static_cast<uint32_t>(eh->dims[0] - e_dim) : cfg_.d_model;
-		if (hn) {
-			const uint64_t ne = hn->nelements();
-			if (ne != cfg_.d_model && ne != cfg_.residual_dim())
-				return -EINVAL;
-			h_dim = static_cast<uint32_t>(ne);
-			if ((rc = upload_f32_tensor(hn, h_dim, mtp_.hnorm_w)) != 0)
-				return rc;
-		}
-
-		const TensorView *shn = gguf.find_tensor(blk_pfx + "nextn.shared_head_norm.weight");
-		if (!shn) shn = gguf.find_tensor("nextn.shared_head_norm.weight");
-		if (!shn) shn = gguf.find_tensor("mtp.shared_head_norm.weight");
-		if (shn) {
-			if ((rc = upload_f32_tensor(shn, cfg_.d_model, mtp_.head_norm_w)) != 0)
-				return rc;
-		}
-		if (cfg_.has_mhc()) {
-			rc = load_mhc_block(gguf, blk_pfx, "nextn.hc_head_", false, mtp_.hc_head);
-			if (rc == -ENOENT)
-				rc = load_mhc_block(gguf, "nextn.", "hc_head_", false, mtp_.hc_head);
-			if (rc == 0 && mtp_.hc_head.valid) {
-				if (mtp_.hc_head.low_rank > max_hc_low_rank_)
-					max_hc_low_rank_ = mtp_.hc_head.low_rank;
-			} else if (rc != -ENOENT) {
-				return rc;
-			}
-		}
-
-		/* Load MTP's single decoder layer from blk.<mtp_l>. or nextn. with full expert range */
-		const std::string layer_pfx = (gguf.find_tensor(blk_pfx + "attn_q.weight") != nullptr)
-					      ? blk_pfx : std::string("nextn.");
-		rc = load_layer(gguf, cfg_.mtp_layer_idx(), layer_pfx, false,
-				0u, cfg_.n_experts, mtp_.layer);
-		if (rc != 0)
+		if (m.enorm && (rc = upload_f32_tensor(m.enorm, m.enorm_dim, mtp_.enorm_w)) != 0)
 			return rc;
-
-		const bool mtp_uses_mhc = cfg_.has_mhc() && mtp_.layer.hc_attn.valid;
-		const bool per_stream_eh = (mtp_uses_mhc &&
-					    e_dim == cfg_.d_model &&
-					    h_dim == cfg_.residual_dim() &&
-					    eh->dims[0] == 2u * static_cast<uint64_t>(cfg_.d_model) &&
-					    eh->dims[1] == cfg_.d_model);
-		if ((!per_stream_eh &&
-		     eh->dims[0] != static_cast<uint64_t>(e_dim) + h_dim &&
-		     eh->dims[0] != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
-		    (eh->dims[1] != cfg_.d_model && eh->dims[1] != cfg_.residual_dim()))
-			return -EINVAL;
-		if ((rc = upload_matrix_weight(*eh, mtp_.eh_proj)) != 0)
+		if (m.hnorm && (rc = upload_f32_tensor(m.hnorm, m.hnorm_dim, mtp_.hnorm_w)) != 0)
 			return rc;
-		mtp_.enorm_dim = e_dim;
-		mtp_.hnorm_dim = h_dim;
-
-		mtp_.loaded = true;
+		if (m.shared_head_norm &&
+		    (rc = upload_f32_tensor(m.shared_head_norm, cfg_.d_model, mtp_.head_norm_w)) != 0)
+			return rc;
+		if (m.hc_head.valid && (rc = upload_mhc_block(m.hc_head, mtp_.hc_head)) != 0)
+			return rc;
+		if ((rc = upload_layer(m.layer, mtp_.layer)) != 0)
+			return rc;
+		if ((rc = upload_matrix_weight(*m.eh_proj, mtp_.eh_proj)) != 0)
+			return rc;
+		mtp_.enorm_dim = m.enorm_dim;
+		mtp_.hnorm_dim = m.hnorm_dim;
+		mtp_.loaded    = true;
 		return 0;
 	}
 
