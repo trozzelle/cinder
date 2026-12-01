@@ -5819,7 +5819,7 @@ private:
 			}
 			if (!is_export && n_tokens > 0u) {
 				if (!kv_range_writable(0u, pos_start, n_tokens))
-					return -EPERM;
+					return -EINVAL;
 				int erc = kv_pool_.ensure_slot_blocks(0u, pos_start + n_tokens);
 				if (erc != 0)
 					return erc;
@@ -5827,7 +5827,7 @@ private:
 				const uint32_t b_end   = KvBlockPool::blocks_for_tokens(pos_start + n_tokens);
 				for (uint32_t b = b_first; b < b_end; b++) {
 					if (!kv_pool_.is_block_writable(0u, b))
-						return -EPERM;
+						return -EINVAL;
 				}
 			}
 
