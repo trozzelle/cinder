@@ -89,6 +89,49 @@ struct AttnBatchedParams {
 	float      scale;
 };
 
+struct KvWritePagedParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_kv_heads;
+	cinder_u32 head_dim;
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type_k;
+	cinder_u32 kv_type_v;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
+	cinder_u32 is_batched;
+	cinder_u32 use_group32; /* 1 when head_dim % 32 == 0 */
+};
+
+struct AttnPagedParams {
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 n_kv_heads;
+	cinder_u32 head_dim;
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type_k;
+	cinder_u32 kv_type_v;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
+	cinder_u32 has_output_gate;
+	cinder_u32 is_batched;
+	cinder_u32 n_splits;
+	float      scale;
+	cinder_u32 pad;
+};
+
+struct AttnSplitKReduceParams {
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	cinder_u32 n_splits;
+	cinder_u32 has_output_gate;
+	cinder_u32 pad;
+};
+
 struct ElemParams {
 	cinder_u32 count;
 };
@@ -238,6 +281,13 @@ struct QsaSparseAttnParams {
 	cinder_u32 kpool;
 	cinder_u32 max_select_blocks;
 	float      scale;
+	cinder_u32 slot_id;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type_k;
+	cinder_u32 kv_type_v;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
+	cinder_u32 pad;
 };
 
 struct PleGateValueParams {

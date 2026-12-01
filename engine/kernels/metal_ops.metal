@@ -1978,6 +1978,166 @@ kernel void kv_cache_write_batched(device const float           *k_in      [[buf
 }
 
 /* -------------------------------------------------------------------------- */
+/* 4b. Stage 2b.4 Paged KV (F16 / Q8_0 / Q4_0) & Adaptive Split-K Helpers     */
+/* -------------------------------------------------------------------------- */
+
+constant uint KV_TYPE_F16   = 0u;
+constant uint KV_TYPE_Q8_0  = 1u;
+constant uint KV_TYPE_Q4_0  = 2u;
+constant uint KV_BLOCK_SIZE = 16u;
+
+inline ulong kv_pool_row_offset(uint phys_blk,
+				uint kvh,
+				uint off_in_blk,
+				uint n_kv_heads,
+				uint row_bytes)
+{
+	return (ulong(phys_blk) * ulong(n_kv_heads) + ulong(kvh)) *
+		       (ulong(KV_BLOCK_SIZE) * ulong(row_bytes)) +
+	       ulong(off_in_blk) * ulong(row_bytes);
+}
+
+inline void kv_pack_group32(uint kv_type,
+			    device const float *src32,
+			    device uchar *dst)
+{
+	if (kv_type == KV_TYPE_F16) {
+		device half *dst_h = (device half *)dst;
+		for (uint j = 0u; j < 32u; j++)
+			dst_h[j] = half(src32[j]);
+		return;
+	}
+	if (kv_type == KV_TYPE_Q8_0) {
+		float amax = 0.0f;
+		for (uint j = 0u; j < 32u; j++) {
+			const float a = fabs(src32[j]);
+			if (a > amax)
+				amax = a;
+		}
+		const float d  = precise::divide(amax, 127.0f);
+		const float id = (d > 0.0f) ? precise::divide(1.0f, d) : 0.0f;
+		*(device half *)dst = half(d);
+		device char *qs = (device char *)(dst + 2u);
+		for (uint j = 0u; j < 32u; j++) {
+			float scaled = src32[j] * id;
+			if (!isfinite(scaled))
+				scaled = 0.0f;
+			else
+				scaled = clamp(scaled, -127.0f, 127.0f);
+			const int q = clamp(int(rint(scaled)), -127, 127);
+			qs[j] = char(q);
+		}
+		return;
+	}
+	/* KV_TYPE_Q4_0: exact GGML split-half nibble packing matching CpuRefBackend */
+	if (kv_type != KV_TYPE_Q4_0)
+		return;
+	float amax = 0.0f;
+	float amax_signed = 0.0f;
+	for (uint j = 0u; j < 32u; j++) {
+		const float a = fabs(src32[j]);
+		if (a > amax) {
+			amax = a;
+			amax_signed = src32[j];
+		}
+	}
+	const float d  = precise::divide(amax_signed, -8.0f);
+	const float id = (d != 0.0f) ? precise::divide(1.0f, d) : 0.0f;
+	*(device half *)dst = half(d);
+	device uchar *qs = dst + 2u;
+	for (uint j = 0u; j < 16u; j++) {
+		const float f0 = src32[j] * id + 8.5f;
+		const float f1 = src32[j + 16u] * id + 8.5f;
+		const uint lo = !(f0 > 0.0f) ? 0u : ((f0 >= 15.0f) ? 15u : uint(int(f0)));
+		const uint hi = !(f1 > 0.0f) ? 0u : ((f1 >= 15.0f) ? 15u : uint(int(f1)));
+		qs[j] = uchar((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+	}
+}
+
+inline float kv_load_elem(uint kv_type,
+			  device const uchar *row,
+			  uint d)
+{
+	if (kv_type == KV_TYPE_F16)
+		return float(((device const half *)row)[d]);
+	const uint grp = d >> 5;
+	const uint j   = d & 31u;
+	if (kv_type == KV_TYPE_Q8_0) {
+		device const uchar *blk = row + ulong(grp) * 34ul;
+		const float sc = float(*(device const half *)blk);
+		const int q    = int(as_type<char>(blk[2u + j]));
+		return sc * float(q);
+	}
+	/* KV_TYPE_Q4_0: split-half nibbles */
+	device const uchar *blk = row + ulong(grp) * 18ul;
+	const float sc = float(*(device const half *)blk);
+	const uchar b  = blk[2u + (j & 15u)];
+	const int nib  = (j < 16u) ? int(b & 0x0Fu) : int(b >> 4);
+	return sc * float(nib - 8);
+}
+
+kernel void kv_cache_write_paged(device const float          *k_in         [[buffer(0)]],
+				 device const float          *v_in         [[buffer(1)]],
+				 device uchar                *k_pool       [[buffer(2)]],
+				 device uchar                *v_pool       [[buffer(3)]],
+				 device const uint           *block_tables [[buffer(4)]],
+				 constant uint               *slot_ids     [[buffer(5)]],
+				 constant uint               *positions    [[buffer(6)]],
+				 constant KvWritePagedParams &p            [[buffer(7)]],
+				 uint gid                                  [[thread_position_in_grid]])
+{
+	if (p.use_group32 != 0u) {
+		const uint n_groups = p.head_dim >> 5;
+		const uint stride_g = p.n_kv_heads * n_groups;
+		const uint total    = p.n_tokens * stride_g;
+		if (gid >= total)
+			return;
+
+		const uint tok = gid / stride_g;
+		const uint rem = gid % stride_g;
+		const uint kvh = rem / n_groups;
+		const uint grp = rem % n_groups;
+		const uint sid = (p.is_batched != 0u) ? slot_ids[tok] : p.slot_id;
+		const uint pos = (p.is_batched != 0u) ? positions[tok] : (p.pos_base + tok);
+		const uint phys = block_tables[ulong(sid) * ulong(p.max_blocks_per_slot) + ulong(pos >> 4)];
+		const uint off_in_blk = pos & 15u;
+
+		const ulong src_off = (ulong(tok) * ulong(p.n_kv_heads) + ulong(kvh)) * ulong(p.head_dim) +
+				      ulong(grp) * 32ul;
+		const ulong k_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
+		const ulong v_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.v_row_bytes);
+		const ulong k_gstride = (p.kv_type_k == KV_TYPE_F16) ? 64ul
+					: ((p.kv_type_k == KV_TYPE_Q8_0) ? 34ul : 18ul);
+		const ulong v_gstride = (p.kv_type_v == KV_TYPE_F16) ? 64ul
+					: ((p.kv_type_v == KV_TYPE_Q8_0) ? 34ul : 18ul);
+
+		kv_pack_group32(p.kv_type_k, k_in + src_off, k_pool + k_row_off + ulong(grp) * k_gstride);
+		kv_pack_group32(p.kv_type_v, v_in + src_off, v_pool + v_row_off + ulong(grp) * v_gstride);
+		return;
+	}
+
+	/* F16-only element-per-thread fallback for head_dim % 32 != 0 */
+	const uint stride_e = p.n_kv_heads * p.head_dim;
+	const uint total    = p.n_tokens * stride_e;
+	if (gid >= total)
+		return;
+
+	const uint tok = gid / stride_e;
+	const uint rem = gid % stride_e;
+	const uint kvh = rem / p.head_dim;
+	const uint d   = rem % p.head_dim;
+	const uint sid = (p.is_batched != 0u) ? slot_ids[tok] : p.slot_id;
+	const uint pos = (p.is_batched != 0u) ? positions[tok] : (p.pos_base + tok);
+	const uint phys = block_tables[ulong(sid) * ulong(p.max_blocks_per_slot) + ulong(pos >> 4)];
+	const uint off_in_blk = pos & 15u;
+
+	const ulong k_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
+	const ulong v_row_off = kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.v_row_bytes);
+	((device half *)(k_pool + k_row_off))[d] = half(k_in[gid]);
+	((device half *)(v_pool + v_row_off))[d] = half(v_in[gid]);
+}
+
+/* -------------------------------------------------------------------------- */
 /* 5. gqa_attention: causal GQA over FP16 KV cache + optional sigmoid(gate)   */
 /*    Grid: (n_heads, n_tokens, 1) threadgroups, 128 threads (4 simdgroups)   */
 /*    Dynamic threadgroup(0): 4 * head_dim * sizeof(float)                    */
@@ -2132,6 +2292,304 @@ kernel void gqa_attention_batched(device const float        *q         [[buffer(
 	gqa_attention_core(q, k_cache + slot_base, v_cache + slot_base, gate, out, tg_o, tg_m, tg_l,
 			   h, t, positions[t] + 1u, p.n_heads, p.n_kv_heads, p.head_dim,
 			   p.has_output_gate, p.scale, tid, tg_size2.x * tg_size2.y, sg, lane, n_sg);
+}
+
+/* -------------------------------------------------------------------------- */
+/* 5b. Stage 2b.4 Paged GQA Attention & 2-Pass Split-K FlashDecoding          */
+/* -------------------------------------------------------------------------- */
+
+inline void gqa_paged_block_range_accum(device const float   *qh,
+					device const uchar   *k_pool,
+					device const uchar   *v_pool,
+					device const uint    *bt,
+					threadgroup float    *tg_o,
+					threadgroup float    *tg_m,
+					threadgroup float    *tg_l,
+					uint                  kvh,
+					uint                  seq_len,
+					uint                  b0,
+					uint                  b1,
+					uint                  n_kv_heads,
+					uint                  hd,
+					uint                  kv_type_k,
+					uint                  kv_type_v,
+					uint                  k_row_bytes,
+					uint                  v_row_bytes,
+					float                 scale,
+					uint                  sg,
+					uint                  lane,
+					uint                  n_sg)
+{
+	threadgroup float *my_o = tg_o + sg * hd;
+	for (uint i = lane; i < hd; i += 32u)
+		my_o[i] = 0.0f;
+
+	float m_sg = 0.0f;
+	float l_sg = 0.0f;
+
+	const ulong k_blk_stride = ulong(KV_BLOCK_SIZE) * ulong(k_row_bytes);
+	const ulong v_blk_stride = ulong(KV_BLOCK_SIZE) * ulong(v_row_bytes);
+
+	for (uint b = b0; b < b1; b++) {
+		const uint phys = bt[b];
+		const uint blk_start = b << 4;
+		const uint blk_len = min(KV_BLOCK_SIZE, seq_len - blk_start);
+		const ulong head_blk_idx = ulong(phys) * ulong(n_kv_heads) + ulong(kvh);
+		device const uchar *k_blk = k_pool + head_blk_idx * k_blk_stride;
+		device const uchar *v_blk = v_pool + head_blk_idx * v_blk_stride;
+
+		for (uint off = sg; off < blk_len; off += n_sg) {
+			device const uchar *ks = k_blk + ulong(off) * ulong(k_row_bytes);
+			device const uchar *vs = v_blk + ulong(off) * ulong(v_row_bytes);
+
+			float d_acc = 0.0f;
+			for (uint i = lane; i < hd; i += 32u)
+				d_acc = fma(qh[i], kv_load_elem(kv_type_k, ks, i), d_acc);
+			const float sc = simd_sum(d_acc) * scale;
+
+			const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
+			const float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+			const float w     = exp(sc - m_new);
+
+			l_sg = l_sg * alpha + w;
+			m_sg = m_new;
+
+			for (uint i = lane; i < hd; i += 32u)
+				my_o[i] = fma(w, kv_load_elem(kv_type_v, vs, i), my_o[i] * alpha);
+		}
+	}
+
+	if (lane == 0u) {
+		tg_m[sg] = m_sg;
+		tg_l[sg] = l_sg;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+kernel void gqa_attention_paged(device const float      *q            [[buffer(0)]],
+				device const uchar      *k_pool       [[buffer(1)]],
+				device const uchar      *v_pool       [[buffer(2)]],
+				device const float      *gate         [[buffer(3)]],
+				device float            *out          [[buffer(4)]],
+				device const uint       *block_tables [[buffer(5)]],
+				constant uint           *slot_ids     [[buffer(6)]],
+				constant uint           *positions    [[buffer(7)]],
+				constant AttnPagedParams &p           [[buffer(8)]],
+				threadgroup float       *tg_o         [[threadgroup(0)]],
+				uint2 tgid                            [[threadgroup_position_in_grid]],
+				uint  tid                             [[thread_index_in_threadgroup]],
+				uint2 tg_size2                        [[threads_per_threadgroup]],
+				uint  sg                              [[simdgroup_index_in_threadgroup]],
+				uint  lane                            [[thread_index_in_simdgroup]],
+				uint  n_sg                            [[simdgroups_per_threadgroup]])
+{
+	const uint h = tgid.x;
+	const uint t = tgid.y;
+	if (h >= p.n_heads || t >= p.n_items)
+		return;
+
+	const uint tg_size   = tg_size2.x * tg_size2.y;
+	const uint hd        = p.head_dim;
+	const uint sid       = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
+	const uint seq_len   = (p.is_batched != 0u) ? (positions[t] + 1u) : (p.pos_base + t + 1u);
+	const uint total_blks = (seq_len + 15u) >> 4;
+	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
+	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const ulong q_base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+	device const float *qh = q + q_base;
+	device const uint  *bt = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
+
+	threadgroup float tg_m[8];
+	threadgroup float tg_l[8];
+	gqa_paged_block_range_accum(qh, k_pool, v_pool, bt, tg_o, tg_m, tg_l,
+				    kvh, seq_len, 0u, total_blks,
+				    p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
+				    p.k_row_bytes, p.v_row_bytes, p.scale,
+				    sg, lane, n_sg);
+
+	bool  have_m   = false;
+	float m_global = 0.0f;
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			m_global = have_m ? max(m_global, tg_m[k]) : tg_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[8];
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			const float w = exp(tg_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += tg_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+
+	for (uint i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint k = 0u; k < n_sg; k++)
+			acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+		float val = acc * inv_l;
+		if (p.has_output_gate != 0u)
+			val *= sigmoid_f32(gate[q_base + ulong(i)]);
+		out[q_base + ulong(i)] = val;
+	}
+}
+
+kernel void gqa_attention_paged_splitk(device const float      *q            [[buffer(0)]],
+				       device const uchar      *k_pool       [[buffer(1)]],
+				       device const uchar      *v_pool       [[buffer(2)]],
+				       device const uint       *block_tables [[buffer(3)]],
+				       constant uint           *slot_ids     [[buffer(4)]],
+				       constant uint           *positions    [[buffer(5)]],
+				       device float            *o_out        [[buffer(6)]],
+				       device float2           *ml_out       [[buffer(7)]],
+				       constant AttnPagedParams &p           [[buffer(8)]],
+				       threadgroup float       *tg_o         [[threadgroup(0)]],
+				       uint3 tgid                            [[threadgroup_position_in_grid]],
+				       uint  tid                             [[thread_index_in_threadgroup]],
+				       uint3 tg_size3                        [[threads_per_threadgroup]],
+				       uint  sg                              [[simdgroup_index_in_threadgroup]],
+				       uint  lane                            [[thread_index_in_simdgroup]],
+				       uint  n_sg                            [[simdgroups_per_threadgroup]])
+{
+	const uint h     = tgid.x;
+	const uint t     = tgid.y;
+	const uint split = tgid.z;
+	if (h >= p.n_heads || t >= p.n_items || split >= p.n_splits)
+		return;
+
+	const uint sid     = (p.is_batched != 0u) ? slot_ids[t] : p.slot_id;
+	const uint seq_len = (p.is_batched != 0u) ? (positions[t] + 1u) : (p.pos_base + t + 1u);
+	const uint total_blks     = (seq_len + 15u) >> 4;
+	const uint blks_per_split = (total_blks + p.n_splits - 1u) / p.n_splits;
+	const uint b0             = split * blks_per_split;
+	const ulong split_idx     = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(p.n_splits) + ulong(split);
+
+	if (b0 >= total_blks) {
+		if (tid == 0u)
+			ml_out[split_idx] = float2(-INFINITY, 0.0f);
+		return;
+	}
+
+	const uint b1        = min(total_blks, b0 + blks_per_split);
+	const uint tg_size   = tg_size3.x * tg_size3.y * tg_size3.z;
+	const uint hd        = p.head_dim;
+	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
+	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+
+	const ulong q_base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
+	device const float *qh = q + q_base;
+	device const uint  *bt = block_tables + ulong(sid) * ulong(p.max_blocks_per_slot);
+
+	threadgroup float tg_m[8];
+	threadgroup float tg_l[8];
+	gqa_paged_block_range_accum(qh, k_pool, v_pool, bt, tg_o, tg_m, tg_l,
+				    kvh, seq_len, b0, b1,
+				    p.n_kv_heads, hd, p.kv_type_k, p.kv_type_v,
+				    p.k_row_bytes, p.v_row_bytes, p.scale,
+				    sg, lane, n_sg);
+
+	bool  have_m   = false;
+	float m_global = -INFINITY;
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			m_global = have_m ? max(m_global, tg_m[k]) : tg_m[k];
+			have_m = true;
+		}
+	}
+
+	float l_global = 0.0f;
+	float sg_scale[8];
+	for (uint k = 0u; k < n_sg; k++) {
+		if (tg_l[k] > 0.0f) {
+			const float w = exp(tg_m[k] - m_global);
+			sg_scale[k] = w;
+			l_global += tg_l[k] * w;
+		} else {
+			sg_scale[k] = 0.0f;
+		}
+	}
+
+	if (tid == 0u)
+		ml_out[split_idx] = float2(have_m ? m_global : -INFINITY, l_global);
+
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	device float *o_dst = o_out + split_idx * ulong(hd);
+	for (uint i = tid; i < hd; i += tg_size) {
+		float acc = 0.0f;
+		for (uint k = 0u; k < n_sg; k++)
+			acc = fma(tg_o[k * hd + i], sg_scale[k], acc);
+		o_dst[i] = acc * inv_l;
+	}
+}
+
+kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]],
+			      device const float2            *ml_in [[buffer(1)]],
+			      device const float             *gate  [[buffer(2)]],
+			      device float                   *out   [[buffer(3)]],
+			      constant AttnSplitKReduceParams &p    [[buffer(4)]],
+			      uint2 tgid                            [[threadgroup_position_in_grid]],
+			      uint  tid                             [[thread_index_in_threadgroup]],
+			      uint2 tg_size2                        [[threads_per_threadgroup]])
+{
+	const uint h = tgid.x;
+	const uint t = tgid.y;
+	if (h >= p.n_heads || t >= p.n_items)
+		return;
+
+	const uint tg_size   = tg_size2.x * tg_size2.y;
+	const uint n_splits  = p.n_splits;
+	const uint hd        = p.head_dim;
+	const ulong head_idx = ulong(t) * ulong(p.n_heads) + ulong(h);
+	const ulong ml_base  = head_idx * ulong(n_splits);
+
+	threadgroup float2 sh_ml[32];
+	if (tid < n_splits)
+		sh_ml[tid] = ml_in[ml_base + ulong(tid)];
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	bool  have_m   = false;
+	float m_global = -INFINITY;
+	for (uint s = 0u; s < n_splits; s++) {
+		if (sh_ml[s].y > 0.0f) {
+			m_global = have_m ? max(m_global, sh_ml[s].x) : sh_ml[s].x;
+			have_m = true;
+		}
+	}
+
+	float w_s[32];
+	float l_sum = 0.0f;
+	for (uint s = 0u; s < n_splits; s++) {
+		if (sh_ml[s].y > 0.0f) {
+			const float w = sh_ml[s].y * exp(sh_ml[s].x - m_global);
+			w_s[s] = w;
+			l_sum += w;
+		} else {
+			w_s[s] = 0.0f;
+		}
+	}
+	const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+	const ulong q_base = head_idx * ulong(hd);
+
+	for (uint d = tid; d < hd; d += tg_size) {
+		float acc = 0.0f;
+		for (uint s = 0u; s < n_splits; s++) {
+			if (w_s[s] > 0.0f) {
+				const ulong o_off = (ml_base + ulong(s)) * ulong(hd) + ulong(d);
+				acc = fma(o_in[o_off], w_s[s], acc);
+			}
+		}
+		float val = acc * inv_l;
+		if (p.has_output_gate != 0u)
+			val *= sigmoid_f32(gate[q_base + ulong(d)]);
+		out[q_base + ulong(d)] = val;
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3276,21 +3734,22 @@ kernel void qsa_select_blocks(device const float      *q_idx      [[buffer(0)]],
  *   Grid: (n_heads, n_tokens, 1) TGs, 128 threads (4 simdgroups)
  *   Dynamic threadgroup(0): 4 * head_dim * sizeof(float)
  */
-kernel void gqa_attention_sparse(device const float          *q          [[buffer(0)]],
-				 device const half           *k_cache    [[buffer(1)]],
-				 device const half           *v_cache    [[buffer(2)]],
-				 device const float          *gate       [[buffer(3)]],
-				 device const uint           *sel_blocks [[buffer(4)]],
-				 device const uint           *sel_counts [[buffer(5)]],
-				 device float                *out        [[buffer(6)]],
-				 constant QsaSparseAttnParams &p         [[buffer(7)]],
-				 threadgroup float           *tg_o       [[threadgroup(0)]],
-				 uint2 tgid                              [[threadgroup_position_in_grid]],
-				 uint  tid                               [[thread_index_in_threadgroup]],
-				 uint2 tg_size2                          [[threads_per_threadgroup]],
-				 uint  sg                                [[simdgroup_index_in_threadgroup]],
-				 uint  lane                              [[thread_index_in_simdgroup]],
-				 uint  n_sg                              [[simdgroups_per_threadgroup]])
+kernel void gqa_attention_sparse(device const float          *q            [[buffer(0)]],
+				 device const uchar          *k_pool       [[buffer(1)]],
+				 device const uchar          *v_pool       [[buffer(2)]],
+				 device const float          *gate         [[buffer(3)]],
+				 device const uint           *sel_blocks   [[buffer(4)]],
+				 device const uint           *sel_counts   [[buffer(5)]],
+				 device const uint           *block_tables [[buffer(6)]],
+				 device float                *out          [[buffer(7)]],
+				 constant QsaSparseAttnParams &p           [[buffer(8)]],
+				 threadgroup float           *tg_o         [[threadgroup(0)]],
+				 uint2 tgid                                [[threadgroup_position_in_grid]],
+				 uint  tid                                 [[thread_index_in_threadgroup]],
+				 uint2 tg_size2                            [[threads_per_threadgroup]],
+				 uint  sg                                  [[simdgroup_index_in_threadgroup]],
+				 uint  lane                                [[thread_index_in_simdgroup]],
+				 uint  n_sg                                [[simdgroups_per_threadgroup]])
 {
 	const uint h = tgid.x;
 	const uint t = tgid.y;
@@ -3303,10 +3762,9 @@ kernel void gqa_attention_sparse(device const float          *q          [[buffe
 	const uint gqa_ratio = (p.n_kv_heads > 0u) ? (p.n_heads / p.n_kv_heads) : 1u;
 	const uint kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
 
-	const ulong q_base    = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
-	const ulong kv_stride = ulong(p.n_kv_heads) * ulong(hd);
-	const ulong kvh_off   = ulong(kvh) * ulong(hd);
+	const ulong q_base = (ulong(t) * ulong(p.n_heads) + ulong(h)) * ulong(hd);
 	device const float *qh = q + q_base;
+	device const uint  *bt = block_tables + ulong(p.slot_id) * ulong(p.max_blocks_per_slot);
 
 	threadgroup float *my_o = tg_o + sg * hd;
 	for (uint i = lane; i < hd; i += 32u)
@@ -3332,12 +3790,14 @@ kernel void gqa_attention_sparse(device const float          *q          [[buffe
 			else
 				s = tail_start + (u - sel_toks);
 		}
-		device const half *ks = k_cache + ulong(s) * kv_stride + kvh_off;
-		device const half *vs = v_cache + ulong(s) * kv_stride + kvh_off;
+		const uint phys = bt[s >> 4];
+		const uint off_in_blk = s & 15u;
+		device const uchar *ks = k_pool + kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.k_row_bytes);
+		device const uchar *vs = v_pool + kv_pool_row_offset(phys, kvh, off_in_blk, p.n_kv_heads, p.v_row_bytes);
 
 		float d_acc = 0.0f;
 		for (uint i = lane; i < hd; i += 32u)
-			d_acc = fma(qh[i], float(ks[i]), d_acc);
+			d_acc = fma(qh[i], kv_load_elem(p.kv_type_k, ks, i), d_acc);
 		const float sc = simd_sum(d_acc) * p.scale;
 
 		const float m_new = (l_sg > 0.0f) ? max(m_sg, sc) : sc;
@@ -3348,7 +3808,7 @@ kernel void gqa_attention_sparse(device const float          *q          [[buffe
 		m_sg = m_new;
 
 		for (uint i = lane; i < hd; i += 32u)
-			my_o[i] = fma(w, float(vs[i]), my_o[i] * alpha);
+			my_o[i] = fma(w, kv_load_elem(p.kv_type_v, vs, i), my_o[i] * alpha);
 	}
 
 	threadgroup float tg_m[8];
