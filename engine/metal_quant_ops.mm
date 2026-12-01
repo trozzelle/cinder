@@ -216,10 +216,33 @@ id<MTLComputePipelineState> ggml_moe_down_pso(const GgmlMetalState *st, GgmlType
 	}
 }
 
+int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
+{
+	if (wb.n_planes != 1u || K == 0u || R == 0u ||
+	    wb.planes[0].layout != PlaneLayout::RowMajor)
+		return -EINVAL;
+	if (!ggml_type_supported(wb.ggml_type))
+		return -ENOTSUP;
+	const size_t min_rb = ggml_row_nbytes(wb.ggml_type, K);
+	if (min_rb == 0u || static_cast<size_t>(wb.planes[0].row_bytes) < min_rb)
+		return -EINVAL;
+	if (is_expert) {
+		uint64_t min_str = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+					   static_cast<uint64_t>(wb.planes[0].row_bytes),
+					   &min_str))
+			return -EINVAL;
+		if (wb.planes[0].expert_stride != 0u && wb.planes[0].expert_stride < min_str)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 bool ggml_supports_weight(const void *raw, const MetalWeight &w)
 {
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (!st || w.format != WeightFormat::GgmlBlock || w.n_planes != 1u ||
+	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
 	    w.bufs[0] == nil || w.K == 0u || ggml_matmul_pso(st, w.type) == nil)
 		return false;
 	const size_t min_rb = ggml_row_nbytes(w.type, w.K);
@@ -233,16 +256,16 @@ bool ggml_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 		return false;
 	if (ggml_moe_down_pso(st, w.type) == nil)
 		return false;
-	if (w.n_experts == 0u)
-		return true;
 	const size_t min_rb = ggml_row_nbytes(w.type, w.K);
 	uint64_t min_stride = 0u;
-	if (w.n_planes != 1u || w.bufs[0] == nil || w.K == 0u || w.R == 0u ||
+	if (w.n_planes != 1u || w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.K == 0u || w.R == 0u ||
 	    min_rb == 0u || static_cast<size_t>(w.row_bytes[0]) < min_rb ||
 	    __builtin_mul_overflow(static_cast<uint64_t>(w.R),
-				   static_cast<uint64_t>(w.row_bytes[0]), &min_stride))
+				   static_cast<uint64_t>(w.row_bytes[0]), &min_stride) ||
+	    w.expert_stride[0] < min_stride)
 		return false;
-	return w.expert_stride[0] >= min_stride;
+	return (w.n_experts == 0u) || (w.bufs[0] != nil);
 }
 
 int ggml_encode_embed(const void *raw,
@@ -616,10 +639,51 @@ bool mlx_planes_geometry_valid(uint32_t bits,
 	       row_bytes[2] >= expected_b_rb && (row_bytes[2] % eb2) == 0u;
 }
 
+int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
+{
+	if (wb.n_planes != 3u || K == 0u || R == 0u)
+		return -EINVAL;
+	if (!((wb.bits == 4u || wb.bits == 8u) &&
+	      (wb.group_size == 32u || wb.group_size == 64u || wb.group_size == 128u)))
+		return -ENOTSUP;
+
+	PlaneDtype dtypes[kMaxWeightPlanes]{};
+	uint32_t   row_bytes[kMaxWeightPlanes]{};
+	for (uint32_t p = 0u; p < 3u; p++) {
+		if (wb.planes[p].layout != PlaneLayout::RowMajor)
+			return -EINVAL;
+		dtypes[p]    = wb.planes[p].dtype;
+		row_bytes[p] = wb.planes[p].row_bytes;
+	}
+	if (!mlx_planes_geometry_valid(wb.bits, wb.group_size, K, dtypes, row_bytes))
+		return -EINVAL;
+
+	if (is_expert) {
+		for (uint32_t p = 0u; p < 3u; p++) {
+			const uint64_t eb = static_cast<uint64_t>(plane_dtype_bytes(dtypes[p]));
+			uint64_t min_stride = 0u;
+			if (eb == 0u ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(R),
+						   static_cast<uint64_t>(row_bytes[p]),
+						   &min_stride))
+				return -EINVAL;
+			const uint64_t stride = (wb.planes[p].expert_stride > 0u)
+							? wb.planes[p].expert_stride
+							: min_stride;
+			if (stride < min_stride || (stride % eb) != 0u)
+				return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 bool mlx_supports_weight(const void *raw, const MetalWeight &w)
 {
 	const auto *st = static_cast<const MlxMetalState *>(raw);
 	return st && w.format == WeightFormat::MlxAffine && w.n_planes == 3u &&
+	       w.plane_layouts[0] == PlaneLayout::RowMajor &&
+	       w.plane_layouts[1] == PlaneLayout::RowMajor &&
+	       w.plane_layouts[2] == PlaneLayout::RowMajor &&
 	       w.bufs[0] != nil && w.bufs[1] != nil && w.bufs[2] != nil &&
 	       mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes) &&
 	       mlx_matmul_pso(st, w.bits, w.group_size) != nil;
@@ -633,13 +697,15 @@ bool mlx_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 	if (mlx_moe_down_pso(st, w.bits, w.group_size) == nil ||
 	    mlx_moe_gu_pso(st, w.bits, w.group_size) == nil)
 		return false;
-	if (w.n_experts == 0u)
-		return true;
 	if (w.n_planes != 3u || w.R == 0u ||
-	    w.bufs[0] == nil || w.bufs[1] == nil || w.bufs[2] == nil ||
+	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.plane_layouts[1] != PlaneLayout::RowMajor ||
+	    w.plane_layouts[2] != PlaneLayout::RowMajor ||
 	    !mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes))
 		return false;
 	for (uint32_t p = 0u; p < 3u; p++) {
+		if (w.n_experts > 0u && w.bufs[p] == nil)
+			return false;
 		const uint64_t eb = static_cast<uint64_t>(plane_dtype_bytes(w.plane_dtypes[p]));
 		uint64_t min_stride = 0u;
 		if (eb == 0u ||
@@ -911,6 +977,7 @@ const MetalQuantOps kGgmlMetalOps = {
 	"ggml_block",
 	&ggml_init_pipelines,
 	&ggml_release_pipelines,
+	&ggml_validate_bundle,
 	&ggml_supports_weight,
 	&ggml_supports_expert_weight,
 	&ggml_encode_embed,
@@ -924,6 +991,7 @@ const MetalQuantOps kMlxMetalOps = {
 	"mlx_affine",
 	&mlx_init_pipelines,
 	&mlx_release_pipelines,
+	&mlx_validate_bundle,
 	&mlx_supports_weight,
 	&mlx_supports_expert_weight,
 	&mlx_encode_embed,
@@ -953,6 +1021,22 @@ MetalQuantRegistry::~MetalQuantRegistry()
 	delete static_cast<MlxMetalState *>(mlx_state_);
 	ggml_state_ = nullptr;
 	mlx_state_  = nullptr;
+}
+
+int MetalQuantRegistry::register_ops(const MetalQuantOps &ops, void *state)
+{
+	if (ops.format == WeightFormat::Unknown || !ops.name ||
+	    !ops.init_pipelines || !ops.release_pipelines || !ops.validate_bundle ||
+	    !ops.supports_weight || !ops.supports_expert_weight ||
+	    !ops.encode_embed || !ops.encode_matmul ||
+	    !ops.encode_moe_gate_up || !ops.encode_moe_down)
+		return -EINVAL;
+	if (find_entry(ops.format) != nullptr)
+		return -EEXIST;
+	if (count_ >= kMaxEntries)
+		return -ENOSPC;
+	entries_[count_++] = Entry{ops, state};
+	return 0;
 }
 
 int MetalQuantRegistry::init_pipelines(id<MTLDevice> device, id<MTLLibrary> library)
@@ -992,6 +1076,17 @@ const MetalQuantOps *MetalQuantRegistry::find_ops(WeightFormat fmt) const
 {
 	const Entry *e = find_entry(fmt);
 	return e ? &e->ops : nullptr;
+}
+
+int MetalQuantRegistry::validate_bundle(const WeightBundle &wb,
+					uint32_t K,
+					uint32_t R,
+					bool is_expert) const
+{
+	const Entry *e = find_entry(wb.format);
+	if (!e || !e->ops.validate_bundle)
+		return -ENOTSUP;
+	return e->ops.validate_bundle(wb, K, R, is_expert);
 }
 
 bool MetalQuantRegistry::supports_weight(const MetalWeight &w) const

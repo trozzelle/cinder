@@ -20,6 +20,7 @@
 #include "ggml_dequant.h"
 #include "metal_quant_ops.h"
 #include "model_weight_manifest.h"
+#include "quant_format.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
 
@@ -2319,41 +2320,44 @@ private:
 			return rc;
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
+		rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+						static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
 
-		out.format     = wb.format;
-		out.type       = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
-		out.n_planes   = wb.n_planes;
-		out.bits       = wb.bits;
-		out.group_size = wb.group_size;
-		out.K          = static_cast<uint32_t>(tv.dims[0]);
-		out.R          = static_cast<uint32_t>(tv.dims[1]);
+		out.format         = wb.format;
+		out.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+		out.n_planes       = wb.n_planes;
+		out.bits           = wb.bits;
+		out.group_size     = wb.group_size;
+		out.format_flags   = wb.format_flags;
+		out.format_meta[0] = wb.format_meta[0];
+		out.format_meta[1] = wb.format_meta[1];
+		out.K              = static_cast<uint32_t>(tv.dims[0]);
+		out.R              = static_cast<uint32_t>(tv.dims[1]);
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
 			uint64_t total_bytes = 0u;
-			if (pl.row_bytes == 0u || !pl.data ||
-			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &total_bytes) ||
+			if (!pl.data ||
+			    weight_plane_byte_span(pl, tv.dims[1], false, total_bytes) != 0 ||
 			    total_bytes == 0u ||
-			    total_bytes > pl.nbytes ||
 			    total_bytes > std::numeric_limits<size_t>::max()) {
 				out.release();
 				return -EINVAL;
-			}
-			if (wb.format == WeightFormat::MlxAffine) {
-				const size_t eb = plane_dtype_bytes(pl.dtype);
-				if (eb == 0u || (pl.row_bytes % eb) != 0u) {
-					out.release();
-					return -EINVAL;
-				}
 			}
 			id<MTLBuffer> buf = upload_raw_buf(pl.data, static_cast<size_t>(total_bytes));
 			if (buf == nil) {
 				out.release();
 				return -ENOMEM;
 			}
-			out.bufs[p]         = buf;
-			out.plane_dtypes[p] = pl.dtype;
-			out.row_bytes[p]    = pl.row_bytes;
+			out.bufs[p]          = buf;
+			out.plane_dtypes[p]  = pl.dtype;
+			out.plane_layouts[p] = pl.layout;
+			out.row_bytes[p]     = pl.row_bytes;
+			out.plane_bytes[p]   = static_cast<size_t>(total_bytes);
+			out.tile_r[p]        = pl.tile_r;
+			out.tile_k[p]        = pl.tile_k;
 		}
 
 		if (!quant_reg_.supports_weight(out)) {
@@ -2373,6 +2377,7 @@ private:
 		out_b.release();
 		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
 		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
 			return -EINVAL;
 
@@ -2382,62 +2387,72 @@ private:
 			return rc;
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
+		rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+						static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
 
 		auto init_meta = [&](MetalWeight &dst, uint32_t rows) {
-			dst.format     = wb.format;
-			dst.type       = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
-			dst.n_planes   = wb.n_planes;
-			dst.bits       = wb.bits;
-			dst.group_size = wb.group_size;
-			dst.K          = static_cast<uint32_t>(tv.dims[0]);
-			dst.R          = rows;
+			dst.format         = wb.format;
+			dst.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+			dst.n_planes       = wb.n_planes;
+			dst.bits           = wb.bits;
+			dst.group_size     = wb.group_size;
+			dst.format_flags   = wb.format_flags;
+			dst.format_meta[0] = wb.format_meta[0];
+			dst.format_meta[1] = wb.format_meta[1];
+			dst.K              = static_cast<uint32_t>(tv.dims[0]);
+			dst.R              = rows;
 		};
 		init_meta(out_a, rows_a);
 		init_meta(out_b, rows_b);
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
-			uint64_t bytes_a = 0u, bytes_b = 0u, total_bytes = 0u;
-			if (pl.row_bytes == 0u || !pl.data ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(rows_a), static_cast<uint64_t>(pl.row_bytes), &bytes_a) ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(rows_b), static_cast<uint64_t>(pl.row_bytes), &bytes_b) ||
-			    __builtin_add_overflow(bytes_a, bytes_b, &total_bytes) ||
-			    bytes_a == 0u || bytes_b == 0u ||
-			    total_bytes > pl.nbytes ||
-			    total_bytes > std::numeric_limits<size_t>::max()) {
+			size_t off_a = 0u, bytes_a = 0u, off_b = 0u, bytes_b = 0u;
+			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a, off_a, bytes_a);
+			int rcb = (rca == 0)
+					  ? weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b, off_b, bytes_b)
+					  : rca;
+			if (!pl.data || rca != 0 || rcb != 0) {
 				out_a.release();
 				out_b.release();
-				return -EINVAL;
+				return (rca != 0) ? rca : ((rcb != 0) ? rcb : -EINVAL);
 			}
-			if (wb.format == WeightFormat::MlxAffine) {
-				const size_t eb = plane_dtype_bytes(pl.dtype);
-				if (eb == 0u || (pl.row_bytes % eb) != 0u) {
-					out_a.release();
-					out_b.release();
-					return -EINVAL;
-				}
-			}
-			id<MTLBuffer> buf_a = upload_raw_buf(pl.data, static_cast<size_t>(bytes_a));
+			id<MTLBuffer> buf_a = upload_raw_buf(pl.data + off_a, bytes_a);
 			if (buf_a == nil) {
 				out_a.release();
 				out_b.release();
 				return -ENOMEM;
 			}
-			id<MTLBuffer> buf_b = upload_raw_buf(pl.data + static_cast<size_t>(bytes_a),
-							     static_cast<size_t>(bytes_b));
-			if (buf_b == nil) {
-				[buf_a release];
-				out_a.release();
-				out_b.release();
-				return -ENOMEM;
+			id<MTLBuffer> buf_b = nil;
+			if (pl.layout == PlaneLayout::InputVec && off_a == off_b && bytes_a == bytes_b) {
+				/* Share auxiliary input vector (e.g., EXL3 suh [K]) with balanced retain. */
+				buf_b = [buf_a retain];
+			} else {
+				buf_b = upload_raw_buf(pl.data + off_b, bytes_b);
+				if (buf_b == nil) {
+					[buf_a release];
+					out_a.release();
+					out_b.release();
+					return -ENOMEM;
+				}
 			}
-			out_a.bufs[p]         = buf_a;
-			out_a.plane_dtypes[p] = pl.dtype;
-			out_a.row_bytes[p]    = pl.row_bytes;
+			out_a.bufs[p]          = buf_a;
+			out_a.plane_dtypes[p]  = pl.dtype;
+			out_a.plane_layouts[p] = pl.layout;
+			out_a.row_bytes[p]     = pl.row_bytes;
+			out_a.plane_bytes[p]   = bytes_a;
+			out_a.tile_r[p]        = pl.tile_r;
+			out_a.tile_k[p]        = pl.tile_k;
 
-			out_b.bufs[p]         = buf_b;
-			out_b.plane_dtypes[p] = pl.dtype;
-			out_b.row_bytes[p]    = pl.row_bytes;
+			out_b.bufs[p]          = buf_b;
+			out_b.plane_dtypes[p]  = pl.dtype;
+			out_b.plane_layouts[p] = pl.layout;
+			out_b.row_bytes[p]     = pl.row_bytes;
+			out_b.plane_bytes[p]   = bytes_b;
+			out_b.tile_r[p]        = pl.tile_r;
+			out_b.tile_k[p]        = pl.tile_k;
 		}
 
 		if (!quant_reg_.supports_weight(out_a) || !quant_reg_.supports_weight(out_b)) {
@@ -2466,13 +2481,41 @@ private:
 
 		const uint32_t n_local = exp_end - exp_start;
 		if (n_local == 0u) {
-			out.format     = tv.format;
-			out.type       = tv.type;
-			out.bits       = tv.bundle.bits;
-			out.group_size = tv.bundle.group_size;
-			out.K          = static_cast<uint32_t>(tv.dims[0]);
-			out.R          = static_cast<uint32_t>(tv.dims[1]);
-			out.n_experts  = 0u;
+			const WeightBundle meta = weight_bundle_from_tensor_view(tv);
+			int rc = quant_reg_.validate_bundle(meta, static_cast<uint32_t>(tv.dims[0]),
+							    static_cast<uint32_t>(tv.dims[1]), true);
+			if (rc != 0)
+				return rc;
+			out.format         = meta.format;
+			out.type           = (meta.ggml_type != GgmlType::Unknown) ? meta.ggml_type : tv.type;
+			out.n_planes       = meta.n_planes;
+			out.bits           = meta.bits;
+			out.group_size     = meta.group_size;
+			out.format_flags   = meta.format_flags;
+			out.format_meta[0] = meta.format_meta[0];
+			out.format_meta[1] = meta.format_meta[1];
+			out.K              = static_cast<uint32_t>(tv.dims[0]);
+			out.R              = static_cast<uint32_t>(tv.dims[1]);
+			out.n_experts      = 0u;
+			for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++) {
+				uint64_t derived_stride = meta.planes[p].expert_stride;
+				size_t dummy_off = 0u, dummy_len = 0u;
+				if (weight_plane_expert_slice_span(meta.planes[p], tv.dims[1], exp_start, 0u,
+								   derived_stride, dummy_off, dummy_len) != 0) {
+					out.release();
+					return -EINVAL;
+				}
+				out.plane_dtypes[p]  = meta.planes[p].dtype;
+				out.plane_layouts[p] = meta.planes[p].layout;
+				out.row_bytes[p]     = meta.planes[p].row_bytes;
+				out.tile_r[p]        = meta.planes[p].tile_r;
+				out.tile_k[p]        = meta.planes[p].tile_k;
+				out.expert_stride[p] = derived_stride;
+			}
+			if (!quant_reg_.supports_expert_weight(out)) {
+				out.release();
+				return -ENOTSUP;
+			}
 			return 0;
 		}
 
@@ -2482,54 +2525,46 @@ private:
 			return rc;
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
+		rc = quant_reg_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+						static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
 
-		out.format     = wb.format;
-		out.type       = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
-		out.n_planes   = wb.n_planes;
-		out.bits       = wb.bits;
-		out.group_size = wb.group_size;
-		out.K          = static_cast<uint32_t>(tv.dims[0]);
-		out.R          = static_cast<uint32_t>(tv.dims[1]);
-		out.n_experts  = n_local;
+		out.format         = wb.format;
+		out.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+		out.n_planes       = wb.n_planes;
+		out.bits           = wb.bits;
+		out.group_size     = wb.group_size;
+		out.format_flags   = wb.format_flags;
+		out.format_meta[0] = wb.format_meta[0];
+		out.format_meta[1] = wb.format_meta[1];
+		out.K              = static_cast<uint32_t>(tv.dims[0]);
+		out.R              = static_cast<uint32_t>(tv.dims[1]);
+		out.n_experts      = n_local;
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
-			uint64_t min_exp_bytes = 0u;
-			if (pl.row_bytes == 0u || !pl.data ||
-			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &min_exp_bytes) ||
-			    min_exp_bytes == 0u) {
+			uint64_t exp_stride = 0u;
+			size_t byte_off = 0u, slice_bytes = 0u;
+			if (!pl.data ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], exp_start, n_local,
+							   exp_stride, byte_off, slice_bytes) != 0 ||
+			    slice_bytes == 0u) {
 				out.release();
 				return -EINVAL;
 			}
-			const uint64_t exp_stride = (pl.expert_stride > 0u) ? pl.expert_stride : min_exp_bytes;
-			uint64_t byte_off = 0u, slice_bytes = 0u;
-			if (exp_stride < min_exp_bytes ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(exp_start), exp_stride, &byte_off) ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(n_local), exp_stride, &slice_bytes) ||
-			    slice_bytes == 0u ||
-			    byte_off > pl.nbytes ||
-			    slice_bytes > pl.nbytes - byte_off ||
-			    byte_off > std::numeric_limits<size_t>::max() ||
-			    slice_bytes > std::numeric_limits<size_t>::max()) {
-				out.release();
-				return -EINVAL;
-			}
-			if (wb.format == WeightFormat::MlxAffine) {
-				const size_t eb = plane_dtype_bytes(pl.dtype);
-				if (eb == 0u || (pl.row_bytes % eb) != 0u || (exp_stride % eb) != 0u) {
-					out.release();
-					return -EINVAL;
-				}
-			}
-			id<MTLBuffer> buf = upload_raw_buf(pl.data + static_cast<size_t>(byte_off),
-							   static_cast<size_t>(slice_bytes));
+			id<MTLBuffer> buf = upload_raw_buf(pl.data + byte_off, slice_bytes);
 			if (buf == nil) {
 				out.release();
 				return -ENOMEM;
 			}
 			out.bufs[p]          = buf;
 			out.plane_dtypes[p]  = pl.dtype;
+			out.plane_layouts[p] = pl.layout;
 			out.row_bytes[p]     = pl.row_bytes;
+			out.plane_bytes[p]   = slice_bytes;
+			out.tile_r[p]        = pl.tile_r;
+			out.tile_k[p]        = pl.tile_k;
 			out.expert_stride[p] = exp_stride;
 		}
 

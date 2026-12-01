@@ -68,6 +68,31 @@ WeightBundle weight_bundle_from_tensor_view(const TensorView &tv);
 /* Format-aware dequantization of an entire materialized TensorView into FP32. */
 int load_weight_f32(const TensorView *tv, std::vector<float> &out);
 
+/*
+ * Layout-aware plane byte-span and slicing helpers shared by CPU, Metal, and
+ * HIP weight loaders across RowMajor, Tiled2D, InputVec, OutputVec, and
+ * OpaqueBlob planes.
+ */
+int weight_plane_byte_span(const WeightPlane &pl,
+			   uint64_t rows,
+			   bool is_expert,
+			   uint64_t &out_bytes);
+
+int weight_plane_row_slice_span(const WeightPlane &pl,
+				uint64_t total_rows,
+				uint64_t row_off,
+				uint64_t n_rows,
+				size_t &out_byte_off,
+				size_t &out_byte_len);
+
+int weight_plane_expert_slice_span(const WeightPlane &pl,
+				   uint64_t rows,
+				   uint32_t exp_start,
+				   uint32_t n_local,
+				   uint64_t &out_exp_stride,
+				   size_t &out_byte_off,
+				   size_t &out_byte_len);
+
 /* Format-dispatched matrix & 3D expert validation. */
 int validate_weight_matrix(const TensorView *tv,
 			   uint64_t expected_in,

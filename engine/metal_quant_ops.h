@@ -24,9 +24,15 @@ struct MetalWeight {
 	uint32_t      n_planes                       = 0u;
 	uint32_t      bits                           = 0u;
 	uint32_t      group_size                     = 0u;
+	uint32_t      format_flags                   = 0u;
+	uint64_t      format_meta[2]                 = {0u, 0u};
 	PlaneDtype    plane_dtypes[kMaxWeightPlanes] = {};
+	PlaneLayout   plane_layouts[kMaxWeightPlanes] = {};
 	id<MTLBuffer> bufs[kMaxWeightPlanes]         = {};
 	uint32_t      row_bytes[kMaxWeightPlanes]    = {};
+	size_t        plane_bytes[kMaxWeightPlanes]  = {};
+	uint16_t      tile_r[kMaxWeightPlanes]       = {};
+	uint16_t      tile_k[kMaxWeightPlanes]       = {};
 	uint32_t      K                              = 0u;
 	uint32_t      R                              = 0u;
 
@@ -56,16 +62,23 @@ struct MetalWeight {
 				[bufs[p] release];
 				bufs[p] = nil;
 			}
-			plane_dtypes[p] = PlaneDtype::Unknown;
-			row_bytes[p]    = 0u;
+			plane_dtypes[p]  = PlaneDtype::Unknown;
+			plane_layouts[p] = PlaneLayout::RowMajor;
+			row_bytes[p]     = 0u;
+			plane_bytes[p]   = 0u;
+			tile_r[p]        = 0u;
+			tile_k[p]        = 0u;
 		}
-		format     = WeightFormat::Unknown;
-		type       = GgmlType::Unknown;
-		n_planes   = 0u;
-		bits       = 0u;
-		group_size = 0u;
-		K          = 0u;
-		R          = 0u;
+		format         = WeightFormat::Unknown;
+		type           = GgmlType::Unknown;
+		n_planes       = 0u;
+		bits           = 0u;
+		group_size     = 0u;
+		format_flags   = 0u;
+		format_meta[0] = 0u;
+		format_meta[1] = 0u;
+		K              = 0u;
+		R              = 0u;
 	}
 };
 
@@ -75,9 +88,15 @@ struct MetalExpertWeight {
 	uint32_t      n_planes                        = 0u;
 	uint32_t      bits                            = 0u;
 	uint32_t      group_size                      = 0u;
+	uint32_t      format_flags                    = 0u;
+	uint64_t      format_meta[2]                  = {0u, 0u};
 	PlaneDtype    plane_dtypes[kMaxWeightPlanes]  = {};
+	PlaneLayout   plane_layouts[kMaxWeightPlanes] = {};
 	id<MTLBuffer> bufs[kMaxWeightPlanes]          = {};
 	uint32_t      row_bytes[kMaxWeightPlanes]     = {};
+	size_t        plane_bytes[kMaxWeightPlanes]   = {};
+	uint16_t      tile_r[kMaxWeightPlanes]        = {};
+	uint16_t      tile_k[kMaxWeightPlanes]        = {};
 	uint64_t      expert_stride[kMaxWeightPlanes] = {};
 	uint32_t      K                               = 0u;
 	uint32_t      R                               = 0u;
@@ -102,17 +121,24 @@ struct MetalExpertWeight {
 				bufs[p] = nil;
 			}
 			plane_dtypes[p]  = PlaneDtype::Unknown;
+			plane_layouts[p] = PlaneLayout::RowMajor;
 			row_bytes[p]     = 0u;
+			plane_bytes[p]   = 0u;
+			tile_r[p]        = 0u;
+			tile_k[p]        = 0u;
 			expert_stride[p] = 0u;
 		}
-		format     = WeightFormat::Unknown;
-		type       = GgmlType::Unknown;
-		n_planes   = 0u;
-		bits       = 0u;
-		group_size = 0u;
-		K          = 0u;
-		R          = 0u;
-		n_experts  = 0u;
+		format         = WeightFormat::Unknown;
+		type           = GgmlType::Unknown;
+		n_planes       = 0u;
+		bits           = 0u;
+		group_size     = 0u;
+		format_flags   = 0u;
+		format_meta[0] = 0u;
+		format_meta[1] = 0u;
+		K              = 0u;
+		R              = 0u;
+		n_experts      = 0u;
 	}
 };
 
@@ -122,6 +148,7 @@ struct MetalQuantOps {
 
 	int  (*init_pipelines)(void *state, id<MTLDevice> device, id<MTLLibrary> library) = nullptr;
 	void (*release_pipelines)(void *state)                                            = nullptr;
+	int  (*validate_bundle)(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) = nullptr;
 
 	bool (*supports_weight)(const void *state, const MetalWeight &w)              = nullptr;
 	bool (*supports_expert_weight)(const void *state, const MetalExpertWeight &w) = nullptr;
@@ -183,10 +210,13 @@ public:
 	MetalQuantRegistry(const MetalQuantRegistry &) = delete;
 	MetalQuantRegistry &operator=(const MetalQuantRegistry &) = delete;
 
+	int  register_ops(const MetalQuantOps &ops, void *state);
+
 	int  init_pipelines(id<MTLDevice> device, id<MTLLibrary> library);
 	void release_pipelines();
 
 	const MetalQuantOps *find_ops(WeightFormat fmt) const;
+	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
 
 	bool supports_weight(const MetalWeight &w) const;
 	bool supports_expert_weight(const MetalExpertWeight &w) const;

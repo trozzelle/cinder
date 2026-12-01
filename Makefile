@@ -202,6 +202,9 @@ test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/
 		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp engine/server.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_serve
+	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o \
+		-framework Metal -framework Foundation -o build/asan/test_engine_metal_quant
 	./build/asan/test_cinder_wire
 	./build/asan/test_cinder_bar_trap
 	./build/asan/test_cinder_slab_pool
@@ -209,6 +212,7 @@ test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/
 	./build/asan/test_cinder_metal_ring
 	./build/asan/test_engine_gguf
 	./build/asan/test_engine_mlx
+	./build/asan/test_engine_metal_quant
 	./build/asan/test_engine_kv_pool
 	./build/asan/test_engine_hip_mock ./build/asan/test_mock_hip.dylib
 	./build/asan/test_engine_batch
@@ -549,8 +553,9 @@ build/engine/r9700_ops.hsaco: $(wildcard engine/kernels/*.hip) scripts/cinder-hi
 test-engine-gguf: build/test_engine_gguf
 	./build/test_engine_gguf
 
-test-engine-mlx: build/test_engine_mlx
+test-engine-mlx: build/test_engine_mlx build/test_engine_metal_quant
 	./build/test_engine_mlx
+	./build/test_engine_metal_quant
 
 test-engine-kv-pool: build/test_engine_kv_pool
 	./build/test_engine_kv_pool
@@ -623,7 +628,7 @@ $(ENGINE_OBJ_DIR)/metal_quant_ops.o: engine/metal_quant_ops.mm engine/metal_quan
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/metal_quant_ops.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/metal_quant_ops.h engine/quant_format.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -681,6 +686,12 @@ build/test_engine_mlx: tests/test_engine_mlx.cpp $(ENGINE_CORE_OBJS) $(METAL_DYL
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_mlx.cpp $(ENGINE_CORE_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_metal_quant: tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o \
+		-framework Metal -framework Foundation -o $@
 	@echo "Built $@"
 
 build/test_engine_kv_pool: tests/test_engine_kv_pool.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB)

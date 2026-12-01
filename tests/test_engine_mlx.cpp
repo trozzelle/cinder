@@ -1365,7 +1365,188 @@ void test_format_seam_zero_copy_bundle_and_factory()
 		CHECK(dot_weight_row(cb, 0u, &x1, 1u) == 42.0f, "custom QuantCpuOps dispatches dot_weight_row");
 	}
 
-	std::printf("[PASS] format_seam_zero_copy_bundle_and_factory (factory -ENOTSUP, 0-copy 3-plane F16/BF16/F32, slicing, StackedExperts, registry ok)\n");
+	/* 6. 2D tiled & auxiliary-vector plane layouts (EXL3-shaped Tiled2D + InputVec + OutputVec + OpaqueBlob) */
+	{
+		/* 6a. Tiled2D exact-multiple (EXL3 16x16) and non-multiple (FP8 128x128) byte spans & slicing */
+		std::vector<uint8_t> tile_buf(4u * 256u, 0xABu); /* 4 tile rows of 16 rows each = 64 rows, 256 B/tile-row */
+		WeightPlane p_tiled{};
+		p_tiled.data      = tile_buf.data();
+		p_tiled.nbytes    = tile_buf.size();
+		p_tiled.row_bytes = 256u;
+		p_tiled.dtype     = PlaneDtype::U32;
+		p_tiled.layout    = PlaneLayout::Tiled2D;
+		p_tiled.tile_r    = 16u;
+		p_tiled.tile_k    = 16u;
+
+		uint64_t span = 0u;
+		CHECK(weight_plane_byte_span(p_tiled, 64u, false, span) == 0 && span == 4u * 256u,
+		      "Tiled2D exact multiple span");
+		CHECK(weight_plane_byte_span(p_tiled, 50u, false, span) == 0 && span == 4u * 256u,
+		      "Tiled2D ceil_div(50, 16) == 4 tile rows span");
+		CHECK(weight_plane_byte_span(p_tiled, 65u, false, span) == -EINVAL,
+		      "Tiled2D exceeding nbytes rejected");
+
+		size_t off = 0u, len = 0u;
+		CHECK(weight_plane_row_slice_span(p_tiled, 64u, 16u, 32u, off, len) == 0 &&
+		      off == 256u && len == 512u,
+		      "Tiled2D aligned row slice");
+		CHECK(weight_plane_row_slice_span(p_tiled, 50u, 32u, 18u, off, len) == 0 &&
+		      off == 512u && len == 512u,
+		      "Tiled2D tail slice reaching total_rows allowed");
+		CHECK(weight_plane_row_slice_span(p_tiled, 64u, 8u, 16u, off, len) == -EINVAL,
+		      "Tiled2D unaligned row_off rejected");
+		CHECK(weight_plane_row_slice_span(p_tiled, 64u, 16u, 20u, off, len) == -EINVAL,
+		      "Tiled2D non-tail unaligned n_rows rejected");
+
+		/* 6b. InputVec (e.g., EXL3 suh [K]): invariant across row splits, shared vs per-expert in 3D */
+		std::vector<uint8_t> suh_buf(128u * 2u, 0x3Cu); /* K=128 F16 */
+		WeightPlane p_suh{};
+		p_suh.data      = suh_buf.data();
+		p_suh.nbytes    = suh_buf.size();
+		p_suh.row_bytes = 0u;
+		p_suh.dtype     = PlaneDtype::F16;
+		p_suh.layout    = PlaneLayout::InputVec;
+
+		CHECK(weight_plane_byte_span(p_suh, 64u, false, span) == 0 && span == suh_buf.size(),
+		      "InputVec whole-matrix span ignores R");
+		CHECK(weight_plane_row_slice_span(p_suh, 64u, 0u, 16u, off, len) == 0 &&
+		      off == 0u && len == suh_buf.size(),
+		      "InputVec row slice A shares full [K] vector");
+		CHECK(weight_plane_row_slice_span(p_suh, 64u, 16u, 48u, off, len) == 0 &&
+		      off == 0u && len == suh_buf.size(),
+		      "InputVec row slice B shares full [K] vector");
+
+		uint64_t exp_stride = 0u;
+		CHECK(weight_plane_expert_slice_span(p_suh, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 0u && off == 0u && len == suh_buf.size(),
+		      "InputVec 3D expert_stride==0 shares single [K] vector across experts");
+
+		std::vector<uint8_t> suh_3d(3u * 256u, 0x3Cu);
+		p_suh.data          = suh_3d.data();
+		p_suh.nbytes        = suh_3d.size();
+		p_suh.expert_stride = 256u;
+		CHECK(weight_plane_expert_slice_span(p_suh, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 256u && off == 256u && len == 512u,
+		      "InputVec 3D per-expert slicing with expert_stride > 0");
+
+		/* 6c. OutputVec (e.g., EXL3 svh [R]): slices by row_bytes per output row */
+		std::vector<uint8_t> svh_buf(64u * 2u, 0x40u); /* R=64 F16 */
+		WeightPlane p_svh{};
+		p_svh.data      = svh_buf.data();
+		p_svh.nbytes    = svh_buf.size();
+		p_svh.row_bytes = 2u;
+		p_svh.dtype     = PlaneDtype::F16;
+		p_svh.layout    = PlaneLayout::OutputVec;
+
+		CHECK(weight_plane_byte_span(p_svh, 64u, false, span) == 0 && span == 128u,
+		      "OutputVec whole-matrix span");
+		CHECK(weight_plane_row_slice_span(p_svh, 64u, 16u, 32u, off, len) == 0 &&
+		      off == 32u && len == 64u,
+		      "OutputVec row slice");
+
+		/* 6d. OpaqueBlob: whole upload ok, row-split returns -ENOTSUP */
+		std::vector<uint8_t> blob(64u, 0x77u);
+		WeightPlane p_blob{};
+		p_blob.data   = blob.data();
+		p_blob.nbytes = blob.size();
+		p_blob.dtype  = PlaneDtype::U8;
+		p_blob.layout = PlaneLayout::OpaqueBlob;
+		CHECK(weight_plane_byte_span(p_blob, 64u, false, span) == 0 && span == 64u,
+		      "OpaqueBlob whole-matrix span");
+		CHECK(weight_plane_row_slice_span(p_blob, 64u, 0u, 32u, off, len) == -ENOTSUP,
+		      "OpaqueBlob row-split returns -ENOTSUP");
+
+		/* 6e. Multi-plane EXL3-shaped TensorView total_nbytes() & format_flags/format_meta */
+		TensorView exl_tv{};
+		exl_tv.format                  = static_cast<WeightFormat>(98u);
+		exl_tv.ndims                   = 2u;
+		exl_tv.dims[0]                 = 128u;
+		exl_tv.dims[1]                 = 64u;
+		exl_tv.bundle.format           = exl_tv.format;
+		exl_tv.bundle.n_planes         = 3u;
+		exl_tv.bundle.bits             = 4u;
+		exl_tv.bundle.format_flags     = 0x3u;
+		exl_tv.bundle.format_meta[0]   = 0xCBD197F1ull;
+		exl_tv.bundle.format_meta[1]   = 0x12345678ull;
+		exl_tv.bundle.planes[0]        = p_tiled;
+		exl_tv.bundle.planes[1]        = WeightPlane{suh_buf.data(), suh_buf.size(), 0u, 0u,
+							     PlaneDtype::F16, PlaneLayout::InputVec, 1u, 1u};
+		exl_tv.bundle.planes[2]        = p_svh;
+		CHECK(exl_tv.total_nbytes() == tile_buf.size() + suh_buf.size() + svh_buf.size(),
+		      "EXL3-shaped 3-plane bundle total_nbytes() sums Tiled2D + InputVec + OutputVec");
+
+		/* 6f. Edge cases: zero tile_r/tile_k, unknown PlaneLayout, 3D Tiled2D/OpaqueBlob, n_local==0, RowMajor guards */
+		WeightPlane bad_t = p_tiled;
+		bad_t.tile_r = 0u;
+		CHECK(weight_plane_byte_span(bad_t, 64u, false, span) == -EINVAL &&
+		      weight_plane_row_slice_span(bad_t, 64u, 0u, 16u, off, len) == -EINVAL,
+		      "Tiled2D tile_r==0 rejected");
+		bad_t = p_tiled;
+		bad_t.tile_k = 0u;
+		CHECK(weight_plane_byte_span(bad_t, 64u, false, span) == -EINVAL &&
+		      weight_plane_row_slice_span(bad_t, 64u, 0u, 16u, off, len) == -EINVAL,
+		      "Tiled2D tile_k==0 rejected");
+
+		WeightPlane bad_layout = p_tiled;
+		bad_layout.layout = static_cast<PlaneLayout>(99u);
+		CHECK(weight_plane_byte_span(bad_layout, 64u, false, span) == -EINVAL &&
+		      weight_plane_row_slice_span(bad_layout, 64u, 0u, 16u, off, len) == -EINVAL &&
+		      weight_plane_expert_slice_span(bad_layout, 64u, 0u, 1u, exp_stride, off, len) == -EINVAL,
+		      "unknown PlaneLayout rejected across all span helpers");
+
+		/* 3D Tiled2D expert slicing (derived stride + n_local==0 + padded stride) */
+		std::vector<uint8_t> tile_3d(3u * 4u * 256u, 0xCCu);
+		WeightPlane p_tiled_3d = p_tiled;
+		p_tiled_3d.data   = tile_3d.data();
+		p_tiled_3d.nbytes = tile_3d.size();
+		CHECK(weight_plane_expert_slice_span(p_tiled_3d, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 1024u && off == 1024u && len == 2048u,
+		      "Tiled2D 3D expert slicing");
+		CHECK(weight_plane_expert_slice_span(p_tiled_3d, 64u, 2u, 0u, exp_stride, off, len) == 0 &&
+		      exp_stride == 1024u && off == 0u && len == 0u,
+		      "Tiled2D 3D n_local==0 normalizes off=0 len=0");
+		CHECK(weight_plane_expert_slice_span(p_tiled_3d, 64u, 4u, 0u, exp_stride, off, len) == -EINVAL,
+		      "Tiled2D 3D n_local==0 rejects OOB exp_start");
+
+		/* 3D OpaqueBlob shared vs per-expert + n_local==0 + rows==0 rejection */
+		CHECK(weight_plane_expert_slice_span(p_blob, 0u, 0u, 1u, exp_stride, off, len) == -EINVAL,
+		      "OpaqueBlob 3D rejects rows==0");
+		CHECK(weight_plane_expert_slice_span(p_blob, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 0u && off == 0u && len == blob.size(),
+		      "OpaqueBlob 3D shared across experts when expert_stride==0");
+		std::vector<uint8_t> blob_3d(3u * 64u, 0x88u);
+		WeightPlane p_blob_3d = p_blob;
+		p_blob_3d.data          = blob_3d.data();
+		p_blob_3d.nbytes        = blob_3d.size();
+		p_blob_3d.expert_stride = 64u;
+		CHECK(weight_plane_expert_slice_span(p_blob_3d, 64u, 1u, 2u, exp_stride, off, len) == 0 &&
+		      exp_stride == 64u && off == 64u && len == 128u,
+		      "OpaqueBlob 3D per-expert slicing");
+		CHECK(weight_plane_expert_slice_span(p_blob_3d, 64u, 2u, 0u, exp_stride, off, len) == 0 &&
+		      exp_stride == 64u && off == 0u && len == 0u,
+		      "OpaqueBlob 3D n_local==0 normalizes off=0 len=0");
+		p_blob_3d.expert_stride = blob_3d.size() + 1u;
+		CHECK(weight_plane_expert_slice_span(p_blob_3d, 64u, 0u, 0u, exp_stride, off, len) == -EINVAL,
+		      "OpaqueBlob 3D rejects expert_stride > nbytes even at exp_start=0 n_local=0");
+
+		/* Built-in CPU GgmlBlock validator rejects non-RowMajor layout */
+		std::vector<uint8_t> gg_buf(16u * 72u, 0u);
+		TensorView gg_tv{};
+		gg_tv.format                   = WeightFormat::GgmlBlock;
+		gg_tv.type                     = GgmlType::Q4_0;
+		gg_tv.ndims                    = 2u;
+		gg_tv.dims[0]                  = 128u;
+		gg_tv.dims[1]                  = 16u;
+		gg_tv.data                     = gg_buf.data();
+		gg_tv.nbytes                   = gg_buf.size();
+		gg_tv.bundle                   = weight_bundle_from_tensor_view(gg_tv);
+		CHECK(validate_weight_matrix(&gg_tv, 128u, 16u) == 0, "valid GGML RowMajor bundle");
+		gg_tv.bundle.planes[0].layout  = PlaneLayout::Tiled2D;
+		CHECK(validate_weight_matrix(&gg_tv, 128u, 16u) == -EINVAL,
+		      "CPU GGML validator rejects Tiled2D layout");
+	}
+
+	std::printf("[PASS] format_seam_zero_copy_bundle_and_factory (factory -ENOTSUP, 0-copy 3-plane F16/BF16/F32, slicing, StackedExperts, Tiled2D/aux, registry ok)\n");
 }
 
 } /* namespace */
