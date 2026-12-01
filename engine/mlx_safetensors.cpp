@@ -56,18 +56,10 @@ float read_scalar_f32(const uint8_t *p, PlaneDtype dt, size_t idx)
 	return 0.0f;
 }
 
-GgmlType mlx_quant_type(uint32_t bits, uint32_t group_size)
+bool mlx_quant_params_supported(uint32_t bits, uint32_t group_size)
 {
-	if (bits == 4u) {
-		if (group_size == 32u)  return GgmlType::MLX_Q4_G32;
-		if (group_size == 64u)  return GgmlType::MLX_Q4_G64;
-		if (group_size == 128u) return GgmlType::MLX_Q4_G128;
-	} else if (bits == 8u) {
-		if (group_size == 32u)  return GgmlType::MLX_Q8_G32;
-		if (group_size == 64u)  return GgmlType::MLX_Q8_G64;
-		if (group_size == 128u) return GgmlType::MLX_Q8_G128;
-	}
-	return GgmlType::Unknown;
+	return (bits == 4u || bits == 8u) &&
+	       (group_size == 32u || group_size == 64u || group_size == 128u);
 }
 
 } /* namespace */
@@ -264,8 +256,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "unsupported MLX affine quant shape on '" + raw_name + "'");
 				return -EINVAL;
 			}
-			GgmlType gt = mlx_quant_type(bits, gs);
-			if (gt == GgmlType::Unknown) {
+			if (!mlx_quant_params_supported(bits, gs)) {
 				set_err(err, "unsupported MLX (bits, group_size) on '" + raw_name + "'");
 				return -ENOTSUP;
 			}
@@ -292,7 +283,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 
 			rec.view.format = WeightFormat::MlxAffine;
-			rec.view.type   = gt;
+			rec.view.type   = GgmlType::Unknown;
 			rec.view.ndims  = static_cast<uint32_t>(rt.shape.size());
 
 			uint64_t out_rows = 0u;
@@ -323,7 +314,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 			WeightBundle &wb = rec.view.bundle;
 			wb.format       = WeightFormat::MlxAffine;
-			wb.ggml_type    = gt;
+			wb.ggml_type    = GgmlType::Unknown;
 			wb.n_planes     = 3u;
 			wb.bits         = bits;
 			wb.group_size   = gs;
@@ -663,72 +654,10 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 		*out_nbytes = rec.primary.nbytes;
 		return 0;
 
-	case TransformKind::MlxAffine: {
-		/* Transitional 1D repack for callers not yet migrated to materialize_bundle() */
-		const uint32_t bits = rec.bits;
-		const uint32_t gs   = rec.group_size;
-		const uint32_t words_per_blk = (bits == 4u) ? (gs / 8u) : (gs / 4u);
-		const size_t   blk_bytes     = 8u + static_cast<size_t>(words_per_blk) * 4u;
-
-		uint64_t total_rows = 1u;
-		for (size_t i = 0; i + 1u < rec.primary.shape.size(); i++) {
-			if (!checked_mul_u64(total_rows, rec.primary.shape[i], total_rows)) {
-				set_err(err, "MLX affine row count overflow on " + rec.view.name);
-				return -EINVAL;
-			}
-		}
-		const uint64_t n_groups = rec.scales.shape.back();
-		const uint64_t w_cols   = rec.primary.shape.back();
-		uint64_t expected_w_cols = 0u;
-		if (!checked_mul_u64(n_groups, static_cast<uint64_t>(words_per_blk), expected_w_cols) ||
-		    w_cols != expected_w_cols) {
-			set_err(err, "MLX affine block count mismatch on " + rec.view.name);
-			return -EINVAL;
-		}
-
-		uint64_t total_blks = 0u, out_bytes_u64 = 0u, total_w_u32 = 0u, total_w_bytes = 0u;
-		const size_t s_eb = plane_dtype_bytes(rec.scales.dtype);
-		const size_t b_eb = plane_dtype_bytes(rec.biases.dtype);
-		uint64_t s_need = 0u, b_need = 0u;
-		if (!plane_dtype_is_float(rec.scales.dtype) || !plane_dtype_is_float(rec.biases.dtype) ||
-		    !checked_mul_u64(total_rows, n_groups, total_blks) ||
-		    !checked_mul_u64(total_blks, static_cast<uint64_t>(blk_bytes), out_bytes_u64) ||
-		    out_bytes_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-		    !checked_mul_u64(total_blks, static_cast<uint64_t>(s_eb), s_need) ||
-		    !checked_mul_u64(total_blks, static_cast<uint64_t>(b_eb), b_need) ||
-		    !checked_mul_u64(total_rows, w_cols, total_w_u32) ||
-		    !checked_mul_u64(total_w_u32, 4u, total_w_bytes) ||
-		    s_need > rec.scales.nbytes || b_need > rec.biases.nbytes ||
-		    total_w_bytes > rec.primary.nbytes) {
-			set_err(err, "MLX affine tensor bounds check failed on " + rec.view.name);
-			return -EINVAL;
-		}
-
-		const size_t out_bytes = static_cast<size_t>(out_bytes_u64);
-		scratch.resize(out_bytes);
-		uint8_t *dst = scratch.data();
-		const uint8_t *w_ptr = rec.primary.data;
-		const uint8_t *s_ptr = rec.scales.data;
-		const uint8_t *b_ptr = rec.biases.data;
-
-		for (uint64_t r = 0; r < total_rows; r++) {
-			for (uint64_t g = 0; g < n_groups; g++) {
-				size_t sb_idx = static_cast<size_t>(r * n_groups + g);
-				float sc = read_scalar_f32(s_ptr, rec.scales.dtype, sb_idx);
-				float bi = read_scalar_f32(b_ptr, rec.biases.dtype, sb_idx);
-				std::memcpy(dst, &sc, 4u);
-				std::memcpy(dst + 4u, &bi, 4u);
-				const uint8_t *w_src = w_ptr +
-					static_cast<size_t>(r * w_cols + g * words_per_blk) * 4u;
-				std::memcpy(dst + 8u, w_src,
-					    static_cast<size_t>(words_per_blk) * 4u);
-				dst += blk_bytes;
-			}
-		}
-		*out_ptr    = scratch.data();
-		*out_nbytes = out_bytes;
-		return 0;
-	}
+	case TransformKind::MlxAffine:
+		set_err(err, "MlxAffine tensor '" + rec.view.name +
+			     "' requires materialize_bundle() (1D repack removed)");
+		return -ENOTSUP;
 
 	case TransformKind::NormAddOneF32:
 	case TransformKind::NegExpF32:

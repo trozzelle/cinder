@@ -938,7 +938,7 @@ void test_hip_quant_registry()
 	{
 		HipWeight emb{};
 		emb.format          = WeightFormat::MlxAffine;
-		emb.type            = GgmlType::MLX_Q4_G64;
+		emb.type            = GgmlType::Unknown;
 		emb.n_planes        = 3u;
 		emb.bits            = 4u;
 		emb.group_size      = 64u;
@@ -1270,13 +1270,13 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), gge, fake_ptr(20u), fake_ptr(30u), nullptr,
 					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
 
-		/* validate_bundle(): reject legacy MLX_* under GgmlBlock & bad MLX bundles before VRAM upload */
-		WeightBundle wb_legacy{};
-		wb_legacy.format = WeightFormat::GgmlBlock;
-		wb_legacy.ggml_type = GgmlType::MLX_Q4_G64;
-		wb_legacy.n_planes = 1u;
-		wb_legacy.planes[0].row_bytes = 80u;
-		CHECK(reg.validate_bundle(wb_legacy, 128u, 16u, false) == -ENOTSUP);
+		/* validate_bundle(): reject unknown GgmlType under GgmlBlock & bad MLX bundles before VRAM upload */
+		WeightBundle wb_unknown{};
+		wb_unknown.format = WeightFormat::GgmlBlock;
+		wb_unknown.ggml_type = GgmlType::Unknown;
+		wb_unknown.n_planes = 1u;
+		wb_unknown.planes[0].row_bytes = 80u;
+		CHECK(reg.validate_bundle(wb_unknown, 128u, 16u, false) == -ENOTSUP);
 
 		WeightBundle wb_gg_ok{};
 		wb_gg_ok.format = WeightFormat::GgmlBlock;

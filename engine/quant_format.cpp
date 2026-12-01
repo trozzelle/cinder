@@ -473,64 +473,6 @@ float ggml_dot_row(const WeightBundle &b,
 		return sum;
 	}
 
-	case GgmlType::MLX_Q4_G32:
-	case GgmlType::MLX_Q4_G64:
-	case GgmlType::MLX_Q4_G128: {
-		const uint32_t gs = ggml_block_size(b.ggml_type);
-		const size_t blk_bytes = ggml_type_size(b.ggml_type);
-		const uint32_t n_words = gs / 8u;
-		const uint64_t nb = ne0 / gs;
-		for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {
-			const uint8_t *blk = row_ptr + blk_i * blk_bytes;
-			float sc = 0.0f, bi = 0.0f;
-			std::memcpy(&sc, blk, 4u);
-			std::memcpy(&bi, blk + 4u, 4u);
-			const float *xb = x + blk_i * gs;
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			for (uint32_t w = 0; w < n_words; w++) {
-				const uint32_t word = read_u32_le(blk + 8u + w * 4u);
-				const float *xw = xb + w * 8u;
-				for (uint32_t j = 0; j < 8u; j++) {
-					const uint32_t q = (word >> (j * 4u)) & 0xFu;
-					acc_q += xw[j] * static_cast<float>(q);
-					acc_x += xw[j];
-				}
-			}
-			sum += sc * acc_q + bi * acc_x;
-		}
-		return sum;
-	}
-
-	case GgmlType::MLX_Q8_G32:
-	case GgmlType::MLX_Q8_G64:
-	case GgmlType::MLX_Q8_G128: {
-		const uint32_t gs = ggml_block_size(b.ggml_type);
-		const size_t blk_bytes = ggml_type_size(b.ggml_type);
-		const uint32_t n_words = gs / 4u;
-		const uint64_t nb = ne0 / gs;
-		for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {
-			const uint8_t *blk = row_ptr + blk_i * blk_bytes;
-			float sc = 0.0f, bi = 0.0f;
-			std::memcpy(&sc, blk, 4u);
-			std::memcpy(&bi, blk + 4u, 4u);
-			const float *xb = x + blk_i * gs;
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			for (uint32_t w = 0; w < n_words; w++) {
-				const uint32_t word = read_u32_le(blk + 8u + w * 4u);
-				const float *xw = xb + w * 4u;
-				for (uint32_t j = 0; j < 4u; j++) {
-					const uint32_t q = (word >> (j * 8u)) & 0xFFu;
-					acc_q += xw[j] * static_cast<float>(q);
-					acc_x += xw[j];
-				}
-			}
-			sum += sc * acc_q + bi * acc_x;
-		}
-		return sum;
-	}
-
 	default:
 		return 0.0f;
 	}

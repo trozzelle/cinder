@@ -2,7 +2,7 @@
  * Cinder Stage 2b.3a: tests/test_engine_mlx.cpp
  *
  * Offline unit & Metal 4 parity test suite for MlxSafetensorsStore, HF
- * tokenizer.json, interleaved MLX_Q4/Q8_G{32,64,128} affine quantization,
+ * tokenizer.json, native zero-copy 3-plane MLX affine quantization,
  * mixed-bit overrides, multi-shard safetensors, Qwen3.5/Qwen3.5-MoE transforms,
  * and StateSnapshot round-trip.
  */
@@ -567,7 +567,10 @@ void test_qwen3_all_mlx_quants_and_mixed_bit(uint32_t bits, uint32_t gs,
 	CHECK(store->parse_model_config(mcfg, &err) == 0, err.c_str());
 	if (mixed_head_8bit) {
 		const TensorView *hv = store->find_tensor("output.weight");
-		CHECK(hv && hv->type == GgmlType::MLX_Q8_G32, "mixed-bit lm_head should infer MLX_Q8_G32");
+		CHECK(hv && hv->format == WeightFormat::MlxAffine &&
+		      hv->type == GgmlType::Unknown &&
+		      hv->bundle.bits == 8u && hv->bundle.group_size == 32u,
+		      "mixed-bit lm_head should infer 8-bit group_size=32 MlxAffine");
 	}
 
 	auto cpu = create_cpu_backend();
@@ -1154,8 +1157,25 @@ void test_format_seam_zero_copy_bundle_and_factory()
 			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
 
 			const TensorView *qv = store->find_tensor("blk.0.attn_q.weight");
-			CHECK(qv && qv->format == WeightFormat::MlxAffine && qv->bundle.n_planes == 3u,
-			      "2D MLX weight must expose 3-plane MlxAffine bundle");
+			CHECK(qv && qv->format == WeightFormat::MlxAffine &&
+			      qv->type == GgmlType::Unknown &&
+			      qv->bundle.ggml_type == GgmlType::Unknown &&
+			      qv->bundle.n_planes == 3u,
+			      "2D MLX weight must expose 3-plane MlxAffine bundle with GgmlType::Unknown");
+			CHECK(qv->total_nbytes() ==
+			      static_cast<uint64_t>(qv->bundle.planes[0].nbytes) +
+			      static_cast<uint64_t>(qv->bundle.planes[1].nbytes) +
+			      static_cast<uint64_t>(qv->bundle.planes[2].nbytes) &&
+			      qv->total_nbytes() > qv->nbytes,
+			      "total_nbytes() must sum all 3 MLX planes");
+			{
+				std::vector<uint8_t> legacy_sc;
+				const uint8_t *legacy_ptr = nullptr;
+				size_t legacy_nb = 0u;
+				std::string legacy_err;
+				CHECK(store->materialize_tensor(*qv, legacy_sc, &legacy_ptr, &legacy_nb, &legacy_err) == -ENOTSUP,
+				      "1D materialize_tensor must return -ENOTSUP on MlxAffine");
+			}
 			CHECK(validate_weight_matrix(qv, K, R) == 0, "validate_weight_matrix on 3-plane MLX");
 
 			std::vector<std::vector<uint8_t>> plane_scratch;
@@ -1327,8 +1347,10 @@ int main()
 	test_corrupt_and_tokenizer();
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 32u,  "BF16", false, false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 64u,  "BF16", true,  true);
+	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 64u,  "F32",  false, false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 128u, "F16",  false, false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 32u,  "BF16", false, false);
+	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 32u,  "F32",  false, false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 64u,  "F16",  true,  false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(8u, 128u, "BF16", false, false);
 	test_qwen35_and_moe_mlx();
