@@ -129,6 +129,20 @@ enum class PlaneDtype : uint8_t {
 	RawBlock = 7, /* packed GGML block bytes */
 };
 
+/*
+ * Describes how a WeightPlane's bytes map to logical matrix dimensions [R, K]
+ * (and expert index E for 3D MoE tensors), enabling both 1D row-strided formats
+ * (GGML, MLX) and 2D tiled / auxiliary-vector formats (e.g., EXL3 trellis +
+ * suh/svh Hadamard vectors, FP8 2D block scales, ParoQuant rotations).
+ */
+enum class PlaneLayout : uint8_t {
+	RowMajor   = 0, /* 1D row-strided [R, row_bytes] */
+	Tiled2D    = 1, /* 2D tile-packed [ceil(R / tile_r), K / tile_k]; row_bytes = bytes per tile_r strip */
+	InputVec   = 2, /* 1D per-input-feature auxiliary vector [K]; invariant under output-row splits */
+	OutputVec  = 3, /* 1D per-output-row auxiliary vector [R]; row_bytes = bytes per output row */
+	OpaqueBlob = 4, /* Format-owned whole-tensor or per-expert blob of exact plane.nbytes / expert_stride */
+};
+
 inline size_t plane_dtype_bytes(PlaneDtype dt)
 {
 	switch (dt) {
@@ -153,15 +167,20 @@ struct WeightPlane {
 	uint32_t       row_bytes     = 0u;
 	uint64_t       expert_stride = 0u;
 	PlaneDtype     dtype         = PlaneDtype::Unknown;
+	PlaneLayout    layout        = PlaneLayout::RowMajor;
+	uint16_t       tile_r        = 1u; /* Output-row tile height (Tiled2D); 1 for RowMajor/OutputVec */
+	uint16_t       tile_k        = 1u; /* Input-col tile width (Tiled2D); 1 for RowMajor */
 };
 
 struct WeightBundle {
-	WeightFormat format       = WeightFormat::GgmlBlock;
-	GgmlType     ggml_type    = GgmlType::Unknown;
-	uint32_t     n_planes     = 0u;
-	uint32_t     bits         = 0u;
-	uint32_t     group_size   = 0u;
-	bool         materialized = true;
+	WeightFormat format         = WeightFormat::GgmlBlock;
+	GgmlType     ggml_type      = GgmlType::Unknown;
+	uint32_t     n_planes       = 0u;
+	uint32_t     bits           = 0u;
+	uint32_t     group_size     = 0u;
+	uint32_t     format_flags   = 0u;          /* Format-defined bitflags (e.g., codebook / rotation mode) */
+	uint64_t     format_meta[2] = {0u, 0u};    /* Format-defined scalar parameters (e.g., mcg / mul1) */
+	bool         materialized   = true;
 	WeightPlane  planes[kMaxWeightPlanes]{};
 };
 

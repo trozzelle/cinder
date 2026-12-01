@@ -2139,11 +2139,25 @@ private:
 		return lc;
 	}
 
+	static int alloc_upload_thunk(void *ctx, const void *src, size_t nbytes, void *&out_dev)
+	{
+		return static_cast<HipBackend *>(ctx)->upload_raw_dev_rc(src, nbytes, out_dev);
+	}
+
+	static void free_dev_thunk(void *ctx, void *dev_ptr)
+	{
+		static_cast<HipBackend *>(ctx)->free_dev(dev_ptr);
+	}
+
 	int resolve_kernels()
 	{
 		if (get_kernel("rmsnorm", fn_rmsnorm_) != 0)
 			return -EINVAL;
-		if (quant_registry_.load_functions(this, &HipBackend::get_kernel_thunk) != 0)
+		HipQuantDeviceOps dev_ops{};
+		dev_ops.ctx          = this;
+		dev_ops.alloc_upload = &HipBackend::alloc_upload_thunk;
+		dev_ops.free_dev     = &HipBackend::free_dev_thunk;
+		if (quant_registry_.load_functions(this, &HipBackend::get_kernel_thunk, &dev_ops) != 0)
 			return -EINVAL;
 
 		static const KernelSpec kSpecs[] = {
@@ -2360,26 +2374,33 @@ private:
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
 			uint64_t total = 0u;
-			if (!pl.data || pl.row_bytes == 0u ||
-			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &total) ||
-			    total == 0u || total > pl.nbytes ||
+			if (!pl.data ||
+			    weight_plane_byte_span(pl, tv.dims[1], false, total) != 0 ||
+			    total == 0u ||
 			    total > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
 				return -EINVAL;
 			plane_bytes[p] = static_cast<size_t>(total);
 		}
 
 		HipWeight tmp{};
-		tmp.format     = wb.format;
-		tmp.type       = wb.ggml_type;
-		tmp.n_planes   = wb.n_planes;
-		tmp.bits       = wb.bits;
-		tmp.group_size = wb.group_size;
-		tmp.K          = static_cast<uint32_t>(tv.dims[0]);
-		tmp.R          = static_cast<uint32_t>(tv.dims[1]);
+		tmp.format         = wb.format;
+		tmp.type           = wb.ggml_type;
+		tmp.n_planes       = wb.n_planes;
+		tmp.bits           = wb.bits;
+		tmp.group_size     = wb.group_size;
+		tmp.format_flags   = wb.format_flags;
+		tmp.format_meta[0] = wb.format_meta[0];
+		tmp.format_meta[1] = wb.format_meta[1];
+		tmp.K              = static_cast<uint32_t>(tv.dims[0]);
+		tmp.R              = static_cast<uint32_t>(tv.dims[1]);
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			tmp.plane_dtypes[p] = wb.planes[p].dtype;
-			tmp.row_bytes[p]    = wb.planes[p].row_bytes;
+			tmp.plane_dtypes[p]  = wb.planes[p].dtype;
+			tmp.plane_layouts[p] = wb.planes[p].layout;
+			tmp.row_bytes[p]     = wb.planes[p].row_bytes;
+			tmp.plane_bytes[p]   = plane_bytes[p];
+			tmp.tile_r[p]        = wb.planes[p].tile_r;
+			tmp.tile_k[p]        = wb.planes[p].tile_k;
 			rc = upload_raw_dev_rc(wb.planes[p].data, plane_bytes[p], tmp.bufs[p]);
 			if (rc != 0) {
 				release_weight(tmp);
@@ -2414,44 +2435,54 @@ private:
 		if (rc != 0)
 			return rc;
 
+		size_t offs_a[kMaxWeightPlanes]{};
 		size_t bytes_a[kMaxWeightPlanes]{};
+		size_t offs_b[kMaxWeightPlanes]{};
 		size_t bytes_b[kMaxWeightPlanes]{};
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
-			uint64_t ba = 0u, bb = 0u, tot = 0u;
-			if (!pl.data || pl.row_bytes == 0u ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(rows_a), static_cast<uint64_t>(pl.row_bytes), &ba) ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(rows_b), static_cast<uint64_t>(pl.row_bytes), &bb) ||
-			    __builtin_add_overflow(ba, bb, &tot) ||
-			    ba == 0u || bb == 0u || tot > pl.nbytes ||
-			    tot > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+			if (!pl.data)
 				return -EINVAL;
-			bytes_a[p] = static_cast<size_t>(ba);
-			bytes_b[p] = static_cast<size_t>(bb);
+			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a,
+							      offs_a[p], bytes_a[p]);
+			if (rca != 0)
+				return rca;
+			int rcb = weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b,
+							      offs_b[p], bytes_b[p]);
+			if (rcb != 0)
+				return rcb;
 		}
 
 		HipWeight tmp_a{};
 		HipWeight tmp_b{};
-		tmp_a.format     = tmp_b.format     = wb.format;
-		tmp_a.type       = tmp_b.type       = wb.ggml_type;
-		tmp_a.n_planes   = tmp_b.n_planes   = wb.n_planes;
-		tmp_a.bits       = tmp_b.bits       = wb.bits;
-		tmp_a.group_size = tmp_b.group_size = wb.group_size;
-		tmp_a.K          = tmp_b.K          = static_cast<uint32_t>(tv.dims[0]);
-		tmp_a.R          = rows_a;
-		tmp_b.R          = rows_b;
+		tmp_a.format         = tmp_b.format         = wb.format;
+		tmp_a.type           = tmp_b.type           = wb.ggml_type;
+		tmp_a.n_planes       = tmp_b.n_planes       = wb.n_planes;
+		tmp_a.bits           = tmp_b.bits           = wb.bits;
+		tmp_a.group_size     = tmp_b.group_size     = wb.group_size;
+		tmp_a.format_flags   = tmp_b.format_flags   = wb.format_flags;
+		tmp_a.format_meta[0] = tmp_b.format_meta[0] = wb.format_meta[0];
+		tmp_a.format_meta[1] = tmp_b.format_meta[1] = wb.format_meta[1];
+		tmp_a.K              = tmp_b.K              = static_cast<uint32_t>(tv.dims[0]);
+		tmp_a.R              = rows_a;
+		tmp_b.R              = rows_b;
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			tmp_a.plane_dtypes[p] = tmp_b.plane_dtypes[p] = wb.planes[p].dtype;
-			tmp_a.row_bytes[p]    = tmp_b.row_bytes[p]    = wb.planes[p].row_bytes;
+			tmp_a.plane_dtypes[p]  = tmp_b.plane_dtypes[p]  = wb.planes[p].dtype;
+			tmp_a.plane_layouts[p] = tmp_b.plane_layouts[p] = wb.planes[p].layout;
+			tmp_a.row_bytes[p]     = tmp_b.row_bytes[p]     = wb.planes[p].row_bytes;
+			tmp_a.plane_bytes[p]   = bytes_a[p];
+			tmp_b.plane_bytes[p]   = bytes_b[p];
+			tmp_a.tile_r[p]        = tmp_b.tile_r[p]        = wb.planes[p].tile_r;
+			tmp_a.tile_k[p]        = tmp_b.tile_k[p]        = wb.planes[p].tile_k;
 
-			rc = upload_raw_dev_rc(wb.planes[p].data, bytes_a[p], tmp_a.bufs[p]);
+			rc = upload_raw_dev_rc(wb.planes[p].data + offs_a[p], bytes_a[p], tmp_a.bufs[p]);
 			if (rc != 0) {
 				release_weight(tmp_a);
 				release_weight(tmp_b);
 				return rc;
 			}
-			rc = upload_raw_dev_rc(wb.planes[p].data + bytes_a[p], bytes_b[p], tmp_b.bufs[p]);
+			rc = upload_raw_dev_rc(wb.planes[p].data + offs_b[p], bytes_b[p], tmp_b.bufs[p]);
 			if (rc != 0) {
 				release_weight(tmp_a);
 				release_weight(tmp_b);
@@ -2485,17 +2516,23 @@ private:
 			if (rc != 0)
 				return rc;
 			release_expert_weight(out);
-			out.format     = meta.format;
-			out.type       = meta.ggml_type;
-			out.n_planes   = meta.n_planes;
-			out.bits       = meta.bits;
-			out.group_size = meta.group_size;
-			out.K          = static_cast<uint32_t>(tv.dims[0]);
-			out.R          = static_cast<uint32_t>(tv.dims[1]);
-			out.n_local    = 0u;
-			for (uint32_t p = 0u; p < meta.n_planes; p++) {
+			out.format         = meta.format;
+			out.type           = meta.ggml_type;
+			out.n_planes       = meta.n_planes;
+			out.bits           = meta.bits;
+			out.group_size     = meta.group_size;
+			out.format_flags   = meta.format_flags;
+			out.format_meta[0] = meta.format_meta[0];
+			out.format_meta[1] = meta.format_meta[1];
+			out.K              = static_cast<uint32_t>(tv.dims[0]);
+			out.R              = static_cast<uint32_t>(tv.dims[1]);
+			out.n_local        = 0u;
+			for (uint32_t p = 0u; p < meta.n_planes && p < kMaxWeightPlanes; p++) {
 				out.plane_dtypes[p]  = meta.planes[p].dtype;
+				out.plane_layouts[p] = meta.planes[p].layout;
 				out.row_bytes[p]     = meta.planes[p].row_bytes;
+				out.tile_r[p]        = meta.planes[p].tile_r;
+				out.tile_k[p]        = meta.planes[p].tile_k;
 				out.expert_stride[p] = meta.planes[p].expert_stride;
 			}
 			return 0;
@@ -2515,35 +2552,34 @@ private:
 		size_t   slice_bytes[kMaxWeightPlanes]{};
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
-			uint64_t exp_stride = 0u, off = 0u, sbytes = 0u;
-			if (!pl.data || pl.row_bytes == 0u ||
-			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &exp_stride) ||
-			    exp_stride == 0u ||
-			    (pl.expert_stride != 0u && pl.expert_stride != exp_stride) ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(exp_start), exp_stride, &off) ||
-			    __builtin_mul_overflow(static_cast<uint64_t>(n_local), exp_stride, &sbytes) ||
-			    off > pl.nbytes || sbytes > pl.nbytes - off ||
-			    off > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-			    sbytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+			if (!pl.data ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], exp_start, n_local,
+							   exp_strides[p], slice_offs[p],
+							   slice_bytes[p]) != 0 ||
+			    slice_bytes[p] == 0u)
 				return -EINVAL;
-			exp_strides[p] = exp_stride;
-			slice_offs[p]  = static_cast<size_t>(off);
-			slice_bytes[p] = static_cast<size_t>(sbytes);
 		}
 
 		HipExpertWeight tmp{};
-		tmp.format     = wb.format;
-		tmp.type       = wb.ggml_type;
-		tmp.n_planes   = wb.n_planes;
-		tmp.bits       = wb.bits;
-		tmp.group_size = wb.group_size;
-		tmp.K          = static_cast<uint32_t>(tv.dims[0]);
-		tmp.R          = static_cast<uint32_t>(tv.dims[1]);
-		tmp.n_local    = n_local;
+		tmp.format         = wb.format;
+		tmp.type           = wb.ggml_type;
+		tmp.n_planes       = wb.n_planes;
+		tmp.bits           = wb.bits;
+		tmp.group_size     = wb.group_size;
+		tmp.format_flags   = wb.format_flags;
+		tmp.format_meta[0] = wb.format_meta[0];
+		tmp.format_meta[1] = wb.format_meta[1];
+		tmp.K              = static_cast<uint32_t>(tv.dims[0]);
+		tmp.R              = static_cast<uint32_t>(tv.dims[1]);
+		tmp.n_local        = n_local;
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			tmp.plane_dtypes[p]  = wb.planes[p].dtype;
+			tmp.plane_layouts[p] = wb.planes[p].layout;
 			tmp.row_bytes[p]     = wb.planes[p].row_bytes;
+			tmp.plane_bytes[p]   = slice_bytes[p];
+			tmp.tile_r[p]        = wb.planes[p].tile_r;
+			tmp.tile_k[p]        = wb.planes[p].tile_k;
 			tmp.expert_stride[p] = exp_strides[p];
 			rc = upload_raw_dev_rc(wb.planes[p].data + slice_offs[p], slice_bytes[p], tmp.bufs[p]);
 			if (rc != 0) {

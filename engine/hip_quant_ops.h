@@ -24,16 +24,22 @@ using hipStream_t   = void *;
 using hipEvent_t    = void *;
 
 struct HipWeight {
-	WeightFormat format                         = WeightFormat::GgmlBlock;
-	GgmlType     type                           = GgmlType::Unknown;
-	uint32_t     n_planes                       = 0u;
-	uint32_t     bits                           = 0u;
-	uint32_t     group_size                     = 0u;
-	PlaneDtype   plane_dtypes[kMaxWeightPlanes] = {};
-	void        *bufs[kMaxWeightPlanes]         = {};
-	uint32_t     row_bytes[kMaxWeightPlanes]    = {};
-	uint32_t     K                              = 0u;
-	uint32_t     R                              = 0u;
+	WeightFormat format                          = WeightFormat::GgmlBlock;
+	GgmlType     type                            = GgmlType::Unknown;
+	uint32_t     n_planes                        = 0u;
+	uint32_t     bits                            = 0u;
+	uint32_t     group_size                      = 0u;
+	uint32_t     format_flags                    = 0u;
+	uint64_t     format_meta[2]                  = {0u, 0u};
+	PlaneDtype   plane_dtypes[kMaxWeightPlanes]  = {};
+	PlaneLayout  plane_layouts[kMaxWeightPlanes] = {};
+	void        *bufs[kMaxWeightPlanes]          = {};
+	uint32_t     row_bytes[kMaxWeightPlanes]     = {};
+	size_t       plane_bytes[kMaxWeightPlanes]   = {};
+	uint16_t     tile_r[kMaxWeightPlanes]        = {};
+	uint16_t     tile_k[kMaxWeightPlanes]        = {};
+	uint32_t     K                               = 0u;
+	uint32_t     R                               = 0u;
 
 	bool valid() const
 	{
@@ -53,9 +59,15 @@ struct HipExpertWeight {
 	uint32_t     n_planes                        = 0u;
 	uint32_t     bits                            = 0u;
 	uint32_t     group_size                      = 0u;
+	uint32_t     format_flags                    = 0u;
+	uint64_t     format_meta[2]                  = {0u, 0u};
 	PlaneDtype   plane_dtypes[kMaxWeightPlanes]  = {};
+	PlaneLayout  plane_layouts[kMaxWeightPlanes] = {};
 	void        *bufs[kMaxWeightPlanes]          = {};
 	uint32_t     row_bytes[kMaxWeightPlanes]     = {};
+	size_t       plane_bytes[kMaxWeightPlanes]   = {};
+	uint16_t     tile_r[kMaxWeightPlanes]        = {};
+	uint16_t     tile_k[kMaxWeightPlanes]        = {};
 	uint64_t     expert_stride[kMaxWeightPlanes] = {};
 	uint32_t     K                               = 0u;
 	uint32_t     R                               = 0u;
@@ -71,6 +83,12 @@ struct HipExpertWeight {
 		}
 		return true;
 	}
+};
+
+struct HipQuantDeviceOps {
+	void *ctx = nullptr;
+	int  (*alloc_upload)(void *ctx, const void *src, size_t nbytes, void *&out_dev) = nullptr;
+	void (*free_dev)(void *ctx, void *dev_ptr)                                      = nullptr;
 };
 
 struct HipQuantLaunchCtx {
@@ -90,9 +108,10 @@ struct HipQuantOps {
 	WeightFormat format = WeightFormat::Unknown;
 	const char  *name   = nullptr;
 
-	int (*load_functions)(void *state, void *loader_ctx, HipQuantGetFn get_fn) = nullptr;
-	void (*reset)(void *state) = nullptr;
-	int (*validate_bundle)(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) = nullptr;
+	int  (*load_functions)(void *state, void *loader_ctx, HipQuantGetFn get_fn,
+			       const HipQuantDeviceOps *dev_ops) = nullptr;
+	void (*reset)(void *state, const HipQuantDeviceOps *dev_ops) = nullptr;
+	int  (*validate_bundle)(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) = nullptr;
 
 	int (*launch_embed)(const void *state,
 			    const HipQuantLaunchCtx &lc,
@@ -149,7 +168,10 @@ public:
 	HipQuantRegistry(const HipQuantRegistry &) = delete;
 	HipQuantRegistry &operator=(const HipQuantRegistry &) = delete;
 
-	int  load_functions(void *loader_ctx, HipQuantGetFn get_fn);
+	int  register_ops(const HipQuantOps &ops, void *state);
+
+	int  load_functions(void *loader_ctx, HipQuantGetFn get_fn,
+			    const HipQuantDeviceOps *dev_ops = nullptr);
 	void reset();
 
 	const HipQuantOps *find(WeightFormat fmt) const;

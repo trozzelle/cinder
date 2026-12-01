@@ -132,7 +132,8 @@ hipFunction_t ggml_moe_dn_fn(const GgmlHipState &st, GgmlType t)
 	}
 }
 
-int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn)
+int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
+			const HipQuantDeviceOps * /*dev_ops*/)
 {
 	auto &st = *static_cast<GgmlHipState *>(state);
 	struct Spec {
@@ -184,14 +185,15 @@ int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn)
 	return 0;
 }
 
-void ggml_reset(void *state)
+void ggml_reset(void *state, const HipQuantDeviceOps * /*dev_ops*/)
 {
 	*static_cast<GgmlHipState *>(state) = GgmlHipState{};
 }
 
 int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
 {
-	if (wb.n_planes != 1u || K == 0u || R == 0u)
+	if (wb.n_planes != 1u || K == 0u || R == 0u ||
+	    wb.planes[0].layout != PlaneLayout::RowMajor)
 		return -EINVAL;
 	if (!ggml_type_is_pure(wb.ggml_type))
 		return -ENOTSUP;
@@ -462,6 +464,8 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 	uint32_t   row_bytes[3];
 	uint64_t   exp_strides[3] = {};
 	for (uint32_t p = 0u; p < 3u; p++) {
+		if (wb.planes[p].layout != PlaneLayout::RowMajor)
+			return -EINVAL;
 		dtypes[p]    = wb.planes[p].dtype;
 		row_bytes[p] = wb.planes[p].row_bytes;
 		if (is_expert) {
@@ -480,7 +484,8 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 	return 0;
 }
 
-int mlx_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn)
+int mlx_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
+		       const HipQuantDeviceOps * /*dev_ops*/)
 {
 	auto &st = *static_cast<MlxHipState *>(state);
 	static const char *const kMatmulNames[6] = {
@@ -528,7 +533,7 @@ int mlx_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn)
 	return 0;
 }
 
-void mlx_reset(void *state)
+void mlx_reset(void *state, const HipQuantDeviceOps * /*dev_ops*/)
 {
 	*static_cast<MlxHipState *>(state) = MlxHipState{};
 }
@@ -787,26 +792,31 @@ const HipQuantOps kMlxHipOps = {
 } /* namespace */
 
 struct HipQuantRegistry::Impl {
-	GgmlHipState ggml_state;
-	MlxHipState  mlx_state;
+	static constexpr uint32_t kMaxEntries = 8u;
+
+	GgmlHipState      ggml_state;
+	MlxHipState       mlx_state;
+	HipQuantDeviceOps dev_ops{};
+	bool              has_dev_ops = false;
 
 	struct Entry {
-		const HipQuantOps *ops   = nullptr;
-		void              *state = nullptr;
+		HipQuantOps ops{};
+		void       *state = nullptr;
 	};
-	Entry entries[2];
+	Entry    entries[kMaxEntries]{};
+	uint32_t count = 0u;
 
 	Impl()
 	{
-		entries[0] = Entry{&kGgmlHipOps, &ggml_state};
-		entries[1] = Entry{&kMlxHipOps, &mlx_state};
+		entries[count++] = Entry{kGgmlHipOps, &ggml_state};
+		entries[count++] = Entry{kMlxHipOps,  &mlx_state};
 	}
 
 	const Entry *lookup(WeightFormat fmt) const
 	{
-		for (const auto &e : entries) {
-			if (e.ops && e.ops->format == fmt)
-				return &e;
+		for (uint32_t i = 0u; i < count; i++) {
+			if (entries[i].ops.format == fmt)
+				return &entries[i];
 		}
 		return nullptr;
 	}
@@ -817,15 +827,44 @@ HipQuantRegistry::HipQuantRegistry()
 {
 }
 
-HipQuantRegistry::~HipQuantRegistry() = default;
+HipQuantRegistry::~HipQuantRegistry()
+{
+	reset();
+}
 
-int HipQuantRegistry::load_functions(void *loader_ctx, HipQuantGetFn get_fn)
+int HipQuantRegistry::register_ops(const HipQuantOps &ops, void *state)
+{
+	if (ops.format == WeightFormat::Unknown || !ops.name ||
+	    !ops.load_functions || !ops.reset || !ops.validate_bundle ||
+	    !ops.launch_embed || !ops.launch_matmul ||
+	    !ops.launch_moe_gate_up || !ops.launch_moe_down)
+		return -EINVAL;
+	if (impl_->lookup(ops.format) != nullptr)
+		return -EEXIST;
+	if (impl_->count >= Impl::kMaxEntries)
+		return -ENOSPC;
+	impl_->entries[impl_->count++] = Impl::Entry{ops, state};
+	return 0;
+}
+
+int HipQuantRegistry::load_functions(void *loader_ctx,
+				     HipQuantGetFn get_fn,
+				     const HipQuantDeviceOps *dev_ops)
 {
 	if (!get_fn)
 		return -EINVAL;
 	reset();
-	for (auto &e : impl_->entries) {
-		int rc = e.ops->load_functions(e.state, loader_ctx, get_fn);
+	if (dev_ops) {
+		impl_->dev_ops     = *dev_ops;
+		impl_->has_dev_ops = true;
+	} else {
+		impl_->dev_ops     = HipQuantDeviceOps{};
+		impl_->has_dev_ops = false;
+	}
+	const HipQuantDeviceOps *active_dev = impl_->has_dev_ops ? &impl_->dev_ops : nullptr;
+	for (uint32_t i = 0u; i < impl_->count; i++) {
+		auto &e = impl_->entries[i];
+		int rc = e.ops.load_functions(e.state, loader_ctx, get_fn, active_dev);
 		if (rc != 0) {
 			reset();
 			return rc;
@@ -836,16 +875,22 @@ int HipQuantRegistry::load_functions(void *loader_ctx, HipQuantGetFn get_fn)
 
 void HipQuantRegistry::reset()
 {
-	for (auto &e : impl_->entries) {
-		if (e.ops && e.ops->reset)
-			e.ops->reset(e.state);
+	if (!impl_)
+		return;
+	const HipQuantDeviceOps *active_dev = impl_->has_dev_ops ? &impl_->dev_ops : nullptr;
+	for (uint32_t i = 0u; i < impl_->count; i++) {
+		auto &e = impl_->entries[i];
+		if (e.ops.reset)
+			e.ops.reset(e.state, active_dev);
 	}
+	impl_->dev_ops     = HipQuantDeviceOps{};
+	impl_->has_dev_ops = false;
 }
 
 const HipQuantOps *HipQuantRegistry::find(WeightFormat fmt) const
 {
 	const auto *e = impl_->lookup(fmt);
-	return e ? e->ops : nullptr;
+	return e ? &e->ops : nullptr;
 }
 
 int HipQuantRegistry::validate_bundle(const WeightBundle &wb,
@@ -854,9 +899,9 @@ int HipQuantRegistry::validate_bundle(const WeightBundle &wb,
 				      bool is_expert) const
 {
 	const auto *e = impl_->lookup(wb.format);
-	if (!e || !e->ops->validate_bundle)
+	if (!e || !e->ops.validate_bundle)
 		return -ENOTSUP;
-	return e->ops->validate_bundle(wb, K, R, is_expert);
+	return e->ops.validate_bundle(wb, K, R, is_expert);
 }
 
 int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,
@@ -872,8 +917,8 @@ int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,
 	const auto *e = impl_->lookup(emb.format);
 	if (!e)
 		return -ENOTSUP;
-	return e->ops->launch_embed(e->state, lc, emb, token_ids_buf, out_ptr,
-				    n_tokens, d_model, single_tok_id);
+	return e->ops.launch_embed(e->state, lc, emb, token_ids_buf, out_ptr,
+				   n_tokens, d_model, single_tok_id);
 }
 
 int HipQuantRegistry::launch_matmul(const HipQuantLaunchCtx &lc,
@@ -888,7 +933,7 @@ int HipQuantRegistry::launch_matmul(const HipQuantLaunchCtx &lc,
 	const auto *e = impl_->lookup(w.format);
 	if (!e)
 		return -ENOTSUP;
-	return e->ops->launch_matmul(e->state, lc, x, n_tokens, w, bias, y);
+	return e->ops.launch_matmul(e->state, lc, x, n_tokens, w, bias, y);
 }
 
 int HipQuantRegistry::launch_moe_gate_up(const HipQuantLaunchCtx &lc,
@@ -907,14 +952,14 @@ int HipQuantRegistry::launch_moe_gate_up(const HipQuantLaunchCtx &lc,
 {
 	if (!lc.launch_kernel)
 		return -EINVAL;
-	if (gate.format != up.format)
+	if (!fused_gate_up && gate.format != up.format)
 		return -ENOTSUP;
 	const auto *e = impl_->lookup(gate.format);
 	if (!e)
 		return -ENOTSUP;
-	return e->ops->launch_moe_gate_up(e->state, lc, x, gate, up, fused_gate_up,
-					  expert_ids, moe_act, n_tokens, d_model,
-					  d_ff_exp, top_k, exp_start, exp_end);
+	return e->ops.launch_moe_gate_up(e->state, lc, x, gate, up, fused_gate_up,
+					 expert_ids, moe_act, n_tokens, d_model,
+					 d_ff_exp, top_k, exp_start, exp_end);
 }
 
 int HipQuantRegistry::launch_moe_down(const HipQuantLaunchCtx &lc,
@@ -935,9 +980,9 @@ int HipQuantRegistry::launch_moe_down(const HipQuantLaunchCtx &lc,
 	const auto *e = impl_->lookup(down.format);
 	if (!e)
 		return -ENOTSUP;
-	return e->ops->launch_moe_down(e->state, lc, moe_act, down, expert_ids,
-				       expert_weights, out, n_tokens, d_model,
-				       d_ff_exp, top_k, exp_start, exp_end);
+	return e->ops.launch_moe_down(e->state, lc, moe_act, down, expert_ids,
+				      expert_weights, out, n_tokens, d_model,
+				      d_ff_exp, top_k, exp_start, exp_end);
 }
 
 } /* namespace cinder */
