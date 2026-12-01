@@ -1,0 +1,85 @@
+/*
+ * Cinder: engine/kernels/metal_common.metal
+ *
+ * Shared Metal 4 MSL constants, scalar/plane decoding helpers, activation
+ * primitives, and GGML/tile constants shared across format kernel modules
+ * and core model ops.
+ */
+#ifndef CINDER_ENGINE_METAL_COMMON_METAL
+#define CINDER_ENGINE_METAL_COMMON_METAL
+
+constant uint GGML_F32    = 0u;
+constant uint GGML_F16    = 1u;
+constant uint GGML_Q4_0   = 2u;
+constant uint GGML_Q5_0   = 6u;
+constant uint GGML_Q5_1   = 7u;
+constant uint GGML_Q8_0   = 8u;
+constant uint GGML_Q4_K   = 12u;
+constant uint GGML_Q5_K   = 13u;
+constant uint GGML_Q6_K   = 14u;
+constant uint GGML_IQ4_NL = 20u;
+constant uint GGML_BF16   = 30u;
+
+constant uint PLANE_F32   = 1u;
+constant uint PLANE_F16   = 2u;
+constant uint PLANE_BF16  = 3u;
+
+constant uint MATMUL_TILE_T = 4u;
+
+constant char kvalues_iq4nl[16] = {
+	-127, -104, -83, -65, -49, -35, -22, -10,
+	   1,   13,  25,  38,  53,  69,  89, 113
+};
+
+inline float f16_bits_to_f32(ushort bits)
+{
+	return float(as_type<half>(bits));
+}
+
+inline float bf16_bits_to_f32(ushort bits)
+{
+	return as_type<float>(uint(bits) << 16);
+}
+
+inline float read_plane_scalar_f32(device const uchar *base, uint dtype, ulong idx)
+{
+	if (dtype == PLANE_F32)
+		return *(device const float *)(base + idx * 4ul);
+	if (dtype == PLANE_F16)
+		return float(*(device const half *)(base + idx * 2ul));
+	if (dtype == PLANE_BF16)
+		return bf16_bits_to_f32(*(device const ushort *)(base + idx * 2ul));
+	return 0.0f;
+}
+
+inline void get_scale_min_k4(uint j, device const uchar *q, thread uchar &d, thread uchar &m)
+{
+	if (j < 4u) {
+		d = q[j] & 63u;
+		m = q[j + 4u] & 63u;
+	} else {
+		d = (q[j + 4u] & 0x0Fu) | ((q[j - 4u] >> 6) << 4);
+		m = (q[j + 4u] >> 4) | ((q[j] >> 6) << 4);
+	}
+}
+
+inline float silu_f32(float x)
+{
+	return x / (1.0f + exp(-x));
+}
+
+inline float sigmoid_f32(float x)
+{
+	return 1.0f / (1.0f + exp(-x));
+}
+
+inline float softplus_f32(float x)
+{
+	if (x > 20.0f)
+		return x;
+	if (x < -20.0f)
+		return exp(x);
+	return log(1.0f + exp(x));
+}
+
+#endif /* CINDER_ENGINE_METAL_COMMON_METAL */

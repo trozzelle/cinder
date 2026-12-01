@@ -308,4 +308,79 @@ struct Concat2dParams {
 	cinder_u32 dim_b;
 };
 
+struct MlxEmbedParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 bits;
+	cinder_u32 group_size;
+	cinder_u32 w_row_words;
+	cinder_u32 s_row_bytes;
+	cinder_u32 b_row_bytes;
+	cinder_u32 scale_dtype;
+	cinder_u32 bias_dtype;
+	cinder_u32 pad;
+};
+
+struct MlxMatmulParams {
+	cinder_u32 n_tokens;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 w_row_words;
+	cinder_u32 s_row_bytes;
+	cinder_u32 b_row_bytes;
+	cinder_u32 scale_dtype;
+	cinder_u32 bias_dtype;
+	cinder_u32 has_bias;
+	cinder_u32 pad;
+};
+
+struct MlxMoeGateUpParams {
+	cinder_u64 gate_w_exp_words;
+	cinder_u64 gate_s_exp_bytes;
+	cinder_u64 gate_b_exp_bytes;
+	cinder_u64 up_w_exp_words;
+	cinder_u64 up_s_exp_bytes;
+	cinder_u64 up_b_exp_bytes;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 d_ff_exp;
+	cinder_u32 up_row_offset;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 gate_w_row_words;
+	cinder_u32 gate_s_row_bytes;
+	cinder_u32 gate_b_row_bytes;
+	cinder_u32 gate_scale_dtype;
+	cinder_u32 gate_bias_dtype;
+	cinder_u32 gate_bits;
+	cinder_u32 gate_group_size;
+	cinder_u32 up_w_row_words;
+	cinder_u32 up_s_row_bytes;
+	cinder_u32 up_b_row_bytes;
+	cinder_u32 up_scale_dtype;
+	cinder_u32 up_bias_dtype;
+	cinder_u32 up_bits;
+	cinder_u32 up_group_size;
+	cinder_u32 pad;
+};
+
+struct MlxMoeDownParams {
+	cinder_u64 down_w_exp_words;
+	cinder_u64 down_s_exp_bytes;
+	cinder_u64 down_b_exp_bytes;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_ff_exp;
+	cinder_u32 d_model;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 down_w_row_words;
+	cinder_u32 down_s_row_bytes;
+	cinder_u32 down_b_row_bytes;
+	cinder_u32 scale_dtype;
+	cinder_u32 bias_dtype;
+	cinder_u32 pad;
+};
+
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
