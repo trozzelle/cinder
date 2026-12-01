@@ -28,7 +28,6 @@
 namespace cinder {
 
 class PrefixCache;
-class ContinuousBatcher;
 
 struct PrefixCacheStats {
 	size_t   entries      = 0u;
@@ -264,7 +263,7 @@ public:
 	KvPoolRuntimeStats kv_pool_stats() const;
 
 private:
-	friend class ContinuousBatcher;
+	struct ExecState;
 
 	EngineOptions               opts_;
 	std::unique_ptr<ModelStore> store_;
@@ -273,8 +272,7 @@ private:
 	ModelConfig                 draft_cfg_;
 	Tokenizer                   tok_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
-	std::vector<uint8_t>               cached_mtp_boundary_h_;
-	std::unique_ptr<ContinuousBatcher> batcher_;
+	std::unique_ptr<ExecState>   exec_;
 	bool                        shared_zero_copy_ = false;
 	uint32_t                    effective_slots_  = 1u;
 
@@ -291,11 +289,12 @@ private:
 	uint32_t                        compute_effective_kv_seq_limit() const;
 	void                            refresh_kv_pool_stats();
 
-	uint32_t resolved_split_layer_  = 0;
-	uint32_t resolved_hip_experts_  = 0;
-	size_t   expert_in_offset_      = 0;
-	size_t   expert_route_offset_   = 0;
-	size_t   expert_out_offset_     = 0;
+	uint32_t resolved_split_layer_        = 0;
+	uint32_t resolved_hip_experts_        = 0;
+	size_t   expert_in_offset_            = 0;
+	size_t   expert_route_offset_         = 0;
+	size_t   expert_out_offset_           = 0;
+	size_t   prefill_decode_slot_stride_  = 0;
 
 	std::unique_ptr<ComputeBackend> make_backend(GpuChoice choice, std::string *err);
 	void sync_backends();
@@ -303,61 +302,12 @@ private:
 			       uint32_t slot_count,
 			       size_t slot_stride,
 			       std::string *err);
-	int prefill_chunks(ComputeBackend *backend,
-			   const ModelConfig &cfg,
-			   const std::vector<int32_t> &prompt_ids,
-			   uint32_t start_pos,
-			   uint32_t end_pos,
-			   uint32_t layer_start,
-			   uint32_t layer_end,
-			   uint32_t &last_n_out,
-			   const std::atomic<bool> *cancel_flag = nullptr);
 
-	bool emit_token(int32_t tok_id,
-			const GenerateRequest &req,
-			RunStats &stats,
-			const TokenCallback &on_token) const;
-
-	void save_prefix_snapshot(const std::vector<int32_t> &toks,
-				  uint32_t seq_n,
-				  bool include_secondary,
-				  bool is_mtp = false,
-				  const uint8_t *mtp_boundary_h = nullptr,
-				  size_t mtp_boundary_bytes = 0u);
-
-	int decode_single_backend(ComputeBackend *backend,
-				  int32_t cur_tok,
-				  uint32_t &pos,
-				  std::vector<int32_t> *processed,
-				  const GenerateRequest &req,
-				  const EngineOptions &eff,
-				  std::vector<float> &logits,
-				  std::mt19937_64 &rng,
-				  RunStats &stats,
-				  const TokenCallback &on_token,
-				  const char *err_prefix,
-				  std::string *err);
-
-	int run_single(const GenerateRequest &req,
-		       RunStats &stats,
-		       const TokenCallback &on_token,
-		       std::string *err);
-	int run_layer_split(const GenerateRequest &req,
-			    RunStats &stats,
-			    const TokenCallback &on_token,
-			    std::string *err);
-	int run_expert_split(const GenerateRequest &req,
-			     RunStats &stats,
-			     const TokenCallback &on_token,
-			     std::string *err);
-	int run_speculative(const GenerateRequest &req,
-			    RunStats &stats,
-			    const TokenCallback &on_token,
-			    std::string *err);
-	int run_prefill_decode(const GenerateRequest &req,
-			       RunStats &stats,
-			       const TokenCallback &on_token,
-			       std::string *err);
+	/* Unified N = 1..kMaxBatchSlots execution state helpers (defined in scheduler_exec.cpp) */
+	void     init_exec_state();
+	void     destroy_exec_state();
+	bool     exec_has_work() const;
+	uint64_t exec_preemptions_total() const;
 };
 
 } /* namespace cinder */

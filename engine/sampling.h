@@ -2,9 +2,8 @@
  * Cinder Stage 2b: engine/sampling.h
  *
  * Shared hardened token sampling (double-precision softmax subtraction,
- * std::isfinite guards against NaN/Inf/subnormal temperatures) used by both
- * DualGpuEngine (engine/scheduler.cpp) and ContinuousBatcher
- * (engine/batch_scheduler.cpp).
+ * std::isfinite guards against NaN/Inf/subnormal temperatures) used by
+ * DualGpuEngine's unified execution loop (engine/scheduler_exec.cpp).
  */
 #ifndef CINDER_ENGINE_SAMPLING_H
 #define CINDER_ENGINE_SAMPLING_H
