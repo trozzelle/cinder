@@ -22,9 +22,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -86,7 +86,7 @@ private:
 	std::vector<float>              batch_logits_;
 	std::vector<float>              draft_logits_;
 	std::vector<float>              verify_logits_;
-	std::vector<int32_t>            draft_ids_;
+	std::vector<int32_t>            verify_tokens_;
 	std::vector<std::vector<float>> draft_probs_;
 	std::vector<float>              target_p_;
 	std::vector<float>              residual_p_;
@@ -125,15 +125,9 @@ private:
 	void transition_slot0_from_spec(SlotCtx &slot);
 
 	int run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n);
-	int arm_solo_spec_slot0(SlotCtx &slot, std::string *err);
+	void arm_solo_spec_slot0(SlotCtx &slot);
 	int run_prefill_chunk(SlotCtx &slot, std::string *err);
 	int run_decode_batch(const std::vector<uint32_t> &dec_slots, std::string *err);
-	void verify_speculative_drafts(SlotCtx &slot,
-				       const std::vector<int32_t> &verify_tokens,
-				       uint32_t K,
-				       bool stochastic,
-				       uint32_t &out_n_accepted,
-				       int32_t &out_bonus_tok);
 	int commit_speculative_round_state(SlotCtx &slot,
 					   const std::vector<int32_t> &verify_tokens,
 					   uint32_t K,

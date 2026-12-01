@@ -816,11 +816,18 @@ void CinderServer::worker_loop()
 	if (rc != 0)
 		return;
 
+	static constexpr size_t kMaxPendingTokens = 4096u;
 	auto make_queued_on_token = [](const std::shared_ptr<PendingJob> &job) -> TokenCallback {
 		return [job](int32_t tok_id, const std::string &piece) {
+			if (job->cancel_flag.load(std::memory_order_relaxed))
+				return;
 			{
 				std::lock_guard<std::mutex> jlk(job->mu);
-				job->token_queue.emplace_back(tok_id, piece);
+				if (job->token_queue.size() >= kMaxPendingTokens) {
+					job->cancel_flag.store(true, std::memory_order_relaxed);
+				} else {
+					job->token_queue.emplace_back(tok_id, piece);
+				}
 			}
 			job->cv.notify_one();
 		};

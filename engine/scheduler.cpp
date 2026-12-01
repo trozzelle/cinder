@@ -21,9 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <mutex>
-#include <numeric>
 #include <random>
 #include <string>
 #include <sys/mman.h>
@@ -677,7 +675,8 @@ void DualGpuEngine::save_prefix_snapshot(const std::vector<int32_t> &toks,
 					 const uint8_t *mtp_boundary_h,
 					 size_t mtp_boundary_bytes)
 {
-	if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
+	if (!prefix_cache_ || !prefix_cache_->enabled() ||
+	    seq_n == 0u || seq_n >= opts_.context_len || toks.size() < seq_n)
 		return;
 	StateSnapshot ps, ss;
 	if (primary_->bind_thread() != 0 ||
@@ -2003,9 +2002,6 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 
 	auto run_all_layers = [&](uint32_t pos, uint32_t n) -> int {
 		const size_t io_bytes = static_cast<size_t>(n) * cfg_.d_model * elem_bytes;
-		const size_t route_bytes = sizeof(MoeRouteHeader) +
-					   static_cast<size_t>(n) * cfg_.n_experts_used *
-						   (sizeof(int32_t) + sizeof(float));
 
 		for (uint32_t l = 0; l < cfg_.n_layers; l++) {
 			uint32_t remote_active = 0u;
@@ -2022,12 +2018,12 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 					lrc = sync_shared_direction(shared_, prim_kind, sec_kind,
 								    expert_in_offset_, io_bytes);
 				}
-				if (lrc == 0) {
-					lrc = sync_shared_direction(shared_, prim_kind, sec_kind,
-								    expert_route_offset_, route_bytes);
-				}
 				if (lrc != 0)
 					return lrc;
+				/* Route metadata (MoeRouteHeader + IDs + weights) is always CPU-written
+				 * and CPU-read; publish CPU stores rather than syncing mtl_buffer over
+				 * cpu_ptr (which would corrupt routes under --force-staged). */
+				cinder_metal_barrier_publish();
 
 				const auto th0 = SteadyClock::now();
 				uint64_t my_gen = 0u;
@@ -2525,7 +2521,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 		}
 
 		/* Draft K tokens on secondary_ */
-		const bool stochastic = std::isfinite(eff.temperature) && eff.temperature > 0.0f;
+		const bool stochastic = is_stochastic_temperature(eff.temperature);
 		draft_ids.resize(K);
 		if (stochastic)
 			draft_probs.resize(K);
@@ -2647,59 +2643,9 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 		/* Exact greedy or Leviathan rejection sampling */
 		uint32_t n_accepted = 0u;
 		int32_t bonus_tok = 0;
-		bool all_accepted = true;
-
-		for (uint32_t i = 0; i < K; i++) {
-			const float *t_logits = verify_logits.data() + static_cast<size_t>(i) * V;
-			const int32_t d_tok = verify_tokens[i + 1u];
-
-			if (!stochastic) {
-				const int32_t t_tok = argmax_token(t_logits, V);
-				if (t_tok == d_tok) {
-					n_accepted++;
-				} else {
-					bonus_tok = t_tok;
-					all_accepted = false;
-					break;
-				}
-			} else {
-				build_filtered_probs(t_logits, V, eff.temperature,
-						     eff.top_k, eff.top_p, target_p);
-				const float px = target_p[static_cast<size_t>(d_tok)];
-				const float qx = draft_probs[i][static_cast<size_t>(d_tok)];
-				const float accept_prob =
-					(qx > 0.0f) ? std::min(1.0f, px / qx)
-						    : (px > 0.0f ? 1.0f : 0.0f);
-				std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-				if (dist(rng) < accept_prob) {
-					n_accepted++;
-				} else {
-					residual_p.resize(V);
-					double rsum = 0.0;
-					for (uint32_t v = 0; v < V; v++) {
-						float diff = target_p[v] - draft_probs[i][v];
-						float pos_d = diff > 0.0f ? diff : 0.0f;
-						residual_p[v] = pos_d;
-						rsum += static_cast<double>(pos_d);
-					}
-					if (rsum > 0.0) {
-						const float inv = static_cast<float>(1.0 / rsum);
-						for (uint32_t v = 0; v < V; v++)
-							residual_p[v] *= inv;
-						bonus_tok = sample_from_probs(residual_p, rng);
-					} else {
-						bonus_tok = sample_from_probs(target_p, rng);
-					}
-					all_accepted = false;
-					break;
-				}
-			}
-		}
-
-		if (all_accepted) {
-			const float *last_t_logits = verify_logits.data() + static_cast<size_t>(K) * V;
-			bonus_tok = sample_token(last_t_logits, V, eff, rng);
-		}
+		verify_speculative_drafts(verify_logits.data(), V, verify_tokens.data(), K,
+					  eff, stochastic, draft_probs, rng,
+					  target_p, residual_p, n_accepted, bonus_tok);
 
 		stats.spec_rounds++;
 		stats.spec_drafted  += K;

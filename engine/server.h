@@ -15,13 +15,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
-#include <vector>
+#include <utility>
 
 namespace cinder {
 

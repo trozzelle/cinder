@@ -14,6 +14,7 @@
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
+#include "sampling.h"
 #include "scheduler.h"
 
 #include <algorithm>
@@ -2468,7 +2469,8 @@ void test_continuous_batcher_modes_and_cancel(bool cpu_only)
 		}
 	}
 
-	auto run_batch_mode = [&](const char *label, ExecMode mode, GpuChoice first, GpuChoice second) {
+	auto run_batch_mode = [&](const char *label, ExecMode mode, GpuChoice first, GpuChoice second,
+				  bool force_staged = false) {
 		EngineOptions opts{};
 		opts.mode               = mode;
 		opts.model_path         = path;
@@ -2477,6 +2479,7 @@ void test_continuous_batcher_modes_and_cancel(bool cpu_only)
 		opts.split_layer        = 1u;
 		opts.expert_ratio       = 0.5f;
 		opts.wire_f32           = true;
+		opts.force_staged       = force_staged;
 		opts.context_len        = 64u;
 		opts.prefill_chunk      = 2u;
 		opts.temperature        = 0.0f;
@@ -2491,6 +2494,7 @@ void test_continuous_batcher_modes_and_cancel(bool cpu_only)
 		CHECK(eng.options().max_batch_size == 4u, "opts_.max_batch_size synced with effective_slots_");
 
 		std::vector<std::vector<int32_t>> got(4u);
+		std::vector<RunStats> stats_out(4u);
 		std::vector<bool> done(4u, false);
 		std::vector<int> rcs(4u, -1);
 
@@ -2499,9 +2503,10 @@ void test_continuous_batcher_modes_and_cancel(bool cpu_only)
 			item.req.prompt_ids = prompts[i];
 			item.req.max_tokens = kMaxToks;
 			item.on_done = [&, i](int rc, const RunStats &st, const std::string &) {
-				rcs[i]  = rc;
-				got[i]  = st.generated_ids;
-				done[i] = true;
+				rcs[i]       = rc;
+				got[i]       = st.generated_ids;
+				stats_out[i] = st;
+				done[i]      = true;
 			};
 			CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit batch item");
 		}
@@ -2512,6 +2517,12 @@ void test_continuous_batcher_modes_and_cancel(bool cpu_only)
 		for (size_t i = 0u; i < 4u; i++) {
 			CHECK(done[i] && rcs[i] == 0, "batch item failed");
 			CHECK(got[i] == ref_ids[i], "batcher greedy tokens diverged from batch=1 ref");
+			if (force_staged && mode == ExecMode::ExpertSplit) {
+				CHECK(!stats_out[i].shared_zero_copy,
+				      "force_staged ExpertSplit must run in staged (!zero_copy) mode");
+				CHECK(stats_out[i].expert_split_active_layers > 0u,
+				      "force_staged ExpertSplit must exercise remote expert routing");
+			}
 		}
 		std::printf("[PASS] batcher %s (4-slot staggered chunk=2): exact token match\n", label);
 	};
@@ -2521,6 +2532,39 @@ void test_continuous_batcher_modes_and_cancel(bool cpu_only)
 		       ExecMode::LayerSplit, pri_gpu, GpuChoice::Cpu);
 	run_batch_mode(cpu_only ? "expert-split(Cpu+Cpu)" : "expert-split(Metal+Cpu)",
 		       ExecMode::ExpertSplit, pri_gpu, GpuChoice::Cpu);
+	if (!cpu_only) {
+		/* Verify staged (!is_zero_copy) ExpertSplit does NOT clobber CPU-written routes
+		 * in both ContinuousBatcher and DualGpuEngine::generate paths. */
+		run_batch_mode("expert-split-staged(Metal+Cpu)",
+			       ExecMode::ExpertSplit, GpuChoice::Metal, GpuChoice::Cpu,
+			       /*force_staged=*/true);
+
+		EngineOptions staged_opts{};
+		staged_opts.mode               = ExecMode::ExpertSplit;
+		staged_opts.model_path         = path;
+		staged_opts.first_gpu          = GpuChoice::Metal;
+		staged_opts.second_gpu         = GpuChoice::Cpu;
+		staged_opts.expert_ratio       = 0.5f;
+		staged_opts.wire_f32           = true;
+		staged_opts.force_staged       = true;
+		staged_opts.context_len        = 64u;
+		staged_opts.prefill_chunk      = 2u;
+		staged_opts.temperature        = 0.0f;
+		staged_opts.prefix_cache_slots = 0u;
+		DualGpuEngine staged_eng;
+		std::string err;
+		CHECK(staged_eng.init(staged_opts, &err) == 0, err.c_str());
+		for (size_t i = 0u; i < 4u; i++) {
+			RunStats st{};
+			CHECK(staged_eng.generate(prompts[i], kMaxToks, st, nullptr, &err) == 0, err.c_str());
+			CHECK(!st.shared_zero_copy, "generate() force_staged must run !zero_copy");
+			CHECK(st.expert_split_active_layers > 0u,
+			      "generate() force_staged ExpertSplit must exercise remote expert routing");
+			CHECK(st.generated_ids == ref_ids[i],
+			      "generate() force_staged ExpertSplit tokens diverged from single-metal ref");
+		}
+		std::printf("[PASS] generate() expert-split-staged(Metal+Cpu): exact token match\n");
+	}
 
 	/* Mid-stream cancellation: cancel slot 1 after 2 tokens, verify slots {0,2,3} match ref */
 	{
@@ -3288,10 +3332,130 @@ void test_option2_concurrent_submit_waiters_and_cancel_all(bool cpu_only)
 		    cpu_only ? "cpu" : "metal");
 }
 
+void test_sampling_edge_cases()
+{
+	const float kNan  = std::numeric_limits<float>::quiet_NaN();
+	const float kPInf = std::numeric_limits<float>::infinity();
+	const float kNInf = -std::numeric_limits<float>::infinity();
+
+	/* 1. Temperature predicate */
+	CHECK(!is_stochastic_temperature(0.0f) && !is_stochastic_temperature(-1.0f) &&
+	      !is_stochastic_temperature(kNan) && !is_stochastic_temperature(kPInf) &&
+	      !is_stochastic_temperature(kNInf),
+	      "non-positive / non-finite temperatures must not be stochastic");
+	CHECK(is_stochastic_temperature(1e-40f) && is_stochastic_temperature(0.8f),
+	      "positive finite temperatures must be stochastic");
+
+	/* 2. Null pointer and zero vocab safety */
+	std::vector<float> probs;
+	std::mt19937_64 rng(42u);
+	EngineOptions opts{};
+	opts.temperature = 1.0f;
+	opts.top_k       = 0u;
+	opts.top_p       = 1.0f;
+	CHECK(argmax_token(nullptr, 4u) == 0 && argmax_token(nullptr, 0u) == 0,
+	      "argmax_token null/zero safety");
+	build_filtered_probs(nullptr, 4u, 1.0f, 0u, 1.0f, probs);
+	CHECK(probs.size() == 4u && probs[0] == 0.0f && probs[3] == 0.0f,
+	      "build_filtered_probs(nullptr) must zero probs safely");
+	const float fin4[4] = {1.0f, 5.0f, 2.0f, 3.0f};
+	build_filtered_probs(fin4, 0u, 1.0f, 0u, 1.0f, probs);
+	CHECK(probs.empty(), "build_filtered_probs(vocab=0) must return empty");
+	CHECK(sample_token(nullptr, 4u, opts, rng, &probs) == 0 &&
+	      probs.size() == 4u && probs[0] == 0.0f,
+	      "sample_token(nullptr) must return 0 with zero probs");
+
+	/* 3. NaN / +Inf / -Inf temperatures fall back to greedy argmax */
+	const float bad_temps[5] = {kNan, kPInf, kNInf, 0.0f, -0.5f};
+	for (float t : bad_temps) {
+		build_filtered_probs(fin4, 4u, t, 0u, 1.0f, probs);
+		CHECK(probs.size() == 4u && probs[1] == 1.0f &&
+		      probs[0] == 0.0f && probs[2] == 0.0f && probs[3] == 0.0f,
+		      "non-stochastic temperature must place mass 1.0 on argmax");
+		opts.temperature = t;
+		CHECK(sample_token(fin4, 4u, opts, rng) == 1,
+		      "sample_token with non-stochastic temperature must return argmax");
+	}
+
+	/* 4. +Inf mixed with finite logits must NOT invert to finite logits */
+	{
+		const float mixed_inf[2] = {-1e30f, kPInf};
+		CHECK(argmax_token(mixed_inf, 2u) == 1, "argmax of {-1e30, +Inf} must be 1");
+		build_filtered_probs(mixed_inf, 2u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs.size() == 2u && probs[0] == 0.0f && probs[1] == 1.0f,
+		      "build_filtered_probs({-1e30, +Inf}) must put mass 1.0 on +Inf entry");
+		opts.temperature = 1.0f;
+		opts.top_k       = 0u;
+		opts.top_p       = 1.0f;
+		for (int i = 0; i < 8; i++)
+			CHECK(sample_token(mixed_inf, 2u, opts, rng) == 1,
+			      "sample_token({-1e30, +Inf}) must always pick +Inf");
+	}
+	{
+		const float multi_inf[4] = {kPInf, 1.0f, kPInf, kNInf};
+		build_filtered_probs(multi_inf, 4u, 1.0f, 0u, 1.0f, probs);
+		CHECK(std::fabs(probs[0] - 0.5f) < 1e-6f && probs[1] == 0.0f &&
+		      std::fabs(probs[2] - 0.5f) < 1e-6f && probs[3] == 0.0f,
+		      "multiple +Inf logits must receive uniform mass");
+		build_filtered_probs(multi_inf, 4u, 1.0f, 1u, 1.0f, probs);
+		CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f && probs[3] == 0.0f,
+		      "multiple +Inf with top_k=1 must keep lowest-index +Inf");
+	}
+
+	/* 5. All -Inf and all NaN logits fall back safely to index 0 */
+	{
+		const float all_ninf[3] = {kNInf, kNInf, kNInf};
+		build_filtered_probs(all_ninf, 3u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "all -Inf logits must fall back to index 0");
+
+		const float all_nan[3] = {kNan, kNan, kNan};
+		build_filtered_probs(all_nan, 3u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "all NaN logits must fall back to index 0");
+
+		const float nan_mix[3] = {kNan, kNInf, 2.0f};
+		build_filtered_probs(nan_mix, 3u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs[0] == 0.0f && probs[1] == 0.0f && probs[2] == 1.0f,
+		      "NaN/-Inf/finite mix must isolate finite entry");
+	}
+
+	/* 6. top_k, top_p, and subnormal temperature boundaries */
+	{
+		const float asc[4] = {0.0f, 1.0f, 2.0f, 3.0f};
+		build_filtered_probs(asc, 4u, 1.0f, 1u, 1.0f, probs);
+		CHECK(probs[3] == 1.0f && probs[0] == 0.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "top_k=1 must select argmax");
+
+		build_filtered_probs(asc, 4u, 1.0f, 2u, 1.0f, probs);
+		CHECK(probs[0] == 0.0f && probs[1] == 0.0f && probs[2] > 0.0f && probs[3] > probs[2] &&
+		      std::fabs((probs[2] + probs[3]) - 1.0f) < 1e-6f,
+		      "top_k=2 must keep top 2 normalized");
+
+		build_filtered_probs(asc, 4u, 1.0f, 0u, 1e-6f, probs);
+		CHECK(probs[3] == 1.0f && probs[2] == 0.0f,
+		      "tiny top_p must keep at least top-1 token");
+
+		for (float tp : {kNan, -1.0f, 2.0f}) {
+			build_filtered_probs(asc, 4u, 1.0f, 0u, tp, probs);
+			float s = probs[0] + probs[1] + probs[2] + probs[3];
+			CHECK(std::fabs(s - 1.0f) < 1e-6f && probs[0] > 0.0f && probs[3] > probs[2],
+			      "out-of-range/NaN top_p must keep full normalized distribution");
+		}
+
+		build_filtered_probs(asc, 4u, 1e-40f, 0u, 1.0f, probs);
+		CHECK(probs[3] == 1.0f && probs[0] == 0.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "subnormal temperature 1e-40 must concentrate mass on argmax without inversion");
+	}
+
+	std::printf("[PASS] sampling_edge_cases: temps/null/+Inf/NaN/-Inf/top_k/top_p/subnormal ok\n");
+}
+
 } /* namespace */
 
 int main()
 {
+	test_sampling_edge_cases();
 	test_base_contract_defaults();
 	test_arch_cpu(ArchKind::Qwen3,     "cpu qwen3");
 	test_arch_cpu(ArchKind::Qwen35,    "cpu qwen35");

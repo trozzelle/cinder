@@ -55,7 +55,7 @@ inline void build_filtered_probs(const float *logits,
 				 std::vector<float> &probs)
 {
 	probs.assign(vocab_size, 0.0f);
-	if (vocab_size == 0u)
+	if (!logits || vocab_size == 0u)
 		return;
 
 	if (!is_stochastic_temperature(temperature)) {
@@ -65,15 +65,21 @@ inline void build_filtered_probs(const float *logits,
 
 	float max_raw = -std::numeric_limits<float>::infinity();
 	bool has_finite = false;
+	uint32_t pos_inf_count = 0u;
 	for (uint32_t i = 0; i < vocab_size; i++) {
-		if (!std::isfinite(logits[i]))
+		const float v = logits[i];
+		if (std::isinf(v) && v > 0.0f) {
+			pos_inf_count++;
 			continue;
-		if (!has_finite || logits[i] > max_raw) {
-			max_raw = logits[i];
+		}
+		if (!std::isfinite(v))
+			continue;
+		if (!has_finite || v > max_raw) {
+			max_raw = v;
 			has_finite = true;
 		}
 	}
-	if (!has_finite) {
+	if (pos_inf_count == 0u && !has_finite) {
 		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
 		return;
 	}
@@ -84,18 +90,29 @@ inline void build_filtered_probs(const float *logits,
 	std::vector<std::pair<float, uint32_t>> cand;
 	cand.reserve(vocab_size);
 	double sum = 0.0;
-	for (uint32_t i = 0; i < vocab_size; i++) {
-		float p = 0.0f;
-		if (std::isfinite(logits[i])) {
-			/* Subtract max_raw before dividing by temperature so tiny temperatures
-			 * (e.g. 1e-40) never overflow the largest logit to +inf and invert argmax. */
-			const double scaled = (static_cast<double>(logits[i]) - max_d) / temp_d;
-			const double e = std::exp(scaled);
-			if (std::isfinite(e) && e > 0.0)
-				p = static_cast<float>(e);
+	if (pos_inf_count > 0u) {
+		/* Softmax limit lim_{x -> +inf} concentrates uniform mass on +Inf entries
+		 * (matching argmax_token instead of inverting to finite logits). */
+		for (uint32_t i = 0; i < vocab_size; i++) {
+			const float v = logits[i];
+			const float p = (std::isinf(v) && v > 0.0f) ? 1.0f : 0.0f;
+			cand.emplace_back(p, i);
+			sum += static_cast<double>(p);
 		}
-		cand.emplace_back(p, i);
-		sum += static_cast<double>(p);
+	} else {
+		for (uint32_t i = 0; i < vocab_size; i++) {
+			float p = 0.0f;
+			if (std::isfinite(logits[i])) {
+				/* Subtract max_raw before dividing by temperature so tiny temperatures
+				 * (e.g. 1e-40) never overflow the largest logit to +inf and invert argmax. */
+				const double scaled = (static_cast<double>(logits[i]) - max_d) / temp_d;
+				const double e = std::exp(scaled);
+				if (std::isfinite(e) && e > 0.0)
+					p = static_cast<float>(e);
+			}
+			cand.emplace_back(p, i);
+			sum += static_cast<double>(p);
+		}
 	}
 	if (!(sum > 0.0) || !std::isfinite(sum)) {
 		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
@@ -171,6 +188,11 @@ inline int32_t sample_token(const float *logits,
 			    std::mt19937_64 &rng,
 			    std::vector<float> *out_probs = nullptr)
 {
+	if (!logits || vocab_size == 0u) {
+		if (out_probs)
+			out_probs->assign(vocab_size, 0.0f);
+		return 0;
+	}
 	if (!is_stochastic_temperature(opts.temperature)) {
 		int32_t tok = argmax_token(logits, vocab_size);
 		if (out_probs) {
@@ -185,6 +207,87 @@ inline int32_t sample_token(const float *logits,
 	std::vector<float> &p = out_probs ? *out_probs : local_probs;
 	build_filtered_probs(logits, vocab_size, opts.temperature, opts.top_k, opts.top_p, p);
 	return sample_from_probs(p, rng);
+}
+
+/*
+ * Exact greedy or Leviathan et al. (2023) speculative rejection sampling over
+ * K draft tokens in verify_tokens[1..K] given target logits [K + 1, vocab_size].
+ */
+inline void verify_speculative_drafts(const float *verify_logits,
+				      uint32_t vocab_size,
+				      const int32_t *verify_tokens,
+				      uint32_t K,
+				      const EngineOptions &eff_opts,
+				      bool stochastic,
+				      const std::vector<std::vector<float>> &draft_probs,
+				      std::mt19937_64 &rng,
+				      std::vector<float> &target_p,
+				      std::vector<float> &residual_p,
+				      uint32_t &out_n_accepted,
+				      int32_t &out_bonus_tok)
+{
+	out_n_accepted = 0u;
+	out_bonus_tok  = 0;
+	if (!verify_logits || !verify_tokens || vocab_size == 0u)
+		return;
+
+	bool all_accepted = true;
+	for (uint32_t i = 0u; i < K; i++) {
+		const float *t_logits = verify_logits + static_cast<size_t>(i) * vocab_size;
+		const int32_t d_tok   = verify_tokens[i + 1u];
+		if (!stochastic) {
+			const int32_t t_tok = argmax_token(t_logits, vocab_size);
+			if (t_tok == d_tok) {
+				out_n_accepted++;
+			} else {
+				out_bonus_tok = t_tok;
+				all_accepted  = false;
+				break;
+			}
+		} else {
+			build_filtered_probs(t_logits, vocab_size, eff_opts.temperature,
+					     eff_opts.top_k, eff_opts.top_p, target_p);
+			const bool d_ok = (d_tok >= 0 && static_cast<uint32_t>(d_tok) < vocab_size);
+			const float px = d_ok ? target_p[static_cast<size_t>(d_tok)] : 0.0f;
+			const float qx = (d_ok && i < draft_probs.size() &&
+					  static_cast<size_t>(d_tok) < draft_probs[i].size())
+						 ? draft_probs[i][static_cast<size_t>(d_tok)]
+						 : 0.0f;
+			const float accept_prob = (qx > 0.0f) ? std::min(1.0f, px / qx)
+							      : (px > 0.0f ? 1.0f : 0.0f);
+			std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+			if (dist(rng) < accept_prob) {
+				out_n_accepted++;
+			} else {
+				residual_p.resize(vocab_size);
+				double rsum = 0.0;
+				for (uint32_t v = 0u; v < vocab_size; v++) {
+					const float qv = (i < draft_probs.size() && v < draft_probs[i].size())
+								 ? draft_probs[i][v]
+								 : 0.0f;
+					const float diff  = target_p[v] - qv;
+					const float pos_d = diff > 0.0f ? diff : 0.0f;
+					residual_p[v]     = pos_d;
+					rsum += static_cast<double>(pos_d);
+				}
+				if (rsum > 0.0) {
+					const float inv = static_cast<float>(1.0 / rsum);
+					for (uint32_t v = 0u; v < vocab_size; v++)
+						residual_p[v] *= inv;
+					out_bonus_tok = sample_from_probs(residual_p, rng);
+				} else {
+					out_bonus_tok = sample_from_probs(target_p, rng);
+				}
+				all_accepted = false;
+				break;
+			}
+		}
+	}
+
+	if (all_accepted) {
+		const float *last_t_logits = verify_logits + static_cast<size_t>(K) * vocab_size;
+		out_bonus_tok = sample_token(last_t_logits, vocab_size, eff_opts, rng);
+	}
 }
 
 } /* namespace cinder */

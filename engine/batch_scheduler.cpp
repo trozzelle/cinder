@@ -15,9 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <cmath>
 #include <cstring>
-#include <limits>
 #include <random>
 #include <utility>
 
@@ -125,7 +123,6 @@ struct ContinuousBatcher::SlotCtx {
 	bool   target_zero_replay   = false;
 	bool   draft_zero_replay    = false;
 	bool   mtp_has_prev_h       = false;
-	bool   mtp_prefilled_h      = false;
 	size_t cur_mtp_h_offset     = 0u;
 
 	void clear()
@@ -146,7 +143,6 @@ struct ContinuousBatcher::SlotCtx {
 		target_zero_replay   = false;
 		draft_zero_replay    = false;
 		mtp_has_prev_h       = false;
-		mtp_prefilled_h      = false;
 		cur_mtp_h_offset     = 0u;
 	}
 };
@@ -544,10 +540,8 @@ uint32_t ContinuousBatcher::try_restore_slot_prefix(SlotCtx &slot, bool solo_spe
 							    eng_.secondary_->kind(),
 							    0u, expected_h_row_bytes);
 			}
-			if (rrc == 0) {
-				slot.mtp_has_prev_h  = true;
-				slot.mtp_prefilled_h = true;
-			}
+			if (rrc == 0)
+				slot.mtp_has_prev_h = true;
 		}
 	}
 
@@ -723,9 +717,6 @@ int ContinuousBatcher::run_expert_split_layers(const BatchItem *items,
 	ensure_expert_worker();
 	const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 	const size_t io_bytes    = static_cast<size_t>(n_tokens) * eng_.cfg_.d_model * elem_bytes;
-	const size_t route_bytes = sizeof(MoeRouteHeader) +
-				   static_cast<size_t>(n_tokens) * eng_.cfg_.n_experts_used *
-					   (sizeof(int32_t) + sizeof(float));
 	const BackendKind pk = eng_.primary_->kind();
 	const BackendKind sk = eng_.secondary_->kind();
 
@@ -750,11 +741,12 @@ int ContinuousBatcher::run_expert_split_layers(const BatchItem *items,
 			if (lrc == 0)
 				lrc = sync_shared_direction(eng_.shared_, pk, sk,
 							    eng_.expert_in_offset_, io_bytes);
-			if (lrc == 0)
-				lrc = sync_shared_direction(eng_.shared_, pk, sk,
-							    eng_.expert_route_offset_, route_bytes);
 			if (lrc != 0)
 				return lrc;
+			/* Route metadata (MoeRouteHeader + IDs + weights) is always CPU-written
+			 * and CPU-read; publish CPU stores rather than syncing mtl_buffer over
+			 * cpu_ptr (which would corrupt routes under --force-staged). */
+			cinder_metal_barrier_publish();
 
 			const auto th0 = SteadyClock::now();
 			uint64_t my_gen = 0u;
@@ -861,13 +853,12 @@ int ContinuousBatcher::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t
 	}
 	if (rc == 0) {
 		slot.mtp_has_prev_h   = true;
-		slot.mtp_prefilled_h  = true;
 		slot.cur_mtp_h_offset = 0u;
 	}
 	return rc;
 }
 
-int ContinuousBatcher::arm_solo_spec_slot0(SlotCtx &slot, std::string *err)
+void ContinuousBatcher::arm_solo_spec_slot0(SlotCtx &slot)
 {
 	const bool is_mtp = (eng_.opts_.draft_mode == DraftMode::Mtp);
 	const uint32_t hist_slots = eng_.opts_.draft_tokens + 1u;
@@ -884,30 +875,6 @@ int ContinuousBatcher::arm_solo_spec_slot0(SlotCtx &slot, std::string *err)
 	} else {
 		slot.stats.spec_zero_replay = slot.target_zero_replay;
 	}
-
-	if (is_mtp && !slot.mtp_prefilled_h && eng_.secondary_) {
-		const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-		const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
-		const auto th0 = SteadyClock::now();
-		int mrc = eng_.primary_->bind_thread();
-		if (mrc == 0)
-			mrc = eng_.primary_->export_mtp_hidden(eng_.shared_, 0u, 1u, eng_.opts_.wire_f32);
-		if (mrc == 0)
-			mrc = eng_.primary_->sync();
-		if (mrc == 0)
-			mrc = sync_shared_direction(eng_.shared_, eng_.primary_->kind(),
-						    eng_.secondary_->kind(), 0u, h_row_bytes);
-		const auto th1 = SteadyClock::now();
-		slot.stats.handoff_total_us += elapsed_us(th0, th1);
-		slot.stats.handoff_count++;
-		if (mrc != 0) {
-			set_err(err, "batcher MTP initial export_mtp_hidden failed");
-			return mrc;
-		}
-		slot.mtp_has_prev_h   = true;
-		slot.cur_mtp_h_offset = 0u;
-	}
-	return 0;
 }
 
 int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
@@ -1024,7 +991,8 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 	}
 
 	if (rc != 0) {
-		set_err(err, "batcher prefill chunk failed (" + std::to_string(rc) + ")");
+		if (err && err->empty())
+			set_err(err, "batcher prefill chunk failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 
@@ -1067,80 +1035,14 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 		return 0;
 	}
 
-	if (slot.speculative_eligible && slot.id == 0u && eng_.opts_.mode == ExecMode::Speculative) {
-		int arm_rc = arm_solo_spec_slot0(slot, err);
-		if (arm_rc != 0)
-			return arm_rc;
-	}
+	if (slot.speculative_eligible && slot.id == 0u && eng_.opts_.mode == ExecMode::Speculative)
+		arm_solo_spec_slot0(slot);
 
 	slot.state         = SlotState::Decoding;
 	slot.decode_t0     = SteadyClock::now();
 	slot.decode_timing = true;
 	update_status_gauges();
 	return 0;
-}
-
-void ContinuousBatcher::verify_speculative_drafts(SlotCtx &slot,
-						  const std::vector<int32_t> &verify_tokens,
-						  uint32_t K,
-						  bool stochastic,
-						  uint32_t &out_n_accepted,
-						  int32_t &out_bonus_tok)
-{
-	const uint32_t V = eng_.cfg_.vocab_size;
-	out_n_accepted = 0u;
-	out_bonus_tok  = 0;
-	bool all_accepted = true;
-
-	for (uint32_t i = 0u; i < K; i++) {
-		const float *t_logits = verify_logits_.data() + static_cast<size_t>(i) * V;
-		const int32_t d_tok = verify_tokens[i + 1u];
-		if (!stochastic) {
-			const int32_t t_tok = argmax_token(t_logits, V);
-			if (t_tok == d_tok) {
-				out_n_accepted++;
-			} else {
-				out_bonus_tok = t_tok;
-				all_accepted = false;
-				break;
-			}
-		} else {
-			build_filtered_probs(t_logits, V, slot.eff_opts.temperature,
-					     slot.eff_opts.top_k, slot.eff_opts.top_p, target_p_);
-			const float px = target_p_[static_cast<size_t>(d_tok)];
-			const float qx = draft_probs_[i][static_cast<size_t>(d_tok)];
-			const float accept_prob = (qx > 0.0f) ? std::min(1.0f, px / qx)
-							      : (px > 0.0f ? 1.0f : 0.0f);
-			std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-			if (dist(slot.rng) < accept_prob) {
-				out_n_accepted++;
-			} else {
-				residual_p_.resize(V);
-				double rsum = 0.0;
-				for (uint32_t v = 0u; v < V; v++) {
-					float diff = target_p_[v] - draft_probs_[i][v];
-					float pos_d = diff > 0.0f ? diff : 0.0f;
-					residual_p_[v] = pos_d;
-					rsum += static_cast<double>(pos_d);
-				}
-				if (rsum > 0.0) {
-					const float inv = static_cast<float>(1.0 / rsum);
-					for (uint32_t v = 0u; v < V; v++)
-						residual_p_[v] *= inv;
-					out_bonus_tok = sample_from_probs(residual_p_, slot.rng);
-				} else {
-					out_bonus_tok = sample_from_probs(target_p_, slot.rng);
-				}
-				all_accepted = false;
-				break;
-			}
-		}
-	}
-
-	if (all_accepted) {
-		const float *last_t_logits = verify_logits_.data() + static_cast<size_t>(K) * V;
-		out_bonus_tok = sample_token(last_t_logits, V, slot.eff_opts, slot.rng);
-	}
 }
 
 int ContinuousBatcher::commit_speculative_round_state(SlotCtx &slot,
@@ -1300,7 +1202,8 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 
 	const bool stochastic = is_stochastic_temperature(slot.eff_opts.temperature);
 	draft_logits_.resize(V);
-	draft_ids_.resize(K);
+	verify_tokens_.resize(K + 1u);
+	verify_tokens_[0] = slot.cur_tok;
 	if (stochastic)
 		draft_probs_.resize(K);
 	else
@@ -1343,20 +1246,16 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 		}
 		int32_t next_d = sample_token(draft_logits_.data(), V, slot.eff_opts, slot.rng,
 					      stochastic ? &draft_probs_[i] : nullptr);
-		draft_ids_[i] = next_d;
+		verify_tokens_[i + 1u] = next_d;
 		d_in = next_d;
 	}
-
-	std::vector<int32_t> verify_tokens(K + 1u);
-	verify_tokens[0] = slot.cur_tok;
-	std::memcpy(verify_tokens.data() + 1u, draft_ids_.data(), K * sizeof(int32_t));
 
 	verify_logits_.resize(static_cast<size_t>(K + 1u) * V);
 	rc = eng_.primary_->bind_thread();
 	if (rc == 0 && eng_.cfg_.has_ple())
-		rc = eng_.primary_->set_ple_tokens(verify_tokens.data(), slot.pos, K + 1u);
+		rc = eng_.primary_->set_ple_tokens(verify_tokens_.data(), slot.pos, K + 1u);
 	if (rc == 0)
-		rc = eng_.primary_->embed_tokens(verify_tokens.data(), K + 1u);
+		rc = eng_.primary_->embed_tokens(verify_tokens_.data(), K + 1u);
 	if (rc == 0)
 		rc = eng_.primary_->run_layer_range(0u, eng_.cfg_.n_layers, slot.pos, K + 1u);
 	if (rc == 0)
@@ -1370,7 +1269,9 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 
 	uint32_t n_accepted = 0u;
 	int32_t bonus_tok = 0;
-	verify_speculative_drafts(slot, verify_tokens, K, stochastic, n_accepted, bonus_tok);
+	verify_speculative_drafts(verify_logits_.data(), V, verify_tokens_.data(), K,
+				  slot.eff_opts, stochastic, draft_probs_, slot.rng,
+				  target_p_, residual_p_, n_accepted, bonus_tok);
 
 	slot.stats.spec_rounds++;
 	slot.stats.spec_drafted  += K;
@@ -1380,7 +1281,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	uint32_t last_logit_idx = n_accepted;
 
 	for (uint32_t i = 0u; i < n_accepted; i++) {
-		const int32_t tok = verify_tokens[i + 1u];
+		const int32_t tok = verify_tokens_[i + 1u];
 		last_logit_idx = i;
 		emit_token(slot, tok);
 		if (should_stop_slot(slot, tok, /*check_context=*/false)) {
@@ -1411,13 +1312,13 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 
 	if (!done || (!slot.stats.cancelled && !slot.stats.stopped_by_sequence &&
 		      eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
-		rc = commit_speculative_round_state(slot, verify_tokens, K, commit_idx, err);
+		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, err);
 		if (rc != 0)
 			return rc;
 	}
 
 	for (uint32_t j = 0u; j < accepted_prefix_len; j++)
-		slot.processed.push_back(verify_tokens[j]);
+		slot.processed.push_back(verify_tokens_[j]);
 	slot.pos += accepted_prefix_len;
 	slot.cur_tok = bonus_tok;
 
@@ -1522,7 +1423,8 @@ int ContinuousBatcher::run_decode_batch(const std::vector<uint32_t> &dec_slots, 
 	}
 
 	if (rc != 0) {
-		set_err(err, "batcher decode step failed (" + std::to_string(rc) + ")");
+		if (err && err->empty())
+			set_err(err, "batcher decode step failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
 
