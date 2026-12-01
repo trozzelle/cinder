@@ -79,8 +79,12 @@ The format-agnostic engine seam (`engine/model_store.h`) implemented by `GgufFil
 _Avoid_: Weight loader helper, format wrapper
 
 **KvBlockPool**:
-The Stage 2b.4 zero-GPU-dependency paged KV allocator (`engine/kv_block_pool.h/.cpp`, `block_size = 16`) owned by `CpuRefBackend`, `MetalBackend`, and `HipBackend`. Allocates head-major `[num_blocks, n_kv_heads, 16, row_bytes]` KV pools supporting independent `F16`/`Q8_0`/`Q4_0` K/V quantization (`--kv-type`, `--kv-type-k`, `--kv-type-v`, `--kv-pool-tokens`), content-addressed SplitMix64 full-block Copy-on-Write (CoW) prefix sharing with exact 16-token verification, O(1) intrusive warm-block LRU eviction, atomic multi-slot `reserve_batch_kv_blocks()` (`-ENOSPC` with zero partial mutation), and per-slot dirty ranges for minimal GPU block-table sync.
+The Stage 2b.4 zero-GPU-dependency paged KV allocator (`engine/kv_block_pool.h/.cpp`, `block_size = 16`) owned by `BackendStateCoordinator` across `CpuRefBackend`, `MetalBackend`, and `HipBackend`. Allocates head-major `[num_blocks, n_kv_heads, 16, row_bytes]` KV pools supporting independent `F16`/`Q8_0`/`Q4_0` K/V quantization (`--kv-type`, `--kv-type-k`, `--kv-type-v`, `--kv-pool-tokens`), content-addressed SplitMix64 full-block Copy-on-Write (CoW) prefix sharing with exact 16-token verification, O(1) intrusive warm-block LRU eviction, atomic multi-slot `reserve_batch_kv_blocks()` (`-ENOSPC` with zero partial mutation), and per-slot dirty ranges for minimal GPU block-table sync.
 _Avoid_: Paged buffer hack, KV arena
+
+**BackendStateCoordinator**:
+The deep zero-GPU-dependency state module (`engine/backend_state_coordinator.h/.cpp`) owning `KvBlockPool` lifecycle, CoW write-guards, `StateSnapshot` v2 framing, and `PrefillDecode` layer-state export/import above the `DeviceStateAdapter` seam (`CpuRefBackend`, `MetalBackend`, `HipBackend`, and offline test fakes), executing device transfers via one atomic `transfer_batch()` call to preserve unified-memory zero-staging on CPU/Metal and single-`sync()` pipelined DMA over Thunderbolt 5 on R9700 HIP.
+_Avoid_: State helper, snapshot wrapper, KV manager
 
 **PrefixCache**:
 The bounded LRU host-RAM snapshot cache (`engine/prefix_cache.h/.cpp`) storing serialized v2 `StateSnapshot`s (native-quant KV + Gated DeltaNet + PLE + QSA + MTP state) across all execution modes (`0`-byte DART pressure), supporting exact-boundary reuse for hybrid recurrent models (with `skip_kv_blocks` CoW pinning to avoid redundant H2D KV copies) and cold fallback for pure-attention models.

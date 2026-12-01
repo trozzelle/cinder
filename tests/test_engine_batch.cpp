@@ -1259,33 +1259,44 @@ public:
 	std::string device_name() const override { return "Dummy"; }
 	int load_model(const ModelStore &, const ModelConfig &, uint32_t, uint32_t,
 		       bool, bool, const ExpertSlice &) override { return 0; }
-	int alloc_state(uint32_t max_seq_len) override
+	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
-		last_alloc_seq = max_seq_len;
+		if (cfg.max_slots > 1u)
+			return -ENOSYS;
+		last_alloc_seq = cfg.max_seq_len;
 		return 0;
 	}
 	void reset_state() override { reset_calls++; }
 	int snapshot_recurrent_state() override { return 0; }
 	int rollback_recurrent_state() override { return 0; }
-	int set_ple_tokens(const int32_t *, uint32_t pos, uint32_t n) override
+	int set_ple_tokens_slot(uint32_t slot_id, const int32_t *, uint32_t pos, uint32_t n) override
 	{
+		if (slot_id != 0u)
+			return -ENOSYS;
 		ple_calls++;
 		last_pos = pos;
 		last_n   = n;
 		return 0;
 	}
 	int embed_tokens(const int32_t *, uint32_t) override { return 0; }
-	int run_layer_range(uint32_t, uint32_t, uint32_t pos, uint32_t n) override
+	int run_layer_range_slot(uint32_t, uint32_t, uint32_t slot_id, uint32_t pos, uint32_t n) override
 	{
+		if (slot_id != 0u)
+			return -ENOSYS;
 		layer_calls++;
 		last_pos = pos;
 		last_n   = n;
 		return 0;
 	}
-	int run_layer_split_moe_begin(uint32_t, uint32_t pos, uint32_t n, uint32_t, uint32_t,
-				      cinder_metal_buf_t *, size_t, size_t, bool,
-				      uint32_t *out_remote_active) override
+	int run_layer_split_moe_begin_slot(uint32_t, uint32_t slot_id, uint32_t pos, uint32_t n, uint32_t, uint32_t,
+					   cinder_metal_buf_t *, size_t, size_t, bool,
+					   uint32_t *out_remote_active) override
 	{
+		if (slot_id != 0u) {
+			if (out_remote_active)
+				*out_remote_active = 0u;
+			return -ENOSYS;
+		}
 		split_calls++;
 		last_pos = pos;
 		last_n   = n;

@@ -13,6 +13,7 @@
  */
 
 #include "backend.h"
+#include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
 
 #include <algorithm>
@@ -43,17 +44,6 @@ inline float silu_f32(float x)
 inline float sigmoid_f32(float x)
 {
 	return 1.0f / (1.0f + std::expf(-x));
-}
-
-inline uint64_t kv_pool_row_offset(uint32_t phys_blk,
-				   uint32_t kvh,
-				   uint32_t off_in_blk,
-				   uint32_t n_kv_heads,
-				   size_t row_bytes)
-{
-	return (static_cast<uint64_t>(phys_blk) * n_kv_heads + kvh) *
-		       (static_cast<uint64_t>(kKvBlockSize) * row_bytes) +
-	       static_cast<uint64_t>(off_in_blk) * row_bytes;
 }
 
 float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint64_t ne0)
@@ -615,7 +605,7 @@ struct CpuLayerState {
 /* CpuRefBackend implementation                                               */
 /* -------------------------------------------------------------------------- */
 
-class CpuRefBackend final : public ComputeBackend {
+class CpuRefBackend final : public ComputeBackend, private DeviceStateAdapter {
 public:
 	CpuRefBackend()
 	{
@@ -766,6 +756,47 @@ public:
 			has_mtp_ = true;
 		}
 
+		{
+			BackendStateGeometry geom{};
+			geom.magic            = kSnapMagicCpu;
+			geom.layer_start      = layer_start_;
+			geom.layer_end        = layer_end_;
+			geom.n_kv_heads       = cfg_.n_kv_heads;
+			geom.head_dim         = cfg_.head_dim;
+			geom.indexer_head_dim = cfg_.indexer_head_dim;
+			geom.experts_only     = experts_only_;
+			geom.has_mtp          = has_mtp_;
+			geom.has_ple          = cfg_.has_ple();
+			if (!experts_only_) {
+				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
+								 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
+								 : 0u;
+				const size_t conv_b = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
+				const size_t s_b    = static_cast<size_t>(cfg_.ssm_val_heads) *
+						      cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
+				const size_t dil    = std::max<uint32_t>(1u, cfg_.ple_ngram_size);
+				const size_t ple_h  = (cfg_.ple_conv_kernel > 1u)
+								      ? static_cast<size_t>(cfg_.ple_conv_kernel - 1u) * dil
+								      : 0u;
+				const size_t ple_b  = static_cast<size_t>(cfg_.residual_dim()) * ple_h * sizeof(float);
+				geom.layers.reserve(layers_.size());
+				for (const auto &lw : layers_) {
+					StateLayerDesc ld{};
+					ld.kind      = lw.kind;
+					ld.has_qsa   = (lw.has_qsa && lw.qsa_kpool > 0u);
+					ld.qsa_kpool = lw.qsa_kpool;
+					if (lw.kind == LayerKind::LinearAttention) {
+						ld.conv_bytes = conv_b;
+						ld.s_bytes    = s_b;
+					}
+					if (lw.has_ple)
+						ld.ple_conv_bytes = ple_b;
+					geom.layers.push_back(ld);
+				}
+			}
+			state_coord_.configure(std::move(geom));
+		}
+
 		return 0;
 
 	fail:
@@ -773,141 +804,24 @@ public:
 		return rc;
 	}
 
-	int alloc_state(uint32_t max_seq_len) override
-	{
-		return alloc_state_slots(max_seq_len, 1u);
-	}
-
-	int alloc_state_slots(uint32_t max_seq_len, uint32_t max_slots) override
-	{
-		KvPoolConfig cfg{};
-		cfg.max_seq_len    = max_seq_len;
-		cfg.max_slots      = max_slots;
-		cfg.kv_pool_tokens = 0u;
-		cfg.kv_type_k      = KvCacheType::F16;
-		cfg.kv_type_v      = KvCacheType::F16;
-		return alloc_state_paged(cfg);
-	}
-
 	int alloc_state_paged(const KvPoolConfig &cfg) override
 	{
-		if (cfg.max_seq_len == 0u || cfg.max_slots == 0u || cfg.max_slots > kMaxBatchSlots)
-			return -EINVAL;
-		if (!kv_type_is_valid(cfg.kv_type_k) || !kv_type_is_valid(cfg.kv_type_v))
-			return -EINVAL;
-
-		bool owns_full_attn = false;
-		if (!experts_only_) {
-			for (const auto &lw : layers_) {
-				if (lw.kind == LayerKind::FullAttention) {
-					owns_full_attn = true;
-					break;
-				}
-			}
-		}
-
-		if (!experts_only_ && (owns_full_attn || cfg_.head_dim > 0u)) {
-			if (!kv_type_valid_for_head_dim(cfg.kv_type_k, cfg_.head_dim) ||
-			    !kv_type_valid_for_head_dim(cfg.kv_type_v, cfg_.head_dim))
-				return -EINVAL;
-		}
-
-		const size_t k_rb = (cfg_.head_dim > 0u) ? kv_row_bytes(cfg.kv_type_k, cfg_.head_dim) : 0u;
-		const size_t v_rb = (cfg_.head_dim > 0u) ? kv_row_bytes(cfg.kv_type_v, cfg_.head_dim) : 0u;
-
-		KvBlockPool new_pool;
-		size_t k_pool_bytes = 0u;
-		size_t v_pool_bytes = 0u;
-		if (owns_full_attn) {
-			const uint32_t num_blocks = KvBlockPool::default_pool_blocks(
-				cfg.max_slots, cfg.max_seq_len, cfg.kv_pool_tokens);
-			if (num_blocks == 0u)
-				return -EINVAL;
-
-			uint64_t bh = 0u, bht = 0u, kb = 0u, vb = 0u;
-			if (__builtin_mul_overflow(static_cast<uint64_t>(num_blocks),
-						   static_cast<uint64_t>(cfg_.n_kv_heads), &bh) ||
-			    __builtin_mul_overflow(bh, static_cast<uint64_t>(kKvBlockSize), &bht) ||
-			    __builtin_mul_overflow(bht, static_cast<uint64_t>(k_rb), &kb) ||
-			    __builtin_mul_overflow(bht, static_cast<uint64_t>(v_rb), &vb) ||
-			    kb > std::numeric_limits<size_t>::max() ||
-			    vb > std::numeric_limits<size_t>::max())
-				return -EINVAL;
-			k_pool_bytes = static_cast<size_t>(kb);
-			v_pool_bytes = static_cast<size_t>(vb);
-
-			int prc = new_pool.init(cfg.max_slots, cfg.max_seq_len, num_blocks,
-						cfg.kv_type_k, cfg.kv_type_v);
-			if (prc != 0)
-				return prc;
-		}
-
-		max_seq_len_   = cfg.max_seq_len;
-		has_full_attn_ = owns_full_attn;
-		kv_type_k_     = cfg.kv_type_k;
-		kv_type_v_     = cfg.kv_type_v;
-		k_row_bytes_   = k_rb;
-		v_row_bytes_   = v_rb;
-		kv_pool_       = std::move(new_pool);
-
-		paged_kv_layers_.clear();
-		if (has_full_attn_) {
-			paged_kv_layers_.resize(layers_.size());
-			for (size_t idx = 0; idx < layers_.size(); idx++) {
-				if (layers_[idx].kind == LayerKind::FullAttention) {
-					paged_kv_layers_[idx].k_pool.assign(k_pool_bytes, 0u);
-					paged_kv_layers_[idx].v_pool.assign(v_pool_bytes, 0u);
-				}
-			}
-		}
-
-		slot_states_.clear();
-		slot_states_.resize(cfg.max_slots);
-		slot_ple_tok_hist_.clear();
-		slot_ple_tok_hist_.resize(cfg.max_slots);
-
-		const int32_t fill_tok = ple_fill_token();
-		for (uint32_t s = 0u; s < cfg.max_slots; s++) {
-			slot_states_[s].resize(layers_.size());
-			if (!experts_only_ && cfg_.has_ple())
-				slot_ple_tok_hist_[s].assign(max_seq_len_, fill_tok);
-			if (!experts_only_) {
-				for (size_t idx = 0; idx < layers_.size(); idx++)
-					alloc_layer_state(layers_[idx], slot_states_[s][idx],
-							  max_seq_len_, s == 0u, false);
-			}
-		}
-
-		if (has_mtp_)
-			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_, false, true);
-
-		if (recurrent_history_enabled_ && recurrent_history_slots_ > 0u)
-			(void)set_recurrent_history_mode(true, recurrent_history_slots_);
-
-		return 0;
+		return state_coord_.alloc_state_paged(cfg, *this);
 	}
 
 	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
 	{
-		if (n_items == 0u || experts_only_ || !has_full_attn_)
-			return true;
-		return kv_pool_.can_ensure_batch_blocks(items, n_items);
+		return state_coord_.can_reserve_batch_kv_blocks(items, n_items);
 	}
 
 	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
 	{
-		if (n_items == 0u)
-			return 0;
-		if (experts_only_ || !has_full_attn_)
-			return 0;
-		return kv_pool_.ensure_batch_blocks(items, n_items);
+		return state_coord_.reserve_batch_kv_blocks(items, n_items);
 	}
 
 	uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const override
 	{
-		if (experts_only_ || !has_full_attn_ || !token_ids || n_tokens == 0u)
-			return 0u;
-		return kv_pool_.count_matching_prefix_blocks(token_ids, n_tokens);
+		return state_coord_.count_matching_prefix_blocks(token_ids, n_tokens);
 	}
 
 	int match_and_pin_prefix_blocks(uint32_t slot_id,
@@ -915,15 +829,8 @@ public:
 					uint32_t n_tokens,
 					uint32_t &matched_tokens_out) override
 	{
-		matched_tokens_out = 0u;
-		if (slot_id >= slot_states_.size())
-			return -EINVAL;
-		if (n_tokens > 0u && !token_ids)
-			return -EINVAL;
-		if (experts_only_ || !has_full_attn_)
-			return 0;
-		matched_tokens_out = kv_pool_.match_and_pin_prefix(slot_id, token_ids, n_tokens);
-		return 0;
+		return state_coord_.match_and_pin_prefix_blocks(slot_id, token_ids, n_tokens,
+								matched_tokens_out);
 	}
 
 	int commit_full_kv_blocks(uint32_t slot_id,
@@ -931,52 +838,32 @@ public:
 				  uint32_t pos_start,
 				  uint32_t n_tokens) override
 	{
-		if (slot_id >= slot_states_.size())
-			return -EINVAL;
-		if (n_tokens == 0u || experts_only_ || !has_full_attn_)
-			return 0;
-		if (!all_token_ids || pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
-			return -EINVAL;
-		kv_pool_.commit_full_blocks(slot_id, all_token_ids, pos_start, n_tokens);
-		return 0;
+		return state_coord_.commit_full_kv_blocks(slot_id, all_token_ids, pos_start, n_tokens);
 	}
 
 	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
 	{
-		if (experts_only_ || !has_full_attn_ || slot_id >= slot_states_.size())
-			return;
-		kv_pool_.truncate_slot(slot_id, keep_blocks);
+		state_coord_.truncate_slot_kv_blocks(slot_id, keep_blocks);
 	}
 
 	KvPoolStats kv_pool_stats() const override
 	{
-		if (experts_only_ || !has_full_attn_)
-			return KvPoolStats{};
-		return kv_pool_.stats();
+		return state_coord_.kv_pool_stats();
 	}
 
 	uint32_t max_slots() const override
 	{
-		return slot_states_.empty() ? 1u : static_cast<uint32_t>(slot_states_.size());
+		return state_coord_.max_slots();
 	}
 
 	void reset_slot(uint32_t slot_id) override
 	{
-		if (slot_id >= slot_states_.size())
-			return;
-		if (has_full_attn_)
-			kv_pool_.free_slot(slot_id);
-		reset_slot_non_kv(slot_id);
+		state_coord_.reset_slot(slot_id, *this);
 	}
 
 	void reset_state() override
 	{
-		if (has_full_attn_)
-			kv_pool_.reset_all();
-		for (uint32_t s = 0u; s < slot_states_.size(); s++)
-			reset_slot_non_kv(s);
-		if (slot_states_.empty())
-			reset_mtp_state();
+		state_coord_.reset_state(*this);
 	}
 
 	int snapshot_recurrent_state() override
@@ -1069,11 +956,6 @@ public:
 		return 0;
 	}
 
-	int set_ple_tokens(const int32_t *token_ids, uint32_t pos, uint32_t n_tokens) override
-	{
-		return set_ple_tokens_slot(0u, token_ids, pos, n_tokens);
-	}
-
 	int set_ple_tokens_slot(uint32_t slot_id,
 				const int32_t *token_ids,
 				uint32_t pos,
@@ -1145,14 +1027,6 @@ public:
 		return 0;
 	}
 
-	int run_layer_range(uint32_t layer_start,
-			    uint32_t layer_end,
-			    uint32_t pos,
-			    uint32_t n_tokens) override
-	{
-		return run_layer_range_slot(layer_start, layer_end, 0u, pos, n_tokens);
-	}
-
 	int run_layer_range_slot(uint32_t layer_start,
 				 uint32_t layer_end,
 				 uint32_t slot_id,
@@ -1174,9 +1048,7 @@ public:
 			return -EINVAL;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
-			if (!kv_range_writable(slot_id, pos, n_tokens))
-				return -EINVAL;
-			int erc = kv_pool_.ensure_slot_blocks(slot_id, pos + n_tokens);
+			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
 			if (erc != 0)
 				return erc;
 		}
@@ -1225,11 +1097,7 @@ public:
 			return -EINVAL;
 
 		if (range_has_full_attn(layer_start, layer_end)) {
-			for (uint32_t i = 0u; i < n_items; i++) {
-				if (!kv_range_writable(items[i].slot_id, items[i].pos, 1u))
-					return -EINVAL;
-			}
-			int erc = kv_pool_.ensure_batch_blocks(items, n_items);
+			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
 			if (erc != 0)
 				return erc;
 		}
@@ -1338,28 +1206,7 @@ public:
 
 	size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const override
 	{
-		if (layer >= cfg_.n_layers)
-			return 0u;
-		if (cfg_.layer_kind(layer) != LayerKind::FullAttention)
-			return cfg_.layer_state_bytes(layer, n_tokens);
-		const size_t k_rb = (k_row_bytes_ > 0u) ? k_row_bytes_
-							: kv_row_bytes(kv_type_k_, cfg_.head_dim);
-		const size_t v_rb = (v_row_bytes_ > 0u) ? v_row_bytes_
-							: kv_row_bytes(kv_type_v_, cfg_.head_dim);
-		size_t bytes = static_cast<size_t>(n_tokens) * cfg_.n_kv_heads * (k_rb + v_rb);
-		if (cfg_.qsa_compress_ratio(layer) > 0u && cfg_.indexer_head_dim > 0u) {
-			bytes += static_cast<size_t>(n_tokens) *
-				 cfg_.indexer_head_dim * sizeof(float);
-		}
-		if (cfg_.is_ple_layer(layer) && cfg_.ple_conv_kernel > 1u) {
-			const size_t dil = (cfg_.ple_ngram_size > 0u)
-					   ? static_cast<size_t>(cfg_.ple_ngram_size)
-					   : 1u;
-			const size_t ple_elems = static_cast<size_t>(cfg_.residual_dim()) *
-						 static_cast<size_t>(cfg_.ple_conv_kernel - 1u) * dil;
-			bytes += ple_elems * sizeof(float);
-		}
-		return bytes;
+		return state_coord_.layer_state_bytes(cfg_, layer, n_tokens);
 	}
 
 	int export_layer_state(uint32_t layer,
@@ -1368,86 +1215,8 @@ public:
 			       cinder_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
-		if (!shared || experts_only_ || layer < layer_start_ || layer >= layer_end_)
-			return -EINVAL;
-		if (slot_states_.empty() || slot_states_[0].size() != layers_.size())
-			return -EINVAL;
-
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
-		if (rc != 0 || !info.cpu_ptr)
-			return rc != 0 ? rc : -EIO;
-
-		const size_t idx = layer - layer_start_;
-		const auto &lw = layers_[idx];
-		const auto &st = slot_states_[0][idx];
-		const size_t need = layer_state_bytes(layer, n_tokens);
-		if (byte_offset > info.size || need > info.size - byte_offset)
-			return -EINVAL;
-
-		auto *dst = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
-
-		size_t cur_off = 0u;
-		if (lw.kind == LayerKind::FullAttention) {
-			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
-				return -EINVAL;
-			if (!has_full_attn_ || idx >= paged_kv_layers_.size())
-				return -EINVAL;
-			const auto &pk = paged_kv_layers_[idx];
-			const uint32_t nkvh = cfg_.n_kv_heads;
-			const size_t k_bytes = static_cast<size_t>(n_tokens) * nkvh * k_row_bytes_;
-			const size_t v_bytes = static_cast<size_t>(n_tokens) * nkvh * v_row_bytes_;
-			if (n_tokens > 0u) {
-				if (kv_pool_.slot_num_blocks(0u) <
-				    KvBlockPool::blocks_for_tokens(pos_start + n_tokens))
-					return -EINVAL;
-				uint8_t *dst_k = dst + cur_off;
-				uint8_t *dst_v = dst + cur_off + k_bytes;
-				for (uint32_t t = 0u; t < n_tokens; t++) {
-					const uint32_t p = pos_start + t;
-					const uint32_t phys = kv_pool_.lookup_block(0u, p >> kKvBlockShift);
-					if (phys == kInvalidKvBlock)
-						return -EINVAL;
-					const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
-					for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
-						const uint64_t k_src_off = kv_pool_row_offset(
-							phys, kvh, off_in_blk, nkvh, k_row_bytes_);
-						const uint64_t v_src_off = kv_pool_row_offset(
-							phys, kvh, off_in_blk, nkvh, v_row_bytes_);
-						std::memcpy(dst_k + (static_cast<size_t>(t) * nkvh + kvh) * k_row_bytes_,
-							    pk.k_pool.data() + k_src_off, k_row_bytes_);
-						std::memcpy(dst_v + (static_cast<size_t>(t) * nkvh + kvh) * v_row_bytes_,
-							    pk.v_pool.data() + v_src_off, v_row_bytes_);
-					}
-				}
-				cur_off += k_bytes + v_bytes;
-			}
-			if (lw.has_qsa && !st.idx_k_raw.empty()) {
-				const size_t idx_off = static_cast<size_t>(pos_start) * cfg_.indexer_head_dim;
-				const size_t idx_bytes = static_cast<size_t>(n_tokens) *
-							 cfg_.indexer_head_dim * sizeof(float);
-				if (idx_bytes > 0u) {
-					std::memcpy(dst + cur_off,
-						    st.idx_k_raw.data() + idx_off, idx_bytes);
-					cur_off += idx_bytes;
-				}
-			}
-		} else {
-			const size_t conv_bytes = st.conv_state.size() * sizeof(float);
-			const size_t s_bytes    = st.delta_s.size() * sizeof(float);
-			if (conv_bytes > 0u) {
-				std::memcpy(dst + cur_off, st.conv_state.data(), conv_bytes);
-				cur_off += conv_bytes;
-			}
-			if (s_bytes > 0u) {
-				std::memcpy(dst + cur_off, st.delta_s.data(), s_bytes);
-				cur_off += s_bytes;
-			}
-		}
-		const size_t ple_bytes = st.ple_conv_state.size() * sizeof(float);
-		if (ple_bytes > 0u)
-			std::memcpy(dst + cur_off, st.ple_conv_state.data(), ple_bytes);
-		return 0;
+		return state_coord_.transfer_layer_state(
+			cfg_, layer, pos_start, n_tokens, shared, byte_offset, true, *this);
 	}
 
 	int import_layer_state(uint32_t layer,
@@ -1456,101 +1225,8 @@ public:
 			       cinder_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
-		if (!shared || experts_only_ || layer < layer_start_ || layer >= layer_end_)
-			return -EINVAL;
-		if (slot_states_.empty() || slot_states_[0].size() != layers_.size())
-			return -EINVAL;
-
-		struct cinder_metal_buf_info info;
-		int rc = cinder_metal_buf_get_info(shared, &info);
-		if (rc != 0 || !info.cpu_ptr)
-			return rc != 0 ? rc : -EIO;
-
-		const size_t idx = layer - layer_start_;
-		const auto &lw = layers_[idx];
-		auto &st = slot_states_[0][idx];
-		const size_t need = layer_state_bytes(layer, n_tokens);
-		if (byte_offset > info.size || need > info.size - byte_offset)
-			return -EINVAL;
-
-		const auto *src = static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset;
-
-		size_t cur_off = 0u;
-		if (lw.kind == LayerKind::FullAttention) {
-			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
-				return -EINVAL;
-			if (!has_full_attn_ || idx >= paged_kv_layers_.size())
-				return -EINVAL;
-			auto &pk = paged_kv_layers_[idx];
-			const uint32_t nkvh = cfg_.n_kv_heads;
-			const size_t k_bytes = static_cast<size_t>(n_tokens) * nkvh * k_row_bytes_;
-			const size_t v_bytes = static_cast<size_t>(n_tokens) * nkvh * v_row_bytes_;
-			if (n_tokens > 0u) {
-				if (!kv_range_writable(0u, pos_start, n_tokens))
-					return -EINVAL;
-				int erc = kv_pool_.ensure_slot_blocks(0u, pos_start + n_tokens);
-				if (erc != 0)
-					return erc;
-				const uint8_t *src_k = src + cur_off;
-				const uint8_t *src_v = src + cur_off + k_bytes;
-				for (uint32_t t = 0u; t < n_tokens; t++) {
-					const uint32_t p = pos_start + t;
-					const uint32_t blk = p >> kKvBlockShift;
-					if (!kv_pool_.is_block_writable(0u, blk))
-						return -EINVAL;
-					const uint32_t phys = kv_pool_.lookup_block(0u, blk);
-					if (phys == kInvalidKvBlock)
-						return -EINVAL;
-					const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
-					for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
-						const uint64_t k_dst_off = kv_pool_row_offset(
-							phys, kvh, off_in_blk, nkvh, k_row_bytes_);
-						const uint64_t v_dst_off = kv_pool_row_offset(
-							phys, kvh, off_in_blk, nkvh, v_row_bytes_);
-						std::memcpy(pk.k_pool.data() + k_dst_off,
-							    src_k + (static_cast<size_t>(t) * nkvh + kvh) * k_row_bytes_,
-							    k_row_bytes_);
-						std::memcpy(pk.v_pool.data() + v_dst_off,
-							    src_v + (static_cast<size_t>(t) * nkvh + kvh) * v_row_bytes_,
-							    v_row_bytes_);
-					}
-				}
-				cur_off += k_bytes + v_bytes;
-			}
-			if (lw.has_qsa && !st.idx_k_raw.empty()) {
-				const size_t idx_off = static_cast<size_t>(pos_start) * cfg_.indexer_head_dim;
-				const size_t idx_bytes = static_cast<size_t>(n_tokens) *
-							 cfg_.indexer_head_dim * sizeof(float);
-				if (idx_bytes > 0u) {
-					std::memcpy(st.idx_k_raw.data() + idx_off,
-						    src + cur_off, idx_bytes);
-					cur_off += idx_bytes;
-				}
-				update_qsa_kpool(lw, st, pos_start, n_tokens);
-			}
-		} else {
-			const size_t conv_bytes = st.conv_state.size() * sizeof(float);
-			const size_t s_bytes    = st.delta_s.size() * sizeof(float);
-			if (conv_bytes > 0u) {
-				std::memcpy(st.conv_state.data(), src + cur_off, conv_bytes);
-				cur_off += conv_bytes;
-			}
-			if (s_bytes > 0u) {
-				std::memcpy(st.delta_s.data(), src + cur_off, s_bytes);
-				cur_off += s_bytes;
-			}
-		}
-		const size_t ple_bytes = st.ple_conv_state.size() * sizeof(float);
-		if (ple_bytes > 0u)
-			std::memcpy(st.ple_conv_state.data(), src + cur_off, ple_bytes);
-		return 0;
-	}
-
-	int capture_state_snapshot(uint32_t seq_len,
-				   uint32_t mtp_seq_len,
-				   StateSnapshot &out) override
-	{
-		return capture_state_snapshot_slot(0u, seq_len, mtp_seq_len, out);
+		return state_coord_.transfer_layer_state(
+			cfg_, layer, pos_start, n_tokens, shared, byte_offset, false, *this);
 	}
 
 	int capture_state_snapshot_slot(uint32_t slot_id,
@@ -1558,104 +1234,7 @@ public:
 					uint32_t mtp_seq_len,
 					StateSnapshot &out) override
 	{
-		if (slot_id >= slot_states_.size() || seq_len > max_seq_len_ ||
-		    (slot_id == 0u && mtp_seq_len > max_seq_len_))
-			return -EINVAL;
-		if (!experts_only_ && slot_states_[slot_id].size() != layers_.size())
-			return -EINVAL;
-		if (!experts_only_ && has_full_attn_ && seq_len > 0u) {
-			const uint32_t need_blks = KvBlockPool::blocks_for_tokens(seq_len);
-			if (kv_pool_.slot_num_blocks(slot_id) < need_blks)
-				return -EINVAL;
-		}
-		const uint32_t eff_mtp = (slot_id == 0u && has_mtp_) ? mtp_seq_len : 0u;
-		out = StateSnapshot{};
-		out.seq_len     = seq_len;
-		out.mtp_seq_len = eff_mtp;
-
-		StateSnapshotHeader hdr{kSnapMagicCpu, 2u, layer_start_, layer_end_,
-					seq_len, out.mtp_seq_len, has_mtp_ ? 1u : 0u,
-					experts_only_ ? 1u : 0u,
-					static_cast<uint32_t>(kv_type_k_),
-					static_cast<uint32_t>(kv_type_v_)};
-
-		auto append_bytes = [&](const void *p, size_t n) {
-			if (n == 0u)
-				return;
-			size_t cur = out.payload.size();
-			out.payload.resize(cur + n);
-			std::memcpy(out.payload.data() + cur, p, n);
-		};
-
-		append_bytes(&hdr, sizeof(hdr));
-
-		if (!experts_only_) {
-			const auto &sstates = slot_states_[slot_id];
-			const uint32_t nkvh = cfg_.n_kv_heads;
-			const size_t kv_stride_f16 = static_cast<size_t>(nkvh) * cfg_.head_dim;
-			for (size_t i = 0; i < layers_.size(); i++) {
-				const auto &lw = layers_[i];
-				const auto &st = sstates[i];
-				if (lw.kind == LayerKind::FullAttention) {
-					const auto &pk = paged_kv_layers_[i];
-					const size_t k_bytes = static_cast<size_t>(seq_len) * nkvh * k_row_bytes_;
-					const size_t v_bytes = static_cast<size_t>(seq_len) * nkvh * v_row_bytes_;
-					if (seq_len > 0u) {
-						const size_t k_base = out.payload.size();
-						out.payload.resize(k_base + k_bytes + v_bytes);
-						uint8_t *dst_k = out.payload.data() + k_base;
-						uint8_t *dst_v = dst_k + k_bytes;
-						for (uint32_t t = 0u; t < seq_len; t++) {
-							const uint32_t phys = kv_pool_.lookup_block(
-								slot_id, t >> kKvBlockShift);
-							if (phys == kInvalidKvBlock)
-								return -EINVAL;
-							const uint32_t off_in_blk = t & (kKvBlockSize - 1u);
-							for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
-								const uint64_t k_off = kv_pool_row_offset(
-									phys, kvh, off_in_blk, nkvh, k_row_bytes_);
-								const uint64_t v_off = kv_pool_row_offset(
-									phys, kvh, off_in_blk, nkvh, v_row_bytes_);
-								std::memcpy(dst_k + (static_cast<size_t>(t) * nkvh + kvh) * k_row_bytes_,
-									    pk.k_pool.data() + k_off, k_row_bytes_);
-								std::memcpy(dst_v + (static_cast<size_t>(t) * nkvh + kvh) * v_row_bytes_,
-									    pk.v_pool.data() + v_off, v_row_bytes_);
-							}
-						}
-					}
-					if (lw.has_qsa && !st.idx_k_raw.empty()) {
-						const size_t idx_bytes = static_cast<size_t>(seq_len) *
-									 cfg_.indexer_head_dim * sizeof(float);
-						append_bytes(st.idx_k_raw.data(), idx_bytes);
-					}
-				} else {
-					append_bytes(st.conv_state.data(), st.conv_state.size() * sizeof(float));
-					append_bytes(st.delta_s.data(), st.delta_s.size() * sizeof(float));
-				}
-				if (lw.has_ple && !st.ple_conv_state.empty()) {
-					append_bytes(st.ple_conv_state.data(),
-						     st.ple_conv_state.size() * sizeof(float));
-				}
-			}
-
-			if (eff_mtp > 0u) {
-				const size_t mtp_kv_bytes = static_cast<size_t>(eff_mtp) * kv_stride_f16 * sizeof(uint16_t);
-				append_bytes(mtp_state_.k_cache.data(), mtp_kv_bytes);
-				append_bytes(mtp_state_.v_cache.data(), mtp_kv_bytes);
-			}
-
-			const auto &hist = slot_ple_tok_hist_[slot_id];
-			if (cfg_.has_ple() && seq_len > 0u && seq_len <= hist.size()) {
-				out.ple_tail_tokens.assign(hist.begin(), hist.begin() + seq_len);
-			}
-		}
-		return 0;
-	}
-
-	int restore_state_snapshot(const StateSnapshot &snap,
-				   uint32_t restore_seq_len = 0u) override
-	{
-		return restore_state_snapshot_slot(0u, snap, restore_seq_len, 0u);
+		return state_coord_.capture_state_snapshot_slot(slot_id, seq_len, mtp_seq_len, out, *this);
 	}
 
 	int restore_state_snapshot_slot(uint32_t slot_id,
@@ -1663,185 +1242,13 @@ public:
 					uint32_t restore_seq_len = 0u,
 					uint32_t skip_kv_blocks = 0u) override
 	{
-		if (slot_id >= slot_states_.size())
-			return -EINVAL;
-		if (!experts_only_ && slot_states_[slot_id].size() != layers_.size())
-			return -EINVAL;
-
-		bool has_owned_recurrent = false;
-		for (const auto &lw : layers_) {
-			if (lw.kind == LayerKind::LinearAttention || lw.has_ple) {
-				has_owned_recurrent = true;
-				break;
-			}
-		}
-
-		StateSnapshotHeader hdr{};
-		uint32_t copy_seq = 0u;
-		uint32_t mtp_copy = 0u;
-		int vrc = validate_state_snapshot_header(
-			snap, kSnapMagicCpu, layer_start_, layer_end_, has_mtp_, experts_only_,
-			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
-			slot_id == 0u, kv_type_k_, kv_type_v_);
-		if (vrc != 0)
-			return vrc;
-		if (experts_only_) {
-			if (skip_kv_blocks > 0u)
-				return -EINVAL;
-			reset_slot(slot_id);
-			return 0;
-		}
-
-		if (skip_kv_blocks > 0u) {
-			if (!has_full_attn_ || skip_kv_blocks > kv_pool_.slot_num_blocks(slot_id))
-				return -EINVAL;
-			if (static_cast<uint64_t>(skip_kv_blocks) * kKvBlockSize > copy_seq)
-				return -EINVAL;
-		}
-
-		auto &sstates = slot_states_[slot_id];
-		const uint32_t nkvh = cfg_.n_kv_heads;
-		const size_t kv_stride_f16 = static_cast<size_t>(nkvh) * cfg_.head_dim;
-		const uint32_t start_tok = skip_kv_blocks * kKvBlockSize;
-
-		auto walk_payload = [&](bool do_copy) -> int {
-			size_t off = sizeof(hdr);
-			auto step = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
-				if (stored_bytes > snap.payload.size() - off)
-					return false;
-				if (do_copy && copy_bytes > 0u && dst)
-					std::memcpy(dst, snap.payload.data() + off, copy_bytes);
-				off += stored_bytes;
-				return true;
-			};
-
-			for (size_t i = 0; i < layers_.size(); i++) {
-				const auto &lw = layers_[i];
-				auto &st = sstates[i];
-				if (lw.kind == LayerKind::FullAttention) {
-					const size_t stored_k = static_cast<size_t>(hdr.seq_len) * nkvh * k_row_bytes_;
-					const size_t stored_v = static_cast<size_t>(hdr.seq_len) * nkvh * v_row_bytes_;
-					if (stored_k > snap.payload.size() - off)
-						return -EINVAL;
-					const uint8_t *src_k = snap.payload.data() + off;
-					off += stored_k;
-					if (stored_v > snap.payload.size() - off)
-						return -EINVAL;
-					const uint8_t *src_v = snap.payload.data() + off;
-					off += stored_v;
-
-					if (do_copy && copy_seq > start_tok) {
-						auto &pk = paged_kv_layers_[i];
-						for (uint32_t t = start_tok; t < copy_seq; t++) {
-							const uint32_t blk = t >> kKvBlockShift;
-							if (!kv_pool_.is_block_writable(slot_id, blk))
-								return -EINVAL;
-							const uint32_t phys = kv_pool_.lookup_block(
-								slot_id, blk);
-							if (phys == kInvalidKvBlock)
-								return -EINVAL;
-							const uint32_t off_in_blk = t & (kKvBlockSize - 1u);
-							for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
-								const uint64_t k_off = kv_pool_row_offset(
-									phys, kvh, off_in_blk, nkvh, k_row_bytes_);
-								const uint64_t v_off = kv_pool_row_offset(
-									phys, kvh, off_in_blk, nkvh, v_row_bytes_);
-								std::memcpy(pk.k_pool.data() + k_off,
-									    src_k + (static_cast<size_t>(t) * nkvh + kvh) * k_row_bytes_,
-									    k_row_bytes_);
-								std::memcpy(pk.v_pool.data() + v_off,
-									    src_v + (static_cast<size_t>(t) * nkvh + kvh) * v_row_bytes_,
-									    v_row_bytes_);
-							}
-						}
-					}
-					if (lw.has_qsa && !st.idx_k_raw.empty()) {
-						const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
-									  cfg_.indexer_head_dim * sizeof(float);
-						const size_t copy_idx   = static_cast<size_t>(copy_seq) *
-									  cfg_.indexer_head_dim * sizeof(float);
-						if (!step(st.idx_k_raw.data(), copy_idx, stored_idx))
-							return -EINVAL;
-						if (do_copy && copy_seq > 0u)
-							update_qsa_kpool(lw, st, 0u, copy_seq);
-					}
-				} else {
-					const size_t conv_b = st.conv_state.size() * sizeof(float);
-					const size_t s_b    = st.delta_s.size() * sizeof(float);
-					if (!step(st.conv_state.data(), conv_b, conv_b) ||
-					    !step(st.delta_s.data(), s_b, s_b))
-						return -EINVAL;
-				}
-				if (lw.has_ple && !st.ple_conv_state.empty()) {
-					const size_t ple_b = st.ple_conv_state.size() * sizeof(float);
-					if (!step(st.ple_conv_state.data(), ple_b, ple_b))
-						return -EINVAL;
-				}
-			}
-
-			if (has_mtp_ && hdr.mtp_seq_len > 0u) {
-				const uint32_t eff_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
-				const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride_f16 * sizeof(uint16_t);
-				const size_t copy_kv   = static_cast<size_t>(eff_mtp_copy) * kv_stride_f16 * sizeof(uint16_t);
-				if (!step(slot_id == 0u ? mtp_state_.k_cache.data() : nullptr, copy_kv, stored_kv) ||
-				    !step(slot_id == 0u ? mtp_state_.v_cache.data() : nullptr, copy_kv, stored_kv))
-					return -EINVAL;
-			}
-			return 0;
-		};
-
-		/* Pre-validate exact required payload byte length before mutating slot state */
-		int prc = walk_payload(false);
-		if (prc != 0)
-			return prc;
-
-		if (has_full_attn_) {
-			/*
-			 * Atomically validate capacity & prepare [skip_kv_blocks .. need_blks) as
-			 * fresh private unhashed refcount==1 blocks BEFORE mutating any non-KV
-			 * state. Preserves pinned CoW blocks [0 .. skip_kv_blocks) and guarantees
-			 * zero mutation on -ENOSPC or -EINVAL.
-			 */
-			int erc = kv_pool_.prepare_restore_blocks(slot_id, skip_kv_blocks, copy_seq);
-			if (erc != 0)
-				return erc;
-		}
-		reset_slot_non_kv(slot_id);
-
-		prc = walk_payload(true);
-		if (prc != 0)
-			return prc;
-
-		auto &hist = slot_ple_tok_hist_[slot_id];
-		if (cfg_.has_ple() && !snap.ple_tail_tokens.empty()) {
-			size_t n = std::min<size_t>(copy_seq, snap.ple_tail_tokens.size());
-			if (n <= hist.size())
-				std::memcpy(hist.data(), snap.ple_tail_tokens.data(),
-					    n * sizeof(int32_t));
-		}
-		return 0;
+		return state_coord_.restore_state_snapshot_slot(
+			slot_id, snap, restore_seq_len, skip_kv_blocks, *this);
 	}
 
 	/* ------------------------------------------------------------------ */
 	/* Stage 2b.2 Heterogeneous MoE expert-split primitives               */
 	/* ------------------------------------------------------------------ */
-
-	int run_layer_split_moe_begin(uint32_t layer,
-				      uint32_t pos,
-				      uint32_t n_tokens,
-				      uint32_t remote_exp_start,
-				      uint32_t remote_exp_end,
-				      cinder_metal_buf_t *shared,
-				      size_t in_offset,
-				      size_t route_offset,
-				      bool wire_f32,
-				      uint32_t *out_remote_active) override
-	{
-		return run_layer_split_moe_begin_slot(layer, 0u, pos, n_tokens,
-						      remote_exp_start, remote_exp_end,
-						      shared, in_offset, route_offset,
-						      wire_f32, out_remote_active);
-	}
 
 	int run_layer_split_moe_begin_slot(uint32_t layer,
 					   uint32_t slot_id,
@@ -1882,10 +1289,8 @@ public:
 		if (vrc != 0)
 			return vrc;
 
-		if (lw.kind == LayerKind::FullAttention && has_full_attn_) {
-			if (!kv_range_writable(slot_id, pos, n_tokens))
-				return -EINVAL;
-			int erc = kv_pool_.ensure_slot_blocks(slot_id, pos + n_tokens);
+		if (lw.kind == LayerKind::FullAttention && state_coord_.has_paged_kv()) {
+			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
 			if (erc != 0)
 				return erc;
 		}
@@ -1946,12 +1351,8 @@ public:
 		if (vrc != 0)
 			return vrc;
 
-		if (lw.kind == LayerKind::FullAttention && has_full_attn_) {
-			for (uint32_t i = 0u; i < n_items; i++) {
-				if (!kv_range_writable(items[i].slot_id, items[i].pos, 1u))
-					return -EINVAL;
-			}
-			int erc = kv_pool_.ensure_batch_blocks(items, n_items);
+		if (lw.kind == LayerKind::FullAttention && state_coord_.has_paged_kv()) {
+			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
 			if (erc != 0)
 				return erc;
 		}
@@ -2413,7 +1814,49 @@ private:
 		return (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
 	}
 
-	void reset_slot_non_kv(uint32_t slot_id)
+	/* DeviceStateAdapter overrides */
+	int alloc_device_state(const DeviceStateAllocPlan &plan,
+			       const KvBlockPool & /*initial_pool*/) override
+	{
+		max_seq_len_ = plan.max_seq_len;
+		paged_kv_layers_.clear();
+		if (plan.has_paged_kv) {
+			paged_kv_layers_.resize(layers_.size());
+			for (size_t idx = 0; idx < layers_.size(); idx++) {
+				if (layers_[idx].kind == LayerKind::FullAttention) {
+					paged_kv_layers_[idx].k_pool.assign(plan.k_pool_bytes, 0u);
+					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
+				}
+			}
+		}
+
+		slot_states_.clear();
+		slot_states_.resize(plan.max_slots);
+		slot_ple_tok_hist_.clear();
+		slot_ple_tok_hist_.resize(plan.max_slots);
+
+		const int32_t fill_tok = ple_fill_token();
+		for (uint32_t s = 0u; s < plan.max_slots; s++) {
+			slot_states_[s].resize(layers_.size());
+			if (!experts_only_ && cfg_.has_ple())
+				slot_ple_tok_hist_[s].assign(max_seq_len_, fill_tok);
+			if (!experts_only_) {
+				for (size_t idx = 0; idx < layers_.size(); idx++)
+					alloc_layer_state(layers_[idx], slot_states_[s][idx],
+							  max_seq_len_, s == 0u, false);
+			}
+		}
+
+		if (has_mtp_)
+			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_, false, true);
+
+		if (recurrent_history_enabled_ && recurrent_history_slots_ > 0u)
+			(void)set_recurrent_history_mode(true, recurrent_history_slots_);
+
+		return 0;
+	}
+
+	void reset_slot_non_kv(uint32_t slot_id, bool /*do_sync*/) override
 	{
 		if (slot_id >= slot_states_.size())
 			return;
@@ -2427,29 +1870,114 @@ private:
 			reset_mtp_state();
 	}
 
+	void reset_all_non_kv() override
+	{
+		for (uint32_t s = 0u; s < slot_states_.size(); s++)
+			reset_slot_non_kv(s, false);
+		if (slot_states_.empty())
+			reset_mtp_state();
+	}
+
+	int transfer_batch(const StateTransferBatch &batch) override
+	{
+		for (const auto &op : batch.ops) {
+			if (op.kind == StateTransferKind::KvRange) {
+				if (op.layer_idx >= paged_kv_layers_.size())
+					return -EINVAL;
+				auto &pk = paged_kv_layers_[op.layer_idx];
+				transfer_kv_range_direct(batch, op, pk.k_pool.data(), pk.v_pool.data());
+			} else if (op.kind == StateTransferKind::AuxSlice) {
+				if (op.bytes == 0u)
+					continue;
+				if (!op.host_ptr)
+					return -EIO;
+				uint8_t *dev_ptr = nullptr;
+				size_t   dev_cap = 0u;
+				if (op.aux_kind == StateAuxKind::MtpK) {
+					dev_ptr = reinterpret_cast<uint8_t *>(mtp_state_.k_cache.data());
+					dev_cap = mtp_state_.k_cache.size() * sizeof(uint16_t);
+				} else if (op.aux_kind == StateAuxKind::MtpV) {
+					dev_ptr = reinterpret_cast<uint8_t *>(mtp_state_.v_cache.data());
+					dev_cap = mtp_state_.v_cache.size() * sizeof(uint16_t);
+				} else {
+					if (op.slot_id >= slot_states_.size() ||
+					    op.layer_idx >= slot_states_[op.slot_id].size())
+						return -EINVAL;
+					auto &st = slot_states_[op.slot_id][op.layer_idx];
+					switch (op.aux_kind) {
+					case StateAuxKind::QsaIdxK:
+						dev_ptr = reinterpret_cast<uint8_t *>(st.idx_k_raw.data());
+						dev_cap = st.idx_k_raw.size() * sizeof(float);
+						break;
+					case StateAuxKind::ConvState:
+						dev_ptr = reinterpret_cast<uint8_t *>(st.conv_state.data());
+						dev_cap = st.conv_state.size() * sizeof(float);
+						break;
+					case StateAuxKind::DeltaS:
+						dev_ptr = reinterpret_cast<uint8_t *>(st.delta_s.data());
+						dev_cap = st.delta_s.size() * sizeof(float);
+						break;
+					case StateAuxKind::PleConv:
+						dev_ptr = reinterpret_cast<uint8_t *>(st.ple_conv_state.data());
+						dev_cap = st.ple_conv_state.size() * sizeof(float);
+						break;
+					default:
+						return -EINVAL;
+					}
+				}
+				if (!dev_ptr || op.dev_byte_offset > dev_cap ||
+				    op.bytes > dev_cap - op.dev_byte_offset)
+					return -EINVAL;
+				if (batch.is_read)
+					std::memcpy(op.host_ptr, dev_ptr + op.dev_byte_offset, op.bytes);
+				else
+					std::memcpy(dev_ptr + op.dev_byte_offset, op.host_ptr, op.bytes);
+			} else if (op.kind == StateTransferKind::QsaRepool) {
+				if (op.slot_id >= slot_states_.size() ||
+				    op.layer_idx >= layers_.size() ||
+				    op.layer_idx >= slot_states_[op.slot_id].size())
+					return -EINVAL;
+				const auto &lw = layers_[op.layer_idx];
+				auto       &st = slot_states_[op.slot_id][op.layer_idx];
+				if (lw.qsa_kpool > 0u && op.pool_end > op.pool_start) {
+					update_qsa_kpool(lw, st,
+							 op.pool_start * lw.qsa_kpool,
+							 (op.pool_end - op.pool_start) * lw.qsa_kpool);
+				}
+			}
+		}
+		return 0;
+	}
+
+	void capture_ple_history(uint32_t slot_id, uint32_t seq_len,
+				 std::vector<int32_t> &out) const override
+	{
+		if (slot_id < slot_ple_tok_hist_.size() && seq_len <= slot_ple_tok_hist_[slot_id].size()) {
+			const auto &hist = slot_ple_tok_hist_[slot_id];
+			out.assign(hist.begin(), hist.begin() + seq_len);
+		}
+	}
+
+	void restore_ple_history(uint32_t slot_id, uint32_t copy_seq,
+				 const std::vector<int32_t> &tokens) override
+	{
+		if (slot_id >= slot_ple_tok_hist_.size())
+			return;
+		auto &hist = slot_ple_tok_hist_[slot_id];
+		size_t n = std::min<size_t>(copy_seq, tokens.size());
+		if (n <= hist.size())
+			std::memcpy(hist.data(), tokens.data(), n * sizeof(int32_t));
+	}
+
 	bool range_has_full_attn(uint32_t layer_start, uint32_t layer_end) const
 	{
-		if (!has_full_attn_)
+		if (!state_coord_.has_paged_kv())
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			if (layers_[l - layer_start_].kind == LayerKind::FullAttention)
 				return true;
 		}
 		return false;
-	}
-
-	bool kv_range_writable(uint32_t slot_id, uint32_t pos, uint32_t n_tokens) const
-	{
-		if (n_tokens == 0u)
-			return true;
-		const uint32_t cur_blks = kv_pool_.slot_num_blocks(slot_id);
-		const uint32_t b_first  = pos >> kKvBlockShift;
-		const uint32_t b_last   = (pos + n_tokens - 1u) >> kKvBlockShift;
-		for (uint32_t b = b_first; b <= b_last && b < cur_blks; b++) {
-			if (!kv_pool_.is_block_writable(slot_id, b))
-				return false;
-		}
-		return true;
 	}
 
 	void reset_mtp_state()
@@ -2694,12 +2222,7 @@ private:
 		output_hc_head_ = CpuHcBlock{};
 		layers_.clear();
 		paged_kv_layers_.clear();
-		kv_pool_       = KvBlockPool{};
-		has_full_attn_ = false;
-		kv_type_k_     = KvCacheType::F16;
-		kv_type_v_     = KvCacheType::F16;
-		k_row_bytes_   = 0u;
-		v_row_bytes_   = 0u;
+		state_coord_.reset_all_metadata();
 		slot_states_.clear();
 		slot_ple_tok_hist_.clear();
 		owned_blobs_.clear();
@@ -3656,11 +3179,16 @@ private:
 				     uint32_t n_tokens,
 				     float *out_proj)
 	{
-		if (!has_full_attn_ || layer_idx >= paged_kv_layers_.size())
+		if (!state_coord_.has_paged_kv() || layer_idx >= paged_kv_layers_.size())
 			return -EINVAL;
-		const auto &lw = layers_[layer_idx];
-		auto &st = slot_states_[slot_id][layer_idx];
-		auto &pk = paged_kv_layers_[layer_idx];
+		const auto &lw       = layers_[layer_idx];
+		auto &st             = slot_states_[slot_id][layer_idx];
+		auto &pk             = paged_kv_layers_[layer_idx];
+		const auto &kv_pool  = state_coord_.kv_pool();
+		const auto  kv_tk    = state_coord_.kv_type_k();
+		const auto  kv_tv    = state_coord_.kv_type_v();
+		const size_t k_rb    = state_coord_.k_row_bytes();
+		const size_t v_rb    = state_coord_.v_row_bytes();
 
 		const uint32_t nh   = cfg_.n_heads;
 		const uint32_t nkvh = cfg_.n_kv_heads;
@@ -3684,9 +3212,9 @@ private:
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
 			const uint32_t blk = cur_pos >> kKvBlockShift;
-			if (!kv_pool_.is_block_writable(slot_id, blk))
+			if (!kv_pool.is_block_writable(slot_id, blk))
 				return -EINVAL;
-			const uint32_t phys_blk = kv_pool_.lookup_block(slot_id, blk);
+			const uint32_t phys_blk = kv_pool.lookup_block(slot_id, blk);
 			if (phys_blk == kInvalidKvBlock)
 				return -EINVAL;
 			const uint32_t off_in_blk = cur_pos & (kKvBlockSize - 1u);
@@ -3718,11 +3246,11 @@ private:
 				apply_rope(kh, cur_pos);
 
 				const uint64_t k_off = kv_pool_row_offset(
-					phys_blk, kvh, off_in_blk, nkvh, k_row_bytes_);
+					phys_blk, kvh, off_in_blk, nkvh, k_rb);
 				const uint64_t v_off = kv_pool_row_offset(
-					phys_blk, kvh, off_in_blk, nkvh, v_row_bytes_);
-				quantize_kv_row(kv_type_k_, kh, pk.k_pool.data() + k_off, hd);
-				quantize_kv_row(kv_type_v_, vh, pk.v_pool.data() + v_off, hd);
+					phys_blk, kvh, off_in_blk, nkvh, v_rb);
+				quantize_kv_row(kv_tk, kh, pk.k_pool.data() + k_off, hd);
+				quantize_kv_row(kv_tv, vh, pk.v_pool.data() + v_off, hd);
 			}
 		}
 
@@ -3831,13 +3359,13 @@ private:
 				float max_s = -std::numeric_limits<float>::infinity();
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
 					const uint32_t s = use_sparse ? selected_pos[idx_s] : idx_s;
-					const uint32_t phys_blk = kv_pool_.lookup_block(slot_id, s >> kKvBlockShift);
+					const uint32_t phys_blk = kv_pool.lookup_block(slot_id, s >> kKvBlockShift);
 					if (phys_blk == kInvalidKvBlock)
 						return -EINVAL;
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t k_off = kv_pool_row_offset(
-						phys_blk, kvh, off_in_blk, nkvh, k_row_bytes_);
-					const float sc = dot_kv_row(kv_type_k_, pk.k_pool.data() + k_off, qh, hd) * scale;
+						phys_blk, kvh, off_in_blk, nkvh, k_rb);
+					const float sc = dot_kv_row(kv_tk, pk.k_pool.data() + k_off, qh, hd) * scale;
 					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
@@ -3856,11 +3384,11 @@ private:
 				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
 					const uint32_t s = use_sparse ? selected_pos[idx_s] : idx_s;
 					const float p = scores[idx_s] * inv_sum;
-					const uint32_t phys_blk = kv_pool_.lookup_block(slot_id, s >> kKvBlockShift);
+					const uint32_t phys_blk = kv_pool.lookup_block(slot_id, s >> kKvBlockShift);
 					const uint32_t off_in_blk = s & (kKvBlockSize - 1u);
 					const uint64_t v_off = kv_pool_row_offset(
-						phys_blk, kvh, off_in_blk, nkvh, v_row_bytes_);
-					axpy_kv_row(kv_type_v_, pk.v_pool.data() + v_off, p, oh, hd);
+						phys_blk, kvh, off_in_blk, nkvh, v_rb);
+					axpy_kv_row(kv_tv, pk.v_pool.data() + v_off, p, oh, hd);
 				}
 
 				if (lw.has_output_gate) {
@@ -4453,12 +3981,7 @@ private:
 	CpuHcBlock                               output_hc_head_;
 	std::vector<CpuLayerWeights>             layers_;
 	std::vector<CpuPagedKvLayer>             paged_kv_layers_;
-	KvBlockPool                              kv_pool_;
-	bool                                     has_full_attn_ = false;
-	KvCacheType                              kv_type_k_     = KvCacheType::F16;
-	KvCacheType                              kv_type_v_     = KvCacheType::F16;
-	size_t                                   k_row_bytes_   = 0u;
-	size_t                                   v_row_bytes_   = 0u;
+	BackendStateCoordinator                  state_coord_;
 	std::vector<std::vector<CpuLayerState>>  slot_states_;
 	std::vector<float>                       hidden_;
 

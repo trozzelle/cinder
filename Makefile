@@ -95,6 +95,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/tokenizer.o \
 	$(ENGINE_OBJ_DIR)/prefix_cache.o \
 	$(ENGINE_OBJ_DIR)/kv_block_pool.o \
+	$(ENGINE_OBJ_DIR)/backend_state_coordinator.o \
 	$(ENGINE_OBJ_DIR)/backend_cpu.o \
 	$(ENGINE_OBJ_DIR)/backend_metal.o \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
@@ -157,35 +158,35 @@ test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/backend_metal.o
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_gguf.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp engine/json.cpp -o build/asan/test_engine_gguf
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -DCINDER_MLX_TEST_CPU_ONLY=1 tests/test_engine_mlx.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_cpu.cpp \
+		-Isrc -Iengine -DCINDER_MLX_TEST_CPU_ONLY=1 tests/test_engine_mlx.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/backend_cpu.cpp \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_mlx
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_kv_pool.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp \
-		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp \
+		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp \
 		engine/backend_cpu.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/batch_scheduler.cpp $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_kv_pool
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/mock_hip.c -o build/asan/test_mock_hip.dylib
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_hip_mock.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp engine/json.cpp engine/kv_block_pool.cpp engine/backend_hip.cpp \
+		-Isrc -Iengine tests/test_engine_hip_mock.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp engine/json.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/backend_hip.cpp \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_hip_mock
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine -DCINDER_BATCH_TEST_CPU_ONLY=1 tests/test_engine_batch.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp \
-		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp \
+		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp \
 		engine/backend_cpu.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/batch_scheduler.cpp $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_batch
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_parity.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp \
-		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp \
+		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp \
 		engine/backend_cpu.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/batch_scheduler.cpp $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_parity
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_serve.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp \
-		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp \
+		engine/mlx_safetensors.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp \
 		engine/backend_cpu.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/batch_scheduler.cpp engine/server.cpp $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_serve
@@ -570,15 +571,19 @@ $(ENGINE_OBJ_DIR)/kv_block_pool.o: engine/kv_block_pool.cpp engine/kv_block_pool
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_state_coordinator.o: engine/backend_state_coordinator.cpp engine/backend_state_coordinator.h engine/kv_block_pool.h engine/backend.h engine/model_config.h src/cinder_metal.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -663,10 +668,10 @@ build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
 	@echo "Built $@"
 
-build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
+build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp \
-		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_hip.o \
+		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/backend_hip.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"

@@ -79,6 +79,20 @@ inline size_t kv_row_bytes(KvCacheType t, uint32_t head_dim)
 	return 0u;
 }
 
+/* Byte offset into head-major paged KV pool [num_blocks, n_kv_heads, kKvBlockSize, row_bytes]. */
+inline uint64_t kv_pool_row_offset(uint32_t phys_blk,
+				   uint32_t kvh,
+				   uint32_t off_in_blk,
+				   uint32_t n_kv_heads,
+				   size_t row_bytes)
+{
+	return ((static_cast<uint64_t>(phys_blk) * static_cast<uint64_t>(n_kv_heads) +
+		 static_cast<uint64_t>(kvh)) *
+			static_cast<uint64_t>(kKvBlockSize) +
+		static_cast<uint64_t>(off_in_blk)) *
+	       static_cast<uint64_t>(row_bytes);
+}
+
 /* Reference CPU quantization & attention row primitives for F16 / Q8_0 / Q4_0 KV caches. */
 void  quantize_kv_row(KvCacheType t, const float *src, uint8_t *dst, uint32_t hd);
 float dot_kv_row(KvCacheType t, const uint8_t *row, const float *q, uint32_t hd);

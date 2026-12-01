@@ -237,28 +237,34 @@ public:
 			       const ExpertSlice &slice = {}) = 0;
 
 	/*
-	 * Allocate full-attention KV cache (F16 / Q8_0 / Q4_0 paged pool or legacy contiguous
-	 * F16), QSA indexer cache, and DeltaNet/PLE states.
-	 * alloc_state_slots() rejects max_seq_len == 0, max_slots == 0, or max_slots > kMaxBatchSlots
-	 * with -EINVAL. max_slots() always returns >= 1 (1 prior to allocation or on single-slot
-	 * backends).
+	 * Allocate full-attention KV cache (F16 / Q8_0 / Q4_0 paged pool), QSA indexer
+	 * cache, and DeltaNet/PLE states.
+	 * alloc_state() and alloc_state_slots() are non-virtual convenience forwarders
+	 * into the canonical alloc_state_paged() seam.
 	 *
 	 * reset_slot(slot_id) zeroes only slot `slot_id` without perturbing neighbor slots;
 	 * out-of-range slot_id is a silent no-op. Resetting slot 0 also resets slot-0-only MTP state.
 	 */
-	virtual int      alloc_state(uint32_t max_seq_len) = 0;
-	virtual int      alloc_state_slots(uint32_t max_seq_len, uint32_t max_slots)
+	int alloc_state(uint32_t max_seq_len)
+	{
+		return alloc_state_slots(max_seq_len, 1u);
+	}
+	int alloc_state_slots(uint32_t max_seq_len, uint32_t max_slots)
 	{
 		if (max_seq_len == 0u || max_slots == 0u || max_slots > kMaxBatchSlots)
 			return -EINVAL;
-		return (max_slots == 1u) ? alloc_state(max_seq_len) : -ENOSYS;
+		KvPoolConfig cfg{};
+		cfg.max_seq_len    = max_seq_len;
+		cfg.max_slots      = max_slots;
+		cfg.kv_pool_tokens = 0u;
+		cfg.kv_type_k      = KvCacheType::F16;
+		cfg.kv_type_v      = KvCacheType::F16;
+		return alloc_state_paged(cfg);
 	}
 
 	/*
 	 * Stage 2b.4 Paged & Quantized KV Pool primitives:
 	 *   - alloc_state_paged(): allocates paged F16/Q8_0/Q4_0 KV pool and per-slot states.
-	 *     Default delegates F16 to alloc_state_slots() and returns -ENOSYS for Q8_0/Q4_0
-	 *     (-EINVAL for invalid KvCacheType enum values or invalid geometry).
 	 *   - can_reserve_batch_kv_blocks(): read-only preflight check (zero mutation) used
 	 *     by multi-backend schedulers (e.g. LayerSplit) before reserving across backends.
 	 *   - reserve_batch_kv_blocks(): atomically reserves physical KV blocks for all
@@ -276,16 +282,7 @@ public:
 	 *   - truncate_slot_kv_blocks(): releases logical blocks [keep_blocks..end) on slot_id.
 	 *   - kv_pool_stats(): returns live block pool utilization and hit/eviction counters.
 	 */
-	virtual int      alloc_state_paged(const KvPoolConfig &cfg)
-	{
-		if (cfg.max_seq_len == 0u || cfg.max_slots == 0u || cfg.max_slots > kMaxBatchSlots)
-			return -EINVAL;
-		if (!kv_type_is_valid(cfg.kv_type_k) || !kv_type_is_valid(cfg.kv_type_v))
-			return -EINVAL;
-		if (cfg.kv_type_k != KvCacheType::F16 || cfg.kv_type_v != KvCacheType::F16)
-			return -ENOSYS;
-		return alloc_state_slots(cfg.max_seq_len, cfg.max_slots);
-	}
+	virtual int      alloc_state_paged(const KvPoolConfig &cfg) = 0;
 	virtual bool     can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const
 	{
 		(void)items;
@@ -332,33 +329,32 @@ public:
 	 * and graceful preemption. Captures owned layers [layer_start, layer_end)
 	 * KV[0..seq_len) + recurrent states (+ MTP KV[0..mtp_seq_len) if MTP block is
 	 * loaded on slot 0; non-zero slot snapshots ignore mtp_seq_len).
+	 * Slot-0 overloads forward non-virtually to *_slot(0u, ...).
 	 */
-	virtual int capture_state_snapshot(uint32_t /*seq_len*/,
-					   uint32_t /*mtp_seq_len*/,
-					   StateSnapshot & /*out*/)
+	int capture_state_snapshot(uint32_t seq_len,
+				   uint32_t mtp_seq_len,
+				   StateSnapshot &out)
+	{
+		return capture_state_snapshot_slot(0u, seq_len, mtp_seq_len, out);
+	}
+	int restore_state_snapshot(const StateSnapshot &snap,
+				   uint32_t restore_seq_len = 0u)
+	{
+		return restore_state_snapshot_slot(0u, snap, restore_seq_len, 0u);
+	}
+	virtual int capture_state_snapshot_slot(uint32_t /*slot_id*/,
+						uint32_t /*seq_len*/,
+						uint32_t /*mtp_seq_len*/,
+						StateSnapshot & /*out*/)
 	{
 		return -ENOSYS;
 	}
-	virtual int restore_state_snapshot(const StateSnapshot & /*snap*/,
-					   uint32_t /*restore_seq_len*/ = 0u)
+	virtual int restore_state_snapshot_slot(uint32_t /*slot_id*/,
+						const StateSnapshot & /*snap*/,
+						uint32_t /*restore_seq_len*/ = 0u,
+						uint32_t /*skip_kv_blocks*/ = 0u)
 	{
 		return -ENOSYS;
-	}
-	virtual int capture_state_snapshot_slot(uint32_t slot_id,
-						uint32_t seq_len,
-						uint32_t mtp_seq_len,
-						StateSnapshot &out)
-	{
-		return (slot_id == 0u) ? capture_state_snapshot(seq_len, mtp_seq_len, out) : -ENOSYS;
-	}
-	virtual int restore_state_snapshot_slot(uint32_t slot_id,
-						const StateSnapshot &snap,
-						uint32_t restore_seq_len = 0u,
-						uint32_t skip_kv_blocks = 0u)
-	{
-		if (skip_kv_blocks > 0u)
-			return -ENOSYS;
-		return (slot_id == 0u) ? restore_state_snapshot(snap, restore_seq_len) : -ENOSYS;
 	}
 
 	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility; slot-0-only primitive). */
@@ -392,18 +388,18 @@ public:
 	 * positions (used by multi-token prefill delegation) and treats n_items == 0
 	 * as a valid no-op returning 0.
 	 */
-	virtual int set_ple_tokens(const int32_t * /*token_ids*/,
-				   uint32_t /*pos*/,
-				   uint32_t /*n_tokens*/)
+	int set_ple_tokens(const int32_t *token_ids,
+			   uint32_t pos,
+			   uint32_t n_tokens)
+	{
+		return set_ple_tokens_slot(0u, token_ids, pos, n_tokens);
+	}
+	virtual int set_ple_tokens_slot(uint32_t /*slot_id*/,
+					const int32_t * /*token_ids*/,
+					uint32_t /*pos*/,
+					uint32_t /*n_tokens*/)
 	{
 		return 0;
-	}
-	virtual int set_ple_tokens_slot(uint32_t slot_id,
-					const int32_t *token_ids,
-					uint32_t pos,
-					uint32_t n_tokens)
-	{
-		return (slot_id == 0u) ? set_ple_tokens(token_ids, pos, n_tokens) : -ENOSYS;
 	}
 	virtual int set_ple_tokens_batched(const BatchItem *items,
 					   const int32_t *token_ids,
@@ -427,18 +423,18 @@ public:
 	 *   - n_items == 0 is a valid no-op returning 0.
 	 */
 	virtual int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) = 0;
-	virtual int run_layer_range(uint32_t layer_start,
-				    uint32_t layer_end,
-				    uint32_t pos,
-				    uint32_t n_tokens) = 0;
+	int run_layer_range(uint32_t layer_start,
+			    uint32_t layer_end,
+			    uint32_t pos,
+			    uint32_t n_tokens)
+	{
+		return run_layer_range_slot(layer_start, layer_end, 0u, pos, n_tokens);
+	}
 	virtual int run_layer_range_slot(uint32_t layer_start,
 					 uint32_t layer_end,
 					 uint32_t slot_id,
 					 uint32_t pos,
-					 uint32_t n_tokens)
-	{
-		return (slot_id == 0u) ? run_layer_range(layer_start, layer_end, pos, n_tokens) : -ENOSYS;
-	}
+					 uint32_t n_tokens) = 0;
 	virtual int run_layer_range_batched(uint32_t layer_start,
 					    uint32_t layer_end,
 					    const BatchItem *items,
@@ -510,39 +506,37 @@ public:
 	 *     duplicates or out-of-range slot_id/pos are rejected with -EINVAL.
 	 *   - n_items == 0 is a valid no-op returning 0 and setting *out_remote_active = 0 (if non-null).
 	 */
-	virtual int run_layer_split_moe_begin(uint32_t /*layer*/,
-					      uint32_t /*pos*/,
-					      uint32_t /*n_tokens*/,
-					      uint32_t /*remote_exp_start*/,
-					      uint32_t /*remote_exp_end*/,
-					      cinder_metal_buf_t * /*shared*/,
-					      size_t /*in_offset*/,
-					      size_t /*route_offset*/,
-					      bool /*wire_f32*/,
-					      uint32_t * /*out_remote_active*/)
+	int run_layer_split_moe_begin(uint32_t layer,
+				      uint32_t pos,
+				      uint32_t n_tokens,
+				      uint32_t remote_exp_start,
+				      uint32_t remote_exp_end,
+				      cinder_metal_buf_t *shared,
+				      size_t in_offset,
+				      size_t route_offset,
+				      bool wire_f32,
+				      uint32_t *out_remote_active)
 	{
-		return -ENOSYS;
+		return run_layer_split_moe_begin_slot(layer, 0u, pos, n_tokens,
+						      remote_exp_start, remote_exp_end,
+						      shared, in_offset, route_offset,
+						      wire_f32, out_remote_active);
 	}
-	virtual int run_layer_split_moe_begin_slot(uint32_t layer,
-						   uint32_t slot_id,
-						   uint32_t pos,
-						   uint32_t n_tokens,
-						   uint32_t remote_exp_start,
-						   uint32_t remote_exp_end,
-						   cinder_metal_buf_t *shared,
-						   size_t in_offset,
-						   size_t route_offset,
-						   bool wire_f32,
+	virtual int run_layer_split_moe_begin_slot(uint32_t /*layer*/,
+						   uint32_t /*slot_id*/,
+						   uint32_t /*pos*/,
+						   uint32_t /*n_tokens*/,
+						   uint32_t /*remote_exp_start*/,
+						   uint32_t /*remote_exp_end*/,
+						   cinder_metal_buf_t * /*shared*/,
+						   size_t /*in_offset*/,
+						   size_t /*route_offset*/,
+						   bool /*wire_f32*/,
 						   uint32_t *out_remote_active)
 	{
 		if (out_remote_active)
 			*out_remote_active = 0u;
-		return (slot_id == 0u)
-			? run_layer_split_moe_begin(layer, pos, n_tokens,
-						    remote_exp_start, remote_exp_end,
-						    shared, in_offset, route_offset,
-						    wire_f32, out_remote_active)
-			: -ENOSYS;
+		return -ENOSYS;
 	}
 	virtual int run_layer_split_moe_begin_batched(uint32_t layer,
 						      const BatchItem *items,
