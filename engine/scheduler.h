@@ -27,6 +27,7 @@
 namespace cinder {
 
 class PrefixCache;
+class ContinuousBatcher;
 
 struct PrefixCacheStats {
 	size_t   entries      = 0u;
@@ -195,6 +196,20 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
 
+struct BatchSubmitItem {
+	GenerateRequest req;
+	TokenCallback   on_token;
+	std::function<void(int rc, const RunStats &stats, const std::string &err)> on_done;
+};
+
+struct BatchRuntimeStatus {
+	uint32_t active_slots     = 0u;
+	uint32_t max_slots        = 1u;
+	uint32_t decoding_slots   = 0u;
+	uint32_t prefilling_slots = 0u;
+	bool     spec_mode_active = false;
+};
+
 class DualGpuEngine {
 public:
 	DualGpuEngine();
@@ -210,6 +225,7 @@ public:
 	const Tokenizer   &tokenizer() const { return tok_; }
 	const EngineOptions &options() const { return opts_; }
 	bool               is_zero_copy() const { return shared_zero_copy_; }
+	uint32_t           max_batch_slots() const { return effective_slots_; }
 	PrefixCacheStats   prefix_cache_stats() const;
 	void               clear_prefix_cache();
 
@@ -224,7 +240,15 @@ public:
 		     const TokenCallback &on_token = nullptr,
 		     std::string *err = nullptr);
 
+	/* Stage 2b.3b continuous batching API */
+	int                submit_batch_request(BatchSubmitItem item);
+	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
+	void               cancel_all_batch_requests();
+	BatchRuntimeStatus batch_status() const;
+
 private:
+	friend class ContinuousBatcher;
+
 	EngineOptions               opts_;
 	std::unique_ptr<ModelStore> store_;
 	std::unique_ptr<ModelStore> draft_store_;
@@ -232,8 +256,10 @@ private:
 	ModelConfig                 draft_cfg_;
 	Tokenizer                   tok_;
 	std::unique_ptr<PrefixCache> prefix_cache_;
-	std::vector<uint8_t>        cached_mtp_boundary_h_;
+	std::vector<uint8_t>               cached_mtp_boundary_h_;
+	std::unique_ptr<ContinuousBatcher> batcher_;
 	bool                        shared_zero_copy_ = false;
+	uint32_t                    effective_slots_  = 1u;
 
 	cinder_metal_ctx_t  *mctx_      = nullptr;
 	cinder_metal_buf_t  *shared_    = nullptr;

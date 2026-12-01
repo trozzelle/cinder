@@ -14,8 +14,11 @@
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
+#include "sampling.h"
+#include "scheduler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -23,8 +26,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -2427,12 +2432,1030 @@ void test_metal_expert_split_fp16_qwen4exp_and_edges(cinder_metal_ctx_t *mctx)
 		std::printf("[PASS] %s: max_err=%.3e\n", tc.label, max_err);
 	}
 }
-#endif
+#endif /* !CINDER_BATCH_TEST_CPU_ONLY */
+
+void test_continuous_batcher_modes_and_cancel(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 808u));
+	const std::string &path = tmp.path();
+	const GpuChoice pri_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	const ExecMode single_mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	const std::vector<std::vector<int32_t>> prompts = {
+		{3, 7, 11},
+		{5, 13, 19, 23, 29},
+		{2, 4, 6, 8},
+		{10, 15, 20, 25, 30, 35},
+	};
+	constexpr uint32_t kMaxToks = 6u;
+
+	/* Reference outputs from independent single-request engine */
+	std::vector<std::vector<int32_t>> ref_ids(4u);
+	{
+		EngineOptions ref_opts{};
+		ref_opts.mode               = single_mode;
+		ref_opts.model_path         = path;
+		ref_opts.context_len        = 64u;
+		ref_opts.prefill_chunk      = 2u;
+		ref_opts.temperature        = 0.0f;
+		ref_opts.prefix_cache_slots = 0u;
+		DualGpuEngine ref_eng;
+		std::string err;
+		CHECK(ref_eng.init(ref_opts, &err) == 0, err.c_str());
+		for (size_t i = 0u; i < 4u; i++) {
+			RunStats st{};
+			CHECK(ref_eng.generate(prompts[i], kMaxToks, st, nullptr, &err) == 0, err.c_str());
+			ref_ids[i] = st.generated_ids;
+		}
+	}
+
+	auto run_batch_mode = [&](const char *label, ExecMode mode, GpuChoice first, GpuChoice second,
+				  bool force_staged = false) {
+		EngineOptions opts{};
+		opts.mode               = mode;
+		opts.model_path         = path;
+		opts.first_gpu          = first;
+		opts.second_gpu         = second;
+		opts.split_layer        = 1u;
+		opts.expert_ratio       = 0.5f;
+		opts.wire_f32           = true;
+		opts.force_staged       = force_staged;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 2u;
+		opts.temperature        = 0.0f;
+		opts.max_batch_size     = 4u;
+		opts.prefix_cache_slots = 4u;
+		opts.prefix_cache_mb    = 64u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+		CHECK(eng.max_batch_slots() == 4u, "max_batch_slots must be 4");
+		CHECK(eng.options().max_batch_size == 4u, "opts_.max_batch_size synced with effective_slots_");
+
+		std::vector<std::vector<int32_t>> got(4u);
+		std::vector<RunStats> stats_out(4u);
+		std::vector<bool> done(4u, false);
+		std::vector<int> rcs(4u, -1);
+
+		for (size_t i = 0u; i < 4u; i++) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids = prompts[i];
+			item.req.max_tokens = kMaxToks;
+			item.on_done = [&, i](int rc, const RunStats &st, const std::string &) {
+				rcs[i]       = rc;
+				got[i]       = st.generated_ids;
+				stats_out[i] = st;
+				done[i]      = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit batch item");
+		}
+
+		uint32_t guard = 0u;
+		while (eng.step_batch(&err) && guard++ < 512u) {}
+		CHECK(guard < 512u, "batcher loop did not terminate");
+		for (size_t i = 0u; i < 4u; i++) {
+			CHECK(done[i] && rcs[i] == 0, "batch item failed");
+			CHECK(got[i] == ref_ids[i], "batcher greedy tokens diverged from batch=1 ref");
+			if (force_staged && mode == ExecMode::ExpertSplit) {
+				CHECK(!stats_out[i].shared_zero_copy,
+				      "force_staged ExpertSplit must run in staged (!zero_copy) mode");
+				CHECK(stats_out[i].expert_split_active_layers > 0u,
+				      "force_staged ExpertSplit must exercise remote expert routing");
+			}
+		}
+		std::printf("[PASS] batcher %s (4-slot staggered chunk=2): exact token match\n", label);
+	};
+
+	run_batch_mode(cpu_only ? "single-cpu" : "single-metal", single_mode, pri_gpu, pri_gpu);
+	run_batch_mode(cpu_only ? "layer-split(Cpu+Cpu)" : "layer-split(Metal+Cpu)",
+		       ExecMode::LayerSplit, pri_gpu, GpuChoice::Cpu);
+	run_batch_mode(cpu_only ? "expert-split(Cpu+Cpu)" : "expert-split(Metal+Cpu)",
+		       ExecMode::ExpertSplit, pri_gpu, GpuChoice::Cpu);
+	if (!cpu_only) {
+		/* Verify staged (!is_zero_copy) ExpertSplit does NOT clobber CPU-written routes
+		 * in both ContinuousBatcher and DualGpuEngine::generate paths. */
+		run_batch_mode("expert-split-staged(Metal+Cpu)",
+			       ExecMode::ExpertSplit, GpuChoice::Metal, GpuChoice::Cpu,
+			       /*force_staged=*/true);
+
+		EngineOptions staged_opts{};
+		staged_opts.mode               = ExecMode::ExpertSplit;
+		staged_opts.model_path         = path;
+		staged_opts.first_gpu          = GpuChoice::Metal;
+		staged_opts.second_gpu         = GpuChoice::Cpu;
+		staged_opts.expert_ratio       = 0.5f;
+		staged_opts.wire_f32           = true;
+		staged_opts.force_staged       = true;
+		staged_opts.context_len        = 64u;
+		staged_opts.prefill_chunk      = 2u;
+		staged_opts.temperature        = 0.0f;
+		staged_opts.prefix_cache_slots = 0u;
+		DualGpuEngine staged_eng;
+		std::string err;
+		CHECK(staged_eng.init(staged_opts, &err) == 0, err.c_str());
+		for (size_t i = 0u; i < 4u; i++) {
+			RunStats st{};
+			CHECK(staged_eng.generate(prompts[i], kMaxToks, st, nullptr, &err) == 0, err.c_str());
+			CHECK(!st.shared_zero_copy, "generate() force_staged must run !zero_copy");
+			CHECK(st.expert_split_active_layers > 0u,
+			      "generate() force_staged ExpertSplit must exercise remote expert routing");
+			CHECK(st.generated_ids == ref_ids[i],
+			      "generate() force_staged ExpertSplit tokens diverged from single-metal ref");
+		}
+		std::printf("[PASS] generate() expert-split-staged(Metal+Cpu): exact token match\n");
+	}
+
+	/* Mid-stream cancellation: cancel slot 1 after 2 tokens, verify slots {0,2,3} match ref */
+	{
+		EngineOptions opts{};
+		opts.mode               = single_mode;
+		opts.model_path         = path;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 4u;
+		opts.temperature        = 0.0f;
+		opts.max_batch_size     = 4u;
+		opts.prefix_cache_slots = 0u;
+
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+		std::atomic<bool> cancel_1{false};
+		std::vector<RunStats> stats(4u);
+		std::vector<bool> done(4u, false);
+		uint32_t slot1_toks = 0u;
+
+		for (size_t i = 0u; i < 4u; i++) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids = prompts[i];
+			item.req.max_tokens = kMaxToks;
+			if (i == 1u) {
+				item.req.cancel_flag = &cancel_1;
+				item.on_token = [&](int32_t, const std::string &) {
+					if (++slot1_toks >= 2u)
+						cancel_1.store(true, std::memory_order_relaxed);
+				};
+			}
+			item.on_done = [&, i](int rc, const RunStats &st, const std::string &) {
+				CHECK(rc == 0, "cancel test item rc");
+				stats[i] = st;
+				done[i]  = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0, "cancel submit");
+		}
+
+		uint32_t guard = 0u;
+		while (eng.step_batch(&err) && guard++ < 512u) {}
+		CHECK(done[0] && done[1] && done[2] && done[3], "all cancel items done");
+		CHECK(stats[1].cancelled && stats[1].generated_tokens < kMaxToks, "slot 1 must be cancelled early");
+		CHECK(!stats[0].cancelled && stats[0].generated_ids == ref_ids[0], "slot 0 unperturbed");
+		CHECK(!stats[2].cancelled && stats[2].generated_ids == ref_ids[2], "slot 2 unperturbed");
+		CHECK(!stats[3].cancelled && stats[3].generated_ids == ref_ids[3], "slot 3 unperturbed");
+		std::printf("[PASS] batcher_midstream_cancel_1_of_4 (%s): slot1_toks=%u\n",
+			    cpu_only ? "cpu" : "metal", stats[1].generated_tokens);
+	}
+}
+
+void test_option2_hybrid_speculative_autoswitch(bool cpu_only)
+{
+	ScopedTempFile target_tmp(write_tiny_model(ArchKind::Qwen35, 910u));
+	ScopedTempFile draft_tmp(write_tiny_model(ArchKind::Qwen35, 911u));
+	const GpuChoice tgt_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	const ExecMode single_mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	const std::vector<int32_t> pA = {3, 7, 11, 15};
+	const std::vector<int32_t> pB = {5, 13, 19, 23, 29};
+	const std::vector<int32_t> pC = {2, 6, 10};
+
+	/* Ground-truth greedy tokens from single-slot target */
+	std::vector<int32_t> refA, refB, refC;
+	{
+		EngineOptions ro{};
+		ro.mode               = single_mode;
+		ro.model_path         = target_tmp.path();
+		ro.context_len        = 64u;
+		ro.temperature        = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		RunStats sA, sB, sC;
+		CHECK(reng.generate(pA, 8u, sA, nullptr, &err) == 0 &&
+		      reng.generate(pB, 6u, sB, nullptr, &err) == 0 &&
+		      reng.generate(pC, 6u, sC, nullptr, &err) == 0, "ref spec generate");
+		refA = sA.generated_ids;
+		refB = sB.generated_ids;
+		refC = sC.generated_ids;
+	}
+
+	EngineOptions opts{};
+	opts.mode               = ExecMode::Speculative;
+	opts.draft_mode         = DraftMode::External;
+	opts.model_path         = target_tmp.path();
+	opts.draft_model_path   = draft_tmp.path();
+	opts.target_gpu         = tgt_gpu;
+	opts.draft_gpu          = GpuChoice::Cpu;
+	opts.draft_tokens       = 2u;
+	opts.context_len        = 64u;
+	opts.prefill_chunk      = 16u;
+	opts.temperature        = 0.0f;
+	opts.max_batch_size     = 4u;
+	opts.prefix_cache_slots = 4u;
+	opts.prefix_cache_mb    = 64u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	RunStats stA{}, stB{}, stC{};
+	bool doneA = false, doneB = false, doneC = false;
+
+	/* 1. Submit solo request A */
+	{
+		BatchSubmitItem itA{};
+		itA.req.prompt_ids = pA;
+		itA.req.max_tokens = 8u;
+		itA.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "A rc");
+			stA   = st;
+			doneA = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(itA)) == 0, "submit A");
+	}
+
+	/* Step 1 prefills A (solo spec eligible), step 2 runs 1 speculative round on slot 0 */
+	CHECK(eng.step_batch(&err), "step 1 (prefill A)");
+	CHECK(eng.batch_status().spec_mode_active, "spec_mode_active must be true for solo A");
+	CHECK(eng.step_batch(&err), "step 2 (spec round 1 on A)");
+	CHECK(!doneA && eng.batch_status().spec_mode_active, "A still solo spec after round 1");
+
+	/* 2. Inject concurrent request B mid-run -> must auto-switch to batched target decode! */
+	{
+		BatchSubmitItem itB{};
+		itB.req.prompt_ids = pB;
+		itB.req.max_tokens = 6u;
+		itB.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "B rc");
+			stB   = st;
+			doneB = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(itB)) == 0, "submit B");
+	}
+
+	bool saw_batched_non_spec = false;
+	uint32_t guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 256u) {
+		auto bs = eng.batch_status();
+		if (bs.active_slots >= 2u && !bs.spec_mode_active)
+			saw_batched_non_spec = true;
+	}
+	CHECK(doneA && doneB, "A and B must both finish");
+	CHECK(saw_batched_non_spec, "must observe concurrency>=2 with spec_mode_active==false");
+	CHECK(stA.spec_drafted > 0u, "A must have used speculative drafting before switch");
+	CHECK(stB.spec_drafted == 0u, "B must have run in batched target decode");
+	CHECK(stA.generated_ids == refA, "A greedy tokens must survive spec->batch transition identically");
+	CHECK(stB.generated_ids == refB, "B greedy tokens must match batch=1 target");
+
+	/* 3. Now idle: submit solo request C -> must auto-re-engage speculative decoding! */
+	{
+		BatchSubmitItem itC{};
+		itC.req.prompt_ids = pC;
+		itC.req.max_tokens = 6u;
+		itC.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "C rc");
+			stC   = st;
+			doneC = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(itC)) == 0, "submit C");
+	}
+	bool saw_resumed_spec = false;
+	guard = 0u;
+	while (eng.step_batch(&err) && guard++ < 256u) {
+		if (eng.batch_status().spec_mode_active)
+			saw_resumed_spec = true;
+	}
+	CHECK(doneC && saw_resumed_spec && stC.spec_drafted > 0u, "C must re-engage solo speculative mode");
+	CHECK(stC.generated_ids == refC, "C greedy tokens must match target");
+
+	std::printf("[PASS] option2_hybrid_speculative_autoswitch (%s): A_drafted=%llu B_drafted=%llu C_drafted=%llu\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(stA.spec_drafted),
+		    static_cast<unsigned long long>(stB.spec_drafted),
+		    static_cast<unsigned long long>(stC.spec_drafted));
+}
+
+/*
+ * Write a tiny Qwen35Moe GGUF with embedded nextn MTP layer whose target and MTP
+ * heads agree strongly on a deterministic non-trivial cycle while keeping non-zero
+ * attention/GDN weights so MTP KV refresh (n_accepted == K) and turn-end boundary_h
+ * snapshots are strictly verified against cold single-slot runs.
+ */
+std::string write_high_accept_mtp_model(uint32_t seed)
+{
+	std::mt19937 rng(seed);
+	constexpr uint32_t V = 48u, D = 32u, NH = 2u, NKV = 1u, HD = 16u;
+	constexpr uint32_t NE = 4u, TOPK = 2u, DFF_E = 16u, DFF_S = 16u;
+	constexpr uint32_t n_trunk = 2u;
+
+	MiniGgufWriter w;
+	w.add_str("general.architecture", "qwen35moe");
+	w.add_str("tokenizer.ggml.model", "gpt2");
+	w.add_u32("qwen35moe.vocab_size", V);
+	w.add_u32("qwen35moe.context_length", 64u);
+	w.add_u32("qwen35moe.embedding_length", D);
+	w.add_u32("qwen35moe.block_count", n_trunk + 1u);
+	w.add_u32("qwen35moe.attention.head_count", NH);
+	w.add_u32("qwen35moe.attention.head_count_kv", NKV);
+	w.add_u32("qwen35moe.attention.key_length", HD);
+	w.add_u32("qwen35moe.attention.value_length", HD);
+	w.add_u32("qwen35moe.full_attention_interval", 2u);
+	w.add_u32("qwen35moe.ssm.conv_kernel", 4u);
+	w.add_u32("qwen35moe.ssm.state_size", 8u);
+	w.add_u32("qwen35moe.ssm.group_count", 2u);
+	w.add_u32("qwen35moe.ssm.time_step_rank", 2u);
+	w.add_u32("qwen35moe.ssm.inner_size", 16u);
+	w.add_u32("qwen35moe.expert_count", NE);
+	w.add_u32("qwen35moe.expert_used_count", TOPK);
+	w.add_u32("qwen35moe.expert_feed_forward_length", DFF_E);
+	w.add_u32("qwen35moe.expert_shared_feed_forward_length", DFF_S);
+	w.add_u32("qwen35moe.nextn_predict_layers", 1u);
+	w.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen35moe.rope.freq_base", 10000.0f);
+	w.add_u32("qwen35moe.rope.dimension_count", HD);
+
+	std::vector<std::string> vocab(V);
+	for (uint32_t i = 0u; i < V; i++)
+		vocab[i] = "t" + std::to_string(i);
+	vocab[1] = "<|im_end|>";
+	w.add_str_arr("tokenizer.ggml.tokens", vocab);
+	w.add_u32("tokenizer.ggml.eos_token_id", 1u);
+
+	/* Strong 4-token cycle (5->6->7->8->5) in dims 0..3 so target & MTP agree (n_accepted == K),
+	 * plus small non-zero residual perturbation so KV & boundary_h errors show up in logits. */
+	std::vector<float> emb = rvec(rng, V * D, 0.05f);
+	std::vector<float> out = rvec(rng, V * D, 0.05f);
+	for (uint32_t t = 0u; t < V; t++) {
+		uint32_t c = (t >= 5u && t <= 8u) ? (t - 5u) : 0u;
+		emb[t * D + c] = 2.0f;
+	}
+	out[6u * D + 0u] = 6.0f; /* 5 -> 6 */
+	out[7u * D + 1u] = 6.0f; /* 6 -> 7 */
+	out[8u * D + 2u] = 6.0f; /* 7 -> 8 */
+	out[5u * D + 3u] = 6.0f; /* 8 -> 5 */
+
+	w.add_f32_tensor("token_embd.weight", {D, V}, emb);
+	w.add_f32_tensor("output_norm.weight", {D}, nvec(rng, D));
+	w.add_f32_tensor("output.weight", {D, V}, out);
+
+	const float s = 0.03f; /* small non-zero layer weights preserve cycle while making KV matter */
+	for (uint32_t l = 0u; l < n_trunk + 1u; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_f32_tensor(p + "attn_norm.weight", {D}, nvec(rng, D));
+		w.add_f32_tensor(p + "post_attention_norm.weight", {D}, nvec(rng, D));
+		const bool is_lin = (l < n_trunk) && ((l + 1u) % 2u != 0u);
+		if (is_lin) {
+			const uint32_t qkv = 48u, ssm_in = 16u, nv = 2u;
+			w.add_f32_tensor(p + "attn_qkv.weight", {D, qkv}, rvec(rng, D * qkv, s));
+			w.add_f32_tensor(p + "attn_gate.weight", {D, ssm_in}, rvec(rng, D * ssm_in, s));
+			w.add_f32_tensor(p + "ssm_alpha.weight", {D, nv}, rvec(rng, D * nv, s));
+			w.add_f32_tensor(p + "ssm_beta.weight", {D, nv}, rvec(rng, D * nv, s));
+			w.add_f32_tensor(p + "ssm_conv1d.weight", {4u, qkv}, rvec(rng, 4u * qkv, s));
+			w.add_f32_tensor(p + "ssm_dt.bias", {nv}, rvec(rng, nv, 0.1f));
+			w.add_f32_tensor(p + "ssm_a", {nv}, {-0.5f, -0.4f});
+			w.add_f32_tensor(p + "ssm_norm.weight", {8u}, nvec(rng, 8u));
+			w.add_f32_tensor(p + "ssm_out.weight", {ssm_in, D}, rvec(rng, ssm_in * D, s));
+		} else {
+			w.add_f32_tensor(p + "attn_q_norm.weight", {HD}, nvec(rng, HD));
+			w.add_f32_tensor(p + "attn_k_norm.weight", {HD}, nvec(rng, HD));
+			w.add_f32_tensor(p + "attn_q.weight", {D, 2u * NH * HD}, rvec(rng, D * 2u * NH * HD, s));
+			w.add_f32_tensor(p + "attn_k.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
+			w.add_f32_tensor(p + "attn_v.weight", {D, NKV * HD}, rvec(rng, D * NKV * HD, s));
+			w.add_f32_tensor(p + "attn_output.weight", {NH * HD, D}, rvec(rng, NH * HD * D, s));
+		}
+		if (l == n_trunk) {
+			/* eh_proj: [2*D, D] -> copy e_norm (first D cols) + 0.15*h_norm (second D cols) */
+			std::vector<float> eh(2u * D * D, 0.0f);
+			for (uint32_t i = 0u; i < D; i++) {
+				eh[i * (2u * D) + i]      = 1.0f;
+				eh[i * (2u * D) + D + i]  = 0.15f;
+			}
+			w.add_f32_tensor(p + "nextn.eh_proj.weight", {2u * D, D}, eh);
+			w.add_f32_tensor(p + "nextn.enorm.weight", {D}, nvec(rng, D));
+			w.add_f32_tensor(p + "nextn.hnorm.weight", {D}, nvec(rng, D));
+			w.add_f32_tensor(p + "nextn.shared_head_norm.weight", {D}, nvec(rng, D));
+		}
+		w.add_f32_tensor(p + "ffn_gate_inp.weight", {D, NE}, rvec(rng, D * NE, 0.25f));
+		w.add_f32_tensor(p + "ffn_gate_exps.weight", {D, DFF_E, NE}, rvec(rng, D * DFF_E * NE, s));
+		w.add_f32_tensor(p + "ffn_up_exps.weight", {D, DFF_E, NE}, rvec(rng, D * DFF_E * NE, s));
+		w.add_f32_tensor(p + "ffn_down_exps.weight", {DFF_E, D, NE}, rvec(rng, DFF_E * D * NE, s));
+		w.add_f32_tensor(p + "ffn_gate_inp_shexp.weight", {D}, rvec(rng, D, 0.2f));
+		w.add_f32_tensor(p + "ffn_gate_shexp.weight", {D, DFF_S}, rvec(rng, D * DFF_S, s));
+		w.add_f32_tensor(p + "ffn_up_shexp.weight", {D, DFF_S}, rvec(rng, D * DFF_S, s));
+		w.add_f32_tensor(p + "ffn_down_shexp.weight", {DFF_S, D}, rvec(rng, DFF_S * D, s));
+	}
+
+	std::string path = "/tmp/cinder_batch_mtp_" + std::to_string(seed) + "_" +
+			   std::to_string(getpid()) + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+void test_option2_native_mtp_and_prefix_cache(bool cpu_only)
+{
+	ScopedTempFile tmp(write_high_accept_mtp_model(950u));
+	const GpuChoice gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+
+	EngineOptions opts{};
+	opts.mode               = ExecMode::Speculative;
+	opts.draft_mode         = DraftMode::Mtp;
+	opts.model_path         = tmp.path();
+	opts.target_gpu         = gpu;
+	opts.draft_gpu          = gpu;
+	opts.draft_tokens       = 2u;
+	opts.wire_f32           = true;
+	opts.context_len        = 64u;
+	opts.prefill_chunk      = 3u;
+	opts.temperature        = 0.0f;
+	opts.dump_logits        = true;
+	opts.max_batch_size     = 4u;
+	opts.prefix_cache_slots = 8u;
+	opts.prefix_cache_mb    = 64u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	auto run_batch_solo = [&](const std::vector<int32_t> &prompt, uint32_t max_toks,
+				  uint32_t ckpt_pos, RunStats &out_st) {
+		bool done = false;
+		int rc_out = -1;
+		BatchSubmitItem item{};
+		item.req.prompt_ids            = prompt;
+		item.req.max_tokens            = max_toks;
+		item.req.prefix_checkpoint_pos = ckpt_pos;
+		item.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			rc_out = rc;
+			out_st = st;
+			done   = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "mtp submit solo");
+		uint32_t g = 0u;
+		while (eng.step_batch(&err) && g++ < 256u) {}
+		CHECK(done && rc_out == 0 && g < 256u, "mtp solo finished cleanly");
+	};
+
+	/* 1. Solo multi-round MTP with K=2 hitting n_accepted == K, saving sys + turn-end checkpoints */
+	const std::vector<int32_t> turn1_prompt = {3, 4, 5, 6, 7, 8};
+	RunStats st1{};
+	run_batch_solo(turn1_prompt, 8u, 3u, st1);
+	CHECK(st1.spec_rounds >= 2u && st1.spec_accepted == st1.spec_drafted && st1.spec_accepted >= 4u,
+	      "MTP solo must hit multi-round n_accepted == K");
+
+	/* Cold DualGpuEngine::generate() reference for turn 1 */
+	RunStats ref1{};
+	{
+		EngineOptions ro = opts;
+		ro.max_batch_size     = 1u;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		CHECK(reng.generate(turn1_prompt, 8u, ref1, nullptr, &err) == 0, err.c_str());
+	}
+	CHECK(st1.generated_ids == ref1.generated_ids, "MTP batcher solo tokens must match generate()");
+	CHECK(st1.spec_drafted == ref1.spec_drafted && st1.spec_accepted == ref1.spec_accepted,
+	      "MTP batcher solo draft/accept counts must match generate()");
+	float err1 = 0.0f;
+	CHECK(compare_logits_finite(st1.last_logits.data(), ref1.last_logits.data(),
+				    eng.config().vocab_size, err1) && err1 < 1e-4f,
+	      "MTP batcher solo logits diverged from generate()");
+
+	/* 2. Turn 2 extends Turn 1's turn-end checkpoint -> verifies cur_mtp_h_offset & MTP KV refresh! */
+	std::vector<int32_t> turn2_prompt = turn1_prompt;
+	for (size_t i = 0u; i + 1u < st1.generated_ids.size(); i++)
+		turn2_prompt.push_back(st1.generated_ids[i]);
+	turn2_prompt.push_back(5);
+	turn2_prompt.push_back(6);
+
+	RunStats st2_hit{}, st2_cold{};
+	run_batch_solo(turn2_prompt, 6u, 0u, st2_hit);
+	CHECK(st2_hit.prefix_cache_hit && st2_hit.cached_prompt_tokens == turn2_prompt.size() - 2u,
+	      "MTP turn-end PrefixCache hit expected");
+
+	/* Compare Turn 2 cached hit against cold single-slot run */
+	{
+		EngineOptions ro = opts;
+		ro.max_batch_size     = 1u;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		CHECK(reng.generate(turn2_prompt, 6u, st2_cold, nullptr, &err) == 0, err.c_str());
+	}
+	CHECK(st2_hit.generated_ids == st2_cold.generated_ids &&
+	      st2_hit.spec_drafted == st2_cold.spec_drafted &&
+	      st2_hit.spec_accepted == st2_cold.spec_accepted,
+	      "MTP turn-end PrefixCache hit must match cold run identically");
+	float err2 = 0.0f;
+	CHECK(compare_logits_finite(st2_hit.last_logits.data(), st2_cold.last_logits.data(),
+				    eng.config().vocab_size, err2) && err2 < 1e-4f,
+	      "MTP turn-end PrefixCache hit logits diverged from cold run");
+
+	/* 3. Concurrent batch (2 requests sharing Turn 1's sys checkpoint at pos=3) ->
+	 *    must transition cleanly to batched target decode AND NOT poison PrefixCache secondary_snap! */
+	RunStats stB0{}, stB1{};
+	bool doneB0 = false, doneB1 = false;
+	const std::vector<int32_t> pB0 = {3, 4, 5, 11, 12};
+	const std::vector<int32_t> pB1 = {3, 4, 5, 13, 14};
+	{
+		BatchSubmitItem it0{}, it1{};
+		it0.req.prompt_ids            = pB0;
+		it0.req.max_tokens            = 6u;
+		it0.req.prefix_checkpoint_pos = 3u; /* re-inserts same sys key with empty secondary_snap! */
+		it0.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "MTP batch 0 rc");
+			stB0 = st; doneB0 = true;
+		};
+		it1.req.prompt_ids = pB1;
+		it1.req.max_tokens = 6u;
+		it1.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "MTP batch 1 rc");
+			stB1 = st; doneB1 = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it0)) == 0 &&
+		      eng.submit_batch_request(std::move(it1)) == 0, "MTP concurrent submit");
+	}
+	bool saw_batched = false;
+	uint32_t g = 0u;
+	while (eng.step_batch(&err) && g++ < 256u) {
+		auto bs = eng.batch_status();
+		if (bs.active_slots >= 2u && !bs.spec_mode_active)
+			saw_batched = true;
+	}
+	CHECK(doneB0 && doneB1 && saw_batched, "MTP concurrent batch must complete");
+	CHECK(stB0.spec_drafted == 0u && stB1.spec_drafted == 0u, "concurrent batch runs target decode");
+
+	/* 4. Resume solo MTP using the sys prefix {3,4,5} -> MUST STILL hit PrefixCache (not poisoned!) */
+	const std::vector<int32_t> pResume = {3, 4, 5, 15, 16};
+	RunStats stRes{}, stResCold{};
+	run_batch_solo(pResume, 6u, 0u, stRes);
+	CHECK(stRes.spec_drafted > 0u && stRes.spec_accepted == stRes.spec_drafted,
+	      "MTP solo resume must re-engage speculative drafting");
+	CHECK(stRes.prefix_cache_hit && stRes.cached_prompt_tokens == 3u,
+	      "MTP sys checkpoint must survive concurrent target-only re-insert without poisoning");
+	{
+		EngineOptions ro = opts;
+		ro.max_batch_size     = 1u;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		CHECK(reng.generate(pResume, 6u, stResCold, nullptr, &err) == 0, err.c_str());
+	}
+	CHECK(stRes.generated_ids == stResCold.generated_ids &&
+	      stRes.spec_drafted == stResCold.spec_drafted &&
+	      stRes.spec_accepted == stResCold.spec_accepted,
+	      "MTP resumed solo run must match cold reference");
+
+	std::printf("[PASS] option2_native_mtp_and_prefix_cache (%s): acc=%llu/%llu err1=%.3e err2=%.3e\n",
+		    cpu_only ? "cpu" : "metal",
+		    static_cast<unsigned long long>(st1.spec_accepted),
+		    static_cast<unsigned long long>(st1.spec_drafted), err1, err2);
+}
+
+void test_batcher_sampling_and_boundaries(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 960u));
+	const ExecMode single_mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	EngineOptions opts{};
+	opts.mode               = single_mode;
+	opts.model_path         = tmp.path();
+	opts.context_len        = 16u;
+	opts.prefill_chunk      = 4u;
+	opts.temperature        = 0.0f;
+	opts.max_batch_size     = 4u;
+	opts.prefix_cache_slots = 4u;
+	opts.prefix_cache_mb    = 64u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	const std::vector<int32_t> prompt = {3, 7, 11, 15};
+
+	auto submit_and_drain = [&](GenerateRequest req, RunStats &out_st, int &out_rc,
+				    std::string &emitted_text) {
+		bool done = false;
+		out_rc = -1;
+		emitted_text.clear();
+		BatchSubmitItem item{};
+		item.req = std::move(req);
+		item.on_token = [&](int32_t, const std::string &piece) { emitted_text.append(piece); };
+		item.on_done  = [&](int rc, const RunStats &st, const std::string &) {
+			out_rc = rc;
+			out_st = st;
+			done   = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "edge submit");
+		uint32_t g = 0u;
+		while (eng.step_batch(&err) && g++ < 256u) {}
+		CHECK(done && g < 256u, "edge drain");
+	};
+
+	/* 1. Greedy baseline vs subnormal temperature = 1e-40 & NaN temperature */
+	RunStats st_greedy{}, st_subnorm{}, st_nan{};
+	int rc_g = -1, rc_s = -1, rc_n = -1;
+	std::string txt_g, txt_s, txt_n;
+	{
+		GenerateRequest r{};
+		r.prompt_ids  = prompt;
+		r.max_tokens  = 5u;
+		r.temperature = 0.0f;
+		submit_and_drain(r, st_greedy, rc_g, txt_g);
+		CHECK(rc_g == 0 && st_greedy.generated_tokens == 5u, "greedy baseline");
+
+		r.temperature = 1e-40f;
+		submit_and_drain(r, st_subnorm, rc_s, txt_s);
+		CHECK(rc_s == 0 && st_subnorm.generated_ids == st_greedy.generated_ids,
+		      "subnormal temperature 1e-40 must match greedy without NaN/inversion");
+
+		r.temperature = std::numeric_limits<float>::quiet_NaN();
+		submit_and_drain(r, st_nan, rc_n, txt_n);
+		CHECK(rc_n == 0 && st_nan.generated_ids == st_greedy.generated_ids,
+		      "NaN temperature must safely fall back to greedy");
+	}
+
+	/* 2. StopSequenceFilter match sets stopped_by_sequence & matched_stop */
+	{
+		std::string stop_seq = eng.tokenizer().decode_token(st_greedy.generated_ids[1]);
+		GenerateRequest r{};
+		r.prompt_ids   = prompt;
+		r.max_tokens   = 5u;
+		r.stop_strings = {stop_seq};
+		RunStats st_stop{};
+		int rc_stop = -1;
+		std::string txt_stop;
+		submit_and_drain(r, st_stop, rc_stop, txt_stop);
+		CHECK(rc_stop == 0 && st_stop.stopped_by_sequence &&
+		      st_stop.matched_stop == stop_seq && !st_stop.cancelled &&
+		      st_stop.generated_tokens == 2u,
+		      "StopSequenceFilter must stop cleanly at matched stop string");
+		CHECK(txt_stop.find(stop_seq) == std::string::npos,
+		      "emitted text must not contain matched stop string");
+	}
+
+	/* 3. max_tokens == 0 completes cleanly with 0 generated tokens */
+	{
+		GenerateRequest r{};
+		r.prompt_ids = {2, 4, 6};
+		r.max_tokens = 0u;
+		RunStats st0{};
+		int rc0 = -1;
+		std::string txt0;
+		submit_and_drain(r, st0, rc0, txt0);
+		CHECK(rc0 == 0 && st0.generated_tokens == 0u && txt0.empty(),
+		      "max_tokens == 0 must complete cleanly with 0 tokens");
+	}
+
+	/* 4. prompt_len == context_len (16 == 16): must complete with 1st sampled token, no OOB,
+	 *    and NOT cache a full-context entry in PrefixCache! */
+	{
+		eng.clear_prefix_cache();
+		GenerateRequest r{};
+		r.prompt_ids.assign(16u, 3);
+		r.max_tokens = 5u;
+		RunStats st_full{};
+		int rc_full = -1;
+		std::string txt_full;
+		submit_and_drain(r, st_full, rc_full, txt_full);
+		CHECK(rc_full == 0 && st_full.generated_tokens == 1u,
+		      "prompt_len == context_len must emit first sampled token and stop cleanly");
+		CHECK(eng.prefix_cache_stats().entries == 0u,
+		      "prompt_len == context_len must not be cached in PrefixCache");
+	}
+
+	/* 5. Stochastic top_k/top_p multi-slot parity with independent per-slot seeds */
+	{
+		const std::vector<std::vector<int32_t>> sprompts = {
+			{3, 7, 11},
+			{3, 7, 11},       /* identical prompt, distinct seed -> verifies per-slot RNG isolation */
+			{5, 13, 19, 23},
+			{2, 4, 6, 8, 10},
+		};
+		const uint64_t seeds[4] = {101u, 202u, 303u, 404u};
+		constexpr float    kTemp = 0.85f;
+		constexpr int32_t  kTopK = 12;
+		constexpr float    kTopP = 0.90f;
+		constexpr uint32_t kGen  = 6u;
+
+		/* Ground-truth independent single-slot stochastic runs */
+		std::vector<std::vector<int32_t>> ref_stoch(4u);
+		{
+			EngineOptions ro = opts;
+			ro.max_batch_size     = 1u;
+			ro.prefix_cache_slots = 0u;
+			DualGpuEngine reng;
+			CHECK(reng.init(ro, &err) == 0, err.c_str());
+			for (size_t i = 0u; i < 4u; i++) {
+				GenerateRequest gr{};
+				gr.prompt_ids  = sprompts[i];
+				gr.max_tokens  = kGen;
+				gr.temperature = kTemp;
+				gr.top_k       = kTopK;
+				gr.top_p       = kTopP;
+				gr.seed        = seeds[i];
+				gr.has_seed    = true;
+				RunStats rst{};
+				CHECK(reng.generate(gr, rst, nullptr, &err) == 0, err.c_str());
+				ref_stoch[i] = rst.generated_ids;
+			}
+		}
+
+		eng.clear_prefix_cache();
+		std::vector<std::vector<int32_t>> got_stoch(4u);
+		std::vector<bool> done_s(4u, false);
+		std::vector<int> rcs_s(4u, -1);
+		for (size_t i = 0u; i < 4u; i++) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids  = sprompts[i];
+			item.req.max_tokens  = kGen;
+			item.req.temperature = kTemp;
+			item.req.top_k       = kTopK;
+			item.req.top_p       = kTopP;
+			item.req.seed        = seeds[i];
+			item.req.has_seed    = true;
+			item.on_done = [&, i](int rc, const RunStats &st, const std::string &) {
+				rcs_s[i]     = rc;
+				got_stoch[i] = st.generated_ids;
+				done_s[i]    = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0, "stoch batch submit");
+		}
+		uint32_t g = 0u;
+		while (eng.step_batch(&err) && g++ < 256u) {}
+		CHECK(g < 256u, "stoch batch drain");
+		for (size_t i = 0u; i < 4u; i++) {
+			CHECK(done_s[i] && rcs_s[i] == 0, "stoch batch item rc");
+			CHECK(got_stoch[i] == ref_stoch[i],
+			      "stochastic top_k/top_p batched tokens must match independent per-slot seeded ref");
+		}
+		CHECK(got_stoch[0] != got_stoch[1],
+		      "distinct per-slot seeds on identical prompt must produce independent stochastic draws");
+	}
+
+	std::printf("[PASS] batcher_sampling_and_boundaries (%s): subnorm/NaN/stop/max0/full-ctx/stoch-seeds ok\n",
+		    cpu_only ? "cpu" : "metal");
+}
+
+void test_option2_concurrent_submit_waiters_and_cancel_all(bool cpu_only)
+{
+	ScopedTempFile target_tmp(write_tiny_model(ArchKind::Qwen35, 970u));
+	ScopedTempFile draft_tmp(write_tiny_model(ArchKind::Qwen35, 971u));
+	const GpuChoice tgt_gpu = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	const ExecMode single_mode = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+
+	const std::vector<int32_t> pA = {3, 7, 11, 15};
+	std::vector<int32_t> refA;
+	{
+		EngineOptions ro{};
+		ro.mode               = single_mode;
+		ro.model_path         = target_tmp.path();
+		ro.context_len        = 64u;
+		ro.temperature        = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		std::string err;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		RunStats sA;
+		CHECK(reng.generate(pA, 8u, sA, nullptr, &err) == 0, err.c_str());
+		refA = sA.generated_ids;
+	}
+
+	EngineOptions opts{};
+	opts.mode               = ExecMode::Speculative;
+	opts.draft_mode         = DraftMode::External;
+	opts.model_path         = target_tmp.path();
+	opts.draft_model_path   = draft_tmp.path();
+	opts.target_gpu         = tgt_gpu;
+	opts.draft_gpu          = GpuChoice::Cpu;
+	opts.draft_tokens       = 2u;
+	opts.context_len        = 64u;
+	opts.prefill_chunk      = 16u;
+	opts.temperature        = 0.0f;
+	opts.max_batch_size     = 2u;
+	opts.prefix_cache_slots = 0u;
+
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+
+	/* 1. External waiter arrives while slot 0 is Decoding in solo spec mode ->
+	 *    step_batch(&err, has_external_waiters=true) must disable recurrent_history_mode
+	 *    and fall through to target decode cleanly with exact greedy parity! */
+	{
+		RunStats stA{};
+		bool doneA = false;
+		BatchSubmitItem itA{};
+		itA.req.prompt_ids = pA;
+		itA.req.max_tokens = 8u;
+		itA.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "ext-waiter A rc");
+			stA = st; doneA = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(itA)) == 0, "ext-waiter submit A");
+		CHECK(eng.step_batch(&err, false), "prefill A");
+		CHECK(eng.batch_status().spec_mode_active, "A solo spec before external waiter");
+		CHECK(eng.step_batch(&err, false), "spec round 1 on A");
+		CHECK(!doneA && eng.batch_status().spec_mode_active, "A still solo spec");
+
+		/* Now signal has_external_waiters=true even though pending_ is empty */
+		CHECK(eng.step_batch(&err, true), "step with external waiter");
+		CHECK(!eng.batch_status().spec_mode_active, "spec_mode_active must turn off on external waiter");
+		uint32_t g = 0u;
+		while (eng.step_batch(&err, false) && g++ < 128u) {}
+		CHECK(doneA && stA.generated_ids == refA,
+		      "A greedy tokens must match target after external-waiter transition");
+	}
+
+	/* 2. Concurrent submit() + cancel_all() stress while stepping -> zero hangs/leaks */
+	{
+		constexpr int kItems = 12;
+		std::atomic<int> done_count{0};
+		std::atomic<bool> producer_done{false};
+		std::thread producer([&]() {
+			for (int i = 0; i < kItems; i++) {
+				BatchSubmitItem it{};
+				it.req.prompt_ids = {3 + (i % 5), 7, 11};
+				it.req.max_tokens = 8u;
+				it.on_done = [&](int, const RunStats &, const std::string &) {
+					done_count.fetch_add(1, std::memory_order_relaxed);
+				};
+				(void)eng.submit_batch_request(std::move(it));
+				if (i == 3 || i == 8)
+					eng.cancel_all_batch_requests();
+				usleep(300);
+			}
+			producer_done.store(true, std::memory_order_release);
+		});
+
+		uint32_t g = 0u;
+		while ((!producer_done.load(std::memory_order_acquire) ||
+			done_count.load(std::memory_order_relaxed) < kItems) && g++ < 2000u) {
+			if (!eng.step_batch(&err, false))
+				usleep(200);
+		}
+		producer.join();
+		CHECK(done_count.load(std::memory_order_relaxed) == kItems,
+		      "every submitted item must invoke on_done across concurrent submit/cancel_all");
+	}
+
+	/* 3. Subsequent clean solo request must re-engage spec & match refA identically
+	 *    (proving recurrent_history_mode was never leaked!) */
+	{
+		RunStats stPost{};
+		bool donePost = false;
+		BatchSubmitItem it{};
+		it.req.prompt_ids = pA;
+		it.req.max_tokens = 8u;
+		it.on_done = [&](int rc, const RunStats &st, const std::string &) {
+			CHECK(rc == 0, "post-stress A rc");
+			stPost = st; donePost = true;
+		};
+		CHECK(eng.submit_batch_request(std::move(it)) == 0, "post-stress submit");
+		uint32_t g = 0u;
+		while (eng.step_batch(&err, false) && g++ < 128u) {}
+		CHECK(donePost && stPost.spec_drafted > 0u && stPost.generated_ids == refA,
+		      "post-stress solo spec must re-engage cleanly with exact greedy parity");
+	}
+
+	std::printf("[PASS] option2_concurrent_submit_waiters_and_cancel_all (%s)\n",
+		    cpu_only ? "cpu" : "metal");
+}
+
+void test_sampling_edge_cases()
+{
+	const float kNan  = std::numeric_limits<float>::quiet_NaN();
+	const float kPInf = std::numeric_limits<float>::infinity();
+	const float kNInf = -std::numeric_limits<float>::infinity();
+
+	/* 1. Temperature predicate */
+	CHECK(!is_stochastic_temperature(0.0f) && !is_stochastic_temperature(-1.0f) &&
+	      !is_stochastic_temperature(kNan) && !is_stochastic_temperature(kPInf) &&
+	      !is_stochastic_temperature(kNInf),
+	      "non-positive / non-finite temperatures must not be stochastic");
+	CHECK(is_stochastic_temperature(1e-40f) && is_stochastic_temperature(0.8f),
+	      "positive finite temperatures must be stochastic");
+
+	/* 2. Null pointer and zero vocab safety */
+	std::vector<float> probs;
+	std::mt19937_64 rng(42u);
+	EngineOptions opts{};
+	opts.temperature = 1.0f;
+	opts.top_k       = 0u;
+	opts.top_p       = 1.0f;
+	CHECK(argmax_token(nullptr, 4u) == 0 && argmax_token(nullptr, 0u) == 0,
+	      "argmax_token null/zero safety");
+	build_filtered_probs(nullptr, 4u, 1.0f, 0u, 1.0f, probs);
+	CHECK(probs.size() == 4u && probs[0] == 0.0f && probs[3] == 0.0f,
+	      "build_filtered_probs(nullptr) must zero probs safely");
+	const float fin4[4] = {1.0f, 5.0f, 2.0f, 3.0f};
+	build_filtered_probs(fin4, 0u, 1.0f, 0u, 1.0f, probs);
+	CHECK(probs.empty(), "build_filtered_probs(vocab=0) must return empty");
+	CHECK(sample_token(nullptr, 4u, opts, rng, &probs) == 0 &&
+	      probs.size() == 4u && probs[0] == 0.0f,
+	      "sample_token(nullptr) must return 0 with zero probs");
+
+	/* 3. NaN / +Inf / -Inf temperatures fall back to greedy argmax */
+	const float bad_temps[5] = {kNan, kPInf, kNInf, 0.0f, -0.5f};
+	for (float t : bad_temps) {
+		build_filtered_probs(fin4, 4u, t, 0u, 1.0f, probs);
+		CHECK(probs.size() == 4u && probs[1] == 1.0f &&
+		      probs[0] == 0.0f && probs[2] == 0.0f && probs[3] == 0.0f,
+		      "non-stochastic temperature must place mass 1.0 on argmax");
+		opts.temperature = t;
+		CHECK(sample_token(fin4, 4u, opts, rng) == 1,
+		      "sample_token with non-stochastic temperature must return argmax");
+	}
+
+	/* 4. +Inf mixed with finite logits must NOT invert to finite logits */
+	{
+		const float mixed_inf[2] = {-1e30f, kPInf};
+		CHECK(argmax_token(mixed_inf, 2u) == 1, "argmax of {-1e30, +Inf} must be 1");
+		build_filtered_probs(mixed_inf, 2u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs.size() == 2u && probs[0] == 0.0f && probs[1] == 1.0f,
+		      "build_filtered_probs({-1e30, +Inf}) must put mass 1.0 on +Inf entry");
+		opts.temperature = 1.0f;
+		opts.top_k       = 0u;
+		opts.top_p       = 1.0f;
+		for (int i = 0; i < 8; i++)
+			CHECK(sample_token(mixed_inf, 2u, opts, rng) == 1,
+			      "sample_token({-1e30, +Inf}) must always pick +Inf");
+	}
+	{
+		const float multi_inf[4] = {kPInf, 1.0f, kPInf, kNInf};
+		build_filtered_probs(multi_inf, 4u, 1.0f, 0u, 1.0f, probs);
+		CHECK(std::fabs(probs[0] - 0.5f) < 1e-6f && probs[1] == 0.0f &&
+		      std::fabs(probs[2] - 0.5f) < 1e-6f && probs[3] == 0.0f,
+		      "multiple +Inf logits must receive uniform mass");
+		build_filtered_probs(multi_inf, 4u, 1.0f, 1u, 1.0f, probs);
+		CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f && probs[3] == 0.0f,
+		      "multiple +Inf with top_k=1 must keep lowest-index +Inf");
+	}
+
+	/* 5. All -Inf and all NaN logits fall back safely to index 0 */
+	{
+		const float all_ninf[3] = {kNInf, kNInf, kNInf};
+		build_filtered_probs(all_ninf, 3u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "all -Inf logits must fall back to index 0");
+
+		const float all_nan[3] = {kNan, kNan, kNan};
+		build_filtered_probs(all_nan, 3u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs[0] == 1.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "all NaN logits must fall back to index 0");
+
+		const float nan_mix[3] = {kNan, kNInf, 2.0f};
+		build_filtered_probs(nan_mix, 3u, 1.0f, 0u, 1.0f, probs);
+		CHECK(probs[0] == 0.0f && probs[1] == 0.0f && probs[2] == 1.0f,
+		      "NaN/-Inf/finite mix must isolate finite entry");
+	}
+
+	/* 6. top_k, top_p, and subnormal temperature boundaries */
+	{
+		const float asc[4] = {0.0f, 1.0f, 2.0f, 3.0f};
+		build_filtered_probs(asc, 4u, 1.0f, 1u, 1.0f, probs);
+		CHECK(probs[3] == 1.0f && probs[0] == 0.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "top_k=1 must select argmax");
+
+		build_filtered_probs(asc, 4u, 1.0f, 2u, 1.0f, probs);
+		CHECK(probs[0] == 0.0f && probs[1] == 0.0f && probs[2] > 0.0f && probs[3] > probs[2] &&
+		      std::fabs((probs[2] + probs[3]) - 1.0f) < 1e-6f,
+		      "top_k=2 must keep top 2 normalized");
+
+		build_filtered_probs(asc, 4u, 1.0f, 0u, 1e-6f, probs);
+		CHECK(probs[3] == 1.0f && probs[2] == 0.0f,
+		      "tiny top_p must keep at least top-1 token");
+
+		for (float tp : {kNan, -1.0f, 2.0f}) {
+			build_filtered_probs(asc, 4u, 1.0f, 0u, tp, probs);
+			float s = probs[0] + probs[1] + probs[2] + probs[3];
+			CHECK(std::fabs(s - 1.0f) < 1e-6f && probs[0] > 0.0f && probs[3] > probs[2],
+			      "out-of-range/NaN top_p must keep full normalized distribution");
+		}
+
+		build_filtered_probs(asc, 4u, 1e-40f, 0u, 1.0f, probs);
+		CHECK(probs[3] == 1.0f && probs[0] == 0.0f && probs[1] == 0.0f && probs[2] == 0.0f,
+		      "subnormal temperature 1e-40 must concentrate mass on argmax without inversion");
+	}
+
+	std::printf("[PASS] sampling_edge_cases: temps/null/+Inf/NaN/-Inf/top_k/top_p/subnormal ok\n");
+}
 
 } /* namespace */
 
 int main()
 {
+	test_sampling_edge_cases();
 	test_base_contract_defaults();
 	test_arch_cpu(ArchKind::Qwen3,     "cpu qwen3");
 	test_arch_cpu(ArchKind::Qwen35,    "cpu qwen35");
@@ -2443,6 +3466,13 @@ int main()
 	test_cpu_qwen4exp_snapshot_and_chunked_prefill();
 	test_cpu_snapshot_prefix_truncation_and_nonzero_capture();
 	test_cpu_negative_and_recurrent_history_isolation();
+
+	/* Always run ContinuousBatcher + Option 2 tests on CPU (including under ASan/UBSan!) */
+	test_continuous_batcher_modes_and_cancel(/*cpu_only=*/true);
+	test_option2_hybrid_speculative_autoswitch(/*cpu_only=*/true);
+	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/true);
+	test_batcher_sampling_and_boundaries(/*cpu_only=*/true);
+	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/true);
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	cinder_metal_ctx_t *mctx = nullptr;
@@ -2462,6 +3492,11 @@ int main()
 	test_metal_conv_k_head_dim_quant_and_realloc(mctx);
 	test_metal_expert_split_fp16_qwen4exp_and_edges(mctx);
 	cinder_metal_ctx_destroy(mctx);
+	test_continuous_batcher_modes_and_cancel(/*cpu_only=*/false);
+	test_option2_hybrid_speculative_autoswitch(/*cpu_only=*/false);
+	test_option2_native_mtp_and_prefix_cache(/*cpu_only=*/false);
+	test_batcher_sampling_and_boundaries(/*cpu_only=*/false);
+	test_option2_concurrent_submit_waiters_and_cancel_all(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {

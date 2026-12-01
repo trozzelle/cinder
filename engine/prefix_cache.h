@@ -55,7 +55,8 @@ public:
 	std::shared_ptr<const PrefixCacheEntry> find_best_match(
 		const std::vector<int32_t> &prompt_ids,
 		bool is_hybrid,
-		uint32_t &out_match_len);
+		uint32_t &out_match_len,
+		bool require_secondary = false);
 
 	void record_hit(const std::shared_ptr<const PrefixCacheEntry> &entry,
 			uint32_t saved_tokens);

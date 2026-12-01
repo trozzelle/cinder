@@ -82,6 +82,10 @@ _Avoid_: Weight loader helper, format wrapper
 The bounded LRU host-RAM snapshot cache (`engine/prefix_cache.h/.cpp`) storing serialized `StateSnapshot`s (KV + Gated DeltaNet + PLE + QSA + MTP state) across all execution modes (`0`-byte DART pressure), supporting exact-boundary reuse for hybrid recurrent models and partial-prefix reuse for pure-attention models.
 _Avoid_: KV cache pool, prompt cache hack
 
+**ContinuousBatcher**:
+The Stage 2b.3b iteration-level multi-request scheduler (`engine/batch_scheduler.h/.cpp`) driving contiguous multi-slot `[max_slots, ...]` `ComputeBackend` state (`1..16` slots) with chunked prefill interleaving, per-slot `PrefixCache` capture/restore, mid-stream disconnect cancellation, and Option 2 hybrid speculative auto-switch (solo zero-replay external/MTP speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2` and resumes automatically on the next solo request once idle). PagedAttention block tables remain a future orthogonal optimization behind the same `ComputeBackend` seam.
+_Avoid_: Request queue loop, static batcher
+
 **`cinder-stat`**:
 The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
 _Avoid_: GPU monitor, metrics tool

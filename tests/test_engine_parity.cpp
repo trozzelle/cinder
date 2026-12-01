@@ -2557,6 +2557,62 @@ static void test_auto_placement_and_invalidation()
 
 		std::printf("[PASS] resolve_split_layer/resolve_hip_experts (fwd=%u/%u rev=%u/%u exp_rev_tight=%u)\n",
 			    sp_fwd, sp_tight_fwd, sp_rev, sp_tight_rev, w_rev_tight);
+
+		/* Multi-slot VRAM scaling (max_batch_size = 1 vs 4 vs 8) */
+		EngineOptions ms_fwd = opt_fwd;
+		ms_fwd.hip_vram_budget_gb = 3.0f; /* 2.70 GB budget; 1-slot KV @ 8192 = 128 MiB/layer */
+		ms_fwd.context_len        = 8192u;
+		ms_fwd.max_batch_size     = 1u;
+		const uint32_t sp_b1 = resolve_split_layer(g, big_cfg, ms_fwd);
+		ms_fwd.max_batch_size = 4u;
+		const uint32_t sp_b4 = resolve_split_layer(g, big_cfg, ms_fwd);
+		ms_fwd.max_batch_size = 8u;
+		const uint32_t sp_b8 = resolve_split_layer(g, big_cfg, ms_fwd);
+		if (!(sp_b1 == 6u && sp_b4 < sp_b1 && sp_b8 < sp_b4)) {
+			fail("resolve_split_layer fwd multi-slot scaling expected 6 > sp_b4 > sp_b8, got " +
+			     std::to_string(sp_b1) + "/" + std::to_string(sp_b4) + "/" + std::to_string(sp_b8));
+		}
+
+		/* PrefillDecode forces 1 slot regardless of max_batch_size */
+		EngineOptions ms_pd = ms_fwd;
+		ms_pd.mode           = ExecMode::PrefillDecode;
+		ms_pd.max_batch_size = 8u;
+		const uint32_t sp_pd = resolve_split_layer(g, big_cfg, ms_pd);
+		if (sp_pd != sp_b1)
+			fail("resolve_split_layer PrefillDecode should clamp slots to 1, got " + std::to_string(sp_pd));
+
+		/* Reverse direction (Metal -> Hip): higher batch_size shrinks tail layers on HIP */
+		EngineOptions ms_rev = ms_fwd;
+		ms_rev.first_gpu  = GpuChoice::Metal;
+		ms_rev.second_gpu = GpuChoice::Hip;
+		ms_rev.max_batch_size = 1u;
+		const uint32_t rev_b1 = resolve_split_layer(g, big_cfg, ms_rev);
+		ms_rev.max_batch_size = 4u;
+		const uint32_t rev_b4 = resolve_split_layer(g, big_cfg, ms_rev);
+		ms_rev.max_batch_size = 8u;
+		const uint32_t rev_b8 = resolve_split_layer(g, big_cfg, ms_rev);
+		if (!(rev_b1 == 10u && rev_b4 > rev_b1 && rev_b8 > rev_b4)) {
+			fail("resolve_split_layer rev multi-slot scaling expected 10 < rev_b4 < rev_b8, got " +
+			     std::to_string(rev_b1) + "/" + std::to_string(rev_b4) + "/" + std::to_string(rev_b8));
+		}
+
+		/* resolve_hip_experts (Hip trunk + Metal worker): higher batch_size offloads more experts */
+		EngineOptions ms_exp = exp_rev_tight;
+		ms_exp.hip_vram_budget_gb = 3.0f;
+		ms_exp.context_len        = 8192u;
+		ms_exp.max_batch_size     = 1u;
+		const uint32_t exp_b1 = resolve_hip_experts(g, big_cfg, ms_exp);
+		ms_exp.max_batch_size = 4u;
+		const uint32_t exp_b4 = resolve_hip_experts(g, big_cfg, ms_exp);
+		ms_exp.max_batch_size = 8u;
+		const uint32_t exp_b8 = resolve_hip_experts(g, big_cfg, ms_exp);
+		if (!(exp_b1 == 6u && exp_b4 > exp_b1 && exp_b8 >= exp_b4)) {
+			fail("resolve_hip_experts multi-slot scaling expected 6 < exp_b4 <= exp_b8, got " +
+			     std::to_string(exp_b1) + "/" + std::to_string(exp_b4) + "/" + std::to_string(exp_b8));
+		}
+
+		std::printf("[PASS] multi-slot VRAM scaling (fwd=%u/%u/%u rev=%u/%u/%u exp=%u/%u/%u)\n",
+			    sp_b1, sp_b4, sp_b8, rev_b1, rev_b4, rev_b8, exp_b1, exp_b4, exp_b8);
 	}
 
 	/* 2. CpuRefBackend h_nextn_tokens_ invalidation on embed_tokens after final_norm_and_lm_head */

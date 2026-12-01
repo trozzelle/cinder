@@ -51,6 +51,7 @@ void print_usage(const char *prog)
 		"  --port <port>               Listen port (default: 18080)\n"
 		"  --model-alias <name>        Model ID advertised in /v1/models and /v1/status\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
+		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for prefill-decode)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
 		"  --default-enable-thinking <bool>  true | false (default: true)\n\n"
 		"Model & Dual-GPU Options:\n"
@@ -85,8 +86,9 @@ void print_usage(const char *prog)
 int main(int argc, char **argv)
 {
 	ServerOptions sopts;
-	sopts.engine.context_len = 4096u;
-	sopts.engine.max_tokens  = 512u;
+	sopts.engine.context_len    = 4096u;
+	sopts.engine.max_tokens     = 512u;
+	sopts.engine.max_batch_size = 0u; /* 0 = auto default (4; 1 for prefill-decode) */
 	cli::apply_engine_env_defaults(sopts.engine);
 	cli::EngineCliState cli_state;
 
@@ -132,6 +134,13 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --max-queue\n");
 				return 2;
 			}
+		} else if (a == "--max-batch-size") {
+			const char *v = req_arg(i, "--max-batch-size");
+			if (!v || !cli::parse_u32(v, sopts.engine.max_batch_size) ||
+			    sopts.engine.max_batch_size == 0u || sopts.engine.max_batch_size > kMaxBatchSlots) {
+				std::fprintf(stderr, "Error: --max-batch-size must be in 1..%u\n", kMaxBatchSlots);
+				return 2;
+			}
 		} else if (a == "--reasoning-format") {
 			const char *v = req_arg(i, "--reasoning-format");
 			if (!v) return 2;
@@ -163,6 +172,16 @@ int main(int argc, char **argv)
 		std::fprintf(stderr, "Error: --model is required\n");
 		print_usage(argv[0]);
 		return 2;
+	}
+	if (sopts.engine.mode == ExecMode::PrefillDecode) {
+		if (sopts.engine.max_batch_size > 1u) {
+			std::fprintf(stderr,
+				     "[cinder-serve] note: --mode prefill-decode forces --max-batch-size 1 (ignoring %u)\n",
+				     sopts.engine.max_batch_size);
+		}
+		sopts.engine.max_batch_size = 1u;
+	} else if (sopts.engine.max_batch_size == 0u) {
+		sopts.engine.max_batch_size = 4u;
 	}
 
 	if (::pipe(g_sig_pipe) != 0) {

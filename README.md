@@ -27,7 +27,11 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
     - **`mlx-community/Qwen3.5-0.8B-4bit`** (real 4-bit MLX Affine safetensors VLM checkpoint): 100% identical greedy output across all 4 modes — `single-metal` `605.6` prefill / `299.4 tok/s` decode; `single-hip` (R9700) **`666.6 tok/s` prefill** / `217.7 tok/s` decode (**`Δ=1.14e-4`** top-1 logit vs Metal 4); `layer-split` (R9700→M5 Ultra) `247.6 tok/s` (`zero_copy=true`, `Δ=2.46e-4`); `prefill-decode` `228.3 tok/s` (`Δ=1.37e-4`); plus **cross-format speculative** (MLX `0.8B-4bit` on R9700 → GGUF `Qwen3.5-9B-Q4_K_M` on M5 Ultra): **`94.0 tok/s` decode** (`81.8%` accept, `spec_zero_replay=true`, `0.4 µs` handoff).
     - **`cinder-serve` on `Qwen3.6-35B-A3B` Native MTP (`R9700 → M5 Ultra`, `K=2`)**: `/health` `503→200` in `5 s`, streaming SSE + reasoning + `include_usage`, system-prompt **prefix cache hit (`246/267` cached tokens)** cuts TTFT **`10.6×`** (`867.8 ms` → **`81.8 ms`**) at `~120 tok/s` decode (`77.9%` MTP accept), mid-stream client disconnect cancels cleanly, `LoomMetricsTracker` parses `/v1/status` + `/metrics`, `SIGTERM` exits `0` with `0` leaked DART allocations.
     - **`cinder-serve` on `Qwen3.8-Flash-Next` 177B 4-shard + Standalone MTP (`R9700 → M5 Ultra`, `K=3`)**: ready in `13 s`, streaming `<think>` → `reasoning_content` + `content`, system-prompt **prefix cache hit (`262/285` cached tokens)** cuts TTFT **`10.9×`** (`1,929.8 ms` → **`176.7 ms`**) at **`84.1 tok/s` decode** (`36/36 = 100%` MTP accept), `SIGTERM` exits `0` with `0` leaked DART allocations.
-12. **Stage 2b.3b (next):** Multi-request continuous batching inside `cinder-serve`.
+12. **Stage 2b.3b (PASSED 2026-11-30):** Iteration-level **multi-request continuous batching** (`--max-batch-size 1..16`, default `4` in `cinder-serve`) over contiguous multi-slot `[max_slots, ...]` `ComputeBackend` state (`engine/batch_scheduler.h/.cpp` + 5 batched stateful MSL & R9700 `gfx1201` HIP kernels reusing all 17 GGML/MLX tiled matmul kernels), with chunked prefill interleaving, per-slot `PrefixCache` capture/restore, independent RNG/stop filtering, mid-stream disconnect cancellation, Prometheus batch/spec gauges (`cinder_serve_batch_size`, `cinder_serve_max_batch_size`, `cinder_serve_spec_mode_active`), and **Option 2 Hybrid Speculative Auto-Switch** (solo requests in `--mode speculative` run full zero-replay external/MTP speculative decoding, cleanly transition at a round boundary to batched target decode when concurrency `≥ 2`, and automatically resume speculative decoding on the next solo request once idle). Live M5 Ultra + R9700 4-stream SSE verification (SIP ON, `0` leaked DART allocations):
+    - **`Qwen3.5-9B-Q4_K_M`** (`256` generated tokens across 4 concurrent SSE streams, `100%` exact 4/4 greedy match vs `B=1`): `single-metal` `82.6 →` **`198.9 tok/s` (`2.41×`)**; `single-hip` (R9700) `55.3 →` **`68.6 tok/s` (`1.24×`)**; `layer-split` (R9700 → M5 Ultra, `zero_copy=true`) `66.7 →` **`117.8 tok/s` (`1.77×`)** + 1-of-4 mid-stream disconnect verified clean.
+    - **`Qwen3.6-35B-A3B-UD-Q4_K_M` Option 2 Hybrid MTP (`R9700 MTP → M5 Ultra`, `K=2`, `zero_copy=true`)**: solo MTP **`111.0 tok/s`** (`spec_mode_active=1`, `36/54` accept) → 4 concurrent SSE streams **`226.0 tok/s`** (`2.04×`, `peak_batch=4`, `spec_mode_active=0`) → resumed solo MTP **`110.4 tok/s`** (`spec_mode_active=1`, `54` drafted), `100%` greedy parity across all transitions.
+    - **`mlx-community/Qwen3.5-0.8B-4bit` (`single-hip` R9700 MLX Affine)**: `182.1 →` **`295.0 tok/s` (`1.62×`)**, `100%` exact 4/4 greedy match.
+    - _Future orthogonal optimization:_ PagedAttention block tables (Approach B) can drop in behind the same multi-slot `ComputeBackend` seam for high-concurrency / long-context memory efficiency.
 
 ## Quick Run
 
@@ -40,7 +44,7 @@ make loom-serve     # builds pinned ROCm/hrx-system (libamdf, amdf-info, loom-se
 make hip            # builds libamdhip64.dylib + hrx-info (build/hip/) and fetches ROCm 7.0.51831 sysroot
 make metal          # builds build/metal/libcinder_metal.dylib (zero-copy Metal <-> R9700 fabric)
 make engine         # builds build/cinder-infer (Stage 2b dual-GPU GGUF + MLX safetensors CLI)
-make serve          # builds build/cinder-serve (Stage 2b.3a zero-dependency OpenAI HTTP/SSE server)
+make serve          # builds build/cinder-serve (Stage 2b.3a/b continuous-batching OpenAI HTTP/SSE server)
 make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r9700_ops.hsaco (gfx1201)
 
 ./build/cinderd &
@@ -63,7 +67,7 @@ make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r970
 ./build/cinder-infer --mode single-hip --model /path/to/mlx-Qwen3.5-0.8B-4bit --prompt "Hello" --max-tokens 64
 ./build/cinder-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --model-alias qwen3.6-35b-a3b \
   --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2 \
-  --context-len 8192 --prefix-cache-slots 4 --prefix-cache-mb 4096 --host 127.0.0.1 --port 18080
+  --max-batch-size 4 --context-len 8192 --prefix-cache-slots 4 --prefix-cache-mb 4096 --host 127.0.0.1 --port 18080
 CINDER_SOCKET=/tmp/cinderd.sock ./build/hip/hrx-info
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
@@ -139,7 +143,7 @@ models:
 - `docs/research/2026-11-radeon-r9700-macos-landscape-and-directions.md` — November 2026 ecosystem survey and research roadmap.
 - `patches/hrx-system/` — pinned `ROCm/hrx-system` macOS arm64 + Cinder KFD/DRM patch (`cinder-macos-arm64.patch`).
 - `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, Stage 2a `libcinder_metal` + `cinder_metal_ring` + HIP/HSA adapters, and live hardware tests (`test_cinder_drm`, `test_cinder_kfd_lx`, `test_cinder_hsa`, `test_cinder_hip`, `test_cinder_metal_dual`).
-- `engine/` — Stage 2b dual-GPU inference engine (`model_store`, `gguf`, `ggml_dequant`, `mlx_safetensors`, `json`, `model_config`, `tokenizer`, `prefix_cache`, `reasoning_parser`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `main` → `cinder-infer`, `server`/`serve_main` → `cinder-serve`).
+- `engine/` — Stage 2b dual-GPU inference engine (`model_store`, `gguf`, `ggml_dequant`, `mlx_safetensors`, `json`, `model_config`, `tokenizer`, `prefix_cache`, `reasoning_parser`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `batch_scheduler`, `cli_options`, `main` → `cinder-infer`, `server`/`serve_main` → `cinder-serve`).
 - `scripts/` — build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service management (`cinder-service.sh`), and live hardware validation helpers.
 - `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve`/`cinder-serve` telemetry publisher for Negent Dockr).
-- `tests/` — C/C++ unit, parity, MLX, server, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_mlx`, `test_engine_parity`, `test_engine_hip_mock`, `test_engine_serve`) plus CPython unit tests for host/telemetry tooling.
+- `tests/` — C/C++ unit, parity, MLX, batch, server, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_mlx`, `test_engine_batch`, `test_engine_parity`, `test_engine_hip_mock`, `test_engine_serve`) plus CPython unit tests for host/telemetry tooling.

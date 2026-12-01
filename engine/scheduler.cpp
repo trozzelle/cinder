@@ -8,8 +8,10 @@
  */
 
 #include "scheduler.h"
+#include "batch_scheduler.h"
 #include "prefix_cache.h"
 #include "reasoning_parser.h"
+#include "sampling.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,9 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <mutex>
-#include <numeric>
 #include <random>
 #include <string>
 #include <sys/mman.h>
@@ -184,26 +184,36 @@ uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &
 	return bytes;
 }
 
+uint32_t effective_batch_slots(const EngineOptions &opts)
+{
+	return (opts.mode == ExecMode::PrefillDecode)
+		       ? 1u
+		       : std::clamp(opts.max_batch_size, 1u, kMaxBatchSlots);
+}
+
 uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					 uint32_t layer,
 					 uint32_t ctx_len,
-					 uint32_t hist_slots)
+					 uint32_t hist_slots,
+					 uint32_t n_slots = 1u)
 {
 	uint64_t bytes = 0u;
-	const uint64_t seq = static_cast<uint64_t>(ctx_len);
+	const uint64_t seq   = static_cast<uint64_t>(ctx_len);
+	const uint64_t slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots));
 
 	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
-		/* K + V FP16 caches */
-		bytes += 2ull * seq * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+		/* Per-slot K + V FP16 caches */
+		uint64_t attn_bytes = 2ull * seq * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
 		const uint32_t kpool = cfg.qsa_compress_ratio(layer);
 		if (kpool > 0u && cfg.indexer_head_dim > 0u) {
-			/* QSA raw + pooled indexer keys (FP32) */
-			bytes += seq * cfg.indexer_head_dim * sizeof(float);
+			/* Per-slot QSA raw + pooled indexer keys (FP32) */
+			attn_bytes += seq * cfg.indexer_head_dim * sizeof(float);
 			const uint64_t max_blk = (seq / kpool) + 1ull;
-			bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
+			attn_bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
 		}
+		bytes += slots * attn_bytes;
 	} else {
-		/* DeltaNet conv + S state: live + snapshot (+ optional history ring) */
+		/* DeltaNet conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
 		const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
 					   ? static_cast<uint64_t>(cfg.ssm_conv_kernel - 1u)
 					   : 0ull;
@@ -211,16 +221,16 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					    conv_hist * sizeof(float);
 		const uint64_t s_bytes = static_cast<uint64_t>(cfg.ssm_val_heads) *
 					 cfg.ssm_key_dim * cfg.ssm_val_dim * sizeof(float);
-		bytes += (2ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
+		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
 	}
 
 	if (cfg.is_ple_layer(layer) && cfg.ple_conv_kernel > 1u) {
-		/* PLE dilated conv state: live + snapshot (+ optional history ring) */
+		/* PLE dilated conv state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
 		const uint64_t dil = std::max<uint32_t>(1u, cfg.ple_ngram_size);
 		const uint64_t hist_len = static_cast<uint64_t>(cfg.ple_conv_kernel - 1u) * dil;
 		const uint64_t ple_bytes = static_cast<uint64_t>(cfg.residual_dim()) *
 					   hist_len * sizeof(float);
-		bytes += (2ull + static_cast<uint64_t>(hist_slots)) * ple_bytes;
+		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * ple_bytes;
 	}
 
 	return bytes;
@@ -280,7 +290,10 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += cap * 4ull * res_d * sizeof(float);
 		}
 		if (has_head) {
-			const uint64_t logit_rows = std::max<uint64_t>(1ull, static_cast<uint64_t>(opts.draft_tokens) + 1ull);
+			const uint64_t logit_rows = std::max<uint64_t>(
+				{1ull,
+				 static_cast<uint64_t>(opts.draft_tokens) + 1ull,
+				 static_cast<uint64_t>(effective_batch_slots(opts))});
 			bytes += logit_rows * cfg.vocab_size * sizeof(float);
 		}
 	}
@@ -368,166 +381,6 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 	return align_up(stride, CINDER_METAL_PAGE_SIZE);
 }
 
-int32_t argmax_token(const float *logits, uint32_t vocab_size)
-{
-	if (!logits || vocab_size == 0u)
-		return 0;
-	int32_t best_id = 0;
-	float best_val = -std::numeric_limits<float>::infinity();
-	bool found = false;
-	for (uint32_t i = 0; i < vocab_size; i++) {
-		const float v = logits[i];
-		if (std::isnan(v))
-			continue;
-		if (!found || v > best_val) {
-			best_val = v;
-			best_id  = static_cast<int32_t>(i);
-			found    = true;
-		}
-	}
-	return best_id;
-}
-
-void build_filtered_probs(const float *logits,
-			  uint32_t vocab_size,
-			  float temperature,
-			  uint32_t top_k,
-			  float top_p,
-			  std::vector<float> &probs)
-{
-	probs.assign(vocab_size, 0.0f);
-	if (vocab_size == 0u)
-		return;
-
-	if (!std::isfinite(temperature) || temperature <= 0.0f) {
-		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
-		return;
-	}
-
-	float max_raw = -std::numeric_limits<float>::infinity();
-	bool has_finite = false;
-	for (uint32_t i = 0; i < vocab_size; i++) {
-		if (!std::isfinite(logits[i]))
-			continue;
-		if (!has_finite || logits[i] > max_raw) {
-			max_raw = logits[i];
-			has_finite = true;
-		}
-	}
-	if (!has_finite) {
-		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
-		return;
-	}
-
-	const double temp_d = static_cast<double>(temperature);
-	const double max_d  = static_cast<double>(max_raw);
-
-	std::vector<std::pair<float, uint32_t>> cand;
-	cand.reserve(vocab_size);
-	double sum = 0.0;
-	for (uint32_t i = 0; i < vocab_size; i++) {
-		float p = 0.0f;
-		if (std::isfinite(logits[i])) {
-			/* Subtract max_raw before dividing by temperature so tiny temperatures
-			 * (e.g. 1e-38) never overflow the largest logit to +inf and invert argmax. */
-			const double scaled = (static_cast<double>(logits[i]) - max_d) / temp_d;
-			const double e = std::exp(scaled);
-			if (std::isfinite(e) && e > 0.0)
-				p = static_cast<float>(e);
-		}
-		cand.emplace_back(p, i);
-		sum += static_cast<double>(p);
-	}
-	if (!(sum > 0.0) || !std::isfinite(sum)) {
-		probs[static_cast<size_t>(argmax_token(logits, vocab_size))] = 1.0f;
-		return;
-	}
-	const float inv_sum = static_cast<float>(1.0 / sum);
-	for (auto &c : cand)
-		c.first *= inv_sum;
-
-	size_t keep = cand.size();
-	if (top_k > 0u && top_k < cand.size()) {
-		std::nth_element(cand.begin(), cand.begin() + top_k, cand.end(),
-				 [](const auto &a, const auto &b) {
-					 if (a.first != b.first)
-						 return a.first > b.first;
-					 return a.second < b.second;
-				 });
-		keep = top_k;
-	}
-
-	if (top_p > 0.0f && top_p < 1.0f && keep > 1u) {
-		std::sort(cand.begin(), cand.begin() + static_cast<ptrdiff_t>(keep),
-			  [](const auto &a, const auto &b) {
-				  if (a.first != b.first)
-					  return a.first > b.first;
-				  return a.second < b.second;
-			  });
-		float cum = 0.0f;
-		size_t new_keep = 0u;
-		for (size_t i = 0; i < keep; i++) {
-			cum += cand[i].first;
-			new_keep = i + 1u;
-			if (cum >= top_p)
-				break;
-		}
-		keep = std::max<size_t>(1u, new_keep);
-	}
-
-	double norm_sum = 0.0;
-	for (size_t i = 0; i < keep; i++)
-		norm_sum += static_cast<double>(cand[i].first);
-
-	if (norm_sum <= 0.0) {
-		probs[cand[0].second] = 1.0f;
-		return;
-	}
-
-	const float inv_norm = static_cast<float>(1.0 / norm_sum);
-	for (size_t i = 0; i < keep; i++)
-		probs[cand[i].second] = cand[i].first * inv_norm;
-}
-
-int32_t sample_from_probs(const std::vector<float> &probs, std::mt19937_64 &rng)
-{
-	std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-	float u = dist(rng);
-	float cum = 0.0f;
-	int32_t last_nonzero = 0;
-	for (size_t i = 0; i < probs.size(); i++) {
-		if (probs[i] > 0.0f) {
-			last_nonzero = static_cast<int32_t>(i);
-			cum += probs[i];
-			if (u < cum)
-				return static_cast<int32_t>(i);
-		}
-	}
-	return last_nonzero;
-}
-
-int32_t sample_token(const float *logits,
-		     uint32_t vocab_size,
-		     const EngineOptions &opts,
-		     std::mt19937_64 &rng,
-		     std::vector<float> *out_probs = nullptr)
-{
-	if (!std::isfinite(opts.temperature) || opts.temperature <= 0.0f) {
-		int32_t tok = argmax_token(logits, vocab_size);
-		if (out_probs) {
-			out_probs->assign(vocab_size, 0.0f);
-			if (tok >= 0 && static_cast<uint32_t>(tok) < vocab_size)
-				(*out_probs)[static_cast<size_t>(tok)] = 1.0f;
-		}
-		return tok;
-	}
-
-	std::vector<float> local_probs;
-	std::vector<float> &p = out_probs ? *out_probs : local_probs;
-	build_filtered_probs(logits, vocab_size, opts.temperature, opts.top_k, opts.top_p, p);
-	return sample_from_probs(p, rng);
-}
-
 int ring_acquire_write_cancelable(cinder_metal_ring_t *ring,
 				  std::atomic<bool> &failed,
 				  struct cinder_metal_ring_slot *out_slot)
@@ -580,6 +433,7 @@ uint32_t resolve_split_layer(const ModelStore &store,
 
 	const double budget_bytes = resolve_hip_budget_bytes(opts);
 	const uint32_t ctx_len    = effective_context_len(cfg, opts);
+	const uint32_t n_slots    = effective_batch_slots(opts);
 	const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
 				    ? (opts.draft_tokens + 1u) : 0u;
 	const uint32_t max_split  = cfg.n_layers - 1u;
@@ -588,7 +442,7 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
 	uint64_t all_layers_bytes = 0u;
 	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		const uint64_t st_b = estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots);
+		const uint64_t st_b = estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots, n_slots);
 		per_layer_total[l] = per_layer_w[l] + st_b;
 		all_layers_bytes += per_layer_total[l];
 	}
@@ -673,10 +527,11 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 				trunk_fixed += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
 
 				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
+				const uint32_t n_slots = effective_batch_slots(opts);
 				uint64_t all_layer_w = 0u;
 				for (uint32_t l = 0; l < cfg.n_layers; l++) {
 					all_layer_w += per_layer_w[l];
-					trunk_fixed += estimate_layer_state_vram_bytes(cfg, l, ctx_len, 0u);
+					trunk_fixed += estimate_layer_state_vram_bytes(cfg, l, ctx_len, 0u, n_slots);
 				}
 				if (all_layer_w > total_exp_bytes)
 					trunk_fixed += (all_layer_w - total_exp_bytes);
@@ -718,13 +573,14 @@ void DualGpuEngine::sync_backends()
 
 void DualGpuEngine::shutdown()
 {
+	/* Stop batcher worker before draining GPU queues and tearing down shared arena / backends */
+	batcher_.reset();
 	/*
 	 * Drain all GPU queues BEFORE resetting the ring or releasing the shared
 	 * zero-copy arena (cinder_metal_ring_reset / cinder_metal_buf_destroy
 	 * require idle GPUs so no in-flight DMA/compute touches r9700_gpuva or MTLBuffer).
 	 */
 	sync_backends();
-
 	/* Strict reverse teardown: ring -> shared buf -> backends -> metal ctx -> ggufs */
 	if (ring_) {
 		(void)cinder_metal_ring_reset(ring_);
@@ -745,6 +601,7 @@ void DualGpuEngine::shutdown()
 	store_.reset();
 	prefix_cache_.reset();
 	shared_zero_copy_     = false;
+	effective_slots_      = 1u;
 	resolved_split_layer_ = 0u;
 	resolved_hip_experts_ = 0u;
 	expert_in_offset_     = 0u;
@@ -818,7 +675,8 @@ void DualGpuEngine::save_prefix_snapshot(const std::vector<int32_t> &toks,
 					 const uint8_t *mtp_boundary_h,
 					 size_t mtp_boundary_bytes)
 {
-	if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
+	if (!prefix_cache_ || !prefix_cache_->enabled() ||
+	    seq_n == 0u || seq_n >= opts_.context_len || toks.size() < seq_n)
 		return;
 	StateSnapshot ps, ss;
 	if (primary_->bind_thread() != 0 ||
@@ -886,6 +744,36 @@ int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 	return 0;
+}
+
+int DualGpuEngine::submit_batch_request(BatchSubmitItem item)
+{
+	if (!batcher_)
+		return -ENOTSUP;
+	return batcher_->submit(std::move(item));
+}
+
+bool DualGpuEngine::step_batch(std::string *err, bool has_external_waiters)
+{
+	if (!batcher_)
+		return false;
+	return batcher_->step_once(err, has_external_waiters);
+}
+
+void DualGpuEngine::cancel_all_batch_requests()
+{
+	if (batcher_)
+		batcher_->cancel_all();
+}
+
+BatchRuntimeStatus DualGpuEngine::batch_status() const
+{
+	if (!batcher_) {
+		BatchRuntimeStatus st{};
+		st.max_slots = effective_slots_;
+		return st;
+	}
+	return batcher_->status();
 }
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
@@ -1046,6 +934,9 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	else if (cfg_.max_seq_len > 0u && opts_.context_len > cfg_.max_seq_len)
 		opts_.context_len = cfg_.max_seq_len;
 
+	effective_slots_     = effective_batch_slots(opts_);
+	opts_.max_batch_size = effective_slots_;
+
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -1067,13 +958,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc != 0) {
-			set_err(err, "primary alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "primary alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		return 0;
+		break;
 	}
 
 	case ExecMode::LayerSplit: {
@@ -1109,11 +1000,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc == 0)
-			rc = secondary_->alloc_state(opts_.context_len);
+			rc = secondary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc != 0) {
-			set_err(err, "layer-split alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "layer-split alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1128,7 +1019,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.prefill_chunk > max_chunk)
 				opts_.prefill_chunk = max_chunk;
 		}
-		const size_t raw_slot = static_cast<size_t>(opts_.prefill_chunk) * per_tok_bytes;
+		const size_t max_toks = std::max<size_t>(opts_.prefill_chunk, effective_slots_);
+		const size_t raw_slot = max_toks * per_tok_bytes;
 		const size_t slot_stride = align_up(std::max<size_t>(raw_slot, CINDER_METAL_PAGE_SIZE),
 						    CINDER_METAL_PAGE_SIZE);
 		const uint32_t slot_count = 4u;
@@ -1137,7 +1029,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		return 0;
+		break;
 	}
 
 	case ExecMode::ExpertSplit: {
@@ -1180,11 +1072,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
 		if (rc != 0) {
-			set_err(err, "expert-split alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "expert-split alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1202,7 +1094,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			if (opts_.prefill_chunk > max_chunk)
 				opts_.prefill_chunk = max_chunk;
 		}
-		const size_t max_n = std::max<uint32_t>(1u, opts_.prefill_chunk);
+		const size_t max_n = std::max<size_t>({1u, opts_.prefill_chunk, effective_slots_});
 		const size_t in_bytes = max_n * cfg_.d_model * elem_bytes;
 		const size_t route_bytes = sizeof(MoeRouteHeader) +
 					   max_n * cfg_.n_experts_used * (sizeof(int32_t) + sizeof(float));
@@ -1218,7 +1110,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		return 0;
+		break;
 	}
 
 	case ExecMode::Speculative: {
@@ -1280,11 +1172,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 
-			rc = primary_->alloc_state(opts_.context_len);
+			rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 			if (rc == 0)
 				rc = secondary_->alloc_state(opts_.context_len);
 			if (rc != 0) {
-				set_err(err, "speculative MTP alloc_state failed (" + std::to_string(rc) + ")");
+				set_err(err, "speculative MTP alloc_state_slots failed (" + std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
@@ -1312,7 +1204,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return rc;
 			}
-			return 0;
+			break;
 		}
 
 		/* DraftMode::External */
@@ -1359,11 +1251,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
 		if (rc != 0) {
-			set_err(err, "speculative alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "speculative alloc_state_slots failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1373,7 +1265,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		return 0;
+		break;
 	}
 
 	case ExecMode::PrefillDecode: {
@@ -1416,11 +1308,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 		return 0;
 	}
+
+	default:
+		set_err(err, "unsupported ExecMode");
+		shutdown();
+		return -EINVAL;
 	}
 
-	set_err(err, "unsupported ExecMode");
-	shutdown();
-	return -EINVAL;
+	batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
+	return 0;
 }
 
 int DualGpuEngine::generate(const std::vector<int32_t> &prompt_ids,
@@ -1474,8 +1370,10 @@ int DualGpuEngine::generate(const GenerateRequest &req,
 				       (opts_.mode == ExecMode::Speculative &&
 				        opts_.draft_mode == DraftMode::External &&
 				        has_recurrent_state(draft_cfg_));
+		const bool require_secondary = (opts_.mode == ExecMode::LayerSplit ||
+						opts_.mode == ExecMode::Speculative);
 		std::shared_ptr<const PrefixCacheEntry> hit =
-			prefix_cache_->find_best_match(req.prompt_ids, is_hybrid, cached_len);
+			prefix_cache_->find_best_match(req.prompt_ids, is_hybrid, cached_len, require_secondary);
 		if (hit && cached_len > 0u) {
 			const size_t expected_h_row_bytes =
 				static_cast<size_t>(cfg_.residual_dim()) *
@@ -2104,9 +2002,6 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 
 	auto run_all_layers = [&](uint32_t pos, uint32_t n) -> int {
 		const size_t io_bytes = static_cast<size_t>(n) * cfg_.d_model * elem_bytes;
-		const size_t route_bytes = sizeof(MoeRouteHeader) +
-					   static_cast<size_t>(n) * cfg_.n_experts_used *
-						   (sizeof(int32_t) + sizeof(float));
 
 		for (uint32_t l = 0; l < cfg_.n_layers; l++) {
 			uint32_t remote_active = 0u;
@@ -2123,12 +2018,12 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 					lrc = sync_shared_direction(shared_, prim_kind, sec_kind,
 								    expert_in_offset_, io_bytes);
 				}
-				if (lrc == 0) {
-					lrc = sync_shared_direction(shared_, prim_kind, sec_kind,
-								    expert_route_offset_, route_bytes);
-				}
 				if (lrc != 0)
 					return lrc;
+				/* Route metadata (MoeRouteHeader + IDs + weights) is always CPU-written
+				 * and CPU-read; publish CPU stores rather than syncing mtl_buffer over
+				 * cpu_ptr (which would corrupt routes under --force-staged). */
+				cinder_metal_barrier_publish();
 
 				const auto th0 = SteadyClock::now();
 				uint64_t my_gen = 0u;
@@ -2626,7 +2521,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 		}
 
 		/* Draft K tokens on secondary_ */
-		const bool stochastic = std::isfinite(eff.temperature) && eff.temperature > 0.0f;
+		const bool stochastic = is_stochastic_temperature(eff.temperature);
 		draft_ids.resize(K);
 		if (stochastic)
 			draft_probs.resize(K);
@@ -2748,59 +2643,9 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 		/* Exact greedy or Leviathan rejection sampling */
 		uint32_t n_accepted = 0u;
 		int32_t bonus_tok = 0;
-		bool all_accepted = true;
-
-		for (uint32_t i = 0; i < K; i++) {
-			const float *t_logits = verify_logits.data() + static_cast<size_t>(i) * V;
-			const int32_t d_tok = verify_tokens[i + 1u];
-
-			if (!stochastic) {
-				const int32_t t_tok = argmax_token(t_logits, V);
-				if (t_tok == d_tok) {
-					n_accepted++;
-				} else {
-					bonus_tok = t_tok;
-					all_accepted = false;
-					break;
-				}
-			} else {
-				build_filtered_probs(t_logits, V, eff.temperature,
-						     eff.top_k, eff.top_p, target_p);
-				const float px = target_p[static_cast<size_t>(d_tok)];
-				const float qx = draft_probs[i][static_cast<size_t>(d_tok)];
-				const float accept_prob =
-					(qx > 0.0f) ? std::min(1.0f, px / qx)
-						    : (px > 0.0f ? 1.0f : 0.0f);
-				std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-				if (dist(rng) < accept_prob) {
-					n_accepted++;
-				} else {
-					residual_p.resize(V);
-					double rsum = 0.0;
-					for (uint32_t v = 0; v < V; v++) {
-						float diff = target_p[v] - draft_probs[i][v];
-						float pos_d = diff > 0.0f ? diff : 0.0f;
-						residual_p[v] = pos_d;
-						rsum += static_cast<double>(pos_d);
-					}
-					if (rsum > 0.0) {
-						const float inv = static_cast<float>(1.0 / rsum);
-						for (uint32_t v = 0; v < V; v++)
-							residual_p[v] *= inv;
-						bonus_tok = sample_from_probs(residual_p, rng);
-					} else {
-						bonus_tok = sample_from_probs(target_p, rng);
-					}
-					all_accepted = false;
-					break;
-				}
-			}
-		}
-
-		if (all_accepted) {
-			const float *last_t_logits = verify_logits.data() + static_cast<size_t>(K) * V;
-			bonus_tok = sample_token(last_t_logits, V, eff, rng);
-		}
+		verify_speculative_drafts(verify_logits.data(), V, verify_tokens.data(), K,
+					  eff, stochastic, draft_probs, rng,
+					  target_p, residual_p, n_accepted, bonus_tok);
 
 		stats.spec_rounds++;
 		stats.spec_drafted  += K;
