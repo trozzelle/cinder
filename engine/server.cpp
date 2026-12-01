@@ -752,14 +752,12 @@ void CinderServer::stop()
 		(void)::write(wake_pipe_[1], &b, 1);
 	}
 
-	/* Cancel active job(s) & fail queued jobs (only touch batcher if init finished) */
+	/* Cancel active job(s) & fail queued jobs (only touch engine if init finished) */
 	if (was_ready)
 		engine_.cancel_all_batch_requests();
 	std::deque<std::shared_ptr<PendingJob>> drained_queue;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		if (active_job_ && active_job_->req.cancel_flag)
-			active_job_->req.cancel_flag->store(true, std::memory_order_relaxed);
 		drained_queue.swap(queue_);
 	}
 	fail_pending_jobs(drained_queue, "server shutting down");
@@ -833,160 +831,109 @@ void CinderServer::worker_loop()
 		};
 	};
 
-	if (engine_.max_batch_slots() > 1u) {
-		const uint32_t max_slots = engine_.max_batch_slots();
-		bool more_work = false;
-		for (;;) {
-			std::deque<std::shared_ptr<PendingJob>> newly_queued;
-			std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
-			bool has_external_waiters = false;
-			const BatchRuntimeStatus bstat = engine_.batch_status();
-			const uint32_t cur_active = bstat.active_slots;
-			const uint32_t free_slots = (bstat.pending_slots == 0u && max_slots > cur_active)
-							    ? (max_slots - cur_active)
-							    : 0u;
-			{
-				std::unique_lock<std::mutex> lk(queue_mu_);
-				if (!more_work && queue_.empty() &&
-				    !stop_requested_.load(std::memory_order_acquire)) {
-					queue_cv_.wait(lk, [&]() {
-						return stop_requested_.load(std::memory_order_acquire) ||
-						       !queue_.empty();
-					});
-				}
-				if (stop_requested_.load(std::memory_order_acquire)) {
-					engine_.cancel_all_batch_requests();
-					cancelled_queued.swap(queue_);
-				} else {
-					/* Sweep cancelled jobs directly from queue_ so disconnected
-					 * queued clients never stall holding sockets or queue slots. */
-					auto it = queue_.begin();
-					while (it != queue_.end()) {
-						const auto &j = *it;
-						if (j->req.cancel_flag &&
-						    j->req.cancel_flag->load(std::memory_order_relaxed)) {
-							cancelled_queued.push_back(j);
-							it = queue_.erase(it);
-						} else {
-							++it;
-						}
-					}
-
-					/* Pop at most free_slots jobs so excess waiting requests stay
-					 * in queue_, preserving --max-queue 503 backpressure and accurate
-					 * queued_requests telemetry. */
-					while (newly_queued.size() < free_slots && !queue_.empty()) {
-						newly_queued.push_back(std::move(queue_.front()));
-						queue_.pop_front();
-					}
-					has_external_waiters = !queue_.empty();
-				}
-			}
-
-			fail_pending_jobs(cancelled_queued,
-					  stop_requested_.load(std::memory_order_acquire)
-						  ? "server shutting down"
-						  : "request cancelled while queued");
-
-			uint32_t submitted = 0u;
-			for (auto &job : newly_queued) {
-				requests_total_.fetch_add(1u, std::memory_order_relaxed);
-				const auto t0 = std::chrono::steady_clock::now();
-				BatchSubmitItem bitem{};
-				bitem.req      = job->req;
-				bitem.on_token = make_queued_on_token(job);
-				bitem.on_done  = [this, job, t0](int jrc,
-								 const RunStats &st,
-								 const std::string &jerr) {
-					const auto t1 = std::chrono::steady_clock::now();
-					const uint64_t dur_us = static_cast<uint64_t>(
-						std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-					record_job_metrics(st, dur_us);
-					{
-						std::lock_guard<std::mutex> jlk(job->mu);
-						job->stats = st;
-						job->rc    = jrc;
-						job->err   = jerr;
-						job->done  = true;
-					}
-					job->cv.notify_all();
-				};
-				int src = engine_.submit_batch_request(std::move(bitem));
-				if (src != 0) {
-					std::lock_guard<std::mutex> jlk(job->mu);
-					job->rc   = src;
-					job->err  = "failed to submit batch request";
-					job->done = true;
-					job->cv.notify_all();
-				} else {
-					submitted++;
-					more_work = true;
-				}
-			}
-
-			if (more_work) {
-				active_requests_.store(
-					std::min<uint64_t>(max_slots, static_cast<uint64_t>(cur_active) + submitted),
-					std::memory_order_relaxed);
-				std::string berr;
-				more_work = engine_.step_batch(&berr, has_external_waiters);
-				active_requests_.store(engine_.batch_status().active_slots,
-						       std::memory_order_relaxed);
-			} else if (stop_requested_.load(std::memory_order_acquire)) {
-				break;
-			}
-		}
-		active_requests_.store(0u, std::memory_order_relaxed);
-		return;
-	}
-
+	const uint32_t max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
+	bool more_work = false;
 	for (;;) {
-		std::shared_ptr<PendingJob> job;
+		std::deque<std::shared_ptr<PendingJob>> newly_queued;
+		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
+		bool has_external_waiters = false;
+		const BatchRuntimeStatus bstat = engine_.batch_status();
+		const uint32_t cur_active = bstat.active_slots;
+		const uint32_t free_slots = (bstat.pending_slots == 0u && max_slots > cur_active)
+						    ? (max_slots - cur_active)
+						    : 0u;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
-			queue_cv_.wait(lk, [&]() {
-				return stop_requested_.load(std::memory_order_acquire) || !queue_.empty();
-			});
-			if (stop_requested_.load(std::memory_order_acquire))
-				break;
-			job = queue_.front();
-			queue_.pop_front();
-			active_job_ = job;
+			if (!more_work && queue_.empty() &&
+			    !stop_requested_.load(std::memory_order_acquire)) {
+				queue_cv_.wait(lk, [&]() {
+					return stop_requested_.load(std::memory_order_acquire) ||
+					       !queue_.empty();
+				});
+			}
+			if (stop_requested_.load(std::memory_order_acquire)) {
+				engine_.cancel_all_batch_requests();
+				cancelled_queued.swap(queue_);
+			} else {
+				/* Sweep cancelled jobs directly from queue_ so disconnected
+				 * queued clients never stall holding sockets or queue slots. */
+				auto it = queue_.begin();
+				while (it != queue_.end()) {
+					const auto &j = *it;
+					if (j->req.cancel_flag &&
+					    j->req.cancel_flag->load(std::memory_order_relaxed)) {
+						cancelled_queued.push_back(j);
+						it = queue_.erase(it);
+					} else {
+						++it;
+					}
+				}
+
+				/* Pop at most free_slots jobs so excess waiting requests stay
+				 * in queue_, preserving --max-queue 503 backpressure and accurate
+				 * queued_requests telemetry. */
+				while (newly_queued.size() < free_slots && !queue_.empty()) {
+					newly_queued.push_back(std::move(queue_.front()));
+					queue_.pop_front();
+				}
+				has_external_waiters = !queue_.empty();
+			}
 		}
 
-		int jrc = 0;
-		std::string jerr;
-		if (job->req.cancel_flag &&
-		    job->req.cancel_flag->load(std::memory_order_relaxed)) {
-			job->stats.cancelled = true;
-			jrc = -ECANCELED;
-			jerr = "request cancelled before execution";
-		} else {
-			active_requests_.fetch_add(1u, std::memory_order_relaxed);
+		fail_pending_jobs(cancelled_queued,
+				  stop_requested_.load(std::memory_order_acquire)
+					  ? "server shutting down"
+					  : "request cancelled while queued");
+
+		uint32_t submitted = 0u;
+		for (auto &job : newly_queued) {
 			requests_total_.fetch_add(1u, std::memory_order_relaxed);
-
 			const auto t0 = std::chrono::steady_clock::now();
-			jrc = engine_.generate(job->req, job->stats, make_queued_on_token(job), &jerr);
-			const auto t1 = std::chrono::steady_clock::now();
-			const uint64_t dur_us = static_cast<uint64_t>(
-				std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-
-			active_requests_.fetch_sub(1u, std::memory_order_relaxed);
-			record_job_metrics(job->stats, dur_us);
+			BatchSubmitItem bitem{};
+			bitem.req      = job->req;
+			bitem.on_token = make_queued_on_token(job);
+			bitem.on_done  = [this, job, t0](int jrc,
+							 const RunStats &st,
+							 const std::string &jerr) {
+				const auto t1 = std::chrono::steady_clock::now();
+				const uint64_t dur_us = static_cast<uint64_t>(
+					std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+				record_job_metrics(st, dur_us);
+				{
+					std::lock_guard<std::mutex> jlk(job->mu);
+					job->stats = st;
+					job->rc    = jrc;
+					job->err   = jerr;
+					job->done  = true;
+				}
+				job->cv.notify_all();
+			};
+			int src = engine_.submit_batch_request(std::move(bitem));
+			if (src != 0) {
+				std::lock_guard<std::mutex> jlk(job->mu);
+				job->rc   = src;
+				job->err  = "failed to submit batch request";
+				job->done = true;
+				job->cv.notify_all();
+			} else {
+				submitted++;
+				more_work = true;
+			}
 		}
 
-		{
-			std::lock_guard<std::mutex> lk(queue_mu_);
-			active_job_.reset();
-		}
-		{
-			std::lock_guard<std::mutex> jlk(job->mu);
-			job->rc   = jrc;
-			job->err  = std::move(jerr);
-			job->done = true;
-			job->cv.notify_all();
+		if (more_work) {
+			active_requests_.store(
+				std::min<uint64_t>(max_slots, static_cast<uint64_t>(cur_active) + submitted),
+				std::memory_order_relaxed);
+			std::string berr;
+			more_work = engine_.step_batch(&berr, has_external_waiters);
+			active_requests_.store(engine_.batch_status().active_slots,
+					       std::memory_order_relaxed);
+		} else if (stop_requested_.load(std::memory_order_acquire)) {
+			break;
 		}
 	}
+	active_requests_.store(0u, std::memory_order_relaxed);
 }
 
 void CinderServer::accept_loop()

@@ -106,7 +106,6 @@ private:
 	mutable std::mutex       queue_mu_;
 	std::condition_variable  queue_cv_;
 	std::deque<std::shared_ptr<PendingJob>> queue_;
-	std::shared_ptr<PendingJob>             active_job_;
 	std::atomic<bool>        stop_requested_{false};
 
 	/* Active HTTP client handler threads & sockets */

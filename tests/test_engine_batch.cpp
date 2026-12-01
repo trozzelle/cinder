@@ -4240,6 +4240,118 @@ void test_batch_speculative_cow_rejected_draft_isolation(bool cpu_only)
 		    static_cast<unsigned long long>(st0.spec_drafted - st0.spec_accepted));
 }
 
+void test_unified_prefill_decode_step_and_busy_guard(bool cpu_only)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 31337u));
+
+	const std::vector<int32_t> short_prompt = {1, 2, 3, 4};
+	const std::vector<int32_t> long_prompt  = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+	std::string err;
+
+	/* Reference single-device outputs */
+	RunStats ref_short{}, ref_long{};
+	{
+		EngineOptions ro{};
+		ro.mode               = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+		ro.model_path         = tmp.path();
+		ro.context_len        = 64u;
+		ro.prefill_chunk      = 4u;
+		ro.temperature        = 0.0f;
+		ro.prefix_cache_slots = 0u;
+		DualGpuEngine reng;
+		CHECK(reng.init(ro, &err) == 0, err.c_str());
+		CHECK(reng.generate(short_prompt, 5u, ref_short, nullptr, &err) == 0, err.c_str());
+		CHECK(reng.generate(long_prompt, 5u, ref_long, nullptr, &err) == 0, err.c_str());
+	}
+
+	/* 1. PrefillDecode directly via submit_batch_request() + step_batch() (overlapped & chunked) */
+	{
+		EngineOptions opts{};
+		opts.mode               = ExecMode::PrefillDecode;
+		opts.model_path         = tmp.path();
+		opts.prefill_gpu        = GpuChoice::Cpu;
+		opts.decode_gpu         = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 4u;
+		opts.temperature        = 0.0f;
+		opts.prefix_cache_slots = 4u; /* must be safely ignored by PrefillDecode */
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+		CHECK(eng.max_batch_slots() == 1u, "PrefillDecode must clamp max_batch_slots to 1");
+
+		auto run_via_step = [&](const std::vector<int32_t> &prompt, RunStats &out_st) {
+			bool done = false;
+			int done_rc = -1;
+			BatchSubmitItem item{};
+			item.req.prompt_ids = prompt;
+			item.req.max_tokens = 5u;
+			item.on_done = [&](int rc, const RunStats &st, const std::string &e) {
+				done_rc = rc;
+				out_st  = st;
+				if (rc != 0)
+					err = e;
+				done = true;
+			};
+			CHECK(eng.submit_batch_request(std::move(item)) == 0, "PrefillDecode submit");
+			/* generate() must reject with -EBUSY while batch work is queued/active */
+			RunStats busy_st{};
+			CHECK(eng.generate(prompt, 1u, busy_st, nullptr, &err) == -EBUSY,
+			      "generate() must return -EBUSY while batch work is active");
+			uint32_t steps = 0u;
+			while (!done && steps < 64u) {
+				(void)eng.step_batch(&err);
+				steps++;
+			}
+			CHECK(done && done_rc == 0, err.c_str());
+			CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
+			      "PrefillDecode step_batch must release all KV blocks on completion");
+		};
+
+		RunStats pd_short{}, pd_long{};
+		run_via_step(short_prompt, pd_short);
+		run_via_step(long_prompt, pd_long);
+		CHECK(pd_short.generated_ids == ref_short.generated_ids,
+		      "PrefillDecode overlapped (<=chunk) via step_batch diverged from single ref");
+		CHECK(pd_short.state_transfer_bytes > 0u && pd_short.handoff_count > 0u,
+		      "PrefillDecode overlapped must report state_transfer_bytes & handoff_count");
+		CHECK(pd_long.generated_ids == ref_long.generated_ids,
+		      "PrefillDecode chunked (>chunk) via step_batch diverged from single ref");
+		CHECK(pd_long.state_transfer_bytes > 0u && pd_long.handoff_count > 0u,
+		      "PrefillDecode chunked must report state_transfer_bytes & handoff_count");
+	}
+
+	/* 2. Solo LayerSplit overlapped prefill (>chunk) parity + mid-stream cancellation cleanup */
+	{
+		EngineOptions opts{};
+		opts.mode               = ExecMode::LayerSplit;
+		opts.model_path         = tmp.path();
+		opts.split_layer        = 1u;
+		opts.first_gpu          = GpuChoice::Cpu;
+		opts.second_gpu         = cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+		opts.wire_f32           = true;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 4u;
+		opts.temperature        = 0.0f;
+		opts.max_batch_size     = 1u;
+		opts.prefix_cache_slots = 0u;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, err.c_str());
+		RunStats ls_long{};
+		CHECK(eng.generate(long_prompt, 5u, ls_long, nullptr, &err) == 0, err.c_str());
+		CHECK(ls_long.generated_ids == ref_long.generated_ids,
+		      "solo LayerSplit overlapped prefill diverged from single ref");
+		CHECK(ls_long.handoff_count == 3u + 4u, /* 3 prefill chunks + 4 decode steps */
+		      "solo LayerSplit overlapped prefill handoff_count mismatch");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u,
+		      "solo LayerSplit must release KV blocks after generate()");
+	}
+
+	std::printf("[PASS] unified_prefill_decode_step_and_busy_guard (%s): PD step_batch + -EBUSY + solo LS pipe ok\n",
+		    cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main()
@@ -4270,6 +4382,7 @@ int main()
 	test_generate_kv_pool_cap_and_cleanup(/*cpu_only=*/true);
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/true);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/true);
+	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/true);
 
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 	cinder_metal_ctx_t *mctx = nullptr;
@@ -4302,6 +4415,7 @@ int main()
 	test_generate_kv_pool_cap_and_cleanup(/*cpu_only=*/false);
 	test_batch_hybrid_cow_prefix_cache(/*cpu_only=*/false);
 	test_batch_speculative_cow_rejected_draft_isolation(/*cpu_only=*/false);
+	test_unified_prefill_decode_step_and_busy_guard(/*cpu_only=*/false);
 #endif
 
 	if (g_fails != 0) {
