@@ -1035,6 +1035,19 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(st->event_sync_count == sync_before_b + 1); /* drained batch_meta_pending_ */
 			CHECK(st->memcpy_count == mc_before_b + 2);
 
+			/* Failure on 1st memcpy_async inside upload_batch_meta() (fail_memcpy_after = 0)
+			 * drains any prior pending batch metadata and leaves pending_async_ops == 0 */
+			const BatchItem items_c0[2] = {{1u, 1u}, {3u, 0u}};
+			st->fail_memcpy_after = 0; /* slots H2D fails immediately */
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_c0, 2u) == -EIO);
+			CHECK(st->pending_async_ops == 0);
+			st->fail_memcpy_after = -1;
+
+			/* Cache was invalidated so retry uploads both buffers and succeeds */
+			const int mc_before_retry0 = st->memcpy_count;
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_c0, 2u) == 0);
+			CHECK(st->memcpy_count == mc_before_retry0 + 2);
+
 			/* Partial failure inside upload_batch_meta(): 1st memcpy_async succeeds,
 			 * 2nd memcpy_async fails -> MUST sync() before returning so pending_async_ops == 0! */
 			const BatchItem items_c[2] = {{1u, 0u}, {3u, 1u}};
@@ -1048,6 +1061,29 @@ void run_tests(const std::string &mock_lib_path)
 			const int mc_before_retry = st->memcpy_count;
 			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_c, 2u) == 0);
 			CHECK(st->memcpy_count == mc_before_retry + 2);
+
+			/* Dense-layer (!lw.is_moe) split-MoE begin returns 0 and zeros out_remote_active */
+			{
+				cinder_metal_ctx_t *dmctx = nullptr;
+				cinder_metal_buf_t *dshared = nullptr;
+				CHECK(cinder_metal_ctx_create(&dmctx) == 0);
+				CHECK(cinder_metal_hip_alloc(dmctx, hip->hip_alloc_fns(), 65536u,
+							     CINDER_METAL_FLAG_ALLOW_STAGED, &dshared) == 0);
+
+				uint32_t dense_remote = 77u;
+				CHECK(hip->run_layer_split_moe_begin_slot(
+					      0u, 2u, 2u, 2u, 0u, 2u, dshared, 0u, 4096u, true, &dense_remote) == 0);
+				CHECK(dense_remote == 0u);
+
+				dense_remote = 88u;
+				const BatchItem dense_split_items[2] = {{0u, 4u}, {2u, 4u}};
+				CHECK(hip->run_layer_split_moe_begin_batched(
+					      1u, dense_split_items, 2u, 0u, 2u, dshared, 0u, 4096u, true, &dense_remote) == 0);
+				CHECK(dense_remote == 0u);
+
+				CHECK(cinder_metal_buf_destroy(dshared) == 0);
+				cinder_metal_ctx_destroy(dmctx);
+			}
 
 			/* Slot-specific capture & restore on slot 0 and slot 2 (Linear + FullAttention) */
 			StateSnapshot snap0, snap2;
@@ -1183,6 +1219,7 @@ void run_tests(const std::string &mock_lib_path)
 			/* Truncated slot-0 snapshot must NOT reset slot 0 or clear active mtp_h_tokens_ */
 			StateSnapshot moe_snap0;
 			CHECK(hip_trunk->capture_state_snapshot_slot(0u, 2u, 2u, moe_snap0) == 0);
+			CHECK(moe_snap0.mtp_seq_len == 2u);
 			StateSnapshot trunc_moe_snap0 = moe_snap0;
 			trunc_moe_snap0.payload.pop_back();
 			mock_hip_state *mst = get_state();
@@ -1193,8 +1230,15 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(mst->memcpy_count == memcpy_before_moe_trunc);
 			CHECK(hip_trunk->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, logits.data()) == 0);
 
+			/* Cross-slot restore: restoring slot-0 snapshot (with mtp_seq_len > 0) into slot 2
+			 * skips MTP KV bytes (only 2 main-layer KV memcpys) and preserves slot-0 mtp_h_tokens_ */
+			const int memcpy_before_xslot = mst->memcpy_count;
+			CHECK(hip_trunk->restore_state_snapshot_slot(2u, moe_snap0) == 0);
+			CHECK(mst->memcpy_count == memcpy_before_xslot + 2);
+			CHECK(hip_trunk->run_mtp_step(&dec_tok, 4u, 1u, nullptr, 0u, true, logits.data()) == 0);
+
 			hip_trunk->reset_slot(0u);
-			CHECK(hip_trunk->run_mtp_step(&dec_tok, 4u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
+			CHECK(hip_trunk->run_mtp_step(&dec_tok, 5u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
 
 			CHECK(cinder_metal_buf_destroy(shared) == 0);
 			cinder_metal_ctx_destroy(mctx);
@@ -1249,6 +1293,12 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip->restore_state_snapshot_slot(2u, q4_trunc) == -EINVAL);
 			CHECK(qst->memset_count == memset_before_q4);
 			CHECK(qst->memcpy_count == memcpy_before_q4);
+
+			/* Kernel launch failure inside run_qsa_pool_range() during restore drains async ops */
+			qst->fail_launch_after = 0;
+			CHECK(hip->restore_state_snapshot_slot(2u, q4_snap2) == -EIO);
+			CHECK(qst->pending_async_ops == 0);
+			qst->fail_launch_after = -1;
 		}
 	}
 
