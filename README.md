@@ -31,7 +31,7 @@ Apple Silicon Macs have Thunderbolt 5 (`80 Gb/s`) but no native AMD GPU driver. 
     - **`Qwen3.5-9B-Q4_K_M`** (`256` generated tokens across 4 concurrent SSE streams, `100%` exact 4/4 greedy match vs `B=1`): `single-metal` `82.6 →` **`198.9 tok/s` (`2.41×`)**; `single-hip` (R9700) `55.3 →` **`68.6 tok/s` (`1.24×`)**; `layer-split` (R9700 → M5 Ultra, `zero_copy=true`) `66.7 →` **`117.8 tok/s` (`1.77×`)** + 1-of-4 mid-stream disconnect verified clean.
     - **`Qwen3.6-35B-A3B-UD-Q4_K_M` Option 2 Hybrid MTP (`R9700 MTP → M5 Ultra`, `K=2`, `zero_copy=true`)**: solo MTP **`111.0 tok/s`** (`spec_mode_active=1`, `36/54` accept) → 4 concurrent SSE streams **`226.0 tok/s`** (`2.04×`, `peak_batch=4`, `spec_mode_active=0`) → resumed solo MTP **`110.4 tok/s`** (`spec_mode_active=1`, `54` drafted), `100%` greedy parity across all transitions.
     - **`mlx-community/Qwen3.5-0.8B-4bit` (`single-hip` R9700 MLX Affine)**: `182.1 →` **`295.0 tok/s` (`1.62×`)**, `100%` exact 4/4 greedy match.
-    - _Future orthogonal optimization:_ PagedAttention block tables (Approach B) can drop in behind the same multi-slot `ComputeBackend` seam for high-concurrency / long-context memory efficiency.
+13. **Stage 2b.4 (PagedAttention, KV Quantization, CoW Prefix Sharing & Split-K FlashDecoding):** Unified block-paged (`block_size = 16`, head-major) `KvBlockPool` (`engine/kv_block_pool.h/.cpp`) across `CpuRefBackend`, `MetalBackend`, and `HipBackend` with independent **`F16` / `Q8_0` / `Q4_0` K/V quantization** (`--kv-type`, `--kv-type-k`, `--kv-type-v`, `--kv-pool-tokens`, VRAM-aware auto sizing), **adaptive 2-pass Split-K FlashDecoding** (`gqa_attention_paged_splitk` + `gqa_splitk_reduce` for `seq_len >= 512`), immutable full-block SplitMix64 **in-VRAM CoW prefix sharing** integrated with hybrid host-RAM `PrefixCache` (`skip_kv_blocks`), immediate block reclamation on slot completion, watermark-gated admission + atomic dual-backend graceful preemption in `ContinuousBatcher`, and live `/v1/status` (`cinder.kv_pool`) + Prometheus `/metrics` (`cinder_serve_kv_*`) telemetry.
 
 ## Quick Run
 
@@ -67,7 +67,8 @@ make engine-hsaco   # compiles engine/kernels/r9700_ops.hip -> build/engine/r970
 ./build/cinder-infer --mode single-hip --model /path/to/mlx-Qwen3.5-0.8B-4bit --prompt "Hello" --max-tokens 64
 ./build/cinder-serve --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf --model-alias qwen3.6-35b-a3b \
   --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2 \
-  --max-batch-size 4 --context-len 8192 --prefix-cache-slots 4 --prefix-cache-mb 4096 --host 127.0.0.1 --port 18080
+  --max-batch-size 4 --context-len 8192 --kv-type q8_0 --kv-pool-tokens 16384 \
+  --prefix-cache-slots 4 --prefix-cache-mb 4096 --host 127.0.0.1 --port 18080
 CINDER_SOCKET=/tmp/cinderd.sock ./build/hip/hrx-info
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
 CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
@@ -118,7 +119,7 @@ Pass `--no-loom` to run `cinderd` + telemetry only (e.g., when delegating model 
 
 ### Using `cinder-serve` Behind `llama-swap`
 
-`build/cinder-serve` exposes `/health` (`503` while loading → `200` when ready), `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/status`, and Prometheus `/metrics`, and drains cleanly on `SIGTERM` with `0` leaked DART allocations:
+`build/cinder-serve` exposes `/health` (`503` while loading → `200` when ready), `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/status` (including `cinder.batch` and `cinder.kv_pool.{block_size,total_blocks,used_blocks,warm_blocks,free_blocks,shared_block_hits,block_evictions,preemptions,kv_type_k,kv_type_v}`), and Prometheus `/metrics` (including `cinder_serve_kv_blocks_{total,used,warm}`, `cinder_serve_kv_shared_hits_total`, and `cinder_serve_kv_preemptions_total`), and drains cleanly on `SIGTERM` with `0` leaked DART allocations. Both `cinder-infer` and `cinder-serve` accept `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = auto):
 
 ```yaml
 models:
@@ -143,7 +144,7 @@ models:
 - `docs/research/2026-11-radeon-r9700-macos-landscape-and-directions.md` — November 2026 ecosystem survey and research roadmap.
 - `patches/hrx-system/` — pinned `ROCm/hrx-system` macOS arm64 + Cinder KFD/DRM patch (`cinder-macos-arm64.patch`).
 - `src/` — `tinygpu_bridge`, Stage 0 probe, Stage 1a compute smoke, `cinderd`, `cinder-stat`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, Stage 2a `libcinder_metal` + `cinder_metal_ring` + HIP/HSA adapters, and live hardware tests (`test_cinder_drm`, `test_cinder_kfd_lx`, `test_cinder_hsa`, `test_cinder_hip`, `test_cinder_metal_dual`).
-- `engine/` — Stage 2b dual-GPU inference engine (`model_store`, `gguf`, `ggml_dequant`, `mlx_safetensors`, `json`, `model_config`, `tokenizer`, `prefix_cache`, `reasoning_parser`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `batch_scheduler`, `cli_options`, `main` → `cinder-infer`, `server`/`serve_main` → `cinder-serve`).
+- `engine/` — Stage 2b dual-GPU inference engine (`model_store`, `gguf`, `ggml_dequant`, `mlx_safetensors`, `json`, `model_config`, `tokenizer`, `prefix_cache`, `kv_block_pool`, `reasoning_parser`, `backend_cpu`, `backend_metal` + `kernels/metal_ops.metal` + `kernels/metal_params.h`, `backend_hip` + `kernels/r9700_ops.hip`, `scheduler`, `batch_scheduler`, `cli_options`, `main` → `cinder-infer`, `server`/`serve_main` → `cinder-serve`).
 - `scripts/` — build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service management (`cinder-service.sh`), and live hardware validation helpers.
 - `tools/` — `cinder_dock_agent.py` (macOS + Cinder GPU + `loom-serve`/`cinder-serve` telemetry publisher for Negent Dockr).
-- `tests/` — C/C++ unit, parity, MLX, batch, server, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_mlx`, `test_engine_batch`, `test_engine_parity`, `test_engine_hip_mock`, `test_engine_serve`) plus CPython unit tests for host/telemetry tooling.
+- `tests/` — C/C++ unit, parity, MLX, KV-pool, batch, server, and mock-HIP tests (`test_cinder_*`, `test_engine_gguf`, `test_engine_mlx`, `test_engine_kv_pool`, `test_engine_batch`, `test_engine_parity`, `test_engine_hip_mock`, `test_engine_serve`) plus CPython unit tests for host/telemetry tooling.

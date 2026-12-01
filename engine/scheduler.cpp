@@ -102,6 +102,15 @@ bool has_linear_layers(const ModelConfig &cfg)
 	return false;
 }
 
+bool has_full_attention_layers(const ModelConfig &cfg)
+{
+	for (uint32_t l = 0; l < cfg.n_layers; l++) {
+		if (cfg.layer_kind(l) == LayerKind::FullAttention)
+			return true;
+	}
+	return false;
+}
+
 bool has_recurrent_state(const ModelConfig &cfg)
 {
 	return has_linear_layers(cfg) || cfg.has_ple();
@@ -195,23 +204,36 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					 uint32_t layer,
 					 uint32_t ctx_len,
 					 uint32_t hist_slots,
-					 uint32_t n_slots = 1u)
+					 uint32_t n_slots,
+					 const EngineOptions &opts,
+					 bool include_paged_kv = true)
 {
 	uint64_t bytes = 0u;
 	const uint64_t seq   = static_cast<uint64_t>(ctx_len);
 	const uint64_t slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots));
 
 	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
-		/* Per-slot K + V FP16 caches */
-		uint64_t attn_bytes = 2ull * seq * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+		if (include_paged_kv) {
+			/* Paged + quantized K + V block pool */
+			uint64_t num_blocks = KvBlockPool::default_pool_blocks(
+				static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
+			if (num_blocks == 0u) {
+				const uint64_t per_slot_blks = KvBlockPool::blocks_for_tokens(ctx_len);
+				num_blocks = std::max<uint64_t>(1ull, slots * per_slot_blks);
+			}
+			const uint64_t k_rb = kv_row_bytes(opts.kv_type_k, cfg.head_dim);
+			const uint64_t v_rb = kv_row_bytes(opts.kv_type_v, cfg.head_dim);
+			bytes += num_blocks * static_cast<uint64_t>(cfg.n_kv_heads) *
+				 static_cast<uint64_t>(kKvBlockSize) * (k_rb + v_rb);
+		}
 		const uint32_t kpool = cfg.qsa_compress_ratio(layer);
 		if (kpool > 0u && cfg.indexer_head_dim > 0u) {
 			/* Per-slot QSA raw + pooled indexer keys (FP32) */
-			attn_bytes += seq * cfg.indexer_head_dim * sizeof(float);
+			uint64_t qsa_bytes = seq * cfg.indexer_head_dim * sizeof(float);
 			const uint64_t max_blk = (seq / kpool) + 1ull;
-			attn_bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
+			qsa_bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
+			bytes += slots * qsa_bytes;
 		}
-		bytes += slots * attn_bytes;
 	} else {
 		/* DeltaNet conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
 		const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
@@ -266,6 +288,14 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		const uint64_t kv_dim = static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim;
 		bytes += cap * (4ull * q_dim + 2ull * kv_dim) * sizeof(float);
 
+		if (has_full_attention_layers(cfg)) {
+			/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
+			const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
+			constexpr uint64_t kMaxSplitK = 32ull;
+			bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxSplitK *
+				 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
+		}
+
 		if (has_linear_layers(cfg)) {
 			bytes += cap * (2ull * cfg.ssm_qkv_dim + 2ull * cfg.ssm_inner_dim +
 					2ull * cfg.ssm_val_heads) * sizeof(float);
@@ -308,6 +338,83 @@ double resolve_hip_budget_bytes(const EngineOptions &opts)
 			? opts.hip_vram_budget_gb
 			: 28.0f;
 	return static_cast<double>(std::max(1.0f, budget_gb)) * 1e9 * 0.90;
+}
+
+uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
+				     const ModelConfig &cfg,
+				     const EngineOptions &opts,
+				     uint32_t ctx_len,
+				     uint32_t effective_slots,
+				     bool hip_owns_layers,
+				     uint32_t hip_layer_start,
+				     uint32_t hip_layer_end,
+				     bool hip_has_embed,
+				     bool hip_has_head,
+				     uint32_t hip_offloaded_experts = 0u)
+{
+	if (opts.kv_pool_tokens > 0u)
+		return opts.kv_pool_tokens;
+
+	const uint64_t slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(effective_slots));
+	uint64_t desired = slots * static_cast<uint64_t>(ctx_len);
+
+	if (hip_owns_layers && hip_layer_end > hip_layer_start && effective_slots > 1u) {
+		uint64_t n_hip_full = 0u;
+		for (uint32_t l = hip_layer_start; l < hip_layer_end && l < cfg.n_layers; l++) {
+			if (cfg.layer_kind(l) == LayerKind::FullAttention)
+				n_hip_full++;
+		}
+		if (n_hip_full > 0u) {
+			const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
+						    ? (opts.draft_tokens + 1u) : 0u;
+			const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
+			uint64_t fixed_bytes = estimate_scratch_vram_bytes(
+				cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len);
+			if (hip_has_embed) {
+				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
+					fixed_bytes += emb->nbytes;
+			}
+			if (hip_has_head)
+				fixed_bytes += estimate_head_weight_bytes(store, cfg, hip_has_embed);
+
+			uint64_t owned_layer_w = 0u;
+			for (uint32_t l = hip_layer_start; l < hip_layer_end && l < cfg.n_layers; l++) {
+				owned_layer_w += per_layer_w[l];
+				fixed_bytes += estimate_layer_state_vram_bytes(
+					cfg, l, ctx_len, hist_slots, effective_slots, opts,
+					/*include_paged_kv=*/false);
+			}
+			if (hip_offloaded_experts > 0u && cfg.n_experts > 0u) {
+				const uint64_t total_exp_b = estimate_total_expert_bytes(store, cfg.n_layers);
+				const uint64_t off_b = (total_exp_b * hip_offloaded_experts) / cfg.n_experts;
+				if (owned_layer_w > off_b)
+					owned_layer_w -= off_b;
+				else
+					owned_layer_w = 0u;
+			}
+			fixed_bytes += owned_layer_w;
+
+			const uint64_t k_rb = kv_row_bytes(opts.kv_type_k, cfg.head_dim);
+			const uint64_t v_rb = kv_row_bytes(opts.kv_type_v, cfg.head_dim);
+			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(cfg.n_kv_heads) *
+							 static_cast<uint64_t>(kKvBlockSize) * (k_rb + v_rb);
+			const double budget_bytes = resolve_hip_budget_bytes(opts);
+			const uint64_t floor_tokens = std::max<uint64_t>(
+				static_cast<uint64_t>(ctx_len), slots * 256ull);
+			if (per_block_bytes > 0u) {
+				uint64_t max_toks = 0u;
+				if (budget_bytes > static_cast<double>(fixed_bytes)) {
+					const uint64_t max_blks = static_cast<uint64_t>(
+						(budget_bytes - static_cast<double>(fixed_bytes)) /
+						static_cast<double>(per_block_bytes));
+					max_toks = max_blks * static_cast<uint64_t>(kKvBlockSize);
+				}
+				desired = std::min<uint64_t>(desired, std::max<uint64_t>(floor_tokens, max_toks));
+			}
+		}
+	}
+
+	return static_cast<uint32_t>(std::min<uint64_t>(desired, 0xFFFFFFFFULL));
 }
 
 int sync_shared_direction(cinder_metal_buf_t *shared,
@@ -442,7 +549,8 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
 	uint64_t all_layers_bytes = 0u;
 	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		const uint64_t st_b = estimate_layer_state_vram_bytes(cfg, l, ctx_len, hist_slots, n_slots);
+		const uint64_t st_b = estimate_layer_state_vram_bytes(
+			cfg, l, ctx_len, hist_slots, n_slots, opts);
 		per_layer_total[l] = per_layer_w[l] + st_b;
 		all_layers_bytes += per_layer_total[l];
 	}
@@ -531,7 +639,8 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 				uint64_t all_layer_w = 0u;
 				for (uint32_t l = 0; l < cfg.n_layers; l++) {
 					all_layer_w += per_layer_w[l];
-					trunk_fixed += estimate_layer_state_vram_bytes(cfg, l, ctx_len, 0u, n_slots);
+					trunk_fixed += estimate_layer_state_vram_bytes(
+						cfg, l, ctx_len, 0u, n_slots, opts);
 				}
 				if (all_layer_w > total_exp_bytes)
 					trunk_fixed += (all_layer_w - total_exp_bytes);
@@ -604,9 +713,14 @@ void DualGpuEngine::shutdown()
 	effective_slots_      = 1u;
 	resolved_split_layer_ = 0u;
 	resolved_hip_experts_ = 0u;
-	expert_in_offset_     = 0u;
-	expert_route_offset_  = 0u;
-	expert_out_offset_    = 0u;
+	expert_in_offset_       = 0u;
+	expert_route_offset_    = 0u;
+	expert_out_offset_      = 0u;
+	effective_kv_seq_limit_ = 0u;
+	{
+		std::lock_guard<std::mutex> lk(kv_stats_mu_);
+		cached_kv_stats_ = KvPoolStats{};
+	}
 }
 
 PrefixCacheStats DualGpuEngine::prefix_cache_stats() const
@@ -708,8 +822,9 @@ int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
 					 const char *err_prefix,
 					 std::string *err)
 {
+	const uint32_t eff_ctx_len = effective_kv_seq_limit();
 	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < req.max_tokens && pos < opts_.context_len) {
+	while (stats.generated_tokens < req.max_tokens && pos < eff_ctx_len) {
 		if (is_req_stopped(req, stats)) {
 			if (is_req_cancelled(req))
 				stats.cancelled = true;
@@ -733,6 +848,8 @@ int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
 		if (processed)
 			processed->push_back(cur_tok);
 		pos++;
+		if ((pos & (kKvBlockSize - 1u)) == 1u)
+			refresh_kv_pool_stats();
 
 		if (opts_.dump_logits)
 			stats.last_logits = logits;
@@ -774,6 +891,55 @@ BatchRuntimeStatus DualGpuEngine::batch_status() const
 		return st;
 	}
 	return batcher_->status();
+}
+
+uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const
+{
+	uint32_t min_total = 0u;
+	if (primary_) {
+		const KvPoolStats ps = primary_->kv_pool_stats();
+		if (ps.total_blocks > 0u)
+			min_total = ps.total_blocks;
+	}
+	if ((opts_.mode == ExecMode::LayerSplit ||
+	     opts_.mode == ExecMode::PrefillDecode ||
+	     (opts_.mode == ExecMode::Speculative && opts_.draft_mode == DraftMode::External)) &&
+	    secondary_) {
+		const KvPoolStats ss = secondary_->kv_pool_stats();
+		if (ss.total_blocks > 0u)
+			min_total = (min_total > 0u) ? std::min(min_total, ss.total_blocks) : ss.total_blocks;
+	}
+	if (min_total == 0u)
+		return opts_.context_len;
+	const uint64_t pool_toks = static_cast<uint64_t>(min_total) * kKvBlockSize;
+	return static_cast<uint32_t>(std::min<uint64_t>(opts_.context_len, pool_toks));
+}
+
+void DualGpuEngine::refresh_kv_pool_stats()
+{
+	KvPoolStats st{};
+	if (primary_) {
+		st = primary_->kv_pool_stats();
+		if (st.total_blocks == 0u && opts_.mode == ExecMode::LayerSplit && secondary_) {
+			KvPoolStats sec = secondary_->kv_pool_stats();
+			if (sec.total_blocks > 0u)
+				st = sec;
+		}
+	}
+	std::lock_guard<std::mutex> lk(kv_stats_mu_);
+	cached_kv_stats_ = st;
+}
+
+KvPoolRuntimeStats DualGpuEngine::kv_pool_stats() const
+{
+	KvPoolRuntimeStats out{};
+	{
+		std::lock_guard<std::mutex> lk(kv_stats_mu_);
+		out.pool = cached_kv_stats_;
+	}
+	if (batcher_)
+		out.preemptions = batcher_->preemptions_total();
+	return out;
 }
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
@@ -937,6 +1103,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	effective_slots_     = effective_batch_slots(opts_);
 	opts_.max_batch_size = effective_slots_;
 
+	if (!kv_type_valid_for_head_dim(opts_.kv_type_k, cfg_.head_dim) ||
+	    !kv_type_valid_for_head_dim(opts_.kv_type_v, cfg_.head_dim)) {
+		set_err(err, "quantized KV cache (q8_0/q4_0) requires head_dim % 32 == 0");
+		shutdown();
+		return -EINVAL;
+	}
+
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
@@ -958,9 +1131,14 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
-		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
+		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
+			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+			choice == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
+		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
+					  opts_.kv_type_k, opts_.kv_type_v};
+		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc != 0) {
-			set_err(err, "primary alloc_state_slots failed (" + std::to_string(rc) + ")");
+			set_err(err, "primary alloc_state_paged failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1000,11 +1178,21 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
+		const bool hip_first  = (opts_.first_gpu == GpuChoice::Hip);
+		const bool hip_second = (opts_.second_gpu == GpuChoice::Hip);
+		const bool hip_owns   = hip_first || hip_second;
+		const uint32_t hip_l0 = hip_first ? 0u : resolved_split_layer_;
+		const uint32_t hip_l1 = hip_second ? cfg_.n_layers : resolved_split_layer_;
+		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
+			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+			hip_owns, hip_l0, hip_l1, hip_first, hip_second);
+		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
+					  opts_.kv_type_k, opts_.kv_type_v};
+		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc == 0)
-			rc = secondary_->alloc_state_slots(opts_.context_len, effective_slots_);
+			rc = secondary_->alloc_state_paged(kv_cfg);
 		if (rc != 0) {
-			set_err(err, "layer-split alloc_state_slots failed (" + std::to_string(rc) + ")");
+			set_err(err, "layer-split alloc_state_paged failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1072,11 +1260,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
+		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
+			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+			opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
+			resolved_hip_experts_);
+		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
+					  opts_.kv_type_k, opts_.kv_type_v};
+		rc = primary_->alloc_state_paged(kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state(opts_.context_len);
 		if (rc != 0) {
-			set_err(err, "expert-split alloc_state_slots failed (" + std::to_string(rc) + ")");
+			set_err(err, "expert-split alloc_state_paged failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1172,11 +1366,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 
-			rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
+			const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
+				*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+				opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
+			const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
+						  opts_.kv_type_k, opts_.kv_type_v};
+			rc = primary_->alloc_state_paged(kv_cfg);
 			if (rc == 0)
 				rc = secondary_->alloc_state(opts_.context_len);
 			if (rc != 0) {
-				set_err(err, "speculative MTP alloc_state_slots failed (" + std::to_string(rc) + ")");
+				set_err(err, "speculative MTP alloc_state_paged failed (" + std::to_string(rc) + ")");
 				shutdown();
 				return rc;
 			}
@@ -1251,11 +1450,20 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state_slots(opts_.context_len, effective_slots_);
+		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
+			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+			opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
+		const KvPoolConfig target_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
+						 opts_.kv_type_k, opts_.kv_type_v};
+		const bool draft_quant_ok = (draft_cfg_.head_dim > 0u && (draft_cfg_.head_dim % 32u) == 0u);
+		const KvPoolConfig draft_kv_cfg{opts_.context_len, 1u, opts_.context_len,
+						draft_quant_ok ? opts_.kv_type_k : KvCacheType::F16,
+						draft_quant_ok ? opts_.kv_type_v : KvCacheType::F16};
+		rc = primary_->alloc_state_paged(target_kv_cfg);
 		if (rc == 0)
-			rc = secondary_->alloc_state(opts_.context_len);
+			rc = secondary_->alloc_state_paged(draft_kv_cfg);
 		if (rc != 0) {
-			set_err(err, "speculative alloc_state_slots failed (" + std::to_string(rc) + ")");
+			set_err(err, "speculative alloc_state_paged failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1289,11 +1497,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		rc = primary_->alloc_state(opts_.context_len);
+		const uint32_t pd_pool_tokens = (opts_.kv_pool_tokens > 0u)
+							? opts_.kv_pool_tokens
+							: opts_.context_len;
+		const KvPoolConfig pd_kv_cfg{opts_.context_len, 1u, pd_pool_tokens,
+					     opts_.kv_type_k, opts_.kv_type_v};
+		rc = primary_->alloc_state_paged(pd_kv_cfg);
 		if (rc == 0)
-			rc = secondary_->alloc_state(opts_.context_len);
+			rc = secondary_->alloc_state_paged(pd_kv_cfg);
 		if (rc != 0) {
-			set_err(err, "prefill-decode alloc_state failed (" + std::to_string(rc) + ")");
+			set_err(err, "prefill-decode alloc_state_paged failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
@@ -1306,6 +1519,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return rc;
 		}
+		effective_kv_seq_limit_ = compute_effective_kv_seq_limit();
+		refresh_kv_pool_stats();
 		return 0;
 	}
 
@@ -1316,6 +1531,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	batcher_ = std::make_unique<ContinuousBatcher>(*this, effective_slots_);
+	effective_kv_seq_limit_ = compute_effective_kv_seq_limit();
+	refresh_kv_pool_stats();
 	return 0;
 }
 
@@ -1349,6 +1566,25 @@ int DualGpuEngine::generate(const GenerateRequest &req,
 		set_err(err, "prompt length exceeds context_len");
 		return -EINVAL;
 	}
+	if (req.prompt_ids.size() > effective_kv_seq_limit()) {
+		set_err(err, "prompt exceeds --kv-pool-tokens capacity");
+		return -ENOSPC;
+	}
+
+	struct GenerateCleanupGuard {
+		DualGpuEngine *self;
+		~GenerateCleanupGuard()
+		{
+			if (self->primary_ && self->primary_->bind_thread() == 0)
+				self->primary_->reset_slot(0u);
+			if (self->secondary_ &&
+			    self->opts_.mode != ExecMode::ExpertSplit &&
+			    self->secondary_->bind_thread() == 0) {
+				self->secondary_->reset_slot(0u);
+			}
+			self->refresh_kv_pool_stats();
+		}
+	} cleanup_guard{this};
 
 	stats.prompt_tokens = static_cast<uint32_t>(req.prompt_ids.size());
 	if (shared_) {
@@ -1520,6 +1756,7 @@ int DualGpuEngine::run_single(const GenerateRequest &req,
 	}
 	const auto t_pf1 = SteadyClock::now();
 	stats.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+	refresh_kv_pool_stats();
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
@@ -1807,6 +2044,7 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 
 	const auto t_pf1 = SteadyClock::now();
 	stats.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+	refresh_kv_pool_stats();
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
@@ -1825,9 +2063,10 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 	uint32_t pos = prompt_len;
 	std::vector<int32_t> processed = prompt_ids;
 	const size_t tok_payload = res_dim * elem_bytes;
+	const uint32_t eff_ctx_len = effective_kv_seq_limit();
 
 	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+	while (stats.generated_tokens < max_tokens && pos < eff_ctx_len) {
 		if (is_req_stopped(req, stats)) {
 			if (is_req_cancelled(req))
 				stats.cancelled = true;
@@ -1893,6 +2132,8 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 		}
 		processed.push_back(cur_tok);
 		pos++;
+		if ((pos & (kKvBlockSize - 1u)) == 1u)
+			refresh_kv_pool_stats();
 
 		if (opts_.dump_logits)
 			stats.last_logits = logits;
@@ -2113,6 +2354,7 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 	}
 	const auto t_pf1 = SteadyClock::now();
 	stats.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+	refresh_kv_pool_stats();
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
@@ -2129,8 +2371,9 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 	}
 
 	std::vector<int32_t> processed = prompt_ids;
+	const uint32_t eff_ctx_len = effective_kv_seq_limit();
 	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+	while (stats.generated_tokens < max_tokens && pos < eff_ctx_len) {
 		if (is_req_stopped(req, stats)) {
 			if (is_req_cancelled(req))
 				stats.cancelled = true;
@@ -2153,6 +2396,8 @@ int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 		}
 		processed.push_back(cur_tok);
 		pos++;
+		if ((pos & (kKvBlockSize - 1u)) == 1u)
+			refresh_kv_pool_stats();
 
 		if (opts_.dump_logits)
 			stats.last_logits = logits;
@@ -2388,6 +2633,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 	}
 	const auto t_pf1 = SteadyClock::now();
 	stats.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+	refresh_kv_pool_stats();
 
 	if (opts_.dump_logits)
 		stats.last_logits = target_logits;
@@ -2455,16 +2701,17 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 	std::vector<float> target_p;
 	std::vector<float> residual_p;
 
+	const uint32_t eff_ctx_len = effective_kv_seq_limit();
 	const auto t_dec0 = SteadyClock::now();
 
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+	while (stats.generated_tokens < max_tokens && pos < eff_ctx_len) {
 		if (is_req_stopped(req, stats)) {
 			if (is_req_cancelled(req))
 				stats.cancelled = true;
 			break;
 		}
 		const uint32_t remaining = max_tokens - stats.generated_tokens;
-		const uint32_t ctx_left  = opts_.context_len - pos;
+		const uint32_t ctx_left  = eff_ctx_len - pos;
 		const uint32_t max_pkt_k = is_mtp
 						   ? opts_.draft_tokens
 						   : static_cast<uint32_t>(
@@ -2800,6 +3047,7 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 		for (uint32_t j = 0; j < accepted_prefix_len; j++)
 			processed.push_back(verify_tokens[j]);
 		pos += accepted_prefix_len;
+		refresh_kv_pool_stats();
 		cur_tok = bonus_tok;
 		if (done)
 			break;
@@ -3145,6 +3393,7 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 
 	const auto t_pf1 = SteadyClock::now();
 	stats.prefill_ms = elapsed_ms(t_pf0, t_pf1);
+	refresh_kv_pool_stats();
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;

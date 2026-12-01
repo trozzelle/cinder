@@ -246,9 +246,9 @@ const char *compute_finish_reason(const GenerateRequest &req,
 				  const RunStats &st,
 				  const Tokenizer &tok)
 {
-	const bool hit_len = (st.generated_tokens >= req.max_tokens &&
-			      !st.stopped_by_sequence &&
-			      (st.generated_ids.empty() || !tok.is_eos(st.generated_ids.back())));
+	(void)req;
+	const bool hit_eos = (!st.generated_ids.empty() && tok.is_eos(st.generated_ids.back()));
+	const bool hit_len = (!st.stopped_by_sequence && !hit_eos);
 	return hit_len ? "length" : "stop";
 }
 
@@ -840,8 +840,11 @@ void CinderServer::worker_loop()
 			std::deque<std::shared_ptr<PendingJob>> newly_queued;
 			std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
 			bool has_external_waiters = false;
-			const uint32_t cur_active = engine_.batch_status().active_slots;
-			const uint32_t free_slots = (max_slots > cur_active) ? (max_slots - cur_active) : 0u;
+			const BatchRuntimeStatus bstat = engine_.batch_status();
+			const uint32_t cur_active = bstat.active_slots;
+			const uint32_t free_slots = (bstat.pending_slots == 0u && max_slots > cur_active)
+							    ? (max_slots - cur_active)
+							    : 0u;
 			{
 				std::unique_lock<std::mutex> lk(queue_mu_);
 				if (!more_work && queue_.empty() &&
@@ -1140,22 +1143,28 @@ std::string CinderServer::format_status_json() const
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size();
 	}
-	const char *ph = (p == Phase::Failed) ? "failed" :
-			 (p == Phase::Loading) ? "loading" :
-			 (p == Phase::Stopping) ? "stopping" :
-			 (active > 0u) ? "active" : "idle";
 
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
+	KvPoolRuntimeStats kvs{};
 	bs.max_slots = opts_.engine.max_batch_size;
+	kvs.pool.kv_type_k = opts_.engine.kv_type_k;
+	kvs.pool.kv_type_v = opts_.engine.kv_type_v;
 	if (p == Phase::Ready) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
+		kvs = engine_.kv_pool_stats();
 		if (bs.max_slots <= 1u) {
 			bs.active_slots     = static_cast<uint32_t>(active);
 			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+		} else {
+			queued += bs.pending_slots;
 		}
 	}
+	const char *ph = (p == Phase::Failed) ? "failed" :
+			 (p == Phase::Loading) ? "loading" :
+			 (p == Phase::Stopping) ? "stopping" :
+			 (active > 0u || bs.pending_slots > 0u) ? "active" : "idle";
 
 	JsonValue st = JsonValue::make_object();
 	st["phase"]           = ph;
@@ -1176,6 +1185,18 @@ std::string CinderServer::format_status_json() const
 	bo["prefilling_slots"] = static_cast<int64_t>(bs.prefilling_slots);
 	bo["spec_mode_active"] = bs.spec_mode_active;
 
+	JsonValue kv = JsonValue::make_object();
+	kv["block_size"]        = static_cast<int64_t>(kvs.pool.block_size);
+	kv["total_blocks"]      = static_cast<int64_t>(kvs.pool.total_blocks);
+	kv["used_blocks"]       = static_cast<int64_t>(kvs.pool.used_blocks);
+	kv["warm_blocks"]       = static_cast<int64_t>(kvs.pool.warm_blocks);
+	kv["free_blocks"]       = static_cast<int64_t>(kvs.pool.free_blocks);
+	kv["shared_block_hits"] = static_cast<int64_t>(kvs.pool.shared_block_hits);
+	kv["block_evictions"]   = static_cast<int64_t>(kvs.pool.block_evictions);
+	kv["preemptions"]       = static_cast<int64_t>(kvs.preemptions);
+	kv["kv_type_k"]         = kv_cache_type_name(kvs.pool.kv_type_k);
+	kv["kv_type_v"]         = kv_cache_type_name(kvs.pool.kv_type_v);
+
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;
 	cobj["mode"]         = exec_mode_name(opts_.engine.mode);
@@ -1183,6 +1204,7 @@ std::string CinderServer::format_status_json() const
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
 	cobj["batch"]        = std::move(bo);
+	cobj["kv_pool"]      = std::move(kv);
 
 	JsonValue item = JsonValue::make_object();
 	item["id"]     = model_alias_;
@@ -1207,13 +1229,17 @@ std::string CinderServer::format_metrics() const
 	}
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
+	KvPoolRuntimeStats kvs{};
 	bs.max_slots = opts_.engine.max_batch_size;
 	if (phase_.load(std::memory_order_acquire) == Phase::Ready) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
+		kvs = engine_.kv_pool_stats();
 		if (bs.max_slots <= 1u) {
 			bs.active_slots     = static_cast<uint32_t>(active);
 			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+		} else {
+			queued += bs.pending_slots;
 		}
 	}
 
@@ -1244,7 +1270,17 @@ std::string CinderServer::format_metrics() const
 	   << "# TYPE cinder_serve_spec_drafted_total counter\n"
 	   << "cinder_serve_spec_drafted_total " << spec_drafted_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_spec_accepted_total counter\n"
-	   << "cinder_serve_spec_accepted_total " << spec_accepted_total_.load(std::memory_order_relaxed) << "\n";
+	   << "cinder_serve_spec_accepted_total " << spec_accepted_total_.load(std::memory_order_relaxed) << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_total gauge\n"
+	   << "cinder_serve_kv_blocks_total " << kvs.pool.total_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_used gauge\n"
+	   << "cinder_serve_kv_blocks_used " << kvs.pool.used_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_blocks_warm gauge\n"
+	   << "cinder_serve_kv_blocks_warm " << kvs.pool.warm_blocks << "\n"
+	   << "# TYPE cinder_serve_kv_shared_hits_total counter\n"
+	   << "cinder_serve_kv_shared_hits_total " << kvs.pool.shared_block_hits << "\n"
+	   << "# TYPE cinder_serve_kv_preemptions_total counter\n"
+	   << "cinder_serve_kv_preemptions_total " << kvs.preemptions << "\n";
 	return ss.str();
 }
 
@@ -1454,6 +1490,10 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		send_json_error(fd, 400, "prompt exceeds server context_len");
 		return;
 	}
+	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
+		return;
+	}
 
 	job->req.cancel_flag = &job->cancel_flag;
 
@@ -1537,10 +1577,19 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		return;
 	}
 	if (job->rc != 0) {
-		if (!sse.started)
-			send_json_error(fd, 500, job->err.empty() ? "generation failed" : job->err, "server_error");
-		else
+		if (!sse.started) {
+			if (job->rc == -ENOSPC) {
+				send_json_error(fd, 400,
+						job->err.empty() ? "prompt exceeds KV pool capacity" : job->err,
+						"invalid_request_error");
+			} else {
+				send_json_error(fd, 500,
+						job->err.empty() ? "generation failed" : job->err,
+						"server_error");
+			}
+		} else {
 			sse.finish_eof();
+		}
 		return;
 	}
 
@@ -1633,6 +1682,10 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 		send_json_error(fd, 400, "prompt exceeds server context_len");
 		return;
 	}
+	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
+		return;
+	}
 
 	job->req.cancel_flag = &job->cancel_flag;
 
@@ -1701,10 +1754,19 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 		return;
 	}
 	if (job->rc != 0) {
-		if (!sse.started)
-			send_json_error(fd, 500, job->err.empty() ? "generation failed" : job->err, "server_error");
-		else
+		if (!sse.started) {
+			if (job->rc == -ENOSPC) {
+				send_json_error(fd, 400,
+						job->err.empty() ? "prompt exceeds KV pool capacity" : job->err,
+						"invalid_request_error");
+			} else {
+				send_json_error(fd, 500,
+						job->err.empty() ? "generation failed" : job->err,
+						"server_error");
+			}
+		} else {
 			sse.finish_eof();
+		}
 		return;
 	}
 

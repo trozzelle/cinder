@@ -147,6 +147,27 @@ struct ContinuousBatcher::SlotCtx {
 	}
 };
 
+struct ContinuousBatcher::PreemptedSlot {
+	BatchSubmitItem      item;
+	EngineOptions        eff_opts;
+	std::mt19937_64      rng;
+	StopSequenceFilter   stop_filter;
+	RunStats             stats;
+	std::vector<int32_t> processed;
+	uint32_t             prompt_pos       = 0u;
+	uint32_t             pos              = 0u;
+	uint32_t             ckpt_target      = 0u;
+	int32_t              cur_tok          = -1;
+	SlotState            resume_state     = SlotState::Decoding;
+	bool                 checkpoint_saved = false;
+	SteadyClock::time_point prefill_t0{};
+	SteadyClock::time_point decode_t0{};
+	bool                 prefill_timing   = false;
+	bool                 decode_timing    = false;
+	StateSnapshot        primary_snap;
+	StateSnapshot        secondary_snap;
+};
+
 ContinuousBatcher::ContinuousBatcher(DualGpuEngine &engine, uint32_t max_slots)
 	: eng_(engine),
 	  max_slots_(std::clamp(max_slots, 1u, kMaxBatchSlots))
@@ -228,6 +249,7 @@ int ContinuousBatcher::submit(BatchSubmitItem item)
 		return -EINVAL;
 	std::lock_guard<std::mutex> lk(queue_mu_);
 	pending_.push_back(std::move(item));
+	pending_slots_.fetch_add(1u, std::memory_order_relaxed);
 	return 0;
 }
 
@@ -243,6 +265,7 @@ BatchRuntimeStatus ContinuousBatcher::status() const
 	st.max_slots        = max_slots_;
 	st.decoding_slots   = decoding_slots_.load(std::memory_order_relaxed);
 	st.prefilling_slots = prefilling_slots_.load(std::memory_order_relaxed);
+	st.pending_slots    = pending_slots_.load(std::memory_order_relaxed);
 	st.spec_mode_active = spec_mode_active_.load(std::memory_order_relaxed);
 	return st;
 }
@@ -263,9 +286,98 @@ uint32_t ContinuousBatcher::count_active_slots() const
 	return n;
 }
 
+uint32_t ContinuousBatcher::count_uncommitted_prefill_blocks() const
+{
+	uint64_t reserved = 0u;
+	for (const auto &s : slots_) {
+		if (s->state != SlotState::Prefilling)
+			continue;
+		const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(
+			static_cast<uint32_t>(s->item.req.prompt_ids.size()));
+		const uint32_t done_blks = KvBlockPool::blocks_for_tokens(s->prompt_pos);
+		if (prompt_blks > done_blks)
+			reserved += static_cast<uint64_t>(prompt_blks - done_blks);
+	}
+	return static_cast<uint32_t>(std::min<uint64_t>(reserved, 0xFFFFFFFFull));
+}
+
+uint32_t ContinuousBatcher::count_shared_prefix_blocks(const int32_t *token_ids,
+						       uint32_t max_tokens) const
+{
+	if (!token_ids || max_tokens < kKvBlockSize)
+		return 0u;
+	const bool sec_is_ls = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	bool have = false;
+	uint32_t min_active_shared = 0u;
+
+	auto active_discount_for = [&](const ComputeBackend *be) {
+		if (!be)
+			return;
+		const KvPoolStats st = be->kv_pool_stats();
+		if (st.total_blocks == 0u)
+			return;
+		const uint32_t matched = be->count_matching_prefix_blocks(token_ids, max_tokens);
+		/*
+		 * Warm (refcount == 0) blocks are already included in avail_blocks() and
+		 * decrement avail_blocks() when pinned; only Active (refcount >= 1) matching
+		 * blocks are truly free to share without consuming avail_blocks(). Since at
+		 * most st.warm_blocks of `matched` can be Warm, (matched - min(matched, warm))
+		 * is a safe lower bound on zero-cost Active shared blocks and prevents
+		 * preemption/resume thrashing on Warm blocks.
+		 */
+		const uint32_t active_lb = (matched > st.warm_blocks) ? (matched - st.warm_blocks) : 0u;
+		min_active_shared = have ? std::min(min_active_shared, active_lb) : active_lb;
+		have = true;
+	};
+
+	active_discount_for(eng_.primary_.get());
+	if (sec_is_ls)
+		active_discount_for(eng_.secondary_.get());
+
+	return have ? min_active_shared : 0u;
+}
+
+uint32_t ContinuousBatcher::min_total_kv_blocks() const
+{
+	uint32_t min_tot = 0u;
+	if (eng_.primary_) {
+		const KvPoolStats ps = eng_.primary_->kv_pool_stats();
+		if (ps.total_blocks > 0u)
+			min_tot = ps.total_blocks;
+	}
+	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
+		if (ss.total_blocks > 0u)
+			min_tot = (min_tot > 0u) ? std::min(min_tot, ss.total_blocks) : ss.total_blocks;
+	}
+	return min_tot;
+}
+
+uint32_t ContinuousBatcher::min_avail_kv_blocks() const
+{
+	bool have = false;
+	uint32_t min_av = 0u;
+	if (eng_.primary_) {
+		const KvPoolStats ps = eng_.primary_->kv_pool_stats();
+		if (ps.total_blocks > 0u) {
+			min_av = ps.free_blocks + ps.warm_blocks;
+			have   = true;
+		}
+	}
+	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+		const KvPoolStats ss = eng_.secondary_->kv_pool_stats();
+		if (ss.total_blocks > 0u) {
+			const uint32_t sec_av = ss.free_blocks + ss.warm_blocks;
+			min_av = have ? std::min(min_av, sec_av) : sec_av;
+			have   = true;
+		}
+	}
+	return min_av;
+}
+
 bool ContinuousBatcher::has_work() const
 {
-	if (count_active_slots() > 0u)
+	if (count_active_slots() > 0u || !preempted_.empty())
 		return true;
 	return !pending_empty();
 }
@@ -278,14 +390,25 @@ bool ContinuousBatcher::is_solo_spec_ready(bool has_external_waiters, bool requi
 	const bool state_ok = require_decoding
 				      ? (s0.state == SlotState::Decoding)
 				      : (s0.state != SlotState::Empty);
-	return state_ok && s0.speculative_eligible && !has_external_waiters && pending_empty();
+	return state_ok && s0.speculative_eligible && !has_external_waiters &&
+	       preempted_.empty() && pending_empty();
+}
+
+bool ContinuousBatcher::is_slot_hybrid(bool solo_spec) const
+{
+	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
+	return has_recurrent_state(eng_.cfg_) ||
+	       is_mtp_spec ||
+	       (solo_spec &&
+		eng_.opts_.draft_mode == DraftMode::External &&
+		has_recurrent_state(eng_.draft_cfg_));
 }
 
 bool ContinuousBatcher::should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const
 {
 	return eng_.tok_.is_eos(tok_id) ||
 	       slot.stats.generated_tokens >= slot.item.req.max_tokens ||
-	       (check_context && slot.pos >= eng_.opts_.context_len) ||
+	       (check_context && slot.pos >= eng_.effective_kv_seq_limit()) ||
 	       slot.stats.stopped_by_sequence ||
 	       is_req_cancelled(slot.item.req);
 }
@@ -302,11 +425,20 @@ void ContinuousBatcher::update_status_gauges(bool has_external_waiters)
 			dec++;
 		}
 	}
+	uint32_t q_cnt = 0u;
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		q_cnt = static_cast<uint32_t>(pending_.size());
+	}
+	q_cnt += static_cast<uint32_t>(preempted_.size());
+
 	active_slots_.store(act, std::memory_order_relaxed);
 	decoding_slots_.store(dec, std::memory_order_relaxed);
 	prefilling_slots_.store(pf, std::memory_order_relaxed);
+	pending_slots_.store(q_cnt, std::memory_order_relaxed);
 	spec_mode_active_.store(is_solo_spec_ready(has_external_waiters, /*require_decoding=*/false),
 				std::memory_order_relaxed);
+	eng_.refresh_kv_pool_stats();
 }
 
 void ContinuousBatcher::disable_spec_history_mode(SlotCtx &slot)
@@ -435,6 +567,18 @@ void ContinuousBatcher::finish_slot(uint32_t slot_id, int rc, const std::string 
 
 	auto cb = std::move(slot.item.on_done);
 	RunStats final_stats = std::move(slot.stats);
+
+	/* Immediately reclaim paged KV blocks so they return to Free/Warm without delay */
+	if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
+		eng_.primary_->reset_slot(slot_id);
+	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(slot_id);
+	} else if (eng_.opts_.mode == ExecMode::Speculative && slot_id == 0u && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(0u);
+	}
+
 	slot.clear();
 	update_status_gauges();
 
@@ -474,6 +618,33 @@ void ContinuousBatcher::sweep_cancelled()
 		}
 	}
 
+	std::vector<std::unique_ptr<PreemptedSlot>> dropped_preempted;
+	auto pit = preempted_.begin();
+	while (pit != preempted_.end()) {
+		auto &p = **pit;
+		if (global_cancel || is_req_cancelled(p.item.req)) {
+			dropped_preempted.push_back(std::move(*pit));
+			pit = preempted_.erase(pit);
+		} else {
+			++pit;
+		}
+	}
+	if (!dropped_preempted.empty() || !dropped.empty())
+		update_status_gauges();
+
+	for (auto &p : dropped_preempted) {
+		if (p->decode_timing) {
+			p->stats.decode_ms = elapsed_ms(p->decode_t0, SteadyClock::now());
+			p->decode_timing = false;
+		} else if (p->prefill_timing) {
+			p->stats.prefill_ms = elapsed_ms(p->prefill_t0, SteadyClock::now());
+			p->prefill_timing = false;
+		}
+		p->stats.cancelled = true;
+		if (p->item.on_done)
+			p->item.on_done(0, p->stats, "");
+	}
+
 	for (auto &it : dropped) {
 		RunStats st{};
 		st.prompt_tokens = static_cast<uint32_t>(it.req.prompt_ids.size());
@@ -483,26 +654,89 @@ void ContinuousBatcher::sweep_cancelled()
 	}
 }
 
-uint32_t ContinuousBatcher::try_restore_slot_prefix(SlotCtx &slot, bool solo_spec)
+void ContinuousBatcher::commit_slot_kv_blocks(uint32_t slot_id,
+					      const int32_t *tokens,
+					      uint32_t pos_start,
+					      uint32_t n_tokens,
+					      bool include_ext_draft)
 {
-	if (!eng_.prefix_cache_ || !eng_.prefix_cache_->enabled() ||
-	    eng_.opts_.mode == ExecMode::PrefillDecode) {
+	if (!tokens || n_tokens == 0u)
+		return;
+	if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
+		(void)eng_.primary_->commit_full_kv_blocks(slot_id, tokens, pos_start, n_tokens);
+	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0)
+			(void)eng_.secondary_->commit_full_kv_blocks(slot_id, tokens, pos_start, n_tokens);
+	} else if (include_ext_draft && slot_id == 0u && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0)
+			(void)eng_.secondary_->commit_full_kv_blocks(0u, tokens, pos_start, n_tokens);
+	}
+}
+
+uint32_t ContinuousBatcher::try_restore_slot_prefix(SlotCtx &slot, bool solo_spec, bool record_miss)
+{
+	if (eng_.opts_.mode == ExecMode::PrefillDecode)
 		return 0u;
+
+	const auto &prompt_ids = slot.item.req.prompt_ids;
+	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
+	const bool is_hybrid   = is_slot_hybrid(solo_spec);
+	const bool sec_is_ls   = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const bool sec_is_ext  = (solo_spec && eng_.opts_.draft_mode == DraftMode::External &&
+				  eng_.secondary_ != nullptr);
+	const bool require_sec = solo_spec || sec_is_ls;
+	const uint32_t sec_sid = sec_is_ext ? 0u : slot.id;
+	const bool pri_has_kv  = (eng_.primary_ && eng_.primary_->kv_pool_stats().total_blocks > 0u);
+	const bool sec_has_kv  = ((sec_is_ls || sec_is_ext) &&
+				  eng_.secondary_->kv_pool_stats().total_blocks > 0u);
+
+	/*
+	 * 1. Pure-attention models: attempt zero-copy 0 ms in-VRAM CoW prefix block
+	 *    pinning first (works even when host-RAM PrefixCache is disabled).
+	 */
+	if (!is_hybrid && prompt_len > kKvBlockSize && (pri_has_kv || sec_has_kv)) {
+		const uint32_t max_match = prompt_len - 1u;
+		uint32_t matched_pri = 0u;
+		uint32_t matched_sec = 0u;
+		if (pri_has_kv && eng_.primary_->bind_thread() == 0)
+			(void)eng_.primary_->match_and_pin_prefix_blocks(
+				slot.id, prompt_ids.data(), max_match, matched_pri);
+		if (sec_has_kv) {
+			const uint32_t sec_limit = pri_has_kv ? matched_pri : max_match;
+			if (sec_limit >= kKvBlockSize && eng_.secondary_->bind_thread() == 0)
+				(void)eng_.secondary_->match_and_pin_prefix_blocks(
+					sec_sid, prompt_ids.data(), sec_limit, matched_sec);
+		}
+		uint32_t matched_kv = 0u;
+		if (pri_has_kv && sec_has_kv) {
+			matched_kv = std::min(matched_pri, matched_sec);
+			if (matched_pri > matched_kv && eng_.primary_->bind_thread() == 0)
+				eng_.primary_->truncate_slot_kv_blocks(slot.id, matched_kv >> kKvBlockShift);
+			if (matched_sec > matched_kv && eng_.secondary_->bind_thread() == 0)
+				eng_.secondary_->truncate_slot_kv_blocks(sec_sid, matched_kv >> kKvBlockShift);
+		} else if (pri_has_kv) {
+			matched_kv = matched_pri;
+		} else {
+			matched_kv = matched_sec;
+		}
+		if (matched_kv > 0u) {
+			slot.stats.prefix_cache_hit     = true;
+			slot.stats.cached_prompt_tokens = matched_kv;
+			return matched_kv;
+		}
 	}
 
-	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
-	const bool is_hybrid = has_recurrent_state(eng_.cfg_) ||
-			       is_mtp_spec ||
-			       (solo_spec &&
-				eng_.opts_.draft_mode == DraftMode::External &&
-				has_recurrent_state(eng_.draft_cfg_));
-	const bool require_sec = solo_spec || (eng_.opts_.mode == ExecMode::LayerSplit);
+	/* 2. Host-RAM PrefixCache lookup (hybrid recurrent state or pure-attention cold fallback) */
+	if (!eng_.prefix_cache_ || !eng_.prefix_cache_->enabled())
+		return 0u;
 
 	uint32_t cached_len = 0u;
 	std::shared_ptr<const PrefixCacheEntry> hit = eng_.prefix_cache_->find_best_match(
-		slot.item.req.prompt_ids, is_hybrid, cached_len, require_sec);
+		prompt_ids, is_hybrid, cached_len, require_sec);
 	if (!hit || cached_len == 0u) {
-		eng_.prefix_cache_->record_miss();
+		if (record_miss)
+			eng_.prefix_cache_->record_miss();
 		return 0u;
 	}
 
@@ -511,22 +745,48 @@ uint32_t ContinuousBatcher::try_restore_slot_prefix(SlotCtx &slot, bool solo_spe
 		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
 	if ((require_sec && hit->secondary_snap.empty()) ||
 	    (is_mtp_spec && hit->secondary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
-		eng_.prefix_cache_->record_miss();
+		if (record_miss)
+			eng_.prefix_cache_->record_miss();
 		return 0u;
 	}
 
-	int rrc = eng_.primary_->bind_thread();
-	if (rrc == 0)
-		rrc = eng_.primary_->restore_state_snapshot_slot(slot.id, hit->primary_snap, cached_len);
+	/*
+	 * For hybrid models, pin any warm/active full 16-token KV blocks up to
+	 * (cached_len & ~15) so restore_state_snapshot_slot skips copying them.
+	 */
+	const uint32_t full_limit = cached_len & ~(kKvBlockSize - 1u);
+	uint32_t pinned_pri = 0u;
+	uint32_t pinned_sec = 0u;
+	if (is_hybrid && full_limit > 0u) {
+		if (pri_has_kv && eng_.primary_->bind_thread() == 0)
+			(void)eng_.primary_->match_and_pin_prefix_blocks(
+				slot.id, prompt_ids.data(), full_limit, pinned_pri);
+		if (sec_has_kv && eng_.secondary_->bind_thread() == 0)
+			(void)eng_.secondary_->match_and_pin_prefix_blocks(
+				sec_sid, prompt_ids.data(), full_limit, pinned_sec);
+	}
 
-	if (rrc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+	int rrc = eng_.primary_->bind_thread();
+	if (rrc == 0) {
+		rrc = eng_.primary_->restore_state_snapshot_slot(
+			slot.id, hit->primary_snap, cached_len,
+			(is_hybrid && pri_has_kv) ? (pinned_pri >> kKvBlockShift) : 0u);
+	}
+
+	if (rrc == 0 && sec_is_ls) {
 		rrc = eng_.secondary_->bind_thread();
-		if (rrc == 0)
-			rrc = eng_.secondary_->restore_state_snapshot_slot(slot.id, hit->secondary_snap, cached_len);
+		if (rrc == 0) {
+			rrc = eng_.secondary_->restore_state_snapshot_slot(
+				slot.id, hit->secondary_snap, cached_len,
+				(is_hybrid && sec_has_kv) ? (pinned_sec >> kKvBlockShift) : 0u);
+		}
 	} else if (rrc == 0 && solo_spec && eng_.secondary_) {
 		rrc = eng_.secondary_->bind_thread();
-		if (rrc == 0)
-			rrc = eng_.secondary_->restore_state_snapshot_slot(0u, hit->secondary_snap, cached_len);
+		if (rrc == 0) {
+			rrc = eng_.secondary_->restore_state_snapshot_slot(
+				0u, hit->secondary_snap, cached_len,
+				(is_hybrid && sec_has_kv) ? (pinned_sec >> kKvBlockShift) : 0u);
+		}
 		if (rrc == 0 && is_mtp_spec && eng_.shared_) {
 			struct cinder_metal_buf_info bi{};
 			rrc = cinder_metal_buf_get_info(eng_.shared_, &bi);
@@ -546,13 +806,358 @@ uint32_t ContinuousBatcher::try_restore_slot_prefix(SlotCtx &slot, bool solo_spe
 	}
 
 	if (rrc != 0) {
-		eng_.prefix_cache_->record_miss();
+		/* Roll back any pinned/partial blocks cleanly (e.g. on -ENOSPC) */
+		if (eng_.primary_->bind_thread() == 0)
+			eng_.primary_->reset_slot(slot.id);
+		if (sec_is_ls && eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(slot.id);
+		else if (solo_spec && eng_.secondary_ && eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(0u);
+		if (record_miss)
+			eng_.prefix_cache_->record_miss();
 		return 0u;
 	}
+
+	/* Seal newly restored full blocks so subsequent slots can share them via CoW */
+	if (full_limit > 0u) {
+		if (pri_has_kv && full_limit > pinned_pri && eng_.primary_->bind_thread() == 0)
+			(void)eng_.primary_->commit_full_kv_blocks(
+				slot.id, prompt_ids.data(), pinned_pri, full_limit - pinned_pri);
+		if (sec_has_kv && full_limit > pinned_sec && eng_.secondary_->bind_thread() == 0)
+			(void)eng_.secondary_->commit_full_kv_blocks(
+				sec_sid, prompt_ids.data(), pinned_sec, full_limit - pinned_sec);
+	}
+
 	eng_.prefix_cache_->record_hit(hit, cached_len);
 	slot.stats.prefix_cache_hit     = true;
 	slot.stats.cached_prompt_tokens = cached_len;
 	return cached_len;
+}
+
+uint32_t ContinuousBatcher::pick_victim_slot(bool require_has_blocks) const
+{
+	auto select = [&](bool skip_slot0) -> uint32_t {
+		uint32_t best = UINT32_MAX;
+		for (uint32_t s = 0u; s < max_slots_; s++) {
+			if (skip_slot0 && s == 0u)
+				continue;
+			const auto &sl = *slots_[s];
+			if (sl.state == SlotState::Empty)
+				continue;
+			if (require_has_blocks && sl.pos == 0u)
+				continue;
+			if (best == UINT32_MAX) {
+				best = s;
+				continue;
+			}
+			const auto &cur = *slots_[best];
+			const bool sl_pf  = (sl.state == SlotState::Prefilling);
+			const bool cur_pf = (cur.state == SlotState::Prefilling);
+			if (sl_pf != cur_pf) {
+				if (sl_pf)
+					best = s;
+			} else if (sl.stats.generated_tokens != cur.stats.generated_tokens) {
+				if (sl.stats.generated_tokens < cur.stats.generated_tokens)
+					best = s;
+			} else if (s > best) {
+				best = s;
+			}
+		}
+		return best;
+	};
+
+	uint32_t v = select(/*skip_slot0=*/true);
+	if (v != UINT32_MAX)
+		return v;
+	return select(/*skip_slot0=*/false);
+}
+
+int ContinuousBatcher::preempt_victim_slot(uint32_t victim_id, std::string *err)
+{
+	auto &v = *slots_[victim_id];
+	if (v.state == SlotState::Empty)
+		return 0;
+
+	if (victim_id == 0u && v.speculative_eligible)
+		transition_slot0_from_spec(v);
+
+	auto pre = std::make_unique<PreemptedSlot>();
+	if (v.pos > 0u) {
+		int rc = eng_.primary_->bind_thread();
+		if (rc == 0)
+			rc = eng_.primary_->capture_state_snapshot_slot(victim_id, v.pos, 0u, pre->primary_snap);
+		if (rc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0)
+				rc = eng_.secondary_->capture_state_snapshot_slot(
+					victim_id, v.pos, 0u, pre->secondary_snap);
+		}
+		if (rc != 0) {
+			set_err(err, "failed to capture state snapshot for preempted slot (" +
+					     std::to_string(rc) + ")");
+			return rc;
+		}
+	}
+
+	if (eng_.primary_->bind_thread() == 0)
+		eng_.primary_->reset_slot(victim_id);
+	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(victim_id);
+	} else if (eng_.opts_.mode == ExecMode::Speculative && victim_id == 0u && eng_.secondary_) {
+		if (eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(0u);
+	}
+
+	pre->item             = std::move(v.item);
+	pre->eff_opts         = v.eff_opts;
+	pre->rng              = v.rng;
+	pre->stop_filter      = std::move(v.stop_filter);
+	pre->stats            = std::move(v.stats);
+	pre->processed        = std::move(v.processed);
+	pre->prompt_pos       = v.prompt_pos;
+	pre->pos              = v.pos;
+	pre->ckpt_target      = v.ckpt_target;
+	pre->cur_tok          = v.cur_tok;
+	pre->resume_state     = v.state;
+	pre->checkpoint_saved = v.checkpoint_saved;
+	pre->prefill_t0       = v.prefill_t0;
+	pre->decode_t0        = v.decode_t0;
+	pre->prefill_timing   = v.prefill_timing;
+	pre->decode_timing    = v.decode_timing;
+
+	v.clear();
+	preempted_.push_front(std::move(pre));
+	kv_preemptions_total_.fetch_add(1u, std::memory_order_relaxed);
+	update_status_gauges();
+	return 0;
+}
+
+int ContinuousBatcher::reserve_or_preempt(const BatchItem *items,
+					  uint32_t n_items,
+					  bool &preempted_any,
+					  std::string *err,
+					  uint32_t prefill_self_slot)
+{
+	preempted_any = false;
+	if (n_items == 0u)
+		return 0;
+
+	const bool dual_ls = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	int rc = 0;
+	if (dual_ls &&
+	    (!eng_.primary_->can_reserve_batch_kv_blocks(items, n_items) ||
+	     !eng_.secondary_->can_reserve_batch_kv_blocks(items, n_items))) {
+		rc = -ENOSPC;
+	} else {
+		rc = eng_.primary_->bind_thread();
+		if (rc == 0)
+			rc = eng_.primary_->reserve_batch_kv_blocks(items, n_items);
+		if (rc == 0 && dual_ls) {
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0)
+				rc = eng_.secondary_->reserve_batch_kv_blocks(items, n_items);
+		}
+	}
+	if (rc == 0)
+		return 0;
+	if (rc != -ENOSPC) {
+		set_err(err, "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
+		return rc;
+	}
+
+	const uint32_t n_act = count_active_slots();
+	if (n_act <= 1u) {
+		/* Sole active slot hit physical KV pool limit -> finish cleanly (finish_reason="length") */
+		for (uint32_t s = 0u; s < max_slots_; s++) {
+			if (slots_[s]->state != SlotState::Empty) {
+				finish_slot(s, 0, "");
+				break;
+			}
+		}
+		preempted_any = true;
+		return 0;
+	}
+
+	/* If a fresh prefill slot (pos == 0) triggered -ENOSPC, defer itself cleanly first */
+	if (prefill_self_slot < max_slots_ && slots_[prefill_self_slot]->state == SlotState::Prefilling &&
+	    slots_[prefill_self_slot]->pos == 0u) {
+		int prc = preempt_victim_slot(prefill_self_slot, err);
+		if (prc != 0)
+			return prc;
+		preempted_any = true;
+		return 0;
+	}
+
+	uint32_t slots_with_blocks = 0u;
+	for (uint32_t s = 0u; s < max_slots_; s++) {
+		if (slots_[s]->state != SlotState::Empty && slots_[s]->pos > 0u)
+			slots_with_blocks++;
+	}
+
+	uint32_t victim = pick_victim_slot(/*require_has_blocks=*/true);
+	if (victim == UINT32_MAX)
+		victim = pick_victim_slot(/*require_has_blocks=*/false);
+	if (victim == UINT32_MAX)
+		return -ENOSPC;
+
+	if (slots_with_blocks <= 1u) {
+		/* Only one slot holds all KV blocks and still exceeded physical pool capacity */
+		finish_slot(victim, 0, "");
+		preempted_any = true;
+		return 0;
+	}
+
+	int prc = preempt_victim_slot(victim, err);
+	if (prc != 0)
+		return prc;
+	preempted_any = true;
+	return 0;
+}
+
+bool ContinuousBatcher::try_resume_preempted(uint32_t free_sid, bool has_external_waiters)
+{
+	if (preempted_.empty())
+		return false;
+
+	auto &pre = *preempted_.front();
+	const uint32_t total_blks   = min_total_kv_blocks();
+	const uint32_t active_now   = count_active_slots();
+	const uint32_t restore_blks = KvBlockPool::blocks_for_tokens(pre.pos);
+	const uint32_t prompt_blks  = KvBlockPool::blocks_for_tokens(
+		static_cast<uint32_t>(pre.item.req.prompt_ids.size()));
+	const uint32_t target_blks  = (pre.resume_state == SlotState::Prefilling)
+					      ? std::max(restore_blks, prompt_blks)
+					      : restore_blks;
+	const uint32_t full_limit   = pre.pos & ~(kKvBlockSize - 1u);
+	uint32_t shared_blks = 0u;
+	if (full_limit > 0u && pre.processed.size() >= full_limit)
+		shared_blks = count_shared_prefix_blocks(pre.processed.data(), full_limit);
+	const uint32_t unshared_target = (target_blks > shared_blks) ? (target_blks - shared_blks) : 0u;
+	const uint32_t need_blks       = unshared_target + kDecodeHeadroomBlocks;
+	const uint32_t avail_blks      = min_avail_kv_blocks();
+	const uint32_t uncommitted     = count_uncommitted_prefill_blocks();
+	const uint32_t eff_avail       = (avail_blks > uncommitted) ? (avail_blks - uncommitted) : 0u;
+
+	/*
+	 * Only defer when active_now > 0u; when zero slots are active, fall through to
+	 * restore (or clean error-completion) so step_once() can never busy-spin.
+	 */
+	if (active_now > 0u && total_blks > 0u && eff_avail < need_blks)
+		return false;
+
+	if (eng_.opts_.mode == ExecMode::Speculative &&
+	    slots_[0]->state != SlotState::Empty && slots_[0]->speculative_eligible) {
+		transition_slot0_from_spec(*slots_[0]);
+	}
+
+	const bool sec_is_ls  = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const bool pri_has_kv = (eng_.primary_ && eng_.primary_->kv_pool_stats().total_blocks > 0u);
+	const bool sec_has_kv = (sec_is_ls && eng_.secondary_->kv_pool_stats().total_blocks > 0u);
+
+	if (pre.pos > 0u) {
+		uint32_t pinned_pri = 0u;
+		uint32_t pinned_sec = 0u;
+		if (full_limit > 0u && pre.processed.size() >= full_limit) {
+			if (pri_has_kv && eng_.primary_->bind_thread() == 0)
+				(void)eng_.primary_->match_and_pin_prefix_blocks(
+					free_sid, pre.processed.data(), full_limit, pinned_pri);
+			if (sec_has_kv && eng_.secondary_->bind_thread() == 0)
+				(void)eng_.secondary_->match_and_pin_prefix_blocks(
+					free_sid, pre.processed.data(), full_limit, pinned_sec);
+		}
+
+		int rrc = eng_.primary_->bind_thread();
+		if (rrc == 0) {
+			rrc = eng_.primary_->restore_state_snapshot_slot(
+				free_sid, pre.primary_snap, pre.pos,
+				pri_has_kv ? (pinned_pri >> kKvBlockShift) : 0u);
+		}
+		if (rrc == 0 && sec_is_ls) {
+			rrc = eng_.secondary_->bind_thread();
+			if (rrc == 0) {
+				rrc = eng_.secondary_->restore_state_snapshot_slot(
+					free_sid, pre.secondary_snap, pre.pos,
+					sec_has_kv ? (pinned_sec >> kKvBlockShift) : 0u);
+			}
+		}
+
+		if (rrc != 0) {
+			if (eng_.primary_->bind_thread() == 0)
+				eng_.primary_->reset_slot(free_sid);
+			if (sec_is_ls && eng_.secondary_->bind_thread() == 0)
+				eng_.secondary_->reset_slot(free_sid);
+			if (rrc == -ENOSPC && active_now > 0u)
+				return false; /* wait for active slots to finish */
+			auto failed = std::move(preempted_.front());
+			preempted_.pop_front();
+			if (failed->decode_timing) {
+				failed->stats.decode_ms = elapsed_ms(failed->decode_t0, SteadyClock::now());
+				failed->decode_timing = false;
+			} else if (failed->prefill_timing) {
+				failed->stats.prefill_ms = elapsed_ms(failed->prefill_t0, SteadyClock::now());
+				failed->prefill_timing = false;
+			}
+			const bool clean_len_stop = (rrc == -ENOSPC && failed->stats.generated_tokens > 0u);
+			if (clean_len_stop && failed->stop_filter.active() &&
+			    !failed->stop_filter.stopped() && !failed->stats.cancelled) {
+				std::string tail = failed->stop_filter.finish();
+				if (!tail.empty() && failed->item.on_token)
+					failed->item.on_token(-1, tail);
+			}
+			if (failed->stats.stopped_by_sequence)
+				failed->stats.cancelled = false;
+			auto cb = std::move(failed->item.on_done);
+			RunStats st = std::move(failed->stats);
+			update_status_gauges(has_external_waiters);
+			if (cb) {
+				if (clean_len_stop)
+					cb(0, st, "");
+				else
+					cb(rrc, st, "failed to restore preempted slot state");
+			}
+			return true;
+		}
+
+		if (full_limit > 0u && pre.processed.size() >= full_limit) {
+			if (pri_has_kv && full_limit > pinned_pri && eng_.primary_->bind_thread() == 0)
+				(void)eng_.primary_->commit_full_kv_blocks(
+					free_sid, pre.processed.data(), pinned_pri, full_limit - pinned_pri);
+			if (sec_has_kv && full_limit > pinned_sec && eng_.secondary_->bind_thread() == 0)
+				(void)eng_.secondary_->commit_full_kv_blocks(
+					free_sid, pre.processed.data(), pinned_sec, full_limit - pinned_sec);
+		}
+	} else {
+		if (eng_.primary_->bind_thread() == 0)
+			eng_.primary_->reset_slot(free_sid);
+		if (sec_is_ls && eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(free_sid);
+	}
+
+	auto resumed = std::move(preempted_.front());
+	preempted_.pop_front();
+
+	auto &slot = *slots_[free_sid];
+	slot.clear();
+	slot.id                   = free_sid;
+	slot.state                = resumed->resume_state;
+	slot.item                 = std::move(resumed->item);
+	slot.eff_opts             = resumed->eff_opts;
+	slot.rng                  = resumed->rng;
+	slot.stop_filter          = std::move(resumed->stop_filter);
+	slot.stats                = std::move(resumed->stats);
+	slot.processed            = std::move(resumed->processed);
+	slot.prompt_pos           = resumed->prompt_pos;
+	slot.pos                  = resumed->pos;
+	slot.ckpt_target          = resumed->ckpt_target;
+	slot.cur_tok              = resumed->cur_tok;
+	slot.checkpoint_saved     = resumed->checkpoint_saved;
+	slot.prefill_t0           = resumed->prefill_t0;
+	slot.decode_t0            = resumed->decode_t0;
+	slot.prefill_timing       = resumed->prefill_timing;
+	slot.decode_timing        = resumed->decode_timing;
+	slot.speculative_eligible = false;
+	return true;
 }
 
 void ContinuousBatcher::admit_pending(bool has_external_waiters)
@@ -569,35 +1174,96 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 		if (free_sid == UINT32_MAX)
 			break;
 
+		/* Always prioritize resuming preempted_ slots before admitting new pending_ requests */
+		if (!preempted_.empty()) {
+			if (!try_resume_preempted(free_sid, has_external_waiters))
+				break;
+			continue;
+		}
+
+		const uint32_t total_blks   = min_total_kv_blocks();
+		const uint32_t prior_active = count_active_slots();
+		const uint32_t avail_blks   = min_avail_kv_blocks();
+		const uint32_t uncommitted  = count_uncommitted_prefill_blocks();
+		const uint32_t eff_avail    = (avail_blks > uncommitted) ? (avail_blks - uncommitted) : 0u;
+		const bool is_hybrid        = is_slot_hybrid(/*solo_spec=*/false);
+
 		BatchSubmitItem item;
 		size_t remaining_after = 0u;
+		bool deferred_by_watermark = false;
 		{
 			std::lock_guard<std::mutex> lk(queue_mu_);
 			if (pending_.empty())
 				break;
-			item = std::move(pending_.front());
-			pending_.pop_front();
-			remaining_after = pending_.size();
+
+			const auto &front_req = pending_.front().req;
+			if (!front_req.prompt_ids.empty() &&
+			    front_req.prompt_ids.size() <= eng_.opts_.context_len &&
+			    total_blks > 0u) {
+				const uint32_t prompt_len  = static_cast<uint32_t>(front_req.prompt_ids.size());
+				const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(prompt_len);
+				/*
+				 * Never defer oversized (prompt_blks > total_blks) or cancelled
+				 * prompts behind the watermark: pop and reject/cancel immediately
+				 * so they cannot head-of-line block valid requests.
+				 */
+				if (prompt_blks <= total_blks &&
+				    !is_req_cancelled(front_req) &&
+				    !cancel_all_flag_.load(std::memory_order_acquire) &&
+				    prior_active > 0u) {
+					uint32_t shared_blks = 0u;
+					if (!is_hybrid && prompt_len > kKvBlockSize) {
+						shared_blks = count_shared_prefix_blocks(
+							front_req.prompt_ids.data(), prompt_len - 1u);
+					}
+					const uint32_t unshared_blks =
+						(prompt_blks > shared_blks) ? (prompt_blks - shared_blks) : 0u;
+					const uint32_t need_blks = unshared_blks + kDecodeHeadroomBlocks;
+					if (eff_avail < need_blks)
+						deferred_by_watermark = true;
+				}
+			}
+
+			if (!deferred_by_watermark) {
+				item = std::move(pending_.front());
+				pending_.pop_front();
+				remaining_after = pending_.size();
+			}
 		}
+		if (deferred_by_watermark)
+			break;
 
 		/* Validate before touching any backend slot */
 		RunStats err_stats{};
 		err_stats.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
 		if (item.req.prompt_ids.empty()) {
+			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, "prompt_ids is empty");
 			continue;
 		}
 		if (item.req.prompt_ids.size() > eng_.opts_.context_len) {
+			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, "prompt length exceeds context_len");
 			continue;
 		}
 		if (is_req_cancelled(item.req) || cancel_all_flag_.load(std::memory_order_acquire)) {
 			err_stats.cancelled = true;
+			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(0, err_stats, "");
 			continue;
+		}
+		if (total_blks > 0u) {
+			const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(err_stats.prompt_tokens);
+			if (prompt_blks > total_blks) {
+				update_status_gauges(has_external_waiters);
+				if (item.on_done)
+					item.on_done(-ENOSPC, err_stats,
+						     "prompt exceeds --kv-pool-tokens capacity");
+				continue;
+			}
 		}
 
 		/*
@@ -611,7 +1277,6 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 			transition_slot0_from_spec(*slots_[0]);
 		}
 
-		const uint32_t prior_active = count_active_slots();
 		const bool solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
 					free_sid == 0u && prior_active == 0u &&
 					remaining_after == 0u && !has_external_waiters);
@@ -630,7 +1295,8 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 			slot.stats.expert_split_count = eng_.resolved_hip_experts_;
 		slot.speculative_eligible = solo_spec;
 
-		const uint32_t cached_len = try_restore_slot_prefix(slot, solo_spec);
+		/* Defer miss recording when cached_len == 0 because run_prefill_chunk retries once at pos == 0 */
+		const uint32_t cached_len = try_restore_slot_prefix(slot, solo_spec, /*record_miss=*/false);
 		if (cached_len == 0u) {
 			if (eng_.primary_->bind_thread() == 0)
 				eng_.primary_->reset_slot(free_sid);
@@ -881,6 +1547,25 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 {
 	const auto &prompt_ids = slot.item.req.prompt_ids;
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+
+	/*
+	 * If this slot has not prefilled any tokens yet, retry prefix/CoW lookup
+	 * right before compute so simultaneous requests immediately share full
+	 * blocks committed by earlier slots in the same batch.
+	 */
+	if (slot.prompt_pos == 0u) {
+		const uint32_t late_cached = try_restore_slot_prefix(
+			slot, slot.speculative_eligible, /*record_miss=*/true);
+		if (late_cached > 0u) {
+			slot.stats.prefill_tokens_computed = prompt_len - late_cached;
+			slot.prompt_pos = late_cached;
+			slot.pos        = late_cached;
+			slot.processed.assign(prompt_ids.begin(), prompt_ids.begin() + late_cached);
+			if (slot.ckpt_target <= late_cached)
+				slot.ckpt_target = 0u;
+		}
+	}
+
 	const uint32_t chunk_cap  = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
 	const uint32_t target_end = (!slot.checkpoint_saved && slot.ckpt_target > slot.prompt_pos)
 					    ? slot.ckpt_target
@@ -891,6 +1576,19 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 	const uint32_t V = eng_.cfg_.vocab_size;
 	const bool is_mtp = (eng_.opts_.mode == ExecMode::Speculative &&
 			     eng_.opts_.draft_mode == DraftMode::Mtp);
+
+	/* Atomically reserve paged KV blocks across primary (+ secondary in LayerSplit) before forward */
+	for (;;) {
+		const BatchItem req_item{slot.id, p + n - 1u};
+		bool preempted_any = false;
+		int rrc = reserve_or_preempt(&req_item, 1u, preempted_any, err, slot.id);
+		if (rrc != 0)
+			return rrc;
+		if (slot.state == SlotState::Empty)
+			return 0; /* slot itself was deferred to preempted_ or finished cleanly */
+		if (!preempted_any)
+			break;
+	}
 
 	batch_logits_.resize(V);
 	int rc = eng_.primary_->bind_thread();
@@ -1001,6 +1699,10 @@ int ContinuousBatcher::run_prefill_chunk(SlotCtx &slot, std::string *err)
 			      prompt_ids.begin() + p + n);
 	slot.prompt_pos += n;
 	slot.pos        += n;
+
+	/* Seal all completed 16-token blocks for immediate in-VRAM CoW prefix sharing */
+	commit_slot_kv_blocks(slot.id, slot.processed.data(), p, n,
+			      slot.speculative_eligible && slot.id == 0u && !is_mtp);
 
 	if (!slot.checkpoint_saved && slot.ckpt_target > 0u && slot.prompt_pos == slot.ckpt_target) {
 		save_slot_checkpoint(slot, slot.ckpt_target, slot.speculative_eligible, slot.cur_mtp_h_offset);
@@ -1165,7 +1867,13 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	const uint32_t V = eng_.cfg_.vocab_size;
 	const uint32_t max_tokens = slot.item.req.max_tokens;
 	const uint32_t remaining  = max_tokens - slot.stats.generated_tokens;
-	const uint32_t ctx_left   = eng_.opts_.context_len - slot.pos;
+	const uint32_t eff_ctx_len = eng_.effective_kv_seq_limit();
+	if (slot.pos >= eff_ctx_len) {
+		disable_spec_history_mode(slot);
+		finish_slot(slot.id, 0, "");
+		return 0;
+	}
+	const uint32_t ctx_left   = eff_ctx_len - slot.pos;
 	const uint32_t max_pkt_k  = is_mtp
 					    ? eng_.opts_.draft_tokens
 					    : static_cast<uint32_t>(
@@ -1310,19 +2018,37 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
 	const uint32_t accepted_prefix_len = commit_idx + 1u;
 
+	bool state_committed = false;
 	if (!done || (!slot.stats.cancelled && !slot.stats.stopped_by_sequence &&
 		      eng_.prefix_cache_ && eng_.prefix_cache_->enabled())) {
 		rc = commit_speculative_round_state(slot, verify_tokens_, K, commit_idx, err);
 		if (rc != 0)
 			return rc;
+		state_committed = true;
 	}
 
+	const uint32_t prev_pos = slot.pos;
 	for (uint32_t j = 0u; j < accepted_prefix_len; j++)
 		slot.processed.push_back(verify_tokens_[j]);
 	slot.pos += accepted_prefix_len;
 	slot.cur_tok = bonus_tok;
 
-	if (done || slot.pos >= eng_.opts_.context_len) {
+	/*
+	 * Seal full 16-token KV blocks ONLY after acceptance for [prev_pos, prev_pos + accepted],
+	 * and trim any trailing unhashed blocks allocated for rejected draft tokens.
+	 */
+	if (!slot.stats.cancelled) {
+		const uint32_t keep_blks = KvBlockPool::blocks_for_tokens(slot.pos);
+		if (commit_idx < K && eng_.primary_->bind_thread() == 0)
+			eng_.primary_->truncate_slot_kv_blocks(0u, keep_blks);
+		if (!is_mtp && state_committed && commit_idx < K && eng_.secondary_ &&
+		    eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->truncate_slot_kv_blocks(0u, keep_blks);
+		commit_slot_kv_blocks(0u, slot.processed.data(), prev_pos, accepted_prefix_len,
+				      !is_mtp && state_committed);
+	}
+
+	if (done || slot.pos >= eff_ctx_len) {
 		disable_spec_history_mode(slot);
 		if (!slot.stats.cancelled && !slot.stats.stopped_by_sequence &&
 		    slot.pos < eng_.opts_.context_len)
@@ -1332,18 +2058,33 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	return 0;
 }
 
-int ContinuousBatcher::run_decode_batch(const std::vector<uint32_t> &dec_slots, std::string *err)
+int ContinuousBatcher::run_decode_batch(const std::vector<uint32_t> &dec_slots_in, std::string *err)
 {
-	const uint32_t B = static_cast<uint32_t>(dec_slots.size());
-	if (B == 0u)
-		return 0;
-
+	std::vector<uint32_t> dec_slots = dec_slots_in;
 	BatchItem items[kMaxBatchSlots];
 	int32_t   toks[kMaxBatchSlots];
-	for (uint32_t i = 0u; i < B; i++) {
-		const auto &slot = *slots_[dec_slots[i]];
-		items[i] = BatchItem{slot.id, slot.pos};
-		toks[i]  = slot.cur_tok;
+	uint32_t  B = 0u;
+
+	/* Atomically reserve KV blocks across primary (+ secondary in LayerSplit), preempting on -ENOSPC */
+	for (;;) {
+		dec_slots.erase(
+			std::remove_if(dec_slots.begin(), dec_slots.end(),
+				       [&](uint32_t sid) { return slots_[sid]->state != SlotState::Decoding; }),
+			dec_slots.end());
+		B = static_cast<uint32_t>(dec_slots.size());
+		if (B == 0u)
+			return 0;
+		for (uint32_t i = 0u; i < B; i++) {
+			const auto &slot = *slots_[dec_slots[i]];
+			items[i] = BatchItem{slot.id, slot.pos};
+			toks[i]  = slot.cur_tok;
+		}
+		bool preempted_any = false;
+		int rrc = reserve_or_preempt(items, B, preempted_any, err);
+		if (rrc != 0)
+			return rrc;
+		if (!preempted_any)
+			break;
 	}
 
 	const uint32_t V = eng_.cfg_.vocab_size;
@@ -1431,8 +2172,11 @@ int ContinuousBatcher::run_decode_batch(const std::vector<uint32_t> &dec_slots, 
 	for (uint32_t i = 0u; i < B; i++) {
 		const uint32_t sid = dec_slots[i];
 		auto &slot = *slots_[sid];
+		const uint32_t prev_pos = slot.pos;
 		slot.processed.push_back(slot.cur_tok);
 		slot.pos++;
+		if ((slot.pos & (kKvBlockSize - 1u)) == 0u)
+			commit_slot_kv_blocks(sid, slot.processed.data(), prev_pos, 1u);
 
 		const float *row = batch_logits_.data() + static_cast<size_t>(i) * V;
 		if (eng_.opts_.dump_logits)
@@ -1464,7 +2208,7 @@ bool ContinuousBatcher::step_once(std::string *err, bool has_external_waiters)
 
 	if (count_active_slots() == 0u) {
 		update_status_gauges(has_external_waiters);
-		return !pending_empty();
+		return has_work();
 	}
 
 	/* 3. Option 2 Hybrid Speculative Auto-Switch: solo eligible slot 0 decoding */
