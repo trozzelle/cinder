@@ -7,6 +7,8 @@
 #ifndef CINDER_TEST_MOCK_HIP_H
 #define CINDER_TEST_MOCK_HIP_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,8 +27,19 @@ struct mock_hip_state {
 	int          host_malloc_count;
 	int          host_free_count;
 	int          memcpy_count;
+	int          h2d_memcpy_count;
+	size_t       h2d_memcpy_bytes;
+	size_t       last_h2d_bytes;
 	int          memset_count;
 	int          launch_count;
+	int          launch_kv_write_paged;
+	int          launch_gqa_paged;
+	int          launch_gqa_paged_splitk;
+	int          launch_gqa_splitk_reduce;
+	int          launch_gqa_sparse;
+	int          launch_kv_write_legacy;
+	int          launch_gqa_legacy;
+	unsigned int last_splitk_gz;
 	int          event_record_count;
 	int          event_sync_count;
 	int          module_load_count;

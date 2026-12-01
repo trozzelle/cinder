@@ -27,6 +27,9 @@ static struct mock_hip_state g_st = {
 	.fail_launch_after = -1,
 };
 
+#define MOCK_MAX_FNS 256
+static char g_fn_names[MOCK_MAX_FNS][64];
+
 struct mock_hip_state *mock_hip_get_state(void)
 {
 	return &g_st;
@@ -35,6 +38,7 @@ struct mock_hip_state *mock_hip_get_state(void)
 void mock_hip_reset_state(void)
 {
 	memset(&g_st, 0, sizeof(g_st));
+	memset(g_fn_names, 0, sizeof(g_fn_names));
 	g_st.device_count = 1;
 	g_st.fail_get_fn_index = -1;
 	g_st.fail_malloc_after = -1;
@@ -147,7 +151,6 @@ hipError_t hipHostFree(void *ptr)
 
 hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hipStream_t stream)
 {
-	(void)kind;
 	(void)stream;
 	if (g_st.fail_memcpy_after >= 0) {
 		if (g_st.fail_memcpy_after == 0)
@@ -157,6 +160,11 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hip
 	if (dst && src && size > 0u)
 		memcpy(dst, src, size);
 	g_st.memcpy_count++;
+	if (kind == 1) {
+		g_st.h2d_memcpy_count++;
+		g_st.h2d_memcpy_bytes += size;
+		g_st.last_h2d_bytes = size;
+	}
 	g_st.pending_async_ops++;
 	return 0;
 }
@@ -191,13 +199,19 @@ hipError_t hipModuleUnload(hipModule_t mod)
 hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t mod, const char *name)
 {
 	(void)mod;
-	(void)name;
 	if (!fn)
 		return 1;
 	int idx = g_st.get_fn_calls++;
 	if (g_st.fail_get_fn_index >= 0 && idx == g_st.fail_get_fn_index) {
 		*fn = NULL;
 		return 500;
+	}
+	if (idx >= 0 && idx < MOCK_MAX_FNS && name) {
+		size_t n = strlen(name);
+		if (n >= sizeof(g_fn_names[idx]))
+			n = sizeof(g_fn_names[idx]) - 1u;
+		memcpy(g_fn_names[idx], name, n);
+		g_fn_names[idx][n] = '\0';
 	}
 	*fn = (hipFunction_t)(uintptr_t)(0x2000u + (uintptr_t)idx);
 	return 0;
@@ -209,13 +223,32 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 				 unsigned int shared, hipStream_t stream,
 				 void **params, void **extra)
 {
-	(void)fn; (void)gx; (void)gy; (void)gz;
+	(void)gx; (void)gy;
 	(void)bx; (void)by; (void)bz; (void)shared;
 	(void)stream; (void)params; (void)extra;
 	if (g_st.fail_launch_after >= 0) {
 		if (g_st.fail_launch_after == 0)
 			return 1;
 		g_st.fail_launch_after--;
+	}
+	uintptr_t raw = (uintptr_t)fn;
+	if (raw >= 0x2000u && raw < 0x2000u + MOCK_MAX_FNS) {
+		const char *nm = g_fn_names[raw - 0x2000u];
+		if (strcmp(nm, "kv_cache_write_paged") == 0)
+			g_st.launch_kv_write_paged++;
+		else if (strcmp(nm, "gqa_attention_paged") == 0)
+			g_st.launch_gqa_paged++;
+		else if (strcmp(nm, "gqa_attention_paged_splitk") == 0) {
+			g_st.launch_gqa_paged_splitk++;
+			g_st.last_splitk_gz = gz;
+		} else if (strcmp(nm, "gqa_splitk_reduce") == 0)
+			g_st.launch_gqa_splitk_reduce++;
+		else if (strcmp(nm, "gqa_attention_sparse") == 0)
+			g_st.launch_gqa_sparse++;
+		else if (strcmp(nm, "kv_cache_write") == 0)
+			g_st.launch_kv_write_legacy++;
+		else if (strcmp(nm, "gqa_attention") == 0)
+			g_st.launch_gqa_legacy++;
 	}
 	g_st.launch_count++;
 	g_st.pending_async_ops++;
