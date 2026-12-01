@@ -14,6 +14,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <memory>
 
 namespace cinder {
 namespace {
@@ -218,9 +219,11 @@ id<MTLComputePipelineState> ggml_moe_down_pso(const GgmlMetalState *st, GgmlType
 bool ggml_supports_weight(const void *raw, const MetalWeight &w)
 {
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
-	return st && w.format == WeightFormat::GgmlBlock && w.n_planes == 1u &&
-	       w.bufs[0] != nil && w.row_bytes[0] > 0u &&
-	       ggml_matmul_pso(st, w.type) != nil;
+	if (!st || w.format != WeightFormat::GgmlBlock || w.n_planes != 1u ||
+	    w.bufs[0] == nil || w.K == 0u || ggml_matmul_pso(st, w.type) == nil)
+		return false;
+	const size_t min_rb = ggml_row_nbytes(w.type, w.K);
+	return min_rb > 0u && static_cast<size_t>(w.row_bytes[0]) >= min_rb;
 }
 
 bool ggml_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
@@ -228,10 +231,18 @@ bool ggml_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (!st || w.format != WeightFormat::GgmlBlock)
 		return false;
+	if (ggml_moe_down_pso(st, w.type) == nil)
+		return false;
 	if (w.n_experts == 0u)
-		return ggml_moe_down_pso(st, w.type) != nil;
-	return w.n_planes == 1u && w.bufs[0] != nil && w.row_bytes[0] > 0u &&
-	       w.expert_stride[0] > 0u && ggml_moe_down_pso(st, w.type) != nil;
+		return true;
+	const size_t min_rb = ggml_row_nbytes(w.type, w.K);
+	uint64_t min_stride = 0u;
+	if (w.n_planes != 1u || w.bufs[0] == nil || w.K == 0u || w.R == 0u ||
+	    min_rb == 0u || static_cast<size_t>(w.row_bytes[0]) < min_rb ||
+	    __builtin_mul_overflow(static_cast<uint64_t>(w.R),
+				   static_cast<uint64_t>(w.row_bytes[0]), &min_stride))
+		return false;
+	return w.expert_stride[0] >= min_stride;
 }
 
 int ggml_encode_embed(const void *raw,
@@ -245,9 +256,13 @@ int ggml_encode_embed(const void *raw,
 {
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (!st || st->pso_embed == nil || enc == nil || out_buf == nil ||
-	    n_tokens == 0u || d_model == 0u || !ggml_supports_weight(raw, emb))
+	    n_tokens == 0u || d_model == 0u || d_model != emb.K ||
+	    !ggml_supports_weight(raw, emb))
 		return -EINVAL;
 	if (!token_ids_inline && token_ids_buf == nil)
+		return -EINVAL;
+	if (token_ids_inline &&
+	    static_cast<uint64_t>(n_tokens) * sizeof(int32_t) > 4096u)
 		return -EINVAL;
 
 	EmbedParams p{};
@@ -340,9 +355,15 @@ int ggml_encode_moe_gate_up(const void *raw,
 		return -EINVAL;
 	if (gate_w.bufs[0] == nil || u_ref.bufs[0] == nil)
 		return -EINVAL;
+	if (exp_start >= exp_end ||
+	    (exp_end - exp_start) > gate_w.n_experts ||
+	    (exp_end - exp_start) > u_ref.n_experts)
+		return -EINVAL;
 	if (gate_w.K != d_model || u_ref.K != d_model)
 		return -EINVAL;
-	if (fused_gate_up ? (gate_w.R < 2u * d_ff_exp) : (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
+	if (fused_gate_up
+		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
+		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
 		return -EINVAL;
 
 	MoeGateUpParams gp{};
@@ -402,6 +423,10 @@ int ggml_encode_moe_down(const void *raw,
 	    n_tokens == 0u || top_k == 0u || d_ff_exp == 0u || d_model == 0u)
 		return -EINVAL;
 	if (!ggml_supports_expert_weight(raw, down_w) || down_w.bufs[0] == nil)
+		return -EINVAL;
+	if (exp_start >= exp_end || (exp_end - exp_start) > down_w.n_experts)
+		return -EINVAL;
+	if (down_w.K != d_ff_exp || down_w.R < d_model)
 		return -EINVAL;
 
 	id<MTLComputePipelineState> pso = ggml_moe_down_pso(st, down_w.type);
@@ -577,13 +602,18 @@ bool mlx_planes_geometry_valid(uint32_t bits,
 	    !plane_dtype_is_float(dtypes[1]) ||
 	    !plane_dtype_is_float(dtypes[2]))
 		return false;
-	const uint64_t expected_w_rb = static_cast<uint64_t>(K / (32u / bits)) * 4u;
+	const uint64_t eb0 = static_cast<uint64_t>(plane_dtype_bytes(dtypes[0]));
+	const uint64_t eb1 = static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));
+	const uint64_t eb2 = static_cast<uint64_t>(plane_dtype_bytes(dtypes[2]));
+	if (eb0 == 0u || eb1 == 0u || eb2 == 0u)
+		return false;
+	const uint64_t expected_w_rb = static_cast<uint64_t>(K / (32u / bits)) * eb0;
 	const uint64_t n_groups      = static_cast<uint64_t>(K / gs);
-	const uint64_t expected_s_rb = n_groups * static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));
-	const uint64_t expected_b_rb = n_groups * static_cast<uint64_t>(plane_dtype_bytes(dtypes[2]));
-	return row_bytes[0] >= expected_w_rb && (row_bytes[0] & 3u) == 0u &&
-	       row_bytes[1] >= expected_s_rb &&
-	       row_bytes[2] >= expected_b_rb;
+	const uint64_t expected_s_rb = n_groups * eb1;
+	const uint64_t expected_b_rb = n_groups * eb2;
+	return row_bytes[0] >= expected_w_rb && (row_bytes[0] % eb0) == 0u &&
+	       row_bytes[1] >= expected_s_rb && (row_bytes[1] % eb1) == 0u &&
+	       row_bytes[2] >= expected_b_rb && (row_bytes[2] % eb2) == 0u;
 }
 
 bool mlx_supports_weight(const void *raw, const MetalWeight &w)
@@ -600,14 +630,26 @@ bool mlx_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
 	const auto *st = static_cast<const MlxMetalState *>(raw);
 	if (!st || w.format != WeightFormat::MlxAffine)
 		return false;
+	if (mlx_moe_down_pso(st, w.bits, w.group_size) == nil ||
+	    mlx_moe_gu_pso(st, w.bits, w.group_size) == nil)
+		return false;
 	if (w.n_experts == 0u)
 		return true;
-	return w.n_planes == 3u &&
-	       w.bufs[0] != nil && w.bufs[1] != nil && w.bufs[2] != nil &&
-	       mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes) &&
-	       w.expert_stride[0] > 0u && (w.expert_stride[0] & 3u) == 0u &&
-	       w.expert_stride[1] > 0u && w.expert_stride[2] > 0u &&
-	       mlx_moe_down_pso(st, w.bits, w.group_size) != nil;
+	if (w.n_planes != 3u || w.R == 0u ||
+	    w.bufs[0] == nil || w.bufs[1] == nil || w.bufs[2] == nil ||
+	    !mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes))
+		return false;
+	for (uint32_t p = 0u; p < 3u; p++) {
+		const uint64_t eb = static_cast<uint64_t>(plane_dtype_bytes(w.plane_dtypes[p]));
+		uint64_t min_stride = 0u;
+		if (eb == 0u ||
+		    __builtin_mul_overflow(static_cast<uint64_t>(w.R),
+					   static_cast<uint64_t>(w.row_bytes[p]), &min_stride) ||
+		    w.expert_stride[p] < min_stride ||
+		    (w.expert_stride[p] % eb) != 0u)
+			return false;
+	}
+	return true;
 }
 
 int mlx_encode_embed(const void *raw,
@@ -625,6 +667,9 @@ int mlx_encode_embed(const void *raw,
 	    !mlx_supports_weight(raw, emb))
 		return -EINVAL;
 	if (!token_ids_inline && token_ids_buf == nil)
+		return -EINVAL;
+	if (token_ids_inline &&
+	    static_cast<uint64_t>(n_tokens) * sizeof(int32_t) > 4096u)
 		return -EINVAL;
 
 	MlxEmbedParams p{};
@@ -732,9 +777,15 @@ int mlx_encode_moe_gate_up(const void *raw,
 		return -EINVAL;
 	if (gate_w.bufs[0] == nil || u_ref.bufs[0] == nil)
 		return -EINVAL;
+	if (exp_start >= exp_end ||
+	    (exp_end - exp_start) > gate_w.n_experts ||
+	    (exp_end - exp_start) > u_ref.n_experts)
+		return -EINVAL;
 	if (gate_w.K != d_model || u_ref.K != d_model)
 		return -EINVAL;
-	if (fused_gate_up ? (gate_w.R < 2u * d_ff_exp) : (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
+	if (fused_gate_up
+		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
+		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
 		return -EINVAL;
 
 	MlxMoeGateUpParams gp{};
@@ -813,6 +864,10 @@ int mlx_encode_moe_down(const void *raw,
 		return -EINVAL;
 	if (!mlx_supports_expert_weight(raw, down_w) || down_w.bufs[0] == nil)
 		return -EINVAL;
+	if (exp_start >= exp_end || (exp_end - exp_start) > down_w.n_experts)
+		return -EINVAL;
+	if (down_w.K != d_ff_exp || down_w.R < d_model)
+		return -EINVAL;
 
 	id<MTLComputePipelineState> pso = mlx_moe_down_pso(st, down_w.bits, down_w.group_size);
 	if (pso == nil)
@@ -881,10 +936,10 @@ const MetalQuantOps kMlxMetalOps = {
 
 MetalQuantRegistry::MetalQuantRegistry()
 {
-	auto *gs = new GgmlMetalState();
-	auto *ms = new MlxMetalState();
-	ggml_state_ = gs;
-	mlx_state_  = ms;
+	auto gs = std::make_unique<GgmlMetalState>();
+	auto ms = std::make_unique<MlxMetalState>();
+	ggml_state_ = gs.release();
+	mlx_state_  = ms.release();
 	entries_[count_++] = Entry{kGgmlMetalOps, ggml_state_};
 	entries_[count_++] = Entry{kMlxMetalOps,  mlx_state_};
 }
@@ -902,15 +957,18 @@ MetalQuantRegistry::~MetalQuantRegistry()
 
 int MetalQuantRegistry::init_pipelines(id<MTLDevice> device, id<MTLLibrary> library)
 {
-	release_pipelines();
-	for (uint32_t i = 0u; i < count_; i++) {
-		int rc = entries_[i].ops.init_pipelines(entries_[i].state, device, library);
-		if (rc != 0) {
-			release_pipelines();
-			return rc;
+	int rc = 0;
+	@autoreleasepool {
+		release_pipelines();
+		for (uint32_t i = 0u; i < count_; i++) {
+			rc = entries_[i].ops.init_pipelines(entries_[i].state, device, library);
+			if (rc != 0) {
+				release_pipelines();
+				break;
+			}
 		}
 	}
-	return 0;
+	return rc;
 }
 
 void MetalQuantRegistry::release_pipelines()

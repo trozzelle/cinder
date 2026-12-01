@@ -38,6 +38,7 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace cinder {
@@ -138,17 +139,36 @@ std::string executable_dir()
 	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
 }
 
-std::string inline_local_metal_includes(const std::string &src,
-					const std::string &source_path,
-					uint32_t depth = 0u)
+bool canonical_path_within_dir(const std::string &canonical_path,
+			       const std::string &canonical_root)
 {
-	if (depth >= 8u)
-		return src;
-	const size_t slash = source_path.find_last_of('/');
+	if (canonical_root.empty() || canonical_path.empty())
+		return false;
+	if (canonical_root == "/")
+		return canonical_path[0] == '/';
+	return canonical_path.size() > canonical_root.size() &&
+	       canonical_path.compare(0u, canonical_root.size(), canonical_root) == 0 &&
+	       canonical_path[canonical_root.size()] == '/';
+}
+
+int inline_local_metal_includes_impl(const std::string &src,
+				     const std::string &canonical_file,
+				     const std::string &canonical_root,
+				     std::unordered_set<std::string> &active,
+				     std::string &out,
+				     uint32_t depth)
+{
+	if (depth >= 16u) {
+		std::fprintf(stderr,
+			     "MetalBackend: local #include nesting depth exceeded in '%s'\n",
+			     canonical_file.c_str());
+		return -ELOOP;
+	}
+	const size_t slash = canonical_file.find_last_of('/');
 	const std::string dir = (slash != std::string::npos)
-				? source_path.substr(0, slash + 1u)
+				? canonical_file.substr(0u, slash + 1u)
 				: std::string{};
-	std::string out;
+	out.clear();
 	out.reserve(src.size());
 
 	size_t pos = 0u;
@@ -168,17 +188,59 @@ std::string inline_local_metal_includes(const std::string &src,
 				j++;
 			if (j < line.size() && line[j] == '"') {
 				const size_t q_end = line.find('"', j + 1u);
-				if (q_end != std::string::npos) {
-					const std::string rel = line.substr(j + 1u, q_end - j - 1u);
-					const std::string inc_path = dir + rel;
-					std::string inc_src;
-					if (read_file_to_string(inc_path, inc_src)) {
-						out.append(inline_local_metal_includes(inc_src, inc_path, depth + 1u));
-						if (!out.empty() && out.back() != '\n')
-							out.push_back('\n');
-						inlined = true;
-					}
+				if (q_end == std::string::npos) {
+					std::fprintf(stderr,
+						     "MetalBackend: malformed #include directive in '%s'\n",
+						     canonical_file.c_str());
+					return -EINVAL;
 				}
+				const std::string rel = line.substr(j + 1u, q_end - j - 1u);
+				if (rel.empty() || rel[0] == '/') {
+					std::fprintf(stderr,
+						     "MetalBackend: rejected empty or absolute #include \"%s\" in '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -EACCES;
+				}
+				const std::string candidate = dir + rel;
+				char resolved[PATH_MAX];
+				if (::realpath(candidate.c_str(), resolved) == nullptr) {
+					std::fprintf(stderr,
+						     "MetalBackend: cannot resolve local #include \"%s\" from '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -ENOENT;
+				}
+				const std::string canonical_inc(resolved);
+				if (!canonical_path_within_dir(canonical_inc, canonical_root)) {
+					std::fprintf(stderr,
+						     "MetalBackend: local #include \"%s\" escapes kernel root '%s'\n",
+						     rel.c_str(), canonical_root.c_str());
+					return -EACCES;
+				}
+				if (active.find(canonical_inc) != active.end()) {
+					std::fprintf(stderr,
+						     "MetalBackend: cyclic local #include \"%s\" in '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -ELOOP;
+				}
+				std::string inc_src;
+				if (!read_file_to_string(canonical_inc, inc_src)) {
+					std::fprintf(stderr,
+						     "MetalBackend: failed reading local #include '%s'\n",
+						     canonical_inc.c_str());
+					return -ENOENT;
+				}
+				active.insert(canonical_inc);
+				std::string inc_expanded;
+				int rc = inline_local_metal_includes_impl(inc_src, canonical_inc,
+									  canonical_root, active,
+									  inc_expanded, depth + 1u);
+				active.erase(canonical_inc);
+				if (rc != 0)
+					return rc;
+				out.append(inc_expanded);
+				if (!out.empty() && out.back() != '\n')
+					out.push_back('\n');
+				inlined = true;
 			}
 		}
 		if (!inlined) {
@@ -190,7 +252,31 @@ std::string inline_local_metal_includes(const std::string &src,
 			break;
 		pos = nl + 1u;
 	}
-	return out;
+	return 0;
+}
+
+int inline_local_metal_includes(const std::string &src,
+				const std::string &source_path,
+				std::string &out)
+{
+	char resolved[PATH_MAX];
+	if (::realpath(source_path.c_str(), resolved) == nullptr) {
+		std::fprintf(stderr,
+			     "MetalBackend: cannot resolve kernel source path '%s'\n",
+			     source_path.c_str());
+		return -ENOENT;
+	}
+	const std::string canonical_src(resolved);
+	const size_t slash = canonical_src.find_last_of('/');
+	const std::string canonical_root =
+		(slash == std::string::npos) ? std::string{}
+		: (slash == 0u) ? std::string("/")
+		: canonical_src.substr(0u, slash);
+	if (canonical_root.empty())
+		return -EINVAL;
+	std::unordered_set<std::string> active;
+	active.insert(canonical_src);
+	return inline_local_metal_includes_impl(src, canonical_src, canonical_root, active, out, 0u);
 }
 
 bool ends_with(const std::string &s, const char *suffix)
@@ -2132,8 +2218,10 @@ private:
 						     p.c_str());
 					return -ENOENT;
 				}
-				src = inline_local_metal_includes(src, p);
-				rc = compile_msl_source(src, p);
+				std::string expanded;
+				rc = inline_local_metal_includes(src, p, expanded);
+				if (rc == 0)
+					rc = compile_msl_source(expanded, p);
 			}
 			if (rc != 0)
 				return rc;
@@ -2251,9 +2339,12 @@ private:
 				out.release();
 				return -EINVAL;
 			}
-			if (wb.format == WeightFormat::MlxAffine && p == 0u && (pl.row_bytes & 3u) != 0u) {
-				out.release();
-				return -EINVAL;
+			if (wb.format == WeightFormat::MlxAffine) {
+				const size_t eb = plane_dtype_bytes(pl.dtype);
+				if (eb == 0u || (pl.row_bytes % eb) != 0u) {
+					out.release();
+					return -EINVAL;
+				}
 			}
 			id<MTLBuffer> buf = upload_raw_buf(pl.data, static_cast<size_t>(total_bytes));
 			if (buf == nil) {
@@ -2318,10 +2409,13 @@ private:
 				out_b.release();
 				return -EINVAL;
 			}
-			if (wb.format == WeightFormat::MlxAffine && p == 0u && (pl.row_bytes & 3u) != 0u) {
-				out_a.release();
-				out_b.release();
-				return -EINVAL;
+			if (wb.format == WeightFormat::MlxAffine) {
+				const size_t eb = plane_dtype_bytes(pl.dtype);
+				if (eb == 0u || (pl.row_bytes % eb) != 0u) {
+					out_a.release();
+					out_b.release();
+					return -EINVAL;
+				}
 			}
 			id<MTLBuffer> buf_a = upload_raw_buf(pl.data, static_cast<size_t>(bytes_a));
 			if (buf_a == nil) {
@@ -2374,6 +2468,8 @@ private:
 		if (n_local == 0u) {
 			out.format     = tv.format;
 			out.type       = tv.type;
+			out.bits       = tv.bundle.bits;
+			out.group_size = tv.bundle.group_size;
 			out.K          = static_cast<uint32_t>(tv.dims[0]);
 			out.R          = static_cast<uint32_t>(tv.dims[1]);
 			out.n_experts  = 0u;
@@ -2418,10 +2514,12 @@ private:
 				out.release();
 				return -EINVAL;
 			}
-			if (wb.format == WeightFormat::MlxAffine && p == 0u &&
-			    ((pl.row_bytes & 3u) != 0u || (exp_stride & 3u) != 0u)) {
-				out.release();
-				return -EINVAL;
+			if (wb.format == WeightFormat::MlxAffine) {
+				const size_t eb = plane_dtype_bytes(pl.dtype);
+				if (eb == 0u || (pl.row_bytes % eb) != 0u || (exp_stride % eb) != 0u) {
+					out.release();
+					return -EINVAL;
+				}
 			}
 			id<MTLBuffer> buf = upload_raw_buf(pl.data + static_cast<size_t>(byte_off),
 							   static_cast<size_t>(slice_bytes));
@@ -3387,8 +3485,14 @@ private:
 			   id<MTLBuffer> y,
 			   size_t x_byte_offset = 0u) const
 	{
-		(void)quant_reg_.encode_matmul(enc, x, x_byte_offset, n_tokens, w,
-					       bias, dummy_buf_, y);
+		int rc = quant_reg_.encode_matmul(enc, x, x_byte_offset, n_tokens, w,
+						  bias, dummy_buf_, y);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_matmul failed (rc=%d, fmt=%u, type=%u)\n",
+				     rc, static_cast<unsigned>(w.format), static_cast<unsigned>(w.type));
+			pending_error_ = true;
+		}
 	}
 
 	void encode_add_residual(id<MTLComputeCommandEncoder> enc,
@@ -4385,17 +4489,30 @@ private:
 		/* 1. Fused gate + up + SwiGLU for active local experts */
 		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
-		(void)quant_reg_.encode_moe_gate_up(enc, x_norm_buf_, gate_w, up_w,
-						    lw.moe_fused_gate_up,
-						    moe_exp_ids_buf_, moe_act_buf_,
-						    n_tokens, top_k, cfg_.d_model, d_ff_exp,
-						    lw.exp_start, lw.exp_end);
+		int rc = quant_reg_.encode_moe_gate_up(enc, x_norm_buf_, gate_w, up_w,
+						       lw.moe_fused_gate_up,
+						       moe_exp_ids_buf_, moe_act_buf_,
+						       n_tokens, top_k, cfg_.d_model, d_ff_exp,
+						       lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_moe_gate_up failed (rc=%d, fmt=%u)\n",
+				     rc, static_cast<unsigned>(gate_w.format));
+			pending_error_ = true;
+			return;
+		}
 
 		/* 2. Single-pass down projection + weighted reduction over active local experts */
-		(void)quant_reg_.encode_moe_down(enc, moe_act_buf_, lw.ffn_down_exps,
-						 moe_exp_ids_buf_, moe_exp_weights_buf_, out_buf,
-						 n_tokens, top_k, d_ff_exp, cfg_.d_model,
-						 lw.exp_start, lw.exp_end);
+		rc = quant_reg_.encode_moe_down(enc, moe_act_buf_, lw.ffn_down_exps,
+						moe_exp_ids_buf_, moe_exp_weights_buf_, out_buf,
+						n_tokens, top_k, d_ff_exp, cfg_.d_model,
+						lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
+				     rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			pending_error_ = true;
+		}
 	}
 
 	void encode_shared_expert_add(id<MTLComputeCommandEncoder> enc,
@@ -4930,7 +5047,7 @@ private:
 	id<MTLCommandQueue>               queue_         = nil;
 	id<MTLLibrary>                    library_       = nil;
 	std::vector<id<MTLCommandBuffer>> pending_cbs_;
-	bool                              pending_error_ = false;
+	mutable bool                      pending_error_ = false;
 	id<MTLBuffer>                     dummy_buf_     = nil;
 
 	/* Quantization operator registry (GGML 1-plane + MLX Affine 3-plane) */

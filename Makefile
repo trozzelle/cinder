@@ -511,12 +511,20 @@ engine-hsaco: build/engine/r9700_ops.hsaco
 $(ENGINE_METAL_EMBED): $(ENGINE_METAL_KERNEL_SRCS)
 	@mkdir -p build/engine
 	python3 -c 'import pathlib, re; \
+		root = pathlib.Path("engine/kernels").resolve(); \
 		inc = re.compile(r"^[ \t]*#include[ \t]+\"([^\"]+)\"[ \t]*$$", re.M); \
+		fail = lambda msg: (_ for _ in ()).throw(RuntimeError(msg)); \
 		expand = lambda p, seen=frozenset(): ( \
-			(_ for _ in ()).throw(RuntimeError("cyclic include: " + str(p))) if p.resolve() in seen else \
-			inc.sub(lambda m: expand(p.parent / m.group(1), seen | {p.resolve()}), p.read_text()) \
+			(lambda rp: ( \
+				fail("include escapes kernels dir: " + str(p)) if not rp.is_relative_to(root) else \
+				fail("cyclic include: " + str(rp)) if rp in seen else \
+				inc.sub(lambda m: ( \
+					fail("absolute include forbidden: " + m.group(1)) if (not m.group(1) or m.group(1).startswith("/")) else \
+					expand(rp.parent / m.group(1), seen | {rp}) \
+				), rp.read_text()) \
+			))(p.resolve()) \
 		); \
-		src = expand(pathlib.Path("engine/kernels/metal_ops.metal")).encode("utf-8") + b"\0"; \
+		src = expand(root / "metal_ops.metal").encode("utf-8") + b"\0"; \
 		rows = [",".join(str(b) for b in src[i:i+24]) for i in range(0, len(src), 24)]; \
 		pathlib.Path("$@").write_text("static const unsigned char kEmbeddedMetalOpsSource[] = {\n" + ",\n".join(rows) + "\n};\n")'
 
@@ -663,7 +671,7 @@ build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(EN
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o -o $@
 	@echo "Built $@"
 
-build/test_engine_mlx: tests/test_engine_mlx.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB)
+build/test_engine_mlx: tests/test_engine_mlx.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_mlx.cpp $(ENGINE_CORE_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \

@@ -320,7 +320,7 @@ inline void moe_gate_up_swiglu_mlx_impl(device const float          *X,
 		return;
 
 	const int eid = expert_ids[tk];
-	if (eid < int(p.exp_start) || eid >= int(p.exp_end))
+	if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
 		return;
 
 	const uint le = uint(eid) - p.exp_start;
@@ -394,7 +394,7 @@ kernel void moe_gate_up_swiglu_mlx_generic(device const float          *X       
 		return;
 
 	const int eid = expert_ids[tk];
-	if (eid < int(p.exp_start) || eid >= int(p.exp_end))
+	if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
 		return;
 
 	const uint le = uint(eid) - p.exp_start;
@@ -447,7 +447,7 @@ inline void moe_down_weighted_reduce_mlx_impl(device const float        *moe_act
 	for (uint s = 0u; s < p.top_k; s++) {
 		const uint tk = t * p.top_k + s;
 		const int eid = expert_ids[tk];
-		if (eid < int(p.exp_start) || eid >= int(p.exp_end))
+		if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
 			continue;
 		const uint le = uint(eid) - p.exp_start;
 		device const float *act    = moe_act + ulong(tk) * ulong(p.d_ff_exp);
