@@ -75,13 +75,6 @@ inline bool is_req_cancelled(const GenerateRequest &req)
 	return req.cancel_flag != nullptr && req.cancel_flag->load(std::memory_order_relaxed);
 }
 
-inline uint32_t ceil_kv_blocks(uint32_t n_tokens)
-{
-	if (n_tokens == 0u)
-		return 0u;
-	return static_cast<uint32_t>((static_cast<uint64_t>(n_tokens) + kKvBlockSize - 1u) >> kKvBlockShift);
-}
-
 inline EngineOptions effective_opts_for(const EngineOptions &base, const GenerateRequest &req)
 {
 	EngineOptions eff = base;
@@ -291,6 +284,57 @@ uint32_t ContinuousBatcher::count_active_slots() const
 			n++;
 	}
 	return n;
+}
+
+uint32_t ContinuousBatcher::count_uncommitted_prefill_blocks() const
+{
+	uint64_t reserved = 0u;
+	for (const auto &s : slots_) {
+		if (s->state != SlotState::Prefilling)
+			continue;
+		const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(
+			static_cast<uint32_t>(s->item.req.prompt_ids.size()));
+		const uint32_t done_blks = KvBlockPool::blocks_for_tokens(s->prompt_pos);
+		if (prompt_blks > done_blks)
+			reserved += static_cast<uint64_t>(prompt_blks - done_blks);
+	}
+	return static_cast<uint32_t>(std::min<uint64_t>(reserved, 0xFFFFFFFFull));
+}
+
+uint32_t ContinuousBatcher::count_shared_prefix_blocks(const int32_t *token_ids,
+						       uint32_t max_tokens) const
+{
+	if (!token_ids || max_tokens < kKvBlockSize)
+		return 0u;
+	const bool sec_is_ls = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	bool have = false;
+	uint32_t min_active_shared = 0u;
+
+	auto active_discount_for = [&](const ComputeBackend *be) {
+		if (!be)
+			return;
+		const KvPoolStats st = be->kv_pool_stats();
+		if (st.total_blocks == 0u)
+			return;
+		const uint32_t matched = be->count_matching_prefix_blocks(token_ids, max_tokens);
+		/*
+		 * Warm (refcount == 0) blocks are already included in avail_blocks() and
+		 * decrement avail_blocks() when pinned; only Active (refcount >= 1) matching
+		 * blocks are truly free to share without consuming avail_blocks(). Since at
+		 * most st.warm_blocks of `matched` can be Warm, (matched - min(matched, warm))
+		 * is a safe lower bound on zero-cost Active shared blocks and prevents
+		 * preemption/resume thrashing on Warm blocks.
+		 */
+		const uint32_t active_lb = (matched > st.warm_blocks) ? (matched - st.warm_blocks) : 0u;
+		min_active_shared = have ? std::min(min_active_shared, active_lb) : active_lb;
+		have = true;
+	};
+
+	active_discount_for(eng_.primary_.get());
+	if (sec_is_ls)
+		active_discount_for(eng_.secondary_.get());
+
+	return have ? min_active_shared : 0u;
 }
 
 uint32_t ContinuousBatcher::min_total_kv_blocks() const
@@ -574,24 +618,32 @@ void ContinuousBatcher::sweep_cancelled()
 		}
 	}
 
-	bool swept_preempted = false;
+	std::vector<std::unique_ptr<PreemptedSlot>> dropped_preempted;
 	auto pit = preempted_.begin();
 	while (pit != preempted_.end()) {
 		auto &p = **pit;
 		if (global_cancel || is_req_cancelled(p.item.req)) {
-			auto cb = std::move(p.item.on_done);
-			RunStats st = std::move(p.stats);
-			st.cancelled = true;
+			dropped_preempted.push_back(std::move(*pit));
 			pit = preempted_.erase(pit);
-			swept_preempted = true;
-			if (cb)
-				cb(0, st, "");
 		} else {
 			++pit;
 		}
 	}
-	if (swept_preempted || !dropped.empty())
+	if (!dropped_preempted.empty() || !dropped.empty())
 		update_status_gauges();
+
+	for (auto &p : dropped_preempted) {
+		if (p->decode_timing) {
+			p->stats.decode_ms = elapsed_ms(p->decode_t0, SteadyClock::now());
+			p->decode_timing = false;
+		} else if (p->prefill_timing) {
+			p->stats.prefill_ms = elapsed_ms(p->prefill_t0, SteadyClock::now());
+			p->prefill_timing = false;
+		}
+		p->stats.cancelled = true;
+		if (p->item.on_done)
+			p->item.on_done(0, p->stats, "");
+	}
 
 	for (auto &it : dropped) {
 		RunStats st{};
@@ -891,13 +943,21 @@ int ContinuousBatcher::reserve_or_preempt(const BatchItem *items,
 	if (n_items == 0u)
 		return 0;
 
-	int rc = eng_.primary_->bind_thread();
-	if (rc == 0)
-		rc = eng_.primary_->reserve_batch_kv_blocks(items, n_items);
-	if (rc == 0 && eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
-		rc = eng_.secondary_->bind_thread();
+	const bool dual_ls = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	int rc = 0;
+	if (dual_ls &&
+	    (!eng_.primary_->can_reserve_batch_kv_blocks(items, n_items) ||
+	     !eng_.secondary_->can_reserve_batch_kv_blocks(items, n_items))) {
+		rc = -ENOSPC;
+	} else {
+		rc = eng_.primary_->bind_thread();
 		if (rc == 0)
-			rc = eng_.secondary_->reserve_batch_kv_blocks(items, n_items);
+			rc = eng_.primary_->reserve_batch_kv_blocks(items, n_items);
+		if (rc == 0 && dual_ls) {
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0)
+				rc = eng_.secondary_->reserve_batch_kv_blocks(items, n_items);
+		}
 	}
 	if (rc == 0)
 		return 0;
@@ -957,23 +1017,33 @@ int ContinuousBatcher::reserve_or_preempt(const BatchItem *items,
 
 bool ContinuousBatcher::try_resume_preempted(uint32_t free_sid, bool has_external_waiters)
 {
-	(void)has_external_waiters;
 	if (preempted_.empty())
 		return false;
 
 	auto &pre = *preempted_.front();
-	const uint32_t total_blks = min_total_kv_blocks();
-	const uint32_t active_now = count_active_slots();
-	const uint32_t restore_blks = ceil_kv_blocks(pre.pos);
-	const uint32_t prompt_blks  = ceil_kv_blocks(static_cast<uint32_t>(pre.item.req.prompt_ids.size()));
+	const uint32_t total_blks   = min_total_kv_blocks();
+	const uint32_t active_now   = count_active_slots();
+	const uint32_t restore_blks = KvBlockPool::blocks_for_tokens(pre.pos);
+	const uint32_t prompt_blks  = KvBlockPool::blocks_for_tokens(
+		static_cast<uint32_t>(pre.item.req.prompt_ids.size()));
 	const uint32_t target_blks  = (pre.resume_state == SlotState::Prefilling)
 					      ? std::max(restore_blks, prompt_blks)
 					      : restore_blks;
-	const uint32_t need_blks = (active_now > 0u)
-					   ? (target_blks + kDecodeHeadroomBlocks)
-					   : restore_blks;
+	const uint32_t full_limit   = pre.pos & ~(kKvBlockSize - 1u);
+	uint32_t shared_blks = 0u;
+	if (full_limit > 0u && pre.processed.size() >= full_limit)
+		shared_blks = count_shared_prefix_blocks(pre.processed.data(), full_limit);
+	const uint32_t unshared_target = (target_blks > shared_blks) ? (target_blks - shared_blks) : 0u;
+	const uint32_t need_blks       = unshared_target + kDecodeHeadroomBlocks;
+	const uint32_t avail_blks      = min_avail_kv_blocks();
+	const uint32_t uncommitted     = count_uncommitted_prefill_blocks();
+	const uint32_t eff_avail       = (avail_blks > uncommitted) ? (avail_blks - uncommitted) : 0u;
 
-	if (total_blks > 0u && min_avail_kv_blocks() < need_blks)
+	/*
+	 * Only defer when active_now > 0u; when zero slots are active, fall through to
+	 * restore (or clean error-completion) so step_once() can never busy-spin.
+	 */
+	if (active_now > 0u && total_blks > 0u && eff_avail < need_blks)
 		return false;
 
 	if (eng_.opts_.mode == ExecMode::Speculative &&
@@ -986,7 +1056,6 @@ bool ContinuousBatcher::try_resume_preempted(uint32_t free_sid, bool has_externa
 	const bool sec_has_kv = (sec_is_ls && eng_.secondary_->kv_pool_stats().total_blocks > 0u);
 
 	if (pre.pos > 0u) {
-		const uint32_t full_limit = pre.pos & ~(kKvBlockSize - 1u);
 		uint32_t pinned_pri = 0u;
 		uint32_t pinned_sec = 0u;
 		if (full_limit > 0u && pre.processed.size() >= full_limit) {
@@ -1022,10 +1091,27 @@ bool ContinuousBatcher::try_resume_preempted(uint32_t free_sid, bool has_externa
 				return false; /* wait for active slots to finish */
 			auto failed = std::move(preempted_.front());
 			preempted_.pop_front();
+			if (failed->decode_timing) {
+				failed->stats.decode_ms = elapsed_ms(failed->decode_t0, SteadyClock::now());
+				failed->decode_timing = false;
+			} else if (failed->prefill_timing) {
+				failed->stats.prefill_ms = elapsed_ms(failed->prefill_t0, SteadyClock::now());
+				failed->prefill_timing = false;
+			}
+			const bool clean_len_stop = (rrc == -ENOSPC && failed->stats.generated_tokens > 0u);
+			if (clean_len_stop && failed->stop_filter.active() &&
+			    !failed->stop_filter.stopped() && !failed->stats.cancelled) {
+				std::string tail = failed->stop_filter.finish();
+				if (!tail.empty() && failed->item.on_token)
+					failed->item.on_token(-1, tail);
+			}
+			if (failed->stats.stopped_by_sequence)
+				failed->stats.cancelled = false;
 			auto cb = std::move(failed->item.on_done);
 			RunStats st = std::move(failed->stats);
+			update_status_gauges(has_external_waiters);
 			if (cb) {
-				if (rrc == -ENOSPC && st.generated_tokens > 0u)
+				if (clean_len_stop)
 					cb(0, st, "");
 				else
 					cb(rrc, st, "failed to restore preempted slot state");
@@ -1097,6 +1183,10 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 
 		const uint32_t total_blks   = min_total_kv_blocks();
 		const uint32_t prior_active = count_active_slots();
+		const uint32_t avail_blks   = min_avail_kv_blocks();
+		const uint32_t uncommitted  = count_uncommitted_prefill_blocks();
+		const uint32_t eff_avail    = (avail_blks > uncommitted) ? (avail_blks - uncommitted) : 0u;
+		const bool is_hybrid        = is_slot_hybrid(/*solo_spec=*/false);
 
 		BatchSubmitItem item;
 		size_t remaining_after = 0u;
@@ -1110,11 +1200,27 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 			if (!front_req.prompt_ids.empty() &&
 			    front_req.prompt_ids.size() <= eng_.opts_.context_len &&
 			    total_blks > 0u) {
-				const uint32_t prompt_blks = ceil_kv_blocks(
-					static_cast<uint32_t>(front_req.prompt_ids.size()));
-				if (prior_active > 0u &&
-				    min_avail_kv_blocks() < prompt_blks + kDecodeHeadroomBlocks) {
-					deferred_by_watermark = true;
+				const uint32_t prompt_len  = static_cast<uint32_t>(front_req.prompt_ids.size());
+				const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(prompt_len);
+				/*
+				 * Never defer oversized (prompt_blks > total_blks) or cancelled
+				 * prompts behind the watermark: pop and reject/cancel immediately
+				 * so they cannot head-of-line block valid requests.
+				 */
+				if (prompt_blks <= total_blks &&
+				    !is_req_cancelled(front_req) &&
+				    !cancel_all_flag_.load(std::memory_order_acquire) &&
+				    prior_active > 0u) {
+					uint32_t shared_blks = 0u;
+					if (!is_hybrid && prompt_len > kKvBlockSize) {
+						shared_blks = count_shared_prefix_blocks(
+							front_req.prompt_ids.data(), prompt_len - 1u);
+					}
+					const uint32_t unshared_blks =
+						(prompt_blks > shared_blks) ? (prompt_blks - shared_blks) : 0u;
+					const uint32_t need_blks = unshared_blks + kDecodeHeadroomBlocks;
+					if (eff_avail < need_blks)
+						deferred_by_watermark = true;
 				}
 			}
 
@@ -1131,24 +1237,28 @@ void ContinuousBatcher::admit_pending(bool has_external_waiters)
 		RunStats err_stats{};
 		err_stats.prompt_tokens = static_cast<uint32_t>(item.req.prompt_ids.size());
 		if (item.req.prompt_ids.empty()) {
+			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, "prompt_ids is empty");
 			continue;
 		}
 		if (item.req.prompt_ids.size() > eng_.opts_.context_len) {
+			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(-EINVAL, err_stats, "prompt length exceeds context_len");
 			continue;
 		}
 		if (is_req_cancelled(item.req) || cancel_all_flag_.load(std::memory_order_acquire)) {
 			err_stats.cancelled = true;
+			update_status_gauges(has_external_waiters);
 			if (item.on_done)
 				item.on_done(0, err_stats, "");
 			continue;
 		}
 		if (total_blks > 0u) {
-			const uint32_t prompt_blks = ceil_kv_blocks(err_stats.prompt_tokens);
-			if (prior_active == 0u && prompt_blks > total_blks) {
+			const uint32_t prompt_blks = KvBlockPool::blocks_for_tokens(err_stats.prompt_tokens);
+			if (prompt_blks > total_blks) {
+				update_status_gauges(has_external_waiters);
 				if (item.on_done)
 					item.on_done(-ENOSPC, err_stats,
 						     "prompt exceeds --kv-pool-tokens capacity");
@@ -1757,13 +1867,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	const uint32_t V = eng_.cfg_.vocab_size;
 	const uint32_t max_tokens = slot.item.req.max_tokens;
 	const uint32_t remaining  = max_tokens - slot.stats.generated_tokens;
-	uint32_t eff_ctx_len = eng_.opts_.context_len;
-	const uint32_t min_tot_blks = min_total_kv_blocks();
-	if (min_tot_blks > 0u) {
-		const uint64_t pool_toks = static_cast<uint64_t>(min_tot_blks) * kKvBlockSize;
-		if (pool_toks < eff_ctx_len)
-			eff_ctx_len = static_cast<uint32_t>(pool_toks);
-	}
+	const uint32_t eff_ctx_len = eng_.effective_kv_seq_limit();
 	if (slot.pos >= eff_ctx_len) {
 		disable_spec_history_mode(slot);
 		finish_slot(slot.id, 0, "");
@@ -1934,7 +2038,7 @@ int ContinuousBatcher::run_speculative_round_slot0(SlotCtx &slot, std::string *e
 	 * and trim any trailing unhashed blocks allocated for rejected draft tokens.
 	 */
 	if (!slot.stats.cancelled) {
-		const uint32_t keep_blks = ceil_kv_blocks(slot.pos);
+		const uint32_t keep_blks = KvBlockPool::blocks_for_tokens(slot.pos);
 		if (commit_idx < K && eng_.primary_->bind_thread() == 0)
 			eng_.primary_->truncate_slot_kv_blocks(0u, keep_blks);
 		if (!is_mtp && state_committed && commit_idx < K && eng_.secondary_ &&

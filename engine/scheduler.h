@@ -238,6 +238,10 @@ public:
 	const EngineOptions &options() const { return opts_; }
 	bool               is_zero_copy() const { return shared_zero_copy_; }
 	uint32_t           max_batch_slots() const { return effective_slots_; }
+	uint32_t           effective_kv_seq_limit() const
+	{
+		return (effective_kv_seq_limit_ > 0u) ? effective_kv_seq_limit_ : opts_.context_len;
+	}
 	PrefixCacheStats   prefix_cache_stats() const;
 	void               clear_prefix_cache();
 
@@ -283,6 +287,8 @@ private:
 
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};
+	uint32_t                        effective_kv_seq_limit_ = 0u;
+	uint32_t                        compute_effective_kv_seq_limit() const;
 	void                            refresh_kv_pool_stats();
 
 	uint32_t resolved_split_layer_  = 0;

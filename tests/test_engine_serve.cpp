@@ -1953,6 +1953,104 @@ void test_serve_kv_pool_quant_and_enospc(const fs::path &model_dir, bool cpu_onl
 		    cpu_only ? "cpu" : "metal");
 }
 
+void test_serve_single_slot_kv_pool_cap_and_cleanup(const fs::path &model_dir, bool cpu_only)
+{
+	ServerOptions sopts;
+	sopts.host                      = "127.0.0.1";
+	sopts.port                      = 0u;
+	sopts.model_alias               = "kv-cap-single";
+	sopts.engine.model_path         = model_dir.string();
+	sopts.engine.mode               = cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+	sopts.engine.context_len        = 128u;
+	sopts.engine.max_tokens         = 32u;
+	sopts.engine.max_batch_size     = 1u;   /* exercises DualGpuEngine::generate() path */
+	sopts.engine.kv_pool_tokens     = 32u;  /* 2 blocks = 32 tokens < context_len (128) */
+	sopts.engine.prefix_cache_slots = 0u;
+	sopts.reasoning_format          = ReasoningFormat::None;
+
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(sopts, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+
+	auto check_idle_used_zero = [&](const char *tag) {
+		std::string r_st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(r_st.find("200 OK") != std::string::npos, tag);
+		JsonValue root;
+		CHECK(json_parse(http_body(r_st), root, &err) == 0 && root.is_object(), tag);
+		const JsonValue *cobj = root.find("data")->as_array()[0].find("cinder");
+		const JsonValue *kv   = cobj->find("kv_pool");
+		const JsonValue *st   = cobj->find("status");
+		CHECK(kv && kv->find("used_blocks") && kv->find("used_blocks")->as_int(-1) == 0,
+		      "single-slot generate() must return used_blocks to 0 while idle");
+		CHECK(st && st->find("phase") && st->find("phase")->as_string() == "idle",
+		      "single-slot server must return to idle phase");
+	};
+
+	/* 1. Non-streaming /v1/completions hitting tight 32-token pool mid-decode -> HTTP 200 finish_reason="length" */
+	{
+		const std::string p24(24u, 'a');
+		std::string body = "{\"model\":\"kv-cap-single\",\"prompt\":\"" + p24 +
+				   "\",\"max_tokens\":20,\"temperature\":0}";
+		std::string resp = http_request(
+			port,
+			"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(body.size()) + "\r\n\r\n" + body);
+		CHECK(resp.rfind("HTTP/1.1 200 OK", 0) == 0,
+		      "single-slot mid-decode pool cap must return HTTP 200, not 400 -ENOSPC");
+		JsonValue root;
+		CHECK(json_parse(http_body(resp), root, &err) == 0 && root.is_object(), "single cap JSON");
+		const JsonValue *choices = root.find("choices");
+		CHECK(choices && choices->is_array() && !choices->as_array().empty(), "single cap choices");
+		const JsonValue *fr = choices->as_array()[0].find("finish_reason");
+		CHECK(fr && fr->as_string() == "length",
+		      "single-slot mid-decode pool cap must report finish_reason=length");
+		const JsonValue *usage = root.find("usage");
+		CHECK(usage && usage->find("completion_tokens") &&
+		      usage->find("completion_tokens")->as_int(0) >= 1 &&
+		      usage->find("completion_tokens")->as_int(0) <= 9,
+		      "single-slot mid-decode pool cap completion_tokens bounded by 32-token pool");
+		check_idle_used_zero("idle after non-streaming cap");
+	}
+
+	/* 2. Streaming /v1/chat/completions hitting tight 32-token pool mid-decode -> clean SSE length + [DONE] */
+	{
+		const std::string p12(12u, 'b');
+		std::string body =
+			"{\"model\":\"kv-cap-single\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+			p12 + "\"}],\"max_tokens\":25,\"temperature\":0,\"stream\":true}";
+		std::string resp = http_request(
+			port,
+			"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(body.size()) + "\r\n\r\n" + body);
+		CHECK(resp.rfind("HTTP/1.1 200 OK", 0) == 0 &&
+		      resp.find("text/event-stream") != std::string::npos &&
+		      resp.find("\"finish_reason\":\"length\"") != std::string::npos &&
+		      resp.find("data: [DONE]") != std::string::npos,
+		      "single-slot streaming mid-decode pool cap must emit finish_reason=length and [DONE]");
+		check_idle_used_zero("idle after streaming cap");
+	}
+
+	/* 3. Oversized prompt exceeding 32-token pool -> HTTP 400 invalid_request_error */
+	{
+		const std::string p40(40u, 'c');
+		std::string body = "{\"model\":\"kv-cap-single\",\"prompt\":\"" + p40 +
+				   "\",\"max_tokens\":4,\"temperature\":0}";
+		std::string resp = http_request(
+			port,
+			"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+			std::to_string(body.size()) + "\r\n\r\n" + body);
+		CHECK(resp.rfind("HTTP/1.1 400 Bad Request", 0) == 0 &&
+		      http_body(resp).find("\"invalid_request_error\"") != std::string::npos,
+		      "single-slot oversized prompt must return HTTP 400 invalid_request_error");
+		check_idle_used_zero("idle after oversized 400");
+	}
+
+	srv.stop();
+	std::printf("[PASS] serve_single_slot_kv_pool_cap_and_cleanup (%s): 200 length + SSE [DONE] + idle used==0 ok\n",
+		    cpu_only ? "cpu" : "metal");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1980,8 +2078,11 @@ int main(int argc, char **argv)
 	test_batched_backpressure_and_queued_cancel(q35_dir);
 	test_batched_stop_under_active_load(q35_dir);
 	test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/true);
-	if (!cpu_only)
+	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
+	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
+		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);
+	}
 
 	fs::remove_all(tmp_dir);
 

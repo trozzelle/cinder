@@ -1143,10 +1143,6 @@ std::string CinderServer::format_status_json() const
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		queued = queue_.size();
 	}
-	const char *ph = (p == Phase::Failed) ? "failed" :
-			 (p == Phase::Loading) ? "loading" :
-			 (p == Phase::Stopping) ? "stopping" :
-			 (active > 0u) ? "active" : "idle";
 
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
@@ -1161,8 +1157,14 @@ std::string CinderServer::format_status_json() const
 		if (bs.max_slots <= 1u) {
 			bs.active_slots     = static_cast<uint32_t>(active);
 			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+		} else {
+			queued += bs.pending_slots;
 		}
 	}
+	const char *ph = (p == Phase::Failed) ? "failed" :
+			 (p == Phase::Loading) ? "loading" :
+			 (p == Phase::Stopping) ? "stopping" :
+			 (active > 0u || bs.pending_slots > 0u) ? "active" : "idle";
 
 	JsonValue st = JsonValue::make_object();
 	st["phase"]           = ph;
@@ -1236,6 +1238,8 @@ std::string CinderServer::format_metrics() const
 		if (bs.max_slots <= 1u) {
 			bs.active_slots     = static_cast<uint32_t>(active);
 			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+		} else {
+			queued += bs.pending_slots;
 		}
 	}
 
@@ -1486,6 +1490,10 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		send_json_error(fd, 400, "prompt exceeds server context_len");
 		return;
 	}
+	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
+		return;
+	}
 
 	job->req.cancel_flag = &job->cancel_flag;
 
@@ -1672,6 +1680,10 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	}
 	if (job->req.prompt_ids.size() > engine_.options().context_len) {
 		send_json_error(fd, 400, "prompt exceeds server context_len");
+		return;
+	}
+	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		send_json_error(fd, 400, "prompt exceeds --kv-pool-tokens capacity", "invalid_request_error");
 		return;
 	}
 

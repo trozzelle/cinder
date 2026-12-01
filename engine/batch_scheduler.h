@@ -116,6 +116,8 @@ private:
 
 	void update_status_gauges(bool has_external_waiters = false);
 	uint32_t count_active_slots() const;
+	uint32_t count_uncommitted_prefill_blocks() const;
+	uint32_t count_shared_prefix_blocks(const int32_t *token_ids, uint32_t max_tokens) const;
 	uint32_t min_avail_kv_blocks() const;
 	uint32_t min_total_kv_blocks() const;
 	bool pending_empty() const;
