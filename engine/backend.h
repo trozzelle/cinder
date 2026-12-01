@@ -31,6 +31,53 @@ enum class BackendKind : uint32_t {
 	Hip   = 2,
 };
 
+inline constexpr uint32_t kMaxBatchSlots = 16u;
+static_assert(kMaxBatchSlots <= 32u, "slot bitmask fits in uint32_t");
+
+/*
+ * Per-token descriptor for Stage 2b.3b continuous-batching decode forward passes.
+ * Each item selects an independent state slot [0, max_slots) and sequence position.
+ */
+struct BatchItem {
+	uint32_t slot_id = 0u;
+	uint32_t pos     = 0u;
+};
+
+/*
+ * Validate a BatchItem[0..n_items) span against active slot capacity and context length.
+ * When require_unique_slots is true (required for all batched forward/decode ops to
+ * prevent concurrent GPU RMW races), duplicate slot_ids are rejected with -EINVAL.
+ * Callers should treat n_items == 0u as a valid no-op returning 0 before calling this.
+ */
+inline int validate_batch_items(const BatchItem *items,
+				uint32_t n_items,
+				uint32_t max_slots,
+				uint32_t max_seq_len,
+				bool require_unique_slots)
+{
+	if (n_items == 0u)
+		return 0;
+	if (!items || max_slots == 0u || max_slots > kMaxBatchSlots || max_seq_len == 0u)
+		return -EINVAL;
+	if (require_unique_slots && n_items > max_slots)
+		return -EINVAL;
+	uint32_t seen_mask = 0u;
+	for (uint32_t i = 0u; i < n_items; i++) {
+		const uint32_t sid = items[i].slot_id;
+		if (sid >= max_slots)
+			return -EINVAL;
+		if (items[i].pos >= max_seq_len)
+			return -EINVAL;
+		if (require_unique_slots) {
+			const uint32_t bit = 1u << sid;
+			if ((seen_mask & bit) != 0u)
+				return -EINVAL;
+			seen_mask |= bit;
+		}
+	}
+	return 0;
+}
+
 /*
  * Shared binary header written at the start of StateSnapshot::payload across
  * CpuRefBackend, MetalBackend, and HipBackend.
@@ -87,7 +134,8 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 					  uint32_t restore_seq_len,
 					  StateSnapshotHeader &hdr_out,
 					  uint32_t &copy_seq_out,
-					  uint32_t &mtp_copy_out)
+					  uint32_t &mtp_copy_out,
+					  bool restore_mtp = true)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
@@ -114,9 +162,9 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 		copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
 		if (copy_seq < hdr.seq_len && has_owned_recurrent)
 			return -EINVAL;
-		if (has_mtp && hdr.mtp_seq_len > 0u)
+		if (has_mtp && restore_mtp && hdr.mtp_seq_len > 0u)
 			mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
-	} else if (has_mtp && hdr.mtp_seq_len > 0u) {
+	} else if (has_mtp && restore_mtp && hdr.mtp_seq_len > 0u) {
 		const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
 		if (want_mtp > hdr.mtp_seq_len)
 			return -EINVAL;
@@ -125,7 +173,7 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 		return -EINVAL;
 	}
 
-	if (copy_seq > max_seq_len || mtp_copy > max_seq_len || hdr.mtp_seq_len > max_seq_len)
+	if (copy_seq > max_seq_len || mtp_copy > max_seq_len)
 		return -EINVAL;
 
 	copy_seq_out = copy_seq;
@@ -180,14 +228,35 @@ public:
 			       bool load_head,
 			       const ExpertSlice &slice = {}) = 0;
 
-	/* Allocate FP16 KV cache (full-attn), QSA indexer cache, and DeltaNet/PLE states. */
-	virtual int  alloc_state(uint32_t max_seq_len) = 0;
-	virtual void reset_state() = 0;
+	/*
+	 * Allocate FP16 KV cache (full-attn), QSA indexer cache, and DeltaNet/PLE states.
+	 * alloc_state_slots() rejects max_seq_len == 0, max_slots == 0, or max_slots > kMaxBatchSlots
+	 * with -EINVAL. max_slots() always returns >= 1 (1 prior to allocation or on single-slot
+	 * backends).
+	 *
+	 * reset_slot(slot_id) zeroes only slot `slot_id` without perturbing neighbor slots;
+	 * out-of-range slot_id is a silent no-op. Resetting slot 0 also resets slot-0-only MTP state.
+	 */
+	virtual int      alloc_state(uint32_t max_seq_len) = 0;
+	virtual int      alloc_state_slots(uint32_t max_seq_len, uint32_t max_slots)
+	{
+		if (max_seq_len == 0u || max_slots == 0u || max_slots > kMaxBatchSlots)
+			return -EINVAL;
+		return (max_slots == 1u) ? alloc_state(max_seq_len) : -ENOSYS;
+	}
+	virtual uint32_t max_slots() const { return 1u; }
+	virtual void     reset_state() = 0;
+	virtual void     reset_slot(uint32_t slot_id)
+	{
+		if (slot_id == 0u)
+			reset_state();
+	}
 
 	/*
-	 * Stage 2b.3a host-RAM state snapshot/restore for hybrid PrefixCache.
+	 * Stage 2b.3a/2b.3b host-RAM state snapshot/restore for hybrid PrefixCache.
 	 * Captures owned layers [layer_start, layer_end) KV[0..seq_len) + recurrent
-	 * states (+ MTP KV[0..mtp_seq_len) if MTP block is loaded).
+	 * states (+ MTP KV[0..mtp_seq_len) if MTP block is loaded on slot 0; non-zero
+	 * slot snapshots ignore mtp_seq_len).
 	 */
 	virtual int capture_state_snapshot(uint32_t /*seq_len*/,
 					   uint32_t /*mtp_seq_len*/,
@@ -200,17 +269,30 @@ public:
 	{
 		return -ENOSYS;
 	}
+	virtual int capture_state_snapshot_slot(uint32_t slot_id,
+						uint32_t seq_len,
+						uint32_t mtp_seq_len,
+						StateSnapshot &out)
+	{
+		return (slot_id == 0u) ? capture_state_snapshot(seq_len, mtp_seq_len, out) : -ENOSYS;
+	}
+	virtual int restore_state_snapshot_slot(uint32_t slot_id,
+						const StateSnapshot &snap,
+						uint32_t restore_seq_len = 0u)
+	{
+		return (slot_id == 0u) ? restore_state_snapshot(snap, restore_seq_len) : -ENOSYS;
+	}
 
-	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility). */
+	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility; slot-0-only primitive). */
 	virtual int snapshot_recurrent_state() = 0;
 	virtual int rollback_recurrent_state() = 0;
 
 	/*
-	 * Zero-replay per-token recurrent state ring (Stage 2b.2):
+	 * Zero-replay per-token recurrent state ring (Stage 2b.2; slot-0-only primitive):
 	 * When enabled with max_slots >= K+1, DeltaNet (conv1d + S) and PLE conv1d
-	 * write each post-token state t into history slot t during batched verify.
-	 * commit_recurrent_slot(accepted_idx) promotes slot accepted_idx to live
-	 * state on-device with zero target/drafter layer replay.
+	 * write each post-token state t into history slot t during single-slot slot-0
+	 * batched verify. commit_recurrent_slot(accepted_idx) promotes slot accepted_idx
+	 * to live slot-0 state on-device with zero target/drafter layer replay.
 	 */
 	virtual int set_recurrent_history_mode(bool /*enabled*/, uint32_t /*max_slots*/)
 	{
@@ -224,6 +306,13 @@ public:
 	/*
 	 * Supply raw token IDs for qwen4exp PLE n-gram hash lookup prior to
 	 * running a layer range containing a PLE layer. No-op on non-PLE models.
+	 *
+	 * Contract: set_ple_tokens_* MUST be strictly paired with the immediately
+	 * following run_layer_range_* / run_layer_split_moe_begin_* call (no interleaved
+	 * calls across slots) because GPU backends stage PLE embeddings in a transient
+	 * buffer. set_ple_tokens_batched allows repeated slot_ids with increasing
+	 * positions (used by multi-token prefill delegation) and treats n_items == 0
+	 * as a valid no-op returning 0.
 	 */
 	virtual int set_ple_tokens(const int32_t * /*token_ids*/,
 				   uint32_t /*pos*/,
@@ -231,13 +320,61 @@ public:
 	{
 		return 0;
 	}
+	virtual int set_ple_tokens_slot(uint32_t slot_id,
+					const int32_t *token_ids,
+					uint32_t pos,
+					uint32_t n_tokens)
+	{
+		return (slot_id == 0u) ? set_ple_tokens(token_ids, pos, n_tokens) : -ENOSYS;
+	}
+	virtual int set_ple_tokens_batched(const BatchItem *items,
+					   const int32_t *token_ids,
+					   uint32_t n_items)
+	{
+		if (n_items == 0u)
+			return 0;
+		if (!items || !token_ids)
+			return -EINVAL;
+		if (n_items == 1u)
+			return set_ple_tokens_slot(items[0].slot_id, token_ids, items[0].pos, 1u);
+		return -ENOSYS;
+	}
 
-	/* Forward primitives on internal backend-owned FP32 hidden buffer [n_tokens, hc_mult * d_model]. */
+	/*
+	 * Forward primitives on internal backend-owned FP32 hidden buffer [n_tokens, hc_mult * d_model].
+	 *
+	 * Contract for run_layer_range_batched():
+	 *   - BatchItem[0..n_items) MUST have unique slot_ids (n_items <= max_slots());
+	 *     duplicates or out-of-range slot_id/pos are rejected with -EINVAL.
+	 *   - n_items == 0 is a valid no-op returning 0.
+	 */
 	virtual int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) = 0;
 	virtual int run_layer_range(uint32_t layer_start,
 				    uint32_t layer_end,
 				    uint32_t pos,
 				    uint32_t n_tokens) = 0;
+	virtual int run_layer_range_slot(uint32_t layer_start,
+					 uint32_t layer_end,
+					 uint32_t slot_id,
+					 uint32_t pos,
+					 uint32_t n_tokens)
+	{
+		return (slot_id == 0u) ? run_layer_range(layer_start, layer_end, pos, n_tokens) : -ENOSYS;
+	}
+	virtual int run_layer_range_batched(uint32_t layer_start,
+					    uint32_t layer_end,
+					    const BatchItem *items,
+					    uint32_t n_items)
+	{
+		if (n_items == 0u)
+			return 0;
+		if (!items)
+			return -EINVAL;
+		if (n_items == 1u)
+			return run_layer_range_slot(layer_start, layer_end,
+						    items[0].slot_id, items[0].pos, 1u);
+		return -ENOSYS;
+	}
 	virtual int final_norm_and_lm_head(uint32_t n_tokens,
 					   bool last_token_only,
 					   float *logits_out) = 0;
@@ -257,7 +394,7 @@ public:
 					    bool wire_f32) = 0;
 
 	/*
-	 * Per-layer state export/import for prefill-decode mode:
+	 * Per-layer state export/import for prefill-decode mode (slot-0-only primitives):
 	 *   - FullAttention:   FP16 K + V (plus QSA indexer keys if enabled)
 	 *   - LinearAttention: fixed-size FP32 conv1d + DeltaNet S (+ PLE conv if PLE layer)
 	 */
@@ -278,13 +415,21 @@ public:
 	 *   1. primary_->run_layer_split_moe_begin(): runs attention/GDN + pre-FFN norm/mHC +
 	 *      router top-K. If any active expert falls in [remote_exp_start, remote_exp_end),
 	 *      writes normalized FFN input to shared@in_offset and MoeRouteHeader+ids+weights
-	 *      to shared@route_offset, setting *out_remote_active > 0.
+	 *      to shared@route_offset, setting *out_remote_active > 0. On dense layers
+	 *      (!is_moe), still validates shared/offsets, skips routing/shared writes, sets
+	 *      *out_remote_active = 0, and returns 0.
 	 *   2. In parallel:
 	 *      - secondary_->run_moe_experts_from_shared(): reads shared@in_offset & route_offset,
 	 *        executes its local [exp_start, exp_end) experts, writes partial sum to out_offset.
-	 *      - primary_->run_layer_split_moe_local(): executes primary_'s local experts + shared expert.
+	 *      - primary_->run_layer_split_moe_local(): executes primary_'s local experts + shared
+	 *        expert (or dense SwiGLU FFN on dense layers).
 	 *   3. primary_->run_layer_split_moe_finish(): accumulates shared@out_offset (if has_remote)
 	 *      and applies residual / hc_combine.
+	 *
+	 * Contract for run_layer_split_moe_begin_batched():
+	 *   - BatchItem[0..n_items) MUST have unique slot_ids (n_items <= max_slots());
+	 *     duplicates or out-of-range slot_id/pos are rejected with -EINVAL.
+	 *   - n_items == 0 is a valid no-op returning 0 and setting *out_remote_active = 0 (if non-null).
 	 */
 	virtual int run_layer_split_moe_begin(uint32_t /*layer*/,
 					      uint32_t /*pos*/,
@@ -297,6 +442,51 @@ public:
 					      bool /*wire_f32*/,
 					      uint32_t * /*out_remote_active*/)
 	{
+		return -ENOSYS;
+	}
+	virtual int run_layer_split_moe_begin_slot(uint32_t layer,
+						   uint32_t slot_id,
+						   uint32_t pos,
+						   uint32_t n_tokens,
+						   uint32_t remote_exp_start,
+						   uint32_t remote_exp_end,
+						   cinder_metal_buf_t *shared,
+						   size_t in_offset,
+						   size_t route_offset,
+						   bool wire_f32,
+						   uint32_t *out_remote_active)
+	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		return (slot_id == 0u)
+			? run_layer_split_moe_begin(layer, pos, n_tokens,
+						    remote_exp_start, remote_exp_end,
+						    shared, in_offset, route_offset,
+						    wire_f32, out_remote_active)
+			: -ENOSYS;
+	}
+	virtual int run_layer_split_moe_begin_batched(uint32_t layer,
+						      const BatchItem *items,
+						      uint32_t n_items,
+						      uint32_t remote_exp_start,
+						      uint32_t remote_exp_end,
+						      cinder_metal_buf_t *shared,
+						      size_t in_offset,
+						      size_t route_offset,
+						      bool wire_f32,
+						      uint32_t *out_remote_active)
+	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		if (n_items == 0u)
+			return 0;
+		if (!items)
+			return -EINVAL;
+		if (n_items == 1u)
+			return run_layer_split_moe_begin_slot(layer, items[0].slot_id, items[0].pos, 1u,
+							      remote_exp_start, remote_exp_end,
+							      shared, in_offset, route_offset,
+							      wire_f32, out_remote_active);
 		return -ENOSYS;
 	}
 	virtual int run_layer_split_moe_local(uint32_t /*layer*/, uint32_t /*n_tokens*/)
@@ -324,12 +514,12 @@ public:
 	}
 
 	/*
-	 * Stage 2b.2 Native MTP (nextn) draft block primitives:
+	 * Stage 2b.2 Native MTP (nextn) draft block primitives (slot-0-only):
 	 *   - export_mtp_hidden(): writes post-trunk hidden state h_nextn
 	 *     ([n_tokens, d_model] for qwen35/35moe, [n_tokens, hc_mult * d_model] for qwen4exp)
 	 *     into shared@byte_offset.
 	 *   - run_mtp_step(): runs the 1-layer nextn block on token_ids + h_nextn from shared
-	 *     (or internal previous MTP hidden state if h_shared == nullptr). Updates MTP KV
+	 *     (or internal previous MTP hidden state if h_shared == nullptr). Updates slot-0 MTP KV
 	 *     and saves post-MTP hidden for chaining; if logits_out != nullptr, computes and
 	 *     writes [n_tokens, vocab_size] logits (when nullptr, skips lm_head projection).
 	 */
