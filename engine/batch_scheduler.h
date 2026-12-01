@@ -11,9 +11,9 @@
  *     target decode alongside slots 1..N-1 with zero replay, and solo speculative
  *     decoding automatically re-engages on the next solo request once idle.
  *
- * Note: Backed by contiguous [max_slots, context_len, ...] state (Approach A);
- * PagedAttention block tables (Approach B) remain a future orthogonal optimization
- * behind the same ComputeBackend seam.
+ *   - Stage 2b.4 paged KV block pool (Approach B, block_size = 16) with immutable
+ *     full-block in-VRAM CoW prefix sharing, watermark-gated admission, immediate
+ *     block reclamation on slot finish, and graceful host-RAM preemption.
  */
 #ifndef CINDER_ENGINE_BATCH_SCHEDULER_H
 #define CINDER_ENGINE_BATCH_SCHEDULER_H
@@ -60,11 +60,15 @@ public:
 
 	/* Lock-free runtime telemetry snapshot for /metrics and /v1/status. */
 	BatchRuntimeStatus status() const;
+	uint64_t           preemptions_total() const { return kv_preemptions_total_.load(std::memory_order_relaxed); }
 
 	bool has_work() const;
 
 private:
+	static constexpr uint32_t kDecodeHeadroomBlocks = 2u;
+
 	struct SlotCtx;
+	struct PreemptedSlot;
 
 	DualGpuEngine &eng_;
 	uint32_t       max_slots_ = 1u;
@@ -73,14 +77,17 @@ private:
 	std::deque<BatchSubmitItem> pending_;
 	std::atomic<bool>         cancel_all_flag_{false};
 
-	std::vector<std::unique_ptr<SlotCtx>> slots_;
-	uint32_t                              prefill_rr_cursor_ = 0u;
+	std::vector<std::unique_ptr<SlotCtx>>       slots_;
+	std::deque<std::unique_ptr<PreemptedSlot>>  preempted_;
+	uint32_t                                    prefill_rr_cursor_ = 0u;
 
 	/* Lock-free telemetry gauges */
 	std::atomic<uint32_t> active_slots_{0u};
 	std::atomic<uint32_t> decoding_slots_{0u};
 	std::atomic<uint32_t> prefilling_slots_{0u};
+	std::atomic<uint32_t> pending_slots_{0u};
 	std::atomic<bool>     spec_mode_active_{false};
+	std::atomic<uint64_t> kv_preemptions_total_{0u};
 
 	/* Reusable scratch buffers for batched decode & speculative verify */
 	std::vector<float>              batch_logits_;
@@ -109,12 +116,24 @@ private:
 
 	void update_status_gauges(bool has_external_waiters = false);
 	uint32_t count_active_slots() const;
+	uint32_t min_avail_kv_blocks() const;
+	uint32_t min_total_kv_blocks() const;
 	bool pending_empty() const;
 	bool is_solo_spec_ready(bool has_external_waiters, bool require_decoding = true) const;
 	bool should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const;
+	bool is_slot_hybrid(bool solo_spec) const;
 
 	void sweep_cancelled();
-	uint32_t try_restore_slot_prefix(SlotCtx &slot, bool solo_spec);
+	uint32_t try_restore_slot_prefix(SlotCtx &slot, bool solo_spec, bool record_miss = true);
+	void commit_slot_kv_blocks(uint32_t slot_id, const int32_t *tokens,
+				   uint32_t pos_start, uint32_t n_tokens,
+				   bool include_ext_draft = false);
+	uint32_t pick_victim_slot(bool require_has_blocks) const;
+	int preempt_victim_slot(uint32_t victim_id, std::string *err);
+	int reserve_or_preempt(const BatchItem *items, uint32_t n_items,
+			       bool &preempted_any, std::string *err,
+			       uint32_t prefill_self_slot = UINT32_MAX);
+	bool try_resume_preempted(uint32_t free_sid, bool has_external_waiters);
 	void admit_pending(bool has_external_waiters);
 	void finish_slot(uint32_t slot_id, int rc, const std::string &err_msg);
 	void emit_token(SlotCtx &slot, int32_t tok_id);
