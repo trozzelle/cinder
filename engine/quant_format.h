@@ -1,0 +1,100 @@
+/*
+ * Cinder: engine/quant_format.h
+ *
+ * Format-extensible weight descriptor helpers, format-owned validators,
+ * zero-copy multi-plane row/expert slicing, and the CPU quantization
+ * operator registry (QuantCpuOps).
+ */
+#ifndef CINDER_ENGINE_QUANT_FORMAT_H
+#define CINDER_ENGINE_QUANT_FORMAT_H
+
+#include "model_config.h"
+
+#include <cstdint>
+
+namespace cinder {
+
+struct QuantCpuOps {
+	WeightFormat format = WeightFormat::Unknown;
+	const char  *name   = nullptr;
+
+	int (*validate_matrix)(const TensorView &tv,
+			       uint64_t expected_in,
+			       uint64_t expected_out) = nullptr;
+
+	int (*validate_expert)(const TensorView &tv,
+			       uint64_t expected_in,
+			       uint64_t expected_out,
+			       uint64_t expected_experts) = nullptr;
+
+	int (*slice_rows)(const TensorView &mat,
+			  uint64_t row_off,
+			  uint64_t n_rows,
+			  TensorView &out) = nullptr;
+
+	int (*slice_expert)(const TensorView &t3d,
+			    uint32_t expert_idx,
+			    uint64_t row_off,
+			    uint64_t n_rows,
+			    TensorView &out) = nullptr;
+
+	void (*dequant_row)(const WeightBundle &b,
+			    uint64_t row_idx,
+			    uint64_t ne0,
+			    float *out) = nullptr;
+
+	float (*dot_row)(const WeightBundle &b,
+			 uint64_t row_idx,
+			 const float *x,
+			 uint64_t ne0) = nullptr;
+};
+
+/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine). */
+const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
+
+/* Register an additional format handler (returns -EINVAL on bad ops, -ENOSPC if full). */
+int register_quant_cpu_ops(const QuantCpuOps *ops);
+
+/*
+ * Return a populated WeightBundle for `tv`. If `tv.bundle.n_planes > 0`,
+ * returns `tv.bundle` directly; otherwise promotes a legacy 1-plane GGML
+ * TensorView into a 1-plane WeightFormat::GgmlBlock WeightBundle.
+ */
+WeightBundle weight_bundle_from_tensor_view(const TensorView &tv);
+
+/* Format-dispatched matrix & 3D expert validation. */
+int validate_weight_matrix(const TensorView *tv,
+			   uint64_t expected_in,
+			   uint64_t expected_out);
+
+int validate_weight_expert(const TensorView *tv,
+			   uint64_t expected_in,
+			   uint64_t expected_out,
+			   uint64_t expected_experts);
+
+/* Format-dispatched zero-copy row slicing and 3D expert 2D slicing. */
+int slice_weight_rows(const TensorView &mat,
+		      uint64_t row_off,
+		      uint64_t n_rows,
+		      TensorView &out);
+
+int slice_weight_expert_2d(const TensorView &t3d,
+			   uint32_t expert_idx,
+			   uint64_t row_off,
+			   uint64_t n_rows,
+			   TensorView &out);
+
+/* Format-dispatched CPU row dequantization and dot product. */
+void dequant_weight_row(const WeightBundle &b,
+			uint64_t row_idx,
+			uint64_t ne0,
+			float *out);
+
+float dot_weight_row(const WeightBundle &b,
+		     uint64_t row_idx,
+		     const float *x,
+		     uint64_t ne0);
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_QUANT_FORMAT_H */

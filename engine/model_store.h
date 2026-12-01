@@ -35,23 +35,34 @@ public:
 	virtual int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const = 0;
 
 	/*
-	 * Obtain contiguous raw bytes matching tv.type and tv.dims for GPU upload or
-	 * CPU read. For zero-copy mmap tensors (all GGUF tensors and contiguous
-	 * unquantized MLX tensors), sets *out_ptr = tv.data and *out_nbytes = tv.nbytes
-	 * without modifying scratch. For transformed/repacked MLX tensors (interleaved
-	 * MLX affine blocks, +1.0 zero-centered RMSNorm, -exp(A_log), conv1d transpose,
-	 * or per-expert MoE slices), writes into scratch and points *out_ptr to it.
+	 * Obtain contiguous raw bytes matching tv.type and tv.dims for 1-plane
+	 * tensors (GGUF tensors, unquantized safetensors, and F32 scalar/norm
+	 * transforms). Prefer materialize_bundle() for quantized weights so
+	 * multi-plane formats (e.g. native 3-plane MLX Affine) remain zero-copy.
 	 */
 	virtual int materialize_tensor(const TensorView &tv,
 				       std::vector<uint8_t> &scratch,
 				       const uint8_t **out_ptr,
 				       size_t *out_nbytes,
 				       std::string *err = nullptr) const = 0;
+
+	/*
+	 * Obtain a format-tagged WeightBundle (1..kMaxWeightPlanes) for GPU upload
+	 * or CPU execution. Zero-copy formats leave plane_scratch empty and point
+	 * directly into mmap-backed storage. Default implementation wraps
+	 * materialize_tensor() as a 1-plane WeightFormat::GgmlBlock bundle.
+	 */
+	virtual int materialize_bundle(const TensorView &tv,
+				       std::vector<std::vector<uint8_t>> &plane_scratch,
+				       WeightBundle &out,
+				       std::string *err = nullptr) const;
 };
 
 /*
- * Auto-detects GGUF file vs MLX safetensors directory/file and opens the
- * matching ModelStore adapter.
+ * Auto-detects checkpoint container and quantization format (GGUF magic vs.
+ * safetensors config.json / quantization_config) and opens the matching
+ * ModelStore adapter. Returns -ENOTSUP for recognized but unsupported
+ * safetensors quantization methods (e.g., exl3, awq, gptq).
  */
 int open_model_store(const std::string &path,
 		     std::unique_ptr<ModelStore> &out,

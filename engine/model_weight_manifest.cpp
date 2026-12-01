@@ -8,6 +8,7 @@
 
 #include "model_weight_manifest.h"
 #include "ggml_dequant.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -92,7 +93,7 @@ int resolve_mhc_block(const ModelStore &store,
 			return -EINVAL;
 		if (lr == 0u)
 			lr = static_cast<uint32_t>(di_tv->dims[1] - cfg.hc_mult);
-		if (validate_matrix_tensor(di_tv, res_d, static_cast<uint64_t>(lr) + cfg.hc_mult) != 0)
+		if (validate_weight_matrix(di_tv, res_d, static_cast<uint64_t>(lr) + cfg.hc_mult) != 0)
 			return -EINVAL;
 		out.is_fused    = true;
 		out.has_inject  = true;
@@ -102,9 +103,9 @@ int resolve_mhc_block(const ModelStore &store,
 			return -EINVAL;
 		if (lr == 0u)
 			lr = static_cast<uint32_t>(dn_tv->dims[1]);
-		if (validate_matrix_tensor(dn_tv, res_d, lr) != 0)
+		if (validate_weight_matrix(dn_tv, res_d, lr) != 0)
 			return -EINVAL;
-		if (in_tv && validate_matrix_tensor(in_tv, res_d, cfg.hc_mult) != 0)
+		if (in_tv && validate_weight_matrix(in_tv, res_d, cfg.hc_mult) != 0)
 			return -EINVAL;
 		out.is_fused   = false;
 		out.has_inject = (in_tv != nullptr);
@@ -112,7 +113,7 @@ int resolve_mhc_block(const ModelStore &store,
 		out.inject     = in_tv;
 	}
 
-	if (lr == 0u || validate_matrix_tensor(up_tv, lr, res_d) != 0)
+	if (lr == 0u || validate_weight_matrix(up_tv, lr, res_d) != 0)
 		return -EINVAL;
 
 	out.norm     = norm_tv;
@@ -144,7 +145,7 @@ int resolve_moe_weights(const ModelStore &store,
 		const TensorView *router = store.find_tensor(pfx + "ffn_gate_inp.weight");
 		if (!router)
 			return -ENOENT;
-		if (validate_matrix_tensor(router, cfg.d_model, cfg.n_experts) != 0)
+		if (validate_weight_matrix(router, cfg.d_model, cfg.n_experts) != 0)
 			return -EINVAL;
 		out.router = router;
 	}
@@ -162,18 +163,18 @@ int resolve_moe_weights(const ModelStore &store,
 	if (d_ff_exp == 0u)
 		return -EINVAL;
 
-	if (validate_expert_tensor(d_exps, d_ff_exp, cfg.d_model, cfg.n_experts) != 0)
+	if (validate_weight_expert(d_exps, d_ff_exp, cfg.d_model, cfg.n_experts) != 0)
 		return -EINVAL;
 
 	if (gu_exps) {
-		if (validate_expert_tensor(gu_exps, cfg.d_model, 2u * static_cast<uint64_t>(d_ff_exp),
+		if (validate_weight_expert(gu_exps, cfg.d_model, 2u * static_cast<uint64_t>(d_ff_exp),
 					   cfg.n_experts) != 0)
 			return -EINVAL;
 		out.fused_gate_up = true;
 		out.gate_up_exps  = gu_exps;
 	} else {
-		if (validate_expert_tensor(g_exps, cfg.d_model, d_ff_exp, cfg.n_experts) != 0 ||
-		    validate_expert_tensor(u_exps, cfg.d_model, d_ff_exp, cfg.n_experts) != 0)
+		if (validate_weight_expert(g_exps, cfg.d_model, d_ff_exp, cfg.n_experts) != 0 ||
+		    validate_weight_expert(u_exps, cfg.d_model, d_ff_exp, cfg.n_experts) != 0)
 			return -EINVAL;
 		out.fused_gate_up = false;
 		out.gate_exps     = g_exps;
@@ -194,20 +195,20 @@ int resolve_moe_weights(const ModelStore &store,
 			if (d_sh == 0u)
 				return -EINVAL;
 			if (sgu && (!sg || !su)) {
-				if (validate_matrix_tensor(sgu, cfg.d_model,
+				if (validate_weight_matrix(sgu, cfg.d_model,
 							   2u * static_cast<uint64_t>(d_sh)) != 0)
 					return -EINVAL;
 				out.shared_fused_gate_up = true;
 				out.shared_gate_up       = sgu;
 			} else {
-				if (validate_matrix_tensor(sg, cfg.d_model, d_sh) != 0 ||
-				    validate_matrix_tensor(su, cfg.d_model, d_sh) != 0)
+				if (validate_weight_matrix(sg, cfg.d_model, d_sh) != 0 ||
+				    validate_weight_matrix(su, cfg.d_model, d_sh) != 0)
 					return -EINVAL;
 				out.shared_fused_gate_up = false;
 				out.shared_gate          = sg;
 				out.shared_up            = su;
 			}
-			if (validate_matrix_tensor(sd, d_sh, cfg.d_model) != 0)
+			if (validate_weight_matrix(sd, d_sh, cfg.d_model) != 0)
 				return -EINVAL;
 			out.shared_down = sd;
 			if (const TensorView *sginp = store.find_tensor(pfx + "ffn_gate_inp_shexp.weight")) {
@@ -309,9 +310,9 @@ int resolve_layer_weights(const ModelStore &store,
 			if (emb_dim == 0u)
 				return -EINVAL;
 			const uint32_t k_streams = (pk->dims[1] == cfg.residual_dim()) ? cfg.hc_mult : 1u;
-			if (validate_matrix_tensor(pk, emb_dim,
+			if (validate_weight_matrix(pk, emb_dim,
 						   static_cast<uint64_t>(k_streams) * cfg.d_model) != 0 ||
-			    validate_matrix_tensor(pv, emb_dim, cfg.d_model) != 0)
+			    validate_weight_matrix(pv, emb_dim, cfg.d_model) != 0)
 				return -EINVAL;
 
 			lw.ple.key         = pk;
@@ -387,10 +388,10 @@ int resolve_layer_weights(const ModelStore &store,
 
 		const bool has_gate = (wq->dims[1] == 2u * q_dim);
 		const uint64_t expected_q_out = has_gate ? (2u * q_dim) : q_dim;
-		if (validate_matrix_tensor(wq, cfg.d_model, expected_q_out) != 0 ||
-		    validate_matrix_tensor(wk, cfg.d_model, kv_dim) != 0 ||
-		    validate_matrix_tensor(wv, cfg.d_model, kv_dim) != 0 ||
-		    validate_matrix_tensor(wo, q_dim, cfg.d_model) != 0)
+		if (validate_weight_matrix(wq, cfg.d_model, expected_q_out) != 0 ||
+		    validate_weight_matrix(wk, cfg.d_model, kv_dim) != 0 ||
+		    validate_weight_matrix(wv, cfg.d_model, kv_dim) != 0 ||
+		    validate_weight_matrix(wo, q_dim, cfg.d_model) != 0)
 			return -EINVAL;
 
 		lw.full_attn.has_output_gate = has_gate;
@@ -448,8 +449,8 @@ int resolve_layer_weights(const ModelStore &store,
 					return -ENOENT;
 				const uint64_t idx_q_out = static_cast<uint64_t>(cfg.indexer_n_heads) *
 							   cfg.indexer_head_dim;
-				if (validate_matrix_tensor(iq, cfg.d_model, idx_q_out) != 0 ||
-				    validate_matrix_tensor(ik, cfg.d_model, cfg.indexer_head_dim) != 0)
+				if (validate_weight_matrix(iq, cfg.d_model, idx_q_out) != 0 ||
+				    validate_weight_matrix(ik, cfg.d_model, cfg.indexer_head_dim) != 0)
 					return -EINVAL;
 				const TensorView *iqn = find_tensor_any(store, pfx, {
 					"indexer.q_norm.weight", "index_q_norm.weight", "indexer_q_norm.weight",
@@ -506,15 +507,15 @@ int resolve_layer_weights(const ModelStore &store,
 			return -ENOENT;
 
 		if (qkvz) {
-			if (validate_matrix_tensor(qkvz, cfg.d_model,
+			if (validate_weight_matrix(qkvz, cfg.d_model,
 						   static_cast<uint64_t>(cfg.ssm_qkv_dim) +
 							   cfg.ssm_inner_dim) != 0)
 				return -EINVAL;
 			lw.linear_attn.fused_qkvz = true;
 			lw.linear_attn.qkvz       = qkvz;
 		} else {
-			if (validate_matrix_tensor(qkv, cfg.d_model, cfg.ssm_qkv_dim) != 0 ||
-			    validate_matrix_tensor(gate, cfg.d_model, cfg.ssm_inner_dim) != 0)
+			if (validate_weight_matrix(qkv, cfg.d_model, cfg.ssm_qkv_dim) != 0 ||
+			    validate_weight_matrix(gate, cfg.d_model, cfg.ssm_inner_dim) != 0)
 				return -EINVAL;
 			lw.linear_attn.fused_qkvz = false;
 			lw.linear_attn.qkv        = qkv;
@@ -522,21 +523,21 @@ int resolve_layer_weights(const ModelStore &store,
 		}
 
 		if (ba) {
-			if (validate_matrix_tensor(ba, cfg.d_model,
+			if (validate_weight_matrix(ba, cfg.d_model,
 						   2u * static_cast<uint64_t>(cfg.ssm_val_heads)) != 0)
 				return -EINVAL;
 			lw.linear_attn.fused_ba = true;
 			lw.linear_attn.ba       = ba;
 		} else {
-			if (validate_matrix_tensor(alpha, cfg.d_model, cfg.ssm_val_heads) != 0 ||
-			    validate_matrix_tensor(beta, cfg.d_model, cfg.ssm_val_heads) != 0)
+			if (validate_weight_matrix(alpha, cfg.d_model, cfg.ssm_val_heads) != 0 ||
+			    validate_weight_matrix(beta, cfg.d_model, cfg.ssm_val_heads) != 0)
 				return -EINVAL;
 			lw.linear_attn.fused_ba = false;
 			lw.linear_attn.alpha    = alpha;
 			lw.linear_attn.beta     = beta;
 		}
 
-		if (validate_matrix_tensor(sout, cfg.ssm_inner_dim, cfg.d_model) != 0 ||
+		if (validate_weight_matrix(sout, cfg.ssm_inner_dim, cfg.d_model) != 0 ||
 		    validate_f32_vector_tensor(dt_b, cfg.ssm_val_heads) != 0 ||
 		    validate_f32_vector_tensor(ssm_a, cfg.ssm_val_heads) != 0 ||
 		    validate_f32_vector_tensor(snorm, cfg.ssm_val_dim) != 0 ||
@@ -565,9 +566,9 @@ int resolve_layer_weights(const ModelStore &store,
 		return -ENOENT;
 	const uint32_t d_ff = (cfg.d_ff > 0u) ? cfg.d_ff : static_cast<uint32_t>(fg->dims[1]);
 	if (d_ff == 0u ||
-	    validate_matrix_tensor(fg, cfg.d_model, d_ff) != 0 ||
-	    validate_matrix_tensor(fu, cfg.d_model, d_ff) != 0 ||
-	    validate_matrix_tensor(fd, d_ff, cfg.d_model) != 0)
+	    validate_weight_matrix(fg, cfg.d_model, d_ff) != 0 ||
+	    validate_weight_matrix(fu, cfg.d_model, d_ff) != 0 ||
+	    validate_weight_matrix(fd, d_ff, cfg.d_model) != 0)
 		return -EINVAL;
 
 	lw.dense_ffn.d_ff = d_ff;
@@ -662,7 +663,7 @@ int resolve_mtp_block(const ModelStore &store,
 	     eh->dims[0] != 2u * static_cast<uint64_t>(cfg.residual_dim())) ||
 	    (eh->dims[1] != cfg.d_model && eh->dims[1] != cfg.residual_dim()))
 		return -EINVAL;
-	if (validate_matrix_tensor(eh, eh->dims[0], eh->dims[1]) != 0)
+	if (validate_weight_matrix(eh, eh->dims[0], eh->dims[1]) != 0)
 		return -EINVAL;
 
 	mtp.present          = true;
@@ -679,7 +680,10 @@ int resolve_mtp_block(const ModelStore &store,
 
 TensorView slice_matrix_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows)
 {
-	TensorView sub = mat;
+	TensorView sub{};
+	if (slice_weight_rows(mat, row_off, n_rows, sub) == 0)
+		return sub;
+	sub = mat;
 	const size_t rb = ggml_row_nbytes(mat.type, mat.dims[0]);
 	sub.dims[1] = n_rows;
 	sub.data    = mat.data + static_cast<size_t>(row_off) * rb;
@@ -797,7 +801,7 @@ int resolve_model_weights(const ModelStore &store,
 		const TensorView *emb = store.find_tensor("token_embd.weight");
 		if (!emb)
 			return -ENOENT;
-		int rc = validate_matrix_tensor(emb, cfg.d_model, cfg.vocab_size);
+		int rc = validate_weight_matrix(emb, cfg.d_model, cfg.vocab_size);
 		if (rc != 0)
 			return rc;
 		out.token_embd = emb;
@@ -836,7 +840,7 @@ int resolve_model_weights(const ModelStore &store,
 		}
 		if (!head)
 			return -ENOENT;
-		int rc = validate_matrix_tensor(head, cfg.d_model, cfg.vocab_size);
+		int rc = validate_weight_matrix(head, cfg.d_model, cfg.vocab_size);
 		if (rc != 0)
 			return rc;
 		out.lm_head      = head;

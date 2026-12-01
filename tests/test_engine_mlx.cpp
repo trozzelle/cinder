@@ -11,6 +11,7 @@
 #include "mlx_safetensors.h"
 #include "model_store.h"
 #include "model_weight_manifest.h"
+#include "quant_format.h"
 #include "tokenizer.h"
 
 #include <cmath>
@@ -1112,11 +1113,122 @@ void test_model_weight_manifest_with_fake_store()
 	std::printf("[PASS] model_weight_manifest_with_fake_store (0 GPUs, aliases/fused/experts-only/errors ok)\n");
 }
 
+void test_format_seam_zero_copy_bundle_and_factory()
+{
+	/* 1. Factory rejects recognized unsupported quantization methods with -ENOTSUP */
+	for (const char *qm : {"exl3", "exl2", "awq", "gptq"}) {
+		TempDir td(std::string("reject_") + qm);
+		write_text(td.path / "config.json",
+			   std::string(R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":")") +
+				   qm + R"("}})");
+		std::vector<SfTensor> ts;
+		add_f32_tensor(ts, "model.norm.weight", {64u}, std::vector<float>(64u, 1.0f), "F32");
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		int rc = open_model_store(td.path.string(), store, &err);
+		CHECK(rc == -ENOTSUP, "open_model_store must reject unsupported quant_method with -ENOTSUP");
+		CHECK(!store && !err.empty(), "error message must be populated on -ENOTSUP");
+	}
+
+	/* 2. Zero-copy 3-plane MLX Affine materialize_bundle() + native F16/BF16/F32 scales + slicing */
+	std::mt19937 rng(20261201u);
+	const uint32_t K = 128u;
+	const uint32_t R = 16u;
+	const uint32_t E = 3u;
+	for (const char *sb_dt : {"F16", "BF16", "F32"}) {
+		for (uint32_t bits : {4u, 8u}) {
+			const uint32_t gs = (bits == 4u) ? 64u : 32u;
+			TempDir td(std::string("zc_") + sb_dt + "_" + std::to_string(bits));
+			write_text(td.path / "config.json",
+				   std::string(R"({"model_type":"qwen3_5_moe","vocab_size":64,"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"moe_intermediate_size":16,"num_experts":3,"num_experts_per_tok":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_conv_kernel_dim":4,"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":16,"linear_value_head_dim":16,"quantization":{"bits":)") +
+					   std::to_string(bits) + R"(,"group_size":)" + std::to_string(gs) + R"(}})");
+
+			std::vector<SfTensor> ts;
+			add_mlx_quant_tensor(ts, "model.layers.0.self_attn.q_proj", {R, K}, bits, gs, sb_dt, rng);
+			add_mlx_quant_tensor(ts, "model.layers.0.mlp.switch_mlp.gate_proj", {E, R, K}, bits, gs, sb_dt, rng);
+			write_safetensors_file(td.path / "model.safetensors", ts);
+
+			std::unique_ptr<ModelStore> store;
+			std::string err;
+			CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+
+			const TensorView *qv = store->find_tensor("blk.0.attn_q.weight");
+			CHECK(qv && qv->format == WeightFormat::MlxAffine && qv->bundle.n_planes == 3u,
+			      "2D MLX weight must expose 3-plane MlxAffine bundle");
+			CHECK(validate_weight_matrix(qv, K, R) == 0, "validate_weight_matrix on 3-plane MLX");
+
+			std::vector<std::vector<uint8_t>> plane_scratch;
+			WeightBundle wb{};
+			CHECK(store->materialize_bundle(*qv, plane_scratch, wb, &err) == 0, err.c_str());
+			CHECK(plane_scratch.empty(), "2D MLX materialize_bundle must be zero-copy (no scratch)");
+			CHECK(wb.n_planes == 3u &&
+			      wb.planes[0].data == qv->bundle.planes[0].data &&
+			      wb.planes[1].data == qv->bundle.planes[1].data &&
+			      wb.planes[2].data == qv->bundle.planes[2].data,
+			      "zero-copy 3-plane pointers must match mmap view");
+
+			/* Compare native 3-plane CPU dot_row against dequant_row dot product */
+			std::vector<float> x(K);
+			for (float &v : x) v = std::uniform_real_distribution<float>(-0.5f, 0.5f)(rng);
+			std::vector<float> row_f32(K, 0.0f);
+			for (uint32_t r = 0u; r < R; r++) {
+				dequant_weight_row(wb, r, K, row_f32.data());
+				float ref = 0.0f;
+				for (uint32_t i = 0u; i < K; i++)
+					ref += row_f32[i] * x[i];
+				float got = dot_weight_row(wb, r, x.data(), K);
+				CHECK(std::fabs(got - ref) < 1e-4f, "3-plane dot_weight_row must match dequant_weight_row");
+			}
+
+			/* Zero-copy slice_weight_rows on 3-plane MLX */
+			TensorView sub{};
+			CHECK(slice_weight_rows(*qv, 6u, 8u, sub) == 0, "slice_weight_rows on 3-plane MLX");
+			CHECK(sub.dims[0] == K && sub.dims[1] == 8u && sub.bundle.n_planes == 3u, "sliced 3-plane dims");
+			for (uint32_t r = 0u; r < 8u; r++) {
+				float full_v = dot_weight_row(wb, r + 6u, x.data(), K);
+				float sub_v  = dot_weight_row(sub.bundle, r, x.data(), K);
+				CHECK(std::fabs(full_v - sub_v) < 1e-6f, "sliced 3-plane row must match full matrix");
+			}
+
+			/* Zero-copy 3D expert bundle + slice_weight_expert_2d */
+			const TensorView *ev = store->find_tensor("blk.0.ffn_gate_exps.weight");
+			CHECK(ev && ev->format == WeightFormat::MlxAffine && ev->bundle.n_planes == 3u,
+			      "3D MLX switch_mlp must expose 3-plane MlxAffine bundle");
+			CHECK(validate_weight_expert(ev, K, R, E) == 0, "validate_weight_expert on 3-plane MLX");
+			plane_scratch.clear();
+			WeightBundle ewb{};
+			CHECK(store->materialize_bundle(*ev, plane_scratch, ewb, &err) == 0, err.c_str());
+			CHECK(plane_scratch.empty(), "3D stacked MLX materialize_bundle must be zero-copy");
+
+			TensorView e1{};
+			CHECK(slice_weight_expert_2d(*ev, 1u, 4u, 6u, e1) == 0, "slice_weight_expert_2d on 3-plane MLX");
+			CHECK(e1.dims[0] == K && e1.dims[1] == 6u, "sliced expert dims");
+			for (uint32_t r = 0u; r < 6u; r++) {
+				float got = dot_weight_row(e1.bundle, r, x.data(), K);
+				float ref = dot_weight_row(ewb, static_cast<uint64_t>(R) + 4u + r, x.data(), K);
+				CHECK(std::fabs(got - ref) < 1e-6f, "sliced 3-plane expert row must match 3D bundle");
+			}
+
+			/* Malformed bundle refusal */
+			TensorView bad = *qv;
+			bad.bundle.n_planes = 2u;
+			CHECK(validate_weight_matrix(&bad, K, R) == -EINVAL, "truncated plane count rejected");
+			bad = *qv;
+			bad.bundle.planes[1].row_bytes = 1u;
+			CHECK(validate_weight_matrix(&bad, K, R) == -EINVAL, "bad scale row_bytes rejected");
+		}
+	}
+
+	std::printf("[PASS] format_seam_zero_copy_bundle_and_factory (factory -ENOTSUP, 0-copy 3-plane F16/BF16/F32, slicing ok)\n");
+}
+
 } /* namespace */
 
 int main()
 {
 	test_model_weight_manifest_with_fake_store();
+	test_format_seam_zero_copy_bundle_and_factory();
 	test_corrupt_and_tokenizer();
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 32u,  "BF16", false, false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 64u,  "BF16", true,  true);
