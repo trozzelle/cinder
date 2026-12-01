@@ -14,9 +14,11 @@
 #include "model_config.h"
 #include "model_store.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -68,6 +70,87 @@ struct StateSnapshot {
 		       mtp_boundary_h.size();
 	}
 };
+
+/*
+ * Validate StateSnapshotHeader identity and compute exact (copy_seq, mtp_copy)
+ * lengths across CpuRefBackend, MetalBackend, and HipBackend.
+ * Returns 0 on success (with hdr/copy_seq/mtp_copy populated), or -EINVAL.
+ */
+inline int validate_state_snapshot_header(const StateSnapshot &snap,
+					  uint32_t expected_magic,
+					  uint32_t layer_start,
+					  uint32_t layer_end,
+					  bool has_mtp,
+					  bool experts_only,
+					  bool has_owned_recurrent,
+					  uint32_t max_seq_len,
+					  uint32_t restore_seq_len,
+					  StateSnapshotHeader &hdr_out,
+					  uint32_t &copy_seq_out,
+					  uint32_t &mtp_copy_out)
+{
+	copy_seq_out = 0u;
+	mtp_copy_out = 0u;
+	if (snap.payload.size() < sizeof(StateSnapshotHeader))
+		return -EINVAL;
+
+	StateSnapshotHeader hdr{};
+	std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+	if (hdr.magic != expected_magic || hdr.version != 1u ||
+	    hdr.layer_start != layer_start || hdr.layer_end != layer_end ||
+	    hdr.has_mtp != (has_mtp ? 1u : 0u) ||
+	    hdr.experts_only != (experts_only ? 1u : 0u))
+		return -EINVAL;
+
+	hdr_out = hdr;
+	if (experts_only)
+		return 0;
+
+	uint32_t copy_seq = 0u;
+	uint32_t mtp_copy = 0u;
+	if (hdr.seq_len > 0u) {
+		if (restore_seq_len > hdr.seq_len)
+			return -EINVAL;
+		copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
+		if (copy_seq < hdr.seq_len && has_owned_recurrent)
+			return -EINVAL;
+		if (has_mtp && hdr.mtp_seq_len > 0u)
+			mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
+	} else if (has_mtp && hdr.mtp_seq_len > 0u) {
+		const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
+		if (want_mtp > hdr.mtp_seq_len)
+			return -EINVAL;
+		mtp_copy = want_mtp;
+	} else if (restore_seq_len > 0u) {
+		return -EINVAL;
+	}
+
+	if (copy_seq > max_seq_len || mtp_copy > max_seq_len || hdr.mtp_seq_len > max_seq_len)
+		return -EINVAL;
+
+	copy_seq_out = copy_seq;
+	mtp_copy_out = mtp_copy;
+	return 0;
+}
+
+/*
+ * Materialize a TensorView through an optional ModelStore into `scratch`,
+ * or return the raw view bytes directly when `store` is null.
+ */
+inline int materialize_tensor_view(const ModelStore *store,
+				   const TensorView &tv,
+				   std::vector<uint8_t> &scratch,
+				   const uint8_t **out_ptr,
+				   size_t *out_bytes)
+{
+	if (!out_ptr || !out_bytes)
+		return -EINVAL;
+	*out_ptr   = tv.data;
+	*out_bytes = tv.nbytes;
+	if (store)
+		return store->materialize_tensor(tv, scratch, out_ptr, out_bytes, nullptr);
+	return 0;
+}
 
 class ComputeBackend {
 public:

@@ -1209,32 +1209,35 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 		JsonValue cfg;
 		if (json_parse(cfg_raw, cfg, nullptr) == 0 && cfg.is_object()) {
 			auto scan_eos = [&](const JsonValue &obj) {
+				auto valid_id = [&](const JsonValue &v, int32_t &out_id) -> bool {
+					if (!v.is_number())
+						return false;
+					int64_t raw = v.as_int(-1);
+					if (raw < 0 || static_cast<uint64_t>(raw) >= n_vocab)
+						return false;
+					out_id = static_cast<int32_t>(raw);
+					return true;
+				};
 				if (const JsonValue *ev = obj.find("eos_token_id")) {
-					if (ev->is_number()) {
-						int32_t id = static_cast<int32_t>(ev->as_int(-1));
-						if (id >= 0) {
-							if (eos_id_ < 0)
-								eos_id_ = id;
-							eos_ids_.insert(id);
-						}
+					int32_t id = -1;
+					if (valid_id(*ev, id)) {
+						if (eos_id_ < 0)
+							eos_id_ = id;
+						eos_ids_.insert(id);
 					} else if (ev->is_array()) {
 						for (const JsonValue &e : ev->as_array()) {
-							if (e.is_number()) {
-								int32_t id = static_cast<int32_t>(e.as_int(-1));
-								if (id >= 0) {
-									if (eos_id_ < 0)
-										eos_id_ = id;
-									eos_ids_.insert(id);
-								}
+							if (valid_id(e, id)) {
+								if (eos_id_ < 0)
+									eos_id_ = id;
+								eos_ids_.insert(id);
 							}
 						}
 					}
 				}
 				if (bos_id_ < 0) {
-					if (const JsonValue *bv = obj.find("bos_token_id");
-					    bv && bv->is_number()) {
-						int32_t id = static_cast<int32_t>(bv->as_int(-1));
-						if (id >= 0)
+					if (const JsonValue *bv = obj.find("bos_token_id")) {
+						int32_t id = -1;
+						if (valid_id(*bv, id))
 							bos_id_ = id;
 					}
 				}

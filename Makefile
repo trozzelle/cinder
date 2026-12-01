@@ -84,7 +84,8 @@ METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 ENGINE_OBJ_DIR := build/engine/obj
 ENGINE_METAL_EMBED := build/engine/metal_ops_embedded.inc
 ENGINE_METALLIB := build/engine/metal_ops.metallib
-ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -MMD -MP -Isrc -Iengine
+ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
 ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/json.o \
@@ -521,55 +522,55 @@ test-engine-serve: build/test_engine_serve
 
 $(ENGINE_OBJ_DIR)/json.o: engine/json.cpp engine/json.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/gguf.o: engine/gguf.cpp engine/gguf.h engine/model_store.h engine/model_config.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/ggml_dequant.o: engine/ggml_dequant.cpp engine/ggml_dequant.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/mlx_safetensors.o: engine/mlx_safetensors.cpp engine/mlx_safetensors.h engine/model_store.h engine/model_config.h engine/json.h engine/gguf.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/tokenizer.o: engine/tokenizer.cpp engine/tokenizer.h engine/gguf.h engine/json.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/prefix_cache.o: engine/prefix_cache.cpp engine/prefix_cache.h engine/backend.h engine/scheduler.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/prefix_cache.h engine/reasoning_parser.h engine/backend.h engine/model_store.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/scheduler.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/scheduler.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engine/server.h engine/scheduler.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
-	$(CXX) $(ENGINE_CXXFLAGS) -c $< -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 -include $(ENGINE_DEPS)
 

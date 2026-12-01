@@ -162,6 +162,87 @@ private:
 };
 
 /*
+ * Return the largest prefix length <= max_len of `s` that does not split a
+ * multibyte UTF-8 codepoint or end with a truncated UTF-8 lead/continuation
+ * sequence. Invalid/stray bytes followed by non-continuation bytes pass
+ * through without stalling.
+ */
+inline size_t utf8_safe_prefix_len(std::string_view s, size_t max_len)
+{
+	if (max_len == 0u)
+		return 0u;
+	if (max_len > s.size())
+		max_len = s.size();
+
+	/* Back up if max_len lands inside a multibyte UTF-8 sequence. */
+	size_t n = max_len;
+	while (n > 0u && n < s.size() &&
+	       (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
+		n--;
+	}
+	if (n == 0u)
+		return 0u;
+
+	/* Also check if s[0..n) ends with a truncated UTF-8 lead/continuation sequence. */
+	size_t back = 0u;
+	while (back < 3u && back < n &&
+	       (static_cast<unsigned char>(s[n - 1u - back]) & 0xC0u) == 0x80u) {
+		back++;
+	}
+	if (back < n) {
+		unsigned char lead = static_cast<unsigned char>(s[n - 1u - back]);
+		size_t expected = 1u;
+		if ((lead & 0xE0u) == 0xC0u)
+			expected = 2u;
+		else if ((lead & 0xF0u) == 0xE0u)
+			expected = 3u;
+		else if ((lead & 0xF8u) == 0xF0u)
+			expected = 4u;
+		if (expected > 1u && (back + 1u) < expected)
+			n -= (back + 1u);
+	}
+	return n;
+}
+
+/*
+ * Buffers trailing incomplete UTF-8 byte sequences across streaming token
+ * boundaries (e.g. ByteLevel BPE CJK/emoji split across 2-3 tokens) so every
+ * emitted SSE JSON chunk contains complete UTF-8 codepoints.
+ */
+class Utf8StreamBuffer {
+public:
+	std::string feed(std::string_view chunk)
+	{
+		if (chunk.empty())
+			return {};
+		buf_.append(chunk);
+		size_t emit_len = utf8_safe_prefix_len(buf_, buf_.size());
+		if (emit_len == 0u)
+			return {};
+		if (emit_len == buf_.size()) {
+			std::string emit = std::move(buf_);
+			buf_.clear();
+			return emit;
+		}
+		std::string emit = buf_.substr(0u, emit_len);
+		buf_.erase(0u, emit_len);
+		return emit;
+	}
+
+	std::string finish()
+	{
+		if (buf_.empty())
+			return {};
+		std::string emit = std::move(buf_);
+		buf_.clear();
+		return emit;
+	}
+
+private:
+	std::string buf_;
+};
+
+/*
  * Holds back only bytes that match a trailing prefix of any configured stop
  * sequence (plus any trailing incomplete UTF-8 sequence) so stop sequences
  * are trimmed cleanly without leaking bytes or splitting multibyte UTF-8.
@@ -236,43 +317,6 @@ public:
 	}
 
 private:
-	static size_t utf8_safe_prefix_len(const std::string &s, size_t max_len)
-	{
-		if (max_len == 0u)
-			return 0u;
-		if (max_len > s.size())
-			max_len = s.size();
-
-		/* Back up if max_len lands inside a multibyte UTF-8 sequence. */
-		size_t n = max_len;
-		while (n > 0u && n < s.size() &&
-		       (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
-			n--;
-		}
-		if (n == 0u)
-			return 0u;
-
-		/* Also check if s[0..n) ends with a truncated UTF-8 lead/continuation sequence. */
-		size_t back = 0u;
-		while (back < 3u && back < n &&
-		       (static_cast<unsigned char>(s[n - 1u - back]) & 0xC0u) == 0x80u) {
-			back++;
-		}
-		if (back < n) {
-			unsigned char lead = static_cast<unsigned char>(s[n - 1u - back]);
-			size_t expected = 1u;
-			if ((lead & 0xE0u) == 0xC0u)
-				expected = 2u;
-			else if ((lead & 0xF0u) == 0xE0u)
-				expected = 3u;
-			else if ((lead & 0xF8u) == 0xF0u)
-				expected = 4u;
-			if (expected > 1u && (back + 1u) < expected)
-				n -= (back + 1u);
-		}
-		return n;
-	}
-
 	std::vector<std::string> stops_;
 	std::string              buf_;
 	bool                     stopped_ = false;

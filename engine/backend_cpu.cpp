@@ -1308,53 +1308,29 @@ public:
 	int restore_state_snapshot(const StateSnapshot &snap,
 				   uint32_t restore_seq_len = 0u) override
 	{
-		if (snap.payload.size() < sizeof(StateSnapshotHeader))
+		if (!experts_only_ && states_.size() != layers_.size())
 			return -EINVAL;
+
+		bool has_owned_recurrent = false;
+		for (const auto &lw : layers_) {
+			if (lw.kind == LayerKind::LinearAttention || lw.has_ple) {
+				has_owned_recurrent = true;
+				break;
+			}
+		}
 
 		StateSnapshotHeader hdr{};
-		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-		if (hdr.magic != kSnapMagicCpu || hdr.version != 1u ||
-		    hdr.layer_start != layer_start_ || hdr.layer_end != layer_end_ ||
-		    hdr.has_mtp != (has_mtp_ ? 1u : 0u) ||
-		    hdr.experts_only != (experts_only_ ? 1u : 0u))
-			return -EINVAL;
-
+		uint32_t copy_seq = 0u;
+		uint32_t mtp_copy = 0u;
+		int vrc = validate_state_snapshot_header(
+			snap, kSnapMagicCpu, layer_start_, layer_end_, has_mtp_, experts_only_,
+			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy);
+		if (vrc != 0)
+			return vrc;
 		if (experts_only_) {
 			reset_state();
 			return 0;
 		}
-		if (states_.size() != layers_.size())
-			return -EINVAL;
-
-		auto has_owned_recurrent = [&]() {
-			for (const auto &lw : layers_) {
-				if (lw.kind == LayerKind::LinearAttention || lw.has_ple)
-					return true;
-			}
-			return false;
-		};
-
-		uint32_t copy_seq = 0u;
-		uint32_t mtp_copy = 0u;
-		if (hdr.seq_len > 0u) {
-			if (restore_seq_len > hdr.seq_len)
-				return -EINVAL;
-			copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
-			if (copy_seq < hdr.seq_len && has_owned_recurrent())
-				return -EINVAL;
-			if (has_mtp_ && hdr.mtp_seq_len > 0u)
-				mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
-		} else if (has_mtp_ && hdr.mtp_seq_len > 0u) {
-			const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
-			if (want_mtp > hdr.mtp_seq_len)
-				return -EINVAL;
-			mtp_copy = want_mtp;
-		} else if (restore_seq_len > 0u) {
-			return -EINVAL;
-		}
-
-		if (copy_seq > max_seq_len_ || mtp_copy > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
-			return -EINVAL;
 
 		reset_state();
 

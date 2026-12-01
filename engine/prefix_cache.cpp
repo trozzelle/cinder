@@ -12,9 +12,10 @@ namespace cinder {
 PrefixCache::PrefixCache(uint32_t max_slots, size_t max_bytes)
 	: max_slots_(max_slots), max_bytes_(max_bytes) {}
 
-const PrefixCacheEntry *PrefixCache::find_best_match(const std::vector<int32_t> &prompt_ids,
-						     bool is_hybrid,
-						     uint32_t &out_match_len)
+std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
+	const std::vector<int32_t> &prompt_ids,
+	bool is_hybrid,
+	uint32_t &out_match_len)
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	out_match_len = 0u;
@@ -26,7 +27,7 @@ const PrefixCacheEntry *PrefixCache::find_best_match(const std::vector<int32_t> 
 	size_t best_len = 0u;
 
 	for (size_t i = 0; i < entries_.size(); i++) {
-		const auto &et = entries_[i].tokens;
+		const auto &et = entries_[i].entry->tokens;
 		if (et.empty())
 			continue;
 
@@ -55,16 +56,17 @@ const PrefixCacheEntry *PrefixCache::find_best_match(const std::vector<int32_t> 
 		return nullptr;
 
 	out_match_len = static_cast<uint32_t>(best_len);
-	return &entries_[best_idx];
+	return entries_[best_idx].entry;
 }
 
-void PrefixCache::record_hit(const PrefixCacheEntry *entry, uint32_t saved_tokens)
+void PrefixCache::record_hit(const std::shared_ptr<const PrefixCacheEntry> &entry,
+			     uint32_t saved_tokens)
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	if (entry) {
-		for (auto &e : entries_) {
-			if (&e == entry) {
-				e.last_used_seq = ++use_clock_;
+		for (auto &slot : entries_) {
+			if (slot.entry.get() == entry.get()) {
+				slot.last_used_seq = ++use_clock_;
 				break;
 			}
 		}
@@ -87,21 +89,22 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 	if (!enabled() || tokens.empty() || primary_snap.empty())
 		return;
 
-	PrefixCacheEntry entry;
-	entry.tokens         = std::move(tokens);
-	entry.primary_snap   = std::move(primary_snap);
-	entry.secondary_snap = std::move(secondary_snap);
-	entry.last_used_seq  = ++use_clock_;
+	auto entry = std::make_shared<PrefixCacheEntry>();
+	entry->tokens         = std::move(tokens);
+	entry->primary_snap   = std::move(primary_snap);
+	entry->secondary_snap = std::move(secondary_snap);
 
-	const size_t new_bytes = entry.byte_size();
+	const size_t new_bytes = entry->byte_size();
 	if (new_bytes > max_bytes_)
 		return;
 
+	Slot slot{std::move(entry), ++use_clock_, new_bytes};
+
 	/* Replace existing entry with identical token prefix if already present */
 	for (size_t i = 0; i < entries_.size(); i++) {
-		if (entries_[i].tokens == entry.tokens) {
-			cur_bytes_ -= entries_[i].byte_size();
-			entries_[i] = std::move(entry);
+		if (entries_[i].entry->tokens == slot.entry->tokens) {
+			cur_bytes_ -= entries_[i].bytes;
+			entries_[i] = std::move(slot);
 			cur_bytes_ += new_bytes;
 			evict_if_needed();
 			return;
@@ -109,7 +112,7 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 	}
 
 	cur_bytes_ += new_bytes;
-	entries_.push_back(std::move(entry));
+	entries_.push_back(std::move(slot));
 	evict_if_needed();
 }
 
@@ -122,7 +125,7 @@ void PrefixCache::evict_if_needed()
 			if (entries_[i].last_used_seq < entries_[victim].last_used_seq)
 				victim = i;
 		}
-		cur_bytes_ -= entries_[victim].byte_size();
+		cur_bytes_ -= entries_[victim].bytes;
 		entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(victim));
 	}
 }

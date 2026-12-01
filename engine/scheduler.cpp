@@ -161,24 +161,26 @@ uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts
 uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &cfg, bool has_embed)
 {
 	uint64_t bytes = 0u;
-	if (const TensorView *head = store.find_tensor("output.weight")) {
-		bytes += head->nbytes;
-	} else if (cfg.tied_embeddings && !has_embed) {
-		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
-			bytes += emb->nbytes;
-	}
-	if (const TensorView *onorm = store.find_tensor("output_norm.weight"))
-		bytes += onorm->nbytes;
-	if (cfg.has_mhc()) {
-		static const char *const kHeadHcNames[] = {
-			"output_hc_norm.weight", "output_hc_up.weight", "output_hc_down.weight",
-			"hc_head_norm.weight", "hc_head_up.weight", "hc_head_down.weight",
-		};
-		for (const char *name : kHeadHcNames) {
-			if (const TensorView *tv = store.find_tensor(name))
-				bytes += tv->nbytes;
+	uint64_t emb_bytes = 0u;
+	bool has_output = false;
+	const bool want_mhc = cfg.has_mhc();
+
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (name == "output.weight") {
+			bytes += tv.nbytes;
+			has_output = true;
+		} else if (name == "token_embd.weight") {
+			emb_bytes = tv.nbytes;
+		} else if (name == "output_norm.weight") {
+			bytes += tv.nbytes;
+		} else if (want_mhc &&
+			   (name.compare(0u, 10u, "output_hc_") == 0 ||
+			    name.compare(0u, 8u, "hc_head_") == 0)) {
+			bytes += tv.nbytes;
 		}
-	}
+	});
+	if (!has_output && cfg.tied_embeddings && !has_embed)
+		bytes += emb_bytes;
 	return bytes;
 }
 
@@ -762,21 +764,23 @@ void DualGpuEngine::clear_prefix_cache()
 }
 
 int DualGpuEngine::prefill_chunks(ComputeBackend *backend,
+				  const ModelConfig &cfg,
 				  const std::vector<int32_t> &prompt_ids,
+				  uint32_t start_pos,
+				  uint32_t end_pos,
 				  uint32_t layer_start,
 				  uint32_t layer_end,
 				  uint32_t &last_n_out,
 				  const std::atomic<bool> *cancel_flag)
 {
-	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
-	uint32_t pos = 0u;
+	uint32_t pos = start_pos;
 	uint32_t last_n = 0u;
-	while (pos < prompt_len) {
+	while (pos < end_pos) {
 		if (cancel_flag && cancel_flag->load(std::memory_order_relaxed))
 			return -ECANCELED;
-		const uint32_t n = std::min(chunk, prompt_len - pos);
-		int rc = cfg_.has_ple() ? backend->set_ple_tokens(prompt_ids.data() + pos, pos, n) : 0;
+		const uint32_t n = std::min(chunk, end_pos - pos);
+		int rc = cfg.has_ple() ? backend->set_ple_tokens(prompt_ids.data() + pos, pos, n) : 0;
 		if (rc == 0)
 			rc = backend->embed_tokens(prompt_ids.data() + pos, n);
 		if (rc == 0)
@@ -1470,10 +1474,14 @@ int DualGpuEngine::generate(const GenerateRequest &req,
 				       (opts_.mode == ExecMode::Speculative &&
 				        opts_.draft_mode == DraftMode::External &&
 				        has_recurrent_state(draft_cfg_));
-		const PrefixCacheEntry *hit =
+		std::shared_ptr<const PrefixCacheEntry> hit =
 			prefix_cache_->find_best_match(req.prompt_ids, is_hybrid, cached_len);
 		if (hit && cached_len > 0u) {
-			const bool mtp_ok = !is_mtp_spec || !hit->secondary_snap.mtp_boundary_h.empty();
+			const size_t expected_h_row_bytes =
+				static_cast<size_t>(cfg_.residual_dim()) *
+				(opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			const bool mtp_ok = !is_mtp_spec ||
+					    hit->secondary_snap.mtp_boundary_h.size() == expected_h_row_bytes;
 			int rrc = mtp_ok ? primary_->restore_state_snapshot(hit->primary_snap, cached_len) : -EINVAL;
 			if (rrc == 0 && secondary_ && !hit->secondary_snap.empty())
 				rrc = secondary_->restore_state_snapshot(hit->secondary_snap, cached_len);
@@ -1569,7 +1577,6 @@ int DualGpuEngine::run_single(const GenerateRequest &req,
 	}
 
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
-	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 	const uint32_t ckpt = (prefix_cache_ && prefix_cache_->enabled() &&
 			       req.prefix_checkpoint_pos > stats.cached_prompt_tokens &&
 			       req.prefix_checkpoint_pos < prompt_len)
@@ -1580,29 +1587,31 @@ int DualGpuEngine::run_single(const GenerateRequest &req,
 	const auto t_pf0 = SteadyClock::now();
 	uint32_t pos = stats.cached_prompt_tokens;
 	uint32_t last_n = 0u;
-	while (pos < prompt_len) {
-		if (is_req_cancelled(req)) {
+	if (ckpt > 0u) {
+		rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, pos, ckpt,
+				    0u, cfg_.n_layers, last_n, req.cancel_flag);
+		if (rc == -ECANCELED || is_req_cancelled(req)) {
 			stats.cancelled = true;
 			return 0;
 		}
-		const uint32_t target_end = (ckpt > pos) ? ckpt : prompt_len;
-		const uint32_t n = std::min(chunk, target_end - pos);
-		rc = 0;
-		if (cfg_.has_ple())
-			rc = primary_->set_ple_tokens(prompt_ids.data() + pos, pos, n);
-		if (rc == 0)
-			rc = primary_->embed_tokens(prompt_ids.data() + pos, n);
-		if (rc == 0)
-			rc = primary_->run_layer_range(0u, cfg_.n_layers, pos, n);
 		if (rc != 0) {
 			set_err(err, "single prefill failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
-		pos += n;
-		last_n = n;
-		if (ckpt > 0u && pos == ckpt)
-			save_prefix_snapshot(prompt_ids, ckpt, false);
+		pos = ckpt;
+		save_prefix_snapshot(prompt_ids, ckpt, false);
 	}
+	rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, pos, prompt_len,
+			    0u, cfg_.n_layers, last_n, req.cancel_flag);
+	if (rc == -ECANCELED || is_req_cancelled(req)) {
+		stats.cancelled = true;
+		return 0;
+	}
+	if (rc != 0) {
+		set_err(err, "single prefill failed (" + std::to_string(rc) + ")");
+		return rc;
+	}
+	pos = prompt_len;
 
 	rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
 	if (rc == 0)
@@ -1673,6 +1682,10 @@ int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 		const uint32_t seg_len = seg_end - seg_start;
 		if (seg_len == 0u)
 			return 0;
+		if (is_req_cancelled(req)) {
+			stats.cancelled = true;
+			return 0;
+		}
 		if (seg_len > chunk) {
 			const uint32_t n_chunks = (seg_len + chunk - 1u) / chunk;
 			std::atomic<bool> failed{false};
@@ -2426,22 +2439,10 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 			std::thread t_target([&]() {
 				int rc = primary_->bind_thread();
 				if (rc != 0) { t_rc = rc; return; }
-				uint32_t p = seg_start;
 				uint32_t last_n = 0u;
-				while (p < seg_end) {
-					if (is_req_cancelled(req)) { t_rc = -ECANCELED; return; }
-					uint32_t n = std::min(chunk, seg_end - p);
-					rc = 0;
-					if (cfg_.has_ple())
-						rc = primary_->set_ple_tokens(prompt_ids.data() + p, p, n);
-					if (rc == 0)
-						rc = primary_->embed_tokens(prompt_ids.data() + p, n);
-					if (rc == 0)
-						rc = primary_->run_layer_range(0u, cfg_.n_layers, p, n);
-					if (rc != 0) { t_rc = rc; return; }
-					p += n;
-					last_n = n;
-				}
+				rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, seg_start, seg_end,
+						    0u, cfg_.n_layers, last_n, req.cancel_flag);
+				if (rc != 0) { t_rc = rc; return; }
 				if (compute_logits)
 					rc = primary_->final_norm_and_lm_head(last_n, true, target_logits.data());
 				if (rc == 0)
@@ -2452,20 +2453,10 @@ int DualGpuEngine::run_speculative(const GenerateRequest &req,
 			std::thread t_draft([&]() {
 				int rc = secondary_->bind_thread();
 				if (rc != 0) { d_rc = rc; return; }
-				uint32_t p = seg_start;
-				while (p < seg_end) {
-					if (is_req_cancelled(req)) { d_rc = -ECANCELED; return; }
-					uint32_t n = std::min(chunk, seg_end - p);
-					rc = 0;
-					if (draft_cfg_.has_ple())
-						rc = secondary_->set_ple_tokens(prompt_ids.data() + p, p, n);
-					if (rc == 0)
-						rc = secondary_->embed_tokens(prompt_ids.data() + p, n);
-					if (rc == 0)
-						rc = secondary_->run_layer_range(0u, draft_cfg_.n_layers, p, n);
-					if (rc != 0) { d_rc = rc; return; }
-					p += n;
-				}
+				uint32_t last_n = 0u;
+				rc = prefill_chunks(secondary_.get(), draft_cfg_, prompt_ids, seg_start, seg_end,
+						    0u, draft_cfg_.n_layers, last_n, req.cancel_flag);
+				if (rc != 0) { d_rc = rc; return; }
 				d_rc = secondary_->sync();
 			});
 
@@ -3195,7 +3186,8 @@ int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 			return rc;
 		}
 		uint32_t last_n = 0u;
-		rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n, req.cancel_flag);
+		rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, 0u, prompt_len,
+				    0u, cfg_.n_layers, last_n, req.cancel_flag);
 		if (rc == -ECANCELED || is_req_cancelled(req)) {
 			stats.cancelled = true;
 			return 0;

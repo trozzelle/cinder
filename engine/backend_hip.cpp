@@ -1433,16 +1433,26 @@ public:
 	int restore_state_snapshot(const StateSnapshot &snap,
 				   uint32_t restore_seq_len = 0u) override
 	{
-		if (snap.payload.size() < sizeof(StateSnapshotHeader))
-			return -EINVAL;
-		StateSnapshotHeader hdr{};
-		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
-		if (hdr.magic != kSnapMagicHip || hdr.version != 1u ||
-		    hdr.layer_start != layer_start_ || hdr.layer_end != layer_end_ ||
-		    hdr.has_mtp != (mtp_.loaded ? 1u : 0u) ||
-		    hdr.experts_only != (experts_only_ ? 1u : 0u))
+		if (!experts_only_ && states_.size() != layers_.size())
 			return -EINVAL;
 
+		bool has_owned_recurrent = false;
+		for (size_t i = 0; i < layers_.size(); i++) {
+			if (layers_[i].kind == LayerKind::LinearAttention ||
+			    states_[i].ple_conv_bytes > 0u) {
+				has_owned_recurrent = true;
+				break;
+			}
+		}
+
+		StateSnapshotHeader hdr{};
+		uint32_t copy_seq = 0u;
+		uint32_t mtp_copy = 0u;
+		int vrc = validate_state_snapshot_header(
+			snap, kSnapMagicHip, layer_start_, layer_end_, mtp_.loaded, experts_only_,
+			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy);
+		if (vrc != 0)
+			return vrc;
 		if (experts_only_) {
 			int rc = bind_thread();
 			if (rc != 0)
@@ -1450,39 +1460,6 @@ public:
 			reset_state();
 			return 0;
 		}
-		if (states_.size() != layers_.size())
-			return -EINVAL;
-
-		auto has_owned_recurrent = [&]() {
-			for (size_t i = 0; i < layers_.size(); i++) {
-				if (layers_[i].kind == LayerKind::LinearAttention ||
-				    states_[i].ple_conv_bytes > 0u)
-					return true;
-			}
-			return false;
-		};
-
-		uint32_t copy_seq = 0u;
-		uint32_t mtp_copy = 0u;
-		if (hdr.seq_len > 0u) {
-			if (restore_seq_len > hdr.seq_len)
-				return -EINVAL;
-			copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
-			if (copy_seq < hdr.seq_len && has_owned_recurrent())
-				return -EINVAL;
-			if (mtp_.loaded && hdr.mtp_seq_len > 0u)
-				mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
-		} else if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
-			const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
-			if (want_mtp > hdr.mtp_seq_len)
-				return -EINVAL;
-			mtp_copy = want_mtp;
-		} else if (restore_seq_len > 0u) {
-			return -EINVAL;
-		}
-
-		if (copy_seq > max_seq_len_ || mtp_copy > max_seq_len_ || hdr.mtp_seq_len > max_seq_len_)
-			return -EINVAL;
 
 		int rc = bind_thread();
 		if (rc != 0)
@@ -2429,13 +2406,11 @@ private:
 		const size_t total_bytes = static_cast<size_t>(tv.dims[1]) * row_bytes;
 		if (row_bytes == 0u || total_bytes == 0u)
 			return -EINVAL;
-		const uint8_t *src_ptr = tv.data;
-		size_t src_bytes = tv.nbytes;
-		if (active_store_) {
-			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
-			if (rc != 0)
-				return rc;
-		}
+		const uint8_t *src_ptr = nullptr;
+		size_t src_bytes = 0u;
+		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+		if (rc != 0)
+			return rc;
 		if (!src_ptr || total_bytes > src_bytes)
 			return -EINVAL;
 		void *buf = upload_raw_dev(src_ptr, total_bytes);
@@ -2460,13 +2435,11 @@ private:
 		const size_t bytes_b = static_cast<size_t>(rows_b) * row_bytes;
 		if (row_bytes == 0u || bytes_a == 0u || bytes_b == 0u)
 			return -EINVAL;
-		const uint8_t *src_ptr = tv.data;
-		size_t src_bytes = tv.nbytes;
-		if (active_store_) {
-			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
-			if (rc != 0)
-				return rc;
-		}
+		const uint8_t *src_ptr = nullptr;
+		size_t src_bytes = 0u;
+		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+		if (rc != 0)
+			return rc;
 		if (!src_ptr || bytes_a + bytes_b > src_bytes)
 			return -EINVAL;
 		void *buf_a = upload_raw_dev(src_ptr, bytes_a);
@@ -2512,13 +2485,11 @@ private:
 		if (out.n_local == 0u)
 			return 0;
 
-		const uint8_t *src_ptr = tv.data;
-		size_t src_bytes = tv.nbytes;
-		if (active_store_) {
-			int rc = active_store_->materialize_tensor(tv, upload_scratch_, &src_ptr, &src_bytes, nullptr);
-			if (rc != 0)
-				return rc;
-		}
+		const uint8_t *src_ptr = nullptr;
+		size_t src_bytes = 0u;
+		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+		if (rc != 0)
+			return rc;
 		const size_t slice_off   = static_cast<size_t>(exp_start) * static_cast<size_t>(exp_stride);
 		const size_t slice_bytes = static_cast<size_t>(out.n_local) * static_cast<size_t>(exp_stride);
 		if (!src_ptr || slice_off > src_bytes || slice_bytes > src_bytes - slice_off)
@@ -2532,15 +2503,9 @@ private:
 		if (!tv)
 			return -EINVAL;
 		TensorView mv = *tv;
-		if (active_store_) {
-			const uint8_t *ptr = nullptr;
-			size_t nbytes = 0u;
-			int rc = active_store_->materialize_tensor(*tv, upload_scratch_, &ptr, &nbytes, nullptr);
-			if (rc != 0)
-				return rc;
-			mv.data   = ptr;
-			mv.nbytes = nbytes;
-		}
+		int rc = materialize_tensor_view(active_store_, *tv, upload_scratch_, &mv.data, &mv.nbytes);
+		if (rc != 0)
+			return rc;
 		return load_tensor_f32(&mv, out);
 	}
 
@@ -2567,17 +2532,11 @@ private:
 		if (!conv)
 			return -EINVAL;
 		TensorView mv = *conv;
-		if (active_store_) {
-			const uint8_t *ptr = nullptr;
-			size_t nbytes = 0u;
-			int rc = active_store_->materialize_tensor(*conv, upload_scratch_, &ptr, &nbytes, nullptr);
-			if (rc != 0)
-				return rc;
-			mv.data   = ptr;
-			mv.nbytes = nbytes;
-		}
+		int rc = materialize_tensor_view(active_store_, *conv, upload_scratch_, &mv.data, &mv.nbytes);
+		if (rc != 0)
+			return rc;
 		std::vector<float> conv_ordered;
-		int rc = load_conv1d_weight_f32(&mv, conv_k, channels, conv_ordered);
+		rc = load_conv1d_weight_f32(&mv, conv_k, channels, conv_ordered);
 		if (rc != 0)
 			return rc;
 

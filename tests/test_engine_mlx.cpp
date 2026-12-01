@@ -455,6 +455,34 @@ void test_corrupt_and_tokenizer()
 			std::memcpy(&v0, ptr, 4u);
 			CHECK(std::fabs(v0 - 1.25f) < 1e-2f, "non-MLX quantization_config must apply +1.0f RMSNorm");
 		}
+
+		/* 8. StackedExperts rejects transposed / mismatched dims even with identical nbytes */
+		{
+			const char *moe_cfg =
+				R"({"model_type":"qwen3_5_moe","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"moe_intermediate_size":32,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"linear_conv_kernel_dim":4,"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":16,"linear_value_head_dim":16})";
+			std::vector<uint8_t> body(32u * 64u * 2u * 2u, 0u);
+			size_t o1 = 32u * 64u * 2u;
+			size_t o2 = o1 * 2u;
+			std::string hdr =
+				R"({"model.layers.0.mlp.experts.0.gate_proj.weight":{"dtype":"BF16","shape":[32,64],"data_offsets":[0,)" +
+				std::to_string(o1) +
+				R"(]},"model.layers.0.mlp.experts.1.gate_proj.weight":{"dtype":"BF16","shape":[64,32],"data_offsets":[)" +
+				std::to_string(o1) + "," + std::to_string(o2) + R"(]}})";
+			check_reject("stacked_experts_transposed_dims", hdr, body, moe_cfg);
+		}
+
+		/* 9. Out-of-range bos_token_id / eos_token_id in config.json must be ignored */
+		{
+			TempDir td_oob("tok_oob_ids");
+			write_tiny_hf_tokenizer(td_oob.path, 32u);
+			write_text(td_oob.path / "config.json",
+				   R"({"bos_token_id":999999,"eos_token_id":[999998,1000000]})");
+			Tokenizer tok;
+			std::string e;
+			CHECK(tok.load_from_hf_json(td_oob.path.string(), &e) == 0, e.c_str());
+			CHECK(tok.bos_id() < 0, "OOB bos_token_id must be ignored");
+			CHECK(!tok.is_eos(999998) && !tok.is_eos(1000000), "OOB eos_token_id must be ignored");
+		}
 	}
 	std::printf("[PASS] mlx_corrupt_and_hf_tokenizer\n");
 }
@@ -543,13 +571,25 @@ void test_qwen3_all_mlx_quants_and_mixed_bit(uint32_t bits, uint32_t gs,
 	CHECK(cpu->load_model(*store, mcfg, 0u, L, true, true) == 0, "cpu load_model failed");
 	CHECK(cpu->alloc_state(32u) == 0, "cpu alloc_state failed");
 
-	/* Multi-tile prefill (> MATMUL_TILE_T = 4/8) exercises tiled MLX weight reuse */
-	std::vector<int32_t> toks = {1, 5, 9, 12, 3, 7, 11, 15, 2, 6, 10};
+	/* Multi-tile prefill exercising full tiles + nt==1 tail tiles for MATMUL_TILE_T=4 (n=5) and 8 (n=9) + partial (n=11) */
+	const std::vector<std::vector<int32_t>> tile_cases = {
+		{1, 5, 9, 12, 3},
+		{1, 5, 9, 12, 3, 7, 11, 15, 2},
+		{1, 5, 9, 12, 3, 7, 11, 15, 2, 6, 10},
+	};
+	std::vector<int32_t> toks = tile_cases.back();
 	const uint32_t n_toks = static_cast<uint32_t>(toks.size());
 	std::vector<float> cpu_logits(V, 0.0f);
-	CHECK(cpu->embed_tokens(toks.data(), n_toks) == 0, "cpu embed");
-	CHECK(cpu->run_layer_range(0u, L, 0u, n_toks) == 0, "cpu layers");
-	CHECK(cpu->final_norm_and_lm_head(n_toks, true, cpu_logits.data()) == 0, "cpu lm_head");
+	std::vector<std::vector<float>> cpu_case_logits(tile_cases.size(), std::vector<float>(V, 0.0f));
+	for (size_t ci = 0; ci < tile_cases.size(); ci++) {
+		const auto &ct = tile_cases[ci];
+		const uint32_t cn = static_cast<uint32_t>(ct.size());
+		cpu->reset_state();
+		CHECK(cpu->embed_tokens(ct.data(), cn) == 0, "cpu embed");
+		CHECK(cpu->run_layer_range(0u, L, 0u, cn) == 0, "cpu layers");
+		CHECK(cpu->final_norm_and_lm_head(cn, true, cpu_case_logits[ci].data()) == 0, "cpu lm_head");
+	}
+	cpu_logits = cpu_case_logits.back();
 
 	/* Verify StateSnapshot round-trip on CPU */
 	StateSnapshot snap;
@@ -570,15 +610,19 @@ void test_qwen3_all_mlx_quants_and_mixed_bit(uint32_t bits, uint32_t gs,
 	CHECK(mtl->load_model(*store, mcfg, 0u, L, true, true) == 0, "metal load_model failed");
 	CHECK(mtl->alloc_state(32u) == 0, "metal alloc_state failed");
 
-	std::vector<float> mtl_logits(V, 0.0f);
-	CHECK(mtl->embed_tokens(toks.data(), n_toks) == 0, "metal embed");
-	CHECK(mtl->run_layer_range(0u, L, 0u, n_toks) == 0, "metal layers");
-	CHECK(mtl->final_norm_and_lm_head(n_toks, true, mtl_logits.data()) == 0, "metal lm_head");
-	CHECK(mtl->sync() == 0, "metal sync");
-
 	float max_err = 0.0f;
-	for (uint32_t i = 0; i < V; i++)
-		max_err = std::max(max_err, std::fabs(cpu_logits[i] - mtl_logits[i]));
+	for (size_t ci = 0; ci < tile_cases.size(); ci++) {
+		const auto &ct = tile_cases[ci];
+		const uint32_t cn = static_cast<uint32_t>(ct.size());
+		std::vector<float> mtl_logits(V, 0.0f);
+		mtl->reset_state();
+		CHECK(mtl->embed_tokens(ct.data(), cn) == 0, "metal embed");
+		CHECK(mtl->run_layer_range(0u, L, 0u, cn) == 0, "metal layers");
+		CHECK(mtl->final_norm_and_lm_head(cn, true, mtl_logits.data()) == 0, "metal lm_head");
+		CHECK(mtl->sync() == 0, "metal sync");
+		for (uint32_t i = 0; i < V; i++)
+			max_err = std::max(max_err, std::fabs(cpu_case_logits[ci][i] - mtl_logits[i]));
+	}
 	CHECK(max_err < 1e-3f, "MLX Cpu vs Metal logit error >= 1e-3");
 
 	/* Metal StateSnapshot round-trip */

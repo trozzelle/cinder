@@ -548,7 +548,7 @@ inline float dot_mlx_q4_simd(device const float *x,
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
 		for (uint e = 0u; e < elems_per_lane; e++) {
-			const uint i = lane * elems_per_lane + e;
+			const uint i = e * 32u + lane;
 			const uint w = qs[i >> 3];
 			const uint q = (w >> ((i & 7u) * 4u)) & 0xFu;
 			const float xv = xb[i];
@@ -581,7 +581,7 @@ inline float dot_mlx_q8_simd(device const float *x,
 		float acc_x = 0.0f;
 		const uint elems_per_lane = G >> 5;
 		for (uint e = 0u; e < elems_per_lane; e++) {
-			const uint i = lane * elems_per_lane + e;
+			const uint i = e * 32u + lane;
 			const float xv = xb[i];
 			acc_q = fma(xv, float(qb[i]), acc_q);
 			acc_x += xv;
@@ -1804,7 +1804,7 @@ inline void matmul_mlx_impl(device const float   *X,
 		if (IS_Q8) {
 			device const uchar *qb = blk + 8u;
 			for (uint e = 0u; e < elems_per_lane; e++) {
-				const uint i = lane * elems_per_lane + e;
+				const uint i = e * 32u + lane;
 				const float wf = fma(sc, float(qb[i]), bi);
 				const ulong idx = b_off + ulong(i);
 				s0 = fma(x0[idx], wf, s0);
@@ -1815,7 +1815,7 @@ inline void matmul_mlx_impl(device const float   *X,
 		} else {
 			device const uint *qs = (device const uint *)(blk + 8u);
 			for (uint e = 0u; e < elems_per_lane; e++) {
-				const uint i = lane * elems_per_lane + e;
+				const uint i = e * 32u + lane;
 				const uint w = qs[i >> 3];
 				const uint q = (w >> ((i & 7u) * 4u)) & 0xFu;
 				const float wf = fma(sc, float(q), bi);

@@ -25,6 +25,8 @@
 
 namespace cinder {
 
+class JsonValue;
+
 enum class ReasoningFormat : uint8_t {
 	Auto     = 0, /* Enable <think> split for Qwen3/3.5/3.6/3.8 */
 	DeepSeek = 1, /* Always enable <think> split */
@@ -137,6 +139,7 @@ private:
 			     const std::shared_ptr<PendingJob> &job,
 			     std::atomic<bool> &cancel_flag,
 			     const char *&reject_msg);
+	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out);
 
 	void handle_chat_completions(int fd, const std::string &body);
 	void handle_completions(int fd, const std::string &body);

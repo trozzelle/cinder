@@ -34,16 +34,7 @@ inline bool parse_mode(const std::string &s, ExecMode &out)
 
 inline const char *mode_name(ExecMode m)
 {
-	switch (m) {
-	case ExecMode::SingleCpu:     return "single-cpu";
-	case ExecMode::SingleMetal:   return "single-metal";
-	case ExecMode::SingleHip:     return "single-hip";
-	case ExecMode::LayerSplit:    return "layer-split";
-	case ExecMode::ExpertSplit:   return "expert-split";
-	case ExecMode::Speculative:   return "speculative";
-	case ExecMode::PrefillDecode: return "prefill-decode";
-	}
-	return "unknown";
+	return exec_mode_name(m);
 }
 
 inline bool parse_draft_mode(const std::string &s, DraftMode &out)

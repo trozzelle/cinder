@@ -634,7 +634,7 @@ __device__ __forceinline__ float dot_mlx_q4_wave32(const float   *x,
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
 		for (uint32_t e = 0u; e < elems_per_lane; e++) {
-			const uint32_t i = lane * elems_per_lane + e;
+			const uint32_t i = e * 32u + lane;
 			const uint32_t w = qs[i >> 3];
 			const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
 			const float xv = xb[i];
@@ -667,7 +667,7 @@ __device__ __forceinline__ float dot_mlx_q8_wave32(const float   *x,
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
 		for (uint32_t e = 0u; e < elems_per_lane; e++) {
-			const uint32_t i = lane * elems_per_lane + e;
+			const uint32_t i = e * 32u + lane;
 			const float xv = xb[i];
 			acc_q = fmaf(xv, static_cast<float>(qb[i]), acc_q);
 			acc_x += xv;
@@ -1907,7 +1907,7 @@ __device__ __forceinline__ void matmul_mlx_hip_impl(const float   *X,
 		if (IS_Q8) {
 			const uint8_t *qb = blk + 8u;
 			for (uint32_t e = 0u; e < elems_per_lane; e++) {
-				const uint32_t i = lane * elems_per_lane + e;
+				const uint32_t i = e * 32u + lane;
 				const float wf = fmaf(sc, static_cast<float>(qb[i]), bi);
 				const uint64_t idx = b_off + static_cast<uint64_t>(i);
 #pragma unroll
@@ -1919,7 +1919,7 @@ __device__ __forceinline__ void matmul_mlx_hip_impl(const float   *X,
 		} else {
 			const uint32_t *qs = reinterpret_cast<const uint32_t *>(blk + 8u);
 			for (uint32_t e = 0u; e < elems_per_lane; e++) {
-				const uint32_t i = lane * elems_per_lane + e;
+				const uint32_t i = e * 32u + lane;
 				const uint32_t w = qs[i >> 3];
 				const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
 				const float wf = fmaf(sc, static_cast<float>(q), bi);

@@ -1105,6 +1105,11 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		const TensorRecipe &first = emap.begin()->second;
 		std::string canon = "blk." + std::to_string(ek.layer) + ".ffn_" + ek.kind + "_exps.weight";
 
+		if (first.view.ndims != 2u || first.view.dims[0] == 0u || first.view.dims[1] == 0u) {
+			set_err(err, "invalid 2D expert shape for " + canon);
+			return -EINVAL;
+		}
+
 		size_t stacked_bytes = 0u;
 		if (!checked_mul_size(first.view.nbytes, static_cast<size_t>(E), stacked_bytes)) {
 			set_err(err, "stacked expert byte size overflow for " + canon);
@@ -1128,8 +1133,12 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "missing expert " + std::to_string(e) + " for " + canon);
 				return -EINVAL;
 			}
-			if (it->second.view.type != first.view.type ||
-			    it->second.view.nbytes != first.view.nbytes) {
+			const TensorView &ev = it->second.view;
+			if (ev.ndims != 2u ||
+			    ev.dims[0] != first.view.dims[0] ||
+			    ev.dims[1] != first.view.dims[1] ||
+			    ev.type != first.view.type ||
+			    ev.nbytes != first.view.nbytes) {
 				set_err(err, "heterogeneous expert quant/shape inside " + canon);
 				return -EINVAL;
 			}
@@ -1431,6 +1440,7 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 		size_t total = rec.view.nbytes;
 		scratch.resize(total);
 		uint8_t *dst = scratch.data();
+		size_t written = 0u;
 		std::vector<uint8_t> tmp;
 		for (const TensorRecipe &er : rec.expert_recipes) {
 			const uint8_t *ep = nullptr;
@@ -1438,8 +1448,16 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 			int rc = materialize_recipe(er, tmp, &ep, &en, err);
 			if (rc != 0)
 				return rc;
-			std::memcpy(dst, ep, en);
-			dst += en;
+			if (!ep || en != er.view.nbytes || en > total - written) {
+				set_err(err, "stacked expert materialized size mismatch on " + rec.view.name);
+				return -EINVAL;
+			}
+			std::memcpy(dst + written, ep, en);
+			written += en;
+		}
+		if (written != total) {
+			set_err(err, "stacked expert total size mismatch on " + rec.view.name);
+			return -EINVAL;
 		}
 		*out_ptr    = scratch.data();
 		*out_nbytes = total;

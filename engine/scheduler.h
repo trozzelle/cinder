@@ -46,6 +46,20 @@ enum class ExecMode : uint32_t {
 	ExpertSplit   = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
 };
 
+inline const char *exec_mode_name(ExecMode m)
+{
+	switch (m) {
+	case ExecMode::SingleCpu:     return "single-cpu";
+	case ExecMode::SingleMetal:   return "single-metal";
+	case ExecMode::SingleHip:     return "single-hip";
+	case ExecMode::LayerSplit:    return "layer-split";
+	case ExecMode::ExpertSplit:   return "expert-split";
+	case ExecMode::Speculative:   return "speculative";
+	case ExecMode::PrefillDecode: return "prefill-decode";
+	}
+	return "unknown";
+}
+
 using GpuChoice = BackendKind;
 
 enum class DraftMode : uint32_t {
@@ -238,7 +252,10 @@ private:
 			       size_t slot_stride,
 			       std::string *err);
 	int prefill_chunks(ComputeBackend *backend,
+			   const ModelConfig &cfg,
 			   const std::vector<int32_t> &prompt_ids,
+			   uint32_t start_pos,
+			   uint32_t end_pos,
 			   uint32_t layer_start,
 			   uint32_t layer_end,
 			   uint32_t &last_n_out,

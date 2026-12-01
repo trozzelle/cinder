@@ -49,20 +49,6 @@ std::string basename_of(const std::string &path)
 	return s.empty() ? "cinder-model" : s;
 }
 
-const char *exec_mode_str(ExecMode m)
-{
-	switch (m) {
-	case ExecMode::SingleCpu:     return "single-cpu";
-	case ExecMode::SingleMetal:   return "single-metal";
-	case ExecMode::SingleHip:     return "single-hip";
-	case ExecMode::LayerSplit:    return "layer-split";
-	case ExecMode::ExpertSplit:   return "expert-split";
-	case ExecMode::Speculative:   return "speculative";
-	case ExecMode::PrefillDecode: return "prefill-decode";
-	}
-	return "unknown";
-}
-
 std::string lower_ascii(std::string_view s)
 {
 	std::string out(s);
@@ -272,6 +258,37 @@ struct HttpRequest {
 	std::string body;
 };
 
+ssize_t recv_some(int fd, char *dst, size_t cap)
+{
+	for (;;) {
+		ssize_t n = ::recv(fd, dst, cap, 0);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		return n;
+	}
+}
+
+bool has_bare_cr_or_lf(std::string_view s)
+{
+	return s.find('\r') != std::string_view::npos ||
+	       s.find('\n') != std::string_view::npos;
+}
+
+bool is_valid_http_header_name(std::string_view name)
+{
+	if (name.empty())
+		return false;
+	for (unsigned char c : name) {
+		/* RFC 9110 §5.6.2 token characters (rejects whitespace, ':', and CTLs). */
+		if (c <= 0x20u || c >= 0x7Fu || c == ':')
+			return false;
+	}
+	return true;
+}
+
 int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out_body)
 {
 	char tmp[4096];
@@ -281,13 +298,8 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 				buf.erase(0u, cursor);
 				cursor = 0u;
 			}
-			ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-			if (n < 0) {
-				if (errno == EINTR)
-					continue;
-				return -1;
-			}
-			if (n == 0)
+			ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+			if (n <= 0)
 				return -1;
 			buf.append(tmp, static_cast<size_t>(n));
 		}
@@ -295,12 +307,16 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 	};
 
 	auto read_crlf_line = [&](std::string &line, size_t max_len) -> int {
+		size_t scan = cursor;
 		for (;;) {
-			size_t pos = buf.find("\r\n", cursor);
+			size_t pos = buf.find("\r\n", scan);
 			if (pos != std::string::npos) {
 				if (pos - cursor > max_len)
 					return 400;
-				line.assign(buf, cursor, pos - cursor);
+				std::string_view sv(buf.data() + cursor, pos - cursor);
+				if (has_bare_cr_or_lf(sv))
+					return 400;
+				line.assign(sv.data(), sv.size());
 				cursor = pos + 2u;
 				return 0;
 			}
@@ -310,13 +326,9 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 				buf.erase(0u, cursor);
 				cursor = 0u;
 			}
-			ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-			if (n < 0) {
-				if (errno == EINTR)
-					continue;
-				return -1;
-			}
-			if (n == 0)
+			scan = (buf.size() > cursor) ? (buf.size() - 1u) : cursor;
+			ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+			if (n <= 0)
 				return -1;
 			buf.append(tmp, static_cast<size_t>(n));
 		}
@@ -356,6 +368,10 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 					return trc;
 				if (tline.empty())
 					return 0;
+				size_t tcolon = tline.find(':');
+				if (tcolon == std::string::npos ||
+				    !is_valid_http_header_name(std::string_view(tline).substr(0u, tcolon)))
+					return 400;
 				trailer_bytes += tline.size() + 2u;
 				if (trailer_bytes > kMaxHttpHeaderBytes)
 					return 413;
@@ -371,13 +387,8 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 				buf.clear();
 				cursor = 0u;
 				size_t want = std::min(sizeof(tmp), rem);
-				ssize_t n = ::recv(fd, tmp, want, 0);
-				if (n < 0) {
-					if (errno == EINTR)
-						continue;
-					return -1;
-				}
-				if (n == 0)
+				ssize_t n = recv_some(fd, tmp, want);
+				if (n <= 0)
 					return -1;
 				out_body.append(tmp, static_cast<size_t>(n));
 				rem -= static_cast<size_t>(n);
@@ -407,16 +418,12 @@ int read_http_request(int fd, HttpRequest &out)
 	size_t hdr_end = std::string::npos;
 
 	while (hdr_end == std::string::npos) {
-		ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (n == 0)
+		size_t search_from = (buf.size() >= 3u) ? (buf.size() - 3u) : 0u;
+		ssize_t n = recv_some(fd, tmp, sizeof(tmp));
+		if (n <= 0)
 			return -1;
 		buf.append(tmp, static_cast<size_t>(n));
-		hdr_end = buf.find("\r\n\r\n");
+		hdr_end = buf.find("\r\n\r\n", search_from);
 		const size_t hdr_bytes = (hdr_end == std::string::npos) ? buf.size() : hdr_end;
 		if (hdr_bytes > kMaxHttpHeaderBytes)
 			return 413;
@@ -425,12 +432,16 @@ int read_http_request(int fd, HttpRequest &out)
 	std::string_view hdr_block(buf.data(), hdr_end);
 	size_t line_end = hdr_block.find("\r\n");
 	std::string_view req_line = (line_end == std::string::npos) ? hdr_block : hdr_block.substr(0, line_end);
+	if (has_bare_cr_or_lf(req_line))
+		return 400;
 
 	size_t sp1 = req_line.find(' ');
 	if (sp1 == std::string::npos || sp1 == 0u)
 		return 400;
 	size_t sp2 = req_line.find(' ', sp1 + 1u);
-	if (sp2 == std::string::npos || sp2 == sp1 + 1u)
+	if (sp2 == std::string::npos || sp2 == sp1 + 1u || sp2 + 1u >= req_line.size())
+		return 400;
+	if (req_line.find(' ', sp2 + 1u) != std::string_view::npos)
 		return 400;
 
 	out.method = std::string(req_line.substr(0, sp1));
@@ -449,36 +460,43 @@ int read_http_request(int fd, HttpRequest &out)
 			std::string_view line = (next == std::string::npos)
 						? hdr_block.substr(pos)
 						: hdr_block.substr(pos, next - pos);
+			if (has_bare_cr_or_lf(line))
+				return 400;
 			size_t colon = line.find(':');
-			if (colon != std::string::npos) {
-				std::string k = lower_ascii(trim_ws(line.substr(0, colon)));
-				std::string v = trim_ws(line.substr(colon + 1u));
-				if (k == "content-length") {
-					if (has_content_len || v.empty())
+			if (colon == std::string::npos)
+				return 400;
+			std::string_view raw_name = line.substr(0u, colon);
+			if (!is_valid_http_header_name(raw_name))
+				return 400;
+			std::string k = lower_ascii(raw_name);
+			std::string v = trim_ws(line.substr(colon + 1u));
+			if (k == "content-length") {
+				if (has_content_len || v.empty())
+					return 400;
+				for (char c : v) {
+					if (c < '0' || c > '9')
 						return 400;
-					for (char c : v) {
-						if (c < '0' || c > '9')
-							return 400;
-					}
-					char *ep = nullptr;
-					errno = 0;
-					unsigned long long cl = std::strtoull(v.c_str(), &ep, 10);
-					if (errno != 0 || !ep || *ep != '\0')
-						return 413;
-					if (cl > kMaxHttpBodyBytes)
-						return 413;
-					content_len = static_cast<size_t>(cl);
-					has_content_len = true;
-				} else if (k == "transfer-encoding") {
-					std::string te = lower_ascii(v);
-					if (te == "chunked")
-						is_chunked = true;
-					else
-						return 400;
-				} else if (k == "expect") {
-					if (lower_ascii(v) == "100-continue")
-						expect_continue = true;
 				}
+				char *ep = nullptr;
+				errno = 0;
+				unsigned long long cl = std::strtoull(v.c_str(), &ep, 10);
+				if (errno != 0 || !ep || *ep != '\0')
+					return 413;
+				if (cl > kMaxHttpBodyBytes)
+					return 413;
+				content_len = static_cast<size_t>(cl);
+				has_content_len = true;
+			} else if (k == "transfer-encoding") {
+				if (is_chunked)
+					return 400;
+				std::string te = lower_ascii(v);
+				if (te == "chunked")
+					is_chunked = true;
+				else
+					return 400;
+			} else if (k == "expect") {
+				if (lower_ascii(v) == "100-continue")
+					expect_continue = true;
 			}
 			if (next == std::string::npos)
 				break;
@@ -507,13 +525,8 @@ int read_http_request(int fd, HttpRequest &out)
 	}
 	while (out.body.size() < content_len) {
 		size_t want = std::min(sizeof(tmp), content_len - out.body.size());
-		ssize_t n = ::recv(fd, tmp, want, 0);
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			return -1;
-		}
-		if (n == 0)
+		ssize_t n = recv_some(fd, tmp, want);
+		if (n <= 0)
 			return -1;
 		out.body.append(tmp, static_cast<size_t>(n));
 	}
@@ -701,8 +714,11 @@ int CinderServer::wait_ready(uint32_t timeout_ms, std::string *err)
 
 void CinderServer::stop()
 {
-	stop_requested_.store(true, std::memory_order_release);
-	phase_.store(Phase::Stopping, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lk(phase_mu_);
+		stop_requested_.store(true, std::memory_order_release);
+		phase_.store(Phase::Stopping, std::memory_order_release);
+	}
 	phase_cv_.notify_all();
 
 	/* Wake accept_loop */
@@ -887,14 +903,25 @@ void CinderServer::accept_loop()
 
 			try {
 				std::thread([this, cfd]() {
-					handle_connection(cfd);
-					{
-						std::lock_guard<std::mutex> lk(conn_mu_);
-						active_fds_.erase(cfd);
-						::close(cfd);
-						active_conns_--;
+					struct ConnGuard {
+						CinderServer *self;
+						int fd;
+						~ConnGuard()
+						{
+							{
+								std::lock_guard<std::mutex> lk(self->conn_mu_);
+								self->active_fds_.erase(fd);
+								::close(fd);
+								self->active_conns_--;
+							}
+							self->conn_cv_.notify_all();
+						}
+					} guard{this, cfd};
+					try {
+						handle_connection(cfd);
+					} catch (...) {
+						/* Prevent uncaught client-induced exceptions (e.g. bad_alloc) from terminating daemon. */
 					}
-					conn_cv_.notify_all();
 				}).detach();
 			} catch (...) {
 				{
@@ -926,7 +953,7 @@ std::string CinderServer::format_health_json(int &http_code) const
 	Phase p = phase_.load(std::memory_order_acquire);
 	JsonValue root = JsonValue::make_object();
 	root["model"] = model_alias_;
-	root["mode"]  = exec_mode_str(opts_.engine.mode);
+	root["mode"]  = exec_mode_name(opts_.engine.mode);
 	if (p == Phase::Ready) {
 		http_code         = 200;
 		root["status"]    = "ok";
@@ -967,7 +994,8 @@ std::string CinderServer::format_status_json() const
 {
 	Phase p = phase_.load(std::memory_order_acquire);
 	const char *reg = (p == Phase::Ready) ? "ready" :
-			  (p == Phase::Loading) ? "loading" : "failed";
+			  (p == Phase::Loading) ? "loading" :
+			  (p == Phase::Stopping) ? "stopping" : "failed";
 	uint64_t active = active_requests_.load(std::memory_order_relaxed);
 	size_t queued = 0u;
 	{
@@ -976,6 +1004,7 @@ std::string CinderServer::format_status_json() const
 	}
 	const char *ph = (p == Phase::Failed) ? "failed" :
 			 (p == Phase::Loading) ? "loading" :
+			 (p == Phase::Stopping) ? "stopping" :
 			 (active > 0u) ? "active" : "idle";
 
 	PrefixCacheStats pcs{};
@@ -996,7 +1025,7 @@ std::string CinderServer::format_status_json() const
 
 	JsonValue cobj = JsonValue::make_object();
 	cobj["registration"] = reg;
-	cobj["mode"]         = exec_mode_str(opts_.engine.mode);
+	cobj["mode"]         = exec_mode_name(opts_.engine.mode);
 	cobj["zero_copy"]    = (p == Phase::Ready) ? engine_.is_zero_copy() : false;
 	cobj["status"]       = std::move(st);
 	cobj["prefix_cache"] = std::move(pc);
@@ -1062,62 +1091,72 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 
+	auto require_method = [&](const char *expected) -> bool {
+		if (req.method != expected) {
+			send_json_error(fd, 405, "method not allowed");
+			return false;
+		}
+		return true;
+	};
+
 	if (req.method == "OPTIONS") {
 		send_http_response(fd, 204, "text/plain", "");
 		return;
 	}
 	if (req.path == "/health" || req.path == "/v1/health") {
-		if (req.method != "GET") {
-			send_json_error(fd, 405, "method not allowed");
+		if (!require_method("GET"))
 			return;
-		}
 		int code = 200;
 		std::string body = format_health_json(code);
 		send_http_response(fd, code, "application/json", body);
 		return;
 	}
 	if (req.path == "/v1/models") {
-		if (req.method != "GET") {
-			send_json_error(fd, 405, "method not allowed");
+		if (!require_method("GET"))
 			return;
-		}
 		send_http_response(fd, 200, "application/json", format_models_json());
 		return;
 	}
 	if (req.path == "/v1/status") {
-		if (req.method != "GET") {
-			send_json_error(fd, 405, "method not allowed");
+		if (!require_method("GET"))
 			return;
-		}
 		send_http_response(fd, 200, "application/json", format_status_json());
 		return;
 	}
 	if (req.path == "/metrics") {
-		if (req.method != "GET") {
-			send_json_error(fd, 405, "method not allowed");
+		if (!require_method("GET"))
 			return;
-		}
 		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", format_metrics());
 		return;
 	}
 	if (req.path == "/v1/chat/completions") {
-		if (req.method != "POST") {
-			send_json_error(fd, 405, "method not allowed");
+		if (!require_method("POST"))
 			return;
-		}
 		handle_chat_completions(fd, req.body);
 		return;
 	}
 	if (req.path == "/v1/completions") {
-		if (req.method != "POST") {
-			send_json_error(fd, 405, "method not allowed");
+		if (!require_method("POST"))
 			return;
-		}
 		handle_completions(fd, req.body);
 		return;
 	}
 
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
+}
+
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out)
+{
+	if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
+		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		return false;
+	}
+	std::string perr;
+	if (json_parse(body, out, &perr) != 0 || !out.is_object()) {
+		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		return false;
+	}
+	return true;
 }
 
 int CinderServer::enqueue_and_wait(int fd,
@@ -1153,17 +1192,9 @@ int CinderServer::enqueue_and_wait(int fd,
 
 void CinderServer::handle_chat_completions(int fd, const std::string &body)
 {
-	if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
-		return;
-	}
-
 	JsonValue j;
-	std::string perr;
-	if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+	if (!parse_ready_json_request(fd, body, j))
 		return;
-	}
 
 	const JsonValue *msgs_v = j.find("messages");
 	if (!msgs_v || !msgs_v->is_array() || msgs_v->as_array().empty()) {
@@ -1228,6 +1259,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	const bool split_reason   = reasoning_enabled_for_model() && enable_thinking;
 
 	ReasoningStreamParser rparser(split_reason, false);
+	Utf8StreamBuffer utf8_buf;
 	std::string full_reasoning;
 	std::string full_content;
 	bool sent_role = false;
@@ -1277,11 +1309,15 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 			sse.ok = false;
 			return;
 		}
-		ReasoningDelta d = rparser.feed(piece);
 		if (stream) {
-			if (!d.reasoning.empty() || !d.content.empty())
-				send_sse_delta(d.reasoning, d.content, nullptr, nullptr);
+			std::string safe = utf8_buf.feed(piece);
+			if (!safe.empty()) {
+				ReasoningDelta d = rparser.feed(safe);
+				if (!d.reasoning.empty() || !d.content.empty())
+					send_sse_delta(d.reasoning, d.content, nullptr, nullptr);
+			}
 		} else {
+			ReasoningDelta d = rparser.feed(piece);
 			full_reasoning.append(d.reasoning);
 			full_content.append(d.content);
 		}
@@ -1305,7 +1341,18 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		return;
 	}
 
-	ReasoningDelta tail = rparser.finish();
+	ReasoningDelta tail;
+	if (stream) {
+		std::string u8_rem = utf8_buf.finish();
+		if (!u8_rem.empty()) {
+			ReasoningDelta d = rparser.feed(u8_rem);
+			tail.reasoning.append(d.reasoning);
+			tail.content.append(d.content);
+		}
+	}
+	ReasoningDelta fin = rparser.finish();
+	tail.reasoning.append(fin.reasoning);
+	tail.content.append(fin.content);
 	const char *finish_reason = compute_finish_reason(job->req, job->stats, engine_.tokenizer());
 	JsonValue usage = build_usage_json(job->stats);
 
@@ -1349,17 +1396,9 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 
 void CinderServer::handle_completions(int fd, const std::string &body)
 {
-	if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
-		return;
-	}
-
 	JsonValue j;
-	std::string perr;
-	if (json_parse(body, j, &perr) != 0 || !j.is_object()) {
-		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+	if (!parse_ready_json_request(fd, body, j))
 		return;
-	}
 
 	const JsonValue *pv = j.find("prompt");
 	if (!pv || !pv->is_string() || pv->as_string().empty()) {
@@ -1398,6 +1437,7 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 
+	Utf8StreamBuffer utf8_buf;
 	std::string full_text = echo ? prompt_text : "";
 	bool echo_sent = false;
 	SseStream sse{fd, cancel_flag};
@@ -1440,8 +1480,9 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 				echo_sent = true;
 				send_sse_text(prompt_text, nullptr, nullptr);
 			}
-			if (!piece.empty())
-				send_sse_text(piece, nullptr, nullptr);
+			std::string safe = utf8_buf.feed(piece);
+			if (!safe.empty())
+				send_sse_text(safe, nullptr, nullptr);
 		} else {
 			full_text.append(piece);
 		}
@@ -1473,6 +1514,9 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 			echo_sent = true;
 			send_sse_text(prompt_text, nullptr, nullptr);
 		}
+		std::string u8_rem = utf8_buf.finish();
+		if (!u8_rem.empty())
+			send_sse_text(u8_rem, nullptr, nullptr);
 		send_sse_text("", finish_reason, nullptr);
 		if (include_usage)
 			send_sse_text("", nullptr, &usage);
