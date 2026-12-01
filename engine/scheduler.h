@@ -109,7 +109,7 @@ struct EngineOptions {
 	size_t      prefix_cache_mb    = 4096u; /* host RAM cap in MiB */
 
 	/* Stage 2b.3b Continuous batching options */
-	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..16 = continuous batching */
+	uint32_t    max_batch_size     = 1u;    /* 1 = single-request FIFO; 2..kMaxBatchSlots = continuous batching */
 
 	/* HIP paths */
 	std::string hip_lib_path;

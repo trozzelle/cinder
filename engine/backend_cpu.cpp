@@ -631,12 +631,6 @@ public:
 			return -EINVAL;
 
 		clear_weights();
-		slot_states_.clear();
-		slot_ple_tok_hist_.clear();
-		max_seq_len_ = 0u;
-		max_slots_   = 0u;
-		recurrent_history_enabled_ = false;
-		recurrent_history_slots_   = 0u;
 
 		cfg_          = cfg;
 		layer_start_  = layer_start;
@@ -773,25 +767,25 @@ public:
 			return -EINVAL;
 
 		max_seq_len_ = max_seq_len;
-		max_slots_   = max_slots;
 		slot_states_.clear();
-		slot_states_.resize(max_slots_);
+		slot_states_.resize(max_slots);
 		slot_ple_tok_hist_.clear();
-		slot_ple_tok_hist_.resize(max_slots_);
+		slot_ple_tok_hist_.resize(max_slots);
 
 		const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
-		for (uint32_t s = 0u; s < max_slots_; s++) {
+		for (uint32_t s = 0u; s < max_slots; s++) {
 			slot_states_[s].resize(layers_.size());
 			if (!experts_only_ && cfg_.has_ple())
 				slot_ple_tok_hist_[s].assign(max_seq_len_, fill_tok);
 			if (!experts_only_) {
 				for (size_t idx = 0; idx < layers_.size(); idx++)
-					alloc_layer_state(layers_[idx], slot_states_[s][idx], max_seq_len_);
+					alloc_layer_state(layers_[idx], slot_states_[s][idx],
+							  max_seq_len_, s == 0u);
 			}
 		}
 
 		if (has_mtp_)
-			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_);
+			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_, false);
 
 		if (recurrent_history_enabled_ && recurrent_history_slots_ > 0u)
 			(void)set_recurrent_history_mode(true, recurrent_history_slots_);
@@ -799,7 +793,10 @@ public:
 		return 0;
 	}
 
-	uint32_t max_slots() const override { return max_slots_ > 0u ? max_slots_ : 1u; }
+	uint32_t max_slots() const override
+	{
+		return slot_states_.empty() ? 1u : static_cast<uint32_t>(slot_states_.size());
+	}
 
 	void reset_slot(uint32_t slot_id) override
 	{
@@ -812,26 +809,16 @@ public:
 		}
 		for (auto &st : slot_states_[slot_id])
 			reset_layer_state(st);
-		if (slot_id == 0u) {
-			if (has_mtp_)
-				reset_layer_state(mtp_state_);
-			h_nextn_.clear();
-			h_nextn_tokens_ = 0u;
-			mtp_h_nextn_.clear();
-		}
+		if (slot_id == 0u)
+			reset_mtp_state();
 	}
 
 	void reset_state() override
 	{
 		for (uint32_t s = 0u; s < slot_states_.size(); s++)
 			reset_slot(s);
-		if (slot_states_.empty()) {
-			if (has_mtp_)
-				reset_layer_state(mtp_state_);
-			h_nextn_.clear();
-			h_nextn_tokens_ = 0u;
-			mtp_h_nextn_.clear();
-		}
+		if (slot_states_.empty())
+			reset_mtp_state();
 	}
 
 	int snapshot_recurrent_state() override
@@ -874,7 +861,7 @@ public:
 			return -EINVAL;
 		recurrent_history_enabled_ = enabled;
 		recurrent_history_slots_   = enabled ? max_slots : 0u;
-		if (slot_states_.empty())
+		if (slot_states_.empty() || slot_states_[0].size() != layers_.size())
 			return 0;
 
 		auto &st0 = slot_states_[0];
@@ -901,7 +888,8 @@ public:
 
 	int commit_recurrent_slot(uint32_t slot_idx) override
 	{
-		if (!recurrent_history_enabled_ || slot_idx >= recurrent_history_slots_ || slot_states_.empty())
+		if (!recurrent_history_enabled_ || slot_idx >= recurrent_history_slots_ ||
+		    slot_states_.empty() || slot_states_[0].size() != layers_.size())
 			return -EINVAL;
 
 		auto &st0 = slot_states_[0];
@@ -933,9 +921,13 @@ public:
 				uint32_t pos,
 				uint32_t n_tokens) override
 	{
-		if (!cfg_.has_ple() || experts_only_ || n_tokens == 0u)
+		if (n_tokens == 0u)
 			return 0;
-		if (!token_ids || slot_id >= slot_ple_tok_hist_.size())
+		if (!token_ids)
+			return -EINVAL;
+		if (!cfg_.has_ple() || experts_only_)
+			return 0;
+		if (slot_id >= slot_ple_tok_hist_.size())
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
@@ -952,10 +944,15 @@ public:
 				   const int32_t *token_ids,
 				   uint32_t n_items) override
 	{
-		if (!cfg_.has_ple() || experts_only_ || n_items == 0u)
+		if (n_items == 0u)
 			return 0;
 		if (!items || !token_ids)
 			return -EINVAL;
+		if (!cfg_.has_ple() || experts_only_ || slot_ple_tok_hist_.empty())
+			return 0;
+		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, false);
+		if (vrc != 0)
+			return vrc;
 		for (uint32_t i = 0u; i < n_items; i++) {
 			int rc = set_ple_tokens_slot(items[i].slot_id, &token_ids[i], items[i].pos, 1u);
 			if (rc != 0)
@@ -1026,67 +1023,12 @@ public:
 
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			const auto &lw = layers_[idx];
-			auto &st = slot_states_[slot_id][idx];
-
-			if (lw.has_ple) {
-				int rc = run_ple(lw, st, slot_ple_tok_hist_[slot_id],
-						 hidden_.data(), pos, n_tokens);
-				if (rc != 0)
-					return rc;
-			}
-
-			/* Pre-attention norm / mHC mix */
-			if (lw.uses_mhc) {
-				inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-				run_hc_mix(hidden_.data(), lw.hc_attn, n_tokens,
-					   x_norm.data(), inject.data());
-			} else {
-				rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
-					     n_tokens, d, cfg_.rms_eps);
-			}
-
-			if (lw.kind == LayerKind::FullAttention) {
-				int rc = run_full_attention(lw, st, x_norm.data(), pos, n_tokens,
-							    block_out.data());
-				if (rc != 0)
-					return rc;
-			} else {
-				int rc = run_linear_attention(lw, st, x_norm.data(), n_tokens,
-							      block_out.data());
-				if (rc != 0)
-					return rc;
-			}
-
-			if (lw.uses_mhc) {
-				run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
-			} else {
-				for (size_t i = 0; i < block_out.size(); i++)
-					hidden_[i] += block_out[i];
-			}
-
-			/* Pre-FFN norm / mHC mix */
-			if (lw.uses_mhc) {
-				inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-				run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
-					   x_norm.data(), inject.data());
-			} else {
-				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
-					     n_tokens, d, cfg_.rms_eps);
-			}
-
-			if (lw.is_moe) {
-				run_moe_ffn(lw, x_norm.data(), n_tokens, exp_start_, exp_end_, block_out.data());
-			} else {
-				run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
-			}
-
-			if (lw.uses_mhc) {
-				run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
-			} else {
-				for (size_t i = 0; i < block_out.size(); i++)
-					hidden_[i] += block_out[i];
-			}
+			int rc = run_layer_attn_slot(idx, slot_id, pos, n_tokens,
+						     x_norm, block_out, inject);
+			if (rc != 0)
+				return rc;
+			run_layer_post_attn_and_ffn(layers_[idx], n_tokens,
+						    x_norm, block_out, inject);
 		}
 
 		return 0;
@@ -1099,13 +1041,16 @@ public:
 	{
 		if (n_items == 0u)
 			return 0;
-		if (experts_only_ || !items)
+		if (experts_only_ || slot_states_.empty())
 			return -EINVAL;
 		if (layer_start < layer_start_ || layer_end > layer_end_ ||
 		    layer_start > layer_end)
 			return -EINVAL;
+		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		if (vrc != 0)
+			return vrc;
 		for (uint32_t i = 0u; i < n_items; i++) {
-			if (items[i].slot_id >= slot_states_.size() || items[i].pos >= max_seq_len_)
+			if (slot_states_[items[i].slot_id].size() != layers_.size())
 				return -EINVAL;
 		}
 		const uint32_t d = cfg_.d_model;
@@ -1116,71 +1061,17 @@ public:
 		std::vector<float> x_norm(static_cast<size_t>(n_items) * d);
 		std::vector<float> block_out(static_cast<size_t>(n_items) * d);
 		std::vector<float> inject;
+		if (layer_start < layer_end)
+			h_nextn_tokens_ = 0u;
 
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			const auto &lw = layers_[idx];
-
-			if (lw.has_ple) {
-				for (uint32_t i = 0u; i < n_items; i++) {
-					const uint32_t sid = items[i].slot_id;
-					int rc = run_ple(lw, slot_states_[sid][idx],
-							 slot_ple_tok_hist_[sid],
-							 hidden_.data() + static_cast<size_t>(i) * res_dim,
-							 items[i].pos, 1u);
-					if (rc != 0)
-						return rc;
-				}
-			}
-
-			if (lw.uses_mhc) {
-				inject.resize(static_cast<size_t>(n_items) * cfg_.hc_mult);
-				run_hc_mix(hidden_.data(), lw.hc_attn, n_items,
-					   x_norm.data(), inject.data());
-			} else {
-				rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
-					     n_items, d, cfg_.rms_eps);
-			}
-
-			for (uint32_t i = 0u; i < n_items; i++) {
-				const uint32_t sid = items[i].slot_id;
-				auto &st = slot_states_[sid][idx];
-				const float *xi = x_norm.data() + static_cast<size_t>(i) * d;
-				float *oi = block_out.data() + static_cast<size_t>(i) * d;
-				int rc = (lw.kind == LayerKind::FullAttention)
-					? run_full_attention(lw, st, xi, items[i].pos, 1u, oi)
-					: run_linear_attention(lw, st, xi, 1u, oi);
-				if (rc != 0)
-					return rc;
-			}
-
-			if (lw.uses_mhc) {
-				run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_items);
-			} else {
-				for (size_t i = 0; i < block_out.size(); i++)
-					hidden_[i] += block_out[i];
-			}
-
-			if (lw.uses_mhc) {
-				inject.resize(static_cast<size_t>(n_items) * cfg_.hc_mult);
-				run_hc_mix(hidden_.data(), lw.hc_ffn, n_items,
-					   x_norm.data(), inject.data());
-			} else {
-				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
-					     n_items, d, cfg_.rms_eps);
-			}
-
-			if (lw.is_moe)
-				run_moe_ffn(lw, x_norm.data(), n_items, exp_start_, exp_end_, block_out.data());
-			else
-				run_swiglu_ffn(lw, x_norm.data(), n_items, block_out.data());
-
-			if (lw.uses_mhc) {
-				run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_items);
-			} else {
-				for (size_t i = 0; i < block_out.size(); i++)
-					hidden_[i] += block_out[i];
-			}
+			int rc = run_layer_attn_batched(idx, items, n_items,
+							x_norm, block_out, inject);
+			if (rc != 0)
+				return rc;
+			run_layer_post_attn_and_ffn(layers_[idx], n_items,
+						    x_norm, block_out, inject);
 		}
 
 		return 0;
@@ -1512,13 +1403,58 @@ public:
 			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy);
 		if (vrc != 0)
 			return vrc;
-		reset_slot(slot_id);
-		if (experts_only_)
+		if (experts_only_) {
+			reset_slot(slot_id);
 			return 0;
+		}
+
+		auto &sstates = slot_states_[slot_id];
+		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+
+		/* Pre-validate exact required payload byte length before mutating slot state */
+		size_t check_off = sizeof(hdr);
+		auto check_avail = [&](size_t stored_bytes) -> bool {
+			if (stored_bytes > snap.payload.size() - check_off)
+				return false;
+			check_off += stored_bytes;
+			return true;
+		};
+		for (size_t i = 0; i < layers_.size(); i++) {
+			const auto &lw = layers_[i];
+			const auto &st = sstates[i];
+			if (lw.kind == LayerKind::FullAttention) {
+				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+				if (!check_avail(stored_kv) || !check_avail(stored_kv))
+					return -EINVAL;
+				if (lw.has_qsa && !st.idx_k_raw.empty()) {
+					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					if (!check_avail(stored_idx))
+						return -EINVAL;
+				}
+			} else {
+				const size_t conv_b = st.conv_state.size() * sizeof(float);
+				const size_t s_b    = st.delta_s.size() * sizeof(float);
+				if (!check_avail(conv_b) || !check_avail(s_b))
+					return -EINVAL;
+			}
+			if (lw.has_ple && !st.ple_conv_state.empty()) {
+				const size_t ple_b = st.ple_conv_state.size() * sizeof(float);
+				if (!check_avail(ple_b))
+					return -EINVAL;
+			}
+		}
+		if (has_mtp_ && hdr.mtp_seq_len > 0u) {
+			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+			if (!check_avail(stored_kv) || !check_avail(stored_kv))
+				return -EINVAL;
+		}
+
+		reset_slot(slot_id);
 
 		size_t off = sizeof(hdr);
 		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
-			if (off + stored_bytes > snap.payload.size())
+			if (stored_bytes > snap.payload.size() - off)
 				return false;
 			if (copy_bytes > 0u && dst)
 				std::memcpy(dst, snap.payload.data() + off, copy_bytes);
@@ -1526,8 +1462,6 @@ public:
 			return true;
 		};
 
-		auto &sstates = slot_states_[slot_id];
-		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 		for (size_t i = 0; i < layers_.size(); i++) {
 			const auto &lw = layers_[i];
 			auto &st = sstates[i];
@@ -1613,53 +1547,57 @@ public:
 					   bool wire_f32,
 					   uint32_t *out_remote_active) override
 	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		auto disarm = [&]() {
+			split_layer_    = 0xFFFFFFFFu;
+			split_n_tokens_ = 0u;
+		};
 		if (experts_only_ || !shared || !out_remote_active || n_tokens == 0u ||
-		    slot_id >= slot_states_.size())
+		    slot_id >= slot_states_.size()) {
+			disarm();
 			return -EINVAL;
-		if (layer < layer_start_ || layer >= layer_end_)
+		}
+		if (layer < layer_start_ || layer >= layer_end_ ||
+		    slot_states_[slot_id].size() != layers_.size()) {
+			disarm();
 			return -EINVAL;
-		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+		}
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos) {
+			disarm();
 			return -EINVAL;
+		}
 
 		const size_t idx = layer - layer_start_;
 		const auto &lw = layers_[idx];
-		auto &st = slot_states_[slot_id][idx];
-		if (!lw.is_moe)
+		if (!lw.is_moe) {
+			disarm();
 			return -EINVAL;
+		}
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t res_dim = cfg_.residual_dim();
-		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim) {
+			disarm();
 			return -EINVAL;
+		}
 
-		if (lw.has_ple) {
-			h_nextn_tokens_ = 0u;
-			int rc = run_ple(lw, st, slot_ple_tok_hist_[slot_id],
-					 hidden_.data(), pos, n_tokens);
-			if (rc != 0)
-				return rc;
+		struct cinder_metal_buf_info info;
+		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
+		if (vrc != 0) {
+			disarm();
+			return vrc;
 		}
 
 		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
 		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
 		std::vector<float> attn_inject;
 
-		if (lw.uses_mhc) {
-			attn_inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_attn, n_tokens,
-				   x_norm.data(), attn_inject.data());
-		} else {
-			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
-				     n_tokens, d, cfg_.rms_eps);
-		}
-
-		int rc = 0;
-		if (lw.kind == LayerKind::FullAttention)
-			rc = run_full_attention(lw, st, x_norm.data(), pos, n_tokens, block_out.data());
-		else
-			rc = run_linear_attention(lw, st, x_norm.data(), n_tokens, block_out.data());
-		if (rc != 0)
+		int rc = run_layer_attn_slot(idx, slot_id, pos, n_tokens, x_norm, block_out, attn_inject);
+		if (rc != 0) {
+			disarm();
 			return rc;
+		}
 
 		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_tokens,
 					      remote_exp_start, remote_exp_end, shared,
@@ -1677,158 +1615,68 @@ public:
 					      bool wire_f32,
 					      uint32_t *out_remote_active) override
 	{
-		if (n_items == 0u) {
-			if (out_remote_active)
-				*out_remote_active = 0u;
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		if (n_items == 0u)
 			return 0;
+		auto disarm = [&]() {
+			split_layer_    = 0xFFFFFFFFu;
+			split_n_tokens_ = 0u;
+		};
+		if (experts_only_ || !shared || !out_remote_active || slot_states_.empty()) {
+			disarm();
+			return -EINVAL;
 		}
-		if (experts_only_ || !items || !shared || !out_remote_active)
+		if (layer < layer_start_ || layer >= layer_end_) {
+			disarm();
 			return -EINVAL;
-		if (layer < layer_start_ || layer >= layer_end_)
-			return -EINVAL;
+		}
+		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		if (vrc != 0) {
+			disarm();
+			return vrc;
+		}
 		for (uint32_t i = 0u; i < n_items; i++) {
-			if (items[i].slot_id >= slot_states_.size() || items[i].pos >= max_seq_len_)
+			if (slot_states_[items[i].slot_id].size() != layers_.size()) {
+				disarm();
 				return -EINVAL;
+			}
 		}
 
 		const size_t idx = layer - layer_start_;
 		const auto &lw = layers_[idx];
-		if (!lw.is_moe)
+		if (!lw.is_moe) {
+			disarm();
 			return -EINVAL;
+		}
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t res_dim = cfg_.residual_dim();
-		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim)
+		if (hidden_.size() < static_cast<size_t>(n_items) * res_dim) {
+			disarm();
 			return -EINVAL;
+		}
 
-		if (lw.has_ple) {
-			for (uint32_t i = 0u; i < n_items; i++) {
-				const uint32_t sid = items[i].slot_id;
-				int rc = run_ple(lw, slot_states_[sid][idx],
-						 slot_ple_tok_hist_[sid],
-						 hidden_.data() + static_cast<size_t>(i) * res_dim,
-						 items[i].pos, 1u);
-				if (rc != 0)
-					return rc;
-			}
+		struct cinder_metal_buf_info info;
+		vrc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
+		if (vrc != 0) {
+			disarm();
+			return vrc;
 		}
 
 		std::vector<float> x_norm(static_cast<size_t>(n_items) * d);
 		std::vector<float> block_out(static_cast<size_t>(n_items) * d);
 		std::vector<float> attn_inject;
 
-		if (lw.uses_mhc) {
-			attn_inject.resize(static_cast<size_t>(n_items) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_attn, n_items,
-				   x_norm.data(), attn_inject.data());
-		} else {
-			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
-				     n_items, d, cfg_.rms_eps);
-		}
-
-		for (uint32_t i = 0u; i < n_items; i++) {
-			const uint32_t sid = items[i].slot_id;
-			auto &st = slot_states_[sid][idx];
-			const float *xi = x_norm.data() + static_cast<size_t>(i) * d;
-			float *oi = block_out.data() + static_cast<size_t>(i) * d;
-			int rc = (lw.kind == LayerKind::FullAttention)
-				? run_full_attention(lw, st, xi, items[i].pos, 1u, oi)
-				: run_linear_attention(lw, st, xi, 1u, oi);
-			if (rc != 0)
-				return rc;
+		int rc = run_layer_attn_batched(idx, items, n_items, x_norm, block_out, attn_inject);
+		if (rc != 0) {
+			disarm();
+			return rc;
 		}
 
 		return finish_split_moe_route(layer, lw, block_out, attn_inject, n_items,
 					      remote_exp_start, remote_exp_end, shared,
 					      in_offset, route_offset, wire_f32, out_remote_active);
-	}
-
-	int finish_split_moe_route(uint32_t layer,
-				   const CpuLayerWeights &lw,
-				   const std::vector<float> &block_out,
-				   const std::vector<float> &attn_inject,
-				   uint32_t n_tokens,
-				   uint32_t remote_exp_start,
-				   uint32_t remote_exp_end,
-				   cinder_metal_buf_t *shared,
-				   size_t in_offset,
-				   size_t route_offset,
-				   bool wire_f32,
-				   uint32_t *out_remote_active)
-	{
-		const uint32_t d = cfg_.d_model;
-		int rc = 0;
-
-		if (lw.uses_mhc) {
-			run_hc_combine(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
-		} else {
-			for (size_t i = 0; i < block_out.size(); i++)
-				hidden_[i] += block_out[i];
-		}
-		h_nextn_tokens_ = 0u;
-
-		/* Pre-FFN norm / mHC mix saved for local + remote experts */
-		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
-		if (lw.uses_mhc) {
-			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
-				   split_x_norm_.data(), split_ffn_inject_.data());
-		} else {
-			split_ffn_inject_.clear();
-			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
-				     n_tokens, d, cfg_.rms_eps);
-		}
-
-		/* Router top-K */
-		const uint32_t top_k = cfg_.n_experts_used;
-		run_moe_router(lw, split_x_norm_.data(), n_tokens, split_exp_ids_, split_exp_weights_);
-
-		uint32_t remote_active = 0u;
-		for (int32_t eid : split_exp_ids_) {
-			if (eid >= 0 &&
-			    static_cast<uint32_t>(eid) >= remote_exp_start &&
-			    static_cast<uint32_t>(eid) < remote_exp_end) {
-				remote_active++;
-			}
-		}
-
-		*out_remote_active = remote_active;
-		split_layer_       = layer;
-		split_n_tokens_    = n_tokens;
-
-		if (remote_active > 0u) {
-			struct cinder_metal_buf_info info;
-			rc = cinder_metal_buf_get_info(shared, &info);
-			if (rc != 0 || !info.cpu_ptr)
-				return rc != 0 ? rc : -EIO;
-
-			const size_t in_elems = static_cast<size_t>(n_tokens) * d;
-			const size_t in_bytes = in_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
-			const size_t route_entries = static_cast<size_t>(n_tokens) * top_k;
-			const size_t route_bytes = sizeof(MoeRouteHeader) +
-						   route_entries * (sizeof(int32_t) + sizeof(float));
-			if (in_offset > info.size || in_bytes > info.size - in_offset ||
-			    route_offset > info.size || route_bytes > info.size - route_offset)
-				return -EINVAL;
-
-			auto *base = static_cast<uint8_t *>(info.cpu_ptr);
-			write_floats_wire(base + in_offset, split_x_norm_.data(), in_elems, wire_f32);
-
-			MoeRouteHeader hdr{};
-			hdr.n_tokens        = n_tokens;
-			hdr.top_k           = top_k;
-			hdr.n_active_remote = remote_active;
-			hdr.reserved        = 0u;
-
-			uint8_t *rp = base + route_offset;
-			std::memcpy(rp, &hdr, sizeof(hdr));
-			rp += sizeof(hdr);
-			std::memcpy(rp, split_exp_ids_.data(), route_entries * sizeof(int32_t));
-			rp += route_entries * sizeof(int32_t);
-			std::memcpy(rp, split_exp_weights_.data(), route_entries * sizeof(float));
-		}
-
-		return 0;
 	}
 
 	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
@@ -2258,6 +2106,241 @@ public:
 	int sync() override { return 0; }
 
 private:
+	void reset_mtp_state()
+	{
+		if (has_mtp_)
+			reset_layer_state(mtp_state_);
+		h_nextn_.clear();
+		h_nextn_tokens_ = 0u;
+		mtp_h_nextn_.clear();
+	}
+
+	int run_layer_attn_slot(size_t idx,
+				uint32_t slot_id,
+				uint32_t pos,
+				uint32_t n_tokens,
+				std::vector<float> &x_norm,
+				std::vector<float> &block_out,
+				std::vector<float> &attn_inject)
+	{
+		const auto &lw = layers_[idx];
+		auto &st = slot_states_[slot_id][idx];
+		const uint32_t d = cfg_.d_model;
+		const bool record_history = recurrent_history_enabled_ && (slot_id == 0u);
+
+		if (lw.has_ple) {
+			int rc = run_ple(lw, st, slot_ple_tok_hist_[slot_id],
+					 hidden_.data(), pos, n_tokens, record_history);
+			if (rc != 0)
+				return rc;
+		}
+
+		if (lw.uses_mhc) {
+			attn_inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+			run_hc_mix(hidden_.data(), lw.hc_attn, n_tokens,
+				   x_norm.data(), attn_inject.data());
+		} else {
+			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		if (lw.kind == LayerKind::FullAttention)
+			return run_full_attention(lw, st, x_norm.data(), pos, n_tokens, block_out.data());
+		return run_linear_attention(lw, st, x_norm.data(), n_tokens,
+					    block_out.data(), record_history);
+	}
+
+	int run_layer_attn_batched(size_t idx,
+				   const BatchItem *items,
+				   uint32_t n_items,
+				   std::vector<float> &x_norm,
+				   std::vector<float> &block_out,
+				   std::vector<float> &attn_inject)
+	{
+		const auto &lw = layers_[idx];
+		const uint32_t d = cfg_.d_model;
+		const uint32_t res_dim = cfg_.residual_dim();
+
+		if (lw.has_ple) {
+			for (uint32_t i = 0u; i < n_items; i++) {
+				const uint32_t sid = items[i].slot_id;
+				int rc = run_ple(lw, slot_states_[sid][idx],
+						 slot_ple_tok_hist_[sid],
+						 hidden_.data() + static_cast<size_t>(i) * res_dim,
+						 items[i].pos, 1u, false);
+				if (rc != 0)
+					return rc;
+			}
+		}
+
+		if (lw.uses_mhc) {
+			attn_inject.resize(static_cast<size_t>(n_items) * cfg_.hc_mult);
+			run_hc_mix(hidden_.data(), lw.hc_attn, n_items,
+				   x_norm.data(), attn_inject.data());
+		} else {
+			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
+				     n_items, d, cfg_.rms_eps);
+		}
+
+		for (uint32_t i = 0u; i < n_items; i++) {
+			const uint32_t sid = items[i].slot_id;
+			auto &st = slot_states_[sid][idx];
+			const float *xi = x_norm.data() + static_cast<size_t>(i) * d;
+			float *oi = block_out.data() + static_cast<size_t>(i) * d;
+			int rc = (lw.kind == LayerKind::FullAttention)
+				? run_full_attention(lw, st, xi, items[i].pos, 1u, oi)
+				: run_linear_attention(lw, st, xi, 1u, oi, false);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	void run_layer_post_attn_and_ffn(const CpuLayerWeights &lw,
+					 uint32_t n_tokens,
+					 std::vector<float> &x_norm,
+					 std::vector<float> &block_out,
+					 std::vector<float> &inject)
+	{
+		const uint32_t d = cfg_.d_model;
+		if (lw.uses_mhc) {
+			run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < block_out.size(); i++)
+				hidden_[i] += block_out[i];
+		}
+
+		if (lw.uses_mhc) {
+			inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+			run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
+				   x_norm.data(), inject.data());
+		} else {
+			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		if (lw.is_moe)
+			run_moe_ffn(lw, x_norm.data(), n_tokens, exp_start_, exp_end_, block_out.data());
+		else
+			run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
+
+		if (lw.uses_mhc) {
+			run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < block_out.size(); i++)
+				hidden_[i] += block_out[i];
+		}
+	}
+
+	int validate_split_moe_shared(cinder_metal_buf_t *shared,
+				      uint32_t n_tokens,
+				      size_t in_offset,
+				      size_t route_offset,
+				      bool wire_f32,
+				      struct cinder_metal_buf_info &info) const
+	{
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		const size_t in_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t in_bytes = in_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		const size_t route_entries = static_cast<size_t>(n_tokens) * cfg_.n_experts_used;
+		const size_t route_bytes = sizeof(MoeRouteHeader) +
+					   route_entries * (sizeof(int32_t) + sizeof(float));
+		if (in_offset > info.size || in_bytes > info.size - in_offset ||
+		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if (wire_f32 && (in_offset & 3u) != 0u)
+			return -EINVAL;
+		if (!wire_f32 && (in_offset & 1u) != 0u)
+			return -EINVAL;
+		return 0;
+	}
+
+	int finish_split_moe_route(uint32_t layer,
+				   const CpuLayerWeights &lw,
+				   const std::vector<float> &block_out,
+				   const std::vector<float> &attn_inject,
+				   uint32_t n_tokens,
+				   uint32_t remote_exp_start,
+				   uint32_t remote_exp_end,
+				   cinder_metal_buf_t *shared,
+				   size_t in_offset,
+				   size_t route_offset,
+				   bool wire_f32,
+				   uint32_t *out_remote_active)
+	{
+		const uint32_t d = cfg_.d_model;
+		struct cinder_metal_buf_info info;
+		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
+		if (vrc != 0) {
+			if (out_remote_active)
+				*out_remote_active = 0u;
+			split_layer_    = 0xFFFFFFFFu;
+			split_n_tokens_ = 0u;
+			return vrc;
+		}
+
+		if (lw.uses_mhc) {
+			run_hc_combine(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < block_out.size(); i++)
+				hidden_[i] += block_out[i];
+		}
+		h_nextn_tokens_ = 0u;
+
+		/* Pre-FFN norm / mHC mix saved for local + remote experts */
+		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
+		if (lw.uses_mhc) {
+			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+			run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
+				   split_x_norm_.data(), split_ffn_inject_.data());
+		} else {
+			split_ffn_inject_.clear();
+			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		/* Router top-K */
+		const uint32_t top_k = cfg_.n_experts_used;
+		run_moe_router(lw, split_x_norm_.data(), n_tokens, split_exp_ids_, split_exp_weights_);
+
+		uint32_t remote_active = 0u;
+		for (int32_t eid : split_exp_ids_) {
+			if (eid >= 0 &&
+			    static_cast<uint32_t>(eid) >= remote_exp_start &&
+			    static_cast<uint32_t>(eid) < remote_exp_end) {
+				remote_active++;
+			}
+		}
+
+		if (remote_active > 0u) {
+			const size_t in_elems = static_cast<size_t>(n_tokens) * d;
+			const size_t route_entries = static_cast<size_t>(n_tokens) * top_k;
+			auto *base = static_cast<uint8_t *>(info.cpu_ptr);
+			write_floats_wire(base + in_offset, split_x_norm_.data(), in_elems, wire_f32);
+
+			MoeRouteHeader hdr{};
+			hdr.n_tokens        = n_tokens;
+			hdr.top_k           = top_k;
+			hdr.n_active_remote = remote_active;
+			hdr.reserved        = 0u;
+
+			uint8_t *rp = base + route_offset;
+			std::memcpy(rp, &hdr, sizeof(hdr));
+			rp += sizeof(hdr);
+			std::memcpy(rp, split_exp_ids_.data(), route_entries * sizeof(int32_t));
+			rp += route_entries * sizeof(int32_t);
+			std::memcpy(rp, split_exp_weights_.data(), route_entries * sizeof(float));
+		}
+
+		*out_remote_active = remote_active;
+		split_layer_       = layer;
+		split_n_tokens_    = n_tokens;
+		return 0;
+	}
+
 	void clear_weights()
 	{
 		token_embd_ = TensorView{};
@@ -2272,7 +2355,6 @@ private:
 		materialized_views_.clear();
 		resolved_cache_.clear();
 		max_seq_len_  = 0u;
-		max_slots_    = 0u;
 		layer_start_  = 0u;
 		layer_end_    = 0u;
 		experts_only_ = false;
@@ -2282,6 +2364,8 @@ private:
 		has_head_     = false;
 		has_ple_embd_ = false;
 		ple_scale_    = 1.0f;
+		split_layer_    = 0xFFFFFFFFu;
+		split_n_tokens_ = 0u;
 		has_mtp_      = false;
 		mtp_has_hc_head_ = false;
 		mtp_enorm_w_.clear();
@@ -2909,7 +2993,10 @@ private:
 		return 0;
 	}
 
-	void alloc_layer_state(const CpuLayerWeights &lw, CpuLayerState &st, uint32_t max_seq) const
+	void alloc_layer_state(const CpuLayerWeights &lw,
+			       CpuLayerState &st,
+			       uint32_t max_seq,
+			       bool alloc_snapshots) const
 	{
 		if (lw.kind == LayerKind::FullAttention) {
 			const size_t kv_elems = static_cast<size_t>(max_seq) *
@@ -2930,8 +3017,13 @@ private:
 					       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
 			st.conv_state.assign(conv_elems, 0.0f);
 			st.delta_s.assign(s_elems, 0.0f);
-			st.snap_conv_state.assign(conv_elems, 0.0f);
-			st.snap_delta_s.assign(s_elems, 0.0f);
+			if (alloc_snapshots) {
+				st.snap_conv_state.assign(conv_elems, 0.0f);
+				st.snap_delta_s.assign(s_elems, 0.0f);
+			} else {
+				st.snap_conv_state.clear();
+				st.snap_delta_s.clear();
+			}
 		}
 
 		if (lw.has_ple) {
@@ -2941,7 +3033,10 @@ private:
 						: 0u;
 			const size_t ple_elems = static_cast<size_t>(cfg_.residual_dim()) * ple_hist;
 			st.ple_conv_state.assign(ple_elems, 0.0f);
-			st.snap_ple_conv_state.assign(ple_elems, 0.0f);
+			if (alloc_snapshots)
+				st.snap_ple_conv_state.assign(ple_elems, 0.0f);
+			else
+				st.snap_ple_conv_state.clear();
 		}
 		st.hist_ssm_cursor = 0u;
 		st.hist_ple_cursor = 0u;
@@ -3050,7 +3145,8 @@ private:
 		    const std::vector<int32_t> &tok_hist,
 		    float *hidden,
 		    uint32_t pos,
-		    uint32_t n_tokens) const
+		    uint32_t n_tokens,
+		    bool record_history) const
 	{
 		if (!has_ple_embd_ || pos > tok_hist.size() ||
 		    n_tokens > tok_hist.size() - pos)
@@ -3139,7 +3235,7 @@ private:
 				ct[ch] = silu_f32(acc);
 			}
 
-			if (recurrent_history_enabled_) {
+			if (record_history) {
 				const uint32_t slot = st.hist_ple_cursor;
 				if (slot < st.hist_ple_conv.size())
 					st.hist_ple_conv[slot] = st.ple_conv_state;
@@ -3415,7 +3511,8 @@ private:
 				 CpuLayerState &st,
 				 const float *x_norm,
 				 uint32_t n_tokens,
-				 float *out_proj) const
+				 float *out_proj,
+				 bool record_history) const
 	{
 		const uint32_t qkv_dim   = cfg_.ssm_qkv_dim;
 		const uint32_t inner_dim = cfg_.ssm_inner_dim;
@@ -3543,7 +3640,7 @@ private:
 			}
 
 			/* Save post-token recurrent snapshot into history ring */
-			if (recurrent_history_enabled_) {
+			if (record_history) {
 				const uint32_t slot = st.hist_ssm_cursor;
 				if (slot < st.hist_conv_state.size()) {
 					st.hist_conv_state[slot] = st.conv_state;
@@ -3754,7 +3851,6 @@ private:
 	uint32_t    exp_end_      = 0u;
 	bool        experts_only_ = false;
 	uint32_t    max_seq_len_  = 0u;
-	uint32_t    max_slots_    = 0u;
 	bool        has_embed_    = false;
 	bool        has_head_     = false;
 

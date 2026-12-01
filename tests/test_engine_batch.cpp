@@ -5,21 +5,23 @@
  *   - qwen3     (pure GQA FullAttention + RoPE)
  *   - qwen35    (hybrid Gated DeltaNet + gated FullAttention)
  *   - qwen35moe (hybrid GDN + FullAttention + routed top-K & shared MoE)
- *   - qwen4exp  (4-stream mHC + QSA sparse indexer + PLE + GDN + MoE)
- *   - Multi-slot StateSnapshot isolation & slot bounds validation
+ *   - qwen4exp  (2-stream mHC + QSA sparse indexer + PLE + GDN + MoE)
+ *   - Multi-slot expert-split MoE, chunked prefill on non-zero slots,
+ *     StateSnapshot isolation (including QSA kpool + PLE), negative/contract
+ *     validation, and ComputeBackend base-class defaults.
  */
 #include "backend.h"
 #include "gguf.h"
 #include "model_config.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -40,33 +42,92 @@ int g_fails = 0;
 	}                                                                 \
 } while (0)
 
+class ScopedTempFile {
+public:
+	explicit ScopedTempFile(std::string p) : path_(std::move(p)) {}
+	~ScopedTempFile()
+	{
+		if (!path_.empty())
+			unlink(path_.c_str());
+	}
+	ScopedTempFile(const ScopedTempFile &) = delete;
+	ScopedTempFile &operator=(const ScopedTempFile &) = delete;
+	const std::string &path() const { return path_; }
+
+private:
+	std::string path_;
+};
+
+class ScopedSharedBuf {
+public:
+	ScopedSharedBuf() = default;
+	~ScopedSharedBuf()
+	{
+		if (buf_)
+			(void)cinder_metal_buf_destroy(buf_);
+		if (mctx_)
+			cinder_metal_ctx_destroy(mctx_);
+	}
+	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
+	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
+
+	bool init(size_t min_bytes)
+	{
+		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+			return false;
+		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) +
+				    CINDER_METAL_PAGE_SIZE - 1u) /
+				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		void *raw = nullptr;
+		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+			return false;
+		std::memset(raw, 0, sz);
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+					  free_raw, nullptr, &buf_) != 0 || !buf_) {
+			std::free(raw);
+			return false;
+		}
+		size_ = sz;
+		return true;
+	}
+
+	cinder_metal_buf_t *buf() const { return buf_; }
+	size_t size() const { return size_; }
+
+private:
+	cinder_metal_ctx_t *mctx_ = nullptr;
+	cinder_metal_buf_t *buf_  = nullptr;
+	size_t              size_ = 0u;
+};
+
 class MiniGgufWriter {
 public:
 	void add_u32(const std::string &k, uint32_t v)
 	{
-		Kv e{k, 4u, {}, {}};
+		Kv e{k, static_cast<uint32_t>(GgufValType::Uint32), {}};
 		e.raw.resize(4u);
 		std::memcpy(e.raw.data(), &v, 4u);
 		kvs_.push_back(std::move(e));
 	}
 	void add_f32(const std::string &k, float v)
 	{
-		Kv e{k, 6u, {}, {}};
+		Kv e{k, static_cast<uint32_t>(GgufValType::Float32), {}};
 		e.raw.resize(4u);
 		std::memcpy(e.raw.data(), &v, 4u);
 		kvs_.push_back(std::move(e));
 	}
 	void add_str(const std::string &k, const std::string &s)
 	{
-		Kv e{k, 8u, {}, {}};
+		Kv e{k, static_cast<uint32_t>(GgufValType::String), {}};
 		append_u64(e.raw, s.size());
 		e.raw.insert(e.raw.end(), s.begin(), s.end());
 		kvs_.push_back(std::move(e));
 	}
 	void add_u32_arr(const std::string &k, const std::vector<uint32_t> &v)
 	{
-		Kv e{k, 9u, {}, {}};
-		append_u32(e.raw, 4u);
+		Kv e{k, static_cast<uint32_t>(GgufValType::Array), {}};
+		append_u32(e.raw, static_cast<uint32_t>(GgufValType::Uint32));
 		append_u64(e.raw, v.size());
 		for (uint32_t x : v)
 			append_u32(e.raw, x);
@@ -74,8 +135,8 @@ public:
 	}
 	void add_u64_arr(const std::string &k, const std::vector<uint64_t> &v)
 	{
-		Kv e{k, 9u, {}, {}};
-		append_u32(e.raw, 10u);
+		Kv e{k, static_cast<uint32_t>(GgufValType::Array), {}};
+		append_u32(e.raw, static_cast<uint32_t>(GgufValType::Uint64));
 		append_u64(e.raw, v.size());
 		for (uint64_t x : v)
 			append_u64(e.raw, x);
@@ -83,8 +144,8 @@ public:
 	}
 	void add_str_arr(const std::string &k, const std::vector<std::string> &v)
 	{
-		Kv e{k, 9u, {}, {}};
-		append_u32(e.raw, 8u);
+		Kv e{k, static_cast<uint32_t>(GgufValType::Array), {}};
+		append_u32(e.raw, static_cast<uint32_t>(GgufValType::String));
 		append_u64(e.raw, v.size());
 		for (const auto &s : v) {
 			append_u64(e.raw, s.size());
@@ -96,7 +157,8 @@ public:
 			    const std::vector<uint64_t> &dims,
 			    const std::vector<float> &vals)
 	{
-		T t{name, dims, 0u, std::vector<uint8_t>(vals.size() * 4u)};
+		T t{name, dims, static_cast<uint32_t>(GgmlType::F32),
+		    std::vector<uint8_t>(vals.size() * 4u)};
 		std::memcpy(t.bytes.data(), vals.data(), t.bytes.size());
 		tensors_.push_back(std::move(t));
 	}
@@ -149,7 +211,6 @@ private:
 		std::string          key;
 		uint32_t             vtype;
 		std::vector<uint8_t> raw;
-		std::vector<uint8_t> pad;
 	};
 	struct T {
 		std::string           name;
@@ -355,7 +416,8 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed)
 		}
 	}
 
-	std::string path = "/tmp/cinder_batch_test_" + a + "_" + std::to_string(getpid()) + ".gguf";
+	std::string path = "/tmp/cinder_batch_test_" + a + "_" +
+			   std::to_string(seed) + "_" + std::to_string(getpid()) + ".gguf";
 	if (!w.write(path))
 		std::abort();
 	return path;
@@ -364,11 +426,28 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed)
 int32_t argmax_row(const float *logits, uint32_t V)
 {
 	uint32_t best = 0u;
+	bool finite_ok = (V > 0u) && std::isfinite(logits[0]);
 	for (uint32_t i = 1u; i < V; i++) {
+		if (!std::isfinite(logits[i]))
+			finite_ok = false;
 		if (logits[i] > logits[best])
 			best = i;
 	}
+	if (!finite_ok) {
+		std::fprintf(stderr, "[FAIL] argmax_row encountered non-finite logit!\n");
+		g_fails++;
+	}
 	return static_cast<int32_t>(best);
+}
+
+bool compare_logits_finite(const float *a, const float *b, uint32_t V, float &max_err)
+{
+	for (uint32_t v = 0u; v < V; v++) {
+		if (!std::isfinite(a[v]) || !std::isfinite(b[v]))
+			return false;
+		max_err = std::max(max_err, std::fabs(a[v] - b[v]));
+	}
+	return true;
 }
 
 /* Run single-slot reference sequence: prefill prompt, then greedy decode n_steps, returning final logits */
@@ -417,15 +496,16 @@ void run_multislot_suite(const char *label,
 		{4, 9, 15, 22, 6},
 		{8, 19},
 		{5, 12, 17, 29},
-		{10, 21, 33, 41}, /* re-admitted into slot 2 after eviction */
+		{10, 21, 33, 41}, /* re-admitted into slot 2 mid-run while {0,1,3} remain active */
 	};
-	const uint32_t kSteps = 5u;
+	/* Prompts 0,1,3 run 6 steps; prompt 2 runs 3 steps then is evicted; prompt 4 runs 5 steps */
+	const uint32_t steps_per_req[5] = {6u, 6u, 3u, 6u, 5u};
 
 	/* 1. Compute single-slot references for all 5 prompts */
 	std::vector<std::vector<int32_t>> ref_gen(5);
 	std::vector<std::vector<float>>   ref_logits(5);
 	for (size_t i = 0; i < 5u; i++)
-		run_single_ref(ref_be, cfg, prompts[i], kSteps, ref_gen[i], ref_logits[i]);
+		run_single_ref(ref_be, cfg, prompts[i], steps_per_req[i], ref_gen[i], ref_logits[i]);
 
 	/* 2. Prefill slots 0..3 with prompts 0..3 via run_layer_range_slot */
 	batch_be.reset_state();
@@ -454,7 +534,7 @@ void run_multislot_suite(const char *label,
 	for (uint32_t s = 0u; s < 4u; s++)
 		prefill_slot(s, s);
 
-	/* 3. Batched decode for 2 steps, then evict slot 2 and re-admit prompt 4, then finish */
+	/* 3. Batched decode with permuted/sparse slot orders and true mid-run eviction/re-admission */
 	auto decode_active = [&](const std::vector<uint32_t> &active_slots) {
 		const uint32_t B = static_cast<uint32_t>(active_slots.size());
 		std::vector<int32_t>   toks(B);
@@ -481,127 +561,558 @@ void run_multislot_suite(const char *label,
 		}
 	};
 
-	/* Steps 1 & 2 on slots {0,1,2,3} */
+	/* Decode 2 steps across all 4 slots (identity then reversed order) -> prompt 2 completes 3 steps */
 	decode_active({0u, 1u, 2u, 3u});
-	decode_active({0u, 1u, 2u, 3u});
+	decode_active({3u, 2u, 1u, 0u});
 
-	/* Finish slot 2 (steps 3 & 4) alongside {0,1,3} */
-	decode_active({0u, 1u, 2u, 3u});
-	decode_active({0u, 1u, 2u, 3u});
+	/* Mid-run eviction of slot 2 while {0, 1, 3} remain mid-sequence */
+	batch_be.reset_slot(2u);
+	/* Sparse non-identity decode across {3, 1, 0} while slot 2 is evicted */
+	decode_active({3u, 1u, 0u});
 
-	/* Evict slot 2 and re-admit prompt 4; decode slot 2 alone + verify against ref 4 */
+	/* Re-admit prompt 4 into slot 2 while {0, 1, 3} are still mid-sequence */
 	slot_req[2] = 4u;
 	prefill_slot(2u, 4u);
-	for (uint32_t st = 1u; st < kSteps; st++)
-		decode_active({2u});
+
+	/* Continue concurrent permuted batched decode with all 4 slots */
+	decode_active({2u, 3u, 0u, 1u});
+	decode_active({1u, 2u, 3u, 0u});
+
+	/* Finish prompt 4's remaining 2 steps on slot 2 */
+	decode_active({2u});
+	decode_active({2u});
 
 	float worst = 0.0f;
 	for (size_t i = 0; i < 5u; i++) {
 		CHECK(got_gen[i] == ref_gen[i], "batched greedy tokens diverged from single-slot ref");
-		for (uint32_t v = 0u; v < V; v++)
-			worst = std::max(worst, std::fabs(got_logits[i][v] - ref_logits[i][v]));
+		CHECK(compare_logits_finite(got_logits[i].data(), ref_logits[i].data(), V, worst),
+		      "non-finite logit in batched parity check");
 	}
-	CHECK(worst < tol, "batched logit error exceeded tolerance");
-	std::printf("[PASS] %s (4-slot staggered + evict/readmit): max_err=%.3e\n", label, worst);
+	CHECK(worst <= tol, "batched logit error exceeded tolerance");
+	std::printf("[PASS] %s (4-slot concurrent evict/readmit + permuted/sparse): max_err=%.3e\n",
+		    label, worst);
 }
 
 void test_arch_cpu(ArchKind arch, const char *name)
 {
-	std::string path = write_tiny_model(arch, 100u + static_cast<uint32_t>(arch));
+	ScopedTempFile tmp(write_tiny_model(arch, 100u + static_cast<uint32_t>(arch)));
 	GgufFile gguf;
 	std::string err;
-	CHECK(gguf.open(path, &err) == 0, err.c_str());
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
 	ModelConfig cfg;
 	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
 
 	auto ref = create_cpu_backend();
 	auto bat = create_cpu_backend();
+	CHECK(ref->max_slots() == 1u && bat->max_slots() == 1u, "max_slots pre-alloc must be 1");
 	CHECK(ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
 	      ref->alloc_state(64u) == 0, "cpu ref init");
 	CHECK(bat->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
 	      bat->alloc_state_slots(64u, 4u) == 0 && bat->max_slots() == 4u, "cpu batch init");
 
-	run_multislot_suite(name, *ref, *bat, cfg, 1e-5f);
-	unlink(path.c_str());
+	run_multislot_suite(name, *ref, *bat, cfg, 0.0f);
 }
 
-void test_cpu_snapshot_isolation_and_bounds()
+void test_cpu_split_moe_batched(ArchKind arch, const char *name)
 {
-	std::string path = write_tiny_model(ArchKind::Qwen35, 999u);
+	ScopedTempFile tmp(write_tiny_model(arch, 300u + static_cast<uint32_t>(arch)));
 	GgufFile gguf;
 	std::string err;
-	CHECK(gguf.open(path, &err) == 0, err.c_str());
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	ScopedSharedBuf sh;
+	CHECK(sh.init(65536u), "ScopedSharedBuf init");
+	const size_t in_off    = 0u;
+	const size_t route_off = 16384u;
+	const size_t out_off   = 32768u;
+
+	auto mono = create_cpu_backend();
+	auto pri  = create_cpu_backend();
+	auto sec  = create_cpu_backend();
+
+	ExpertSlice pri_sl{};
+	pri_sl.exp_start = 0u;
+	pri_sl.exp_end   = 2u;
+	ExpertSlice sec_sl{};
+	sec_sl.exp_start    = 2u;
+	sec_sl.exp_end      = cfg.n_experts;
+	sec_sl.experts_only = true;
+
+	CHECK(mono->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      mono->alloc_state_slots(64u, 3u) == 0, "mono init");
+	CHECK(pri->load_model(gguf, cfg, 0u, cfg.n_layers, true, true, pri_sl) == 0 &&
+	      pri->alloc_state_slots(64u, 3u) == 0, "pri init");
+	CHECK(sec->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sec_sl) == 0 &&
+	      sec->alloc_state(64u) == 0, "sec init");
+
+	const std::vector<int32_t> p0 = {3, 11, 21};
+	const std::vector<int32_t> p1 = {5, 14, 27, 9};
+	const uint32_t V = cfg.vocab_size;
+
+	auto run_split_slot = [&](uint32_t s, const std::vector<int32_t> &toks, uint32_t pos) {
+		const uint32_t n = static_cast<uint32_t>(toks.size());
+		CHECK(pri->set_ple_tokens_slot(s, toks.data(), pos, n) == 0, "split slot ple");
+		CHECK(pri->embed_tokens(toks.data(), n) == 0, "split slot embed");
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			uint32_t rem = 0u;
+			CHECK(pri->run_layer_split_moe_begin_slot(
+				      l, s, pos, n, sec_sl.exp_start, sec_sl.exp_end,
+				      sh.buf(), in_off, route_off, true, &rem) == 0,
+			      "split begin slot");
+			if (rem > 0u) {
+				CHECK(sec->run_moe_experts_from_shared(
+					      l, n, sh.buf(), in_off, route_off, out_off, true) == 0,
+				      "sec remote slot");
+			}
+			CHECK(pri->run_layer_split_moe_local(l, n) == 0, "split local slot");
+			CHECK(pri->run_layer_split_moe_finish(l, n, sh.buf(), out_off, rem > 0u, true) == 0,
+			      "split finish slot");
+		}
+	};
+
+	/* Prefill slots 0 & 2 on both mono and split-MoE */
+	CHECK(mono->set_ple_tokens_slot(0u, p0.data(), 0u, static_cast<uint32_t>(p0.size())) == 0 &&
+	      mono->embed_tokens(p0.data(), static_cast<uint32_t>(p0.size())) == 0 &&
+	      mono->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(p0.size())) == 0,
+	      "mono prefill 0");
+	CHECK(mono->set_ple_tokens_slot(2u, p1.data(), 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      mono->embed_tokens(p1.data(), static_cast<uint32_t>(p1.size())) == 0 &&
+	      mono->run_layer_range_slot(0u, cfg.n_layers, 2u, 0u, static_cast<uint32_t>(p1.size())) == 0,
+	      "mono prefill 2");
+	run_split_slot(0u, p0, 0u);
+	run_split_slot(2u, p1, 0u);
+
+	/* Batched decode in non-identity order {2, 0} */
+	const int32_t dec_toks[2] = {17, 25};
+	const BatchItem dec_items[2] = {{2u, static_cast<uint32_t>(p1.size())},
+					{0u, static_cast<uint32_t>(p0.size())}};
+	std::vector<float> mono_lg(2u * V, 0.0f);
+	std::vector<float> split_lg(2u * V, 0.0f);
+
+	CHECK(mono->set_ple_tokens_batched(dec_items, dec_toks, 2u) == 0 &&
+	      mono->embed_tokens(dec_toks, 2u) == 0 &&
+	      mono->run_layer_range_batched(0u, cfg.n_layers, dec_items, 2u) == 0 &&
+	      mono->final_norm_and_lm_head(2u, false, mono_lg.data()) == 0, "mono batched dec");
+
+	CHECK(pri->set_ple_tokens_batched(dec_items, dec_toks, 2u) == 0 &&
+	      pri->embed_tokens(dec_toks, 2u) == 0, "split batched embed");
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		uint32_t rem = 0u;
+		CHECK(pri->run_layer_split_moe_begin_batched(
+			      l, dec_items, 2u, sec_sl.exp_start, sec_sl.exp_end,
+			      sh.buf(), in_off, route_off, true, &rem) == 0,
+		      "split begin batched");
+		if (rem > 0u) {
+			CHECK(sec->run_moe_experts_from_shared(
+				      l, 2u, sh.buf(), in_off, route_off, out_off, true) == 0,
+			      "sec remote batched");
+		}
+		CHECK(pri->run_layer_split_moe_local(l, 2u) == 0, "split local batched");
+		CHECK(pri->run_layer_split_moe_finish(l, 2u, sh.buf(), out_off, rem > 0u, true) == 0,
+		      "split finish batched");
+	}
+	CHECK(pri->final_norm_and_lm_head(2u, false, split_lg.data()) == 0, "split batched head");
+
+	float worst = 0.0f;
+	CHECK(compare_logits_finite(mono_lg.data(), split_lg.data(), 2u * V, worst),
+	      "non-finite logit in split MoE batched test");
+	CHECK(worst < 1e-5f, "split MoE batched parity diverged from monolithic");
+
+	/* Negative tests: arming then failing with bad shared offset/alignment must disarm split state */
+	uint32_t rem = 99u;
+	CHECK(pri->run_layer_split_moe_begin_batched(
+		      0u, nullptr, 0u, sec_sl.exp_start, sec_sl.exp_end,
+		      sh.buf(), in_off, route_off, true, &rem) == 0 && rem == 0u,
+	      "split begin batched n_items==0 must be no-op and zero out_remote_active");
+
+	/* First arm layer 0 cleanly, then fail on unaligned wire_f32 in_offset */
+	const BatchItem arm_item[1] = {{0u, static_cast<uint32_t>(p0.size()) + 1u}};
+	const int32_t arm_tok[1] = {7};
+	CHECK(pri->set_ple_tokens_batched(arm_item, arm_tok, 1u) == 0 &&
+	      pri->embed_tokens(arm_tok, 1u) == 0, "arm embed");
+	CHECK(pri->run_layer_split_moe_begin_batched(
+		      0u, arm_item, 1u, sec_sl.exp_start, sec_sl.exp_end,
+		      sh.buf(), in_off, route_off, true, &rem) == 0, "arm layer 0");
+
+	/* Now trigger failure with unaligned in_offset (2u with wire_f32=true) */
+	rem = 77u;
+	CHECK(pri->run_layer_split_moe_begin_batched(
+		      0u, arm_item, 1u, sec_sl.exp_start, sec_sl.exp_end,
+		      sh.buf(), 2u, route_off, true, &rem) == -EINVAL && rem == 0u,
+	      "unaligned wire_f32 in_offset must fail with -EINVAL and zero out_remote_active");
+	CHECK(pri->run_layer_split_moe_local(0u, 1u) == -EINVAL,
+	      "split_local must reject after failed split_begin (no stale armed state)");
+	CHECK(pri->run_layer_split_moe_finish(0u, 1u, sh.buf(), out_off, false, true) == -EINVAL,
+	      "split_finish must reject after failed split_begin (no stale armed state)");
+
+	/* OOB shared offset & duplicate slot_id in split_moe_begin_batched */
+	CHECK(pri->run_layer_split_moe_begin_slot(
+		      0u, 0u, 0u, 1u, sec_sl.exp_start, sec_sl.exp_end,
+		      sh.buf(), sh.size() - 4u, route_off, true, &rem) == -EINVAL,
+	      "oob shared in_offset must fail");
+	const BatchItem dup_items[2] = {{0u, 0u}, {0u, 1u}};
+	CHECK(pri->run_layer_split_moe_begin_batched(
+		      0u, dup_items, 2u, sec_sl.exp_start, sec_sl.exp_end,
+		      sh.buf(), in_off, route_off, true, &rem) == -EINVAL,
+	      "duplicate slot_id in split_moe_begin_batched must fail");
+
+	std::printf("[PASS] cpu_split_moe_batched (%s): max_err=%.3e\n", name, worst);
+}
+
+void test_cpu_qwen4exp_snapshot_and_chunked_prefill()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 555u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	const uint32_t V = cfg.vocab_size;
+	auto be = create_cpu_backend();
+	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      be->alloc_state_slots(64u, 3u) == 0 && be->max_slots() == 3u, "q4e init");
+
+	/* 1. Multi-slot StateSnapshot isolation on Qwen4Exp (QSA kpool rebuild + PLE conv/history) */
+	const std::vector<int32_t> p0 = {3, 7, 11, 15, 19};         /* len 5 > idx_topk(2) -> QSA active */
+	const std::vector<int32_t> p1 = {4, 8, 12, 16, 20, 24};     /* len 6 neighbor slot */
+
+	CHECK(be->set_ple_tokens_slot(0u, p0.data(), 0u, static_cast<uint32_t>(p0.size())) == 0 &&
+	      be->embed_tokens(p0.data(), static_cast<uint32_t>(p0.size())) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(p0.size())) == 0,
+	      "q4e prefill slot 0");
+	StateSnapshot snap0;
+	CHECK(be->capture_state_snapshot_slot(0u, static_cast<uint32_t>(p0.size()), 0u, snap0) == 0 &&
+	      !snap0.empty(), "q4e capture slot 0");
+
+	CHECK(be->set_ple_tokens_slot(1u, p1.data(), 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      be->embed_tokens(p1.data(), static_cast<uint32_t>(p1.size())) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, static_cast<uint32_t>(p1.size())) == 0,
+	      "q4e prefill slot 1");
+
+	/* Restore snap0 into slot 2; verify QSA idx_k_pool + PLE history/conv match slot 0 & isolate slot 1 */
+	CHECK(be->restore_state_snapshot_slot(2u, snap0) == 0, "q4e restore into slot 2");
+
+	/* Truncated snapshot restore into slot 1 MUST return -EINVAL and NOT corrupt slot 1! */
+	StateSnapshot trunc_snap = snap0;
+	trunc_snap.payload.resize(trunc_snap.payload.size() - 4u);
+	CHECK(be->restore_state_snapshot_slot(1u, trunc_snap) == -EINVAL,
+	      "truncated snapshot must fail with -EINVAL");
+
+	/* Partially invalid set_ple_tokens_batched (item 0 valid slot 1, item 1 OOB pos) must NOT mutate slot 1 */
+	const BatchItem bad_ple_items[2] = {{1u, 0u}, {1u, 64u}};
+	const int32_t   bad_ple_toks[2]  = {42, 43};
+	CHECK(be->set_ple_tokens_batched(bad_ple_items, bad_ple_toks, 2u) == -EINVAL,
+	      "partial-invalid set_ple_tokens_batched must reject before mutating slot 1");
+
+	/* Decode 2 batched steps across {2, 1, 0} */
+	float diff_02 = 0.0f;
+	float diff_1  = 0.0f;
+	auto ref1 = create_cpu_backend();
+	CHECK(ref1->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref1->alloc_state(64u) == 0, "q4e ref1 init");
+	CHECK(ref1->set_ple_tokens(p1.data(), 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      ref1->embed_tokens(p1.data(), static_cast<uint32_t>(p1.size())) == 0 &&
+	      ref1->run_layer_range(0u, cfg.n_layers, 0u, static_cast<uint32_t>(p1.size())) == 0,
+	      "q4e ref1 prefill");
+
+	const int32_t step_toks[2][3] = {{29, 31, 29}, {35, 37, 35}};
+	for (uint32_t st = 0u; st < 2u; st++) {
+		const BatchItem items[3] = {
+			{2u, static_cast<uint32_t>(p0.size()) + st},
+			{1u, static_cast<uint32_t>(p1.size()) + st},
+			{0u, static_cast<uint32_t>(p0.size()) + st},
+		};
+		std::vector<float> lg(3u * V, 0.0f);
+		CHECK(be->set_ple_tokens_batched(items, step_toks[st], 3u) == 0 &&
+		      be->embed_tokens(step_toks[st], 3u) == 0 &&
+		      be->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0 &&
+		      be->final_norm_and_lm_head(3u, false, lg.data()) == 0, "q4e dec 2/1/0");
+
+		CHECK(compare_logits_finite(lg.data(), lg.data() + 2u * V, V, diff_02),
+		      "non-finite logit in q4e snap slot 0 vs 2");
+
+		std::vector<float> ref_lg(V, 0.0f);
+		const int32_t t1 = step_toks[st][1];
+		CHECK(ref1->set_ple_tokens(&t1, static_cast<uint32_t>(p1.size()) + st, 1u) == 0 &&
+		      ref1->embed_tokens(&t1, 1u) == 0 &&
+		      ref1->run_layer_range(0u, cfg.n_layers, static_cast<uint32_t>(p1.size()) + st, 1u) == 0 &&
+		      ref1->final_norm_and_lm_head(1u, true, ref_lg.data()) == 0, "q4e ref1 dec");
+		CHECK(compare_logits_finite(lg.data() + V, ref_lg.data(), V, diff_1),
+		      "non-finite logit in q4e slot 1 vs ref");
+	}
+	CHECK(diff_02 < 1e-6f, "q4e slot 2 restored from snap0 must match slot 0");
+	CHECK(diff_1 < 1e-6f, "q4e slot 1 must remain intact after failed trunc restore & bad PLE");
+
+	/* 2. Chunked prefill (pos > 0, n_tokens > 1) on non-zero slot 2 */
+	const std::vector<int32_t> long_p = {6, 13, 22, 31, 4, 18, 27, 40};
+	be->reset_slot(2u);
+	const uint32_t chunks[3][2] = {{0u, 3u}, {3u, 3u}, {6u, 2u}};
+	std::vector<float> chunk_lg(V, 0.0f);
+	for (uint32_t c = 0u; c < 3u; c++) {
+		const uint32_t pos = chunks[c][0];
+		const uint32_t len = chunks[c][1];
+		CHECK(be->set_ple_tokens_slot(2u, long_p.data() + pos, pos, len) == 0 &&
+		      be->embed_tokens(long_p.data() + pos, len) == 0 &&
+		      be->run_layer_range_slot(0u, cfg.n_layers, 2u, pos, len) == 0,
+		      "chunked prefill slot 2");
+		if (c == 2u)
+			CHECK(be->final_norm_and_lm_head(len, true, chunk_lg.data()) == 0, "chunked head");
+	}
+
+	auto ref2 = create_cpu_backend();
+	CHECK(ref2->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref2->alloc_state(64u) == 0, "q4e ref2 init");
+	std::vector<float> ref2_lg(V, 0.0f);
+	CHECK(ref2->set_ple_tokens(long_p.data(), 0u, static_cast<uint32_t>(long_p.size())) == 0 &&
+	      ref2->embed_tokens(long_p.data(), static_cast<uint32_t>(long_p.size())) == 0 &&
+	      ref2->run_layer_range(0u, cfg.n_layers, 0u, static_cast<uint32_t>(long_p.size())) == 0 &&
+	      ref2->final_norm_and_lm_head(static_cast<uint32_t>(long_p.size()), true, ref2_lg.data()) == 0,
+	      "q4e ref2 full prefill");
+
+	float chunk_err = 0.0f;
+	CHECK(compare_logits_finite(chunk_lg.data(), ref2_lg.data(), V, chunk_err),
+	      "non-finite logit in chunked prefill");
+	CHECK(chunk_err < 1e-5f, "chunked prefill on non-zero slot diverged from full prefill");
+
+	std::printf("[PASS] cpu_qwen4exp_snapshot_and_chunked_prefill: diff_02=%.3e diff_1=%.3e chunk_err=%.3e\n",
+		    diff_02, diff_1, chunk_err);
+}
+
+void test_cpu_negative_and_recurrent_history_isolation()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 999u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
 	ModelConfig cfg;
 	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
 
 	auto be = create_cpu_backend();
 	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0, "load");
 
-	/* Bounds checks */
+	/* Bounds & contract checks */
+	CHECK(be->alloc_state_slots(0u, 1u) == -EINVAL, "max_seq_len==0 must fail");
 	CHECK(be->alloc_state_slots(64u, 0u) == -EINVAL, "0 slots must fail");
 	CHECK(be->alloc_state_slots(64u, kMaxBatchSlots + 1u) == -EINVAL, ">max slots must fail");
 	CHECK(be->alloc_state_slots(64u, 3u) == 0 && be->max_slots() == 3u, "3 slots alloc");
 
-	std::vector<int32_t> p0 = {3, 7, 11};
-	std::vector<int32_t> p1 = {5, 13, 19, 23};
-	CHECK(be->embed_tokens(p0.data(), 3u) == 0, "embed p0");
-	CHECK(be->run_layer_range_slot(0u, cfg.n_layers, 3u, 0u, 3u) == -EINVAL, "oob slot_id must fail");
-	CHECK(be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0, "prefill slot 0");
+	/* n_items == 0 no-op checks */
+	CHECK(be->set_ple_tokens_batched(nullptr, nullptr, 0u) == 0, "set_ple batched n==0 no-op");
+	CHECK(be->run_layer_range_batched(0u, cfg.n_layers, nullptr, 0u) == 0, "run_layer batched n==0 no-op");
 
-	StateSnapshot snap0;
-	CHECK(be->capture_state_snapshot_slot(0u, 3u, 0u, snap0) == 0 && !snap0.empty(), "capture slot 0");
+	/* Null pointer rejection even on non-PLE models */
+	const BatchItem one_item[1] = {{0u, 0u}};
+	const int32_t   one_tok[1]  = {3};
+	CHECK(be->set_ple_tokens_batched(nullptr, one_tok, 1u) == -EINVAL, "null items must fail");
+	CHECK(be->set_ple_tokens_batched(one_item, nullptr, 1u) == -EINVAL, "null token_ids must fail");
+	CHECK(be->run_layer_range_batched(0u, cfg.n_layers, nullptr, 1u) == -EINVAL, "null items run_layer must fail");
 
-	/* Prefill slot 1 */
-	CHECK(be->embed_tokens(p1.data(), 4u) == 0 &&
-	      be->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 4u) == 0, "prefill slot 1");
+	/* Duplicate slot_id, n_items > max_slots, OOB slot_id, OOB pos */
+	const int32_t four_toks[4] = {3, 4, 5, 6};
+	CHECK(be->embed_tokens(four_toks, 4u) == 0, "embed 4");
+	const BatchItem dup_items[2] = {{1u, 0u}, {1u, 1u}};
+	CHECK(be->run_layer_range_batched(0u, cfg.n_layers, dup_items, 2u) == -EINVAL,
+	      "duplicate slot_id must fail with -EINVAL");
+	const BatchItem too_many[4] = {{0u, 0u}, {1u, 0u}, {2u, 0u}, {0u, 1u}};
+	CHECK(be->run_layer_range_batched(0u, cfg.n_layers, too_many, 4u) == -EINVAL,
+	      "n_items > max_slots must fail with -EINVAL");
+	const BatchItem oob_slot[1] = {{3u, 0u}};
+	CHECK(be->run_layer_range_batched(0u, cfg.n_layers, oob_slot, 1u) == -EINVAL,
+	      "oob slot_id must fail");
+	const BatchItem oob_pos[1] = {{0u, 64u}};
+	CHECK(be->run_layer_range_batched(0u, cfg.n_layers, oob_pos, 1u) == -EINVAL,
+	      "oob pos >= max_seq_len must fail");
+	CHECK(be->run_layer_range_slot(0u, cfg.n_layers, 3u, 0u, 1u) == -EINVAL,
+	      "oob slot_id in run_layer_range_slot must fail");
 
-	/* Restore snap0 into slot 2; must NOT perturb slot 1 */
-	CHECK(be->restore_state_snapshot_slot(2u, snap0) == 0, "restore into slot 2");
+	/* OOB reset_slot is a silent no-op and does not perturb existing slots */
+	be->reset_slot(99u);
 
-	/* Decode same next token on slot 0 and slot 2 + another token on slot 1 */
-	int32_t next_toks[3] = {15, 21, 15};
-	BatchItem items[3] = {{0u, 3u}, {1u, 4u}, {2u, 3u}};
-	std::vector<float> lg(3u * cfg.vocab_size, 0.0f);
-	CHECK(be->embed_tokens(next_toks, 3u) == 0 &&
-	      be->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0 &&
-	      be->final_norm_and_lm_head(3u, false, lg.data()) == 0, "decode 0/1/2");
+	/* Speculative recurrent history ring must stay isolated from non-zero slots & batched decode */
+	CHECK(be->set_recurrent_history_mode(true, 4u) == 0, "enable recurrent history");
+	const std::vector<int32_t> p0 = {3, 7, 11};
+	const std::vector<int32_t> p1 = {5, 13, 19};
+	CHECK(be->embed_tokens(p0.data(), 3u) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0, "slot 0 verify step");
+	/* Now run non-zero slot 1 AND batched decode on slot 1 — must NOT touch slot-0 history ring */
+	CHECK(be->embed_tokens(p1.data(), 3u) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 3u) == 0, "slot 1 prefill");
+	const BatchItem b1[1] = {{1u, 3u}};
+	const int32_t t1 = 23;
+	CHECK(be->embed_tokens(&t1, 1u) == 0 &&
+	      be->run_layer_range_batched(0u, cfg.n_layers, b1, 1u) == 0, "batched slot 1");
+	/* Commit slot-0 history index 1 (state after tokens {3, 7}) and verify against clean oracle */
+	CHECK(be->commit_recurrent_slot(1u) == 0, "commit slot 0 history idx 1");
+	CHECK(be->set_recurrent_history_mode(false, 0u) == 0, "disable recurrent history");
 
-	float diff_02 = 0.0f;
-	for (uint32_t v = 0u; v < cfg.vocab_size; v++)
-		diff_02 = std::max(diff_02, std::fabs(lg[v] - lg[2u * cfg.vocab_size + v]));
-	CHECK(diff_02 < 1e-6f, "slot 2 restored from slot 0 snapshot must match slot 0");
+	const int32_t next_tok = 29;
+	std::vector<float> got_lg(cfg.vocab_size, 0.0f);
+	std::vector<float> ref_lg(cfg.vocab_size, 0.0f);
+	CHECK(be->embed_tokens(&next_tok, 1u) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 2u, 1u) == 0 &&
+	      be->final_norm_and_lm_head(1u, true, got_lg.data()) == 0, "slot 0 post-commit");
 
-	/* Verify slot 1 matches clean single-slot ref for p1 + {21} */
 	auto ref = create_cpu_backend();
 	CHECK(ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
 	      ref->alloc_state(64u) == 0, "ref init");
-	std::vector<float> ref_lg(cfg.vocab_size, 0.0f);
-	int32_t t1 = 21;
-	CHECK(ref->embed_tokens(p1.data(), 4u) == 0 &&
-	      ref->run_layer_range(0u, cfg.n_layers, 0u, 4u) == 0 &&
-	      ref->embed_tokens(&t1, 1u) == 0 &&
-	      ref->run_layer_range(0u, cfg.n_layers, 4u, 1u) == 0 &&
-	      ref->final_norm_and_lm_head(1u, true, ref_lg.data()) == 0, "ref p1");
+	const int32_t p0_prefix[2] = {3, 7};
+	CHECK(ref->embed_tokens(p0_prefix, 2u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 0u, 2u) == 0 &&
+	      ref->embed_tokens(&next_tok, 1u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 2u, 1u) == 0 &&
+	      ref->final_norm_and_lm_head(1u, true, ref_lg.data()) == 0, "ref prefix");
 
-	float diff_1 = 0.0f;
-	for (uint32_t v = 0u; v < cfg.vocab_size; v++)
-		diff_1 = std::max(diff_1, std::fabs(lg[cfg.vocab_size + v] - ref_lg[v]));
-	CHECK(diff_1 < 1e-6f, "slot 1 must remain unperturbed by slot 2 restore");
+	float err_hist = 0.0f;
+	CHECK(compare_logits_finite(got_lg.data(), ref_lg.data(), cfg.vocab_size, err_hist),
+	      "non-finite logit in recurrent history isolation");
+	CHECK(err_hist < 1e-6f, "slot-0 recurrent history ring was perturbed by slot 1 / batched decode");
 
-	std::printf("[PASS] cpu_multislot_snapshot_isolation_and_bounds: diff_02=%.3e diff_1=%.3e\n",
-		    diff_02, diff_1);
-	unlink(path.c_str());
+	std::printf("[PASS] cpu_negative_and_recurrent_history_isolation: err_hist=%.3e\n", err_hist);
+}
+
+/* Minimal subclass exercising ComputeBackend base-class default implementations */
+class DummySingleSlotBackend final : public ComputeBackend {
+public:
+	BackendKind kind() const override { return BackendKind::Cpu; }
+	std::string device_name() const override { return "Dummy"; }
+	int load_model(const ModelStore &, const ModelConfig &, uint32_t, uint32_t,
+		       bool, bool, const ExpertSlice &) override { return 0; }
+	int alloc_state(uint32_t max_seq_len) override
+	{
+		last_alloc_seq = max_seq_len;
+		return 0;
+	}
+	void reset_state() override { reset_calls++; }
+	int snapshot_recurrent_state() override { return 0; }
+	int rollback_recurrent_state() override { return 0; }
+	int set_ple_tokens(const int32_t *, uint32_t pos, uint32_t n) override
+	{
+		ple_calls++;
+		last_pos = pos;
+		last_n   = n;
+		return 0;
+	}
+	int embed_tokens(const int32_t *, uint32_t) override { return 0; }
+	int run_layer_range(uint32_t, uint32_t, uint32_t pos, uint32_t n) override
+	{
+		layer_calls++;
+		last_pos = pos;
+		last_n   = n;
+		return 0;
+	}
+	int run_layer_split_moe_begin(uint32_t, uint32_t pos, uint32_t n, uint32_t, uint32_t,
+				      cinder_metal_buf_t *, size_t, size_t, bool,
+				      uint32_t *out_remote_active) override
+	{
+		split_calls++;
+		last_pos = pos;
+		last_n   = n;
+		if (out_remote_active)
+			*out_remote_active = 1u;
+		return 0;
+	}
+	int final_norm_and_lm_head(uint32_t, bool, float *) override { return 0; }
+	int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+	int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override { return 0; }
+	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
+	int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+	int import_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override { return 0; }
+	int sync() override { return 0; }
+
+	uint32_t last_alloc_seq = 0u;
+	uint32_t reset_calls    = 0u;
+	uint32_t ple_calls      = 0u;
+	uint32_t layer_calls    = 0u;
+	uint32_t split_calls    = 0u;
+	uint32_t last_pos       = 0u;
+	uint32_t last_n         = 0u;
+};
+
+void test_base_contract_defaults()
+{
+	DummySingleSlotBackend d;
+	CHECK(d.max_slots() == 1u, "base max_slots must be 1");
+	CHECK(d.alloc_state_slots(0u, 1u) == -EINVAL, "base alloc_state_slots(0,1) must be -EINVAL");
+	CHECK(d.alloc_state_slots(32u, 0u) == -EINVAL, "base alloc_state_slots(32,0) must be -EINVAL");
+	CHECK(d.alloc_state_slots(32u, kMaxBatchSlots + 1u) == -EINVAL,
+	      "base alloc_state_slots > kMaxBatchSlots must be -EINVAL");
+	CHECK(d.alloc_state_slots(32u, 1u) == 0 && d.last_alloc_seq == 32u,
+	      "base alloc_state_slots(32,1) must forward to alloc_state");
+	CHECK(d.alloc_state_slots(32u, 2u) == -ENOSYS,
+	      "base alloc_state_slots(32,2) must return -ENOSYS");
+
+	d.reset_slot(1u);
+	CHECK(d.reset_calls == 0u, "base reset_slot(1) must be no-op");
+	d.reset_slot(0u);
+	CHECK(d.reset_calls == 1u, "base reset_slot(0) must forward to reset_state");
+
+	/* n_items == 0 no-op & null rejection */
+	uint32_t rem = 55u;
+	CHECK(d.set_ple_tokens_batched(nullptr, nullptr, 0u) == 0, "base ple n==0");
+	CHECK(d.run_layer_range_batched(0u, 1u, nullptr, 0u) == 0, "base layer n==0");
+	CHECK(d.run_layer_split_moe_begin_batched(0u, nullptr, 0u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == 0 &&
+	      rem == 0u, "base split n==0 must zero out_remote_active");
+
+	const BatchItem s0[1] = {{0u, 7u}};
+	const BatchItem s1[1] = {{1u, 7u}};
+	const BatchItem s2[2] = {{0u, 7u}, {1u, 8u}};
+	const int32_t   toks[2] = {10, 11};
+
+	CHECK(d.set_ple_tokens_batched(nullptr, toks, 1u) == -EINVAL, "base ple null items");
+	CHECK(d.set_ple_tokens_batched(s0, nullptr, 1u) == -EINVAL, "base ple null toks");
+	CHECK(d.run_layer_range_batched(0u, 1u, nullptr, 1u) == -EINVAL, "base layer null items");
+	CHECK(d.run_layer_split_moe_begin_batched(0u, nullptr, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -EINVAL,
+	      "base split null items");
+
+	/* n_items == 1 forwards via *_slot (slot 0 succeeds, slot 1 returns -ENOSYS) */
+	CHECK(d.set_ple_tokens_batched(s0, toks, 1u) == 0 && d.ple_calls == 1u &&
+	      d.last_pos == 7u && d.last_n == 1u, "base ple n==1 slot 0 forward");
+	CHECK(d.set_ple_tokens_batched(s1, toks, 1u) == -ENOSYS, "base ple n==1 slot 1 -ENOSYS");
+	CHECK(d.set_ple_tokens_batched(s2, toks, 2u) == -ENOSYS, "base ple n==2 -ENOSYS");
+
+	CHECK(d.run_layer_range_batched(0u, 1u, s0, 1u) == 0 && d.layer_calls == 1u &&
+	      d.last_pos == 7u && d.last_n == 1u, "base layer n==1 slot 0 forward");
+	CHECK(d.run_layer_range_batched(0u, 1u, s1, 1u) == -ENOSYS, "base layer n==1 slot 1 -ENOSYS");
+	CHECK(d.run_layer_range_batched(0u, 1u, s2, 2u) == -ENOSYS, "base layer n==2 -ENOSYS");
+
+	rem = 0u;
+	CHECK(d.run_layer_split_moe_begin_batched(0u, s0, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == 0 &&
+	      d.split_calls == 1u && rem == 1u, "base split n==1 slot 0 forward");
+	CHECK(d.run_layer_split_moe_begin_batched(0u, s1, 1u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -ENOSYS,
+	      "base split n==1 slot 1 -ENOSYS");
+	CHECK(d.run_layer_split_moe_begin_batched(0u, s2, 2u, 0u, 1u, nullptr, 0u, 0u, true, &rem) == -ENOSYS,
+	      "base split n==2 -ENOSYS");
+
+	/* validate_batch_items direct unit checks */
+	CHECK(validate_batch_items(nullptr, 0u, 4u, 64u, true) == 0, "vbi n==0");
+	CHECK(validate_batch_items(s2, 2u, 4u, 64u, true) == 0, "vbi unique valid");
+	const BatchItem dup[2] = {{2u, 3u}, {2u, 4u}};
+	CHECK(validate_batch_items(dup, 2u, 4u, 64u, true) == -EINVAL, "vbi dup rejected when unique");
+	CHECK(validate_batch_items(dup, 2u, 4u, 64u, false) == 0, "vbi dup allowed when !unique");
+	CHECK(validate_batch_items(s0, 1u, 0u, 64u, true) == -EINVAL, "vbi max_slots==0");
+	CHECK(validate_batch_items(s0, 1u, kMaxBatchSlots + 1u, 64u, true) == -EINVAL,
+	      "vbi max_slots>kMaxBatchSlots");
+	CHECK(validate_batch_items(s0, 1u, 4u, 7u, true) == -EINVAL, "vbi pos >= max_seq_len");
+
+	std::printf("[PASS] base_contract_defaults_and_validate_batch_items\n");
 }
 
 } /* namespace */
 
 int main()
 {
+	test_base_contract_defaults();
 	test_arch_cpu(ArchKind::Qwen3,     "cpu qwen3");
 	test_arch_cpu(ArchKind::Qwen35,    "cpu qwen35");
 	test_arch_cpu(ArchKind::Qwen35Moe, "cpu qwen35moe");
 	test_arch_cpu(ArchKind::Qwen4Exp,  "cpu qwen4exp");
-	test_cpu_snapshot_isolation_and_bounds();
+	test_cpu_split_moe_batched(ArchKind::Qwen35Moe, "qwen35moe");
+	test_cpu_split_moe_batched(ArchKind::Qwen4Exp,  "qwen4exp");
+	test_cpu_qwen4exp_snapshot_and_chunked_prefill();
+	test_cpu_negative_and_recurrent_history_isolation();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_batch: %d FAILURES\n", g_fails);
