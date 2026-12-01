@@ -78,8 +78,8 @@ struct TempFile {
 	}
 };
 
-/* Minimal valid 2-layer Qwen3 GGUF builder for HipBackend load/alloc/dispatch tests */
-void write_minimal_qwen3_gguf(const TempFile &tf)
+/* Minimal valid 2-layer Qwen3 GGUF builder with configurable head_dim for HipBackend tests */
+void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -102,7 +102,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf)
 		push_pod(v);
 	};
 
-	const uint32_t d = 32, d_ff = 64, nh = 2, nkv = 2, hd = 16, vocab = 16, n_layers = 2;
+	const uint32_t d = 32, d_ff = 64, nh = 2, nkv = 2, vocab = 16, n_layers = 2;
 
 	struct TSpec {
 		std::string name;
@@ -159,7 +159,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf)
 }
 
 /* Minimal valid 2-layer Qwen3.5 hybrid (1 LinearAttention + 1 FullAttention) GGUF */
-void write_minimal_qwen35_gguf(const TempFile &tf)
+void write_minimal_qwen35_gguf(const TempFile &tf, uint32_t hd = 16u)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -182,7 +182,7 @@ void write_minimal_qwen35_gguf(const TempFile &tf)
 		push_pod(v);
 	};
 
-	const uint32_t d = 32, d_ff = 64, nh = 2, nkv = 2, hd = 16, vocab = 16, n_layers = 2;
+	const uint32_t d = 32, d_ff = 64, nh = 2, nkv = 2, vocab = 16, n_layers = 2;
 	const uint32_t kh = 2, vh = 4, kd = 8, vd = 8, conv_k = 4;
 	const uint32_t inner = vh * vd;
 	const uint32_t qkv_dim = 2u * kh * kd + inner;
@@ -1043,10 +1043,11 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(st->pending_async_ops == 0);
 			st->fail_memcpy_after = -1;
 
-			/* Cache was invalidated so retry uploads both buffers and succeeds */
+			/* Cache was invalidated so retry uploads both batch-meta buffers (2 H2D) plus
+			 * dirty block-table entries for newly allocated slots 1 & 3 (2 H2D) */
 			const int mc_before_retry0 = st->memcpy_count;
 			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_c0, 2u) == 0);
-			CHECK(st->memcpy_count == mc_before_retry0 + 2);
+			CHECK(st->memcpy_count == mc_before_retry0 + 4);
 
 			/* Partial failure inside upload_batch_meta(): 1st memcpy_async succeeds,
 			 * 2nd memcpy_async fails -> MUST sync() before returning so pending_async_ops == 0! */
@@ -1302,10 +1303,341 @@ void run_tests(const std::string &mock_lib_path)
 		}
 	}
 
+	/* 12. Stage 2b.4: Paged KV (F16/Q8_0/Q4_0), Split-K FlashDecoding, Dirty Block-Table Sync,
+	 *     Exhaustive OOM Rollback, -ENOSPC Atomicity, CoW Sharing + skip_kv_blocks, & Paged Export/Import */
+	{
+		/* 12a. head_dim = 48 (not multiple of 32): F16 succeeds, Q8_0 / Q4_0 rejected with -EINVAL */
+		TempFile q3_hd48_tf;
+		write_minimal_qwen3_gguf(q3_hd48_tf, 48u);
+		GgufFile q3_hd48_gguf;
+		ModelConfig q3_hd48_cfg;
+		CHECK(q3_hd48_gguf.open(q3_hd48_tf.path) == 0);
+		CHECK(q3_hd48_gguf.parse_model_config(q3_hd48_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(q3_hd48_gguf, q3_hd48_cfg, 0u, q3_hd48_cfg.n_layers, true, true) == 0);
+
+			KvPoolConfig bad_q8{64u, 2u, 64u, KvCacheType::Q8_0, KvCacheType::F16};
+			KvPoolConfig bad_q4{64u, 2u, 64u, KvCacheType::F16, KvCacheType::Q4_0};
+			CHECK(hip->alloc_state_paged(bad_q8) == -EINVAL);
+			CHECK(hip->alloc_state_paged(bad_q4) == -EINVAL);
+
+			KvPoolConfig ok_f16{64u, 2u, 64u, KvCacheType::F16, KvCacheType::F16};
+			CHECK(hip->alloc_state_paged(ok_f16) == 0);
+			const KvPoolStats ks = hip->kv_pool_stats();
+			CHECK(ks.block_size == kKvBlockSize);
+			CHECK(ks.total_blocks == 4u);
+			CHECK(ks.free_blocks == 4u);
+			CHECK(ks.kv_type_k == KvCacheType::F16);
+			CHECK(ks.kv_type_v == KvCacheType::F16);
+
+			/* Exercises use_group32 == 0 fallback path in kv_cache_write_paged */
+			const int32_t tok = 1;
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q3_hd48_cfg.n_layers, 0u, 0u, 1u) == 0);
+			CHECK(get_state()->launch_kv_write_paged == 2);
+			CHECK(get_state()->launch_gqa_paged == 2);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* 12b. head_dim = 64: F16 / Q8_0 / Q4_0 / mixed + Exhaustive OOM injection across EVERY hipMalloc */
+		TempFile q3_hd64_tf;
+		write_minimal_qwen3_gguf(q3_hd64_tf, 64u);
+		GgufFile q3_hd64_gguf;
+		ModelConfig q3_hd64_cfg;
+		CHECK(q3_hd64_gguf.open(q3_hd64_tf.path) == 0);
+		CHECK(q3_hd64_gguf.parse_model_config(q3_hd64_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(q3_hd64_gguf, q3_hd64_cfg, 0u, q3_hd64_cfg.n_layers, true, true) == 0);
+
+			mock_hip_state *st = get_state();
+			const int base_allocs = st->active_allocs;
+
+			/* Probe every hipMalloc site inside alloc_state_paged (block_table_buf_, splitk_o_buf_,
+			 * splitk_ml_buf_, layer 0 k_pool/v_pool, layer 1 k_pool/v_pool) */
+			const KvPoolConfig q8_cfg{128u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q4_0};
+			int oom_sites = 0;
+			for (int fail_at = 0; fail_at < 12; fail_at++) {
+				st->free_while_async_pending = 0;
+				st->fail_malloc_after = fail_at;
+				const int rc = hip->alloc_state_paged(q8_cfg);
+				st->fail_malloc_after = -1;
+				if (rc == -ENOMEM) {
+					oom_sites++;
+					CHECK(st->free_while_async_pending == 0);
+					CHECK(st->active_allocs == base_allocs); /* 0 leaked allocations! */
+					CHECK(hip->kv_pool_stats().total_blocks == 0u);
+				} else {
+					CHECK(rc == 0);
+					break;
+				}
+			}
+			/* Expect 7 hipMalloc sites: block_table + splitk_o + splitk_ml + 2 layers * (k_pool + v_pool) */
+			CHECK(oom_sites == 7);
+
+			/* Verify all 3 quant formats succeed cleanly and report exact row sizes */
+			const KvCacheType types[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+			for (KvCacheType kt : types) {
+				KvPoolConfig pcfg{64u, 2u, 64u, kt, kt};
+				CHECK(hip->alloc_state_paged(pcfg) == 0);
+				const KvPoolStats ks = hip->kv_pool_stats();
+				CHECK(ks.kv_type_k == kt && ks.kv_type_v == kt);
+				CHECK(ks.total_blocks == 4u && ks.free_blocks == 4u);
+				const size_t exp_bytes = 10u * q3_hd64_cfg.n_kv_heads * 2u * kv_row_bytes(kt, 64u);
+				CHECK(hip->layer_state_bytes(0u, 10u) == exp_bytes);
+			}
+
+			/* 12c. Dirty block-table H2D sync ONLY on block boundaries + Adaptive Split-K (< 512 vs >= 512) */
+			KvPoolConfig long_cfg{768u, 2u, 1536u, KvCacheType::Q8_0, KvCacheType::Q8_0};
+			CHECK(hip->alloc_state_paged(long_cfg) == 0);
+
+			const int32_t tok = 2;
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+
+			/* Step pos=0: allocates block 0 -> 1 block-table H2D (4 bytes), short seq -> gqa_attention_paged */
+			st->h2d_memcpy_count = 0;
+			st->launch_kv_write_paged = 0;
+			st->launch_gqa_paged = 0;
+			st->launch_gqa_paged_splitk = 0;
+			st->launch_gqa_splitk_reduce = 0;
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 0u, 1u) == 0);
+			CHECK(st->h2d_memcpy_count == 1);
+			CHECK(st->last_h2d_bytes == sizeof(uint32_t));
+			CHECK(st->launch_kv_write_paged == 2);
+			CHECK(st->launch_gqa_paged == 2);
+			CHECK(st->launch_gqa_paged_splitk == 0);
+			CHECK(st->launch_gqa_splitk_reduce == 0);
+
+			/* Steps pos=1..15 (same 16-token block 0): ZERO H2D block-table copies! */
+			const int h2d_after_blk0 = st->h2d_memcpy_count;
+			for (uint32_t p = 1u; p < kKvBlockSize; p++) {
+				CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, p, 1u) == 0);
+			}
+			CHECK(st->h2d_memcpy_count == h2d_after_blk0); /* 0 block-table H2D copies on steps 1..15! */
+			CHECK(st->launch_gqa_paged_splitk == 0);
+
+			/* Step pos=16 (crosses into block 1): exactly 1 dirty H2D copy of 4 bytes,
+			 * and drains prior block_table_pending_ cleanly if another boundary follows immediately! */
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 16u, 1u) == 0);
+			CHECK(st->h2d_memcpy_count == h2d_after_blk0 + 1);
+			CHECK(st->last_h2d_bytes == sizeof(uint32_t));
+
+			/* Step pos=32 without intervening sync() exercises drain-before-overwrite on block_table_pending_ */
+			const int syncs_before_blk2 = st->event_sync_count;
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 32u, 1u) == 0);
+			CHECK(st->event_sync_count == syncs_before_blk2 + 1);
+			CHECK(st->h2d_memcpy_count == h2d_after_blk0 + 2);
+
+			/* Partial failure inside sync_block_tables(): slot 0 & slot 1 both dirty,
+			 * fail 2nd H2D -> drains pending async ops, keeps dirty flags, retry succeeds */
+			CHECK(hip->sync() == 0);
+			const BatchItem grow_both[2] = {{0u, 48u}, {1u, 0u}};
+			CHECK(hip->reserve_batch_kv_blocks(grow_both, 2u) == 0);
+			/* Upload batch meta once via clean call or trigger fail on 4th memcpy (2 batch meta + 1st bt ok, 2nd bt fail) */
+			const int32_t toks2[2] = {2, 3};
+			CHECK(hip->embed_tokens(toks2, 2u) == 0);
+			CHECK(hip->sync() == 0);
+			st->fail_memcpy_after = 3; /* batch_slots ok, batch_pos ok, slot0 bt ok, slot1 bt FAILS */
+			CHECK(hip->run_layer_range_batched(0u, q3_hd64_cfg.n_layers, grow_both, 2u) == -EIO);
+			CHECK(st->pending_async_ops == 0);
+			st->fail_memcpy_after = -1;
+			CHECK(hip->run_layer_range_batched(0u, q3_hd64_cfg.n_layers, grow_both, 2u) == 0);
+
+			/* Boundary check: pos=510 (seq_len=511 < 512) stays single-pass gqa_attention_paged */
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			st->launch_gqa_paged = 0;
+			st->launch_gqa_paged_splitk = 0;
+			st->launch_gqa_splitk_reduce = 0;
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 510u, 1u) == 0);
+			CHECK(st->launch_gqa_paged == 2);
+			CHECK(st->launch_gqa_paged_splitk == 0);
+			CHECK(st->launch_gqa_splitk_reduce == 0);
+
+			/* Long sequence pos=600 (seq_len=601 >= 512): dispatches gqa_attention_paged_splitk + gqa_splitk_reduce! */
+			st->launch_gqa_paged = 0;
+			st->launch_gqa_paged_splitk = 0;
+			st->launch_gqa_splitk_reduce = 0;
+			st->last_splitk_gz = 0u;
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 600u, 1u) == 0);
+			CHECK(st->launch_gqa_paged == 0);
+			CHECK(st->launch_gqa_paged_splitk == 2);
+			CHECK(st->launch_gqa_splitk_reduce == 2);
+			CHECK(st->last_splitk_gz >= 2u);
+
+			/* Batched long sequence (slot 0 @ 600, slot 1 @ 600): also dispatches Split-K */
+			CHECK(hip->embed_tokens(toks2, 2u) == 0);
+			st->launch_gqa_paged = 0;
+			st->launch_gqa_paged_splitk = 0;
+			st->launch_gqa_splitk_reduce = 0;
+			const BatchItem long_batch[2] = {{0u, 600u}, {1u, 600u}};
+			CHECK(hip->run_layer_range_batched(0u, q3_hd64_cfg.n_layers, long_batch, 2u) == 0);
+			CHECK(st->launch_gqa_paged == 0);
+			CHECK(st->launch_gqa_paged_splitk == 2);
+			CHECK(st->launch_gqa_splitk_reduce == 2);
+			CHECK(st->last_splitk_gz >= 2u);
+
+			/* 12d. reserve_batch_kv_blocks & forward -ENOSPC atomicity on tight pool */
+			KvPoolConfig tight_cfg{64u, 4u, 48u, KvCacheType::Q8_0, KvCacheType::Q8_0}; /* 3 blocks total */
+			CHECK(hip->alloc_state_paged(tight_cfg) == 0);
+			CHECK(hip->kv_pool_stats().total_blocks == 3u);
+			CHECK(hip->kv_pool_stats().free_blocks == 3u);
+
+			const std::vector<int32_t> tok20(20u, 1);
+			CHECK(hip->embed_tokens(tok20.data(), 20u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 0u, 20u) == 0);
+			CHECK(hip->kv_pool_stats().used_blocks == 2u);
+			CHECK(hip->kv_pool_stats().free_blocks == 1u);
+
+			/* Needs 2 blocks across slots 1 & 2 when only 1 block is free -> atomic -ENOSPC */
+			const BatchItem oom_batch[2] = {{1u, 0u}, {2u, 0u}};
+			CHECK(hip->reserve_batch_kv_blocks(oom_batch, 2u) == -ENOSPC);
+			CHECK(hip->kv_pool_stats().used_blocks == 2u);
+			CHECK(hip->kv_pool_stats().free_blocks == 1u);
+			CHECK(hip->run_layer_range_batched(0u, q3_hd64_cfg.n_layers, oom_batch, 2u) == -ENOSPC);
+			CHECK(hip->kv_pool_stats().used_blocks == 2u);
+			CHECK(hip->kv_pool_stats().free_blocks == 1u);
+
+			/* Single-slot prefill exceeding remaining capacity -> -ENOSPC without mutation */
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 1u, 0u, 20u) == -ENOSPC);
+			CHECK(hip->kv_pool_stats().used_blocks == 2u);
+			CHECK(hip->kv_pool_stats().free_blocks == 1u);
+
+			/* 12f. Paged PrefillDecode export_layer_state / import_layer_state across 2 blocks + partial slice */
+			KvPoolConfig xfer_cfg{64u, 2u, 64u, KvCacheType::Q8_0, KvCacheType::Q4_0};
+			CHECK(hip->alloc_state_paged(xfer_cfg) == 0);
+			cinder_metal_ctx_t *mctx = nullptr;
+			cinder_metal_buf_t *shared = nullptr;
+			CHECK(cinder_metal_ctx_create(&mctx) == 0);
+			CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct cinder_metal_buf_info bi{};
+			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+
+			/* Exporting unallocated blocks fails with -EINVAL */
+			CHECK(hip->export_layer_state(0u, 0u, 20u, shared, 0u) == -EINVAL);
+
+			/* Write distinctive byte pattern across 20 tokens (2 blocks) via import, then export & verify exact bytes */
+			const size_t bytes_20 = hip->layer_state_bytes(0u, 20u);
+			std::vector<uint8_t> pattern20(bytes_20);
+			for (size_t i = 0; i < bytes_20; i++)
+				pattern20[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+			std::memcpy(bi.cpu_ptr, pattern20.data(), bytes_20);
+			CHECK(hip->import_layer_state(0u, 0u, 20u, shared, 0u) == 0);
+			CHECK(hip->kv_pool_stats().used_blocks == 2u);
+
+			std::memset(bi.cpu_ptr, 0, bytes_20);
+			CHECK(hip->export_layer_state(0u, 0u, 20u, shared, 0u) == 0);
+			CHECK(std::memcmp(bi.cpu_ptr, pattern20.data(), bytes_20) == 0);
+
+			/* Unaligned partial-block import [5..20) must preserve tokens [0..5) in block 0! */
+			const size_t bytes_15 = hip->layer_state_bytes(0u, 15u);
+			std::vector<uint8_t> patch15(bytes_15, 0xA5u);
+			std::memcpy(bi.cpu_ptr, patch15.data(), bytes_15);
+			CHECK(hip->import_layer_state(0u, 5u, 15u, shared, 0u) == 0);
+
+			std::memset(bi.cpu_ptr, 0, bytes_20);
+			CHECK(hip->export_layer_state(0u, 0u, 20u, shared, 0u) == 0);
+			const size_t k_tok_bytes = q3_hd64_cfg.n_kv_heads * kv_row_bytes(KvCacheType::Q8_0, 64u);
+			const size_t v_tok_bytes = q3_hd64_cfg.n_kv_heads * kv_row_bytes(KvCacheType::Q4_0, 64u);
+			const auto *exp_ptr = static_cast<const uint8_t *>(bi.cpu_ptr);
+			/* Tokens 0..4 preserved identically; tokens 5..19 updated to 0xA5 */
+			CHECK(std::memcmp(exp_ptr, pattern20.data(), 5u * k_tok_bytes) == 0);
+			for (size_t i = 5u * k_tok_bytes; i < 20u * k_tok_bytes; i++)
+				CHECK(exp_ptr[i] == 0xA5u);
+			const uint8_t *exp_v = exp_ptr + 20u * k_tok_bytes;
+			const uint8_t *pat_v = pattern20.data() + 20u * k_tok_bytes;
+			CHECK(std::memcmp(exp_v, pat_v, 5u * v_tok_bytes) == 0);
+			for (size_t i = 5u * v_tok_bytes; i < 20u * v_tok_bytes; i++)
+				CHECK(exp_v[i] == 0xA5u);
+
+			CHECK(cinder_metal_buf_destroy(shared) == 0);
+			cinder_metal_ctx_destroy(mctx);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* 12e. CoW prefix sharing + restore_state_snapshot_slot(..., skip_kv_blocks) on hybrid Qwen3.5 */
+		TempFile q35_hd64_tf;
+		write_minimal_qwen35_gguf(q35_hd64_tf, 64u);
+		GgufFile q35_hd64_gguf;
+		ModelConfig q35_hd64_cfg;
+		CHECK(q35_hd64_gguf.open(q35_hd64_tf.path) == 0);
+		CHECK(q35_hd64_gguf.parse_model_config(q35_hd64_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(q35_hd64_gguf, q35_hd64_cfg, 0u, q35_hd64_cfg.n_layers, true, true) == 0);
+
+			KvPoolConfig hyb_cfg{64u, 4u, 128u, KvCacheType::Q8_0, KvCacheType::Q4_0};
+			CHECK(hip->alloc_state_paged(hyb_cfg) == 0);
+
+			std::vector<int32_t> prompt37(37u);
+			for (uint32_t i = 0u; i < 37u; i++)
+				prompt37[i] = static_cast<int32_t>((i % 15u) + 1u);
+			CHECK(hip->embed_tokens(prompt37.data(), 37u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q35_hd64_cfg.n_layers, 0u, 0u, 37u) == 0);
+			CHECK(hip->commit_full_kv_blocks(0u, prompt37.data(), 0u, 37u) == 0);
+			CHECK(hip->kv_pool_stats().used_blocks == 3u); /* 2 full sealed + 1 partial trailing */
+
+			StateSnapshot snap37;
+			CHECK(hip->capture_state_snapshot_slot(0u, 37u, 0u, snap37) == 0);
+			CHECK(snap37.payload.size() >= sizeof(StateSnapshotHeader));
+			StateSnapshotHeader hdr37{};
+			std::memcpy(&hdr37, snap37.payload.data(), sizeof(hdr37));
+			CHECK(hdr37.magic == kSnapMagicHip && hdr37.version == 2u);
+			CHECK(hdr37.kv_type_k == static_cast<uint32_t>(KvCacheType::Q8_0));
+			CHECK(hdr37.kv_type_v == static_cast<uint32_t>(KvCacheType::Q4_0));
+
+			/* Pin 2 full blocks (32 tokens) on slot 1 via CoW prefix sharing */
+			uint32_t matched = 0u;
+			CHECK(hip->match_and_pin_prefix_blocks(1u, prompt37.data(), 32u, matched) == 0);
+			CHECK(matched == 32u);
+			CHECK(hip->kv_pool_stats().shared_block_hits == 2u);
+			CHECK(hip->kv_pool_stats().used_blocks == 3u); /* blocks 0 & 1 shared! */
+
+			/* Invalid skip_kv_blocks > pinned rejected without mutating slot 1 */
+			CHECK(hip->restore_state_snapshot_slot(1u, snap37, 37u, 3u) == -EINVAL);
+			CHECK(hip->kv_pool_stats().used_blocks == 3u);
+
+			/* Restore with skip_kv_blocks=2 skips pinned blocks 0 & 1:
+			 * copies ONLY block 2 (1 K + 1 V) + 2 linear recurrent buffers = 4 H2D memcpys! */
+			mock_hip_state *st = get_state();
+			const int h2d_before_skip = st->h2d_memcpy_count;
+			CHECK(hip->restore_state_snapshot_slot(1u, snap37, 37u, 2u) == 0);
+			CHECK(st->h2d_memcpy_count == h2d_before_skip + 4);
+			CHECK(hip->kv_pool_stats().used_blocks == 4u); /* 2 shared + 2 private trailing */
+
+			/* Compare against full restore (skip_kv_blocks=0) on slot 2:
+			 * copies all 3 blocks (3 K + 3 V) + 2 linear recurrent buffers = 8 H2D memcpys! */
+			const int h2d_before_full = st->h2d_memcpy_count;
+			CHECK(hip->restore_state_snapshot_slot(2u, snap37, 37u, 0u) == 0);
+			CHECK(st->h2d_memcpy_count == h2d_before_full + 8);
+			CHECK(hip->kv_pool_stats().used_blocks == 7u);
+
+			/* Truncating slot 1 releases its private trailing block and decrements shared refcount */
+			hip->truncate_slot_kv_blocks(1u, 1u);
+			CHECK(hip->kv_pool_stats().used_blocks == 6u);
+
+			/* Mismatched KV type snapshot rejected cleanly with -EINVAL */
+			KvPoolConfig f16_cfg{64u, 2u, 64u, KvCacheType::F16, KvCacheType::F16};
+			CHECK(hip->alloc_state_paged(f16_cfg) == 0);
+			CHECK(hip->restore_state_snapshot_slot(0u, snap37, 37u, 0u) == -EINVAL);
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
+
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
-	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/zero-leak checks passed\n");
+	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/paged-kv/zero-leak checks passed\n");
 }
 
 } /* namespace */
