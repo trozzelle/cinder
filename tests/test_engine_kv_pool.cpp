@@ -275,7 +275,8 @@ std::string write_tiny_model(ArchKind arch,
 			     uint32_t seed,
 			     uint32_t head_dim = 64u,
 			     uint32_t idx_topk = 16u,
-			     uint32_t idx_kpool = 4u)
+			     uint32_t idx_kpool = 4u,
+			     uint32_t context_len = 128u)
 {
 	const uint32_t NH = 4u, NKV = 2u;
 	const uint32_t HD = head_dim;
@@ -300,7 +301,7 @@ std::string write_tiny_model(ArchKind arch,
 	w.add_u32(a + ".attention.head_count_kv", NKV);
 	w.add_u32(a + ".attention.key_length", HD);
 	w.add_u32(a + ".rope.dimension_count", (arch == ArchKind::Qwen3) ? HD : (HD / 2u));
-	w.add_u32(a + ".context_length", 128u);
+	w.add_u32(a + ".context_length", context_len);
 	w.add_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
 	w.add_f32(a + ".rope.freq_base", 10000.0f);
 
@@ -1662,15 +1663,12 @@ void test_backend_defaults_and_snapshot_v2_validation()
 	CHECK(stub.restore_state_snapshot_slot(0u, dummy_snap, 0u, 1u) == -ENOSYS,
 	      "base restore_state_snapshot_slot rejects skip_kv_blocks > 0 with -ENOSYS");
 
-	/* If a Metal device is available, verify MetalBackend v2 bridge rejects skip_kv_blocks > 0 & Q8_0 */
+	/* MetalBackend now implements paged KV & skip_kv_blocks > 0 natively;
+	 * verify invalid KvCacheType enum is still rejected with -EINVAL. */
 	cinder_metal_ctx_t *mctx = nullptr;
 	if (cinder_metal_ctx_create(&mctx) == 0 && mctx) {
 		auto metal_be = create_metal_backend(mctx);
 		if (metal_be) {
-			CHECK(metal_be->restore_state_snapshot_slot(0u, dummy_snap, 0u, 1u) == -ENOSYS,
-			      "MetalBackend rejects skip_kv_blocks > 0 with -ENOSYS");
-			CHECK(metal_be->alloc_state_paged({32u, 1u, 0u, KvCacheType::Q8_0, KvCacheType::F16}) == -ENOSYS,
-			      "MetalBackend rejects Q8_0 with -ENOSYS");
 			CHECK(metal_be->alloc_state_paged({32u, 1u, 0u, static_cast<KvCacheType>(99u), KvCacheType::F16}) == -EINVAL,
 			      "MetalBackend rejects invalid KvCacheType enum with -EINVAL");
 		}
@@ -1713,10 +1711,584 @@ void test_backend_defaults_and_snapshot_v2_validation()
 	std::printf("[PASS] test_backend_defaults_and_snapshot_v2_validation\n");
 }
 
+/* -------------------------------------------------------------------------- */
+/* MetalBackend GPU paged KV, quantization, Split-K, CoW & QSA tests          */
+/* -------------------------------------------------------------------------- */
+
+void test_metal_paged_quant_parity(cinder_metal_ctx_t *mctx)
+{
+	/* 1. head_dim = 64: Metal vs CPU across F16, Q8_0, Q4_0, and mixed (K, V) */
+	ScopedTempFile tmp64(write_tiny_model(ArchKind::Qwen3, 420u, 64u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp64.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	std::vector<int32_t> prompt0(26u), prompt1(19u);
+	for (uint32_t i = 0u; i < prompt0.size(); i++)
+		prompt0[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+	for (uint32_t i = 0u; i < prompt1.size(); i++)
+		prompt1[i] = static_cast<int32_t>(7u + (i * 9u) % (cfg.vocab_size - 8u));
+
+	const std::pair<KvCacheType, KvCacheType> configs[5] = {
+		{KvCacheType::F16,  KvCacheType::F16},
+		{KvCacheType::Q8_0, KvCacheType::Q8_0},
+		{KvCacheType::Q4_0, KvCacheType::Q4_0},
+		{KvCacheType::Q8_0, KvCacheType::F16},
+		{KvCacheType::F16,  KvCacheType::Q4_0},
+	};
+
+	float worst_f16 = 0.0f;
+	float worst_q   = 0.0f;
+	for (const auto &[tk, tv] : configs) {
+		auto cpu = create_cpu_backend();
+		auto mtl = create_metal_backend(mctx);
+		CHECK(cpu && mtl, "create cpu & metal backends");
+		CHECK(cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0,
+		      "load qwen3 hd=64");
+		KvPoolConfig pcfg{64u, 2u, 0u, tk, tv};
+		CHECK(cpu->alloc_state_paged(pcfg) == 0 && mtl->alloc_state_paged(pcfg) == 0,
+		      "alloc paged cpu & metal");
+
+		/* Prefill slot 0 and slot 1 independently */
+		CHECK(cpu->embed_tokens(prompt0.data(), static_cast<uint32_t>(prompt0.size())) == 0 &&
+		      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(prompt0.size())) == 0 &&
+		      mtl->embed_tokens(prompt0.data(), static_cast<uint32_t>(prompt0.size())) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(prompt0.size())) == 0,
+		      "slot 0 prefill");
+		CHECK(cpu->embed_tokens(prompt1.data(), static_cast<uint32_t>(prompt1.size())) == 0 &&
+		      cpu->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, static_cast<uint32_t>(prompt1.size())) == 0 &&
+		      mtl->embed_tokens(prompt1.data(), static_cast<uint32_t>(prompt1.size())) == 0 &&
+		      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, static_cast<uint32_t>(prompt1.size())) == 0,
+		      "slot 1 prefill");
+
+		/* Batched decode 3 steps across slot 0 & slot 1 */
+		uint32_t pos0 = static_cast<uint32_t>(prompt0.size());
+		uint32_t pos1 = static_cast<uint32_t>(prompt1.size());
+		int32_t tok0 = 11, tok1 = 23;
+		std::vector<float> lg_c(2u * cfg.vocab_size), lg_m(2u * cfg.vocab_size);
+		for (uint32_t step = 0u; step < 3u; step++) {
+			const int32_t btoks[2]    = {tok0, tok1};
+			const BatchItem bitems[2] = {{0u, pos0}, {1u, pos1}};
+			CHECK(cpu->embed_tokens(btoks, 2u) == 0 &&
+			      cpu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+			      cpu->final_norm_and_lm_head(2u, false, lg_c.data()) == 0,
+			      "cpu batched decode");
+			CHECK(mtl->embed_tokens(btoks, 2u) == 0 &&
+			      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+			      mtl->final_norm_and_lm_head(2u, false, lg_m.data()) == 0,
+			      "metal batched decode");
+
+			const float diff = max_abs_diff(lg_c, lg_m);
+			const float tol  = (tk == KvCacheType::F16 && tv == KvCacheType::F16) ? 1e-3f : 5e-3f;
+			CHECK(diff < tol, "metal vs cpu paged quant logits parity");
+			if (tk == KvCacheType::F16 && tv == KvCacheType::F16)
+				worst_f16 = std::max(worst_f16, diff);
+			else
+				worst_q = std::max(worst_q, diff);
+
+			std::vector<float> c0(lg_c.begin(), lg_c.begin() + cfg.vocab_size);
+			std::vector<float> m0(lg_m.begin(), lg_m.begin() + cfg.vocab_size);
+			std::vector<float> c1(lg_c.begin() + cfg.vocab_size, lg_c.end());
+			std::vector<float> m1(lg_m.begin() + cfg.vocab_size, lg_m.end());
+			CHECK(argmax_vec(c0) == argmax_vec(m0) && argmax_vec(c1) == argmax_vec(m1),
+			      "metal vs cpu 100% greedy argmax match");
+			tok0 = argmax_vec(c0);
+			tok1 = argmax_vec(c1);
+			pos0++;
+			pos1++;
+		}
+		const auto st = mtl->kv_pool_stats();
+		CHECK(st.kv_type_k == tk && st.kv_type_v == tv && st.used_blocks == 4u,
+		      "metal kv_pool_stats types & block count");
+	}
+
+	/* 2. head_dim = 48 (non-multiple of 32): rejects Q8_0/Q4_0, runs F16 element-per-thread fallback */
+	ScopedTempFile tmp48(write_tiny_model(ArchKind::Qwen3, 480u, 48u));
+	GgufFile gguf48;
+	CHECK(gguf48.open(tmp48.path(), &err) == 0, err.c_str());
+	ModelConfig cfg48;
+	CHECK(gguf48.parse_model_config(cfg48, &err) == 0, err.c_str());
+
+	auto cpu48 = create_cpu_backend();
+	auto mtl48 = create_metal_backend(mctx);
+	CHECK(cpu48 && mtl48, "create hd=48 backends");
+	CHECK(cpu48->load_model(gguf48, cfg48, 0u, cfg48.n_layers, true, true) == 0 &&
+	      mtl48->load_model(gguf48, cfg48, 0u, cfg48.n_layers, true, true) == 0,
+	      "load hd=48");
+	CHECK(mtl48->alloc_state_paged({64u, 2u, 0u, KvCacheType::Q8_0, KvCacheType::F16}) == -EINVAL &&
+	      mtl48->alloc_state_paged({64u, 2u, 0u, KvCacheType::F16, KvCacheType::Q8_0}) == -EINVAL &&
+	      mtl48->alloc_state_paged({64u, 2u, 0u, KvCacheType::Q4_0, KvCacheType::F16}) == -EINVAL &&
+	      mtl48->alloc_state_paged({64u, 2u, 0u, KvCacheType::F16, KvCacheType::Q4_0}) == -EINVAL,
+	      "metal hd=48 rejects Q8_0/Q4_0");
+	CHECK(cpu48->alloc_state_paged({64u, 2u, 0u, KvCacheType::F16, KvCacheType::F16}) == 0 &&
+	      mtl48->alloc_state_paged({64u, 2u, 0u, KvCacheType::F16, KvCacheType::F16}) == 0,
+	      "metal hd=48 accepts F16");
+
+	std::vector<float> lg_c48(cfg48.vocab_size), lg_m48(cfg48.vocab_size);
+	CHECK(cpu48->embed_tokens(prompt0.data(), 20u) == 0 &&
+	      cpu48->run_layer_range_slot(0u, cfg48.n_layers, 0u, 0u, 20u) == 0 &&
+	      cpu48->final_norm_and_lm_head(20u, true, lg_c48.data()) == 0, "cpu hd=48 forward");
+	CHECK(mtl48->embed_tokens(prompt0.data(), 20u) == 0 &&
+	      mtl48->run_layer_range_slot(0u, cfg48.n_layers, 0u, 0u, 20u) == 0 &&
+	      mtl48->final_norm_and_lm_head(20u, true, lg_m48.data()) == 0, "metal hd=48 forward");
+	const float err48 = max_abs_diff(lg_c48, lg_m48);
+	CHECK(err48 < 1e-3f && argmax_vec(lg_c48) == argmax_vec(lg_m48),
+	      "metal hd=48 F16 fallback matches CPU");
+
+	std::printf("[PASS] test_metal_paged_quant_parity (f16=%.3e quant=%.3e hd48=%.3e)\n",
+		    worst_f16, worst_q, err48);
+}
+
+void test_metal_splitk_exactness(cinder_metal_ctx_t *mctx)
+{
+	/* Test both ungated FullAttention (qwen3) and gated FullAttention (qwen35)
+	 * at seq_len = 640 (>= kSplitKMinSeq = 512, triggers 2-pass Split-K FlashDecoding!) */
+	const ArchKind archs[2] = {ArchKind::Qwen3, ArchKind::Qwen35};
+	const KvCacheType types[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+
+	float worst_single = 0.0f;
+	float worst_batch  = 0.0f;
+
+	for (uint32_t ai = 0u; ai < 2u; ai++) {
+		const ArchKind arch = archs[ai];
+		ScopedTempFile tmp(write_tiny_model(arch, 640u + ai * 37u, 64u, 16u, 4u, /*context_len=*/768u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> long_prompt(640u);
+		for (uint32_t i = 0u; i < 640u; i++)
+			long_prompt[i] = static_cast<int32_t>(2u + (i * 13u + 5u) % (cfg.vocab_size - 3u));
+		std::vector<int32_t> short_prompt(30u);
+		for (uint32_t i = 0u; i < 30u; i++)
+			short_prompt[i] = static_cast<int32_t>(4u + (i * 7u) % (cfg.vocab_size - 5u));
+
+		for (KvCacheType kt : types) {
+			auto cpu = create_cpu_backend();
+			auto mtl = create_metal_backend(mctx);
+			CHECK(cpu && mtl, "create splitk backends");
+			CHECK(cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0,
+			      "load splitk model");
+			KvPoolConfig pcfg{768u, 2u, 0u, kt, kt};
+			CHECK(cpu->alloc_state_paged(pcfg) == 0 && mtl->alloc_state_paged(pcfg) == 0,
+			      "alloc splitk paged");
+
+			/* Chunked prefill 640 tokens on slot 0 (chunks of 128) */
+			for (uint32_t off = 0u; off < 640u; off += 128u) {
+				CHECK(cpu->embed_tokens(long_prompt.data() + off, 128u) == 0 &&
+				      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, off, 128u) == 0,
+				      "cpu prefill chunk");
+				CHECK(mtl->embed_tokens(long_prompt.data() + off, 128u) == 0 &&
+				      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, off, 128u) == 0,
+				      "metal prefill chunk");
+			}
+			/* Short prompt (30 tokens) on slot 1 to exercise empty splits in batched Split-K! */
+			CHECK(cpu->embed_tokens(short_prompt.data(), 30u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 30u) == 0 &&
+			      mtl->embed_tokens(short_prompt.data(), 30u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 30u) == 0,
+			      "short slot 1 prefill");
+
+			/* Single-slot decode at pos = 640 (triggers Split-K!) */
+			const int32_t tok0 = 15;
+			std::vector<float> lg_c(cfg.vocab_size), lg_m(cfg.vocab_size);
+			CHECK(cpu->embed_tokens(&tok0, 1u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 640u, 1u) == 0 &&
+			      cpu->final_norm_and_lm_head(1u, true, lg_c.data()) == 0,
+			      "cpu splitk single decode");
+			CHECK(mtl->embed_tokens(&tok0, 1u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 640u, 1u) == 0 &&
+			      mtl->final_norm_and_lm_head(1u, true, lg_m.data()) == 0,
+			      "metal splitk single decode");
+
+			const float d_single = max_abs_diff(lg_c, lg_m);
+			const float tol = (kt == KvCacheType::F16) ? 1e-3f : 2e-3f;
+			CHECK(d_single < tol && argmax_vec(lg_c) == argmax_vec(lg_m),
+			      "metal Split-K single decode matches CPU oracle");
+			worst_single = std::max(worst_single, d_single);
+
+			/* Batched decode with slot 0 (pos=641, long -> Split-K) & slot 1 (pos=30, short -> empty splits!) */
+			const int32_t btoks[2]    = {argmax_vec(lg_c), 19};
+			const BatchItem bitems[2] = {{0u, 641u}, {1u, 30u}};
+			std::vector<float> blg_c(2u * cfg.vocab_size), blg_m(2u * cfg.vocab_size);
+			CHECK(cpu->embed_tokens(btoks, 2u) == 0 &&
+			      cpu->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+			      cpu->final_norm_and_lm_head(2u, false, blg_c.data()) == 0,
+			      "cpu splitk batched decode");
+			CHECK(mtl->embed_tokens(btoks, 2u) == 0 &&
+			      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+			      mtl->final_norm_and_lm_head(2u, false, blg_m.data()) == 0,
+			      "metal splitk batched decode");
+
+			const float d_batch = max_abs_diff(blg_c, blg_m);
+			CHECK(d_batch < tol, "metal Split-K mixed-length batched decode matches CPU");
+			worst_batch = std::max(worst_batch, d_batch);
+
+			std::vector<float> c0(blg_c.begin(), blg_c.begin() + cfg.vocab_size);
+			std::vector<float> m0(blg_m.begin(), blg_m.begin() + cfg.vocab_size);
+			std::vector<float> c1(blg_c.begin() + cfg.vocab_size, blg_c.end());
+			std::vector<float> m1(blg_m.begin() + cfg.vocab_size, blg_m.end());
+			CHECK(argmax_vec(c0) == argmax_vec(m0) && argmax_vec(c1) == argmax_vec(m1),
+			      "metal Split-K batched argmax parity (long + short empty-split slots)");
+		}
+	}
+
+	std::printf("[PASS] test_metal_splitk_exactness (seq=640, qwen3+qwen35, F16/Q8_0/Q4_0: single=%.3e batch=%.3e)\n",
+		    worst_single, worst_batch);
+}
+
+void test_metal_cow_and_snapshot_skip_kv_blocks(cinder_metal_ctx_t *mctx)
+{
+	/* 1. CoW prefix sharing across slots 0 & 1 on Metal (F16, Q8_0, Q4_0) -> bit-exact logits */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 1234u, 64u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> prompt(35u);
+		for (uint32_t i = 0u; i < 35u; i++)
+			prompt[i] = static_cast<int32_t>(2u + (i * 7u) % (cfg.vocab_size - 3u));
+		const int32_t next_tok = 9;
+
+		const KvCacheType types[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+		for (KvCacheType kt : types) {
+			auto mtl = create_metal_backend(mctx);
+			CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl->alloc_state_paged({64u, 3u, 128u, kt, kt}) == 0, "init metal CoW");
+
+			CHECK(mtl->embed_tokens(prompt.data(), 35u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 35u) == 0 &&
+			      mtl->commit_full_kv_blocks(0u, prompt.data(), 0u, 35u) == 0,
+			      "metal slot 0 prefill & commit");
+
+			uint32_t matched = 0u;
+			CHECK(mtl->match_and_pin_prefix_blocks(1u, prompt.data(), 34u, matched) == 0 &&
+			      matched == 32u, "metal slot 1 pinned 32 prefix tokens");
+			CHECK(mtl->embed_tokens(prompt.data() + 32u, 3u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 32u, 3u) == 0,
+			      "metal slot 1 trailing 3 tokens");
+
+			const auto st = mtl->kv_pool_stats();
+			CHECK(st.used_blocks == 4u && st.shared_block_hits == 2u,
+			      "metal CoW shares 2 prefix blocks");
+
+			const int32_t btoks[2] = {next_tok, next_tok};
+			const BatchItem bitems[2] = {{0u, 35u}, {1u, 35u}};
+			std::vector<float> lg_both(2u * cfg.vocab_size);
+			CHECK(mtl->embed_tokens(btoks, 2u) == 0 &&
+			      mtl->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0 &&
+			      mtl->final_norm_and_lm_head(2u, false, lg_both.data()) == 0,
+			      "metal CoW batched decode");
+
+			std::vector<float> lg0(lg_both.begin(), lg_both.begin() + cfg.vocab_size);
+			std::vector<float> lg1(lg_both.begin() + cfg.vocab_size, lg_both.end());
+			CHECK(max_abs_diff(lg0, lg1) == 0.0f,
+			      "metal CoW slot 1 logits bit-exact vs slot 0");
+		}
+	}
+
+	/* 2. Hybrid qwen35 StateSnapshot v2 + skip_kv_blocks = 2 on Metal */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 3210u, 64u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> prompt(37u);
+		for (uint32_t i = 0u; i < 37u; i++)
+			prompt[i] = static_cast<int32_t>(4u + (i * 11u) % (cfg.vocab_size - 5u));
+		const int32_t next_tok = 17;
+
+		const KvCacheType types[2] = {KvCacheType::F16, KvCacheType::Q8_0};
+		for (KvCacheType kt : types) {
+			auto mtl = create_metal_backend(mctx);
+			CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl->alloc_state_paged({64u, 4u, 192u, kt, kt}) == 0, "init metal qwen35");
+
+			CHECK(mtl->embed_tokens(prompt.data(), 37u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 37u) == 0 &&
+			      mtl->commit_full_kv_blocks(0u, prompt.data(), 0u, 37u) == 0,
+			      "metal qwen35 prefill & commit");
+
+			StateSnapshot snap;
+			CHECK(mtl->capture_state_snapshot_slot(0u, 37u, 0u, snap) == 0, "metal capture snap");
+			StateSnapshotHeader hdr{};
+			CHECK(snap.payload.size() >= sizeof(hdr), "metal snap header size");
+			std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+			CHECK(hdr.magic == kSnapMagicMetal && hdr.version == 2u &&
+			      hdr.kv_type_k == static_cast<uint32_t>(kt) &&
+			      hdr.kv_type_v == static_cast<uint32_t>(kt), "metal v2 header");
+
+			if (kt == KvCacheType::Q8_0) {
+				auto mtl_f16 = create_metal_backend(mctx);
+				CHECK(mtl_f16 &&
+				      mtl_f16->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+				      mtl_f16->alloc_state_paged({64u, 2u, 128u, KvCacheType::F16, KvCacheType::F16}) == 0,
+				      "init metal F16 mismatch");
+				CHECK(mtl_f16->restore_state_snapshot_slot(0u, snap, 37u, 0u) == -EINVAL,
+				      "metal Q8_0 snapshot rejected by F16 backend");
+			}
+
+			CHECK(mtl->restore_state_snapshot_slot(1u, snap, 37u, 0u) == 0, "metal slot 1 full restore");
+
+			uint32_t pinned = 0u;
+			CHECK(mtl->match_and_pin_prefix_blocks(2u, prompt.data(), 32u, pinned) == 0 &&
+			      pinned == 32u, "metal slot 2 pin 2 blocks");
+			CHECK(mtl->restore_state_snapshot_slot(2u, snap, 37u, 3u) == -EINVAL,
+			      "metal skip_kv_blocks > pinned rejected");
+			CHECK(mtl->restore_state_snapshot_slot(2u, snap, 37u, 2u) == 0,
+			      "metal slot 2 partial restore skip_kv_blocks=2");
+
+			const auto st = mtl->kv_pool_stats();
+			CHECK(st.used_blocks == 7u && st.shared_block_hits == 2u,
+			      "metal skip_kv_blocks=2 kept 2 blocks shared");
+
+			std::vector<float> lg1(cfg.vocab_size), lg2(cfg.vocab_size);
+			CHECK(mtl->embed_tokens(&next_tok, 1u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 37u, 1u) == 0 &&
+			      mtl->final_norm_and_lm_head(1u, true, lg1.data()) == 0, "metal slot 1 decode");
+			CHECK(mtl->embed_tokens(&next_tok, 1u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 2u, 37u, 1u) == 0 &&
+			      mtl->final_norm_and_lm_head(1u, true, lg2.data()) == 0, "metal slot 2 decode");
+			CHECK(max_abs_diff(lg1, lg2) == 0.0f,
+			      "metal qwen35 skip_kv_blocks=2 matches full restore bit-for-bit");
+		}
+	}
+
+	std::printf("[PASS] test_metal_cow_and_snapshot_skip_kv_blocks (max_err=0.000e+00)\n");
+}
+
+void test_metal_qsa_prefill_decode_and_enospc(cinder_metal_ctx_t *mctx)
+{
+	/* 1. qwen4exp QSA paged sparse attention (F16/Q8_0/Q4_0) vs CPU + skip_kv_blocks restore */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 7770u, 64u, /*idx_topk=*/12u, /*idx_kpool=*/4u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> prompt(24u);
+		for (uint32_t i = 0u; i < 24u; i++)
+			prompt[i] = static_cast<int32_t>(3u + (i * 5u) % (cfg.vocab_size - 4u));
+		const int32_t next_tok = 7;
+
+		const KvCacheType types[3] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+		for (KvCacheType kt : types) {
+			auto cpu = create_cpu_backend();
+			auto mtl = create_metal_backend(mctx);
+			CHECK(cpu && mtl, "create qwen4exp backends");
+			CHECK(cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      cpu->alloc_state_paged({64u, 2u, 128u, kt, kt}) == 0 &&
+			      mtl->alloc_state_paged({64u, 2u, 128u, kt, kt}) == 0,
+			      "init qwen4exp cpu & metal");
+
+			CHECK(cpu->set_ple_tokens_slot(0u, prompt.data(), 0u, 24u) == 0 &&
+			      cpu->embed_tokens(prompt.data(), 24u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 24u) == 0,
+			      "cpu qwen4exp prefill");
+			CHECK(mtl->set_ple_tokens_slot(0u, prompt.data(), 0u, 24u) == 0 &&
+			      mtl->embed_tokens(prompt.data(), 24u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 24u) == 0 &&
+			      mtl->commit_full_kv_blocks(0u, prompt.data(), 0u, 24u) == 0,
+			      "metal qwen4exp prefill & commit");
+
+			StateSnapshot snap;
+			CHECK(mtl->capture_state_snapshot_slot(0u, 24u, 0u, snap) == 0, "metal qwen4exp capture");
+			uint32_t pinned = 0u;
+			CHECK(mtl->match_and_pin_prefix_blocks(1u, prompt.data(), 16u, pinned) == 0 &&
+			      pinned == 16u, "metal qwen4exp pin 1 block");
+			CHECK(mtl->restore_state_snapshot_slot(1u, snap, 24u, 1u) == 0,
+			      "metal qwen4exp restore skip_kv_blocks=1");
+
+			std::vector<float> lg_c(cfg.vocab_size), lg_m0(cfg.vocab_size), lg_m1(cfg.vocab_size);
+			CHECK(cpu->set_ple_tokens_slot(0u, &next_tok, 24u, 1u) == 0 &&
+			      cpu->embed_tokens(&next_tok, 1u) == 0 &&
+			      cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 24u, 1u) == 0 &&
+			      cpu->final_norm_and_lm_head(1u, true, lg_c.data()) == 0, "cpu qwen4exp decode");
+			CHECK(mtl->set_ple_tokens_slot(0u, &next_tok, 24u, 1u) == 0 &&
+			      mtl->embed_tokens(&next_tok, 1u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 24u, 1u) == 0 &&
+			      mtl->final_norm_and_lm_head(1u, true, lg_m0.data()) == 0, "metal qwen4exp slot 0 decode");
+			CHECK(mtl->set_ple_tokens_slot(1u, &next_tok, 24u, 1u) == 0 &&
+			      mtl->embed_tokens(&next_tok, 1u) == 0 &&
+			      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 24u, 1u) == 0 &&
+			      mtl->final_norm_and_lm_head(1u, true, lg_m1.data()) == 0, "metal qwen4exp slot 1 decode");
+
+			const float tol = (kt == KvCacheType::F16) ? 1e-3f : 2e-3f;
+			CHECK(max_abs_diff(lg_c, lg_m0) < tol && argmax_vec(lg_c) == argmax_vec(lg_m0),
+			      "metal qwen4exp QSA paged matches CPU oracle");
+			CHECK(max_abs_diff(lg_m0, lg_m1) == 0.0f,
+			      "metal qwen4exp skip_kv_blocks=1 bit-exact vs slot 0");
+		}
+	}
+
+	/* 2. PrefillDecode export_layer_state / import_layer_state (Metal->Metal & Metal->CPU) */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 5550u, 64u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		std::vector<int32_t> prompt(25u);
+		for (uint32_t i = 0u; i < 25u; i++)
+			prompt[i] = static_cast<int32_t>(3u + (i * 13u) % (cfg.vocab_size - 4u));
+
+		ScopedSharedBuf shared;
+		CHECK(shared.init(256u * 1024u), "init metal transfer shared buf");
+
+		size_t f16_b = 0u, q8_b = 0u, q4_b = 0u;
+		const std::pair<KvCacheType, KvCacheType> configs[4] = {
+			{KvCacheType::F16,  KvCacheType::F16},
+			{KvCacheType::Q8_0, KvCacheType::Q8_0},
+			{KvCacheType::Q4_0, KvCacheType::Q4_0},
+			{KvCacheType::Q8_0, KvCacheType::Q4_0},
+		};
+		for (const auto &[tk, tv] : configs) {
+			auto mtl_pre = create_metal_backend(mctx);
+			auto mtl_dec = create_metal_backend(mctx);
+			auto cpu_dec = create_cpu_backend();
+			CHECK(mtl_pre && mtl_dec && cpu_dec, "create transfer backends");
+			CHECK(mtl_pre->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_dec->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      cpu_dec->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+			      mtl_pre->alloc_state_paged({64u, 1u, 64u, tk, tv}) == 0 &&
+			      mtl_dec->alloc_state_paged({64u, 1u, 64u, tk, tv}) == 0 &&
+			      cpu_dec->alloc_state_paged({64u, 1u, 64u, tk, tv}) == 0,
+			      "init transfer backends");
+
+			const size_t lb = mtl_pre->layer_state_bytes(1u, 25u);
+			if (tk == KvCacheType::F16 && tv == KvCacheType::F16) f16_b = lb;
+			else if (tk == KvCacheType::Q8_0 && tv == KvCacheType::Q8_0) q8_b = lb;
+			else if (tk == KvCacheType::Q4_0 && tv == KvCacheType::Q4_0) q4_b = lb;
+
+			CHECK(mtl_pre->embed_tokens(prompt.data(), 25u) == 0 &&
+			      mtl_pre->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 25u) == 0,
+			      "metal prefill 25 tokens");
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				CHECK(mtl_pre->export_layer_state(l, 0u, 25u, shared.buf(), 0u) == 0 &&
+				      mtl_dec->import_layer_state(l, 0u, 25u, shared.buf(), 0u) == 0 &&
+				      cpu_dec->import_layer_state(l, 0u, 25u, shared.buf(), 0u) == 0,
+				      "export metal -> import metal & cpu");
+			}
+
+			int32_t tok = 12;
+			std::vector<float> lg_p(cfg.vocab_size), lg_m(cfg.vocab_size), lg_c(cfg.vocab_size);
+			CHECK(mtl_pre->embed_tokens(&tok, 1u) == 0 &&
+			      mtl_pre->run_layer_range_slot(0u, cfg.n_layers, 0u, 25u, 1u) == 0 &&
+			      mtl_pre->final_norm_and_lm_head(1u, true, lg_p.data()) == 0, "mtl_pre decode");
+			CHECK(mtl_dec->embed_tokens(&tok, 1u) == 0 &&
+			      mtl_dec->run_layer_range_slot(0u, cfg.n_layers, 0u, 25u, 1u) == 0 &&
+			      mtl_dec->final_norm_and_lm_head(1u, true, lg_m.data()) == 0, "mtl_dec decode");
+			CHECK(cpu_dec->embed_tokens(&tok, 1u) == 0 &&
+			      cpu_dec->run_layer_range_slot(0u, cfg.n_layers, 0u, 25u, 1u) == 0 &&
+			      cpu_dec->final_norm_and_lm_head(1u, true, lg_c.data()) == 0, "cpu_dec decode");
+
+			CHECK(max_abs_diff(lg_p, lg_m) == 0.0f, "Metal->Metal PrefillDecode export/import bit-exact");
+			const float xfer_err = max_abs_diff(lg_p, lg_c);
+			CHECK(xfer_err < 1e-4f && argmax_vec(lg_p) == argmax_vec(lg_c),
+			      "Metal->CPU cross-backend quantized export/import exact parity (< 1e-4)");
+		}
+		CHECK(q4_b < q8_b && q8_b < f16_b, "metal layer_state_bytes shrinks Q4_0 < Q8_0 < F16");
+	}
+
+	/* 3. Tight-pool -ENOSPC slot & recurrent-state preservation on Metal */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 8880u, 64u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto mtl_tight = create_metal_backend(mctx);
+		auto mtl_ref   = create_metal_backend(mctx);
+		CHECK(mtl_tight && mtl_ref, "create metal tight/ref");
+		CHECK(mtl_tight->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      mtl_tight->alloc_state_paged({64u, 2u, 32u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0 &&
+		      mtl_ref->alloc_state_paged({64u, 2u, 128u, KvCacheType::Q8_0, KvCacheType::Q8_0}) == 0,
+		      "alloc metal tight (2 blocks) & ref");
+
+		std::vector<int32_t> prompt(20u);
+		for (uint32_t i = 0u; i < 20u; i++)
+			prompt[i] = static_cast<int32_t>(2u + (i * 3u) % (cfg.vocab_size - 3u));
+
+		CHECK(mtl_tight->embed_tokens(prompt.data(), 20u) == 0 &&
+		      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 20u) == 0 &&
+		      mtl_ref->embed_tokens(prompt.data(), 20u) == 0 &&
+		      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 20u) == 0,
+		      "metal slot 0 prefill 20 tokens");
+		CHECK(mtl_tight->kv_pool_stats().free_blocks == 0u &&
+		      mtl_tight->kv_pool_stats().used_blocks == 2u, "metal tight pool full");
+
+		CHECK(mtl_tight->embed_tokens(prompt.data(), 4u) == 0 &&
+		      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 4u) == -ENOSPC,
+		      "metal slot 1 prefill returns -ENOSPC");
+
+		const int32_t btoks[2] = {10, 11};
+		const BatchItem bitems[2] = {{0u, 20u}, {1u, 0u}};
+		CHECK(mtl_tight->reserve_batch_kv_blocks(bitems, 2u) == -ENOSPC,
+		      "metal reserve_batch_kv_blocks returns -ENOSPC");
+		CHECK(mtl_tight->embed_tokens(btoks, 2u) == 0 &&
+		      mtl_tight->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == -ENOSPC,
+		      "metal run_layer_range_batched returns -ENOSPC without mutating slot 0 DeltaNet");
+
+		std::vector<float> lg_t(cfg.vocab_size), lg_r(cfg.vocab_size);
+		for (uint32_t step = 0u; step < 3u; step++) {
+			const int32_t tok  = static_cast<int32_t>(10u + step);
+			const uint32_t pos = 20u + step;
+			CHECK(mtl_tight->embed_tokens(&tok, 1u) == 0 &&
+			      mtl_tight->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, 1u) == 0 &&
+			      mtl_tight->final_norm_and_lm_head(1u, true, lg_t.data()) == 0,
+			      "metal tight slot 0 decode after -ENOSPC");
+			CHECK(mtl_ref->embed_tokens(&tok, 1u) == 0 &&
+			      mtl_ref->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, 1u) == 0 &&
+			      mtl_ref->final_norm_and_lm_head(1u, true, lg_r.data()) == 0,
+			      "metal ref slot 0 decode");
+			CHECK(max_abs_diff(lg_t, lg_r) == 0.0f,
+			      "metal slot 0 state completely uncorrupted after -ENOSPC");
+		}
+	}
+
+	std::printf("[PASS] test_metal_qsa_prefill_decode_and_enospc\n");
+}
+
 } /* anonymous namespace */
 
-int main()
+int main(int argc, char **argv)
 {
+#if defined(__SANITIZE_ADDRESS__)
+	bool cpu_only = true;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+	bool cpu_only = true;
+#else
+	bool cpu_only = false;
+#endif
+#else
+	bool cpu_only = false;
+#endif
+	for (int i = 1; i < argc; i++) {
+		if (std::strcmp(argv[i], "--cpu-only") == 0)
+			cpu_only = true;
+	}
+
 	test_pool_basic_alloc_and_free();
 	test_pool_cow_prefix_share_and_warm_lru();
 	test_pool_concurrent_dedup();
@@ -1730,6 +2302,19 @@ int main()
 	test_cpu_qsa_paged_and_tight_pool_enospc();
 	test_cpu_cow_protection_restore_atomicity_and_alloc_compat();
 	test_backend_defaults_and_snapshot_v2_validation();
+
+	if (!cpu_only) {
+		cinder_metal_ctx_t *mctx = nullptr;
+		if (cinder_metal_ctx_create(&mctx) != 0 || !mctx) {
+			std::fprintf(stderr, "test_engine_kv_pool: failed to create Metal context\n");
+			return 1;
+		}
+		test_metal_paged_quant_parity(mctx);
+		test_metal_splitk_exactness(mctx);
+		test_metal_cow_and_snapshot_skip_kv_blocks(mctx);
+		test_metal_qsa_prefill_decode_and_enospc(mctx);
+		cinder_metal_ctx_destroy(mctx);
+	}
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_kv_pool: %d failure(s)\n", g_fails);
