@@ -85,7 +85,7 @@ Follow the shallow 2-level fan-out PR split (`AGENTS.md`):
    - Add CPU `QuantCpuOps` handler (`validate_matrix`, `validate_expert`, `slice_rows`, `slice_expert`, `dequant_row`, `dot_row`) registered in `engine/quant_format.cpp`.
    - Add standalone zero-GPU unit tests (bundle validation, zero-copy `materialize_bundle`, row/expert slicing, `total_nbytes()`, `materialize_tensor() == -ENOTSUP`, CPU reference math).
 2. **PR 2a (Metal 4) & PR 2b (R9700 HIP 7) — Parallel Worktrees on Disjoint Files:**
-   - **2a:** Add `engine/kernels/quant_<fmt>.metal` (+ `#include` in `metal_ops.metal`) and register `MetalQuantOps` in `engine/metal_quant_ops.mm`. Add CPU↔Metal parity tests and `test_engine_metal_quant` validation coverage.
+   - **2a:** Add `engine/kernels/quant_<fmt>.metal` (+ `#include` in `metal_ops.metal` and add the file to `ENGINE_METAL_KERNEL_SRCS` in `Makefile` for incremental `.metallib` / embedded MSL builds) and register `MetalQuantOps` in `engine/metal_quant_ops.mm`. Add CPU↔Metal parity tests and `test_engine_metal_quant` validation coverage.
    - **2b:** Add `engine/kernels/quant_<fmt>.hip` (+ `#include` in `r9700_ops.hip`) and register `HipQuantOps` in `engine/hip_quant_ops.cpp`. Add mock-HIP dispatch, rollback, and shared-table leak tests in `tests/test_engine_hip_mock.cpp`.
    - Neither PR 2a nor PR 2b should need edits to `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, or `scheduler.cpp`.
 3. **PR 3 — Integration, Docs & Live Hardware Verification:**
