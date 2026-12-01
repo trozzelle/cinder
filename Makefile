@@ -148,7 +148,7 @@ test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/backend_metal.o
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_metal_ring.c src/cinder_metal_ring.c -lpthread -o build/asan/test_cinder_metal_ring
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_gguf.cpp engine/gguf.cpp engine/tokenizer.cpp -o build/asan/test_engine_gguf
+		-Isrc -Iengine tests/test_engine_gguf.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/tokenizer.cpp -o build/asan/test_engine_gguf
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/mock_hip.c -o build/asan/test_mock_hip.dylib
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -534,9 +534,9 @@ build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o $(METAL_DYLIB)
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/tokenizer.o
+build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/tokenizer.o
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/tokenizer.o -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/tokenizer.o -o $@
 	@echo "Built $@"
 
 build/test_engine_parity: tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB)

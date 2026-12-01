@@ -1,5 +1,5 @@
 /*
- * Cinder Stage 2b.1: engine/kernels/metal_params.h
+ * Cinder Stage 2b.1 / 2b.2: engine/kernels/metal_params.h
  *
  * Exact kernel parameter structs shared by both engine/backend_metal.mm
  * (Objective-C++20) and engine/kernels/metal_ops.metal (Metal 4 MSL).
@@ -79,6 +79,9 @@ struct Conv1dParams {
 	cinder_u32 n_tokens;
 	cinder_u32 qkv_dim;
 	cinder_u32 conv_k;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
 };
 
 struct DeltaNetParams {
@@ -90,12 +93,169 @@ struct DeltaNetParams {
 	cinder_u32 k_dim;
 	cinder_u32 v_dim;
 	float      rms_eps;
+	cinder_u32 gate_sigmoid;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
 };
 
 struct CastWireParams {
 	cinder_u64 half_offset;
 	cinder_u32 count;
 	cinder_u32 pad;
+};
+
+struct MoeRouterParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_experts;
+	cinder_u32 top_k;
+	cinder_u32 norm_weights;
+	float      weights_scale;
+};
+
+struct MoeGateUpParams {
+	cinder_u64 gate_exp_stride;
+	cinder_u64 up_exp_stride;
+	cinder_u64 up_base_offset;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 d_ff_exp;
+	cinder_u32 gate_row_bytes;
+	cinder_u32 up_row_bytes;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 gate_type;
+	cinder_u32 up_type;
+};
+
+struct MoeDownParams {
+	cinder_u64 down_exp_stride;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_ff_exp;
+	cinder_u32 d_model;
+	cinder_u32 down_row_bytes;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 pad;
+};
+
+struct SharedExpGateParams {
+	cinder_u32 n_tokens;
+	cinder_u32 d_model;
+	cinder_u32 has_gate;
+};
+
+struct MhcBroadcastParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc_mult;
+	cinder_u32 d_model;
+};
+
+struct MhcRmsNormParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc_mult;
+	cinder_u32 d_model;
+	float      eps;
+	cinder_u32 x_elem_offset;
+};
+
+struct MhcScaleSiluParams {
+	cinder_u32 n_tokens;
+	cinder_u32 low_rank;
+	cinder_u32 hc_mult;
+	cinder_u32 is_fused;
+	cinder_u32 has_inject;
+};
+
+struct MhcMixGatedParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc_mult;
+	cinder_u32 d_model;
+};
+
+struct MhcCombineParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc_mult;
+	cinder_u32 d_model;
+};
+
+struct QsaWriteRawParams {
+	cinder_u32 n_tokens;
+	cinder_u32 idx_dim;
+	cinder_u32 pos;
+};
+
+struct QsaPoolParams {
+	cinder_u32 b_start;
+	cinder_u32 n_blocks;
+	cinder_u32 kpool;
+	cinder_u32 idx_dim;
+	cinder_u32 idx_rdim;
+	cinder_u32 has_norm;
+	float      eps;
+	float      rope_theta;
+};
+
+struct QsaSelectParams {
+	cinder_u32 n_tokens;
+	cinder_u32 pos;
+	cinder_u32 kpool;
+	cinder_u32 top_k_tok;
+	cinder_u32 n_select_blocks;
+	cinder_u32 max_blocks;
+	cinder_u32 idx_n_heads;
+	cinder_u32 idx_dim;
+	float      scale;
+};
+
+struct QsaSparseAttnParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 n_kv_heads;
+	cinder_u32 head_dim;
+	cinder_u32 pos;
+	cinder_u32 has_output_gate;
+	cinder_u32 kpool;
+	cinder_u32 max_select_blocks;
+	float      scale;
+};
+
+struct PleGateValueParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc_mult;
+	cinder_u32 d_model;
+	cinder_u32 n_groups;
+	cinder_u32 key_streams;
+	cinder_u32 has_k_norm;
+	cinder_u32 has_h_norm;
+	cinder_u32 k_norm_per_stream;
+	cinder_u32 h_norm_per_stream;
+	float      eps;
+};
+
+struct PleConvParams {
+	cinder_u32 n_tokens;
+	cinder_u32 channels;
+	cinder_u32 conv_k;
+	cinder_u32 dilation;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
+};
+
+struct PleAddParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc_mult;
+	cinder_u32 d_model;
+	cinder_u32 conv_streams;
+};
+
+struct Concat2dParams {
+	cinder_u32 n_tokens;
+	cinder_u32 dim_a;
+	cinder_u32 dim_b;
 };
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

@@ -1,8 +1,8 @@
 /*
- * Cinder Stage 2b.1: engine/ggml_dequant.cpp
+ * Cinder Stage 2b.1 / 2b.2: engine/ggml_dequant.cpp
  *
- * Shared GGML dequantization (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K) and
- * tensor validation helpers.
+ * Shared GGML dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K,
+ * Q5_K, Q6_K, IQ4_NL) and tensor validation helpers.
  */
 
 #include "ggml_dequant.h"
@@ -29,6 +29,79 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 		for (uint64_t i = 0; i < ne0; i++)
 			out[i] = bf16_to_f32(read_u16_le(row_ptr + i * 2u));
 		return;
+
+	case GgmlType::Q4_0: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const int q0 = static_cast<int>(qs[l] & 0x0Fu) - 8;
+				const int q1 = static_cast<int>(qs[l] >> 4) - 8;
+				dst[l]      = d * static_cast<float>(q0);
+				dst[l + 16] = d * static_cast<float>(q1);
+			}
+		}
+		return;
+	}
+
+	case GgmlType::Q5_0: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 22u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint32_t qh = read_u32_le(blk + 2u);
+			const uint8_t *qs = blk + 6u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
+				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
+				const int q0 = static_cast<int>((qs[l] & 0x0Fu) | xh0) - 16;
+				const int q1 = static_cast<int>((qs[l] >> 4) | xh1) - 16;
+				dst[l]      = d * static_cast<float>(q0);
+				dst[l + 16] = d * static_cast<float>(q1);
+			}
+		}
+		return;
+	}
+
+	case GgmlType::Q5_1: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 24u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const float m = f16_to_f32(read_u16_le(blk + 2u));
+			const uint32_t qh = read_u32_le(blk + 4u);
+			const uint8_t *qs = blk + 8u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
+				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
+				const uint32_t q0 = (qs[l] & 0x0Fu) | xh0;
+				const uint32_t q1 = (qs[l] >> 4) | xh1;
+				dst[l]      = d * static_cast<float>(q0) + m;
+				dst[l + 16] = d * static_cast<float>(q1) + m;
+			}
+		}
+		return;
+	}
+
+	case GgmlType::IQ4_NL: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			float *dst = out + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				dst[l]      = d * static_cast<float>(kvalues_iq4nl[qs[l] & 0x0Fu]);
+				dst[l + 16] = d * static_cast<float>(kvalues_iq4nl[qs[l] >> 4]);
+			}
+		}
+		return;
+	}
 
 	case GgmlType::Q8_0: {
 		const uint64_t nb = ne0 / 32u;
@@ -181,7 +254,33 @@ int validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t 
 	if (tv->ndims < 2u || tv->dims[0] != expected_in || tv->dims[1] != expected_out)
 		return -EINVAL;
 	const size_t row_bytes = ggml_row_nbytes(tv->type, tv->dims[0]);
-	if (row_bytes == 0u || tv->dims[1] * row_bytes > tv->nbytes)
+	uint64_t total_bytes = 0u;
+	if (row_bytes == 0u ||
+	    __builtin_mul_overflow(tv->dims[1], static_cast<uint64_t>(row_bytes), &total_bytes) ||
+	    total_bytes > tv->nbytes)
+		return -EINVAL;
+	return 0;
+}
+
+int validate_expert_tensor(const TensorView *tv,
+			   uint64_t expected_in,
+			   uint64_t expected_out,
+			   uint64_t expected_experts)
+{
+	if (!tv || !tv->data || !ggml_type_supported(tv->type))
+		return -EINVAL;
+	if (tv->ndims < 3u ||
+	    tv->dims[0] != expected_in ||
+	    tv->dims[1] != expected_out ||
+	    tv->dims[2] != expected_experts)
+		return -EINVAL;
+	const size_t row_bytes = ggml_row_nbytes(tv->type, expected_in);
+	uint64_t exp_bytes = 0u;
+	uint64_t total_bytes = 0u;
+	if (row_bytes == 0u ||
+	    __builtin_mul_overflow(expected_out, static_cast<uint64_t>(row_bytes), &exp_bytes) ||
+	    __builtin_mul_overflow(exp_bytes, expected_experts, &total_bytes) ||
+	    total_bytes > tv->nbytes)
 		return -EINVAL;
 	return 0;
 }
@@ -214,6 +313,115 @@ int load_conv1d_weight_f32(const TensorView *conv,
 		return 0;
 	}
 	return -EINVAL;
+}
+
+int gather_ple_ngram_embeddings(const ModelConfig &cfg,
+				const std::vector<int32_t> &tok_hist,
+				uint32_t pos,
+				uint32_t n_tokens,
+				size_t ple_layer_idx,
+				GgmlType table_type,
+				const uint8_t *table_data,
+				uint64_t table_rows,
+				size_t table_row_bytes,
+				float table_scale,
+				float *dst_out)
+{
+	if (!table_data || table_rows == 0u || table_row_bytes == 0u || !dst_out)
+		return -EINVAL;
+	if (pos > tok_hist.size() || n_tokens > tok_hist.size() - pos)
+		return -EINVAL;
+
+	const uint32_t ngram   = cfg.ple_ngram_size;
+	const uint32_t h_per_n = cfg.ple_heads_per_ngram;
+	const uint32_t n_heads = cfg.ple_n_heads;
+	const uint32_t hdim    = cfg.ple_head_dim;
+	if (ngram < 2u || h_per_n == 0u || n_heads == 0u || hdim == 0u)
+		return -EINVAL;
+
+	const size_t n_pl    = cfg.ple_layers.empty() ? 1u : cfg.ple_layers.size();
+	const bool has_eos   = (cfg.ple_eos_token_id >= 0);
+	const int32_t eos    = has_eos ? cfg.ple_eos_token_id : 0;
+	const int32_t img_id = cfg.ple_image_token_id;
+	const size_t emb_dim = static_cast<size_t>(n_heads) * hdim;
+
+	std::memset(dst_out, 0, static_cast<size_t>(n_tokens) * emb_dim * sizeof(float));
+	std::vector<int32_t> ctx(ngram);
+
+	for (uint32_t t = 0u; t < n_tokens; t++) {
+		const uint32_t p = pos + t;
+		ctx[0] = tok_hist[p];
+		bool cut = false;
+		for (uint32_t s = 1u; s < ngram; s++) {
+			if (cut || p < s) {
+				cut = true;
+				ctx[s] = eos;
+			} else {
+				const int32_t prev = tok_hist[p - s];
+				if ((has_eos && prev == eos) || (img_id >= 0 && prev == img_id)) {
+					cut = true;
+					ctx[s] = eos;
+				} else {
+					ctx[s] = prev;
+				}
+			}
+		}
+
+		float *tok_dst = dst_out + static_cast<size_t>(t) * emb_dim;
+		for (uint32_t n = 2u; n <= ngram; n++) {
+			for (uint32_t k = 0u; k < h_per_n; k++) {
+				const uint32_t h_i = (n - 2u) * h_per_n + k;
+				if (h_i >= n_heads)
+					break;
+
+				size_t m_base = 0u;
+				if (cfg.ple_layer_multipliers.size() == n_pl * n_heads * ngram)
+					m_base = (ple_layer_idx * n_heads + h_i) * ngram;
+				else if (cfg.ple_layer_multipliers.size() == n_pl * ngram)
+					m_base = ple_layer_idx * ngram;
+				else if (cfg.ple_layer_multipliers.size() == static_cast<size_t>(n_heads) * ngram)
+					m_base = static_cast<size_t>(h_i) * ngram;
+
+				uint64_t mixed = 0u;
+				for (uint32_t j = 0u; j < n; j++) {
+					const uint64_t mult_j =
+						(m_base + j < cfg.ple_layer_multipliers.size())
+							? cfg.ple_layer_multipliers[m_base + j]
+							: 1u;
+					mixed ^= static_cast<uint64_t>(static_cast<int64_t>(ctx[j])) * mult_j;
+				}
+
+				uint32_t hv = 1u;
+				if (cfg.ple_head_vocab_sizes.size() == n_pl * n_heads)
+					hv = cfg.ple_head_vocab_sizes[ple_layer_idx * n_heads + h_i];
+				else if (h_i < cfg.ple_head_vocab_sizes.size())
+					hv = cfg.ple_head_vocab_sizes[h_i];
+				if (hv == 0u)
+					hv = 1u;
+
+				uint32_t ho = 0u;
+				if (cfg.ple_head_offsets.size() == n_pl * n_heads)
+					ho = cfg.ple_head_offsets[ple_layer_idx * n_heads + h_i];
+				else if (h_i < cfg.ple_head_offsets.size())
+					ho = cfg.ple_head_offsets[h_i];
+
+				const uint64_t row = (mixed % static_cast<uint64_t>(hv)) +
+						     static_cast<uint64_t>(ho);
+				if (row >= table_rows)
+					return -EINVAL;
+
+				float *h_dst = tok_dst + static_cast<size_t>(h_i) * hdim;
+				dequantize_row(table_type,
+					       table_data + static_cast<size_t>(row) * table_row_bytes,
+					       hdim, h_dst);
+				if (table_scale != 1.0f) {
+					for (uint32_t d = 0u; d < hdim; d++)
+						h_dst[d] *= table_scale;
+				}
+			}
+		}
+	}
+	return 0;
 }
 
 } /* namespace cinder */

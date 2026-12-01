@@ -1,5 +1,5 @@
 /*
- * Cinder Stage 2b.1: engine/backend.h
+ * Cinder Stage 2b.1 / 2b.2: engine/backend.h
  *
  * Symmetric ComputeBackend interface implemented identically by:
  *   - CpuRefBackend  (FP32 offline reference oracle)
@@ -14,6 +14,7 @@
 #include "gguf.h"
 #include "model_config.h"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -36,29 +37,61 @@ public:
 
 	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
-	 * load_embed == true and output_norm + lm_head if load_head == true.
+	 * load_embed == true and output_norm/hc_head + lm_head if load_head == true.
+	 * ExpertSlice optionally restricts MoE routed experts to [exp_start, exp_end)
+	 * and/or loads only routed experts (experts_only) or the MTP draft block.
 	 *
-	 * Lifetime note: MetalBackend and HipBackend copy weights into GPU memory,
-	 * whereas CpuRefBackend retains non-owning TensorView pointers into gguf's
-	 * mmap'd region; callers must keep gguf open for the lifetime of a loaded
-	 * CpuRefBackend.
+	 * Lifetime note: CpuRefBackend retains non-owning TensorView pointers into
+	 * gguf's mmap'd region; MetalBackend and HipBackend copy dense/MoE weights
+	 * into GPU memory, except for qwen4exp's lazy host-mmap PLE table
+	 * (`per_layer_token_embd.weight`) which remains mmap-backed when
+	 * `cfg.has_ple()`. Callers must therefore keep `gguf` open for the lifetime
+	 * of a loaded CpuRefBackend or any PLE-enabled GPU backend.
 	 */
 	virtual int load_model(const GgufFile &gguf,
 			       const ModelConfig &cfg,
 			       uint32_t layer_start,
 			       uint32_t layer_end,
 			       bool load_embed,
-			       bool load_head) = 0;
+			       bool load_head,
+			       const ExpertSlice &slice = {}) = 0;
 
-	/* Allocate FP16 KV cache (full-attn) and recurrent conv/DeltaNet states (linear). */
+	/* Allocate FP16 KV cache (full-attn), QSA indexer cache, and DeltaNet/PLE states. */
 	virtual int  alloc_state(uint32_t max_seq_len) = 0;
 	virtual void reset_state() = 0;
 
-	/* Snapshot / restore recurrent conv1d + DeltaNet states for speculative rollback. */
+	/* Legacy 1-slot snapshot/restore (Stage 2b.1 compatibility). */
 	virtual int snapshot_recurrent_state() = 0;
 	virtual int rollback_recurrent_state() = 0;
 
-	/* Forward primitives on internal backend-owned FP32 hidden buffer [n_tokens, d_model]. */
+	/*
+	 * Zero-replay per-token recurrent state ring (Stage 2b.2):
+	 * When enabled with max_slots >= K+1, DeltaNet (conv1d + S) and PLE conv1d
+	 * write each post-token state t into history slot t during batched verify.
+	 * commit_recurrent_slot(accepted_idx) promotes slot accepted_idx to live
+	 * state on-device with zero target/drafter layer replay.
+	 */
+	virtual int set_recurrent_history_mode(bool /*enabled*/, uint32_t /*max_slots*/)
+	{
+		return -ENOSYS;
+	}
+	virtual int commit_recurrent_slot(uint32_t /*slot_idx*/)
+	{
+		return -ENOSYS;
+	}
+
+	/*
+	 * Supply raw token IDs for qwen4exp PLE n-gram hash lookup prior to
+	 * running a layer range containing a PLE layer. No-op on non-PLE models.
+	 */
+	virtual int set_ple_tokens(const int32_t * /*token_ids*/,
+				   uint32_t /*pos*/,
+				   uint32_t /*n_tokens*/)
+	{
+		return 0;
+	}
+
+	/* Forward primitives on internal backend-owned FP32 hidden buffer [n_tokens, hc_mult * d_model]. */
 	virtual int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) = 0;
 	virtual int run_layer_range(uint32_t layer_start,
 				    uint32_t layer_end,
@@ -70,6 +103,7 @@ public:
 
 	/*
 	 * Zero-copy hidden-state transfer against a Stage 2a cinder_metal_buf_t slot.
+	 * Transfers n_tokens * cfg.residual_dim() elements (d_model * hc_mult).
 	 * wire_f32 == false converts FP32 <-> FP16 (2 B/elem); true transfers raw FP32.
 	 */
 	virtual int write_hidden_to_shared(cinder_metal_buf_t *shared,
@@ -83,8 +117,8 @@ public:
 
 	/*
 	 * Per-layer state export/import for prefill-decode mode:
-	 *   - FullAttention:   FP16 K + V for [pos_start, pos_start + n_tokens)
-	 *   - LinearAttention: fixed-size FP32 conv1d rolling state + DeltaNet S matrix
+	 *   - FullAttention:   FP16 K + V (plus QSA indexer keys if enabled)
+	 *   - LinearAttention: fixed-size FP32 conv1d + DeltaNet S (+ PLE conv if PLE layer)
 	 */
 	virtual size_t layer_state_bytes(uint32_t layer, uint32_t n_tokens) const = 0;
 	virtual int    export_layer_state(uint32_t layer,
@@ -97,6 +131,84 @@ public:
 					  uint32_t n_tokens,
 					  cinder_metal_buf_t *shared,
 					  size_t byte_offset) = 0;
+
+	/*
+	 * Stage 2b.2 Heterogeneous MoE expert-split primitives:
+	 *   1. primary_->run_layer_split_moe_begin(): runs attention/GDN + pre-FFN norm/mHC +
+	 *      router top-K. If any active expert falls in [remote_exp_start, remote_exp_end),
+	 *      writes normalized FFN input to shared@in_offset and MoeRouteHeader+ids+weights
+	 *      to shared@route_offset, setting *out_remote_active > 0.
+	 *   2. In parallel:
+	 *      - secondary_->run_moe_experts_from_shared(): reads shared@in_offset & route_offset,
+	 *        executes its local [exp_start, exp_end) experts, writes partial sum to out_offset.
+	 *      - primary_->run_layer_split_moe_local(): executes primary_'s local experts + shared expert.
+	 *   3. primary_->run_layer_split_moe_finish(): accumulates shared@out_offset (if has_remote)
+	 *      and applies residual / hc_combine.
+	 */
+	virtual int run_layer_split_moe_begin(uint32_t /*layer*/,
+					      uint32_t /*pos*/,
+					      uint32_t /*n_tokens*/,
+					      uint32_t /*remote_exp_start*/,
+					      uint32_t /*remote_exp_end*/,
+					      cinder_metal_buf_t * /*shared*/,
+					      size_t /*in_offset*/,
+					      size_t /*route_offset*/,
+					      bool /*wire_f32*/,
+					      uint32_t * /*out_remote_active*/)
+	{
+		return -ENOSYS;
+	}
+	virtual int run_layer_split_moe_local(uint32_t /*layer*/, uint32_t /*n_tokens*/)
+	{
+		return -ENOSYS;
+	}
+	virtual int run_layer_split_moe_finish(uint32_t /*layer*/,
+					       uint32_t /*n_tokens*/,
+					       cinder_metal_buf_t * /*shared*/,
+					       size_t /*out_offset*/,
+					       bool /*has_remote*/,
+					       bool /*wire_f32*/)
+	{
+		return -ENOSYS;
+	}
+	virtual int run_moe_experts_from_shared(uint32_t /*layer*/,
+						uint32_t /*n_tokens*/,
+						cinder_metal_buf_t * /*shared*/,
+						size_t /*in_offset*/,
+						size_t /*route_offset*/,
+						size_t /*out_offset*/,
+						bool /*wire_f32*/)
+	{
+		return -ENOSYS;
+	}
+
+	/*
+	 * Stage 2b.2 Native MTP (nextn) draft block primitives:
+	 *   - export_mtp_hidden(): writes post-trunk hidden state h_nextn
+	 *     ([n_tokens, d_model] for qwen35/35moe, [n_tokens, hc_mult * d_model] for qwen4exp)
+	 *     into shared@byte_offset.
+	 *   - run_mtp_step(): runs the 1-layer nextn block on token_ids + h_nextn from shared
+	 *     (or internal previous MTP hidden state if h_shared == nullptr). Updates MTP KV
+	 *     and saves post-MTP hidden for chaining; if logits_out != nullptr, computes and
+	 *     writes [n_tokens, vocab_size] logits (when nullptr, skips lm_head projection).
+	 */
+	virtual int export_mtp_hidden(cinder_metal_buf_t * /*shared*/,
+				      size_t /*byte_offset*/,
+				      uint32_t /*n_tokens*/,
+				      bool /*wire_f32*/)
+	{
+		return -ENOSYS;
+	}
+	virtual int run_mtp_step(const int32_t * /*token_ids*/,
+				 uint32_t /*pos*/,
+				 uint32_t /*n_tokens*/,
+				 cinder_metal_buf_t * /*h_shared*/,
+				 size_t /*h_offset*/,
+				 bool /*wire_f32*/,
+				 float * /*logits_out*/)
+	{
+		return -ENOSYS;
+	}
 
 	/* Ensure current thread has this backend's device context bound (e.g. hipSetDevice). */
 	virtual int bind_thread() { return 0; }

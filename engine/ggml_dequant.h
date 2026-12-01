@@ -1,9 +1,10 @@
 /*
- * Cinder Stage 2b.1: engine/ggml_dequant.h
+ * Cinder Stage 2b.1 / 2b.2: engine/ggml_dequant.h
  *
  * Shared IEEE-754 FP16/BF16 conversions, alignment-safe GGML block
- * dequantization (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K), and tensor
- * validation helpers shared across CPU, Metal 4, and R9700 HIP backends.
+ * dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K,
+ * IQ4_NL), and tensor validation helpers shared across CPU, Metal 4, and
+ * R9700 HIP backends.
  */
 #ifndef CINDER_ENGINE_GGML_DEQUANT_H
 #define CINDER_ENGINE_GGML_DEQUANT_H
@@ -21,6 +22,14 @@ inline uint16_t read_u16_le(const uint8_t *p)
 {
 	return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
 				     (static_cast<uint16_t>(p[1]) << 8));
+}
+
+inline uint32_t read_u32_le(const uint8_t *p)
+{
+	return static_cast<uint32_t>(p[0]) |
+	       (static_cast<uint32_t>(p[1]) << 8) |
+	       (static_cast<uint32_t>(p[2]) << 16) |
+	       (static_cast<uint32_t>(p[3]) << 24);
 }
 
 inline void write_u16_le(uint8_t *p, uint16_t v)
@@ -125,6 +134,11 @@ inline uint16_t f32_to_bf16(float f)
 	return static_cast<uint16_t>((bits + rounding) >> 16);
 }
 
+inline constexpr int8_t kvalues_iq4nl[16] = {
+	-127, -104, -83, -65, -49, -35, -22, -10,
+	   1,   13,  25,  38,  53,  69,  89, 113,
+};
+
 inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
 {
 	if (j < 4) {
@@ -139,10 +153,25 @@ inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
 void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *out);
 int  load_tensor_f32(const TensorView *tv, std::vector<float> &out);
 int  validate_matrix_tensor(const TensorView *tv, uint64_t expected_in, uint64_t expected_out);
+int  validate_expert_tensor(const TensorView *tv,
+			    uint64_t expected_in,
+			    uint64_t expected_out,
+			    uint64_t expected_experts);
 int  load_conv1d_weight_f32(const TensorView *conv,
 			    uint32_t ssm_conv_kernel,
 			    uint32_t ssm_qkv_dim,
 			    std::vector<float> &out);
+int  gather_ple_ngram_embeddings(const ModelConfig &cfg,
+				 const std::vector<int32_t> &tok_hist,
+				 uint32_t pos,
+				 uint32_t n_tokens,
+				 size_t ple_layer_idx,
+				 GgmlType table_type,
+				 const uint8_t *table_data,
+				 uint64_t table_rows,
+				 size_t table_row_bytes,
+				 float table_scale,
+				 float *dst_out);
 
 } /* namespace cinder */
 

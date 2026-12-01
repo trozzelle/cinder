@@ -896,7 +896,9 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 	switch (arch) {
 	case ArchKind::Qwen2:
 	case ArchKind::Qwen3:
-	case ArchKind::Qwen35: {
+	case ArchKind::Qwen35:
+	case ArchKind::Qwen35Moe:
+	case ArchKind::Qwen4Exp: {
 		std::string out;
 		if (!system_prompt.empty()) {
 			out += "<|im_start|>system\n";

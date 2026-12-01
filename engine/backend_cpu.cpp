@@ -1,11 +1,15 @@
 /*
- * Cinder Stage 2b.1: engine/backend_cpu.cpp
+ * Cinder Stage 2b.1 / 2b.2: engine/backend_cpu.cpp
  *
  * Exact FP32 reference implementation of ComputeBackend serving as the
  * offline numerical oracle for MetalBackend and HipBackend across:
  *   - Llama, Qwen2, Qwen3 (full GQA attention)
- *   - Qwen3.5 / Qwen3.6 (hybrid Gated DeltaNet linear + gated full attention)
- *   - GGML quantization formats: F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K
+ *   - Qwen3.5 / Qwen3.6 dense & MoE (hybrid Gated DeltaNet + gated FullAttn + MoE)
+ *   - Qwen3.8-Flash-Next / qwen4exp (mHC + QSA + PLE + MoE + GDN sigmoid + MTP)
+ *   - GGML quantization formats:
+ *     F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL
+ *   - Heterogeneous MoE expert-split, zero-replay recurrent history ring,
+ *     and native 1-layer MTP (nextn) drafting.
  */
 
 #include "backend.h"
@@ -23,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace cinder {
@@ -61,6 +66,85 @@ float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint6
 		for (uint64_t i = 0; i < ne0; i++)
 			sum += x[i] * bf16_to_f32(read_u16_le(row_ptr + i * 2u));
 		return sum;
+
+	case GgmlType::Q4_0: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			const float *xb = x + b * 32u;
+			float bsum = 0.0f;
+			for (int l = 0; l < 16; l++) {
+				const int q0 = static_cast<int>(qs[l] & 0x0Fu) - 8;
+				const int q1 = static_cast<int>(qs[l] >> 4) - 8;
+				bsum += xb[l] * static_cast<float>(q0) +
+					xb[l + 16] * static_cast<float>(q1);
+			}
+			sum += d * bsum;
+		}
+		return sum;
+	}
+
+	case GgmlType::Q5_0: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 22u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint32_t qh = read_u32_le(blk + 2u);
+			const uint8_t *qs = blk + 6u;
+			const float *xb = x + b * 32u;
+			float bsum = 0.0f;
+			for (int l = 0; l < 16; l++) {
+				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
+				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
+				const int q0 = static_cast<int>((qs[l] & 0x0Fu) | xh0) - 16;
+				const int q1 = static_cast<int>((qs[l] >> 4) | xh1) - 16;
+				bsum += xb[l] * static_cast<float>(q0) +
+					xb[l + 16] * static_cast<float>(q1);
+			}
+			sum += d * bsum;
+		}
+		return sum;
+	}
+
+	case GgmlType::Q5_1: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 24u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const float m = f16_to_f32(read_u16_le(blk + 2u));
+			const uint32_t qh = read_u32_le(blk + 4u);
+			const uint8_t *qs = blk + 8u;
+			const float *xb = x + b * 32u;
+			for (int l = 0; l < 16; l++) {
+				const uint32_t xh0 = ((qh >> l) & 1u) << 4;
+				const uint32_t xh1 = ((qh >> (l + 16)) & 1u) << 4;
+				const uint32_t q0 = (qs[l] & 0x0Fu) | xh0;
+				const uint32_t q1 = (qs[l] >> 4) | xh1;
+				sum += xb[l] * (d * static_cast<float>(q0) + m) +
+				       xb[l + 16] * (d * static_cast<float>(q1) + m);
+			}
+		}
+		return sum;
+	}
+
+	case GgmlType::IQ4_NL: {
+		const uint64_t nb = ne0 / 32u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 18u;
+			const float d = f16_to_f32(read_u16_le(blk));
+			const uint8_t *qs = blk + 2u;
+			const float *xb = x + b * 32u;
+			float bsum = 0.0f;
+			for (int l = 0; l < 16; l++) {
+				bsum += xb[l] * static_cast<float>(kvalues_iq4nl[qs[l] & 0x0Fu]) +
+					xb[l + 16] * static_cast<float>(kvalues_iq4nl[qs[l] >> 4]);
+			}
+			sum += d * bsum;
+		}
+		return sum;
+	}
 
 	case GgmlType::Q8_0: {
 		const uint64_t nb = ne0 / 32u;
@@ -188,6 +272,43 @@ float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint6
 	}
 }
 
+inline TensorView slice_matrix_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows)
+{
+	const size_t row_bytes = ggml_row_nbytes(mat.type, mat.dims[0]);
+	TensorView v{};
+	v.type    = mat.type;
+	v.ndims   = 2u;
+	v.dims[0] = mat.dims[0];
+	v.dims[1] = n_rows;
+	v.dims[2] = 1u;
+	v.dims[3] = 1u;
+	v.data    = mat.data + static_cast<size_t>(row_off) * row_bytes;
+	v.nbytes  = static_cast<size_t>(n_rows) * row_bytes;
+	return v;
+}
+
+inline TensorView expert_slice_2d(const TensorView &t3d,
+				  uint32_t expert_idx,
+				  uint64_t row_off = 0u,
+				  uint64_t n_rows = 0u)
+{
+	const uint64_t K = t3d.dims[0];
+	const uint64_t R = t3d.dims[1];
+	const uint64_t rows = (n_rows > 0u) ? n_rows : R;
+	const size_t row_bytes = ggml_row_nbytes(t3d.type, K);
+	const size_t exp_bytes = static_cast<size_t>(R) * row_bytes;
+	TensorView v{};
+	v.type    = t3d.type;
+	v.ndims   = 2u;
+	v.dims[0] = K;
+	v.dims[1] = rows;
+	v.dims[2] = 1u;
+	v.dims[3] = 1u;
+	v.data    = t3d.data + static_cast<size_t>(expert_idx) * exp_bytes +
+		    static_cast<size_t>(row_off) * row_bytes;
+	v.nbytes  = static_cast<size_t>(rows) * row_bytes;
+	return v;
+}
 /* -------------------------------------------------------------------------- */
 /* Lightweight persistent worker pool for deterministic row-parallel matmul   */
 /* -------------------------------------------------------------------------- */
@@ -240,7 +361,6 @@ public:
 		}
 		cv_start_.notify_all();
 
-		/* Run slice 0 on calling thread */
 		const uint32_t r0 = 0u;
 		const uint32_t r1 = n_rows / total;
 		if (r1 > r0)
@@ -299,11 +419,38 @@ private:
 /* Layer weight and state structures                                          */
 /* -------------------------------------------------------------------------- */
 
-struct CpuLayerWeights {
-	LayerKind kind = LayerKind::FullAttention;
+struct CpuHcBlock {
+	std::vector<float> norm_w;  /* [hc_mult * d_model] */
+	TensorView         down;    /* [hc_mult * d_model, hc_low_rank] */
+	TensorView         up;      /* [hc_low_rank, hc_mult * d_model] */
+	TensorView         inject;  /* [hc_mult * d_model, hc_mult] (unused on head) */
+	bool               has_inject = false;
+};
 
+struct CpuLayerWeights {
+	LayerKind kind       = LayerKind::FullAttention;
+	bool      uses_mhc   = false;
+	bool      is_moe     = false;
+	bool      has_ple    = false;
+	uint32_t  ple_idx    = 0u; /* index into cfg.ple_layers */
+	bool      has_qsa    = false;
+	uint32_t  qsa_kpool  = 0u;
+
+	/* Standard RMSNorm weights (when !uses_mhc) */
 	std::vector<float> attn_norm_w;
 	std::vector<float> ffn_norm_w;
+
+	/* mHC weights (when uses_mhc) */
+	CpuHcBlock hc_attn;
+	CpuHcBlock hc_ffn;
+
+	/* PLE weights (when has_ple) */
+	TensorView         ple_key;       /* [ple_n_heads * ple_head_dim, hc_mult * d_model] */
+	TensorView         ple_value;     /* [ple_n_heads * ple_head_dim, d_model] */
+	std::vector<float> ple_norm_key;  /* [hc_mult * d_model] */
+	std::vector<float> ple_norm_query;/* [hc_mult * d_model] */
+	std::vector<float> ple_norm_conv; /* [hc_mult * d_model] */
+	std::vector<float> ple_conv1d_w;  /* [hc_mult * d_model, ple_conv_kernel] */
 
 	/* FullAttention weights */
 	TensorView         attn_q;
@@ -318,7 +465,13 @@ struct CpuLayerWeights {
 	std::vector<float> attn_k_norm_w;
 	bool               has_output_gate = false;
 
-	/* LinearAttention (Qwen3.5/3.6 Gated DeltaNet) weights */
+	/* QSA indexer weights (when has_qsa) */
+	TensorView         indexer_q_proj; /* [d_model, indexer_n_heads * indexer_head_dim] */
+	TensorView         indexer_k_proj; /* [d_model, indexer_head_dim] */
+	std::vector<float> indexer_q_norm; /* [indexer_head_dim] */
+	std::vector<float> indexer_k_norm; /* [indexer_head_dim] */
+
+	/* LinearAttention (Qwen3.5/3.6/3.8 Gated DeltaNet) weights */
 	TensorView         attn_qkv;
 	TensorView         attn_gate;
 	TensorView         ssm_alpha;
@@ -329,10 +482,27 @@ struct CpuLayerWeights {
 	std::vector<float> ssm_conv1d_w; /* [ssm_qkv_dim, ssm_conv_kernel] */
 	std::vector<float> ssm_norm_w;   /* [ssm_val_dim] */
 
-	/* SwiGLU FFN */
+	/* Dense SwiGLU FFN (when !is_moe) */
 	TensorView ffn_gate;
 	TensorView ffn_up;
 	TensorView ffn_down;
+
+	/* MoE FFN (when is_moe) */
+	TensorView ffn_gate_inp;      /* [d_model, n_experts] */
+	TensorView ffn_gate_exps;     /* [d_model, d_ff_expert, n_experts] */
+	TensorView ffn_up_exps;       /* [d_model, d_ff_expert, n_experts] */
+	TensorView ffn_gate_up_exps;  /* [d_model, 2 * d_ff_expert, n_experts] */
+	bool       fused_gate_up_exps = false;
+	TensorView ffn_down_exps;     /* [d_ff_expert, d_model, n_experts] */
+	uint32_t   d_ff_expert        = 0u;
+
+	/* MoE Shared Expert */
+	bool               has_shared_expert = false;
+	std::vector<float> ffn_gate_inp_shexp; /* [d_model] */
+	TensorView         ffn_gate_shexp;     /* [d_model, d_ff_shared] */
+	TensorView         ffn_up_shexp;       /* [d_model, d_ff_shared] */
+	TensorView         ffn_down_shexp;     /* [d_ff_shared, d_model] */
+	uint32_t           d_ff_shared         = 0u;
 };
 
 struct CpuLayerState {
@@ -340,11 +510,26 @@ struct CpuLayerState {
 	std::vector<uint16_t> k_cache;
 	std::vector<uint16_t> v_cache;
 
+	/* QSA indexer caches */
+	std::vector<float> idx_k_raw;  /* [max_seq_len, indexer_head_dim] */
+	std::vector<float> idx_k_pool; /* [max_seq_len / kpool, indexer_head_dim] */
+
 	/* LinearAttention FP32 rolling conv1d + DeltaNet S state */
 	std::vector<float> conv_state;      /* [ssm_qkv_dim, ssm_conv_kernel - 1] */
 	std::vector<float> delta_s;         /* [ssm_val_heads, ssm_key_dim, ssm_val_dim] */
 	std::vector<float> snap_conv_state;
 	std::vector<float> snap_delta_s;
+
+	/* PLE dilated causal conv1d rolling state */
+	std::vector<float> ple_conv_state;      /* [hc_dim, (ple_conv_kernel - 1) * ple_ngram_size] */
+	std::vector<float> snap_ple_conv_state;
+
+	/* Zero-replay per-token recurrent state ring (K + 1 slots) */
+	std::vector<std::vector<float>> hist_conv_state;
+	std::vector<std::vector<float>> hist_delta_s;
+	std::vector<std::vector<float>> hist_ple_conv;
+	uint32_t hist_ssm_cursor = 0u;
+	uint32_t hist_ple_cursor = 0u;
 };
 
 /* -------------------------------------------------------------------------- */
@@ -373,25 +558,80 @@ public:
 		       uint32_t layer_start,
 		       uint32_t layer_end,
 		       bool load_embed,
-		       bool load_head) override
+		       bool load_head,
+		       const ExpertSlice &slice = {}) override
 	{
 		if (layer_start > layer_end || layer_end > cfg.n_layers)
 			return -EINVAL;
 		if (cfg.d_model == 0u || cfg.vocab_size == 0u)
+			return -EINVAL;
+		if (slice.experts_only && !cfg.is_moe())
 			return -EINVAL;
 
 		clear_weights();
 		states_.clear();
 		max_seq_len_ = 0u;
 
-		cfg_         = cfg;
-		layer_start_ = layer_start;
-		layer_end_   = layer_end;
-		has_embed_   = load_embed;
-		has_head_    = load_head;
+		cfg_          = cfg;
+		layer_start_  = layer_start;
+		layer_end_    = layer_end;
+		experts_only_ = slice.experts_only;
+		exp_start_    = cfg.is_moe() ? std::min(slice.exp_start, cfg.n_experts) : 0u;
+		exp_end_      = cfg.is_moe() ? std::min(slice.exp_end, cfg.n_experts) : 0u;
+		if (exp_start_ > exp_end_) {
+			clear_weights();
+			return -EINVAL;
+		}
+
+		has_embed_ = load_embed && !experts_only_;
+		has_head_  = load_head && !experts_only_;
 
 		int rc = 0;
-		if (load_embed) {
+
+		/* Load lazy PLE table if any owned layer uses PLE */
+		if (!experts_only_ && cfg_.has_ple()) {
+			bool owns_ple = false;
+			for (uint32_t l = layer_start_; l < layer_end_; l++) {
+				if (cfg_.is_ple_layer(l)) {
+					owns_ple = true;
+					break;
+				}
+			}
+			if (owns_ple) {
+				const TensorView *ple = gguf.find_tensor("per_layer_token_embd.weight");
+				if (!ple)
+					ple = gguf.find_tensor("per_layer_tok_embd.weight");
+				if (!ple || !ple->data || !ggml_type_supported(ple->type) ||
+				    ple->ndims < 2u || ple->dims[0] != cfg_.ple_head_dim) {
+					rc = ple ? -EINVAL : -ENOENT;
+					goto fail;
+				}
+				const size_t rb = ggml_row_nbytes(ple->type, ple->dims[0]);
+				uint64_t ple_total_bytes = 0u;
+				if (rb == 0u ||
+				    __builtin_mul_overflow(ple->dims[1], static_cast<uint64_t>(rb), &ple_total_bytes) ||
+				    ple_total_bytes > ple->nbytes) {
+					rc = -EINVAL;
+					goto fail;
+				}
+				ple_embd_ = *ple;
+				has_ple_embd_ = true;
+
+				const TensorView *ps = gguf.find_tensor("per_layer_token_embd.scale");
+				if (!ps)
+					ps = gguf.find_tensor("per_layer_tok_embd.scale");
+				if (ps) {
+					std::vector<float> sv;
+					if (load_tensor_f32(ps, sv) != 0 || sv.empty()) {
+						rc = -EINVAL;
+						goto fail;
+					}
+					ple_scale_ = sv[0];
+				}
+			}
+		}
+
+		if (has_embed_) {
 			const TensorView *emb = gguf.find_tensor("token_embd.weight");
 			rc = validate_matrix_tensor(emb, cfg_.d_model, cfg_.vocab_size);
 			if (rc != 0) {
@@ -401,16 +641,25 @@ public:
 			token_embd_ = *emb;
 		}
 
-		if (load_head) {
-			const TensorView *onorm = gguf.find_tensor("output_norm.weight");
-			if (!onorm) {
-				rc = -ENOENT;
-				goto fail;
-			}
-			rc = load_tensor_f32(onorm, output_norm_w_);
-			if (rc != 0 || output_norm_w_.size() != cfg_.d_model) {
-				rc = -EINVAL;
-				goto fail;
+		if (has_head_) {
+			if (cfg_.has_mhc()) {
+				rc = load_hc_block(gguf, "output_hc_", false, output_hc_head_);
+				if (rc != 0)
+					rc = load_hc_block(gguf, "hc_head_", false, output_hc_head_);
+				if (rc != 0 && !slice.load_mtp)
+					goto fail;
+			} else {
+				const TensorView *onorm = gguf.find_tensor("output_norm.weight");
+				if (onorm) {
+					rc = load_tensor_f32(onorm, output_norm_w_);
+					if (rc != 0 || output_norm_w_.size() != cfg_.d_model) {
+						rc = -EINVAL;
+						goto fail;
+					}
+				} else if (!slice.load_mtp) {
+					rc = -ENOENT;
+					goto fail;
+				}
 			}
 
 			const TensorView *head = gguf.find_tensor("output.weight");
@@ -428,9 +677,16 @@ public:
 
 		layers_.resize(layer_end_ - layer_start_);
 		for (uint32_t l = layer_start_; l < layer_end_; l++) {
-			rc = load_layer(gguf, l, layers_[l - layer_start_]);
+			rc = load_layer(gguf, l, layers_[l - layer_start_], false);
 			if (rc != 0)
 				goto fail;
+		}
+
+		if (slice.load_mtp && !experts_only_) {
+			rc = load_mtp_block(gguf);
+			if (rc != 0)
+				goto fail;
+			has_mtp_ = true;
 		}
 
 		return 0;
@@ -449,40 +705,40 @@ public:
 		states_.clear();
 		states_.resize(layers_.size());
 
-		const size_t kv_elems = static_cast<size_t>(max_seq_len) *
-					cfg_.n_kv_heads * cfg_.head_dim;
-		const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-					 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-					 : 0u;
-		const size_t conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
-		const size_t s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
-				       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
-
-		for (size_t idx = 0; idx < layers_.size(); idx++) {
-			if (layers_[idx].kind == LayerKind::FullAttention) {
-				states_[idx].k_cache.assign(kv_elems, 0u);
-				states_[idx].v_cache.assign(kv_elems, 0u);
-			} else {
-				states_[idx].conv_state.assign(conv_elems, 0.0f);
-				states_[idx].delta_s.assign(s_elems, 0.0f);
-				states_[idx].snap_conv_state.assign(conv_elems, 0.0f);
-				states_[idx].snap_delta_s.assign(s_elems, 0.0f);
-			}
+		if (!experts_only_ && cfg_.has_ple()) {
+			const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
+			ple_tok_hist_.assign(max_seq_len_, fill_tok);
+		} else {
+			ple_tok_hist_.clear();
 		}
+
+		if (!experts_only_) {
+			for (size_t idx = 0; idx < layers_.size(); idx++)
+				alloc_layer_state(layers_[idx], states_[idx], max_seq_len_);
+		}
+
+		if (has_mtp_)
+			alloc_layer_state(mtp_layer_, mtp_state_, max_seq_len_);
+
+		if (recurrent_history_enabled_ && recurrent_history_slots_ > 0u)
+			(void)set_recurrent_history_mode(true, recurrent_history_slots_);
 
 		return 0;
 	}
 
 	void reset_state() override
 	{
-		for (auto &st : states_) {
-			std::fill(st.k_cache.begin(), st.k_cache.end(), uint16_t{0});
-			std::fill(st.v_cache.begin(), st.v_cache.end(), uint16_t{0});
-			std::fill(st.conv_state.begin(), st.conv_state.end(), 0.0f);
-			std::fill(st.delta_s.begin(), st.delta_s.end(), 0.0f);
-			std::fill(st.snap_conv_state.begin(), st.snap_conv_state.end(), 0.0f);
-			std::fill(st.snap_delta_s.begin(), st.snap_delta_s.end(), 0.0f);
+		if (!ple_tok_hist_.empty()) {
+			const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
+			std::fill(ple_tok_hist_.begin(), ple_tok_hist_.end(), fill_tok);
 		}
+		for (auto &st : states_)
+			reset_layer_state(st);
+		if (has_mtp_)
+			reset_layer_state(mtp_state_);
+		h_nextn_.clear();
+		h_nextn_tokens_ = 0u;
+		mtp_h_nextn_.clear();
 	}
 
 	int snapshot_recurrent_state() override
@@ -494,6 +750,8 @@ public:
 				states_[idx].snap_conv_state = states_[idx].conv_state;
 				states_[idx].snap_delta_s    = states_[idx].delta_s;
 			}
+			if (layers_[idx].has_ple)
+				states_[idx].snap_ple_conv_state = states_[idx].ple_conv_state;
 		}
 		return 0;
 	}
@@ -507,7 +765,78 @@ public:
 				states_[idx].conv_state = states_[idx].snap_conv_state;
 				states_[idx].delta_s    = states_[idx].snap_delta_s;
 			}
+			if (layers_[idx].has_ple)
+				states_[idx].ple_conv_state = states_[idx].snap_ple_conv_state;
+			states_[idx].hist_ssm_cursor = 0u;
+			states_[idx].hist_ple_cursor = 0u;
 		}
+		return 0;
+	}
+
+	int set_recurrent_history_mode(bool enabled, uint32_t max_slots) override
+	{
+		if (enabled && max_slots == 0u)
+			return -EINVAL;
+		recurrent_history_enabled_ = enabled;
+		recurrent_history_slots_   = enabled ? max_slots : 0u;
+
+		for (size_t idx = 0; idx < layers_.size(); idx++) {
+			auto &st = states_[idx];
+			st.hist_ssm_cursor = 0u;
+			st.hist_ple_cursor = 0u;
+			if (!enabled) {
+				st.hist_conv_state.clear();
+				st.hist_delta_s.clear();
+				st.hist_ple_conv.clear();
+				continue;
+			}
+			if (layers_[idx].kind == LayerKind::LinearAttention) {
+				st.hist_conv_state.assign(max_slots, std::vector<float>(st.conv_state.size(), 0.0f));
+				st.hist_delta_s.assign(max_slots, std::vector<float>(st.delta_s.size(), 0.0f));
+			}
+			if (layers_[idx].has_ple) {
+				st.hist_ple_conv.assign(max_slots, std::vector<float>(st.ple_conv_state.size(), 0.0f));
+			}
+		}
+		return 0;
+	}
+
+	int commit_recurrent_slot(uint32_t slot_idx) override
+	{
+		if (!recurrent_history_enabled_ || slot_idx >= recurrent_history_slots_)
+			return -EINVAL;
+
+		for (size_t idx = 0; idx < layers_.size(); idx++) {
+			auto &st = states_[idx];
+			if (layers_[idx].kind == LayerKind::LinearAttention) {
+				if (slot_idx < st.hist_conv_state.size() && slot_idx < st.hist_ssm_cursor) {
+					st.conv_state = st.hist_conv_state[slot_idx];
+					st.delta_s    = st.hist_delta_s[slot_idx];
+				}
+				st.hist_ssm_cursor = 0u;
+			}
+			if (layers_[idx].has_ple) {
+				if (slot_idx < st.hist_ple_conv.size() && slot_idx < st.hist_ple_cursor)
+					st.ple_conv_state = st.hist_ple_conv[slot_idx];
+				st.hist_ple_cursor = 0u;
+			}
+		}
+		return 0;
+	}
+
+	int set_ple_tokens(const int32_t *token_ids, uint32_t pos, uint32_t n_tokens) override
+	{
+		if (!cfg_.has_ple() || experts_only_ || n_tokens == 0u)
+			return 0;
+		if (!token_ids)
+			return -EINVAL;
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+			return -EINVAL;
+		if (ple_tok_hist_.size() < max_seq_len_) {
+			const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
+			ple_tok_hist_.resize(max_seq_len_, fill_tok);
+		}
+		std::memcpy(ple_tok_hist_.data() + pos, token_ids, static_cast<size_t>(n_tokens) * sizeof(int32_t));
 		return 0;
 	}
 
@@ -517,8 +846,11 @@ public:
 			return -EINVAL;
 
 		const size_t d = cfg_.d_model;
+		const size_t hc = cfg_.hc_mult;
+		const size_t res_dim = cfg_.residual_dim();
 		const size_t row_bytes = ggml_row_nbytes(token_embd_.type, d);
-		hidden_.resize(static_cast<size_t>(n_tokens) * d);
+		hidden_.resize(static_cast<size_t>(n_tokens) * res_dim);
+		h_nextn_tokens_ = 0u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			int32_t id = token_ids[t];
@@ -526,7 +858,10 @@ public:
 				return -EINVAL;
 			const uint8_t *row_ptr = token_embd_.data +
 						 static_cast<size_t>(id) * row_bytes;
-			dequantize_row(token_embd_.type, row_ptr, d, hidden_.data() + t * d);
+			float *dst0 = hidden_.data() + static_cast<size_t>(t) * res_dim;
+			dequantize_row(token_embd_.type, row_ptr, d, dst0);
+			for (size_t c = 1; c < hc; c++)
+				std::memcpy(dst0 + c * d, dst0, d * sizeof(float));
 		}
 		return 0;
 	}
@@ -536,6 +871,8 @@ public:
 			    uint32_t pos,
 			    uint32_t n_tokens) override
 	{
+		if (experts_only_)
+			return -EINVAL;
 		if (layer_start < layer_start_ || layer_end > layer_end_ ||
 		    layer_start > layer_end || n_tokens == 0u)
 			return -EINVAL;
@@ -543,34 +880,79 @@ public:
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
-		if (hidden_.size() < static_cast<size_t>(n_tokens) * cfg_.d_model)
+		const uint32_t d = cfg_.d_model;
+		const uint32_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
 
-		const uint32_t d = cfg_.d_model;
 		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> inject;
+		if (layer_start < layer_end)
+			h_nextn_tokens_ = 0u;
 
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
 			const auto &lw = layers_[idx];
 			auto &st = states_[idx];
 
-			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
-				     n_tokens, d, cfg_.rms_eps);
-
-			if (lw.kind == LayerKind::FullAttention) {
-				int rc = run_full_attention(lw, st, x_norm.data(), pos, n_tokens);
-				if (rc != 0)
-					return rc;
-			} else {
-				int rc = run_linear_attention(lw, st, x_norm.data(), n_tokens);
+			if (lw.has_ple) {
+				int rc = run_ple(lw, st, hidden_.data(), pos, n_tokens);
 				if (rc != 0)
 					return rc;
 			}
 
-			/* Post-attention / FFN RMSNorm + SwiGLU FFN */
-			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
-				     n_tokens, d, cfg_.rms_eps);
-			run_swiglu_ffn(lw, x_norm.data(), n_tokens);
+			/* Pre-attention norm / mHC mix */
+			if (lw.uses_mhc) {
+				inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+				run_hc_mix(hidden_.data(), lw.hc_attn, n_tokens,
+					   x_norm.data(), inject.data());
+			} else {
+				rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
+					     n_tokens, d, cfg_.rms_eps);
+			}
+
+			if (lw.kind == LayerKind::FullAttention) {
+				int rc = run_full_attention(lw, st, x_norm.data(), pos, n_tokens,
+							    block_out.data());
+				if (rc != 0)
+					return rc;
+			} else {
+				int rc = run_linear_attention(lw, st, x_norm.data(), n_tokens,
+							      block_out.data());
+				if (rc != 0)
+					return rc;
+			}
+
+			if (lw.uses_mhc) {
+				run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
+			} else {
+				for (size_t i = 0; i < block_out.size(); i++)
+					hidden_[i] += block_out[i];
+			}
+
+			/* Pre-FFN norm / mHC mix */
+			if (lw.uses_mhc) {
+				inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+				run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
+					   x_norm.data(), inject.data());
+			} else {
+				rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
+					     n_tokens, d, cfg_.rms_eps);
+			}
+
+			if (lw.is_moe) {
+				run_moe_ffn(lw, x_norm.data(), n_tokens, exp_start_, exp_end_, block_out.data());
+			} else {
+				run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
+			}
+
+			if (lw.uses_mhc) {
+				run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
+			} else {
+				for (size_t i = 0; i < block_out.size(); i++)
+					hidden_[i] += block_out[i];
+			}
 		}
 
 		return 0;
@@ -583,17 +965,27 @@ public:
 		if (!has_head_ || !logits_out || n_tokens == 0u)
 			return -EINVAL;
 		const uint32_t d = cfg_.d_model;
-		if (hidden_.size() < static_cast<size_t>(n_tokens) * d)
+		const uint32_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
 
 		const uint32_t first_t = last_token_only ? (n_tokens - 1u) : 0u;
 		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		const float *h_src = hidden_.data() + static_cast<size_t>(first_t) * res_dim;
 
 		std::vector<float> normed(static_cast<size_t>(out_tokens) * d);
-		rmsnorm_rows(hidden_.data() + static_cast<size_t>(first_t) * d,
-			     output_norm_w_.data(),
-			     normed.data(),
-			     out_tokens, d, cfg_.rms_eps);
+		if (cfg_.has_mhc()) {
+			/* Save pre-head [out_tokens, hc_mult * d_model] for MTP */
+			h_nextn_.assign(h_src, h_src + static_cast<size_t>(out_tokens) * res_dim);
+			h_nextn_tokens_ = out_tokens;
+			run_hc_mix(h_src, output_hc_head_, out_tokens, normed.data(), nullptr);
+		} else {
+			rmsnorm_rows(h_src, output_norm_w_.data(), normed.data(),
+				     out_tokens, d, cfg_.rms_eps);
+			/* Save post-output_norm [out_tokens, d_model] for MTP */
+			h_nextn_ = normed;
+			h_nextn_tokens_ = out_tokens;
+		}
 
 		matmul(normed.data(), out_tokens, lm_head_, nullptr, logits_out);
 		return 0;
@@ -612,20 +1004,15 @@ public:
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
-		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (hidden_.size() < n_elems)
 			return -EINVAL;
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
 			return -EINVAL;
 
-		auto *dst = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
-		if (wire_f32) {
-			std::memcpy(dst, hidden_.data(), n_bytes);
-		} else {
-			for (size_t i = 0; i < n_elems; i++)
-				write_u16_le(dst + i * 2u, f32_to_f16(hidden_[i]));
-		}
+		write_floats_wire(static_cast<uint8_t *>(info.cpu_ptr) + byte_offset,
+				  hidden_.data(), n_elems, wire_f32);
 		return 0;
 	}
 
@@ -642,19 +1029,15 @@ public:
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
-		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
 			return -EINVAL;
 
 		hidden_.resize(n_elems);
-		const auto *src = static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset;
-		if (wire_f32) {
-			std::memcpy(hidden_.data(), src, n_bytes);
-		} else {
-			for (size_t i = 0; i < n_elems; i++)
-				hidden_[i] = f16_to_f32(read_u16_le(src + i * 2u));
-		}
+		read_floats_wire(static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset,
+				 hidden_.data(), n_elems, wire_f32);
+		h_nextn_tokens_ = 0u;
 		return 0;
 	}
 
@@ -669,7 +1052,7 @@ public:
 			       cinder_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
-		if (!shared || layer < layer_start_ || layer >= layer_end_)
+		if (!shared || experts_only_ || layer < layer_start_ || layer >= layer_end_)
 			return -EINVAL;
 		if (states_.size() != layers_.size())
 			return -EINVAL;
@@ -688,6 +1071,7 @@ public:
 
 		auto *dst = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
 
+		size_t cur_off = 0u;
 		if (lw.kind == LayerKind::FullAttention) {
 			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 				return -EINVAL;
@@ -696,17 +1080,35 @@ public:
 			const size_t half_bytes = elems * sizeof(uint16_t);
 			const size_t off_elems  = static_cast<size_t>(pos_start) * stride;
 			if (half_bytes > 0u) {
-				std::memcpy(dst, st.k_cache.data() + off_elems, half_bytes);
-				std::memcpy(dst + half_bytes, st.v_cache.data() + off_elems, half_bytes);
+				std::memcpy(dst + cur_off, st.k_cache.data() + off_elems, half_bytes);
+				std::memcpy(dst + cur_off + half_bytes, st.v_cache.data() + off_elems, half_bytes);
+				cur_off += 2u * half_bytes;
+			}
+			if (lw.has_qsa && !st.idx_k_raw.empty()) {
+				const size_t idx_off = static_cast<size_t>(pos_start) * cfg_.indexer_head_dim;
+				const size_t idx_bytes = static_cast<size_t>(n_tokens) *
+							 cfg_.indexer_head_dim * sizeof(float);
+				if (idx_bytes > 0u) {
+					std::memcpy(dst + cur_off,
+						    st.idx_k_raw.data() + idx_off, idx_bytes);
+					cur_off += idx_bytes;
+				}
 			}
 		} else {
 			const size_t conv_bytes = st.conv_state.size() * sizeof(float);
 			const size_t s_bytes    = st.delta_s.size() * sizeof(float);
-			if (conv_bytes > 0u)
-				std::memcpy(dst, st.conv_state.data(), conv_bytes);
-			if (s_bytes > 0u)
-				std::memcpy(dst + conv_bytes, st.delta_s.data(), s_bytes);
+			if (conv_bytes > 0u) {
+				std::memcpy(dst + cur_off, st.conv_state.data(), conv_bytes);
+				cur_off += conv_bytes;
+			}
+			if (s_bytes > 0u) {
+				std::memcpy(dst + cur_off, st.delta_s.data(), s_bytes);
+				cur_off += s_bytes;
+			}
 		}
+		const size_t ple_bytes = st.ple_conv_state.size() * sizeof(float);
+		if (ple_bytes > 0u)
+			std::memcpy(dst + cur_off, st.ple_conv_state.data(), ple_bytes);
 		return 0;
 	}
 
@@ -716,7 +1118,7 @@ public:
 			       cinder_metal_buf_t *shared,
 			       size_t byte_offset) override
 	{
-		if (!shared || layer < layer_start_ || layer >= layer_end_)
+		if (!shared || experts_only_ || layer < layer_start_ || layer >= layer_end_)
 			return -EINVAL;
 		if (states_.size() != layers_.size())
 			return -EINVAL;
@@ -735,6 +1137,7 @@ public:
 
 		const auto *src = static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset;
 
+		size_t cur_off = 0u;
 		if (lw.kind == LayerKind::FullAttention) {
 			if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 				return -EINVAL;
@@ -743,17 +1146,593 @@ public:
 			const size_t half_bytes = elems * sizeof(uint16_t);
 			const size_t off_elems  = static_cast<size_t>(pos_start) * stride;
 			if (half_bytes > 0u) {
-				std::memcpy(st.k_cache.data() + off_elems, src, half_bytes);
-				std::memcpy(st.v_cache.data() + off_elems, src + half_bytes, half_bytes);
+				std::memcpy(st.k_cache.data() + off_elems, src + cur_off, half_bytes);
+				std::memcpy(st.v_cache.data() + off_elems, src + cur_off + half_bytes, half_bytes);
+				cur_off += 2u * half_bytes;
+			}
+			if (lw.has_qsa && !st.idx_k_raw.empty()) {
+				const size_t idx_off = static_cast<size_t>(pos_start) * cfg_.indexer_head_dim;
+				const size_t idx_bytes = static_cast<size_t>(n_tokens) *
+							 cfg_.indexer_head_dim * sizeof(float);
+				if (idx_bytes > 0u) {
+					std::memcpy(st.idx_k_raw.data() + idx_off,
+						    src + cur_off, idx_bytes);
+					cur_off += idx_bytes;
+				}
+				update_qsa_kpool(lw, st, pos_start, n_tokens);
 			}
 		} else {
 			const size_t conv_bytes = st.conv_state.size() * sizeof(float);
 			const size_t s_bytes    = st.delta_s.size() * sizeof(float);
-			if (conv_bytes > 0u)
-				std::memcpy(st.conv_state.data(), src, conv_bytes);
-			if (s_bytes > 0u)
-				std::memcpy(st.delta_s.data(), src + conv_bytes, s_bytes);
+			if (conv_bytes > 0u) {
+				std::memcpy(st.conv_state.data(), src + cur_off, conv_bytes);
+				cur_off += conv_bytes;
+			}
+			if (s_bytes > 0u) {
+				std::memcpy(st.delta_s.data(), src + cur_off, s_bytes);
+				cur_off += s_bytes;
+			}
 		}
+		const size_t ple_bytes = st.ple_conv_state.size() * sizeof(float);
+		if (ple_bytes > 0u)
+			std::memcpy(st.ple_conv_state.data(), src + cur_off, ple_bytes);
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Stage 2b.2 Heterogeneous MoE expert-split primitives               */
+	/* ------------------------------------------------------------------ */
+
+	int run_layer_split_moe_begin(uint32_t layer,
+				      uint32_t pos,
+				      uint32_t n_tokens,
+				      uint32_t remote_exp_start,
+				      uint32_t remote_exp_end,
+				      cinder_metal_buf_t *shared,
+				      size_t in_offset,
+				      size_t route_offset,
+				      bool wire_f32,
+				      uint32_t *out_remote_active) override
+	{
+		if (experts_only_ || !shared || !out_remote_active || n_tokens == 0u)
+			return -EINVAL;
+		if (layer < layer_start_ || layer >= layer_end_)
+			return -EINVAL;
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+			return -EINVAL;
+
+		const size_t idx = layer - layer_start_;
+		const auto &lw = layers_[idx];
+		auto &st = states_[idx];
+		if (!lw.is_moe)
+			return -EINVAL;
+
+		const uint32_t d = cfg_.d_model;
+		const uint32_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
+			return -EINVAL;
+
+		if (lw.has_ple) {
+			h_nextn_tokens_ = 0u;
+			int rc = run_ple(lw, st, hidden_.data(), pos, n_tokens);
+			if (rc != 0)
+				return rc;
+		}
+
+		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> attn_inject;
+
+		if (lw.uses_mhc) {
+			attn_inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+			run_hc_mix(hidden_.data(), lw.hc_attn, n_tokens,
+				   x_norm.data(), attn_inject.data());
+		} else {
+			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		int rc = 0;
+		if (lw.kind == LayerKind::FullAttention)
+			rc = run_full_attention(lw, st, x_norm.data(), pos, n_tokens, block_out.data());
+		else
+			rc = run_linear_attention(lw, st, x_norm.data(), n_tokens, block_out.data());
+		if (rc != 0)
+			return rc;
+
+		if (lw.uses_mhc) {
+			run_hc_combine(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < block_out.size(); i++)
+				hidden_[i] += block_out[i];
+		}
+		h_nextn_tokens_ = 0u;
+
+		/* Pre-FFN norm / mHC mix saved for local + remote experts */
+		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
+		if (lw.uses_mhc) {
+			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
+			run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
+				   split_x_norm_.data(), split_ffn_inject_.data());
+		} else {
+			split_ffn_inject_.clear();
+			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		/* Router top-K */
+		const uint32_t top_k = cfg_.n_experts_used;
+		run_moe_router(lw, split_x_norm_.data(), n_tokens, split_exp_ids_, split_exp_weights_);
+
+		uint32_t remote_active = 0u;
+		for (int32_t eid : split_exp_ids_) {
+			if (eid >= 0 &&
+			    static_cast<uint32_t>(eid) >= remote_exp_start &&
+			    static_cast<uint32_t>(eid) < remote_exp_end) {
+				remote_active++;
+			}
+		}
+
+		*out_remote_active = remote_active;
+		split_layer_       = layer;
+		split_n_tokens_    = n_tokens;
+
+		if (remote_active > 0u) {
+			struct cinder_metal_buf_info info;
+			rc = cinder_metal_buf_get_info(shared, &info);
+			if (rc != 0 || !info.cpu_ptr)
+				return rc != 0 ? rc : -EIO;
+
+			const size_t in_elems = static_cast<size_t>(n_tokens) * d;
+			const size_t in_bytes = in_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			const size_t route_entries = static_cast<size_t>(n_tokens) * top_k;
+			const size_t route_bytes = sizeof(MoeRouteHeader) +
+						   route_entries * (sizeof(int32_t) + sizeof(float));
+			if (in_offset > info.size || in_bytes > info.size - in_offset ||
+			    route_offset > info.size || route_bytes > info.size - route_offset)
+				return -EINVAL;
+
+			auto *base = static_cast<uint8_t *>(info.cpu_ptr);
+			write_floats_wire(base + in_offset, split_x_norm_.data(), in_elems, wire_f32);
+
+			MoeRouteHeader hdr{};
+			hdr.n_tokens        = n_tokens;
+			hdr.top_k           = top_k;
+			hdr.n_active_remote = remote_active;
+			hdr.reserved        = 0u;
+
+			uint8_t *rp = base + route_offset;
+			std::memcpy(rp, &hdr, sizeof(hdr));
+			rp += sizeof(hdr);
+			std::memcpy(rp, split_exp_ids_.data(), route_entries * sizeof(int32_t));
+			rp += route_entries * sizeof(int32_t);
+			std::memcpy(rp, split_exp_weights_.data(), route_entries * sizeof(float));
+		}
+
+		return 0;
+	}
+
+	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
+	{
+		if (experts_only_ || layer != split_layer_ || n_tokens != split_n_tokens_)
+			return -EINVAL;
+		if (layer < layer_start_ || layer >= layer_end_)
+			return -EINVAL;
+
+		const auto &lw = layers_[layer - layer_start_];
+		const uint32_t d = cfg_.d_model;
+		split_local_out_.assign(static_cast<size_t>(n_tokens) * d, 0.0f);
+
+		run_moe_routed_subset(lw, split_x_norm_.data(), n_tokens,
+				      split_exp_ids_.data(), split_exp_weights_.data(),
+				      exp_start_, exp_end_, split_local_out_.data());
+
+		if (lw.has_shared_expert)
+			accumulate_shared_expert(lw, split_x_norm_.data(), n_tokens, split_local_out_.data());
+
+		return 0;
+	}
+
+	int run_layer_split_moe_finish(uint32_t layer,
+				       uint32_t n_tokens,
+				       cinder_metal_buf_t *shared,
+				       size_t out_offset,
+				       bool has_remote,
+				       bool wire_f32) override
+	{
+		if (experts_only_ || layer != split_layer_ || n_tokens != split_n_tokens_)
+			return -EINVAL;
+		if (layer < layer_start_ || layer >= layer_end_)
+			return -EINVAL;
+
+		const auto &lw = layers_[layer - layer_start_];
+		const uint32_t d = cfg_.d_model;
+		const size_t n_elems = static_cast<size_t>(n_tokens) * d;
+		if (split_local_out_.size() != n_elems)
+			return -EINVAL;
+
+		if (has_remote) {
+			if (!shared)
+				return -EINVAL;
+			struct cinder_metal_buf_info info;
+			int rc = cinder_metal_buf_get_info(shared, &info);
+			if (rc != 0 || !info.cpu_ptr)
+				return rc != 0 ? rc : -EIO;
+
+			const size_t out_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			if (out_offset > info.size || out_bytes > info.size - out_offset)
+				return -EINVAL;
+
+			std::vector<float> remote_out(n_elems);
+			read_floats_wire(static_cast<const uint8_t *>(info.cpu_ptr) + out_offset,
+					 remote_out.data(), n_elems, wire_f32);
+			for (size_t i = 0; i < n_elems; i++)
+				split_local_out_[i] += remote_out[i];
+		}
+
+		if (lw.uses_mhc) {
+			run_hc_combine(hidden_.data(), split_local_out_.data(),
+				       split_ffn_inject_.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < n_elems; i++)
+				hidden_[i] += split_local_out_[i];
+		}
+		h_nextn_tokens_ = 0u;
+		return 0;
+	}
+
+	int run_moe_experts_from_shared(uint32_t layer,
+					uint32_t n_tokens,
+					cinder_metal_buf_t *shared,
+					size_t in_offset,
+					size_t route_offset,
+					size_t out_offset,
+					bool wire_f32) override
+	{
+		if (!shared || n_tokens == 0u || layer < layer_start_ || layer >= layer_end_)
+			return -EINVAL;
+
+		const auto &lw = layers_[layer - layer_start_];
+		if (!lw.is_moe)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info;
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		const uint32_t d = cfg_.d_model;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const size_t n_elems = static_cast<size_t>(n_tokens) * d;
+		const size_t io_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		const size_t route_entries = static_cast<size_t>(n_tokens) * top_k;
+		const size_t route_bytes = sizeof(MoeRouteHeader) +
+					   route_entries * (sizeof(int32_t) + sizeof(float));
+
+		if (in_offset > info.size || io_bytes > info.size - in_offset ||
+		    out_offset > info.size || io_bytes > info.size - out_offset ||
+		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+
+		auto *base = static_cast<uint8_t *>(info.cpu_ptr);
+		MoeRouteHeader hdr{};
+		std::memcpy(&hdr, base + route_offset, sizeof(hdr));
+		if (hdr.n_tokens != n_tokens || hdr.top_k != top_k)
+			return -EINVAL;
+
+		std::vector<int32_t> exp_ids(route_entries);
+		std::vector<float> exp_weights(route_entries);
+		const uint8_t *rp = base + route_offset + sizeof(hdr);
+		std::memcpy(exp_ids.data(), rp, route_entries * sizeof(int32_t));
+		rp += route_entries * sizeof(int32_t);
+		std::memcpy(exp_weights.data(), rp, route_entries * sizeof(float));
+
+		std::vector<float> x_in(n_elems);
+		read_floats_wire(base + in_offset, x_in.data(), n_elems, wire_f32);
+
+		std::vector<float> partial_out(n_elems, 0.0f);
+		run_moe_routed_subset(lw, x_in.data(), n_tokens,
+				      exp_ids.data(), exp_weights.data(),
+				      exp_start_, exp_end_, partial_out.data());
+
+		write_floats_wire(base + out_offset, partial_out.data(), n_elems, wire_f32);
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Stage 2b.2 Native MTP (nextn) draft block primitives               */
+	/* ------------------------------------------------------------------ */
+
+	int export_mtp_hidden(cinder_metal_buf_t *shared,
+			      size_t byte_offset,
+			      uint32_t n_tokens,
+			      bool wire_f32) override
+	{
+		if (!shared || experts_only_ || n_tokens == 0u)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info;
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		const size_t h_dim = cfg_.residual_dim();
+		const size_t n_elems = static_cast<size_t>(n_tokens) * h_dim;
+		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
+			return -EINVAL;
+
+		const float *src_ptr = nullptr;
+		std::vector<float> fallback_normed;
+
+		if (h_nextn_tokens_ >= n_tokens && h_nextn_.size() >= n_elems) {
+			const size_t row_off = static_cast<size_t>(h_nextn_tokens_ - n_tokens) * h_dim;
+			src_ptr = h_nextn_.data() + row_off;
+		} else if (hidden_.size() >= n_elems && (hidden_.size() % h_dim) == 0u) {
+			const size_t hidden_rows = hidden_.size() / h_dim;
+			const size_t row_off = (hidden_rows - n_tokens) * h_dim;
+			if (cfg_.has_mhc()) {
+				src_ptr = hidden_.data() + row_off;
+			} else if (output_norm_w_.size() == cfg_.d_model) {
+				fallback_normed.resize(n_elems);
+				rmsnorm_rows(hidden_.data() + row_off, output_norm_w_.data(),
+					     fallback_normed.data(), n_tokens, cfg_.d_model, cfg_.rms_eps);
+				src_ptr = fallback_normed.data();
+			} else {
+				return -EINVAL;
+			}
+		} else {
+			return -EINVAL;
+		}
+
+		write_floats_wire(static_cast<uint8_t *>(info.cpu_ptr) + byte_offset,
+				  src_ptr, n_elems, wire_f32);
+		return 0;
+	}
+
+	int run_mtp_step(const int32_t *token_ids,
+			 uint32_t pos,
+			 uint32_t n_tokens,
+			 cinder_metal_buf_t *h_shared,
+			 size_t h_offset,
+			 bool wire_f32,
+			 float *logits_out) override
+	{
+		if (!has_mtp_ || !has_embed_ || !token_ids || n_tokens == 0u)
+			return -EINVAL;
+		if (logits_out && (!has_head_ || !lm_head_.data))
+			return -EINVAL;
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+			return -EINVAL;
+
+		const uint32_t d = cfg_.d_model;
+		const uint32_t hc = cfg_.hc_mult;
+		const uint32_t res_dim = cfg_.residual_dim();
+		const size_t emb_row_bytes = ggml_row_nbytes(token_embd_.type, d);
+
+		/* 1. Embed token_ids into [n_tokens, d] */
+		std::vector<float> e_raw(static_cast<size_t>(n_tokens) * d);
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const int32_t id = token_ids[t];
+			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
+				return -EINVAL;
+			dequantize_row(token_embd_.type,
+				       token_embd_.data + static_cast<size_t>(id) * emb_row_bytes,
+				       d, e_raw.data() + static_cast<size_t>(t) * d);
+		}
+
+		/* 2. Load h from shared buffer or previous MTP hidden state */
+		const size_t h_dim = res_dim;
+		std::vector<float> h_in(static_cast<size_t>(n_tokens) * h_dim);
+		if (h_shared) {
+			struct cinder_metal_buf_info info;
+			int rc = cinder_metal_buf_get_info(h_shared, &info);
+			if (rc != 0 || !info.cpu_ptr)
+				return rc != 0 ? rc : -EIO;
+			const size_t h_bytes = h_in.size() * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			if (h_offset > info.size || h_bytes > info.size - h_offset)
+				return -EINVAL;
+			read_floats_wire(static_cast<const uint8_t *>(info.cpu_ptr) + h_offset,
+					 h_in.data(), h_in.size(), wire_f32);
+		} else {
+			if (mtp_h_nextn_.size() < h_in.size())
+				return -EINVAL;
+			const size_t start = mtp_h_nextn_.size() - h_in.size();
+			std::memcpy(h_in.data(), mtp_h_nextn_.data() + start, h_in.size() * sizeof(float));
+		}
+
+		/* 3. Compute enorm(e), hnorm(h), concat -> eh_proj */
+		const uint32_t enorm_dim = static_cast<uint32_t>(mtp_enorm_w_.size());
+		const uint32_t hnorm_dim = static_cast<uint32_t>(mtp_hnorm_w_.size());
+
+		std::vector<float> e_norm(static_cast<size_t>(n_tokens) * enorm_dim);
+		if (enorm_dim == d) {
+			rmsnorm_rows(e_raw.data(), mtp_enorm_w_.data(), e_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		} else {
+			/* Per-stream enorm over broadcast embedding */
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				for (uint32_t c = 0; c < hc; c++) {
+					rmsnorm_vec(e_raw.data() + static_cast<size_t>(t) * d,
+						    mtp_enorm_w_.data() + static_cast<size_t>(c) * d,
+						    e_norm.data() + (static_cast<size_t>(t) * hc + c) * d,
+						    d, cfg_.rms_eps);
+				}
+			}
+		}
+
+		std::vector<float> h_norm(static_cast<size_t>(n_tokens) * hnorm_dim);
+		if (hnorm_dim == res_dim && hc > 1u) {
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				for (uint32_t c = 0; c < hc; c++) {
+					rmsnorm_vec(h_in.data() + (static_cast<size_t>(t) * hc + c) * d,
+						    mtp_hnorm_w_.data() + static_cast<size_t>(c) * d,
+						    h_norm.data() + (static_cast<size_t>(t) * hc + c) * d,
+						    d, cfg_.rms_eps);
+				}
+			}
+		} else if (hnorm_dim == d && h_dim == d) {
+			rmsnorm_rows(h_in.data(), mtp_hnorm_w_.data(), h_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		} else {
+			/* Collapse hc streams by mean then RMSNorm */
+			std::vector<float> h_avg(static_cast<size_t>(n_tokens) * d, 0.0f);
+			const float inv_hc = 1.0f / static_cast<float>(hc);
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				for (uint32_t c = 0; c < hc; c++) {
+					const float *hs = h_in.data() + (static_cast<size_t>(t) * hc + c) * d;
+					float *hd = h_avg.data() + static_cast<size_t>(t) * d;
+					for (uint32_t i = 0; i < d; i++)
+						hd[i] += hs[i] * inv_hc;
+				}
+			}
+			rmsnorm_rows(h_avg.data(), mtp_hnorm_w_.data(), h_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		const uint32_t eh_in_dim  = static_cast<uint32_t>(mtp_eh_proj_.dims[0]);
+		const uint32_t eh_out_dim = static_cast<uint32_t>(mtp_eh_proj_.dims[1]);
+		const bool per_stream_eh = (cfg_.has_mhc() && mtp_layer_.uses_mhc &&
+					    enorm_dim == d &&
+					    hnorm_dim == res_dim &&
+					    eh_in_dim == 2u * d && eh_out_dim == d);
+		const uint32_t mtp_res_dim = mtp_layer_.uses_mhc ? res_dim : d;
+		std::vector<float> mtp_hidden(static_cast<size_t>(n_tokens) * mtp_res_dim);
+
+		if (per_stream_eh) {
+			/* Real qwen4exp MTP: for each token & hc stream, concat [enorm(e), hnorm(h)_s] -> eh_proj */
+			const uint32_t n_rows = n_tokens * hc;
+			std::vector<float> eh_in(static_cast<size_t>(n_rows) * eh_in_dim);
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				for (uint32_t c = 0; c < hc; c++) {
+					float *dst = eh_in.data() + (static_cast<size_t>(t) * hc + c) * eh_in_dim;
+					std::memcpy(dst, e_norm.data() + static_cast<size_t>(t) * d,
+						    d * sizeof(float));
+					std::memcpy(dst + d, h_norm.data() + (static_cast<size_t>(t) * hc + c) * d,
+						    d * sizeof(float));
+				}
+			}
+			matmul(eh_in.data(), n_rows, mtp_eh_proj_, nullptr, mtp_hidden.data());
+		} else {
+			std::vector<float> eh_in(static_cast<size_t>(n_tokens) * eh_in_dim);
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				float *dst = eh_in.data() + static_cast<size_t>(t) * eh_in_dim;
+				if (enorm_dim + hnorm_dim == eh_in_dim) {
+					std::memcpy(dst, e_norm.data() + static_cast<size_t>(t) * enorm_dim,
+						    enorm_dim * sizeof(float));
+					std::memcpy(dst + enorm_dim, h_norm.data() + static_cast<size_t>(t) * hnorm_dim,
+						    hnorm_dim * sizeof(float));
+				} else if (enorm_dim == d && hnorm_dim == res_dim && eh_in_dim == 2u * res_dim) {
+					for (uint32_t c = 0; c < hc; c++) {
+						std::memcpy(dst + static_cast<size_t>(c) * d,
+							    e_norm.data() + static_cast<size_t>(t) * d,
+							    d * sizeof(float));
+					}
+					std::memcpy(dst + res_dim, h_norm.data() + static_cast<size_t>(t) * res_dim,
+						    res_dim * sizeof(float));
+				} else {
+					return -EINVAL;
+				}
+			}
+
+			std::vector<float> eh_out(static_cast<size_t>(n_tokens) * eh_out_dim);
+			matmul(eh_in.data(), n_tokens, mtp_eh_proj_, nullptr, eh_out.data());
+
+			/* 4. Prepare MTP hidden buffer */
+			if (eh_out_dim == mtp_res_dim) {
+				mtp_hidden = std::move(eh_out);
+			} else if (eh_out_dim == d && mtp_layer_.uses_mhc) {
+				for (uint32_t t = 0; t < n_tokens; t++) {
+					const float *src = eh_out.data() + static_cast<size_t>(t) * d;
+					float *dst = mtp_hidden.data() + static_cast<size_t>(t) * res_dim;
+					for (uint32_t c = 0; c < hc; c++)
+						std::memcpy(dst + static_cast<size_t>(c) * d, src, d * sizeof(float));
+				}
+			} else {
+				return -EINVAL;
+			}
+		}
+
+		/* 5. Run 1 FullAttention + FFN/MoE block */
+		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> inject;
+
+		if (mtp_layer_.uses_mhc) {
+			inject.resize(static_cast<size_t>(n_tokens) * hc);
+			run_hc_mix(mtp_hidden.data(), mtp_layer_.hc_attn, n_tokens,
+				   x_norm.data(), inject.data());
+		} else {
+			rmsnorm_rows(mtp_hidden.data(), mtp_layer_.attn_norm_w.data(), x_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		int rc = run_full_attention(mtp_layer_, mtp_state_, x_norm.data(), pos, n_tokens,
+					    block_out.data());
+		if (rc != 0)
+			return rc;
+
+		if (mtp_layer_.uses_mhc) {
+			run_hc_combine(mtp_hidden.data(), block_out.data(), inject.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < block_out.size(); i++)
+				mtp_hidden[i] += block_out[i];
+		}
+
+		if (mtp_layer_.uses_mhc) {
+			inject.resize(static_cast<size_t>(n_tokens) * hc);
+			run_hc_mix(mtp_hidden.data(), mtp_layer_.hc_ffn, n_tokens,
+				   x_norm.data(), inject.data());
+		} else {
+			rmsnorm_rows(mtp_hidden.data(), mtp_layer_.ffn_norm_w.data(), x_norm.data(),
+				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		if (mtp_layer_.is_moe)
+			run_moe_ffn(mtp_layer_, x_norm.data(), n_tokens, 0u, cfg_.n_experts, block_out.data());
+		else
+			run_swiglu_ffn(mtp_layer_, x_norm.data(), n_tokens, block_out.data());
+
+		if (mtp_layer_.uses_mhc) {
+			run_hc_combine(mtp_hidden.data(), block_out.data(), inject.data(), n_tokens);
+		} else {
+			for (size_t i = 0; i < block_out.size(); i++)
+				mtp_hidden[i] += block_out[i];
+		}
+
+		/* 6. Update MTP h_nextn_ and compute head norm + lm_head */
+		std::vector<float> head_in(static_cast<size_t>(n_tokens) * d);
+		if (mtp_has_hc_head_) {
+			mtp_h_nextn_ = mtp_hidden;
+			run_hc_mix(mtp_hidden.data(), mtp_hc_head_, n_tokens, head_in.data(), nullptr);
+		} else if (mtp_layer_.uses_mhc && !output_hc_head_.norm_w.empty()) {
+			mtp_h_nextn_ = mtp_hidden;
+			run_hc_mix(mtp_hidden.data(), output_hc_head_, n_tokens, head_in.data(), nullptr);
+		} else {
+			const std::vector<float> &hn = !mtp_shared_head_norm_w_.empty()
+							       ? mtp_shared_head_norm_w_
+							       : output_norm_w_;
+			if (hn.size() != d)
+				return -EINVAL;
+			rmsnorm_rows(mtp_hidden.data(), hn.data(), head_in.data(),
+				     n_tokens, d, cfg_.rms_eps);
+			if (h_dim == d) {
+				mtp_h_nextn_ = head_in;
+			} else {
+				/* Broadcast d -> hc_dim if trunk expects hc_dim */
+				mtp_h_nextn_.resize(static_cast<size_t>(n_tokens) * h_dim);
+				for (uint32_t t = 0; t < n_tokens; t++) {
+					const float *src = head_in.data() + static_cast<size_t>(t) * d;
+					float *dst = mtp_h_nextn_.data() + static_cast<size_t>(t) * h_dim;
+					for (uint32_t c = 0; c < hc; c++)
+						std::memcpy(dst + static_cast<size_t>(c) * d,
+							    src, d * sizeof(float));
+				}
+			}
+		}
+
+		if (logits_out)
+			matmul(head_in.data(), n_tokens, lm_head_, nullptr, logits_out);
 		return 0;
 	}
 
@@ -764,12 +1743,52 @@ private:
 	{
 		token_embd_ = TensorView{};
 		lm_head_    = TensorView{};
+		ple_embd_   = TensorView{};
 		output_norm_w_.clear();
+		output_hc_head_ = CpuHcBlock{};
 		layers_.clear();
-		layer_start_ = 0u;
-		layer_end_   = 0u;
-		has_embed_   = false;
-		has_head_    = false;
+		layer_start_  = 0u;
+		layer_end_    = 0u;
+		experts_only_ = false;
+		exp_start_    = 0u;
+		exp_end_      = 0u;
+		has_embed_    = false;
+		has_head_     = false;
+		has_ple_embd_ = false;
+		ple_scale_    = 1.0f;
+		has_mtp_      = false;
+		mtp_has_hc_head_ = false;
+		mtp_enorm_w_.clear();
+		mtp_hnorm_w_.clear();
+		mtp_shared_head_norm_w_.clear();
+		mtp_hc_head_ = CpuHcBlock{};
+		mtp_layer_   = CpuLayerWeights{};
+		mtp_state_   = CpuLayerState{};
+		mtp_h_nextn_.clear();
+		h_nextn_.clear();
+		h_nextn_tokens_ = 0u;
+		recurrent_history_enabled_ = false;
+		recurrent_history_slots_   = 0u;
+	}
+
+	static void write_floats_wire(uint8_t *dst, const float *src, size_t n_elems, bool wire_f32)
+	{
+		if (wire_f32) {
+			std::memcpy(dst, src, n_elems * sizeof(float));
+		} else {
+			for (size_t i = 0; i < n_elems; i++)
+				write_u16_le(dst + i * 2u, f32_to_f16(src[i]));
+		}
+	}
+
+	static void read_floats_wire(const uint8_t *src, float *dst, size_t n_elems, bool wire_f32)
+	{
+		if (wire_f32) {
+			std::memcpy(dst, src, n_elems * sizeof(float));
+		} else {
+			for (size_t i = 0; i < n_elems; i++)
+				dst[i] = f16_to_f32(read_u16_le(src + i * 2u));
+		}
 	}
 
 	static void rmsnorm_vec(const float *x, const float *w, float *out, uint32_t n, float eps)
@@ -819,15 +1838,17 @@ private:
 		});
 	}
 
-	void apply_rope(float *vec, uint32_t pos) const
+	static void apply_rope_vec(float *vec,
+				   uint32_t rdim,
+				   uint32_t pos,
+				   float theta,
+				   bool neox)
 	{
-		const uint32_t rdim = cfg_.rotary_dim > 0u ? cfg_.rotary_dim : cfg_.head_dim;
 		const uint32_t half = rdim / 2u;
-		const float theta = cfg_.rope_theta;
-		const float fpos  = static_cast<float>(pos);
+		const float fpos = static_cast<float>(pos);
 		const float inv_rdim = 1.0f / static_cast<float>(rdim);
 
-		if (cfg_.rope_neox) {
+		if (neox) {
 			for (uint32_t i = 0; i < half; i++) {
 				const float freq = 1.0f / std::powf(theta, 2.0f * static_cast<float>(i) * inv_rdim);
 				const float ang  = fpos * freq;
@@ -852,27 +1873,240 @@ private:
 		}
 	}
 
-	int load_layer(const GgufFile &gguf, uint32_t l, CpuLayerWeights &lw) const
+	void apply_rope(float *vec, uint32_t pos) const
+	{
+		const uint32_t rdim = cfg_.rotary_dim > 0u ? cfg_.rotary_dim : cfg_.head_dim;
+		apply_rope_vec(vec, rdim, pos, cfg_.rope_theta, cfg_.rope_neox);
+	}
+
+	int load_hc_block(const GgufFile &gguf,
+			  const std::string &prefix,
+			  bool want_inject,
+			  CpuHcBlock &out) const
+	{
+		const uint64_t hc_dim = cfg_.residual_dim();
+		const uint64_t rank   = cfg_.hc_low_rank;
+		const uint64_t hc     = cfg_.hc_mult;
+		if (hc <= 1u || rank == 0u)
+			return -EINVAL;
+
+		const TensorView *wn = gguf.find_tensor(prefix + "norm.weight");
+		if (!wn)
+			return -ENOENT;
+		const TensorView *wu = gguf.find_tensor(prefix + "up.weight");
+		if (!wu)
+			return -ENOENT;
+
+		CpuHcBlock tmp{};
+		if (load_tensor_f32(wn, tmp.norm_w) != 0 || tmp.norm_w.size() != hc_dim)
+			return -EINVAL;
+		if (validate_matrix_tensor(wu, rank, hc_dim) != 0)
+			return -EINVAL;
+		tmp.up = *wu;
+
+		if (want_inject) {
+			const TensorView *wdi = gguf.find_tensor(prefix + "down_inject.weight");
+			if (wdi) {
+				if (validate_matrix_tensor(wdi, hc_dim, rank + hc) != 0)
+					return -EINVAL;
+				tmp.down       = slice_matrix_rows(*wdi, 0u, rank);
+				tmp.inject     = slice_matrix_rows(*wdi, rank, hc);
+				tmp.has_inject = true;
+			} else {
+				const TensorView *wd = gguf.find_tensor(prefix + "down.weight");
+				const TensorView *wi = gguf.find_tensor(prefix + "inject.weight");
+				if (!wd || !wi)
+					return -ENOENT;
+				if (validate_matrix_tensor(wd, hc_dim, rank) != 0 ||
+				    validate_matrix_tensor(wi, hc_dim, hc) != 0)
+					return -EINVAL;
+				tmp.down       = *wd;
+				tmp.inject     = *wi;
+				tmp.has_inject = true;
+			}
+		} else {
+			const TensorView *wd = gguf.find_tensor(prefix + "down.weight");
+			if (!wd)
+				return -ENOENT;
+			if (validate_matrix_tensor(wd, hc_dim, rank) != 0)
+				return -EINVAL;
+			tmp.down       = *wd;
+			tmp.has_inject = false;
+		}
+
+		out = std::move(tmp);
+		return 0;
+	}
+
+	int load_moe_weights(const GgufFile &gguf,
+			     const std::string &pfx,
+			     CpuLayerWeights &lw,
+			     bool experts_only) const
+	{
+		if (cfg_.n_experts == 0u || cfg_.n_experts_used == 0u)
+			return -EINVAL;
+
+		const TensorView *gup = gguf.find_tensor(pfx + "ffn_gate_up_exps.weight");
+		const TensorView *ge  = gguf.find_tensor(pfx + "ffn_gate_exps.weight");
+		const TensorView *ue  = gguf.find_tensor(pfx + "ffn_up_exps.weight");
+		const TensorView *de  = gguf.find_tensor(pfx + "ffn_down_exps.weight");
+		if (!de)
+			return -ENOENT;
+
+		uint32_t d_ff_exp = cfg_.d_ff_expert;
+		if (d_ff_exp == 0u)
+			d_ff_exp = static_cast<uint32_t>(de->dims[0]);
+		if (d_ff_exp == 0u)
+			return -EINVAL;
+
+		if (validate_expert_tensor(de, d_ff_exp, cfg_.d_model, cfg_.n_experts) != 0)
+			return -EINVAL;
+
+		if (gup) {
+			if (validate_expert_tensor(gup, cfg_.d_model, 2u * static_cast<uint64_t>(d_ff_exp),
+						   cfg_.n_experts) != 0)
+				return -EINVAL;
+			lw.ffn_gate_up_exps   = *gup;
+			lw.fused_gate_up_exps = true;
+		} else {
+			if (!ge || !ue)
+				return -ENOENT;
+			if (validate_expert_tensor(ge, cfg_.d_model, d_ff_exp, cfg_.n_experts) != 0 ||
+			    validate_expert_tensor(ue, cfg_.d_model, d_ff_exp, cfg_.n_experts) != 0)
+				return -EINVAL;
+			lw.ffn_gate_exps      = *ge;
+			lw.ffn_up_exps        = *ue;
+			lw.fused_gate_up_exps = false;
+		}
+		lw.ffn_down_exps = *de;
+		lw.d_ff_expert   = d_ff_exp;
+		lw.is_moe        = true;
+
+		if (experts_only)
+			return 0;
+
+		const TensorView *router = gguf.find_tensor(pfx + "ffn_gate_inp.weight");
+		if (!router)
+			return -ENOENT;
+		if (validate_matrix_tensor(router, cfg_.d_model, cfg_.n_experts) != 0)
+			return -EINVAL;
+		lw.ffn_gate_inp = *router;
+
+		const TensorView *sg = gguf.find_tensor(pfx + "ffn_gate_shexp.weight");
+		const TensorView *su = gguf.find_tensor(pfx + "ffn_up_shexp.weight");
+		const TensorView *sd = gguf.find_tensor(pfx + "ffn_down_shexp.weight");
+		const TensorView *si = gguf.find_tensor(pfx + "ffn_gate_inp_shexp.weight");
+		if (sg || su || sd || cfg_.has_shared_expert) {
+			if (!sg || !su || !sd)
+				return -ENOENT;
+			uint32_t d_ff_sh = cfg_.d_ff_shared;
+			if (d_ff_sh == 0u)
+				d_ff_sh = static_cast<uint32_t>(sg->dims[1]);
+			if (validate_matrix_tensor(sg, cfg_.d_model, d_ff_sh) != 0 ||
+			    validate_matrix_tensor(su, cfg_.d_model, d_ff_sh) != 0 ||
+			    validate_matrix_tensor(sd, d_ff_sh, cfg_.d_model) != 0)
+				return -EINVAL;
+			lw.ffn_gate_shexp = *sg;
+			lw.ffn_up_shexp   = *su;
+			lw.ffn_down_shexp = *sd;
+			lw.d_ff_shared    = d_ff_sh;
+			if (si) {
+				if (load_tensor_f32(si, lw.ffn_gate_inp_shexp) != 0 ||
+				    lw.ffn_gate_inp_shexp.size() != cfg_.d_model)
+					return -EINVAL;
+			} else {
+				lw.ffn_gate_inp_shexp.clear();
+			}
+			lw.has_shared_expert = true;
+		}
+		return 0;
+	}
+
+	int load_layer(const GgufFile &gguf, uint32_t l, CpuLayerWeights &lw, bool is_mtp) const
 	{
 		const std::string pfx = "blk." + std::to_string(l) + ".";
-		lw.kind = cfg_.layer_kind(l);
 
-		const TensorView *anorm = gguf.find_tensor(pfx + "attn_norm.weight");
-		if (!anorm)
-			return -ENOENT;
-		int rc = load_tensor_f32(anorm, lw.attn_norm_w);
-		if (rc != 0 || lw.attn_norm_w.size() != cfg_.d_model)
-			return -EINVAL;
+		if (experts_only_)
+			return load_moe_weights(gguf, pfx, lw, true);
 
-		const TensorView *fnorm = gguf.find_tensor(pfx + "ffn_norm.weight");
-		if (!fnorm)
-			fnorm = gguf.find_tensor(pfx + "post_attention_norm.weight");
-		if (!fnorm)
-			return -ENOENT;
-		rc = load_tensor_f32(fnorm, lw.ffn_norm_w);
-		if (rc != 0 || lw.ffn_norm_w.size() != cfg_.d_model)
-			return -EINVAL;
+		lw.kind = is_mtp ? LayerKind::FullAttention : cfg_.layer_kind(l);
 
+		/* mHC vs standard RMSNorm */
+		if (is_mtp) {
+			lw.uses_mhc = (cfg_.has_mhc() &&
+				       gguf.find_tensor(pfx + "hc_attn_norm.weight") != nullptr);
+		} else {
+			lw.uses_mhc = cfg_.has_mhc();
+		}
+
+		if (lw.uses_mhc) {
+			int rc = load_hc_block(gguf, pfx + "hc_attn_", true, lw.hc_attn);
+			if (rc != 0)
+				return rc;
+			rc = load_hc_block(gguf, pfx + "hc_ffn_", true, lw.hc_ffn);
+			if (rc != 0)
+				return rc;
+		} else {
+			const TensorView *anorm = gguf.find_tensor(pfx + "attn_norm.weight");
+			if (!anorm)
+				return -ENOENT;
+			int rc = load_tensor_f32(anorm, lw.attn_norm_w);
+			if (rc != 0 || lw.attn_norm_w.size() != cfg_.d_model)
+				return -EINVAL;
+
+			const TensorView *fnorm = gguf.find_tensor(pfx + "ffn_norm.weight");
+			if (!fnorm)
+				fnorm = gguf.find_tensor(pfx + "post_attention_norm.weight");
+			if (!fnorm)
+				return -ENOENT;
+			rc = load_tensor_f32(fnorm, lw.ffn_norm_w);
+			if (rc != 0 || lw.ffn_norm_w.size() != cfg_.d_model)
+				return -EINVAL;
+		}
+
+		/* PLE weights on PLE layers */
+		if (!is_mtp && cfg_.is_ple_layer(l)) {
+			const uint64_t hc_dim = cfg_.residual_dim();
+			const uint64_t ple_in = static_cast<uint64_t>(cfg_.ple_n_heads) * cfg_.ple_head_dim;
+			if (ple_in == 0u || cfg_.ple_conv_kernel == 0u || cfg_.ple_ngram_size == 0u)
+				return -EINVAL;
+
+			const TensorView *pk  = gguf.find_tensor(pfx + "ple_key.weight");
+			const TensorView *pv  = gguf.find_tensor(pfx + "ple_value.weight");
+			const TensorView *pnk = gguf.find_tensor(pfx + "ple_norm_key.weight");
+			const TensorView *pnq = gguf.find_tensor(pfx + "ple_norm_query.weight");
+			const TensorView *pnc = gguf.find_tensor(pfx + "ple_norm_conv.weight");
+			const TensorView *pcv = gguf.find_tensor(pfx + "ple_conv1d.weight");
+			if (!pk || !pv || !pnk || !pnq || !pnc || !pcv)
+				return -ENOENT;
+
+			if (validate_matrix_tensor(pk, ple_in, hc_dim) != 0 ||
+			    validate_matrix_tensor(pv, ple_in, cfg_.d_model) != 0)
+				return -EINVAL;
+			lw.ple_key   = *pk;
+			lw.ple_value = *pv;
+
+			if (load_tensor_f32(pnk, lw.ple_norm_key) != 0 || lw.ple_norm_key.size() != hc_dim ||
+			    load_tensor_f32(pnq, lw.ple_norm_query) != 0 || lw.ple_norm_query.size() != hc_dim ||
+			    load_tensor_f32(pnc, lw.ple_norm_conv) != 0 || lw.ple_norm_conv.size() != hc_dim)
+				return -EINVAL;
+
+			if (load_conv1d_weight_f32(pcv, cfg_.ple_conv_kernel,
+						   static_cast<uint32_t>(hc_dim),
+						   lw.ple_conv1d_w) != 0)
+				return -EINVAL;
+
+			lw.has_ple = true;
+			lw.ple_idx = 0u;
+			for (size_t i = 0; i < cfg_.ple_layers.size(); i++) {
+				if (cfg_.ple_layers[i] == l) {
+					lw.ple_idx = static_cast<uint32_t>(i);
+					break;
+				}
+			}
+		}
+
+		/* Attention / Gated DeltaNet weights */
 		if (lw.kind == LayerKind::FullAttention) {
 			if (cfg_.n_heads == 0u || cfg_.n_kv_heads == 0u || cfg_.head_dim == 0u)
 				return -EINVAL;
@@ -929,6 +2163,35 @@ private:
 				    lw.attn_k_norm_w.size() != cfg_.head_dim)
 					return -EINVAL;
 			}
+
+			/* Optional QSA indexer weights on full-attn layers with compress_ratios[l] > 0 */
+			const uint32_t kpool = is_mtp ? 0u : cfg_.qsa_compress_ratio(l);
+			if (kpool > 0u) {
+				const TensorView *iq = gguf.find_tensor(pfx + "indexer.q_proj.weight");
+				const TensorView *ik = gguf.find_tensor(pfx + "indexer.k_proj.weight");
+				const TensorView *iqn = gguf.find_tensor(pfx + "indexer.q_norm.weight");
+				const TensorView *ikn = gguf.find_tensor(pfx + "indexer.k_norm.weight");
+				if (iq || ik || iqn || ikn) {
+					if (!iq || !ik || !iqn || !ikn)
+						return -ENOENT;
+					if (cfg_.indexer_n_heads == 0u || cfg_.indexer_head_dim == 0u)
+						return -EINVAL;
+					const uint64_t idx_q_out = static_cast<uint64_t>(cfg_.indexer_n_heads) *
+								   cfg_.indexer_head_dim;
+					if (validate_matrix_tensor(iq, cfg_.d_model, idx_q_out) != 0 ||
+					    validate_matrix_tensor(ik, cfg_.d_model, cfg_.indexer_head_dim) != 0)
+						return -EINVAL;
+					if (load_tensor_f32(iqn, lw.indexer_q_norm) != 0 ||
+					    lw.indexer_q_norm.size() != cfg_.indexer_head_dim ||
+					    load_tensor_f32(ikn, lw.indexer_k_norm) != 0 ||
+					    lw.indexer_k_norm.size() != cfg_.indexer_head_dim)
+						return -EINVAL;
+					lw.indexer_q_proj = *iq;
+					lw.indexer_k_proj = *ik;
+					lw.has_qsa        = true;
+					lw.qsa_kpool      = kpool;
+				}
+			}
 		} else {
 			if (cfg_.ssm_key_heads == 0u || cfg_.ssm_val_heads == 0u ||
 			    cfg_.ssm_key_dim == 0u || cfg_.ssm_val_dim == 0u ||
@@ -940,32 +2203,58 @@ private:
 			if (cfg_.ssm_qkv_dim != expect_qkv || cfg_.ssm_inner_dim != expect_inner)
 				return -EINVAL;
 
-			const TensorView *qkv   = gguf.find_tensor(pfx + "attn_qkv.weight");
-			const TensorView *gate  = gguf.find_tensor(pfx + "attn_gate.weight");
-			const TensorView *alpha = gguf.find_tensor(pfx + "ssm_alpha.weight");
-			const TensorView *beta  = gguf.find_tensor(pfx + "ssm_beta.weight");
+			/* Support fused attn_qkvz.weight or separate attn_qkv + attn_gate */
+			const TensorView *qkvz = gguf.find_tensor(pfx + "attn_qkvz.weight");
+			if (qkvz) {
+				if (validate_matrix_tensor(qkvz, cfg_.d_model,
+							   static_cast<uint64_t>(cfg_.ssm_qkv_dim) +
+								   cfg_.ssm_inner_dim) != 0)
+					return -EINVAL;
+				lw.attn_qkv  = slice_matrix_rows(*qkvz, 0u, cfg_.ssm_qkv_dim);
+				lw.attn_gate = slice_matrix_rows(*qkvz, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim);
+			} else {
+				const TensorView *qkv  = gguf.find_tensor(pfx + "attn_qkv.weight");
+				const TensorView *gate = gguf.find_tensor(pfx + "attn_gate.weight");
+				if (!qkv || !gate)
+					return -ENOENT;
+				if (validate_matrix_tensor(qkv, cfg_.d_model, cfg_.ssm_qkv_dim) != 0 ||
+				    validate_matrix_tensor(gate, cfg_.d_model, cfg_.ssm_inner_dim) != 0)
+					return -EINVAL;
+				lw.attn_qkv  = *qkv;
+				lw.attn_gate = *gate;
+			}
+
+			/* Support fused ssm_ba.weight or separate ssm_alpha + ssm_beta */
+			const TensorView *ba = gguf.find_tensor(pfx + "ssm_ba.weight");
+			if (ba) {
+				if (validate_matrix_tensor(ba, cfg_.d_model,
+							   2u * static_cast<uint64_t>(cfg_.ssm_val_heads)) != 0)
+					return -EINVAL;
+				lw.ssm_beta  = slice_matrix_rows(*ba, 0u, cfg_.ssm_val_heads);
+				lw.ssm_alpha = slice_matrix_rows(*ba, cfg_.ssm_val_heads, cfg_.ssm_val_heads);
+			} else {
+				const TensorView *alpha = gguf.find_tensor(pfx + "ssm_alpha.weight");
+				const TensorView *beta  = gguf.find_tensor(pfx + "ssm_beta.weight");
+				if (!alpha || !beta)
+					return -ENOENT;
+				if (validate_matrix_tensor(alpha, cfg_.d_model, cfg_.ssm_val_heads) != 0 ||
+				    validate_matrix_tensor(beta, cfg_.d_model, cfg_.ssm_val_heads) != 0)
+					return -EINVAL;
+				lw.ssm_alpha = *alpha;
+				lw.ssm_beta  = *beta;
+			}
+
 			const TensorView *dt_b  = gguf.find_tensor(pfx + "ssm_dt.bias");
 			const TensorView *ssm_a = gguf.find_tensor(pfx + "ssm_a");
 			const TensorView *conv  = gguf.find_tensor(pfx + "ssm_conv1d.weight");
 			const TensorView *snorm = gguf.find_tensor(pfx + "ssm_norm.weight");
 			const TensorView *sout  = gguf.find_tensor(pfx + "ssm_out.weight");
 
-			if (!qkv || !gate || !alpha || !beta || !dt_b || !ssm_a ||
-			    !conv || !snorm || !sout)
+			if (!dt_b || !ssm_a || !conv || !snorm || !sout)
 				return -ENOENT;
-
-			if (validate_matrix_tensor(qkv, cfg_.d_model, cfg_.ssm_qkv_dim) != 0 ||
-			    validate_matrix_tensor(gate, cfg_.d_model, cfg_.ssm_inner_dim) != 0 ||
-			    validate_matrix_tensor(alpha, cfg_.d_model, cfg_.ssm_val_heads) != 0 ||
-			    validate_matrix_tensor(beta, cfg_.d_model, cfg_.ssm_val_heads) != 0 ||
-			    validate_matrix_tensor(sout, cfg_.ssm_inner_dim, cfg_.d_model) != 0)
+			if (validate_matrix_tensor(sout, cfg_.ssm_inner_dim, cfg_.d_model) != 0)
 				return -EINVAL;
-
-			lw.attn_qkv  = *qkv;
-			lw.attn_gate = *gate;
-			lw.ssm_alpha = *alpha;
-			lw.ssm_beta  = *beta;
-			lw.ssm_out   = *sout;
+			lw.ssm_out = *sout;
 
 			if (load_tensor_f32(dt_b, lw.ssm_dt_bias) != 0 ||
 			    lw.ssm_dt_bias.size() != cfg_.ssm_val_heads)
@@ -982,27 +2271,383 @@ private:
 				return -EINVAL;
 		}
 
+		/* FFN: MoE vs Dense SwiGLU */
+		const bool layer_is_moe = cfg_.is_moe() &&
+					  (gguf.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr ||
+					   !is_mtp);
+		if (layer_is_moe) {
+			return load_moe_weights(gguf, pfx, lw, false);
+		}
+
 		const TensorView *fg = gguf.find_tensor(pfx + "ffn_gate.weight");
 		const TensorView *fu = gguf.find_tensor(pfx + "ffn_up.weight");
 		const TensorView *fd = gguf.find_tensor(pfx + "ffn_down.weight");
 		if (!fg || !fu || !fd)
 			return -ENOENT;
-		if (validate_matrix_tensor(fg, cfg_.d_model, cfg_.d_ff) != 0 ||
-		    validate_matrix_tensor(fu, cfg_.d_model, cfg_.d_ff) != 0 ||
-		    validate_matrix_tensor(fd, cfg_.d_ff, cfg_.d_model) != 0)
+		const uint32_t d_ff = cfg_.d_ff > 0u ? cfg_.d_ff : static_cast<uint32_t>(fg->dims[1]);
+		if (validate_matrix_tensor(fg, cfg_.d_model, d_ff) != 0 ||
+		    validate_matrix_tensor(fu, cfg_.d_model, d_ff) != 0 ||
+		    validate_matrix_tensor(fd, d_ff, cfg_.d_model) != 0)
 			return -EINVAL;
 
 		lw.ffn_gate = *fg;
 		lw.ffn_up   = *fu;
 		lw.ffn_down = *fd;
+		lw.is_moe   = false;
 		return 0;
 	}
+
+	int load_mtp_block(const GgufFile &gguf)
+	{
+		uint32_t mtp_l = cfg_.mtp_layer_idx();
+		if (!gguf.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight")) {
+			if (gguf.find_tensor("blk.0.nextn.eh_proj.weight"))
+				mtp_l = 0u;
+		}
+		const std::string pfx = "blk." + std::to_string(mtp_l) + ".";
+
+		const TensorView *eh = gguf.find_tensor(pfx + "nextn.eh_proj.weight");
+		const TensorView *en = gguf.find_tensor(pfx + "nextn.enorm.weight");
+		const TensorView *hn = gguf.find_tensor(pfx + "nextn.hnorm.weight");
+		if (!eh || !en || !hn)
+			return -ENOENT;
+
+		if (load_tensor_f32(en, mtp_enorm_w_) != 0 ||
+		    (mtp_enorm_w_.size() != cfg_.d_model && mtp_enorm_w_.size() != cfg_.residual_dim()))
+			return -EINVAL;
+		if (load_tensor_f32(hn, mtp_hnorm_w_) != 0 ||
+		    (mtp_hnorm_w_.size() != cfg_.d_model && mtp_hnorm_w_.size() != cfg_.residual_dim()))
+			return -EINVAL;
+
+		const uint64_t expected_eh_in = eh->dims[0];
+		const uint64_t expected_eh_out = eh->dims[1];
+
+		if (const TensorView *shn = gguf.find_tensor(pfx + "nextn.shared_head_norm.weight")) {
+			if (load_tensor_f32(shn, mtp_shared_head_norm_w_) != 0 ||
+			    mtp_shared_head_norm_w_.size() != cfg_.d_model)
+				return -EINVAL;
+		}
+
+		if (cfg_.has_mhc() &&
+		    gguf.find_tensor(pfx + "nextn.hc_head_norm.weight") != nullptr) {
+			int rc = load_hc_block(gguf, pfx + "nextn.hc_head_", false, mtp_hc_head_);
+			if (rc != 0)
+				return rc;
+			mtp_has_hc_head_ = true;
+		}
+
+		int rc = load_layer(gguf, mtp_l, mtp_layer_, true);
+		if (rc != 0)
+			return rc;
+
+		const bool per_stream_eh = (cfg_.has_mhc() && mtp_layer_.uses_mhc &&
+					    mtp_enorm_w_.size() == cfg_.d_model &&
+					    mtp_hnorm_w_.size() == cfg_.residual_dim() &&
+					    expected_eh_in == 2u * static_cast<uint64_t>(cfg_.d_model) &&
+					    expected_eh_out == cfg_.d_model);
+		if ((!per_stream_eh &&
+		     expected_eh_in != mtp_enorm_w_.size() + mtp_hnorm_w_.size() &&
+		     expected_eh_in != 2u * static_cast<uint64_t>(cfg_.residual_dim())) ||
+		    (expected_eh_out != cfg_.d_model && expected_eh_out != cfg_.residual_dim()))
+			return -EINVAL;
+		if (validate_matrix_tensor(eh, expected_eh_in, expected_eh_out) != 0)
+			return -EINVAL;
+		mtp_eh_proj_ = *eh;
+		return 0;
+	}
+
+	void alloc_layer_state(const CpuLayerWeights &lw, CpuLayerState &st, uint32_t max_seq) const
+	{
+		if (lw.kind == LayerKind::FullAttention) {
+			const size_t kv_elems = static_cast<size_t>(max_seq) *
+						cfg_.n_kv_heads * cfg_.head_dim;
+			st.k_cache.assign(kv_elems, 0u);
+			st.v_cache.assign(kv_elems, 0u);
+			if (lw.has_qsa && lw.qsa_kpool > 0u) {
+				st.idx_k_raw.assign(static_cast<size_t>(max_seq) * cfg_.indexer_head_dim, 0.0f);
+				const size_t max_blocks = static_cast<size_t>(max_seq / lw.qsa_kpool) + 1u;
+				st.idx_k_pool.assign(max_blocks * cfg_.indexer_head_dim, 0.0f);
+			}
+		} else {
+			const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
+						 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
+						 : 0u;
+			const size_t conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
+			const size_t s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
+					       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+			st.conv_state.assign(conv_elems, 0.0f);
+			st.delta_s.assign(s_elems, 0.0f);
+			st.snap_conv_state.assign(conv_elems, 0.0f);
+			st.snap_delta_s.assign(s_elems, 0.0f);
+		}
+
+		if (lw.has_ple) {
+			const size_t dil = std::max<uint32_t>(1u, cfg_.ple_ngram_size);
+			const size_t ple_hist = (cfg_.ple_conv_kernel > 1u)
+						? static_cast<size_t>(cfg_.ple_conv_kernel - 1u) * dil
+						: 0u;
+			const size_t ple_elems = static_cast<size_t>(cfg_.residual_dim()) * ple_hist;
+			st.ple_conv_state.assign(ple_elems, 0.0f);
+			st.snap_ple_conv_state.assign(ple_elems, 0.0f);
+		}
+		st.hist_ssm_cursor = 0u;
+		st.hist_ple_cursor = 0u;
+	}
+
+	static void reset_layer_state(CpuLayerState &st)
+	{
+		std::fill(st.k_cache.begin(), st.k_cache.end(), uint16_t{0});
+		std::fill(st.v_cache.begin(), st.v_cache.end(), uint16_t{0});
+		std::fill(st.idx_k_raw.begin(), st.idx_k_raw.end(), 0.0f);
+		std::fill(st.idx_k_pool.begin(), st.idx_k_pool.end(), 0.0f);
+		std::fill(st.conv_state.begin(), st.conv_state.end(), 0.0f);
+		std::fill(st.delta_s.begin(), st.delta_s.end(), 0.0f);
+		std::fill(st.snap_conv_state.begin(), st.snap_conv_state.end(), 0.0f);
+		std::fill(st.snap_delta_s.begin(), st.snap_delta_s.end(), 0.0f);
+		std::fill(st.ple_conv_state.begin(), st.ple_conv_state.end(), 0.0f);
+		std::fill(st.snap_ple_conv_state.begin(), st.snap_ple_conv_state.end(), 0.0f);
+		st.hist_ssm_cursor = 0u;
+		st.hist_ple_cursor = 0u;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* mHC forward math                                                   */
+	/* ------------------------------------------------------------------ */
+
+	void run_hc_mix(const float *hidden,
+			const CpuHcBlock &hc,
+			uint32_t n_tokens,
+			float *mixed_out,
+			float *inject_out) const
+	{
+		const uint32_t d      = cfg_.d_model;
+		const uint32_t mult   = cfg_.hc_mult;
+		const uint32_t hc_dim = cfg_.residual_dim();
+		const uint32_t rank   = cfg_.hc_low_rank;
+		const float inv_hc    = 1.0f / static_cast<float>(mult);
+
+		/* Per-stream RMSNorm */
+		std::vector<float> xn(static_cast<size_t>(n_tokens) * hc_dim);
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			for (uint32_t c = 0; c < mult; c++) {
+				const size_t off = (static_cast<size_t>(t) * mult + c) * d;
+				rmsnorm_vec(hidden + off, hc.norm_w.data() + static_cast<size_t>(c) * d,
+					    xn.data() + off, d, cfg_.rms_eps);
+			}
+		}
+
+		/* lo = silu((w_down @ xn) / hc) */
+		std::vector<float> lo(static_cast<size_t>(n_tokens) * rank);
+		matmul(xn.data(), n_tokens, hc.down, nullptr, lo.data());
+		for (float &v : lo)
+			v = silu_f32(v * inv_hc);
+
+		/* gate = w_up @ lo */
+		std::vector<float> gate(static_cast<size_t>(n_tokens) * hc_dim);
+		matmul(lo.data(), n_tokens, hc.up, nullptr, gate.data());
+
+		/* mixed[t, d] = (1 / hc) * sum_c(xn[t, c, d] * sigmoid(gate[t, c, d])) */
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			float *dst = mixed_out + static_cast<size_t>(t) * d;
+			std::memset(dst, 0, d * sizeof(float));
+			for (uint32_t c = 0; c < mult; c++) {
+				const size_t off = (static_cast<size_t>(t) * mult + c) * d;
+				const float *xc = xn.data() + off;
+				const float *gc = gate.data() + off;
+				for (uint32_t i = 0; i < d; i++)
+					dst[i] += xc[i] * sigmoid_f32(gc[i]);
+			}
+			for (uint32_t i = 0; i < d; i++)
+				dst[i] *= inv_hc;
+		}
+
+		/* inject = (w_inject @ xn) / hc */
+		if (inject_out && hc.has_inject) {
+			matmul(xn.data(), n_tokens, hc.inject, nullptr, inject_out);
+			const size_t n_inj = static_cast<size_t>(n_tokens) * mult;
+			for (size_t i = 0; i < n_inj; i++)
+				inject_out[i] *= inv_hc;
+		}
+	}
+
+	void run_hc_combine(float *hidden,
+			    const float *block_out,
+			    const float *inject,
+			    uint32_t n_tokens) const
+	{
+		const uint32_t d    = cfg_.d_model;
+		const uint32_t mult = cfg_.hc_mult;
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const float *bo = block_out + static_cast<size_t>(t) * d;
+			for (uint32_t c = 0; c < mult; c++) {
+				const float g = 2.0f * sigmoid_f32(inject[static_cast<size_t>(t) * mult + c]);
+				float *dst = hidden + (static_cast<size_t>(t) * mult + c) * d;
+				for (uint32_t i = 0; i < d; i++)
+					dst[i] += g * bo[i];
+			}
+		}
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* PLE (Per-Layer N-Gram Hash Embeddings) forward math                */
+	/* ------------------------------------------------------------------ */
+
+	int run_ple(const CpuLayerWeights &lw,
+		    CpuLayerState &st,
+		    float *hidden,
+		    uint32_t pos,
+		    uint32_t n_tokens) const
+	{
+		if (!has_ple_embd_ || pos > ple_tok_hist_.size() ||
+		    n_tokens > ple_tok_hist_.size() - pos)
+			return -EINVAL;
+
+		const uint32_t d       = cfg_.d_model;
+		const uint32_t mult    = cfg_.hc_mult;
+		const uint32_t hc_dim  = cfg_.residual_dim();
+		const uint32_t ngram   = cfg_.ple_ngram_size;
+		const uint32_t n_heads = cfg_.ple_n_heads;
+		const uint32_t hdim    = cfg_.ple_head_dim;
+		const uint32_t ple_in  = n_heads * hdim;
+		const uint32_t kern    = cfg_.ple_conv_kernel;
+		const uint32_t dil     = std::max<uint32_t>(1u, ngram);
+		const uint32_t hist_len = (kern > 1u) ? ((kern - 1u) * dil) : 0u;
+		const size_t row_bytes = ggml_row_nbytes(ple_embd_.type, hdim);
+		const uint64_t ple_rows = ple_embd_.dims[1];
+
+		std::vector<float> ple_emb(static_cast<size_t>(n_tokens) * ple_in, 0.0f);
+		int rc = gather_ple_ngram_embeddings(cfg_, ple_tok_hist_, pos, n_tokens,
+						     lw.ple_idx, ple_embd_.type,
+						     ple_embd_.data, ple_rows,
+						     row_bytes, ple_scale_,
+						     ple_emb.data());
+		if (rc != 0)
+			return rc;
+
+		std::vector<float> key(static_cast<size_t>(n_tokens) * hc_dim);
+		std::vector<float> val(static_cast<size_t>(n_tokens) * d);
+		matmul(ple_emb.data(), n_tokens, lw.ple_key, nullptr, key.data());
+		matmul(ple_emb.data(), n_tokens, lw.ple_value, nullptr, val.data());
+
+		std::vector<float> key_n(static_cast<size_t>(n_tokens) * hc_dim);
+		std::vector<float> qry_n(static_cast<size_t>(n_tokens) * hc_dim);
+		std::vector<float> gated(static_cast<size_t>(n_tokens) * hc_dim);
+		std::vector<float> normed(static_cast<size_t>(n_tokens) * hc_dim);
+		const float inv_sqrt_d = 1.0f / std::sqrtf(static_cast<float>(d));
+
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const float *vt = val.data() + static_cast<size_t>(t) * d;
+			for (uint32_t c = 0; c < mult; c++) {
+				const size_t off = (static_cast<size_t>(t) * mult + c) * d;
+				const float *wnk = lw.ple_norm_key.data() + static_cast<size_t>(c) * d;
+				const float *wnq = lw.ple_norm_query.data() + static_cast<size_t>(c) * d;
+				const float *wnc = lw.ple_norm_conv.data() + static_cast<size_t>(c) * d;
+
+				rmsnorm_vec(key.data() + off, wnk, key_n.data() + off, d, cfg_.rms_eps);
+				rmsnorm_vec(hidden + off, wnq, qry_n.data() + off, d, cfg_.rms_eps);
+
+				float dot = 0.0f;
+				for (uint32_t i = 0u; i < d; i++)
+					dot += key_n[off + i] * qry_n[off + i];
+				const float s = dot * inv_sqrt_d;
+				const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+				const float g = sigmoid_f32(sgn * std::sqrtf(std::max(std::fabs(s), 1e-6f)));
+
+				for (uint32_t i = 0u; i < d; i++)
+					gated[off + i] = vt[i] * g;
+
+				rmsnorm_vec(gated.data() + off, wnc, normed.data() + off, d, cfg_.rms_eps);
+			}
+		}
+
+		/* Dilated causal depthwise conv1d + rolling state update + SiLU */
+		std::vector<float> conv_out(static_cast<size_t>(n_tokens) * hc_dim);
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const float *nt = normed.data() + static_cast<size_t>(t) * hc_dim;
+			float *ct = conv_out.data() + static_cast<size_t>(t) * hc_dim;
+
+			for (uint32_t ch = 0; ch < hc_dim; ch++) {
+				const float *wc = lw.ple_conv1d_w.data() + static_cast<size_t>(ch) * kern;
+				float acc = 0.0f;
+				if (hist_len > 0u) {
+					float *cs = st.ple_conv_state.data() + static_cast<size_t>(ch) * hist_len;
+					for (uint32_t k = 0u; k + 1u < kern; k++) {
+						const uint32_t tap = hist_len - (kern - 1u - k) * dil;
+						acc += cs[tap] * wc[k];
+					}
+					acc += nt[ch] * wc[kern - 1u];
+					for (uint32_t m = 0u; m + 1u < hist_len; m++)
+						cs[m] = cs[m + 1u];
+					cs[hist_len - 1u] = nt[ch];
+				} else {
+					acc = nt[ch] * wc[0];
+				}
+				ct[ch] = silu_f32(acc);
+			}
+
+			if (recurrent_history_enabled_) {
+				const uint32_t slot = st.hist_ple_cursor;
+				if (slot < st.hist_ple_conv.size())
+					st.hist_ple_conv[slot] = st.ple_conv_state;
+				st.hist_ple_cursor = slot + 1u;
+			}
+		}
+
+		const size_t total = static_cast<size_t>(n_tokens) * hc_dim;
+		for (size_t i = 0; i < total; i++)
+			hidden[i] += gated[i] + conv_out[i];
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* QSA indexer block pooling helper                                   */
+	/* ------------------------------------------------------------------ */
+
+	void update_qsa_kpool(const CpuLayerWeights &lw,
+			      CpuLayerState &st,
+			      uint32_t pos,
+			      uint32_t n_tokens) const
+	{
+		if (!lw.has_qsa || lw.qsa_kpool == 0u || cfg_.indexer_head_dim == 0u)
+			return;
+		const uint32_t kpool = lw.qsa_kpool;
+		const uint32_t idx_hd = cfg_.indexer_head_dim;
+		const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
+						  ? cfg_.rotary_dim
+						  : idx_hd;
+		const float inv_kpool = 1.0f / static_cast<float>(kpool);
+
+		const uint32_t b_start = pos / kpool;
+		const uint32_t b_end   = (pos + n_tokens) / kpool;
+		std::vector<float> mean_k(idx_hd);
+
+		for (uint32_t b = b_start; b < b_end; b++) {
+			std::fill(mean_k.begin(), mean_k.end(), 0.0f);
+			for (uint32_t m = 0u; m < kpool; m++) {
+				const float *rk = st.idx_k_raw.data() +
+						  static_cast<size_t>(b * kpool + m) * idx_hd;
+				for (uint32_t i = 0u; i < idx_hd; i++)
+					mean_k[i] += rk[i];
+			}
+			for (uint32_t i = 0u; i < idx_hd; i++)
+				mean_k[i] *= inv_kpool;
+
+			float *dst = st.idx_k_pool.data() + static_cast<size_t>(b) * idx_hd;
+			rmsnorm_vec(mean_k.data(), lw.indexer_k_norm.data(), dst, idx_hd, cfg_.rms_eps);
+			apply_rope_vec(dst, idx_rdim, b * kpool, cfg_.rope_theta, true);
+		}
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* FullAttention (dense causal GQA + optional QSA sparse indexer)     */
+	/* ------------------------------------------------------------------ */
 
 	int run_full_attention(const CpuLayerWeights &lw,
 			       CpuLayerState &st,
 			       const float *x_norm,
 			       uint32_t pos,
-			       uint32_t n_tokens)
+			       uint32_t n_tokens,
+			       float *out_proj) const
 	{
 		const uint32_t nh   = cfg_.n_heads;
 		const uint32_t nkvh = cfg_.n_kv_heads;
@@ -1060,45 +2705,135 @@ private:
 			}
 		}
 
-		/* Causal GQA attention reading back from FP16 KV cache */
+		/* Optional QSA indexer key pooling & query projection */
+		std::vector<float> q_idx;
+		if (lw.has_qsa) {
+			const uint32_t idx_nh = cfg_.indexer_n_heads;
+			const uint32_t idx_hd = cfg_.indexer_head_dim;
+			const uint32_t idx_rdim = (cfg_.rotary_dim > 0u && cfg_.rotary_dim < idx_hd)
+							  ? cfg_.rotary_dim
+							  : idx_hd;
+
+			std::vector<float> k_idx_raw(static_cast<size_t>(n_tokens) * idx_hd);
+			matmul(x_norm, n_tokens, lw.indexer_k_proj, nullptr, k_idx_raw.data());
+			std::memcpy(st.idx_k_raw.data() + static_cast<size_t>(pos) * idx_hd,
+				    k_idx_raw.data(), k_idx_raw.size() * sizeof(float));
+			update_qsa_kpool(lw, st, pos, n_tokens);
+
+			q_idx.resize(static_cast<size_t>(n_tokens) * idx_nh * idx_hd);
+			matmul(x_norm, n_tokens, lw.indexer_q_proj, nullptr, q_idx.data());
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				for (uint32_t ih = 0; ih < idx_nh; ih++) {
+					float *qi = q_idx.data() +
+						    (static_cast<size_t>(t) * idx_nh + ih) * idx_hd;
+					rmsnorm_vec(qi, lw.indexer_q_norm.data(), qi, idx_hd, cfg_.rms_eps);
+					apply_rope_vec(qi, idx_rdim, pos + t, cfg_.rope_theta, true);
+				}
+			}
+		}
+
+		/* Causal GQA attention (dense or QSA top-K sparse) */
 		std::vector<float> attn_out(static_cast<size_t>(n_tokens) * nh * hd, 0.0f);
 		std::vector<float> scores;
+		std::vector<uint32_t> selected_pos;
+		std::vector<std::pair<float, uint32_t>> blk_scores;
 		const float scale = 1.0f / std::sqrtf(static_cast<float>(hd));
 		const uint32_t gqa_ratio = (nkvh > 0u) ? (nh / nkvh) : 1u;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
 			const uint32_t seq_len = pos + t + 1u;
-			scores.resize(seq_len);
+			const bool use_sparse = (lw.has_qsa && cfg_.indexer_top_k > 0u &&
+						 lw.qsa_kpool > 0u &&
+						 cfg_.indexer_top_k >= lw.qsa_kpool &&
+						 seq_len > cfg_.indexer_top_k);
+
+			if (use_sparse) {
+				const uint32_t kpool = lw.qsa_kpool;
+				const uint32_t idx_nh = cfg_.indexer_n_heads;
+				const uint32_t idx_hd = cfg_.indexer_head_dim;
+				const float idx_scale = 1.0f / std::sqrtf(static_cast<float>(idx_hd));
+				const uint32_t n_complete = seq_len / kpool;
+				const uint32_t n_select = std::min(n_complete, cfg_.indexer_top_k / kpool);
+
+				blk_scores.resize(n_complete);
+				for (uint32_t b = 0; b < n_complete; b++) {
+					const float *kp = st.idx_k_pool.data() +
+							  static_cast<size_t>(b) * idx_hd;
+					float bscore = 0.0f;
+					for (uint32_t ih = 0; ih < idx_nh; ih++) {
+						const float *qi = q_idx.data() +
+								  (static_cast<size_t>(t) * idx_nh + ih) * idx_hd;
+						float dot = 0.0f;
+						for (uint32_t i = 0; i < idx_hd; i++)
+							dot += qi[i] * kp[i];
+						if (dot > 0.0f)
+							bscore += dot;
+					}
+					blk_scores[b] = {bscore * idx_scale, b};
+				}
+
+				if (n_select < n_complete) {
+					std::partial_sort(
+						blk_scores.begin(),
+						blk_scores.begin() + static_cast<ptrdiff_t>(n_select),
+						blk_scores.end(),
+						[](const auto &a, const auto &b) {
+							if (a.first != b.first)
+								return a.first > b.first;
+							return a.second < b.second;
+						});
+				}
+
+				std::vector<uint32_t> chosen_blocks;
+				chosen_blocks.reserve(n_select);
+				for (uint32_t i = 0; i < n_select; i++)
+					chosen_blocks.push_back(blk_scores[i].second);
+				std::sort(chosen_blocks.begin(), chosen_blocks.end());
+
+				selected_pos.clear();
+				selected_pos.reserve(static_cast<size_t>(n_select) * kpool + (seq_len - n_complete * kpool));
+				for (uint32_t b : chosen_blocks) {
+					for (uint32_t m = 0; m < kpool; m++)
+						selected_pos.push_back(b * kpool + m);
+				}
+				for (uint32_t s = n_complete * kpool; s < seq_len; s++)
+					selected_pos.push_back(s);
+			}
+
+			const uint32_t n_attend = use_sparse ? static_cast<uint32_t>(selected_pos.size()) : seq_len;
+			scores.resize(n_attend);
 
 			for (uint32_t h = 0; h < nh; h++) {
 				const uint32_t kvh = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
 				const float *qh = q_buf.data() + (static_cast<size_t>(t) * nh + h) * hd;
 
 				float max_s = -std::numeric_limits<float>::infinity();
-				for (uint32_t s = 0; s < seq_len; s++) {
+				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
+					const uint32_t s = use_sparse ? selected_pos[idx_s] : idx_s;
 					const uint16_t *ks = st.k_cache.data() +
 							     (static_cast<size_t>(s) * nkvh + kvh) * hd;
 					float dot = 0.0f;
 					for (uint32_t i = 0; i < hd; i++)
 						dot += qh[i] * f16_to_f32(ks[i]);
 					const float sc = dot * scale;
-					scores[s] = sc;
+					scores[idx_s] = sc;
 					if (sc > max_s)
 						max_s = sc;
 				}
 
 				float sum_e = 0.0f;
-				for (uint32_t s = 0; s < seq_len; s++) {
-					const float e = std::expf(scores[s] - max_s);
-					scores[s] = e;
+				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
+					const float e = std::expf(scores[idx_s] - max_s);
+					scores[idx_s] = e;
 					sum_e += e;
 				}
 				const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
 
 				float *oh = attn_out.data() + (static_cast<size_t>(t) * nh + h) * hd;
 				std::memset(oh, 0, hd * sizeof(float));
-				for (uint32_t s = 0; s < seq_len; s++) {
-					const float p = scores[s] * inv_sum;
+				for (uint32_t idx_s = 0; idx_s < n_attend; idx_s++) {
+					const uint32_t s = use_sparse ? selected_pos[idx_s] : idx_s;
+					const float p = scores[idx_s] * inv_sum;
 					const uint16_t *vs = st.v_cache.data() +
 							     (static_cast<size_t>(s) * nkvh + kvh) * hd;
 					for (uint32_t i = 0; i < hd; i++)
@@ -1114,17 +2849,19 @@ private:
 			}
 		}
 
-		std::vector<float> proj(static_cast<size_t>(n_tokens) * cfg_.d_model);
-		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, proj.data());
-		for (size_t i = 0; i < proj.size(); i++)
-			hidden_[i] += proj[i];
+		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, out_proj);
 		return 0;
 	}
+
+	/* ------------------------------------------------------------------ */
+	/* LinearAttention (Gated DeltaNet + per-token history ring)          */
+	/* ------------------------------------------------------------------ */
 
 	int run_linear_attention(const CpuLayerWeights &lw,
 				 CpuLayerState &st,
 				 const float *x_norm,
-				 uint32_t n_tokens)
+				 uint32_t n_tokens,
+				 float *out_proj) const
 	{
 		const uint32_t qkv_dim   = cfg_.ssm_qkv_dim;
 		const uint32_t inner_dim = cfg_.ssm_inner_dim;
@@ -1201,7 +2938,6 @@ private:
 
 			/* 4. Per-head Gated DeltaNet recurrent update + gated RMSNorm */
 			for (uint32_t vh = 0; vh < v_heads; vh++) {
-				/* Matches ggml_gated_delta_net cyclic head mapping (iq1 = iv1 % neq1). */
 				const uint32_t kh = (k_heads > 0u) ? (vh % k_heads) : 0u;
 				const float *qh   = q_ptr + static_cast<size_t>(kh) * k_dim;
 				const float *kh_p = k_ptr + static_cast<size_t>(kh) * k_dim;
@@ -1243,21 +2979,41 @@ private:
 					    static_cast<size_t>(vh) * v_dim;
 				rmsnorm_vec(y_head.data(), lw.ssm_norm_w.data(), yo, v_dim, cfg_.rms_eps);
 				const float *zh = z_t + static_cast<size_t>(vh) * v_dim;
-				for (uint32_t j = 0; j < v_dim; j++)
-					yo[j] *= silu_f32(zh[j]);
+				if (cfg_.ssm_gate_sigmoid) {
+					for (uint32_t j = 0; j < v_dim; j++)
+						yo[j] *= sigmoid_f32(zh[j]);
+				} else {
+					for (uint32_t j = 0; j < v_dim; j++)
+						yo[j] *= silu_f32(zh[j]);
+				}
+			}
+
+			/* Save post-token recurrent snapshot into history ring */
+			if (recurrent_history_enabled_) {
+				const uint32_t slot = st.hist_ssm_cursor;
+				if (slot < st.hist_conv_state.size()) {
+					st.hist_conv_state[slot] = st.conv_state;
+					st.hist_delta_s[slot]    = st.delta_s;
+				}
+				st.hist_ssm_cursor = slot + 1u;
 			}
 		}
 
-		std::vector<float> proj(static_cast<size_t>(n_tokens) * cfg_.d_model);
-		matmul(y_out.data(), n_tokens, lw.ssm_out, nullptr, proj.data());
-		for (size_t i = 0; i < proj.size(); i++)
-			hidden_[i] += proj[i];
+		matmul(y_out.data(), n_tokens, lw.ssm_out, nullptr, out_proj);
 		return 0;
 	}
 
-	void run_swiglu_ffn(const CpuLayerWeights &lw, const float *x_norm, uint32_t n_tokens)
+	/* ------------------------------------------------------------------ */
+	/* Dense SwiGLU & MoE FFN                                             */
+	/* ------------------------------------------------------------------ */
+
+	void run_swiglu_ffn(const CpuLayerWeights &lw,
+			    const float *x_norm,
+			    uint32_t n_tokens,
+			    float *out_ffn) const
 	{
-		const size_t n_ff = static_cast<size_t>(n_tokens) * cfg_.d_ff;
+		const uint32_t d_ff = static_cast<uint32_t>(lw.ffn_gate.dims[1]);
+		const size_t n_ff = static_cast<size_t>(n_tokens) * d_ff;
 		std::vector<float> gate(n_ff);
 		std::vector<float> up(n_ff);
 
@@ -1267,26 +3023,228 @@ private:
 		for (size_t i = 0; i < n_ff; i++)
 			gate[i] = silu_f32(gate[i]) * up[i];
 
-		std::vector<float> down(static_cast<size_t>(n_tokens) * cfg_.d_model);
-		matmul(gate.data(), n_tokens, lw.ffn_down, nullptr, down.data());
+		matmul(gate.data(), n_tokens, lw.ffn_down, nullptr, out_ffn);
+	}
 
-		for (size_t i = 0; i < down.size(); i++)
-			hidden_[i] += down[i];
+	void run_moe_router(const CpuLayerWeights &lw,
+			    const float *x_norm,
+			    uint32_t n_tokens,
+			    std::vector<int32_t> &exp_ids,
+			    std::vector<float> &exp_weights) const
+	{
+		const uint32_t n_exp = cfg_.n_experts;
+		const uint32_t top_k = cfg_.n_experts_used;
+
+		std::vector<float> logits(static_cast<size_t>(n_tokens) * n_exp);
+		matmul(x_norm, n_tokens, lw.ffn_gate_inp, nullptr, logits.data());
+
+		exp_ids.resize(static_cast<size_t>(n_tokens) * top_k);
+		exp_weights.resize(static_cast<size_t>(n_tokens) * top_k);
+
+		std::vector<std::pair<float, uint32_t>> probs(n_exp);
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const float *lt = logits.data() + static_cast<size_t>(t) * n_exp;
+			float max_l = -std::numeric_limits<float>::infinity();
+			for (uint32_t e = 0; e < n_exp; e++) {
+				if (lt[e] > max_l)
+					max_l = lt[e];
+			}
+			float sum_p = 0.0f;
+			for (uint32_t e = 0; e < n_exp; e++) {
+				const float p = std::expf(lt[e] - max_l);
+				probs[e] = {p, e};
+				sum_p += p;
+			}
+			const float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 0.0f;
+			for (uint32_t e = 0; e < n_exp; e++)
+				probs[e].first *= inv_sum;
+
+			std::partial_sort(probs.begin(),
+					  probs.begin() + static_cast<ptrdiff_t>(top_k),
+					  probs.end(),
+					  [](const auto &a, const auto &b) {
+						  if (a.first != b.first)
+							  return a.first > b.first;
+						  return a.second < b.second;
+					  });
+
+			float top_sum = 0.0f;
+			for (uint32_t k = 0; k < top_k; k++)
+				top_sum += probs[k].first;
+			const float norm_scale = (cfg_.expert_weights_norm && top_sum > 0.0f)
+							 ? (cfg_.expert_weights_scale / top_sum)
+							 : cfg_.expert_weights_scale;
+
+			for (uint32_t k = 0; k < top_k; k++) {
+				exp_ids[static_cast<size_t>(t) * top_k + k] =
+					static_cast<int32_t>(probs[k].second);
+				exp_weights[static_cast<size_t>(t) * top_k + k] =
+					probs[k].first * norm_scale;
+			}
+		}
+	}
+
+	void run_moe_routed_subset(const CpuLayerWeights &lw,
+				   const float *x_norm,
+				   uint32_t n_tokens,
+				   const int32_t *exp_ids,
+				   const float *exp_weights,
+				   uint32_t own_start,
+				   uint32_t own_end,
+				   float *out_acc) const
+	{
+		const uint32_t d        = cfg_.d_model;
+		const uint32_t top_k    = cfg_.n_experts_used;
+		const uint32_t d_ff_exp = lw.d_ff_expert;
+
+		std::vector<float> gate(d_ff_exp);
+		std::vector<float> up(d_ff_exp);
+		std::vector<float> down(d);
+
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			const float *xt = x_norm + static_cast<size_t>(t) * d;
+			float *yt = out_acc + static_cast<size_t>(t) * d;
+
+			for (uint32_t k = 0; k < top_k; k++) {
+				const int32_t eid_i = exp_ids[static_cast<size_t>(t) * top_k + k];
+				if (eid_i < 0)
+					continue;
+				const uint32_t eid = static_cast<uint32_t>(eid_i);
+				if (eid < own_start || eid >= own_end)
+					continue;
+				const float w = exp_weights[static_cast<size_t>(t) * top_k + k];
+
+				TensorView wg, wu;
+				if (lw.fused_gate_up_exps) {
+					wg = expert_slice_2d(lw.ffn_gate_up_exps, eid, 0u, d_ff_exp);
+					wu = expert_slice_2d(lw.ffn_gate_up_exps, eid, d_ff_exp, d_ff_exp);
+				} else {
+					wg = expert_slice_2d(lw.ffn_gate_exps, eid);
+					wu = expert_slice_2d(lw.ffn_up_exps, eid);
+				}
+				TensorView wd = expert_slice_2d(lw.ffn_down_exps, eid);
+
+				matmul(xt, 1u, wg, nullptr, gate.data());
+				matmul(xt, 1u, wu, nullptr, up.data());
+				for (uint32_t i = 0; i < d_ff_exp; i++)
+					gate[i] = silu_f32(gate[i]) * up[i];
+				matmul(gate.data(), 1u, wd, nullptr, down.data());
+
+				for (uint32_t i = 0; i < d; i++)
+					yt[i] += w * down[i];
+			}
+		}
+	}
+
+	void accumulate_shared_expert(const CpuLayerWeights &lw,
+				      const float *x_norm,
+				      uint32_t n_tokens,
+				      float *out_acc) const
+	{
+		const uint32_t d = cfg_.d_model;
+		const uint32_t d_ff_sh = lw.d_ff_shared;
+		const size_t n_ff = static_cast<size_t>(n_tokens) * d_ff_sh;
+
+		std::vector<float> sg(n_ff);
+		std::vector<float> su(n_ff);
+		std::vector<float> sd(static_cast<size_t>(n_tokens) * d);
+
+		matmul(x_norm, n_tokens, lw.ffn_gate_shexp, nullptr, sg.data());
+		matmul(x_norm, n_tokens, lw.ffn_up_shexp,   nullptr, su.data());
+		for (size_t i = 0; i < n_ff; i++)
+			sg[i] = silu_f32(sg[i]) * su[i];
+		matmul(sg.data(), n_tokens, lw.ffn_down_shexp, nullptr, sd.data());
+
+		for (uint32_t t = 0; t < n_tokens; t++) {
+			float scale = 1.0f;
+			if (lw.ffn_gate_inp_shexp.size() == d) {
+				const float *xt = x_norm + static_cast<size_t>(t) * d;
+				float dot = 0.0f;
+				for (uint32_t i = 0; i < d; i++)
+					dot += xt[i] * lw.ffn_gate_inp_shexp[i];
+				scale = sigmoid_f32(dot);
+			}
+			float *yt = out_acc + static_cast<size_t>(t) * d;
+			const float *sdt = sd.data() + static_cast<size_t>(t) * d;
+			for (uint32_t i = 0; i < d; i++)
+				yt[i] += scale * sdt[i];
+		}
+	}
+
+	void run_moe_ffn(const CpuLayerWeights &lw,
+			 const float *x_norm,
+			 uint32_t n_tokens,
+			 uint32_t exp_start,
+			 uint32_t exp_end,
+			 float *out_ffn) const
+	{
+		const uint32_t d = cfg_.d_model;
+		std::memset(out_ffn, 0, static_cast<size_t>(n_tokens) * d * sizeof(float));
+
+		std::vector<int32_t> exp_ids;
+		std::vector<float> exp_weights;
+		run_moe_router(lw, x_norm, n_tokens, exp_ids, exp_weights);
+
+		run_moe_routed_subset(lw, x_norm, n_tokens,
+				      exp_ids.data(), exp_weights.data(),
+				      exp_start, exp_end, out_ffn);
+
+		if (lw.has_shared_expert)
+			accumulate_shared_expert(lw, x_norm, n_tokens, out_ffn);
 	}
 
 	ModelConfig cfg_;
-	uint32_t    layer_start_ = 0u;
-	uint32_t    layer_end_   = 0u;
-	uint32_t    max_seq_len_ = 0u;
-	bool        has_embed_   = false;
-	bool        has_head_    = false;
+	uint32_t    layer_start_  = 0u;
+	uint32_t    layer_end_    = 0u;
+	uint32_t    exp_start_    = 0u;
+	uint32_t    exp_end_      = 0u;
+	bool        experts_only_ = false;
+	uint32_t    max_seq_len_  = 0u;
+	bool        has_embed_    = false;
+	bool        has_head_     = false;
 
-	TensorView                  token_embd_;
-	TensorView                  lm_head_;
-	std::vector<float>          output_norm_w_;
+	/* Zero-replay recurrent history ring config */
+	bool        recurrent_history_enabled_ = false;
+	uint32_t    recurrent_history_slots_   = 0u;
+
+	/* Core weights */
+	TensorView                   token_embd_;
+	TensorView                   lm_head_;
+	std::vector<float>           output_norm_w_;
+	CpuHcBlock                   output_hc_head_;
 	std::vector<CpuLayerWeights> layers_;
 	std::vector<CpuLayerState>   states_;
-	std::vector<float>          hidden_;
+	std::vector<float>           hidden_;
+
+	/* PLE shared table & token history */
+	TensorView           ple_embd_;
+	bool                 has_ple_embd_ = false;
+	float                ple_scale_    = 1.0f;
+	std::vector<int32_t> ple_tok_hist_;
+
+	/* Expert-split staged scratch */
+	uint32_t             split_layer_    = 0xFFFFFFFFu;
+	uint32_t             split_n_tokens_ = 0u;
+	std::vector<float>   split_x_norm_;
+	std::vector<float>   split_ffn_inject_;
+	std::vector<int32_t> split_exp_ids_;
+	std::vector<float>   split_exp_weights_;
+	std::vector<float>   split_local_out_;
+
+	/* Native MTP (nextn) weights & state */
+	bool                 has_mtp_         = false;
+	bool                 mtp_has_hc_head_ = false;
+	TensorView           mtp_eh_proj_;
+	std::vector<float>   mtp_enorm_w_;
+	std::vector<float>   mtp_hnorm_w_;
+	std::vector<float>   mtp_shared_head_norm_w_;
+	CpuHcBlock           mtp_hc_head_;
+	CpuLayerWeights      mtp_layer_;
+	CpuLayerState        mtp_state_;
+	std::vector<float>   h_nextn_;
+	uint32_t             h_nextn_tokens_ = 0u;
+	std::vector<float>   mtp_h_nextn_;
+
 	std::unique_ptr<SimplePool> pool_;
 };
 

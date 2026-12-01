@@ -324,6 +324,115 @@ static std::vector<uint8_t> quantize_matrix(const std::vector<float> &src,
 			break;
 		}
 
+		case GgmlType::Q4_0: {
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float amax = 0.0f;
+				for (int i = 0; i < 32; i++)
+					amax = std::max(amax, std::fabs(x[i]));
+				float d = amax / 7.0f;
+				float id = d > 0.0f ? (1.0f / d) : 0.0f;
+				uint8_t *blk = dst + b * 18;
+				uint16_t dh = f32_to_f16(d);
+				std::memcpy(blk, &dh, 2);
+				for (int l = 0; l < 16; l++) {
+					int q0 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l] * id)) + 8));
+					int q1 = std::max(0, std::min(15, static_cast<int>(std::lround(x[l + 16] * id)) + 8));
+					blk[2 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+			}
+			break;
+		}
+
+		case GgmlType::Q5_0: {
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float amax = 0.0f;
+				for (int i = 0; i < 32; i++)
+					amax = std::max(amax, std::fabs(x[i]));
+				float d = amax / 15.0f;
+				float id = d > 0.0f ? (1.0f / d) : 0.0f;
+				uint8_t *blk = dst + b * 22;
+				uint16_t dh = f32_to_f16(d);
+				std::memcpy(blk, &dh, 2);
+				uint32_t qh = 0;
+				for (int l = 0; l < 16; l++) {
+					int q0 = std::max(0, std::min(31, static_cast<int>(std::lround(x[l] * id)) + 16));
+					int q1 = std::max(0, std::min(31, static_cast<int>(std::lround(x[l + 16] * id)) + 16));
+					if (q0 & 16) qh |= (1u << l);
+					if (q1 & 16) qh |= (1u << (l + 16));
+					blk[6 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+				std::memcpy(blk + 2, &qh, 4);
+			}
+			break;
+		}
+
+		case GgmlType::Q5_1: {
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float vmin = x[0], vmax = x[0];
+				for (int i = 1; i < 32; i++) {
+					vmin = std::min(vmin, x[i]);
+					vmax = std::max(vmax, x[i]);
+				}
+				float d = (vmax - vmin) / 31.0f;
+				float id = d > 0.0f ? (1.0f / d) : 0.0f;
+				uint8_t *blk = dst + b * 24;
+				uint16_t dh = f32_to_f16(d);
+				uint16_t mh = f32_to_f16(vmin);
+				std::memcpy(blk + 0, &dh, 2);
+				std::memcpy(blk + 2, &mh, 2);
+				uint32_t qh = 0;
+				for (int l = 0; l < 16; l++) {
+					int q0 = std::max(0, std::min(31, static_cast<int>(std::lround((x[l] - vmin) * id))));
+					int q1 = std::max(0, std::min(31, static_cast<int>(std::lround((x[l + 16] - vmin) * id))));
+					if (q0 & 16) qh |= (1u << l);
+					if (q1 & 16) qh |= (1u << (l + 16));
+					blk[8 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+				std::memcpy(blk + 4, &qh, 4);
+			}
+			break;
+		}
+
+		case GgmlType::IQ4_NL: {
+			static constexpr int8_t kvals[16] = {
+				-127, -104, -83, -65, -49, -35, -22, -10,
+				   1,   13,  25,  38,  53,  69,  89, 113
+			};
+			uint32_t nb = cols / 32;
+			for (uint32_t b = 0; b < nb; b++) {
+				const float *x = row + b * 32;
+				float amax = 0.0f;
+				for (int i = 0; i < 32; i++)
+					amax = std::max(amax, std::fabs(x[i]));
+				float d = amax / 127.0f;
+				uint8_t *blk = dst + b * 18;
+				uint16_t dh = f32_to_f16(d);
+				std::memcpy(blk, &dh, 2);
+				auto nearest = [&](float v) -> uint8_t {
+					if (d == 0.0f) return 8;
+					float best = 1e30f;
+					uint8_t bi = 8;
+					for (uint8_t k = 0; k < 16; k++) {
+						float diff = std::fabs(v - d * static_cast<float>(kvals[k]));
+						if (diff < best) { best = diff; bi = k; }
+					}
+					return bi;
+				};
+				for (int l = 0; l < 16; l++) {
+					uint8_t q0 = nearest(x[l]);
+					uint8_t q1 = nearest(x[l + 16]);
+					blk[2 + l] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+				}
+			}
+			break;
+		}
+
 		default:
 			std::abort();
 		}
@@ -336,10 +445,13 @@ public:
 	struct Kv {
 		std::string key;
 		GgufValType type;
+		GgufValType elem_type = GgufValType::String;
 		uint32_t    u32 = 0;
 		float       f32 = 0.0f;
 		std::string str;
 		std::vector<std::string> str_arr;
+		std::vector<uint32_t>    u32_arr;
+		std::vector<uint64_t>    u64_arr;
 	};
 	struct Tensor {
 		std::string name;
@@ -375,9 +487,28 @@ public:
 	void add_string_array(const std::string &k, const std::vector<std::string> &v)
 	{
 		Kv kv;
-		kv.key     = k;
-		kv.type    = GgufValType::Array;
-		kv.str_arr = v;
+		kv.key       = k;
+		kv.type      = GgufValType::Array;
+		kv.elem_type = GgufValType::String;
+		kv.str_arr   = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void add_u32_array(const std::string &k, const std::vector<uint32_t> &v)
+	{
+		Kv kv;
+		kv.key       = k;
+		kv.type      = GgufValType::Array;
+		kv.elem_type = GgufValType::Uint32;
+		kv.u32_arr   = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void add_u64_array(const std::string &k, const std::vector<uint64_t> &v)
+	{
+		Kv kv;
+		kv.key       = k;
+		kv.type      = GgufValType::Array;
+		kv.elem_type = GgufValType::Uint64;
+		kv.u64_arr   = v;
 		kvs_.push_back(std::move(kv));
 	}
 
@@ -405,6 +536,21 @@ public:
 		t.type  = type;
 		t.dims  = {cols, rows};
 		t.bytes = quantize_matrix(vals, cols, rows, type);
+		tensors_.push_back(std::move(t));
+	}
+
+	void add_tensor_3d_quant(const std::string &name,
+				 uint32_t cols,
+				 uint32_t rows,
+				 uint32_t depth,
+				 GgmlType type,
+				 const std::vector<float> &vals)
+	{
+		Tensor t;
+		t.name  = name;
+		t.type  = type;
+		t.dims  = {cols, rows, depth};
+		t.bytes = quantize_matrix(vals, cols, rows * depth, type);
 		tensors_.push_back(std::move(t));
 	}
 
@@ -450,10 +596,22 @@ public:
 				put_f32(kv.f32);
 				break;
 			case GgufValType::Array:
-				put_u32(static_cast<uint32_t>(GgufValType::String));
-				put_u64(kv.str_arr.size());
-				for (const auto &s : kv.str_arr)
-					put_str(s);
+				put_u32(static_cast<uint32_t>(kv.elem_type));
+				if (kv.elem_type == GgufValType::String) {
+					put_u64(kv.str_arr.size());
+					for (const auto &s : kv.str_arr)
+						put_str(s);
+				} else if (kv.elem_type == GgufValType::Uint32) {
+					put_u64(kv.u32_arr.size());
+					for (uint32_t v : kv.u32_arr)
+						put_u32(v);
+				} else if (kv.elem_type == GgufValType::Uint64) {
+					put_u64(kv.u64_arr.size());
+					for (uint64_t v : kv.u64_arr)
+						put_u64(v);
+				} else {
+					return false;
+				}
 				break;
 			default:
 				return false;
@@ -716,13 +874,17 @@ static bool tokens_equal(const std::vector<int32_t> &a, const std::vector<int32_
 static const char *qtype_name(GgmlType t)
 {
 	switch (t) {
-	case GgmlType::F32:  return "F32";
-	case GgmlType::F16:  return "F16";
-	case GgmlType::BF16: return "BF16";
-	case GgmlType::Q8_0: return "Q8_0";
-	case GgmlType::Q4_K: return "Q4_K";
-	case GgmlType::Q5_K: return "Q5_K";
-	case GgmlType::Q6_K: return "Q6_K";
+	case GgmlType::F32:    return "F32";
+	case GgmlType::F16:    return "F16";
+	case GgmlType::BF16:   return "BF16";
+	case GgmlType::Q4_0:   return "Q4_0";
+	case GgmlType::Q5_0:   return "Q5_0";
+	case GgmlType::Q5_1:   return "Q5_1";
+	case GgmlType::Q8_0:   return "Q8_0";
+	case GgmlType::Q4_K:   return "Q4_K";
+	case GgmlType::Q5_K:   return "Q5_K";
+	case GgmlType::Q6_K:   return "Q6_K";
+	case GgmlType::IQ4_NL: return "IQ4_NL";
 	default:             return "UNKNOWN";
 	}
 }
@@ -881,10 +1043,14 @@ static void test_qwen3_all_quants()
 		GgmlType::F32,
 		GgmlType::F16,
 		GgmlType::BF16,
+		GgmlType::Q4_0,
+		GgmlType::Q5_0,
+		GgmlType::Q5_1,
 		GgmlType::Q8_0,
 		GgmlType::Q4_K,
 		GgmlType::Q5_K,
 		GgmlType::Q6_K,
+		GgmlType::IQ4_NL,
 	};
 	const std::vector<int32_t> prompt = {5, 12, 23, 7, 41};
 
@@ -1387,6 +1553,1129 @@ static void test_hardening_and_telemetry()
 	std::printf("[PASS] hardening & telemetry checks passed\n");
 }
 
+static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = false, bool force_high_accept = false)
+{
+	const uint32_t vocab        = 64;
+	const uint32_t n_trunk      = 4; /* 0..2 Linear, 3 Full */
+	const uint32_t n_mtp        = 1; /* blk.4.nextn.* embedded MTP */
+	const uint32_t d_model      = 256;
+	const uint32_t n_experts    = 8;
+	const uint32_t top_k        = 2;
+	const uint32_t d_ff_exp     = 256;
+	const uint32_t d_ff_sh      = 256;
+	const uint32_t n_heads      = 4;
+	const uint32_t n_kv         = 2;
+	const uint32_t head_dim     = 64;
+	const uint32_t rotary_dim   = 32;
+	const uint32_t conv_k       = 4;
+	const uint32_t ssm_kh       = 2;
+	const uint32_t ssm_vh       = 4;
+	const uint32_t ssm_kd       = 64;
+	const uint32_t ssm_vd       = 64;
+	const uint32_t ssm_inner    = ssm_vh * ssm_vd;
+	const uint32_t ssm_qkv_dim  = 2 * ssm_kh * ssm_kd + ssm_inner;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", "qwen35moe");
+	w.add_u32("qwen35moe.block_count", n_trunk + n_mtp);
+	w.add_u32("qwen35moe.nextn_predict_layers", n_mtp);
+	w.add_u32("qwen35moe.embedding_length", d_model);
+	w.add_u32("qwen35moe.expert_count", n_experts);
+	w.add_u32("qwen35moe.expert_used_count", top_k);
+	w.add_u32("qwen35moe.expert_feed_forward_length", d_ff_exp);
+	w.add_u32("qwen35moe.expert_shared_feed_forward_length", d_ff_sh);
+	w.add_u32("qwen35moe.attention.head_count", n_heads);
+	w.add_u32("qwen35moe.attention.head_count_kv", n_kv);
+	w.add_u32("qwen35moe.attention.key_length", head_dim);
+	w.add_u32("qwen35moe.rope.dimension_count", rotary_dim);
+	w.add_u32("qwen35moe.full_attention_interval", 4);
+	w.add_u32("qwen35moe.ssm.conv_kernel", conv_k);
+	w.add_u32("qwen35moe.ssm.state_size", ssm_kd);
+	w.add_u32("qwen35moe.ssm.group_count", ssm_kh);
+	w.add_u32("qwen35moe.ssm.time_step_rank", ssm_vh);
+	w.add_u32("qwen35moe.ssm.inner_size", ssm_inner);
+	w.add_u32("qwen35moe.context_length", 512);
+	w.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen35moe.rope.freq_base", 10000000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1);
+
+	const float s = (force_high_accept ? 0.05f : 1.0f) / std::sqrt(static_cast<float>(d_model));
+	if (force_high_accept) {
+		std::vector<float> emb(d_model * vocab, 0.25f);
+		for (size_t i = 0; i < emb.size(); i++)
+			emb[i] += 0.02f * static_cast<float>((i * 7u) % 11u);
+		w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::F32, emb);
+	} else {
+		w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, 0.30f));
+	}
+	auto out_norm = force_high_accept ? std::vector<float>(d_model, 1.0f) : norm_vec(rng, d_model);
+	if (flip_head) {
+		for (float &x : out_norm)
+			x = -x;
+	}
+	w.add_tensor_f32("output_norm.weight", {d_model}, out_norm);
+	if (force_high_accept) {
+		std::vector<float> head_w(d_model * vocab, -0.02f);
+		for (uint32_t j = 0; j < d_model; j++)
+			head_w[static_cast<size_t>(7u) * d_model + j] = 0.25f;
+		w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::F32, head_w);
+	} else {
+		w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::Q6_K, rand_vec(rng, d_model * vocab, s * 2.0f));
+	}
+
+	auto add_moe_ffn = [&](const std::string &p) {
+		w.add_matrix_quant(p + "ffn_gate_inp.weight", d_model, n_experts, GgmlType::F32,
+				   rand_vec(rng, d_model * n_experts, 0.25f));
+		w.add_tensor_3d_quant(p + "ffn_gate_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+				      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		w.add_tensor_3d_quant(p + "ffn_up_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+				      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		w.add_tensor_3d_quant(p + "ffn_down_exps.weight", d_ff_exp, d_model, n_experts, GgmlType::Q5_K,
+				      rand_vec(rng, d_ff_exp * d_model * n_experts, s * 2.0f));
+		w.add_tensor_f32(p + "ffn_gate_inp_shexp.weight", {d_model}, rand_vec(rng, d_model, 0.2f));
+		w.add_matrix_quant(p + "ffn_gate_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_up_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_down_shexp.weight", d_ff_sh, d_model, GgmlType::Q8_0,
+				   rand_vec(rng, d_ff_sh * d_model, s * 2.0f));
+	};
+
+	for (uint32_t l = 0; l < n_trunk + n_mtp; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(p + "attn_norm.weight", {d_model}, norm_vec(rng, d_model));
+		w.add_tensor_f32(p + "post_attention_norm.weight", {d_model}, norm_vec(rng, d_model));
+
+		if (l < 3) {
+			w.add_matrix_quant(p + "attn_qkv.weight", d_model, ssm_qkv_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * ssm_qkv_dim, s));
+			w.add_matrix_quant(p + "attn_gate.weight", d_model, ssm_inner, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * ssm_inner, s));
+			w.add_matrix_quant(p + "ssm_alpha.weight", d_model, ssm_vh, GgmlType::F32,
+					   rand_vec(rng, d_model * ssm_vh, s));
+			w.add_matrix_quant(p + "ssm_beta.weight", d_model, ssm_vh, GgmlType::F32,
+					   rand_vec(rng, d_model * ssm_vh, s));
+			w.add_tensor_f32(p + "ssm_dt.bias", {ssm_vh}, rand_vec(rng, ssm_vh, 0.2f));
+			std::vector<float> ssm_a(ssm_vh);
+			for (uint32_t h = 0; h < ssm_vh; h++)
+				ssm_a[h] = -0.35f - 0.12f * static_cast<float>(h);
+			w.add_tensor_f32(p + "ssm_a", {ssm_vh}, ssm_a);
+			w.add_tensor_f32(p + "ssm_conv1d.weight", {conv_k, ssm_qkv_dim},
+					 rand_vec(rng, conv_k * ssm_qkv_dim, 0.3f));
+			w.add_tensor_f32(p + "ssm_norm.weight", {ssm_vd}, norm_vec(rng, ssm_vd));
+			w.add_matrix_quant(p + "ssm_out.weight", ssm_inner, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, ssm_inner * d_model, s * 2.0f));
+		} else {
+			w.add_tensor_f32(p + "attn_q_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_tensor_f32(p + "attn_k_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_matrix_quant(p + "attn_q.weight", d_model, 2 * n_heads * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * 2 * n_heads * head_dim, s));
+			w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, n_heads * head_dim * d_model, s * 2.0f));
+		}
+		if (l == n_trunk) {
+			if (force_high_accept) {
+				std::vector<float> eh_w(2 * d_model * d_model, 0.0f);
+				for (uint32_t r = 0; r < d_model; r++) {
+					eh_w[static_cast<size_t>(r) * (2 * d_model) + r] = 0.5f;
+					eh_w[static_cast<size_t>(r) * (2 * d_model) + d_model + r] = 0.5f;
+				}
+				w.add_matrix_quant(p + "nextn.eh_proj.weight", 2 * d_model, d_model, GgmlType::F32, eh_w);
+				w.add_tensor_f32(p + "nextn.enorm.weight", {d_model}, std::vector<float>(d_model, 1.0f));
+				w.add_tensor_f32(p + "nextn.hnorm.weight", {d_model}, std::vector<float>(d_model, 1.0f));
+				w.add_tensor_f32(p + "nextn.shared_head_norm.weight", {d_model}, std::vector<float>(d_model, 1.0f));
+			} else {
+				w.add_matrix_quant(p + "nextn.eh_proj.weight", 2 * d_model, d_model, GgmlType::Q8_0,
+						   rand_vec(rng, 2 * d_model * d_model, s));
+				w.add_tensor_f32(p + "nextn.enorm.weight", {d_model}, norm_vec(rng, d_model));
+				w.add_tensor_f32(p + "nextn.hnorm.weight", {d_model}, norm_vec(rng, d_model));
+				w.add_tensor_f32(p + "nextn.shared_head_norm.weight", {d_model}, norm_vec(rng, d_model));
+			}
+		}
+		add_moe_ffn(p);
+	}
+
+	std::string path = "/tmp/cinder_parity_qwen35moe_" + std::to_string(getpid()) + "_" +
+			   (force_high_accept ? "hiacc" : (flip_head ? "draft" : "target")) + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+static void test_qwen35moe_all_modes()
+{
+	ScopedFile target_sf(write_synthetic_qwen35moe(1337u, false));
+	ScopedFile draft_sf(write_synthetic_qwen35moe(1337u, true));
+	const std::vector<int32_t> prompt = {4, 15, 22, 9, 48, 12, 33};
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+
+	EngineOptions base;
+	base.model_path    = target_sf.path;
+	base.context_len   = 128;
+	base.max_tokens    = 8;
+	base.prefill_chunk = 4;
+	base.temperature   = 0.0f;
+	base.dump_logits   = true;
+
+	EngineOptions cpu_opts = base;
+	cpu_opts.mode = ExecMode::SingleCpu;
+
+	RunStats cpu_st;
+	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen35moe SingleCpu");
+
+	RunStats ref_st = cpu_st;
+	if (!g_cpu_only) {
+		EngineOptions mtl_opts = base;
+		mtl_opts.mode = ExecMode::SingleMetal;
+		run_engine_or_fail(mtl_opts, prompt, ref_st, "qwen35moe SingleMetal");
+
+		float err_single = max_abs_diff(cpu_st.last_logits, ref_st.last_logits);
+		std::printf("[PASS] qwen35moe SingleCpu vs SingleMetal: max_logit_err=%.3e gen=%u\n",
+			    err_single, ref_st.generated_tokens);
+		if (!tokens_equal(cpu_st.generated_ids, ref_st.generated_ids) || err_single >= 1e-3f)
+			fail("qwen35moe SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+	} else {
+		std::printf("[PASS] qwen35moe SingleCpu (cpu-only): gen=%u\n", cpu_st.generated_tokens);
+	}
+
+	/* LayerSplit */
+	{
+		EngineOptions ls = base;
+		ls.mode        = ExecMode::LayerSplit;
+		ls.split_layer = 2;
+		ls.first_gpu   = GpuChoice::Cpu;
+		ls.second_gpu  = peer_gpu;
+		ls.wire_f32    = true;
+		RunStats ls_st;
+		run_engine_or_fail(ls, prompt, ls_st, "qwen35moe LayerSplit");
+		float err_ls = max_abs_diff(ref_st.last_logits, ls_st.last_logits);
+		std::printf("[PASS] qwen35moe LayerSplit(f32): max_logit_err=%.3e\n", err_ls);
+		if (!tokens_equal(ref_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
+			fail("qwen35moe LayerSplit mismatch");
+	}
+
+	/* ExpertSplit (both directions: peer trunk + Cpu worker, and Cpu trunk + peer worker; f32 & f16 wire) */
+	const int n_es_cfgs = g_cpu_only ? 2 : 3;
+	for (int cfg_i = 0; cfg_i < n_es_cfgs; cfg_i++) {
+		EngineOptions es = base;
+		es.mode         = ExecMode::ExpertSplit;
+		es.first_gpu    = (cfg_i == 2) ? GpuChoice::Cpu : peer_gpu;
+		es.second_gpu   = (cfg_i == 2) ? peer_gpu : GpuChoice::Cpu;
+		es.expert_ratio = 0.375f; /* 3 of 8 experts on worker */
+		es.wire_f32     = (cfg_i != 1);
+
+		RunStats es_st;
+		std::string lbl = cfg_i == 0 ? "qwen35moe ExpertSplit(peer+Cpu,f32)"
+				: cfg_i == 1 ? "qwen35moe ExpertSplit(peer+Cpu,f16)"
+					     : "qwen35moe ExpertSplit(Cpu+Mtl,f32)";
+		run_engine_or_fail(es, prompt, es_st, lbl);
+
+		float err_es = max_abs_diff(ref_st.last_logits, es_st.last_logits);
+		float tol    = es.wire_f32 ? 1e-3f : 5e-3f;
+		std::printf("[PASS] %s: max_logit_err=%.3e active=%llu skip=%llu\n",
+			    lbl.c_str(), err_es,
+			    static_cast<unsigned long long>(es_st.expert_split_active_layers),
+			    static_cast<unsigned long long>(es_st.expert_split_skip_layers));
+		if (!tokens_equal(ref_st.generated_ids, es_st.generated_ids) || err_es >= tol)
+			fail(lbl + " mismatch: " + std::to_string(err_es));
+		if (es_st.expert_split_active_layers == 0)
+			fail(lbl + " expected expert_split_active_layers > 0");
+	}
+
+	/* Zero-Replay Speculative (forced rejection!) */
+	{
+		EngineOptions sp = base;
+		sp.mode             = ExecMode::Speculative;
+		sp.draft_mode       = DraftMode::External;
+		sp.draft_model_path = draft_sf.path;
+		sp.draft_gpu        = GpuChoice::Cpu;
+		sp.target_gpu       = peer_gpu;
+		sp.draft_tokens     = 4;
+		RunStats sp_st;
+		run_engine_or_fail(sp, prompt, sp_st, "qwen35moe ZeroReplaySpec(reject)");
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
+		std::printf("[PASS] qwen35moe ZeroReplaySpec(reject): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
+			    static_cast<unsigned long long>(sp_st.spec_drafted),
+			    static_cast<unsigned long long>(sp_st.spec_accepted));
+		if (!sp_st.spec_zero_replay)
+			fail("qwen35moe expected spec_zero_replay == true");
+		if (sp_st.spec_drafted == 0)
+			fail("qwen35moe ZeroReplaySpec(reject) expected drafted > 0");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			fail("qwen35moe ZeroReplaySpec(reject) mismatch");
+		if (sp_st.spec_accepted >= sp_st.spec_drafted)
+			fail("qwen35moe ZeroReplaySpec(reject) expected forced rejections");
+	}
+
+	/* Native Embedded MTP Speculative (Cpu->peer, plus Metal->Metal zero-copy & staged when !g_cpu_only) */
+	const int n_mtp_cfgs = g_cpu_only ? 1 : 3;
+	for (int mtp_cfg = 0; mtp_cfg < n_mtp_cfgs; mtp_cfg++) {
+		EngineOptions sp = base;
+		sp.mode         = ExecMode::Speculative;
+		sp.draft_mode   = DraftMode::Mtp;
+		sp.draft_gpu    = (mtp_cfg == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
+		sp.target_gpu   = peer_gpu;
+		sp.draft_tokens = 3;
+		sp.force_staged = (mtp_cfg == 2);
+		std::string lbl = (mtp_cfg == 0) ? "qwen35moe NativeMTP(Cpu->peer)"
+				: (mtp_cfg == 1) ? "qwen35moe NativeMTP(Metal->Metal)"
+						 : "qwen35moe NativeMTP(Metal->Metal,staged)";
+		RunStats sp_st;
+		run_engine_or_fail(sp, prompt, sp_st, lbl);
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
+		std::printf("[PASS] %s: max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+			    lbl.c_str(), err_sp, sp_st.spec_zero_replay ? 1 : 0,
+			    static_cast<unsigned long long>(sp_st.spec_drafted),
+			    static_cast<unsigned long long>(sp_st.spec_accepted));
+		if (!sp_st.spec_zero_replay)
+			fail(lbl + " expected spec_zero_replay == true");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			fail(lbl + " mismatch");
+		if (sp_st.spec_drafted == 0)
+			fail(lbl + " expected drafted > 0");
+	}
+
+	/* Direct CpuRefBackend vs MetalBackend run_mtp_step parity: batched (logits=nullptr) -> chained (h_shared=nullptr) */
+	if (!g_cpu_only) {
+		GgufFile g;
+		ModelConfig cfg;
+		std::string err;
+		if (g.open(target_sf.path, &err) != 0 || g.parse_model_config(cfg, &err) != 0)
+			fail("direct MTP open/parse failed: " + err);
+
+		cinder_metal_ctx_t *mctx = nullptr;
+		cinder_metal_buf_t *hbuf = nullptr;
+		if (cinder_metal_ctx_create(&mctx) != 0)
+			fail("direct MTP metal ctx failed");
+
+		auto cpu_b = create_cpu_backend();
+		auto mtl_b = create_metal_backend(mctx);
+		ExpertSlice ms{};
+		ms.load_mtp = true;
+		if (cpu_b->load_model(g, cfg, 0u, 0u, true, true, ms) != 0 ||
+		    mtl_b->load_model(g, cfg, 0u, 0u, true, true, ms) != 0 ||
+		    cpu_b->alloc_state(64u) != 0 || mtl_b->alloc_state(64u) != 0) {
+			mtl_b.reset();
+			cinder_metal_ctx_destroy(mctx);
+			fail("direct MTP load/alloc failed");
+		}
+
+		const size_t n_pf = 3u;
+		const size_t h_elems = n_pf * cfg.residual_dim();
+		const size_t buf_sz = ((h_elems * sizeof(float) + CINDER_METAL_PAGE_SIZE - 1u) /
+				       CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		void *raw_h = nullptr;
+		if (posix_memalign(&raw_h, CINDER_METAL_PAGE_SIZE, buf_sz) != 0 || !raw_h) {
+			mtl_b.reset();
+			cinder_metal_ctx_destroy(mctx);
+			fail("direct MTP posix_memalign failed");
+		}
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		if (cinder_metal_buf_wrap(mctx, raw_h, 0u, buf_sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+					  free_raw, nullptr, &hbuf) != 0) {
+			std::free(raw_h);
+			mtl_b.reset();
+			cinder_metal_ctx_destroy(mctx);
+			fail("direct MTP hbuf wrap failed");
+		}
+		cinder_metal_buf_info bi{};
+		cinder_metal_buf_get_info(hbuf, &bi);
+		std::mt19937 rng_h(999u);
+		auto h_vals = rand_vec(rng_h, static_cast<uint32_t>(h_elems), 0.4f);
+		std::memcpy(bi.cpu_ptr, h_vals.data(), h_elems * sizeof(float));
+		cinder_metal_buf_sync_to_metal(hbuf, 0u, h_elems * sizeof(float));
+
+		const int32_t pf_toks[3] = {4, 15, 22};
+		const int32_t dec_tok    = 9;
+		std::vector<float> cpu_logits(cfg.vocab_size, 0.0f);
+		std::vector<float> mtl_logits(cfg.vocab_size, 0.0f);
+
+		/* Step 1: batched MTP KV prefill (n=3, logits_out=nullptr) */
+		if (cpu_b->run_mtp_step(pf_toks, 0u, 3u, hbuf, 0u, true, nullptr) != 0 ||
+		    mtl_b->run_mtp_step(pf_toks, 0u, 3u, hbuf, 0u, true, nullptr) != 0 ||
+		    mtl_b->sync() != 0) {
+			mtl_b.reset();
+			cinder_metal_buf_destroy(hbuf);
+			cinder_metal_ctx_destroy(mctx);
+			fail("direct MTP batched step failed");
+		}
+		/* Step 2: chained decode (n=1, h_shared=nullptr) reads last row (row 2) of mtp_h_buf_ */
+		if (cpu_b->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, cpu_logits.data()) != 0 ||
+		    mtl_b->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, mtl_logits.data()) != 0 ||
+		    mtl_b->sync() != 0) {
+			mtl_b.reset();
+			cinder_metal_buf_destroy(hbuf);
+			cinder_metal_ctx_destroy(mctx);
+			fail("direct MTP chained step failed");
+		}
+		mtl_b.reset();
+		cinder_metal_buf_destroy(hbuf);
+		cinder_metal_ctx_destroy(mctx);
+
+		float err_mtp = max_abs_diff(cpu_logits, mtl_logits);
+		std::printf("[PASS] qwen35moe direct run_mtp_step(batched->chained) Cpu vs Metal: max_logit_err=%.3e\n",
+			    err_mtp);
+		if (err_mtp >= 1e-3f)
+			fail("direct run_mtp_step Cpu vs Metal mismatch: " + std::to_string(err_mtp));
+	}
+
+	/* Native MTP high-acceptance (n_accepted == K across multiple rounds, verifying zero KV hole!) */
+	{
+		ScopedFile sf_hi(write_synthetic_qwen35moe(2026u, false, true));
+
+		EngineOptions hi_base = base;
+		hi_base.model_path    = sf_hi.path;
+		hi_base.max_tokens    = 12;
+		hi_base.prefill_chunk = 4;
+
+		EngineOptions hi_ref = hi_base;
+		hi_ref.mode = g_cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+		RunStats hi_ref_st;
+		run_engine_or_fail(hi_ref, prompt, hi_ref_st,
+				   g_cpu_only ? "qwen35moe hiacc SingleCpu" : "qwen35moe hiacc SingleMetal");
+
+		const int n_hi_drafters = g_cpu_only ? 1 : 2;
+		for (int d_i = 0; d_i < n_hi_drafters; d_i++) {
+			EngineOptions sp = hi_base;
+			sp.mode         = ExecMode::Speculative;
+			sp.draft_mode   = DraftMode::Mtp;
+			sp.draft_gpu    = (d_i == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
+			sp.target_gpu   = peer_gpu;
+			sp.draft_tokens = 3;
+			std::string lbl = (d_i == 0) ? "qwen35moe NativeMTP(hiacc,Cpu->peer)"
+						     : "qwen35moe NativeMTP(hiacc,Metal->Metal)";
+			RunStats sp_st;
+			run_engine_or_fail(sp, prompt, sp_st, lbl);
+			float err_hi = max_abs_diff(hi_ref_st.last_logits, sp_st.last_logits);
+			std::printf("[PASS] %s: max_logit_err=%.3e rounds=%llu drafted=%llu accepted=%llu\n",
+				    lbl.c_str(), err_hi,
+				    static_cast<unsigned long long>(sp_st.spec_rounds),
+				    static_cast<unsigned long long>(sp_st.spec_drafted),
+				    static_cast<unsigned long long>(sp_st.spec_accepted));
+			if (!sp_st.spec_zero_replay)
+				fail(lbl + " expected spec_zero_replay == true");
+			if (!tokens_equal(hi_ref_st.generated_ids, sp_st.generated_ids) || err_hi >= 1e-3f)
+				fail(lbl + " mismatch");
+			if (sp_st.spec_rounds < 2u || sp_st.spec_drafted == 0 ||
+			    sp_st.spec_accepted != sp_st.spec_drafted)
+				fail(lbl + " expected 100% acceptance (n_accepted == K) across multiple rounds");
+		}
+	}
+}
+
+static std::string write_synthetic_qwen4exp(uint32_t seed, bool flip_head = false, bool use_fused = false)
+{
+	const uint32_t vocab        = 64;
+	const uint32_t n_layers     = 4; /* 0,1,2 Linear (layer 1 has PLE), 3 Full + QSA */
+	const uint32_t d_model      = 256;
+	const uint32_t hc_mult      = 4;
+	const uint32_t hc_dim       = d_model * hc_mult; /* 1024 */
+	const uint32_t hc_lr        = 64;
+	const uint32_t n_experts    = 8;
+	const uint32_t top_k        = 2;
+	const uint32_t d_ff_exp     = 160; /* non-multiple of 256 -> Q5_1 just like real Flash-Next (640)! */
+	const uint32_t d_ff_sh      = 160;
+	const uint32_t n_heads      = 4;
+	const uint32_t n_kv         = 2;
+	const uint32_t head_dim     = 64;
+	const uint32_t rotary_dim   = 32;
+	const uint32_t conv_k       = 4;
+	const uint32_t ssm_kh       = 2;
+	const uint32_t ssm_vh       = 4;
+	const uint32_t ssm_kd       = 64;
+	const uint32_t ssm_vd       = 64;
+	const uint32_t ssm_inner    = ssm_vh * ssm_vd;
+	const uint32_t ssm_qkv_dim  = 2 * ssm_kh * ssm_kd + ssm_inner;
+	const uint32_t idx_nh       = 2;
+	const uint32_t idx_hd       = 64;
+	const uint32_t idx_topk     = 4; /* small so prompt_len=9 triggers sparse QSA! */
+	const uint32_t idx_kpool    = 2;
+	const uint32_t ple_ngram    = 3;
+	const uint32_t ple_hpg      = 2;
+	const uint32_t ple_nh       = (ple_ngram - 1) * ple_hpg; /* 4 */
+	const uint32_t ple_hd       = 32;
+	const uint32_t ple_emb_dim  = ple_nh * ple_hd; /* 128 */
+	const uint32_t ple_ck       = 4;
+	const uint32_t ple_rows     = 256;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", "qwen4exp");
+	w.add_u32("qwen4exp.block_count", n_layers);
+	w.add_u32("qwen4exp.embedding_length", d_model);
+	w.add_u32("qwen4exp.expert_count", n_experts);
+	w.add_u32("qwen4exp.expert_used_count", top_k);
+	w.add_u32("qwen4exp.expert_feed_forward_length", d_ff_exp);
+	w.add_u32("qwen4exp.expert_shared_feed_forward_length", d_ff_sh);
+	w.add_u32("qwen4exp.attention.head_count", n_heads);
+	w.add_u32("qwen4exp.attention.head_count_kv", n_kv);
+	w.add_u32("qwen4exp.attention.key_length", head_dim);
+	w.add_u32("qwen4exp.rope.dimension_count", rotary_dim);
+	w.add_u32("qwen4exp.full_attention_interval", 4);
+	w.add_u32("qwen4exp.ssm.conv_kernel", conv_k);
+	w.add_u32("qwen4exp.ssm.state_size", ssm_kd);
+	w.add_u32("qwen4exp.ssm.group_count", ssm_kh);
+	w.add_u32("qwen4exp.ssm.time_step_rank", ssm_vh);
+	w.add_u32("qwen4exp.ssm.inner_size", ssm_inner);
+	w.add_u32("qwen4exp.hyper_connection.count", hc_mult);
+	w.add_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+	w.add_u32("qwen4exp.attention.indexer.head_count", idx_nh);
+	w.add_u32("qwen4exp.attention.indexer.key_length", idx_hd);
+	w.add_u32("qwen4exp.attention.indexer.top_k", idx_topk);
+	w.add_u32_array("qwen4exp.attention.compress_ratios", {0u, 0u, 0u, idx_kpool});
+	w.add_u32_array("qwen4exp.ple.layers", {1u});
+	w.add_u32("qwen4exp.ple.ngram_size", ple_ngram);
+	w.add_u32("qwen4exp.ple.heads_per_ngram", ple_hpg);
+	w.add_u32("qwen4exp.ple.conv_kernel", ple_ck);
+	w.add_u32("qwen4exp.ple.eos_token_id", 1u);
+	w.add_u32("qwen4exp.ple.image_token_id", 2u);
+	w.add_u32("qwen4exp.embedding_length_per_layer_input", ple_hd);
+	w.add_u64_array("qwen4exp.ple.layer_multipliers", {23703573157769ull, 20109073645365ull, 8052911324071ull});
+	w.add_u64_array("qwen4exp.ple.head_offsets", {0ull, 61ull, 120ull, 181ull});
+	w.add_u64_array("qwen4exp.ple.head_vocab_sizes", {61ull, 59ull, 61ull, 67ull});
+	w.add_u32("qwen4exp.context_length", 512);
+	w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1);
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
+	const float shc = 1.0f / std::sqrt(static_cast<float>(hc_dim));
+	w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, 0.30f));
+	auto head_norm = norm_vec(rng, hc_dim);
+	if (flip_head) {
+		for (float &x : head_norm)
+			x = -x;
+	}
+	w.add_tensor_f32("output_hc_norm.weight", {hc_dim}, head_norm);
+	w.add_matrix_quant("output_hc_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+	w.add_matrix_quant("output_hc_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+	w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, s * 2.0f));
+	w.add_matrix_quant("per_layer_token_embd.weight", ple_hd, ple_rows, GgmlType::IQ4_NL,
+			   rand_vec(rng, ple_hd * ple_rows, 0.25f));
+	if (use_fused)
+		w.add_tensor_f32("per_layer_token_embd.scale", {1u}, {1.75f});
+
+	for (uint32_t l = 0; l < n_layers; l++) {
+		std::string p = "blk." + std::to_string(l) + ".";
+		w.add_tensor_f32(p + "hc_attn_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+		w.add_matrix_quant(p + "hc_attn_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+		if (use_fused) {
+			w.add_matrix_quant(p + "hc_attn_down_inject.weight", hc_dim, hc_lr + hc_mult, GgmlType::Q8_0,
+					   rand_vec(rng, hc_dim * (hc_lr + hc_mult), shc));
+		} else {
+			w.add_matrix_quant(p + "hc_attn_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+			w.add_matrix_quant(p + "hc_attn_inject.weight", hc_dim, hc_mult, GgmlType::F32, rand_vec(rng, hc_dim * hc_mult, shc));
+		}
+
+		w.add_tensor_f32(p + "hc_ffn_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+		w.add_matrix_quant(p + "hc_ffn_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+		if (use_fused) {
+			w.add_matrix_quant(p + "hc_ffn_down_inject.weight", hc_dim, hc_lr + hc_mult, GgmlType::Q8_0,
+					   rand_vec(rng, hc_dim * (hc_lr + hc_mult), shc));
+		} else {
+			w.add_matrix_quant(p + "hc_ffn_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+			w.add_matrix_quant(p + "hc_ffn_inject.weight", hc_dim, hc_mult, GgmlType::F32, rand_vec(rng, hc_dim * hc_mult, shc));
+		}
+
+		if (l == 1) {
+			w.add_matrix_quant(p + "ple_key.weight", ple_emb_dim, hc_dim, GgmlType::Q8_0,
+					   rand_vec(rng, ple_emb_dim * hc_dim, s));
+			w.add_matrix_quant(p + "ple_value.weight", ple_emb_dim, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, ple_emb_dim * d_model, s));
+			w.add_tensor_f32(p + "ple_norm_key.weight", {hc_dim}, norm_vec(rng, hc_dim));
+			w.add_tensor_f32(p + "ple_norm_query.weight", {hc_dim}, norm_vec(rng, hc_dim));
+			w.add_tensor_f32(p + "ple_norm_conv.weight", {hc_dim}, norm_vec(rng, hc_dim));
+			w.add_tensor_f32(p + "ple_conv1d.weight", {ple_ck, hc_dim}, rand_vec(rng, ple_ck * hc_dim, 0.25f));
+		}
+
+		if (l < 3) {
+			if (use_fused) {
+				w.add_matrix_quant(p + "attn_qkvz.weight", d_model, ssm_qkv_dim + ssm_inner, GgmlType::Q8_0,
+						   rand_vec(rng, d_model * (ssm_qkv_dim + ssm_inner), s));
+				w.add_matrix_quant(p + "ssm_ba.weight", d_model, 2 * ssm_vh, GgmlType::F32,
+						   rand_vec(rng, d_model * 2 * ssm_vh, s));
+			} else {
+				w.add_matrix_quant(p + "attn_qkv.weight", d_model, ssm_qkv_dim, GgmlType::Q8_0,
+						   rand_vec(rng, d_model * ssm_qkv_dim, s));
+				w.add_matrix_quant(p + "attn_gate.weight", d_model, ssm_inner, GgmlType::Q8_0,
+						   rand_vec(rng, d_model * ssm_inner, s));
+				w.add_matrix_quant(p + "ssm_alpha.weight", d_model, ssm_vh, GgmlType::F32,
+						   rand_vec(rng, d_model * ssm_vh, s));
+				w.add_matrix_quant(p + "ssm_beta.weight", d_model, ssm_vh, GgmlType::F32,
+						   rand_vec(rng, d_model * ssm_vh, s));
+			}
+			w.add_tensor_f32(p + "ssm_dt.bias", {ssm_vh}, rand_vec(rng, ssm_vh, 0.2f));
+			std::vector<float> ssm_a(ssm_vh);
+			for (uint32_t h = 0; h < ssm_vh; h++)
+				ssm_a[h] = -0.35f - 0.12f * static_cast<float>(h);
+			w.add_tensor_f32(p + "ssm_a", {ssm_vh}, ssm_a);
+			w.add_tensor_f32(p + "ssm_conv1d.weight", {conv_k, ssm_qkv_dim},
+					 rand_vec(rng, conv_k * ssm_qkv_dim, 0.3f));
+			w.add_tensor_f32(p + "ssm_norm.weight", {ssm_vd}, norm_vec(rng, ssm_vd));
+			w.add_matrix_quant(p + "ssm_out.weight", ssm_inner, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, ssm_inner * d_model, s * 2.0f));
+		} else {
+			w.add_tensor_f32(p + "attn_q_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_tensor_f32(p + "attn_k_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+			w.add_matrix_quant(p + "attn_q.weight", d_model, 2 * n_heads * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * 2 * n_heads * head_dim, s));
+			w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+					   rand_vec(rng, d_model * n_kv * head_dim, s));
+			w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, GgmlType::Q8_0,
+					   rand_vec(rng, n_heads * head_dim * d_model, s * 2.0f));
+			/* QSA Indexer */
+			w.add_matrix_quant(p + "indexer.q_proj.weight", d_model, idx_nh * idx_hd, GgmlType::BF16,
+					   rand_vec(rng, d_model * idx_nh * idx_hd, s));
+			w.add_matrix_quant(p + "indexer.k_proj.weight", d_model, idx_hd, GgmlType::BF16,
+					   rand_vec(rng, d_model * idx_hd, s));
+			w.add_tensor_f32(p + "indexer.q_norm.weight", {idx_hd}, norm_vec(rng, idx_hd));
+			w.add_tensor_f32(p + "indexer.k_norm.weight", {idx_hd}, norm_vec(rng, idx_hd));
+		}
+
+		/* MoE FFN with Q5_1 down_exps (just like real Flash-Next ne0=640!) */
+		w.add_matrix_quant(p + "ffn_gate_inp.weight", d_model, n_experts, GgmlType::F32,
+				   rand_vec(rng, d_model * n_experts, 0.25f));
+		if (use_fused) {
+			w.add_tensor_3d_quant(p + "ffn_gate_up_exps.weight", d_model, 2 * d_ff_exp, n_experts, GgmlType::Q4_K,
+					      rand_vec(rng, d_model * 2 * d_ff_exp * n_experts, s));
+		} else {
+			w.add_tensor_3d_quant(p + "ffn_gate_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+					      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+			w.add_tensor_3d_quant(p + "ffn_up_exps.weight", d_model, d_ff_exp, n_experts, GgmlType::Q4_K,
+					      rand_vec(rng, d_model * d_ff_exp * n_experts, s));
+		}
+		w.add_tensor_3d_quant(p + "ffn_down_exps.weight", d_ff_exp, d_model, n_experts, GgmlType::Q5_1,
+				      rand_vec(rng, d_ff_exp * d_model * n_experts, s * 2.0f));
+		w.add_tensor_f32(p + "ffn_gate_inp_shexp.weight", {d_model}, rand_vec(rng, d_model, 0.2f));
+		w.add_matrix_quant(p + "ffn_gate_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_up_shexp.weight", d_model, d_ff_sh, GgmlType::Q8_0,
+				   rand_vec(rng, d_model * d_ff_sh, s));
+		w.add_matrix_quant(p + "ffn_down_shexp.weight", d_ff_sh, d_model, GgmlType::Q8_0,
+				   rand_vec(rng, d_ff_sh * d_model, s * 2.0f));
+	}
+
+	std::string path = "/tmp/cinder_parity_qwen4exp_" + std::to_string(getpid()) + "_" +
+			   (use_fused ? "fused" : (flip_head ? "draft" : "target")) + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+static std::string write_synthetic_qwen4exp_standalone_mtp(uint32_t seed, uint32_t d_model = 256)
+{
+	const uint32_t vocab        = 64;
+	const uint32_t hc_mult      = 4;
+	const uint32_t hc_dim       = d_model * hc_mult;
+	const uint32_t hc_lr        = 64;
+	const uint32_t d_ff_mtp     = 320; /* Dense SwiGLU MTP on MoE-declared config, > d_ff_exp */
+	const uint32_t n_heads      = 4;
+	const uint32_t n_kv         = 2;
+	const uint32_t head_dim     = 64;
+	const uint32_t rotary_dim   = 32;
+
+	std::mt19937 rng(seed);
+	SyntheticGgufWriter w;
+	w.add_string("general.architecture", "qwen4exp");
+	w.add_u32("qwen4exp.block_count", 1);
+	w.add_u32("qwen4exp.nextn_predict_layers", 1);
+	w.add_u32("qwen4exp.embedding_length", d_model);
+	w.add_u32("qwen4exp.feed_forward_length", d_ff_mtp);
+	w.add_u32("qwen4exp.expert_count", 8);
+	w.add_u32("qwen4exp.expert_used_count", 2);
+	w.add_u32("qwen4exp.expert_feed_forward_length", 160);
+	w.add_u32("qwen4exp.attention.head_count", n_heads);
+	w.add_u32("qwen4exp.attention.head_count_kv", n_kv);
+	w.add_u32("qwen4exp.attention.key_length", head_dim);
+	w.add_u32("qwen4exp.rope.dimension_count", rotary_dim);
+	w.add_u32("qwen4exp.full_attention_interval", 1);
+	w.add_u32("qwen4exp.hyper_connection.count", hc_mult);
+	w.add_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+	w.add_u32("qwen4exp.context_length", 512);
+	w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+	w.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+	w.add_string("tokenizer.ggml.model", "gpt2");
+	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_u32("tokenizer.ggml.eos_token_id", 1);
+
+	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
+	const float shc = 1.0f / std::sqrt(static_cast<float>(hc_dim));
+	w.add_matrix_quant("token_embd.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, 0.30f));
+	w.add_tensor_f32("output_hc_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+	w.add_matrix_quant("output_hc_down.weight", hc_dim, hc_lr, GgmlType::Q8_0, rand_vec(rng, hc_dim * hc_lr, shc));
+	w.add_matrix_quant("output_hc_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+	w.add_matrix_quant("output.weight", d_model, vocab, GgmlType::Q8_0, rand_vec(rng, d_model * vocab, s * 2.0f));
+
+	const std::string p = "blk.0.";
+	/* per_stream_eh: enorm [d_model], hnorm [hc_dim], eh_proj [2 * d_model, d_model] */
+	w.add_tensor_f32(p + "nextn.enorm.weight", {d_model}, norm_vec(rng, d_model));
+	w.add_tensor_f32(p + "nextn.hnorm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+	w.add_matrix_quant(p + "nextn.eh_proj.weight", 2 * d_model, d_model, GgmlType::Q8_0,
+			   rand_vec(rng, 2 * d_model * d_model, s));
+
+	w.add_tensor_f32(p + "hc_attn_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+	w.add_matrix_quant(p + "hc_attn_down_inject.weight", hc_dim, hc_lr + hc_mult, GgmlType::Q8_0,
+			   rand_vec(rng, hc_dim * (hc_lr + hc_mult), shc));
+	w.add_matrix_quant(p + "hc_attn_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+
+	w.add_tensor_f32(p + "hc_ffn_norm.weight", {hc_dim}, norm_vec(rng, hc_dim));
+	w.add_matrix_quant(p + "hc_ffn_down_inject.weight", hc_dim, hc_lr + hc_mult, GgmlType::Q8_0,
+			   rand_vec(rng, hc_dim * (hc_lr + hc_mult), shc));
+	w.add_matrix_quant(p + "hc_ffn_up.weight", hc_lr, hc_dim, GgmlType::Q8_0, rand_vec(rng, hc_lr * hc_dim, 0.15f));
+
+	w.add_tensor_f32(p + "attn_q_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+	w.add_tensor_f32(p + "attn_k_norm.weight", {head_dim}, norm_vec(rng, head_dim));
+	w.add_matrix_quant(p + "attn_q.weight", d_model, 2 * n_heads * head_dim, GgmlType::Q8_0,
+			   rand_vec(rng, d_model * 2 * n_heads * head_dim, s));
+	w.add_matrix_quant(p + "attn_k.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+			   rand_vec(rng, d_model * n_kv * head_dim, s));
+	w.add_matrix_quant(p + "attn_v.weight", d_model, n_kv * head_dim, GgmlType::Q8_0,
+			   rand_vec(rng, d_model * n_kv * head_dim, s));
+	w.add_matrix_quant(p + "attn_output.weight", n_heads * head_dim, d_model, GgmlType::Q8_0,
+			   rand_vec(rng, n_heads * head_dim * d_model, s * 2.0f));
+
+	/* Dense SwiGLU FFN (exercises max_d_ff_ from mtp_.layer when layers_.empty()!) */
+	w.add_matrix_quant(p + "ffn_gate.weight", d_model, d_ff_mtp, GgmlType::Q8_0, rand_vec(rng, d_model * d_ff_mtp, s));
+	w.add_matrix_quant(p + "ffn_up.weight", d_model, d_ff_mtp, GgmlType::Q8_0, rand_vec(rng, d_model * d_ff_mtp, s));
+	w.add_matrix_quant(p + "ffn_down.weight", d_ff_mtp, d_model, GgmlType::Q8_0, rand_vec(rng, d_ff_mtp * d_model, s * 2.0f));
+
+	std::string path = "/tmp/cinder_parity_qwen4exp_mtp_" + std::to_string(getpid()) + "_" +
+			   std::to_string(d_model) + ".gguf";
+	if (!w.write(path))
+		std::abort();
+	return path;
+}
+
+static void test_qwen4exp_all_modes()
+{
+	ScopedFile target_sf(write_synthetic_qwen4exp(4242u, false));
+	ScopedFile draft_sf(write_synthetic_qwen4exp(4242u, true));
+	/* 9 tokens > indexer_top_k (4) so sparse QSA block selection actively fires! */
+	const std::vector<int32_t> prompt = {5, 19, 31, 7, 42, 13, 28, 3, 55};
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+
+	EngineOptions base;
+	base.model_path    = target_sf.path;
+	base.context_len   = 128;
+	base.max_tokens    = 6;
+	base.prefill_chunk = 5;
+	base.temperature   = 0.0f;
+	base.dump_logits   = true;
+
+	EngineOptions cpu_opts = base;
+	cpu_opts.mode = ExecMode::SingleCpu;
+
+	RunStats cpu_st;
+	run_engine_or_fail(cpu_opts, prompt, cpu_st, "qwen4exp SingleCpu");
+
+	RunStats ref_st = cpu_st;
+	if (!g_cpu_only) {
+		EngineOptions mtl_opts = base;
+		mtl_opts.mode = ExecMode::SingleMetal;
+		run_engine_or_fail(mtl_opts, prompt, ref_st, "qwen4exp SingleMetal");
+
+		float err_single = max_abs_diff(cpu_st.last_logits, ref_st.last_logits);
+		std::printf("[PASS] qwen4exp SingleCpu vs SingleMetal (mHC+QSA+PLE+MoE): max_logit_err=%.3e gen=%u\n",
+			    err_single, ref_st.generated_tokens);
+		if (!tokens_equal(cpu_st.generated_ids, ref_st.generated_ids) || err_single >= 1e-3f)
+			fail("qwen4exp SingleCpu vs SingleMetal mismatch: " + std::to_string(err_single));
+	} else {
+		std::printf("[PASS] qwen4exp SingleCpu (cpu-only, mHC+QSA+PLE+MoE): gen=%u\n",
+			    cpu_st.generated_tokens);
+	}
+
+	/* LayerSplit (4x mHC hidden transfer!) */
+	{
+		EngineOptions ls = base;
+		ls.mode        = ExecMode::LayerSplit;
+		ls.split_layer = 2;
+		ls.first_gpu   = GpuChoice::Cpu;
+		ls.second_gpu  = peer_gpu;
+		ls.wire_f32    = true;
+		RunStats ls_st;
+		run_engine_or_fail(ls, prompt, ls_st, "qwen4exp LayerSplit(4x mHC)");
+		float err_ls = max_abs_diff(ref_st.last_logits, ls_st.last_logits);
+		std::printf("[PASS] qwen4exp LayerSplit(4x mHC,f32): max_logit_err=%.3e\n", err_ls);
+		if (!tokens_equal(ref_st.generated_ids, ls_st.generated_ids) || err_ls >= 1e-3f)
+			fail("qwen4exp LayerSplit mismatch: " + std::to_string(err_ls));
+	}
+
+	/* ExpertSplit (peer trunk + Cpu worker on qwen4exp mHC+PLE+QSA+MoE) */
+	{
+		EngineOptions es = base;
+		es.mode         = ExecMode::ExpertSplit;
+		es.first_gpu    = peer_gpu;
+		es.second_gpu   = GpuChoice::Cpu;
+		es.expert_ratio = 0.375f;
+		es.wire_f32     = true;
+		RunStats es_st;
+		run_engine_or_fail(es, prompt, es_st, "qwen4exp ExpertSplit(peer+Cpu)");
+		float err_es = max_abs_diff(ref_st.last_logits, es_st.last_logits);
+		std::printf("[PASS] qwen4exp ExpertSplit(peer+Cpu,f32): max_logit_err=%.3e active=%llu\n",
+			    err_es, static_cast<unsigned long long>(es_st.expert_split_active_layers));
+		if (!tokens_equal(ref_st.generated_ids, es_st.generated_ids) || err_es >= 1e-3f)
+			fail("qwen4exp ExpertSplit mismatch: " + std::to_string(err_es));
+		if (es_st.expert_split_active_layers == 0)
+			fail("qwen4exp ExpertSplit expected expert_split_active_layers > 0");
+	}
+
+	/* PrefillDecode (Cpu -> peer: exports KV + QSA keys + DeltaNet + PLE conv state!) */
+	{
+		EngineOptions pd = base;
+		pd.mode          = ExecMode::PrefillDecode;
+		pd.prefill_gpu   = GpuChoice::Cpu;
+		pd.decode_gpu    = peer_gpu;
+		pd.prefill_chunk = 16;
+		RunStats pd_st;
+		run_engine_or_fail(pd, prompt, pd_st, "qwen4exp PrefillDecode(Cpu->peer)");
+		float err_pd = max_abs_diff(ref_st.last_logits, pd_st.last_logits);
+		std::printf("[PASS] qwen4exp PrefillDecode(Cpu->peer): max_logit_err=%.3e state_bytes=%zu\n",
+			    err_pd, pd_st.state_transfer_bytes);
+		if (!tokens_equal(ref_st.generated_ids, pd_st.generated_ids) || err_pd >= 1e-3f)
+			fail("qwen4exp PrefillDecode mismatch: " + std::to_string(err_pd));
+		if (pd_st.state_transfer_bytes == 0)
+			fail("qwen4exp PrefillDecode expected state_transfer_bytes > 0");
+	}
+
+	/* Zero-Replay Speculative (forced rejection verifying BOTH DeltaNet + PLE dilated-conv rollback!) */
+	{
+		EngineOptions sp = base;
+		sp.mode             = ExecMode::Speculative;
+		sp.draft_mode       = DraftMode::External;
+		sp.draft_model_path = draft_sf.path;
+		sp.draft_gpu        = GpuChoice::Cpu;
+		sp.target_gpu       = peer_gpu;
+		sp.draft_tokens     = 3;
+		RunStats sp_st;
+		run_engine_or_fail(sp, prompt, sp_st, "qwen4exp ZeroReplaySpec(PLE+GDN rollback)");
+		float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
+		std::printf("[PASS] qwen4exp ZeroReplaySpec(PLE+GDN): max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+			    err_sp, sp_st.spec_zero_replay ? 1 : 0,
+			    static_cast<unsigned long long>(sp_st.spec_drafted),
+			    static_cast<unsigned long long>(sp_st.spec_accepted));
+		if (!sp_st.spec_zero_replay)
+			fail("qwen4exp expected spec_zero_replay == true");
+		if (sp_st.spec_drafted == 0)
+			fail("qwen4exp ZeroReplaySpec expected drafted > 0");
+		if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+			fail("qwen4exp ZeroReplaySpec mismatch: " + std::to_string(err_sp));
+		if (sp_st.spec_accepted >= sp_st.spec_drafted)
+			fail("qwen4exp ZeroReplaySpec expected forced rejections");
+	}
+
+	/* Standalone qwen4exp --mtp-model (per_stream_eh + mHC + dense SwiGLU MTP, Cpu & Metal drafters) */
+	{
+		ScopedFile mtp_sf(write_synthetic_qwen4exp_standalone_mtp(7777u, 256u));
+		const int n_mtp_drafters = g_cpu_only ? 1 : 2;
+		for (int d_i = 0; d_i < n_mtp_drafters; d_i++) {
+			EngineOptions sp = base;
+			sp.mode           = ExecMode::Speculative;
+			sp.draft_mode     = DraftMode::Mtp;
+			sp.mtp_model_path = mtp_sf.path;
+			sp.draft_gpu      = (d_i == 0) ? GpuChoice::Cpu : GpuChoice::Metal;
+			sp.target_gpu     = peer_gpu;
+			sp.draft_tokens   = 3;
+			std::string lbl   = (d_i == 0) ? "qwen4exp StandaloneMTP(Cpu->peer)"
+						       : "qwen4exp StandaloneMTP(Metal->Metal)";
+			RunStats sp_st;
+			run_engine_or_fail(sp, prompt, sp_st, lbl);
+			float err_sp = max_abs_diff(ref_st.last_logits, sp_st.last_logits);
+			std::printf("[PASS] %s: max_logit_err=%.3e zero_replay=%d drafted=%llu accepted=%llu\n",
+				    lbl.c_str(), err_sp, sp_st.spec_zero_replay ? 1 : 0,
+				    static_cast<unsigned long long>(sp_st.spec_drafted),
+				    static_cast<unsigned long long>(sp_st.spec_accepted));
+			if (!sp_st.spec_zero_replay)
+				fail(lbl + " expected spec_zero_replay == true");
+			if (sp_st.spec_drafted == 0)
+				fail(lbl + " expected drafted > 0");
+			if (!tokens_equal(ref_st.generated_ids, sp_st.generated_ids) || err_sp >= 1e-3f)
+				fail(lbl + " mismatch");
+		}
+
+		/* Standalone --mtp-model with mismatched d_model must be rejected with -EINVAL */
+		ScopedFile bad_mtp_sf(write_synthetic_qwen4exp_standalone_mtp(7778u, 128u));
+		EngineOptions bad_sp = base;
+		bad_sp.mode           = ExecMode::Speculative;
+		bad_sp.draft_mode     = DraftMode::Mtp;
+		bad_sp.mtp_model_path = bad_mtp_sf.path;
+		bad_sp.draft_gpu      = GpuChoice::Cpu;
+		bad_sp.target_gpu     = peer_gpu;
+		DualGpuEngine bad_eng;
+		std::string err;
+		if (bad_eng.init(bad_sp, &err) != -EINVAL)
+			fail("expected -EINVAL for mismatched standalone --mtp-model d_model");
+		std::printf("[PASS] qwen4exp mismatched standalone --mtp-model rejected (-EINVAL)\n");
+
+		/* EngineOptions NaN/Inf validation for hip_vram_budget_gb and expert_ratio */
+		EngineOptions nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.hip_vram_budget_gb = std::numeric_limits<float>::quiet_NaN();
+		if (bad_eng.init(nan_opts, &err) != -EINVAL)
+			fail("expected -EINVAL for NaN hip_vram_budget_gb");
+		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.hip_vram_budget_gb = std::numeric_limits<float>::infinity();
+		if (bad_eng.init(nan_opts, &err) != -EINVAL)
+			fail("expected -EINVAL for Inf hip_vram_budget_gb");
+		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.expert_ratio = std::numeric_limits<float>::quiet_NaN();
+		if (bad_eng.init(nan_opts, &err) != -EINVAL)
+			fail("expected -EINVAL for NaN expert_ratio");
+		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.expert_ratio = 1.5f;
+		if (bad_eng.init(nan_opts, &err) != -EINVAL)
+			fail("expected -EINVAL for out-of-range expert_ratio");
+		std::printf("[PASS] EngineOptions NaN/Inf/out-of-range validation (-EINVAL)\n");
+	}
+
+	/* Fused weight tensors (ffn_gate_up_exps, attn_qkvz, ssm_ba, hc_*_down_inject, ple_scale) + PLE boundary tokens */
+	{
+		ScopedFile fused_sf(write_synthetic_qwen4exp(5150u, false, true));
+		/* Include PLE EOS (1) and image (2) boundary tokens mid-prompt to exercise n-gram masking! */
+		const std::vector<int32_t> bnd_prompt = {5, 19, 1, 7, 42, 2, 28, 3, 55};
+
+		EngineOptions fcpu = base;
+		fcpu.model_path = fused_sf.path;
+		fcpu.mode       = ExecMode::SingleCpu;
+		EngineOptions fes = fcpu;
+		fes.mode         = ExecMode::ExpertSplit;
+		fes.first_gpu    = peer_gpu;
+		fes.second_gpu   = GpuChoice::Cpu;
+		fes.expert_ratio = 0.375f;
+		fes.wire_f32     = true;
+
+		RunStats fcpu_st, fes_st;
+		run_engine_or_fail(fcpu, bnd_prompt, fcpu_st, "qwen4exp fused+PLE-boundary SingleCpu");
+		RunStats fref_st = fcpu_st;
+		float err_fm = 0.0f;
+		if (!g_cpu_only) {
+			EngineOptions fmtl = fcpu;
+			fmtl.mode = ExecMode::SingleMetal;
+			run_engine_or_fail(fmtl, bnd_prompt, fref_st, "qwen4exp fused+PLE-boundary SingleMetal");
+			err_fm = max_abs_diff(fcpu_st.last_logits, fref_st.last_logits);
+			if (!tokens_equal(fcpu_st.generated_ids, fref_st.generated_ids) || err_fm >= 1e-3f)
+				fail("qwen4exp fused SingleCpu vs SingleMetal mismatch: " + std::to_string(err_fm));
+		}
+		run_engine_or_fail(fes, bnd_prompt, fes_st, "qwen4exp fused+PLE-boundary ExpertSplit");
+		float err_fe = max_abs_diff(fref_st.last_logits, fes_st.last_logits);
+		std::printf("[PASS] qwen4exp fused tensors + PLE boundary tokens: cpu_vs_ref=%.3e es_err=%.3e active=%llu\n",
+			    err_fm, err_fe, static_cast<unsigned long long>(fes_st.expert_split_active_layers));
+		if (!tokens_equal(fref_st.generated_ids, fes_st.generated_ids) || err_fe >= 1e-3f)
+			fail("qwen4exp fused ExpertSplit mismatch: " + std::to_string(err_fe));
+		if (fes_st.expert_split_active_layers == 0)
+			fail("qwen4exp fused ExpertSplit expected expert_split_active_layers > 0");
+	}
+}
+
+static void test_auto_placement_and_invalidation()
+{
+	/* 1. Unit tests for resolve_split_layer() & resolve_hip_experts() (forward, reverse, state VRAM) */
+	{
+		ScopedFile sf(write_synthetic_qwen35moe(8080u, false));
+		GgufFile g;
+		ModelConfig cfg;
+		std::string err;
+		if (g.open(sf.path, &err) != 0 || g.parse_model_config(cfg, &err) != 0)
+			fail("auto-placement GGUF open/parse failed: " + err);
+
+		/* Synthetic model with 16 layers and big KV/state footprint to exercise budget limits */
+		ModelConfig big_cfg = cfg;
+		big_cfg.n_layers       = 16u;
+		big_cfg.n_kv_heads     = 16u;
+		big_cfg.head_dim       = 256u;
+		big_cfg.max_seq_len    = 65536u;
+		big_cfg.layer_kinds.assign(16u, LayerKind::FullAttention);
+		big_cfg.n_experts      = 16u;
+
+		/* Forward (Hip -> Metal) vs Reverse (Metal -> Hip) under ample budget: 35% BW share on HIP */
+		EngineOptions opt_fwd;
+		opt_fwd.first_gpu          = GpuChoice::Hip;
+		opt_fwd.second_gpu         = GpuChoice::Metal;
+		opt_fwd.hip_vram_budget_gb = 28.0f;
+		opt_fwd.context_len        = 512u;
+		const uint32_t sp_fwd = resolve_split_layer(g, big_cfg, opt_fwd);
+		if (sp_fwd != 6u) /* round(0.35 * 16) = 6 */
+			fail("resolve_split_layer fwd ample expected 6, got " + std::to_string(sp_fwd));
+
+		EngineOptions opt_rev = opt_fwd;
+		opt_rev.first_gpu  = GpuChoice::Metal;
+		opt_rev.second_gpu = GpuChoice::Hip;
+		const uint32_t sp_rev = resolve_split_layer(g, big_cfg, opt_rev);
+		if (sp_rev != 10u) /* 16 - 6 = 10 tail layers on HIP */
+			fail("resolve_split_layer rev ample expected 10, got " + std::to_string(sp_rev));
+
+		/* Tight budget with huge KV context_len: state VRAM must shrink HIP's layer count in BOTH directions */
+		EngineOptions opt_tight_fwd = opt_fwd;
+		opt_tight_fwd.hip_vram_budget_gb = 1.0f; /* 0.9 GB budget; each FullAttn layer KV @ 32768 = 512 MB! */
+		opt_tight_fwd.context_len        = 32768u;
+		const uint32_t sp_tight_fwd = resolve_split_layer(g, big_cfg, opt_tight_fwd);
+		if (sp_tight_fwd >= sp_fwd)
+			fail("resolve_split_layer fwd tight KV budget did not shrink HIP layers: " +
+			     std::to_string(sp_tight_fwd));
+
+		EngineOptions opt_tight_rev = opt_tight_fwd;
+		opt_tight_rev.first_gpu  = GpuChoice::Metal;
+		opt_tight_rev.second_gpu = GpuChoice::Hip;
+		const uint32_t sp_tight_rev = resolve_split_layer(g, big_cfg, opt_tight_rev);
+		if (sp_tight_rev <= sp_rev)
+			fail("resolve_split_layer rev tight KV budget did not shrink HIP tail layers: " +
+			     std::to_string(sp_tight_rev));
+
+		/* resolve_hip_experts: reverse placement (Hip trunk + Metal worker) under tight KV budget must offload more experts */
+		EngineOptions exp_fwd;
+		exp_fwd.first_gpu          = GpuChoice::Metal;
+		exp_fwd.second_gpu         = GpuChoice::Hip;
+		exp_fwd.hip_vram_budget_gb = 28.0f;
+		exp_fwd.context_len        = 512u;
+		const uint32_t w_ample = resolve_hip_experts(g, big_cfg, exp_fwd);
+		if (w_ample != 6u) /* round(0.35 * 16) = 6 */
+			fail("resolve_hip_experts ample expected 6, got " + std::to_string(w_ample));
+
+		EngineOptions exp_rev_tight = exp_fwd;
+		exp_rev_tight.first_gpu          = GpuChoice::Hip;
+		exp_rev_tight.second_gpu         = GpuChoice::Metal;
+		exp_rev_tight.hip_vram_budget_gb = 1.0f;
+		exp_rev_tight.context_len        = 32768u; /* 16 layers * 512 MB KV >> 0.9 GB trunk budget */
+		const uint32_t w_rev_tight = resolve_hip_experts(g, big_cfg, exp_rev_tight);
+		if (w_rev_tight != big_cfg.n_experts - 1u)
+			fail("resolve_hip_experts rev tight budget expected max offload (" +
+			     std::to_string(big_cfg.n_experts - 1u) + "), got " + std::to_string(w_rev_tight));
+
+		std::printf("[PASS] resolve_split_layer/resolve_hip_experts (fwd=%u/%u rev=%u/%u exp_rev_tight=%u)\n",
+			    sp_fwd, sp_tight_fwd, sp_rev, sp_tight_rev, w_rev_tight);
+	}
+
+	/* 2. CpuRefBackend h_nextn_tokens_ invalidation on embed_tokens after final_norm_and_lm_head */
+	{
+		ScopedFile sf(write_synthetic_qwen35moe(8081u, false));
+		GgufFile g;
+		ModelConfig cfg;
+		if (g.open(sf.path) != 0 || g.parse_model_config(cfg) != 0)
+			fail("h_nextn invalidation GGUF open failed");
+
+		auto cpu = create_cpu_backend();
+		if (cpu->load_model(g, cfg, 0u, cfg.n_layers, true, true) != 0 ||
+		    cpu->alloc_state(32u) != 0)
+			fail("h_nextn invalidation cpu load/alloc failed");
+
+		cinder_metal_ctx_t *mctx = nullptr;
+		if (cinder_metal_ctx_create(&mctx) != 0)
+			fail("cinder_metal_ctx_create failed");
+
+		const size_t elem_bytes = cfg.residual_dim() * sizeof(float);
+		const size_t buf_sz = ((elem_bytes + CINDER_METAL_PAGE_SIZE - 1u) /
+				       CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		void *raw = nullptr;
+		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, buf_sz) != 0 || !raw) {
+			cinder_metal_ctx_destroy(mctx);
+			fail("posix_memalign failed");
+		}
+		cinder_metal_buf_t *sh = nullptr;
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		if (cinder_metal_buf_wrap(mctx, raw, 0u, buf_sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+					  free_raw, nullptr, &sh) != 0) {
+			std::free(raw);
+			cinder_metal_ctx_destroy(mctx);
+			fail("cinder_metal_buf_wrap failed");
+		}
+		cinder_metal_buf_info bi{};
+		cinder_metal_buf_get_info(sh, &bi);
+
+		const int32_t tok_a = 4;
+		const int32_t tok_b = 15;
+		std::vector<float> logits(cfg.vocab_size, 0.0f);
+		if (cpu->embed_tokens(&tok_a, 1u) != 0 ||
+		    cpu->run_layer_range(0u, cfg.n_layers, 0u, 1u) != 0 ||
+		    cpu->final_norm_and_lm_head(1u, true, logits.data()) != 0 ||
+		    cpu->export_mtp_hidden(sh, 0u, 1u, true) != 0) {
+			cinder_metal_buf_destroy(sh);
+			cinder_metal_ctx_destroy(mctx);
+			fail("h_nextn step A failed");
+		}
+		std::vector<float> h_a(cfg.residual_dim());
+		std::memcpy(h_a.data(), bi.cpu_ptr, elem_bytes);
+
+		/* Mutate hidden_ with a different token WITHOUT calling final_norm_and_lm_head */
+		if (cpu->embed_tokens(&tok_b, 1u) != 0 ||
+		    cpu->export_mtp_hidden(sh, 0u, 1u, true) != 0) {
+			cinder_metal_buf_destroy(sh);
+			cinder_metal_ctx_destroy(mctx);
+			fail("h_nextn step B failed");
+		}
+		std::vector<float> h_b(cfg.residual_dim());
+		std::memcpy(h_b.data(), bi.cpu_ptr, elem_bytes);
+
+		if (max_abs_diff(h_a, h_b) < 1e-4f) {
+			cinder_metal_buf_destroy(sh);
+			cinder_metal_ctx_destroy(mctx);
+			fail("CpuRefBackend export_mtp_hidden returned stale h_nextn_ after embed_tokens!");
+		}
+		std::printf("[PASS] CpuRefBackend h_nextn_tokens_ invalidated on hidden mutation\n");
+
+		if (!g_cpu_only) {
+			auto mtl = create_metal_backend(mctx);
+			if (!mtl) {
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("create_metal_backend failed");
+			}
+			ExpertSlice bad_sl{};
+			bad_sl.exp_start = 4u;
+			bad_sl.exp_end   = 2u;
+			if (mtl->load_model(g, cfg, 0u, cfg.n_layers, true, true, bad_sl) != -EINVAL) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend expected -EINVAL for exp_end < exp_start");
+			}
+			ModelConfig dense_cfg = cfg;
+			dense_cfg.n_experts = 0u;
+			ExpertSlice exp_only{};
+			exp_only.experts_only = true;
+			if (mtl->load_model(g, dense_cfg, 0u, cfg.n_layers, false, false, exp_only) != -EINVAL) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend expected -EINVAL for experts_only on non-MoE");
+			}
+			if (mtl->load_model(g, cfg, 0u, cfg.n_layers, true, true) != 0 ||
+			    mtl->alloc_state(32u) != 0 || mtl->embed_tokens(&tok_a, 1u) != 0) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend wire_f32 alignment setup failed");
+			}
+			uint32_t remote_active = 0u;
+			if (mtl->run_layer_split_moe_begin(0u, 0u, 1u, 0u, 2u, sh, 2u, 2048u, true, &remote_active) != -EINVAL ||
+			    mtl->run_moe_experts_from_shared(0u, 1u, sh, 2u, 2048u, 4096u, true) != -EINVAL) {
+				mtl.reset();
+				cinder_metal_buf_destroy(sh);
+				cinder_metal_ctx_destroy(mctx);
+				fail("MetalBackend expected -EINVAL for unaligned wire_f32 MoE offset");
+			}
+			mtl.reset();
+			std::printf("[PASS] MetalBackend slice validation & 4-byte wire_f32 alignment checks\n");
+		}
+
+		cinder_metal_buf_destroy(sh);
+		cinder_metal_ctx_destroy(mctx);
+	}
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1400,6 +2689,9 @@ int main(int argc, char **argv)
 		test_llama_and_qwen2_arches();
 		test_qwen35_hybrid_all_modes();
 		test_hardening_and_telemetry();
+		test_qwen35moe_all_modes();
+		test_qwen4exp_all_modes();
+		test_auto_placement_and_invalidation();
 	} catch (const std::exception &e) {
 		std::fprintf(stderr, "FAIL: %s\n", e.what());
 		return 1;

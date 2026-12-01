@@ -182,7 +182,7 @@ Directly serves `mac_hsa::Connection` (`hsa/src/transport.h`) without duplicatin
 - **Queue submission:** ~`2 µs` fire-and-forget `HSA_QUEUE_KICK` (or ~`6–10 µs` synchronous round-trip), well inside the `37.3 µs` live AQL barrier round-trip measured in Stage 1a.
 - **Weight & activation transfer:** `1.51–1.65 GB/s` via direct SDMA from zero-copy GTT slabs (`~10 ms` per `16 MiB` chunk).
 
-### Stage 2: Zero-Copy Metal ↔ R9700 Fabric (Stage 2a Shipped) & Dual-GPU Engine (Stage 2b.1 Shipped)
+### Stage 2: Zero-Copy Metal ↔ R9700 Fabric (Stage 2a Shipped) & Dual-GPU Engine (Stage 2b.1–2b.2 Shipped)
 
 Stock Apple-signed `TinyGPU.app` allocates DART-pinned `16 KiB`-aligned `MAP_SHARED` `shm_fd` slabs via `CMD_MAP_SYSMEM_FD` (and has no `.dext` `IOSurfaceLookup` RPC). **Stage 2a (shipped)** achieves true zero-copy shared memory between Apple Silicon Metal 4 and R9700 GPUVM with **SIP enabled** and zero changes to `TinyGPU.app` or `cinder_wire` v2 in the **Cinder-allocates → Metal-wraps** direction:
 
@@ -192,9 +192,9 @@ Stock Apple-signed `TinyGPU.app` allocates DART-pinned `16 KiB`-aligned `MAP_SHA
 
 *(The wire protocol also retains `CINDER_OP_IMPORT_IOSURFACE` and `~1 GiB` of DART headroom if future cross-process Metal↔R9700 sharing is added.)*
 
-**Stage 2b.1 (shipped) — Self-Contained Dual-GPU Inference Engine (`cinder-infer`):** Built directly on `libcinder_metal` + Metal 4 + Cinder HIP 7, supporting configurable heterogeneous execution across M5 Ultra (256 GB unified memory @ ~1.2 TB/s) and R9700 (32 GB GDDR6 @ 640 GB/s) over TB5:
-1. **Drafter/Prefill + Target/Decode split** (`prefill-decode` and `speculative` modes — e.g., R9700 fast speculative draft or prefill + M5 Ultra target verification/decode over low-latency `~490 µs` ping-pong handoff).
-2. **Layer split** (`layer-split` mode — pipelined activation streaming over `cinder_metal_ring` at `~2.6 GB/s` overlapped with compute on both GPUs; MoE-expert split follows in Stage 2b.2).
+**Stage 2b.1–2b.2 (shipped) — Self-Contained Dual-GPU Inference Engine (`cinder-infer`):** Built directly on `libcinder_metal` + Metal 4 + Cinder HIP 7, supporting configurable heterogeneous execution across M5 Ultra (256 GB unified memory @ ~1.2 TB/s) and R9700 (32 GB GDDR6 @ 640 GB/s) over TB5:
+1. **Drafter/Prefill + Target/Decode split** (`prefill-decode` and `speculative` modes — external drafter or native embedded/standalone `--draft-mode mtp` with zero-replay `K+1` recurrent DeltaNet/PLE rollback over low-latency zero-copy handoff).
+2. **Layer & MoE-expert split** (`layer-split` with VRAM-aware asymmetric placement and `expert-split` offloading routed MoE experts across the zero-copy `cinder_metal_ring` overlapped with local trunk/shared-expert compute).
 
 ---
 
@@ -213,9 +213,10 @@ Every phase runs on live R9700 hardware with SIP enabled and passes its gate bef
    - **Track 3a (`libamdf`):** Build `libamdf` + `loom-serve` over `libmlg_drm` (`/dev/dri/renderD128` + `/dev/kfd` + `LX_BAR_RW` trap for doorbells/HDP) and verify live Inkling 2 Mini serving on R9700.
    - **Track 3b (`HSA`):** Implement `CINDER_OP_HSA_*` + `transport_cinder.cpp` for `libhsa-runtime64.dylib` and verify HSA agent discovery, SDMA copy, and AQL shader dispatch against live `cinderd`.
    - **Track 3c (`HIP 7`):** Enable `ROCm/hrx-system` `libhrx` (`libamdhip64.dylib` + `hrx-info`) on macOS arm64, add `scripts/cinder-hipcc.sh` + `scripts/fetch-rocm-sysroot.sh` + `build/test_cinder_hip`, and verify live `gfx1201` HSACO execution and unmodified TensorFold HIP 7 model serving on R9700 with SIP enabled.
-4. **Stage 2a & 2b.1 — Zero-Copy Metal 4 ↔ R9700 Fabric (`libcinder_metal`) and Dual-GPU Inference Engine (`cinder-infer`):**
+4. **Stage 2a, 2b.1 & 2b.2 — Zero-Copy Metal 4 ↔ R9700 Fabric (`libcinder_metal`) and Dual-GPU Inference Engine (`cinder-infer`):**
    - **Stage 2a (`libcinder_metal` + `cinder_metal_ring`):** Wrap `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs into zero-copy `MTLBuffer`s (`newBufferWithBytesNoCopy:`) paired with an N-slot coherence-barriered transfer ring for both HIP 7 and HSA backends.
    - **Stage 2b.1 (`engine/` → `build/cinder-infer` + `build/engine/r9700_ops.hsaco`):** Self-contained C++20/ObjC++ GGUF v2/v3 inference engine with zero external ML framework dependencies:
      - **Model & Quantization Support (`engine/gguf.*`, `engine/ggml_dequant.*`, `engine/tokenizer.*`):** `mmap`-backed GGUF parser + GPT-2 byte-level BPE / SentencePiece tokenizer supporting `Qwen3.5` / `Qwen3.6` hybrid Gated DeltaNet + gated Full Attention (`qwen35`) and classic `llama` / `qwen2` / `qwen3` across all 7 GGML types (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`).
      - **Symmetric `ComputeBackend` (`engine/backend.h`):** Implemented identically by `CpuRefBackend` (FP32 offline oracle), `MetalBackend` (Apple Silicon Metal 4 MSL over `libcinder_metal.dylib`, single `MTLCommandBuffer` per layer range), and `HipBackend` (AMD R9700 `gfx1201` Wave32 HIP 7 via `dlopen` `libamdhip64.dylib` + offline-compiled `r9700_ops.hsaco`, strictly async `hipStreamNonBlocking` + `hipEventDisableTiming`, zero PCIe/TB5 atomics).
      - **Dual-GPU Scheduler (`engine/scheduler.*`):** Supports `single-cpu`, `single-metal`, `single-hip`, `layer-split` (4-slot ring pipelined prefill + FP16/FP32 zero-copy decode handoff), `prefill-decode` (4-slot ring hybrid FP16 KV + constant-size Gated DeltaNet state streaming), and `speculative` (cross-GPU drafting + batched verification + exact DeltaNet recurrent state snapshot/rollback).
+   - **Stage 2b.2 (shipped):** Multi-shard GGUF (`split.count`), 11 GGML quants (`+Q4_0`/`Q5_0`/`Q5_1`/`IQ4_NL`), `qwen35moe` (routed top-K + shared expert + embedded `nextn` MTP), `qwen4exp` (`mHC` 4-stream + `QSA` sparse indexer + lazy host-mmap `PLE` `IQ4_NL` + `Q5_1` MoE + standalone/embedded MTP), heterogeneous `expert-split` (`--mode expert-split`), VRAM-aware asymmetric `layer-split` (`--hip-vram-budget-gb`), zero-replay `K+1` per-token recurrent state ring (DeltaNet + PLE), native `--draft-mode mtp` with prompt KV prefill, and vectorized Metal 4 + R9700 `gfx1201` kernels. Verified live on M5 Ultra + R9700 across `Qwen3.5-9B`, `Qwen3.6-35B-A3B` (`131.0 tok/s` native MTP = `+17.6%` vs M5 Ultra solo), and `Qwen3.8-Flash-Next` 177B 4-shard (`60.3 tok/s` standalone MTP = `+29.1%` vs M5 Ultra solo; `61.0 tok/s` `expert-split` prefill = `+47.1%` vs M5 Ultra solo) with `0`-byte DART leak.
