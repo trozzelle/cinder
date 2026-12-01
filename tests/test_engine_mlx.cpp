@@ -10,6 +10,7 @@
 #include "json.h"
 #include "mlx_safetensors.h"
 #include "model_store.h"
+#include "model_weight_manifest.h"
 #include "tokenizer.h"
 
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <random>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -894,10 +896,227 @@ void test_qwen35_fused_mlx_projections()
 #endif
 }
 
+class FakeManifestStore final : public ModelStore {
+public:
+	struct Entry {
+		TensorView           tv{};
+		std::vector<uint8_t> bytes;
+	};
+	std::unordered_map<std::string, Entry> tensors;
+	mutable uint32_t                       materialize_calls = 0u;
+
+	void add_f32(const std::string &name, std::initializer_list<uint64_t> dims, float fill = 1.0f)
+	{
+		Entry e{};
+		e.tv.type  = GgmlType::F32;
+		e.tv.ndims = static_cast<uint32_t>(dims.size());
+		uint64_t n = 1u;
+		uint32_t i = 0u;
+		for (uint64_t d : dims) {
+			e.tv.dims[i++] = d;
+			n *= d;
+		}
+		for (; i < 4u; i++)
+			e.tv.dims[i] = 1u;
+		e.bytes.resize(static_cast<size_t>(n) * sizeof(float));
+		std::vector<float> vals(static_cast<size_t>(n), fill);
+		std::memcpy(e.bytes.data(), vals.data(), e.bytes.size());
+		e.tv.data   = e.bytes.data();
+		e.tv.nbytes = e.bytes.size();
+		tensors[name] = std::move(e);
+		/* Rebind pointer after map move */
+		auto &stored = tensors[name];
+		stored.tv.data = stored.bytes.data();
+	}
+
+	bool   is_open() const override { return true; }
+	size_t file_size() const override { return 0u; }
+	size_t shard_count() const override { return 1u; }
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		auto it = tensors.find(name);
+		return (it != tensors.end()) ? &it->second.tv : nullptr;
+	}
+	void for_each_tensor(
+		const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	{
+		for (const auto &kv : tensors)
+			fn(kv.first, kv.second.tv);
+	}
+	int parse_model_config(ModelConfig &, std::string *) const override { return -ENOTSUP; }
+	int load_tokenizer(Tokenizer &, std::string *) const override { return -ENOTSUP; }
+	int materialize_tensor(const TensorView &tv,
+			       std::vector<uint8_t> &,
+			       const uint8_t **out_ptr,
+			       size_t *out_nbytes,
+			       std::string *) const override
+	{
+		materialize_calls++;
+		*out_ptr    = tv.data;
+		*out_nbytes = tv.nbytes;
+		return 0;
+	}
+};
+
+void test_model_weight_manifest_with_fake_store()
+{
+	/* Hybrid mHC + PLE + QSA + MoE (fused gate_up & fused shexp) + GDN (fused qkvz/ba) + MTP */
+	ModelConfig cfg{};
+	cfg.arch              = ArchKind::Qwen4Exp;
+	cfg.vocab_size        = 32u;
+	cfg.n_layers          = 2u;
+	cfg.d_model           = 16u;
+	cfg.d_ff              = 32u;
+	cfg.n_heads           = 2u;
+	cfg.n_kv_heads        = 1u;
+	cfg.head_dim          = 8u;
+	cfg.tied_embeddings   = true;
+	cfg.hc_mult           = 2u;
+	cfg.hc_low_rank       = 4u;
+	cfg.ssm_key_heads     = 1u;
+	cfg.ssm_val_heads     = 2u;
+	cfg.ssm_key_dim       = 8u;
+	cfg.ssm_val_dim       = 8u;
+	cfg.ssm_conv_kernel   = 3u;
+	cfg.ssm_qkv_dim       = 2u * 8u + 16u; /* 32 */
+	cfg.ssm_inner_dim     = 16u;
+	cfg.n_experts         = 4u;
+	cfg.n_experts_used    = 2u;
+	cfg.d_ff_expert       = 8u;
+	cfg.d_ff_shared       = 8u;
+	cfg.has_shared_expert = true;
+	cfg.ple_layers        = {0u};
+	cfg.ple_n_heads       = 2u;
+	cfg.ple_head_dim      = 4u;
+	cfg.ple_conv_kernel   = 2u;
+	cfg.ple_ngram_size    = 2u;
+	cfg.indexer_n_heads   = 2u;
+	cfg.indexer_head_dim  = 4u;
+	cfg.compress_ratios   = {4u, 0u};
+	cfg.layer_kinds       = {LayerKind::FullAttention, LayerKind::LinearAttention};
+
+	const uint64_t D = cfg.d_model;        /* 16 */
+	const uint64_t R = cfg.residual_dim(); /* 32 */
+
+	FakeManifestStore st;
+	st.add_f32("token_embd.weight", {D, cfg.vocab_size});
+	/* Use hc_head_ alias (not output_hc_) */
+	st.add_f32("hc_head_norm.weight", {R});
+	st.add_f32("hc_head_down.weight", {R, cfg.hc_low_rank});
+	st.add_f32("hc_head_up.weight", {cfg.hc_low_rank, R});
+	/* Use per_layer_tok_embd alias + scalar scale */
+	st.add_f32("per_layer_tok_embd.weight", {cfg.ple_head_dim, 64u});
+	st.add_f32("per_layer_tok_embd.scale", {1u}, 2.5f);
+
+	/* Layer 0: FullAttention + fused mHC + PLE aliases + QSA aliases + fused MoE & fused shared expert */
+	st.add_f32("blk.0.hc_attn_norm.weight", {R});
+	st.add_f32("blk.0.hc_attn_down_inject.weight", {R, cfg.hc_low_rank + cfg.hc_mult});
+	st.add_f32("blk.0.hc_attn_up.weight", {cfg.hc_low_rank, R});
+	st.add_f32("blk.0.hc_ffn_norm.weight", {R});
+	st.add_f32("blk.0.hc_ffn_down_inject.weight", {R, cfg.hc_low_rank + cfg.hc_mult});
+	st.add_f32("blk.0.hc_ffn_up.weight", {cfg.hc_low_rank, R});
+	st.add_f32("blk.0.ple_k.weight", {8u, R});
+	st.add_f32("blk.0.ple_v.weight", {8u, D});
+	st.add_f32("blk.0.ple_k_norm.weight", {R});
+	st.add_f32("blk.0.ple_norm.weight", {D});
+	st.add_f32("blk.0.ple_conv_norm.weight", {R});
+	st.add_f32("blk.0.ple_conv.weight", {cfg.ple_conv_kernel, R});
+	st.add_f32("blk.0.attn_q.weight", {D, 2u * 16u}); /* output gate */
+	st.add_f32("blk.0.attn_k.weight", {D, 8u});
+	st.add_f32("blk.0.attn_v.weight", {D, 8u});
+	st.add_f32("blk.0.attn_output.weight", {16u, D});
+	st.add_f32("blk.0.index_q.weight", {D, 8u});
+	st.add_f32("blk.0.attn_index_k.weight", {D, 4u});
+	st.add_f32("blk.0.qsa_index_q_norm.weight", {4u});
+	st.add_f32("blk.0.ffn_gate_inp.weight", {D, cfg.n_experts});
+	st.add_f32("blk.0.ffn_gate_up_exps.weight", {D, 2u * cfg.d_ff_expert, cfg.n_experts});
+	st.add_f32("blk.0.ffn_down_exps.weight", {cfg.d_ff_expert, D, cfg.n_experts});
+	st.add_f32("blk.0.ffn_gate_up_shexp.weight", {D, 2u * cfg.d_ff_shared});
+	st.add_f32("blk.0.ffn_down_shexp.weight", {cfg.d_ff_shared, D});
+
+	/* Layer 1: LinearAttention (fused qkvz + fused ba) + post_attention_norm fallback + dense FFN */
+	st.add_f32("blk.1.attn_norm.weight", {D});
+	st.add_f32("blk.1.post_attention_norm.weight", {D});
+	st.add_f32("blk.1.attn_qkvz.weight", {D, cfg.ssm_qkv_dim + cfg.ssm_inner_dim});
+	st.add_f32("blk.1.ssm_ba.weight", {D, 2u * cfg.ssm_val_heads});
+	st.add_f32("blk.1.ssm_dt.bias", {cfg.ssm_val_heads});
+	st.add_f32("blk.1.ssm_a", {cfg.ssm_val_heads});
+	st.add_f32("blk.1.ssm_conv1d.weight", {cfg.ssm_conv_kernel, cfg.ssm_qkv_dim});
+	st.add_f32("blk.1.ssm_norm.weight", {cfg.ssm_val_dim});
+	st.add_f32("blk.1.ssm_out.weight", {cfg.ssm_inner_dim, D});
+	st.add_f32("blk.1.ffn_gate.weight", {D, cfg.d_ff});
+	st.add_f32("blk.1.ffn_up.weight", {D, cfg.d_ff});
+	st.add_f32("blk.1.ffn_down.weight", {cfg.d_ff, D});
+
+	/* MTP block via nextn./mtp. fallback aliases */
+	st.add_f32("mtp.eh_proj.weight", {2u * D, D});
+	st.add_f32("nextn.enorm.weight", {D});
+	st.add_f32("mtp.hnorm.weight", {D});
+	st.add_f32("mtp.shared_head_norm.weight", {D});
+	st.add_f32("nextn.attn_norm.weight", {D});
+	st.add_f32("nextn.ffn_norm.weight", {D});
+	st.add_f32("nextn.attn_q.weight", {D, 16u});
+	st.add_f32("nextn.attn_k.weight", {D, 8u});
+	st.add_f32("nextn.attn_v.weight", {D, 8u});
+	st.add_f32("nextn.attn_output.weight", {16u, D});
+	st.add_f32("nextn.ffn_gate.weight", {D, cfg.d_ff});
+	st.add_f32("nextn.ffn_up.weight", {D, cfg.d_ff});
+	st.add_f32("nextn.ffn_down.weight", {cfg.d_ff, D});
+
+	WeightLoadPlan plan{0u, 2u, true, true, ExpertSlice{0u, 4u, false, true}};
+	ModelWeightManifest mf{};
+	CHECK(resolve_model_weights(st, cfg, plan, mf) == 0, "full manifest resolve");
+	CHECK(st.materialize_calls == 1u, "only 1-float ple_scale may be materialized during resolve");
+	CHECK(mf.tied_lm_head && mf.lm_head == mf.token_embd, "tied_embeddings resolved");
+	CHECK(mf.hc_head.valid && !mf.hc_head.is_fused, "hc_head alias resolved");
+	CHECK(mf.has_ple_table && std::fabs(mf.ple_table_scale - 2.5f) < 1e-6f, "PLE table alias & scale");
+	CHECK(mf.layers[0].hc_attn.valid && mf.layers[0].hc_attn.is_fused, "fused mHC resolved");
+	CHECK(mf.layers[0].ple.present && mf.layers[0].ple.key_streams == 2u &&
+	      mf.layers[0].ple.key_norm_per_stream && !mf.layers[0].ple.hidden_norm_per_stream,
+	      "PLE aliases & stream flags");
+	CHECK(mf.layers[0].full_attn.has_output_gate && mf.layers[0].full_attn.qsa.present &&
+	      mf.layers[0].full_attn.qsa.kpool == 4u && mf.min_qsa_kpool == 4u,
+	      "QSA aliases & output gate");
+	CHECK(mf.layers[0].moe.present && mf.layers[0].moe.fused_gate_up &&
+	      mf.layers[0].moe.has_shared_expert && mf.layers[0].moe.shared_fused_gate_up,
+	      "fused MoE & fused shared expert");
+	CHECK(mf.layers[1].linear_attn.fused_qkvz && mf.layers[1].linear_attn.fused_ba &&
+	      mf.layers[1].ffn_norm != nullptr, "GDN fused qkvz/ba + post_attention_norm fallback");
+	CHECK(mf.mtp.present && mf.mtp.eh_proj != nullptr && mf.mtp.shared_head_norm != nullptr,
+	      "MTP alias fallback resolved");
+
+	/* Experts-only slice on layer 0 succeeds with router == nullptr and zero materialization */
+	st.materialize_calls = 0u;
+	WeightLoadPlan exp_plan{0u, 1u, false, false, ExpertSlice{1u, 3u, true, false}};
+	ModelWeightManifest exp_mf{};
+	CHECK(resolve_model_weights(st, cfg, exp_plan, exp_mf) == 0, "experts_only manifest resolve");
+	CHECK(st.materialize_calls == 0u, "experts_only must not materialize anything");
+	CHECK(exp_mf.experts_only && exp_mf.layers[0].moe.present &&
+	      exp_mf.layers[0].moe.router == nullptr &&
+	      exp_mf.layers[0].moe.exp_start == 1u && exp_mf.layers[0].moe.exp_end == 3u,
+	      "experts_only bounds & null router");
+
+	/* Error contracts: bad attention bias length (-EINVAL) and missing required tensor (-ENOENT) */
+	st.add_f32("blk.0.attn_k.bias", {7u}); /* wrong: expected 8 */
+	CHECK(resolve_model_weights(st, cfg, plan, mf) == -EINVAL,
+	      "mismatched attn_k.bias length must return -EINVAL");
+	st.tensors.erase("blk.0.attn_k.bias");
+	st.tensors.erase("blk.0.attn_index_k.weight"); /* partial QSA -> -ENOENT */
+	CHECK(resolve_model_weights(st, cfg, plan, mf) == -ENOENT,
+	      "partial QSA (idx_q without idx_k) must return -ENOENT");
+	st.add_f32("blk.0.attn_index_k.weight", {D, 4u});
+	st.tensors.erase("token_embd.weight");
+	CHECK(resolve_model_weights(st, cfg, plan, mf) == -ENOENT,
+	      "missing token_embd.weight must return -ENOENT");
+
+	std::printf("[PASS] model_weight_manifest_with_fake_store (0 GPUs, aliases/fused/experts-only/errors ok)\n");
+}
+
 } /* namespace */
 
 int main()
 {
+	test_model_weight_manifest_with_fake_store();
 	test_corrupt_and_tokenizer();
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 32u,  "BF16", false, false);
 	test_qwen3_all_mlx_quants_and_mixed_bit(4u, 64u,  "BF16", true,  true);

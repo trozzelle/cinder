@@ -1,0 +1,222 @@
+/*
+ * Cinder: engine/model_weight_manifest.h
+ *
+ * Zero-GPU-dependency weight resolution and validation module between
+ * ModelStore (GGUF / MLX safetensors) and ComputeBackend adapters
+ * (CpuRefBackend, MetalBackend, HipBackend).
+ *
+ * Resolves all tensor alias fallbacks, fused-vs-split tensor layouts
+ * (mHC down_inject, GDN attn_qkvz / ssm_ba, MoE gate_up_exps / gate_up_shexp),
+ * shape/type invariants, and derived layer/MTP metadata in one place without
+ * copying or materializing multi-GB weight buffers.
+ */
+#ifndef CINDER_ENGINE_MODEL_WEIGHT_MANIFEST_H
+#define CINDER_ENGINE_MODEL_WEIGHT_MANIFEST_H
+
+#include "model_config.h"
+#include "model_store.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace cinder {
+
+struct WeightLoadPlan {
+	uint32_t    layer_start = 0u;
+	uint32_t    layer_end   = 0u;
+	bool        load_embed  = false;
+	bool        load_head   = false;
+	ExpertSlice slice{};
+};
+
+struct MhcWeightManifest {
+	bool              valid       = false;
+	bool              is_fused    = false;
+	bool              has_inject  = false;
+	uint32_t          low_rank    = 0u;
+	const TensorView *norm        = nullptr;
+	const TensorView *down_inject = nullptr; /* when is_fused */
+	const TensorView *down        = nullptr; /* when !is_fused */
+	const TensorView *inject      = nullptr; /* when !is_fused && has_inject */
+	const TensorView *up          = nullptr;
+};
+
+struct PleLayerWeightManifest {
+	bool              present                = false;
+	uint32_t          ple_layer_idx          = 0u;
+	uint32_t          key_streams            = 1u;
+	uint32_t          conv_streams           = 1u;
+	bool              key_norm_per_stream    = false;
+	bool              hidden_norm_per_stream = false;
+	bool              conv_norm_per_stream   = false;
+	const TensorView *key                    = nullptr;
+	const TensorView *value                  = nullptr;
+	const TensorView *key_norm               = nullptr;
+	const TensorView *hidden_norm            = nullptr;
+	const TensorView *conv_norm              = nullptr;
+	const TensorView *conv1d                 = nullptr;
+};
+
+struct QsaWeightManifest {
+	bool              present    = false;
+	uint32_t          kpool      = 0u;
+	const TensorView *idx_q      = nullptr;
+	const TensorView *idx_k      = nullptr;
+	const TensorView *idx_q_norm = nullptr;
+	const TensorView *idx_k_norm = nullptr;
+};
+
+struct FullAttnWeightManifest {
+	bool              has_output_gate = false;
+	const TensorView *q               = nullptr;
+	const TensorView *k               = nullptr;
+	const TensorView *v               = nullptr;
+	const TensorView *output          = nullptr;
+	const TensorView *q_bias          = nullptr;
+	const TensorView *k_bias          = nullptr;
+	const TensorView *v_bias          = nullptr;
+	const TensorView *output_bias     = nullptr;
+	const TensorView *q_norm          = nullptr;
+	const TensorView *k_norm          = nullptr;
+	QsaWeightManifest qsa;
+};
+
+struct LinearAttnWeightManifest {
+	bool              fused_qkvz = false;
+	bool              fused_ba   = false;
+	const TensorView *qkvz       = nullptr;
+	const TensorView *qkv        = nullptr;
+	const TensorView *gate       = nullptr;
+	const TensorView *ba         = nullptr;
+	const TensorView *alpha      = nullptr;
+	const TensorView *beta       = nullptr;
+	const TensorView *dt_bias    = nullptr;
+	const TensorView *ssm_a      = nullptr;
+	const TensorView *conv1d     = nullptr;
+	const TensorView *norm       = nullptr;
+	const TensorView *out        = nullptr;
+};
+
+struct MoeWeightManifest {
+	bool              present              = false;
+	bool              fused_gate_up        = false;
+	uint32_t          exp_start            = 0u;
+	uint32_t          exp_end              = 0u;
+	uint32_t          d_ff_expert          = 0u;
+	const TensorView *router               = nullptr; /* null when experts_only */
+	const TensorView *gate_up_exps         = nullptr;
+	const TensorView *gate_exps            = nullptr;
+	const TensorView *up_exps              = nullptr;
+	const TensorView *down_exps            = nullptr;
+	bool              has_shared_expert    = false;
+	bool              shared_fused_gate_up = false;
+	uint32_t          d_ff_shared          = 0u;
+	const TensorView *shared_gate_up       = nullptr;
+	const TensorView *shared_gate          = nullptr;
+	const TensorView *shared_up            = nullptr;
+	const TensorView *shared_down          = nullptr;
+	const TensorView *shared_gate_inp      = nullptr;
+};
+
+struct DenseFfnWeightManifest {
+	uint32_t          d_ff = 0u;
+	const TensorView *gate = nullptr;
+	const TensorView *up   = nullptr;
+	const TensorView *down = nullptr;
+};
+
+struct LayerWeightManifest {
+	uint32_t                 layer_index  = 0u;
+	LayerKind                kind         = LayerKind::FullAttention;
+	bool                     experts_only = false;
+	MhcWeightManifest        hc_attn;
+	MhcWeightManifest        hc_ffn;
+	const TensorView        *attn_norm    = nullptr;
+	const TensorView        *ffn_norm     = nullptr;
+	PleLayerWeightManifest   ple;
+	FullAttnWeightManifest   full_attn;
+	LinearAttnWeightManifest linear_attn;
+	MoeWeightManifest        moe;
+	DenseFfnWeightManifest   dense_ffn;
+};
+
+struct MtpWeightManifest {
+	bool                present          = false;
+	uint32_t            enorm_dim        = 0u;
+	uint32_t            hnorm_dim        = 0u;
+	const TensorView   *eh_proj          = nullptr;
+	const TensorView   *enorm            = nullptr;
+	const TensorView   *hnorm            = nullptr;
+	const TensorView   *shared_head_norm = nullptr;
+	MhcWeightManifest   hc_head;
+	LayerWeightManifest layer;
+};
+
+struct ModelWeightManifest {
+	bool              experts_only        = false;
+	bool              has_embed           = false;
+	bool              has_head            = false;
+	bool              tied_lm_head        = false;
+	uint32_t          exp_start           = 0u;
+	uint32_t          exp_end             = 0u;
+	const TensorView *token_embd          = nullptr;
+	const TensorView *output_norm         = nullptr;
+	MhcWeightManifest hc_head;
+	const TensorView *lm_head             = nullptr;
+
+	/* Host mmap-backed lazy PLE embedding table */
+	bool              has_ple_table       = false;
+	const TensorView *ple_table           = nullptr;
+	size_t            ple_table_row_bytes = 0u;
+	float             ple_table_scale     = 1.0f;
+
+	std::vector<LayerWeightManifest> layers;
+	MtpWeightManifest                mtp;
+
+	/* Aggregate summary metadata across loaded layers & MTP */
+	bool     has_any_full    = false;
+	bool     has_any_linear  = false;
+	bool     has_any_gate    = false;
+	bool     has_any_moe     = false;
+	bool     has_any_shexp   = false;
+	bool     has_any_qsa     = false;
+	bool     has_any_ple     = false;
+	uint32_t max_hc_low_rank = 0u;
+	uint32_t min_qsa_kpool   = 0u;
+	uint32_t max_d_ff        = 0u;
+	uint32_t max_d_ff_shared = 0u;
+};
+
+/*
+ * Resolve and validate every weight TensorView required by `plan` from `store`
+ * and `cfg`. Never materializes multi-GB matrix/expert buffers (only reads tiny
+ * 1-element scalar `per_layer_token_embd.scale` if present).
+ *
+ * Returns 0 on success, -ENOENT for missing required tensors, or -EINVAL for
+ * invalid shapes/types/slices.
+ */
+int resolve_model_weights(const ModelStore &store,
+			  const ModelConfig &cfg,
+			  const WeightLoadPlan &plan,
+			  ModelWeightManifest &out);
+
+/* Shared zero-copy matrix row slice helper for already-materialized TensorViews. */
+TensorView slice_matrix_rows(const TensorView &mat, uint64_t row_off, uint64_t n_rows);
+
+/* Shared ModelStore host F32 / Conv1D readers. */
+int load_tensor_f32_from_store(const ModelStore *store,
+			       const TensorView *tv,
+			       std::vector<uint8_t> &scratch,
+			       std::vector<float> &out);
+
+int load_conv1d_f32_from_store(const ModelStore *store,
+			       const TensorView *conv,
+			       uint32_t conv_k,
+			       uint32_t channels,
+			       std::vector<uint8_t> &scratch,
+			       std::vector<float> &out);
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_MODEL_WEIGHT_MANIFEST_H */

@@ -78,6 +78,10 @@ _Avoid_: llama.cpp wrapper, runtime fork
 The format-agnostic engine seam (`engine/model_store.h`) implemented by `GgufFile` (multi-shard GGUF) and `MlxSafetensorsStore` (single/multi-shard MLX Affine safetensors + HF `tokenizer.json`), providing canonical GGML-named `TensorView`s and streaming `materialize_tensor()` uploads directly to CPU, Metal 4, and R9700 HIP 7 backends.
 _Avoid_: Weight loader helper, format wrapper
 
+**ModelWeightManifest**:
+The zero-GPU-dependency weight resolution and validation module (`engine/model_weight_manifest.h/.cpp`) sitting between `ModelStore` and the `ComputeBackend` adapters (`CpuRefBackend`, `MetalBackend`, `HipBackend`). Resolves all tensor alias fallbacks, fused-vs-split tensor layouts (mHC `down_inject`, Gated DeltaNet `attn_qkvz`/`ssm_ba`, MoE `ffn_gate_up_exps`/`ffn_gate_up_shexp`), shape/type invariants, and derived layer/MTP metadata into a zero-copy `ModelWeightManifest` descriptor tree without materializing multi-GB weight buffers.
+_Avoid_: Weight parser helper, loader glue
+
 **KvBlockPool**:
 The Stage 2b.4 zero-GPU-dependency paged KV allocator (`engine/kv_block_pool.h/.cpp`, `block_size = 16`) owned by `BackendStateCoordinator` across `CpuRefBackend`, `MetalBackend`, and `HipBackend`. Allocates head-major `[num_blocks, n_kv_heads, 16, row_bytes]` KV pools supporting independent `F16`/`Q8_0`/`Q4_0` K/V quantization (`--kv-type`, `--kv-type-k`, `--kv-type-v`, `--kv-pool-tokens`), content-addressed SplitMix64 full-block Copy-on-Write (CoW) prefix sharing with exact 16-token verification, O(1) intrusive warm-block LRU eviction, atomic multi-slot `reserve_batch_kv_blocks()` (`-ENOSPC` with zero partial mutation), and per-slot dirty ranges for minimal GPU block-table sync.
 _Avoid_: Paged buffer hack, KV arena
