@@ -1382,7 +1382,7 @@ void test_base_contract_defaults()
 	/* validate_state_snapshot_header MTP & prefix-truncation edge cases */
 	{
 		StateSnapshot s;
-		StateSnapshotHeader in_hdr{kSnapMagicCpu, 1u, 0u, 2u, 40u, 39u, 1u, 0u};
+		StateSnapshotHeader in_hdr{kSnapMagicCpu, 2u, 0u, 2u, 40u, 39u, 1u, 0u, 0u, 0u};
 		s.payload.resize(sizeof(in_hdr));
 		std::memcpy(s.payload.data(), &in_hdr, sizeof(in_hdr));
 
@@ -1398,14 +1398,14 @@ void test_base_contract_defaults()
 		      copy_seq == 16u && mtp_copy == 15u,
 		      "vsh truncated restore with hdr.mtp_seq_len > max_seq_len must succeed when mtp_copy <= max_seq_len");
 		/* Non-zero slot restore (restore_mtp=false) skips MTP even when hdr.mtp_seq_len > max_seq_len */
-		StateSnapshotHeader in_hdr2{kSnapMagicCpu, 1u, 0u, 2u, 12u, 40u, 1u, 0u};
+		StateSnapshotHeader in_hdr2{kSnapMagicCpu, 2u, 0u, 2u, 12u, 40u, 1u, 0u, 0u, 0u};
 		std::memcpy(s.payload.data(), &in_hdr2, sizeof(in_hdr2));
 		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
 						     32u, 0u, out_hdr, copy_seq, mtp_copy, false) == 0 &&
 		      copy_seq == 12u && mtp_copy == 0u,
 		      "vsh slot > 0 restore must skip MTP when hdr.mtp_seq_len > max_seq_len");
 		/* MTP-only snapshot with hdr.mtp_seq_len=40 > max_seq_len=32: fails on slot 0, succeeds on slot > 0 only when restore_seq_len==0 */
-		StateSnapshotHeader in_hdr3{kSnapMagicCpu, 1u, 0u, 2u, 0u, 40u, 1u, 0u};
+		StateSnapshotHeader in_hdr3{kSnapMagicCpu, 2u, 0u, 2u, 0u, 40u, 1u, 0u, 0u, 0u};
 		std::memcpy(s.payload.data(), &in_hdr3, sizeof(in_hdr3));
 		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
 						     32u, 0u, out_hdr, copy_seq, mtp_copy, true) == -EINVAL,

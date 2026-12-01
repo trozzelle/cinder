@@ -1486,9 +1486,9 @@ public:
 		out.seq_len     = seq_len;
 		out.mtp_seq_len = eff_mtp_seq;
 
-		StateSnapshotHeader hdr{kSnapMagicHip, 1u, layer_start_, layer_end_,
+		StateSnapshotHeader hdr{kSnapMagicHip, 2u, layer_start_, layer_end_,
 					seq_len, out.mtp_seq_len, mtp_.loaded ? 1u : 0u,
-					experts_only_ ? 1u : 0u};
+					experts_only_ ? 1u : 0u, 0u, 0u};
 
 		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 		size_t total_bytes = sizeof(hdr);
@@ -1586,8 +1586,11 @@ public:
 
 	int restore_state_snapshot_slot(uint32_t slot_id,
 					const StateSnapshot &snap,
-					uint32_t restore_seq_len = 0u) override
+					uint32_t restore_seq_len = 0u,
+					uint32_t skip_kv_blocks = 0u) override
 	{
+		if (skip_kv_blocks > 0u)
+			return -ENOSYS;
 		if (slot_id >= max_slots_)
 			return -EINVAL;
 		if (!experts_only_ && states_.size() != layers_.size())

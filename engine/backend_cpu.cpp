@@ -1319,9 +1319,9 @@ public:
 		out.seq_len     = seq_len;
 		out.mtp_seq_len = eff_mtp;
 
-		StateSnapshotHeader hdr{kSnapMagicCpu, 1u, layer_start_, layer_end_,
+		StateSnapshotHeader hdr{kSnapMagicCpu, 2u, layer_start_, layer_end_,
 					seq_len, out.mtp_seq_len, has_mtp_ ? 1u : 0u,
-					experts_only_ ? 1u : 0u};
+					experts_only_ ? 1u : 0u, 0u, 0u};
 
 		auto append_bytes = [&](const void *p, size_t n) {
 			if (n == 0u)
@@ -1380,8 +1380,11 @@ public:
 
 	int restore_state_snapshot_slot(uint32_t slot_id,
 					const StateSnapshot &snap,
-					uint32_t restore_seq_len = 0u) override
+					uint32_t restore_seq_len = 0u,
+					uint32_t skip_kv_blocks = 0u) override
 	{
+		if (skip_kv_blocks > 0u)
+			return -ENOSYS;
 		if (slot_id >= slot_states_.size())
 			return -EINVAL;
 		if (!experts_only_ && slot_states_[slot_id].size() != layers_.size())
