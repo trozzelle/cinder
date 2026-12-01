@@ -134,7 +134,8 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 					  uint32_t restore_seq_len,
 					  StateSnapshotHeader &hdr_out,
 					  uint32_t &copy_seq_out,
-					  uint32_t &mtp_copy_out)
+					  uint32_t &mtp_copy_out,
+					  bool restore_mtp = true)
 {
 	copy_seq_out = 0u;
 	mtp_copy_out = 0u;
@@ -161,18 +162,18 @@ inline int validate_state_snapshot_header(const StateSnapshot &snap,
 		copy_seq = (restore_seq_len > 0u) ? restore_seq_len : hdr.seq_len;
 		if (copy_seq < hdr.seq_len && has_owned_recurrent)
 			return -EINVAL;
-		if (has_mtp && hdr.mtp_seq_len > 0u)
+		if (has_mtp && restore_mtp && hdr.mtp_seq_len > 0u)
 			mtp_copy = std::min(hdr.mtp_seq_len, copy_seq > 0u ? (copy_seq - 1u) : 0u);
 	} else if (has_mtp && hdr.mtp_seq_len > 0u) {
 		const uint32_t want_mtp = (restore_seq_len > 0u) ? (restore_seq_len - 1u) : hdr.mtp_seq_len;
 		if (want_mtp > hdr.mtp_seq_len)
 			return -EINVAL;
-		mtp_copy = want_mtp;
+		mtp_copy = restore_mtp ? want_mtp : 0u;
 	} else if (restore_seq_len > 0u) {
 		return -EINVAL;
 	}
 
-	if (copy_seq > max_seq_len || mtp_copy > max_seq_len || hdr.mtp_seq_len > max_seq_len)
+	if (copy_seq > max_seq_len || mtp_copy > max_seq_len)
 		return -EINVAL;
 
 	copy_seq_out = copy_seq;
@@ -414,11 +415,13 @@ public:
 	 *   1. primary_->run_layer_split_moe_begin(): runs attention/GDN + pre-FFN norm/mHC +
 	 *      router top-K. If any active expert falls in [remote_exp_start, remote_exp_end),
 	 *      writes normalized FFN input to shared@in_offset and MoeRouteHeader+ids+weights
-	 *      to shared@route_offset, setting *out_remote_active > 0.
+	 *      to shared@route_offset, setting *out_remote_active > 0. On dense layers
+	 *      (!is_moe), skips routing/shared writes, sets *out_remote_active = 0, and returns 0.
 	 *   2. In parallel:
 	 *      - secondary_->run_moe_experts_from_shared(): reads shared@in_offset & route_offset,
 	 *        executes its local [exp_start, exp_end) experts, writes partial sum to out_offset.
-	 *      - primary_->run_layer_split_moe_local(): executes primary_'s local experts + shared expert.
+	 *      - primary_->run_layer_split_moe_local(): executes primary_'s local experts + shared
+	 *        expert (or dense SwiGLU FFN on dense layers).
 	 *   3. primary_->run_layer_split_moe_finish(): accumulates shared@out_offset (if has_remote)
 	 *      and applies residual / hc_combine.
 	 *

@@ -416,10 +416,18 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed)
 		}
 	}
 
-	std::string path = "/tmp/cinder_batch_test_" + a + "_" +
-			   std::to_string(seed) + "_" + std::to_string(getpid()) + ".gguf";
-	if (!w.write(path))
+	std::string tmpl = "/tmp/cinder_batch_test_" + a + "_XXXXXX";
+	std::vector<char> path_buf(tmpl.begin(), tmpl.end());
+	path_buf.push_back('\0');
+	int fd = ::mkstemp(path_buf.data());
+	if (fd < 0)
 		std::abort();
+	::close(fd);
+	std::string path(path_buf.data());
+	if (!w.write(path)) {
+		::unlink(path.c_str());
+		std::abort();
+	}
 	return path;
 }
 
@@ -772,8 +780,21 @@ void test_cpu_qwen4exp_snapshot_and_chunked_prefill()
 
 	const uint32_t V = cfg.vocab_size;
 	auto be = create_cpu_backend();
-	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
-	      be->alloc_state_slots(64u, 3u) == 0 && be->max_slots() == 3u, "q4e init");
+	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0, "q4e init load");
+
+	/* Pre-alloc checks on PLE model: set_ple_tokens_{slot,batched} must reject before alloc_state* */
+	const int32_t pre_tok[1] = {3};
+	const BatchItem pre_item[1] = {{0u, 0u}};
+	CHECK(be->set_ple_tokens_slot(0u, pre_tok, 0u, 1u) == -EINVAL,
+	      "PLE set_ple_tokens_slot before alloc_state must fail");
+	CHECK(be->set_ple_tokens_batched(pre_item, pre_tok, 1u) == -EINVAL,
+	      "PLE set_ple_tokens_batched before alloc_state must fail");
+
+	CHECK(be->alloc_state_slots(64u, 3u) == 0 && be->max_slots() == 3u, "q4e init alloc");
+
+	/* pos = UINT32_MAX overflow guard on set_ple_tokens_slot */
+	CHECK(be->set_ple_tokens_slot(0u, pre_tok, UINT32_MAX, 1u) == -EINVAL,
+	      "set_ple_tokens_slot pos=UINT32_MAX overflow must fail");
 
 	/* 1. Multi-slot StateSnapshot isolation on Qwen4Exp (QSA kpool rebuild + PLE conv/history) */
 	const std::vector<int32_t> p0 = {3, 7, 11, 15, 19};         /* len 5 > idx_topk(2) -> QSA active */
@@ -893,11 +914,92 @@ void test_cpu_negative_and_recurrent_history_isolation()
 	auto be = create_cpu_backend();
 	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0, "load");
 
+	/* Pre-alloc export/import must return -EINVAL without dereferencing empty slot_states_ */
+	ScopedSharedBuf sh;
+	CHECK(sh.init(65536u), "neg shared init");
+	CHECK(be->export_layer_state(0u, 0u, 1u, sh.buf(), 0u) == -EINVAL,
+	      "export_layer_state before alloc_state must fail");
+	CHECK(be->import_layer_state(0u, 0u, 1u, sh.buf(), 0u) == -EINVAL,
+	      "import_layer_state before alloc_state must fail");
+
 	/* Bounds & contract checks */
 	CHECK(be->alloc_state_slots(0u, 1u) == -EINVAL, "max_seq_len==0 must fail");
 	CHECK(be->alloc_state_slots(64u, 0u) == -EINVAL, "0 slots must fail");
 	CHECK(be->alloc_state_slots(64u, kMaxBatchSlots + 1u) == -EINVAL, ">max slots must fail");
 	CHECK(be->alloc_state_slots(64u, 3u) == 0 && be->max_slots() == 3u, "3 slots alloc");
+
+	/* Unsigned 32-bit pos + n_tokens overflow checks (UINT32_MAX + 1 wraps to 0) */
+	const int32_t ovf_tok[1] = {3};
+	CHECK(be->embed_tokens(ovf_tok, 1u) == 0, "embed 1 for overflow checks");
+	CHECK(be->run_layer_range_slot(0u, cfg.n_layers, 0u, UINT32_MAX, 1u) == -EINVAL,
+	      "run_layer_range_slot pos=UINT32_MAX overflow must fail");
+	uint32_t ovf_rem = 5u;
+	CHECK(be->run_layer_split_moe_begin_slot(
+		      0u, 0u, UINT32_MAX, 1u, 0u, 0u, sh.buf(), 0u, 4096u, true, &ovf_rem) == -EINVAL &&
+	      ovf_rem == 0u,
+	      "run_layer_split_moe_begin_slot pos=UINT32_MAX overflow must fail");
+	CHECK(be->export_layer_state(1u, UINT32_MAX, 1u, sh.buf(), 0u) == -EINVAL,
+	      "export_layer_state pos=UINT32_MAX overflow must fail");
+	CHECK(be->import_layer_state(1u, UINT32_MAX, 1u, sh.buf(), 0u) == -EINVAL,
+	      "import_layer_state pos=UINT32_MAX overflow must fail");
+
+	/* Dense-layer (!lw.is_moe) split-MoE alignment with Metal/HIP: returns 0, remote_active==0, matches monolithic */
+	{
+		auto ref_dense = create_cpu_backend();
+		CHECK(ref_dense->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_dense->alloc_state_slots(64u, 2u) == 0, "dense ref init");
+		be->reset_state();
+		const std::vector<int32_t> dp0 = {3, 7, 11};
+		const std::vector<int32_t> dp1 = {5, 9};
+		CHECK(ref_dense->embed_tokens(dp0.data(), 3u) == 0 &&
+		      ref_dense->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0 &&
+		      ref_dense->embed_tokens(dp1.data(), 2u) == 0 &&
+		      ref_dense->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 2u) == 0,
+		      "dense ref prefill");
+
+		auto run_dense_split_slot = [&](uint32_t sid, const std::vector<int32_t> &toks) {
+			const uint32_t n = static_cast<uint32_t>(toks.size());
+			CHECK(be->embed_tokens(toks.data(), n) == 0, "dense split embed");
+			for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+				uint32_t rem = 9u;
+				CHECK(be->run_layer_split_moe_begin_slot(
+					      l, sid, 0u, n, 0u, 0u, sh.buf(), 0u, 8192u, true, &rem) == 0 &&
+				      rem == 0u, "dense split begin slot must return 0 with rem==0");
+				CHECK(be->run_layer_split_moe_local(l, n) == 0, "dense split local slot");
+				CHECK(be->run_layer_split_moe_finish(l, n, sh.buf(), 16384u, false, true) == 0,
+				      "dense split finish slot");
+			}
+		};
+		run_dense_split_slot(0u, dp0);
+		run_dense_split_slot(1u, dp1);
+
+		const BatchItem d_items[2] = {{1u, 2u}, {0u, 3u}};
+		const int32_t   d_toks[2]  = {14, 18};
+		std::vector<float> ref_lg(2u * cfg.vocab_size, 0.0f);
+		std::vector<float> spl_lg(2u * cfg.vocab_size, 0.0f);
+		CHECK(ref_dense->embed_tokens(d_toks, 2u) == 0 &&
+		      ref_dense->run_layer_range_batched(0u, cfg.n_layers, d_items, 2u) == 0 &&
+		      ref_dense->final_norm_and_lm_head(2u, false, ref_lg.data()) == 0,
+		      "dense ref batched");
+
+		CHECK(be->embed_tokens(d_toks, 2u) == 0, "dense split batched embed");
+		for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+			uint32_t rem = 9u;
+			CHECK(be->run_layer_split_moe_begin_batched(
+				      l, d_items, 2u, 0u, 0u, sh.buf(), 0u, 8192u, true, &rem) == 0 &&
+			      rem == 0u, "dense split begin batched must return 0 with rem==0");
+			CHECK(be->run_layer_split_moe_local(l, 2u) == 0, "dense split local batched");
+			CHECK(be->run_layer_split_moe_finish(l, 2u, sh.buf(), 16384u, false, true) == 0,
+			      "dense split finish batched");
+		}
+		CHECK(be->final_norm_and_lm_head(2u, false, spl_lg.data()) == 0, "dense split head");
+
+		float dense_err = 0.0f;
+		CHECK(compare_logits_finite(ref_lg.data(), spl_lg.data(), 2u * cfg.vocab_size, dense_err),
+		      "non-finite logit in dense split-MoE parity");
+		CHECK(dense_err < 1e-6f, "dense split-MoE diverged from monolithic");
+		be->reset_state();
+	}
 
 	/* n_items == 0 no-op checks */
 	CHECK(be->set_ple_tokens_batched(nullptr, nullptr, 0u) == 0, "set_ple batched n==0 no-op");
@@ -1097,7 +1199,121 @@ void test_base_contract_defaults()
 	      "vbi max_slots>kMaxBatchSlots");
 	CHECK(validate_batch_items(s0, 1u, 4u, 7u, true) == -EINVAL, "vbi pos >= max_seq_len");
 
+	/* validate_state_snapshot_header MTP & prefix-truncation edge cases */
+	{
+		StateSnapshot s;
+		StateSnapshotHeader in_hdr{kSnapMagicCpu, 1u, 0u, 2u, 40u, 39u, 1u, 0u};
+		s.payload.resize(sizeof(in_hdr));
+		std::memcpy(s.payload.data(), &in_hdr, sizeof(in_hdr));
+
+		StateSnapshotHeader out_hdr{};
+		uint32_t copy_seq = 0u, mtp_copy = 0u;
+		/* restore_seq_len > hdr.seq_len must fail */
+		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
+						     64u, 41u, out_hdr, copy_seq, mtp_copy, true) == -EINVAL,
+		      "vsh restore_seq_len > hdr.seq_len must fail");
+		/* Truncated restore on smaller max_seq_len (32) with hdr.mtp_seq_len=39 > 32 must succeed when mtp_copy=15 <= 32 */
+		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
+						     32u, 16u, out_hdr, copy_seq, mtp_copy, true) == 0 &&
+		      copy_seq == 16u && mtp_copy == 15u,
+		      "vsh truncated restore with hdr.mtp_seq_len > max_seq_len must succeed when mtp_copy <= max_seq_len");
+		/* Non-zero slot restore (restore_mtp=false) skips MTP even when hdr.mtp_seq_len > max_seq_len */
+		StateSnapshotHeader in_hdr2{kSnapMagicCpu, 1u, 0u, 2u, 12u, 40u, 1u, 0u};
+		std::memcpy(s.payload.data(), &in_hdr2, sizeof(in_hdr2));
+		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
+						     32u, 0u, out_hdr, copy_seq, mtp_copy, false) == 0 &&
+		      copy_seq == 12u && mtp_copy == 0u,
+		      "vsh slot > 0 restore must skip MTP when hdr.mtp_seq_len > max_seq_len");
+		/* MTP-only snapshot with hdr.mtp_seq_len=40 > max_seq_len=32: fails on slot 0, succeeds on slot > 0 */
+		StateSnapshotHeader in_hdr3{kSnapMagicCpu, 1u, 0u, 2u, 0u, 40u, 1u, 0u};
+		std::memcpy(s.payload.data(), &in_hdr3, sizeof(in_hdr3));
+		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
+						     32u, 0u, out_hdr, copy_seq, mtp_copy, true) == -EINVAL,
+		      "vsh slot 0 MTP-only with mtp_copy > max_seq_len must fail");
+		CHECK(validate_state_snapshot_header(s, kSnapMagicCpu, 0u, 2u, true, false, false,
+						     32u, 0u, out_hdr, copy_seq, mtp_copy, false) == 0 &&
+		      copy_seq == 0u && mtp_copy == 0u,
+		      "vsh slot > 0 MTP-only skips MTP cleanly");
+	}
+
 	std::printf("[PASS] base_contract_defaults_and_validate_batch_items\n");
+}
+
+void test_cpu_snapshot_prefix_truncation_and_nonzero_capture()
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen3, 777u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	const uint32_t V = cfg.vocab_size;
+	auto be = create_cpu_backend();
+	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      be->alloc_state_slots(32u, 3u) == 0, "q3 snap init");
+
+	/* Prefill slot 2 (non-zero!) with 5 tokens, slot 0 with a distinct prompt */
+	const std::vector<int32_t> p2 = {3, 8, 13, 18, 23};
+	const std::vector<int32_t> p0 = {5, 10, 15, 20};
+	CHECK(be->embed_tokens(p2.data(), 5u) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 2u, 0u, 5u) == 0, "q3 prefill slot 2");
+	CHECK(be->embed_tokens(p0.data(), 4u) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "q3 prefill slot 0");
+
+	/* Capture from non-zero slot 2 with oversized mtp_seq_len=999 -> must succeed & ignore mtp_seq_len */
+	StateSnapshot snap2;
+	CHECK(be->capture_state_snapshot_slot(2u, 5u, 999u, snap2) == 0 &&
+	      snap2.seq_len == 5u && snap2.mtp_seq_len == 0u && !snap2.empty(),
+	      "capture from slot > 0 must ignore mtp_seq_len");
+
+	/* restore_seq_len > hdr.seq_len must fail with -EINVAL and not corrupt slot 0 */
+	CHECK(be->restore_state_snapshot_slot(0u, snap2, 6u) == -EINVAL,
+	      "restore_seq_len > hdr.seq_len must fail");
+
+	/* Prefix-truncated restore (restore_seq_len = 3 < hdr.seq_len = 5) into slot 1 */
+	CHECK(be->restore_state_snapshot_slot(1u, snap2, 3u) == 0,
+	      "prefix-truncated restore_seq_len=3 into slot 1 must succeed");
+
+	/* Decode next token on slot 1 (at pos 3) and slot 0 (at pos 4) in one batch */
+	const BatchItem items[2] = {{1u, 3u}, {0u, 4u}};
+	const int32_t   toks[2]  = {27, 31};
+	std::vector<float> got_lg(2u * V, 0.0f);
+	CHECK(be->embed_tokens(toks, 2u) == 0 &&
+	      be->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0 &&
+	      be->final_norm_and_lm_head(2u, false, got_lg.data()) == 0, "q3 trunc batch dec");
+
+	/* Compare slot 1 against fresh 3-token prefix + token 27, and slot 0 against fresh p0 + token 31 */
+	auto ref = create_cpu_backend();
+	CHECK(ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref->alloc_state(32u) == 0, "q3 ref init");
+
+	std::vector<float> ref1_lg(V, 0.0f);
+	CHECK(ref->embed_tokens(p2.data(), 3u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 0u, 3u) == 0 &&
+	      ref->embed_tokens(&toks[0], 1u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 3u, 1u) == 0 &&
+	      ref->final_norm_and_lm_head(1u, true, ref1_lg.data()) == 0, "q3 ref1");
+
+	ref->reset_state();
+	std::vector<float> ref0_lg(V, 0.0f);
+	CHECK(ref->embed_tokens(p0.data(), 4u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 0u, 4u) == 0 &&
+	      ref->embed_tokens(&toks[1], 1u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 4u, 1u) == 0 &&
+	      ref->final_norm_and_lm_head(1u, true, ref0_lg.data()) == 0, "q3 ref0");
+
+	float err_trunc = 0.0f;
+	float err_s0    = 0.0f;
+	CHECK(compare_logits_finite(got_lg.data(), ref1_lg.data(), V, err_trunc),
+	      "non-finite logit in truncated snapshot parity");
+	CHECK(compare_logits_finite(got_lg.data() + V, ref0_lg.data(), V, err_s0),
+	      "non-finite logit in slot 0 isolation check");
+	CHECK(err_trunc < 1e-6f, "truncated snapshot restore diverged from fresh prefix");
+	CHECK(err_s0 < 1e-6f, "slot 0 was perturbed by failed oversized restore_seq_len");
+
+	std::printf("[PASS] cpu_snapshot_prefix_truncation_and_nonzero_capture: err_trunc=%.3e err_s0=%.3e\n",
+		    err_trunc, err_s0);
 }
 
 } /* namespace */
@@ -1112,6 +1328,7 @@ int main()
 	test_cpu_split_moe_batched(ArchKind::Qwen35Moe, "qwen35moe");
 	test_cpu_split_moe_batched(ArchKind::Qwen4Exp,  "qwen4exp");
 	test_cpu_qwen4exp_snapshot_and_chunked_prefill();
+	test_cpu_snapshot_prefix_truncation_and_nonzero_capture();
 	test_cpu_negative_and_recurrent_history_isolation();
 
 	if (g_fails != 0) {

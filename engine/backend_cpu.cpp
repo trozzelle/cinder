@@ -772,7 +772,7 @@ public:
 		slot_ple_tok_hist_.clear();
 		slot_ple_tok_hist_.resize(max_slots);
 
-		const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
+		const int32_t fill_tok = ple_fill_token();
 		for (uint32_t s = 0u; s < max_slots; s++) {
 			slot_states_[s].resize(layers_.size());
 			if (!experts_only_ && cfg_.has_ple())
@@ -803,9 +803,8 @@ public:
 		if (slot_id >= slot_states_.size())
 			return;
 		if (!slot_ple_tok_hist_[slot_id].empty()) {
-			const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
 			std::fill(slot_ple_tok_hist_[slot_id].begin(),
-				  slot_ple_tok_hist_[slot_id].end(), fill_tok);
+				  slot_ple_tok_hist_[slot_id].end(), ple_fill_token());
 		}
 		for (auto &st : slot_states_[slot_id])
 			reset_layer_state(st);
@@ -932,10 +931,8 @@ public:
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
 		auto &hist = slot_ple_tok_hist_[slot_id];
-		if (hist.size() < max_seq_len_) {
-			const int32_t fill_tok = (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
-			hist.resize(max_seq_len_, fill_tok);
-		}
+		if (hist.size() < max_seq_len_)
+			hist.resize(max_seq_len_, ple_fill_token());
 		std::memcpy(hist.data() + pos, token_ids, static_cast<size_t>(n_tokens) * sizeof(int32_t));
 		return 0;
 	}
@@ -948,8 +945,10 @@ public:
 			return 0;
 		if (!items || !token_ids)
 			return -EINVAL;
-		if (!cfg_.has_ple() || experts_only_ || slot_ple_tok_hist_.empty())
+		if (!cfg_.has_ple() || experts_only_)
 			return 0;
+		if (slot_ple_tok_hist_.empty())
+			return -EINVAL;
 		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, false);
 		if (vrc != 0)
 			return vrc;
@@ -1310,7 +1309,8 @@ public:
 					uint32_t mtp_seq_len,
 					StateSnapshot &out) override
 	{
-		if (slot_id >= slot_states_.size() || seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
+		if (slot_id >= slot_states_.size() || seq_len > max_seq_len_ ||
+		    (slot_id == 0u && mtp_seq_len > max_seq_len_))
 			return -EINVAL;
 		if (!experts_only_ && slot_states_[slot_id].size() != layers_.size())
 			return -EINVAL;
@@ -1400,7 +1400,8 @@ public:
 		uint32_t mtp_copy = 0u;
 		int vrc = validate_state_snapshot_header(
 			snap, kSnapMagicCpu, layer_start_, layer_end_, has_mtp_, experts_only_,
-			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy);
+			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
+			slot_id == 0u);
 		if (vrc != 0)
 			return vrc;
 		if (experts_only_) {
@@ -1570,10 +1571,6 @@ public:
 
 		const size_t idx = layer - layer_start_;
 		const auto &lw = layers_[idx];
-		if (!lw.is_moe) {
-			disarm();
-			return -EINVAL;
-		}
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t res_dim = cfg_.residual_dim();
@@ -1645,10 +1642,6 @@ public:
 
 		const size_t idx = layer - layer_start_;
 		const auto &lw = layers_[idx];
-		if (!lw.is_moe) {
-			disarm();
-			return -EINVAL;
-		}
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t res_dim = cfg_.residual_dim();
@@ -1690,12 +1683,16 @@ public:
 		const uint32_t d = cfg_.d_model;
 		split_local_out_.assign(static_cast<size_t>(n_tokens) * d, 0.0f);
 
-		run_moe_routed_subset(lw, split_x_norm_.data(), n_tokens,
-				      split_exp_ids_.data(), split_exp_weights_.data(),
-				      exp_start_, exp_end_, split_local_out_.data());
+		if (lw.is_moe) {
+			run_moe_routed_subset(lw, split_x_norm_.data(), n_tokens,
+					      split_exp_ids_.data(), split_exp_weights_.data(),
+					      exp_start_, exp_end_, split_local_out_.data());
 
-		if (lw.has_shared_expert)
-			accumulate_shared_expert(lw, split_x_norm_.data(), n_tokens, split_local_out_.data());
+			if (lw.has_shared_expert)
+				accumulate_shared_expert(lw, split_x_norm_.data(), n_tokens, split_local_out_.data());
+		} else {
+			run_swiglu_ffn(lw, split_x_norm_.data(), n_tokens, split_local_out_.data());
+		}
 
 		return 0;
 	}
@@ -2106,6 +2103,11 @@ public:
 	int sync() override { return 0; }
 
 private:
+	int32_t ple_fill_token() const
+	{
+		return (cfg_.ple_eos_token_id >= 0) ? cfg_.ple_eos_token_id : 0;
+	}
+
 	void reset_mtp_state()
 	{
 		if (has_mtp_)
@@ -2300,6 +2302,13 @@ private:
 			split_ffn_inject_.clear();
 			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
 				     n_tokens, d, cfg_.rms_eps);
+		}
+
+		if (!lw.is_moe) {
+			*out_remote_active = 0u;
+			split_layer_       = layer;
+			split_n_tokens_    = n_tokens;
+			return 0;
 		}
 
 		/* Router top-K */
