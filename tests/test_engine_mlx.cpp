@@ -1293,6 +1293,21 @@ void test_format_seam_zero_copy_bundle_and_factory()
 		const TensorView *ev = store->find_tensor("blk.0.ffn_gate_exps.weight");
 		CHECK(ev && !ev->data && !ev->bundle.materialized,
 		      "StackedExperts view must be unmaterialized with null data before materialize_bundle()");
+		CHECK(ev->total_nbytes() ==
+		      static_cast<uint64_t>(ev->bundle.planes[0].nbytes) +
+		      static_cast<uint64_t>(ev->bundle.planes[1].nbytes) +
+		      static_cast<uint64_t>(ev->bundle.planes[2].nbytes) &&
+		      ev->total_nbytes() > ev->nbytes,
+		      "unmaterialized StackedExperts total_nbytes() must sum all 3 planes");
+		{
+			std::vector<uint8_t> stacked_sc;
+			const uint8_t *stacked_ptr = nullptr;
+			size_t stacked_nb = 0u;
+			std::string stacked_err;
+			CHECK(store->materialize_tensor(*ev, stacked_sc, &stacked_ptr, &stacked_nb, &stacked_err) == -ENOTSUP &&
+			      stacked_sc.capacity() == 0u,
+			      "1D materialize_tensor on MlxAffine StackedExperts must fail fast with -ENOTSUP without allocating");
+		}
 		CHECK(validate_weight_expert(ev, 128u, 16u, 2u) == 0,
 		      "unmaterialized StackedExperts descriptor must pass validate_weight_expert()");
 		TensorView sliced{};
@@ -1309,6 +1324,21 @@ void test_format_seam_zero_copy_bundle_and_factory()
 		mat_ev.nbytes = wb.planes[0].nbytes;
 		CHECK(slice_weight_expert_2d(mat_ev, 1u, 0u, 16u, sliced) == 0 && sliced.dims[1] == 16u,
 		      "slicing materialized StackedExperts must succeed");
+
+		/* TensorView::total_nbytes() edge cases: n_planes==0 fallback, clamping, saturation */
+		TensorView edge{};
+		edge.nbytes = 1234u;
+		CHECK(edge.total_nbytes() == 1234u, "total_nbytes() fallback when n_planes == 0");
+		edge.bundle.n_planes = kMaxWeightPlanes + 5u;
+		edge.bundle.planes[0].nbytes = 10u;
+		edge.bundle.planes[1].nbytes = 20u;
+		edge.bundle.planes[2].nbytes = 30u;
+		edge.bundle.planes[3].nbytes = 40u;
+		CHECK(edge.total_nbytes() == 100u, "total_nbytes() clamps n_planes to kMaxWeightPlanes");
+		edge.bundle.n_planes = 2u;
+		edge.bundle.planes[0].nbytes = static_cast<size_t>(UINT64_MAX - 5u);
+		edge.bundle.planes[1].nbytes = 10u;
+		CHECK(edge.total_nbytes() == UINT64_MAX, "total_nbytes() saturates on uint64 overflow");
 	}
 
 	/* 5. Custom QuantCpuOps registration by value */

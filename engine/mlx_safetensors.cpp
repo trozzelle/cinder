@@ -689,6 +689,11 @@ int MlxSafetensorsStore::materialize_recipe(const TensorRecipe &rec,
 	}
 
 	case TransformKind::StackedExperts: {
+		if (rec.view.format == WeightFormat::MlxAffine) {
+			set_err(err, "MlxAffine tensor '" + rec.view.name +
+				     "' requires materialize_bundle() (1D repack removed)");
+			return -ENOTSUP;
+		}
 		scratch.clear();
 		scratch.reserve(rec.view.nbytes);
 		std::vector<uint8_t> one_scratch;
