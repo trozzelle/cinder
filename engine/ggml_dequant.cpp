@@ -281,7 +281,7 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 
 int load_tensor_f32(const TensorView *tv, std::vector<float> &out)
 {
-	if (!tv || !tv->data || !ggml_type_supported(tv->type))
+	if (!tv || tv->format != WeightFormat::GgmlBlock || !tv->data || !ggml_type_supported(tv->type))
 		return -EINVAL;
 	const uint64_t ne0 = tv->dims[0];
 	const uint64_t nelements = tv->nelements();

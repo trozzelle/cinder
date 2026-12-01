@@ -1210,17 +1210,112 @@ void test_format_seam_zero_copy_bundle_and_factory()
 				CHECK(std::fabs(got - ref) < 1e-6f, "sliced 3-plane expert row must match 3D bundle");
 			}
 
-			/* Malformed bundle refusal */
+			/* Malformed bundle refusal & aliased/OOB slicing */
 			TensorView bad = *qv;
 			bad.bundle.n_planes = 2u;
 			CHECK(validate_weight_matrix(&bad, K, R) == -EINVAL, "truncated plane count rejected");
 			bad = *qv;
 			bad.bundle.planes[1].row_bytes = 1u;
 			CHECK(validate_weight_matrix(&bad, K, R) == -EINVAL, "bad scale row_bytes rejected");
+
+			/* Aliased in-place slice_weight_rows and slice_weight_expert_2d */
+			TensorView aliased = *qv;
+			CHECK(slice_weight_rows(aliased, 2u, 4u, aliased) == 0 && aliased.dims[1] == 4u,
+			      "aliased slice_weight_rows must succeed");
+			TensorView aliased_e = *ev;
+			CHECK(slice_weight_expert_2d(aliased_e, 1u, 2u, 4u, aliased_e) == 0 &&
+			      aliased_e.ndims == 2u && aliased_e.dims[1] == 4u,
+			      "aliased slice_weight_expert_2d must succeed");
+			TensorView oob_slice = slice_matrix_rows(*qv, R + 1u, 1u);
+			CHECK(oob_slice.data == nullptr && oob_slice.nbytes == 0u,
+			      "OOB slice_matrix_rows must return empty TensorView");
+
+			/* Format-aware load_tensor_f32_from_store on 2D MlxAffine weight */
+			std::vector<uint8_t> tmp_sc;
+			std::vector<float> loaded_f32;
+			CHECK(load_tensor_f32_from_store(store.get(), qv, tmp_sc, loaded_f32) == 0 &&
+			      loaded_f32.size() == static_cast<size_t>(R) * K,
+			      "load_tensor_f32_from_store on MlxAffine");
+			std::vector<float> row0_ref(K, 0.0f);
+			dequant_weight_row(wb, 0u, K, row0_ref.data());
+			for (uint32_t i = 0u; i < K; i++)
+				CHECK(std::fabs(loaded_f32[i] - row0_ref[i]) < 1e-6f, "load_tensor_f32_from_store parity");
 		}
 	}
 
-	std::printf("[PASS] format_seam_zero_copy_bundle_and_factory (factory -ENOTSUP, 0-copy 3-plane F16/BF16/F32, slicing ok)\n");
+	/* 3. Nested text_config quantization_config detection in open_model_store() */
+	{
+		TempDir td("nested_exl3");
+		write_text(td.path / "config.json",
+			   R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":"exl3"}}})");
+		std::vector<SfTensor> ts;
+		add_f32_tensor(ts, "model.norm.weight", {64u}, std::vector<float>(64u, 1.0f), "F32");
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == -ENOTSUP,
+		      "nested text_config exl3 quant_method must return -ENOTSUP");
+	}
+
+	/* 4. Unmaterialized StackedExperts descriptor rejects direct slicing until materialized */
+	{
+		TempDir td("stacked_exp_unmat");
+		write_text(td.path / "config.json",
+			   R"({"model_type":"qwen3_5_moe","vocab_size":64,"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"moe_intermediate_size":16,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_conv_kernel_dim":4,"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":16,"linear_value_head_dim":16,"quantization":{"bits":4,"group_size":64}})");
+		std::vector<SfTensor> ts;
+		add_mlx_quant_tensor(ts, "model.layers.0.mlp.experts.0.gate_proj", {16u, 128u}, 4u, 64u, "F16", rng);
+		add_mlx_quant_tensor(ts, "model.layers.0.mlp.experts.1.gate_proj", {16u, 128u}, 4u, 64u, "F16", rng);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		const TensorView *ev = store->find_tensor("blk.0.ffn_gate_exps.weight");
+		CHECK(ev && !ev->data && !ev->bundle.materialized,
+		      "StackedExperts view must be unmaterialized with null data before materialize_bundle()");
+		CHECK(validate_weight_expert(ev, 128u, 16u, 2u) == 0,
+		      "unmaterialized StackedExperts descriptor must pass validate_weight_expert()");
+		TensorView sliced{};
+		CHECK(slice_weight_expert_2d(*ev, 1u, 0u, 16u, sliced) == -EINVAL,
+		      "slicing unmaterialized StackedExperts must return -EINVAL");
+
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		CHECK(store->materialize_bundle(*ev, psc, wb, &err) == 0 && wb.materialized && wb.n_planes == 3u,
+		      "materialize_bundle on StackedExperts must produce materialized 3-plane bundle");
+		TensorView mat_ev = *ev;
+		mat_ev.bundle = wb;
+		mat_ev.data   = wb.planes[0].data;
+		mat_ev.nbytes = wb.planes[0].nbytes;
+		CHECK(slice_weight_expert_2d(mat_ev, 1u, 0u, 16u, sliced) == 0 && sliced.dims[1] == 16u,
+		      "slicing materialized StackedExperts must succeed");
+	}
+
+	/* 5. Custom QuantCpuOps registration by value */
+	{
+		CHECK(register_quant_cpu_ops(nullptr) == -EINVAL, "null ops rejected");
+		auto dummy_vm = [](const TensorView &, uint64_t, uint64_t) { return 0; };
+		auto dummy_ve = [](const TensorView &, uint64_t, uint64_t, uint64_t) { return 0; };
+		auto dummy_sr = [](const TensorView &, uint64_t, uint64_t, TensorView &) { return 0; };
+		auto dummy_se = [](const TensorView &, uint32_t, uint64_t, uint64_t, TensorView &) { return 0; };
+		auto dummy_dq = [](const WeightBundle &, uint64_t, uint64_t, float *) {};
+		auto dummy_dt = [](const WeightBundle &, uint64_t, const float *, uint64_t) { return 42.0f; };
+		const auto custom_fmt = static_cast<WeightFormat>(99u);
+		{
+			QuantCpuOps local_ops{custom_fmt, "test_custom", dummy_vm, dummy_ve,
+					      dummy_sr, dummy_se, dummy_dq, dummy_dt};
+			CHECK(register_quant_cpu_ops(&local_ops) == 0, "register custom QuantCpuOps");
+			CHECK(register_quant_cpu_ops(&local_ops) == -EEXIST, "duplicate custom QuantCpuOps rejected");
+		}
+		const QuantCpuOps *found = find_quant_cpu_ops(custom_fmt);
+		CHECK(found != nullptr && found->format == custom_fmt, "custom QuantCpuOps survives stack scope");
+		WeightBundle cb{};
+		cb.format = custom_fmt;
+		float x1 = 1.0f;
+		CHECK(dot_weight_row(cb, 0u, &x1, 1u) == 42.0f, "custom QuantCpuOps dispatches dot_weight_row");
+	}
+
+	std::printf("[PASS] format_seam_zero_copy_bundle_and_factory (factory -ENOTSUP, 0-copy 3-plane F16/BF16/F32, slicing, StackedExperts, registry ok)\n");
 }
 
 } /* namespace */

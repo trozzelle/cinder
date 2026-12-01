@@ -1991,20 +1991,49 @@ private:
 		WeightBundle wb{};
 		if (store.materialize_bundle(*tv, plane_scratch, wb, nullptr) != 0)
 			return nullptr;
-		if (plane_scratch.empty() && wb.n_planes > 0u &&
-		    wb.planes[0].data == tv->data &&
-		    (tv->bundle.n_planes == wb.n_planes)) {
+
+		auto bundle_matches_view = [&](const WeightBundle &b) -> bool {
+			if (!b.materialized || !tv->bundle.materialized)
+				return false;
+			if (b.format != tv->bundle.format ||
+			    b.ggml_type != tv->bundle.ggml_type ||
+			    b.n_planes != tv->bundle.n_planes ||
+			    b.bits != tv->bundle.bits ||
+			    b.group_size != tv->bundle.group_size ||
+			    b.n_planes == 0u)
+				return false;
+			for (uint32_t p = 0u; p < b.n_planes; p++) {
+				const WeightPlane &a = b.planes[p];
+				const WeightPlane &c = tv->bundle.planes[p];
+				if (a.data != c.data || a.nbytes != c.nbytes ||
+				    a.row_bytes != c.row_bytes ||
+				    a.expert_stride != c.expert_stride ||
+				    a.dtype != c.dtype)
+					return false;
+			}
+			return b.planes[0].data == tv->data && b.planes[0].nbytes == tv->nbytes;
+		};
+
+		if (plane_scratch.empty() && bundle_matches_view(wb)) {
 			resolved_cache_[tv] = tv;
 			return tv;
 		}
+
 		TensorView mv = *tv;
 		mv.bundle = wb;
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			if (p < plane_scratch.size() && !plane_scratch[p].empty() &&
-			    wb.planes[p].data == plane_scratch[p].data()) {
-				owned_blobs_.push_back(std::move(plane_scratch[p]));
-				mv.bundle.planes[p].data   = owned_blobs_.back().data();
-				mv.bundle.planes[p].nbytes = owned_blobs_.back().size();
+		for (auto &buf : plane_scratch) {
+			if (buf.empty())
+				continue;
+			const uint8_t *old_base = buf.data();
+			const size_t   old_size = buf.size();
+			owned_blobs_.push_back(std::move(buf));
+			const uint8_t *new_base = owned_blobs_.back().data();
+			for (uint32_t p = 0u; p < mv.bundle.n_planes; p++) {
+				const uint8_t *pd = mv.bundle.planes[p].data;
+				if (pd >= old_base && pd <= old_base + old_size) {
+					const size_t off = static_cast<size_t>(pd - old_base);
+					mv.bundle.planes[p].data = new_base + off;
+				}
 			}
 		}
 		if (mv.bundle.n_planes > 0u) {
@@ -2022,7 +2051,7 @@ private:
 		const TensorView *mv = materialize_view(store, tv);
 		if (!mv)
 			return -EIO;
-		return load_tensor_f32(mv, out);
+		return load_weight_f32(mv, out);
 	}
 
 	int load_ple_norm_tiled(const ModelStore &store, const TensorView *tv,

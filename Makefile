@@ -591,11 +591,11 @@ $(ENGINE_OBJ_DIR)/backend_state_coordinator.o: engine/backend_state_coordinator.
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/model_weight_manifest.o: engine/model_weight_manifest.cpp engine/model_weight_manifest.h engine/model_store.h engine/model_config.h engine/ggml_dequant.h
+$(ENGINE_OBJ_DIR)/model_weight_manifest.o: engine/model_weight_manifest.cpp engine/model_weight_manifest.h engine/model_store.h engine/model_config.h engine/ggml_dequant.h engine/quant_format.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

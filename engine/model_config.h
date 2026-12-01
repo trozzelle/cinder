@@ -180,11 +180,12 @@ struct WeightPlane {
 };
 
 struct WeightBundle {
-	WeightFormat format     = WeightFormat::GgmlBlock;
-	GgmlType     ggml_type  = GgmlType::Unknown;
-	uint32_t     n_planes   = 0u;
-	uint32_t     bits       = 0u;
-	uint32_t     group_size = 0u;
+	WeightFormat format       = WeightFormat::GgmlBlock;
+	GgmlType     ggml_type    = GgmlType::Unknown;
+	uint32_t     n_planes     = 0u;
+	uint32_t     bits         = 0u;
+	uint32_t     group_size   = 0u;
+	bool         materialized = true;
 	WeightPlane  planes[kMaxWeightPlanes]{};
 };
 

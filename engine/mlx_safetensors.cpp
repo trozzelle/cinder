@@ -92,9 +92,20 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 
 	uint32_t def_bits = 4u;
 	uint32_t def_group = 64u;
-	const JsonValue *qcfg = config_json.find("quantization");
-	if (!qcfg || !qcfg->is_object())
-		qcfg = config_json.find("quantization_config");
+	auto find_qcfg = [](const JsonValue *obj) -> const JsonValue * {
+		if (!obj || !obj->is_object())
+			return nullptr;
+		for (const char *key : {"quantization", "quantization_config"}) {
+			if (const JsonValue *q = obj->find(key); q && q->is_object() && !q->as_object().empty())
+				return q;
+		}
+		return nullptr;
+	};
+	const JsonValue *qcfg = find_qcfg(&config_json);
+	if (!qcfg) {
+		if (const JsonValue *tc = config_json.find("text_config"); tc && tc->is_object())
+			qcfg = find_qcfg(tc);
+	}
 
 	bool qcfg_is_mlx_affine = false;
 	if (qcfg && qcfg->is_object()) {
@@ -105,9 +116,14 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 					     qm->as_string() != "affine" &&
 					     qm->as_string() != "mlx");
 		if (!non_mlx_method && bv && bv->is_number() && gv && gv->is_number()) {
-			qcfg_is_mlx_affine = true;
-			def_bits = static_cast<uint32_t>(bv->as_int(4));
-			def_group = static_cast<uint32_t>(gv->as_int(64));
+			const int64_t b_raw = bv->as_int(-1);
+			const int64_t g_raw = gv->as_int(-1);
+			if ((b_raw == 4 || b_raw == 8) &&
+			    (g_raw == 32 || g_raw == 64 || g_raw == 128)) {
+				qcfg_is_mlx_affine = true;
+				def_bits = static_cast<uint32_t>(b_raw);
+				def_group = static_cast<uint32_t>(g_raw);
+			}
 		}
 	}
 	bool has_mlx_affine_tensors = false;
@@ -280,34 +296,18 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			rec.view.ndims  = static_cast<uint32_t>(rt.shape.size());
 
 			uint64_t out_rows = 0u;
-			const size_t legacy_row_b = ggml_row_nbytes(gt, in_dim);
 			if (rt.shape.size() == 2u) {
 				out_rows = rt.shape[0];
-				uint64_t total_b = 0u;
-				if (!checked_mul_u64(legacy_row_b, out_rows, total_b) ||
-				    total_b > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-					set_err(err, "quantized tensor byte size overflow on '" + raw_name + "'");
-					return -EINVAL;
-				}
 				rec.view.dims[0] = in_dim;
 				rec.view.dims[1] = out_rows;
 				rec.view.dims[2] = 1u;
 				rec.view.dims[3] = 1u;
-				rec.view.nbytes  = static_cast<size_t>(total_b);
 			} else if (rt.shape.size() == 3u) {
 				out_rows = rt.shape[1];
-				uint64_t rows_e = 0u, total_b = 0u;
-				if (!checked_mul_u64(rt.shape[0], out_rows, rows_e) ||
-				    !checked_mul_u64(legacy_row_b, rows_e, total_b) ||
-				    total_b > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-					set_err(err, "quantized 3D tensor byte size overflow on '" + raw_name + "'");
-					return -EINVAL;
-				}
 				rec.view.dims[0] = in_dim;
 				rec.view.dims[1] = out_rows;
 				rec.view.dims[2] = rt.shape[0];
 				rec.view.dims[3] = 1u;
-				rec.view.nbytes  = static_cast<size_t>(total_b);
 			} else {
 				set_err(err, "unexpected quantized tensor rank on '" + raw_name + "'");
 				return -EINVAL;
@@ -322,17 +322,19 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 			}
 
 			WeightBundle &wb = rec.view.bundle;
-			wb.format     = WeightFormat::MlxAffine;
-			wb.ggml_type  = gt;
-			wb.n_planes   = 3u;
-			wb.bits       = bits;
-			wb.group_size = gs;
+			wb.format       = WeightFormat::MlxAffine;
+			wb.ggml_type    = gt;
+			wb.n_planes     = 3u;
+			wb.bits         = bits;
+			wb.group_size   = gs;
+			wb.materialized = true;
 
 			wb.planes[0] = WeightPlane{rt.data, rt.nbytes, static_cast<uint32_t>(w_rb), w_exp, PlaneDtype::U32};
 			wb.planes[1] = WeightPlane{rec.scales.data, rec.scales.nbytes, static_cast<uint32_t>(s_rb), s_exp, rec.scales.dtype};
 			wb.planes[2] = WeightPlane{rec.biases.data, rec.biases.nbytes, static_cast<uint32_t>(b_rb), b_exp, rec.biases.dtype};
 
-			rec.view.data = rt.data;
+			rec.view.data   = rt.data;
+			rec.view.nbytes = rt.nbytes;
 			return 0;
 		}
 
@@ -526,9 +528,10 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 		stacked.view.dims[1] = first.view.dims[1];
 		stacked.view.dims[2] = E;
 		stacked.view.dims[3] = 1u;
-		stacked.view.nbytes  = stacked_bytes;
-		stacked.view.data    = first.view.data;
-		stacked.view.bundle  = first.view.bundle;
+		stacked.view.nbytes              = stacked_bytes;
+		stacked.view.data                = nullptr; /* unmaterialized until materialize_bundle() */
+		stacked.view.bundle              = first.view.bundle;
+		stacked.view.bundle.materialized = false;
 		for (uint32_t p = 0u; p < stacked.view.bundle.n_planes; p++) {
 			size_t plane_total = 0u;
 			if (!checked_mul_size(first.view.bundle.planes[p].nbytes,
@@ -536,6 +539,7 @@ int MlxSafetensorsStore::build_canonical_recipes(std::string *err)
 				set_err(err, "stacked expert plane byte overflow for " + canon);
 				return -EINVAL;
 			}
+			stacked.view.bundle.planes[p].data   = nullptr;
 			stacked.view.bundle.planes[p].nbytes = plane_total;
 			stacked.view.bundle.planes[p].expert_stride =
 				first.view.bundle.planes[p].nbytes;
@@ -838,13 +842,18 @@ int MlxSafetensorsStore::materialize_recipe_bundle(const TensorRecipe &rec,
 			if (eb.n_planes != np)
 				return -EINVAL;
 			for (uint32_t p = 0u; p < np; p++) {
-				plane_scratch[p].insert(plane_scratch[p].end(),
-							eb.planes[p].data,
-							eb.planes[p].data + eb.planes[p].nbytes);
+				if (!eb.planes[p].data && eb.planes[p].nbytes > 0u)
+					return -EINVAL;
+				if (eb.planes[p].nbytes > 0u) {
+					plane_scratch[p].insert(plane_scratch[p].end(),
+								eb.planes[p].data,
+								eb.planes[p].data + eb.planes[p].nbytes);
+				}
 			}
 		}
 
 		out = rec.view.bundle;
+		out.materialized = true;
 		for (uint32_t p = 0u; p < np; p++) {
 			out.planes[p].data   = plane_scratch[p].data();
 			out.planes[p].nbytes = plane_scratch[p].size();

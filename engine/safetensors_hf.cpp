@@ -15,6 +15,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -71,7 +72,7 @@ bool get_u32_any(const JsonValue *a, const JsonValue *b, const char *key, uint32
 	if (a) {
 		if (const JsonValue *v = a->find(key); v && v->is_number()) {
 			int64_t x = v->as_int(-1);
-			if (x >= 0) {
+			if (x >= 0 && x <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
 				out = static_cast<uint32_t>(x);
 				return true;
 			}
@@ -80,7 +81,7 @@ bool get_u32_any(const JsonValue *a, const JsonValue *b, const char *key, uint32
 	if (b && b != a) {
 		if (const JsonValue *v = b->find(key); v && v->is_number()) {
 			int64_t x = v->as_int(-1);
-			if (x >= 0) {
+			if (x >= 0 && x <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
 				out = static_cast<uint32_t>(x);
 				return true;
 			}
@@ -272,15 +273,18 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (!starts_with(stripped, "layers."))
 		return false;
 	size_t dot = stripped.find('.', 7u);
-	if (dot == std::string::npos)
+	if (dot == std::string::npos || dot <= 7u)
 		return false;
-	uint32_t layer = 0;
+	uint64_t layer_u64 = 0u;
 	for (size_t i = 7u; i < dot; i++) {
 		char c = stripped[i];
 		if (c < '0' || c > '9')
 			return false;
-		layer = layer * 10u + static_cast<uint32_t>(c - '0');
+		layer_u64 = layer_u64 * 10u + static_cast<uint64_t>(c - '0');
+		if (layer_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+			return false;
 	}
+	uint32_t layer = static_cast<uint32_t>(layer_u64);
 	std::string sub = stripped.substr(dot + 1u);
 	std::string pfx = "blk." + std::to_string(layer) + ".";
 
@@ -326,12 +330,16 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (starts_with(sub, "mlp.experts.")) {
 		size_t edot = sub.find('.', 12u);
 		if (edot != std::string::npos) {
-			uint32_t eidx = 0;
+			uint64_t eidx_u64 = 0u;
 			bool ok = (edot > 12u);
 			for (size_t i = 12u; i < edot; i++) {
 				char c = sub[i];
 				if (c < '0' || c > '9') { ok = false; break; }
-				eidx = eidx * 10u + static_cast<uint32_t>(c - '0');
+				eidx_u64 = eidx_u64 * 10u + static_cast<uint64_t>(c - '0');
+				if (eidx_u64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+					ok = false;
+					break;
+				}
 			}
 			if (ok) {
 				std::string proj = sub.substr(edot + 1u);
@@ -341,7 +349,7 @@ bool hf_map_to_canonical(const std::string &stripped,
 				else if (proj == "down_proj.weight") kind = "down";
 				if (!kind.empty()) {
 					out_canon = pfx + "ffn_" + kind + "_exps.weight";
-					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx);
+					if (out_expert_idx)   *out_expert_idx   = static_cast<int32_t>(eidx_u64);
 					if (out_expert_kind)  *out_expert_kind  = kind;
 					if (out_expert_layer) *out_expert_layer = layer;
 					return true;
@@ -402,11 +410,16 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 		return -errno;
 	}
 	struct stat st{};
-	if (fstat(fd, &st) != 0 || st.st_size < 16) {
+	if (fstat(fd, &st) != 0) {
 		int e = errno ? errno : EINVAL;
 		::close(fd);
-		set_err(err, "invalid or truncated safetensors shard " + file_path);
+		set_err(err, "failed to stat safetensors shard " + file_path);
 		return -e;
+	}
+	if (!S_ISREG(st.st_mode) || st.st_size < 16) {
+		::close(fd);
+		set_err(err, "invalid or truncated safetensors shard " + file_path);
+		return -EINVAL;
 	}
 	size_t fsize = static_cast<size_t>(st.st_size);
 	void *p = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -574,6 +587,8 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 		if (const JsonValue *prf = rp->find("partial_rotary_factor"); prf && prf->is_number())
 			partial_rotary = static_cast<float>(prf->as_double(partial_rotary));
 	}
+	if (!std::isfinite(partial_rotary) || partial_rotary <= 0.0f || partial_rotary > 1.0f)
+		partial_rotary = 1.0f;
 	cfg_.rotary_dim = static_cast<uint32_t>(std::lround(cfg_.head_dim * partial_rotary));
 	if (cfg_.rotary_dim == 0u || cfg_.rotary_dim > cfg_.head_dim)
 		cfg_.rotary_dim = cfg_.head_dim;

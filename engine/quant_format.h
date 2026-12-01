@@ -52,7 +52,10 @@ struct QuantCpuOps {
 /* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine). */
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
 
-/* Register an additional format handler (returns -EINVAL on bad ops, -ENOSPC if full). */
+/*
+ * Register an additional format handler (stored by value inside the registry;
+ * returns -EINVAL on incomplete ops, -EEXIST if already registered, -ENOSPC if full).
+ */
 int register_quant_cpu_ops(const QuantCpuOps *ops);
 
 /*
@@ -61,6 +64,9 @@ int register_quant_cpu_ops(const QuantCpuOps *ops);
  * TensorView into a 1-plane WeightFormat::GgmlBlock WeightBundle.
  */
 WeightBundle weight_bundle_from_tensor_view(const TensorView &tv);
+
+/* Format-aware dequantization of an entire materialized TensorView into FP32. */
+int load_weight_f32(const TensorView *tv, std::vector<float> &out);
 
 /* Format-dispatched matrix & 3D expert validation. */
 int validate_weight_matrix(const TensorView *tv,

@@ -44,29 +44,37 @@ bool file_has_gguf_magic(const std::string &path)
 	return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
 }
 
-int inspect_safetensors_quant_method(const std::string &dir_path,
-				     std::string &out_method,
-				     std::string *err)
+std::string find_quant_method_in_obj(const JsonValue *obj)
+{
+	if (!obj || !obj->is_object())
+		return {};
+	for (const char *key : {"quantization", "quantization_config"}) {
+		if (const JsonValue *qcfg = obj->find(key); qcfg && qcfg->is_object()) {
+			if (const JsonValue *qm = qcfg->find("quant_method"); qm && qm->is_string())
+				return qm->as_string();
+		}
+	}
+	return {};
+}
+
+void inspect_safetensors_quant_method(const std::string &dir_path,
+				      std::string &out_method)
 {
 	out_method.clear();
 	std::string cfg_raw;
 	std::string cfg_path = hf_join_path(dir_path, "config.json");
 	if (!hf_read_file_string(cfg_path, cfg_raw))
-		return 0; /* let concrete store report missing config.json */
+		return;
 
 	JsonValue root;
-	if (json_parse(cfg_raw, root, err) != 0 || !root.is_object())
-		return 0; /* let concrete store report malformed config.json */
+	if (json_parse(cfg_raw, root, nullptr) != 0 || !root.is_object())
+		return;
 
-	const JsonValue *qcfg = root.find("quantization");
-	if (!qcfg || !qcfg->is_object())
-		qcfg = root.find("quantization_config");
-	if (!qcfg || !qcfg->is_object())
-		return 0;
-
-	if (const JsonValue *qm = qcfg->find("quant_method"); qm && qm->is_string())
-		out_method = qm->as_string();
-	return 0;
+	out_method = find_quant_method_in_obj(&root);
+	if (out_method.empty()) {
+		if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object())
+			out_method = find_quant_method_in_obj(tc);
+	}
 }
 
 } /* namespace */
@@ -83,6 +91,10 @@ int ModelStore::materialize_bundle(const TensorView &tv,
 	int rc = materialize_tensor(tv, scratch, &ptr, &nbytes, err);
 	if (rc != 0)
 		return rc;
+	if (!ptr && nbytes > 0u) {
+		set_err(err, "materialize_tensor returned null data with non-zero size");
+		return -EINVAL;
+	}
 
 	TensorView mv = tv;
 	mv.data   = ptr;
@@ -96,6 +108,7 @@ int ModelStore::materialize_bundle(const TensorView &tv,
 	if (out.n_planes == 0u) {
 		out.format           = tv.format;
 		out.ggml_type        = tv.type;
+		out.materialized     = (mv.data != nullptr);
 		out.n_planes         = 1u;
 		out.planes[0].data   = mv.data;
 		out.planes[0].nbytes = mv.nbytes;
@@ -115,7 +128,7 @@ int open_model_store(const std::string &path,
 		return -errno;
 	}
 
-	if (!S_ISDIR(st.st_mode) && file_has_gguf_magic(path)) {
+	if (S_ISREG(st.st_mode) && file_has_gguf_magic(path)) {
 		auto gguf = std::make_unique<GgufFile>();
 		int rc = gguf->open(path, err);
 		if (rc != 0)
@@ -124,11 +137,12 @@ int open_model_store(const std::string &path,
 		return 0;
 	}
 
-	const bool is_safetensors = S_ISDIR(st.st_mode) || ends_with(path, ".safetensors");
+	const bool is_safetensors = S_ISDIR(st.st_mode) ||
+				    (S_ISREG(st.st_mode) && ends_with(path, ".safetensors"));
 	if (is_safetensors) {
 		const std::string dir = S_ISDIR(st.st_mode) ? path : hf_parent_dir(path);
 		std::string qmethod;
-		inspect_safetensors_quant_method(dir, qmethod, nullptr);
+		inspect_safetensors_quant_method(dir, qmethod);
 		if (qmethod == "exl3" || qmethod == "exl2" ||
 		    qmethod == "awq" || qmethod == "gptq") {
 			set_err(err, "unsupported safetensors quantization method '" + qmethod +

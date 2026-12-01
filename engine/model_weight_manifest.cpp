@@ -683,12 +683,7 @@ TensorView slice_matrix_rows(const TensorView &mat, uint64_t row_off, uint64_t n
 	TensorView sub{};
 	if (slice_weight_rows(mat, row_off, n_rows, sub) == 0)
 		return sub;
-	sub = mat;
-	const size_t rb = ggml_row_nbytes(mat.type, mat.dims[0]);
-	sub.dims[1] = n_rows;
-	sub.data    = mat.data + static_cast<size_t>(row_off) * rb;
-	sub.nbytes  = static_cast<size_t>(n_rows) * rb;
-	return sub;
+	return TensorView{};
 }
 
 int load_tensor_f32_from_store(const ModelStore *store,
@@ -698,15 +693,22 @@ int load_tensor_f32_from_store(const ModelStore *store,
 {
 	if (!tv)
 		return -EINVAL;
-	TensorView mv = *tv;
 	if (store) {
-		int rc = store->materialize_tensor(*tv, scratch, &mv.data, &mv.nbytes, nullptr);
+		std::vector<std::vector<uint8_t>> plane_scratch;
+		WeightBundle wb{};
+		int rc = store->materialize_bundle(*tv, plane_scratch, wb, nullptr);
 		if (rc != 0)
 			return rc;
-	} else if (!mv.data) {
-		return -EINVAL;
+		TensorView mv = *tv;
+		mv.bundle = wb;
+		if (wb.n_planes > 0u) {
+			mv.data   = wb.planes[0].data;
+			mv.nbytes = wb.planes[0].nbytes;
+		}
+		(void)scratch;
+		return load_weight_f32(&mv, out);
 	}
-	return load_tensor_f32(&mv, out);
+	return load_weight_f32(tv, out);
 }
 
 int load_conv1d_f32_from_store(const ModelStore *store,
@@ -716,17 +718,27 @@ int load_conv1d_f32_from_store(const ModelStore *store,
 			       std::vector<uint8_t> &scratch,
 			       std::vector<float> &out)
 {
-	if (!conv)
+	if (!conv || conv_k == 0u || channels == 0u)
 		return -EINVAL;
-	TensorView mv = *conv;
-	if (store) {
-		int rc = store->materialize_tensor(*conv, scratch, &mv.data, &mv.nbytes, nullptr);
-		if (rc != 0)
-			return rc;
-	} else if (!mv.data) {
+	std::vector<float> conv_raw;
+	int rc = load_tensor_f32_from_store(store, conv, scratch, conv_raw);
+	if (rc != 0 || conv_raw.size() != static_cast<size_t>(conv_k) * channels)
 		return -EINVAL;
+	if (conv->dims[0] == conv_k) {
+		out = std::move(conv_raw);
+		return 0;
 	}
-	return load_conv1d_weight_f32(&mv, conv_k, channels, out);
+	if (conv->dims[0] == channels && conv->dims[1] == conv_k) {
+		out.resize(conv_raw.size());
+		for (uint32_t c = 0u; c < channels; c++) {
+			for (uint32_t m = 0u; m < conv_k; m++) {
+				out[static_cast<size_t>(c) * conv_k + m] =
+					conv_raw[static_cast<size_t>(m) * channels + c];
+			}
+		}
+		return 0;
+	}
+	return -EINVAL;
 }
 
 int resolve_model_weights(const ModelStore &store,
