@@ -260,7 +260,11 @@ std::vector<std::string> make_vocab(uint32_t V)
 	return v;
 }
 
-std::string write_tiny_model(ArchKind arch, uint32_t seed)
+std::string write_tiny_model(ArchKind arch,
+			     uint32_t seed,
+			     uint32_t idx_topk_override = 2u,
+			     uint32_t idx_kpool_override = 2u,
+			     bool with_mtp = false)
 {
 	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 4u, NKV = 2u, HD = 16u;
 	const uint32_t R = 16u;
@@ -276,8 +280,12 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed)
 	w.add_str_arr("tokenizer.ggml.tokens", make_vocab(V));
 	w.add_u32("tokenizer.ggml.eos_token_id", 1u);
 
-	const uint32_t n_layers = 2u; /* layer 0 linear (for hybrid), layer 1 full */
+	const uint32_t n_trunk  = 2u; /* layer 0 linear (for hybrid), layer 1 full */
+	const uint32_t n_mtp    = with_mtp ? 1u : 0u;
+	const uint32_t n_layers = n_trunk + n_mtp;
 	w.add_u32(a + ".block_count", n_layers);
+	if (with_mtp)
+		w.add_u32(a + ".nextn_predict_layers", n_mtp);
 	w.add_u32(a + ".embedding_length", D);
 	w.add_u32(a + ".attention.head_count", NH);
 	w.add_u32(a + ".attention.head_count_kv", NKV);
@@ -293,7 +301,9 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed)
 	const uint32_t NE = 4u, TOPK = 2u, DFF_E = 32u, DFF_S = 32u;
 
 	const uint32_t hc_mult = 2u, hc_lr = 16u, hc_dim = D * hc_mult;
-	const uint32_t idx_nh = 2u, idx_hd = 16u, idx_topk = 2u, idx_kpool = 2u;
+	const uint32_t idx_nh = 2u, idx_hd = 16u;
+	const uint32_t idx_topk  = idx_topk_override;
+	const uint32_t idx_kpool = idx_kpool_override;
 	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_hd = 16u, ple_in = ple_nh * ple_hd;
 	const uint32_t ple_ck = 4u, ple_rows = 128u;
 
@@ -398,6 +408,13 @@ std::string write_tiny_model(ArchKind arch, uint32_t seed)
 				w.add_f32_tensor(p + "indexer.q_norm.weight", {idx_hd}, nvec(rng, idx_hd));
 				w.add_f32_tensor(p + "indexer.k_norm.weight", {idx_hd}, nvec(rng, idx_hd));
 			}
+		}
+
+		if (with_mtp && l == n_trunk) {
+			w.add_f32_tensor(p + "nextn.eh_proj.weight", {2u * D, D}, rvec(rng, 2u * D * D, s));
+			w.add_f32_tensor(p + "nextn.enorm.weight", {D}, nvec(rng, D));
+			w.add_f32_tensor(p + "nextn.hnorm.weight", {D}, nvec(rng, D));
+			w.add_f32_tensor(p + "nextn.shared_head_norm.weight", {D}, nvec(rng, D));
 		}
 
 		if (arch == ArchKind::Qwen3 || arch == ArchKind::Qwen35) {
@@ -1341,10 +1358,10 @@ void test_cpu_snapshot_prefix_truncation_and_nonzero_capture()
 #ifndef CINDER_BATCH_TEST_CPU_ONLY
 void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
 {
-	std::string path = write_tiny_model(arch, 200u + static_cast<uint32_t>(arch));
+	ScopedTempFile tmp(write_tiny_model(arch, 200u + static_cast<uint32_t>(arch)));
 	GgufFile gguf;
 	std::string err;
-	CHECK(gguf.open(path, &err) == 0, err.c_str());
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
 	ModelConfig cfg;
 	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
 
@@ -1352,6 +1369,7 @@ void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
 	auto ref_mtl = create_metal_backend(mctx);
 	auto bat     = create_metal_backend(mctx);
 	CHECK(ref_cpu && ref_mtl && bat, "create backends");
+	CHECK(ref_mtl->max_slots() == 1u && bat->max_slots() == 1u, "metal pre-alloc max_slots == 1");
 	CHECK(ref_cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
 	      ref_cpu->alloc_state(64u) == 0, "cpu ref init");
 	CHECK(ref_mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
@@ -1363,27 +1381,492 @@ void test_arch_metal(cinder_metal_ctx_t *mctx, ArchKind arch, const char *name)
 	std::string label_cpu = std::string(name) + " vs cpu-ref";
 	run_multislot_suite(label_mtl.c_str(), *ref_mtl, *bat, cfg, 1e-5f);
 	run_multislot_suite(label_cpu.c_str(), *ref_cpu, *bat, cfg, 1e-3f);
-	unlink(path.c_str());
+}
+
+void test_metal_qsa_mixed_and_fallback(cinder_metal_ctx_t *mctx)
+{
+	/* 1. Mixed sparse+dense QSA batch (pos=0 dense, pos=1 dense, pos=4 sparse, pos=5 sparse) */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 601u, 2u, 2u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+		auto ref_cpu = create_cpu_backend();
+		auto ref_mtl = create_metal_backend(mctx);
+		auto bat     = create_metal_backend(mctx);
+		CHECK(ref_cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_cpu->alloc_state(64u) == 0, "qsa mixed cpu ref init");
+		CHECK(ref_mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_mtl->alloc_state(64u) == 0, "qsa mixed mtl ref init");
+		CHECK(bat->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      bat->alloc_state_slots(64u, 4u) == 0, "qsa mixed bat init");
+
+		const std::vector<std::vector<int32_t>> prefixes = {
+			{3, 7, 11, 15},         /* slot 0: len 4 -> dec at pos=4 (end_pos=5 > 2, sparse) */
+			{5},                    /* slot 1: len 1 -> dec at pos=1 (end_pos=2 <= 2, dense) */
+			{},                     /* slot 2: len 0 -> dec at pos=0 (end_pos=1 <= 2, dense) */
+			{4, 8, 12, 16, 20},     /* slot 3: len 5 -> dec at pos=5 (end_pos=6 > 2, sparse) */
+		};
+		for (uint32_t s = 0u; s < 4u; s++) {
+			if (prefixes[s].empty())
+				continue;
+			const uint32_t n = static_cast<uint32_t>(prefixes[s].size());
+			CHECK(bat->set_ple_tokens_slot(s, prefixes[s].data(), 0u, n) == 0 &&
+			      bat->embed_tokens(prefixes[s].data(), n) == 0 &&
+			      bat->run_layer_range_slot(0u, cfg.n_layers, s, 0u, n) == 0 &&
+			      bat->sync() == 0, "qsa mixed prefill");
+		}
+
+		/* Permuted batch combining sparse + dense + pos==0 in one call */
+		const uint32_t order[4] = {3u, 2u, 0u, 1u};
+		const int32_t  toks[4]  = {29, 31, 33, 35};
+		BatchItem items[4];
+		for (uint32_t i = 0u; i < 4u; i++)
+			items[i] = BatchItem{order[i], static_cast<uint32_t>(prefixes[order[i]].size())};
+
+		const uint32_t V = cfg.vocab_size;
+		std::vector<float> bat_lg(4u * V, 0.0f);
+		CHECK(bat->set_ple_tokens_batched(items, toks, 4u) == 0 &&
+		      bat->embed_tokens(toks, 4u) == 0 &&
+		      bat->run_layer_range_batched(0u, cfg.n_layers, items, 4u) == 0 &&
+		      bat->final_norm_and_lm_head(4u, false, bat_lg.data()) == 0 &&
+		      bat->sync() == 0, "qsa mixed batched dec");
+
+		float err_mtl = 0.0f, err_cpu = 0.0f;
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t s = order[i];
+			const auto &pr = prefixes[s];
+			auto eval_ref = [&](ComputeBackend &be, std::vector<float> &out) {
+				be.reset_state();
+				out.assign(V, 0.0f);
+				if (!pr.empty()) {
+					const uint32_t n = static_cast<uint32_t>(pr.size());
+					CHECK(be.set_ple_tokens(pr.data(), 0u, n) == 0 &&
+					      be.embed_tokens(pr.data(), n) == 0 &&
+					      be.run_layer_range(0u, cfg.n_layers, 0u, n) == 0, "qsa ref pf");
+				}
+				const uint32_t p = static_cast<uint32_t>(pr.size());
+				CHECK(be.set_ple_tokens(&toks[i], p, 1u) == 0 &&
+				      be.embed_tokens(&toks[i], 1u) == 0 &&
+				      be.run_layer_range(0u, cfg.n_layers, p, 1u) == 0 &&
+				      be.final_norm_and_lm_head(1u, true, out.data()) == 0 &&
+				      be.sync() == 0, "qsa ref dec");
+			};
+			std::vector<float> rm, rc;
+			eval_ref(*ref_mtl, rm);
+			eval_ref(*ref_cpu, rc);
+			CHECK(compare_logits_finite(bat_lg.data() + static_cast<size_t>(i) * V, rm.data(), V, err_mtl),
+			      "non-finite logit in qsa mixed vs metal-single");
+			CHECK(compare_logits_finite(bat_lg.data() + static_cast<size_t>(i) * V, rc.data(), V, err_cpu),
+			      "non-finite logit in qsa mixed vs cpu-ref");
+		}
+		CHECK(err_mtl <= 1e-5f, "qsa mixed batch vs metal-single exceeded tol");
+		CHECK(err_cpu <= 1e-3f, "qsa mixed batch vs cpu-ref exceeded tol");
+		std::printf("[PASS] metal_qsa_mixed_sparse_dense: mtl_err=%.3e cpu_err=%.3e\n", err_mtl, err_cpu);
+	}
+
+	/* 2. 0 < indexer_top_k < qsa_kpool (1 < 2): dense fallback parity between single-slot & batched */
+	{
+		ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 602u, 1u, 2u));
+		GgufFile gguf;
+		std::string err;
+		CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+		CHECK(cfg.indexer_top_k == 1u && cfg.qsa_compress_ratio(1u) == 2u, "fallback cfg check");
+
+		auto ref_cpu = create_cpu_backend();
+		auto ref_mtl = create_metal_backend(mctx);
+		auto bat     = create_metal_backend(mctx);
+		CHECK(ref_cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_cpu->alloc_state(64u) == 0, "qsa fb cpu init");
+		CHECK(ref_mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      ref_mtl->alloc_state(64u) == 0, "qsa fb mtl init");
+		CHECK(bat->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+		      bat->alloc_state_slots(64u, 2u) == 0, "qsa fb bat init");
+
+		const std::vector<int32_t> p0 = {3, 7, 11, 15};
+		const std::vector<int32_t> p1 = {5, 13, 21};
+		CHECK(bat->set_ple_tokens_slot(0u, p0.data(), 0u, 4u) == 0 &&
+		      bat->embed_tokens(p0.data(), 4u) == 0 &&
+		      bat->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 4u) == 0, "qsa fb pf0");
+		CHECK(bat->set_ple_tokens_slot(1u, p1.data(), 0u, 3u) == 0 &&
+		      bat->embed_tokens(p1.data(), 3u) == 0 &&
+		      bat->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 3u) == 0, "qsa fb pf1");
+
+		const BatchItem items[2] = {{1u, 3u}, {0u, 4u}};
+		const int32_t   toks[2]  = {19, 23};
+		const uint32_t  V        = cfg.vocab_size;
+		std::vector<float> bat_lg(2u * V, 0.0f);
+		CHECK(bat->set_ple_tokens_batched(items, toks, 2u) == 0 &&
+		      bat->embed_tokens(toks, 2u) == 0 &&
+		      bat->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0 &&
+		      bat->final_norm_and_lm_head(2u, false, bat_lg.data()) == 0 &&
+		      bat->sync() == 0, "qsa fb dec");
+
+		float err_mtl = 0.0f, err_cpu = 0.0f;
+		for (int i = 0; i < 2; i++) {
+			const auto &pr = (i == 0) ? p1 : p0;
+			const uint32_t p = static_cast<uint32_t>(pr.size());
+			auto eval = [&](ComputeBackend &be, std::vector<float> &out) {
+				be.reset_state();
+				out.assign(V, 0.0f);
+				CHECK(be.set_ple_tokens(pr.data(), 0u, p) == 0 &&
+				      be.embed_tokens(pr.data(), p) == 0 &&
+				      be.run_layer_range(0u, cfg.n_layers, 0u, p) == 0 &&
+				      be.set_ple_tokens(&toks[i], p, 1u) == 0 &&
+				      be.embed_tokens(&toks[i], 1u) == 0 &&
+				      be.run_layer_range(0u, cfg.n_layers, p, 1u) == 0 &&
+				      be.final_norm_and_lm_head(1u, true, out.data()) == 0 &&
+				      be.sync() == 0, "qsa fb ref");
+			};
+			std::vector<float> rm, rc;
+			eval(*ref_mtl, rm);
+			eval(*ref_cpu, rc);
+			CHECK(compare_logits_finite(bat_lg.data() + static_cast<size_t>(i) * V, rm.data(), V, err_mtl),
+			      "non-finite logit in qsa fallback vs mtl");
+			CHECK(compare_logits_finite(bat_lg.data() + static_cast<size_t>(i) * V, rc.data(), V, err_cpu),
+			      "non-finite logit in qsa fallback vs cpu");
+		}
+		CHECK(err_mtl <= 1e-5f, "qsa dense fallback vs metal-single exceeded tol");
+		CHECK(err_cpu <= 1e-3f, "qsa dense fallback vs cpu-ref exceeded tol");
+		std::printf("[PASS] metal_qsa_topk_lt_kpool_dense_fallback: mtl_err=%.3e cpu_err=%.3e\n",
+			    err_mtl, err_cpu);
+	}
+}
+
+void test_metal_max_slots_and_pos0(cinder_metal_ctx_t *mctx)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35, 650u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	auto ref_cpu = create_cpu_backend();
+	auto ref_mtl = create_metal_backend(mctx);
+	auto bat     = create_metal_backend(mctx);
+	CHECK(ref_cpu->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref_cpu->alloc_state(64u) == 0, "max_slots cpu init");
+	CHECK(ref_mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref_mtl->alloc_state(64u) == 0, "max_slots mtl init");
+	CHECK(bat->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      bat->alloc_state_slots(64u, kMaxBatchSlots) == 0 &&
+	      bat->max_slots() == kMaxBatchSlots, "max_slots bat init");
+
+	const uint32_t V = cfg.vocab_size;
+	/* 3-token sequences for all kMaxBatchSlots (16 > MATMUL_TILE_T=4) starting directly at pos==0 */
+	int32_t seq[kMaxBatchSlots][3];
+	for (uint32_t s = 0u; s < kMaxBatchSlots; s++) {
+		seq[s][0] = static_cast<int32_t>((s * 3u + 2u) % V);
+		seq[s][1] = static_cast<int32_t>((s * 5u + 7u) % V);
+		seq[s][2] = static_cast<int32_t>((s * 7u + 13u) % V);
+	}
+
+	/* Step 0: all 16 slots at pos==0 in permuted order (exercises pos==0 + B=16 > tile 4) */
+	{
+		std::vector<BatchItem> items(kMaxBatchSlots);
+		std::vector<int32_t>   toks(kMaxBatchSlots);
+		for (uint32_t i = 0u; i < kMaxBatchSlots; i++) {
+			const uint32_t s = (i * 5u + 3u) % kMaxBatchSlots;
+			items[i] = BatchItem{s, 0u};
+			toks[i]  = seq[s][0];
+		}
+		CHECK(bat->embed_tokens(toks.data(), kMaxBatchSlots) == 0 &&
+		      bat->run_layer_range_batched(0u, cfg.n_layers, items.data(), kMaxBatchSlots) == 0 &&
+		      bat->sync() == 0, "max_slots step 0 (pos==0)");
+	}
+
+	/* Step 1: all 16 slots at pos==1 in reversed order */
+	{
+		std::vector<BatchItem> items(kMaxBatchSlots);
+		std::vector<int32_t>   toks(kMaxBatchSlots);
+		for (uint32_t i = 0u; i < kMaxBatchSlots; i++) {
+			const uint32_t s = kMaxBatchSlots - 1u - i;
+			items[i] = BatchItem{s, 1u};
+			toks[i]  = seq[s][1];
+		}
+		CHECK(bat->embed_tokens(toks.data(), kMaxBatchSlots) == 0 &&
+		      bat->run_layer_range_batched(0u, cfg.n_layers, items.data(), kMaxBatchSlots) == 0 &&
+		      bat->sync() == 0, "max_slots step 1");
+	}
+
+	/* Step 2: 9-slot non-multiple-of-4 batch at pos==2 (B=9 > 4) */
+	const uint32_t sub_slots[9] = {15u, 0u, 8u, 3u, 12u, 5u, 14u, 7u, 1u};
+	std::vector<BatchItem> items2(9u);
+	std::vector<int32_t>   toks2(9u);
+	for (uint32_t i = 0u; i < 9u; i++) {
+		items2[i] = BatchItem{sub_slots[i], 2u};
+		toks2[i]  = seq[sub_slots[i]][2];
+	}
+	std::vector<float> bat_lg(9u * V, 0.0f);
+	CHECK(bat->embed_tokens(toks2.data(), 9u) == 0 &&
+	      bat->run_layer_range_batched(0u, cfg.n_layers, items2.data(), 9u) == 0 &&
+	      bat->final_norm_and_lm_head(9u, false, bat_lg.data()) == 0 &&
+	      bat->sync() == 0, "max_slots step 2 (B=9)");
+
+	float err_mtl = 0.0f, err_cpu = 0.0f;
+	for (uint32_t i = 0u; i < 9u; i++) {
+		const uint32_t s = sub_slots[i];
+		auto eval = [&](ComputeBackend &be, std::vector<float> &out) {
+			be.reset_state();
+			out.assign(V, 0.0f);
+			for (uint32_t p = 0u; p < 3u; p++) {
+				CHECK(be.embed_tokens(&seq[s][p], 1u) == 0 &&
+				      be.run_layer_range(0u, cfg.n_layers, p, 1u) == 0, "max_slots ref step");
+			}
+			CHECK(be.final_norm_and_lm_head(1u, true, out.data()) == 0 && be.sync() == 0,
+			      "max_slots ref head");
+		};
+		std::vector<float> rm, rc;
+		eval(*ref_mtl, rm);
+		eval(*ref_cpu, rc);
+		const float *row = bat_lg.data() + static_cast<size_t>(i) * V;
+		CHECK(argmax_row(row, V) == argmax_row(rm.data(), V), "max_slots argmax vs mtl mismatch");
+		CHECK(argmax_row(row, V) == argmax_row(rc.data(), V), "max_slots argmax vs cpu mismatch");
+		CHECK(compare_logits_finite(row, rm.data(), V, err_mtl),
+		      "non-finite logit in max_slots vs mtl");
+		CHECK(compare_logits_finite(row, rc.data(), V, err_cpu),
+		      "non-finite logit in max_slots vs cpu");
+	}
+	/* Note: B>1 uses scalar tiled matmul while B==1 uses float4 simdgroup matmul; a 1-ULP
+	 * FMA rounding difference across an FP16 KV boundary can shift logits by ~5e-5. */
+	CHECK(err_mtl <= 1e-4f, "max_slots (B=16/B=9, pos==0) vs metal-single exceeded tol");
+	CHECK(err_cpu <= 1e-3f, "max_slots (B=16/B=9, pos==0) vs cpu-ref exceeded tol");
+	std::printf("[PASS] metal_max_slots_and_pos0 (B=%u & B=9): mtl_err=%.3e cpu_err=%.3e\n",
+		    kMaxBatchSlots, err_mtl, err_cpu);
+}
+
+void test_metal_negative_mtp_and_history(cinder_metal_ctx_t *mctx)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 700u, 2u, 2u, /*with_mtp=*/true));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+	CHECK(cfg.n_mtp_layers == 1u, "mtp config parsed");
+
+	ScopedSharedBuf sh;
+	CHECK(sh.init(256u * 1024u), "metal neg shared buf");
+
+	auto mtl = create_metal_backend(mctx);
+	ExpertSlice full_with_mtp{0u, cfg.n_experts, false, /*load_mtp=*/true};
+	CHECK(mtl && mtl->max_slots() == 1u, "mtl pre-alloc max_slots == 1");
+	CHECK(mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true, full_with_mtp) == 0, "mtl mtp load");
+	CHECK(mtl->alloc_state_slots(0u, 1u) == -EINVAL &&
+	      mtl->alloc_state_slots(64u, 0u) == -EINVAL &&
+	      mtl->alloc_state_slots(64u, kMaxBatchSlots + 1u) == -EINVAL, "mtl alloc bounds");
+	CHECK(mtl->alloc_state_slots(64u, 3u) == 0 && mtl->max_slots() == 3u, "mtl 3 slots");
+
+	/* n_items == 0 no-op checks */
+	uint32_t rem = 77u;
+	CHECK(mtl->set_ple_tokens_slot(0u, nullptr, 0u, 0u) == 0, "mtl set_ple_slot n==0");
+	CHECK(mtl->set_ple_tokens_batched(nullptr, nullptr, 0u) == 0, "mtl set_ple_batched n==0");
+	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, nullptr, 0u) == 0, "mtl run_layer n==0");
+	CHECK(mtl->run_layer_split_moe_begin_batched(0u, nullptr, 0u, 2u, 4u, sh.buf(), 0u, 65536u, true, &rem) == 0 &&
+	      rem == 0u, "mtl split_begin n==0 must return 0 and zero out_remote_active");
+
+	/* Null rejection even on non-PLE models */
+	const BatchItem one_item[1] = {{0u, 0u}};
+	const int32_t   one_tok[1]  = {3};
+	CHECK(mtl->set_ple_tokens_slot(0u, nullptr, 0u, 1u) == -EINVAL, "mtl ple_slot null toks");
+	CHECK(mtl->set_ple_tokens_batched(nullptr, one_tok, 1u) == -EINVAL, "mtl ple_batched null items");
+	CHECK(mtl->set_ple_tokens_batched(one_item, nullptr, 1u) == -EINVAL, "mtl ple_batched null toks");
+	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, nullptr, 1u) == -EINVAL, "mtl run_layer null items");
+
+	/* Duplicate slot_id, n_items > max_slots, OOB slot_id, OOB pos */
+	const int32_t four_toks[4] = {3, 4, 5, 6};
+	CHECK(mtl->embed_tokens(four_toks, 4u) == 0, "mtl embed 4");
+	const BatchItem dup_items[2] = {{1u, 0u}, {1u, 1u}};
+	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, dup_items, 2u) == -EINVAL,
+	      "mtl duplicate slot_id in run_layer_range_batched must fail");
+	rem = 55u;
+	CHECK(mtl->run_layer_split_moe_begin_batched(0u, dup_items, 2u, 2u, 4u, sh.buf(), 0u, 65536u, true, &rem) == -EINVAL &&
+	      rem == 0u, "mtl duplicate slot_id in split_moe_begin_batched must fail and zero rem");
+	const BatchItem too_many[4] = {{0u, 0u}, {1u, 0u}, {2u, 0u}, {0u, 1u}};
+	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, too_many, 4u) == -EINVAL,
+	      "mtl n_items > max_slots must fail");
+	const BatchItem oob_slot[1] = {{3u, 0u}};
+	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, oob_slot, 1u) == -EINVAL, "mtl oob slot");
+	const BatchItem oob_pos[1] = {{0u, 64u}};
+	CHECK(mtl->run_layer_range_batched(0u, cfg.n_layers, oob_pos, 1u) == -EINVAL, "mtl oob pos");
+	CHECK(mtl->run_layer_range_slot(0u, cfg.n_layers, 3u, 0u, 1u) == -EINVAL, "mtl oob slot single");
+	mtl->reset_slot(99u); /* OOB reset_slot silent no-op */
+
+	/* Verify reset_slot(0u) clears mtp_h_tokens_ while reset_slot(1u) leaves it intact */
+	const int32_t mtp_pf[2] = {3, 7};
+	const int32_t mtp_t     = 11;
+	std::vector<float> mtp_lg(cfg.vocab_size, 0.0f);
+	CHECK(mtl->run_mtp_step(mtp_pf, 0u, 2u, sh.buf(), 0u, true, nullptr) == 0, "mtl mtp seed h");
+	mtl->reset_slot(1u);
+	CHECK(mtl->run_mtp_step(&mtp_t, 2u, 1u, nullptr, 0u, true, mtp_lg.data()) == 0,
+	      "reset_slot(1u) must NOT clear slot-0 mtp_h_tokens_");
+	mtl->reset_slot(0u);
+	CHECK(mtl->run_mtp_step(&mtp_t, 0u, 1u, nullptr, 0u, true, mtp_lg.data()) == -EINVAL,
+	      "reset_slot(0u) must clear mtp_h_tokens_ so chained h_shared==nullptr fails");
+
+	/* Recurrent history survives alloc_state_slots re-allocation & stays isolated from slot 1 / batched */
+	CHECK(mtl->set_recurrent_history_mode(true, 4u) == 0, "mtl enable rec history");
+	CHECK(mtl->alloc_state_slots(64u, 3u) == 0, "mtl realloc preserving rec history");
+	const int32_t p0[3] = {3, 7, 11};
+	const int32_t p1[3] = {5, 13, 19};
+	CHECK(mtl->embed_tokens(p0, 3u) == 0 &&
+	      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0, "mtl hist slot 0");
+	CHECK(mtl->embed_tokens(p1, 3u) == 0 &&
+	      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 3u) == 0, "mtl hist slot 1");
+	const BatchItem b1[1] = {{1u, 3u}};
+	const int32_t t1 = 23;
+	CHECK(mtl->embed_tokens(&t1, 1u) == 0 &&
+	      mtl->run_layer_range_batched(0u, cfg.n_layers, b1, 1u) == 0, "mtl hist batched slot 1");
+	CHECK(mtl->commit_recurrent_slot(1u) == 0, "mtl commit slot 0 history idx 1");
+	CHECK(mtl->set_recurrent_history_mode(false, 0u) == 0, "mtl disable rec history");
+
+	const int32_t next_tok = 29;
+	std::vector<float> got_lg(cfg.vocab_size, 0.0f);
+	std::vector<float> ref_lg(cfg.vocab_size, 0.0f);
+	CHECK(mtl->embed_tokens(&next_tok, 1u) == 0 &&
+	      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 2u, 1u) == 0 &&
+	      mtl->final_norm_and_lm_head(1u, true, got_lg.data()) == 0 &&
+	      mtl->sync() == 0, "mtl hist post-commit");
+
+	auto ref = create_metal_backend(mctx);
+	CHECK(ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref->alloc_state(64u) == 0, "mtl hist ref init");
+	CHECK(ref->embed_tokens(p0, 2u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 0u, 2u) == 0 &&
+	      ref->embed_tokens(&next_tok, 1u) == 0 &&
+	      ref->run_layer_range(0u, cfg.n_layers, 2u, 1u) == 0 &&
+	      ref->final_norm_and_lm_head(1u, true, ref_lg.data()) == 0 &&
+	      ref->sync() == 0, "mtl hist ref prefix");
+
+	float err_hist = 0.0f;
+	CHECK(compare_logits_finite(got_lg.data(), ref_lg.data(), cfg.vocab_size, err_hist),
+	      "non-finite logit in mtl rec history");
+	CHECK(err_hist <= 1e-5f, "mtl slot-0 rec history perturbed by realloc/slot1/batched");
+	std::printf("[PASS] metal_negative_mtp_and_history: err_hist=%.3e\n", err_hist);
+}
+
+void test_metal_qwen4exp_snapshot_and_ple_contracts(cinder_metal_ctx_t *mctx)
+{
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen4Exp, 755u));
+	GgufFile gguf;
+	std::string err;
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
+	ModelConfig cfg;
+	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
+
+	const uint32_t V = cfg.vocab_size;
+	auto be = create_metal_backend(mctx);
+	CHECK(be->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      be->alloc_state_slots(64u, 3u) == 0 && be->max_slots() == 3u, "mtl q4e init");
+
+	/* PLE pre-allocation bounds, overflow, and n_tokens==0 contracts */
+	const int32_t dummy_toks[2] = {3, 4};
+	CHECK(be->set_ple_tokens_slot(0u, nullptr, 0u, 0u) == 0, "mtl q4e ple n==0");
+	CHECK(be->set_ple_tokens_slot(0u, dummy_toks, 0xFFFFFFFFu, 2u) == -EINVAL,
+	      "mtl q4e ple pos+n overflow must reject before alloc");
+	CHECK(be->set_ple_tokens_slot(3u, dummy_toks, 0u, 1u) == -EINVAL, "mtl q4e ple oob slot");
+	CHECK(be->set_ple_tokens_slot(0u, dummy_toks, 64u, 1u) == -EINVAL, "mtl q4e ple oob pos");
+
+	const std::vector<int32_t> p0 = {3, 7, 11, 15, 19};     /* len 5 > idx_topk(2) -> QSA active */
+	const std::vector<int32_t> p1 = {4, 8, 12, 16, 20, 24}; /* len 6 neighbor slot */
+
+	CHECK(be->set_ple_tokens_slot(0u, p0.data(), 0u, static_cast<uint32_t>(p0.size())) == 0 &&
+	      be->embed_tokens(p0.data(), static_cast<uint32_t>(p0.size())) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, static_cast<uint32_t>(p0.size())) == 0 &&
+	      be->sync() == 0, "mtl q4e pf 0");
+	StateSnapshot snap0;
+	CHECK(be->capture_state_snapshot_slot(0u, static_cast<uint32_t>(p0.size()), 0u, snap0) == 0 &&
+	      !snap0.empty(), "mtl q4e snap 0");
+
+	CHECK(be->set_ple_tokens_slot(1u, p1.data(), 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      be->embed_tokens(p1.data(), static_cast<uint32_t>(p1.size())) == 0 &&
+	      be->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      be->sync() == 0, "mtl q4e pf 1");
+
+	/* Restore snap0 into slot 2 (triggers GPU QSA kpool repool + PLE history/conv copy) */
+	CHECK(be->restore_state_snapshot_slot(2u, snap0) == 0, "mtl q4e restore slot 2");
+
+	/* Truncated snapshot restore into slot 1 must fail with -EINVAL and NOT corrupt slot 1 */
+	StateSnapshot trunc_snap = snap0;
+	trunc_snap.payload.resize(trunc_snap.payload.size() - 4u);
+	CHECK(be->restore_state_snapshot_slot(1u, trunc_snap) == -EINVAL,
+	      "mtl truncated snapshot must fail with -EINVAL");
+
+	/* Partially invalid set_ple_tokens_batched must NOT mutate slot 1 PLE history */
+	const BatchItem bad_ple[2] = {{1u, 0u}, {1u, 64u}};
+	const int32_t   bad_tok[2] = {42, 43};
+	CHECK(be->set_ple_tokens_batched(bad_ple, bad_tok, 2u) == -EINVAL,
+	      "mtl partial-invalid set_ple_tokens_batched must reject before mutating slot 1");
+
+	auto ref1 = create_metal_backend(mctx);
+	CHECK(ref1->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref1->alloc_state(64u) == 0, "mtl q4e ref1 init");
+	CHECK(ref1->set_ple_tokens(p1.data(), 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      ref1->embed_tokens(p1.data(), static_cast<uint32_t>(p1.size())) == 0 &&
+	      ref1->run_layer_range(0u, cfg.n_layers, 0u, static_cast<uint32_t>(p1.size())) == 0 &&
+	      ref1->sync() == 0, "mtl q4e ref1 pf");
+
+	float diff_02 = 0.0f, diff_1 = 0.0f;
+	const int32_t step_toks[2][3] = {{29, 31, 29}, {35, 37, 35}};
+	for (uint32_t st = 0u; st < 2u; st++) {
+		const BatchItem items[3] = {
+			{2u, static_cast<uint32_t>(p0.size()) + st},
+			{1u, static_cast<uint32_t>(p1.size()) + st},
+			{0u, static_cast<uint32_t>(p0.size()) + st},
+		};
+		std::vector<float> lg(3u * V, 0.0f);
+		CHECK(be->set_ple_tokens_batched(items, step_toks[st], 3u) == 0 &&
+		      be->embed_tokens(step_toks[st], 3u) == 0 &&
+		      be->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0 &&
+		      be->final_norm_and_lm_head(3u, false, lg.data()) == 0 &&
+		      be->sync() == 0, "mtl q4e dec 2/1/0");
+
+		CHECK(compare_logits_finite(lg.data(), lg.data() + 2u * V, V, diff_02),
+		      "non-finite logit in mtl q4e slot 0 vs 2");
+
+		std::vector<float> ref_lg(V, 0.0f);
+		const int32_t t1 = step_toks[st][1];
+		CHECK(ref1->set_ple_tokens(&t1, static_cast<uint32_t>(p1.size()) + st, 1u) == 0 &&
+		      ref1->embed_tokens(&t1, 1u) == 0 &&
+		      ref1->run_layer_range(0u, cfg.n_layers, static_cast<uint32_t>(p1.size()) + st, 1u) == 0 &&
+		      ref1->final_norm_and_lm_head(1u, true, ref_lg.data()) == 0 &&
+		      ref1->sync() == 0, "mtl q4e ref1 dec");
+		CHECK(compare_logits_finite(lg.data() + V, ref_lg.data(), V, diff_1),
+		      "non-finite logit in mtl q4e slot 1 vs ref");
+	}
+	CHECK(diff_02 <= 1e-5f, "mtl q4e slot 2 restored from snap0 must match slot 0");
+	CHECK(diff_1 <= 1e-5f, "mtl q4e slot 1 must remain intact after failed trunc restore & bad PLE");
+	std::printf("[PASS] metal_qwen4exp_snapshot_and_ple_contracts: diff_02=%.3e diff_1=%.3e\n",
+		    diff_02, diff_1);
 }
 
 void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 {
-	std::string path = write_tiny_model(ArchKind::Qwen35Moe, 777u);
+	ScopedTempFile tmp(write_tiny_model(ArchKind::Qwen35Moe, 777u));
 	GgufFile gguf;
 	std::string err;
-	CHECK(gguf.open(path, &err) == 0, err.c_str());
+	CHECK(gguf.open(tmp.path(), &err) == 0, err.c_str());
 	ModelConfig cfg;
 	CHECK(gguf.parse_model_config(cfg, &err) == 0, err.c_str());
 
-	/* 1. Metal multi-slot snapshot isolation */
-	auto mtl = create_metal_backend(mctx);
-	CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0, "mtl load");
-	CHECK(mtl->alloc_state_slots(64u, 0u) == -EINVAL &&
-	      mtl->alloc_state_slots(64u, kMaxBatchSlots + 1u) == -EINVAL, "mtl bounds");
-	CHECK(mtl->alloc_state_slots(64u, 3u) == 0 && mtl->max_slots() == 3u, "mtl 3 slots");
+	const uint32_t V = cfg.vocab_size;
 
-	std::vector<int32_t> p0 = {3, 7, 11};
-	std::vector<int32_t> p1 = {5, 13, 19, 23};
+	/* 1. Metal multi-slot snapshot + neighbor-slot isolation */
+	auto mtl  = create_metal_backend(mctx);
+	auto ref1 = create_metal_backend(mctx);
+	CHECK(mtl && mtl->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0, "mtl load");
+	CHECK(mtl->alloc_state_slots(64u, 3u) == 0 && mtl->max_slots() == 3u, "mtl 3 slots");
+	CHECK(ref1 && ref1->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
+	      ref1->alloc_state(64u) == 0, "mtl ref1 init");
+
+	const std::vector<int32_t> p0 = {3, 7, 11};
+	const std::vector<int32_t> p1 = {5, 13, 19, 23};
 	CHECK(mtl->embed_tokens(p0.data(), 3u) == 0 &&
 	      mtl->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0 && mtl->sync() == 0, "mtl slot 0");
 	StateSnapshot snap0;
@@ -1393,19 +1876,30 @@ void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 	      mtl->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 4u) == 0 && mtl->sync() == 0, "mtl slot 1");
 	CHECK(mtl->restore_state_snapshot_slot(2u, snap0) == 0, "mtl restore slot 2");
 
-	int32_t next_toks[3] = {15, 21, 15};
-	BatchItem items[3] = {{0u, 3u}, {1u, 4u}, {2u, 3u}};
-	std::vector<float> lg(3u * cfg.vocab_size, 0.0f);
+	const int32_t next_toks[3] = {15, 21, 15};
+	const BatchItem items[3]   = {{0u, 3u}, {1u, 4u}, {2u, 3u}};
+	std::vector<float> lg(3u * V, 0.0f);
 	CHECK(mtl->embed_tokens(next_toks, 3u) == 0 &&
 	      mtl->run_layer_range_batched(0u, cfg.n_layers, items, 3u) == 0 &&
 	      mtl->final_norm_and_lm_head(3u, false, lg.data()) == 0 && mtl->sync() == 0, "mtl decode 0/1/2");
 
-	float diff_02 = 0.0f;
-	for (uint32_t v = 0u; v < cfg.vocab_size; v++)
-		diff_02 = std::max(diff_02, std::fabs(lg[v] - lg[2u * cfg.vocab_size + v]));
-	CHECK(diff_02 < 1e-5f, "mtl slot 2 restore must match slot 0");
+	std::vector<float> ref1_lg(V, 0.0f);
+	CHECK(ref1->embed_tokens(p1.data(), 4u) == 0 &&
+	      ref1->run_layer_range(0u, cfg.n_layers, 0u, 4u) == 0 &&
+	      ref1->embed_tokens(&next_toks[1], 1u) == 0 &&
+	      ref1->run_layer_range(0u, cfg.n_layers, 4u, 1u) == 0 &&
+	      ref1->final_norm_and_lm_head(1u, true, ref1_lg.data()) == 0 &&
+	      ref1->sync() == 0, "mtl ref1 dec");
 
-	/* 2. Batched ExpertSplit (Metal primary [0..2) + CPU worker [2..4)) vs single-slot CPU ref */
+	float diff_02 = 0.0f, diff_1 = 0.0f;
+	CHECK(compare_logits_finite(lg.data(), lg.data() + 2u * V, V, diff_02),
+	      "non-finite logit in mtl slot 0 vs 2");
+	CHECK(compare_logits_finite(lg.data() + V, ref1_lg.data(), V, diff_1),
+	      "non-finite logit in mtl neighbor slot 1");
+	CHECK(diff_02 <= 1e-5f, "mtl slot 2 restore must match slot 0");
+	CHECK(diff_1 <= 1e-5f, "mtl neighbor slot 1 must be unperturbed by slot 0->2 restore");
+
+	/* 2. Batched ExpertSplit (Metal primary [0..2) + CPU worker [2..4)) in non-identity order {1, 0} */
 	auto ref = create_cpu_backend();
 	CHECK(ref->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0 &&
 	      ref->alloc_state(64u) == 0, "cpu ref");
@@ -1419,20 +1913,17 @@ void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 	CHECK(sec->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sec_sl) == 0 &&
 	      sec->alloc_state_slots(64u, 2u) == 0, "sec split");
 
-	void *shared_raw = nullptr;
-	CHECK(posix_memalign(&shared_raw, 16384u, 256u * 1024u) == 0 && shared_raw != nullptr, "shared memalign");
-	std::memset(shared_raw, 0, 256u * 1024u);
-	cinder_metal_buf_t *shared = nullptr;
-	CHECK(cinder_metal_buf_wrap(mctx, shared_raw, 0u, 256u * 1024u, CINDER_METAL_FLAG_ALLOW_STAGED,
-				    nullptr, nullptr, &shared) == 0 && shared != nullptr, "shared buf");
+	ScopedSharedBuf sh;
+	CHECK(sh.init(256u * 1024u), "metal split ScopedSharedBuf");
 
 	auto run_split_layer_slot = [&](uint32_t l, uint32_t slot, uint32_t pos, uint32_t nt) {
 		uint32_t rem = 0u;
-		CHECK(pri->run_layer_split_moe_begin_slot(l, slot, pos, nt, 2u, 4u, shared, 0u, 65536u, true, &rem) == 0, "split begin slot");
+		CHECK(pri->run_layer_split_moe_begin_slot(l, slot, pos, nt, 2u, 4u, sh.buf(), 0u, 65536u, true, &rem) == 0,
+		      "split begin slot");
 		if (rem > 0u)
-			CHECK(sec->run_moe_experts_from_shared(l, nt, shared, 0u, 65536u, 131072u, true) == 0, "split sec");
+			CHECK(sec->run_moe_experts_from_shared(l, nt, sh.buf(), 0u, 65536u, 131072u, true) == 0, "split sec");
 		CHECK(pri->run_layer_split_moe_local(l, nt) == 0 &&
-		      pri->run_layer_split_moe_finish(l, nt, shared, 131072u, rem > 0u, true) == 0, "split finish");
+		      pri->run_layer_split_moe_finish(l, nt, sh.buf(), 131072u, rem > 0u, true) == 0, "split finish");
 	};
 
 	CHECK(pri->embed_tokens(p0.data(), 3u) == 0, "es p0");
@@ -1440,40 +1931,38 @@ void test_metal_snapshot_isolation_and_expert_split(cinder_metal_ctx_t *mctx)
 	CHECK(pri->embed_tokens(p1.data(), 4u) == 0, "es p1");
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) run_split_layer_slot(l, 1u, 0u, 4u);
 
-	int32_t bt[2] = {15, 21};
-	BatchItem bi[2] = {{0u, 3u}, {1u, 4u}};
+	const int32_t   bt[2] = {21, 15};
+	const BatchItem bi[2] = {{1u, 4u}, {0u, 3u}};
 	CHECK(pri->embed_tokens(bt, 2u) == 0, "es batch embed");
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
 		uint32_t rem = 0u;
-		CHECK(pri->run_layer_split_moe_begin_batched(l, bi, 2u, 2u, 4u, shared, 0u, 65536u, true, &rem) == 0, "es batch begin");
+		CHECK(pri->run_layer_split_moe_begin_batched(l, bi, 2u, 2u, 4u, sh.buf(), 0u, 65536u, true, &rem) == 0,
+		      "es batch begin");
 		if (rem > 0u)
-			CHECK(sec->run_moe_experts_from_shared(l, 2u, shared, 0u, 65536u, 131072u, true) == 0, "es batch sec");
+			CHECK(sec->run_moe_experts_from_shared(l, 2u, sh.buf(), 0u, 65536u, 131072u, true) == 0, "es batch sec");
 		CHECK(pri->run_layer_split_moe_local(l, 2u) == 0 &&
-		      pri->run_layer_split_moe_finish(l, 2u, shared, 131072u, rem > 0u, true) == 0, "es batch finish");
+		      pri->run_layer_split_moe_finish(l, 2u, sh.buf(), 131072u, rem > 0u, true) == 0, "es batch finish");
 	}
-	std::vector<float> es_lg(2u * cfg.vocab_size, 0.0f);
+	std::vector<float> es_lg(2u * V, 0.0f);
 	CHECK(pri->final_norm_and_lm_head(2u, false, es_lg.data()) == 0 && pri->sync() == 0, "es head");
 
 	float max_es = 0.0f;
-	for (int s = 0; s < 2; s++) {
+	for (int i = 0; i < 2; i++) {
 		ref->reset_state();
-		const auto &pr = (s == 0) ? p0 : p1;
-		int32_t tok = bt[s];
-		std::vector<float> rl(cfg.vocab_size, 0.0f);
+		const auto &pr = (bi[i].slot_id == 0u) ? p0 : p1;
+		int32_t tok = bt[i];
+		std::vector<float> rl(V, 0.0f);
 		CHECK(ref->embed_tokens(pr.data(), static_cast<uint32_t>(pr.size())) == 0 &&
 		      ref->run_layer_range(0u, cfg.n_layers, 0u, static_cast<uint32_t>(pr.size())) == 0 &&
 		      ref->embed_tokens(&tok, 1u) == 0 &&
 		      ref->run_layer_range(0u, cfg.n_layers, static_cast<uint32_t>(pr.size()), 1u) == 0 &&
 		      ref->final_norm_and_lm_head(1u, true, rl.data()) == 0, "es ref");
-		for (uint32_t v = 0u; v < cfg.vocab_size; v++)
-			max_es = std::max(max_es, std::fabs(es_lg[s * cfg.vocab_size + v] - rl[v]));
+		CHECK(compare_logits_finite(es_lg.data() + static_cast<size_t>(i) * V, rl.data(), V, max_es),
+		      "non-finite logit in batched expert-split");
 	}
 	CHECK(max_es < 1e-4f, "batched expert-split logit error >= 1e-4");
-	CHECK(cinder_metal_buf_destroy(shared) == 0, "shared destroy");
-	std::free(shared_raw);
-	std::printf("[PASS] metal_snapshot_isolation_and_batched_expert_split: diff_02=%.3e es_err=%.3e\n",
-		    diff_02, max_es);
-	unlink(path.c_str());
+	std::printf("[PASS] metal_snapshot_isolation_and_batched_expert_split: diff_02=%.3e diff_1=%.3e es_err=%.3e\n",
+		    diff_02, diff_1, max_es);
 }
 #endif
 
@@ -1502,6 +1991,10 @@ int main()
 	test_arch_metal(mctx, ArchKind::Qwen35,    "metal qwen35");
 	test_arch_metal(mctx, ArchKind::Qwen35Moe, "metal qwen35moe");
 	test_arch_metal(mctx, ArchKind::Qwen4Exp,  "metal qwen4exp");
+	test_metal_qsa_mixed_and_fallback(mctx);
+	test_metal_max_slots_and_pos0(mctx);
+	test_metal_negative_mtp_and_history(mctx);
+	test_metal_qwen4exp_snapshot_and_ple_contracts(mctx);
 	test_metal_snapshot_isolation_and_expert_split(mctx);
 	cinder_metal_ctx_destroy(mctx);
 #endif
