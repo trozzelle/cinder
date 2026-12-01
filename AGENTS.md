@@ -30,8 +30,39 @@ Cinder builds a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and 
 - Never claim hardware bring-up without live output from the R9700 on `studio`.
 - Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting Cinder's userspace probe/daemon is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
 
-## Git Workflow
+## Git, Parallel Development & PR Review Strategy
 
-- Base branch is `main`. Develop non-trivial changes on feature branches (`feat/<topic>`, `spike/<topic>`).
+### Branching & Commit Hygiene
+
+- Base branch is `main`. Never commit directly to `main`; develop all changes on typed branches (`feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `docs/<topic>`, `spike/<topic>`).
 - Use **Conventional Commits** for both commit messages and PR titles: `<type>(<scope>): <summary>` (or `<type>: <summary>` when repo-wide), e.g., `feat(engine): ...`, `fix(ops): ...`, `docs: ...`, `refactor(metal): ...`, `test(engine): ...`.
-- Never commit local-only notes, plans, or session logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
+- Write PR descriptions, review comments, and commit messages in **product terms only**: never include local filesystem paths (`/Users/...`, `/tmp/...`), personal hostnames (`studio`, `adas-Mac-Studio`), `.superpowers/` links, or AI/agent references.
+- Never commit local-only notes, plans, or review logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
+
+### Feature Splitting (Shallow 2-Level Fan-Out)
+
+- Split non-trivial features along **contract seams** into small, self-contained PRs (`~300–800 LOC` each) touching **disjoint files**, rather than monolithic PRs or deep linear chains (`≤ 2–3` open stack levels):
+  1. **PR 1 (`feat/<topic>-1-<contracts>` → `main`):** Shared contracts/headers, pure zero-GPU helpers, CPU reference oracle, and standalone unit tests.
+  2. **PR 2a / 2b / ... (parallel off PR 1 in isolated `git worktree`s):** Independent backend or subsystem slices (e.g., Metal 4 kernels vs. R9700 HIP 7 kernels) touching disjoint files so they can be implemented, tested, and reviewed concurrently.
+  3. **PR 3 (integration off PR 2a/2b):** Scheduler/server wiring, documentation, and live hardware verification gates.
+- Every PR in a stack must compile cleanly (`-Wall -Wextra -Werror`) and pass offline unit tests + `make test-asan` standalone.
+- Propagate updates from PR 1 upward in a single restack (`git rebase --update-refs` or one rebase per worktree) and push with `--force-with-lease`.
+- When retargeting stacked PRs after a base PR merges, use `gh api -X PATCH repos/{owner}/{repo}/pulls/<N> -f base=main` (`gh pr edit --base` fails on GitHub's deprecated `projectCards` GraphQL field). Remove temporary `git worktree`s after merge.
+
+### Mandatory 3-Phase PR Review, Remediation & Merge Gate
+
+Every PR — standalone or stacked — MUST complete all three phases before merging:
+
+1. **Phase 1 — Formal Round 1 Review (Parallel, Read-Only):**
+   - Open PR(s) without merging.
+   - Perform a formal code review on each PR (in parallel across a stack, strictly scoped to `git diff <pr-base>...<pr-head>` so parent commits are not re-reviewed).
+   - **Post the formal review on GitHub** (`gh pr review <N> --comment`) with concrete findings or explicit clean approval.
+2. **Phase 2 — Partitioned Remediation & Change Summary Comment:**
+   - Evaluate every finding with technical rigor (fix valid issues; justify any declined suggestion with evidence).
+   - For stacked PRs, batch shared contract/header fixes on **PR 1** first, verify, and push; restack dependent PRs once; then remediate **PR 2a / 2b / 3 in parallel** in their isolated worktrees.
+   - Re-verify all modified PRs (offline tests + `make test-asan`, plus live hardware gates where applicable) and push (`--force-with-lease`).
+   - **Post a PR comment** (`gh pr comment <N>`) on each remediated PR outlining all changes made and verification results.
+3. **Phase 3 — Formal Round 2 Re-Review & Explicit User Merge Approval:**
+   - Run parallel Round 2 re-reviews confirming clean resolution of all findings and post the Round 2 sign-off on each PR.
+   - **NEVER merge any PR into `main` without explicit user go-ahead.**
+   - Once approved by the user, merge bottom-up (`gh pr merge <N> --merge`), retargeting stacked child PRs to `main` via `gh api -X PATCH` before merging them.
