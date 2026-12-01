@@ -21,12 +21,14 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -263,6 +265,66 @@ float dot_quant_row(GgmlType type, const uint8_t *row_ptr, const float *x, uint6
 					sum += xn[l + 96] * (d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4));
 				}
 			}
+		}
+		return sum;
+	}
+
+	case GgmlType::MLX_Q4_G32:
+	case GgmlType::MLX_Q4_G64:
+	case GgmlType::MLX_Q4_G128: {
+		const uint32_t gs = ggml_block_size(type);
+		const size_t blk_bytes = ggml_type_size(type);
+		const uint32_t n_words = gs / 8u;
+		const uint64_t nb = ne0 / gs;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * blk_bytes;
+			float sc = 0.0f, bi = 0.0f;
+			std::memcpy(&sc, blk, 4u);
+			std::memcpy(&bi, blk + 4u, 4u);
+			const float *xb = x + b * gs;
+			float acc_q = 0.0f;
+			float acc_x = 0.0f;
+			for (uint32_t w = 0; w < n_words; w++) {
+				uint32_t word = 0u;
+				std::memcpy(&word, blk + 8u + w * 4u, 4u);
+				const float *xw = xb + w * 8u;
+				for (uint32_t j = 0; j < 8u; j++) {
+					uint32_t q = (word >> (j * 4u)) & 0xFu;
+					acc_q += xw[j] * static_cast<float>(q);
+					acc_x += xw[j];
+				}
+			}
+			sum += sc * acc_q + bi * acc_x;
+		}
+		return sum;
+	}
+
+	case GgmlType::MLX_Q8_G32:
+	case GgmlType::MLX_Q8_G64:
+	case GgmlType::MLX_Q8_G128: {
+		const uint32_t gs = ggml_block_size(type);
+		const size_t blk_bytes = ggml_type_size(type);
+		const uint32_t n_words = gs / 4u;
+		const uint64_t nb = ne0 / gs;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * blk_bytes;
+			float sc = 0.0f, bi = 0.0f;
+			std::memcpy(&sc, blk, 4u);
+			std::memcpy(&bi, blk + 4u, 4u);
+			const float *xb = x + b * gs;
+			float acc_q = 0.0f;
+			float acc_x = 0.0f;
+			for (uint32_t w = 0; w < n_words; w++) {
+				uint32_t word = 0u;
+				std::memcpy(&word, blk + 8u + w * 4u, 4u);
+				const float *xw = xb + w * 4u;
+				for (uint32_t j = 0; j < 4u; j++) {
+					uint32_t q = (word >> (j * 8u)) & 0xFFu;
+					acc_q += xw[j] * static_cast<float>(q);
+					acc_x += xw[j];
+				}
+			}
+			sum += sc * acc_q + bi * acc_x;
 		}
 		return sum;
 	}
@@ -553,7 +615,7 @@ public:
 	BackendKind kind() const override { return BackendKind::Cpu; }
 	std::string device_name() const override { return "CPU FP32 Reference"; }
 
-	int load_model(const GgufFile &gguf,
+	int load_model(const ModelStore &store,
 		       const ModelConfig &cfg,
 		       uint32_t layer_start,
 		       uint32_t layer_end,
@@ -598,9 +660,9 @@ public:
 				}
 			}
 			if (owns_ple) {
-				const TensorView *ple = gguf.find_tensor("per_layer_token_embd.weight");
+				const TensorView *ple = resolve_tensor(store, "per_layer_token_embd.weight");
 				if (!ple)
-					ple = gguf.find_tensor("per_layer_tok_embd.weight");
+					ple = resolve_tensor(store, "per_layer_tok_embd.weight");
 				if (!ple || !ple->data || !ggml_type_supported(ple->type) ||
 				    ple->ndims < 2u || ple->dims[0] != cfg_.ple_head_dim) {
 					rc = ple ? -EINVAL : -ENOENT;
@@ -617,9 +679,9 @@ public:
 				ple_embd_ = *ple;
 				has_ple_embd_ = true;
 
-				const TensorView *ps = gguf.find_tensor("per_layer_token_embd.scale");
+				const TensorView *ps = resolve_tensor(store, "per_layer_token_embd.scale");
 				if (!ps)
-					ps = gguf.find_tensor("per_layer_tok_embd.scale");
+					ps = resolve_tensor(store, "per_layer_tok_embd.scale");
 				if (ps) {
 					std::vector<float> sv;
 					if (load_tensor_f32(ps, sv) != 0 || sv.empty()) {
@@ -632,7 +694,7 @@ public:
 		}
 
 		if (has_embed_) {
-			const TensorView *emb = gguf.find_tensor("token_embd.weight");
+			const TensorView *emb = resolve_tensor(store, "token_embd.weight");
 			rc = validate_matrix_tensor(emb, cfg_.d_model, cfg_.vocab_size);
 			if (rc != 0) {
 				rc = emb ? rc : -ENOENT;
@@ -643,13 +705,13 @@ public:
 
 		if (has_head_) {
 			if (cfg_.has_mhc()) {
-				rc = load_hc_block(gguf, "output_hc_", false, output_hc_head_);
+				rc = load_hc_block(store, "output_hc_", false, output_hc_head_);
 				if (rc != 0)
-					rc = load_hc_block(gguf, "hc_head_", false, output_hc_head_);
+					rc = load_hc_block(store, "hc_head_", false, output_hc_head_);
 				if (rc != 0 && !slice.load_mtp)
 					goto fail;
 			} else {
-				const TensorView *onorm = gguf.find_tensor("output_norm.weight");
+				const TensorView *onorm = resolve_tensor(store, "output_norm.weight");
 				if (onorm) {
 					rc = load_tensor_f32(onorm, output_norm_w_);
 					if (rc != 0 || output_norm_w_.size() != cfg_.d_model) {
@@ -662,9 +724,9 @@ public:
 				}
 			}
 
-			const TensorView *head = gguf.find_tensor("output.weight");
+			const TensorView *head = resolve_tensor(store, "output.weight");
 			if (!head && cfg_.tied_embeddings)
-				head = gguf.find_tensor("token_embd.weight");
+				head = resolve_tensor(store, "token_embd.weight");
 			if (!head) {
 				rc = -ENOENT;
 				goto fail;
@@ -677,13 +739,13 @@ public:
 
 		layers_.resize(layer_end_ - layer_start_);
 		for (uint32_t l = layer_start_; l < layer_end_; l++) {
-			rc = load_layer(gguf, l, layers_[l - layer_start_], false);
+			rc = load_layer(store, l, layers_[l - layer_start_], false);
 			if (rc != 0)
 				goto fail;
 		}
 
 		if (slice.load_mtp && !experts_only_) {
-			rc = load_mtp_block(gguf);
+			rc = load_mtp_block(store);
 			if (rc != 0)
 				goto fail;
 			has_mtp_ = true;
@@ -1176,6 +1238,160 @@ public:
 		const size_t ple_bytes = st.ple_conv_state.size() * sizeof(float);
 		if (ple_bytes > 0u)
 			std::memcpy(st.ple_conv_state.data(), src + cur_off, ple_bytes);
+		return 0;
+	}
+
+	int capture_state_snapshot(uint32_t seq_len,
+				   uint32_t mtp_seq_len,
+				   StateSnapshot &out) override
+	{
+		if (seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
+			return -EINVAL;
+		if (!experts_only_ && states_.size() != layers_.size())
+			return -EINVAL;
+		out = StateSnapshot{};
+		out.seq_len     = seq_len;
+		out.mtp_seq_len = has_mtp_ ? mtp_seq_len : 0u;
+
+		StateSnapshotHeader hdr{kSnapMagicCpu, 1u, layer_start_, layer_end_,
+					seq_len, out.mtp_seq_len, has_mtp_ ? 1u : 0u,
+					experts_only_ ? 1u : 0u};
+
+		auto append_bytes = [&](const void *p, size_t n) {
+			if (n == 0u)
+				return;
+			size_t cur = out.payload.size();
+			out.payload.resize(cur + n);
+			std::memcpy(out.payload.data() + cur, p, n);
+		};
+
+		append_bytes(&hdr, sizeof(hdr));
+
+		if (!experts_only_) {
+			const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+			for (size_t i = 0; i < layers_.size(); i++) {
+				const auto &lw = layers_[i];
+				const auto &st = states_[i];
+				if (lw.kind == LayerKind::FullAttention) {
+					const size_t kv_bytes = static_cast<size_t>(seq_len) * kv_stride * sizeof(uint16_t);
+					append_bytes(st.k_cache.data(), kv_bytes);
+					append_bytes(st.v_cache.data(), kv_bytes);
+					if (lw.has_qsa && !st.idx_k_raw.empty()) {
+						const size_t idx_bytes = static_cast<size_t>(seq_len) *
+									 cfg_.indexer_head_dim * sizeof(float);
+						append_bytes(st.idx_k_raw.data(), idx_bytes);
+					}
+				} else {
+					append_bytes(st.conv_state.data(), st.conv_state.size() * sizeof(float));
+					append_bytes(st.delta_s.data(), st.delta_s.size() * sizeof(float));
+				}
+				if (lw.has_ple && !st.ple_conv_state.empty()) {
+					append_bytes(st.ple_conv_state.data(),
+						     st.ple_conv_state.size() * sizeof(float));
+				}
+			}
+
+			if (has_mtp_ && mtp_seq_len > 0u) {
+				const size_t mtp_kv_bytes = static_cast<size_t>(mtp_seq_len) * kv_stride * sizeof(uint16_t);
+				append_bytes(mtp_state_.k_cache.data(), mtp_kv_bytes);
+				append_bytes(mtp_state_.v_cache.data(), mtp_kv_bytes);
+			}
+
+			if (cfg_.has_ple() && seq_len > 0u && seq_len <= ple_tok_hist_.size()) {
+				out.ple_tail_tokens.assign(ple_tok_hist_.begin(),
+							   ple_tok_hist_.begin() + seq_len);
+			}
+		}
+		return 0;
+	}
+
+	int restore_state_snapshot(const StateSnapshot &snap,
+				   uint32_t restore_seq_len = 0u) override
+	{
+		if (!experts_only_ && states_.size() != layers_.size())
+			return -EINVAL;
+
+		bool has_owned_recurrent = false;
+		for (const auto &lw : layers_) {
+			if (lw.kind == LayerKind::LinearAttention || lw.has_ple) {
+				has_owned_recurrent = true;
+				break;
+			}
+		}
+
+		StateSnapshotHeader hdr{};
+		uint32_t copy_seq = 0u;
+		uint32_t mtp_copy = 0u;
+		int vrc = validate_state_snapshot_header(
+			snap, kSnapMagicCpu, layer_start_, layer_end_, has_mtp_, experts_only_,
+			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy);
+		if (vrc != 0)
+			return vrc;
+		if (experts_only_) {
+			reset_state();
+			return 0;
+		}
+
+		reset_state();
+
+		size_t off = sizeof(hdr);
+		auto skip_or_copy = [&](void *dst, size_t copy_bytes, size_t stored_bytes) -> bool {
+			if (off + stored_bytes > snap.payload.size())
+				return false;
+			if (copy_bytes > 0u && dst)
+				std::memcpy(dst, snap.payload.data() + off, copy_bytes);
+			off += stored_bytes;
+			return true;
+		};
+
+		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+		for (size_t i = 0; i < layers_.size(); i++) {
+			const auto &lw = layers_[i];
+			auto &st = states_[i];
+			if (lw.kind == LayerKind::FullAttention) {
+				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+				const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
+				if (!skip_or_copy(st.k_cache.data(), copy_kv, stored_kv) ||
+				    !skip_or_copy(st.v_cache.data(), copy_kv, stored_kv))
+					return -EINVAL;
+				if (lw.has_qsa && !st.idx_k_raw.empty()) {
+					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					const size_t copy_idx   = static_cast<size_t>(copy_seq) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					if (!skip_or_copy(st.idx_k_raw.data(), copy_idx, stored_idx))
+						return -EINVAL;
+					if (copy_seq > 0u)
+						update_qsa_kpool(lw, st, 0u, copy_seq);
+				}
+			} else {
+				const size_t conv_b = st.conv_state.size() * sizeof(float);
+				const size_t s_b    = st.delta_s.size() * sizeof(float);
+				if (!skip_or_copy(st.conv_state.data(), conv_b, conv_b) ||
+				    !skip_or_copy(st.delta_s.data(), s_b, s_b))
+					return -EINVAL;
+			}
+			if (lw.has_ple && !st.ple_conv_state.empty()) {
+				const size_t ple_b = st.ple_conv_state.size() * sizeof(float);
+				if (!skip_or_copy(st.ple_conv_state.data(), ple_b, ple_b))
+					return -EINVAL;
+			}
+		}
+
+		if (has_mtp_ && hdr.mtp_seq_len > 0u) {
+			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+			const size_t copy_kv   = static_cast<size_t>(mtp_copy) * kv_stride * sizeof(uint16_t);
+			if (!skip_or_copy(mtp_state_.k_cache.data(), copy_kv, stored_kv) ||
+			    !skip_or_copy(mtp_state_.v_cache.data(), copy_kv, stored_kv))
+				return -EINVAL;
+		}
+
+		if (cfg_.has_ple() && !snap.ple_tail_tokens.empty()) {
+			size_t n = std::min<size_t>(copy_seq, snap.ple_tail_tokens.size());
+			if (n <= ple_tok_hist_.size())
+				std::memcpy(ple_tok_hist_.data(), snap.ple_tail_tokens.data(),
+					    n * sizeof(int32_t));
+		}
 		return 0;
 	}
 
@@ -1747,6 +1963,11 @@ private:
 		output_norm_w_.clear();
 		output_hc_head_ = CpuHcBlock{};
 		layers_.clear();
+		states_.clear();
+		owned_blobs_.clear();
+		materialized_views_.clear();
+		resolved_cache_.clear();
+		max_seq_len_  = 0u;
 		layer_start_  = 0u;
 		layer_end_    = 0u;
 		experts_only_ = false;
@@ -1873,13 +2094,40 @@ private:
 		}
 	}
 
+	const TensorView *resolve_tensor(const ModelStore &store, const std::string &name) const
+	{
+		auto it = resolved_cache_.find(name);
+		if (it != resolved_cache_.end())
+			return it->second;
+		const TensorView *tv = store.find_tensor(name);
+		if (!tv)
+			return nullptr;
+		std::vector<uint8_t> scratch;
+		const uint8_t *ptr = nullptr;
+		size_t nbytes = 0u;
+		if (store.materialize_tensor(*tv, scratch, &ptr, &nbytes, nullptr) != 0)
+			return nullptr;
+		if (ptr == tv->data && nbytes == tv->nbytes) {
+			resolved_cache_[name] = tv;
+			return tv;
+		}
+		owned_blobs_.push_back(std::move(scratch));
+		TensorView mv = *tv;
+		mv.data   = owned_blobs_.back().data();
+		mv.nbytes = nbytes;
+		materialized_views_.push_back(std::move(mv));
+		const TensorView *res = &materialized_views_.back();
+		resolved_cache_[name] = res;
+		return res;
+	}
+
 	void apply_rope(float *vec, uint32_t pos) const
 	{
 		const uint32_t rdim = cfg_.rotary_dim > 0u ? cfg_.rotary_dim : cfg_.head_dim;
 		apply_rope_vec(vec, rdim, pos, cfg_.rope_theta, cfg_.rope_neox);
 	}
 
-	int load_hc_block(const GgufFile &gguf,
+	int load_hc_block(const ModelStore &store,
 			  const std::string &prefix,
 			  bool want_inject,
 			  CpuHcBlock &out) const
@@ -1890,10 +2138,10 @@ private:
 		if (hc <= 1u || rank == 0u)
 			return -EINVAL;
 
-		const TensorView *wn = gguf.find_tensor(prefix + "norm.weight");
+		const TensorView *wn = resolve_tensor(store, prefix + "norm.weight");
 		if (!wn)
 			return -ENOENT;
-		const TensorView *wu = gguf.find_tensor(prefix + "up.weight");
+		const TensorView *wu = resolve_tensor(store, prefix + "up.weight");
 		if (!wu)
 			return -ENOENT;
 
@@ -1905,7 +2153,7 @@ private:
 		tmp.up = *wu;
 
 		if (want_inject) {
-			const TensorView *wdi = gguf.find_tensor(prefix + "down_inject.weight");
+			const TensorView *wdi = resolve_tensor(store, prefix + "down_inject.weight");
 			if (wdi) {
 				if (validate_matrix_tensor(wdi, hc_dim, rank + hc) != 0)
 					return -EINVAL;
@@ -1913,8 +2161,8 @@ private:
 				tmp.inject     = slice_matrix_rows(*wdi, rank, hc);
 				tmp.has_inject = true;
 			} else {
-				const TensorView *wd = gguf.find_tensor(prefix + "down.weight");
-				const TensorView *wi = gguf.find_tensor(prefix + "inject.weight");
+				const TensorView *wd = resolve_tensor(store, prefix + "down.weight");
+				const TensorView *wi = resolve_tensor(store, prefix + "inject.weight");
 				if (!wd || !wi)
 					return -ENOENT;
 				if (validate_matrix_tensor(wd, hc_dim, rank) != 0 ||
@@ -1925,7 +2173,7 @@ private:
 				tmp.has_inject = true;
 			}
 		} else {
-			const TensorView *wd = gguf.find_tensor(prefix + "down.weight");
+			const TensorView *wd = resolve_tensor(store, prefix + "down.weight");
 			if (!wd)
 				return -ENOENT;
 			if (validate_matrix_tensor(wd, hc_dim, rank) != 0)
@@ -1938,7 +2186,7 @@ private:
 		return 0;
 	}
 
-	int load_moe_weights(const GgufFile &gguf,
+	int load_moe_weights(const ModelStore &store,
 			     const std::string &pfx,
 			     CpuLayerWeights &lw,
 			     bool experts_only) const
@@ -1946,10 +2194,10 @@ private:
 		if (cfg_.n_experts == 0u || cfg_.n_experts_used == 0u)
 			return -EINVAL;
 
-		const TensorView *gup = gguf.find_tensor(pfx + "ffn_gate_up_exps.weight");
-		const TensorView *ge  = gguf.find_tensor(pfx + "ffn_gate_exps.weight");
-		const TensorView *ue  = gguf.find_tensor(pfx + "ffn_up_exps.weight");
-		const TensorView *de  = gguf.find_tensor(pfx + "ffn_down_exps.weight");
+		const TensorView *gup = resolve_tensor(store, pfx + "ffn_gate_up_exps.weight");
+		const TensorView *ge  = resolve_tensor(store, pfx + "ffn_gate_exps.weight");
+		const TensorView *ue  = resolve_tensor(store, pfx + "ffn_up_exps.weight");
+		const TensorView *de  = resolve_tensor(store, pfx + "ffn_down_exps.weight");
 		if (!de)
 			return -ENOENT;
 
@@ -1985,17 +2233,17 @@ private:
 		if (experts_only)
 			return 0;
 
-		const TensorView *router = gguf.find_tensor(pfx + "ffn_gate_inp.weight");
+		const TensorView *router = resolve_tensor(store, pfx + "ffn_gate_inp.weight");
 		if (!router)
 			return -ENOENT;
 		if (validate_matrix_tensor(router, cfg_.d_model, cfg_.n_experts) != 0)
 			return -EINVAL;
 		lw.ffn_gate_inp = *router;
 
-		const TensorView *sg = gguf.find_tensor(pfx + "ffn_gate_shexp.weight");
-		const TensorView *su = gguf.find_tensor(pfx + "ffn_up_shexp.weight");
-		const TensorView *sd = gguf.find_tensor(pfx + "ffn_down_shexp.weight");
-		const TensorView *si = gguf.find_tensor(pfx + "ffn_gate_inp_shexp.weight");
+		const TensorView *sg = resolve_tensor(store, pfx + "ffn_gate_shexp.weight");
+		const TensorView *su = resolve_tensor(store, pfx + "ffn_up_shexp.weight");
+		const TensorView *sd = resolve_tensor(store, pfx + "ffn_down_shexp.weight");
+		const TensorView *si = resolve_tensor(store, pfx + "ffn_gate_inp_shexp.weight");
 		if (sg || su || sd || cfg_.has_shared_expert) {
 			if (!sg || !su || !sd)
 				return -ENOENT;
@@ -2022,41 +2270,41 @@ private:
 		return 0;
 	}
 
-	int load_layer(const GgufFile &gguf, uint32_t l, CpuLayerWeights &lw, bool is_mtp) const
+	int load_layer(const ModelStore &store, uint32_t l, CpuLayerWeights &lw, bool is_mtp) const
 	{
 		const std::string pfx = "blk." + std::to_string(l) + ".";
 
 		if (experts_only_)
-			return load_moe_weights(gguf, pfx, lw, true);
+			return load_moe_weights(store, pfx, lw, true);
 
 		lw.kind = is_mtp ? LayerKind::FullAttention : cfg_.layer_kind(l);
 
 		/* mHC vs standard RMSNorm */
 		if (is_mtp) {
 			lw.uses_mhc = (cfg_.has_mhc() &&
-				       gguf.find_tensor(pfx + "hc_attn_norm.weight") != nullptr);
+				       resolve_tensor(store, pfx + "hc_attn_norm.weight") != nullptr);
 		} else {
 			lw.uses_mhc = cfg_.has_mhc();
 		}
 
 		if (lw.uses_mhc) {
-			int rc = load_hc_block(gguf, pfx + "hc_attn_", true, lw.hc_attn);
+			int rc = load_hc_block(store, pfx + "hc_attn_", true, lw.hc_attn);
 			if (rc != 0)
 				return rc;
-			rc = load_hc_block(gguf, pfx + "hc_ffn_", true, lw.hc_ffn);
+			rc = load_hc_block(store, pfx + "hc_ffn_", true, lw.hc_ffn);
 			if (rc != 0)
 				return rc;
 		} else {
-			const TensorView *anorm = gguf.find_tensor(pfx + "attn_norm.weight");
+			const TensorView *anorm = resolve_tensor(store, pfx + "attn_norm.weight");
 			if (!anorm)
 				return -ENOENT;
 			int rc = load_tensor_f32(anorm, lw.attn_norm_w);
 			if (rc != 0 || lw.attn_norm_w.size() != cfg_.d_model)
 				return -EINVAL;
 
-			const TensorView *fnorm = gguf.find_tensor(pfx + "ffn_norm.weight");
+			const TensorView *fnorm = resolve_tensor(store, pfx + "ffn_norm.weight");
 			if (!fnorm)
-				fnorm = gguf.find_tensor(pfx + "post_attention_norm.weight");
+				fnorm = resolve_tensor(store, pfx + "post_attention_norm.weight");
 			if (!fnorm)
 				return -ENOENT;
 			rc = load_tensor_f32(fnorm, lw.ffn_norm_w);
@@ -2071,12 +2319,12 @@ private:
 			if (ple_in == 0u || cfg_.ple_conv_kernel == 0u || cfg_.ple_ngram_size == 0u)
 				return -EINVAL;
 
-			const TensorView *pk  = gguf.find_tensor(pfx + "ple_key.weight");
-			const TensorView *pv  = gguf.find_tensor(pfx + "ple_value.weight");
-			const TensorView *pnk = gguf.find_tensor(pfx + "ple_norm_key.weight");
-			const TensorView *pnq = gguf.find_tensor(pfx + "ple_norm_query.weight");
-			const TensorView *pnc = gguf.find_tensor(pfx + "ple_norm_conv.weight");
-			const TensorView *pcv = gguf.find_tensor(pfx + "ple_conv1d.weight");
+			const TensorView *pk  = resolve_tensor(store, pfx + "ple_key.weight");
+			const TensorView *pv  = resolve_tensor(store, pfx + "ple_value.weight");
+			const TensorView *pnk = resolve_tensor(store, pfx + "ple_norm_key.weight");
+			const TensorView *pnq = resolve_tensor(store, pfx + "ple_norm_query.weight");
+			const TensorView *pnc = resolve_tensor(store, pfx + "ple_norm_conv.weight");
+			const TensorView *pcv = resolve_tensor(store, pfx + "ple_conv1d.weight");
 			if (!pk || !pv || !pnk || !pnq || !pnc || !pcv)
 				return -ENOENT;
 
@@ -2113,10 +2361,10 @@ private:
 			const uint64_t q_dim  = static_cast<uint64_t>(cfg_.n_heads) * cfg_.head_dim;
 			const uint64_t kv_dim = static_cast<uint64_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 
-			const TensorView *wq = gguf.find_tensor(pfx + "attn_q.weight");
-			const TensorView *wk = gguf.find_tensor(pfx + "attn_k.weight");
-			const TensorView *wv = gguf.find_tensor(pfx + "attn_v.weight");
-			const TensorView *wo = gguf.find_tensor(pfx + "attn_output.weight");
+			const TensorView *wq = resolve_tensor(store, pfx + "attn_q.weight");
+			const TensorView *wk = resolve_tensor(store, pfx + "attn_k.weight");
+			const TensorView *wv = resolve_tensor(store, pfx + "attn_v.weight");
+			const TensorView *wo = resolve_tensor(store, pfx + "attn_output.weight");
 			if (!wq || !wk || !wv || !wo)
 				return -ENOENT;
 
@@ -2133,32 +2381,32 @@ private:
 			lw.attn_v      = *wv;
 			lw.attn_output = *wo;
 
-			if (const TensorView *bq = gguf.find_tensor(pfx + "attn_q.bias")) {
+			if (const TensorView *bq = resolve_tensor(store, pfx + "attn_q.bias")) {
 				if (load_tensor_f32(bq, lw.attn_q_bias) != 0 ||
 				    lw.attn_q_bias.size() != static_cast<size_t>(expected_q_out))
 					return -EINVAL;
 			}
-			if (const TensorView *bk = gguf.find_tensor(pfx + "attn_k.bias")) {
+			if (const TensorView *bk = resolve_tensor(store, pfx + "attn_k.bias")) {
 				if (load_tensor_f32(bk, lw.attn_k_bias) != 0 ||
 				    lw.attn_k_bias.size() != static_cast<size_t>(kv_dim))
 					return -EINVAL;
 			}
-			if (const TensorView *bv = gguf.find_tensor(pfx + "attn_v.bias")) {
+			if (const TensorView *bv = resolve_tensor(store, pfx + "attn_v.bias")) {
 				if (load_tensor_f32(bv, lw.attn_v_bias) != 0 ||
 				    lw.attn_v_bias.size() != static_cast<size_t>(kv_dim))
 					return -EINVAL;
 			}
-			if (const TensorView *bo = gguf.find_tensor(pfx + "attn_output.bias")) {
+			if (const TensorView *bo = resolve_tensor(store, pfx + "attn_output.bias")) {
 				if (load_tensor_f32(bo, lw.attn_output_bias) != 0 ||
 				    lw.attn_output_bias.size() != cfg_.d_model)
 					return -EINVAL;
 			}
-			if (const TensorView *qn = gguf.find_tensor(pfx + "attn_q_norm.weight")) {
+			if (const TensorView *qn = resolve_tensor(store, pfx + "attn_q_norm.weight")) {
 				if (load_tensor_f32(qn, lw.attn_q_norm_w) != 0 ||
 				    lw.attn_q_norm_w.size() != cfg_.head_dim)
 					return -EINVAL;
 			}
-			if (const TensorView *kn = gguf.find_tensor(pfx + "attn_k_norm.weight")) {
+			if (const TensorView *kn = resolve_tensor(store, pfx + "attn_k_norm.weight")) {
 				if (load_tensor_f32(kn, lw.attn_k_norm_w) != 0 ||
 				    lw.attn_k_norm_w.size() != cfg_.head_dim)
 					return -EINVAL;
@@ -2167,10 +2415,10 @@ private:
 			/* Optional QSA indexer weights on full-attn layers with compress_ratios[l] > 0 */
 			const uint32_t kpool = is_mtp ? 0u : cfg_.qsa_compress_ratio(l);
 			if (kpool > 0u) {
-				const TensorView *iq = gguf.find_tensor(pfx + "indexer.q_proj.weight");
-				const TensorView *ik = gguf.find_tensor(pfx + "indexer.k_proj.weight");
-				const TensorView *iqn = gguf.find_tensor(pfx + "indexer.q_norm.weight");
-				const TensorView *ikn = gguf.find_tensor(pfx + "indexer.k_norm.weight");
+				const TensorView *iq = resolve_tensor(store, pfx + "indexer.q_proj.weight");
+				const TensorView *ik = resolve_tensor(store, pfx + "indexer.k_proj.weight");
+				const TensorView *iqn = resolve_tensor(store, pfx + "indexer.q_norm.weight");
+				const TensorView *ikn = resolve_tensor(store, pfx + "indexer.k_norm.weight");
 				if (iq || ik || iqn || ikn) {
 					if (!iq || !ik || !iqn || !ikn)
 						return -ENOENT;
@@ -2204,7 +2452,7 @@ private:
 				return -EINVAL;
 
 			/* Support fused attn_qkvz.weight or separate attn_qkv + attn_gate */
-			const TensorView *qkvz = gguf.find_tensor(pfx + "attn_qkvz.weight");
+			const TensorView *qkvz = resolve_tensor(store, pfx + "attn_qkvz.weight");
 			if (qkvz) {
 				if (validate_matrix_tensor(qkvz, cfg_.d_model,
 							   static_cast<uint64_t>(cfg_.ssm_qkv_dim) +
@@ -2213,8 +2461,8 @@ private:
 				lw.attn_qkv  = slice_matrix_rows(*qkvz, 0u, cfg_.ssm_qkv_dim);
 				lw.attn_gate = slice_matrix_rows(*qkvz, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim);
 			} else {
-				const TensorView *qkv  = gguf.find_tensor(pfx + "attn_qkv.weight");
-				const TensorView *gate = gguf.find_tensor(pfx + "attn_gate.weight");
+				const TensorView *qkv  = resolve_tensor(store, pfx + "attn_qkv.weight");
+				const TensorView *gate = resolve_tensor(store, pfx + "attn_gate.weight");
 				if (!qkv || !gate)
 					return -ENOENT;
 				if (validate_matrix_tensor(qkv, cfg_.d_model, cfg_.ssm_qkv_dim) != 0 ||
@@ -2225,7 +2473,7 @@ private:
 			}
 
 			/* Support fused ssm_ba.weight or separate ssm_alpha + ssm_beta */
-			const TensorView *ba = gguf.find_tensor(pfx + "ssm_ba.weight");
+			const TensorView *ba = resolve_tensor(store, pfx + "ssm_ba.weight");
 			if (ba) {
 				if (validate_matrix_tensor(ba, cfg_.d_model,
 							   2u * static_cast<uint64_t>(cfg_.ssm_val_heads)) != 0)
@@ -2233,8 +2481,8 @@ private:
 				lw.ssm_beta  = slice_matrix_rows(*ba, 0u, cfg_.ssm_val_heads);
 				lw.ssm_alpha = slice_matrix_rows(*ba, cfg_.ssm_val_heads, cfg_.ssm_val_heads);
 			} else {
-				const TensorView *alpha = gguf.find_tensor(pfx + "ssm_alpha.weight");
-				const TensorView *beta  = gguf.find_tensor(pfx + "ssm_beta.weight");
+				const TensorView *alpha = resolve_tensor(store, pfx + "ssm_alpha.weight");
+				const TensorView *beta  = resolve_tensor(store, pfx + "ssm_beta.weight");
 				if (!alpha || !beta)
 					return -ENOENT;
 				if (validate_matrix_tensor(alpha, cfg_.d_model, cfg_.ssm_val_heads) != 0 ||
@@ -2244,11 +2492,11 @@ private:
 				lw.ssm_beta  = *beta;
 			}
 
-			const TensorView *dt_b  = gguf.find_tensor(pfx + "ssm_dt.bias");
-			const TensorView *ssm_a = gguf.find_tensor(pfx + "ssm_a");
-			const TensorView *conv  = gguf.find_tensor(pfx + "ssm_conv1d.weight");
-			const TensorView *snorm = gguf.find_tensor(pfx + "ssm_norm.weight");
-			const TensorView *sout  = gguf.find_tensor(pfx + "ssm_out.weight");
+			const TensorView *dt_b  = resolve_tensor(store, pfx + "ssm_dt.bias");
+			const TensorView *ssm_a = resolve_tensor(store, pfx + "ssm_a");
+			const TensorView *conv  = resolve_tensor(store, pfx + "ssm_conv1d.weight");
+			const TensorView *snorm = resolve_tensor(store, pfx + "ssm_norm.weight");
+			const TensorView *sout  = resolve_tensor(store, pfx + "ssm_out.weight");
 
 			if (!dt_b || !ssm_a || !conv || !snorm || !sout)
 				return -ENOENT;
@@ -2273,15 +2521,15 @@ private:
 
 		/* FFN: MoE vs Dense SwiGLU */
 		const bool layer_is_moe = cfg_.is_moe() &&
-					  (gguf.find_tensor(pfx + "ffn_gate_inp.weight") != nullptr ||
+					  (resolve_tensor(store, pfx + "ffn_gate_inp.weight") != nullptr ||
 					   !is_mtp);
 		if (layer_is_moe) {
-			return load_moe_weights(gguf, pfx, lw, false);
+			return load_moe_weights(store, pfx, lw, false);
 		}
 
-		const TensorView *fg = gguf.find_tensor(pfx + "ffn_gate.weight");
-		const TensorView *fu = gguf.find_tensor(pfx + "ffn_up.weight");
-		const TensorView *fd = gguf.find_tensor(pfx + "ffn_down.weight");
+		const TensorView *fg = resolve_tensor(store, pfx + "ffn_gate.weight");
+		const TensorView *fu = resolve_tensor(store, pfx + "ffn_up.weight");
+		const TensorView *fd = resolve_tensor(store, pfx + "ffn_down.weight");
 		if (!fg || !fu || !fd)
 			return -ENOENT;
 		const uint32_t d_ff = cfg_.d_ff > 0u ? cfg_.d_ff : static_cast<uint32_t>(fg->dims[1]);
@@ -2297,18 +2545,18 @@ private:
 		return 0;
 	}
 
-	int load_mtp_block(const GgufFile &gguf)
+	int load_mtp_block(const ModelStore &store)
 	{
 		uint32_t mtp_l = cfg_.mtp_layer_idx();
-		if (!gguf.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight")) {
-			if (gguf.find_tensor("blk.0.nextn.eh_proj.weight"))
+		if (!resolve_tensor(store, "blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight")) {
+			if (resolve_tensor(store, "blk.0.nextn.eh_proj.weight"))
 				mtp_l = 0u;
 		}
 		const std::string pfx = "blk." + std::to_string(mtp_l) + ".";
 
-		const TensorView *eh = gguf.find_tensor(pfx + "nextn.eh_proj.weight");
-		const TensorView *en = gguf.find_tensor(pfx + "nextn.enorm.weight");
-		const TensorView *hn = gguf.find_tensor(pfx + "nextn.hnorm.weight");
+		const TensorView *eh = resolve_tensor(store, pfx + "nextn.eh_proj.weight");
+		const TensorView *en = resolve_tensor(store, pfx + "nextn.enorm.weight");
+		const TensorView *hn = resolve_tensor(store, pfx + "nextn.hnorm.weight");
 		if (!eh || !en || !hn)
 			return -ENOENT;
 
@@ -2322,21 +2570,21 @@ private:
 		const uint64_t expected_eh_in = eh->dims[0];
 		const uint64_t expected_eh_out = eh->dims[1];
 
-		if (const TensorView *shn = gguf.find_tensor(pfx + "nextn.shared_head_norm.weight")) {
+		if (const TensorView *shn = resolve_tensor(store, pfx + "nextn.shared_head_norm.weight")) {
 			if (load_tensor_f32(shn, mtp_shared_head_norm_w_) != 0 ||
 			    mtp_shared_head_norm_w_.size() != cfg_.d_model)
 				return -EINVAL;
 		}
 
 		if (cfg_.has_mhc() &&
-		    gguf.find_tensor(pfx + "nextn.hc_head_norm.weight") != nullptr) {
-			int rc = load_hc_block(gguf, pfx + "nextn.hc_head_", false, mtp_hc_head_);
+		    resolve_tensor(store, pfx + "nextn.hc_head_norm.weight") != nullptr) {
+			int rc = load_hc_block(store, pfx + "nextn.hc_head_", false, mtp_hc_head_);
 			if (rc != 0)
 				return rc;
 			mtp_has_hc_head_ = true;
 		}
 
-		int rc = load_layer(gguf, mtp_l, mtp_layer_, true);
+		int rc = load_layer(store, mtp_l, mtp_layer_, true);
 		if (rc != 0)
 			return rc;
 
@@ -3246,6 +3494,11 @@ private:
 	std::vector<float>   mtp_h_nextn_;
 
 	std::unique_ptr<SimplePool> pool_;
+
+	/* Owned buffers for materialized MLX safetensors weights */
+	mutable std::deque<std::vector<uint8_t>>                 owned_blobs_;
+	mutable std::deque<TensorView>                           materialized_views_;
+	mutable std::unordered_map<std::string, const TensorView *> resolved_cache_;
 };
 
 } /* anonymous namespace */

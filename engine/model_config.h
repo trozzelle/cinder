@@ -29,20 +29,26 @@ enum class LayerKind : uint32_t {
 	LinearAttention = 1, /* Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet */
 };
 
-/* Matches upstream ggml_type numeric IDs in GGUF v2/v3 */
+/* Matches upstream ggml_type numeric IDs in GGUF v2/v3, plus private Stage 2b.3a MLX Affine IDs >= 100 */
 enum class GgmlType : uint32_t {
-	F32     = 0,
-	F16     = 1,
-	Q4_0    = 2,
-	Q5_0    = 6,
-	Q5_1    = 7,
-	Q8_0    = 8,
-	Q4_K    = 12,
-	Q5_K    = 13,
-	Q6_K    = 14,
-	IQ4_NL  = 20, /* Used on qwen4exp lazy-gathered PLE table */
-	BF16    = 30,
-	Unknown = 0xFFFFFFFFu,
+	F32         = 0,
+	F16         = 1,
+	Q4_0        = 2,
+	Q5_0        = 6,
+	Q5_1        = 7,
+	Q8_0        = 8,
+	Q4_K        = 12,
+	Q5_K        = 13,
+	Q6_K        = 14,
+	IQ4_NL      = 20, /* Used on qwen4exp lazy-gathered PLE table */
+	BF16        = 30,
+	MLX_Q4_G32  = 100, /* float scale, float bias, uint32_t qs[4]  (24 B / 32 elems) */
+	MLX_Q4_G64  = 101, /* float scale, float bias, uint32_t qs[8]  (40 B / 64 elems) */
+	MLX_Q4_G128 = 102, /* float scale, float bias, uint32_t qs[16] (72 B / 128 elems) */
+	MLX_Q8_G32  = 103, /* float scale, float bias, uint32_t qs[8]  (40 B / 32 elems) */
+	MLX_Q8_G64  = 104, /* float scale, float bias, uint32_t qs[16] (72 B / 64 elems) */
+	MLX_Q8_G128 = 105, /* float scale, float bias, uint32_t qs[32] (136 B / 128 elems) */
+	Unknown     = 0xFFFFFFFFu,
 };
 
 inline uint32_t ggml_block_size(GgmlType t)
@@ -50,34 +56,46 @@ inline uint32_t ggml_block_size(GgmlType t)
 	switch (t) {
 	case GgmlType::F32:
 	case GgmlType::F16:
-	case GgmlType::BF16:   return 1u;
+	case GgmlType::BF16:        return 1u;
 	case GgmlType::Q4_0:
 	case GgmlType::Q5_0:
 	case GgmlType::Q5_1:
 	case GgmlType::Q8_0:
-	case GgmlType::IQ4_NL: return 32u;
+	case GgmlType::IQ4_NL:
+	case GgmlType::MLX_Q4_G32:
+	case GgmlType::MLX_Q8_G32:  return 32u;
+	case GgmlType::MLX_Q4_G64:
+	case GgmlType::MLX_Q8_G64:  return 64u;
+	case GgmlType::MLX_Q4_G128:
+	case GgmlType::MLX_Q8_G128: return 128u;
 	case GgmlType::Q4_K:
 	case GgmlType::Q5_K:
-	case GgmlType::Q6_K:   return 256u;
-	default:               return 0u;
+	case GgmlType::Q6_K:        return 256u;
+	default:                    return 0u;
 	}
 }
 
 inline size_t ggml_type_size(GgmlType t)
 {
 	switch (t) {
-	case GgmlType::F32:    return 4u;
-	case GgmlType::F16:    return 2u;
-	case GgmlType::BF16:   return 2u;
-	case GgmlType::Q4_0:   return 18u;  /* fp16 d + 16 B nibbles */
-	case GgmlType::Q5_0:   return 22u;  /* fp16 d + 4 B qh + 16 B qs */
-	case GgmlType::Q5_1:   return 24u;  /* fp16 d, m + 4 B qh + 16 B qs */
-	case GgmlType::Q8_0:   return 34u;  /* fp16 d + 32 B int8 */
-	case GgmlType::Q4_K:   return 144u; /* fp16 d, dmin + 12 B scales + 128 B qs */
-	case GgmlType::Q5_K:   return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
-	case GgmlType::Q6_K:   return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
-	case GgmlType::IQ4_NL: return 18u;  /* fp16 d + 16 B nibbles (16-entry non-linear LUT) */
-	default:               return 0u;
+	case GgmlType::F32:         return 4u;
+	case GgmlType::F16:         return 2u;
+	case GgmlType::BF16:        return 2u;
+	case GgmlType::Q4_0:        return 18u;  /* fp16 d + 16 B nibbles */
+	case GgmlType::Q5_0:        return 22u;  /* fp16 d + 4 B qh + 16 B qs */
+	case GgmlType::Q5_1:        return 24u;  /* fp16 d, m + 4 B qh + 16 B qs */
+	case GgmlType::Q8_0:        return 34u;  /* fp16 d + 32 B int8 */
+	case GgmlType::Q4_K:        return 144u; /* fp16 d, dmin + 12 B scales + 128 B qs */
+	case GgmlType::Q5_K:        return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
+	case GgmlType::Q6_K:        return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
+	case GgmlType::IQ4_NL:      return 18u;  /* fp16 d + 16 B nibbles (16-entry non-linear LUT) */
+	case GgmlType::MLX_Q4_G32:  return 24u;
+	case GgmlType::MLX_Q4_G64:  return 40u;
+	case GgmlType::MLX_Q4_G128: return 72u;
+	case GgmlType::MLX_Q8_G32:  return 40u;
+	case GgmlType::MLX_Q8_G64:  return 72u;
+	case GgmlType::MLX_Q8_G128: return 136u;
+	default:                    return 0u;
 	}
 }
 
@@ -95,6 +113,12 @@ inline bool ggml_type_supported(GgmlType t)
 	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:
 	case GgmlType::IQ4_NL:
+	case GgmlType::MLX_Q4_G32:
+	case GgmlType::MLX_Q4_G64:
+	case GgmlType::MLX_Q4_G128:
+	case GgmlType::MLX_Q8_G32:
+	case GgmlType::MLX_Q8_G64:
+	case GgmlType::MLX_Q8_G128:
 		return true;
 	default:
 		return false;

@@ -9,6 +9,7 @@
 #define CINDER_ENGINE_GGUF_H
 
 #include "model_config.h"
+#include "model_store.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -48,10 +49,10 @@ struct GgufMetaEntry {
 	std::vector<double>      f64_arr;
 };
 
-class GgufFile {
+class GgufFile : public ModelStore {
 public:
 	GgufFile() = default;
-	~GgufFile();
+	~GgufFile() override;
 
 	GgufFile(const GgufFile &) = delete;
 	GgufFile &operator=(const GgufFile &) = delete;
@@ -64,10 +65,10 @@ public:
 	int  open(const std::string &path, std::string *err = nullptr);
 	void close();
 
-	bool     is_open() const { return !shards_.empty(); }
+	bool     is_open() const override { return !shards_.empty(); }
 	uint32_t version() const { return version_; }
-	size_t   file_size() const { return total_file_size_; }
-	size_t   shard_count() const { return shards_.size(); }
+	size_t   file_size() const override { return total_file_size_; }
+	size_t   shard_count() const override { return shards_.size(); }
 	bool     is_multi_shard() const { return shards_.size() > 1u; }
 	size_t   tensor_count() const { return tensors_.size(); }
 
@@ -83,11 +84,21 @@ public:
 	bool get_u32_array(const std::string &key, std::vector<uint32_t> &out) const;
 	bool get_u64_array(const std::string &key, std::vector<uint64_t> &out) const;
 
-	const TensorView *find_tensor(const std::string &name) const;
+	const TensorView *find_tensor(const std::string &name) const override;
+	void for_each_tensor(
+		const std::function<void(const std::string &, const TensorView &)> &fn) const override;
 	const std::vector<TensorView> &tensors() const { return tensors_; }
 
 	/* Populate ModelConfig from GGUF metadata + tensor shape inspection. */
-	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const;
+	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override;
+
+	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override;
+
+	int materialize_tensor(const TensorView &tv,
+			       std::vector<uint8_t> &scratch,
+			       const uint8_t **out_ptr,
+			       size_t *out_nbytes,
+			       std::string *err = nullptr) const override;
 
 private:
 	struct ShardMapping {

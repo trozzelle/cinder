@@ -1,0 +1,240 @@
+/*
+ * Cinder Stage 2b.3a: engine/serve_main.cpp
+ *
+ * OpenAI-compatible HTTP/SSE server binary (`cinder-serve`) with clean
+ * SIGINT/SIGTERM self-pipe shutdown for llama-swap and launchd.
+ */
+#include "cli_options.h"
+#include "server.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <string>
+#include <unistd.h>
+
+namespace {
+
+using namespace cinder;
+
+int g_sig_pipe[2] = {-1, -1};
+
+void on_signal(int /*sig*/)
+{
+	if (g_sig_pipe[1] >= 0) {
+		char b = 1;
+		ssize_t ignored = ::write(g_sig_pipe[1], &b, 1);
+		(void)ignored;
+	}
+}
+
+bool signal_received()
+{
+	if (g_sig_pipe[0] < 0)
+		return false;
+	struct pollfd pfd{};
+	pfd.fd     = g_sig_pipe[0];
+	pfd.events = POLLIN;
+	return ::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0;
+}
+
+void print_usage(const char *prog)
+{
+	std::fprintf(stderr,
+		"Usage: %s --model <path> [options]\n\n"
+		"Server Options:\n"
+		"  --host <addr>               Listen address (default: 127.0.0.1)\n"
+		"  --port <port>               Listen port (default: 18080)\n"
+		"  --model-alias <name>        Model ID advertised in /v1/models and /v1/status\n"
+		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
+		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
+		"  --default-enable-thinking <bool>  true | false (default: true)\n\n"
+		"Model & Dual-GPU Options:\n"
+		"  --model <path>              GGUF file or MLX safetensors directory (required)\n"
+		"  --draft-model <path>        External draft model path (speculative mode)\n"
+		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
+		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
+		"                              layer-split | expert-split | speculative | prefill-decode\n"
+		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
+		"  --hip-vram-budget-gb <GB>   R9700 VRAM budget for auto split (default: 28.0)\n"
+		"  --expert-ratio <float>      Fraction of routed experts on worker GPU (0 = auto)\n"
+		"  --first-gpu / --second-gpu  cpu | metal | hip\n"
+		"  --prefill-gpu / --decode-gpu cpu | metal | hip\n"
+		"  --draft-mode <mode>         external | mtp (default: external)\n"
+		"  --draft-gpu / --target-gpu  cpu | metal | hip\n"
+		"  --draft-tokens <K>          Speculative draft tokens per round (default: 4)\n"
+		"  --context-len <N>           KV cache context length (default: 4096)\n"
+		"  --max-tokens <N>            Default max_tokens if omitted by client (default: 512)\n"
+		"  --prefill-chunk <N>         Prefill chunk size (default: 128)\n"
+		"  --prefix-cache-slots <N>    Max prefix cache snapshots (0 disables, default: 4)\n"
+		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
+		"  --wire-f32                  Use FP32 over TB5 shared ring instead of FP16\n"
+		"  --force-staged              Force staged copy baseline (A/B test)\n"
+		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
+		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
+		"  --help / -h                 Show this help\n",
+		prog ? prog : "cinder-serve");
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+	ServerOptions sopts;
+	sopts.engine.context_len = 4096u;
+	sopts.engine.max_tokens  = 512u;
+	cli::apply_engine_env_defaults(sopts.engine);
+	cli::EngineCliState cli_state;
+
+	auto req_arg = [&](int &i, const char *flag) -> const char * {
+		if (i + 1 >= argc) {
+			std::fprintf(stderr, "Error: %s requires an argument\n", flag);
+			return nullptr;
+		}
+		return argv[++i];
+	};
+
+	for (int i = 1; i < argc; i++) {
+		std::string a(argv[i]);
+		if (a == "--help" || a == "-h") {
+			print_usage(argv[0]);
+			return 0;
+		}
+		int shared = cli::try_parse_engine_flag(argc, argv, i, sopts.engine, cli_state);
+		if (shared < 0)
+			return 2;
+		if (shared > 0)
+			continue;
+
+		if (a == "--host") {
+			const char *v = req_arg(i, "--host");
+			if (!v) return 2;
+			sopts.host = v;
+		} else if (a == "--port") {
+			uint32_t p = 0u;
+			const char *v = req_arg(i, "--port");
+			if (!v || !cli::parse_u32(v, p) || p > 65535u) {
+				std::fprintf(stderr, "Error: invalid --port\n");
+				return 2;
+			}
+			sopts.port = static_cast<uint16_t>(p);
+		} else if (a == "--model-alias") {
+			const char *v = req_arg(i, "--model-alias");
+			if (!v) return 2;
+			sopts.model_alias = v;
+		} else if (a == "--max-queue") {
+			const char *v = req_arg(i, "--max-queue");
+			if (!v || !cli::parse_u32(v, sopts.max_queue) || sopts.max_queue == 0u) {
+				std::fprintf(stderr, "Error: invalid --max-queue\n");
+				return 2;
+			}
+		} else if (a == "--reasoning-format") {
+			const char *v = req_arg(i, "--reasoning-format");
+			if (!v) return 2;
+			std::string s(v);
+			if (s == "auto")          sopts.reasoning_format = ReasoningFormat::Auto;
+			else if (s == "deepseek") sopts.reasoning_format = ReasoningFormat::DeepSeek;
+			else if (s == "none")     sopts.reasoning_format = ReasoningFormat::None;
+			else { std::fprintf(stderr, "Error: invalid --reasoning-format\n"); return 2; }
+		} else if (a == "--default-enable-thinking") {
+			const char *v = req_arg(i, "--default-enable-thinking");
+			if (!v) return 2;
+			if (std::strcmp(v, "true") == 0 || std::strcmp(v, "1") == 0) {
+				sopts.default_enable_thinking = true;
+			} else if (std::strcmp(v, "false") == 0 || std::strcmp(v, "0") == 0) {
+				sopts.default_enable_thinking = false;
+			} else {
+				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
+				return 2;
+			}
+		} else {
+			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
+			return 2;
+		}
+	}
+
+	cli::finalize_engine_options(sopts.engine, cli_state);
+
+	if (sopts.engine.model_path.empty()) {
+		std::fprintf(stderr, "Error: --model is required\n");
+		print_usage(argv[0]);
+		return 2;
+	}
+
+	if (::pipe(g_sig_pipe) != 0) {
+		std::fprintf(stderr, "Error: pipe() failed\n");
+		return 1;
+	}
+	for (int i = 0; i < 2; i++) {
+		int fl = fcntl(g_sig_pipe[i], F_GETFL, 0);
+		if (fl >= 0)
+			(void)fcntl(g_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+		(void)fcntl(g_sig_pipe[i], F_SETFD, FD_CLOEXEC);
+	}
+	std::signal(SIGPIPE, SIG_IGN);
+	std::signal(SIGINT, on_signal);
+	std::signal(SIGTERM, on_signal);
+
+	CinderServer server;
+	std::string err;
+	int rc = server.start(sopts, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "Error starting cinder-serve: %s\n", err.c_str());
+		::close(g_sig_pipe[0]);
+		::close(g_sig_pipe[1]);
+		return 1;
+	}
+
+	std::fprintf(stderr, "[cinder-serve] listening on http://%s:%u (loading %s...)\n",
+		     sopts.host.c_str(), static_cast<unsigned>(server.bound_port()),
+		     server.model_alias().c_str());
+
+	bool interrupted = false;
+	for (;;) {
+		if (signal_received()) {
+			interrupted = true;
+			break;
+		}
+		rc = server.wait_ready(50u, &err);
+		if (rc == -ETIMEDOUT)
+			continue;
+		break;
+	}
+
+	if (interrupted) {
+		std::fprintf(stderr, "[cinder-serve] signal received during startup, shutting down...\n");
+		server.stop();
+		::close(g_sig_pipe[0]);
+		::close(g_sig_pipe[1]);
+		return 0;
+	}
+
+	if (rc != 0) {
+		std::fprintf(stderr, "[cinder-serve] model load failed: %s\n", err.c_str());
+		server.stop();
+		::close(g_sig_pipe[0]);
+		::close(g_sig_pipe[1]);
+		return 1;
+	}
+	std::fprintf(stderr, "[cinder-serve] ready: model=%s\n", server.model_alias().c_str());
+
+	struct pollfd pfd{};
+	pfd.fd     = g_sig_pipe[0];
+	pfd.events = POLLIN;
+	for (;;) {
+		int prc = ::poll(&pfd, 1, -1);
+		if (prc < 0 && errno == EINTR)
+			continue;
+		break;
+	}
+
+	std::fprintf(stderr, "[cinder-serve] shutting down...\n");
+	server.stop();
+	::close(g_sig_pipe[0]);
+	::close(g_sig_pipe[1]);
+	return 0;
+}

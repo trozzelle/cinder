@@ -331,7 +331,9 @@ class LoomMetricsTracker:
             return {}
 
         prom = parse_prometheus_metrics(prom_text or "")
-        if valid_models is None and not any(k.startswith("loom_serve_") for k in prom):
+        if valid_models is None and not any(
+            k.startswith("loom_serve_") or k.startswith("cinder_serve_") for k in prom
+        ):
             self._reset()
             return {}
 
@@ -345,10 +347,12 @@ class LoomMetricsTracker:
         if valid_models:
             m0 = valid_models[0]
             model_id = str(m0.get("id") or "")
-            loom = m0.get("loom")
-            if isinstance(loom, dict):
-                registration = str(loom.get("registration") or "")
-                st = loom.get("status")
+            svc = m0.get("loom")
+            if not isinstance(svc, dict):
+                svc = m0.get("cinder")
+            if isinstance(svc, dict):
+                registration = str(svc.get("registration") or "")
+                st = svc.get("status")
                 if isinstance(st, dict):
                     phase = str(st.get("phase") or "")
                     active_reqs = _safe_int(st.get("active_requests"))
@@ -357,11 +361,19 @@ class LoomMetricsTracker:
         out_tokens = prom.get("loom_serve_server_output_tokens_total")
         if out_tokens is None:
             out_tokens = prom.get("loom_serve_model_output_tokens_total")
+        if out_tokens is None:
+            out_tokens = prom.get("cinder_serve_output_tokens_total")
         req_dur_sum = prom.get("loom_serve_server_request_duration_seconds_sum")
         if req_dur_sum is None:
             req_dur_sum = prom.get("loom_serve_model_request_duration_seconds_sum")
-        if active_reqs == 0 and prom.get("loom_serve_model_active_requests"):
-            active_reqs = _safe_int(prom["loom_serve_model_active_requests"])
+        if req_dur_sum is None:
+            req_dur_sum = prom.get("cinder_serve_request_duration_seconds_sum")
+        if active_reqs == 0:
+            active_metric = prom.get("loom_serve_model_active_requests")
+            if active_metric is None:
+                active_metric = prom.get("cinder_serve_active_requests")
+            if active_metric:
+                active_reqs = _safe_int(active_metric)
 
         tok_s = self._compute_tok_s(out_tokens, req_dur_sum, active_reqs, now)
 

@@ -39,8 +39,14 @@ static constexpr uint32_t GGML_Q8_0   = 8u;
 static constexpr uint32_t GGML_Q4_K   = 12u;
 static constexpr uint32_t GGML_Q5_K   = 13u;
 static constexpr uint32_t GGML_Q6_K   = 14u;
-static constexpr uint32_t GGML_IQ4_NL = 20u;
-static constexpr uint32_t GGML_BF16   = 30u;
+static constexpr uint32_t GGML_IQ4_NL      = 20u;
+static constexpr uint32_t GGML_BF16        = 30u;
+static constexpr uint32_t GGML_MLX_Q4_G32  = 100u;
+static constexpr uint32_t GGML_MLX_Q4_G64  = 101u;
+static constexpr uint32_t GGML_MLX_Q4_G128 = 102u;
+static constexpr uint32_t GGML_MLX_Q8_G32  = 103u;
+static constexpr uint32_t GGML_MLX_Q8_G64  = 104u;
+static constexpr uint32_t GGML_MLX_Q8_G128 = 105u;
 
 __device__ static constexpr int8_t kvalues_iq4nl[16] = {
 	-127, -104, -83, -65, -49, -35, -22, -10,
@@ -607,6 +613,77 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_Q6_K>(const float   *
 	return wave32_sum(sum);
 }
 
+template <uint32_t G>
+__device__ __forceinline__ float dot_mlx_q4_wave32(const float   *x,
+						   const uint8_t *wr,
+						   uint32_t       K,
+						   uint32_t       lane)
+{
+	const uint32_t nb = K / G;
+	const uint64_t blk_bytes = 8ull + static_cast<uint64_t>(G >> 1);
+	const uint32_t elems_per_lane = G >> 5;
+	float sum = 0.0f;
+
+	for (uint32_t b = 0u; b < nb; b++) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(b) * blk_bytes;
+		const float sc = *reinterpret_cast<const float *>(blk);
+		const float bi = *reinterpret_cast<const float *>(blk + 4u);
+		const uint32_t *qs = reinterpret_cast<const uint32_t *>(blk + 8u);
+		const float *xb = x + static_cast<uint64_t>(b) * static_cast<uint64_t>(G);
+
+		float acc_q = 0.0f;
+		float acc_x = 0.0f;
+		for (uint32_t e = 0u; e < elems_per_lane; e++) {
+			const uint32_t i = e * 32u + lane;
+			const uint32_t w = qs[i >> 3];
+			const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
+			const float xv = xb[i];
+			acc_q = fmaf(xv, static_cast<float>(q), acc_q);
+			acc_x += xv;
+		}
+		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+	}
+	return wave32_sum(sum);
+}
+
+template <uint32_t G>
+__device__ __forceinline__ float dot_mlx_q8_wave32(const float   *x,
+						   const uint8_t *wr,
+						   uint32_t       K,
+						   uint32_t       lane)
+{
+	const uint32_t nb = K / G;
+	const uint64_t blk_bytes = 8ull + static_cast<uint64_t>(G);
+	const uint32_t elems_per_lane = G >> 5;
+	float sum = 0.0f;
+
+	for (uint32_t b = 0u; b < nb; b++) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(b) * blk_bytes;
+		const float sc = *reinterpret_cast<const float *>(blk);
+		const float bi = *reinterpret_cast<const float *>(blk + 4u);
+		const uint8_t *qb = blk + 8u;
+		const float *xb = x + static_cast<uint64_t>(b) * static_cast<uint64_t>(G);
+
+		float acc_q = 0.0f;
+		float acc_x = 0.0f;
+		for (uint32_t e = 0u; e < elems_per_lane; e++) {
+			const uint32_t i = e * 32u + lane;
+			const float xv = xb[i];
+			acc_q = fmaf(xv, static_cast<float>(qb[i]), acc_q);
+			acc_x += xv;
+		}
+		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+	}
+	return wave32_sum(sum);
+}
+
+template <> __device__ __forceinline__ float dot_quant_row_wave32<GGML_MLX_Q4_G32>(const float *x, const uint8_t *wr, uint32_t K, uint32_t lane)  { return dot_mlx_q4_wave32<32u>(x, wr, K, lane); }
+template <> __device__ __forceinline__ float dot_quant_row_wave32<GGML_MLX_Q4_G64>(const float *x, const uint8_t *wr, uint32_t K, uint32_t lane)  { return dot_mlx_q4_wave32<64u>(x, wr, K, lane); }
+template <> __device__ __forceinline__ float dot_quant_row_wave32<GGML_MLX_Q4_G128>(const float *x, const uint8_t *wr, uint32_t K, uint32_t lane) { return dot_mlx_q4_wave32<128u>(x, wr, K, lane); }
+template <> __device__ __forceinline__ float dot_quant_row_wave32<GGML_MLX_Q8_G32>(const float *x, const uint8_t *wr, uint32_t K, uint32_t lane)  { return dot_mlx_q8_wave32<32u>(x, wr, K, lane); }
+template <> __device__ __forceinline__ float dot_quant_row_wave32<GGML_MLX_Q8_G64>(const float *x, const uint8_t *wr, uint32_t K, uint32_t lane)  { return dot_mlx_q8_wave32<64u>(x, wr, K, lane); }
+template <> __device__ __forceinline__ float dot_quant_row_wave32<GGML_MLX_Q8_G128>(const float *x, const uint8_t *wr, uint32_t K, uint32_t lane) { return dot_mlx_q8_wave32<128u>(x, wr, K, lane); }
+
 __device__ __forceinline__ float dot_quant_row_any(uint32_t       qtype,
 						   const float   *x,
 						   const uint8_t *wr,
@@ -614,18 +691,24 @@ __device__ __forceinline__ float dot_quant_row_any(uint32_t       qtype,
 						   uint32_t       lane)
 {
 	switch (qtype) {
-	case GGML_F32:    return dot_quant_row_wave32<GGML_F32>(x, wr, K, lane);
-	case GGML_F16:    return dot_quant_row_wave32<GGML_F16>(x, wr, K, lane);
-	case GGML_BF16:   return dot_quant_row_wave32<GGML_BF16>(x, wr, K, lane);
-	case GGML_Q4_0:   return dot_quant_row_wave32<GGML_Q4_0>(x, wr, K, lane);
-	case GGML_Q5_0:   return dot_quant_row_wave32<GGML_Q5_0>(x, wr, K, lane);
-	case GGML_Q5_1:   return dot_quant_row_wave32<GGML_Q5_1>(x, wr, K, lane);
-	case GGML_Q8_0:   return dot_quant_row_wave32<GGML_Q8_0>(x, wr, K, lane);
-	case GGML_Q4_K:   return dot_quant_row_wave32<GGML_Q4_K>(x, wr, K, lane);
-	case GGML_Q5_K:   return dot_quant_row_wave32<GGML_Q5_K>(x, wr, K, lane);
-	case GGML_Q6_K:   return dot_quant_row_wave32<GGML_Q6_K>(x, wr, K, lane);
-	case GGML_IQ4_NL: return dot_quant_row_wave32<GGML_IQ4_NL>(x, wr, K, lane);
-	default:          return 0.0f;
+	case GGML_F32:         return dot_quant_row_wave32<GGML_F32>(x, wr, K, lane);
+	case GGML_F16:         return dot_quant_row_wave32<GGML_F16>(x, wr, K, lane);
+	case GGML_BF16:        return dot_quant_row_wave32<GGML_BF16>(x, wr, K, lane);
+	case GGML_Q4_0:        return dot_quant_row_wave32<GGML_Q4_0>(x, wr, K, lane);
+	case GGML_Q5_0:        return dot_quant_row_wave32<GGML_Q5_0>(x, wr, K, lane);
+	case GGML_Q5_1:        return dot_quant_row_wave32<GGML_Q5_1>(x, wr, K, lane);
+	case GGML_Q8_0:        return dot_quant_row_wave32<GGML_Q8_0>(x, wr, K, lane);
+	case GGML_Q4_K:        return dot_quant_row_wave32<GGML_Q4_K>(x, wr, K, lane);
+	case GGML_Q5_K:        return dot_quant_row_wave32<GGML_Q5_K>(x, wr, K, lane);
+	case GGML_Q6_K:        return dot_quant_row_wave32<GGML_Q6_K>(x, wr, K, lane);
+	case GGML_IQ4_NL:      return dot_quant_row_wave32<GGML_IQ4_NL>(x, wr, K, lane);
+	case GGML_MLX_Q4_G32:  return dot_quant_row_wave32<GGML_MLX_Q4_G32>(x, wr, K, lane);
+	case GGML_MLX_Q4_G64:  return dot_quant_row_wave32<GGML_MLX_Q4_G64>(x, wr, K, lane);
+	case GGML_MLX_Q4_G128: return dot_quant_row_wave32<GGML_MLX_Q4_G128>(x, wr, K, lane);
+	case GGML_MLX_Q8_G32:  return dot_quant_row_wave32<GGML_MLX_Q8_G32>(x, wr, K, lane);
+	case GGML_MLX_Q8_G64:  return dot_quant_row_wave32<GGML_MLX_Q8_G64>(x, wr, K, lane);
+	case GGML_MLX_Q8_G128: return dot_quant_row_wave32<GGML_MLX_Q8_G128>(x, wr, K, lane);
+	default:               return 0.0f;
 	}
 }
 
@@ -837,6 +920,42 @@ extern "C" __global__ __launch_bounds__(256) void embed_lookup(const uint8_t *em
 			dst[base + lane + 32u] = sc * static_cast<float>(scp[is + 2u]) * static_cast<float>(q2);
 			dst[base + lane + 64u] = sc * static_cast<float>(scp[is + 4u]) * static_cast<float>(q3);
 			dst[base + lane + 96u] = sc * static_cast<float>(scp[is + 6u]) * static_cast<float>(q4);
+		}
+		return;
+	}
+	case GGML_MLX_Q4_G32:
+	case GGML_MLX_Q4_G64:
+	case GGML_MLX_Q4_G128: {
+		const uint32_t G = (ggml_type == GGML_MLX_Q4_G32) ? 32u :
+				   (ggml_type == GGML_MLX_Q4_G64) ? 64u : 128u;
+		const uint64_t blk_bytes = 8ull + static_cast<uint64_t>(G >> 1);
+		const uint32_t nb = d_model / G;
+		for (uint32_t b = warp; b < nb; b += n_warps) {
+			const uint8_t *blk = row + static_cast<uint64_t>(b) * blk_bytes;
+			const float sc = *reinterpret_cast<const float *>(blk);
+			const float bi = *reinterpret_cast<const float *>(blk + 4u);
+			const uint32_t *qs = reinterpret_cast<const uint32_t *>(blk + 8u);
+			for (uint32_t i = lane; i < G; i += 32u) {
+				const uint32_t q = (qs[i >> 3] >> ((i & 7u) * 4u)) & 0xFu;
+				dst[b * G + i] = fmaf(static_cast<float>(q), sc, bi);
+			}
+		}
+		return;
+	}
+	case GGML_MLX_Q8_G32:
+	case GGML_MLX_Q8_G64:
+	case GGML_MLX_Q8_G128: {
+		const uint32_t G = (ggml_type == GGML_MLX_Q8_G32) ? 32u :
+				   (ggml_type == GGML_MLX_Q8_G64) ? 64u : 128u;
+		const uint64_t blk_bytes = 8ull + static_cast<uint64_t>(G);
+		const uint32_t nb = d_model / G;
+		for (uint32_t b = warp; b < nb; b += n_warps) {
+			const uint8_t *blk = row + static_cast<uint64_t>(b) * blk_bytes;
+			const float sc = *reinterpret_cast<const float *>(blk);
+			const float bi = *reinterpret_cast<const float *>(blk + 4u);
+			const uint8_t *qb = blk + 8u;
+			for (uint32_t i = lane; i < G; i += 32u)
+				dst[b * G + i] = fmaf(static_cast<float>(qb[i]), sc, bi);
 		}
 		return;
 	}
@@ -1741,6 +1860,110 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q6_k(const float   *X,
 	}
 }
 
+template <uint32_t QTYPE, uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void matmul_mlx_hip_impl(const float   *X,
+						    const uint8_t *W,
+						    const float   *bias,
+						    float         *Y,
+						    uint32_t       n_tokens,
+						    uint32_t       K,
+						    uint32_t       R,
+						    uint32_t       row_bytes,
+						    uint32_t       has_bias)
+{
+	const uint32_t n_sg = blockDim.x >> 5;
+	const uint32_t sg   = threadIdx.x >> 5;
+	const uint32_t lane = threadIdx.x & 31u;
+	const uint32_t r    = blockIdx.x * n_sg + sg;
+	const uint32_t t0   = blockIdx.y * MATMUL_TILE_T;
+	if (r >= R || t0 >= n_tokens)
+		return;
+	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
+	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
+	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
+
+	if (nt == 1u) {
+		const float *xt = X + static_cast<uint64_t>(t0) * static_cast<uint64_t>(K);
+		const float s = dot_quant_row_wave32<QTYPE>(xt, wr, K, lane);
+		if (lane == 0u)
+			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = s + bv;
+		return;
+	}
+
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	const float *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const uint32_t nb = K / G;
+	const uint64_t blk_bytes = IS_Q8 ? (8ull + static_cast<uint64_t>(G))
+					 : (8ull + static_cast<uint64_t>(G >> 1));
+	const uint32_t elems_per_lane = G >> 5;
+
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
+	for (uint32_t b = 0u; b < nb; b++) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(b) * blk_bytes;
+		const float sc = *reinterpret_cast<const float *>(blk);
+		const float bi = *reinterpret_cast<const float *>(blk + 4u);
+		const uint64_t b_off = static_cast<uint64_t>(b) * static_cast<uint64_t>(G);
+
+		if (IS_Q8) {
+			const uint8_t *qb = blk + 8u;
+			for (uint32_t e = 0u; e < elems_per_lane; e++) {
+				const uint32_t i = e * 32u + lane;
+				const float wf = fmaf(sc, static_cast<float>(qb[i]), bi);
+				const uint64_t idx = b_off + static_cast<uint64_t>(i);
+#pragma unroll
+				for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+					if (ti < nt)
+						sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
+				}
+			}
+		} else {
+			const uint32_t *qs = reinterpret_cast<const uint32_t *>(blk + 8u);
+			for (uint32_t e = 0u; e < elems_per_lane; e++) {
+				const uint32_t i = e * 32u + lane;
+				const uint32_t w = qs[i >> 3];
+				const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
+				const float wf = fmaf(sc, static_cast<float>(q), bi);
+				const uint64_t idx = b_off + static_cast<uint64_t>(i);
+#pragma unroll
+				for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+					if (ti < nt)
+						sum[ti] = fmaf(xbase[static_cast<uint64_t>(ti) * K64 + idx], wf, sum[ti]);
+				}
+			}
+		}
+	}
+
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
+	}
+}
+
+#define DEFINE_MATMUL_MLX_HIP(NAME, QTYPE, G, IS_Q8)                                 \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,             \
+				const uint8_t *W,                                    \
+				const float   *bias,                                 \
+				float         *Y,                                    \
+				uint32_t       n_tokens,                             \
+				uint32_t       K,                                    \
+				uint32_t       R,                                    \
+				uint32_t       row_bytes,                            \
+				uint32_t       has_bias)                             \
+{                                                                                    \
+	matmul_mlx_hip_impl<QTYPE, G, IS_Q8>(X, W, bias, Y, n_tokens, K, R, row_bytes, has_bias); \
+}
+
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g32,  GGML_MLX_Q4_G32,  32u,  false)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g64,  GGML_MLX_Q4_G64,  64u,  false)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q4_g128, GGML_MLX_Q4_G128, 128u, false)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g32,  GGML_MLX_Q8_G32,  32u,  true)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g64,  GGML_MLX_Q8_G64,  64u,  true)
+DEFINE_MATMUL_MLX_HIP(matmul_mlx_q8_g128, GGML_MLX_Q8_G128, 128u, true)
+
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */
 /* -------------------------------------------------------------------------- */
@@ -2503,7 +2726,13 @@ DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q8_0,   GGML_Q8_0)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q4_k,   GGML_Q4_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q5_k,   GGML_Q5_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q6_k,   GGML_Q6_K)
-DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_iq4_nl, GGML_IQ4_NL)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_iq4_nl,     GGML_IQ4_NL)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_mlx_q4_g32,  GGML_MLX_Q4_G32)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_mlx_q4_g64,  GGML_MLX_Q4_G64)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_mlx_q4_g128, GGML_MLX_Q4_G128)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_mlx_q8_g32,  GGML_MLX_Q8_G32)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_mlx_q8_g64,  GGML_MLX_Q8_G64)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_mlx_q8_g128, GGML_MLX_Q8_G128)
 
 extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_generic(const float   *X,
 						      const uint8_t *gate_w,
@@ -2627,7 +2856,13 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q8_0,   GGML_Q8_0)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q4_k,   GGML_Q4_K)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q5_k,   GGML_Q5_K)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q6_k,   GGML_Q6_K)
-DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_nl, GGML_IQ4_NL)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_nl,     GGML_IQ4_NL)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_mlx_q4_g32,  GGML_MLX_Q4_G32)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_mlx_q4_g64,  GGML_MLX_Q4_G64)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_mlx_q4_g128, GGML_MLX_Q4_G128)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_mlx_q8_g32,  GGML_MLX_Q8_G32)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_mlx_q8_g64,  GGML_MLX_Q8_G64)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_mlx_q8_g128, GGML_MLX_Q8_G128)
 
 /*
  * shared_expert_gate_add:

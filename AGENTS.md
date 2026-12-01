@@ -33,4 +33,5 @@ Cinder builds a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and 
 ## Git Workflow
 
 - Base branch is `main`. Develop non-trivial changes on feature branches (`feat/<topic>`, `spike/<topic>`).
+- Use **Conventional Commits** for both commit messages and PR titles: `<type>(<scope>): <summary>` (or `<type>: <summary>` when repo-wide), e.g., `feat(engine): ...`, `fix(ops): ...`, `docs: ...`, `refactor(metal): ...`, `test(engine): ...`.
 - Never commit local-only notes, plans, or session logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).

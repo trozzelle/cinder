@@ -12,10 +12,11 @@
 #include "backend.h"
 #include "cinder_metal.h"
 #include "cinder_metal_ring.h"
-#include "gguf.h"
 #include "model_config.h"
+#include "model_store.h"
 #include "tokenizer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -24,6 +25,16 @@
 #include <vector>
 
 namespace cinder {
+
+class PrefixCache;
+
+struct PrefixCacheStats {
+	size_t   entries      = 0u;
+	size_t   bytes        = 0u;
+	uint64_t hits         = 0u;
+	uint64_t misses       = 0u;
+	uint64_t saved_tokens = 0u;
+};
 
 enum class ExecMode : uint32_t {
 	SingleCpu     = 0,
@@ -34,6 +45,20 @@ enum class ExecMode : uint32_t {
 	PrefillDecode = 5,
 	ExpertSplit   = 6, /* Stage 2b.2 heterogeneous MoE expert-split */
 };
+
+inline const char *exec_mode_name(ExecMode m)
+{
+	switch (m) {
+	case ExecMode::SingleCpu:     return "single-cpu";
+	case ExecMode::SingleMetal:   return "single-metal";
+	case ExecMode::SingleHip:     return "single-hip";
+	case ExecMode::LayerSplit:    return "layer-split";
+	case ExecMode::ExpertSplit:   return "expert-split";
+	case ExecMode::Speculative:   return "speculative";
+	case ExecMode::PrefillDecode: return "prefill-decode";
+	}
+	return "unknown";
+}
 
 using GpuChoice = BackendKind;
 
@@ -79,9 +104,29 @@ struct EngineOptions {
 	bool        force_staged  = false; /* CINDER_METAL_FLAG_FORCE_STAGED A/B */
 	bool        dump_logits   = false;
 
+	/* Stage 2b.3a Prefix cache options */
+	uint32_t    prefix_cache_slots = 4u;    /* 0 disables prefix cache */
+	size_t      prefix_cache_mb    = 4096u; /* host RAM cap in MiB */
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
+};
+
+struct GenerateRequest {
+	std::vector<int32_t> prompt_ids;
+	uint32_t             max_tokens            = 64u;
+	uint32_t             prefix_checkpoint_pos = 0u; /* optional system-prompt boundary */
+
+	/* Optional per-request sampling overrides (negative / 0 = use EngineOptions default) */
+	float    temperature    = -1.0f;
+	float    top_p          = -1.0f;
+	int32_t  top_k          = -1;
+	uint64_t seed           = 0u;
+	bool     has_seed       = false;
+
+	std::vector<std::string> stop_strings;
+	std::atomic<bool>       *cancel_flag = nullptr;
 };
 
 struct RunStats {
@@ -93,6 +138,14 @@ struct RunStats {
 	uint64_t handoff_count      = 0;
 	double   state_transfer_ms  = 0.0;
 	size_t   state_transfer_bytes = 0;
+
+	/* Prefix cache stats (Stage 2b.3a) */
+	bool     prefix_cache_hit        = false;
+	uint32_t cached_prompt_tokens    = 0;
+	uint32_t prefill_tokens_computed = 0;
+	bool     cancelled               = false;
+	bool     stopped_by_sequence     = false;
+	std::string matched_stop;
 
 	/* Speculative stats */
 	uint64_t spec_drafted       = 0;
@@ -132,16 +185,16 @@ struct RunStats {
 using TokenCallback = std::function<void(int32_t token_id, const std::string &piece)>;
 
 /* Auto-placement resolvers (exposed for unit testing). */
-uint32_t resolve_split_layer(const GgufFile &gguf,
+uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
-uint32_t resolve_hip_experts(const GgufFile &gguf,
+uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts);
 
 class DualGpuEngine {
 public:
-	DualGpuEngine() = default;
+	DualGpuEngine();
 	~DualGpuEngine();
 
 	DualGpuEngine(const DualGpuEngine &) = delete;
@@ -152,6 +205,10 @@ public:
 
 	const ModelConfig &config() const { return cfg_; }
 	const Tokenizer   &tokenizer() const { return tok_; }
+	const EngineOptions &options() const { return opts_; }
+	bool               is_zero_copy() const { return shared_zero_copy_; }
+	PrefixCacheStats   prefix_cache_stats() const;
+	void               clear_prefix_cache();
 
 	int generate(const std::vector<int32_t> &prompt_ids,
 		     uint32_t max_tokens,
@@ -159,13 +216,21 @@ public:
 		     const TokenCallback &on_token = nullptr,
 		     std::string *err = nullptr);
 
+	int generate(const GenerateRequest &req,
+		     RunStats &stats,
+		     const TokenCallback &on_token = nullptr,
+		     std::string *err = nullptr);
+
 private:
-	EngineOptions opts_;
-	GgufFile      gguf_;
-	GgufFile      draft_gguf_;
-	ModelConfig   cfg_;
-	ModelConfig   draft_cfg_;
-	Tokenizer     tok_;
+	EngineOptions               opts_;
+	std::unique_ptr<ModelStore> store_;
+	std::unique_ptr<ModelStore> draft_store_;
+	ModelConfig                 cfg_;
+	ModelConfig                 draft_cfg_;
+	Tokenizer                   tok_;
+	std::unique_ptr<PrefixCache> prefix_cache_;
+	std::vector<uint8_t>        cached_mtp_boundary_h_;
+	bool                        shared_zero_copy_ = false;
 
 	cinder_metal_ctx_t  *mctx_      = nullptr;
 	cinder_metal_buf_t  *shared_    = nullptr;
@@ -187,48 +252,57 @@ private:
 			       size_t slot_stride,
 			       std::string *err);
 	int prefill_chunks(ComputeBackend *backend,
+			   const ModelConfig &cfg,
 			   const std::vector<int32_t> &prompt_ids,
+			   uint32_t start_pos,
+			   uint32_t end_pos,
 			   uint32_t layer_start,
 			   uint32_t layer_end,
-			   uint32_t &last_n_out);
-	bool emit_token(int32_t tok,
-			uint32_t max_tokens,
+			   uint32_t &last_n_out,
+			   const std::atomic<bool> *cancel_flag = nullptr);
+
+	bool emit_token(int32_t tok_id,
+			const GenerateRequest &req,
 			RunStats &stats,
-			const TokenCallback &on_token);
+			const TokenCallback &on_token) const;
+
+	void save_prefix_snapshot(const std::vector<int32_t> &toks,
+				  uint32_t seq_n,
+				  bool include_secondary,
+				  bool is_mtp = false,
+				  const uint8_t *mtp_boundary_h = nullptr,
+				  size_t mtp_boundary_bytes = 0u);
+
 	int decode_single_backend(ComputeBackend *backend,
-				  const ModelConfig &cfg,
 				  int32_t cur_tok,
-				  uint32_t pos,
-				  uint32_t max_tokens,
+				  uint32_t &pos,
+				  std::vector<int32_t> *processed,
+				  const GenerateRequest &req,
+				  const EngineOptions &eff,
 				  std::vector<float> &logits,
 				  std::mt19937_64 &rng,
 				  RunStats &stats,
 				  const TokenCallback &on_token,
-				  std::string *err,
-				  const char *err_prefix);
+				  const char *err_prefix,
+				  std::string *err);
 
-	int run_single(const std::vector<int32_t> &prompt_ids,
-		       uint32_t max_tokens,
+	int run_single(const GenerateRequest &req,
 		       RunStats &stats,
 		       const TokenCallback &on_token,
 		       std::string *err);
-	int run_layer_split(const std::vector<int32_t> &prompt_ids,
-			    uint32_t max_tokens,
+	int run_layer_split(const GenerateRequest &req,
 			    RunStats &stats,
 			    const TokenCallback &on_token,
 			    std::string *err);
-	int run_expert_split(const std::vector<int32_t> &prompt_ids,
-			     uint32_t max_tokens,
+	int run_expert_split(const GenerateRequest &req,
 			     RunStats &stats,
 			     const TokenCallback &on_token,
 			     std::string *err);
-	int run_speculative(const std::vector<int32_t> &prompt_ids,
-			    uint32_t max_tokens,
+	int run_speculative(const GenerateRequest &req,
 			    RunStats &stats,
 			    const TokenCallback &on_token,
 			    std::string *err);
-	int run_prefill_decode(const std::vector<int32_t> &prompt_ids,
-			       uint32_t max_tokens,
+	int run_prefill_decode(const GenerateRequest &req,
 			       RunStats &stats,
 			       const TokenCallback &on_token,
 			       std::string *err);

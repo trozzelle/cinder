@@ -18,19 +18,39 @@
 
 namespace cinder {
 
+struct ChatMessage {
+	std::string role;
+	std::string content;
+};
+
 class Tokenizer {
 public:
 	Tokenizer() = default;
 
 	int load_from_gguf(const GgufFile &gguf, std::string *err = nullptr);
+	int load_from_hf_json(const std::string &dir_path, std::string *err = nullptr);
 
-	std::vector<int32_t> encode(const std::string &text, bool add_bos = false) const;
+	std::vector<int32_t> encode(const std::string &text,
+				    bool add_bos = false,
+				    bool parse_special = true) const;
 	std::string          decode_token(int32_t token_id) const;
 	std::string          decode(const std::vector<int32_t> &ids) const;
 
 	std::string format_chat_prompt(ArchKind arch,
 				       const std::string &user_prompt,
 				       const std::string &system_prompt = "") const;
+
+	/*
+	 * Render multi-turn OpenAI messages into token IDs, optionally computing
+	 * out_system_prefix_len at the end of leading system messages for hybrid
+	 * PrefixCache checkpointing.
+	 */
+	void format_messages(ArchKind arch,
+			     const std::vector<ChatMessage> &messages,
+			     bool add_generation_prompt,
+			     bool enable_thinking,
+			     std::vector<int32_t> &out_ids,
+			     uint32_t *out_system_prefix_len = nullptr) const;
 
 	uint32_t vocab_size() const { return static_cast<uint32_t>(vocab_.size()); }
 	int32_t  bos_id() const { return bos_id_; }

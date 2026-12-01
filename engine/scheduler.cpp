@@ -8,6 +8,8 @@
  */
 
 #include "scheduler.h"
+#include "prefix_cache.h"
+#include "reasoning_parser.h"
 
 #include <algorithm>
 #include <atomic>
@@ -105,53 +107,43 @@ bool has_recurrent_state(const ModelConfig &cfg)
 	return has_linear_layers(cfg) || cfg.has_ple();
 }
 
-bool parse_blk_layer_idx(const std::string &name, uint32_t n_layers, uint32_t &out_layer, size_t &out_dot)
-{
-	if (name.rfind("blk.", 0) != 0)
-		return false;
-	const size_t dot = name.find('.', 4u);
-	if (dot == std::string::npos || dot <= 4u)
-		return false;
-	uint64_t l = 0u;
-	for (size_t i = 4u; i < dot; i++) {
-		const char c = name[i];
-		if (c < '0' || c > '9')
-			return false;
-		l = l * 10u + static_cast<uint64_t>(c - '0');
-		if (l >= n_layers)
-			return false;
-	}
-	out_layer = static_cast<uint32_t>(l);
-	out_dot   = dot;
-	return true;
-}
-
-std::vector<uint64_t> estimate_layer_bytes(const GgufFile &gguf, uint32_t n_layers)
+std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, uint32_t n_layers)
 {
 	std::vector<uint64_t> per_layer(n_layers, 0u);
-	for (const TensorView &tv : gguf.tensors()) {
-		uint32_t l = 0u;
-		size_t dot = 0u;
-		if (parse_blk_layer_idx(tv.name, n_layers, l, dot))
-			per_layer[l] += tv.nbytes;
-	}
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (name.size() <= 4u || name.compare(0u, 4u, "blk.") != 0)
+			return;
+		size_t dot = name.find('.', 4u);
+		if (dot == std::string::npos || dot == 4u)
+			return;
+		uint64_t l = 0u;
+		for (size_t i = 4u; i < dot; i++) {
+			char c = name[i];
+			if (c < '0' || c > '9')
+				return;
+			l = l * 10u + static_cast<uint64_t>(c - '0');
+			if (l >= n_layers)
+				return;
+		}
+		per_layer[static_cast<size_t>(l)] += tv.nbytes;
+	});
 	return per_layer;
 }
 
-uint64_t estimate_total_expert_bytes(const GgufFile &gguf, uint32_t n_layers)
+uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
 {
+	static const char *const kExpSuffixes[] = {
+		"ffn_gate_exps.weight",
+		"ffn_up_exps.weight",
+		"ffn_gate_up_exps.weight",
+		"ffn_down_exps.weight",
+	};
 	uint64_t total = 0u;
-	for (const TensorView &tv : gguf.tensors()) {
-		uint32_t l = 0u;
-		size_t dot = 0u;
-		if (!parse_blk_layer_idx(tv.name, n_layers, l, dot))
-			continue;
-		const std::string suffix = tv.name.substr(dot + 1u);
-		if (suffix == "ffn_gate_exps.weight" ||
-		    suffix == "ffn_up_exps.weight" ||
-		    suffix == "ffn_gate_up_exps.weight" ||
-		    suffix == "ffn_down_exps.weight") {
-			total += tv.nbytes;
+	for (uint32_t l = 0; l < n_layers; l++) {
+		const std::string pfx = "blk." + std::to_string(l) + ".";
+		for (const char *suf : kExpSuffixes) {
+			if (const TensorView *tv = store.find_tensor(pfx + suf))
+				total += tv->nbytes;
 		}
 	}
 	return total;
@@ -166,25 +158,29 @@ uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts
 	return opts.context_len;
 }
 
-uint64_t estimate_head_weight_bytes(const GgufFile &gguf, const ModelConfig &cfg, bool has_embed)
+uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &cfg, bool has_embed)
 {
 	uint64_t bytes = 0u;
-	if (const TensorView *head = gguf.find_tensor("output.weight")) {
-		bytes += head->nbytes;
-	} else if (cfg.tied_embeddings && !has_embed) {
-		if (const TensorView *emb = gguf.find_tensor("token_embd.weight"))
-			bytes += emb->nbytes;
-	}
-	if (const TensorView *onorm = gguf.find_tensor("output_norm.weight"))
-		bytes += onorm->nbytes;
-	if (cfg.has_mhc()) {
-		for (const TensorView &tv : gguf.tensors()) {
-			if (tv.name.rfind("output_hc_", 0) == 0 ||
-			    tv.name.rfind("hc_head_", 0) == 0) {
-				bytes += tv.nbytes;
-			}
+	uint64_t emb_bytes = 0u;
+	bool has_output = false;
+	const bool want_mhc = cfg.has_mhc();
+
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if (name == "output.weight") {
+			bytes += tv.nbytes;
+			has_output = true;
+		} else if (name == "token_embd.weight") {
+			emb_bytes = tv.nbytes;
+		} else if (name == "output_norm.weight") {
+			bytes += tv.nbytes;
+		} else if (want_mhc &&
+			   (name.compare(0u, 10u, "output_hc_") == 0 ||
+			    name.compare(0u, 8u, "hc_head_") == 0)) {
+			bytes += tv.nbytes;
 		}
-	}
+	});
+	if (!has_output && cfg.tied_embeddings && !has_embed)
+		bytes += emb_bytes;
 	return bytes;
 }
 
@@ -317,15 +313,39 @@ int sync_shared_direction(cinder_metal_buf_t *shared,
 	return 0;
 }
 
-bool gguf_has_mtp_block(const GgufFile &gguf, const ModelConfig &cfg)
+bool store_has_mtp_block(const ModelStore &store, const ModelConfig &cfg)
 {
 	if (cfg.has_mtp())
 		return true;
-	if (gguf.find_tensor("blk." + std::to_string(cfg.mtp_layer_idx()) + ".nextn.eh_proj.weight") != nullptr)
+	if (store.find_tensor("blk." + std::to_string(cfg.mtp_layer_idx()) + ".nextn.eh_proj.weight") != nullptr)
 		return true;
-	if (gguf.find_tensor("blk.0.nextn.eh_proj.weight") != nullptr)
+	if (store.find_tensor("blk.0.nextn.eh_proj.weight") != nullptr)
 		return true;
 	return false;
+}
+
+inline bool is_req_cancelled(const GenerateRequest &req)
+{
+	return req.cancel_flag != nullptr && req.cancel_flag->load(std::memory_order_relaxed);
+}
+
+inline bool is_req_stopped(const GenerateRequest &req, const RunStats &stats)
+{
+	return stats.stopped_by_sequence || is_req_cancelled(req);
+}
+
+inline EngineOptions effective_opts_for(const EngineOptions &base, const GenerateRequest &req)
+{
+	EngineOptions eff = base;
+	if (req.temperature >= 0.0f)
+		eff.temperature = req.temperature;
+	if (req.top_p > 0.0f)
+		eff.top_p = req.top_p;
+	if (req.top_k >= 0)
+		eff.top_k = static_cast<uint32_t>(req.top_k);
+	if (req.has_seed)
+		eff.seed = req.seed;
+	return eff;
 }
 
 size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
@@ -544,7 +564,7 @@ int ring_acquire_read_cancelable(cinder_metal_ring_t *ring,
 
 } /* anonymous namespace */
 
-uint32_t resolve_split_layer(const GgufFile &gguf,
+uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts)
 {
@@ -564,7 +584,7 @@ uint32_t resolve_split_layer(const GgufFile &gguf,
 				    ? (opts.draft_tokens + 1u) : 0u;
 	const uint32_t max_split  = cfg.n_layers - 1u;
 
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(gguf, cfg.n_layers);
+	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
 	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
 	uint64_t all_layers_bytes = 0u;
 	for (uint32_t l = 0; l < cfg.n_layers; l++) {
@@ -578,7 +598,7 @@ uint32_t resolve_split_layer(const GgufFile &gguf,
 
 	if (first_is_hip) {
 		uint64_t fixed_bytes = scratch_bytes;
-		if (const TensorView *emb = gguf.find_tensor("token_embd.weight"))
+		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
 			fixed_bytes += emb->nbytes;
 
 		if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes) {
@@ -600,7 +620,7 @@ uint32_t resolve_split_layer(const GgufFile &gguf,
 
 	/* second_is_hip && !first_is_hip: HIP hosts tail layers [split, n_layers) + head */
 	const uint64_t fixed_bytes = scratch_bytes +
-				     estimate_head_weight_bytes(gguf, cfg, /*has_embed=*/false);
+				     estimate_head_weight_bytes(store, cfg, /*has_embed=*/false);
 	if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes) {
 		const uint32_t hip_layers = std::clamp<uint32_t>(
 			static_cast<uint32_t>(std::lround(0.35 * static_cast<double>(cfg.n_layers))),
@@ -620,7 +640,7 @@ uint32_t resolve_split_layer(const GgufFile &gguf,
 	return std::clamp<uint32_t>(cfg.n_layers - hip_layers, 1u, max_split);
 }
 
-uint32_t resolve_hip_experts(const GgufFile &gguf,
+uint32_t resolve_hip_experts(const ModelStore &store,
 			     const ModelConfig &cfg,
 			     const EngineOptions &opts)
 {
@@ -632,7 +652,7 @@ uint32_t resolve_hip_experts(const GgufFile &gguf,
 	} else {
 		const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
 		const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
-		const uint64_t total_exp_bytes = estimate_total_expert_bytes(gguf, cfg.n_layers);
+		const uint64_t total_exp_bytes = estimate_total_expert_bytes(store, cfg.n_layers);
 
 		if (total_exp_bytes > 0u && first_is_hip != second_is_hip) {
 			const double budget_bytes = resolve_hip_budget_bytes(opts);
@@ -648,11 +668,11 @@ uint32_t resolve_hip_experts(const GgufFile &gguf,
 				/* HIP is trunk: hosts embed, head, non-expert layer weights, states, scratch + local experts */
 				uint64_t trunk_fixed = estimate_scratch_vram_bytes(
 					cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
-				if (const TensorView *emb = gguf.find_tensor("token_embd.weight"))
+				if (const TensorView *emb = store.find_tensor("token_embd.weight"))
 					trunk_fixed += emb->nbytes;
-				trunk_fixed += estimate_head_weight_bytes(gguf, cfg, /*has_embed=*/true);
+				trunk_fixed += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
 
-				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(gguf, cfg.n_layers);
+				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
 				uint64_t all_layer_w = 0u;
 				for (uint32_t l = 0; l < cfg.n_layers; l++) {
 					all_layer_w += per_layer_w[l];
@@ -676,6 +696,8 @@ uint32_t resolve_hip_experts(const GgufFile &gguf,
 	const uint32_t clamped = (n <= 1) ? 1u : std::min<uint32_t>(static_cast<uint32_t>(n), max_exp);
 	return clamped;
 }
+
+DualGpuEngine::DualGpuEngine() = default;
 
 DualGpuEngine::~DualGpuEngine()
 {
@@ -719,8 +741,10 @@ void DualGpuEngine::shutdown()
 		cinder_metal_ctx_destroy(mctx_);
 		mctx_ = nullptr;
 	}
-	draft_gguf_.close();
-	gguf_.close();
+	draft_store_.reset();
+	store_.reset();
+	prefix_cache_.reset();
+	shared_zero_copy_     = false;
 	resolved_split_layer_ = 0u;
 	resolved_hip_experts_ = 0u;
 	expert_in_offset_     = 0u;
@@ -728,19 +752,35 @@ void DualGpuEngine::shutdown()
 	expert_out_offset_    = 0u;
 }
 
+PrefixCacheStats DualGpuEngine::prefix_cache_stats() const
+{
+	return prefix_cache_ ? prefix_cache_->stats() : PrefixCacheStats{};
+}
+
+void DualGpuEngine::clear_prefix_cache()
+{
+	if (prefix_cache_)
+		prefix_cache_->clear();
+}
+
 int DualGpuEngine::prefill_chunks(ComputeBackend *backend,
+				  const ModelConfig &cfg,
 				  const std::vector<int32_t> &prompt_ids,
+				  uint32_t start_pos,
+				  uint32_t end_pos,
 				  uint32_t layer_start,
 				  uint32_t layer_end,
-				  uint32_t &last_n_out)
+				  uint32_t &last_n_out,
+				  const std::atomic<bool> *cancel_flag)
 {
-	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
-	uint32_t pos = 0u;
+	uint32_t pos = start_pos;
 	uint32_t last_n = 0u;
-	while (pos < prompt_len) {
-		const uint32_t n = std::min(chunk, prompt_len - pos);
-		int rc = backend->set_ple_tokens(prompt_ids.data() + pos, pos, n);
+	while (pos < end_pos) {
+		if (cancel_flag && cancel_flag->load(std::memory_order_relaxed))
+			return -ECANCELED;
+		const uint32_t n = std::min(chunk, end_pos - pos);
+		int rc = cfg.has_ple() ? backend->set_ple_tokens(prompt_ids.data() + pos, pos, n) : 0;
 		if (rc == 0)
 			rc = backend->embed_tokens(prompt_ids.data() + pos, n);
 		if (rc == 0)
@@ -754,37 +794,76 @@ int DualGpuEngine::prefill_chunks(ComputeBackend *backend,
 	return 0;
 }
 
-bool DualGpuEngine::emit_token(int32_t tok,
-			       uint32_t max_tokens,
+bool DualGpuEngine::emit_token(int32_t tok_id,
+			       const GenerateRequest &req,
 			       RunStats &stats,
-			       const TokenCallback &on_token)
+			       const TokenCallback &on_token) const
 {
-	stats.generated_ids.push_back(tok);
+	stats.generated_ids.push_back(tok_id);
 	stats.generated_tokens++;
 	if (on_token)
-		on_token(tok, tok_.decode_token(tok));
-	return tok_.is_eos(tok) || stats.generated_tokens >= max_tokens;
+		on_token(tok_id, tok_.decode_token(tok_id));
+	if (tok_.is_eos(tok_id) || stats.generated_tokens >= req.max_tokens || is_req_stopped(req, stats)) {
+		if (is_req_cancelled(req))
+			stats.cancelled = true;
+		return true;
+	}
+	return false;
+}
+
+void DualGpuEngine::save_prefix_snapshot(const std::vector<int32_t> &toks,
+					 uint32_t seq_n,
+					 bool include_secondary,
+					 bool is_mtp,
+					 const uint8_t *mtp_boundary_h,
+					 size_t mtp_boundary_bytes)
+{
+	if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
+		return;
+	StateSnapshot ps, ss;
+	if (primary_->bind_thread() != 0 ||
+	    primary_->capture_state_snapshot(seq_n, 0u, ps) != 0 || ps.empty())
+		return;
+	if (include_secondary && secondary_) {
+		const uint32_t mtp_n = (is_mtp && seq_n > 0u) ? (seq_n - 1u) : 0u;
+		if (secondary_->bind_thread() != 0 ||
+		    secondary_->capture_state_snapshot(is_mtp ? 0u : seq_n, mtp_n, ss) != 0 ||
+		    ss.empty())
+			return;
+		if (is_mtp && mtp_boundary_h && mtp_boundary_bytes > 0u)
+			ss.mtp_boundary_h.assign(mtp_boundary_h, mtp_boundary_h + mtp_boundary_bytes);
+	}
+	std::vector<int32_t> key(toks.begin(), toks.begin() + seq_n);
+	prefix_cache_->insert(std::move(key), std::move(ps), std::move(ss));
 }
 
 int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
-					 const ModelConfig &cfg,
 					 int32_t cur_tok,
-					 uint32_t pos,
-					 uint32_t max_tokens,
+					 uint32_t &pos,
+					 std::vector<int32_t> *processed,
+					 const GenerateRequest &req,
+					 const EngineOptions &eff,
 					 std::vector<float> &logits,
 					 std::mt19937_64 &rng,
 					 RunStats &stats,
 					 const TokenCallback &on_token,
-					 std::string *err,
-					 const char *err_prefix)
+					 const char *err_prefix,
+					 std::string *err)
 {
 	const auto t_dec0 = SteadyClock::now();
-	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
-		int rc = cfg.has_ple() ? backend->set_ple_tokens(&cur_tok, pos, 1u) : 0;
+	while (stats.generated_tokens < req.max_tokens && pos < opts_.context_len) {
+		if (is_req_stopped(req, stats)) {
+			if (is_req_cancelled(req))
+				stats.cancelled = true;
+			break;
+		}
+		int rc = 0;
+		if (cfg_.has_ple())
+			rc = backend->set_ple_tokens(&cur_tok, pos, 1u);
 		if (rc == 0)
 			rc = backend->embed_tokens(&cur_tok, 1u);
 		if (rc == 0)
-			rc = backend->run_layer_range(0u, cfg.n_layers, pos, 1u);
+			rc = backend->run_layer_range(0u, cfg_.n_layers, pos, 1u);
 		if (rc == 0)
 			rc = backend->final_norm_and_lm_head(1u, true, logits.data());
 		if (rc == 0)
@@ -793,13 +872,15 @@ int DualGpuEngine::decode_single_backend(ComputeBackend *backend,
 			set_err(err, std::string(err_prefix) + " (" + std::to_string(rc) + ")");
 			return rc;
 		}
+		if (processed)
+			processed->push_back(cur_tok);
 		pos++;
 
 		if (opts_.dump_logits)
 			stats.last_logits = logits;
 
-		cur_tok = sample_token(logits.data(), cfg.vocab_size, opts_, rng);
-		if (emit_token(cur_tok, max_tokens, stats, on_token))
+		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+		if (emit_token(cur_tok, req, stats, on_token))
 			break;
 	}
 	const auto t_dec1 = SteadyClock::now();
@@ -905,6 +986,11 @@ int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,
 		return rc;
 	}
 
+	if (shared_) {
+		struct cinder_metal_buf_info info;
+		if (cinder_metal_buf_get_info(shared_, &info) == 0)
+			shared_zero_copy_ = info.is_zero_copy;
+	}
 	return 0;
 }
 
@@ -931,22 +1017,28 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	if (opts_.draft_tokens == 0u)
 		opts_.draft_tokens = 4u;
 
-	int rc = gguf_.open(opts_.model_path, err);
+	int rc = open_model_store(opts_.model_path, store_, err);
+	if (rc != 0 || !store_) {
+		shutdown();
+		return rc != 0 ? rc : -EIO;
+	}
+
+	rc = store_->parse_model_config(cfg_, err);
 	if (rc != 0) {
 		shutdown();
 		return rc;
 	}
 
-	rc = gguf_.parse_model_config(cfg_, err);
+	rc = store_->load_tokenizer(tok_, err);
 	if (rc != 0) {
 		shutdown();
 		return rc;
 	}
 
-	rc = tok_.load_from_gguf(gguf_, err);
-	if (rc != 0) {
-		shutdown();
-		return rc;
+	if (opts_.prefix_cache_slots > 0u && opts_.prefix_cache_mb > 0u) {
+		prefix_cache_ = std::make_unique<PrefixCache>(
+			opts_.prefix_cache_slots,
+			opts_.prefix_cache_mb * 1024ull * 1024ull);
 	}
 
 	if (opts_.context_len == 0u)
@@ -969,7 +1061,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EIO;
 		}
-		rc = primary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, true, true);
+		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -995,7 +1087,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
-		resolved_split_layer_ = resolve_split_layer(gguf_, cfg_, opts_);
+		resolved_split_layer_ = resolve_split_layer(*store_, cfg_, opts_);
 
 		primary_   = make_backend(opts_.first_gpu, err);
 		secondary_ = make_backend(opts_.second_gpu, err);
@@ -1004,13 +1096,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EIO;
 		}
 
-		rc = primary_->load_model(gguf_, cfg_, 0u, resolved_split_layer_, true, false);
+		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true, false);
 		if (rc != 0) {
 			set_err(err, "layer-split primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		rc = secondary_->load_model(gguf_, cfg_, resolved_split_layer_, cfg_.n_layers, false, true);
+		rc = secondary_->load_model(*store_, cfg_, resolved_split_layer_, cfg_.n_layers, false, true);
 		if (rc != 0) {
 			set_err(err, "layer-split secondary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -1054,7 +1146,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
-		resolved_hip_experts_ = resolve_hip_experts(gguf_, cfg_, opts_);
+		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
 
 		primary_   = make_backend(opts_.first_gpu, err);
 		secondary_ = make_backend(opts_.second_gpu, err);
@@ -1075,13 +1167,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		worker_slice.experts_only = true;
 		worker_slice.load_mtp     = false;
 
-		rc = primary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, true, true, primary_slice);
+		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true, primary_slice);
 		if (rc != 0) {
 			set_err(err, "expert-split primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		rc = secondary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, false, false, worker_slice);
+		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, false, false, worker_slice);
 		if (rc != 0) {
 			set_err(err, "expert-split worker load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -1131,14 +1223,14 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 	case ExecMode::Speculative: {
 		if (opts_.draft_mode == DraftMode::Mtp) {
-			const GgufFile *mtp_gguf = &gguf_;
+			const ModelStore *mtp_store = store_.get();
 			if (!opts_.mtp_model_path.empty()) {
-				rc = draft_gguf_.open(opts_.mtp_model_path, err);
-				if (rc != 0) {
+				rc = open_model_store(opts_.mtp_model_path, draft_store_, err);
+				if (rc != 0 || !draft_store_) {
 					shutdown();
-					return rc;
+					return rc != 0 ? rc : -EIO;
 				}
-				rc = draft_gguf_.parse_model_config(draft_cfg_, err);
+				rc = draft_store_->parse_model_config(draft_cfg_, err);
 				if (rc != 0) {
 					shutdown();
 					return rc;
@@ -1154,12 +1246,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					shutdown();
 					return -EINVAL;
 				}
-				mtp_gguf = &draft_gguf_;
+				mtp_store = draft_store_.get();
 			} else {
 				draft_cfg_ = cfg_;
 			}
 
-			if (!gguf_has_mtp_block(*mtp_gguf, draft_cfg_)) {
+			if (!store_has_mtp_block(*mtp_store, draft_cfg_)) {
 				set_err(err, "speculative --draft-mode mtp requires a checkpoint with nextn MTP tensors");
 				shutdown();
 				return -EINVAL;
@@ -1172,7 +1264,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return -EIO;
 			}
 
-			rc = primary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, true, true);
+			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 			if (rc != 0) {
 				set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
 				shutdown();
@@ -1181,7 +1273,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 			ExpertSlice mtp_slice{};
 			mtp_slice.load_mtp = true;
-			rc = secondary_->load_model(*mtp_gguf, draft_cfg_, 0u, 0u, true, true, mtp_slice);
+			rc = secondary_->load_model(*mtp_store, draft_cfg_, 0u, 0u, true, true, mtp_slice);
 			if (rc != 0) {
 				set_err(err, "speculative MTP draft load_model failed (" + std::to_string(rc) + ")");
 				shutdown();
@@ -1229,12 +1321,12 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
-		rc = draft_gguf_.open(opts_.draft_model_path, err);
-		if (rc != 0) {
+		rc = open_model_store(opts_.draft_model_path, draft_store_, err);
+		if (rc != 0 || !draft_store_) {
 			shutdown();
-			return rc;
+			return rc != 0 ? rc : -EIO;
 		}
-		rc = draft_gguf_.parse_model_config(draft_cfg_, err);
+		rc = draft_store_->parse_model_config(draft_cfg_, err);
 		if (rc != 0) {
 			shutdown();
 			return rc;
@@ -1254,13 +1346,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EIO;
 		}
 
-		rc = primary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, true, true);
+		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "speculative target load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		rc = secondary_->load_model(draft_gguf_, draft_cfg_, 0u, draft_cfg_.n_layers, true, true);
+		rc = secondary_->load_model(*draft_store_, draft_cfg_, 0u, draft_cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "speculative draft load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -1292,13 +1384,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EIO;
 		}
 
-		rc = primary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, true, true);
+		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "prefill-decode primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		rc = secondary_->load_model(gguf_, cfg_, 0u, cfg_.n_layers, true, true);
+		rc = secondary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "prefill-decode secondary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -1337,21 +1429,32 @@ int DualGpuEngine::generate(const std::vector<int32_t> &prompt_ids,
 			    const TokenCallback &on_token,
 			    std::string *err)
 {
+	GenerateRequest req;
+	req.prompt_ids = prompt_ids;
+	req.max_tokens = max_tokens;
+	return generate(req, stats, on_token, err);
+}
+
+int DualGpuEngine::generate(const GenerateRequest &req,
+			    RunStats &stats,
+			    const TokenCallback &on_token,
+			    std::string *err)
+{
 	stats = RunStats{};
 	if (!primary_) {
 		set_err(err, "engine not initialized");
 		return -EINVAL;
 	}
-	if (prompt_ids.empty()) {
+	if (req.prompt_ids.empty()) {
 		set_err(err, "prompt_ids is empty");
 		return -EINVAL;
 	}
-	if (prompt_ids.size() > opts_.context_len) {
+	if (req.prompt_ids.size() > opts_.context_len) {
 		set_err(err, "prompt length exceeds context_len");
 		return -EINVAL;
 	}
 
-	stats.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+	stats.prompt_tokens = static_cast<uint32_t>(req.prompt_ids.size());
 	if (shared_) {
 		struct cinder_metal_buf_info info;
 		if (cinder_metal_buf_get_info(shared_, &info) == 0)
@@ -1359,37 +1462,114 @@ int DualGpuEngine::generate(const std::vector<int32_t> &prompt_ids,
 	}
 
 	sync_backends();
-	primary_->reset_state();
-	if (secondary_)
-		secondary_->reset_state();
+
+	/* Attempt hybrid/full-attn prefix cache restore (all modes except PrefillDecode) */
+	cached_mtp_boundary_h_.clear();
+	uint32_t cached_len = 0u;
+	if (prefix_cache_ && prefix_cache_->enabled() && opts_.mode != ExecMode::PrefillDecode) {
+		const bool is_mtp_spec = (opts_.mode == ExecMode::Speculative &&
+					  opts_.draft_mode == DraftMode::Mtp);
+		const bool is_hybrid = has_recurrent_state(cfg_) ||
+				       is_mtp_spec ||
+				       (opts_.mode == ExecMode::Speculative &&
+				        opts_.draft_mode == DraftMode::External &&
+				        has_recurrent_state(draft_cfg_));
+		std::shared_ptr<const PrefixCacheEntry> hit =
+			prefix_cache_->find_best_match(req.prompt_ids, is_hybrid, cached_len);
+		if (hit && cached_len > 0u) {
+			const size_t expected_h_row_bytes =
+				static_cast<size_t>(cfg_.residual_dim()) *
+				(opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			const bool mtp_ok = !is_mtp_spec ||
+					    hit->secondary_snap.mtp_boundary_h.size() == expected_h_row_bytes;
+			int rrc = mtp_ok ? primary_->restore_state_snapshot(hit->primary_snap, cached_len) : -EINVAL;
+			if (rrc == 0 && secondary_ && !hit->secondary_snap.empty())
+				rrc = secondary_->restore_state_snapshot(hit->secondary_snap, cached_len);
+			if (rrc == 0) {
+				if (is_mtp_spec)
+					cached_mtp_boundary_h_ = hit->secondary_snap.mtp_boundary_h;
+				prefix_cache_->record_hit(hit, cached_len);
+				stats.prefix_cache_hit     = true;
+				stats.cached_prompt_tokens = cached_len;
+			} else {
+				prefix_cache_->record_miss();
+				cached_len = 0u;
+			}
+		} else {
+			prefix_cache_->record_miss();
+		}
+	}
+
+	if (cached_len == 0u) {
+		primary_->reset_state();
+		if (secondary_)
+			secondary_->reset_state();
+	}
+	stats.prefill_tokens_computed = stats.prompt_tokens - cached_len;
 	if (ring_)
 		(void)cinder_metal_ring_reset(ring_);
 
+	/* Wrap on_token with StopSequenceFilter when stop_strings are provided */
+	StopSequenceFilter stop_filter(req.stop_strings);
+	TokenCallback eff_cb = on_token;
+	if (stop_filter.active()) {
+		eff_cb = [&](int32_t tok_id, const std::string &piece) {
+			if (tok_id >= 0 && tok_.is_eos(tok_id))
+				return;
+			std::string safe = stop_filter.feed(piece);
+			if (!safe.empty() && on_token)
+				on_token(tok_id, safe);
+			if (stop_filter.stopped()) {
+				stats.stopped_by_sequence = true;
+				stats.matched_stop = stop_filter.matched_stop();
+			}
+		};
+	}
+
+	int rc = 0;
 	switch (opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
 	case ExecMode::SingleHip:
-		return run_single(prompt_ids, max_tokens, stats, on_token, err);
+		rc = run_single(req, stats, eff_cb, err);
+		break;
 	case ExecMode::LayerSplit:
-		return run_layer_split(prompt_ids, max_tokens, stats, on_token, err);
+		rc = run_layer_split(req, stats, eff_cb, err);
+		break;
 	case ExecMode::ExpertSplit:
-		return run_expert_split(prompt_ids, max_tokens, stats, on_token, err);
+		rc = run_expert_split(req, stats, eff_cb, err);
+		break;
 	case ExecMode::Speculative:
-		return run_speculative(prompt_ids, max_tokens, stats, on_token, err);
+		rc = run_speculative(req, stats, eff_cb, err);
+		break;
 	case ExecMode::PrefillDecode:
-		return run_prefill_decode(prompt_ids, max_tokens, stats, on_token, err);
+		rc = run_prefill_decode(req, stats, eff_cb, err);
+		break;
+	default:
+		set_err(err, "unsupported ExecMode");
+		return -EINVAL;
 	}
 
-	set_err(err, "unsupported ExecMode");
-	return -EINVAL;
+	if (rc == 0 && stop_filter.active() && !stop_filter.stopped() && !stats.cancelled) {
+		std::string tail = stop_filter.finish();
+		if (!tail.empty() && on_token)
+			on_token(-1, tail);
+	}
+	if (stats.stopped_by_sequence)
+		stats.cancelled = false;
+
+	return rc;
 }
 
-int DualGpuEngine::run_single(const std::vector<int32_t> &prompt_ids,
-			      uint32_t max_tokens,
+int DualGpuEngine::run_single(const GenerateRequest &req,
 			      RunStats &stats,
 			      const TokenCallback &on_token,
 			      std::string *err)
 {
+	const auto &prompt_ids = req.prompt_ids;
+	const uint32_t max_tokens = req.max_tokens;
+	const EngineOptions eff = effective_opts_for(opts_, req);
+
 	int rc = primary_->bind_thread();
 	if (rc != 0) {
 		set_err(err, "primary bind_thread failed");
@@ -1397,16 +1577,41 @@ int DualGpuEngine::run_single(const std::vector<int32_t> &prompt_ids,
 	}
 
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+	const uint32_t ckpt = (prefix_cache_ && prefix_cache_->enabled() &&
+			       req.prefix_checkpoint_pos > stats.cached_prompt_tokens &&
+			       req.prefix_checkpoint_pos < prompt_len)
+			      ? req.prefix_checkpoint_pos : 0u;
 	std::vector<float> logits(cfg_.vocab_size);
-	std::mt19937_64 rng(opts_.seed);
+	std::mt19937_64 rng(eff.seed);
 
 	const auto t_pf0 = SteadyClock::now();
+	uint32_t pos = stats.cached_prompt_tokens;
 	uint32_t last_n = 0u;
-	rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
+	if (ckpt > 0u) {
+		rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, pos, ckpt,
+				    0u, cfg_.n_layers, last_n, req.cancel_flag);
+		if (rc == -ECANCELED || is_req_cancelled(req)) {
+			stats.cancelled = true;
+			return 0;
+		}
+		if (rc != 0) {
+			set_err(err, "single prefill failed (" + std::to_string(rc) + ")");
+			return rc;
+		}
+		pos = ckpt;
+		save_prefix_snapshot(prompt_ids, ckpt, false);
+	}
+	rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, pos, prompt_len,
+			    0u, cfg_.n_layers, last_n, req.cancel_flag);
+	if (rc == -ECANCELED || is_req_cancelled(req)) {
+		stats.cancelled = true;
+		return 0;
+	}
 	if (rc != 0) {
 		set_err(err, "single prefill failed (" + std::to_string(rc) + ")");
 		return rc;
 	}
+	pos = prompt_len;
 
 	rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
 	if (rc == 0)
@@ -1420,27 +1625,48 @@ int DualGpuEngine::run_single(const std::vector<int32_t> &prompt_ids,
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
-	if (max_tokens == 0u)
+	if (max_tokens == 0u) {
+		save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
+	}
 
-	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	if (emit_token(cur_tok, max_tokens, stats, on_token))
+	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
+	}
 
-	return decode_single_backend(primary_.get(), cfg_, cur_tok, prompt_len,
-				     max_tokens, logits, rng, stats, on_token,
-				     err, "single decode failed");
+	std::vector<int32_t> processed = prompt_ids;
+	rc = decode_single_backend(primary_.get(), cur_tok, pos, &processed,
+				   req, eff, logits, rng, stats, on_token,
+				   "single decode failed", err);
+	if (rc != 0)
+		return rc;
+
+	if (!stats.cancelled && !stats.stopped_by_sequence)
+		save_prefix_snapshot(processed, pos, false);
+
+	return 0;
 }
 
-int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
-				   uint32_t max_tokens,
+int DualGpuEngine::run_layer_split(const GenerateRequest &req,
 				   RunStats &stats,
 				   const TokenCallback &on_token,
 				   std::string *err)
 {
+	const auto &prompt_ids = req.prompt_ids;
+	const uint32_t max_tokens = req.max_tokens;
+	const EngineOptions eff = effective_opts_for(opts_, req);
+
 	const uint32_t split = resolved_split_layer_;
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+	const uint32_t start_pos = stats.cached_prompt_tokens;
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
+	const uint32_t ckpt = (prefix_cache_ && prefix_cache_->enabled() &&
+			       req.prefix_checkpoint_pos > start_pos &&
+			       req.prefix_checkpoint_pos < prompt_len)
+			      ? req.prefix_checkpoint_pos : 0u;
 	const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 	const size_t res_dim = cfg_.residual_dim();
 	const uint32_t dir = (primary_->kind() == BackendKind::Metal)
@@ -1448,150 +1674,170 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 				     : CINDER_METAL_DIR_R9700_TO_METAL;
 
 	std::vector<float> logits(cfg_.vocab_size);
-	std::mt19937_64 rng(opts_.seed);
+	std::mt19937_64 rng(eff.seed);
 
 	const auto t_pf0 = SteadyClock::now();
 
-	if (prompt_len > chunk) {
-		/* Pipelined multi-chunk prefill over 4-slot cinder_metal_ring */
-		const uint32_t n_chunks = (prompt_len + chunk - 1u) / chunk;
-		std::atomic<bool> failed{false};
-		int prod_rc = 0;
-		int cons_rc = 0;
-		uint64_t prod_handoffs = 0u;
-		std::vector<TimeInterval> prod_intervals;
-		std::vector<TimeInterval> cons_intervals;
-		prod_intervals.reserve(n_chunks);
-		cons_intervals.reserve(n_chunks);
+	auto run_prefill_segment = [&](uint32_t seg_start, uint32_t seg_end, bool compute_logits) -> int {
+		const uint32_t seg_len = seg_end - seg_start;
+		if (seg_len == 0u)
+			return 0;
+		if (is_req_cancelled(req)) {
+			stats.cancelled = true;
+			return 0;
+		}
+		if (seg_len > chunk) {
+			const uint32_t n_chunks = (seg_len + chunk - 1u) / chunk;
+			std::atomic<bool> failed{false};
+			int prod_rc = 0;
+			int cons_rc = 0;
+			uint64_t prod_handoffs = 0u;
+			std::vector<TimeInterval> prod_intervals;
+			std::vector<TimeInterval> cons_intervals;
+			prod_intervals.reserve(n_chunks);
+			cons_intervals.reserve(n_chunks);
 
-		std::thread producer([&]() {
-			int rc = primary_->bind_thread();
-			if (rc != 0) {
-				prod_rc = rc;
-				failed.store(true, std::memory_order_release);
-				return;
-			}
-			for (uint32_t c = 0; c < n_chunks; c++) {
-				if (failed.load(std::memory_order_acquire))
-					return;
-				const uint32_t p = c * chunk;
-				const uint32_t n = std::min(chunk, prompt_len - p);
-				rc = 0;
-				if (cfg_.has_ple())
-					rc = primary_->set_ple_tokens(prompt_ids.data() + p, p, n);
-				if (rc == 0)
-					rc = primary_->embed_tokens(prompt_ids.data() + p, n);
-				if (rc == 0)
-					rc = primary_->run_layer_range(0u, split, p, n);
-				if (rc == 0)
-					rc = primary_->sync();
+			std::thread producer([&]() {
+				int rc = primary_->bind_thread();
 				if (rc != 0) {
 					prod_rc = rc;
 					failed.store(true, std::memory_order_release);
 					return;
 				}
-
-				struct cinder_metal_ring_slot slot;
-				rc = ring_acquire_write_cancelable(ring_, failed, &slot);
-				if (rc != 0) {
-					if (prod_rc == 0 && rc != -ECANCELED)
+				for (uint32_t c = 0; c < n_chunks; c++) {
+					if (failed.load(std::memory_order_acquire) || is_req_cancelled(req)) {
+						if (is_req_cancelled(req)) {
+							prod_rc = -ECANCELED;
+							failed.store(true, std::memory_order_release);
+						}
+						return;
+					}
+					const uint32_t p = seg_start + c * chunk;
+					const uint32_t n = std::min(chunk, seg_end - p);
+					rc = 0;
+					if (cfg_.has_ple())
+						rc = primary_->set_ple_tokens(prompt_ids.data() + p, p, n);
+					if (rc == 0)
+						rc = primary_->embed_tokens(prompt_ids.data() + p, n);
+					if (rc == 0)
+						rc = primary_->run_layer_range(0u, split, p, n);
+					if (rc == 0)
+						rc = primary_->sync();
+					if (rc != 0) {
 						prod_rc = rc;
-					failed.store(true, std::memory_order_release);
-					return;
+						failed.store(true, std::memory_order_release);
+						return;
+					}
+
+					struct cinder_metal_ring_slot slot;
+					rc = ring_acquire_write_cancelable(ring_, failed, &slot);
+					if (rc != 0) {
+						if (prod_rc == 0 && rc != -ECANCELED)
+							prod_rc = rc;
+						failed.store(true, std::memory_order_release);
+						return;
+					}
+
+					const auto th0 = SteadyClock::now();
+					const size_t payload = static_cast<size_t>(n) * res_dim * elem_bytes;
+					rc = primary_->write_hidden_to_shared(shared_, slot.byte_offset, n, opts_.wire_f32);
+					if (rc == 0)
+						rc = primary_->sync();
+					if (rc == 0) {
+						const uint64_t tag = (static_cast<uint64_t>(p) << 32) |
+								     static_cast<uint64_t>(n);
+						rc = cinder_metal_ring_publish(ring_, slot.slot_index, payload, dir, tag);
+					}
+					const auto th1 = SteadyClock::now();
+					prod_intervals.emplace_back(th0, th1);
+					prod_handoffs++;
+
+					if (rc != 0) {
+						prod_rc = rc;
+						failed.store(true, std::memory_order_release);
+						return;
+					}
 				}
+			});
 
-				const auto th0 = SteadyClock::now();
-				const size_t payload = static_cast<size_t>(n) * res_dim * elem_bytes;
-				rc = primary_->write_hidden_to_shared(shared_, slot.byte_offset, n, opts_.wire_f32);
-				if (rc == 0)
-					rc = primary_->sync();
-				if (rc == 0) {
-					const uint64_t tag = (static_cast<uint64_t>(p) << 32) |
-							     static_cast<uint64_t>(n);
-					rc = cinder_metal_ring_publish(ring_, slot.slot_index, payload, dir, tag);
-				}
-				const auto th1 = SteadyClock::now();
-				prod_intervals.emplace_back(th0, th1);
-				prod_handoffs++;
-
-				if (rc != 0) {
-					prod_rc = rc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-			}
-		});
-
-		std::thread consumer([&]() {
-			int rc = secondary_->bind_thread();
-			if (rc != 0) {
-				cons_rc = rc;
-				failed.store(true, std::memory_order_release);
-				return;
-			}
-			for (uint32_t c = 0; c < n_chunks; c++) {
-				struct cinder_metal_ring_slot slot;
-				rc = ring_acquire_read_cancelable(ring_, failed, &slot);
-				if (rc != 0) {
-					if (cons_rc == 0 && rc != -ECANCELED)
-						cons_rc = rc;
-					failed.store(true, std::memory_order_release);
-					return;
-				}
-
-				const uint32_t p = static_cast<uint32_t>(slot.tag >> 32);
-				const uint32_t n = static_cast<uint32_t>(slot.tag & 0xFFFFFFFFu);
-
-				const auto th0 = SteadyClock::now();
-				rc = secondary_->read_hidden_from_shared(shared_, slot.byte_offset, n, opts_.wire_f32);
-				if (rc == 0)
-					rc = secondary_->sync();
-				const auto th1 = SteadyClock::now();
-				cons_intervals.emplace_back(th0, th1);
-
-				int rel_rc = cinder_metal_ring_release_read(ring_, slot.slot_index);
-				if (rc == 0 && rel_rc != 0)
-					rc = rel_rc;
-
-				if (rc == 0 && cfg_.has_ple())
-					rc = secondary_->set_ple_tokens(prompt_ids.data() + p, p, n);
-				if (rc == 0)
-					rc = secondary_->run_layer_range(split, cfg_.n_layers, p, n);
-				if (rc == 0 && c + 1u == n_chunks)
-					rc = secondary_->final_norm_and_lm_head(n, true, logits.data());
-				if (rc == 0)
-					rc = secondary_->sync();
+			std::thread consumer([&]() {
+				int rc = secondary_->bind_thread();
 				if (rc != 0) {
 					cons_rc = rc;
 					failed.store(true, std::memory_order_release);
 					return;
 				}
+				for (uint32_t c = 0; c < n_chunks; c++) {
+					struct cinder_metal_ring_slot slot;
+					rc = ring_acquire_read_cancelable(ring_, failed, &slot);
+					if (rc != 0) {
+						if (cons_rc == 0 && rc != -ECANCELED)
+							cons_rc = rc;
+						failed.store(true, std::memory_order_release);
+						return;
+					}
+
+					const uint32_t p = static_cast<uint32_t>(slot.tag >> 32);
+					const uint32_t n = static_cast<uint32_t>(slot.tag & 0xFFFFFFFFu);
+
+					const auto th0 = SteadyClock::now();
+					rc = secondary_->read_hidden_from_shared(shared_, slot.byte_offset, n, opts_.wire_f32);
+					if (rc == 0)
+						rc = secondary_->sync();
+					const auto th1 = SteadyClock::now();
+					cons_intervals.emplace_back(th0, th1);
+
+					int rel_rc = cinder_metal_ring_release_read(ring_, slot.slot_index);
+					if (rc == 0 && rel_rc != 0)
+						rc = rel_rc;
+
+					if (rc == 0 && cfg_.has_ple())
+						rc = secondary_->set_ple_tokens(prompt_ids.data() + p, p, n);
+					if (rc == 0)
+						rc = secondary_->run_layer_range(split, cfg_.n_layers, p, n);
+					if (rc == 0 && compute_logits && c + 1u == n_chunks)
+						rc = secondary_->final_norm_and_lm_head(n, true, logits.data());
+					if (rc == 0)
+						rc = secondary_->sync();
+					if (rc != 0) {
+						cons_rc = rc;
+						failed.store(true, std::memory_order_release);
+						return;
+					}
+				}
+			});
+
+			producer.join();
+			consumer.join();
+
+			if (is_req_cancelled(req)) {
+				sync_backends();
+				(void)cinder_metal_ring_reset(ring_);
+				stats.cancelled = true;
+				return 0;
 			}
-		});
+			if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
+				sync_backends();
+				(void)cinder_metal_ring_reset(ring_);
+				int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
+				set_err(err, "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
+				return rc;
+			}
 
-		producer.join();
-		consumer.join();
-
-		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
-			sync_backends();
-			(void)cinder_metal_ring_reset(ring_);
-			int rc = prod_rc != 0 ? prod_rc : (cons_rc != 0 ? cons_rc : -EIO);
-			set_err(err, "layer-split pipelined prefill failed (" + std::to_string(rc) + ")");
-			return rc;
+			prod_intervals.insert(prod_intervals.end(), cons_intervals.begin(), cons_intervals.end());
+			stats.handoff_total_us += merged_intervals_us(std::move(prod_intervals));
+			stats.handoff_count    += prod_handoffs;
+			return 0;
 		}
 
-		prod_intervals.insert(prod_intervals.end(), cons_intervals.begin(), cons_intervals.end());
-		stats.handoff_total_us += merged_intervals_us(std::move(prod_intervals));
-		stats.handoff_count    += prod_handoffs;
-	} else {
-		/* Single-chunk prefill */
+		/* Single-chunk segment prefill */
 		int rc = primary_->bind_thread();
 		if (rc == 0 && cfg_.has_ple())
-			rc = primary_->set_ple_tokens(prompt_ids.data(), 0u, prompt_len);
+			rc = primary_->set_ple_tokens(prompt_ids.data() + seg_start, seg_start, seg_len);
 		if (rc == 0)
-			rc = primary_->embed_tokens(prompt_ids.data(), prompt_len);
+			rc = primary_->embed_tokens(prompt_ids.data() + seg_start, seg_len);
 		if (rc == 0)
-			rc = primary_->run_layer_range(0u, split, 0u, prompt_len);
+			rc = primary_->run_layer_range(0u, split, seg_start, seg_len);
 		if (rc == 0)
 			rc = primary_->sync();
 		if (rc != 0) {
@@ -1607,12 +1853,12 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		}
 
 		const auto th0 = SteadyClock::now();
-		const size_t payload = static_cast<size_t>(prompt_len) * res_dim * elem_bytes;
-		rc = primary_->write_hidden_to_shared(shared_, wslot.byte_offset, prompt_len, opts_.wire_f32);
+		const size_t payload = static_cast<size_t>(seg_len) * res_dim * elem_bytes;
+		rc = primary_->write_hidden_to_shared(shared_, wslot.byte_offset, seg_len, opts_.wire_f32);
 		if (rc == 0)
 			rc = primary_->sync();
 		if (rc == 0)
-			rc = cinder_metal_ring_publish(ring_, wslot.slot_index, payload, dir, prompt_len);
+			rc = cinder_metal_ring_publish(ring_, wslot.slot_index, payload, dir, seg_len);
 
 		struct cinder_metal_ring_slot rslot;
 		if (rc == 0)
@@ -1620,7 +1866,7 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		if (rc == 0)
 			rc = cinder_metal_ring_acquire_read(ring_, UINT64_MAX, &rslot);
 		if (rc == 0)
-			rc = secondary_->read_hidden_from_shared(shared_, rslot.byte_offset, prompt_len, opts_.wire_f32);
+			rc = secondary_->read_hidden_from_shared(shared_, rslot.byte_offset, seg_len, opts_.wire_f32);
 		if (rc == 0)
 			rc = secondary_->sync();
 		const auto th1 = SteadyClock::now();
@@ -1631,11 +1877,11 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 		stats.handoff_count++;
 
 		if (rc == 0 && cfg_.has_ple())
-			rc = secondary_->set_ple_tokens(prompt_ids.data(), 0u, prompt_len);
+			rc = secondary_->set_ple_tokens(prompt_ids.data() + seg_start, seg_start, seg_len);
 		if (rc == 0)
-			rc = secondary_->run_layer_range(split, cfg_.n_layers, 0u, prompt_len);
-		if (rc == 0)
-			rc = secondary_->final_norm_and_lm_head(prompt_len, true, logits.data());
+			rc = secondary_->run_layer_range(split, cfg_.n_layers, seg_start, seg_len);
+		if (rc == 0 && compute_logits)
+			rc = secondary_->final_norm_and_lm_head(seg_len, true, logits.data());
 		if (rc == 0)
 			rc = secondary_->sync();
 		if (rc != 0) {
@@ -1644,6 +1890,21 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 			set_err(err, "layer-split secondary prefill failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
+		return 0;
+	};
+
+	if (ckpt > 0u) {
+		int rc = run_prefill_segment(start_pos, ckpt, false);
+		if (rc != 0 || stats.cancelled)
+			return rc;
+		save_prefix_snapshot(prompt_ids, ckpt, true);
+		rc = run_prefill_segment(ckpt, prompt_len, true);
+		if (rc != 0 || stats.cancelled)
+			return rc;
+	} else {
+		int rc = run_prefill_segment(start_pos, prompt_len, true);
+		if (rc != 0 || stats.cancelled)
+			return rc;
 	}
 
 	const auto t_pf1 = SteadyClock::now();
@@ -1651,18 +1912,29 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
-	if (max_tokens == 0u)
+	if (max_tokens == 0u) {
+		save_prefix_snapshot(prompt_ids, prompt_len, true);
 		return 0;
+	}
 
-	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	if (emit_token(cur_tok, max_tokens, stats, on_token))
+	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_prefix_snapshot(prompt_ids, prompt_len, true);
 		return 0;
+	}
 
 	uint32_t pos = prompt_len;
+	std::vector<int32_t> processed = prompt_ids;
 	const size_t tok_payload = res_dim * elem_bytes;
 
 	const auto t_dec0 = SteadyClock::now();
 	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+		if (is_req_stopped(req, stats)) {
+			if (is_req_cancelled(req))
+				stats.cancelled = true;
+			break;
+		}
 		int rc = primary_->bind_thread();
 		if (rc == 0 && cfg_.has_ple())
 			rc = primary_->set_ple_tokens(&cur_tok, pos, 1u);
@@ -1721,27 +1993,34 @@ int DualGpuEngine::run_layer_split(const std::vector<int32_t> &prompt_ids,
 			set_err(err, "layer-split secondary decode failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
+		processed.push_back(cur_tok);
 		pos++;
 
 		if (opts_.dump_logits)
 			stats.last_logits = logits;
 
-		cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-		if (emit_token(cur_tok, max_tokens, stats, on_token))
+		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+		if (emit_token(cur_tok, req, stats, on_token))
 			break;
 	}
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 
+	if (!stats.cancelled && !stats.stopped_by_sequence)
+		save_prefix_snapshot(processed, pos, true);
+
 	return 0;
 }
 
-int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
-				    uint32_t max_tokens,
+int DualGpuEngine::run_expert_split(const GenerateRequest &req,
 				    RunStats &stats,
 				    const TokenCallback &on_token,
 				    std::string *err)
 {
+	const auto &prompt_ids = req.prompt_ids;
+	const uint32_t max_tokens = req.max_tokens;
+	const EngineOptions eff = effective_opts_for(opts_, req);
+
 	int rc = primary_->bind_thread();
 	if (rc != 0) {
 		set_err(err, "expert-split primary bind_thread failed");
@@ -1752,6 +2031,10 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
+	const uint32_t ckpt = (prefix_cache_ && prefix_cache_->enabled() &&
+			       req.prefix_checkpoint_pos > stats.cached_prompt_tokens &&
+			       req.prefix_checkpoint_pos < prompt_len)
+			      ? req.prefix_checkpoint_pos : 0u;
 	const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
 	const BackendKind prim_kind = primary_->kind();
 	const BackendKind sec_kind  = secondary_->kind();
@@ -1897,13 +2180,18 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 	};
 
 	std::vector<float> logits(cfg_.vocab_size);
-	std::mt19937_64 rng(opts_.seed);
+	std::mt19937_64 rng(eff.seed);
 
 	const auto t_pf0 = SteadyClock::now();
-	uint32_t pos = 0u;
+	uint32_t pos = stats.cached_prompt_tokens;
 	uint32_t last_n = 0u;
 	while (pos < prompt_len) {
-		const uint32_t n = std::min(chunk, prompt_len - pos);
+		if (is_req_cancelled(req)) {
+			stats.cancelled = true;
+			return 0;
+		}
+		const uint32_t target_end = (ckpt > pos) ? ckpt : prompt_len;
+		const uint32_t n = std::min(chunk, target_end - pos);
 		rc = 0;
 		if (cfg_.has_ple())
 			rc = primary_->set_ple_tokens(prompt_ids.data() + pos, pos, n);
@@ -1917,6 +2205,8 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 		}
 		pos += n;
 		last_n = n;
+		if (ckpt > 0u && pos == ckpt)
+			save_prefix_snapshot(prompt_ids, ckpt, false);
 	}
 
 	rc = primary_->final_norm_and_lm_head(last_n, true, logits.data());
@@ -1931,19 +2221,26 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 
 	if (opts_.dump_logits)
 		stats.last_logits = logits;
-	if (max_tokens == 0u)
+	if (max_tokens == 0u) {
+		save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
+	}
 
-	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	stats.generated_ids.push_back(cur_tok);
-	stats.generated_tokens = 1u;
-	if (on_token)
-		on_token(cur_tok, tok_.decode_token(cur_tok));
-	if (tok_.is_eos(cur_tok) || stats.generated_tokens >= max_tokens)
+	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_prefix_snapshot(prompt_ids, pos, false);
 		return 0;
+	}
 
+	std::vector<int32_t> processed = prompt_ids;
 	const auto t_dec0 = SteadyClock::now();
 	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+		if (is_req_stopped(req, stats)) {
+			if (is_req_cancelled(req))
+				stats.cancelled = true;
+			break;
+		}
 		rc = 0;
 		if (cfg_.has_ple())
 			rc = primary_->set_ple_tokens(&cur_tok, pos, 1u);
@@ -1959,47 +2256,79 @@ int DualGpuEngine::run_expert_split(const std::vector<int32_t> &prompt_ids,
 			set_err(err, "expert-split decode failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
+		processed.push_back(cur_tok);
 		pos++;
 
 		if (opts_.dump_logits)
 			stats.last_logits = logits;
 
-		cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-		stats.generated_ids.push_back(cur_tok);
-		stats.generated_tokens++;
-		if (on_token)
-			on_token(cur_tok, tok_.decode_token(cur_tok));
-		if (tok_.is_eos(cur_tok))
+		cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+		if (emit_token(cur_tok, req, stats, on_token))
 			break;
 	}
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
 
+	if (!stats.cancelled && !stats.stopped_by_sequence)
+		save_prefix_snapshot(processed, pos, false);
+
 	return 0;
 }
 
-int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
-				   uint32_t max_tokens,
+int DualGpuEngine::run_speculative(const GenerateRequest &req,
 				   RunStats &stats,
 				   const TokenCallback &on_token,
 				   std::string *err)
 {
+	const auto &prompt_ids = req.prompt_ids;
+	const uint32_t max_tokens = req.max_tokens;
+	const EngineOptions eff = effective_opts_for(opts_, req);
+
 	const bool is_mtp = (opts_.draft_mode == DraftMode::Mtp);
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
+	const uint32_t start_pos = stats.cached_prompt_tokens;
+	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
+	const uint32_t ckpt = (prefix_cache_ && prefix_cache_->enabled() &&
+			       req.prefix_checkpoint_pos > start_pos &&
+			       req.prefix_checkpoint_pos < prompt_len)
+			      ? req.prefix_checkpoint_pos : 0u;
 	const uint32_t V = cfg_.vocab_size;
 	const bool target_has_rec = has_recurrent_state(cfg_);
 	const bool draft_has_rec  = !is_mtp && has_recurrent_state(draft_cfg_);
 
 	std::vector<float> target_logits(V);
-	std::mt19937_64 rng(opts_.seed);
+	std::mt19937_64 rng(eff.seed);
+
+	const size_t elem_bytes  = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t h_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+
+	auto save_spec_ckpt = [&](const std::vector<int32_t> &toks,
+				  uint32_t seq_n,
+				  size_t boundary_h_off) {
+		if (!prefix_cache_ || !prefix_cache_->enabled() || seq_n == 0u || toks.size() < seq_n)
+			return;
+		const uint8_t *bh_ptr = nullptr;
+		size_t bh_bytes = 0u;
+		if (is_mtp) {
+			struct cinder_metal_buf_info info{};
+			if (cinder_metal_buf_get_info(shared_, &info) != 0 || !info.cpu_ptr)
+				return;
+			if (primary_->kind() == BackendKind::Metal &&
+			    secondary_->kind() == BackendKind::Metal &&
+			    !info.is_zero_copy) {
+				if (cinder_metal_buf_sync_to_r9700(shared_, boundary_h_off, h_row_bytes) != 0)
+					return;
+			}
+			bh_ptr   = static_cast<const uint8_t *>(info.cpu_ptr) + boundary_h_off;
+			bh_bytes = h_row_bytes;
+		}
+		save_prefix_snapshot(toks, seq_n, true, is_mtp, bh_ptr, bh_bytes);
+	};
 
 	/* 1. Prompt prefill (target + parallel external draft when !is_mtp) */
 	const auto t_pf0 = SteadyClock::now();
 	int target_rc = 0;
 	int draft_rc  = 0;
-
-	const size_t elem_bytes  = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t h_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
 
 	if (is_mtp) {
 		struct cinder_metal_buf_info pf_info{};
@@ -2009,12 +2338,25 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		if (rc == 0)
 			rc = primary_->bind_thread();
 		if (rc == 0) {
-			const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
-			uint32_t p = 0u;
+			uint32_t p = start_pos;
 			bool has_prev_h = false;
 
-			while (p < prompt_len) {
-				const uint32_t n = std::min(chunk, prompt_len - p);
+			/* Restore cached boundary h_trunk[start_pos - 1] so MTP KV slot start_pos - 1 is populated. */
+			if (start_pos > 0u && cached_mtp_boundary_h_.size() == h_row_bytes) {
+				std::memcpy(pf_info.cpu_ptr, cached_mtp_boundary_h_.data(), h_row_bytes);
+				rc = sync_shared_direction(shared_, BackendKind::Cpu,
+							   secondary_->kind(), 0u, h_row_bytes);
+				if (rc == 0)
+					has_prev_h = true;
+			}
+
+			while (rc == 0 && p < prompt_len) {
+				if (is_req_cancelled(req)) {
+					stats.cancelled = true;
+					return 0;
+				}
+				const uint32_t target_end = (ckpt > p) ? ckpt : prompt_len;
+				const uint32_t n = std::min(chunk, target_end - p);
 				rc = primary_->bind_thread();
 				if (rc == 0 && cfg_.has_ple())
 					rc = primary_->set_ple_tokens(prompt_ids.data() + p, p, n);
@@ -2047,10 +2389,10 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 
 				const uint32_t mtp_n = has_prev_h ? n : (n > 1u ? (n - 1u) : 0u);
 				if (mtp_n > 0u) {
-					const uint32_t mtp_pos = has_prev_h ? (p - 1u) : 0u;
+					const uint32_t mtp_pos = has_prev_h ? (p - 1u) : p;
 					const int32_t *mtp_toks = has_prev_h
 								  ? (prompt_ids.data() + p)
-								  : (prompt_ids.data() + 1u);
+								  : (prompt_ids.data() + p + 1u);
 					rc = secondary_->bind_thread();
 					if (rc == 0) {
 						rc = secondary_->run_mtp_step(
@@ -2086,34 +2428,62 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				}
 				has_prev_h = true;
 				p += n;
+				if (ckpt > 0u && p == ckpt)
+					save_spec_ckpt(prompt_ids, ckpt, 0u);
 			}
 		}
 		target_rc = rc;
 	} else {
-		std::thread t_target([&]() {
-			int rc = primary_->bind_thread();
-			uint32_t last_n = 0u;
-			if (rc == 0)
-				rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
-			if (rc == 0)
-				rc = primary_->final_norm_and_lm_head(last_n, true, target_logits.data());
-			if (rc == 0)
-				rc = primary_->sync();
-			target_rc = rc;
-		});
+		auto run_ext_segment = [&](uint32_t seg_start, uint32_t seg_end, bool compute_logits) -> int {
+			int t_rc = 0, d_rc = 0;
+			std::thread t_target([&]() {
+				int rc = primary_->bind_thread();
+				if (rc != 0) { t_rc = rc; return; }
+				uint32_t last_n = 0u;
+				rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, seg_start, seg_end,
+						    0u, cfg_.n_layers, last_n, req.cancel_flag);
+				if (rc != 0) { t_rc = rc; return; }
+				if (compute_logits)
+					rc = primary_->final_norm_and_lm_head(last_n, true, target_logits.data());
+				if (rc == 0)
+					rc = primary_->sync();
+				t_rc = rc;
+			});
 
-		std::thread t_draft([&]() {
-			int rc = secondary_->bind_thread();
-			uint32_t last_n = 0u;
-			if (rc == 0)
-				rc = prefill_chunks(secondary_.get(), prompt_ids, 0u, draft_cfg_.n_layers, last_n);
-			if (rc == 0)
-				rc = secondary_->sync();
-			draft_rc = rc;
-		});
+			std::thread t_draft([&]() {
+				int rc = secondary_->bind_thread();
+				if (rc != 0) { d_rc = rc; return; }
+				uint32_t last_n = 0u;
+				rc = prefill_chunks(secondary_.get(), draft_cfg_, prompt_ids, seg_start, seg_end,
+						    0u, draft_cfg_.n_layers, last_n, req.cancel_flag);
+				if (rc != 0) { d_rc = rc; return; }
+				d_rc = secondary_->sync();
+			});
 
-		t_target.join();
-		t_draft.join();
+			t_target.join();
+			t_draft.join();
+			if (is_req_cancelled(req)) {
+				stats.cancelled = true;
+				return 0;
+			}
+			target_rc = t_rc;
+			draft_rc  = d_rc;
+			return (t_rc != 0) ? t_rc : d_rc;
+		};
+
+		if (ckpt > 0u) {
+			int seg_rc = run_ext_segment(start_pos, ckpt, false);
+			if (seg_rc != 0 || stats.cancelled)
+				return seg_rc;
+			save_spec_ckpt(prompt_ids, ckpt, 0u);
+			seg_rc = run_ext_segment(ckpt, prompt_len, true);
+			if (seg_rc != 0 || stats.cancelled)
+				return seg_rc;
+		} else {
+			int seg_rc = run_ext_segment(start_pos, prompt_len, true);
+			if (seg_rc != 0 || stats.cancelled)
+				return seg_rc;
+		}
 	}
 
 	if (target_rc != 0 || draft_rc != 0) {
@@ -2126,12 +2496,19 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 
 	if (opts_.dump_logits)
 		stats.last_logits = target_logits;
-	if (max_tokens == 0u)
+	if (max_tokens == 0u) {
+		save_spec_ckpt(prompt_ids, prompt_len, 0u);
 		return 0;
+	}
 
-	int32_t cur_tok = sample_token(target_logits.data(), V, opts_, rng);
-	if (emit_token(cur_tok, max_tokens, stats, on_token))
+	int32_t cur_tok = sample_token(target_logits.data(), V, eff, rng);
+	if (emit_token(cur_tok, req, stats, on_token)) {
+		if (!stats.cancelled && !stats.stopped_by_sequence)
+			save_spec_ckpt(prompt_ids, prompt_len, 0u);
 		return 0;
+	}
+
+	std::vector<int32_t> processed = prompt_ids;
 
 	struct cinder_metal_buf_info shared_info;
 	if (cinder_metal_buf_get_info(shared_, &shared_info) != 0 || !shared_info.cpu_ptr) {
@@ -2186,6 +2563,11 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 	const auto t_dec0 = SteadyClock::now();
 
 	while (stats.generated_tokens < max_tokens && pos < opts_.context_len) {
+		if (is_req_stopped(req, stats)) {
+			if (is_req_cancelled(req))
+				stats.cancelled = true;
+			break;
+		}
 		const uint32_t remaining = max_tokens - stats.generated_tokens;
 		const uint32_t ctx_left  = opts_.context_len - pos;
 		const uint32_t max_pkt_k = is_mtp
@@ -2213,14 +2595,12 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				set_err(err, "speculative final target step failed");
 				return rc;
 			}
+			processed.push_back(cur_tok);
 			pos++;
 			if (opts_.dump_logits)
 				stats.last_logits = target_logits;
-			cur_tok = sample_token(target_logits.data(), V, opts_, rng);
-			stats.generated_ids.push_back(cur_tok);
-			stats.generated_tokens++;
-			if (on_token)
-				on_token(cur_tok, tok_.decode_token(cur_tok));
+			cur_tok = sample_token(target_logits.data(), V, eff, rng);
+			(void)emit_token(cur_tok, req, stats, on_token);
 			break;
 		}
 
@@ -2246,7 +2626,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 		}
 
 		/* Draft K tokens on secondary_ */
-		const bool stochastic = std::isfinite(opts_.temperature) && opts_.temperature > 0.0f;
+		const bool stochastic = std::isfinite(eff.temperature) && eff.temperature > 0.0f;
 		draft_ids.resize(K);
 		if (stochastic)
 			draft_probs.resize(K);
@@ -2289,7 +2669,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				return rc;
 			}
 
-			int32_t next_d = sample_token(draft_logits.data(), V, opts_, rng,
+			int32_t next_d = sample_token(draft_logits.data(), V, eff, rng,
 						      stochastic ? &draft_probs[i] : nullptr);
 			draft_ids[i] = next_d;
 			d_in = next_d;
@@ -2384,8 +2764,8 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 					break;
 				}
 			} else {
-				build_filtered_probs(t_logits, V, opts_.temperature,
-						     opts_.top_k, opts_.top_p, target_p);
+				build_filtered_probs(t_logits, V, eff.temperature,
+						     eff.top_k, eff.top_p, target_p);
 				const float px = target_p[static_cast<size_t>(d_tok)];
 				const float qx = draft_probs[i][static_cast<size_t>(d_tok)];
 				const float accept_prob =
@@ -2419,7 +2799,7 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 
 		if (all_accepted) {
 			const float *last_t_logits = verify_logits.data() + static_cast<size_t>(K) * V;
-			bonus_tok = sample_token(last_t_logits, V, opts_, rng);
+			bonus_tok = sample_token(last_t_logits, V, eff, rng);
 		}
 
 		stats.spec_rounds++;
@@ -2432,24 +2812,16 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 
 		for (uint32_t i = 0; i < n_accepted; i++) {
 			const int32_t tok = verify_tokens[i + 1u];
-			stats.generated_ids.push_back(tok);
-			stats.generated_tokens++;
 			last_logit_idx = i;
-			if (on_token)
-				on_token(tok, tok_.decode_token(tok));
-			if (tok_.is_eos(tok) || stats.generated_tokens >= max_tokens) {
+			if (emit_token(tok, req, stats, on_token)) {
 				done = true;
 				break;
 			}
 		}
 
 		if (!done && stats.generated_tokens < max_tokens) {
-			stats.generated_ids.push_back(bonus_tok);
-			stats.generated_tokens++;
 			last_logit_idx = n_accepted;
-			if (on_token)
-				on_token(bonus_tok, tok_.decode_token(bonus_tok));
-			if (tok_.is_eos(bonus_tok) || stats.generated_tokens >= max_tokens)
+			if (emit_token(bonus_tok, req, stats, on_token))
 				done = true;
 		}
 
@@ -2459,10 +2831,18 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			stats.last_logits.assign(src, src + V);
 		}
 
-		if (done)
+		if (done && (stats.cancelled || stats.stopped_by_sequence ||
+			     !prefix_cache_ || !prefix_cache_->enabled()))
 			break;
 
-		/* For native MTP, export trunk h_nextn BEFORE any rollback/commit */
+		/*
+		 * Commit index for state synchronization: [cur_tok, d_0, ..., d_{commit_idx-1}].
+		 * For native MTP, export trunk h_nextn BEFORE any rollback/commit, including on
+		 * the final turn when prefix caching will snapshot the completed turn boundary.
+		 */
+		const uint32_t commit_idx = done ? last_logit_idx : n_accepted;
+		const uint32_t accepted_prefix_len = commit_idx + 1u;
+
 		if (is_mtp) {
 			const auto th0 = SteadyClock::now();
 			rc = primary_->bind_thread();
@@ -2482,21 +2862,21 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 						     std::to_string(rc) + ")");
 				return rc;
 			}
-			cur_mtp_h_offset = static_cast<size_t>(n_accepted) * h_row_bytes;
+			cur_mtp_h_offset = static_cast<size_t>(commit_idx) * h_row_bytes;
 
 			/*
-			 * Refresh MTP KV slots [pos .. pos + n_accepted - 1] using the
-			 * verified trunk hidden states h_trunk[pos .. pos + n_accepted - 1]
-			 * (shared_[0 .. n_accepted - 1]) paired with accepted draft tokens
-			 * verify_tokens[1 .. n_accepted]. This closes the unpopulated KV
+			 * Refresh MTP KV slots [pos .. pos + commit_idx - 1] using the
+			 * verified trunk hidden states h_trunk[pos .. pos + commit_idx - 1]
+			 * (shared_[0 .. commit_idx - 1]) paired with accepted draft tokens
+			 * verify_tokens[1 .. commit_idx]. This closes the unpopulated KV
 			 * hole at pos + K - 1 when n_accepted == K and replaces chained
 			 * draft h_mtp KV entries with exact trunk hidden states.
 			 */
-			if (n_accepted > 0u) {
+			if (commit_idx > 0u) {
 				rc = secondary_->bind_thread();
 				if (rc == 0) {
 					rc = secondary_->run_mtp_step(
-						verify_tokens.data() + 1u, pos, n_accepted,
+						verify_tokens.data() + 1u, pos, commit_idx,
 						shared_, 0u, opts_.wire_f32, nullptr);
 				}
 				if (rc == 0)
@@ -2509,17 +2889,11 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			}
 		}
 
-		/*
-		 * Synchronize target recurrent state to exact prefix length
-		 * (pos + n_accepted + 1): [cur_tok, d_0, ..., d_{n_accepted-1}].
-		 */
-		const uint32_t accepted_prefix_len = n_accepted + 1u;
-
 		rc = primary_->bind_thread();
 		if (rc == 0) {
 			if (target_zero_replay) {
-				rc = primary_->commit_recurrent_slot(n_accepted);
-			} else if (n_accepted < K && target_has_rec) {
+				rc = primary_->commit_recurrent_slot(commit_idx);
+			} else if (commit_idx < K && target_has_rec) {
 				rc = primary_->rollback_recurrent_state();
 				if (rc == 0 && cfg_.has_ple())
 					rc = primary_->set_ple_tokens(verify_tokens.data(), pos, accepted_prefix_len);
@@ -2536,14 +2910,14 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			return rc;
 		}
 
-		/* Synchronize external drafter state to exact prefix length (pos + n_accepted + 1) */
+		/* Synchronize external drafter state to exact prefix length (pos + commit_idx + 1) */
 		if (!is_mtp) {
 			rc = secondary_->bind_thread();
 			if (rc != 0) {
 				set_err(err, "speculative draft bind_thread failed");
 				return rc;
 			}
-			if (n_accepted == K) {
+			if (commit_idx == K) {
 				/* Drafter ran [cur_tok, d_0..d_{K-2}] (slots 0..K-1); advance by d_{K-1} */
 				if (draft_zero_replay)
 					rc = secondary_->commit_recurrent_slot(K - 1u);
@@ -2559,8 +2933,8 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 				if (rc == 0)
 					rc = secondary_->sync();
 			} else if (draft_zero_replay) {
-				/* Slot n_accepted already holds exact state after [cur_tok, d_0..d_{n_accepted-1}] */
-				rc = secondary_->commit_recurrent_slot(n_accepted);
+				/* Slot commit_idx already holds exact state after [cur_tok, d_0..d_{commit_idx-1}] */
+				rc = secondary_->commit_recurrent_slot(commit_idx);
 			} else if (accepted_prefix_len < K && draft_has_rec) {
 				rc = secondary_->rollback_recurrent_state();
 				if (rc == 0 && draft_cfg_.has_ple())
@@ -2578,21 +2952,31 @@ int DualGpuEngine::run_speculative(const std::vector<int32_t> &prompt_ids,
 			}
 		}
 
+		for (uint32_t j = 0; j < accepted_prefix_len; j++)
+			processed.push_back(verify_tokens[j]);
 		pos += accepted_prefix_len;
 		cur_tok = bonus_tok;
+		if (done)
+			break;
 	}
 
 	const auto t_dec1 = SteadyClock::now();
 	stats.decode_ms = elapsed_ms(t_dec0, t_dec1);
+
+	if (!stats.cancelled && !stats.stopped_by_sequence && pos < opts_.context_len)
+		save_spec_ckpt(processed, pos, cur_mtp_h_offset);
+
 	return 0;
 }
 
-int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
-				      uint32_t max_tokens,
+int DualGpuEngine::run_prefill_decode(const GenerateRequest &req,
 				      RunStats &stats,
 				      const TokenCallback &on_token,
 				      std::string *err)
 {
+	const auto &prompt_ids = req.prompt_ids;
+	const uint32_t max_tokens = req.max_tokens;
+	const EngineOptions eff = effective_opts_for(opts_, req);
 	const uint32_t prompt_len = static_cast<uint32_t>(prompt_ids.size());
 	const uint32_t chunk = std::max<uint32_t>(1u, opts_.prefill_chunk);
 	const uint32_t dir = (primary_->kind() == BackendKind::Metal)
@@ -2641,7 +3025,7 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 	}
 
 	std::vector<float> logits(cfg_.vocab_size);
-	std::mt19937_64 rng(opts_.seed);
+	std::mt19937_64 rng(eff.seed);
 
 	const auto t_pf0 = SteadyClock::now();
 
@@ -2669,8 +3053,13 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 			}
 
 			for (uint32_t l = 0; l < cfg_.n_layers; l++) {
-				if (failed.load(std::memory_order_acquire))
+				if (failed.load(std::memory_order_acquire) || is_req_cancelled(req)) {
+					if (is_req_cancelled(req)) {
+						prod_rc = -ECANCELED;
+						failed.store(true, std::memory_order_release);
+					}
 					return;
+				}
 				rc = primary_->run_layer_range(l, l + 1u, 0u, prompt_len);
 				if (rc == 0)
 					rc = primary_->sync();
@@ -2769,6 +3158,12 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		producer.join();
 		consumer.join();
 
+		if (is_req_cancelled(req)) {
+			sync_backends();
+			(void)cinder_metal_ring_reset(ring_);
+			stats.cancelled = true;
+			return 0;
+		}
 		if (failed.load(std::memory_order_acquire) || prod_rc != 0 || cons_rc != 0) {
 			sync_backends();
 			(void)cinder_metal_ring_reset(ring_);
@@ -2791,7 +3186,12 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 			return rc;
 		}
 		uint32_t last_n = 0u;
-		rc = prefill_chunks(primary_.get(), prompt_ids, 0u, cfg_.n_layers, last_n);
+		rc = prefill_chunks(primary_.get(), cfg_, prompt_ids, 0u, prompt_len,
+				    0u, cfg_.n_layers, last_n, req.cancel_flag);
+		if (rc == -ECANCELED || is_req_cancelled(req)) {
+			stats.cancelled = true;
+			return 0;
+		}
 		if (rc != 0) {
 			set_err(err, "prefill-decode chunked prefill failed (" + std::to_string(rc) + ")");
 			return rc;
@@ -2906,8 +3306,8 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 	if (max_tokens == 0u)
 		return 0;
 
-	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, opts_, rng);
-	if (emit_token(cur_tok, max_tokens, stats, on_token))
+	int32_t cur_tok = sample_token(logits.data(), cfg_.vocab_size, eff, rng);
+	if (emit_token(cur_tok, req, stats, on_token))
 		return 0;
 
 	int rc = secondary_->bind_thread();
@@ -2918,9 +3318,10 @@ int DualGpuEngine::run_prefill_decode(const std::vector<int32_t> &prompt_ids,
 		return rc;
 	}
 
-	return decode_single_backend(secondary_.get(), cfg_, cur_tok, prompt_len,
-				     max_tokens, logits, rng, stats, on_token,
-				     err, "prefill-decode decode step failed");
+	uint32_t pos = prompt_len;
+	return decode_single_backend(secondary_.get(), cur_tok, pos, nullptr,
+				     req, eff, logits, rng, stats, on_token,
+				     "prefill-decode decode step failed", err);
 }
 
 } /* namespace cinder */

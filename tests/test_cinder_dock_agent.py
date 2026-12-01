@@ -795,6 +795,51 @@ metric_inf Inf
                 msg=f"{bash_bin} produced wrong xml_escape output: {proc.stdout!r}",
             )
 
+    def test_cinder_serve_metrics_and_status(self):
+        tracker = agent.LoomMetricsTracker(tok_hold_s=5.0)
+        st_idle = {
+            "object": "list",
+            "data": [{
+                "id": "Qwen3.6-35B-A3B",
+                "cinder": {
+                    "registration": "ready",
+                    "mode": "speculative",
+                    "zero_copy": True,
+                    "status": {"phase": "idle", "active_requests": 0, "queued_requests": 0},
+                },
+            }],
+        }
+        prom1 = (
+            "cinder_serve_output_tokens_total 100\n"
+            "cinder_serve_request_duration_seconds_sum 1.0\n"
+            "cinder_serve_active_requests 0\n"
+        )
+        m1 = tracker.update(st_idle, prom1, now=10.0)
+        self.assertEqual(m1["inf.status"], "IDLE")
+        self.assertEqual(m1["inf.tok_s"], 0.0)
+        self.assertIn("Qwen3.6", m1["inf.model"])
+
+        st_active = {
+            "object": "list",
+            "data": [{
+                "id": "Qwen3.6-35B-A3B",
+                "cinder": {
+                    "registration": "ready",
+                    "status": {"phase": "active", "active_requests": 1, "queued_requests": 2},
+                },
+            }],
+        }
+        prom2 = (
+            "cinder_serve_output_tokens_total 231\n"
+            "cinder_serve_request_duration_seconds_sum 2.0\n"
+            "cinder_serve_active_requests 1\n"
+        )
+        m2 = tracker.update(st_active, prom2, now=11.0)
+        self.assertEqual(m2["inf.status"], "ACTIVE")
+        self.assertEqual(m2["inf.active_reqs"], 1)
+        self.assertEqual(m2["inf.queued_reqs"], 2)
+        self.assertAlmostEqual(m2["inf.tok_s"], 131.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
