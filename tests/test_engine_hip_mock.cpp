@@ -786,10 +786,243 @@ void run_tests(const std::string &mock_lib_path)
 		CHECK(hip_trunk->load_model(q4_lds_gguf, q4_lds_cfg, 0u, 0u, true, true, mtp_only) == -EINVAL);
 	}
 
+	/* 11. Stage 2b.3b multi-slot state, batched decode, upload_batch_meta caching/partial-fail, & slot snapshots */
+	{
+		/* 11a. init() OOM on batch_slots_buf_ (2nd alloc) and batch_positions_buf_ (3rd alloc) */
+		reset_state();
+		get_state()->fail_malloc_after = 1;
+		CHECK(create_hip_backend(mock_lib_path, elf_hsaco.path) == nullptr);
+		CHECK(get_state()->active_allocs == 0);
+
+		reset_state();
+		get_state()->fail_malloc_after = 2;
+		CHECK(create_hip_backend(mock_lib_path, elf_hsaco.path) == nullptr);
+		CHECK(get_state()->active_allocs == 0);
+		get_state()->fail_malloc_after = -1;
+
+		/* 11b. Qwen3.5 hybrid (LinearAttention + FullAttention): alloc_state_slots, batch_meta, snapshots */
+		TempFile q35_tf;
+		write_minimal_qwen35_gguf(q35_tf);
+		GgufFile q35_gguf;
+		ModelConfig q35_cfg;
+		CHECK(q35_gguf.open(q35_tf.path) == 0);
+		CHECK(q35_gguf.parse_model_config(q35_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			CHECK(hip != nullptr);
+			CHECK(hip->max_slots() == 1u); /* contract: >= 1 before alloc_state_slots */
+
+			CHECK(hip->load_model(q35_gguf, q35_cfg, 0u, q35_cfg.n_layers, true, true) == 0);
+			CHECK(hip->max_slots() == 1u);
+
+			/* Validation of alloc_state_slots() bounds */
+			CHECK(hip->alloc_state_slots(0u, 4u) == -EINVAL);
+			CHECK(hip->alloc_state_slots(32u, 0u) == -EINVAL);
+			CHECK(hip->alloc_state_slots(32u, kMaxBatchSlots + 1u) == -EINVAL);
+
+			/* Mid-way OOM during multi-slot alloc_state_slots() drains async memsets before hipFree */
+			mock_hip_state *st = get_state();
+			st->free_while_async_pending = 0;
+			st->fail_malloc_after = 2;
+			CHECK(hip->alloc_state_slots(32u, 4u) == -ENOMEM);
+			CHECK(st->free_while_async_pending == 0);
+			CHECK(hip->max_slots() == 1u); /* rolled back cleanly */
+			st->fail_malloc_after = -1;
+
+			/* Allocate 4 slots cleanly */
+			CHECK(hip->alloc_state_slots(32u, 4u) == 0);
+			CHECK(hip->max_slots() == 4u);
+
+			/* Contract checks: set_ple_tokens_* on non-PLE model still validate null/zero */
+			const int32_t ple_toks[2] = {1, 2};
+			const BatchItem ple_items[2] = {{0u, 0u}, {2u, 0u}};
+			CHECK(hip->set_ple_tokens_slot(0u, nullptr, 0u, 0u) == 0);
+			CHECK(hip->set_ple_tokens_slot(0u, nullptr, 0u, 1u) == -EINVAL);
+			CHECK(hip->set_ple_tokens_slot(0u, ple_toks, 0u, 2u) == 0);
+			CHECK(hip->set_ple_tokens_batched(nullptr, nullptr, 0u) == 0);
+			CHECK(hip->set_ple_tokens_batched(nullptr, ple_toks, 1u) == -EINVAL);
+			CHECK(hip->set_ple_tokens_batched(ple_items, nullptr, 1u) == -EINVAL);
+			CHECK(hip->set_ple_tokens_batched(ple_items, ple_toks, 2u) == 0);
+
+			/* Single-slot run_layer_range_slot() across LinearAttention + FullAttention */
+			const int32_t toks2[2] = {1, 2};
+			CHECK(hip->embed_tokens(toks2, 2u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q35_cfg.n_layers, 0u, 0u, 2u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q35_cfg.n_layers, 2u, 0u, 2u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q35_cfg.n_layers, 4u, 0u, 2u) == -EINVAL);
+
+			/* Batched negative & edge contract checks */
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, nullptr, 0u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, nullptr, 1u) == -EINVAL);
+			const BatchItem dup_items[2] = {{1u, 0u}, {1u, 1u}};
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, dup_items, 2u) == -EINVAL);
+			const BatchItem oob_slot_items[2] = {{0u, 0u}, {4u, 0u}};
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, oob_slot_items, 2u) == -EINVAL);
+			const BatchItem oob_pos_items[2] = {{0u, 0u}, {2u, 32u}};
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, oob_pos_items, 2u) == -EINVAL);
+
+			/* Back-to-back run_layer_range_batched():
+			 * 1) First call uploads batch_slots + batch_positions (2 memcpys).
+			 * 2) Identical metadata on next layer range hits cache (0 extra memcpys, 0 extra syncs).
+			 * 3) Changed metadata drains batch_meta_pending_ via sync() before mutating host_batch_*! */
+			const BatchItem items_a[2] = {{0u, 2u}, {2u, 2u}};
+			const int mc_before_a0 = st->memcpy_count;
+			CHECK(hip->run_layer_range_batched(0u, 1u, items_a, 2u) == 0);
+			CHECK(st->memcpy_count == mc_before_a0 + 2);
+
+			const int mc_before_a1   = st->memcpy_count;
+			const int sync_before_a1 = st->event_sync_count;
+			CHECK(hip->run_layer_range_batched(1u, 2u, items_a, 2u) == 0);
+			CHECK(st->memcpy_count == mc_before_a1);
+			CHECK(st->event_sync_count == sync_before_a1);
+
+			const BatchItem items_b[2] = {{0u, 3u}, {2u, 3u}};
+			const int mc_before_b   = st->memcpy_count;
+			const int sync_before_b = st->event_sync_count;
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_b, 2u) == 0);
+			CHECK(st->event_sync_count == sync_before_b + 1); /* drained batch_meta_pending_ */
+			CHECK(st->memcpy_count == mc_before_b + 2);
+
+			/* Partial failure inside upload_batch_meta(): 1st memcpy_async succeeds,
+			 * 2nd memcpy_async fails -> MUST sync() before returning so pending_async_ops == 0! */
+			const BatchItem items_c[2] = {{1u, 0u}, {3u, 1u}};
+			CHECK(hip->sync() == 0);
+			st->fail_memcpy_after = 1; /* slots H2D succeeds, positions H2D fails */
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_c, 2u) == -EIO);
+			CHECK(st->pending_async_ops == 0); /* drained before returning! */
+			st->fail_memcpy_after = -1;
+
+			/* Cache was invalidated on partial failure so retry uploads both buffers and succeeds */
+			const int mc_before_retry = st->memcpy_count;
+			CHECK(hip->run_layer_range_batched(0u, q35_cfg.n_layers, items_c, 2u) == 0);
+			CHECK(st->memcpy_count == mc_before_retry + 2);
+
+			/* Slot-specific capture & restore on slot 0 and slot 2 (Linear + FullAttention) */
+			StateSnapshot snap0, snap2;
+			CHECK(hip->capture_state_snapshot_slot(4u, 2u, 0u, snap0) == -EINVAL);
+			CHECK(hip->capture_state_snapshot_slot(0u, 2u, 0u, snap0) == 0);
+			CHECK(!snap0.empty());
+			CHECK(hip->capture_state_snapshot_slot(2u, 2u, 0u, snap2) == 0);
+			CHECK(!snap2.empty());
+
+			CHECK(hip->restore_state_snapshot_slot(4u, snap0) == -EINVAL);
+			CHECK(hip->restore_state_snapshot_slot(0u, snap0) == 0);
+			CHECK(hip->restore_state_snapshot_slot(2u, snap2) == 0);
+
+			/* Partial copy failure during capture_state_snapshot_slot drains async ops */
+			StateSnapshot bad_snap;
+			st->fail_memcpy_after = 1;
+			CHECK(hip->capture_state_snapshot_slot(2u, 2u, 0u, bad_snap) == -EIO);
+			CHECK(bad_snap.empty());
+			CHECK(st->pending_async_ops == 0);
+			st->fail_memcpy_after = -1;
+
+			/* Partial copy failure during restore_state_snapshot_slot drains async ops */
+			st->fail_memcpy_after = 1;
+			CHECK(hip->restore_state_snapshot_slot(2u, snap2) == -EIO);
+			CHECK(st->pending_async_ops == 0);
+			st->fail_memcpy_after = -1;
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* 11c. MoE split-begin batched + reset_slot(0) vs reset_slot(2) vs OOB + mtp_h_tokens_ clearing */
+		TempFile moe_tf;
+		write_minimal_qwen35moe_gguf(moe_tf);
+		GgufFile moe_gguf;
+		ModelConfig moe_cfg;
+		CHECK(moe_gguf.open(moe_tf.path) == 0);
+		CHECK(moe_gguf.parse_model_config(moe_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip_trunk  = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			auto hip_worker = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			CHECK(hip_trunk != nullptr && hip_worker != nullptr);
+
+			ExpertSlice trunk_sl{};
+			trunk_sl.exp_start = 2u;
+			trunk_sl.exp_end   = moe_cfg.n_experts;
+			trunk_sl.load_mtp  = true;
+			CHECK(hip_trunk->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true, trunk_sl) == 0);
+			CHECK(hip_trunk->alloc_state_slots(32u, 4u) == 0);
+			CHECK(hip_trunk->max_slots() == 4u);
+
+			ExpertSlice worker_sl{};
+			worker_sl.exp_start    = 0u;
+			worker_sl.exp_end      = 2u;
+			worker_sl.experts_only = true;
+			CHECK(hip_worker->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, false, false, worker_sl) == 0);
+			CHECK(hip_worker->alloc_state_slots(32u, 4u) == 0);
+			CHECK(hip_worker->max_slots() == 4u);
+
+			/* Experts-only snapshot capture/restore on non-zero slot */
+			StateSnapshot wsnap;
+			CHECK(hip_worker->capture_state_snapshot_slot(2u, 2u, 0u, wsnap) == 0);
+			CHECK(hip_worker->restore_state_snapshot_slot(2u, wsnap) == 0);
+
+			cinder_metal_ctx_t *mctx = nullptr;
+			cinder_metal_buf_t *shared = nullptr;
+			CHECK(cinder_metal_ctx_create(&mctx) == 0);
+			CHECK(cinder_metal_hip_alloc(mctx, hip_trunk->hip_alloc_fns(), 65536u,
+						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+
+			const int32_t toks[2] = {1, 2};
+			CHECK(hip_trunk->embed_tokens(toks, 2u) == 0);
+
+			/* run_layer_split_moe_begin_batched: n_items == 0 no-op zeros out_remote_active */
+			uint32_t remote_active = 99u;
+			CHECK(hip_trunk->run_layer_split_moe_begin_batched(
+				      0u, nullptr, 0u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == 0);
+			CHECK(remote_active == 0u);
+
+			/* Rejects duplicate slot_id and OOB slot/pos */
+			const BatchItem dup_moe[2] = {{2u, 0u}, {2u, 1u}};
+			const BatchItem oob_moe[2] = {{0u, 0u}, {4u, 0u}};
+			const BatchItem pos_moe[2] = {{0u, 0u}, {2u, 32u}};
+			CHECK(hip_trunk->run_layer_split_moe_begin_batched(
+				      0u, dup_moe, 2u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == -EINVAL);
+			CHECK(hip_trunk->run_layer_split_moe_begin_batched(
+				      0u, oob_moe, 2u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == -EINVAL);
+			CHECK(hip_trunk->run_layer_split_moe_begin_batched(
+				      0u, pos_moe, 2u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == -EINVAL);
+
+			/* Valid split-MoE single-slot (slot 2) and batched (slots 0 & 2) */
+			CHECK(hip_trunk->run_layer_split_moe_begin_slot(
+				      0u, 2u, 0u, 2u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == 0);
+			CHECK(hip_trunk->run_layer_split_moe_local(0u, 2u) == 0);
+			CHECK(hip_trunk->run_layer_split_moe_finish(0u, 2u, shared, 8192u, false, true) == 0);
+
+			const BatchItem moe_batch[2] = {{0u, 0u}, {2u, 2u}};
+			CHECK(hip_trunk->run_layer_split_moe_begin_batched(
+				      0u, moe_batch, 2u, 0u, 2u, shared, 0u, 4096u, true, &remote_active) == 0);
+			CHECK(hip_trunk->run_layer_split_moe_local(0u, 2u) == 0);
+			CHECK(hip_trunk->run_layer_split_moe_finish(0u, 2u, shared, 8192u, false, true) == 0);
+
+			/* reset_slot(2u) and OOB reset_slot(99u) must NOT clear slot-0 MTP state,
+			 * while reset_slot(0u) MUST clear mtp_h_tokens_ so chained run_mtp_step fails */
+			CHECK(hip_trunk->export_mtp_hidden(shared, 0u, 2u, true) == 0);
+			CHECK(hip_trunk->run_mtp_step(toks, 0u, 2u, shared, 0u, true, nullptr) == 0);
+			std::vector<float> logits(moe_cfg.vocab_size, 0.0f);
+			const int32_t dec_tok = 3;
+
+			hip_trunk->reset_slot(2u);
+			hip_trunk->reset_slot(99u); /* OOB no-op */
+			CHECK(hip_trunk->run_mtp_step(&dec_tok, 2u, 1u, nullptr, 0u, true, logits.data()) == 0);
+
+			hip_trunk->reset_slot(0u);
+			CHECK(hip_trunk->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
+
+			CHECK(cinder_metal_buf_destroy(shared) == 0);
+			cinder_metal_ctx_destroy(mctx);
+		}
+	}
+
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
-	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/zero-leak checks passed\n");
+	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/zero-leak checks passed\n");
 }
 
 } /* namespace */
