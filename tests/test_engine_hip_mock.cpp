@@ -458,6 +458,156 @@ void write_minimal_qwen4exp_mtp_gguf(const TempFile &tf, bool bad_hc_head_norm, 
 	(void)tf.write_bytes(out.data(), out.size());
 }
 
+/* Minimal 1-layer qwen4exp GGUF with mHC (hc_mult=2), single-stream PLE conv1d, and QSA indexer */
+void write_minimal_qwen4exp_ple_qsa_gguf(const TempFile &tf)
+{
+	std::vector<uint8_t> out;
+	auto push_pod = [&](auto v) {
+		uint8_t b[sizeof(v)];
+		std::memcpy(b, &v, sizeof(v));
+		out.insert(out.end(), b, b + sizeof(v));
+	};
+	auto push_str = [&](const std::string &s) {
+		push_pod(static_cast<uint64_t>(s.size()));
+		out.insert(out.end(), s.begin(), s.end());
+	};
+	auto add_kv_str = [&](const std::string &k, const std::string &v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::String));
+		push_str(v);
+	};
+	auto add_kv_u32 = [&](const std::string &k, uint32_t v) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+		push_pod(v);
+	};
+	auto add_kv_u32_arr = [&](const std::string &k, const std::vector<uint32_t> &vals) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Array));
+		push_pod(static_cast<uint32_t>(GgufValType::Uint32));
+		push_pod(static_cast<uint64_t>(vals.size()));
+		for (uint32_t v : vals)
+			push_pod(v);
+	};
+	auto add_kv_u64_arr = [&](const std::string &k, const std::vector<uint64_t> &vals) {
+		push_str(k);
+		push_pod(static_cast<uint32_t>(GgufValType::Array));
+		push_pod(static_cast<uint32_t>(GgufValType::Uint64));
+		push_pod(static_cast<uint64_t>(vals.size()));
+		for (uint64_t v : vals)
+			push_pod(v);
+	};
+
+	const uint32_t d = 32u, nh = 2u, nkv = 2u, hd = 16u, vocab = 16u;
+	const uint32_t hc = 2u, hc_lr = 16u, hc_dim = d * hc;
+	const uint32_t idx_nh = 2u, idx_hd = 16u, idx_topk = 2u, idx_kpool = 2u;
+	const uint32_t ple_ng = 3u, ple_hpg = 2u, ple_nh = 4u, ple_hd = 16u, ple_in = ple_nh * ple_hd;
+	const uint32_t ple_ck = 4u, ple_rows = 128u;
+	const uint32_t n_exp = 4u, top_k = 2u, d_ff_exp = 32u, d_ff_sh = 32u;
+
+	struct TSpec {
+		std::string name;
+		std::vector<uint64_t> dims;
+		size_t nbytes;
+	};
+	std::vector<TSpec> tensors;
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+		size_t n = 1;
+		for (uint64_t v : dims) n *= static_cast<size_t>(v);
+		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+	};
+
+	add_t("token_embd.weight", {d, vocab});
+	add_t("output.weight", {d, vocab});
+	add_t("output_hc_norm.weight", {hc_dim});
+	add_t("output_hc_down.weight", {hc_dim, hc_lr});
+	add_t("output_hc_up.weight", {hc_lr, hc_dim});
+	add_t("per_layer_token_embd.weight", {ple_hd, ple_rows});
+
+	/* Layer 0: FullAttention + QSA + mHC + single-stream PLE conv1d + MoE */
+	const std::string p = "blk.0.";
+	add_t(p + "hc_attn_norm.weight", {hc_dim});
+	add_t(p + "hc_attn_down.weight", {hc_dim, hc_lr});
+	add_t(p + "hc_attn_up.weight", {hc_lr, hc_dim});
+	add_t(p + "hc_attn_inject.weight", {hc_dim, hc});
+	add_t(p + "hc_ffn_norm.weight", {hc_dim});
+	add_t(p + "hc_ffn_down.weight", {hc_dim, hc_lr});
+	add_t(p + "hc_ffn_up.weight", {hc_lr, hc_dim});
+	add_t(p + "hc_ffn_inject.weight", {hc_dim, hc});
+	/* Single-stream PLE conv1d ({ple_ck, d} -> ple_conv_streams=1 with hc_mult=2) */
+	add_t(p + "ple_key.weight", {ple_in, hc_dim});
+	add_t(p + "ple_value.weight", {ple_in, d});
+	add_t(p + "ple_norm_key.weight", {hc_dim});
+	add_t(p + "ple_norm_query.weight", {hc_dim});
+	add_t(p + "ple_norm_conv.weight", {d});
+	add_t(p + "ple_conv1d.weight", {ple_ck, d});
+	add_t(p + "attn_q_norm.weight", {hd});
+	add_t(p + "attn_k_norm.weight", {hd});
+	add_t(p + "attn_q.weight", {d, 2u * nh * hd});
+	add_t(p + "attn_k.weight", {d, nkv * hd});
+	add_t(p + "attn_v.weight", {d, nkv * hd});
+	add_t(p + "attn_output.weight", {nh * hd, d});
+	add_t(p + "indexer.q_proj.weight", {d, idx_nh * idx_hd});
+	add_t(p + "indexer.k_proj.weight", {d, idx_hd});
+	add_t(p + "indexer.q_norm.weight", {idx_hd});
+	add_t(p + "indexer.k_norm.weight", {idx_hd});
+	add_t(p + "ffn_gate_inp.weight", {d, n_exp});
+	add_t(p + "ffn_gate_exps.weight", {d, d_ff_exp, n_exp});
+	add_t(p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp});
+	add_t(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp});
+	add_t(p + "ffn_gate_inp_shexp.weight", {d});
+	add_t(p + "ffn_gate_shexp.weight", {d, d_ff_sh});
+	add_t(p + "ffn_up_shexp.weight", {d, d_ff_sh});
+	add_t(p + "ffn_down_shexp.weight", {d_ff_sh, d});
+
+	push_pod(static_cast<uint32_t>(0x46554747u));
+	push_pod(static_cast<uint32_t>(3u));
+	push_pod(static_cast<uint64_t>(tensors.size()));
+	push_pod(static_cast<uint64_t>(27u));
+
+	add_kv_str("general.architecture", "qwen4exp");
+	add_kv_u32("qwen4exp.block_count", 1u);
+	add_kv_u32("qwen4exp.embedding_length", d);
+	add_kv_u32("qwen4exp.attention.head_count", nh);
+	add_kv_u32("qwen4exp.attention.head_count_kv", nkv);
+	add_kv_u32("qwen4exp.attention.key_length", hd);
+	add_kv_u32("qwen4exp.full_attention_interval", 1u);
+	add_kv_u32("qwen4exp.hyper_connection.count", hc);
+	add_kv_u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+	add_kv_u32("qwen4exp.expert_count", n_exp);
+	add_kv_u32("qwen4exp.expert_used_count", top_k);
+	add_kv_u32("qwen4exp.expert_feed_forward_length", d_ff_exp);
+	add_kv_u32("qwen4exp.expert_shared_feed_forward_length", d_ff_sh);
+	add_kv_u32("qwen4exp.attention.indexer.head_count", idx_nh);
+	add_kv_u32("qwen4exp.attention.indexer.key_length", idx_hd);
+	add_kv_u32("qwen4exp.attention.indexer.top_k", idx_topk);
+	add_kv_u32_arr("qwen4exp.attention.compress_ratios", {idx_kpool});
+	add_kv_u32_arr("qwen4exp.ple.layers", {0u});
+	add_kv_u32("qwen4exp.ple.ngram_size", ple_ng);
+	add_kv_u32("qwen4exp.ple.heads_per_ngram", ple_hpg);
+	add_kv_u32("qwen4exp.ple.conv_kernel", ple_ck);
+	add_kv_u32("qwen4exp.ple.eos_token_id", 1u);
+	add_kv_u32("qwen4exp.ple.image_token_id", 2u);
+	add_kv_u32("qwen4exp.embedding_length_per_layer_input", ple_hd);
+	add_kv_u64_arr("qwen4exp.ple.layer_multipliers", {23703573157769ull, 20109073645365ull, 8052911324071ull});
+	add_kv_u64_arr("qwen4exp.ple.head_offsets", {0ull, 31ull, 61ull, 91ull});
+	add_kv_u64_arr("qwen4exp.ple.head_vocab_sizes", {31ull, 29ull, 29ull, 31ull});
+
+	size_t rel = 0;
+	for (const auto &t : tensors) {
+		push_str(t.name);
+		push_pod(static_cast<uint32_t>(t.dims.size()));
+		for (uint64_t dim : t.dims) push_pod(dim);
+		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint64_t>(rel));
+		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
+	}
+	while ((out.size() % 32u) != 0u)
+		out.push_back(0);
+	out.resize(out.size() + rel, 0);
+	(void)tf.write_bytes(out.data(), out.size());
+}
+
 void run_tests(const std::string &mock_lib_path)
 {
 	/* Load mock dylib in test harness so we can inspect/control mock state */
@@ -911,6 +1061,15 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip->restore_state_snapshot_slot(0u, snap0) == 0);
 			CHECK(hip->restore_state_snapshot_slot(2u, snap2) == 0);
 
+			/* Truncated snapshot payload must fail BEFORE reset_slot() (zero memsets/memcpys) */
+			StateSnapshot trunc_snap2 = snap2;
+			trunc_snap2.payload.pop_back();
+			const int memset_before_trunc = st->memset_count;
+			const int memcpy_before_trunc = st->memcpy_count;
+			CHECK(hip->restore_state_snapshot_slot(2u, trunc_snap2) == -EINVAL);
+			CHECK(st->memset_count == memset_before_trunc);
+			CHECK(st->memcpy_count == memcpy_before_trunc);
+
 			/* Partial copy failure during capture_state_snapshot_slot drains async ops */
 			StateSnapshot bad_snap;
 			st->fail_memcpy_after = 1;
@@ -924,6 +1083,16 @@ void run_tests(const std::string &mock_lib_path)
 			CHECK(hip->restore_state_snapshot_slot(2u, snap2) == -EIO);
 			CHECK(st->pending_async_ops == 0);
 			st->fail_memcpy_after = -1;
+
+			/* Recurrent history mode enabled before load_model() is reset on reload,
+			 * while enabling before alloc_state_slots() preserves & allocates buffers */
+			CHECK(hip->set_recurrent_history_mode(true, 4u) == 0);
+			CHECK(hip->commit_recurrent_slot(0u) == 0);
+			CHECK(hip->load_model(q35_gguf, q35_cfg, 0u, q35_cfg.n_layers, true, true) == 0);
+			CHECK(hip->commit_recurrent_slot(0u) == -EINVAL);
+			CHECK(hip->set_recurrent_history_mode(true, 4u) == 0);
+			CHECK(hip->alloc_state_slots(32u, 4u) == 0);
+			CHECK(hip->commit_recurrent_slot(0u) == 0);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -1011,11 +1180,75 @@ void run_tests(const std::string &mock_lib_path)
 			hip_trunk->reset_slot(99u); /* OOB no-op */
 			CHECK(hip_trunk->run_mtp_step(&dec_tok, 2u, 1u, nullptr, 0u, true, logits.data()) == 0);
 
+			/* Truncated slot-0 snapshot must NOT reset slot 0 or clear active mtp_h_tokens_ */
+			StateSnapshot moe_snap0;
+			CHECK(hip_trunk->capture_state_snapshot_slot(0u, 2u, 2u, moe_snap0) == 0);
+			StateSnapshot trunc_moe_snap0 = moe_snap0;
+			trunc_moe_snap0.payload.pop_back();
+			mock_hip_state *mst = get_state();
+			const int memset_before_moe_trunc = mst->memset_count;
+			const int memcpy_before_moe_trunc = mst->memcpy_count;
+			CHECK(hip_trunk->restore_state_snapshot_slot(0u, trunc_moe_snap0) == -EINVAL);
+			CHECK(mst->memset_count == memset_before_moe_trunc);
+			CHECK(mst->memcpy_count == memcpy_before_moe_trunc);
+			CHECK(hip_trunk->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, logits.data()) == 0);
+
 			hip_trunk->reset_slot(0u);
-			CHECK(hip_trunk->run_mtp_step(&dec_tok, 3u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
+			CHECK(hip_trunk->run_mtp_step(&dec_tok, 4u, 1u, nullptr, 0u, true, logits.data()) == -EINVAL);
 
 			CHECK(cinder_metal_buf_destroy(shared) == 0);
 			cinder_metal_ctx_destroy(mctx);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* 11d. Batched PLE (mHC + single-stream conv1d) + QSA (dense & mixed dense/sparse) mock dispatch */
+		TempFile q4_ple_tf;
+		write_minimal_qwen4exp_ple_qsa_gguf(q4_ple_tf);
+		GgufFile q4_ple_gguf;
+		ModelConfig q4_ple_cfg;
+		CHECK(q4_ple_gguf.open(q4_ple_tf.path) == 0);
+		CHECK(q4_ple_gguf.parse_model_config(q4_ple_cfg) == 0);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, elf_hsaco.path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(q4_ple_gguf, q4_ple_cfg, 0u, q4_ple_cfg.n_layers, true, true) == 0);
+			CHECK(hip->alloc_state_slots(32u, 4u) == 0);
+
+			const int32_t ple_toks[2] = {4, 7};
+			const BatchItem bad_ple[2] = {{0u, 0u}, {4u, 0u}};
+			CHECK(hip->set_ple_tokens_batched(bad_ple, ple_toks, 2u) == -EINVAL);
+			CHECK(hip->set_ple_tokens_slot(0u, ple_toks, 0u, 2u) == 0);
+			CHECK(hip->set_ple_tokens_slot(2u, ple_toks, 0u, 2u) == 0);
+
+			/* Dense-only QSA batch (pos <= indexer_top_k=2) + single-stream PLE mhc_mean_collapse */
+			const BatchItem dense_batch[2] = {{0u, 0u}, {2u, 1u}};
+			CHECK(hip->set_ple_tokens_batched(dense_batch, ple_toks, 2u) == 0);
+			CHECK(hip->embed_tokens(ple_toks, 2u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, q4_ple_cfg.n_layers, dense_batch, 2u) == 0);
+
+			/* Mixed dense + sparse QSA batch (slot 0 pos=1 -> dense, slot 2 pos=4 -> sparse > top_k=2) */
+			const BatchItem mixed_batch[2] = {{0u, 1u}, {2u, 4u}};
+			CHECK(hip->set_ple_tokens_batched(mixed_batch, ple_toks, 2u) == 0);
+			CHECK(hip->embed_tokens(ple_toks, 2u) == 0);
+			CHECK(hip->run_layer_range_batched(0u, q4_ple_cfg.n_layers, mixed_batch, 2u) == 0);
+
+			/* PLE + QSA cross-slot snapshot capture, restore (re-pools QSA), & truncated non-corruption */
+			StateSnapshot q4_snap2;
+			CHECK(hip->capture_state_snapshot_slot(2u, 4u, 0u, q4_snap2) == 0);
+			CHECK(!q4_snap2.empty());
+			CHECK(q4_snap2.ple_tail_tokens.size() == 4u);
+			CHECK(hip->restore_state_snapshot_slot(2u, q4_snap2) == 0);
+
+			StateSnapshot q4_trunc = q4_snap2;
+			q4_trunc.payload.pop_back();
+			mock_hip_state *qst = get_state();
+			const int memset_before_q4 = qst->memset_count;
+			const int memcpy_before_q4 = qst->memcpy_count;
+			CHECK(hip->restore_state_snapshot_slot(2u, q4_trunc) == -EINVAL);
+			CHECK(qst->memset_count == memset_before_q4);
+			CHECK(qst->memcpy_count == memcpy_before_q4);
 		}
 	}
 

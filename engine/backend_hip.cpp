@@ -1469,7 +1469,8 @@ public:
 					uint32_t mtp_seq_len,
 					StateSnapshot &out) override
 	{
-		if (slot_id >= max_slots_ || seq_len > max_seq_len_ || mtp_seq_len > max_seq_len_)
+		if (slot_id >= max_slots_ || seq_len > max_seq_len_ ||
+		    (slot_id == 0u && mtp_seq_len > max_seq_len_))
 			return -EINVAL;
 		if (!experts_only_ && states_.size() != layers_.size())
 			return -EINVAL;
@@ -1608,7 +1609,8 @@ public:
 		uint32_t mtp_copy = 0u;
 		int vrc = validate_state_snapshot_header(
 			snap, kSnapMagicHip, layer_start_, layer_end_, mtp_.loaded, experts_only_,
-			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy);
+			has_owned_recurrent, max_seq_len_, restore_seq_len, hdr, copy_seq, mtp_copy,
+			slot_id == 0u);
 		if (vrc != 0)
 			return vrc;
 		if (experts_only_) {
@@ -1619,6 +1621,54 @@ public:
 			return 0;
 		}
 
+		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+
+		/* Pre-validate exact required payload byte length before mutating slot state */
+		size_t check_off = sizeof(hdr);
+		auto check_avail = [&](size_t stored_n) -> bool {
+			if (stored_n > snap.payload.size() - check_off)
+				return false;
+			check_off += stored_n;
+			return true;
+		};
+		for (size_t i = 0; i < layers_.size(); i++) {
+			const auto &lw = layers_[i];
+			const auto &st = states_[i];
+			if (lw.kind == LayerKind::FullAttention) {
+				const size_t stored_kv = static_cast<size_t>(hdr.seq_len) * kv_stride * sizeof(uint16_t);
+				const size_t copy_kv   = static_cast<size_t>(copy_seq) * kv_stride * sizeof(uint16_t);
+				if (!check_avail(stored_kv) || !check_avail(stored_kv))
+					return -EINVAL;
+				if (copy_kv > 0u && (!st.k_cache || !st.v_cache))
+					return -EINVAL;
+				if (lw.has_qsa && st.idx_k_raw && hdr.seq_len > 0u) {
+					const size_t stored_idx = static_cast<size_t>(hdr.seq_len) *
+								  cfg_.indexer_head_dim * sizeof(float);
+					if (!check_avail(stored_idx))
+						return -EINVAL;
+				}
+			} else {
+				if (!check_avail(st.conv_bytes) || !check_avail(st.s_bytes))
+					return -EINVAL;
+				if ((st.conv_bytes > 0u && !st.conv_state) ||
+				    (st.s_bytes > 0u && !st.delta_s))
+					return -EINVAL;
+			}
+			if (st.ple_conv_bytes > 0u) {
+				if (!check_avail(st.ple_conv_bytes) || !st.ple_conv_state)
+					return -EINVAL;
+			}
+		}
+		if (mtp_.loaded && hdr.mtp_seq_len > 0u) {
+			const uint32_t slot_mtp_copy = (slot_id == 0u) ? mtp_copy : 0u;
+			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride * sizeof(uint16_t);
+			const size_t copy_kv   = static_cast<size_t>(slot_mtp_copy) * kv_stride * sizeof(uint16_t);
+			if (!check_avail(stored_kv) || !check_avail(stored_kv))
+				return -EINVAL;
+			if (copy_kv > 0u && (!mtp_state_.k_cache || !mtp_state_.v_cache))
+				return -EINVAL;
+		}
+
 		int rc = bind_thread();
 		if (rc != 0)
 			return rc;
@@ -1626,7 +1676,7 @@ public:
 
 		size_t off = sizeof(hdr);
 		auto copy_h2d = [&](void *dev_ptr, size_t copy_n, size_t stored_n) -> int {
-			if (off + stored_n > snap.payload.size())
+			if (stored_n > snap.payload.size() - off)
 				return -EINVAL;
 			if (copy_n > 0u) {
 				if (!dev_ptr)
@@ -1645,7 +1695,6 @@ public:
 			return err_rc;
 		};
 
-		const size_t kv_stride = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 		for (size_t i = 0; i < layers_.size(); i++) {
 			const auto &lw = layers_[i];
 			auto &st = states_[i];
@@ -2907,9 +2956,11 @@ private:
 		min_qsa_kpool_       = 0u;
 		max_d_ff_            = 0u;
 		max_d_ff_shared_     = 0u;
-		h_nextn_tokens_      = 0u;
-		last_hidden_tokens_  = 0u;
-		mtp_h_tokens_        = 0u;
+		h_nextn_tokens_        = 0u;
+		last_hidden_tokens_    = 0u;
+		mtp_h_tokens_          = 0u;
+		rec_history_enabled_   = false;
+		rec_history_max_slots_ = 0u;
 		free_dev(mtp_h_buf_);
 		mtp_h_cap_           = 0u;
 
@@ -2950,6 +3001,10 @@ private:
 			      const uint32_t *positions,
 			      uint32_t n_items)
 	{
+		if (n_items == 0u)
+			return 0;
+		if (!slot_ids || !positions || n_items > kMaxBatchSlots)
+			return -EINVAL;
 		const size_t bytes = static_cast<size_t>(n_items) * sizeof(uint32_t);
 		if (batch_meta_cached_n_ == n_items &&
 		    std::memcmp(host_batch_slots_, slot_ids, bytes) == 0 &&
