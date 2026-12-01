@@ -242,7 +242,7 @@ public:
 
 	/* Stage 2b.3b continuous batching API */
 	int                submit_batch_request(BatchSubmitItem item);
-	bool               step_batch(std::string *err = nullptr);
+	bool               step_batch(std::string *err = nullptr, bool has_external_waiters = false);
 	void               cancel_all_batch_requests();
 	BatchRuntimeStatus batch_status() const;
 

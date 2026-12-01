@@ -799,11 +799,25 @@ void CinderServer::worker_loop()
 	if (rc != 0)
 		return;
 
+	auto make_queued_on_token = [](const std::shared_ptr<PendingJob> &job) -> TokenCallback {
+		return [job](int32_t tok_id, const std::string &piece) {
+			{
+				std::lock_guard<std::mutex> jlk(job->mu);
+				job->token_queue.emplace_back(tok_id, piece);
+			}
+			job->cv.notify_one();
+		};
+	};
+
 	if (engine_.max_batch_slots() > 1u) {
+		const uint32_t max_slots = engine_.max_batch_slots();
 		bool more_work = false;
 		for (;;) {
-			/* Drain any queued HTTP jobs into ContinuousBatcher */
 			std::deque<std::shared_ptr<PendingJob>> newly_queued;
+			std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
+			bool has_external_waiters = false;
+			const uint32_t cur_active = engine_.batch_status().active_slots;
+			const uint32_t free_slots = (max_slots > cur_active) ? (max_slots - cur_active) : 0u;
 			{
 				std::unique_lock<std::mutex> lk(queue_mu_);
 				if (!more_work && queue_.empty() &&
@@ -815,26 +829,51 @@ void CinderServer::worker_loop()
 				}
 				if (stop_requested_.load(std::memory_order_acquire)) {
 					engine_.cancel_all_batch_requests();
-					while (!queue_.empty()) {
-						auto j = queue_.front();
-						queue_.pop_front();
-						std::lock_guard<std::mutex> jlk(j->mu);
-						j->rc   = -ECANCELED;
-						j->err  = "server shutting down";
-						j->done = true;
-						j->cv.notify_all();
-					}
+					cancelled_queued.swap(queue_);
 				} else {
-					newly_queued.swap(queue_);
+					/* Sweep cancelled jobs directly from queue_ so disconnected
+					 * queued clients never stall holding sockets or queue slots. */
+					auto it = queue_.begin();
+					while (it != queue_.end()) {
+						const auto &j = *it;
+						if (j->req.cancel_flag &&
+						    j->req.cancel_flag->load(std::memory_order_relaxed)) {
+							cancelled_queued.push_back(j);
+							it = queue_.erase(it);
+						} else {
+							++it;
+						}
+					}
+
+					/* Pop at most free_slots jobs so excess waiting requests stay
+					 * in queue_, preserving --max-queue 503 backpressure and accurate
+					 * queued_requests telemetry. */
+					while (newly_queued.size() < free_slots && !queue_.empty()) {
+						newly_queued.push_back(std::move(queue_.front()));
+						queue_.pop_front();
+					}
+					has_external_waiters = !queue_.empty();
 				}
 			}
 
+			for (auto &j : cancelled_queued) {
+				std::lock_guard<std::mutex> jlk(j->mu);
+				j->stats.cancelled = true;
+				j->rc   = -ECANCELED;
+				j->err  = stop_requested_.load(std::memory_order_acquire)
+						  ? "server shutting down"
+						  : "request cancelled while queued";
+				j->done = true;
+				j->cv.notify_all();
+			}
+
+			uint32_t submitted = 0u;
 			for (auto &job : newly_queued) {
 				requests_total_.fetch_add(1u, std::memory_order_relaxed);
 				const auto t0 = std::chrono::steady_clock::now();
 				BatchSubmitItem bitem{};
 				bitem.req      = job->req;
-				bitem.on_token = job->on_token;
+				bitem.on_token = make_queued_on_token(job);
 				bitem.on_done  = [this, job, t0](int jrc,
 								 const RunStats &st,
 								 const std::string &jerr) {
@@ -863,13 +902,17 @@ void CinderServer::worker_loop()
 					job->done = true;
 					job->cv.notify_all();
 				} else {
+					submitted++;
 					more_work = true;
 				}
 			}
 
 			if (more_work) {
+				active_requests_.store(
+					std::min<uint64_t>(max_slots, static_cast<uint64_t>(cur_active) + submitted),
+					std::memory_order_relaxed);
 				std::string berr;
-				more_work = engine_.step_batch(&berr);
+				more_work = engine_.step_batch(&berr, has_external_waiters);
 				active_requests_.store(engine_.batch_status().active_slots,
 						       std::memory_order_relaxed);
 			} else if (stop_requested_.load(std::memory_order_acquire)) {
@@ -906,7 +949,7 @@ void CinderServer::worker_loop()
 			requests_total_.fetch_add(1u, std::memory_order_relaxed);
 
 			const auto t0 = std::chrono::steady_clock::now();
-			jrc = engine_.generate(job->req, job->stats, job->on_token, &jerr);
+			jrc = engine_.generate(job->req, job->stats, make_queued_on_token(job), &jerr);
 			const auto t1 = std::chrono::steady_clock::now();
 			const uint64_t dur_us = static_cast<uint64_t>(
 				std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
@@ -1098,6 +1141,10 @@ std::string CinderServer::format_status_json() const
 	if (p == Phase::Ready) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
+		if (bs.max_slots <= 1u) {
+			bs.active_slots     = static_cast<uint32_t>(active);
+			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+		}
 	}
 
 	JsonValue st = JsonValue::make_object();
@@ -1154,6 +1201,10 @@ std::string CinderServer::format_metrics() const
 	if (phase_.load(std::memory_order_acquire) == Phase::Ready) {
 		pcs = engine_.prefix_cache_stats();
 		bs  = engine_.batch_status();
+		if (bs.max_slots <= 1u) {
+			bs.active_slots     = static_cast<uint32_t>(active);
+			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+		}
 	}
 
 	double dur_s = static_cast<double>(request_duration_us_total_.load(std::memory_order_relaxed)) * 1e-6;
@@ -1287,11 +1338,40 @@ int CinderServer::enqueue_and_wait(int fd,
 	}
 	queue_cv_.notify_one();
 
-	/* Wait for completion, checking client disconnect periodically */
-	std::unique_lock<std::mutex> jlk(job->mu);
-	while (!job->done) {
-		job->cv.wait_for(jlk, std::chrono::milliseconds(25));
-		if (!job->done && peer_disconnected(fd))
+	/*
+	 * Wait for tokens and completion on the client's own HTTP handler thread,
+	 * draining job->token_queue outside job->mu so worker_thread_ never blocks
+	 * in ::send() on a slow or stalled client socket.
+	 */
+	std::deque<std::pair<int32_t, std::string>> local_tokens;
+	for (;;) {
+		bool is_done = false;
+		{
+			std::unique_lock<std::mutex> jlk(job->mu);
+			if (job->token_queue.empty() && !job->done) {
+				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() {
+					return !job->token_queue.empty() || job->done;
+				});
+			}
+			if (!job->token_queue.empty())
+				local_tokens.swap(job->token_queue);
+			is_done = job->done;
+		}
+
+		if (!local_tokens.empty()) {
+			for (const auto &tk : local_tokens) {
+				if (cancel_flag.load(std::memory_order_relaxed))
+					break;
+				if (job->on_token)
+					job->on_token(tk.first, tk.second);
+			}
+			local_tokens.clear();
+		}
+
+		if (is_done)
+			break;
+
+		if (!cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd))
 			cancel_flag.store(true, std::memory_order_relaxed);
 	}
 	return 0;

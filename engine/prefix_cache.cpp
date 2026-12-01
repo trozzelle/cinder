@@ -15,7 +15,8 @@ PrefixCache::PrefixCache(uint32_t max_slots, size_t max_bytes)
 std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 	const std::vector<int32_t> &prompt_ids,
 	bool is_hybrid,
-	uint32_t &out_match_len)
+	uint32_t &out_match_len,
+	bool require_secondary)
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	out_match_len = 0u;
@@ -27,6 +28,8 @@ std::shared_ptr<const PrefixCacheEntry> PrefixCache::find_best_match(
 	size_t best_len = 0u;
 
 	for (size_t i = 0; i < entries_.size(); i++) {
+		if (require_secondary && entries_[i].entry->secondary_snap.empty())
+			continue;
 		const auto &et = entries_[i].entry->tokens;
 		if (et.empty())
 			continue;
@@ -94,15 +97,20 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 	entry->primary_snap   = std::move(primary_snap);
 	entry->secondary_snap = std::move(secondary_snap);
 
-	const size_t new_bytes = entry->byte_size();
-	if (new_bytes > max_bytes_)
-		return;
-
-	Slot slot{std::move(entry), ++use_clock_, new_bytes};
+	size_t new_bytes = entry->byte_size();
 
 	/* Replace existing entry with identical token prefix if already present */
 	for (size_t i = 0; i < entries_.size(); i++) {
-		if (entries_[i].entry->tokens == slot.entry->tokens) {
+		if (entries_[i].entry->tokens == entry->tokens) {
+			/* Preserve existing non-empty secondary_snap (e.g. Option 2 speculative
+			 * draft/MTP state) when a batched target-only turn re-inserts the same key. */
+			if (entry->secondary_snap.empty() && !entries_[i].entry->secondary_snap.empty()) {
+				entry->secondary_snap = entries_[i].entry->secondary_snap;
+				new_bytes = entry->byte_size();
+			}
+			if (new_bytes > max_bytes_)
+				return;
+			Slot slot{std::move(entry), ++use_clock_, new_bytes};
 			cur_bytes_ -= entries_[i].bytes;
 			entries_[i] = std::move(slot);
 			cur_bytes_ += new_bytes;
@@ -111,6 +119,10 @@ void PrefixCache::insert(std::vector<int32_t> tokens,
 		}
 	}
 
+	if (new_bytes > max_bytes_)
+		return;
+
+	Slot slot{std::move(entry), ++use_clock_, new_bytes};
 	cur_bytes_ += new_bytes;
 	entries_.push_back(std::move(slot));
 	evict_if_needed();

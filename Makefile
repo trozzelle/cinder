@@ -567,11 +567,11 @@ $(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/batch_scheduler.h engine/prefix_cache.h engine/reasoning_parser.h engine/backend.h engine/model_store.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/batch_scheduler.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/model_store.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/batch_scheduler.o: engine/batch_scheduler.cpp engine/batch_scheduler.h engine/scheduler.h engine/prefix_cache.h engine/reasoning_parser.h engine/backend.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h
+$(ENGINE_OBJ_DIR)/batch_scheduler.o: engine/batch_scheduler.cpp engine/batch_scheduler.h engine/scheduler.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

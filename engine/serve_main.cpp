@@ -88,10 +88,9 @@ int main(int argc, char **argv)
 	ServerOptions sopts;
 	sopts.engine.context_len    = 4096u;
 	sopts.engine.max_tokens     = 512u;
-	sopts.engine.max_batch_size = 4u;
+	sopts.engine.max_batch_size = 0u; /* 0 = auto default (4; 1 for prefill-decode) */
 	cli::apply_engine_env_defaults(sopts.engine);
 	cli::EngineCliState cli_state;
-	bool batch_size_set = false;
 
 	auto req_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -142,7 +141,6 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: --max-batch-size must be in 1..%u\n", kMaxBatchSlots);
 				return 2;
 			}
-			batch_size_set = true;
 		} else if (a == "--reasoning-format") {
 			const char *v = req_arg(i, "--reasoning-format");
 			if (!v) return 2;
@@ -176,8 +174,13 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	if (sopts.engine.mode == ExecMode::PrefillDecode) {
+		if (sopts.engine.max_batch_size > 1u) {
+			std::fprintf(stderr,
+				     "[cinder-serve] note: --mode prefill-decode forces --max-batch-size 1 (ignoring %u)\n",
+				     sopts.engine.max_batch_size);
+		}
 		sopts.engine.max_batch_size = 1u;
-	} else if (!batch_size_set) {
+	} else if (sopts.engine.max_batch_size == 0u) {
 		sopts.engine.max_batch_size = 4u;
 	}
 

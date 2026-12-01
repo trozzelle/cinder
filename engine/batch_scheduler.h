@@ -21,6 +21,7 @@
 #include "scheduler.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -52,7 +53,7 @@ public:
 	 *   3. Option 2 solo speculative round OR chunked prefill + batched decode
 	 * Returns true if any active or pending work remains, false when fully idle.
 	 */
-	bool step_once(std::string *err = nullptr);
+	bool step_once(std::string *err = nullptr, bool has_external_waiters = false);
 
 	/* Thread-safe cancellation of all active and queued requests. */
 	void cancel_all();
@@ -73,6 +74,7 @@ private:
 	std::atomic<bool>         cancel_all_flag_{false};
 
 	std::vector<std::unique_ptr<SlotCtx>> slots_;
+	uint32_t                              prefill_rr_cursor_ = 0u;
 
 	/* Lock-free telemetry gauges */
 	std::atomic<uint32_t> active_slots_{0u};
@@ -88,7 +90,6 @@ private:
 	std::vector<std::vector<float>> draft_probs_;
 	std::vector<float>              target_p_;
 	std::vector<float>              residual_p_;
-	std::vector<float>              mtp_pf_logits_;
 
 	/* Persistent secondary expert worker for ExpertSplit overlap */
 	std::mutex              ew_mu_;
@@ -106,15 +107,16 @@ private:
 	void ensure_expert_worker();
 	void stop_expert_worker();
 
-	void update_status_gauges();
+	void update_status_gauges(bool has_external_waiters = false);
 	uint32_t count_active_slots() const;
 	bool pending_empty() const;
 
 	void sweep_cancelled();
-	void admit_pending();
+	void admit_pending(bool has_external_waiters);
 	void finish_slot(uint32_t slot_id, int rc, const std::string &err_msg);
 	void emit_token(SlotCtx &slot, int32_t tok_id);
-	void save_slot_checkpoint(SlotCtx &slot, uint32_t seq_n, bool include_secondary);
+	void save_slot_checkpoint(SlotCtx &slot, uint32_t seq_n, bool include_secondary,
+				  size_t mtp_h_offset = 0u);
 
 	void disable_spec_history_mode(SlotCtx &slot);
 	void transition_slot0_from_spec(SlotCtx &slot);
@@ -123,10 +125,9 @@ private:
 	int run_decode_batch(const std::vector<uint32_t> &dec_slots, std::string *err);
 	int run_speculative_round_slot0(SlotCtx &slot, std::string *err);
 
-	int run_expert_split_layers_slot(uint32_t slot_id, uint32_t pos, uint32_t n_tokens,
-					 RunStats &stats, std::string *err);
-	int run_expert_split_layers_batched(const BatchItem *items, uint32_t n_items,
-					    std::vector<uint32_t> const &dec_slots, std::string *err);
+	int run_expert_split_layers(const BatchItem *items, uint32_t slot_id,
+				    uint32_t pos, uint32_t n_tokens,
+				    const std::vector<uint32_t> &stat_slots, std::string *err);
 	int run_layer_split_handoff(uint32_t n_tokens, uint32_t seq_tag,
 				    double &handoff_us, uint64_t &handoff_count, std::string *err);
 };

@@ -82,6 +82,7 @@ private:
 		TokenCallback   on_token;
 		std::mutex      mu;
 		std::condition_variable cv;
+		std::deque<std::pair<int32_t, std::string>> token_queue;
 		bool            done = false;
 		int             rc   = 0;
 		std::string     err;

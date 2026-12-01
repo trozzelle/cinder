@@ -83,7 +83,7 @@ The bounded LRU host-RAM snapshot cache (`engine/prefix_cache.h/.cpp`) storing s
 _Avoid_: KV cache pool, prompt cache hack
 
 **ContinuousBatcher**:
-The Stage 2b.3b iteration-level multi-request scheduler (`engine/batch_scheduler.h/.cpp`) driving contiguous multi-slot `[max_slots, ...]` `ComputeBackend` state (`1..16` slots) with chunked prefill interleaving, per-slot `PrefixCache` capture/restore, mid-stream disconnect cancellation, and Option 2 hybrid speculative auto-switch (solo zero-replay external/MTP speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2` and resumes automatically at concurrency `1`). PagedAttention block tables remain a future orthogonal optimization behind the same `ComputeBackend` seam.
+The Stage 2b.3b iteration-level multi-request scheduler (`engine/batch_scheduler.h/.cpp`) driving contiguous multi-slot `[max_slots, ...]` `ComputeBackend` state (`1..16` slots) with chunked prefill interleaving, per-slot `PrefixCache` capture/restore, mid-stream disconnect cancellation, and Option 2 hybrid speculative auto-switch (solo zero-replay external/MTP speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2` and resumes automatically on the next solo request once idle). PagedAttention block tables remain a future orthogonal optimization behind the same `ComputeBackend` seam.
 _Avoid_: Request queue loop, static batcher
 
 **`cinder-stat`**:

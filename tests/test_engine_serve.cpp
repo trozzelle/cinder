@@ -1531,6 +1531,222 @@ void test_loopback_concurrent_batch_sse(const fs::path &model_dir, bool cpu_only
 	std::printf("[PASS] loopback_concurrent_batch_sse (4-client SSE + 1-of-4 disconnect + metrics)\n");
 }
 
+void test_batched_backpressure_and_queued_cancel(const fs::path &model_dir)
+{
+	ServerOptions sopts;
+	sopts.host                      = "127.0.0.1";
+	sopts.port                      = 0u;
+	sopts.model_alias               = "bp-qwen35";
+	sopts.max_queue                 = 2u;
+	sopts.engine.mode               = ExecMode::SingleCpu;
+	sopts.engine.model_path         = model_dir.string();
+	sopts.engine.context_len        = 2048u;
+	sopts.engine.prefill_chunk      = 4u;
+	sopts.engine.max_tokens         = 16u;
+	sopts.engine.max_batch_size     = 2u;
+	sopts.engine.prefix_cache_slots = 0u;
+	sopts.reasoning_format          = ReasoningFormat::None;
+
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(sopts, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+
+	auto parse_metric_u64 = [&](const char *metric_name) -> uint64_t {
+		std::string m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		std::string key = std::string("\n") + metric_name + " ";
+		size_t p = m.find(key);
+		if (p == std::string::npos)
+			return 0u;
+		return std::strtoull(m.c_str() + p + key.size(), nullptr, 10);
+	};
+
+	auto make_req = [&](int max_tok) {
+		std::string body =
+			"{\"model\":\"bp-qwen35\",\"messages\":[{\"role\":\"user\",\"content\":\"abc\"}],"
+			"\"max_tokens\":" + std::to_string(max_tok) + ",\"temperature\":0,\"stream\":true}";
+		return "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+		       std::to_string(body.size()) + "\r\n\r\n" + body;
+	};
+
+	/* 1. Burst 8 concurrent long SSE clients with max_batch_size=2 & max_queue=2:
+	 *    must enforce 503 backpressure AND report queued_requests > 0 in /metrics & /v1/status */
+	{
+		const std::string req_str = make_req(600);
+		constexpr size_t kN = 8u;
+		std::vector<std::string> resps(kN);
+		std::vector<std::thread> ths;
+		std::atomic<size_t> ready_cnt{0u};
+		std::atomic<bool> go{false};
+		std::atomic<bool> stop_poll{false};
+		std::atomic<uint64_t> max_queued_metrics{0u};
+		std::atomic<uint64_t> max_queued_status{0u};
+
+		std::thread poller([&]() {
+			while (!stop_poll.load(std::memory_order_acquire)) {
+				uint64_t qm = parse_metric_u64("cinder_serve_queued_requests");
+				uint64_t prev = max_queued_metrics.load(std::memory_order_relaxed);
+				while (qm > prev && !max_queued_metrics.compare_exchange_weak(prev, qm)) {}
+
+				std::string st = http_request(port, "GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
+				JsonValue sj;
+				if (json_parse(http_body(st), sj) == 0 && sj.is_object()) {
+					const JsonValue *data = sj.find("data");
+					if (data && data->is_array() && !data->as_array().empty()) {
+						const JsonValue *co = data->as_array()[0].find("cinder");
+						const JsonValue *so = (co && co->is_object()) ? co->find("status") : nullptr;
+						const JsonValue *qv = (so && so->is_object()) ? so->find("queued_requests") : nullptr;
+						if (qv && qv->is_number()) {
+							uint64_t qs = static_cast<uint64_t>(std::max<int64_t>(0, qv->as_int(0)));
+							uint64_t ps = max_queued_status.load(std::memory_order_relaxed);
+							while (qs > ps && !max_queued_status.compare_exchange_weak(ps, qs)) {}
+						}
+					}
+				}
+				usleep(500);
+			}
+		});
+
+		for (size_t i = 0u; i < kN; i++) {
+			ths.emplace_back([&, i]() {
+				int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+				if (fd < 0) return;
+				struct sockaddr_in sa{};
+				sa.sin_family = AF_INET;
+				sa.sin_port   = htons(port);
+				inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+				if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+					::close(fd);
+					return;
+				}
+				ready_cnt.fetch_add(1u, std::memory_order_release);
+				while (!go.load(std::memory_order_acquire))
+					usleep(100);
+				(void)::send(fd, req_str.data(), req_str.size(), 0);
+				char buf[4096];
+				for (;;) {
+					ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+					if (n <= 0) break;
+					resps[i].append(buf, static_cast<size_t>(n));
+				}
+				::close(fd);
+			});
+		}
+
+		while (ready_cnt.load(std::memory_order_acquire) < kN)
+			usleep(500);
+		go.store(true, std::memory_order_release);
+		for (auto &t : ths) t.join();
+		stop_poll.store(true, std::memory_order_release);
+		poller.join();
+
+		size_t saw_503 = 0u, saw_200 = 0u;
+		for (const auto &r : resps) {
+			if (r.find("503 Service Unavailable") != std::string::npos) {
+				saw_503++;
+				CHECK(r.rfind("HTTP/1.1 503", 0) == 0, "batched 503 must be clean HTTP 503");
+			} else if (r.find("200 OK") != std::string::npos &&
+				   r.find("data: [DONE]") != std::string::npos) {
+				saw_200++;
+			}
+		}
+		CHECK(saw_503 > 0u, "batched server with max_batch_size=2 max_queue=2 must return >=1 503");
+		CHECK(saw_200 >= 2u, "batched server must complete >=2 admitted requests");
+		CHECK(max_queued_metrics.load() > 0u && max_queued_status.load() > 0u,
+		      "queued_requests telemetry in /metrics and /v1/status must observe waiting requests");
+	}
+
+	/* 2. Disconnected queued client must be swept promptly while 2 active slots stay busy */
+	{
+		const std::string long_req = make_req(1200);
+		std::vector<std::string> active_resps(2u);
+		std::vector<std::thread> active_ths;
+		std::atomic<size_t> act_ready{0u};
+		std::atomic<bool> act_go{false};
+		for (size_t i = 0u; i < 2u; i++) {
+			active_ths.emplace_back([&, i]() {
+				int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+				if (fd < 0) return;
+				struct sockaddr_in sa{};
+				sa.sin_family = AF_INET;
+				sa.sin_port   = htons(port);
+				inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+				if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+					::close(fd);
+					return;
+				}
+				act_ready.fetch_add(1u, std::memory_order_release);
+				while (!act_go.load(std::memory_order_acquire))
+					usleep(100);
+				(void)::send(fd, long_req.data(), long_req.size(), 0);
+				char buf[4096];
+				for (;;) {
+					ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+					if (n <= 0) break;
+					active_resps[i].append(buf, static_cast<size_t>(n));
+				}
+				::close(fd);
+			});
+		}
+		while (act_ready.load(std::memory_order_acquire) < 2u)
+			usleep(200);
+		act_go.store(true, std::memory_order_release);
+
+		/* Wait until both batch slots are occupied */
+		bool saturated = false;
+		for (int w = 0; w < 400; w++) {
+			if (parse_metric_u64("cinder_serve_batch_size") == 2u) {
+				saturated = true;
+				break;
+			}
+			usleep(500);
+		}
+		CHECK(saturated, "expected batch_size == 2 while 2 long requests run");
+
+		/* Enqueue a 3rd client into queue_, confirm queued_requests >= 1, then abruptly close it */
+		int qfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		CHECK(qfd >= 0, "queued disconnect socket");
+		struct sockaddr_in sa{};
+		sa.sin_family = AF_INET;
+		sa.sin_port   = htons(port);
+		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+		CHECK(::connect(qfd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0,
+		      "queued disconnect connect");
+		(void)::send(qfd, long_req.data(), long_req.size(), 0);
+
+		bool saw_queued = false;
+		for (int w = 0; w < 200; w++) {
+			if (parse_metric_u64("cinder_serve_queued_requests") >= 1u) {
+				saw_queued = true;
+				break;
+			}
+			usleep(500);
+		}
+		::close(qfd); /* Disconnect while queued! */
+
+		bool swept_while_active = false;
+		for (int w = 0; w < 400; w++) {
+			if (parse_metric_u64("cinder_serve_queued_requests") == 0u) {
+				swept_while_active = true;
+				break;
+			}
+			usleep(2000);
+		}
+		CHECK(saw_queued, "3rd client should have been observed in queue_");
+		CHECK(swept_while_active, "disconnected queued client must be swept promptly from queue_");
+
+		for (auto &t : active_ths) t.join();
+		CHECK(active_resps[0].find("200 OK") != std::string::npos &&
+		      active_resps[0].find("data: [DONE]") != std::string::npos &&
+		      active_resps[1].find("200 OK") != std::string::npos &&
+		      active_resps[1].find("data: [DONE]") != std::string::npos,
+		      "active batch slots must finish cleanly after queued client disconnect");
+	}
+
+	srv.stop();
+	std::printf("[PASS] batched_backpressure_and_queued_cancel (max_batch=2 max_queue=2 503/metrics/queued-cancel)\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1555,6 +1771,7 @@ int main(int argc, char **argv)
 	test_loopback_http_server(q35_dir);
 	test_utf8_streaming_no_stop(tmp_dir);
 	test_loopback_concurrent_batch_sse(q35_dir, cpu_only);
+	test_batched_backpressure_and_queued_cancel(q35_dir);
 
 	fs::remove_all(tmp_dir);
 
