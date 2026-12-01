@@ -1,0 +1,255 @@
+/*
+ * Cinder: engine/metal_quant_ops.h
+ *
+ * Multi-plane Metal weight descriptors (MetalWeight / MetalExpertWeight),
+ * per-format MetalQuantOps vtable, and MetalQuantRegistry owning all
+ * quantized compute pipelines for WeightFormat::GgmlBlock and
+ * WeightFormat::MlxAffine (-fno-objc-arc, explicit manual retain/release).
+ */
+#ifndef CINDER_ENGINE_METAL_QUANT_OPS_H
+#define CINDER_ENGINE_METAL_QUANT_OPS_H
+
+#import <Metal/Metal.h>
+
+#include "model_config.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace cinder {
+
+struct MetalWeight {
+	WeightFormat  format                         = WeightFormat::Unknown;
+	GgmlType      type                           = GgmlType::Unknown;
+	uint32_t      n_planes                       = 0u;
+	uint32_t      bits                           = 0u;
+	uint32_t      group_size                     = 0u;
+	PlaneDtype    plane_dtypes[kMaxWeightPlanes] = {};
+	id<MTLBuffer> bufs[kMaxWeightPlanes]         = {};
+	uint32_t      row_bytes[kMaxWeightPlanes]    = {};
+	uint32_t      K                              = 0u;
+	uint32_t      R                              = 0u;
+
+	bool valid() const
+	{
+		if (n_planes == 0u || n_planes > kMaxWeightPlanes)
+			return false;
+		for (uint32_t p = 0u; p < n_planes; p++) {
+			if (bufs[p] == nil)
+				return false;
+		}
+		return true;
+	}
+
+	void retain_buffers()
+	{
+		for (uint32_t p = 0u; p < n_planes && p < kMaxWeightPlanes; p++) {
+			if (bufs[p] != nil)
+				[bufs[p] retain];
+		}
+	}
+
+	void release()
+	{
+		for (uint32_t p = 0u; p < kMaxWeightPlanes; p++) {
+			if (bufs[p] != nil) {
+				[bufs[p] release];
+				bufs[p] = nil;
+			}
+			plane_dtypes[p] = PlaneDtype::Unknown;
+			row_bytes[p]    = 0u;
+		}
+		format     = WeightFormat::Unknown;
+		type       = GgmlType::Unknown;
+		n_planes   = 0u;
+		bits       = 0u;
+		group_size = 0u;
+		K          = 0u;
+		R          = 0u;
+	}
+};
+
+struct MetalExpertWeight {
+	WeightFormat  format                          = WeightFormat::Unknown;
+	GgmlType      type                            = GgmlType::Unknown;
+	uint32_t      n_planes                        = 0u;
+	uint32_t      bits                            = 0u;
+	uint32_t      group_size                      = 0u;
+	PlaneDtype    plane_dtypes[kMaxWeightPlanes]  = {};
+	id<MTLBuffer> bufs[kMaxWeightPlanes]          = {};
+	uint32_t      row_bytes[kMaxWeightPlanes]     = {};
+	uint64_t      expert_stride[kMaxWeightPlanes] = {};
+	uint32_t      K                               = 0u;
+	uint32_t      R                               = 0u;
+	uint32_t      n_experts                       = 0u;
+
+	bool valid() const
+	{
+		if (n_planes == 0u || n_planes > kMaxWeightPlanes || n_experts == 0u)
+			return false;
+		for (uint32_t p = 0u; p < n_planes; p++) {
+			if (bufs[p] == nil)
+				return false;
+		}
+		return true;
+	}
+
+	void release()
+	{
+		for (uint32_t p = 0u; p < kMaxWeightPlanes; p++) {
+			if (bufs[p] != nil) {
+				[bufs[p] release];
+				bufs[p] = nil;
+			}
+			plane_dtypes[p]  = PlaneDtype::Unknown;
+			row_bytes[p]     = 0u;
+			expert_stride[p] = 0u;
+		}
+		format     = WeightFormat::Unknown;
+		type       = GgmlType::Unknown;
+		n_planes   = 0u;
+		bits       = 0u;
+		group_size = 0u;
+		K          = 0u;
+		R          = 0u;
+		n_experts  = 0u;
+	}
+};
+
+struct MetalQuantOps {
+	WeightFormat format = WeightFormat::Unknown;
+	const char  *name   = nullptr;
+
+	int  (*init_pipelines)(void *state, id<MTLDevice> device, id<MTLLibrary> library) = nullptr;
+	void (*release_pipelines)(void *state)                                            = nullptr;
+
+	bool (*supports_weight)(const void *state, const MetalWeight &w)              = nullptr;
+	bool (*supports_expert_weight)(const void *state, const MetalExpertWeight &w) = nullptr;
+
+	int (*encode_embed)(const void *state,
+			    id<MTLComputeCommandEncoder> enc,
+			    const MetalWeight &emb,
+			    const int32_t *token_ids_inline,
+			    id<MTLBuffer> token_ids_buf,
+			    id<MTLBuffer> out_buf,
+			    uint32_t n_tokens,
+			    uint32_t d_model) = nullptr;
+
+	int (*encode_matmul)(const void *state,
+			     id<MTLComputeCommandEncoder> enc,
+			     id<MTLBuffer> x,
+			     size_t x_byte_offset,
+			     uint32_t n_tokens,
+			     const MetalWeight &w,
+			     id<MTLBuffer> bias,
+			     id<MTLBuffer> dummy_buf,
+			     id<MTLBuffer> y) = nullptr;
+
+	int (*encode_moe_gate_up)(const void *state,
+				  id<MTLComputeCommandEncoder> enc,
+				  id<MTLBuffer> x,
+				  const MetalExpertWeight &gate_w,
+				  const MetalExpertWeight &up_w,
+				  bool fused_gate_up,
+				  id<MTLBuffer> expert_ids,
+				  id<MTLBuffer> moe_act,
+				  uint32_t n_tokens,
+				  uint32_t top_k,
+				  uint32_t d_model,
+				  uint32_t d_ff_exp,
+				  uint32_t exp_start,
+				  uint32_t exp_end) = nullptr;
+
+	int (*encode_moe_down)(const void *state,
+			       id<MTLComputeCommandEncoder> enc,
+			       id<MTLBuffer> moe_act,
+			       const MetalExpertWeight &down_w,
+			       id<MTLBuffer> expert_ids,
+			       id<MTLBuffer> expert_weights,
+			       id<MTLBuffer> out_buf,
+			       uint32_t n_tokens,
+			       uint32_t top_k,
+			       uint32_t d_ff_exp,
+			       uint32_t d_model,
+			       uint32_t exp_start,
+			       uint32_t exp_end) = nullptr;
+};
+
+class MetalQuantRegistry {
+public:
+	MetalQuantRegistry();
+	~MetalQuantRegistry();
+
+	MetalQuantRegistry(const MetalQuantRegistry &) = delete;
+	MetalQuantRegistry &operator=(const MetalQuantRegistry &) = delete;
+
+	int  init_pipelines(id<MTLDevice> device, id<MTLLibrary> library);
+	void release_pipelines();
+
+	const MetalQuantOps *find_ops(WeightFormat fmt) const;
+
+	bool supports_weight(const MetalWeight &w) const;
+	bool supports_expert_weight(const MetalExpertWeight &w) const;
+
+	int encode_embed(id<MTLComputeCommandEncoder> enc,
+			 const MetalWeight &emb,
+			 const int32_t *token_ids_inline,
+			 id<MTLBuffer> token_ids_buf,
+			 id<MTLBuffer> out_buf,
+			 uint32_t n_tokens,
+			 uint32_t d_model) const;
+
+	int encode_matmul(id<MTLComputeCommandEncoder> enc,
+			  id<MTLBuffer> x,
+			  size_t x_byte_offset,
+			  uint32_t n_tokens,
+			  const MetalWeight &w,
+			  id<MTLBuffer> bias,
+			  id<MTLBuffer> dummy_buf,
+			  id<MTLBuffer> y) const;
+
+	int encode_moe_gate_up(id<MTLComputeCommandEncoder> enc,
+			       id<MTLBuffer> x,
+			       const MetalExpertWeight &gate_w,
+			       const MetalExpertWeight &up_w,
+			       bool fused_gate_up,
+			       id<MTLBuffer> expert_ids,
+			       id<MTLBuffer> moe_act,
+			       uint32_t n_tokens,
+			       uint32_t top_k,
+			       uint32_t d_model,
+			       uint32_t d_ff_exp,
+			       uint32_t exp_start,
+			       uint32_t exp_end) const;
+
+	int encode_moe_down(id<MTLComputeCommandEncoder> enc,
+			    id<MTLBuffer> moe_act,
+			    const MetalExpertWeight &down_w,
+			    id<MTLBuffer> expert_ids,
+			    id<MTLBuffer> expert_weights,
+			    id<MTLBuffer> out_buf,
+			    uint32_t n_tokens,
+			    uint32_t top_k,
+			    uint32_t d_ff_exp,
+			    uint32_t d_model,
+			    uint32_t exp_start,
+			    uint32_t exp_end) const;
+
+private:
+	struct Entry {
+		MetalQuantOps ops{};
+		void         *state = nullptr;
+	};
+
+	const Entry *find_entry(WeightFormat fmt) const;
+
+	static constexpr uint32_t kMaxEntries = 8u;
+	Entry    entries_[kMaxEntries]{};
+	uint32_t count_      = 0u;
+	void    *ggml_state_ = nullptr;
+	void    *mlx_state_  = nullptr;
+};
+
+} /* namespace cinder */
+
+#endif /* CINDER_ENGINE_METAL_QUANT_OPS_H */

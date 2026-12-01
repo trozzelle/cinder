@@ -18,6 +18,7 @@
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
+#include "metal_quant_ops.h"
 #include "model_weight_manifest.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
@@ -37,6 +38,7 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace cinder {
@@ -137,26 +139,144 @@ std::string executable_dir()
 	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
 }
 
-std::string inline_metal_params_if_needed(const std::string &src, const std::string &source_path)
+bool canonical_path_within_dir(const std::string &canonical_path,
+			       const std::string &canonical_root)
 {
-	const std::string needle = "#include \"metal_params.h\"";
-	const size_t pos = src.find(needle);
-	if (pos == std::string::npos)
-		return src;
-	const size_t slash = source_path.find_last_of('/');
-	const std::string params_path =
-		(slash != std::string::npos)
-			? (source_path.substr(0, slash) + "/metal_params.h")
-			: std::string("metal_params.h");
-	std::string hdr;
-	if (!read_file_to_string(params_path, hdr))
-		return src;
-	std::string merged;
-	merged.reserve(src.size() + hdr.size());
-	merged.append(src, 0, pos);
-	merged.append(hdr);
-	merged.append(src, pos + needle.size(), std::string::npos);
-	return merged;
+	if (canonical_root.empty() || canonical_path.empty())
+		return false;
+	if (canonical_root == "/")
+		return canonical_path[0] == '/';
+	return canonical_path.size() > canonical_root.size() &&
+	       canonical_path.compare(0u, canonical_root.size(), canonical_root) == 0 &&
+	       canonical_path[canonical_root.size()] == '/';
+}
+
+int inline_local_metal_includes_impl(const std::string &src,
+				     const std::string &canonical_file,
+				     const std::string &canonical_root,
+				     std::unordered_set<std::string> &active,
+				     std::string &out,
+				     uint32_t depth)
+{
+	if (depth >= 16u) {
+		std::fprintf(stderr,
+			     "MetalBackend: local #include nesting depth exceeded in '%s'\n",
+			     canonical_file.c_str());
+		return -ELOOP;
+	}
+	const size_t slash = canonical_file.find_last_of('/');
+	const std::string dir = (slash != std::string::npos)
+				? canonical_file.substr(0u, slash + 1u)
+				: std::string{};
+	out.clear();
+	out.reserve(src.size());
+
+	size_t pos = 0u;
+	while (pos < src.size()) {
+		const size_t nl = src.find('\n', pos);
+		const size_t line_end = (nl == std::string::npos) ? src.size() : nl;
+		const std::string line = src.substr(pos, line_end - pos);
+
+		size_t i = 0u;
+		while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+			i++;
+		bool inlined = false;
+		static constexpr const char kInc[] = "#include";
+		if (line.compare(i, sizeof(kInc) - 1u, kInc) == 0) {
+			size_t j = i + sizeof(kInc) - 1u;
+			while (j < line.size() && (line[j] == ' ' || line[j] == '\t'))
+				j++;
+			if (j < line.size() && line[j] == '"') {
+				const size_t q_end = line.find('"', j + 1u);
+				if (q_end == std::string::npos) {
+					std::fprintf(stderr,
+						     "MetalBackend: malformed #include directive in '%s'\n",
+						     canonical_file.c_str());
+					return -EINVAL;
+				}
+				const std::string rel = line.substr(j + 1u, q_end - j - 1u);
+				if (rel.empty() || rel[0] == '/') {
+					std::fprintf(stderr,
+						     "MetalBackend: rejected empty or absolute #include \"%s\" in '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -EACCES;
+				}
+				const std::string candidate = dir + rel;
+				char resolved[PATH_MAX];
+				if (::realpath(candidate.c_str(), resolved) == nullptr) {
+					std::fprintf(stderr,
+						     "MetalBackend: cannot resolve local #include \"%s\" from '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -ENOENT;
+				}
+				const std::string canonical_inc(resolved);
+				if (!canonical_path_within_dir(canonical_inc, canonical_root)) {
+					std::fprintf(stderr,
+						     "MetalBackend: local #include \"%s\" escapes kernel root '%s'\n",
+						     rel.c_str(), canonical_root.c_str());
+					return -EACCES;
+				}
+				if (active.find(canonical_inc) != active.end()) {
+					std::fprintf(stderr,
+						     "MetalBackend: cyclic local #include \"%s\" in '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -ELOOP;
+				}
+				std::string inc_src;
+				if (!read_file_to_string(canonical_inc, inc_src)) {
+					std::fprintf(stderr,
+						     "MetalBackend: failed reading local #include '%s'\n",
+						     canonical_inc.c_str());
+					return -ENOENT;
+				}
+				active.insert(canonical_inc);
+				std::string inc_expanded;
+				int rc = inline_local_metal_includes_impl(inc_src, canonical_inc,
+									  canonical_root, active,
+									  inc_expanded, depth + 1u);
+				active.erase(canonical_inc);
+				if (rc != 0)
+					return rc;
+				out.append(inc_expanded);
+				if (!out.empty() && out.back() != '\n')
+					out.push_back('\n');
+				inlined = true;
+			}
+		}
+		if (!inlined) {
+			out.append(line);
+			if (nl != std::string::npos)
+				out.push_back('\n');
+		}
+		if (nl == std::string::npos)
+			break;
+		pos = nl + 1u;
+	}
+	return 0;
+}
+
+int inline_local_metal_includes(const std::string &src,
+				const std::string &source_path,
+				std::string &out)
+{
+	char resolved[PATH_MAX];
+	if (::realpath(source_path.c_str(), resolved) == nullptr) {
+		std::fprintf(stderr,
+			     "MetalBackend: cannot resolve kernel source path '%s'\n",
+			     source_path.c_str());
+		return -ENOENT;
+	}
+	const std::string canonical_src(resolved);
+	const size_t slash = canonical_src.find_last_of('/');
+	const std::string canonical_root =
+		(slash == std::string::npos) ? std::string{}
+		: (slash == 0u) ? std::string("/")
+		: canonical_src.substr(0u, slash);
+	if (canonical_root.empty())
+		return -EINVAL;
+	std::unordered_set<std::string> active;
+	active.insert(canonical_src);
+	return inline_local_metal_includes_impl(src, canonical_src, canonical_root, active, out, 0u);
 }
 
 bool ends_with(const std::string &s, const char *suffix)
@@ -168,24 +288,6 @@ bool ends_with(const std::string &s, const char *suffix)
 /* -------------------------------------------------------------------------- */
 /* Metal weight & state structs                                               */
 /* -------------------------------------------------------------------------- */
-
-struct MetalWeight {
-	id<MTLBuffer> buf       = nil;
-	GgmlType      type      = GgmlType::Unknown;
-	uint32_t      K         = 0u;
-	uint32_t      R         = 0u;
-	uint32_t      row_bytes = 0u;
-};
-
-struct MetalExpertWeight {
-	id<MTLBuffer> buf           = nil;
-	GgmlType      type          = GgmlType::Unknown;
-	uint32_t      K             = 0u;
-	uint32_t      R             = 0u;
-	uint32_t      row_bytes     = 0u;
-	uint32_t      n_experts     = 0u;
-	uint64_t      expert_stride = 0u;
-};
 
 struct MetalMhcWeights {
 	id<MTLBuffer> norm_w   = nil;
@@ -425,8 +527,16 @@ public:
 		struct StoreGuard {
 			const ModelStore *&s;
 			std::vector<uint8_t> &sc;
-			~StoreGuard() { s = nullptr; sc.clear(); sc.shrink_to_fit(); }
-		} store_guard{active_store_, upload_scratch_};
+			std::vector<std::vector<uint8_t>> &psc;
+			~StoreGuard()
+			{
+				s = nullptr;
+				sc.clear();
+				sc.shrink_to_fit();
+				psc.clear();
+				psc.shrink_to_fit();
+			}
+		} store_guard{active_store_, upload_scratch_, plane_scratch_};
 
 		@autoreleasepool {
 			clear_state();
@@ -471,9 +581,9 @@ public:
 						goto fail;
 				}
 
-				if (manifest.tied_lm_head && token_embd_.buf != nil) {
+				if (manifest.tied_lm_head && token_embd_.valid()) {
 					lm_head_ = token_embd_;
-					[lm_head_.buf retain];
+					lm_head_.retain_buffers();
 				} else {
 					rc = upload_matrix_weight(*manifest.lm_head, lm_head_);
 					if (rc != 0)
@@ -893,7 +1003,7 @@ public:
 
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
-		if (!has_embed_ || !token_ids || n_tokens == 0u || token_embd_.buf == nil)
+		if (!has_embed_ || !token_ids || n_tokens == 0u || !token_embd_.valid())
 			return -EINVAL;
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -926,25 +1036,16 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			EmbedParams p{};
-			p.n_tokens  = n_tokens;
-			p.d_model   = cfg_.d_model;
-			p.row_bytes = token_embd_.row_bytes;
-			p.ggml_type = static_cast<uint32_t>(token_embd_.type);
-
 			id<MTLBuffer> embed_dst = cfg_.has_mhc() ? x_norm_buf_ : hidden_buf_;
 
-			[enc setComputePipelineState:pso_embed_];
-			[enc setBuffer:token_embd_.buf offset:0 atIndex:0];
-			if (use_inline_bytes)
-				[enc setBytes:token_ids length:static_cast<NSUInteger>(ids_bytes) atIndex:1];
-			else
-				[enc setBuffer:token_ids_buf_ offset:0 atIndex:1];
-			[enc setBuffer:embed_dst offset:0 atIndex:2];
-			[enc setBytes:&p length:sizeof(p) atIndex:3];
-
-			[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+			rc = quant_reg_.encode_embed(enc, token_embd_,
+						     use_inline_bytes ? token_ids : nullptr,
+						     use_inline_bytes ? nil : token_ids_buf_,
+						     embed_dst, n_tokens, cfg_.d_model);
+			if (rc != 0) {
+				[enc endEncoding];
+				return rc;
+			}
 
 			if (cfg_.has_mhc()) {
 				MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
@@ -1056,7 +1157,7 @@ public:
 				   bool last_token_only,
 				   float *logits_out) override
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || lm_head_.buf == nil)
+		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
 			return -EINVAL;
 		if (!hc_head_.valid && output_norm_w_ == nil)
 			return -EINVAL;
@@ -1694,9 +1795,9 @@ public:
 			 bool wire_f32,
 			 float *logits_out) override
 	{
-		if (!mtp_.loaded || !token_ids || n_tokens == 0u || token_embd_.buf == nil)
+		if (!mtp_.loaded || !token_ids || n_tokens == 0u || !token_embd_.valid())
 			return -EINVAL;
-		if (logits_out != nullptr && lm_head_.buf == nil)
+		if (logits_out != nullptr && !lm_head_.valid())
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
@@ -1767,22 +1868,14 @@ public:
 				return -ENOMEM;
 
 			/* 1. Embed token_ids -> mtp_e_buf_ [n_tokens, d_model] */
-			EmbedParams ep{};
-			ep.n_tokens  = n_tokens;
-			ep.d_model   = cfg_.d_model;
-			ep.row_bytes = token_embd_.row_bytes;
-			ep.ggml_type = static_cast<uint32_t>(token_embd_.type);
-
-			[enc setComputePipelineState:pso_embed_];
-			[enc setBuffer:token_embd_.buf offset:0 atIndex:0];
-			if (use_inline_bytes)
-				[enc setBytes:token_ids length:static_cast<NSUInteger>(ids_bytes) atIndex:1];
-			else
-				[enc setBuffer:token_ids_buf_ offset:0 atIndex:1];
-			[enc setBuffer:mtp_e_buf_ offset:0 atIndex:2];
-			[enc setBytes:&ep length:sizeof(ep) atIndex:3];
-			[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+			rc = quant_reg_.encode_embed(enc, token_embd_,
+						     use_inline_bytes ? token_ids : nullptr,
+						     use_inline_bytes ? nil : token_ids_buf_,
+						     mtp_e_buf_, n_tokens, cfg_.d_model);
+			if (rc != 0) {
+				[enc endEncoding];
+				return rc;
+			}
 
 			/* 2. enorm(e) and hnorm(h_prev) */
 			const uint32_t e_dim = mtp_.enorm_dim;
@@ -2012,95 +2105,42 @@ private:
 	static const std::vector<PsoSpec> &pso_table()
 	{
 		static const std::vector<PsoSpec> kTable = {
-			{"embed_lookup",                  &MetalBackend::pso_embed_},
-			{"rmsnorm",                       &MetalBackend::pso_rmsnorm_},
-			{"matmul_f32",                    &MetalBackend::pso_matmul_f32_},
-			{"matmul_f16",                    &MetalBackend::pso_matmul_f16_},
-			{"matmul_bf16",                   &MetalBackend::pso_matmul_bf16_},
-			{"matmul_q4_0",                   &MetalBackend::pso_matmul_q4_0_},
-			{"matmul_q5_0",                   &MetalBackend::pso_matmul_q5_0_},
-			{"matmul_q5_1",                   &MetalBackend::pso_matmul_q5_1_},
-			{"matmul_q8_0",                   &MetalBackend::pso_matmul_q8_0_},
-			{"matmul_q4_k",                   &MetalBackend::pso_matmul_q4_k_},
-			{"matmul_q5_k",                   &MetalBackend::pso_matmul_q5_k_},
-			{"matmul_q6_k",                   &MetalBackend::pso_matmul_q6_k_},
-			{"matmul_iq4_nl",                 &MetalBackend::pso_matmul_iq4_nl_},
-			{"matmul_mlx_q4_g32",             &MetalBackend::pso_matmul_mlx_q4_g32_},
-			{"matmul_mlx_q4_g64",             &MetalBackend::pso_matmul_mlx_q4_g64_},
-			{"matmul_mlx_q4_g128",            &MetalBackend::pso_matmul_mlx_q4_g128_},
-			{"matmul_mlx_q8_g32",             &MetalBackend::pso_matmul_mlx_q8_g32_},
-			{"matmul_mlx_q8_g64",             &MetalBackend::pso_matmul_mlx_q8_g64_},
-			{"matmul_mlx_q8_g128",            &MetalBackend::pso_matmul_mlx_q8_g128_},
-			{"split_q_gate",                  &MetalBackend::pso_split_q_},
-			{"rope_apply",                    &MetalBackend::pso_rope_},
-			{"kv_cache_write",                &MetalBackend::pso_kv_write_},
-			{"gqa_attention",                 &MetalBackend::pso_gqa_attn_},
-			{"swiglu_mul",                    &MetalBackend::pso_swiglu_},
-			{"add_residual",                  &MetalBackend::pso_add_res_},
-			{"zero_f32",                      &MetalBackend::pso_zero_f32_},
-			{"concat_2d",                     &MetalBackend::pso_concat_2d_},
-			{"deltanet_conv1d_silu",          &MetalBackend::pso_conv1d_},
-			{"deltanet_recurrence_norm",      &MetalBackend::pso_deltanet_},
-			{"pack_fp32_to_fp16",             &MetalBackend::pso_pack_f16_},
-			{"unpack_fp16_to_fp32",           &MetalBackend::pso_unpack_f16_},
-			{"add_fp16_to_fp32",              &MetalBackend::pso_add_f16_},
-			{"moe_router_topk",               &MetalBackend::pso_moe_router_},
-			{"moe_gate_up_swiglu_f32",        &MetalBackend::pso_moe_gu_f32_},
-			{"moe_gate_up_swiglu_f16",        &MetalBackend::pso_moe_gu_f16_},
-			{"moe_gate_up_swiglu_bf16",       &MetalBackend::pso_moe_gu_bf16_},
-			{"moe_gate_up_swiglu_q4_0",       &MetalBackend::pso_moe_gu_q4_0_},
-			{"moe_gate_up_swiglu_q5_0",       &MetalBackend::pso_moe_gu_q5_0_},
-			{"moe_gate_up_swiglu_q5_1",       &MetalBackend::pso_moe_gu_q5_1_},
-			{"moe_gate_up_swiglu_q8_0",       &MetalBackend::pso_moe_gu_q8_0_},
-			{"moe_gate_up_swiglu_q4_k",       &MetalBackend::pso_moe_gu_q4_k_},
-			{"moe_gate_up_swiglu_q5_k",       &MetalBackend::pso_moe_gu_q5_k_},
-			{"moe_gate_up_swiglu_q6_k",       &MetalBackend::pso_moe_gu_q6_k_},
-			{"moe_gate_up_swiglu_iq4_nl",     &MetalBackend::pso_moe_gu_iq4_nl_},
-			{"moe_gate_up_swiglu_mlx_q4_g32", &MetalBackend::pso_moe_gu_mlx_q4_g32_},
-			{"moe_gate_up_swiglu_mlx_q4_g64", &MetalBackend::pso_moe_gu_mlx_q4_g64_},
-			{"moe_gate_up_swiglu_mlx_q4_g128",&MetalBackend::pso_moe_gu_mlx_q4_g128_},
-			{"moe_gate_up_swiglu_mlx_q8_g32", &MetalBackend::pso_moe_gu_mlx_q8_g32_},
-			{"moe_gate_up_swiglu_mlx_q8_g64", &MetalBackend::pso_moe_gu_mlx_q8_g64_},
-			{"moe_gate_up_swiglu_mlx_q8_g128",&MetalBackend::pso_moe_gu_mlx_q8_g128_},
-			{"moe_gate_up_swiglu_generic",    &MetalBackend::pso_moe_gu_generic_},
-			{"moe_down_weighted_reduce_f32",  &MetalBackend::pso_moe_down_f32_},
-			{"moe_down_weighted_reduce_f16",  &MetalBackend::pso_moe_down_f16_},
-			{"moe_down_weighted_reduce_bf16", &MetalBackend::pso_moe_down_bf16_},
-			{"moe_down_weighted_reduce_q4_0", &MetalBackend::pso_moe_down_q4_0_},
-			{"moe_down_weighted_reduce_q5_0", &MetalBackend::pso_moe_down_q5_0_},
-			{"moe_down_weighted_reduce_q5_1", &MetalBackend::pso_moe_down_q5_1_},
-			{"moe_down_weighted_reduce_q8_0", &MetalBackend::pso_moe_down_q8_0_},
-			{"moe_down_weighted_reduce_q4_k", &MetalBackend::pso_moe_down_q4_k_},
-			{"moe_down_weighted_reduce_q5_k", &MetalBackend::pso_moe_down_q5_k_},
-			{"moe_down_weighted_reduce_q6_k", &MetalBackend::pso_moe_down_q6_k_},
-			{"moe_down_weighted_reduce_iq4_nl", &MetalBackend::pso_moe_down_iq4_nl_},
-			{"moe_down_weighted_reduce_mlx_q4_g32",  &MetalBackend::pso_moe_down_mlx_q4_g32_},
-			{"moe_down_weighted_reduce_mlx_q4_g64",  &MetalBackend::pso_moe_down_mlx_q4_g64_},
-			{"moe_down_weighted_reduce_mlx_q4_g128", &MetalBackend::pso_moe_down_mlx_q4_g128_},
-			{"moe_down_weighted_reduce_mlx_q8_g32",  &MetalBackend::pso_moe_down_mlx_q8_g32_},
-			{"moe_down_weighted_reduce_mlx_q8_g64",  &MetalBackend::pso_moe_down_mlx_q8_g64_},
-			{"moe_down_weighted_reduce_mlx_q8_g128", &MetalBackend::pso_moe_down_mlx_q8_g128_},
-			{"shared_expert_gate_add",        &MetalBackend::pso_shexp_gate_add_},
-			{"mhc_broadcast_embed",           &MetalBackend::pso_mhc_broadcast_},
-			{"mhc_rmsnorm",                   &MetalBackend::pso_mhc_rmsnorm_},
-			{"mhc_split_scale_silu",          &MetalBackend::pso_mhc_split_silu_},
-			{"mhc_mix_gated",                 &MetalBackend::pso_mhc_mix_gated_},
-			{"mhc_post_combine",              &MetalBackend::pso_mhc_combine_},
-			{"mhc_mean_collapse",             &MetalBackend::pso_mhc_mean_collapse_},
-			{"qsa_write_raw_k",               &MetalBackend::pso_qsa_write_raw_},
-			{"qsa_pool_keys",                 &MetalBackend::pso_qsa_pool_},
-			{"qsa_select_blocks",             &MetalBackend::pso_qsa_select_},
-			{"gqa_attention_sparse",          &MetalBackend::pso_gqa_attn_sparse_},
-			{"ple_gate_value",                &MetalBackend::pso_ple_gate_value_},
-			{"ple_dilated_conv1d_silu",       &MetalBackend::pso_ple_conv1d_},
-			{"ple_add_residual",              &MetalBackend::pso_ple_add_res_},
-			{"rope_apply_batched",            &MetalBackend::pso_rope_batched_},
-			{"deltanet_conv1d_silu_batched",  &MetalBackend::pso_conv1d_batched_},
+			{"rmsnorm",                          &MetalBackend::pso_rmsnorm_},
+			{"split_q_gate",                     &MetalBackend::pso_split_q_},
+			{"rope_apply",                       &MetalBackend::pso_rope_},
+			{"kv_cache_write",                   &MetalBackend::pso_kv_write_},
+			{"gqa_attention",                    &MetalBackend::pso_gqa_attn_},
+			{"swiglu_mul",                       &MetalBackend::pso_swiglu_},
+			{"add_residual",                     &MetalBackend::pso_add_res_},
+			{"zero_f32",                         &MetalBackend::pso_zero_f32_},
+			{"concat_2d",                        &MetalBackend::pso_concat_2d_},
+			{"deltanet_conv1d_silu",             &MetalBackend::pso_conv1d_},
+			{"deltanet_recurrence_norm",         &MetalBackend::pso_deltanet_},
+			{"pack_fp32_to_fp16",                &MetalBackend::pso_pack_f16_},
+			{"unpack_fp16_to_fp32",              &MetalBackend::pso_unpack_f16_},
+			{"add_fp16_to_fp32",                 &MetalBackend::pso_add_f16_},
+			{"moe_router_topk",                  &MetalBackend::pso_moe_router_},
+			{"shared_expert_gate_add",           &MetalBackend::pso_shexp_gate_add_},
+			{"mhc_broadcast_embed",              &MetalBackend::pso_mhc_broadcast_},
+			{"mhc_rmsnorm",                      &MetalBackend::pso_mhc_rmsnorm_},
+			{"mhc_split_scale_silu",             &MetalBackend::pso_mhc_split_silu_},
+			{"mhc_mix_gated",                    &MetalBackend::pso_mhc_mix_gated_},
+			{"mhc_post_combine",                 &MetalBackend::pso_mhc_combine_},
+			{"mhc_mean_collapse",                &MetalBackend::pso_mhc_mean_collapse_},
+			{"qsa_write_raw_k",                  &MetalBackend::pso_qsa_write_raw_},
+			{"qsa_pool_keys",                    &MetalBackend::pso_qsa_pool_},
+			{"qsa_select_blocks",                &MetalBackend::pso_qsa_select_},
+			{"gqa_attention_sparse",             &MetalBackend::pso_gqa_attn_sparse_},
+			{"ple_gate_value",                   &MetalBackend::pso_ple_gate_value_},
+			{"ple_dilated_conv1d_silu",          &MetalBackend::pso_ple_conv1d_},
+			{"ple_add_residual",                 &MetalBackend::pso_ple_add_res_},
+			{"rope_apply_batched",               &MetalBackend::pso_rope_batched_},
+			{"deltanet_conv1d_silu_batched",     &MetalBackend::pso_conv1d_batched_},
 			{"deltanet_recurrence_norm_batched", &MetalBackend::pso_deltanet_batched_},
-			{"kv_cache_write_paged",          &MetalBackend::pso_kv_write_paged_},
-			{"gqa_attention_paged",           &MetalBackend::pso_gqa_paged_},
-			{"gqa_attention_paged_splitk",    &MetalBackend::pso_gqa_paged_splitk_},
-			{"gqa_splitk_reduce",             &MetalBackend::pso_gqa_splitk_reduce_},
+			{"kv_cache_write_paged",             &MetalBackend::pso_kv_write_paged_},
+			{"gqa_attention_paged",              &MetalBackend::pso_gqa_paged_},
+			{"gqa_attention_paged_splitk",       &MetalBackend::pso_gqa_paged_splitk_},
+			{"gqa_splitk_reduce",                &MetalBackend::pso_gqa_splitk_reduce_},
 		};
 		return kTable;
 	}
@@ -2178,8 +2218,10 @@ private:
 						     p.c_str());
 					return -ENOENT;
 				}
-				src = inline_metal_params_if_needed(src, p);
-				rc = compile_msl_source(src, p);
+				std::string expanded;
+				rc = inline_local_metal_includes(src, p, expanded);
+				if (rc == 0)
+					rc = compile_msl_source(expanded, p);
 			}
 			if (rc != 0)
 				return rc;
@@ -2218,11 +2260,18 @@ private:
 			}
 		}
 
+		rc = quant_reg_.init_pipelines(device_, library_);
+		if (rc != 0) {
+			release_pipelines();
+			return rc;
+		}
+
 		return 0;
 	}
 
 	void release_pipelines()
 	{
+		quant_reg_.release_pipelines();
 		for (const auto &spec : pso_table())
 			release_pso(this->*(spec.slot));
 	}
@@ -2258,25 +2307,59 @@ private:
 
 	int upload_matrix_weight(const TensorView &tv, MetalWeight &out)
 	{
-		const size_t row_bytes = ggml_row_nbytes(tv.type, tv.dims[0]);
-		const size_t total_bytes = static_cast<size_t>(tv.dims[1]) * row_bytes;
-		if (row_bytes == 0u || total_bytes == 0u)
+		out.release();
+		if (tv.ndims < 2u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
-		const uint8_t *src_ptr = nullptr;
-		size_t src_bytes = 0u;
-		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+
+		WeightBundle wb{};
+		int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
 		if (rc != 0)
 			return rc;
-		if (!src_ptr || total_bytes > src_bytes)
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
-		id<MTLBuffer> buf = upload_raw_buf(src_ptr, total_bytes);
-		if (buf == nil)
-			return -ENOMEM;
-		out.buf       = buf;
-		out.type      = tv.type;
-		out.K         = static_cast<uint32_t>(tv.dims[0]);
-		out.R         = static_cast<uint32_t>(tv.dims[1]);
-		out.row_bytes = static_cast<uint32_t>(row_bytes);
+
+		out.format     = wb.format;
+		out.type       = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+		out.n_planes   = wb.n_planes;
+		out.bits       = wb.bits;
+		out.group_size = wb.group_size;
+		out.K          = static_cast<uint32_t>(tv.dims[0]);
+		out.R          = static_cast<uint32_t>(tv.dims[1]);
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t total_bytes = 0u;
+			if (pl.row_bytes == 0u || !pl.data ||
+			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &total_bytes) ||
+			    total_bytes == 0u ||
+			    total_bytes > pl.nbytes ||
+			    total_bytes > std::numeric_limits<size_t>::max()) {
+				out.release();
+				return -EINVAL;
+			}
+			if (wb.format == WeightFormat::MlxAffine) {
+				const size_t eb = plane_dtype_bytes(pl.dtype);
+				if (eb == 0u || (pl.row_bytes % eb) != 0u) {
+					out.release();
+					return -EINVAL;
+				}
+			}
+			id<MTLBuffer> buf = upload_raw_buf(pl.data, static_cast<size_t>(total_bytes));
+			if (buf == nil) {
+				out.release();
+				return -ENOMEM;
+			}
+			out.bufs[p]         = buf;
+			out.plane_dtypes[p] = pl.dtype;
+			out.row_bytes[p]    = pl.row_bytes;
+		}
+
+		if (!quant_reg_.supports_weight(out)) {
+			out.release();
+			return -ENOTSUP;
+		}
 		return 0;
 	}
 
@@ -2286,37 +2369,82 @@ private:
 				     MetalWeight &out_a,
 				     MetalWeight &out_b)
 	{
-		const size_t row_bytes = ggml_row_nbytes(tv.type, tv.dims[0]);
-		const size_t bytes_a = static_cast<size_t>(rows_a) * row_bytes;
-		const size_t bytes_b = static_cast<size_t>(rows_b) * row_bytes;
-		if (row_bytes == 0u || bytes_a == 0u || bytes_b == 0u)
+		out_a.release();
+		out_b.release();
+		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
 			return -EINVAL;
-		const uint8_t *src_ptr = nullptr;
-		size_t src_bytes = 0u;
-		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+
+		WeightBundle wb{};
+		int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
 		if (rc != 0)
 			return rc;
-		if (!src_ptr || bytes_a + bytes_b > src_bytes)
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
-		id<MTLBuffer> buf_a = upload_raw_buf(src_ptr, bytes_a);
-		if (buf_a == nil)
-			return -ENOMEM;
-		id<MTLBuffer> buf_b = upload_raw_buf(src_ptr + bytes_a, bytes_b);
-		if (buf_b == nil) {
-			[buf_a release];
-			return -ENOMEM;
-		}
-		out_a.buf       = buf_a;
-		out_a.type      = tv.type;
-		out_a.K         = static_cast<uint32_t>(tv.dims[0]);
-		out_a.R         = rows_a;
-		out_a.row_bytes = static_cast<uint32_t>(row_bytes);
 
-		out_b.buf       = buf_b;
-		out_b.type      = tv.type;
-		out_b.K         = static_cast<uint32_t>(tv.dims[0]);
-		out_b.R         = rows_b;
-		out_b.row_bytes = static_cast<uint32_t>(row_bytes);
+		auto init_meta = [&](MetalWeight &dst, uint32_t rows) {
+			dst.format     = wb.format;
+			dst.type       = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+			dst.n_planes   = wb.n_planes;
+			dst.bits       = wb.bits;
+			dst.group_size = wb.group_size;
+			dst.K          = static_cast<uint32_t>(tv.dims[0]);
+			dst.R          = rows;
+		};
+		init_meta(out_a, rows_a);
+		init_meta(out_b, rows_b);
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t bytes_a = 0u, bytes_b = 0u, total_bytes = 0u;
+			if (pl.row_bytes == 0u || !pl.data ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(rows_a), static_cast<uint64_t>(pl.row_bytes), &bytes_a) ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(rows_b), static_cast<uint64_t>(pl.row_bytes), &bytes_b) ||
+			    __builtin_add_overflow(bytes_a, bytes_b, &total_bytes) ||
+			    bytes_a == 0u || bytes_b == 0u ||
+			    total_bytes > pl.nbytes ||
+			    total_bytes > std::numeric_limits<size_t>::max()) {
+				out_a.release();
+				out_b.release();
+				return -EINVAL;
+			}
+			if (wb.format == WeightFormat::MlxAffine) {
+				const size_t eb = plane_dtype_bytes(pl.dtype);
+				if (eb == 0u || (pl.row_bytes % eb) != 0u) {
+					out_a.release();
+					out_b.release();
+					return -EINVAL;
+				}
+			}
+			id<MTLBuffer> buf_a = upload_raw_buf(pl.data, static_cast<size_t>(bytes_a));
+			if (buf_a == nil) {
+				out_a.release();
+				out_b.release();
+				return -ENOMEM;
+			}
+			id<MTLBuffer> buf_b = upload_raw_buf(pl.data + static_cast<size_t>(bytes_a),
+							     static_cast<size_t>(bytes_b));
+			if (buf_b == nil) {
+				[buf_a release];
+				out_a.release();
+				out_b.release();
+				return -ENOMEM;
+			}
+			out_a.bufs[p]         = buf_a;
+			out_a.plane_dtypes[p] = pl.dtype;
+			out_a.row_bytes[p]    = pl.row_bytes;
+
+			out_b.bufs[p]         = buf_b;
+			out_b.plane_dtypes[p] = pl.dtype;
+			out_b.row_bytes[p]    = pl.row_bytes;
+		}
+
+		if (!quant_reg_.supports_weight(out_a) || !quant_reg_.supports_weight(out_b)) {
+			out_a.release();
+			out_b.release();
+			return -ENOTSUP;
+		}
 		return 0;
 	}
 
@@ -2325,39 +2453,90 @@ private:
 				uint32_t exp_end,
 				MetalExpertWeight &out)
 	{
-		const size_t row_bytes = ggml_row_nbytes(tv.type, tv.dims[0]);
-		if (row_bytes == 0u)
+		out.release();
+		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u ||
+		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
+		    tv.dims[2] > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
-		const size_t exp_bytes = static_cast<size_t>(tv.dims[1]) * row_bytes;
+
 		const uint32_t total_exps = static_cast<uint32_t>(tv.dims[2]);
-		if (exp_start > exp_end || exp_end > total_exps || exp_bytes == 0u)
+		if (exp_start > exp_end || exp_end > total_exps)
 			return -EINVAL;
 
-		out.type          = tv.type;
-		out.K             = static_cast<uint32_t>(tv.dims[0]);
-		out.R             = static_cast<uint32_t>(tv.dims[1]);
-		out.row_bytes     = static_cast<uint32_t>(row_bytes);
-		out.n_experts     = exp_end - exp_start;
-		out.expert_stride = static_cast<uint64_t>(exp_bytes);
-
-		if (out.n_experts == 0u) {
-			out.buf = nil;
+		const uint32_t n_local = exp_end - exp_start;
+		if (n_local == 0u) {
+			out.format     = tv.format;
+			out.type       = tv.type;
+			out.bits       = tv.bundle.bits;
+			out.group_size = tv.bundle.group_size;
+			out.K          = static_cast<uint32_t>(tv.dims[0]);
+			out.R          = static_cast<uint32_t>(tv.dims[1]);
+			out.n_experts  = 0u;
 			return 0;
 		}
-		const uint8_t *src_ptr = nullptr;
-		size_t src_bytes = 0u;
-		int rc = materialize_tensor_view(active_store_, tv, upload_scratch_, &src_ptr, &src_bytes);
+
+		WeightBundle wb{};
+		int rc = active_store_->materialize_bundle(tv, plane_scratch_, wb, nullptr);
 		if (rc != 0)
 			return rc;
-		const size_t slice_bytes = static_cast<size_t>(out.n_experts) * exp_bytes;
-		const size_t byte_off    = static_cast<size_t>(exp_start) * exp_bytes;
-		if (!src_ptr || byte_off > src_bytes || slice_bytes > src_bytes - byte_off)
+		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
 			return -EINVAL;
 
-		id<MTLBuffer> buf = upload_raw_buf(src_ptr + byte_off, slice_bytes);
-		if (buf == nil)
-			return -ENOMEM;
-		out.buf = buf;
+		out.format     = wb.format;
+		out.type       = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
+		out.n_planes   = wb.n_planes;
+		out.bits       = wb.bits;
+		out.group_size = wb.group_size;
+		out.K          = static_cast<uint32_t>(tv.dims[0]);
+		out.R          = static_cast<uint32_t>(tv.dims[1]);
+		out.n_experts  = n_local;
+
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			const WeightPlane &pl = wb.planes[p];
+			uint64_t min_exp_bytes = 0u;
+			if (pl.row_bytes == 0u || !pl.data ||
+			    __builtin_mul_overflow(tv.dims[1], static_cast<uint64_t>(pl.row_bytes), &min_exp_bytes) ||
+			    min_exp_bytes == 0u) {
+				out.release();
+				return -EINVAL;
+			}
+			const uint64_t exp_stride = (pl.expert_stride > 0u) ? pl.expert_stride : min_exp_bytes;
+			uint64_t byte_off = 0u, slice_bytes = 0u;
+			if (exp_stride < min_exp_bytes ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(exp_start), exp_stride, &byte_off) ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(n_local), exp_stride, &slice_bytes) ||
+			    slice_bytes == 0u ||
+			    byte_off > pl.nbytes ||
+			    slice_bytes > pl.nbytes - byte_off ||
+			    byte_off > std::numeric_limits<size_t>::max() ||
+			    slice_bytes > std::numeric_limits<size_t>::max()) {
+				out.release();
+				return -EINVAL;
+			}
+			if (wb.format == WeightFormat::MlxAffine) {
+				const size_t eb = plane_dtype_bytes(pl.dtype);
+				if (eb == 0u || (pl.row_bytes % eb) != 0u || (exp_stride % eb) != 0u) {
+					out.release();
+					return -EINVAL;
+				}
+			}
+			id<MTLBuffer> buf = upload_raw_buf(pl.data + static_cast<size_t>(byte_off),
+							   static_cast<size_t>(slice_bytes));
+			if (buf == nil) {
+				out.release();
+				return -ENOMEM;
+			}
+			out.bufs[p]          = buf;
+			out.plane_dtypes[p]  = pl.dtype;
+			out.row_bytes[p]     = pl.row_bytes;
+			out.expert_stride[p] = exp_stride;
+		}
+
+		if (!quant_reg_.supports_expert_weight(out)) {
+			out.release();
+			return -ENOTSUP;
+		}
 		return 0;
 	}
 
@@ -2378,22 +2557,12 @@ private:
 
 	void release_weight(MetalWeight &w)
 	{
-		release_buf(w.buf);
-		w.type      = GgmlType::Unknown;
-		w.K         = 0u;
-		w.R         = 0u;
-		w.row_bytes = 0u;
+		w.release();
 	}
 
 	void release_expert_weight(MetalExpertWeight &w)
 	{
-		release_buf(w.buf);
-		w.type          = GgmlType::Unknown;
-		w.K             = 0u;
-		w.R             = 0u;
-		w.row_bytes     = 0u;
-		w.n_experts     = 0u;
-		w.expert_stride = 0u;
+		w.release();
 	}
 
 	void release_mhc_weights(MetalMhcWeights &m)
@@ -3030,6 +3199,8 @@ private:
 			if ((rc = upload_expert_slice(*m.gate_exps, m.exp_start, m.exp_end, lw.ffn_gate_exps)) != 0 ||
 			    (rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end, lw.ffn_up_exps)) != 0)
 				return rc;
+			if (m.exp_end > m.exp_start && lw.ffn_gate_exps.format != lw.ffn_up_exps.format)
+				return -ENOTSUP;
 			lw.moe_fused_gate_up = false;
 		}
 		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)
@@ -3278,78 +3449,6 @@ private:
 	       threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
 	}
 
-	id<MTLComputePipelineState> matmul_pso_for(GgmlType type) const
-	{
-		switch (type) {
-		case GgmlType::F32:    return pso_matmul_f32_;
-		case GgmlType::F16:    return pso_matmul_f16_;
-		case GgmlType::BF16:   return pso_matmul_bf16_;
-		case GgmlType::Q4_0:   return pso_matmul_q4_0_;
-		case GgmlType::Q5_0:   return pso_matmul_q5_0_;
-		case GgmlType::Q5_1:   return pso_matmul_q5_1_;
-		case GgmlType::Q8_0:   return pso_matmul_q8_0_;
-		case GgmlType::Q4_K:   return pso_matmul_q4_k_;
-		case GgmlType::Q5_K:   return pso_matmul_q5_k_;
-		case GgmlType::Q6_K:   return pso_matmul_q6_k_;
-		case GgmlType::IQ4_NL:      return pso_matmul_iq4_nl_;
-		case GgmlType::MLX_Q4_G32:  return pso_matmul_mlx_q4_g32_;
-		case GgmlType::MLX_Q4_G64:  return pso_matmul_mlx_q4_g64_;
-		case GgmlType::MLX_Q4_G128: return pso_matmul_mlx_q4_g128_;
-		case GgmlType::MLX_Q8_G32:  return pso_matmul_mlx_q8_g32_;
-		case GgmlType::MLX_Q8_G64:  return pso_matmul_mlx_q8_g64_;
-		case GgmlType::MLX_Q8_G128: return pso_matmul_mlx_q8_g128_;
-		default:                    return nil;
-		}
-	}
-
-	id<MTLComputePipelineState> moe_gate_up_pso_for(GgmlType type) const
-	{
-		switch (type) {
-		case GgmlType::F32:         return pso_moe_gu_f32_;
-		case GgmlType::F16:         return pso_moe_gu_f16_;
-		case GgmlType::BF16:        return pso_moe_gu_bf16_;
-		case GgmlType::Q4_0:        return pso_moe_gu_q4_0_;
-		case GgmlType::Q5_0:        return pso_moe_gu_q5_0_;
-		case GgmlType::Q5_1:        return pso_moe_gu_q5_1_;
-		case GgmlType::Q8_0:        return pso_moe_gu_q8_0_;
-		case GgmlType::Q4_K:        return pso_moe_gu_q4_k_;
-		case GgmlType::Q5_K:        return pso_moe_gu_q5_k_;
-		case GgmlType::Q6_K:        return pso_moe_gu_q6_k_;
-		case GgmlType::IQ4_NL:      return pso_moe_gu_iq4_nl_;
-		case GgmlType::MLX_Q4_G32:  return pso_moe_gu_mlx_q4_g32_;
-		case GgmlType::MLX_Q4_G64:  return pso_moe_gu_mlx_q4_g64_;
-		case GgmlType::MLX_Q4_G128: return pso_moe_gu_mlx_q4_g128_;
-		case GgmlType::MLX_Q8_G32:  return pso_moe_gu_mlx_q8_g32_;
-		case GgmlType::MLX_Q8_G64:  return pso_moe_gu_mlx_q8_g64_;
-		case GgmlType::MLX_Q8_G128: return pso_moe_gu_mlx_q8_g128_;
-		default:                    return nil;
-		}
-	}
-
-	id<MTLComputePipelineState> moe_down_pso_for(GgmlType type) const
-	{
-		switch (type) {
-		case GgmlType::F32:         return pso_moe_down_f32_;
-		case GgmlType::F16:         return pso_moe_down_f16_;
-		case GgmlType::BF16:        return pso_moe_down_bf16_;
-		case GgmlType::Q4_0:        return pso_moe_down_q4_0_;
-		case GgmlType::Q5_0:        return pso_moe_down_q5_0_;
-		case GgmlType::Q5_1:        return pso_moe_down_q5_1_;
-		case GgmlType::Q8_0:        return pso_moe_down_q8_0_;
-		case GgmlType::Q4_K:        return pso_moe_down_q4_k_;
-		case GgmlType::Q5_K:        return pso_moe_down_q5_k_;
-		case GgmlType::Q6_K:        return pso_moe_down_q6_k_;
-		case GgmlType::IQ4_NL:      return pso_moe_down_iq4_nl_;
-		case GgmlType::MLX_Q4_G32:  return pso_moe_down_mlx_q4_g32_;
-		case GgmlType::MLX_Q4_G64:  return pso_moe_down_mlx_q4_g64_;
-		case GgmlType::MLX_Q4_G128: return pso_moe_down_mlx_q4_g128_;
-		case GgmlType::MLX_Q8_G32:  return pso_moe_down_mlx_q8_g32_;
-		case GgmlType::MLX_Q8_G64:  return pso_moe_down_mlx_q8_g64_;
-		case GgmlType::MLX_Q8_G128: return pso_moe_down_mlx_q8_g128_;
-		default:                    return nil;
-		}
-	}
-
 	void encode_rmsnorm(id<MTLComputeCommandEncoder> enc,
 			    id<MTLBuffer> x,
 			    uint32_t x_elem_offset,
@@ -3386,27 +3485,14 @@ private:
 			   id<MTLBuffer> y,
 			   size_t x_byte_offset = 0u) const
 	{
-		if (n_tokens == 0u || w.R == 0u || w.K == 0u)
-			return;
-		id<MTLComputePipelineState> pso = matmul_pso_for(w.type);
-		MatmulParams p{};
-		p.n_tokens  = n_tokens;
-		p.K         = w.K;
-		p.R         = w.R;
-		p.row_bytes = w.row_bytes;
-		p.has_bias  = (bias != nil) ? 1u : 0u;
-
-		[enc setComputePipelineState:pso];
-		[enc setBuffer:x offset:static_cast<NSUInteger>(x_byte_offset) atIndex:0];
-		[enc setBuffer:w.buf offset:0 atIndex:1];
-		[enc setBuffer:(bias != nil ? bias : dummy_buf_) offset:0 atIndex:2];
-		[enc setBuffer:y offset:0 atIndex:3];
-		[enc setBytes:&p length:sizeof(p) atIndex:4];
-
-		const uint32_t row_tgs = (w.R + 3u) / 4u;
-		const uint32_t tok_tgs = (n_tokens + 3u) / 4u;
-		[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		int rc = quant_reg_.encode_matmul(enc, x, x_byte_offset, n_tokens, w,
+						  bias, dummy_buf_, y);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_matmul failed (rc=%d, fmt=%u, type=%u)\n",
+				     rc, static_cast<unsigned>(w.format), static_cast<unsigned>(w.type));
+			pending_error_ = true;
+		}
 	}
 
 	void encode_add_residual(id<MTLComputeCommandEncoder> enc,
@@ -3482,7 +3568,7 @@ private:
 			dispatch_1d(enc, pso_mhc_split_silu_, n_tokens * (hc.low_rank + cfg_.hc_mult));
 		} else {
 			encode_matmul(enc, mhc_xn_buf_, n_tokens, hc.down, nil, mhc_lo_buf_);
-			const bool has_inj = (inject_out != nil && hc.inject.buf != nil);
+			const bool has_inj = (inject_out != nil && hc.inject.valid());
 			if (has_inj)
 				encode_matmul(enc, mhc_xn_buf_, n_tokens, hc.inject, nil, inject_out);
 
@@ -4392,7 +4478,7 @@ private:
 				      uint32_t n_tokens,
 				      id<MTLBuffer> out_buf) const
 	{
-		if (lw.exp_end <= lw.exp_start || lw.ffn_down_exps.buf == nil) {
+		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid()) {
 			encode_zero_f32(enc, out_buf, n_tokens * cfg_.d_model);
 			return;
 		}
@@ -4401,74 +4487,31 @@ private:
 		const uint32_t d_ff_exp = cfg_.d_ff_expert;
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
-		{
-			id<MTLBuffer> g_buf = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.buf : lw.ffn_gate_exps.buf;
-			id<MTLBuffer> u_buf = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.buf : lw.ffn_up_exps.buf;
-			const GgmlType g_type = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.type : lw.ffn_gate_exps.type;
-			const GgmlType u_type = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.type : lw.ffn_up_exps.type;
-
-			MoeGateUpParams gp{};
-			gp.gate_exp_stride = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.expert_stride
-								  : lw.ffn_gate_exps.expert_stride;
-			gp.up_exp_stride   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.expert_stride
-								  : lw.ffn_up_exps.expert_stride;
-			gp.up_base_offset  = lw.moe_fused_gate_up
-					     ? (static_cast<uint64_t>(d_ff_exp) * lw.ffn_gate_up_exps.row_bytes)
-					     : 0u;
-			gp.n_tokens        = n_tokens;
-			gp.top_k           = top_k;
-			gp.d_model         = cfg_.d_model;
-			gp.d_ff_exp        = d_ff_exp;
-			gp.gate_row_bytes  = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.row_bytes
-								  : lw.ffn_gate_exps.row_bytes;
-			gp.up_row_bytes    = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps.row_bytes
-								  : lw.ffn_up_exps.row_bytes;
-			gp.exp_start       = lw.exp_start;
-			gp.exp_end         = lw.exp_end;
-			gp.gate_type       = static_cast<uint32_t>(g_type);
-			gp.up_type         = static_cast<uint32_t>(u_type);
-
-			id<MTLComputePipelineState> pso = (g_type == u_type)
-							  ? moe_gate_up_pso_for(g_type)
-							  : pso_moe_gu_generic_;
-			[enc setComputePipelineState:pso];
-			[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
-			[enc setBuffer:g_buf offset:0 atIndex:1];
-			[enc setBuffer:u_buf offset:0 atIndex:2];
-			[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:3];
-			[enc setBuffer:moe_act_buf_ offset:0 atIndex:4];
-			[enc setBytes:&gp length:sizeof(gp) atIndex:5];
-
-			const uint32_t row_tgs = (d_ff_exp + 3u) / 4u;
-			[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens * top_k, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+		int rc = quant_reg_.encode_moe_gate_up(enc, x_norm_buf_, gate_w, up_w,
+						       lw.moe_fused_gate_up,
+						       moe_exp_ids_buf_, moe_act_buf_,
+						       n_tokens, top_k, cfg_.d_model, d_ff_exp,
+						       lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_moe_gate_up failed (rc=%d, fmt=%u)\n",
+				     rc, static_cast<unsigned>(gate_w.format));
+			pending_error_ = true;
+			return;
 		}
 
 		/* 2. Single-pass down projection + weighted reduction over active local experts */
-		{
-			MoeDownParams dp{};
-			dp.down_exp_stride = lw.ffn_down_exps.expert_stride;
-			dp.n_tokens        = n_tokens;
-			dp.top_k           = top_k;
-			dp.d_ff_exp        = d_ff_exp;
-			dp.d_model         = cfg_.d_model;
-			dp.down_row_bytes  = lw.ffn_down_exps.row_bytes;
-			dp.exp_start       = lw.exp_start;
-			dp.exp_end         = lw.exp_end;
-			dp.pad             = 0u;
-
-			id<MTLComputePipelineState> pso = moe_down_pso_for(lw.ffn_down_exps.type);
-			[enc setComputePipelineState:pso];
-			[enc setBuffer:moe_act_buf_ offset:0 atIndex:0];
-			[enc setBuffer:lw.ffn_down_exps.buf offset:0 atIndex:1];
-			[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:2];
-			[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:3];
-			[enc setBuffer:out_buf offset:0 atIndex:4];
-			[enc setBytes:&dp length:sizeof(dp) atIndex:5];
-
-			const uint32_t row_tgs = (cfg_.d_model + 3u) / 4u;
-			[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		rc = quant_reg_.encode_moe_down(enc, moe_act_buf_, lw.ffn_down_exps,
+						moe_exp_ids_buf_, moe_exp_weights_buf_, out_buf,
+						n_tokens, top_k, d_ff_exp, cfg_.d_model,
+						lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
+				     rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			pending_error_ = true;
 		}
 	}
 
@@ -4993,89 +5036,39 @@ private:
 	/* Member fields                                                      */
 	/* ------------------------------------------------------------------ */
 
-	cinder_metal_ctx_t  *mctx_         = nullptr;
-	bool                 owns_mctx_    = false;
-	std::string          device_name_;
-	const ModelStore    *active_store_ = nullptr;
-	std::vector<uint8_t> upload_scratch_;
+	cinder_metal_ctx_t               *mctx_         = nullptr;
+	bool                              owns_mctx_    = false;
+	std::string                       device_name_;
+	const ModelStore                 *active_store_ = nullptr;
+	std::vector<uint8_t>              upload_scratch_;
+	std::vector<std::vector<uint8_t>> plane_scratch_;
 
 	id<MTLDevice>                     device_        = nil;
 	id<MTLCommandQueue>               queue_         = nil;
 	id<MTLLibrary>                    library_       = nil;
 	std::vector<id<MTLCommandBuffer>> pending_cbs_;
-	bool                              pending_error_ = false;
+	mutable bool                      pending_error_ = false;
 	id<MTLBuffer>                     dummy_buf_     = nil;
 
-	/* Compiled compute pipelines */
-	id<MTLComputePipelineState> pso_embed_         = nil;
-	id<MTLComputePipelineState> pso_rmsnorm_       = nil;
-	id<MTLComputePipelineState> pso_matmul_f32_    = nil;
-	id<MTLComputePipelineState> pso_matmul_f16_    = nil;
-	id<MTLComputePipelineState> pso_matmul_bf16_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q4_0_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q5_0_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q5_1_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q8_0_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q4_k_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q5_k_   = nil;
-	id<MTLComputePipelineState> pso_matmul_q6_k_   = nil;
-	id<MTLComputePipelineState> pso_matmul_iq4_nl_      = nil;
-	id<MTLComputePipelineState> pso_matmul_mlx_q4_g32_  = nil;
-	id<MTLComputePipelineState> pso_matmul_mlx_q4_g64_  = nil;
-	id<MTLComputePipelineState> pso_matmul_mlx_q4_g128_ = nil;
-	id<MTLComputePipelineState> pso_matmul_mlx_q8_g32_  = nil;
-	id<MTLComputePipelineState> pso_matmul_mlx_q8_g64_  = nil;
-	id<MTLComputePipelineState> pso_matmul_mlx_q8_g128_ = nil;
-	id<MTLComputePipelineState> pso_split_q_       = nil;
-	id<MTLComputePipelineState> pso_rope_          = nil;
-	id<MTLComputePipelineState> pso_kv_write_      = nil;
-	id<MTLComputePipelineState> pso_gqa_attn_      = nil;
-	id<MTLComputePipelineState> pso_swiglu_        = nil;
-	id<MTLComputePipelineState> pso_add_res_       = nil;
-	id<MTLComputePipelineState> pso_zero_f32_      = nil;
-	id<MTLComputePipelineState> pso_concat_2d_     = nil;
-	id<MTLComputePipelineState> pso_conv1d_        = nil;
-	id<MTLComputePipelineState> pso_deltanet_      = nil;
-	id<MTLComputePipelineState> pso_pack_f16_      = nil;
-	id<MTLComputePipelineState> pso_unpack_f16_    = nil;
-	id<MTLComputePipelineState> pso_add_f16_       = nil;
+	/* Quantization operator registry (GGML 1-plane + MLX Affine 3-plane) */
+	MetalQuantRegistry                quant_reg_;
 
+	/* Format-agnostic core compute pipelines */
+	id<MTLComputePipelineState> pso_rmsnorm_          = nil;
+	id<MTLComputePipelineState> pso_split_q_          = nil;
+	id<MTLComputePipelineState> pso_rope_             = nil;
+	id<MTLComputePipelineState> pso_kv_write_         = nil;
+	id<MTLComputePipelineState> pso_gqa_attn_         = nil;
+	id<MTLComputePipelineState> pso_swiglu_           = nil;
+	id<MTLComputePipelineState> pso_add_res_          = nil;
+	id<MTLComputePipelineState> pso_zero_f32_         = nil;
+	id<MTLComputePipelineState> pso_concat_2d_        = nil;
+	id<MTLComputePipelineState> pso_conv1d_           = nil;
+	id<MTLComputePipelineState> pso_deltanet_         = nil;
+	id<MTLComputePipelineState> pso_pack_f16_         = nil;
+	id<MTLComputePipelineState> pso_unpack_f16_       = nil;
+	id<MTLComputePipelineState> pso_add_f16_          = nil;
 	id<MTLComputePipelineState> pso_moe_router_       = nil;
-	id<MTLComputePipelineState> pso_moe_gu_f32_       = nil;
-	id<MTLComputePipelineState> pso_moe_gu_f16_       = nil;
-	id<MTLComputePipelineState> pso_moe_gu_bf16_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q4_0_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q5_0_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q5_1_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q8_0_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q4_k_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q5_k_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_q6_k_      = nil;
-	id<MTLComputePipelineState> pso_moe_gu_iq4_nl_       = nil;
-	id<MTLComputePipelineState> pso_moe_gu_mlx_q4_g32_   = nil;
-	id<MTLComputePipelineState> pso_moe_gu_mlx_q4_g64_   = nil;
-	id<MTLComputePipelineState> pso_moe_gu_mlx_q4_g128_  = nil;
-	id<MTLComputePipelineState> pso_moe_gu_mlx_q8_g32_   = nil;
-	id<MTLComputePipelineState> pso_moe_gu_mlx_q8_g64_   = nil;
-	id<MTLComputePipelineState> pso_moe_gu_mlx_q8_g128_  = nil;
-	id<MTLComputePipelineState> pso_moe_gu_generic_      = nil;
-	id<MTLComputePipelineState> pso_moe_down_f32_     = nil;
-	id<MTLComputePipelineState> pso_moe_down_f16_     = nil;
-	id<MTLComputePipelineState> pso_moe_down_bf16_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q4_0_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q5_0_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q5_1_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q8_0_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q4_k_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q5_k_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_q6_k_    = nil;
-	id<MTLComputePipelineState> pso_moe_down_iq4_nl_      = nil;
-	id<MTLComputePipelineState> pso_moe_down_mlx_q4_g32_  = nil;
-	id<MTLComputePipelineState> pso_moe_down_mlx_q4_g64_  = nil;
-	id<MTLComputePipelineState> pso_moe_down_mlx_q4_g128_ = nil;
-	id<MTLComputePipelineState> pso_moe_down_mlx_q8_g32_  = nil;
-	id<MTLComputePipelineState> pso_moe_down_mlx_q8_g64_  = nil;
-	id<MTLComputePipelineState> pso_moe_down_mlx_q8_g128_ = nil;
 	id<MTLComputePipelineState> pso_shexp_gate_add_   = nil;
 
 	id<MTLComputePipelineState> pso_mhc_broadcast_      = nil;
