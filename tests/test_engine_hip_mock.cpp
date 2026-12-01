@@ -898,10 +898,31 @@ void test_hip_quant_registry()
 	CHECK(std::strcmp(reg.find(WeightFormat::MlxAffine)->name, "mlx_affine") == 0);
 	CHECK(reg.find(WeightFormat::Unknown) == nullptr);
 
-	/* Mid-load failure must reset all handles cleanly */
+	/* Mid-load failure must reset all handles cleanly (proving partial GGML handles were cleared) */
+	auto fake_ptr = [](uintptr_t v) -> void * { return reinterpret_cast<void *>(v); };
+	LaunchCapture cap;
+	int dummy_sentinel = 0;
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.dummy_buf     = &dummy_sentinel;
+	lc.launch_kernel = capture_launch;
+
 	MockLoader fail_loader;
 	fail_loader.fail_at = 40;
 	CHECK(reg.load_functions(&fail_loader, mock_get_fn) == -ENOENT);
+	cap.loader = &fail_loader;
+	{
+		HipWeight gg_w{};
+		gg_w.format       = WeightFormat::GgmlBlock;
+		gg_w.type         = GgmlType::F32;
+		gg_w.n_planes     = 1u;
+		gg_w.bufs[0]      = fake_ptr(0x100u);
+		gg_w.row_bytes[0] = 128u * 4u;
+		gg_w.K            = 128u;
+		gg_w.R            = 16u;
+		CHECK(reg.launch_embed(lc, gg_w, nullptr, fake_ptr(0x200u), 1u, 128u, 0) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
+	}
 
 	/* Full load resolves all 35 GGML + 20 MLX = 55 quant symbols */
 	MockLoader loader;
@@ -911,15 +932,7 @@ void test_hip_quant_registry()
 	CHECK(loader.names[4] == "matmul_q4_0");
 	CHECK(loader.names[35] == "embed_lookup_mlx");
 
-	LaunchCapture cap;
 	cap.loader = &loader;
-	int dummy_sentinel = 0;
-	HipQuantLaunchCtx lc{};
-	lc.ctx           = &cap;
-	lc.dummy_buf     = &dummy_sentinel;
-	lc.launch_kernel = capture_launch;
-
-	auto fake_ptr = [](uintptr_t v) -> void * { return reinterpret_cast<void *>(v); };
 
 	/* 1. embed_lookup_mlx with independent F16 scales & BF16 biases */
 	{
@@ -1054,8 +1067,12 @@ void test_hip_quant_registry()
 		CHECK(cap.u32s[9] == static_cast<uint32_t>(u.plane_dtypes[2]));
 		CHECK(cap.u32s.back() == 0u); /* split: up_row_offset == 0 */
 
-		/* Fused gate+up sets up_row_offset == d_ff_exp */
-		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g, g, true,
+		/* Fused gate+up sets up_row_offset == d_ff_exp and requires 2*d_ff_exp expert stride */
+		HipExpertWeight g_fused = g;
+		g_fused.R = 256u;
+		for (int p = 0; p < 3; p++)
+			g_fused.expert_stride[p] = static_cast<uint64_t>(g_fused.row_bytes[p]) * 256u;
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g_fused, g_fused, true,
 					     fake_ptr(0x6000u), fake_ptr(0x7000u),
 					     2u, K, 128u, 2u, 1u, 3u) == 0);
 		CHECK(cap.fn_name == vs.moe_gu_name);
@@ -1119,7 +1136,7 @@ void test_hip_quant_registry()
 					     1u, 128u, 64u, 2u, 0u, 2u) == -ENOTSUP);
 	}
 
-	/* 4. Invalid plane descriptors, dtypes, and alignments fail cleanly */
+	/* 4. Invalid plane descriptors, dtypes, alignments, minimum widths, null pointers, and validate_bundle */
 	{
 		HipWeight bad{};
 		bad.format = WeightFormat::MlxAffine;
@@ -1148,6 +1165,143 @@ void test_hip_quant_registry()
 		bad.K = 128u;
 		bad.row_bytes[0] = 66u; /* not 4-byte aligned */
 		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		/* Minimum row byte widths for K=128 (Q4_G64 requires >=64B w, >=4B F16 scales, >=4B F16 biases) */
+		bad.row_bytes[0] = 60u;
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+		bad.row_bytes[0] = 64u;
+		bad.row_bytes[1] = 2u; /* too short for 2 F16 groups */
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+		bad.row_bytes[1] = 4u;
+		bad.row_bytes[2] = 2u; /* too short for 2 F16 groups */
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		/* Natural element alignment on row_bytes[1..2] */
+		bad.plane_dtypes[1] = PlaneDtype::F32;
+		bad.row_bytes[1] = 10u; /* >= 8B but not 4-byte aligned for F32 */
+		bad.row_bytes[2] = 4u;
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+		bad.plane_dtypes[1] = PlaneDtype::F16;
+		bad.row_bytes[1] = 4u;
+		bad.row_bytes[2] = 5u; /* >= 4B but not 2-byte aligned for F16 */
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+
+		/* Natural element alignment and minimum expert_stride on MoE weights */
+		HipExpertWeight eb{};
+		eb.format = WeightFormat::MlxAffine;
+		eb.n_planes = 3u;
+		eb.bits = 4u; eb.group_size = 64u;
+		eb.plane_dtypes[0] = PlaneDtype::U32;
+		eb.plane_dtypes[1] = PlaneDtype::F32;
+		eb.plane_dtypes[2] = PlaneDtype::F16;
+		eb.bufs[0] = fake_ptr(1u); eb.bufs[1] = fake_ptr(2u); eb.bufs[2] = fake_ptr(3u);
+		eb.row_bytes[0] = 64u; eb.row_bytes[1] = 8u; eb.row_bytes[2] = 4u;
+		eb.expert_stride[0] = 64u * 16u;
+		eb.expert_stride[1] = 8u * 16u + 2u; /* unaligned for F32 */
+		eb.expert_stride[2] = 4u * 16u;
+		eb.K = 128u; eb.R = 16u; eb.n_local = 2u;
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), eb, fake_ptr(20u), fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		eb.expert_stride[1] = 8u * 16u;
+		eb.expert_stride[2] = 4u * 16u + 1u; /* unaligned for F16 */
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), eb, fake_ptr(20u), fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		eb.expert_stride[2] = 4u * 15u; /* < R * row_bytes[2] */
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), eb, fake_ptr(20u), fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		eb.expert_stride[2] = 4u * 16u;
+		/* Fused gate+up with only 1*d_ff_exp expert_stride (needs 2*d_ff_exp) fails */
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), eb, eb, true, fake_ptr(20u), fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+
+		/* Null activation / index / weight / output pointer guards (GGML & MLX) */
+		bad.row_bytes[2] = 4u; /* now valid MLX weight */
+		CHECK(reg.launch_embed(lc, bad, nullptr, fake_ptr(20u), 2u, 128u, -1) == -EINVAL);
+		CHECK(reg.launch_embed(lc, bad, fake_ptr(10u), nullptr, 2u, 128u, -1) == -EINVAL);
+		CHECK(reg.launch_embed(lc, bad, nullptr, nullptr, 1u, 128u, 0) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, nullptr, 1u, bad, nullptr, fake_ptr(20u)) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, bad, nullptr, nullptr) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, nullptr, eb, eb, false, fake_ptr(20u), fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), eb, eb, false, nullptr, fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), eb, eb, false, fake_ptr(20u), nullptr,
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, nullptr, eb, fake_ptr(20u), fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), eb, nullptr, fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), eb, fake_ptr(20u), nullptr, fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), eb, fake_ptr(20u), fake_ptr(30u), nullptr,
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+
+		HipWeight gg_ok{};
+		gg_ok.format = WeightFormat::GgmlBlock;
+		gg_ok.type = GgmlType::F32;
+		gg_ok.n_planes = 1u;
+		gg_ok.bufs[0] = fake_ptr(1u);
+		gg_ok.row_bytes[0] = 128u * 4u;
+		gg_ok.K = 128u; gg_ok.R = 16u;
+		CHECK(reg.launch_embed(lc, gg_ok, nullptr, fake_ptr(20u), 2u, 128u, -1) == -EINVAL);
+		CHECK(reg.launch_embed(lc, gg_ok, fake_ptr(10u), nullptr, 2u, 128u, -1) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, nullptr, 1u, gg_ok, nullptr, fake_ptr(20u)) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, fake_ptr(10u), 1u, gg_ok, nullptr, nullptr) == -EINVAL);
+		HipExpertWeight gge{};
+		gge.format = WeightFormat::GgmlBlock;
+		gge.type = GgmlType::F32;
+		gge.n_planes = 1u;
+		gge.bufs[0] = fake_ptr(1u);
+		gge.row_bytes[0] = 128u * 4u;
+		gge.expert_stride[0] = 128u * 4u * 16u;
+		gge.K = 128u; gge.R = 16u; gge.n_local = 2u;
+		CHECK(reg.launch_moe_gate_up(lc, nullptr, gge, gge, false, fake_ptr(20u), fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), gge, gge, false, nullptr, fake_ptr(30u),
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(10u), gge, gge, false, fake_ptr(20u), nullptr,
+					     1u, 128u, 16u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, nullptr, gge, fake_ptr(20u), fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), gge, nullptr, fake_ptr(30u), fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), gge, fake_ptr(20u), nullptr, fake_ptr(40u),
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(10u), gge, fake_ptr(20u), fake_ptr(30u), nullptr,
+					  1u, 16u, 128u, 2u, 0u, 2u) == -EINVAL);
+
+		/* validate_bundle(): reject legacy MLX_* under GgmlBlock & bad MLX bundles before VRAM upload */
+		WeightBundle wb_legacy{};
+		wb_legacy.format = WeightFormat::GgmlBlock;
+		wb_legacy.ggml_type = GgmlType::MLX_Q4_G64;
+		wb_legacy.n_planes = 1u;
+		wb_legacy.planes[0].row_bytes = 80u;
+		CHECK(reg.validate_bundle(wb_legacy, 128u, 16u, false) == -ENOTSUP);
+
+		WeightBundle wb_gg_ok{};
+		wb_gg_ok.format = WeightFormat::GgmlBlock;
+		wb_gg_ok.ggml_type = GgmlType::Q4_0;
+		wb_gg_ok.n_planes = 1u;
+		wb_gg_ok.planes[0].row_bytes = 72u;
+		CHECK(reg.validate_bundle(wb_gg_ok, 128u, 16u, false) == 0);
+		wb_gg_ok.planes[0].row_bytes = 36u; /* too short for K=128 Q4_0 */
+		CHECK(reg.validate_bundle(wb_gg_ok, 128u, 16u, false) == -EINVAL);
+
+		WeightBundle wb_mlx{};
+		wb_mlx.format = WeightFormat::MlxAffine;
+		wb_mlx.n_planes = 3u;
+		wb_mlx.bits = 4u;
+		wb_mlx.group_size = 64u;
+		wb_mlx.planes[0].dtype = PlaneDtype::U32;  wb_mlx.planes[0].row_bytes = 64u;
+		wb_mlx.planes[1].dtype = PlaneDtype::F32;  wb_mlx.planes[1].row_bytes = 8u;
+		wb_mlx.planes[2].dtype = PlaneDtype::BF16; wb_mlx.planes[2].row_bytes = 4u;
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == 0);
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, true) == 0); /* 0 expert_stride defaults to R*row_bytes */
+		wb_mlx.planes[1].row_bytes = 10u; /* F32 unaligned */
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL);
+		wb_mlx.planes[1].row_bytes = 8u;
+		wb_mlx.bits = 2u; /* unsupported bit width */
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP);
 	}
 }
 
@@ -1502,6 +1656,47 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(st->launch_count > launches_before);
 
+			CHECK(cinder_metal_buf_destroy(shared) == 0);
+			cinder_metal_ctx_destroy(mctx);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* Empty-slice check (exp_start == exp_end == 4, experts_only=true) on 3-plane MLX experts:
+		 * must perform zero weight allocations and execute cleanly with zero leaks */
+		reset_state();
+		{
+			auto empty_worker = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(empty_worker != nullptr);
+			mock_hip_state *st = get_state();
+			const int base_allocs = st->active_allocs;
+			const int base_mallocs = st->malloc_count;
+			const int base_h2d_cnt = st->h2d_memcpy_count;
+			const size_t base_h2d_bytes = st->h2d_memcpy_bytes;
+
+			ExpertSlice empty_es{};
+			empty_es.exp_start    = 4u;
+			empty_es.exp_end      = 4u;
+			empty_es.experts_only = true;
+			CHECK(empty_worker->load_model(*store, mcfg, 0u, 2u, false, false, empty_es) == 0);
+			CHECK(st->active_allocs == base_allocs);
+			CHECK(st->malloc_count == base_mallocs);
+			CHECK(st->h2d_memcpy_count == base_h2d_cnt);
+			CHECK(st->h2d_memcpy_bytes == base_h2d_bytes);
+
+			CHECK(empty_worker->alloc_state(32u) == 0);
+			cinder_metal_ctx_t *mctx = nullptr;
+			cinder_metal_buf_t *shared = nullptr;
+			CHECK(cinder_metal_ctx_create(&mctx) == 0);
+			CHECK(cinder_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
+						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct cinder_metal_buf_info bi{};
+			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			MoeRouteHeader hdr{};
+			hdr.n_tokens = 2u;
+			hdr.top_k    = mcfg.n_experts_used;
+			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
+			CHECK(empty_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
+			CHECK(empty_worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(cinder_metal_buf_destroy(shared) == 0);
 			cinder_metal_ctx_destroy(mctx);
 		}

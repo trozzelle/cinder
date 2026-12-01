@@ -2351,8 +2351,10 @@ private:
 		int rc = materialize_weight_bundle(tv, wb);
 		if (rc != 0)
 			return rc;
-		if (!quant_registry_.find(wb.format))
-			return -ENOTSUP;
+		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+						     static_cast<uint32_t>(tv.dims[1]), false);
+		if (rc != 0)
+			return rc;
 
 		size_t plane_bytes[kMaxWeightPlanes]{};
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
@@ -2398,6 +2400,8 @@ private:
 	{
 		if (rows_a == 0u || rows_b == 0u || tv.ndims < 2u || tv.dims[0] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) >
+			    std::numeric_limits<uint32_t>::max() ||
 		    static_cast<uint64_t>(rows_a) + static_cast<uint64_t>(rows_b) > tv.dims[1])
 			return -EINVAL;
 
@@ -2405,8 +2409,10 @@ private:
 		int rc = materialize_weight_bundle(tv, wb);
 		if (rc != 0)
 			return rc;
-		if (!quant_registry_.find(wb.format))
-			return -ENOTSUP;
+		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+						     rows_a + rows_b, false);
+		if (rc != 0)
+			return rc;
 
 		size_t bytes_a[kMaxWeightPlanes]{};
 		size_t bytes_b[kMaxWeightPlanes]{};
@@ -2474,8 +2480,10 @@ private:
 		const uint32_t n_local = (exp_end > exp_start) ? (exp_end - exp_start) : 0u;
 		if (n_local == 0u) {
 			const WeightBundle meta = weight_bundle_from_tensor_view(tv);
-			if (meta.n_planes == 0u || meta.n_planes > kMaxWeightPlanes)
-				return -EINVAL;
+			int rc = quant_registry_.validate_bundle(meta, static_cast<uint32_t>(tv.dims[0]),
+								 static_cast<uint32_t>(tv.dims[1]), true);
+			if (rc != 0)
+				return rc;
 			release_expert_weight(out);
 			out.format     = meta.format;
 			out.type       = meta.ggml_type;
@@ -2497,8 +2505,10 @@ private:
 		int rc = materialize_weight_bundle(tv, wb);
 		if (rc != 0)
 			return rc;
-		if (!quant_registry_.find(wb.format))
-			return -ENOTSUP;
+		rc = quant_registry_.validate_bundle(wb, static_cast<uint32_t>(tv.dims[0]),
+						     static_cast<uint32_t>(tv.dims[1]), true);
+		if (rc != 0)
+			return rc;
 
 		uint64_t exp_strides[kMaxWeightPlanes]{};
 		size_t   slice_offs[kMaxWeightPlanes]{};
@@ -2573,7 +2583,12 @@ private:
 						    upload_scratch_, conv_ordered);
 		if (rc != 0)
 			return rc;
-		return upload_raw_dev_rc(conv_ordered.data(), conv_ordered.size() * sizeof(float), out_buf);
+		void *buf = nullptr;
+		rc = upload_raw_dev_rc(conv_ordered.data(), conv_ordered.size() * sizeof(float), buf);
+		if (rc != 0)
+			return rc;
+		out_buf = buf;
+		return 0;
 	}
 
 	void release_weight(HipWeight &w)
@@ -3376,6 +3391,8 @@ private:
 			if ((rc = upload_expert_slice(*m.gate_exps, m.exp_start, m.exp_end, lw.ffn_gate_exps)) != 0 ||
 			    (rc = upload_expert_slice(*m.up_exps, m.exp_start, m.exp_end, lw.ffn_up_exps)) != 0)
 				return rc;
+			if (m.exp_end > m.exp_start && lw.ffn_gate_exps.format != lw.ffn_up_exps.format)
+				return -ENOTSUP;
 			lw.moe_fused_gate_up = false;
 		}
 		if ((rc = upload_expert_slice(*m.down_exps, m.exp_start, m.exp_end, lw.ffn_down_exps)) != 0)

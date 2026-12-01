@@ -9,6 +9,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <limits>
 
 namespace cinder {
 namespace {
@@ -188,6 +189,27 @@ void ggml_reset(void *state)
 	*static_cast<GgmlHipState *>(state) = GgmlHipState{};
 }
 
+int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
+{
+	if (wb.n_planes != 1u || K == 0u || R == 0u)
+		return -EINVAL;
+	if (!ggml_type_is_pure(wb.ggml_type))
+		return -ENOTSUP;
+	const size_t min_rb = ggml_row_nbytes(wb.ggml_type, K);
+	if (min_rb == 0u || wb.planes[0].row_bytes < min_rb)
+		return -EINVAL;
+	if (is_expert) {
+		uint64_t min_str = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+					   static_cast<uint64_t>(wb.planes[0].row_bytes),
+					   &min_str))
+			return -EINVAL;
+		if (wb.planes[0].expert_stride != 0u && wb.planes[0].expert_stride < min_str)
+			return -EINVAL;
+	}
+	return 0;
+}
+
 int ggml_launch_embed(const void *state,
 		      const HipQuantLaunchCtx &lc,
 		      const HipWeight &emb,
@@ -199,6 +221,8 @@ int ggml_launch_embed(const void *state,
 {
 	if (n_tokens == 0u || d_model == 0u)
 		return 0;
+	if ((single_tok_id < 0 && !token_ids_buf) || !out_ptr)
+		return -EINVAL;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	if (!st.fn_embed || emb.n_planes != 1u || !emb.valid() || !ggml_type_is_pure(emb.type))
 		return -EINVAL;
@@ -224,6 +248,8 @@ int ggml_launch_matmul(const void *state,
 {
 	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
 		return 0;
+	if (!x || !y)
+		return -EINVAL;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	if (w.n_planes != 1u || !w.valid())
 		return -EINVAL;
@@ -263,6 +289,8 @@ int ggml_launch_moe_gate_up(const void *state,
 {
 	if (n_tokens == 0u || top_k == 0u || d_ff_exp == 0u)
 		return 0;
+	if (!x || !expert_ids || !moe_act)
+		return -EINVAL;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	if (gate.n_planes != 1u || up.n_planes != 1u || !gate.valid() || !up.valid())
 		return -EINVAL;
@@ -320,6 +348,8 @@ int ggml_launch_moe_down(const void *state,
 {
 	if (n_tokens == 0u || d_model == 0u)
 		return 0;
+	if (!moe_act || !expert_ids || !expert_weights || !out)
+		return -EINVAL;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	if (down.n_planes != 1u || !down.valid())
 		return -EINVAL;
@@ -374,6 +404,7 @@ bool mlx_planes_valid(uint32_t n_planes,
 		      uint32_t bits,
 		      uint32_t group_size,
 		      uint32_t K,
+		      uint32_t R,
 		      const PlaneDtype *dtypes,
 		      const uint32_t *row_bytes,
 		      const uint64_t *exp_strides)
@@ -388,12 +419,65 @@ bool mlx_planes_valid(uint32_t n_planes,
 	    !plane_dtype_is_float(dtypes[1]) ||
 	    !plane_dtype_is_float(dtypes[2]))
 		return false;
-	if (row_bytes[0] == 0u || (row_bytes[0] & 3u) != 0u ||
-	    row_bytes[1] == 0u || row_bytes[2] == 0u)
+
+	const uint64_t pack     = static_cast<uint64_t>(32u / bits);
+	const uint64_t s_bytes  = static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));
+	const uint64_t b_bytes  = static_cast<uint64_t>(plane_dtype_bytes(dtypes[2]));
+	const uint64_t n_groups = static_cast<uint64_t>(K / group_size);
+	const uint64_t min_rb0  = static_cast<uint64_t>(K / pack) * 4ull;
+	const uint64_t min_rb1  = n_groups * s_bytes;
+	const uint64_t min_rb2  = n_groups * b_bytes;
+	if (s_bytes == 0u || b_bytes == 0u)
 		return false;
-	if (exp_strides && (exp_strides[0] & 3u) != 0u)
+	if (static_cast<uint64_t>(row_bytes[0]) < min_rb0 || (row_bytes[0] & 3u) != 0u ||
+	    static_cast<uint64_t>(row_bytes[1]) < min_rb1 || (static_cast<uint64_t>(row_bytes[1]) % s_bytes) != 0u ||
+	    static_cast<uint64_t>(row_bytes[2]) < min_rb2 || (static_cast<uint64_t>(row_bytes[2]) % b_bytes) != 0u)
 		return false;
+
+	if (exp_strides) {
+		if (R == 0u)
+			return false;
+		const uint64_t elem_align[3] = {4ull, s_bytes, b_bytes};
+		for (uint32_t p = 0u; p < 3u; p++) {
+			uint64_t min_str = 0u;
+			if ((exp_strides[p] % elem_align[p]) != 0u ||
+			    __builtin_mul_overflow(static_cast<uint64_t>(R),
+						   static_cast<uint64_t>(row_bytes[p]),
+						   &min_str) ||
+			    exp_strides[p] < min_str)
+				return false;
+		}
+	}
 	return true;
+}
+
+int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
+{
+	if (wb.n_planes != 3u || K == 0u || R == 0u)
+		return -EINVAL;
+	if (mlx_variant_index(wb.bits, wb.group_size) < 0)
+		return -ENOTSUP;
+
+	PlaneDtype dtypes[3];
+	uint32_t   row_bytes[3];
+	uint64_t   exp_strides[3] = {};
+	for (uint32_t p = 0u; p < 3u; p++) {
+		dtypes[p]    = wb.planes[p].dtype;
+		row_bytes[p] = wb.planes[p].row_bytes;
+		if (is_expert) {
+			if (wb.planes[p].expert_stride != 0u) {
+				exp_strides[p] = wb.planes[p].expert_stride;
+			} else if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+							  static_cast<uint64_t>(row_bytes[p]),
+							  &exp_strides[p])) {
+				return -EINVAL;
+			}
+		}
+	}
+	if (!mlx_planes_valid(wb.n_planes, wb.bits, wb.group_size, K, R,
+			      dtypes, row_bytes, is_expert ? exp_strides : nullptr))
+		return -EINVAL;
+	return 0;
 }
 
 int mlx_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn)
@@ -460,9 +544,11 @@ int mlx_launch_embed(const void *state,
 {
 	if (n_tokens == 0u || d_model == 0u)
 		return 0;
+	if ((single_tok_id < 0 && !token_ids_buf) || !out_ptr)
+		return -EINVAL;
 	const auto &st = *static_cast<const MlxHipState *>(state);
 	if (!st.fn_embed || !emb.valid() ||
-	    !mlx_planes_valid(emb.n_planes, emb.bits, emb.group_size, d_model,
+	    !mlx_planes_valid(emb.n_planes, emb.bits, emb.group_size, d_model, emb.R,
 			      emb.plane_dtypes, emb.row_bytes, nullptr))
 		return -EINVAL;
 
@@ -496,9 +582,11 @@ int mlx_launch_matmul(const void *state,
 {
 	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
 		return 0;
+	if (!x || !y)
+		return -EINVAL;
 	const auto &st = *static_cast<const MlxHipState *>(state);
 	if (!w.valid() ||
-	    !mlx_planes_valid(w.n_planes, w.bits, w.group_size, w.K,
+	    !mlx_planes_valid(w.n_planes, w.bits, w.group_size, w.K, w.R,
 			      w.plane_dtypes, w.row_bytes, nullptr))
 		return -EINVAL;
 	const int v = mlx_variant_index(w.bits, w.group_size);
@@ -546,11 +634,19 @@ int mlx_launch_moe_gate_up(const void *state,
 {
 	if (n_tokens == 0u || top_k == 0u || d_ff_exp == 0u)
 		return 0;
+	if (!x || !expert_ids || !moe_act)
+		return -EINVAL;
+	uint32_t req_rows = d_ff_exp;
+	if (fused_gate_up) {
+		if (d_ff_exp > std::numeric_limits<uint32_t>::max() / 2u)
+			return -EINVAL;
+		req_rows = 2u * d_ff_exp;
+	}
 	const auto &st = *static_cast<const MlxHipState *>(state);
 	if (!gate.valid() || !up.valid() ||
-	    !mlx_planes_valid(gate.n_planes, gate.bits, gate.group_size, d_model,
+	    !mlx_planes_valid(gate.n_planes, gate.bits, gate.group_size, d_model, req_rows,
 			      gate.plane_dtypes, gate.row_bytes, gate.expert_stride) ||
-	    !mlx_planes_valid(up.n_planes, up.bits, up.group_size, d_model,
+	    !mlx_planes_valid(up.n_planes, up.bits, up.group_size, d_model, req_rows,
 			      up.plane_dtypes, up.row_bytes, up.expert_stride))
 		return -EINVAL;
 
@@ -630,9 +726,11 @@ int mlx_launch_moe_down(const void *state,
 {
 	if (n_tokens == 0u || d_model == 0u)
 		return 0;
+	if (!moe_act || !expert_ids || !expert_weights || !out)
+		return -EINVAL;
 	const auto &st = *static_cast<const MlxHipState *>(state);
 	if (!down.valid() ||
-	    !mlx_planes_valid(down.n_planes, down.bits, down.group_size, d_ff_exp,
+	    !mlx_planes_valid(down.n_planes, down.bits, down.group_size, d_ff_exp, d_model,
 			      down.plane_dtypes, down.row_bytes, down.expert_stride))
 		return -EINVAL;
 	const int v = mlx_variant_index(down.bits, down.group_size);
@@ -667,6 +765,7 @@ const HipQuantOps kGgmlHipOps = {
 	"ggml_block",
 	&ggml_load_functions,
 	&ggml_reset,
+	&ggml_validate_bundle,
 	&ggml_launch_embed,
 	&ggml_launch_matmul,
 	&ggml_launch_moe_gate_up,
@@ -678,6 +777,7 @@ const HipQuantOps kMlxHipOps = {
 	"mlx_affine",
 	&mlx_load_functions,
 	&mlx_reset,
+	&mlx_validate_bundle,
 	&mlx_launch_embed,
 	&mlx_launch_matmul,
 	&mlx_launch_moe_gate_up,
@@ -746,6 +846,17 @@ const HipQuantOps *HipQuantRegistry::find(WeightFormat fmt) const
 {
 	const auto *e = impl_->lookup(fmt);
 	return e ? e->ops : nullptr;
+}
+
+int HipQuantRegistry::validate_bundle(const WeightBundle &wb,
+				      uint32_t K,
+				      uint32_t R,
+				      bool is_expert) const
+{
+	const auto *e = impl_->lookup(wb.format);
+	if (!e || !e->ops->validate_bundle)
+		return -ENOTSUP;
+	return e->ops->validate_bundle(wb, K, R, is_expert);
 }
 
 int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,

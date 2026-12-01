@@ -92,6 +92,7 @@ struct HipQuantOps {
 
 	int (*load_functions)(void *state, void *loader_ctx, HipQuantGetFn get_fn) = nullptr;
 	void (*reset)(void *state) = nullptr;
+	int (*validate_bundle)(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) = nullptr;
 
 	int (*launch_embed)(const void *state,
 			    const HipQuantLaunchCtx &lc,
@@ -152,6 +153,7 @@ public:
 	void reset();
 
 	const HipQuantOps *find(WeightFormat fmt) const;
+	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
 
 	int launch_embed(const HipQuantLaunchCtx &lc,
 			 const HipWeight &emb,
