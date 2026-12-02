@@ -1,0 +1,333 @@
+/*
+ * Cinder CLI: src/cli/cinder_main.cpp
+ *
+ * Unified native C++20 entrypoint (`cinder <command> [args...]`) resolving
+ * runtime binaries, libraries, and shaders relative to its installation prefix.
+ */
+
+#include "cli/cinder_daemon_check.h"
+#include "cli/cinder_doctor.h"
+#include "cli/cinder_hipcc.h"
+#include "cli/cinder_paths.h"
+#include "json.h"
+
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace cinder::cli {
+namespace {
+
+void print_usage()
+{
+	std::printf(
+		"Cinder — zero-SIP userspace AMD RDNA 4 runtime & dual-GPU LLM engine\n"
+		"\n"
+		"Usage: cinder <command> [args...]\n"
+		"\n"
+		"Inference & Serving:\n"
+		"  serve  [MODEL] [flags...]     Start OpenAI-compatible HTTP/SSE server\n"
+		"  infer  [MODEL] [flags...]     Run single-shot / parity CLI inference\n"
+		"\n"
+		"Daemon & Diagnostics:\n"
+		"  daemon [flags...]             Run cinderd userspace GPU daemon in foreground\n"
+		"  status [flags...]             Show live GPU sensors, VRAM, DART & clients (alias: stat)\n"
+		"  doctor [--json]               Verify SIP, TinyGPU.app, R9700, cinderd, and prefix\n"
+		"\n"
+		"Compatibility Runtimes & Tooling:\n"
+		"  exec   <vulkan|hip|hsa|loom> -- <cmd...>\n"
+		"                                Run an external command with Cinder GPU runtime env\n"
+		"  hipcc  [args...]              Compile gfx1201 HSACO kernels via LLVM + ROCm sysroot\n"
+		"  version [--json]              Print version, install prefix, and installed runtimes\n"
+		"\n"
+		"Run `cinder <command> --help` for command-specific options.\n");
+}
+
+int exec_binary(const std::string &bin_path, const std::vector<std::string> &args)
+{
+	if (::access(bin_path.c_str(), X_OK) != 0) {
+		std::fprintf(stderr, "cinder: executable not found or not executable: %s\n",
+			     bin_path.c_str());
+		return 127;
+	}
+	std::vector<char *> cargv;
+	cargv.reserve(args.size() + 2u);
+	cargv.push_back(const_cast<char *>(bin_path.c_str()));
+	for (const auto &a : args)
+		cargv.push_back(const_cast<char *>(a.c_str()));
+	cargv.push_back(nullptr);
+	::execv(bin_path.c_str(), cargv.data());
+	std::fprintf(stderr, "cinder: failed to exec %s: %s\n",
+		     bin_path.c_str(), std::strerror(errno));
+	return 127;
+}
+
+bool args_request_help(const std::vector<std::string> &args)
+{
+	for (const auto &a : args) {
+		if (a == "-h" || a == "--help")
+			return true;
+		if (a == "--")
+			break;
+	}
+	return false;
+}
+
+std::string extract_socket_arg(const std::vector<std::string> &args)
+{
+	for (size_t i = 0u; i < args.size(); ++i) {
+		if (args[i] == "--socket" && i + 1u < args.size())
+			return args[i + 1u];
+		if (args[i].rfind("--socket=", 0u) == 0u)
+			return args[i].substr(9u);
+	}
+	return default_socket_path();
+}
+
+void export_engine_env(const InstallPaths &paths)
+{
+	if (const char *env = std::getenv("CINDER_HIP_LIB"); !env || env[0] == '\0') {
+		std::string hip = find_hip_library(paths);
+		if (!hip.empty())
+			::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
+	}
+	if (const char *env = std::getenv("CINDER_HSACO"); !env || env[0] == '\0') {
+		std::string hsaco = find_hsaco_file(paths);
+		if (!hsaco.empty())
+			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
+	}
+	if (const char *env = std::getenv("CINDER_SOCKET"); !env || env[0] == '\0') {
+		std::string sock = default_socket_path();
+		::setenv("CINDER_SOCKET", sock.c_str(), 1);
+	}
+}
+
+/* Convert an optional leading positional MODEL arg into `--model MODEL`. */
+std::vector<std::string> normalize_model_positional(const std::vector<std::string> &args)
+{
+	if (args.empty() || args[0].empty() || args[0][0] == '-')
+		return args;
+	std::vector<std::string> out;
+	out.reserve(args.size() + 1u);
+	out.push_back("--model");
+	out.push_back(args[0]);
+	for (size_t i = 1u; i < args.size(); ++i)
+		out.push_back(args[i]);
+	return out;
+}
+
+int cmd_version(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	bool json_out = false;
+	for (const auto &a : args) {
+		if (a == "--json") {
+			json_out = true;
+		} else if (a == "-h" || a == "--help") {
+			std::printf("Usage: cinder version [--json]\n");
+			return 0;
+		} else {
+			std::fprintf(stderr, "cinder version: unknown option '%s'\n", a.c_str());
+			return 2;
+		}
+	}
+
+	const std::string ver = read_cinder_version(paths);
+	InstallManifest manifest;
+	const bool has_manifest = (load_install_manifest(paths.manifest_path, manifest) == 0);
+
+	if (json_out) {
+		JsonValue root = JsonValue::make_object();
+		root["version"] = ver;
+		root["layout"]  = (paths.mode == LayoutMode::Installed) ? "installed" : "in-tree";
+		root["root"]    = paths.root;
+		root["exe"]     = paths.exe_path;
+		JsonValue rts = JsonValue::make_array();
+		if (has_manifest) {
+			for (const auto &r : manifest.runtimes)
+				rts.push_back(r.name);
+		}
+		root["runtimes"] = std::move(rts);
+		std::string s = json_stringify(root) + "\n";
+		std::fwrite(s.data(), 1u, s.size(), stdout);
+		return 0;
+	}
+
+	std::printf("cinder %s (%s: %s)\n",
+		    ver.c_str(),
+		    paths.mode == LayoutMode::Installed ? "prefix" : "in-tree",
+		    paths.root.c_str());
+	if (has_manifest && !manifest.runtimes.empty()) {
+		std::printf("runtimes:");
+		for (const auto &r : manifest.runtimes)
+			std::printf(" %s", r.name.c_str());
+		std::printf("\n");
+	}
+	return 0;
+}
+
+int cmd_engine_passthrough(const InstallPaths &paths,
+			   const char *bin_name,
+			   const std::vector<std::string> &raw_args)
+{
+	const std::vector<std::string> args = normalize_model_positional(raw_args);
+	if (!args_request_help(args) && engine_args_require_hip(args)) {
+		const std::string sock = default_socket_path();
+		int rc = probe_cinderd(sock);
+		if (rc != 0) {
+			std::string msg = format_daemon_unavailable_error(sock, rc);
+			std::fwrite(msg.data(), 1u, msg.size(), stderr);
+			return 1;
+		}
+	}
+	export_engine_env(paths);
+	return exec_binary(find_libexec_binary(paths, bin_name), args);
+}
+
+int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	if (args.empty() || args[0] == "-h" || args[0] == "--help") {
+		std::printf("Usage: cinder exec <vulkan|hip|hsa|loom> -- <command> [args...]\n");
+		return 0;
+	}
+	const std::string runtime = args[0];
+	size_t cmd_idx = 1u;
+	if (cmd_idx < args.size() && args[cmd_idx] == "--")
+		++cmd_idx;
+	if (runtime != "vulkan" && runtime != "radv" &&
+	    runtime != "hip" && runtime != "hsa" && runtime != "loom") {
+		std::fprintf(stderr, "cinder exec: unknown runtime '%s' (expected vulkan|hip|hsa|loom)\n",
+			     runtime.c_str());
+		return 2;
+	}
+	if (cmd_idx >= args.size()) {
+		std::fprintf(stderr, "cinder exec: missing command after '%s'\n", runtime.c_str());
+		return 2;
+	}
+
+	const std::string sock = default_socket_path();
+	int rc = probe_cinderd(sock);
+	if (rc != 0) {
+		std::string msg = format_daemon_unavailable_error(sock, rc);
+		std::fwrite(msg.data(), 1u, msg.size(), stderr);
+		return 1;
+	}
+	::setenv("CINDER_SOCKET", sock.c_str(), 1);
+
+	if (runtime == "vulkan" || runtime == "radv") {
+		const std::string icd = find_vulkan_icd(paths);
+		if (icd.empty()) {
+			std::fprintf(stderr, "cinder exec: Mesa RADV Vulkan ICD is not installed.\n"
+					     "Install it with: cinder runtime install radv  (or 'make radv')\n");
+			return 1;
+		}
+		::setenv("VK_DRIVER_FILES", icd.c_str(), 1);
+		::setenv("VK_ICD_FILENAMES", icd.c_str(), 1);
+	} else if (runtime == "hip") {
+		const std::string hip = find_hip_library(paths);
+		if (hip.empty()) {
+			std::fprintf(stderr, "cinder exec: libamdhip64.dylib is not installed.\n"
+					     "Install it with: cinder runtime install hip  (or 'make hip')\n");
+			return 1;
+		}
+		::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
+		::setenv("TENSORFOLD_HIP", hip.c_str(), 1);
+		::setenv("CINDER_ROCM_PATH", paths.rocm_sysroot.c_str(), 1);
+		const std::string hsaco = find_hsaco_file(paths);
+		if (!hsaco.empty())
+			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
+	} else if (runtime == "hsa") {
+		const std::string hsa = find_hsa_library(paths);
+		if (hsa.empty()) {
+			std::fprintf(stderr, "cinder exec: libhsa-runtime64 is not installed.\n"
+					     "Install it with: cinder runtime install hsa  (or 'make hsa')\n");
+			return 1;
+		}
+		::setenv("CINDER_HSA_LIB", hsa.c_str(), 1);
+		size_t slash = hsa.rfind('/');
+		if (slash != std::string::npos) {
+			std::string dir = hsa.substr(0u, slash);
+			if (const char *cur = std::getenv("DYLD_LIBRARY_PATH"); cur && cur[0] != '\0')
+				dir += std::string(":") + cur;
+			::setenv("DYLD_LIBRARY_PATH", dir.c_str(), 1);
+		}
+	} else if (runtime == "loom") {
+		/* CINDER_SOCKET already exported; prepend libexec_dir so loom-serve/amdf-info resolve directly */
+		std::string new_path = paths.libexec_dir;
+		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0')
+			new_path += std::string(":") + cur;
+		::setenv("PATH", new_path.c_str(), 1);
+	} else {
+		std::fprintf(stderr, "cinder exec: unknown runtime '%s' (expected vulkan|hip|hsa|loom)\n",
+			     runtime.c_str());
+		return 2;
+	}
+
+	std::vector<char *> cargv;
+	cargv.reserve(args.size() - cmd_idx + 1u);
+	for (size_t i = cmd_idx; i < args.size(); ++i)
+		cargv.push_back(const_cast<char *>(args[i].c_str()));
+	cargv.push_back(nullptr);
+
+	::execvp(cargv[0], cargv.data());
+	std::fprintf(stderr, "cinder exec: failed to exec '%s': %s\n",
+		     cargv[0], std::strerror(errno));
+	return 127;
+}
+
+} /* namespace */
+} /* namespace cinder::cli */
+
+int main(int argc, char **argv)
+{
+	using namespace cinder::cli;
+
+	if (argc < 2) {
+		print_usage();
+		return 0;
+	}
+
+	const InstallPaths paths = resolve_current_install_paths();
+	const std::string cmd(argv[1]);
+	std::vector<std::string> sub_args;
+	for (int i = 2; i < argc; ++i)
+		sub_args.emplace_back(argv[i]);
+
+	if (cmd == "-h" || cmd == "--help" || cmd == "help") {
+		print_usage();
+		return 0;
+	}
+	if (cmd == "--version" || cmd == "-V" || cmd == "version")
+		return cmd_version(paths, sub_args);
+	if (cmd == "daemon")
+		return exec_binary(find_libexec_binary(paths, "cinderd"), sub_args);
+	if (cmd == "status" || cmd == "stat") {
+		if (!args_request_help(sub_args)) {
+			const std::string sock = extract_socket_arg(sub_args);
+			int rc = probe_cinderd(sock);
+			if (rc != 0) {
+				std::string msg = format_daemon_unavailable_error(sock, rc);
+				std::fwrite(msg.data(), 1u, msg.size(), stderr);
+				return 1;
+			}
+		}
+		return exec_binary(find_libexec_binary(paths, "cinder-stat"), sub_args);
+	}
+	if (cmd == "serve")
+		return cmd_engine_passthrough(paths, "cinder-serve", sub_args);
+	if (cmd == "infer")
+		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
+	if (cmd == "doctor")
+		return cmd_doctor(paths, sub_args);
+	if (cmd == "exec")
+		return cmd_exec(paths, sub_args);
+	if (cmd == "hipcc")
+		return cmd_hipcc(paths, sub_args);
+
+	std::fprintf(stderr, "cinder: unknown command '%s'\nRun 'cinder --help' for usage.\n",
+		     cmd.c_str());
+	return 2;
+}

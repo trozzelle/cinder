@@ -142,6 +142,8 @@ std::string resolve_hip_lib_path(const std::string &explicit_path)
 	std::vector<std::string> candidates;
 	const std::string exe_dir = executable_dir();
 	if (!exe_dir.empty()) {
+		candidates.emplace_back(exe_dir + "/../../lib/libamdhip64.dylib");
+		candidates.emplace_back(exe_dir + "/../lib/libamdhip64.dylib");
 		candidates.emplace_back(exe_dir + "/hip/libamdhip64.dylib");
 		candidates.emplace_back(exe_dir + "/libamdhip64.dylib");
 		candidates.emplace_back(exe_dir + "/../build/hip/libamdhip64.dylib");
@@ -170,6 +172,8 @@ std::string resolve_hsaco_path(const std::string &explicit_path)
 	std::vector<std::string> candidates;
 	const std::string exe_dir = executable_dir();
 	if (!exe_dir.empty()) {
+		candidates.emplace_back(exe_dir + "/../../share/cinder/r9700_ops.hsaco");
+		candidates.emplace_back(exe_dir + "/../share/cinder/r9700_ops.hsaco");
 		candidates.emplace_back(exe_dir + "/engine/r9700_ops.hsaco");
 		candidates.emplace_back(exe_dir + "/r9700_ops.hsaco");
 		candidates.emplace_back(exe_dir + "/../build/engine/r9700_ops.hsaco");
