@@ -9,16 +9,16 @@ Technical architecture reference for Cinder's userspace AMD GPU daemon (`cinderd
 Cinder runs unmodified upstream Linux `amdgpu`, `amdkfd`, and DRM/TTM (`mac_linuxgpu`'s host-mode `libmacamgdu-cinder.a`) inside a persistent macOS userspace daemon (`cinderd`) on top of unmodified Apple-signed `TinyGPU.app`, keeping System Integrity Protection (SIP) enabled and isolating client crashes from the PCIe DriverKit extension.
 
 ```
-  cinder-infer / cinder-serve (Metal 4 + HIP 7)     RADV Vulkan / llama.cpp     libamdf / loom-serve     HSA Clients
-  ┌────────────────────────────────────────────┐    ┌───────────────────────┐   ┌────────────────────┐   ┌───────────┐
-  │  DualGpuEngine / BackendStateCoordinator   │    │  libvulkan_radeon     │   │  libamdf (macOS)   │   │  libhsa-  │
-  │  MetalBackend ◄─ libcinder_metal ─► HipB.. │    │  libdrm_mlg           │   │  libhrx (HIP 7)    │   │  runtime  │
-  └─────────────────────┬──────────────────────┘    └───────────┬───────────┘   └─────────┬──────────┘   └─────┬─────┘
-                        │  libamdhip64.dylib → libamdf → libmlg_drm.dylib                 │                    │
-                        └───────────────────────────────┬─────────────────────────────────┘                    │
-                                                        │  Unix socket (/tmp/cinderd.sock): Cinder Wire v2     │
-                                                        │  Zero-copy MAP_SHARED DART slab shm_fds (SCM_RIGHTS) │
-                                                        ▼                                                      ▼
+  cinder-infer / cinder-serve (Metal 4 + HIP 7)      RADV / llama.cpp       libamdf / loom-serve   HSA Clients
+  ┌───────────────────────────────────────────────┐  ┌───────────────────┐  ┌───────────────────┐  ┌────────────────┐
+  │ DualGpuEngine / BackendStateCoordinator       │  │ libvulkan_radeon  │  │ libamdf (macOS)   │  │ libhsa-runtime │
+  │ MetalBackend ◄─ libcinder_metal ─► HipBackend │  │ libdrm_mlg        │  │ libhrx (HIP 7)    │  │                │
+  └───────────────────────┬───────────────────────┘  └─────────┬─────────┘  └─────────┬─────────┘  └───────┬────────┘
+                          │  libamdhip64.dylib → libamdf → libmlg_drm.dylib           │                    │
+                          └──────────────────────────────┬────────────────────────────┘                    │
+                                                         │  Unix socket (/tmp/cinderd.sock): Cinder Wire v2│
+                                                         │  Zero-copy MAP_SHARED DART slab shm_fds         │
+                                                         ▼                                                 ▼
   ┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
   │                                               cinderd (macOS userspace)                                         │
   │  ┌──────────────────────────┐  ┌─────────────────────────────┐  ┌────────────────────────────────────────────┐  │

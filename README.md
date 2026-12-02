@@ -9,7 +9,7 @@ Apple Silicon Macs support Thunderbolt 5 (`80 Gb/s`) but do not include a native
 On top of `cinderd`, Cinder provides:
 
 - **Persistent GPU Daemon & Telemetry (`cinderd`, `cinder-stat`):** Single-GPU ownership with per-client crash isolation, zero-copy `MAP_SHARED` DART slab transport, zero-leak client teardown, live GPU sensors/memory/DART telemetry, `launchd` background services, and optional Negent Dockr telemetry integration.
-- **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside a lock-free N-slot cross-GPU handoff ring (`cinder_metal_ring`) for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
+- **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside an N-slot cross-GPU FIFO handoff ring (`cinder_metal_ring`) with ARM64 coherence barriers for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
 - **Heterogeneous Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`):** Self-contained C++20/ObjC++ LLM runtime with symmetric CPU, Metal 4 MSL, and AMD `gfx1201` HIP 7 backends:
   - **Architectures:** `llama`, `qwen2`, `qwen3`, `qwen35` (hybrid Gated DeltaNet + Full Attention), `qwen35moe` (MoE + embedded MTP), and `qwen4exp` (mHC + QSA + PLE + MoE + standalone/embedded MTP).
   - **Weight formats:** Multi-shard GGUF (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`) and native zero-copy 3-plane MLX 4-bit/8-bit Affine safetensors (`MLX_Q4_G{32,64,128}`, `MLX_Q8_G{32,64,128}`).
@@ -26,7 +26,7 @@ On top of `cinderd`, Cinder provides:
 - **Host:** Apple Silicon Mac with Thunderbolt 5, macOS with **SIP enabled**, Xcode Command Line Tools, and Homebrew (`/opt/homebrew/bin`).
 - **eGPU:** AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`, 32 GB GDDR6) in a Thunderbolt 5 eGPU enclosure.
 - **PCIe Transport:** Unmodified Apple-signed `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) installed in `/Applications/TinyGPU.app` and approved in System Settings.
-- **Optional toolchains (for HIP / Vulkan / `loom-serve` builds):** Homebrew `llvm@22`, `lld@22`, `cmake`, `ninja`, and `bazelisk` (as required by the respective build scripts).
+- **Optional toolchains:** Homebrew `llvm@22`, `lld@22`, `cmake`, and `ninja` (for HIP 7 / `loom-serve` builds); `meson`, `pkg-config`, `glslang`, `shaderc`, `vulkan-headers`, and `vulkan-loader` (for Mesa RADV / `llama.cpp` Vulkan builds).
 
 See [docs/HARDWARE.md](docs/HARDWARE.md) for Thunderbolt 5 constraints, dock notes, and troubleshooting.
 
