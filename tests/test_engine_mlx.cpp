@@ -1119,7 +1119,7 @@ void test_model_weight_manifest_with_fake_store()
 void test_format_seam_zero_copy_bundle_and_factory()
 {
 	/* 1. Factory rejects recognized unsupported quantization methods with -ENOTSUP */
-	for (const char *qm : {"exl3", "exl2", "awq", "gptq"}) {
+	for (const char *qm : {"exl2", "awq", "gptq"}) {
 		TempDir td(std::string("reject_") + qm);
 		write_text(td.path / "config.json",
 			   std::string(R"({"model_type":"qwen3","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":")") +
@@ -1265,16 +1265,16 @@ void test_format_seam_zero_copy_bundle_and_factory()
 
 	/* 3. Nested text_config quantization_config detection in open_model_store() */
 	{
-		TempDir td("nested_exl3");
+		TempDir td("nested_exl2");
 		write_text(td.path / "config.json",
-			   R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":"exl3"}}})");
+			   R"({"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5","vocab_size":64,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":"exl2"}}})");
 		std::vector<SfTensor> ts;
 		add_f32_tensor(ts, "model.norm.weight", {64u}, std::vector<float>(64u, 1.0f), "F32");
 		write_safetensors_file(td.path / "model.safetensors", ts);
 		std::unique_ptr<ModelStore> store;
 		std::string err;
 		CHECK(open_model_store(td.path.string(), store, &err) == -ENOTSUP,
-		      "nested text_config exl3 quant_method must return -ENOTSUP");
+		      "nested text_config exl2 quant_method must return -ENOTSUP");
 	}
 
 	/* 4. Unmaterialized StackedExperts descriptor rejects direct slicing until materialized */

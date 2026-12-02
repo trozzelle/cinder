@@ -116,6 +116,7 @@ enum class WeightFormat : uint32_t {
 	GgmlBlock  = 0, /* 1-plane 1D GGML block layout (F32..IQ4_NL, BF16) */
 	MlxAffine  = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
 	Fp8Block2D = 2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3 weights, [1]=Tiled2D/OutputVec/InputVec float scales */
+	Exl3       = 3, /* 3-plane native EXL3: [0]=I16 trellis OpaqueBlob, [1]=suh InputVec, [2]=svh OutputVec/Tiled2D */
 	Unknown    = 0xFFFFFFFFu,
 };
 
@@ -129,6 +130,7 @@ enum class PlaneDtype : uint8_t {
 	U8       = 6,
 	RawBlock = 7, /* packed GGML block bytes */
 	F8E4M3   = 8, /* IEEE/OCP FP8 E4M3FN (finite + NaN, bias 7, max 448.0) */
+	I16      = 9, /* Signed 16-bit integer (EXL3 trellis words / legacy packed signs) */
 };
 
 /*
@@ -155,6 +157,7 @@ inline size_t plane_dtype_bytes(PlaneDtype dt)
 	case PlaneDtype::I32:    return 4u;
 	case PlaneDtype::U8:     return 1u;
 	case PlaneDtype::F8E4M3: return 1u;
+	case PlaneDtype::I16:    return 2u;
 	default:                 return 0u;
 	}
 }
