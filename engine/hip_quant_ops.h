@@ -3,8 +3,9 @@
  *
  * Multi-plane HIP weight descriptors (HipWeight, HipExpertWeight),
  * per-format HIP quantization vtable (HipQuantOps), and HipQuantRegistry
- * owning all quant hipFunction_t handles for WeightFormat::GgmlBlock and
- * WeightFormat::MlxAffine (native zero-copy 3-plane).
+ * owning all quant hipFunction_t handles for WeightFormat::GgmlBlock,
+ * WeightFormat::MlxAffine (native zero-copy 3-plane), and
+ * WeightFormat::Fp8Block2D (native zero-copy 2-plane FP8 E4M3FN).
  */
 #ifndef CINDER_ENGINE_HIP_QUANT_OPS_H
 #define CINDER_ENGINE_HIP_QUANT_OPS_H
@@ -38,6 +39,7 @@ struct HipWeight {
 	size_t       plane_bytes[kMaxWeightPlanes]   = {};
 	uint16_t     tile_r[kMaxWeightPlanes]        = {};
 	uint16_t     tile_k[kMaxWeightPlanes]        = {};
+	uint16_t     tile_row_phase[kMaxWeightPlanes]= {};
 	uint32_t     K                               = 0u;
 	uint32_t     R                               = 0u;
 

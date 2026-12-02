@@ -1,8 +1,9 @@
 /*
  * Cinder: engine/hip_quant_ops.cpp
  *
- * Built-in HIP quantization format handlers (WeightFormat::GgmlBlock and
- * native zero-copy 3-plane WeightFormat::MlxAffine) and HipQuantRegistry.
+ * Built-in HIP quantization format handlers (WeightFormat::GgmlBlock,
+ * native zero-copy 3-plane WeightFormat::MlxAffine, and native zero-copy
+ * 2-plane WeightFormat::Fp8Block2D) and HipQuantRegistry.
  */
 
 #include "hip_quant_ops.h"
@@ -193,7 +194,8 @@ void ggml_reset(void *state, const HipQuantDeviceOps * /*dev_ops*/)
 int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
 {
 	if (wb.n_planes != 1u || K == 0u || R == 0u ||
-	    wb.planes[0].layout != PlaneLayout::RowMajor)
+	    wb.planes[0].layout != PlaneLayout::RowMajor ||
+	    wb.planes[0].tile_row_phase != 0u)
 		return -EINVAL;
 	if (!ggml_type_is_pure(wb.ggml_type))
 		return -ENOTSUP;
@@ -228,6 +230,7 @@ int ggml_launch_embed(const void *state,
 	const auto &st = *static_cast<const GgmlHipState *>(state);
 	if (!st.fn_embed || emb.n_planes != 1u ||
 	    emb.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    emb.tile_row_phase[0] != 0u ||
 	    !emb.valid() || !ggml_type_is_pure(emb.type))
 		return -EINVAL;
 
@@ -255,7 +258,8 @@ int ggml_launch_matmul(const void *state,
 	if (!x || !y)
 		return -EINVAL;
 	const auto &st = *static_cast<const GgmlHipState *>(state);
-	if (w.n_planes != 1u || w.plane_layouts[0] != PlaneLayout::RowMajor || !w.valid())
+	if (w.n_planes != 1u || w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.tile_row_phase[0] != 0u || !w.valid())
 		return -EINVAL;
 	hipFunction_t fn = ggml_matmul_fn(st, w.type);
 	if (!fn)
@@ -470,7 +474,8 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 	uint32_t   row_bytes[3];
 	uint64_t   exp_strides[3] = {};
 	for (uint32_t p = 0u; p < 3u; p++) {
-		if (wb.planes[p].layout != PlaneLayout::RowMajor)
+		if (wb.planes[p].layout != PlaneLayout::RowMajor ||
+		    wb.planes[p].tile_row_phase != 0u)
 			return -EINVAL;
 		dtypes[p]    = wb.planes[p].dtype;
 		row_bytes[p] = wb.planes[p].row_bytes;
@@ -562,6 +567,9 @@ int mlx_launch_embed(const void *state,
 	    emb.plane_layouts[0] != PlaneLayout::RowMajor ||
 	    emb.plane_layouts[1] != PlaneLayout::RowMajor ||
 	    emb.plane_layouts[2] != PlaneLayout::RowMajor ||
+	    emb.tile_row_phase[0] != 0u ||
+	    emb.tile_row_phase[1] != 0u ||
+	    emb.tile_row_phase[2] != 0u ||
 	    !mlx_planes_valid(emb.n_planes, emb.bits, emb.group_size, d_model, emb.R,
 			      emb.plane_dtypes, emb.row_bytes, nullptr))
 		return -EINVAL;
@@ -603,6 +611,9 @@ int mlx_launch_matmul(const void *state,
 	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
 	    w.plane_layouts[1] != PlaneLayout::RowMajor ||
 	    w.plane_layouts[2] != PlaneLayout::RowMajor ||
+	    w.tile_row_phase[0] != 0u ||
+	    w.tile_row_phase[1] != 0u ||
+	    w.tile_row_phase[2] != 0u ||
 	    !mlx_planes_valid(w.n_planes, w.bits, w.group_size, w.K, w.R,
 			      w.plane_dtypes, w.row_bytes, nullptr))
 		return -EINVAL;
@@ -787,6 +798,459 @@ int mlx_launch_moe_down(const void *state,
 				128u, 1u, 1u, 0u, params);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Built-in HIP handler 3: WeightFormat::Fp8Block2D (native 2-plane FP8)      */
+/* -------------------------------------------------------------------------- */
+
+struct Fp8HipState {
+	hipFunction_t fn_embed  = nullptr;
+	hipFunction_t fn_gemv   = nullptr;
+	hipFunction_t fn_gemm   = nullptr;
+	hipFunction_t fn_moe_gu = nullptr;
+	hipFunction_t fn_moe_dn = nullptr;
+};
+
+int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
+			   const HipQuantDeviceOps * /*dev_ops*/)
+{
+	auto &st = *static_cast<Fp8HipState *>(state);
+	struct Spec {
+		const char *name;
+		hipFunction_t Fp8HipState::*slot;
+	};
+	static const Spec kSpecs[] = {
+		{"embed_lookup_fp8",             &Fp8HipState::fn_embed},
+		{"matmul_fp8_gemv",              &Fp8HipState::fn_gemv},
+		{"matmul_fp8_gemm",              &Fp8HipState::fn_gemm},
+		{"moe_gate_up_swiglu_fp8",       &Fp8HipState::fn_moe_gu},
+		{"moe_down_weighted_reduce_fp8", &Fp8HipState::fn_moe_dn},
+	};
+	for (const auto &sp : kSpecs) {
+		int rc = get_fn(loader_ctx, sp.name, st.*(sp.slot));
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+void fp8_hip_reset(void *state, const HipQuantDeviceOps * /*dev_ops*/)
+{
+	*static_cast<Fp8HipState *>(state) = Fp8HipState{};
+}
+
+bool fp8_planes_valid(GgmlType ggml_type,
+		      uint32_t n_planes,
+		      uint32_t bits,
+		      uint32_t K,
+		      uint32_t R,
+		      const PlaneDtype *dtypes,
+		      const PlaneLayout *layouts,
+		      const uint32_t *row_bytes,
+		      const uint16_t *tile_r,
+		      const uint16_t *tile_k,
+		      const uint16_t *tile_row_phase,
+		      const uint64_t *exp_strides,
+		      uint32_t &out_scale_layout,
+		      uint32_t &out_tile_r,
+		      uint32_t &out_tile_k,
+		      uint32_t &out_scale_row_elems)
+{
+	if (ggml_type != GgmlType::Unknown || n_planes != 2u || bits != 8u || K == 0u || R == 0u)
+		return false;
+	if (dtypes[0] != PlaneDtype::F8E4M3 || layouts[0] != PlaneLayout::RowMajor)
+		return false;
+	if (tile_row_phase && tile_row_phase[0] != 0u)
+		return false;
+	if (row_bytes[0] != K)
+		return false;
+	if (!plane_dtype_is_float(dtypes[1]))
+		return false;
+
+	const uint64_t s_elem = static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));
+	if (s_elem == 0u)
+		return false;
+	const uint16_t s_phase = tile_row_phase ? tile_row_phase[1] : 0u;
+
+	uint64_t min_s_per_exp = 0u;
+	switch (layouts[1]) {
+	case PlaneLayout::InputVec:
+		if (s_phase != 0u)
+			return false;
+		out_scale_layout    = 0u;
+		out_tile_r          = 1u;
+		out_tile_k          = 1u;
+		out_scale_row_elems = 1u;
+		min_s_per_exp       = s_elem;
+		break;
+
+	case PlaneLayout::OutputVec:
+		if (s_phase != 0u || static_cast<uint64_t>(row_bytes[1]) != s_elem)
+			return false;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(R), s_elem, &min_s_per_exp) ||
+		    min_s_per_exp == 0u)
+			return false;
+		out_scale_layout    = 1u;
+		out_tile_r          = 1u;
+		out_tile_k          = 1u;
+		out_scale_row_elems = 1u;
+		break;
+
+	case PlaneLayout::Tiled2D: {
+		if (tile_r[1] == 0u || tile_k[1] == 0u)
+			return false;
+		if (exp_strides && s_phase != 0u)
+			return false;
+		if (s_phase >= tile_r[1])
+			return false;
+		const uint64_t tr = static_cast<uint64_t>(tile_r[1]);
+		const uint64_t tk = static_cast<uint64_t>(tile_k[1]);
+		const uint64_t sk = (static_cast<uint64_t>(K) / tk) +
+				    ((static_cast<uint64_t>(K) % tk) != 0u ? 1u : 0u);
+		uint64_t exp_rb = 0u;
+		if (sk == 0u ||
+		    __builtin_mul_overflow(sk, s_elem, &exp_rb) ||
+		    exp_rb > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+		    static_cast<uint64_t>(row_bytes[1]) != exp_rb)
+			return false;
+		uint64_t eff_rows = 0u;
+		if (__builtin_add_overflow(static_cast<uint64_t>(s_phase),
+					   static_cast<uint64_t>(R),
+					   &eff_rows))
+			return false;
+		const uint64_t sr = (eff_rows / tr) + ((eff_rows % tr) != 0u ? 1u : 0u);
+		if (sr == 0u || __builtin_mul_overflow(sr, exp_rb, &min_s_per_exp) ||
+		    min_s_per_exp == 0u)
+			return false;
+		out_scale_layout    = 2u;
+		out_tile_r          = static_cast<uint32_t>(tile_r[1]);
+		out_tile_k          = static_cast<uint32_t>(tile_k[1]);
+		out_scale_row_elems = static_cast<uint32_t>(sk);
+		break;
+	}
+
+	default:
+		return false;
+	}
+
+	if (exp_strides) {
+		uint64_t min_w_str = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+					   static_cast<uint64_t>(row_bytes[0]),
+					   &min_w_str) ||
+		    exp_strides[0] < min_w_str)
+			return false;
+		if (layouts[1] == PlaneLayout::InputVec) {
+			if (exp_strides[1] != 0u &&
+			    ((exp_strides[1] % s_elem) != 0u || exp_strides[1] < s_elem))
+				return false;
+		} else {
+			if ((exp_strides[1] % s_elem) != 0u || exp_strides[1] < min_s_per_exp)
+				return false;
+		}
+	}
+	return true;
+}
+
+int fp8_hip_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
+{
+	if (wb.ggml_type != GgmlType::Unknown || wb.n_planes != 2u || wb.bits != 8u ||
+	    K == 0u || R == 0u)
+		return -EINVAL;
+
+	PlaneDtype  dtypes[2]{};
+	PlaneLayout layouts[2]{};
+	uint32_t    row_bytes[2]{};
+	uint16_t    tile_r[2]{};
+	uint16_t    tile_k[2]{};
+	uint16_t    tile_row_phase[2]{};
+	uint64_t    exp_strides[2]{};
+
+	for (uint32_t p = 0u; p < 2u; p++) {
+		dtypes[p]         = wb.planes[p].dtype;
+		layouts[p]        = wb.planes[p].layout;
+		row_bytes[p]      = wb.planes[p].row_bytes;
+		tile_r[p]         = wb.planes[p].tile_r;
+		tile_k[p]         = wb.planes[p].tile_k;
+		tile_row_phase[p] = wb.planes[p].tile_row_phase;
+	}
+
+	if (is_expert) {
+		if (wb.planes[0].expert_stride != 0u) {
+			exp_strides[0] = wb.planes[0].expert_stride;
+		} else if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+						  static_cast<uint64_t>(row_bytes[0]),
+						  &exp_strides[0])) {
+			return -EINVAL;
+		}
+
+		if (layouts[1] == PlaneLayout::InputVec) {
+			/* 0 means shared scalar scale across all experts; >0 is per-expert stride */
+			exp_strides[1] = wb.planes[1].expert_stride;
+		} else if (wb.planes[1].expert_stride != 0u) {
+			exp_strides[1] = wb.planes[1].expert_stride;
+		} else if (layouts[1] == PlaneLayout::OutputVec) {
+			if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+						   static_cast<uint64_t>(row_bytes[1]),
+						   &exp_strides[1]))
+				return -EINVAL;
+		} else if (layouts[1] == PlaneLayout::Tiled2D) {
+			if (tile_r[1] == 0u)
+				return -EINVAL;
+			const uint64_t tr = static_cast<uint64_t>(tile_r[1]);
+			const uint64_t sr = (static_cast<uint64_t>(R) / tr) +
+					    ((static_cast<uint64_t>(R) % tr) != 0u ? 1u : 0u);
+			if (__builtin_mul_overflow(sr, static_cast<uint64_t>(row_bytes[1]),
+						   &exp_strides[1]))
+				return -EINVAL;
+		}
+	}
+
+	uint32_t scale_layout = 0u, tr_u32 = 0u, tk_u32 = 0u, scale_row_elems = 0u;
+	if (!fp8_planes_valid(wb.ggml_type, wb.n_planes, wb.bits, K, R,
+			      dtypes, layouts, row_bytes, tile_r, tile_k, tile_row_phase,
+			      is_expert ? exp_strides : nullptr,
+			      scale_layout, tr_u32, tk_u32, scale_row_elems))
+		return -EINVAL;
+
+	/* When caller populated plane nbytes, also verify they cover the required span */
+	if (wb.planes[0].nbytes != 0u) {
+		uint64_t w_need = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(R),
+					   static_cast<uint64_t>(row_bytes[0]),
+					   &w_need) ||
+		    wb.planes[0].nbytes < w_need)
+			return -EINVAL;
+	}
+	if (wb.planes[1].nbytes != 0u) {
+		const uint64_t s_elem = static_cast<uint64_t>(plane_dtype_bytes(dtypes[1]));
+		uint64_t s_need = s_elem;
+		if (layouts[1] == PlaneLayout::OutputVec) {
+			if (__builtin_mul_overflow(static_cast<uint64_t>(R), s_elem, &s_need))
+				return -EINVAL;
+		} else if (layouts[1] == PlaneLayout::Tiled2D) {
+			uint64_t eff_rows = 0u;
+			if (__builtin_add_overflow(static_cast<uint64_t>(tile_row_phase[1]),
+						   static_cast<uint64_t>(R),
+						   &eff_rows))
+				return -EINVAL;
+			const uint64_t tr = static_cast<uint64_t>(tile_r[1]);
+			const uint64_t sr = (eff_rows / tr) + ((eff_rows % tr) != 0u ? 1u : 0u);
+			if (__builtin_mul_overflow(sr, static_cast<uint64_t>(row_bytes[1]), &s_need))
+				return -EINVAL;
+		}
+		if (wb.planes[1].nbytes < s_need)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+int fp8_hip_launch_embed(const void *state,
+			 const HipQuantLaunchCtx &lc,
+			 const HipWeight &emb,
+			 void *token_ids_buf,
+			 void *out_ptr,
+			 uint32_t n_tokens,
+			 uint32_t d_model,
+			 int32_t single_tok_id)
+{
+	if (n_tokens == 0u || d_model == 0u)
+		return 0;
+	if ((single_tok_id < 0 && !token_ids_buf) || !out_ptr)
+		return -EINVAL;
+	const auto &st = *static_cast<const Fp8HipState *>(state);
+	if (!st.fn_embed || !emb.valid() || (emb.K != 0u && emb.K != d_model))
+		return -EINVAL;
+
+	uint32_t scale_layout = 0u, tile_r = 0u, tile_k = 0u, scale_row_elems = 0u;
+	if (!fp8_planes_valid(emb.type, emb.n_planes, emb.bits, d_model, emb.R,
+			      emb.plane_dtypes, emb.plane_layouts, emb.row_bytes,
+			      emb.tile_r, emb.tile_k, emb.tile_row_phase, nullptr,
+			      scale_layout, tile_r, tile_k, scale_row_elems))
+		return -EINVAL;
+
+	void    *w_buf          = emb.bufs[0];
+	void    *s_buf          = emb.bufs[1];
+	void    *tok_ptr        = token_ids_buf ? token_ids_buf : lc.dummy_buf;
+	uint32_t scale_dtype    = static_cast<uint32_t>(emb.plane_dtypes[1]);
+	uint32_t w_rb           = emb.row_bytes[0];
+	uint32_t tile_row_phase = static_cast<uint32_t>(emb.tile_row_phase[1]);
+
+	void *params[] = {
+		&w_buf, &s_buf, &tok_ptr, &out_ptr,
+		&n_tokens, &d_model, &scale_dtype, &scale_layout,
+		&w_rb, &tile_r, &tile_k, &scale_row_elems, &tile_row_phase, &single_tok_id
+	};
+	return lc.launch_kernel(lc.ctx, st.fn_embed, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+}
+
+int fp8_hip_launch_matmul(const void *state,
+			  const HipQuantLaunchCtx &lc,
+			  void *x,
+			  uint32_t n_tokens,
+			  const HipWeight &w,
+			  void *bias,
+			  void *y)
+{
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	if (!x || !y)
+		return -EINVAL;
+	const auto &st = *static_cast<const Fp8HipState *>(state);
+	if (!w.valid())
+		return -EINVAL;
+
+	uint32_t scale_layout = 0u, tile_r = 0u, tile_k = 0u, scale_row_elems = 0u;
+	if (!fp8_planes_valid(w.type, w.n_planes, w.bits, w.K, w.R,
+			      w.plane_dtypes, w.plane_layouts, w.row_bytes,
+			      w.tile_r, w.tile_k, w.tile_row_phase, nullptr,
+			      scale_layout, tile_r, tile_k, scale_row_elems))
+		return -EINVAL;
+
+	const bool use_gemv = (n_tokens == 1u);
+	hipFunction_t fn    = use_gemv ? st.fn_gemv : st.fn_gemm;
+	if (!fn)
+		return -EINVAL;
+
+	void    *w_buf          = w.bufs[0];
+	void    *s_buf          = w.bufs[1];
+	void    *bias_p         = bias ? bias : lc.dummy_buf;
+	uint32_t K              = w.K;
+	uint32_t R              = w.R;
+	uint32_t scale_dtype    = static_cast<uint32_t>(w.plane_dtypes[1]);
+	uint32_t w_rb           = w.row_bytes[0];
+	uint32_t tile_row_phase = static_cast<uint32_t>(w.tile_row_phase[1]);
+	uint32_t has_bias       = bias ? 1u : 0u;
+
+	void *params[] = {
+		&x, &w_buf, &s_buf, &bias_p, &y,
+		&n_tokens, &K, &R, &scale_dtype, &scale_layout,
+		&w_rb, &tile_r, &tile_k, &scale_row_elems, &tile_row_phase, &has_bias
+	};
+	const unsigned int row_blocks = (w.R + 3u) / 4u;
+	const unsigned int tok_blocks = use_gemv ? 1u : ((n_tokens + 3u) / 4u);
+	return lc.launch_kernel(lc.ctx, fn, row_blocks, tok_blocks, 1u,
+				128u, 1u, 1u, 0u, params);
+}
+
+int fp8_hip_launch_moe_gate_up(const void *state,
+			       const HipQuantLaunchCtx &lc,
+			       void *x,
+			       const HipExpertWeight &gate,
+			       const HipExpertWeight &up,
+			       bool fused_gate_up,
+			       void *expert_ids,
+			       void *moe_act,
+			       uint32_t n_tokens,
+			       uint32_t d_model,
+			       uint32_t d_ff_exp,
+			       uint32_t top_k,
+			       uint32_t exp_start,
+			       uint32_t exp_end)
+{
+	if (n_tokens == 0u || top_k == 0u || d_ff_exp == 0u)
+		return 0;
+	if (!x || !expert_ids || !moe_act)
+		return -EINVAL;
+	if (static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k) >
+	    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+		return -EINVAL;
+
+	uint32_t req_rows = d_ff_exp;
+	if (fused_gate_up) {
+		if (d_ff_exp > std::numeric_limits<uint32_t>::max() / 2u)
+			return -EINVAL;
+		req_rows = 2u * d_ff_exp;
+	}
+	const auto &st = *static_cast<const Fp8HipState *>(state);
+	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
+	if (!st.fn_moe_gu || !gate.valid() || !u_ref.valid())
+		return -EINVAL;
+
+	uint32_t g_scale_layout = 0u, g_tile_r = 0u, g_tile_k = 0u, g_scale_row_elems = 0u;
+	uint32_t u_scale_layout = 0u, u_tile_r = 0u, u_tile_k = 0u, u_scale_row_elems = 0u;
+	if (!fp8_planes_valid(gate.type, gate.n_planes, gate.bits, d_model, req_rows,
+			      gate.plane_dtypes, gate.plane_layouts, gate.row_bytes,
+			      gate.tile_r, gate.tile_k, nullptr, gate.expert_stride,
+			      g_scale_layout, g_tile_r, g_tile_k, g_scale_row_elems) ||
+	    !fp8_planes_valid(u_ref.type, u_ref.n_planes, u_ref.bits, d_model, req_rows,
+			      u_ref.plane_dtypes, u_ref.plane_layouts, u_ref.row_bytes,
+			      u_ref.tile_r, u_ref.tile_k, nullptr, u_ref.expert_stride,
+			      u_scale_layout, u_tile_r, u_tile_k, u_scale_row_elems))
+		return -EINVAL;
+
+	void    *gw            = gate.bufs[0];
+	void    *gs            = gate.bufs[1];
+	void    *uw            = u_ref.bufs[0];
+	void    *us            = u_ref.bufs[1];
+	uint32_t fused_u32     = fused_gate_up ? 1u : 0u;
+	uint32_t g_scale_dtype = static_cast<uint32_t>(gate.plane_dtypes[1]);
+	uint32_t gw_rb         = gate.row_bytes[0];
+	uint32_t u_scale_dtype = static_cast<uint32_t>(u_ref.plane_dtypes[1]);
+	uint32_t uw_rb         = u_ref.row_bytes[0];
+	uint64_t gw_str        = gate.expert_stride[0];
+	uint64_t gs_str        = gate.expert_stride[1];
+	uint64_t uw_str        = u_ref.expert_stride[0];
+	uint64_t us_str        = u_ref.expert_stride[1];
+	const unsigned int row_blocks = (d_ff_exp + 3u) / 4u;
+
+	void *params[] = {
+		&x, &gw, &gs, &uw, &us, &expert_ids, &moe_act,
+		&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
+		&g_scale_dtype, &g_scale_layout, &gw_rb, &g_tile_r, &g_tile_k, &g_scale_row_elems,
+		&u_scale_dtype, &u_scale_layout, &uw_rb, &u_tile_r, &u_tile_k, &u_scale_row_elems,
+		&gw_str, &gs_str, &uw_str, &us_str
+	};
+	return lc.launch_kernel(lc.ctx, st.fn_moe_gu, row_blocks, n_tokens * top_k, 1u,
+				128u, 1u, 1u, 0u, params);
+}
+
+int fp8_hip_launch_moe_down(const void *state,
+			    const HipQuantLaunchCtx &lc,
+			    void *moe_act,
+			    const HipExpertWeight &down,
+			    void *expert_ids,
+			    void *expert_weights,
+			    void *out,
+			    uint32_t n_tokens,
+			    uint32_t d_model,
+			    uint32_t d_ff_exp,
+			    uint32_t top_k,
+			    uint32_t exp_start,
+			    uint32_t exp_end)
+{
+	if (n_tokens == 0u || d_model == 0u)
+		return 0;
+	if (!moe_act || !expert_ids || !expert_weights || !out)
+		return -EINVAL;
+	const auto &st = *static_cast<const Fp8HipState *>(state);
+	if (!st.fn_moe_dn || !down.valid())
+		return -EINVAL;
+
+	uint32_t scale_layout = 0u, tile_r = 0u, tile_k = 0u, scale_row_elems = 0u;
+	if (!fp8_planes_valid(down.type, down.n_planes, down.bits, d_ff_exp, d_model,
+			      down.plane_dtypes, down.plane_layouts, down.row_bytes,
+			      down.tile_r, down.tile_k, nullptr, down.expert_stride,
+			      scale_layout, tile_r, tile_k, scale_row_elems))
+		return -EINVAL;
+
+	void    *dw          = down.bufs[0];
+	void    *ds          = down.bufs[1];
+	uint32_t scale_dtype = static_cast<uint32_t>(down.plane_dtypes[1]);
+	uint32_t dw_rb       = down.row_bytes[0];
+	uint64_t dw_str      = down.expert_stride[0];
+	uint64_t ds_str      = down.expert_stride[1];
+	const unsigned int row_blocks = (d_model + 3u) / 4u;
+
+	void *params[] = {
+		&moe_act, &dw, &ds, &expert_ids, &expert_weights, &out,
+		&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end,
+		&scale_dtype, &scale_layout, &dw_rb, &tile_r, &tile_k, &scale_row_elems,
+		&dw_str, &ds_str
+	};
+	return lc.launch_kernel(lc.ctx, st.fn_moe_dn, row_blocks, n_tokens, 1u,
+				128u, 1u, 1u, 0u, params);
+}
+
 const HipQuantOps kGgmlHipOps = {
 	WeightFormat::GgmlBlock,
 	"ggml_block",
@@ -811,6 +1275,18 @@ const HipQuantOps kMlxHipOps = {
 	&mlx_launch_moe_down,
 };
 
+const HipQuantOps kFp8HipOps = {
+	WeightFormat::Fp8Block2D,
+	"fp8_block2d",
+	&fp8_hip_load_functions,
+	&fp8_hip_reset,
+	&fp8_hip_validate_bundle,
+	&fp8_hip_launch_embed,
+	&fp8_hip_launch_matmul,
+	&fp8_hip_launch_moe_gate_up,
+	&fp8_hip_launch_moe_down,
+};
+
 } /* namespace */
 
 struct HipQuantRegistry::Impl {
@@ -818,6 +1294,7 @@ struct HipQuantRegistry::Impl {
 
 	GgmlHipState      ggml_state;
 	MlxHipState       mlx_state;
+	Fp8HipState       fp8_state;
 	HipQuantDeviceOps dev_ops{};
 	bool              has_dev_ops = false;
 
@@ -832,6 +1309,7 @@ struct HipQuantRegistry::Impl {
 	{
 		entries[count++] = Entry{kGgmlHipOps, &ggml_state};
 		entries[count++] = Entry{kMlxHipOps,  &mlx_state};
+		entries[count++] = Entry{kFp8HipOps,  &fp8_state};
 	}
 
 	const Entry *lookup(WeightFormat fmt) const
