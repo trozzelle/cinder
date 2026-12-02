@@ -1,6 +1,6 @@
 # Cinder
 
-Zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and LLM inference stack for Apple Silicon Macs over Thunderbolt 5, running unmodified upstream Linux GPU drivers in a normal macOS process on top of stock Apple-signed `TinyGPU.app`.
+Zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and heterogeneous Apple Silicon + AMD LLM inference stack for macOS over Thunderbolt 5, running unmodified upstream Linux GPU drivers in a normal macOS process on top of stock Apple-signed `TinyGPU.app`.
 
 ## Language
 
@@ -37,11 +37,11 @@ The persistent macOS userspace daemon that holds an exclusive per-GPU lockfile (
 _Avoid_: GPU server, driver service
 
 **Cinder Wire**:
-The deep C11 protocol and transport module shared by `cinderd` and its clients, owning `SOCK_STREAM` `SCM_RIGHTS` framing, lazy Slab Bundle delivery, contiguous extent coalescing/stitching, multiplexed `req_id` RPC, and Linux↔Darwin wire errno normalization.
+The deep C11 protocol and transport module (`src/cinder_wire.h/.c`) shared by `cinderd` and its clients, owning `SOCK_STREAM` `SCM_RIGHTS` framing, lazy Slab Bundle delivery, contiguous extent coalescing/stitching, multiplexed `req_id` RPC, and Linux↔Darwin wire errno normalization.
 _Avoid_: RPC layer, socket helpers, wire glue
 
 **Slab Bundle**:
-The uniform Wire v2 payload prefix (`nslab_fds` + `cinder_slab_desc[]`) prepended whenever `CINDER_FLAG_HAS_SLAB_FDS` is set, pairing `SCM_RIGHTS` slab `shm_fd`s with `slab_id`s identically across every slab-returning opcode (`LX_MMAP`, `HSA_BO_ALLOC`, and future Stage 2 `IMPORT_IOSURF`).
+The uniform Wire v2 payload prefix (`nslab_fds` + `cinder_slab_desc[]`, `docs/adr/0001-uniform-slab-bundle-wire-v2.md`) prepended whenever `CINDER_FLAG_HAS_SLAB_FDS` is set, pairing `SCM_RIGHTS` slab `shm_fd`s with `slab_id`s identically across every slab-returning opcode (`LX_MMAP`, `HSA_BO_ALLOC`, and future `IMPORT_IOSURF`).
 _Avoid_: fd trailer, mmap header
 
 **KFD Sysfs Codec**:
@@ -55,23 +55,25 @@ The Linux-file DRM/KFD client surface (`CINDER_OP_LX_*`, `libmlg_drm.dylib`, `ci
 _Avoid_: Vulkan path, DRM bridge
 
 **Cinder HIP (`libamdhip64.dylib` + `cinder-hipcc.sh`)**:
-The native macOS arm64 HIP 7 runtime (`ROCm/hrx-system` `libhrx` over `libamdf` + `libmlg_drm` + `cinderd`, staged under `build/hip/`) paired with `scripts/cinder-hipcc.sh` (Homebrew LLVM/LLD + extracted ROCm 7.0.51831 headers and device bitcode) for compiling and executing `gfx1201` HSACO kernels and HIP 7 applications such as TensorFold with SIP enabled.
+The native macOS `arm64` HIP 7 runtime (`ROCm/hrx-system` `libhrx` over `libamdf` + `libmlg_drm` + `cinderd`, staged under `build/hip/`) paired with `scripts/cinder-hipcc.sh` (Homebrew LLVM/LLD + extracted ROCm 7.0.51831 headers and device bitcode) for compiling and executing `gfx1201` HSACO kernels and HIP 7 applications with SIP enabled.
 _Avoid_: ROCm port, HIP emulator
 
 **Path 2 (HSA Compute)**:
-The native compute session surface (`CINDER_OP_HSA_*`, `libhsa-runtime64.dylib`, `transport_cinder.cpp`) backed by `rt/kfd_session.h` and `rt/compute.h`, serving ROCm/HSA runtimes such as `LSE`.
+The native compute session surface (`CINDER_OP_HSA_*`, `libhsa-runtime64.dylib`, `transport_cinder.cpp`) backed by `rt/kfd_session.h` and `rt/compute.h`, serving ROCm/HSA runtimes.
 _Avoid_: ROCm shim, KFD path
 
 **Cinder Metal Fabric (`libcinder_metal`)**:
-The Stage 2a C11/ObjC++ shared library (`src/cinder_metal.h/.mm` → `build/metal/libcinder_metal.dylib`, linking only `Metal` and `Foundation`) plus header-only HIP/HSA adapters (`src/cinder_metal_hip.h`, `src/cinder_metal_hsa.h`) that wrap `16 KiB`-aligned Cinder DART `MAP_SHARED` GTT slabs into zero-copy `MTLBuffer`s (`newBufferWithBytesNoCopy:MTLResourceStorageModeShared`) with strict `@autoreleasepool` release-before-free teardown and staged A/B benchmarking mode.
+The C11/ObjC++ shared library (`src/cinder_metal.h/.mm` → `build/metal/libcinder_metal.dylib`, linking only `Metal` and `Foundation`) plus header-only HIP/HSA adapters (`src/cinder_metal_hip.h`, `src/cinder_metal_hsa.h`) that wrap `16 KiB`-aligned Cinder DART `MAP_SHARED` GTT slabs into zero-copy `MTLBuffer`s (`newBufferWithBytesNoCopy:MTLResourceStorageModeShared`) with strict `@autoreleasepool` release-before-free teardown and staged A/B benchmarking mode.
 _Avoid_: IOSurface shim, Metal bridge hack
 
 **Cross-GPU Handoff Ring (`cinder_metal_ring`)**:
-The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_ring.h/.c`, offline ASan/UBSan/TSan verified) providing explicit slot ownership states, ARM64 outer-shareable coherence barriers (`dmb oshst` / `dmb oshld`), and injected `cinder_metal_ring_ops` for both low-latency ping-pong (drafter/target) and overlapped streaming (layer/MoE split).
+The dependency-free C11 N-slot (`1..16`) FIFO transfer ring (`src/cinder_metal_ring.h/.c`) providing explicit slot ownership states, ARM64 outer-shareable coherence barriers (`dmb oshst` / `dmb oshld`), and injected `cinder_metal_ring_ops` for both low-latency ping-pong (drafter/target) and overlapped streaming (layer/MoE split).
 _Avoid_: Transfer queue, lockless buffer
 
+### Inference Engine & Serving
+
 **Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`)**:
-The Stage 2b self-contained C++20/ObjC++ heterogeneous inference stack (`engine/` → `build/cinder-infer`, `build/cinder-serve`, and `build/engine/r9700_ops.hsaco`) built directly on `libcinder_metal`, `cinder_metal_ring`, modular Metal 4 MSL (`engine/kernels/metal_ops.metal`, `quant_ggml.metal`, `quant_mlx.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/r9700_ops.hip`, `quant_ggml.hip`, `quant_mlx.hip`). Reads both multi-shard GGUF (11 pure GGML quants) and native zero-copy 3-plane MLX 4-bit/8-bit Affine safetensors through a unified **ModelStore** + **WeightBundle** seam (`engine/model_store.h/.cpp`, `engine/quant_format.h/.cpp`), runs `llama`/`qwen2`/`qwen3`, `qwen35`, `qwen35moe`, and `qwen4exp` (`mHC` + `QSA` + `PLE` + `GDN` + `MoE` + MTP) across all 6 modes (`single-*`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` with external or native MTP drafters), manages `FullAttention` KV caches through a unified **KvBlockPool** (`block_size = 16`, `F16`/`Q8_0`/`Q4_0`, adaptive 2-pass Split-K FlashDecoding at `seq_len >= 512`), accelerates multi-turn & system-prompt reuse via in-VRAM CoW prefix sharing paired with a bounded host-RAM **PrefixCache** (`engine/prefix_cache.h/.cpp`), and serves OpenAI HTTP/SSE clients via `cinder-serve` (`engine/server.h/.cpp`).
+The self-contained C++20/ObjC++ heterogeneous inference stack (`engine/` → `build/cinder-infer`, `build/cinder-serve`, `build/engine/metal_ops.metallib`, and `build/engine/r9700_ops.hsaco`) built on `libcinder_metal`, `cinder_metal_ring`, modular Metal 4 MSL (`engine/kernels/{metal_ops,metal_common,quant_ggml,quant_mlx}.metal`), and R9700 `gfx1201` HIP 7 (`engine/kernels/{r9700_ops,hip_common,quant_ggml,quant_mlx}.hip`). Executes `llama`, `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, and `qwen4exp` across GGUF and native zero-copy 3-plane MLX Affine safetensors in all 6 execution modes (`single-*`, `layer-split`, `expert-split`, `prefill-decode`, and `speculative` with external or native MTP drafters), and serves OpenAI HTTP/SSE clients via `cinder-serve` (`engine/server.h/.cpp`).
 _Avoid_: llama.cpp wrapper, runtime fork
 
 **ModelStore**:
@@ -79,23 +81,23 @@ The format-agnostic checkpoint seam (`engine/model_store.h/.cpp`, `open_model_st
 _Avoid_: Weight loader helper, format wrapper
 
 **SafetensorsHfArchive**:
-The shared zero-GPU safetensors shard `mmap` loader, HuggingFace `config.json` / `tokenizer.json` parser, and canonical tensor-name mapper (`engine/safetensors_hf.h/.cpp`) reused by `MlxSafetensorsStore` and future safetensors-backed formats (e.g., EXL3, FP8) so new formats avoid duplicating archive/config/tokenizer plumbing.
+The shared zero-GPU safetensors shard `mmap` loader, HuggingFace `config.json` / `tokenizer.json` parser, and canonical tensor-name mapper (`engine/safetensors_hf.h/.cpp`) reused by `MlxSafetensorsStore` and future safetensors-backed formats (e.g., EXL3, FP8).
 _Avoid_: Safetensors helper, HF utils
 
 **WeightBundle & Quant Registries**:
-The multi-plane weight contract (`WeightBundle` + up to 4 typed `WeightPlane`s with `PlaneLayout` `{RowMajor, Tiled2D, InputVec, OutputVec, OpaqueBlob}`, tile geometry `tile_r`/`tile_k`, format scalar metadata `format_flags`/`format_meta[2]`, and `TensorView::total_nbytes()` in `engine/model_config.h`) paired with layout-aware span/slice helpers and runtime-extensible per-backend vtables: `QuantCpuOps` (`engine/quant_format.h/.cpp`), `MetalQuantOps` / `MetalQuantRegistry` (`engine/metal_quant_ops.h/.mm`), and `HipQuantOps` / `HipQuantRegistry` with `HipQuantDeviceOps` shared constant-table callbacks (`engine/hip_quant_ops.h/.cpp`). Keeps `CpuRefBackend`, `MetalBackend`, `HipBackend`, `ModelWeightManifest`, and `DualGpuEngine` format-agnostic across both 1D row-strided and 2D tiled / auxiliary-vector quantization formats.
-_Avoid_: GgmlType extension hack, format switch table
+The multi-plane weight contract (`WeightBundle` + up to 4 typed `WeightPlane`s with `PlaneLayout` `{RowMajor, Tiled2D, InputVec, OutputVec, OpaqueBlob}`, tile geometry `tile_r`/`tile_k`, format scalar metadata `format_flags`/`format_meta[2]`, and `TensorView::total_nbytes()` in `engine/model_config.h`) paired with layout-aware span/slice helpers and runtime-extensible per-backend quant registries (`QuantCpuOps` in `engine/quant_format.{h,cpp}`, `MetalQuantOps` in `engine/metal_quant_ops.{h,mm}`, `HipQuantOps` + `HipQuantDeviceOps` in `engine/hip_quant_ops.{h,cpp}`).
+_Avoid_: GgmlType extension, inline repack, monolithic kernel switch
 
 **ModelWeightManifest**:
-The zero-GPU-dependency weight resolution and validation module (`engine/model_weight_manifest.h/.cpp`) sitting between `ModelStore` and the `ComputeBackend` adapters (`CpuRefBackend`, `MetalBackend`, `HipBackend`). Resolves all tensor alias fallbacks, fused-vs-split tensor layouts (mHC `down_inject`, Gated DeltaNet `attn_qkvz`/`ssm_ba`, MoE `ffn_gate_up_exps`/`ffn_gate_up_shexp`), shape/type invariants, and derived layer/MTP metadata into a zero-copy `ModelWeightManifest` descriptor tree without materializing multi-GB weight buffers.
+The zero-GPU semantic weight-mapping module (`engine/model_weight_manifest.h/.cpp`) between `ModelStore` and `ComputeBackend` adapters (`CpuRefBackend`, `MetalBackend`, `HipBackend`). Resolves tensor alias fallbacks, fused-vs-split tensor layouts (mHC `down_inject`, Gated DeltaNet `attn_qkvz`/`ssm_ba`, MoE `ffn_gate_up_exps`/`ffn_gate_up_shexp`), shape/type invariants, and derived layer/MTP metadata into a zero-copy `ModelWeightManifest` descriptor tree without materializing weight buffers.
 _Avoid_: Weight parser helper, loader glue
 
 **KvBlockPool**:
-The Stage 2b.4 zero-GPU-dependency paged KV allocator (`engine/kv_block_pool.h/.cpp`, `block_size = 16`) owned by `BackendStateCoordinator` across `CpuRefBackend`, `MetalBackend`, and `HipBackend`. Allocates head-major `[num_blocks, n_kv_heads, 16, row_bytes]` KV pools supporting independent `F16`/`Q8_0`/`Q4_0` K/V quantization (`--kv-type`, `--kv-type-k`, `--kv-type-v`, `--kv-pool-tokens`), content-addressed SplitMix64 full-block Copy-on-Write (CoW) prefix sharing with exact 16-token verification, O(1) intrusive warm-block LRU eviction, atomic multi-slot `reserve_batch_kv_blocks()` (`-ENOSPC` with zero partial mutation), and per-slot dirty ranges for minimal GPU block-table sync.
+The zero-GPU-dependency paged KV allocator (`engine/kv_block_pool.h/.cpp`, `block_size = 16`) owned by `BackendStateCoordinator` across `CpuRefBackend`, `MetalBackend`, and `HipBackend`. Allocates head-major `[num_blocks, n_kv_heads, 16, row_bytes]` KV pools supporting independent `F16`/`Q8_0`/`Q4_0` K/V quantization (`--kv-type`, `--kv-type-k`, `--kv-type-v`, `--kv-pool-tokens`), content-addressed SplitMix64 full-block Copy-on-Write (CoW) prefix sharing with exact 16-token verification, O(1) intrusive warm-block LRU eviction, atomic multi-slot `reserve_batch_kv_blocks()` (`-ENOSPC` with zero partial mutation), and per-slot dirty ranges for minimal GPU block-table sync.
 _Avoid_: Paged buffer hack, KV arena
 
 **BackendStateCoordinator**:
-The deep zero-GPU-dependency state module (`engine/backend_state_coordinator.h/.cpp`) owning `KvBlockPool` lifecycle, CoW write-guards, `StateSnapshot` v2 framing, and `PrefillDecode` layer-state export/import above the `DeviceStateAdapter` seam (`CpuRefBackend`, `MetalBackend`, `HipBackend`, and offline test fakes), executing device transfers via one atomic `transfer_batch()` call to preserve unified-memory zero-staging on CPU/Metal and single-`sync()` pipelined DMA over Thunderbolt 5 on R9700 HIP.
+The deep zero-GPU-dependency state module (`engine/backend_state_coordinator.h/.cpp`) owning `KvBlockPool` lifecycle, CoW write-guards, `StateSnapshot` v2 framing, and `PrefillDecode` layer-state export/import above the `DeviceStateAdapter` seam (`CpuRefBackend`, `MetalBackend`, `HipBackend`, and offline test fakes), executing device transfers via one atomic `transfer_batch()` call.
 _Avoid_: State helper, snapshot wrapper, KV manager
 
 **PrefixCache**:
@@ -103,8 +105,10 @@ The bounded LRU host-RAM snapshot cache (`engine/prefix_cache.h/.cpp`) storing s
 _Avoid_: KV cache pool, prompt cache hack
 
 **DualGpuEngine**:
-The unified Stage 2b execution module (`engine/scheduler.h/.cpp`, `engine/scheduler_exec.cpp`) orchestrating 1-device (`SingleCpu`, `SingleMetal`, `SingleHip`) and 2-device (`LayerSplit`, `ExpertSplit`, `Speculative` [external & native MTP], `PrefillDecode`) topologies over `ComputeBackend` and `cinder_metal_ring`. Drives both synchronous `generate()` and iteration-level `1..16`-slot continuous batching through one execution loop with chunked prefill interleaving, solo overlapped dual-GPU prefill pipelines, immediate block reclamation on slot completion, immutable full-block in-VRAM CoW prefix sharing + hybrid `PrefixCache` capture/restore, watermark-gated admission (`kDecodeHeadroomBlocks = 2`), atomic dual-backend pre-step reservation with graceful host-RAM preemption (`preempted_` prioritized ahead of `pending_`), mid-stream & preempted disconnect cancellation, and Option 2 hybrid speculative auto-switch (solo zero-replay external/MTP speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2`, seals full KV blocks only after acceptance, and resumes automatically on the next solo request once idle).
+The unified execution module (`engine/scheduler.h/.cpp`, `engine/scheduler_exec.cpp`) orchestrating 1-device (`SingleCpu`, `SingleMetal`, `SingleHip`) and 2-device (`LayerSplit`, `ExpertSplit`, `Speculative` [external & native MTP], `PrefillDecode`) topologies over `ComputeBackend` and `cinder_metal_ring`. Drives both synchronous `generate()` and iteration-level `1..16`-slot continuous batching through one execution loop with chunked prefill interleaving, solo overlapped dual-GPU prefill pipelines, immediate block reclamation on slot completion, immutable full-block in-VRAM CoW prefix sharing + hybrid `PrefixCache` capture/restore, watermark-gated admission (`kDecodeHeadroomBlocks = 2`), atomic dual-backend pre-step reservation with graceful host-RAM preemption (`preempted_` prioritized ahead of `pending_`), mid-stream & preempted disconnect cancellation, and hybrid speculative auto-switch (solo zero-replay speculative decoding that transitions cleanly to batched target decode at concurrency `≥ 2`, seals full KV blocks only after acceptance, and resumes automatically on the next solo request once idle).
 _Avoid_: Request queue loop, static batcher, separate `ContinuousBatcher` module
+
+### Telemetry & Operations
 
 **`cinder-stat`**:
 The zero-dependency C11 telemetry CLI querying `CINDER_OP_TELEMETRY` over Cinder Wire for live SMU sensors (temperature, power, load, clocks, `VDDGFX`), VRAM/GTT heaps, DART pool stats, and active GPU clients.
