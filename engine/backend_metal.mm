@@ -2332,6 +2332,7 @@ private:
 	{
 		metal4_library_ = nil;
 		metal4_status_.clear();
+#if defined(__MAC_26_0)
 		if (@available(macOS 26.0, *)) {
 			if (![device_ supportsFamily:MTLGPUFamilyApple10]) {
 				metal4_status_ = "GPU does not support MTLGPUFamilyApple10";
@@ -2341,6 +2342,10 @@ private:
 			metal4_status_ = "requires macOS 26 or newer";
 			return;
 		}
+#else
+		metal4_status_ = "built with macOS SDK older than 26.0";
+		return;
+#endif
 
 		std::vector<std::string> candidates;
 		const char *env_path = std::getenv("CINDER_METAL4_METALLIB");

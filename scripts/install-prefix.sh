@@ -7,7 +7,7 @@
 #   bin/cinder
 #   libexec/cinder/{cinderd,cinder-stat,cinder-infer,cinder-serve,...}
 #   lib/{libcinder_metal.dylib,libmlg_drm.dylib,libdrm_mlg.dylib,libamdhip64.dylib,...}
-#   share/cinder/{VERSION,install.json,metal_ops.metallib,r9700_ops.hsaco,rocm-sysroot/}
+#   share/cinder/{VERSION,install.json,metal_ops.metallib,metal4_ops.metallib,r9700_ops.hsaco,rocm-sysroot/}
 #   share/vulkan/icd.d/radeon_icd.json
 
 set -euo pipefail
@@ -446,6 +446,9 @@ if (( STAGE_CORE )); then
 
   if [[ -f "$ROOT/build/engine/metal_ops.metallib" ]]; then
     stage_file "core" "$ROOT/build/engine/metal_ops.metallib" "share/cinder/metal_ops.metallib"
+  fi
+  if [[ -f "$ROOT/build/engine/metal4_ops.metallib" ]]; then
+    stage_file "core" "$ROOT/build/engine/metal4_ops.metallib" "share/cinder/metal4_ops.metallib"
   fi
 
   printf '%s\n' "$VERSION" > "$PREFIX/share/cinder/VERSION"

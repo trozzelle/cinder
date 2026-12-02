@@ -475,9 +475,16 @@ int ggml_encode_matmul(const void *raw,
 	    !ggml_supports_weight(raw, w))
 		return -EINVAL;
 	KernelClass cls = KernelClass::Scalar;
-	const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
-	if (src != 0)
-		return src;
+	/* F32 weights (e.g. MoE routers) stay on the exact FP32 kernel: the matrix-core
+	 * kernels round weights and activations through half. */
+	if (w.type == GgmlType::F32) {
+		if (matmul_path == MatmulPath::Mpp && !st->have_mpp)
+			return -ENOTSUP;
+	} else {
+		const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+		if (src != 0)
+			return src;
+	}
 
 	id<MTLComputePipelineState> pso = nil;
 	if (cls == KernelClass::Scalar) {
