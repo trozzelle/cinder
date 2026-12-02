@@ -1,8 +1,9 @@
 /*
  * Cinder: engine/metal_quant_ops.mm
  *
- * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane)
- * and WeightFormat::MlxAffine (zero-copy 3-plane), owned by MetalQuantRegistry
+ * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane),
+ * WeightFormat::MlxAffine (zero-copy 3-plane), and WeightFormat::Fp8Block2D
+ * (zero-copy 2-plane), owned by MetalQuantRegistry
  * (-fno-objc-arc, manual retain/release).
  */
 
@@ -14,6 +15,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <limits>
 #include <memory>
 
 namespace cinder {
@@ -219,7 +221,8 @@ id<MTLComputePipelineState> ggml_moe_down_pso(const GgmlMetalState *st, GgmlType
 int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
 {
 	if (wb.n_planes != 1u || K == 0u || R == 0u ||
-	    wb.planes[0].layout != PlaneLayout::RowMajor)
+	    wb.planes[0].layout != PlaneLayout::RowMajor ||
+	    wb.planes[0].tile_row_phase != 0u)
 		return -EINVAL;
 	if (!ggml_type_supported(wb.ggml_type))
 		return -ENOTSUP;
@@ -243,6 +246,7 @@ bool ggml_supports_weight(const void *raw, const MetalWeight &w)
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (!st || w.format != WeightFormat::GgmlBlock || w.n_planes != 1u ||
 	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.tile_row_phase[0] != 0u ||
 	    w.bufs[0] == nil || w.K == 0u || ggml_matmul_pso(st, w.type) == nil)
 		return false;
 	const size_t min_rb = ggml_row_nbytes(w.type, w.K);
@@ -650,7 +654,8 @@ int mlx_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_
 	PlaneDtype dtypes[kMaxWeightPlanes]{};
 	uint32_t   row_bytes[kMaxWeightPlanes]{};
 	for (uint32_t p = 0u; p < 3u; p++) {
-		if (wb.planes[p].layout != PlaneLayout::RowMajor)
+		if (wb.planes[p].layout != PlaneLayout::RowMajor ||
+		    wb.planes[p].tile_row_phase != 0u)
 			return -EINVAL;
 		dtypes[p]    = wb.planes[p].dtype;
 		row_bytes[p] = wb.planes[p].row_bytes;
@@ -684,6 +689,9 @@ bool mlx_supports_weight(const void *raw, const MetalWeight &w)
 	       w.plane_layouts[0] == PlaneLayout::RowMajor &&
 	       w.plane_layouts[1] == PlaneLayout::RowMajor &&
 	       w.plane_layouts[2] == PlaneLayout::RowMajor &&
+	       w.tile_row_phase[0] == 0u &&
+	       w.tile_row_phase[1] == 0u &&
+	       w.tile_row_phase[2] == 0u &&
 	       w.bufs[0] != nil && w.bufs[1] != nil && w.bufs[2] != nil &&
 	       mlx_planes_geometry_valid(w.bits, w.group_size, w.K, w.plane_dtypes, w.row_bytes) &&
 	       mlx_matmul_pso(st, w.bits, w.group_size) != nil;
@@ -1000,16 +1008,569 @@ const MetalQuantOps kMlxMetalOps = {
 	&mlx_encode_moe_down,
 };
 
+/* -------------------------------------------------------------------------- */
+/* Built-in handler 3: WeightFormat::Fp8Block2D (zero-copy 2-plane FP8)       */
+/* -------------------------------------------------------------------------- */
+
+struct Fp8MetalState {
+	id<MTLComputePipelineState> pso_embed    = nil;
+	id<MTLComputePipelineState> pso_gemv     = nil;
+	id<MTLComputePipelineState> pso_gemm     = nil;
+	id<MTLComputePipelineState> pso_moe_gu   = nil;
+	id<MTLComputePipelineState> pso_moe_down = nil;
+};
+
+struct Fp8PsoSpec {
+	const char *name;
+	id<MTLComputePipelineState> Fp8MetalState::*slot;
+};
+
+const Fp8PsoSpec kFp8PsoSpecs[] = {
+	{"embed_lookup_fp8",             &Fp8MetalState::pso_embed},
+	{"matmul_fp8_gemv",              &Fp8MetalState::pso_gemv},
+	{"matmul_fp8_gemm",              &Fp8MetalState::pso_gemm},
+	{"moe_gate_up_swiglu_fp8",       &Fp8MetalState::pso_moe_gu},
+	{"moe_down_weighted_reduce_fp8", &Fp8MetalState::pso_moe_down},
+};
+
+void fp8_release_pipelines(void *raw)
+{
+	auto *st = static_cast<Fp8MetalState *>(raw);
+	if (!st)
+		return;
+	for (const auto &spec : kFp8PsoSpecs)
+		release_pso(st->*(spec.slot));
+}
+
+int fp8_init_pipelines(void *raw, id<MTLDevice> device, id<MTLLibrary> library)
+{
+	auto *st = static_cast<Fp8MetalState *>(raw);
+	if (!st || device == nil || library == nil)
+		return -EINVAL;
+	fp8_release_pipelines(st);
+	for (const auto &spec : kFp8PsoSpecs) {
+		st->*(spec.slot) = make_pso(device, library, spec.name);
+		if (st->*(spec.slot) == nil) {
+			fp8_release_pipelines(st);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+bool fp8_scale_plane_metrics(PlaneDtype dt,
+			     PlaneLayout layout,
+			     uint32_t row_bytes,
+			     uint16_t tile_r,
+			     uint16_t tile_k,
+			     uint16_t tile_row_phase,
+			     uint32_t K,
+			     uint32_t R,
+			     bool is_expert,
+			     uint32_t &out_layout_code,
+			     uint32_t &out_scale_row_elems,
+			     uint64_t &out_min_bytes)
+{
+	out_layout_code     = 0u;
+	out_scale_row_elems = 1u;
+	out_min_bytes       = 0u;
+	if (!plane_dtype_is_float(dt) || K == 0u || R == 0u)
+		return false;
+	const uint64_t elem = static_cast<uint64_t>(plane_dtype_bytes(dt));
+	if (elem == 0u)
+		return false;
+
+	switch (layout) {
+	case PlaneLayout::InputVec:
+		if (tile_row_phase != 0u)
+			return false;
+		out_layout_code     = 0u;
+		out_scale_row_elems = 1u;
+		out_min_bytes       = elem;
+		return true;
+
+	case PlaneLayout::OutputVec: {
+		if (tile_row_phase != 0u || static_cast<uint64_t>(row_bytes) != elem)
+			return false;
+		uint64_t need = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(R), elem, &need) || need == 0u)
+			return false;
+		out_layout_code     = 1u;
+		out_scale_row_elems = 1u;
+		out_min_bytes       = need;
+		return true;
+	}
+
+	case PlaneLayout::Tiled2D: {
+		if (tile_r == 0u || tile_k == 0u)
+			return false;
+		if (is_expert && tile_row_phase != 0u)
+			return false;
+		if (tile_row_phase >= tile_r)
+			return false;
+		const uint64_t tr = static_cast<uint64_t>(tile_r);
+		const uint64_t tk = static_cast<uint64_t>(tile_k);
+		const uint64_t sk = (static_cast<uint64_t>(K) / tk) +
+				    ((static_cast<uint64_t>(K) % tk) != 0u ? 1u : 0u);
+		uint64_t expected_rb = 0u;
+		if (sk == 0u ||
+		    __builtin_mul_overflow(sk, elem, &expected_rb) ||
+		    expected_rb > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+		    static_cast<uint64_t>(row_bytes) != expected_rb)
+			return false;
+		const uint64_t eff_rows = static_cast<uint64_t>(R) +
+					  static_cast<uint64_t>(tile_row_phase);
+		const uint64_t sr = (eff_rows / tr) + ((eff_rows % tr) != 0u ? 1u : 0u);
+		uint64_t need = 0u;
+		if (sr == 0u || __builtin_mul_overflow(sr, expected_rb, &need) || need == 0u)
+			return false;
+		out_layout_code     = 2u;
+		out_scale_row_elems = static_cast<uint32_t>(sk);
+		out_min_bytes       = need;
+		return true;
+	}
+
+	default:
+		return false;
+	}
+}
+
+int fp8_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert)
+{
+	if (wb.ggml_type != GgmlType::Unknown || wb.n_planes != 2u || wb.bits != 8u ||
+	    K == 0u || R == 0u)
+		return -EINVAL;
+
+	const WeightPlane &p0 = wb.planes[0];
+	if (p0.dtype != PlaneDtype::F8E4M3 || p0.layout != PlaneLayout::RowMajor ||
+	    p0.tile_row_phase != 0u || p0.row_bytes != K)
+		return -EINVAL;
+	uint64_t min_w = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(R), static_cast<uint64_t>(K), &min_w) ||
+	    min_w == 0u)
+		return -EINVAL;
+	if (p0.nbytes != 0u && static_cast<uint64_t>(p0.nbytes) < min_w)
+		return -EINVAL;
+
+	const WeightPlane &p1 = wb.planes[1];
+	uint32_t layout_code = 0u, scale_row_elems = 0u;
+	uint64_t min_s = 0u;
+	if (!fp8_scale_plane_metrics(p1.dtype, p1.layout, p1.row_bytes,
+				     p1.tile_r, p1.tile_k, p1.tile_row_phase,
+				     K, R, is_expert,
+				     layout_code, scale_row_elems, min_s))
+		return -EINVAL;
+	if (p1.nbytes != 0u && static_cast<uint64_t>(p1.nbytes) < min_s)
+		return -EINVAL;
+
+	if (is_expert) {
+		if (p0.expert_stride != 0u && p0.expert_stride < min_w)
+			return -EINVAL;
+		const uint64_t elem = static_cast<uint64_t>(plane_dtype_bytes(p1.dtype));
+		if (elem == 0u)
+			return -EINVAL;
+		/* expert_stride == 0 is valid for shared InputVec scales and un-derived metadata. */
+		if (p1.expert_stride != 0u &&
+		    (p1.expert_stride < min_s || (p1.expert_stride % elem) != 0u))
+			return -EINVAL;
+	}
+	return 0;
+}
+
+bool fp8_supports_weight(const void *raw, const MetalWeight &w)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || st->pso_embed == nil || st->pso_gemv == nil || st->pso_gemm == nil)
+		return false;
+	if (w.format != WeightFormat::Fp8Block2D || w.type != GgmlType::Unknown ||
+	    w.n_planes != 2u || w.bits != 8u || w.K == 0u || w.R == 0u ||
+	    w.bufs[0] == nil || w.bufs[1] == nil)
+		return false;
+	if (w.plane_dtypes[0] != PlaneDtype::F8E4M3 ||
+	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.tile_row_phase[0] != 0u ||
+	    w.row_bytes[0] != w.K)
+		return false;
+	uint64_t min_w = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(w.R), static_cast<uint64_t>(w.K), &min_w) ||
+	    min_w == 0u || static_cast<uint64_t>([w.bufs[0] length]) < min_w)
+		return false;
+
+	uint32_t layout_code = 0u, scale_row_elems = 0u;
+	uint64_t min_s = 0u;
+	if (!fp8_scale_plane_metrics(w.plane_dtypes[1], w.plane_layouts[1], w.row_bytes[1],
+				     w.tile_r[1], w.tile_k[1], w.tile_row_phase[1],
+				     w.K, w.R, /*is_expert=*/false,
+				     layout_code, scale_row_elems, min_s))
+		return false;
+	return static_cast<uint64_t>([w.bufs[1] length]) >= min_s;
+}
+
+bool fp8_supports_expert_weight(const void *raw, const MetalExpertWeight &w)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || st->pso_moe_gu == nil || st->pso_moe_down == nil)
+		return false;
+	if (w.format != WeightFormat::Fp8Block2D || w.type != GgmlType::Unknown ||
+	    w.n_planes != 2u || w.bits != 8u || w.K == 0u || w.R == 0u)
+		return false;
+	if (w.plane_dtypes[0] != PlaneDtype::F8E4M3 ||
+	    w.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    w.row_bytes[0] != w.K)
+		return false;
+	uint64_t min_w = 0u;
+	if (__builtin_mul_overflow(static_cast<uint64_t>(w.R), static_cast<uint64_t>(w.K), &min_w) ||
+	    min_w == 0u || w.expert_stride[0] < min_w)
+		return false;
+
+	uint32_t layout_code = 0u, scale_row_elems = 0u;
+	uint64_t min_s = 0u;
+	if (!fp8_scale_plane_metrics(w.plane_dtypes[1], w.plane_layouts[1], w.row_bytes[1],
+				     w.tile_r[1], w.tile_k[1], /*tile_row_phase=*/0u,
+				     w.K, w.R, /*is_expert=*/true,
+				     layout_code, scale_row_elems, min_s))
+		return false;
+	const uint64_t elem = static_cast<uint64_t>(plane_dtype_bytes(w.plane_dtypes[1]));
+	if (elem == 0u)
+		return false;
+	if (w.plane_layouts[1] == PlaneLayout::InputVec) {
+		if (w.expert_stride[1] != 0u &&
+		    (w.expert_stride[1] < min_s || (w.expert_stride[1] % elem) != 0u))
+			return false;
+	} else {
+		if (w.expert_stride[1] < min_s || (w.expert_stride[1] % elem) != 0u)
+			return false;
+	}
+
+	if (w.n_experts > 0u) {
+		if (w.bufs[0] == nil || w.bufs[1] == nil)
+			return false;
+		uint64_t off_w = 0u, need_w = 0u, off_s = 0u, need_s = 0u;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(w.n_experts - 1u),
+					   w.expert_stride[0], &off_w) ||
+		    __builtin_add_overflow(off_w, min_w, &need_w) ||
+		    static_cast<uint64_t>([w.bufs[0] length]) < need_w)
+			return false;
+		if (__builtin_mul_overflow(static_cast<uint64_t>(w.n_experts - 1u),
+					   w.expert_stride[1], &off_s) ||
+		    __builtin_add_overflow(off_s, min_s, &need_s) ||
+		    static_cast<uint64_t>([w.bufs[1] length]) < need_s)
+			return false;
+	}
+	return true;
+}
+
+int fp8_encode_embed(const void *raw,
+		     id<MTLComputeCommandEncoder> enc,
+		     const MetalWeight &emb,
+		     const int32_t *token_ids_inline,
+		     id<MTLBuffer> token_ids_buf,
+		     id<MTLBuffer> out_buf,
+		     uint32_t n_tokens,
+		     uint32_t d_model)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || st->pso_embed == nil || enc == nil || out_buf == nil ||
+	    n_tokens == 0u || d_model == 0u || d_model != emb.K ||
+	    !fp8_supports_weight(raw, emb))
+		return -EINVAL;
+	if (!token_ids_inline && token_ids_buf == nil)
+		return -EINVAL;
+	if (token_ids_inline &&
+	    static_cast<uint64_t>(n_tokens) * sizeof(int32_t) > 4096u)
+		return -EINVAL;
+
+	uint32_t layout_code = 0u, scale_row_elems = 1u;
+	uint64_t min_s = 0u;
+	if (!fp8_scale_plane_metrics(emb.plane_dtypes[1], emb.plane_layouts[1], emb.row_bytes[1],
+				     emb.tile_r[1], emb.tile_k[1], emb.tile_row_phase[1],
+				     emb.K, emb.R, /*is_expert=*/false,
+				     layout_code, scale_row_elems, min_s))
+		return -EINVAL;
+
+	const bool is_tiled = (emb.plane_layouts[1] == PlaneLayout::Tiled2D);
+	MetalFp8EmbedParams p{};
+	p.d_model         = d_model;
+	p.n_tokens        = n_tokens;
+	p.vocab_size      = emb.R;
+	p.scale_dtype     = static_cast<uint32_t>(emb.plane_dtypes[1]);
+	p.scale_layout    = layout_code;
+	p.tile_r          = is_tiled ? emb.tile_r[1] : 1u;
+	p.tile_k          = is_tiled ? emb.tile_k[1] : 1u;
+	p.scale_row_elems = scale_row_elems;
+	p.tile_row_phase  = is_tiled ? emb.tile_row_phase[1] : 0u;
+
+	[enc setComputePipelineState:st->pso_embed];
+	[enc setBuffer:emb.bufs[0] offset:0 atIndex:0];
+	[enc setBuffer:emb.bufs[1] offset:0 atIndex:1];
+	if (token_ids_inline) {
+		[enc setBytes:token_ids_inline
+		       length:static_cast<NSUInteger>(n_tokens) * sizeof(int32_t)
+		      atIndex:2];
+	} else {
+		[enc setBuffer:token_ids_buf offset:0 atIndex:2];
+	}
+	[enc setBuffer:out_buf offset:0 atIndex:3];
+	[enc setBytes:&p length:sizeof(p) atIndex:4];
+
+	const uint32_t col_tgs = (d_model + 255u) / 256u;
+	[enc dispatchThreadgroups:MTLSizeMake(col_tgs, n_tokens, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	return 0;
+}
+
+int fp8_encode_matmul(const void *raw,
+		      id<MTLComputeCommandEncoder> enc,
+		      id<MTLBuffer> x,
+		      size_t x_byte_offset,
+		      uint32_t n_tokens,
+		      const MetalWeight &w,
+		      id<MTLBuffer> bias,
+		      id<MTLBuffer> dummy_buf,
+		      id<MTLBuffer> y)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
+		return 0;
+	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
+	    !fp8_supports_weight(raw, w))
+		return -EINVAL;
+
+	uint32_t layout_code = 0u, scale_row_elems = 1u;
+	uint64_t min_s = 0u;
+	if (!fp8_scale_plane_metrics(w.plane_dtypes[1], w.plane_layouts[1], w.row_bytes[1],
+				     w.tile_r[1], w.tile_k[1], w.tile_row_phase[1],
+				     w.K, w.R, /*is_expert=*/false,
+				     layout_code, scale_row_elems, min_s))
+		return -EINVAL;
+
+	const bool is_tiled = (w.plane_layouts[1] == PlaneLayout::Tiled2D);
+	MetalFp8MatmulParams p{};
+	p.K               = w.K;
+	p.R               = w.R;
+	p.n_tokens        = n_tokens;
+	p.has_bias        = (bias != nil) ? 1u : 0u;
+	p.scale_dtype     = static_cast<uint32_t>(w.plane_dtypes[1]);
+	p.scale_layout    = layout_code;
+	p.tile_r          = is_tiled ? w.tile_r[1] : 1u;
+	p.tile_k          = is_tiled ? w.tile_k[1] : 1u;
+	p.scale_row_elems = scale_row_elems;
+	p.tile_row_phase  = is_tiled ? w.tile_row_phase[1] : 0u;
+
+	const bool is_gemv = (n_tokens == 1u);
+	id<MTLComputePipelineState> pso = is_gemv ? st->pso_gemv : st->pso_gemm;
+	if (pso == nil)
+		return -ENOTSUP;
+
+	[enc setComputePipelineState:pso];
+	[enc setBuffer:x offset:static_cast<NSUInteger>(x_byte_offset) atIndex:0];
+	[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:(bias != nil ? bias : dummy_buf) offset:0 atIndex:3];
+	[enc setBuffer:y offset:0 atIndex:4];
+	[enc setBytes:&p length:sizeof(p) atIndex:5];
+
+	const uint32_t row_tgs = (w.R + 3u) / 4u;
+	const uint32_t tok_tgs = is_gemv ? 1u : ((n_tokens + 3u) / 4u);
+	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
+int fp8_encode_moe_gate_up(const void *raw,
+			   id<MTLComputeCommandEncoder> enc,
+			   id<MTLBuffer> x,
+			   const MetalExpertWeight &gate_w,
+			   const MetalExpertWeight &up_w,
+			   bool fused_gate_up,
+			   id<MTLBuffer> expert_ids,
+			   id<MTLBuffer> moe_act,
+			   uint32_t n_tokens,
+			   uint32_t top_k,
+			   uint32_t d_model,
+			   uint32_t d_ff_exp,
+			   uint32_t exp_start,
+			   uint32_t exp_end)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || st->pso_moe_gu == nil || enc == nil || x == nil ||
+	    expert_ids == nil || moe_act == nil ||
+	    n_tokens == 0u || top_k == 0u || d_model == 0u || d_ff_exp == 0u)
+		return -EINVAL;
+	if (static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k) >
+	    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+		return -EINVAL;
+
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	if (!fp8_supports_expert_weight(raw, gate_w) || !fp8_supports_expert_weight(raw, u_ref))
+		return -EINVAL;
+	if (gate_w.bufs[0] == nil || gate_w.bufs[1] == nil ||
+	    u_ref.bufs[0] == nil || u_ref.bufs[1] == nil)
+		return -EINVAL;
+	if (exp_start >= exp_end ||
+	    (exp_end - exp_start) > gate_w.n_experts ||
+	    (exp_end - exp_start) > u_ref.n_experts)
+		return -EINVAL;
+	if (gate_w.K != d_model || u_ref.K != d_model)
+		return -EINVAL;
+	if (fused_gate_up
+		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
+		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
+		return -EINVAL;
+
+	uint32_t g_lcode = 0u, g_sre = 1u, u_lcode = 0u, u_sre = 1u;
+	uint64_t g_mins = 0u, u_mins = 0u;
+	if (!fp8_scale_plane_metrics(gate_w.plane_dtypes[1], gate_w.plane_layouts[1],
+				     gate_w.row_bytes[1], gate_w.tile_r[1], gate_w.tile_k[1], 0u,
+				     gate_w.K, gate_w.R, /*is_expert=*/true,
+				     g_lcode, g_sre, g_mins) ||
+	    !fp8_scale_plane_metrics(u_ref.plane_dtypes[1], u_ref.plane_layouts[1],
+				     u_ref.row_bytes[1], u_ref.tile_r[1], u_ref.tile_k[1], 0u,
+				     u_ref.K, u_ref.R, /*is_expert=*/true,
+				     u_lcode, u_sre, u_mins))
+		return -EINVAL;
+
+	const bool g_tiled = (gate_w.plane_layouts[1] == PlaneLayout::Tiled2D);
+	const bool u_tiled = (u_ref.plane_layouts[1] == PlaneLayout::Tiled2D);
+
+	MetalFp8MoeParams gp{};
+	gp.K                 = d_model;
+	gp.R                 = d_ff_exp;
+	gp.n_tokens          = n_tokens;
+	gp.top_k             = top_k;
+	gp.exp_start         = exp_start;
+	gp.exp_end           = exp_end;
+	gp.fused_gate_up     = fused_gate_up ? 1u : 0u;
+	gp.pad0              = 0u;
+	gp.g_scale_dtype     = static_cast<uint32_t>(gate_w.plane_dtypes[1]);
+	gp.g_scale_layout    = g_lcode;
+	gp.g_tile_r          = g_tiled ? gate_w.tile_r[1] : 1u;
+	gp.g_tile_k          = g_tiled ? gate_w.tile_k[1] : 1u;
+	gp.g_scale_row_elems = g_sre;
+	gp.u_scale_dtype     = static_cast<uint32_t>(u_ref.plane_dtypes[1]);
+	gp.u_scale_layout    = u_lcode;
+	gp.u_tile_r          = u_tiled ? u_ref.tile_r[1] : 1u;
+	gp.u_tile_k          = u_tiled ? u_ref.tile_k[1] : 1u;
+	gp.u_scale_row_elems = u_sre;
+	gp.g_w_stride        = gate_w.expert_stride[0];
+	gp.g_s_stride        = gate_w.expert_stride[1];
+	gp.u_w_stride        = u_ref.expert_stride[0];
+	gp.u_s_stride        = u_ref.expert_stride[1];
+
+	[enc setComputePipelineState:st->pso_moe_gu];
+	[enc setBuffer:x offset:0 atIndex:0];
+	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:3];
+	[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:4];
+	[enc setBuffer:expert_ids offset:0 atIndex:5];
+	[enc setBuffer:moe_act offset:0 atIndex:6];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:7];
+
+	const uint32_t row_tgs = (d_ff_exp + 3u) / 4u;
+	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens * top_k, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
+int fp8_encode_moe_down(const void *raw,
+			id<MTLComputeCommandEncoder> enc,
+			id<MTLBuffer> moe_act,
+			const MetalExpertWeight &down_w,
+			id<MTLBuffer> expert_ids,
+			id<MTLBuffer> expert_weights,
+			id<MTLBuffer> out_buf,
+			uint32_t n_tokens,
+			uint32_t top_k,
+			uint32_t d_ff_exp,
+			uint32_t d_model,
+			uint32_t exp_start,
+			uint32_t exp_end)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || st->pso_moe_down == nil || enc == nil || moe_act == nil ||
+	    expert_ids == nil || expert_weights == nil || out_buf == nil ||
+	    n_tokens == 0u || top_k == 0u || d_ff_exp == 0u || d_model == 0u)
+		return -EINVAL;
+	if (static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k) >
+	    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+		return -EINVAL;
+	if (!fp8_supports_expert_weight(raw, down_w) ||
+	    down_w.bufs[0] == nil || down_w.bufs[1] == nil)
+		return -EINVAL;
+	if (exp_start >= exp_end || (exp_end - exp_start) > down_w.n_experts)
+		return -EINVAL;
+	if (down_w.K != d_ff_exp || down_w.R < d_model)
+		return -EINVAL;
+
+	uint32_t lcode = 0u, sre = 1u;
+	uint64_t mins = 0u;
+	if (!fp8_scale_plane_metrics(down_w.plane_dtypes[1], down_w.plane_layouts[1],
+				     down_w.row_bytes[1], down_w.tile_r[1], down_w.tile_k[1], 0u,
+				     down_w.K, down_w.R, /*is_expert=*/true,
+				     lcode, sre, mins))
+		return -EINVAL;
+
+	const bool is_tiled = (down_w.plane_layouts[1] == PlaneLayout::Tiled2D);
+	MetalFp8MoeParams dp{};
+	dp.K                 = d_ff_exp;
+	dp.R                 = d_model;
+	dp.n_tokens          = n_tokens;
+	dp.top_k             = top_k;
+	dp.exp_start         = exp_start;
+	dp.exp_end           = exp_end;
+	dp.fused_gate_up     = 0u;
+	dp.pad0              = 0u;
+	dp.g_scale_dtype     = static_cast<uint32_t>(down_w.plane_dtypes[1]);
+	dp.g_scale_layout    = lcode;
+	dp.g_tile_r          = is_tiled ? down_w.tile_r[1] : 1u;
+	dp.g_tile_k          = is_tiled ? down_w.tile_k[1] : 1u;
+	dp.g_scale_row_elems = sre;
+	dp.g_w_stride        = down_w.expert_stride[0];
+	dp.g_s_stride        = down_w.expert_stride[1];
+
+	[enc setComputePipelineState:st->pso_moe_down];
+	[enc setBuffer:moe_act offset:0 atIndex:0];
+	[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:expert_ids offset:0 atIndex:3];
+	[enc setBuffer:expert_weights offset:0 atIndex:4];
+	[enc setBuffer:out_buf offset:0 atIndex:5];
+	[enc setBytes:&dp length:sizeof(dp) atIndex:6];
+
+	const uint32_t row_tgs = (d_model + 3u) / 4u;
+	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
+const MetalQuantOps kFp8MetalOps = {
+	WeightFormat::Fp8Block2D,
+	"fp8_block2d",
+	&fp8_init_pipelines,
+	&fp8_release_pipelines,
+	&fp8_validate_bundle,
+	&fp8_supports_weight,
+	&fp8_supports_expert_weight,
+	&fp8_encode_embed,
+	&fp8_encode_matmul,
+	&fp8_encode_moe_gate_up,
+	&fp8_encode_moe_down,
+};
+
 } /* namespace */
 
 MetalQuantRegistry::MetalQuantRegistry()
 {
 	auto gs = std::make_unique<GgmlMetalState>();
 	auto ms = std::make_unique<MlxMetalState>();
+	auto fs = std::make_unique<Fp8MetalState>();
 	ggml_state_ = gs.release();
 	mlx_state_  = ms.release();
+	fp8_state_  = fs.release();
 	entries_[count_++] = Entry{kGgmlMetalOps, ggml_state_};
 	entries_[count_++] = Entry{kMlxMetalOps,  mlx_state_};
+	entries_[count_++] = Entry{kFp8MetalOps,  fp8_state_};
 }
 
 MetalQuantRegistry::~MetalQuantRegistry()
@@ -1019,8 +1580,10 @@ MetalQuantRegistry::~MetalQuantRegistry()
 	}
 	delete static_cast<GgmlMetalState *>(ggml_state_);
 	delete static_cast<MlxMetalState *>(mlx_state_);
+	delete static_cast<Fp8MetalState *>(fp8_state_);
 	ggml_state_ = nullptr;
 	mlx_state_  = nullptr;
+	fp8_state_  = nullptr;
 }
 
 int MetalQuantRegistry::register_ops(const MetalQuantOps &ops, void *state)

@@ -3,8 +3,9 @@
  *
  * Multi-plane Metal weight descriptors (MetalWeight / MetalExpertWeight),
  * per-format MetalQuantOps vtable, and MetalQuantRegistry owning all
- * quantized compute pipelines for WeightFormat::GgmlBlock and
- * WeightFormat::MlxAffine (-fno-objc-arc, explicit manual retain/release).
+ * quantized compute pipelines for WeightFormat::GgmlBlock,
+ * WeightFormat::MlxAffine, and WeightFormat::Fp8Block2D
+ * (-fno-objc-arc, explicit manual retain/release).
  */
 #ifndef CINDER_ENGINE_METAL_QUANT_OPS_H
 #define CINDER_ENGINE_METAL_QUANT_OPS_H
@@ -31,10 +32,11 @@ struct MetalWeight {
 	id<MTLBuffer> bufs[kMaxWeightPlanes]         = {};
 	uint32_t      row_bytes[kMaxWeightPlanes]    = {};
 	size_t        plane_bytes[kMaxWeightPlanes]  = {};
-	uint16_t      tile_r[kMaxWeightPlanes]       = {};
-	uint16_t      tile_k[kMaxWeightPlanes]       = {};
-	uint32_t      K                              = 0u;
-	uint32_t      R                              = 0u;
+	uint16_t      tile_r[kMaxWeightPlanes]         = {};
+	uint16_t      tile_k[kMaxWeightPlanes]         = {};
+	uint16_t      tile_row_phase[kMaxWeightPlanes] = {};
+	uint32_t      K                                = 0u;
+	uint32_t      R                                = 0u;
 
 	bool valid() const
 	{
@@ -66,8 +68,9 @@ struct MetalWeight {
 			plane_layouts[p] = PlaneLayout::RowMajor;
 			row_bytes[p]     = 0u;
 			plane_bytes[p]   = 0u;
-			tile_r[p]        = 0u;
-			tile_k[p]        = 0u;
+			tile_r[p]         = 0u;
+			tile_k[p]         = 0u;
+			tile_row_phase[p] = 0u;
 		}
 		format         = WeightFormat::Unknown;
 		type           = GgmlType::Unknown;
@@ -278,6 +281,7 @@ private:
 	uint32_t count_      = 0u;
 	void    *ggml_state_ = nullptr;
 	void    *mlx_state_  = nullptr;
+	void    *fp8_state_  = nullptr;
 };
 
 } /* namespace cinder */
