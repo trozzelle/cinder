@@ -8,6 +8,7 @@ Apple Silicon Macs support Thunderbolt 5 (`80 Gb/s`) but do not include a native
 
 On top of `cinderd`, Cinder provides:
 
+- **Unified Native CLI & Relocatable Packaging (`cinder`, `./install.sh`):** Zero-dependency C++20 entrypoint (`serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `status`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `version`) with executable-relative prefix resolution (`~/.local/cinder`), automatic prerequisite installation, and relocatable release archives (`make dist`).
 - **Persistent GPU Daemon & Telemetry (`cinderd`, `cinder-stat`):** Single-GPU ownership with per-client crash isolation, zero-copy `MAP_SHARED` DART slab transport, zero-leak client teardown, live GPU sensors/memory/DART telemetry, `launchd` background services, and optional Negent Dockr telemetry integration.
 - **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside an N-slot cross-GPU FIFO handoff ring (`cinder_metal_ring`) with ARM64 coherence barriers for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
 - **Heterogeneous Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`):** Self-contained C++20/ObjC++ LLM runtime with symmetric CPU, Metal 4 MSL, and AMD `gfx1201` HIP 7 backends:
@@ -30,80 +31,78 @@ On top of `cinderd`, Cinder provides:
 
 See [docs/HARDWARE.md](docs/HARDWARE.md) for Thunderbolt 5 constraints, dock notes, and troubleshooting.
 
-## Building
+## Installation
+
+Install Cinder into a relocatable prefix (`~/.local/cinder` by default, symlinked at `~/.local/bin/cinder`) with one command:
 
 ```sh
-# 1. One-time: build the upstream host-mode amdgpu/amdkfd archive
-make lib-cinder
-
-# 2. Build cinderd, cinder-stat, client transports, libcinder_metal,
-#    cinder-infer, cinder-serve, and offline test suites
-make all
-
-# 3. Build native macOS HIP 7 runtime (libamdhip64.dylib) + ROCm device headers/bitcode
-make hip
-
-# 4. Compile R9700 gfx1201 inference kernels (build/engine/r9700_ops.hsaco)
-make engine-hsaco
+./install.sh
 ```
 
-Additional build targets:
+`./install.sh` automatically checks and installs missing prerequisites (Xcode Command Line Tools, Homebrew, required build formulas, and unmodified Apple-signed `TinyGPU.app` verified via `codesign --verify --deep --strict` + `TeamIdentifier=9YG3G8543N`), builds Cinder Core + Metal 4 + HIP 7 (`gfx1201` HSACO), stages a relocatable prefix, and validates Mach-O load paths with `otool -L`.
+
+Common installer options:
 
 ```sh
-make engine         # build/cinder-infer, build/cinder-serve, and Metal shader library
-make serve          # build/cinder-serve and Metal shader library
-make metal          # build/metal/libcinder_metal.dylib
-make radv           # Mesa RADV Vulkan ICD against Cinder libdrm-mlg
-make llama-vulkan   # llama.cpp with Vulkan backend (Metal/BLAS off)
-make loom-serve     # ROCm/hrx-system (libamdf, amdf-info, loom-serve) for macOS arm64
-make test-asan      # Format seam checks + full ASan/UBSan offline test suite
+./install.sh --dry-run                       # Preview prerequisites and planned build/staging steps
+./install.sh --no-hip                        # Core + Metal 4 / CPU only (skip ROCm HIP 7 runtime)
+./install.sh --extra radv,llama-vulkan,hsa   # Also build and stage optional compatibility runtimes
+./install.sh --prefix /opt/cinder            # Custom relocatable installation prefix (or set CINDER_HOME)
 ```
+
+Optional GPU runtimes (`hip`, `hsa`, `radv`, `llama-vulkan`, `loom-serve`, `dock-agent`) can also be listed, installed, or removed after installation with `cinder runtime list|install|remove`.
 
 ## Quick Start
 
-### 1. Start `cinderd` and Verify the GPU
+### 1. Check Environment & Start `cinderd`
 
 ```sh
-./build/cinderd &
-./build/cinder-stat             # live temp, power, clocks, VRAM/GTT, DART pool, active clients
-./build/cinder-stat --watch     # continuous refresh (--json for machine-readable output)
+cinder doctor                  # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and prefix (--json supported)
+cinder daemon                  # Start cinderd in the foreground (or use `cinder service install` for login startup)
+cinder status                  # Live temp, power, clocks, VRAM/GTT, DART pool, active clients (--watch / --json)
 ```
 
 > **Safety note:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk). Restarting `cinderd` is safe; `TinyGPU.app` cleans up client DMA handles automatically on disconnect.
 
-### 2. Run Inference (`cinder-infer`)
+### 2. Pull Models & Chat
 
 ```sh
-# Single-GPU inference (Metal 4 or AMD R9700 HIP 7)
-./build/cinder-infer --mode single-hip --model /path/to/model.gguf \
-  --prompt "Explain Thunderbolt 5." --max-tokens 128
+# Pull an MLX safetensors repo or a GGUF quant from Hugging Face into ~/.cache/cinder/models
+cinder pull owner/model-mlx
+cinder pull owner/model-gguf --file Q4_K_M
+cinder models                  # List locally cached models (`cinder models path <id>`, `cinder models rm <id>`)
 
-# Native zero-copy 3-plane MLX Affine safetensors directory
-./build/cinder-infer --mode single-hip --model /path/to/mlx-model-dir \
-  --prompt "Hello" --max-tokens 64
+# Interactive streaming chat (auto-spawns managed cinder-serve on an ephemeral loopback port)
+cinder chat owner/model-gguf:Q4_K_M -- --mode layer-split --kv-type q8_0
 
-# Heterogeneous MoE expert-split (Apple Silicon trunk + R9700 routed experts)
-./build/cinder-infer --mode expert-split --first-gpu metal --second-gpu hip \
-  --model /path/to/moe-model.gguf --prompt "Explain Thunderbolt 5." --max-tokens 128
-
-# Cross-GPU speculative decoding with embedded native MTP drafter
-./build/cinder-infer --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal \
-  --model /path/to/model-with-mtp.gguf --draft-tokens 2 \
-  --prompt "Explain Thunderbolt 5." --max-tokens 128
-
-# Cross-GPU speculative decoding with standalone MTP drafter and multi-shard GGUF
-./build/cinder-infer --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal \
-  --model /path/to/model-00001-of-00004.gguf --mtp-model /path/to/mtp-model.gguf \
-  --draft-tokens 3 --prompt "Explain Thunderbolt 5." --max-tokens 128
+# Attach to an already running OpenAI-compatible server or send a single-shot prompt
+cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5."
 ```
 
-Both `cinder-infer` and `cinder-serve` support paged KV cache configuration via `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing).
-
-### 3. Serve OpenAI-Compatible Requests (`cinder-serve`)
+### 3. Run Single-Shot Inference (`cinder infer`)
 
 ```sh
-./build/cinder-serve \
-  --model /path/to/model.gguf \
+# Single-GPU inference (Metal 4 or AMD R9700 HIP 7 — accepts local path or cached model ID)
+cinder infer /path/to/model.gguf --mode single-hip --prompt "Explain Thunderbolt 5." --max-tokens 128
+
+# Native zero-copy 3-plane MLX Affine safetensors directory
+cinder infer /path/to/mlx-model-dir --mode single-hip --prompt "Hello" --max-tokens 64
+
+# Heterogeneous MoE expert-split (Apple Silicon trunk + R9700 routed experts)
+cinder infer /path/to/moe-model.gguf --mode expert-split --first-gpu metal --second-gpu hip \
+  --prompt "Explain Thunderbolt 5." --max-tokens 128
+
+# Cross-GPU speculative decoding with embedded or standalone native MTP drafter
+cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
+  --draft-gpu hip --target-gpu metal --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
+```
+
+`cinder infer` and `cinder serve` support paged KV cache configuration via `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing). Single-device `single-metal` and `single-cpu` modes run without `cinderd`; HIP/hybrid modes fail fast with remediation if `cinderd` is stopped.
+
+### 4. Serve OpenAI-Compatible Requests (`cinder serve`)
+
+```sh
+cinder serve /path/to/model.gguf \
   --model-alias my-model \
   --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2 \
   --max-batch-size 4 --context-len 8192 \
@@ -135,44 +134,60 @@ models:
     checkEndpoint: /health
 ```
 
-### 4. Background Services (`launchd`) & Dock Telemetry
+### 5. Background Services (`launchd`) & Dock Telemetry
 
-Install persistent user LaunchAgents (`com.cinder.cinderd`, optional `com.cinder.loom-serve`, and optional `com.cinder.dock-agent` for Negent Console v1):
+Install persistent user LaunchAgents (`com.cinder.cinderd`, optional `com.cinder.serve` or `com.cinder.loom-serve`, and optional `com.cinder.dock-agent` for Negent Console v1):
 
 ```sh
-./scripts/cinder-service.sh install \
-  --model /path/to/loom-model \
-  --preset chat-r9700 \
-  --listen 127.0.0.1:18080 \
-  --dock-host http://negent-dockr.local \
-  --dock-fallback-host http://<dock-ip>
+# Daemon + cinder-serve (auto-starts at login)
+cinder service install --model /path/to/model.gguf --mode layer-split --port 18080
 
-./scripts/cinder-service.sh status
-./scripts/cinder-service.sh logs
-./scripts/cinder-service.sh restart
-./scripts/cinder-service.sh uninstall
+# Daemon + loom-serve + Negent Dockr telemetry
+cinder service install --server loom-serve --model /path/to/loom-model \
+  --preset chat-r9700 --listen 127.0.0.1:18080 \
+  --dock-host http://negent-dockr.local --dock-fallback-host http://<dock-ip>
+
+# Daemon only (when driving inference interactively or via llama-swap)
+cinder service install --no-server
+
+cinder service status
+cinder logs -f
+cinder service restart
+cinder service uninstall
 ```
 
-Pass `--no-loom` to run `cinderd` and telemetry without `loom-serve` (for example, when using `cinder-serve` or `llama-swap`). Keep models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC prompts.
+Keep models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC prompts (`cinder service install` warns if a `/Volumes/*` path is configured).
 
-### 5. Optional Compatibility Runtimes
+### 6. Optional Compatibility Runtimes & `cinder exec`
 
 ```sh
-# Mesa RADV Vulkan & llama.cpp Vulkan
-./scripts/cinder-radv.sh vulkaninfo --summary
-./scripts/cinder-radv.sh ./build/llama-vulkan/bin/llama-bench -m /path/to/model.gguf -ngl 99 -fa 0
+# Inspect or install optional runtimes into your prefix
+cinder runtime list
+cinder runtime install radv llama-vulkan hsa
 
-# Native macOS HIP 7 & HSA diagnostics
-CINDER_SOCKET=/tmp/cinderd.sock ./build/hip/hrx-info
-./build/test_cinder_hip
-./build/test_cinder_hsa
-./build/test_cinder_metal_dual --hip
+# Run external commands with Cinder's GPU runtime environment auto-configured
+cinder exec vulkan -- vulkaninfo --summary
+cinder exec hip -- hrx-info
+cinder exec hsa -- ./build/test_cinder_hsa
+cinder exec loom -- amdf-info --activate --details
 
-# ROCm/hrx-system loom-serve
-CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info --activate --details
-CINDER_SOCKET=/tmp/cinderd.sock ./third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve \
-  --model=/path/to/loom-model --preset=chat-r9700 \
-  --device='amdgpu://?completion_spin_ns=4294967295' --pool_backing=fixed --listen=127.0.0.1:18080
+# Compile gfx1201 HSACO kernels via bundled ROCm sysroot + Homebrew LLVM/LLD
+cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
+```
+
+## Building from Source & Release Packaging
+
+Contributors building directly in the repository can use the `Makefile` targets:
+
+```sh
+make lib-cinder     # One-time: build upstream host-mode amdgpu/amdkfd archive
+make all            # Build cinder CLI, cinderd, cinder-stat, engine, serve, and offline tests
+make hip            # Build native macOS HIP 7 runtime (libamdhip64.dylib) + ROCm sysroot
+make engine-hsaco   # Compile R9700 gfx1201 inference kernels (build/engine/r9700_ops.hsaco)
+make test-asan      # Format seam checks + full ASan/UBSan offline test suite
+make test-cinder-install  # Offline staging, otool -L relocatability, and dist archive checks
+make install        # Stage into relocatable prefix (PREFIX=..., EXTRA=..., NO_HIP=1)
+make dist           # Produce relocatable macOS arm64 release tarball + SHA256SUMS in dist/
 ```
 
 #### Running External HIP 7 Applications (e.g., TensorFold)
@@ -204,9 +219,11 @@ zig build native-hip -Dhip=true -Dhip-arch=gfx1201 -Doptimize=ReleaseFast \
 
 ## Repository Layout
 
-- `src/` — `tinygpu_bridge`, `cinderd`, `cinder-stat`, `cinder_probe`, `cinder_compute_smoke`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, `libcinder_metal`, `cinder_metal_ring`, and hardware verification binaries.
+- `install.sh` — One-command source installer checking/installing prerequisites (Xcode CLT, Homebrew, formulas, unmodified Apple-signed `TinyGPU.app`) and staging a relocatable prefix.
+- `src/` — `tinygpu_bridge`, `cinderd`, `cinder-stat`, `cinder_probe`, `cinder_compute_smoke`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, `libcinder_metal`, `cinder_metal_ring`, and the unified native C++20 CLI (`src/cli/`).
 - `engine/` — Dual-GPU inference engine (`model_store`, `safetensors_hf`, `gguf`, `ggml_dequant`, `quant_format`, `mlx_safetensors`, `model_weight_manifest`, `kv_block_pool`, `backend_state_coordinator`, `prefix_cache`, `backend_cpu`, `backend_metal` + `metal_quant_ops`, `backend_hip` + `hip_quant_ops`, `kernels/`, `scheduler` + `scheduler_exec`, `server`, `cinder-infer`, `cinder-serve`).
-- `scripts/` — Build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service manager (`cinder-service.sh`), and format-seam validator (`check-format-seams.sh`).
+- `scripts/` — Relocatable prefix & release archive stager (`install-prefix.sh`), runtime build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service helper (`cinder-service.sh`), and format-seam validator (`check-format-seams.sh`).
+- `packaging/` — Release distribution templates (`packaging/homebrew/cinder.rb.in`).
 - `patches/` — Pinned macOS arm64 patchset for `ROCm/hrx-system`.
 - `tools/` — `cinder_dock_agent.py` telemetry publisher for Negent Console v1.
-- `tests/` — Offline C/C++/ObjC++ unit, parity, KV-pool, batching, server, mock-HIP, and Python tests.
+- `tests/` — Offline C/C++/ObjC++ unit, CLI, installer/relocation, parity, KV-pool, batching, server, mock-HIP, and Python tests.

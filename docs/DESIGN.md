@@ -164,3 +164,36 @@ Weight loading and quantized dispatch follow the binding contract in [docs/adr/0
   - `speculative` (external drafter or embedded/standalone native MTP with `K+1` zero-replay recurrent state ring; automatically switches to batched target decode when concurrency `>= 2` and resumes speculative decoding when idle)
   - Includes chunked prefill interleaving, watermark-gated admission (`kDecodeHeadroomBlocks = 2`), atomic dual-backend block reservation with graceful host-RAM preemption, and mid-stream cancellation.
 - **`CinderServer` (`engine/server.{h,cpp}`, `engine/serve_main.cpp`):** Zero-dependency HTTP/1.1 + SSE server exposing `/health`, `/v1/models`, `/v1/chat/completions` (`<think>` reasoning parsing, `include_usage`), `/v1/completions`, `/v1/status`, and Prometheus `/metrics` with clean `SIGTERM` drain.
+
+---
+
+## 6. Unified Native CLI & Relocatable Packaging
+
+### Executable-Relative Prefix Resolution (`src/cli/cinder_paths.{h,cpp}`)
+
+`bin/cinder` is a standalone C++20 binary with zero external runtime dependencies (reusing `engine/json.{h,cpp}` and `src/cinder_wire.{h,c}`). On startup it resolves its canonical binary location via `_NSGetExecutablePath()` + `realpath()` and operates identically in both modes:
+
+- **Installed prefix (`LayoutMode::Installed`):** Detected when the canonical binary resides in `<prefix>/bin/cinder` alongside `libexec/cinder/` or `share/cinder/`.
+- **In-tree checkout (`LayoutMode::InTree`):** Detected when invoked from `build/cinder` inside a source repository, resolving sibling build artifacts under `build/`.
+
+```text
+<prefix>/                                 # Default: ~/.local/cinder (or $CINDER_HOME)
+├── bin/cinder                            # Native C++20 CLI (symlinked at ~/.local/bin/cinder)
+├── libexec/cinder/                       # Helper binaries (cinderd, cinder-stat, cinder-infer,
+│                                         #   cinder-serve, optional hrx-info / loom-serve / llama-*)
+├── lib/                                  # Relocated @rpath dylibs (libcinder_metal.dylib,
+│                                         #   libmlg_drm.dylib, libdrm_mlg.dylib, libamdhip64.dylib, ...)
+├── share/cinder/
+│   ├── VERSION                           # Installed version string
+│   ├── install.json                      # Tracked runtimes, owned files, and optional source_root
+│   ├── r9700_ops.hsaco                   # Precompiled gfx1201 inference kernels
+│   └── rocm-sysroot/opt/rocm-7.0.0/      # Device headers, bitcode, and hipcc shim (`cinder hipcc`)
+└── share/vulkan/icd.d/radeon_icd.json    # Relocatable ICD (`../../../lib/libvulkan_radeon.dylib`)
+```
+
+### Relocatability, Manifest Ownership & Distribution
+
+- **Mach-O relocation (`scripts/install-prefix.sh`):** Strips build-tree `LC_RPATH` entries, rewrites staged library dependencies to `@rpath/<name>` with `@loader_path` (dylibs) or `@executable_path/../../lib` (`libexec/cinder/`), ad-hoc re-signs modified Mach-O binaries (`codesign --force --sign -`), and verifies via `otool -L` and `otool -l` that no build-tree or foreign host paths remain. `engine/backend_hip.cpp` searches executable-relative `../../lib/libamdhip64.dylib` and `../../share/cinder/r9700_ops.hsaco` ahead of in-tree paths.
+- **Mode-aware `cinderd` policy (`src/cli/cinder_daemon_check.{h,cpp}`):** `cinder serve`, `cinder chat`, `cinder infer`, and `cinder service install` inspect `--mode` and GPU placement flags so `single-metal` and `single-cpu` execute without requiring `cinderd`, while HIP/hybrid topologies fail fast with actionable remediation if `cinderd` is unreachable.
+- **Model cache & streaming chat (`src/cli/cinder_models.{h,cpp}`, `src/cli/cinder_chat.{h,cpp}`):** `cinder pull` downloads GGUF or MLX safetensors models from Hugging Face into `~/.cache/cinder/models` (or `$CINDER_MODELS_DIR`) using resumable `.part` transfers, `0600` temp auth header files, `/usr/bin/shasum -a 256` LFS verification, and atomic `cinder-model.json` commits. `cinder chat` speaks HTTP/1.1 + chunked SSE directly over POSIX sockets, isolating managed `cinder-serve` subprocesses in their own process group (`setpgid`) so Ctrl-C cancels streaming without terminating the server.
+- **Services, optional runtimes & releases (`src/cli/cinder_service.{h,cpp}`, `src/cli/cinder_runtime.{h,cpp}`, `packaging/homebrew/cinder.rb.in`):** `cinder service` manages `~/Library/LaunchAgents/com.cinder.*.plist` and `~/Library/Logs/Cinder/`; `cinder runtime` adds or safely removes optional runtimes using `install.json` (preserving shared dylibs and rejecting traversal/symlink-escape paths); and `make dist` generates clean release archives (`cinder-<ver>-macos-arm64.tar.gz`, omitting `source_root`) with `SHA256SUMS`.
