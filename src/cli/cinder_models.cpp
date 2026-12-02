@@ -1,0 +1,1569 @@
+/*
+ * Cinder CLI: src/cli/cinder_models.cpp
+ */
+
+#include "cli/cinder_models.h"
+#include "json.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
+#include <fstream>
+#include <poll.h>
+#include <map>
+#include <sstream>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace cinder::cli {
+namespace {
+
+void set_err(std::string *err, const std::string &msg)
+{
+	if (err)
+		*err = msg;
+}
+
+std::string lower_ascii(std::string_view s)
+{
+	std::string out(s);
+	for (char &c : out)
+		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	return out;
+}
+
+std::string trim_ws(std::string_view s)
+{
+	size_t lo = 0u;
+	while (lo < s.size() && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n'))
+		++lo;
+	size_t hi = s.size();
+	while (hi > lo && (s[hi - 1u] == ' ' || s[hi - 1u] == '\t' || s[hi - 1u] == '\r' || s[hi - 1u] == '\n'))
+		--hi;
+	return std::string(s.substr(lo, hi - lo));
+}
+
+bool ends_with_ci(std::string_view s, std::string_view suffix)
+{
+	if (suffix.size() > s.size())
+		return false;
+	const size_t off = s.size() - suffix.size();
+	for (size_t i = 0u; i < suffix.size(); ++i) {
+		if (std::tolower(static_cast<unsigned char>(s[off + i])) !=
+		    std::tolower(static_cast<unsigned char>(suffix[i]))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool starts_with_ci(std::string_view s, std::string_view prefix)
+{
+	if (prefix.size() > s.size())
+		return false;
+	for (size_t i = 0u; i < prefix.size(); ++i) {
+		if (std::tolower(static_cast<unsigned char>(s[i])) !=
+		    std::tolower(static_cast<unsigned char>(prefix[i]))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string basename_of(std::string_view path)
+{
+	size_t end = path.size();
+	while (end > 1u && path[end - 1u] == '/')
+		--end;
+	size_t slash = path.rfind('/', end - 1u);
+	if (slash == std::string_view::npos)
+		return std::string(path.substr(0u, end));
+	return std::string(path.substr(slash + 1u, end - slash - 1u));
+}
+
+std::string parent_dir(const std::string &path)
+{
+	if (path.empty())
+		return {};
+	size_t end = path.size();
+	while (end > 1u && path[end - 1u] == '/')
+		--end;
+	size_t slash = path.rfind('/', end - 1u);
+	if (slash == std::string::npos)
+		return ".";
+	if (slash == 0u)
+		return "/";
+	return path.substr(0u, slash);
+}
+
+bool path_exists_any(const std::string &p)
+{
+	struct stat st{};
+	return !p.empty() && ::stat(p.c_str(), &st) == 0 && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode));
+}
+
+bool path_exists_dir(const std::string &p)
+{
+	struct stat st{};
+	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+int mkdir_p(const std::string &dir)
+{
+	if (dir.empty())
+		return -EINVAL;
+	if (path_exists_dir(dir))
+		return 0;
+	std::string cur;
+	size_t pos = 0u;
+	if (dir[0] == '/') {
+		cur = "/";
+		pos = 1u;
+	}
+	while (pos <= dir.size()) {
+		size_t next = dir.find('/', pos);
+		std::string part = (next == std::string::npos) ? dir.substr(pos) : dir.substr(pos, next - pos);
+		if (!part.empty()) {
+			if (!cur.empty() && cur.back() != '/')
+				cur.push_back('/');
+			cur += part;
+			if (!path_exists_dir(cur)) {
+				if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST)
+					return -errno;
+			}
+		}
+		if (next == std::string::npos)
+			break;
+		pos = next + 1u;
+	}
+	return 0;
+}
+
+/* Case-insensitive glob matcher supporting '*' and '?'. */
+bool glob_match_ci(std::string_view pattern, std::string_view text)
+{
+	size_t pi = 0u;
+	size_t ti = 0u;
+	size_t star_p = std::string_view::npos;
+	size_t star_t = 0u;
+
+	while (ti < text.size()) {
+		if (pi < pattern.size() &&
+		    (pattern[pi] == '?' ||
+		     std::tolower(static_cast<unsigned char>(pattern[pi])) ==
+			     std::tolower(static_cast<unsigned char>(text[ti])))) {
+			++pi;
+			++ti;
+		} else if (pi < pattern.size() && pattern[pi] == '*') {
+			star_p = pi++;
+			star_t = ti;
+		} else if (star_p != std::string_view::npos) {
+			pi = star_p + 1u;
+			ti = ++star_t;
+		} else {
+			return false;
+		}
+	}
+	while (pi < pattern.size() && pattern[pi] == '*')
+		++pi;
+	return pi == pattern.size();
+}
+
+bool is_token_boundary(char c)
+{
+	return c == '/' || c == '-' || c == '_' || c == '.' || c == ' ';
+}
+
+/* Case-insensitive token-delimited match (e.g. "Q4_K_M" matches "foo-Q4_K_M.gguf" but not "IQ4_K_M"). */
+bool token_match_ci(std::string_view text, std::string_view needle)
+{
+	if (needle.empty() || needle.size() > text.size())
+		return false;
+	const std::string lt = lower_ascii(text);
+	const std::string ln = lower_ascii(needle);
+	size_t pos = 0u;
+	while ((pos = lt.find(ln, pos)) != std::string::npos) {
+		const bool left_ok = (pos == 0u || is_token_boundary(lt[pos - 1u]));
+		const size_t end = pos + ln.size();
+		const bool right_ok = (end == lt.size() || is_token_boundary(lt[end]));
+		if (left_ok && right_ok)
+			return true;
+		++pos;
+	}
+	return false;
+}
+
+bool substring_match_ci(std::string_view text, std::string_view needle)
+{
+	if (needle.empty())
+		return false;
+	return lower_ascii(text).find(lower_ascii(needle)) != std::string::npos;
+}
+
+/* Parse split GGUF filename suffix: "<stem>-00001-of-00004.gguf".
+ * Returns true if path is a split shard, setting out_stem and out_shard_idx. */
+bool parse_split_gguf(const std::string &path, std::string &out_stem, uint32_t &out_shard_idx)
+{
+	if (!ends_with_ci(path, ".gguf"))
+		return false;
+	const std::string no_ext = path.substr(0u, path.size() - 5u);
+	/* Look for "-<digits>-of-<digits>" at the end of no_ext. */
+	size_t i = no_ext.size();
+	size_t total_end = i;
+	while (i > 0u && std::isdigit(static_cast<unsigned char>(no_ext[i - 1u])))
+		--i;
+	if (i == total_end || total_end - i > 6u)
+		return false;
+	if (i < 4u || no_ext.compare(i - 4u, 4u, "-of-") != 0)
+		return false;
+	i -= 4u;
+	size_t shard_end = i;
+	while (i > 0u && std::isdigit(static_cast<unsigned char>(no_ext[i - 1u])))
+		--i;
+	if (i == shard_end || shard_end - i > 6u)
+		return false;
+	if (i == 0u || no_ext[i - 1u] != '-')
+		return false;
+
+	uint32_t idx = 0u;
+	for (size_t k = i; k < shard_end; ++k)
+		idx = idx * 10u + static_cast<uint32_t>(no_ext[k] - '0');
+
+	out_stem      = no_ext.substr(0u, i - 1u);
+	out_shard_idx = idx;
+	return !out_stem.empty();
+}
+
+bool is_mlx_repo_file(const std::string &path)
+{
+	/* Only select top-level model files so nested auxiliary directories are skipped. */
+	if (path.find('/') != std::string::npos)
+		return false;
+	const std::string lc = lower_ascii(path);
+	if (lc == "config.json" ||
+	    lc == "generation_config.json" ||
+	    lc == "quantize_config.json" ||
+	    lc == "model.safetensors.index.json" ||
+	    lc == "vocab.json" ||
+	    lc == "merges.txt" ||
+	    lc == "special_tokens_map.json" ||
+	    lc == "added_tokens.json" ||
+	    lc == "tiktoken.model") {
+		return true;
+	}
+	if (ends_with_ci(lc, ".safetensors") || ends_with_ci(lc, ".safetensors.index.json"))
+		return true;
+	if (starts_with_ci(lc, "tokenizer") || starts_with_ci(lc, "chat_template"))
+		return true;
+	return false;
+}
+
+struct GgufBundle {
+	std::string              key;       /* canonical grouping key (lowercase) */
+	std::string              stem;      /* display stem (without -NNNNN-of-MMMMM.gguf or .gguf) */
+	bool                     is_split = false;
+	std::vector<std::pair<uint32_t, HfTreeEntry>> shards;
+};
+
+std::vector<GgufBundle> group_gguf_bundles(const std::vector<HfTreeEntry> &files)
+{
+	std::map<std::string, GgufBundle> by_key;
+	for (const auto &e : files) {
+		if (!ends_with_ci(e.path, ".gguf"))
+			continue;
+		std::string stem;
+		uint32_t shard_idx = 0u;
+		bool is_split = parse_split_gguf(e.path, stem, shard_idx);
+		if (!is_split)
+			stem = e.path.substr(0u, e.path.size() - 5u);
+
+		const std::string key = lower_ascii(is_split ? ("split:" + stem) : ("single:" + e.path));
+		auto &b = by_key[key];
+		if (b.key.empty()) {
+			b.key      = key;
+			b.stem     = stem;
+			b.is_split = is_split;
+		}
+		b.shards.emplace_back(shard_idx, e);
+	}
+
+	std::vector<GgufBundle> bundles;
+	bundles.reserve(by_key.size());
+	for (auto &kv : by_key) {
+		auto &b = kv.second;
+		std::sort(b.shards.begin(), b.shards.end(), [](const auto &a, const auto &c) {
+			if (a.first != c.first)
+				return a.first < c.first;
+			return a.second.path < c.second.path;
+		});
+		bundles.push_back(std::move(b));
+	}
+	std::sort(bundles.begin(), bundles.end(), [](const GgufBundle &a, const GgufBundle &b) {
+		return a.shards.front().second.path < b.shards.front().second.path;
+	});
+	return bundles;
+}
+
+bool validate_repo_and_rev(const std::string &spec,
+			   std::string &out_repo,
+			   std::string &out_rev,
+			   std::string &err)
+{
+	out_repo.clear();
+	out_rev = "main";
+	if (spec.empty()) {
+		err = "empty repository specifier (expected owner/name[@rev])";
+		return false;
+	}
+	for (unsigned char c : spec) {
+		if (c < 0x20u || c == 0x7fu || std::isspace(c)) {
+			err = "repository specifier contains whitespace or control characters";
+			return false;
+		}
+	}
+
+	size_t at = spec.find('@');
+	if (at != std::string::npos) {
+		if (spec.find('@', at + 1u) != std::string::npos) {
+			err = "invalid repository specifier (multiple '@')";
+			return false;
+		}
+		out_repo = spec.substr(0u, at);
+		out_rev  = spec.substr(at + 1u);
+	} else {
+		out_repo = spec;
+	}
+
+	size_t slash = out_repo.find('/');
+	if (slash == std::string::npos || out_repo.find('/', slash + 1u) != std::string::npos) {
+		err = "repository must be in 'owner/name' format";
+		return false;
+	}
+	const std::string owner = out_repo.substr(0u, slash);
+	const std::string name  = out_repo.substr(slash + 1u);
+
+	auto valid_segment = [](const std::string &seg) -> bool {
+		if (seg.empty() || seg == "." || seg == ".." || seg.find("..") != std::string::npos)
+			return false;
+		for (char c : seg) {
+			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-'))
+				return false;
+		}
+		return true;
+	};
+
+	if (!valid_segment(owner) || !valid_segment(name)) {
+		err = "repository owner/name contains invalid characters or path traversal";
+		return false;
+	}
+
+	if (out_rev.empty() || out_rev.front() == '/' || out_rev.back() == '/' ||
+	    out_rev.find("..") != std::string::npos || out_rev.find("//") != std::string::npos) {
+		err = "invalid revision specifier: " + out_rev;
+		return false;
+	}
+	for (char c : out_rev) {
+		if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-' || c == '/')) {
+			err = "revision contains invalid characters: " + out_rev;
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string url_encode_path(std::string_view rel_path)
+{
+	static const char kHex[] = "0123456789ABCDEF";
+	std::string out;
+	out.reserve(rel_path.size());
+	for (unsigned char c : rel_path) {
+		if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+			out.push_back(static_cast<char>(c));
+		} else {
+			out.push_back('%');
+			out.push_back(kHex[(c >> 4u) & 0x0fu]);
+			out.push_back(kHex[c & 0x0fu]);
+		}
+	}
+	return out;
+}
+
+std::string sanitize_dir_name(std::string_view model_id)
+{
+	std::string out;
+	out.reserve(model_id.size() + 4u);
+	for (char c : model_id) {
+		if (c == '/' || c == ':') {
+			out += "--";
+		} else if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-') {
+			out.push_back(c);
+		} else {
+			out.push_back('_');
+		}
+	}
+	if (out.empty() || out == "." || out == "..")
+		out = "model";
+	return out;
+}
+
+std::string derive_gguf_tag(const std::string &file_pattern, const HfTreeEntry &first_file)
+{
+	if (!file_pattern.empty()) {
+		std::string pat = basename_of(file_pattern);
+		if (ends_with_ci(pat, ".gguf"))
+			pat.resize(pat.size() - 5u);
+		std::string clean;
+		for (char c : pat) {
+			if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-')
+				clean.push_back(c);
+		}
+		if (!clean.empty() && clean != "." && clean != "..")
+			return clean;
+	}
+	std::string stem;
+	uint32_t idx = 0u;
+	if (parse_split_gguf(first_file.path, stem, idx))
+		return basename_of(stem);
+	std::string base = basename_of(first_file.path);
+	if (ends_with_ci(base, ".gguf"))
+		base.resize(base.size() - 5u);
+	return base;
+}
+
+std::string format_human_bytes(uint64_t bytes)
+{
+	char buf[64];
+	const double d = static_cast<double>(bytes);
+	if (bytes >= 1024ull * 1024ull * 1024ull)
+		std::snprintf(buf, sizeof(buf), "%.2f GiB", d / (1024.0 * 1024.0 * 1024.0));
+	else if (bytes >= 1024ull * 1024ull)
+		std::snprintf(buf, sizeof(buf), "%.1f MiB", d / (1024.0 * 1024.0));
+	else if (bytes >= 1024ull)
+		std::snprintf(buf, sizeof(buf), "%.1f KiB", d / 1024.0);
+	else
+		std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+	return std::string(buf);
+}
+
+std::string utc_iso8601_now()
+{
+	std::time_t now = std::time(nullptr);
+	struct tm utc{};
+	::gmtime_r(&now, &utc);
+	char buf[32];
+	std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc);
+	return std::string(buf);
+}
+
+int run_subprocess_capture(const std::vector<std::string> &argv,
+			   std::string *out_stdout,
+			   std::string *out_stderr,
+			   bool inherit_stderr = false)
+{
+	if (argv.empty())
+		return -EINVAL;
+	int out_pipe[2] = {-1, -1};
+	int err_pipe[2] = {-1, -1};
+	if (out_stdout && ::pipe(out_pipe) != 0)
+		return -errno;
+	if (out_stderr && !inherit_stderr && ::pipe(err_pipe) != 0) {
+		int e = errno;
+		if (out_pipe[0] >= 0) { ::close(out_pipe[0]); ::close(out_pipe[1]); }
+		return -e;
+	}
+
+	pid_t pid = ::fork();
+	if (pid < 0) {
+		int e = errno;
+		if (out_pipe[0] >= 0) { ::close(out_pipe[0]); ::close(out_pipe[1]); }
+		if (err_pipe[0] >= 0) { ::close(err_pipe[0]); ::close(err_pipe[1]); }
+		return -e;
+	}
+	if (pid == 0) {
+		int devnull = ::open("/dev/null", O_RDWR);
+		if (devnull >= 0)
+			::dup2(devnull, STDIN_FILENO);
+		if (out_stdout) {
+			::close(out_pipe[0]);
+			::dup2(out_pipe[1], STDOUT_FILENO);
+			::close(out_pipe[1]);
+		} else if (devnull >= 0) {
+			::dup2(devnull, STDOUT_FILENO);
+		}
+		if (out_stderr && !inherit_stderr) {
+			::close(err_pipe[0]);
+			::dup2(err_pipe[1], STDERR_FILENO);
+			::close(err_pipe[1]);
+		} else if (!inherit_stderr && devnull >= 0) {
+			::dup2(devnull, STDERR_FILENO);
+		}
+		if (devnull >= 0)
+			::close(devnull);
+
+		std::vector<char *> cargv;
+		cargv.reserve(argv.size() + 1u);
+		for (const auto &s : argv)
+			cargv.push_back(const_cast<char *>(s.c_str()));
+		cargv.push_back(nullptr);
+		::execv(cargv[0], cargv.data());
+		_exit(127);
+	}
+
+	if (out_pipe[1] >= 0) ::close(out_pipe[1]);
+	if (err_pipe[1] >= 0) ::close(err_pipe[1]);
+
+	if (out_stdout)
+		out_stdout->clear();
+	if (out_stderr && !inherit_stderr)
+		out_stderr->clear();
+
+	int fd_out = out_stdout ? out_pipe[0] : -1;
+	int fd_err = (out_stderr && !inherit_stderr) ? err_pipe[0] : -1;
+	while (fd_out >= 0 || fd_err >= 0) {
+		struct pollfd pfds[2]{};
+		nfds_t nfds = 0u;
+		int out_slot = -1;
+		int err_slot = -1;
+		if (fd_out >= 0) {
+			out_slot = static_cast<int>(nfds);
+			pfds[nfds].fd = fd_out;
+			pfds[nfds].events = POLLIN;
+			++nfds;
+		}
+		if (fd_err >= 0) {
+			err_slot = static_cast<int>(nfds);
+			pfds[nfds].fd = fd_err;
+			pfds[nfds].events = POLLIN;
+			++nfds;
+		}
+		int prc = ::poll(pfds, nfds, -1);
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		auto read_fd = [](int &fd, std::string &dst) {
+			char buf[4096];
+			ssize_t n = ::read(fd, buf, sizeof(buf));
+			if (n > 0) {
+				dst.append(buf, static_cast<size_t>(n));
+			} else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+				::close(fd);
+				fd = -1;
+			}
+		};
+		if (out_slot >= 0 && (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+			read_fd(fd_out, *out_stdout);
+		if (err_slot >= 0 && (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+			read_fd(fd_err, *out_stderr);
+	}
+	if (fd_out >= 0) ::close(fd_out);
+	if (fd_err >= 0) ::close(fd_err);
+
+	int status = 0;
+	while (::waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -errno;
+	}
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	return 128;
+}
+
+/* RAII temporary 0600 header file for curl (-H @<path>) so HF tokens never appear in argv. */
+struct TempHeaderFile {
+	std::string path;
+
+	~TempHeaderFile()
+	{
+		if (!path.empty())
+			::unlink(path.c_str());
+	}
+
+	int create_auth(const std::string &token, std::string &err)
+	{
+		for (unsigned char c : token) {
+			if (c < 0x20u || c == 0x7fu) {
+				err = "HF token contains invalid control characters";
+				return -EINVAL;
+			}
+		}
+		std::string tmpl = "/tmp/cinder_hf_hdr_XXXXXX";
+		std::vector<char> buf(tmpl.begin(), tmpl.end());
+		buf.push_back('\0');
+		int fd = ::mkstemp(buf.data());
+		if (fd < 0) {
+			err = std::string("failed to create temp header file: ") + std::strerror(errno);
+			return -errno;
+		}
+		path = buf.data();
+		if (::fchmod(fd, 0600) != 0) {
+			int e = errno;
+			::close(fd);
+			::unlink(path.c_str());
+			path.clear();
+			err = std::string("failed to chmod temp header file: ") + std::strerror(e);
+			return -e;
+		}
+		const std::string line = "Authorization: Bearer " + token + "\n";
+		size_t off = 0u;
+		while (off < line.size()) {
+			ssize_t n = ::write(fd, line.data() + off, line.size() - off);
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				int e = errno;
+				::close(fd);
+				::unlink(path.c_str());
+				path.clear();
+				err = std::string("failed writing temp header file: ") + std::strerror(e);
+				return -e;
+			}
+			off += static_cast<size_t>(n);
+		}
+		::close(fd);
+		return 0;
+	}
+};
+
+std::string resolve_hf_token(const std::string &cli_token)
+{
+	if (!cli_token.empty())
+		return trim_ws(cli_token);
+	if (const char *env = std::getenv("HF_TOKEN"); env && env[0] != '\0')
+		return trim_ws(env);
+	if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
+		std::ifstream ifs(std::string(home) + "/.cache/huggingface/token");
+		if (ifs.is_open()) {
+			std::ostringstream oss;
+			oss << ifs.rdbuf();
+			return trim_ws(oss.str());
+		}
+	}
+	return {};
+}
+
+int compute_file_sha256(const std::string &path, std::string &out_hex, std::string &err)
+{
+	std::string stdout_s;
+	std::string stderr_s;
+	int rc = run_subprocess_capture({"/usr/bin/shasum", "-a", "256", "--", path},
+					&stdout_s, &stderr_s, false);
+	if (rc != 0) {
+		err = "shasum failed: " + trim_ws(stderr_s);
+		return -EIO;
+	}
+	const std::string trimmed = trim_ws(stdout_s);
+	if (trimmed.size() < 64u) {
+		err = "unexpected shasum output";
+		return -EIO;
+	}
+	out_hex = lower_ascii(std::string_view(trimmed).substr(0u, 64u));
+	return 0;
+}
+
+int rm_tree_posix(const std::string &dir_path)
+{
+	DIR *dp = ::opendir(dir_path.c_str());
+	if (!dp)
+		return -errno;
+
+	int first_err = 0;
+	struct dirent *ent = nullptr;
+	while ((ent = ::readdir(dp)) != nullptr) {
+		if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+			continue;
+		const std::string child = dir_path + "/" + ent->d_name;
+		struct stat st{};
+		if (::lstat(child.c_str(), &st) != 0) {
+			if (first_err == 0)
+				first_err = -errno;
+			continue;
+		}
+		if (S_ISDIR(st.st_mode)) {
+			int rc = rm_tree_posix(child);
+			if (rc != 0 && first_err == 0)
+				first_err = rc;
+		} else {
+			if (::unlink(child.c_str()) != 0 && first_err == 0)
+				first_err = -errno;
+		}
+	}
+	::closedir(dp);
+	if (first_err != 0)
+		return first_err;
+	if (::rmdir(dir_path.c_str()) != 0)
+		return -errno;
+	return 0;
+}
+
+int write_model_manifest(const std::string &model_dir,
+			 const CachedModel &meta,
+			 const std::string &rel_entry,
+			 const std::vector<std::string> &files,
+			 std::string &err)
+{
+	JsonValue root = JsonValue::make_object();
+	root["id"]          = meta.id;
+	root["format"]      = meta.format;
+	root["entry"]       = rel_entry;
+	root["revision"]    = meta.revision;
+	root["total_bytes"] = static_cast<int64_t>(meta.total_bytes);
+	root["pulled_at"]   = meta.pulled_at;
+	JsonValue farr = JsonValue::make_array();
+	for (const auto &f : files)
+		farr.push_back(f);
+	root["files"] = std::move(farr);
+
+	const std::string final_path = model_dir + "/cinder-model.json";
+	const std::string tmp_path   = final_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+	{
+		std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
+		if (!ofs.is_open()) {
+			err = "cannot write model metadata: " + tmp_path;
+			return -EIO;
+		}
+		ofs << json_stringify(root) << "\n";
+		if (!ofs.good()) {
+			err = "failed writing model metadata: " + tmp_path;
+			return -EIO;
+		}
+	}
+	if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+		int e = errno;
+		::unlink(tmp_path.c_str());
+		err = "failed committing model metadata: " + final_path;
+		return -e;
+	}
+	return 0;
+}
+
+void print_pull_usage()
+{
+	std::printf(
+		"Usage: cinder pull <owner/repo[@rev]> [options]\n"
+		"\n"
+		"Options:\n"
+		"  --file <pattern>   Select GGUF file/quant pattern (required when multiple quants exist)\n"
+		"  --dir <path>       Override local model cache directory (default: $CINDER_MODELS_DIR or ~/.cache/cinder/models)\n"
+		"  --token <token>    Hugging Face auth token (or set HF_TOKEN / ~/.cache/huggingface/token)\n"
+		"  -h, --help         Show this help\n");
+}
+
+void print_models_usage()
+{
+	std::printf(
+		"Usage: cinder models [list [--json] | path <id> | rm <id>] [--dir <path>]\n"
+		"\n"
+		"Subcommands:\n"
+		"  list [--json]      List cached models (default)\n"
+		"  path <id>          Print resolved local entry path for a cached model\n"
+		"  rm <id>            Remove a cached model from the local store\n"
+		"\n"
+		"Options:\n"
+		"  --dir <path>       Override local model cache directory\n"
+		"  -h, --help         Show this help\n");
+}
+
+} /* namespace */
+
+int parse_hf_tree_json(std::string_view json_text,
+		       std::vector<HfTreeEntry> &out,
+		       std::string *err)
+{
+	out.clear();
+	JsonValue root;
+	std::string perr;
+	if (json_parse(json_text, root, &perr) != 0) {
+		set_err(err, "invalid Hugging Face tree JSON: " + perr);
+		return -EINVAL;
+	}
+	if (!root.is_array()) {
+		set_err(err, "expected JSON array from Hugging Face tree API");
+		return -EINVAL;
+	}
+
+	for (const auto &item : root.as_array()) {
+		if (!item.is_object())
+			continue;
+		const JsonValue *jpath = item.find("path");
+		if (!jpath || !jpath->is_string()) {
+			set_err(err, "HF tree entry missing string 'path'");
+			return -EINVAL;
+		}
+		const std::string &path = jpath->as_string();
+		if (!is_safe_relative_path(path)) {
+			set_err(err, "HF tree entry has unsafe path: " + path);
+			return -EINVAL;
+		}
+
+		HfTreeEntry e;
+		e.path = path;
+		if (const JsonValue *jt = item.find("type"); jt && jt->is_string())
+			e.type = jt->as_string();
+		else
+			e.type = "file";
+
+		if (const JsonValue *js = item.find("size"); js && js->is_number()) {
+			int64_t sz = js->as_int(-1);
+			if (sz >= 0)
+				e.size = static_cast<uint64_t>(sz);
+		}
+		if (const JsonValue *jlfs = item.find("lfs"); jlfs && jlfs->is_object()) {
+			if (const JsonValue *joid = jlfs->find("oid"); joid && joid->is_string())
+				e.lfs_oid = lower_ascii(joid->as_string());
+			if (const JsonValue *jlsz = jlfs->find("size"); jlsz && jlsz->is_number()) {
+				int64_t sz = jlsz->as_int(-1);
+				if (sz > 0 && e.size == 0u)
+					e.size = static_cast<uint64_t>(sz);
+			}
+		}
+		out.push_back(std::move(e));
+	}
+	return 0;
+}
+
+int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
+			     const std::string &file_pattern,
+			     std::string &out_format,
+			     std::vector<HfTreeEntry> &out_files,
+			     std::vector<std::string> &out_gguf_choices,
+			     std::string *err)
+{
+	out_format.clear();
+	out_files.clear();
+	out_gguf_choices.clear();
+
+	std::vector<HfTreeEntry> files;
+	files.reserve(tree.size());
+	for (const auto &e : tree) {
+		if (e.type == "file" && is_safe_relative_path(e.path))
+			files.push_back(e);
+	}
+
+	const std::vector<GgufBundle> gguf_bundles = group_gguf_bundles(files);
+
+	/* Explicit --file selector targets GGUF bundles first. */
+	if (!file_pattern.empty()) {
+		if (gguf_bundles.empty()) {
+			set_err(err, "--file pattern specified, but repository contains no .gguf files");
+			return -ENOENT;
+		}
+		const std::string pat_lc = lower_ascii(file_pattern);
+		const bool has_glob = (file_pattern.find('*') != std::string::npos ||
+				       file_pattern.find('?') != std::string::npos);
+
+		auto filter_bundles = [&](int tier) -> std::vector<size_t> {
+			std::vector<size_t> hits;
+			for (size_t i = 0u; i < gguf_bundles.size(); ++i) {
+				const auto &b = gguf_bundles[i];
+				const std::string stem_lc = lower_ascii(b.stem);
+				const std::string stem_base_lc = lower_ascii(basename_of(b.stem));
+				bool matched = false;
+				if (tier == 0) {
+					if (stem_lc == pat_lc || stem_base_lc == pat_lc)
+						matched = true;
+					for (const auto &sh : b.shards) {
+						const std::string p_lc = lower_ascii(sh.second.path);
+						const std::string b_lc = lower_ascii(basename_of(sh.second.path));
+						if (p_lc == pat_lc || b_lc == pat_lc) {
+							matched = true;
+							break;
+						}
+					}
+				} else if (tier == 1) {
+					if (has_glob) {
+						if (glob_match_ci(file_pattern, b.stem) ||
+						    glob_match_ci(file_pattern, basename_of(b.stem))) {
+							matched = true;
+						}
+						for (const auto &sh : b.shards) {
+							if (glob_match_ci(file_pattern, sh.second.path) ||
+							    glob_match_ci(file_pattern, basename_of(sh.second.path))) {
+								matched = true;
+								break;
+							}
+						}
+					}
+				} else if (tier == 2) {
+					if (token_match_ci(b.stem, file_pattern))
+						matched = true;
+					for (const auto &sh : b.shards) {
+						if (token_match_ci(sh.second.path, file_pattern)) {
+							matched = true;
+							break;
+						}
+					}
+				} else {
+					if (substring_match_ci(b.stem, file_pattern))
+						matched = true;
+					for (const auto &sh : b.shards) {
+						if (substring_match_ci(sh.second.path, file_pattern)) {
+							matched = true;
+							break;
+						}
+					}
+				}
+				if (matched)
+					hits.push_back(i);
+			}
+			return hits;
+		};
+
+		std::vector<size_t> matches;
+		for (int tier = 0; tier <= 3; ++tier) {
+			matches = filter_bundles(tier);
+			if (!matches.empty())
+				break;
+		}
+
+		if (matches.empty()) {
+			for (const auto &b : gguf_bundles)
+				out_gguf_choices.push_back(b.shards.front().second.path);
+			set_err(err, "no GGUF files matched --file '" + file_pattern + "'");
+			return -ENOENT;
+		}
+		if (matches.size() > 1u) {
+			for (size_t idx : matches)
+				out_gguf_choices.push_back(gguf_bundles[idx].shards.front().second.path);
+			set_err(err, "multiple GGUF files matched --file '" + file_pattern + "'");
+			return -EAGAIN;
+		}
+
+		const auto &chosen = gguf_bundles[matches[0]];
+		out_format = "gguf";
+		for (const auto &sh : chosen.shards)
+			out_files.push_back(sh.second);
+		return 0;
+	}
+
+	/* No --file pattern: prefer MLX/safetensors when root config.json + *.safetensors exist. */
+	bool has_root_config = false;
+	bool has_root_safetensors = false;
+	for (const auto &e : files) {
+		if (e.path.find('/') != std::string::npos)
+			continue;
+		const std::string lc = lower_ascii(e.path);
+		if (lc == "config.json")
+			has_root_config = true;
+		if (ends_with_ci(lc, ".safetensors"))
+			has_root_safetensors = true;
+	}
+
+	if (has_root_config && has_root_safetensors) {
+		out_format = "mlx";
+		for (const auto &e : files) {
+			if (is_mlx_repo_file(e.path))
+				out_files.push_back(e);
+		}
+		std::sort(out_files.begin(), out_files.end(), [](const HfTreeEntry &a, const HfTreeEntry &b) {
+			return a.path < b.path;
+		});
+		return 0;
+	}
+
+	/* Otherwise inspect GGUF bundles. */
+	if (gguf_bundles.size() == 1u) {
+		out_format = "gguf";
+		for (const auto &sh : gguf_bundles[0].shards)
+			out_files.push_back(sh.second);
+		return 0;
+	}
+	if (gguf_bundles.size() > 1u) {
+		for (const auto &b : gguf_bundles)
+			out_gguf_choices.push_back(b.shards.front().second.path);
+		set_err(err, "repository contains multiple GGUF quantizations; pass --file <pattern>");
+		return -EAGAIN;
+	}
+
+	set_err(err, "no supported MLX safetensors or GGUF model files found in repository");
+	return -ENOENT;
+}
+
+std::vector<CachedModel> list_cached_models(const std::string &models_dir)
+{
+	std::vector<CachedModel> out;
+	if (models_dir.empty())
+		return out;
+
+	DIR *dp = ::opendir(models_dir.c_str());
+	if (!dp)
+		return out;
+
+	struct dirent *ent = nullptr;
+	while ((ent = ::readdir(dp)) != nullptr) {
+		if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0)
+			continue;
+		const std::string dir_name = ent->d_name;
+		const std::string sub_dir  = models_dir + "/" + dir_name;
+		struct stat st{};
+		if (::lstat(sub_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+
+		const std::string meta_path = sub_dir + "/cinder-model.json";
+		std::ifstream ifs(meta_path);
+		if (!ifs.is_open())
+			continue;
+		std::ostringstream oss;
+		oss << ifs.rdbuf();
+
+		JsonValue root;
+		if (json_parse(oss.str(), root) != 0 || !root.is_object())
+			continue;
+
+		const JsonValue *jid  = root.find("id");
+		const JsonValue *jfmt = root.find("format");
+		if (!jid || !jid->is_string() || jid->as_string().empty())
+			continue;
+		if (!jfmt || !jfmt->is_string() ||
+		    (jfmt->as_string() != "gguf" && jfmt->as_string() != "mlx")) {
+			continue;
+		}
+
+		std::string rel_entry = ".";
+		if (const JsonValue *je = root.find("entry"); je && je->is_string() && !je->as_string().empty())
+			rel_entry = je->as_string();
+
+		if (rel_entry != "." && !is_safe_relative_path(rel_entry))
+			continue;
+
+		CachedModel m;
+		m.id         = jid->as_string();
+		m.dir_name   = dir_name;
+		m.format     = jfmt->as_string();
+		m.entry_path = (rel_entry == ".") ? sub_dir : (sub_dir + "/" + rel_entry);
+		if (const JsonValue *jrev = root.find("revision"); jrev && jrev->is_string())
+			m.revision = jrev->as_string();
+		if (const JsonValue *jsz = root.find("total_bytes"); jsz && jsz->is_number()) {
+			int64_t v = jsz->as_int(0);
+			if (v > 0)
+				m.total_bytes = static_cast<uint64_t>(v);
+		}
+		if (const JsonValue *jp = root.find("pulled_at"); jp && jp->is_string())
+			m.pulled_at = jp->as_string();
+
+		out.push_back(std::move(m));
+	}
+	::closedir(dp);
+
+	std::sort(out.begin(), out.end(), [](const CachedModel &a, const CachedModel &b) {
+		return a.id < b.id;
+	});
+	return out;
+}
+
+std::string resolve_model_arg(const std::string &model_arg, const std::string &models_dir)
+{
+	if (model_arg.empty())
+		return {};
+
+	/* 1. Existing local file or directory always takes precedence. */
+	if (path_exists_any(model_arg))
+		return model_arg;
+
+	/* 2. Look up in cached models directory. */
+	const auto cached = list_cached_models(models_dir);
+	for (const auto &m : cached) {
+		if (m.id == model_arg || m.dir_name == model_arg)
+			return m.entry_path;
+	}
+
+	const std::string arg_lc = lower_ascii(model_arg);
+	for (const auto &m : cached) {
+		if (lower_ascii(m.id) == arg_lc || lower_ascii(m.dir_name) == arg_lc)
+			return m.entry_path;
+	}
+
+	/* 3. If user gave "owner/repo" without ":tag" and exactly one cached quant matches, resolve it. */
+	if (model_arg.find(':') == std::string::npos) {
+		const std::string prefix = arg_lc + ":";
+		std::string hit;
+		size_t count = 0u;
+		for (const auto &m : cached) {
+			if (starts_with_ci(m.id, prefix)) {
+				hit = m.entry_path;
+				++count;
+			}
+		}
+		if (count == 1u)
+			return hit;
+	}
+	return {};
+}
+
+int remove_cached_model(const std::string &models_dir,
+			const std::string &id,
+			std::string *err)
+{
+	if (models_dir.empty() || id.empty()) {
+		set_err(err, "models_dir and model id must be non-empty");
+		return -EINVAL;
+	}
+	if (id == "." || id == ".." || id[0] == '/' ||
+	    id.find("..") != std::string::npos ||
+	    id.find('\\') != std::string::npos ||
+	    id.find('\0') != std::string::npos) {
+		set_err(err, "invalid model id (path traversal rejected): " + id);
+		return -EINVAL;
+	}
+
+	char models_real_buf[PATH_MAX];
+	if (::realpath(models_dir.c_str(), models_real_buf) == nullptr) {
+		int e = errno;
+		set_err(err, "models directory does not exist: " + models_dir);
+		return -e;
+	}
+	std::string models_real(models_real_buf);
+	while (models_real.size() > 1u && models_real.back() == '/')
+		models_real.pop_back();
+
+	const auto cached = list_cached_models(models_dir);
+	std::string target_dir_name;
+	for (const auto &m : cached) {
+		if (m.id == id || m.dir_name == id) {
+			target_dir_name = m.dir_name;
+			break;
+		}
+	}
+	if (target_dir_name.empty()) {
+		set_err(err, "cached model not found: " + id);
+		return -ENOENT;
+	}
+	if (!is_safe_relative_path(target_dir_name) || target_dir_name.find('/') != std::string::npos) {
+		set_err(err, "unsafe cached directory name rejected: " + target_dir_name);
+		return -EINVAL;
+	}
+
+	const std::string target_path = models_real + "/" + target_dir_name;
+	struct stat lst{};
+	if (::lstat(target_path.c_str(), &lst) != 0) {
+		int e = errno;
+		set_err(err, "cannot stat model directory: " + target_path);
+		return -e;
+	}
+	if (S_ISLNK(lst.st_mode) || !S_ISDIR(lst.st_mode)) {
+		set_err(err, "refusing to remove non-directory or symlink: " + target_path);
+		return -EINVAL;
+	}
+
+	char target_real_buf[PATH_MAX];
+	if (::realpath(target_path.c_str(), target_real_buf) == nullptr) {
+		int e = errno;
+		set_err(err, "cannot resolve model directory: " + target_path);
+		return -e;
+	}
+	const std::string target_real(target_real_buf);
+	const std::string required_prefix = models_real + "/";
+	if (target_real.size() <= required_prefix.size() ||
+	    target_real.compare(0u, required_prefix.size(), required_prefix) != 0) {
+		set_err(err, "resolved model path escapes models directory: " + target_real);
+		return -EPERM;
+	}
+
+	int rc = rm_tree_posix(target_real);
+	if (rc != 0)
+		set_err(err, "failed removing " + target_real + ": " + std::strerror(-rc));
+	return rc;
+}
+
+int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	(void)paths;
+	std::string repo_spec;
+	std::string file_pattern;
+	std::string models_dir = default_models_dir();
+	std::string cli_token;
+
+	for (size_t i = 0u; i < args.size(); ++i) {
+		const std::string &a = args[i];
+		if (a == "-h" || a == "--help") {
+			print_pull_usage();
+			return 0;
+		} else if (a == "--file") {
+			if (i + 1u >= args.size()) {
+				std::fprintf(stderr, "cinder pull: --file requires an argument\n");
+				return 2;
+			}
+			file_pattern = args[++i];
+		} else if (a.rfind("--file=", 0u) == 0u) {
+			file_pattern = a.substr(7u);
+		} else if (a == "--dir") {
+			if (i + 1u >= args.size()) {
+				std::fprintf(stderr, "cinder pull: --dir requires an argument\n");
+				return 2;
+			}
+			models_dir = args[++i];
+		} else if (a.rfind("--dir=", 0u) == 0u) {
+			models_dir = a.substr(6u);
+		} else if (a == "--token") {
+			if (i + 1u >= args.size()) {
+				std::fprintf(stderr, "cinder pull: --token requires an argument\n");
+				return 2;
+			}
+			cli_token = args[++i];
+		} else if (a.rfind("--token=", 0u) == 0u) {
+			cli_token = a.substr(8u);
+		} else if (!a.empty() && a[0] == '-') {
+			std::fprintf(stderr, "cinder pull: unknown option '%s'\n", a.c_str());
+			return 2;
+		} else if (repo_spec.empty()) {
+			repo_spec = a;
+		} else {
+			std::fprintf(stderr, "cinder pull: unexpected argument '%s'\n", a.c_str());
+			return 2;
+		}
+	}
+
+	if (repo_spec.empty()) {
+		print_pull_usage();
+		return 2;
+	}
+
+	std::string repo;
+	std::string rev;
+	std::string err;
+	if (!validate_repo_and_rev(repo_spec, repo, rev, err)) {
+		std::fprintf(stderr, "cinder pull: %s\n", err.c_str());
+		return 2;
+	}
+
+	TempHeaderFile auth_hdr;
+	const std::string token = resolve_hf_token(cli_token);
+	if (!token.empty()) {
+		if (auth_hdr.create_auth(token, err) != 0) {
+			std::fprintf(stderr, "cinder pull: %s\n", err.c_str());
+			return 1;
+		}
+	}
+
+	/* 1. Fetch repository tree JSON from Hugging Face API. */
+	const std::string tree_url =
+		"https://huggingface.co/api/models/" + repo + "/tree/" + url_encode_path(rev) + "?recursive=1";
+
+	std::vector<std::string> tree_argv = {"/usr/bin/curl", "-fsSL", "--retry", "3"};
+	if (!auth_hdr.path.empty()) {
+		tree_argv.push_back("-H");
+		tree_argv.push_back("@" + auth_hdr.path);
+	}
+	tree_argv.push_back(tree_url);
+
+	std::string tree_json;
+	std::string curl_err;
+	int rc = run_subprocess_capture(tree_argv, &tree_json, &curl_err, false);
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder pull: failed to query Hugging Face API for %s@%s (exit %d): %s\n",
+			     repo.c_str(), rev.c_str(), rc, trim_ws(curl_err).c_str());
+		return 1;
+	}
+
+	std::vector<HfTreeEntry> entries;
+	if (parse_hf_tree_json(tree_json, entries, &err) != 0) {
+		std::fprintf(stderr, "cinder pull: %s\n", err.c_str());
+		return 1;
+	}
+
+	/* 2. Select files to download. */
+	std::string format;
+	std::vector<HfTreeEntry> selected;
+	std::vector<std::string> choices;
+	int sel_rc = select_hf_download_files(entries, file_pattern, format, selected, choices, &err);
+	if (sel_rc == -EAGAIN) {
+		std::fprintf(stderr, "cinder pull: %s\n\nAvailable GGUF files:\n", err.c_str());
+		for (const auto &ch : choices)
+			std::fprintf(stderr, "  %s\n", ch.c_str());
+		std::fprintf(stderr, "\nRe-run with --file, for example:\n");
+		const size_t n_ex = std::min<size_t>(choices.size(), 2u);
+		for (size_t i = 0u; i < n_ex; ++i)
+			std::fprintf(stderr, "  cinder pull %s --file '%s'\n", repo_spec.c_str(), choices[i].c_str());
+		return 1;
+	}
+	if (sel_rc != 0 || selected.empty()) {
+		std::fprintf(stderr, "cinder pull: %s\n", err.c_str());
+		return 1;
+	}
+
+	/* 3. Compute model ID, cache directory, and entry path. */
+	std::string model_id = repo;
+	if (format == "gguf" && !file_pattern.empty())
+		model_id = repo + ":" + derive_gguf_tag(file_pattern, selected.front());
+
+	const std::string dir_name  = sanitize_dir_name(model_id);
+	const std::string model_dir = models_dir + "/" + dir_name;
+	if (int mkrc = mkdir_p(model_dir); mkrc != 0) {
+		std::fprintf(stderr, "cinder pull: failed to create %s: %s\n",
+			     model_dir.c_str(), std::strerror(-mkrc));
+		return 1;
+	}
+
+	/* 4. Download each file resumably to .part, verify SHA-256, and atomically rename. */
+	uint64_t total_bytes = 0u;
+	std::vector<std::string> downloaded_files;
+	downloaded_files.reserve(selected.size());
+
+	std::fprintf(stderr, "Pulling %s (%s, %zu file%s) into %s\n",
+		     model_id.c_str(),
+		     format.c_str(),
+		     selected.size(),
+		     selected.size() == 1u ? "" : "s",
+		     model_dir.c_str());
+
+	for (size_t idx = 0u; idx < selected.size(); ++idx) {
+		const auto &f = selected[idx];
+		if (!is_safe_relative_path(f.path)) {
+			std::fprintf(stderr, "cinder pull: rejecting unsafe file path '%s'\n", f.path.c_str());
+			return 1;
+		}
+		const std::string dst_path  = model_dir + "/" + f.path;
+		const std::string part_path = dst_path + ".part";
+		if (int mkrc = mkdir_p(parent_dir(dst_path)); mkrc != 0) {
+			std::fprintf(stderr, "cinder pull: failed creating directory for %s: %s\n",
+				     dst_path.c_str(), std::strerror(-mkrc));
+			return 1;
+		}
+
+		/* Skip already-verified cached file. */
+		bool already_valid = false;
+		struct stat st{};
+		if (::stat(dst_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+			const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+			if (f.size == 0u || fsz == f.size) {
+				if (f.lfs_oid.empty()) {
+					already_valid = true;
+				} else {
+					std::string actual_hex;
+					if (compute_file_sha256(dst_path, actual_hex, err) == 0 &&
+					    actual_hex == f.lfs_oid) {
+						already_valid = true;
+					}
+				}
+			}
+		}
+
+		if (already_valid) {
+			std::fprintf(stderr, "  [%zu/%zu] %s (cached)\n",
+				     idx + 1u, selected.size(), f.path.c_str());
+		} else {
+			std::fprintf(stderr, "  [%zu/%zu] %s (%s)\n",
+				     idx + 1u, selected.size(), f.path.c_str(),
+				     format_human_bytes(f.size).c_str());
+
+			const std::string file_url =
+				"https://huggingface.co/" + repo + "/resolve/" +
+				url_encode_path(rev) + "/" + url_encode_path(f.path);
+
+			auto run_curl_download = [&](bool resume) -> int {
+				std::vector<std::string> dl_argv = {"/usr/bin/curl", "-fsSL", "--retry", "3"};
+				if (resume) {
+					dl_argv.push_back("-C");
+					dl_argv.push_back("-");
+				}
+				if (!auth_hdr.path.empty()) {
+					dl_argv.push_back("-H");
+					dl_argv.push_back("@" + auth_hdr.path);
+				}
+				dl_argv.push_back("-o");
+				dl_argv.push_back(part_path);
+				dl_argv.push_back(file_url);
+				return run_subprocess_capture(dl_argv, nullptr, nullptr, true);
+			};
+
+			struct stat pst{};
+			const bool had_part = (::stat(part_path.c_str(), &pst) == 0 && pst.st_size > 0);
+			int dl_rc = run_curl_download(had_part);
+			if (had_part && (dl_rc == 33 || dl_rc == 22)) {
+				/* Stale .part range mismatch (HTTP 416 / curl 33): reset and retry clean. */
+				::unlink(part_path.c_str());
+				dl_rc = run_curl_download(false);
+			}
+			if (dl_rc != 0) {
+				std::fprintf(stderr, "cinder pull: curl failed for %s (exit %d)\n",
+					     f.path.c_str(), dl_rc);
+				return 1;
+			}
+
+			if (!f.lfs_oid.empty()) {
+				std::string actual_hex;
+				if (compute_file_sha256(part_path, actual_hex, err) != 0) {
+					std::fprintf(stderr, "cinder pull: %s\n", err.c_str());
+					return 1;
+				}
+				if (actual_hex != f.lfs_oid) {
+					::unlink(part_path.c_str());
+					std::fprintf(stderr,
+						     "cinder pull: SHA-256 mismatch for %s\n"
+						     "  expected: %s\n"
+						     "  actual:   %s\n",
+						     f.path.c_str(), f.lfs_oid.c_str(), actual_hex.c_str());
+					return 1;
+				}
+			}
+
+			if (::rename(part_path.c_str(), dst_path.c_str()) != 0) {
+				std::fprintf(stderr, "cinder pull: failed to commit %s: %s\n",
+					     dst_path.c_str(), std::strerror(errno));
+				return 1;
+			}
+		}
+
+		struct stat fst{};
+		if (::stat(dst_path.c_str(), &fst) == 0 && fst.st_size > 0)
+			total_bytes += static_cast<uint64_t>(fst.st_size);
+		else
+			total_bytes += f.size;
+		downloaded_files.push_back(f.path);
+	}
+
+	/* 5. Write cinder-model.json last so partial downloads are never listed. */
+	const std::string rel_entry = (format == "gguf") ? selected.front().path : ".";
+	CachedModel meta;
+	meta.id          = model_id;
+	meta.dir_name    = dir_name;
+	meta.format      = format;
+	meta.entry_path  = (rel_entry == ".") ? model_dir : (model_dir + "/" + rel_entry);
+	meta.revision    = rev;
+	meta.total_bytes = total_bytes;
+	meta.pulled_at   = utc_iso8601_now();
+
+	if (write_model_manifest(model_dir, meta, rel_entry, downloaded_files, err) != 0) {
+		std::fprintf(stderr, "cinder pull: %s\n", err.c_str());
+		return 1;
+	}
+
+	std::printf("Pulled %s (%s, %s)\nPath: %s\n",
+		    meta.id.c_str(),
+		    meta.format.c_str(),
+		    format_human_bytes(meta.total_bytes).c_str(),
+		    meta.entry_path.c_str());
+	return 0;
+}
+
+int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
+{
+	(void)paths;
+	std::string subcmd = "list";
+	std::string target_id;
+	std::string models_dir = default_models_dir();
+	bool json_out = false;
+	bool saw_subcmd = false;
+
+	for (size_t i = 0u; i < args.size(); ++i) {
+		const std::string &a = args[i];
+		if (a == "-h" || a == "--help") {
+			print_models_usage();
+			return 0;
+		} else if (a == "--json") {
+			json_out = true;
+		} else if (a == "--dir") {
+			if (i + 1u >= args.size()) {
+				std::fprintf(stderr, "cinder models: --dir requires an argument\n");
+				return 2;
+			}
+			models_dir = args[++i];
+		} else if (a.rfind("--dir=", 0u) == 0u) {
+			models_dir = a.substr(6u);
+		} else if (!a.empty() && a[0] == '-') {
+			std::fprintf(stderr, "cinder models: unknown option '%s'\n", a.c_str());
+			return 2;
+		} else if (!saw_subcmd) {
+			subcmd = a;
+			saw_subcmd = true;
+		} else if (target_id.empty()) {
+			target_id = a;
+		} else {
+			std::fprintf(stderr, "cinder models: unexpected argument '%s'\n", a.c_str());
+			return 2;
+		}
+	}
+
+	if (subcmd == "list") {
+		if (!target_id.empty()) {
+			std::fprintf(stderr, "cinder models list: unexpected argument '%s'\n", target_id.c_str());
+			return 2;
+		}
+		const auto models = list_cached_models(models_dir);
+		if (json_out) {
+			JsonValue root = JsonValue::make_object();
+			root["models_dir"] = models_dir;
+			JsonValue arr = JsonValue::make_array();
+			for (const auto &m : models) {
+				JsonValue o = JsonValue::make_object();
+				o["id"]          = m.id;
+				o["dir_name"]    = m.dir_name;
+				o["format"]      = m.format;
+				o["entry_path"]  = m.entry_path;
+				o["revision"]    = m.revision;
+				o["total_bytes"] = static_cast<int64_t>(m.total_bytes);
+				o["pulled_at"]   = m.pulled_at;
+				arr.push_back(std::move(o));
+			}
+			root["models"] = std::move(arr);
+			std::string s = json_stringify(root) + "\n";
+			std::fwrite(s.data(), 1u, s.size(), stdout);
+			return 0;
+		}
+
+		if (models.empty()) {
+			std::printf("No cached models in %s\n"
+				    "Pull one with: cinder pull <owner/repo>\n",
+				    models_dir.c_str());
+			return 0;
+		}
+
+		size_t id_w = 2u;
+		for (const auto &m : models)
+			id_w = std::max(id_w, m.id.size());
+		std::printf("%-*s  %-6s  %-10s  %s\n", static_cast<int>(id_w), "ID", "FORMAT", "SIZE", "PATH");
+		for (const auto &m : models) {
+			std::printf("%-*s  %-6s  %-10s  %s\n",
+				    static_cast<int>(id_w),
+				    m.id.c_str(),
+				    m.format.c_str(),
+				    format_human_bytes(m.total_bytes).c_str(),
+				    m.entry_path.c_str());
+		}
+		return 0;
+	}
+
+	if (subcmd == "path") {
+		if (target_id.empty()) {
+			std::fprintf(stderr, "cinder models path: missing model <id>\n");
+			return 2;
+		}
+		const std::string resolved = resolve_model_arg(target_id, models_dir);
+		if (resolved.empty()) {
+			std::fprintf(stderr, "cinder models path: model not found: %s\n", target_id.c_str());
+			return 1;
+		}
+		std::printf("%s\n", resolved.c_str());
+		return 0;
+	}
+
+	if (subcmd == "rm" || subcmd == "remove") {
+		if (target_id.empty()) {
+			std::fprintf(stderr, "cinder models rm: missing model <id>\n");
+			return 2;
+		}
+		std::string err;
+		int rc = remove_cached_model(models_dir, target_id, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "cinder models rm: %s\n", err.c_str());
+			return 1;
+		}
+		std::printf("Removed %s\n", target_id.c_str());
+		return 0;
+	}
+
+	std::fprintf(stderr, "cinder models: unknown subcommand '%s'\n", subcmd.c_str());
+	print_models_usage();
+	return 2;
+}
+
+} /* namespace cinder::cli */
