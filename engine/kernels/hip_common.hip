@@ -3,7 +3,9 @@
  *
  * Shared HIP 7 (gfx1201, RDNA 4, Wave32) constants, numeric conversions,
  * wave32 shuffle reductions, and multi-plane scalar readers included by
- * per-format quantization kernel modules and core model kernels.
+ * per-format quantization kernel modules and core model kernels. It also pulls
+ * in hip_wmma.hip, the shared 16x16x16 WMMA matrix-core engine (64x64x32 LDS
+ * tiles, dense and token-grouped MoE block drivers) behind the *_wmma kernels.
  */
 #ifndef CINDER_HIP_COMMON_HIP
 #define CINDER_HIP_COMMON_HIP
@@ -178,5 +180,11 @@ __device__ __forceinline__ float wave32_max(float v)
 	v = fmaxf(v, __shfl_down(v,  1, 32));
 	return v;
 }
+
+/* -------------------------------------------------------------------------- */
+/* RDNA 4 (gfx1201) wave32 matrix-core engine shared by every kernel module   */
+/* -------------------------------------------------------------------------- */
+
+#include "hip_wmma.hip"
 
 #endif /* CINDER_HIP_COMMON_HIP */

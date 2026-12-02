@@ -8,12 +8,14 @@
  *                  * scale_layout == 0: InputVec  (per-tensor scalar)
  *                  * scale_layout == 1: OutputVec (per-row [R])
  *                  * scale_layout == 2: Tiled2D   ([ceil((R + tile_row_phase) / tile_r), ceil(K / tile_k)])
- *   Provides 5 extern "C" kernels:
+ *   Provides 5 scalar / GEMV and 6 matrix-core (WMMA) extern "C" kernels:
  *     - embed_lookup_fp8
  *     - matmul_fp8_gemv
  *     - matmul_fp8_gemm
  *     - moe_gate_up_swiglu_fp8
  *     - moe_down_weighted_reduce_fp8
+ *     - matmul_fp8_wmma_fp8 (native FP8 x FP8 WMMA) / matmul_fp8_wmma_f16 (f16-decode fallback)
+ *     - moe_grouped_gate_up_swiglu_fp8_wmma_{fp8,f16}, moe_grouped_down_fp8_wmma_{fp8,f16}
  */
 #ifndef CINDER_QUANT_FP8_HIP
 #define CINDER_QUANT_FP8_HIP
@@ -491,5 +493,686 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fp8(
 	if (lane == 0u)
 		out[static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model) + r64] = acc;
 }
+
+/* -------------------------------------------------------------------------- */
+/* 6. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels               */
+/*                                                                            */
+/*  *_wmma_fp8: native 2x-rate v_wmma_f32_16x16x16_fp8_fp8. Weights stay raw  */
+/*    E4M3FN bytes in LDS; activations are quantized in LDS to E4M3FN with a  */
+/*    per-row dynamic scale s_x = amax / 448 over each scale block of K       */
+/*    (block_k = tile_k for Tiled2D, 128 otherwise). Each block accumulates   */
+/*    into a block-local FP32 tile that is folded into the running result as  */
+/*    c_total += c_blk * (s_x[m] * s_w[n]) once per block.                    */
+/*  *_wmma_f16: weights decode to fp8 * scale in f16 LDS tiles and run        */
+/*    v_wmma_f32_16x16x16_f16, valid for every legal tile_r / tile_k /        */
+/*    tile_row_phase.                                                         */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * f16 fallback weight tile: sh_B[64][WMMA_LDS] = fp8 * scale for B[n0 .. n0 + 64) x [k0, k0 + 32).
+ * Thread (row = tid >> 1, kh = tid & 1) decodes elements [k0 + 16 * kh, +16) of weight row
+ * row_off + n0 + row (row_off = d_ff_exp selects the up half of a fused gate+up tensor). Tiled2D
+ * scales are resolved per (row, k / tile_k), so any tile_r / tile_k / tile_row_phase is exact.
+ */
+__device__ __forceinline__ void fp8_wmma_load_b_tile_f16(_Float16      *sh_B,
+							 const uint8_t *W,
+							 const uint8_t *scales,
+							 uint32_t       scale_dtype,
+							 uint32_t       scale_layout,
+							 uint32_t       w_row_bytes,
+							 uint32_t       tile_r,
+							 uint32_t       tile_k,
+							 uint32_t       scale_row_elems,
+							 uint32_t       tile_row_phase,
+							 uint32_t       row_off,
+							 uint32_t       n0,
+							 uint32_t       n_valid,
+							 uint32_t       k0,
+							 uint32_t       K,
+							 uint32_t       tid)
+{
+	const uint32_t row = tid >> 1;
+	const uint32_t kh  = tid & 1u;
+	_Float16      *dst = sh_B + row * WMMA_LDS + kh * 16u;
+	const uint32_t n   = n0 + row;
+	const uint32_t kb  = k0 + kh * 16u;
+	if (n >= n_valid || kb >= K) {
+		wmma_zero16<_Float16>(dst);
+		return;
+	}
+	const uint32_t wrow  = n + row_off;
+	const uint8_t *wr    = W + static_cast<uint64_t>(wrow) * static_cast<uint64_t>(w_row_bytes);
+	const bool     tiled = (scale_layout == FP8_SCALE_TILED_2D);
+	uint32_t       blk   = tiled ? (kb / tile_k) : 0u;
+	uint64_t       next  = static_cast<uint64_t>(blk + 1u) * static_cast<uint64_t>(tile_k);
+	float          sc    = fp8_load_scale(scales, scale_dtype, scale_layout, wrow, blk,
+					      scale_row_elems, tile_r, tile_row_phase);
+	float          v[16];
+#pragma unroll
+	for (uint32_t e = 0u; e < 16u; e++) {
+		const uint32_t k = kb + e;
+		if (k >= K) {
+			v[e] = 0.0f;
+			continue;
+		}
+		if (tiled) {
+			bool moved = false;
+			while (static_cast<uint64_t>(k) >= next) {
+				blk++;
+				next += static_cast<uint64_t>(tile_k);
+				moved = true;
+			}
+			if (moved)
+				sc = fp8_load_scale(scales, scale_dtype, scale_layout, wrow, blk,
+						    scale_row_elems, tile_r, tile_row_phase);
+		}
+		v[e] = fp8_e4m3fn_to_f32(wr[k]) * sc;
+	}
+	wmma_store_f32x16<_Float16>(dst, v);
+}
+
+/*
+ * Native FP8 weight tile: raw E4M3FN bytes of B[n0 .. n0 + 64) x [k0, k0 + 32) as
+ * sh_B8[64][WMMA_LDS]; bytes with k >= k_end (end of the scale block or of K) are zero (+0).
+ */
+__device__ __forceinline__ void fp8_wmma_load_b_tile_fp8(uint8_t       *sh_B8,
+							 const uint8_t *W,
+							 uint32_t       w_row_bytes,
+							 uint32_t       row_off,
+							 uint32_t       n0,
+							 uint32_t       n_valid,
+							 uint32_t       k0,
+							 uint32_t       k_end,
+							 uint32_t       tid)
+{
+	const uint32_t row   = tid >> 1;
+	const uint32_t kh    = tid & 1u;
+	const uint32_t n     = n0 + row;
+	const uint32_t kb    = k0 + kh * 16u;
+	uint32_t       pk[4] = {0u, 0u, 0u, 0u};
+	if (n < n_valid && kb < k_end) {
+		const uint8_t *src   = W + static_cast<uint64_t>(n + row_off) * static_cast<uint64_t>(w_row_bytes) + kb;
+		const uint32_t avail = k_end - kb;
+		if (avail >= 16u && (reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+			const uint32_t *s32 = reinterpret_cast<const uint32_t *>(src);
+#pragma unroll
+			for (uint32_t j = 0u; j < 4u; j++)
+				pk[j] = s32[j];
+		} else {
+#pragma unroll
+			for (uint32_t e = 0u; e < 16u; e++) {
+				if (e < avail)
+					pk[e >> 2] |= static_cast<uint32_t>(src[e]) << ((e & 3u) * 8u);
+			}
+		}
+	}
+	__builtin_memcpy(sh_B8 + row * WMMA_LDS + kh * 16u, pk, sizeof(pk));
+}
+
+__device__ __forceinline__ uint32_t fp8_wmma_gcd(uint32_t a, uint32_t b)
+{
+	while (b != 0u) {
+		const uint32_t t = a % b;
+		a                = b;
+		b                = t;
+	}
+	return a;
+}
+
+/*
+ * Activation scale-block length along K: the weight scale tile (gcd of both operands' tiles for
+ * gate + up) when an operand is Tiled2D, otherwise 128. Every block then lies inside exactly one
+ * weight scale tile per operand.
+ */
+__device__ __forceinline__ uint32_t fp8_wmma_block_k(uint32_t layout_a,
+						     uint32_t tile_k_a,
+						     uint32_t layout_b,
+						     uint32_t tile_k_b)
+{
+	uint32_t bk = 0u;
+	if (layout_a == FP8_SCALE_TILED_2D && tile_k_a > 0u)
+		bk = tile_k_a;
+	if (layout_b == FP8_SCALE_TILED_2D && tile_k_b > 0u)
+		bk = (bk == 0u) ? tile_k_b : fp8_wmma_gcd(bk, tile_k_b);
+	return (bk != 0u) ? bk : 128u;
+}
+
+/*
+ * Per-row dynamic activation scale of one scale block X[0 .. 64) x [kb0, kb1):
+ * sh_sx[m] = amax / 448, sh_inv[m] = 448 / amax (0 for an all-zero / vanishing row).
+ * Contains two barriers; all 128 threads must call it.
+ */
+__device__ __forceinline__ void fp8_wmma_block_scales(float       *sh_part,
+						      float       *sh_sx,
+						      float       *sh_inv,
+						      const float *X,
+						      uint32_t     rows_valid,
+						      uint32_t     kb0,
+						      uint32_t     kb1,
+						      uint32_t     K,
+						      uint32_t     tid)
+{
+	hip_wmma_row_amax_partial(sh_part, X, rows_valid, kb0, kb1, K, tid);
+	__syncthreads();
+	if (tid < WMMA_BM) {
+		const float a = fmaxf(sh_part[2u * tid], sh_part[2u * tid + 1u]);
+		sh_sx[tid]    = a / 448.0f;
+		sh_inv[tid]   = (a >= 1.0e-30f) ? (448.0f / a) : 0.0f;
+	}
+	__syncthreads();
+}
+
+/* Weight scale of the lane's output column of each fragment column j (0 when out of range). */
+__device__ __forceinline__ void fp8_wmma_col_scales(float         (&sw)[2],
+						    const uint8_t *scales,
+						    uint32_t       scale_dtype,
+						    uint32_t       scale_layout,
+						    uint32_t       blk,
+						    uint32_t       scale_row_elems,
+						    uint32_t       tile_r,
+						    uint32_t       tile_row_phase,
+						    uint32_t       row_off,
+						    uint32_t       n0,
+						    uint32_t       n_valid,
+						    uint32_t       wave,
+						    uint32_t       lane)
+{
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t fj = 0u; fj < 2u; fj++) {
+		const uint32_t n = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+		sw[fj]           = (n < n_valid)
+				   ? fp8_load_scale(scales, scale_dtype, scale_layout, n + row_off, blk,
+						    scale_row_elems, tile_r, tile_row_phase)
+				   : 0.0f;
+	}
+}
+
+/* c_total += c_blk * (s_x[row] * s_w[col]); c_blk is cleared for the next scale block. */
+__device__ __forceinline__ void fp8_wmma_fold_block(f32x8 (&c_total)[2][2],
+						    f32x8 (&c_blk)[2][2],
+						    const float *sh_sx,
+						    const float (&sw)[2],
+						    uint32_t wave,
+						    uint32_t lane)
+{
+	const uint32_t wm = wave >> 1;
+#pragma unroll
+	for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+		for (uint32_t fj = 0u; fj < 2u; fj++) {
+#pragma unroll
+			for (uint32_t e = 0u; e < 8u; e++) {
+				const float sx = sh_sx[wm * 32u + fi * 16u + wmma_c_row(lane, e)];
+				c_total[fi][fj][e] = fmaf(c_blk[fi][fj][e], sx * sw[fj], c_total[fi][fj][e]);
+			}
+			c_blk[fi][fj] = wmma_zero_acc();
+		}
+	}
+}
+
+__device__ __forceinline__ void matmul_fp8_wmma_fp8_impl(const float   *X,
+							 const uint8_t *W,
+							 const uint8_t *scales,
+							 const float   *bias,
+							 float         *Y,
+							 uint32_t       n_tokens,
+							 uint32_t       K,
+							 uint32_t       R,
+							 uint32_t       scale_dtype,
+							 uint32_t       scale_layout,
+							 uint32_t       w_row_bytes,
+							 uint32_t       tile_r,
+							 uint32_t       tile_k,
+							 uint32_t       scale_row_elems,
+							 uint32_t       tile_row_phase,
+							 uint32_t       has_bias)
+{
+	__shared__ uint8_t sh_A8[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ uint8_t sh_B8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ float   sh_part[WMMA_THREADS];
+	__shared__ float   sh_sx[WMMA_BM];
+	__shared__ float   sh_inv[WMMA_BM];
+
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	const uint32_t m0 = blockIdx.y * WMMA_BM;
+	if (n0 >= R || m0 >= n_tokens)
+		return;
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t wave       = tid >> 5;
+	const uint32_t lane       = tid & 31u;
+	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
+	const float   *Xt         = X + static_cast<uint64_t>(m0) * K;
+	const bool     tiled      = (scale_layout == FP8_SCALE_TILED_2D);
+	const uint32_t block_k    = fp8_wmma_block_k(scale_layout, tile_k, 0u, 0u);
+
+	f32x8 c_total[2][2];
+	f32x8 c_blk[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			c_total[i][j] = wmma_zero_acc();
+			c_blk[i][j]   = wmma_zero_acc();
+		}
+	}
+	float sw[2];
+	if (!tiled)
+		fp8_wmma_col_scales(sw, scales, scale_dtype, scale_layout, 0u, scale_row_elems, tile_r,
+				    tile_row_phase, 0u, n0, R, wave, lane);
+
+	for (uint32_t kb0 = 0u; kb0 < K; kb0 += block_k) {
+		const uint32_t kb1 = (K - kb0 < block_k) ? K : (kb0 + block_k);
+		fp8_wmma_block_scales(sh_part, sh_sx, sh_inv, Xt, rows_valid, kb0, kb1, K, tid);
+		if (tiled)
+			fp8_wmma_col_scales(sw, scales, scale_dtype, scale_layout, kb0 / tile_k,
+					    scale_row_elems, tile_r, tile_row_phase, 0u, n0, R, wave, lane);
+		for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
+			hip_wmma_pack_a_tile_fp8(sh_A8, Xt, sh_inv, rows_valid, k0, kb1, K, tid);
+			fp8_wmma_load_b_tile_fp8(sh_B8, W, w_row_bytes, 0u, n0, R, k0, kb1, tid);
+			__syncthreads();
+			hip_wmma_kstep_fp8(sh_A8, sh_B8, c_blk, wave, lane);
+			__syncthreads();
+		}
+		fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+	}
+	hip_wmma_epilogue_store(Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, c_total, rows_valid,
+				n0, R, wave, lane);
+}
+
+__device__ __forceinline__ void matmul_fp8_wmma_f16_impl(const float   *X,
+							 const uint8_t *W,
+							 const uint8_t *scales,
+							 const float   *bias,
+							 float         *Y,
+							 uint32_t       n_tokens,
+							 uint32_t       K,
+							 uint32_t       R,
+							 uint32_t       scale_dtype,
+							 uint32_t       scale_layout,
+							 uint32_t       w_row_bytes,
+							 uint32_t       tile_r,
+							 uint32_t       tile_k,
+							 uint32_t       scale_row_elems,
+							 uint32_t       tile_row_phase,
+							 uint32_t       has_bias)
+{
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	const uint32_t m0 = blockIdx.y * WMMA_BM;
+	if (n0 >= R || m0 >= n_tokens)
+		return;
+	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
+	hip_wmma_gemm_block<_Float16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
+				      Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
+				      [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+					      fp8_wmma_load_b_tile_f16(sh_B, W, scales, scale_dtype,
+								       scale_layout, w_row_bytes, tile_r,
+								       tile_k, scale_row_elems,
+								       tile_row_phase, 0u, n0, R, k0, K, tid);
+				      });
+}
+
+__device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_fp8_impl(const float      *sorted_x,
+								      const uint8_t    *g_w,
+								      const uint8_t    *g_s,
+								      const uint8_t    *u_w,
+								      const uint8_t    *u_s,
+								      const HipMoeTile *tile_map,
+								      const uint32_t   *tile_count,
+								      float            *sorted_act,
+								      uint32_t          d_model,
+								      uint32_t          d_ff_exp,
+								      uint32_t          fused_gate_up,
+								      uint32_t          g_scale_dtype,
+								      uint32_t          g_scale_layout,
+								      uint32_t          g_w_row_bytes,
+								      uint32_t          g_tile_r,
+								      uint32_t          g_tile_k,
+								      uint32_t          g_scale_row_elems,
+								      uint32_t          u_scale_dtype,
+								      uint32_t          u_scale_layout,
+								      uint32_t          u_w_row_bytes,
+								      uint32_t          u_tile_r,
+								      uint32_t          u_tile_k,
+								      uint32_t          u_scale_row_elems,
+								      uint64_t          g_w_exp_stride,
+								      uint64_t          g_s_exp_stride,
+								      uint64_t          u_w_exp_stride,
+								      uint64_t          u_s_exp_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	__shared__ uint8_t sh_A8[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ uint8_t sh_Bg8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ uint8_t sh_Bu8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ float   sh_part[WMMA_THREADS];
+	__shared__ float   sh_sx[WMMA_BM];
+	__shared__ float   sh_inv[WMMA_BM];
+
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_ff_exp)
+		return;
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t wave       = tid >> 5;
+	const uint32_t lane       = tid & 31u;
+	const uint32_t rows_valid = tile.m_len;
+	const float   *Xt         = sorted_x + static_cast<uint64_t>(tile.m_start) * d_model;
+	const uint64_t le         = static_cast<uint64_t>(tile.local_exp);
+	const uint8_t *gw         = g_w + le * g_w_exp_stride;
+	const uint8_t *gs         = g_s + le * g_s_exp_stride;
+	const uint8_t *uw         = u_w + le * u_w_exp_stride;
+	const uint8_t *us         = u_s + le * u_s_exp_stride;
+	const uint32_t u_row_off  = (fused_gate_up != 0u) ? d_ff_exp : 0u;
+	const bool     g_tiled    = (g_scale_layout == FP8_SCALE_TILED_2D);
+	const bool     u_tiled    = (u_scale_layout == FP8_SCALE_TILED_2D);
+	const uint32_t block_k    = fp8_wmma_block_k(g_scale_layout, g_tile_k, u_scale_layout, u_tile_k);
+
+	f32x8 cg_total[2][2];
+	f32x8 cu_total[2][2];
+	f32x8 cg_blk[2][2];
+	f32x8 cu_blk[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			cg_total[i][j] = wmma_zero_acc();
+			cu_total[i][j] = wmma_zero_acc();
+			cg_blk[i][j]   = wmma_zero_acc();
+			cu_blk[i][j]   = wmma_zero_acc();
+		}
+	}
+	float swg[2];
+	float swu[2];
+	if (!g_tiled)
+		fp8_wmma_col_scales(swg, gs, g_scale_dtype, g_scale_layout, 0u, g_scale_row_elems, g_tile_r,
+				    0u, 0u, n0, d_ff_exp, wave, lane);
+	if (!u_tiled)
+		fp8_wmma_col_scales(swu, us, u_scale_dtype, u_scale_layout, 0u, u_scale_row_elems, u_tile_r,
+				    0u, u_row_off, n0, d_ff_exp, wave, lane);
+
+	for (uint32_t kb0 = 0u; kb0 < d_model; kb0 += block_k) {
+		const uint32_t kb1 = (d_model - kb0 < block_k) ? d_model : (kb0 + block_k);
+		fp8_wmma_block_scales(sh_part, sh_sx, sh_inv, Xt, rows_valid, kb0, kb1, d_model, tid);
+		if (g_tiled)
+			fp8_wmma_col_scales(swg, gs, g_scale_dtype, g_scale_layout, kb0 / g_tile_k,
+					    g_scale_row_elems, g_tile_r, 0u, 0u, n0, d_ff_exp, wave, lane);
+		if (u_tiled)
+			fp8_wmma_col_scales(swu, us, u_scale_dtype, u_scale_layout, kb0 / u_tile_k,
+					    u_scale_row_elems, u_tile_r, 0u, u_row_off, n0, d_ff_exp, wave,
+					    lane);
+		for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
+			hip_wmma_pack_a_tile_fp8(sh_A8, Xt, sh_inv, rows_valid, k0, kb1, d_model, tid);
+			fp8_wmma_load_b_tile_fp8(sh_Bg8, gw, g_w_row_bytes, 0u, n0, d_ff_exp, k0, kb1, tid);
+			fp8_wmma_load_b_tile_fp8(sh_Bu8, uw, u_w_row_bytes, u_row_off, n0, d_ff_exp, k0, kb1,
+						 tid);
+			__syncthreads();
+			hip_wmma_kstep2_fp8(sh_A8, sh_Bg8, sh_Bu8, cg_blk, cu_blk, wave, lane);
+			__syncthreads();
+		}
+		fp8_wmma_fold_block(cg_total, cg_blk, sh_sx, swg, wave, lane);
+		fp8_wmma_fold_block(cu_total, cu_blk, sh_sx, swu, wave, lane);
+	}
+	hip_wmma_epilogue_swiglu_store(sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp,
+				       cg_total, cu_total, rows_valid, n0, d_ff_exp, wave, lane);
+}
+
+__device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_f16_impl(const float      *sorted_x,
+								      const uint8_t    *g_w,
+								      const uint8_t    *g_s,
+								      const uint8_t    *u_w,
+								      const uint8_t    *u_s,
+								      const HipMoeTile *tile_map,
+								      const uint32_t   *tile_count,
+								      float            *sorted_act,
+								      uint32_t          d_model,
+								      uint32_t          d_ff_exp,
+								      uint32_t          fused_gate_up,
+								      uint32_t          g_scale_dtype,
+								      uint32_t          g_scale_layout,
+								      uint32_t          g_w_row_bytes,
+								      uint32_t          g_tile_r,
+								      uint32_t          g_tile_k,
+								      uint32_t          g_scale_row_elems,
+								      uint32_t          u_scale_dtype,
+								      uint32_t          u_scale_layout,
+								      uint32_t          u_w_row_bytes,
+								      uint32_t          u_tile_r,
+								      uint32_t          u_tile_k,
+								      uint32_t          u_scale_row_elems,
+								      uint64_t          g_w_exp_stride,
+								      uint64_t          g_s_exp_stride,
+								      uint64_t          u_w_exp_stride,
+								      uint64_t          u_s_exp_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_ff_exp)
+		return;
+	const uint64_t le        = static_cast<uint64_t>(tile.local_exp);
+	const uint8_t *gw        = g_w + le * g_w_exp_stride;
+	const uint8_t *gs        = g_s + le * g_s_exp_stride;
+	const uint8_t *uw        = u_w + le * u_w_exp_stride;
+	const uint8_t *us        = u_s + le * u_s_exp_stride;
+	const uint32_t u_row_off = (fused_gate_up != 0u) ? d_ff_exp : 0u;
+	hip_wmma_gemm2_swiglu_block<_Float16>(
+		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model,
+		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp, n0, d_ff_exp,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fp8_wmma_load_b_tile_f16(sh_B, gw, gs, g_scale_dtype, g_scale_layout, g_w_row_bytes,
+						 g_tile_r, g_tile_k, g_scale_row_elems, 0u, 0u, n0,
+						 d_ff_exp, k0, d_model, tid);
+		},
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fp8_wmma_load_b_tile_f16(sh_B, uw, us, u_scale_dtype, u_scale_layout, u_w_row_bytes,
+						 u_tile_r, u_tile_k, u_scale_row_elems, 0u, u_row_off, n0,
+						 d_ff_exp, k0, d_model, tid);
+		});
+}
+
+__device__ __forceinline__ void moe_grouped_down_fp8_wmma_fp8_impl(const float      *sorted_act,
+								   const uint8_t    *d_w,
+								   const uint8_t    *d_s,
+								   const HipMoeTile *tile_map,
+								   const uint32_t   *tile_count,
+								   float            *sorted_out,
+								   uint32_t          d_ff_exp,
+								   uint32_t          d_model,
+								   uint32_t          scale_dtype,
+								   uint32_t          scale_layout,
+								   uint32_t          w_row_bytes,
+								   uint32_t          tile_r,
+								   uint32_t          tile_k,
+								   uint32_t          scale_row_elems,
+								   uint64_t          w_exp_stride,
+								   uint64_t          s_exp_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	__shared__ uint8_t sh_A8[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ uint8_t sh_B8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ float   sh_part[WMMA_THREADS];
+	__shared__ float   sh_sx[WMMA_BM];
+	__shared__ float   sh_inv[WMMA_BM];
+
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_model)
+		return;
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t wave       = tid >> 5;
+	const uint32_t lane       = tid & 31u;
+	const uint32_t rows_valid = tile.m_len;
+	const float   *Xt         = sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp;
+	const uint64_t le         = static_cast<uint64_t>(tile.local_exp);
+	const uint8_t *dw         = d_w + le * w_exp_stride;
+	const uint8_t *ds         = d_s + le * s_exp_stride;
+	const bool     tiled      = (scale_layout == FP8_SCALE_TILED_2D);
+	const uint32_t block_k    = fp8_wmma_block_k(scale_layout, tile_k, 0u, 0u);
+
+	f32x8 c_total[2][2];
+	f32x8 c_blk[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			c_total[i][j] = wmma_zero_acc();
+			c_blk[i][j]   = wmma_zero_acc();
+		}
+	}
+	float sw[2];
+	if (!tiled)
+		fp8_wmma_col_scales(sw, ds, scale_dtype, scale_layout, 0u, scale_row_elems, tile_r, 0u, 0u,
+				    n0, d_model, wave, lane);
+
+	for (uint32_t kb0 = 0u; kb0 < d_ff_exp; kb0 += block_k) {
+		const uint32_t kb1 = (d_ff_exp - kb0 < block_k) ? d_ff_exp : (kb0 + block_k);
+		fp8_wmma_block_scales(sh_part, sh_sx, sh_inv, Xt, rows_valid, kb0, kb1, d_ff_exp, tid);
+		if (tiled)
+			fp8_wmma_col_scales(sw, ds, scale_dtype, scale_layout, kb0 / tile_k,
+					    scale_row_elems, tile_r, 0u, 0u, n0, d_model, wave, lane);
+		for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
+			hip_wmma_pack_a_tile_fp8(sh_A8, Xt, sh_inv, rows_valid, k0, kb1, d_ff_exp, tid);
+			fp8_wmma_load_b_tile_fp8(sh_B8, dw, w_row_bytes, 0u, n0, d_model, k0, kb1, tid);
+			__syncthreads();
+			hip_wmma_kstep_fp8(sh_A8, sh_B8, c_blk, wave, lane);
+			__syncthreads();
+		}
+		fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+	}
+	hip_wmma_epilogue_store(sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr,
+				0u, c_total, rows_valid, n0, d_model, wave, lane);
+}
+
+__device__ __forceinline__ void moe_grouped_down_fp8_wmma_f16_impl(const float      *sorted_act,
+								   const uint8_t    *d_w,
+								   const uint8_t    *d_s,
+								   const HipMoeTile *tile_map,
+								   const uint32_t   *tile_count,
+								   float            *sorted_out,
+								   uint32_t          d_ff_exp,
+								   uint32_t          d_model,
+								   uint32_t          scale_dtype,
+								   uint32_t          scale_layout,
+								   uint32_t          w_row_bytes,
+								   uint32_t          tile_r,
+								   uint32_t          tile_k,
+								   uint32_t          scale_row_elems,
+								   uint64_t          w_exp_stride,
+								   uint64_t          s_exp_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_model)
+		return;
+	const uint64_t le = static_cast<uint64_t>(tile.local_exp);
+	const uint8_t *dw = d_w + le * w_exp_stride;
+	const uint8_t *ds = d_s + le * s_exp_stride;
+	hip_wmma_gemm_block<_Float16>(
+		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp,
+		sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr, 0u, n0,
+		d_model,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			fp8_wmma_load_b_tile_f16(sh_B, dw, ds, scale_dtype, scale_layout, w_row_bytes, tile_r,
+						 tile_k, scale_row_elems, 0u, 0u, n0, d_model, k0, d_ff_exp,
+						 tid);
+		});
+}
+
+#define DEFINE_FP8_WMMA_MATMUL_HIP(NAME, IMPL)                                              \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,                    \
+						       const uint8_t *W,                    \
+						       const uint8_t *scales,               \
+						       const float   *bias,                 \
+						       float         *Y,                    \
+						       uint32_t       n_tokens,             \
+						       uint32_t       K,                    \
+						       uint32_t       R,                    \
+						       uint32_t       scale_dtype,          \
+						       uint32_t       scale_layout,         \
+						       uint32_t       w_row_bytes,          \
+						       uint32_t       tile_r,               \
+						       uint32_t       tile_k,               \
+						       uint32_t       scale_row_elems,      \
+						       uint32_t       tile_row_phase,       \
+						       uint32_t       has_bias)             \
+{                                                                                           \
+	IMPL(X, W, scales, bias, Y, n_tokens, K, R, scale_dtype, scale_layout, w_row_bytes, \
+	     tile_r, tile_k, scale_row_elems, tile_row_phase, has_bias);                    \
+}
+
+#define DEFINE_FP8_WMMA_GATE_UP_HIP(NAME, IMPL)                                             \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float      *sorted_x,          \
+						       const uint8_t    *g_w,               \
+						       const uint8_t    *g_s,               \
+						       const uint8_t    *u_w,               \
+						       const uint8_t    *u_s,               \
+						       const HipMoeTile *tile_map,          \
+						       const uint32_t   *tile_count,        \
+						       float            *sorted_act,        \
+						       uint32_t          d_model,           \
+						       uint32_t          d_ff_exp,          \
+						       uint32_t          fused_gate_up,     \
+						       uint32_t          g_scale_dtype,     \
+						       uint32_t          g_scale_layout,    \
+						       uint32_t          g_w_row_bytes,     \
+						       uint32_t          g_tile_r,          \
+						       uint32_t          g_tile_k,          \
+						       uint32_t          g_scale_row_elems, \
+						       uint32_t          u_scale_dtype,     \
+						       uint32_t          u_scale_layout,    \
+						       uint32_t          u_w_row_bytes,     \
+						       uint32_t          u_tile_r,          \
+						       uint32_t          u_tile_k,          \
+						       uint32_t          u_scale_row_elems, \
+						       uint64_t          g_w_exp_stride,    \
+						       uint64_t          g_s_exp_stride,    \
+						       uint64_t          u_w_exp_stride,    \
+						       uint64_t          u_s_exp_stride)    \
+{                                                                                           \
+	IMPL(sorted_x, g_w, g_s, u_w, u_s, tile_map, tile_count, sorted_act, d_model,       \
+	     d_ff_exp, fused_gate_up, g_scale_dtype, g_scale_layout, g_w_row_bytes,         \
+	     g_tile_r, g_tile_k, g_scale_row_elems, u_scale_dtype, u_scale_layout,          \
+	     u_w_row_bytes, u_tile_r, u_tile_k, u_scale_row_elems, g_w_exp_stride,          \
+	     g_s_exp_stride, u_w_exp_stride, u_s_exp_stride);                               \
+}
+
+#define DEFINE_FP8_WMMA_DOWN_HIP(NAME, IMPL)                                                \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float      *sorted_act,        \
+						       const uint8_t    *d_w,               \
+						       const uint8_t    *d_s,               \
+						       const HipMoeTile *tile_map,          \
+						       const uint32_t   *tile_count,        \
+						       float            *sorted_out,        \
+						       uint32_t          d_ff_exp,          \
+						       uint32_t          d_model,           \
+						       uint32_t          scale_dtype,       \
+						       uint32_t          scale_layout,      \
+						       uint32_t          w_row_bytes,       \
+						       uint32_t          tile_r,            \
+						       uint32_t          tile_k,            \
+						       uint32_t          scale_row_elems,   \
+						       uint64_t          w_exp_stride,      \
+						       uint64_t          s_exp_stride)      \
+{                                                                                           \
+	IMPL(sorted_act, d_w, d_s, tile_map, tile_count, sorted_out, d_ff_exp, d_model,     \
+	     scale_dtype, scale_layout, w_row_bytes, tile_r, tile_k, scale_row_elems,       \
+	     w_exp_stride, s_exp_stride);                                                   \
+}
+
+DEFINE_FP8_WMMA_MATMUL_HIP(matmul_fp8_wmma_fp8, matmul_fp8_wmma_fp8_impl)
+DEFINE_FP8_WMMA_MATMUL_HIP(matmul_fp8_wmma_f16, matmul_fp8_wmma_f16_impl)
+DEFINE_FP8_WMMA_GATE_UP_HIP(moe_grouped_gate_up_swiglu_fp8_wmma_fp8, moe_grouped_gate_up_fp8_wmma_fp8_impl)
+DEFINE_FP8_WMMA_GATE_UP_HIP(moe_grouped_gate_up_swiglu_fp8_wmma_f16, moe_grouped_gate_up_fp8_wmma_f16_impl)
+DEFINE_FP8_WMMA_DOWN_HIP(moe_grouped_down_fp8_wmma_fp8, moe_grouped_down_fp8_wmma_fp8_impl)
+DEFINE_FP8_WMMA_DOWN_HIP(moe_grouped_down_fp8_wmma_f16, moe_grouped_down_fp8_wmma_f16_impl)
+
+#undef DEFINE_FP8_WMMA_MATMUL_HIP
+#undef DEFINE_FP8_WMMA_GATE_UP_HIP
+#undef DEFINE_FP8_WMMA_DOWN_HIP
 
 #endif /* CINDER_QUANT_FP8_HIP */

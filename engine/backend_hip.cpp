@@ -21,6 +21,7 @@
 #include "ggml_dequant.h"
 #include "hip_quant_ops.h"
 #include "model_weight_manifest.h"
+#include "moe_grouping.h"
 #include "quant_format.h"
 
 #include <algorithm>
@@ -321,6 +322,11 @@ constexpr uint32_t kMaxSplitK         = 32u;
 constexpr uint32_t kSplitKMinSeq      = 512u;
 constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
 
+/* Token-grouped MoE prefill: tile_m matches the 64x64 WMMA block, and moe_group_tokens (one 256-thread
+ * workgroup, LDS counters) handles at most this many local experts. */
+constexpr uint32_t kMoeGroupTileM           = 64u;
+constexpr uint32_t kMoeGroupMaxLocalExperts = 512u;
+
 inline uint32_t choose_split_k(uint32_t max_seq,
 			       uint32_t n_heads,
 			       uint32_t n_items,
@@ -597,6 +603,23 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Hip; }
 	std::string device_name() const override { return device_name_; }
+
+	/*
+	 * HIP has no Metal 4 MPP path: Auto, Scalar and Wmma are accepted (Auto resolves to the RDNA 4
+	 * matrix cores), Mpp fails fast.
+	 */
+	int set_matmul_path(MatmulPath path) override
+	{
+		if (path == MatmulPath::Mpp)
+			return -ENOTSUP;
+		matmul_path_ = path;
+		return 0;
+	}
+
+	MatmulPath active_matmul_path() const override
+	{
+		return (matmul_path_ == MatmulPath::Auto) ? MatmulPath::Wmma : matmul_path_;
+	}
 
 	const struct cinder_metal_hip_fns *hip_alloc_fns() const override
 	{
@@ -2139,6 +2162,7 @@ private:
 		HipQuantLaunchCtx lc{};
 		lc.ctx           = const_cast<HipBackend *>(this);
 		lc.dummy_buf     = dummy_buf_;
+		lc.matmul_path   = matmul_path_;
 		lc.launch_kernel = &HipBackend::launch_kernel_thunk;
 		return lc;
 	}
@@ -2200,6 +2224,9 @@ private:
 			{"ple_gate_value",                    &HipBackend::fn_ple_gate_value_},
 			{"ple_dilated_conv1d_silu",           &HipBackend::fn_ple_conv1d_},
 			{"ple_add_residual",                  &HipBackend::fn_ple_add_res_},
+			{"moe_group_tokens",                  &HipBackend::fn_moe_group_},
+			{"moe_gather_sorted_x",               &HipBackend::fn_moe_gather_},
+			{"moe_ungroup_weighted_reduce",       &HipBackend::fn_moe_ungroup_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -3103,6 +3130,13 @@ private:
 		free_dev(moe_exp_ids_buf_);
 		free_dev(moe_exp_weights_buf_);
 		free_dev(moe_act_buf_);
+		free_dev(moe_expert_offsets_buf_);
+		free_dev(moe_sorted_tok_idx_buf_);
+		free_dev(moe_tok_slot_map_buf_);
+		free_dev(moe_tile_map_buf_);
+		free_dev(moe_tile_count_buf_);
+		free_dev(moe_sorted_x_buf_);
+		moe_group_n_local_ = 0u;
 		free_dev(shexp_gate_buf_);
 		free_dev(shexp_up_buf_);
 		free_dev(shexp_out_buf_);
@@ -3198,7 +3232,8 @@ private:
 					    : 0u;
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
-		    qsa_sel_max_blk_ >= need_qsa_sel)
+		    qsa_sel_max_blk_ >= need_qsa_sel &&
+		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()))
 			return 0;
 
 		int rc = sync();
@@ -3250,6 +3285,28 @@ private:
 				if (!moe_logits_buf_)
 					goto oom;
 			}
+		}
+
+		/*
+		 * Token-grouped MoE prefill scratch (see run_moe_grouped_experts). sorted_act reuses
+		 * moe_act_buf_; sorted_out reuses moe_sorted_x_buf_ (the gate/up kernel has finished
+		 * reading it by the time the down kernel writes, on the same stream).
+		 */
+		if (moe_group_scratch_wanted()) {
+			const uint32_t top_k     = std::max<uint32_t>(1u, cfg_.n_experts_used);
+			const uint32_t n_local   = exp_end_ - exp_start_;
+			const size_t   n_slots   = static_cast<size_t>(cap) * top_k;
+			const size_t   max_tiles = moe_max_group_tiles(cap, top_k, n_local, kMoeGroupTileM);
+			moe_expert_offsets_buf_  = alloc_dev((static_cast<size_t>(n_local) + 1u) * sizeof(uint32_t));
+			moe_sorted_tok_idx_buf_  = alloc_dev(n_slots * sizeof(uint32_t));
+			moe_tok_slot_map_buf_    = alloc_dev(n_slots * sizeof(uint32_t));
+			moe_tile_map_buf_        = alloc_dev(max_tiles * sizeof(MoeGroupTileDesc));
+			moe_tile_count_buf_      = alloc_dev(sizeof(uint32_t));
+			moe_sorted_x_buf_        = alloc_dev(n_slots * cfg_.d_model * sizeof(float));
+			if (!moe_expert_offsets_buf_ || !moe_sorted_tok_idx_buf_ || !moe_tok_slot_map_buf_ ||
+			    !moe_tile_map_buf_ || !moe_tile_count_buf_ || !moe_sorted_x_buf_)
+				goto oom;
+			moe_group_n_local_ = n_local;
 		}
 
 		if (!experts_only_ && (has_any_shexp_ || (mtp_.loaded && mtp_.layer.has_shared_expert))) {
@@ -4626,6 +4683,12 @@ private:
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 
+		/* Token-grouped matrix-core path for prefill-sized batches; per-token kernels otherwise. The
+		 * per-layer veto runs before any sort / gather launch, so a layer the grouped kernels cannot
+		 * serve (e.g. mixed gate / up types) goes straight to the per-token kernels below. */
+		if (use_grouped_moe(lw, n_tokens))
+			return run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
+
 		/* 1. Fused gate + up + SwiGLU for active local experts */
 		int rc = quant_registry_.launch_moe_gate_up(
 			lc, x_norm_buf_, gate_w, up_w, lw.moe_fused_gate_up,
@@ -4639,6 +4702,122 @@ private:
 			lc, moe_act_buf_, lw.ffn_down_exps, moe_exp_ids_buf_,
 			moe_exp_weights_buf_, out_buf, n_tokens, cfg_.d_model,
 			cfg_.d_ff_expert, cfg_.n_experts_used, lw.exp_start, lw.exp_end);
+	}
+
+	bool moe_layer_supports_grouped(const HipLayerWeights &lw) const
+	{
+		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
+			return false;
+		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+		return quant_registry_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
+								  lw.ffn_down_exps);
+	}
+
+	/* True when prefill-sized MoE batches can use the token-grouped kernels (scratch is provisioned). */
+	bool moe_group_scratch_wanted() const
+	{
+		if (active_matmul_path() == MatmulPath::Scalar)
+			return false;
+		if (!has_any_moe_ && !(mtp_.loaded && mtp_.layer.is_moe))
+			return false;
+		const uint32_t n_local = (exp_end_ > exp_start_) ? (exp_end_ - exp_start_) : 0u;
+		if (n_local == 0u || n_local > kMoeGroupMaxLocalExperts || cfg_.n_experts_used == 0u ||
+		    cfg_.d_ff_expert == 0u || cfg_.d_model == 0u)
+			return false;
+		for (const auto &layer : layers_) {
+			if (moe_layer_supports_grouped(layer))
+				return true;
+		}
+		return mtp_.loaded && moe_layer_supports_grouped(mtp_.layer);
+	}
+
+	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
+	{
+		const uint32_t n_local = lw.exp_end - lw.exp_start;
+		return n_tokens >= kMoeGroupMinTokens && n_local <= kMoeGroupMaxLocalExperts &&
+		       active_matmul_path() != MatmulPath::Scalar &&
+		       moe_tile_map_buf_ != nullptr && n_local <= moe_group_n_local_ &&
+		       static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used <=
+			       std::numeric_limits<uint32_t>::max() &&
+		       moe_layer_supports_grouped(lw);
+	}
+
+	/*
+	 * Token-grouped MoE prefill, one stream, no host readback and no global atomics:
+	 *   moe_group_tokens -> moe_gather_sorted_x -> grouped gate/up SwiGLU -> grouped down ->
+	 *   moe_ungroup_weighted_reduce
+	 * The grouped GEMM grids are bounded by moe_max_group_tiles(); kernels past the device-side
+	 * tile_count exit immediately. Callers gate on use_grouped_moe(), which includes the per-layer
+	 * veto, so no launch happens for a layer the grouped kernels cannot serve.
+	 */
+	int run_moe_grouped_experts(const HipLayerWeights &lw,
+				    uint32_t               n_tokens,
+				    void                  *out_buf,
+				    const HipExpertWeight &gate_w,
+				    const HipExpertWeight &up_w) const
+	{
+		const HipQuantLaunchCtx lc = quant_launch_ctx();
+		uint32_t top_k     = cfg_.n_experts_used;
+		uint32_t d_model   = cfg_.d_model;
+		uint32_t n_local   = lw.exp_end - lw.exp_start;
+		uint32_t exp_start = lw.exp_start;
+		uint32_t exp_end   = lw.exp_end;
+		const uint32_t n_slots   = n_tokens * top_k;
+		const uint32_t max_tiles = moe_max_group_tiles(n_tokens, top_k, n_local, kMoeGroupTileM);
+
+		/* 1. Counting sort of (token, slot) pairs by local expert: one workgroup, LDS atomics only */
+		{
+			void *ids     = moe_exp_ids_buf_;
+			void *offsets = moe_expert_offsets_buf_;
+			void *sorted  = moe_sorted_tok_idx_buf_;
+			void *slot    = moe_tok_slot_map_buf_;
+			void *tiles   = moe_tile_map_buf_;
+			void *count   = moe_tile_count_buf_;
+			void *params[] = {
+				&ids, &offsets, &sorted, &slot, &tiles, &count,
+				&n_tokens, &top_k, &exp_start, &exp_end
+			};
+			int rc = launch_kernel(fn_moe_group_, 1u, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			if (rc != 0)
+				return rc;
+		}
+
+		/* 2. Gather activations into expert order (row count read on device) */
+		{
+			void *x       = x_norm_buf_;
+			void *sorted  = moe_sorted_tok_idx_buf_;
+			void *offsets = moe_expert_offsets_buf_;
+			void *sorted_x = moe_sorted_x_buf_;
+			void *params[] = { &x, &sorted, &offsets, &sorted_x, &n_local, &d_model };
+			int rc = launch_kernel(fn_moe_gather_, n_slots, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			if (rc != 0)
+				return rc;
+		}
+
+		/* 3. Grouped gate + up + SwiGLU -> sorted_act (moe_act_buf_) */
+		int rc = quant_registry_.launch_moe_grouped_gate_up(
+			lc, moe_sorted_x_buf_, gate_w, up_w, lw.moe_fused_gate_up,
+			moe_tile_map_buf_, moe_tile_count_buf_, moe_act_buf_, max_tiles, d_model,
+			cfg_.d_ff_expert);
+		if (rc != 0)
+			return rc;
+
+		/* 4. Grouped down projection -> sorted_out (aliases moe_sorted_x_buf_) */
+		rc = quant_registry_.launch_moe_grouped_down(
+			lc, moe_act_buf_, lw.ffn_down_exps, moe_tile_map_buf_, moe_tile_count_buf_,
+			moe_sorted_x_buf_, max_tiles, cfg_.d_ff_expert, d_model);
+		if (rc != 0)
+			return rc;
+
+		/* 5. Deterministic weighted un-group: out[t] = sum_k w[t, k] * sorted_out[row(t, k)] */
+		void *sorted_out = moe_sorted_x_buf_;
+		void *slot       = moe_tok_slot_map_buf_;
+		void *weights    = moe_exp_weights_buf_;
+		void *out        = out_buf;
+		void *params[]   = { &sorted_out, &slot, &weights, &out, &n_tokens, &d_model, &top_k };
+		return launch_kernel(fn_moe_ungroup_, (d_model + 255u) / 256u, n_tokens, 1u,
+				     256u, 1u, 1u, 0u, params);
 	}
 
 	int run_shared_expert_add(const HipLayerWeights &lw, uint32_t n_tokens, void *moe_out) const
@@ -5327,6 +5506,9 @@ private:
 	hipFunction_t fn_gqa_splitk_reduce_ = nullptr;
 	hipFunction_t fn_conv1d_batched_    = nullptr;
 	hipFunction_t fn_deltanet_batched_  = nullptr;
+	hipFunction_t fn_moe_group_         = nullptr;
+	hipFunction_t fn_moe_gather_        = nullptr;
+	hipFunction_t fn_moe_ungroup_       = nullptr;
 
 	/* Model metadata & layer / expert slice */
 	const ModelStore                 *active_store_ = nullptr;
@@ -5429,6 +5611,14 @@ private:
 	void *moe_exp_ids_buf_     = nullptr;
 	void *moe_exp_weights_buf_ = nullptr;
 	void *moe_act_buf_         = nullptr;
+	void *moe_expert_offsets_buf_ = nullptr; /* uint32 [n_local + 1] */
+	void *moe_sorted_tok_idx_buf_ = nullptr; /* uint32 [cap * top_k] */
+	void *moe_tok_slot_map_buf_   = nullptr; /* uint32 [cap * top_k] */
+	void *moe_tile_map_buf_       = nullptr; /* MoeGroupTileDesc [moe_max_group_tiles(cap, ...)] */
+	void *moe_tile_count_buf_     = nullptr; /* uint32 [1] */
+	void *moe_sorted_x_buf_       = nullptr; /* float [cap * top_k, d_model]; also sorted_out */
+	uint32_t moe_group_n_local_   = 0u;      /* n_local the grouped scratch was sized for */
+	MatmulPath matmul_path_       = MatmulPath::Auto;
 	void *shexp_gate_buf_      = nullptr;
 	void *shexp_up_buf_        = nullptr;
 	void *shexp_out_buf_       = nullptr;
