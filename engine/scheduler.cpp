@@ -9,6 +9,7 @@
 
 #include "scheduler.h"
 #include "moe_grouping.h"
+#include "prefill_kernels.h"
 #include "prefix_cache.h"
 
 #include <algorithm>
@@ -258,6 +259,13 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		if (has_linear_layers(cfg)) {
 			bytes += cap * (2ull * cfg.ssm_qkv_dim + 2ull * cfg.ssm_inner_dim +
 					2ull * cfg.ssm_val_heads) * sizeof(float);
+			/* Shared Chunked WY DeltaNet prefill scratch (dn_q_norm/k_norm/w/u/g_cum/y_raw). */
+			if (opts.matmul_path != MatmulPath::Scalar && cfg.ssm_val_heads > 0u &&
+			    cfg.ssm_key_dim > 0u && cfg.ssm_val_dim > 0u) {
+				const uint32_t cap32 = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
+				bytes += deltanet_chunk_scratch_bytes(cap32, cfg.ssm_val_heads,
+								      cfg.ssm_key_dim, cfg.ssm_val_dim);
+			}
 		}
 		if (!cfg.is_moe() && cfg.d_ff > 0u)
 			bytes += 2ull * cap * cfg.d_ff * sizeof(float);
