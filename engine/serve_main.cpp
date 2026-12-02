@@ -80,6 +80,7 @@ void print_usage(const char *prog)
 		"  --wire-f32                  Use FP32 over TB5 shared ring instead of FP16\n"
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
+		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");

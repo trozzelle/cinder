@@ -148,8 +148,12 @@ void ggml_release_pipelines(void *raw)
 		release_pso(st->*(spec.slot));
 }
 
-int ggml_init_pipelines(void *raw, id<MTLDevice> device, id<MTLLibrary> library)
+int ggml_init_pipelines(void *raw,
+			id<MTLDevice> device,
+			id<MTLLibrary> library,
+			id<MTLLibrary> metal4_library)
 {
+	(void)metal4_library;
 	auto *st = static_cast<GgmlMetalState *>(raw);
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
@@ -323,7 +327,8 @@ int ggml_encode_matmul(const void *raw,
 		       const MetalWeight &w,
 		       id<MTLBuffer> bias,
 		       id<MTLBuffer> dummy_buf,
-		       id<MTLBuffer> y)
+		       id<MTLBuffer> y,
+		       MatmulPath matmul_path)
 {
 	const auto *st = static_cast<const GgmlMetalState *>(raw);
 	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
@@ -331,6 +336,8 @@ int ggml_encode_matmul(const void *raw,
 	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
 	    !ggml_supports_weight(raw, w))
 		return -EINVAL;
+	if (matmul_path == MatmulPath::Mpp)
+		return -ENOTSUP;
 
 	id<MTLComputePipelineState> pso = ggml_matmul_pso(st, w.type);
 	if (pso == nil)
@@ -552,8 +559,12 @@ void mlx_release_pipelines(void *raw)
 		release_pso(st->*(spec.slot));
 }
 
-int mlx_init_pipelines(void *raw, id<MTLDevice> device, id<MTLLibrary> library)
+int mlx_init_pipelines(void *raw,
+		       id<MTLDevice> device,
+		       id<MTLLibrary> library,
+		       id<MTLLibrary> metal4_library)
 {
+	(void)metal4_library;
 	auto *st = static_cast<MlxMetalState *>(raw);
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
@@ -785,7 +796,8 @@ int mlx_encode_matmul(const void *raw,
 		      const MetalWeight &w,
 		      id<MTLBuffer> bias,
 		      id<MTLBuffer> dummy_buf,
-		      id<MTLBuffer> y)
+		      id<MTLBuffer> y,
+		      MatmulPath matmul_path)
 {
 	const auto *st = static_cast<const MlxMetalState *>(raw);
 	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
@@ -793,6 +805,8 @@ int mlx_encode_matmul(const void *raw,
 	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
 	    !mlx_supports_weight(raw, w))
 		return -EINVAL;
+	if (matmul_path == MatmulPath::Mpp)
+		return -ENOTSUP;
 
 	id<MTLComputePipelineState> pso = mlx_matmul_pso(st, w.bits, w.group_size);
 	if (pso == nil)
@@ -1042,8 +1056,12 @@ void fp8_release_pipelines(void *raw)
 		release_pso(st->*(spec.slot));
 }
 
-int fp8_init_pipelines(void *raw, id<MTLDevice> device, id<MTLLibrary> library)
+int fp8_init_pipelines(void *raw,
+		       id<MTLDevice> device,
+		       id<MTLLibrary> library,
+		       id<MTLLibrary> metal4_library)
 {
+	(void)metal4_library;
 	auto *st = static_cast<Fp8MetalState *>(raw);
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
@@ -1327,7 +1345,8 @@ int fp8_encode_matmul(const void *raw,
 		      const MetalWeight &w,
 		      id<MTLBuffer> bias,
 		      id<MTLBuffer> dummy_buf,
-		      id<MTLBuffer> y)
+		      id<MTLBuffer> y,
+		      MatmulPath matmul_path)
 {
 	const auto *st = static_cast<const Fp8MetalState *>(raw);
 	if (n_tokens == 0u || w.R == 0u || w.K == 0u)
@@ -1335,6 +1354,8 @@ int fp8_encode_matmul(const void *raw,
 	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
 	    !fp8_supports_weight(raw, w))
 		return -EINVAL;
+	if (matmul_path == MatmulPath::Mpp)
+		return -ENOTSUP;
 
 	uint32_t layout_code = 0u, scale_row_elems = 1u;
 	uint64_t min_s = 0u;
@@ -1602,24 +1623,29 @@ int MetalQuantRegistry::register_ops(const MetalQuantOps &ops, void *state)
 	return 0;
 }
 
-int MetalQuantRegistry::init_pipelines(id<MTLDevice> device, id<MTLLibrary> library)
+int MetalQuantRegistry::init_pipelines(id<MTLDevice> device,
+				       id<MTLLibrary> library,
+				       id<MTLLibrary> metal4_library)
 {
 	int rc = 0;
 	@autoreleasepool {
 		release_pipelines();
 		for (uint32_t i = 0u; i < count_; i++) {
-			rc = entries_[i].ops.init_pipelines(entries_[i].state, device, library);
+			rc = entries_[i].ops.init_pipelines(entries_[i].state, device, library,
+							    metal4_library);
 			if (rc != 0) {
 				release_pipelines();
 				break;
 			}
 		}
+		metal4_mpp_ = (rc == 0 && metal4_library != nil);
 	}
 	return rc;
 }
 
 void MetalQuantRegistry::release_pipelines()
 {
+	metal4_mpp_ = false;
 	for (uint32_t i = 0u; i < count_; i++) {
 		if (entries_[i].ops.release_pipelines)
 			entries_[i].ops.release_pipelines(entries_[i].state);
@@ -1664,6 +1690,12 @@ bool MetalQuantRegistry::supports_expert_weight(const MetalExpertWeight &w) cons
 	return e && e->ops.supports_expert_weight && e->ops.supports_expert_weight(e->state, w);
 }
 
+bool MetalQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
+{
+	const Entry *e = find_entry(fmt);
+	return e && e->ops.encode_moe_grouped_gate_up && e->ops.encode_moe_grouped_down;
+}
+
 int MetalQuantRegistry::encode_embed(id<MTLComputeCommandEncoder> enc,
 				     const MetalWeight &emb,
 				     const int32_t *token_ids_inline,
@@ -1686,13 +1718,14 @@ int MetalQuantRegistry::encode_matmul(id<MTLComputeCommandEncoder> enc,
 				      const MetalWeight &w,
 				      id<MTLBuffer> bias,
 				      id<MTLBuffer> dummy_buf,
-				      id<MTLBuffer> y) const
+				      id<MTLBuffer> y,
+				      MatmulPath matmul_path) const
 {
 	const Entry *e = find_entry(w.format);
 	if (!e || !e->ops.encode_matmul)
 		return -ENOTSUP;
 	return e->ops.encode_matmul(e->state, enc, x, x_byte_offset, n_tokens, w,
-				    bias, dummy_buf, y);
+				    bias, dummy_buf, y, matmul_path);
 }
 
 int MetalQuantRegistry::encode_moe_gate_up(id<MTLComputeCommandEncoder> enc,
@@ -1738,6 +1771,46 @@ int MetalQuantRegistry::encode_moe_down(id<MTLComputeCommandEncoder> enc,
 	return e->ops.encode_moe_down(e->state, enc, moe_act, down_w, expert_ids,
 				      expert_weights, out_buf, n_tokens, top_k,
 				      d_ff_exp, d_model, exp_start, exp_end);
+}
+
+int MetalQuantRegistry::encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> enc,
+						   id<MTLBuffer> sorted_x,
+						   const MetalExpertWeight &gate_w,
+						   const MetalExpertWeight &up_w,
+						   bool fused_gate_up,
+						   id<MTLBuffer> tile_map,
+						   id<MTLBuffer> indirect_args,
+						   id<MTLBuffer> sorted_act,
+						   uint32_t d_model,
+						   uint32_t d_ff_exp,
+						   MatmulPath matmul_path) const
+{
+	if (!fused_gate_up && gate_w.format != up_w.format)
+		return -ENOTSUP;
+	const Entry *e = find_entry(gate_w.format);
+	if (!e || !e->ops.encode_moe_grouped_gate_up)
+		return -ENOTSUP;
+	return e->ops.encode_moe_grouped_gate_up(e->state, enc, sorted_x, gate_w, up_w,
+						 fused_gate_up, tile_map, indirect_args,
+						 sorted_act, d_model, d_ff_exp, matmul_path);
+}
+
+int MetalQuantRegistry::encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc,
+						id<MTLBuffer> sorted_act,
+						const MetalExpertWeight &down_w,
+						id<MTLBuffer> tile_map,
+						id<MTLBuffer> indirect_args,
+						id<MTLBuffer> sorted_out,
+						uint32_t d_ff_exp,
+						uint32_t d_model,
+						MatmulPath matmul_path) const
+{
+	const Entry *e = find_entry(down_w.format);
+	if (!e || !e->ops.encode_moe_grouped_down)
+		return -ENOTSUP;
+	return e->ops.encode_moe_grouped_down(e->state, enc, sorted_act, down_w, tile_map,
+					      indirect_args, sorted_out, d_ff_exp, d_model,
+					      matmul_path);
 }
 
 } /* namespace cinder */

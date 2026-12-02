@@ -1409,6 +1409,12 @@ int HipQuantRegistry::validate_bundle(const WeightBundle &wb,
 	return e->ops.validate_bundle(wb, K, R, is_expert);
 }
 
+bool HipQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
+{
+	const auto *e = impl_->lookup(fmt);
+	return e && e->ops.launch_moe_grouped_gate_up && e->ops.launch_moe_grouped_down;
+}
+
 int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,
 				   const HipWeight &emb,
 				   void *token_ids_buf,
@@ -1488,6 +1494,50 @@ int HipQuantRegistry::launch_moe_down(const HipQuantLaunchCtx &lc,
 	return e->ops.launch_moe_down(e->state, lc, moe_act, down, expert_ids,
 				      expert_weights, out, n_tokens, d_model,
 				      d_ff_exp, top_k, exp_start, exp_end);
+}
+
+int HipQuantRegistry::launch_moe_grouped_gate_up(const HipQuantLaunchCtx &lc,
+						 void *sorted_x,
+						 const HipExpertWeight &gate,
+						 const HipExpertWeight &up,
+						 bool fused_gate_up,
+						 void *tile_map,
+						 void *tile_count_buf,
+						 void *sorted_act,
+						 uint32_t max_tiles,
+						 uint32_t d_model,
+						 uint32_t d_ff_exp) const
+{
+	if (!lc.launch_kernel)
+		return -EINVAL;
+	if (!fused_gate_up && gate.format != up.format)
+		return -ENOTSUP;
+	const auto *e = impl_->lookup(gate.format);
+	if (!e || !e->ops.launch_moe_grouped_gate_up)
+		return -ENOTSUP;
+	return e->ops.launch_moe_grouped_gate_up(e->state, lc, sorted_x, gate, up,
+						 fused_gate_up, tile_map, tile_count_buf,
+						 sorted_act, max_tiles, d_model, d_ff_exp);
+}
+
+int HipQuantRegistry::launch_moe_grouped_down(const HipQuantLaunchCtx &lc,
+					      void *sorted_act,
+					      const HipExpertWeight &down,
+					      void *tile_map,
+					      void *tile_count_buf,
+					      void *sorted_out,
+					      uint32_t max_tiles,
+					      uint32_t d_ff_exp,
+					      uint32_t d_model) const
+{
+	if (!lc.launch_kernel)
+		return -EINVAL;
+	const auto *e = impl_->lookup(down.format);
+	if (!e || !e->ops.launch_moe_grouped_down)
+		return -ENOTSUP;
+	return e->ops.launch_moe_grouped_down(e->state, lc, sorted_act, down, tile_map,
+					      tile_count_buf, sorted_out, max_tiles,
+					      d_ff_exp, d_model);
 }
 
 } /* namespace cinder */

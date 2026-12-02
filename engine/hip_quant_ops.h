@@ -10,6 +10,7 @@
 #ifndef CINDER_ENGINE_HIP_QUANT_OPS_H
 #define CINDER_ENGINE_HIP_QUANT_OPS_H
 
+#include "backend.h"
 #include "model_config.h"
 
 #include <cstdint>
@@ -96,6 +97,7 @@ struct HipQuantDeviceOps {
 struct HipQuantLaunchCtx {
 	void *ctx       = nullptr;
 	void *dummy_buf = nullptr;
+	MatmulPath matmul_path = MatmulPath::Auto;
 	int (*launch_kernel)(void *ctx,
 			     hipFunction_t fn,
 			     unsigned int gx, unsigned int gy, unsigned int gz,
@@ -160,6 +162,36 @@ struct HipQuantOps {
 			       uint32_t top_k,
 			       uint32_t exp_start,
 			       uint32_t exp_end) = nullptr;
+
+	/*
+	 * Optional token-grouped MoE prefill handlers (nullable; the registry returns
+	 * -ENOTSUP when a slot is null). sorted_* buffers hold rows grouped by local
+	 * expert; tile_map holds MoeGroupTileDesc entries and tile_count_buf the
+	 * device-side tile count produced by moe_group_tokens (max_tiles bounds the grid).
+	 */
+	int (*launch_moe_grouped_gate_up)(const void *state,
+					  const HipQuantLaunchCtx &lc,
+					  void *sorted_x,
+					  const HipExpertWeight &gate,
+					  const HipExpertWeight &up,
+					  bool fused_gate_up,
+					  void *tile_map,
+					  void *tile_count_buf,
+					  void *sorted_act,
+					  uint32_t max_tiles,
+					  uint32_t d_model,
+					  uint32_t d_ff_exp) = nullptr;
+
+	int (*launch_moe_grouped_down)(const void *state,
+				       const HipQuantLaunchCtx &lc,
+				       void *sorted_act,
+				       const HipExpertWeight &down,
+				       void *tile_map,
+				       void *tile_count_buf,
+				       void *sorted_out,
+				       uint32_t max_tiles,
+				       uint32_t d_ff_exp,
+				       uint32_t d_model) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -178,6 +210,7 @@ public:
 
 	const HipQuantOps *find(WeightFormat fmt) const;
 	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
+	bool supports_grouped_moe(WeightFormat fmt) const;
 
 	int launch_embed(const HipQuantLaunchCtx &lc,
 			 const HipWeight &emb,
@@ -220,6 +253,28 @@ public:
 			    uint32_t top_k,
 			    uint32_t exp_start,
 			    uint32_t exp_end) const;
+
+	int launch_moe_grouped_gate_up(const HipQuantLaunchCtx &lc,
+				       void *sorted_x,
+				       const HipExpertWeight &gate,
+				       const HipExpertWeight &up,
+				       bool fused_gate_up,
+				       void *tile_map,
+				       void *tile_count_buf,
+				       void *sorted_act,
+				       uint32_t max_tiles,
+				       uint32_t d_model,
+				       uint32_t d_ff_exp) const;
+
+	int launch_moe_grouped_down(const HipQuantLaunchCtx &lc,
+				    void *sorted_act,
+				    const HipExpertWeight &down,
+				    void *tile_map,
+				    void *tile_count_buf,
+				    void *sorted_out,
+				    uint32_t max_tiles,
+				    uint32_t d_ff_exp,
+				    uint32_t d_model) const;
 
 private:
 	struct Impl;

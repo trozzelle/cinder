@@ -117,6 +117,9 @@ struct EngineOptions {
 	KvCacheType kv_type_v          = KvCacheType::F16;
 	uint32_t    kv_pool_tokens     = 0u;    /* 0 = auto */
 
+	/* Matrix-core GEMM path selection (applied to every created backend) */
+	MatmulPath  matmul_path        = MatmulPath::Auto;
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;
