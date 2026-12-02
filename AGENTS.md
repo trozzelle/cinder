@@ -1,35 +1,32 @@
-# AGENTS.md — Cinder Workspace Guide
+# AGENTS.md — Cinder Contributor & Engineering Guide
 
-Cinder builds a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and LLM inference stack on Apple Silicon Macs over Thunderbolt 5, starting with an **AMD Radeon AI PRO R9700 (`1002:7551`, `gfx1201`)** attached to an **Apple M5 Ultra Mac Studio** (`ssh studio`).
+Cinder is a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and heterogeneous Apple Silicon Metal 4 + AMD R9700 (`1002:7551`, `gfx1201`) LLM inference stack for macOS over Thunderbolt 5.
 
-## Hardware & Host Invariants (Do Not Re-Derive)
+## Hardware, Driver & Transport Invariants
 
-1. **Target Machine (`ssh studio`, `adas-Mac-Studio.local`):**
-   - Apple **M5 Ultra** (`Mac17,15`), 36 CPU cores, **80-core Metal 4 GPU**, **256 GB unified memory (~1.2 TB/s)**, macOS `27.2.1` (`26B131`), Xcode `27.2` (`27B52`).
-   - Homebrew tools live in `/opt/homebrew/bin` (not always on non-login SSH `PATH`; export `PATH="/opt/homebrew/bin:$PATH"` in scripts).
-   - **SIP stays ENABLED** for Stage 0. Never ask to modify or re-sign `TinyGPU.app` unless Stage 0 formally fails its fallback gate.
-2. **eGPU & Dock Hardware (`Negent Dockr` + `R9700`):**
-   - GPU: **AMD Radeon AI PRO R9700** (`pci1002,7551`, rev `0xc0`, `gfx1201` / Navi 48, 64 CUs, 32 GB GDDR6 @ 640 GB/s, 64 MB Infinity Cache) + HDMI audio `pci1002,ab40@0,1`.
-   - Dock: `NEGENT DOCKR 0007 ver1.0` + `2623_0005` + `JH-9001` (`JHL9480` TB5 + `ANX7415` PD), negotiated at **80 Gb/s** (`TBGAA`).
-   - **Bottom rear USB-C (closest to USB-A)** = TB5 Upstream Host port.
-   - **`ANX7415` Boot-Latch Quirk:** Powering the dock on with a TB5 cable attached while no host completes PD negotiation wedges `ANX7415` (`1f29:7406`). Always power on with the dock-side TB5 port empty, or unplug/replug the dock end.
-   - **PCIe / TB5 Constraints:** No PCIe atomics over TB5 (use upstream non-atomic firmware path); **256 MiB BAR0 aperture** (no ReBAR API); **~2,047 MiB Apple DART IOVA window** (`16 KB` DART page granularity).
+1. **Host & SIP Invariant:**
+   - Target platform: Apple Silicon Macs (`arm64`, `16 KiB` VM/DART pages) over Thunderbolt 5 (`80 Gb/s`) with **System Integrity Protection (SIP) enabled**.
+   - Homebrew tools live in `/opt/homebrew/bin` (export `PATH="/opt/homebrew/bin:$PATH"` in non-interactive scripts).
+   - Never modify, re-sign, or fork `TinyGPU.app`.
+2. **Thunderbolt 5 & R9700 Hardware Constraints:**
+   - GPU: AMD Radeon AI PRO R9700 (`1002:7551`, `gfx1201` / Navi 48, 64 CUs, 32 GB GDDR6, 64 MB Infinity Cache).
+   - **PCIe / TB5 limits:** No PCIe atomics over TB5 (use upstream non-atomic firmware path); `256 MiB` BAR0 aperture (no ReBAR API); `~2,047 MiB` Apple DART IOVA window (`16 KiB` alignment).
+   - **SMU PCIe DPM (`PP_PCIE_DPM_MASK = 0x4`) MUST stay cleared** (`--no-pcie-dpm`, default in `cinder_probe` and `cinderd`) so SMU `EnableAllSmuFeatures` does not trigger a PCIe link-speed retrain across `JHL9480` TB5 tunnels.
+   - See `docs/HARDWARE.md` for dock troubleshooting (including the `ANX7415` USB-PD boot-latch quirk).
 3. **Stock Apple-Signed `TinyGPU.app` Invariants (`org.tinygrad.tinygpu.driver2`):**
-   - Treated as an **immutable, unmodified Apple-signed binary** (`TeamIdentifier=9YG3G8543N`), installed and approved on `studio` (`[activated enabled]`).
-   - Direct `IOServiceOpen("tinygpu")` from other processes returns `0xe00002e2` (`kIOReturnNotPermitted`) because `TinyGPU.app` holds `com.apple.developer.driverkit.userclient-access` for its own bundle. `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` and speaks its Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ/WRITE`, `CMD_RESET`, `CMD_MMIO_READ/WRITE`).
-   - **Critical hardware/driver invariants proved in Stage 0–1b:**
-     - Stock `TinyGPU.app` has **no `UnprepareDMA`/`FreeDMA`** and **no MSI-X interrupt source**. All `linuxu` coherent/GTT allocations suballocate from a persistent DART slab pool (`8 × 64 MiB = 512 MiB` initial in `cinderd`, dynamically growable to `16 × 64 MiB = 1 GiB`; `4 × 64 MiB` in `cinder_probe`); all `amdgpu` interrupts are driven by a userspace IH-ring poller (`50 µs` default in `cinderd`, `200 µs` in `cinder_probe`) calling `linuxu_rt_inject_irq(0)`.
-     - `cinderd` enforces single-GPU ownership via an exclusive `O_CLOEXEC | O_NOFOLLOW` lockfile (`/tmp/cinderd.sock.lock`, never unlinked on close) acquired before `cinder_bridge_open()`, serves clients on `/tmp/cinderd.sock` (`0600`), and wakes `poll()` cleanly on `SIGTERM`/`SIGINT` via a non-blocking self-pipe.
-     - Bulk BAR0 accesses route through `linuxu_aperture_ops`; direct scalar and NEON accesses on `PROT_NONE` BAR mappings are transparently trapped and forwarded by the ARM64 load/store decoder.
-     - **SMU PCIe DPM (`PP_PCIE_DPM_MASK = 0x4`) MUST stay cleared** (`--no-pcie-dpm`, default in `cinder_probe` and `cinderd`) so SMU `EnableAllSmuFeatures` does not trigger a PCIe link-speed retrain across the `JHL9480` TB5 tunnel.
+   - Treated as an **immutable, unmodified Apple-signed binary** (`TeamIdentifier=9YG3G8543N`).
+   - Direct `IOServiceOpen("tinygpu")` from other processes returns `0xe00002e2` (`kIOReturnNotPermitted`). `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` and speaks its Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ`/`WRITE`, `CMD_RESET`, `CMD_MMIO_READ`/`WRITE`).
+   - Stock `TinyGPU.app` has **no `UnprepareDMA`/`FreeDMA`** and **no MSI-X interrupt source**. All `linuxu` coherent/GTT allocations suballocate from the persistent DART Slab Pool (`8 × 64 MiB = 512 MiB` initial in `cinderd`, growable to `16 × 64 MiB = 1 GiB`; `4 × 64 MiB` in `cinder_probe`), and all `amdgpu` interrupts are driven by the userspace IH-ring poller (`50 µs` default in `cinderd`, `200 µs` in `cinder_probe`) calling `linuxu_rt_inject_irq(0)`.
+   - `cinderd` enforces single-GPU ownership via an exclusive `O_CLOEXEC | O_NOFOLLOW` lockfile (`/tmp/cinderd.sock.lock`, never unlinked on close) acquired before `cinder_bridge_open()`, serves clients on `/tmp/cinderd.sock` (`0600`), and wakes `poll()` cleanly on `SIGTERM`/`SIGINT` via a non-blocking self-pipe.
+   - Bulk BAR0 accesses route through `linuxu_aperture_ops`; direct scalar, atomic, and NEON accesses on `PROT_NONE` BAR mappings are trapped and forwarded by the shared ARM64 BAR Fault Trap (`src/cinder_bar_trap.{h,c}`).
 4. **Upstream Submodule Hygiene (`mac_linuxgpu`):**
-   - Keep `third_party/mac_linuxgpu` unmodified on `studio` (`~/Development/ml/tools/cinder/third_party/mac_linuxgpu`). Build host-mode hardware archive `build-cinder/libmacamgdu-cinder.a` via `mk/cinder_lib.mk` (`-DLINUXU_DEXT_DK=1`, excluding the 6 DriverKit-libc stubs `linuxu/src/shims/dext_*.c`) and link `cinder` against it.
+   - Keep `third_party/mac_linuxgpu` unmodified. Build host-mode archive `build-cinder/libmacamgdu-cinder.a` via `mk/cinder_lib.mk` (`-DLINUXU_DEXT_DK=1`, excluding the 6 DriverKit-libc stubs `linuxu/src/shims/dext_*.c`) and link Cinder against it.
 
 ## Evidence & Verification Discipline
 
-- Never claim hardware bring-up without live output from the R9700 on `studio`.
+- Never claim hardware bring-up or hardware-accelerated parity without live output from an attached R9700.
 - In every code PR description and verification comment, explicitly state each affected backend/platform as **`verified`** (with commands/models run) or **`unrun`** (e.g., `CPU: verified | Metal 4: verified | R9700 HIP: unrun (mock-only)`). **Unrun is never implied passed.**
-- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting Cinder's userspace probe/daemon is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
+- Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` or `cinder_probe` is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
 
 ## Inference Engine Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`)
 
@@ -49,8 +46,8 @@ When implementing a new weight format (e.g., EXL3, FP8, AWQ, GPTQ, ParoQuant) or
 
 - Base branch is `main`. Never commit directly to `main`; develop all changes on typed branches (e.g., `feat/<topic>`, `fix/<topic>`, `refactor/<topic>`, `test/<topic>`, `docs/<topic>`, `spike/<topic>`).
 - Use **Conventional Commits** for both commit messages and PR titles: `<type>(<scope>): <summary>` (or `<type>: <summary>` when repo-wide), e.g., `feat(engine): ...`, `fix(ops): ...`, `docs: ...`, `refactor(metal): ...`, `test(engine): ...`.
-- Write PR descriptions, review comments, and commit messages in **product terms only**: never include machine-local or scratch paths (e.g., home directories, ad-hoc temp directories; documented runtime paths like `/tmp/cinderd.sock` are fine), personal hostnames (`studio`, `adas-Mac-Studio`), `.superpowers/` links, or AI/agent references.
-- Never commit local-only notes, plans, or review logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
+- Write PR descriptions, review comments, committed documentation, and commit messages in **product terms only**: never include machine-local or scratch paths (documented runtime paths like `/tmp/cinderd.sock` are fine), personal hostnames, local-only workflow links, or AI/agent references.
+- Never commit local-only notes, plans, research scratchpads, or review logs; keep them under `.superpowers/` (excluded via `.git/info/exclude`).
 
 ### Feature Splitting (Shallow 2-Level Fan-Out + Integration)
 

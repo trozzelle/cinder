@@ -6,15 +6,9 @@ Status: accepted
 
 Cinder's inference engine (`engine/`) executes quantized and unquantized checkpoints symmetrically across three native backends: `CpuRefBackend`, `MetalBackend` (Apple Silicon Metal 4 MSL), and `HipBackend` (AMD Radeon AI PRO R9700 `gfx1201` HIP 7).
 
-Early MLX Affine support coupled new weight formats to four places simultaneously:
-1. Private numeric IDs (`>= 100`) appended to `GgmlType`.
-2. Hardcoded 1D row-strided `rows * row_bytes` upload/slicing assumptions inside `MetalBackend`, `HipBackend`, and `ModelWeightManifest`.
-3. Per-boot CPU repacking of multi-tensor safetensors weights into interleaved 1D blocks.
-4. Format-specific GPU kernels embedded directly inside monolithic `metal_ops.metal` and `r9700_ops.hip`.
+To keep weight formats cleanly isolated from core execution, placement, and backend plumbing, Cinder models all weights through `WeightBundle` + `PlaneLayout`, shared `SafetensorsHfArchive` + `open_model_store()`, runtime-extensible per-backend quant registries (`QuantCpuOps`, `MetalQuantOps`, `HipQuantOps` + `HipQuantDeviceOps`), and modular per-format GPU kernel files (`quant_ggml.*`, `quant_mlx.*`).
 
-PRs #20–#24 eliminated those couplings by introducing `WeightBundle` + `PlaneLayout`, shared `SafetensorsHfArchive` + `open_model_store()`, runtime-extensible per-backend quant registries (`QuantCpuOps`, `MetalQuantOps`, `HipQuantOps` + `HipQuantDeviceOps`), modular per-format kernel files (`quant_ggml.*`, `quant_mlx.*`), and zero-copy native 3-plane MLX execution.
-
-This ADR defines the **binding architectural contract** for adding new weight formats (e.g., EXL3, FP8 2D block-scaled, AWQ, GPTQ, ParoQuant) and for modifying existing ones (GGUF, MLX Affine) without re-introducing coupling.
+This ADR defines the **binding architectural contract** for adding new weight formats (e.g., EXL3, FP8 2D block-scaled, AWQ, GPTQ, ParoQuant) and for modifying existing ones (GGUF, MLX Affine) without introducing cross-module coupling.
 
 ---
 
@@ -57,7 +51,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 - New safetensors-backed formats MUST compose `SafetensorsHfArchive` (`engine/safetensors_hf.{h,cpp}`) for shard `mmap`, `config.json` / `tokenizer.json` parsing, and canonical HF→GGML key mapping rather than duplicating container code or modifying `MlxSafetensorsStore` / `GgufFile`.
 - `engine/gguf.{h,cpp}` MUST NOT include `safetensors_hf.h` or `*_safetensors.h`; `engine/safetensors_hf.{h,cpp}` MUST NOT include `gguf.h` or `*_safetensors.h`; each `engine/*_safetensors.{h,cpp}` MUST NOT include `gguf.h` or another format's `*_safetensors.h`.
 - Checkpoint format detection lives strictly in `open_model_store()` (`engine/model_store.cpp`). Unsupported `quant_method` directories MUST return `-ENOTSUP` with a descriptive error rather than silently misinterpreting weights.
-- If a future format uses a non-safetensors container (e.g., a custom binary archive), it MUST implement `ModelStore` in its own isolated `engine/<fmt>_store.{h,cpp}` wired strictly in `open_model_store()` and add itself to `scripts/check-format-seams.sh` in the same PR.
+- If a future format uses a non-safetensors container (e.g., a custom binary archive), it MUST implement `ModelStore` in its own isolated `engine/<fmt>_store.{h,cpp}` wired strictly in `open_model_store()` and add itself to `scripts/check-format-seams.sh` in the same change.
 
 ### 6. Modular Per-Format GPU Kernels & Shared Primitives
 - Format-specific GPU kernels MUST reside in dedicated files:
@@ -73,20 +67,20 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 ### 7. Format-Owned Shared Device Tables & Safe Teardown
 - Shared read-only tables (codebooks, Hadamard LUTs, permutation tables) MUST be owned inside the format handler's opaque `state`, never as ad-hoc fields on `MetalBackend` or `HipBackend`:
   - **Metal:** allocate in `MetalQuantOps::init_pipelines(state, device, library)` and release in `release_pipelines(state)` (under `-fno-objc-arc`, explicit balanced retain/release).
-  - **HIP:** allocate via `HipQuantDeviceOps::alloc_upload` in `HipQuantOps::load_functions(state, loader_ctx, get_fn, dev_ops)` and free via `HipQuantDeviceOps::free_dev` in `reset(state, dev_ops)` (both callbacks required symmetrically; `~HipQuantRegistry()` and partial-load rollback MUST leak zero allocations).
+  - **HIP:** allocate via `HipQuantDeviceOps::alloc_upload` in `HipQuantOps::load_functions(state, loader_ctx, get_fn, dev_ops)` and free via `HipQuantDeviceOps::free_dev` in `reset(state, dev_ops)`.
+  - Partial init failure MUST roll back cleanly with zero leaked GPU/DART allocations.
 
 ---
 
 ## Owning-Module Seam Map
 
-| Concern | Owning File(s) / Seam to Extend | Never Put This In |
+| Concern | Owning Module(s) | Never Put In |
 |---|---|---|
-| Format enum, `PlaneLayout`, `WeightPlane`, `WeightBundle` | `engine/model_config.h` | `GgmlType` (GGUF-only) |
-| Shared plane sizing & row/expert span math | `engine/quant_format.{h,cpp}` (`weight_plane_*_span`) | `backend_*.{cpp,mm}`, `model_weight_manifest.cpp` |
-| Safetensors container (`mmap`, `config.json`, key map) | `engine/safetensors_hf.{h,cpp}` (`SafetensorsHfArchive`) | Per-format loader copies |
-| Checkpoint format detection & dispatch | `engine/model_store.cpp` (`open_model_store`) | `gguf.cpp`, `safetensors_hf.cpp`, `*_safetensors.cpp` |
-| Format-specific checkpoint loader | `engine/<fmt>_safetensors.{h,cpp}` (or `<fmt>_store.{h,cpp}`) | `gguf.*`, `mlx_safetensors.*` |
-| CPU format validation, slicing, dequant, dot | `QuantCpuOps` (`engine/quant_format.cpp` or `engine/quant_<fmt>.cpp`) | `backend_cpu.cpp`, `model_weight_manifest.cpp` |
+| Format IDs & `WeightBundle`/`PlaneLayout` descriptors | `engine/model_config.h` | `GgmlType` (non-GGUF IDs) |
+| Format detection & `ModelStore` factory | `open_model_store()` (`engine/model_store.cpp`) | `gguf.cpp`, `mlx_safetensors.cpp`, backends |
+| Shared safetensors mmap, `config.json`, HF key map | `SafetensorsHfArchive` (`engine/safetensors_hf.{h,cpp}`) | Per-format loaders |
+| Format-specific checkpoint loader | `engine/<fmt>_safetensors.{h,cpp}` (or `engine/<fmt>_store.{h,cpp}`) | `gguf.*`, `safetensors_hf.*`, other loaders |
+| Plane span/slice math & CPU quant oracle | `engine/quant_format.{h,cpp}` (or `engine/quant_<fmt>.cpp`) | `backend_cpu.cpp`, `model_weight_manifest.cpp` |
 | Metal 4 kernels & shared MSL helpers | `engine/kernels/quant_<fmt>.metal`, `metal_common.metal` | `metal_ops.metal`, other `quant_*.metal` |
 | Metal 4 pipeline/table/dispatch handler | `MetalQuantOps` (`engine/metal_quant_ops.mm` or `engine/metal_quant_<fmt>.mm`) | `backend_metal.mm` |
 | R9700 HIP 7 kernels & shared HIP helpers | `engine/kernels/quant_<fmt>.hip`, `hip_common.hip` | `r9700_ops.hip`, other `quant_*.hip` |
@@ -99,17 +93,17 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 
 Follow the shallow 2-level fan-out PR split (`AGENTS.md`). To keep registry files modular as formats grow, new format handlers may live in dedicated `engine/quant_<fmt>.cpp`, `engine/metal_quant_<fmt>.mm`, and `engine/hip_quant_<fmt>.cpp` files registered via `register_quant_cpu_ops()` (CPU) and `register_ops()` (Metal/HIP) rather than appending indefinitely to the base registry files.
 
-1. **PR 1 — Contracts, Loader & CPU Oracle (disjoint from Metal/HIP backends):**
+1. **Contracts, Loader & CPU Oracle (disjoint from Metal/HIP backends):**
    - Add `WeightFormat::<Fmt>` in `engine/model_config.h` (do **not** touch `GgmlType`).
    - Add `engine/<fmt>_safetensors.{h,cpp}` (composing `SafetensorsHfArchive`) and wire detection in `open_model_store()` (`engine/model_store.cpp`).
    - Add CPU `QuantCpuOps` handler (`validate_matrix`, `validate_expert`, `slice_rows`, `slice_expert`, `dequant_row`, `dot_row`) registered via `QuantCpuOps` in `engine/quant_format.cpp` (or `engine/quant_<fmt>.cpp`).
    - Add standalone zero-GPU unit tests (bundle validation, zero-copy `materialize_bundle`, row/expert slicing, `total_nbytes()`, `materialize_tensor() == -ENOTSUP`, CPU reference math).
-2. **PR 2a (Metal 4) & PR 2b (R9700 HIP 7) — Parallel Worktrees on Disjoint Files:**
-   - **2a:** Add `engine/kernels/quant_<fmt>.metal` (+ `#include` in `metal_ops.metal` and add to `ENGINE_METAL_KERNEL_SRCS` in `Makefile`) and register `MetalQuantOps` (`engine/metal_quant_ops.mm` or `engine/metal_quant_<fmt>.mm`). Add CPU↔Metal parity tests and `test_engine_metal_quant` validation coverage.
-   - **2b:** Add `engine/kernels/quant_<fmt>.hip` (+ `#include` in `r9700_ops.hip`) and register `HipQuantOps` (`engine/hip_quant_ops.cpp` or `engine/hip_quant_<fmt>.cpp`). Add mock-HIP dispatch, rollback, and shared-table leak tests in `tests/test_engine_hip_mock.cpp`.
-   - Neither PR 2a nor PR 2b should need edits to `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, or `scheduler.cpp`.
-3. **PR 3 — Integration, Docs & Live Hardware Verification:**
-   - Compile `build/engine/r9700_ops.hsaco` fresh (`-O3 -Wall -Wextra -Werror`) and verify live M5 Ultra + R9700 exact greedy parity (`single-metal`, `single-hip`, `layer-split` / `expert-split`) with `0` leaked DART allocations.
+2. **Metal 4 & R9700 HIP 7 Backends (parallel worktrees on disjoint files):**
+   - **Metal 4:** Add `engine/kernels/quant_<fmt>.metal` (+ `#include` in `metal_ops.metal` and add to `ENGINE_METAL_KERNEL_SRCS` in `Makefile`) and register `MetalQuantOps` (`engine/metal_quant_ops.mm` or `engine/metal_quant_<fmt>.mm`). Add CPU↔Metal parity tests and `test_engine_metal_quant` validation coverage.
+   - **R9700 HIP 7:** Add `engine/kernels/quant_<fmt>.hip` (+ `#include` in `r9700_ops.hip`) and register `HipQuantOps` (`engine/hip_quant_ops.cpp` or `engine/hip_quant_<fmt>.cpp`). Add mock-HIP dispatch, rollback, and shared-table leak tests in `tests/test_engine_hip_mock.cpp`.
+   - Neither backend slice should need edits to `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, or `scheduler.cpp`.
+3. **Integration, Docs & Live Hardware Verification:**
+   - Compile `build/engine/r9700_ops.hsaco` fresh (`-O3 -Wall -Wextra -Werror`) and verify live Apple Silicon Metal 4 + R9700 exact greedy parity (`single-metal`, `single-hip`, `layer-split` / `expert-split`) with `0` leaked DART allocations.
    - Report every backend explicitly as `verified` or `unrun` in PR verification notes (unrun is never implied passed).
    - Update `CONTEXT.md`, `README.md`, and `docs/DESIGN.md`.
 
