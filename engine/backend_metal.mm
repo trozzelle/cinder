@@ -3133,6 +3133,14 @@ private:
 		       cfg_.n_experts_used > 0u && active_matmul_path() != MatmulPath::Scalar;
 	}
 
+	/* Chunked DeltaNet prefill scratch is only needed while a matrix-core path can be selected. */
+	bool dn_chunk_scratch_wanted() const
+	{
+		return !experts_only_ && active_matmul_path() != MatmulPath::Scalar && has_any_linear_ &&
+		       cfg_.ssm_val_heads > 0u &&
+		       deltanet_chunk_dims_eligible(cfg_.ssm_key_dim, cfg_.ssm_val_dim);
+	}
+
 	int ensure_scratch(uint32_t n_tokens)
 	{
 		const size_t qsa_kpool = (min_qsa_kpool_ > 0u) ? min_qsa_kpool_ : cfg_.indexer_kpool;
@@ -3145,7 +3153,8 @@ private:
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nil &&
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
 		    qsa_sel_max_blk_ >= need_qsa_sel &&
-		    (!moe_group_scratch_wanted() || moe_sorted_x_buf_ != nil))
+		    (!moe_group_scratch_wanted() || moe_sorted_x_buf_ != nil) &&
+		    (!dn_chunk_scratch_wanted() || dn_q_norm_buf_ != nil))
 			return 0;
 
 		int rc = sync();
@@ -3275,7 +3284,7 @@ private:
 				if (!lin_qkv_buf_ || !lin_qkv_conv_buf_ || !lin_z_buf_ ||
 				    !lin_a_buf_ || !lin_b_buf_ || !lin_y_buf_)
 					goto oom;
-				if (cfg_.ssm_val_heads > 0u && cfg_.ssm_key_dim > 0u && cfg_.ssm_val_dim > 0u) {
+				if (dn_chunk_scratch_wanted()) {
 					const size_t kd = cfg_.ssm_key_dim;
 					const size_t vd = cfg_.ssm_val_dim;
 					const size_t hc = static_cast<size_t>(cap) * vh;
