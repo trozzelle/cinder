@@ -88,11 +88,11 @@ void test_scratch_bytes()
 	/* Linear in tokens. */
 	CHECK(deltanet_chunk_scratch_bytes(256u, 8u, 64u, 64u) == 2ull * deltanet_chunk_scratch_bytes(128u, 8u, 64u, 64u),
 	      "linear in max_tokens");
-	/* 64-bit overflow safety: every 32-bit factor at its max must not wrap. */
-	const uint64_t big = deltanet_chunk_scratch_bytes(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFu, 0xFFFFu);
-	const uint64_t exp_per = (3ull * 0xFFFFu + 2ull * 0xFFFFu + 1ull) * 4ull;
-	CHECK(big == 0xFFFFFFFFull * 0xFFFFFFFFull * exp_per, "no 32-bit wrap for large tokens*heads");
-	CHECK(deltanet_chunk_scratch_bytes(0x10000u, 0x10000u, 128u, 128u) > 0xFFFFFFFFull, "exceeds 4 GiB without wrap");
+	/* 64-bit arithmetic without 32-bit intermediate wraparound (exact in-range product > 4 GiB). */
+	const uint64_t big = deltanet_chunk_scratch_bytes(1u << 20, 1u << 10, 256u, 256u);
+	CHECK(big == (1ull << 30) * (3ull * 256ull + 2ull * 256ull + 1ull) * 4ull,
+	      "exact 64-bit product for large tokens*heads without 32-bit wrap");
+	CHECK(big > 0xFFFFFFFFull, "exceeds 4 GiB without wrap");
 }
 
 /* ---- Step-by-step recurrence oracle (identical math to backend_cpu.cpp) ---- */
