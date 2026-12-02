@@ -6,6 +6,7 @@
  */
 
 #include "model_store.h"
+#include "fp8_safetensors.h"
 #include "gguf.h"
 #include "json.h"
 #include "mlx_safetensors.h"
@@ -143,8 +144,17 @@ int open_model_store(const std::string &path,
 		const std::string dir = S_ISDIR(st.st_mode) ? path : hf_parent_dir(path);
 		std::string qmethod;
 		inspect_safetensors_quant_method(dir, qmethod);
+		if (qmethod == "fp8") {
+			auto store = std::make_unique<Fp8SafetensorsStore>();
+			int rc = store->open(path, err);
+			if (rc != 0)
+				return rc;
+			out = std::move(store);
+			return 0;
+		}
 		if (qmethod == "exl3" || qmethod == "exl2" ||
-		    qmethod == "awq" || qmethod == "gptq") {
+		    qmethod == "awq" || qmethod == "gptq" ||
+		    qmethod == "compressed-tensors" || qmethod == "fbgemm_fp8") {
 			set_err(err, "unsupported safetensors quantization method '" + qmethod +
 				     "' in " + dir + " (format handler not registered)");
 			return -ENOTSUP;
