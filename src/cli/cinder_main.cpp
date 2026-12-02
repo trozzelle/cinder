@@ -5,10 +5,14 @@
  * runtime binaries, libraries, and shaders relative to its installation prefix.
  */
 
+#include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_hipcc.h"
+#include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
+#include "cli/cinder_runtime.h"
+#include "cli/cinder_service.h"
 #include "json.h"
 
 #include <cerrno>
@@ -29,19 +33,27 @@ void print_usage()
 		"\n"
 		"Usage: cinder <command> [args...]\n"
 		"\n"
-		"Inference & Serving:\n"
-		"  serve  [MODEL] [flags...]     Start OpenAI-compatible HTTP/SSE server\n"
-		"  infer  [MODEL] [flags...]     Run single-shot / parity CLI inference\n"
+		"Inference & Chat:\n"
+		"  serve   [MODEL] [flags...]    Start OpenAI-compatible HTTP/SSE server\n"
+		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
+		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
 		"\n"
-		"Daemon & Diagnostics:\n"
-		"  daemon [flags...]             Run cinderd userspace GPU daemon in foreground\n"
-		"  status [flags...]             Show live GPU sensors, VRAM, DART & clients (alias: stat)\n"
-		"  doctor [--json]               Verify SIP, TinyGPU.app, R9700, cinderd, and prefix\n"
+		"Models:\n"
+		"  pull    <repo[@rev]> [...]    Download GGUF/MLX model from Hugging Face into cache\n"
+		"  models  [list|path|rm] [...]  Manage locally cached models\n"
+		"\n"
+		"Daemon, Services & Diagnostics:\n"
+		"  daemon  [flags...]            Run cinderd userspace GPU daemon in foreground\n"
+		"  status  [flags...]            Show live GPU sensors, VRAM, DART & clients (alias: stat)\n"
+		"  doctor  [--json]              Verify SIP, TinyGPU.app, R9700, cinderd, and prefix\n"
+		"  service <install|status|...>  Manage macOS launchd LaunchAgents\n"
+		"  logs    [service] [-n N] [-f] View LaunchAgent logs under ~/Library/Logs/Cinder\n"
 		"\n"
 		"Compatibility Runtimes & Tooling:\n"
-		"  exec   <vulkan|hip|hsa|loom> -- <cmd...>\n"
+		"  runtime <list|install|remove> Manage optional GPU runtimes (hip, hsa, radv, ...)\n"
+		"  exec    <vulkan|hip|hsa|loom> -- <cmd...>\n"
 		"                                Run an external command with Cinder GPU runtime env\n"
-		"  hipcc  [args...]              Compile gfx1201 HSACO kernels via LLVM + ROCm sysroot\n"
+		"  hipcc   [args...]             Compile gfx1201 HSACO kernels via LLVM + ROCm sysroot\n"
 		"  version [--json]              Print version, install prefix, and installed runtimes\n"
 		"\n"
 		"Run `cinder <command> --help` for command-specific options.\n");
@@ -106,17 +118,47 @@ void export_engine_env(const InstallPaths &paths)
 	}
 }
 
-/* Convert an optional leading positional MODEL arg into `--model MODEL`. */
-std::vector<std::string> normalize_model_positional(const std::vector<std::string> &args)
+/* Convert optional leading positional MODEL arg into `--model MODEL` and
+ * resolve cached model IDs (e.g., owner/repo:Q4_K_M) into local paths. */
+std::vector<std::string> normalize_and_resolve_model_args(const std::vector<std::string> &args)
 {
-	if (args.empty() || args[0].empty() || args[0][0] == '-')
-		return args;
 	std::vector<std::string> out;
 	out.reserve(args.size() + 1u);
-	out.push_back("--model");
-	out.push_back(args[0]);
-	for (size_t i = 1u; i < args.size(); ++i)
+	size_t start = 0u;
+	if (!args.empty() && !args[0].empty() && args[0][0] != '-') {
+		out.push_back("--model");
+		out.push_back(args[0]);
+		start = 1u;
+	}
+	for (size_t i = start; i < args.size(); ++i)
 		out.push_back(args[i]);
+
+	const std::string models_dir = default_models_dir();
+	for (size_t i = 0u; i < out.size(); ++i) {
+		if (out[i] == "--")
+			break;
+		if ((out[i] == "--model" || out[i] == "--draft-model" || out[i] == "--mtp-model") && i + 1u < out.size()) {
+			const std::string resolved = resolve_model_arg(out[i + 1u], models_dir);
+			if (!resolved.empty())
+				out[i + 1u] = resolved;
+			++i;
+		} else if (out[i].rfind("--model=", 0u) == 0u) {
+			const std::string val = out[i].substr(8u);
+			const std::string resolved = resolve_model_arg(val, models_dir);
+			if (!resolved.empty())
+				out[i] = "--model=" + resolved;
+		} else if (out[i].rfind("--draft-model=", 0u) == 0u) {
+			const std::string val = out[i].substr(14u);
+			const std::string resolved = resolve_model_arg(val, models_dir);
+			if (!resolved.empty())
+				out[i] = "--draft-model=" + resolved;
+		} else if (out[i].rfind("--mtp-model=", 0u) == 0u) {
+			const std::string val = out[i].substr(12u);
+			const std::string resolved = resolve_model_arg(val, models_dir);
+			if (!resolved.empty())
+				out[i] = "--mtp-model=" + resolved;
+		}
+	}
 	return out;
 }
 
@@ -173,7 +215,7 @@ int cmd_engine_passthrough(const InstallPaths &paths,
 			   const char *bin_name,
 			   const std::vector<std::string> &raw_args)
 {
-	const std::vector<std::string> args = normalize_model_positional(raw_args);
+	const std::vector<std::string> args = normalize_and_resolve_model_args(raw_args);
 	if (!args_request_help(args) && engine_args_require_hip(args)) {
 		const std::string sock = default_socket_path();
 		int rc = probe_cinderd(sock);
@@ -255,15 +297,19 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 			::setenv("DYLD_LIBRARY_PATH", dir.c_str(), 1);
 		}
 	} else if (runtime == "loom") {
-		/* CINDER_SOCKET already exported; prepend libexec_dir so loom-serve/amdf-info resolve directly */
-		std::string new_path = paths.libexec_dir;
-		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0')
-			new_path += std::string(":") + cur;
-		::setenv("PATH", new_path.c_str(), 1);
+		/* CINDER_SOCKET and libexec_dir PATH exported below for loom-serve/amdf-info */
 	} else {
 		std::fprintf(stderr, "cinder exec: unknown runtime '%s' (expected vulkan|hip|hsa|loom)\n",
 			     runtime.c_str());
 		return 2;
+	}
+
+	/* Prepend libexec_dir to PATH so bundled tools (hrx-info, llama-bench, loom-serve, amdf-info) resolve by name. */
+	if (!paths.libexec_dir.empty()) {
+		std::string new_path = paths.libexec_dir;
+		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0')
+			new_path += std::string(":") + cur;
+		::setenv("PATH", new_path.c_str(), 1);
 	}
 
 	std::vector<char *> cargv;
@@ -318,10 +364,41 @@ int main(int argc, char **argv)
 	}
 	if (cmd == "serve")
 		return cmd_engine_passthrough(paths, "cinder-serve", sub_args);
+	if (cmd == "chat")
+		return cmd_chat(paths, sub_args);
 	if (cmd == "infer")
 		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
+	if (cmd == "pull")
+		return cmd_pull(paths, sub_args);
+	if (cmd == "models")
+		return cmd_models(paths, sub_args);
 	if (cmd == "doctor")
 		return cmd_doctor(paths, sub_args);
+	if (cmd == "service") {
+		if (!sub_args.empty() && sub_args[0] == "install") {
+			const std::string models_dir = default_models_dir();
+			for (size_t i = 1u; i < sub_args.size(); ++i) {
+				if (sub_args[i] == "--")
+					break;
+				if (sub_args[i] == "--model" && i + 1u < sub_args.size()) {
+					const std::string resolved = resolve_model_arg(sub_args[i + 1u], models_dir);
+					if (!resolved.empty())
+						sub_args[i + 1u] = resolved;
+					++i;
+				} else if (sub_args[i].rfind("--model=", 0u) == 0u) {
+					const std::string val = sub_args[i].substr(8u);
+					const std::string resolved = resolve_model_arg(val, models_dir);
+					if (!resolved.empty())
+						sub_args[i] = "--model=" + resolved;
+				}
+			}
+		}
+		return cmd_service(paths, sub_args);
+	}
+	if (cmd == "logs")
+		return cmd_logs(paths, sub_args);
+	if (cmd == "runtime")
+		return cmd_runtime(paths, sub_args);
 	if (cmd == "exec")
 		return cmd_exec(paths, sub_args);
 	if (cmd == "hipcc")

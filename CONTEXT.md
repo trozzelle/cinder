@@ -118,6 +118,16 @@ _Avoid_: GPU monitor, metrics tool
 The zero-dependency Python collector (`tools/cinder_dock_agent.py`) that aggregates macOS host stats, `cinderd` GPU telemetry, and `loom-serve` or `cinder-serve` `/v1/status` + `/metrics` into Negent Console v1 metrics with bounded mDNS failover.
 _Avoid_: Dashboard service, metrics daemon
 
+### Unified CLI & Packaging
+
+**`cinder` CLI**:
+The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `status`/`stat`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, and `version`, and enforces mode-aware fail-fast `cinderd` checks (allowing `single-metal`/`single-cpu` without `cinderd`).
+_Avoid_: Wrapper script, shell launcher
+
+**Relocatable Install Prefix**:
+The self-contained directory tree (`~/.local/cinder` by default, staged by `scripts/install-prefix.sh` via `./install.sh`, `make install`, or `make dist`) containing `bin/cinder`, `libexec/cinder/`, `lib/` (with `@rpath`/`@loader_path`/`@executable_path` Mach-O relocation verified by `otool -L`), `share/cinder/` (`VERSION`, `install.json`, `r9700_ops.hsaco`, `rocm-sysroot/`), and `share/vulkan/icd.d/radeon_icd.json`.
+_Avoid_: Hardcoded build dir, global `/usr/local` install
+
 ## Invariants
 
 - Never modify, re-sign, or fork `TinyGPU.app`; keep SIP enabled on host Macs.
