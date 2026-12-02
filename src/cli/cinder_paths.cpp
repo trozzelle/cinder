@@ -57,7 +57,8 @@ bool path_exists_file(const std::string &p)
 
 bool path_exists_exec(const std::string &p)
 {
-	return !p.empty() && ::access(p.c_str(), X_OK) == 0;
+	struct stat st{};
+	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(p.c_str(), X_OK) == 0;
 }
 
 bool path_exists_dir(const std::string &p)
@@ -395,7 +396,7 @@ int save_install_manifest(const std::string &path, const InstallManifest &m, std
 	}
 	root["runtimes"] = std::move(rts);
 
-	const std::string tmp = path + ".tmp";
+	const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
 	{
 		std::ofstream ofs(tmp, std::ios::out | std::ios::trunc);
 		if (!ofs.is_open()) {

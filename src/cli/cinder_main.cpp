@@ -90,17 +90,17 @@ std::string extract_socket_arg(const std::vector<std::string> &args)
 
 void export_engine_env(const InstallPaths &paths)
 {
-	if (!std::getenv("CINDER_HIP_LIB")) {
+	if (const char *env = std::getenv("CINDER_HIP_LIB"); !env || env[0] == '\0') {
 		std::string hip = find_hip_library(paths);
 		if (!hip.empty())
 			::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
 	}
-	if (!std::getenv("CINDER_HSACO")) {
+	if (const char *env = std::getenv("CINDER_HSACO"); !env || env[0] == '\0') {
 		std::string hsaco = find_hsaco_file(paths);
 		if (!hsaco.empty())
 			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
 	}
-	if (!std::getenv("CINDER_SOCKET")) {
+	if (const char *env = std::getenv("CINDER_SOCKET"); !env || env[0] == '\0') {
 		std::string sock = default_socket_path();
 		::setenv("CINDER_SOCKET", sock.c_str(), 1);
 	}
@@ -197,6 +197,12 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 	size_t cmd_idx = 1u;
 	if (cmd_idx < args.size() && args[cmd_idx] == "--")
 		++cmd_idx;
+	if (runtime != "vulkan" && runtime != "radv" &&
+	    runtime != "hip" && runtime != "hsa" && runtime != "loom") {
+		std::fprintf(stderr, "cinder exec: unknown runtime '%s' (expected vulkan|hip|hsa|loom)\n",
+			     runtime.c_str());
+		return 2;
+	}
 	if (cmd_idx >= args.size()) {
 		std::fprintf(stderr, "cinder exec: missing command after '%s'\n", runtime.c_str());
 		return 2;

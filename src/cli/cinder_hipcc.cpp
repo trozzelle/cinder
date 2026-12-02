@@ -16,7 +16,8 @@ namespace {
 
 bool default_is_exec(const std::string &p)
 {
-	return !p.empty() && ::access(p.c_str(), X_OK) == 0;
+	struct stat st{};
+	return !p.empty() && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && ::access(p.c_str(), X_OK) == 0;
 }
 
 bool default_file_exists(const std::string &p)

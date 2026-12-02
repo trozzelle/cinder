@@ -253,6 +253,60 @@ void test_doctor_all_pass_and_failures()
 	assert(cinder::json_parse(bad_json, parsed_bad) == 0);
 	assert(parsed_bad.find("ok")->as_bool() == false);
 
+	/* Case 3: another dext is activated enabled while TinyGPU dext is pending approval (no false positive) */
+	DoctorProbes multiline_probes = ok_probes;
+	multiline_probes.run_cmd = [](const std::vector<std::string> &argv, std::string &out) {
+		if (argv[0] == "/usr/bin/csrutil") {
+			out = "System Integrity Protection status: enabled.\n";
+			return 0;
+		}
+		if (argv[0] == "/usr/bin/codesign") {
+			out = "TeamIdentifier=9YG3G8543N\n";
+			return 0;
+		}
+		if (argv[0] == "/usr/bin/systemextensionsctl") {
+			out = "ABCDE12345 com.example.other.driver (1.0/1) [activated enabled]\n"
+			      "9YG3G8543N org.tinygrad.tinygpu.driver2 (1.0/1) [activated waiting for user]\n";
+			return 0;
+		}
+		if (argv[0] == "/usr/sbin/ioreg") {
+			out = "\"compatible\" = <\"pci1002,7551\">\n";
+			return 0;
+		}
+		return 1;
+	};
+	auto ml_checks = run_doctor_checks(paths, "/tmp/cinderd.sock", multiline_probes);
+	assert(ml_checks[1].name == "tinygpu_app" && ml_checks[1].status == CheckStatus::Warn);
+	assert(ml_checks[1].detail.find("not activated") != std::string::npos);
+
+	/* Case 4: codesign --verify fails even if -dv reports TeamIdentifier */
+	DoctorProbes verify_fail_probes = ok_probes;
+	verify_fail_probes.run_cmd = [](const std::vector<std::string> &argv, std::string &out) {
+		if (argv[0] == "/usr/bin/csrutil") {
+			out = "System Integrity Protection status: enabled.\n";
+			return 0;
+		}
+		if (argv[0] == "/usr/bin/codesign") {
+			if (argv.size() >= 2u && argv[1] == "--verify") {
+				out = "a sealed resource is missing or invalid\n";
+				return 1;
+			}
+			out = "TeamIdentifier=9YG3G8543N\n";
+			return 0;
+		}
+		if (argv[0] == "/usr/bin/systemextensionsctl") {
+			out = "9YG3G8543N org.tinygrad.tinygpu.driver2 (1.0/1) [activated enabled]\n";
+			return 0;
+		}
+		if (argv[0] == "/usr/sbin/ioreg") {
+			out = "\"compatible\" = <\"pci1002,7551\">\n";
+			return 0;
+		}
+		return 1;
+	};
+	auto vf_checks = run_doctor_checks(paths, "/tmp/cinderd.sock", verify_fail_probes);
+	assert(vf_checks[1].name == "tinygpu_app" && vf_checks[1].status == CheckStatus::Warn);
+
 	std::printf("  [PASS] cinder doctor diagnostics & JSON output\n");
 }
 
@@ -308,6 +362,12 @@ void test_hipcc_plan()
 	HipccPlan missing;
 	assert(build_hipcc_plan(paths, {"--genco"}, missing, err,
 				[](const std::string &) { return false; }, mock_file) == -ENOENT);
+
+	/* Directory path in CINDER_CLANG must not pass default_is_exec */
+	::setenv("CINDER_CLANG", "/tmp", 1);
+	HipccPlan dir_clang;
+	assert(build_hipcc_plan(paths, {"--genco"}, dir_clang, err, nullptr, mock_file) == -ENOENT);
+	::unsetenv("CINDER_CLANG");
 
 	std::printf("  [PASS] cinder hipcc plan & flag translation\n");
 }

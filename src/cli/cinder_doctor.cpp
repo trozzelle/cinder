@@ -76,9 +76,16 @@ int default_run_cmd(const std::vector<std::string> &argv, std::string &out)
 
 	::close(pipefd[1]);
 	char buf[4096];
-	ssize_t n = 0;
-	while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
-		out.append(buf, static_cast<size_t>(n));
+	while (true) {
+		ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+		if (n > 0) {
+			out.append(buf, static_cast<size_t>(n));
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			break;
+		}
+	}
 	::close(pipefd[0]);
 
 	int status = 0;
@@ -174,22 +181,37 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 			c.detail = "/Applications/TinyGPU.app is not installed";
 			c.fix    = "Run ./install.sh to install stock Apple-signed TinyGPU.app";
 		} else {
+			std::string verify_out;
+			int verify_rc = probes.run_cmd
+						? probes.run_cmd({"/usr/bin/codesign", "--verify", "--deep", "--strict",
+								  "/Applications/TinyGPU.app"},
+								 verify_out)
+						: -1;
 			std::string sig_out;
 			int sig_rc = probes.run_cmd
 					     ? probes.run_cmd({"/usr/bin/codesign", "-dv", "--verbose=2",
 							       "/Applications/TinyGPU.app"},
 							      sig_out)
 					     : -1;
-			const bool team_ok = (sig_rc == 0 && sig_out.find("9YG3G8543N") != std::string::npos);
+			const bool team_ok =
+				(verify_rc == 0 && sig_rc == 0 && sig_out.find("TeamIdentifier=9YG3G8543N") != std::string::npos);
 
 			std::string ext_out;
 			int ext_rc = probes.run_cmd
 					     ? probes.run_cmd({"/usr/bin/systemextensionsctl", "list"}, ext_out)
 					     : -1;
-			const bool dext_active =
-				(ext_rc == 0 &&
-				 ext_out.find("org.tinygrad.tinygpu.driver2") != std::string::npos &&
-				 ext_out.find("activated enabled") != std::string::npos);
+			bool dext_active = false;
+			if (ext_rc == 0) {
+				std::istringstream iss(ext_out);
+				std::string line;
+				while (std::getline(iss, line)) {
+					if (line.find("org.tinygrad.tinygpu.driver2") != std::string::npos &&
+					    line.find("activated enabled") != std::string::npos) {
+						dext_active = true;
+						break;
+					}
+				}
+			}
 
 			if (!team_ok) {
 				c.status = CheckStatus::Warn;
@@ -251,6 +273,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 			c.status = CheckStatus::Pass;
 			std::ostringstream oss;
 			oss << "Running on " << sock_path;
+			resp.product_name[sizeof(resp.product_name) - 1u] = '\0';
 			if (resp.product_name[0] != '\0')
 				oss << " (" << resp.product_name << ")";
 			if (resp.sensor_valid_mask & CINDER_SENSOR_TEMP_VALID) {
