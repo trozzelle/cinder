@@ -4683,13 +4683,11 @@ private:
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 
-		/* Token-grouped matrix-core path for prefill-sized batches; per-token kernels otherwise. */
-		if (use_grouped_moe(lw, n_tokens, gate_w)) {
-			const int grc = run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
-			if (grc != -ENOTSUP)
-				return grc;
-			/* No grouped kernel for this weight pair (e.g. mixed gate / up types): per-token below. */
-		}
+		/* Token-grouped matrix-core path for prefill-sized batches; per-token kernels otherwise. The
+		 * per-layer veto runs before any sort / gather launch, so a layer the grouped kernels cannot
+		 * serve (e.g. mixed gate / up types) goes straight to the per-token kernels below. */
+		if (use_grouped_moe(lw, n_tokens))
+			return run_moe_grouped_experts(lw, n_tokens, out_buf, gate_w, up_w);
 
 		/* 1. Fused gate + up + SwiGLU for active local experts */
 		int rc = quant_registry_.launch_moe_gate_up(
@@ -4711,8 +4709,9 @@ private:
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return false;
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
-		return quant_registry_.supports_grouped_moe(gate_w.format) &&
-		       quant_registry_.supports_grouped_moe(lw.ffn_down_exps.format);
+		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+		return quant_registry_.supports_grouped_moe_layer(gate_w, up_w, lw.moe_fused_gate_up,
+								  lw.ffn_down_exps);
 	}
 
 	/* True when prefill-sized MoE batches can use the token-grouped kernels (scratch is provisioned). */
@@ -4733,7 +4732,7 @@ private:
 		return mtp_.loaded && moe_layer_supports_grouped(mtp_.layer);
 	}
 
-	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens, const HipExpertWeight &gate_w) const
+	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
 		const uint32_t n_local = lw.exp_end - lw.exp_start;
 		return n_tokens >= kMoeGroupMinTokens && n_local <= kMoeGroupMaxLocalExperts &&
@@ -4741,8 +4740,7 @@ private:
 		       moe_tile_map_buf_ != nullptr && n_local <= moe_group_n_local_ &&
 		       static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used <=
 			       std::numeric_limits<uint32_t>::max() &&
-		       quant_registry_.supports_grouped_moe(gate_w.format) &&
-		       quant_registry_.supports_grouped_moe(lw.ffn_down_exps.format);
+		       moe_layer_supports_grouped(lw);
 	}
 
 	/*
@@ -4750,7 +4748,8 @@ private:
 	 *   moe_group_tokens -> moe_gather_sorted_x -> grouped gate/up SwiGLU -> grouped down ->
 	 *   moe_ungroup_weighted_reduce
 	 * The grouped GEMM grids are bounded by moe_max_group_tiles(); kernels past the device-side
-	 * tile_count exit immediately. Returns -ENOTSUP when the weights have no grouped kernel.
+	 * tile_count exit immediately. Callers gate on use_grouped_moe(), which includes the per-layer
+	 * veto, so no launch happens for a layer the grouped kernels cannot serve.
 	 */
 	int run_moe_grouped_experts(const HipLayerWeights &lw,
 				    uint32_t               n_tokens,

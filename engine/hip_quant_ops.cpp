@@ -353,7 +353,8 @@ int ggml_launch_matmul(const void *state,
 	const MatmulRoute route = route_matmul(lc, n_tokens);
 	if (route == MatmulRoute::Unsupported)
 		return -ENOTSUP;
-	const bool    use_wmma = (route == MatmulRoute::Wmma);
+	/* F32 weights keep the exact FP32 scalar kernel (e.g. the MoE router): the matrix cores run f16. */
+	const bool    use_wmma = (route == MatmulRoute::Wmma) && (w.type != GgmlType::F32);
 	const int     ti       = ggml_type_index(w.type);
 	hipFunction_t fn       = use_wmma ? ((ti >= 0) ? st.fn_matmul_wmma[ti] : nullptr)
 					  : ggml_matmul_fn(st, w.type);
@@ -562,6 +563,31 @@ int ggml_launch_moe_grouped_down(const void *state,
 		&d_ff_exp, &d_model, &drb, &dstr
 	};
 	return lc.launch_kernel(lc.ctx, fn, wmma_tiles(d_model), max_tiles, 1u, 128u, 1u, 1u, 0u, params);
+}
+
+/*
+ * Per-layer grouped-MoE gate for GGML experts: the same checks ggml_launch_moe_grouped_gate_up /
+ * _down apply (pure RowMajor single-plane weights, one gate / up type, loaded kernels), so the
+ * backend can reject a layer before it sorts and gathers any rows.
+ */
+bool ggml_supports_grouped_moe_layer(const void *state,
+				     const HipExpertWeight &gate,
+				     const HipExpertWeight &up,
+				     bool fused_gate_up,
+				     const HipExpertWeight &down)
+{
+	const auto &st = *static_cast<const GgmlHipState *>(state);
+	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
+	for (const HipExpertWeight *w : {&gate, &u_ref, &down}) {
+		if (w->n_planes != 1u || w->plane_layouts[0] != PlaneLayout::RowMajor ||
+		    !w->valid() || !ggml_type_is_pure(w->type))
+			return false;
+	}
+	if (gate.type != u_ref.type)
+		return false;
+	const int gi = ggml_type_index(gate.type);
+	const int di = ggml_type_index(down.type);
+	return gi >= 0 && di >= 0 && st.fn_moe_gu_wmma[gi] && st.fn_moe_dn_wmma[di];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1159,6 +1185,37 @@ int mlx_launch_moe_grouped_down(const void *state,
 	return lc.launch_kernel(lc.ctx, fn, wmma_tiles(d_model), max_tiles, 1u, 128u, 1u, 1u, 0u, params);
 }
 
+/*
+ * Per-layer grouped-MoE gate for MLX experts: gate / up share one (bits, group_size) variant,
+ * every projection is a valid 3-plane RowMajor bundle for its own shape, and the matching grouped
+ * kernels are loaded. Mirrors mlx_launch_moe_grouped_gate_up / _down.
+ */
+bool mlx_supports_grouped_moe_layer(const void *state,
+				    const HipExpertWeight &gate,
+				    const HipExpertWeight &up,
+				    bool fused_gate_up,
+				    const HipExpertWeight &down)
+{
+	const auto &st = *static_cast<const MlxHipState *>(state);
+	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
+	if (u_ref.K != gate.K || u_ref.R != gate.R)
+		return false;
+	for (const HipExpertWeight *w : {&gate, &u_ref, &down}) {
+		if (!w->valid() ||
+		    w->plane_layouts[0] != PlaneLayout::RowMajor ||
+		    w->plane_layouts[1] != PlaneLayout::RowMajor ||
+		    w->plane_layouts[2] != PlaneLayout::RowMajor ||
+		    !mlx_planes_valid(w->n_planes, w->bits, w->group_size, w->K, w->R,
+				      w->plane_dtypes, w->row_bytes, w->expert_stride))
+			return false;
+	}
+	if (gate.bits != u_ref.bits || gate.group_size != u_ref.group_size)
+		return false;
+	const int gv = mlx_variant_index(gate.bits, gate.group_size);
+	const int dv = mlx_variant_index(down.bits, down.group_size);
+	return gv >= 0 && dv >= 0 && st.fn_moe_gu_wmma[gv] && st.fn_moe_dn_wmma[dv];
+}
+
 /* -------------------------------------------------------------------------- */
 /* Built-in HIP handler 3: WeightFormat::Fp8Block2D (native 2-plane FP8)      */
 /* -------------------------------------------------------------------------- */
@@ -1180,16 +1237,32 @@ struct Fp8HipState {
 };
 
 /*
- * The native FP8 x FP8 matrix-core kernels fold the weight scale per 16-row output strip and per
- * scale block of K, so Tiled2D layouts take them only when tile_r, tile_k and the row phase are
- * 16-aligned. Every other legal layout (including an unaligned tile_row_phase) uses the f16
- * decode fallback; InputVec / OutputVec scales are always eligible.
+ * The native FP8 x FP8 matrix-core kernels fold the weight scale once per activation scale block
+ * of K, taking block_k = tile_k for Tiled2D scales. A block must hold whole 16-wide K steps, so a
+ * Tiled2D scale takes the native kernels only when tile_k is a multiple of 16. The per-column
+ * scale is resolved per absolute weight row (fused up half and tile_row_phase included), so tile_r
+ * and the row phase never matter. Every other legal layout uses the f16 decode fallback;
+ * InputVec / OutputVec scales are always eligible.
  */
-bool fp8_wmma_native_ok(uint32_t scale_layout, uint32_t tile_r, uint32_t tile_k, uint32_t row_phase)
+bool fp8_wmma_native_ok(uint32_t scale_layout, uint32_t tile_k)
 {
 	constexpr uint32_t kScaleTiled2D = 2u;
-	return scale_layout != kScaleTiled2D ||
-	       ((tile_r % 16u) == 0u && (tile_k % 16u) == 0u && (row_phase % 16u) == 0u);
+	return scale_layout != kScaleTiled2D || (tile_k % 16u) == 0u;
+}
+
+/* Grouped gate/up kernel for a gate / up scale pair (native only when both operands are eligible). */
+hipFunction_t fp8_grouped_gate_up_fn(const Fp8HipState &st,
+				     uint32_t g_scale_layout, uint32_t g_tile_k,
+				     uint32_t u_scale_layout, uint32_t u_tile_k)
+{
+	return (fp8_wmma_native_ok(g_scale_layout, g_tile_k) &&
+		fp8_wmma_native_ok(u_scale_layout, u_tile_k))
+		       ? st.fn_moe_gu_wmma_fp8 : st.fn_moe_gu_wmma_f16;
+}
+
+hipFunction_t fp8_grouped_down_fn(const Fp8HipState &st, uint32_t scale_layout, uint32_t tile_k)
+{
+	return fp8_wmma_native_ok(scale_layout, tile_k) ? st.fn_moe_dn_wmma_fp8 : st.fn_moe_dn_wmma_f16;
 }
 
 int fp8_hip_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
@@ -1500,7 +1573,7 @@ int fp8_hip_launch_matmul(const void *state,
 	const bool    use_wmma = (route == MatmulRoute::Wmma);
 	const bool    use_gemv = !use_wmma && (n_tokens == 1u);
 	hipFunction_t fn       = use_wmma
-				 ? (fp8_wmma_native_ok(scale_layout, tile_r, tile_k, w.tile_row_phase[1])
+				 ? (fp8_wmma_native_ok(scale_layout, tile_k)
 				    ? st.fn_gemm_wmma_fp8 : st.fn_gemm_wmma_f16)
 				 : (use_gemv ? st.fn_gemv : st.fn_gemm);
 	if (!fn)
@@ -1695,11 +1768,7 @@ int fp8_hip_launch_moe_grouped_gate_up(const void *state,
 			      u_scale_layout, u_tile_r, u_tile_k, u_scale_row_elems))
 		return -EINVAL;
 
-	/* The up half of a fused tensor starts d_ff_exp rows in: that offset is its effective row phase. */
-	const bool native = fp8_wmma_native_ok(g_scale_layout, g_tile_r, g_tile_k, 0u) &&
-			    fp8_wmma_native_ok(u_scale_layout, u_tile_r, u_tile_k,
-					       fused_gate_up ? d_ff_exp : 0u);
-	hipFunction_t fn = native ? st.fn_moe_gu_wmma_fp8 : st.fn_moe_gu_wmma_f16;
+	hipFunction_t fn = fp8_grouped_gate_up_fn(st, g_scale_layout, g_tile_k, u_scale_layout, u_tile_k);
 	if (!fn)
 		return -EINVAL;
 
@@ -1755,8 +1824,7 @@ int fp8_hip_launch_moe_grouped_down(const void *state,
 			      scale_layout, tile_r, tile_k, scale_row_elems))
 		return -EINVAL;
 
-	hipFunction_t fn = fp8_wmma_native_ok(scale_layout, tile_r, tile_k, 0u)
-			   ? st.fn_moe_dn_wmma_fp8 : st.fn_moe_dn_wmma_f16;
+	hipFunction_t fn = fp8_grouped_down_fn(st, scale_layout, tile_k);
 	if (!fn)
 		return -EINVAL;
 
@@ -1776,6 +1844,42 @@ int fp8_hip_launch_moe_grouped_down(const void *state,
 	return lc.launch_kernel(lc.ctx, fn, wmma_tiles(d_model), max_tiles, 1u, 128u, 1u, 1u, 0u, params);
 }
 
+/*
+ * Per-layer grouped-MoE gate for FP8 experts: gate / up / down are valid 2-plane bundles for their
+ * own shape and the kernel the launch would pick is loaded. Mirrors fp8_hip_launch_moe_grouped_*.
+ */
+bool fp8_hip_supports_grouped_moe_layer(const void *state,
+					const HipExpertWeight &gate,
+					const HipExpertWeight &up,
+					bool fused_gate_up,
+					const HipExpertWeight &down)
+{
+	const auto &st = *static_cast<const Fp8HipState *>(state);
+	const HipExpertWeight &u_ref = fused_gate_up ? gate : up;
+	if (!gate.valid() || !u_ref.valid() || !down.valid() ||
+	    u_ref.K != gate.K || u_ref.R != gate.R)
+		return false;
+
+	uint32_t g_scale_layout = 0u, g_tile_r = 0u, g_tile_k = 0u, g_scale_row_elems = 0u;
+	uint32_t u_scale_layout = 0u, u_tile_r = 0u, u_tile_k = 0u, u_scale_row_elems = 0u;
+	uint32_t d_scale_layout = 0u, d_tile_r = 0u, d_tile_k = 0u, d_scale_row_elems = 0u;
+	if (!fp8_planes_valid(gate.type, gate.n_planes, gate.bits, gate.K, gate.R,
+			      gate.plane_dtypes, gate.plane_layouts, gate.row_bytes,
+			      gate.tile_r, gate.tile_k, nullptr, gate.expert_stride,
+			      g_scale_layout, g_tile_r, g_tile_k, g_scale_row_elems) ||
+	    !fp8_planes_valid(u_ref.type, u_ref.n_planes, u_ref.bits, u_ref.K, u_ref.R,
+			      u_ref.plane_dtypes, u_ref.plane_layouts, u_ref.row_bytes,
+			      u_ref.tile_r, u_ref.tile_k, nullptr, u_ref.expert_stride,
+			      u_scale_layout, u_tile_r, u_tile_k, u_scale_row_elems) ||
+	    !fp8_planes_valid(down.type, down.n_planes, down.bits, down.K, down.R,
+			      down.plane_dtypes, down.plane_layouts, down.row_bytes,
+			      down.tile_r, down.tile_k, nullptr, down.expert_stride,
+			      d_scale_layout, d_tile_r, d_tile_k, d_scale_row_elems))
+		return false;
+	return fp8_grouped_gate_up_fn(st, g_scale_layout, g_tile_k, u_scale_layout, u_tile_k) &&
+	       fp8_grouped_down_fn(st, d_scale_layout, d_tile_k);
+}
+
 const HipQuantOps kGgmlHipOps = {
 	WeightFormat::GgmlBlock,
 	"ggml_block",
@@ -1788,6 +1892,7 @@ const HipQuantOps kGgmlHipOps = {
 	&ggml_launch_moe_down,
 	&ggml_launch_moe_grouped_gate_up,
 	&ggml_launch_moe_grouped_down,
+	&ggml_supports_grouped_moe_layer,
 };
 
 const HipQuantOps kMlxHipOps = {
@@ -1802,6 +1907,7 @@ const HipQuantOps kMlxHipOps = {
 	&mlx_launch_moe_down,
 	&mlx_launch_moe_grouped_gate_up,
 	&mlx_launch_moe_grouped_down,
+	&mlx_supports_grouped_moe_layer,
 };
 
 const HipQuantOps kFp8HipOps = {
@@ -1816,6 +1922,7 @@ const HipQuantOps kFp8HipOps = {
 	&fp8_hip_launch_moe_down,
 	&fp8_hip_launch_moe_grouped_gate_up,
 	&fp8_hip_launch_moe_grouped_down,
+	&fp8_hip_supports_grouped_moe_layer,
 };
 
 } /* namespace */

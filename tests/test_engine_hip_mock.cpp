@@ -112,8 +112,9 @@ struct TempFile {
 	}
 };
 
-/* Minimal valid 2-layer Qwen3 GGUF builder with configurable head_dim for HipBackend tests */
-void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u)
+/* Minimal valid 2-layer Qwen3 GGUF builder with configurable head_dim for HipBackend tests; dense_type is the
+ * GGML type of the attention / FFN projection weights (norms and embeddings stay F32). */
+void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u, GgmlType dense_type = GgmlType::F32)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -142,12 +143,13 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u)
 		std::string name;
 		std::vector<uint64_t> dims;
 		size_t nbytes;
+		GgmlType type;
 	};
 	std::vector<TSpec> tensors;
-	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims, GgmlType type = GgmlType::F32) {
 		size_t n = 1;
 		for (uint64_t v : dims) n *= static_cast<size_t>(v);
-		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+		tensors.push_back(TSpec{name, std::move(dims), n * ggml_type_size(type), type});
 	};
 	add_t("token_embd.weight", {d, vocab});
 	add_t("output_norm.weight", {d});
@@ -155,13 +157,13 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u)
 		std::string p = "blk." + std::to_string(l) + ".";
 		add_t(p + "attn_norm.weight", {d});
 		add_t(p + "ffn_norm.weight", {d});
-		add_t(p + "attn_q.weight", {d, nh * hd});
-		add_t(p + "attn_k.weight", {d, nkv * hd});
-		add_t(p + "attn_v.weight", {d, nkv * hd});
-		add_t(p + "attn_output.weight", {nh * hd, d});
-		add_t(p + "ffn_gate.weight", {d, d_ff});
-		add_t(p + "ffn_up.weight", {d, d_ff});
-		add_t(p + "ffn_down.weight", {d_ff, d});
+		add_t(p + "attn_q.weight", {d, nh * hd}, dense_type);
+		add_t(p + "attn_k.weight", {d, nkv * hd}, dense_type);
+		add_t(p + "attn_v.weight", {d, nkv * hd}, dense_type);
+		add_t(p + "attn_output.weight", {nh * hd, d}, dense_type);
+		add_t(p + "ffn_gate.weight", {d, d_ff}, dense_type);
+		add_t(p + "ffn_up.weight", {d, d_ff}, dense_type);
+		add_t(p + "ffn_down.weight", {d_ff, d}, dense_type);
 	}
 
 	push_pod(static_cast<uint32_t>(0x46554747u));
@@ -182,7 +184,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u)
 		push_str(t.name);
 		push_pod(static_cast<uint32_t>(t.dims.size()));
 		for (uint64_t dim : t.dims) push_pod(dim);
-		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint32_t>(t.type));
 		push_pod(static_cast<uint64_t>(rel));
 		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
 	}
@@ -3598,6 +3600,10 @@ void test_hip_wmma_registry()
 			ok = ok && r.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), *e, wmma_ptr(0x6000u),
 							     wmma_ptr(0x7000u), wmma_ptr(0x9000u), 4u, 256u, 256u) < 0;
 		}
+		/* The per-layer veto needs loaded kernels too: an unloaded registry accepts no layer */
+		ok = ok && !r.supports_grouped_moe_layer(gg, gg, false, gg) &&
+		     !r.supports_grouped_moe_layer(mg, mg, false, mg) &&
+		     !r.supports_grouped_moe_layer(fg, fg, false, fg);
 		return ok && cap.launches.empty();
 	};
 
@@ -3624,7 +3630,8 @@ void test_hip_wmma_registry()
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == 117u);
 
-	/* 3. GGML dense routing: n_tokens < 8 stays scalar, n_tokens >= 8 takes the 64x64 WMMA kernel */
+	/* 3. GGML dense routing: n_tokens < 8 stays scalar, n_tokens >= 8 takes the 64x64 WMMA kernel; F32 weights
+	 *    (e.g. the MoE router) always keep the exact FP32 scalar kernel */
 	{
 		const uint32_t K = 256u, R = 130u;
 		cap.sig = kSigGgmlDense;
@@ -3633,7 +3640,7 @@ void test_hip_wmma_registry()
 			const uint64_t    rb          = w.row_bytes[0];
 			const std::string scalar_name = std::string("matmul_") + c.tag;
 			for (uint32_t n : {1u, 7u, 8u, 64u, 65u}) {
-				const bool wmma = n >= kWmmaMinTokens;
+				const bool wmma = n >= kWmmaMinTokens && c.type != GgmlType::F32;
 				cap.launches.clear();
 				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
 				CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
@@ -3649,8 +3656,10 @@ void test_hip_wmma_registry()
 			CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
 						 {0xA000u, 0x1000u, dummy_p, 0xC000u, 64u, K, R, rb, 0u}));
 			cap.launches.clear();
+			const bool f32 = (c.type == GgmlType::F32);
 			CHECK(reg.launch_matmul(with_path(MatmulPath::Wmma), x_ptr, 8u, w, nullptr, y_ptr) == 0);
-			CHECK(wmma_expect_launch(cap, scalar_name + "_wmma", (R + 63u) / 64u, 1u, 128u,
+			CHECK(wmma_expect_launch(cap, f32 ? scalar_name : scalar_name + "_wmma",
+						 f32 ? (R + 3u) / 4u : (R + 63u) / 64u, 1u, 128u,
 						 {0xA000u, 0x1000u, dummy_p, 0xC000u, 8u, K, R, rb, 0u}));
 			cap.launches.clear();
 			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
@@ -3702,11 +3711,11 @@ void test_hip_wmma_registry()
 		};
 		static const Fp8Case kCases[] = {
 			{PlaneLayout::Tiled2D,   128u, 128u,  0u, true },  /* aligned [128, 128] scale tiles */
-			{PlaneLayout::Tiled2D,   128u, 128u, 13u, false},  /* unaligned tile_row_phase */
+			{PlaneLayout::Tiled2D,   128u, 128u, 13u, true },  /* tile_row_phase is resolved per row */
 			{PlaneLayout::Tiled2D,    64u,  64u, 16u, true },
 			{PlaneLayout::Tiled2D,    64u,  64u, 32u, true },
 			{PlaneLayout::Tiled2D,    16u,  16u,  0u, true },
-			{PlaneLayout::Tiled2D,    24u,  64u,  0u, false},  /* tile_r not a multiple of 16 */
+			{PlaneLayout::Tiled2D,    24u,  64u,  0u, true },  /* tile_r need not be a multiple of 16 */
 			{PlaneLayout::Tiled2D,    64u,  40u,  0u, false},  /* tile_k not a multiple of 16 */
 			{PlaneLayout::OutputVec,   1u,   1u,  0u, true },
 			{PlaneLayout::InputVec,    1u,   1u,  0u, true },
@@ -3871,7 +3880,7 @@ void test_hip_wmma_registry()
 		CHECK(cap.launches.empty());
 	}
 
-	/* 8. FP8 token-grouped MoE: native FP8 x FP8 vs f16 fallback selection (fused up half has phase d_ff) */
+	/* 8. FP8 token-grouped MoE: native FP8 x FP8 vs f16 fallback selection (native needs tile_k % 16 == 0 on Tiled2D) */
 	{
 		const uint32_t K = 128u, max_tiles = 6u;
 		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
@@ -3906,12 +3915,26 @@ void test_hip_wmma_registry()
 			const HipExpertWeight u = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::BF16, 1u, 1u, K, dff, 4u, 0x3000u);
 			CHECK(gu_launch_ok(g, u, false, dff, true, 64u, 64u, PlaneLayout::Tiled2D, 1u, 1u, PlaneLayout::OutputVec));
 		}
-		/* split: a gate scale tile_r that is not a multiple of 16 -> f16 fallback */
+		/* split: a gate scale tile_r that is not a multiple of 16 stays native (scales are resolved per row) */
 		{
 			const uint32_t dff = 64u;
 			const HipExpertWeight g = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 24u, 64u, K, dff, 4u, 0x2000u);
 			const HipExpertWeight u = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::F16, 1u, 1u, K, dff, 4u, 0x3000u);
-			CHECK(gu_launch_ok(g, u, false, dff, false, 24u, 64u, PlaneLayout::Tiled2D, 1u, 1u, PlaneLayout::InputVec));
+			CHECK(gu_launch_ok(g, u, false, dff, true, 24u, 64u, PlaneLayout::Tiled2D, 1u, 1u, PlaneLayout::InputVec));
+		}
+		/* split: a gate scale tile_k that is not a multiple of 16 -> f16 fallback */
+		{
+			const uint32_t dff = 64u;
+			const HipExpertWeight g = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 40u, K, dff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::F16, 1u, 1u, K, dff, 4u, 0x3000u);
+			CHECK(gu_launch_ok(g, u, false, dff, false, 64u, 40u, PlaneLayout::Tiled2D, 1u, 1u, PlaneLayout::InputVec));
+		}
+		/* split: only the up scale tile_k is misaligned -> f16 fallback for the pair */
+		{
+			const uint32_t dff = 64u;
+			const HipExpertWeight g = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, K, dff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 24u, K, dff, 4u, 0x3000u);
+			CHECK(gu_launch_ok(g, u, false, dff, false, 64u, 64u, PlaneLayout::Tiled2D, 64u, 24u, PlaneLayout::Tiled2D));
 		}
 		/* fused, d_ff = 64: the up half starts at a 16-aligned row -> native */
 		{
@@ -3919,20 +3942,20 @@ void test_hip_wmma_registry()
 			const HipExpertWeight gf = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::BF16, 64u, 64u, K, 2u * dff, 4u, 0x2000u);
 			CHECK(gu_launch_ok(gf, gf, true, dff, true, 64u, 64u, PlaneLayout::Tiled2D, 64u, 64u, PlaneLayout::Tiled2D));
 		}
-		/* fused, d_ff = 70: the up half starts at row 70 (not 16-aligned) -> f16 fallback */
+		/* fused, d_ff = 70: the up half starts at row 70, which is resolved per row -> still native */
 		{
 			const uint32_t dff = 70u;
 			const HipExpertWeight gf = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::BF16, 64u, 64u, K, 2u * dff, 4u, 0x2000u);
-			CHECK(gu_launch_ok(gf, gf, true, dff, false, 64u, 64u, PlaneLayout::Tiled2D, 64u, 64u, PlaneLayout::Tiled2D));
+			CHECK(gu_launch_ok(gf, gf, true, dff, true, 64u, 64u, PlaneLayout::Tiled2D, 64u, 64u, PlaneLayout::Tiled2D));
 		}
-		/* fused with a shared InputVec scale never depends on the row phase -> native, even at d_ff = 70 */
+		/* fused with a shared InputVec scale -> native, even at d_ff = 70 */
 		{
 			const uint32_t dff = 70u;
 			const HipExpertWeight gf = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, K, 2u * dff, 4u, 0x2000u);
 			CHECK(gu_launch_ok(gf, gf, true, dff, true, 1u, 1u, PlaneLayout::InputVec, 1u, 1u, PlaneLayout::InputVec));
 		}
 
-		/* down: Tiled2D 64x64 -> native, tile_k = 40 -> f16, shared InputVec -> native */
+		/* down: Tiled2D 64x64 and 24x64 -> native, tile_k = 40 -> f16, shared InputVec -> native */
 		struct DownCase {
 			PlaneLayout layout;
 			PlaneDtype  s_dt;
@@ -3941,6 +3964,7 @@ void test_hip_wmma_registry()
 		};
 		static const DownCase kDown[] = {
 			{PlaneLayout::Tiled2D,   PlaneDtype::F16,  64u, 64u, true },
+			{PlaneLayout::Tiled2D,   PlaneDtype::F16,  24u, 64u, true },
 			{PlaneLayout::Tiled2D,   PlaneDtype::F16,  64u, 40u, false},
 			{PlaneLayout::InputVec,  PlaneDtype::BF16,  1u,  1u, true },
 			{PlaneLayout::OutputVec, PlaneDtype::F32,   1u,  1u, true },
@@ -3965,6 +3989,68 @@ void test_hip_wmma_registry()
 		CHECK(reg.launch_moe_grouped_down(lc, act, d0, tile_map, tile_cnt, nullptr, max_tiles, dff, K) == -EINVAL);
 		CHECK(reg.launch_moe_grouped_down(lc, act, d0, tile_map, tile_cnt, out, 0u, dff, K) == 0);
 		CHECK(cap.launches.empty());
+	}
+
+	/* 8b. Per-layer grouped-MoE veto: exact gate / up / down compatibility, decided before any row is sorted */
+	{
+		const uint32_t d_model = 256u, d_ff = 128u;
+
+		/* GGML: one pure type for gate / up (down may differ); fused tensors count as both halves */
+		const HipExpertWeight gq4 = wmma_ggml_expert(GgmlType::Q4_0, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight uq4 = wmma_ggml_expert(GgmlType::Q4_0, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight dq4 = wmma_ggml_expert(GgmlType::Q4_0, d_ff, d_model, 4u, 0x4000u);
+		const HipExpertWeight gf4 = wmma_ggml_expert(GgmlType::Q4_0, d_model, 2u * d_ff, 4u, 0x2000u);
+		const HipExpertWeight uq5 = wmma_ggml_expert(GgmlType::Q5_0, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight df16 = wmma_ggml_expert(GgmlType::F16, d_ff, d_model, 4u, 0x4000u);
+		CHECK(reg.supports_grouped_moe_layer(gq4, uq4, false, dq4));
+		CHECK(reg.supports_grouped_moe_layer(gf4, gf4, true, dq4));
+		CHECK(reg.supports_grouped_moe_layer(gq4, uq4, false, df16));
+		CHECK(!reg.supports_grouped_moe_layer(gq4, uq5, false, dq4));
+		const HipExpertWeight gf32 = wmma_ggml_expert(GgmlType::F32, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight uf16 = wmma_ggml_expert(GgmlType::F16, d_model, d_ff, 4u, 0x3000u);
+		CHECK(!reg.supports_grouped_moe_layer(gf32, uf16, false, dq4));
+		HipExpertWeight gunk = gq4;
+		gunk.type = static_cast<GgmlType>(10u); /* Q2_K: no pure-type kernel */
+		CHECK(!reg.supports_grouped_moe_layer(gunk, gunk, false, dq4));
+		HipExpertWeight dnull = dq4;
+		dnull.bufs[0] = nullptr;
+		CHECK(!reg.supports_grouped_moe_layer(gq4, uq4, false, dnull));
+
+		/* Cross-format gate / down, or gate / up, never group */
+		const WmmaMlxCase    &mv  = kWmmaMlxCases[1];
+		const HipExpertWeight mgu = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight mdn = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, d_ff, d_model, 4u, 0x4000u);
+		CHECK(!reg.supports_grouped_moe_layer(gq4, uq4, false, mdn));
+		CHECK(!reg.supports_grouped_moe_layer(gq4, mgu, false, dq4));
+
+		/* MLX: gate / up share one (bits, group_size); the down projection may use another variant */
+		const HipExpertWeight mup = wmma_mlx_expert(mv, mv.b_dt, mv.s_dt, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight mgf = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, d_model, 2u * d_ff, 4u, 0x2000u);
+		const WmmaMlxCase    &mv8 = kWmmaMlxCases[3];
+		const HipExpertWeight mu8 = wmma_mlx_expert(mv8, mv8.s_dt, mv8.b_dt, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight md8 = wmma_mlx_expert(mv8, mv8.s_dt, mv8.b_dt, d_ff, d_model, 4u, 0x4000u);
+		CHECK(reg.supports_grouped_moe_layer(mgu, mup, false, mdn));
+		CHECK(reg.supports_grouped_moe_layer(mgf, mgf, true, mdn));
+		CHECK(reg.supports_grouped_moe_layer(mgu, mup, false, md8));
+		CHECK(!reg.supports_grouped_moe_layer(mgu, mu8, false, mdn));
+		HipExpertWeight mdbad = mdn;
+		mdbad.bufs[2] = nullptr;
+		CHECK(!reg.supports_grouped_moe_layer(mgu, mup, false, mdbad));
+
+		/* FP8: valid 2-plane bundles for the pair; scale tiles never veto (a misaligned tile_k uses the f16 kernel) */
+		const HipExpertWeight fgu = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight fup = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::BF16, 1u, 1u, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight fdn = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::F16, 1u, 1u, d_ff, d_model, 4u, 0x4000u);
+		const HipExpertWeight fgf = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, d_model, 2u * d_ff, 4u, 0x2000u);
+		const HipExpertWeight fgu40 = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 40u, d_model, d_ff, 4u, 0x2000u);
+		CHECK(reg.supports_grouped_moe_layer(fgu, fup, false, fdn));
+		CHECK(reg.supports_grouped_moe_layer(fgf, fgf, true, fdn));
+		CHECK(reg.supports_grouped_moe_layer(fgu40, fup, false, fdn));
+		const HipExpertWeight fup_small = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::BF16, 1u, 1u, d_model, d_ff / 2u, 4u, 0x3000u);
+		CHECK(!reg.supports_grouped_moe_layer(fgu, fup_small, false, fdn));
+		HipExpertWeight fbad = fdn;
+		fbad.plane_dtypes[0] = PlaneDtype::F16; /* weights must be E4M3FN bytes */
+		CHECK(!reg.supports_grouped_moe_layer(fgu, fup, false, fbad));
 	}
 
 	/* 9. Grouped-MoE capability is per format; a custom handler without grouped slots is rejected cleanly */
@@ -4127,10 +4213,10 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		CHECK(get_state()->active_allocs == 0);
 	}
 
-	/* 3. Dense prefill (Qwen3, F32 weights): n_tokens < 8 stays on the scalar kernels, n_tokens >= 8 takes the
+	/* 3. Dense prefill (Qwen3, F16 weights): n_tokens < 8 stays on the scalar kernels, n_tokens >= 8 takes the
 	 *    matrix-core kernels, and an explicit Scalar selection pins the scalar kernels again */
 	TempFile q3_tf;
-	write_minimal_qwen3_gguf(q3_tf);
+	write_minimal_qwen3_gguf(q3_tf, 16u, GgmlType::F16);
 	GgufFile    q3_gguf;
 	ModelConfig q3_cfg;
 	CHECK(q3_gguf.open(q3_tf.path) == 0);
@@ -4185,6 +4271,46 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		CHECK_EQ(matmuls(false), 0);
 	}
 	CHECK(get_state()->active_allocs == 0);
+
+	/* 3b. F32 projection weights keep the exact FP32 scalar kernels at every batch size and path */
+	{
+		TempFile q3_f32_tf;
+		write_minimal_qwen3_gguf(q3_f32_tf);
+		GgufFile    q3f_gguf;
+		ModelConfig q3f_cfg;
+		CHECK(q3f_gguf.open(q3_f32_tf.path) == 0);
+		CHECK(q3f_gguf.parse_model_config(q3f_cfg) == 0);
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(q3f_gguf, q3f_cfg, 0u, q3f_cfg.n_layers, true, true) == 0);
+			CHECK(hip->alloc_state(32u) == 0);
+			mock_hip_state *st = get_state();
+			std::vector<int32_t> toks(16);
+			for (size_t i = 0u; i < toks.size(); i++)
+				toks[i] = static_cast<int32_t>(i % q3f_cfg.vocab_size);
+			for (MatmulPath p : {MatmulPath::Auto, MatmulPath::Wmma}) {
+				CHECK(hip->set_matmul_path(p) == 0);
+				st->launch_log_count = 0;
+				CHECK(hip->embed_tokens(toks.data(), 16u) == 0);
+				CHECK(hip->run_layer_range(0u, q3f_cfg.n_layers, 0u, 16u) == 0);
+				int scalar = 0, wmma = 0;
+				for (int i = 0; i < st->launch_log_count; i++) {
+					const std::string nm = st->launch_log[i].name;
+					if (nm.rfind("matmul_", 0u) != 0u)
+						continue;
+					if (nm.size() > 5u && nm.compare(nm.size() - 5u, 5u, "_wmma") == 0)
+						wmma++;
+					else
+						scalar++;
+				}
+				CHECK_EQ(wmma, 0);
+				CHECK(scalar > 0);
+			}
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
 
 	/* 4. Token-grouped MoE on an experts-only worker (4-expert F32 model, top_k = 2, d_model = d_ff = 32) */
 	TempFile moe_tf;
@@ -4399,8 +4525,8 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		CHECK(get_state()->active_allocs == 0);
 	}
 
-	/* 8. Gate and up projections of different GGML types have no grouped kernel: the pass falls back to the
-	 *    per-token generic gate/up kernel (never a half-grouped result) and still completes */
+	/* 8. Gate and up projections of different GGML types have no grouped kernel: the layer veto sends the pass
+	 *    straight to the per-token generic gate/up kernel, with no sort or gather launched first, and it completes */
 	{
 		TempFile mixed_tf;
 		write_minimal_qwen35moe_gguf(mixed_tf, 4u, GgmlType::F16);
@@ -4415,7 +4541,8 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 			get_state()->launch_log_count = 0;
 			CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
 			const std::string names = wmma_launch_names(wmma_moe_launches(get_state()));
-			CHECK(names.find("moe_grouped") == std::string::npos);
+			CHECK(names.find("moe_group") == std::string::npos); /* moe_group_tokens + moe_grouped_* */
+			CHECK(names.find("moe_gather") == std::string::npos);
 			CHECK(names.find("moe_ungroup") == std::string::npos);
 			const std::string tail = "moe_gate_up_swiglu_generic," + kDnScalar;
 			CHECK(names.size() >= tail.size() && names.compare(names.size() - tail.size(), tail.size(), tail) == 0);
