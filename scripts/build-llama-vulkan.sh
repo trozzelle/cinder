@@ -49,6 +49,8 @@ else
   die "Vulkan loader not found (brew install vulkan-loader vulkan-headers)"
 fi
 
+bash "$ROOT/scripts/fetch-mac-linuxgpu.sh"
+
 step "llama.cpp checkout + sched-staged-inputs.patch"
 bash "$MLG/scripts/bootstrap.sh" --llama-only
 

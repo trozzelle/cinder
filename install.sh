@@ -201,6 +201,7 @@ if (( DRY_RUN )); then
     echo "       Pinned URL: ${TINYGPU_ZIP_URL}"
     echo "       Verify codesign --verify --deep --strict + ditto into ${TINYGPU_APP}"
   fi
+  echo "  Upstream:   third_party/mac_linuxgpu (auto-fetched at pinned commit if missing)"
   echo "  Stage cmd:  bash scripts/install-prefix.sh ${INSTALL_PREFIX_ARGS[*]}"
   exit 0
 fi

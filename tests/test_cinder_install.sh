@@ -23,14 +23,14 @@ fail() {
 echo "=== test_cinder_install.sh ==="
 
 # 1. ./install.sh --dry-run (default)
-echo "  [1/6] testing ./install.sh --dry-run (default)"
+echo "  [1/7] testing ./install.sh --dry-run (default)"
 dry_default="$(bash "$ROOT/install.sh" --dry-run)"
 grep -q "TinyGPU.app" <<<"$dry_default" || fail "default dry-run missing TinyGPU.app"
 grep -q "llvm@22" <<<"$dry_default" || fail "default dry-run missing llvm@22"
 grep -q "install-prefix.sh" <<<"$dry_default" || fail "default dry-run missing install-prefix.sh"
 
 # 2. ./install.sh --dry-run --extra radv,llama-vulkan
-echo "  [2/6] testing ./install.sh --dry-run --extra radv,llama-vulkan"
+echo "  [2/7] testing ./install.sh --dry-run --extra radv,llama-vulkan"
 dry_extra="$(bash "$ROOT/install.sh" --dry-run --extra radv,llama-vulkan)"
 grep -q "radv" <<<"$dry_extra" || fail "extra dry-run missing radv"
 grep -q "llama-vulkan" <<<"$dry_extra" || fail "extra dry-run missing llama-vulkan"
@@ -38,13 +38,13 @@ grep -q "meson" <<<"$dry_extra" || fail "extra dry-run missing meson"
 grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
 
 # 3. Build fast offline core artifacts needed for staging check
-echo "  [3/6] building cli, cinder-stat, and libcinder_metal.dylib"
+echo "  [3/7] building cli, cinder-stat, and libcinder_metal.dylib"
 make -C "$ROOT" -s cli cinder-stat metal
 
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
-echo "  [4/6] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
+echo "  [4/7] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
 bash "$ROOT/scripts/install-prefix.sh" \
   --prefix "$TMP_PREFIX" \
   --bin-dir "$TMP_BIN" \
@@ -69,7 +69,7 @@ for artifact in \
 done
 
 # 5. Invoke staged binary directly and via symlink from /tmp
-echo "  [5/6] invoking staged cinder and symlink from /tmp"
+echo "  [5/7] invoking staged cinder and symlink from /tmp"
 ver_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" --version)"
 grep -q "0.1.0-test" <<<"$ver_out" || fail "cinder --version output unexpected: $ver_out"
 
@@ -87,7 +87,7 @@ PYEOF
 # 6. Verify release archive generation (--dist-dir --stage-existing)
 TMP_DIST="$TMP_ROOT/dist"
 TMP_EXTRACT="$TMP_ROOT/extract"
-echo "  [6/6] verifying --dist-dir release archive + SHA256SUMS"
+echo "  [6/7] verifying --dist-dir release archive + SHA256SUMS"
 bash "$ROOT/scripts/install-prefix.sh" \
   --dist-dir "$TMP_DIST" \
   --version "0.1.0-test" \
@@ -118,5 +118,37 @@ PYEOF
 
 dist_ver_json="$(cd /tmp && "$EXTRACTED_ROOT/bin/cinder" version --json)"
 grep -q '"layout":"installed"' <<<"$dist_ver_json" || fail "extracted archive cinder version --json failed: $dist_ver_json"
+
+# 7. Verify scripts/fetch-mac-linuxgpu.sh against a temporary local git repo
+echo "  [7/7] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
+MOCK_UPSTREAM="$TMP_ROOT/mock_mlg_upstream"
+MOCK_MLG_DEST="$TMP_ROOT/mock_mlg_dest"
+mkdir -p "$MOCK_UPSTREAM"
+git -C "$MOCK_UPSTREAM" init -q
+git -C "$MOCK_UPSTREAM" config user.email "test@example.com"
+git -C "$MOCK_UPSTREAM" config user.name "Test"
+printf 'all:
+	@true
+' > "$MOCK_UPSTREAM/Makefile"
+git -C "$MOCK_UPSTREAM" add Makefile
+git -C "$MOCK_UPSTREAM" commit -q -m "c1"
+PIN_SHA="$(git -C "$MOCK_UPSTREAM" rev-parse HEAD)"
+printf '# second
+' >> "$MOCK_UPSTREAM/Makefile"
+git -C "$MOCK_UPSTREAM" add Makefile
+git -C "$MOCK_UPSTREAM" commit -q -m "c2"
+OTHER_SHA="$(git -C "$MOCK_UPSTREAM" rev-parse HEAD)"
+
+MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$PIN_SHA" MLG_DIR="$MOCK_MLG_DEST"   bash "$ROOT/scripts/fetch-mac-linuxgpu.sh" >/dev/null
+[[ "$(git -C "$MOCK_MLG_DEST" rev-parse HEAD)" == "$PIN_SHA" ]] || fail "fetch-mac-linuxgpu wrong commit"
+[[ -f "$MOCK_MLG_DEST/Makefile" ]] || fail "fetch-mac-linuxgpu missing Makefile"
+
+# Idempotent re-run
+MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$PIN_SHA" MLG_DIR="$MOCK_MLG_DEST"   bash "$ROOT/scripts/fetch-mac-linuxgpu.sh" >/dev/null
+
+# Mismatched pin must fail cleanly
+if MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$OTHER_SHA" MLG_DIR="$MOCK_MLG_DEST"   bash "$ROOT/scripts/fetch-mac-linuxgpu.sh" >/dev/null 2>&1; then
+  fail "fetch-mac-linuxgpu should reject mismatched commit pin"
+fi
 
 echo "=== ALL test_cinder_install.sh PASSED ==="

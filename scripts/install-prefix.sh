@@ -205,6 +205,7 @@ fi
 # Phase 1: Build requested components (unless --stage-existing)
 # ---------------------------------------------------------------------------
 if (( STAGE_EXISTING == 0 )); then
+  bash "$ROOT/scripts/fetch-mac-linuxgpu.sh"
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
   if (( STAGE_CORE )); then
     step "Building core Cinder binaries and libraries"
