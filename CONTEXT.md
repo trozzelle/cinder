@@ -120,3 +120,4 @@ _Avoid_: Dashboard service, metrics daemon
 - Keep `third_party/mac_linuxgpu` unmodified; link `libmacamgdu-cinder.a` via `mk/cinder_lib.mk`.
 - Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe.
 - Keep `PP_PCIE_DPM_MASK` (`0x4`) cleared on `amdgpu_pp_feature_mask` over `JHL9480` Thunderbolt 5 tunnels.
+- Preserve the Weight Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`, enforced by `make check-format-seams`): keep `GgmlType` pure GGUF, restrict `WeightFormat::` to allowlisted format-owning modules, budget multi-plane weights via `TensorView::total_nbytes()` / `weight_plane_*_span()`, isolate format loaders behind `open_model_store()` + `SafetensorsHfArchive`, keep quantized GPU kernels in wired per-format `engine/kernels/quant_<fmt>.{metal,hip}` files, and never duplicate helpers owned by `metal_common.metal`/`hip_common.hip`.

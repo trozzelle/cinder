@@ -115,7 +115,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/scheduler_exec.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/server.d $(ENGINE_OBJ_DIR)/serve_main.d
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve radv llama-vulkan loom-serve clean
+.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve radv llama-vulkan loom-serve clean
 
 all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
 
@@ -155,7 +155,10 @@ test-metal-offline: build/test_cinder_metal_offline
 	./build/test_cinder_metal_offline
 test-metal-adapters: build/test_cinder_metal_adapters
 	./build/test_cinder_metal_adapters
-test-asan: $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o
+check-format-seams:
+	bash scripts/check-format-seams.sh --self-test
+
+test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o
 	@mkdir -p build/asan
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_wire.c src/cinder_wire.c -lpthread -o build/asan/test_cinder_wire
