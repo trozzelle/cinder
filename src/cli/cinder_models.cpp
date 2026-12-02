@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <poll.h>
 #include <map>
 #include <sstream>
 #include <sys/stat.h>
@@ -519,22 +520,53 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 	if (out_pipe[1] >= 0) ::close(out_pipe[1]);
 	if (err_pipe[1] >= 0) ::close(err_pipe[1]);
 
-	auto drain = [](int fd, std::string &dst) {
-		char buf[4096];
-		ssize_t n = 0;
-		while ((n = ::read(fd, buf, sizeof(buf))) > 0)
-			dst.append(buf, static_cast<size_t>(n));
-	};
-	if (out_stdout) {
+	if (out_stdout)
 		out_stdout->clear();
-		drain(out_pipe[0], *out_stdout);
-		::close(out_pipe[0]);
-	}
-	if (out_stderr && !inherit_stderr) {
+	if (out_stderr && !inherit_stderr)
 		out_stderr->clear();
-		drain(err_pipe[0], *out_stderr);
-		::close(err_pipe[0]);
+
+	int fd_out = out_stdout ? out_pipe[0] : -1;
+	int fd_err = (out_stderr && !inherit_stderr) ? err_pipe[0] : -1;
+	while (fd_out >= 0 || fd_err >= 0) {
+		struct pollfd pfds[2]{};
+		nfds_t nfds = 0u;
+		int out_slot = -1;
+		int err_slot = -1;
+		if (fd_out >= 0) {
+			out_slot = static_cast<int>(nfds);
+			pfds[nfds].fd = fd_out;
+			pfds[nfds].events = POLLIN;
+			++nfds;
+		}
+		if (fd_err >= 0) {
+			err_slot = static_cast<int>(nfds);
+			pfds[nfds].fd = fd_err;
+			pfds[nfds].events = POLLIN;
+			++nfds;
+		}
+		int prc = ::poll(pfds, nfds, -1);
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		auto read_fd = [](int &fd, std::string &dst) {
+			char buf[4096];
+			ssize_t n = ::read(fd, buf, sizeof(buf));
+			if (n > 0) {
+				dst.append(buf, static_cast<size_t>(n));
+			} else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+				::close(fd);
+				fd = -1;
+			}
+		};
+		if (out_slot >= 0 && (pfds[out_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+			read_fd(fd_out, *out_stdout);
+		if (err_slot >= 0 && (pfds[err_slot].revents & (POLLIN | POLLHUP | POLLERR)))
+			read_fd(fd_err, *out_stderr);
 	}
+	if (fd_out >= 0) ::close(fd_out);
+	if (fd_err >= 0) ::close(fd_err);
 
 	int status = 0;
 	while (::waitpid(pid, &status, 0) < 0) {
@@ -692,7 +724,7 @@ int write_model_manifest(const std::string &model_dir,
 	root["files"] = std::move(farr);
 
 	const std::string final_path = model_dir + "/cinder-model.json";
-	const std::string tmp_path   = final_path + ".tmp";
+	const std::string tmp_path   = final_path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
 	{
 		std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
 		if (!ofs.is_open()) {
@@ -1343,8 +1375,10 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 				return run_subprocess_capture(dl_argv, nullptr, nullptr, true);
 			};
 
-			int dl_rc = run_curl_download(true);
-			if (dl_rc == 33 || dl_rc == 22) {
+			struct stat pst{};
+			const bool had_part = (::stat(part_path.c_str(), &pst) == 0 && pst.st_size > 0);
+			int dl_rc = run_curl_download(had_part);
+			if (had_part && (dl_rc == 33 || dl_rc == 22)) {
 				/* Stale .part range mismatch (HTTP 416 / curl 33): reset and retry clean. */
 				::unlink(part_path.c_str());
 				dl_rc = run_curl_download(false);

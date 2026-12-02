@@ -443,6 +443,12 @@ struct ChunkedDecoder {
 					state = State::Error;
 					return false;
 				}
+				for (char c : line) {
+					if (!std::isxdigit(static_cast<unsigned char>(c))) {
+						state = State::Error;
+						return false;
+					}
+				}
 				errno = 0;
 				char *end = nullptr;
 				unsigned long long sz = std::strtoull(line.c_str(), &end, 16);
@@ -1264,6 +1270,8 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 1;
 		}
 		if (pid == 0) {
+			/* Place managed cinder-serve in its own process group so Ctrl-C only interrupts chat. */
+			(void)::setpgid(0, 0);
 			int devnull = ::open("/dev/null", O_RDONLY);
 			if (devnull >= 0) {
 				::dup2(devnull, STDIN_FILENO);
@@ -1285,6 +1293,7 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 		if (log_fd >= 0)
 			::close(log_fd);
+		(void)::setpgid(pid, pid);
 		server_guard.pid = pid;
 		base_url = "http://127.0.0.1:" + std::to_string(port);
 
@@ -1375,10 +1384,25 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		const std::string req_json = build_chat_request_json(model_id, opts, system_prompt, history);
 
 		std::string reply;
+		bool in_thinking = false;
 		SseStreamParser parser;
 		parser.on_delta = [&](const std::string &content, const std::string &reasoning) {
-			(void)reasoning;
+			if (opts.show_thinking && !reasoning.empty()) {
+				if (!in_thinking) {
+					if (stdout_is_tty)
+						std::fputs("\x1b[2m", stdout);
+					in_thinking = true;
+				}
+				std::fwrite(reasoning.data(), 1u, reasoning.size(), stdout);
+				std::fflush(stdout);
+			}
 			if (!content.empty()) {
+				if (in_thinking) {
+					if (stdout_is_tty)
+						std::fputs("\x1b[0m", stdout);
+					std::fputs("\n\n", stdout);
+					in_thinking = false;
+				}
 				std::fwrite(content.data(), 1u, content.size(), stdout);
 				std::fflush(stdout);
 				reply.append(content);
@@ -1387,6 +1411,11 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 
 		g_chat_cancel = 0;
 		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel, &err);
+		if (in_thinking) {
+			if (stdout_is_tty)
+				std::fputs("\x1b[0m", stdout);
+			in_thinking = false;
+		}
 		if (rc == -ECANCELED) {
 			if (!reply.empty() && reply.back() != '\n')
 				std::fputc('\n', stdout);

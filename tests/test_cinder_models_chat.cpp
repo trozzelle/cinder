@@ -550,6 +550,42 @@ void test_loopback_http_client()
 
 	assert(captured_post_body == req_body);
 
+	/* Malformed negative chunk size (-1) must fail with -EPROTO rather than wrapping ULLONG_MAX */
+	{
+		int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(srv_fd >= 0);
+		int one = 1;
+		(void)::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in addr{};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = htons(0);
+		assert(::bind(srv_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::listen(srv_fd, 4) == 0);
+		socklen_t slen = sizeof(addr);
+		assert(::getsockname(srv_fd, reinterpret_cast<struct sockaddr *>(&addr), &slen) == 0);
+		uint16_t bad_port = ntohs(addr.sin_port);
+
+		std::thread bad_srv([srv_fd]() {
+			int cfd = ::accept(srv_fd, nullptr, nullptr);
+			if (cfd >= 0) {
+				char req[1024];
+				(void)::recv(cfd, req, sizeof(req), 0);
+				const char *resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n-1\r\nabc\r\n0\r\n\r\n";
+				(void)::send(cfd, resp, std::strlen(resp), 0);
+				::close(cfd);
+			}
+			::close(srv_fd);
+		});
+
+		SseStreamParser bad_parser;
+		std::string bad_err;
+		int brc = http_post_chat_stream("http://127.0.0.1:" + std::to_string(bad_port) + "/v1/chat/completions",
+						"{}", bad_parser, nullptr, &bad_err);
+		bad_srv.join();
+		assert(brc == -EPROTO);
+	}
+
 	std::printf("  [PASS] loopback POSIX-socket HTTP GET/POST chunked SSE client & cancel\n");
 }
 
