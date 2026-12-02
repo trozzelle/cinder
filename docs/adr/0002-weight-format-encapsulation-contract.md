@@ -91,13 +91,13 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 | Metal 4 pipeline/table/dispatch handler | `MetalQuantOps` (`engine/metal_quant_ops.mm` or `engine/metal_quant_<fmt>.mm`) | `backend_metal.mm` |
 | R9700 HIP 7 kernels & shared HIP helpers | `engine/kernels/quant_<fmt>.hip`, `hip_common.hip` | `r9700_ops.hip`, other `quant_*.hip` |
 | R9700 HIP 7 function/table/dispatch handler | `HipQuantOps` (`engine/hip_quant_ops.cpp` or `engine/hip_quant_<fmt>.cpp`) | `backend_hip.cpp` |
-| Multi-plane VRAM & placement budgeting | `TensorView::total_nbytes()` (`engine/scheduler.cpp`) | Raw `tv.nbytes` |
+| Multi-plane VRAM & placement budgeting | `TensorView::total_nbytes()` / `weight_plane_*_span()` (`scheduler.cpp`, `scheduler_exec.cpp`, `backend_metal.mm`, `backend_hip.cpp`) | Raw `tv.nbytes` |
 
 ---
 
 ## Checklist for Adding a New Format (`<fmt>`)
 
-Follow the shallow 2-level fan-out PR split (`AGENTS.md`). To keep registry files modular as formats grow, new format handlers may live in dedicated `engine/quant_<fmt>.cpp`, `engine/metal_quant_<fmt>.mm`, and `engine/hip_quant_<fmt>.cpp` files registered via `register_ops()` rather than appending indefinitely to the base registry files.
+Follow the shallow 2-level fan-out PR split (`AGENTS.md`). To keep registry files modular as formats grow, new format handlers may live in dedicated `engine/quant_<fmt>.cpp`, `engine/metal_quant_<fmt>.mm`, and `engine/hip_quant_<fmt>.cpp` files registered via `register_quant_cpu_ops()` (CPU) and `register_ops()` (Metal/HIP) rather than appending indefinitely to the base registry files.
 
 1. **PR 1 — Contracts, Loader & CPU Oracle (disjoint from Metal/HIP backends):**
    - Add `WeightFormat::<Fmt>` in `engine/model_config.h` (do **not** touch `GgmlType`).
@@ -122,7 +122,7 @@ Follow the shallow 2-level fan-out PR split (`AGENTS.md`). To keep registry file
 2. **Pure `GgmlType`:** no private non-GGUF (`>= 100`, non-literal, or `MLX_`/`EXL*`/`FP8`/`AWQ`/`GPTQ`/`PARO*`) IDs inside `enum class GgmlType` in `engine/model_config.h`, and zero `GgmlType::MLX_*` references anywhere in `engine/`.
 3. **Multi-plane VRAM accounting:** no raw `.nbytes` / `->nbytes` accesses in `engine/scheduler.cpp`, `engine/scheduler_exec.cpp`, `engine/backend_metal.mm`, or `engine/backend_hip.cpp` (must use `total_nbytes()` or `weight_plane_*_span()`).
 4. **Loader header isolation:** no cross-format `#include` coupling across `gguf.{h,cpp}`, `safetensors_hf.{h,cpp}`, and `*_safetensors.{h,cpp}`.
-5. **Modular GPU kernels & build wiring:** no format-specific quantized kernels leaked into `metal_ops.metal`, `r9700_ops.hip`, or across `quant_ggml.*`/`quant_mlx.*`; no cross-format `quant_<a\>.{metal,hip}` → `quant_<b\>.{metal,hip}` `#include`s; every `engine/kernels/quant_*.metal` is wired into `metal_ops.metal` and `Makefile`'s `ENGINE_METAL_KERNEL_SRCS`, and every `engine/kernels/quant_*.hip` is wired into `r9700_ops.hip`.
+5. **Modular GPU kernels & build wiring:** no format-specific quantized kernels leaked into `metal_ops.metal`, `r9700_ops.hip`, or across `quant_ggml.*`/`quant_mlx.*`; no cross-format `quant_<a>.{metal,hip}` → `quant_<b>.{metal,hip}` `#include`s; every `engine/kernels/quant_*.metal` is wired via local quoted `#include` into `metal_ops.metal` and listed in `Makefile`'s `ENGINE_METAL_KERNEL_SRCS`, and every `engine/kernels/quant_*.hip` is wired into `r9700_ops.hip`.
 6. **Shared kernel primitive anti-duplication:** no re-definition of helper functions owned by `metal_common.metal` / `hip_common.hip` across any other kernel file, and no raw `__shfl_down`/`__shfl_xor` wave reductions inside `engine/kernels/quant_*.hip`.
 
 Any change that intentionally alters these seams MUST update this ADR and `scripts/check-format-seams.sh` in the same PR with explicit rationale.

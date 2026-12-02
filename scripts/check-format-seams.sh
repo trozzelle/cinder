@@ -29,7 +29,7 @@ RAW_STR_START_RE = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
 CORE_QUANT_PAT = re.compile(
     r"\b(?:DEFINE_MATMUL_|DEFINE_MOE_"
     r"|matmul_(?:q[4568]_|iq4_|mlx_|exl|awq|gptq|fp8|paro)"
-    r"|embed_lookup_mlx\b"
+    r"|embed_lookup_(?:mlx|exl|awq|gptq|fp8|paro)"
     r"|moe_(?:gate_up_swiglu|down_weighted_reduce)_(?:q[4568]_|iq4_|mlx_|exl|awq|gptq|fp8|paro))"
 )
 
@@ -70,7 +70,7 @@ WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "hip_quant_*.cpp",
 )
 
-RAW_HIP_SHFL_PAT = re.compile(r"\b__shfl_(?:down|xor)\b")
+RAW_HIP_SHFL_PAT = re.compile(r"\b__shfl_(?:down|xor)(?:_sync)?\b")
 
 NON_FN_KEYWORDS = frozenset(
     {
@@ -81,12 +81,22 @@ NON_FN_KEYWORDS = frozenset(
         "catch",
         "sizeof",
         "alignof",
+        "alignas",
         "decltype",
         "static_assert",
+        "noexcept",
+        "namespace",
+        "extern",
         "__attribute__",
         "__launch_bounds__",
     }
 )
+
+TRANSPARENT_SCOPE_RE = re.compile(
+    r'^(?:(?:inline\s+)?namespace(?:\s+[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)?|extern\s+"[^"]*")$'
+)
+
+FN_TRAILING_QUAL_RE = re.compile(r"(?:const|volatile|final|override|noexcept|__attribute__)\b")
 
 
 def strip_c_comments(src: str) -> str:
@@ -297,44 +307,120 @@ def check_forbidden_includes(
     return errs
 
 
-def extract_includes(src: str) -> set[str]:
+def extract_local_quoted_includes(src: str) -> set[str]:
+    """Return local double-quoted #include basenames (matching embedded/runtime MSL inliners).
+    Rejects angle-bracket <...> includes and subdirectory paths other than optional './'."""
     code = strip_c_comments(src)
-    inc_pat = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]')
+    inc_pat = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
     out: set[str] = set()
     for line in code.splitlines():
         m = inc_pat.match(line)
-        if m:
-            out.add(pathlib.PurePosixPath(m.group(1).strip()).name)
+        if not m:
+            continue
+        hdr = m.group(1).strip()
+        if hdr.startswith("./"):
+            hdr = hdr[2:]
+        if "/" in hdr or "\\" in hdr or not hdr:
+            continue
+        out.add(hdr)
     return out
 
 
 def extract_makefile_var_items(makefile_src: str, var_name: str) -> set[str]:
     """Parse a Makefile variable assignment (including backslash continuations)."""
     lines = makefile_src.splitlines()
-    start_re = re.compile(rf"^\s*{re.escape(var_name)}\s*(?::=|\+=|=)(.*)$")
+    start_re = re.compile(rf"^\s*{re.escape(var_name)}\s*(::=|:=|\+=|\?=|=)(.*)$")
     tokens: set[str] = set()
+    has_value = False
     i = 0
     while i < len(lines):
         m = start_re.match(lines[i])
         if not m:
             i += 1
             continue
-        chunk = m.group(1)
+        op = m.group(1)
+        chunk = m.group(2)
+        rhs_tokens: list[str] = []
         while True:
             no_comment = chunk.split("#", 1)[0]
             cont = no_comment.rstrip().endswith("\\")
             body = no_comment.rstrip()[:-1] if cont else no_comment
-            tokens.update(body.split())
+            rhs_tokens.extend(body.split())
             if not cont or i + 1 >= len(lines):
                 break
             i += 1
             chunk = lines[i]
+        if op == "+=":
+            tokens.update(rhs_tokens)
+            has_value = True
+        elif op == "?=":
+            if not has_value:
+                tokens = set(rhs_tokens)
+                has_value = True
+        else:
+            tokens = set(rhs_tokens)
+            has_value = True
         i += 1
     return tokens
 
 
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in (" ", "\t", "\r", "\n"):
+        pos += 1
+    return pos
+
+
+def _skip_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> int:
+    """Skip balanced open_ch..close_ch starting at text[pos] == open_ch, respecting
+    raw strings, numeric digit separators, strings, and char literals. Returns index
+    just past matching close_ch, or -1 if unbalanced."""
+    n = len(text)
+    if pos >= n or text[pos] != open_ch:
+        return -1
+    depth = 0
+    k = pos
+    in_str: str | None = None
+    while k < n:
+        c = text[k]
+        if in_str is not None:
+            if c == "\\" and k + 1 < n:
+                k += 2
+                continue
+            if c == in_str:
+                in_str = None
+            k += 1
+            continue
+        if c in ("R", "u", "U", "L"):
+            prev_is_ident = k > 0 and (text[k - 1].isalnum() or text[k - 1] == "_")
+            if not prev_is_ident:
+                rm = RAW_STR_START_RE.match(text, k)
+                if rm:
+                    end_marker = ")" + rm.group(1) + '"'
+                    end_pos = text.find(end_marker, rm.end())
+                    k = n if end_pos == -1 else end_pos + len(end_marker)
+                    continue
+        if c.isdigit() and not (k > 0 and (text[k - 1].isalnum() or text[k - 1] == "_")):
+            while k < n and (text[k].isalnum() or text[k] in ("_", "'")):
+                k += 1
+            continue
+        if c in ('"', "'"):
+            in_str = c
+            k += 1
+            continue
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+    return -1
+
+
 def extract_top_level_fn_defs(src: str) -> list[tuple[str, int]]:
-    """Return (function_name, 1-based line) for top-level C/MSL/HIP function definitions."""
+    """Return (function_name, 1-based line) for top-level (and namespace/extern-C)
+    C/MSL/HIP function definitions."""
     code = strip_c_comments(src)
     # Blank out preprocessor directive lines (including backslash continuations)
     # while preserving exact line count so macro bodies are not mistaken for functions.
@@ -351,7 +437,9 @@ def extract_top_level_fn_defs(src: str) -> list[tuple[str, int]]:
     out: list[tuple[str, int]] = []
     n = len(text)
     i = 0
-    depth = 0
+    brace_stack: list[bool] = []  # True = transparent namespace/extern "C" scope
+    body_depth = 0
+    stmt_start = 0
     line_no = 1
     in_str: str | None = None
 
@@ -390,16 +478,35 @@ def extract_top_level_fn_defs(src: str) -> list[tuple[str, int]]:
             in_str = ch
             i += 1
             continue
+        if ch == ";":
+            if body_depth == 0:
+                stmt_start = i + 1
+            i += 1
+            continue
         if ch == "{":
-            depth += 1
+            if body_depth == 0:
+                header = " ".join(text[stmt_start:i].split())
+                if TRANSPARENT_SCOPE_RE.match(header):
+                    brace_stack.append(True)
+                else:
+                    brace_stack.append(False)
+                    body_depth += 1
+                stmt_start = i + 1
+            else:
+                brace_stack.append(False)
+                body_depth += 1
             i += 1
             continue
         if ch == "}":
-            depth = max(0, depth - 1)
+            if brace_stack:
+                if not brace_stack.pop():
+                    body_depth = max(0, body_depth - 1)
+            if body_depth == 0:
+                stmt_start = i + 1
             i += 1
             continue
 
-        if depth == 0 and (ch.isalpha() or ch == "_"):
+        if body_depth == 0 and (ch.isalpha() or ch == "_"):
             start = i
             fn_line = line_no
             while i < n and (text[i].isalnum() or text[i] == "_"):
@@ -407,51 +514,58 @@ def extract_top_level_fn_defs(src: str) -> list[tuple[str, int]]:
             name = text[start:i]
             if name in NON_FN_KEYWORDS:
                 continue
-            j = i
-            while j < n and text[j] in (" ", "\t", "\r", "\n"):
-                j += 1
+            j = _skip_ws(text, i)
+            # Optional explicit template specialization arguments: fn<T>(...)
+            if j < n and text[j] == "<":
+                j_after = _skip_balanced(text, j, "<", ">")
+                if j_after != -1:
+                    j = _skip_ws(text, j_after)
             if j >= n or text[j] != "(":
                 continue
-            # Balance parentheses to find the end of the parameter list.
-            pdepth = 0
-            k = j
-            p_str: str | None = None
-            while k < n:
-                c = text[k]
-                if p_str is not None:
-                    if c == "\\" and k + 1 < n:
-                        k += 2
-                        continue
-                    if c == p_str:
-                        p_str = None
-                    k += 1
-                    continue
-                if c == "'" and k > 0 and (text[k - 1].isalnum() or text[k - 1] == "_"):
-                    k += 1
-                    continue
-                if c in ('"', "'"):
-                    p_str = c
-                elif c == "(":
-                    pdepth += 1
-                elif c == ")":
-                    pdepth -= 1
-                    if pdepth == 0:
-                        k += 1
-                        break
-                k += 1
-            else:
+            k = _skip_balanced(text, j, "(", ")")
+            if k == -1:
                 continue
-            # Skip trailing whitespace / simple qualifiers before checking for '{'.
+            # Skip trailing qualifiers, attributes, and optional trailing return type (`-> Type`).
             while k < n:
-                while k < n and text[k] in (" ", "\t", "\r", "\n"):
-                    k += 1
-                qm = re.match(r"(?:const|noexcept)\b", text[k:])
+                k = _skip_ws(text, k)
+                qm = FN_TRAILING_QUAL_RE.match(text, k)
                 if qm:
-                    k += qm.end()
+                    qword = qm.group(0)
+                    k = qm.end()
+                    if qword in ("noexcept", "__attribute__"):
+                        k_ws = _skip_ws(text, k)
+                        if k_ws < n and text[k_ws] == "(":
+                            k_after = _skip_balanced(text, k_ws, "(", ")")
+                            if k_after == -1:
+                                break
+                            k = k_after
+                    continue
+                if text[k : k + 2] == "[[":
+                    k_after = _skip_balanced(text, k, "[", "]")
+                    if k_after == -1:
+                        break
+                    k = k_after
+                    continue
+                if text[k : k + 2] == "->":
+                    k += 2
+                    while k < n and text[k] not in ("{", ";"):
+                        if text[k] == "<":
+                            nxt = _skip_balanced(text, k, "<", ">")
+                            k = k + 1 if nxt == -1 else nxt
+                        elif text[k] == "(":
+                            nxt = _skip_balanced(text, k, "(", ")")
+                            k = k + 1 if nxt == -1 else nxt
+                        elif text[k] == "[":
+                            nxt = _skip_balanced(text, k, "[", "]")
+                            k = k + 1 if nxt == -1 else nxt
+                        else:
+                            k += 1
                     continue
                 break
             if k < n and text[k] == "{":
                 out.append((name, fn_line))
+                line_no += text.count("\n", i, k)
+                i = k
             continue
 
         i += 1
@@ -474,7 +588,7 @@ def check_no_duplicated_common_helpers(
 def check_no_raw_hip_shuffles(relpath: str, src: str) -> list[str]:
     code = strip_c_comments(src)
     return [
-        f"{relpath}:{ln}: raw wave shuffle forbidden outside hip_common.hip (use wave32_* / warp_sum_32): {txt}"
+        f"{relpath}:{ln}: raw wave shuffle forbidden in quant_*.hip (use wave32_* / warp_sum_32 from hip_common.hip): {txt}"
         for ln, txt in find_line_matches(code, RAW_HIP_SHFL_PAT)
     ]
 
@@ -595,8 +709,8 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
                 check_kernel_modularity(rel, src, GGML_IN_MLX_PAT, "GGML kernel leaked into quant_mlx")
             )
 
-    metal_ops_includes = extract_includes(metal_ops_src) if metal_ops_src else set()
-    hip_ops_includes = extract_includes(hip_ops_src) if hip_ops_src else set()
+    metal_ops_includes = extract_local_quoted_includes(metal_ops_src) if metal_ops_src else set()
+    hip_ops_includes = extract_local_quoted_includes(hip_ops_src) if hip_ops_src else set()
     makefile_metal_srcs = (
         extract_makefile_var_items(makefile_src, "ENGINE_METAL_KERNEL_SRCS")
         if makefile_src
@@ -666,8 +780,11 @@ def run_self_tests() -> None:
     assert is_weight_format_allowed("engine/exl3_safetensors.cpp")
     assert not is_weight_format_allowed("engine/backend_metal.mm")
     assert not is_weight_format_allowed("engine/backend_hip.cpp")
+    assert not is_weight_format_allowed("engine/safetensors_hf.cpp")
+    assert not is_weight_format_allowed("engine/model_store.cpp")
     assert not is_weight_format_allowed("engine/server.cpp")
     assert not is_weight_format_allowed("engine/new_core_module.cpp")
+    assert not is_weight_format_allowed("engine/sub/quant_exl3.cpp")
     assert not is_weight_format_allowed("engine/kernels/quant_mlx.hip")
 
     assert check_no_weight_format_in_code("x.cpp", "// WeightFormat::MlxAffine\n/* WeightFormat::GgmlBlock */\nint x = 0;\n") == []
@@ -696,20 +813,33 @@ def run_self_tests() -> None:
     assert len(check_forbidden_includes("quant_exl3.metal", '#include "quant_mlx.metal"\n', ["quant_*.metal"])) == 1
     assert check_forbidden_includes("quant_exl3.metal", '#include "metal_common.metal"\n', ["quant_*.metal"]) == []
 
-    # 5. Kernel modularity + Makefile wiring parser.
+    # 5. Kernel modularity, local quoted includes, and Makefile wiring parser.
     assert check_kernel_modularity("k.metal", "// matmul_mlx_q4_g64\n", CORE_QUANT_PAT, "x") == []
-    assert len(check_kernel_modularity("k.metal", "kernel void matmul_fp8_e4m3() {}\nkernel void moe_gate_up_swiglu_awq() {}\n", CORE_QUANT_PAT, "x")) == 2
+    assert len(check_kernel_modularity("k.metal", "kernel void matmul_fp8_e4m3() {}\nkernel void moe_gate_up_swiglu_awq() {}\nkernel void embed_lookup_exl3() {}\n", CORE_QUANT_PAT, "x")) == 3
     assert len(check_kernel_modularity("quant_ggml.hip", "void matmul_mlx_q4_g64() {}\nvoid moe_gate_up_swiglu_mlx_q4_g64() {}\nvoid embed_lookup_mlx() {}\n", MLX_IN_GGML_PAT, "x")) == 3
     assert len(check_kernel_modularity("quant_mlx.hip", "void matmul_q4_k() {}\nvoid moe_gate_up_swiglu_q4_0() {}\nvoid embed_lookup() {}\n", GGML_IN_MLX_PAT, "x")) == 3
     assert check_kernel_modularity("quant_mlx.hip", "void embed_lookup_mlx() {}\n", GGML_IN_MLX_PAT, "x") == []
+    assert extract_local_quoted_includes(
+        '#include "quant_ggml.metal"\n#include "./quant_mlx.metal"\n'
+        '#include <quant_bad.metal>\n#include "sub/quant_bad2.metal"\n// #include "quant_comment.metal"\n'
+    ) == {"quant_ggml.metal", "quant_mlx.metal"}
     mk_items = extract_makefile_var_items(
-        "ENGINE_METAL_KERNEL_SRCS := \\\n\tengine/kernels/quant_ggml.metal \\\n\tengine/kernels/quant_mlx.metal # comment\n",
+        "ENGINE_METAL_KERNEL_SRCS := old.metal\n"
+        "ENGINE_METAL_KERNEL_SRCS ::= \\\n\tengine/kernels/quant_ggml.metal \\\n\tengine/kernels/quant_mlx.metal # comment\n"
+        "ENGINE_METAL_KERNEL_SRCS += engine/kernels/quant_exl3.metal\n"
+        "ENGINE_METAL_KERNEL_SRCS ?= ignored.metal\n",
         "ENGINE_METAL_KERNEL_SRCS",
     )
-    assert mk_items == {"engine/kernels/quant_ggml.metal", "engine/kernels/quant_mlx.metal"}
+    assert mk_items == {
+        "engine/kernels/quant_ggml.metal",
+        "engine/kernels/quant_mlx.metal",
+        "engine/kernels/quant_exl3.metal",
+    }
 
     # 6. Shared kernel primitive anti-duplication & raw HIP shuffle guard.
     sample_common = (
+        "#define MACRO_FN(x) inline float macro_not_fn(int x) { return 0.0f; }\n"
+        "struct alignas(16) AlignedRec { int x; };\n"
         "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n"
         "__device__ __forceinline__ float read_plane_scalar_f32(\n"
         "    const uint8_t *base,\n"
@@ -727,16 +857,22 @@ def run_self_tests() -> None:
         extracted,
         "metal_common.metal",
     ) == []
+    # Direct re-definition + C++14 digit separator + anonymous/named namespace + extern "C"
+    # + prefixed char literal + raw string in params + noexcept(true) + template spec + trailing return.
     assert len(
         check_no_duplicated_common_helpers(
             "quant_exl3.metal",
-            "constant uint kN = 1'000;\ninline float f16_bits_to_f32(ushort b)\n{\n    return 0.0f;\n}\n",
+            "constant uint kN = 1'000;\n"
+            "inline float f16_bits_to_f32(ushort b)\n{\n    return 0.0f;\n}\n"
+            "namespace { inline float f16_bits_to_f32(wchar_t c = L')') noexcept(true) { return 0.0f; } }\n"
+            "namespace exl3::detail { template <> auto read_plane_scalar_f32<1>(const char *s = R\"d(\")\")d\") -> float { return 0.0f; } }\n"
+            'extern "C" { inline float f16_bits_to_f32(int x) [[nodiscard]] { return 0.0f; } }\n',
             extracted,
             "metal_common.metal",
         )
-    ) == 1
+    ) == 4
     assert check_no_raw_hip_shuffles("quant_exl3.hip", "// __shfl_down(v, 16, 32)\nfloat s = wave32_sum(v);\n") == []
-    assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v += __shfl_down(v, 16, 32);\nv += __shfl_xor(v, 8, 32);\n")) == 2
+    assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v += __shfl_down(v, 16, 32);\nv += __shfl_xor_sync(0xffffffffu, v, 8, 32);\n")) == 2
 
 
 if SELF_TEST:
