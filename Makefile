@@ -115,9 +115,18 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/scheduler_exec.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/server.d $(ENGINE_OBJ_DIR)/serve_main.d
 
-.PHONY: all lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve radv llama-vulkan loom-serve clean
+# Unified native C++20 cinder CLI
+CLI_OBJ_DIR := build/cli/obj
+CLI_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+CLI_CORE_OBJS := \
+	$(CLI_OBJ_DIR)/cinder_paths.o \
+	$(CLI_OBJ_DIR)/cinder_daemon_check.o \
+	$(CLI_OBJ_DIR)/cinder_doctor.o \
+	$(CLI_OBJ_DIR)/cinder_hipcc.o
 
-all: probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
+.PHONY: all cli test-cinder-cli lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve radv llama-vulkan loom-serve clean
+
+all: cli probe smoke cinderd cinder-stat test-cinder-cli test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -141,6 +150,9 @@ probe: build/cinder_probe
 smoke: build/cinder_compute_smoke
 cinderd: build/cinderd
 cinder-stat: build/cinder-stat
+cli: build/cinder
+test-cinder-cli: build/test_cinder_cli
+	./build/test_cinder_cli
 test-wire: build/test_cinder_wire
 	./build/test_cinder_wire
 test-bar-trap: build/test_cinder_bar_trap
@@ -220,7 +232,13 @@ test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o
 	./build/asan/test_engine_hip_mock ./build/asan/test_mock_hip.dylib
 	./build/asan/test_engine_batch
 	./build/asan/test_engine_parity --cpu-only
+	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -c src/cinder_wire.c -o build/asan/cinder_wire_asan.o
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_cinder_cli.cpp src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp \
+		src/cli/cinder_doctor.cpp src/cli/cinder_hipcc.cpp engine/json.cpp build/asan/cinder_wire_asan.o \
+		-lpthread -o build/asan/test_cinder_cli
 	./build/asan/test_engine_serve --cpu-only
+	./build/asan/test_cinder_cli
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -668,14 +686,14 @@ $(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engin
 build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -Wl,-rpath,@executable_path/../../lib \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/server.o $(ENGINE_OBJ_DIR)/serve_main.o $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/server.o $(ENGINE_OBJ_DIR)/serve_main.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -Wl,-rpath,@executable_path/../../lib \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
@@ -736,6 +754,20 @@ build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(EN
 		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/backend_hip.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+$(CLI_OBJ_DIR)/%.o: src/cli/%.cpp
+	@mkdir -p $(CLI_OBJ_DIR)
+	$(CXX) $(CLI_CXXFLAGS) -c $< -o $@
+
+build/cinder: $(CLI_CORE_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o
+	@mkdir -p build
+	$(CXX) $(CLI_CXXFLAGS) $(CLI_CORE_OBJS) $(CLI_OBJ_DIR)/cinder_main.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o
+	@mkdir -p build
+	$(CXX) $(CLI_CXXFLAGS) tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
 clean:
