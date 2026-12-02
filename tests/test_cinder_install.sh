@@ -10,8 +10,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cinder_install_test.XXXXXX")"
+METAL4_PLACEHOLDER=""
 cleanup() {
   rm -rf "$TMP_ROOT"
+  [[ -z "$METAL4_PLACEHOLDER" ]] || rm -f "$METAL4_PLACEHOLDER"
 }
 trap cleanup EXIT
 
@@ -41,6 +43,15 @@ grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
 echo "  [3/7] building cli, cinder-stat, and libcinder_metal.dylib"
 make -C "$ROOT" -s cli cinder-stat metal
 
+# The Metal 4 library is optional (built only when the toolchain supports it); make sure
+# one exists so staging of share/cinder/metal4_ops.metallib is always exercised.
+METAL4_LIB="$ROOT/build/engine/metal4_ops.metallib"
+if [[ ! -f "$METAL4_LIB" ]]; then
+  mkdir -p "$(dirname "$METAL4_LIB")"
+  : > "$METAL4_LIB"
+  METAL4_PLACEHOLDER="$METAL4_LIB"
+fi
+
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
@@ -57,6 +68,14 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -f "$TMP_PREFIX/lib/libcinder_metal.dylib" ]] || fail "missing staged lib/libcinder_metal.dylib"
 [[ -f "$TMP_PREFIX/share/cinder/VERSION" ]] || fail "missing staged share/cinder/VERSION"
 [[ -f "$TMP_PREFIX/share/cinder/install.json" ]] || fail "missing staged share/cinder/install.json"
+[[ -f "$TMP_PREFIX/share/cinder/metal4_ops.metallib" ]] || fail "missing staged share/cinder/metal4_ops.metallib"
+python3 - "$TMP_PREFIX/share/cinder/install.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+files = doc["runtimes"]["core"]["files"]
+assert "share/cinder/metal4_ops.metallib" in files, files
+PYEOF
 [[ -L "$TMP_BIN/cinder" ]] || fail "missing symlink $TMP_BIN/cinder"
 
 # Verify otool -L relocatability on staged binaries & dylib

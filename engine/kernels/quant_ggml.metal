@@ -9,6 +9,239 @@
 #define CINDER_ENGINE_QUANT_GGML_METAL
 
 /* -------------------------------------------------------------------------- */
+/* Cooperative [64 x 32] weight tile loader (matrix-core GEMM B operand)       */
+/*                                                                            */
+/* 128 threads fill sh_B[64][LD]: thread t owns weight row n = t >> 1 and the  */
+/* 16 k-elements [16 * (t & 1), +16) of the BK = 32 step starting at k0. Rows  */
+/* >= n_valid and elements k >= K are zero filled. The same loader feeds the   */
+/* Metal 3.1 simdgroup_matrix kernels (_mma, LD = 36) and the Metal 4 MPP      */
+/* kernels (_mpp, LD = 32); the Metal 4 companion library defines              */
+/* CINDER_METAL4_COMPANION so only this loader is pulled in, not the scalar    */
+/* and simdgroup_matrix kernels below.                                         */
+/*                                                                            */
+/* Block types (Q4_0 .. IQ4_NL, K-quants) always have K a multiple of their    */
+/* block size, so a BK = 32 step never straddles a block; plain F32 / F16 /    */
+/* BF16 rows may have any K and are bounds checked per element.                */
+/* -------------------------------------------------------------------------- */
+
+template <uint QTYPE>
+inline void ggml_decode16(device const uchar *wr,
+			  uint                k0,
+			  uint                h,
+			  uint                K,
+			  thread float (&v)[16]);
+
+template <>
+inline void ggml_decode16<GGML_F32>(device const uchar *wr, uint k0, uint h, uint K, thread float (&v)[16])
+{
+	device const float *wf = (device const float *)wr;
+	const uint kb = k0 + h * 16u;
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++)
+		v[t] = (kb + t < K) ? wf[kb + t] : 0.0f;
+}
+
+template <>
+inline void ggml_decode16<GGML_F16>(device const uchar *wr, uint k0, uint h, uint K, thread float (&v)[16])
+{
+	device const half *wh = (device const half *)wr;
+	const uint kb = k0 + h * 16u;
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++)
+		v[t] = (kb + t < K) ? float(wh[kb + t]) : 0.0f;
+}
+
+template <>
+inline void ggml_decode16<GGML_BF16>(device const uchar *wr, uint k0, uint h, uint K, thread float (&v)[16])
+{
+	device const ushort *wb = (device const ushort *)wr;
+	const uint kb = k0 + h * 16u;
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++)
+		v[t] = (kb + t < K) ? as_type<float>(uint(wb[kb + t]) << 16) : 0.0f;
+}
+
+template <>
+inline void ggml_decode16<GGML_Q4_0>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 5) * 18ul;
+	const float d = float(*(device const half *)blk);
+	device const ushort *qs = (device const ushort *)(blk + 2u);
+	const uint sh = h * 4u;
+	#pragma unroll
+	for (uint i = 0u; i < 8u; i++) {
+		const uint q16 = uint(qs[i]);
+		v[2u * i]      = d * float(int((q16 >> sh) & 0x0Fu) - 8);
+		v[2u * i + 1u] = d * float(int((q16 >> (8u + sh)) & 0x0Fu) - 8);
+	}
+}
+
+template <>
+inline void ggml_decode16<GGML_IQ4_NL>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 5) * 18ul;
+	const float d = float(*(device const half *)blk);
+	device const ushort *qs = (device const ushort *)(blk + 2u);
+	const uint sh = h * 4u;
+	#pragma unroll
+	for (uint i = 0u; i < 8u; i++) {
+		const uint q16 = uint(qs[i]);
+		v[2u * i]      = d * float(int(kvalues_iq4nl[(q16 >> sh) & 0x0Fu]));
+		v[2u * i + 1u] = d * float(int(kvalues_iq4nl[(q16 >> (8u + sh)) & 0x0Fu]));
+	}
+}
+
+template <>
+inline void ggml_decode16<GGML_Q5_0>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 5) * 22ul;
+	const float d = float(*(device const half *)blk);
+	device const ushort *qhp = (device const ushort *)(blk + 2u);
+	const uint qh = uint(qhp[0]) | (uint(qhp[1]) << 16);
+	device const ushort *qs = (device const ushort *)(blk + 6u);
+	const uint sh = h * 4u;
+	const uint hb = h * 16u;
+	#pragma unroll
+	for (uint i = 0u; i < 8u; i++) {
+		const uint q16 = uint(qs[i]);
+		const uint x0  = ((q16 >> sh) & 0x0Fu) | (((qh >> (hb + 2u * i)) & 1u) << 4);
+		const uint x1  = ((q16 >> (8u + sh)) & 0x0Fu) | (((qh >> (hb + 2u * i + 1u)) & 1u) << 4);
+		v[2u * i]      = d * float(int(x0) - 16);
+		v[2u * i + 1u] = d * float(int(x1) - 16);
+	}
+}
+
+template <>
+inline void ggml_decode16<GGML_Q5_1>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 5) * 24ul;
+	const half2 dm = *(device const half2 *)blk;
+	const float d  = float(dm.x);
+	const float m  = float(dm.y);
+	const uint qh  = *(device const uint *)(blk + 4u);
+	device const ushort *qs = (device const ushort *)(blk + 8u);
+	const uint sh = h * 4u;
+	const uint hb = h * 16u;
+	#pragma unroll
+	for (uint i = 0u; i < 8u; i++) {
+		const uint q16 = uint(qs[i]);
+		const uint x0  = ((q16 >> sh) & 0x0Fu) | (((qh >> (hb + 2u * i)) & 1u) << 4);
+		const uint x1  = ((q16 >> (8u + sh)) & 0x0Fu) | (((qh >> (hb + 2u * i + 1u)) & 1u) << 4);
+		v[2u * i]      = fma(d, float(x0), m);
+		v[2u * i + 1u] = fma(d, float(x1), m);
+	}
+}
+
+template <>
+inline void ggml_decode16<GGML_Q8_0>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 5) * 34ul;
+	const float d = float(*(device const half *)blk);
+	device const ushort *qs = (device const ushort *)(blk + 2u + h * 16u);
+	#pragma unroll
+	for (uint i = 0u; i < 8u; i++) {
+		const uint q16 = uint(qs[i]);
+		v[2u * i]      = d * float(int(as_type<char>(uchar(q16 & 0xFFu))));
+		v[2u * i + 1u] = d * float(int(as_type<char>(uchar(q16 >> 8))));
+	}
+}
+
+/* The 32-element step at k0 inside a 256-element K-quant super-block is sub-block sb = (k0 >> 5) & 7. */
+template <>
+inline void ggml_decode16<GGML_Q4_K>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 8) * 144ul;
+	const uint sb = (k0 >> 5) & 7u;
+	const uint j  = sb >> 1;
+	const uint hi = (sb & 1u) * 4u;
+	const half2 dm = *(device const half2 *)blk;
+	uchar sc = 0, mn = 0;
+	get_scale_min_k4(sb, blk + 4u, sc, mn);
+	const float d1  = float(dm.x) * float(sc);
+	const float min1 = float(dm.y) * float(mn);
+	device const uint *qs = (device const uint *)(blk + 16u + j * 32u + h * 16u);
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++) {
+		const uint q = (qs[t >> 2] >> ((t & 3u) * 8u + hi)) & 0x0Fu;
+		v[t] = d1 * float(q) - min1;
+	}
+}
+
+template <>
+inline void ggml_decode16<GGML_Q5_K>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 8) * 176ul;
+	const uint sb = (k0 >> 5) & 7u;
+	const uint j  = sb >> 1;
+	const uint hi = (sb & 1u) * 4u;
+	const half2 dm = *(device const half2 *)blk;
+	uchar sc = 0, mn = 0;
+	get_scale_min_k4(sb, blk + 4u, sc, mn);
+	const float d1  = float(dm.x) * float(sc);
+	const float min1 = float(dm.y) * float(mn);
+	device const uint *qh = (device const uint *)(blk + 16u + h * 16u);
+	device const uint *qs = (device const uint *)(blk + 48u + j * 32u + h * 16u);
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++) {
+		const uint sh = (t & 3u) * 8u;
+		const uint q  = ((qs[t >> 2] >> (sh + hi)) & 0x0Fu) + (((qh[t >> 2] >> (sh + sb)) & 1u) << 4);
+		v[t] = d1 * float(q) - min1;
+	}
+}
+
+template <>
+inline void ggml_decode16<GGML_Q6_K>(device const uchar *wr, uint k0, uint h, uint, thread float (&v)[16])
+{
+	device const uchar *blk = wr + ulong(k0 >> 8) * 210ul;
+	const uint c  = (k0 >> 5) & 7u;
+	const uint n  = c >> 2;
+	const uint qd = c & 3u;
+	const float d = float(*(device const half *)(blk + 208u));
+	device const char *scp = (device const char *)(blk + 192u + n * 8u);
+	const float dsc = d * float(scp[h + 2u * qd]);
+	device const ushort *ql = (device const ushort *)(blk + n * 64u + (qd & 1u) * 32u + h * 16u);
+	device const ushort *qh = (device const ushort *)(blk + 128u + n * 32u + h * 16u);
+	const uint ql_sh = (qd >> 1) * 4u;
+	const uint qh_sh = qd * 2u;
+	#pragma unroll
+	for (uint i = 0u; i < 8u; i++) {
+		const uint l16 = uint(ql[i]);
+		const uint h16 = uint(qh[i]);
+		const uint q0 = ((l16 >> ql_sh) & 0x0Fu) | (((h16 >> qh_sh) & 3u) << 4);
+		const uint q1 = ((l16 >> (8u + ql_sh)) & 0x0Fu) | (((h16 >> (8u + qh_sh)) & 3u) << 4);
+		v[2u * i]      = dsc * float(int(q0) - 32);
+		v[2u * i + 1u] = dsc * float(int(q1) - 32);
+	}
+}
+
+template <uint QTYPE, typename T_TILE, uint LD>
+inline void ggml_load_b_tile(threadgroup T_TILE *sh_B,
+			     device const uchar *W,
+			     uint                row_bytes,
+			     uint                n_valid,
+			     uint                k0,
+			     uint                K,
+			     uint                tid)
+{
+	const uint n = tid >> 1;
+	const uint h = tid & 1u;
+	float v[16];
+	if (n < n_valid) {
+		ggml_decode16<QTYPE>(W + ulong(n) * ulong(row_bytes), k0, h, K, v);
+	} else {
+		#pragma unroll
+		for (uint t = 0u; t < 16u; t++)
+			v[t] = 0.0f;
+	}
+	threadgroup T_TILE *dst = sh_B + n * LD + h * 16u;
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++)
+		dst[t] = T_TILE(v[t]);
+}
+
+#ifndef CINDER_METAL4_COMPANION
+
+/* -------------------------------------------------------------------------- */
 /* Vectorized simdgroup dot-product primitives (32 lanes -> scalar sum)       */
 /* Reused identically by single-token decode matmul AND MoE routed experts!   */
 /* -------------------------------------------------------------------------- */
@@ -1695,5 +1928,214 @@ DEFINE_MOE_DOWN_KERNEL(moe_down_weighted_reduce_q4_k,   GGML_Q4_K)
 DEFINE_MOE_DOWN_KERNEL(moe_down_weighted_reduce_q5_k,   GGML_Q5_K)
 DEFINE_MOE_DOWN_KERNEL(moe_down_weighted_reduce_q6_k,   GGML_Q6_K)
 DEFINE_MOE_DOWN_KERNEL(moe_down_weighted_reduce_iq4_nl,     GGML_IQ4_NL)
+
+/* -------------------------------------------------------------------------- */
+/* Metal 3.1 simdgroup_matrix GEMM: matmul_<type>_mma                          */
+/*   Grid: (ceil(R / 64), ceil(n_tokens / 32), 1) TGs, 128 threads             */
+/*   Y[m, r] = sum_k X[m, k] * W[r, k] (+ bias[r]); half operands (bfloat for  */
+/*   BF16 weights), FP32 accumulation. Same buffer bindings as the scalar      */
+/*   matmul_<type> kernels; selected for n_tokens >= kWmmaMinTokens.           */
+/* -------------------------------------------------------------------------- */
+
+template <uint QTYPE, typename T_MMA>
+inline void matmul_ggml_mma_impl(device const float   *X,
+				 device const uchar   *W,
+				 device const float   *bias,
+				 device float         *Y,
+				 constant MatmulParams &p,
+				 threadgroup float    *sh_C,
+				 uint2                 tgid,
+				 uint                  tid,
+				 uint                  sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	const uint m0 = tgid.y * MMA_BM;
+	if (n0 >= p.R || m0 >= p.n_tokens)
+		return;
+
+	threadgroup T_MMA *sh_A = (threadgroup T_MMA *)sh_C;
+	threadgroup T_MMA *sh_B = sh_A + MMA_BM * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	device const uchar *Wt = W + ulong(n0) * ulong(p.row_bytes);
+
+	simdgroup_float8x8 acc[2][4];
+	metal_mma_zero_acc(acc);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<T_MMA>(sh_A, X, m0, k0, p.n_tokens, p.K, tid);
+		ggml_load_b_tile<QTYPE, T_MMA, MMA_LD>(sh_B, Wt, p.row_bytes, n_valid, k0, p.K, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep<T_MMA>(sh_A, sh_B, acc, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_store(sh_C, Y, bias, p.has_bias, acc, m0, n0, p.n_tokens, p.R,
+				 sg_m, sg_n, tid);
+}
+
+#define DEFINE_MATMUL_GGML_MMA_KERNEL(NAME, QTYPE, T_MMA)                                    \
+kernel void NAME(device const float    *X    [[buffer(0)]],                                  \
+		 device const uchar    *W    [[buffer(1)]],                                  \
+		 device const float    *bias [[buffer(2)]],                                  \
+		 device float          *Y    [[buffer(3)]],                                  \
+		 constant MatmulParams &p    [[buffer(4)]],                                  \
+		 uint2 tgid                  [[threadgroup_position_in_grid]],               \
+		 uint  tid                   [[thread_index_in_threadgroup]],                \
+		 uint  sg                    [[simdgroup_index_in_threadgroup]])             \
+{                                                                                            \
+	threadgroup float sh_mem[MMA_SMEM_FLOATS];                                           \
+	matmul_ggml_mma_impl<QTYPE, T_MMA>(X, W, bias, Y, p, sh_mem, tgid, tid, sg);         \
+}
+
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_f32_mma,    GGML_F32,    half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_f16_mma,    GGML_F16,    half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_bf16_mma,   GGML_BF16,   bfloat)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q4_0_mma,   GGML_Q4_0,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q5_0_mma,   GGML_Q5_0,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q5_1_mma,   GGML_Q5_1,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q8_0_mma,   GGML_Q8_0,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q4_k_mma,   GGML_Q4_K,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q5_k_mma,   GGML_Q5_K,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_q6_k_mma,   GGML_Q6_K,   half)
+DEFINE_MATMUL_GGML_MMA_KERNEL(matmul_iq4_nl_mma, GGML_IQ4_NL, half)
+
+/* -------------------------------------------------------------------------- */
+/* Token-grouped MoE GEMMs (indirect dispatch, one tile of <= 32 rows of one   */
+/* local expert per threadgroup):                                              */
+/*   moe_grouped_gate_up_swiglu_<type>_mma                                     */
+/*     Grid: (ceil(d_ff_exp / 64), tile_count, 1) from moe_group_tokens        */
+/*     sorted_act[row, c] = silu(gate[row, c]) * up[row, c]                    */
+/*   moe_grouped_down_<type>_mma                                               */
+/*     Grid: (ceil(d_model / 64), tile_count, 1)                               */
+/*     sorted_out[row, c] = down[expert][c] . sorted_act[row]  (unweighted)    */
+/* -------------------------------------------------------------------------- */
+
+template <uint QTYPE, typename T_MMA>
+inline void moe_grouped_gate_up_ggml_mma_impl(device const float             *sorted_x,
+					      device const uchar             *gate_w,
+					      device const uchar             *up_w,
+					      device const MetalMoeTileDesc  *tile_map,
+					      device float                   *sorted_act,
+					      constant MetalMoeGroupedGgmlParams &p,
+					      threadgroup float              *sh_mem,
+					      uint2                           tgid,
+					      uint                            tid,
+					      uint                            sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+
+	threadgroup T_MMA *sh_A  = (threadgroup T_MMA *)sh_mem;
+	threadgroup T_MMA *sh_Bg = sh_A + MMA_BM * MMA_LD;
+	threadgroup T_MMA *sh_Bu = sh_Bg + MMA_BN * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	device const float *Xt = sorted_x + ulong(td.m_start) * ulong(p.K);
+	device const uchar *Wg = gate_w + ulong(td.local_exp) * p.gate_exp_stride +
+				 ulong(n0) * ulong(p.gate_row_bytes);
+	device const uchar *Wu = up_w + p.up_base_offset + ulong(td.local_exp) * p.up_exp_stride +
+				 ulong(n0) * ulong(p.up_row_bytes);
+
+	simdgroup_float8x8 acc_g[2][4];
+	simdgroup_float8x8 acc_u[2][4];
+	metal_mma_zero_acc(acc_g);
+	metal_mma_zero_acc(acc_u);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<T_MMA>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
+		ggml_load_b_tile<QTYPE, T_MMA, MMA_LD>(sh_Bg, Wg, p.gate_row_bytes, n_valid, k0, p.K, tid);
+		ggml_load_b_tile<QTYPE, T_MMA, MMA_LD>(sh_Bu, Wu, p.up_row_bytes, n_valid, k0, p.K, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep2<T_MMA>(sh_A, sh_Bg, sh_Bu, acc_g, acc_u, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_swiglu_store(sh_mem, sorted_act + ulong(td.m_start) * ulong(p.R),
+					acc_g, acc_u, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+template <uint QTYPE, typename T_MMA>
+inline void moe_grouped_down_ggml_mma_impl(device const float             *sorted_act,
+					   device const uchar             *down_w,
+					   device const MetalMoeTileDesc  *tile_map,
+					   device float                   *sorted_out,
+					   constant MetalMoeGroupedGgmlParams &p,
+					   threadgroup float              *sh_C,
+					   uint2                           tgid,
+					   uint                            tid,
+					   uint                            sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+
+	threadgroup T_MMA *sh_A = (threadgroup T_MMA *)sh_C;
+	threadgroup T_MMA *sh_B = sh_A + MMA_BM * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	device const float *Xt = sorted_act + ulong(td.m_start) * ulong(p.K);
+	device const uchar *Wd = down_w + ulong(td.local_exp) * p.gate_exp_stride +
+				 ulong(n0) * ulong(p.gate_row_bytes);
+
+	simdgroup_float8x8 acc[2][4];
+	metal_mma_zero_acc(acc);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<T_MMA>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
+		ggml_load_b_tile<QTYPE, T_MMA, MMA_LD>(sh_B, Wd, p.gate_row_bytes, n_valid, k0, p.K, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep<T_MMA>(sh_A, sh_B, acc, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_store(sh_C, sorted_out + ulong(td.m_start) * ulong(p.R), sorted_out, 0u,
+				 acc, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+#define DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(SUFFIX, QTYPE, T_MMA)                                    \
+kernel void moe_grouped_gate_up_swiglu_##SUFFIX##_mma(                                              \
+		device const float                 *sorted_x   [[buffer(0)]],                       \
+		device const uchar                 *gate_w     [[buffer(1)]],                       \
+		device const uchar                 *up_w       [[buffer(2)]],                       \
+		device const MetalMoeTileDesc      *tile_map   [[buffer(3)]],                       \
+		device float                       *sorted_act [[buffer(4)]],                       \
+		constant MetalMoeGroupedGgmlParams &p          [[buffer(5)]],                       \
+		uint2 tgid                                      [[threadgroup_position_in_grid]],   \
+		uint  tid                                       [[thread_index_in_threadgroup]],    \
+		uint  sg                                        [[simdgroup_index_in_threadgroup]]) \
+{                                                                                                    \
+	threadgroup float sh_mem[MMA_SMEM_GATE_UP_FLOATS];                                           \
+	moe_grouped_gate_up_ggml_mma_impl<QTYPE, T_MMA>(sorted_x, gate_w, up_w, tile_map,            \
+							sorted_act, p, sh_mem, tgid, tid, sg);       \
+}                                                                                                    \
+kernel void moe_grouped_down_##SUFFIX##_mma(                                                        \
+		device const float                 *sorted_act [[buffer(0)]],                       \
+		device const uchar                 *down_w     [[buffer(1)]],                       \
+		device const MetalMoeTileDesc      *tile_map   [[buffer(2)]],                       \
+		device float                       *sorted_out [[buffer(3)]],                       \
+		constant MetalMoeGroupedGgmlParams &p          [[buffer(4)]],                       \
+		uint2 tgid                                      [[threadgroup_position_in_grid]],   \
+		uint  tid                                       [[thread_index_in_threadgroup]],    \
+		uint  sg                                        [[simdgroup_index_in_threadgroup]]) \
+{                                                                                                    \
+	threadgroup float sh_mem[MMA_SMEM_FLOATS];                                                   \
+	moe_grouped_down_ggml_mma_impl<QTYPE, T_MMA>(sorted_act, down_w, tile_map, sorted_out,       \
+						     p, sh_mem, tgid, tid, sg);                      \
+}
+
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(f32,    GGML_F32,    half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(f16,    GGML_F16,    half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(bf16,   GGML_BF16,   bfloat)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q4_0,   GGML_Q4_0,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q5_0,   GGML_Q5_0,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q5_1,   GGML_Q5_1,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q8_0,   GGML_Q8_0,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q4_k,   GGML_Q4_K,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q5_k,   GGML_Q5_K,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q6_k,   GGML_Q6_K,   half)
+DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(iq4_nl, GGML_IQ4_NL, half)
+
+#endif /* CINDER_METAL4_COMPANION */
 
 #endif /* CINDER_ENGINE_QUANT_GGML_METAL */

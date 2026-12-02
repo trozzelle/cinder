@@ -14,6 +14,7 @@
 #include "kernels/metal_params.h"
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -52,8 +53,127 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device,
 }
 
 /* -------------------------------------------------------------------------- */
+/* Matrix-core path selection and dispatch shared by every format handler     */
+/* -------------------------------------------------------------------------- */
+
+/* Kernel family used for one dispatch. */
+enum class KernelClass {
+	Scalar, /* existing GEMV / MATMUL_TILE_T kernels */
+	Mma,    /* Metal 3.1 simdgroup_matrix kernels, 32-token tiles */
+	Mpp,    /* Metal 4 MetalPerformancePrimitives matmul2d kernels, 64-token tiles */
+};
+
+/*
+ * Maps the requested MatmulPath onto a kernel family for a dispatch over n_tokens rows:
+ *   Scalar, or fewer than kWmmaMinTokens rows  -> Scalar (decode keeps its GEMV kernels)
+ *   Mpp                                         -> Mpp, or -ENOTSUP without a Metal 4 library
+ *   Auto                                        -> Mpp when the Metal 4 library is loaded, else Mma
+ *   Wmma                                        -> Mma
+ */
+int select_kernel_class(MatmulPath path, uint32_t n_tokens, bool have_mpp, KernelClass &out)
+{
+	if (path == MatmulPath::Mpp && !have_mpp)
+		return -ENOTSUP;
+	if (path == MatmulPath::Scalar || n_tokens < kWmmaMinTokens) {
+		out = KernelClass::Scalar;
+		return 0;
+	}
+	out = (path == MatmulPath::Mpp || (path == MatmulPath::Auto && have_mpp))
+		      ? KernelClass::Mpp
+		      : KernelClass::Mma;
+	return 0;
+}
+
+/* Matrix-core pipelines of one weight variant: dense matmul + grouped MoE gate/up + grouped MoE down. */
+struct MatrixCorePsoSet {
+	id<MTLComputePipelineState> matmul  = nil;
+	id<MTLComputePipelineState> gate_up = nil;
+	id<MTLComputePipelineState> down    = nil;
+
+	void release()
+	{
+		release_pso(matmul);
+		release_pso(gate_up);
+		release_pso(down);
+	}
+};
+
+/*
+ * Builds matmul_<variant>_<kind>, moe_grouped_gate_up_swiglu_<variant>_<kind> and
+ * moe_grouped_down_<variant>_<kind> from `library` (kind: "mma" or "mpp").
+ * Releases whatever was created and returns false when any function is missing.
+ */
+bool make_matrix_core_set(id<MTLDevice> device,
+			  id<MTLLibrary> library,
+			  const char *variant,
+			  const char *kind,
+			  MatrixCorePsoSet &out)
+{
+	char name[128];
+	std::snprintf(name, sizeof(name), "matmul_%s_%s", variant, kind);
+	out.matmul = make_pso(device, library, name);
+	std::snprintf(name, sizeof(name), "moe_grouped_gate_up_swiglu_%s_%s", variant, kind);
+	out.gate_up = make_pso(device, library, name);
+	std::snprintf(name, sizeof(name), "moe_grouped_down_%s_%s", variant, kind);
+	out.down = make_pso(device, library, name);
+	if (out.matmul == nil || out.gate_up == nil || out.down == nil) {
+		out.release();
+		return false;
+	}
+	return true;
+}
+
+/* Dense matrix-core launch: one [BM x 64] output tile per 128-thread threadgroup. */
+void dispatch_matrix_core(id<MTLComputeCommandEncoder> enc,
+			  KernelClass cls,
+			  uint32_t R,
+			  uint32_t n_tokens)
+{
+	const uint32_t bm = (cls == KernelClass::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+	[enc dispatchThreadgroups:MTLSizeMake((R + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN,
+					      (n_tokens + bm - 1u) / bm, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+}
+
+/* Grouped-MoE launch driven by the GPU-written dispatch record at `offset`. */
+void dispatch_grouped(id<MTLComputeCommandEncoder> enc,
+		      id<MTLBuffer> indirect_args,
+		      size_t offset)
+{
+	[enc dispatchThreadgroupsWithIndirectBuffer:indirect_args
+				indirectBufferOffset:static_cast<NSUInteger>(offset)
+			       threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+}
+
+/* -------------------------------------------------------------------------- */
 /* Built-in handler 1: WeightFormat::GgmlBlock (11 pure GGML block types)     */
 /* -------------------------------------------------------------------------- */
+
+constexpr size_t kGgmlVariants = 11u;
+
+/* Kernel-name suffix of every GGML type, in ggml_variant() order. */
+const char *const kGgmlVariantNames[kGgmlVariants] = {
+	"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl",
+};
+
+/* Index into kGgmlVariantNames for a GGML type, or -1 when unsupported. */
+int ggml_variant(GgmlType t)
+{
+	switch (t) {
+	case GgmlType::F32:    return 0;
+	case GgmlType::F16:    return 1;
+	case GgmlType::BF16:   return 2;
+	case GgmlType::Q4_0:   return 3;
+	case GgmlType::Q5_0:   return 4;
+	case GgmlType::Q5_1:   return 5;
+	case GgmlType::Q8_0:   return 6;
+	case GgmlType::Q4_K:   return 7;
+	case GgmlType::Q5_K:   return 8;
+	case GgmlType::Q6_K:   return 9;
+	case GgmlType::IQ4_NL: return 10;
+	default:               return -1;
+	}
+}
 
 struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_embed         = nil;
@@ -94,6 +214,11 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_moe_down_q5_k   = nil;
 	id<MTLComputePipelineState> pso_moe_down_q6_k   = nil;
 	id<MTLComputePipelineState> pso_moe_down_iq4_nl = nil;
+
+	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
+	MatrixCorePsoSet mma[kGgmlVariants];
+	MatrixCorePsoSet mpp[kGgmlVariants];
+	bool             have_mpp = false;
 };
 
 struct GgmlPsoSpec {
@@ -146,6 +271,11 @@ void ggml_release_pipelines(void *raw)
 		return;
 	for (const auto &spec : kGgmlPsoSpecs)
 		release_pso(st->*(spec.slot));
+	for (size_t v = 0u; v < kGgmlVariants; v++) {
+		st->mma[v].release();
+		st->mpp[v].release();
+	}
+	st->have_mpp = false;
 }
 
 int ggml_init_pipelines(void *raw,
@@ -153,7 +283,6 @@ int ggml_init_pipelines(void *raw,
 			id<MTLLibrary> library,
 			id<MTLLibrary> metal4_library)
 {
-	(void)metal4_library;
 	auto *st = static_cast<GgmlMetalState *>(raw);
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
@@ -165,6 +294,15 @@ int ggml_init_pipelines(void *raw,
 			return -EINVAL;
 		}
 	}
+	for (size_t v = 0u; v < kGgmlVariants; v++) {
+		if (!make_matrix_core_set(device, library, kGgmlVariantNames[v], "mma", st->mma[v]) ||
+		    (metal4_library != nil &&
+		     !make_matrix_core_set(device, metal4_library, kGgmlVariantNames[v], "mpp", st->mpp[v]))) {
+			ggml_release_pipelines(st);
+			return -EINVAL;
+		}
+	}
+	st->have_mpp = (metal4_library != nil);
 	return 0;
 }
 
@@ -336,10 +474,27 @@ int ggml_encode_matmul(const void *raw,
 	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
 	    !ggml_supports_weight(raw, w))
 		return -EINVAL;
-	if (matmul_path == MatmulPath::Mpp)
-		return -ENOTSUP;
+	KernelClass cls = KernelClass::Scalar;
+	/* F32 weights (e.g. MoE routers) stay on the exact FP32 kernel: the matrix-core
+	 * kernels round weights and activations through half. */
+	if (w.type == GgmlType::F32) {
+		if (matmul_path == MatmulPath::Mpp && !st->have_mpp)
+			return -ENOTSUP;
+	} else {
+		const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+		if (src != 0)
+			return src;
+	}
 
-	id<MTLComputePipelineState> pso = ggml_matmul_pso(st, w.type);
+	id<MTLComputePipelineState> pso = nil;
+	if (cls == KernelClass::Scalar) {
+		pso = ggml_matmul_pso(st, w.type);
+	} else {
+		const int v = ggml_variant(w.type);
+		if (v < 0)
+			return -ENOTSUP;
+		pso = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v].matmul;
+	}
 	if (pso == nil)
 		return -ENOTSUP;
 
@@ -357,6 +512,10 @@ int ggml_encode_matmul(const void *raw,
 	[enc setBuffer:y offset:0 atIndex:3];
 	[enc setBytes:&p length:sizeof(p) atIndex:4];
 
+	if (cls != KernelClass::Scalar) {
+		dispatch_matrix_core(enc, cls, w.R, n_tokens);
+		return 0;
+	}
 	const uint32_t row_tgs = (w.R + 3u) / 4u;
 	const uint32_t tok_tgs = (n_tokens + 3u) / 4u;
 	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
@@ -496,6 +655,22 @@ int ggml_encode_moe_down(const void *raw,
 /* Built-in handler 2: WeightFormat::MlxAffine (zero-copy 3-plane)            */
 /* -------------------------------------------------------------------------- */
 
+constexpr size_t kMlxVariants = 6u;
+
+/* Kernel-name suffix of every (bits, group_size) variant, in mlx_variant() order. */
+const char *const kMlxVariantNames[kMlxVariants] = {
+	"mlx_q4_g32", "mlx_q4_g64", "mlx_q4_g128",
+	"mlx_q8_g32", "mlx_q8_g64", "mlx_q8_g128",
+};
+
+/* Index into kMlxVariantNames for a (bits, group_size) pair, or -1 when unsupported. */
+int mlx_variant(uint32_t bits, uint32_t gs)
+{
+	const int b = (bits == 4u) ? 0 : ((bits == 8u) ? 3 : -1);
+	const int g = (gs == 32u) ? 0 : ((gs == 64u) ? 1 : ((gs == 128u) ? 2 : -1));
+	return (b < 0 || g < 0) ? -1 : (b + g);
+}
+
 struct MlxMetalState {
 	id<MTLComputePipelineState> pso_embed = nil;
 
@@ -520,6 +695,11 @@ struct MlxMetalState {
 	id<MTLComputePipelineState> pso_moe_down_q8_g32  = nil;
 	id<MTLComputePipelineState> pso_moe_down_q8_g64  = nil;
 	id<MTLComputePipelineState> pso_moe_down_q8_g128 = nil;
+
+	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
+	MatrixCorePsoSet mma[kMlxVariants];
+	MatrixCorePsoSet mpp[kMlxVariants];
+	bool             have_mpp = false;
 };
 
 struct MlxPsoSpec {
@@ -557,6 +737,11 @@ void mlx_release_pipelines(void *raw)
 		return;
 	for (const auto &spec : kMlxPsoSpecs)
 		release_pso(st->*(spec.slot));
+	for (size_t v = 0u; v < kMlxVariants; v++) {
+		st->mma[v].release();
+		st->mpp[v].release();
+	}
+	st->have_mpp = false;
 }
 
 int mlx_init_pipelines(void *raw,
@@ -564,7 +749,6 @@ int mlx_init_pipelines(void *raw,
 		       id<MTLLibrary> library,
 		       id<MTLLibrary> metal4_library)
 {
-	(void)metal4_library;
 	auto *st = static_cast<MlxMetalState *>(raw);
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
@@ -576,6 +760,15 @@ int mlx_init_pipelines(void *raw,
 			return -EINVAL;
 		}
 	}
+	for (size_t v = 0u; v < kMlxVariants; v++) {
+		if (!make_matrix_core_set(device, library, kMlxVariantNames[v], "mma", st->mma[v]) ||
+		    (metal4_library != nil &&
+		     !make_matrix_core_set(device, metal4_library, kMlxVariantNames[v], "mpp", st->mpp[v]))) {
+			mlx_release_pipelines(st);
+			return -EINVAL;
+		}
+	}
+	st->have_mpp = (metal4_library != nil);
 	return 0;
 }
 
@@ -805,10 +998,20 @@ int mlx_encode_matmul(const void *raw,
 	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
 	    !mlx_supports_weight(raw, w))
 		return -EINVAL;
-	if (matmul_path == MatmulPath::Mpp)
-		return -ENOTSUP;
+	KernelClass cls = KernelClass::Scalar;
+	const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+	if (src != 0)
+		return src;
 
-	id<MTLComputePipelineState> pso = mlx_matmul_pso(st, w.bits, w.group_size);
+	id<MTLComputePipelineState> pso = nil;
+	if (cls == KernelClass::Scalar) {
+		pso = mlx_matmul_pso(st, w.bits, w.group_size);
+	} else {
+		const int v = mlx_variant(w.bits, w.group_size);
+		if (v < 0)
+			return -ENOTSUP;
+		pso = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v].matmul;
+	}
 	if (pso == nil)
 		return -ENOTSUP;
 
@@ -833,6 +1036,10 @@ int mlx_encode_matmul(const void *raw,
 	[enc setBuffer:y offset:0 atIndex:5];
 	[enc setBytes:&p length:sizeof(p) atIndex:6];
 
+	if (cls != KernelClass::Scalar) {
+		dispatch_matrix_core(enc, cls, w.R, n_tokens);
+		return 0;
+	}
 	const uint32_t row_tgs = (w.R + 3u) / 4u;
 	const uint32_t tok_tgs = (n_tokens + 3u) / 4u;
 	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
@@ -994,6 +1201,257 @@ int mlx_encode_moe_down(const void *raw,
 	return 0;
 }
 
+int ggml_encode_moe_grouped_gate_up(const void *raw,
+				    id<MTLComputeCommandEncoder> enc,
+				    id<MTLBuffer> sorted_x,
+				    const MetalExpertWeight &gate_w,
+				    const MetalExpertWeight &up_w,
+				    bool fused_gate_up,
+				    id<MTLBuffer> tile_map,
+				    id<MTLBuffer> indirect_args,
+				    id<MTLBuffer> sorted_act,
+				    uint32_t d_model,
+				    uint32_t d_ff_exp,
+				    MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const GgmlMetalState *>(raw);
+	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_act == nil || d_model == 0u || d_ff_exp == 0u)
+		return -EINVAL;
+
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	if (!ggml_supports_expert_weight(raw, gate_w) || !ggml_supports_expert_weight(raw, u_ref))
+		return -EINVAL;
+	if (gate_w.bufs[0] == nil || u_ref.bufs[0] == nil)
+		return -EINVAL;
+	if (gate_w.K != d_model || u_ref.K != d_model)
+		return -EINVAL;
+	if (fused_gate_up
+		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
+		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
+		return -EINVAL;
+	/* One tile loader decodes both gate and up: mixed types stay on the per-token path. */
+	if (gate_w.type != u_ref.type)
+		return -ENOTSUP;
+	const int v = ggml_variant(gate_w.type);
+	if (v < 0)
+		return -ENOTSUP;
+
+	KernelClass cls = KernelClass::Scalar;
+	int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	const MatrixCorePsoSet &set = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v];
+	if (cls == KernelClass::Scalar || set.gate_up == nil)
+		return -ENOTSUP;
+
+	MetalMoeGroupedGgmlParams gp{};
+	gp.gate_exp_stride = gate_w.expert_stride[0];
+	gp.up_exp_stride   = u_ref.expert_stride[0];
+	gp.up_base_offset  = fused_gate_up
+			     ? (static_cast<uint64_t>(d_ff_exp) * gate_w.row_bytes[0])
+			     : 0u;
+	gp.K               = d_model;
+	gp.R               = d_ff_exp;
+	gp.gate_row_bytes  = gate_w.row_bytes[0];
+	gp.up_row_bytes    = u_ref.row_bytes[0];
+
+	[enc setComputePipelineState:set.gate_up];
+	[enc setBuffer:sorted_x offset:0 atIndex:0];
+	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:2];
+	[enc setBuffer:tile_map offset:0 atIndex:3];
+	[enc setBuffer:sorted_act offset:0 atIndex:4];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:5];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, gate_up));
+	return 0;
+}
+
+int ggml_encode_moe_grouped_down(const void *raw,
+				 id<MTLComputeCommandEncoder> enc,
+				 id<MTLBuffer> sorted_act,
+				 const MetalExpertWeight &down_w,
+				 id<MTLBuffer> tile_map,
+				 id<MTLBuffer> indirect_args,
+				 id<MTLBuffer> sorted_out,
+				 uint32_t d_ff_exp,
+				 uint32_t d_model,
+				 MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const GgmlMetalState *>(raw);
+	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_out == nil || d_ff_exp == 0u || d_model == 0u)
+		return -EINVAL;
+	if (!ggml_supports_expert_weight(raw, down_w) || down_w.bufs[0] == nil)
+		return -EINVAL;
+	if (down_w.K != d_ff_exp || down_w.R < d_model)
+		return -EINVAL;
+	const int v = ggml_variant(down_w.type);
+	if (v < 0)
+		return -ENOTSUP;
+
+	KernelClass cls = KernelClass::Scalar;
+	int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	const MatrixCorePsoSet &set = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v];
+	if (cls == KernelClass::Scalar || set.down == nil)
+		return -ENOTSUP;
+
+	MetalMoeGroupedGgmlParams gp{};
+	gp.gate_exp_stride = down_w.expert_stride[0];
+	gp.K               = d_ff_exp;
+	gp.R               = d_model;
+	gp.gate_row_bytes  = down_w.row_bytes[0];
+
+	[enc setComputePipelineState:set.down];
+	[enc setBuffer:sorted_act offset:0 atIndex:0];
+	[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:tile_map offset:0 atIndex:2];
+	[enc setBuffer:sorted_out offset:0 atIndex:3];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:4];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, down));
+	return 0;
+}
+
+int mlx_encode_moe_grouped_gate_up(const void *raw,
+				   id<MTLComputeCommandEncoder> enc,
+				   id<MTLBuffer> sorted_x,
+				   const MetalExpertWeight &gate_w,
+				   const MetalExpertWeight &up_w,
+				   bool fused_gate_up,
+				   id<MTLBuffer> tile_map,
+				   id<MTLBuffer> indirect_args,
+				   id<MTLBuffer> sorted_act,
+				   uint32_t d_model,
+				   uint32_t d_ff_exp,
+				   MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const MlxMetalState *>(raw);
+	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_act == nil || d_model == 0u || d_ff_exp == 0u)
+		return -EINVAL;
+
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	if (!mlx_supports_expert_weight(raw, gate_w) || !mlx_supports_expert_weight(raw, u_ref))
+		return -EINVAL;
+	for (uint32_t p = 0u; p < 3u; p++) {
+		if (gate_w.bufs[p] == nil || u_ref.bufs[p] == nil)
+			return -EINVAL;
+	}
+	if (gate_w.K != d_model || u_ref.K != d_model)
+		return -EINVAL;
+	if (fused_gate_up
+		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
+		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
+		return -EINVAL;
+	/* One tile loader decodes both gate and up: mixed quantization stays on the per-token path. */
+	if (gate_w.bits != u_ref.bits || gate_w.group_size != u_ref.group_size)
+		return -ENOTSUP;
+	const int v = mlx_variant(gate_w.bits, gate_w.group_size);
+	if (v < 0)
+		return -ENOTSUP;
+
+	KernelClass cls = KernelClass::Scalar;
+	int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	const MatrixCorePsoSet &set = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v];
+	if (cls == KernelClass::Scalar || set.gate_up == nil)
+		return -ENOTSUP;
+
+	MetalMoeGroupedMlxParams gp{};
+	gp.gate_w_exp_words = gate_w.expert_stride[0] >> 2;
+	gp.gate_s_exp_bytes = gate_w.expert_stride[1];
+	gp.gate_b_exp_bytes = gate_w.expert_stride[2];
+	gp.up_w_exp_words   = u_ref.expert_stride[0] >> 2;
+	gp.up_s_exp_bytes   = u_ref.expert_stride[1];
+	gp.up_b_exp_bytes   = u_ref.expert_stride[2];
+	gp.K                = d_model;
+	gp.R                = d_ff_exp;
+	gp.up_row_offset    = fused_gate_up ? d_ff_exp : 0u;
+	gp.gate_w_row_words = gate_w.row_bytes[0] >> 2;
+	gp.gate_s_row_bytes = gate_w.row_bytes[1];
+	gp.gate_b_row_bytes = gate_w.row_bytes[2];
+	gp.gate_scale_dtype = static_cast<uint32_t>(gate_w.plane_dtypes[1]);
+	gp.gate_bias_dtype  = static_cast<uint32_t>(gate_w.plane_dtypes[2]);
+	gp.up_w_row_words   = u_ref.row_bytes[0] >> 2;
+	gp.up_s_row_bytes   = u_ref.row_bytes[1];
+	gp.up_b_row_bytes   = u_ref.row_bytes[2];
+	gp.up_scale_dtype   = static_cast<uint32_t>(u_ref.plane_dtypes[1]);
+	gp.up_bias_dtype    = static_cast<uint32_t>(u_ref.plane_dtypes[2]);
+
+	[enc setComputePipelineState:set.gate_up];
+	[enc setBuffer:sorted_x offset:0 atIndex:0];
+	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:gate_w.bufs[2] offset:0 atIndex:3];
+	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:4];
+	[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:5];
+	[enc setBuffer:u_ref.bufs[2] offset:0 atIndex:6];
+	[enc setBuffer:tile_map offset:0 atIndex:7];
+	[enc setBuffer:sorted_act offset:0 atIndex:8];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:9];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, gate_up));
+	return 0;
+}
+
+int mlx_encode_moe_grouped_down(const void *raw,
+				id<MTLComputeCommandEncoder> enc,
+				id<MTLBuffer> sorted_act,
+				const MetalExpertWeight &down_w,
+				id<MTLBuffer> tile_map,
+				id<MTLBuffer> indirect_args,
+				id<MTLBuffer> sorted_out,
+				uint32_t d_ff_exp,
+				uint32_t d_model,
+				MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const MlxMetalState *>(raw);
+	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_out == nil || d_ff_exp == 0u || d_model == 0u)
+		return -EINVAL;
+	if (!mlx_supports_expert_weight(raw, down_w) ||
+	    down_w.bufs[0] == nil || down_w.bufs[1] == nil || down_w.bufs[2] == nil)
+		return -EINVAL;
+	if (down_w.K != d_ff_exp || down_w.R < d_model)
+		return -EINVAL;
+	const int v = mlx_variant(down_w.bits, down_w.group_size);
+	if (v < 0)
+		return -ENOTSUP;
+
+	KernelClass cls = KernelClass::Scalar;
+	int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	const MatrixCorePsoSet &set = ((cls == KernelClass::Mpp) ? st->mpp : st->mma)[v];
+	if (cls == KernelClass::Scalar || set.down == nil)
+		return -ENOTSUP;
+
+	MetalMoeGroupedMlxParams gp{};
+	gp.gate_w_exp_words = down_w.expert_stride[0] >> 2;
+	gp.gate_s_exp_bytes = down_w.expert_stride[1];
+	gp.gate_b_exp_bytes = down_w.expert_stride[2];
+	gp.K                = d_ff_exp;
+	gp.R                = d_model;
+	gp.gate_w_row_words = down_w.row_bytes[0] >> 2;
+	gp.gate_s_row_bytes = down_w.row_bytes[1];
+	gp.gate_b_row_bytes = down_w.row_bytes[2];
+	gp.gate_scale_dtype = static_cast<uint32_t>(down_w.plane_dtypes[1]);
+	gp.gate_bias_dtype  = static_cast<uint32_t>(down_w.plane_dtypes[2]);
+
+	[enc setComputePipelineState:set.down];
+	[enc setBuffer:sorted_act offset:0 atIndex:0];
+	[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:down_w.bufs[2] offset:0 atIndex:3];
+	[enc setBuffer:tile_map offset:0 atIndex:4];
+	[enc setBuffer:sorted_out offset:0 atIndex:5];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:6];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, down));
+	return 0;
+}
+
 const MetalQuantOps kGgmlMetalOps = {
 	WeightFormat::GgmlBlock,
 	"ggml_block",
@@ -1006,6 +1464,8 @@ const MetalQuantOps kGgmlMetalOps = {
 	&ggml_encode_matmul,
 	&ggml_encode_moe_gate_up,
 	&ggml_encode_moe_down,
+	&ggml_encode_moe_grouped_gate_up,
+	&ggml_encode_moe_grouped_down,
 };
 
 const MetalQuantOps kMlxMetalOps = {
@@ -1020,6 +1480,8 @@ const MetalQuantOps kMlxMetalOps = {
 	&mlx_encode_matmul,
 	&mlx_encode_moe_gate_up,
 	&mlx_encode_moe_down,
+	&mlx_encode_moe_grouped_gate_up,
+	&mlx_encode_moe_grouped_down,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -1032,6 +1494,11 @@ struct Fp8MetalState {
 	id<MTLComputePipelineState> pso_gemm     = nil;
 	id<MTLComputePipelineState> pso_moe_gu   = nil;
 	id<MTLComputePipelineState> pso_moe_down = nil;
+
+	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
+	MatrixCorePsoSet mma;
+	MatrixCorePsoSet mpp;
+	bool             have_mpp = false;
 };
 
 struct Fp8PsoSpec {
@@ -1054,6 +1521,9 @@ void fp8_release_pipelines(void *raw)
 		return;
 	for (const auto &spec : kFp8PsoSpecs)
 		release_pso(st->*(spec.slot));
+	st->mma.release();
+	st->mpp.release();
+	st->have_mpp = false;
 }
 
 int fp8_init_pipelines(void *raw,
@@ -1061,7 +1531,6 @@ int fp8_init_pipelines(void *raw,
 		       id<MTLLibrary> library,
 		       id<MTLLibrary> metal4_library)
 {
-	(void)metal4_library;
 	auto *st = static_cast<Fp8MetalState *>(raw);
 	if (!st || device == nil || library == nil)
 		return -EINVAL;
@@ -1073,6 +1542,13 @@ int fp8_init_pipelines(void *raw,
 			return -EINVAL;
 		}
 	}
+	if (!make_matrix_core_set(device, library, "fp8", "mma", st->mma) ||
+	    (metal4_library != nil &&
+	     !make_matrix_core_set(device, metal4_library, "fp8", "mpp", st->mpp))) {
+		fp8_release_pipelines(st);
+		return -EINVAL;
+	}
+	st->have_mpp = (metal4_library != nil);
 	return 0;
 }
 
@@ -1354,8 +1830,10 @@ int fp8_encode_matmul(const void *raw,
 	if (!st || enc == nil || x == nil || y == nil || dummy_buf == nil ||
 	    !fp8_supports_weight(raw, w))
 		return -EINVAL;
-	if (matmul_path == MatmulPath::Mpp)
-		return -ENOTSUP;
+	KernelClass cls = KernelClass::Scalar;
+	const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+	if (src != 0)
+		return src;
 
 	uint32_t layout_code = 0u, scale_row_elems = 1u;
 	uint64_t min_s = 0u;
@@ -1379,7 +1857,11 @@ int fp8_encode_matmul(const void *raw,
 	p.tile_row_phase  = is_tiled ? w.tile_row_phase[1] : 0u;
 
 	const bool is_gemv = (n_tokens == 1u);
-	id<MTLComputePipelineState> pso = is_gemv ? st->pso_gemv : st->pso_gemm;
+	id<MTLComputePipelineState> pso = nil;
+	if (cls == KernelClass::Scalar)
+		pso = is_gemv ? st->pso_gemv : st->pso_gemm;
+	else
+		pso = ((cls == KernelClass::Mpp) ? st->mpp : st->mma).matmul;
 	if (pso == nil)
 		return -ENOTSUP;
 
@@ -1391,6 +1873,10 @@ int fp8_encode_matmul(const void *raw,
 	[enc setBuffer:y offset:0 atIndex:4];
 	[enc setBytes:&p length:sizeof(p) atIndex:5];
 
+	if (cls != KernelClass::Scalar) {
+		dispatch_matrix_core(enc, cls, w.R, n_tokens);
+		return 0;
+	}
 	const uint32_t row_tgs = (w.R + 3u) / 4u;
 	const uint32_t tok_tgs = is_gemv ? 1u : ((n_tokens + 3u) / 4u);
 	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, tok_tgs, 1u)
@@ -1565,6 +2051,152 @@ int fp8_encode_moe_down(const void *raw,
 	return 0;
 }
 
+int fp8_encode_moe_grouped_gate_up(const void *raw,
+				   id<MTLComputeCommandEncoder> enc,
+				   id<MTLBuffer> sorted_x,
+				   const MetalExpertWeight &gate_w,
+				   const MetalExpertWeight &up_w,
+				   bool fused_gate_up,
+				   id<MTLBuffer> tile_map,
+				   id<MTLBuffer> indirect_args,
+				   id<MTLBuffer> sorted_act,
+				   uint32_t d_model,
+				   uint32_t d_ff_exp,
+				   MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || enc == nil || sorted_x == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_act == nil || d_model == 0u || d_ff_exp == 0u)
+		return -EINVAL;
+
+	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
+	if (!fp8_supports_expert_weight(raw, gate_w) || !fp8_supports_expert_weight(raw, u_ref))
+		return -EINVAL;
+	if (gate_w.bufs[0] == nil || gate_w.bufs[1] == nil ||
+	    u_ref.bufs[0] == nil || u_ref.bufs[1] == nil)
+		return -EINVAL;
+	if (gate_w.K != d_model || u_ref.K != d_model)
+		return -EINVAL;
+	if (fused_gate_up
+		? (static_cast<uint64_t>(gate_w.R) < 2ULL * static_cast<uint64_t>(d_ff_exp))
+		: (gate_w.R < d_ff_exp || u_ref.R < d_ff_exp))
+		return -EINVAL;
+
+	KernelClass cls = KernelClass::Scalar;
+	int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	const MatrixCorePsoSet &set = (cls == KernelClass::Mpp) ? st->mpp : st->mma;
+	if (cls == KernelClass::Scalar || set.gate_up == nil)
+		return -ENOTSUP;
+
+	uint32_t g_lcode = 0u, g_sre = 1u, u_lcode = 0u, u_sre = 1u;
+	uint64_t g_mins = 0u, u_mins = 0u;
+	if (!fp8_scale_plane_metrics(gate_w.plane_dtypes[1], gate_w.plane_layouts[1],
+				     gate_w.row_bytes[1], gate_w.tile_r[1], gate_w.tile_k[1], 0u,
+				     gate_w.K, gate_w.R, /*is_expert=*/true,
+				     g_lcode, g_sre, g_mins) ||
+	    !fp8_scale_plane_metrics(u_ref.plane_dtypes[1], u_ref.plane_layouts[1],
+				     u_ref.row_bytes[1], u_ref.tile_r[1], u_ref.tile_k[1], 0u,
+				     u_ref.K, u_ref.R, /*is_expert=*/true,
+				     u_lcode, u_sre, u_mins))
+		return -EINVAL;
+
+	const bool g_tiled = (gate_w.plane_layouts[1] == PlaneLayout::Tiled2D);
+	const bool u_tiled = (u_ref.plane_layouts[1] == PlaneLayout::Tiled2D);
+	MetalMoeGroupedFp8Params gp{};
+	gp.K                 = d_model;
+	gp.R                 = d_ff_exp;
+	gp.fused_gate_up     = fused_gate_up ? 1u : 0u;
+	gp.g_scale_dtype     = static_cast<uint32_t>(gate_w.plane_dtypes[1]);
+	gp.g_scale_layout    = g_lcode;
+	gp.g_tile_r          = g_tiled ? gate_w.tile_r[1] : 1u;
+	gp.g_tile_k          = g_tiled ? gate_w.tile_k[1] : 1u;
+	gp.g_scale_row_elems = g_sre;
+	gp.u_scale_dtype     = static_cast<uint32_t>(u_ref.plane_dtypes[1]);
+	gp.u_scale_layout    = u_lcode;
+	gp.u_tile_r          = u_tiled ? u_ref.tile_r[1] : 1u;
+	gp.u_tile_k          = u_tiled ? u_ref.tile_k[1] : 1u;
+	gp.u_scale_row_elems = u_sre;
+	gp.g_w_stride        = gate_w.expert_stride[0];
+	gp.g_s_stride        = gate_w.expert_stride[1];
+	gp.u_w_stride        = u_ref.expert_stride[0];
+	gp.u_s_stride        = u_ref.expert_stride[1];
+
+	[enc setComputePipelineState:set.gate_up];
+	[enc setBuffer:sorted_x offset:0 atIndex:0];
+	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:3];
+	[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:4];
+	[enc setBuffer:tile_map offset:0 atIndex:5];
+	[enc setBuffer:sorted_act offset:0 atIndex:6];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:7];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, gate_up));
+	return 0;
+}
+
+int fp8_encode_moe_grouped_down(const void *raw,
+				id<MTLComputeCommandEncoder> enc,
+				id<MTLBuffer> sorted_act,
+				const MetalExpertWeight &down_w,
+				id<MTLBuffer> tile_map,
+				id<MTLBuffer> indirect_args,
+				id<MTLBuffer> sorted_out,
+				uint32_t d_ff_exp,
+				uint32_t d_model,
+				MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const Fp8MetalState *>(raw);
+	if (!st || enc == nil || sorted_act == nil || tile_map == nil || indirect_args == nil ||
+	    sorted_out == nil || d_ff_exp == 0u || d_model == 0u)
+		return -EINVAL;
+	if (!fp8_supports_expert_weight(raw, down_w) ||
+	    down_w.bufs[0] == nil || down_w.bufs[1] == nil)
+		return -EINVAL;
+	if (down_w.K != d_ff_exp || down_w.R < d_model)
+		return -EINVAL;
+
+	KernelClass cls = KernelClass::Scalar;
+	int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	const MatrixCorePsoSet &set = (cls == KernelClass::Mpp) ? st->mpp : st->mma;
+	if (cls == KernelClass::Scalar || set.down == nil)
+		return -ENOTSUP;
+
+	uint32_t lcode = 0u, sre = 1u;
+	uint64_t mins = 0u;
+	if (!fp8_scale_plane_metrics(down_w.plane_dtypes[1], down_w.plane_layouts[1],
+				     down_w.row_bytes[1], down_w.tile_r[1], down_w.tile_k[1], 0u,
+				     down_w.K, down_w.R, /*is_expert=*/true,
+				     lcode, sre, mins))
+		return -EINVAL;
+
+	const bool is_tiled = (down_w.plane_layouts[1] == PlaneLayout::Tiled2D);
+	MetalMoeGroupedFp8Params gp{};
+	gp.K                 = d_ff_exp;
+	gp.R                 = d_model;
+	gp.fused_gate_up     = 0u;
+	gp.g_scale_dtype     = static_cast<uint32_t>(down_w.plane_dtypes[1]);
+	gp.g_scale_layout    = lcode;
+	gp.g_tile_r          = is_tiled ? down_w.tile_r[1] : 1u;
+	gp.g_tile_k          = is_tiled ? down_w.tile_k[1] : 1u;
+	gp.g_scale_row_elems = sre;
+	gp.g_w_stride        = down_w.expert_stride[0];
+	gp.g_s_stride        = down_w.expert_stride[1];
+
+	[enc setComputePipelineState:set.down];
+	[enc setBuffer:sorted_act offset:0 atIndex:0];
+	[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
+	[enc setBuffer:tile_map offset:0 atIndex:3];
+	[enc setBuffer:sorted_out offset:0 atIndex:4];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:5];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, down));
+	return 0;
+}
+
 const MetalQuantOps kFp8MetalOps = {
 	WeightFormat::Fp8Block2D,
 	"fp8_block2d",
@@ -1577,6 +2209,8 @@ const MetalQuantOps kFp8MetalOps = {
 	&fp8_encode_matmul,
 	&fp8_encode_moe_gate_up,
 	&fp8_encode_moe_down,
+	&fp8_encode_moe_grouped_gate_up,
+	&fp8_encode_moe_grouped_down,
 };
 
 } /* namespace */

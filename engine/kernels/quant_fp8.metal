@@ -49,6 +49,77 @@ inline float fp8_load_scale(device const uchar *scales,
 }
 
 /* -------------------------------------------------------------------------- */
+/* Cooperative [64 x 32] FP8 weight tile loader (matrix-core GEMM B operand)   */
+/*                                                                            */
+/* 128 threads fill sh_B[64][LD]: thread t owns weight row n = t >> 1 (logical */
+/* row row_first + n of the matrix / expert slab at W) and the 16 k-elements   */
+/* [16 * (t & 1), +16) of the BK = 32 step starting at k0. Each element is     */
+/* fp8_e4m3fn_to_f32(w) * scale with the scale resolved per element for every  */
+/* layout: InputVec (scalar), OutputVec (per row) and Tiled2D with arbitrary   */
+/* tile_r / tile_k / tile_row_phase (the (row, k-block) scale is re-read only  */
+/* when k crosses a tile_k boundary). Rows >= n_valid and k >= K (odd K tails) */
+/* are zero filled. Shared by the Metal 3.1 (_mma, LD = 36) and Metal 4        */
+/* (_mpp, LD = 32) kernels; the Metal 4 companion library defines              */
+/* CINDER_METAL4_COMPANION so only this loader is pulled in.                   */
+/* -------------------------------------------------------------------------- */
+
+template <typename T_TILE, uint LD>
+inline void fp8_load_b_tile(threadgroup T_TILE *sh_B,
+			    device const uchar *W,
+			    device const uchar *scales,
+			    uint                row_first,
+			    uint                n_valid,
+			    uint                k0,
+			    uint                K,
+			    uint                scale_dtype,
+			    uint                scale_layout,
+			    uint                tile_r,
+			    uint                tile_k,
+			    uint                scale_row_elems,
+			    uint                tile_row_phase,
+			    uint                tid)
+{
+	const uint n  = tid >> 1;
+	const uint h  = tid & 1u;
+	const uint kb = k0 + h * 16u;
+	float v[16];
+	if (n < n_valid && kb < K) {
+		const uint row = row_first + n;
+		device const uchar *wr = W + ulong(row) * ulong(K);
+		const bool tiled = (scale_layout == FP8_SCALE_TILED_2D);
+		uint kblk    = tiled ? (kb / tile_k) : 0u;
+		uint blk_end = tiled ? ((kblk + 1u) * tile_k) : 0xFFFFFFFFu;
+		float sc = fp8_load_scale(scales, scale_dtype, scale_layout, row, kblk,
+					  scale_row_elems, tile_r, tile_row_phase);
+		#pragma unroll
+		for (uint t = 0u; t < 16u; t++) {
+			const uint k = kb + t;
+			float val = 0.0f;
+			if (k < K) {
+				if (k >= blk_end) {
+					kblk++;
+					blk_end += tile_k;
+					sc = fp8_load_scale(scales, scale_dtype, scale_layout, row, kblk,
+							    scale_row_elems, tile_r, tile_row_phase);
+				}
+				val = fp8_e4m3fn_to_f32(wr[k]) * sc;
+			}
+			v[t] = val;
+		}
+	} else {
+		#pragma unroll
+		for (uint t = 0u; t < 16u; t++)
+			v[t] = 0.0f;
+	}
+	threadgroup T_TILE *dst = sh_B + n * LD + h * 16u;
+	#pragma unroll
+	for (uint t = 0u; t < 16u; t++)
+		dst[t] = T_TILE(v[t]);
+}
+
+#ifndef CINDER_METAL4_COMPANION
+
+/* -------------------------------------------------------------------------- */
 /* Vectorized simdgroup dot-product primitive (32 lanes -> scalar sum)        */
 /* -------------------------------------------------------------------------- */
 
@@ -411,5 +482,201 @@ kernel void moe_down_weighted_reduce_fp8(device const float        *moe_act     
 	if (lane == 0u)
 		out[ulong(t) * ulong(p.R) + ulong(r)] = acc;
 }
+
+/* -------------------------------------------------------------------------- */
+/* Metal 3.1 simdgroup_matrix GEMM: matmul_fp8_mma                             */
+/*   Grid: (ceil(R / 64), ceil(n_tokens / 32), 1) TGs, 128 threads             */
+/*   Same buffer bindings as matmul_fp8_gemm; selected for                     */
+/*   n_tokens >= kWmmaMinTokens. Handles every scale layout (InputVec,         */
+/*   OutputVec, Tiled2D with arbitrary tile_r / tile_k / tile_row_phase) and   */
+/*   odd K tails through the shared fp8_load_b_tile.                           */
+/* -------------------------------------------------------------------------- */
+
+inline void matmul_fp8_mma_impl(device const float          *X,
+				device const uchar          *W,
+				device const uchar          *scales,
+				device const float          *bias,
+				device float                *Y,
+				constant MetalFp8MatmulParams &p,
+				threadgroup float           *sh_C,
+				uint2                        tgid,
+				uint                         tid,
+				uint                         sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	const uint m0 = tgid.y * MMA_BM;
+	if (n0 >= p.R || m0 >= p.n_tokens)
+		return;
+
+	threadgroup half *sh_A = (threadgroup half *)sh_C;
+	threadgroup half *sh_B = sh_A + MMA_BM * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+
+	simdgroup_float8x8 acc[2][4];
+	metal_mma_zero_acc(acc);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<half>(sh_A, X, m0, k0, p.n_tokens, p.K, tid);
+		fp8_load_b_tile<half, MMA_LD>(sh_B, W, scales, n0, n_valid, k0, p.K,
+					      p.scale_dtype, p.scale_layout, p.tile_r, p.tile_k,
+					      p.scale_row_elems, p.tile_row_phase, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep<half>(sh_A, sh_B, acc, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_store(sh_C, Y, bias, p.has_bias, acc, m0, n0, p.n_tokens, p.R,
+				 sg_m, sg_n, tid);
+}
+
+kernel void matmul_fp8_mma(device const float           *X      [[buffer(0)]],
+			   device const uchar           *W      [[buffer(1)]],
+			   device const uchar           *scales [[buffer(2)]],
+			   device const float           *bias   [[buffer(3)]],
+			   device float                 *Y      [[buffer(4)]],
+			   constant MetalFp8MatmulParams &p     [[buffer(5)]],
+			   uint2 tgid                           [[threadgroup_position_in_grid]],
+			   uint  tid                            [[thread_index_in_threadgroup]],
+			   uint  sg                             [[simdgroup_index_in_threadgroup]])
+{
+	threadgroup float sh_mem[MMA_SMEM_FLOATS];
+	matmul_fp8_mma_impl(X, W, scales, bias, Y, p, sh_mem, tgid, tid, sg);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Token-grouped MoE GEMMs (indirect dispatch, one tile of <= 32 rows of one   */
+/* local expert per threadgroup):                                              */
+/*   moe_grouped_gate_up_swiglu_fp8_mma  Grid: (ceil(d_ff_exp / 64), tiles)    */
+/*   moe_grouped_down_fp8_mma            Grid: (ceil(d_model  / 64), tiles)    */
+/* The down weight rides in the g_* fields of MetalMoeGroupedFp8Params; expert */
+/* scale tiles never carry a tile_row_phase.                                   */
+/* -------------------------------------------------------------------------- */
+
+inline void moe_grouped_gate_up_fp8_mma_impl(device const float                *sorted_x,
+					     device const uchar                *gate_w,
+					     device const uchar                *gate_s,
+					     device const uchar                *up_w,
+					     device const uchar                *up_s,
+					     device const MetalMoeTileDesc     *tile_map,
+					     device float                      *sorted_act,
+					     constant MetalMoeGroupedFp8Params &p,
+					     threadgroup float                 *sh_mem,
+					     uint2                              tgid,
+					     uint                               tid,
+					     uint                               sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+
+	threadgroup half *sh_A  = (threadgroup half *)sh_mem;
+	threadgroup half *sh_Bg = sh_A + MMA_BM * MMA_LD;
+	threadgroup half *sh_Bu = sh_Bg + MMA_BN * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	const uint ur0     = (p.fused_gate_up != 0u) ? (p.R + n0) : n0;
+	device const float *Xt = sorted_x + ulong(td.m_start) * ulong(p.K);
+	device const uchar *Gw = gate_w + ulong(td.local_exp) * p.g_w_stride;
+	device const uchar *Gs = gate_s + ulong(td.local_exp) * p.g_s_stride;
+	device const uchar *Uw = up_w   + ulong(td.local_exp) * p.u_w_stride;
+	device const uchar *Us = up_s   + ulong(td.local_exp) * p.u_s_stride;
+
+	simdgroup_float8x8 acc_g[2][4];
+	simdgroup_float8x8 acc_u[2][4];
+	metal_mma_zero_acc(acc_g);
+	metal_mma_zero_acc(acc_u);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<half>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
+		fp8_load_b_tile<half, MMA_LD>(sh_Bg, Gw, Gs, n0, n_valid, k0, p.K,
+					      p.g_scale_dtype, p.g_scale_layout, p.g_tile_r, p.g_tile_k,
+					      p.g_scale_row_elems, 0u, tid);
+		fp8_load_b_tile<half, MMA_LD>(sh_Bu, Uw, Us, ur0, n_valid, k0, p.K,
+					      p.u_scale_dtype, p.u_scale_layout, p.u_tile_r, p.u_tile_k,
+					      p.u_scale_row_elems, 0u, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep2<half>(sh_A, sh_Bg, sh_Bu, acc_g, acc_u, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_swiglu_store(sh_mem, sorted_act + ulong(td.m_start) * ulong(p.R),
+					acc_g, acc_u, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+kernel void moe_grouped_gate_up_swiglu_fp8_mma(
+		device const float                 *sorted_x   [[buffer(0)]],
+		device const uchar                 *gate_w     [[buffer(1)]],
+		device const uchar                 *gate_s     [[buffer(2)]],
+		device const uchar                 *up_w       [[buffer(3)]],
+		device const uchar                 *up_s       [[buffer(4)]],
+		device const MetalMoeTileDesc      *tile_map   [[buffer(5)]],
+		device float                       *sorted_act [[buffer(6)]],
+		constant MetalMoeGroupedFp8Params  &p          [[buffer(7)]],
+		uint2 tgid                                      [[threadgroup_position_in_grid]],
+		uint  tid                                       [[thread_index_in_threadgroup]],
+		uint  sg                                        [[simdgroup_index_in_threadgroup]])
+{
+	threadgroup float sh_mem[MMA_SMEM_GATE_UP_FLOATS];
+	moe_grouped_gate_up_fp8_mma_impl(sorted_x, gate_w, gate_s, up_w, up_s, tile_map,
+					 sorted_act, p, sh_mem, tgid, tid, sg);
+}
+
+inline void moe_grouped_down_fp8_mma_impl(device const float                *sorted_act,
+					  device const uchar                *down_w,
+					  device const uchar                *down_s,
+					  device const MetalMoeTileDesc     *tile_map,
+					  device float                      *sorted_out,
+					  constant MetalMoeGroupedFp8Params &p,
+					  threadgroup float                 *sh_C,
+					  uint2                              tgid,
+					  uint                               tid,
+					  uint                               sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+
+	threadgroup half *sh_A = (threadgroup half *)sh_C;
+	threadgroup half *sh_B = sh_A + MMA_BM * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	device const float *Xt = sorted_act + ulong(td.m_start) * ulong(p.K);
+	device const uchar *Dw = down_w + ulong(td.local_exp) * p.g_w_stride;
+	device const uchar *Ds = down_s + ulong(td.local_exp) * p.g_s_stride;
+
+	simdgroup_float8x8 acc[2][4];
+	metal_mma_zero_acc(acc);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<half>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
+		fp8_load_b_tile<half, MMA_LD>(sh_B, Dw, Ds, n0, n_valid, k0, p.K,
+					      p.g_scale_dtype, p.g_scale_layout, p.g_tile_r, p.g_tile_k,
+					      p.g_scale_row_elems, 0u, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep<half>(sh_A, sh_B, acc, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_store(sh_C, sorted_out + ulong(td.m_start) * ulong(p.R), sorted_out, 0u,
+				 acc, 0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+kernel void moe_grouped_down_fp8_mma(
+		device const float                 *sorted_act [[buffer(0)]],
+		device const uchar                 *down_w     [[buffer(1)]],
+		device const uchar                 *down_s     [[buffer(2)]],
+		device const MetalMoeTileDesc      *tile_map   [[buffer(3)]],
+		device float                       *sorted_out [[buffer(4)]],
+		constant MetalMoeGroupedFp8Params  &p          [[buffer(5)]],
+		uint2 tgid                                      [[threadgroup_position_in_grid]],
+		uint  tid                                       [[thread_index_in_threadgroup]],
+		uint  sg                                        [[simdgroup_index_in_threadgroup]])
+{
+	threadgroup float sh_mem[MMA_SMEM_FLOATS];
+	moe_grouped_down_fp8_mma_impl(sorted_act, down_w, down_s, tile_map, sorted_out, p, sh_mem,
+				      tgid, tid, sg);
+}
+
+#endif /* CINDER_METAL4_COMPANION */
 
 #endif /* CINDER_ENGINE_QUANT_FP8_METAL */

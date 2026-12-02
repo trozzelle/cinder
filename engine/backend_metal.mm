@@ -21,6 +21,7 @@
 #include "metal_quant_ops.h"
 #include "model_weight_manifest.h"
 #include "quant_format.h"
+#include "moe_grouping.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
 
@@ -450,6 +451,10 @@ public:
 				[library_ release];
 				library_ = nil;
 			}
+			if (metal4_library_ != nil) {
+				[metal4_library_ release];
+				metal4_library_ = nil;
+			}
 			if (queue_ != nil) {
 				[queue_ release];
 				queue_ = nil;
@@ -507,6 +512,40 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Metal; }
 	std::string device_name() const override { return device_name_; }
+
+	/*
+	 * Auto / Scalar / Wmma are always accepted. Mpp needs the Metal 4 companion library on an
+	 * Apple10-class GPU (macOS 26+); without it the request fails with -ENOTSUP.
+	 */
+	int set_matmul_path(MatmulPath path) override
+	{
+		switch (path) {
+		case MatmulPath::Auto:
+		case MatmulPath::Scalar:
+		case MatmulPath::Wmma:
+			break;
+		case MatmulPath::Mpp:
+			if (!quant_reg_.has_metal4_mpp()) {
+				std::fprintf(stderr, "MetalBackend: --matmul-path mpp unavailable: %s\n",
+					     metal4_status_.empty() ? "Metal 4 companion library not loaded"
+								    : metal4_status_.c_str());
+				return -ENOTSUP;
+			}
+			break;
+		default:
+			return -EINVAL;
+		}
+		matmul_path_ = path;
+		return 0;
+	}
+
+	/* Auto resolves to the fastest loaded path: Mpp with the Metal 4 library, else Wmma. */
+	MatmulPath active_matmul_path() const override
+	{
+		if (matmul_path_ == MatmulPath::Auto)
+			return quant_reg_.has_metal4_mpp() ? MatmulPath::Mpp : MatmulPath::Wmma;
+		return matmul_path_;
+	}
 
 	int load_model(const ModelStore &gguf,
 		       const ModelConfig &cfg,
@@ -2142,6 +2181,9 @@ private:
 			{"gqa_attention_paged",              &MetalBackend::pso_gqa_paged_},
 			{"gqa_attention_paged_splitk",       &MetalBackend::pso_gqa_paged_splitk_},
 			{"gqa_splitk_reduce",                &MetalBackend::pso_gqa_splitk_reduce_},
+			{"moe_group_tokens",                 &MetalBackend::pso_moe_group_},
+			{"moe_gather_sorted_x",              &MetalBackend::pso_moe_gather_},
+			{"moe_ungroup_weighted_reduce",      &MetalBackend::pso_moe_ungroup_},
 		};
 		return kTable;
 	}
@@ -2261,13 +2303,80 @@ private:
 			}
 		}
 
-		rc = quant_reg_.init_pipelines(device_, library_);
+		load_metal4_library();
+		rc = quant_reg_.init_pipelines(device_, library_, metal4_library_);
+		if (rc != 0 && metal4_library_ != nil) {
+			/* A companion library that does not match this build must not disable the backend. */
+			metal4_status_ = "companion library rejected (incomplete or mismatched kernels)";
+			[metal4_library_ release];
+			metal4_library_ = nil;
+			rc = quant_reg_.init_pipelines(device_, library_, nil);
+		}
 		if (rc != 0) {
 			release_pipelines();
 			return rc;
 		}
 
 		return 0;
+	}
+
+	/*
+	 * Optional Metal 4 companion library (metal4_ops.metallib, -std=metal4.0) with the
+	 * MetalPerformancePrimitives matmul2d kernels. Only attempted on macOS 26+ with an
+	 * Apple10-class GPU; the search order is CINDER_METAL4_METALLIB, then locations
+	 * relative to the executable, then build/engine/. A missing or unloadable library
+	 * is not an error: the registry falls back to Metal 3.1 simdgroup_matrix kernels
+	 * and set_matmul_path(Mpp) reports -ENOTSUP with metal4_status_.
+	 */
+	void load_metal4_library()
+	{
+		metal4_library_ = nil;
+		metal4_status_.clear();
+#if defined(__MAC_26_0)
+		if (@available(macOS 26.0, *)) {
+			if (![device_ supportsFamily:MTLGPUFamilyApple10]) {
+				metal4_status_ = "GPU does not support MTLGPUFamilyApple10";
+				return;
+			}
+		} else {
+			metal4_status_ = "requires macOS 26 or newer";
+			return;
+		}
+#else
+		metal4_status_ = "built with macOS SDK older than 26.0";
+		return;
+#endif
+
+		std::vector<std::string> candidates;
+		const char *env_path = std::getenv("CINDER_METAL4_METALLIB");
+		if (env_path && env_path[0] != '\0')
+			candidates.emplace_back(env_path);
+		const std::string exe_dir = executable_dir();
+		if (!exe_dir.empty()) {
+			candidates.push_back(exe_dir + "/../../share/cinder/metal4_ops.metallib");
+			candidates.push_back(exe_dir + "/engine/metal4_ops.metallib");
+			candidates.push_back(exe_dir + "/metal4_ops.metallib");
+		}
+		candidates.emplace_back("build/engine/metal4_ops.metallib");
+
+		for (const auto &path : candidates) {
+			if (access(path.c_str(), R_OK) != 0)
+				continue;
+			NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
+			NSURL *url = (ns_path != nil) ? [NSURL fileURLWithPath:ns_path] : nil;
+			if (url == nil)
+				continue;
+			NSError *err = nil;
+			id<MTLLibrary> lib = [device_ newLibraryWithURL:url error:&err];
+			if (lib != nil) {
+				metal4_library_ = lib;
+				return;
+			}
+			metal4_status_ = "loading " + path + " failed: " +
+					 (err != nil ? [[err localizedDescription] UTF8String] : "unknown error");
+		}
+		if (metal4_status_.empty())
+			metal4_status_ = "metal4_ops.metallib not found";
 	}
 
 	void release_pipelines()
@@ -2842,6 +2951,14 @@ private:
 		release_buf(moe_exp_ids_buf_);
 		release_buf(moe_exp_weights_buf_);
 		release_buf(moe_act_buf_);
+		release_buf(moe_expert_offsets_buf_);
+		release_buf(moe_tile_offsets_buf_);
+		release_buf(moe_sorted_idx_buf_);
+		release_buf(moe_tok_slot_buf_);
+		release_buf(moe_tile_map_buf_);
+		release_buf(moe_indirect_buf_);
+		release_buf(moe_sorted_x_buf_);
+		moe_group_experts_cap_ = 0u;
 		release_buf(shexp_gate_buf_);
 		release_buf(shexp_up_buf_);
 		release_buf(shexp_out_buf_);
@@ -2995,6 +3112,13 @@ private:
 		return 0;
 	}
 
+	/* Grouped MoE prefill scratch is only needed while a matrix-core path can be selected. */
+	bool moe_group_scratch_wanted() const
+	{
+		return (has_any_moe_ || cfg_.is_moe()) && cfg_.n_experts > 0u &&
+		       cfg_.n_experts_used > 0u && active_matmul_path() != MatmulPath::Scalar;
+	}
+
 	int ensure_scratch(uint32_t n_tokens)
 	{
 		const size_t qsa_kpool = (min_qsa_kpool_ > 0u) ? min_qsa_kpool_ : cfg_.indexer_kpool;
@@ -3006,7 +3130,8 @@ private:
 					    : 0u;
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nil &&
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
-		    qsa_sel_max_blk_ >= need_qsa_sel)
+		    qsa_sel_max_blk_ >= need_qsa_sel &&
+		    (!moe_group_scratch_wanted() || moe_sorted_x_buf_ != nil))
 			return 0;
 
 		int rc = sync();
@@ -3056,6 +3181,27 @@ private:
 					shexp_out_buf_  = alloc_shared_buf(static_cast<size_t>(cap) * d * sizeof(float));
 					if (!shexp_gate_buf_ || !shexp_up_buf_ || !shexp_out_buf_)
 						goto oom;
+				}
+
+				if (moe_group_scratch_wanted()) {
+					const size_t cap_exp = std::min<size_t>(n_exp, METAL_MOE_GROUP_MAX_LOCAL_EXPERTS);
+					const size_t rows    = static_cast<size_t>(cap) * top_k;
+					const size_t tiles   = std::max<size_t>(
+						1u, moe_max_group_tiles(cap, static_cast<uint32_t>(top_k),
+									static_cast<uint32_t>(cap_exp),
+									METAL_MATMUL_BM_MMA));
+					moe_expert_offsets_buf_ = alloc_shared_buf((cap_exp + 1u) * sizeof(uint32_t));
+					moe_tile_offsets_buf_   = alloc_shared_buf((cap_exp + 1u) * sizeof(uint32_t));
+					moe_sorted_idx_buf_     = alloc_shared_buf(rows * sizeof(uint32_t));
+					moe_tok_slot_buf_       = alloc_shared_buf(rows * sizeof(uint32_t));
+					moe_tile_map_buf_       = alloc_shared_buf(tiles * sizeof(MetalMoeTileDesc));
+					moe_indirect_buf_       = alloc_shared_buf(sizeof(MetalMoeIndirectArgs));
+					moe_sorted_x_buf_       = alloc_shared_buf(rows * d * sizeof(float));
+					if (!moe_expert_offsets_buf_ || !moe_tile_offsets_buf_ || !moe_sorted_idx_buf_ ||
+					    !moe_tok_slot_buf_ || !moe_tile_map_buf_ || !moe_indirect_buf_ ||
+					    !moe_sorted_x_buf_)
+						goto oom;
+					moe_group_experts_cap_ = static_cast<uint32_t>(cap_exp);
 				}
 			}
 
@@ -3527,7 +3673,7 @@ private:
 			   size_t x_byte_offset = 0u) const
 	{
 		int rc = quant_reg_.encode_matmul(enc, x, x_byte_offset, n_tokens, w,
-						  bias, dummy_buf_, y);
+						  bias, dummy_buf_, y, active_matmul_path());
 		if (rc != 0) {
 			std::fprintf(stderr,
 				     "MetalBackend: encode_matmul failed (rc=%d, fmt=%u, type=%u)\n",
@@ -4514,6 +4660,112 @@ private:
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
 
+	/*
+	 * Token-grouped MoE prefill: moe_group_tokens (on-chip counting sort of the routed
+	 * (token, k-slot) pairs by local expert, plus the indirect dispatch records) ->
+	 * moe_gather_sorted_x -> grouped gate/up SwiGLU GEMM -> grouped down GEMM ->
+	 * moe_ungroup_weighted_reduce. Everything stays in the current command buffer (no CPU
+	 * readback, no device atomics). Returns true when `out_buf` was produced by the grouped
+	 * path; false sends the caller to the per-token kernels (small batches, the Scalar
+	 * path, more than 512 local experts, formats without grouped kernels, mixed
+	 * gate/up quantization).
+	 */
+	bool encode_moe_grouped_experts(id<MTLComputeCommandEncoder> enc,
+					const MetalLayerWeights &lw,
+					uint32_t n_tokens,
+					id<MTLBuffer> out_buf) const
+	{
+		const MatmulPath path     = active_matmul_path();
+		const uint32_t   n_local  = lw.exp_end - lw.exp_start;
+		const uint32_t   top_k    = cfg_.n_experts_used;
+		const uint32_t   d_ff_exp = cfg_.d_ff_expert;
+		const uint32_t   d_model  = cfg_.d_model;
+		if (n_tokens < kMoeGroupMinTokens || path == MatmulPath::Scalar || top_k == 0u ||
+		    n_local > METAL_MOE_GROUP_MAX_LOCAL_EXPERTS || n_local > moe_group_experts_cap_ ||
+		    moe_sorted_x_buf_ == nil || n_tokens > scratch_tokens_)
+			return false;
+
+		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
+		const MetalExpertWeight &down_w = lw.ffn_down_exps;
+		if (!quant_reg_.supports_grouped_moe(gate_w.format) ||
+		    !quant_reg_.supports_grouped_moe(down_w.format))
+			return false;
+
+		const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+		const uint32_t n_rows = n_tokens * top_k;
+
+		MetalMoeGroupParams gp{};
+		gp.n_tokens     = n_tokens;
+		gp.top_k        = top_k;
+		gp.exp_start    = lw.exp_start;
+		gp.exp_end      = lw.exp_end;
+		gp.tile_m       = tile_m;
+		gp.gate_up_cols = d_ff_exp;
+		gp.down_cols    = d_model;
+		gp.col_tile     = METAL_MATMUL_BN;
+		[enc setComputePipelineState:pso_moe_group_];
+		[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:0];
+		[enc setBuffer:moe_expert_offsets_buf_ offset:0 atIndex:1];
+		[enc setBuffer:moe_tile_offsets_buf_ offset:0 atIndex:2];
+		[enc setBuffer:moe_sorted_idx_buf_ offset:0 atIndex:3];
+		[enc setBuffer:moe_tok_slot_buf_ offset:0 atIndex:4];
+		[enc setBuffer:moe_tile_map_buf_ offset:0 atIndex:5];
+		[enc setBuffer:moe_indirect_buf_ offset:0 atIndex:6];
+		[enc setBytes:&gp length:sizeof(gp) atIndex:7];
+		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		MetalMoeGatherParams ga{};
+		ga.d_model  = d_model;
+		ga.n_local  = n_local;
+		ga.max_rows = n_rows;
+		[enc setComputePipelineState:pso_moe_gather_];
+		[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+		[enc setBuffer:moe_sorted_idx_buf_ offset:0 atIndex:1];
+		[enc setBuffer:moe_expert_offsets_buf_ offset:0 atIndex:2];
+		[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:3];
+		[enc setBytes:&ga length:sizeof(ga) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((d_model + 255u) / 256u, n_rows, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		/* sorted_act reuses moe_act_buf_; sorted_out reuses moe_sorted_x_buf_ (dead after gate/up) */
+		int rc = quant_reg_.encode_moe_grouped_gate_up(enc, moe_sorted_x_buf_, gate_w, up_w,
+							       lw.moe_fused_gate_up,
+							       moe_tile_map_buf_, moe_indirect_buf_,
+							       moe_act_buf_, d_model, d_ff_exp, path);
+		if (rc == -ENOTSUP)
+			return false;
+		if (rc == 0) {
+			rc = quant_reg_.encode_moe_grouped_down(enc, moe_act_buf_, down_w,
+								moe_tile_map_buf_, moe_indirect_buf_,
+								moe_sorted_x_buf_, d_ff_exp, d_model, path);
+			if (rc == -ENOTSUP)
+				return false;
+		}
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: grouped MoE experts failed (rc=%d, fmt=%u)\n",
+				     rc, static_cast<unsigned>(gate_w.format));
+			pending_error_ = true;
+			return true;
+		}
+
+		MetalMoeUngroupParams ug{};
+		ug.n_tokens = n_tokens;
+		ug.top_k    = top_k;
+		ug.d_model  = d_model;
+		[enc setComputePipelineState:pso_moe_ungroup_];
+		[enc setBuffer:moe_sorted_x_buf_ offset:0 atIndex:0];
+		[enc setBuffer:moe_tok_slot_buf_ offset:0 atIndex:1];
+		[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
+		[enc setBuffer:out_buf offset:0 atIndex:3];
+		[enc setBytes:&ug length:sizeof(ug) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((d_model + 255u) / 256u, n_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		return true;
+	}
+
 	void encode_moe_local_experts(id<MTLComputeCommandEncoder> enc,
 				      const MetalLayerWeights &lw,
 				      uint32_t n_tokens,
@@ -4523,6 +4775,8 @@ private:
 			encode_zero_f32(enc, out_buf, n_tokens * cfg_.d_model);
 			return;
 		}
+		if (encode_moe_grouped_experts(enc, lw, n_tokens, out_buf))
+			return;
 
 		const uint32_t top_k    = cfg_.n_experts_used;
 		const uint32_t d_ff_exp = cfg_.d_ff_expert;
@@ -5087,12 +5341,21 @@ private:
 	id<MTLDevice>                     device_        = nil;
 	id<MTLCommandQueue>               queue_         = nil;
 	id<MTLLibrary>                    library_       = nil;
+	id<MTLLibrary>                    metal4_library_ = nil;
+	std::string                       metal4_status_;
 	std::vector<id<MTLCommandBuffer>> pending_cbs_;
 	mutable bool                      pending_error_ = false;
 	id<MTLBuffer>                     dummy_buf_     = nil;
 
 	/* Quantization operator registry (GGML 1-plane + MLX Affine 3-plane) */
 	MetalQuantRegistry                quant_reg_;
+
+	/*
+	 * Requested matmul path (Auto resolves through active_matmul_path()). A freshly created
+	 * backend stays on the scalar kernels so direct users and unit tests keep their legacy
+	 * numerics; DualGpuEngine and the kernel gate opt in through set_matmul_path().
+	 */
+	MatmulPath                        matmul_path_   = MatmulPath::Scalar;
 
 	/* Format-agnostic core compute pipelines */
 	id<MTLComputePipelineState> pso_rmsnorm_          = nil;
@@ -5111,6 +5374,9 @@ private:
 	id<MTLComputePipelineState> pso_add_f16_          = nil;
 	id<MTLComputePipelineState> pso_moe_router_       = nil;
 	id<MTLComputePipelineState> pso_shexp_gate_add_   = nil;
+	id<MTLComputePipelineState> pso_moe_group_        = nil;
+	id<MTLComputePipelineState> pso_moe_gather_       = nil;
+	id<MTLComputePipelineState> pso_moe_ungroup_      = nil;
 
 	id<MTLComputePipelineState> pso_mhc_broadcast_      = nil;
 	id<MTLComputePipelineState> pso_mhc_rmsnorm_        = nil;
@@ -5224,6 +5490,16 @@ private:
 	id<MTLBuffer> moe_exp_ids_buf_     = nil;
 	id<MTLBuffer> moe_exp_weights_buf_ = nil;
 	id<MTLBuffer> moe_act_buf_         = nil;
+
+	/* Token-grouped MoE prefill scratch (moe_group_tokens -> grouped GEMMs -> ungroup) */
+	uint32_t      moe_group_experts_cap_  = 0u; /* max local experts the buffers below cover */
+	id<MTLBuffer> moe_expert_offsets_buf_ = nil; /* uint32 [n_local + 1] */
+	id<MTLBuffer> moe_tile_offsets_buf_   = nil; /* uint32 [n_local + 1] */
+	id<MTLBuffer> moe_sorted_idx_buf_     = nil; /* uint32 [n_tokens * top_k] */
+	id<MTLBuffer> moe_tok_slot_buf_       = nil; /* uint32 [n_tokens * top_k] */
+	id<MTLBuffer> moe_tile_map_buf_       = nil; /* MetalMoeTileDesc [max tiles at BM = 32] */
+	id<MTLBuffer> moe_indirect_buf_       = nil; /* MetalMoeIndirectArgs (gate_up + down records) */
+	id<MTLBuffer> moe_sorted_x_buf_       = nil; /* float [n_tokens * top_k, d_model]; reused as sorted_out */
 	id<MTLBuffer> shexp_gate_buf_      = nil;
 	id<MTLBuffer> shexp_up_buf_        = nil;
 	id<MTLBuffer> shexp_out_buf_       = nil;
