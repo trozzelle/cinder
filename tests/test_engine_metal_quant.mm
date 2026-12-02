@@ -149,6 +149,40 @@ int main()
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -ENOTSUP,
 		      "MLX rejects unsupported bit width");
 
+		/* Built-in Fp8Block2D validate_bundle() & tile_row_phase guards */
+		WeightBundle wb_fp8{};
+		wb_fp8.format                  = WeightFormat::Fp8Block2D;
+		wb_fp8.ggml_type               = GgmlType::Unknown;
+		wb_fp8.n_planes                = 2u;
+		wb_fp8.bits                    = 8u;
+		wb_fp8.planes[0].dtype         = PlaneDtype::F8E4M3;
+		wb_fp8.planes[0].layout        = PlaneLayout::RowMajor;
+		wb_fp8.planes[0].row_bytes     = 195u;
+		wb_fp8.planes[1].dtype         = PlaneDtype::BF16;
+		wb_fp8.planes[1].layout        = PlaneLayout::Tiled2D;
+		wb_fp8.planes[1].tile_r        = 64u;
+		wb_fp8.planes[1].tile_k        = 64u;
+		wb_fp8.planes[1].row_bytes     = 4u * 2u; /* ceil(195/64) = 4, BF16 = 2B */
+		CHECK(reg.validate_bundle(wb_fp8, 195u, 131u, false) == 0, "valid FP8 Tiled2D bundle");
+		CHECK(reg.validate_bundle(wb_fp8, 195u, 131u, true) == 0, "valid FP8 Tiled2D expert bundle");
+		wb_fp8.planes[1].tile_row_phase = 6u;
+		CHECK(reg.validate_bundle(wb_fp8, 195u, 131u, false) == 0,
+		      "FP8 matrix accepts valid tile_row_phase < tile_r");
+		CHECK(reg.validate_bundle(wb_fp8, 195u, 131u, true) == -EINVAL,
+		      "FP8 expert rejects non-zero tile_row_phase");
+		wb_fp8.planes[1].tile_row_phase = 64u;
+		CHECK(reg.validate_bundle(wb_fp8, 195u, 131u, false) == -EINVAL,
+		      "FP8 rejects tile_row_phase >= tile_r");
+		wb_fp8.planes[1].tile_row_phase = 0u;
+		wb_gg.ggml_type                 = GgmlType::Q4_0;
+		wb_gg.planes[0].tile_row_phase  = 1u;
+		CHECK(reg.validate_bundle(wb_gg, 128u, 16u, false) == -EINVAL,
+		      "GGML rejects non-zero tile_row_phase");
+		wb_mlx.bits                     = 4u;
+		wb_mlx.planes[1].tile_row_phase = 1u;
+		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL,
+		      "MLX rejects non-zero tile_row_phase");
+
 		/* 2. register_ops() validation, duplicate rejection, and custom Tiled2D+aux dispatch */
 		CustomMetalState cst{};
 		{
@@ -203,8 +237,8 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 2 of 8) */
-			for (uint32_t slot = 0u; slot < 5u; slot++) {
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 3 of 8) */
+			for (uint32_t slot = 0u; slot < 4u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -213,8 +247,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 6 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 6, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 5 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 5, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

@@ -2351,13 +2351,14 @@ private:
 				out.release();
 				return -ENOMEM;
 			}
-			out.bufs[p]          = buf;
-			out.plane_dtypes[p]  = pl.dtype;
-			out.plane_layouts[p] = pl.layout;
-			out.row_bytes[p]     = pl.row_bytes;
-			out.plane_bytes[p]   = static_cast<size_t>(total_bytes);
-			out.tile_r[p]        = pl.tile_r;
-			out.tile_k[p]        = pl.tile_k;
+			out.bufs[p]           = buf;
+			out.plane_dtypes[p]   = pl.dtype;
+			out.plane_layouts[p]  = pl.layout;
+			out.row_bytes[p]      = pl.row_bytes;
+			out.plane_bytes[p]    = static_cast<size_t>(total_bytes);
+			out.tile_r[p]         = pl.tile_r;
+			out.tile_k[p]         = pl.tile_k;
+			out.tile_row_phase[p] = pl.tile_row_phase;
 		}
 
 		if (!quant_reg_.supports_weight(out)) {
@@ -2410,9 +2411,12 @@ private:
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
 			size_t off_a = 0u, bytes_a = 0u, off_b = 0u, bytes_b = 0u;
-			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a, off_a, bytes_a);
+			uint16_t phase_a = 0u, phase_b = 0u;
+			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a,
+							      off_a, bytes_a, &phase_a);
 			int rcb = (rca == 0)
-					  ? weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b, off_b, bytes_b)
+					  ? weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b,
+									off_b, bytes_b, &phase_b)
 					  : rca;
 			if (!pl.data || rca != 0 || rcb != 0) {
 				out_a.release();
@@ -2438,21 +2442,23 @@ private:
 					return -ENOMEM;
 				}
 			}
-			out_a.bufs[p]          = buf_a;
-			out_a.plane_dtypes[p]  = pl.dtype;
-			out_a.plane_layouts[p] = pl.layout;
-			out_a.row_bytes[p]     = pl.row_bytes;
-			out_a.plane_bytes[p]   = bytes_a;
-			out_a.tile_r[p]        = pl.tile_r;
-			out_a.tile_k[p]        = pl.tile_k;
+			out_a.bufs[p]           = buf_a;
+			out_a.plane_dtypes[p]   = pl.dtype;
+			out_a.plane_layouts[p]  = pl.layout;
+			out_a.row_bytes[p]      = pl.row_bytes;
+			out_a.plane_bytes[p]    = bytes_a;
+			out_a.tile_r[p]         = pl.tile_r;
+			out_a.tile_k[p]         = pl.tile_k;
+			out_a.tile_row_phase[p] = phase_a;
 
-			out_b.bufs[p]          = buf_b;
-			out_b.plane_dtypes[p]  = pl.dtype;
-			out_b.plane_layouts[p] = pl.layout;
-			out_b.row_bytes[p]     = pl.row_bytes;
-			out_b.plane_bytes[p]   = bytes_b;
-			out_b.tile_r[p]        = pl.tile_r;
-			out_b.tile_k[p]        = pl.tile_k;
+			out_b.bufs[p]           = buf_b;
+			out_b.plane_dtypes[p]   = pl.dtype;
+			out_b.plane_layouts[p]  = pl.layout;
+			out_b.row_bytes[p]      = pl.row_bytes;
+			out_b.plane_bytes[p]    = bytes_b;
+			out_b.tile_r[p]         = pl.tile_r;
+			out_b.tile_k[p]         = pl.tile_k;
+			out_b.tile_row_phase[p] = phase_b;
 		}
 
 		if (!quant_reg_.supports_weight(out_a) || !quant_reg_.supports_weight(out_b)) {

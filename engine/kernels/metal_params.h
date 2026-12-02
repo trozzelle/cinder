@@ -383,4 +383,53 @@ struct MlxMoeDownParams {
 	cinder_u32 pad;
 };
 
+struct MetalFp8EmbedParams {
+	cinder_u32 d_model;
+	cinder_u32 n_tokens;
+	cinder_u32 scale_dtype;
+	cinder_u32 scale_layout; /* 0=InputVec, 1=OutputVec, 2=Tiled2D */
+	cinder_u32 tile_r;
+	cinder_u32 tile_k;
+	cinder_u32 scale_row_elems;
+	cinder_u32 tile_row_phase;
+};
+
+struct MetalFp8MatmulParams {
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 n_tokens;
+	cinder_u32 has_bias;
+	cinder_u32 scale_dtype;
+	cinder_u32 scale_layout; /* 0=InputVec, 1=OutputVec, 2=Tiled2D */
+	cinder_u32 tile_r;
+	cinder_u32 tile_k;
+	cinder_u32 scale_row_elems;
+	cinder_u32 tile_row_phase;
+};
+
+struct MetalFp8MoeParams {
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 fused_gate_up;
+	cinder_u32 pad0;
+	cinder_u32 g_scale_dtype;
+	cinder_u32 g_scale_layout;
+	cinder_u32 g_tile_r;
+	cinder_u32 g_tile_k;
+	cinder_u32 g_scale_row_elems;
+	cinder_u32 u_scale_dtype;
+	cinder_u32 u_scale_layout;
+	cinder_u32 u_tile_r;
+	cinder_u32 u_tile_k;
+	cinder_u32 u_scale_row_elems;
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+};
+
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
