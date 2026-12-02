@@ -1,0 +1,4047 @@
+/*
+ * Cinder: tests/test_engine_kernel_gate.mm
+ *
+ * Layer 2 executable kernel gate: a standalone CPU-oracle exactness harness and
+ * GPU microbenchmark for the quantized GEMM / MoE kernels, with `--matmul-path`
+ * A/B controls (make exact-gate / make perf-gate).
+ *
+ * Exactness (--mode exact):
+ *   1. Lane-mapping probe (16x16 and 32x64, K=32): one-hot / ramp integer
+ *      matrices in F16, BF16 and Fp8Block2D (Tiled2D [16,16] and [128,128],
+ *      per-tile power-of-two scales). Every output element (m, r) is compared
+ *      against QuantCpuOps::dot_row, so a row/col transpose or fragment-lane
+ *      swizzle fails with exact coordinates. Integer data makes every path
+ *      bit-exact.
+ *   2. Dense GEMM sweep: all 11 GGML types, all 6 MLX affine variants (F16 and
+ *      BF16 scale/bias planes) and Fp8Block2D (Tiled2D [128,128], Tiled2D
+ *      [64,64] with unaligned tile_row_phase = 13, OutputVec, InputVec) over
+ *      M in {1,4,7,8,16,17,32,64,128}, (K,R) in {(256,192),(384|512,300)} (+ an
+ *      odd-K tail shape for the dtype-agnostic formats) and has_bias in {0,1}.
+ *      The CPU oracle is dot_row (+ bias[r]); every output buffer carries a
+ *      sentinel guard region that must stay untouched (zero OOB writes).
+ *   3. End-to-end MoE prefill parity (MetalBackend / HipBackend vs CpuRefBackend)
+ *      on synthetic 1-layer qwen35moe checkpoints (GGUF Q4_K / Q8_0 with
+ *      separate and fused gate_up, MLX Q4_G64, FP8 Tiled2D) with balanced and
+ *      skewed routing, full and expert-split [exp_start, exp_end) slices and
+ *      n_tokens in {1, 8, 16, 32} (+ {33, 65} on the skewed full-range scenario
+ *      to force multi-tile experts).
+ *
+ * Error model: dot-product errors are measured componentwise against
+ * cond = sum_k |w_k * x_k| (+ |bias|), so ceilings are data-scale independent
+ * and deterministic for correct kernels (scalar: FP32 accumulation only; half /
+ * bfloat MMA: one operand rounding per element; native FP8 MMA: FP8 activation
+ * rounding). A built-in calibration pass simulates those numerics on the CPU
+ * and injects transposes / swizzles / NaNs / dropped tiles to prove the ceilings
+ * accept correct kernels and reject broken ones before any GPU runs.
+ *
+ * Performance (--mode perf): representative LLM shapes x M in {1,8,16,32,64,128,
+ * 512}; 5 warmup + 20 timed iterations (median), latency / TFLOP/s / GB/s and
+ * speedup vs the Scalar path. A synthetic MoE layer (d_model=2048, d_ff_exp=1024,
+ * 64 experts, top_k=8) is timed through the backend.
+ *
+ * Backends: Metal (MetalQuantRegistry + MetalBackend) and HIP (dlopen'd
+ * libamdhip64 + r9700_ops.hsaco through HipQuantRegistry + HipBackend; no
+ * compile-time ROCm dependency). Built with -fno-objc-arc (manual retain/release).
+ */
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "backend.h"
+#include "ggml_dequant.h"
+#include "gguf.h"
+#include "hip_quant_ops.h"
+#include "json.h"
+#include "metal_quant_ops.h"
+#include "model_config.h"
+#include "model_store.h"
+#include "moe_grouping.h"
+#include "quant_format.h"
+#include "metal_ops_embedded.inc"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <mach-o/dyld.h>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace cinder;
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Gate geometry                                                              */
+/* -------------------------------------------------------------------------- */
+
+constexpr uint32_t kDenseMs[]   = {1u, 4u, 7u, 8u, 16u, 17u, 32u, 64u, 128u};
+constexpr uint32_t kMaxDenseM   = 128u;
+constexpr uint32_t kPerfMs[]    = {1u, 8u, 16u, 32u, 64u, 128u, 512u};
+constexpr uint32_t kPerfWarmup  = 5u;
+constexpr uint32_t kPerfIters   = 20u;
+constexpr float    kYSentinel   = -7777.0f; /* marks output elements a kernel never wrote */
+constexpr float    kGuardValue  = 31337.0f; /* marks the out-of-bounds guard region */
+constexpr size_t   kGuardFloats = 1024u;
+constexpr uint32_t kFp8NativeBlock = 128u;
+
+/* -------------------------------------------------------------------------- */
+/* Small utilities                                                            */
+/* -------------------------------------------------------------------------- */
+
+class SplitMix64 {
+public:
+	explicit SplitMix64(uint64_t seed) : s_(seed) {}
+
+	uint64_t next_u64()
+	{
+		uint64_t z = (s_ += 0x9E3779B97F4A7C15ull);
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+		return z ^ (z >> 31);
+	}
+	uint32_t below(uint32_t n)
+	{
+		return (n == 0u) ? 0u : static_cast<uint32_t>((next_u64() >> 16) % n);
+	}
+	/* Uniform in [lo, hi). */
+	float uniform(float lo, float hi)
+	{
+		const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+		return static_cast<float>(static_cast<double>(lo) +
+					  (static_cast<double>(hi) - static_cast<double>(lo)) * u);
+	}
+	void fill_bytes(uint8_t *p, size_t n)
+	{
+		size_t i = 0u;
+		for (; i + 8u <= n; i += 8u) {
+			const uint64_t v = next_u64();
+			std::memcpy(p + i, &v, 8u);
+		}
+		if (i < n) {
+			const uint64_t v = next_u64();
+			std::memcpy(p + i, &v, n - i);
+		}
+	}
+
+private:
+	uint64_t s_;
+};
+
+double now_ms()
+{
+	using clk = std::chrono::steady_clock;
+	return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+double median_of(std::vector<double> v)
+{
+	if (v.empty())
+		return 0.0;
+	std::sort(v.begin(), v.end());
+	const size_t n = v.size();
+	return (n % 2u) ? v[n / 2u] : 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
+}
+
+/* Static work split over hardware threads (each index touches disjoint memory). */
+void parallel_for(uint32_t n, const std::function<void(uint32_t)> &fn)
+{
+	if (n == 0u)
+		return;
+	uint32_t nt = std::max(1u, std::min<uint32_t>(std::thread::hardware_concurrency(), 16u));
+	nt = std::min(nt, n);
+	if (nt <= 1u) {
+		for (uint32_t i = 0u; i < n; i++)
+			fn(i);
+		return;
+	}
+	std::vector<std::thread> pool;
+	pool.reserve(nt);
+	for (uint32_t t = 0u; t < nt; t++) {
+		pool.emplace_back([&, t]() {
+			for (uint32_t i = t; i < n; i += nt)
+				fn(i);
+		});
+	}
+	for (auto &th : pool)
+		th.join();
+}
+
+std::string str_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+std::string str_printf(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	char buf[512];
+	std::vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	return std::string(buf);
+}
+
+std::string executable_dir()
+{
+	uint32_t sz = 0u;
+	(void)_NSGetExecutablePath(nullptr, &sz);
+	if (sz == 0u)
+		return {};
+	std::string buf(sz, '\0');
+	if (_NSGetExecutablePath(buf.data(), &sz) != 0)
+		return {};
+	buf.resize(std::strlen(buf.c_str()));
+	char resolved[PATH_MAX];
+	if (::realpath(buf.c_str(), resolved) != nullptr)
+		buf = resolved;
+	const size_t slash = buf.find_last_of('/');
+	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
+}
+
+bool readable(const std::string &p)
+{
+	return !p.empty() && ::access(p.c_str(), R_OK) == 0;
+}
+
+std::string first_readable(const std::vector<std::string> &cands)
+{
+	for (const auto &c : cands) {
+		if (readable(c))
+			return c;
+	}
+	return {};
+}
+
+struct TempDir {
+	fs::path path;
+	explicit TempDir(const std::string &tag)
+	{
+		path = fs::temp_directory_path() /
+		       ("cinder_kernel_gate_" + tag + "_" + std::to_string(::getpid()));
+		std::error_code ec;
+		fs::remove_all(path, ec);
+		fs::create_directories(path, ec);
+	}
+	~TempDir()
+	{
+		std::error_code ec;
+		fs::remove_all(path, ec);
+	}
+	TempDir(const TempDir &) = delete;
+	TempDir &operator=(const TempDir &) = delete;
+};
+
+/* -------------------------------------------------------------------------- */
+/* CLI options                                                                */
+/* -------------------------------------------------------------------------- */
+
+enum class Mode { Exact, Perf, Both };
+enum class FormatSel { All, Ggml, Mlx, Fp8, Moe };
+
+struct Options {
+	bool        run_metal = true;
+	bool        run_hip   = false;
+	bool        hip_must  = false; /* --backend hip: unavailable HIP is a failure, not a skip */
+	Mode        mode      = Mode::Exact;
+	bool        path_given = false;
+	bool        path_all   = false;
+	MatmulPath  path       = MatmulPath::Auto;
+	FormatSel   format     = FormatSel::All;
+	std::string hip_lib;
+	std::string hsaco;
+	bool        json = false;
+	bool        help = false;
+
+	bool run_exact() const { return mode == Mode::Exact || mode == Mode::Both; }
+	bool run_perf() const { return mode == Mode::Perf || mode == Mode::Both; }
+	bool want_ggml() const { return format == FormatSel::All || format == FormatSel::Ggml; }
+	bool want_mlx() const { return format == FormatSel::All || format == FormatSel::Mlx; }
+	bool want_fp8() const { return format == FormatSel::All || format == FormatSel::Fp8; }
+	bool want_moe() const { return format == FormatSel::All || format == FormatSel::Moe; }
+};
+
+void print_help(const char *prog)
+{
+	std::printf(
+		"Usage: %s [options]\n"
+		"\n"
+		"Layer 2 kernel gate: CPU-oracle exactness checks and GPU microbenchmarks for the\n"
+		"quantized GEMM / MoE kernels (Metal and HIP).\n"
+		"\n"
+		"  --backend <metal|hip|all>        Backend(s) to exercise (default: metal; 'all' skips an\n"
+		"                                   unavailable HIP stack, 'hip' fails if it is unavailable)\n"
+		"  --mode <exact|perf|both>         Exactness gate, microbenchmarks, or both (default: exact)\n"
+		"  --matmul-path <auto|scalar|wmma|mpp|all>\n"
+		"                                   Matmul path(s) (default: all for exact, auto for perf).\n"
+		"                                   'all' runs scalar plus every available matrix-core path and\n"
+		"                                   prints [SKIP] for unavailable ones; an explicitly requested\n"
+		"                                   unavailable path fails.\n"
+		"  --format <all|ggml|mlx|fp8|moe>  Weight formats / suites to run (default: all). ggml, mlx and\n"
+		"                                   fp8 select the dense sweeps, lane probes and microbenchmarks\n"
+		"                                   of that format; moe selects the MoE suites.\n"
+		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB; default\n"
+		"                                   build/hip/libamdhip64.dylib)\n"
+		"  --hsaco <path>                   r9700_ops.hsaco (or CINDER_HSACO; default\n"
+		"                                   build/engine/r9700_ops.hsaco)\n"
+		"  --json                           Machine-readable summary on stdout (progress goes to stderr)\n"
+		"  --help, -h                       Show this help\n"
+		"\n"
+		"Exit status is non-zero when any check fails.\n",
+		prog ? prog : "test_engine_kernel_gate");
+}
+
+/* Returns false on a usage error (message already printed). */
+bool parse_args(int argc, char **argv, Options &o)
+{
+	auto bad = [&](const char *msg, const std::string &v) {
+		std::fprintf(stderr, "test_engine_kernel_gate: %s '%s'\n", msg, v.c_str());
+		return false;
+	};
+	for (int i = 1; i < argc; i++) {
+		std::string a = argv[i];
+		std::string inline_val;
+		bool has_inline = false;
+		const size_t eq = a.find('=');
+		if (a.rfind("--", 0) == 0 && eq != std::string::npos) {
+			inline_val = a.substr(eq + 1u);
+			a          = a.substr(0, eq);
+			has_inline = true;
+		}
+		auto value = [&](std::string &out) -> bool {
+			if (has_inline) {
+				out = inline_val;
+				return true;
+			}
+			if (i + 1 >= argc) {
+				std::fprintf(stderr, "test_engine_kernel_gate: %s requires a value\n", a.c_str());
+				return false;
+			}
+			out = argv[++i];
+			return true;
+		};
+
+		std::string v;
+		if (a == "--help" || a == "-h") {
+			o.help = true;
+		} else if (a == "--json") {
+			o.json = true;
+		} else if (a == "--backend") {
+			if (!value(v))
+				return false;
+			if (v == "metal") {
+				o.run_metal = true;
+				o.run_hip   = false;
+				o.hip_must  = false;
+			} else if (v == "hip") {
+				o.run_metal = false;
+				o.run_hip   = true;
+				o.hip_must  = true;
+			} else if (v == "all") {
+				o.run_metal = true;
+				o.run_hip   = true;
+				o.hip_must  = false;
+			} else {
+				return bad("invalid --backend", v);
+			}
+		} else if (a == "--mode") {
+			if (!value(v))
+				return false;
+			if (v == "exact")
+				o.mode = Mode::Exact;
+			else if (v == "perf")
+				o.mode = Mode::Perf;
+			else if (v == "both")
+				o.mode = Mode::Both;
+			else
+				return bad("invalid --mode", v);
+		} else if (a == "--matmul-path") {
+			if (!value(v))
+				return false;
+			o.path_given = true;
+			if (v == "all") {
+				o.path_all = true;
+			} else if (v == "auto") {
+				o.path_all = false;
+				o.path     = MatmulPath::Auto;
+			} else if (v == "scalar") {
+				o.path_all = false;
+				o.path     = MatmulPath::Scalar;
+			} else if (v == "wmma") {
+				o.path_all = false;
+				o.path     = MatmulPath::Wmma;
+			} else if (v == "mpp") {
+				o.path_all = false;
+				o.path     = MatmulPath::Mpp;
+			} else {
+				return bad("invalid --matmul-path", v);
+			}
+		} else if (a == "--format") {
+			if (!value(v))
+				return false;
+			if (v == "all")
+				o.format = FormatSel::All;
+			else if (v == "ggml")
+				o.format = FormatSel::Ggml;
+			else if (v == "mlx")
+				o.format = FormatSel::Mlx;
+			else if (v == "fp8")
+				o.format = FormatSel::Fp8;
+			else if (v == "moe")
+				o.format = FormatSel::Moe;
+			else
+				return bad("invalid --format", v);
+		} else if (a == "--hip-lib") {
+			if (!value(o.hip_lib))
+				return false;
+		} else if (a == "--hsaco") {
+			if (!value(o.hsaco))
+				return false;
+		} else {
+			return bad("unknown argument", argv[i]);
+		}
+	}
+	return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Reporting                                                                  */
+/* -------------------------------------------------------------------------- */
+
+struct Reporter {
+	bool      json   = false;
+	int       passes = 0;
+	int       fails  = 0;
+	int       skips  = 0;
+	JsonValue exact  = JsonValue::make_array();
+	JsonValue perf   = JsonValue::make_array();
+	JsonValue skipped = JsonValue::make_array();
+	JsonValue failed  = JsonValue::make_array();
+	JsonValue notes   = JsonValue::make_array();
+};
+
+Reporter g_rep;
+
+FILE *log_out()
+{
+	return g_rep.json ? stderr : stdout;
+}
+
+void emit_line(const char *tag, const char *fmt, va_list ap)
+{
+	FILE *f = log_out();
+	std::fprintf(f, "[%s] ", tag);
+	std::vfprintf(f, fmt, ap);
+	std::fputc('\n', f);
+	std::fflush(f);
+}
+
+void rep_info(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rep_info(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	emit_line("INFO", fmt, ap);
+	va_end(ap);
+}
+
+void rep_pass(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rep_pass(const char *fmt, ...)
+{
+	g_rep.passes++;
+	va_list ap;
+	va_start(ap, fmt);
+	emit_line("PASS", fmt, ap);
+	va_end(ap);
+}
+
+void rep_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rep_fail(const char *fmt, ...)
+{
+	g_rep.fails++;
+	va_list ap;
+	va_start(ap, fmt);
+	char buf[1024];
+	va_list ap2;
+	va_copy(ap2, ap);
+	std::vsnprintf(buf, sizeof(buf), fmt, ap2);
+	va_end(ap2);
+	emit_line("FAIL", fmt, ap);
+	va_end(ap);
+	g_rep.failed.push_back(JsonValue(std::string(buf)));
+}
+
+void rep_skip(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rep_skip(const char *fmt, ...)
+{
+	static std::set<std::string> seen;
+	va_list ap;
+	va_start(ap, fmt);
+	char buf[512];
+	va_list ap2;
+	va_copy(ap2, ap);
+	std::vsnprintf(buf, sizeof(buf), fmt, ap2);
+	va_end(ap2);
+	if (seen.insert(buf).second) {
+		g_rep.skips++;
+		emit_line("SKIP", fmt, ap);
+		g_rep.skipped.push_back(JsonValue(std::string(buf)));
+	}
+	va_end(ap);
+}
+
+/* Per-case failure detail: printed like a failure but folded into the owning summary [FAIL]. */
+void rep_detail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rep_detail(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	emit_line("FAIL", fmt, ap);
+	va_end(ap);
+}
+
+JsonValue jnum(double v)
+{
+	return std::isfinite(v) ? JsonValue(v) : JsonValue(nullptr);
+}
+
+JsonValue jint(int64_t v)
+{
+	return JsonValue(v);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Numeric format helpers                                                     */
+/* -------------------------------------------------------------------------- */
+
+inline float round_f16(float v)
+{
+	return f16_to_f32(f32_to_f16(v));
+}
+
+inline float round_bf16(float v)
+{
+	return bf16_to_f32(f32_to_bf16(v));
+}
+
+const std::array<float, 256> &fp8_lut()
+{
+	static const std::array<float, 256> lut = []() {
+		std::array<float, 256> t{};
+		for (uint32_t i = 0u; i < 256u; i++)
+			t[i] = fp8_e4m3fn_to_f32(static_cast<uint8_t>(i));
+		return t;
+	}();
+	return lut;
+}
+
+/* Round-to-nearest-even OCP E4M3FN encoder (saturating at +-448; never emits NaN). */
+uint8_t fp8_encode(float v)
+{
+	const auto &lut     = fp8_lut();
+	const uint8_t sign  = std::signbit(v) ? 0x80u : 0x00u;
+	const float   a     = std::fabs(v);
+	if (!(a == a) || a >= 448.0f)
+		return static_cast<uint8_t>(sign | 0x7Eu);
+	uint32_t lo = 0u, hi = 126u;
+	while (lo < hi) {
+		const uint32_t mid = (lo + hi) / 2u;
+		if (lut[mid] >= a)
+			hi = mid;
+		else
+			lo = mid + 1u;
+	}
+	uint32_t code = lo;
+	if (lo > 0u) {
+		const float d_up = lut[lo] - a;
+		const float d_dn = a - lut[lo - 1u];
+		if (d_dn < d_up || (d_dn == d_up && ((lo - 1u) & 1u) == 0u))
+			code = lo - 1u;
+	}
+	return static_cast<uint8_t>(sign | code);
+}
+
+inline float fp8_round(float v)
+{
+	return fp8_lut()[fp8_encode(v)];
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Host weights: synthetic GGML / MLX affine / FP8 matrices                   */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * A host-resident quantized matrix. `full` is the oracle view (R_full rows);
+ * `view` is what is uploaded to the GPU: identical to `full` unless the GPU
+ * weight is a row slice starting at row_off (FP8 tile_row_phase coverage).
+ * Plane pointers reference `bytes`, so a HostWeight is never copied or moved.
+ */
+struct HostWeight {
+	std::string  name;
+	WeightFormat format = WeightFormat::Unknown;
+	GgmlType     type   = GgmlType::Unknown;
+	uint32_t     K = 0u, R = 0u;       /* GPU view logical dims */
+	uint32_t     R_full = 0u;          /* oracle rows */
+	uint32_t     row_off = 0u;         /* view row offset inside `full` */
+	std::vector<uint8_t> bytes[kMaxWeightPlanes];
+	WeightBundle full{};
+	WeightBundle view{};
+	/* FP8 scale-plane geometry (tolerance classification / reporting) */
+	PlaneLayout  scale_layout = PlaneLayout::RowMajor;
+	uint16_t     tile_r = 1u, tile_k = 1u, phase = 0u;
+
+	HostWeight() = default;
+	HostWeight(const HostWeight &) = delete;
+	HostWeight &operator=(const HostWeight &) = delete;
+
+	size_t plane_bytes_total() const
+	{
+		size_t n = 0u;
+		for (uint32_t p = 0u; p < view.n_planes; p++)
+			n += view.planes[p].nbytes;
+		return n;
+	}
+};
+
+void wire_plane(HostWeight &w, uint32_t p, uint32_t row_bytes, uint64_t expert_stride,
+		PlaneDtype dt, PlaneLayout layout, uint16_t tr, uint16_t tk)
+{
+	WeightPlane &pl   = w.full.planes[p];
+	pl.data           = w.bytes[p].data();
+	pl.nbytes         = w.bytes[p].size();
+	pl.row_bytes      = row_bytes;
+	pl.expert_stride  = expert_stride;
+	pl.dtype          = dt;
+	pl.layout         = layout;
+	pl.tile_r         = tr;
+	pl.tile_k         = tk;
+	pl.tile_row_phase = 0u;
+}
+
+/* Build `view` from `full` (identity unless row_off > 0). Returns 0 or negative errno. */
+int finalize_view(HostWeight &w)
+{
+	w.view = w.full;
+	if (w.row_off == 0u && w.R == w.R_full)
+		return 0;
+	for (uint32_t p = 0u; p < w.full.n_planes; p++) {
+		size_t   off = 0u, len = 0u;
+		uint16_t ph = 0u;
+		const int rc = weight_plane_row_slice_span(w.full.planes[p], w.R_full, w.row_off,
+							   w.R, off, len, &ph);
+		if (rc != 0)
+			return rc;
+		w.view.planes[p].data           = w.full.planes[p].data + off;
+		w.view.planes[p].nbytes         = len;
+		w.view.planes[p].tile_row_phase = ph;
+	}
+	return 0;
+}
+
+/* ---- GGML block generators ------------------------------------------------ */
+
+const char *ggml_name(GgmlType t)
+{
+	switch (t) {
+	case GgmlType::F32:    return "F32";
+	case GgmlType::F16:    return "F16";
+	case GgmlType::BF16:   return "BF16";
+	case GgmlType::Q4_0:   return "Q4_0";
+	case GgmlType::Q5_0:   return "Q5_0";
+	case GgmlType::Q5_1:   return "Q5_1";
+	case GgmlType::Q8_0:   return "Q8_0";
+	case GgmlType::Q4_K:   return "Q4_K";
+	case GgmlType::Q5_K:   return "Q5_K";
+	case GgmlType::Q6_K:   return "Q6_K";
+	case GgmlType::IQ4_NL: return "IQ4_NL";
+	default:               return "?";
+	}
+}
+
+/*
+ * Fill `rows` rows of GGML type `t` (K elements each) with random block payloads
+ * and bounded fp16 scales so that |dequantized value| <= ~mag. Quant payload bits
+ * are fully random, which exercises every nibble / high-bit / sub-block scale
+ * packing path of the decoders.
+ */
+void fill_ggml_rows(GgmlType t, uint32_t K, uint32_t rows, SplitMix64 &rng, float mag, uint8_t *dst)
+{
+	const size_t rb = ggml_row_nbytes(t, K);
+	const uint32_t bs = ggml_block_size(t);
+	const size_t   ts = ggml_type_size(t);
+	for (uint32_t r = 0u; r < rows; r++) {
+		uint8_t *row = dst + static_cast<size_t>(r) * rb;
+		if (bs == 1u) {
+			for (uint32_t k = 0u; k < K; k++) {
+				const float v = rng.uniform(-mag, mag);
+				if (t == GgmlType::F32) {
+					std::memcpy(row + static_cast<size_t>(k) * 4u, &v, 4u);
+				} else {
+					const uint16_t h = (t == GgmlType::F16) ? f32_to_f16(v) : f32_to_bf16(v);
+					write_u16_le(row + static_cast<size_t>(k) * 2u, h);
+				}
+			}
+			continue;
+		}
+		const uint32_t nb = K / bs;
+		for (uint32_t b = 0u; b < nb; b++) {
+			uint8_t *blk = row + static_cast<size_t>(b) * ts;
+			rng.fill_bytes(blk, ts);
+			switch (t) {
+			case GgmlType::Q4_0:
+			case GgmlType::IQ4_NL:
+				write_u16_le(blk, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag /
+							     (t == GgmlType::Q4_0 ? 8.0f : 127.0f)));
+				break;
+			case GgmlType::Q5_0:
+				write_u16_le(blk, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag / 16.0f));
+				break;
+			case GgmlType::Q5_1:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag / 32.0f));
+				write_u16_le(blk + 2, f32_to_f16(-rng.uniform(0.3f, 0.8f) * mag));
+				break;
+			case GgmlType::Q8_0:
+				write_u16_le(blk, f32_to_f16(rng.uniform(0.4f, 1.0f) * mag / 127.0f));
+				break;
+			case GgmlType::Q4_K:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / (63.0f * 15.0f)));
+				write_u16_le(blk + 2, f32_to_f16(rng.uniform(0.05f, 0.4f) * mag / 63.0f));
+				break;
+			case GgmlType::Q5_K:
+				write_u16_le(blk + 0, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / (63.0f * 31.0f)));
+				write_u16_le(blk + 2, f32_to_f16(rng.uniform(0.05f, 0.4f) * mag / 63.0f));
+				break;
+			case GgmlType::Q6_K:
+				/* int8 sub-block scales at [192,208): keep within [-32, 31]. */
+				for (uint32_t s = 0u; s < 16u; s++)
+					blk[192u + s] = static_cast<uint8_t>(static_cast<int8_t>(
+						static_cast<int32_t>(rng.below(64u)) - 32));
+				write_u16_le(blk + 208, f32_to_f16(rng.uniform(0.3f, 1.0f) * mag / 1024.0f));
+				break;
+			default:
+				break;
+			}
+		}
+	}
+}
+
+std::unique_ptr<HostWeight> make_ggml_weight(GgmlType t, uint32_t K, uint32_t R, uint64_t seed,
+					     float mag, uint32_t gen_rows = 0u)
+{
+	auto w = std::make_unique<HostWeight>();
+	w->name   = ggml_name(t);
+	w->format = WeightFormat::GgmlBlock;
+	w->type   = t;
+	w->K = K;
+	w->R = w->R_full = R;
+	const size_t rb = ggml_row_nbytes(t, K);
+	if (rb == 0u)
+		return nullptr;
+	w->bytes[0].resize(rb * R);
+	SplitMix64 rng(seed);
+	const uint32_t gr = (gen_rows == 0u || gen_rows >= R) ? R : gen_rows;
+	fill_ggml_rows(t, K, gr, rng, mag, w->bytes[0].data());
+	for (uint32_t r = gr; r < R; r++) /* perf: replicate generated rows */
+		std::memcpy(w->bytes[0].data() + static_cast<size_t>(r) * rb,
+			    w->bytes[0].data() + static_cast<size_t>(r % gr) * rb, rb);
+	w->full.format       = WeightFormat::GgmlBlock;
+	w->full.ggml_type    = t;
+	w->full.n_planes     = 1u;
+	w->full.materialized = true;
+	wire_plane(*w, 0u, static_cast<uint32_t>(rb), w->bytes[0].size(), PlaneDtype::RawBlock,
+		   PlaneLayout::RowMajor, 1u, 1u);
+	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
+}
+
+/* GGML F32/F16/BF16 matrix from explicit float values (R x K row-major). */
+std::unique_ptr<HostWeight> make_ggml_float_weight(GgmlType t, uint32_t K, uint32_t R,
+						   const std::vector<float> &vals)
+{
+	auto w = std::make_unique<HostWeight>();
+	w->name   = ggml_name(t);
+	w->format = WeightFormat::GgmlBlock;
+	w->type   = t;
+	w->K = K;
+	w->R = w->R_full = R;
+	const size_t rb = ggml_row_nbytes(t, K);
+	if (rb == 0u || vals.size() != static_cast<size_t>(K) * R)
+		return nullptr;
+	w->bytes[0].resize(rb * R);
+	for (size_t i = 0u; i < vals.size(); i++) {
+		uint8_t *p = w->bytes[0].data() + i * (rb / K);
+		if (t == GgmlType::F32)
+			std::memcpy(p, &vals[i], 4u);
+		else
+			write_u16_le(p, (t == GgmlType::F16) ? f32_to_f16(vals[i]) : f32_to_bf16(vals[i]));
+	}
+	w->full.format       = WeightFormat::GgmlBlock;
+	w->full.ggml_type    = t;
+	w->full.n_planes     = 1u;
+	w->full.materialized = true;
+	wire_plane(*w, 0u, static_cast<uint32_t>(rb), w->bytes[0].size(), PlaneDtype::RawBlock,
+		   PlaneLayout::RowMajor, 1u, 1u);
+	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
+}
+
+/* ---- MLX affine generators ------------------------------------------------ */
+
+void write_plane_float(std::vector<uint8_t> &buf, size_t idx, PlaneDtype dt, float v)
+{
+	uint8_t *p = buf.data() + idx * plane_dtype_bytes(dt);
+	if (dt == PlaneDtype::F32) {
+		std::memcpy(p, &v, 4u);
+	} else {
+		write_u16_le(p, (dt == PlaneDtype::F16) ? f32_to_f16(v) : f32_to_bf16(v));
+	}
+}
+
+struct MlxPlanes {
+	std::vector<uint8_t> w, s, b;
+	uint32_t w_rb = 0u, s_rb = 0u;
+};
+
+void gen_mlx_planes(uint32_t bits, uint32_t gs, PlaneDtype sdt, uint32_t K, uint32_t rows,
+		    SplitMix64 &rng, float mag, uint32_t gen_rows, MlxPlanes &out)
+{
+	const uint32_t pack     = 32u / bits;
+	const uint32_t n_groups = K / gs;
+	const size_t   eb       = plane_dtype_bytes(sdt);
+	out.w_rb = (K / pack) * 4u;
+	out.s_rb = static_cast<uint32_t>(n_groups * eb);
+	out.w.resize(static_cast<size_t>(out.w_rb) * rows);
+	out.s.resize(static_cast<size_t>(out.s_rb) * rows);
+	out.b.resize(static_cast<size_t>(out.s_rb) * rows);
+	const uint32_t gr = (gen_rows == 0u || gen_rows >= rows) ? rows : gen_rows;
+	const float qmax = static_cast<float>((1u << bits) - 1u);
+	rng.fill_bytes(out.w.data(), static_cast<size_t>(out.w_rb) * gr);
+	for (uint32_t r = 0u; r < gr; r++) {
+		for (uint32_t g = 0u; g < n_groups; g++) {
+			const size_t idx = static_cast<size_t>(r) * n_groups + g;
+			write_plane_float(out.s, idx, sdt, rng.uniform(0.4f, 1.0f) * mag / qmax);
+			write_plane_float(out.b, idx, sdt, -rng.uniform(0.2f, 0.8f) * mag);
+		}
+	}
+	for (uint32_t r = gr; r < rows; r++) {
+		std::memcpy(out.w.data() + static_cast<size_t>(r) * out.w_rb,
+			    out.w.data() + static_cast<size_t>(r % gr) * out.w_rb, out.w_rb);
+		std::memcpy(out.s.data() + static_cast<size_t>(r) * out.s_rb,
+			    out.s.data() + static_cast<size_t>(r % gr) * out.s_rb, out.s_rb);
+		std::memcpy(out.b.data() + static_cast<size_t>(r) * out.s_rb,
+			    out.b.data() + static_cast<size_t>(r % gr) * out.s_rb, out.s_rb);
+	}
+}
+
+const char *plane_dtype_str(PlaneDtype dt)
+{
+	switch (dt) {
+	case PlaneDtype::F32:  return "F32";
+	case PlaneDtype::F16:  return "F16";
+	case PlaneDtype::BF16: return "BF16";
+	default:               return "?";
+	}
+}
+
+std::unique_ptr<HostWeight> make_mlx_weight(uint32_t bits, uint32_t gs, PlaneDtype sdt, uint32_t K,
+					    uint32_t R, uint64_t seed, float mag, uint32_t gen_rows = 0u)
+{
+	auto w = std::make_unique<HostWeight>();
+	w->name   = str_printf("MLX_Q%u_G%u_%s", bits, gs, plane_dtype_str(sdt));
+	w->format = WeightFormat::MlxAffine;
+	w->K = K;
+	w->R = w->R_full = R;
+	SplitMix64 rng(seed);
+	MlxPlanes mp;
+	gen_mlx_planes(bits, gs, sdt, K, R, rng, mag, gen_rows, mp);
+	w->bytes[0] = std::move(mp.w);
+	w->bytes[1] = std::move(mp.s);
+	w->bytes[2] = std::move(mp.b);
+	w->full.format       = WeightFormat::MlxAffine;
+	w->full.ggml_type    = GgmlType::Unknown;
+	w->full.n_planes     = 3u;
+	w->full.bits         = bits;
+	w->full.group_size   = gs;
+	w->full.materialized = true;
+	wire_plane(*w, 0u, mp.w_rb, w->bytes[0].size(), PlaneDtype::U32, PlaneLayout::RowMajor, 1u, 1u);
+	wire_plane(*w, 1u, mp.s_rb, w->bytes[1].size(), sdt, PlaneLayout::RowMajor, 1u, 1u);
+	wire_plane(*w, 2u, mp.s_rb, w->bytes[2].size(), sdt, PlaneLayout::RowMajor, 1u, 1u);
+	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
+}
+
+/* ---- FP8 (E4M3FN + float scales) generators ------------------------------ */
+
+uint8_t random_fp8_code(SplitMix64 &rng)
+{
+	/* exponent field 0..8 -> |value| <= 3.75; never the NaN encodings. */
+	const uint32_t s = rng.below(2u), e = rng.below(9u), m = rng.below(8u);
+	return static_cast<uint8_t>((s << 7) | (e << 3) | m);
+}
+
+struct Fp8Planes {
+	std::vector<uint8_t> w, s;
+	uint32_t s_rb = 0u;
+	uint64_t s_stride = 0u;
+};
+
+/* Number of float scales for `rows` x K under `layout`. */
+size_t fp8_scale_count(PlaneLayout layout, uint32_t rows, uint32_t K, uint16_t tr, uint16_t tk)
+{
+	switch (layout) {
+	case PlaneLayout::InputVec:  return 1u;
+	case PlaneLayout::OutputVec: return rows;
+	default: {
+		const size_t sr = (static_cast<size_t>(rows) + tr - 1u) / tr;
+		const size_t sk = (static_cast<size_t>(K) + tk - 1u) / tk;
+		return sr * sk;
+	}
+	}
+}
+
+void gen_fp8_planes(PlaneLayout layout, PlaneDtype sdt, uint16_t tr, uint16_t tk, uint32_t K,
+		    uint32_t rows, SplitMix64 &rng, float mag, uint32_t gen_rows, Fp8Planes &out)
+{
+	const size_t eb = plane_dtype_bytes(sdt);
+	out.w.resize(static_cast<size_t>(rows) * K);
+	const uint32_t gr = (gen_rows == 0u || gen_rows >= rows) ? rows : gen_rows;
+	for (size_t i = 0u; i < static_cast<size_t>(gr) * K; i++)
+		out.w[i] = random_fp8_code(rng);
+	for (uint32_t r = gr; r < rows; r++)
+		std::memcpy(out.w.data() + static_cast<size_t>(r) * K,
+			    out.w.data() + static_cast<size_t>(r % gr) * K, K);
+	const size_t n_sc = fp8_scale_count(layout, rows, K, tr, tk);
+	out.s.resize(n_sc * eb);
+	for (size_t i = 0u; i < n_sc; i++)
+		write_plane_float(out.s, i, sdt, rng.uniform(0.3f, 1.0f) * mag / 3.75f);
+	if (layout == PlaneLayout::Tiled2D) {
+		const uint32_t sk = (K + tk - 1u) / tk;
+		out.s_rb     = static_cast<uint32_t>(sk * eb);
+		out.s_stride = out.s.size();
+	} else {
+		out.s_rb     = static_cast<uint32_t>(eb);
+		out.s_stride = (layout == PlaneLayout::InputVec) ? 0u : out.s.size();
+	}
+}
+
+const char *layout_str(PlaneLayout l)
+{
+	switch (l) {
+	case PlaneLayout::Tiled2D:   return "T2D";
+	case PlaneLayout::OutputVec: return "OutVec";
+	case PlaneLayout::InputVec:  return "InVec";
+	default:                     return "?";
+	}
+}
+
+void wire_fp8(HostWeight &w, Fp8Planes &fp, PlaneLayout layout, PlaneDtype sdt, uint16_t tr, uint16_t tk)
+{
+	w.bytes[0] = std::move(fp.w);
+	w.bytes[1] = std::move(fp.s);
+	w.full.format       = WeightFormat::Fp8Block2D;
+	w.full.ggml_type    = GgmlType::Unknown;
+	w.full.n_planes     = 2u;
+	w.full.bits         = 8u;
+	w.full.group_size   = (layout == PlaneLayout::Tiled2D) ? tk : 0u;
+	w.full.materialized = true;
+	wire_plane(w, 0u, w.K, w.bytes[0].size(), PlaneDtype::F8E4M3, PlaneLayout::RowMajor, 1u, 1u);
+	wire_plane(w, 1u, fp.s_rb, fp.s_stride, sdt, layout,
+		   (layout == PlaneLayout::Tiled2D) ? tr : static_cast<uint16_t>(1u),
+		   (layout == PlaneLayout::Tiled2D) ? tk : static_cast<uint16_t>(1u));
+	w.scale_layout = layout;
+	w.tile_r       = (layout == PlaneLayout::Tiled2D) ? tr : static_cast<uint16_t>(1u);
+	w.tile_k       = (layout == PlaneLayout::Tiled2D) ? tk : static_cast<uint16_t>(1u);
+}
+
+/*
+ * FP8 matrix of R GPU rows. With phase > 0 the oracle holds R + phase rows and the
+ * GPU view is the slice [phase, phase + R): the scale plane then starts mid-tile
+ * (tile_row_phase == phase).
+ */
+std::unique_ptr<HostWeight> make_fp8_weight(PlaneLayout layout, PlaneDtype sdt, uint16_t tr, uint16_t tk,
+					    uint32_t phase, uint32_t K, uint32_t R, uint64_t seed,
+					    float mag, uint32_t gen_rows = 0u)
+{
+	auto w = std::make_unique<HostWeight>();
+	w->format  = WeightFormat::Fp8Block2D;
+	w->K       = K;
+	w->R       = R;
+	w->row_off = phase;
+	w->R_full  = R + phase;
+	w->phase   = static_cast<uint16_t>(phase);
+	SplitMix64 rng(seed);
+	Fp8Planes fp;
+	gen_fp8_planes(layout, sdt, tr, tk, K, w->R_full, rng, mag, gen_rows, fp);
+	wire_fp8(*w, fp, layout, sdt, tr, tk);
+	if (layout == PlaneLayout::Tiled2D)
+		w->name = str_printf("FP8_%s[%u,%u]_%s%s", layout_str(layout), tr, tk, plane_dtype_str(sdt),
+				     phase ? str_printf("_phase%u", phase).c_str() : "");
+	else
+		w->name = str_printf("FP8_%s_%s", layout_str(layout), plane_dtype_str(sdt));
+	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
+}
+
+/* FP8 Tiled2D matrix from explicit E4M3 codes (R x K) and F32 tile scales ([sr x sk]). */
+std::unique_ptr<HostWeight> make_fp8_code_weight(uint16_t tr, uint16_t tk, uint32_t K, uint32_t R,
+						 const std::vector<uint8_t> &codes,
+						 const std::vector<float> &tile_scales)
+{
+	auto w = std::make_unique<HostWeight>();
+	w->format = WeightFormat::Fp8Block2D;
+	w->K = K;
+	w->R = w->R_full = R;
+	if (codes.size() != static_cast<size_t>(K) * R ||
+	    tile_scales.size() != fp8_scale_count(PlaneLayout::Tiled2D, R, K, tr, tk))
+		return nullptr;
+	Fp8Planes fp;
+	fp.w = codes;
+	fp.s.resize(tile_scales.size() * 4u);
+	std::memcpy(fp.s.data(), tile_scales.data(), fp.s.size());
+	fp.s_rb     = ((K + tk - 1u) / tk) * 4u;
+	fp.s_stride = fp.s.size();
+	wire_fp8(*w, fp, PlaneLayout::Tiled2D, PlaneDtype::F32, tr, tk);
+	w->name = str_printf("FP8_T2D[%u,%u]", tr, tk);
+	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
+}
+
+/* True when the HIP native-FP8 WMMA kernel (fp8_fp8 with dynamic activation quantization)
+ * is eligible: any non-Tiled2D scale layout, or fully 16-aligned Tiled2D geometry. */
+bool hip_fp8_native_eligible(const HostWeight &w)
+{
+	if (w.format != WeightFormat::Fp8Block2D)
+		return false;
+	if (w.scale_layout != PlaneLayout::Tiled2D)
+		return true;
+	return (w.tile_r % 16u) == 0u && (w.tile_k % 16u) == 0u && (w.phase % 16u) == 0u;
+}
+
+/* -------------------------------------------------------------------------- */
+/* CPU oracle (QuantCpuOps)                                                   */
+/* -------------------------------------------------------------------------- */
+
+struct Oracle {
+	uint32_t rows = 0u, K = 0u, R = 0u;
+	std::vector<float>  x;     /* rows x K activations */
+	std::vector<float>  ref;   /* rows x R dot_row (no bias) */
+	std::vector<double> cond;  /* rows x R sum_k |w_k x_k| (no bias) */
+	std::vector<float>  xnorm; /* rows */
+	std::vector<float>  wnorm; /* R */
+	double self_check_worst = 0.0; /* max |dot_row - dequant.x| / cond */
+	bool   self_check_ok    = true;
+};
+
+/*
+ * ref[m][r] = QuantCpuOps::dot_row (the production CPU matvec). Independently, the row is
+ * dequantized and dotted in double precision to produce the componentwise condition
+ * scale cond[m][r] = sum_k |w_k x_k| and to cross-check dot_row itself.
+ */
+void compute_oracle(const HostWeight &w, const std::vector<float> &x, uint32_t rows, Oracle &o)
+{
+	const QuantCpuOps *ops = find_quant_cpu_ops(w.format);
+	o.rows = rows;
+	o.K    = w.K;
+	o.R    = w.R;
+	o.x    = x;
+	o.ref.assign(static_cast<size_t>(rows) * w.R, 0.0f);
+	o.cond.assign(static_cast<size_t>(rows) * w.R, 0.0);
+	o.xnorm.assign(rows, 0.0f);
+	o.wnorm.assign(w.R, 0.0f);
+	o.self_check_worst = 0.0;
+	o.self_check_ok    = (ops != nullptr && ops->dot_row != nullptr && ops->dequant_row != nullptr);
+	if (!o.self_check_ok)
+		return;
+	for (uint32_t m = 0u; m < rows; m++) {
+		double s = 0.0;
+		for (uint32_t k = 0u; k < w.K; k++)
+			s += static_cast<double>(x[static_cast<size_t>(m) * w.K + k]) *
+			     static_cast<double>(x[static_cast<size_t>(m) * w.K + k]);
+		o.xnorm[m] = static_cast<float>(std::sqrt(s));
+	}
+	std::vector<double> worst(w.R, 0.0);
+	parallel_for(w.R, [&](uint32_t r) {
+		std::vector<float> wr(w.K);
+		const uint64_t row = static_cast<uint64_t>(w.row_off) + r;
+		ops->dequant_row(w.full, row, w.K, wr.data());
+		double wn = 0.0;
+		for (uint32_t k = 0u; k < w.K; k++)
+			wn += static_cast<double>(wr[k]) * static_cast<double>(wr[k]);
+		o.wnorm[r] = static_cast<float>(std::sqrt(wn));
+		for (uint32_t m = 0u; m < rows; m++) {
+			const float *xm = x.data() + static_cast<size_t>(m) * w.K;
+			const float dot = ops->dot_row(w.full, row, xm, w.K);
+			double dq = 0.0, cd = 0.0;
+			for (uint32_t k = 0u; k < w.K; k++) {
+				const double p = static_cast<double>(wr[k]) * static_cast<double>(xm[k]);
+				dq += p;
+				cd += std::fabs(p);
+			}
+			o.ref[static_cast<size_t>(m) * w.R + r]  = dot;
+			o.cond[static_cast<size_t>(m) * w.R + r] = cd;
+			const double dev = std::fabs(static_cast<double>(dot) - dq) / (cd + 1e-12);
+			worst[r] = std::max(worst[r], dev);
+		}
+	});
+	for (double v : worst)
+		o.self_check_worst = std::max(o.self_check_worst, v);
+	o.self_check_ok = (o.self_check_worst <= 1e-4);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Error metrics and ceilings                                                 */
+/* -------------------------------------------------------------------------- */
+
+struct Tol {
+	const char *name;
+	bool   exact;         /* bit-for-bit equality */
+	double max_rel_cond;  /* max |d| / (sum|w x| + |bias|) */
+	double max_rel_rms;   /* max |d| / rms(ref); <= 0 disables */
+	double max_abs_norm;  /* max |d| / (||x|| ||w|| + |bias|) */
+	double min_cos;
+};
+
+Tol tol_scalar() { return Tol{"scalar", false, 1e-4, 1e-4, 1e-4, 0.999999}; }
+Tol tol_mma() { return Tol{"mma(f16/bf16)", false, 5e-3, 0.0, 1e-2, 0.9999}; }
+Tol tol_fp8_native() { return Tol{"mma(fp8_fp8)", false, 2.5e-2, 0.0, 1e-1, 0.9995}; }
+Tol tol_exact() { return Tol{"exact", true, 0.0, 0.0, 0.0, 1.0}; }
+
+struct ErrStats {
+	uint32_t nonfinite = 0u;
+	double   max_abs = 0.0, max_rel_cond = 0.0, max_rel_rms = 0.0, max_abs_norm = 0.0;
+	double   rel_l2 = 0.0, cosine = 1.0;
+	uint32_t worst_m = 0u, worst_r = 0u;
+	float    worst_got = 0.0f, worst_ref = 0.0f;
+	bool     pass = false;
+	std::string why;
+};
+
+/*
+ * Compare got[M x R] with ref[M x R] (+ bias[r]); cond/xnorm are per-row views of the
+ * oracle (already offset), wnorm is per-output-row. NaN/Inf anywhere is a failure.
+ */
+ErrStats compare_dense(const float *got, const float *ref, const double *cond, const float *xnorm,
+		       const float *wnorm, const float *bias, uint32_t M, uint32_t R, const Tol &tol)
+{
+	ErrStats st;
+	double sum_ref2 = 0.0, sum_got2 = 0.0, sum_gr = 0.0, sum_d2 = 0.0;
+	bool   located_nonfinite = false;
+	double best_rc = -1.0;
+	for (uint32_t m = 0u; m < M; m++) {
+		for (uint32_t r = 0u; r < R; r++) {
+			const size_t i = static_cast<size_t>(m) * R + r;
+			const double b = bias ? static_cast<double>(bias[r]) : 0.0;
+			const double e = static_cast<double>(ref[i]) + b;
+			const double g = static_cast<double>(got[i]);
+			if (!std::isfinite(got[i])) {
+				st.nonfinite++;
+				if (!located_nonfinite) {
+					st.worst_m = m;
+					st.worst_r = r;
+					st.worst_got = got[i];
+					st.worst_ref = static_cast<float>(e);
+					located_nonfinite = true;
+				}
+				continue;
+			}
+			const double d  = std::fabs(g - e);
+			const double cd = cond[i] + std::fabs(b);
+			const double rc = d / (cd + 1e-30);
+			const double an = d / (static_cast<double>(xnorm[m]) * wnorm[r] + std::fabs(b) + 1e-30);
+			st.max_abs      = std::max(st.max_abs, d);
+			st.max_abs_norm = std::max(st.max_abs_norm, an);
+			st.max_rel_cond = std::max(st.max_rel_cond, rc);
+			if (!located_nonfinite && rc > best_rc) {
+				best_rc      = rc;
+				st.worst_m   = m;
+				st.worst_r   = r;
+				st.worst_got = got[i];
+				st.worst_ref = static_cast<float>(e);
+			}
+			sum_ref2 += e * e;
+			sum_got2 += g * g;
+			sum_gr   += g * e;
+			sum_d2   += d * d;
+		}
+	}
+	const double n = static_cast<double>(M) * R;
+	const double rms_ref = std::sqrt(sum_ref2 / std::max(n, 1.0));
+	st.max_rel_rms = st.max_abs / std::max(rms_ref, 1e-30);
+	st.rel_l2      = std::sqrt(sum_d2) / std::max(std::sqrt(sum_ref2), 1e-30);
+	if (sum_ref2 == 0.0 && sum_got2 == 0.0)
+		st.cosine = 1.0;
+	else
+		st.cosine = sum_gr / std::max(std::sqrt(sum_ref2) * std::sqrt(sum_got2), 1e-30);
+
+	std::string why;
+	if (st.nonfinite != 0u)
+		why += str_printf(" nonfinite=%u", st.nonfinite);
+	if (tol.exact) {
+		if (st.max_abs != 0.0)
+			why += str_printf(" not-exact(max_abs=%.3g)", st.max_abs);
+	} else {
+		if (st.max_rel_cond > tol.max_rel_cond)
+			why += str_printf(" max_rel=%.3e>%.1e", st.max_rel_cond, tol.max_rel_cond);
+		if (tol.max_rel_rms > 0.0 && st.max_rel_rms > tol.max_rel_rms)
+			why += str_printf(" max_rel_rms=%.3e>%.1e", st.max_rel_rms, tol.max_rel_rms);
+		if (st.max_abs_norm > tol.max_abs_norm)
+			why += str_printf(" max_abs_norm=%.3e>%.1e", st.max_abs_norm, tol.max_abs_norm);
+		if (!(st.cosine >= tol.min_cos))
+			why += str_printf(" cosine=%.7f<%.7f", st.cosine, tol.min_cos);
+	}
+	st.pass = why.empty();
+	st.why  = why;
+	return st;
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Gate calibration: simulated MMA numerics + injected faults (CPU only)      */
+/* -------------------------------------------------------------------------- */
+
+/* Dequantize the GPU view's logical rows of `w` into R x K floats (oracle rows). */
+std::vector<float> dequant_all(const HostWeight &w)
+{
+	std::vector<float> out(static_cast<size_t>(w.R) * w.K);
+	const QuantCpuOps *ops = find_quant_cpu_ops(w.format);
+	for (uint32_t r = 0u; r < w.R; r++)
+		ops->dequant_row(w.full, static_cast<uint64_t>(w.row_off) + r, w.K,
+				 out.data() + static_cast<size_t>(r) * w.K);
+	return out;
+}
+
+/*
+ * out[m][r] = sum_{k < k_limit} wr(W[r][k]) * xr(x[m][k]) accumulated in double,
+ * i.e. FP32-exact products with a single operand rounding per element, which is
+ * how half / bfloat matrix-core GEMMs with FP32 accumulation behave.
+ */
+std::vector<float> simulate_mma(const std::vector<float> &W, uint32_t R, uint32_t K,
+				const std::vector<float> &x, uint32_t M,
+				float (*wr)(float), float (*xr)(float), uint32_t k_limit)
+{
+	std::vector<float> xs(x.size());
+	for (size_t i = 0u; i < x.size(); i++)
+		xs[i] = xr(x[i]);
+	std::vector<float> out(static_cast<size_t>(M) * R);
+	parallel_for(R, [&](uint32_t r) {
+		std::vector<float> wrow(K);
+		for (uint32_t k = 0u; k < K; k++)
+			wrow[k] = wr(W[static_cast<size_t>(r) * K + k]);
+		for (uint32_t m = 0u; m < M; m++) {
+			double acc = 0.0;
+			for (uint32_t k = 0u; k < k_limit; k++)
+				acc += static_cast<double>(wrow[k]) * static_cast<double>(xs[static_cast<size_t>(m) * K + k]);
+			out[static_cast<size_t>(m) * R + r] = static_cast<float>(acc);
+		}
+	});
+	return out;
+}
+
+float round_identity(float v) { return v; }
+
+/*
+ * Native FP8 WMMA numerics: per (row, 128-wide K block) dynamic activation scale
+ * s_x = amax / 448, x_hat = fp8(x / s_x) * s_x; weights are FP8 * scale (exact).
+ */
+std::vector<float> simulate_fp8_native(const std::vector<float> &W, uint32_t R, uint32_t K,
+				       const std::vector<float> &x, uint32_t M)
+{
+	std::vector<float> xh(x.size());
+	for (uint32_t m = 0u; m < M; m++) {
+		for (uint32_t k0 = 0u; k0 < K; k0 += kFp8NativeBlock) {
+			const uint32_t k1 = std::min(K, k0 + kFp8NativeBlock);
+			float amax = 0.0f;
+			for (uint32_t k = k0; k < k1; k++)
+				amax = std::max(amax, std::fabs(x[static_cast<size_t>(m) * K + k]));
+			const float sx  = amax / 448.0f;
+			const float inv = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+			for (uint32_t k = k0; k < k1; k++)
+				xh[static_cast<size_t>(m) * K + k] =
+					fp8_round(x[static_cast<size_t>(m) * K + k] * inv) * sx;
+		}
+	}
+	return simulate_mma(W, R, K, xh, M, round_identity, round_identity, K);
+}
+
+struct CalibCase {
+	std::unique_ptr<HostWeight> w;
+	const char *cls; /* "f16" | "bf16" | "fp8" */
+};
+
+/*
+ * Verifies, on the CPU and before any GPU runs, that the per-path ceilings
+ *   - accept correct numerics: scalar (FP32 only), half / bfloat MMA (operand
+ *     rounding), native FP8 MMA (FP8 activation rounding), and
+ *   - reject broken kernels: scalar ceiling vs FP16 numerics, plus injected
+ *     transposes, lane / row swizzles, NaN, dropped K tile, missing bias,
+ *     dropped output tile and unwritten (stale) tail rows.
+ */
+bool run_calibration()
+{
+	const uint32_t M = kMaxDenseM, R = 192u;
+	std::vector<CalibCase> cases;
+	cases.push_back({make_ggml_weight(GgmlType::Q4_K, 512u, R, 0xCA11B001ull, 0.3f), "f16"});
+	cases.push_back({make_mlx_weight(4u, 64u, PlaneDtype::BF16, 384u, R, 0xCA11B002ull, 0.3f), "f16"});
+	cases.push_back({make_ggml_weight(GgmlType::BF16, 384u, R, 0xCA11B003ull, 0.3f), "bf16"});
+	cases.push_back({make_fp8_weight(PlaneLayout::Tiled2D, PlaneDtype::F32, 128u, 128u, 0u, 384u, R,
+					 0xCA11B004ull, 0.3f), "fp8"});
+	for (auto &c : cases) {
+		if (!c.w) {
+			rep_fail("calibration: failed to build synthetic weights");
+			return false;
+		}
+	}
+
+	bool   ok = true;
+	double worst_ratio_accept = 0.0;
+	std::string detail;
+	uint32_t n_faults = 0u;
+	for (auto &c : cases) {
+		const HostWeight &w = *c.w;
+		SplitMix64 rng(0xCA11B100ull + w.K);
+		std::vector<float> x(static_cast<size_t>(M) * w.K), bias(R);
+		for (float &v : x)
+			v = rng.uniform(-1.0f, 1.0f);
+		for (float &v : bias)
+			v = rng.uniform(-1.0f, 1.0f);
+		Oracle o;
+		compute_oracle(w, x, M, o);
+		if (!o.self_check_ok) {
+			rep_fail("calibration: CPU oracle dot_row disagrees with dequant_row for %s (worst %.3e)",
+				 w.name.c_str(), o.self_check_worst);
+			return false;
+		}
+		const std::vector<float> W = dequant_all(w);
+
+		/* (1) Correct numerics must pass their class ceiling. */
+		std::vector<float> good;
+		Tol tol = tol_mma();
+		if (std::strcmp(c.cls, "f16") == 0) {
+			good = simulate_mma(W, R, w.K, x, M, round_f16, round_f16, w.K);
+		} else if (std::strcmp(c.cls, "bf16") == 0) {
+			good = simulate_mma(W, R, w.K, x, M, round_bf16, round_bf16, w.K);
+		} else {
+			good = simulate_fp8_native(W, R, w.K, x, M);
+			tol  = tol_fp8_native();
+		}
+		ErrStats st = compare_dense(good.data(), o.ref.data(), o.cond.data(), o.xnorm.data(),
+					    o.wnorm.data(), nullptr, M, R, tol);
+		const double ratio = st.max_rel_cond / tol.max_rel_cond;
+		worst_ratio_accept = std::max(worst_ratio_accept, ratio);
+		detail += str_printf(" %s:%s=%.1e/%.0e", w.name.c_str(), c.cls, st.max_rel_cond, tol.max_rel_cond);
+		if (!st.pass) {
+			rep_fail("calibration: correct %s numerics rejected on %s:%s (ceiling %s)",
+				 c.cls, w.name.c_str(), st.why.c_str(), tol.name);
+			ok = false;
+		}
+
+		/* (2) The scalar ceiling must reject FP16-class numerics (catches an accidental
+		 *     half-precision scalar path) while accepting FP32 numerics. */
+		if (std::strcmp(c.cls, "f16") == 0) {
+			ErrStats s2 = compare_dense(good.data(), o.ref.data(), o.cond.data(), o.xnorm.data(),
+						    o.wnorm.data(), nullptr, M, R, tol_scalar());
+			n_faults++;
+			if (s2.pass) {
+				rep_fail("calibration: scalar ceiling failed to reject FP16 numerics on %s", w.name.c_str());
+				ok = false;
+			}
+			ErrStats s3 = compare_dense(o.ref.data(), o.ref.data(), o.cond.data(), o.xnorm.data(),
+						    o.wnorm.data(), nullptr, M, R, tol_scalar());
+			if (!s3.pass) {
+				rep_fail("calibration: scalar ceiling rejected exact FP32 numerics on %s", w.name.c_str());
+				ok = false;
+			}
+		}
+
+		/* (3) Injected faults on the correct output (with bias) must all be rejected. */
+		if (std::strcmp(c.cls, "fp8") != 0) {
+			std::vector<float> with_bias(good);
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					with_bias[static_cast<size_t>(m) * R + r] += bias[r];
+			auto expect_reject = [&](const char *what, const std::vector<float> &bad, const float *b) {
+				n_faults++;
+				ErrStats f = compare_dense(bad.data(), o.ref.data(), o.cond.data(), o.xnorm.data(),
+							   o.wnorm.data(), b, M, R, tol_mma());
+				if (f.pass) {
+					rep_fail("calibration: injected fault '%s' was NOT rejected on %s", what, w.name.c_str());
+					ok = false;
+				}
+			};
+			ErrStats base = compare_dense(with_bias.data(), o.ref.data(), o.cond.data(), o.xnorm.data(),
+						      o.wnorm.data(), bias.data(), M, R, tol_mma());
+			if (!base.pass) {
+				rep_fail("calibration: correct biased numerics rejected on %s:%s", w.name.c_str(), base.why.c_str());
+				ok = false;
+			}
+			std::vector<float> bad(with_bias);
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					bad[static_cast<size_t>(m) * R + r] =
+						with_bias[static_cast<size_t>(r % M) * R + (m % R)];
+			expect_reject("transposed output", bad, bias.data());
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					bad[static_cast<size_t>(m) * R + r] =
+						with_bias[static_cast<size_t>(m) * R + ((r ^ 1u) < R ? (r ^ 1u) : r)];
+			expect_reject("adjacent-column lane swizzle", bad, bias.data());
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					bad[static_cast<size_t>(m) * R + r] =
+						with_bias[static_cast<size_t>((m ^ 1u) < M ? (m ^ 1u) : m) * R + r];
+			expect_reject("adjacent-row lane swizzle", bad, bias.data());
+			bad = with_bias;
+			bad[17u * R + 5u] = std::numeric_limits<float>::quiet_NaN();
+			expect_reject("NaN element", bad, bias.data());
+			expect_reject("missing bias", good, bias.data());
+			bad = with_bias;
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = R - 44u; r < R; r++)
+					bad[static_cast<size_t>(m) * R + r] = 0.0f;
+			expect_reject("dropped output tile", bad, bias.data());
+			bad = with_bias;
+			for (uint32_t m = M - 7u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					bad[static_cast<size_t>(m) * R + r] = kYSentinel;
+			expect_reject("unwritten tail rows", bad, bias.data());
+			std::vector<float> short_k = simulate_mma(W, R, w.K, x, M,
+								  std::strcmp(c.cls, "bf16") == 0 ? round_bf16 : round_f16,
+								  std::strcmp(c.cls, "bf16") == 0 ? round_bf16 : round_f16,
+								  w.K - 32u);
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					short_k[static_cast<size_t>(m) * R + r] += bias[r];
+			expect_reject("dropped trailing K tile", short_k, bias.data());
+		}
+	}
+	if (ok) {
+		rep_pass("gate calibration: simulated f16/bf16/fp8_fp8 MMA numerics within ceilings "
+			 "(worst %.0f%% of ceiling:%s); scalar ceiling rejects FP16 numerics; "
+			 "%u injected faults rejected",
+			 worst_ratio_accept * 100.0, detail.c_str(), n_faults);
+	}
+	return ok;
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Backend abstraction for direct kernel dispatch                             */
+/* -------------------------------------------------------------------------- */
+
+struct DevWeight {
+	virtual ~DevWeight() = default;
+};
+
+struct DevBuf {
+	virtual ~DevBuf() = default;
+	size_t n = 0u; /* float count */
+};
+
+class GpuBackendOps {
+public:
+	virtual ~GpuBackendOps() = default;
+
+	virtual const char *name() const = 0;
+	virtual bool        is_hip() const { return false; }
+	virtual std::string device_name() const = 0;
+	virtual std::string describe() const = 0;
+
+	/* Statically known unavailability of a matrix-core path (no kernel probe needed). */
+	virtual bool path_statically_unavailable(MatmulPath p, std::string &reason) const = 0;
+
+	virtual std::unique_ptr<DevWeight> upload_weight(const HostWeight &w) = 0;
+	virtual std::unique_ptr<DevBuf>    upload_f32(const float *v, size_t n) = 0;
+	virtual int                        download_f32(const DevBuf &b, float *out, size_t n) = 0;
+
+	/*
+	 * y[M x R] = x[x_off .. x_off + M*K) . W^T (+ bias). Returns 0, -ENOTSUP when the
+	 * path is unavailable, or another negative errno. gpu_ms (optional) receives the
+	 * device execution time of the dispatch.
+	 */
+	virtual int matmul(const DevWeight &w, const DevBuf &x, size_t x_off_floats, uint32_t M,
+			   const DevBuf *bias, DevBuf &y, MatmulPath path, double *gpu_ms) = 0;
+
+	virtual std::unique_ptr<ComputeBackend> make_backend() = 0;
+
+	/* Direct registry dispatch of a tiny matmul on `p`: 0, -ENOTSUP, or another negative errno. */
+	int probe_registry(MatmulPath p)
+	{
+		auto w = make_ggml_weight(GgmlType::F32, 64u, 32u, 0x9B0BEull, 0.3f);
+		if (!w)
+			return -EINVAL;
+		auto dw = upload_weight(*w);
+		if (!dw)
+			return -EINVAL;
+		std::vector<float> x(8u * 64u, 0.25f);
+		std::vector<float> y(8u * 32u + 16u, 0.0f);
+		auto xb = upload_f32(x.data(), x.size());
+		auto yb = upload_f32(y.data(), y.size());
+		if (!xb || !yb)
+			return -ENOMEM;
+		return matmul(*dw, *xb, 0u, 8u, nullptr, *yb, p, nullptr);
+	}
+
+	struct PathStatus {
+		enum class State { Available, Unavailable, Error };
+		State       state = State::Unavailable;
+		std::string reason;
+	};
+
+	/*
+	 * A matrix-core path counts as available only when both layers accept it: the quant
+	 * registry dispatches it (direct kernel layer) and the ComputeBackend takes it through
+	 * set_matmul_path (end-to-end layer). A registry that silently falls back to the scalar
+	 * kernels for a path it does not implement is therefore never reported as wmma/mpp.
+	 */
+	PathStatus path_status(MatmulPath p)
+	{
+		PathStatus ps;
+		if (p == MatmulPath::Scalar || p == MatmulPath::Auto) {
+			ps.state = PathStatus::State::Available;
+			return ps;
+		}
+		if (path_statically_unavailable(p, ps.reason))
+			return ps;
+		const int rc = probe_registry(p);
+		if (rc == -ENOTSUP) {
+			ps.reason = "quant registry returns -ENOTSUP (no matrix-core kernels in the loaded library)";
+			return ps;
+		}
+		if (rc != 0) {
+			ps.state  = PathStatus::State::Error;
+			ps.reason = str_printf("registry probe dispatch failed: rc=%d", rc);
+			return ps;
+		}
+		auto bk = make_backend();
+		if (!bk) {
+			ps.state  = PathStatus::State::Error;
+			ps.reason = "compute backend creation failed";
+			return ps;
+		}
+		const int src = bk->set_matmul_path(p);
+		if (src == -ENOTSUP) {
+			ps.reason = "ComputeBackend::set_matmul_path returns -ENOTSUP (not yet implemented)";
+			return ps;
+		}
+		if (src != 0) {
+			ps.state  = PathStatus::State::Error;
+			ps.reason = str_printf("ComputeBackend::set_matmul_path failed: rc=%d", src);
+			return ps;
+		}
+		ps.state = PathStatus::State::Available;
+		return ps;
+	}
+};
+
+/* -------------------------------------------------------------------------- */
+/* Metal                                                                      */
+/* -------------------------------------------------------------------------- */
+
+struct MetalDevWeight final : DevWeight {
+	MetalWeight mw;
+	~MetalDevWeight() override { mw.release(); }
+};
+
+struct MetalDevBuf final : DevBuf {
+	id<MTLBuffer> buf = nil;
+	~MetalDevBuf() override
+	{
+		if (buf != nil)
+			[buf release];
+	}
+};
+
+class MetalOps final : public GpuBackendOps {
+public:
+	MetalOps() = default;
+	~MetalOps() override { shutdown(); }
+
+	bool init(std::string &err)
+	{
+		dev_ = MTLCreateSystemDefaultDevice();
+		if (dev_ == nil) {
+			err = "no Metal device available";
+			return false;
+		}
+		queue_ = [dev_ newCommandQueue];
+		if (queue_ == nil) {
+			err = "newCommandQueue failed";
+			return false;
+		}
+		const char *nm = [[dev_ name] UTF8String];
+		dev_name_ = nm ? nm : "Apple GPU";
+
+		if (!load_base_library(err))
+			return false;
+		load_metal4_library();
+
+		int rc = reg_.init_pipelines(dev_, lib_, lib4_);
+		if (rc != 0 && lib4_ != nil) {
+			std::fprintf(stderr, "kernel_gate: Metal 4 companion library rejected (rc=%d); "
+					     "falling back to Metal 3.1 only\n", rc);
+			[lib4_ release];
+			lib4_      = nil;
+			lib4_desc_ = "rejected";
+			rc         = reg_.init_pipelines(dev_, lib_, nil);
+		}
+		if (rc != 0) {
+			err = str_printf("MetalQuantRegistry::init_pipelines failed (%d)", rc);
+			return false;
+		}
+		has_mpp_ = reg_.has_metal4_mpp();
+		dummy_   = [dev_ newBufferWithLength:64u options:MTLResourceStorageModeShared];
+		return dummy_ != nil;
+	}
+
+	const char *name() const override { return "metal"; }
+	std::string device_name() const override { return dev_name_; }
+	std::string describe() const override
+	{
+		return "base=" + lib_desc_ + " metal4=" + (lib4_desc_.empty() ? "none" : lib4_desc_);
+	}
+	bool has_mpp() const { return has_mpp_; }
+
+	bool path_statically_unavailable(MatmulPath p, std::string &reason) const override
+	{
+		if (p == MatmulPath::Mpp && !has_mpp_) {
+			reason = "metal4_ops.metallib / Apple10 unavailable";
+			return true;
+		}
+		return false;
+	}
+
+	std::unique_ptr<DevWeight> upload_weight(const HostWeight &w) override
+	{
+		auto d = std::make_unique<MetalDevWeight>();
+		MetalWeight &mw = d->mw;
+		mw.format       = w.view.format;
+		mw.type         = (w.view.format == WeightFormat::GgmlBlock) ? w.view.ggml_type : GgmlType::Unknown;
+		mw.n_planes     = w.view.n_planes;
+		mw.bits         = w.view.bits;
+		mw.group_size   = w.view.group_size;
+		mw.format_flags = w.view.format_flags;
+		mw.K            = w.K;
+		mw.R            = w.R;
+		for (uint32_t p = 0u; p < w.view.n_planes; p++) {
+			const WeightPlane &pl = w.view.planes[p];
+			uint64_t total = 0u;
+			if (weight_plane_byte_span(pl, w.R, false, total) != 0 || total == 0u)
+				return nullptr;
+			mw.bufs[p] = [dev_ newBufferWithBytes:pl.data
+						       length:static_cast<NSUInteger>(total)
+						      options:MTLResourceStorageModeShared];
+			if (mw.bufs[p] == nil)
+				return nullptr;
+			mw.plane_dtypes[p]   = pl.dtype;
+			mw.plane_layouts[p]  = pl.layout;
+			mw.row_bytes[p]      = pl.row_bytes;
+			mw.plane_bytes[p]    = static_cast<size_t>(total);
+			mw.tile_r[p]         = pl.tile_r;
+			mw.tile_k[p]         = pl.tile_k;
+			mw.tile_row_phase[p] = pl.tile_row_phase;
+		}
+		if (!reg_.supports_weight(mw)) {
+			std::fprintf(stderr, "kernel_gate: MetalQuantRegistry rejected weight %s\n", w.name.c_str());
+			return nullptr;
+		}
+		return d;
+	}
+
+	std::unique_ptr<DevBuf> upload_f32(const float *v, size_t n) override
+	{
+		auto b = std::make_unique<MetalDevBuf>();
+		b->n   = n;
+		b->buf = [dev_ newBufferWithBytes:v
+					   length:static_cast<NSUInteger>(std::max<size_t>(n, 1u) * sizeof(float))
+					  options:MTLResourceStorageModeShared];
+		if (b->buf == nil)
+			return nullptr;
+		return b;
+	}
+
+	int download_f32(const DevBuf &b, float *out, size_t n) override
+	{
+		const auto &mb = static_cast<const MetalDevBuf &>(b);
+		if (n > mb.n)
+			return -EINVAL;
+		std::memcpy(out, [mb.buf contents], n * sizeof(float));
+		return 0;
+	}
+
+	int matmul(const DevWeight &w, const DevBuf &x, size_t x_off_floats, uint32_t M,
+		   const DevBuf *bias, DevBuf &y, MatmulPath path, double *gpu_ms) override
+	{
+		const MetalWeight &mw = static_cast<const MetalDevWeight &>(w).mw;
+		id<MTLBuffer> xb = static_cast<const MetalDevBuf &>(x).buf;
+		id<MTLBuffer> yb = static_cast<MetalDevBuf &>(y).buf;
+		id<MTLBuffer> bb = bias ? static_cast<const MetalDevBuf *>(bias)->buf : nil;
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			rc = reg_.encode_matmul(enc, xb, x_off_floats * sizeof(float), M, mw, bb, dummy_, yb, path);
+			[enc endEncoding];
+			[cb commit];
+			[cb waitUntilCompleted];
+			if ([cb status] != MTLCommandBufferStatusCompleted) {
+				NSError *err = [cb error];
+				std::fprintf(stderr, "kernel_gate: Metal command buffer failed: %s\n",
+					     err ? [[err localizedDescription] UTF8String] : "unknown error");
+				return -EIO;
+			}
+			if (gpu_ms)
+				*gpu_ms = ([cb GPUEndTime] - [cb GPUStartTime]) * 1e3;
+		}
+		return rc;
+	}
+
+	std::unique_ptr<ComputeBackend> make_backend() override { return create_metal_backend(nullptr); }
+
+private:
+	void shutdown()
+	{
+		reg_.release_pipelines();
+		if (dummy_ != nil) { [dummy_ release]; dummy_ = nil; }
+		if (lib4_ != nil)  { [lib4_ release];  lib4_  = nil; }
+		if (lib_ != nil)   { [lib_ release];   lib_   = nil; }
+		if (queue_ != nil) { [queue_ release]; queue_ = nil; }
+		if (dev_ != nil)   { [dev_ release];   dev_   = nil; }
+	}
+
+	id<MTLLibrary> load_metallib(const std::string &path)
+	{
+		NSString *ns = [NSString stringWithUTF8String:path.c_str()];
+		NSURL *url   = ns ? [NSURL fileURLWithPath:ns] : nil;
+		if (url == nil)
+			return nil;
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev_ newLibraryWithURL:url error:&err];
+		if (lib == nil)
+			std::fprintf(stderr, "kernel_gate: loading %s failed: %s\n", path.c_str(),
+				     err ? [[err localizedDescription] UTF8String] : "unknown error");
+		return lib;
+	}
+
+	bool load_base_library(std::string &err)
+	{
+		std::vector<std::string> cands;
+		if (const char *env = std::getenv("CINDER_METAL_KERNELS_PATH"); env && env[0] != '\0') {
+			const std::string p(env);
+			if (p.size() <= 9u || p.compare(p.size() - 9u, 9u, ".metallib") != 0) {
+				err = "CINDER_METAL_KERNELS_PATH=" + p +
+				      ": source mode unsupported by kernel gate; build build/engine/metal_ops.metallib";
+				return false;
+			}
+			lib_ = load_metallib(p);
+			if (lib_ == nil) {
+				err = "CINDER_METAL_KERNELS_PATH=" + p + ": failed to load metallib";
+				return false;
+			}
+			lib_desc_ = p;
+			return true;
+		}
+		const std::string exe_dir = executable_dir();
+		if (!exe_dir.empty()) {
+			cands.push_back(exe_dir + "/engine/metal_ops.metallib");
+			cands.push_back(exe_dir + "/metal_ops.metallib");
+		}
+		cands.push_back("build/engine/metal_ops.metallib");
+		for (const auto &c : cands) {
+			if (!readable(c))
+				continue;
+			lib_ = load_metallib(c);
+			if (lib_ != nil) {
+				lib_desc_ = c;
+				return true;
+			}
+		}
+		NSError *nserr = nil;
+		NSString *src  = [[NSString alloc] initWithBytes:kEmbeddedMetalOpsSource
+							  length:sizeof(kEmbeddedMetalOpsSource) - 1u
+							encoding:NSUTF8StringEncoding];
+		lib_ = [dev_ newLibraryWithSource:src options:nil error:&nserr];
+		[src release];
+		if (lib_ == nil) {
+			err = std::string("Metal library compile failed: ") +
+			      (nserr ? [[nserr localizedDescription] UTF8String] : "unknown error");
+			return false;
+		}
+		lib_desc_ = "embedded MSL source";
+		return true;
+	}
+
+	void load_metal4_library()
+	{
+#if defined(__MAC_26_0)
+		if (@available(macOS 26.0, *)) {
+			if (![dev_ supportsFamily:MTLGPUFamilyApple10])
+				return;
+		} else {
+			return;
+		}
+#else
+		return;
+#endif
+		std::vector<std::string> cands;
+		if (const char *env = std::getenv("CINDER_METAL4_METALLIB"); env && env[0] != '\0')
+			cands.emplace_back(env);
+		const std::string exe_dir = executable_dir();
+		if (!exe_dir.empty()) {
+			cands.push_back(exe_dir + "/../../share/cinder/metal4_ops.metallib");
+			cands.push_back(exe_dir + "/engine/metal4_ops.metallib");
+		}
+		cands.push_back("build/engine/metal4_ops.metallib");
+		for (const auto &c : cands) {
+			if (!readable(c))
+				continue;
+			lib4_ = load_metallib(c);
+			if (lib4_ != nil) {
+				lib4_desc_ = c;
+				return;
+			}
+		}
+	}
+
+	id<MTLDevice>       dev_   = nil;
+	id<MTLCommandQueue> queue_ = nil;
+	id<MTLLibrary>      lib_   = nil;
+	id<MTLLibrary>      lib4_  = nil;
+	id<MTLBuffer>       dummy_ = nil;
+	MetalQuantRegistry  reg_;
+	std::string         dev_name_, lib_desc_, lib4_desc_;
+	bool                has_mpp_ = false;
+};
+
+/* -------------------------------------------------------------------------- */
+/* HIP (dlopen; zero compile-time ROCm dependency)                            */
+/* -------------------------------------------------------------------------- */
+
+constexpr int kHipSuccess        = 0;
+constexpr int kHipMemcpyH2D      = 1;
+constexpr int kHipMemcpyD2H      = 2;
+
+struct HipDyn {
+	void *dl = nullptr;
+	hipError_t (*hipInit)(unsigned int) = nullptr;
+	hipError_t (*hipSetDevice)(int) = nullptr;
+	hipError_t (*hipDeviceGet)(int *, int) = nullptr;
+	hipError_t (*hipModuleLoad)(hipModule_t *, const char *) = nullptr;
+	hipError_t (*hipModuleLoadData)(hipModule_t *, const void *) = nullptr;
+	hipError_t (*hipModuleUnload)(hipModule_t) = nullptr;
+	hipError_t (*hipModuleGetFunction)(hipFunction_t *, hipModule_t, const char *) = nullptr;
+	hipError_t (*hipModuleLaunchKernel)(hipFunction_t, unsigned int, unsigned int, unsigned int,
+					    unsigned int, unsigned int, unsigned int, unsigned int,
+					    hipStream_t, void **, void **) = nullptr;
+	hipError_t (*hipMalloc)(void **, size_t) = nullptr;
+	hipError_t (*hipFree)(void *) = nullptr;
+	hipError_t (*hipMemcpy)(void *, const void *, size_t, int) = nullptr;
+	hipError_t (*hipStreamCreateWithFlags)(hipStream_t *, unsigned int) = nullptr;
+	hipError_t (*hipStreamSynchronize)(hipStream_t) = nullptr;
+	hipError_t (*hipStreamDestroy)(hipStream_t) = nullptr;
+	/* optional */
+	hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
+	const char *(*hipGetErrorName)(hipError_t) = nullptr;
+	hipError_t (*hipEventCreate)(hipEvent_t *) = nullptr;
+	hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
+	hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
+	hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
+	hipError_t (*hipEventElapsedTime)(float *, hipEvent_t, hipEvent_t) = nullptr;
+};
+
+template <typename FnPtr>
+bool hip_sym(void *dl, const char *name, FnPtr &out, bool required)
+{
+	void *sym = dlsym(dl, name);
+	if (!sym) {
+		if (required)
+			std::fprintf(stderr, "kernel_gate: missing HIP symbol '%s'\n", name);
+		out = nullptr;
+		return !required;
+	}
+	std::memcpy(&out, &sym, sizeof(out));
+	return true;
+}
+
+struct HipDevWeight final : DevWeight {
+	HipWeight hw;
+	const HipDyn *api = nullptr;
+	~HipDevWeight() override
+	{
+		for (uint32_t p = 0u; p < kMaxWeightPlanes; p++)
+			if (hw.bufs[p] && api && api->hipFree)
+				(void)api->hipFree(hw.bufs[p]);
+	}
+};
+
+struct HipDevBuf final : DevBuf {
+	void *ptr = nullptr;
+	const HipDyn *api = nullptr;
+	~HipDevBuf() override
+	{
+		if (ptr && api && api->hipFree)
+			(void)api->hipFree(ptr);
+	}
+};
+
+class HipOps final : public GpuBackendOps {
+public:
+	HipOps(std::string lib_arg, std::string hsaco_arg)
+		: lib_arg_(std::move(lib_arg)), hsaco_arg_(std::move(hsaco_arg)) {}
+	~HipOps() override { shutdown(); }
+
+	bool init(std::string &err)
+	{
+		lib_path_ = resolve_lib();
+		if (lib_path_.empty()) {
+			err = "libamdhip64.dylib not found (pass --hip-lib or set CINDER_HIP_LIB)";
+			return false;
+		}
+		hsaco_path_ = resolve_hsaco();
+		if (hsaco_path_.empty()) {
+			err = "r9700_ops.hsaco not found (pass --hsaco or set CINDER_HSACO)";
+			return false;
+		}
+		api_.dl = dlopen(lib_path_.c_str(), RTLD_NOW | RTLD_LOCAL);
+		if (!api_.dl) {
+			err = str_printf("dlopen(%s) failed: %s", lib_path_.c_str(), dlerror());
+			return false;
+		}
+		bool ok = true;
+		ok &= hip_sym(api_.dl, "hipInit", api_.hipInit, true);
+		ok &= hip_sym(api_.dl, "hipSetDevice", api_.hipSetDevice, true);
+		ok &= hip_sym(api_.dl, "hipDeviceGet", api_.hipDeviceGet, true);
+		ok &= hip_sym(api_.dl, "hipModuleUnload", api_.hipModuleUnload, true);
+		ok &= hip_sym(api_.dl, "hipModuleGetFunction", api_.hipModuleGetFunction, true);
+		ok &= hip_sym(api_.dl, "hipModuleLaunchKernel", api_.hipModuleLaunchKernel, true);
+		ok &= hip_sym(api_.dl, "hipMalloc", api_.hipMalloc, true);
+		ok &= hip_sym(api_.dl, "hipFree", api_.hipFree, true);
+		ok &= hip_sym(api_.dl, "hipMemcpy", api_.hipMemcpy, true);
+		ok &= hip_sym(api_.dl, "hipStreamCreateWithFlags", api_.hipStreamCreateWithFlags, true);
+		ok &= hip_sym(api_.dl, "hipStreamSynchronize", api_.hipStreamSynchronize, true);
+		ok &= hip_sym(api_.dl, "hipStreamDestroy", api_.hipStreamDestroy, true);
+		(void)hip_sym(api_.dl, "hipModuleLoad", api_.hipModuleLoad, false);
+		(void)hip_sym(api_.dl, "hipModuleLoadData", api_.hipModuleLoadData, false);
+		(void)hip_sym(api_.dl, "hipDeviceGetName", api_.hipDeviceGetName, false);
+		(void)hip_sym(api_.dl, "hipGetErrorName", api_.hipGetErrorName, false);
+		(void)hip_sym(api_.dl, "hipEventCreate", api_.hipEventCreate, false);
+		(void)hip_sym(api_.dl, "hipEventDestroy", api_.hipEventDestroy, false);
+		(void)hip_sym(api_.dl, "hipEventRecord", api_.hipEventRecord, false);
+		(void)hip_sym(api_.dl, "hipEventSynchronize", api_.hipEventSynchronize, false);
+		(void)hip_sym(api_.dl, "hipEventElapsedTime", api_.hipEventElapsedTime, false);
+		if (!ok || (!api_.hipModuleLoad && !api_.hipModuleLoadData)) {
+			err = "HIP library is missing required symbols";
+			return false;
+		}
+
+		hipError_t rc = api_.hipInit(0u);
+		if (rc != kHipSuccess) {
+			err = str_printf("hipInit(0) failed: %d (%s)", rc, hip_err(rc));
+			return false;
+		}
+		int dev = 0;
+		rc = api_.hipDeviceGet(&dev, 0);
+		if (rc != kHipSuccess) {
+			err = str_printf("hipDeviceGet(0) failed: %d (%s)", rc, hip_err(rc));
+			return false;
+		}
+		rc = api_.hipSetDevice(dev);
+		if (rc != kHipSuccess) {
+			err = str_printf("hipSetDevice failed: %d (%s)", rc, hip_err(rc));
+			return false;
+		}
+		char nm[128] = {0};
+		if (api_.hipDeviceGetName && api_.hipDeviceGetName(nm, static_cast<int>(sizeof(nm)), dev) == kHipSuccess &&
+		    nm[0] != '\0')
+			dev_name_ = nm;
+		else
+			dev_name_ = "AMD Radeon AI PRO R9700 (gfx1201)";
+
+		rc = api_.hipStreamCreateWithFlags(&stream_, 1u /* non-blocking */);
+		if (rc != kHipSuccess) {
+			err = str_printf("hipStreamCreateWithFlags failed: %d (%s)", rc, hip_err(rc));
+			return false;
+		}
+		if (!load_module(err))
+			return false;
+
+		HipQuantDeviceOps dev_ops{};
+		dev_ops.ctx          = this;
+		dev_ops.alloc_upload = &HipOps::alloc_upload_thunk;
+		dev_ops.free_dev     = &HipOps::free_dev_thunk;
+		if (reg_.load_functions(this, &HipOps::get_fn_thunk, &dev_ops) != 0) {
+			err = "HipQuantRegistry::load_functions failed (kernel missing from hsaco?)";
+			return false;
+		}
+		dummy_ = dev_alloc(64u);
+		if (!dummy_) {
+			err = "hipMalloc failed";
+			return false;
+		}
+		if (api_.hipEventCreate && api_.hipEventRecord && api_.hipEventSynchronize &&
+		    api_.hipEventElapsedTime && api_.hipEventDestroy) {
+			if (api_.hipEventCreate(&ev0_) == kHipSuccess && api_.hipEventCreate(&ev1_) == kHipSuccess)
+				events_ok_ = true;
+		}
+		return true;
+	}
+
+	const char *name() const override { return "hip"; }
+	bool is_hip() const override { return true; }
+	std::string device_name() const override { return dev_name_; }
+	std::string describe() const override
+	{
+		return "lib=" + lib_path_ + " hsaco=" + hsaco_path_ + (events_ok_ ? " timing=hipEvent" : " timing=wallclock");
+	}
+	const std::string &lib_path() const { return lib_path_; }
+	const std::string &hsaco_path() const { return hsaco_path_; }
+
+	bool path_statically_unavailable(MatmulPath p, std::string &reason) const override
+	{
+		if (p == MatmulPath::Mpp) {
+			reason = "Metal 4 only; unsupported on HIP";
+			return true;
+		}
+		return false;
+	}
+
+	std::unique_ptr<DevWeight> upload_weight(const HostWeight &w) override
+	{
+		auto d = std::make_unique<HipDevWeight>();
+		d->api = &api_;
+		HipWeight &hw  = d->hw;
+		hw.format      = w.view.format;
+		hw.type        = (w.view.format == WeightFormat::GgmlBlock) ? w.view.ggml_type : GgmlType::Unknown;
+		hw.n_planes    = w.view.n_planes;
+		hw.bits        = w.view.bits;
+		hw.group_size  = w.view.group_size;
+		hw.format_flags = w.view.format_flags;
+		hw.K           = w.K;
+		hw.R           = w.R;
+		for (uint32_t p = 0u; p < w.view.n_planes; p++) {
+			const WeightPlane &pl = w.view.planes[p];
+			uint64_t total = 0u;
+			if (weight_plane_byte_span(pl, w.R, false, total) != 0 || total == 0u)
+				return nullptr;
+			void *buf = dev_alloc(static_cast<size_t>(total));
+			if (!buf)
+				return nullptr;
+			hw.bufs[p] = buf;
+			if (api_.hipMemcpy(buf, pl.data, static_cast<size_t>(total), kHipMemcpyH2D) != kHipSuccess)
+				return nullptr;
+			hw.plane_dtypes[p]    = pl.dtype;
+			hw.plane_layouts[p]   = pl.layout;
+			hw.row_bytes[p]       = pl.row_bytes;
+			hw.plane_bytes[p]     = static_cast<size_t>(total);
+			hw.tile_r[p]          = pl.tile_r;
+			hw.tile_k[p]          = pl.tile_k;
+			hw.tile_row_phase[p]  = pl.tile_row_phase;
+		}
+		return d;
+	}
+
+	std::unique_ptr<DevBuf> upload_f32(const float *v, size_t n) override
+	{
+		auto b  = std::make_unique<HipDevBuf>();
+		b->api  = &api_;
+		b->n    = n;
+		b->ptr  = dev_alloc(std::max<size_t>(n, 1u) * sizeof(float));
+		if (!b->ptr)
+			return nullptr;
+		if (n > 0u && api_.hipMemcpy(b->ptr, v, n * sizeof(float), kHipMemcpyH2D) != kHipSuccess)
+			return nullptr;
+		return b;
+	}
+
+	int download_f32(const DevBuf &b, float *out, size_t n) override
+	{
+		const auto &hb = static_cast<const HipDevBuf &>(b);
+		if (n > hb.n)
+			return -EINVAL;
+		return (api_.hipMemcpy(out, hb.ptr, n * sizeof(float), kHipMemcpyD2H) == kHipSuccess) ? 0 : -EIO;
+	}
+
+	int matmul(const DevWeight &w, const DevBuf &x, size_t x_off_floats, uint32_t M,
+		   const DevBuf *bias, DevBuf &y, MatmulPath path, double *gpu_ms) override
+	{
+		const HipWeight &hw = static_cast<const HipDevWeight &>(w).hw;
+		void *xp = static_cast<uint8_t *>(static_cast<const HipDevBuf &>(x).ptr) + x_off_floats * sizeof(float);
+		void *bp = bias ? static_cast<const HipDevBuf *>(bias)->ptr : nullptr;
+		void *yp = static_cast<HipDevBuf &>(y).ptr;
+		HipQuantLaunchCtx lc{};
+		lc.ctx           = this;
+		lc.dummy_buf     = dummy_;
+		lc.matmul_path   = path;
+		lc.launch_kernel = &HipOps::launch_thunk;
+
+		const bool timed = (gpu_ms != nullptr);
+		const double t0 = timed ? now_ms() : 0.0;
+		if (timed && events_ok_)
+			(void)api_.hipEventRecord(ev0_, stream_);
+		const int rc = reg_.launch_matmul(lc, xp, M, hw, bp, yp);
+		if (timed && events_ok_)
+			(void)api_.hipEventRecord(ev1_, stream_);
+		const hipError_t src = api_.hipStreamSynchronize(stream_);
+		if (src != kHipSuccess) {
+			std::fprintf(stderr, "kernel_gate: hipStreamSynchronize failed: %d (%s)\n", src, hip_err(src));
+			return -EIO;
+		}
+		if (timed) {
+			float ms = 0.0f;
+			if (events_ok_ && api_.hipEventSynchronize(ev1_) == kHipSuccess &&
+			    api_.hipEventElapsedTime(&ms, ev0_, ev1_) == kHipSuccess)
+				*gpu_ms = static_cast<double>(ms);
+			else
+				*gpu_ms = now_ms() - t0;
+		}
+		return rc;
+	}
+
+	std::unique_ptr<ComputeBackend> make_backend() override
+	{
+		return create_hip_backend(lib_path_, hsaco_path_);
+	}
+
+private:
+	const char *hip_err(hipError_t e) const
+	{
+		if (api_.hipGetErrorName) {
+			const char *s = api_.hipGetErrorName(e);
+			if (s)
+				return s;
+		}
+		return "hipError";
+	}
+
+	void *dev_alloc(size_t bytes)
+	{
+		void *p = nullptr;
+		if (api_.hipMalloc(&p, std::max<size_t>(bytes, 16u)) != kHipSuccess)
+			return nullptr;
+		return p;
+	}
+
+	std::string resolve_lib() const
+	{
+		if (!lib_arg_.empty())
+			return lib_arg_;
+		if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
+			return env;
+		std::vector<std::string> c;
+		const std::string exe = executable_dir();
+		if (!exe.empty()) {
+			c.push_back(exe + "/hip/libamdhip64.dylib");
+			c.push_back(exe + "/../../lib/libamdhip64.dylib");
+			c.push_back(exe + "/libamdhip64.dylib");
+		}
+		c.push_back("build/hip/libamdhip64.dylib");
+		return first_readable(c);
+	}
+
+	std::string resolve_hsaco() const
+	{
+		if (!hsaco_arg_.empty())
+			return hsaco_arg_;
+		if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
+			return env;
+		std::vector<std::string> c;
+		const std::string exe = executable_dir();
+		if (!exe.empty()) {
+			c.push_back(exe + "/engine/r9700_ops.hsaco");
+			c.push_back(exe + "/../../share/cinder/r9700_ops.hsaco");
+			c.push_back(exe + "/r9700_ops.hsaco");
+		}
+		c.push_back("build/engine/r9700_ops.hsaco");
+		return first_readable(c);
+	}
+
+	bool load_module(std::string &err)
+	{
+		hipError_t rc = -1;
+		if (api_.hipModuleLoadData) {
+			std::ifstream ifs(hsaco_path_, std::ios::in | std::ios::binary | std::ios::ate);
+			const std::streamoff sz = ifs.is_open() ? static_cast<std::streamoff>(ifs.tellg()) : -1;
+			if (sz > 0 && sz <= 64 * 1024 * 1024) {
+				std::vector<uint8_t> img(static_cast<size_t>(sz));
+				ifs.seekg(0, std::ios::beg);
+				if (ifs.read(reinterpret_cast<char *>(img.data()), sz))
+					rc = api_.hipModuleLoadData(&module_, img.data());
+			}
+		}
+		if (rc != kHipSuccess && api_.hipModuleLoad)
+			rc = api_.hipModuleLoad(&module_, hsaco_path_.c_str());
+		if (rc != kHipSuccess || !module_) {
+			err = str_printf("loading %s failed: %d (%s)", hsaco_path_.c_str(), rc, hip_err(rc));
+			return false;
+		}
+		return true;
+	}
+
+	void shutdown()
+	{
+		if (api_.dl == nullptr)
+			return;
+		if (stream_ && api_.hipStreamSynchronize)
+			(void)api_.hipStreamSynchronize(stream_);
+		if (events_ok_) {
+			(void)api_.hipEventDestroy(ev0_);
+			(void)api_.hipEventDestroy(ev1_);
+			events_ok_ = false;
+		}
+		if (dummy_ && api_.hipFree)
+			(void)api_.hipFree(dummy_);
+		dummy_ = nullptr;
+		reg_.reset();
+		if (module_ && api_.hipModuleUnload)
+			(void)api_.hipModuleUnload(module_);
+		module_ = nullptr;
+		if (stream_ && api_.hipStreamDestroy)
+			(void)api_.hipStreamDestroy(stream_);
+		stream_ = nullptr;
+		/* No dlclose after hipInit: libhrx teardown races (matches HipBackend). */
+	}
+
+	static int get_fn_thunk(void *ctx, const char *name, hipFunction_t &out)
+	{
+		auto *self = static_cast<HipOps *>(ctx);
+		const hipError_t rc = self->api_.hipModuleGetFunction(&out, self->module_, name);
+		if (rc != kHipSuccess || !out) {
+			std::fprintf(stderr, "kernel_gate: hipModuleGetFunction('%s') failed: %d (%s)\n", name, rc,
+				     self->hip_err(rc));
+			out = nullptr;
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	static int alloc_upload_thunk(void *ctx, const void *src, size_t nbytes, void *&out_dev)
+	{
+		auto *self = static_cast<HipOps *>(ctx);
+		out_dev = self->dev_alloc(nbytes);
+		if (!out_dev)
+			return -ENOMEM;
+		if (self->api_.hipMemcpy(out_dev, src, nbytes, kHipMemcpyH2D) != kHipSuccess) {
+			(void)self->api_.hipFree(out_dev);
+			out_dev = nullptr;
+			return -EIO;
+		}
+		return 0;
+	}
+
+	static void free_dev_thunk(void *ctx, void *dev_ptr)
+	{
+		auto *self = static_cast<HipOps *>(ctx);
+		if (dev_ptr)
+			(void)self->api_.hipFree(dev_ptr);
+	}
+
+	static int launch_thunk(void *ctx, hipFunction_t fn, unsigned int gx, unsigned int gy,
+				unsigned int gz, unsigned int bx, unsigned int by, unsigned int bz,
+				unsigned int shared_bytes, void **params)
+	{
+		auto *self = static_cast<HipOps *>(ctx);
+		const hipError_t rc = self->api_.hipModuleLaunchKernel(fn, gx, gy, gz, bx, by, bz, shared_bytes,
+								       self->stream_, params, nullptr);
+		if (rc != kHipSuccess) {
+			std::fprintf(stderr, "kernel_gate: hipModuleLaunchKernel failed: %d (%s)\n", rc,
+				     self->hip_err(rc));
+			return -EIO;
+		}
+		return 0;
+	}
+
+	std::string       lib_arg_, hsaco_arg_, lib_path_, hsaco_path_, dev_name_;
+	HipDyn            api_{};
+	hipStream_t       stream_ = nullptr;
+	hipModule_t       module_ = nullptr;
+	hipEvent_t        ev0_ = nullptr, ev1_ = nullptr;
+	bool              events_ok_ = false;
+	void             *dummy_ = nullptr;
+	HipQuantRegistry  reg_;
+};
+
+/* -------------------------------------------------------------------------- */
+/* Matmul path planning                                                       */
+/* -------------------------------------------------------------------------- */
+
+struct PathPlan {
+	MatmulPath  path = MatmulPath::Auto;
+	bool        run  = false;
+	std::string skip_reason;
+};
+
+/*
+ * `all`: Scalar always; Wmma / Mpp only when both the quant registry and the compute
+ * backend accept them. Unavailable paths print [SKIP]. An explicitly requested path
+ * that is unavailable is a failure (rep_fail) and sets `error`.
+ */
+std::vector<PathPlan> plan_paths(GpuBackendOps &be, const Options &o, bool for_perf, bool &error)
+{
+	std::vector<PathPlan> plans;
+	const bool all = o.path_given ? o.path_all : !for_perf;
+	auto consider = [&](MatmulPath p, bool explicit_req) {
+		PathPlan pl;
+		pl.path = p;
+		const GpuBackendOps::PathStatus ps = be.path_status(p);
+		pl.skip_reason = ps.reason;
+		if (ps.state == GpuBackendOps::PathStatus::State::Available) {
+			pl.run = true;
+		} else if (ps.state == GpuBackendOps::PathStatus::State::Error) {
+			rep_fail("%s %s: %s", be.name(), matmul_path_name(p), ps.reason.c_str());
+			error = true;
+		} else if (explicit_req) {
+			rep_fail("%s %s requested via --matmul-path but unavailable (%s)", be.name(), matmul_path_name(p),
+				 ps.reason.c_str());
+			error = true;
+		} else {
+			rep_skip("%s %s (%s)", be.name(), matmul_path_name(p), ps.reason.c_str());
+		}
+		plans.push_back(pl);
+	};
+	if (all) {
+		consider(MatmulPath::Scalar, false);
+		consider(MatmulPath::Wmma, false);
+		consider(MatmulPath::Mpp, false);
+	} else {
+		consider(o.path, true);
+	}
+	return plans;
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Shared case runner                                                         */
+/* -------------------------------------------------------------------------- */
+
+Tol pick_tol(const GpuBackendOps &be, MatmulPath path, const HostWeight &w, uint32_t M)
+{
+	if (path == MatmulPath::Scalar)
+		return tol_scalar();
+	/* HIP native fp8_fp8 WMMA quantizes activations to FP8 (dynamic per-block scale). */
+	if (be.is_hip() && hip_fp8_native_eligible(w) && M >= kWmmaMinTokens)
+		return tol_fp8_native();
+	return tol_mma();
+}
+
+struct CaseResult {
+	ErrStats st;
+	bool     dispatched = false;
+	int      rc         = 0;
+	bool     guard_ok   = true;
+	std::vector<float> got; /* M x R */
+};
+
+/*
+ * One dense dispatch: y initialized to a sentinel with a guard tail, run, read back,
+ * verify the guard is untouched and compare against the oracle rows
+ * [x_off_rows, x_off_rows + M) (+ bias).
+ */
+CaseResult run_dense_case(GpuBackendOps &be, const HostWeight &w, const DevWeight &dw, const DevBuf &x_dev,
+			  const DevBuf *bias_dev, const float *bias_host, const Oracle &o, uint32_t M,
+			  uint32_t x_off_rows, MatmulPath path, const Tol &tol)
+{
+	CaseResult cr;
+	const size_t n_out = static_cast<size_t>(M) * w.R;
+	std::vector<float> yinit(n_out + kGuardFloats, kYSentinel);
+	std::fill(yinit.begin() + static_cast<std::ptrdiff_t>(n_out), yinit.end(), kGuardValue);
+	auto y = be.upload_f32(yinit.data(), yinit.size());
+	if (!y) {
+		cr.rc = -ENOMEM;
+		return cr;
+	}
+	cr.rc = be.matmul(dw, x_dev, static_cast<size_t>(x_off_rows) * w.K, M, bias_dev, *y, path, nullptr);
+	if (cr.rc != 0)
+		return cr;
+	cr.dispatched = true;
+	std::vector<float> back(n_out + kGuardFloats);
+	if (be.download_f32(*y, back.data(), back.size()) != 0) {
+		cr.rc = -EIO;
+		return cr;
+	}
+	cr.guard_ok = (std::memcmp(back.data() + n_out, yinit.data() + n_out, kGuardFloats * sizeof(float)) == 0);
+	cr.got.assign(back.begin(), back.begin() + static_cast<std::ptrdiff_t>(n_out));
+	cr.st = compare_dense(cr.got.data(), o.ref.data() + static_cast<size_t>(x_off_rows) * w.R,
+			      o.cond.data() + static_cast<size_t>(x_off_rows) * w.R,
+			      o.xnorm.data() + x_off_rows, o.wnorm.data(), bias_host, M, w.R, tol);
+	if (!cr.guard_ok) {
+		cr.st.pass = false;
+		cr.st.why += " OOB-write-into-guard";
+	}
+	return cr;
+}
+
+struct Agg {
+	uint32_t cases = 0u, fails = 0u;
+	double   max_rel = 0.0, max_abs = 0.0, max_abs_norm = 0.0, max_rel_rms = 0.0, max_l2 = 0.0;
+	double   min_cos = 1.0;
+	std::string tol_name;
+	std::string first_fail;
+
+	void add(const ErrStats &st, const Tol &tol)
+	{
+		cases++;
+		max_rel      = std::max(max_rel, st.max_rel_cond);
+		max_abs      = std::max(max_abs, st.max_abs);
+		max_abs_norm = std::max(max_abs_norm, st.max_abs_norm);
+		max_rel_rms  = std::max(max_rel_rms, st.max_rel_rms);
+		max_l2       = std::max(max_l2, st.rel_l2);
+		min_cos      = std::min(min_cos, st.cosine);
+		if (tol_name.empty())
+			tol_name = tol.name;
+		else if (tol_name != tol.name && tol_name.find(tol.name) == std::string::npos)
+			tol_name += std::string("+") + tol.name;
+	}
+};
+
+void json_agg(const char *backend, const char *suite, const std::string &kind, const char *family,
+	      MatmulPath path, const Agg &a)
+{
+	JsonValue rec = JsonValue::make_object();
+	rec["backend"]    = backend;
+	rec["suite"]      = suite;
+	rec["kind"]       = kind;
+	rec["family"]     = family;
+	rec["path"]       = matmul_path_name(path);
+	rec["tolerance"]  = a.tol_name;
+	rec["cases"]      = jint(a.cases);
+	rec["failures"]   = jint(a.fails);
+	rec["max_rel"]    = jnum(a.max_rel);
+	rec["max_abs"]    = jnum(a.max_abs);
+	rec["max_abs_norm"] = jnum(a.max_abs_norm);
+	rec["max_rel_l2"] = jnum(a.max_l2);
+	rec["min_cosine"] = jnum(a.min_cos);
+	g_rep.exact.push_back(std::move(rec));
+}
+
+/* Classify a mismatch pattern to give a transposed / swizzled kernel a direct hint. */
+std::string diagnose_pattern(const std::vector<float> &got, const Oracle &o, uint32_t M, uint32_t R)
+{
+	uint64_t bad = 0u, t = 0u, cs = 0u, rs = 0u;
+	for (uint32_t m = 0u; m < M; m++) {
+		for (uint32_t r = 0u; r < R; r++) {
+			const float g = got[static_cast<size_t>(m) * R + r];
+			const float e = o.ref[static_cast<size_t>(m) * R + r];
+			if (g == e)
+				continue;
+			bad++;
+			if (m < R && r < M && g == o.ref[static_cast<size_t>(r) * R + m])
+				t++;
+			if ((r ^ 1u) < R && g == o.ref[static_cast<size_t>(m) * R + (r ^ 1u)])
+				cs++;
+			if ((m ^ 1u) < M && g == o.ref[static_cast<size_t>(m ^ 1u) * R + r])
+				rs++;
+		}
+	}
+	if (bad == 0u)
+		return {};
+	const uint64_t best = std::max(t, std::max(cs, rs));
+	if (best * 2u < bad)
+		return "pattern: no simple transpose/swizzle explains the mismatches";
+	if (best == t)
+		return "pattern: output looks TRANSPOSED (got[m][r] == expected[r][m])";
+	if (best == cs)
+		return "pattern: adjacent-column lane swap (got[m][r] == expected[m][r^1])";
+	return "pattern: adjacent-row lane swap (got[m][r] == expected[m^1][r])";
+}
+
+/* -------------------------------------------------------------------------- */
+/* 1. Lane-mapping probes (16x16 and 32x64, K = 32)                           */
+/* -------------------------------------------------------------------------- */
+
+float probe_ramp_x(uint32_t m, uint32_t k) { return static_cast<float>(static_cast<int>((m * 7u + k * 3u + 2u) % 31u) - 15); }
+float probe_ramp_w(uint32_t r, uint32_t k) { return static_cast<float>(static_cast<int>((r * 5u + k * 11u + 1u) % 15u) - 7); }
+
+struct ProbeSpec {
+	const char *name;
+	const char *family;   /* "ggml" | "fp8" */
+	GgmlType    ggml;     /* F16 / BF16 when family == "ggml" */
+	uint16_t    tile;     /* FP8 Tiled2D tile edge (square) */
+};
+
+void run_lane_probes(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	static const ProbeSpec specs[] = {
+		{"F16",              "ggml", GgmlType::F16,     0u},
+		{"BF16",             "ggml", GgmlType::BF16,    0u},
+		{"FP8_T2D[16,16]",   "fp8",  GgmlType::Unknown, 16u},
+		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, 128u},
+	};
+	struct Shape { uint32_t M, R; };
+	static const Shape shapes[] = {{16u, 16u}, {32u, 64u}};
+	const uint32_t K = 32u;
+
+	for (const ProbeSpec &ps : specs) {
+		if ((std::strcmp(ps.family, "ggml") == 0 && !opt.want_ggml()) ||
+		    (std::strcmp(ps.family, "fp8") == 0 && !opt.want_fp8()))
+			continue;
+		std::vector<Agg> aggs(plans.size());
+		for (const Shape &sh : shapes) {
+			for (int sub = 0; sub < 3; sub++) {
+				const char *sub_name = (sub == 0) ? "x=identity" : (sub == 1) ? "w=one-hot" : "ramp x ramp";
+				std::vector<float> xv(static_cast<size_t>(sh.M) * K);
+				std::vector<float> wv(static_cast<size_t>(sh.R) * K);
+				for (uint32_t m = 0u; m < sh.M; m++)
+					for (uint32_t k = 0u; k < K; k++)
+						xv[static_cast<size_t>(m) * K + k] =
+							(sub == 0) ? ((k == m % K) ? 1.0f : 0.0f) : probe_ramp_x(m, k);
+				for (uint32_t r = 0u; r < sh.R; r++)
+					for (uint32_t k = 0u; k < K; k++)
+						wv[static_cast<size_t>(r) * K + k] =
+							(sub == 1) ? ((k == r % K) ? 1.0f : 0.0f) : probe_ramp_w(r, k);
+
+				std::unique_ptr<HostWeight> w;
+				if (std::strcmp(ps.family, "ggml") == 0) {
+					w = make_ggml_float_weight(ps.ggml, K, sh.R, wv);
+				} else {
+					std::vector<uint8_t> codes(wv.size());
+					for (size_t i = 0u; i < wv.size(); i++)
+						codes[i] = fp8_encode(wv[i]);
+					const size_t sr = (sh.R + ps.tile - 1u) / ps.tile;
+					const size_t sk = (K + ps.tile - 1u) / ps.tile;
+					std::vector<float> scales(sr * sk);
+					for (size_t i = 0u; i < sr; i++)
+						for (size_t j = 0u; j < sk; j++)
+							scales[i * sk + j] = std::exp2(static_cast<float>(static_cast<int>((i + 2u * j) % 3u) - 1));
+					w = make_fp8_code_weight(ps.tile, ps.tile, K, sh.R, codes, scales);
+				}
+				if (!w) {
+					rep_fail("%s probe %s %ux%u %s: failed to build weights", be.name(), ps.name, sh.M, sh.R, sub_name);
+					continue;
+				}
+				Oracle o;
+				compute_oracle(*w, xv, sh.M, o);
+				if (!o.self_check_ok) {
+					rep_fail("%s probe %s: CPU oracle dot_row disagrees with dequant_row", be.name(), ps.name);
+					continue;
+				}
+				/* The probe data must be non-symmetric or a transpose bug could hide. */
+				if (sh.M == sh.R && sub == 2) {
+					uint32_t diff = 0u;
+					for (uint32_t m = 0u; m < sh.M; m++)
+						for (uint32_t r = 0u; r < sh.R; r++)
+							if (o.ref[static_cast<size_t>(m) * sh.R + r] != o.ref[static_cast<size_t>(r) * sh.R + m])
+								diff++;
+					if (diff * 2u < sh.M * sh.R) {
+						rep_fail("%s probe %s: probe pattern is (near-)symmetric and cannot detect transposes",
+							 be.name(), ps.name);
+						continue;
+					}
+				}
+				auto dw = be.upload_weight(*w);
+				auto xd = be.upload_f32(xv.data(), xv.size());
+				if (!dw || !xd) {
+					rep_fail("%s probe %s: upload failed", be.name(), ps.name);
+					continue;
+				}
+				for (size_t pi = 0u; pi < plans.size(); pi++) {
+					if (!plans[pi].run)
+						continue;
+					const MatmulPath path = plans[pi].path;
+					const Tol tol = (path != MatmulPath::Scalar && be.is_hip() && hip_fp8_native_eligible(*w))
+								? tol_fp8_native() : tol_exact();
+					/* oracle rows are [0, M): x_off_rows = 0 */
+					CaseResult cr = run_dense_case(be, *w, *dw, *xd, nullptr, nullptr, o, sh.M, 0u, path, tol);
+					Agg &ag = aggs[pi];
+					if (!cr.dispatched) {
+						ag.cases++;
+						ag.fails++;
+						rep_detail("%s probe %s %s %ux%u path=%s: dispatch failed rc=%d", be.name(), ps.name,
+							   sub_name, sh.M, sh.R, matmul_path_name(path), cr.rc);
+						continue;
+					}
+					ag.add(cr.st, tol);
+					if (!cr.st.pass) {
+						ag.fails++;
+						rep_detail("%s probe %s %s %ux%u K=%u path=%s: first mismatch at (m=%u, r=%u) got=%.9g expected=%.9g;%s",
+							   be.name(), ps.name, sub_name, sh.M, sh.R, K, matmul_path_name(path),
+							   cr.st.worst_m, cr.st.worst_r, static_cast<double>(cr.st.worst_got),
+							   static_cast<double>(cr.st.worst_ref), cr.st.why.c_str());
+						const std::string dg = diagnose_pattern(cr.got, o, sh.M, sh.R);
+						if (!dg.empty())
+							rep_detail("%s probe %s %s: %s", be.name(), ps.name, sub_name, dg.c_str());
+					}
+				}
+			}
+		}
+		for (size_t pi = 0u; pi < plans.size(); pi++) {
+			if (!plans[pi].run)
+				continue;
+			const Agg &ag = aggs[pi];
+			const char *pn = matmul_path_name(plans[pi].path);
+			if (ag.fails == 0u && ag.cases > 0u) {
+				rep_pass("%s lane probe %-18s path=%-6s %u/%u exact (16x16 + 32x64, x/w one-hot + ramp)",
+					 be.name(), ps.name, pn, ag.cases, ag.cases);
+			} else {
+				rep_fail("%s lane probe %-18s path=%-6s %u/%u cases FAILED", be.name(), ps.name, pn,
+					 ag.fails, ag.cases);
+			}
+			json_agg(be.name(), "lane_probe", ps.name, ps.family, plans[pi].path, ag);
+		}
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Dense GEMM sweep                                                        */
+/* -------------------------------------------------------------------------- */
+
+struct DenseKind {
+	std::string name;
+	const char *family;
+	std::vector<std::pair<uint32_t, uint32_t>> shapes; /* (K, R) */
+	std::function<std::unique_ptr<HostWeight>(uint32_t K, uint32_t R, uint64_t seed)> make;
+};
+
+std::vector<DenseKind> build_dense_kinds(const Options &o)
+{
+	std::vector<DenseKind> v;
+	if (o.want_ggml()) {
+		static const GgmlType types[] = {GgmlType::F32,  GgmlType::F16,  GgmlType::BF16, GgmlType::Q4_0,
+						 GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0, GgmlType::Q4_K,
+						 GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::IQ4_NL};
+		for (GgmlType t : types) {
+			DenseKind k;
+			k.name   = ggml_name(t);
+			k.family = "ggml";
+			const bool kquant = (t == GgmlType::Q4_K || t == GgmlType::Q5_K || t == GgmlType::Q6_K);
+			const bool plain  = (t == GgmlType::F32 || t == GgmlType::F16 || t == GgmlType::BF16);
+			k.shapes = {{256u, 192u}, {kquant ? 512u : 384u, 300u}};
+			if (plain)
+				k.shapes.push_back({195u, 131u}); /* odd K: K-tail / unaligned-vector coverage */
+			k.make = [t](uint32_t K, uint32_t R, uint64_t seed) { return make_ggml_weight(t, K, R, seed, 0.3f); };
+			v.push_back(std::move(k));
+		}
+	}
+	if (o.want_mlx()) {
+		static const uint32_t bits_v[] = {4u, 8u};
+		static const uint32_t gs_v[]   = {32u, 64u, 128u};
+		static const PlaneDtype dts[]  = {PlaneDtype::F16, PlaneDtype::BF16};
+		for (uint32_t bits : bits_v) {
+			for (uint32_t gs : gs_v) {
+				for (PlaneDtype dt : dts) {
+					DenseKind k;
+					k.name   = str_printf("MLX_Q%u_G%u_%s", bits, gs, plane_dtype_str(dt));
+					k.family = "mlx";
+					k.shapes = {{256u, 192u}, {384u, 300u}}; /* K % 128 == 0 for every group size */
+					k.make   = [bits, gs, dt](uint32_t K, uint32_t R, uint64_t seed) {
+						return make_mlx_weight(bits, gs, dt, K, R, seed, 0.3f);
+					};
+					v.push_back(std::move(k));
+				}
+			}
+		}
+	}
+	if (o.want_fp8()) {
+		struct F8 { PlaneLayout layout; PlaneDtype dt; uint16_t tr, tk; uint32_t phase; };
+		static const F8 variants[] = {
+			{PlaneLayout::Tiled2D,   PlaneDtype::F32,  128u, 128u, 0u},
+			{PlaneLayout::Tiled2D,   PlaneDtype::BF16, 64u,  64u,  13u},
+			{PlaneLayout::OutputVec, PlaneDtype::F16,  1u,   1u,   0u},
+			{PlaneLayout::InputVec,  PlaneDtype::F32,  1u,   1u,   0u},
+		};
+		for (const F8 &f : variants) {
+			DenseKind k;
+			k.family = "fp8";
+			k.shapes = {{256u, 192u}, {384u, 300u}, {195u, 131u}};
+			k.make   = [f](uint32_t K, uint32_t R, uint64_t seed) {
+				return make_fp8_weight(f.layout, f.dt, f.tr, f.tk, f.phase, K, R, seed, 0.3f);
+			};
+			auto probe = make_fp8_weight(f.layout, f.dt, f.tr, f.tk, f.phase, 64u, 64u, 1u, 0.3f);
+			k.name = probe ? probe->name : std::string("FP8");
+			v.push_back(std::move(k));
+		}
+	}
+	return v;
+}
+
+void run_dense_exact(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	const std::vector<DenseKind> kinds = build_dense_kinds(opt);
+	const uint32_t rows = kMaxDenseM + 1u; /* +1 row so offset (x_byte_offset != 0) cases stay in bounds */
+	for (size_t ki = 0u; ki < kinds.size(); ki++) {
+		const DenseKind &kind = kinds[ki];
+		std::vector<Agg> aggs(plans.size());
+		bool build_failed = false;
+		for (const auto &sh : kind.shapes) {
+			const uint32_t K = sh.first, R = sh.second;
+			const uint64_t seed = 0xD3A5E000ull + ki * 1315423911ull + K * 31ull + R;
+			auto w = kind.make(K, R, seed);
+			if (!w) {
+				rep_fail("%s dense %s K=%u R=%u: failed to build weights", be.name(), kind.name.c_str(), K, R);
+				build_failed = true;
+				continue;
+			}
+			SplitMix64 rng(seed ^ 0x5851F42D4C957F2Dull);
+			std::vector<float> xh(static_cast<size_t>(rows) * K), bh(R);
+			for (float &f : xh)
+				f = rng.uniform(-1.0f, 1.0f);
+			for (float &f : bh)
+				f = rng.uniform(-1.0f, 1.0f);
+			Oracle o;
+			compute_oracle(*w, xh, rows, o);
+			if (!o.self_check_ok) {
+				rep_fail("%s dense %s K=%u R=%u: CPU oracle dot_row disagrees with dequant_row (%.3e)",
+					 be.name(), kind.name.c_str(), K, R, o.self_check_worst);
+				build_failed = true;
+				continue;
+			}
+			auto dw = be.upload_weight(*w);
+			auto xd = be.upload_f32(xh.data(), xh.size());
+			auto bd = be.upload_f32(bh.data(), bh.size());
+			if (!dw || !xd || !bd) {
+				rep_fail("%s dense %s K=%u R=%u: GPU upload rejected", be.name(), kind.name.c_str(), K, R);
+				build_failed = true;
+				continue;
+			}
+			for (size_t pi = 0u; pi < plans.size(); pi++) {
+				if (!plans[pi].run)
+					continue;
+				const MatmulPath path = plans[pi].path;
+				for (uint32_t M : kDenseMs) {
+					for (uint32_t has_bias = 0u; has_bias < 2u; has_bias++) {
+						const uint32_t x_off = has_bias ? 1u : 0u;
+						const Tol tol = pick_tol(be, path, *w, M);
+						CaseResult cr = run_dense_case(be, *w, *dw, *xd, has_bias ? bd.get() : nullptr,
+									       has_bias ? bh.data() : nullptr, o, M, x_off, path, tol);
+						Agg &ag = aggs[pi];
+						if (!cr.dispatched) {
+							ag.cases++;
+							ag.fails++;
+							if (ag.fails <= 3u)
+								rep_detail("%s dense %s path=%s M=%u K=%u R=%u bias=%u: dispatch failed rc=%d",
+									   be.name(), kind.name.c_str(), matmul_path_name(path), M, K, R,
+									   has_bias, cr.rc);
+							continue;
+						}
+						ag.add(cr.st, tol);
+						if (!cr.st.pass) {
+							ag.fails++;
+							if (ag.fails <= 3u)
+								rep_detail("%s dense %s path=%s M=%u K=%u R=%u bias=%u [%s]:%s worst (m=%u, r=%u) got=%.7g ref=%.7g cos=%.7f",
+									   be.name(), kind.name.c_str(), matmul_path_name(path), M, K, R,
+									   has_bias, tol.name, cr.st.why.c_str(), cr.st.worst_m, cr.st.worst_r,
+									   static_cast<double>(cr.st.worst_got), static_cast<double>(cr.st.worst_ref),
+									   cr.st.cosine);
+						}
+					}
+				}
+			}
+		}
+		for (size_t pi = 0u; pi < plans.size(); pi++) {
+			if (!plans[pi].run)
+				continue;
+			const Agg &ag = aggs[pi];
+			const char *pn = matmul_path_name(plans[pi].path);
+			if (ag.fails == 0u && ag.cases > 0u && !build_failed) {
+				rep_pass("%s dense %-24s path=%-6s %3u cases  max_rel=%.2e  max_abs_norm=%.2e  rel_l2=%.2e  min_cos=%.7f  [%s]",
+					 be.name(), kind.name.c_str(), pn, ag.cases, ag.max_rel, ag.max_abs_norm, ag.max_l2,
+					 ag.min_cos, ag.tol_name.c_str());
+			} else {
+				rep_fail("%s dense %-24s path=%-6s %u/%u cases FAILED%s", be.name(), kind.name.c_str(), pn,
+					 ag.fails, ag.cases, build_failed ? " (setup failure)" : "");
+			}
+			json_agg(be.name(), "dense", kind.name, kind.family, plans[pi].path, ag);
+		}
+	}
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Synthetic 1-layer qwen35moe checkpoints                                    */
+/* -------------------------------------------------------------------------- */
+
+struct MoeDims {
+	uint32_t V = 64u, D = 256u, NE = 8u, TOPK = 2u, DFF_E = 256u, DFF_S = 256u;
+	uint32_t SKH = 2u, SVH = 4u, SKD = 64u, SVD = 64u; /* Gated DeltaNet (linear attention) layer */
+	uint32_t NH = 4u, NKV = 2u, HD = 64u, CONV_K = 4u;
+	bool     shared_expert = true;
+	uint32_t sinn() const { return SVH * SVD; }
+	uint32_t sqkv() const { return 2u * SKH * SKD + sinn(); }
+};
+
+/* Magnitudes (max |w|): attention-side weights stay small so the router input is
+ * dominated by the structured embedding; expert weights keep MoE output O(1). */
+constexpr float kMagAttn = 0.03f;
+constexpr float kMagExp  = 0.12f;
+constexpr float kEmbedAmp = 0.8f;
+
+/*
+ * Embedding / router with a large routing margin. Unit vectors u[e] (one per expert);
+ * token v embeds A * (u[v % NE] + u[(v + 1) % NE]) and router row e is u[e], so every
+ * token's top-2 experts are exactly {v % NE, (v + 1) % NE} with a logit gap of ~10
+ * vs <= ~1.5 for the rest. Kernel rounding therefore cannot flip routing, and the
+ * routing pattern (balanced vs skewed) is fully controlled by the token ids.
+ */
+struct Structured {
+	std::vector<float> embed;  /* V x D */
+	std::vector<float> router; /* NE x D */
+};
+
+Structured make_structured(const MoeDims &d, float amp, uint64_t seed)
+{
+	SplitMix64 rng(seed);
+	std::vector<float> u(static_cast<size_t>(d.NE) * d.D);
+	for (uint32_t e = 0u; e < d.NE; e++) {
+		double n2 = 0.0;
+		for (uint32_t i = 0u; i < d.D; i++) {
+			const float v = rng.uniform(-1.0f, 1.0f) + rng.uniform(-1.0f, 1.0f) +
+					rng.uniform(-1.0f, 1.0f) + rng.uniform(-1.0f, 1.0f);
+			u[static_cast<size_t>(e) * d.D + i] = v;
+			n2 += static_cast<double>(v) * v;
+		}
+		const float inv = static_cast<float>(1.0 / std::sqrt(n2));
+		for (uint32_t i = 0u; i < d.D; i++)
+			u[static_cast<size_t>(e) * d.D + i] *= inv;
+	}
+	Structured s;
+	s.router = u;
+	s.embed.resize(static_cast<size_t>(d.V) * d.D);
+	for (uint32_t v = 0u; v < d.V; v++) {
+		const uint32_t c1 = v % d.NE, c2 = (v + 1u) % d.NE;
+		for (uint32_t i = 0u; i < d.D; i++)
+			s.embed[static_cast<size_t>(v) * d.D + i] =
+				amp * (u[static_cast<size_t>(c1) * d.D + i] + u[static_cast<size_t>(c2) * d.D + i]) +
+				0.01f * amp * rng.uniform(-1.0f, 1.0f);
+	}
+	return s;
+}
+
+/* Random (unstructured) embedding / router for the performance model. */
+Structured make_random_tables(const MoeDims &d, uint64_t seed)
+{
+	SplitMix64 rng(seed);
+	Structured s;
+	s.embed.resize(static_cast<size_t>(d.V) * d.D);
+	s.router.resize(static_cast<size_t>(d.NE) * d.D);
+	for (float &v : s.embed)
+		v = rng.uniform(-0.1f, 0.1f);
+	for (float &v : s.router)
+		v = rng.uniform(-0.3f, 0.3f);
+	return s;
+}
+
+/* ---- GGUF writer (streams tensor payloads; header kept in memory) -------- */
+
+class GgufBuilder {
+public:
+	void kv_string(const std::string &k, const std::string &v)
+	{
+		Kv kv;
+		kv.key = k; kv.type = GgufValType::String; kv.str = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void kv_u32(const std::string &k, uint32_t v)
+	{
+		Kv kv;
+		kv.key = k; kv.type = GgufValType::Uint32; kv.u32 = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void kv_f32(const std::string &k, float v)
+	{
+		Kv kv;
+		kv.key = k; kv.type = GgufValType::Float32; kv.f32 = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void kv_str_array(const std::string &k, const std::vector<std::string> &v)
+	{
+		Kv kv;
+		kv.key = k; kv.type = GgufValType::Array; kv.arr = v;
+		kvs_.push_back(std::move(kv));
+	}
+	void tensor(const std::string &name, GgmlType t, std::vector<uint64_t> dims, std::vector<uint8_t> bytes)
+	{
+		T tn;
+		tn.name = name; tn.type = t; tn.dims = std::move(dims); tn.bytes = std::move(bytes);
+		tensors_.push_back(std::move(tn));
+	}
+	void tensor_f32(const std::string &name, std::vector<uint64_t> dims, const std::vector<float> &vals)
+	{
+		std::vector<uint8_t> b(vals.size() * 4u);
+		std::memcpy(b.data(), vals.data(), b.size());
+		tensor(name, GgmlType::F32, std::move(dims), std::move(b));
+	}
+
+	bool write(const fs::path &path) const
+	{
+		std::vector<uint8_t> hdr;
+		auto put_u32 = [&](uint32_t v) { uint8_t b[4]; std::memcpy(b, &v, 4); hdr.insert(hdr.end(), b, b + 4); };
+		auto put_u64 = [&](uint64_t v) { uint8_t b[8]; std::memcpy(b, &v, 8); hdr.insert(hdr.end(), b, b + 8); };
+		auto put_str = [&](const std::string &s) { put_u64(s.size()); hdr.insert(hdr.end(), s.begin(), s.end()); };
+		put_u32(0x46554747u); /* "GGUF" */
+		put_u32(3u);
+		put_u64(tensors_.size());
+		put_u64(kvs_.size());
+		for (const Kv &kv : kvs_) {
+			put_str(kv.key);
+			put_u32(static_cast<uint32_t>(kv.type));
+			switch (kv.type) {
+			case GgufValType::String:  put_str(kv.str); break;
+			case GgufValType::Uint32:  put_u32(kv.u32); break;
+			case GgufValType::Float32: { uint32_t b; std::memcpy(&b, &kv.f32, 4); put_u32(b); break; }
+			case GgufValType::Array:
+				put_u32(static_cast<uint32_t>(GgufValType::String));
+				put_u64(kv.arr.size());
+				for (const auto &s : kv.arr)
+					put_str(s);
+				break;
+			default:
+				return false;
+			}
+		}
+		constexpr size_t kAlign = 32u;
+		auto align_up = [](size_t x) { return (x + kAlign - 1u) & ~(kAlign - 1u); };
+		size_t rel = 0u;
+		std::vector<size_t> offs;
+		for (const T &t : tensors_) {
+			rel = align_up(rel);
+			offs.push_back(rel);
+			put_str(t.name);
+			put_u32(static_cast<uint32_t>(t.dims.size()));
+			for (uint64_t dd : t.dims)
+				put_u64(dd);
+			put_u32(static_cast<uint32_t>(t.type));
+			put_u64(rel);
+			rel += t.bytes.size();
+		}
+		const size_t data_base = align_up(hdr.size());
+		std::ofstream f(path, std::ios::binary);
+		if (!f)
+			return false;
+		f.write(reinterpret_cast<const char *>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+		static const char zeros[kAlign] = {0};
+		size_t pos = hdr.size();
+		auto pad_to = [&](size_t target) {
+			while (pos < target) {
+				const size_t n = std::min(target - pos, sizeof(zeros));
+				f.write(zeros, static_cast<std::streamsize>(n));
+				pos += n;
+			}
+		};
+		for (size_t i = 0u; i < tensors_.size(); i++) {
+			pad_to(data_base + offs[i]);
+			f.write(reinterpret_cast<const char *>(tensors_[i].bytes.data()),
+				static_cast<std::streamsize>(tensors_[i].bytes.size()));
+			pos += tensors_[i].bytes.size();
+		}
+		return f.good();
+	}
+
+private:
+	struct Kv {
+		std::string key;
+		GgufValType type = GgufValType::String;
+		std::string str;
+		uint32_t    u32 = 0u;
+		float       f32 = 0.0f;
+		std::vector<std::string> arr;
+	};
+	struct T {
+		std::string           name;
+		GgmlType              type = GgmlType::F32;
+		std::vector<uint64_t> dims;
+		std::vector<uint8_t>  bytes;
+	};
+	std::vector<Kv> kvs_;
+	std::vector<T>  tensors_;
+};
+
+std::vector<uint8_t> ggml_rows(GgmlType t, uint32_t K, uint32_t rows, SplitMix64 &rng, float mag)
+{
+	std::vector<uint8_t> b(ggml_row_nbytes(t, K) * rows);
+	fill_ggml_rows(t, K, rows, rng, mag, b.data());
+	return b;
+}
+
+std::vector<float> filled(size_t n, float v)
+{
+	return std::vector<float>(n, v);
+}
+
+/* Qwen3.5-MoE GGUF: 1 linear-attention layer + routed experts (+ optional shared expert). */
+bool emit_gguf_model(const MoeDims &d, GgmlType ex_type, bool fused, const Structured &st, uint64_t seed,
+		     const fs::path &path)
+{
+	SplitMix64 rng(seed);
+	GgufBuilder g;
+	g.kv_string("general.architecture", "qwen35moe");
+	g.kv_u32("qwen35moe.block_count", 1u);
+	g.kv_u32("qwen35moe.embedding_length", d.D);
+	g.kv_u32("qwen35moe.expert_count", d.NE);
+	g.kv_u32("qwen35moe.expert_used_count", d.TOPK);
+	g.kv_u32("qwen35moe.expert_feed_forward_length", d.DFF_E);
+	if (d.shared_expert)
+		g.kv_u32("qwen35moe.expert_shared_feed_forward_length", d.DFF_S);
+	g.kv_u32("qwen35moe.attention.head_count", d.NH);
+	g.kv_u32("qwen35moe.attention.head_count_kv", d.NKV);
+	g.kv_u32("qwen35moe.attention.key_length", d.HD);
+	g.kv_u32("qwen35moe.rope.dimension_count", d.HD / 2u);
+	g.kv_u32("qwen35moe.full_attention_interval", 4u);
+	g.kv_u32("qwen35moe.ssm.conv_kernel", d.CONV_K);
+	g.kv_u32("qwen35moe.ssm.state_size", d.SKD);
+	g.kv_u32("qwen35moe.ssm.group_count", d.SKH);
+	g.kv_u32("qwen35moe.ssm.time_step_rank", d.SVH);
+	g.kv_u32("qwen35moe.ssm.inner_size", d.sinn());
+	g.kv_u32("qwen35moe.context_length", 512u);
+	g.kv_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
+	g.kv_f32("qwen35moe.rope.freq_base", 1.0e7f);
+	g.kv_string("tokenizer.ggml.model", "gpt2");
+	std::vector<std::string> toks(d.V);
+	for (uint32_t i = 0u; i < d.V; i++)
+		toks[i] = "t" + std::to_string(i);
+	g.kv_str_array("tokenizer.ggml.tokens", toks);
+	g.kv_u32("tokenizer.ggml.eos_token_id", 1u);
+
+	const uint64_t D = d.D, V = d.V, NE = d.NE, F = d.DFF_E, FS = d.DFF_S, SQ = d.sqkv(), SI = d.sinn();
+	g.tensor_f32("token_embd.weight", {D, V}, st.embed);
+	g.tensor_f32("output_norm.weight", {D}, filled(D, 1.0f));
+	const std::string p = "blk.0.";
+	g.tensor_f32(p + "attn_norm.weight", {D}, filled(D, 1.0f));
+	g.tensor_f32(p + "post_attention_norm.weight", {D}, filled(D, 1.0f));
+	g.tensor(p + "attn_qkv.weight", GgmlType::Q8_0, {D, SQ}, ggml_rows(GgmlType::Q8_0, d.D, d.sqkv(), rng, kMagAttn));
+	g.tensor(p + "attn_gate.weight", GgmlType::Q8_0, {D, SI}, ggml_rows(GgmlType::Q8_0, d.D, d.sinn(), rng, kMagAttn));
+	std::vector<float> ab(static_cast<size_t>(D) * d.SVH);
+	for (float &v : ab)
+		v = rng.uniform(-0.02f, 0.02f);
+	g.tensor_f32(p + "ssm_alpha.weight", {D, d.SVH}, ab);
+	for (float &v : ab)
+		v = rng.uniform(-0.02f, 0.02f);
+	g.tensor_f32(p + "ssm_beta.weight", {D, d.SVH}, ab);
+	std::vector<float> dtb(d.SVH), ssa(d.SVH);
+	for (uint32_t h = 0u; h < d.SVH; h++) {
+		dtb[h] = 0.05f * static_cast<float>(h + 1u);
+		ssa[h] = -0.4f - 0.1f * static_cast<float>(h);
+	}
+	g.tensor_f32(p + "ssm_dt.bias", {d.SVH}, dtb);
+	g.tensor_f32(p + "ssm_a", {d.SVH}, ssa);
+	std::vector<float> conv(static_cast<size_t>(d.CONV_K) * SQ);
+	for (float &v : conv)
+		v = rng.uniform(-0.2f, 0.2f);
+	g.tensor_f32(p + "ssm_conv1d.weight", {d.CONV_K, SQ}, conv);
+	g.tensor_f32(p + "ssm_norm.weight", {d.SVD}, filled(d.SVD, 1.0f));
+	g.tensor(p + "ssm_out.weight", GgmlType::Q8_0, {SI, D}, ggml_rows(GgmlType::Q8_0, d.sinn(), d.D, rng, kMagAttn));
+
+	g.tensor_f32(p + "ffn_gate_inp.weight", {D, NE}, st.router);
+	if (fused) {
+		g.tensor(p + "ffn_gate_up_exps.weight", ex_type, {D, 2u * F, NE},
+			 ggml_rows(ex_type, d.D, 2u * d.DFF_E * d.NE, rng, kMagExp));
+	} else {
+		g.tensor(p + "ffn_gate_exps.weight", ex_type, {D, F, NE}, ggml_rows(ex_type, d.D, d.DFF_E * d.NE, rng, kMagExp));
+		g.tensor(p + "ffn_up_exps.weight", ex_type, {D, F, NE}, ggml_rows(ex_type, d.D, d.DFF_E * d.NE, rng, kMagExp));
+	}
+	g.tensor(p + "ffn_down_exps.weight", ex_type, {F, D, NE}, ggml_rows(ex_type, d.DFF_E, d.D * d.NE, rng, kMagExp));
+	if (d.shared_expert) {
+		std::vector<float> sg(D);
+		for (float &v : sg)
+			v = rng.uniform(-0.05f, 0.05f);
+		g.tensor_f32(p + "ffn_gate_inp_shexp.weight", {D}, sg);
+		g.tensor(p + "ffn_gate_shexp.weight", GgmlType::Q8_0, {D, FS}, ggml_rows(GgmlType::Q8_0, d.D, d.DFF_S, rng, kMagExp));
+		g.tensor(p + "ffn_up_shexp.weight", GgmlType::Q8_0, {D, FS}, ggml_rows(GgmlType::Q8_0, d.D, d.DFF_S, rng, kMagExp));
+		g.tensor(p + "ffn_down_shexp.weight", GgmlType::Q8_0, {FS, D}, ggml_rows(GgmlType::Q8_0, d.DFF_S, d.D, rng, kMagExp));
+	}
+	return g.write(path);
+}
+
+/* ---- safetensors writer + HF-layout (MLX / FP8) emitters ------------------ */
+
+struct SfTensor {
+	std::string           name, dtype;
+	std::vector<uint64_t> shape;
+	std::vector<uint8_t>  bytes;
+};
+
+bool write_safetensors(const fs::path &path, const std::vector<SfTensor> &tensors)
+{
+	JsonValue hdr = JsonValue::make_object();
+	size_t off = 0u;
+	for (const auto &t : tensors) {
+		JsonValue e = JsonValue::make_object();
+		e["dtype"] = t.dtype;
+		JsonValue sh = JsonValue::make_array();
+		for (uint64_t x : t.shape)
+			sh.push_back(static_cast<int64_t>(x));
+		e["shape"] = std::move(sh);
+		JsonValue offs = JsonValue::make_array();
+		offs.push_back(static_cast<int64_t>(off));
+		offs.push_back(static_cast<int64_t>(off + t.bytes.size()));
+		e["data_offsets"] = std::move(offs);
+		hdr[t.name] = std::move(e);
+		off += t.bytes.size();
+	}
+	std::string hstr = json_stringify(hdr);
+	while ((hstr.size() % 8u) != 0u)
+		hstr.push_back(' ');
+	std::ofstream f(path, std::ios::binary);
+	if (!f)
+		return false;
+	const uint64_t hlen = hstr.size();
+	f.write(reinterpret_cast<const char *>(&hlen), 8);
+	f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+	for (const auto &t : tensors)
+		f.write(reinterpret_cast<const char *>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+	return f.good();
+}
+
+bool write_text_file(const fs::path &path, const std::string &s)
+{
+	std::ofstream f(path, std::ios::binary);
+	if (!f)
+		return false;
+	f.write(s.data(), static_cast<std::streamsize>(s.size()));
+	return f.good();
+}
+
+void sf_float(std::vector<SfTensor> &ts, const std::string &name, std::vector<uint64_t> shape,
+	      const std::vector<float> &vals, PlaneDtype dt)
+{
+	SfTensor t;
+	t.name  = name;
+	t.dtype = (dt == PlaneDtype::F32) ? "F32" : (dt == PlaneDtype::F16) ? "F16" : "BF16";
+	t.shape = std::move(shape);
+	t.bytes.resize(vals.size() * plane_dtype_bytes(dt));
+	for (size_t i = 0u; i < vals.size(); i++)
+		write_plane_float(t.bytes, i, dt, vals[i]);
+	ts.push_back(std::move(t));
+}
+
+JsonValue hf_text_config(const MoeDims &d)
+{
+	JsonValue tc = JsonValue::make_object();
+	tc["model_type"]                      = "qwen3_5_moe_text";
+	tc["vocab_size"]                      = static_cast<int64_t>(d.V);
+	tc["num_hidden_layers"]               = 1;
+	tc["hidden_size"]                     = static_cast<int64_t>(d.D);
+	tc["num_attention_heads"]             = static_cast<int64_t>(d.NH);
+	tc["num_key_value_heads"]             = static_cast<int64_t>(d.NKV);
+	tc["head_dim"]                        = static_cast<int64_t>(d.HD);
+	tc["rms_norm_eps"]                    = 1e-6;
+	tc["tie_word_embeddings"]             = true;
+	tc["full_attention_interval"]         = 4;
+	tc["linear_conv_kernel_dim"]          = static_cast<int64_t>(d.CONV_K);
+	tc["linear_num_key_heads"]            = static_cast<int64_t>(d.SKH);
+	tc["linear_num_value_heads"]          = static_cast<int64_t>(d.SVH);
+	tc["linear_key_head_dim"]             = static_cast<int64_t>(d.SKD);
+	tc["linear_value_head_dim"]           = static_cast<int64_t>(d.SVD);
+	tc["num_experts"]                     = static_cast<int64_t>(d.NE);
+	tc["num_experts_per_tok"]             = static_cast<int64_t>(d.TOPK);
+	tc["moe_intermediate_size"]           = static_cast<int64_t>(d.DFF_E);
+	tc["shared_expert_intermediate_size"] = static_cast<int64_t>(d.DFF_S);
+	JsonValue lt = JsonValue::make_array();
+	lt.push_back("linear_attention");
+	tc["layer_types"] = std::move(lt);
+	return tc;
+}
+
+/* Tensors shared by the MLX and FP8 HF layouts (everything not format-quantized). */
+void hf_common_tensors(std::vector<SfTensor> &ts, const MoeDims &d, const Structured &st, SplitMix64 &rng,
+		       float norm_value)
+{
+	const std::string pre = "language_model.model.";
+	const std::string p0  = pre + "layers.0.";
+	sf_float(ts, pre + "embed_tokens.weight", {d.V, d.D}, st.embed, PlaneDtype::BF16);
+	sf_float(ts, pre + "norm.weight", {d.D}, filled(d.D, norm_value), PlaneDtype::BF16);
+	sf_float(ts, p0 + "input_layernorm.weight", {d.D}, filled(d.D, norm_value), PlaneDtype::BF16);
+	sf_float(ts, p0 + "post_attention_layernorm.weight", {d.D}, filled(d.D, norm_value), PlaneDtype::BF16);
+	std::vector<float> conv(static_cast<size_t>(d.sqkv()) * d.CONV_K);
+	for (float &v : conv)
+		v = rng.uniform(-0.2f, 0.2f);
+	sf_float(ts, p0 + "linear_attn.conv1d.weight", {d.sqkv(), d.CONV_K, 1u}, conv, PlaneDtype::BF16);
+	std::vector<float> alog(d.SVH), dtb(d.SVH);
+	for (uint32_t h = 0u; h < d.SVH; h++) {
+		alog[h] = -1.0f - 0.2f * static_cast<float>(h);
+		dtb[h]  = 0.05f * static_cast<float>(h + 1u);
+	}
+	sf_float(ts, p0 + "linear_attn.A_log", {d.SVH}, alog, PlaneDtype::F32);
+	sf_float(ts, p0 + "linear_attn.dt_bias", {d.SVH}, dtb, PlaneDtype::BF16);
+	sf_float(ts, p0 + "linear_attn.norm.weight", {d.SVD}, filled(d.SVD, 1.0f), PlaneDtype::BF16);
+	sf_float(ts, p0 + "mlp.gate.weight", {d.NE, d.D}, st.router, PlaneDtype::BF16);
+	if (d.shared_expert) {
+		std::vector<float> sg(d.D);
+		for (float &v : sg)
+			v = rng.uniform(-0.05f, 0.05f);
+		sf_float(ts, p0 + "mlp.shared_expert_gate.weight", {1u, d.D}, sg, PlaneDtype::BF16);
+	}
+}
+
+bool emit_mlx_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir)
+{
+	SplitMix64 rng(seed);
+	const uint32_t bits = 4u, gs = 64u;
+	std::vector<SfTensor> ts;
+	hf_common_tensors(ts, d, st, rng, 1.0f /* MLX-converted Qwen3.5 checkpoints pre-bake the +1 */);
+	const std::string p0 = "language_model.model.layers.0.";
+	auto add_q = [&](const std::string &stem, std::vector<uint64_t> lead, uint32_t rows, uint32_t K, float mag) {
+		uint64_t total_rows = rows;
+		for (uint64_t l : lead)
+			total_rows *= l;
+		MlxPlanes mp;
+		gen_mlx_planes(bits, gs, PlaneDtype::BF16, K, static_cast<uint32_t>(total_rows), rng, mag, 0u, mp);
+		std::vector<uint64_t> wshape = lead, sshape = lead;
+		wshape.push_back(rows);
+		sshape.push_back(rows);
+		wshape.push_back(K / (32u / bits));
+		sshape.push_back(K / gs);
+		SfTensor w;
+		w.name = stem + ".weight"; w.dtype = "U32"; w.shape = wshape; w.bytes = std::move(mp.w);
+		SfTensor s;
+		s.name = stem + ".scales"; s.dtype = "BF16"; s.shape = sshape; s.bytes = std::move(mp.s);
+		SfTensor b;
+		b.name = stem + ".biases"; b.dtype = "BF16"; b.shape = sshape; b.bytes = std::move(mp.b);
+		ts.push_back(std::move(w));
+		ts.push_back(std::move(s));
+		ts.push_back(std::move(b));
+	};
+	add_q(p0 + "linear_attn.in_proj_qkv", {}, d.sqkv(), d.D, kMagAttn);
+	add_q(p0 + "linear_attn.in_proj_z", {}, d.sinn(), d.D, kMagAttn);
+	add_q(p0 + "linear_attn.in_proj_a", {}, d.SVH, d.D, kMagAttn);
+	add_q(p0 + "linear_attn.in_proj_b", {}, d.SVH, d.D, kMagAttn);
+	add_q(p0 + "linear_attn.out_proj", {}, d.D, d.sinn(), kMagAttn);
+	add_q(p0 + "mlp.switch_mlp.gate_proj", {d.NE}, d.DFF_E, d.D, kMagExp);
+	add_q(p0 + "mlp.switch_mlp.up_proj", {d.NE}, d.DFF_E, d.D, kMagExp);
+	add_q(p0 + "mlp.switch_mlp.down_proj", {d.NE}, d.D, d.DFF_E, kMagExp);
+	if (d.shared_expert) {
+		add_q(p0 + "mlp.shared_expert.gate_proj", {}, d.DFF_S, d.D, kMagExp);
+		add_q(p0 + "mlp.shared_expert.up_proj", {}, d.DFF_S, d.D, kMagExp);
+		add_q(p0 + "mlp.shared_expert.down_proj", {}, d.D, d.DFF_S, kMagExp);
+	}
+
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["bits"] = static_cast<int64_t>(bits);
+	qcfg["group_size"] = static_cast<int64_t>(gs);
+	qcfg["mode"] = "affine";
+	JsonValue root = JsonValue::make_object();
+	root["model_type"]   = "qwen3_5_moe";
+	root["quantization"] = std::move(qcfg);
+	root["text_config"]  = hf_text_config(d);
+	return write_text_file(dir / "config.json", json_stringify(root)) &&
+	       write_safetensors(dir / "model.safetensors", ts);
+}
+
+bool emit_fp8_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir)
+{
+	SplitMix64 rng(seed);
+	const uint16_t tile = 128u;
+	std::vector<SfTensor> ts;
+	hf_common_tensors(ts, d, st, rng, 0.0f /* HF zero-centered norms: effective weight 1 + w */);
+	const std::string p0 = "language_model.model.layers.0.";
+	auto add_f8 = [&](const std::string &stem, uint32_t rows, uint32_t K, float mag) {
+		Fp8Planes fp;
+		gen_fp8_planes(PlaneLayout::Tiled2D, PlaneDtype::F32, tile, tile, K, rows, rng, mag, 0u, fp);
+		SfTensor w;
+		w.name = stem + ".weight"; w.dtype = "F8_E4M3"; w.shape = {rows, K}; w.bytes = std::move(fp.w);
+		SfTensor s;
+		s.name = stem + ".weight_scale_inv"; s.dtype = "F32";
+		s.shape = {(rows + tile - 1u) / tile, (K + tile - 1u) / tile};
+		s.bytes = std::move(fp.s);
+		ts.push_back(std::move(w));
+		ts.push_back(std::move(s));
+	};
+	add_f8(p0 + "linear_attn.in_proj_qkv", d.sqkv(), d.D, kMagAttn);
+	add_f8(p0 + "linear_attn.in_proj_z", d.sinn(), d.D, kMagAttn);
+	add_f8(p0 + "linear_attn.in_proj_a", d.SVH, d.D, kMagAttn);
+	add_f8(p0 + "linear_attn.in_proj_b", d.SVH, d.D, kMagAttn);
+	add_f8(p0 + "linear_attn.out_proj", d.D, d.sinn(), kMagAttn);
+	for (uint32_t e = 0u; e < d.NE; e++) {
+		const std::string ep = p0 + "mlp.experts." + std::to_string(e) + ".";
+		add_f8(ep + "gate_proj", d.DFF_E, d.D, kMagExp);
+		add_f8(ep + "up_proj", d.DFF_E, d.D, kMagExp);
+		add_f8(ep + "down_proj", d.D, d.DFF_E, kMagExp);
+	}
+	if (d.shared_expert) {
+		add_f8(p0 + "mlp.shared_expert.gate_proj", d.DFF_S, d.D, kMagExp);
+		add_f8(p0 + "mlp.shared_expert.up_proj", d.DFF_S, d.D, kMagExp);
+		add_f8(p0 + "mlp.shared_expert.down_proj", d.D, d.DFF_S, kMagExp);
+	}
+
+	JsonValue wbs = JsonValue::make_array();
+	wbs.push_back(static_cast<int64_t>(tile));
+	wbs.push_back(static_cast<int64_t>(tile));
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["quant_method"]      = "fp8";
+	qcfg["fmt"]               = "e4m3";
+	qcfg["activation_scheme"] = "dynamic";
+	qcfg["weight_block_size"] = std::move(wbs);
+	JsonValue root = JsonValue::make_object();
+	root["model_type"]          = "qwen3_5_moe";
+	root["text_config"]         = hf_text_config(d);
+	root["quantization_config"] = std::move(qcfg);
+	return write_text_file(dir / "config.json", json_stringify(root)) &&
+	       write_safetensors(dir / "model.safetensors", ts);
+}
+
+/* -------------------------------------------------------------------------- */
+/* End-to-end MoE prefill parity: GPU backend vs CpuRefBackend                */
+/* -------------------------------------------------------------------------- */
+
+struct MoeModelSpec {
+	const char *name;
+	const char *family; /* gguf | mlx | fp8 */
+	GgmlType    ex_type;
+	bool        fused;
+};
+
+struct MoeScenario {
+	const char *name;
+	bool        skewed;
+	uint32_t    exp_start, exp_end; /* exp_end == 0: full range */
+};
+
+struct LogitCmp {
+	bool     finite = true;
+	double   max_abs = 0.0, cos_min = 1.0, cos_all = 1.0, max_logit = 0.0;
+	uint32_t worst_tok = 0u;
+};
+
+LogitCmp compare_logits(const std::vector<float> &ref, const std::vector<float> &got, uint32_t n, uint32_t V)
+{
+	LogitCmp c;
+	double all_rr = 0.0, all_gg = 0.0, all_rg = 0.0;
+	for (uint32_t t = 0u; t < n; t++) {
+		double rr = 0.0, gg = 0.0, rg = 0.0;
+		for (uint32_t v = 0u; v < V; v++) {
+			const size_t i = static_cast<size_t>(t) * V + v;
+			if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+				c.finite = false;
+				continue;
+			}
+			const double d = std::fabs(static_cast<double>(ref[i]) - got[i]);
+			if (d > c.max_abs) {
+				c.max_abs   = d;
+				c.worst_tok = t;
+			}
+			c.max_logit = std::max(c.max_logit, static_cast<double>(std::fabs(ref[i])));
+			rr += static_cast<double>(ref[i]) * ref[i];
+			gg += static_cast<double>(got[i]) * got[i];
+			rg += static_cast<double>(ref[i]) * got[i];
+		}
+		const double cs = (rr == 0.0 && gg == 0.0) ? 1.0 : rg / std::max(std::sqrt(rr) * std::sqrt(gg), 1e-30);
+		c.cos_min = std::min(c.cos_min, cs);
+		all_rr += rr;
+		all_gg += gg;
+		all_rg += rg;
+	}
+	c.cos_all = (all_rr == 0.0 && all_gg == 0.0) ? 1.0 : all_rg / std::max(std::sqrt(all_rr) * std::sqrt(all_gg), 1e-30);
+	return c;
+}
+
+int run_forward(ComputeBackend &be, const std::vector<int32_t> &toks, uint32_t n_layers, uint32_t V,
+		std::vector<float> &logits)
+{
+	const uint32_t n = static_cast<uint32_t>(toks.size());
+	be.reset_state();
+	int rc = be.embed_tokens(toks.data(), n);
+	if (rc != 0)
+		return rc;
+	rc = be.run_layer_range(0u, n_layers, 0u, n);
+	if (rc != 0)
+		return rc;
+	logits.assign(static_cast<size_t>(n) * V, 0.0f);
+	rc = be.final_norm_and_lm_head(n, false, logits.data());
+	if (rc != 0)
+		return rc;
+	return be.sync();
+}
+
+struct RoutingStats {
+	uint32_t max_rows = 0u, empty = 0u, tiles = 0u, tiles_bound = 0u, routed = 0u, total = 0u;
+};
+
+/* Expected top-k expert ids for the synthetic token ids (see make_structured). */
+RoutingStats expected_routing(const MoeDims &d, const std::vector<int32_t> &toks, uint32_t es, uint32_t ee,
+			      uint32_t tile_m, bool &ok)
+{
+	const uint32_t n = static_cast<uint32_t>(toks.size());
+	std::vector<int32_t> ids(static_cast<size_t>(n) * d.TOPK);
+	for (uint32_t t = 0u; t < n; t++)
+		for (uint32_t k = 0u; k < d.TOPK; k++)
+			ids[static_cast<size_t>(t) * d.TOPK + k] = static_cast<int32_t>((static_cast<uint32_t>(toks[t]) + k) % d.NE);
+	MoeGroupCpuResult g;
+	RoutingStats rs;
+	ok = (moe_group_tokens_cpu(ids.data(), n, d.TOPK, es, ee, tile_m, g) == 0);
+	if (!ok)
+		return rs;
+	for (uint32_t c : g.expert_counts) {
+		rs.max_rows = std::max(rs.max_rows, c);
+		if (c == 0u)
+			rs.empty++;
+	}
+	rs.tiles       = static_cast<uint32_t>(g.tile_map.size());
+	rs.tiles_bound = moe_max_group_tiles(n, d.TOPK, ee - es, tile_m);
+	rs.routed      = g.total_routed;
+	rs.total       = n * d.TOPK;
+	return rs;
+}
+
+void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	/* GPU weights/KV are rebuilt per (scenario, path): set_matmul_path is applied before load_model. */
+	static const MoeModelSpec models[] = {
+		{"GGUF_Q4_K",        "gguf", GgmlType::Q4_K, false},
+		{"GGUF_Q4_K_fused",  "gguf", GgmlType::Q4_K, true},
+		{"GGUF_Q8_0",        "gguf", GgmlType::Q8_0, false},
+		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0, true},
+		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false},
+		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false},
+	};
+	static const MoeScenario scenarios[] = {
+		{"balanced/full",   false, 0u, 0u},
+		{"skewed/full",     true,  0u, 0u},
+		{"balanced/[4,8)",  false, 4u, 8u},
+		{"skewed/[4,8)",    true,  4u, 8u},
+	};
+	constexpr uint32_t kTileM = 32u; /* Metal 3.1 simdgroup tile (BM); the HIP tile is 64 */
+
+	const MoeDims d{};
+	const Structured st = make_structured(d, kEmbedAmp, 0x57A7EC0DEull);
+	std::set<std::string> explicit_failed; /* one --matmul-path failure per path, not per model x scenario */
+
+	for (size_t mi = 0u; mi < std::size(models); mi++) {
+		const MoeModelSpec &ms = models[mi];
+		TempDir td(std::string("moe_") + std::to_string(mi));
+		fs::path model_path;
+		bool emitted = false;
+		const uint64_t seed = 0xE2E00000ull + mi * 7919ull;
+		if (std::strcmp(ms.family, "gguf") == 0) {
+			model_path = td.path / "model.gguf";
+			emitted = emit_gguf_model(d, ms.ex_type, ms.fused, st, seed, model_path);
+		} else if (std::strcmp(ms.family, "mlx") == 0) {
+			model_path = td.path;
+			emitted = emit_mlx_model(d, st, seed, td.path);
+		} else {
+			model_path = td.path;
+			emitted = emit_fp8_model(d, st, seed, td.path);
+		}
+		if (!emitted) {
+			rep_fail("%s moe %s: failed to write synthetic checkpoint", be.name(), ms.name);
+			continue;
+		}
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		if (open_model_store(model_path.string(), store, &err) != 0 || !store) {
+			rep_fail("%s moe %s: open_model_store failed: %s", be.name(), ms.name, err.c_str());
+			continue;
+		}
+		ModelConfig cfg{};
+		if (store->parse_model_config(cfg, &err) != 0 || cfg.n_experts != d.NE || cfg.n_experts_used != d.TOPK) {
+			rep_fail("%s moe %s: parse_model_config failed or mismatched: %s", be.name(), ms.name, err.c_str());
+			continue;
+		}
+
+		for (const MoeScenario &sc : scenarios) {
+			const uint32_t es = sc.exp_start;
+			const uint32_t ee = (sc.exp_end == 0u) ? d.NE : sc.exp_end;
+			ExpertSlice slice{};
+			if (sc.exp_end != 0u) {
+				slice.exp_start = es;
+				slice.exp_end   = ee;
+			}
+			std::vector<uint32_t> ns = {1u, 8u, 16u, 32u};
+			if (sc.skewed && sc.exp_end == 0u) {
+				ns.push_back(33u);
+				ns.push_back(65u);
+			}
+			auto make_tokens = [&](uint32_t n) {
+				std::vector<int32_t> t(n);
+				for (uint32_t i = 0u; i < n; i++)
+					t[i] = sc.skewed ? static_cast<int32_t>(d.NE * (i % (d.V / d.NE))) : static_cast<int32_t>(i % d.V);
+				return t;
+			};
+
+			/* Routing coverage guard: the scenario must exercise the shapes it advertises. */
+			RoutingStats rs_last{};
+			bool guard_ok = true;
+			for (uint32_t n : ns) {
+				bool ok = true;
+				const RoutingStats rs = expected_routing(d, make_tokens(n), es, ee, kTileM, ok);
+				if (!ok || rs.tiles > rs.tiles_bound)
+					guard_ok = false;
+				if (sc.skewed && sc.exp_end == 0u && n >= 33u && !(rs.max_rows > kTileM && rs.empty >= 1u))
+					guard_ok = false;
+				if (sc.skewed && sc.exp_end != 0u && rs.routed != 0u)
+					guard_ok = false;
+				if (!sc.skewed && sc.exp_end != 0u && n >= 8u && !(rs.routed > 0u && rs.routed < rs.total))
+					guard_ok = false;
+				rs_last = rs;
+			}
+			if (!guard_ok) {
+				rep_fail("%s moe %s %s: routing coverage guard failed (scenario no longer exercises its "
+					 "intended expert distribution)", be.name(), ms.name, sc.name);
+				continue;
+			}
+
+			auto cpu = create_cpu_backend();
+			if (!cpu || cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true, slice) != 0 ||
+			    cpu->alloc_state(128u) != 0) {
+				rep_fail("%s moe %s %s: CPU reference load failed", be.name(), ms.name, sc.name);
+				continue;
+			}
+			std::map<uint32_t, std::vector<float>> cpu_logits;
+			bool cpu_ok = true;
+			for (uint32_t n : ns) {
+				if (run_forward(*cpu, make_tokens(n), cfg.n_layers, cfg.vocab_size, cpu_logits[n]) != 0) {
+					cpu_ok = false;
+					break;
+				}
+			}
+			if (!cpu_ok) {
+				rep_fail("%s moe %s %s: CPU reference forward failed", be.name(), ms.name, sc.name);
+				continue;
+			}
+
+			for (const PathPlan &pl : plans) {
+				if (!pl.run)
+					continue;
+				auto gpu = be.make_backend();
+				if (!gpu) {
+					rep_fail("%s moe %s %s: backend creation failed", be.name(), ms.name, sc.name);
+					break;
+				}
+				const int prc = gpu->set_matmul_path(pl.path);
+				if (prc != 0) {
+					if (opt.path_given && !opt.path_all) {
+						if (explicit_failed.insert(matmul_path_name(pl.path)).second)
+							rep_fail("%s %s requested via --matmul-path but %s::set_matmul_path returned %d",
+								 be.name(), matmul_path_name(pl.path), be.name(), prc);
+					} else {
+						rep_skip("%s %s moe e2e (backend set_matmul_path -> %d: not yet implemented)",
+							 be.name(), matmul_path_name(pl.path), prc);
+					}
+					continue;
+				}
+				if (gpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true, slice) != 0 ||
+				    gpu->alloc_state(128u) != 0) {
+					rep_fail("%s moe %s %s path=%s: GPU load failed", be.name(), ms.name, sc.name,
+						 matmul_path_name(pl.path));
+					continue;
+				}
+				const bool scalar = (pl.path == MatmulPath::Scalar);
+				const double tol_abs = scalar ? 5e-3 : 2e-2;
+				const double tol_cos = scalar ? 0.99999 : 0.9995;
+				double worst_abs = 0.0, worst_cos = 1.0, max_logit = 0.0;
+				uint32_t n_fail = 0u;
+				for (uint32_t n : ns) {
+					std::vector<float> got;
+					const int frc = run_forward(*gpu, make_tokens(n), cfg.n_layers, cfg.vocab_size, got);
+					if (frc != 0) {
+						n_fail++;
+						rep_detail("%s moe %s %s path=%s n_tokens=%u: forward failed rc=%d", be.name(), ms.name,
+							   sc.name, matmul_path_name(pl.path), n, frc);
+						continue;
+					}
+					const LogitCmp lc = compare_logits(cpu_logits[n], got, n, cfg.vocab_size);
+					worst_abs = std::max(worst_abs, lc.max_abs);
+					worst_cos = std::min(worst_cos, lc.cos_min);
+					max_logit = std::max(max_logit, lc.max_logit);
+					const bool ok = lc.finite && lc.max_abs <= tol_abs && lc.cos_min >= tol_cos;
+					if (!ok) {
+						n_fail++;
+						rep_detail("%s moe %s %s path=%s n_tokens=%u: %s max_abs=%.3e (ceil %.1e) at token %u, "
+							   "min per-token cosine=%.7f (floor %.5f), logits |max|=%.3g",
+							   be.name(), ms.name, sc.name, matmul_path_name(pl.path), n,
+							   lc.finite ? "logit mismatch:" : "NaN/Inf in logits:", lc.max_abs, tol_abs,
+							   lc.worst_tok, lc.cos_min, tol_cos, lc.max_logit);
+					}
+				}
+				if (n_fail == 0u) {
+					rep_pass("%s moe %-16s %-15s path=%-6s n_tokens={%zu cfgs} max_abs=%.2e min_cos=%.7f "
+						 "|logit|<=%.2f routing@%u{max_rows=%u empty=%u tiles=%u/%u routed=%u/%u}",
+						 be.name(), ms.name, sc.name, matmul_path_name(pl.path), ns.size(), worst_abs,
+						 worst_cos, max_logit, ns.back(), rs_last.max_rows, rs_last.empty, rs_last.tiles,
+						 rs_last.tiles_bound, rs_last.routed, rs_last.total);
+				} else {
+					rep_fail("%s moe %-16s %-15s path=%-6s %u/%zu n_tokens configs FAILED", be.name(), ms.name,
+						 sc.name, matmul_path_name(pl.path), n_fail, ns.size());
+				}
+				JsonValue rec = JsonValue::make_object();
+				rec["backend"]  = be.name();
+				rec["suite"]    = "moe_e2e";
+				rec["kind"]     = std::string(ms.name) + " " + sc.name;
+				rec["family"]   = ms.family;
+				rec["path"]     = matmul_path_name(pl.path);
+				rec["cases"]    = jint(static_cast<int64_t>(ns.size()));
+				rec["failures"] = jint(n_fail);
+				rec["max_abs"]  = jnum(worst_abs);
+				rec["min_cosine"] = jnum(worst_cos);
+				g_rep.exact.push_back(std::move(rec));
+			}
+		}
+	}
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Performance microbenchmarks                                                */
+/* -------------------------------------------------------------------------- */
+
+void rep_perf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void rep_perf(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	emit_line("PERF", fmt, ap);
+	va_end(ap);
+}
+
+struct PerfFormat {
+	std::string name;
+	const char *family;
+	std::function<std::unique_ptr<HostWeight>(uint32_t K, uint32_t R)> make;
+};
+
+/* Perf weights replicate 64 generated rows: content does not affect GPU timing. */
+std::vector<PerfFormat> build_perf_formats(const Options &o)
+{
+	std::vector<PerfFormat> v;
+	constexpr uint32_t kGenRows = 64u;
+	if (o.want_ggml()) {
+		static const GgmlType types[] = {GgmlType::F16, GgmlType::BF16, GgmlType::Q4_K, GgmlType::Q8_0};
+		for (GgmlType t : types) {
+			PerfFormat f;
+			f.name   = ggml_name(t);
+			f.family = "ggml";
+			f.make   = [t](uint32_t K, uint32_t R) { return make_ggml_weight(t, K, R, 0xBE17F00Dull + K, 0.3f, kGenRows); };
+			v.push_back(std::move(f));
+		}
+	}
+	if (o.want_mlx()) {
+		PerfFormat f;
+		f.name   = "MLX_Q4_G64";
+		f.family = "mlx";
+		f.make   = [](uint32_t K, uint32_t R) {
+			return make_mlx_weight(4u, 64u, PlaneDtype::BF16, K, R, 0xBE17F00Eull + K, 0.3f, kGenRows);
+		};
+		v.push_back(std::move(f));
+	}
+	if (o.want_fp8()) {
+		PerfFormat f;
+		f.name   = "FP8_TILED2D";
+		f.family = "fp8";
+		f.make   = [](uint32_t K, uint32_t R) {
+			return make_fp8_weight(PlaneLayout::Tiled2D, PlaneDtype::F32, 128u, 128u, 0u, K, R,
+					       0xBE17F00Full + K, 0.3f, kGenRows);
+		};
+		v.push_back(std::move(f));
+	}
+	return v;
+}
+
+/* Scalar baseline first (for speedup), then the remaining runnable paths in plan order. */
+std::vector<MatmulPath> perf_path_order(const std::vector<PathPlan> &plans)
+{
+	std::vector<MatmulPath> order;
+	order.push_back(MatmulPath::Scalar);
+	for (const PathPlan &p : plans) {
+		if (p.run && p.path != MatmulPath::Scalar)
+			order.push_back(p.path);
+	}
+	return order;
+}
+
+struct TimeStat {
+	bool     ok = false;
+	double   median_ms = 0.0, min_ms = 0.0;
+	uint32_t iters = 0u;
+};
+
+/* Iteration policy: 5 warmup + 20 timed; configs slower than 200 ms/iter sample 1 + 5. */
+template <typename Run>
+TimeStat time_runs(Run &&run_once)
+{
+	TimeStat ts;
+	uint32_t warm = kPerfWarmup, iters = kPerfIters;
+	double first = 0.0;
+	if (!run_once(first))
+		return ts;
+	if (first > 200.0) {
+		warm  = 1u;
+		iters = 5u;
+	}
+	for (uint32_t i = 1u; i < warm; i++) {
+		double ms = 0.0;
+		if (!run_once(ms))
+			return ts;
+	}
+	std::vector<double> samples;
+	samples.reserve(iters);
+	for (uint32_t i = 0u; i < iters; i++) {
+		double ms = 0.0;
+		if (!run_once(ms))
+			return ts;
+		samples.push_back(ms);
+	}
+	ts.ok        = true;
+	ts.median_ms = median_of(samples);
+	ts.min_ms    = *std::min_element(samples.begin(), samples.end());
+	ts.iters     = iters;
+	return ts;
+}
+
+void run_dense_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	struct Shape { uint32_t K, R; };
+	static const Shape shapes[] = {{4096u, 4096u}, {4096u, 14336u}, {14336u, 4096u}};
+	const std::vector<PerfFormat> formats = build_perf_formats(opt);
+	const std::vector<MatmulPath> order   = perf_path_order(plans);
+	constexpr uint32_t kMaxM = 512u;
+
+	rep_info("%s dense perf: %u warmup + %u timed iterations (median); latency is device time%s",
+		 be.name(), kPerfWarmup, kPerfIters, be.is_hip() ? " (hipEvent when available)" : " (MTLCommandBuffer GPU timestamps)");
+	std::map<uint32_t, std::vector<float>> x_cache;
+	for (const PerfFormat &pf : formats) {
+		for (const Shape &sh : shapes) {
+			auto w = pf.make(sh.K, sh.R);
+			if (!w) {
+				rep_fail("%s perf %s K=%u R=%u: failed to build weights", be.name(), pf.name.c_str(), sh.K, sh.R);
+				continue;
+			}
+			auto &xh = x_cache[sh.K];
+			if (xh.empty()) {
+				xh.resize(static_cast<size_t>(kMaxM) * sh.K);
+				SplitMix64 rng(0x9E3779B9ull + sh.K);
+				for (float &f : xh)
+					f = rng.uniform(-1.0f, 1.0f);
+			}
+			auto dw = be.upload_weight(*w);
+			auto xd = be.upload_f32(xh.data(), xh.size());
+			std::vector<float> yinit(static_cast<size_t>(kMaxM) * sh.R, 0.0f);
+			auto yd = be.upload_f32(yinit.data(), yinit.size());
+			if (!dw || !xd || !yd) {
+				rep_fail("%s perf %s K=%u R=%u: GPU upload rejected", be.name(), pf.name.c_str(), sh.K, sh.R);
+				continue;
+			}
+			const double wbytes = static_cast<double>(w->plane_bytes_total());
+			for (uint32_t M : kPerfMs) {
+				double base_ms = 0.0;
+				for (MatmulPath path : order) {
+					const TimeStat ts = time_runs([&](double &ms) {
+						return be.matmul(*dw, *xd, 0u, M, nullptr, *yd, path, &ms) == 0;
+					});
+					if (!ts.ok) {
+						rep_fail("%s perf %s K=%u R=%u M=%u path=%s: dispatch failed", be.name(), pf.name.c_str(),
+							 sh.K, sh.R, M, matmul_path_name(path));
+						continue;
+					}
+					if (path == MatmulPath::Scalar)
+						base_ms = ts.median_ms;
+					const double sec    = ts.median_ms * 1e-3;
+					const double flops  = 2.0 * M * static_cast<double>(sh.R) * sh.K;
+					const double tflops = flops / sec / 1e12;
+					const double bytes  = wbytes + 4.0 * M * sh.K + 4.0 * M * sh.R;
+					const double gbps   = bytes / sec / 1e9;
+					const double speed  = (base_ms > 0.0) ? base_ms / ts.median_ms : 0.0;
+					rep_perf("%s %-12s K=%-5u R=%-5u M=%-3u path=%-6s %9.4f ms %8.3f TFLOP/s %8.1f GB/s  speedup %5.2fx  (min %.4f ms, n=%u)",
+						 be.name(), pf.name.c_str(), sh.K, sh.R, M, matmul_path_name(path), ts.median_ms, tflops,
+						 gbps, speed, ts.min_ms, ts.iters);
+					JsonValue rec = JsonValue::make_object();
+					rec["backend"]  = be.name();
+					rec["suite"]    = "dense";
+					rec["format"]   = pf.name;
+					rec["family"]   = pf.family;
+					rec["K"]        = jint(sh.K);
+					rec["R"]        = jint(sh.R);
+					rec["M"]        = jint(M);
+					rec["path"]     = matmul_path_name(path);
+					rec["ms_median"] = jnum(ts.median_ms);
+					rec["ms_min"]   = jnum(ts.min_ms);
+					rec["iters"]    = jint(ts.iters);
+					rec["tflops"]   = jnum(tflops);
+					rec["gbps"]     = jnum(gbps);
+					rec["speedup_vs_scalar"] = jnum(speed);
+					g_rep.perf.push_back(std::move(rec));
+				}
+			}
+		}
+	}
+}
+
+/*
+ * Synthetic MoE layer (d_model=2048, d_ff_exp=1024, 64 experts, top_k=8, Q4_K experts,
+ * tiny linear-attention block so routed-expert GEMMs dominate) timed through the backend
+ * (run_layer_range + sync, wall clock). FLOPs count the three routed projections only.
+ */
+void run_moe_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	MoeDims d{};
+	d.V = 256u; d.D = 2048u; d.NE = 64u; d.TOPK = 8u; d.DFF_E = 1024u; d.DFF_S = 0u;
+	d.SKH = 1u; d.SVH = 1u; d.SKD = 64u; d.SVD = 64u; d.NH = 4u; d.NKV = 2u; d.HD = 64u;
+	d.shared_expert = false;
+
+	TempDir td("moe_perf");
+	const Structured tables = make_random_tables(d, 0xF00DFACEull);
+	const fs::path path = td.path / "moe_perf.gguf";
+	rep_info("%s moe perf: building synthetic GGUF (d_model=%u d_ff_exp=%u experts=%u top_k=%u Q4_K)...", be.name(),
+		 d.D, d.DFF_E, d.NE, d.TOPK);
+	if (!emit_gguf_model(d, GgmlType::Q4_K, false, tables, 0xC0FFEEull, path)) {
+		rep_fail("%s moe perf: failed to write synthetic checkpoint", be.name());
+		return;
+	}
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	ModelConfig cfg{};
+	if (open_model_store(path.string(), store, &err) != 0 || !store || store->parse_model_config(cfg, &err) != 0) {
+		rep_fail("%s moe perf: cannot open synthetic checkpoint: %s", be.name(), err.c_str());
+		return;
+	}
+	const double bytes_per_weight = static_cast<double>(ggml_type_size(GgmlType::Q4_K)) / ggml_block_size(GgmlType::Q4_K);
+	const double w_per_expert     = 3.0 * d.D * d.DFF_E;
+	const std::vector<MatmulPath> order = perf_path_order(plans);
+	std::map<uint32_t, double> base_ms;
+	std::vector<uint32_t> ms_list(std::begin(kPerfMs), std::end(kPerfMs));
+
+	for (MatmulPath mp : order) {
+		auto gpu = be.make_backend();
+		if (!gpu) {
+			rep_fail("%s moe perf: backend creation failed", be.name());
+			return;
+		}
+		const int prc = gpu->set_matmul_path(mp);
+		if (prc != 0) {
+			if (opt.path_given && !opt.path_all)
+				rep_fail("%s %s requested via --matmul-path but set_matmul_path returned %d", be.name(),
+					 matmul_path_name(mp), prc);
+			else
+				rep_skip("%s %s moe perf (backend set_matmul_path -> %d: not yet implemented)", be.name(),
+					 matmul_path_name(mp), prc);
+			continue;
+		}
+		if (gpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) != 0 || gpu->alloc_state(1024u) != 0) {
+			rep_fail("%s moe perf path=%s: backend load failed", be.name(), matmul_path_name(mp));
+			continue;
+		}
+		for (uint32_t M : ms_list) {
+			std::vector<int32_t> toks(M);
+			for (uint32_t i = 0u; i < M; i++)
+				toks[i] = static_cast<int32_t>((i * 5u + 3u) % d.V);
+			const TimeStat ts = time_runs([&](double &ms) {
+				gpu->reset_state();
+				if (gpu->embed_tokens(toks.data(), M) != 0 || gpu->sync() != 0)
+					return false;
+				const double t0 = now_ms();
+				if (gpu->run_layer_range(0u, cfg.n_layers, 0u, M) != 0 || gpu->sync() != 0)
+					return false;
+				ms = now_ms() - t0;
+				return true;
+			});
+			if (!ts.ok) {
+				rep_fail("%s moe perf M=%u path=%s: forward failed", be.name(), M, matmul_path_name(mp));
+				continue;
+			}
+			if (mp == MatmulPath::Scalar)
+				base_ms[M] = ts.median_ms;
+			const double sec    = ts.median_ms * 1e-3;
+			const double flops  = 2.0 * M * d.TOPK * w_per_expert;
+			const double slots  = static_cast<double>(M) * d.TOPK;
+			const double uniq   = d.NE * (1.0 - std::pow(1.0 - 1.0 / d.NE, slots));
+			const double bytes  = uniq * w_per_expert * bytes_per_weight + 8.0 * M * d.D;
+			const double speed  = base_ms.count(M) ? base_ms[M] / ts.median_ms : 0.0;
+			rep_perf("%s %-12s d_model=%u d_ff_exp=%u E=%u top_k=%u M=%-3u path=%-6s %9.4f ms %8.3f TFLOP/s %8.1f GB/s  speedup %5.2fx  (n=%u)",
+				 be.name(), "MOE_Q4_K", d.D, d.DFF_E, d.NE, d.TOPK, M, matmul_path_name(mp), ts.median_ms,
+				 flops / sec / 1e12, bytes / sec / 1e9, speed, ts.iters);
+			JsonValue rec = JsonValue::make_object();
+			rec["backend"]  = be.name();
+			rec["suite"]    = "moe";
+			rec["format"]   = "MOE_Q4_K";
+			rec["family"]   = "moe";
+			rec["d_model"]  = jint(d.D);
+			rec["d_ff_exp"] = jint(d.DFF_E);
+			rec["n_experts"] = jint(d.NE);
+			rec["top_k"]    = jint(d.TOPK);
+			rec["M"]        = jint(M);
+			rec["path"]     = matmul_path_name(mp);
+			rec["ms_median"] = jnum(ts.median_ms);
+			rec["iters"]    = jint(ts.iters);
+			rec["tflops"]   = jnum(flops / sec / 1e12);
+			rec["gbps"]     = jnum(bytes / sec / 1e9);
+			rec["speedup_vs_scalar"] = jnum(speed);
+			g_rep.perf.push_back(std::move(rec));
+		}
+	}
+}
+
+} /* namespace */
+
+namespace {
+
+/* -------------------------------------------------------------------------- */
+/* Orchestration                                                              */
+/* -------------------------------------------------------------------------- */
+
+JsonValue g_backends = JsonValue::make_array();
+
+const char *mode_name(Mode m)
+{
+	return m == Mode::Exact ? "exact" : (m == Mode::Perf ? "perf" : "both");
+}
+
+const char *format_name(FormatSel f)
+{
+	switch (f) {
+	case FormatSel::All:  return "all";
+	case FormatSel::Ggml: return "ggml";
+	case FormatSel::Mlx:  return "mlx";
+	case FormatSel::Fp8:  return "fp8";
+	case FormatSel::Moe:  return "moe";
+	}
+	return "?";
+}
+
+std::string path_arg_name(const Options &o, bool for_perf)
+{
+	if (o.path_given)
+		return o.path_all ? "all" : matmul_path_name(o.path);
+	return for_perf ? "auto" : "all";
+}
+
+bool any_path_runs(const std::vector<PathPlan> &plans)
+{
+	for (const PathPlan &p : plans)
+		if (p.run)
+			return true;
+	return false;
+}
+
+void run_backend_suites(GpuBackendOps &be, const Options &opt)
+{
+	rep_info("%s backend: device=\"%s\" %s", be.name(), be.device_name().c_str(), be.describe().c_str());
+	JsonValue b = JsonValue::make_object();
+	b["name"]    = be.name();
+	b["device"]  = be.device_name();
+	b["details"] = be.describe();
+	g_backends.push_back(std::move(b));
+
+	if (opt.run_exact()) {
+		bool perr = false;
+		const std::vector<PathPlan> plans = plan_paths(be, opt, false, perr);
+		if (any_path_runs(plans)) {
+			if (opt.want_ggml() || opt.want_fp8())
+				run_lane_probes(be, opt, plans);
+			if (opt.want_ggml() || opt.want_mlx() || opt.want_fp8())
+				run_dense_exact(be, opt, plans);
+			if (opt.want_moe())
+				run_moe_e2e(be, opt, plans);
+		}
+	}
+	if (opt.run_perf()) {
+		bool perr = false;
+		const std::vector<PathPlan> plans = plan_paths(be, opt, true, perr);
+		if (any_path_runs(plans)) {
+			run_dense_perf(be, opt, plans);
+			if (opt.want_moe())
+				run_moe_perf(be, opt, plans);
+		}
+	}
+}
+
+int run_gate(const Options &opt)
+{
+	rep_info("Cinder Layer 2 kernel gate: backend=%s%s mode=%s format=%s matmul-path=%s",
+		 opt.run_metal ? "metal" : "", opt.run_hip ? (opt.run_metal ? "+hip" : "hip") : "",
+		 mode_name(opt.mode), format_name(opt.format),
+		 path_arg_name(opt, opt.mode == Mode::Perf).c_str());
+
+	if (opt.run_exact())
+		(void)run_calibration();
+
+	if (opt.run_metal) {
+		MetalOps mo;
+		std::string err;
+		if (!mo.init(err))
+			rep_fail("metal backend unavailable: %s", err.c_str());
+		else
+			run_backend_suites(mo, opt);
+	}
+
+	if (opt.run_hip) {
+		std::string err;
+		bool        skip_hip = false;
+		if (!opt.hip_must) {
+			const char *sock = std::getenv("CINDER_SOCKET");
+			const std::string sock_path = (sock && sock[0] != '\0') ? sock : "/tmp/cinderd.sock";
+			if (::access(sock_path.c_str(), F_OK) != 0) {
+				rep_skip("hip backend (cinderd socket %s not found; start cinderd or use --backend hip)",
+					 sock_path.c_str());
+				skip_hip = true;
+			}
+		}
+		if (!skip_hip) {
+			HipOps ho(opt.hip_lib, opt.hsaco);
+			if (!ho.init(err)) {
+				if (opt.hip_must)
+					rep_fail("hip backend unavailable: %s", err.c_str());
+				else
+					rep_skip("hip backend (%s)", err.c_str());
+			} else {
+				run_backend_suites(ho, opt);
+			}
+		}
+	}
+
+	std::fprintf(log_out(), "\n== kernel gate summary: %d passed, %d failed, %d skipped ==\n", g_rep.passes,
+		     g_rep.fails, g_rep.skips);
+	if (opt.json) {
+		JsonValue root = JsonValue::make_object();
+		root["tool"]        = "test_engine_kernel_gate";
+		root["mode"]        = mode_name(opt.mode);
+		root["format"]      = format_name(opt.format);
+		root["matmul_path_exact"] = path_arg_name(opt, false);
+		root["matmul_path_perf"]  = path_arg_name(opt, true);
+		root["backends"]    = g_backends;
+		JsonValue sum = JsonValue::make_object();
+		sum["passed"]  = jint(g_rep.passes);
+		sum["failed"]  = jint(g_rep.fails);
+		sum["skipped"] = jint(g_rep.skips);
+		root["summary"]  = std::move(sum);
+		root["exact"]    = g_rep.exact;
+		root["perf"]     = g_rep.perf;
+		root["skipped"]  = g_rep.skipped;
+		root["failures"] = g_rep.failed;
+		std::printf("%s\n", json_stringify(root).c_str());
+		std::fflush(stdout);
+	}
+	return g_rep.fails == 0 ? 0 : 1;
+}
+
+} /* namespace */
+
+int main(int argc, char **argv)
+{
+	Options opt;
+	if (!parse_args(argc, argv, opt)) {
+		std::fprintf(stderr, "Try '%s --help'.\n", argc > 0 ? argv[0] : "test_engine_kernel_gate");
+		return 2;
+	}
+	if (opt.help) {
+		print_help(argc > 0 ? argv[0] : nullptr);
+		return 0;
+	}
+	g_rep.json = opt.json;
+	int rc = 1;
+	@autoreleasepool {
+		rc = run_gate(opt);
+	}
+	return rc;
+}

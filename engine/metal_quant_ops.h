@@ -12,6 +12,7 @@
 
 #import <Metal/Metal.h>
 
+#include "backend.h"
 #include "model_config.h"
 
 #include <cstddef>
@@ -149,7 +150,10 @@ struct MetalQuantOps {
 	WeightFormat format = WeightFormat::Unknown;
 	const char  *name   = nullptr;
 
-	int  (*init_pipelines)(void *state, id<MTLDevice> device, id<MTLLibrary> library) = nullptr;
+	int  (*init_pipelines)(void *state,
+			       id<MTLDevice> device,
+			       id<MTLLibrary> library,
+			       id<MTLLibrary> metal4_library) = nullptr;
 	void (*release_pipelines)(void *state)                                            = nullptr;
 	int  (*validate_bundle)(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) = nullptr;
 
@@ -173,7 +177,8 @@ struct MetalQuantOps {
 			     const MetalWeight &w,
 			     id<MTLBuffer> bias,
 			     id<MTLBuffer> dummy_buf,
-			     id<MTLBuffer> y) = nullptr;
+			     id<MTLBuffer> y,
+			     MatmulPath matmul_path) = nullptr;
 
 	int (*encode_moe_gate_up)(const void *state,
 				  id<MTLComputeCommandEncoder> enc,
@@ -203,6 +208,36 @@ struct MetalQuantOps {
 			       uint32_t d_model,
 			       uint32_t exp_start,
 			       uint32_t exp_end) = nullptr;
+
+	/*
+	 * Optional token-grouped MoE prefill handlers (nullable; the registry returns
+	 * -ENOTSUP when a slot is null). sorted_* buffers hold rows grouped by local
+	 * expert; tile_map holds MoeGroupTileDesc entries and indirect_args the
+	 * indirect threadgroup dispatch arguments produced by moe_group_tokens.
+	 */
+	int (*encode_moe_grouped_gate_up)(const void *state,
+					  id<MTLComputeCommandEncoder> enc,
+					  id<MTLBuffer> sorted_x,
+					  const MetalExpertWeight &gate_w,
+					  const MetalExpertWeight &up_w,
+					  bool fused_gate_up,
+					  id<MTLBuffer> tile_map,
+					  id<MTLBuffer> indirect_args,
+					  id<MTLBuffer> sorted_act,
+					  uint32_t d_model,
+					  uint32_t d_ff_exp,
+					  MatmulPath matmul_path) = nullptr;
+
+	int (*encode_moe_grouped_down)(const void *state,
+				       id<MTLComputeCommandEncoder> enc,
+				       id<MTLBuffer> sorted_act,
+				       const MetalExpertWeight &down_w,
+				       id<MTLBuffer> tile_map,
+				       id<MTLBuffer> indirect_args,
+				       id<MTLBuffer> sorted_out,
+				       uint32_t d_ff_exp,
+				       uint32_t d_model,
+				       MatmulPath matmul_path) = nullptr;
 };
 
 class MetalQuantRegistry {
@@ -215,14 +250,20 @@ public:
 
 	int  register_ops(const MetalQuantOps &ops, void *state);
 
-	int  init_pipelines(id<MTLDevice> device, id<MTLLibrary> library);
+	int  init_pipelines(id<MTLDevice> device,
+			    id<MTLLibrary> library,
+			    id<MTLLibrary> metal4_library = nil);
 	void release_pipelines();
+
+	/* True once init_pipelines() succeeded with a non-nil Metal 4 companion library. */
+	bool has_metal4_mpp() const { return metal4_mpp_; }
 
 	const MetalQuantOps *find_ops(WeightFormat fmt) const;
 	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
 
 	bool supports_weight(const MetalWeight &w) const;
 	bool supports_expert_weight(const MetalExpertWeight &w) const;
+	bool supports_grouped_moe(WeightFormat fmt) const;
 
 	int encode_embed(id<MTLComputeCommandEncoder> enc,
 			 const MetalWeight &emb,
@@ -239,7 +280,8 @@ public:
 			  const MetalWeight &w,
 			  id<MTLBuffer> bias,
 			  id<MTLBuffer> dummy_buf,
-			  id<MTLBuffer> y) const;
+			  id<MTLBuffer> y,
+			  MatmulPath matmul_path = MatmulPath::Auto) const;
 
 	int encode_moe_gate_up(id<MTLComputeCommandEncoder> enc,
 			       id<MTLBuffer> x,
@@ -268,6 +310,28 @@ public:
 			    uint32_t exp_start,
 			    uint32_t exp_end) const;
 
+	int encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> enc,
+				       id<MTLBuffer> sorted_x,
+				       const MetalExpertWeight &gate_w,
+				       const MetalExpertWeight &up_w,
+				       bool fused_gate_up,
+				       id<MTLBuffer> tile_map,
+				       id<MTLBuffer> indirect_args,
+				       id<MTLBuffer> sorted_act,
+				       uint32_t d_model,
+				       uint32_t d_ff_exp,
+				       MatmulPath matmul_path = MatmulPath::Auto) const;
+
+	int encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc,
+				    id<MTLBuffer> sorted_act,
+				    const MetalExpertWeight &down_w,
+				    id<MTLBuffer> tile_map,
+				    id<MTLBuffer> indirect_args,
+				    id<MTLBuffer> sorted_out,
+				    uint32_t d_ff_exp,
+				    uint32_t d_model,
+				    MatmulPath matmul_path = MatmulPath::Auto) const;
+
 private:
 	struct Entry {
 		MetalQuantOps ops{};
@@ -282,6 +346,7 @@ private:
 	void    *ggml_state_ = nullptr;
 	void    *mlx_state_  = nullptr;
 	void    *fp8_state_  = nullptr;
+	bool     metal4_mpp_ = false;
 };
 
 } /* namespace cinder */

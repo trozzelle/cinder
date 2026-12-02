@@ -32,7 +32,7 @@ struct CustomMetalState {
 	int release_calls = 0;
 };
 
-int custom_init(void *raw, id<MTLDevice>, id<MTLLibrary>)
+int custom_init(void *raw, id<MTLDevice>, id<MTLLibrary>, id<MTLLibrary>)
 {
 	auto *st = static_cast<CustomMetalState *>(raw);
 	st->init_calls++;
@@ -80,7 +80,8 @@ int custom_embed(const void *, id<MTLComputeCommandEncoder>, const cinder::Metal
 }
 
 int custom_matmul(const void *, id<MTLComputeCommandEncoder>, id<MTLBuffer>, size_t, uint32_t,
-		  const cinder::MetalWeight &, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>)
+		  const cinder::MetalWeight &, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>,
+		  cinder::MatmulPath)
 {
 	return 0;
 }

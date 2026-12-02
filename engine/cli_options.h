@@ -60,6 +60,15 @@ inline bool parse_kv_type(const std::string &s, KvCacheType &out)
 	return false;
 }
 
+inline bool parse_matmul_path(const std::string &s, MatmulPath &out)
+{
+	if (s == "auto")   { out = MatmulPath::Auto;   return true; }
+	if (s == "scalar") { out = MatmulPath::Scalar; return true; }
+	if (s == "wmma")   { out = MatmulPath::Wmma;   return true; }
+	if (s == "mpp")    { out = MatmulPath::Mpp;    return true; }
+	return false;
+}
+
 inline bool parse_u32(const char *s, uint32_t &out)
 {
 	if (!s || !std::isdigit(static_cast<unsigned char>(s[0])))
@@ -327,6 +336,15 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		const char *v = require_arg("--kv-pool-tokens");
 		if (!v || !parse_u32(v, opts.kv_pool_tokens)) {
 			std::fprintf(stderr, "Error: invalid --kv-pool-tokens\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--matmul-path") {
+		const char *v = require_arg("--matmul-path");
+		if (!v || !parse_matmul_path(v, opts.matmul_path)) {
+			std::fprintf(stderr, "Error: invalid --matmul-path '%s' (expected auto|scalar|wmma|mpp)\n",
+				     v ? v : "");
 			return -1;
 		}
 		return 1;

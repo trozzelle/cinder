@@ -8,6 +8,7 @@
  */
 
 #include "scheduler.h"
+#include "moe_grouping.h"
 #include "prefix_cache.h"
 
 #include <algorithm>
@@ -221,6 +222,20 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += cap * cfg.n_experts * sizeof(float);
 			const uint64_t d_sh = (cfg.d_ff_shared > 0u) ? cfg.d_ff_shared : cfg.d_ff_expert;
 			bytes += cap * (2ull * d_sh + d) * sizeof(float);
+		}
+
+		/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
+		 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
+		constexpr uint32_t kGroupedMoeMaxExperts = 512u;
+		constexpr uint32_t kGroupedMoeTileRows   = 64u;
+		if (opts.matmul_path != MatmulPath::Scalar && cfg.n_experts <= kGroupedMoeMaxExperts) {
+			const uint32_t n_local = cfg.n_experts;
+			const uint32_t cap32   = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
+			bytes += cap * top_k * (4ull * d + 8ull);
+			bytes += static_cast<uint64_t>(moe_max_group_tiles(cap32, static_cast<uint32_t>(top_k),
+									   n_local, kGroupedMoeTileRows)) *
+				 sizeof(MoeGroupTileDesc);
+			bytes += (static_cast<uint64_t>(n_local) + 2ull) * sizeof(uint32_t);
 		}
 	}
 
@@ -661,11 +676,16 @@ KvPoolRuntimeStats DualGpuEngine::kv_pool_stats() const
 
 std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, std::string *err)
 {
+	std::unique_ptr<ComputeBackend> b;
+
 	switch (choice) {
 	case GpuChoice::Cpu:
-		return create_cpu_backend();
+		b = create_cpu_backend();
+		if (!b)
+			set_err(err, "create_cpu_backend returned null");
+		break;
 
-	case GpuChoice::Metal: {
+	case GpuChoice::Metal:
 		if (!mctx_) {
 			int rc = cinder_metal_ctx_create(&mctx_);
 			if (rc != 0 || !mctx_) {
@@ -673,22 +693,33 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 				return nullptr;
 			}
 		}
-		auto b = create_metal_backend(mctx_);
+		b = create_metal_backend(mctx_);
 		if (!b)
 			set_err(err, "create_metal_backend returned null");
-		return b;
-	}
+		break;
 
-	case GpuChoice::Hip: {
-		auto b = create_hip_backend(opts_.hip_lib_path, opts_.hsaco_path);
+	case GpuChoice::Hip:
+		b = create_hip_backend(opts_.hip_lib_path, opts_.hsaco_path);
 		if (!b)
 			set_err(err, "create_hip_backend returned null");
-		return b;
-	}
+		break;
+
+	default:
+		set_err(err, "unknown GpuChoice");
+		return nullptr;
 	}
 
-	set_err(err, "unknown GpuChoice");
-	return nullptr;
+	if (!b)
+		return nullptr;
+
+	const int rc = b->set_matmul_path(opts_.matmul_path);
+	if (rc != 0) {
+		set_err(err, std::string("--matmul-path ") + matmul_path_name(opts_.matmul_path) +
+				     " unsupported on " + b->device_name() + " (" +
+				     std::to_string(rc) + ")");
+		return nullptr;
+	}
+	return b;
 }
 
 int DualGpuEngine::alloc_shared_arena(size_t arena_bytes,

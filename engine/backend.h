@@ -208,6 +208,35 @@ inline int materialize_tensor_view(const ModelStore *store,
 	return 0;
 }
 
+/*
+ * Hardware GEMM path selection for token-batched matmuls.
+ *   Auto   - backend picks the fastest supported path per shape.
+ *   Scalar - existing vectorized GEMV / scalar kernels only.
+ *   Wmma   - tiled matrix-core path (simdgroup_matrix / v_wmma).
+ *   Mpp    - Metal 4 MetalPerformancePrimitives matmul2d (Neural Accelerators).
+ */
+enum class MatmulPath : uint32_t {
+	Auto   = 0,
+	Scalar = 1,
+	Wmma   = 2,
+	Mpp    = 3,
+};
+
+inline const char *matmul_path_name(MatmulPath p)
+{
+	switch (p) {
+	case MatmulPath::Auto:   return "auto";
+	case MatmulPath::Scalar: return "scalar";
+	case MatmulPath::Wmma:   return "wmma";
+	case MatmulPath::Mpp:    return "mpp";
+	}
+	return "unknown";
+}
+
+/* Below this many tokens, decode-shaped batches stay on the GEMV / scalar paths. */
+inline constexpr uint32_t kWmmaMinTokens     = 8u;
+inline constexpr uint32_t kMoeGroupMinTokens = 8u;
+
 class ComputeBackend {
 public:
 	virtual ~ComputeBackend() = default;
@@ -626,6 +655,16 @@ public:
 	 * without opening a second dlopen/HIP context.
 	 */
 	virtual const struct cinder_metal_hip_fns *hip_alloc_fns() const { return nullptr; }
+
+	/*
+	 * Select the matmul path. Default: Auto and Scalar are accepted, Wmma and Mpp
+	 * are unsupported (-ENOTSUP) until a backend implements them.
+	 */
+	virtual int set_matmul_path(MatmulPath path)
+	{
+		return (path == MatmulPath::Auto || path == MatmulPath::Scalar) ? 0 : -ENOTSUP;
+	}
+	virtual MatmulPath active_matmul_path() const { return MatmulPath::Scalar; }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend();
