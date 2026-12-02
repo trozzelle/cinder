@@ -1427,6 +1427,8 @@ int weight_plane_byte_span(const WeightPlane &pl,
 		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u ||
 		    pl.tile_row_phase >= pl.tile_r)
 			return -EINVAL;
+		if (is_expert && pl.tile_row_phase != 0u)
+			return -EINVAL;
 		const uint64_t tr = static_cast<uint64_t>(pl.tile_r);
 		uint64_t eff_rows = 0u;
 		if (!checked_add_u64(static_cast<uint64_t>(pl.tile_row_phase), rows, eff_rows))

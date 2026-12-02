@@ -174,21 +174,39 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 	ModelConfig &cfg             = archive_.mutable_config();
 	const auto &raw_tensors      = archive_.raw_tensors();
 
-	auto find_qcfg = [](const JsonValue *obj) -> const JsonValue * {
+	auto find_qcfg_with_method = [](const JsonValue *obj) -> const JsonValue * {
 		if (!obj || !obj->is_object())
 			return nullptr;
-		for (const char *key : {"quantization_config", "quantization"}) {
+		for (const char *key : {"quantization", "quantization_config"}) {
+			if (const JsonValue *q = obj->find(key); q && q->is_object()) {
+				if (const JsonValue *qm = q->find("quant_method");
+				    qm && qm->is_string() && !qm->as_string().empty())
+					return q;
+			}
+		}
+		return nullptr;
+	};
+	auto find_qcfg_nonempty = [](const JsonValue *obj) -> const JsonValue * {
+		if (!obj || !obj->is_object())
+			return nullptr;
+		for (const char *key : {"quantization", "quantization_config"}) {
 			if (const JsonValue *q = obj->find(key);
 			    q && q->is_object() && !q->as_object().empty())
 				return q;
 		}
 		return nullptr;
 	};
-	const JsonValue *qcfg = find_qcfg(&config_json);
-	if (!qcfg) {
-		if (const JsonValue *tc = config_json.find("text_config"); tc && tc->is_object())
-			qcfg = find_qcfg(tc);
-	}
+	const JsonValue *tc = config_json.find("text_config");
+	if (tc && !tc->is_object())
+		tc = nullptr;
+
+	const JsonValue *qcfg = find_qcfg_with_method(&config_json);
+	if (!qcfg)
+		qcfg = find_qcfg_with_method(tc);
+	if (!qcfg)
+		qcfg = find_qcfg_nonempty(&config_json);
+	if (!qcfg)
+		qcfg = find_qcfg_nonempty(tc);
 
 	bool     has_block_size = false;
 	uint16_t cfg_br         = 0u;
@@ -310,7 +328,8 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 			uint64_t    s_expected   = 0u;
 
 			const bool allow_output_vec =
-				(!has_block_size || cfg_br == 1u || static_cast<uint64_t>(cfg_bk) >= K);
+				(!has_block_size ||
+				 (cfg_br == 1u && static_cast<uint64_t>(cfg_bk) >= K));
 
 			if (!is_3d) {
 				if (is_scalar_shape_2d(sc.shape)) {
@@ -604,9 +623,21 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 			return rc;
 
 		if (exp_idx >= 0) {
-			per_expert_map[ExpertKey{exp_layer, exp_kind}][static_cast<uint32_t>(exp_idx)] =
-				std::move(rec);
+			auto &emap = per_expert_map[ExpertKey{exp_layer, exp_kind}];
+			const uint32_t eidx = static_cast<uint32_t>(exp_idx);
+			if (emap.count(eidx) != 0u) {
+				set_err(err, "duplicate expert index " + std::to_string(eidx) +
+					     " for layer " + std::to_string(exp_layer) + " " +
+					     exp_kind + " (raw '" + raw_name + "')");
+				return -EINVAL;
+			}
+			emap.emplace(eidx, std::move(rec));
 		} else {
+			if (recipe_index_.count(canon) != 0u) {
+				set_err(err, "duplicate canonical tensor '" + canon +
+					     "' (raw '" + raw_name + "')");
+				return -EINVAL;
+			}
 			recipe_index_[canon] = recipes_.size();
 			recipes_.push_back(std::move(rec));
 		}
@@ -694,6 +725,11 @@ int Fp8SafetensorsStore::build_canonical_recipes(std::string *err)
 				}
 			}
 			stacked.expert_recipes.push_back(it->second);
+		}
+		if (recipe_index_.count(canon) != 0u) {
+			set_err(err, "duplicate canonical tensor '" + canon +
+				     "' (conflicting native 3D and per-expert 2D experts)");
+			return -EINVAL;
 		}
 		recipe_index_[canon] = recipes_.size();
 		recipes_.push_back(std::move(stacked));

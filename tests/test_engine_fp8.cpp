@@ -98,10 +98,19 @@ struct TempDir {
 	{
 		path = fs::temp_directory_path() /
 		       ("cinder_fp8_test_" + tag + "_" + std::to_string(getpid()));
-		fs::remove_all(path);
+		std::error_code ec;
+		fs::remove_all(path, ec);
 		fs::create_directories(path);
 	}
-	~TempDir() { fs::remove_all(path); }
+	TempDir(const TempDir &) = delete;
+	TempDir &operator=(const TempDir &) = delete;
+	TempDir(TempDir &&) = delete;
+	TempDir &operator=(TempDir &&) = delete;
+	~TempDir()
+	{
+		std::error_code ec;
+		fs::remove_all(path, ec);
+	}
 };
 
 void test_fp8_contract_enums_and_phased_spans()
@@ -168,6 +177,10 @@ void test_fp8_contract_enums_and_phased_spans()
 	      "weight_plane_byte_span(phase=8, tile_r=16, rows=9) == 2 * row_bytes");
 	CHECK(weight_plane_byte_span(p_sub, 25u, false, span) == -EINVAL,
 	      "weight_plane_byte_span(phase=8, tile_r=16, rows=25) exceeds nbytes=32");
+	CHECK(weight_plane_byte_span(p_sub, 16u, /*is_expert=*/true, span) == -EINVAL,
+	      "weight_plane_byte_span rejects non-zero tile_row_phase when is_expert=true");
+	CHECK(weight_plane_byte_span(p_tiled, 16u, /*is_expert=*/true, span) == 0 && span == 16u,
+	      "weight_plane_byte_span accepts zero tile_row_phase when is_expert=true");
 
 	WeightPlane p_bad_phase = p_tiled;
 	p_bad_phase.tile_row_phase = 16u; /* == tile_r */
@@ -1381,6 +1394,31 @@ void test_fp8_store_2d_layouts_and_routing()
 		}
 	}
 
+	/* 2b. Root quantization_config without quant_method must fall through to
+	 *     text_config.quantization_config carrying quant_method="fp8" + weight_block_size=[64,64]. */
+	{
+		TempDir td("store_qcfg_precedence_pos");
+		write_text(td.path / "config.json",
+			R"({"model_type":"qwen3","quantization_config":{"modules_to_not_convert":["visual"]},"text_config":{"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":192,"intermediate_size":130,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"quantization_config":{"quant_method":"fp8","weight_block_size":[64,64]}}})");
+
+		std::vector<SfTensor> fp8_ts, ref_ts;
+		add_fp8_pair_2d(fp8_ts, &ref_ts, "model.layers.0.mlp.gate_proj", 130u, 192u,
+				PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, ".weight_scale_inv", {}, rng);
+		write_safetensors_file(td.path / "model.safetensors", fp8_ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		const TensorView *tv = store->find_tensor("blk.0.ffn_gate.weight");
+		CHECK(tv != nullptr && validate_weight_matrix(tv, 192u, 130u) == 0,
+		      "text_config quantization_config tensor must validate");
+		CHECK(tv->bundle.planes[1].layout == PlaneLayout::Tiled2D &&
+		      tv->bundle.planes[1].tile_r == 64u &&
+		      tv->bundle.planes[1].tile_k == 64u &&
+		      tv->bundle.group_size == 64u,
+		      "text_config weight_block_size=[64,64] must be parsed despite root quantization_config without quant_method");
+	}
+
 	/* 3. Qwen3.5 transforms: NormAddOneF32, NegExpF32, CastF32 on conv1d/dt_bias/ssm_norm */
 	{
 		TempDir td("store_q35_transforms");
@@ -1647,6 +1685,17 @@ void test_fp8_store_negative_cases()
 	check_open_rc("wbs_non_int",
 		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"fp8","weight_block_size":["64",64]}})",
 		minimal_bf16, -EINVAL);
+	check_open_rc("wbs_float",
+		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"fp8","weight_block_size":[64.5,64]}})",
+		minimal_bf16, -EINVAL);
+	check_open_rc("wbs_negative",
+		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"fp8","weight_block_size":[-1,64]}})",
+		minimal_bf16, -EINVAL);
+
+	/* 4b. Root quantization_config without quant_method must not mask text_config fmt="e5m2" -> -ENOTSUP */
+	check_open_rc("qcfg_precedence_root_no_method_text_e5m2",
+		R"({"model_type":"qwen3","quantization_config":{"modules_to_not_convert":["visual"]},"text_config":{"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"fp8","fmt":"e5m2"}}})",
+		minimal_bf16, -ENOTSUP);
 
 	const std::string fp8_cfg =
 		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":"fp8"}})";
@@ -1686,6 +1735,20 @@ void test_fp8_store_negative_cases()
 		add_float_sf_tensor(ts2, "model.layers.0.self_attn.q_proj.weight_scale", {128u, 1u}, std::vector<float>(128u, 1.0f), "F32");
 		check_open_rc("mismatch_outputvec_with_wbs", fp8_cfg_64, ts2, -EINVAL);
 
+		/* weight_block_size=[1, 64] with R=64, K=128 and scale [64, 1] -> -EINVAL (bk < K) */
+		const std::string fp8_cfg_1_64 =
+			R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"quantization_config":{"quant_method":"fp8","weight_block_size":[1,64]}})";
+		SfTensor wt_1_64{"model.layers.0.self_attn.q_proj.weight", "F8_E4M3", {64u, 128u}, std::vector<uint8_t>(64u * 128u, 0x38u)};
+		std::vector<SfTensor> ts_1_64 = {wt_1_64};
+		add_float_sf_tensor(ts_1_64, "model.layers.0.self_attn.q_proj.weight_scale", {64u, 1u}, std::vector<float>(64u, 1.0f), "F32");
+		check_open_rc("mismatch_outputvec_wbs_1_64_k128", fp8_cfg_1_64, ts_1_64, -EINVAL);
+
+		/* weight_block_size=[64, 64] with R=128, K=64 and scale [128, 1] -> -EINVAL (br != 1) */
+		SfTensor wt_64_64{"model.layers.0.self_attn.q_proj.weight", "F8_E4M3", {128u, 64u}, std::vector<uint8_t>(128u * 64u, 0x38u)};
+		std::vector<SfTensor> ts_64_64 = {wt_64_64};
+		add_float_sf_tensor(ts_64_64, "model.layers.0.self_attn.q_proj.weight_scale", {128u, 1u}, std::vector<float>(128u, 1.0f), "F32");
+		check_open_rc("mismatch_outputvec_wbs_64_64_r128_k64", fp8_cfg_64, ts_64_64, -EINVAL);
+
 		/* Without weight_block_size, non-divisible [3, 2] on [64, 64] must fail */
 		SfTensor wt3{"model.layers.0.self_attn.q_proj.weight", "F8_E4M3", {64u, 64u}, std::vector<uint8_t>(64u * 64u, 0x38u)};
 		std::vector<SfTensor> ts3 = {wt3};
@@ -1694,15 +1757,99 @@ void test_fp8_store_negative_cases()
 	}
 
 	/* 9. Heterogeneous stacked per-expert scale dtypes -> -EINVAL */
+	const std::string moe_cfg =
+		R"({"model_type":"qwen3_5_moe","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"moe_intermediate_size":32,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"full_attention_interval":1,"quantization_config":{"quant_method":"fp8"}})";
 	{
-		const std::string moe_cfg =
-			R"({"model_type":"qwen3_5_moe","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"moe_intermediate_size":32,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"full_attention_interval":1,"quantization_config":{"quant_method":"fp8"}})";
 		std::vector<SfTensor> ts;
 		add_fp8_pair_2d(ts, nullptr, "model.layers.0.mlp.experts.0.gate_proj", 32u, 64u,
 				PlaneLayout::Tiled2D, PlaneDtype::F32, 16u, 32u, ".weight_scale_inv", {2u, 2u}, rng);
 		add_fp8_pair_2d(ts, nullptr, "model.layers.0.mlp.experts.1.gate_proj", 32u, 64u,
 				PlaneLayout::Tiled2D, PlaneDtype::BF16, 16u, 32u, ".weight_scale_inv", {2u, 2u}, rng);
 		check_open_rc("hetero_stacked_experts", moe_cfg, ts, -EINVAL);
+	}
+
+	/* 10. Duplicate canonical key (regular tensor) -> -EINVAL */
+	{
+		std::vector<SfTensor> ts;
+		add_fp8_pair_2d(ts, nullptr, "model.layers.0.self_attn.q_proj", 64u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		add_fp8_pair_2d(ts, nullptr, "language_model.model.layers.0.self_attn.q_proj", 64u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		check_open_rc("dup_canonical_key", fp8_cfg, ts, -EINVAL);
+	}
+
+	/* 11. Duplicate per-expert index & conflicting native 3D + per-expert 2D experts -> -EINVAL */
+	{
+		std::vector<SfTensor> ts_dup_exp;
+		add_fp8_pair_2d(ts_dup_exp, nullptr, "model.layers.0.mlp.experts.0.gate_proj", 32u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		add_fp8_pair_2d(ts_dup_exp, nullptr, "language_model.model.layers.0.mlp.experts.0.gate_proj", 32u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		check_open_rc("dup_expert_idx", moe_cfg, ts_dup_exp, -EINVAL);
+
+		std::vector<SfTensor> ts_conflict;
+		add_fp8_pair_3d(ts_conflict, nullptr, "model.layers.0.mlp.switch_mlp.gate_proj", 2u, 32u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, true, ".weight_scale", {1u}, rng);
+		add_fp8_pair_2d(ts_conflict, nullptr, "model.layers.0.mlp.experts.0.gate_proj", 32u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		check_open_rc("conflict_3d_and_2d_experts", moe_cfg, ts_conflict, -EINVAL);
+	}
+
+	/* 12. Non-.weight F8_E4M3 tensor (.bias) -> -EINVAL */
+	{
+		SfTensor bt{"model.layers.0.self_attn.q_proj.bias", "F8_E4M3", {64u}, std::vector<uint8_t>(64u, 0x38u)};
+		check_open_rc("fp8_non_weight_bias", fp8_cfg, {bt}, -EINVAL);
+	}
+
+	/* 13. Non-contiguous StackedExperts indices (missing expert 1) -> -EINVAL */
+	{
+		std::vector<SfTensor> ts;
+		add_fp8_pair_2d(ts, nullptr, "model.layers.0.mlp.experts.0.gate_proj", 32u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		add_fp8_pair_2d(ts, nullptr, "model.layers.0.mlp.experts.2.gate_proj", 32u, 64u,
+				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
+		check_open_rc("non_contiguous_experts", moe_cfg, ts, -EINVAL);
+	}
+
+	/* 14. Mismatched 3D FP8 scale shape -> -EINVAL */
+	{
+		SfTensor wt{"model.layers.0.mlp.switch_mlp.gate_proj.weight", "F8_E4M3", {2u, 32u, 64u},
+			    std::vector<uint8_t>(2u * 32u * 64u, 0x38u)};
+		std::vector<SfTensor> ts_bad_tile = {wt};
+		add_float_sf_tensor(ts_bad_tile, "model.layers.0.mlp.switch_mlp.gate_proj.weight_scale_inv",
+				    {2u, 3u, 2u}, std::vector<float>(12u, 1.0f), "F32");
+		check_open_rc("mismatch_3d_scale_tile", moe_cfg, ts_bad_tile, -EINVAL);
+
+		std::vector<SfTensor> ts_bad_e = {wt};
+		add_float_sf_tensor(ts_bad_e, "model.layers.0.mlp.switch_mlp.gate_proj.weight_scale_inv",
+				    {3u, 2u, 2u}, std::vector<float>(12u, 1.0f), "F32");
+		check_open_rc("mismatch_3d_scale_e", moe_cfg, ts_bad_e, -EINVAL);
+	}
+
+	/* 15. materialize_bundle() and materialize_tensor() on unknown tensor name -> -ENOENT */
+	{
+		TempDir td("neg_enoent");
+		write_text(td.path / "config.json", fp8_cfg);
+		write_safetensors_file(td.path / "model.safetensors", minimal_bf16);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+
+		TensorView missing{};
+		missing.name   = "blk.99.does_not_exist.weight";
+		missing.format = WeightFormat::GgmlBlock;
+		missing.type   = GgmlType::BF16;
+
+		std::vector<std::vector<uint8_t>> psc;
+		WeightBundle wb{};
+		CHECK(store->materialize_bundle(missing, psc, wb, &err) == -ENOENT,
+		      "materialize_bundle on unknown tensor must return -ENOENT");
+
+		std::vector<uint8_t> sc;
+		const uint8_t *ptr = nullptr;
+		size_t nb = 0u;
+		CHECK(store->materialize_tensor(missing, sc, &ptr, &nb, &err) == -ENOENT,
+		      "materialize_tensor on unknown tensor must return -ENOENT");
 	}
 
 	std::printf("[PASS] fp8_store_negative_cases\n");
@@ -1776,7 +1923,7 @@ void test_fp8_cpu_e2e_dense_parity()
 		add_fp8_pair_2d(fp8_ts, &ref_ts, p + "self_attn.k_proj", NKV * HD, D,
 				PlaneLayout::Tiled2D, sdt, 64u, 64u, ".weight_scale_inv", {}, rng);
 		add_fp8_pair_2d(fp8_ts, &ref_ts, p + "self_attn.v_proj", NKV * HD, D,
-				PlaneLayout::OutputVec, PlaneDtype::F16, 1u, 1u, ".weight_scale", {NKV * HD, 1u}, rng);
+				PlaneLayout::Tiled2D, PlaneDtype::F16, 64u, 64u, ".weight_scale_inv", {}, rng);
 		add_fp8_pair_2d(fp8_ts, &ref_ts, p + "self_attn.o_proj", D, NH * HD,
 				PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
 		add_fp8_pair_2d(fp8_ts, &ref_ts, p + "mlp.gate_proj", FF, D,
@@ -1818,8 +1965,11 @@ void test_fp8_cpu_e2e_dense_parity()
 	      "cpu_ref dense prefill");
 
 	float max_prefill_diff = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_fp8[i]) && std::isfinite(logits_ref[i]),
+		      "dense FP8 prefill logits must be finite");
 		max_prefill_diff = std::max(max_prefill_diff, std::fabs(logits_fp8[i] - logits_ref[i]));
+	}
 	CHECK(max_prefill_diff < 1e-4f, "dense FP8 prefill logit diff must be < 1e-4");
 
 	/* Decode n_tokens = 1 at pos = 4 */
@@ -1834,8 +1984,11 @@ void test_fp8_cpu_e2e_dense_parity()
 	      "cpu_ref dense decode");
 
 	float max_decode_diff = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_fp8[i]) && std::isfinite(logits_ref[i]),
+		      "dense FP8 decode logits must be finite");
 		max_decode_diff = std::max(max_decode_diff, std::fabs(logits_fp8[i] - logits_ref[i]));
+	}
 	CHECK(max_decode_diff < 1e-4f, "dense FP8 decode logit diff must be < 1e-4");
 
 	std::printf("[PASS] fp8_cpu_e2e_dense_parity (prefill=%.3e, decode=%.3e)\n",
@@ -1993,8 +2146,11 @@ void test_fp8_cpu_e2e_qwen35_moe_parity()
 	      "cpu_ref qwen35moe prefill");
 
 	float max_prefill_diff = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_fp8[i]) && std::isfinite(logits_ref[i]),
+		      "Qwen3.5 MoE FP8 prefill logits must be finite");
 		max_prefill_diff = std::max(max_prefill_diff, std::fabs(logits_fp8[i] - logits_ref[i]));
+	}
 	CHECK(max_prefill_diff < 1e-4f, "Qwen3.5 MoE FP8 prefill logit diff must be < 1e-4");
 
 	const int32_t dec_tok = 9;
@@ -2008,8 +2164,11 @@ void test_fp8_cpu_e2e_qwen35_moe_parity()
 	      "cpu_ref qwen35moe decode");
 
 	float max_decode_diff = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_fp8[i]) && std::isfinite(logits_ref[i]),
+		      "Qwen3.5 MoE FP8 decode logits must be finite");
 		max_decode_diff = std::max(max_decode_diff, std::fabs(logits_fp8[i] - logits_ref[i]));
+	}
 	CHECK(max_decode_diff < 1e-4f, "Qwen3.5 MoE FP8 decode logit diff must be < 1e-4");
 
 	std::printf("[PASS] fp8_cpu_e2e_qwen35_moe_parity (prefill=%.3e, decode=%.3e)\n",
