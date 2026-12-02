@@ -1368,6 +1368,157 @@ void test_exl3_cpu_e2e_qwen35_moe_parity()
 		    max_prefill_diff, max_decode_diff);
 }
 
+void test_exl3_golden_tile_and_extra_paths()
+{
+	/* M3: Independent golden 16x16 4bpw mcg tile verified against ExLlamaV3 reference */
+	static constexpr uint16_t kGoldenTile[64] = {
+		0x7b50u,0x8714u,0x9fd0u,0x1d2eu,0xbb0fu,0xdd8bu,0xd14bu,0x8e1du,
+		0x9ec6u,0xeb5cu,0xac31u,0x7a7du,0x1ae6u,0x0c50u,0x97d1u,0x2f91u,
+		0xba37u,0x3b91u,0xb912u,0x0b22u,0xc091u,0xd921u,0xa8acu,0x4383u,
+		0xbf7au,0x13a7u,0x9c91u,0x2b6bu,0xfd70u,0xf1fbu,0x972au,0xbac3u,
+		0x8c27u,0x404bu,0x8d95u,0x3b14u,0x176au,0x4133u,0x78dau,0xd189u,
+		0x017du,0xc31bu,0x0b36u,0xe9d9u,0x8e6au,0xb99fu,0xb8b6u,0x1e44u,
+		0xcf49u,0xe527u,0x9901u,0xb4a0u,0x7835u,0xa0d2u,0x6b0au,0xa16bu,
+		0xa508u,0x8d68u,0x0043u,0x4888u,0xc85du,0x2cf1u,0x0e21u,0x7496u,
+	};
+	uint16_t decoded[16][16]{};
+	for (uint32_t p = 0u; p < 256u; p++) {
+		const uint32_t l  = p >> 3;
+		const uint32_t j  = p & 7u;
+		const uint32_t tk = 2u * (l & 3u) + (j & 1u) + 8u * ((j >> 1) & 1u);
+		const uint32_t tn = (l >> 2) + 8u * (j >> 2);
+		decoded[tk][tn] = exl3_codebook_f16_bits(exl3_decode_state(kGoldenTile, 8u, p),
+							 Exl3Codebook::Mcg);
+	}
+	CHECK(decoded[0][0] == 0x396fu && decoded[0][1] == 0x3caeu &&
+	      decoded[0][2] == 0x3dbfu && decoded[0][3] == 0x3c32u,
+	      "golden 4bpw mcg tile row 0 bits must match ExLlamaV3");
+	CHECK(decoded[7][8] == 0xbd07u && decoded[7][9] == 0xb144u &&
+	      decoded[7][10] == 0xb26eu && decoded[7][11] == 0x3807u,
+	      "golden 4bpw mcg tile row 7 bits must match ExLlamaV3");
+	CHECK(decoded[15][12] == 0x3decu && decoded[15][13] == 0xb5d3u &&
+	      decoded[15][14] == 0xbc28u && decoded[15][15] == 0x3712u,
+	      "golden 4bpw mcg tile row 15 bits must match ExLlamaV3");
+
+	/* M2 + M4: 4D pre-stacked trellis with shared [K] suh (expert_stride == 0),
+	 * odd-offset mmap tensor ahead of the EXL3 group, direct slice_weight_expert_2d,
+	 * 3D load_weight_f32, and legacy su/sv inside per-expert stacked MoE. */
+	std::mt19937 rng(20261202u);
+	{
+		TempDir td("exl3_4d_shared_odd");
+		write_text(td.path / "config.json",
+			   R"({"model_type":"qwen3_5_moe","vocab_size":128,"num_hidden_layers":1,"hidden_size":128,"intermediate_size":128,"moe_intermediate_size":128,"shared_expert_intermediate_size":128,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":4,"num_key_value_heads":4,"head_dim":32,"full_attention_interval":1,"quantization_config":{"quant_method":"exl3"}})");
+		std::vector<SfTensor> ts;
+		/* 1-byte U8 tensor forces every subsequent tensor to start at an odd byte offset */
+		ts.push_back(SfTensor{"unused_pad_byte", "U8", {1u}, {0xA5u}});
+
+		const uint32_t E = 2u, K = 128u, R = 128u, halves = 6u;
+		const size_t e_words = static_cast<size_t>(K / 16u) * (R / 16u) * exl3_tile_words_u16(halves);
+		std::vector<uint16_t> trel_4d(E * e_words);
+		for (auto &w : trel_4d)
+			w = static_cast<uint16_t>(rng());
+		std::vector<float> suh_shared(K), svh_2d(E * R);
+		for (uint32_t i = 0u; i < K; i++)
+			suh_shared[i] = (i & 1u) ? -0.75f : 1.25f;
+		for (uint32_t i = 0u; i < E * R; i++)
+			svh_2d[i] = ((i % 3u) == 0u) ? -0.5f : 0.875f;
+
+		std::vector<uint8_t> trel_bytes(trel_4d.size() * 2u);
+		std::memcpy(trel_bytes.data(), trel_4d.data(), trel_bytes.size());
+		ts.push_back(SfTensor{"model.layers.0.mlp.switch_mlp.gate_proj.trellis", "I16",
+				      {E, K / 16u, R / 16u, exl3_tile_words_u16(halves)}, std::move(trel_bytes)});
+		add_float_sf_tensor(ts, "model.layers.0.mlp.switch_mlp.gate_proj.suh",
+				    {K}, suh_shared, PlaneDtype::F16);
+		add_float_sf_tensor(ts, "model.layers.0.mlp.switch_mlp.gate_proj.svh",
+				    {E, R}, svh_2d, PlaneDtype::F16);
+		ts.push_back(SfTensor{"model.layers.0.mlp.switch_mlp.gate_proj.mcg", "I32", {}, {0u, 0u, 0u, 0u}});
+
+		/* Also add per-expert 2D stacked group using legacy packed-sign su/sv */
+		for (uint32_t e = 0u; e < E; e++) {
+			std::vector<uint16_t> et(e_words);
+			for (auto &w : et)
+				w = static_cast<uint16_t>(rng());
+			std::vector<uint8_t> etb(et.size() * 2u);
+			std::memcpy(etb.data(), et.data(), etb.size());
+			std::vector<uint16_t> su_bits(K / 16u, static_cast<uint16_t>(0xA55Au ^ (e * 0x1111u)));
+			std::vector<uint16_t> sv_bits(R / 16u, static_cast<uint16_t>(0x3C3Cu ^ (e * 0x2222u)));
+			std::vector<uint8_t> sub(su_bits.size() * 2u), svb(sv_bits.size() * 2u);
+			std::memcpy(sub.data(), su_bits.data(), sub.size());
+			std::memcpy(svb.data(), sv_bits.data(), svb.size());
+			const std::string pfx = "model.layers.0.mlp.experts." + std::to_string(e) + ".up_proj";
+			ts.push_back(SfTensor{pfx + ".trellis", "I16",
+					      {K / 16u, R / 16u, exl3_tile_words_u16(halves)}, std::move(etb)});
+			ts.push_back(SfTensor{pfx + ".su", "I16", {K / 16u}, std::move(sub)});
+			ts.push_back(SfTensor{pfx + ".sv", "I16", {R / 16u}, std::move(svb)});
+			ts.push_back(SfTensor{pfx + ".mcg", "I32", {}, {0u, 0u, 0u, 0u}});
+		}
+
+		write_safetensors_file(td.path / "model.safetensors", ts);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0 && store != nullptr,
+		      "open 4D shared-suh + odd-offset + legacy stacked EXL3 store");
+
+		const TensorView *g4d = store->find_tensor("blk.0.ffn_gate_exps.weight");
+		CHECK(g4d != nullptr && g4d->format == WeightFormat::Exl3 && g4d->ndims == 3u,
+		      "4D pre-stacked switch_mlp gate_exps must resolve");
+		CHECK(g4d->bundle.planes[1].expert_stride == 0u,
+		      "shared [K] suh must have expert_stride == 0");
+		CHECK((reinterpret_cast<uintptr_t>(g4d->bundle.planes[0].data) & 1u) == 1u,
+		      "odd-offset mmap trellis pointer must be exercised");
+		CHECK(validate_weight_expert(g4d, K, R, E) == 0,
+		      "validate_weight_expert must accept odd-offset 4D shared-suh bundle");
+
+		std::vector<std::vector<uint8_t>> pscratch;
+		WeightBundle wb4d{};
+		CHECK(store->materialize_bundle(*g4d, pscratch, wb4d, &err) == 0,
+		      "materialize_bundle 4D shared-suh");
+		CHECK(pscratch.empty(), "modern 4D pre-stacked bundle must be zero-copy");
+
+		/* Direct slice_weight_expert_2d + 3D load_weight_f32 parity */
+		TensorView mat4d = *g4d;
+		mat4d.bundle = wb4d;
+		std::vector<float> full_f32;
+		CHECK(load_weight_f32(&mat4d, full_f32) == 0 && full_f32.size() == size_t(E) * R * K,
+		      "load_weight_f32 must decode 3D EXL3 expert tensor");
+		for (uint32_t e = 0u; e < E; e++) {
+			TensorView ex{};
+			CHECK(slice_weight_expert_2d(mat4d, e, 0u, R, ex) == 0,
+			      "slice_weight_expert_2d on shared-suh 4D bundle");
+			CHECK(ex.bundle.planes[1].data == wb4d.planes[1].data,
+			      "shared suh slice must reuse same plane pointer");
+			std::vector<float> row(K);
+			dequant_weight_row(ex.bundle, 17u, K, row.data());
+			const float *ref_row = full_f32.data() + (size_t(e) * R + 17u) * K;
+			float md = 0.0f;
+			for (uint32_t k = 0u; k < K; k++)
+				md = std::max(md, std::fabs(row[k] - ref_row[k]));
+			CHECK(md < 1e-6f, "slice_weight_expert_2d row must match 3D load_weight_f32");
+		}
+		TensorView bad_partial{};
+		CHECK(slice_weight_expert_2d(mat4d, 0u, 0u, 64u, bad_partial) == -ENOTSUP,
+		      "partial row slice on EXL3 expert must return -ENOTSUP");
+
+		/* Legacy su/sv per-expert stacked group */
+		const TensorView *u_leg = store->find_tensor("blk.0.ffn_up_exps.weight");
+		CHECK(u_leg != nullptr && u_leg->format == WeightFormat::Exl3 &&
+		      !u_leg->bundle.materialized,
+		      "legacy stacked per-expert up_exps must resolve");
+		std::vector<std::vector<uint8_t>> leg_scratch;
+		WeightBundle wb_leg{};
+		CHECK(store->materialize_bundle(*u_leg, leg_scratch, wb_leg, &err) == 0 &&
+		      wb_leg.materialized,
+		      "materialize_bundle legacy per-expert stacked group");
+		TensorView mat_leg = *u_leg;
+		mat_leg.bundle = wb_leg;
+		std::vector<float> leg_f32;
+		CHECK(load_weight_f32(&mat_leg, leg_f32) == 0 && leg_f32.size() == size_t(E) * R * K,
+		      "load_weight_f32 on legacy stacked EXL3 experts");
+	}
+
+	std::printf("[PASS] exl3_golden_tile_and_extra_paths (ExLlamaV3 4bpw mcg + 4D shared-suh + odd-offset + legacy stacked)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1378,6 +1529,7 @@ int main()
 	test_exl3_negative_rejections();
 	test_exl3_cpu_e2e_dense_parity();
 	test_exl3_cpu_e2e_qwen35_moe_parity();
+	test_exl3_golden_tile_and_extra_paths();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_exl3: %d FAILURES\n", g_fails);

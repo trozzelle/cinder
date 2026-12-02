@@ -60,9 +60,9 @@ public:
 
 /*
  * Auto-detects checkpoint container and quantization format (GGUF magic vs.
- * safetensors config.json / quantization_config) and opens the matching
- * ModelStore adapter. Returns -ENOTSUP for recognized but unsupported
- * safetensors quantization methods (e.g., exl3, awq, gptq).
+ * safetensors config.json / quantization_config.json) and opens the matching
+ * ModelStore adapter (GGUF, MLX Affine, FP8, or EXL3). Returns -ENOTSUP for
+ * recognized but unsupported safetensors quantization methods (e.g., exl2, awq, gptq).
  */
 int open_model_store(const std::string &path,
 		     std::unique_ptr<ModelStore> &out,
