@@ -25,6 +25,15 @@
  *      skewed routing, full and expert-split [exp_start, exp_end) slices and
  *      n_tokens in {1, 8, 16, 32} (+ {33, 65} on the skewed full-range scenario
  *      to force multi-tile experts).
+ *   4. End-to-end FullAttention prefill/decode parity on synthetic 1-layer qwen3 (ungated)
+ *      and qwen35 (q_proj output gate) checkpoints: head_dim in {64, 128, 256}, all nine
+ *      (kv_type_k, kv_type_v) in {F16, Q8_0, Q4_0}^2 pairs at head_dim = 128, GQA 4/2 and
+ *      8/1, single-shot n_tokens in {16, 64, 128}, multi-chunk 17 -> 33 -> 1 and
+ *      non-contiguous physical KV blocks (slot 0 / slot 1 interleave + reset).
+ *   5. End-to-end Gated DeltaNet parity on a synthetic 1-layer qwen35 LinearAttention
+ *      checkpoint (k_heads 2, v_heads 4, k_dim in {64, 128}, v_dim 128): multi-chunk +
+ *      decode carry-over (33 -> 65 -> 1), long chunks (256, 512) and fast / slow decay,
+ *      comparing logits and the recurrent conv1d + S state against CpuRefBackend.
  *
  * Error model: dot-product errors are measured componentwise against
  * cond = sum_k |w_k * x_k| (+ |bias|), so ceilings are data-scale independent
@@ -38,6 +47,9 @@
  * 512}; 5 warmup + 20 timed iterations (median), latency / TFLOP/s / GB/s and
  * speedup vs the Scalar path. A synthetic MoE layer (d_model=2048, d_ff_exp=1024,
  * 64 experts, top_k=8) is timed through the backend.
+ * 1-layer FullAttention (head_dim 128 / 256, 16 heads / 4 KV heads, cold pos = 0 and warm
+ * pos = 1024) and Gated DeltaNet (16 key / 32 value heads, 128 x 128) layers are timed the
+ * same way for n_tokens in {64, 128, 512}.
  *
  * Backends: Metal (MetalQuantRegistry + MetalBackend) and HIP (dlopen'd
  * libamdhip64 + r9700_ops.hsaco through HipQuantRegistry + HipBackend; no
@@ -80,6 +92,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -250,7 +263,7 @@ struct TempDir {
 /* -------------------------------------------------------------------------- */
 
 enum class Mode { Exact, Perf, Both };
-enum class FormatSel { All, Ggml, Mlx, Fp8, Moe };
+enum class FormatSel { All, Ggml, Mlx, Fp8, Moe, Attn, DeltaNet };
 
 struct Options {
 	bool        run_metal = true;
@@ -272,6 +285,8 @@ struct Options {
 	bool want_mlx() const { return format == FormatSel::All || format == FormatSel::Mlx; }
 	bool want_fp8() const { return format == FormatSel::All || format == FormatSel::Fp8; }
 	bool want_moe() const { return format == FormatSel::All || format == FormatSel::Moe; }
+	bool want_attn() const { return format == FormatSel::All || format == FormatSel::Attn; }
+	bool want_deltanet() const { return format == FormatSel::All || format == FormatSel::DeltaNet; }
 };
 
 void print_help(const char *prog)
@@ -290,9 +305,12 @@ void print_help(const char *prog)
 		"                                   'all' runs scalar plus every available matrix-core path and\n"
 		"                                   prints [SKIP] for unavailable ones; an explicitly requested\n"
 		"                                   unavailable path fails.\n"
-		"  --format <all|ggml|mlx|fp8|moe>  Weight formats / suites to run (default: all). ggml, mlx and\n"
+		"  --format <all|ggml|mlx|fp8|moe|attn|deltanet>\n"
+		"                                   Weight formats / suites to run (default: all). ggml, mlx and\n"
 		"                                   fp8 select the dense sweeps, lane probes and microbenchmarks\n"
-		"                                   of that format; moe selects the MoE suites.\n"
+		"                                   of that format; moe selects the MoE suites; attn and deltanet\n"
+		"                                   select the end-to-end FullAttention / Gated DeltaNet parity\n"
+		"                                   and microbenchmark suites.\n"
 		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB; default\n"
 		"                                   build/hip/libamdhip64.dylib)\n"
 		"  --hsaco <path>                   r9700_ops.hsaco (or CINDER_HSACO; default\n"
@@ -402,6 +420,10 @@ bool parse_args(int argc, char **argv, Options &o)
 				o.format = FormatSel::Fp8;
 			else if (v == "moe")
 				o.format = FormatSel::Moe;
+			else if (v == "attn")
+				o.format = FormatSel::Attn;
+			else if (v == "deltanet")
+				o.format = FormatSel::DeltaNet;
 			else
 				return bad("invalid --format", v);
 		} else if (a == "--hip-lib") {
@@ -3597,6 +3619,521 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 	}
 }
 
+/* -------------------------------------------------------------------------- */
+/* End-to-end FullAttention / Gated DeltaNet parity: GPU backend vs CpuRefBackend */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * One synthetic 1-layer checkpoint. Projection weights are Q8_0 so the matrix-core paths
+ * are exercised (F32 weights stay on the scalar path); norms, the tied embedding / LM head
+ * and the SSM scalars stay F32. Magnitudes keep the logits O(1).
+ */
+struct LayerSpec {
+	bool        linear = false; /* qwen35 LinearAttention layer (full_attention_interval = 2) */
+	bool        gated  = false; /* qwen35 FullAttention layer with the q_proj output gate */
+	uint32_t    D = 256u, FF = 256u, V = 64u, ctx = 256u;
+	uint32_t    NH = 4u, NKV = 2u, HD = 64u;
+	uint32_t    SKH = 2u, SVH = 4u, SKD = 64u, SVD = 128u, CONV_K = 4u;
+	float       ssm_a0 = -0.4f, ssm_a_step = -0.1f; /* ssm_a[h] = a0 + h * step (decay = exp(softplus(.) * a)) */
+	float       embed_amp = 0.05f;
+	float       head_amp  = 0.02f;  /* LM head: keeps |logit| ~ 1 so the absolute ceilings are meaningful */
+	float       res_scale = 0.1f;   /* attn_output / ssm_out gain: bounds how far KV-quantizer flips reach the logits */
+	uint32_t    sinn() const { return SVH * SVD; }
+	uint32_t    sqkv() const { return 2u * SKH * SKD + sinn(); }
+	const char *arch() const { return (linear || gated) ? "qwen35" : "qwen3"; }
+};
+
+bool emit_layer_gguf(const LayerSpec &s, uint64_t seed, const fs::path &path)
+{
+	SplitMix64 rng(seed);
+	GgufBuilder g;
+	const std::string a = s.arch();
+	const bool q35 = (a == "qwen35");
+	g.kv_string("general.architecture", a);
+	g.kv_u32(a + ".block_count", 1u);
+	g.kv_u32(a + ".embedding_length", s.D);
+	g.kv_u32(a + ".feed_forward_length", s.FF);
+	g.kv_u32(a + ".attention.head_count", s.NH);
+	g.kv_u32(a + ".attention.head_count_kv", s.NKV);
+	g.kv_u32(a + ".attention.key_length", s.HD);
+	g.kv_u32(a + ".rope.dimension_count", q35 ? s.HD / 2u : s.HD);
+	g.kv_u32(a + ".context_length", s.ctx);
+	g.kv_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+	g.kv_f32(a + ".rope.freq_base", 10000.0f);
+	if (q35) {
+		g.kv_u32(a + ".full_attention_interval", s.linear ? 2u : 1u);
+		g.kv_u32(a + ".ssm.conv_kernel", s.CONV_K);
+		g.kv_u32(a + ".ssm.state_size", s.SKD);
+		g.kv_u32(a + ".ssm.group_count", s.SKH);
+		g.kv_u32(a + ".ssm.time_step_rank", s.SVH);
+		g.kv_u32(a + ".ssm.inner_size", s.sinn());
+	}
+	g.kv_string("tokenizer.ggml.model", "gpt2");
+	std::vector<std::string> toks(s.V);
+	for (uint32_t i = 0u; i < s.V; i++)
+		toks[i] = "t" + std::to_string(i);
+	g.kv_str_array("tokenizer.ggml.tokens", toks);
+	g.kv_u32("tokenizer.ggml.eos_token_id", 1u);
+
+	auto rvec = [&](size_t n, float amp) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = rng.uniform(-amp, amp);
+		return v;
+	};
+	auto nvec = [&](size_t n) {
+		std::vector<float> v(n);
+		for (float &x : v)
+			x = rng.uniform(0.85f, 1.15f);
+		return v;
+	};
+	auto proj = [&](const std::string &name, uint32_t K, uint32_t rows, float gain = 1.0f) {
+		g.tensor(name, GgmlType::Q8_0, {K, rows},
+			 ggml_rows(GgmlType::Q8_0, K, rows, rng, gain / std::sqrt(static_cast<float>(K))));
+	};
+
+	const uint64_t D = s.D, V = s.V;
+	g.tensor_f32("token_embd.weight", {D, V}, rvec(static_cast<size_t>(D) * V, s.embed_amp));
+	g.tensor_f32("output_norm.weight", {D}, nvec(D));
+	g.tensor_f32("output.weight", {D, V}, rvec(static_cast<size_t>(D) * V, s.head_amp));
+	const std::string p = "blk.0.";
+	g.tensor_f32(p + "attn_norm.weight", {D}, nvec(D));
+	g.tensor_f32(p + (q35 ? "post_attention_norm.weight" : "ffn_norm.weight"), {D}, nvec(D));
+	if (s.linear) {
+		const uint64_t SQ = s.sqkv();
+		proj(p + "attn_qkv.weight", s.D, s.sqkv());
+		proj(p + "attn_gate.weight", s.D, s.sinn());
+		g.tensor_f32(p + "ssm_alpha.weight", {D, s.SVH}, rvec(static_cast<size_t>(D) * s.SVH, 0.08f));
+		g.tensor_f32(p + "ssm_beta.weight", {D, s.SVH}, rvec(static_cast<size_t>(D) * s.SVH, 0.08f));
+		std::vector<float> dtb(s.SVH), ssa(s.SVH);
+		for (uint32_t h = 0u; h < s.SVH; h++) {
+			dtb[h] = 0.05f * static_cast<float>(h + 1u);
+			ssa[h] = s.ssm_a0 + s.ssm_a_step * static_cast<float>(h);
+		}
+		g.tensor_f32(p + "ssm_dt.bias", {s.SVH}, dtb);
+		g.tensor_f32(p + "ssm_a", {s.SVH}, ssa);
+		g.tensor_f32(p + "ssm_conv1d.weight", {s.CONV_K, SQ}, rvec(static_cast<size_t>(s.CONV_K) * SQ, 0.2f));
+		g.tensor_f32(p + "ssm_norm.weight", {s.SVD}, nvec(s.SVD));
+		proj(p + "ssm_out.weight", s.sinn(), s.D, s.res_scale);
+	} else {
+		g.tensor_f32(p + "attn_q_norm.weight", {s.HD}, nvec(s.HD));
+		g.tensor_f32(p + "attn_k_norm.weight", {s.HD}, nvec(s.HD));
+		proj(p + "attn_q.weight", s.D, (s.gated ? 2u : 1u) * s.NH * s.HD);
+		proj(p + "attn_k.weight", s.D, s.NKV * s.HD);
+		proj(p + "attn_v.weight", s.D, s.NKV * s.HD);
+		proj(p + "attn_output.weight", s.NH * s.HD, s.D, s.res_scale);
+	}
+	proj(p + "ffn_gate.weight", s.D, s.FF);
+	proj(p + "ffn_up.weight", s.D, s.FF);
+	proj(p + "ffn_down.weight", s.FF, s.D);
+	return g.write(path);
+}
+
+/* The parsed config must describe the layer the case claims to test. */
+bool layer_cfg_matches(const LayerSpec &s, const ModelConfig &cfg)
+{
+	if (cfg.n_layers != 1u || cfg.vocab_size != s.V || cfg.d_model != s.D ||
+	    cfg.arch != ((std::strcmp(s.arch(), "qwen35") == 0) ? ArchKind::Qwen35 : ArchKind::Qwen3))
+		return false;
+	if (s.linear) {
+		return cfg.layer_kind(0u) == LayerKind::LinearAttention && cfg.ssm_key_heads == s.SKH &&
+		       cfg.ssm_val_heads == s.SVH && cfg.ssm_key_dim == s.SKD && cfg.ssm_val_dim == s.SVD;
+	}
+	return cfg.layer_kind(0u) == LayerKind::FullAttention && cfg.n_heads == s.NH && cfg.n_kv_heads == s.NKV &&
+	       cfg.head_dim == s.HD && cfg.has_attn_output_gate == s.gated;
+}
+
+/* One forward chunk: `slot` advances from `pos` by `n` tokens (n == 0: reset only). */
+struct SynthStep {
+	int      reset_slot = -1; /* >= 0: reset that slot before the chunk */
+	uint32_t slot = 0u, pos = 0u, n = 0u;
+};
+
+struct SynthSeq {
+	std::string            name;
+	std::vector<SynthStep> steps;
+};
+
+struct StepOut {
+	bool               valid = false;
+	std::vector<float> logits; /* [n, V] */
+	std::vector<float> state;  /* slot recurrent conv1d + S (FP32), LinearAttention only */
+};
+
+std::vector<int32_t> synth_tokens(uint32_t slot, uint32_t pos, uint32_t n, uint32_t V)
+{
+	std::vector<int32_t> t(n);
+	for (uint32_t i = 0u; i < n; i++) {
+		uint64_t h = (static_cast<uint64_t>(pos + i) + 1u) * 0x9E3779B97F4A7C15ull +
+			     (static_cast<uint64_t>(slot) + 1u) * 0xBF58476D1CE4E5B9ull;
+		h ^= h >> 29;
+		h *= 0x94D049BB133111EBull;
+		h ^= h >> 32;
+		t[i] = static_cast<int32_t>(h % V);
+	}
+	return t;
+}
+
+int synth_run(ComputeBackend &be, const ModelConfig &cfg, const SynthSeq &seq, uint32_t max_slots, bool want_state,
+	      std::vector<StepOut> &outs)
+{
+	for (uint32_t s = 0u; s < max_slots; s++)
+		be.reset_slot(s);
+	outs.assign(seq.steps.size(), StepOut{});
+	for (size_t i = 0u; i < seq.steps.size(); i++) {
+		const SynthStep &st = seq.steps[i];
+		if (st.reset_slot >= 0)
+			be.reset_slot(static_cast<uint32_t>(st.reset_slot));
+		if (st.n == 0u)
+			continue;
+		const std::vector<int32_t> toks = synth_tokens(st.slot, st.pos, st.n, cfg.vocab_size);
+		int rc = be.embed_tokens(toks.data(), st.n);
+		if (rc != 0)
+			return rc;
+		rc = be.run_layer_range_slot(0u, cfg.n_layers, st.slot, st.pos, st.n);
+		if (rc != 0)
+			return rc;
+		StepOut &o = outs[i];
+		o.logits.assign(static_cast<size_t>(st.n) * cfg.vocab_size, 0.0f);
+		rc = be.final_norm_and_lm_head(st.n, false, o.logits.data());
+		if (rc != 0)
+			return rc;
+		rc = be.sync();
+		if (rc != 0)
+			return rc;
+		if (want_state) {
+			StateSnapshot snap;
+			rc = be.capture_state_snapshot_slot(st.slot, st.pos + st.n, 0u, snap);
+			if (rc != 0)
+				return rc;
+			const size_t hdr = sizeof(StateSnapshotHeader);
+			if (snap.payload.size() <= hdr || ((snap.payload.size() - hdr) % sizeof(float)) != 0u)
+				return -EINVAL;
+			o.state.resize((snap.payload.size() - hdr) / sizeof(float));
+			std::memcpy(o.state.data(), snap.payload.data() + hdr, o.state.size() * sizeof(float));
+		}
+		o.valid = true;
+	}
+	return 0;
+}
+
+struct SynthAgg {
+	double   abs = 0.0, cos = 1.0, state_abs = 0.0, state_cos = 1.0, max_logit = 0.0, max_state = 0.0;
+	uint32_t compares = 0u, failures = 0u;
+};
+
+/* Compares every populated step against the CPU reference; returns the failed comparisons. */
+uint32_t synth_compare(const char *bn, const char *label, MatmulPath path, const SynthSeq &seq,
+		       const std::vector<StepOut> &ref, const std::vector<StepOut> &got, uint32_t V, SynthAgg &agg)
+{
+	const bool   scalar  = (path == MatmulPath::Scalar);
+	const double tol_abs = scalar ? 5e-3 : 2e-2;
+	const double tol_cos = scalar ? 0.99999 : 0.9999;
+	uint32_t     nfail   = 0u;
+	auto check = [&](const char *what, size_t step, const std::vector<float> &r, const std::vector<float> &x,
+			 uint32_t ntok, uint32_t width, double &w_abs, double &w_cos) {
+		agg.compares++;
+		if (r.size() != x.size() || r.size() != static_cast<size_t>(ntok) * width) {
+			nfail++;
+			rep_detail("%s %s %s path=%s seq '%s' step %zu: %s size mismatch (ref %zu, got %zu)", bn, label, what,
+				   matmul_path_name(path), seq.name.c_str(), step, what, r.size(), x.size());
+			return;
+		}
+		const LogitCmp lc = compare_logits(r, x, ntok, width);
+		w_abs = std::max(w_abs, lc.max_abs);
+		w_cos = std::min(w_cos, lc.cos_min);
+		if (!(lc.finite && lc.max_abs <= tol_abs && lc.cos_min >= tol_cos)) {
+			nfail++;
+			rep_detail("%s %s path=%s seq '%s' step %zu: %s %s max_abs=%.3e (ceil %.1e) at token %u, "
+				   "min cosine=%.7f (floor %.5f), |ref|max=%.3g",
+				   bn, label, matmul_path_name(path), seq.name.c_str(), step, what,
+				   lc.finite ? "mismatch:" : "NaN/Inf:", lc.max_abs, tol_abs, lc.worst_tok, lc.cos_min, tol_cos,
+				   lc.max_logit);
+		}
+	};
+	for (size_t i = 0u; i < seq.steps.size(); i++) {
+		if (!ref[i].valid)
+			continue;
+		const uint32_t n = seq.steps[i].n;
+		if (!got[i].valid) {
+			nfail++;
+			agg.compares++;
+			rep_detail("%s %s path=%s seq '%s' step %zu: GPU produced no output", bn, label, matmul_path_name(path),
+				   seq.name.c_str(), i);
+			continue;
+		}
+		check("logits", i, ref[i].logits, got[i].logits, n, V, agg.abs, agg.cos);
+		for (float f : ref[i].logits)
+			agg.max_logit = std::max(agg.max_logit, static_cast<double>(std::fabs(f)));
+		if (!ref[i].state.empty()) {
+			double smax = 0.0;
+			for (float f : ref[i].state)
+				smax = std::max(smax, static_cast<double>(std::fabs(f)));
+			agg.max_state = std::max(agg.max_state, smax);
+			if (smax == 0.0) { /* a zero snapshot would make the state comparison vacuous */
+				nfail++;
+				rep_detail("%s %s path=%s seq '%s' step %zu: reference recurrent state is all zeros", bn, label,
+					   matmul_path_name(path), seq.name.c_str(), i);
+			}
+			check("state", i, ref[i].state, got[i].state, 1u, static_cast<uint32_t>(ref[i].state.size()),
+			      agg.state_abs, agg.state_cos);
+		}
+	}
+	agg.failures += nfail;
+	return nfail;
+}
+
+/* Backend for one matmul path, or nullptr after reporting why it cannot run. */
+std::unique_ptr<ComputeBackend> make_path_backend(GpuBackendOps &be, const Options &opt, const PathPlan &pl,
+						  const char *what, std::set<std::string> &explicit_failed)
+{
+	auto gpu = be.make_backend();
+	if (!gpu) {
+		rep_fail("%s %s: backend creation failed", be.name(), what);
+		return nullptr;
+	}
+	const int prc = gpu->set_matmul_path(pl.path);
+	if (prc != 0) {
+		if (opt.path_given && !opt.path_all) {
+			if (explicit_failed.insert(matmul_path_name(pl.path)).second)
+				rep_fail("%s %s requested via --matmul-path but %s::set_matmul_path returned %d", be.name(),
+					 matmul_path_name(pl.path), be.name(), prc);
+		} else {
+			rep_skip("%s %s %s (backend set_matmul_path -> %d: not yet implemented)", be.name(),
+				 matmul_path_name(pl.path), what, prc);
+		}
+		return nullptr;
+	}
+	return gpu;
+}
+
+struct SynthCase {
+	std::string           label;
+	LayerSpec             spec;
+	KvPoolConfig          pool;
+	std::vector<SynthSeq> seqs;
+	bool                  want_state = false;
+};
+
+void run_synth_case(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans, const char *suite,
+		    const SynthCase &sc, uint64_t seed, std::set<std::string> &explicit_failed)
+{
+	TempDir td(std::string("synth_") + suite);
+	const fs::path path = td.path / "model.gguf";
+	if (!emit_layer_gguf(sc.spec, seed, path)) {
+		rep_fail("%s %s %s: failed to write synthetic checkpoint", be.name(), suite, sc.label.c_str());
+		return;
+	}
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	ModelConfig cfg{};
+	if (open_model_store(path.string(), store, &err) != 0 || !store || store->parse_model_config(cfg, &err) != 0) {
+		rep_fail("%s %s %s: cannot open synthetic checkpoint: %s", be.name(), suite, sc.label.c_str(), err.c_str());
+		return;
+	}
+	if (!layer_cfg_matches(sc.spec, cfg)) {
+		rep_fail("%s %s %s: parsed config does not describe the intended layer (arch=%s kind=%u gate=%d)", be.name(),
+			 suite, sc.label.c_str(), cfg.arch_name.c_str(), static_cast<unsigned>(cfg.layer_kind(0u)),
+			 cfg.has_attn_output_gate ? 1 : 0);
+		return;
+	}
+
+	auto cpu = create_cpu_backend();
+	if (!cpu || cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) != 0 ||
+	    cpu->alloc_state_paged(sc.pool) != 0) {
+		rep_fail("%s %s %s: CPU reference load failed", be.name(), suite, sc.label.c_str());
+		return;
+	}
+	std::vector<std::vector<StepOut>> ref(sc.seqs.size());
+	for (size_t i = 0u; i < sc.seqs.size(); i++) {
+		const int rc = synth_run(*cpu, cfg, sc.seqs[i], sc.pool.max_slots, sc.want_state, ref[i]);
+		if (rc != 0) {
+			rep_fail("%s %s %s seq '%s': CPU reference forward failed rc=%d", be.name(), suite, sc.label.c_str(),
+				 sc.seqs[i].name.c_str(), rc);
+			return;
+		}
+	}
+
+	for (const PathPlan &pl : plans) {
+		if (!pl.run)
+			continue;
+		auto gpu = make_path_backend(be, opt, pl, suite, explicit_failed);
+		if (!gpu)
+			continue;
+		if (gpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) != 0 || gpu->alloc_state_paged(sc.pool) != 0) {
+			rep_fail("%s %s %s path=%s: GPU load failed", be.name(), suite, sc.label.c_str(), matmul_path_name(pl.path));
+			continue;
+		}
+		SynthAgg agg;
+		uint32_t n_fail = 0u;
+		for (size_t i = 0u; i < sc.seqs.size(); i++) {
+			std::vector<StepOut> got;
+			const int rc = synth_run(*gpu, cfg, sc.seqs[i], sc.pool.max_slots, sc.want_state, got);
+			if (rc != 0) {
+				n_fail++;
+				rep_detail("%s %s %s path=%s seq '%s': forward failed rc=%d", be.name(), suite, sc.label.c_str(),
+					   matmul_path_name(pl.path), sc.seqs[i].name.c_str(), rc);
+				continue;
+			}
+			n_fail += synth_compare(be.name(), sc.label.c_str(), pl.path, sc.seqs[i], ref[i], got, cfg.vocab_size, agg);
+		}
+		if (n_fail == 0u) {
+			rep_pass("%s %-9s %-52s path=%-6s %zu seqs max_abs=%.2e min_cos=%.7f |logit|<=%.2f%s", be.name(), suite,
+				 sc.label.c_str(), matmul_path_name(pl.path), sc.seqs.size(), agg.abs, agg.cos, agg.max_logit,
+				 sc.want_state ? str_printf(" state{|s|<=%.2f max_abs=%.2e min_cos=%.7f}", agg.max_state, agg.state_abs, agg.state_cos).c_str() : "");
+		} else {
+			rep_fail("%s %-9s %-52s path=%-6s %u/%u comparisons FAILED", be.name(), suite, sc.label.c_str(),
+				 matmul_path_name(pl.path), n_fail, agg.compares);
+		}
+		JsonValue rec = JsonValue::make_object();
+		rec["backend"]    = be.name();
+		rec["suite"]      = std::string(suite) + "_e2e";
+		rec["kind"]       = sc.label;
+		rec["path"]       = matmul_path_name(pl.path);
+		rec["cases"]      = jint(static_cast<int64_t>(sc.seqs.size()));
+		rec["failures"]   = jint(n_fail);
+		rec["max_abs"]    = jnum(agg.abs);
+		rec["min_cosine"] = jnum(agg.cos);
+		if (sc.want_state) {
+			rec["state_max_abs"]    = jnum(agg.state_abs);
+			rec["state_min_cosine"] = jnum(agg.state_cos);
+		}
+		g_rep.exact.push_back(std::move(rec));
+	}
+}
+
+SynthSeq single_shot_seq(uint32_t n)
+{
+	SynthSeq q;
+	q.name = str_printf("single n=%u", n);
+	SynthStep st;
+	st.n = n;
+	q.steps.push_back(st);
+	return q;
+}
+
+SynthSeq chunk_seq(const char *name, std::initializer_list<uint32_t> ns)
+{
+	SynthSeq q;
+	q.name = name;
+	uint32_t pos = 0u;
+	for (uint32_t n : ns) {
+		SynthStep st;
+		st.pos = pos;
+		st.n   = n;
+		q.steps.push_back(st);
+		pos += n;
+	}
+	return q;
+}
+
+/* Slot 0 takes blocks [0, 2), slot 1 [2, 4); resetting slot 0 frees [0, 2), so slot 1's
+ * continuation (blocks 3 -> 4) lands on a recycled low block: a non-contiguous block table. */
+SynthSeq noncontiguous_seq()
+{
+	SynthSeq q;
+	q.name = "non-contiguous blocks 32|17,reset0,+33";
+	SynthStep a;
+	a.slot = 0u; a.pos = 0u; a.n = 32u;
+	SynthStep b;
+	b.slot = 1u; b.pos = 0u; b.n = 17u;
+	SynthStep r;
+	r.reset_slot = 0;
+	SynthStep c;
+	c.slot = 1u; c.pos = 17u; c.n = 33u;
+	q.steps = {a, b, r, c};
+	return q;
+}
+
+void run_attn_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	struct KvPair { KvCacheType k, v; };
+	static const KvPair kv_all[] = {
+		{KvCacheType::F16,  KvCacheType::F16},  {KvCacheType::F16,  KvCacheType::Q8_0}, {KvCacheType::F16,  KvCacheType::Q4_0},
+		{KvCacheType::Q8_0, KvCacheType::F16},  {KvCacheType::Q8_0, KvCacheType::Q8_0}, {KvCacheType::Q8_0, KvCacheType::Q4_0},
+		{KvCacheType::Q4_0, KvCacheType::F16},  {KvCacheType::Q4_0, KvCacheType::Q8_0}, {KvCacheType::Q4_0, KvCacheType::Q4_0},
+	};
+	static const KvPair kv_two[] = {
+		{KvCacheType::F16,  KvCacheType::F16},
+		{KvCacheType::Q8_0, KvCacheType::Q4_0},
+	};
+	struct Geometry {
+		uint32_t HD, NH, NKV;
+		bool     all_pairs;  /* all nine (K, V) pairs, else {(F16, F16), (Q8_0, Q4_0)} */
+		bool     noncontig;  /* also run the non-contiguous physical block scenario */
+	};
+	static const Geometry geoms[] = {
+		{64u,  4u, 2u, false, false},
+		{128u, 4u, 2u, true,  true},
+		{256u, 4u, 2u, false, false},
+		{128u, 8u, 1u, false, false}, /* GQA ratio 8 */
+	};
+	static const ArchKind archs[] = {ArchKind::Qwen3, ArchKind::Qwen35};
+
+	rep_info("%s attn e2e: 1-layer qwen3 (ungated) + qwen35 (output gate) vs CpuRefBackend", be.name());
+	std::set<std::string> explicit_failed;
+	uint64_t seed = 0xA77E0000ull;
+	for (const Geometry &gm : geoms) {
+		for (ArchKind arch : archs) {
+			const bool gated = (arch == ArchKind::Qwen35);
+			const KvPair *pairs = gm.all_pairs ? kv_all : kv_two;
+			const size_t  np    = gm.all_pairs ? std::size(kv_all) : std::size(kv_two);
+			for (size_t pi = 0u; pi < np; pi++) {
+				SynthCase sc;
+				sc.spec.gated = gated;
+				sc.spec.HD = gm.HD;
+				sc.spec.NH = gm.NH;
+				sc.spec.NKV = gm.NKV;
+				sc.spec.ctx = 256u;
+				sc.pool.max_seq_len = 256u;
+				sc.pool.max_slots   = 2u;
+				sc.pool.kv_type_k   = pairs[pi].k;
+				sc.pool.kv_type_v   = pairs[pi].v;
+				sc.label = str_printf("%s hd=%u nh/nkv=%u/%u k=%s v=%s", gated ? "qwen35" : "qwen3 ", gm.HD, gm.NH,
+						      gm.NKV, kv_cache_type_name(pairs[pi].k), kv_cache_type_name(pairs[pi].v));
+				for (uint32_t n : {16u, 64u, 128u})
+					sc.seqs.push_back(single_shot_seq(n));
+				sc.seqs.push_back(chunk_seq("multi-chunk 17->33->1", {17u, 33u, 1u}));
+				if (gm.noncontig)
+					sc.seqs.push_back(noncontiguous_seq());
+				run_synth_case(be, opt, plans, "attn", sc, seed++, explicit_failed);
+			}
+		}
+	}
+}
+
+void run_deltanet_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	struct Decay { const char *name; float a0, step; };
+	static const Decay decays[] = {{"fast", -3.0f, -0.25f}, {"slow", -0.02f, -0.01f}};
+	static const uint32_t k_dims[] = {64u, 128u};
+
+	rep_info("%s deltanet e2e: 1-layer qwen35 LinearAttention (logits + recurrent state) vs CpuRefBackend", be.name());
+	std::set<std::string> explicit_failed;
+	uint64_t seed = 0xDE17A000ull;
+	for (uint32_t kd : k_dims) {
+		for (const Decay &dc : decays) {
+			SynthCase sc;
+			sc.spec.linear = true;
+			sc.spec.SKH = 2u;
+			sc.spec.SVH = 4u;
+			sc.spec.SKD = kd;
+			sc.spec.SVD = 128u;
+			sc.spec.ssm_a0 = dc.a0;
+			sc.spec.ssm_a_step = dc.step;
+			sc.spec.ctx = 1024u;
+			sc.pool.max_seq_len = 1024u;
+			sc.pool.max_slots   = 1u;
+			sc.want_state = true;
+			sc.label = str_printf("qwen35 kh/vh=2/4 kd=%u vd=128 decay=%s", kd, dc.name);
+			sc.seqs.push_back(chunk_seq("multi-chunk+decode 33->65->1", {33u, 65u, 1u}));
+			sc.seqs.push_back(single_shot_seq(256u));
+			sc.seqs.push_back(single_shot_seq(512u));
+			run_synth_case(be, opt, plans, "deltanet", sc, seed++, explicit_failed);
+		}
+	}
+}
+
 } /* namespace */
 
 namespace {
@@ -3890,6 +4427,193 @@ void run_moe_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathP
 	}
 }
 
+/*
+ * 1-layer qwen3 FullAttention (16 heads / 4 KV heads, F16 KV) timed through the backend
+ * (embed + run_layer_range_slot + sync, wall clock). Cold = prefill at pos 0; warm = the same
+ * n tokens appended after 1024 resident tokens (cache pre-filled once, untimed).
+ */
+void run_attn_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	static const uint32_t hds[]  = {128u, 256u};
+	static const uint32_t ns[]   = {64u, 128u, 512u};
+	static const uint32_t poss[] = {0u, 1024u};
+	constexpr uint32_t kCtx = 2048u, kWarmChunk = 128u;
+	const std::vector<MatmulPath> order = perf_path_order(plans);
+	std::set<std::string> explicit_failed;
+
+	for (uint32_t hd : hds) {
+		LayerSpec s;
+		s.D = 2048u; s.FF = 256u; s.V = 64u; s.ctx = kCtx;
+		s.NH = 16u; s.NKV = 4u; s.HD = hd;
+		TempDir td("attn_perf");
+		const fs::path path = td.path / "attn_perf.gguf";
+		rep_info("%s attn perf: building synthetic qwen3 GGUF (d_model=%u heads=%u/%u head_dim=%u Q8_0)...", be.name(),
+			 s.D, s.NH, s.NKV, hd);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		ModelConfig cfg{};
+		if (!emit_layer_gguf(s, 0xA77E9E4Full + hd, path) || open_model_store(path.string(), store, &err) != 0 ||
+		    !store || store->parse_model_config(cfg, &err) != 0 || !layer_cfg_matches(s, cfg)) {
+			rep_fail("%s attn perf hd=%u: cannot build synthetic checkpoint: %s", be.name(), hd, err.c_str());
+			continue;
+		}
+		KvPoolConfig pool{};
+		pool.max_seq_len = kCtx;
+		pool.max_slots   = 1u;
+		std::map<std::tuple<uint32_t, uint32_t>, double> base_ms; /* (pos, n) -> scalar median */
+
+		for (MatmulPath mp : order) {
+			PathPlan pl;
+			pl.path = mp;
+			pl.run  = true;
+			auto gpu = make_path_backend(be, opt, pl, "attn perf", explicit_failed);
+			if (!gpu)
+				continue;
+			if (gpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) != 0 || gpu->alloc_state_paged(pool) != 0) {
+				rep_fail("%s attn perf hd=%u path=%s: backend load failed", be.name(), hd, matmul_path_name(mp));
+				continue;
+			}
+			for (uint32_t pos : poss) {
+				bool prefilled = true;
+				for (uint32_t off = 0u; off < pos && prefilled; off += kWarmChunk) {
+					const std::vector<int32_t> t = synth_tokens(0u, off, kWarmChunk, s.V);
+					prefilled = gpu->embed_tokens(t.data(), kWarmChunk) == 0 &&
+						    gpu->run_layer_range_slot(0u, cfg.n_layers, 0u, off, kWarmChunk) == 0 &&
+						    gpu->sync() == 0;
+				}
+				if (!prefilled) {
+					rep_fail("%s attn perf hd=%u path=%s: warm-cache prefill failed", be.name(), hd,
+						 matmul_path_name(mp));
+					continue;
+				}
+				for (uint32_t n : ns) {
+					const std::vector<int32_t> toks = synth_tokens(0u, pos, n, s.V);
+					const TimeStat ts = time_runs([&](double &ms) {
+						if (gpu->embed_tokens(toks.data(), n) != 0 || gpu->sync() != 0)
+							return false;
+						const double t0 = now_ms();
+						if (gpu->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, n) != 0 || gpu->sync() != 0)
+							return false;
+						ms = now_ms() - t0;
+						return true;
+					});
+					if (!ts.ok) {
+						rep_fail("%s attn perf hd=%u pos=%u n=%u path=%s: forward failed", be.name(), hd, pos, n,
+							 matmul_path_name(mp));
+						continue;
+					}
+					const auto key = std::make_tuple(pos, n);
+					if (mp == MatmulPath::Scalar)
+						base_ms[key] = ts.median_ms;
+					const double speed = base_ms.count(key) ? base_ms[key] / ts.median_ms : 0.0;
+					const double tps   = n / (ts.median_ms * 1e-3);
+					rep_perf("%s %-8s head_dim=%-3u heads=%u/%u %-4s pos=%-4u n=%-3u path=%-6s %9.4f ms %10.1f tok/s  speedup %5.2fx  (n=%u)",
+						 be.name(), "ATTN", hd, s.NH, s.NKV, pos == 0u ? "cold" : "warm", pos, n,
+						 matmul_path_name(mp), ts.median_ms, tps, speed, ts.iters);
+					JsonValue rec = JsonValue::make_object();
+					rec["backend"]   = be.name();
+					rec["suite"]     = "attn";
+					rec["head_dim"]  = jint(hd);
+					rec["n_heads"]   = jint(s.NH);
+					rec["n_kv_heads"] = jint(s.NKV);
+					rec["pos"]       = jint(pos);
+					rec["n_tokens"]  = jint(n);
+					rec["path"]      = matmul_path_name(mp);
+					rec["ms_median"] = jnum(ts.median_ms);
+					rec["ms_min"]    = jnum(ts.min_ms);
+					rec["iters"]     = jint(ts.iters);
+					rec["tok_per_s"] = jnum(tps);
+					rec["speedup_vs_scalar"] = jnum(speed);
+					g_rep.perf.push_back(std::move(rec));
+				}
+			}
+		}
+	}
+}
+
+/* 1-layer qwen35 Gated DeltaNet (16 key / 32 value heads, 128 x 128) prefill at pos 0 from a reset state. */
+void run_deltanet_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	static const uint32_t ns[] = {64u, 128u, 512u};
+	constexpr uint32_t kCtx = 1024u;
+	const std::vector<MatmulPath> order = perf_path_order(plans);
+	std::set<std::string> explicit_failed;
+
+	LayerSpec s;
+	s.linear = true;
+	s.D = 2048u; s.FF = 256u; s.V = 64u; s.ctx = kCtx;
+	s.SKH = 16u; s.SVH = 32u; s.SKD = 128u; s.SVD = 128u;
+	s.ssm_a0 = -0.4f; s.ssm_a_step = -0.02f;
+	TempDir td("deltanet_perf");
+	const fs::path path = td.path / "deltanet_perf.gguf";
+	rep_info("%s deltanet perf: building synthetic qwen35 GGUF (d_model=%u k_heads=%u v_heads=%u k_dim=%u v_dim=%u Q8_0)...",
+		 be.name(), s.D, s.SKH, s.SVH, s.SKD, s.SVD);
+	std::unique_ptr<ModelStore> store;
+	std::string err;
+	ModelConfig cfg{};
+	if (!emit_layer_gguf(s, 0xDE17A9E4ull, path) || open_model_store(path.string(), store, &err) != 0 || !store ||
+	    store->parse_model_config(cfg, &err) != 0 || !layer_cfg_matches(s, cfg)) {
+		rep_fail("%s deltanet perf: cannot build synthetic checkpoint: %s", be.name(), err.c_str());
+		return;
+	}
+	KvPoolConfig pool{};
+	pool.max_seq_len = kCtx;
+	pool.max_slots   = 1u;
+	std::map<uint32_t, double> base_ms;
+
+	for (MatmulPath mp : order) {
+		PathPlan pl;
+		pl.path = mp;
+		pl.run  = true;
+		auto gpu = make_path_backend(be, opt, pl, "deltanet perf", explicit_failed);
+		if (!gpu)
+			continue;
+		if (gpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) != 0 || gpu->alloc_state_paged(pool) != 0) {
+			rep_fail("%s deltanet perf path=%s: backend load failed", be.name(), matmul_path_name(mp));
+			continue;
+		}
+		for (uint32_t n : ns) {
+			const std::vector<int32_t> toks = synth_tokens(0u, 0u, n, s.V);
+			const TimeStat ts = time_runs([&](double &ms) {
+				gpu->reset_state();
+				if (gpu->embed_tokens(toks.data(), n) != 0 || gpu->sync() != 0)
+					return false;
+				const double t0 = now_ms();
+				if (gpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, n) != 0 || gpu->sync() != 0)
+					return false;
+				ms = now_ms() - t0;
+				return true;
+			});
+			if (!ts.ok) {
+				rep_fail("%s deltanet perf n=%u path=%s: forward failed", be.name(), n, matmul_path_name(mp));
+				continue;
+			}
+			if (mp == MatmulPath::Scalar)
+				base_ms[n] = ts.median_ms;
+			const double speed = base_ms.count(n) ? base_ms[n] / ts.median_ms : 0.0;
+			const double tps   = n / (ts.median_ms * 1e-3);
+			rep_perf("%s %-8s k_heads=%u v_heads=%u k_dim=%u v_dim=%u n=%-3u path=%-6s %9.4f ms %10.1f tok/s  speedup %5.2fx  (n=%u)",
+				 be.name(), "DELTANET", s.SKH, s.SVH, s.SKD, s.SVD, n, matmul_path_name(mp), ts.median_ms, tps,
+				 speed, ts.iters);
+			JsonValue rec = JsonValue::make_object();
+			rec["backend"]   = be.name();
+			rec["suite"]     = "deltanet";
+			rec["k_heads"]   = jint(s.SKH);
+			rec["v_heads"]   = jint(s.SVH);
+			rec["k_dim"]     = jint(s.SKD);
+			rec["v_dim"]     = jint(s.SVD);
+			rec["n_tokens"]  = jint(n);
+			rec["path"]      = matmul_path_name(mp);
+			rec["ms_median"] = jnum(ts.median_ms);
+			rec["ms_min"]    = jnum(ts.min_ms);
+			rec["iters"]     = jint(ts.iters);
+			rec["tok_per_s"] = jnum(tps);
+			rec["speedup_vs_scalar"] = jnum(speed);
+			g_rep.perf.push_back(std::move(rec));
+		}
+	}
+}
+
 } /* namespace */
 
 namespace {
@@ -3913,6 +4637,8 @@ const char *format_name(FormatSel f)
 	case FormatSel::Mlx:  return "mlx";
 	case FormatSel::Fp8:  return "fp8";
 	case FormatSel::Moe:  return "moe";
+	case FormatSel::Attn:     return "attn";
+	case FormatSel::DeltaNet: return "deltanet";
 	}
 	return "?";
 }
@@ -3951,15 +4677,24 @@ void run_backend_suites(GpuBackendOps &be, const Options &opt)
 				run_dense_exact(be, opt, plans);
 			if (opt.want_moe())
 				run_moe_e2e(be, opt, plans);
+			if (opt.want_attn())
+				run_attn_e2e(be, opt, plans);
+			if (opt.want_deltanet())
+				run_deltanet_e2e(be, opt, plans);
 		}
 	}
 	if (opt.run_perf()) {
 		bool perr = false;
 		const std::vector<PathPlan> plans = plan_paths(be, opt, true, perr);
 		if (any_path_runs(plans)) {
-			run_dense_perf(be, opt, plans);
+			if (opt.want_ggml() || opt.want_mlx() || opt.want_fp8())
+				run_dense_perf(be, opt, plans);
 			if (opt.want_moe())
 				run_moe_perf(be, opt, plans);
+			if (opt.want_attn())
+				run_attn_perf(be, opt, plans);
+			if (opt.want_deltanet())
+				run_deltanet_perf(be, opt, plans);
 		}
 	}
 }
