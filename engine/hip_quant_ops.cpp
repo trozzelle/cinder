@@ -508,7 +508,7 @@ int ggml_launch_moe_grouped_gate_up(const void *state,
 		return -EINVAL;
 	if (!ggml_type_is_pure(gate.type) || !ggml_type_is_pure(u_ref.type))
 		return -ENOTSUP;
-	/* Mixed gate / up types have no grouped kernel: the caller falls back to per-token MoE. */
+	/* Mixed gate / up types have no grouped kernel; ggml_supports_grouped_moe_layer vetoes such layers first. */
 	if (gate.type != u_ref.type)
 		return -ENOTSUP;
 	const int     ti = ggml_type_index(gate.type);
@@ -1091,7 +1091,7 @@ int mlx_launch_moe_grouped_gate_up(const void *state,
 	    !mlx_planes_valid(u_ref.n_planes, u_ref.bits, u_ref.group_size, d_model, req_rows,
 			      u_ref.plane_dtypes, u_ref.row_bytes, u_ref.expert_stride))
 		return -EINVAL;
-	/* Mixed (bits, group_size) gate / up pairs have no grouped kernel: the caller falls back to per-token MoE. */
+	/* Mixed (bits, group_size) gate / up pairs have no grouped kernel; mlx_supports_grouped_moe_layer vetoes such layers first. */
 	if (gate.bits != u_ref.bits || gate.group_size != u_ref.group_size)
 		return -ENOTSUP;
 	const int     v  = mlx_variant_index(gate.bits, gate.group_size);

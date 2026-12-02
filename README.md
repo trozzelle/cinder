@@ -97,7 +97,7 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
 ```
 
-`cinder infer` and `cinder serve` support paged KV cache configuration via `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing). Single-device `single-metal` and `single-cpu` modes run without `cinderd`; HIP/hybrid modes fail fast with remediation if `cinderd` is stopped.
+`cinder infer` and `cinder serve` support paged KV cache configuration via `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing), as well as matrix-core GEMM path selection via `--matmul-path <auto|scalar|wmma|mpp>` (Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerators, R9700 `gfx1201` Wave32 WMMA including native FP8×FP8, and zero-sync token-grouped MoE prefill). Single-device `single-metal` and `single-cpu` modes run without `cinderd`; HIP/hybrid modes fail fast with remediation if `cinderd` is stopped.
 
 ### 4. Serve OpenAI-Compatible Requests (`cinder serve`)
 
@@ -201,6 +201,8 @@ make lib-cinder     # One-time: build upstream host-mode amdgpu/amdkfd archive
 make all            # Build cinder CLI, cinderd, cinder-stat, engine, serve, and offline tests
 make hip            # Build native macOS HIP 7 runtime (libamdhip64.dylib) + ROCm sysroot
 make engine-hsaco   # Compile R9700 gfx1201 inference kernels (build/engine/r9700_ops.hsaco)
+make exact-gate     # Layer 2 kernel exactness gate across scalar / WMMA / Metal 4 MPP paths
+make perf-gate      # Layer 2 dense & grouped-MoE kernel microbenchmark (TFLOP/s & speedups)
 make test-asan      # Format seam checks + full ASan/UBSan offline test suite
 make test-cinder-install  # Offline staging, otool -L relocatability, and dist archive checks
 make install        # Stage into relocatable prefix (PREFIX=..., EXTRA=..., NO_HIP=1)

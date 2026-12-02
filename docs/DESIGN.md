@@ -132,7 +132,7 @@ To share activations, tokens, and KV/recurrent state between Apple Silicon Metal
 
 ## 6. Dual-GPU Inference Engine (`engine/`)
 
-The inference stack compiles into `build/cinder-infer` (CLI), `build/cinder-serve` (OpenAI HTTP/SSE server), `build/engine/metal_ops.metallib` (Metal 4 MSL), and `build/engine/r9700_ops.hsaco` (R9700 `gfx1201` HIP 7).
+The inference stack compiles into `build/cinder-infer` (CLI), `build/cinder-serve` (OpenAI HTTP/SSE server), `build/engine/metal_ops.metallib` (Metal 3.1 MSL), `build/engine/metal4_ops.metallib` (Metal 4 `mpp::tensor_ops::matmul2d` companion library for Apple Silicon Neural Accelerators), and `build/engine/r9700_ops.hsaco` (R9700 `gfx1201` HIP 7).
 
 ### 6.1 Weight Loading & Format Encapsulation
 
@@ -143,14 +143,15 @@ Weight loading and quantized dispatch follow the binding contract in [docs/adr/0
 - **`ModelWeightManifest` (`engine/model_weight_manifest.{h,cpp}`):** Zero-copy semantic resolver between `ModelStore` and backends handling tensor alias resolution, fused-vs-split layouts, shape/type invariants, and derived layer/MTP metadata.
 - **Per-Backend Quant Registries & Modular Kernels:**
   - CPU: `QuantCpuOps` (`engine/quant_format.{h,cpp}`)
-  - Metal 4: `MetalQuantOps` / `MetalQuantRegistry` (`engine/metal_quant_ops.{h,mm}`) + `engine/kernels/{metal_common,quant_ggml,quant_mlx,quant_fp8}.metal`
-  - R9700 HIP 7: `HipQuantOps` / `HipQuantRegistry` + `HipQuantDeviceOps` (`engine/hip_quant_ops.{h,cpp}`) + `engine/kernels/{hip_common,quant_ggml,quant_mlx,quant_fp8}.hip`
+  - Metal 3.1 / Metal 4: `MetalQuantOps` / `MetalQuantRegistry` (`engine/metal_quant_ops.{h,mm}`) + `engine/kernels/{metal_common,metal_mma,quant_ggml,quant_mlx,quant_fp8}.metal` + Metal 4 companion `engine/kernels/metal4_{ops,mpp,quant_ggml,quant_mlx,quant_fp8}.metal`
+  - R9700 HIP 7: `HipQuantOps` / `HipQuantRegistry` + `HipQuantDeviceOps` (`engine/hip_quant_ops.{h,cpp}`) + `engine/kernels/{hip_common,hip_wmma,quant_ggml,quant_mlx,quant_fp8}.hip`
 
 ### 6.2 Symmetric Backends & State Management
 
 - **`ComputeBackend` (`engine/backend.h`):** Implemented symmetrically by `CpuRefBackend` (FP32 reference oracle), `MetalBackend` (Metal 4 MSL, single `MTLCommandBuffer` per layer range), and `HipBackend` (`dlopen` `libamdhip64.dylib` + `r9700_ops.hsaco`, async `hipStreamNonBlocking`, zero PCIe atomics).
 - **`KvBlockPool` (`engine/kv_block_pool.{h,cpp}`):** Paged KV allocator (`block_size = 16`, head-major `[num_blocks, n_kv_heads, 16, row_bytes]`) supporting independent `F16`/`Q8_0`/`Q4_0` K/V quantization, content-addressed SplitMix64 immutable full-block CoW prefix sharing with exact 16-token verification, O(1) warm-block LRU eviction, atomic multi-slot batch reservation (`-ENOSPC` with zero partial mutation), and dirty block-table ranges for minimal GPU sync.
 - **`BackendStateCoordinator` (`engine/backend_state_coordinator.{h,cpp}`):** Owns `KvBlockPool` lifecycle, CoW write-guards, `StateSnapshot` v2 framing, and `PrefillDecode` layer-state export/import above the `DeviceStateAdapter` seam using single-batch device transfers.
+- **Hardware Matrix-Core GEMM & Token-Grouped MoE Prefill (`--matmul-path auto|scalar|wmma|mpp`):** Prefill-sized matmuls (`n_tokens >= kWmmaMinTokens`) across all 11 GGUF types, all 6 MLX Affine variants, and `Fp8Block2D` dispatch to Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d`, or R9700 `gfx1201` Wave32 `v_wmma_f32_16x16x16_{f16,bf16,fp8_fp8}` (including native 2×-rate FP8×FP8 WMMA for block-scaled FP8; `GgmlType::F32` stays on exact FP32 scalar to preserve MoE router precision). MoE prefill uses zero-sync, atomic-free token grouping (`engine/moe_grouping.h`, indirect dispatch on Metal and tile-bounded grids on HIP). Verified by the Layer 2 exactness and microbenchmark harness (`tests/test_engine_kernel_gate.mm`, `make exact-gate`, `make perf-gate`).
 - **Adaptive Split-K FlashDecoding:** Single-pass `gqa_attention_paged` handles short sequences (`< 512`), while long contexts (`>= 512`) automatically dispatch 2-pass Split-K FlashDecoding (`gqa_attention_paged_splitk` + `gqa_splitk_reduce`) across both Metal 4 and R9700 `gfx1201`.
 - **`PrefixCache` (`engine/prefix_cache.{h,cpp}`):** Bounded LRU host-RAM cache of serialized v2 `StateSnapshot`s (KV + Gated DeltaNet + PLE + QSA + MTP state, `0`-byte DART pressure) paired with in-VRAM CoW block pinning (`skip_kv_blocks`) to avoid redundant H2D KV copies.
 
@@ -186,6 +187,8 @@ Weight loading and quantized dispatch follow the binding contract in [docs/adr/0
 ├── share/cinder/
 │   ├── VERSION                           # Installed version string
 │   ├── install.json                      # Tracked runtimes, owned files, and optional source_root
+│   ├── metal_ops.metallib                # Precompiled Metal 3.1 inference kernels
+│   ├── metal4_ops.metallib               # Precompiled Metal 4 MPP companion kernels
 │   ├── r9700_ops.hsaco                   # Precompiled gfx1201 inference kernels
 │   └── rocm-sysroot/opt/rocm-7.0.0/      # Device headers, bitcode, and hipcc shim (`cinder hipcc`)
 └── share/vulkan/icd.d/radeon_icd.json    # Relocatable ICD (`../../../lib/libvulkan_radeon.dylib`)
