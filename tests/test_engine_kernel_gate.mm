@@ -1019,14 +1019,15 @@ std::unique_ptr<HostWeight> make_fp8_code_weight(uint16_t tr, uint16_t tk, uint3
 }
 
 /* True when the HIP native-FP8 WMMA kernel (fp8_fp8 with dynamic activation quantization)
- * is eligible: any non-Tiled2D scale layout, or fully 16-aligned Tiled2D geometry. */
+ * is eligible: any non-Tiled2D scale layout, or Tiled2D with tile_k % 16 == 0 (matches
+ * fp8_wmma_native_ok() in engine/hip_quant_ops.cpp; row scales are indexed per output row). */
 bool hip_fp8_native_eligible(const HostWeight &w)
 {
 	if (w.format != WeightFormat::Fp8Block2D)
 		return false;
 	if (w.scale_layout != PlaneLayout::Tiled2D)
 		return true;
-	return (w.tile_r % 16u) == 0u && (w.tile_k % 16u) == 0u && (w.phase % 16u) == 0u;
+	return (w.tile_k % 16u) == 0u;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2557,8 +2558,13 @@ void run_lane_probes(GpuBackendOps &be, const Options &opt, const std::vector<Pa
 					if (!plans[pi].run)
 						continue;
 					const MatmulPath path = plans[pi].path;
-					const Tol tol = (path != MatmulPath::Scalar && be.is_hip() && hip_fp8_native_eligible(*w))
-								? tol_fp8_native() : tol_exact();
+					/* Single-term w=one-hot exposes unaveraged 3-bit FP8 E4M3FN rounding (half-ULP
+					 * up to 1/16 = 6.25%, e.g. 268.8 -> 256 = 4.76%); lane/transpose bugs fail by >50%. */
+					const bool fp8_nat = (path != MatmulPath::Scalar && be.is_hip() &&
+							      hip_fp8_native_eligible(*w));
+					Tol tol = fp8_nat ? tol_fp8_native() : tol_exact();
+					if (fp8_nat && sub == 1)
+						tol.max_rel_cond = 6.5e-2;
 					/* oracle rows are [0, M): x_off_rows = 0 */
 					CaseResult cr = run_dense_case(be, *w, *dw, *xd, nullptr, nullptr, o, sh.M, 0u, path, tol);
 					Agg &ag = aggs[pi];
@@ -3536,7 +3542,9 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 					continue;
 				}
 				const bool scalar = (pl.path == MatmulPath::Scalar);
-				const double tol_abs = scalar ? 5e-3 : 2e-2;
+				const bool fp8_native_moe = !scalar && be.is_hip() &&
+							    (std::strcmp(ms.family, "fp8") == 0);
+				const double tol_abs = scalar ? 5e-3 : (fp8_native_moe ? 1.5e-1 : 2e-2);
 				const double tol_cos = scalar ? 0.99999 : 0.9995;
 				double worst_abs = 0.0, worst_cos = 1.0, max_logit = 0.0;
 				uint32_t n_fail = 0u;

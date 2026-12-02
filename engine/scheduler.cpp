@@ -228,8 +228,8 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
 		constexpr uint32_t kGroupedMoeMaxExperts = 512u;
 		constexpr uint32_t kGroupedMoeTileRows   = 64u;
-		if (opts.matmul_path != MatmulPath::Scalar && cfg.n_experts <= kGroupedMoeMaxExperts) {
-			const uint32_t n_local = cfg.n_experts;
+		if (opts.matmul_path != MatmulPath::Scalar) {
+			const uint32_t n_local = std::min(cfg.n_experts, kGroupedMoeMaxExperts);
 			const uint32_t cap32   = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
 			bytes += cap * top_k * (4ull * d + 8ull);
 			bytes += static_cast<uint64_t>(moe_max_group_tiles(cap32, static_cast<uint32_t>(top_k),
