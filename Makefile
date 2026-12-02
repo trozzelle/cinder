@@ -124,9 +124,9 @@ CLI_CORE_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_doctor.o \
 	$(CLI_OBJ_DIR)/cinder_hipcc.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve radv llama-vulkan loom-serve clean
 
-all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
+all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
 
 lib-cinder:
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
@@ -155,6 +155,14 @@ test-cinder-cli: build/test_cinder_cli
 	./build/test_cinder_cli
 test-cinder-models-chat: build/test_cinder_models_chat
 	./build/test_cinder_models_chat
+test-cinder-service-runtime: build/test_cinder_service_runtime
+	./build/test_cinder_service_runtime
+test-cinder-install:
+	bash tests/test_cinder_install.sh
+install:
+	bash scripts/install-prefix.sh $(if $(PREFIX),--prefix "$(PREFIX)") $(if $(BIN_DIR),--bin-dir "$(BIN_DIR)") $(if $(EXTRA),--extra "$(EXTRA)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(NO_SYMLINK),--no-symlink) $(if $(VERSION),--version "$(VERSION)")
+dist:
+	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(EXTRA),--extra "$(EXTRA)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
 test-wire: build/test_cinder_wire
 	./build/test_cinder_wire
 test-bar-trap: build/test_cinder_bar_trap
@@ -246,6 +254,10 @@ test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o
 		src/cli/cinder_models.cpp src/cli/cinder_chat.cpp engine/json.cpp build/asan/cinder_wire_asan.o \
 		-lpthread -o build/asan/test_cinder_models_chat
 	./build/asan/test_cinder_models_chat
+		-Isrc -Iengine tests/test_cinder_service_runtime.cpp src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp \
+		src/cli/cinder_service.cpp src/cli/cinder_runtime.cpp engine/json.cpp build/asan/cinder_wire_asan.o \
+		-lpthread -o build/asan/test_cinder_service_runtime
+	./build/asan/test_cinder_service_runtime
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
@@ -780,6 +792,9 @@ build/test_cinder_cli: tests/test_cinder_cli.cpp $(CLI_CORE_OBJS) $(ENGINE_OBJ_D
 build/test_cinder_models_chat: tests/test_cinder_models_chat.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_chat.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) tests/test_cinder_models_chat.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_models.o $(CLI_OBJ_DIR)/cinder_chat.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o -lpthread -o $@
+build/test_cinder_service_runtime: tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_runtime.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o
+	@mkdir -p build
+	$(CXX) $(CLI_CXXFLAGS) tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_runtime.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
 clean:

@@ -1,0 +1,31 @@
+class Cinder < Formula
+  desc "Zero-SIP userspace AMD RDNA 4 runtime and dual-GPU Metal 4 + R9700 LLM engine for macOS"
+  homepage "https://github.com/trozzelle/cinder"
+  url "https://github.com/trozzelle/cinder/releases/download/v@VERSION@/cinder-@VERSION@-macos-arm64.tar.gz"
+  sha256 "@MACOS_ARM64_SHA256@"
+  version "@VERSION@"
+  license "MIT"
+
+  depends_on :macos
+  depends_on arch: :arm64
+
+  def install
+    libexec.install Dir["*"]
+    bin.install_symlink libexec/"bin/cinder" => "cinder"
+  end
+
+  def caveats
+    <<~EOS
+      Cinder uses unmodified Apple-signed TinyGPU.app for zero-SIP Thunderbolt 5 GPU access.
+      Verify your environment and eGPU readiness with:
+        cinder doctor
+
+      To run cinderd automatically at login:
+        cinder service install
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/cinder --version")
+  end
+end
