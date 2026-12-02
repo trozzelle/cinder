@@ -49,7 +49,7 @@ struct QuantCpuOps {
 			 uint64_t ne0) = nullptr;
 };
 
-/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine). */
+/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D). */
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
 
 /*
@@ -57,6 +57,9 @@ const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
  * returns -EINVAL on incomplete ops, -EEXIST if already registered, -ENOSPC if full).
  */
 int register_quant_cpu_ops(const QuantCpuOps *ops);
+
+/* Bit-exact IEEE/OCP FP8 E4M3FN -> FP32 scalar decoder (bias 7, max ±448, 0x7F/0xFF NaN). */
+float fp8_e4m3fn_to_f32(uint8_t b);
 
 /*
  * Return a populated WeightBundle for `tv`. If `tv.bundle.n_planes > 0`,
