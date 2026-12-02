@@ -83,7 +83,8 @@ int weight_plane_row_slice_span(const WeightPlane &pl,
 				uint64_t row_off,
 				uint64_t n_rows,
 				size_t &out_byte_off,
-				size_t &out_byte_len);
+				size_t &out_byte_len,
+				uint16_t *out_row_phase = nullptr);
 
 int weight_plane_expert_slice_span(const WeightPlane &pl,
 				   uint64_t rows,

@@ -963,10 +963,14 @@ int weight_plane_byte_span(const WeightPlane &pl,
 	}
 
 	case PlaneLayout::Tiled2D: {
-		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u)
+		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u ||
+		    pl.tile_row_phase >= pl.tile_r)
 			return -EINVAL;
 		const uint64_t tr = static_cast<uint64_t>(pl.tile_r);
-		const uint64_t tile_rows = (rows / tr) + ((rows % tr) != 0u ? 1u : 0u);
+		uint64_t eff_rows = 0u;
+		if (!checked_add_u64(static_cast<uint64_t>(pl.tile_row_phase), rows, eff_rows))
+			return -EINVAL;
+		const uint64_t tile_rows = (eff_rows / tr) + ((eff_rows % tr) != 0u ? 1u : 0u);
 		uint64_t bytes = 0u;
 		if (tile_rows == 0u ||
 		    !checked_mul_u64(tile_rows, static_cast<uint64_t>(pl.row_bytes), bytes) ||
@@ -998,10 +1002,13 @@ int weight_plane_row_slice_span(const WeightPlane &pl,
 				uint64_t row_off,
 				uint64_t n_rows,
 				size_t &out_byte_off,
-				size_t &out_byte_len)
+				size_t &out_byte_len,
+				uint16_t *out_row_phase)
 {
 	out_byte_off = 0u;
 	out_byte_len = 0u;
+	if (out_row_phase)
+		*out_row_phase = 0u;
 	if (total_rows == 0u || n_rows == 0u || row_off > total_rows || n_rows > total_rows - row_off)
 		return -EINVAL;
 
@@ -1026,15 +1033,30 @@ int weight_plane_row_slice_span(const WeightPlane &pl,
 	}
 
 	case PlaneLayout::Tiled2D: {
-		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u)
+		if (pl.tile_r == 0u || pl.tile_k == 0u || pl.row_bytes == 0u ||
+		    pl.tile_row_phase >= pl.tile_r)
 			return -EINVAL;
 		const uint64_t tr = static_cast<uint64_t>(pl.tile_r);
-		if ((row_off % tr) != 0u)
-			return -EINVAL;
-		if ((n_rows % tr) != 0u && (row_off + n_rows) != total_rows)
-			return -EINVAL;
-		const uint64_t tile_off = row_off / tr;
-		const uint64_t tile_cnt = (n_rows / tr) + ((n_rows % tr) != 0u ? 1u : 0u);
+		uint64_t tile_off  = 0u;
+		uint64_t tile_cnt  = 0u;
+		uint64_t new_phase = 0u;
+		if (!out_row_phase) {
+			if (pl.tile_row_phase != 0u || (row_off % tr) != 0u)
+				return -EINVAL;
+			if ((n_rows % tr) != 0u && (row_off + n_rows) != total_rows)
+				return -EINVAL;
+			tile_off = row_off / tr;
+			tile_cnt = (n_rows / tr) + ((n_rows % tr) != 0u ? 1u : 0u);
+		} else {
+			uint64_t abs_off = 0u, span_rows = 0u;
+			if (!checked_add_u64(static_cast<uint64_t>(pl.tile_row_phase), row_off, abs_off))
+				return -EINVAL;
+			tile_off  = abs_off / tr;
+			new_phase = abs_off % tr;
+			if (!checked_add_u64(new_phase, n_rows, span_rows))
+				return -EINVAL;
+			tile_cnt = (span_rows / tr) + ((span_rows % tr) != 0u ? 1u : 0u);
+		}
 		uint64_t off = 0u, len = 0u, end = 0u;
 		if (tile_cnt == 0u ||
 		    !checked_mul_u64(tile_off, static_cast<uint64_t>(pl.row_bytes), off) ||
@@ -1048,6 +1070,8 @@ int weight_plane_row_slice_span(const WeightPlane &pl,
 			return -EINVAL;
 		out_byte_off = static_cast<size_t>(off);
 		out_byte_len = static_cast<size_t>(len);
+		if (out_row_phase)
+			*out_row_phase = static_cast<uint16_t>(new_phase);
 		return 0;
 	}
 

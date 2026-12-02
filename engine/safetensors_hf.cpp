@@ -472,12 +472,17 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 
 		PlaneDtype dt = PlaneDtype::Unknown;
 		const std::string &dts = dtv->as_string();
-		if (dts == "F32")       dt = PlaneDtype::F32;
-		else if (dts == "F16")  dt = PlaneDtype::F16;
-		else if (dts == "BF16") dt = PlaneDtype::BF16;
-		else if (dts == "U32")  dt = PlaneDtype::U32;
-		else if (dts == "I32")  dt = PlaneDtype::I32;
-		else if (dts == "U8")   dt = PlaneDtype::U8;
+		if (dts == "F32")          dt = PlaneDtype::F32;
+		else if (dts == "F16")     dt = PlaneDtype::F16;
+		else if (dts == "BF16")    dt = PlaneDtype::BF16;
+		else if (dts == "U32")     dt = PlaneDtype::U32;
+		else if (dts == "I32")     dt = PlaneDtype::I32;
+		else if (dts == "U8")      dt = PlaneDtype::U8;
+		else if (dts == "F8_E4M3") dt = PlaneDtype::F8E4M3;
+		else if (dts == "F8_E5M2") {
+			set_err(err, "unsupported safetensors dtype F8_E5M2 on '" + kv.first + "'");
+			return -ENOTSUP;
+		}
 
 		const JsonValue &off0_v = offv->as_array()[0];
 		const JsonValue &off1_v = offv->as_array()[1];

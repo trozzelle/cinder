@@ -113,9 +113,10 @@ inline size_t ggml_row_nbytes(GgmlType t, uint64_t ne0)
 inline constexpr uint32_t kMaxWeightPlanes = 4u;
 
 enum class WeightFormat : uint32_t {
-	GgmlBlock = 0, /* 1-plane 1D GGML block layout (F32..IQ4_NL, BF16) */
-	MlxAffine = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
-	Unknown   = 0xFFFFFFFFu,
+	GgmlBlock  = 0, /* 1-plane 1D GGML block layout (F32..IQ4_NL, BF16) */
+	MlxAffine  = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
+	Fp8Block2D = 2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3 weights, [1]=Tiled2D/OutputVec/InputVec float scales */
+	Unknown    = 0xFFFFFFFFu,
 };
 
 enum class PlaneDtype : uint8_t {
@@ -127,6 +128,7 @@ enum class PlaneDtype : uint8_t {
 	I32      = 5,
 	U8       = 6,
 	RawBlock = 7, /* packed GGML block bytes */
+	F8E4M3   = 8, /* IEEE/OCP FP8 E4M3FN (finite + NaN, bias 7, max 448.0) */
 };
 
 /*
@@ -146,13 +148,14 @@ enum class PlaneLayout : uint8_t {
 inline size_t plane_dtype_bytes(PlaneDtype dt)
 {
 	switch (dt) {
-	case PlaneDtype::F32:  return 4u;
-	case PlaneDtype::F16:  return 2u;
-	case PlaneDtype::BF16: return 2u;
-	case PlaneDtype::U32:  return 4u;
-	case PlaneDtype::I32:  return 4u;
-	case PlaneDtype::U8:   return 1u;
-	default:               return 0u;
+	case PlaneDtype::F32:    return 4u;
+	case PlaneDtype::F16:    return 2u;
+	case PlaneDtype::BF16:   return 2u;
+	case PlaneDtype::U32:    return 4u;
+	case PlaneDtype::I32:    return 4u;
+	case PlaneDtype::U8:     return 1u;
+	case PlaneDtype::F8E4M3: return 1u;
+	default:                 return 0u;
 	}
 }
 
@@ -162,14 +165,15 @@ inline bool plane_dtype_is_float(PlaneDtype dt)
 }
 
 struct WeightPlane {
-	const uint8_t *data          = nullptr;
-	size_t         nbytes        = 0u;
-	uint32_t       row_bytes     = 0u;
-	uint64_t       expert_stride = 0u;
-	PlaneDtype     dtype         = PlaneDtype::Unknown;
-	PlaneLayout    layout        = PlaneLayout::RowMajor;
-	uint16_t       tile_r        = 1u; /* Output-row tile height (Tiled2D); 1 for RowMajor/OutputVec */
-	uint16_t       tile_k        = 1u; /* Input-col tile width (Tiled2D); 1 for RowMajor */
+	const uint8_t *data           = nullptr;
+	size_t         nbytes         = 0u;
+	uint32_t       row_bytes      = 0u;
+	uint64_t       expert_stride  = 0u;
+	PlaneDtype     dtype          = PlaneDtype::Unknown;
+	PlaneLayout    layout         = PlaneLayout::RowMajor;
+	uint16_t       tile_r         = 1u; /* Output-row tile height (Tiled2D); 1 for RowMajor/OutputVec */
+	uint16_t       tile_k         = 1u; /* Input-col tile width (Tiled2D); 1 for RowMajor */
+	uint16_t       tile_row_phase = 0u; /* Row phase within first tile_r strip (Tiled2D); 0 for unsplit/non-Tiled2D */
 };
 
 struct WeightBundle {
