@@ -10,6 +10,7 @@
  *   - Modular quantization kernels:
  *       * quant_ggml.hip: 11 GGML block types (F32..BF16, IQ4_NL)
  *       * quant_mlx.hip:  native zero-copy 3-plane MLX Affine Q4/Q8 G32/G64/G128
+ *       * quant_fp8.hip:  native zero-copy 2-plane FP8 E4M3FN (Tiled2D/OutputVec/InputVec)
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
  *
  * Compiled offline to HSACO:
@@ -26,6 +27,7 @@
 #include "hip_common.hip"
 #include "quant_ggml.hip"
 #include "quant_mlx.hip"
+#include "quant_fp8.hip"
 
 /* -------------------------------------------------------------------------- */
 /* Paged KV cache layout & packing helpers                                    */

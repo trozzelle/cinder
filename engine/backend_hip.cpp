@@ -2403,8 +2403,9 @@ private:
 			tmp.plane_layouts[p] = wb.planes[p].layout;
 			tmp.row_bytes[p]     = wb.planes[p].row_bytes;
 			tmp.plane_bytes[p]   = plane_bytes[p];
-			tmp.tile_r[p]        = wb.planes[p].tile_r;
-			tmp.tile_k[p]        = wb.planes[p].tile_k;
+			tmp.tile_r[p]         = wb.planes[p].tile_r;
+			tmp.tile_k[p]         = wb.planes[p].tile_k;
+			tmp.tile_row_phase[p] = wb.planes[p].tile_row_phase;
 			rc = upload_raw_dev_rc(wb.planes[p].data, plane_bytes[p], tmp.bufs[p]);
 			if (rc != 0) {
 				release_weight(tmp);
@@ -2438,23 +2439,35 @@ private:
 		if (rc != 0)
 			return rc;
 
-		size_t offs_a[kMaxWeightPlanes]{};
-		size_t bytes_a[kMaxWeightPlanes]{};
-		size_t offs_b[kMaxWeightPlanes]{};
-		size_t bytes_b[kMaxWeightPlanes]{};
+		size_t   offs_a[kMaxWeightPlanes]{};
+		size_t   bytes_a[kMaxWeightPlanes]{};
+		uint16_t phase_a[kMaxWeightPlanes]{};
+		size_t   offs_b[kMaxWeightPlanes]{};
+		size_t   bytes_b[kMaxWeightPlanes]{};
+		uint16_t phase_b[kMaxWeightPlanes]{};
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
 			if (!pl.data)
 				return -EINVAL;
 			int rca = weight_plane_row_slice_span(pl, tv.dims[1], 0u, rows_a,
-							      offs_a[p], bytes_a[p]);
+							      offs_a[p], bytes_a[p], &phase_a[p]);
 			if (rca != 0)
 				return rca;
 			int rcb = weight_plane_row_slice_span(pl, tv.dims[1], rows_a, rows_b,
-							      offs_b[p], bytes_b[p]);
+							      offs_b[p], bytes_b[p], &phase_b[p]);
 			if (rcb != 0)
 				return rcb;
 		}
+
+		const WeightBundle wb_a = make_sliced_weight_bundle(wb, offs_a, bytes_a, phase_a);
+		const WeightBundle wb_b = make_sliced_weight_bundle(wb, offs_b, bytes_b, phase_b);
+		const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
+		rc = quant_registry_.validate_bundle(wb_a, K, rows_a, false);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.validate_bundle(wb_b, K, rows_b, false);
+		if (rc != 0)
+			return rc;
 
 		HipWeight tmp_a{};
 		HipWeight tmp_b{};
@@ -2476,8 +2489,10 @@ private:
 			tmp_a.row_bytes[p]     = tmp_b.row_bytes[p]     = wb.planes[p].row_bytes;
 			tmp_a.plane_bytes[p]   = bytes_a[p];
 			tmp_b.plane_bytes[p]   = bytes_b[p];
-			tmp_a.tile_r[p]        = tmp_b.tile_r[p]        = wb.planes[p].tile_r;
-			tmp_a.tile_k[p]        = tmp_b.tile_k[p]        = wb.planes[p].tile_k;
+			tmp_a.tile_r[p]         = tmp_b.tile_r[p]         = wb.planes[p].tile_r;
+			tmp_a.tile_k[p]         = tmp_b.tile_k[p]         = wb.planes[p].tile_k;
+			tmp_a.tile_row_phase[p] = phase_a[p];
+			tmp_b.tile_row_phase[p] = phase_b[p];
 
 			rc = upload_raw_dev_rc(wb.planes[p].data + offs_a[p], bytes_a[p], tmp_a.bufs[p]);
 			if (rc != 0) {
