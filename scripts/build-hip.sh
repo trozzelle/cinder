@@ -45,6 +45,8 @@ command -v ninja >/dev/null || die "ninja not found (brew install ninja)"
 command -v python3 >/dev/null || die "python3 not found"
 [[ -f "$PATCH" ]] || die "patch not found: $PATCH"
 
+bash "$ROOT/scripts/fetch-mac-linuxgpu.sh"
+
 if [[ ! -f "$LIBDRM_MLG/lib/libdrm_mlg.dylib" ]] ||
    [[ ! -f "$LIBDRM_MLG/include/cinder-uapi/linux/kfd_ioctl.h" ]]; then
   step "Building Cinder libdrm-mlg + sanitized UAPI headers"

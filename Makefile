@@ -135,6 +135,7 @@ CLI_ALL_OBJS := \
 all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
 
 lib-cinder:
+	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
 	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
 
 radv:

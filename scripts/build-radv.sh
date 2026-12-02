@@ -43,6 +43,8 @@ for tool in meson ninja pkg-config glslangValidator; do
   command -v "$tool" >/dev/null || die "$tool not found (brew install meson ninja pkg-config glslang)"
 done
 
+bash "$ROOT/scripts/fetch-mac-linuxgpu.sh"
+
 step "Mesa 26.2.4 sparse checkout + Apple Silicon patches"
 bash "$MLG/scripts/bootstrap.sh" --mesa-only
 
