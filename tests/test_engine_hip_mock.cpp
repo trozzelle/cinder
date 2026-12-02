@@ -4833,6 +4833,72 @@ void test_hip_stage1b_prefill_dispatch(const std::string &mock_lib_path,
 		}
 		CHECK(sites >= 6 + 4); /* the 6 dn_* buffers plus the shared prefill scratch were all probed */
 	}
+
+	/* 5. dn_* scratch policy: the Scalar path never provisions the 6 Chunked DeltaNet buffers (exactly 6 fewer
+	 *    hipMallocs than Wmma on the same first pass); Scalar -> Wmma lazily provisions them on the next pass and
+	 *    drives the chunked pipeline; Wmma -> Scalar keeps them but dispatches sequentially; teardown leaks nothing. */
+	{
+		TempFile tf;
+		write_minimal_qwen35_gguf(tf, 64u, 64u, 32u);
+		GgufFile    g;
+		ModelConfig c;
+		CHECK(g.open(tf.path) == 0);
+		CHECK(g.parse_model_config(c) == 0);
+		CHECK(c.ssm_val_heads > 0u);
+		const std::vector<int32_t> toks(40u, 2);
+
+		/* Out-parameter (CHECK returns void); stays -1 if any step fails. */
+		auto first_pass_allocs = [&](MatmulPath path, int &out_allocs) {
+			out_allocs = -1;
+			reset_state();
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(g, c, 0u, c.n_layers, true, true) == 0);
+			CHECK(hip->alloc_state(128u) == 0);
+			CHECK(hip->set_matmul_path(path) == 0);
+			const int before = get_state()->malloc_count;
+			CHECK(hip->embed_tokens(toks.data(), 40u) == 0);
+			out_allocs = get_state()->malloc_count - before;
+		};
+		int dn_scalar = -1;
+		int dn_wmma   = -1;
+		first_pass_allocs(MatmulPath::Scalar, dn_scalar);
+		CHECK(get_state()->active_allocs == 0);
+		first_pass_allocs(MatmulPath::Wmma, dn_wmma);
+		CHECK(get_state()->active_allocs == 0);
+		CHECK(dn_scalar > 0);
+		CHECK_EQ(dn_wmma - dn_scalar, 6);
+
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(g, c, 0u, c.n_layers, true, true) == 0);
+			CHECK(hip->alloc_state(128u) == 0);
+			mock_hip_state *st = get_state();
+			CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+			CHECK(hip->embed_tokens(toks.data(), 40u) == 0);
+			st->launch_log_count = 0;
+			CHECK(hip->run_layer_range_slot(0u, c.n_layers, 0u, 0u, 40u) == 0);
+			CHECK(s1b_deltanet_ok(st, false, 1, 64u, 32u, c.ssm_val_heads, 40u));
+			const int base = st->active_allocs;
+
+			CHECK(hip->set_matmul_path(MatmulPath::Wmma) == 0);
+			CHECK(hip->embed_tokens(toks.data(), 40u) == 0);
+			CHECK_EQ(st->active_allocs - base, 6);
+			st->launch_log_count = 0;
+			CHECK(hip->run_layer_range_slot(0u, c.n_layers, 0u, 0u, 40u) == 0);
+			CHECK(s1b_deltanet_ok(st, true, 1, 64u, 32u, c.ssm_val_heads, 40u));
+
+			CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+			CHECK(hip->embed_tokens(toks.data(), 40u) == 0);
+			CHECK_EQ(st->active_allocs - base, 6); /* already-provisioned scratch is kept, not reallocated */
+			st->launch_log_count = 0;
+			CHECK(hip->run_layer_range_slot(0u, c.n_layers, 0u, 0u, 40u) == 0);
+			CHECK(s1b_deltanet_ok(st, false, 1, 64u, 32u, c.ssm_val_heads, 40u));
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
 	CHECK(get_state()->active_allocs == 0);
 }
 

@@ -322,6 +322,7 @@ inline void *slot_ptr(void *base, uint32_t slot_id, size_t stride)
 constexpr uint32_t kMaxSplitK         = 32u;
 constexpr uint32_t kSplitKMinSeq      = 512u;
 constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
+constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
 /* Token-grouped MoE prefill: tile_m matches the 64x64 WMMA block, and moe_group_tokens (one 256-thread
  * workgroup, LDS counters) handles at most this many local experts. */
@@ -517,13 +518,6 @@ public:
 			}
 			if (module_) {
 				(void)hip_->hipModuleUnload(module_);
-				fn_gqa_paged_flash_d64_       = nullptr;
-				fn_gqa_paged_flash_d128_      = nullptr;
-				fn_gqa_paged_flash_d256_      = nullptr;
-				fn_deltanet_chunk_wy_prep_    = nullptr;
-				fn_deltanet_chunk_state_k64_  = nullptr;
-				fn_deltanet_chunk_state_k128_ = nullptr;
-				fn_deltanet_rms_norm_gate_    = nullptr;
 				module_ = nullptr;
 			}
 		}
@@ -3254,7 +3248,8 @@ private:
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
 		    qsa_sel_max_blk_ >= need_qsa_sel &&
-		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()))
+		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
+		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()))
 			return 0;
 
 		int rc = sync();
@@ -3399,8 +3394,7 @@ private:
 				goto oom;
 		}
 
-		if (!experts_only_ && has_any_linear_ &&
-		    cfg_.ssm_val_heads > 0u && cfg_.ssm_key_dim > 0u && cfg_.ssm_val_dim > 0u) {
+		if (dn_chunk_scratch_wanted()) {
 			const size_t vh = cfg_.ssm_val_heads;
 			const size_t kd = cfg_.ssm_key_dim;
 			const size_t vd = cfg_.ssm_val_dim;
@@ -4158,7 +4152,7 @@ private:
 		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
 
 		/* Tiled paged FlashAttention: single-sequence prefill of >= 16 tokens on a non-scalar path. */
-		if (matmul_path_ != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, is_batched)) {
+		if (active_matmul_path() != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, is_batched)) {
 			hipFunction_t fn_flash = nullptr;
 			switch (hd) {
 			case 64u:  fn_flash = fn_gqa_paged_flash_d64_;  break;
@@ -4167,7 +4161,7 @@ private:
 			default: break;
 			}
 			if (fn_flash) {
-				const unsigned int flash_gy = (n_items + 63u) / 64u;
+				const unsigned int flash_gy = (n_items + kHipFlashAttnTileQ - 1u) / kHipFlashAttnTileQ;
 				return launch(fn_flash, nh, flash_gy, 128u, 0u,
 					      q_in, k_pool, v_pool, block_table_buf_,
 					      gate_p, out_buf,
@@ -4535,7 +4529,7 @@ private:
 	 * non-scalar matmul path, once its 3 kernels and all 6 FP32 scratch buffers are resident. */
 	bool deltanet_chunk_dispatch_ok(uint32_t n_tokens, bool record_history) const
 	{
-		if (matmul_path_ == MatmulPath::Scalar ||
+		if (active_matmul_path() == MatmulPath::Scalar ||
 		    !deltanet_chunk_prefill_eligible(n_tokens, cfg_.ssm_key_dim, cfg_.ssm_val_dim,
 						     /*is_batched=*/false, record_history))
 			return false;
@@ -4833,6 +4827,14 @@ private:
 				return true;
 		}
 		return mtp_.loaded && moe_layer_supports_grouped(mtp_.layer);
+	}
+
+	/* True when single-sequence prefill can use the Chunked WY DeltaNet kernels (6 FP32 dn_* scratch buffers are provisioned). */
+	bool dn_chunk_scratch_wanted() const
+	{
+		return !experts_only_ && active_matmul_path() != MatmulPath::Scalar && has_any_linear_ &&
+		       cfg_.ssm_val_heads > 0u &&
+		       deltanet_chunk_dims_eligible(cfg_.ssm_key_dim, cfg_.ssm_val_dim);
 	}
 
 	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
