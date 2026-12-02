@@ -11,6 +11,7 @@
  *       * quant_ggml.hip: 11 GGML block types (F32..BF16, IQ4_NL)
  *       * quant_mlx.hip:  native zero-copy 3-plane MLX Affine Q4/Q8 G32/G64/G128
  *       * quant_fp8.hip:  native zero-copy 2-plane FP8 E4M3FN (Tiled2D/OutputVec/InputVec)
+ *       * quant_exl3.hip: native zero-copy 3-plane ExLlamaV3 trellis + Hadamard (3inst/mcg/mul1)
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
  *
  * Compiled offline to HSACO:
@@ -18,7 +19,8 @@
  *       engine/kernels/r9700_ops.hip -o build/engine/r9700_ops.hsaco
  *
  * Hardware invariants:
- *   - Wave32 reductions exclusively via __shfl_down / __shfl (width 32).
+ *   - Wave32 reductions exclusively via __shfl_down / __shfl (width 32); Hadamard butterflies via
+ *     wave32_shfl_xor / wave32_fwht_128 (hip_common.hip).
  *   - Zero system-scope PCIe atomics on host-mapped TB5 memory.
  *   - All kernels are extern "C" with plain scalar/pointer arguments for
  *     portable hipModuleGetFunction / hipModuleLaunchKernel ABI.
@@ -28,6 +30,7 @@
 #include "quant_ggml.hip"
 #include "quant_mlx.hip"
 #include "quant_fp8.hip"
+#include "quant_exl3.hip"
 
 /* -------------------------------------------------------------------------- */
 /* Paged KV cache layout & packing helpers                                    */

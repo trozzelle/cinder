@@ -181,6 +181,48 @@ __device__ __forceinline__ float wave32_max(float v)
 	return v;
 }
 
+/* Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate */
+__device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
+{
+	return __shfl_xor(v, lane_mask, 32);
+}
+
+/*
+ * In-register orthonormal 128-point Sylvester Walsh-Hadamard transform across one wave32.
+ * Lane l holds elements 4 * l + i (i = 0..3): the two low index bits are butterflied inside the
+ * lane, the five high bits across lanes (xor masks 1, 2, 4, 8, 16), in the same bit order as the
+ * CPU reference exl3_fwht_128, then every element is scaled by 1 / sqrt(128). All 32 lanes of
+ * the wave must call it together; no barrier, no LDS.
+ */
+__device__ __forceinline__ void wave32_fwht_128(float v[4])
+{
+	const uint32_t lane = threadIdx.x & 31u;
+
+	/* Stage 1 (index bit 0) and stage 2 (index bit 1) inside the lane */
+	const float a0 = v[0] + v[1], b0 = v[0] - v[1];
+	const float a1 = v[2] + v[3], b1 = v[2] - v[3];
+	v[0] = a0 + a1;
+	v[2] = a0 - a1;
+	v[1] = b0 + b1;
+	v[3] = b0 - b1;
+
+	/* Stages 3..7 (index bits 2..6) across lanes: the upper lane of each pair gets peer - own */
+#pragma unroll
+	for (int mask = 1; mask <= 16; mask <<= 1) {
+		const bool hi = (lane & static_cast<uint32_t>(mask)) != 0u;
+#pragma unroll
+		for (int i = 0; i < 4; i++) {
+			const float peer = wave32_shfl_xor(v[i], mask);
+			v[i]             = hi ? (peer - v[i]) : (v[i] + peer);
+		}
+	}
+
+	constexpr float kInvSqrt128 = 0.08838834764831844f; /* 1 / sqrt(128) */
+#pragma unroll
+	for (int i = 0; i < 4; i++)
+		v[i] *= kInvSqrt128;
+}
+
 /* -------------------------------------------------------------------------- */
 /* RDNA 4 (gfx1201) wave32 matrix-core engine shared by every kernel module   */
 /* -------------------------------------------------------------------------- */

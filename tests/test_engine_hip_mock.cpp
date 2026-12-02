@@ -10,15 +10,20 @@
  *   5. alloc_state() mid-way OOM drains in-flight hipMemsetAsync BEFORE hipFree()
  *   6. stream_dirty_ elides redundant back-to-back hipEventRecord/Synchronize calls
  *   7. Full mock forward + zero-copy shared transfer + zero-leak VRAM teardown
+ *   8. Native EXL3 (3-plane trellis + Hadamard) registry: symbol rollback, bundle validation, embedding
+ *      rejection, GEMV / WMMA / MoE decode / token-grouped MoE routing, grid geometry and grouped veto
  */
 #include "backend.h"
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
 #include "gguf.h"
+#include "hip_quant_exl3.h"
 #include "hip_quant_ops.h"
 #include "json.h"
 #include "mock_hip.h"
 #include "model_store.h"
+#include "quant_exl3.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1042,6 +1047,8 @@ void test_hip_quant_registry()
 	CHECK(std::strcmp(reg.find(WeightFormat::MlxAffine)->name, "mlx_affine") == 0);
 	CHECK(reg.find(WeightFormat::Fp8Block2D) != nullptr);
 	CHECK(std::strcmp(reg.find(WeightFormat::Fp8Block2D)->name, "fp8_block2d") == 0);
+	CHECK(reg.find(WeightFormat::Exl3) != nullptr);
+	CHECK(std::strcmp(reg.find(WeightFormat::Exl3)->name, "exl3") == 0);
 	CHECK(reg.find(WeightFormat::Unknown) == nullptr);
 
 	/* Mid-load failure must reset all handles cleanly (proving partial GGML handles were cleared) */
@@ -1070,10 +1077,10 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 35 + 33 GGML, 20 + 18 MLX and 5 + 6 FP8 = 117 quant symbols (scalar first, then WMMA) */
+	/* Full load resolves 35 + 33 GGML, 20 + 18 MLX, 5 + 6 FP8 and 6 EXL3 = 123 quant symbols (scalar first, then WMMA) */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 117u);
+	CHECK(loader.names.size() == 123u);
 	CHECK(loader.names[0] == "embed_lookup");
 	CHECK(loader.names[4] == "matmul_q4_0");
 	CHECK(loader.names[35] == "matmul_f32_wmma");
@@ -1086,6 +1093,12 @@ void test_hip_quant_registry()
 	CHECK(loader.names[110] == "moe_down_weighted_reduce_fp8");
 	CHECK(loader.names[111] == "matmul_fp8_wmma_fp8");
 	CHECK(loader.names[116] == "moe_grouped_down_fp8_wmma_f16");
+	CHECK(loader.names[117] == "matmul_exl3_gemv");
+	CHECK(loader.names[118] == "matmul_exl3_wmma");
+	CHECK(loader.names[119] == "moe_gate_up_swiglu_exl3");
+	CHECK(loader.names[120] == "moe_down_weighted_reduce_exl3");
+	CHECK(loader.names[121] == "moe_grouped_gate_up_swiglu_exl3_wmma");
+	CHECK(loader.names[122] == "moe_grouped_down_exl3_wmma");
 
 	cap.loader = &loader;
 
@@ -2302,10 +2315,10 @@ void test_hip_fp8_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x20u), 4u, fw, nullptr, fake_ptr(0x30u)) == -EINVAL);
 	}
 
-	/* Load all 117 symbols cleanly */
+	/* Load all 123 symbols cleanly */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 117u);
+	CHECK(loader.names.size() == 123u);
 	cap.loader = &loader;
 
 	/* 2. validate_bundle() positive & negative cases (2D + 3D experts) */
@@ -3512,6 +3525,196 @@ WmmaFp8Meta wmma_fp8_meta(PlaneLayout scales, uint32_t tile_r, uint32_t tile_k, 
 	}
 }
 
+/* -------------------------------------------------------------------------- */
+/* Native 3-plane EXL3 (ExLlamaV3 trellis + Hadamard) weights and kernel ABI    */
+/* -------------------------------------------------------------------------- */
+
+/* Parameter decode of the EXL3 kernels in quant_exl3.hip: p = pointer, u = u32, q = u64 (byte strides) */
+constexpr const char *kSigExl3Dense   = "pppppp" "uuuuuuuuu";
+constexpr const char *kSigExl3GateUp  = "ppppppppp" "uuuuuuu" "uuuuu" "uuuuu" "qqqqqq";
+constexpr const char *kSigExl3Down    = "ppppppp" "uuuuuu" "uuuuu" "qqq";
+constexpr const char *kSigExl3GroupGU = "pppppppppp" "uuu" "uuuuu" "uuuuu" "qqqqqq";
+constexpr const char *kSigExl3GroupDn = "ppppppp" "uu" "uuuuu" "qqq";
+static_assert(std::char_traits<char>::length(kSigExl3Dense) == 15u &&
+	      std::char_traits<char>::length(kSigExl3GateUp) == 32u &&
+	      std::char_traits<char>::length(kSigExl3Down) == 21u &&
+	      std::char_traits<char>::length(kSigExl3GroupGU) == 29u &&
+	      std::char_traits<char>::length(kSigExl3GroupDn) == 17u,
+	      "EXL3 kernel ABI signatures drifted from the quant_exl3.hip kernel parameter lists");
+
+struct Exl3Shape {
+	uint32_t     halves; /* 2 * bits per weight: 2..8, 10, 12, 14, 16 (3, 5, 7 are the half-bit mul1 widths) */
+	Exl3Codebook cb;
+	PlaneDtype   suh_dt;
+	PlaneDtype   svh_dt;
+};
+
+uint32_t exl3_pad128(uint32_t n)
+{
+	return (n + 127u) / 128u * 128u;
+}
+
+/*
+ * The planes Exl3SafetensorsStore emits for E experts (E == 1: one matrix) of K inputs and R outputs:
+ * I16 trellis OpaqueBlob, suh InputVec (suh_shared: one vector for all experts), svh OutputVec when
+ * N_pad == R and Tiled2D(128, 1) when N_pad > R.
+ */
+WeightBundle exl3_test_bundle(const Exl3Shape &s,
+			      uint32_t         K,
+			      uint32_t         R,
+			      uint32_t         n_pad,
+			      uint32_t         E,
+			      bool             suh_shared)
+{
+	const uint64_t suh_eb = plane_dtype_bytes(s.suh_dt);
+	const uint64_t svh_eb = plane_dtype_bytes(s.svh_dt);
+	const uint64_t tb     = exl3_trellis_nbytes(K, n_pad, s.halves);
+	const bool     tiled  = (n_pad != R);
+
+	WeightBundle wb{};
+	wb.format         = WeightFormat::Exl3;
+	wb.ggml_type      = GgmlType::Unknown;
+	wb.n_planes       = 3u;
+	wb.bits           = s.halves / 2u;
+	wb.group_size     = kExl3HadamardDim;
+	wb.format_flags   = static_cast<uint32_t>(s.cb) | ((s.halves & 1u) ? kExl3FlagHalfBit : 0u);
+	wb.format_meta[0] = s.halves;
+	wb.format_meta[1] = n_pad;
+
+	WeightPlane &tr  = wb.planes[0];
+	tr.nbytes        = static_cast<size_t>(E * tb);
+	tr.expert_stride = tb;
+	tr.dtype         = PlaneDtype::I16;
+	tr.layout        = PlaneLayout::OpaqueBlob;
+	tr.tile_r        = static_cast<uint16_t>(kExl3TileDim);
+	tr.tile_k        = static_cast<uint16_t>(kExl3TileDim);
+
+	WeightPlane &su  = wb.planes[1];
+	su.nbytes        = static_cast<size_t>((suh_shared ? 1u : E) * K * suh_eb);
+	su.expert_stride = suh_shared ? 0u : K * suh_eb;
+	su.dtype         = s.suh_dt;
+	su.layout        = PlaneLayout::InputVec;
+
+	WeightPlane &sv  = wb.planes[2];
+	sv.nbytes        = static_cast<size_t>(E * n_pad * svh_eb);
+	sv.row_bytes     = static_cast<uint32_t>(tiled ? kExl3HadamardDim * svh_eb : svh_eb);
+	sv.expert_stride = n_pad * svh_eb;
+	sv.dtype         = s.svh_dt;
+	sv.layout        = tiled ? PlaneLayout::Tiled2D : PlaneLayout::OutputVec;
+	sv.tile_r        = static_cast<uint16_t>(tiled ? kExl3HadamardDim : 1u);
+	return wb;
+}
+
+/* A dense matrix as HipBackend::upload_matrix_weight leaves it: plane spans from weight_plane_byte_span. */
+HipWeight exl3_test_weight(const Exl3Shape &s, uint32_t K, uint32_t R, uintptr_t base)
+{
+	const WeightBundle wb = exl3_test_bundle(s, K, R, exl3_pad128(R), 1u, false);
+	HipWeight          w{};
+	w.format         = wb.format;
+	w.type           = wb.ggml_type;
+	w.n_planes       = wb.n_planes;
+	w.bits           = wb.bits;
+	w.group_size     = wb.group_size;
+	w.format_flags   = wb.format_flags;
+	w.format_meta[0] = wb.format_meta[0];
+	w.format_meta[1] = wb.format_meta[1];
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		const WeightPlane &pl   = wb.planes[p];
+		uint64_t           span = 0u;
+		(void)weight_plane_byte_span(pl, R, false, span);
+		w.plane_dtypes[p]   = pl.dtype;
+		w.plane_layouts[p]  = pl.layout;
+		w.bufs[p]           = wmma_ptr(base + 0x100u * p);
+		w.row_bytes[p]      = pl.row_bytes;
+		w.plane_bytes[p]    = static_cast<size_t>(span);
+		w.tile_r[p]         = pl.tile_r;
+		w.tile_k[p]         = pl.tile_k;
+		w.tile_row_phase[p] = pl.tile_row_phase;
+	}
+	w.K = K;
+	w.R = R;
+	return w;
+}
+
+/* n_local experts as HipBackend::upload_expert_slice leaves them (suh_shared: expert_stride[1] == 0). */
+HipExpertWeight exl3_test_expert(const Exl3Shape &s,
+				 uint32_t         K,
+				 uint32_t         R,
+				 uint32_t         n_local,
+				 uintptr_t        base,
+				 bool             suh_shared = false)
+{
+	const WeightBundle wb = exl3_test_bundle(s, K, R, exl3_pad128(R), n_local, suh_shared);
+	HipExpertWeight    e{};
+	e.format         = wb.format;
+	e.type           = wb.ggml_type;
+	e.n_planes       = wb.n_planes;
+	e.bits           = wb.bits;
+	e.group_size     = wb.group_size;
+	e.format_flags   = wb.format_flags;
+	e.format_meta[0] = wb.format_meta[0];
+	e.format_meta[1] = wb.format_meta[1];
+	for (uint32_t p = 0u; p < wb.n_planes; p++) {
+		const WeightPlane &pl     = wb.planes[p];
+		uint64_t           stride = 0u;
+		size_t             off    = 0u;
+		size_t             len    = 0u;
+		(void)weight_plane_expert_slice_span(pl, R, 0u, n_local, stride, off, len);
+		e.plane_dtypes[p]  = pl.dtype;
+		e.plane_layouts[p] = pl.layout;
+		e.bufs[p]          = wmma_ptr(base + 0x100u * p);
+		e.row_bytes[p]     = pl.row_bytes;
+		e.plane_bytes[p]   = len;
+		e.tile_r[p]        = pl.tile_r;
+		e.tile_k[p]        = pl.tile_k;
+		e.expert_stride[p] = stride;
+	}
+	e.K       = K;
+	e.R       = R;
+	e.n_local = n_local;
+	return e;
+}
+
+uint64_t exl3_addr(const void *p)
+{
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+/* {n_pad, halves, codebook, suh dtype, svh dtype} of an operand, in kernel parameter order. */
+std::vector<uint64_t> exl3_words(uint64_t n_pad, uint64_t halves, uint32_t flags, PlaneDtype suh_dt, PlaneDtype svh_dt)
+{
+	return {n_pad, halves, flags & kExl3CodebookMask, static_cast<uint32_t>(suh_dt), static_cast<uint32_t>(svh_dt)};
+}
+
+std::vector<uint64_t> exl3_words(const HipExpertWeight &e)
+{
+	return exl3_words(e.format_meta[1], e.format_meta[0], e.format_flags, e.plane_dtypes[1], e.plane_dtypes[2]);
+}
+
+std::vector<uint64_t> exl3_words(const HipWeight &w)
+{
+	return exl3_words(w.format_meta[1], w.format_meta[0], w.format_flags, w.plane_dtypes[1], w.plane_dtypes[2]);
+}
+
+void exl3_append(std::vector<uint64_t> &dst, const std::vector<uint64_t> &src)
+{
+	dst.insert(dst.end(), src.begin(), src.end());
+}
+
+void exl3_append_strides(std::vector<uint64_t> &dst, const HipExpertWeight &e)
+{
+	dst.push_back(e.expert_stride[0]);
+	dst.push_back(e.expert_stride[1]);
+	dst.push_back(e.expert_stride[2]);
+}
+
+void exl3_append_planes(std::vector<uint64_t> &dst, const HipExpertWeight &e)
+{
+	dst.push_back(exl3_addr(e.bufs[0]));
+	dst.push_back(exl3_addr(e.bufs[1]));
+	dst.push_back(exl3_addr(e.bufs[2]));
+}
+
 void test_hip_wmma_registry()
 {
 	struct MockLoader {
@@ -3547,7 +3750,7 @@ void test_hip_wmma_registry()
 	HipQuantRegistry reg;
 	MockLoader       loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 117u);
+	CHECK(loader.names.size() == 123u);
 	cap.names = &loader.names;
 	{
 		std::vector<std::string> sorted = loader.names;
@@ -3588,13 +3791,17 @@ void test_hip_wmma_registry()
 		const HipExpertWeight gg = wmma_ggml_expert(GgmlType::F32, 256u, 256u, 4u, 0x2000u);
 		const HipExpertWeight mg = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, 256u, 256u, 4u, 0x2000u);
 		const HipExpertWeight fg = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::F32, 1u, 1u, 256u, 256u, 4u, 0x2000u);
+		const Exl3Shape       ex = {4u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::BF16};
+		const HipWeight       ew = exl3_test_weight(ex, 256u, 64u, 0x1000u);
+		const HipExpertWeight eg = exl3_test_expert(ex, 256u, 256u, 4u, 0x2000u);
 		bool ok = true;
 		for (uint32_t n : {1u, 64u}) {
 			ok = ok && r.launch_matmul(lc, x_ptr, n, gw, nullptr, y_ptr) < 0;
 			ok = ok && r.launch_matmul(lc, x_ptr, n, mw, nullptr, y_ptr) < 0;
 			ok = ok && r.launch_matmul(lc, x_ptr, n, fw, nullptr, y_ptr) < 0;
+			ok = ok && r.launch_matmul(lc, x_ptr, n, ew, nullptr, y_ptr) < 0;
 		}
-		for (const HipExpertWeight *e : {&gg, &mg, &fg}) {
+		for (const HipExpertWeight *e : {&gg, &mg, &fg, &eg}) {
 			ok = ok && r.launch_moe_grouped_gate_up(lc, wmma_ptr(0x5000u), *e, *e, false, wmma_ptr(0x6000u),
 								wmma_ptr(0x7000u), wmma_ptr(0x8000u), 4u, 256u, 256u) < 0;
 			ok = ok && r.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), *e, wmma_ptr(0x6000u),
@@ -3603,7 +3810,8 @@ void test_hip_wmma_registry()
 		/* The per-layer veto needs loaded kernels too: an unloaded registry accepts no layer */
 		ok = ok && !r.supports_grouped_moe_layer(gg, gg, false, gg) &&
 		     !r.supports_grouped_moe_layer(mg, mg, false, mg) &&
-		     !r.supports_grouped_moe_layer(fg, fg, false, fg);
+		     !r.supports_grouped_moe_layer(fg, fg, false, fg) &&
+		     !r.supports_grouped_moe_layer(eg, eg, false, eg);
 		return ok && cap.launches.empty();
 	};
 
@@ -3628,7 +3836,7 @@ void test_hip_wmma_registry()
 	CHECK(all_unloaded(reg));
 	loader.names.clear();
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 117u);
+	CHECK(loader.names.size() == 123u);
 
 	/* 3. GGML dense routing: n_tokens < 8 stays scalar, n_tokens >= 8 takes the 64x64 WMMA kernel; F32 weights
 	 *    (e.g. the MoE router) always keep the exact FP32 scalar kernel */
@@ -4058,6 +4266,7 @@ void test_hip_wmma_registry()
 		CHECK(reg.supports_grouped_moe(WeightFormat::GgmlBlock));
 		CHECK(reg.supports_grouped_moe(WeightFormat::MlxAffine));
 		CHECK(reg.supports_grouped_moe(WeightFormat::Fp8Block2D));
+		CHECK(reg.supports_grouped_moe(WeightFormat::Exl3));
 		CHECK(!reg.supports_grouped_moe(WeightFormat::Unknown));
 
 		const auto kCustomFmt = static_cast<WeightFormat>(97u);
@@ -4090,6 +4299,589 @@ void test_hip_wmma_registry()
 		CHECK(reg.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), ce, wmma_ptr(0x6000u), wmma_ptr(0x7000u),
 						  wmma_ptr(0x9000u), 4u, 64u, 64u) == -ENOTSUP);
 		CHECK(cap.launches.empty());
+	}
+}
+
+/*
+ * Native 3-plane EXL3 on the HIP registry: symbol table + rollback, bundle validation, embedding
+ * rejection, GEMV / WMMA routing and grid geometry, MoE decode and token-grouped WMMA dispatch,
+ * the per-layer grouped veto and the direct handler rollback.
+ */
+void test_hip_exl3_registry()
+{
+	struct MockLoader {
+		std::vector<std::string> names;
+		int                      fail_at = -1;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto &ml = *static_cast<MockLoader *>(ctx);
+		const int idx = static_cast<int>(ml.names.size());
+		if (ml.fail_at == idx)
+			return -ENOENT;
+		ml.names.emplace_back(name);
+		out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(idx + 1));
+		return 0;
+	};
+
+	WmmaCapture       cap;
+	int               dummy   = 0;
+	const uint64_t    dummy_p = reinterpret_cast<uintptr_t>(&dummy);
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.dummy_buf     = &dummy;
+	lc.launch_kernel = wmma_capture_launch;
+	auto with_path = [&](MatmulPath p) {
+		HipQuantLaunchCtx c = lc;
+		c.matmul_path       = p;
+		return c;
+	};
+	void *const x_ptr = wmma_ptr(0xA000u);
+	void *const y_ptr = wmma_ptr(0xC000u);
+
+	/* 1. Built-in registration; the 6 EXL3 symbols follow the 117 GGML / MLX / FP8 ones */
+	HipQuantRegistry reg;
+	CHECK(reg.find(WeightFormat::Exl3) != nullptr);
+	CHECK(std::strcmp(reg.find(WeightFormat::Exl3)->name, "exl3") == 0);
+	CHECK(reg.supports_grouped_moe(WeightFormat::Exl3));
+	MockLoader loader;
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == 123u);
+	cap.names = &loader.names;
+	static const char *const kExl3Symbols[6] = {
+		"matmul_exl3_gemv",
+		"matmul_exl3_wmma",
+		"moe_gate_up_swiglu_exl3",
+		"moe_down_weighted_reduce_exl3",
+		"moe_grouped_gate_up_swiglu_exl3_wmma",
+		"moe_grouped_down_exl3_wmma",
+	};
+	for (size_t i = 0u; i < 6u; i++)
+		CHECK_EQ_STR(loader.names[117u + i], kExl3Symbols[i]);
+	{
+		std::vector<std::string> sorted = loader.names;
+		std::sort(sorted.begin(), sorted.end());
+		CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+	}
+
+	static const Exl3Shape kShapes[] = {
+		{2u,  Exl3Codebook::Inst3, PlaneDtype::F16,  PlaneDtype::F16},
+		{4u,  Exl3Codebook::Mcg,   PlaneDtype::BF16, PlaneDtype::F32},
+		{6u,  Exl3Codebook::Mul1,  PlaneDtype::F32,  PlaneDtype::BF16},
+		{8u,  Exl3Codebook::Inst3, PlaneDtype::F32,  PlaneDtype::F16},
+		{16u, Exl3Codebook::Mcg,   PlaneDtype::F16,  PlaneDtype::F32},
+		{3u,  Exl3Codebook::Mul1,  PlaneDtype::BF16, PlaneDtype::BF16}, /* 1.5 bpw */
+		{5u,  Exl3Codebook::Mul1,  PlaneDtype::F16,  PlaneDtype::F16},  /* 2.5 bpw */
+		{7u,  Exl3Codebook::Mul1,  PlaneDtype::F32,  PlaneDtype::F32},  /* 3.5 bpw */
+	};
+
+	/* 2. A load failure at ANY EXL3 symbol rolls the whole registry back; reset() drops the EXL3 handles too */
+	const HipWeight       ew = exl3_test_weight(kShapes[1], 256u, 256u, 0x1000u);
+	const HipExpertWeight eg = exl3_test_expert(kShapes[1], 256u, 256u, 4u, 0x2000u);
+	auto exl3_unloaded = [&](HipQuantRegistry &r) -> bool {
+		cap.launches.clear();
+		cap.sig = "";
+		bool ok = true;
+		for (uint32_t n : {1u, 64u})
+			ok = ok && r.launch_matmul(lc, x_ptr, n, ew, nullptr, y_ptr) < 0;
+		ok = ok && r.launch_moe_gate_up(lc, x_ptr, eg, eg, false, wmma_ptr(0xD000u), wmma_ptr(0xE000u), 2u,
+						256u, 256u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_down(lc, wmma_ptr(0xE000u), eg, wmma_ptr(0xD000u), wmma_ptr(0xF000u),
+					     wmma_ptr(0x9000u), 2u, 256u, 256u, 2u, 0u, 4u) < 0;
+		ok = ok && r.launch_moe_grouped_gate_up(lc, wmma_ptr(0x5000u), eg, eg, false, wmma_ptr(0x6000u),
+							wmma_ptr(0x7000u), wmma_ptr(0x8000u), 4u, 256u, 256u) < 0;
+		ok = ok && r.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), eg, wmma_ptr(0x6000u), wmma_ptr(0x7000u),
+						     wmma_ptr(0x9000u), 4u, 256u, 256u) < 0;
+		ok = ok && !r.supports_grouped_moe_layer(eg, eg, false, eg);
+		return ok && cap.launches.empty();
+	};
+	for (int slot = 117; slot < 123; slot++) {
+		HipQuantRegistry r;
+		MockLoader       fl;
+		fl.fail_at = slot;
+		CHECK(r.load_functions(&fl, mock_get_fn) == -ENOENT);
+		CHECK(fl.names.size() == static_cast<size_t>(slot));
+		CHECK(exl3_unloaded(r));
+		const HipWeight gw = wmma_ggml_weight(GgmlType::F32, 256u, 64u, 0x1000u);
+		CHECK(r.launch_matmul(lc, x_ptr, 1u, gw, nullptr, y_ptr) < 0); /* GGML handles loaded before EXL3 are gone */
+	}
+	reg.reset();
+	CHECK(exl3_unloaded(reg));
+	loader.names.clear();
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == 123u);
+
+	/* 3. validate_bundle: every valid codebook x width pair, padded N_pad > R, every float dtype pairing */
+	{
+		const PlaneDtype dts[3] = {PlaneDtype::F32, PlaneDtype::BF16, PlaneDtype::F16};
+		size_t           n_valid = 0u;
+		for (uint32_t halves : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 10u, 12u, 14u, 16u}) {
+			for (Exl3Codebook cb : {Exl3Codebook::Inst3, Exl3Codebook::Mcg, Exl3Codebook::Mul1}) {
+				const Exl3Shape s    = {halves, cb, dts[halves % 3u], dts[(halves + 1u) % 3u]};
+				const int       want = ((halves & 1u) != 0u && cb != Exl3Codebook::Mul1) ? -EINVAL : 0;
+				CHECK(reg.validate_bundle(exl3_test_bundle(s, 256u, 256u, 256u, 1u, false), 256u, 256u, false) == want);
+				CHECK(reg.validate_bundle(exl3_test_bundle(s, 384u, 200u, 256u, 1u, false), 384u, 200u, false) == want);
+				CHECK(reg.validate_bundle(exl3_test_bundle(s, 256u, 256u, 256u, 4u, false), 256u, 256u, true) == want);
+				CHECK(reg.validate_bundle(exl3_test_bundle(s, 256u, 128u, 128u, 4u, true), 256u, 128u, true) == want);
+				if (want == 0)
+					n_valid++;
+			}
+		}
+		CHECK(n_valid == 27u); /* 8 even widths x 3 codebooks + 3 half-bit widths x mul1 */
+
+		const Exl3Shape hb_mul1 = {5u, Exl3Codebook::Mul1, PlaneDtype::F16, PlaneDtype::F16};
+		const Exl3Shape hb_mcg  = {5u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16};
+		const Exl3Shape hb_inst = {5u, Exl3Codebook::Inst3, PlaneDtype::F16, PlaneDtype::F16};
+		CHECK(reg.validate_bundle(exl3_test_bundle(hb_mul1, 256u, 256u, 256u, 1u, false), 256u, 256u, false) == 0);
+		CHECK(reg.validate_bundle(exl3_test_bundle(hb_mcg, 256u, 256u, 256u, 1u, false), 256u, 256u, false) == -EINVAL);
+		CHECK(reg.validate_bundle(exl3_test_bundle(hb_inst, 256u, 256u, 256u, 1u, false), 256u, 256u, false) == -EINVAL);
+
+		const Exl3Shape    base   = {4u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::BF16};
+		const WeightBundle dense  = exl3_test_bundle(base, 256u, 256u, 256u, 1u, false);
+		const WeightBundle padded = exl3_test_bundle(base, 256u, 200u, 256u, 1u, false);
+		const WeightBundle expert = exl3_test_bundle(base, 256u, 256u, 256u, 4u, false);
+		CHECK(padded.planes[2].layout == PlaneLayout::Tiled2D && padded.planes[2].tile_r == 128u &&
+		      padded.planes[2].tile_k == 1u);
+		CHECK(reg.validate_bundle(dense, 256u, 256u, false) == 0);
+		CHECK(reg.validate_bundle(padded, 256u, 200u, false) == 0);
+		CHECK(reg.validate_bundle(expert, 256u, 256u, true) == 0);
+		auto rejects = [&](const WeightBundle &b, uint32_t K, uint32_t R, bool experts) -> bool {
+			return reg.validate_bundle(b, K, R, experts) == -EINVAL;
+		};
+		auto mut = [](WeightBundle b, auto fn) -> WeightBundle {
+			fn(b);
+			return b;
+		};
+
+		/* geometry: K, N_pad and R relations */
+		CHECK(rejects(dense, 200u, 256u, false));  /* K is not a multiple of 128 (nor of 16) */
+		CHECK(rejects(dense, 192u, 256u, false));  /* K is a multiple of 64 only */
+		CHECK(rejects(dense, 256u, 100u, false));  /* N_pad >= R + 128 */
+		CHECK(rejects(dense, 256u, 300u, false));  /* N_pad < R */
+		CHECK(rejects(dense, 256u, 0u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.format_meta[1] = 192u; }), 256u, 192u, false)); /* N_pad % 128 */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.format_meta[1] = 0u; }), 256u, 256u, false));
+		/* header fields */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.n_planes = 2u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.group_size = 64u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.bits = 3u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.ggml_type = GgmlType::F16; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.format_flags = 3u; }), 256u, 256u, false));          /* codebook 3 */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.format_flags |= 0x8u; }), 256u, 256u, false));       /* unknown flag */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.format_flags |= kExl3FlagHalfBit; }), 256u, 256u, false)); /* half bit, even width */
+		CHECK(rejects(mut(exl3_test_bundle(hb_mul1, 256u, 256u, 256u, 1u, false),
+				  [](WeightBundle &b) { b.format_flags &= ~kExl3FlagHalfBit; }), 256u, 256u, false));    /* odd width, no half bit */
+		for (uint64_t bad_halves : {0u, 1u, 9u, 11u, 17u, 18u})
+			CHECK(rejects(mut(dense, [bad_halves](WeightBundle &b) { b.format_meta[0] = bad_halves; }), 256u, 256u, false));
+		/* trellis plane */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[0].dtype = PlaneDtype::U8; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[0].layout = PlaneLayout::RowMajor; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[0].tile_r = 8u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[0].tile_k = 8u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[0].row_bytes = 16u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[0].nbytes -= 2u; }), 256u, 256u, false));
+		/* suh plane */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[1].dtype = PlaneDtype::I16; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[1].layout = PlaneLayout::OutputVec; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[1].nbytes -= 2u; }), 256u, 256u, false));
+		/* svh plane: OutputVec iff N_pad == R, Tiled2D(128, 1) iff N_pad > R */
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[2].dtype = PlaneDtype::U8; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[2].nbytes -= 2u; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[2].layout = PlaneLayout::Tiled2D; }), 256u, 256u, false));
+		CHECK(rejects(mut(dense, [](WeightBundle &b) { b.planes[2].row_bytes = 4u; }), 256u, 256u, false));
+		CHECK(rejects(mut(padded, [](WeightBundle &b) { b.planes[2].layout = PlaneLayout::OutputVec; }), 256u, 200u, false));
+		CHECK(rejects(mut(padded, [](WeightBundle &b) { b.planes[2].tile_r = 64u; }), 256u, 200u, false));
+		CHECK(rejects(mut(padded, [](WeightBundle &b) { b.planes[2].tile_k = 2u; }), 256u, 200u, false));
+		CHECK(rejects(mut(padded, [](WeightBundle &b) { b.planes[2].row_bytes = 2u; }), 256u, 200u, false));
+		CHECK(rejects(mut(padded, [](WeightBundle &b) { b.planes[2].tile_row_phase = 1u; }), 256u, 200u, false));
+		/* experts: per-expert strides are mandatory for trellis / svh and 0 (shared) or K * elem for suh */
+		CHECK(rejects(mut(expert, [](WeightBundle &b) { b.planes[0].expert_stride = 0u; }), 256u, 256u, true));
+		CHECK(rejects(mut(expert, [](WeightBundle &b) { b.planes[0].expert_stride /= 2u; }), 256u, 256u, true));
+		CHECK(rejects(mut(expert, [](WeightBundle &b) { b.planes[1].expert_stride = 6u; }), 256u, 256u, true));
+		CHECK(rejects(mut(expert, [](WeightBundle &b) { b.planes[2].expert_stride = 0u; }), 256u, 256u, true));
+		CHECK(reg.validate_bundle(mut(expert, [](WeightBundle &b) { b.planes[1].expert_stride = 0u; b.planes[1].nbytes = 512u; }),
+					  256u, 256u, true) == 0); /* one suh vector shared by every expert */
+	}
+
+	/* 4. Embedding lookups stay GgmlBlock: EXL3 launch_embed is -ENOTSUP and never launches */
+	{
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, ew, nullptr, wmma_ptr(0x300u), 1u, 256u, 5) == -ENOTSUP);
+		CHECK(reg.launch_embed(lc, ew, wmma_ptr(0x400u), wmma_ptr(0x300u), 8u, 256u, -1) == -ENOTSUP);
+		CHECK(reg.launch_embed(lc, ew, nullptr, wmma_ptr(0x300u), 0u, 256u, 0) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 5. Dense routing: n_tokens < 8 and Scalar -> GEMV (gx = N_pad / 128, gy = n_tokens); Auto / Wmma from 8
+	 *    tokens -> the 64 x 128 WMMA kernel (gy = ceil(n_tokens / 64)); Mpp is rejected for matrix-core shapes */
+	{
+		const uint32_t K = 256u;
+		cap.sig          = kSigExl3Dense;
+		for (const Exl3Shape &s : kShapes) {
+			for (uint32_t R : {256u, 200u, 384u, 300u}) {
+				const uint32_t n_pad = exl3_pad128(R);
+				const uint32_t gx    = n_pad / 128u;
+				const HipWeight w    = exl3_test_weight(s, K, R, 0x1000u);
+				auto args = [&](uint32_t n, bool bias) -> std::vector<uint64_t> {
+					std::vector<uint64_t> a = {0xA000u, 0x1000u, 0x1100u, 0x1200u, bias ? 0xB000u : dummy_p,
+								   0xC000u, n, K, R};
+					exl3_append(a, exl3_words(w));
+					a.push_back(bias ? 1u : 0u);
+					return a;
+				};
+				for (uint32_t n : {1u, 4u, 7u}) {
+					cap.launches.clear();
+					CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
+					CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv", gx, n, 128u, args(n, true)));
+				}
+				for (uint32_t n : {8u, 16u, 64u, 65u, 129u}) {
+					cap.launches.clear();
+					CHECK(reg.launch_matmul(lc, x_ptr, n, w, nullptr, y_ptr) == 0);
+					CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma", gx, (n + 63u) / 64u, 128u, args(n, false)));
+				}
+			}
+		}
+
+		/* Explicit paths on a padded matrix (R = 200, N_pad = 256) */
+		const HipWeight w0 = exl3_test_weight(kShapes[2], K, 200u, 0x1000u);
+		auto args0 = [&](uint32_t n) -> std::vector<uint64_t> {
+			std::vector<uint64_t> a = {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, n, K, 200u};
+			exl3_append(a, exl3_words(w0));
+			a.push_back(0u);
+			return a;
+		};
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w0, nullptr, y_ptr) == 0);
+		CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv", 2u, 64u, 128u, args0(64u)));
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Wmma), x_ptr, 8u, w0, nullptr, y_ptr) == 0);
+		CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma", 2u, 1u, 128u, args0(8u)));
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Auto), x_ptr, 16u, w0, nullptr, y_ptr) == 0);
+		CHECK(wmma_expect_launch(cap, "matmul_exl3_wmma", 2u, 1u, 128u, args0(16u)));
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w0, nullptr, y_ptr) == -ENOTSUP);
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 8u, w0, nullptr, y_ptr) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+		CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 7u, w0, nullptr, y_ptr) == 0); /* decode is never blocked */
+		CHECK(wmma_expect_launch(cap, "matmul_exl3_gemv", 2u, 7u, 128u, args0(7u)));
+
+		/* Guards: zero rows, null buffers, weights the validator rejects */
+		cap.launches.clear();
+		CHECK(reg.launch_matmul(lc, x_ptr, 0u, w0, nullptr, y_ptr) == 0);
+		CHECK(cap.launches.empty());
+		CHECK(reg.launch_matmul(lc, nullptr, 4u, w0, nullptr, y_ptr) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, x_ptr, 4u, w0, nullptr, nullptr) == -EINVAL);
+		auto rejected = [&](auto fn) -> bool {
+			HipWeight b = w0;
+			fn(b);
+			return reg.launch_matmul(lc, x_ptr, 4u, b, nullptr, y_ptr) == -EINVAL &&
+			       reg.launch_matmul(lc, x_ptr, 64u, b, nullptr, y_ptr) == -EINVAL;
+		};
+		CHECK(rejected([](HipWeight &b) { b.bufs[2] = nullptr; }));
+		CHECK(rejected([](HipWeight &b) { b.K = 200u; }));
+		CHECK(rejected([](HipWeight &b) { b.n_planes = 2u; }));
+		CHECK(rejected([](HipWeight &b) { b.bits = 4u; }));
+		CHECK(rejected([](HipWeight &b) { b.format_meta[1] = 128u; }));
+		CHECK(rejected([](HipWeight &b) { b.plane_bytes[0] -= 2u; }));
+		CHECK(rejected([](HipWeight &b) { b.plane_bytes[1] = 0u; }));
+		CHECK(rejected([](HipWeight &b) { b.plane_dtypes[0] = PlaneDtype::U8; }));
+		CHECK(rejected([](HipWeight &b) { b.plane_layouts[2] = PlaneLayout::OutputVec; })); /* padded svh is Tiled2D */
+		CHECK(rejected([](HipWeight &b) { b.row_bytes[2] = 4u; }));
+		CHECK(rejected([](HipWeight &b) { b.tile_row_phase[2] = 1u; }));
+		CHECK(cap.launches.empty());
+	}
+
+	/* 6. MoE decode kernels: gate / up of different widths + codebooks, shared suh, fused gate + up */
+	{
+		const uint32_t d_model = 256u, d_ff = 256u, top_k = 2u, n_tokens = 3u;
+		void *const    ids = wmma_ptr(0xD000u), *const act = wmma_ptr(0xE000u);
+		void *const    wts = wmma_ptr(0xF000u), *const out = wmma_ptr(0x9000u);
+		const Exl3Shape sg = {6u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::BF16};
+		const Exl3Shape su = {8u, Exl3Codebook::Mul1, PlaneDtype::F32, PlaneDtype::F16};
+		const Exl3Shape sd = {5u, Exl3Codebook::Mul1, PlaneDtype::BF16, PlaneDtype::F32};
+		const HipExpertWeight g = exl3_test_expert(sg, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u = exl3_test_expert(su, d_model, d_ff, 4u, 0x3000u, true);
+		const HipExpertWeight d = exl3_test_expert(sd, d_ff, d_model, 4u, 0x4000u);
+		CHECK(u.expert_stride[1] == 0u && g.expert_stride[1] != 0u);
+
+		auto gu_args = [&](const HipExpertWeight &ge, const HipExpertWeight &ue, bool fused, uint32_t dff,
+				   uint32_t es, uint32_t ee) -> std::vector<uint64_t> {
+			std::vector<uint64_t> a = {0xA000u};
+			exl3_append_planes(a, ge);
+			exl3_append_planes(a, ue);
+			for (uint64_t v : std::initializer_list<uint64_t>{0xD000u, 0xE000u, n_tokens, d_model, dff, top_k, es, ee,
+									  fused ? 1u : 0u})
+				a.push_back(v);
+			exl3_append(a, exl3_words(ge));
+			exl3_append(a, exl3_words(ue));
+			exl3_append_strides(a, ge);
+			exl3_append_strides(a, ue);
+			return a;
+		};
+		cap.sig = kSigExl3GateUp;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, d_ff, top_k, 0u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_exl3", d_ff / 128u, n_tokens * top_k, 128u,
+					 gu_args(g, u, false, d_ff, 0u, 4u)));
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, d_ff, top_k, 1u, 3u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_exl3", d_ff / 128u, n_tokens * top_k, 128u,
+					 gu_args(g, u, false, d_ff, 1u, 3u)));
+		/* the Mpp / Scalar request never blocks the per-token kernels */
+		for (MatmulPath p : {MatmulPath::Scalar, MatmulPath::Mpp, MatmulPath::Wmma}) {
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(with_path(p), x_ptr, g, u, false, ids, act, n_tokens, d_model, d_ff, top_k,
+						     0u, 4u) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_exl3", d_ff / 128u, n_tokens * top_k, 128u,
+						 gu_args(g, u, false, d_ff, 0u, 4u)));
+		}
+
+		/* padded d_ff = 200 (N_pad = 256): the grid covers ceil(d_ff / 128) blocks, svh is Tiled2D */
+		const HipExpertWeight g200 = exl3_test_expert(sg, d_model, 200u, 4u, 0x2000u);
+		const HipExpertWeight u200 = exl3_test_expert(su, d_model, 200u, 4u, 0x3000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g200, u200, false, ids, act, n_tokens, d_model, 200u, top_k, 0u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_exl3", 2u, n_tokens * top_k, 128u,
+					 gu_args(g200, u200, false, 200u, 0u, 4u)));
+
+		/* fused gate + up: one tensor of 2 * d_ff rows, the up half starts on the 128-row block d_ff / 128 */
+		const HipExpertWeight gf = exl3_test_expert(sg, d_model, 2u * d_ff, 4u, 0x2000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, gf, gf, true, ids, act, n_tokens, d_model, d_ff, top_k, 0u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_exl3", d_ff / 128u, n_tokens * top_k, 128u,
+					 gu_args(gf, gf, true, d_ff, 0u, 4u)));
+		/* a fused up half must start on a Hadamard block: d_ff = 192 is -EINVAL even though 2 * d_ff is a block multiple */
+		const HipExpertWeight gf192 = exl3_test_expert(sg, d_model, 384u, 4u, 0x2000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, gf192, gf192, true, ids, act, n_tokens, d_model, 192u, top_k, 0u, 4u) == -EINVAL);
+		CHECK(cap.launches.empty());
+
+		/* down: gx = ceil(d_model / 128), gy = n_tokens, the top_k slots are walked inside the block */
+		auto dn_args = [&](const HipExpertWeight &de, uint32_t dm, uint32_t es, uint32_t ee) -> std::vector<uint64_t> {
+			std::vector<uint64_t> a = {0xE000u};
+			exl3_append_planes(a, de);
+			for (uint64_t v : std::initializer_list<uint64_t>{0xD000u, 0xF000u, 0x9000u, n_tokens, dm, d_ff, top_k, es, ee})
+				a.push_back(v);
+			exl3_append(a, exl3_words(de));
+			exl3_append_strides(a, de);
+			return a;
+		};
+		cap.sig = kSigExl3Down;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, act, d, ids, wts, out, n_tokens, d_model, d_ff, top_k, 0u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_down_weighted_reduce_exl3", d_model / 128u, n_tokens, 128u,
+					 dn_args(d, d_model, 0u, 4u)));
+		const HipExpertWeight d384 = exl3_test_expert(sd, d_ff, 384u, 4u, 0x4000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, act, d384, ids, wts, out, n_tokens, 384u, d_ff, top_k, 2u, 4u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_down_weighted_reduce_exl3", 3u, n_tokens, 128u, dn_args(d384, 384u, 2u, 4u)));
+
+		/* Guards */
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, 0u, d_model, d_ff, top_k, 0u, 4u) == 0);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, 0u, top_k, 0u, 4u) == 0);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, d_ff, 0u, 0u, 4u) == 0);
+		CHECK(reg.launch_moe_down(lc, act, d, ids, wts, out, 0u, d_model, d_ff, top_k, 0u, 4u) == 0);
+		CHECK(cap.launches.empty());
+		CHECK(reg.launch_moe_gate_up(lc, nullptr, g, u, false, ids, act, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, nullptr, act, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, nullptr, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, nullptr, d, ids, wts, out, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, act, d, nullptr, wts, out, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, act, d, ids, nullptr, out, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, act, d, ids, wts, nullptr, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		/* n_tokens * top_k must fit the 32-bit grid, the routed window must lie inside the uploaded experts */
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, 0x80000000u, d_model, d_ff, 2u, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, d_ff, top_k, 0u, 5u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, d_ff, top_k, 3u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, act, d, ids, wts, out, n_tokens, d_model, d_ff, top_k, 0u, 5u) == -EINVAL);
+		/* shape mismatches between the launch and the weights; mixed formats are -ENOTSUP at the registry */
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, 128u, d_ff, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids, act, n_tokens, d_model, 128u, top_k, 0u, 4u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, act, d, ids, wts, out, n_tokens, d_model, 128u, top_k, 0u, 4u) == -EINVAL);
+		HipExpertWeight bad = g;
+		bad.expert_stride[0] /= 2u;
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, bad, u, false, ids, act, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -EINVAL);
+		const HipExpertWeight ggml_up = wmma_ggml_expert(GgmlType::F32, d_model, d_ff, 4u, 0x3000u);
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, ggml_up, false, ids, act, n_tokens, d_model, d_ff, top_k, 0u, 4u) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 7. Token-grouped WMMA MoE: gx = ceil(d_ff / 128) or ceil(d_model / 128), gy = max_tiles */
+	{
+		const uint32_t d_model = 256u, d_ff = 256u, max_tiles = 7u;
+		void *const    sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
+		void *const    tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u), *const out = wmma_ptr(0x9000u);
+		const Exl3Shape sg = {4u, Exl3Codebook::Inst3, PlaneDtype::F16, PlaneDtype::F16};
+		const Exl3Shape su = {7u, Exl3Codebook::Mul1, PlaneDtype::BF16, PlaneDtype::F32};
+		const Exl3Shape sd = {8u, Exl3Codebook::Mcg, PlaneDtype::F32, PlaneDtype::BF16};
+		const HipExpertWeight g = exl3_test_expert(sg, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u = exl3_test_expert(su, d_model, d_ff, 4u, 0x3000u, true);
+		const HipExpertWeight d = exl3_test_expert(sd, d_ff, d_model, 4u, 0x4000u);
+
+		auto gu_args = [&](const HipExpertWeight &ge, const HipExpertWeight &ue, bool fused, uint32_t dff) -> std::vector<uint64_t> {
+			std::vector<uint64_t> a = {0x5000u};
+			exl3_append_planes(a, ge);
+			exl3_append_planes(a, ue);
+			for (uint64_t v : std::initializer_list<uint64_t>{0x6000u, 0x7000u, 0x8000u, d_model, dff, fused ? 1u : 0u})
+				a.push_back(v);
+			exl3_append(a, exl3_words(ge));
+			exl3_append(a, exl3_words(ue));
+			exl3_append_strides(a, ge);
+			exl3_append_strides(a, ue);
+			return a;
+		};
+		auto dn_args = [&](const HipExpertWeight &de, uint32_t dm) -> std::vector<uint64_t> {
+			std::vector<uint64_t> a = {0x8000u};
+			exl3_append_planes(a, de);
+			for (uint64_t v : std::initializer_list<uint64_t>{0x6000u, 0x7000u, 0x9000u, d_ff, dm})
+				a.push_back(v);
+			exl3_append(a, exl3_words(de));
+			exl3_append_strides(a, de);
+			return a;
+		};
+		cap.sig = kSigExl3GroupGU;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act, max_tiles, d_model, d_ff) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma", d_ff / 128u, max_tiles, 128u,
+					 gu_args(g, u, false, d_ff)));
+		for (MatmulPath p : {MatmulPath::Auto, MatmulPath::Wmma}) {
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(with_path(p), sorted_x, g, u, false, tile_map, tile_cnt, act, max_tiles,
+							     d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma", d_ff / 128u, max_tiles, 128u,
+						 gu_args(g, u, false, d_ff)));
+		}
+		cap.sig = kSigExl3GroupDn;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_down_exl3_wmma", d_model / 128u, max_tiles, 128u, dn_args(d, d_model)));
+
+		/* padded d_ff = 200 (N_pad = 256), then fused gate + up and a 3-block down */
+		const HipExpertWeight g200 = exl3_test_expert(sg, d_model, 200u, 4u, 0x2000u);
+		const HipExpertWeight u200 = exl3_test_expert(su, d_model, 200u, 4u, 0x3000u);
+		cap.sig = kSigExl3GroupGU;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g200, u200, false, tile_map, tile_cnt, act, max_tiles, d_model, 200u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma", 2u, max_tiles, 128u, gu_args(g200, u200, false, 200u)));
+		const HipExpertWeight gf = exl3_test_expert(sg, d_model, 2u * d_ff, 4u, 0x2000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf, gf, true, tile_map, tile_cnt, act, max_tiles, d_model, d_ff) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_exl3_wmma", d_ff / 128u, max_tiles, 128u, gu_args(gf, gf, true, d_ff)));
+		const HipExpertWeight d384 = exl3_test_expert(sd, d_ff, 384u, 4u, 0x4000u);
+		cap.sig = kSigExl3GroupDn;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_down(lc, act, d384, tile_map, tile_cnt, out, max_tiles, d_ff, 384u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_down_exl3_wmma", 3u, max_tiles, 128u, dn_args(d384, 384u)));
+
+		/* Guards: zero tiles, null buffers, Scalar / Mpp, fused alignment, shape mismatch, mixed formats */
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act, 0u, d_model, d_ff) == 0);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, 0u, d_ff, d_model) == 0);
+		CHECK(cap.launches.empty());
+		CHECK(reg.launch_moe_grouped_gate_up(lc, nullptr, g, u, false, tile_map, tile_cnt, act, 2u, d_model, d_ff) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, nullptr, tile_cnt, act, 2u, d_model, d_ff) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, nullptr, act, 2u, d_model, d_ff) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, nullptr, 2u, d_model, d_ff) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, nullptr, d, tile_map, tile_cnt, out, 2u, d_ff, d_model) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, nullptr, tile_cnt, out, 2u, d_ff, d_model) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, nullptr, out, 2u, d_ff, d_model) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, nullptr, 2u, d_ff, d_model) == -EINVAL);
+		for (MatmulPath p : {MatmulPath::Scalar, MatmulPath::Mpp}) {
+			CHECK(reg.launch_moe_grouped_gate_up(with_path(p), sorted_x, g, u, false, tile_map, tile_cnt, act, 2u, d_model,
+							     d_ff) == -ENOTSUP);
+			CHECK(reg.launch_moe_grouped_down(with_path(p), act, d, tile_map, tile_cnt, out, 2u, d_ff, d_model) == -ENOTSUP);
+		}
+		const HipExpertWeight gf192 = exl3_test_expert(sg, d_model, 384u, 4u, 0x2000u);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf192, gf192, true, tile_map, tile_cnt, act, 2u, d_model, 192u) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act, 2u, 128u, d_ff) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act, 2u, d_model, 128u) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, 2u, 128u, d_model) == -EINVAL);
+		const HipExpertWeight ggml_up = wmma_ggml_expert(GgmlType::F32, d_model, d_ff, 4u, 0x3000u);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, ggml_up, false, tile_map, tile_cnt, act, 2u, d_model, d_ff) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 8. Per-layer grouped-MoE veto: exact gate / up / down compatibility, decided before any row is sorted */
+	{
+		const uint32_t d_model = 256u, d_ff = 128u;
+		const Exl3Shape sg = {4u, Exl3Codebook::Mcg, PlaneDtype::F16, PlaneDtype::F16};
+		const Exl3Shape su = {6u, Exl3Codebook::Mul1, PlaneDtype::BF16, PlaneDtype::BF16};
+		const Exl3Shape sd = {3u, Exl3Codebook::Mul1, PlaneDtype::F32, PlaneDtype::F32};
+		const HipExpertWeight g  = exl3_test_expert(sg, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u  = exl3_test_expert(su, d_model, d_ff, 4u, 0x3000u, true);
+		const HipExpertWeight d  = exl3_test_expert(sd, d_ff, d_model, 4u, 0x4000u);
+		const HipExpertWeight gf = exl3_test_expert(sg, d_model, 2u * d_ff, 4u, 0x2000u);
+		CHECK(reg.supports_grouped_moe_layer(g, u, false, d)); /* gate / up / down may differ in width and codebook */
+		CHECK(reg.supports_grouped_moe_layer(gf, gf, true, d));
+
+		/* fused: the up half starts at row d_ff, which must be a multiple of 128 */
+		const HipExpertWeight gf192 = exl3_test_expert(sg, d_model, 384u, 4u, 0x2000u);
+		const HipExpertWeight d192  = exl3_test_expert(sd, 192u, d_model, 4u, 0x4000u);
+		CHECK(!reg.supports_grouped_moe_layer(gf192, gf192, true, d192));
+		CHECK(!reg.supports_grouped_moe_layer(exl3_test_expert(sg, d_model, 200u, 4u, 0x2000u),
+						      exl3_test_expert(su, d_model, 200u, 4u, 0x3000u), false,
+						      exl3_test_expert(sd, 200u, d_model, 4u, 0x4000u))); /* down K = 200 is no multiple of 128 */
+
+		/* shape relations between gate / up / down */
+		CHECK(!reg.supports_grouped_moe_layer(g, exl3_test_expert(su, d_model, 2u * d_ff, 4u, 0x3000u), false, d));
+		CHECK(!reg.supports_grouped_moe_layer(g, exl3_test_expert(su, 128u, d_ff, 4u, 0x3000u), false, d));
+		CHECK(!reg.supports_grouped_moe_layer(g, u, false, exl3_test_expert(sd, 256u, d_model, 4u, 0x4000u)));
+		CHECK(!reg.supports_grouped_moe_layer(g, u, false, exl3_test_expert(sd, d_ff, 128u, 4u, 0x4000u)));
+		/* invalid planes / buffers */
+		HipExpertWeight dnull = d;
+		dnull.bufs[1] = nullptr;
+		CHECK(!reg.supports_grouped_moe_layer(g, u, false, dnull));
+		HipExpertWeight gflags = g;
+		gflags.format_flags |= kExl3FlagHalfBit; /* even width with the half bit */
+		CHECK(!reg.supports_grouped_moe_layer(gflags, u, false, d));
+		HipExpertWeight ustride = u;
+		ustride.expert_stride[2] = 0u;
+		CHECK(!reg.supports_grouped_moe_layer(g, ustride, false, d));
+		/* mixed formats never group */
+		const HipExpertWeight ggml_gate = wmma_ggml_expert(GgmlType::Q4_0, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight ggml_down = wmma_ggml_expert(GgmlType::Q4_0, d_ff, d_model, 4u, 0x4000u);
+		CHECK(!reg.supports_grouped_moe_layer(ggml_gate, u, false, d));
+		CHECK(!reg.supports_grouped_moe_layer(g, ggml_gate, false, d));
+		CHECK(!reg.supports_grouped_moe_layer(g, u, false, ggml_down));
+		/* a registry without loaded kernels accepts no layer */
+		HipQuantRegistry fresh;
+		CHECK(!fresh.supports_grouped_moe_layer(g, u, false, d));
+	}
+
+	/* 9. Direct handler: a partial symbol load leaves no half-populated table and reset() zeroes it */
+	{
+		const HipQuantOps &ops = exl3_hip_ops();
+		CHECK(ops.format == WeightFormat::Exl3);
+		CHECK(std::strcmp(ops.name, "exl3") == 0);
+		auto empty = [](const Exl3HipState &s) -> bool {
+			return s.fn_gemv == nullptr && s.fn_wmma == nullptr && s.fn_moe_gu == nullptr &&
+			       s.fn_moe_down == nullptr && s.fn_moe_grouped_gu_wmma == nullptr &&
+			       s.fn_moe_grouped_down_wmma == nullptr;
+		};
+		Exl3HipState st{};
+		MockLoader   ok;
+		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
+		CHECK(ok.names.size() == 6u);
+		for (size_t i = 0u; i < 6u; i++)
+			CHECK_EQ_STR(ok.names[i], kExl3Symbols[i]);
+		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
+		CHECK(st.fn_gemv == handle(1u));
+		CHECK(st.fn_wmma == handle(2u));
+		CHECK(st.fn_moe_gu == handle(3u));
+		CHECK(st.fn_moe_down == handle(4u));
+		CHECK(st.fn_moe_grouped_gu_wmma == handle(5u));
+		CHECK(st.fn_moe_grouped_down_wmma == handle(6u));
+		for (int slot = 0; slot < 6; slot++) {
+			MockLoader   fl;
+			Exl3HipState again = st; /* a previously loaded table must not survive a failed reload */
+			fl.fail_at         = slot;
+			CHECK(ops.load_functions(&again, &fl, mock_get_fn, nullptr) == -ENOENT);
+			CHECK(fl.names.size() == static_cast<size_t>(slot));
+			CHECK(empty(again));
+		}
+		ops.reset(&st, nullptr);
+		CHECK(empty(st));
 	}
 }
 
@@ -4194,8 +4986,8 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 
-	/* 2. Every kernel symbol is required: a missing one (any of the 117 quant symbols, including the 57
-	 *    *_wmma / grouped ones, or the three MoE grouping kernels) fails creation with the module unloaded */
+	/* 2. Every kernel symbol is required: a missing one (any of the 123 quant symbols, including the 57
+	 *    *_wmma / grouped ones and the 6 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
 	reset_state();
 	int n_symbols = 0;
 	{
@@ -4203,7 +4995,7 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		n_symbols = get_state()->get_fn_calls;
 	}
-	CHECK(n_symbols > 117 + 3);
+	CHECK(n_symbols > 123 + 3);
 	for (int k = 0; k < n_symbols; k++) {
 		reset_state();
 		get_state()->fail_get_fn_index = k;
@@ -6269,6 +7061,9 @@ void run_tests(const std::string &mock_lib_path)
 	/* 15. Stage 1A RDNA 4 WMMA: symbol loading / rollback, matrix-core routing, grouped-MoE kernel ABI and
 	 *     HipBackend path selection + token-grouped MoE dispatch with rollback */
 	test_hip_wmma_registry();
+
+	/* 15a. Native 3-plane EXL3: symbol rollback, bundle validation, GEMV / WMMA / MoE routing and grouped veto */
+	test_hip_exl3_registry();
 	test_hip_wmma_backend(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 15b. Stage 1B: tiled paged FlashAttention + Chunked WY DeltaNet prefill dispatch and scratch rollback */
@@ -6277,7 +7072,7 @@ void run_tests(const std::string &mock_lib_path)
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
 	CHECK(get_state()->host_malloc_count == get_state()->host_free_count);
-	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/paged-kv/mlx-3plane/fp8-2plane/zero-leak checks passed\n");
+	std::printf("[PASS] test_engine_hip_mock: all error/rollback/sync-elision/linear/multi-slot/paged-kv/mlx-3plane/fp8-2plane/exl3-3plane/zero-leak checks passed\n");
 }
 
 } /* namespace */
