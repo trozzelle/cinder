@@ -869,6 +869,9 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 	}
 }
 
+/* Stage 1B: tiled paged FlashAttention prefill; consumes KV_TYPE_*, KV_BLOCK_SIZE, kv_pool_row_offset, kv_load_elem above. */
+#include "hip_flash_attn.hip"
+
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. Elementwise helpers: swiglu_mul, add_residual, zero_f32, concat_2d  */
 /* -------------------------------------------------------------------------- */
@@ -1329,6 +1332,9 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm_batch
 		t, vh, kh, qkv_dim, inner_dim, qk_total, v_heads, k_dim, v_dim,
 		q_scale, rms_eps, gate_sigmoid, false);
 }
+
+/* Stage 1B: chunked WY DeltaNet prefill (2-stage on-chip state); self-contained on hip_common.hip. */
+#include "hip_deltanet_chunk.hip"
 
 /* -------------------------------------------------------------------------- */
 /* 9. Zero-copy wire conversion directly against shared Stage 2a r9700_gpuva  */

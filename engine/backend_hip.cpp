@@ -22,6 +22,7 @@
 #include "hip_quant_ops.h"
 #include "model_weight_manifest.h"
 #include "moe_grouping.h"
+#include "prefill_kernels.h"
 #include "quant_format.h"
 
 #include <algorithm>
@@ -321,6 +322,7 @@ inline void *slot_ptr(void *base, uint32_t slot_id, size_t stride)
 constexpr uint32_t kMaxSplitK         = 32u;
 constexpr uint32_t kSplitKMinSeq      = 512u;
 constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
+constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
 /* Token-grouped MoE prefill: tile_m matches the 64x64 WMMA block, and moe_group_tokens (one 256-thread
  * workgroup, LDS counters) handles at most this many local experts. */
@@ -2227,6 +2229,13 @@ private:
 			{"moe_group_tokens",                  &HipBackend::fn_moe_group_},
 			{"moe_gather_sorted_x",               &HipBackend::fn_moe_gather_},
 			{"moe_ungroup_weighted_reduce",       &HipBackend::fn_moe_ungroup_},
+			{"gqa_attention_paged_flash_d64",     &HipBackend::fn_gqa_paged_flash_d64_},
+			{"gqa_attention_paged_flash_d128",    &HipBackend::fn_gqa_paged_flash_d128_},
+			{"gqa_attention_paged_flash_d256",    &HipBackend::fn_gqa_paged_flash_d256_},
+			{"deltanet_chunk_wy_prep",            &HipBackend::fn_deltanet_chunk_wy_prep_},
+			{"deltanet_chunk_state_out_k64",      &HipBackend::fn_deltanet_chunk_state_k64_},
+			{"deltanet_chunk_state_out_k128",     &HipBackend::fn_deltanet_chunk_state_k128_},
+			{"deltanet_rms_norm_gate",            &HipBackend::fn_deltanet_rms_norm_gate_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -3124,6 +3133,12 @@ private:
 		free_dev(lin_a_buf_);
 		free_dev(lin_b_buf_);
 		free_dev(lin_y_buf_);
+		free_dev(dn_q_norm_buf_);
+		free_dev(dn_k_norm_buf_);
+		free_dev(dn_w_buf_);
+		free_dev(dn_u_buf_);
+		free_dev(dn_g_cum_buf_);
+		free_dev(dn_y_raw_buf_);
 		free_dev(ffn_gate_buf_);
 		free_dev(ffn_up_buf_);
 		free_dev(moe_logits_buf_);
@@ -3233,7 +3248,8 @@ private:
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
 		    qsa_sel_max_blk_ >= need_qsa_sel &&
-		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()))
+		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
+		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()))
 			return 0;
 
 		int rc = sync();
@@ -3375,6 +3391,21 @@ private:
 			lin_y_buf_        = alloc_dev(static_cast<size_t>(cap) * inner_d * sizeof(float));
 			if (!lin_qkv_buf_ || !lin_qkv_conv_buf_ || !lin_z_buf_ ||
 			    !lin_a_buf_ || !lin_b_buf_ || !lin_y_buf_)
+				goto oom;
+		}
+
+		if (dn_chunk_scratch_wanted()) {
+			const size_t vh = cfg_.ssm_val_heads;
+			const size_t kd = cfg_.ssm_key_dim;
+			const size_t vd = cfg_.ssm_val_dim;
+			dn_q_norm_buf_ = alloc_dev(static_cast<size_t>(cap) * vh * kd * sizeof(float));
+			dn_k_norm_buf_ = alloc_dev(static_cast<size_t>(cap) * vh * kd * sizeof(float));
+			dn_w_buf_      = alloc_dev(static_cast<size_t>(cap) * vh * kd * sizeof(float));
+			dn_u_buf_      = alloc_dev(static_cast<size_t>(cap) * vh * vd * sizeof(float));
+			dn_g_cum_buf_  = alloc_dev(static_cast<size_t>(cap) * vh * sizeof(float));
+			dn_y_raw_buf_  = alloc_dev(static_cast<size_t>(cap) * vh * vd * sizeof(float));
+			if (!dn_q_norm_buf_ || !dn_k_norm_buf_ || !dn_w_buf_ ||
+			    !dn_u_buf_ || !dn_g_cum_buf_ || !dn_y_raw_buf_)
 				goto oom;
 		}
 
@@ -4120,6 +4151,26 @@ private:
 		void *pos_p               = is_batched ? batch_positions_buf_ : dummy_buf_;
 		void *gate_p              = has_output_gate ? gate_in : dummy_buf_;
 
+		/* Tiled paged FlashAttention: single-sequence prefill of >= 16 tokens on a non-scalar path. */
+		if (active_matmul_path() != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, is_batched)) {
+			hipFunction_t fn_flash = nullptr;
+			switch (hd) {
+			case 64u:  fn_flash = fn_gqa_paged_flash_d64_;  break;
+			case 128u: fn_flash = fn_gqa_paged_flash_d128_; break;
+			case 256u: fn_flash = fn_gqa_paged_flash_d256_; break;
+			default: break;
+			}
+			if (fn_flash) {
+				const unsigned int flash_gy = (n_items + kHipFlashAttnTileQ - 1u) / kHipFlashAttnTileQ;
+				return launch(fn_flash, nh, flash_gy, 128u, 0u,
+					      q_in, k_pool, v_pool, block_table_buf_,
+					      gate_p, out_buf,
+					      n_items, nh, nkvh, slot_id, pos_base,
+					      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					      has_gate, attn_scale);
+			}
+		}
+
 		uint32_t n_splits = 1u;
 		if (n_items <= splitk_max_items_ && splitk_o_buf_ && splitk_ml_buf_)
 			n_splits = choose_split_k(max_seq, nh, n_items, kHipSplitKTargetWg);
@@ -4474,6 +4525,23 @@ private:
 		return launch_matmul(attn_out_buf_, n_items, lw.attn_output, lw.attn_output_bias, proj_buf_);
 	}
 
+	/* Chunked WY DeltaNet prefill applies to single-sequence prefill without per-token history on a
+	 * non-scalar matmul path, once its 3 kernels and all 6 FP32 scratch buffers are resident. */
+	bool deltanet_chunk_dispatch_ok(uint32_t n_tokens, bool record_history) const
+	{
+		if (active_matmul_path() == MatmulPath::Scalar ||
+		    !deltanet_chunk_prefill_eligible(n_tokens, cfg_.ssm_key_dim, cfg_.ssm_val_dim,
+						     /*is_batched=*/false, record_history))
+			return false;
+		if (n_tokens > scratch_tokens_)
+			return false;
+		const hipFunction_t fn_state = (cfg_.ssm_key_dim == 64u) ? fn_deltanet_chunk_state_k64_
+									 : fn_deltanet_chunk_state_k128_;
+		return fn_deltanet_chunk_wy_prep_ && fn_state && fn_deltanet_rms_norm_gate_ &&
+		       dn_q_norm_buf_ && dn_k_norm_buf_ && dn_w_buf_ &&
+		       dn_u_buf_ && dn_g_cum_buf_ && dn_y_raw_buf_;
+	}
+
 	int run_linear_attention(const HipLayerWeights &lw,
 				 HipLayerState &st,
 				 uint32_t n_tokens,
@@ -4513,20 +4581,49 @@ private:
 		/* Gated DeltaNet recurrence + per-head RMSNorm + SiLU(z) / Sigmoid(z) gate */
 		{
 			void *delta_s_slot = slot_ptr(st.delta_s, slot_id, st.s_bytes);
-			const unsigned int shared_bytes = align16_u32(
-				(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
-				 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
 			const uint32_t g_sig = cfg_.ssm_gate_sigmoid ? 1u : 0u;
-			rc = launch(fn_deltanet_, cfg_.ssm_val_heads, 1u, 128u, shared_bytes,
-				    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
-				    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, delta_s_slot, lin_y_buf_,
-				    st.hist_s ? st.hist_s : dummy_buf_,
-				    n_tokens, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
-				    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
-				    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps,
-				    g_sig, rec_h, max_sl, sl_off);
-			if (rc != 0)
-				return rc;
+			if (deltanet_chunk_dispatch_ok(n_tokens, rec_h != 0u)) {
+				/* 2-stage on-chip-state Chunked WY prefill (single sequence, no per-token history). */
+				const uint32_t v_heads  = cfg_.ssm_val_heads;
+				const uint32_t n_chunks = (n_tokens + kDeltaNetChunkSize - 1u) / kDeltaNetChunkSize;
+				rc = launch(fn_deltanet_chunk_wy_prep_, v_heads, n_chunks, 128u, 0u,
+					    lin_qkv_conv_buf_, lin_a_buf_, lin_b_buf_,
+					    lw.ssm_dt_bias, lw.ssm_a,
+					    dn_q_norm_buf_, dn_k_norm_buf_, dn_w_buf_, dn_u_buf_, dn_g_cum_buf_,
+					    n_tokens, cfg_.ssm_qkv_dim,
+					    cfg_.ssm_key_heads, v_heads,
+					    cfg_.ssm_key_dim, cfg_.ssm_val_dim, n_chunks);
+				if (rc != 0)
+					return rc;
+				rc = launch((cfg_.ssm_key_dim == 64u) ? fn_deltanet_chunk_state_k64_
+								      : fn_deltanet_chunk_state_k128_,
+					    v_heads, cfg_.ssm_val_dim / kDeltaNetTileV, 128u, 0u,
+					    dn_q_norm_buf_, dn_k_norm_buf_, dn_w_buf_, dn_u_buf_, dn_g_cum_buf_,
+					    delta_s_slot, dn_y_raw_buf_,
+					    n_tokens, v_heads, cfg_.ssm_val_dim, n_chunks);
+				if (rc != 0)
+					return rc;
+				rc = launch(fn_deltanet_rms_norm_gate_, v_heads, n_tokens, 128u, 0u,
+					    dn_y_raw_buf_, lin_z_buf_, lw.ssm_norm_w, lin_y_buf_,
+					    n_tokens, cfg_.ssm_inner_dim, v_heads, cfg_.ssm_val_dim,
+					    cfg_.rms_eps, g_sig);
+				if (rc != 0)
+					return rc;
+			} else {
+				const unsigned int shared_bytes = align16_u32(
+					(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
+					 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
+				rc = launch(fn_deltanet_, cfg_.ssm_val_heads, 1u, 128u, shared_bytes,
+					    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
+					    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, delta_s_slot, lin_y_buf_,
+					    st.hist_s ? st.hist_s : dummy_buf_,
+					    n_tokens, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
+					    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
+					    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps,
+					    g_sig, rec_h, max_sl, sl_off);
+				if (rc != 0)
+					return rc;
+			}
 		}
 
 		if (rec_h != 0u)
@@ -4730,6 +4827,14 @@ private:
 				return true;
 		}
 		return mtp_.loaded && moe_layer_supports_grouped(mtp_.layer);
+	}
+
+	/* True when single-sequence prefill can use the Chunked WY DeltaNet kernels (6 FP32 dn_* scratch buffers are provisioned). */
+	bool dn_chunk_scratch_wanted() const
+	{
+		return !experts_only_ && active_matmul_path() != MatmulPath::Scalar && has_any_linear_ &&
+		       cfg_.ssm_val_heads > 0u &&
+		       deltanet_chunk_dims_eligible(cfg_.ssm_key_dim, cfg_.ssm_val_dim);
 	}
 
 	bool use_grouped_moe(const HipLayerWeights &lw, uint32_t n_tokens) const
@@ -5509,6 +5614,13 @@ private:
 	hipFunction_t fn_moe_group_         = nullptr;
 	hipFunction_t fn_moe_gather_        = nullptr;
 	hipFunction_t fn_moe_ungroup_       = nullptr;
+	hipFunction_t fn_gqa_paged_flash_d64_      = nullptr;
+	hipFunction_t fn_gqa_paged_flash_d128_     = nullptr;
+	hipFunction_t fn_gqa_paged_flash_d256_     = nullptr;
+	hipFunction_t fn_deltanet_chunk_wy_prep_   = nullptr;
+	hipFunction_t fn_deltanet_chunk_state_k64_ = nullptr;
+	hipFunction_t fn_deltanet_chunk_state_k128_ = nullptr;
+	hipFunction_t fn_deltanet_rms_norm_gate_   = nullptr;
 
 	/* Model metadata & layer / expert slice */
 	const ModelStore                 *active_store_ = nullptr;
@@ -5605,6 +5717,13 @@ private:
 	void *lin_a_buf_           = nullptr;
 	void *lin_b_buf_           = nullptr;
 	void *lin_y_buf_           = nullptr;
+	/* Stage 1B Chunked WY DeltaNet FP32 scratch, head-major [v_heads, cap, ...] (see prefill_kernels.h). */
+	void *dn_q_norm_buf_       = nullptr;
+	void *dn_k_norm_buf_       = nullptr;
+	void *dn_w_buf_            = nullptr;
+	void *dn_u_buf_            = nullptr;
+	void *dn_g_cum_buf_        = nullptr;
+	void *dn_y_raw_buf_        = nullptr;
 	void *ffn_gate_buf_        = nullptr;
 	void *ffn_up_buf_          = nullptr;
 	void *moe_logits_buf_      = nullptr;
