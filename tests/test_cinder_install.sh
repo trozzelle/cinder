@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+#
+# tests/test_cinder_install.sh — offline verification of ./install.sh --dry-run,
+# scripts/install-prefix.sh relocatable prefix staging, otool -L verification,
+# symlink invocation from /tmp, and clean release archive (--dist-dir) output.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cinder_install_test.XXXXXX")"
+cleanup() {
+  rm -rf "$TMP_ROOT"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+echo "=== test_cinder_install.sh ==="
+
+# 1. ./install.sh --dry-run (default)
+echo "  [1/6] testing ./install.sh --dry-run (default)"
+dry_default="$(bash "$ROOT/install.sh" --dry-run)"
+grep -q "TinyGPU.app" <<<"$dry_default" || fail "default dry-run missing TinyGPU.app"
+grep -q "llvm@22" <<<"$dry_default" || fail "default dry-run missing llvm@22"
+grep -q "install-prefix.sh" <<<"$dry_default" || fail "default dry-run missing install-prefix.sh"
+
+# 2. ./install.sh --dry-run --extra radv,llama-vulkan
+echo "  [2/6] testing ./install.sh --dry-run --extra radv,llama-vulkan"
+dry_extra="$(bash "$ROOT/install.sh" --dry-run --extra radv,llama-vulkan)"
+grep -q "radv" <<<"$dry_extra" || fail "extra dry-run missing radv"
+grep -q "llama-vulkan" <<<"$dry_extra" || fail "extra dry-run missing llama-vulkan"
+grep -q "meson" <<<"$dry_extra" || fail "extra dry-run missing meson"
+grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
+
+# 3. Build fast offline core artifacts needed for staging check
+echo "  [3/6] building cli, cinder-stat, and libcinder_metal.dylib"
+make -C "$ROOT" -s cli cinder-stat metal
+
+# 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
+TMP_PREFIX="$TMP_ROOT/prefix"
+TMP_BIN="$TMP_ROOT/bin"
+echo "  [4/6] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
+bash "$ROOT/scripts/install-prefix.sh" \
+  --prefix "$TMP_PREFIX" \
+  --bin-dir "$TMP_BIN" \
+  --stage-existing \
+  --no-hip \
+  --version "0.1.0-test"
+
+[[ -x "$TMP_PREFIX/bin/cinder" ]] || fail "missing staged bin/cinder"
+[[ -x "$TMP_PREFIX/libexec/cinder/cinder-stat" ]] || fail "missing staged libexec/cinder/cinder-stat"
+[[ -f "$TMP_PREFIX/lib/libcinder_metal.dylib" ]] || fail "missing staged lib/libcinder_metal.dylib"
+[[ -f "$TMP_PREFIX/share/cinder/VERSION" ]] || fail "missing staged share/cinder/VERSION"
+[[ -f "$TMP_PREFIX/share/cinder/install.json" ]] || fail "missing staged share/cinder/install.json"
+[[ -L "$TMP_BIN/cinder" ]] || fail "missing symlink $TMP_BIN/cinder"
+
+# Verify otool -L relocatability on staged binaries & dylib
+for artifact in \
+  "$TMP_PREFIX/bin/cinder" \
+  "$TMP_PREFIX/libexec/cinder/cinder-stat" \
+  "$TMP_PREFIX/lib/libcinder_metal.dylib"; do
+  bad="$(otool -L "$artifact" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
+  [[ -z "$bad" ]] || fail "non-relocatable otool -L in $artifact: $bad"
+done
+
+# 5. Invoke staged binary directly and via symlink from /tmp
+echo "  [5/6] invoking staged cinder and symlink from /tmp"
+ver_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" --version)"
+grep -q "0.1.0-test" <<<"$ver_out" || fail "cinder --version output unexpected: $ver_out"
+
+ver_json="$(cd /tmp && "$TMP_BIN/cinder" version --json)"
+python3 - "$ver_json" "$TMP_PREFIX" <<'PYEOF'
+import json, os, sys
+doc = json.loads(sys.argv[1])
+expected_root = os.path.realpath(sys.argv[2])
+assert doc["version"] == "0.1.0-test", doc
+assert doc["layout"] == "installed", doc
+assert os.path.realpath(doc["root"]) == expected_root, doc
+assert "core" in doc.get("runtimes", []), doc
+PYEOF
+
+# 6. Verify release archive generation (--dist-dir --stage-existing)
+TMP_DIST="$TMP_ROOT/dist"
+TMP_EXTRACT="$TMP_ROOT/extract"
+echo "  [6/6] verifying --dist-dir release archive + SHA256SUMS"
+bash "$ROOT/scripts/install-prefix.sh" \
+  --dist-dir "$TMP_DIST" \
+  --version "0.1.0-test" \
+  --stage-existing \
+  --no-hip
+
+ARCHIVE="$TMP_DIST/cinder-0.1.0-test-macos-arm64.tar.gz"
+[[ -f "$ARCHIVE" ]] || fail "missing dist archive: $ARCHIVE"
+[[ -f "${ARCHIVE}.sha256" ]] || fail "missing dist .sha256"
+[[ -f "$TMP_DIST/SHA256SUMS" ]] || fail "missing dist SHA256SUMS"
+
+(cd "$TMP_DIST" && shasum -a 256 -c SHA256SUMS >/dev/null) || fail "SHA256SUMS check failed"
+(cd "$TMP_DIST" && shasum -a 256 -c "$(basename "${ARCHIVE}.sha256")" >/dev/null) || fail ".sha256 check failed"
+
+mkdir -p "$TMP_EXTRACT"
+tar -xzf "$ARCHIVE" -C "$TMP_EXTRACT"
+EXTRACTED_ROOT="$TMP_EXTRACT/cinder-0.1.0-test-macos-arm64"
+[[ -x "$EXTRACTED_ROOT/bin/cinder" ]] || fail "extracted archive missing bin/cinder"
+
+python3 - "$EXTRACTED_ROOT/share/cinder/install.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+assert "source_root" not in doc, f"dist install.json must omit source_root: {doc}"
+assert doc["version"] == "0.1.0-test", doc
+assert "core" in doc.get("runtimes", {}), doc
+PYEOF
+
+dist_ver_json="$(cd /tmp && "$EXTRACTED_ROOT/bin/cinder" version --json)"
+grep -q '"layout":"installed"' <<<"$dist_ver_json" || fail "extracted archive cinder version --json failed: $dist_ver_json"
+
+echo "=== ALL test_cinder_install.sh PASSED ==="
