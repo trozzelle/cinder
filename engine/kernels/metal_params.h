@@ -142,6 +142,19 @@ struct DeltaNetParams {
 	cinder_u32 hist_slot_offset;
 };
 
+struct DeltaNetChunkParams {
+	cinder_u32 n_tokens;
+	cinder_u32 qkv_dim;
+	cinder_u32 inner_dim;
+	cinder_u32 k_heads;
+	cinder_u32 v_heads;
+	cinder_u32 k_dim;
+	cinder_u32 v_dim;
+	float      rms_eps;
+	cinder_u32 gate_sigmoid;
+	cinder_u32 n_chunks;
+};
+
 struct CastWireParams {
 	cinder_u64 half_offset;
 	cinder_u32 count;

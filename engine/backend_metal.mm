@@ -22,6 +22,7 @@
 #include "model_weight_manifest.h"
 #include "quant_format.h"
 #include "moe_grouping.h"
+#include "prefill_kernels.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
 
@@ -2181,6 +2182,13 @@ private:
 			{"gqa_attention_paged",              &MetalBackend::pso_gqa_paged_},
 			{"gqa_attention_paged_splitk",       &MetalBackend::pso_gqa_paged_splitk_},
 			{"gqa_splitk_reduce",                &MetalBackend::pso_gqa_splitk_reduce_},
+			{"gqa_attention_paged_flash_d64",    &MetalBackend::pso_gqa_paged_flash_d64_},
+			{"gqa_attention_paged_flash_d128",   &MetalBackend::pso_gqa_paged_flash_d128_},
+			{"gqa_attention_paged_flash_d256",   &MetalBackend::pso_gqa_paged_flash_d256_},
+			{"deltanet_chunk_wy_prep",           &MetalBackend::pso_dn_chunk_wy_prep_},
+			{"deltanet_chunk_state_out_k64",     &MetalBackend::pso_dn_chunk_state_out_k64_},
+			{"deltanet_chunk_state_out_k128",    &MetalBackend::pso_dn_chunk_state_out_k128_},
+			{"deltanet_rms_norm_gate",           &MetalBackend::pso_dn_rms_norm_gate_},
 			{"moe_group_tokens",                 &MetalBackend::pso_moe_group_},
 			{"moe_gather_sorted_x",              &MetalBackend::pso_moe_gather_},
 			{"moe_ungroup_weighted_reduce",      &MetalBackend::pso_moe_ungroup_},
@@ -2945,6 +2953,12 @@ private:
 		release_buf(lin_a_buf_);
 		release_buf(lin_b_buf_);
 		release_buf(lin_y_buf_);
+		release_buf(dn_q_norm_buf_);
+		release_buf(dn_k_norm_buf_);
+		release_buf(dn_w_buf_);
+		release_buf(dn_u_buf_);
+		release_buf(dn_g_cum_buf_);
+		release_buf(dn_y_raw_buf_);
 		release_buf(ffn_gate_buf_);
 		release_buf(ffn_up_buf_);
 		release_buf(moe_logits_buf_);
@@ -3261,6 +3275,20 @@ private:
 				if (!lin_qkv_buf_ || !lin_qkv_conv_buf_ || !lin_z_buf_ ||
 				    !lin_a_buf_ || !lin_b_buf_ || !lin_y_buf_)
 					goto oom;
+				if (cfg_.ssm_val_heads > 0u && cfg_.ssm_key_dim > 0u && cfg_.ssm_val_dim > 0u) {
+					const size_t kd = cfg_.ssm_key_dim;
+					const size_t vd = cfg_.ssm_val_dim;
+					const size_t hc = static_cast<size_t>(cap) * vh;
+					dn_q_norm_buf_ = alloc_shared_buf(hc * kd * sizeof(float));
+					dn_k_norm_buf_ = alloc_shared_buf(hc * kd * sizeof(float));
+					dn_w_buf_      = alloc_shared_buf(hc * kd * sizeof(float));
+					dn_u_buf_      = alloc_shared_buf(hc * vd * sizeof(float));
+					dn_y_raw_buf_  = alloc_shared_buf(hc * vd * sizeof(float));
+					dn_g_cum_buf_  = alloc_shared_buf(hc * sizeof(float));
+					if (!dn_q_norm_buf_ || !dn_k_norm_buf_ || !dn_w_buf_ ||
+					    !dn_u_buf_ || !dn_y_raw_buf_ || !dn_g_cum_buf_)
+						goto oom;
+				}
 			}
 
 			if (!experts_only_ && has_any_ple_ && cfg_.has_ple()) {
@@ -4160,6 +4188,26 @@ private:
 
 		const size_t tg_bytes = align16(4u * static_cast<size_t>(hd) * sizeof(float));
 
+		/* Tiled paged FlashAttention (tensor-core MMA) for single-sequence prefill. Static
+		 * threadgroup memory only: no setThreadgroupMemoryLength. */
+		if (matmul_path_ != MatmulPath::Scalar && flash_attn_prefill_eligible(n_items, hd, batched)) {
+			id<MTLComputePipelineState> flash_pso =
+				(hd == 64u) ? pso_gqa_paged_flash_d64_ :
+				(hd == 128u) ? pso_gqa_paged_flash_d128_ : pso_gqa_paged_flash_d256_;
+			[enc setComputePipelineState:flash_pso];
+			[enc setBuffer:q_active offset:q_off atIndex:0];
+			[enc setBuffer:st.k_pool offset:0 atIndex:1];
+			[enc setBuffer:st.v_pool offset:0 atIndex:2];
+			[enc setBuffer:(lw.has_output_gate ? gate_buf_ : dummy_buf_)
+				offset:(lw.has_output_gate ? q_off : 0u) atIndex:3];
+			[enc setBuffer:attn_out_buf_ offset:q_off atIndex:4];
+			[enc setBuffer:block_table_buf_ offset:0 atIndex:5];
+			[enc setBytes:&ap length:sizeof(ap) atIndex:6];
+			[enc dispatchThreadgroups:MTLSizeMake(nh, (n_items + 31u) / 32u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			return;
+		}
+
 		if (n_splits <= 1u) {
 			[enc setComputePipelineState:pso_gqa_paged_];
 			[enc setBuffer:q_active offset:q_off atIndex:0];
@@ -4518,7 +4566,69 @@ private:
 			}
 		}
 
-		{
+		const bool dn_chunk_ok =
+			matmul_path_ != MatmulPath::Scalar &&
+			dn_q_norm_buf_ != nil && dn_k_norm_buf_ != nil && dn_w_buf_ != nil &&
+			dn_u_buf_ != nil && dn_g_cum_buf_ != nil && dn_y_raw_buf_ != nil &&
+			deltanet_chunk_prefill_eligible(n_tokens, cfg_.ssm_key_dim, cfg_.ssm_val_dim,
+							batched, rec_hist && st.hist_s != nil);
+
+		if (dn_chunk_ok) {
+			const uint32_t n_chunks = (n_tokens + kDeltaNetChunkSize - 1u) / kDeltaNetChunkSize;
+			DeltaNetChunkParams cp{};
+			cp.n_tokens     = n_tokens;
+			cp.qkv_dim      = cfg_.ssm_qkv_dim;
+			cp.inner_dim    = cfg_.ssm_inner_dim;
+			cp.k_heads      = cfg_.ssm_key_heads;
+			cp.v_heads      = cfg_.ssm_val_heads;
+			cp.k_dim        = cfg_.ssm_key_dim;
+			cp.v_dim        = cfg_.ssm_val_dim;
+			cp.rms_eps      = cfg_.rms_eps;
+			cp.gate_sigmoid = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			cp.n_chunks     = n_chunks;
+			const MTLSize tg128 = MTLSizeMake(128u, 1u, 1u);
+
+			/* 1. L2-norm Q/K, cumulative decay, exact WY factors W and U */
+			[enc setComputePipelineState:pso_dn_chunk_wy_prep_];
+			[enc setBuffer:lin_qkv_conv_buf_ offset:0 atIndex:0];
+			[enc setBuffer:lin_a_buf_ offset:0 atIndex:1];
+			[enc setBuffer:lin_b_buf_ offset:0 atIndex:2];
+			[enc setBuffer:lw.ssm_dt_bias offset:0 atIndex:3];
+			[enc setBuffer:lw.ssm_a offset:0 atIndex:4];
+			[enc setBuffer:dn_q_norm_buf_ offset:0 atIndex:5];
+			[enc setBuffer:dn_k_norm_buf_ offset:0 atIndex:6];
+			[enc setBuffer:dn_w_buf_ offset:0 atIndex:7];
+			[enc setBuffer:dn_u_buf_ offset:0 atIndex:8];
+			[enc setBuffer:dn_g_cum_buf_ offset:0 atIndex:9];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:10];
+			[enc dispatchThreadgroups:MTLSizeMake(cfg_.ssm_val_heads, n_chunks, 1u)
+			    threadsPerThreadgroup:tg128];
+
+			/* 2. On-chip recurrent state across chunks + raw (un-normalized) outputs */
+			[enc setComputePipelineState:(cfg_.ssm_key_dim == 64u ? pso_dn_chunk_state_out_k64_
+									      : pso_dn_chunk_state_out_k128_)];
+			[enc setBuffer:dn_q_norm_buf_ offset:0 atIndex:0];
+			[enc setBuffer:dn_k_norm_buf_ offset:0 atIndex:1];
+			[enc setBuffer:dn_w_buf_ offset:0 atIndex:2];
+			[enc setBuffer:dn_u_buf_ offset:0 atIndex:3];
+			[enc setBuffer:dn_g_cum_buf_ offset:0 atIndex:4];
+			[enc setBuffer:st.delta_s offset:s_off atIndex:5];
+			[enc setBuffer:dn_y_raw_buf_ offset:0 atIndex:6];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:7];
+			[enc dispatchThreadgroups:MTLSizeMake(cfg_.ssm_val_heads,
+							      (cfg_.ssm_val_dim + kDeltaNetTileV - 1u) / kDeltaNetTileV, 1u)
+			    threadsPerThreadgroup:tg128];
+
+			/* 3. Per-head RMSNorm + SiLU / sigmoid output gate */
+			[enc setComputePipelineState:pso_dn_rms_norm_gate_];
+			[enc setBuffer:dn_y_raw_buf_ offset:0 atIndex:0];
+			[enc setBuffer:lin_z_buf_ offset:0 atIndex:1];
+			[enc setBuffer:lw.ssm_norm_w offset:0 atIndex:2];
+			[enc setBuffer:lin_y_buf_ offset:0 atIndex:3];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake(cfg_.ssm_val_heads, n_tokens, 1u)
+			    threadsPerThreadgroup:tg128];
+		} else {
 			DeltaNetParams dp{};
 			dp.n_tokens         = n_tokens;
 			dp.qkv_dim          = cfg_.ssm_qkv_dim;
@@ -5403,6 +5513,15 @@ private:
 	id<MTLComputePipelineState> pso_gqa_paged_splitk_   = nil;
 	id<MTLComputePipelineState> pso_gqa_splitk_reduce_  = nil;
 
+	/* Stage 1B tiled paged FlashAttention + Chunked WY DeltaNet prefill pipelines */
+	id<MTLComputePipelineState> pso_gqa_paged_flash_d64_  = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_d128_ = nil;
+	id<MTLComputePipelineState> pso_gqa_paged_flash_d256_ = nil;
+	id<MTLComputePipelineState> pso_dn_chunk_wy_prep_        = nil;
+	id<MTLComputePipelineState> pso_dn_chunk_state_out_k64_  = nil;
+	id<MTLComputePipelineState> pso_dn_chunk_state_out_k128_ = nil;
+	id<MTLComputePipelineState> pso_dn_rms_norm_gate_        = nil;
+
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
 	static constexpr uint32_t kMaxSplitK     = 32u;
 	static constexpr uint32_t kSplitKMinSeq  = 512u;
@@ -5484,6 +5603,13 @@ private:
 	id<MTLBuffer> lin_a_buf_           = nil;
 	id<MTLBuffer> lin_b_buf_           = nil;
 	id<MTLBuffer> lin_y_buf_           = nil;
+	/* Chunked WY DeltaNet prefill scratch, head-major [v_heads, cap, ...] (prefill_kernels.h) */
+	id<MTLBuffer> dn_q_norm_buf_       = nil;
+	id<MTLBuffer> dn_k_norm_buf_       = nil;
+	id<MTLBuffer> dn_w_buf_            = nil;
+	id<MTLBuffer> dn_u_buf_            = nil;
+	id<MTLBuffer> dn_g_cum_buf_        = nil;
+	id<MTLBuffer> dn_y_raw_buf_        = nil;
 	id<MTLBuffer> ffn_gate_buf_        = nil;
 	id<MTLBuffer> ffn_up_buf_          = nil;
 	id<MTLBuffer> moe_logits_buf_      = nil;
