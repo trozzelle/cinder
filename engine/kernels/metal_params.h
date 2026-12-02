@@ -574,6 +574,78 @@ struct MetalMoeUngroupParams {
 	cinder_u32 pad;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Native EXL3 (trellis + Hadamard) kernels: quant_exl3.metal /                */
+/* metal4_quant_exl3.metal. Plane order: 0 = trellis (I16 OpaqueBlob),         */
+/* 1 = suh (InputVec), 2 = svh (OutputVec / Tiled2D). Strides are in bytes.    */
+/* -------------------------------------------------------------------------- */
+
+struct MetalExl3MatmulParams {
+	cinder_u32 n_tokens;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 N_pad;
+	cinder_u32 halves;
+	cinder_u32 codebook;
+	cinder_u32 suh_dtype;
+	cinder_u32 svh_dtype;
+	cinder_u32 has_bias;
+	cinder_u32 pad;
+};
+
+/*
+ * Per-token MoE decode kernels. For moe_gate_up_swiglu_exl3: K = d_model, R = d_ff_exp;
+ * for moe_down_weighted_reduce_exl3: K = d_ff_exp, R = d_model and the down weight rides
+ * in the gate_* fields. N_pad is the padded output width of the (fused or separate)
+ * matrix whose trellis rows are N_pad / 16 tiles wide.
+ */
+struct MetalExl3MoeParams {
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 N_pad;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 fused_gate_up;
+	cinder_u32 gate_halves;
+	cinder_u32 gate_codebook;
+	cinder_u32 gate_suh_dtype;
+	cinder_u32 gate_svh_dtype;
+	cinder_u32 up_halves;
+	cinder_u32 up_codebook;
+	cinder_u32 up_suh_dtype;
+	cinder_u32 up_svh_dtype;
+	cinder_u64 gate_trel_stride;
+	cinder_u64 gate_suh_stride;
+	cinder_u64 gate_svh_stride;
+	cinder_u64 up_trel_stride;
+	cinder_u64 up_suh_stride;
+	cinder_u64 up_svh_stride;
+};
+
+/* Token-grouped MoE prefill GEMMs (the down weight rides in the gate_* fields). */
+struct MetalExl3MoeGroupedParams {
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 N_pad;
+	cinder_u32 fused_gate_up;
+	cinder_u32 gate_halves;
+	cinder_u32 gate_codebook;
+	cinder_u32 gate_suh_dtype;
+	cinder_u32 gate_svh_dtype;
+	cinder_u32 up_halves;
+	cinder_u32 up_codebook;
+	cinder_u32 up_suh_dtype;
+	cinder_u32 up_svh_dtype;
+	cinder_u64 gate_trel_stride;
+	cinder_u64 gate_suh_stride;
+	cinder_u64 gate_svh_stride;
+	cinder_u64 up_trel_stride;
+	cinder_u64 up_suh_stride;
+	cinder_u64 up_svh_stride;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -583,6 +655,8 @@ static_assert(sizeof(MetalMoeGroupedGgmlParams) % 16u == 0u, "MetalMoeGroupedGgm
 static_assert(sizeof(MetalMoeGroupedMlxParams) % 16u == 0u, "MetalMoeGroupedMlxParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedFp8Params) % 16u == 0u, "MetalMoeGroupedFp8Params must be 16-byte multiple");
 static_assert(sizeof(MetalMoeUngroupParams) % 16u == 0u, "MetalMoeUngroupParams must be 16-byte multiple");
+static_assert(sizeof(MetalExl3MoeParams) % 16u == 0u, "MetalExl3MoeParams must be 16-byte multiple");
+static_assert(sizeof(MetalExl3MoeGroupedParams) % 16u == 0u, "MetalExl3MoeGroupedParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

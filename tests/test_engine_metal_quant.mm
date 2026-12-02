@@ -2,14 +2,16 @@
  * Cinder: tests/test_engine_metal_quant.mm
  *
  * Offline unit tests for MetalQuantRegistry: register_ops(), validate_bundle(),
- * PlaneLayout::RowMajor enforcement on GgmlBlock & MlxAffine, custom Tiled2D +
- * InputVec + OutputVec registration, and MetalWeight balanced retain/release.
+ * PlaneLayout::RowMajor enforcement on GgmlBlock & MlxAffine, native Exl3 bundle
+ * validation and its -ENOTSUP embedding guard, custom Tiled2D + InputVec + OutputVec
+ * registration, and MetalWeight balanced retain/release.
  */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include "metal_quant_ops.h"
 #include "model_config.h"
+#include "quant_exl3.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -184,6 +186,79 @@ int main()
 		CHECK(reg.validate_bundle(wb_mlx, 128u, 16u, false) == -EINVAL,
 		      "MLX rejects non-zero tile_row_phase");
 
+		/* Built-in Exl3 (native trellis + Hadamard, 3 planes): validate_bundle() and embedding guard */
+		CHECK(reg.find_ops(WeightFormat::Exl3) != nullptr, "Exl3 registered as a built-in Metal handler");
+		WeightBundle wb_exl3{};
+		wb_exl3.format               = WeightFormat::Exl3;
+		wb_exl3.ggml_type            = GgmlType::Unknown;
+		wb_exl3.n_planes             = 3u;
+		wb_exl3.bits                 = 4u;
+		wb_exl3.group_size           = kExl3HadamardDim;
+		wb_exl3.format_flags         = static_cast<uint32_t>(Exl3Codebook::Mcg);
+		wb_exl3.format_meta[0]       = 8u;   /* halves (4.0 bpw) */
+		wb_exl3.format_meta[1]       = 256u; /* N_pad */
+		wb_exl3.planes[0].dtype      = PlaneDtype::I16;
+		wb_exl3.planes[0].layout     = PlaneLayout::OpaqueBlob;
+		wb_exl3.planes[0].tile_r     = 16u;
+		wb_exl3.planes[0].tile_k     = 16u;
+		wb_exl3.planes[0].nbytes     = static_cast<size_t>(exl3_trellis_nbytes(256u, 256u, 8u));
+		wb_exl3.planes[0].expert_stride = wb_exl3.planes[0].nbytes;
+		wb_exl3.planes[1].dtype      = PlaneDtype::F16;
+		wb_exl3.planes[1].layout     = PlaneLayout::InputVec;
+		wb_exl3.planes[1].nbytes     = 256u * 2u;
+		wb_exl3.planes[1].expert_stride = 0u; /* shared suh */
+		wb_exl3.planes[2].dtype      = PlaneDtype::F16;
+		wb_exl3.planes[2].layout     = PlaneLayout::OutputVec;
+		wb_exl3.planes[2].row_bytes  = 2u;
+		wb_exl3.planes[2].nbytes     = 256u * 2u;
+		wb_exl3.planes[2].expert_stride = 256u * 2u;
+		CHECK(reg.validate_bundle(wb_exl3, 256u, 256u, false) == 0, "valid EXL3 bundle");
+		CHECK(reg.validate_bundle(wb_exl3, 256u, 256u, true) == 0, "valid EXL3 expert bundle (shared suh)");
+
+		WeightBundle wb_exl3_pad = wb_exl3; /* R = 200 < N_pad = 256: svh becomes Tiled2D(128, 1) */
+		wb_exl3_pad.planes[2].layout    = PlaneLayout::Tiled2D;
+		wb_exl3_pad.planes[2].tile_r    = 128u;
+		wb_exl3_pad.planes[2].tile_k    = 1u;
+		wb_exl3_pad.planes[2].row_bytes = 128u * 2u;
+		CHECK(reg.validate_bundle(wb_exl3_pad, 256u, 200u, false) == 0, "valid padded EXL3 bundle");
+		CHECK(reg.validate_bundle(wb_exl3_pad, 256u, 256u, false) == -EINVAL,
+		      "Tiled2D svh requires N_pad > R");
+		CHECK(reg.validate_bundle(wb_exl3_pad, 256u, 100u, false) == -EINVAL,
+		      "EXL3 rejects N_pad - R >= 128");
+
+		WeightBundle bad_exl3 = wb_exl3;
+		bad_exl3.n_planes = 2u;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 256u, false) == -EINVAL, "EXL3 rejects n_planes != 3");
+		bad_exl3 = wb_exl3;
+		bad_exl3.ggml_type = GgmlType::F32;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 256u, false) == -EINVAL, "EXL3 rejects non-Unknown GgmlType");
+		bad_exl3 = wb_exl3;
+		bad_exl3.format_meta[0]  = 5u; /* half-bit width is mul1-only */
+		bad_exl3.bits            = 2u;
+		bad_exl3.format_flags   |= kExl3FlagHalfBit;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 256u, false) == -EINVAL,
+		      "EXL3 rejects half-bit widths with the mcg codebook");
+		bad_exl3 = wb_exl3;
+		bad_exl3.format_meta[1] = 200u;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 200u, false) == -EINVAL, "EXL3 rejects N_pad % 128 != 0");
+		CHECK(reg.validate_bundle(wb_exl3, 192u, 256u, false) == -EINVAL, "EXL3 rejects K % 128 != 0");
+		bad_exl3 = wb_exl3;
+		bad_exl3.planes[0].dtype = PlaneDtype::U8;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 256u, false) == -EINVAL, "EXL3 rejects non-I16 trellis");
+		bad_exl3 = wb_exl3;
+		bad_exl3.planes[0].layout = PlaneLayout::RowMajor;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 256u, false) == -EINVAL, "EXL3 rejects non-OpaqueBlob trellis");
+		bad_exl3 = wb_exl3;
+		bad_exl3.planes[1].layout = PlaneLayout::OutputVec;
+		CHECK(reg.validate_bundle(bad_exl3, 256u, 256u, false) == -EINVAL, "EXL3 rejects non-InputVec suh");
+
+		MetalWeight emb_exl3{};
+		emb_exl3.format   = WeightFormat::Exl3;
+		emb_exl3.n_planes = 3u;
+		const int32_t emb_tok = 0;
+		CHECK(reg.encode_embed(nil, emb_exl3, &emb_tok, nil, nil, 1u, 256u) == -ENOTSUP,
+		      "EXL3 encode_embed must be -ENOTSUP (embeddings stay GgmlBlock)");
+
 		/* 2. register_ops() validation, duplicate rejection, and custom Tiled2D+aux dispatch */
 		CustomMetalState cst{};
 		{
@@ -238,8 +313,8 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 3 of 8) */
-			for (uint32_t slot = 0u; slot < 4u; slot++) {
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 4 of 8) */
+			for (uint32_t slot = 0u; slot < 3u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -248,8 +323,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 5 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 5, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 4 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 4, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -276,7 +351,7 @@ int main()
 		std::fprintf(stderr, "test_engine_metal_quant: %d FAILURES\n", g_fails);
 		return 1;
 	}
-	std::printf("[PASS] metal_quant_registry (validate_bundle, RowMajor guards, register_ops, Tiled2D/aux, shared retain/release)\n");
+	std::printf("[PASS] metal_quant_registry (validate_bundle, RowMajor guards, EXL3 bundle + embed guard, register_ops, Tiled2D/aux, shared retain/release)\n");
 	std::printf("test_engine_metal_quant: ALL TESTS PASSED\n");
 	return 0;
 }
