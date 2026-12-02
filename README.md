@@ -13,7 +13,7 @@ On top of `cinderd`, Cinder provides:
 - **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside an N-slot cross-GPU FIFO handoff ring (`cinder_metal_ring`) with ARM64 coherence barriers for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
 - **Heterogeneous Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`):** Self-contained C++20/ObjC++ LLM runtime with symmetric CPU, Metal 4 MSL, and AMD `gfx1201` HIP 7 backends:
   - **Architectures:** `llama`, `qwen2`, `qwen3`, `qwen35` (hybrid Gated DeltaNet + Full Attention), `qwen35moe` (MoE + embedded MTP), and `qwen4exp` (mHC + QSA + PLE + MoE + standalone/embedded MTP).
-  - **Weight formats:** Multi-shard GGUF (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`) and native zero-copy 3-plane MLX 4-bit/8-bit Affine safetensors (`MLX_Q4_G{32,64,128}`, `MLX_Q8_G{32,64,128}`).
+  - **Weight formats:** Multi-shard GGUF (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`), native zero-copy 3-plane MLX 4-bit/8-bit Affine safetensors (`MLX_Q4_G{32,64,128}`, `MLX_Q8_G{32,64,128}`), and native zero-copy 2-plane Hugging Face FP8 E4M3FN safetensors (`quant_method: "fp8"`, 2D block-scaled `weight_scale_inv`, per-channel/per-tensor `weight_scale`, dynamic FP32 activations).
   - **Execution modes:** `single-metal`, `single-hip`, `single-cpu`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` (external drafter or native MTP).
   - **Serving features (`cinder-serve`):** OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions` with `<think>` reasoning extraction and `stream_options.include_usage`, `/v1/completions`, `/v1/status`, Prometheus `/metrics`), `1..16`-slot iteration-level continuous batching with chunked prefill, hybrid speculative auto-switch, paged KV cache (`block_size = 16`) with independent `F16`/`Q8_0`/`Q4_0` K/V quantization, adaptive 2-pass Split-K FlashDecoding, in-VRAM Copy-on-Write (CoW) prefix sharing, host-RAM hybrid `PrefixCache`, graceful preemption under memory pressure, and clean `SIGTERM` drain for `llama-swap`.
 - **Compatibility GPU Runtimes over `cinderd`:**
@@ -67,7 +67,7 @@ cinder status                  # Live temp, power, clocks, VRAM/GTT, DART pool, 
 ### 2. Pull Models & Chat
 
 ```sh
-# Pull an MLX safetensors repo or a GGUF quant from Hugging Face into ~/.cache/cinder/models
+# Pull an MLX/FP8 safetensors repo or a GGUF quant from Hugging Face into ~/.cache/cinder/models
 cinder pull owner/model-mlx
 cinder pull owner/model-gguf --file Q4_K_M
 cinder models                  # List locally cached models (`cinder models path <id>`, `cinder models rm <id>`)
@@ -85,8 +85,8 @@ cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5."
 # Single-GPU inference (Metal 4 or AMD R9700 HIP 7 — accepts local path or cached model ID)
 cinder infer /path/to/model.gguf --mode single-hip --prompt "Explain Thunderbolt 5." --max-tokens 128
 
-# Native zero-copy 3-plane MLX Affine safetensors directory
-cinder infer /path/to/mlx-model-dir --mode single-hip --prompt "Hello" --max-tokens 64
+# Native zero-copy safetensors directory (MLX Affine or Hugging Face FP8 E4M3FN)
+cinder infer /path/to/safetensors-model-dir --mode single-hip --prompt "Hello" --max-tokens 64
 
 # Heterogeneous MoE expert-split (Apple Silicon trunk + R9700 routed experts)
 cinder infer /path/to/moe-model.gguf --mode expert-split --first-gpu metal --second-gpu hip \
@@ -221,7 +221,7 @@ make dist           # Produce relocatable macOS arm64 release tarball + SHA256SU
 
 - `install.sh` — One-command source installer checking/installing prerequisites (Xcode CLT, Homebrew, formulas, unmodified Apple-signed `TinyGPU.app`) and staging a relocatable prefix.
 - `src/` — `tinygpu_bridge`, `cinderd`, `cinder-stat`, `cinder_probe`, `cinder_compute_smoke`, `libmlg_drm` Cinder transport, `libhsa-runtime64` transport, `libcinder_metal`, `cinder_metal_ring`, and the unified native C++20 CLI (`src/cli/`).
-- `engine/` — Dual-GPU inference engine (`model_store`, `safetensors_hf`, `gguf`, `ggml_dequant`, `quant_format`, `mlx_safetensors`, `model_weight_manifest`, `kv_block_pool`, `backend_state_coordinator`, `prefix_cache`, `backend_cpu`, `backend_metal` + `metal_quant_ops`, `backend_hip` + `hip_quant_ops`, `kernels/`, `scheduler` + `scheduler_exec`, `server`, `cinder-infer`, `cinder-serve`).
+- `engine/` — Dual-GPU inference engine (`model_store`, `safetensors_hf`, `gguf`, `ggml_dequant`, `quant_format`, `mlx_safetensors`, `fp8_safetensors`, `model_weight_manifest`, `kv_block_pool`, `backend_state_coordinator`, `prefix_cache`, `backend_cpu`, `backend_metal` + `metal_quant_ops`, `backend_hip` + `hip_quant_ops`, `kernels/`, `scheduler` + `scheduler_exec`, `server`, `cinder-infer`, `cinder-serve`).
 - `scripts/` — Relocatable prefix & release archive stager (`install-prefix.sh`), runtime build helpers (`build-radv.sh`, `build-llama-vulkan.sh`, `build-loom-serve.sh`, `build-hip.sh`, `fetch-rocm-sysroot.sh`), macOS HIP compiler driver (`cinder-hipcc.sh`), `launchd` service helper (`cinder-service.sh`), and format-seam validator (`check-format-seams.sh`).
 - `packaging/` — Release distribution templates (`packaging/homebrew/cinder.rb.in`).
 - `patches/` — Pinned macOS arm64 patchset for `ROCm/hrx-system`.

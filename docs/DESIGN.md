@@ -138,13 +138,13 @@ The inference stack compiles into `build/cinder-infer` (CLI), `build/cinder-serv
 
 Weight loading and quantized dispatch follow the binding contract in [docs/adr/0002-weight-format-encapsulation-contract.md](adr/0002-weight-format-encapsulation-contract.md) (mechanically enforced by `make check-format-seams`):
 
-- **`ModelStore` (`engine/model_store.{h,cpp}`):** Unified checkpoint interface with format detection strictly in `open_model_store()`. Implemented by `GgufFile` (single/multi-shard GGUF) and `MlxSafetensorsStore` (native zero-copy 3-plane MLX Affine safetensors composing shared `SafetensorsHfArchive` in `engine/safetensors_hf.{h,cpp}`).
-- **`WeightBundle` & `PlaneLayout` (`engine/model_config.h`, `engine/quant_format.{h,cpp}`):** Multi-plane weight descriptor (up to `4` typed planes per tensor) supporting `RowMajor`, `Tiled2D`, `InputVec`, `OutputVec`, and `OpaqueBlob` layouts, layout-aware span/slice helpers (`weight_plane_*_span()`), and multi-plane VRAM budgeting (`TensorView::total_nbytes()`). `GgmlType` stays strictly pure GGUF.
+- **`ModelStore` (`engine/model_store.{h,cpp}`):** Unified checkpoint interface with format detection strictly in `open_model_store()`. Implemented by `GgufFile` (single/multi-shard GGUF), `MlxSafetensorsStore` (native zero-copy 3-plane MLX Affine safetensors), and `Fp8SafetensorsStore` (`engine/fp8_safetensors.{h,cpp}`, native zero-copy 2-plane Hugging Face FP8 E4M3FN `WeightFormat::Fp8Block2D` supporting 2D block-scaled `weight_scale_inv`, per-channel/per-tensor `weight_scale`, and dynamic FP32 activations) — both safetensors loaders compose shared `SafetensorsHfArchive` in `engine/safetensors_hf.{h,cpp}`.
+- **`WeightBundle` & `PlaneLayout` (`engine/model_config.h`, `engine/quant_format.{h,cpp}`):** Multi-plane weight descriptor (up to `4` typed planes per tensor) supporting `RowMajor`, `Tiled2D` (with `tile_r`/`tile_k`/`tile_row_phase` for arbitrary row slicing), `InputVec`, `OutputVec`, and `OpaqueBlob` layouts, layout-aware span/slice helpers (`weight_plane_*_span()`), and multi-plane VRAM budgeting (`TensorView::total_nbytes()`). `GgmlType` stays strictly pure GGUF.
 - **`ModelWeightManifest` (`engine/model_weight_manifest.{h,cpp}`):** Zero-copy semantic resolver between `ModelStore` and backends handling tensor alias resolution, fused-vs-split layouts, shape/type invariants, and derived layer/MTP metadata.
 - **Per-Backend Quant Registries & Modular Kernels:**
   - CPU: `QuantCpuOps` (`engine/quant_format.{h,cpp}`)
-  - Metal 4: `MetalQuantOps` / `MetalQuantRegistry` (`engine/metal_quant_ops.{h,mm}`) + `engine/kernels/{metal_common,quant_ggml,quant_mlx}.metal`
-  - R9700 HIP 7: `HipQuantOps` / `HipQuantRegistry` + `HipQuantDeviceOps` (`engine/hip_quant_ops.{h,cpp}`) + `engine/kernels/{hip_common,quant_ggml,quant_mlx}.hip`
+  - Metal 4: `MetalQuantOps` / `MetalQuantRegistry` (`engine/metal_quant_ops.{h,mm}`) + `engine/kernels/{metal_common,quant_ggml,quant_mlx,quant_fp8}.metal`
+  - R9700 HIP 7: `HipQuantOps` / `HipQuantRegistry` + `HipQuantDeviceOps` (`engine/hip_quant_ops.{h,cpp}`) + `engine/kernels/{hip_common,quant_ggml,quant_mlx,quant_fp8}.hip`
 
 ### 6.2 Symmetric Backends & State Management
 
@@ -167,7 +167,7 @@ Weight loading and quantized dispatch follow the binding contract in [docs/adr/0
 
 ---
 
-## 6. Unified Native CLI & Relocatable Packaging
+## 7. Unified Native CLI & Relocatable Packaging
 
 ### Executable-Relative Prefix Resolution (`src/cli/cinder_paths.{h,cpp}`)
 
@@ -195,5 +195,5 @@ Weight loading and quantized dispatch follow the binding contract in [docs/adr/0
 
 - **Mach-O relocation (`scripts/install-prefix.sh`):** Strips build-tree `LC_RPATH` entries, rewrites staged library dependencies to `@rpath/<name>` with `@loader_path` (dylibs) or `@executable_path/../../lib` (`libexec/cinder/`), ad-hoc re-signs modified Mach-O binaries (`codesign --force --sign -`), and verifies via `otool -L` and `otool -l` that no build-tree or foreign host paths remain. `engine/backend_hip.cpp` searches executable-relative `../../lib/libamdhip64.dylib` and `../../share/cinder/r9700_ops.hsaco` ahead of in-tree paths.
 - **Mode-aware `cinderd` policy (`src/cli/cinder_daemon_check.{h,cpp}`):** `cinder serve`, `cinder chat`, `cinder infer`, and `cinder service install` inspect `--mode` and GPU placement flags so `single-metal` and `single-cpu` execute without requiring `cinderd`, while HIP/hybrid topologies fail fast with actionable remediation if `cinderd` is unreachable.
-- **Model cache & streaming chat (`src/cli/cinder_models.{h,cpp}`, `src/cli/cinder_chat.{h,cpp}`):** `cinder pull` downloads GGUF or MLX safetensors models from Hugging Face into `~/.cache/cinder/models` (or `$CINDER_MODELS_DIR`) using resumable `.part` transfers, `0600` temp auth header files, `/usr/bin/shasum -a 256` LFS verification, and atomic `cinder-model.json` commits. `cinder chat` speaks HTTP/1.1 + chunked SSE directly over POSIX sockets, isolating managed `cinder-serve` subprocesses in their own process group (`setpgid`) so Ctrl-C cancels streaming without terminating the server.
+- **Model cache & streaming chat (`src/cli/cinder_models.{h,cpp}`, `src/cli/cinder_chat.{h,cpp}`):** `cinder pull` downloads GGUF or safetensors (MLX Affine / FP8) models from Hugging Face into `~/.cache/cinder/models` (or `$CINDER_MODELS_DIR`) using resumable `.part` transfers, `0600` temp auth header files, `/usr/bin/shasum -a 256` LFS verification, and atomic `cinder-model.json` commits. `cinder chat` speaks HTTP/1.1 + chunked SSE directly over POSIX sockets, isolating managed `cinder-serve` subprocesses in their own process group (`setpgid`) so Ctrl-C cancels streaming without terminating the server.
 - **Services, optional runtimes & releases (`src/cli/cinder_service.{h,cpp}`, `src/cli/cinder_runtime.{h,cpp}`, `packaging/homebrew/cinder.rb.in`):** `cinder service` manages `~/Library/LaunchAgents/com.cinder.*.plist` and `~/Library/Logs/Cinder/`; `cinder runtime` adds or safely removes optional runtimes using `install.json` (preserving shared dylibs and rejecting traversal/symlink-escape paths); and `make dist` generates clean release archives (`cinder-<ver>-macos-arm64.tar.gz`, omitting `source_root`) with `SHA256SUMS`.
