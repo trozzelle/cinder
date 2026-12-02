@@ -148,9 +148,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_service.o \
 	$(CLI_OBJ_DIR)/cinder_runtime.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-moe-grouping test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve exact-gate perf-gate radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve exact-gate perf-gate radv llama-vulkan loom-serve clean
 
-all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-moe-grouping test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
+all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve
 
 lib-cinder:
 	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
@@ -229,6 +229,8 @@ test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_METAL_EMBED) $(ENGINE_OBJ_
 		-Isrc -Iengine tests/test_engine_moe_grouping.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/backend_cpu.cpp \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_moe_grouping
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine tests/test_engine_prefill_math.cpp -o build/asan/test_engine_prefill_math
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_kv_pool.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/safetensors_hf.cpp \
 		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
 		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
@@ -282,6 +284,7 @@ test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_METAL_EMBED) $(ENGINE_OBJ_
 	./build/asan/test_engine_mlx
 	./build/asan/test_engine_fp8
 	./build/asan/test_engine_moe_grouping
+	./build/asan/test_engine_prefill_math
 	./build/asan/test_engine_metal_quant
 	./build/asan/test_engine_fp8_metal
 	./build/asan/test_engine_kv_pool
@@ -668,6 +671,9 @@ test-engine-fp8-metal: build/test_engine_fp8_metal
 test-engine-moe-grouping: build/test_engine_moe_grouping
 	./build/test_engine_moe_grouping
 
+test-engine-prefill-math: build/test_engine_prefill_math
+	./build/test_engine_prefill_math
+
 exact-gate: build/test_engine_kernel_gate $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	./build/test_engine_kernel_gate --backend metal --mode exact --matmul-path all
 
@@ -841,6 +847,11 @@ build/test_engine_moe_grouping: tests/test_engine_moe_grouping.cpp engine/moe_gr
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_moe_grouping.cpp \
 		$(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
+	@echo "Built $@"
+
+build/test_engine_prefill_math: tests/test_engine_prefill_math.cpp engine/prefill_kernels.h engine/kv_block_pool.h
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_prefill_math.cpp -o $@
 	@echo "Built $@"
 
 build/test_engine_kv_pool: tests/test_engine_kv_pool.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB)
