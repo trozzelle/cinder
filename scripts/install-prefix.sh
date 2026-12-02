@@ -209,7 +209,7 @@ if (( STAGE_EXISTING == 0 )); then
   if (( STAGE_CORE )); then
     step "Building core Cinder binaries and libraries"
     make -C "$ROOT" -j "$NCPU" lib-cinder
-    make -C "$ROOT" -j "$NCPU" cli cinderd cinder-stat metal engine
+    make -C "$ROOT" -j "$NCPU" cli cinderd cinder-stat metal engine serve
   fi
   if has_extra "hip"; then
     step "Building ROCm HIP 7 runtime, ROCm sysroot, and R9700 HSACO kernels"
@@ -529,6 +529,19 @@ if has_extra "radv"; then
   fi
   if [[ -f "$radv_prefix/share/vulkan/icd.d/radeon_icd.json" ]]; then
     stage_file "radv" "$radv_prefix/share/vulkan/icd.d/radeon_icd.json" "share/vulkan/icd.d/radeon_icd.json"
+    python3 - "$PREFIX/share/vulkan/icd.d/radeon_icd.json" <<'PYICD'
+import json, os, sys
+p = sys.argv[1]
+with open(p, "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+if isinstance(doc, dict) and isinstance(doc.get("ICD"), dict):
+    doc["ICD"]["library_path"] = "../../../lib/libvulkan_radeon.dylib"
+tmp = f"{p}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(doc, fh, indent=4)
+    fh.write("\n")
+os.replace(tmp, p)
+PYICD
   elif (( STAGE_EXISTING == 0 )); then
     die "radeon_icd.json not found"
   fi
@@ -644,7 +657,7 @@ out = {
 if source_root:
     out["source_root"] = source_root
 
-tmp_path = manifest_path + ".tmp"
+tmp_path = f"{manifest_path}.tmp.{os.getpid()}"
 with open(tmp_path, "w", encoding="utf-8") as fh:
     json.dump(out, fh, indent=2, sort_keys=True)
     fh.write("\n")

@@ -142,6 +142,13 @@ void test_plist_renderers()
 	assert(p_serve.find("<key>CINDER_SOCKET</key>") != std::string::npos);
 	assert(p_serve.find("<string>/tmp/CinderLogs/cinder-serve.log</string>") != std::string::npos);
 
+	/* 2b. com.cinder.serve in Metal-only mode invokes cinder-serve directly without waiting on cinderd */
+	ServiceInstallConfig metal_cfg = cfg;
+	metal_cfg.serve_mode = "single-metal";
+	const std::string p_serve_metal = render_cinder_serve_plist(paths, metal_cfg, logs_dir);
+	assert(p_serve_metal.find("status --socket") == std::string::npos);
+	assert(p_serve_metal.find("<string>/opt/cinder/libexec/cinder/cinder-serve</string>") != std::string::npos);
+
 	/* 3. com.cinder.loom-serve */
 	const std::string p_loom = render_loom_serve_plist(paths, cfg, logs_dir);
 	assert(p_loom.find("<string>com.cinder.loom-serve</string>") != std::string::npos);
@@ -364,6 +371,24 @@ void test_runtime_remove_and_path_traversal()
 	assert(remove_runtime_from_prefix(prefix, manifest_path, "hsa", &err) == -EINVAL);
 	assert(exists_path(outside_victim));
 	assert(exists_path(prefix + "/lib/libhsa_legit.dylib"));
+
+	/* 6. Reject intermediate symlink directory escaping prefix */
+	{
+		const std::string outside_dir = tmp + "/outside_target";
+		assert(::mkdir(outside_dir.c_str(), 0755) == 0);
+		const std::string outside_file = outside_dir + "/keep.txt";
+		touch_file(outside_file, "preserve-me");
+		assert(::symlink(outside_dir.c_str(), (prefix + "/escape_link").c_str()) == 0);
+
+		InstallManifest sym_m;
+		sym_m.version = "0.1.0-test";
+		sym_m.runtimes.push_back(RuntimeRecord{"hsa", "0.1.0-test", {"escape_link/keep.txt"}});
+		const std::string sym_manifest = prefix + "/share/cinder/sym_install.json";
+		assert(save_install_manifest(sym_manifest, sym_m, &err) == 0);
+
+		assert(remove_runtime_from_prefix(prefix, sym_manifest, "hsa", &err) == -EPERM);
+		assert(exists_path(outside_file));
+	}
 
 	rm_rf(tmp);
 	std::printf("  [PASS] runtime removal, shared-file preservation & path-traversal rejection\n");

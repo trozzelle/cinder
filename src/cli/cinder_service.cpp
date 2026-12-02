@@ -280,9 +280,16 @@ int run_cmd_capture(const std::vector<std::string> &argv, std::string &out)
 
 	::close(pipefd[1]);
 	char buf[4096];
-	ssize_t n = 0;
-	while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
-		out.append(buf, static_cast<size_t>(n));
+	while (true) {
+		ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+		if (n > 0) {
+			out.append(buf, static_cast<size_t>(n));
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			break;
+		}
+	}
 	::close(pipefd[0]);
 
 	int status = 0;
@@ -344,7 +351,7 @@ int bootstrap_label(const std::string &agents_dir, const char *label)
 
 int write_text_file(const std::string &path, const std::string &content)
 {
-	const std::string tmp = path + ".tmp";
+	const std::string tmp = path + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
 	{
 		std::ofstream ofs(tmp, std::ios::out | std::ios::trunc);
 		if (!ofs.is_open())
@@ -601,27 +608,34 @@ std::string render_cinder_serve_plist(const InstallPaths &paths,
 	if (!hsaco.empty())
 		spec.env_vars.emplace_back("CINDER_HSACO", hsaco);
 
-	spec.program_args = {
-		"/bin/sh",
-		"-c",
-		kWaitAndExecScript,
-		"cinder-serve-launch",
-		cinder_cli_binary_path(paths),
-		cfg.socket_path,
-		kLabelServe,
-		find_libexec_binary(paths, "cinder-serve"),
-		"--model", cfg.model_path,
-	};
+	std::vector<std::string> serve_flags = {"--model", cfg.model_path};
 	if (!cfg.serve_mode.empty()) {
-		spec.program_args.push_back("--mode");
-		spec.program_args.push_back(cfg.serve_mode);
+		serve_flags.push_back("--mode");
+		serve_flags.push_back(cfg.serve_mode);
 	}
-	spec.program_args.push_back("--host");
-	spec.program_args.push_back(cfg.listen_host);
-	spec.program_args.push_back("--port");
-	spec.program_args.push_back(std::to_string(cfg.listen_port));
+	serve_flags.push_back("--host");
+	serve_flags.push_back(cfg.listen_host);
+	serve_flags.push_back("--port");
+	serve_flags.push_back(std::to_string(cfg.listen_port));
 	for (const auto &extra : cfg.extra_server_args)
-		spec.program_args.push_back(extra);
+		serve_flags.push_back(extra);
+
+	if (engine_args_require_hip(serve_flags)) {
+		spec.program_args = {
+			"/bin/sh",
+			"-c",
+			kWaitAndExecScript,
+			"cinder-serve-launch",
+			cinder_cli_binary_path(paths),
+			cfg.socket_path,
+			kLabelServe,
+			find_libexec_binary(paths, "cinder-serve"),
+		};
+	} else {
+		spec.program_args = {find_libexec_binary(paths, "cinder-serve")};
+	}
+	for (const auto &arg : serve_flags)
+		spec.program_args.push_back(arg);
 
 	return render_plist_xml(spec);
 }

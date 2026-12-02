@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -319,7 +320,10 @@ int remove_runtime_from_prefix(const std::string &prefix,
 		}
 	}
 
-	const std::string prefix_norm = strip_trailing_slashes(prefix);
+	char prefix_real_buf[PATH_MAX];
+	std::string prefix_norm = strip_trailing_slashes(prefix);
+	if (::realpath(prefix_norm.c_str(), prefix_real_buf) != nullptr)
+		prefix_norm = strip_trailing_slashes(prefix_real_buf);
 
 	/* Collect files still referenced by other installed runtimes so shared
 	 * libraries (e.g., libmlg_drm.dylib shared by hip and radv) are preserved. */
@@ -329,6 +333,24 @@ int remove_runtime_from_prefix(const std::string &prefix,
 			continue;
 		for (const auto &f : other->files)
 			shared_files.insert(f);
+	}
+
+	/* Verify no intermediate symlink under prefix redirects a tracked entry outside prefix. */
+	for (const auto &rel : it->files) {
+		if (shared_files.count(rel) != 0u)
+			continue;
+		const std::string full = prefix_norm + "/" + rel;
+		const std::string parent = parent_dir(full);
+		char parent_real_buf[PATH_MAX];
+		if (::realpath(parent.c_str(), parent_real_buf) != nullptr) {
+			const std::string parent_real = strip_trailing_slashes(parent_real_buf);
+			if (parent_real != prefix_norm &&
+			    parent_real.rfind(prefix_norm + "/", 0u) != 0u) {
+				if (err)
+					*err = "refusing to remove path whose parent resolves outside prefix: " + rel;
+				return -EPERM;
+			}
+		}
 	}
 
 	/* Remove tracked files/symlinks/directories strictly inside prefix. */
