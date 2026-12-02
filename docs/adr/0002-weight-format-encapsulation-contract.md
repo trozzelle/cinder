@@ -25,14 +25,12 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 - Non-GGUF formats MUST NOT add private `GgmlType` IDs (no `>= 100` entries). They identify themselves with a distinct `WeightFormat` enumerator and set `TensorView::type = GgmlType::Unknown` and `WeightBundle::ggml_type = GgmlType::Unknown`.
 - Format-specific parameters travel in `WeightBundle` (`bits`, `group_size`, `format_flags`, `format_meta[2]`) and `WeightPlane` (`dtype`, `layout`, `row_bytes`, `expert_stride`, `tile_r`, `tile_k`).
 
-### 2. Core Backends, Manifest, and Scheduler Must Remain 100% Format-Agnostic
-- The following files MUST NOT branch on concrete `WeightFormat::*` values or hardcode per-format byte layouts, element alignments, or plane counts:
-  - `engine/backend_cpu.cpp`
-  - `engine/backend_metal.mm`
-  - `engine/backend_hip.cpp`
-  - `engine/model_weight_manifest.cpp`
-  - `engine/scheduler.cpp`
-  - `engine/scheduler_exec.cpp`
+### 2. Core Engine Files Must Remain 100% Format-Agnostic (Allowlist Rule)
+- **Only** format-owning modules in `engine/` may reference concrete `WeightFormat::*` values:
+  - Data contract: `engine/model_config.h`
+  - Format loaders & dequantizers: `engine/gguf.{h,cpp}`, `engine/ggml_dequant.{h,cpp}`, `engine/*_safetensors.{h,cpp}`
+  - Backend quant registries & handlers: `engine/quant_format.{h,cpp}`, `engine/quant_*.{h,cpp}`, `engine/metal_quant_ops.{h,mm}`, `engine/metal_quant_*.{h,mm}`, `engine/hip_quant_ops.{h,cpp}`, `engine/hip_quant_*.{h,cpp}`
+- **Every other file in `engine/`** — including `backend_cpu.cpp`, `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, `scheduler.cpp`, `scheduler_exec.cpp`, `backend_state_coordinator.cpp`, `kv_block_pool.cpp`, `prefix_cache.cpp`, `server.cpp`, and any newly added core engine file — MUST NOT branch on `WeightFormat::*` or hardcode per-format byte layouts, element alignments, or plane counts.
 - All format-specific validation, slicing, dequantization, and kernel launch logic MUST dispatch through:
   - **CPU:** `QuantCpuOps` (`engine/quant_format.{h,cpp}`)
   - **Metal 4:** `MetalQuantOps` / `MetalQuantRegistry` (`engine/metal_quant_ops.{h,mm}`)
@@ -53,19 +51,23 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 - Multi-plane formats MUST NOT repack into 1D host buffers on boot inside `ModelStore::materialize_tensor()`. Calling `materialize_tensor()` on a multi-plane format MUST fail fast with `-ENOTSUP` **before** reserving host scratch (including for `StackedExperts`).
 
 ### 4. Account for All Planes in VRAM & Placement Estimation
-- Any VRAM, memory, or split-placement estimator (especially `engine/scheduler.cpp`) MUST use `TensorView::total_nbytes()` (overflow-safe sum of `bundle.planes[0..n_planes)` when present) and NEVER raw `tv.nbytes` (which covers only plane 0 for multi-plane formats).
+- Any VRAM, memory, upload-budget, or split-placement code — specifically across `engine/scheduler.cpp`, `engine/scheduler_exec.cpp`, `engine/backend_metal.mm`, and `engine/backend_hip.cpp` — MUST use `TensorView::total_nbytes()` (overflow-safe sum of `bundle.planes[0..n_planes)` when present) or `weight_plane_*_span()`, and NEVER raw `tv.nbytes` (which covers only plane 0 for multi-plane formats).
 
 ### 5. Share Container Plumbing; Isolate Format Loaders Behind `open_model_store()`
 - New safetensors-backed formats MUST compose `SafetensorsHfArchive` (`engine/safetensors_hf.{h,cpp}`) for shard `mmap`, `config.json` / `tokenizer.json` parsing, and canonical HF→GGML key mapping rather than duplicating container code or modifying `MlxSafetensorsStore` / `GgufFile`.
-- `engine/gguf.cpp` MUST NOT include `safetensors_hf.h` or `mlx_safetensors.h`; `engine/safetensors_hf.cpp` MUST NOT include `gguf.h` or format-specific store headers (`mlx_safetensors.h`, etc.).
+- `engine/gguf.{h,cpp}` MUST NOT include `safetensors_hf.h` or `*_safetensors.h`; `engine/safetensors_hf.{h,cpp}` MUST NOT include `gguf.h` or `*_safetensors.h`; each `engine/*_safetensors.{h,cpp}` MUST NOT include `gguf.h` or another format's `*_safetensors.h`.
 - Checkpoint format detection lives strictly in `open_model_store()` (`engine/model_store.cpp`). Unsupported `quant_method` directories MUST return `-ENOTSUP` with a descriptive error rather than silently misinterpreting weights.
+- If a future format uses a non-safetensors container (e.g., a custom binary archive), it MUST implement `ModelStore` in its own isolated `engine/<fmt>_store.{h,cpp}` wired strictly in `open_model_store()` and add itself to `scripts/check-format-seams.sh` in the same PR.
 
-### 6. Modular Per-Format GPU Kernels
+### 6. Modular Per-Format GPU Kernels & Shared Primitives
 - Format-specific GPU kernels MUST reside in dedicated files:
-  - `engine/kernels/quant_<fmt>.metal` (included via one `#include` in `engine/kernels/metal_ops.metal`)
-  - `engine/kernels/quant_<fmt>.hip` (included via one `#include` in `engine/kernels/r9700_ops.hip`)
-- Shared math/type/reduction helpers live in `engine/kernels/metal_common.metal` and `engine/kernels/hip_common.hip`; shared host/device parameter structs live in `engine/kernels/metal_params.h`.
-- Never place format-specific quantized kernels inside `metal_ops.metal`, `r9700_ops.hip`, `quant_ggml.*`, or `quant_mlx.*`.
+  - `engine/kernels/quant_<fmt>.metal` — included via one `#include` in `engine/kernels/metal_ops.metal` **and** listed in `ENGINE_METAL_KERNEL_SRCS` in `Makefile`.
+  - `engine/kernels/quant_<fmt>.hip` — included via one `#include` in `engine/kernels/r9700_ops.hip`.
+- Shared math/type/plane-read/activation/wave-reduction helpers live **only** in `engine/kernels/metal_common.metal` and `engine/kernels/hip_common.hip`; shared host/device parameter structs live in `engine/kernels/metal_params.h`.
+- Format kernel files (`quant_<fmt>.{metal,hip}`), `metal_ops.metal`, and `r9700_ops.hip` MUST NOT:
+  - place format-specific quantized kernels inside `metal_ops.metal`, `r9700_ops.hip`, or another format's `quant_<other>.*` file,
+  - `#include` another format's `quant_<other>.{metal,hip}` file, or
+  - re-define shared helpers owned by `metal_common.metal` / `hip_common.hip`, or inline raw `__shfl_down` / `__shfl_xor` wave reductions inside `quant_<fmt>.hip` files (use `wave32_*` / `warp_sum_32` from `hip_common.hip`).
 - Both the offline `.metallib` build (`xcrun metal`), the runtime MSL `#include` inliner (`CINDER_METAL_KERNELS_PATH`), and the `gfx1201` `.hsaco` build (`scripts/cinder-hipcc.sh`) MUST compile cleanly with `-Wall -Wextra -Werror`.
 
 ### 7. Format-Owned Shared Device Tables & Safe Teardown
@@ -75,21 +77,40 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 
 ---
 
+## Owning-Module Seam Map
+
+| Concern | Owning File(s) / Seam to Extend | Never Put This In |
+|---|---|---|
+| Format enum, `PlaneLayout`, `WeightPlane`, `WeightBundle` | `engine/model_config.h` | `GgmlType` (GGUF-only) |
+| Shared plane sizing & row/expert span math | `engine/quant_format.{h,cpp}` (`weight_plane_*_span`) | `backend_*.{cpp,mm}`, `model_weight_manifest.cpp` |
+| Safetensors container (`mmap`, `config.json`, key map) | `engine/safetensors_hf.{h,cpp}` (`SafetensorsHfArchive`) | Per-format loader copies |
+| Checkpoint format detection & dispatch | `engine/model_store.cpp` (`open_model_store`) | `gguf.cpp`, `safetensors_hf.cpp`, `*_safetensors.cpp` |
+| Format-specific checkpoint loader | `engine/<fmt>_safetensors.{h,cpp}` (or `<fmt>_store.{h,cpp}`) | `gguf.*`, `mlx_safetensors.*` |
+| CPU format validation, slicing, dequant, dot | `QuantCpuOps` (`engine/quant_format.cpp` or `engine/quant_<fmt>.cpp`) | `backend_cpu.cpp`, `model_weight_manifest.cpp` |
+| Metal 4 kernels & shared MSL helpers | `engine/kernels/quant_<fmt>.metal`, `metal_common.metal` | `metal_ops.metal`, other `quant_*.metal` |
+| Metal 4 pipeline/table/dispatch handler | `MetalQuantOps` (`engine/metal_quant_ops.mm` or `engine/metal_quant_<fmt>.mm`) | `backend_metal.mm` |
+| R9700 HIP 7 kernels & shared HIP helpers | `engine/kernels/quant_<fmt>.hip`, `hip_common.hip` | `r9700_ops.hip`, other `quant_*.hip` |
+| R9700 HIP 7 function/table/dispatch handler | `HipQuantOps` (`engine/hip_quant_ops.cpp` or `engine/hip_quant_<fmt>.cpp`) | `backend_hip.cpp` |
+| Multi-plane VRAM & placement budgeting | `TensorView::total_nbytes()` (`engine/scheduler.cpp`) | Raw `tv.nbytes` |
+
+---
+
 ## Checklist for Adding a New Format (`<fmt>`)
 
-Follow the shallow 2-level fan-out PR split (`AGENTS.md`):
+Follow the shallow 2-level fan-out PR split (`AGENTS.md`). To keep registry files modular as formats grow, new format handlers may live in dedicated `engine/quant_<fmt>.cpp`, `engine/metal_quant_<fmt>.mm`, and `engine/hip_quant_<fmt>.cpp` files registered via `register_ops()` rather than appending indefinitely to the base registry files.
 
 1. **PR 1 — Contracts, Loader & CPU Oracle (disjoint from Metal/HIP backends):**
    - Add `WeightFormat::<Fmt>` in `engine/model_config.h` (do **not** touch `GgmlType`).
    - Add `engine/<fmt>_safetensors.{h,cpp}` (composing `SafetensorsHfArchive`) and wire detection in `open_model_store()` (`engine/model_store.cpp`).
-   - Add CPU `QuantCpuOps` handler (`validate_matrix`, `validate_expert`, `slice_rows`, `slice_expert`, `dequant_row`, `dot_row`) registered in `engine/quant_format.cpp`.
+   - Add CPU `QuantCpuOps` handler (`validate_matrix`, `validate_expert`, `slice_rows`, `slice_expert`, `dequant_row`, `dot_row`) registered via `QuantCpuOps` in `engine/quant_format.cpp` (or `engine/quant_<fmt>.cpp`).
    - Add standalone zero-GPU unit tests (bundle validation, zero-copy `materialize_bundle`, row/expert slicing, `total_nbytes()`, `materialize_tensor() == -ENOTSUP`, CPU reference math).
 2. **PR 2a (Metal 4) & PR 2b (R9700 HIP 7) — Parallel Worktrees on Disjoint Files:**
-   - **2a:** Add `engine/kernels/quant_<fmt>.metal` (+ `#include` in `metal_ops.metal` and add the file to `ENGINE_METAL_KERNEL_SRCS` in `Makefile` for incremental `.metallib` / embedded MSL builds) and register `MetalQuantOps` in `engine/metal_quant_ops.mm`. Add CPU↔Metal parity tests and `test_engine_metal_quant` validation coverage.
-   - **2b:** Add `engine/kernels/quant_<fmt>.hip` (+ `#include` in `r9700_ops.hip`) and register `HipQuantOps` in `engine/hip_quant_ops.cpp`. Add mock-HIP dispatch, rollback, and shared-table leak tests in `tests/test_engine_hip_mock.cpp`.
+   - **2a:** Add `engine/kernels/quant_<fmt>.metal` (+ `#include` in `metal_ops.metal` and add to `ENGINE_METAL_KERNEL_SRCS` in `Makefile`) and register `MetalQuantOps` (`engine/metal_quant_ops.mm` or `engine/metal_quant_<fmt>.mm`). Add CPU↔Metal parity tests and `test_engine_metal_quant` validation coverage.
+   - **2b:** Add `engine/kernels/quant_<fmt>.hip` (+ `#include` in `r9700_ops.hip`) and register `HipQuantOps` (`engine/hip_quant_ops.cpp` or `engine/hip_quant_<fmt>.cpp`). Add mock-HIP dispatch, rollback, and shared-table leak tests in `tests/test_engine_hip_mock.cpp`.
    - Neither PR 2a nor PR 2b should need edits to `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, or `scheduler.cpp`.
 3. **PR 3 — Integration, Docs & Live Hardware Verification:**
    - Compile `build/engine/r9700_ops.hsaco` fresh (`-O3 -Wall -Wextra -Werror`) and verify live M5 Ultra + R9700 exact greedy parity (`single-metal`, `single-hip`, `layer-split` / `expert-split`) with `0` leaked DART allocations.
+   - Report every backend explicitly as `verified` or `unrun` in PR verification notes (unrun is never implied passed).
    - Update `CONTEXT.md`, `README.md`, and `docs/DESIGN.md`.
 
 ---
@@ -97,10 +118,11 @@ Follow the shallow 2-level fan-out PR split (`AGENTS.md`):
 ## Automated Enforcement
 
 `scripts/check-format-seams.sh` (`make check-format-seams`, automatically invoked by `make test-asan`) mechanically verifies:
-1. Zero `WeightFormat::` references in `backend_cpu.cpp`, `backend_metal.mm`, `backend_hip.cpp`, `model_weight_manifest.cpp`, `scheduler.cpp`, and `scheduler_exec.cpp`.
-2. No private non-GGUF (`>= 100` or `MLX_`) IDs inside `enum class GgmlType` in `engine/model_config.h`.
-3. No raw `.nbytes` / `->nbytes` weight-size accounting in `engine/scheduler.cpp` (must use `total_nbytes()`).
-4. No cross-format loader header coupling (`gguf.cpp` ↔ `safetensors_hf.h`/`mlx_safetensors.h`, `safetensors_hf.cpp` ↔ `gguf.h`/`mlx_safetensors.h`).
-5. No format-specific MLX/GGML quantized kernel definitions leaked into `metal_ops.metal`, `r9700_ops.hip`, or across `quant_ggml.*` / `quant_mlx.*`.
+1. **Allowlisted `WeightFormat::` usage:** zero `WeightFormat::` references anywhere in `engine/` outside the explicit format-owning modules (`model_config.h`, `gguf.*`, `ggml_dequant.*`, `*_safetensors.*`, `quant_format.*`, `quant_*.*`, `metal_quant_*.*`, `hip_quant_*.*`).
+2. **Pure `GgmlType`:** no private non-GGUF (`>= 100`, non-literal, or `MLX_`/`EXL*`/`FP8`/`AWQ`/`GPTQ`/`PARO*`) IDs inside `enum class GgmlType` in `engine/model_config.h`, and zero `GgmlType::MLX_*` references anywhere in `engine/`.
+3. **Multi-plane VRAM accounting:** no raw `.nbytes` / `->nbytes` accesses in `engine/scheduler.cpp`, `engine/scheduler_exec.cpp`, `engine/backend_metal.mm`, or `engine/backend_hip.cpp` (must use `total_nbytes()` or `weight_plane_*_span()`).
+4. **Loader header isolation:** no cross-format `#include` coupling across `gguf.{h,cpp}`, `safetensors_hf.{h,cpp}`, and `*_safetensors.{h,cpp}`.
+5. **Modular GPU kernels & build wiring:** no format-specific quantized kernels leaked into `metal_ops.metal`, `r9700_ops.hip`, or across `quant_ggml.*`/`quant_mlx.*`; no cross-format `quant_<a\>.{metal,hip}` → `quant_<b\>.{metal,hip}` `#include`s; every `engine/kernels/quant_*.metal` is wired into `metal_ops.metal` and `Makefile`'s `ENGINE_METAL_KERNEL_SRCS`, and every `engine/kernels/quant_*.hip` is wired into `r9700_ops.hip`.
+6. **Shared kernel primitive anti-duplication:** no re-definition of helper functions owned by `metal_common.metal` / `hip_common.hip` across any other kernel file, and no raw `__shfl_down`/`__shfl_xor` wave reductions inside `engine/kernels/quant_*.hip`.
 
 Any change that intentionally alters these seams MUST update this ADR and `scripts/check-format-seams.sh` in the same PR with explicit rationale.
