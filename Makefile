@@ -92,6 +92,8 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/quant_ggml.metal \
 	engine/kernels/quant_mlx.metal \
 	engine/kernels/quant_fp8.metal \
+	engine/kernels/metal_flash_attn.metal \
+	engine/kernels/metal_deltanet_chunk.metal \
 	engine/kernels/metal_ops.metal
 # Companion Metal 4 (-std=metal4.0) library: MetalPerformancePrimitives matmul2d kernels.
 # metal4_quant_<fmt>.metal re-use their own quant_<fmt>.metal tile loaders, so those are

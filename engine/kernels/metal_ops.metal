@@ -754,6 +754,8 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 	}
 }
 
+#include "metal_flash_attn.metal"
+
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. swiglu_mul, add_residual, zero_f32, concat_2d                       */
 /* -------------------------------------------------------------------------- */
@@ -1164,6 +1166,8 @@ kernel void deltanet_recurrence_norm_batched(device const float      *qkv_conv  
 					tg_mem, tg_red0, tg_red1, vh, t, false,
 					tid, tg_size2.x * tg_size2.y, sg, lane, n_sg);
 }
+
+#include "metal_deltanet_chunk.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 9. Zero-copy wire conversion directly against shared Stage 2a MTLBuffer    */
