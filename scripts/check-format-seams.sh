@@ -603,7 +603,7 @@ def check_kernel_modularity(relpath: str, src: str, pat: re.Pattern, reason: str
 
 
 def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
-    """ADR 0002 Invariant 6: shared helpers live only in their owner files.
+    """ADR 0002 Invariant 7: shared helpers live only in their owner files.
 
     Owners (Metal): metal_common.metal (required), metal_mma.metal (optional matrix-core
     primitives). Owners (HIP): hip_common.hip (required), hip_wmma.hip (optional).
@@ -855,11 +855,11 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if path.name not in hip_ops_includes:
             errors.append(f"{rel}: not #included by engine/kernels/r9700_ops.hip")
 
-    # 6. Shared kernel primitive anti-duplication (metal_common/metal_mma/metal4_mpp, hip_common/hip_wmma).
-    errors.extend(check_shared_kernel_primitives(root))
-
-    # 7. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
+    # 6. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
     errors.extend(check_metal4_kernel_seams(root, makefile_src))
+
+    # 7. Shared kernel primitive anti-duplication (metal_common/metal_mma/metal4_mpp, hip_common/hip_wmma).
+    errors.extend(check_shared_kernel_primitives(root))
 
     return errors
 
@@ -932,7 +932,7 @@ def run_self_tests() -> None:
         "engine/kernels/quant_exl3.metal",
     }
 
-    # 6. Shared kernel primitive anti-duplication & raw HIP shuffle guard.
+    # 7. Shared kernel primitive anti-duplication & raw HIP shuffle guard.
     sample_common = (
         "#define MACRO_FN(x) inline float macro_not_fn(int x) { return 0.0f; }\n"
         "struct alignas(16) AlignedRec { int x; };\n"
@@ -970,7 +970,7 @@ def run_self_tests() -> None:
     assert check_no_raw_hip_shuffles("quant_exl3.hip", "// __shfl_down(v, 16, 32)\nfloat s = wave32_sum(v);\n") == []
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v += __shfl_down(v, 16, 32);\nv += __shfl_xor_sync(0xffffffffu, v, 8, 32);\n")) == 2
 
-    # 7. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
+    # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
     run_metal4_self_tests()
 
 

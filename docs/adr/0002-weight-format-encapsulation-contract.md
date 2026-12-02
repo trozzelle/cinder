@@ -68,7 +68,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 
 ### 7. Format-Owned Shared Device Tables & Safe Teardown
 - Shared read-only tables (codebooks, Hadamard LUTs, permutation tables) MUST be owned inside the format handler's opaque `state`, never as ad-hoc fields on `MetalBackend` or `HipBackend`:
-  - **Metal:** allocate in `MetalQuantOps::init_pipelines(state, device, library)` and release in `release_pipelines(state)` (under `-fno-objc-arc`, explicit balanced retain/release).
+  - **Metal:** allocate in `MetalQuantOps::init_pipelines(state, device, library, metal4_library)` and release in `release_pipelines(state)` (under `-fno-objc-arc`, explicit balanced retain/release).
   - **HIP:** allocate via `HipQuantDeviceOps::alloc_upload` in `HipQuantOps::load_functions(state, loader_ctx, get_fn, dev_ops)` and free via `HipQuantDeviceOps::free_dev` in `reset(state, dev_ops)`.
   - Partial init failure MUST roll back cleanly with zero leaked GPU/DART allocations.
 

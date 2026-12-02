@@ -1415,6 +1415,21 @@ bool HipQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 	return e && e->ops.launch_moe_grouped_gate_up && e->ops.launch_moe_grouped_down;
 }
 
+bool HipQuantRegistry::supports_grouped_moe_layer(const HipExpertWeight &gate,
+						  const HipExpertWeight &up,
+						  bool fused_gate_up,
+						  const HipExpertWeight &down) const
+{
+	if (gate.format != down.format || (!fused_gate_up && gate.format != up.format))
+		return false;
+	if (!supports_grouped_moe(gate.format))
+		return false;
+	const auto *e = impl_->lookup(gate.format);
+	if (!e->ops.supports_grouped_moe_layer)
+		return true;
+	return e->ops.supports_grouped_moe_layer(e->state, gate, up, fused_gate_up, down);
+}
+
 int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,
 				   const HipWeight &emb,
 				   void *token_ids_buf,

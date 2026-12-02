@@ -77,6 +77,9 @@ inline int moe_group_tokens_cpu(const int32_t *expert_ids,
 
 	const uint32_t n_local = exp_end - exp_start;
 	const uint64_t n_slots = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k);
+	/* Counts, offsets and sorted indices are 32-bit and kMoeInvalidSortedIdx is reserved. */
+	if (n_slots >= static_cast<uint64_t>(kMoeInvalidSortedIdx))
+		return -EINVAL;
 
 	out = MoeGroupCpuResult{};
 	out.expert_counts.assign(n_local, 0u);
@@ -122,9 +125,10 @@ inline int moe_group_tokens_cpu(const int32_t *expert_ids,
 	for (uint32_t e = 0u; e < n_local; e++) {
 		const uint32_t cnt = out.expert_counts[e];
 		const uint32_t base = out.expert_offsets[e];
-		for (uint32_t m0 = 0u; m0 < cnt; m0 += tile_m) {
-			const uint32_t len = (cnt - m0 < tile_m) ? (cnt - m0) : tile_m;
-			out.tile_map.push_back(MoeGroupTileDesc{e, base + m0, len, 0u});
+		for (uint64_t m0 = 0u; m0 < static_cast<uint64_t>(cnt); m0 += tile_m) {
+			const uint32_t rem = cnt - static_cast<uint32_t>(m0);
+			const uint32_t len = (rem < tile_m) ? rem : tile_m;
+			out.tile_map.push_back(MoeGroupTileDesc{e, base + static_cast<uint32_t>(m0), len, 0u});
 		}
 	}
 	return 0;

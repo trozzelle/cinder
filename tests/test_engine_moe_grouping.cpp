@@ -121,7 +121,7 @@ void test_max_group_tiles()
 		CHECK(bound >= need, "concentrated routing fits in bound");
 	}
 
-	/* Exact worst case: bound is attained (n_local experts each with a partial tile + full tiles) */
+	/* Closed-form upper bound min(T, n_local + floor(T / tile_m)) for these inputs */
 	CHECK(moe_max_group_tiles(32u, 2u, 8u, 16u) == 12u, "n_local + T/tile_m = 8 + 4");
 	CHECK(moe_max_group_tiles(32u, 2u, 2u, 16u) == 6u, "n_local + T/tile_m = 2 + 4");
 
@@ -340,6 +340,12 @@ void test_group_negative()
 	CHECK(moe_group_tokens_cpu(ids, 2u, 2u, 5u, 4u, 16u, r) == -EINVAL, "exp_start > exp_end rejected");
 	CHECK(moe_group_tokens_cpu(ids, 2u, 2u, 0u, 4u, 0u, r) == -EINVAL, "tile_m == 0 rejected");
 	CHECK(moe_group_tokens_cpu(nullptr, 2u, 0u, 0u, 4u, 16u, r) == 0, "null ids with top_k 0 is ok");
+	/* n_tokens * top_k = 2^32 does not fit 32-bit counts/offsets and would collide with
+	 * kMoeInvalidSortedIdx; rejected before ids are read or any output is allocated. */
+	CHECK(moe_group_tokens_cpu(ids, 0x10000000u, 16u, 0u, 4u, 16u, r) == -EINVAL,
+	      "n_slots >= kMoeInvalidSortedIdx rejected");
+	CHECK(moe_group_tokens_cpu(ids, 0xFFFFFFFFu, 1u, 0u, 4u, 16u, r) == -EINVAL,
+	      "n_slots == kMoeInvalidSortedIdx rejected");
 }
 
 } /* namespace */

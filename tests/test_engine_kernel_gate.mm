@@ -1745,8 +1745,18 @@ private:
 		std::vector<std::string> cands;
 		if (const char *env = std::getenv("CINDER_METAL_KERNELS_PATH"); env && env[0] != '\0') {
 			const std::string p(env);
-			if (p.size() > 9u && p.compare(p.size() - 9u, 9u, ".metallib") == 0)
-				cands.push_back(p);
+			if (p.size() <= 9u || p.compare(p.size() - 9u, 9u, ".metallib") != 0) {
+				err = "CINDER_METAL_KERNELS_PATH=" + p +
+				      ": source mode unsupported by kernel gate; build build/engine/metal_ops.metallib";
+				return false;
+			}
+			lib_ = load_metallib(p);
+			if (lib_ == nil) {
+				err = "CINDER_METAL_KERNELS_PATH=" + p + ": failed to load metallib";
+				return false;
+			}
+			lib_desc_ = p;
+			return true;
 		}
 		const std::string exe_dir = executable_dir();
 		if (!exe_dir.empty()) {
@@ -1780,12 +1790,16 @@ private:
 
 	void load_metal4_library()
 	{
+#if defined(__MAC_26_0)
 		if (@available(macOS 26.0, *)) {
 			if (![dev_ supportsFamily:MTLGPUFamilyApple10])
 				return;
 		} else {
 			return;
 		}
+#else
+		return;
+#endif
 		std::vector<std::string> cands;
 		if (const char *env = std::getenv("CINDER_METAL4_METALLIB"); env && env[0] != '\0')
 			cands.emplace_back(env);

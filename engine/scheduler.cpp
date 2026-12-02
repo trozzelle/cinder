@@ -8,6 +8,7 @@
  */
 
 #include "scheduler.h"
+#include "moe_grouping.h"
 #include "prefix_cache.h"
 
 #include <algorithm>
@@ -221,6 +222,20 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += cap * cfg.n_experts * sizeof(float);
 			const uint64_t d_sh = (cfg.d_ff_shared > 0u) ? cfg.d_ff_shared : cfg.d_ff_expert;
 			bytes += cap * (2ull * d_sh + d) * sizeof(float);
+		}
+
+		/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
+		 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
+		constexpr uint32_t kGroupedMoeMaxExperts = 512u;
+		constexpr uint32_t kGroupedMoeTileRows   = 64u;
+		if (opts.matmul_path != MatmulPath::Scalar && cfg.n_experts <= kGroupedMoeMaxExperts) {
+			const uint32_t n_local = cfg.n_experts;
+			const uint32_t cap32   = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
+			bytes += cap * top_k * (4ull * d + 8ull);
+			bytes += static_cast<uint64_t>(moe_max_group_tiles(cap32, static_cast<uint32_t>(top_k),
+									   n_local, kGroupedMoeTileRows)) *
+				 sizeof(MoeGroupTileDesc);
+			bytes += (static_cast<uint64_t>(n_local) + 2ull) * sizeof(uint32_t);
 		}
 	}
 

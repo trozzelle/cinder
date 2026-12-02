@@ -192,6 +192,17 @@ struct HipQuantOps {
 				       uint32_t max_tiles,
 				       uint32_t d_ff_exp,
 				       uint32_t d_model) = nullptr;
+
+	/*
+	 * Optional per-layer veto for the grouped path (nullable). Called only after the
+	 * generic format checks pass; return false when this layer's expert weights cannot
+	 * be served by the grouped handlers (e.g. unsupported layout or shape).
+	 */
+	bool (*supports_grouped_moe_layer)(const void *state,
+					   const HipExpertWeight &gate,
+					   const HipExpertWeight &up,
+					   bool fused_gate_up,
+					   const HipExpertWeight &down) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -211,6 +222,11 @@ public:
 	const HipQuantOps *find(WeightFormat fmt) const;
 	int validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is_expert) const;
 	bool supports_grouped_moe(WeightFormat fmt) const;
+	/* True when gate/up/down share one grouped-capable format and the format accepts this layer. */
+	bool supports_grouped_moe_layer(const HipExpertWeight &gate,
+					const HipExpertWeight &up,
+					bool fused_gate_up,
+					const HipExpertWeight &down) const;
 
 	int launch_embed(const HipQuantLaunchCtx &lc,
 			 const HipWeight &emb,
