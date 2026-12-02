@@ -84,13 +84,29 @@ METAL_DYLIB   := $(METAL_OUT_DIR)/libcinder_metal.dylib
 ENGINE_OBJ_DIR := build/engine/obj
 ENGINE_METAL_EMBED := build/engine/metal_ops_embedded.inc
 ENGINE_METALLIB := build/engine/metal_ops.metallib
+ENGINE_METAL4_METALLIB := build/engine/metal4_ops.metallib
 ENGINE_METAL_KERNEL_SRCS := \
+	engine/kernels/metal_params.h \
+	engine/kernels/metal_common.metal \
+	engine/kernels/metal_mma.metal \
+	engine/kernels/quant_ggml.metal \
+	engine/kernels/quant_mlx.metal \
+	engine/kernels/quant_fp8.metal \
+	engine/kernels/metal_ops.metal
+# Companion Metal 4 (-std=metal4.0) library: MetalPerformancePrimitives matmul2d kernels.
+# metal4_quant_<fmt>.metal re-use their own quant_<fmt>.metal tile loaders, so those are
+# tracked as dependencies too.
+ENGINE_METAL4_KERNEL_SRCS := \
 	engine/kernels/metal_params.h \
 	engine/kernels/metal_common.metal \
 	engine/kernels/quant_ggml.metal \
 	engine/kernels/quant_mlx.metal \
 	engine/kernels/quant_fp8.metal \
-	engine/kernels/metal_ops.metal
+	engine/kernels/metal4_mpp.metal \
+	engine/kernels/metal4_quant_ggml.metal \
+	engine/kernels/metal4_quant_mlx.metal \
+	engine/kernels/metal4_quant_fp8.metal \
+	engine/kernels/metal4_ops.metal
 ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
 ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
@@ -578,9 +594,9 @@ build/test_cinder_metal_dual: src/test_cinder_metal_dual.c $(METAL_DYLIB) src/ci
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
 	@echo "Built $@"
 
-engine: build/cinder-infer build/cinder-serve $(ENGINE_METALLIB)
+engine: build/cinder-infer build/cinder-serve $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 
-serve: build/cinder-serve $(ENGINE_METALLIB)
+serve: build/cinder-serve $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 
 engine-hsaco: build/engine/r9700_ops.hsaco
 
@@ -615,6 +631,21 @@ $(ENGINE_METALLIB): $(ENGINE_METAL_KERNEL_SRCS)
 		echo "Note: xcrun metal toolchain not installed; MetalBackend will use compiled-in MSL source"; \
 	fi
 
+$(ENGINE_METAL4_METALLIB): $(ENGINE_METAL4_KERNEL_SRCS)
+	@mkdir -p build/engine
+	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then \
+		if printf '' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null >/dev/null 2>&1; then \
+			xcrun metal -std=metal4.0 -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal4_ops.metal -o build/engine/metal4_ops.air && \
+			xcrun metallib build/engine/metal4_ops.air -o $@ && \
+			rm -f build/engine/metal4_ops.air && \
+			echo "Built $@ (Metal 4 MPP matmul2d kernels)"; \
+		else \
+			echo "Warning: Xcode metal toolchain predates -std=metal4.0; skipping $@ (Metal 4 MPP matmul disabled, Metal 3.1 simdgroup_matrix remains available)"; \
+		fi; \
+	else \
+		echo "Note: xcrun metal toolchain not installed; skipping $@ (Metal 4 MPP matmul disabled)"; \
+	fi
+
 build/engine/r9700_ops.hsaco: $(wildcard engine/kernels/*.hip) scripts/cinder-hipcc.sh
 	@mkdir -p build/engine
 	bash scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Wall -Wextra -Werror \
@@ -637,10 +668,10 @@ test-engine-fp8-metal: build/test_engine_fp8_metal
 test-engine-moe-grouping: build/test_engine_moe_grouping
 	./build/test_engine_moe_grouping
 
-exact-gate: build/test_engine_kernel_gate $(ENGINE_METALLIB)
+exact-gate: build/test_engine_kernel_gate $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	./build/test_engine_kernel_gate --backend metal --mode exact --matmul-path all
 
-perf-gate: build/test_engine_kernel_gate $(ENGINE_METALLIB)
+perf-gate: build/test_engine_kernel_gate $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	./build/test_engine_kernel_gate --backend metal --mode perf --matmul-path all
 
 test-engine-kv-pool: build/test_engine_kv_pool

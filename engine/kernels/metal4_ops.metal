@@ -1,0 +1,28 @@
+/*
+ * Cinder: engine/kernels/metal4_ops.metal
+ *
+ * Root translation unit of the companion Metal 4 library (build/engine/metal4_ops.metallib,
+ * -std=metal4.0), loaded optionally next to the portable Metal 3.1 metal_ops.metallib on
+ * Apple10-class GPUs (M5 / Neural Accelerators, macOS 26+). It contains only the
+ * MetalPerformancePrimitives matmul2d kernels:
+ *   metal4_mpp.metal         shared matmul2d + cooperative-tensor epilogue scaffold
+ *   metal4_quant_ggml.metal  matmul_<type>_mpp + grouped MoE (11 GGML types)
+ *   metal4_quant_mlx.metal   matmul_mlx_*_mpp + grouped MoE (6 MLX affine variants)
+ *   metal4_quant_fp8.metal   matmul_fp8_mpp + grouped MoE (Fp8Block2D)
+ *
+ * Everything else (norms, attention, MoE routing and token grouping, scalar kernels)
+ * stays in metal_ops.metallib. CINDER_METAL4_COMPANION makes quant_<fmt>.metal expose
+ * only their shared weight tile loaders to the metal4_quant_<fmt>.metal modules.
+ */
+
+#include <metal_stdlib>
+using namespace metal;
+
+#define CINDER_METAL4_COMPANION 1
+
+#include "metal_params.h"
+#include "metal_common.metal"
+#include "metal4_mpp.metal"
+#include "metal4_quant_ggml.metal"
+#include "metal4_quant_mlx.metal"
+#include "metal4_quant_fp8.metal"

@@ -433,4 +433,143 @@ struct MetalFp8MoeParams {
 	cinder_u64 u_s_stride;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Token-grouped MoE prefill (moe_group_tokens + per-format grouped GEMM)      */
+/*                                                                            */
+/* Every struct below is a multiple of 16 bytes (u64 members first) so host    */
+/* (Objective-C++) and MSL layouts agree without implicit padding.             */
+/* -------------------------------------------------------------------------- */
+
+/* Layout-identical to cinder::MoeGroupTileDesc (engine/moe_grouping.h). */
+struct MetalMoeTileDesc {
+	cinder_u32 local_exp; /* local expert index in [0, n_local) */
+	cinder_u32 m_start;   /* first row in sorted_x / sorted_act / sorted_out */
+	cinder_u32 m_len;     /* active rows: 1 <= m_len <= tile_m */
+	cinder_u32 pad;
+};
+
+/*
+ * Indirect dispatch records produced by moe_group_tokens. Each record is a
+ * MTLDispatchThreadgroupsIndirectArguments ({x, y, z} threadgroups) padded to 16
+ * bytes so the two records sit at fixed offsets inside one buffer.
+ */
+struct MetalMoeIndirectArgs {
+	cinder_u32 gate_up[4]; /* {ceil(d_ff_exp / BN), tile_count, 1, 0} */
+	cinder_u32 down[4];    /* {ceil(d_model  / BN), tile_count, 1, 0} */
+};
+
+/* Largest local expert count handled by the single-threadgroup grouping kernel. */
+#define METAL_MOE_GROUP_MAX_LOCAL_EXPERTS 512u
+
+/*
+ * Matrix-core GEMM tile geometry shared by the host dispatch code and the kernels
+ * (metal_mma.metal / metal4_mpp.metal): every matrix-core kernel runs 128 threads
+ * and produces a [BM x 64] output tile; BM is 32 for Metal 3.1 simdgroup_matrix
+ * and 64 for Metal 4 MPP matmul2d.
+ */
+#define METAL_MATMUL_THREADS 128u
+#define METAL_MATMUL_BN      64u
+#define METAL_MATMUL_BM_MMA  32u
+#define METAL_MATMUL_BM_MPP  64u
+
+struct MetalMoeGroupParams {
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 tile_m;       /* 32 (simdgroup_matrix) or 64 (Metal 4 MPP) rows per tile */
+	cinder_u32 gate_up_cols; /* d_ff_exp: output columns of the grouped gate/up GEMM */
+	cinder_u32 down_cols;    /* d_model: output columns of the grouped down GEMM */
+	cinder_u32 col_tile;     /* output columns per threadgroup (BN = 64) */
+};
+
+struct MetalMoeGatherParams {
+	cinder_u32 d_model;
+	cinder_u32 n_local;  /* exp_end - exp_start: total_routed == expert_offsets[n_local] */
+	cinder_u32 max_rows; /* n_tokens * top_k: grid rows; rows >= total_routed exit early */
+	cinder_u32 pad;
+};
+
+/*
+ * Grouped GGML GEMM: used by both moe_grouped_gate_up_swiglu_* (gate + up) and
+ * moe_grouped_down_* (the down weight rides in the gate_* fields).
+ */
+struct MetalMoeGroupedGgmlParams {
+	cinder_u64 gate_exp_stride;
+	cinder_u64 up_exp_stride;
+	cinder_u64 up_base_offset; /* byte offset of the up rows inside the up buffer (fused gate_up) */
+	cinder_u32 K;              /* reduction length: d_model (gate/up) or d_ff_exp (down) */
+	cinder_u32 R;              /* output columns:   d_ff_exp (gate/up) or d_model (down) */
+	cinder_u32 gate_row_bytes;
+	cinder_u32 up_row_bytes;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct MetalMoeGroupedMlxParams {
+	cinder_u64 gate_w_exp_words;
+	cinder_u64 gate_s_exp_bytes;
+	cinder_u64 gate_b_exp_bytes;
+	cinder_u64 up_w_exp_words;
+	cinder_u64 up_s_exp_bytes;
+	cinder_u64 up_b_exp_bytes;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 up_row_offset; /* rows to skip inside the up planes (fused gate_up) */
+	cinder_u32 gate_w_row_words;
+	cinder_u32 gate_s_row_bytes;
+	cinder_u32 gate_b_row_bytes;
+	cinder_u32 gate_scale_dtype;
+	cinder_u32 gate_bias_dtype;
+	cinder_u32 up_w_row_words;
+	cinder_u32 up_s_row_bytes;
+	cinder_u32 up_b_row_bytes;
+	cinder_u32 up_scale_dtype;
+	cinder_u32 up_bias_dtype;
+	cinder_u32 pad;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct MetalMoeGroupedFp8Params {
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 fused_gate_up;
+	cinder_u32 g_scale_dtype;
+	cinder_u32 g_scale_layout;
+	cinder_u32 g_tile_r;
+	cinder_u32 g_tile_k;
+	cinder_u32 g_scale_row_elems;
+	cinder_u32 u_scale_dtype;
+	cinder_u32 u_scale_layout;
+	cinder_u32 u_tile_r;
+	cinder_u32 u_tile_k;
+	cinder_u32 u_scale_row_elems;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+struct MetalMoeUngroupParams {
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 pad;
+};
+
+#ifndef __METAL_VERSION__
+static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
+static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
+static_assert(sizeof(MetalMoeGroupParams) % 16u == 0u, "MetalMoeGroupParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGatherParams) % 16u == 0u, "MetalMoeGatherParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGroupedGgmlParams) % 16u == 0u, "MetalMoeGroupedGgmlParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGroupedMlxParams) % 16u == 0u, "MetalMoeGroupedMlxParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGroupedFp8Params) % 16u == 0u, "MetalMoeGroupedFp8Params must be 16-byte multiple");
+static_assert(sizeof(MetalMoeUngroupParams) % 16u == 0u, "MetalMoeUngroupParams must be 16-byte multiple");
+#endif
+
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

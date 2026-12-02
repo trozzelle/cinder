@@ -18,6 +18,7 @@ using namespace metal;
 
 #include "metal_params.h"
 #include "metal_common.metal"
+#include "metal_mma.metal"
 #include "quant_ggml.metal"
 #include "quant_mlx.metal"
 #include "quant_fp8.metal"
@@ -1315,6 +1316,215 @@ kernel void moe_router_topk(device const float       *logits          [[buffer(0
 				expert_weights[out_base + k] *= scale;
 		}
 	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* 10b. Token-grouped MoE prefill (format-agnostic; zero device atomics)       */
+/*                                                                            */
+/*   moe_group_tokens          (1 TG, 256 threads, n_local <= 512)             */
+/*     counting-sorts every (token, k-slot) routed to a local expert in        */
+/*     [exp_start, exp_end) with threadgroup-memory atomics only:              */
+/*       expert_offsets[0 .. n_local]   exclusive prefix sum of per-expert rows */
+/*       tile_offsets[0 .. n_local]     exclusive prefix sum of ceil(rows / tile_m) */
+/*       sorted_tok_idx[s]              source token of sorted row s           */
+/*       tok_slot_to_sorted[t * top_k + k]  sorted row, or 0xFFFFFFFF if the   */
+/*                                      slot is routed outside the local range */
+/*       tile_map[0 .. tile_count)      MetalMoeTileDesc per grouped GEMM tile */
+/*       indirect_args                  {ceil(d_ff_exp / BN), tile_count, 1} for */
+/*                                      gate_up and {ceil(d_model / BN), tile_count, 1} */
+/*                                      for down (MTLDispatchThreadgroupsIndirectArguments) */
+/*     The order of rows inside one expert is the threadgroup-atomic arrival   */
+/*     order; every consumer is row-independent and moe_ungroup_weighted_reduce */
+/*     sums k = 0 .. top_k - 1 in fixed order, so results are deterministic.   */
+/* -------------------------------------------------------------------------- */
+
+constant uint MOE_GROUP_THREADS     = 256u;
+constant uint MOE_GROUP_MAX_EXPERTS = METAL_MOE_GROUP_MAX_LOCAL_EXPERTS;
+constant uint MOE_INVALID_SORTED    = 0xFFFFFFFFu;
+
+kernel void moe_group_tokens(device const int         *expert_ids         [[buffer(0)]],
+			     device uint              *expert_offsets     [[buffer(1)]],
+			     device uint              *tile_offsets       [[buffer(2)]],
+			     device uint              *sorted_tok_idx     [[buffer(3)]],
+			     device uint              *tok_slot_to_sorted [[buffer(4)]],
+			     device MetalMoeTileDesc  *tile_map           [[buffer(5)]],
+			     device uint              *indirect_args      [[buffer(6)]],
+			     constant MetalMoeGroupParams &p              [[buffer(7)]],
+			     uint tid                                     [[thread_index_in_threadgroup]],
+			     uint sg                                      [[simdgroup_index_in_threadgroup]],
+			     uint lane                                    [[thread_index_in_simdgroup]])
+{
+	threadgroup atomic_uint cursor[MOE_GROUP_MAX_EXPERTS];
+	threadgroup uint        eoff[MOE_GROUP_MAX_EXPERTS + 1u];
+	threadgroup uint        toff[MOE_GROUP_MAX_EXPERTS + 1u];
+	threadgroup uint        sg_cnt[MOE_GROUP_THREADS / 32u];
+	threadgroup uint        sg_tile[MOE_GROUP_THREADS / 32u];
+
+	const uint n_local = p.exp_end - p.exp_start;
+	const uint n_slots = p.n_tokens * p.top_k;
+	const uint tile_m  = p.tile_m;
+
+	/* 1. per-expert histogram (threadgroup atomics) */
+	for (uint e = tid; e < n_local; e += MOE_GROUP_THREADS)
+		atomic_store_explicit(&cursor[e], 0u, memory_order_relaxed);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	for (uint s = tid; s < n_slots; s += MOE_GROUP_THREADS) {
+		const int eid = expert_ids[s];
+		if (eid >= 0 && uint(eid) >= p.exp_start && uint(eid) < p.exp_end)
+			atomic_fetch_add_explicit(&cursor[uint(eid) - p.exp_start], 1u,
+						  memory_order_relaxed);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	/* 2. exclusive prefix sums of rows and tiles (2 experts per thread) */
+	const uint e0 = 2u * tid;
+	const uint e1 = e0 + 1u;
+	const uint c0 = (e0 < n_local) ? atomic_load_explicit(&cursor[e0], memory_order_relaxed) : 0u;
+	const uint c1 = (e1 < n_local) ? atomic_load_explicit(&cursor[e1], memory_order_relaxed) : 0u;
+	const uint t0 = (c0 + tile_m - 1u) / tile_m;
+	const uint t1 = (c1 + tile_m - 1u) / tile_m;
+	const uint pair_c = c0 + c1;
+	const uint pair_t = t0 + t1;
+	const uint inc_c  = simd_prefix_inclusive_sum(pair_c);
+	const uint inc_t  = simd_prefix_inclusive_sum(pair_t);
+	if (lane == 31u) {
+		sg_cnt[sg]  = inc_c;
+		sg_tile[sg] = inc_t;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	uint base_c = 0u, base_t = 0u, total_c = 0u, total_t = 0u;
+	#pragma unroll
+	for (uint s = 0u; s < MOE_GROUP_THREADS / 32u; s++) {
+		if (s < sg) {
+			base_c += sg_cnt[s];
+			base_t += sg_tile[s];
+		}
+		total_c += sg_cnt[s];
+		total_t += sg_tile[s];
+	}
+	const uint ex_c = base_c + inc_c - pair_c;
+	const uint ex_t = base_t + inc_t - pair_t;
+	if (e0 < n_local) {
+		eoff[e0] = ex_c;
+		toff[e0] = ex_t;
+	}
+	if (e1 < n_local) {
+		eoff[e1] = ex_c + c0;
+		toff[e1] = ex_t + t0;
+	}
+	if (tid == 0u) {
+		eoff[n_local] = total_c;
+		toff[n_local] = total_t;
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	const uint tile_count = toff[n_local];
+	for (uint e = tid; e <= n_local; e += MOE_GROUP_THREADS) {
+		expert_offsets[e] = eoff[e];
+		tile_offsets[e]   = toff[e];
+	}
+	if (tid == 0u) {
+		indirect_args[0] = (p.gate_up_cols + p.col_tile - 1u) / p.col_tile;
+		indirect_args[1] = tile_count;
+		indirect_args[2] = 1u;
+		indirect_args[3] = 0u;
+		indirect_args[4] = (p.down_cols + p.col_tile - 1u) / p.col_tile;
+		indirect_args[5] = tile_count;
+		indirect_args[6] = 1u;
+		indirect_args[7] = 0u;
+	}
+
+	/* 3. tile map: tile g belongs to the last expert whose first tile is <= g */
+	for (uint g = tid; g < tile_count; g += MOE_GROUP_THREADS) {
+		uint lo = 0u, hi = n_local;
+		while (hi - lo > 1u) {
+			const uint mid = (lo + hi) >> 1;
+			if (toff[mid] <= g)
+				lo = mid;
+			else
+				hi = mid;
+		}
+		const uint rows_before = (g - toff[lo]) * tile_m;
+		MetalMoeTileDesc td;
+		td.local_exp = lo;
+		td.m_start   = eoff[lo] + rows_before;
+		td.m_len     = min(tile_m, eoff[lo + 1u] - eoff[lo] - rows_before);
+		td.pad       = 0u;
+		tile_map[g]  = td;
+	}
+
+	/* 4. scatter: cursors restart at each expert's first sorted row */
+	for (uint e = tid; e < n_local; e += MOE_GROUP_THREADS)
+		atomic_store_explicit(&cursor[e], eoff[e], memory_order_relaxed);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	for (uint s = tid; s < n_slots; s += MOE_GROUP_THREADS) {
+		const int eid = expert_ids[s];
+		if (eid >= 0 && uint(eid) >= p.exp_start && uint(eid) < p.exp_end) {
+			const uint pos = atomic_fetch_add_explicit(&cursor[uint(eid) - p.exp_start], 1u,
+								   memory_order_relaxed);
+			sorted_tok_idx[pos]    = s / p.top_k;
+			tok_slot_to_sorted[s]  = pos;
+		} else {
+			tok_slot_to_sorted[s]  = MOE_INVALID_SORTED;
+		}
+	}
+}
+
+/*
+ * moe_gather_sorted_x:
+ *   Grid: (ceil(d_model / 256), n_tokens * top_k, 1) TGs, 256 threads
+ *   sorted_x[s, c] = x[sorted_tok_idx[s], c] for s < total_routed (read from the
+ *   device-side expert_offsets[n_local], so no CPU readback is needed).
+ */
+kernel void moe_gather_sorted_x(device const float          *x               [[buffer(0)]],
+				device const uint           *sorted_tok_idx  [[buffer(1)]],
+				device const uint           *expert_offsets  [[buffer(2)]],
+				device float                *sorted_x        [[buffer(3)]],
+				constant MetalMoeGatherParams &p             [[buffer(4)]],
+				uint2 tgid                                   [[threadgroup_position_in_grid]],
+				uint  tid                                    [[thread_index_in_threadgroup]])
+{
+	const uint s   = tgid.y;
+	const uint col = tgid.x * 256u + tid;
+	if (s >= p.max_rows || col >= p.d_model || s >= expert_offsets[p.n_local])
+		return;
+	const uint tok = sorted_tok_idx[s];
+	sorted_x[ulong(s) * ulong(p.d_model) + ulong(col)] =
+		x[ulong(tok) * ulong(p.d_model) + ulong(col)];
+}
+
+/*
+ * moe_ungroup_weighted_reduce:
+ *   Grid: (ceil(d_model / 256), n_tokens, 1) TGs, 256 threads
+ *   out[t, c] = sum_{k = 0 .. top_k - 1} expert_weights[t * top_k + k] *
+ *               sorted_out[tok_slot_to_sorted[t * top_k + k], c]
+ *   Fixed ascending-k order, slots routed outside the local range skipped; a
+ *   token with no local expert writes 0. No atomics.
+ */
+kernel void moe_ungroup_weighted_reduce(device const float            *sorted_out         [[buffer(0)]],
+					device const uint             *tok_slot_to_sorted [[buffer(1)]],
+					device const float            *expert_weights     [[buffer(2)]],
+					device float                  *out                [[buffer(3)]],
+					constant MetalMoeUngroupParams &p                 [[buffer(4)]],
+					uint2 tgid                                        [[threadgroup_position_in_grid]],
+					uint  tid                                         [[thread_index_in_threadgroup]])
+{
+	const uint t   = tgid.y;
+	const uint col = tgid.x * 256u + tid;
+	if (t >= p.n_tokens || col >= p.d_model)
+		return;
+	float acc = 0.0f;
+	for (uint k = 0u; k < p.top_k; k++) {
+		const uint slot = t * p.top_k + k;
+		const uint s    = tok_slot_to_sorted[slot];
+		if (s == MOE_INVALID_SORTED)
+			continue;
+		acc = fma(sorted_out[ulong(s) * ulong(p.d_model) + ulong(col)], expert_weights[slot], acc);
+	}
+	out[ulong(t) * ulong(p.d_model) + ulong(col)] = acc;
 }
 
 
