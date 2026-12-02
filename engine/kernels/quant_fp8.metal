@@ -133,7 +133,7 @@ kernel void embed_lookup_fp8(device const uchar          *W         [[buffer(0)]
 		return;
 
 	const int raw_tok = token_ids[t];
-	if (raw_tok < 0) {
+	if (raw_tok < 0 || uint(raw_tok) >= p.vocab_size) {
 		out[ulong(t) * ulong(p.d_model) + ulong(col)] = 0.0f;
 		return;
 	}
@@ -394,12 +394,12 @@ kernel void moe_down_weighted_reduce_fp8(device const float        *moe_act     
 
 	float acc = 0.0f;
 	for (uint s = 0u; s < p.top_k; s++) {
-		const uint tk = t * p.top_k + s;
+		const ulong tk = ulong(t) * ulong(p.top_k) + ulong(s);
 		const int eid = expert_ids[tk];
 		if (eid < 0 || uint(eid) < p.exp_start || uint(eid) >= p.exp_end)
 			continue;
 		const uint le = uint(eid) - p.exp_start;
-		device const float *act    = moe_act + ulong(tk) * ulong(p.K);
+		device const float *act    = moe_act + tk * ulong(p.K);
 		const ulong d_w_off        = ulong(le) * p.g_w_stride + ulong(r) * ulong(p.K);
 		device const uchar *d_sptr = down_s + ulong(le) * p.g_s_stride;
 		const float dv = dot_fp8_simd(act, down_w, d_w_off, d_sptr, r, p.K,

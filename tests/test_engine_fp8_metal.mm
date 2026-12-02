@@ -500,7 +500,10 @@ void test_embed_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue, const Metal
 
 	const uint32_t V = 131u;
 	const uint32_t D = 195u;
-	const std::vector<int32_t> toks = {0, 1, 63, 64, 130, -1, 77};
+	const std::vector<int32_t> toks = {
+		0, 1, 63, 64, 130, -1, 77,
+		static_cast<int32_t>(V), static_cast<int32_t>(V + 17u)
+	};
 	const uint32_t n_tok = static_cast<uint32_t>(toks.size());
 
 	id<MTLBuffer> tok_buf = [dev newBufferWithBytes:toks.data()
@@ -535,7 +538,7 @@ void test_embed_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue, const Metal
 				const float *got = static_cast<const float *>([out_buf contents]);
 				std::vector<float> ref(D, 0.0f);
 				for (uint32_t t = 0u; t < n_tok; t++) {
-					if (toks[t] < 0) {
+					if (toks[t] < 0 || static_cast<uint32_t>(toks[t]) >= V) {
 						std::fill(ref.begin(), ref.end(), 0.0f);
 					} else {
 						dequant_weight_row(hm.tv.bundle,
@@ -609,7 +612,7 @@ void test_matmul_gemv_gemm_parity(id<MTLDevice> dev,
 
 				for (uint32_t nt : tok_counts) {
 					for (int with_bias = 0; with_bias < 2; with_bias++) {
-						const uint32_t x_tok_off = (nt == 1u && with_bias == 1) ? 1u : 0u;
+						const uint32_t x_tok_off = (with_bias == 1) ? 1u : 0u;
 						const size_t x_byte_off = static_cast<size_t>(x_tok_off) * sc.K * sizeof(float);
 
 						id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -815,6 +818,13 @@ void test_moe_kernels_parity(id<MTLDevice> dev,
 
 		id<MTLCommandBuffer> cb = [queue commandBuffer];
 		id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+		CHECK(reg.encode_moe_gate_up(enc, x_buf, mg, mu, false,
+					     eid_buf, act_buf, 0x10000u, 0x10000u,
+					     K, DFF, exp_start, exp_end) == -EINVAL,
+		      "moe_gate_up rejects n_tokens * top_k uint32 overflow");
+		CHECK(reg.encode_moe_down(enc, act_buf, md, eid_buf, ew_buf, out_buf,
+					  0x10000u, 0x10000u, DFF, K, exp_start, exp_end) == -EINVAL,
+		      "moe_down rejects n_tokens * top_k uint32 overflow");
 		int rc1 = reg.encode_moe_gate_up(enc, x_buf, mg, mu, false,
 						 eid_buf, act_buf, n_tokens, top_k,
 						 K, DFF, exp_start, exp_end);
@@ -1157,19 +1167,16 @@ void add_fp8_sf_pair_2d(std::vector<SfTensor> &ts,
 void test_e2e_metal_vs_cpu_dense()
 {
 	/* Synthetic 2-layer dense Qwen3 FP8 checkpoint (including FP8 embed_tokens & lm_head,
-	 * plus mixed Tiled2D / OutputVec / InputVec and F32 / BF16 / F16 scales). */
+	 * plus mixed Tiled2D / OutputVec / InputVec and F32 / BF16 / F16 scales).
+	 * Omit global weight_block_size so per-row OutputVec coexists with inferred 32x32 Tiled2D. */
 	const uint32_t V = 64u, D = 64u, FF = 96u, NH = 4u, NKV = 2u, HD = 16u, L = 2u;
 	TempDir td("e2e_dense");
 	std::mt19937 rng(6006u);
 
-	JsonValue wbs = JsonValue::make_array();
-	wbs.push_back(64);
-	wbs.push_back(64);
 	JsonValue qcfg = JsonValue::make_object();
 	qcfg["quant_method"]      = "fp8";
 	qcfg["fmt"]               = "e4m3";
 	qcfg["activation_scheme"] = "dynamic";
-	qcfg["weight_block_size"] = std::move(wbs);
 
 	JsonValue cfg = JsonValue::make_object();
 	cfg["model_type"]          = "qwen3";
@@ -1188,10 +1195,10 @@ void test_e2e_metal_vs_cpu_dense()
 
 	std::vector<SfTensor> ts;
 	add_fp8_sf_pair_2d(ts, "model.embed_tokens", V, D,
-			   PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, ".weight_scale_inv", {}, rng);
+			   PlaneLayout::Tiled2D, PlaneDtype::F32, 32u, 32u, ".weight_scale_inv", {}, rng);
 	add_float_sf_tensor(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f), "BF16");
 	add_fp8_sf_pair_2d(ts, "lm_head", V, D,
-			   PlaneLayout::Tiled2D, PlaneDtype::BF16, 64u, 64u, ".weight_scale_inv", {}, rng);
+			   PlaneLayout::Tiled2D, PlaneDtype::BF16, 32u, 32u, ".weight_scale_inv", {}, rng);
 
 	for (uint32_t l = 0u; l < L; l++) {
 		std::string p = "model.layers." + std::to_string(l) + ".";
@@ -1202,19 +1209,19 @@ void test_e2e_metal_vs_cpu_dense()
 
 		PlaneDtype sdt = (l == 0u) ? PlaneDtype::F32 : PlaneDtype::BF16;
 		add_fp8_sf_pair_2d(ts, p + "self_attn.q_proj", NH * HD, D,
-				   PlaneLayout::Tiled2D, sdt, 64u, 64u, ".weight_scale_inv", {}, rng);
+				   PlaneLayout::Tiled2D, sdt, 32u, 32u, ".weight_scale_inv", {}, rng);
 		add_fp8_sf_pair_2d(ts, p + "self_attn.k_proj", NKV * HD, D,
-				   PlaneLayout::Tiled2D, sdt, 64u, 64u, ".weight_scale_inv", {}, rng);
+				   PlaneLayout::Tiled2D, sdt, 32u, 32u, ".weight_scale_inv", {}, rng);
 		add_fp8_sf_pair_2d(ts, p + "self_attn.v_proj", NKV * HD, D,
 				   PlaneLayout::OutputVec, PlaneDtype::F16, 1u, 1u, ".weight_scale", {NKV * HD, 1u}, rng);
 		add_fp8_sf_pair_2d(ts, p + "self_attn.o_proj", D, NH * HD,
 				   PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, ".weight_scale", {1u}, rng);
 		add_fp8_sf_pair_2d(ts, p + "mlp.gate_proj", FF, D,
-				   PlaneLayout::Tiled2D, sdt, 64u, 64u, ".weight_scale_inv", {}, rng);
+				   PlaneLayout::Tiled2D, sdt, 32u, 32u, ".weight_scale_inv", {}, rng);
 		add_fp8_sf_pair_2d(ts, p + "mlp.up_proj", FF, D,
-				   PlaneLayout::Tiled2D, PlaneDtype::F16, 64u, 64u, ".weight_scale_inv", {}, rng);
+				   PlaneLayout::Tiled2D, PlaneDtype::F16, 32u, 32u, ".weight_scale_inv", {}, rng);
 		add_fp8_sf_pair_2d(ts, p + "mlp.down_proj", D, FF,
-				   PlaneLayout::Tiled2D, sdt, 64u, 64u, ".weight_scale_inv", {}, rng);
+				   PlaneLayout::Tiled2D, sdt, 32u, 32u, ".weight_scale_inv", {}, rng);
 	}
 	write_safetensors_file(td.path / "model.safetensors", ts);
 
@@ -1243,8 +1250,11 @@ void test_e2e_metal_vs_cpu_dense()
 	      "metal dense prefill");
 
 	float max_prefill = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_cpu[i]) && std::isfinite(logits_mtl[i]),
+		      "dense FP8 prefill logits must be finite");
 		max_prefill = std::max(max_prefill, std::fabs(logits_cpu[i] - logits_mtl[i]));
+	}
 	CHECK(max_prefill < 1e-3f, "dense FP8 Metal vs CPU prefill logit diff < 1e-3");
 
 	const int32_t dec_tok = 5;
@@ -1258,8 +1268,11 @@ void test_e2e_metal_vs_cpu_dense()
 	      "metal dense decode");
 
 	float max_decode = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_cpu[i]) && std::isfinite(logits_mtl[i]),
+		      "dense FP8 decode logits must be finite");
 		max_decode = std::max(max_decode, std::fabs(logits_cpu[i] - logits_mtl[i]));
+	}
 	CHECK(max_decode < 1e-3f, "dense FP8 Metal vs CPU decode logit diff < 1e-3");
 
 	std::printf("[PASS] fp8_metal_e2e_dense_parity (prefill=%.3e, decode=%.3e)\n",
@@ -1400,8 +1413,11 @@ void test_e2e_metal_vs_cpu_qwen35_moe()
 	      "metal qwen35moe prefill");
 
 	float max_prefill = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_cpu[i]) && std::isfinite(logits_mtl[i]),
+		      "Qwen3.5 MoE FP8 prefill logits must be finite");
 		max_prefill = std::max(max_prefill, std::fabs(logits_cpu[i] - logits_mtl[i]));
+	}
 	CHECK(max_prefill < 1e-3f, "Qwen3.5 MoE FP8 Metal vs CPU prefill logit diff < 1e-3");
 
 	const int32_t dec_tok = 9;
@@ -1415,8 +1431,11 @@ void test_e2e_metal_vs_cpu_qwen35_moe()
 	      "metal qwen35moe decode");
 
 	float max_decode = 0.0f;
-	for (uint32_t i = 0u; i < V; i++)
+	for (uint32_t i = 0u; i < V; i++) {
+		CHECK(std::isfinite(logits_cpu[i]) && std::isfinite(logits_mtl[i]),
+		      "Qwen3.5 MoE FP8 decode logits must be finite");
 		max_decode = std::max(max_decode, std::fabs(logits_cpu[i] - logits_mtl[i]));
+	}
 	CHECK(max_decode < 1e-3f, "Qwen3.5 MoE FP8 Metal vs CPU decode logit diff < 1e-3");
 
 	std::printf("[PASS] fp8_metal_e2e_qwen35_moe_parity (prefill=%.3e, decode=%.3e)\n",

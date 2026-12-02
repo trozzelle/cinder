@@ -189,7 +189,7 @@ test-metal-adapters: build/test_cinder_metal_adapters
 check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
 
-test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o
+test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_METAL_EMBED) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o
 	@mkdir -p build/asan
 	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/test_cinder_wire.c src/cinder_wire.c -lpthread -o build/asan/test_cinder_wire
@@ -247,7 +247,9 @@ test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_OBJ_DIR)/metal_quant_ops.o
 		-Isrc -Iengine tests/test_engine_metal_quant.mm build/asan/metal_quant_ops_asan.o \
 		-framework Metal -framework Foundation -o build/asan/test_engine_metal_quant
 	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -Ibuild/engine tests/test_engine_fp8_metal.mm engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/safetensors_hf.cpp \
+		-Isrc -Iengine -Ibuild/engine -c tests/test_engine_fp8_metal.mm -o build/asan/test_engine_fp8_metal_asan.o
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+		-Isrc -Iengine build/asan/test_engine_fp8_metal_asan.o engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/safetensors_hf.cpp \
 		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
 		engine/backend_cpu.cpp build/asan/metal_quant_ops_asan.o build/asan/backend_metal_asan.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \

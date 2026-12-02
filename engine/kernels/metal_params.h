@@ -386,6 +386,7 @@ struct MlxMoeDownParams {
 struct MetalFp8EmbedParams {
 	cinder_u32 d_model;
 	cinder_u32 n_tokens;
+	cinder_u32 vocab_size;
 	cinder_u32 scale_dtype;
 	cinder_u32 scale_layout; /* 0=InputVec, 1=OutputVec, 2=Tiled2D */
 	cinder_u32 tile_r;

@@ -1292,6 +1292,7 @@ int fp8_encode_embed(const void *raw,
 	MetalFp8EmbedParams p{};
 	p.d_model         = d_model;
 	p.n_tokens        = n_tokens;
+	p.vocab_size      = emb.R;
 	p.scale_dtype     = static_cast<uint32_t>(emb.plane_dtypes[1]);
 	p.scale_layout    = layout_code;
 	p.tile_r          = is_tiled ? emb.tile_r[1] : 1u;
@@ -1490,6 +1491,9 @@ int fp8_encode_moe_down(const void *raw,
 	if (!st || st->pso_moe_down == nil || enc == nil || moe_act == nil ||
 	    expert_ids == nil || expert_weights == nil || out_buf == nil ||
 	    n_tokens == 0u || top_k == 0u || d_ff_exp == 0u || d_model == 0u)
+		return -EINVAL;
+	if (static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k) >
+	    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
 		return -EINVAL;
 	if (!fp8_supports_expert_weight(raw, down_w) ||
 	    down_w.bufs[0] == nil || down_w.bufs[1] == nil)
