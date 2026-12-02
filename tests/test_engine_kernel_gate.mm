@@ -4132,6 +4132,25 @@ void run_deltanet_e2e(GpuBackendOps &be, const Options &opt, const std::vector<P
 			run_synth_case(be, opt, plans, "deltanet", sc, seed++, explicit_failed);
 		}
 	}
+	/* Exercise v_dim > 128 (second 128-column V tile in wy_prep and > 4 V-tiles in state_out). */
+	{
+		SynthCase sc;
+		sc.spec.linear = true;
+		sc.spec.SKH = 2u;
+		sc.spec.SVH = 4u;
+		sc.spec.SKD = 128u;
+		sc.spec.SVD = 256u;
+		sc.spec.ssm_a0 = -0.02f;
+		sc.spec.ssm_a_step = -0.01f;
+		sc.spec.ctx = 512u;
+		sc.pool.max_seq_len = 512u;
+		sc.pool.max_slots   = 1u;
+		sc.want_state = true;
+		sc.label = "qwen35 kh/vh=2/4 kd=128 vd=256 decay=slow";
+		sc.seqs.push_back(chunk_seq("multi-chunk+decode 33->65->1", {33u, 65u, 1u}));
+		sc.seqs.push_back(single_shot_seq(128u));
+		run_synth_case(be, opt, plans, "deltanet", sc, seed++, explicit_failed);
+	}
 }
 
 } /* namespace */

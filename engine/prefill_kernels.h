@@ -38,14 +38,20 @@ inline bool flash_attn_prefill_eligible(uint32_t n_tokens, uint32_t head_dim, bo
 	       (head_dim == 64u || head_dim == 128u || head_dim == 256u);
 }
 
+/* Dimension check shared by prefill eligibility, scratch budgeting, and backend allocation. */
+inline bool deltanet_chunk_dims_eligible(uint32_t k_dim, uint32_t v_dim)
+{
+	return (k_dim == 64u || k_dim == 128u) &&
+	       v_dim > 0u && (v_dim % kDeltaNetTileV) == 0u && v_dim <= 256u;
+}
+
 /* Chunked WY DeltaNet applies to single-sequence prefill of >= 32 tokens without per-token
  * recurrent-state history (MTP / speculative snapshots need the step-by-step path). */
 inline bool deltanet_chunk_prefill_eligible(uint32_t n_tokens, uint32_t k_dim, uint32_t v_dim,
 					    bool is_batched, bool record_history)
 {
 	return !is_batched && !record_history && n_tokens >= kDeltaNetChunkMinTokens &&
-	       (k_dim == 64u || k_dim == 128u) &&
-	       v_dim > 0u && (v_dim % kDeltaNetTileV) == 0u && v_dim <= 256u;
+	       deltanet_chunk_dims_eligible(k_dim, v_dim);
 }
 
 /* Total device scratch bytes across the 6 shared Chunked DeltaNet buffers:
