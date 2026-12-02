@@ -1222,6 +1222,9 @@ int fp8_hip_launch_moe_down(const void *state,
 		return 0;
 	if (!moe_act || !expert_ids || !expert_weights || !out)
 		return -EINVAL;
+	if (static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(top_k) >
+	    static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
+		return -EINVAL;
 	const auto &st = *static_cast<const Fp8HipState *>(state);
 	if (!st.fn_moe_dn || !down.valid())
 		return -EINVAL;

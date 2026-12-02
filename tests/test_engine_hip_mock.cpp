@@ -2292,6 +2292,11 @@ void test_hip_fp8_quant_registry()
 		/* Multi-token embed with token_ids buffer */
 		CHECK(reg.launch_embed(lc, emb, fake_ptr(0x3000u), fake_ptr(0x4000u), 3u, 195u, -1) == 0);
 		CHECK(cap.fn_name == "embed_lookup_fp8" && cap.gx == 3u && cap.ptrs[2] == 0x3000u && cap.single_tok == -1);
+
+		/* Null-pointer launcher guards on launch_embed */
+		CHECK(reg.launch_embed(lc, emb, nullptr, fake_ptr(0x4000u), 2u, 195u, -1) == -EINVAL);
+		CHECK(reg.launch_embed(lc, emb, fake_ptr(0x3000u), nullptr, 2u, 195u, -1) == -EINVAL);
+		CHECK(reg.launch_embed(lc, emb, nullptr, nullptr, 1u, 195u, 0) == -EINVAL);
 	}
 
 	/* 4. Direct mock dispatch: launch_matmul (n_tokens=1 -> GEMV, n_tokens=5 -> GEMM, tile_row_phase>0) */
@@ -2350,6 +2355,10 @@ void test_hip_fp8_quant_registry()
 		w.row_bytes[1]     = 2u;
 		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 2u, w, nullptr, fake_ptr(0xC000u)) == 0);
 		CHECK(cap.fn_name == "matmul_fp8_gemm" && cap.gy == 1u && cap.u32s[4] == 0u);
+
+		/* Null-pointer launcher guards on launch_matmul */
+		CHECK(reg.launch_matmul(lc, nullptr, 1u, w, nullptr, fake_ptr(0xC000u)) == -EINVAL);
+		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, w, nullptr, nullptr) == -EINVAL);
 	}
 
 	/* 5. Direct mock dispatch: launch_moe_gate_up (separate hetero, fused non-tile-multiple, shared InputVec) & launch_moe_down */
@@ -2469,6 +2478,26 @@ void test_hip_fp8_quant_registry()
 					  fake_ptr(0x8000u), fake_ptr(0x9000u),
 					  2u, K, DFF, 2u, 0u, 2u) == 0);
 		CHECK(cap.u32s[7] == 0u && cap.u64s[1] == 0ull);
+
+		/* Null-pointer & n_tokens*top_k overflow guards on launch_moe_gate_up and launch_moe_down */
+		CHECK(reg.launch_moe_gate_up(lc, nullptr, g, u, false, fake_ptr(0x6000u), fake_ptr(0x7000u),
+					     1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g, u, false, nullptr, fake_ptr(0x7000u),
+					     1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g, u, false, fake_ptr(0x6000u), nullptr,
+					     1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x5000u), g, u, false, fake_ptr(0x6000u), fake_ptr(0x7000u),
+					     0x80000000u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, nullptr, dn, fake_ptr(0x6000u), fake_ptr(0x8000u), fake_ptr(0x9000u),
+					  1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(0x7000u), dn, nullptr, fake_ptr(0x8000u), fake_ptr(0x9000u),
+					  1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(0x7000u), dn, fake_ptr(0x6000u), nullptr, fake_ptr(0x9000u),
+					  1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(0x7000u), dn, fake_ptr(0x6000u), fake_ptr(0x8000u), nullptr,
+					  1u, K, DFF, 2u, 0u, 2u) == -EINVAL);
+		CHECK(reg.launch_moe_down(lc, fake_ptr(0x7000u), dn, fake_ptr(0x6000u), fake_ptr(0x8000u), fake_ptr(0x9000u),
+					  0x80000000u, K, DFF, 2u, 0u, 2u) == -EINVAL);
 	}
 }
 
@@ -2531,7 +2560,7 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 		/* Unaligned split-row Tiled2D fused projections */
 		add_fp8_tensor_2d(ts, p0 + "linear_attn.in_proj_qkvz", SQKV + SINN, D, Fp8TestScaleMode::Tiled2D, TR, TK, "F32", rng);
 		add_fp8_tensor_2d(ts, p0 + "linear_attn.in_proj_ba", 2u * SVH, D, Fp8TestScaleMode::Tiled2D, TR, TK, "BF16", rng);
-		add_fp8_tensor_2d(ts, p0 + "linear_attn.out_proj", D, SINN, Fp8TestScaleMode::OutputVec, TR, TK, "F16", rng);
+		add_fp8_tensor_2d(ts, p0 + "linear_attn.out_proj", D, SINN, Fp8TestScaleMode::Tiled2D, TR, TK, "F16", rng);
 		add_mlx_float_tensor(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f), "BF16");
 		add_mlx_float_tensor(ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f), "F32");
 		add_mlx_float_tensor(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f), "BF16");
@@ -2566,7 +2595,7 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 			fp8_t2d_bytes(V, D, 4u) +                                         /* embed_tokens */
 			static_cast<size_t>(SQKV + SINN) * D + (3u + 1u) * 2u * 4u +      /* in_proj_qkvz split */
 			static_cast<size_t>(2u * SVH) * D + (1u + 1u) * 2u * 2u +         /* in_proj_ba split */
-			static_cast<size_t>(D) * SINN + static_cast<size_t>(D) * 2u +     /* out_proj OutputVec F16 */
+			fp8_t2d_bytes(D, SINN, 2u) +                                      /* out_proj Tiled2D F16 */
 			fp8_t2d_bytes(FF, D, 4u) +                                        /* gate_proj Tiled2D F32 */
 			fp8_t2d_bytes(FF, D, 2u) +                                        /* up_proj Tiled2D BF16 */
 			static_cast<size_t>(D) * FF + 4u;                                 /* down_proj InputVec F32 */
@@ -2631,7 +2660,8 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 	}
 
 	/* 14b. Qwen3.5-MoE FP8 checkpoint: native 3D switch_mlp (Tiled2D + shared InputVec)
-	 *      + StackedExperts (OutputVec + per-expert InputVec) + experts_only slice [1, 3) */
+	 *      + StackedExperts (Tiled2D + per-expert InputVec) + experts_only slice [1, 3)
+	 *      + empty expert slice [4, 4) */
 	{
 		const uint32_t V = 64u, D = 128u, NH = 4u, NKV = 2u, HD = 32u;
 		const uint32_t SKH = 2u, SVH = 2u, SKD = 32u, SVD = 32u;
@@ -2836,6 +2866,174 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 
 			CHECK(cinder_metal_buf_destroy(shared) == 0);
 			cinder_metal_ctx_destroy(mctx);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* Empty-slice check (exp_start == exp_end == 4, experts_only=true) on 2-plane FP8 experts:
+		 * must perform zero weight allocations and execute cleanly with zero leaks */
+		reset_state();
+		{
+			auto empty_worker = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(empty_worker != nullptr);
+			mock_hip_state *st = get_state();
+			const int base_allocs = st->active_allocs;
+			const int base_mallocs = st->malloc_count;
+			const int base_h2d_cnt = st->h2d_memcpy_count;
+			const size_t base_h2d_bytes = st->h2d_memcpy_bytes;
+
+			ExpertSlice empty_es{};
+			empty_es.exp_start    = NE;
+			empty_es.exp_end      = NE;
+			empty_es.experts_only = true;
+			CHECK(empty_worker->load_model(*store, mcfg, 0u, 2u, false, false, empty_es) == 0);
+			CHECK(st->active_allocs == base_allocs);
+			CHECK(st->malloc_count == base_mallocs);
+			CHECK(st->h2d_memcpy_count == base_h2d_cnt);
+			CHECK(st->h2d_memcpy_bytes == base_h2d_bytes);
+
+			CHECK(empty_worker->alloc_state(32u) == 0);
+			cinder_metal_ctx_t *mctx = nullptr;
+			cinder_metal_buf_t *shared = nullptr;
+			CHECK(cinder_metal_ctx_create(&mctx) == 0);
+			CHECK(cinder_metal_hip_alloc(mctx, empty_worker->hip_alloc_fns(), 65536u,
+						     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+			struct cinder_metal_buf_info bi{};
+			CHECK(cinder_metal_buf_get_info(shared, &bi) == 0);
+			MoeRouteHeader hdr{};
+			hdr.n_tokens = 2u;
+			hdr.top_k    = mcfg.n_experts_used;
+			std::memcpy(static_cast<uint8_t *>(bi.cpu_ptr) + 4096u, &hdr, sizeof(hdr));
+			CHECK(empty_worker->run_moe_experts_from_shared(0u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
+			CHECK(empty_worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
+			CHECK(cinder_metal_buf_destroy(shared) == 0);
+			cinder_metal_ctx_destroy(mctx);
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
+
+	/* 14c. Channelwise OutputVec FP8 Qwen3.5-MoE checkpoint (no weight_block_size):
+	 *      exercises OutputVec on 2D weights, 2D split-row weights, and StackedExperts
+	 *      (plus experts_only slice [1, 3) with exact 2-plane byte accounting) */
+	{
+		const uint32_t V = 32u, D = 64u, NH = 2u, NKV = 2u, HD = 32u;
+		const uint32_t SKH = 2u, SVH = 2u, SKD = 16u, SVD = 16u;
+		const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD; /* 96 */
+		const uint32_t SINN = SVH * SVD;                  /* 32 */
+		const uint32_t NE = 4u, NK = 2u, DFF_E = 48u, DFF_S = 32u;
+
+		TempDir td("fp8_q35_outputvec");
+		CHECK(!td.path.empty());
+		std::mt19937 rng(8888u);
+
+		JsonValue tc = JsonValue::make_object();
+		tc["model_type"]                      = "qwen3_5_moe_text";
+		tc["vocab_size"]                      = static_cast<int64_t>(V);
+		tc["num_hidden_layers"]               = 1;
+		tc["hidden_size"]                     = static_cast<int64_t>(D);
+		tc["num_attention_heads"]             = static_cast<int64_t>(NH);
+		tc["num_key_value_heads"]             = static_cast<int64_t>(NKV);
+		tc["head_dim"]                        = static_cast<int64_t>(HD);
+		tc["rms_norm_eps"]                    = 1e-6;
+		tc["tie_word_embeddings"]             = true;
+		tc["attn_output_gate"]                = true;
+		tc["full_attention_interval"]         = 2;
+		tc["linear_conv_kernel_dim"]          = 4;
+		tc["linear_num_key_heads"]            = static_cast<int64_t>(SKH);
+		tc["linear_num_value_heads"]          = static_cast<int64_t>(SVH);
+		tc["linear_key_head_dim"]             = static_cast<int64_t>(SKD);
+		tc["linear_value_head_dim"]           = static_cast<int64_t>(SVD);
+		tc["num_experts"]                     = static_cast<int64_t>(NE);
+		tc["num_experts_per_tok"]             = static_cast<int64_t>(NK);
+		tc["moe_intermediate_size"]           = static_cast<int64_t>(DFF_E);
+		tc["shared_expert_intermediate_size"] = static_cast<int64_t>(DFF_S);
+		JsonValue lt = JsonValue::make_array();
+		lt.push_back("linear_attention");
+		tc["layer_types"] = std::move(lt);
+		JsonValue rp = JsonValue::make_object();
+		rp["rope_theta"] = 10000000.0;
+		rp["partial_rotary_factor"] = 0.25;
+		tc["rope_parameters"] = std::move(rp);
+
+		JsonValue qcfg = JsonValue::make_object();
+		qcfg["quant_method"] = "fp8";
+		qcfg["fmt"] = "e4m3";
+		/* Omit weight_block_size so channelwise OutputVec scales are allowed */
+
+		JsonValue root = JsonValue::make_object();
+		root["model_type"]          = "qwen3_5_moe";
+		root["quantization_config"] = std::move(qcfg);
+		root["text_config"]         = std::move(tc);
+		write_mlx_text(td.path / "config.json", json_stringify(root));
+		write_mlx_tiny_tokenizer(td.path, V);
+
+		std::vector<MlxSfTensor> ts;
+		add_fp8_tensor_2d(ts, "language_model.model.embed_tokens", V, D, Fp8TestScaleMode::OutputVec, 1u, D, "F32", rng);
+		add_mlx_float_tensor(ts, "language_model.model.norm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+
+		const std::string p0 = "language_model.model.layers.0.";
+		add_mlx_float_tensor(ts, p0 + "input_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 0.0f), "BF16");
+		add_fp8_tensor_2d(ts, p0 + "linear_attn.in_proj_qkvz", SQKV + SINN, D, Fp8TestScaleMode::OutputVec, 1u, D, "F16", rng);
+		add_fp8_tensor_2d(ts, p0 + "linear_attn.in_proj_ba", 2u * SVH, D, Fp8TestScaleMode::OutputVec, 1u, D, "BF16", rng);
+		add_fp8_tensor_2d(ts, p0 + "linear_attn.out_proj", D, SINN, Fp8TestScaleMode::OutputVec, 1u, SINN, "F16", rng);
+		add_mlx_float_tensor(ts, p0 + "linear_attn.conv1d.weight", {SQKV, 4u, 1u}, std::vector<float>(SQKV * 4u, 0.1f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.A_log", {SVH}, std::vector<float>(SVH, -1.0f), "F32");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.dt_bias", {SVH}, std::vector<float>(SVH, 0.05f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "linear_attn.norm.weight", {SVD}, std::vector<float>(SVD, 0.0f), "BF16");
+		add_mlx_float_tensor(ts, p0 + "mlp.gate.weight", {NE, D}, std::vector<float>(NE * D, 0.02f), "BF16");
+		for (uint32_t e = 0; e < NE; e++) {
+			const std::string ep = p0 + "mlp.experts." + std::to_string(e) + ".";
+			add_fp8_tensor_2d(ts, ep + "gate_proj", DFF_E, D, Fp8TestScaleMode::OutputVec, 1u, D, "F32", rng);
+			add_fp8_tensor_2d(ts, ep + "up_proj", DFF_E, D, Fp8TestScaleMode::OutputVec, 1u, D, "BF16", rng);
+			add_fp8_tensor_2d(ts, ep + "down_proj", D, DFF_E, Fp8TestScaleMode::OutputVec, 1u, DFF_E, "F16", rng);
+		}
+		add_mlx_float_tensor(ts, p0 + "mlp.shared_expert_gate.weight", {1u, D}, std::vector<float>(D, 0.01f), "BF16");
+		add_fp8_tensor_2d(ts, p0 + "mlp.shared_expert.gate_proj", DFF_S, D, Fp8TestScaleMode::OutputVec, 1u, D, "F32", rng);
+		add_fp8_tensor_2d(ts, p0 + "mlp.shared_expert.up_proj", DFF_S, D, Fp8TestScaleMode::OutputVec, 1u, D, "F32", rng);
+		add_fp8_tensor_2d(ts, p0 + "mlp.shared_expert.down_proj", D, DFF_S, Fp8TestScaleMode::OutputVec, 1u, DFF_S, "F32", rng);
+		write_mlx_safetensors(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0);
+		ModelConfig mcfg;
+		CHECK(store->parse_model_config(mcfg, &err) == 0);
+		CHECK(mcfg.arch == ArchKind::Qwen35Moe);
+
+		/* Full load + forward */
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(*store, mcfg, 0u, 1u, true, true) == 0);
+			CHECK(hip->alloc_state(16u) == 0);
+			const int32_t toks[2] = {1, 3};
+			std::vector<float> logits(V, 0.0f);
+			CHECK(hip->embed_tokens(toks, 2u) == 0);
+			CHECK(hip->run_layer_range(0u, 1u, 0u, 2u) == 0);
+			CHECK(hip->final_norm_and_lm_head(2u, true, logits.data()) == 0);
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		/* Sliced experts_only worker [1, 3) on OutputVec StackedExperts */
+		const size_t expected_ov_worker_bytes =
+			2u * (static_cast<size_t>(DFF_E) * D + static_cast<size_t>(DFF_E) * 4u) + /* gate F32 */
+			2u * (static_cast<size_t>(DFF_E) * D + static_cast<size_t>(DFF_E) * 2u) + /* up BF16 */
+			2u * (static_cast<size_t>(D) * DFF_E + static_cast<size_t>(D) * 2u);       /* down F16 */
+		reset_state();
+		{
+			auto worker = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(worker != nullptr);
+			mock_hip_state *st = get_state();
+			const int base_mallocs = st->malloc_count;
+			const size_t base_h2d_bytes = st->h2d_memcpy_bytes;
+			ExpertSlice es{};
+			es.exp_start    = 1u;
+			es.exp_end      = 3u;
+			es.experts_only = true;
+			CHECK(worker->load_model(*store, mcfg, 0u, 1u, false, false, es) == 0);
+			CHECK((st->malloc_count - base_mallocs) == 6);
+			CHECK((st->h2d_memcpy_bytes - base_h2d_bytes) == expected_ov_worker_bytes);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}

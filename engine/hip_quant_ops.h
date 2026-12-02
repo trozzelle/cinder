@@ -226,6 +226,20 @@ private:
 	std::unique_ptr<Impl> impl_;
 };
 
+inline WeightBundle make_sliced_weight_bundle(const WeightBundle &wb,
+					      const size_t (&offs)[kMaxWeightPlanes],
+					      const size_t (&bytes)[kMaxWeightPlanes],
+					      const uint16_t (&phases)[kMaxWeightPlanes])
+{
+	WeightBundle out = wb;
+	for (uint32_t p = 0u; p < wb.n_planes && p < kMaxWeightPlanes; p++) {
+		out.planes[p].data           += offs[p];
+		out.planes[p].nbytes          = bytes[p];
+		out.planes[p].tile_row_phase  = phases[p];
+	}
+	return out;
+}
+
 } /* namespace cinder */
 
 #endif /* CINDER_ENGINE_HIP_QUANT_OPS_H */

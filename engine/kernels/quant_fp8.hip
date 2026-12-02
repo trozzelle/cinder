@@ -474,12 +474,13 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_fp8(
 	const uint64_t r64 = static_cast<uint64_t>(r);
 	float acc = 0.0f;
 	for (uint32_t s = 0u; s < top_k; s++) {
-		const uint32_t tk = t * top_k + s;
+		const uint64_t tk = static_cast<uint64_t>(t) * static_cast<uint64_t>(top_k) +
+				    static_cast<uint64_t>(s);
 		const int32_t eid = expert_ids[tk];
 		if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
 			continue;
 		const uint64_t le     = static_cast<uint64_t>(static_cast<uint32_t>(eid) - exp_start);
-		const float   *act    = moe_act + static_cast<uint64_t>(tk) * static_cast<uint64_t>(d_ff_exp);
+		const float   *act    = moe_act + tk * static_cast<uint64_t>(d_ff_exp);
 		const uint8_t *dw_row = d_w + le * w_exp_stride + r64 * static_cast<uint64_t>(w_row_bytes);
 		const uint8_t *ds_exp = d_s + le * s_exp_stride;
 		const float dv = dot_fp8_wave32(act, dw_row, ds_exp, r, d_ff_exp,

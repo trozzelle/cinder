@@ -2459,6 +2459,16 @@ private:
 				return rcb;
 		}
 
+		const WeightBundle wb_a = make_sliced_weight_bundle(wb, offs_a, bytes_a, phase_a);
+		const WeightBundle wb_b = make_sliced_weight_bundle(wb, offs_b, bytes_b, phase_b);
+		const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
+		rc = quant_registry_.validate_bundle(wb_a, K, rows_a, false);
+		if (rc != 0)
+			return rc;
+		rc = quant_registry_.validate_bundle(wb_b, K, rows_b, false);
+		if (rc != 0)
+			return rc;
+
 		HipWeight tmp_a{};
 		HipWeight tmp_b{};
 		tmp_a.format         = tmp_b.format         = wb.format;
