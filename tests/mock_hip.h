@@ -13,6 +13,17 @@
 extern "C" {
 #endif
 
+/* Bounded log of successful hipModuleLaunchKernel calls (kernel name + launch geometry). */
+#define MOCK_HIP_LAUNCH_LOG_CAP  256
+#define MOCK_HIP_LAUNCH_NAME_MAX 64
+
+struct mock_hip_launch_record {
+	char         name[MOCK_HIP_LAUNCH_NAME_MAX]; /* "" when the function handle is unknown */
+	unsigned int gx, gy, gz;
+	unsigned int bx, by, bz;
+	unsigned int shared;
+};
+
 struct mock_hip_state {
 	int          fail_init;
 	int          device_count;
@@ -49,6 +60,13 @@ struct mock_hip_state {
 	int          get_fn_calls;
 	unsigned int last_stream_flags;
 	unsigned int last_event_flags;
+	/*
+	 * Appended after the original counters: successful launches in order since the last reset.
+	 * launch_log_count saturates at MOCK_HIP_LAUNCH_LOG_CAP (launch_count keeps counting).
+	 * Tests clear the log by zeroing launch_log_count.
+	 */
+	int                           launch_log_count;
+	struct mock_hip_launch_record launch_log[MOCK_HIP_LAUNCH_LOG_CAP];
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

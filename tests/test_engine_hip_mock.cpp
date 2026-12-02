@@ -52,6 +52,31 @@ int g_failures = 0;
 		}                                                                            \
 	} while (0)
 
+/* Like CHECK, but prints both sides so launch-sequence / grid mismatches are diagnosable. */
+#define CHECK_EQ(actual, expected)                                                                   \
+	do {                                                                                         \
+		const long long a_ = static_cast<long long>(actual);                                 \
+		const long long e_ = static_cast<long long>(expected);                               \
+		if (a_ != e_) {                                                                      \
+			std::fprintf(stderr, "FAIL %s:%d: %s == %s (actual %lld, expected %lld)\n",  \
+				     __FILE__, __LINE__, #actual, #expected, a_, e_);                \
+			g_failures++;                                                                \
+			return;                                                                      \
+		}                                                                                    \
+	} while (0)
+
+#define CHECK_EQ_STR(actual, expected)                                                               \
+	do {                                                                                         \
+		const std::string a_ = (actual);                                                     \
+		const std::string e_ = (expected);                                                   \
+		if (a_ != e_) {                                                                      \
+			std::fprintf(stderr, "FAIL %s:%d: %s\n  actual:   %s\n  expected: %s\n",     \
+				     __FILE__, __LINE__, #actual, a_.c_str(), e_.c_str());           \
+			g_failures++;                                                                \
+			return;                                                                      \
+		}                                                                                    \
+	} while (0)
+
 struct TempFile {
 	std::string path;
 	TempFile()
@@ -273,8 +298,9 @@ void write_minimal_qwen35_gguf(const TempFile &tf, uint32_t hd = 16u)
 	(void)tf.write_bytes(out.data(), out.size());
 }
 
-/* Minimal valid 1-layer Qwen3.5 MoE + embedded blk.1.nextn MTP GGUF for Stage 2b.2 mock-HIP tests */
-void write_minimal_qwen35moe_gguf(const TempFile &tf)
+/* Minimal valid 1-layer Qwen3.5 MoE + embedded blk.1.nextn MTP GGUF for Stage 2b.2 mock-HIP tests.
+ * n_exp / up_exps_type are test knobs: expert count, and the dtype of ffn_up_exps (F16 makes gate / up types differ). */
+void write_minimal_qwen35moe_gguf(const TempFile &tf, uint32_t n_exp = 4u, GgmlType up_exps_type = GgmlType::F32)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -298,18 +324,19 @@ void write_minimal_qwen35moe_gguf(const TempFile &tf)
 	};
 
 	const uint32_t d = 32, nh = 2, nkv = 2, hd = 16, vocab = 16;
-	const uint32_t n_layers = 1, n_exp = 4, top_k = 2, d_ff_exp = 32, d_ff_sh = 32;
+	const uint32_t n_layers = 1, top_k = 2, d_ff_exp = 32, d_ff_sh = 32;
 
 	struct TSpec {
 		std::string name;
 		std::vector<uint64_t> dims;
 		size_t nbytes;
+		GgmlType type;
 	};
 	std::vector<TSpec> tensors;
-	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims) {
+	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims, GgmlType type = GgmlType::F32) {
 		size_t n = 1;
 		for (uint64_t v : dims) n *= static_cast<size_t>(v);
-		tensors.push_back(TSpec{name, std::move(dims), n * sizeof(float)});
+		tensors.push_back(TSpec{name, std::move(dims), n * ggml_type_size(type), type});
 	};
 	auto add_moe_layer = [&](const std::string &p) {
 		add_t(p + "attn_norm.weight", {d});
@@ -320,7 +347,7 @@ void write_minimal_qwen35moe_gguf(const TempFile &tf)
 		add_t(p + "attn_output.weight", {nh * hd, d});
 		add_t(p + "ffn_gate_inp.weight", {d, n_exp});
 		add_t(p + "ffn_gate_exps.weight", {d, d_ff_exp, n_exp});
-		add_t(p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp});
+		add_t(p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp}, up_exps_type);
 		add_t(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp});
 		add_t(p + "ffn_gate_shexp.weight", {d, d_ff_sh});
 		add_t(p + "ffn_up_shexp.weight", {d, d_ff_sh});
@@ -362,7 +389,7 @@ void write_minimal_qwen35moe_gguf(const TempFile &tf)
 		push_str(t.name);
 		push_pod(static_cast<uint32_t>(t.dims.size()));
 		for (uint64_t dim : t.dims) push_pod(dim);
-		push_pod(static_cast<uint32_t>(GgmlType::F32));
+		push_pod(static_cast<uint32_t>(t.type));
 		push_pod(static_cast<uint64_t>(rel));
 		rel = (rel + t.nbytes + 31u) & ~size_t{31u};
 	}
@@ -815,6 +842,121 @@ void write_mlx_tiny_tokenizer(const fs::path &dir, uint32_t vocab_size)
 	write_mlx_text(dir / "tokenizer.json", json_stringify(root));
 }
 
+/* -------------------------------------------------------------------------- */
+/* Stage 1A shared helpers: mock launch log + token-grouped MoE sequence check  */
+/* -------------------------------------------------------------------------- */
+
+/* Route table (MoeRouteHeader + int32 expert ids + float weights, token-major) at cpu_base + route_off. */
+void write_moe_route(void *cpu_base, size_t route_off, uint32_t n_tokens, uint32_t top_k, uint32_t n_exp)
+{
+	uint8_t *p = static_cast<uint8_t *>(cpu_base) + route_off;
+	MoeRouteHeader hdr{};
+	hdr.n_tokens        = n_tokens;
+	hdr.top_k           = top_k;
+	hdr.n_active_remote = n_tokens * top_k;
+	std::memcpy(p, &hdr, sizeof(hdr));
+	p += sizeof(hdr);
+	std::vector<int32_t> ids(static_cast<size_t>(n_tokens) * top_k);
+	std::vector<float>   weights(ids.size(), 1.0f / static_cast<float>(top_k));
+	for (uint32_t t = 0u; t < n_tokens; t++) {
+		for (uint32_t k = 0u; k < top_k; k++)
+			ids[static_cast<size_t>(t) * top_k + k] = static_cast<int32_t>((t + 3u * k) % n_exp);
+	}
+	std::memcpy(p, ids.data(), ids.size() * sizeof(int32_t));
+	p += ids.size() * sizeof(int32_t);
+	std::memcpy(p, weights.data(), weights.size() * sizeof(float));
+}
+
+/* True for the MoE expert-path kernels (router and shared-expert kernels excluded). */
+bool wmma_is_moe_expert_kernel(const char *name)
+{
+	static const char *const kPrefixes[] = {"moe_group", "moe_gather", "moe_ungroup", "moe_gate_up", "moe_down"};
+	for (const char *p : kPrefixes) {
+		if (std::strncmp(name, p, std::strlen(p)) == 0)
+			return true;
+	}
+	return false;
+}
+
+std::vector<mock_hip_launch_record> wmma_moe_launches(const mock_hip_state *st)
+{
+	std::vector<mock_hip_launch_record> out;
+	for (int i = 0; i < st->launch_log_count; i++) {
+		if (wmma_is_moe_expert_kernel(st->launch_log[i].name))
+			out.push_back(st->launch_log[i]);
+	}
+	return out;
+}
+
+std::string wmma_launch_names(const std::vector<mock_hip_launch_record> &v)
+{
+	std::string s;
+	for (const auto &r : v) {
+		if (!s.empty())
+			s += ",";
+		s += r.name;
+	}
+	return s;
+}
+
+/*
+ * The mock log must hold exactly the token-grouped MoE pipeline, in stream order and with the bounded
+ * grids: moe_group_tokens (1 workgroup) -> moe_gather_sorted_x (one block per routed slot) ->
+ * grouped gate/up (gy = max_tiles) -> grouped down (gy = max_tiles) -> moe_ungroup_weighted_reduce.
+ */
+bool wmma_grouped_sequence_ok(const mock_hip_state *st,
+			      const std::string    &gu_name,
+			      const std::string    &dn_name,
+			      uint32_t              gu_gx,
+			      uint32_t              dn_gx,
+			      uint32_t              max_tiles,
+			      uint32_t              n_tokens,
+			      uint32_t              top_k,
+			      uint32_t              d_model)
+{
+	struct Want {
+		std::string  name;
+		unsigned int gx, gy, bx;
+	};
+	const Want want[5] = {
+		{"moe_group_tokens",             1u,                  1u,        256u},
+		{"moe_gather_sorted_x",          n_tokens * top_k,    1u,        256u},
+		{gu_name,                        gu_gx,               max_tiles, 128u},
+		{dn_name,                        dn_gx,               max_tiles, 128u},
+		{"moe_ungroup_weighted_reduce",  (d_model + 255u) / 256u, n_tokens, 256u},
+	};
+	const auto v = wmma_moe_launches(st);
+	if (v.size() != 5u) {
+		std::fprintf(stderr, "  expected 5 MoE expert launches, saw %zu: %s\n", v.size(),
+			     wmma_launch_names(v).c_str());
+		return false;
+	}
+	for (size_t i = 0u; i < 5u; i++) {
+		const mock_hip_launch_record &r = v[i];
+		if (want[i].name != r.name || want[i].gx != r.gx || want[i].gy != r.gy || r.gz != 1u ||
+		    want[i].bx != r.bx || r.by != 1u || r.bz != 1u) {
+			std::fprintf(stderr,
+				     "  MoE launch %zu: expected %s grid (%u,%u,1) block (%u,1,1); "
+				     "saw %s grid (%u,%u,%u) block (%u,%u,%u)\n",
+				     i, want[i].name.c_str(), want[i].gx, want[i].gy, want[i].bx,
+				     r.name, r.gx, r.gy, r.gz, r.bx, r.by, r.bz);
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Per-token MoE path: exactly the gate/up and down kernels, never a grouped / sort / gather kernel. */
+bool wmma_per_token_sequence_ok(const mock_hip_state *st, const std::string &gu_name, const std::string &dn_name)
+{
+	const std::string got = wmma_launch_names(wmma_moe_launches(st));
+	if (got == gu_name + "," + dn_name)
+		return true;
+	std::fprintf(stderr, "  expected per-token MoE launches %s,%s; saw %s\n", gu_name.c_str(),
+		     dn_name.c_str(), got.c_str());
+	return false;
+}
+
 /* Direct unit tests for HipQuantRegistry vtable, symbol loading, and 3-plane MLX dispatch */
 void test_hip_quant_registry()
 {
@@ -926,18 +1068,22 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves all 35 GGML + 20 MLX + 5 FP8 = 60 quant symbols */
+	/* Full load resolves 35 + 33 GGML, 20 + 18 MLX and 5 + 6 FP8 = 117 quant symbols (scalar first, then WMMA) */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 60u);
+	CHECK(loader.names.size() == 117u);
 	CHECK(loader.names[0] == "embed_lookup");
 	CHECK(loader.names[4] == "matmul_q4_0");
-	CHECK(loader.names[35] == "embed_lookup_mlx");
-	CHECK(loader.names[55] == "embed_lookup_fp8");
-	CHECK(loader.names[56] == "matmul_fp8_gemv");
-	CHECK(loader.names[57] == "matmul_fp8_gemm");
-	CHECK(loader.names[58] == "moe_gate_up_swiglu_fp8");
-	CHECK(loader.names[59] == "moe_down_weighted_reduce_fp8");
+	CHECK(loader.names[35] == "matmul_f32_wmma");
+	CHECK(loader.names[68] == "embed_lookup_mlx");
+	CHECK(loader.names[88] == "matmul_mlx_q4_g32_wmma");
+	CHECK(loader.names[106] == "embed_lookup_fp8");
+	CHECK(loader.names[107] == "matmul_fp8_gemv");
+	CHECK(loader.names[108] == "matmul_fp8_gemm");
+	CHECK(loader.names[109] == "moe_gate_up_swiglu_fp8");
+	CHECK(loader.names[110] == "moe_down_weighted_reduce_fp8");
+	CHECK(loader.names[111] == "matmul_fp8_wmma_fp8");
+	CHECK(loader.names[116] == "moe_grouped_down_fp8_wmma_f16");
 
 	cap.loader = &loader;
 
@@ -1014,15 +1160,27 @@ void test_hip_quant_registry()
 		w.R               = R;
 
 		cap.mode = 2;
-		/* Prefill nt=10 with bias */
-		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 10u, w, fake_ptr(0xB000u), fake_ptr(0xC000u)) == 0);
+		auto matmul_params_ok = [&]() -> bool {
+			return cap.ptrs[1] == 0x1100u && cap.ptrs[2] == 0x1200u && cap.ptrs[3] == 0x1300u &&
+			       cap.ptrs[4] == 0xB000u && cap.u32s[8] == 1u &&
+			       cap.u32s[3] == static_cast<uint32_t>(vs.s_dt) &&
+			       cap.u32s[4] == static_cast<uint32_t>(vs.b_dt) &&
+			       cap.u32s[5] == w.row_bytes[0] && cap.u32s[6] == w.row_bytes[1] &&
+			       cap.u32s[7] == w.row_bytes[2];
+		};
+		/* Prefill nt=10 with bias on the explicit scalar path (nt >= kWmmaMinTokens defaults to *_wmma) */
+		HipQuantLaunchCtx lc_scalar = lc;
+		lc_scalar.matmul_path       = MatmulPath::Scalar;
+		CHECK(reg.launch_matmul(lc_scalar, fake_ptr(0xA000u), 10u, w, fake_ptr(0xB000u), fake_ptr(0xC000u)) == 0);
 		CHECK(cap.fn_name == vs.matmul_name);
 		CHECK(cap.gx == (R + 3u) / 4u && cap.gy == 2u && cap.bx == 128u);
-		CHECK(cap.ptrs[1] == 0x1100u && cap.ptrs[2] == 0x1200u && cap.ptrs[3] == 0x1300u);
-		CHECK(cap.ptrs[4] == 0xB000u && cap.u32s[8] == 1u);
-		CHECK(cap.u32s[3] == static_cast<uint32_t>(vs.s_dt));
-		CHECK(cap.u32s[4] == static_cast<uint32_t>(vs.b_dt));
-		CHECK(cap.u32s[5] == w.row_bytes[0] && cap.u32s[6] == w.row_bytes[1] && cap.u32s[7] == w.row_bytes[2]);
+		CHECK(matmul_params_ok());
+
+		/* The same prefill on the default (Auto) path takes the matrix-core kernel: 64x64 output tiles, same ABI */
+		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 10u, w, fake_ptr(0xB000u), fake_ptr(0xC000u)) == 0);
+		CHECK(cap.fn_name == std::string(vs.matmul_name) + "_wmma");
+		CHECK(cap.gx == (R + 63u) / 64u && cap.gy == 1u && cap.gz == 1u && cap.bx == 128u);
+		CHECK(matmul_params_ok());
 
 		/* Decode nt=1 without bias -> dummy_buf & has_bias==0 */
 		CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, w, nullptr, fake_ptr(0xC000u)) == 0);
@@ -1890,6 +2048,22 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(st->launch_count > launches_before);
 
+			/* Token-grouped matrix-core MoE: n_tokens = 16 >= kMoeGroupMinTokens on the 2-expert [1, 3) slice
+			 * -> max_tiles = min(32, 2) = 2. Layer 0 is switch_mlp Q4_G64, layer 1 StackedExperts Q8_G32. */
+			write_moe_route(bi.cpu_ptr, 16384u, 16u, mcfg.n_experts_used, mcfg.n_experts);
+			st->launch_log_count = 0;
+			CHECK(worker->run_moe_experts_from_shared(0u, 16u, shared, 0u, 16384u, 32768u, true) == 0);
+			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q4_g64_wmma",
+						       "moe_grouped_down_mlx_q4_g64_wmma",
+						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
+						       mcfg.n_experts_used, D));
+			st->launch_log_count = 0;
+			CHECK(worker->run_moe_experts_from_shared(1u, 16u, shared, 0u, 16384u, 32768u, true) == 0);
+			CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_mlx_q8_g32_wmma",
+						       "moe_grouped_down_mlx_q8_g32_wmma",
+						       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
+						       mcfg.n_experts_used, D));
+
 			CHECK(cinder_metal_buf_destroy(shared) == 0);
 			cinder_metal_ctx_destroy(mctx);
 		}
@@ -2099,8 +2273,8 @@ void test_hip_fp8_quant_registry()
 
 	HipQuantRegistry reg;
 
-	/* 1. Rollback check for each of the 5 FP8 symbols (indices 55..59) */
-	for (int fail_idx = 55; fail_idx < 60; fail_idx++) {
+	/* 1. Rollback check for each of the 11 FP8 symbols (indices 106..116) */
+	for (int fail_idx = 106; fail_idx < 117; fail_idx++) {
 		MockLoader fl;
 		fl.fail_at = fail_idx;
 		CHECK(reg.load_functions(&fl, mock_get_fn) == -ENOENT);
@@ -2126,10 +2300,10 @@ void test_hip_fp8_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x20u), 4u, fw, nullptr, fake_ptr(0x30u)) == -EINVAL);
 	}
 
-	/* Load all 60 symbols cleanly */
+	/* Load all 117 symbols cleanly */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 60u);
+	CHECK(loader.names.size() == 117u);
 	cap.loader = &loader;
 
 	/* 2. validate_bundle() positive & negative cases (2D + 3D experts) */
@@ -2864,6 +3038,18 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 			CHECK(worker->run_moe_experts_from_shared(1u, 2u, shared, 0u, 4096u, 8192u, true) == 0);
 			CHECK(st->launch_count > launches_before);
 
+			/* Token-grouped matrix-core MoE (n_tokens = 16, 2-expert [1, 3) slice -> max_tiles = 2). Every
+			 * expert plane here is 64x64 Tiled2D / InputVec scaled, so the native FP8 x FP8 kernels apply. */
+			write_moe_route(bi.cpu_ptr, 16384u, 16u, mcfg.n_experts_used, mcfg.n_experts);
+			for (uint32_t layer = 0u; layer < 2u; layer++) {
+				st->launch_log_count = 0;
+				CHECK(worker->run_moe_experts_from_shared(layer, 16u, shared, 0u, 16384u, 32768u, true) == 0);
+				CHECK(wmma_grouped_sequence_ok(st, "moe_grouped_gate_up_swiglu_fp8_wmma_fp8",
+							       "moe_grouped_down_fp8_wmma_fp8",
+							       (DFF_E + 63u) / 64u, (D + 63u) / 64u, 2u, 16u,
+							       mcfg.n_experts_used, D));
+			}
+
 			CHECK(cinder_metal_buf_destroy(shared) == 0);
 			cinder_metal_ctx_destroy(mctx);
 		}
@@ -3034,6 +3220,1205 @@ void test_hip_fp8_end_to_end(const std::string &mock_lib_path,
 			CHECK(worker->load_model(*store, mcfg, 0u, 1u, false, false, es) == 0);
 			CHECK((st->malloc_count - base_mallocs) == 6);
 			CHECK((st->h2d_memcpy_bytes - base_h2d_bytes) == expected_ov_worker_bytes);
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Stage 1A: RDNA 4 (gfx1201) WMMA symbol loading, routing & grouped-MoE ABI    */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Kernel argument ABI of every *_wmma kernel (engine/kernels quant_{ggml,mlx,fp8}.hip), one character per
+ * hipModuleLaunchKernel parameter: p = device pointer, u = uint32_t, q = uint64_t.
+ */
+constexpr const char *kSigGgmlDense  = "pppp" "uuuuu";
+constexpr const char *kSigGgmlGateUp = "pppppp" "uuuu" "qqq";
+constexpr const char *kSigGgmlDown   = "ppppp" "uuu" "q";
+constexpr const char *kSigMlxDense   = "pppppp" "uuuuuuuuu";
+constexpr const char *kSigMlxGateUp  = "pppppppppp" "uuuuuuuuuuuu" "qqqqqq" "u";
+constexpr const char *kSigMlxDown    = "ppppppp" "uuuuuuu" "qqq";
+constexpr const char *kSigFp8Dense   = "ppppp" "uuuuuuuuuuu";
+constexpr const char *kSigFp8GateUp  = "pppppppp" "uuuuuuuuuuuuuuu" "qqqq";
+constexpr const char *kSigFp8Down    = "pppppp" "uuuuuuuu" "qq";
+static_assert(std::char_traits<char>::length(kSigGgmlDense) == 9u &&
+	      std::char_traits<char>::length(kSigGgmlGateUp) == 13u &&
+	      std::char_traits<char>::length(kSigGgmlDown) == 9u &&
+	      std::char_traits<char>::length(kSigMlxDense) == 15u &&
+	      std::char_traits<char>::length(kSigMlxGateUp) == 29u &&
+	      std::char_traits<char>::length(kSigMlxDown) == 17u &&
+	      std::char_traits<char>::length(kSigFp8Dense) == 16u &&
+	      std::char_traits<char>::length(kSigFp8GateUp) == 27u &&
+	      std::char_traits<char>::length(kSigFp8Down) == 16u,
+	      "kernel ABI signatures drifted from the *_wmma kernel parameter lists");
+
+struct WmmaLaunch {
+	std::string           name;
+	unsigned int          gx = 0u, gy = 0u, gz = 0u, bx = 0u, by = 0u, bz = 0u, shared = 0u;
+	std::vector<uint64_t> args;
+};
+
+struct WmmaCapture {
+	const std::vector<std::string> *names = nullptr; /* loader symbol names; handle value = index + 1 */
+	const char                     *sig   = "";      /* per-parameter decode of the next launch */
+	std::vector<WmmaLaunch>         launches;
+};
+
+int wmma_capture_launch(void *ctx,
+			hipFunction_t fn,
+			unsigned int gx, unsigned int gy, unsigned int gz,
+			unsigned int bx, unsigned int by, unsigned int bz,
+			unsigned int shared_bytes,
+			void **params)
+{
+	auto     &cap = *static_cast<WmmaCapture *>(ctx);
+	WmmaLaunch l;
+	const uintptr_t h = reinterpret_cast<uintptr_t>(fn);
+	l.name   = (h >= 1u && h <= cap.names->size()) ? (*cap.names)[h - 1u] : std::string("<unknown>");
+	l.gx = gx; l.gy = gy; l.gz = gz;
+	l.bx = bx; l.by = by; l.bz = bz;
+	l.shared = shared_bytes;
+	for (size_t i = 0u; cap.sig[i] != '\0'; i++) {
+		switch (cap.sig[i]) {
+		case 'p': l.args.push_back(reinterpret_cast<uintptr_t>(*static_cast<void *const *>(params[i]))); break;
+		case 'u': l.args.push_back(*static_cast<const uint32_t *>(params[i])); break;
+		default:  l.args.push_back(*static_cast<const uint64_t *>(params[i])); break;
+		}
+	}
+	cap.launches.push_back(std::move(l));
+	return 0;
+}
+
+/* True when the capture holds exactly one launch of `name` with this grid, a (bx, 1, 1) block and these arguments. */
+bool wmma_expect_launch(const WmmaCapture &cap,
+			const std::string &name,
+			unsigned int       gx,
+			unsigned int       gy,
+			unsigned int       bx,
+			const std::vector<uint64_t> &args)
+{
+	if (cap.launches.size() != 1u) {
+		std::fprintf(stderr, "  expected one launch of %s, saw %zu\n", name.c_str(), cap.launches.size());
+		return false;
+	}
+	const WmmaLaunch &l = cap.launches[0];
+	if (l.name != name || l.gx != gx || l.gy != gy || l.gz != 1u || l.bx != bx || l.by != 1u ||
+	    l.bz != 1u || l.shared != 0u) {
+		std::fprintf(stderr,
+			     "  expected %s grid (%u,%u,1) block (%u,1,1); launched %s grid (%u,%u,%u) block (%u,%u,%u) shared %u\n",
+			     name.c_str(), gx, gy, bx, l.name.c_str(), l.gx, l.gy, l.gz, l.bx, l.by, l.bz, l.shared);
+		return false;
+	}
+	if (l.args != args) {
+		size_t i = 0u;
+		while (i < l.args.size() && i < args.size() && l.args[i] == args[i])
+			i++;
+		const unsigned long long got  = (i < l.args.size()) ? l.args[i] : 0ull;
+		const unsigned long long want = (i < args.size()) ? args[i] : 0ull;
+		std::fprintf(stderr, "  %s: argument %zu launched 0x%llx (of %zu), expected 0x%llx (of %zu)\n",
+			     name.c_str(), i, got, l.args.size(), want, args.size());
+		return false;
+	}
+	return true;
+}
+
+struct WmmaGgmlCase {
+	GgmlType    type;
+	const char *tag;
+};
+constexpr WmmaGgmlCase kWmmaGgmlCases[11] = {
+	{GgmlType::F32,    "f32"},   {GgmlType::F16,    "f16"},   {GgmlType::BF16,  "bf16"},
+	{GgmlType::Q4_0,   "q4_0"},  {GgmlType::Q5_0,   "q5_0"},  {GgmlType::Q5_1,  "q5_1"},
+	{GgmlType::Q8_0,   "q8_0"},  {GgmlType::Q4_K,   "q4_k"},  {GgmlType::Q5_K,  "q5_k"},
+	{GgmlType::Q6_K,   "q6_k"},  {GgmlType::IQ4_NL, "iq4_nl"},
+};
+
+struct WmmaMlxCase {
+	uint32_t    bits;
+	uint32_t    gs;
+	const char *tag;
+	PlaneDtype  s_dt;
+	PlaneDtype  b_dt;
+};
+constexpr WmmaMlxCase kWmmaMlxCases[6] = {
+	{4u,  32u, "mlx_q4_g32",  PlaneDtype::F16,  PlaneDtype::BF16},
+	{4u,  64u, "mlx_q4_g64",  PlaneDtype::BF16, PlaneDtype::F32},
+	{4u, 128u, "mlx_q4_g128", PlaneDtype::F32,  PlaneDtype::F16},
+	{8u,  32u, "mlx_q8_g32",  PlaneDtype::BF16, PlaneDtype::F16},
+	{8u,  64u, "mlx_q8_g64",  PlaneDtype::F16,  PlaneDtype::F32},
+	{8u, 128u, "mlx_q8_g128", PlaneDtype::F32,  PlaneDtype::BF16},
+};
+
+void *wmma_ptr(uintptr_t v)
+{
+	return reinterpret_cast<void *>(v);
+}
+
+uint32_t wmma_ggml_row_bytes(GgmlType t, uint32_t K)
+{
+	return (K / ggml_block_size(t)) * static_cast<uint32_t>(ggml_type_size(t));
+}
+
+HipWeight wmma_ggml_weight(GgmlType t, uint32_t K, uint32_t R, uintptr_t buf)
+{
+	HipWeight w{};
+	w.format       = WeightFormat::GgmlBlock;
+	w.type         = t;
+	w.n_planes     = 1u;
+	w.bufs[0]      = wmma_ptr(buf);
+	w.row_bytes[0] = wmma_ggml_row_bytes(t, K);
+	w.K            = K;
+	w.R            = R;
+	return w;
+}
+
+HipExpertWeight wmma_ggml_expert(GgmlType t, uint32_t K, uint32_t R, uint32_t n_local, uintptr_t buf)
+{
+	HipExpertWeight e{};
+	e.format           = WeightFormat::GgmlBlock;
+	e.type             = t;
+	e.n_planes         = 1u;
+	e.bufs[0]          = wmma_ptr(buf);
+	e.row_bytes[0]     = wmma_ggml_row_bytes(t, K);
+	e.expert_stride[0] = static_cast<uint64_t>(R) * e.row_bytes[0];
+	e.K                = K;
+	e.R                = R;
+	e.n_local          = n_local;
+	return e;
+}
+
+/* 3-plane MLX affine: packed words, scales, biases (scale / bias dtypes are independent). */
+HipWeight wmma_mlx_weight(const WmmaMlxCase &v, uint32_t K, uint32_t R, uintptr_t base)
+{
+	HipWeight w{};
+	w.format          = WeightFormat::MlxAffine;
+	w.n_planes        = 3u;
+	w.bits            = v.bits;
+	w.group_size      = v.gs;
+	w.plane_dtypes[0] = PlaneDtype::U32;
+	w.plane_dtypes[1] = v.s_dt;
+	w.plane_dtypes[2] = v.b_dt;
+	for (uint32_t p = 0u; p < 3u; p++)
+		w.bufs[p] = wmma_ptr(base + 0x100u * p);
+	w.row_bytes[0] = (K / (32u / v.bits)) * 4u;
+	w.row_bytes[1] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(v.s_dt));
+	w.row_bytes[2] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(v.b_dt));
+	w.K            = K;
+	w.R            = R;
+	return w;
+}
+
+HipExpertWeight wmma_mlx_expert(const WmmaMlxCase &v, PlaneDtype s_dt, PlaneDtype b_dt,
+				uint32_t K, uint32_t R, uint32_t n_local, uintptr_t base)
+{
+	HipExpertWeight e{};
+	e.format          = WeightFormat::MlxAffine;
+	e.n_planes        = 3u;
+	e.bits            = v.bits;
+	e.group_size      = v.gs;
+	e.plane_dtypes[0] = PlaneDtype::U32;
+	e.plane_dtypes[1] = s_dt;
+	e.plane_dtypes[2] = b_dt;
+	for (uint32_t p = 0u; p < 3u; p++)
+		e.bufs[p] = wmma_ptr(base + 0x100u * p);
+	e.row_bytes[0] = (K / (32u / v.bits)) * 4u;
+	e.row_bytes[1] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(s_dt));
+	e.row_bytes[2] = (K / v.gs) * static_cast<uint32_t>(plane_dtype_bytes(b_dt));
+	for (uint32_t p = 0u; p < 3u; p++)
+		e.expert_stride[p] = static_cast<uint64_t>(R) * e.row_bytes[p];
+	e.K       = K;
+	e.R       = R;
+	e.n_local = n_local;
+	return e;
+}
+
+/* 2-plane FP8 E4M3FN: weights + scales (InputVec / OutputVec / Tiled2D with an optional row phase). */
+HipWeight wmma_fp8_weight(PlaneLayout scales, PlaneDtype s_dt, uint32_t tile_r, uint32_t tile_k,
+			  uint32_t phase, uint32_t K, uint32_t R, uintptr_t base)
+{
+	const uint32_t s_elem = static_cast<uint32_t>(plane_dtype_bytes(s_dt));
+	HipWeight w{};
+	w.format           = WeightFormat::Fp8Block2D;
+	w.type             = GgmlType::Unknown;
+	w.n_planes         = 2u;
+	w.bits             = 8u;
+	w.plane_dtypes[0]  = PlaneDtype::F8E4M3;
+	w.plane_layouts[0] = PlaneLayout::RowMajor;
+	w.plane_dtypes[1]  = s_dt;
+	w.plane_layouts[1] = scales;
+	w.bufs[0]          = wmma_ptr(base);
+	w.bufs[1]          = wmma_ptr(base + 0x100u);
+	w.row_bytes[0]     = K;
+	w.row_bytes[1]     = s_elem;
+	if (scales == PlaneLayout::Tiled2D) {
+		w.row_bytes[1]      = ((K + tile_k - 1u) / tile_k) * s_elem;
+		w.tile_r[1]         = static_cast<uint16_t>(tile_r);
+		w.tile_k[1]         = static_cast<uint16_t>(tile_k);
+		w.tile_row_phase[1] = static_cast<uint16_t>(phase);
+	}
+	w.K = K;
+	w.R = R;
+	return w;
+}
+
+/* Expert flavour; InputVec scales are one value shared by every expert (expert_stride[1] == 0). */
+HipExpertWeight wmma_fp8_expert(PlaneLayout scales, PlaneDtype s_dt, uint32_t tile_r, uint32_t tile_k,
+				uint32_t K, uint32_t R, uint32_t n_local, uintptr_t base)
+{
+	const uint32_t s_elem = static_cast<uint32_t>(plane_dtype_bytes(s_dt));
+	HipExpertWeight e{};
+	e.format           = WeightFormat::Fp8Block2D;
+	e.type             = GgmlType::Unknown;
+	e.n_planes         = 2u;
+	e.bits             = 8u;
+	e.plane_dtypes[0]  = PlaneDtype::F8E4M3;
+	e.plane_layouts[0] = PlaneLayout::RowMajor;
+	e.plane_dtypes[1]  = s_dt;
+	e.plane_layouts[1] = scales;
+	e.bufs[0]          = wmma_ptr(base);
+	e.bufs[1]          = wmma_ptr(base + 0x100u);
+	e.row_bytes[0]     = K;
+	e.expert_stride[0] = static_cast<uint64_t>(R) * K;
+	e.row_bytes[1]     = s_elem;
+	e.expert_stride[1] = 0u;
+	if (scales == PlaneLayout::Tiled2D) {
+		e.row_bytes[1]     = ((K + tile_k - 1u) / tile_k) * s_elem;
+		e.expert_stride[1] = static_cast<uint64_t>((R + tile_r - 1u) / tile_r) * e.row_bytes[1];
+		e.tile_r[1]        = static_cast<uint16_t>(tile_r);
+		e.tile_k[1]        = static_cast<uint16_t>(tile_k);
+	} else if (scales == PlaneLayout::OutputVec) {
+		e.expert_stride[1] = static_cast<uint64_t>(R) * s_elem;
+	}
+	e.K       = K;
+	e.R       = R;
+	e.n_local = n_local;
+	return e;
+}
+
+/* Scale-plane descriptor words the FP8 launchers derive from a weight: layout id, tile_r, tile_k, scale_row_elems. */
+struct WmmaFp8Meta {
+	uint32_t layout, tile_r, tile_k, row_elems;
+};
+
+WmmaFp8Meta wmma_fp8_meta(PlaneLayout scales, uint32_t tile_r, uint32_t tile_k, uint32_t K)
+{
+	switch (scales) {
+	case PlaneLayout::InputVec:  return {0u, 1u, 1u, 1u};
+	case PlaneLayout::OutputVec: return {1u, 1u, 1u, 1u};
+	default:                     return {2u, tile_r, tile_k, (K + tile_k - 1u) / tile_k};
+	}
+}
+
+void test_hip_wmma_registry()
+{
+	struct MockLoader {
+		std::vector<std::string> names;
+		int                      fail_at = -1;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto &ml = *static_cast<MockLoader *>(ctx);
+		const int idx = static_cast<int>(ml.names.size());
+		if (ml.fail_at == idx)
+			return -ENOENT;
+		ml.names.emplace_back(name);
+		out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(idx + 1));
+		return 0;
+	};
+
+	WmmaCapture       cap;
+	int               dummy   = 0;
+	const uint64_t    dummy_p = reinterpret_cast<uintptr_t>(&dummy);
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.dummy_buf     = &dummy;
+	lc.launch_kernel = wmma_capture_launch;
+	auto with_path = [&](MatmulPath p) {
+		HipQuantLaunchCtx c = lc;
+		c.matmul_path       = p;
+		return c;
+	};
+	void *const x_ptr = wmma_ptr(0xA000u);
+	void *const y_ptr = wmma_ptr(0xC000u);
+
+	/* 1. Symbol table: scalar symbols first, then the WMMA / grouped symbols of each format */
+	HipQuantRegistry reg;
+	MockLoader       loader;
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == 117u);
+	cap.names = &loader.names;
+	{
+		std::vector<std::string> sorted = loader.names;
+		std::sort(sorted.begin(), sorted.end());
+		CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+	}
+	for (size_t i = 0u; i < 11u; i++) {
+		const std::string t = kWmmaGgmlCases[i].tag;
+		CHECK_EQ_STR(loader.names[35u + 3u * i], "matmul_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[36u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[37u + 3u * i], "moe_grouped_down_" + t + "_wmma");
+	}
+	for (size_t i = 0u; i < 6u; i++) {
+		const std::string t = kWmmaMlxCases[i].tag;
+		CHECK_EQ_STR(loader.names[88u + 3u * i], "matmul_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[89u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[90u + 3u * i], "moe_grouped_down_" + t + "_wmma");
+	}
+	static const char *const kFp8Wmma[6] = {
+		"matmul_fp8_wmma_fp8",
+		"matmul_fp8_wmma_f16",
+		"moe_grouped_gate_up_swiglu_fp8_wmma_fp8",
+		"moe_grouped_gate_up_swiglu_fp8_wmma_f16",
+		"moe_grouped_down_fp8_wmma_fp8",
+		"moe_grouped_down_fp8_wmma_f16",
+	};
+	for (size_t i = 0u; i < 6u; i++)
+		CHECK_EQ_STR(loader.names[111u + i], kFp8Wmma[i]);
+
+	/* A registry whose load failed or was reset holds no stale handle: nothing may launch */
+	auto all_unloaded = [&](HipQuantRegistry &r) -> bool {
+		cap.launches.clear();
+		cap.sig = "";
+		const WmmaMlxCase    &mv = kWmmaMlxCases[1];
+		const HipWeight       gw = wmma_ggml_weight(GgmlType::F32, 256u, 64u, 0x1000u);
+		const HipWeight       mw = wmma_mlx_weight(mv, 256u, 64u, 0x1000u);
+		const HipWeight       fw = wmma_fp8_weight(PlaneLayout::OutputVec, PlaneDtype::F32, 1u, 1u, 0u, 256u, 64u, 0x1000u);
+		const HipExpertWeight gg = wmma_ggml_expert(GgmlType::F32, 256u, 256u, 4u, 0x2000u);
+		const HipExpertWeight mg = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, 256u, 256u, 4u, 0x2000u);
+		const HipExpertWeight fg = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::F32, 1u, 1u, 256u, 256u, 4u, 0x2000u);
+		bool ok = true;
+		for (uint32_t n : {1u, 64u}) {
+			ok = ok && r.launch_matmul(lc, x_ptr, n, gw, nullptr, y_ptr) < 0;
+			ok = ok && r.launch_matmul(lc, x_ptr, n, mw, nullptr, y_ptr) < 0;
+			ok = ok && r.launch_matmul(lc, x_ptr, n, fw, nullptr, y_ptr) < 0;
+		}
+		for (const HipExpertWeight *e : {&gg, &mg, &fg}) {
+			ok = ok && r.launch_moe_grouped_gate_up(lc, wmma_ptr(0x5000u), *e, *e, false, wmma_ptr(0x6000u),
+								wmma_ptr(0x7000u), wmma_ptr(0x8000u), 4u, 256u, 256u) < 0;
+			ok = ok && r.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), *e, wmma_ptr(0x6000u),
+							     wmma_ptr(0x7000u), wmma_ptr(0x9000u), 4u, 256u, 256u) < 0;
+		}
+		return ok && cap.launches.empty();
+	};
+
+	/* 2. A load failure at ANY of the 57 *_wmma / grouped symbols rolls the whole registry back */
+	size_t n_wmma_slots = 0u;
+	for (int slot = 0; slot < 117; slot++) {
+		const bool is_wmma = (slot >= 35 && slot < 68) || (slot >= 88 && slot < 106) || slot >= 111;
+		if (!is_wmma)
+			continue;
+		n_wmma_slots++;
+		HipQuantRegistry r;
+		MockLoader       fl;
+		fl.fail_at = slot;
+		CHECK(r.load_functions(&fl, mock_get_fn) == -ENOENT);
+		CHECK(fl.names.size() == static_cast<size_t>(slot));
+		CHECK(all_unloaded(r));
+	}
+	CHECK(n_wmma_slots == 57u);
+
+	/* reset() drops every handle and a reload restores them */
+	reg.reset();
+	CHECK(all_unloaded(reg));
+	loader.names.clear();
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	CHECK(loader.names.size() == 117u);
+
+	/* 3. GGML dense routing: n_tokens < 8 stays scalar, n_tokens >= 8 takes the 64x64 WMMA kernel */
+	{
+		const uint32_t K = 256u, R = 130u;
+		cap.sig = kSigGgmlDense;
+		for (const WmmaGgmlCase &c : kWmmaGgmlCases) {
+			const HipWeight   w           = wmma_ggml_weight(c.type, K, R, 0x1000u);
+			const uint64_t    rb          = w.row_bytes[0];
+			const std::string scalar_name = std::string("matmul_") + c.tag;
+			for (uint32_t n : {1u, 7u, 8u, 64u, 65u}) {
+				const bool wmma = n >= kWmmaMinTokens;
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
+							 wmma ? (R + 63u) / 64u : (R + 3u) / 4u,
+							 wmma ? (n + 63u) / 64u : (n + 7u) / 8u, 128u,
+							 {0xA000u, 0x1000u, 0xB000u, 0xC000u, n, K, R, rb, 1u}));
+			}
+
+			/* Scalar pins the GEMV kernels at n = 64; Wmma forces the tiles at n = 8; Mpp (Metal 4 only) is
+			 * rejected for matrix-core shapes yet never blocks decode shapes */
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
+						 {0xA000u, 0x1000u, dummy_p, 0xC000u, 64u, K, R, rb, 0u}));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Wmma), x_ptr, 8u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, scalar_name + "_wmma", (R + 63u) / 64u, 1u, 128u,
+						 {0xA000u, 0x1000u, dummy_p, 0xC000u, 8u, K, R, rb, 0u}));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
+			CHECK(cap.launches.empty());
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 7u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 1u, 128u,
+						 {0xA000u, 0x1000u, dummy_p, 0xC000u, 7u, K, R, rb, 0u}));
+		}
+	}
+
+	/* 4. MLX dense routing for all six (bits, group_size) variants */
+	{
+		const uint32_t K = 256u, R = 130u;
+		cap.sig = kSigMlxDense;
+		for (const WmmaMlxCase &v : kWmmaMlxCases) {
+			const HipWeight   w           = wmma_mlx_weight(v, K, R, 0x1000u);
+			const std::string scalar_name = std::string("matmul_") + v.tag;
+			const uint64_t    sdt         = static_cast<uint32_t>(v.s_dt);
+			const uint64_t    bdt         = static_cast<uint32_t>(v.b_dt);
+			for (uint32_t n : {1u, 7u, 8u, 64u}) {
+				const bool wmma = n >= kWmmaMinTokens;
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, wmma ? scalar_name + "_wmma" : scalar_name,
+							 wmma ? (R + 63u) / 64u : (R + 3u) / 4u,
+							 wmma ? (n + 63u) / 64u : (n + 7u) / 8u, 128u,
+							 {0xA000u, 0x1000u, 0x1100u, 0x1200u, 0xB000u, 0xC000u, n, K, R, sdt, bdt,
+							  w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 1u}));
+			}
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, scalar_name, (R + 3u) / 4u, 8u, 128u,
+						 {0xA000u, 0x1000u, 0x1100u, 0x1200u, dummy_p, 0xC000u, 64u, K, R, sdt, bdt,
+						  w.row_bytes[0], w.row_bytes[1], w.row_bytes[2], 0u}));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
+			CHECK(cap.launches.empty());
+		}
+	}
+
+	/* 5. FP8 dense routing: GEMV / GEMM below 8 tokens, native FP8 x FP8 or the f16 fallback above */
+	{
+		const uint32_t   K = 256u, R = 130u;
+		const PlaneDtype s_dt = PlaneDtype::F32;
+		struct Fp8Case {
+			PlaneLayout layout;
+			uint32_t    tile_r, tile_k, phase;
+			bool        native;
+		};
+		static const Fp8Case kCases[] = {
+			{PlaneLayout::Tiled2D,   128u, 128u,  0u, true },  /* aligned [128, 128] scale tiles */
+			{PlaneLayout::Tiled2D,   128u, 128u, 13u, false},  /* unaligned tile_row_phase */
+			{PlaneLayout::Tiled2D,    64u,  64u, 16u, true },
+			{PlaneLayout::Tiled2D,    64u,  64u, 32u, true },
+			{PlaneLayout::Tiled2D,    16u,  16u,  0u, true },
+			{PlaneLayout::Tiled2D,    24u,  64u,  0u, false},  /* tile_r not a multiple of 16 */
+			{PlaneLayout::Tiled2D,    64u,  40u,  0u, false},  /* tile_k not a multiple of 16 */
+			{PlaneLayout::OutputVec,   1u,   1u,  0u, true },
+			{PlaneLayout::InputVec,    1u,   1u,  0u, true },
+		};
+		cap.sig = kSigFp8Dense;
+		for (const Fp8Case &c : kCases) {
+			const HipWeight    w = wmma_fp8_weight(c.layout, s_dt, c.tile_r, c.tile_k, c.phase, K, R, 0x1000u);
+			const WmmaFp8Meta  m = wmma_fp8_meta(c.layout, c.tile_r, c.tile_k, K);
+			auto args = [&](uint32_t n, bool bias) -> std::vector<uint64_t> {
+				return {0xA000u, 0x1000u, 0x1100u, bias ? 0xB000u : dummy_p, 0xC000u, n, K, R,
+					static_cast<uint32_t>(s_dt), m.layout, w.row_bytes[0], m.tile_r, m.tile_k,
+					m.row_elems, static_cast<uint32_t>(w.tile_row_phase[1]), bias ? 1u : 0u};
+			};
+			const std::string wmma_name = c.native ? "matmul_fp8_wmma_fp8" : "matmul_fp8_wmma_f16";
+			for (uint32_t n : {8u, 64u}) {
+				cap.launches.clear();
+				CHECK(reg.launch_matmul(lc, x_ptr, n, w, wmma_ptr(0xB000u), y_ptr) == 0);
+				CHECK(wmma_expect_launch(cap, wmma_name, (R + 63u) / 64u, (n + 63u) / 64u, 128u, args(n, true)));
+			}
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, x_ptr, 1u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_fp8_gemv", (R + 3u) / 4u, 1u, 128u, args(1u, false)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(lc, x_ptr, 7u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_fp8_gemm", (R + 3u) / 4u, 2u, 128u, args(7u, false)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Scalar), x_ptr, 64u, w, nullptr, y_ptr) == 0);
+			CHECK(wmma_expect_launch(cap, "matmul_fp8_gemm", (R + 3u) / 4u, 16u, 128u, args(64u, false)));
+			cap.launches.clear();
+			CHECK(reg.launch_matmul(with_path(MatmulPath::Mpp), x_ptr, 64u, w, nullptr, y_ptr) == -ENOTSUP);
+			CHECK(cap.launches.empty());
+		}
+	}
+
+	/* 6. GGML token-grouped MoE: 11 types x (gate/up + down), fused gate+up, guards */
+	{
+		const uint32_t d_model = 256u, d_ff = 256u, max_tiles = 7u;
+		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
+		void *const tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u), *const out = wmma_ptr(0x9000u);
+		for (const WmmaGgmlCase &c : kWmmaGgmlCases) {
+			const HipExpertWeight g = wmma_ggml_expert(c.type, d_model, d_ff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_ggml_expert(c.type, d_model, d_ff, 4u, 0x3000u);
+			const HipExpertWeight d = wmma_ggml_expert(c.type, d_ff, d_model, 4u, 0x4000u);
+			cap.sig = kSigGgmlGateUp;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act,
+							     max_tiles, d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_gate_up_swiglu_") + c.tag + "_wmma",
+						 (d_ff + 63u) / 64u, max_tiles, 128u,
+						 {0x5000u, 0x2000u, 0x3000u, 0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
+						  g.row_bytes[0], u.row_bytes[0], g.expert_stride[0], u.expert_stride[0], 0u}));
+			cap.sig = kSigGgmlDown;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_down_") + c.tag + "_wmma",
+						 (d_model + 63u) / 64u, max_tiles, 128u,
+						 {0x8000u, 0x4000u, 0x6000u, 0x7000u, 0x9000u, d_ff, d_model,
+						  d.row_bytes[0], d.expert_stride[0]}));
+		}
+
+		/* d_ff = 130 (not a multiple of 64) on F32, split and fused (up half starts at row d_ff) */
+		const HipExpertWeight g  = wmma_ggml_expert(GgmlType::F32, d_model, 130u, 4u, 0x2000u);
+		const HipExpertWeight u  = wmma_ggml_expert(GgmlType::F32, d_model, 130u, 4u, 0x3000u);
+		const HipExpertWeight gf = wmma_ggml_expert(GgmlType::F32, d_model, 260u, 4u, 0x2000u);
+		cap.sig = kSigGgmlGateUp;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf, gf, true, tile_map, tile_cnt, act,
+						     max_tiles, d_model, 130u) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_f32_wmma", 3u, max_tiles, 128u,
+					 {0x5000u, 0x2000u, 0x2000u, 0x6000u, 0x7000u, 0x8000u, d_model, 130u,
+					  gf.row_bytes[0], gf.row_bytes[0], gf.expert_stride[0], gf.expert_stride[0],
+					  130ull * gf.row_bytes[0]}));
+
+		/* Guards: zero tiles is a no-op, null buffers, Scalar / Mpp request, mixed or cross-format weights */
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act, 0u, d_model, 130u) == 0);
+		CHECK(reg.launch_moe_grouped_down(lc, act, g, tile_map, tile_cnt, out, 0u, 130u, d_model) == 0);
+		CHECK(cap.launches.empty());
+		CHECK(reg.launch_moe_grouped_gate_up(lc, nullptr, g, u, false, tile_map, tile_cnt, act, 2u, d_model, 130u) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, nullptr, tile_cnt, act, 2u, d_model, 130u) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, nullptr, act, 2u, d_model, 130u) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, nullptr, 2u, d_model, 130u) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, nullptr, g, tile_map, tile_cnt, out, 2u, 130u, d_model) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, g, nullptr, tile_cnt, out, 2u, 130u, d_model) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, g, tile_map, nullptr, out, 2u, 130u, d_model) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, g, tile_map, tile_cnt, nullptr, 2u, 130u, d_model) == -EINVAL);
+		for (MatmulPath p : {MatmulPath::Scalar, MatmulPath::Mpp}) {
+			CHECK(reg.launch_moe_grouped_gate_up(with_path(p), sorted_x, g, u, false, tile_map, tile_cnt, act,
+							     2u, d_model, 130u) == -ENOTSUP);
+			CHECK(reg.launch_moe_grouped_down(with_path(p), act, g, tile_map, tile_cnt, out, 2u, 130u, d_model) == -ENOTSUP);
+		}
+		const HipExpertWeight u16 = wmma_ggml_expert(GgmlType::F16, d_model, 130u, 4u, 0x3000u);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u16, false, tile_map, tile_cnt, act, 2u, d_model, 130u) == -ENOTSUP);
+		const WmmaMlxCase &mv = kWmmaMlxCases[1];
+		const HipExpertWeight mu = wmma_mlx_expert(mv, mv.s_dt, mv.b_dt, 256u, 130u, 4u, 0x3000u);
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, mu, false, tile_map, tile_cnt, act, 2u, d_model, 130u) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 7. MLX token-grouped MoE: six variants with independent scale / bias dtypes per projection */
+	{
+		const uint32_t d_model = 256u, d_ff = 256u, max_tiles = 5u;
+		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
+		void *const tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u), *const out = wmma_ptr(0x9000u);
+		for (const WmmaMlxCase &v : kWmmaMlxCases) {
+			const HipExpertWeight g = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, d_ff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_mlx_expert(v, v.b_dt, v.s_dt, d_model, d_ff, 4u, 0x3000u);
+			const HipExpertWeight d = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_ff, d_model, 4u, 0x4000u);
+			cap.sig = kSigMlxGateUp;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, false, tile_map, tile_cnt, act,
+							     max_tiles, d_model, d_ff) == 0);
+			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_gate_up_swiglu_") + v.tag + "_wmma",
+						 (d_ff + 63u) / 64u, max_tiles, 128u,
+						 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x3000u, 0x3100u, 0x3200u,
+						  0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
+						  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+						  static_cast<uint32_t>(v.b_dt), static_cast<uint32_t>(v.s_dt),
+						  g.row_bytes[0], g.row_bytes[1], g.row_bytes[2],
+						  u.row_bytes[0], u.row_bytes[1], u.row_bytes[2],
+						  g.expert_stride[0], g.expert_stride[1], g.expert_stride[2],
+						  u.expert_stride[0], u.expert_stride[1], u.expert_stride[2], 0u}));
+			cap.sig = kSigMlxDown;
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, d_ff, d_model) == 0);
+			CHECK(wmma_expect_launch(cap, std::string("moe_grouped_down_") + v.tag + "_wmma",
+						 (d_model + 63u) / 64u, max_tiles, 128u,
+						 {0x8000u, 0x4000u, 0x4100u, 0x4200u, 0x6000u, 0x7000u, 0x9000u, d_ff, d_model,
+						  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+						  d.row_bytes[0], d.row_bytes[1], d.row_bytes[2],
+						  d.expert_stride[0], d.expert_stride[1], d.expert_stride[2]}));
+		}
+
+		/* Fused gate+up: one tensor of 2 * d_ff rows, up half at row d_ff */
+		const WmmaMlxCase    &v  = kWmmaMlxCases[4];
+		const HipExpertWeight gf = wmma_mlx_expert(v, v.s_dt, v.b_dt, d_model, 2u * d_ff, 4u, 0x2000u);
+		cap.sig = kSigMlxGateUp;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, gf, gf, true, tile_map, tile_cnt, act,
+						     max_tiles, d_model, d_ff) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_grouped_gate_up_swiglu_mlx_q8_g64_wmma", (d_ff + 63u) / 64u, max_tiles, 128u,
+					 {0x5000u, 0x2000u, 0x2100u, 0x2200u, 0x2000u, 0x2100u, 0x2200u,
+					  0x6000u, 0x7000u, 0x8000u, d_model, d_ff,
+					  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+					  static_cast<uint32_t>(v.s_dt), static_cast<uint32_t>(v.b_dt),
+					  gf.row_bytes[0], gf.row_bytes[1], gf.row_bytes[2],
+					  gf.row_bytes[0], gf.row_bytes[1], gf.row_bytes[2],
+					  gf.expert_stride[0], gf.expert_stride[1], gf.expert_stride[2],
+					  gf.expert_stride[0], gf.expert_stride[1], gf.expert_stride[2],
+					  static_cast<uint64_t>(d_ff)}));
+
+		/* Mixed (bits, group_size) gate / up have no grouped kernel (the backend falls back to per-token MoE) */
+		const HipExpertWeight mg = wmma_mlx_expert(kWmmaMlxCases[1], kWmmaMlxCases[1].s_dt, kWmmaMlxCases[1].b_dt, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight mu = wmma_mlx_expert(kWmmaMlxCases[3], kWmmaMlxCases[3].s_dt, kWmmaMlxCases[3].b_dt, d_model, d_ff, 4u, 0x3000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, sorted_x, mg, mu, false, tile_map, tile_cnt, act,
+						     max_tiles, d_model, d_ff) == -ENOTSUP);
+		CHECK(reg.launch_moe_grouped_gate_up(with_path(MatmulPath::Scalar), sorted_x, mg, mg, false, tile_map,
+						     tile_cnt, act, max_tiles, d_model, d_ff) == -ENOTSUP);
+		CHECK(reg.launch_moe_grouped_down(with_path(MatmulPath::Mpp), act, mg, tile_map, tile_cnt, out,
+						  max_tiles, d_ff, d_model) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 8. FP8 token-grouped MoE: native FP8 x FP8 vs f16 fallback selection (fused up half has phase d_ff) */
+	{
+		const uint32_t K = 128u, max_tiles = 6u;
+		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
+		void *const tile_cnt = wmma_ptr(0x7000u), *const act = wmma_ptr(0x8000u), *const out = wmma_ptr(0x9000u);
+
+		/* gu(): gate / up pair -> launch name + ABI; native = every scale plane takes the FP8 x FP8 kernel */
+		auto gu_launch_ok = [&](const HipExpertWeight &g, const HipExpertWeight &u, bool fused, uint32_t dff,
+					bool native, uint32_t g_tr, uint32_t g_tk, PlaneLayout g_layout,
+					uint32_t u_tr, uint32_t u_tk, PlaneLayout u_layout) -> bool {
+			cap.sig = kSigFp8GateUp;
+			cap.launches.clear();
+			if (reg.launch_moe_grouped_gate_up(lc, sorted_x, g, u, fused, tile_map, tile_cnt, act, max_tiles, K, dff) != 0)
+				return false;
+			const WmmaFp8Meta gm = wmma_fp8_meta(g_layout, g_tr, g_tk, K);
+			const WmmaFp8Meta um = wmma_fp8_meta(u_layout, u_tr, u_tk, K);
+			const HipExpertWeight &ur = fused ? g : u;
+			return wmma_expect_launch(
+				cap, native ? "moe_grouped_gate_up_swiglu_fp8_wmma_fp8" : "moe_grouped_gate_up_swiglu_fp8_wmma_f16",
+				(dff + 63u) / 64u, max_tiles, 128u,
+				{0x5000u, reinterpret_cast<uintptr_t>(g.bufs[0]), reinterpret_cast<uintptr_t>(g.bufs[1]),
+				 reinterpret_cast<uintptr_t>(ur.bufs[0]), reinterpret_cast<uintptr_t>(ur.bufs[1]),
+				 0x6000u, 0x7000u, 0x8000u, K, dff, fused ? 1u : 0u,
+				 static_cast<uint32_t>(g.plane_dtypes[1]), gm.layout, g.row_bytes[0], gm.tile_r, gm.tile_k, gm.row_elems,
+				 static_cast<uint32_t>(ur.plane_dtypes[1]), um.layout, ur.row_bytes[0], um.tile_r, um.tile_k, um.row_elems,
+				 g.expert_stride[0], g.expert_stride[1], ur.expert_stride[0], ur.expert_stride[1]});
+		};
+
+		/* split: Tiled2D F32 gate + OutputVec BF16 up -> native */
+		{
+			const uint32_t dff = 64u;
+			const HipExpertWeight g = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 64u, 64u, K, dff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_fp8_expert(PlaneLayout::OutputVec, PlaneDtype::BF16, 1u, 1u, K, dff, 4u, 0x3000u);
+			CHECK(gu_launch_ok(g, u, false, dff, true, 64u, 64u, PlaneLayout::Tiled2D, 1u, 1u, PlaneLayout::OutputVec));
+		}
+		/* split: a gate scale tile_r that is not a multiple of 16 -> f16 fallback */
+		{
+			const uint32_t dff = 64u;
+			const HipExpertWeight g = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::F32, 24u, 64u, K, dff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::F16, 1u, 1u, K, dff, 4u, 0x3000u);
+			CHECK(gu_launch_ok(g, u, false, dff, false, 24u, 64u, PlaneLayout::Tiled2D, 1u, 1u, PlaneLayout::InputVec));
+		}
+		/* fused, d_ff = 64: the up half starts at a 16-aligned row -> native */
+		{
+			const uint32_t dff = 64u;
+			const HipExpertWeight gf = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::BF16, 64u, 64u, K, 2u * dff, 4u, 0x2000u);
+			CHECK(gu_launch_ok(gf, gf, true, dff, true, 64u, 64u, PlaneLayout::Tiled2D, 64u, 64u, PlaneLayout::Tiled2D));
+		}
+		/* fused, d_ff = 70: the up half starts at row 70 (not 16-aligned) -> f16 fallback */
+		{
+			const uint32_t dff = 70u;
+			const HipExpertWeight gf = wmma_fp8_expert(PlaneLayout::Tiled2D, PlaneDtype::BF16, 64u, 64u, K, 2u * dff, 4u, 0x2000u);
+			CHECK(gu_launch_ok(gf, gf, true, dff, false, 64u, 64u, PlaneLayout::Tiled2D, 64u, 64u, PlaneLayout::Tiled2D));
+		}
+		/* fused with a shared InputVec scale never depends on the row phase -> native, even at d_ff = 70 */
+		{
+			const uint32_t dff = 70u;
+			const HipExpertWeight gf = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::F32, 1u, 1u, K, 2u * dff, 4u, 0x2000u);
+			CHECK(gu_launch_ok(gf, gf, true, dff, true, 1u, 1u, PlaneLayout::InputVec, 1u, 1u, PlaneLayout::InputVec));
+		}
+
+		/* down: Tiled2D 64x64 -> native, tile_k = 40 -> f16, shared InputVec -> native */
+		struct DownCase {
+			PlaneLayout layout;
+			PlaneDtype  s_dt;
+			uint32_t    tile_r, tile_k;
+			bool        native;
+		};
+		static const DownCase kDown[] = {
+			{PlaneLayout::Tiled2D,   PlaneDtype::F16,  64u, 64u, true },
+			{PlaneLayout::Tiled2D,   PlaneDtype::F16,  64u, 40u, false},
+			{PlaneLayout::InputVec,  PlaneDtype::BF16,  1u,  1u, true },
+			{PlaneLayout::OutputVec, PlaneDtype::F32,   1u,  1u, true },
+		};
+		const uint32_t dff = 64u;
+		cap.sig = kSigFp8Down;
+		for (const DownCase &c : kDown) {
+			const HipExpertWeight d = wmma_fp8_expert(c.layout, c.s_dt, c.tile_r, c.tile_k, dff, K, 4u, 0x4000u);
+			const WmmaFp8Meta     m = wmma_fp8_meta(c.layout, c.tile_r, c.tile_k, dff);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_grouped_down(lc, act, d, tile_map, tile_cnt, out, max_tiles, dff, K) == 0);
+			CHECK(wmma_expect_launch(cap, c.native ? "moe_grouped_down_fp8_wmma_fp8" : "moe_grouped_down_fp8_wmma_f16",
+						 (K + 63u) / 64u, max_tiles, 128u,
+						 {0x8000u, 0x4000u, 0x4100u, 0x6000u, 0x7000u, 0x9000u, dff, K,
+						  static_cast<uint32_t>(c.s_dt), m.layout, d.row_bytes[0], m.tile_r, m.tile_k, m.row_elems,
+						  d.expert_stride[0], d.expert_stride[1]}));
+		}
+		const HipExpertWeight d0 = wmma_fp8_expert(PlaneLayout::InputVec, PlaneDtype::BF16, 1u, 1u, dff, K, 4u, 0x4000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_down(with_path(MatmulPath::Scalar), act, d0, tile_map, tile_cnt, out, max_tiles, dff, K) == -ENOTSUP);
+		CHECK(reg.launch_moe_grouped_down(with_path(MatmulPath::Mpp), act, d0, tile_map, tile_cnt, out, max_tiles, dff, K) == -ENOTSUP);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d0, tile_map, tile_cnt, nullptr, max_tiles, dff, K) == -EINVAL);
+		CHECK(reg.launch_moe_grouped_down(lc, act, d0, tile_map, tile_cnt, out, 0u, dff, K) == 0);
+		CHECK(cap.launches.empty());
+	}
+
+	/* 9. Grouped-MoE capability is per format; a custom handler without grouped slots is rejected cleanly */
+	{
+		CHECK(reg.supports_grouped_moe(WeightFormat::GgmlBlock));
+		CHECK(reg.supports_grouped_moe(WeightFormat::MlxAffine));
+		CHECK(reg.supports_grouped_moe(WeightFormat::Fp8Block2D));
+		CHECK(!reg.supports_grouped_moe(WeightFormat::Unknown));
+
+		const auto kCustomFmt = static_cast<WeightFormat>(97u);
+		HipQuantOps custom{};
+		custom.format          = kCustomFmt;
+		custom.name            = "no_grouped";
+		custom.load_functions  = [](void *, void *, HipQuantGetFn, const HipQuantDeviceOps *) -> int { return 0; };
+		custom.reset           = [](void *, const HipQuantDeviceOps *) {};
+		custom.validate_bundle = [](const WeightBundle &, uint32_t, uint32_t, bool) -> int { return 0; };
+		custom.launch_embed    = [](const void *, const HipQuantLaunchCtx &, const HipWeight &, void *, void *,
+					    uint32_t, uint32_t, int32_t) -> int { return 0; };
+		custom.launch_matmul   = [](const void *, const HipQuantLaunchCtx &, void *, uint32_t, const HipWeight &,
+					    void *, void *) -> int { return 0; };
+		custom.launch_moe_gate_up = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+					       const HipExpertWeight &, bool, void *, void *, uint32_t, uint32_t,
+					       uint32_t, uint32_t, uint32_t, uint32_t) -> int { return 0; };
+		custom.launch_moe_down = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &, void *,
+					    void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+					    uint32_t) -> int { return 0; };
+		CHECK(reg.register_ops(custom, nullptr) == 0);
+		CHECK(!reg.supports_grouped_moe(kCustomFmt));
+
+		HipExpertWeight ce{};
+		ce.format   = kCustomFmt;
+		ce.n_planes = 1u;
+		ce.bufs[0]  = wmma_ptr(0x2000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_grouped_gate_up(lc, wmma_ptr(0x5000u), ce, ce, false, wmma_ptr(0x6000u), wmma_ptr(0x7000u),
+						     wmma_ptr(0x8000u), 4u, 64u, 64u) == -ENOTSUP);
+		CHECK(reg.launch_moe_grouped_down(lc, wmma_ptr(0x8000u), ce, wmma_ptr(0x6000u), wmma_ptr(0x7000u),
+						  wmma_ptr(0x9000u), 4u, 64u, 64u) == -ENOTSUP);
+		CHECK(cap.launches.empty());
+	}
+}
+
+/* An experts-only HipBackend over a MoE GGUF plus a CPU-visible zero-copy shared slot (route table + activations). */
+struct WmmaMoeWorker {
+	std::unique_ptr<ComputeBackend> hip; /* declared first, so it is destroyed after the shared slot */
+	cinder_metal_ctx_t             *mctx   = nullptr;
+	cinder_metal_buf_t             *shared = nullptr;
+	void                           *cpu    = nullptr;
+
+	WmmaMoeWorker() = default;
+	WmmaMoeWorker(const WmmaMoeWorker &)            = delete;
+	WmmaMoeWorker &operator=(const WmmaMoeWorker &) = delete;
+	~WmmaMoeWorker()
+	{
+		if (shared)
+			(void)cinder_metal_buf_destroy(shared);
+		if (mctx)
+			cinder_metal_ctx_destroy(mctx);
+	}
+};
+
+constexpr size_t kWmmaSharedBytes = 262144u;
+constexpr size_t kWmmaRouteOff    = 65536u;
+constexpr size_t kWmmaOutOff      = 131072u;
+
+bool wmma_open_moe_worker(WmmaMoeWorker &w,
+			  const std::string &mock_lib_path,
+			  const std::string &hsaco_path,
+			  GgufFile          &gguf,
+			  ModelConfig       &cfg,
+			  uint32_t           exp_start,
+			  uint32_t           exp_end,
+			  MatmulPath         path = MatmulPath::Auto)
+{
+	w.hip = create_hip_backend(mock_lib_path, hsaco_path);
+	if (!w.hip || w.hip->set_matmul_path(path) != 0)
+		return false;
+	ExpertSlice sl{};
+	sl.exp_start    = exp_start;
+	sl.exp_end      = exp_end;
+	sl.experts_only = true;
+	if (w.hip->load_model(gguf, cfg, 0u, cfg.n_layers, false, false, sl) != 0 || w.hip->alloc_state(32u) != 0)
+		return false;
+	if (cinder_metal_ctx_create(&w.mctx) != 0 ||
+	    cinder_metal_hip_alloc(w.mctx, w.hip->hip_alloc_fns(), kWmmaSharedBytes,
+				   CINDER_METAL_FLAG_ALLOW_STAGED, &w.shared) != 0)
+		return false;
+	struct cinder_metal_buf_info bi{};
+	if (cinder_metal_buf_get_info(w.shared, &bi) != 0)
+		return false;
+	w.cpu = bi.cpu_ptr;
+	return w.cpu != nullptr;
+}
+
+/* One layer-0 MoE expert pass over n_tokens routed tokens (the route table is rewritten for n_tokens first). */
+int wmma_run_moe(WmmaMoeWorker &w, uint32_t n_tokens, uint32_t top_k, uint32_t n_exp)
+{
+	write_moe_route(w.cpu, kWmmaRouteOff, n_tokens, top_k, n_exp);
+	return w.hip->run_moe_experts_from_shared(0u, n_tokens, w.shared, 0u, kWmmaRouteOff, kWmmaOutOff, true);
+}
+
+/* hipMalloc calls made by the first MoE pass on a fresh worker (scratch is allocated lazily by that pass). */
+int wmma_first_pass_allocs(const std::string &mock_lib_path, const std::string &hsaco_path,
+			   mock_hip_state *(*get_state)(), void (*reset_state)(),
+			   GgufFile &gguf, ModelConfig &cfg, uint32_t exp_start, uint32_t exp_end,
+			   MatmulPath path, uint32_t n_tokens)
+{
+	reset_state();
+	WmmaMoeWorker w;
+	if (!wmma_open_moe_worker(w, mock_lib_path, hsaco_path, gguf, cfg, exp_start, exp_end, path))
+		return -1;
+	const int before = get_state()->malloc_count;
+	if (wmma_run_moe(w, n_tokens, cfg.n_experts_used, cfg.n_experts) != 0)
+		return -1;
+	return get_state()->malloc_count - before;
+}
+
+/* Stage 1A HipBackend: matmul path selection, dense prefill routing and token-grouped MoE dispatch */
+void test_hip_wmma_backend(const std::string &mock_lib_path,
+			   const std::string &hsaco_path,
+			   mock_hip_state *(*get_state)(),
+			   void (*reset_state)())
+{
+	/* 1. set_matmul_path: Auto / Scalar / Wmma accepted (Auto resolves to the RDNA 4 matrix cores); Mpp
+	 *    (Metal 4 only) is rejected with -ENOTSUP and leaves the previous selection untouched */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->active_matmul_path() == MatmulPath::Wmma);
+		CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+		CHECK(hip->active_matmul_path() == MatmulPath::Scalar);
+		CHECK(hip->set_matmul_path(MatmulPath::Mpp) == -ENOTSUP);
+		CHECK(hip->active_matmul_path() == MatmulPath::Scalar);
+		CHECK(hip->set_matmul_path(MatmulPath::Wmma) == 0);
+		CHECK(hip->active_matmul_path() == MatmulPath::Wmma);
+		CHECK(hip->set_matmul_path(MatmulPath::Mpp) == -ENOTSUP);
+		CHECK(hip->active_matmul_path() == MatmulPath::Wmma);
+		CHECK(hip->set_matmul_path(MatmulPath::Auto) == 0);
+		CHECK(hip->active_matmul_path() == MatmulPath::Wmma);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 2. Every kernel symbol is required: a missing one (any of the 117 quant symbols, including the 57
+	 *    *_wmma / grouped ones, or the three MoE grouping kernels) fails creation with the module unloaded */
+	reset_state();
+	int n_symbols = 0;
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		n_symbols = get_state()->get_fn_calls;
+	}
+	CHECK(n_symbols > 117 + 3);
+	for (int k = 0; k < n_symbols; k++) {
+		reset_state();
+		get_state()->fail_get_fn_index = k;
+		CHECK(create_hip_backend(mock_lib_path, hsaco_path) == nullptr);
+		CHECK(get_state()->module_load_count == 1);
+		CHECK(get_state()->module_unload_count == 1);
+		CHECK(get_state()->active_allocs == 0);
+	}
+
+	/* 3. Dense prefill (Qwen3, F32 weights): n_tokens < 8 stays on the scalar kernels, n_tokens >= 8 takes the
+	 *    matrix-core kernels, and an explicit Scalar selection pins the scalar kernels again */
+	TempFile q3_tf;
+	write_minimal_qwen3_gguf(q3_tf);
+	GgufFile    q3_gguf;
+	ModelConfig q3_cfg;
+	CHECK(q3_gguf.open(q3_tf.path) == 0);
+	CHECK(q3_gguf.parse_model_config(q3_cfg) == 0);
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(q3_gguf, q3_cfg, 0u, q3_cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(32u) == 0);
+		mock_hip_state *st = get_state();
+
+		std::vector<int32_t> toks(16);
+		for (size_t i = 0u; i < toks.size(); i++)
+			toks[i] = static_cast<int32_t>(i % q3_cfg.vocab_size);
+		auto prefill = [&](uint32_t n) -> int {
+			st->launch_log_count = 0;
+			int rc = hip->embed_tokens(toks.data(), n);
+			if (rc == 0)
+				rc = hip->run_layer_range(0u, q3_cfg.n_layers, 0u, n);
+			return rc;
+		};
+		/* matmul_* launches in the mock log, split into WMMA (…_wmma) and scalar / GEMV kernels */
+		auto matmuls = [&](bool wmma) -> int {
+			int count = 0;
+			for (int i = 0; i < st->launch_log_count; i++) {
+				const std::string nm = st->launch_log[i].name;
+				const bool is_wmma   = nm.size() > 5u && nm.compare(nm.size() - 5u, 5u, "_wmma") == 0;
+				if (nm.rfind("matmul_", 0u) == 0 && is_wmma == wmma)
+					count++;
+			}
+			return count;
+		};
+
+		CHECK(prefill(7u) == 0);
+		CHECK_EQ(matmuls(true), 0);
+		CHECK(matmuls(false) > 0);
+		CHECK(prefill(8u) == 0);
+		CHECK(matmuls(true) > 0);
+		CHECK_EQ(matmuls(false), 0);
+		CHECK(prefill(16u) == 0);
+		const int wmma_matmuls_16 = matmuls(true);
+		CHECK(wmma_matmuls_16 > 0);
+
+		CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+		CHECK(prefill(16u) == 0);
+		CHECK_EQ(matmuls(true), 0);
+		CHECK(matmuls(false) > 0);
+		CHECK(hip->set_matmul_path(MatmulPath::Wmma) == 0);
+		CHECK(prefill(16u) == 0);
+		CHECK_EQ(matmuls(true), wmma_matmuls_16);
+		CHECK_EQ(matmuls(false), 0);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 4. Token-grouped MoE on an experts-only worker (4-expert F32 model, top_k = 2, d_model = d_ff = 32) */
+	TempFile moe_tf;
+	write_minimal_qwen35moe_gguf(moe_tf);
+	GgufFile    moe_gguf;
+	ModelConfig moe_cfg;
+	CHECK(moe_gguf.open(moe_tf.path) == 0);
+	CHECK(moe_gguf.parse_model_config(moe_cfg) == 0);
+	const uint32_t top_k = moe_cfg.n_experts_used, d_model = moe_cfg.d_model, d_ff = moe_cfg.d_ff_expert;
+	CHECK(top_k == 2u && d_model == 32u && d_ff == 32u && moe_cfg.n_experts == 4u);
+	const std::string kGu = "moe_grouped_gate_up_swiglu_f32_wmma", kDn = "moe_grouped_down_f32_wmma";
+	const std::string kGuScalar = "moe_gate_up_swiglu_f32", kDnScalar = "moe_down_weighted_reduce_f32";
+	const uint32_t    gu_gx = (d_ff + 63u) / 64u, dn_gx = (d_model + 63u) / 64u;
+
+	reset_state();
+	{
+		WmmaMoeWorker w;
+		CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, moe_gguf, moe_cfg, 0u, 2u));
+		mock_hip_state *st = get_state();
+
+		/* n_tokens < kMoeGroupMinTokens keeps the per-token kernels: zero decode regression */
+		for (uint32_t n : {1u, 7u}) {
+			st->launch_log_count = 0;
+			CHECK(wmma_run_moe(w, n, top_k, 4u) == 0);
+			CHECK(wmma_per_token_sequence_ok(st, kGuScalar, kDnScalar));
+		}
+
+		/* n_tokens = 8 / 16 / 100 on 2 local experts: max_tiles = min(T, n_local + T / 64) = 2 / 2 / 5 */
+		const struct { uint32_t n, max_tiles; } kGrouped[] = {{8u, 2u}, {16u, 2u}, {100u, 5u}};
+		for (const auto &c : kGrouped) {
+			st->launch_log_count = 0;
+			CHECK(wmma_run_moe(w, c.n, top_k, 4u) == 0);
+			CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, c.max_tiles, c.n, top_k, d_model));
+		}
+
+		/* 200 tokens exceed the 128-token scratch capacity: scratch (grouped buffers included) is regrown and
+		 * the grid bound follows the new batch: T = 400 -> max_tiles = 2 + 6 = 8 */
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 200u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, 8u, 200u, top_k, d_model));
+		/* ...and a smaller batch afterwards reuses the larger scratch with its own (smaller) bound */
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, 2u, 16u, top_k, d_model));
+
+		/* Scalar pins the per-token kernels, Auto / Wmma regroup */
+		CHECK(w.hip->set_matmul_path(MatmulPath::Scalar) == 0);
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_per_token_sequence_ok(st, kGuScalar, kDnScalar));
+		CHECK(w.hip->set_matmul_path(MatmulPath::Wmma) == 0);
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, 2u, 16u, top_k, d_model));
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* Full 4-expert range: max_tiles = min(32, 4) = 4 */
+	reset_state();
+	{
+		WmmaMoeWorker w;
+		CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, moe_gguf, moe_cfg, 0u, 4u));
+		get_state()->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(get_state(), kGu, kDn, gu_gx, dn_gx, 4u, 16u, top_k, d_model));
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* Trunk backend (not experts-only, owns experts [2, 4) + the embedded MTP block): the split-MoE local step
+	 * takes the same grouped path */
+	reset_state();
+	{
+		auto trunk = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(trunk != nullptr);
+		ExpertSlice sl{};
+		sl.exp_start = 2u;
+		sl.exp_end   = 4u;
+		sl.load_mtp  = true;
+		CHECK(trunk->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true, sl) == 0);
+		CHECK(trunk->alloc_state(32u) == 0);
+		std::vector<int32_t> toks(16);
+		for (size_t i = 0u; i < toks.size(); i++)
+			toks[i] = static_cast<int32_t>(i % moe_cfg.vocab_size);
+		CHECK(trunk->embed_tokens(toks.data(), 16u) == 0);
+		get_state()->launch_log_count = 0;
+		CHECK(trunk->run_layer_split_moe_local(0u, 16u) == 0);
+		CHECK(wmma_grouped_sequence_ok(get_state(), kGu, kDn, gu_gx, dn_gx, 2u, 16u, top_k, d_model));
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 5. Grouped scratch policy: the Scalar path never provisions it (exactly the 6 grouping buffers
+	 *    fewer), and switching to Auto afterwards re-provisions it on the next pass */
+	const int allocs_scalar = wmma_first_pass_allocs(mock_lib_path, hsaco_path, get_state, reset_state, moe_gguf,
+							 moe_cfg, 0u, 2u, MatmulPath::Scalar, 16u);
+	const int allocs_auto   = wmma_first_pass_allocs(mock_lib_path, hsaco_path, get_state, reset_state, moe_gguf,
+							 moe_cfg, 0u, 2u, MatmulPath::Auto, 16u);
+	CHECK(allocs_scalar > 0);
+	CHECK_EQ(allocs_auto - allocs_scalar, 6);
+	reset_state();
+	{
+		WmmaMoeWorker w;
+		CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, moe_gguf, moe_cfg, 0u, 2u, MatmulPath::Scalar));
+		mock_hip_state *st = get_state();
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		const int base = st->active_allocs;
+		CHECK(w.hip->set_matmul_path(MatmulPath::Auto) == 0);
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, 2u, 16u, top_k, d_model));
+		CHECK_EQ(st->active_allocs - base, 6);
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 6. Rollback: a hipMalloc failure at ANY scratch allocation of the first pass (the 6 grouping buffers
+	 *    included) returns -ENOMEM with nothing leaked, and a clean retry then groups normally */
+	for (int k = 0; k < allocs_auto; k++) {
+		reset_state();
+		WmmaMoeWorker w;
+		CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, moe_gguf, moe_cfg, 0u, 2u));
+		mock_hip_state *st   = get_state();
+		const int       base = st->active_allocs;
+		st->fail_malloc_after = k;
+		const int rc          = wmma_run_moe(w, 16u, top_k, 4u);
+		st->fail_malloc_after = -1;
+		CHECK_EQ(rc, -ENOMEM);
+		CHECK_EQ(st->active_allocs, base);
+		CHECK_EQ(st->pending_async_ops, 0);
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, 2u, 16u, top_k, d_model));
+		CHECK_EQ(st->active_allocs - base, allocs_auto);
+	}
+
+	/* A launch failure at ANY kernel of a grouped pass surfaces as an error with the stream drained and no
+	 * leaked allocation; the backend then runs the same pass cleanly */
+	reset_state();
+	{
+		WmmaMoeWorker w;
+		CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, moe_gguf, moe_cfg, 0u, 2u));
+		mock_hip_state *st = get_state();
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		const int base_allocs = st->active_allocs;
+		const int before      = st->launch_count;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		const int n_launches = st->launch_count - before;
+		CHECK(n_launches >= 5);
+		for (int k = 0; k < n_launches; k++) {
+			st->fail_launch_after = k;
+			const int rc          = wmma_run_moe(w, 16u, top_k, 4u);
+			st->fail_launch_after = -1;
+			CHECK(rc != 0);
+			CHECK_EQ(st->pending_async_ops, 0);
+			CHECK_EQ(st->active_allocs, base_allocs);
+		}
+		st->launch_log_count = 0;
+		CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+		CHECK(wmma_grouped_sequence_ok(st, kGu, kDn, gu_gx, dn_gx, 2u, 16u, top_k, d_model));
+	}
+	CHECK(get_state()->active_allocs == 0);
+
+	/* 7. Local-expert bound: moe_group_tokens sorts at most 512 local experts in one workgroup. A 512-expert
+	 *    slice still groups (max_tiles = min(T, n_local) = 32); a 513-expert slice falls back to the per-token
+	 *    kernels and never provisions grouped scratch; a 512-expert slice of a 513-expert model groups again */
+	{
+		TempFile tf512;
+		write_minimal_qwen35moe_gguf(tf512, 512u);
+		GgufFile    g512;
+		ModelConfig c512;
+		CHECK(g512.open(tf512.path) == 0);
+		CHECK(g512.parse_model_config(c512) == 0);
+		CHECK(c512.n_experts == 512u);
+		reset_state();
+		{
+			WmmaMoeWorker w;
+			CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, g512, c512, 0u, 512u));
+			get_state()->launch_log_count = 0;
+			CHECK(wmma_run_moe(w, 16u, top_k, 512u) == 0);
+			CHECK(wmma_grouped_sequence_ok(get_state(), kGu, kDn, gu_gx, dn_gx, 32u, 16u, top_k, d_model));
+		}
+		CHECK(get_state()->active_allocs == 0);
+
+		TempFile tf513;
+		write_minimal_qwen35moe_gguf(tf513, 513u);
+		GgufFile    g513;
+		ModelConfig c513;
+		CHECK(g513.open(tf513.path) == 0);
+		CHECK(g513.parse_model_config(c513) == 0);
+		CHECK(c513.n_experts == 513u);
+		const int allocs_513 = wmma_first_pass_allocs(mock_lib_path, hsaco_path, get_state, reset_state, g513, c513,
+							      0u, 513u, MatmulPath::Auto, 16u);
+		const int allocs_513_scalar = wmma_first_pass_allocs(mock_lib_path, hsaco_path, get_state, reset_state,
+								     g513, c513, 0u, 513u, MatmulPath::Scalar, 16u);
+		CHECK(allocs_513 > 0);
+		CHECK_EQ(allocs_513, allocs_513_scalar);
+		reset_state();
+		{
+			WmmaMoeWorker w;
+			CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, g513, c513, 0u, 513u));
+			get_state()->launch_log_count = 0;
+			CHECK(wmma_run_moe(w, 16u, top_k, 513u) == 0);
+			CHECK(wmma_per_token_sequence_ok(get_state(), kGuScalar, kDnScalar));
+		}
+		CHECK(get_state()->active_allocs == 0);
+		reset_state();
+		{
+			WmmaMoeWorker w;
+			CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, g513, c513, 0u, 512u));
+			get_state()->launch_log_count = 0;
+			CHECK(wmma_run_moe(w, 16u, top_k, 513u) == 0);
+			CHECK(wmma_grouped_sequence_ok(get_state(), kGu, kDn, gu_gx, dn_gx, 32u, 16u, top_k, d_model));
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
+
+	/* 8. Gate and up projections of different GGML types have no grouped kernel: the pass falls back to the
+	 *    per-token generic gate/up kernel (never a half-grouped result) and still completes */
+	{
+		TempFile mixed_tf;
+		write_minimal_qwen35moe_gguf(mixed_tf, 4u, GgmlType::F16);
+		GgufFile    gm;
+		ModelConfig cm;
+		CHECK(gm.open(mixed_tf.path) == 0);
+		CHECK(gm.parse_model_config(cm) == 0);
+		reset_state();
+		{
+			WmmaMoeWorker w;
+			CHECK(wmma_open_moe_worker(w, mock_lib_path, hsaco_path, gm, cm, 0u, 2u));
+			get_state()->launch_log_count = 0;
+			CHECK(wmma_run_moe(w, 16u, top_k, 4u) == 0);
+			const std::string names = wmma_launch_names(wmma_moe_launches(get_state()));
+			CHECK(names.find("moe_grouped") == std::string::npos);
+			CHECK(names.find("moe_ungroup") == std::string::npos);
+			const std::string tail = "moe_gate_up_swiglu_generic," + kDnScalar;
+			CHECK(names.size() >= tail.size() && names.compare(names.size() - tail.size(), tail.size(), tail) == 0);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
@@ -4402,6 +5787,11 @@ void run_tests(const std::string &mock_lib_path)
 	/* 14. Direct FP8 HipQuantRegistry vtable/dispatch + native 2-plane FP8 HipBackend tests */
 	test_hip_fp8_quant_registry();
 	test_hip_fp8_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+
+	/* 15. Stage 1A RDNA 4 WMMA: symbol loading / rollback, matrix-core routing, grouped-MoE kernel ABI and
+	 *     HipBackend path selection + token-grouped MoE dispatch with rollback */
+	test_hip_wmma_registry();
+	test_hip_wmma_backend(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);

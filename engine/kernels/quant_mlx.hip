@@ -12,6 +12,9 @@
  *     - matmul_mlx_q{4,8}_g{32,64,128}
  *     - moe_gate_up_swiglu_mlx_q{4,8}_g{32,64,128} + moe_gate_up_swiglu_mlx_generic
  *     - moe_down_weighted_reduce_mlx_q{4,8}_g{32,64,128}
+ *     - matmul_mlx_q{4,8}_g{32,64,128}_wmma (n_tokens >= 8, RDNA 4 WMMA tiles)
+ *     - moe_grouped_gate_up_swiglu_mlx_q{4,8}_g{32,64,128}_wmma (token-grouped MoE)
+ *     - moe_grouped_down_mlx_q{4,8}_g{32,64,128}_wmma
  */
 #ifndef CINDER_QUANT_MLX_HIP
 #define CINDER_QUANT_MLX_HIP
@@ -626,5 +629,300 @@ DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g64,  64u,  true)
 DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g128, 128u, true)
 
 #undef DEFINE_MOE_DOWN_MLX_HIP
+
+/* -------------------------------------------------------------------------- */
+/* 5. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (6 variants)  */
+/*    matmul_mlx_q{4,8}_g{32,64,128}_wmma,                                    */
+/*    moe_grouped_gate_up_swiglu_mlx_q{4,8}_g{32,64,128}_wmma and             */
+/*    moe_grouped_down_mlx_q{4,8}_g{32,64,128}_wmma on 64 x 64 x 32 tiles     */
+/*    (128 threads = 4 wave32s). Weights decode as scale * q + bias into f16  */
+/*    LDS tiles feeding v_wmma_f32_16x16x16_f16 with FP32 accumulation.       */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Stage B[n0 .. n0 + 64) x [k0, k0 + 32) of one MLX Affine matrix as sh_B[64][WMMA_LDS] (f16).
+ * Thread (row = tid >> 1, kh = tid & 1) decodes elements [k0 + 16 * kh, +16) of weight row
+ * row_off + n0 + row: w = scale[g] * q + bias[g], g = k / G. G is a multiple of 32 and K % G == 0,
+ * so a BK step never straddles a group. Rows >= n_valid are zero.
+ */
+template <uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
+						     const uint32_t *w_u32,
+						     const uint8_t  *scales,
+						     const uint8_t  *biases,
+						     uint32_t        w_row_bytes,
+						     uint32_t        s_row_bytes,
+						     uint32_t        b_row_bytes,
+						     uint32_t        scale_dtype,
+						     uint32_t        bias_dtype,
+						     uint32_t        row_off,
+						     uint32_t        n0,
+						     uint32_t        n_valid,
+						     uint32_t        k0,
+						     uint32_t        K,
+						     uint32_t        tid)
+{
+	const uint32_t row = tid >> 1;
+	const uint32_t kh  = tid & 1u;
+	_Float16      *dst = sh_B + row * WMMA_LDS + kh * 16u;
+	const uint32_t n   = n0 + row;
+	const uint32_t kb  = k0 + kh * 16u;
+	if (n >= n_valid || kb >= K) {
+		wmma_zero16<_Float16>(dst);
+		return;
+	}
+	const uint64_t  nr = static_cast<uint64_t>(n) + static_cast<uint64_t>(row_off);
+	const uint32_t *wr = w_u32 + ((nr * static_cast<uint64_t>(w_row_bytes)) >> 2);
+	const float     sc = read_plane_scalar_f32(scales + nr * static_cast<uint64_t>(s_row_bytes),
+						   scale_dtype, static_cast<uint64_t>(kb / G));
+	const float     bi = read_plane_scalar_f32(biases + nr * static_cast<uint64_t>(b_row_bytes),
+						   bias_dtype, static_cast<uint64_t>(kb / G));
+	float v[16];
+	if (IS_Q8) {
+		const uint32_t *wp = wr + (kb >> 2);
+#pragma unroll
+		for (uint32_t j = 0u; j < 4u; j++) {
+			const uint32_t wd = wp[j];
+#pragma unroll
+			for (uint32_t b = 0u; b < 4u; b++)
+				v[4u * j + b] = fmaf(sc, static_cast<float>((wd >> (8u * b)) & 0xFFu), bi);
+		}
+	} else {
+		const uint32_t *wp = wr + (kb >> 3);
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			const uint32_t wd = wp[j];
+#pragma unroll
+			for (uint32_t b = 0u; b < 8u; b++)
+				v[8u * j + b] = fmaf(sc, static_cast<float>((wd >> (4u * b)) & 0xFu), bi);
+		}
+	}
+	wmma_store_f32x16<_Float16>(dst, v);
+}
+
+template <uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void matmul_mlx_wmma_impl(const float    *X,
+						     const uint32_t *W_u32,
+						     const uint8_t  *scales,
+						     const uint8_t  *biases,
+						     const float    *bias,
+						     float          *Y,
+						     uint32_t        n_tokens,
+						     uint32_t        K,
+						     uint32_t        R,
+						     uint32_t        scale_dtype,
+						     uint32_t        bias_dtype,
+						     uint32_t        w_row_bytes,
+						     uint32_t        s_row_bytes,
+						     uint32_t        b_row_bytes,
+						     uint32_t        has_bias)
+{
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	const uint32_t m0 = blockIdx.y * WMMA_BM;
+	if (n0 >= R || m0 >= n_tokens)
+		return;
+	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
+	hip_wmma_gemm_block<_Float16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
+				      Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
+				      [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+					      mlx_wmma_load_b_tile<G, IS_Q8>(
+						      sh_B, W_u32, scales, biases, w_row_bytes,
+						      s_row_bytes, b_row_bytes, scale_dtype, bias_dtype,
+						      0u, n0, R, k0, K, tid);
+				      });
+}
+
+template <uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void moe_grouped_gate_up_mlx_wmma_impl(const float      *sorted_x,
+								  const uint32_t   *g_w,
+								  const uint8_t    *g_s,
+								  const uint8_t    *g_b,
+								  const uint32_t   *u_w,
+								  const uint8_t    *u_s,
+								  const uint8_t    *u_b,
+								  const HipMoeTile *tile_map,
+								  const uint32_t   *tile_count,
+								  float            *sorted_act,
+								  uint32_t          d_model,
+								  uint32_t          d_ff_exp,
+								  uint32_t          g_scale_dtype,
+								  uint32_t          g_bias_dtype,
+								  uint32_t          u_scale_dtype,
+								  uint32_t          u_bias_dtype,
+								  uint32_t          g_w_row_bytes,
+								  uint32_t          g_s_row_bytes,
+								  uint32_t          g_b_row_bytes,
+								  uint32_t          u_w_row_bytes,
+								  uint32_t          u_s_row_bytes,
+								  uint32_t          u_b_row_bytes,
+								  uint64_t          g_w_exp_stride,
+								  uint64_t          g_s_exp_stride,
+								  uint64_t          g_b_exp_stride,
+								  uint64_t          u_w_exp_stride,
+								  uint64_t          u_s_exp_stride,
+								  uint64_t          u_b_exp_stride,
+								  uint32_t          up_row_offset)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_ff_exp)
+		return;
+	const uint64_t  le = static_cast<uint64_t>(tile.local_exp);
+	const uint32_t *gw = g_w + ((le * g_w_exp_stride) >> 2);
+	const uint8_t  *gs = g_s + le * g_s_exp_stride;
+	const uint8_t  *gb = g_b + le * g_b_exp_stride;
+	const uint32_t *uw = u_w + ((le * u_w_exp_stride) >> 2);
+	const uint8_t  *us = u_s + le * u_s_exp_stride;
+	const uint8_t  *ub = u_b + le * u_b_exp_stride;
+	hip_wmma_gemm2_swiglu_block<_Float16>(
+		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model,
+		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp, n0, d_ff_exp,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, gw, gs, gb, g_w_row_bytes, g_s_row_bytes,
+						       g_b_row_bytes, g_scale_dtype, g_bias_dtype, 0u,
+						       n0, d_ff_exp, k0, d_model, tid);
+		},
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, uw, us, ub, u_w_row_bytes, u_s_row_bytes,
+						       u_b_row_bytes, u_scale_dtype, u_bias_dtype,
+						       up_row_offset, n0, d_ff_exp, k0, d_model, tid);
+		});
+}
+
+template <uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void moe_grouped_down_mlx_wmma_impl(const float      *sorted_act,
+							       const uint32_t   *d_w,
+							       const uint8_t    *d_s,
+							       const uint8_t    *d_b,
+							       const HipMoeTile *tile_map,
+							       const uint32_t   *tile_count,
+							       float            *sorted_out,
+							       uint32_t          d_ff_exp,
+							       uint32_t          d_model,
+							       uint32_t          scale_dtype,
+							       uint32_t          bias_dtype,
+							       uint32_t          w_row_bytes,
+							       uint32_t          s_row_bytes,
+							       uint32_t          b_row_bytes,
+							       uint64_t          w_exp_stride,
+							       uint64_t          s_exp_stride,
+							       uint64_t          b_exp_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_model)
+		return;
+	const uint64_t  le = static_cast<uint64_t>(tile.local_exp);
+	const uint32_t *dw = d_w + ((le * w_exp_stride) >> 2);
+	const uint8_t  *ds = d_s + le * s_exp_stride;
+	const uint8_t  *db = d_b + le * b_exp_stride;
+	hip_wmma_gemm_block<_Float16>(
+		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp,
+		sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr, 0u,
+		n0, d_model,
+		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, dw, ds, db, w_row_bytes, s_row_bytes,
+						       b_row_bytes, scale_dtype, bias_dtype, 0u,
+						       n0, d_model, k0, d_ff_exp, tid);
+		});
+}
+
+#define DEFINE_MLX_WMMA_HIP(VARIANT, G, IS_Q8)                                              \
+extern "C" __global__ __launch_bounds__(128) void matmul_mlx_##VARIANT##_wmma(              \
+	const float    *X,                                                                  \
+	const uint32_t *W_u32,                                                              \
+	const uint8_t  *scales,                                                             \
+	const uint8_t  *biases,                                                             \
+	const float    *bias,                                                               \
+	float          *Y,                                                                  \
+	uint32_t        n_tokens,                                                           \
+	uint32_t        K,                                                                  \
+	uint32_t        R,                                                                  \
+	uint32_t        scale_dtype,                                                        \
+	uint32_t        bias_dtype,                                                         \
+	uint32_t        w_row_bytes,                                                        \
+	uint32_t        s_row_bytes,                                                        \
+	uint32_t        b_row_bytes,                                                        \
+	uint32_t        has_bias)                                                           \
+{                                                                                           \
+	matmul_mlx_wmma_impl<G, IS_Q8>(X, W_u32, scales, biases, bias, Y, n_tokens, K, R,   \
+				       scale_dtype, bias_dtype, w_row_bytes, s_row_bytes,   \
+				       b_row_bytes, has_bias);                              \
+}                                                                                           \
+extern "C" __global__ __launch_bounds__(128) void                                           \
+moe_grouped_gate_up_swiglu_mlx_##VARIANT##_wmma(const float      *sorted_x,                 \
+						const uint32_t   *g_w,                      \
+						const uint8_t    *g_s,                      \
+						const uint8_t    *g_b,                      \
+						const uint32_t   *u_w,                      \
+						const uint8_t    *u_s,                      \
+						const uint8_t    *u_b,                      \
+						const HipMoeTile *tile_map,                 \
+						const uint32_t   *tile_count,               \
+						float            *sorted_act,               \
+						uint32_t          d_model,                  \
+						uint32_t          d_ff_exp,                 \
+						uint32_t          g_scale_dtype,            \
+						uint32_t          g_bias_dtype,             \
+						uint32_t          u_scale_dtype,            \
+						uint32_t          u_bias_dtype,             \
+						uint32_t          g_w_row_bytes,            \
+						uint32_t          g_s_row_bytes,            \
+						uint32_t          g_b_row_bytes,            \
+						uint32_t          u_w_row_bytes,            \
+						uint32_t          u_s_row_bytes,            \
+						uint32_t          u_b_row_bytes,            \
+						uint64_t          g_w_exp_stride,           \
+						uint64_t          g_s_exp_stride,           \
+						uint64_t          g_b_exp_stride,           \
+						uint64_t          u_w_exp_stride,           \
+						uint64_t          u_s_exp_stride,           \
+						uint64_t          u_b_exp_stride,           \
+						uint32_t          up_row_offset)            \
+{                                                                                           \
+	moe_grouped_gate_up_mlx_wmma_impl<G, IS_Q8>(                                        \
+		sorted_x, g_w, g_s, g_b, u_w, u_s, u_b, tile_map, tile_count, sorted_act,   \
+		d_model, d_ff_exp, g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, \
+		g_w_row_bytes, g_s_row_bytes, g_b_row_bytes, u_w_row_bytes, u_s_row_bytes,  \
+		u_b_row_bytes, g_w_exp_stride, g_s_exp_stride, g_b_exp_stride,              \
+		u_w_exp_stride, u_s_exp_stride, u_b_exp_stride, up_row_offset);             \
+}                                                                                           \
+extern "C" __global__ __launch_bounds__(128) void                                           \
+moe_grouped_down_mlx_##VARIANT##_wmma(const float      *sorted_act,                         \
+				      const uint32_t   *d_w,                                \
+				      const uint8_t    *d_s,                                \
+				      const uint8_t    *d_b,                                \
+				      const HipMoeTile *tile_map,                           \
+				      const uint32_t   *tile_count,                         \
+				      float            *sorted_out,                         \
+				      uint32_t          d_ff_exp,                           \
+				      uint32_t          d_model,                            \
+				      uint32_t          scale_dtype,                        \
+				      uint32_t          bias_dtype,                         \
+				      uint32_t          w_row_bytes,                        \
+				      uint32_t          s_row_bytes,                        \
+				      uint32_t          b_row_bytes,                        \
+				      uint64_t          w_exp_stride,                       \
+				      uint64_t          s_exp_stride,                       \
+				      uint64_t          b_exp_stride)                       \
+{                                                                                           \
+	moe_grouped_down_mlx_wmma_impl<G, IS_Q8>(                                           \
+		sorted_act, d_w, d_s, d_b, tile_map, tile_count, sorted_out, d_ff_exp,      \
+		d_model, scale_dtype, bias_dtype, w_row_bytes, s_row_bytes, b_row_bytes,    \
+		w_exp_stride, s_exp_stride, b_exp_stride);                                  \
+}
+
+DEFINE_MLX_WMMA_HIP(q4_g32,  32u,  false)
+DEFINE_MLX_WMMA_HIP(q4_g64,  64u,  false)
+DEFINE_MLX_WMMA_HIP(q4_g128, 128u, false)
+DEFINE_MLX_WMMA_HIP(q8_g32,  32u,  true)
+DEFINE_MLX_WMMA_HIP(q8_g64,  64u,  true)
+DEFINE_MLX_WMMA_HIP(q8_g128, 128u, true)
+
+#undef DEFINE_MLX_WMMA_HIP
 
 #endif /* CINDER_QUANT_MLX_HIP */

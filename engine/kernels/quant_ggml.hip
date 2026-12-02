@@ -7,6 +7,8 @@
  *   - matmul_<ggml>
  *   - moe_gate_up_swiglu_<ggml> + moe_gate_up_swiglu_generic
  *   - moe_down_weighted_reduce_<ggml>
+ *   - matmul_<ggml>_wmma + moe_grouped_gate_up_swiglu_<ggml>_wmma +
+ *     moe_grouped_down_<ggml>_wmma (RDNA 4 matrix-core prefill and token-grouped MoE)
  */
 #ifndef CINDER_QUANT_GGML_HIP
 #define CINDER_QUANT_GGML_HIP
@@ -1774,5 +1776,359 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q6_k,   GGML_Q6_K)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_nl, GGML_IQ4_NL)
 
 #undef DEFINE_MOE_DOWN_HIP
+
+/* -------------------------------------------------------------------------- */
+/* 4. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (11 types)    */
+/*    matmul_<type>_wmma, moe_grouped_gate_up_swiglu_<type>_wmma and          */
+/*    moe_grouped_down_<type>_wmma on 64 x 64 x 32 tiles with 128 threads     */
+/*    (4 wave32s). BF16 weights run v_wmma_f32_16x16x16_bf16, every other     */
+/*    type decodes into f16 and runs v_wmma_f32_16x16x16_f16. Activations     */
+/*    are staged as FP32 -> f16/bf16; accumulation is FP32.                   */
+/* -------------------------------------------------------------------------- */
+
+template <uint32_t QTYPE>
+struct GgmlWmmaElem {
+	typedef _Float16 type;
+};
+template <>
+struct GgmlWmmaElem<GGML_BF16> {
+	typedef __bf16 type;
+};
+
+/* 16 consecutive u16 elements at p, of which `avail` are valid; the rest read as 0. */
+__device__ __forceinline__ void ggml_wmma_ld_u16x16(const uint16_t *p, uint32_t avail, uint32_t (&pk)[8])
+{
+	if (avail >= 16u && (reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+		const uint32_t *p32 = reinterpret_cast<const uint32_t *>(p);
+#pragma unroll
+		for (uint32_t j = 0u; j < 8u; j++)
+			pk[j] = p32[j];
+	} else {
+#pragma unroll
+		for (uint32_t j = 0u; j < 8u; j++) {
+			const uint32_t lo = (2u * j < avail) ? p[2u * j] : 0u;
+			const uint32_t hi = (2u * j + 1u < avail) ? p[2u * j + 1u] : 0u;
+			pk[j]             = lo | (hi << 16);
+		}
+	}
+}
+
+/*
+ * Stage B[n0 .. n0 + 64) x [k0, k0 + 32) of one weight matrix (rows of `row_bytes` bytes starting
+ * at w) as sh_B[64][WMMA_LDS]. Thread (row = tid >> 1, kh = tid & 1) decodes the 16 elements
+ * [k0 + 16 * kh, +16) of row n0 + row; rows >= n_valid and elements >= K are zero. Block formats
+ * guarantee K % 32 == 0 (K % 256 == 0 for the K-quants), so a BK step never straddles a block.
+ */
+template <uint32_t QTYPE>
+__device__ __forceinline__ void ggml_wmma_load_b_tile(typename GgmlWmmaElem<QTYPE>::type *sh_B,
+						      const uint8_t *w,
+						      uint32_t       row_bytes,
+						      uint32_t       n0,
+						      uint32_t       n_valid,
+						      uint32_t       k0,
+						      uint32_t       K,
+						      uint32_t       tid)
+{
+	typedef typename GgmlWmmaElem<QTYPE>::type T;
+	const uint32_t row = tid >> 1;
+	const uint32_t kh  = tid & 1u;
+	T             *dst = sh_B + row * WMMA_LDS + kh * 16u;
+	const uint32_t n   = n0 + row;
+	const uint32_t kb  = k0 + kh * 16u;
+	if (n >= n_valid || kb >= K) {
+		wmma_zero16<T>(dst);
+		return;
+	}
+	const uint8_t *wr = w + static_cast<uint64_t>(n) * static_cast<uint64_t>(row_bytes);
+
+	if constexpr (QTYPE == GGML_F32) {
+		const float *wf = reinterpret_cast<const float *>(wr) + kb;
+		float        v[16];
+		if (kb + 16u <= K && (reinterpret_cast<uintptr_t>(wf) & 15u) == 0u) {
+#pragma unroll
+			for (uint32_t j = 0u; j < 4u; j++) {
+				const float4 f = reinterpret_cast<const float4 *>(wf)[j];
+				v[4u * j + 0u] = f.x;
+				v[4u * j + 1u] = f.y;
+				v[4u * j + 2u] = f.z;
+				v[4u * j + 3u] = f.w;
+			}
+		} else {
+#pragma unroll
+			for (uint32_t e = 0u; e < 16u; e++)
+				v[e] = (kb + e < K) ? wf[e] : 0.0f;
+		}
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_F16 || QTYPE == GGML_BF16) {
+		uint32_t pk[8];
+		ggml_wmma_ld_u16x16(reinterpret_cast<const uint16_t *>(wr) + kb, K - kb, pk);
+		wmma_store_pk16<T>(dst, pk);
+	} else if constexpr (QTYPE == GGML_Q4_0 || QTYPE == GGML_IQ4_NL) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 5) * 18ull;
+		const float    d   = read_f16_le(blk);
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t q   = blk[2u + e];
+			const uint32_t nib = (kh != 0u) ? (q >> 4) : (q & 0x0Fu);
+			if constexpr (QTYPE == GGML_Q4_0)
+				v[e] = d * static_cast<float>(static_cast<int32_t>(nib) - 8);
+			else
+				v[e] = d * static_cast<float>(static_cast<int32_t>(kvalues_iq4nl[nib]));
+		}
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_Q5_0) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 5) * 22ull;
+		const float    d   = read_f16_le(blk);
+		const uint32_t qh  = read_u32_le(blk + 2u);
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t q   = blk[6u + e];
+			const uint32_t xh  = ((qh >> (e + 16u * kh)) & 1u) << 4;
+			const uint32_t nib = (kh != 0u) ? (q >> 4) : (q & 0x0Fu);
+			v[e]               = d * (static_cast<float>(nib | xh) - 16.0f);
+		}
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_Q5_1) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 5) * 24ull;
+		const float    d   = read_f16_le(blk);
+		const float    m   = read_f16_le(blk + 2u);
+		const uint32_t qh  = read_u32_le(blk + 4u);
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t q   = blk[8u + e];
+			const uint32_t xh  = ((qh >> (e + 16u * kh)) & 1u) << 4;
+			const uint32_t nib = (kh != 0u) ? (q >> 4) : (q & 0x0Fu);
+			v[e]               = d * static_cast<float>(nib | xh) + m;
+		}
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_Q8_0) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 5) * 34ull;
+		const float    d   = read_f16_le(blk);
+		const int8_t  *qs  = reinterpret_cast<const int8_t *>(blk + 2u + kh * 16u);
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++)
+			v[e] = d * static_cast<float>(qs[e]);
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_Q4_K) {
+		/* 32-element step = one half of a 64-element group j: low (hi = 0) or high (hi = 1) nibbles */
+		const uint32_t kk  = k0 & 255u;
+		const uint32_t j   = kk >> 6;
+		const uint32_t hi  = (kk >> 5) & 1u;
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 8) * 144ull;
+		uint8_t        sc = 0, mn = 0;
+		get_scale_min_k4(2u * j + hi, blk + 4u, sc, mn);
+		const float    dd = read_f16_le(blk) * static_cast<float>(sc);
+		const float    mm = read_f16_le(blk + 2u) * static_cast<float>(mn);
+		const uint8_t *qs = blk + 16u + j * 32u + kh * 16u;
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t q   = qs[e];
+			const uint32_t nib = (hi != 0u) ? (q >> 4) : (q & 0x0Fu);
+			v[e]               = dd * static_cast<float>(nib) - mm;
+		}
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_Q5_K) {
+		const uint32_t kk  = k0 & 255u;
+		const uint32_t j   = kk >> 6;
+		const uint32_t hi  = (kk >> 5) & 1u;
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 8) * 176ull;
+		uint8_t        sc = 0, mn = 0;
+		get_scale_min_k4(2u * j + hi, blk + 4u, sc, mn);
+		const float    dd = read_f16_le(blk) * static_cast<float>(sc);
+		const float    mm = read_f16_le(blk + 2u) * static_cast<float>(mn);
+		const uint8_t *qh = blk + 16u + kh * 16u;
+		const uint8_t *qs = blk + 48u + j * 32u + kh * 16u;
+		const uint32_t u  = (hi != 0u) ? (2u << (2u * j)) : (1u << (2u * j));
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t q   = qs[e];
+			const uint32_t nib = (hi != 0u) ? (q >> 4) : (q & 0x0Fu);
+			const uint32_t q5  = nib + (((qh[e] & u) != 0u) ? 16u : 0u);
+			v[e]               = dd * static_cast<float>(q5) - mm;
+		}
+		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_Q6_K) {
+		/* 32-element step = quarter qd of 128-element half n; lanes l = 16 * kh + e */
+		const uint32_t kk  = k0 & 255u;
+		const uint32_t n2  = kk >> 7;
+		const uint32_t qd  = (kk >> 5) & 3u;
+		const uint8_t *blk = wr + static_cast<uint64_t>(k0 >> 8) * 210ull;
+		const uint8_t *ql  = blk + n2 * 64u + (((qd & 1u) != 0u) ? 32u : 0u) + kh * 16u;
+		const uint8_t *qh  = blk + 128u + n2 * 32u + kh * 16u;
+		const int8_t   sc  = reinterpret_cast<const int8_t *>(blk + 192u)[n2 * 8u + kh + 2u * qd];
+		const float    ds  = read_f16_le(blk + 208u) * static_cast<float>(sc);
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t lb  = ql[e];
+			const uint32_t nib = (qd >= 2u) ? (lb >> 4) : (lb & 0x0Fu);
+			const uint32_t h2  = (static_cast<uint32_t>(qh[e]) >> (2u * qd)) & 3u;
+			v[e] = ds * static_cast<float>(static_cast<int32_t>(nib | (h2 << 4)) - 32);
+		}
+		wmma_store_f32x16<T>(dst, v);
+	}
+}
+
+template <uint32_t QTYPE>
+__device__ __forceinline__ void matmul_ggml_wmma_impl(const float   *X,
+						      const uint8_t *W,
+						      const float   *bias,
+						      float         *Y,
+						      uint32_t       n_tokens,
+						      uint32_t       K,
+						      uint32_t       R,
+						      uint32_t       row_bytes,
+						      uint32_t       has_bias)
+{
+	typedef typename GgmlWmmaElem<QTYPE>::type T;
+	const uint32_t n0 = blockIdx.x * WMMA_BN;
+	const uint32_t m0 = blockIdx.y * WMMA_BM;
+	if (n0 >= R || m0 >= n_tokens)
+		return;
+	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
+	hip_wmma_gemm_block<T>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
+			       Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
+			       [&](T *sh_B, uint32_t k0, uint32_t tid) {
+				       ggml_wmma_load_b_tile<QTYPE>(sh_B, W, row_bytes, n0, R, k0, K, tid);
+			       });
+}
+
+template <uint32_t QTYPE>
+__device__ __forceinline__ void moe_grouped_gate_up_ggml_wmma_impl(const float      *sorted_x,
+								   const uint8_t    *gate_w,
+								   const uint8_t    *up_w,
+								   const HipMoeTile *tile_map,
+								   const uint32_t   *tile_count,
+								   float            *sorted_act,
+								   uint32_t          d_model,
+								   uint32_t          d_ff_exp,
+								   uint32_t          gate_row_bytes,
+								   uint32_t          up_row_bytes,
+								   uint64_t          gate_exp_stride,
+								   uint64_t          up_exp_stride,
+								   uint64_t          up_base_offset)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	typedef typename GgmlWmmaElem<QTYPE>::type T;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_ff_exp)
+		return;
+	const uint8_t *gw = gate_w + static_cast<uint64_t>(tile.local_exp) * gate_exp_stride;
+	const uint8_t *uw = up_w + up_base_offset + static_cast<uint64_t>(tile.local_exp) * up_exp_stride;
+	hip_wmma_gemm2_swiglu_block<T>(sorted_x + static_cast<uint64_t>(tile.m_start) * d_model,
+				       tile.m_len, d_model,
+				       sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp,
+				       d_ff_exp, n0, d_ff_exp,
+				       [&](T *sh_B, uint32_t k0, uint32_t tid) {
+					       ggml_wmma_load_b_tile<QTYPE>(sh_B, gw, gate_row_bytes, n0,
+									    d_ff_exp, k0, d_model, tid);
+				       },
+				       [&](T *sh_B, uint32_t k0, uint32_t tid) {
+					       ggml_wmma_load_b_tile<QTYPE>(sh_B, uw, up_row_bytes, n0,
+									    d_ff_exp, k0, d_model, tid);
+				       });
+}
+
+template <uint32_t QTYPE>
+__device__ __forceinline__ void moe_grouped_down_ggml_wmma_impl(const float      *sorted_act,
+								const uint8_t    *down_w,
+								const HipMoeTile *tile_map,
+								const uint32_t   *tile_count,
+								float            *sorted_out,
+								uint32_t          d_ff_exp,
+								uint32_t          d_model,
+								uint32_t          down_row_bytes,
+								uint64_t          down_exp_stride)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	typedef typename GgmlWmmaElem<QTYPE>::type T;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_model)
+		return;
+	const uint8_t *dw = down_w + static_cast<uint64_t>(tile.local_exp) * down_exp_stride;
+	hip_wmma_gemm_block<T>(sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp,
+			       tile.m_len, d_ff_exp,
+			       sorted_out + static_cast<uint64_t>(tile.m_start) * d_model,
+			       d_model, nullptr, 0u, n0, d_model,
+			       [&](T *sh_B, uint32_t k0, uint32_t tid) {
+				       ggml_wmma_load_b_tile<QTYPE>(sh_B, dw, down_row_bytes, n0,
+								    d_model, k0, d_ff_exp, tid);
+			       });
+}
+
+#define DEFINE_GGML_WMMA_HIP(TYPE_NAME, QTYPE)                                             \
+extern "C" __global__ __launch_bounds__(128) void matmul_##TYPE_NAME##_wmma(               \
+	const float   *X,                                                                  \
+	const uint8_t *W,                                                                  \
+	const float   *bias,                                                               \
+	float         *Y,                                                                  \
+	uint32_t       n_tokens,                                                           \
+	uint32_t       K,                                                                  \
+	uint32_t       R,                                                                  \
+	uint32_t       row_bytes,                                                          \
+	uint32_t       has_bias)                                                           \
+{                                                                                          \
+	matmul_ggml_wmma_impl<QTYPE>(X, W, bias, Y, n_tokens, K, R, row_bytes, has_bias);  \
+}                                                                                          \
+extern "C" __global__ __launch_bounds__(128) void                                          \
+moe_grouped_gate_up_swiglu_##TYPE_NAME##_wmma(const float      *sorted_x,                  \
+					      const uint8_t    *gate_w,                    \
+					      const uint8_t    *up_w,                      \
+					      const HipMoeTile *tile_map,                  \
+					      const uint32_t   *tile_count,                \
+					      float            *sorted_act,                \
+					      uint32_t          d_model,                   \
+					      uint32_t          d_ff_exp,                  \
+					      uint32_t          gate_row_bytes,            \
+					      uint32_t          up_row_bytes,              \
+					      uint64_t          gate_exp_stride,           \
+					      uint64_t          up_exp_stride,             \
+					      uint64_t          up_base_offset)            \
+{                                                                                          \
+	moe_grouped_gate_up_ggml_wmma_impl<QTYPE>(sorted_x, gate_w, up_w, tile_map,        \
+						  tile_count, sorted_act, d_model, d_ff_exp, \
+						  gate_row_bytes, up_row_bytes,            \
+						  gate_exp_stride, up_exp_stride,          \
+						  up_base_offset);                         \
+}                                                                                          \
+extern "C" __global__ __launch_bounds__(128) void                                          \
+moe_grouped_down_##TYPE_NAME##_wmma(const float      *sorted_act,                          \
+				    const uint8_t    *down_w,                              \
+				    const HipMoeTile *tile_map,                            \
+				    const uint32_t   *tile_count,                          \
+				    float            *sorted_out,                          \
+				    uint32_t          d_ff_exp,                            \
+				    uint32_t          d_model,                             \
+				    uint32_t          down_row_bytes,                      \
+				    uint64_t          down_exp_stride)                     \
+{                                                                                          \
+	moe_grouped_down_ggml_wmma_impl<QTYPE>(sorted_act, down_w, tile_map, tile_count,   \
+					       sorted_out, d_ff_exp, d_model,              \
+					       down_row_bytes, down_exp_stride);           \
+}
+
+DEFINE_GGML_WMMA_HIP(f32,    GGML_F32)
+DEFINE_GGML_WMMA_HIP(f16,    GGML_F16)
+DEFINE_GGML_WMMA_HIP(bf16,   GGML_BF16)
+DEFINE_GGML_WMMA_HIP(q4_0,   GGML_Q4_0)
+DEFINE_GGML_WMMA_HIP(q5_0,   GGML_Q5_0)
+DEFINE_GGML_WMMA_HIP(q5_1,   GGML_Q5_1)
+DEFINE_GGML_WMMA_HIP(q8_0,   GGML_Q8_0)
+DEFINE_GGML_WMMA_HIP(q4_k,   GGML_Q4_K)
+DEFINE_GGML_WMMA_HIP(q5_k,   GGML_Q5_K)
+DEFINE_GGML_WMMA_HIP(q6_k,   GGML_Q6_K)
+DEFINE_GGML_WMMA_HIP(iq4_nl, GGML_IQ4_NL)
+
+#undef DEFINE_GGML_WMMA_HIP
 
 #endif /* CINDER_QUANT_GGML_HIP */

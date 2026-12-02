@@ -1,0 +1,704 @@
+/*
+ * Cinder: engine/kernels/hip_wmma.hip
+ *
+ * Shared RDNA 4 (gfx1201, Wave32) matrix-core (WMMA) engine, included by
+ * hip_common.hip and therefore visible to every kernel module. Owns the
+ * format-agnostic pieces only:
+ *   - 16x16x16 fragment layout helpers (the single place that encodes the
+ *     lane <-> (row, k) mapping of the A/B operands and of the C/D accumulator)
+ *   - v_wmma_f32_16x16x16_{f16,bf16,fp8_fp8} step wrappers
+ *   - 64x64x32 block-tile geometry, activation tile loaders, K-step drivers
+ *     and bounds-checked epilogues (bias store, fused SwiGLU store)
+ *   - OCP FP8 E4M3FN activation encoder + FP8 activation tile helpers
+ *   - the grouped-MoE tile descriptor shared by moe_group_tokens and the
+ *     per-format grouped GEMM kernels
+ * Per-format weight tile decoders live in quant_<fmt>.hip.
+ *
+ * Block geometry (128 threads = 4 wave32s arranged 2 x 2):
+ *   wave -> (wm = wave >> 1, wn = wave & 1); each wave owns a 32 x 32 sub-tile
+ *   of the 64 x 64 output tile as 2 x 2 WMMA fragments (f32x8 c[2][2]).
+ *   LDS operand tiles are row-major [64 rows][WMMA_LDS = 32 + 4 elements].
+ *
+ * RDNA 4 wave32 fragment layout for D[m, n] = sum_k A[m, k] * B[n, k]
+ * (A is [M=16, K=16], B is [N=16, K=16], both K-contiguous per lane):
+ *   idx = lane & 15, hw = lane >> 4
+ *   A operand:  lane holds A[m = idx][k = hw * 8 + i], i = 0..7
+ *   B operand:  lane holds B[n = idx][k = hw * 8 + i], i = 0..7
+ *   C/D:        lane holds column n = idx, VGPR e holds row m = hw * 8 + e
+ * If a live lane probe ever reports a transposed A/B or C/D mapping, the fix
+ * is confined to wmma_load_a_16x16 / wmma_load_b_16x16 / wmma_c_row / wmma_c_col.
+ */
+#ifndef CINDER_HIP_WMMA_HIP
+#define CINDER_HIP_WMMA_HIP
+
+#include "hip_common.hip"
+
+typedef _Float16 f16x8  __attribute__((ext_vector_type(8)));
+typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
+typedef float    f32x8  __attribute__((ext_vector_type(8)));
+typedef int      i32x2  __attribute__((ext_vector_type(2)));
+
+static constexpr uint32_t WMMA_BM      = 64u; /* output tile rows (tokens)        */
+static constexpr uint32_t WMMA_BN      = 64u; /* output tile cols (weight rows)   */
+static constexpr uint32_t WMMA_BK      = 32u; /* K elements staged per LDS step   */
+static constexpr uint32_t WMMA_PAD     = 4u;  /* LDS row padding (elements)       */
+static constexpr uint32_t WMMA_LDS     = WMMA_BK + WMMA_PAD;
+static constexpr uint32_t WMMA_THREADS = 128u;
+
+/* One grouped-MoE work tile: sorted rows [m_start, m_start + m_len) owned by local_exp.
+ * Layout-identical to cinder::MoeGroupTileDesc (engine/moe_grouping.h); m_len <= WMMA_BM. */
+struct HipMoeTile {
+	uint32_t local_exp;
+	uint32_t m_start;
+	uint32_t m_len;
+	uint32_t pad;
+};
+static_assert(sizeof(HipMoeTile) == 16u, "HipMoeTile must be 16 bytes");
+
+/* Operand element type -> WMMA fragment vector type. */
+template <typename T>
+struct WmmaVec;
+template <>
+struct WmmaVec<_Float16> {
+	typedef f16x8 type;
+};
+template <>
+struct WmmaVec<__bf16> {
+	typedef bf16x8 type;
+};
+
+/* -------------------------------------------------------------------------- */
+/* Fragment layout helpers (the only code that knows the gfx1201 lane mapping) */
+/* -------------------------------------------------------------------------- */
+
+/* A fragment: lane -> A[row_base + (lane & 15)][k_base + (lane >> 4) * 8 + i], i = 0..7 */
+template <typename V, typename T>
+__device__ __forceinline__ V wmma_load_a_16x16(const T *sh,
+					       uint32_t ld,
+					       uint32_t row_base,
+					       uint32_t k_base,
+					       uint32_t lane)
+{
+	const T *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
+		     (k_base + ((lane >> 4) << 3));
+	V v;
+	__builtin_memcpy(&v, p, sizeof(V));
+	return v;
+}
+
+/* B fragment: lane -> B[row_base + (lane & 15)][k_base + (lane >> 4) * 8 + i], i = 0..7 */
+template <typename V, typename T>
+__device__ __forceinline__ V wmma_load_b_16x16(const T *sh,
+					       uint32_t ld,
+					       uint32_t row_base,
+					       uint32_t k_base,
+					       uint32_t lane)
+{
+	const T *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
+		     (k_base + ((lane >> 4) << 3));
+	V v;
+	__builtin_memcpy(&v, p, sizeof(V));
+	return v;
+}
+
+/* FP8 A/B fragment: 8 consecutive K bytes of row (lane & 15) starting at k_base + (lane >> 4) * 8 */
+__device__ __forceinline__ i32x2 wmma_load_fp8_16x16(const uint8_t *sh,
+						     uint32_t       ld,
+						     uint32_t       row_base,
+						     uint32_t       k_base,
+						     uint32_t       lane)
+{
+	const uint8_t *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
+			   (k_base + ((lane >> 4) << 3));
+	i32x2 v;
+	__builtin_memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+/* C/D fragment coordinates: lane holds column wmma_c_col(lane); VGPR e holds row wmma_c_row(lane, e). */
+__device__ __forceinline__ uint32_t wmma_c_col(uint32_t lane)
+{
+	return lane & 15u;
+}
+
+__device__ __forceinline__ uint32_t wmma_c_row(uint32_t lane, uint32_t e)
+{
+	return ((lane >> 4) << 3) + e;
+}
+
+/* Bounds-checked store of one 16x16 C/D fragment (optionally adding bias[col]). */
+__device__ __forceinline__ void wmma_store_c_16x16(float       *dst,
+						   uint32_t     ld,
+						   uint32_t     row_base,
+						   uint32_t     col_base,
+						   uint32_t     rows_valid,
+						   uint32_t     cols_valid,
+						   const float *bias,
+						   const f32x8 &c,
+						   uint32_t     lane)
+{
+	const uint32_t col = col_base + wmma_c_col(lane);
+	if (col >= cols_valid)
+		return;
+	const float bv = (bias != nullptr) ? bias[col] : 0.0f;
+#pragma unroll
+	for (uint32_t e = 0u; e < 8u; e++) {
+		const uint32_t row = row_base + wmma_c_row(lane, e);
+		if (row < rows_valid)
+			dst[static_cast<uint64_t>(row) * ld + col] = c[e] + bv;
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* v_wmma_f32_16x16x16 step wrappers                                           */
+/* -------------------------------------------------------------------------- */
+
+__device__ __forceinline__ f32x8 wmma_step_f16(const f16x8 &a, const f16x8 &b, const f32x8 &c)
+{
+	return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ f32x8 wmma_step_bf16(const bf16x8 &a, const bf16x8 &b, const f32x8 &c)
+{
+	return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+}
+
+__device__ __forceinline__ f32x8 wmma_step_fp8_fp8(const i32x2 &a, const i32x2 &b, const f32x8 &c)
+{
+	return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+
+/* Operand-type overloads so templated K-steps pick the right instruction. */
+__device__ __forceinline__ f32x8 wmma_step(const f16x8 &a, const f16x8 &b, const f32x8 &c)
+{
+	return wmma_step_f16(a, b, c);
+}
+
+__device__ __forceinline__ f32x8 wmma_step(const bf16x8 &a, const bf16x8 &b, const f32x8 &c)
+{
+	return wmma_step_bf16(a, b, c);
+}
+
+__device__ __forceinline__ f32x8 wmma_step(const i32x2 &a, const i32x2 &b, const f32x8 &c)
+{
+	return wmma_step_fp8_fp8(a, b, c);
+}
+
+__device__ __forceinline__ f32x8 wmma_zero_acc()
+{
+	f32x8 z;
+#pragma unroll
+	for (uint32_t i = 0u; i < 8u; i++)
+		z[i] = 0.0f;
+	return z;
+}
+
+/* -------------------------------------------------------------------------- */
+/* LDS element packing helpers (f16 / bf16 operand tiles)                     */
+/* -------------------------------------------------------------------------- */
+
+template <typename T>
+__device__ __forceinline__ uint16_t wmma_f32_to_bits(float v)
+{
+	return __builtin_bit_cast(uint16_t, static_cast<T>(v));
+}
+
+template <typename T>
+__device__ __forceinline__ uint32_t wmma_pack2(float lo, float hi)
+{
+	return static_cast<uint32_t>(wmma_f32_to_bits<T>(lo)) |
+	       (static_cast<uint32_t>(wmma_f32_to_bits<T>(hi)) << 16);
+}
+
+/* Store 16 packed elements (8 x u32) into an 8-byte aligned LDS row segment. */
+template <typename T>
+__device__ __forceinline__ void wmma_store_pk16(T *dst, const uint32_t (&pk)[8])
+{
+#pragma unroll
+	for (uint32_t j = 0u; j < 4u; j++) {
+		uint2 w;
+		w.x = pk[2u * j];
+		w.y = pk[2u * j + 1u];
+		__builtin_memcpy(dst + 4u * j, &w, sizeof(w));
+	}
+}
+
+template <typename T>
+__device__ __forceinline__ void wmma_store_f32x16(T *dst, const float (&v)[16])
+{
+	uint32_t pk[8];
+#pragma unroll
+	for (uint32_t j = 0u; j < 8u; j++)
+		pk[j] = wmma_pack2<T>(v[2u * j], v[2u * j + 1u]);
+	wmma_store_pk16<T>(dst, pk);
+}
+
+template <typename T>
+__device__ __forceinline__ void wmma_zero16(T *dst)
+{
+	const uint32_t z[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+	wmma_store_pk16<T>(dst, z);
+}
+
+/* -------------------------------------------------------------------------- */
+/* f16 / bf16 activation tile loader and K-step drivers                       */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Cooperatively stage X[0 .. 64) x [k0, k0 + 32) (row stride K, FP32) into
+ * sh_A[64][WMMA_LDS] as T = _Float16 | __bf16, zero-padding rows >= rows_valid
+ * and columns >= K. X must already point at the first row of the tile.
+ * Thread (row = tid >> 1, kh = tid & 1) owns four interleaved float4 chunks so
+ * each load instruction covers 32 contiguous bytes of its row.
+ */
+template <typename T>
+__device__ __forceinline__ void hip_wmma_load_a_tile(T           *sh_A,
+						     const float *X,
+						     uint32_t     rows_valid,
+						     uint32_t     k0,
+						     uint32_t     K,
+						     uint32_t     tid)
+{
+	const uint32_t row    = tid >> 1;
+	const uint32_t kh     = tid & 1u;
+	const bool     row_ok = row < rows_valid;
+	const bool     vec_ok = (K & 3u) == 0u;
+	const float   *src    = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+	T             *dst    = sh_A + row * WMMA_LDS;
+
+#pragma unroll
+	for (uint32_t j = 0u; j < 4u; j++) {
+		const uint32_t c  = 2u * j + kh;
+		const uint32_t kk = k0 + 4u * c;
+		float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+		if (row_ok && kk < K) {
+			if (vec_ok) {
+				const float4 f = *reinterpret_cast<const float4 *>(src + kk);
+				v0 = f.x;
+				v1 = f.y;
+				v2 = f.z;
+				v3 = f.w;
+			} else {
+				v0 = src[kk];
+				if (kk + 1u < K)
+					v1 = src[kk + 1u];
+				if (kk + 2u < K)
+					v2 = src[kk + 2u];
+				if (kk + 3u < K)
+					v3 = src[kk + 3u];
+			}
+		}
+		uint2 w;
+		w.x = wmma_pack2<T>(v0, v1);
+		w.y = wmma_pack2<T>(v2, v3);
+		__builtin_memcpy(dst + 4u * c, &w, sizeof(w));
+	}
+}
+
+/* One BK = 32 step (two k16 sub-steps) of the 64 x 64 tile: c[i][j] += A_i * B_j^T per wave. */
+template <typename T>
+__device__ __forceinline__ void hip_wmma_kstep(const T *sh_A,
+					       const T *sh_B,
+					       f32x8 (&c)[2][2],
+					       uint32_t wave,
+					       uint32_t lane)
+{
+	typedef typename WmmaVec<T>::type V;
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t ks = 0u; ks < 2u; ks++) {
+		const V a0 = wmma_load_a_16x16<V, T>(sh_A, WMMA_LDS, wm * 32u,       ks * 16u, lane);
+		const V a1 = wmma_load_a_16x16<V, T>(sh_A, WMMA_LDS, wm * 32u + 16u, ks * 16u, lane);
+		const V b0 = wmma_load_b_16x16<V, T>(sh_B, WMMA_LDS, wn * 32u,       ks * 16u, lane);
+		const V b1 = wmma_load_b_16x16<V, T>(sh_B, WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
+		c[0][0] = wmma_step(a0, b0, c[0][0]);
+		c[0][1] = wmma_step(a0, b1, c[0][1]);
+		c[1][0] = wmma_step(a1, b0, c[1][0]);
+		c[1][1] = wmma_step(a1, b1, c[1][1]);
+	}
+}
+
+/* Dual-B K-step (grouped MoE gate + up share the A fragments). */
+template <typename T>
+__device__ __forceinline__ void hip_wmma_kstep2(const T *sh_A,
+						const T *sh_Bg,
+						const T *sh_Bu,
+						f32x8 (&cg)[2][2],
+						f32x8 (&cu)[2][2],
+						uint32_t wave,
+						uint32_t lane)
+{
+	typedef typename WmmaVec<T>::type V;
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t ks = 0u; ks < 2u; ks++) {
+		const V a0 = wmma_load_a_16x16<V, T>(sh_A,  WMMA_LDS, wm * 32u,       ks * 16u, lane);
+		const V a1 = wmma_load_a_16x16<V, T>(sh_A,  WMMA_LDS, wm * 32u + 16u, ks * 16u, lane);
+		const V g0 = wmma_load_b_16x16<V, T>(sh_Bg, WMMA_LDS, wn * 32u,       ks * 16u, lane);
+		const V g1 = wmma_load_b_16x16<V, T>(sh_Bg, WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
+		const V u0 = wmma_load_b_16x16<V, T>(sh_Bu, WMMA_LDS, wn * 32u,       ks * 16u, lane);
+		const V u1 = wmma_load_b_16x16<V, T>(sh_Bu, WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
+		cg[0][0] = wmma_step(a0, g0, cg[0][0]);
+		cg[0][1] = wmma_step(a0, g1, cg[0][1]);
+		cg[1][0] = wmma_step(a1, g0, cg[1][0]);
+		cg[1][1] = wmma_step(a1, g1, cg[1][1]);
+		cu[0][0] = wmma_step(a0, u0, cu[0][0]);
+		cu[0][1] = wmma_step(a0, u1, cu[0][1]);
+		cu[1][0] = wmma_step(a1, u0, cu[1][0]);
+		cu[1][1] = wmma_step(a1, u1, cu[1][1]);
+	}
+}
+
+/* Named f16 / bf16 entry points (plain overloads for readability at call sites). */
+__device__ __forceinline__ void hip_wmma_load_a_tile_f16(_Float16    *sh_A,
+							 const float *X,
+							 uint32_t     rows_valid,
+							 uint32_t     k0,
+							 uint32_t     K,
+							 uint32_t     tid)
+{
+	hip_wmma_load_a_tile<_Float16>(sh_A, X, rows_valid, k0, K, tid);
+}
+
+__device__ __forceinline__ void hip_wmma_load_a_tile_bf16(__bf16      *sh_A,
+							  const float *X,
+							  uint32_t     rows_valid,
+							  uint32_t     k0,
+							  uint32_t     K,
+							  uint32_t     tid)
+{
+	hip_wmma_load_a_tile<__bf16>(sh_A, X, rows_valid, k0, K, tid);
+}
+
+__device__ __forceinline__ void hip_wmma_kstep_f16(const _Float16 *sh_A,
+						   const _Float16 *sh_B,
+						   f32x8 (&c)[2][2],
+						   uint32_t wave,
+						   uint32_t lane)
+{
+	hip_wmma_kstep<_Float16>(sh_A, sh_B, c, wave, lane);
+}
+
+__device__ __forceinline__ void hip_wmma_kstep_bf16(const __bf16 *sh_A,
+						    const __bf16 *sh_B,
+						    f32x8 (&c)[2][2],
+						    uint32_t wave,
+						    uint32_t lane)
+{
+	hip_wmma_kstep<__bf16>(sh_A, sh_B, c, wave, lane);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Epilogues (direct bounds-checked stores from accumulator registers)        */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Y points at the tile's first output row (row stride ldy). Writes
+ * Y[m][n] = acc[m][n] (+ bias[n]) for m < rows_valid and n < n_valid, where
+ * n = n0 + wn * 32 + fj * 16 + col is the global output column.
+ */
+__device__ __forceinline__ void hip_wmma_epilogue_store(float       *Y,
+							uint32_t     ldy,
+							const float *bias,
+							uint32_t     has_bias,
+							const f32x8 (&c)[2][2],
+							uint32_t     rows_valid,
+							uint32_t     n0,
+							uint32_t     n_valid,
+							uint32_t     wave,
+							uint32_t     lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+		for (uint32_t fj = 0u; fj < 2u; fj++) {
+			wmma_store_c_16x16(Y, ldy, wm * 32u + fi * 16u, n0 + wn * 32u + fj * 16u,
+					   rows_valid, n_valid,
+					   (has_bias != 0u) ? bias : nullptr, c[fi][fj], lane);
+		}
+	}
+}
+
+/* Fused SwiGLU epilogue: Out[m][n] = silu(gate[m][n]) * up[m][n] (grouped MoE gate + up). */
+__device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
+							       uint32_t     ldo,
+							       const f32x8 (&cg)[2][2],
+							       const f32x8 (&cu)[2][2],
+							       uint32_t     rows_valid,
+							       uint32_t     n0,
+							       uint32_t     n_valid,
+							       uint32_t     wave,
+							       uint32_t     lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+		for (uint32_t fj = 0u; fj < 2u; fj++) {
+			const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+			if (col >= n_valid)
+				continue;
+#pragma unroll
+			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
+				if (row < rows_valid)
+					Out[static_cast<uint64_t>(row) * ldo + col] =
+						silu_f32(cg[fi][fj][e]) * cu[fi][fj][e];
+			}
+		}
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Block-level GEMM drivers (per-format weight tile loaders are passed in)    */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * One 64 x 64 output tile of Y = X . B^T (+ bias[n]), executed by all 128 threads of a block
+ * (contains barriers; early returns must be block-uniform and precede the call).
+ *   X          first row of the tile's activations (row stride K, FP32); rows_valid <= 64
+ *   load_b     callable (T *sh_B, uint32_t k0, uint32_t tid) staging B[n0 .. n0 + 64) x
+ *              [k0, k0 + 32) as T into sh_B[64][WMMA_LDS], zero-padded past n_valid / K
+ *   Y          first output row of the tile (row stride ldy); n0 / n_valid are global columns
+ */
+template <typename T, typename BLoad>
+__device__ __forceinline__ void hip_wmma_gemm_block(const float *X,
+						    uint32_t     rows_valid,
+						    uint32_t     K,
+						    float       *Y,
+						    uint32_t     ldy,
+						    const float *bias,
+						    uint32_t     has_bias,
+						    uint32_t     n0,
+						    uint32_t     n_valid,
+						    const BLoad &load_b)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_B[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+
+	f32x8 c[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++)
+			c[i][j] = wmma_zero_acc();
+	}
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
+		load_b(sh_B, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep<T>(sh_A, sh_B, c, wave, lane);
+		__syncthreads();
+	}
+	hip_wmma_epilogue_store(Y, ldy, bias, has_bias, c, rows_valid, n0, n_valid, wave, lane);
+}
+
+/*
+ * Grouped-MoE gate + up tile: Out = silu(X . Bg^T) * (X . Bu^T) for one 64 x 64 tile; the
+ * activation tile is shared by both weight operands. load_g / load_u stage the gate and up
+ * weight tiles like hip_wmma_gemm_block's load_b.
+ */
+template <typename T, typename GLoad, typename ULoad>
+__device__ __forceinline__ void hip_wmma_gemm2_swiglu_block(const float *X,
+							    uint32_t     rows_valid,
+							    uint32_t     K,
+							    float       *Out,
+							    uint32_t     ldo,
+							    uint32_t     n0,
+							    uint32_t     n_valid,
+							    const GLoad &load_g,
+							    const ULoad &load_u)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+
+	f32x8 cg[2][2];
+	f32x8 cu[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			cg[i][j] = wmma_zero_acc();
+			cu[i][j] = wmma_zero_acc();
+		}
+	}
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
+		load_g(sh_Bg, k0, tid);
+		load_u(sh_Bu, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep2<T>(sh_A, sh_Bg, sh_Bu, cg, cu, wave, lane);
+		__syncthreads();
+	}
+	hip_wmma_epilogue_swiglu_store(Out, ldo, cg, cu, rows_valid, n0, n_valid, wave, lane);
+}
+
+/* -------------------------------------------------------------------------- */
+/* OCP FP8 E4M3FN activation encoder + FP8 operand helpers                    */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Branchless FP32 -> OCP FP8 E4M3FN (bias 7, max +/-448, no infinities).
+ * Round-to-nearest-even; magnitudes that round past 448 (including +/-inf)
+ * saturate to 0x7E / 0xFE, so finite inputs never encode NaN. NaN inputs
+ * propagate as 0x7F / 0xFF.
+ */
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float v)
+{
+	const uint32_t u    = __float_as_uint(v);
+	const uint32_t sign = (u >> 24) & 0x80u;
+	const uint32_t a    = u & 0x7FFFFFFFu;
+
+	/* |v| < 2^-6: subnormal grid with spacing 2^-9 (a result of 8 is the minimum normal 0x08). */
+	const uint32_t sub = static_cast<uint32_t>(rintf(fminf(__uint_as_float(a), 1.0f) * 512.0f));
+	/* |v| >= 2^-6: round the 20 dropped mantissa bits to nearest-even, rebias exponent 127 -> 7. */
+	const uint32_t rnd = a + 0x7FFFFu + ((a >> 20) & 1u);
+	const uint32_t nrm = (rnd - 0x3C000000u) >> 20;
+
+	uint32_t code = (a < 0x3C800000u) ? sub : nrm;
+	code          = (code > 0x7Eu) ? 0x7Eu : code;
+	code          = (a > 0x7F800000u) ? 0x7Fu : code;
+	return static_cast<uint8_t>(sign | code);
+}
+
+/* One BK = 32 step of FP8 x FP8 WMMA: c[i][j] += A_i * B_j^T (operands are E4M3FN bytes). */
+__device__ __forceinline__ void hip_wmma_kstep_fp8(const uint8_t *sh_A8,
+						   const uint8_t *sh_B8,
+						   f32x8 (&c)[2][2],
+						   uint32_t wave,
+						   uint32_t lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t ks = 0u; ks < 2u; ks++) {
+		const i32x2 a0 = wmma_load_fp8_16x16(sh_A8, WMMA_LDS, wm * 32u,       ks * 16u, lane);
+		const i32x2 a1 = wmma_load_fp8_16x16(sh_A8, WMMA_LDS, wm * 32u + 16u, ks * 16u, lane);
+		const i32x2 b0 = wmma_load_fp8_16x16(sh_B8, WMMA_LDS, wn * 32u,       ks * 16u, lane);
+		const i32x2 b1 = wmma_load_fp8_16x16(sh_B8, WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
+		c[0][0] = wmma_step_fp8_fp8(a0, b0, c[0][0]);
+		c[0][1] = wmma_step_fp8_fp8(a0, b1, c[0][1]);
+		c[1][0] = wmma_step_fp8_fp8(a1, b0, c[1][0]);
+		c[1][1] = wmma_step_fp8_fp8(a1, b1, c[1][1]);
+	}
+}
+
+/* Dual-B FP8 K-step (grouped MoE gate + up share the A fragments). */
+__device__ __forceinline__ void hip_wmma_kstep2_fp8(const uint8_t *sh_A8,
+						    const uint8_t *sh_Bg8,
+						    const uint8_t *sh_Bu8,
+						    f32x8 (&cg)[2][2],
+						    f32x8 (&cu)[2][2],
+						    uint32_t wave,
+						    uint32_t lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t ks = 0u; ks < 2u; ks++) {
+		const i32x2 a0 = wmma_load_fp8_16x16(sh_A8,  WMMA_LDS, wm * 32u,       ks * 16u, lane);
+		const i32x2 a1 = wmma_load_fp8_16x16(sh_A8,  WMMA_LDS, wm * 32u + 16u, ks * 16u, lane);
+		const i32x2 g0 = wmma_load_fp8_16x16(sh_Bg8, WMMA_LDS, wn * 32u,       ks * 16u, lane);
+		const i32x2 g1 = wmma_load_fp8_16x16(sh_Bg8, WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
+		const i32x2 u0 = wmma_load_fp8_16x16(sh_Bu8, WMMA_LDS, wn * 32u,       ks * 16u, lane);
+		const i32x2 u1 = wmma_load_fp8_16x16(sh_Bu8, WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
+		cg[0][0] = wmma_step_fp8_fp8(a0, g0, cg[0][0]);
+		cg[0][1] = wmma_step_fp8_fp8(a0, g1, cg[0][1]);
+		cg[1][0] = wmma_step_fp8_fp8(a1, g0, cg[1][0]);
+		cg[1][1] = wmma_step_fp8_fp8(a1, g1, cg[1][1]);
+		cu[0][0] = wmma_step_fp8_fp8(a0, u0, cu[0][0]);
+		cu[0][1] = wmma_step_fp8_fp8(a0, u1, cu[0][1]);
+		cu[1][0] = wmma_step_fp8_fp8(a1, u0, cu[1][0]);
+		cu[1][1] = wmma_step_fp8_fp8(a1, u1, cu[1][1]);
+	}
+}
+
+/*
+ * Per-row absolute maximum partials of X[0 .. 64) x [k_begin, k_end) (row stride K, FP32;
+ * rows >= rows_valid yield 0). Two threads per row (row = tid >> 1) each reduce half of the
+ * row segment into sh_part[tid]; the caller combines sh_part[2 * row] and sh_part[2 * row + 1]
+ * after __syncthreads().
+ */
+__device__ __forceinline__ void hip_wmma_row_amax_partial(float       *sh_part,
+							  const float *X,
+							  uint32_t     rows_valid,
+							  uint32_t     k_begin,
+							  uint32_t     k_end,
+							  uint32_t     K,
+							  uint32_t     tid)
+{
+	const uint32_t row  = tid >> 1;
+	const uint32_t kh   = tid & 1u;
+	float          amax = 0.0f;
+	if (row < rows_valid) {
+		const float *src = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+		if (((K | k_begin) & 3u) == 0u) {
+			for (uint32_t k = k_begin + 4u * kh; k < k_end; k += 8u) {
+				if (k + 4u <= k_end) {
+					const float4 f = *reinterpret_cast<const float4 *>(src + k);
+					amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)),
+								 fmaxf(fabsf(f.z), fabsf(f.w))));
+				} else {
+					for (uint32_t kk = k; kk < k_end; kk++)
+						amax = fmaxf(amax, fabsf(src[kk]));
+				}
+			}
+		} else {
+			for (uint32_t k = k_begin + kh; k < k_end; k += 2u)
+				amax = fmaxf(amax, fabsf(src[k]));
+		}
+	}
+	sh_part[tid] = amax;
+}
+
+/*
+ * Stage X[0 .. 64) x [k0, k0 + 32) * inv_sx[row] as E4M3FN bytes into sh_A8[64][WMMA_LDS];
+ * elements with k >= k_end (end of the current scale block or of K) and rows >= rows_valid are
+ * zero. Thread (row = tid >> 1, kh = tid & 1) packs 16 contiguous bytes.
+ */
+__device__ __forceinline__ void hip_wmma_pack_a_tile_fp8(uint8_t     *sh_A8,
+							 const float *X,
+							 const float *inv_sx,
+							 uint32_t     rows_valid,
+							 uint32_t     k0,
+							 uint32_t     k_end,
+							 uint32_t     K,
+							 uint32_t     tid)
+{
+	const uint32_t row   = tid >> 1;
+	const uint32_t kh    = tid & 1u;
+	uint8_t       *dst   = sh_A8 + row * WMMA_LDS + kh * 16u;
+	uint32_t       pk[4] = {0u, 0u, 0u, 0u};
+	if (row < rows_valid) {
+		const float   *src = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+		const float    inv = inv_sx[row];
+		const uint32_t kb  = k0 + kh * 16u;
+#pragma unroll
+		for (uint32_t e = 0u; e < 16u; e++) {
+			const uint32_t k = kb + e;
+			const uint32_t b = (k < k_end)
+					   ? static_cast<uint32_t>(f32_to_fp8_e4m3fn(src[k] * inv))
+					   : 0u;
+			pk[e >> 2] |= b << ((e & 3u) * 8u);
+		}
+	}
+	__builtin_memcpy(dst, pk, sizeof(pk));
+}
+
+#endif /* CINDER_HIP_WMMA_HIP */

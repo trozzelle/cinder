@@ -223,8 +223,6 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 				 unsigned int shared, hipStream_t stream,
 				 void **params, void **extra)
 {
-	(void)gx; (void)gy;
-	(void)bx; (void)by; (void)bz; (void)shared;
 	(void)stream; (void)params; (void)extra;
 	if (g_st.fail_launch_after >= 0) {
 		if (g_st.fail_launch_after == 0)
@@ -232,8 +230,21 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 		g_st.fail_launch_after--;
 	}
 	uintptr_t raw = (uintptr_t)fn;
+	const char *nm = "";
+	if (raw >= 0x2000u && raw < 0x2000u + MOCK_MAX_FNS)
+		nm = g_fn_names[raw - 0x2000u];
+	if (g_st.launch_log_count < MOCK_HIP_LAUNCH_LOG_CAP) {
+		struct mock_hip_launch_record *rec = &g_st.launch_log[g_st.launch_log_count++];
+		size_t n = strlen(nm);
+		if (n >= sizeof(rec->name))
+			n = sizeof(rec->name) - 1u;
+		memcpy(rec->name, nm, n);
+		rec->name[n] = '\0';
+		rec->gx = gx; rec->gy = gy; rec->gz = gz;
+		rec->bx = bx; rec->by = by; rec->bz = bz;
+		rec->shared = shared;
+	}
 	if (raw >= 0x2000u && raw < 0x2000u + MOCK_MAX_FNS) {
-		const char *nm = g_fn_names[raw - 0x2000u];
 		if (strcmp(nm, "kv_cache_write_paged") == 0)
 			g_st.launch_kv_write_paged++;
 		else if (strcmp(nm, "gqa_attention_paged") == 0)
