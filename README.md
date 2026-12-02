@@ -15,7 +15,7 @@ On top of `cinderd`, Cinder provides:
   - **Architectures:** `llama`, `qwen2`, `qwen3`, `qwen35` (hybrid Gated DeltaNet + Full Attention), `qwen35moe` (MoE + embedded MTP), and `qwen4exp` (mHC + QSA + PLE + MoE + standalone/embedded MTP).
   - **Weight formats:** Multi-shard GGUF (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`), native zero-copy 3-plane MLX 4-bit/8-bit Affine safetensors (`MLX_Q4_G{32,64,128}`, `MLX_Q8_G{32,64,128}`), and native zero-copy 2-plane Hugging Face FP8 E4M3FN safetensors (`quant_method: "fp8"`, 2D block-scaled `weight_scale_inv`, per-channel/per-tensor `weight_scale`, dynamic FP32 activations).
   - **Execution modes:** `single-metal`, `single-hip`, `single-cpu`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` (external drafter or native MTP).
-  - **Serving features (`cinder-serve`):** OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions` with `<think>` reasoning extraction and `stream_options.include_usage`, `/v1/completions`, `/v1/status`, Prometheus `/metrics`), `1..16`-slot iteration-level continuous batching with chunked prefill, hybrid speculative auto-switch, paged KV cache (`block_size = 16`) with independent `F16`/`Q8_0`/`Q4_0` K/V quantization, adaptive 2-pass Split-K FlashDecoding, in-VRAM Copy-on-Write (CoW) prefix sharing, host-RAM hybrid `PrefixCache`, graceful preemption under memory pressure, and clean `SIGTERM` drain for `llama-swap`.
+  - **Serving features (`cinder-serve`):** OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions` with `<think>` reasoning extraction and `stream_options.include_usage`, `/v1/completions`, `/v1/status`, Prometheus `/metrics`), `1..16`-slot iteration-level continuous batching with chunked prefill, hybrid speculative auto-switch, paged KV cache (`block_size = 16`) with independent `F16`/`Q8_0`/`Q4_0` K/V quantization, adaptive 2-pass Split-K FlashDecoding, tiled paged FlashAttention prefill, 2-stage Chunked WY Gated DeltaNet prefill, in-VRAM Copy-on-Write (CoW) prefix sharing, host-RAM hybrid `PrefixCache`, graceful preemption under memory pressure, and clean `SIGTERM` drain for `llama-swap`.
 - **Compatibility GPU Runtimes over `cinderd`:**
   - **Native macOS HIP 7 (`libamdhip64.dylib` + `cinder-hipcc.sh`):** Built from `ROCm/hrx-system` `libhrx` over `libamdf`, capable of compiling `gfx1201` HSACO kernels and running unmodified HIP 7 applications (including TensorFold).
   - **`ROCm/hrx-system` (`libamdf` + `loom-serve`):** Native macOS arm64 build for Loom JIT serving (e.g. Inkling 2 Mini).
@@ -97,7 +97,7 @@ cinder infer /path/to/model-with-mtp.gguf --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2 --prompt "Explain Thunderbolt 5." --max-tokens 128
 ```
 
-`cinder infer` and `cinder serve` support paged KV cache configuration via `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing), as well as matrix-core GEMM path selection via `--matmul-path <auto|scalar|wmma|mpp>` (Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerators, R9700 `gfx1201` Wave32 WMMA including native FP8×FP8, and zero-sync token-grouped MoE prefill). Single-device `single-metal` and `single-cpu` modes run without `cinderd`; HIP/hybrid modes fail fast with remediation if `cinderd` is stopped.
+`cinder infer` and `cinder serve` support paged KV cache configuration via `--kv-type <f16|q8_0|q4_0>`, `--kv-type-k <type>`, `--kv-type-v <type>`, and `--kv-pool-tokens <N>` (`0` = automatic sizing), as well as matrix-core GEMM path selection via `--matmul-path <auto|scalar|wmma|mpp>` (Metal 3.1 `simdgroup_matrix`, Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerators, R9700 `gfx1201` Wave32 WMMA including native FP8×FP8, zero-sync token-grouped MoE prefill, tiled paged FlashAttention for single-sequence prefill of `>= 16` tokens, and 2-stage Chunked WY Gated DeltaNet prefill for single-sequence prefill of `>= 32` tokens). `--matmul-path scalar` keeps the scalar attention kernels and step-by-step DeltaNet recurrence and skips the Chunked DeltaNet scratch allocation. Single-device `single-metal` and `single-cpu` modes run without `cinderd`; HIP/hybrid modes fail fast with remediation if `cinderd` is stopped.
 
 ### 4. Serve OpenAI-Compatible Requests (`cinder serve`)
 
@@ -201,8 +201,9 @@ make lib-cinder     # One-time: build upstream host-mode amdgpu/amdkfd archive
 make all            # Build cinder CLI, cinderd, cinder-stat, engine, serve, and offline tests
 make hip            # Build native macOS HIP 7 runtime (libamdhip64.dylib) + ROCm sysroot
 make engine-hsaco   # Compile R9700 gfx1201 inference kernels (build/engine/r9700_ops.hsaco)
-make exact-gate     # Layer 2 kernel exactness gate across scalar / WMMA / Metal 4 MPP paths
-make perf-gate      # Layer 2 dense & grouped-MoE kernel microbenchmark (TFLOP/s & speedups)
+make test-engine-prefill-math  # Offline FlashAttention / Chunked DeltaNet eligibility, scratch sizing, and WY-vs-recurrence checks
+make exact-gate     # Layer 2 kernel exactness gate across scalar / WMMA / Metal 4 MPP paths (GEMM, MoE, FlashAttention, Chunked DeltaNet)
+make perf-gate      # Layer 2 dense, grouped-MoE, FlashAttention & Chunked DeltaNet microbenchmark (TFLOP/s, tok/s & speedups)
 make test-asan      # Format seam checks + full ASan/UBSan offline test suite
 make test-cinder-install  # Offline staging, otool -L relocatability, and dist archive checks
 make install        # Stage into relocatable prefix (PREFIX=..., EXTRA=..., NO_HIP=1)
