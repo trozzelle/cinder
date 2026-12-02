@@ -125,7 +125,7 @@ Endpoints exposed by `cinder-serve`:
 models:
   "qwen3.6-35b-a3b":
     cmd: >
-      /path/to/cinder/build/cinder-serve
+      cinder serve
       --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
       --model-alias qwen3.6-35b-a3b
       --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2
@@ -175,21 +175,6 @@ cinder exec loom -- amdf-info --activate --details
 cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
 ```
 
-## Building from Source & Release Packaging
-
-Contributors building directly in the repository can use the `Makefile` targets:
-
-```sh
-make lib-cinder     # One-time: build upstream host-mode amdgpu/amdkfd archive
-make all            # Build cinder CLI, cinderd, cinder-stat, engine, serve, and offline tests
-make hip            # Build native macOS HIP 7 runtime (libamdhip64.dylib) + ROCm sysroot
-make engine-hsaco   # Compile R9700 gfx1201 inference kernels (build/engine/r9700_ops.hsaco)
-make test-asan      # Format seam checks + full ASan/UBSan offline test suite
-make test-cinder-install  # Offline staging, otool -L relocatability, and dist archive checks
-make install        # Stage into relocatable prefix (PREFIX=..., EXTRA=..., NO_HIP=1)
-make dist           # Produce relocatable macOS arm64 release tarball + SHA256SUMS in dist/
-```
-
 #### Running External HIP 7 Applications (e.g., TensorFold)
 
 With `make hip` complete (and Homebrew `llvm@22`, `lld@22`, and `zig` installed), unmodified HIP 7 projects can build and run against Cinder's `libamdhip64.dylib`:
@@ -206,6 +191,21 @@ zig build native-hip -Dhip=true -Dhip-arch=gfx1201 -Doptimize=ReleaseFast \
 ```
 
 > **Note:** Pause any active resident VRAM consumer (such as `com.cinder.loom-serve`) before launching another large HIP/Vulkan/engine client so VRAM and KFD queue scheduling are not contended.
+
+## Building from Source & Release Packaging
+
+Contributors building directly in the repository can use the `Makefile` targets:
+
+```sh
+make lib-cinder     # One-time: build upstream host-mode amdgpu/amdkfd archive
+make all            # Build cinder CLI, cinderd, cinder-stat, engine, serve, and offline tests
+make hip            # Build native macOS HIP 7 runtime (libamdhip64.dylib) + ROCm sysroot
+make engine-hsaco   # Compile R9700 gfx1201 inference kernels (build/engine/r9700_ops.hsaco)
+make test-asan      # Format seam checks + full ASan/UBSan offline test suite
+make test-cinder-install  # Offline staging, otool -L relocatability, and dist archive checks
+make install        # Stage into relocatable prefix (PREFIX=..., EXTRA=..., NO_HIP=1)
+make dist           # Produce relocatable macOS arm64 release tarball + SHA256SUMS in dist/
+```
 
 ## Documentation & Contributor Guides
 

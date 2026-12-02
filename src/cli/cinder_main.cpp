@@ -297,15 +297,19 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 			::setenv("DYLD_LIBRARY_PATH", dir.c_str(), 1);
 		}
 	} else if (runtime == "loom") {
-		/* CINDER_SOCKET already exported; prepend libexec_dir so loom-serve/amdf-info resolve directly */
-		std::string new_path = paths.libexec_dir;
-		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0')
-			new_path += std::string(":") + cur;
-		::setenv("PATH", new_path.c_str(), 1);
+		/* CINDER_SOCKET and libexec_dir PATH exported below for loom-serve/amdf-info */
 	} else {
 		std::fprintf(stderr, "cinder exec: unknown runtime '%s' (expected vulkan|hip|hsa|loom)\n",
 			     runtime.c_str());
 		return 2;
+	}
+
+	/* Prepend libexec_dir to PATH so bundled tools (hrx-info, llama-bench, loom-serve, amdf-info) resolve by name. */
+	if (!paths.libexec_dir.empty()) {
+		std::string new_path = paths.libexec_dir;
+		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0')
+			new_path += std::string(":") + cur;
+		::setenv("PATH", new_path.c_str(), 1);
 	}
 
 	std::vector<char *> cargv;
@@ -381,6 +385,11 @@ int main(int argc, char **argv)
 					if (!resolved.empty())
 						sub_args[i + 1u] = resolved;
 					++i;
+				} else if (sub_args[i].rfind("--model=", 0u) == 0u) {
+					const std::string val = sub_args[i].substr(8u);
+					const std::string resolved = resolve_model_arg(val, models_dir);
+					if (!resolved.empty())
+						sub_args[i] = "--model=" + resolved;
 				}
 			}
 		}
