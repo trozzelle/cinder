@@ -406,6 +406,12 @@ inline float exl3_col_macro_step(device const ushort   *trellis,
 	return acc;
 }
 
+/* Both Metal 3.1 MMA and Metal 4 MPP indirect grouped-MoE kernels remap moe_group_tokens's
+ * 64-column indirect grid (grid.x = ceil(R / METAL_MATMUL_BN)) onto EXL3's 128-column Hadamard
+ * blocks by keeping even tgid.x and advancing n0 = (tgid.x >> 1) * 128. */
+static_assert(2u * METAL_MATMUL_BN == 128u,
+	      "EXL3 indirect grouped MoE assumes moe_group_tokens uses 64-column tiles");
+
 #ifndef CINDER_METAL4_COMPANION
 
 /* -------------------------------------------------------------------------- */

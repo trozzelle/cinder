@@ -26,6 +26,7 @@
 #include "ggml_dequant.h"
 #include "kernels/metal_params.h"
 #include "metal_quant_ops.h"
+#include "metal_quant_exl3.h"
 #include "model_config.h"
 #include "model_store.h"
 #include "moe_grouping.h"
@@ -1071,6 +1072,7 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 	const MoeShape shapes[] = {
 		{256u, 128u, 256u, false, false},
 		{256u, 256u, 200u, true,  true},  /* fused, two blocks, padded down, shared down suh */
+		{256u, 128u, 192u, false, false}, /* odd grouped grid.x = ceil(192/64) = 3 */
 		{384u, 128u, 128u, true,  false},
 	};
 	struct PathRun {
@@ -1494,6 +1496,31 @@ void test_e2e_qwen35_moe(bool have_mpp)
 	run_e2e_paths("qwen35moe", *store, cfg, 1u, V, prefill, 23, have_mpp);
 }
 
+void test_init_pipelines_rollback(id<MTLDevice> dev, id<MTLLibrary> lib31, id<MTLLibrary> lib4)
+{
+	/* 1. Direct EXL3 handler rollback: builds all 6 Metal 3.1 PSOs from lib31, then fails
+	 *    mid-loop on matmul_exl3_mpp when lib31 is passed as metal4_library; must return
+	 *    -EIO, release every partial PSO cleanly, and recover on retry. */
+	void *st = exl3_metal_state_create();
+	const MetalQuantOps &ops = exl3_metal_ops();
+	int rc = ops.init_pipelines(st, dev, lib31, lib31);
+	int rc_recover = ops.init_pipelines(st, dev, lib31, lib4);
+	ops.release_pipelines(st);
+	exl3_metal_state_destroy(st);
+	CHECK(rc == -EIO, "exl3 init_pipelines with invalid metal4_library must fail with -EIO");
+	CHECK(rc_recover == 0, "exl3 handler must recover cleanly after init_pipelines rollback");
+
+	/* 2. Registry-level rollback across all built-in handlers. */
+	MetalQuantRegistry reg_fail;
+	CHECK(reg_fail.init_pipelines(dev, lib31, lib31) < 0,
+	      "registry init_pipelines with invalid metal4_library must fail");
+	CHECK(!reg_fail.has_metal4_mpp(),
+	      "failed init_pipelines must leave has_metal4_mpp() false");
+	CHECK(reg_fail.init_pipelines(dev, lib31, lib4) == 0,
+	      "registry must recover cleanly after init_pipelines rollback");
+	std::printf("[PASS] init_pipelines partial-failure rollback\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1530,6 +1557,7 @@ int main()
 				test_moe_decode_parity(dev, queue, reg);
 				test_moe_grouped_parity(dev, queue, reg, have_mpp);
 			}
+			test_init_pipelines_rollback(dev, lib31, lib4);
 		}
 
 		test_e2e_dense(have_mpp);

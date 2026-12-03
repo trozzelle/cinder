@@ -2222,10 +2222,11 @@ MetalQuantRegistry::MetalQuantRegistry()
 	auto gs = std::make_unique<GgmlMetalState>();
 	auto ms = std::make_unique<MlxMetalState>();
 	auto fs = std::make_unique<Fp8MetalState>();
+	void *es = exl3_metal_state_create();
 	ggml_state_ = gs.release();
 	mlx_state_  = ms.release();
 	fp8_state_  = fs.release();
-	exl3_state_ = exl3_metal_state_create();
+	exl3_state_ = es;
 	entries_[count_++] = Entry{kGgmlMetalOps, ggml_state_};
 	entries_[count_++] = Entry{kMlxMetalOps,  mlx_state_};
 	entries_[count_++] = Entry{kFp8MetalOps,  fp8_state_};
