@@ -159,20 +159,30 @@ std::string hf_parent_dir(const std::string &path)
 std::string hf_strip_prefix(const std::string &raw)
 {
 	std::string s = raw;
-	if (starts_with(s, "language_model."))
-		s.erase(0, std::strlen("language_model."));
-	if (starts_with(s, "model."))
-		s.erase(0, std::strlen("model."));
+	for (;;) {
+		if (starts_with(s, "language_model.")) {
+			s.erase(0, std::strlen("language_model."));
+			continue;
+		}
+		if (starts_with(s, "model.")) {
+			s.erase(0, std::strlen("model."));
+			continue;
+		}
+		break;
+	}
 	return s;
 }
 
 bool hf_is_vision_key(const std::string &raw)
 {
-	return starts_with(raw, "vision_tower.") ||
-	       starts_with(raw, "visual.") ||
-	       starts_with(raw, "vision_model.") ||
-	       starts_with(raw, "mm_projector.") ||
-	       starts_with(raw, "multi_modal_projector.");
+	std::string s = raw;
+	if (starts_with(s, "model."))
+		s.erase(0, std::strlen("model."));
+	return starts_with(s, "vision_tower.") ||
+	       starts_with(s, "visual.") ||
+	       starts_with(s, "vision_model.") ||
+	       starts_with(s, "mm_projector.") ||
+	       starts_with(s, "multi_modal_projector.");
 }
 
 bool hf_split_quant_suffix(const std::string &name, std::string &stem, std::string &suffix)
@@ -479,6 +489,7 @@ int SafetensorsHfArchive::open_shard(const std::string &file_path, std::string *
 		else if (dts == "I32")     dt = PlaneDtype::I32;
 		else if (dts == "U8")      dt = PlaneDtype::U8;
 		else if (dts == "F8_E4M3") dt = PlaneDtype::F8E4M3;
+		else if (dts == "I16")     dt = PlaneDtype::I16;
 		else if (dts == "F8_E5M2") {
 			set_err(err, "unsupported safetensors dtype F8_E5M2 on '" + kv.first + "'");
 			return -ENOTSUP;

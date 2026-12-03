@@ -6,6 +6,7 @@
  */
 
 #include "model_store.h"
+#include "exl3_safetensors.h"
 #include "fp8_safetensors.h"
 #include "gguf.h"
 #include "json.h"
@@ -64,18 +65,31 @@ void inspect_safetensors_quant_method(const std::string &dir_path,
 	out_method.clear();
 	std::string cfg_raw;
 	std::string cfg_path = hf_join_path(dir_path, "config.json");
-	if (!hf_read_file_string(cfg_path, cfg_raw))
-		return;
-
-	JsonValue root;
-	if (json_parse(cfg_raw, root, nullptr) != 0 || !root.is_object())
-		return;
-
-	out_method = find_quant_method_in_obj(&root);
-	if (out_method.empty()) {
-		if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object())
-			out_method = find_quant_method_in_obj(tc);
+	if (hf_read_file_string(cfg_path, cfg_raw)) {
+		JsonValue root;
+		if (json_parse(cfg_raw, root, nullptr) == 0 && root.is_object()) {
+			out_method = find_quant_method_in_obj(&root);
+			if (out_method.empty()) {
+				if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object())
+					out_method = find_quant_method_in_obj(tc);
+			}
+		}
 	}
+	if (!out_method.empty())
+		return;
+
+	/* Fallback: standalone quantization_config.json (e.g. ExLlamaV3 checkpoints). */
+	std::string q_raw;
+	if (!hf_read_file_string(hf_join_path(dir_path, "quantization_config.json"), q_raw))
+		return;
+	JsonValue q_root;
+	if (json_parse(q_raw, q_root, nullptr) != 0 || !q_root.is_object())
+		return;
+	if (const JsonValue *qm = q_root.find("quant_method"); qm && qm->is_string()) {
+		out_method = qm->as_string();
+		return;
+	}
+	out_method = find_quant_method_in_obj(&q_root);
 }
 
 } /* namespace */
@@ -152,7 +166,15 @@ int open_model_store(const std::string &path,
 			out = std::move(store);
 			return 0;
 		}
-		if (qmethod == "exl3" || qmethod == "exl2" ||
+		if (qmethod == "exl3") {
+			auto store = std::make_unique<Exl3SafetensorsStore>();
+			int rc = store->open(path, err);
+			if (rc != 0)
+				return rc;
+			out = std::move(store);
+			return 0;
+		}
+		if (qmethod == "exl2" ||
 		    qmethod == "awq" || qmethod == "gptq" ||
 		    qmethod == "compressed-tensors" || qmethod == "fbgemm_fp8") {
 			set_err(err, "unsupported safetensors quantization method '" + qmethod +

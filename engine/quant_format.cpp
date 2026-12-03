@@ -7,6 +7,7 @@
 
 #include "quant_format.h"
 #include "ggml_dequant.h"
+#include "quant_exl3.h"
 
 #include <array>
 #include <cerrno>
@@ -1286,6 +1287,8 @@ const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt)
 		return &kMlxCpuOps;
 	if (fmt == WeightFormat::Fp8Block2D)
 		return &kFp8Block2DCpuOps;
+	if (fmt == WeightFormat::Exl3)
+		return &exl3_cpu_ops();
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
 	for (size_t i = 0u; i < reg.count; i++) {
@@ -1304,7 +1307,8 @@ int register_quant_cpu_ops(const QuantCpuOps *ops)
 		return -EINVAL;
 	if (ops->format == WeightFormat::GgmlBlock ||
 	    ops->format == WeightFormat::MlxAffine ||
-	    ops->format == WeightFormat::Fp8Block2D)
+	    ops->format == WeightFormat::Fp8Block2D ||
+	    ops->format == WeightFormat::Exl3)
 		return -EEXIST;
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
@@ -1390,6 +1394,46 @@ int load_weight_f32(const TensorView *tv, std::vector<float> &out)
 		} else {
 			return -EINVAL;
 		}
+	} else if (wb.format == WeightFormat::Exl3) {
+		const QuantCpuOps &ops = exl3_cpu_ops();
+		const uint64_t K = tv->dims[0];
+		const uint64_t R = tv->dims[1];
+		const uint32_t E = (tv->ndims == 3u) ? static_cast<uint32_t>(tv->dims[2]) : 1u;
+		if (tv->ndims == 2u) {
+			if (ops.validate_matrix(*tv, K, R) != 0)
+				return -EINVAL;
+		} else if (tv->ndims == 3u) {
+			if (ops.validate_expert(*tv, K, R, tv->dims[2]) != 0)
+				return -EINVAL;
+		} else {
+			return -EINVAL;
+		}
+		uint64_t blk_floats = 0u;
+		if (!checked_mul_u64(K, kExl3HadamardDim, blk_floats) ||
+		    blk_floats > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+			return -EINVAL;
+		std::vector<float> blk(static_cast<size_t>(blk_floats));
+		out.resize(static_cast<size_t>(nelements));
+		for (uint32_t e = 0u; e < E; e++) {
+			TensorView exp_tv{};
+			const TensorView *src = tv;
+			if (tv->ndims == 3u) {
+				int rc = ops.slice_expert(*tv, e, 0u, R, exp_tv);
+				if (rc != 0)
+					return rc;
+				src = &exp_tv;
+			}
+			float *dst = out.data() + static_cast<size_t>(e) * static_cast<size_t>(R * K);
+			const uint64_t n_blk = src->bundle.format_meta[1] / kExl3HadamardDim;
+			for (uint64_t blk_n = 0u; blk_n < n_blk; blk_n++) {
+				exl3_dequant_block_128(src->bundle, blk_n, K, blk.data());
+				const uint64_t r0 = blk_n * kExl3HadamardDim;
+				for (uint64_t c = 0u; c < kExl3HadamardDim && r0 + c < R; c++)
+					std::memcpy(dst + (r0 + c) * K, blk.data() + c * K,
+						    static_cast<size_t>(K) * sizeof(float));
+			}
+		}
+		return 0;
 	} else {
 		if (!find_quant_cpu_ops(wb.format))
 			return -ENOTSUP;
