@@ -238,6 +238,29 @@ struct MetalQuantOps {
 				       uint32_t d_ff_exp,
 				       uint32_t d_model,
 				       MatmulPath matmul_path) = nullptr;
+
+	/*
+	 * Optional Inkling 2 fused gate/up MoE with the SiTU activation (nullable; the registry
+	 * returns -ENOTSUP when a slot is null). gate_up_w is one fused [2 * d_ff_exp, K] expert
+	 * tensor (gate rows first); gate_up_scale holds one FP32 output scale per expert, indexed
+	 * by global expert id. moe_act[tk, j] = SiTU(scale * gate_j . x, scale * up_j . x) with
+	 *   SiTU(g, u) = beta * tanh(g / beta) * sigmoid(g) * (linear_beta * tanh(u / linear_beta)).
+	 */
+	int (*encode_moe_gate_up_situ)(const void *state,
+				       id<MTLComputeCommandEncoder> enc,
+				       id<MTLBuffer> x,
+				       const MetalExpertWeight &gate_up_w,
+				       id<MTLBuffer> gate_up_scale,
+				       id<MTLBuffer> expert_ids,
+				       id<MTLBuffer> moe_act,
+				       uint32_t n_tokens,
+				       uint32_t top_k,
+				       uint32_t d_model,
+				       uint32_t d_ff_exp,
+				       uint32_t exp_start,
+				       uint32_t exp_end,
+				       float beta,
+				       float linear_beta) = nullptr;
 };
 
 class MetalQuantRegistry {
@@ -309,6 +332,22 @@ public:
 			    uint32_t d_model,
 			    uint32_t exp_start,
 			    uint32_t exp_end) const;
+
+	/* -ENOTSUP unless the weight's format registered encode_moe_gate_up_situ. */
+	int encode_moe_gate_up_situ(id<MTLComputeCommandEncoder> enc,
+				    id<MTLBuffer> x,
+				    const MetalExpertWeight &gate_up_w,
+				    id<MTLBuffer> gate_up_scale,
+				    id<MTLBuffer> expert_ids,
+				    id<MTLBuffer> moe_act,
+				    uint32_t n_tokens,
+				    uint32_t top_k,
+				    uint32_t d_model,
+				    uint32_t d_ff_exp,
+				    uint32_t exp_start,
+				    uint32_t exp_end,
+				    float beta,
+				    float linear_beta) const;
 
 	int encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> enc,
 				       id<MTLBuffer> sorted_x,

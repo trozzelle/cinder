@@ -12,6 +12,7 @@
  *       quant_mlx.metal  (zero-copy 3-plane MLX Affine: Q4/Q8_G{32,64,128})
  *       quant_fp8.metal  (zero-copy 2-plane FP8 E4M3FN: Tiled2D/OutputVec/InputVec)
  *       quant_exl3.metal (zero-copy 3-plane native EXL3 trellis + Hadamard: decode GEMV, 32x128 MMA, MoE)
+ *   - Inkling 2 (inkling2_loop) architecture kernels: inkling2_ops.metal
  */
 
 #include <metal_stdlib>
@@ -24,6 +25,7 @@ using namespace metal;
 #include "quant_mlx.metal"
 #include "quant_fp8.metal"
 #include "quant_exl3.metal"
+#include "inkling2_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 2. rmsnorm: per-row RMSNorm (supports in-place and x_elem_offset)          */

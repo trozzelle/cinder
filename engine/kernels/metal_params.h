@@ -652,6 +652,137 @@ struct MetalExl3MoeGroupedParams {
 	cinder_u64 up_svh_stride;
 };
 
+/* -------------------------------------------------------------------------- */
+/* Inkling 2 (inkling2_loop): engine/kernels/inkling2_ops.metal and the GGML   */
+/* SiTU gate-up kernels of quant_ggml.metal.                                   */
+/*                                                                            */
+/* Every struct below is a multiple of 16 bytes (u64 members first) so host    */
+/* (Objective-C++) and MSL layouts agree without implicit padding.             */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * ink2_mix: softmax depth mixing of the block states plus the normalized current
+ * residual. Grid (nq, n) threadgroups; out is [nq][n][d].
+ */
+struct Ink2MixParams {
+	cinder_u64 slot_stride; /* elements between consecutive block slots */
+	cinder_u32 d;
+	cinder_u32 n;           /* tokens mixed */
+	cinder_u32 tok_off;     /* first token row inside cur and every block slot */
+	cinder_u32 nb;          /* block states; norm(cur) is appended as the last state */
+	cinder_u32 nq;          /* learned queries */
+	cinder_u32 fuse_norm;   /* 1: RMS-normalize each output row with norm_w[query] */
+	float      mix_eps;     /* eps of the in-kernel normalization of cur */
+	float      norm_eps;    /* eps of the fused output normalization */
+	float      scale;       /* 1 / sqrt(d) */
+	cinder_u32 pad;
+};
+
+/* ink2_ctrl_concat / ink2_ctrl_apply: cross-pass message controllers. */
+struct Ink2CtrlParams {
+	cinder_u32 d;
+	cinder_u32 n;
+	cinder_u32 nj;         /* controllers handled by the dispatch (grid y) */
+	cinder_u32 cur_stride; /* elements between controller inputs (0: all read the first) */
+	cinder_u32 msg_stride; /* elements between controller messages */
+	float      eps;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* ink2_conv: causal depthwise short convolution with residual and carried history. */
+struct Ink2ConvParams {
+	cinder_u32 C;          /* channels */
+	cinder_u32 n;          /* tokens */
+	cinder_u32 K;          /* taps; history holds K - 1 inputs per channel */
+	cinder_u32 x_stride;   /* elements between token rows of x */
+	cinder_u32 dyn_heads;  /* 0: no dynamic taps */
+	cinder_u32 dyn_stride; /* elements between token rows of the dynamic taps */
+	float      norm;       /* 1 / sqrt(static + dynamic taps + 1) */
+	cinder_u32 pad;
+};
+
+/* ink2_qkrv_prep: per-head L2 clips, log-scaled positions, V RMS norm, F16 rounding. */
+struct Ink2PrepParams {
+	cinder_u32 n;
+	cinder_u32 pos;
+	cinder_u32 H;
+	cinder_u32 Hkv;
+	cinder_u32 hd;
+	cinder_u32 R;
+	cinder_u32 log_floor;
+	cinder_u32 use_tau;    /* 1 on full-attention layers */
+	float      alpha;
+	float      qk_clip;
+	float      rel_clip;
+	float      rms_eps;
+};
+
+/* ink2_attention: relative-bias + sink attention over a chunk and the visit cache ring. */
+struct Ink2AttnParams {
+	cinder_u32 n;
+	cinder_u32 pos;
+	cinder_u32 H;
+	cinder_u32 Hkv;
+	cinder_u32 hd;
+	cinder_u32 R;
+	cinder_u32 window;     /* 0: full attention */
+	cinder_u32 rows;       /* rows of the cache ring */
+	cinder_u32 rel_extent;
+	float      scale;
+	cinder_u32 split;      /* simdgroups per (token, head): 1, 2, 4 or 8 */
+	cinder_u32 pad0;
+};
+
+/* ink2_kv_commit: writes the last `rows` chunk tokens into the visit cache ring. */
+struct Ink2CommitParams {
+	cinder_u32 pos;
+	cinder_u32 kvd;
+	cinder_u32 rows;
+	cinder_u32 t0;         /* first chunk token written */
+	cinder_u32 n_write;    /* chunk tokens written: n - t0 */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* ink2_router: sigmoid routing with selection bias and folded per-expert output scale. */
+struct Ink2RouterParams {
+	cinder_u32 n;
+	cinder_u32 n_experts;
+	cinder_u32 top_k;
+	cinder_u32 norm_weights;
+	float      weights_scale;
+	float      norm_eps;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+struct Ink2SoftcapParams {
+	cinder_u32 count;
+	float      cap;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* moe_gate_up_situ_<type>: fused gate/up experts with the per-expert scale and the SiTU activation. */
+struct MoeGateUpSituParams {
+	cinder_u64 exp_stride;     /* bytes between experts of the fused [2 * d_ff_exp, d_model] tensor */
+	cinder_u64 up_base_offset; /* byte offset of the up rows inside an expert */
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 d_ff_exp;
+	cinder_u32 row_bytes;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 pad0;
+	float      beta;           /* gate softcap */
+	float      linear_beta;    /* up softcap */
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -663,6 +794,15 @@ static_assert(sizeof(MetalMoeGroupedFp8Params) % 16u == 0u, "MetalMoeGroupedFp8P
 static_assert(sizeof(MetalMoeUngroupParams) % 16u == 0u, "MetalMoeUngroupParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeParams) % 16u == 0u, "MetalExl3MoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeGroupedParams) % 16u == 0u, "MetalExl3MoeGroupedParams must be 16-byte multiple");
+static_assert(sizeof(Ink2MixParams) % 16u == 0u, "Ink2MixParams must be 16-byte multiple");
+static_assert(sizeof(Ink2CtrlParams) % 16u == 0u, "Ink2CtrlParams must be 16-byte multiple");
+static_assert(sizeof(Ink2ConvParams) % 16u == 0u, "Ink2ConvParams must be 16-byte multiple");
+static_assert(sizeof(Ink2PrepParams) % 16u == 0u, "Ink2PrepParams must be 16-byte multiple");
+static_assert(sizeof(Ink2AttnParams) % 16u == 0u, "Ink2AttnParams must be 16-byte multiple");
+static_assert(sizeof(Ink2CommitParams) % 16u == 0u, "Ink2CommitParams must be 16-byte multiple");
+static_assert(sizeof(Ink2RouterParams) % 16u == 0u, "Ink2RouterParams must be 16-byte multiple");
+static_assert(sizeof(Ink2SoftcapParams) % 16u == 0u, "Ink2SoftcapParams must be 16-byte multiple");
+static_assert(sizeof(MoeGateUpSituParams) % 16u == 0u, "MoeGateUpSituParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

@@ -701,7 +701,7 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 				return nullptr;
 			}
 		}
-		b = create_metal_backend(mctx_);
+		b = cfg_.is_inkling2() ? create_inkling2_metal_backend(mctx_) : create_metal_backend(mctx_);
 		if (!b)
 			set_err(err, "create_metal_backend returned null");
 		break;
@@ -867,11 +867,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	/*
-	 * Inkling 2 keeps its looped core, depth residuals and per-visit state on
-	 * one backend; only the CPU reference is available in this build.
+	 * Inkling 2 keeps its looped core, depth residuals and per-visit state on one
+	 * backend; only the CPU reference and the Metal backend implement it.
 	 */
-	if (cfg_.is_inkling2() && opts_.mode != ExecMode::SingleCpu) {
-		set_err(err, std::string("inkling2_loop supports only single-cpu (requested ") +
+	if (cfg_.is_inkling2() && opts_.mode != ExecMode::SingleCpu &&
+	    opts_.mode != ExecMode::SingleMetal) {
+		set_err(err, std::string("inkling2_loop supports only single-cpu and single-metal "
+					 "(requested ") +
 				     exec_mode_name(opts_.mode) + ")");
 		shutdown();
 		return -ENOTSUP;
