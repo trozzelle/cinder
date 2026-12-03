@@ -1011,11 +1011,12 @@ void test_layer_split_segments_and_boundary_bytes()
 		HipExpertWeight gw{}, dw{};
 		gw.format = WeightFormat::GgmlBlock;
 		dw.format = WeightFormat::GgmlBlock;
-		/* Built-in GGML handler has grouped SwiGLU but no grouped SiTU yet in PR C1 */
-		CHECK(!reg.supports_grouped_moe_situ(WeightFormat::GgmlBlock),
-		      "built-in GGML grouped SiTU defaults to false");
+		/* The built-in GGML handler serves grouped SiTU once its kernels are loaded ... */
+		CHECK(reg.supports_grouped_moe_situ(WeightFormat::GgmlBlock),
+		      "built-in GGML handler carries the grouped SiTU launchers");
+		/* ... and no layer qualifies before they are: an unbound weight never reaches a launcher. */
 		CHECK(!reg.supports_grouped_moe_situ_layer(gw, dw),
-		      "supports_grouped_moe_situ_layer returns false when SiTU hook is null");
+		      "supports_grouped_moe_situ_layer returns false without loaded kernels or bound weights");
 
 		static bool swiglu_veto_called = false;
 		static bool situ_veto_called   = false;
