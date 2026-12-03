@@ -5,6 +5,7 @@
  */
 #include "json.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -38,8 +39,8 @@ void append_utf8(std::string &out, uint32_t cp)
 
 class Parser {
 public:
-	explicit Parser(std::string_view input, std::string *err)
-		: s_(input), err_(err) {}
+	explicit Parser(std::string_view input, std::string *err, bool preserve_key_order = false)
+		: s_(input), err_(err), preserve_key_order_(preserve_key_order) {}
 
 	int parse_root(JsonValue &out)
 	{
@@ -57,6 +58,7 @@ private:
 	std::string_view s_;
 	size_t           pos_ = 0;
 	std::string     *err_ = nullptr;
+	bool             preserve_key_order_ = false;
 
 	int fail(const char *msg)
 	{
@@ -226,6 +228,7 @@ private:
 		if (c == '{') {
 			pos_++;
 			JsonValue::Object obj;
+			std::vector<std::string> order;
 			skip_ws();
 			if (pos_ < s_.size() && s_[pos_] == '}') {
 				pos_++;
@@ -246,13 +249,18 @@ private:
 				rc = parse_value(val, depth + 1u);
 				if (rc != 0)
 					return rc;
-				obj[std::move(key)] = std::move(val);
+				auto [it, inserted] = obj.try_emplace(key);
+				if (inserted && preserve_key_order_)
+					order.push_back(it->first);
+				it->second = std::move(val);
 				skip_ws();
 				if (pos_ >= s_.size())
 					return fail("unterminated object");
 				if (s_[pos_] == '}') {
 					pos_++;
 					out = JsonValue(std::move(obj));
+					if (preserve_key_order_)
+						out.set_key_order(std::move(order));
 					return 0;
 				}
 				if (s_[pos_] != ',')
@@ -397,9 +405,38 @@ void json_append_escaped(std::string &out, std::string_view s)
 	out.push_back('"');
 }
 
+std::vector<const std::string *> JsonValue::ordered_keys() const
+{
+	std::vector<const std::string *> keys;
+	if (!is_object())
+		return keys;
+	keys.reserve(o_.size());
+	size_t covered = 0u;
+	for (const std::string &k : key_order_) {
+		auto it = o_.find(k);
+		if (it != o_.end()) {
+			keys.push_back(&it->first);
+			covered++;
+		}
+	}
+	if (covered != o_.size()) {
+		for (const auto &kv : o_) {
+			if (std::find(key_order_.begin(), key_order_.end(), kv.first) == key_order_.end())
+				keys.push_back(&kv.first);
+		}
+	}
+	return keys;
+}
+
 int json_parse(std::string_view input, JsonValue &out, std::string *err)
 {
 	Parser p(input, err);
+	return p.parse_root(out);
+}
+
+int json_parse(std::string_view input, JsonValue &out, std::string *err, const JsonParseOptions &opts)
+{
+	Parser p(input, err, opts.preserve_key_order);
 	return p.parse_root(out);
 }
 
@@ -408,6 +445,137 @@ std::string json_stringify(const JsonValue &v)
 	std::string out;
 	out.reserve(128);
 	stringify_into(out, v);
+	return out;
+}
+
+namespace {
+
+/* Python float repr(): shortest round-trip digits, fixed for 1e-4 <= |x| < 1e16, else d.ddde+XX. */
+void append_python_float(std::string &out, double d)
+{
+	if (!std::isfinite(d)) {
+		out.append("null");
+		return;
+	}
+	char buf[48];
+	for (int prec = 1; prec <= 17; prec++) {
+		std::snprintf(buf, sizeof(buf), "%.*e", prec - 1, d);
+		if (std::strtod(buf, nullptr) == d)
+			break;
+	}
+	const char *p = buf;
+	bool neg = false;
+	if (*p == '-') {
+		neg = true;
+		p++;
+	}
+	std::string digits;
+	while (*p && *p != 'e') {
+		if (*p != '.')
+			digits.push_back(*p);
+		p++;
+	}
+	int exp10 = (*p == 'e') ? std::atoi(p + 1) : 0;
+	while (digits.size() > 1u && digits.back() == '0')
+		digits.pop_back();
+	if (neg)
+		out.push_back('-');
+	if (exp10 >= -4 && exp10 < 16) {
+		if (exp10 >= 0) {
+			const size_t int_len = static_cast<size_t>(exp10) + 1u;
+			if (digits.size() <= int_len) {
+				out.append(digits);
+				out.append(int_len - digits.size(), '0');
+				out.append(".0");
+			} else {
+				out.append(digits, 0u, int_len);
+				out.push_back('.');
+				out.append(digits, int_len, std::string::npos);
+			}
+		} else {
+			out.append("0.");
+			out.append(static_cast<size_t>(-exp10 - 1), '0');
+			out.append(digits);
+		}
+		return;
+	}
+	out.push_back(digits[0]);
+	if (digits.size() > 1u) {
+		out.push_back('.');
+		out.append(digits, 1u, std::string::npos);
+	}
+	char ebuf[16];
+	std::snprintf(ebuf, sizeof(ebuf), "e%c%02d", exp10 < 0 ? '-' : '+', exp10 < 0 ? -exp10 : exp10);
+	out.append(ebuf);
+}
+
+void dumps_python_into(std::string &out, const JsonValue &v, const JsonDumpsOptions &o, int level)
+{
+	const char *item_sep = o.compact ? "," : ", ";
+	const char *key_sep  = o.compact ? ":" : ": ";
+	auto newline_indent = [&](int lvl) {
+		out.push_back('\n');
+		out.append(static_cast<size_t>(o.indent) * static_cast<size_t>(lvl), ' ');
+	};
+	switch (v.type()) {
+	case JsonValue::Type::Number:
+		append_python_float(out, v.as_double());
+		break;
+	case JsonValue::Type::Array: {
+		const auto &arr = v.as_array();
+		if (arr.empty()) {
+			out.append("[]");
+			break;
+		}
+		out.push_back('[');
+		for (size_t i = 0; i < arr.size(); i++) {
+			if (i > 0)
+				out.append(o.indent >= 0 ? "," : item_sep);
+			if (o.indent >= 0)
+				newline_indent(level + 1);
+			dumps_python_into(out, arr[i], o, level + 1);
+		}
+		if (o.indent >= 0)
+			newline_indent(level);
+		out.push_back(']');
+		break;
+	}
+	case JsonValue::Type::Object: {
+		const auto keys = v.ordered_keys();
+		if (keys.empty()) {
+			out.append("{}");
+			break;
+		}
+		out.push_back('{');
+		bool first = true;
+		for (const std::string *k : keys) {
+			if (!first)
+				out.append(o.indent >= 0 ? "," : item_sep);
+			first = false;
+			if (o.indent >= 0)
+				newline_indent(level + 1);
+			json_append_escaped(out, *k);
+			out.append(key_sep);
+			dumps_python_into(out, *v.find(*k), o, level + 1);
+		}
+		if (o.indent >= 0)
+			newline_indent(level);
+		out.push_back('}');
+		break;
+	}
+	default:
+		stringify_into(out, v);
+		break;
+	}
+}
+
+} /* namespace */
+
+std::string json_dumps_python(const JsonValue &v, const JsonDumpsOptions &opts)
+{
+	std::string out;
+	out.reserve(128);
+	dumps_python_into(out, v, opts, 0);
 	return out;
 }
 

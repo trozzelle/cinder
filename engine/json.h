@@ -99,9 +99,23 @@ public:
 		if (!is_object()) {
 			type_ = Type::Object;
 			o_.clear();
+			key_order_.clear();
 		}
-		return o_[key];
+		auto [it, inserted] = o_.try_emplace(key);
+		if (inserted)
+			key_order_.push_back(key);
+		return it->second;
 	}
+
+	/*
+	 * Object keys in insertion order (operator[] inserts, and json_parse with
+	 * JsonParseOptions::preserve_key_order). Falls back to sorted map order for
+	 * keys the order list does not cover (e.g. objects built from a raw Object).
+	 */
+	std::vector<const std::string *> ordered_keys() const;
+
+	/* Record parse-time key order for an object (used by json_parse). */
+	void set_key_order(std::vector<std::string> order) { key_order_ = std::move(order); }
 
 	void push_back(JsonValue v)
 	{
@@ -120,13 +134,32 @@ private:
 	std::string s_;
 	Array       a_;
 	Object      o_;
+	std::vector<std::string> key_order_;
+};
+
+struct JsonParseOptions {
+	/* Record object key insertion order so JsonValue::ordered_keys() follows the source text. */
+	bool preserve_key_order = false;
 };
 
 /* Parse UTF-8 JSON text into out. Returns 0 on success or -EINVAL on syntax error. */
 int json_parse(std::string_view input, JsonValue &out, std::string *err = nullptr);
+int json_parse(std::string_view input, JsonValue &out, std::string *err, const JsonParseOptions &opts);
 
-/* Serialize JsonValue into compact RFC 8259 JSON string. */
+/* Serialize JsonValue into compact RFC 8259 JSON string (object keys in sorted order). */
 std::string json_stringify(const JsonValue &v);
+
+/*
+ * Python json.dumps(ensure_ascii=False, sort_keys=False)-compatible writer used to
+ * render tool schemas and arguments exactly like Hugging Face chat templates'
+ * `tojson` filter: insertion-ordered keys, ", " / ": " separators, optional
+ * indentation, Python float repr.
+ */
+struct JsonDumpsOptions {
+	int  indent  = -1; /* < 0: single line */
+	bool compact = false; /* true: "," / ":" separators (Python separators=(",", ":")) */
+};
+std::string json_dumps_python(const JsonValue &v, const JsonDumpsOptions &opts = {});
 
 /* Append escaped JSON string (including surrounding quotes) to out. */
 void json_append_escaped(std::string &out, std::string_view s);

@@ -18,9 +18,49 @@
 
 namespace cinder {
 
+/*
+ * Native tool-calling chat-template family of a model:
+ *   - Hermes JSON (qwen2, qwen3): <tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>
+ *   - Qwen XML (qwen35, qwen35moe, qwen4exp):
+ *       <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
+ *   - Llama 3.x JSON: {"name": ..., "parameters": {...}}
+ */
+enum class ToolCallFormat : uint8_t {
+	None       = 0,
+	Hermes     = 1,
+	QwenXml    = 2,
+	Llama3Json = 3,
+};
+
+ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens);
+const char    *tool_call_format_name(ToolCallFormat fmt);
+
+class JsonValue;
+
+/* One OpenAI tool call in assistant message history. */
+struct ChatToolCall {
+	std::string id;
+	std::string name;
+	std::string arguments; /* JSON object text as sent by the client */
+};
+
 struct ChatMessage {
 	std::string role;
 	std::string content;
+	std::string reasoning_content{};        /* assistant history (optional) */
+	std::vector<ChatToolCall> tool_calls{}; /* assistant history (optional) */
+	std::string tool_call_id{};             /* tool role (optional) */
+};
+
+/*
+ * Rendered chat-template piece. special == true marks trusted template text whose
+ * special/added tokens are matched atomically; client-controlled text (message
+ * content, tool schemas, arguments) is encoded with special == false.
+ */
+struct ChatSegment {
+	std::string text;
+	bool        special = false;
+	int32_t     token   = -1; /* >= 0: emit this token id directly (e.g. BOS), text ignored */
 };
 
 class Tokenizer {
@@ -43,19 +83,37 @@ public:
 	/*
 	 * Render multi-turn OpenAI messages into token IDs, optionally computing
 	 * out_system_prefix_len at the end of leading system messages for hybrid
-	 * PrefixCache checkpointing.
+	 * PrefixCache checkpointing. tools (optional) is the OpenAI `tools` array,
+	 * rendered in the model family's native tool-calling chat template.
 	 */
 	void format_messages(ArchKind arch,
 			     const std::vector<ChatMessage> &messages,
 			     bool add_generation_prompt,
 			     bool enable_thinking,
 			     std::vector<int32_t> &out_ids,
-			     uint32_t *out_system_prefix_len = nullptr) const;
+			     uint32_t *out_system_prefix_len = nullptr,
+			     const JsonValue *tools = nullptr) const;
+
+	/*
+	 * Template rendering behind format_messages(). out_system_prefix_segments
+	 * receives the number of leading segments forming the system prefix.
+	 */
+	std::vector<ChatSegment> render_messages(ArchKind arch,
+						 const std::vector<ChatMessage> &messages,
+						 bool add_generation_prompt,
+						 bool enable_thinking,
+						 const JsonValue *tools = nullptr,
+						 size_t *out_system_prefix_segments = nullptr) const;
 
 	uint32_t vocab_size() const { return static_cast<uint32_t>(vocab_.size()); }
 	int32_t  bos_id() const { return bos_id_; }
 	int32_t  eos_id() const { return eos_id_; }
 	bool     is_eos(int32_t id) const;
+	std::vector<int32_t> eos_token_ids() const;
+	/* Control tokens (chat-turn markers, BOS/EOS, ...) that grammar-constrained decoding never emits. */
+	bool     is_control_token(int32_t id) const;
+	/* True for Llama 3.x header-token vocabularies (<|start_header_id|> chat format). */
+	bool     has_llama3_chat_tokens() const;
 	bool     is_gpt2_bpe() const { return is_gpt2_; }
 	bool     add_bos_default() const { return add_bos_default_; }
 	bool     should_add_bos(const std::string &text) const;
