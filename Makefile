@@ -144,6 +144,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/hip_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_exl3.o \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
+	$(ENGINE_OBJ_DIR)/inkling2_hip.o \
 	$(ENGINE_OBJ_DIR)/scheduler.o \
 	$(ENGINE_OBJ_DIR)/scheduler_exec.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/server.d $(ENGINE_OBJ_DIR)/serve_main.d
@@ -163,9 +164,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_service.o \
 	$(CLI_OBJ_DIR)/cinder_runtime.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
 
-all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-serve test-engine-grammar
+all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar
 
 lib-cinder:
 	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
@@ -266,6 +267,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
+	$(ASAN_OBJ_DIR)/engine_inkling2_hip.o \
 	$(ASAN_OBJ_DIR)/engine_scheduler.o \
 	$(ASAN_OBJ_DIR)/engine_scheduler_exec.o
 
@@ -377,6 +379,10 @@ $(ASAN_DIR)/test_engine_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_HIP_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
 
+$(ASAN_DIR)/test_engine_inkling2_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_inkling2_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_inkling2_hip_mock.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_batch: $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
@@ -443,6 +449,7 @@ ASAN_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
+	$(ASAN_DIR)/test_engine_inkling2_hip_mock \
 	$(ASAN_DIR)/test_engine_batch \
 	$(ASAN_DIR)/test_engine_parity \
 	$(ASAN_DIR)/test_engine_serve \
@@ -470,6 +477,7 @@ test-asan: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_inkling2_metal
 	./$(ASAN_DIR)/test_engine_kv_pool
 	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
+	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_batch
 	./$(ASAN_DIR)/test_engine_parity --cpu-only
 	./$(ASAN_DIR)/test_engine_serve --cpu-only
@@ -870,6 +878,9 @@ test-engine-parity: build/test_engine_parity
 test-engine-hip-mock: build/test_engine_hip_mock build/test_mock_hip.dylib
 	./build/test_engine_hip_mock ./build/test_mock_hip.dylib
 
+test-engine-inkling2-hip-mock: build/test_engine_inkling2_hip_mock build/test_mock_hip.dylib
+	./build/test_engine_inkling2_hip_mock ./build/test_mock_hip.dylib
+
 test-engine-serve: build/test_engine_serve
 	./build/test_engine_serve
 
@@ -980,6 +991,10 @@ $(ENGINE_OBJ_DIR)/hip_quant_exl3.o: engine/hip_quant_exl3.cpp engine/hip_quant_e
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/inkling2_hip.o: engine/inkling2_hip.cpp engine/inkling2_model.h engine/backend.h engine/kv_block_pool.h engine/hip_quant_ops.h engine/quant_format.h engine/model_store.h engine/model_config.h src/cinder_metal.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1139,6 +1154,13 @@ build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(EN
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp \
 		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_hip.o \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_inkling2_hip_mock: tests/test_engine_inkling2_hip_mock.cpp tests/mock_hip.h $(ENGINE_CORE_OBJS) $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_inkling2_hip_mock.cpp $(ENGINE_CORE_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"

@@ -1152,7 +1152,7 @@ void test_engine_single_metal_generate()
 	}
 	CHECK(agree >= kEngineMinAgree, "single-metal greedy chains equal the single-cpu chains on nearly every seed");
 
-	/* Topologies other than single-cpu / single-metal stay rejected. */
+	/* Multi-backend topologies stay rejected: Inkling 2 runs only on single-cpu, single-metal or single-hip. */
 	const std::string q = tmp_path("eng_split");
 	CHECK(!write_model(q, 31u).empty(), "write model");
 	EngineOptions opts{};

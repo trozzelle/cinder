@@ -707,7 +707,8 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 		break;
 
 	case GpuChoice::Hip:
-		b = create_hip_backend(opts_.hip_lib_path, opts_.hsaco_path);
+		b = cfg_.is_inkling2() ? create_inkling2_hip_backend(opts_.hip_lib_path, opts_.hsaco_path)
+				       : create_hip_backend(opts_.hip_lib_path, opts_.hsaco_path);
 		if (!b)
 			set_err(err, "create_hip_backend returned null");
 		break;
@@ -867,13 +868,15 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	/*
-	 * Inkling 2 keeps its looped core, depth residuals and per-visit state on one
-	 * backend; only the CPU reference and the Metal backend implement it.
+	 * Inkling 2 keeps its looped core, depth residuals and per-visit state on
+	 * one backend: only the single-backend topologies that have an Inkling 2
+	 * implementation (CPU reference, Metal, R9700 HIP) are available.
 	 */
-	if (cfg_.is_inkling2() && opts_.mode != ExecMode::SingleCpu &&
-	    opts_.mode != ExecMode::SingleMetal) {
-		set_err(err, std::string("inkling2_loop supports only single-cpu and single-metal "
-					 "(requested ") +
+	const bool inkling2_topology_ok = opts_.mode == ExecMode::SingleCpu ||
+					  opts_.mode == ExecMode::SingleMetal ||
+					  opts_.mode == ExecMode::SingleHip;
+	if (cfg_.is_inkling2() && !inkling2_topology_ok) {
+		set_err(err, std::string("inkling2_loop supports only single-cpu, single-metal and single-hip (requested ") +
 				     exec_mode_name(opts_.mode) + ")");
 		shutdown();
 		return -ENOTSUP;

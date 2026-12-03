@@ -746,6 +746,7 @@ const HipQuantOps kExl3HipOps = {
 	&exl3_hip_launch_moe_grouped_gate_up,
 	&exl3_hip_launch_moe_grouped_down,
 	&exl3_hip_supports_grouped_moe_layer,
+	nullptr,
 };
 
 } /* namespace */

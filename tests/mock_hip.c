@@ -25,10 +25,36 @@ static struct mock_hip_state g_st = {
 	.fail_malloc_after = -1,
 	.fail_memcpy_after = -1,
 	.fail_launch_after = -1,
+	.fail_event_sync_after = -1,
 };
 
-#define MOCK_MAX_FNS 256
+#define MOCK_MAX_FNS 512
 static char g_fn_names[MOCK_MAX_FNS][64];
+
+#define MOCK_MAX_SIGS 128
+static struct {
+	char name[MOCK_HIP_LAUNCH_NAME_MAX];
+	char sig[MOCK_HIP_MAX_ARGS + 1];
+} g_sigs[MOCK_MAX_SIGS];
+static int g_sig_count;
+
+int mock_hip_set_signature(const char *kernel, const char *sig)
+{
+	if (!kernel || !sig || strlen(kernel) >= MOCK_HIP_LAUNCH_NAME_MAX || strlen(sig) > MOCK_HIP_MAX_ARGS)
+		return -1;
+	for (int i = 0; i < g_sig_count; i++) {
+		if (strcmp(g_sigs[i].name, kernel) == 0) {
+			strcpy(g_sigs[i].sig, sig);
+			return 0;
+		}
+	}
+	if (g_sig_count >= MOCK_MAX_SIGS)
+		return -1;
+	strcpy(g_sigs[g_sig_count].name, kernel);
+	strcpy(g_sigs[g_sig_count].sig, sig);
+	g_sig_count++;
+	return 0;
+}
 
 struct mock_hip_state *mock_hip_get_state(void)
 {
@@ -44,6 +70,14 @@ void mock_hip_reset_state(void)
 	g_st.fail_malloc_after = -1;
 	g_st.fail_memcpy_after = -1;
 	g_st.fail_launch_after = -1;
+	g_st.fail_event_sync_after = -1;
+}
+
+const char *mock_hip_function_name(int idx)
+{
+	if (idx < 0 || idx >= MOCK_MAX_FNS)
+		return "";
+	return g_fn_names[idx];
 }
 
 hipError_t hipInit(unsigned int flags)
@@ -243,6 +277,22 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 		rec->gx = gx; rec->gy = gy; rec->gz = gz;
 		rec->bx = bx; rec->by = by; rec->bz = bz;
 		rec->shared = shared;
+		for (int i = 0; i < g_sig_count && params; i++) {
+			if (strcmp(g_sigs[i].name, nm) != 0)
+				continue;
+			const char *sg = g_sigs[i].sig;
+			rec->n_args = (int)strlen(sg);
+			for (int a = 0; a < rec->n_args; a++) {
+				switch (sg[a]) {
+				case 'p': rec->args[a] = (unsigned long long)(uintptr_t)*(void **)params[a]; break;
+				case 'u': rec->args[a] = *(const uint32_t *)params[a]; break;
+				case 'i': rec->args[a] = (uint32_t)(*(const int32_t *)params[a]); break;
+				case 'f': rec->args[a] = *(const uint32_t *)params[a]; break;
+				default:  rec->args[a] = *(const uint64_t *)params[a]; break;
+				}
+			}
+			break;
+		}
 	}
 	if (raw >= 0x2000u && raw < 0x2000u + MOCK_MAX_FNS) {
 		if (strcmp(nm, "kv_cache_write_paged") == 0)
@@ -307,6 +357,13 @@ hipError_t hipEventSynchronize(hipEvent_t ev)
 {
 	(void)ev;
 	g_st.event_sync_count++;
+	if (g_st.fail_event_sync_after >= 0) {
+		if (g_st.fail_event_sync_after == 0) {
+			g_st.fail_event_sync_after = -1; /* one-shot: the failure is reported exactly once */
+			return 1;                        /* the queued work stays pending */
+		}
+		g_st.fail_event_sync_after--;
+	}
 	g_st.pending_async_ops = 0;
 	return 0;
 }
