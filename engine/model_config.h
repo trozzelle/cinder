@@ -123,6 +123,7 @@ enum class WeightFormat : uint32_t {
 	MlxAffine  = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
 	Fp8Block2D = 2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3 weights, [1]=Tiled2D/OutputVec/InputVec float scales */
 	Exl3       = 3, /* 3-plane native EXL3: [0]=I16 trellis OpaqueBlob, [1]=suh InputVec, [2]=svh OutputVec/Tiled2D */
+	Fp4        = 4, /* 2-4 plane native FP4 E2M1 (NVFP4 block-16 F8E4M3 + F32 scales / MXFP4 block-32 E8M0) */
 	Unknown    = 0xFFFFFFFFu,
 };
 

@@ -8,6 +8,7 @@
 #include "quant_format.h"
 #include "ggml_dequant.h"
 #include "quant_exl3.h"
+#include "quant_fp4.h"
 
 #include <array>
 #include <cerrno>
@@ -1308,6 +1309,8 @@ const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt)
 		return &kFp8Block2DCpuOps;
 	if (fmt == WeightFormat::Exl3)
 		return &exl3_cpu_ops();
+	if (fmt == WeightFormat::Fp4)
+		return &fp4_cpu_ops();
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
 	for (size_t i = 0u; i < reg.count; i++) {
@@ -1327,7 +1330,8 @@ int register_quant_cpu_ops(const QuantCpuOps *ops)
 	if (ops->format == WeightFormat::GgmlBlock ||
 	    ops->format == WeightFormat::MlxAffine ||
 	    ops->format == WeightFormat::Fp8Block2D ||
-	    ops->format == WeightFormat::Exl3)
+	    ops->format == WeightFormat::Exl3 ||
+	    ops->format == WeightFormat::Fp4)
 		return -EEXIST;
 	CustomQuantRegistry &reg = custom_registry();
 	std::lock_guard<std::mutex> lk(reg.mu);
@@ -1453,6 +1457,30 @@ int load_weight_f32(const TensorView *tv, std::vector<float> &out)
 			}
 		}
 		return 0;
+	} else if (wb.format == WeightFormat::Fp4) {
+		const QuantCpuOps &ops = fp4_cpu_ops();
+		if (tv->ndims == 2u) {
+			if (ops.validate_matrix(*tv, ne0, tv->dims[1]) != 0)
+				return -EINVAL;
+		} else if (tv->ndims == 3u) {
+			if (ops.validate_expert(*tv, ne0, tv->dims[1], tv->dims[2]) != 0)
+				return -EINVAL;
+			out.resize(static_cast<size_t>(nelements));
+			const uint64_t R = tv->dims[1];
+			const uint32_t E = static_cast<uint32_t>(tv->dims[2]);
+			for (uint32_t e = 0u; e < E; e++) {
+				TensorView exp_tv{};
+				int rc = ops.slice_expert(*tv, e, 0u, R, exp_tv);
+				if (rc != 0)
+					return rc;
+				float *dst = out.data() + static_cast<size_t>(e) * static_cast<size_t>(R * ne0);
+				for (uint64_t r = 0u; r < R; r++)
+					ops.dequant_row(exp_tv.bundle, r, ne0, dst + r * ne0);
+			}
+			return 0;
+		} else {
+			return -EINVAL;
+		}
 	} else {
 		if (!find_quant_cpu_ops(wb.format))
 			return -ENOTSUP;
