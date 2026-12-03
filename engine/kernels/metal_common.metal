@@ -19,6 +19,7 @@ constant uint GGML_Q5_K   = 13u;
 constant uint GGML_Q6_K   = 14u;
 constant uint GGML_IQ4_NL = 20u;
 constant uint GGML_BF16   = 30u;
+constant uint GGML_NVFP4  = 40u;
 
 constant uint PLANE_F32   = 1u;
 constant uint PLANE_F16   = 2u;
@@ -30,6 +31,26 @@ constant char kvalues_iq4nl[16] = {
 	-127, -104, -83, -65, -49, -35, -22, -10,
 	   1,   13,  25,  38,  53,  69,  89, 113
 };
+
+/* E2M1 code points doubled so they are exact integers; ue4m3_to_f32() halves its scale to compensate. */
+constant char kvalues_nvfp4[16] = {
+	0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+};
+
+/*
+ * NVFP4 sub-block scale: UE4M3 (4 exponent bits, bias 7; 3 mantissa bits) halved to
+ * compensate for the doubled E2M1 table. 0x00 and the NaN code 0x7F decode to 0.
+ */
+inline float ue4m3_to_f32(uint x)
+{
+	const uint e = (x >> 3) & 0xFu;
+	const uint m = x & 7u;
+	if (x == 0u || x == 0x7Fu)
+		return 0.0f;
+	if (e == 0u)
+		return float(m) * 0.0009765625f; /* m * 2^-9 * 0.5 */
+	return as_type<float>(((e + 119u) << 23) | (m << 20)); /* (1 + m / 8) * 2^(e - 7) * 0.5 */
+}
 
 inline float f16_bits_to_f32(ushort bits)
 {

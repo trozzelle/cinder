@@ -1,7 +1,7 @@
 /*
  * Cinder: engine/metal_quant_ops.mm
  *
- * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane),
+ * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane, 12 types),
  * WeightFormat::MlxAffine (zero-copy 3-plane), and WeightFormat::Fp8Block2D
  * (zero-copy 2-plane), owned by MetalQuantRegistry, which also registers the
  * WeightFormat::Exl3 handler of metal_quant_exl3.mm
@@ -16,6 +16,7 @@
 #include "kernels/metal_params.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <limits>
@@ -183,14 +184,14 @@ void dispatch_grouped(id<MTLComputeCommandEncoder> enc,
 }
 
 /* -------------------------------------------------------------------------- */
-/* Built-in handler 1: WeightFormat::GgmlBlock (11 pure GGML block types)     */
+/* Built-in handler 1: WeightFormat::GgmlBlock (12 pure GGML block types)     */
 /* -------------------------------------------------------------------------- */
 
-constexpr size_t kGgmlVariants = 11u;
+constexpr size_t kGgmlVariants = 12u;
 
 /* Kernel-name suffix of every GGML type, in ggml_variant() order. */
 const char *const kGgmlVariantNames[kGgmlVariants] = {
-	"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl",
+	"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "nvfp4",
 };
 
 /* Index into kGgmlVariantNames for a GGML type, or -1 when unsupported. */
@@ -208,6 +209,7 @@ int ggml_variant(GgmlType t)
 	case GgmlType::Q5_K:   return 8;
 	case GgmlType::Q6_K:   return 9;
 	case GgmlType::IQ4_NL: return 10;
+	case GgmlType::NVFP4:  return 11;
 	default:               return -1;
 	}
 }
@@ -226,6 +228,7 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_matmul_q5_k   = nil;
 	id<MTLComputePipelineState> pso_matmul_q6_k   = nil;
 	id<MTLComputePipelineState> pso_matmul_iq4_nl = nil;
+	id<MTLComputePipelineState> pso_matmul_nvfp4  = nil;
 
 	id<MTLComputePipelineState> pso_moe_gu_f32     = nil;
 	id<MTLComputePipelineState> pso_moe_gu_f16     = nil;
@@ -239,6 +242,10 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_moe_gu_q6_k    = nil;
 	id<MTLComputePipelineState> pso_moe_gu_iq4_nl  = nil;
 	id<MTLComputePipelineState> pso_moe_gu_generic = nil;
+	id<MTLComputePipelineState> pso_moe_gu_nvfp4   = nil;
+
+	/* Inkling 2 fused gate/up experts with the SiTU activation, in ggml_variant() order */
+	id<MTLComputePipelineState> pso_moe_gu_situ[kGgmlVariants] = {};
 
 	id<MTLComputePipelineState> pso_moe_down_f32    = nil;
 	id<MTLComputePipelineState> pso_moe_down_f16    = nil;
@@ -251,6 +258,7 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_moe_down_q5_k   = nil;
 	id<MTLComputePipelineState> pso_moe_down_q6_k   = nil;
 	id<MTLComputePipelineState> pso_moe_down_iq4_nl = nil;
+	id<MTLComputePipelineState> pso_moe_down_nvfp4  = nil;
 
 	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
 	MatrixCorePsoSet mma[kGgmlVariants];
@@ -276,6 +284,7 @@ const GgmlPsoSpec kGgmlPsoSpecs[] = {
 	{"matmul_q5_k",                      &GgmlMetalState::pso_matmul_q5_k},
 	{"matmul_q6_k",                      &GgmlMetalState::pso_matmul_q6_k},
 	{"matmul_iq4_nl",                    &GgmlMetalState::pso_matmul_iq4_nl},
+	{"matmul_nvfp4",                     &GgmlMetalState::pso_matmul_nvfp4},
 	{"moe_gate_up_swiglu_f32",           &GgmlMetalState::pso_moe_gu_f32},
 	{"moe_gate_up_swiglu_f16",           &GgmlMetalState::pso_moe_gu_f16},
 	{"moe_gate_up_swiglu_bf16",          &GgmlMetalState::pso_moe_gu_bf16},
@@ -287,6 +296,7 @@ const GgmlPsoSpec kGgmlPsoSpecs[] = {
 	{"moe_gate_up_swiglu_q5_k",          &GgmlMetalState::pso_moe_gu_q5_k},
 	{"moe_gate_up_swiglu_q6_k",          &GgmlMetalState::pso_moe_gu_q6_k},
 	{"moe_gate_up_swiglu_iq4_nl",        &GgmlMetalState::pso_moe_gu_iq4_nl},
+	{"moe_gate_up_swiglu_nvfp4",         &GgmlMetalState::pso_moe_gu_nvfp4},
 	{"moe_gate_up_swiglu_generic",       &GgmlMetalState::pso_moe_gu_generic},
 	{"moe_down_weighted_reduce_f32",     &GgmlMetalState::pso_moe_down_f32},
 	{"moe_down_weighted_reduce_f16",     &GgmlMetalState::pso_moe_down_f16},
@@ -299,6 +309,7 @@ const GgmlPsoSpec kGgmlPsoSpecs[] = {
 	{"moe_down_weighted_reduce_q5_k",    &GgmlMetalState::pso_moe_down_q5_k},
 	{"moe_down_weighted_reduce_q6_k",    &GgmlMetalState::pso_moe_down_q6_k},
 	{"moe_down_weighted_reduce_iq4_nl",  &GgmlMetalState::pso_moe_down_iq4_nl},
+	{"moe_down_weighted_reduce_nvfp4",   &GgmlMetalState::pso_moe_down_nvfp4},
 };
 
 void ggml_release_pipelines(void *raw)
@@ -309,6 +320,7 @@ void ggml_release_pipelines(void *raw)
 	for (const auto &spec : kGgmlPsoSpecs)
 		release_pso(st->*(spec.slot));
 	for (size_t v = 0u; v < kGgmlVariants; v++) {
+		release_pso(st->pso_moe_gu_situ[v]);
 		st->mma[v].release();
 		st->mpp[v].release();
 	}
@@ -332,7 +344,11 @@ int ggml_init_pipelines(void *raw,
 		}
 	}
 	for (size_t v = 0u; v < kGgmlVariants; v++) {
-		if (!make_matrix_core_set(device, library, kGgmlVariantNames[v], "mma", st->mma[v]) ||
+		char situ_name[64];
+		std::snprintf(situ_name, sizeof(situ_name), "moe_gate_up_situ_%s", kGgmlVariantNames[v]);
+		st->pso_moe_gu_situ[v] = make_pso(device, library, situ_name);
+		if (st->pso_moe_gu_situ[v] == nil ||
+		    !make_matrix_core_set(device, library, kGgmlVariantNames[v], "mma", st->mma[v]) ||
 		    (metal4_library != nil &&
 		     !make_matrix_core_set(device, metal4_library, kGgmlVariantNames[v], "mpp", st->mpp[v]))) {
 			ggml_release_pipelines(st);
@@ -357,6 +373,7 @@ id<MTLComputePipelineState> ggml_matmul_pso(const GgmlMetalState *st, GgmlType t
 	case GgmlType::Q5_K:   return st->pso_matmul_q5_k;
 	case GgmlType::Q6_K:   return st->pso_matmul_q6_k;
 	case GgmlType::IQ4_NL: return st->pso_matmul_iq4_nl;
+	case GgmlType::NVFP4:  return st->pso_matmul_nvfp4;
 	default:               return nil;
 	}
 }
@@ -375,6 +392,7 @@ id<MTLComputePipelineState> ggml_moe_gu_pso(const GgmlMetalState *st, GgmlType t
 	case GgmlType::Q5_K:   return st->pso_moe_gu_q5_k;
 	case GgmlType::Q6_K:   return st->pso_moe_gu_q6_k;
 	case GgmlType::IQ4_NL: return st->pso_moe_gu_iq4_nl;
+	case GgmlType::NVFP4:  return st->pso_moe_gu_nvfp4;
 	default:               return nil;
 	}
 }
@@ -393,6 +411,7 @@ id<MTLComputePipelineState> ggml_moe_down_pso(const GgmlMetalState *st, GgmlType
 	case GgmlType::Q5_K:   return st->pso_moe_down_q5_k;
 	case GgmlType::Q6_K:   return st->pso_moe_down_q6_k;
 	case GgmlType::IQ4_NL: return st->pso_moe_down_iq4_nl;
+	case GgmlType::NVFP4:  return st->pso_moe_down_nvfp4;
 	default:               return nil;
 	}
 }
@@ -403,8 +422,7 @@ int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 	    wb.planes[0].layout != PlaneLayout::RowMajor ||
 	    wb.planes[0].tile_row_phase != 0u)
 		return -EINVAL;
-	/* NVFP4 has no Metal kernels yet; fail at validation, never mis-dispatch. */
-	if (wb.ggml_type == GgmlType::NVFP4 || !ggml_type_supported(wb.ggml_type))
+	if (!ggml_type_supported(wb.ggml_type))
 		return -ENOTSUP;
 	const size_t min_rb = ggml_row_nbytes(wb.ggml_type, K);
 	if (min_rb == 0u || static_cast<size_t>(wb.planes[0].row_bytes) < min_rb)
@@ -688,6 +706,75 @@ int ggml_encode_moe_down(const void *raw,
 
 	const uint32_t row_tgs = (d_model + 3u) / 4u;
 	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens, 1u)
+	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
+/*
+ * Fused gate/up experts with the Inkling 2 SiTU activation: one dot product against the
+ * gate rows and one against the up rows of each routed expert, both scaled by that
+ * expert's gate_up_scale, then act = beta * tanh(g / beta) * sigmoid(g) *
+ * (linear_beta * tanh(u / linear_beta)).
+ */
+int ggml_encode_moe_gate_up_situ(const void *raw,
+				 id<MTLComputeCommandEncoder> enc,
+				 id<MTLBuffer> x,
+				 const MetalExpertWeight &gate_up_w,
+				 id<MTLBuffer> gate_up_scale,
+				 id<MTLBuffer> expert_ids,
+				 id<MTLBuffer> moe_act,
+				 uint32_t n_tokens,
+				 uint32_t top_k,
+				 uint32_t d_model,
+				 uint32_t d_ff_exp,
+				 uint32_t exp_start,
+				 uint32_t exp_end,
+				 float beta,
+				 float linear_beta)
+{
+	const auto *st = static_cast<const GgmlMetalState *>(raw);
+	if (!st || enc == nil || x == nil || gate_up_scale == nil || expert_ids == nil ||
+	    moe_act == nil || n_tokens == 0u || top_k == 0u || d_model == 0u || d_ff_exp == 0u ||
+	    !std::isfinite(beta) || beta == 0.0f ||
+	    !std::isfinite(linear_beta) || linear_beta == 0.0f)
+		return -EINVAL;
+	if (!ggml_supports_expert_weight(raw, gate_up_w) || gate_up_w.bufs[0] == nil)
+		return -EINVAL;
+	if (exp_start >= exp_end || (exp_end - exp_start) > gate_up_w.n_experts)
+		return -EINVAL;
+	if (gate_up_w.K != d_model || static_cast<uint64_t>(gate_up_w.R) < 2ULL * d_ff_exp)
+		return -EINVAL;
+	if ([gate_up_scale length] < static_cast<NSUInteger>(exp_end) * sizeof(float))
+		return -EINVAL;
+
+	const int variant = ggml_variant(gate_up_w.type);
+	id<MTLComputePipelineState> pso = (variant >= 0) ? st->pso_moe_gu_situ[variant] : nil;
+	if (pso == nil)
+		return -ENOTSUP;
+
+	MoeGateUpSituParams gp{};
+	gp.exp_stride     = gate_up_w.expert_stride[0];
+	gp.up_base_offset = static_cast<uint64_t>(d_ff_exp) * gate_up_w.row_bytes[0];
+	gp.n_tokens       = n_tokens;
+	gp.top_k          = top_k;
+	gp.d_model        = d_model;
+	gp.d_ff_exp       = d_ff_exp;
+	gp.row_bytes      = gate_up_w.row_bytes[0];
+	gp.exp_start      = exp_start;
+	gp.exp_end        = exp_end;
+	gp.beta           = beta;
+	gp.linear_beta    = linear_beta;
+
+	[enc setComputePipelineState:pso];
+	[enc setBuffer:x offset:0 atIndex:0];
+	[enc setBuffer:gate_up_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:gate_up_scale offset:0 atIndex:2];
+	[enc setBuffer:expert_ids offset:0 atIndex:3];
+	[enc setBuffer:moe_act offset:0 atIndex:4];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:5];
+
+	const uint32_t row_tgs = (d_ff_exp + 3u) / 4u;
+	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens * top_k, 1u)
 	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	return 0;
 }
@@ -1510,6 +1597,7 @@ const MetalQuantOps kGgmlMetalOps = {
 	&ggml_encode_moe_down,
 	&ggml_encode_moe_grouped_gate_up,
 	&ggml_encode_moe_grouped_down,
+	&ggml_encode_moe_gate_up_situ,
 };
 
 const MetalQuantOps kMlxMetalOps = {
@@ -2457,6 +2545,29 @@ int MetalQuantRegistry::encode_moe_down(id<MTLComputeCommandEncoder> enc,
 	return e->ops.encode_moe_down(e->state, enc, moe_act, down_w, expert_ids,
 				      expert_weights, out_buf, n_tokens, top_k,
 				      d_ff_exp, d_model, exp_start, exp_end);
+}
+
+int MetalQuantRegistry::encode_moe_gate_up_situ(id<MTLComputeCommandEncoder> enc,
+						id<MTLBuffer> x,
+						const MetalExpertWeight &gate_up_w,
+						id<MTLBuffer> gate_up_scale,
+						id<MTLBuffer> expert_ids,
+						id<MTLBuffer> moe_act,
+						uint32_t n_tokens,
+						uint32_t top_k,
+						uint32_t d_model,
+						uint32_t d_ff_exp,
+						uint32_t exp_start,
+						uint32_t exp_end,
+						float beta,
+						float linear_beta) const
+{
+	const Entry *e = find_entry(gate_up_w.format);
+	if (!e || !e->ops.encode_moe_gate_up_situ)
+		return -ENOTSUP;
+	return e->ops.encode_moe_gate_up_situ(e->state, enc, x, gate_up_w, gate_up_scale,
+					      expert_ids, moe_act, n_tokens, top_k, d_model,
+					      d_ff_exp, exp_start, exp_end, beta, linear_beta);
 }
 
 int MetalQuantRegistry::encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> enc,

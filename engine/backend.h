@@ -670,6 +670,8 @@ public:
 std::unique_ptr<ComputeBackend> create_cpu_backend();
 /* Inkling 2 (inkling2_loop) looped-transformer CPU reference oracle. */
 std::unique_ptr<ComputeBackend> create_inkling2_cpu_backend();
+/* Inkling 2 (inkling2_loop) Metal backend; validated against the CPU oracle above. */
+std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(cinder_metal_ctx_t *mctx);
 std::unique_ptr<ComputeBackend> create_metal_backend(cinder_metal_ctx_t *mctx);
 std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_path,
 						   const std::string &hsaco_path);
