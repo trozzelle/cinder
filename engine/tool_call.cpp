@@ -465,23 +465,51 @@ bool inside_json_string(const std::string &body, size_t pos)
 	return in_str;
 }
 
-/* First Qwen XML opener ("<parameter=", "<function=", "<tool_call>") at or after from. */
-size_t first_xml_opener(const std::string &body, size_t from)
+/*
+ * First Qwen XML opener ("<parameter=", "<function=", "<tool_call>") at the start of a line
+ * inside a value starting at vs (for JSON-typed values, only outside JSON strings). Such an
+ * opener before the value's end means the value was never closed (malformed output); the
+ * same text mid-line or inside a JSON string is ordinary value content.
+ */
+size_t xml_value_opener(const std::string &body, size_t vs, bool json_typed)
 {
-	size_t best = std::string::npos;
-	for (std::string_view op : {std::string_view("<parameter="), std::string_view("<function="), std::string_view("<tool_call>")})
-		best = std::min(best, body.find(op, from));
-	return best;
+	bool in_str = false, esc = false;
+	for (size_t i = vs; i < body.size(); i++) {
+		const char c = body[i];
+		if (json_typed) {
+			if (in_str) {
+				if (esc)
+					esc = false;
+				else if (c == '\\')
+					esc = true;
+				else if (c == '"')
+					in_str = false;
+				continue;
+			}
+			if (c == '"') {
+				in_str = true;
+				continue;
+			}
+		}
+		if (c != '<' || i == vs || body[i - 1] != '\n')
+			continue;
+		for (std::string_view op : {std::string_view("<parameter="), std::string_view("<function="), std::string_view("<tool_call>")})
+			if (body.compare(i, op.size(), op) == 0)
+				return i;
+	}
+	return std::string::npos;
 }
 
 /*
  * End of a Qwen XML parameter value starting at vs: the first "</parameter>", or for
  * JSON-typed values the first one outside a JSON string (as the forced grammar allows).
  * In a complete block, a JSON value that never closes its string falls back to the first
- * one; while streaming it is simply not closed yet. npos when the value is not closed, or
- * never was: an opener before the end marks malformed output.
+ * one and sets *fallback; while streaming it is simply not closed yet. With recover (output
+ * not produced under a grammar), a line-start opener before the end makes the value
+ * unterminated. npos when the value is not closed, or never was.
  */
-size_t xml_param_end(const std::string &body, size_t vs, bool json_typed, bool complete)
+size_t xml_param_end(const std::string &body, size_t vs, bool json_typed, bool complete, bool recover,
+		     bool *fallback)
 {
 	static constexpr std::string_view kClose = "</parameter>";
 	const size_t plain = body.find(kClose, vs);
@@ -508,10 +536,14 @@ size_t xml_param_end(const std::string &body, size_t vs, bool json_typed, bool c
 			end = aware;
 		else if (!complete)
 			end = std::string::npos;
+		else if (plain != std::string::npos && fallback)
+			*fallback = true;
 	}
-	const size_t op = first_xml_opener(body, vs);
-	if (op != std::string::npos && (end == std::string::npos || op < end))
-		return std::string::npos;
+	if (recover) {
+		const size_t op = xml_value_opener(body, vs, json_typed);
+		if (op != std::string::npos && (end == std::string::npos || op < end))
+			return std::string::npos;
+	}
 	return end;
 }
 
@@ -554,10 +586,13 @@ bool ToolCallStreamParser::xml_inside_parameter(const std::string &body, size_t 
 		if (kend == std::string::npos || kend >= pos)
 			return true;
 		const std::string key(trim_view(std::string_view(body).substr(p + kOpen.size(), kend - p - kOpen.size())));
-		const size_t ve = xml_param_end(body, kend + 1u, param_json_typed(fn, key), /*complete=*/false);
+		const bool json_typed = param_json_typed(fn, key);
+		const size_t ve = xml_param_end(body, kend + 1u, json_typed, /*complete=*/false, !well_formed_, nullptr);
 		if (ve == std::string::npos) {
-			/* Not closed: still inside, unless an opener already shows the value was never closed. */
-			const size_t op = first_xml_opener(body, kend + 1u);
+			/* Not closed: still inside, unless a line-start opener shows the value was never closed. */
+			if (well_formed_)
+				return true;
+			const size_t op = xml_value_opener(body, kend + 1u, json_typed);
 			return op == std::string::npos || op >= pos;
 		}
 		if (ve >= pos)
@@ -591,13 +626,17 @@ bool ToolCallStreamParser::parse_qwen_xml(const std::string &body, std::vector<P
 		if (kend == std::string::npos)
 			return false;
 		const std::string key(trim_view(std::string_view(body).substr(p + kOpen.size(), kend - p - kOpen.size())));
-		size_t vend = xml_param_end(body, kend + 1u, param_json_typed(fn, key), /*complete=*/true);
+		const bool json_typed = param_json_typed(fn, key);
+		bool fallback = false;
+		size_t vend = xml_param_end(body, kend + 1u, json_typed, /*complete=*/true, !well_formed_, &fallback);
+		if (fallback && clean)
+			*clean = false; /* a JSON value that never closed its string: the end is a guess */
 		size_t next = vend == std::string::npos ? std::string::npos : vend + kClose.size();
 		if (vend == std::string::npos) {
 			/* Unterminated value (malformed output): it ends at the next parameter or the body end. */
 			if (clean)
 				*clean = false;
-			vend = body.find(kOpen, kend + 1u);
+			vend = well_formed_ ? body.find(kOpen, kend + 1u) : xml_value_opener(body, kend + 1u, json_typed);
 			if (vend == std::string::npos)
 				vend = body.size();
 			next = vend;
@@ -794,7 +833,7 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 		std::vector<ParsedToolCall> calls;
 		bool clean = true;
 		bool ok    = parse_block(block_open_, block_.substr(0, cut), calls, &clean);
-		if ((!ok || !clean) && skipped_close_ != std::string::npos) {
+		if ((!ok || !clean) && skipped_close_ != std::string::npos && !well_formed_) {
 			/*
 			 * A closing tag was read as part of a value, but the block does not parse cleanly
 			 * that way (malformed output without a grammar): end the block at that tag instead.

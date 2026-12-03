@@ -1320,6 +1320,57 @@ void test_round3_regressions()
 	std::printf("[PASS] round3_regressions\n");
 }
 
+void test_round4_regressions()
+{
+	std::string err;
+	std::vector<ToolFunction> tools;
+	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object",
+		"properties":{"note":{"type":"string"},"n":{"type":"integer"},"obj":{"type":"object"}}}}}])"),
+			  tools, &err) == 0, err);
+	auto feed = [&](const std::string &text, size_t chunk, bool well_formed) {
+		ToolCallStreamParser p(ToolCallFormat::QwenXml, &tools);
+		p.set_well_formed(well_formed);
+		ParseOut o;
+		for (size_t i = 0; i < text.size(); i += chunk)
+			p.feed(std::string_view(text).substr(i, chunk), o.content, o.calls);
+		p.finish(o.content, o.calls);
+		return o;
+	};
+	auto call = [](const std::string &params) {
+		return "<tool_call>\n<function=f>\n" + params + "</function>\n</tool_call>";
+	};
+	for (size_t chunk : {1u, 3u, 1000u}) {
+		const std::string cs = " (chunk " + std::to_string(chunk) + ")";
+		/* Opener text mid-line or inside a JSON string is value content, with or without a grammar. */
+		for (bool wf : {false, true}) {
+			ParseOut a = feed(call("<parameter=note>\nOPEN = \"<tool_call>\"\nuse <parameter=x> tags\n</parameter>\n"
+					       "<parameter=obj>\n{\"s\": \"x <function=y> \\n<tool_call>\"}\n</parameter>\n"),
+					  chunk, wf);
+			CHECK(a.calls.size() == 1u &&
+				      a.calls[0].arguments ==
+					      R"({"note":"OPEN = \"<tool_call>\"\nuse <parameter=x> tags","obj":{"s":"x <function=y> \n<tool_call>"}})" &&
+				      a.content.empty(),
+			      "opener text inside values" + cs + (wf ? " well-formed" : "") + ": " +
+				      (a.calls.empty() ? std::string("<none>") : a.calls[0].arguments));
+		}
+		/* Under a grammar, even a line-start opener inside free text is value content. */
+		ParseOut b = feed(call("<parameter=note>\nline\n<tool_call>\nmore\n</parameter>\n"), chunk, true);
+		CHECK(b.calls.size() == 1u && b.calls[0].arguments == R"({"note":"line\n<tool_call>\nmore"})",
+		      "well-formed line-start opener in free text" + cs);
+		/* A last JSON value with an unclosed string no longer swallows the next call or the text after it. */
+		ParseOut c = feed(call("<parameter=n>\n4\n</parameter>\n<parameter=obj>\n{\"city\": \"Rome}\n</parameter>\n") + "\n" +
+					  call("<parameter=note>\nok\n</parameter>\n"),
+				  chunk, false);
+		CHECK(c.calls.size() == 2u && c.calls[0].arguments == R"({"n":4,"obj":"{\"city\": \"Rome}"})" &&
+			      c.calls[1].arguments == R"({"note":"ok"})",
+		      "unclosed JSON string in the last parameter, then a call" + cs + ": " + std::to_string(c.calls.size()) + " calls");
+		ParseOut d = feed(call("<parameter=obj>\n{\"city\": \"Rome}\n</parameter>\n") + "\nDone.", chunk, false);
+		CHECK(d.calls.size() == 1u && d.content == "\nDone.",
+		      "unclosed JSON string in the last parameter, then text" + cs + ": content='" + d.content + "'");
+	}
+	std::printf("[PASS] round4_regressions\n");
+}
+
 /* ---- Chat templates ---------------------------------------------------- */
 
 #include "test_engine_grammar_golden.inc"
@@ -1965,6 +2016,7 @@ int main()
 	test_constraint_and_tool_review_regressions();
 	test_round2_regressions();
 	test_round3_regressions();
+	test_round4_regressions();
 	test_tool_chat_templates();
 	test_chat_template_review_fixes();
 	test_chat_template_token_merging();

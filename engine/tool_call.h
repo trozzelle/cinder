@@ -78,6 +78,13 @@ public:
 
 	bool saw_tool_call() const { return saw_call_; }
 
+	/*
+	 * The output was produced under a tool-call grammar, so it is well formed: closing tags
+	 * inside values are always value text, and the recovery heuristics for malformed output
+	 * (line-start openers ending a value, re-splitting a block at a skipped closing tag) are off.
+	 */
+	void set_well_formed(bool v) { well_formed_ = v; }
+
 private:
 	enum class State : uint8_t {
 		Text,
@@ -97,6 +104,7 @@ private:
 	bool                             holding_ws_      = true; /* before the first text and after each call */
 	bool                             leading_ws_only_ = true;
 	size_t                           skipped_close_   = std::string::npos; /* first closing tag read as value text */
+	bool                             well_formed_     = false;
 
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
 	bool parse_block(const std::string &open, const std::string &body, std::vector<ParsedToolCall> &out_calls,
