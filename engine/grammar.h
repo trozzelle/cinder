@@ -377,6 +377,8 @@ private:
 	std::vector<std::unique_ptr<JsonValue>> owned_; /* merged allOf schemas */
 	uint32_t         depth_ = 0u;
 	uint32_t         merge_depth_ = 0u;
+	uint32_t         merge_count_ = 0u; /* total merges (bounded: shared definitions can fan out exponentially) */
+	std::unordered_map<const JsonValue *, const JsonValue *> merge_memo_; /* schema -> merged result */
 
 	int fail(int rc, const std::string &msg);
 	int compile_inner(const JsonValue &schema, uint32_t &out_rule);

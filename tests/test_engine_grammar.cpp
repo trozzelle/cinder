@@ -1201,6 +1201,125 @@ void test_round2_regressions()
 	std::printf("[PASS] round2_regressions\n");
 }
 
+/* True when s is a complete sentence of g and matching never hit the state cap. */
+bool exact_match(const std::shared_ptr<const Grammar> &g, std::string_view s)
+{
+	GrammarMatcher m(g);
+	return m.advance(s) && m.can_end() && !m.overflowed();
+}
+
+void test_round3_regressions()
+{
+	int rc = 0;
+	std::string err;
+	/* Shared / self-referencing allOf definitions are walked once (no exponential blow-up). */
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		std::string self_parts;
+		for (int i = 0; i < 12; i++)
+			self_parts += (i ? "," : "") + std::string(R"({"$ref":"#/$defs/X"})");
+		std::vector<ToolFunction> tools;
+		CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"t","parameters":{"type":"object","$defs":{"X":{"allOf":[)" +
+					       self_parts + R"(]}},"properties":{"p":{"$ref":"#/$defs/X"},"q":{"type":"integer"}}}}}])"),
+				  tools, &err) == 0, err);
+		ToolGrammarSpec spec;
+		spec.tools       = &tools;
+		spec.fmt         = ToolCallFormat::QwenXml;
+		spec.choice.mode = ToolChoiceMode::Required;
+		Grammar g;
+		build_tool_call_grammar(spec, g, &err);
+		ParseOut o = run_parser(ToolCallFormat::QwenXml, &tools,
+					"<tool_call>\n<function=t>\n<parameter=p>\nv\n</parameter>\n<parameter=q>\n3\n</parameter>\n</function>\n</tool_call>", 7u);
+		CHECK(o.calls.size() == 1u && o.calls[0].arguments == R"({"p":"v","q":3})", "self-referencing allOf parameter parses");
+		std::string defs;
+		for (int i = 0; i < 24; i++)
+			defs += (i ? "," : "") + std::string("\"L") + std::to_string(i) + R"(":{"allOf":[{"$ref":"#/$defs/L)" +
+				std::to_string(i + 1) + R"("},{"$ref":"#/$defs/L)" + std::to_string(i + 1) + R"("}]})";
+		defs += R"(,"L24":{"type":"integer","minimum":1})";
+		auto dag = schema_grammar(R"({"$defs":{)" + defs + R"(},"$ref":"#/$defs/L0"})", &rc, &err);
+		CHECK(dag && full_match(dag, "7") && !full_match(dag, "0"), "24-level shared allOf definitions merge once: " + err);
+		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		CHECK(ms < 2000.0, "shared definitions compile in bounded time (" + std::to_string(ms) + " ms)");
+	}
+	/* Without a grammar (auto mode), a malformed value never hides later calls or text. */
+	{
+		std::vector<ToolFunction> tools;
+		CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object",
+			"properties":{"note":{"type":"string"},"n":{"type":"integer"},"obj":{"type":"object"}}}}},
+			{"type":"function","function":{"name":"h","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}}])"),
+				  tools, &err) == 0, err);
+		const std::string good = "<tool_call>\n<function=f>\n<parameter=note>\nhello\n</parameter>\n</function>\n</tool_call>";
+		for (size_t chunk : {1u, 4u, 1000u}) {
+			const std::string cs = " (chunk " + std::to_string(chunk) + ")";
+			ParseOut a = run_parser(ToolCallFormat::QwenXml, &tools,
+						"<tool_call>\n<function=f>\n<parameter=note>\nhello\n</function>\n</tool_call>\n" + good, chunk);
+			CHECK(a.calls.size() == 2u && a.calls[0].arguments == R"({"note":"hello"})" &&
+				      a.calls[1].arguments == R"({"note":"hello"})",
+			      "missing </parameter> before a second call" + cs + ": " + std::to_string(a.calls.size()) + " calls");
+			ParseOut b = run_parser(ToolCallFormat::QwenXml, &tools,
+						"<tool_call>\n<function=f>\n<parameter=note>\nhello\n</function>\n</tool_call>\nDone.", chunk);
+			CHECK(b.calls.size() == 1u && b.calls[0].arguments == R"({"note":"hello"})" && b.content == "\nDone.",
+			      "missing </parameter> before text" + cs + ": content='" + b.content + "'");
+			ParseOut c = run_parser(ToolCallFormat::QwenXml, &tools,
+						"<tool_call>\n<function=f>\n<parameter=obj>\n{\"city\": \"Rome}\n</parameter>\n<parameter=n>\n4\n</parameter>\n"
+						"</function>\n</tool_call>\n" + good,
+						chunk);
+			CHECK(c.calls.size() == 2u && c.calls[0].arguments == R"({"obj":"{\"city\": \"Rome}","n":4})",
+			      "unbalanced quote in a JSON-typed value" + cs + ": " +
+				      (c.calls.empty() ? std::string("<none>") : c.calls[0].arguments));
+			ParseOut d = run_parser(ToolCallFormat::Hermes, &tools,
+						"<tool_call>\n{\"name\": \"h\", \"arguments\": {\"text\": \"5\" tall\"}}\n</tool_call>\n"
+						"<tool_call>\n{\"name\": \"h\", \"arguments\": {\"text\": \"ok\"}}\n</tool_call>",
+						chunk);
+			CHECK(d.calls.size() == 1u && d.calls[0].arguments == R"({"text":"ok"})" && d.content.rfind("<tool_call>", 0) == 0,
+			      "hermes unbalanced quote keeps later calls" + cs + ": content='" + d.content + "'");
+		}
+	}
+	/* Fan-out: nested unions add up; shared leading properties no longer cost three states per optional key. */
+	{
+		auto objs = [](const char *prefix, int n_branches, int n_props) {
+			std::string s = R"({"anyOf":[)";
+			for (int b = 0; b < n_branches; b++) {
+				s += (b ? "," : "") + std::string(R"({"type":"object","properties":{)");
+				for (int p = 0; p < n_props; p++)
+					s += (p ? "," : "") + std::string("\"") + prefix + std::to_string(b) + "p" + std::to_string(p) + R"(":{"type":"integer"})";
+				s += "}}";
+			}
+			return s + "]}";
+		};
+		CHECK(schema_grammar(R"({"$defs":{"U1":)" + objs("a", 20, 26) + R"(,"U2":)" + objs("b", 20, 26) +
+					     R"(},"anyOf":[{"$ref":"#/$defs/U1"},{"$ref":"#/$defs/U2"}]})",
+				     &rc) == nullptr && rc == -ENOTSUP,
+		      "nested unions through $ref sum their branches");
+		std::string props, branches, inst = "{";
+		for (int i = 0; i < 30; i++) {
+			props += (i ? "," : "") + std::string("\"f") + std::to_string(i) + R"(":{"type":"string"})";
+			branches += (i ? "," : "") + std::string(R"({"required":["f)") + std::to_string(i) + "\"]}";
+			inst += (i ? "," : "") + std::string("\"f") + std::to_string(i) + "\":\"v\"";
+		}
+		inst += "}";
+		auto least = schema_grammar(R"({"type":"object","properties":{)" + props + R"(},"additionalProperties":false,"anyOf":[)" +
+						    branches + "]}",
+					    &rc, &err);
+		CHECK(least && exact_match(least, inst) && exact_match(least, R"({"f29":"v"})") && !full_match(least, "{}"),
+		      "at least one of 30 fields matches without overflow: " + err);
+		std::string shared = R"({"anyOf":[)", sinst = R"({"id":1)";
+		for (int b = 0; b < 12; b++) {
+			shared += (b ? "," : "") + std::string(R"({"type":"object","required":["id"],"properties":{"id":{"type":"integer"})");
+			for (int p = 0; p < 30; p++)
+				shared += ",\"o" + std::to_string(p) + R"(":{"type":"integer"})";
+			shared += "}}";
+		}
+		shared += "]}";
+		for (int p = 0; p < 30; p += 3)
+			sinst += ",\"o" + std::to_string(p) + "\":" + std::to_string(p);
+		sinst += "}";
+		auto sg = schema_grammar(shared, &rc, &err);
+		CHECK(sg && exact_match(sg, sinst), "12 branches sharing id + 30 optional properties match without overflow: " + err);
+	}
+	std::printf("[PASS] round3_regressions\n");
+}
+
 /* ---- Chat templates ---------------------------------------------------- */
 
 #include "test_engine_grammar_golden.inc"
@@ -1845,6 +1964,7 @@ int main()
 	test_schema_review_regressions();
 	test_constraint_and_tool_review_regressions();
 	test_round2_regressions();
+	test_round3_regressions();
 	test_tool_chat_templates();
 	test_chat_template_review_fixes();
 	test_chat_template_token_merging();

@@ -720,33 +720,44 @@ int GrammarBuilder::finish(uint32_t root, Grammar &out, std::string *err) const
 		for (uint32_t u : union_rules_)
 			if (u < nr)
 				is_union[u] = 1u;
-		auto entry_fan = [&](uint32_t b) {
-			/* Follow rules whose only alternative is a single reference ($ref wrappers). */
-			for (int hops = 0; hops < 64 && !is_union[b]; hops++) {
-				if (out.alt_begin[b + 1u] - out.alt_begin[b] != 1u)
-					break;
-				const uint32_t p = out.alt_starts[out.alt_begin[b]];
-				if (out.elems[p].kind != GElemKind::Ref || out.elems[p + 1u].kind != GElemKind::End)
-					break;
-				b = out.elems[p].arg;
-			}
-			uint64_t f = rule_fan[b];
-			if (is_union[b])
+		/* Union sums are memoized; union-in-union nesting at entry positions is acyclic (no left recursion). */
+		std::vector<uint64_t> usum(nr, UINT64_MAX);
+		auto union_sum = [&](auto &&self, uint32_t u, int depth) -> uint64_t {
+			if (usum[u] != UINT64_MAX)
+				return usum[u];
+			if (depth > 64)
+				return kSat;
+			/* A branch's entry fan-out: its own rule positions (after $ref wrappers), or a nested union's sum. */
+			auto entry_fan = [&](uint32_t b) {
+				for (int hops = 0; hops < 64 && !is_union[b]; hops++) {
+					if (out.alt_begin[b + 1u] - out.alt_begin[b] != 1u)
+						break;
+					const uint32_t p = out.alt_starts[out.alt_begin[b]];
+					if (out.elems[p].kind != GElemKind::Ref || out.elems[p + 1u].kind != GElemKind::End)
+						break;
+					b = out.elems[p].arg;
+				}
+				if (is_union[b])
+					return self(self, b, depth + 1);
+				uint64_t f = rule_fan[b];
+				for (uint32_t a = out.alt_begin[b]; a < out.alt_begin[b + 1u]; a++)
+					for (uint32_t p = out.alt_starts[a]; out.elems[p].kind != GElemKind::End; p++)
+						f = std::max(f, pos_fan[p]);
 				return f;
-			for (uint32_t a = out.alt_begin[b]; a < out.alt_begin[b + 1u]; a++)
-				for (uint32_t p = out.alt_starts[a]; out.elems[p].kind != GElemKind::End; p++)
-					f = std::max(f, pos_fan[p]);
-			return f;
-		};
-		for (uint32_t u : union_rules_) {
-			if (u >= nr)
-				continue;
+			};
 			uint64_t sum = 0u;
 			for (uint32_t a = out.alt_begin[u]; a < out.alt_begin[u + 1u]; a++) {
 				const uint32_t p = out.alt_starts[a];
 				const bool single_ref = out.elems[p].kind == GElemKind::Ref && out.elems[p + 1u].kind == GElemKind::End;
 				sum = sat_add(sum, single_ref ? entry_fan(out.elems[p].arg) : pos_fan[p]);
 			}
+			usum[u] = sum;
+			return sum;
+		};
+		for (uint32_t u : union_rules_) {
+			if (u >= nr)
+				continue;
+			const uint64_t sum = union_sum(union_sum, u, 0);
 			if (sum > kMaxTopsPerState) {
 				set_err(err, "grammar is too ambiguous: anyOf branches can need up to " + std::to_string(sum) +
 						     " parse states per step together (limit " + std::to_string(kMaxTopsPerState) +
@@ -1622,8 +1633,14 @@ bool json_value_has_type(const JsonValue &v, const std::vector<std::string> &typ
 
 int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable)
 {
+	if (auto it = merge_memo_.find(&schema); it != merge_memo_.end()) {
+		merged = it->second; /* shared definitions merge once */
+		return 0;
+	}
 	if (merge_depth_ >= 32u)
 		return fail(-EINVAL, "cyclic or too deeply nested 'allOf'/'$ref'");
+	if (++merge_count_ > 4096u)
+		return fail(-ENOTSUP, "JSON schema too complex: more than 4096 'allOf'/'$ref' merges");
 	struct DepthGuard {
 		uint32_t &d;
 		explicit DepthGuard(uint32_t &x) : d(x) { d++; }
@@ -1813,6 +1830,7 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 			return unsat("'allOf' const/enum has no value of the merged 'type'");
 	}
 	merged = m.get();
+	merge_memo_.emplace(&schema, merged);
 	owned_.push_back(std::move(m));
 	return 0;
 }
@@ -2254,8 +2272,14 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 		kv[i].push_back(GrammarBuilder::ref(vr));
 	}
 
-	/* first[i]/rest[i]: properties i..n-1 with nothing / something emitted before (-1 = epsilon). */
-	int64_t first_next = -1, rest_next = -1;
+	/*
+	 * first[i]: properties i..n-1 with nothing emitted yet; rest[i]: something emitted before.
+	 *   rest[i]   ::= eps (no required key left) | sep choose[i]
+	 *   choose[i] ::= kv[i] rest[i+1] | choose[i+1]   (second alternative only when key i is optional)
+	 * One separator serves every remaining key, so the state after a value holds a few
+	 * separator states instead of three per remaining optional key. (-1 = epsilon / none.)
+	 */
+	int64_t first_next = -1, rest_next = -1, choose_next = -1;
 	if (allow_addl) {
 		uint32_t av = 0u;
 		if (addl_schema) {
@@ -2278,30 +2302,40 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 		GrammarBuilder::append(s, kva);
 		s.push_back(GrammarBuilder::ref(a_rest));
 		b_.add_alt(a_rest, std::move(s));
+		const uint32_t choose_addl = b_.add_rule();
+		GrammarBuilder::Seq ca = kva;
+		ca.push_back(GrammarBuilder::ref(a_rest));
+		b_.add_alt(choose_addl, std::move(ca));
 		const uint32_t a_first = b_.add_rule();
 		b_.add_alt(a_first, {});
 		GrammarBuilder::Seq f = kva;
 		f.push_back(GrammarBuilder::ref(a_rest));
 		b_.add_alt(a_first, std::move(f));
-		first_next = a_first;
-		rest_next  = a_rest;
+		first_next  = a_first;
+		rest_next   = a_rest;
+		choose_next = choose_addl;
 	}
 	auto push_opt_ref = [](GrammarBuilder::Seq &s, int64_t r) {
 		if (r >= 0)
 			s.push_back(GrammarBuilder::ref(static_cast<uint32_t>(r)));
 	};
+	std::vector<uint8_t> opt_tail(keys.size() + 1u, 1u); /* no required key in [i, n) */
+	for (size_t ii = keys.size(); ii-- > 0;)
+		opt_tail[ii] = opt_tail[ii + 1u] && std::find(required.begin(), required.end(), *keys[ii]) == required.end();
 	for (size_t ii = keys.size(); ii-- > 0;) {
 		const bool req = std::find(required.begin(), required.end(), *keys[ii]) != required.end();
+		const uint32_t choose = b_.add_rule();
+		GrammarBuilder::Seq cs = kv[ii];
+		push_opt_ref(cs, rest_next);
+		b_.add_alt(choose, std::move(cs));
+		if (!req && choose_next >= 0)
+			b_.add_alt(choose, {GrammarBuilder::ref(static_cast<uint32_t>(choose_next))});
 		const uint32_t rest = b_.add_rule();
+		if (opt_tail[ii])
+			b_.add_alt(rest, {});
 		GrammarBuilder::Seq rs = sep;
-		GrammarBuilder::append(rs, kv[ii]);
-		push_opt_ref(rs, rest_next);
+		rs.push_back(GrammarBuilder::ref(choose));
 		b_.add_alt(rest, std::move(rs));
-		if (!req) {
-			GrammarBuilder::Seq skip;
-			push_opt_ref(skip, rest_next);
-			b_.add_alt(rest, std::move(skip));
-		}
 		const uint32_t first = b_.add_rule();
 		GrammarBuilder::Seq fs = kv[ii];
 		push_opt_ref(fs, rest_next);
@@ -2311,8 +2345,9 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 			push_opt_ref(skip, first_next);
 			b_.add_alt(first, std::move(skip));
 		}
-		first_next = first;
-		rest_next  = rest;
+		first_next  = first;
+		rest_next   = rest;
+		choose_next = choose;
 	}
 	out.push_back(b_.byte('{'));
 	out.push_back(ws);

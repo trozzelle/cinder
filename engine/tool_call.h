@@ -96,11 +96,14 @@ private:
 	bool                             saw_call_        = false;
 	bool                             holding_ws_      = true; /* before the first text and after each call */
 	bool                             leading_ws_only_ = true;
+	size_t                           skipped_close_   = std::string::npos; /* first closing tag read as value text */
 
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
-	bool parse_block(const std::string &open, const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	bool parse_block(const std::string &open, const std::string &body, std::vector<ParsedToolCall> &out_calls,
+			 bool *clean = nullptr) const;
 	bool parse_hermes(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
-	bool parse_qwen_xml(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	/* clean (optional) is cleared when a parameter value was never closed. */
+	bool parse_qwen_xml(const std::string &body, std::vector<ParsedToolCall> &out_calls, bool *clean = nullptr) const;
 	bool parse_llama3(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
 	/* Qwen XML: is the parameter typed as JSON (non-string), so its value ends outside JSON strings? */
 	bool param_json_typed(const ToolFunction *fn, const std::string &key) const;
