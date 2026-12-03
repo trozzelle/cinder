@@ -132,6 +132,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/backend_metal.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_ops.o \
+	$(ENGINE_OBJ_DIR)/hip_quant_exl3.o \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
 	$(ENGINE_OBJ_DIR)/scheduler.o \
 	$(ENGINE_OBJ_DIR)/scheduler_exec.o
@@ -240,31 +241,31 @@ test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_METAL_EMBED) $(ENGINE_OBJ_
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_kv_pool.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
 		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
+		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_kv_pool
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer \
 		tests/mock_hip.c -o build/asan/test_mock_hip.dylib
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_hip_mock.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/json.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp \
+		-Isrc -Iengine tests/test_engine_hip_mock.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/json.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_hip_mock
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine -DCINDER_BATCH_TEST_CPU_ONLY=1 tests/test_engine_batch.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
 		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
+		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_batch
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_parity.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
 		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
+		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_parity
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-Isrc -Iengine tests/test_engine_serve.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
 		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp engine/server.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
+		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp engine/server.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/backend_metal.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_serve
 	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
@@ -776,7 +777,11 @@ $(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/backend.h engi
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_exl3.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/hip_quant_exl3.o: engine/hip_quant_exl3.cpp engine/hip_quant_exl3.h engine/hip_quant_ops.h engine/quant_exl3.h engine/quant_format.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -910,10 +915,10 @@ build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
 	@echo "Built $@"
 
-build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
+build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp \
-		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/backend_hip.o \
+		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_hip.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"

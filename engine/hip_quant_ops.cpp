@@ -3,10 +3,13 @@
  *
  * Built-in HIP quantization format handlers (WeightFormat::GgmlBlock,
  * native zero-copy 3-plane WeightFormat::MlxAffine, and native zero-copy
- * 2-plane WeightFormat::Fp8Block2D) and HipQuantRegistry.
+ * 2-plane WeightFormat::Fp8Block2D) and HipQuantRegistry, which also owns the
+ * WeightFormat::Exl3 handler implemented in hip_quant_exl3.cpp.
  */
 
 #include "hip_quant_ops.h"
+
+#include "hip_quant_exl3.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -1933,6 +1936,7 @@ struct HipQuantRegistry::Impl {
 	GgmlHipState      ggml_state;
 	MlxHipState       mlx_state;
 	Fp8HipState       fp8_state;
+	Exl3HipState      exl3_state;
 	HipQuantDeviceOps dev_ops{};
 	bool              has_dev_ops = false;
 
@@ -1948,6 +1952,7 @@ struct HipQuantRegistry::Impl {
 		entries[count++] = Entry{kGgmlHipOps, &ggml_state};
 		entries[count++] = Entry{kMlxHipOps,  &mlx_state};
 		entries[count++] = Entry{kFp8HipOps,  &fp8_state};
+		entries[count++] = Entry{exl3_hip_ops(), &exl3_state};
 	}
 
 	const Entry *lookup(WeightFormat fmt) const
