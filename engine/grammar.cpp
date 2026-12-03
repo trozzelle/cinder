@@ -11,8 +11,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -1337,11 +1337,13 @@ void GrammarMatcher::fill_token_mask(const TokenTrie &trie,
 
 namespace {
 
-constexpr uint32_t kUnicodeMax       = 0x10FFFFu;
-constexpr uint32_t kSurrogateLo      = 0xD800u;
-constexpr uint32_t kSurrogateHi      = 0xDFFFu;
-constexpr uint32_t kRegexMaxDepth    = 64u;
-constexpr uint32_t kRegexRepeatInf   = 0xFFFFFFFFu;
+constexpr uint32_t kUnicodeMax           = 0x10FFFFu;
+constexpr uint32_t kSurrogateLo          = 0xD800u;
+constexpr uint32_t kSurrogateHi          = 0xDFFFu;
+constexpr uint32_t kRegexMaxDepth        = 64u;
+constexpr uint32_t kRegexRepeatInf       = 0xFFFFFFFFu;
+constexpr size_t   kMaxRegexPatternBytes = 4096u;
+constexpr size_t   kMaxRegexAstNodes     = 2048u;
 
 struct CpRange {
 	uint32_t lo;
@@ -1528,9 +1530,13 @@ public:
 
 	int parse(uint32_t &root)
 	{
+		if (pat_.size() > kMaxRegexPatternBytes)
+			return fail(-E2BIG, "regex pattern exceeds length limit of " + std::to_string(kMaxRegexPatternBytes) + " bytes");
 		int rc = parse_alt(root, 0u);
 		if (rc != 0)
 			return rc;
+		if (ast_overflow_)
+			return fail(-E2BIG, "regex AST exceeds node limit of " + std::to_string(kMaxRegexAstNodes));
 		if (pos_ != pat_.size())
 			return fail(-EINVAL, "unexpected ')' in regex pattern");
 		return 0;
@@ -1544,6 +1550,7 @@ private:
 	size_t              pos_ = 0u;
 	uint32_t            max_repeat_ = 256u;
 	std::vector<RxNode> nodes_;
+	bool                ast_overflow_ = false;
 	std::string         err_;
 
 	int fail(int rc, const std::string &msg)
@@ -1555,6 +1562,10 @@ private:
 
 	uint32_t add(RxNode n)
 	{
+		if (nodes_.size() >= kMaxRegexAstNodes) {
+			ast_overflow_ = true;
+			return 0u;
+		}
 		nodes_.push_back(std::move(n));
 		return static_cast<uint32_t>(nodes_.size() - 1u);
 	}
@@ -1627,12 +1638,16 @@ private:
 					const int d = hex_val(pat_[pos_++]);
 					if (d < 0)
 						return fail(-EINVAL, "invalid \\u{...} escape in regex pattern");
-					if (++digits > 6u)
+					if (++digits > 16u)
+						return fail(-EINVAL, "\\u{...} escape exceeds maximum hex digit count");
+					if (v > (kUnicodeMax >> 4))
 						return fail(-EINVAL, "\\u{...} code point out of range");
 					v = (v << 4) | static_cast<uint32_t>(d);
+					if (v > kUnicodeMax)
+						return fail(-EINVAL, "\\u{...} code point out of range");
 				}
 				if (digits == 0u || pos_ >= pat_.size() || pat_[pos_] != '}' ||
-				    v > kUnicodeMax || (v >= kSurrogateLo && v <= kSurrogateHi))
+				    (v >= kSurrogateLo && v <= kSurrogateHi))
 					return fail(-EINVAL, "invalid \\u{...} escape in regex pattern");
 				pos_++;
 				cp_out = v;
@@ -1786,6 +1801,8 @@ private:
 			int rc = parse_seq(s, depth);
 			if (rc != 0)
 				return rc;
+			if (ast_overflow_)
+				return fail(-E2BIG, "regex AST exceeds node limit of " + std::to_string(kMaxRegexAstNodes));
 			branches.push_back(s);
 			if (pos_ < pat_.size() && pat_[pos_] == '|') {
 				pos_++;
@@ -1927,6 +1944,8 @@ private:
 				}
 			}
 			items.push_back(atom);
+			if (ast_overflow_)
+				return fail(-E2BIG, "regex AST exceeds node limit of " + std::to_string(kMaxRegexAstNodes));
 		}
 		if (items.empty()) {
 			RxNode e;
@@ -2024,16 +2043,41 @@ int compile_regex_to_dfa(std::string_view pattern, const RegexCompileOptions &op
 	}
 	const auto &nodes = parser.nodes();
 
-	/* Build alphabet equivalence classes (minterms) across all CharSet nodes. */
+	/* Build alphabet equivalence classes (minterms) across reachable CharSet nodes only. */
 	std::vector<uint32_t> bounds = {0u, kSurrogateLo, kSurrogateHi + 1u, kUnicodeMax + 1u};
 	std::vector<uint32_t> cs_nodes;
-	for (uint32_t i = 0; i < nodes.size(); i++) {
-		if (nodes[i].kind != RxKind::CharSet)
-			continue;
-		cs_nodes.push_back(i);
-		for (const CpRange &r : nodes[i].cs) {
-			bounds.push_back(r.lo);
-			bounds.push_back(r.hi + 1u);
+	{
+		const size_t max_cs = static_cast<size_t>(opts.max_nfa_states) / 2u;
+		std::vector<uint8_t> seen(nodes.size(), 0u);
+		std::vector<uint32_t> work{root};
+		seen[root] = 1u;
+		while (!work.empty()) {
+			const uint32_t nid = work.back();
+			work.pop_back();
+			const RxNode &n = nodes[nid];
+			if (n.kind == RxKind::CharSet) {
+				if (cs_nodes.size() >= max_cs) {
+					set_err(err, "regex NFA exceeds state limit of " + std::to_string(opts.max_nfa_states));
+					return -E2BIG;
+				}
+				cs_nodes.push_back(nid);
+				for (const CpRange &r : n.cs) {
+					bounds.push_back(r.lo);
+					bounds.push_back(r.hi + 1u);
+				}
+			} else if (n.kind == RxKind::Concat || n.kind == RxKind::Alt) {
+				for (uint32_t k : n.kids) {
+					if (!seen[k]) {
+						seen[k] = 1u;
+						work.push_back(k);
+					}
+				}
+			} else if (n.kind == RxKind::Repeat) {
+				if (!seen[n.child]) {
+					seen[n.child] = 1u;
+					work.push_back(n.child);
+				}
+			}
 		}
 	}
 	std::sort(bounds.begin(), bounds.end());
@@ -2305,6 +2349,11 @@ int compile_regex_to_dfa(std::string_view pattern, const RegexCompileOptions &op
 	std::vector<std::vector<int>> raw_trans;
 	std::vector<uint8_t> raw_accept;
 
+	if (opts.max_dfa_states == 0u) {
+		set_err(err, "regex DFA exceeds state limit of 0");
+		return -E2BIG;
+	}
+
 	BitVec init_seed(n_words, 0u);
 	set_bit(init_seed, nfa_start);
 	BitVec s0 = eps_closure(std::move(init_seed), true, false);
@@ -2381,7 +2430,11 @@ int intersect_dfa_length(const RegexDfa &src, int64_t min_len, int64_t max_len, 
 		raw_accept.push_back(acc ? 1u : 0u);
 		return id;
 	};
-	add_state(0, 0);
+	if (add_state(0, 0) == -2) {
+		set_err(err, "regex pattern combined with minLength/maxLength exceeds DFA state limit of " +
+				     std::to_string(max_states));
+		return -E2BIG;
+	}
 	for (size_t qi = 0u; qi < states.size(); qi++) {
 		const PKey cur = states[qi];
 		if (max_len >= 0 && cur.len >= max_len)
@@ -2910,11 +2963,10 @@ int json_number_to_decimal(const JsonValue &v, DecimalBound &out, uint32_t max_f
 	const bool neg = d < 0.0;
 	const double ad = std::fabs(d);
 	char buf[48];
-	for (int prec = 1; prec <= 17; prec++) {
-		std::snprintf(buf, sizeof(buf), "%.*e", prec - 1, ad);
-		if (std::strtod(buf, nullptr) == ad)
-			break;
-	}
+	const auto [end_ptr, ec] = std::to_chars(buf, buf + sizeof(buf) - 1u, ad, std::chars_format::scientific);
+	if (ec != std::errc{})
+		return -ENOTSUP;
+	*end_ptr = '\0';
 	const char *p = buf;
 	std::string digits;
 	while (*p && *p != 'e' && *p != 'E') {
@@ -2922,7 +2974,15 @@ int json_number_to_decimal(const JsonValue &v, DecimalBound &out, uint32_t max_f
 			digits.push_back(*p);
 		p++;
 	}
-	const int exp10 = (*p == 'e' || *p == 'E') ? std::atoi(p + 1) : 0;
+	int exp10 = 0;
+	if (*p == 'e' || *p == 'E') {
+		const char *ep = p + 1;
+		if (*ep == '+')
+			ep++;
+		const auto [eend, eec] = std::from_chars(ep, end_ptr, exp10);
+		if (eec != std::errc{} || eend != end_ptr)
+			return -ENOTSUP;
+	}
 	while (digits.size() > 1u && digits.back() == '0')
 		digits.pop_back();
 	std::string ip_str, frac_str;
@@ -3241,7 +3301,9 @@ uint32_t opt_zero_frac_rule(GrammarBuilder &b)
 /*
  * Build modulo-d integer-tail DFA states mod_rules[0..d-1] where state r
  * accepts digits [0-9] transitioning to (r*10+digit)%d and can stop via end_rules[r]
- * (UINT32_MAX means cannot stop at remainder r).
+ * (UINT32_MAX means cannot stop at remainder r). Unbounded multipleOf uses this
+ * cyclic modulo-d DFA and therefore permits arbitrary integer digit lengths,
+ * unlike range-bounded paths which enforce explicit digit bounds.
  */
 std::vector<uint32_t> build_int_mod_dfa(GrammarBuilder &b, uint32_t d, const std::vector<uint32_t> &end_rules,
 					const std::vector<uint8_t> &can_accept_bare)
@@ -3267,13 +3329,14 @@ std::vector<uint32_t> build_int_mod_dfa(GrammarBuilder &b, uint32_t d, const std
 
 /*
  * Build fractional digit remainder DFA after '.' for multipleOf = p / 10^s (s > 0).
- *   frac_entry[r_int]         = rule for digits after '.' starting from integer remainder r_int (0..p_int-1),
- *                               or UINT32_MAX if no valid fractional suffix exists.
- *   frac_nonzero_entry_zero   = rule for digits after '.' starting from r_int == 0 requiring >= 1 non-zero digit
- *                               (used for '-0.<frac>' so '-0.0' is excluded), or UINT32_MAX if dead.
+ *   frac_entry[r_int]       = rule for digits after '.' starting from integer remainder r_int (0..p_int-1),
+ *                             or UINT32_MAX if no valid fractional suffix exists.
+ *   frac_nonzero_zero       = optional out-parameter; when non-null, receives a rule for digits after '.'
+ *                             starting from r_int == 0 requiring >= 1 non-zero digit (used for '-0.<frac>'
+ *                             so '-0.0' is excluded), or UINT32_MAX if dead.
  */
 void build_frac_mod_dfa(GrammarBuilder &b, uint32_t p, uint32_t s, uint32_t p_int,
-			std::vector<uint32_t> &frac_entry, uint32_t &frac_nonzero_zero)
+			std::vector<uint32_t> &frac_entry, uint32_t *frac_nonzero_zero = nullptr)
 {
 	static constexpr uint32_t kDead = UINT32_MAX;
 	std::vector<uint64_t> pow10(s + 1u, 1u);
@@ -3314,6 +3377,9 @@ void build_frac_mod_dfa(GrammarBuilder &b, uint32_t p, uint32_t s, uint32_t p_in
 	for (uint32_t r = 0u; r < p_int; r++)
 		frac_entry[r] = st[0][r % p];
 
+	if (!frac_nonzero_zero)
+		return;
+
 	/* Non-zero variant starting from r = 0 (tracks nz_seen in {0, 1} for -0.<frac>). */
 	std::vector<uint32_t> nz_next(p, kDead); /* at k == s, nz_seen == 0 is dead */
 	for (uint32_t k = s; k-- > 0u && !b.over_budget();) {
@@ -3336,7 +3402,7 @@ void build_frac_mod_dfa(GrammarBuilder &b, uint32_t p, uint32_t s, uint32_t p_in
 		}
 		nz_next = std::move(nz_cur);
 	}
-	frac_nonzero_zero = nz_next[0];
+	*frac_nonzero_zero = nz_next[0];
 }
 
 /*
@@ -4550,7 +4616,7 @@ int JsonSchemaCompiler::compile_number(const JsonValue &schema, GrammarBuilder::
 			bare[0]      = 0u; /* opt_zero_frac_rule already includes empty alt */
 		} else {
 			std::vector<uint32_t> fentry;
-			build_frac_mod_dfa(b_, mo_p, mo_s, p_int, fentry, frac_nz_zero);
+			build_frac_mod_dfa(b_, mo_p, mo_s, p_int, fentry, &frac_nz_zero);
 			for (uint32_t r = 0u; r < p_int; r++) {
 				if (fentry[r] != UINT32_MAX) {
 					const uint32_t dr = b_.add_rule();
@@ -4647,13 +4713,12 @@ int JsonSchemaCompiler::compile_number(const JsonValue &schema, GrammarBuilder::
 	std::vector<uint32_t> dot_rules(p_int, UINT32_MAX);
 	std::vector<uint8_t> bare(p_int, 0u);
 	bare[0] = 1u;
-	uint32_t frac_nz_zero = UINT32_MAX;
 	if (mo_s == 0u) {
 		dot_rules[0] = opt_zero_frac_rule(b_);
 		bare[0]      = 0u;
 	} else {
 		std::vector<uint32_t> fentry;
-		build_frac_mod_dfa(b_, mo_p, mo_s, p_int, fentry, frac_nz_zero);
+		build_frac_mod_dfa(b_, mo_p, mo_s, p_int, fentry);
 		for (uint32_t r = 0u; r < p_int; r++) {
 			if (fentry[r] != UINT32_MAX) {
 				const uint32_t dr = b_.add_rule();

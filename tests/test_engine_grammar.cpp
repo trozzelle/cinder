@@ -2043,7 +2043,7 @@ void test_mask_latency_bench()
 	std::printf("[PASS] mask_latency_bench\n");
 }
 
-/* ---- PR B1: regex pattern, fractional number bounds, multipleOf -------- */
+/* ---- Regex pattern, fractional number bounds, multipleOf --------------- */
 
 void test_regex_patterns()
 {
@@ -2141,6 +2141,23 @@ void test_regex_patterns()
 		      !full_match(iso_date, R"("2026-12-32")"),
 	      "ISO date regex");
 
+	/* Unicode \u{...} with leading zeros (e.g., \u{0000041} -> 'A') and orphaned {0} subtree pruning. */
+	auto u_leadz = schema_grammar(R"({"type":"string","pattern":"^\\u{0000041}\\u{000000000001F600}$"})");
+	CHECK(u_leadz && exact_match(u_leadz, "\"A\xF0\x9F\x98\x80\"") && !full_match(u_leadz, R"("B")"),
+	      "\\u{...} accepts leading zeros within Unicode scalar range");
+	{
+		/* Orphaned {0} subtree with >256 CharSets must not trip reachable CharSet/NFA cap. */
+		std::string dead_sub = "^(?:" + std::string(300, 'x') + "){0}ok$";
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = dead_sub;
+		Grammar g;
+		std::string e;
+		CHECK(build_json_schema_grammar(s, g, &e) == 0 && exact_match(std::make_shared<Grammar>(g), R"("ok")") &&
+			      !full_match(std::make_shared<Grammar>(g), R"("xok")"),
+		      "unreachable {0} subtree does not count against NFA/minterm caps: " + e);
+	}
+
 	/* 4. Raw-byte mode (json_string = false, reused by XML parameter schemas). */
 	{
 		GrammarBuilder b;
@@ -2206,10 +2223,37 @@ void test_regex_patterns()
 	CHECK(schema_grammar(R"({"type":"string","pattern":"[ab]*a[ab]{4}","minLength":1,"maxLength":50})", &rc) == nullptr &&
 		      rc == -E2BIG,
 	      "pattern + length product DFA cap returns -E2BIG");
+	/* Adversarial oversized pattern bytes, AST node count, and reachable CharSet count fail fast with -E2BIG. */
+	{
+		const std::vector<std::string> big_pats = {
+			std::string(5000, 'a'),        /* > 4096 bytes */
+			std::string(2100, '|'),        /* > 2048 AST nodes */
+			std::string(300, 'a'),         /* > 256 reachable CharSet nodes (> max_nfa_states/2) */
+		};
+		for (const std::string &bp : big_pats) {
+			JsonValue s = JsonValue::make_object();
+			s["type"]    = "string";
+			s["pattern"] = bp;
+			Grammar g;
+			std::string e;
+			const int r = build_json_schema_grammar(s, g, &e);
+			CHECK(r == -E2BIG && !e.empty(), "oversized pattern/AST must return -E2BIG, got " + std::to_string(r));
+		}
+	}
+	/* max_dfa_states == 0 returns -E2BIG on initial state. */
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.max_dfa_states = 0u;
+		uint32_t rule = 0u;
+		std::string e;
+		CHECK(compile_regex_rule(b, "^a$", ro, rule, &e) == -E2BIG && !e.empty(),
+		      "max_dfa_states == 0 must return -E2BIG");
+	}
 
 	/* 8. Syntax errors and unsatisfiable patterns -> -EINVAL. */
 	for (const char *pat : {"(abc", "abc)", "[abc", "[z-a]", "a{5,2}", "a**", "*abc", "^*", "abc\\", "\\x1", "\\u123",
-				"a^b", "a$b", "[]", "[\\d-a]"}) {
+				"\\u{110000}", "\\u{00000000000000001}", "a^b", "a$b", "[]", "[\\d-a]"}) {
 		JsonValue s = JsonValue::make_object();
 		s["type"]    = "string";
 		s["pattern"] = pat;
@@ -2453,7 +2497,7 @@ void test_multiple_of()
 	std::printf("[PASS] multiple_of\n");
 }
 
-void test_b1_token_mask_fuzz()
+void test_regex_numeric_token_mask_fuzz()
 {
 	std::mt19937 rng(20261203u);
 	SynthVocab v = make_vocab(rng, 2500u);
@@ -2467,20 +2511,20 @@ void test_b1_token_mask_fuzz()
 		"step":{"type":"integer","minimum":0,"maximum":100,"multipleOf":5},
 		"price":{"type":"number","multipleOf":0.25}},
 		"required":["code","note","ratio","temp","step","price"]})");
-	CHECK(g_pat != nullptr, "combined B1 schema compiles");
+	CHECK(g_pat != nullptr, "combined regex/numeric schema compiles");
 
 	auto g_mo_neg = schema_grammar(R"({"type":"object","properties":{
 		"a":{"type":"number","exclusiveMinimum":0.25,"exclusiveMaximum":0.251},
 		"b":{"type":"number","multipleOf":1.5},
 		"c":{"type":"string","pattern":"^a\"b\\\\c\\n[a-z]+$"}},
 		"required":["a","b","c"]})");
-	CHECK(g_mo_neg != nullptr, "combined B1 edge schema compiles");
+	CHECK(g_mo_neg != nullptr, "combined regex/numeric edge schema compiles");
 
 	for (uint32_t seed = 1; seed <= 12; seed++) {
-		walk_and_compare("b1_combined", g_pat, v, trie, 700u + seed, 60, true);
-		walk_and_compare("b1_edges", g_mo_neg, v, trie, 800u + seed, 60, true);
+		walk_and_compare("regex_numeric_combined", g_pat, v, trie, 700u + seed, 60, true);
+		walk_and_compare("regex_numeric_edges", g_mo_neg, v, trie, 800u + seed, 60, true);
 	}
-	std::printf("[PASS] b1_token_mask_fuzz\n");
+	std::printf("[PASS] regex_numeric_token_mask_fuzz\n");
 }
 
 } /* namespace */
@@ -2509,7 +2553,7 @@ int main()
 	test_regex_patterns();
 	test_fractional_number_bounds();
 	test_multiple_of();
-	test_b1_token_mask_fuzz();
+	test_regex_numeric_token_mask_fuzz();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);

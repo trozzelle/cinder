@@ -404,6 +404,7 @@ private:
  * json_string == true emits a valid JSON string body (without outer quotes),
  * translating ", \, and control bytes < 0x20 into JSON escape sequences;
  * json_string == false emits raw UTF-8/ASCII bytes (reused by raw XML schemas).
+ * Note: '.' matches any valid Unicode scalar value except '\n' (U+000A).
  */
 struct RegexCompileOptions {
 	bool     json_string    = true;
