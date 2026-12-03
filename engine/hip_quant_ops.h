@@ -249,6 +249,15 @@ struct HipQuantOps {
 					       uint32_t exp_start,
 					       float beta,
 					       float linear_beta) = nullptr;
+
+	/*
+	 * Optional per-layer veto for the grouped SiTU MoE path (nullable). Called only after
+	 * format checks pass; return false when this layer's expert weights cannot be served by
+	 * launch_moe_grouped_gate_up_situ / launch_moe_grouped_down.
+	 */
+	bool (*supports_grouped_moe_situ_layer)(const void *state,
+						const HipExpertWeight &gate_up,
+						const HipExpertWeight &down) = nullptr;
 };
 
 class HipQuantRegistry {

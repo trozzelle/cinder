@@ -2155,12 +2155,12 @@ bool HipQuantRegistry::supports_grouped_moe_situ_layer(const HipExpertWeight &ga
 {
 	if (gate_up.format != down.format)
 		return false;
-	if (!supports_grouped_moe_situ(gate_up.format))
-		return false;
 	const auto *e = impl_->lookup(gate_up.format);
-	if (!e->ops.supports_grouped_moe_layer)
+	if (!e || !e->ops.launch_moe_grouped_gate_up_situ || !e->ops.launch_moe_grouped_down)
+		return false;
+	if (!e->ops.supports_grouped_moe_situ_layer)
 		return true;
-	return e->ops.supports_grouped_moe_layer(e->state, gate_up, gate_up, true, down);
+	return e->ops.supports_grouped_moe_situ_layer(e->state, gate_up, down);
 }
 
 int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,

@@ -89,6 +89,18 @@ uint32_t inkling2_core_blocks(const ModelConfig &cfg);
 uint32_t inkling2_bank_blocks(const ModelConfig &cfg);
 uint32_t inkling2_max_blocks(const ModelConfig &cfg);
 
+/*
+ * Exact expected (nb, n_bank, has_prelude_x, has_bank) for a boundary packet
+ * written immediately before `visit_idx` (in [0, n_visits]). Returns 0 on
+ * success, or -EINVAL when `cfg` or `visit_idx` is invalid.
+ */
+int inkling2_expected_boundary_shape(const ModelConfig &cfg,
+				     uint32_t visit_idx,
+				     uint32_t &nb_out,
+				     uint32_t &n_bank_out,
+				     bool &has_prelude_x_out,
+				     bool &has_bank_out);
+
 /* Exact number of [n_tokens, d_model] tensors carried in one boundary packet. */
 inline size_t inkling2_boundary_tensor_count(uint32_t nb,
 					     uint32_t n_bank,

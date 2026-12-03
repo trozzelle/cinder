@@ -14,6 +14,7 @@
 #include "cinder_metal.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
+#include "hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "inkling2_synth.h"
 #include "model_config.h"
@@ -957,6 +958,132 @@ void test_layer_split_segments_and_boundary_bytes()
 	      "zero tokens returns 0");
 	CHECK(inkling2_boundary_state_bytes(1u, 64u, 1u, 2u, false, false, true) == 0u,
 	      "n_bank > 0 without has_bank returns 0");
+	CHECK(inkling2_boundary_state_bytes(UINT32_MAX, UINT32_MAX, 1u, 0u, false, false, true) == 0u,
+	      "overflow n_tokens * d_model returns 0");
+	CHECK(inkling2_boundary_state_bytes(UINT32_MAX, 65536u, UINT32_MAX, 0u, true, false, true) == 0u,
+	      "overflow tensor count returns 0");
+
+	/* loop_passes == 1: 2 segments even when split mid-core, no prelude_x/bank overhead */
+	ModelConfig pass1 = cfg;
+	pass1.inkling2.loop_passes = 1u;
+	CHECK(inkling2_plan_layer_split_segments(pass1, kLoopStart + 1u, segs) == 0 &&
+	      segs.size() == 2u && segs[0].visit_start == 0u && segs[0].visit_end == 3u &&
+	      segs[1].visit_start == 3u && segs[1].visit_end == 6u,
+	      "loop_passes == 1 produces 2 segments even mid-core");
+	const size_t pass1_bytes = inkling2_boundary_state_bytes(pass1, 1u, true);
+	CHECK(pass1_bytes == sizeof(Inkling2BoundaryHeader) + (1u + inkling2_max_blocks(pass1)) * kD * 4u,
+	      "loop_passes == 1 carries no prelude_x or bank");
+	{
+		uint32_t nb = 99u, n_bank = 99u;
+		bool hp = true, hb = true;
+		CHECK(inkling2_expected_boundary_shape(pass1, 3u, nb, n_bank, hp, hb) == 0 &&
+		      nb == 2u && n_bank == 0u && !hp && !hb,
+		      "loop_passes == 1 expected shape has no prelude_x/bank");
+	}
+
+	/* Invalid loop configs rejected by both planner and byte sizer */
+	{
+		ModelConfig bad = cfg;
+		bad.n_layers = 0u;
+		CHECK(inkling2_plan_layer_split_segments(bad, 1u, segs) == -EINVAL &&
+		      inkling2_boundary_state_bytes(bad, 1u, true) == 0u, "n_layers == 0 rejected");
+
+		bad = cfg;
+		bad.inkling2.loop_passes = 0u;
+		CHECK(inkling2_plan_layer_split_segments(bad, 2u, segs) == -EINVAL &&
+		      inkling2_boundary_state_bytes(bad, 1u, true) == 0u, "loop_passes == 0 rejected");
+
+		bad = cfg;
+		bad.inkling2.loop_start = 5u;
+		bad.inkling2.loop_end   = 3u;
+		CHECK(inkling2_plan_layer_split_segments(bad, 2u, segs) == -EINVAL &&
+		      inkling2_boundary_state_bytes(bad, 1u, true) == 0u, "loop_start > loop_end rejected");
+
+		bad = cfg;
+		bad.inkling2.loop_end = kLayers + 1u;
+		CHECK(inkling2_plan_layer_split_segments(bad, 2u, segs) == -EINVAL &&
+		      inkling2_boundary_state_bytes(bad, 1u, true) == 0u, "loop_end > n_layers rejected");
+	}
+
+	/* HipQuantRegistry::supports_grouped_moe_situ_layer never falls back to SwiGLU veto */
+	{
+		HipQuantRegistry reg;
+		HipExpertWeight gw{}, dw{};
+		gw.format = WeightFormat::GgmlBlock;
+		dw.format = WeightFormat::GgmlBlock;
+		/* Built-in GGML handler has grouped SwiGLU but no grouped SiTU yet in PR C1 */
+		CHECK(!reg.supports_grouped_moe_situ(WeightFormat::GgmlBlock),
+		      "built-in GGML grouped SiTU defaults to false");
+		CHECK(!reg.supports_grouped_moe_situ_layer(gw, dw),
+		      "supports_grouped_moe_situ_layer returns false when SiTU hook is null");
+
+		static bool swiglu_veto_called = false;
+		static bool situ_veto_called   = false;
+		static bool situ_veto_result   = false;
+		swiglu_veto_called = false;
+		situ_veto_called   = false;
+
+		constexpr WeightFormat kTestFmt = static_cast<WeightFormat>(99u);
+		HipQuantOps custom{};
+		custom.format = kTestFmt;
+		custom.name   = "test-situ";
+		custom.load_functions = [](void *, void *, HipQuantGetFn,
+					   const HipQuantDeviceOps *) { return 0; };
+		custom.reset = [](void *, const HipQuantDeviceOps *) {};
+		custom.validate_bundle = [](const WeightBundle &, uint32_t, uint32_t, bool) {
+			return 0;
+		};
+		custom.launch_embed = [](const void *, const HipQuantLaunchCtx &,
+					 const HipWeight &, void *, void *,
+					 uint32_t, uint32_t, int32_t) { return 0; };
+		custom.launch_matmul = [](const void *, const HipQuantLaunchCtx &,
+					  void *, uint32_t, const HipWeight &,
+					  void *, void *) { return 0; };
+		custom.launch_moe_gate_up = [](const void *, const HipQuantLaunchCtx &,
+					       void *, const HipExpertWeight &,
+					       const HipExpertWeight &, bool, void *, void *,
+					       uint32_t, uint32_t, uint32_t, uint32_t,
+					       uint32_t, uint32_t) { return 0; };
+		custom.launch_moe_down = [](const void *, const HipQuantLaunchCtx &,
+					    void *, const HipExpertWeight &, void *, void *,
+					    void *, uint32_t, uint32_t, uint32_t, uint32_t,
+					    uint32_t, uint32_t) { return 0; };
+		custom.launch_moe_grouped_down = [](const void *, const HipQuantLaunchCtx &,
+						    void *, const HipExpertWeight &, void *,
+						    void *, void *, uint32_t, uint32_t, uint32_t) {
+			return 0;
+		};
+		custom.launch_moe_grouped_gate_up_situ = [](const void *, const HipQuantLaunchCtx &,
+							    void *, const HipExpertWeight &, void *,
+							    void *, void *, void *, uint32_t,
+							    uint32_t, uint32_t, uint32_t, float, float) {
+			return 0;
+		};
+		custom.supports_grouped_moe_layer = [](const void *, const HipExpertWeight &,
+						       const HipExpertWeight &, bool,
+						       const HipExpertWeight &) {
+			swiglu_veto_called = true;
+			return true;
+		};
+		custom.supports_grouped_moe_situ_layer = [](const void *, const HipExpertWeight &,
+							    const HipExpertWeight &) {
+			situ_veto_called = true;
+			return situ_veto_result;
+		};
+		CHECK(reg.register_ops(custom, nullptr) == 0, "register custom grouped SiTU ops");
+		HipExpertWeight egw{}, edw{};
+		egw.format = kTestFmt;
+		edw.format = kTestFmt;
+		situ_veto_result = false;
+		CHECK(!reg.supports_grouped_moe_situ_layer(egw, edw) &&
+		      situ_veto_called && !swiglu_veto_called,
+		      "supports_grouped_moe_situ_layer invokes SiTU veto and returns false");
+		situ_veto_called = false;
+		situ_veto_result = true;
+		CHECK(reg.supports_grouped_moe_situ_layer(egw, edw) &&
+		      situ_veto_called && !swiglu_veto_called,
+		      "supports_grouped_moe_situ_layer invokes SiTU veto and returns true");
+	}
 
 	std::printf("  [PASS] inkling2_plan_layer_split_segments + Inkling2BoundaryHeader sizing\n");
 }
@@ -1143,8 +1270,53 @@ void test_cpu_expert_split_parity()
 		}
 	}
 
+	/* Explicit zero-remote-active expert-split fast path (skipped_visits_out > 0) + route_offset alignment */
+	{
+		auto prim = create_inkling2_cpu_backend();
+		auto sec  = create_inkling2_cpu_backend();
+		ExpertSlice pslice{};
+		pslice.exp_start    = 1u;
+		pslice.exp_end      = kExperts;
+		pslice.experts_only = false;
+		ExpertSlice sslice{};
+		sslice.exp_start    = 0u;
+		sslice.exp_end      = 1u;
+		sslice.experts_only = true;
+		KvPoolConfig kv{};
+		kv.max_seq_len = 64u;
+		kv.max_slots   = 2u;
+		CHECK(prim->load_model(*ref.store, ref.cfg, 0u, kLayers, true, true, pslice) == 0 &&
+		      sec->load_model(*ref.store, ref.cfg, 0u, kLayers, false, false, sslice) == 0 &&
+		      prim->alloc_state_paged(kv) == 0 && sec->alloc_state_paged(kv) == 0,
+		      "load 1/7 expert split for skip-path check");
+
+		/* Misaligned route_offset rejected on both primary and secondary */
+		uint32_t ra = 0u;
+		CHECK(prim->embed_tokens(kSeq.data(), 1u) == 0, "embed for route_offset check");
+		CHECK(prim->run_layer_split_moe_begin_slot(0u, 0u, 0u, 1u, 0u, 1u,
+							   slab.buf(), 0u, 258u, true, &ra) == -EINVAL,
+		      "misaligned route_offset rejected on begin_slot");
+		CHECK(sec->run_moe_experts_from_shared(0u, 1u, slab.buf(), 0u, 258u, 512u, true) == -EINVAL,
+		      "misaligned route_offset rejected on run_moe_experts_from_shared");
+
+		auto ref_skip = create_inkling2_cpu_backend();
+		CHECK(ref_skip->load_model(*ref.store, ref.cfg, 0u, kLayers, true, true) == 0 &&
+		      ref_skip->alloc_state_paged(kv) == 0, "fresh ref for skip-path");
+		uint32_t active_v = 0u, skip_v = 0u;
+		std::vector<float> ref_l, got_l;
+		for (uint32_t t = 0u; t < 4u; t++) {
+			CHECK(step(*ref_skip, kSeq, t, t + 1u, 0u, ref_l) == 0, "ref skip-path tok");
+			CHECK(run_expert_split_step(*prim, *sec, ref.cfg, 0u, 1u, slab.buf(),
+						    kSeq, t, t + 1u, 0u, true, got_l,
+						    active_v, skip_v) == 0,
+			      "1/7 expert-split tok");
+		}
+		CHECK(skip_v > 0u, "zero-remote-active fast path exercised (skipped_visits_out > 0)");
+		CHECK(max_abs_diff(ref_l, got_l) <= 1e-5f, "skip-path parity");
+	}
+
 	unlink(p.c_str());
-	std::printf("  [PASS] CPU+CPU expert-split parity (50/50, 25/75, 75/25; FP32 & FP16; batched)\n");
+	std::printf("  [PASS] CPU+CPU expert-split parity (50/50, 25/75, 75/25, skip-path; FP32 & FP16; batched)\n");
 }
 
 int run_layer_split_step(ComputeBackend &primary,
@@ -1319,18 +1491,72 @@ void test_cpu_layer_split_parity()
 	CHECK(max_abs_diff(ref_b_logits, got_b_logits) <= 1e-5f,
 	      "mid-core non-empty bank[0..n_bank) + bank_out parity");
 
-	/* Boundary header validation rejects corrupted headers and mismatched wire formats. */
+	/* Boundary header validation rejects misaligned offsets, truncated slabs, and malformed headers. */
+	CHECK(pb0->write_hidden_to_shared(slab.buf(), 2u, 1u, true) == -EINVAL,
+	      "misaligned byte_offset rejected on write_hidden_to_shared");
+	CHECK(pb1->read_hidden_from_shared(slab.buf(), 2u, 1u, true) == -EINVAL,
+	      "misaligned byte_offset rejected on read_hidden_from_shared");
 	CHECK(pb1->read_hidden_from_shared(slab.buf(), 0u, 1u, false) == -EINVAL,
 	      "mismatched wire_f32 rejected");
+
 	struct cinder_metal_buf_info sinfo{};
 	CHECK(cinder_metal_buf_get_info(slab.buf(), &sinfo) == 0 && sinfo.cpu_ptr != nullptr,
 	      "slab info");
-	Inkling2BoundaryHeader bad_hdr{};
-	std::memcpy(&bad_hdr, sinfo.cpu_ptr, sizeof(bad_hdr));
-	bad_hdr.magic = 0xDEADBEEFu;
-	std::memcpy(sinfo.cpu_ptr, &bad_hdr, sizeof(bad_hdr));
-	CHECK(pb1->read_hidden_from_shared(slab.buf(), 0u, 1u, true) == -EINVAL,
-	      "corrupt boundary magic rejected");
+	Inkling2BoundaryHeader orig_hdr{};
+	std::memcpy(&orig_hdr, sinfo.cpu_ptr, sizeof(orig_hdr));
+
+	/* Truncated boundary slab (offset near end of buffer) rejected */
+	const size_t near_end = slab.size() - sizeof(Inkling2BoundaryHeader);
+	std::memcpy(static_cast<uint8_t *>(sinfo.cpu_ptr) + near_end, &orig_hdr, sizeof(orig_hdr));
+	CHECK(pb1->read_hidden_from_shared(slab.buf(), near_end, 1u, true) == -EINVAL,
+	      "truncated boundary slab payload rejected");
+	CHECK(pb1->read_hidden_from_shared(slab.buf(), slab.size() - 16u, 1u, true) == -EINVAL,
+	      "truncated boundary slab header rejected");
+
+	/* Malformed nb / n_bank / has_prelude_x / has_bank / visit_idx / magic rejected */
+	auto check_bad_hdr = [&](auto mutator, const char *msg) {
+		Inkling2BoundaryHeader h = orig_hdr;
+		mutator(h);
+		std::memcpy(sinfo.cpu_ptr, &h, sizeof(h));
+		CHECK(pb1->read_hidden_from_shared(slab.buf(), 0u, 1u, true) == -EINVAL, msg);
+	};
+	check_bad_hdr([](Inkling2BoundaryHeader &h) { h.magic = 0xDEADBEEFu; },
+		      "corrupt boundary magic rejected");
+	check_bad_hdr([](Inkling2BoundaryHeader &h) { h.nb = h.nb + 1u; },
+		      "wrong nb for visit_idx rejected");
+	check_bad_hdr([](Inkling2BoundaryHeader &h) { h.n_bank = 0u; },
+		      "wrong n_bank when has_bank == 1 rejected");
+	check_bad_hdr([](Inkling2BoundaryHeader &h) { h.has_prelude_x = 1u - h.has_prelude_x; },
+		      "wrong has_prelude_x for visit_idx rejected");
+	check_bad_hdr([](Inkling2BoundaryHeader &h) { h.has_bank = 0u; h.n_bank = 0u; },
+		      "wrong has_bank for visit_idx rejected");
+	check_bad_hdr([](Inkling2BoundaryHeader &h) { h.visit_idx = 999u; },
+		      "out-of-range visit_idx rejected");
+	std::memcpy(sinfo.cpu_ptr, &orig_hdr, sizeof(orig_hdr));
+
+	/* final_norm_and_lm_head() bounds check after n_tokens < n_hidden_ */
+	{
+		auto be_sub = create_inkling2_cpu_backend();
+		auto be_ref = create_inkling2_cpu_backend();
+		CHECK(be_sub->load_model(*ref.store, ref.cfg, 0u, kLayers, true, true) == 0 &&
+		      be_sub->alloc_state_paged(kv1) == 0 &&
+		      be_ref->load_model(*ref.store, ref.cfg, 0u, kLayers, true, true) == 0 &&
+		      be_ref->alloc_state_paged(kv1) == 0,
+		      "load backends for n_tokens < n_hidden_ check");
+		/* Embed 4 tokens, run layers on only 2 tokens */
+		CHECK(be_sub->embed_tokens(kSeq.data(), 4u) == 0 &&
+		      be_sub->run_layer_range_slot(0u, kLayers, 0u, 0u, 2u) == 0,
+		      "run_layer_range_slot with n_tokens < embedded count");
+		std::vector<float> big_logits(4u * kVocab, 0.0f);
+		CHECK(be_sub->final_norm_and_lm_head(4u, false, big_logits.data()) == -EINVAL,
+		      "final_norm_and_lm_head rejects stale n_tokens > ran count");
+		std::vector<float> sub_logits(kVocab, 0.0f), ref2_logits(kVocab, 0.0f);
+		CHECK(be_sub->final_norm_and_lm_head(2u, true, sub_logits.data()) == 0,
+		      "final_norm_and_lm_head succeeds for ran token count");
+		CHECK(step(*be_ref, kSeq, 0u, 2u, 0u, ref2_logits) == 0, "fresh 2-token ref");
+		CHECK(max_abs_diff(sub_logits, ref2_logits) <= 1e-5f,
+		      "n_tokens < embedded count matches fresh 2-token run");
+	}
 
 	unlink(p.c_str());
 	std::printf("  [PASS] CPU+CPU layer-split parity (loop_start, loop_end, mid-core + n_bank>0)\n");

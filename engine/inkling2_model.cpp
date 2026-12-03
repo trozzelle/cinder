@@ -209,6 +209,66 @@ uint32_t inkling2_max_blocks(const ModelConfig &cfg)
 	return count_block_starts(0u, cfg.n_layers, cfg.inkling2.attn_res_block);
 }
 
+int inkling2_expected_boundary_shape(const ModelConfig &cfg,
+				     uint32_t visit_idx,
+				     uint32_t &nb_out,
+				     uint32_t &n_bank_out,
+				     bool &has_prelude_x_out,
+				     bool &has_bank_out)
+{
+	nb_out            = 0u;
+	n_bank_out        = 0u;
+	has_prelude_x_out = false;
+	has_bank_out      = false;
+
+	if (!cfg.is_inkling2() || cfg.n_layers == 0u ||
+	    cfg.inkling2.attn_res_block == 0u || cfg.inkling2.loop_passes == 0u ||
+	    cfg.inkling2.loop_start > cfg.inkling2.loop_end ||
+	    cfg.inkling2.loop_end > cfg.n_layers)
+		return -EINVAL;
+
+	const Inkling2Params &ik  = cfg.inkling2;
+	const uint32_t n_prelude  = ik.loop_start;
+	const uint32_t core_len   = ik.loop_end - ik.loop_start;
+	const uint32_t n_visits   = ik.n_visits(cfg.n_layers);
+	if (visit_idx > n_visits)
+		return -EINVAL;
+
+	const uint32_t core_end_v = n_prelude + ik.loop_passes * core_len;
+	const uint32_t prelude_nb = inkling2_prelude_blocks(cfg);
+	const uint32_t core_nb    = inkling2_core_blocks(cfg);
+
+	if (visit_idx <= n_prelude) {
+		nb_out = count_block_starts(0u, visit_idx, ik.attn_res_block);
+	} else if (visit_idx < core_end_v) {
+		const uint32_t offset = visit_idx - n_prelude;
+		const uint32_t rem    = offset % core_len;
+		if (rem == 0u) {
+			nb_out = prelude_nb + core_nb;
+		} else {
+			nb_out = prelude_nb + count_block_starts(ik.loop_start,
+								 ik.loop_start + rem,
+								 ik.attn_res_block);
+		}
+	} else {
+		const uint32_t coda_done = visit_idx - core_end_v;
+		nb_out = prelude_nb + core_nb +
+			 count_block_starts(ik.loop_end, ik.loop_end + coda_done,
+					    ik.attn_res_block);
+	}
+
+	if (core_len > 0u && ik.loop_passes > 1u) {
+		const uint32_t last_pass_start = n_prelude + (ik.loop_passes - 1u) * core_len;
+		has_prelude_x_out = (visit_idx > n_prelude && visit_idx <= last_pass_start);
+		has_bank_out      = (visit_idx > n_prelude + core_len &&
+				     visit_idx < core_end_v &&
+				     ((visit_idx - n_prelude) % core_len) != 0u);
+		if (has_bank_out)
+			n_bank_out = inkling2_bank_blocks(cfg);
+	}
+	return 0;
+}
+
 size_t inkling2_boundary_state_bytes(uint32_t n_tokens,
 				     uint32_t d_model,
 				     uint32_t nb,
@@ -242,8 +302,10 @@ size_t inkling2_boundary_state_bytes(const ModelConfig &cfg,
 				     uint32_t n_tokens,
 				     bool wire_f32)
 {
-	if (!cfg.is_inkling2() || n_tokens == 0u || cfg.d_model == 0u ||
-	    cfg.inkling2.attn_res_block == 0u)
+	if (!cfg.is_inkling2() || cfg.n_layers == 0u || n_tokens == 0u || cfg.d_model == 0u ||
+	    cfg.inkling2.attn_res_block == 0u || cfg.inkling2.loop_passes == 0u ||
+	    cfg.inkling2.loop_start > cfg.inkling2.loop_end ||
+	    cfg.inkling2.loop_end > cfg.n_layers)
 		return 0u;
 	const uint32_t prelude_nb = inkling2_prelude_blocks(cfg);
 	const uint32_t core_nb    = inkling2_core_blocks(cfg);

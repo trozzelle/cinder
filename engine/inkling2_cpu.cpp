@@ -317,11 +317,12 @@ public:
 		c.n    = n_tokens;
 		c.x.assign(hidden_.begin(), hidden_.begin() + static_cast<ptrdiff_t>(nd));
 		if (v_start > 0u) {
-			c.blocks        = std::move(depth_.blocks);
-			c.prelude_x     = std::move(depth_.prelude_x);
+			/* Copy rather than move so depth_ stays intact if run_visit_range fails. */
+			c.blocks        = depth_.blocks;
+			c.prelude_x     = depth_.prelude_x;
 			c.has_prelude_x = depth_.has_prelude_x;
-			c.bank          = std::move(depth_.bank);
-			c.bank_out      = std::move(depth_.bank_out);
+			c.bank          = depth_.bank;
+			c.bank_out      = depth_.bank_out;
 			c.has_bank      = depth_.has_bank;
 		}
 
@@ -330,6 +331,7 @@ public:
 			return rc;
 
 		std::copy(c.x.begin(), c.x.end(), hidden_.begin());
+		n_hidden_            = n_tokens;
 		depth_.visit_idx     = v_end;
 		depth_.n_tokens      = n_tokens;
 		depth_.blocks        = std::move(c.blocks);
@@ -363,6 +365,7 @@ public:
 			return -EINVAL;
 
 		const size_t d = cfg_.d_model;
+		std::vector<float> next_hidden(static_cast<size_t>(n_items) * d, 0.0f);
 		DepthState merged{};
 		merged.visit_idx = v_end;
 		merged.n_tokens  = n_items;
@@ -381,7 +384,7 @@ public:
 			if (rc != 0)
 				return rc;
 
-			std::copy(c.x.begin(), c.x.end(), hidden_.begin() + static_cast<ptrdiff_t>(i * d));
+			std::copy(c.x.begin(), c.x.end(), next_hidden.begin() + static_cast<ptrdiff_t>(i * d));
 			if (i == 0u) {
 				merged.blocks.assign(c.blocks.size(), std::vector<float>(n_items * d, 0.0f));
 				merged.has_prelude_x = c.has_prelude_x;
@@ -395,7 +398,9 @@ public:
 			}
 			scatter_depth_row(c, i, d, merged);
 		}
-		depth_ = std::move(merged);
+		std::copy(next_hidden.begin(), next_hidden.end(), hidden_.begin());
+		n_hidden_ = n_items;
+		depth_    = std::move(merged);
 		if (v_end == static_cast<uint32_t>(schedule_.size()))
 			final_blocks_ = depth_.blocks;
 		return 0;
@@ -410,6 +415,13 @@ public:
 		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ || final_blocks_.empty())
 			return -EINVAL;
 		const uint32_t d = cfg_.d_model;
+		const size_t req = static_cast<size_t>(n_tokens) * d;
+		if (hidden_.size() < req)
+			return -EINVAL;
+		for (const auto &b : final_blocks_) {
+			if (b.size() < req)
+				return -EINVAL;
+		}
 		const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
 		const uint32_t n_out = last_token_only ? 1u : n_tokens;
 
@@ -450,6 +462,8 @@ public:
 				   bool wire_f32) override
 	{
 		if (!shared || n_tokens == 0u || experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
 			return -EINVAL;
 		if (n_tokens > n_hidden_ || depth_.n_tokens != n_tokens)
 			return -EINVAL;
@@ -530,6 +544,8 @@ public:
 	{
 		if (!shared || n_tokens == 0u || experts_only_ || schedule_.empty())
 			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
+			return -EINVAL;
 
 		struct cinder_metal_buf_info info{};
 		int rc = cinder_metal_buf_get_info(shared, &info);
@@ -550,14 +566,20 @@ public:
 		    hdr.wire_f32 != (wire_f32 ? 1u : 0u) ||
 		    hdr.has_prelude_x > 1u ||
 		    hdr.has_bank > 1u ||
-		    hdr.nb > inkling2_max_blocks(cfg_) ||
-		    hdr.n_bank > inkling2_bank_blocks(cfg_) ||
-		    (hdr.has_bank == 0u && hdr.n_bank != 0u) ||
 		    hdr.visit_idx > static_cast<uint32_t>(schedule_.size()))
 			return -EINVAL;
 
 		const bool has_prelude_x = (hdr.has_prelude_x != 0u);
 		const bool has_bank      = (hdr.has_bank != 0u);
+
+		uint32_t exp_nb = 0u, exp_n_bank = 0u;
+		bool exp_has_prelude_x = false, exp_has_bank = false;
+		if (inkling2_expected_boundary_shape(cfg_, hdr.visit_idx, exp_nb, exp_n_bank,
+						     exp_has_prelude_x, exp_has_bank) != 0)
+			return -EINVAL;
+		if (hdr.nb != exp_nb || hdr.n_bank != exp_n_bank ||
+		    has_prelude_x != exp_has_prelude_x || has_bank != exp_has_bank)
+			return -EINVAL;
 		const size_t total_bytes = inkling2_boundary_state_bytes(
 			hdr.n_tokens, hdr.d_model, hdr.nb, hdr.n_bank,
 			has_prelude_x, has_bank, wire_f32);
@@ -649,11 +671,12 @@ public:
 		c.pos           = pos;
 		c.n             = n_tokens;
 		c.x.assign(hidden_.begin(), hidden_.begin() + static_cast<ptrdiff_t>(nd));
-		c.blocks        = std::move(depth_.blocks);
-		c.prelude_x     = std::move(depth_.prelude_x);
+		/* Copy rather than move so depth_ stays intact if prepare_visit_boundary fails. */
+		c.blocks        = depth_.blocks;
+		c.prelude_x     = depth_.prelude_x;
 		c.has_prelude_x = depth_.has_prelude_x;
-		c.bank          = std::move(depth_.bank);
-		c.bank_out      = std::move(depth_.bank_out);
+		c.bank          = depth_.bank;
+		c.bank_out      = depth_.bank_out;
 		c.has_bank      = depth_.has_bank;
 
 		std::vector<std::vector<float>> msgs;
@@ -666,6 +689,7 @@ public:
 		run_visit_pre_moe(c, visit, has_msgs ? &msgs : nullptr, ffn_in);
 
 		std::copy(c.x.begin(), c.x.end(), hidden_.begin());
+		n_hidden_            = n_tokens;
 		depth_.blocks        = std::move(c.blocks);
 		depth_.prelude_x     = std::move(c.prelude_x);
 		depth_.has_prelude_x = c.has_prelude_x;
@@ -716,6 +740,7 @@ public:
 			return vrc;
 
 		const size_t d = cfg_.d_model;
+		std::vector<float> next_hidden(static_cast<size_t>(n_items) * d, 0.0f);
 		std::vector<float> ffn_in_all(static_cast<size_t>(n_items) * d, 0.0f);
 		DepthState merged{};
 		merged.visit_idx = visit;
@@ -739,7 +764,7 @@ public:
 			std::vector<float> row_ffn;
 			run_visit_pre_moe(c, visit, has_msgs ? &msgs : nullptr, row_ffn);
 
-			std::copy(c.x.begin(), c.x.end(), hidden_.begin() + static_cast<ptrdiff_t>(i * d));
+			std::copy(c.x.begin(), c.x.end(), next_hidden.begin() + static_cast<ptrdiff_t>(i * d));
 			std::copy(row_ffn.begin(), row_ffn.end(),
 				  ffn_in_all.begin() + static_cast<ptrdiff_t>(i * d));
 
@@ -756,7 +781,9 @@ public:
 			}
 			scatter_depth_row(c, i, d, merged);
 		}
-		depth_ = std::move(merged);
+		std::copy(next_hidden.begin(), next_hidden.end(), hidden_.begin());
+		n_hidden_ = n_items;
+		depth_    = std::move(merged);
 
 		split_batched_ = true;
 		split_slot_id_ = 0u;
@@ -891,6 +918,8 @@ public:
 		    out_offset > info.size || io_bytes > info.size - out_offset ||
 		    route_offset > info.size || route_bytes > info.size - route_offset)
 			return -EINVAL;
+		if ((route_offset & 3u) != 0u)
+			return -EINVAL;
 		if (wire_f32 && ((in_offset & 3u) != 0u || (out_offset & 3u) != 0u))
 			return -EINVAL;
 		if (!wire_f32 && ((in_offset & 1u) != 0u || (out_offset & 1u) != 0u))
@@ -967,6 +996,16 @@ private:
 		split_local_out_.clear();
 	}
 
+	/*
+	 * Resolve [arg_start, arg_end) to visit indices [v_start, v_end).
+	 *
+	 * Compatibility sentinel: when this backend owns the full physical stack
+	 * (`owns_full_stack() == true`), callers using the single-GPU convention
+	 * `(0, cfg_.n_layers)` map to the full visit schedule `[0, n_visits)`.
+	 * Partial-stack backends (`!owns_full_stack()`) always interpret
+	 * `[arg_start, arg_end)` strictly as visit indices and reject any visit
+	 * whose physical layer falls outside `[layer_start_, layer_end_)`.
+	 */
 	int resolve_visit_range(uint32_t arg_start, uint32_t arg_end,
 				uint32_t &v_start, uint32_t &v_end) const
 	{
@@ -1130,6 +1169,8 @@ private:
 					   route_entries * (sizeof(int32_t) + sizeof(float));
 		if (in_offset > info.size || in_bytes > info.size - in_offset ||
 		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if ((route_offset & 3u) != 0u)
 			return -EINVAL;
 		if (wire_f32 && (in_offset & 3u) != 0u)
 			return -EINVAL;
