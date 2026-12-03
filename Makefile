@@ -1104,7 +1104,7 @@ build/test_engine_batch: tests/test_engine_batch.cpp $(ENGINE_CORE_OBJS) $(METAL
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_inkling2: tests/test_engine_inkling2.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB)
+build/test_engine_inkling2: tests/test_engine_inkling2.cpp tests/inkling2_synth.h $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_inkling2.cpp $(ENGINE_CORE_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \

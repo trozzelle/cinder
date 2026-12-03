@@ -1229,7 +1229,10 @@ private:
 	{
 		if (n_tokens <= scratch_.cap)
 			return 0;
-		(void)sync();
+		/* In-flight forward work may still read the old buffers: surface its failure instead of dropping it. */
+		const int src = sync();
+		if (src != 0)
+			return src;
 		scratch_.release();
 
 		const uint32_t cap = std::max({n_tokens, 128u, max_slots_});
@@ -1296,7 +1299,10 @@ private:
 	{
 		if (logits_buf_ != nil && [logits_buf_ length] >= bytes)
 			return 0;
-		(void)sync();
+		/* In-flight forward work may still read the old buffer: surface its failure instead of dropping it. */
+		const int src = sync();
+		if (src != 0)
+			return src;
 		release_buf(logits_buf_);
 		logits_buf_ = alloc_buf(bytes);
 		return logits_buf_ != nil ? 0 : -ENOMEM;
@@ -1441,7 +1447,8 @@ private:
 			mm(enc, at(scratch_.ctrl_low[j]), n, lw.ctrl_forget[c], scratch_.ctrl_forget[j]);
 
 			Ink2CtrlParams ap = p;
-			ap.nj = 1u;
+			ap.nj  = 1u;
+			ap.eps = cfg_.rms_eps; /* the fused output norm stands in for norm_rows() after control() */
 			[enc setComputePipelineState:pso_ctrl_apply_];
 			[enc setBuffer:cur.b offset:cur.off + f32_bytes(j * cur_stride_elems) atIndex:0];
 			[enc setBuffer:scratch_.msgs offset:f32_bytes(c * nd) atIndex:1];

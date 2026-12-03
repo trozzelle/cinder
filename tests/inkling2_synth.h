@@ -207,7 +207,7 @@ private:
 };
 
 inline std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor = false,
-			       uint32_t passes = kPasses, bool scaled_q = false)
+			       uint32_t passes = kPasses, bool scaled_q = false, float rms_eps = 1e-6f)
 {
 	Synth s(seed);
 	GgufWriter w;
@@ -219,7 +219,7 @@ inline std::string write_model(const std::string &path, uint32_t seed, bool drop
 	w.u32(a + "feed_forward_length", kFf);
 	w.u32_arr(a + "attention.head_count", std::vector<uint32_t>(kLayers, kH));
 	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(kLayers, kHkv));
-	w.f32(a + "attention.layer_norm_rms_epsilon", 1e-6f);
+	w.f32(a + "attention.layer_norm_rms_epsilon", rms_eps);
 	w.u32(a + "expert_count", kExperts);
 	w.u32(a + "expert_used_count", kTopK);
 	w.u32(a + "attention.key_length", kHd);

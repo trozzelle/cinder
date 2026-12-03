@@ -323,6 +323,69 @@ void test_nvfp4_dense(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrar
 		CHECK(d.max_abs == 0.0, "NVFP4 embed rows are bit-exact");
 		[ob release];
 	}
+
+	/*
+	 * Every UE4M3 sub-block scale code (zero, subnormals, the NaN pattern, the largest exponents)
+	 * with random nibbles, each code in four sub-blocks. The device decoder builds the float from
+	 * the code bits, so the embedded rows must equal the CPU dequantization exactly; the scalar
+	 * matmul decodes the same codes through its own dot-product path.
+	 */
+	{
+		HostGgml codes;
+		codes.type      = GgmlType::NVFP4;
+		codes.K         = 64u;
+		codes.R         = 256u;
+		codes.n_experts = 1u;
+		codes.row_bytes = ggml_row_nbytes(GgmlType::NVFP4, codes.K);
+		std::uniform_int_distribution<int> nib(0, 255);
+		for (uint32_t r = 0u; r < codes.R; r++) {
+			for (uint32_t s = 0u; s < 4u; s++)
+				codes.bytes.push_back(static_cast<uint8_t>(4u * r + s));
+			for (uint32_t i = 0u; i < 32u; i++)
+				codes.bytes.push_back(static_cast<uint8_t>(nib(rng)));
+		}
+		CHECK(codes.bytes.size() == static_cast<size_t>(codes.R) * codes.row_bytes, "all-codes NVFP4 matrix layout");
+		MetalWeight cw = codes.to_weight(dev);
+		int32_t ids[256];
+		for (uint32_t r = 0u; r < 256u; r++)
+			ids[r] = static_cast<int32_t>(r);
+		id<MTLBuffer> ob = alloc(dev, 256u * codes.K * sizeof(float));
+		const bool ok = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return reg.encode_embed(enc, cw, ids, nil, ob, 256u, codes.K);
+		});
+		CHECK(ok, "NVFP4 all-codes embed executes");
+		std::vector<std::vector<float>> rows;
+		std::vector<float> ref;
+		for (uint32_t r = 0u; r < codes.R; r++) {
+			rows.push_back(codes.row(r));
+			ref.insert(ref.end(), rows.back().begin(), rows.back().end());
+		}
+		const std::vector<float> got = read_floats(ob, ref.size());
+		CHECK(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
+		      "NVFP4 embed is bit-exact for all 256 UE4M3 scale codes");
+
+		const uint32_t n = 3u;
+		const std::vector<float> x = random_floats(rng, static_cast<size_t>(n) * codes.K, 1.0f);
+		id<MTLBuffer> xb = upload_vec(dev, x);
+		id<MTLBuffer> yb = alloc(dev, static_cast<size_t>(n) * codes.R * sizeof(float));
+		const bool mok = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			return reg.encode_matmul(enc, xb, 0u, n, cw, nil, dummy, yb, MatmulPath::Scalar);
+		});
+		CHECK(mok, "NVFP4 all-codes scalar matmul executes");
+		std::vector<float> mref(static_cast<size_t>(n) * codes.R);
+		for (uint32_t r = 0u; r < codes.R; r++)
+			for (uint32_t t = 0u; t < n; t++)
+				mref[static_cast<size_t>(t) * codes.R + r] =
+					static_cast<float>(dot_ref(rows[r], x.data() + static_cast<size_t>(t) * codes.K));
+		const Diff d = diff_of(read_floats(yb, mref.size()), mref);
+		std::printf("    NVFP4 all 256 scale codes: embed bit-exact, scalar matmul max |gpu - cpu| = %.3e "
+			    "(ref max %.3f)\n", d.max_abs, d.ref_max);
+		CHECK(d.rel() < 1e-5, "NVFP4 scalar matmul matches the CPU dequant for all scale codes");
+		[xb release];
+		[yb release];
+		[ob release];
+		cw.release();
+	}
 	w.release();
 	[dummy release];
 	std::printf("  [PASS] NVFP4 matmul (scalar + matrix-core) and embed vs CPU dequant\n");
@@ -745,20 +808,32 @@ float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b)
 }
 
 /*
- * Top-k expert selection is discontinuous. The synthetic checkpoint is random, so a router
- * score can land within rounding noise of the selection cut, and two correct implementations
- * then pick different experts and diverge by O(1): a 1e-4 relative change to one weight of
- * the CPU oracle itself does this on about one seed in twelve, the half-precision matrix-core
- * paths on about one in six. A defect in a kernel or in the ring/chunk bookkeeping diverges
- * on every seed. Each seed is therefore compared on its own and a check passes when at least
- * kMinAgree of the kSeeds agree within the tolerance.
+ * Seeds for the Metal-vs-CPU comparisons. The Scalar path is FP32 end to end and must agree with the
+ * oracle on every seed (seeds 1-24 at kParityRmsEps all stay within 1.7e-3). The half-precision
+ * matrix-core paths are different: top-k expert selection is discontinuous, so on a random checkpoint a
+ * router score can land within their rounding noise of the selection cut and the two implementations
+ * pick different experts and diverge by O(1) (2 of seeds 1-24 do on the Auto path; a 1e-4 relative
+ * change to one weight of the CPU oracle itself does it on about one seed in twelve). A defect in a
+ * kernel diverges on every seed, so those comparisons pass when at least kMatrixCoreMinAgree of the
+ * kSeeds agree.
  */
 constexpr uint32_t kSeeds[]  = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
 constexpr size_t   kNumSeeds = sizeof(kSeeds) / sizeof(kSeeds[0]);
-constexpr size_t   kMinAgree = 5u;
+constexpr size_t   kMatrixCoreMinAgree = 5u;
 
 constexpr float kExactTol      = 5e-3f; /* Scalar path vs the FP32 CPU oracle; logits are softcapped to +-3 */
 constexpr float kMatrixCoreTol = 0.25f; /* matrix-core paths use half-precision operands */
+
+/*
+ * The checkpoints of the parity tests use an RMS-norm epsilon far from the 1e-6 depth-mix epsilon,
+ * so a norm that took the wrong one of the two diverges from the oracle by far more than the tolerance.
+ */
+constexpr float kParityRmsEps = 1e-2f;
+
+std::string write_parity_model(const std::string &path, uint32_t seed)
+{
+	return write_model(path, seed, false, kPasses, false, kParityRmsEps);
+}
 
 double cosine(const std::vector<float> &a, const std::vector<float> &b)
 {
@@ -795,7 +870,7 @@ struct Parity {
 bool run_parity(uint32_t seed, Parity &r)
 {
 	const std::string p = tmp_path("parity");
-	if (write_model(p, seed).empty())
+	if (write_parity_model(p, seed).empty())
 		return false;
 	Loaded m;
 	const int lrc = load_pair(p, m, MatmulPath::Scalar);
@@ -885,14 +960,14 @@ void test_scalar_parity()
 	}
 	std::printf("    %zu of %zu seeds agree within %.0e (largest agreeing difference %.3e)\n", agree,
 		    kNumSeeds, static_cast<double>(kExactTol), static_cast<double>(worst_agreeing));
-	CHECK(agree >= kMinAgree, "Metal Scalar path matches the CPU oracle on most seeds");
+	CHECK(agree == kNumSeeds, "Metal Scalar path matches the CPU oracle on every seed");
 	std::printf("  [PASS] Metal Inkling 2 decode, chunked prefill, reset_slot and batched decode == CPU oracle\n");
 }
 
 bool run_matrix_core(uint32_t seed, MatmulPath path, float &diff, double &cos, const char **active)
 {
 	const std::string p = tmp_path("mcore");
-	if (write_model(p, seed).empty())
+	if (write_parity_model(p, seed).empty())
 		return false;
 	Loaded m;
 	const int lrc = load_pair(p, m, path);
@@ -943,7 +1018,7 @@ void test_matrix_core_paths()
 			    "(largest agreeing difference %.3e), lowest cosine %.4f\n",
 			    matmul_path_name(path), active, agree, kNumSeeds, static_cast<double>(kMatrixCoreTol),
 			    static_cast<double>(worst_agreeing), min_cos);
-		CHECK(agree >= kMinAgree, "matrix-core prefill stays close to the CPU oracle on most seeds");
+		CHECK(agree >= kMatrixCoreMinAgree, "matrix-core prefill stays close to the CPU oracle on most seeds");
 	}
 	std::printf("  [PASS] Metal Inkling 2 matrix-core paths stay close to the CPU oracle\n");
 }
@@ -1029,14 +1104,15 @@ void test_rejections()
 
 void test_engine_single_metal_generate()
 {
-	/* Greedy chains are compared per seed; see the note on kSeeds for why most seeds must agree. */
+	/* Greedy chains are compared per seed: a flipped near-tie expert pick or a near-tied argmax can change
+	 * one chain, while a defect in decode or chunking changes nearly all of them. */
 	const std::vector<int32_t> prompt(kSeq.begin(), kSeq.begin() + 9);
 	constexpr uint32_t kEngineSeeds = 6u;
-	constexpr uint32_t kEngineMinAgree = 3u;
+	constexpr uint32_t kEngineMinAgree = 5u;
 	uint32_t agree = 0u;
 	for (uint32_t i = 0u; i < kEngineSeeds; i++) {
 		const std::string p = tmp_path("eng");
-		CHECK(!write_model(p, 31u + i).empty(), "write model");
+		CHECK(!write_parity_model(p, 31u + i).empty(), "write model");
 		auto generate = [&](ExecMode mode, RunStats &st, std::string &err) {
 			EngineOptions opts{};
 			opts.model_path         = p;
@@ -1074,7 +1150,7 @@ void test_engine_single_metal_generate()
 		if (same)
 			agree++;
 	}
-	CHECK(agree >= kEngineMinAgree, "single-metal greedy chains equal the single-cpu chains on most seeds");
+	CHECK(agree >= kEngineMinAgree, "single-metal greedy chains equal the single-cpu chains on nearly every seed");
 
 	/* Topologies other than single-cpu / single-metal stay rejected. */
 	const std::string q = tmp_path("eng_split");
