@@ -2323,7 +2323,7 @@ void test_serve_structured_outputs(const fs::path &dir)
 		};
 		CHECK(expect400(R"({"type":"xml"})", "unsupported response_format"), "unknown response_format type");
 		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x"}})", "schema"), "json_schema without schema");
-		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"string","pattern":"a+"}}})", "pattern"),
+		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"array","uniqueItems":true}}})", "uniqueItems"),
 		      "unsupported schema keyword");
 		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"$ref":"#/$defs/none"}}})", "$ref"),
 		      "unresolvable $ref");
@@ -2574,8 +2574,8 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 			CHECK(expect400(R"({"model":"q3-tools","messages":[{"role":"assistant","tool_calls":[{"function":{}}]}]})", "name"),
 			      "malformed message tool_calls");
 			CHECK(expect400(base + R"(,"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":)"
-						 R"({"type":"object","properties":{"a":{"type":"string","pattern":"x"}}}}}]})",
-					"pattern"),
+						 R"({"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}}]})",
+					"uniqueItems"),
 			      "unsupported tool parameter schema");
 			CHECK(expect400(base + R"(,"tools":)" + kTestTools + R"(,"parallel_tool_calls":"false"})", "parallel_tool_calls"),
 			      "non-boolean parallel_tool_calls");

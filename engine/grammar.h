@@ -347,11 +347,12 @@ private:
  * anyOf; sibling keywords apply to every branch), allOf (merged: types
  * intersected, bounds tightened, shared properties combined), local $ref
  * (#/$defs/..., #/definitions/..., recursion), nullable, string minLength /
- * maxLength (code points), integer minimum / maximum / exclusiveMinimum /
- * exclusiveMaximum within +-9e15, number minimum / maximum with integral
- * values. format and annotations are ignored. Assertions that cannot be
- * enforced (pattern, multipleOf, uniqueItems: true, not, if/then/else, ...)
- * fail with -ENOTSUP.
+ * maxLength (code points) and bounded ECMA-262 regular-subset pattern,
+ * integer and number minimum / maximum / exclusiveMinimum / exclusiveMaximum
+ * within +-9e15 (up to 12 fractional digits on number), and bounded rational/
+ * decimal multipleOf (p / 10^s, p <= 1000, s <= 6). format and annotations are
+ * ignored. Assertions that cannot be enforced (uniqueItems: true, not,
+ * if/then/else, backreferences, lookarounds, ...) fail with -ENOTSUP.
  */
 class JsonSchemaCompiler {
 public:
@@ -397,6 +398,30 @@ private:
 	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
 	const JsonValue *lookup_pointer(const std::string &ref);
 };
+
+/*
+ * Options for compiling a bounded ECMA-262 regular-subset pattern into CFG rules.
+ * json_string == true emits a valid JSON string body (without outer quotes),
+ * translating ", \, and control bytes < 0x20 into JSON escape sequences;
+ * json_string == false emits raw UTF-8/ASCII bytes (reused by raw XML schemas).
+ * Note: '.' matches any valid Unicode scalar value except '\n' (U+000A).
+ */
+struct RegexCompileOptions {
+	bool     json_string    = true;
+	bool     anchored       = false; /* false: JSON Schema unanchored semantics unless ^/$ present */
+	uint32_t max_nfa_states = 512u;
+	uint32_t max_dfa_states = 256u;
+	uint32_t max_repeat     = 256u;
+};
+
+/*
+ * Compile a bounded ECMA-262 regular-subset regex into a GrammarBuilder rule.
+ * Returns 0 on success, -EINVAL on syntax error or unsatisfiable pattern,
+ * -ENOTSUP on unsupported constructs (backreferences, lookarounds, \b/\B),
+ * or -E2BIG on NFA/DFA/repetition cap overflow.
+ */
+int compile_regex_rule(GrammarBuilder &b, std::string_view pattern, const RegexCompileOptions &opts,
+		       uint32_t &out_rule, std::string *err = nullptr);
 
 /*
  * Resolve schema (a subschema of root) through local $ref chains and
