@@ -2470,6 +2470,12 @@ bool MetalQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 	return e && e->ops.encode_moe_grouped_gate_up && e->ops.encode_moe_grouped_down;
 }
 
+bool MetalQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
+{
+	const Entry *e = find_entry(fmt);
+	return e && e->ops.encode_moe_grouped_gate_up_situ && e->ops.encode_moe_grouped_down;
+}
+
 int MetalQuantRegistry::encode_embed(id<MTLComputeCommandEncoder> enc,
 				     const MetalWeight &emb,
 				     const int32_t *token_ids_inline,
@@ -2590,6 +2596,29 @@ int MetalQuantRegistry::encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> 
 	return e->ops.encode_moe_grouped_gate_up(e->state, enc, sorted_x, gate_w, up_w,
 						 fused_gate_up, tile_map, indirect_args,
 						 sorted_act, d_model, d_ff_exp, matmul_path);
+}
+
+int MetalQuantRegistry::encode_moe_grouped_gate_up_situ(id<MTLComputeCommandEncoder> enc,
+							id<MTLBuffer> sorted_x,
+							const MetalExpertWeight &gate_up_w,
+							id<MTLBuffer> gate_up_scale,
+							id<MTLBuffer> tile_map,
+							id<MTLBuffer> indirect_args,
+							id<MTLBuffer> sorted_act,
+							uint32_t d_model,
+							uint32_t d_ff_exp,
+							uint32_t exp_start,
+							float beta,
+							float linear_beta,
+							MatmulPath matmul_path) const
+{
+	const Entry *e = find_entry(gate_up_w.format);
+	if (!e || !e->ops.encode_moe_grouped_gate_up_situ)
+		return -ENOTSUP;
+	return e->ops.encode_moe_grouped_gate_up_situ(e->state, enc, sorted_x, gate_up_w,
+						      gate_up_scale, tile_map, indirect_args,
+						      sorted_act, d_model, d_ff_exp, exp_start,
+						      beta, linear_beta, matmul_path);
 }
 
 int MetalQuantRegistry::encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc,
