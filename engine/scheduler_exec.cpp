@@ -1639,13 +1639,19 @@ int DualGpuEngine::ExecState::run_layer_split_handoff_between(ComputeBackend *sr
 	const auto th0 = SteadyClock::now();
 	struct cinder_metal_ring_slot wslot{};
 	int rc = cinder_metal_ring_acquire_write(eng_.ring_, UINT64_MAX, &wslot);
+	if (rc == 0 && payload_bytes > wslot.capacity)
+		rc = -EINVAL;
 	if (rc == 0)
 		rc = src->write_hidden_to_shared(eng_.shared_, wslot.byte_offset, n_tokens, eng_.opts_.wire_f32);
 	if (rc == 0)
 		rc = src->sync();
-	if (rc == 0)
-		rc = cinder_metal_ring_publish(eng_.ring_, wslot.slot_index, payload_bytes, dir, seq_tag);
-
+	if (rc == 0) {
+		/* Inkling 2 backends serialize Inkling2BoundaryState directly through
+		 * info.cpu_ptr; pass 0 sync bytes so staged ring sync never copies
+		 * mtl_buffer over cpu_ptr while keeping publish/acquire barriers. */
+		const size_t sync_bytes = eng_.cfg_.is_inkling2() ? 0u : payload_bytes;
+		rc = cinder_metal_ring_publish(eng_.ring_, wslot.slot_index, sync_bytes, dir, seq_tag);
+	}
 	struct cinder_metal_ring_slot rslot{};
 	if (rc == 0)
 		rc = cinder_metal_ring_acquire_read(eng_.ring_, UINT64_MAX, &rslot);
@@ -2345,14 +2351,18 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 						       ? inkling2_boundary_payload_bytes(
 								 eng_.cfg_, v0_end, n, eng_.opts_.wire_f32)
 						       : (static_cast<size_t>(n) * res_dim * elem_bytes);
-			rc = eng_.primary_->write_hidden_to_shared(eng_.shared_, rslot.byte_offset, n,
-								   eng_.opts_.wire_f32);
+			if (payload > rslot.capacity)
+				rc = -EINVAL;
+			if (rc == 0)
+				rc = eng_.primary_->write_hidden_to_shared(eng_.shared_, rslot.byte_offset, n,
+									   eng_.opts_.wire_f32);
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			if (rc == 0) {
 				const uint64_t tag = (static_cast<uint64_t>(p) << 32) |
 						     static_cast<uint64_t>(n);
-				rc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index, payload, dir, tag);
+				const size_t sync_bytes = is_ink2 ? 0u : payload;
+				rc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index, sync_bytes, dir, tag);
 			}
 			const auto th1 = SteadyClock::now();
 			prod_intervals.emplace_back(th0, th1);

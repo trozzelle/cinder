@@ -2275,6 +2275,28 @@ void test_engine_metal_expert_split()
 			CHECK(max_abs_diff(es_batch[i].last_logits, ref_batch[i].last_logits) <= kExactTol,
 			      "batched expert-split logits match single-cpu");
 		}
+
+		/* Staged fallback (--force-staged) parity for ExpertSplit */
+		{
+			EngineOptions es_staged = ref_opts;
+			es_staged.mode         = ExecMode::ExpertSplit;
+			es_staged.first_gpu    = metal_primary ? GpuChoice::Metal : GpuChoice::Cpu;
+			es_staged.second_gpu   = metal_primary ? GpuChoice::Cpu : GpuChoice::Metal;
+			es_staged.expert_ratio = 0.5f;
+			es_staged.wire_f32     = true;
+			es_staged.force_staged = true;
+
+			DualGpuEngine eng_st;
+			RunStats st_st;
+			CHECK(eng_st.init(es_staged, &err) == 0 &&
+			      eng_st.generate(prompt, 6u, st_st, nullptr, &err) == 0,
+			      "expert-split force-staged generate");
+			CHECK(!st_st.shared_zero_copy, "expert-split force-staged disables zero-copy");
+			CHECK(st_st.generated_ids == ref_st.generated_ids,
+			      "expert-split force-staged tokens match single-cpu");
+			CHECK(max_abs_diff(st_st.last_logits, ref_st.last_logits) <= kExactTol,
+			      "expert-split force-staged logits match single-cpu");
+		}
 	}
 	unlink(p.c_str());
 
@@ -2379,6 +2401,27 @@ void test_engine_metal_layer_split()
 					    static_cast<double>(d16));
 				CHECK(d16 <= 5e-2f, "layer-split FP16 prefill logits match single-cpu");
 			}
+		}
+		/* Staged fallback (--force-staged) parity at loop_start (solo prefill pipe) and mid-core */
+		for (uint32_t split_l : {kLoopStart, kLoopStart + 1u}) {
+			EngineOptions ls_staged = ref_opts;
+			ls_staged.mode         = ExecMode::LayerSplit;
+			ls_staged.first_gpu    = metal_primary ? GpuChoice::Metal : GpuChoice::Cpu;
+			ls_staged.second_gpu   = metal_primary ? GpuChoice::Cpu : GpuChoice::Metal;
+			ls_staged.split_layer  = split_l;
+			ls_staged.wire_f32     = true;
+			ls_staged.force_staged = true;
+
+			DualGpuEngine eng_st;
+			RunStats st_st;
+			CHECK(eng_st.init(ls_staged, &err) == 0 &&
+			      eng_st.generate(prompt, 6u, st_st, nullptr, &err) == 0,
+			      "layer-split force-staged generate");
+			CHECK(!st_st.shared_zero_copy, "layer-split force-staged disables zero-copy");
+			CHECK(st_st.generated_ids == ref_st.generated_ids,
+			      "layer-split force-staged tokens match single-cpu");
+			CHECK(max_abs_diff(st_st.last_logits, ref_st.last_logits) <= kExactTol,
+			      "layer-split force-staged logits match single-cpu");
 		}
 
 		/* Batched multi-slot parity at loop_start and mid-core */
