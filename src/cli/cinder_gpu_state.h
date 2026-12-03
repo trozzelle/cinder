@@ -23,7 +23,8 @@ constexpr uint32_t kGpuDevMetal = 1u << 0;
 constexpr uint32_t kGpuDevR9700 = 1u << 1;
 constexpr uint32_t kGpuDevBoth  = kGpuDevMetal | kGpuDevR9700;
 
-constexpr size_t kGpuMaxHistoryJobs = 50u;
+constexpr size_t   kGpuMaxHistoryJobs = 50u;
+constexpr uint64_t kGpuMaxJobId       = 9999999999999999ULL;
 
 enum class GpuJobMode : uint8_t {
 	Sync  = 0,
@@ -90,6 +91,7 @@ struct GpuReservationSnapshot {
 	std::string r9700_reserved_by;
 };
 
+/* Liveness callback: pid > 0 checks a single process; -pgid (< -1) checks a process group. */
 using GpuPidAliveFn = std::function<bool(int64_t pid)>;
 
 /* Parse comma-separated device spec ("metal", "r9700", "both", "all").
@@ -112,7 +114,8 @@ int gpu_job_from_json(const JsonValue &v, GpuJobRecord &out, std::string &err);
 JsonValue gpu_sched_state_to_json(const GpuSchedState &state);
 int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::string &err);
 
-/* Allocate next monotonic job ID ("job_0001", ...) and advance next_job_id. */
+/* Allocate next monotonic job ID ("job_0001", ...) and advance next_job_id.
+ * Returns empty string if next_job_id exceeds kGpuMaxJobId. */
 std::string allocate_next_gpu_job_id(GpuSchedState &state);
 
 uint32_t active_gpu_device_mask(const GpuSchedState &state);
@@ -122,8 +125,8 @@ uint32_t paused_gpu_device_mask(const GpuSchedState &state);
 GpuJobRecord *find_gpu_job(GpuSchedState &state, std::string_view job_id);
 const GpuJobRecord *find_gpu_job(const GpuSchedState &state, std::string_view job_id);
 
-/* Reap dead active workers (-> Failed), dead queued waiters (-> Cancelled),
- * and dead service-yield transition_pid. Returns true if state was modified. */
+/* Reap dead active workers (-> Failed once child_pgid group is also gone),
+ * dead queued waiters (-> Cancelled), and dead transition_pid. Returns true if modified. */
 bool reap_dead_gpu_entries(GpuSchedState &state,
 			   const GpuPidAliveFn &is_alive,
 			   int64_t now_sec,

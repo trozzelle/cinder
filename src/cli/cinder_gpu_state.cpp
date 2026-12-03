@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
+#include <unordered_set>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -136,40 +138,105 @@ int ensure_parent_dirs(const std::string &path, std::string &err)
 
 int ensure_single_safe_dir(const std::string &path, std::string &err)
 {
-	struct stat st {};
-	if (::lstat(path.c_str(), &st) != 0) {
-		if (errno != ENOENT) {
-			err = "lstat failed on '" + path + "': " + std::strerror(errno);
-			return -errno;
-		}
+	int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0 && errno == ENOENT) {
 		if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
 			err = "mkdir failed on '" + path + "': " + std::strerror(errno);
 			return -errno;
 		}
-		if (::lstat(path.c_str(), &st) != 0) {
-			err = "lstat after mkdir failed on '" + path + "': " + std::strerror(errno);
-			return -errno;
-		}
+		fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 	}
-	if (S_ISLNK(st.st_mode)) {
-		err = "refusing symlink state directory: " + path;
-		return -EPERM;
+	if (fd < 0) {
+		int e = errno;
+		if (e == ELOOP) {
+			err = "refusing symlink state directory: " + path;
+			return -EPERM;
+		}
+		if (e == ENOTDIR) {
+			/* Distinguish symlink-to-file from non-directory regular file. */
+			struct stat lst {};
+			if (::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) {
+				err = "refusing symlink state directory: " + path;
+				return -EPERM;
+			}
+			err = "state path exists and is not a directory: " + path;
+			return -ENOTDIR;
+		}
+		err = "open directory failed on '" + path + "': " + std::strerror(e);
+		return -e;
+	}
+
+	struct stat st {};
+	if (::fstat(fd, &st) != 0) {
+		int e = errno;
+		::close(fd);
+		err = "fstat failed on '" + path + "': " + std::strerror(e);
+		return -e;
 	}
 	if (!S_ISDIR(st.st_mode)) {
+		::close(fd);
 		err = "state path exists and is not a directory: " + path;
 		return -ENOTDIR;
 	}
 	if (st.st_uid != ::geteuid()) {
+		::close(fd);
 		err = "state directory is not owned by current user: " + path;
 		return -EACCES;
 	}
 	if ((st.st_mode & 0077) != 0) {
-		if (::chmod(path.c_str(), 0700) != 0) {
-			err = "chmod 0700 failed on '" + path + "': " + std::strerror(errno);
-			return -errno;
+		if (::fchmod(fd, 0700) != 0) {
+			int e = errno;
+			::close(fd);
+			err = "fchmod 0700 failed on '" + path + "': " + std::strerror(e);
+			return -e;
 		}
 	}
+	::close(fd);
 	return 0;
+}
+
+int parse_pid_field(const JsonValue &obj,
+		    const char *key,
+		    int64_t &dst,
+		    const std::string &ctx,
+		    std::string &err)
+{
+	const JsonValue *f = obj.find(key);
+	if (!f)
+		return 0;
+	if (!f->is_int()) {
+		err = std::string("non-integer ") + key + " in " + ctx;
+		return -EINVAL;
+	}
+	const int64_t v = f->as_int();
+	if (v != 0 && (v < 2 || v > static_cast<int64_t>(INT32_MAX))) {
+		err = std::string("out-of-range ") + key + " in " + ctx;
+		return -EINVAL;
+	}
+	dst = v;
+	return 0;
+}
+
+bool parse_job_id_number(std::string_view id, uint64_t &out)
+{
+	if (!is_valid_gpu_job_id(id))
+		return false;
+	uint64_t v = 0u;
+	for (size_t i = 4u; i < id.size(); ++i)
+		v = v * 10u + static_cast<uint64_t>(id[i] - '0');
+	out = v;
+	return true;
+}
+
+void fsync_parent_dir(const std::string &file_path)
+{
+	size_t slash = file_path.find_last_of('/');
+	std::string dir = (slash == std::string::npos) ? "." : (slash == 0u ? "/" : file_path.substr(0u, slash));
+	int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (dfd >= 0) {
+		(void)::fsync(dfd);
+		::close(dfd);
+	}
 }
 
 } /* namespace */
@@ -355,10 +422,10 @@ int gpu_job_from_json(const JsonValue &v, GpuJobRecord &out, std::string &err)
 			out.argv.push_back(a.as_string());
 		}
 	}
-	if (const JsonValue *f = v.find("worker_pid"); f && f->is_number())
-		out.worker_pid = f->as_int();
-	if (const JsonValue *f = v.find("child_pgid"); f && f->is_number())
-		out.child_pgid = f->as_int();
+	if (int rc = parse_pid_field(v, "worker_pid", out.worker_pid, "job " + out.id, err); rc != 0)
+		return rc;
+	if (int rc = parse_pid_field(v, "child_pgid", out.child_pgid, "job " + out.id, err); rc != 0)
+		return rc;
 	if (const JsonValue *f = v.find("yield_services"); f && f->is_bool())
 		out.yield_services = f->as_bool();
 	if (const JsonValue *f = v.find("cancel_requested"); f && f->is_bool())
@@ -382,7 +449,10 @@ JsonValue gpu_sched_state_to_json(const GpuSchedState &state)
 {
 	JsonValue root = JsonValue::make_object();
 	root["schema_version"] = 1;
-	root["next_job_id"]    = static_cast<int64_t>(state.next_job_id);
+	const uint64_t safe_next = (state.next_job_id >= 1u && state.next_job_id <= kGpuMaxJobId)
+		? state.next_job_id
+		: 1u;
+	root["next_job_id"]    = static_cast<int64_t>(safe_next);
 
 	JsonValue pauses = JsonValue::make_object();
 	pauses["metal"] = pause_to_json(state.metal_pause);
@@ -423,15 +493,23 @@ int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::strin
 	}
 	out = GpuSchedState{};
 
-	if (const JsonValue *sv = v.find("schema_version"); sv && sv->is_number()) {
-		if (sv->as_int() != 1) {
+	if (const JsonValue *sv = v.find("schema_version")) {
+		if (!sv->is_int() || sv->as_int() != 1) {
 			err = "unsupported scheduler state schema_version";
 			return -EINVAL;
 		}
 	}
-	if (const JsonValue *nid = v.find("next_job_id"); nid && nid->is_number()) {
-		int64_t n = nid->as_int(1);
-		out.next_job_id = (n >= 1) ? static_cast<uint64_t>(n) : 1u;
+	if (const JsonValue *nid = v.find("next_job_id")) {
+		if (!nid->is_int()) {
+			err = "next_job_id must be an integer";
+			return -EINVAL;
+		}
+		const int64_t n = nid->as_int();
+		if (n < 1 || static_cast<uint64_t>(n) > kGpuMaxJobId) {
+			err = "next_job_id out of valid range";
+			return -EINVAL;
+		}
+		out.next_job_id = static_cast<uint64_t>(n);
 	}
 
 	if (const JsonValue *pauses = v.find("pauses")) {
@@ -449,7 +527,12 @@ int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::strin
 		}
 	}
 
-	auto load_jobs = [&](const char *key, std::vector<GpuJobRecord> &dst) -> int {
+	std::unordered_set<std::string> seen_ids;
+	uint64_t max_existing_id = 0u;
+
+	auto load_jobs = [&](const char *key,
+			     std::vector<GpuJobRecord> &dst,
+			     auto status_ok) -> int {
 		const JsonValue *arr = v.find(key);
 		if (!arr)
 			return 0;
@@ -462,17 +545,43 @@ int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::strin
 			GpuJobRecord rec;
 			if (int rc = gpu_job_from_json(elem, rec, err); rc != 0)
 				return rc;
+			if (!status_ok(rec.status)) {
+				err = "job " + rec.id + " has invalid status '" +
+				      gpu_job_status_name(rec.status) + "' for list '" + key + "'";
+				return -EINVAL;
+			}
+			if (!seen_ids.insert(rec.id).second) {
+				err = "duplicate job id '" + rec.id + "' in scheduler state";
+				return -EINVAL;
+			}
+			uint64_t num = 0u;
+			if (parse_job_id_number(rec.id, num) && num > max_existing_id)
+				max_existing_id = num;
 			dst.push_back(std::move(rec));
 		}
 		return 0;
 	};
 
-	if (int rc = load_jobs("active", out.active); rc != 0)
+	if (int rc = load_jobs("active", out.active,
+			       [](GpuJobStatus s) { return s == GpuJobStatus::Running; });
+	    rc != 0) {
 		return rc;
-	if (int rc = load_jobs("queue", out.queue); rc != 0)
+	}
+	if (int rc = load_jobs("queue", out.queue,
+			       [](GpuJobStatus s) { return s == GpuJobStatus::Queued; });
+	    rc != 0) {
 		return rc;
-	if (int rc = load_jobs("history", out.history); rc != 0)
+	}
+	if (int rc = load_jobs("history", out.history,
+			       [](GpuJobStatus s) { return gpu_job_status_is_terminal(s); });
+	    rc != 0) {
 		return rc;
+	}
+
+	if (max_existing_id > 0u && out.next_job_id <= max_existing_id) {
+		err = "next_job_id must be greater than highest existing job id";
+		return -EINVAL;
+	}
 
 	if (const JsonValue *ys = v.find("yield_state")) {
 		if (!ys->is_object()) {
@@ -491,8 +600,11 @@ int gpu_sched_state_from_json(const JsonValue &v, GpuSchedState &out, std::strin
 		}
 		if (const JsonValue *ph = ys->find("paused_hold"); ph && ph->is_bool())
 			out.yield_state.paused_hold = ph->as_bool();
-		if (const JsonValue *tp = ys->find("transition_pid"); tp && tp->is_number())
-			out.yield_state.transition_pid = tp->as_int();
+		if (int rc = parse_pid_field(*ys, "transition_pid", out.yield_state.transition_pid,
+					     "yield_state", err);
+		    rc != 0) {
+			return rc;
+		}
 	}
 	return 0;
 }
@@ -501,6 +613,8 @@ std::string allocate_next_gpu_job_id(GpuSchedState &state)
 {
 	if (state.next_job_id == 0u)
 		state.next_job_id = 1u;
+	if (state.next_job_id > kGpuMaxJobId)
+		return {};
 	char buf[32];
 	std::snprintf(buf, sizeof(buf), "job_%04llu",
 		      static_cast<unsigned long long>(state.next_job_id));
@@ -570,15 +684,22 @@ bool reap_dead_gpu_entries(GpuSchedState &state,
 	std::vector<GpuJobRecord> live_active;
 	live_active.reserve(state.active.size());
 	for (auto &j : state.active) {
-		if (j.worker_pid > 0 && !is_alive(j.worker_pid)) {
+		const bool worker_alive = (j.worker_pid <= 0) || is_alive(j.worker_pid);
+		const bool group_alive  = (j.child_pgid > 1) && is_alive(-j.child_pgid);
+		if (!worker_alive && !group_alive) {
 			j.status      = GpuJobStatus::Failed;
 			j.exit_code   = -1;
 			j.finished_at = now_sec;
+			j.child_pgid  = 0;
 			if (j.error.empty())
 				j.error = "worker process died unexpectedly";
 			state.history.push_back(std::move(j));
 			changed = true;
 		} else {
+			if (!worker_alive && group_alive && j.error.empty()) {
+				j.error = "worker died while child process group still active";
+				changed = true;
+			}
 			live_active.push_back(std::move(j));
 		}
 	}
@@ -591,6 +712,7 @@ bool reap_dead_gpu_entries(GpuSchedState &state,
 			j.status      = GpuJobStatus::Cancelled;
 			j.exit_code   = -1;
 			j.finished_at = now_sec;
+			j.child_pgid  = 0;
 			if (j.error.empty())
 				j.error = "waiter process exited";
 			state.history.push_back(std::move(j));
@@ -834,6 +956,16 @@ int load_gpu_sched_state_file(const std::string &path, GpuSchedState &out, std::
 		err = "state file is not a regular file: " + path;
 		return -EINVAL;
 	}
+	if (st.st_uid != ::geteuid()) {
+		::close(fd);
+		err = "state file is not owned by current user: " + path;
+		return -EACCES;
+	}
+	if ((st.st_mode & 0022) != 0) {
+		::close(fd);
+		err = "refusing group/world-writable state file: " + path;
+		return -EPERM;
+	}
 	if (static_cast<uint64_t>(st.st_size) > kMaxStateFileBytes) {
 		::close(fd);
 		err = "state file exceeds maximum size: " + path;
@@ -863,9 +995,10 @@ int load_gpu_sched_state_file(const std::string &path, GpuSchedState &out, std::
 	}
 	::close(fd);
 
-	if (content.empty())
-		return 0;
-
+	if (content.empty()) {
+		err = "state file is empty or truncated: " + path;
+		return -EINVAL;
+	}
 	JsonValue root;
 	std::string jerr;
 	if (int rc = json_parse(content, root, &jerr); rc != 0) {
@@ -881,15 +1014,24 @@ int save_gpu_sched_state_file_atomic(const std::string &path,
 {
 	err.clear();
 	const std::string payload = json_stringify(gpu_sched_state_to_json(state)) + "\n";
-	const uint64_t seq = g_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-	const std::string tmp = path + ".tmp." +
-		std::to_string(static_cast<unsigned long>(::getpid())) + "." +
-		std::to_string(static_cast<unsigned long long>(seq));
-
-	int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	std::string tmp;
+	int fd = -1;
+	for (int attempt = 0; attempt < 64; ++attempt) {
+		const uint64_t seq = g_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+		tmp = path + ".tmp." +
+			std::to_string(static_cast<unsigned long>(::getpid())) + "." +
+			std::to_string(static_cast<unsigned long long>(seq));
+		fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd >= 0)
+			break;
+		if (errno != EEXIST) {
+			err = "open temp state file '" + tmp + "' failed: " + std::strerror(errno);
+			return -errno;
+		}
+	}
 	if (fd < 0) {
-		err = "open temp state file '" + tmp + "' failed: " + std::strerror(errno);
-		return -errno;
+		err = "exhausted temp state file retries for '" + path + "'";
+		return -EEXIST;
 	}
 
 	size_t written = 0u;
@@ -908,7 +1050,15 @@ int save_gpu_sched_state_file_atomic(const std::string &path,
 		}
 	}
 
-	if (::fsync(fd) != 0) {
+	int sync_rc = 0;
+#ifdef F_FULLFSYNC
+	sync_rc = ::fcntl(fd, F_FULLFSYNC);
+	if (sync_rc != 0 && (errno == ENOTSUP || errno == EINVAL))
+		sync_rc = ::fsync(fd);
+#else
+	sync_rc = ::fsync(fd);
+#endif
+	if (sync_rc != 0) {
 		int e = errno;
 		::close(fd);
 		::unlink(tmp.c_str());
@@ -927,6 +1077,7 @@ int save_gpu_sched_state_file_atomic(const std::string &path,
 		err = "rename temp state file to '" + path + "' failed: " + std::strerror(e);
 		return -e;
 	}
+	fsync_parent_dir(path);
 	return 0;
 }
 

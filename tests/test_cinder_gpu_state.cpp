@@ -260,6 +260,28 @@ void test_dead_pid_reaping()
 	/* Second pass with no new dead PIDs is a no-op. */
 	assert(!reap_dead_gpu_entries(st, is_alive, 1360));
 
+	/* Dead worker with LIVE child_pgid MUST retain GPU lease until group exits. */
+	GpuSchedState st_orphan;
+	auto j_orph = make_queued_job(st_orphan, kGpuDevR9700, 9001);
+	st_orphan.queue.push_back(j_orph);
+	assert(try_acquire_gpu_job(st_orphan, j_orph.id, 1370));
+	st_orphan.active[0].child_pgid = 9002;
+
+	std::set<int64_t> alive_orph = {-9002}; /* worker 9001 dead, group -9002 alive */
+	auto is_alive_orph = [&](int64_t pid) { return alive_orph.count(pid) > 0u; };
+	assert(reap_dead_gpu_entries(st_orphan, is_alive_orph, 1375));
+	assert(st_orphan.active.size() == 1u);
+	assert(active_gpu_device_mask(st_orphan) == kGpuDevR9700);
+	assert(!st_orphan.active[0].error.empty());
+
+	/* Once child_pgid group exits, reaper moves job to history and clears child_pgid. */
+	alive_orph.clear();
+	assert(reap_dead_gpu_entries(st_orphan, is_alive_orph, 1380));
+	assert(st_orphan.active.empty());
+	assert(st_orphan.history.size() == 1u);
+	assert(st_orphan.history[0].status == GpuJobStatus::Failed);
+	assert(st_orphan.history[0].child_pgid == 0);
+
 	std::printf("  [PASS] dead_pid_reaping\n");
 }
 
@@ -450,6 +472,60 @@ void test_json_roundtrip_and_atomic_persistence()
 	bad_mask["device_mask"] = 0x10;
 	assert(gpu_job_from_json(bad_mask, dummy, err) == -EINVAL);
 
+	/* Reject out-of-range / non-integer PIDs and PGIDs. */
+	for (const char *field : {"worker_pid", "child_pgid"}) {
+		for (int64_t bad_v : {int64_t(1), int64_t(-1), int64_t(2147483648LL), int64_t(4294967297LL)}) {
+			JsonValue bj = gpu_job_to_json(ja);
+			bj[field] = bad_v;
+			assert(gpu_job_from_json(bj, dummy, err) == -EINVAL);
+		}
+		JsonValue bj_flt = gpu_job_to_json(ja);
+		bj_flt[field] = 1.5;
+		assert(gpu_job_from_json(bj_flt, dummy, err) == -EINVAL);
+	}
+	{
+		JsonValue bad_tp = gpu_sched_state_to_json(orig);
+		bad_tp["yield_state"]["transition_pid"] = 1;
+		assert(gpu_sched_state_from_json(bad_tp, loaded, err) == -EINVAL);
+	}
+
+	/* Reject duplicate job IDs, next_job_id <= max_id, next_job_id > ceiling, and list-status mismatches. */
+	{
+		JsonValue dup = gpu_sched_state_to_json(orig);
+		dup["history"].push_back(gpu_job_to_json(jh)); /* duplicate jh.id */
+		assert(gpu_sched_state_from_json(dup, loaded, err) == -EINVAL);
+	}
+	{
+		JsonValue low_next = gpu_sched_state_to_json(orig);
+		low_next["next_job_id"] = 2; /* <= existing job_0003 */
+		assert(gpu_sched_state_from_json(low_next, loaded, err) == -EINVAL);
+	}
+	{
+		JsonValue huge_next = gpu_sched_state_to_json(orig);
+		huge_next["next_job_id"] = static_cast<int64_t>(kGpuMaxJobId + 1u);
+		assert(gpu_sched_state_from_json(huge_next, loaded, err) == -EINVAL);
+	}
+	{
+		GpuSchedState cap_st;
+		cap_st.next_job_id = kGpuMaxJobId + 1u;
+		assert(allocate_next_gpu_job_id(cap_st).empty());
+	}
+	{
+		JsonValue bad_act = gpu_sched_state_to_json(orig);
+		bad_act["active"].as_array()[0]["status"] = "queued";
+		assert(gpu_sched_state_from_json(bad_act, loaded, err) == -EINVAL);
+	}
+	{
+		JsonValue bad_q = gpu_sched_state_to_json(orig);
+		bad_q["queue"].as_array()[0]["status"] = "running";
+		assert(gpu_sched_state_from_json(bad_q, loaded, err) == -EINVAL);
+	}
+	{
+		JsonValue bad_h = gpu_sched_state_to_json(orig);
+		bad_h["history"].as_array()[0]["status"] = "running";
+		assert(gpu_sched_state_from_json(bad_h, loaded, err) == -EINVAL);
+	}
+
 	/* Reject symlink state dir, symlink jobs dir, regular-file state dir, symlink state.json. */
 	const std::string real_target = root + "/real_target";
 	assert(::mkdir(real_target.c_str(), 0700) == 0);
@@ -479,6 +555,30 @@ void test_json_roundtrip_and_atomic_persistence()
 		ofs << "{not valid json";
 	}
 	assert(load_gpu_sched_state_file(corrupt_state, loaded, err) == -EINVAL);
+
+	/* Reject empty (0-byte) truncated state.json and group-writable state.json. */
+	const std::string empty_state = root + "/empty_state.json";
+	{
+		std::ofstream ofs(empty_state);
+	}
+	assert(load_gpu_sched_state_file(empty_state, loaded, err) == -EINVAL);
+
+	const std::string writable_state = root + "/writable_state.json";
+	assert(save_gpu_sched_state_file_atomic(writable_state, orig, err) == 0);
+	assert(::chmod(writable_state.c_str(), 0620) == 0);
+	assert(load_gpu_sched_state_file(writable_state, loaded, err) == -EPERM);
+
+	/* Stale temp file collision (EEXIST) recovers cleanly via sequence retry. */
+	const std::string retry_state = root + "/retry_state.json";
+	for (int k = 0; k < 8; ++k) {
+		const std::string stale = retry_state + ".tmp." +
+			std::to_string(static_cast<unsigned long>(::getpid())) + "." +
+			std::to_string(k);
+		std::ofstream ofs(stale);
+		ofs << "stale";
+	}
+	assert(save_gpu_sched_state_file_atomic(retry_state, orig, err) == 0);
+	assert(load_gpu_sched_state_file(retry_state, loaded, err) == 0);
 
 	rm_rf(root);
 	std::printf("  [PASS] json_roundtrip_and_atomic_persistence\n");
