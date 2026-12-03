@@ -131,6 +131,52 @@ uint32_t GrammarBuilder::alt_rule(std::vector<Seq> alts)
 	return r;
 }
 
+GrammarBuilder::Snapshot GrammarBuilder::snapshot() const
+{
+	Snapshot s;
+	s.n_rules          = rules_.size();
+	s.n_sets           = sets_.size();
+	s.n_patterns       = patterns_.size();
+	s.n_elems          = n_elems_;
+	s.overflow         = overflow_;
+	s.n_union_rules    = union_rules_.size();
+	s.ws_rule          = ws_rule_;
+	s.string_rule      = string_rule_;
+	s.number_rule      = number_rule_;
+	s.esc_rule         = esc_rule_;
+	s.string_tail_rule = string_tail_rule_;
+	s.opt_frac_rule    = opt_frac_rule_;
+	s.char_unit_rule   = char_unit_rule_;
+	s.integer_rule     = integer_rule_;
+	s.value_rule       = value_rule_;
+	s.object_rule      = object_rule_;
+	s.array_rule       = array_rule_;
+	return s;
+}
+
+void GrammarBuilder::restore(const Snapshot &s)
+{
+	rules_.resize(s.n_rules);
+	for (size_t i = s.n_sets; i < sets_.size(); i++)
+		set_ids_.erase(sets_[i]);
+	sets_.resize(s.n_sets);
+	patterns_.resize(s.n_patterns);
+	n_elems_          = s.n_elems;
+	overflow_         = s.overflow;
+	union_rules_.resize(s.n_union_rules);
+	ws_rule_          = s.ws_rule;
+	string_rule_      = s.string_rule;
+	number_rule_      = s.number_rule;
+	esc_rule_         = s.esc_rule;
+	string_tail_rule_ = s.string_tail_rule;
+	opt_frac_rule_    = s.opt_frac_rule;
+	char_unit_rule_   = s.char_unit_rule;
+	integer_rule_     = s.integer_rule;
+	value_rule_       = s.value_rule;
+	object_rule_      = s.object_rule;
+	array_rule_       = s.array_rule;
+}
+
 uint32_t GrammarBuilder::repeat_rule(const Seq &item, const Seq &sep, uint32_t min, uint32_t max)
 {
 	if (max != kGrammarRepInf && max < min) {
@@ -1335,6 +1381,19 @@ void GrammarMatcher::fill_token_mask(const TokenTrie &trie,
 /* Bounded ECMA-262 regular-subset regex compiler (AST -> NFA -> DFA -> CFG)*/
 /* ------------------------------------------------------------------------ */
 
+struct CpRange {
+	uint32_t lo;
+	uint32_t hi;
+};
+
+using CpSet = std::vector<CpRange>;
+
+struct RegexDfa {
+	std::vector<CpSet>              alphabet; /* equivalence class -> disjoint sorted codepoint ranges */
+	std::vector<std::vector<int>>   trans;    /* trans[state][sym] -> next state or -1 */
+	std::vector<uint8_t>            accept;   /* 1 if accepting */
+};
+
 namespace {
 
 constexpr uint32_t kUnicodeMax           = 0x10FFFFu;
@@ -1345,12 +1404,6 @@ constexpr uint32_t kRegexRepeatInf       = 0xFFFFFFFFu;
 constexpr size_t   kMaxRegexPatternBytes = 4096u;
 constexpr size_t   kMaxRegexAstNodes     = 2048u;
 
-struct CpRange {
-	uint32_t lo;
-	uint32_t hi;
-};
-
-using CpSet = std::vector<CpRange>;
 
 void cp_normalize(CpSet &s)
 {
@@ -1965,11 +2018,6 @@ private:
 	}
 };
 
-struct RegexDfa {
-	std::vector<CpSet>              alphabet; /* equivalence class -> disjoint sorted codepoint ranges */
-	std::vector<std::vector<int>>   trans;    /* trans[state][sym] -> next state or -1 */
-	std::vector<uint8_t>            accept;   /* 1 if accepting */
-};
 
 /* Prune states that cannot reach any accepting state; returns -EINVAL if start state is dead. */
 int prune_dead_dfa_states(std::vector<CpSet> alphabet, const std::vector<std::vector<int>> &raw_trans,
@@ -4151,9 +4199,55 @@ DecimalBound scaled_to_decimal_bound(__int128 val, uint32_t s)
 
 int JsonSchemaCompiler::fail(int rc, const std::string &msg)
 {
+	last_fail_unsat_ = false;
 	if (err_.empty()) {
 		err_    = msg;
 		err_rc_ = rc;
+	}
+	return rc;
+}
+
+int JsonSchemaCompiler::fail_unsat(const std::string &msg)
+{
+	if (err_.empty()) {
+		err_             = msg;
+		err_rc_          = -EINVAL;
+		last_fail_unsat_ = true;
+	}
+	return -EINVAL;
+}
+
+int JsonSchemaCompiler::try_compile_unsat(const JsonValue &schema, uint32_t &out_rule, bool &unsat)
+{
+	unsat = false;
+	const GrammarBuilder::Snapshot snap = b_.snapshot();
+	auto saved_refs                     = ref_rules_;
+	const std::string saved_err         = err_;
+	const int saved_rc                  = err_rc_;
+	const bool saved_unsat              = last_fail_unsat_;
+	err_.clear();
+	err_rc_          = -EINVAL;
+	last_fail_unsat_ = false;
+	const int rc = compile(schema, out_rule);
+	if (rc == 0) {
+		err_             = saved_err;
+		err_rc_          = saved_rc;
+		last_fail_unsat_ = saved_unsat;
+		return 0;
+	}
+	b_.restore(snap);
+	ref_rules_ = std::move(saved_refs);
+	if (rc == -EINVAL && last_fail_unsat_) {
+		err_             = saved_err;
+		err_rc_          = saved_rc;
+		last_fail_unsat_ = saved_unsat;
+		unsat            = true;
+		return 0;
+	}
+	if (!saved_err.empty()) {
+		err_             = saved_err;
+		err_rc_          = saved_rc;
+		last_fail_unsat_ = saved_unsat;
 	}
 	return rc;
 }
@@ -4360,205 +4454,58 @@ std::vector<std::string> infer_schema_types(const JsonValue &schema)
 	return types;
 }
 
-/*
- * Compile a string sub-schema (minLength, maxLength, pattern, enum, const, type,
- * anyOf/oneOf, bool) into a RegexDfa. Sets is_empty = true (returning 0) if no
- * string can satisfy the schema (e.g., bool false or non-string type).
- */
-int compile_string_subschema_to_dfa(const JsonValue &schema, uint32_t max_states,
-				    RegexDfa &out, bool &is_empty, std::string *err)
+void collect_possible_types(const JsonValue &schema, std::vector<std::string> &out, bool &unbounded, int depth)
 {
-	is_empty = false;
-	out = RegexDfa{};
+	if (unbounded || depth > 16) {
+		unbounded = true;
+		return;
+	}
 	if (schema.is_bool()) {
-		if (!schema.as_bool()) {
-			is_empty = true;
-			return 0;
-		}
-		out = dfa_any_string();
-		return 0;
+		if (schema.as_bool())
+			unbounded = true;
+		return;
 	}
-	if (!schema.is_object()) {
-		set_err(err, "string sub-schema must be an object or boolean");
-		return -EINVAL;
+	if (!schema.is_object())
+		return;
+	const std::vector<std::string> direct = infer_schema_types(schema);
+	if (!direct.empty()) {
+		for (const std::string &t : direct)
+			if (std::find(out.begin(), out.end(), t) == out.end())
+				out.push_back(t);
+		return;
 	}
-	for (const std::string *k : schema.ordered_keys()) {
-		if (is_unsupported_key(*k, *schema.find(*k))) {
-			set_err(err, "unsupported JSON schema keyword '" + *k + "'");
-			return -ENOTSUP;
-		}
+	const JsonValue *any_of = schema.find("anyOf") ? schema.find("anyOf") : schema.find("oneOf");
+	if (any_of && any_of->is_array() && !any_of->as_array().empty()) {
+		for (const JsonValue &sub : any_of->as_array())
+			collect_possible_types(sub, out, unbounded, depth + 1);
+		return;
 	}
-	if (const JsonValue *t = schema.find("type")) {
-		const std::vector<std::string> ts = schema_types(*t);
-		if (ts.empty()) {
-			set_err(err, "'type' must be a string or non-empty array");
-			return -EINVAL;
-		}
-		if (std::find(ts.begin(), ts.end(), "string") == ts.end()) {
-			is_empty = true;
-			return 0;
-		}
-	}
-	const JsonValue *any_of = schema.find("anyOf");
-	const JsonValue *one_of = schema.find("oneOf");
-	if (any_of && one_of) {
-		set_err(err, "'anyOf' together with 'oneOf' is not supported");
-		return -ENOTSUP;
-	}
-	if (!any_of)
-		any_of = one_of;
+	unbounded = true;
+}
 
-	int64_t min_len = 0, max_len = -1;
-	if (const JsonValue *v = schema.find("minLength")) {
-		if (!parse_nonneg_int(*v, min_len)) {
-			set_err(err, "'minLength' must be a non-negative integer");
-			return -EINVAL;
-		}
-	}
-	if (const JsonValue *v = schema.find("maxLength")) {
-		if (!parse_nonneg_int(*v, max_len)) {
-			set_err(err, "'maxLength' must be a non-negative integer");
-			return -EINVAL;
-		}
-	}
-	if (max_len >= 0 && max_len < min_len) {
-		set_err(err, "'maxLength' is smaller than 'minLength'");
-		return -EINVAL;
-	}
-	if (min_len > 4096 || max_len > 4096) {
-		set_err(err, "string length bounds above 4096 are not supported");
-		return -ENOTSUP;
-	}
+std::vector<std::string> schema_possible_types(const JsonValue &schema)
+{
+	std::vector<std::string> out;
+	bool unbounded = false;
+	collect_possible_types(schema, out, unbounded, 0);
+	return unbounded ? std::vector<std::string>{} : out;
+}
 
-	RegexDfa pat_dfa;
-	bool has_pat = false;
-	if (const JsonValue *pat = schema.find("pattern")) {
-		if (!pat->is_string()) {
-			set_err(err, "'pattern' must be a string");
-			return -EINVAL;
+bool is_forbid_contradiction(const JsonValue &m, const std::string &forbid_key)
+{
+	const JsonValue *fb = m.find(forbid_key);
+	const JsonValue *rq = m.find("required");
+	if (!fb || !fb->is_array() || !rq || !rq->is_array())
+		return false;
+	for (const JsonValue &f : fb->as_array()) {
+		if (!f.is_string())
+			continue;
+		for (const JsonValue &r : rq->as_array()) {
+			if (r.is_string() && r.as_string() == f.as_string())
+				return true;
 		}
-		RegexCompileOptions ropts;
-		ropts.json_string    = true;
-		ropts.anchored       = false;
-		ropts.max_dfa_states = max_states;
-		int rc = compile_regex_to_dfa(pat->as_string(), ropts, pat_dfa, err);
-		if (rc != 0)
-			return rc;
-		has_pat = true;
 	}
-
-	RegexDfa base;
-	if (schema.find("const") || schema.find("enum")) {
-		std::vector<std::string> lits;
-		if (const JsonValue *c = schema.find("const")) {
-			if (c->is_string())
-				lits.push_back(c->as_string());
-		}
-		if (const JsonValue *en = schema.find("enum")) {
-			if (!en->is_array() || en->as_array().empty()) {
-				set_err(err, "'enum' must be a non-empty array");
-				return -EINVAL;
-			}
-			std::vector<std::string> en_strs;
-			for (const JsonValue &v : en->as_array()) {
-				if (v.is_string())
-					en_strs.push_back(v.as_string());
-			}
-			if (schema.find("const")) {
-				std::vector<std::string> inter;
-				for (const std::string &s : lits) {
-					if (std::find(en_strs.begin(), en_strs.end(), s) != en_strs.end())
-						inter.push_back(s);
-				}
-				lits = std::move(inter);
-			} else {
-				lits = std::move(en_strs);
-			}
-		}
-		std::vector<std::string> kept;
-		for (const std::string &s : lits) {
-			const int64_t len = static_cast<int64_t>(utf8_codepoint_len(s));
-			if (len < min_len || (max_len >= 0 && len > max_len))
-				continue;
-			if (has_pat && !dfa_accepts(pat_dfa, s))
-				continue;
-			kept.push_back(s);
-		}
-		if (kept.empty()) {
-			is_empty = true;
-			return 0;
-		}
-		int rc = dfa_from_literals(kept, max_states, base, err);
-		if (rc != 0)
-			return rc;
-	} else if (has_pat) {
-		base = std::move(pat_dfa);
-		if (min_len > 0 || max_len >= 0) {
-			RegexDfa prod;
-			std::string ierr;
-			int rc = intersect_dfa_length(base, min_len, max_len, max_states, prod, &ierr);
-			if (rc == -EINVAL) {
-				is_empty = true;
-				return 0;
-			}
-			if (rc != 0) {
-				set_err(err, ierr);
-				return rc;
-			}
-			base = std::move(prod);
-		}
-	} else if (min_len > 0 || max_len >= 0) {
-		int rc = dfa_for_length(min_len, max_len, max_states, base, err);
-		if (rc != 0)
-			return rc;
-	} else {
-		base = dfa_any_string();
-	}
-
-	if (any_of) {
-		if (!any_of->is_array() || any_of->as_array().empty()) {
-			set_err(err, "'anyOf'/'oneOf' must be a non-empty array");
-			return -EINVAL;
-		}
-		if (any_of->as_array().size() > 32u) {
-			set_err(err, "too many 'anyOf'/'oneOf' branches in string sub-schema");
-			return -ENOTSUP;
-		}
-		RegexDfa uni;
-		bool any_live = false;
-		for (const JsonValue &sub : any_of->as_array()) {
-			RegexDfa bd;
-			bool bempty = false;
-			int rc = compile_string_subschema_to_dfa(sub, max_states, bd, bempty, err);
-			if (rc != 0)
-				return rc;
-			if (bempty)
-				continue;
-			if (!any_live) {
-				uni = std::move(bd);
-				any_live = true;
-			} else {
-				RegexDfa merged;
-				bool uempty = false;
-				rc = dfa_binary_op(uni, bd, DfaBinOp::Or, max_states, merged, &uempty, "", err);
-				if (rc != 0)
-					return rc;
-				uni = std::move(merged);
-			}
-		}
-		if (!any_live) {
-			is_empty = true;
-			return 0;
-		}
-		RegexDfa inter;
-		int rc = dfa_binary_op(base, uni, DfaBinOp::And, max_states, inter, &is_empty, "", err);
-		if (rc != 0)
-			return rc;
-		out = std::move(inter);
-		return 0;
-	}
-	out = std::move(base);
-	return 0;
+	return false;
 }
 
 bool json_value_has_type(const JsonValue &v, const std::vector<std::string> &types)
@@ -4573,6 +4520,324 @@ bool json_value_has_type(const JsonValue &v, const std::vector<std::string> &typ
 }
 
 } /* namespace */
+
+int JsonSchemaCompiler::extract_const_enum_literals(const JsonValue &s, std::vector<JsonValue> &out_vals)
+{
+	out_vals.clear();
+	std::vector<JsonValue> vals;
+	if (const JsonValue *c = s.find("const"))
+		vals.push_back(*c);
+	if (const JsonValue *en = s.find("enum")) {
+		if (!en->is_array() || en->as_array().empty())
+			return fail(-EINVAL, "'enum' must be a non-empty array");
+		if (s.find("const")) {
+			std::vector<JsonValue> inter;
+			for (const JsonValue &lv : vals) {
+				for (const JsonValue &ev : en->as_array()) {
+					if (json_values_equal(lv, ev)) {
+						inter.push_back(lv);
+						break;
+					}
+				}
+			}
+			vals = std::move(inter);
+		} else {
+			for (const JsonValue &ev : en->as_array())
+				vals.push_back(ev);
+		}
+	}
+	std::vector<std::string> lt;
+	if (const JsonValue *t = s.find("type")) {
+		lt = schema_types(*t);
+		if (lt.empty())
+			return fail(-EINVAL, "'type' must be a string or non-empty array");
+	}
+	const bool pn = s.find("nullable") && s.find("nullable")->as_bool(false);
+	auto push_uniq = [&](const JsonValue &v) {
+		for (const JsonValue &ex : out_vals)
+			if (json_values_equal(ex, v))
+				return;
+		out_vals.push_back(v);
+	};
+	for (const JsonValue &v : vals) {
+		if (lt.empty() || (v.is_null() && pn) || json_value_has_type(v, lt))
+			push_uniq(v);
+	}
+	if (pn)
+		push_uniq(JsonValue(nullptr));
+	return 0;
+}
+
+int JsonSchemaCompiler::compile_string_subschema_to_dfa(const JsonValue &schema, uint32_t max_states,
+							 RegexDfa &out, bool &is_empty, std::string *err)
+{
+	is_empty = false;
+	out      = RegexDfa{};
+	const JsonValue *sp = resolve(schema);
+	if (!sp) {
+		set_err(err, err_);
+		return err_rc_;
+	}
+	if (sp->is_bool()) {
+		if (!sp->as_bool()) {
+			is_empty = true;
+			return 0;
+		}
+		out = dfa_any_string();
+		return 0;
+	}
+	if (!sp->is_object()) {
+		set_err(err, "string sub-schema must be an object or boolean");
+		return fail(-EINVAL, "string sub-schema must be an object or boolean");
+	}
+	if (sp->find("allOf") || sp->find("$ref")) {
+		bool su = false;
+		int rc  = merge_all_of(*sp, sp, &su);
+		if (su) {
+			is_empty = true;
+			return 0;
+		}
+		if (rc != 0) {
+			set_err(err, err_);
+			return rc;
+		}
+	}
+	const JsonValue &s = *sp;
+	for (const std::string *k : s.ordered_keys()) {
+		if (is_unsupported_key(*k, *s.find(*k))) {
+			const std::string msg = "unsupported JSON schema keyword '" + *k + "'";
+			set_err(err, msg);
+			return fail(-ENOTSUP, msg);
+		}
+	}
+	if (const JsonValue *t = s.find("type")) {
+		const std::vector<std::string> ts = schema_types(*t);
+		if (ts.empty()) {
+			set_err(err, "'type' must be a string or non-empty array");
+			return fail(-EINVAL, "'type' must be a string or non-empty array");
+		}
+		if (std::find(ts.begin(), ts.end(), "string") == ts.end()) {
+			is_empty = true;
+			return 0;
+		}
+	}
+	const bool has_if_cond = s.find("if") && (s.find("then") || s.find("else"));
+	if (has_if_cond) {
+		set_err(err, "conditional 'if'/'then'/'else' in string sub-schema is not supported");
+		return fail(-ENOTSUP, "conditional 'if'/'then'/'else' in string sub-schema is not supported");
+	}
+	const std::string k_excl_str = ikey("excl_str");
+	const std::string k_excl_sub = ikey("excl_sub");
+	for (const std::string *k : s.ordered_keys()) {
+		if (is_annotation_key(*k) || *k == "type" || *k == "nullable" || *k == "minLength" ||
+		    *k == "maxLength" || *k == "pattern" || *k == "const" || *k == "enum" ||
+		    *k == "anyOf" || *k == "oneOf" || *k == k_excl_str || *k == k_excl_sub ||
+		    *k == "if" || *k == "then" || *k == "else")
+			continue;
+		const std::string msg = "unsupported structural keyword '" + *k + "' in string sub-schema";
+		set_err(err, msg);
+		return fail(-ENOTSUP, msg);
+	}
+
+	const JsonValue *any_of = s.find("anyOf");
+	const JsonValue *one_of = s.find("oneOf");
+	if (any_of && one_of) {
+		set_err(err, "'anyOf' together with 'oneOf' is not supported");
+		return fail(-ENOTSUP, "'anyOf' together with 'oneOf' is not supported");
+	}
+	if (!any_of)
+		any_of = one_of;
+
+	int64_t min_len = 0, max_len = -1;
+	if (const JsonValue *v = s.find("minLength")) {
+		if (!parse_nonneg_int(*v, min_len)) {
+			set_err(err, "'minLength' must be a non-negative integer");
+			return fail(-EINVAL, "'minLength' must be a non-negative integer");
+		}
+	}
+	if (const JsonValue *v = s.find("maxLength")) {
+		if (!parse_nonneg_int(*v, max_len)) {
+			set_err(err, "'maxLength' must be a non-negative integer");
+			return fail(-EINVAL, "'maxLength' must be a non-negative integer");
+		}
+	}
+	if (max_len >= 0 && max_len < min_len) {
+		is_empty = true;
+		return 0;
+	}
+	if (min_len > 4096 || max_len > 4096) {
+		set_err(err, "string length bounds above 4096 are not supported");
+		return fail(-ENOTSUP, "string length bounds above 4096 are not supported");
+	}
+
+	RegexDfa pat_dfa;
+	bool has_pat = false;
+	if (const JsonValue *pat = s.find("pattern")) {
+		if (!pat->is_string()) {
+			set_err(err, "'pattern' must be a string");
+			return fail(-EINVAL, "'pattern' must be a string");
+		}
+		RegexCompileOptions ropts;
+		ropts.json_string    = true;
+		ropts.anchored       = false;
+		ropts.max_dfa_states = max_states;
+		int rc = compile_regex_to_dfa(pat->as_string(), ropts, pat_dfa, err);
+		if (rc != 0)
+			return fail(rc, err ? *err : "invalid regex pattern");
+		has_pat = true;
+	}
+
+	RegexDfa base;
+	if (s.find("const") || s.find("enum")) {
+		std::vector<std::string> lits;
+		if (const JsonValue *c = s.find("const")) {
+			if (c->is_string())
+				lits.push_back(c->as_string());
+		}
+		if (const JsonValue *en = s.find("enum")) {
+			if (!en->is_array() || en->as_array().empty()) {
+				set_err(err, "'enum' must be a non-empty array");
+				return fail(-EINVAL, "'enum' must be a non-empty array");
+			}
+			std::vector<std::string> en_strs;
+			for (const JsonValue &v : en->as_array()) {
+				if (v.is_string())
+					en_strs.push_back(v.as_string());
+			}
+			if (s.find("const")) {
+				std::vector<std::string> inter;
+				for (const std::string &str : lits) {
+					if (std::find(en_strs.begin(), en_strs.end(), str) != en_strs.end())
+						inter.push_back(str);
+				}
+				lits = std::move(inter);
+			} else {
+				lits = std::move(en_strs);
+			}
+		}
+		std::vector<std::string> kept;
+		for (const std::string &str : lits) {
+			const int64_t len = static_cast<int64_t>(utf8_codepoint_len(str));
+			if (len < min_len || (max_len >= 0 && len > max_len))
+				continue;
+			if (has_pat && !dfa_accepts(pat_dfa, str))
+				continue;
+			kept.push_back(str);
+		}
+		if (kept.empty()) {
+			is_empty = true;
+			return 0;
+		}
+		int rc = dfa_from_literals(kept, max_states, base, err);
+		if (rc != 0)
+			return fail(rc, err ? *err : "literal set exceeds DFA state limit");
+	} else if (has_pat) {
+		base = std::move(pat_dfa);
+		if (min_len > 0 || max_len >= 0) {
+			RegexDfa prod;
+			std::string ierr;
+			int rc = intersect_dfa_length(base, min_len, max_len, max_states, prod, &ierr);
+			if (rc == -EINVAL) {
+				is_empty = true;
+				return 0;
+			}
+			if (rc != 0) {
+				set_err(err, ierr);
+				return fail(rc, ierr);
+			}
+			base = std::move(prod);
+		}
+	} else if (min_len > 0 || max_len >= 0) {
+		int rc = dfa_for_length(min_len, max_len, max_states, base, err);
+		if (rc != 0)
+			return fail(rc, err ? *err : "string length bounds exceed DFA state limit");
+	} else {
+		base = dfa_any_string();
+	}
+
+	if (const JsonValue *es = s.find(k_excl_str); es && es->is_array() && !es->as_array().empty()) {
+		std::vector<std::string> ex_lits;
+		for (const JsonValue &v : es->as_array())
+			if (v.is_string())
+				ex_lits.push_back(v.as_string());
+		if (!ex_lits.empty()) {
+			RegexDfa ex_dfa, diff;
+			int rc = dfa_from_literals(ex_lits, max_states, ex_dfa, err);
+			if (rc != 0)
+				return fail(rc, err ? *err : "literal set exceeds DFA state limit");
+			rc = dfa_binary_op(base, ex_dfa, DfaBinOp::Diff, max_states, diff, &is_empty, "", err);
+			if (is_empty)
+				return 0;
+			if (rc != 0)
+				return fail(rc, err ? *err : "string DFA operation failed");
+			base = std::move(diff);
+		}
+	}
+	if (const JsonValue *eu = s.find(k_excl_sub); eu && eu->is_array() && !eu->as_array().empty()) {
+		for (const JsonValue &ex_s : eu->as_array()) {
+			RegexDfa ex_dfa, diff;
+			bool ex_empty = false;
+			int rc = compile_string_subschema_to_dfa(ex_s, max_states, ex_dfa, ex_empty, err);
+			if (rc != 0)
+				return rc;
+			if (ex_empty)
+				continue;
+			rc = dfa_binary_op(base, ex_dfa, DfaBinOp::Diff, max_states, diff, &is_empty, "", err);
+			if (is_empty)
+				return 0;
+			if (rc != 0)
+				return fail(rc, err ? *err : "string DFA operation failed");
+			base = std::move(diff);
+		}
+	}
+
+	if (any_of) {
+		if (!any_of->is_array() || any_of->as_array().empty()) {
+			set_err(err, "'anyOf'/'oneOf' must be a non-empty array");
+			return fail(-EINVAL, "'anyOf'/'oneOf' must be a non-empty array");
+		}
+		if (any_of->as_array().size() > 32u) {
+			set_err(err, "too many 'anyOf'/'oneOf' branches in string sub-schema");
+			return fail(-ENOTSUP, "too many 'anyOf'/'oneOf' branches in string sub-schema");
+		}
+		RegexDfa uni;
+		bool any_live = false;
+		for (const JsonValue &sub : any_of->as_array()) {
+			RegexDfa bd;
+			bool bempty = false;
+			int rc = compile_string_subschema_to_dfa(sub, max_states, bd, bempty, err);
+			if (rc != 0)
+				return rc;
+			if (bempty)
+				continue;
+			if (!any_live) {
+				uni      = std::move(bd);
+				any_live = true;
+			} else {
+				RegexDfa merged;
+				bool uempty = false;
+				rc = dfa_binary_op(uni, bd, DfaBinOp::Or, max_states, merged, &uempty, "", err);
+				if (rc != 0)
+					return fail(rc, err ? *err : "string DFA operation failed");
+				uni = std::move(merged);
+			}
+		}
+		if (!any_live) {
+			is_empty = true;
+			return 0;
+		}
+		RegexDfa inter;
+		int rc = dfa_binary_op(base, uni, DfaBinOp::And, max_states, inter, &is_empty, "", err);
+		if (is_empty)
+			return 0;
+		if (rc != 0)
+			return fail(rc, err ? *err : "string DFA operation failed");
+		out = std::move(inter);
+		return 0;
+	}
+	out = std::move(base);
+	return 0;
+}
 
 int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable)
 {
@@ -4594,7 +4859,7 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 			*unsatisfiable = true;
 			return -EINVAL;
 		}
-		return fail(-EINVAL, msg);
+		return fail_unsat(msg);
 	};
 
 	/* Property order: the referenced base first, then the extending siblings, then allOf entries. */
@@ -4840,6 +5105,18 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 					(*m)[*k] = v;
 				else if (cur->is_object() && v.is_object() && json_stringify(*cur) != json_stringify(v))
 					return fail(-ENOTSUP, "'allOf' with different 'additionalProperties' schemas is not supported");
+			} else if (*k == "minContains" || *k == "maxContains") {
+				int64_t tmp = 0;
+				if (!parse_nonneg_int(v, tmp))
+					return fail(-EINVAL, "'" + *k + "' must be a non-negative integer");
+				if (!p->find("contains"))
+					continue;
+				if (!cur || !cur->is_number() ||
+				    (is_lower_bound_key(*k) ? v.as_double() > cur->as_double()
+							    : v.as_double() < cur->as_double()))
+					(*m)[*k] = v;
+			} else if ((*k == "then" || *k == "else") && !p->find("if")) {
+				continue;
 			} else if ((is_lower_bound_key(*k) || is_upper_bound_key(*k)) && v.is_number()) {
 				/* Tightest bound wins. */
 				if (!cur || !cur->is_number() ||
@@ -4852,6 +5129,11 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 			} else if (json_stringify(*cur) != json_stringify(v)) {
 				return fail(-ENOTSUP, "'allOf' with conflicting '" + *k + "' is not supported");
 			}
+		}
+		if (p->find("contains") && !p->find("minContains")) {
+			const JsonValue *cur_mc = m->find("minContains");
+			if (!cur_mc || !cur_mc->is_number() || 1.0 > cur_mc->as_double())
+				(*m)["minContains"] = JsonValue(int64_t{1});
 		}
 	}
 	if (have_types) {
@@ -4913,7 +5195,7 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 {
 	if (schema.is_bool()) {
 		if (!schema.as_bool())
-			return fail(-EINVAL, "schema 'false' can never be satisfied");
+			return fail_unsat("schema 'false' can never be satisfied");
 		out_rule = b_.json_value_rule();
 		return 0;
 	}
@@ -4969,16 +5251,20 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 		return compile_if_then_else(schema, out_rule);
 
 	/* const / enum values must also satisfy a sibling 'type' (e.g. one merged in from an anyOf parent). */
-	const std::vector<std::string> lit_types = schema.find("type") ? schema_types(*schema.find("type"))
-								      : std::vector<std::string>{};
+	std::vector<std::string> lit_types;
+	if (const JsonValue *t = schema.find("type")) {
+		lit_types = schema_types(*t);
+		if (lit_types.empty())
+			return fail(-EINVAL, "'type' must be a string or non-empty array");
+	}
 	if (schema.find("const") || schema.find("enum")) {
 		std::vector<const JsonValue *> vals;
 		if (const JsonValue *c = schema.find("const")) {
 			vals.push_back(c);
 		}
 		if (const JsonValue *en = schema.find("enum")) {
-			if (!en->is_array())
-				return fail(-EINVAL, "'enum' must be an array");
+			if (!en->is_array() || en->as_array().empty())
+				return fail(-EINVAL, "'enum' must be a non-empty array");
 			if (schema.find("const")) {
 				std::vector<const JsonValue *> inter;
 				for (const JsonValue *v : vals) {
@@ -4995,12 +5281,132 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 					vals.push_back(&v);
 			}
 		}
+		const std::string k_excl_str = ikey("excl_str");
+		const std::string k_excl_sub = ikey("excl_sub");
+		const bool has_str_c = schema.find("pattern") || schema.find("minLength") || schema.find("maxLength") ||
+				       schema.find(k_excl_str) || schema.find(k_excl_sub);
+		RegexDfa str_dfa;
+		bool str_empty = false;
+		if (has_str_c) {
+			JsonValue str_s = JsonValue::make_object();
+			str_s["type"]   = "string";
+			for (const char *sk : {"pattern", "minLength", "maxLength"})
+				if (const JsonValue *sv = schema.find(sk))
+					str_s[sk] = *sv;
+			if (const JsonValue *es = schema.find(k_excl_str))
+				str_s[k_excl_str] = *es;
+			if (const JsonValue *eu = schema.find(k_excl_sub))
+				str_s[k_excl_sub] = *eu;
+			std::string serr;
+			int rc = compile_string_subschema_to_dfa(str_s, 256u, str_dfa, str_empty, &serr);
+			if (rc != 0)
+				return rc;
+		}
+		const bool has_num_c = schema.find("minimum") || schema.find("maximum") ||
+				       schema.find("exclusiveMinimum") || schema.find("exclusiveMaximum") ||
+				       schema.find("multipleOf");
+		bool has_lo = false, has_hi = false, strict_lo = false, strict_hi = false;
+		DecimalBound lo{}, hi{};
+		bool has_mo = false;
+		uint32_t mo_p = 1u, mo_s = 0u;
+		if (has_num_c) {
+			const JsonValue *mn  = schema.find("minimum");
+			const JsonValue *mx  = schema.find("maximum");
+			const JsonValue *emn = schema.find("exclusiveMinimum");
+			const JsonValue *emx = schema.find("exclusiveMaximum");
+			if (emn && !emn->is_bool() && !emn->is_number())
+				return fail(-EINVAL, "'exclusiveMinimum' must be a number or boolean");
+			if (emx && !emx->is_bool() && !emx->is_number())
+				return fail(-EINVAL, "'exclusiveMaximum' must be a number or boolean");
+			auto take_lo = [&](const DecimalBound &d, bool st) {
+				if (!has_lo || cmp_decimal(d, lo) > 0 || (cmp_decimal(d, lo) == 0 && st && !strict_lo)) {
+					lo = d; strict_lo = st; has_lo = true;
+				}
+			};
+			auto take_hi = [&](const DecimalBound &d, bool st) {
+				if (!has_hi || cmp_decimal(d, hi) < 0 || (cmp_decimal(d, hi) == 0 && st && !strict_hi)) {
+					hi = d; strict_hi = st; has_hi = true;
+				}
+			};
+			DecimalBound tmp;
+			if (mn) {
+				int rc = json_number_to_decimal(*mn, tmp, kMaxBoundFracDigits);
+				if (rc != 0)
+					return fail(rc, "invalid 'minimum'");
+				take_lo(tmp, emn && emn->is_bool() && emn->as_bool());
+			}
+			if (mx) {
+				int rc = json_number_to_decimal(*mx, tmp, kMaxBoundFracDigits);
+				if (rc != 0)
+					return fail(rc, "invalid 'maximum'");
+				take_hi(tmp, emx && emx->is_bool() && emx->as_bool());
+			}
+			if (emn && emn->is_number()) {
+				int rc = json_number_to_decimal(*emn, tmp, kMaxBoundFracDigits);
+				if (rc != 0)
+					return fail(rc, "invalid 'exclusiveMinimum'");
+				take_lo(tmp, true);
+			}
+			if (emx && emx->is_number()) {
+				int rc = json_number_to_decimal(*emx, tmp, kMaxBoundFracDigits);
+				if (rc != 0)
+					return fail(rc, "invalid 'exclusiveMaximum'");
+				take_hi(tmp, true);
+			}
+			if (const JsonValue *mo = schema.find("multipleOf")) {
+				std::string merr;
+				int rc = parse_multiple_of(*mo, mo_p, mo_s, merr);
+				if (rc != 0)
+					return fail(rc, merr);
+				has_mo = true;
+			}
+		}
+		auto num_matches = [&](const JsonValue &v) -> bool {
+			if (!has_num_c)
+				return true;
+			DecimalBound vd;
+			if (json_number_to_decimal(v, vd, kMaxBoundFracDigits) != 0)
+				return false;
+			if (has_lo) {
+				const int c = cmp_decimal(vd, lo);
+				if (c < 0 || (c == 0 && strict_lo))
+					return false;
+			}
+			if (has_hi) {
+				const int c = cmp_decimal(vd, hi);
+				if (c > 0 || (c == 0 && strict_hi))
+					return false;
+			}
+			if (has_mo) {
+				const uint32_t S = std::max<uint32_t>(mo_s, static_cast<uint32_t>(vd.frac.size()));
+				__int128 pow10_S = 1;
+				for (uint32_t i = 0u; i < S; i++)
+					pow10_S *= 10;
+				__int128 pow10_diff = 1;
+				for (uint32_t i = mo_s; i < S; i++)
+					pow10_diff *= 10;
+				__int128 f = 0;
+				for (uint32_t i = 0u; i < S; i++)
+					f = f * 10 + (i < vd.frac.size() ? static_cast<int>(vd.frac[i] - '0') : 0);
+				const __int128 mag = static_cast<__int128>(vd.ip) * pow10_S + f;
+				const __int128 step = static_cast<__int128>(mo_p) * pow10_diff;
+				if (mag % step != 0)
+					return false;
+			}
+			return true;
+		};
 		std::vector<const JsonValue *> kept;
-		for (const JsonValue *v : vals)
-			if (lit_types.empty() || (v->is_null() && nullable) || json_value_has_type(*v, lit_types))
-				kept.push_back(v);
+		for (const JsonValue *v : vals) {
+			if (!lit_types.empty() && !(v->is_null() && nullable) && !json_value_has_type(*v, lit_types))
+				continue;
+			if (has_str_c && v->is_string() && (str_empty || !dfa_accepts(str_dfa, v->as_string())))
+				continue;
+			if (has_num_c && v->is_number() && !num_matches(*v))
+				continue;
+			kept.push_back(v);
+		}
 		if (kept.empty() && !nullable)
-			return fail(-EINVAL, "no 'enum'/'const' value matches the declared constraints");
+			return fail_unsat("no 'enum'/'const' value matches the declared constraints");
 		JsonValue null_v(nullptr);
 		if (nullable)
 			kept.push_back(&null_v);
@@ -5030,10 +5436,13 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 		}
 		for (const JsonValue &sub : any_of->as_array()) {
 			uint32_t r = 0u;
+			bool branch_unsat = false;
 			if (!has_siblings) {
-				int rc = compile(sub, r);
+				int rc = try_compile_unsat(sub, r, branch_unsat);
 				if (rc != 0)
 					return rc;
+				if (branch_unsat)
+					continue;
 			} else {
 				auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
 				JsonValue both = JsonValue::make_array();
@@ -5043,20 +5452,21 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 				const JsonValue *cp = combo.get();
 				owned_.push_back(std::move(combo));
 				const JsonValue *merged = nullptr;
-				bool branch_unsat = false;
 				int rc = merge_all_of(*cp, merged, &branch_unsat);
 				if (branch_unsat)
 					continue; /* branch contradicts the siblings: it has no instance */
 				if (rc != 0)
 					return rc;
-				rc = compile(*merged, r);
+				rc = try_compile_unsat(*merged, r, branch_unsat);
 				if (rc != 0)
 					return rc;
+				if (branch_unsat)
+					continue;
 			}
 			alts.push_back({GrammarBuilder::ref(r)});
 		}
 		if (alts.empty() && !nullable)
-			return fail(-EINVAL, "no 'anyOf'/'oneOf' branch can be satisfied");
+			return fail_unsat("no 'anyOf'/'oneOf' branch can be satisfied");
 	} else {
 		std::vector<std::string> types;
 		if (const JsonValue *t = schema.find("type")) {
@@ -5149,7 +5559,7 @@ int JsonSchemaCompiler::compile_string(const JsonValue &schema, GrammarBuilder::
 			return fail(-EINVAL, "'maxLength' must be a non-negative integer");
 	}
 	if (max_len >= 0 && max_len < min_len)
-		return fail(-EINVAL, "'maxLength' is smaller than 'minLength'");
+		return fail_unsat("'maxLength' is smaller than 'minLength'");
 	if (min_len > 4096 || max_len > 4096)
 		return fail(-ENOTSUP, "string length bounds above 4096 are not supported");
 
@@ -5180,17 +5590,13 @@ int JsonSchemaCompiler::compile_string(const JsonValue &schema, GrammarBuilder::
 				RegexDfa prod;
 				rc = intersect_dfa_length(dfa, min_len, max_len, ropts.max_dfa_states, prod, &rerr);
 				if (rc != 0)
-					return fail(rc, rerr);
+					return rc == -EINVAL ? fail_unsat(rerr) : fail(rc, rerr);
 				dfa = std::move(prod);
 			}
 		} else if (min_len > 0 || max_len >= 0) {
 			int rc = dfa_for_length(min_len, max_len, ropts.max_dfa_states, dfa, &rerr);
 			if (rc != 0)
 				return fail(rc, rerr);
-		} else if (!has_excl_subs) {
-			/* Fast path: plain string excluding exact literal(s). */
-			out.push_back(GrammarBuilder::ref(b_.json_string_excluding_rule(std::move(excl_strs))));
-			return 0;
 		} else {
 			dfa = dfa_any_string();
 		}
@@ -5203,7 +5609,7 @@ int JsonSchemaCompiler::compile_string(const JsonValue &schema, GrammarBuilder::
 			rc = dfa_binary_op(dfa, excl_dfa, DfaBinOp::Diff, ropts.max_dfa_states, diff, nullptr,
 					   "string constraints can never be satisfied", &rerr);
 			if (rc != 0)
-				return fail(rc, rerr);
+				return rc == -EINVAL ? fail_unsat(rerr) : fail(rc, rerr);
 			dfa = std::move(diff);
 		}
 		if (has_excl_subs) {
@@ -5212,14 +5618,14 @@ int JsonSchemaCompiler::compile_string(const JsonValue &schema, GrammarBuilder::
 				bool ex_empty = false;
 				int rc = compile_string_subschema_to_dfa(ex_s, ropts.max_dfa_states, ex_dfa, ex_empty, &rerr);
 				if (rc != 0)
-					return fail(rc, rerr);
+					return rc;
 				if (ex_empty)
 					continue;
 				RegexDfa diff;
 				rc = dfa_binary_op(dfa, ex_dfa, DfaBinOp::Diff, ropts.max_dfa_states, diff, nullptr,
 						   "string constraints can never be satisfied", &rerr);
 				if (rc != 0)
-					return fail(rc, rerr);
+					return rc == -EINVAL ? fail_unsat(rerr) : fail(rc, rerr);
 				dfa = std::move(diff);
 			}
 		}
@@ -5316,11 +5722,11 @@ int JsonSchemaCompiler::compile_integer(const JsonValue &schema, GrammarBuilder:
 			return 0;
 		}
 		if (has_lo && has_hi && lo > hi)
-			return fail(-EINVAL, "integer bounds can never be satisfied");
+			return fail_unsat("integer bounds can never be satisfied");
 		std::vector<GrammarBuilder::Seq> alts;
 		int_range(b_, has_lo, lo, has_hi, hi, alts);
 		if (alts.empty())
-			return fail(-EINVAL, "integer bounds can never be satisfied");
+			return fail_unsat("integer bounds can never be satisfied");
 		out.push_back(GrammarBuilder::ref(b_.alt_rule(std::move(alts))));
 		return 0;
 	}
@@ -5352,7 +5758,7 @@ int JsonSchemaCompiler::compile_integer(const JsonValue &schema, GrammarBuilder:
 	if (has_hi)
 		hi = floor_div_i64(hi, dd) * dd;
 	if (has_lo && has_hi && lo > hi)
-		return fail(-EINVAL, "integer bounds and 'multipleOf' can never be satisfied");
+		return fail_unsat("integer bounds and 'multipleOf' can never be satisfied");
 	if (has_lo && has_hi && (hi - lo) / dd <= kMaxEnumMultiples) {
 		std::vector<std::string> lits;
 		for (int64_t cur = lo; cur <= hi; cur += dd)
@@ -5378,7 +5784,7 @@ int JsonSchemaCompiler::compile_integer(const JsonValue &schema, GrammarBuilder:
 	if (b_.over_budget())
 		return fail(-E2BIG, "integer bounds and 'multipleOf' exceed grammar size limits");
 	if (alts.empty())
-		return fail(-EINVAL, "integer bounds and 'multipleOf' can never be satisfied");
+		return fail_unsat("integer bounds and 'multipleOf' can never be satisfied");
 	out.push_back(GrammarBuilder::ref(b_.alt_rule(std::move(alts))));
 	return 0;
 }
@@ -5469,7 +5875,7 @@ int JsonSchemaCompiler::compile_number(const JsonValue &schema, GrammarBuilder::
 	if (has_lo && has_hi) {
 		const int c = cmp_decimal(lo, hi);
 		if (c > 0 || (c == 0 && (strict_lo || strict_hi)))
-			return fail(-EINVAL, "number bounds can never be satisfied");
+			return fail_unsat("number bounds can never be satisfied");
 	}
 
 	if (!has_lo && !has_hi && !has_mo) {
@@ -5496,7 +5902,7 @@ int JsonSchemaCompiler::compile_number(const JsonValue &schema, GrammarBuilder::
 					       has_m_hi, lo.ip, lo.frac, strict_lo, alts);
 		}
 		if (alts.empty())
-			return fail(-EINVAL, "number bounds can never be satisfied");
+			return fail_unsat("number bounds can never be satisfied");
 		out.push_back(GrammarBuilder::ref(b_.alt_rule(std::move(alts))));
 		return 0;
 	}
@@ -5595,7 +6001,7 @@ int JsonSchemaCompiler::compile_number(const JsonValue &schema, GrammarBuilder::
 		k_hi = floor_div_i128(target, step_S);
 	}
 	if (has_lo && has_hi && k_lo > k_hi)
-		return fail(-EINVAL, "number bounds and 'multipleOf' can never be satisfied");
+		return fail_unsat("number bounds and 'multipleOf' can never be satisfied");
 
 	/* Finite small set of multiples: build an exact prefix-shared decimal tree. */
 	if (has_lo && has_hi && (k_hi - k_lo) <= kMaxEnumMultiples) {
@@ -5692,7 +6098,7 @@ int JsonSchemaCompiler::compile_number(const JsonValue &schema, GrammarBuilder::
 	if (b_.over_budget())
 		return fail(-E2BIG, "number bounds and 'multipleOf' exceed grammar size limits");
 	if (alts.empty())
-		return fail(-EINVAL, "number bounds and 'multipleOf' can never be satisfied");
+		return fail_unsat("number bounds and 'multipleOf' can never be satisfied");
 	out.push_back(GrammarBuilder::ref(b_.alt_rule(std::move(alts))));
 	return 0;
 }
@@ -5746,6 +6152,22 @@ int JsonSchemaCompiler::negate_const_enum(const JsonValue *base_prop, const std:
 		}
 	}
 
+	if (bp) {
+		const GrammarBuilder::Snapshot snap = b_.snapshot();
+		auto saved_refs = ref_rules_;
+		uint32_t tmp_r = 0u;
+		bool bp_unsat = false;
+		int rc = try_compile_unsat(*bp, tmp_r, bp_unsat);
+		b_.restore(snap);
+		ref_rules_ = std::move(saved_refs);
+		if (rc != 0)
+			return rc;
+		if (bp_unsat) {
+			unsatisfiable = true;
+			return 0;
+		}
+	}
+
 	auto is_excluded = [&](const JsonValue &v) {
 		for (const JsonValue *ex : excluded)
 			if (json_values_equal(v, *ex))
@@ -5753,45 +6175,16 @@ int JsonSchemaCompiler::negate_const_enum(const JsonValue *base_prop, const std:
 		return false;
 	};
 
-	const bool bp_nullable = bp && bp->find("nullable") && bp->find("nullable")->as_bool(false);
-
 	/* 1. If base_prop is itself enum/const, filter out excluded literals directly. */
 	if (bp && (bp->find("const") || bp->find("enum"))) {
 		std::vector<JsonValue> vals;
-		if (const JsonValue *c = bp->find("const"))
-			vals.push_back(*c);
-		if (const JsonValue *en = bp->find("enum")) {
-			if (!en->is_array())
-				return fail(-EINVAL, "'enum' must be an array");
-			if (bp->find("const")) {
-				std::vector<JsonValue> inter;
-				for (const JsonValue &lv : vals)
-					for (const JsonValue &ev : en->as_array())
-						if (json_values_equal(lv, ev)) {
-							inter.push_back(lv);
-							break;
-						}
-				vals = std::move(inter);
-			} else {
-				for (const JsonValue &ev : en->as_array())
-					vals.push_back(ev);
-			}
-		}
-		const std::vector<std::string> lt = bp->find("type") ? schema_types(*bp->find("type"))
-								     : std::vector<std::string>{};
+		int rc = extract_const_enum_literals(*bp, vals);
+		if (rc != 0)
+			return rc;
 		std::vector<JsonValue> kept;
 		for (const JsonValue &v : vals) {
-			if (!lt.empty() && !(v.is_null() && bp_nullable) && !json_value_has_type(v, lt))
-				continue;
 			if (!is_excluded(v))
 				kept.push_back(v);
-		}
-		if (bp_nullable && !is_excluded(JsonValue(nullptr))) {
-			bool has_null = false;
-			for (const JsonValue &v : kept)
-				has_null = has_null || v.is_null();
-			if (!has_null)
-				kept.push_back(JsonValue(nullptr));
 		}
 		if (kept.empty()) {
 			unsatisfiable = true;
@@ -5805,6 +6198,123 @@ int JsonSchemaCompiler::negate_const_enum(const JsonValue *base_prop, const std:
 			for (const JsonValue &v : kept)
 				arr.push_back(v);
 			(*res)["enum"] = std::move(arr);
+		}
+		bool has_other = false;
+		for (const std::string *k : bp->ordered_keys()) {
+			if (!is_annotation_key(*k) && *k != "const" && *k != "enum" &&
+			    *k != "type" && *k != "nullable") {
+				has_other = true;
+				break;
+			}
+		}
+		if (has_other) {
+			auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
+			JsonValue arr = JsonValue::make_array();
+			arr.push_back(*bp);
+			arr.push_back(*res);
+			(*combo)["allOf"] = std::move(arr);
+			const JsonValue *cp = combo.get();
+			owned_.push_back(std::move(combo));
+			const JsonValue *merged = nullptr;
+			bool bu = false;
+			rc = merge_all_of(*cp, merged, &bu);
+			if (bu) {
+				unsatisfiable = true;
+				return 0;
+			}
+			if (rc != 0)
+				return rc;
+			const GrammarBuilder::Snapshot snap = b_.snapshot();
+			auto saved_refs = ref_rules_;
+			uint32_t tmp_r = 0u;
+			bool m_unsat = false;
+			rc = try_compile_unsat(*merged, tmp_r, m_unsat);
+			b_.restore(snap);
+			ref_rules_ = std::move(saved_refs);
+			if (rc != 0)
+				return rc;
+			if (m_unsat) {
+				unsatisfiable = true;
+				return 0;
+			}
+			out_schema = merged;
+			return 0;
+		}
+		out_schema = res.get();
+		owned_.push_back(std::move(res));
+		return 0;
+	}
+
+	/* 1b. If base_prop uses anyOf/oneOf/if, negate excluded types/values and intersect via allOf. */
+	if (bp && (bp->find("anyOf") || bp->find("oneOf") || (bp->find("if") && (bp->find("then") || bp->find("else"))))) {
+		const std::vector<std::string> poss = schema_possible_types(*bp);
+		std::vector<const JsonValue *> eff_excl;
+		for (const JsonValue *ex : excluded) {
+			if (poss.empty() || json_value_has_type(*ex, poss))
+				eff_excl.push_back(ex);
+		}
+		if (eff_excl.empty()) {
+			out_schema = bp;
+			return 0;
+		}
+		const JsonValue *pure_neg = nullptr;
+		bool pure_unsat = false;
+		int rc = negate_const_enum(nullptr, eff_excl, pure_neg, pure_unsat);
+		if (rc != 0)
+			return rc;
+		if (pure_unsat) {
+			unsatisfiable = true;
+			return 0;
+		}
+		std::vector<JsonValue> cand_alts;
+		if (const JsonValue *ao = pure_neg->find("anyOf"); ao && ao->is_array()) {
+			for (const JsonValue &b : ao->as_array())
+				cand_alts.push_back(b);
+		} else {
+			cand_alts.push_back(*pure_neg);
+		}
+		std::vector<JsonValue> live;
+		for (const JsonValue &ca : cand_alts) {
+			auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
+			JsonValue arr = JsonValue::make_array();
+			arr.push_back(*bp);
+			arr.push_back(ca);
+			(*combo)["allOf"] = std::move(arr);
+			const JsonValue *cp = combo.get();
+			owned_.push_back(std::move(combo));
+			const JsonValue *merged = nullptr;
+			bool bu = false;
+			rc = merge_all_of(*cp, merged, &bu);
+			if (bu)
+				continue;
+			if (rc != 0)
+				return rc;
+			if (is_forbid_contradiction(*merged, ikey("forbid")))
+				continue;
+			const GrammarBuilder::Snapshot snap = b_.snapshot();
+			auto saved_refs = ref_rules_;
+			uint32_t tmp_r = 0u;
+			bool br_unsat = false;
+			rc = try_compile_unsat(*merged, tmp_r, br_unsat);
+			b_.restore(snap);
+			ref_rules_ = std::move(saved_refs);
+			if (rc != 0)
+				return rc;
+			if (!br_unsat)
+				live.push_back(*merged);
+		}
+		if (live.empty()) {
+			unsatisfiable = true;
+			return 0;
+		}
+		auto res = std::make_unique<JsonValue>(JsonValue::make_object());
+		if (live.size() == 1u) {
+			*res = std::move(live[0]);
+		} else {
+			JsonValue arr = JsonValue::make_array();
+			for (JsonValue &v : live)
+				arr.push_back(std::move(v));
+			(*res)["anyOf"] = std::move(arr);
 		}
 		out_schema = res.get();
 		owned_.push_back(std::move(res));
@@ -6097,6 +6607,24 @@ int JsonSchemaCompiler::negate_const_enum(const JsonValue *base_prop, const std:
 		}
 	}
 
+	if (bp && !branches.empty()) {
+		std::vector<JsonValue> live;
+		for (JsonValue &br : branches) {
+			const GrammarBuilder::Snapshot snap = b_.snapshot();
+			auto saved_refs = ref_rules_;
+			uint32_t tmp_r = 0u;
+			bool br_unsat = false;
+			int rc = try_compile_unsat(br, tmp_r, br_unsat);
+			b_.restore(snap);
+			ref_rules_ = std::move(saved_refs);
+			if (rc != 0)
+				return rc;
+			if (!br_unsat)
+				live.push_back(std::move(br));
+		}
+		branches = std::move(live);
+	}
+
 	if (branches.empty()) {
 		unsatisfiable = true;
 		return 0;
@@ -6160,51 +6688,7 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 		return 0;
 	}
 
-	/* Case 1: const / enum predicate (plus optional type/nullable). */
-	{
-		bool only_lit = (cs->find("const") || cs->find("enum"));
-		for (const std::string &k : ckeys)
-			only_lit = only_lit && (k == "const" || k == "enum" || k == "type" || k == "nullable");
-		if (only_lit) {
-			std::vector<const JsonValue *> vals;
-			if (const JsonValue *c = cs->find("const"))
-				vals.push_back(c);
-			if (const JsonValue *en = cs->find("enum")) {
-				if (!en->is_array())
-					return fail(-EINVAL, "'enum' must be an array");
-				if (cs->find("const")) {
-					std::vector<const JsonValue *> inter;
-					for (const JsonValue *v : vals)
-						for (const JsonValue &ev : en->as_array())
-							if (json_values_equal(*v, ev)) {
-								inter.push_back(v);
-								break;
-							}
-					vals = std::move(inter);
-				} else {
-					for (const JsonValue &ev : en->as_array())
-						vals.push_back(&ev);
-				}
-			}
-			const std::vector<std::string> lt = cs->find("type") ? schema_types(*cs->find("type"))
-									     : std::vector<std::string>{};
-			const bool cn = cs->find("nullable") && cs->find("nullable")->as_bool(false);
-			std::vector<const JsonValue *> eff;
-			for (const JsonValue *v : vals)
-				if (lt.empty() || (v->is_null() && cn) || json_value_has_type(*v, lt))
-					eff.push_back(v);
-			JsonValue null_v(nullptr);
-			if (cn)
-				eff.push_back(&null_v);
-			if (eff.empty()) {
-				out_schema = item_schema;
-				return 0;
-			}
-			return negate_const_enum(item_schema, eff, out_schema, unsatisfiable);
-		}
-	}
-
-	/* Resolve item_schema so we can intersect with complement branches. */
+	/* Resolve and pre-validate item_schema so we can intersect with complement branches. */
 	const JsonValue *is_res = nullptr;
 	if (item_schema) {
 		is_res = resolve(*item_schema);
@@ -6226,30 +6710,57 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 			if (rc != 0)
 				return rc;
 		}
+		if (is_res) {
+			const GrammarBuilder::Snapshot snap = b_.snapshot();
+			auto saved_refs = ref_rules_;
+			uint32_t tmp_r = 0u;
+			bool is_unsat = false;
+			int rc = try_compile_unsat(*is_res, tmp_r, is_unsat);
+			b_.restore(snap);
+			ref_rules_ = std::move(saved_refs);
+			if (rc != 0)
+				return rc;
+			if (is_unsat) {
+				unsatisfiable = true;
+				return 0;
+			}
+		}
 	}
 
 	auto intersect_with_item = [&](const std::vector<JsonValue> &neg_alts) -> int {
 		std::vector<JsonValue> live;
 		for (const JsonValue &na : neg_alts) {
-			if (!is_res) {
-				live.push_back(na);
-				continue;
+			const JsonValue *cand = &na;
+			if (is_res) {
+				auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
+				JsonValue arr = JsonValue::make_array();
+				arr.push_back(*is_res);
+				arr.push_back(na);
+				(*combo)["allOf"] = std::move(arr);
+				const JsonValue *cp = combo.get();
+				owned_.push_back(std::move(combo));
+				const JsonValue *merged = nullptr;
+				bool bu = false;
+				int rc = merge_all_of(*cp, merged, &bu);
+				if (bu)
+					continue;
+				if (rc != 0)
+					return rc;
+				if (is_forbid_contradiction(*merged, ikey("forbid")))
+					continue;
+				cand = merged;
 			}
-			auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
-			JsonValue arr = JsonValue::make_array();
-			arr.push_back(*is_res);
-			arr.push_back(na);
-			(*combo)["allOf"] = std::move(arr);
-			const JsonValue *cp = combo.get();
-			owned_.push_back(std::move(combo));
-			const JsonValue *merged = nullptr;
-			bool bu = false;
-			int rc = merge_all_of(*cp, merged, &bu);
-			if (bu)
-				continue;
+			const GrammarBuilder::Snapshot snap = b_.snapshot();
+			auto saved_refs = ref_rules_;
+			uint32_t tmp_r = 0u;
+			bool br_unsat = false;
+			int rc = try_compile_unsat(*cand, tmp_r, br_unsat);
+			b_.restore(snap);
+			ref_rules_ = std::move(saved_refs);
 			if (rc != 0)
 				return rc;
-			live.push_back(*merged);
+			if (!br_unsat)
+				live.push_back(*cand);
 		}
 		if (live.empty()) {
 			unsatisfiable = true;
@@ -6269,6 +6780,55 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 		return 0;
 	};
 
+	/* Case 1: const / enum predicate (plus optional type/nullable). */
+	{
+		bool only_lit = (cs->find("const") || cs->find("enum"));
+		for (const std::string &k : ckeys)
+			only_lit = only_lit && (k == "const" || k == "enum" || k == "type" || k == "nullable");
+		if (only_lit) {
+			std::vector<JsonValue> eff_vals;
+			int rc = extract_const_enum_literals(*cs, eff_vals);
+			if (rc != 0)
+				return rc;
+			if (eff_vals.empty()) {
+				out_schema = item_schema;
+				return 0;
+			}
+			const std::vector<std::string> item_poss = is_res ? schema_possible_types(*is_res)
+									  : std::vector<std::string>{};
+			std::vector<const JsonValue *> eff_ptrs;
+			for (const JsonValue &v : eff_vals) {
+				if (item_poss.empty() || json_value_has_type(v, item_poss))
+					eff_ptrs.push_back(&v);
+			}
+			if (eff_ptrs.empty()) {
+				out_schema = item_schema;
+				return 0;
+			}
+			const JsonValue *pure_neg = nullptr;
+			bool pure_unsat = false;
+			rc = negate_const_enum(nullptr, eff_ptrs, pure_neg, pure_unsat);
+			if (rc != 0)
+				return rc;
+			if (pure_unsat) {
+				unsatisfiable = true;
+				return 0;
+			}
+			if (!is_res) {
+				out_schema = pure_neg;
+				return 0;
+			}
+			std::vector<JsonValue> neg_alts;
+			if (const JsonValue *ao = pure_neg->find("anyOf"); ao && ao->is_array()) {
+				for (const JsonValue &b : ao->as_array())
+					neg_alts.push_back(b);
+			} else {
+				neg_alts.push_back(*pure_neg);
+			}
+			return intersect_with_item(neg_alts);
+		}
+	}
+
 	/* Case 2: pure type check (e.g., {"type": "string"} or {"type": ["integer", "boolean"]}). */
 	{
 		bool only_type = cs->find("type") != nullptr;
@@ -6278,7 +6838,7 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 			std::vector<std::string> ct = schema_types(*cs->find("type"));
 			if (cs->find("nullable") && cs->find("nullable")->as_bool(false))
 				ct.push_back("null");
-			const std::vector<std::string> item_types = is_res ? infer_schema_types(*is_res)
+			const std::vector<std::string> item_types = is_res ? schema_possible_types(*is_res)
 									   : std::vector<std::string>{};
 			const bool has_int = std::find(ct.begin(), ct.end(), "integer") != ct.end();
 			const bool has_num = std::find(ct.begin(), ct.end(), "number") != ct.end();
@@ -6340,7 +6900,7 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 				}
 			}
 			/* Check if item is a string whose complement is empty. */
-			if (is_res && !cs->find("type")) {
+			if (is_res) {
 				const auto it = infer_schema_types(*is_res);
 				if (it.size() == 1u && it[0] == "string") {
 					RegexDfa idfa, diff;
@@ -6374,7 +6934,7 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 		}
 		if (only_num) {
 			/* Reject complementing integer range within general number. */
-			const auto item_types = is_res ? infer_schema_types(*is_res) : std::vector<std::string>{};
+			const auto item_types = is_res ? schema_possible_types(*is_res) : std::vector<std::string>{};
 			if (cnum_type == "integer" &&
 			    (item_types.empty() || std::find(item_types.begin(), item_types.end(), "number") != item_types.end()))
 				return fail(-ENOTSUP, "'maxContains' complementing 'integer' within 'number' is not supported");
@@ -6465,36 +7025,50 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 				const std::string dk = *cp->ordered_keys()[0];
 				bool req_ok = true;
 				bool has_req = false;
-				if (cr && cr->is_array()) {
-					has_req = true;
-					for (const JsonValue &rv : cr->as_array())
-						if (!rv.is_string() || rv.as_string() != dk)
+				if (cr) {
+					if (!cr->is_array())
+						return fail(-EINVAL, "'required' must be an array");
+					has_req = !cr->as_array().empty();
+					for (const JsonValue &rv : cr->as_array()) {
+						if (!rv.is_string())
+							return fail(-EINVAL, "'required' entries must be strings");
+						if (rv.as_string() != dk)
 							req_ok = false;
-				} else if (cr) {
-					req_ok = false;
+					}
 				}
 				const JsonValue *pv = resolve(*cp->find(dk));
-				if (req_ok && pv && pv->is_object() && (pv->find("const") || pv->find("enum"))) {
-					bool plit = true;
-					for (const std::string *pk : pv->ordered_keys())
-						if (!is_annotation_key(*pk) && *pk != "const" && *pk != "enum" &&
-						    *pk != "type" && *pk != "nullable")
-							plit = false;
+				if (!pv)
+					return err_rc_;
+				bool pv_unsat = false;
+				if (pv->is_bool()) {
+					if (!pv->as_bool())
+						pv_unsat = true;
+				} else if (pv->is_object() && (pv->find("allOf") || pv->find("$ref"))) {
+					int rc = merge_all_of(*pv, pv, &pv_unsat);
+					if (rc != 0 && !pv_unsat)
+						return rc;
+				}
+				if (req_ok && (pv_unsat || (pv->is_object() && (pv->find("const") || pv->find("enum"))))) {
+					bool plit = !pv_unsat;
 					if (plit) {
-						std::vector<const JsonValue *> vals;
-						if (const JsonValue *c = pv->find("const"))
-							vals.push_back(c);
-						else if (const JsonValue *en = pv->find("enum"); en->is_array())
-							for (const JsonValue &ev : en->as_array())
-								vals.push_back(&ev);
+						for (const std::string *pk : pv->ordered_keys()) {
+							if (is_unsupported_key(*pk, *pv->find(*pk)))
+								return fail(-ENOTSUP, "unsupported JSON schema keyword '" + *pk + "'");
+							if (!is_annotation_key(*pk) && *pk != "const" && *pk != "enum" &&
+							    *pk != "type" && *pk != "nullable")
+								plit = false;
+						}
+					}
+					if (pv_unsat || plit) {
+						std::vector<JsonValue> vals;
+						if (!pv_unsat) {
+							int rc = extract_const_enum_literals(*pv, vals);
+							if (rc != 0)
+								return rc;
+						}
 						const JsonValue *base_prop = nullptr;
 						if (is_res && is_res->find("properties") && is_res->find("properties")->is_object())
 							base_prop = is_res->find("properties")->find(dk);
-						const JsonValue *neg_p = nullptr;
-						bool nu = false;
-						int rc = negate_const_enum(base_prop, vals, neg_p, nu);
-						if (rc != 0)
-							return rc;
 						bool base_forbids_dk = false;
 						if (is_res) {
 							if (const JsonValue *fb = is_res->find(ikey("forbid")); fb && fb->is_array())
@@ -6510,24 +7084,51 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 									base_forbids_dk = true;
 							}
 						}
-						if (!nu && !base_forbids_dk) {
-							JsonValue b = JsonValue::make_object();
-							b["type"]   = "object";
-							JsonValue po = JsonValue::make_object();
-							po[dk]      = *neg_p;
-							b["properties"] = std::move(po);
-							JsonValue rq = JsonValue::make_array();
-							rq.push_back(JsonValue(dk));
-							b["required"] = std::move(rq);
-							neg_alts.push_back(std::move(b));
-						}
-						if (has_req) {
-							JsonValue b = JsonValue::make_object();
-							b["type"]   = "object";
-							JsonValue fa = JsonValue::make_array();
-							fa.push_back(JsonValue(dk));
-							b[ikey("forbid")] = std::move(fa);
-							neg_alts.push_back(std::move(b));
+						if (vals.empty()) {
+							if (has_req) {
+								out_schema = item_schema;
+								return 0;
+							}
+							if (!base_forbids_dk) {
+								JsonValue b = JsonValue::make_object();
+								b["type"]   = "object";
+								JsonValue po = JsonValue::make_object();
+								po[dk]      = base_prop ? *base_prop : JsonValue::make_object();
+								b["properties"] = std::move(po);
+								JsonValue rq = JsonValue::make_array();
+								rq.push_back(JsonValue(dk));
+								b["required"] = std::move(rq);
+								neg_alts.push_back(std::move(b));
+							}
+						} else {
+							std::vector<const JsonValue *> val_ptrs;
+							val_ptrs.reserve(vals.size());
+							for (const JsonValue &v : vals)
+								val_ptrs.push_back(&v);
+							const JsonValue *neg_p = nullptr;
+							bool nu = false;
+							int rc = negate_const_enum(base_prop, val_ptrs, neg_p, nu);
+							if (rc != 0)
+								return rc;
+							if (!nu && !base_forbids_dk) {
+								JsonValue b = JsonValue::make_object();
+								b["type"]   = "object";
+								JsonValue po = JsonValue::make_object();
+								po[dk]      = *neg_p;
+								b["properties"] = std::move(po);
+								JsonValue rq = JsonValue::make_array();
+								rq.push_back(JsonValue(dk));
+								b["required"] = std::move(rq);
+								neg_alts.push_back(std::move(b));
+							}
+							if (has_req) {
+								JsonValue b = JsonValue::make_object();
+								b["type"]   = "object";
+								JsonValue fa = JsonValue::make_array();
+								fa.push_back(JsonValue(dk));
+								b[ikey("forbid")] = std::move(fa);
+								neg_alts.push_back(std::move(b));
+							}
 						}
 						handled = true;
 					}
@@ -6656,33 +7257,9 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 						if (*pk != "const" && *pk != "enum" && *pk != "type" && *pk != "nullable")
 							return fail(-ENOTSUP, "non-discriminable 'if' schema is not supported");
 					}
-					std::vector<JsonValue> vals;
-					if (const JsonValue *c = pv->find("const"))
-						vals.push_back(*c);
-					if (const JsonValue *en = pv->find("enum")) {
-						if (!en->is_array() || en->as_array().empty())
-							return fail(-EINVAL, "'enum' must be a non-empty array");
-						if (pv->find("const")) {
-							std::vector<JsonValue> inter;
-							for (const JsonValue &lv : vals)
-								for (const JsonValue &ev : en->as_array())
-									if (json_values_equal(lv, ev)) {
-										inter.push_back(lv);
-										break;
-									}
-							vals = std::move(inter);
-						} else {
-							for (const JsonValue &ev : en->as_array())
-								vals.push_back(ev);
-						}
-					}
-					const auto lt = pv->find("type") ? schema_types(*pv->find("type")) : std::vector<std::string>{};
-					const bool pn = pv->find("nullable") && pv->find("nullable")->as_bool(false);
-					for (const JsonValue &v : vals)
-						if (lt.empty() || (v.is_null() && pn) || json_value_has_type(v, lt))
-							disc.prop_vals.push_back(v);
-					if (pn)
-						disc.prop_vals.push_back(JsonValue(nullptr));
+					int rc = extract_const_enum_literals(*pv, disc.prop_vals);
+					if (rc != 0)
+						return rc;
 					disc.kind = disc.prop_vals.empty() ? IfDiscriminator::Kind::BoolFalse
 									   : IfDiscriminator::Kind::PropConstEnum;
 				}
@@ -6714,20 +7291,155 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 		base[*k] = *schema.find(*k);
 	}
 
-	auto is_forbid_contradiction = [&](const JsonValue &m) -> bool {
-		const JsonValue *fb = m.find(ikey("forbid"));
-		const JsonValue *rq = m.find("required");
-		if (!fb || !fb->is_array() || !rq || !rq->is_array())
-			return false;
-		for (const JsonValue &f : fb->as_array()) {
-			if (!f.is_string())
-				continue;
-			for (const JsonValue &r : rq->as_array()) {
-				if (r.is_string() && r.as_string() == f.as_string())
-					return true;
+	std::function<int(const JsonValue &, std::set<const JsonValue *> &)> validate_sub =
+		[&](const JsonValue &sv, std::set<const JsonValue *> &seen) -> int {
+		if (!seen.insert(&sv).second)
+			return 0;
+		if (sv.is_bool())
+			return 0;
+		if (!sv.is_object())
+			return fail(-EINVAL, "JSON schema must be an object or boolean");
+		if (const JsonValue *r = sv.find("$ref")) {
+			if (!r->is_string())
+				return fail(-EINVAL, "$ref must be a string");
+			const JsonValue *t = lookup_pointer(r->as_string());
+			if (!t)
+				return err_rc_;
+			if (int rc = validate_sub(*t, seen); rc != 0)
+				return rc;
+		}
+		for (const std::string *k : sv.ordered_keys()) {
+			const JsonValue &v = *sv.find(*k);
+			if (is_unsupported_key(*k, v))
+				return fail(-ENOTSUP, "unsupported JSON schema keyword '" + *k + "'");
+			if ((*k == "properties" || *k == "patternProperties") && v.is_object()) {
+				for (const std::string *pk : v.ordered_keys())
+					if (int rc = validate_sub(*v.find(*pk), seen); rc != 0)
+						return rc;
+			} else if ((*k == "allOf" || *k == "anyOf" || *k == "oneOf" || *k == "prefixItems") && v.is_array()) {
+				for (const JsonValue &el : v.as_array())
+					if (int rc = validate_sub(el, seen); rc != 0)
+						return rc;
+			} else if ((*k == "additionalProperties" || *k == "propertyNames" || *k == "items" ||
+				    *k == "additionalItems" || *k == "contains" || *k == "if" ||
+				    *k == "then" || *k == "else") && (v.is_object() || v.is_bool())) {
+				if (int rc = validate_sub(v, seen); rc != 0)
+					return rc;
 			}
 		}
-		return false;
+		return 0;
+	};
+	{
+		std::set<const JsonValue *> seen;
+		if (then_s) {
+			if (int rc = validate_sub(*then_s, seen); rc != 0)
+				return rc;
+		}
+		if (else_s) {
+			if (int rc = validate_sub(*else_s, seen); rc != 0)
+				return rc;
+		}
+	}
+
+	auto merge_two = [&](const JsonValue &a, const JsonValue *b, const JsonValue *&out_m, bool &unsat) -> int {
+		unsat = false;
+		if (!b) {
+			out_m = &a;
+			return 0;
+		}
+		auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
+		JsonValue arr = JsonValue::make_array();
+		arr.push_back(a);
+		arr.push_back(*b);
+		(*combo)["allOf"] = std::move(arr);
+		const JsonValue *cp = combo.get();
+		owned_.push_back(std::move(combo));
+		int rc = merge_all_of(*cp, out_m, &unsat);
+		if (unsat)
+			return 0;
+		return rc;
+	};
+
+	auto merged_allows_key = [&](const JsonValue &m, const std::string &key, bool &is_decl, bool &is_req,
+				     const JsonValue *&prop_s, bool &allowed) -> int {
+		is_decl = false;
+		is_req  = false;
+		prop_s  = nullptr;
+		allowed = true;
+		if (const JsonValue *rq = m.find("required"); rq && rq->is_array()) {
+			for (const JsonValue &rv : rq->as_array())
+				if (rv.is_string() && rv.as_string() == key)
+					is_req = true;
+		}
+		if (const JsonValue *fb = m.find(ikey("forbid")); fb && fb->is_array()) {
+			for (const JsonValue &fv : fb->as_array())
+				if (fv.is_string() && fv.as_string() == key) {
+					allowed = false;
+					return 0;
+				}
+		}
+		if (const JsonValue *pn_raw = m.find("propertyNames")) {
+			RegexDfa pn_dfa;
+			bool pn_empty = false;
+			std::string pn_err;
+			int rc = compile_string_subschema_to_dfa(*pn_raw, 256u, pn_dfa, pn_empty, &pn_err);
+			if (rc == 0 && (pn_empty || !dfa_accepts(pn_dfa, key))) {
+				allowed = false;
+				return 0;
+			}
+			if (rc != 0 && rc != -E2BIG)
+				return rc;
+		}
+		const JsonValue *mps = m.find("properties");
+		if (mps && mps->is_object()) {
+			if (const JsonValue *pv = mps->find(key)) {
+				is_decl = true;
+				prop_s  = pv;
+				return 0;
+			}
+		}
+		const JsonValue *pat_p = m.find("patternProperties");
+		bool matched_pat = false;
+		if (pat_p && pat_p->is_object() && !pat_p->as_object().empty()) {
+			RegexCompileOptions ropts;
+			ropts.json_string = true;
+			ropts.anchored    = false;
+			for (const std::string *pk : pat_p->ordered_keys()) {
+				RegexDfa pdfa;
+				std::string perr;
+				int rc = compile_regex_to_dfa(*pk, ropts, pdfa, &perr);
+				if (rc != 0)
+					return fail(rc, "patternProperties['" + *pk + "']: " + perr);
+				if (dfa_accepts(pdfa, key)) {
+					matched_pat = true;
+					const JsonValue *pvs = resolve(*pat_p->find(*pk));
+					if (!pvs)
+						return err_rc_;
+					if (pvs->is_bool() && !pvs->as_bool()) {
+						allowed = false;
+						return 0;
+					}
+				}
+			}
+		}
+		if (matched_pat)
+			return 0;
+		const JsonValue *ap = m.find("additionalProperties");
+		const bool has_props = mps && mps->is_object() && !mps->as_object().empty();
+		const bool has_pat   = pat_p && pat_p->is_object() && !pat_p->as_object().empty();
+		if (ap) {
+			if (ap->is_bool()) {
+				allowed = ap->as_bool();
+			} else if (ap->is_object()) {
+				allowed = true;
+				prop_s  = ap;
+			} else {
+				return fail(-EINVAL, "'additionalProperties' must be a boolean or schema");
+			}
+		} else {
+			allowed = !has_props && !has_pat;
+		}
+		return 0;
 	};
 
 	std::vector<GrammarBuilder::Seq> alts;
@@ -6746,38 +7458,36 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 			return 0;
 		if (rc != 0)
 			return rc;
-		if (is_forbid_contradiction(*merged))
+		if (is_forbid_contradiction(*merged, ikey("forbid")))
 			return 0;
-		if (const JsonValue *mrq = merged->find("required"), *mps = merged->find("properties");
-		    mrq && mrq->is_array() && mps && mps->is_object()) {
-			for (const JsonValue &rv : mrq->as_array()) {
-				if (!rv.is_string())
-					continue;
-				const JsonValue *pv = mps->find(rv.as_string());
-				if (!pv)
-					continue;
-				const JsonValue *rpv = resolve(*pv);
-				if (!rpv)
-					return err_rc_;
-				if (rpv->is_bool() && !rpv->as_bool())
-					return 0;
-				if (rpv->is_object() && (rpv->find("allOf") || rpv->find("$ref"))) {
-					const JsonValue *pm = nullptr;
-					bool pu = false;
-					int prc = merge_all_of(*rpv, pm, &pu);
-					if (pu)
-						return 0;
-					if (prc != 0)
-						return prc;
-				}
-			}
-		}
 		uint32_t r = 0u;
-		rc = compile(*merged, r);
+		bool br_unsat = false;
+		rc = try_compile_unsat(*merged, r, br_unsat);
 		if (rc != 0)
 			return rc;
+		if (br_unsat)
+			return 0;
 		alts.push_back({GrammarBuilder::ref(r)});
 		return 0;
+	};
+
+	auto emit_non_object_branch = [&]() -> int {
+		const std::vector<std::string> outer_types = infer_schema_types(base);
+		bool admits_non_obj = outer_types.empty();
+		for (const std::string &t : outer_types)
+			if (t != "object")
+				admits_non_obj = true;
+		if (!admits_non_obj)
+			return 0;
+		JsonValue non_obj = JsonValue::make_object();
+		JsonValue nts = JsonValue::make_array();
+		for (const char *t : {"null", "boolean", "number", "string", "array"})
+			nts.push_back(JsonValue(t));
+		non_obj["type"] = std::move(nts);
+		std::vector<JsonValue> parts = {base, std::move(non_obj)};
+		if (const JsonValue *extra = disc.has_object_type ? else_s : then_s)
+			parts.push_back(*extra);
+		return try_branch(parts);
 	};
 
 	if (disc.kind == IfDiscriminator::Kind::BoolTrue) {
@@ -6795,166 +7505,222 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 		if (rc != 0)
 			return rc;
 	} else if (disc.kind == IfDiscriminator::Kind::PropConstEnum) {
-		const JsonValue *base_props = base.find("properties");
-		const JsonValue *base_prop = (base_props && base_props->is_object()) ? base_props->find(disc.prop_key) : nullptr;
-		bool base_req_key = false;
-		if (const JsonValue *br = base.find("required"); br && br->is_array())
-			for (const JsonValue &rv : br->as_array())
-				if (rv.is_string() && rv.as_string() == disc.prop_key)
-					base_req_key = true;
-		bool base_forbids_key = false;
-		if (const JsonValue *fb = base.find(ikey("forbid")); fb && fb->is_array())
-			for (const JsonValue &fv : fb->as_array())
-				if (fv.is_string() && fv.as_string() == disc.prop_key)
-					base_forbids_key = true;
-		if (!base_prop && !base.find("patternProperties")) {
-			const JsonValue *ap = base.find("additionalProperties");
-			if ((ap && ap->is_bool() && !ap->as_bool()) ||
-			    (!ap && base_props && base_props->is_object() && !base_props->as_object().empty()))
-				base_forbids_key = true;
-		}
-
 		/* Branch 1: (if ^ then) */
-		if (!(disc.prop_required && base_forbids_key)) {
-			JsonValue cond = JsonValue::make_object();
-			cond["type"]   = "object";
-			if (!base_forbids_key) {
-				JsonValue ps = JsonValue::make_object();
-				JsonValue vs = JsonValue::make_object();
-				if (disc.prop_vals.size() == 1u) {
-					vs["const"] = disc.prop_vals[0];
-				} else {
-					JsonValue en = JsonValue::make_array();
-					for (const JsonValue &v : disc.prop_vals)
-						en.push_back(v);
-					vs["enum"] = std::move(en);
-				}
-				ps[disc.prop_key]  = std::move(vs);
-				cond["properties"] = std::move(ps);
-				if (disc.prop_required) {
-					JsonValue rq = JsonValue::make_array();
-					rq.push_back(JsonValue(disc.prop_key));
-					cond["required"] = std::move(rq);
-				}
-			}
-			std::vector<JsonValue> parts = {base, std::move(cond)};
-			if (then_s)
-				parts.push_back(*then_s);
-			int rc = try_branch(parts);
+		{
+			const JsonValue *m_then = nullptr;
+			bool bu = false;
+			int rc = merge_two(base, then_s, m_then, bu);
 			if (rc != 0)
 				return rc;
-		}
-
-		/* Branch 2a: (~if ^ else) with key present and value != disc.prop_vals */
-		if (!base_forbids_key) {
-			std::vector<const JsonValue *> excl_ptrs;
-			excl_ptrs.reserve(disc.prop_vals.size());
-			for (const JsonValue &v : disc.prop_vals)
-				excl_ptrs.push_back(&v);
-			const JsonValue *neg_prop = nullptr;
-			bool neg_unsat = false;
-			int rc = negate_const_enum(base_prop, excl_ptrs, neg_prop, neg_unsat);
-			if (rc != 0)
-				return rc;
-			if (!neg_unsat) {
-				JsonValue cond = JsonValue::make_object();
-				cond["type"]   = "object";
-				JsonValue ps   = JsonValue::make_object();
-				ps[disc.prop_key]  = *neg_prop;
-				cond["properties"] = std::move(ps);
-				JsonValue rq       = JsonValue::make_array();
-				rq.push_back(JsonValue(disc.prop_key));
-				cond["required"] = std::move(rq);
-				std::vector<JsonValue> parts = {base, std::move(cond)};
-				if (else_s)
-					parts.push_back(*else_s);
-				rc = try_branch(parts);
+			if (!bu) {
+				bool is_decl = false, is_req = false, allowed = true;
+				const JsonValue *prop_s = nullptr;
+				rc = merged_allows_key(*m_then, disc.prop_key, is_decl, is_req, prop_s, allowed);
 				if (rc != 0)
 					return rc;
+				if (!allowed) {
+					if (!disc.prop_required) {
+						JsonValue cond = JsonValue::make_object();
+						cond["type"]   = "object";
+						JsonValue fa   = JsonValue::make_array();
+						fa.push_back(JsonValue(disc.prop_key));
+						cond[ikey("forbid")] = std::move(fa);
+						rc = try_branch({*m_then, std::move(cond)});
+						if (rc != 0)
+							return rc;
+					}
+				} else {
+					JsonValue cond = JsonValue::make_object();
+					cond["type"]   = "object";
+					JsonValue ps   = JsonValue::make_object();
+					JsonValue vs   = JsonValue::make_object();
+					if (disc.prop_vals.size() == 1u) {
+						vs["const"] = disc.prop_vals[0];
+					} else {
+						JsonValue en = JsonValue::make_array();
+						for (const JsonValue &v : disc.prop_vals)
+							en.push_back(v);
+						vs["enum"] = std::move(en);
+					}
+					if (!is_decl && prop_s && prop_s->is_object()) {
+						JsonValue all = JsonValue::make_array();
+						all.push_back(std::move(vs));
+						all.push_back(*prop_s);
+						JsonValue both = JsonValue::make_object();
+						both["allOf"]  = std::move(all);
+						ps[disc.prop_key] = std::move(both);
+					} else {
+						ps[disc.prop_key] = std::move(vs);
+					}
+					cond["properties"] = std::move(ps);
+					if (disc.prop_required) {
+						JsonValue rq = JsonValue::make_array();
+						rq.push_back(JsonValue(disc.prop_key));
+						cond["required"] = std::move(rq);
+					}
+					rc = try_branch({*m_then, std::move(cond)});
+					if (rc != 0)
+						return rc;
+				}
 			}
 		}
 
-		/* Branch 2b: (~if ^ else) with key absent (only when 'if' requires the key and base does not). */
-		if (disc.prop_required && !base_req_key) {
-			JsonValue cond = JsonValue::make_object();
-			cond["type"]   = "object";
-			JsonValue fa   = JsonValue::make_array();
-			fa.push_back(JsonValue(disc.prop_key));
-			cond[ikey("forbid")] = std::move(fa);
-			std::vector<JsonValue> parts = {base, std::move(cond)};
-			if (else_s)
-				parts.push_back(*else_s);
-			int rc = try_branch(parts);
+		/* Branch 2a & 2b: (~if ^ else) */
+		{
+			const JsonValue *m_else = nullptr;
+			bool bu = false;
+			int rc = merge_two(base, else_s, m_else, bu);
 			if (rc != 0)
 				return rc;
-		}
-	} else { /* RequiredKeys */
-		auto base_forbids = [&](const std::string &rk) -> bool {
-			if (const JsonValue *fb = base.find(ikey("forbid")); fb && fb->is_array())
-				for (const JsonValue &fv : fb->as_array())
-					if (fv.is_string() && fv.as_string() == rk)
-						return true;
-			const JsonValue *bps = base.find("properties");
-			const bool has_rk = bps && bps->is_object() && bps->find(rk) != nullptr;
-			if (!has_rk && !base.find("patternProperties")) {
-				const JsonValue *ap = base.find("additionalProperties");
-				if ((ap && ap->is_bool() && !ap->as_bool()) ||
-				    (!ap && bps && bps->is_object() && !bps->as_object().empty()))
-					return true;
+			if (!bu) {
+				bool is_decl = false, is_req = false, allowed = true;
+				const JsonValue *prop_s = nullptr;
+				rc = merged_allows_key(*m_else, disc.prop_key, is_decl, is_req, prop_s, allowed);
+				if (rc != 0)
+					return rc;
+				if (allowed) {
+					std::vector<const JsonValue *> excl_ptrs;
+					excl_ptrs.reserve(disc.prop_vals.size());
+					for (const JsonValue &v : disc.prop_vals)
+						excl_ptrs.push_back(&v);
+					const JsonValue *neg_prop = nullptr;
+					bool neg_unsat = false;
+					rc = negate_const_enum(prop_s, excl_ptrs, neg_prop, neg_unsat);
+					if (rc != 0)
+						return rc;
+					if (!neg_unsat) {
+						JsonValue cond = JsonValue::make_object();
+						cond["type"]   = "object";
+						JsonValue ps   = JsonValue::make_object();
+						ps[disc.prop_key]  = *neg_prop;
+						cond["properties"] = std::move(ps);
+						JsonValue rq       = JsonValue::make_array();
+						rq.push_back(JsonValue(disc.prop_key));
+						cond["required"] = std::move(rq);
+						rc = try_branch({*m_else, std::move(cond)});
+						if (rc != 0)
+							return rc;
+					}
+				}
+				if (disc.prop_required && !is_req) {
+					JsonValue cond = JsonValue::make_object();
+					cond["type"]   = "object";
+					JsonValue fa   = JsonValue::make_array();
+					fa.push_back(JsonValue(disc.prop_key));
+					cond[ikey("forbid")] = std::move(fa);
+					rc = try_branch({*m_else, std::move(cond)});
+					if (rc != 0)
+						return rc;
+				}
 			}
-			return false;
-		};
+		}
+		if (int rc = emit_non_object_branch(); rc != 0)
+			return rc;
+	} else { /* RequiredKeys */
 		/* Branch 1: all req_keys present ^ then */
-		bool all_allowed = true;
-		for (const std::string &rk : disc.req_keys)
-			if (base_forbids(rk))
-				all_allowed = false;
-		if (all_allowed) {
-			JsonValue cond = JsonValue::make_object();
-			cond["type"]   = "object";
-			JsonValue rq   = JsonValue::make_array();
-			for (const std::string &rk : disc.req_keys)
-				rq.push_back(JsonValue(rk));
-			cond["required"] = std::move(rq);
-			std::vector<JsonValue> parts = {base, std::move(cond)};
-			if (then_s)
-				parts.push_back(*then_s);
-			int rc = try_branch(parts);
+		{
+			const JsonValue *m_then = nullptr;
+			bool bu = false;
+			int rc = merge_two(base, then_s, m_then, bu);
 			if (rc != 0)
 				return rc;
+			if (!bu) {
+				bool all_allowed = true;
+				JsonValue cond = JsonValue::make_object();
+				cond["type"]   = "object";
+				JsonValue rq   = JsonValue::make_array();
+				JsonValue add_ps = JsonValue::make_object();
+				bool have_add_ps = false;
+				for (const std::string &rk : disc.req_keys) {
+					bool is_decl = false, is_req = false, allowed = true;
+					const JsonValue *prop_s = nullptr;
+					rc = merged_allows_key(*m_then, rk, is_decl, is_req, prop_s, allowed);
+					if (rc != 0)
+						return rc;
+					if (!allowed) {
+						all_allowed = false;
+						break;
+					}
+					rq.push_back(JsonValue(rk));
+					if (!is_decl) {
+						add_ps[rk] = prop_s ? *prop_s : JsonValue::make_object();
+						have_add_ps = true;
+					}
+				}
+				if (all_allowed) {
+					cond["required"] = std::move(rq);
+					if (have_add_ps)
+						cond["properties"] = std::move(add_ps);
+					rc = try_branch({*m_then, std::move(cond)});
+					if (rc != 0)
+						return rc;
+				}
+			}
 		}
 		/* Disjoint ~if branches: req_keys[0..j-1] present, req_keys[j] absent ^ else */
-		for (size_t j = 0u; j < disc.req_keys.size(); j++) {
-			bool prefix_ok = true;
-			for (size_t t = 0u; t < j; t++)
-				if (base_forbids(disc.req_keys[t]))
-					prefix_ok = false;
-			if (!prefix_ok)
-				continue;
-			JsonValue cond = JsonValue::make_object();
-			cond["type"]   = "object";
-			JsonValue fa   = JsonValue::make_array();
-			fa.push_back(JsonValue(disc.req_keys[j]));
-			cond[ikey("forbid")] = std::move(fa);
-			if (j > 0u) {
-				JsonValue rq = JsonValue::make_array();
-				for (size_t t = 0u; t < j; t++)
-					rq.push_back(JsonValue(disc.req_keys[t]));
-				cond["required"] = std::move(rq);
-			}
-			std::vector<JsonValue> parts = {base, std::move(cond)};
-			if (else_s)
-				parts.push_back(*else_s);
-			int rc = try_branch(parts);
+		{
+			const JsonValue *m_else = nullptr;
+			bool bu = false;
+			int rc = merge_two(base, else_s, m_else, bu);
 			if (rc != 0)
 				return rc;
+			if (!bu) {
+				for (size_t j = 0u; j < disc.req_keys.size(); j++) {
+					bool branch_ok = true;
+					bool j_decl = false, j_req = false, j_allowed = true;
+					const JsonValue *j_ps = nullptr;
+					rc = merged_allows_key(*m_else, disc.req_keys[j], j_decl, j_req, j_ps, j_allowed);
+					if (rc != 0)
+						return rc;
+					if (j_req)
+						continue;
+					JsonValue cond = JsonValue::make_object();
+					cond["type"]   = "object";
+					JsonValue fa   = JsonValue::make_array();
+					fa.push_back(JsonValue(disc.req_keys[j]));
+					cond[ikey("forbid")] = std::move(fa);
+					if (j > 0u) {
+						JsonValue rq = JsonValue::make_array();
+						JsonValue add_ps = JsonValue::make_object();
+						bool have_add_ps = false;
+						for (size_t t = 0u; t < j; t++) {
+							bool is_decl = false, is_req = false, allowed = true;
+							const JsonValue *prop_s = nullptr;
+							rc = merged_allows_key(*m_else, disc.req_keys[t], is_decl, is_req,
+									       prop_s, allowed);
+							if (rc != 0)
+								return rc;
+							if (!allowed) {
+								branch_ok = false;
+								break;
+							}
+							rq.push_back(JsonValue(disc.req_keys[t]));
+							if (!is_decl) {
+								add_ps[disc.req_keys[t]] =
+									prop_s ? *prop_s : JsonValue::make_object();
+								have_add_ps = true;
+							}
+						}
+						cond["required"] = std::move(rq);
+						if (have_add_ps)
+							cond["properties"] = std::move(add_ps);
+					}
+					if (branch_ok) {
+						rc = try_branch({*m_else, std::move(cond)});
+						if (rc != 0)
+							return rc;
+					}
+				}
+			}
 		}
+		if (int rc = emit_non_object_branch(); rc != 0)
+			return rc;
 	}
 
 	if (nullable)
 		alts.push_back(b_.literal("null"));
 	if (alts.empty())
-		return fail(-EINVAL, "no 'if'/'then'/'else' branch can be satisfied");
+		return fail_unsat("no 'if'/'then'/'else' branch can be satisfied");
 	if (alts.size() == 1u && alts[0].size() == 1u && alts[0][0].kind == GElemKind::Ref) {
 		out_rule = alts[0][0].arg;
 		return 0;
@@ -7110,12 +7876,12 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 		const std::string &k = *raw_keys[i];
 		if (std::find(forbidden_names.begin(), forbidden_names.end(), k) != forbidden_names.end()) {
 			if (raw_req[i])
-				return fail(-EINVAL, "required property '" + k + "' is forbidden");
+				return fail_unsat("required property '" + k + "' is forbidden");
 			raw_forbid[i] = 1u;
 		}
 		if (has_pn && !pn_direct_str && (pn_empty || !dfa_accepts(pn_dfa, k))) {
 			if (raw_req[i])
-				return fail(-EINVAL, "required property '" + k + "' violates 'propertyNames'");
+				return fail_unsat("required property '" + k + "' violates 'propertyNames'");
 			raw_forbid[i] = 1u;
 		}
 		const JsonValue *prop_val = props->find(k);
@@ -7151,9 +7917,19 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 			if (rc != 0 && !val_unsat)
 				return rc;
 		}
+		if (!raw_forbid[i] && !val_unsat && raw_prop_schemas[i]) {
+			const GrammarBuilder::Snapshot snap = b_.snapshot();
+			auto saved_refs = ref_rules_;
+			uint32_t tmp_r = 0u;
+			int rc = try_compile_unsat(*raw_prop_schemas[i], tmp_r, val_unsat);
+			b_.restore(snap);
+			ref_rules_ = std::move(saved_refs);
+			if (rc != 0)
+				return rc;
+		}
 		if (val_unsat) {
 			if (raw_req[i])
-				return fail(-EINVAL, "required property '" + k + "' cannot be satisfied");
+				return fail_unsat("required property '" + k + "' cannot be satisfied");
 			raw_forbid[i] = 1u;
 		}
 	}
@@ -7216,12 +7992,10 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 			}
 			for (size_t u = 0u; u < n; u++) {
 				if (raw_req[u] && raw_forbid[u])
-					return fail(-EINVAL, "object 'dependentRequired' constraints can never be satisfied");
+					return fail_unsat("object 'dependentRequired' constraints can never be satisfied");
 			}
 		}
 	}
-
-	/* Compact to active (non-forbidden) declared properties. */
 	std::vector<const std::string *> keys;
 	std::vector<uint8_t> key_req;
 	std::vector<size_t> orig_idx;
@@ -7369,12 +8143,22 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 				const JsonValue *pv = resolve(*pp.val_schema);
 				if (!pv)
 					return err_rc_;
+				bool pv_unsat = false;
+				if (pv->is_object() && (pv->find("allOf") || pv->find("$ref"))) {
+					int rc = merge_all_of(*pv, pv, &pv_unsat);
+					if (pv_unsat)
+						continue;
+					if (rc != 0)
+						return rc;
+				}
 				if (pv->is_bool() && !pv->as_bool())
 					continue;
 				uint32_t vr = 0u;
-				int rc = compile(*pp.val_schema, vr);
+				int rc = try_compile_unsat(*pv, vr, pv_unsat);
 				if (rc != 0)
 					return rc;
+				if (pv_unsat)
+					continue;
 				uint32_t key_body = 0u;
 				std::string rerr;
 				rc = emit_regex_dfa(b_, pp.eff_dfa, true, key_body, &rerr);
@@ -7387,14 +8171,15 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 
 		if (allow_addl) {
 			uint32_t av = 0u;
+			bool addl_unsat = false;
 			if (addl_schema) {
-				int rc = compile(*addl_schema, av);
+				int rc = try_compile_unsat(*addl_schema, av, addl_unsat);
 				if (rc != 0)
 					return rc;
 			} else {
 				av = b_.json_value_rule();
 			}
-			if (!need_dfa_path) {
+			if (!addl_unsat && !need_dfa_path) {
 				if (pn_direct_str) {
 					GrammarBuilder::Seq ks;
 					int rc = compile_string(*pn_direct_str, ks);
@@ -7412,7 +8197,7 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 					extra_alts.push_back({GrammarBuilder::ref(key_rule), ws, b_.byte(':'), ws,
 							      GrammarBuilder::ref(av)});
 				}
-			} else {
+			} else if (!addl_unsat) {
 				RegexDfa addl_dfa = has_pn ? pn_dfa : dfa_any_string();
 				std::string rerr;
 				if (!excl_dfa.trans.empty()) {
@@ -7466,9 +8251,9 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 	for (uint8_t r : key_req)
 		n_req += r ? 1 : 0;
 	if (has_max_props && n_req > max_props)
-		return fail(-EINVAL, "required properties exceed 'maxProperties'");
+		return fail_unsat("required properties exceed 'maxProperties'");
 	if (!has_extra && static_cast<int64_t>(keys.size()) < min_props)
-		return fail(-EINVAL, "'minProperties' exceeds the number of available properties");
+		return fail_unsat("'minProperties' exceeds the number of available properties");
 
 	auto push_opt_ref = [](GrammarBuilder::Seq &s, int64_t r) {
 		if (r >= 0)
@@ -7735,7 +8520,7 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 	if (dp_overflow || b_.over_budget())
 		return fail(-E2BIG, "object constraints exceed grammar size limits");
 	if (root_res.first == kDead)
-		return fail(-EINVAL, "object constraints can never be satisfied");
+		return fail_unsat("object constraints can never be satisfied");
 
 	out.push_back(b_.byte('{'));
 	out.push_back(ws);
@@ -7761,7 +8546,7 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 			return fail(-EINVAL, "'maxItems' must be a non-negative integer");
 	}
 	if (max_items >= 0 && max_items < min_items)
-		return fail(-EINVAL, "'maxItems' is smaller than 'minItems'");
+		return fail_unsat("'maxItems' is smaller than 'minItems'");
 	if (min_items > 4096 || max_items > 4096)
 		return fail(-ENOTSUP, "array length bounds above 4096 are not supported");
 
@@ -7784,9 +8569,9 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 		if (min_contains > kMaxContainsBound || max_contains > kMaxContainsBound)
 			return fail(-ENOTSUP, "'minContains'/'maxContains' above 16 are not supported");
 		if (has_max_contains && max_contains < min_contains)
-			return fail(-EINVAL, "'maxContains' is smaller than 'minContains'");
+			return fail_unsat("'maxContains' is smaller than 'minContains'");
 		if (max_items >= 0 && min_contains > max_items)
-			return fail(-EINVAL, "'minContains' exceeds 'maxItems'");
+			return fail_unsat("'minContains' exceeds 'maxItems'");
 	} else {
 		(void)has_min_contains;
 	}
@@ -7827,17 +8612,16 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 				if (has_max_contains)
 					max_items = (max_items < 0) ? max_contains : std::min(max_items, max_contains);
 				if (max_items >= 0 && max_items < min_items)
-					return fail(-EINVAL, "'contains' bounds cannot be satisfied with 'minItems'/'maxItems'");
+					return fail_unsat("'contains' bounds cannot be satisfied with 'minItems'/'maxItems'");
 				contains_raw = nullptr;
 			} else {
 				/* No element matches 'contains: false'. */
 				if (min_contains > 0)
-					return fail(-EINVAL, "'contains': false with 'minContains' > 0 can never be satisfied");
+					return fail_unsat("'contains': false with 'minContains' > 0 can never be satisfied");
 				contains_raw = nullptr;
 			}
 		}
 	}
-
 	/* Standard path when 'contains' is absent (or reduced to length bounds). */
 	if (!contains_raw) {
 		uint32_t item_rule = 0u;
@@ -7856,7 +8640,7 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 		if (!prefix) {
 			if (!extra_allowed) {
 				if (min_items > 0)
-					return fail(-EINVAL, "'items': false with 'minItems' > 0 can never be satisfied");
+					return fail_unsat("'items': false with 'minItems' > 0 can never be satisfied");
 			} else {
 				out.push_back(GrammarBuilder::ref(
 					b_.repeat_rule({GrammarBuilder::ref(item_rule)}, sep, static_cast<uint32_t>(min_items), umax)));
@@ -7877,7 +8661,7 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 				it.push_back(GrammarBuilder::ref(item_rule));
 				next = b_.repeat_rule(it, {}, emin, emax);
 			} else if (min_items > static_cast<int64_t>(k)) {
-				return fail(-EINVAL, "'minItems' exceeds the tuple length while extra items are not allowed");
+				return fail_unsat("'minItems' exceeds the tuple length while extra items are not allowed");
 			}
 			const size_t limit = umax == kGrammarRepInf ? k : std::min<size_t>(k, umax);
 			for (size_t ii = limit; ii-- > 0;) {
@@ -7933,10 +8717,11 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 			}
 			if (!m_unsat) {
 				uint32_t r = 0u;
-				int rc = compile(*m_schema, r);
+				int rc = try_compile_unsat(*m_schema, r, m_unsat);
 				if (rc != 0)
 					return rc;
-				sr.match = static_cast<int64_t>(r);
+				if (!m_unsat)
+					sr.match = static_cast<int64_t>(r);
 			}
 		}
 		/* Other rule: pos_schema (unbounded maxContains) OR pos_schema ^ ~contains (bounded maxContains). */
@@ -7990,9 +8775,9 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 							       : std::min<int64_t>(max_items, static_cast<int64_t>(k_prefix)))
 					      : max_items;
 	if (bounded_len && eff_max_items < min_items)
-		return fail(-EINVAL, "'minItems' exceeds maximum allowed array length");
+		return fail_unsat("'minItems' exceeds maximum allowed array length");
 	if (bounded_len && min_contains > eff_max_items)
-		return fail(-EINVAL, "'minContains' exceeds maximum allowed array length");
+		return fail_unsat("'minContains' exceeds maximum allowed array length");
 
 	const size_t n_len = bounded_len
 				     ? static_cast<size_t>(eff_max_items + 1)
@@ -8055,7 +8840,7 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 		}
 	}
 	if (!live[0])
-		return fail(-EINVAL, "array 'contains' constraints can never be satisfied");
+		return fail_unsat("array 'contains' constraints can never be satisfied");
 
 	std::vector<int64_t> state_rules(n_states, -1);
 	for (size_t u = 0u; u < n_states; u++) {

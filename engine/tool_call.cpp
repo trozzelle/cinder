@@ -939,11 +939,22 @@ int xml_consecutive_optional_check(size_t run, std::string *err)
 	return 0;
 }
 
+bool xml_has_unsupported_key(const std::string &k, const JsonValue &v)
+{
+	if (k == "not" || k == "dependentSchemas" || k == "dependencies" ||
+	    k == "unevaluatedItems" || k == "$dynamicRef" || k == "$recursiveRef")
+		return true;
+	if (k == "uniqueItems")
+		return v.as_bool(false);
+	if (k == "unevaluatedProperties")
+		return v.is_object();
+	return false;
+}
+
 bool has_string_assertions(const JsonValue &s)
 {
 	return s.find("pattern") || s.find("minLength") || s.find("maxLength");
 }
-
 int parse_xml_string_bounds(const JsonValue &s, int64_t &min_len, int64_t &max_len, std::string *err)
 {
 	min_len = 0;
@@ -1006,10 +1017,17 @@ int xml_bounded_string(GrammarBuilder &b, const JsonValue &s, GrammarBuilder::Se
 int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &root, const JsonValue &schema,
 		  GrammarBuilder::Seq &out, std::string *err)
 {
-	const JsonValue *s = json_schema_resolve(root, schema);
+	const JsonValue *s = c.resolve(schema);
 	if (!s) {
-		set_err(err, "unresolvable $ref in tool parameters");
+		set_err(err, c.error().empty() ? "unresolvable $ref in tool parameters" : c.error());
 		return -EINVAL;
+	}
+	if (s->is_object() && (s->find("allOf") || s->find("$ref"))) {
+		int rc = c.merge_all_of(*s, s);
+		if (rc != 0) {
+			set_err(err, c.error());
+			return rc;
+		}
 	}
 	/* Free text ends at the first closing tag, exactly where the parser ends it. */
 	auto free_text = [&]() {
@@ -1035,29 +1053,66 @@ int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &roo
 		}
 		return free_text();
 	}
+	for (const std::string *k : s->ordered_keys()) {
+		if (xml_has_unsupported_key(*k, *s->find(*k))) {
+			set_err(err, "unsupported JSON schema keyword '" + *k + "'");
+			return -ENOTSUP;
+		}
+	}
 	/* enum / const: raw literals (strings as-is, other values as compact JSON), exactly as the parser reads them. */
 	if (s->find("enum") || s->find("const")) {
+		if (s->find("if") && (s->find("then") || s->find("else"))) {
+			set_err(err, "conditional 'if'/'then'/'else' on parameter is not supported for this model's tool-call format");
+			return -ENOTSUP;
+		}
+		std::vector<const JsonValue *> vals;
+		if (const JsonValue *cv = s->find("const"))
+			vals.push_back(cv);
+		if (const JsonValue *en = s->find("enum")) {
+			if (!en->is_array() || en->as_array().empty()) {
+				set_err(err, "'enum' must be a non-empty array");
+				return -EINVAL;
+			}
+			if (s->find("const")) {
+				std::vector<const JsonValue *> inter;
+				for (const JsonValue *v : vals)
+					for (const JsonValue &ev : en->as_array())
+						if (dumps_compact(*v) == dumps_compact(ev)) {
+							inter.push_back(v);
+							break;
+						}
+				vals = std::move(inter);
+			} else {
+				for (const JsonValue &v : en->as_array())
+					vals.push_back(&v);
+			}
+		}
 		std::vector<std::string> lits;
-		if (const JsonValue *cv = s->find("const")) {
-			lits.push_back(xml_literal(*cv) + std::string(kXmlParamTerm));
-		} else if (const JsonValue *en = s->find("enum"); en->is_array()) {
-			for (const JsonValue &v : en->as_array())
-				lits.push_back(xml_literal(v) + std::string(kXmlParamTerm));
-		}
-		if (lits.empty()) {
-			set_err(err, "'enum' must be a non-empty array");
-			return -EINVAL;
-		}
+		for (const JsonValue *v : vals)
+			lits.push_back(xml_literal(*v) + std::string(kXmlParamTerm));
 		if (s->find("nullable") && s->find("nullable")->as_bool(false))
 			lits.push_back("null" + std::string(kXmlParamTerm));
+		if (lits.empty()) {
+			set_err(err, "no 'enum'/'const' value matches the declared constraints");
+			return -EINVAL;
+		}
 		out.push_back(GrammarBuilder::ref(b.literal_set_rule(std::move(lits))));
 		return 0;
 	}
 	const std::vector<std::string> types = xml_schema_types(root, s);
 	auto has = [&](const char *t) { return std::find(types.begin(), types.end(), t) != types.end(); };
-	if (types.empty())
+	if (types.empty()) {
+		if (has_string_assertions(*s) || (s->find("if") && (s->find("then") || s->find("else")))) {
+			set_err(err, "untyped parameter assertions are not supported for this model's tool-call format");
+			return -ENOTSUP;
+		}
 		return free_text(); /* no type information: the parser keeps the raw text */
+	}
 	if (has("string")) {
+		if (s->find("if") && (s->find("then") || s->find("else"))) {
+			set_err(err, "conditional 'if'/'then'/'else' on string parameter is not supported for this model's tool-call format");
+			return -ENOTSUP;
+		}
 		/* Strings are rendered raw, so the value is free text (the parser keeps it as a string). */
 		const JsonValue *t = s->find("type");
 		if (t && t->is_string() && t->as_string() == "string" && !s->find("anyOf") && !s->find("oneOf")) {
@@ -1092,7 +1147,21 @@ int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &roo
 		for (const char *k : {"anyOf", "oneOf"}) {
 			if (const JsonValue *alts = s->find(k); alts && alts->is_array()) {
 				for (const JsonValue &a : alts->as_array()) {
-					const JsonValue *ra = json_schema_resolve(root, a);
+					const JsonValue *ra = c.resolve(a);
+					if (!ra) {
+						set_err(err, c.error().empty() ? "unresolvable $ref in tool parameters" : c.error());
+						return -EINVAL;
+					}
+					if (ra->is_object() && (ra->find("allOf") || ra->find("$ref"))) {
+						bool bu = false;
+						int rc = c.merge_all_of(*ra, ra, &bu);
+						if (rc != 0 && !bu) {
+							set_err(err, c.error());
+							return rc;
+						}
+						if (bu)
+							continue;
+					}
 					asserted = asserted || (ra && ra->is_object() && has_string_assertions(*ra));
 				}
 			}
@@ -1116,13 +1185,103 @@ int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &roo
 int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, int64_t &out_rule, std::string *err)
 {
 	JsonSchemaCompiler c(b, fn.parameters);
-	const JsonValue *root = json_schema_resolve(fn.parameters, fn.parameters);
+	const JsonValue *root = c.resolve(fn.parameters);
 	if (!root) {
-		set_err(err, "unresolvable $ref in tool parameters");
+		set_err(err, c.error().empty() ? "unresolvable $ref in tool parameters" : c.error());
 		return -EINVAL;
 	}
+	if (root->is_object() && (root->find("allOf") || root->find("$ref"))) {
+		int rc = c.merge_all_of(*root, root);
+		if (rc != 0) {
+			set_err(err, c.error());
+			return rc;
+		}
+	}
+	if (root->is_bool()) {
+		if (!root->as_bool()) {
+			set_err(err, "schema 'false' can never be satisfied");
+			return -EINVAL;
+		}
+	} else if (!root->is_object()) {
+		set_err(err, "tool parameters must be a JSON schema object");
+		return -EINVAL;
+	} else {
+		if (const JsonValue *t = root->find("type")) {
+			bool has_obj = false;
+			if (t->is_string()) {
+				has_obj = (t->as_string() == "object");
+			} else if (t->is_array()) {
+				for (const JsonValue &tv : t->as_array()) {
+					if (!tv.is_string()) {
+						set_err(err, "'type' array entries must be strings");
+						return -EINVAL;
+					}
+					if (tv.as_string() == "object")
+						has_obj = true;
+				}
+			} else {
+				set_err(err, "'type' must be a string or array");
+				return -EINVAL;
+			}
+			if (!has_obj) {
+				set_err(err, "tool parameters schema must admit 'object'");
+				return -EINVAL;
+			}
+		}
+		for (const std::string *k : root->ordered_keys()) {
+			const JsonValue &v = *root->find(*k);
+			if (xml_has_unsupported_key(*k, v)) {
+				set_err(err, "unsupported JSON schema keyword '" + *k + "'");
+				return -ENOTSUP;
+			}
+			if (*k == "dependentRequired" || *k == "minProperties" || *k == "maxProperties" ||
+			    *k == "patternProperties" || *k == "propertyNames" || *k == "anyOf" || *k == "oneOf" ||
+			    (*k == "if" && (root->find("then") || root->find("else")))) {
+				set_err(err, "root keyword '" + *k + "' is not supported for this model's tool-call format");
+				return -ENOTSUP;
+			}
+		}
+	}
+
+	std::vector<std::string> required;
+	if (root->is_object()) {
+		if (const JsonValue *req = root->find("required")) {
+			if (!req->is_array()) {
+				set_err(err, "'required' must be an array");
+				return -EINVAL;
+			}
+			for (const JsonValue &r : req->as_array()) {
+				if (!r.is_string()) {
+					set_err(err, "'required' entries must be strings");
+					return -EINVAL;
+				}
+				if (std::find(required.begin(), required.end(), r.as_string()) == required.end())
+					required.push_back(r.as_string());
+			}
+		}
+	}
 	const JsonValue *props = root->is_object() ? root->find("properties") : nullptr;
-	if (!props || !props->is_object() || props->as_object().empty()) {
+	if (props && !props->is_object()) {
+		set_err(err, "'properties' must be an object");
+		return -EINVAL;
+	}
+	if (!props || props->as_object().empty()) {
+		if (!required.empty()) {
+			set_err(err, "required property '" + required[0] + "' is not declared in 'properties'");
+			return -ENOTSUP;
+		}
+		if (root->is_object()) {
+			if (const JsonValue *ap = root->find("additionalProperties")) {
+				if (ap->is_bool() && !ap->as_bool()) {
+					out_rule = -1;
+					return 0;
+				}
+				if (ap->is_object()) {
+					set_err(err, "root 'additionalProperties' schema without 'properties' is not supported for this model's tool-call format");
+					return -ENOTSUP;
+				}
+			}
+		}
 		ByteSet name;
 		name.set_range('a', 'z');
 		name.set_range('A', 'Z');
@@ -1138,11 +1297,12 @@ int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, int64_t &out_rule
 		out_rule = b.repeat_rule(item, {}, 0u, kGrammarRepInf);
 		return 0;
 	}
-	std::vector<std::string> required;
-	if (const JsonValue *req = root->find("required"); req && req->is_array())
-		for (const JsonValue &r : req->as_array())
-			if (r.is_string())
-				required.push_back(r.as_string());
+	for (const std::string &r : required) {
+		if (!props->find(r)) {
+			set_err(err, "required property '" + r + "' is not declared in 'properties'");
+			return -ENOTSUP;
+		}
+	}
 	const auto keys = props->ordered_keys();
 	size_t run = 0u;
 	for (const std::string *k : keys) {

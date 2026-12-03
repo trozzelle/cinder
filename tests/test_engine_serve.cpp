@@ -2811,6 +2811,11 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 			const std::string br = post_chat(port, bad_body);
 			CHECK(br.find("400 Bad Request") != std::string::npos && http_body(br).find("backreference") != std::string::npos,
 			      "qwen xml tool call rejects regex backreference with 400: " + http_body(br));
+
+			const std::string unsup_body = R"({"model":"q35-tools","messages":[{"role":"user","content":"x"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string"}},"dependentRequired":{"a":["b"]}}}}]})";
+			const std::string ur = post_chat(port, unsup_body);
+			CHECK(ur.find("400 Bad Request") != std::string::npos && http_body(ur).find("dependentRequired") != std::string::npos,
+			      "qwen xml tool call rejects unsupported root keyword with 400: " + http_body(ur));
 		}
 		srv.stop();
 	}

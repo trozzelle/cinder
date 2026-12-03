@@ -154,6 +154,27 @@ public:
 
 	bool   over_budget() const { return overflow_ || n_elems_ > kMaxElems || rules_.size() > kMaxRules; }
 	size_t n_elems() const { return n_elems_; }
+	struct Snapshot {
+		size_t   n_rules          = 0u;
+		size_t   n_sets           = 0u;
+		size_t   n_patterns       = 0u;
+		size_t   n_elems          = 0u;
+		bool     overflow         = false;
+		size_t   n_union_rules    = 0u;
+		uint32_t ws_rule          = UINT32_MAX;
+		uint32_t string_rule      = UINT32_MAX;
+		uint32_t number_rule      = UINT32_MAX;
+		uint32_t esc_rule         = UINT32_MAX;
+		uint32_t string_tail_rule = UINT32_MAX;
+		uint32_t opt_frac_rule    = UINT32_MAX;
+		uint32_t char_unit_rule   = UINT32_MAX;
+		uint32_t integer_rule     = UINT32_MAX;
+		uint32_t value_rule       = UINT32_MAX;
+		uint32_t object_rule      = UINT32_MAX;
+		uint32_t array_rule       = UINT32_MAX;
+	};
+	Snapshot snapshot() const;
+	void     restore(const Snapshot &s);
 
 	/* Validate (no left recursion through nullable prefixes, refs in range) and flatten. */
 	int finish(uint32_t root, Grammar &out, std::string *err) const;
@@ -359,6 +380,8 @@ private:
  * not, non-discriminable if, $dynamicRef / $recursiveRef, backreferences,
  * lookarounds, ...) fail with -ENOTSUP.
  */
+struct RegexDfa;
+
 class JsonSchemaCompiler {
 public:
 	JsonSchemaCompiler(GrammarBuilder &b, const JsonValue &root)
@@ -372,6 +395,12 @@ public:
 
 	/* Follow $ref chains; nullptr + error on unresolvable refs. */
 	const JsonValue *resolve(const JsonValue &schema);
+	/*
+	 * Merge $ref / allOf parts into one schema. When unsatisfiable is non-null, a
+	 * contradiction (disjoint types, false schema) sets it and returns -EINVAL
+	 * without recording an error, so anyOf branches can be skipped.
+	 */
+	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
 
 	/* Most branches accepted in one anyOf/oneOf, and longest run of consecutive optional properties. */
 	static constexpr size_t kMaxSchemaAlternatives = 256u;
@@ -383,6 +412,7 @@ private:
 	const JsonValue &root_;
 	std::string      err_;
 	int              err_rc_ = -EINVAL; /* code of the first recorded error */
+	bool             last_fail_unsat_ = false;
 	std::map<std::string, uint32_t> ref_rules_;
 	std::vector<std::unique_ptr<JsonValue>> owned_; /* merged allOf schemas */
 	uint32_t         depth_ = 0u;
@@ -394,6 +424,11 @@ private:
 	std::string ikey(const char *suffix) const { return internal_prefix_ + suffix; }
 
 	int fail(int rc, const std::string &msg);
+	int fail_unsat(const std::string &msg);
+	int try_compile_unsat(const JsonValue &schema, uint32_t &out_rule, bool &unsat);
+	int extract_const_enum_literals(const JsonValue &s, std::vector<JsonValue> &out_vals);
+	int compile_string_subschema_to_dfa(const JsonValue &schema, uint32_t max_states,
+					    RegexDfa &out, bool &is_empty, std::string *err = nullptr);
 	int compile_inner(const JsonValue &schema, uint32_t &out_rule);
 	int compile_if_then_else(const JsonValue &schema, uint32_t &out_rule);
 	int compile_typed(const JsonValue &schema, const std::string &type, GrammarBuilder::Seq &out);
@@ -407,12 +442,6 @@ private:
 			      const JsonValue *&out_schema, bool &unsatisfiable);
 	int negate_contains_item(const JsonValue *item_schema, const JsonValue &contains_schema,
 				 const JsonValue *&out_schema, bool &unsatisfiable);
-	/*
-	 * Merge $ref / allOf parts into one schema. When unsatisfiable is non-null, a
-	 * contradiction (disjoint types, false schema) sets it and returns -EINVAL
-	 * without recording an error, so anyOf branches can be skipped.
-	 */
-	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
 	const JsonValue *lookup_pointer(const std::string &ref);
 };
 
