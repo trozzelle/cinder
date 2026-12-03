@@ -93,6 +93,7 @@ ENGINE_METAL_KERNEL_SRCS := \
 	engine/kernels/quant_mlx.metal \
 	engine/kernels/quant_fp8.metal \
 	engine/kernels/quant_exl3.metal \
+	engine/kernels/quant_fp4.metal \
 	engine/kernels/inkling2_ops.metal \
 	engine/kernels/metal_flash_attn.metal \
 	engine/kernels/metal_deltanet_chunk.metal \
@@ -107,11 +108,13 @@ ENGINE_METAL4_KERNEL_SRCS := \
 	engine/kernels/quant_mlx.metal \
 	engine/kernels/quant_fp8.metal \
 	engine/kernels/quant_exl3.metal \
+	engine/kernels/quant_fp4.metal \
 	engine/kernels/metal4_mpp.metal \
 	engine/kernels/metal4_quant_ggml.metal \
 	engine/kernels/metal4_quant_mlx.metal \
 	engine/kernels/metal4_quant_fp8.metal \
 	engine/kernels/metal4_quant_exl3.metal \
+	engine/kernels/metal4_quant_fp4.metal \
 	engine/kernels/metal4_ops.metal
 ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/hip_common.hip \
@@ -153,6 +156,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/inkling2_cpu.o \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/metal_quant_exl3.o \
+	$(ENGINE_OBJ_DIR)/metal_quant_fp4.o \
 	$(ENGINE_OBJ_DIR)/backend_metal.o \
 	$(ENGINE_OBJ_DIR)/inkling2_metal.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_ops.o \
@@ -181,9 +185,9 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_gpu_state.o \
 	$(CLI_OBJ_DIR)/cinder_gpu.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
 
-all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar
+all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar
 
 lib-cinder:
 	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
@@ -299,12 +303,14 @@ ASAN_ENGINE_FULL_OBJS := \
 ASAN_METAL_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o \
 	$(ASAN_OBJ_DIR)/engine_mm_backend_metal.o \
 	$(ASAN_OBJ_DIR)/engine_mm_inkling2_metal.o
 
 ASAN_REL_METAL_OBJS := \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/metal_quant_exl3.o \
+	$(ENGINE_OBJ_DIR)/metal_quant_fp4.o \
 	$(ENGINE_OBJ_DIR)/backend_metal.o \
 	$(ENGINE_OBJ_DIR)/inkling2_metal.o
 
@@ -428,13 +434,17 @@ $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o 
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
 
-$(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o
+$(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_fp4.o $(ASAN_OBJ_DIR)/engine_quant_format.o $(ASAN_OBJ_DIR)/engine_ggml_dequant.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -framework Metal -framework Foundation -o $@
 
 $(ASAN_DIR)/test_engine_fp8_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_fp8_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_fp8_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_fp4_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_fp4_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_fp4_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_exl3_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_exl3_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
@@ -497,6 +507,7 @@ ASAN_CPU_TEST_BINS := \
 ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_metal_quant \
 	$(ASAN_DIR)/test_engine_fp8_metal \
+	$(ASAN_DIR)/test_engine_fp4_metal \
 	$(ASAN_DIR)/test_engine_exl3_metal \
 	$(ASAN_DIR)/test_engine_inkling2_metal
 
@@ -533,6 +544,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_metal_quant
 	./$(ASAN_DIR)/test_engine_fp8_metal
+	./$(ASAN_DIR)/test_engine_fp4_metal
 	./$(ASAN_DIR)/test_engine_exl3_metal
 	./$(ASAN_DIR)/test_engine_inkling2_metal
 
@@ -899,6 +911,9 @@ test-engine-fp8-metal: build/test_engine_fp8_metal
 test-engine-fp4: build/test_engine_fp4
 	./build/test_engine_fp4
 
+test-engine-fp4-metal: build/test_engine_fp4_metal
+	./build/test_engine_fp4_metal
+
 test-engine-exl3: build/test_engine_exl3
 	./build/test_engine_exl3
 test-engine-exl3-metal: build/test_engine_exl3_metal
@@ -1027,11 +1042,15 @@ $(ENGINE_OBJ_DIR)/inkling2_cpu.o: engine/inkling2_cpu.cpp engine/inkling2_model.
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/metal_quant_ops.o: engine/metal_quant_ops.mm engine/metal_quant_ops.h engine/metal_quant_exl3.h engine/model_config.h engine/kernels/metal_params.h
+$(ENGINE_OBJ_DIR)/metal_quant_ops.o: engine/metal_quant_ops.mm engine/metal_quant_ops.h engine/metal_quant_exl3.h engine/metal_quant_fp4.h engine/model_config.h engine/kernels/metal_params.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/metal_quant_exl3.o: engine/metal_quant_exl3.mm engine/metal_quant_exl3.h engine/metal_quant_ops.h engine/quant_exl3.h engine/model_config.h engine/kernels/metal_params.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/metal_quant_fp4.o: engine/metal_quant_fp4.mm engine/metal_quant_fp4.h engine/metal_quant_ops.h engine/quant_fp4.h engine/model_config.h engine/kernels/metal_params.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1131,15 +1150,22 @@ build/test_engine_exl3: tests/test_engine_exl3.cpp $(ENGINE_OBJ_DIR)/json.o $(EN
 		$(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
 	@echo "Built $@"
-build/test_engine_metal_quant: tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/quant_exl3.o
+build/test_engine_metal_quant: tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/metal_quant_fp4.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/ggml_dequant.o
 	@mkdir -p build
-	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/quant_exl3.o \
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_metal_quant.mm $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/metal_quant_fp4.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/ggml_dequant.o \
 		-framework Metal -framework Foundation -o $@
 	@echo "Built $@"
 
 build/test_engine_fp8_metal: tests/test_engine_fp8_metal.mm $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL_EMBED)
 	@mkdir -p build
 	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_fp8_metal.mm $(ENGINE_CORE_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_fp4_metal: tests/test_engine_fp4_metal.mm $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED)
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_fp4_metal.mm $(ENGINE_CORE_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"

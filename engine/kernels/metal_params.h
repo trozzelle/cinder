@@ -809,6 +809,79 @@ struct MoeGateUpSituParams {
 	cinder_u32 pad2;
 };
 
+
+/* -------------------------------------------------------------------------- */
+/* Native FP4 E2M1 (NVFP4 block-16 F8E4M3 + F32 weight_scale_2 / OCP MXFP4    */
+/* block-32 U8 E8M0): quant_fp4.metal / metal4_quant_fp4.metal.               */
+/* -------------------------------------------------------------------------- */
+
+struct MetalFp4MatmulParams {
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 n_tokens;
+	cinder_u32 has_bias;
+	cinder_u32 is_mxfp4;         /* 0 = NVFP4 (group 16, F8E4M3), 1 = MXFP4 (group 32, U8 E8M0) */
+	cinder_u32 has_global_scale; /* 1 = multiply by g_scale[0] (NVFP4 weight_scale_2) */
+	cinder_u32 w_row_bytes;      /* K / 2 */
+	cinder_u32 s_row_bytes;      /* K / group_size */
+};
+
+/*
+ * Per-token FP4 MoE decode kernels. For moe_gate_up_swiglu_fp4: K = d_model,
+ * R = d_ff_exp; for moe_down_weighted_reduce_fp4: K = d_ff_exp, R = d_model
+ * and the down weight rides in the g_* fields.
+ */
+struct MetalFp4MoeParams {
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	cinder_u32 fused_gate_up;
+	cinder_u32 g_is_mxfp4;
+	cinder_u32 g_has_global_scale;
+	cinder_u32 g_gscale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
+	cinder_u32 g_w_row_bytes;
+	cinder_u32 g_s_row_bytes;
+	cinder_u32 u_is_mxfp4;
+	cinder_u32 u_has_global_scale;
+	cinder_u32 u_gscale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
+	cinder_u32 u_w_row_bytes;
+	cinder_u32 u_s_row_bytes;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* Token-grouped FP4 MoE prefill GEMMs (the down weight rides in the g_* fields). */
+struct MetalMoeGroupedFp4Params {
+	cinder_u64 g_w_stride;
+	cinder_u64 g_s_stride;
+	cinder_u64 u_w_stride;
+	cinder_u64 u_s_stride;
+	cinder_u32 K;
+	cinder_u32 R;
+	cinder_u32 fused_gate_up;
+	cinder_u32 g_is_mxfp4;
+	cinder_u32 g_has_global_scale;
+	cinder_u32 g_gscale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
+	cinder_u32 g_w_row_bytes;
+	cinder_u32 g_s_row_bytes;
+	cinder_u32 u_is_mxfp4;
+	cinder_u32 u_has_global_scale;
+	cinder_u32 u_gscale_stride_elems; /* 0 = shared scalar, 1 = per-expert float */
+	cinder_u32 u_w_row_bytes;
+	cinder_u32 u_s_row_bytes;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 /* moe_grouped_gate_up_situ_<type>_{mma,mpp}: grouped fused gate/up experts with SiTU activation. */
 struct MetalMoeGroupedGgmlSituParams {
 	cinder_u64 exp_stride;     /* bytes between experts of fused [2 * d_ff_exp, d_model] */
@@ -834,6 +907,9 @@ static_assert(sizeof(MetalMoeGroupedFp8Params) % 16u == 0u, "MetalMoeGroupedFp8P
 static_assert(sizeof(MetalMoeUngroupParams) % 16u == 0u, "MetalMoeUngroupParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeParams) % 16u == 0u, "MetalExl3MoeParams must be 16-byte multiple");
 static_assert(sizeof(MetalExl3MoeGroupedParams) % 16u == 0u, "MetalExl3MoeGroupedParams must be 16-byte multiple");
+static_assert(sizeof(MetalFp4MatmulParams) % 16u == 0u, "MetalFp4MatmulParams must be 16-byte multiple");
+static_assert(sizeof(MetalFp4MoeParams) % 16u == 0u, "MetalFp4MoeParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGroupedFp4Params) % 16u == 0u, "MetalMoeGroupedFp4Params must be 16-byte multiple");
 static_assert(sizeof(Ink2MixParams) % 16u == 0u, "Ink2MixParams must be 16-byte multiple");
 static_assert(sizeof(Ink2CtrlParams) % 16u == 0u, "Ink2CtrlParams must be 16-byte multiple");
 static_assert(sizeof(Ink2ConvParams) % 16u == 0u, "Ink2ConvParams must be 16-byte multiple");
