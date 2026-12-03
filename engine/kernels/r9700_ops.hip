@@ -12,6 +12,7 @@
  *       * quant_ggml.hip: 12 GGML block types (F32..BF16, IQ4_NL, NVFP4) + Inkling 2 SiTU gate-up
  *       * quant_mlx.hip:  native zero-copy 3-plane MLX Affine Q4/Q8 G32/G64/G128
  *       * quant_fp8.hip:  native zero-copy 2-plane FP8 E4M3FN (Tiled2D/OutputVec/InputVec)
+ *       * quant_fp4.hip:  native zero-copy 2-4 plane FP4 E2M1 (NVFP4 block-16 & MXFP4 block-32)
  *       * quant_exl3.hip: native zero-copy 3-plane ExLlamaV3 trellis + Hadamard (3inst/mcg/mul1)
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
  *
@@ -31,6 +32,7 @@
 #include "quant_ggml.hip"
 #include "quant_mlx.hip"
 #include "quant_fp8.hip"
+#include "quant_fp4.hip"
 #include "quant_exl3.hip"
 #include "inkling2_ops.hip"
 

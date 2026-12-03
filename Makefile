@@ -113,6 +113,18 @@ ENGINE_METAL4_KERNEL_SRCS := \
 	engine/kernels/metal4_quant_fp8.metal \
 	engine/kernels/metal4_quant_exl3.metal \
 	engine/kernels/metal4_ops.metal
+ENGINE_HIP_KERNEL_SRCS := \
+	engine/kernels/hip_common.hip \
+	engine/kernels/hip_wmma.hip \
+	engine/kernels/hip_flash_attn.hip \
+	engine/kernels/hip_deltanet_chunk.hip \
+	engine/kernels/quant_ggml.hip \
+	engine/kernels/quant_mlx.hip \
+	engine/kernels/quant_fp8.hip \
+	engine/kernels/quant_fp4.hip \
+	engine/kernels/quant_exl3.hip \
+	engine/kernels/inkling2_ops.hip \
+	engine/kernels/r9700_ops.hip
 ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
 ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
@@ -145,6 +157,7 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/inkling2_metal.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/hip_quant_exl3.o \
+	$(ENGINE_OBJ_DIR)/hip_quant_fp4.o \
 	$(ENGINE_OBJ_DIR)/backend_hip.o \
 	$(ENGINE_OBJ_DIR)/inkling2_hip.o \
 	$(ENGINE_OBJ_DIR)/scheduler.o \
@@ -267,6 +280,7 @@ ASAN_ENGINE_HIP_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_model_weight_manifest.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_fp4.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o
 
 ASAN_ENGINE_FULL_OBJS := \
@@ -276,6 +290,7 @@ ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_tool_call.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_fp4.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
 	$(ASAN_OBJ_DIR)/engine_inkling2_hip.o \
 	$(ASAN_OBJ_DIR)/engine_scheduler.o \
@@ -862,7 +877,7 @@ $(ENGINE_METAL4_METALLIB): $(ENGINE_METAL4_KERNEL_SRCS)
 		echo "Note: xcrun metal toolchain not installed; skipping $@ (Metal 4 MPP matmul disabled)"; \
 	fi
 
-build/engine/r9700_ops.hsaco: $(wildcard engine/kernels/*.hip) scripts/cinder-hipcc.sh
+build/engine/r9700_ops.hsaco: $(ENGINE_HIP_KERNEL_SRCS) scripts/cinder-hipcc.sh
 	@mkdir -p build/engine
 	bash scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Wall -Wextra -Werror \
 		-Iengine/kernels engine/kernels/r9700_ops.hip -o $@
@@ -1028,11 +1043,15 @@ $(ENGINE_OBJ_DIR)/inkling2_metal.o: engine/inkling2_metal.mm engine/backend.h en
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_exl3.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/hip_quant_ops.o: engine/hip_quant_ops.cpp engine/hip_quant_ops.h engine/hip_quant_exl3.h engine/hip_quant_fp4.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/hip_quant_exl3.o: engine/hip_quant_exl3.cpp engine/hip_quant_exl3.h engine/hip_quant_ops.h engine/quant_exl3.h engine/quant_format.h engine/model_config.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/hip_quant_fp4.o: engine/hip_quant_fp4.cpp engine/hip_quant_fp4.h engine/hip_quant_ops.h engine/quant_fp4.h engine/quant_format.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1203,10 +1222,10 @@ build/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
 	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib tests/mock_hip.c -o $@
 	@echo "Built $@"
 
-build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
+build/test_engine_hip_mock: tests/test_engine_hip_mock.cpp tests/mock_hip.h $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/hip_quant_fp4.o $(ENGINE_OBJ_DIR)/backend_hip.o $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_hip_mock.cpp \
-		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_hip.o \
+		$(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/hip_quant_ops.o $(ENGINE_OBJ_DIR)/hip_quant_exl3.o $(ENGINE_OBJ_DIR)/hip_quant_fp4.o $(ENGINE_OBJ_DIR)/backend_hip.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
