@@ -761,8 +761,22 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 		if (state_ == State::Llama3Buffer) {
 			if (!final)
 				return;
+			/* Under a grammar a call is exactly {"name": "<declared tool>", "parameters": ...}; any other JSON is the answer. */
+			auto grammar_call_shape = [&](std::string_view s) {
+				if (!well_formed_)
+					return true;
+				if (!tools_)
+					return false;
+				s = trim_view(s);
+				for (const ToolFunction &fn : *tools_) {
+					const std::string prefix = "{\"name\": \"" + fn.name + "\", \"parameters\": ";
+					if (s.substr(0, prefix.size()) == prefix)
+						return true;
+				}
+				return false;
+			};
 			std::vector<ParsedToolCall> calls;
-			if (parse_llama3(pending_, calls)) {
+			if (grammar_call_shape(pending_) && parse_llama3(pending_, calls)) {
 				saw_call_ = true;
 				out_calls.insert(out_calls.end(), calls.begin(), calls.end());
 			} else {

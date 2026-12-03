@@ -82,6 +82,9 @@ public:
 	 * The output was produced under a tool-call grammar, so it is well formed: closing tags
 	 * inside values are always value text, and the recovery heuristics for malformed output
 	 * (line-start openers ending a value, re-splitting a block at a skipped closing tag) are off.
+	 * A reply is either tool calls or one JSON answer: for Hermes / Qwen XML, a reply that does
+	 * not start with <tool_call> is all answer text (bare <function= blocks are ignored); for
+	 * Llama 3, only the exact call shape {"name": "<declared tool>", "parameters": ...} is a call.
 	 */
 	void set_well_formed(bool v) { well_formed_ = v; }
 

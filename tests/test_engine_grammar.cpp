@@ -1390,6 +1390,24 @@ void test_round4_regressions()
 		CHECK(tq.calls.empty() && tq.content == quoted,
 		      "well-formed JSON answer quoting <tool_call> markup" + cs + ": " + std::to_string(tq.calls.size()) + " calls");
 	}
+	/* Llama 3 under a grammar: only the exact call shape with a declared tool is a call. */
+	auto llama = [&](const std::string &text, bool wf) {
+		ToolCallStreamParser p(ToolCallFormat::Llama3Json, &tools);
+		p.set_well_formed(wf);
+		ParseOut o;
+		for (size_t i = 0; i < text.size(); i += 5)
+			p.feed(std::string_view(text).substr(i, 5), o.content, o.calls);
+		p.finish(o.content, o.calls);
+		return o;
+	};
+	const ParseOut l1 = llama(" {\"name\": \"f\", \"parameters\": {\"note\": \"x\"}}", true);
+	const ParseOut l2 = llama("{\"name\": \"Alice\", \"parameters\": {\"age\": 3}}", true);
+	const ParseOut l3 = llama("{\"name\": \"f\", \"arguments\": {\"note\": 5}}", true);
+	const ParseOut l4 = llama("{\"name\": \"Alice\", \"parameters\": {\"age\": 3}}", false);
+	CHECK(l1.calls.size() == 1u && l1.calls[0].arguments == R"({"note":"x"})", "well-formed llama call shape");
+	CHECK(l2.calls.empty() && l2.content == "{\"name\": \"Alice\", \"parameters\": {\"age\": 3}}" && l3.calls.empty(),
+	      "well-formed llama JSON answers stay content");
+	CHECK(l4.calls.size() == 1u, "without a grammar, llama call-shaped JSON is still recovered as a call");
 	std::printf("[PASS] round4_regressions\n");
 }
 
