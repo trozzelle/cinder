@@ -761,7 +761,10 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 		if (state_ == State::Llama3Buffer) {
 			if (!final)
 				return;
-			/* Under a grammar a call is exactly {"name": "<declared tool>", "parameters": ...}; any other JSON is the answer. */
+			/*
+			 * Under a grammar a call is exactly {"name": "<declared tool>", "parameters": {...}} with
+			 * nothing after the parameters object; any other JSON is the answer.
+			 */
 			auto grammar_call_shape = [&](std::string_view s) {
 				if (!well_formed_)
 					return true;
@@ -770,8 +773,12 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 				s = trim_view(s);
 				for (const ToolFunction &fn : *tools_) {
 					const std::string prefix = "{\"name\": \"" + fn.name + "\", \"parameters\": ";
-					if (s.substr(0, prefix.size()) == prefix)
-						return true;
+					if (s.size() < prefix.size() + 3u || s.substr(0, prefix.size()) != prefix || s.back() != '}')
+						continue;
+					/* The call closes right after the parameters object: no further keys, no repeated "name". */
+					const std::string_view args = s.substr(prefix.size(), s.size() - prefix.size() - 1u);
+					JsonValue v;
+					return args.front() == '{' && args.back() == '}' && parse_ordered(args, v);
 				}
 				return false;
 			};

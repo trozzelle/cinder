@@ -1404,9 +1404,15 @@ void test_round4_regressions()
 	const ParseOut l2 = llama("{\"name\": \"Alice\", \"parameters\": {\"age\": 3}}", true);
 	const ParseOut l3 = llama("{\"name\": \"f\", \"arguments\": {\"note\": 5}}", true);
 	const ParseOut l4 = llama("{\"name\": \"Alice\", \"parameters\": {\"age\": 3}}", false);
+	const ParseOut l5 = llama("{\"name\": \"f\", \"parameters\": {\"note\": \"x\"}, \"name\": \"Alice\"}", true);
+	const ParseOut l6 = llama("{\"name\": \"f\", \"parameters\": {\"note\": \"x\"}, \"reason\": \"r\"}", true);
+	const ParseOut l7 = llama("{\"name\": \"f\", \"parameters\": {\"note\": \"x\"} }", true);
 	CHECK(l1.calls.size() == 1u && l1.calls[0].arguments == R"({"note":"x"})", "well-formed llama call shape");
 	CHECK(l2.calls.empty() && l2.content == "{\"name\": \"Alice\", \"parameters\": {\"age\": 3}}" && l3.calls.empty(),
 	      "well-formed llama JSON answers stay content");
+	CHECK(l5.calls.empty() && l6.calls.empty() && l7.calls.empty() &&
+	          l6.content == "{\"name\": \"f\", \"parameters\": {\"note\": \"x\"}, \"reason\": \"r\"}",
+	      "well-formed llama answers with keys after parameters stay content");
 	CHECK(l4.calls.size() == 1u, "without a grammar, llama call-shaped JSON is still recovered as a call");
 	std::printf("[PASS] round4_regressions\n");
 }
