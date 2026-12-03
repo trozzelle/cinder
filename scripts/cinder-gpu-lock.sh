@@ -8,12 +8,13 @@
 #   scripts/cinder-gpu-lock.sh [--lock PATH] [--timeout SEC] [--poll SEC] [--] <cmd> [args...]
 #
 # Environment:
-#   CINDER_GPU_LOCK   Override default lock directory (/tmp/cinder-gpu-test.lock)
+#   CINDER_GPU_LOCK   Override default lock path (/tmp/cinder-gpu-test.lock; created and
+#                     removed by this script — do not point at an existing data directory)
 #
 # Exit codes:
 #   <cmd exit code>   When the command ran under the lock
 #   124               Timed out waiting for the lock
-#   2                 Invalid CLI usage
+#   2                 Invalid CLI usage or non-lock directory at lock path
 
 set -euo pipefail
 
@@ -24,6 +25,7 @@ POLL_SEC=0.25
 usage() {
 	cat >&2 <<'EOF'
 Usage: cinder-gpu-lock.sh [--lock PATH] [--timeout SEC] [--poll SEC] [--] <command> [args...]
+  --lock PATH   Path of the lock directory to create (default: /tmp/cinder-gpu-test.lock)
 EOF
 	exit 2
 }
@@ -45,7 +47,7 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--timeout)
 		[[ $# -ge 2 ]] && is_nonneg_int "$2" || usage
-		TIMEOUT_SEC="$2"
+		TIMEOUT_SEC=$((10#$2))
 		shift 2
 		;;
 	--poll)
@@ -72,10 +74,13 @@ done
 
 [[ $# -ge 1 ]] || usage
 
-# Reject dangerous lock paths (empty, root, or trailing slash).
-LOCK_DIR="${LOCK_DIR%/}"
-if [[ -z "$LOCK_DIR" || "$LOCK_DIR" == "/" ]]; then
-	echo "cinder-gpu-lock: invalid lock path" >&2
+# Reject dangerous or non-existent parent lock paths.
+while [[ "$LOCK_DIR" == */ && "$LOCK_DIR" != "/" ]]; do
+	LOCK_DIR="${LOCK_DIR%/}"
+done
+LOCK_BASE="$(basename "$LOCK_DIR")"
+if [[ -z "$LOCK_DIR" || "$LOCK_DIR" == "/" || "$LOCK_BASE" == "." || "$LOCK_BASE" == ".." ]]; then
+	echo "cinder-gpu-lock: invalid lock path: ${LOCK_DIR}" >&2
 	exit 2
 fi
 LOCK_PARENT="$(dirname "$LOCK_DIR")"
@@ -83,22 +88,40 @@ if [[ ! -d "$LOCK_PARENT" ]]; then
 	echo "cinder-gpu-lock: lock parent directory does not exist: ${LOCK_PARENT}" >&2
 	exit 2
 fi
+if [[ -e "$LOCK_DIR" && ! -d "$LOCK_DIR" ]]; then
+	echo "cinder-gpu-lock: lock path exists and is not a directory: ${LOCK_DIR}" >&2
+	exit 2
+fi
 
+REAP_DIR="${LOCK_DIR}.reap"
 OWNED=0
+REAP_OWNED=0
 CMD_PID=""
 
+release_reap() {
+	if [[ "$REAP_OWNED" -eq 1 ]]; then
+		REAP_OWNED=0
+		rmdir "$REAP_DIR" 2>/dev/null || true
+	fi
+}
+
 release_lock() {
+	release_reap
 	if [[ "$OWNED" -eq 1 ]]; then
 		OWNED=0
-		rm -rf "$LOCK_DIR" 2>/dev/null || true
+		rm -f "${LOCK_DIR}/owner" "${LOCK_DIR}/.owner.$$" 2>/dev/null || true
+		rmdir "$LOCK_DIR" 2>/dev/null || true
 	fi
 }
 
 on_signal() {
 	local sig="$1"
 	if [[ -n "$CMD_PID" ]]; then
-		kill -"$sig" "$CMD_PID" 2>/dev/null || true
+		# Non-interactive bash starts background children with SIGINT ignored,
+		# so forward SIGTERM on both INT and TERM to stop the child promptly.
+		kill -TERM "$CMD_PID" 2>/dev/null || true
 		wait "$CMD_PID" 2>/dev/null || true
+		CMD_PID=""
 	fi
 	release_lock
 	if [[ "$sig" == "INT" ]]; then
@@ -132,44 +155,77 @@ is_pid_alive() {
 	return 1
 }
 
+dir_mtime() {
+	stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || true
+}
+
+# Serialize stale-lock inspection/reaping via ${LOCK_DIR}.reap so concurrent
+# waiters cannot remove a freshly re-acquired lock. Never uses rm -rf on the
+# lock directory: only known owner metadata files are unlinked and rmdir is
+# used so any non-empty user directory is left untouched.
 try_reap_stale() {
-	local owner_file="${LOCK_DIR}/owner"
-	if [[ -f "$owner_file" ]]; then
-		local pid=""
-		pid="$(sed -n 's/^pid=//p' "$owner_file" 2>/dev/null | head -n 1 || true)"
-		if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]]; then
-			if is_pid_alive "$pid"; then
-				return 1
-			fi
-			# move the lock dir aside before deleting so we never remove a freshly
-			# re-acquired lock.
-			local pid2=""
-			pid2="$(sed -n 's/^pid=//p' "$owner_file" 2>/dev/null | head -n 1 || true)"
-			if [[ "$pid2" == "$pid" ]]; then
-				local stale="${LOCK_DIR}.stale.$$"
-				if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
-					rm -rf "$stale" 2>/dev/null || true
-					return 0
-				fi
+	if ! mkdir "$REAP_DIR" 2>/dev/null; then
+		# If a previous reaper was SIGKILL'd, allow removing an empty .reap dir after 15s.
+		if [[ -d "$REAP_DIR" ]]; then
+			local rmtime="" rnow=""
+			rmtime="$(dir_mtime "$REAP_DIR")"
+			rnow="$(date +%s)"
+			if [[ "$rmtime" =~ ^[0-9]+$ && $((rnow - rmtime)) -ge 15 ]]; then
+				rmdir "$REAP_DIR" 2>/dev/null || true
 			fi
 		fi
 		return 1
 	fi
+	REAP_OWNED=1
 
-	# Lock dir exists without an owner file: only reap if it has been orphaned
-	# for at least 3 seconds (avoids racing a fresh mkdir + mv owner).
-	if [[ -d "$LOCK_DIR" ]]; then
-		local mtime="" now=""
-		mtime="$(stat -f %m "$LOCK_DIR" 2>/dev/null || stat -c %Y "$LOCK_DIR" 2>/dev/null || true)"
-		now="$(date +%s)"
-		if [[ "$mtime" =~ ^[0-9]+$ && $((now - mtime)) -ge 3 && ! -f "$owner_file" ]]; then
-			local stale="${LOCK_DIR}.stale.$$"
-			if mv "$LOCK_DIR" "$stale" 2>/dev/null; then
-				rm -rf "$stale" 2>/dev/null || true
+	local owner_file="${LOCK_DIR}/owner"
+	if [[ -f "$owner_file" ]]; then
+		local pid="" pid_confirm=""
+		pid="$(sed -n 's/^pid=//p' "$owner_file" 2>/dev/null | head -n 1 || true)"
+		if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]]; then
+			if is_pid_alive "$pid"; then
+				release_reap
+				return 1
+			fi
+			# Re-read owner AFTER confirming $pid is dead: if the prior holder exited
+			# cleanly and a new holder already re-acquired LOCK_DIR, owner is either
+			# absent or names the new PID, so we must not touch it.
+			pid_confirm="$(sed -n 's/^pid=//p' "$owner_file" 2>/dev/null | head -n 1 || true)"
+			if [[ "$pid_confirm" != "$pid" ]]; then
+				release_reap
+				return 1
+			fi
+			rm -f "$owner_file" "${LOCK_DIR}"/.owner.* 2>/dev/null || true
+			if rmdir "$LOCK_DIR" 2>/dev/null; then
+				release_reap
 				return 0
 			fi
 		fi
+		release_reap
+		return 1
 	fi
+
+	if [[ -d "$LOCK_DIR" ]]; then
+		local mtime="" now=""
+		mtime="$(dir_mtime "$LOCK_DIR")"
+		now="$(date +%s)"
+		if [[ "$mtime" =~ ^[0-9]+$ && $((now - mtime)) -ge 3 && ! -f "$owner_file" ]]; then
+			# Remove only temp owner files created by a crashed acquirer, then rmdir.
+			rm -f "${LOCK_DIR}"/.owner.* 2>/dev/null || true
+			if rmdir "$LOCK_DIR" 2>/dev/null; then
+				release_reap
+				return 0
+			fi
+			# Directory is still non-empty and has no owner marker: refuse to touch it.
+			if [[ -d "$LOCK_DIR" && ! -f "$owner_file" ]]; then
+				release_reap
+				echo "cinder-gpu-lock: refusing to use non-empty directory without owner file: ${LOCK_DIR}" >&2
+				exit 2
+			fi
+		fi
+	fi
+
+	release_reap
 	return 1
 }
 
@@ -207,7 +263,7 @@ while true; do
 done
 
 set +e
-"$@" &
+"$@" <&0 &
 CMD_PID=$!
 wait "$CMD_PID"
 RC=$?
