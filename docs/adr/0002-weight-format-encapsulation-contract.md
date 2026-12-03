@@ -15,7 +15,7 @@ This ADR defines the **binding architectural contract** for adding new weight fo
 ## Contract Invariants (Non-Negotiable)
 
 ### 1. Keep `GgmlType` Strictly Pure GGUF
-- `enum class GgmlType` (`engine/model_config.h`) MUST contain **only** upstream GGUF v2/v3 numeric IDs (`F32`, `F16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `BF16`, `Unknown`).
+- `enum class GgmlType` (`engine/model_config.h`) MUST contain **only** upstream GGUF v2/v3 numeric IDs (`F32`, `F16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `BF16`, `NVFP4`, `Unknown`). Upstream block types that need companion tensors (NVFP4 `<name>.scale` / `<name>.input_scale`) are accepted only by loaders that apply or reject those companions.
 - Non-GGUF formats MUST NOT add private `GgmlType` IDs (no `>= 100` entries). They identify themselves with a distinct `WeightFormat` enumerator and set `TensorView::type = GgmlType::Unknown` and `WeightBundle::ggml_type = GgmlType::Unknown`.
 - Format-specific parameters travel in `WeightBundle` (`bits`, `group_size`, `format_flags`, `format_meta[2]`) and `WeightPlane` (`dtype`, `layout`, `row_bytes`, `expert_stride`, `tile_r`, `tile_k`).
 

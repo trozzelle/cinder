@@ -3,7 +3,7 @@
  *
  * Shared IEEE-754 FP16/BF16 conversions, alignment-safe GGML block
  * dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K,
- * IQ4_NL), and tensor validation helpers shared across CPU, Metal 4, and
+ * IQ4_NL, NVFP4), and tensor validation helpers shared across CPU, Metal 4, and
  * R9700 HIP backends.
  */
 #ifndef CINDER_ENGINE_GGML_DEQUANT_H
@@ -11,6 +11,7 @@
 
 #include "model_config.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -138,6 +139,24 @@ inline constexpr int8_t kvalues_iq4nl[16] = {
 	-127, -104, -83, -65, -49, -35, -22, -10,
 	   1,   13,  25,  38,  53,  69,  89, 113,
 };
+
+/* E2M1 code points doubled so they are exact integers (NVFP4 / MXFP4 LUT). */
+inline constexpr int8_t kvalues_nvfp4[16] = {
+	0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+/* UE4M3 (unsigned 4-bit exponent, 3-bit mantissa, bias 7) scale to float,
+ * halved to compensate for the doubled E2M1 table. 0x00 and 0x7F (NaN) -> 0. */
+inline float ue4m3_to_f32(uint8_t x)
+{
+	if (x == 0u || x == 0x7Fu)
+		return 0.0f;
+	const int exp = (x >> 3) & 0xF;
+	const int man = x & 7;
+	const float raw = (exp == 0) ? std::ldexp(static_cast<float>(man), -9)
+				     : std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+	return raw * 0.5f;
+}
 
 inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d, uint8_t &m)
 {

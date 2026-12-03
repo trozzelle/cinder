@@ -403,7 +403,8 @@ int ggml_validate_bundle(const WeightBundle &wb, uint32_t K, uint32_t R, bool is
 	    wb.planes[0].layout != PlaneLayout::RowMajor ||
 	    wb.planes[0].tile_row_phase != 0u)
 		return -EINVAL;
-	if (!ggml_type_supported(wb.ggml_type))
+	/* NVFP4 has no Metal kernels yet; fail at validation, never mis-dispatch. */
+	if (wb.ggml_type == GgmlType::NVFP4 || !ggml_type_supported(wb.ggml_type))
 		return -ENOTSUP;
 	const size_t min_rb = ggml_row_nbytes(wb.ggml_type, K);
 	if (min_rb == 0u || static_cast<size_t>(wb.planes[0].row_bytes) < min_rb)

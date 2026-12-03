@@ -7,6 +7,7 @@
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
+#include "quant_format.h"
 #include "tokenizer.h"
 
 #include <cerrno>
@@ -2016,6 +2017,519 @@ void test_metadata_overflow_bounds()
 	}
 }
 
+/* ------------------------------------------------------------------------- */
+/* NVFP4 (upstream ggml type 40)                                              */
+/* ------------------------------------------------------------------------- */
+
+/* Reference E2M1 table (values doubled) from upstream ggml; the UE4M3 scale
+ * already carries the compensating 0.5 factor. */
+const int kNvfp4Table[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+/* Fill one 36-byte block: scales[4] then 32 nibble bytes where the byte at
+ * qs[s*8+j] packs element (s*16+j) in the low nibble and (s*16+j+8) in the
+ * high nibble. */
+void fill_nvfp4_block(uint8_t *blk, const uint8_t scales[4], uint32_t salt)
+{
+	std::memcpy(blk, scales, 4);
+	for (int i = 0; i < 32; i++) {
+		const uint8_t lo = static_cast<uint8_t>((i * 3 + salt) & 0x0Fu);
+		const uint8_t hi = static_cast<uint8_t>((15 - i + salt * 5) & 0x0Fu);
+		blk[4 + i] = static_cast<uint8_t>(lo | (hi << 4));
+	}
+}
+
+void expect_nvfp4_block(const uint8_t *blk, const float scale_vals[4], const float *out, bool &ok)
+{
+	for (int s = 0; s < 4; s++) {
+		for (int j = 0; j < 8; j++) {
+			const uint8_t q = blk[4 + s * 8 + j];
+			const float lo = static_cast<float>(kNvfp4Table[q & 0x0F]) * scale_vals[s];
+			const float hi = static_cast<float>(kNvfp4Table[q >> 4]) * scale_vals[s];
+			/* All products are exactly representable: compare bit-exact. */
+			if (out[s * 16 + j] != lo || out[s * 16 + j + 8] != hi)
+				ok = false;
+		}
+	}
+}
+
+void test_nvfp4_type_contract()
+{
+	CHECK_EQ(static_cast<uint32_t>(cinder::GgmlType::NVFP4), 40u);
+	CHECK_EQ(cinder::ggml_block_size(cinder::GgmlType::NVFP4), 64u);
+	CHECK_EQ(cinder::ggml_type_size(cinder::GgmlType::NVFP4), static_cast<size_t>(36));
+	CHECK(cinder::ggml_type_supported(cinder::GgmlType::NVFP4));
+	CHECK_EQ(cinder::ggml_row_nbytes(cinder::GgmlType::NVFP4, 128), static_cast<size_t>(72));
+	CHECK_EQ(cinder::ggml_row_nbytes(cinder::GgmlType::NVFP4, 64), static_cast<size_t>(36));
+	CHECK_EQ(cinder::ggml_row_nbytes(cinder::GgmlType::NVFP4, 100), static_cast<size_t>(0));
+}
+
+void test_nvfp4_ue4m3_scale_decode()
+{
+	/* 0x00 and the NaN encoding 0x7F decode to 0. */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x00), 0.0f);
+	CHECK_EQ(cinder::ue4m3_to_f32(0x7F), 0.0f);
+	/* exp=7, man=0 -> raw 1.0, halved. */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x38), 0.5f);
+	/* Subnormal exp=0: raw = man * 2^-9, halved. */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x01), 0.0009765625f);  /* 2^-10 */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x07), 7.0f / 1024.0f);
+	/* exp=8, man=4 -> raw 1.5 * 2 = 3.0, halved. */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x44), 1.5f);
+	/* Largest finite: exp=15, man=6 -> raw 1.75 * 256 = 448, halved. */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x7E), 224.0f);
+	/* Smallest normal: exp=1, man=0 -> raw 2^-6, halved. */
+	CHECK_EQ(cinder::ue4m3_to_f32(0x08), 0.0078125f);
+	CHECK_EQ(cinder::ue4m3_to_f32(0x0F), 1.875f / 128.0f);
+}
+
+void test_nvfp4_dequant_exact_values()
+{
+	/* Two blocks covering normal, subnormal, zero and NaN scales. */
+	const uint8_t scales0[4] = {0x38, 0x01, 0x00, 0x7F};
+	const float   sv0[4]     = {0.5f, 0.0009765625f, 0.0f, 0.0f};
+	const uint8_t scales1[4] = {0x44, 0x7E, 0x0F, 0x08};
+	const float   sv1[4]     = {1.5f, 224.0f, 1.875f / 128.0f, 0.0078125f};
+
+	uint8_t row[72];
+	fill_nvfp4_block(row, scales0, 0u);
+	fill_nvfp4_block(row + 36, scales1, 3u);
+
+	std::vector<float> out(128, -777.0f);
+	cinder::dequantize_row(cinder::GgmlType::NVFP4, row, 128, out.data());
+
+	bool ok = true;
+	expect_nvfp4_block(row, sv0, out.data(), ok);
+	expect_nvfp4_block(row + 36, sv1, out.data() + 64, ok);
+	CHECK(ok);
+
+	/* Hand-computed spot checks, block 0 (salt 0). Byte i packs
+	 * lo = (3i & 15), hi = (15 - i) & 15; sub-block 0 scale is 0.5. */
+	CHECK_EQ(out[0], 0.0f);                  /* lo 0 -> 0 */
+	CHECK_EQ(out[8], -6.0f);                 /* hi 15 -> -12 * 0.5 */
+	CHECK_EQ(out[1], 1.5f);                  /* lo 3 -> 3 * 0.5 */
+	CHECK_EQ(out[9], -4.0f);                 /* hi 14 -> -8 * 0.5 */
+	CHECK_EQ(out[2], 4.0f);                  /* lo 6 -> 8 * 0.5 */
+	CHECK_EQ(out[10], -3.0f);                /* hi 13 -> -6 * 0.5 */
+	CHECK_EQ(out[3], -0.5f);                 /* lo 9 -> -1 * 0.5 */
+	CHECK_EQ(out[11], -2.0f);                /* hi 12 -> -4 * 0.5 */
+	/* Sub-block 1 uses the subnormal scale 2^-10. Byte 8: lo 8 -> 0, hi 7 -> 12. */
+	CHECK_EQ(out[16], 0.0f);
+	CHECK_EQ(out[24], 12.0f * 0.0009765625f);
+	/* Byte 9: lo 11 -> -3, hi 6 -> 8. */
+	CHECK_EQ(out[17], -3.0f * 0.0009765625f);
+	CHECK_EQ(out[25], 8.0f * 0.0009765625f);
+	/* Zero and NaN scales zero the whole sub-block regardless of nibbles. */
+	for (int i = 32; i < 64; i++)
+		CHECK_EQ(out[i], 0.0f);
+}
+
+void test_nvfp4_quant_format_matrix()
+{
+	const uint8_t scales_a[4] = {0x38, 0x44, 0x01, 0x08};
+	const uint8_t scales_b[4] = {0x7E, 0x00, 0x0F, 0x38};
+	const float   sv_a[4]     = {0.5f, 1.5f, 0.0009765625f, 0.0078125f};
+	const float   sv_b[4]     = {224.0f, 0.0f, 1.875f / 128.0f, 0.5f};
+
+	/* 2 rows x 128 columns, row stride 72 bytes. */
+	std::vector<uint8_t> data(144);
+	fill_nvfp4_block(data.data(), scales_a, 1u);
+	fill_nvfp4_block(data.data() + 36, scales_b, 2u);
+	fill_nvfp4_block(data.data() + 72, scales_b, 4u);
+	fill_nvfp4_block(data.data() + 108, scales_a, 6u);
+
+	cinder::TensorView tv{};
+	tv.name   = "w";
+	tv.format = cinder::WeightFormat::GgmlBlock;
+	tv.type   = cinder::GgmlType::NVFP4;
+	tv.ndims  = 2;
+	tv.dims[0] = 128;
+	tv.dims[1] = 2;
+	tv.data   = data.data();
+	tv.nbytes = data.size();
+	CHECK_EQ(cinder::validate_weight_matrix(&tv, 128, 2), 0);
+	CHECK(cinder::validate_weight_matrix(&tv, 127, 2) != 0);
+	cinder::TensorView short_tv = tv;
+	short_tv.nbytes = 143;
+	CHECK(cinder::validate_weight_matrix(&short_tv, 128, 2) != 0);
+
+	cinder::WeightBundle wb{};
+	wb.format    = cinder::WeightFormat::GgmlBlock;
+	wb.ggml_type = cinder::GgmlType::NVFP4;
+	wb.n_planes  = 1;
+	wb.planes[0].data      = data.data();
+	wb.planes[0].nbytes    = data.size();
+	wb.planes[0].row_bytes = 72;
+
+	std::vector<float> x(128);
+	for (int i = 0; i < 128; i++)
+		x[i] = static_cast<float>((i % 7) - 3) * 0.25f;
+
+	for (uint64_t r = 0; r < 2; r++) {
+		std::vector<float> ref(128), got(128, -1.0f);
+		cinder::dequantize_row(cinder::GgmlType::NVFP4, data.data() + r * 72, 128, ref.data());
+		cinder::dequant_weight_row(wb, r, 128, got.data());
+		for (int i = 0; i < 128; i++)
+			CHECK_EQ(got[i], ref[i]);
+
+		/* Row 0 is (a, b) and row 1 is (b, a) in terms of scale sets. */
+		bool ok = true;
+		const uint8_t *b0 = data.data() + r * 72;
+		expect_nvfp4_block(b0, r == 0 ? sv_a : sv_b, got.data(), ok);
+		expect_nvfp4_block(b0 + 36, r == 0 ? sv_b : sv_a, got.data() + 64, ok);
+		CHECK(ok);
+
+		double expect = 0.0;
+		for (int i = 0; i < 128; i++)
+			expect += static_cast<double>(x[i]) * static_cast<double>(ref[i]);
+		const float dot = cinder::dot_weight_row(wb, r, x.data(), 128);
+		CHECK(std::fabs(static_cast<double>(dot) - expect) <= 1e-3 * (1.0 + std::fabs(expect)));
+	}
+
+	/* Out-of-range row and misaligned width yield zeros, not stray reads. */
+	std::vector<float> z(128, 5.0f);
+	cinder::dequant_weight_row(wb, 2, 128, z.data());
+	for (float v : z)
+		CHECK_EQ(v, 0.0f);
+	CHECK_EQ(cinder::dot_weight_row(wb, 0, x.data(), 100), 0.0f);
+}
+
+void test_nvfp4_gguf_tensor_parse()
+{
+	GgufBuilder b(/*version=*/3, /*alignment=*/32);
+	b.add_string("general.architecture", "llama");
+	b.add_u32("llama.block_count", 1u);
+	b.add_u32("llama.embedding_length", 64u);
+	b.add_u32("llama.feed_forward_length", 3u);
+	b.add_u32("llama.attention.head_count", 1u);
+	b.add_u32("llama.vocab_size", 8u);
+	b.add_tensor("blk.0.ffn_gate_exps.weight", cinder::GgmlType::NVFP4, {128, 4, 2}, 0x21);
+	b.add_tensor("blk.0.ffn_up.weight", cinder::GgmlType::NVFP4, {64, 3}, 0x22);
+
+	TempFile tf;
+	CHECK(tf.write_all(b.build()));
+
+	cinder::GgufFile gguf;
+	std::string err;
+	CHECK_EQ(gguf.open(tf.path, &err), 0);
+	CHECK_EQ(gguf.tensor_count(), 2u);
+
+	const cinder::TensorView *exps = gguf.find_tensor("blk.0.ffn_gate_exps.weight");
+	CHECK(exps != nullptr);
+	CHECK_EQ(static_cast<uint32_t>(exps->type), 40u);
+	CHECK_EQ(exps->nbytes, static_cast<size_t>(72 * 4 * 2));
+	CHECK_EQ(cinder::validate_weight_expert(exps, 128, 4, 2), 0);
+
+	const cinder::TensorView *up = gguf.find_tensor("blk.0.ffn_up.weight");
+	CHECK(up != nullptr);
+	CHECK_EQ(static_cast<uint32_t>(up->type), 40u);
+	CHECK_EQ(up->nbytes, static_cast<size_t>(36 * 3));
+
+	/* NVFP4 scale companions are only applied by the inkling2_loop loader. */
+	cinder::ModelConfig cfg;
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
+	CHECK(err.find("NVFP4") != std::string::npos);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Inkling 2 tokenizer: o200k pre-tokenizer, ignore_merges, chat format      */
+/* ------------------------------------------------------------------------- */
+
+std::string join_chunks(const std::vector<std::string> &v)
+{
+	std::string out;
+	for (const std::string &c : v) {
+		out += "[";
+		for (unsigned char ch : c) {
+			char buf[8];
+			if (ch >= 0x20 && ch < 0x7F)
+				std::snprintf(buf, sizeof(buf), "%c", ch);
+			else
+				std::snprintf(buf, sizeof(buf), "\\x%02X", ch);
+			out += buf;
+		}
+		out += "]";
+	}
+	return out;
+}
+
+#define CHECK_CHUNKS(text, ...)                                                              \
+	do {                                                                                 \
+		const std::vector<std::string> _got = cinder::pretokenize_o200k(text);       \
+		const std::vector<std::string> _want = {__VA_ARGS__};                        \
+		if (_got != _want) {                                                         \
+			std::fprintf(stderr, "FAIL %s:%d: pretokenize_o200k(%s)\n  got  %s\n  want %s\n", \
+				     __FILE__, __LINE__, #text, join_chunks(_got).c_str(),   \
+				     join_chunks(_want).c_str());                            \
+			g_failures++;                                                        \
+			return;                                                              \
+		}                                                                            \
+	} while (0)
+
+void test_o200k_pretokenizer_ascii()
+{
+	/* The reference sentence. Walking the pattern left to right:
+	 *  - " It's": optional space prefix + word "It", then the contraction "'s".
+	 *  - " 2026": the space cannot prefix a digit, so a lone " " (alt 7) is
+	 *    emitted, then digits split in runs of at most three: "202","6".
+	 *  - " HelloWorld": alt 1 takes U* L+, so "Hello" stops before the next
+	 *    uppercase letter; "World" starts a new word.
+	 *  - "foo/bar": "/" is not a letter, digit or newline, so alt 1 takes it as
+	 *    the optional one-character prefix of "bar" ("/bar"); alt 4 only sees
+	 *    a "/" that no word follows.
+	 *  - "\n\n  x": alt 5 stops after the last newline of the whitespace run;
+	 *    of the remaining two spaces, alt 6 leaves the last one for " x". */
+	CHECK_CHUNKS("Hello world! It's 2026, isn't it? HelloWorld 12345 foo/bar\n\n  x",
+		     "Hello", " world", "!", " It's", " ", "202", "6", ",", " isn't", " it", "?",
+		     " Hello", "World", " ", "123", "45", " foo", "/bar", "\n\n", " ", " x");
+
+	/* Uppercase run followed by lowercase stays together (U* L+). */
+	CHECK_CHUNKS("ABCdef", "ABCdef");
+	/* No lowercase at all: alt 2 takes the whole uppercase run. */
+	CHECK_CHUNKS("ABC DEF", "ABC", " DEF");
+	CHECK_CHUNKS("HTTPServer", "HTTPServer");
+	CHECK_CHUNKS("x1y22z333w4444", "x", "1", "y", "22", "z", "333", "w", "444", "4");
+	/* Tab is a valid word prefix. */
+	CHECK_CHUNKS("\tfoo", "\tfoo");
+}
+
+void test_o200k_pretokenizer_contractions_and_whitespace()
+{
+	/* Contractions are case-insensitive and attach to the preceding word. */
+	CHECK_CHUNKS("I'LL You'RE he'S we'VE they'D I'M don't",
+		     "I'LL", " You'RE", " he'S", " we'VE", " they'D", " I'M", " don't");
+	/* A quote with no word before it is punctuation; the word after is separate
+	 * from a preceding space-quote pair. */
+	CHECK_CHUNKS(" 'LL x", " '", "LL", " x");
+	/* Punctuation absorbs trailing CR/LF and '/'. */
+	CHECK_CHUNKS("!?\n\nx", "!?\n\n", "x");
+	CHECK_CHUNKS("a//b", "a", "//", "b");
+	CHECK_CHUNKS("a// b", "a", "//", " b");
+	CHECK_CHUNKS("a/", "a", "/");
+	CHECK_CHUNKS("ok.\r\nnext", "ok", ".\r\n", "next");
+	/* Whitespace runs. */
+	CHECK_CHUNKS("a \r\n b", "a", " \r\n", " b");
+	CHECK_CHUNKS("a   b", "a", "  ", " b");
+	CHECK_CHUNKS("a   ", "a", "   ");
+	CHECK_CHUNKS("a \n", "a", " \n");
+	CHECK_CHUNKS("\n\n\n", "\n\n\n");
+	CHECK_CHUNKS("", );
+}
+
+void test_o200k_pretokenizer_non_ascii()
+{
+	/* Non-ASCII codepoints are letters in both case classes. */
+	CHECK_CHUNKS("caf\xc3\xa9 na\xc3\xafve", "caf\xc3\xa9", " na\xc3\xafve");
+	CHECK_CHUNKS("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e x", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", " x");
+	/* U* backs off to the last non-ASCII letter, which L+ takes alone; the
+	 * trailing uppercase ASCII letter starts a fresh word. */
+	CHECK_CHUNKS("\xc3\xa9" "A", "\xc3\xa9", "A");
+	CHECK_CHUNKS("A\xc3\xa9" "B", "A\xc3\xa9", "B");
+	/* An invalid UTF-8 byte is a plain non-letter: like any punctuation it can
+	 * be the optional one-character prefix of the following word. */
+	CHECK_CHUNKS("a\xff" "b", "a", "\xff" "b");
+}
+
+/* Token layout shared by the inkling2 tokenizer tests: ids 0..255 are the
+ * GPT-2 byte alphabet (id == byte value), followed by the entries below. */
+struct Inkling2Vocab {
+	std::vector<std::string> tokens;
+	std::vector<int32_t>     types;
+	std::vector<std::string> merges;
+	int32_t id_hello = -1;
+	int32_t id_wo    = -1;
+	int32_t id_eot = -1, id_user = -1, id_model = -1, id_system = -1, id_tool = -1;
+	int32_t id_text = -1, id_sampling_end = -1, id_end = -1;
+
+	Inkling2Vocab()
+	{
+		for (uint32_t b = 0; b < 256; b++) {
+			tokens.push_back(gpt2_encode_byte(static_cast<uint8_t>(b)));
+			types.push_back(1);
+		}
+		auto add = [&](const std::string &t, int32_t ty) {
+			tokens.push_back(t);
+			types.push_back(ty);
+			return static_cast<int32_t>(tokens.size() - 1);
+		};
+		id_hello = add("Hello", 1);   /* whole word, deliberately without merges */
+		id_wo    = add("wo", 1);
+		merges   = {"w o"};
+		id_eot   = add("<|endoftext|>", 3);
+		id_user  = add("<|message_user|>", 3);
+		id_model = add("<|message_model|>", 3);
+		id_system = add("<|message_system|>", 3);
+		id_tool  = add("<|message_tool|>", 3);
+		id_text  = add("<|content_text|>", 3);
+		id_sampling_end = add("<|content_model_end_sampling|>", 3);
+		id_end   = add("<|end_message|>", 3);
+	}
+
+	std::vector<uint8_t> build_gguf(const char *pre) const
+	{
+		GgufBuilder b(3, 32);
+		b.add_string("general.architecture", "inkling2_loop");
+		b.add_string("tokenizer.ggml.model", "gpt2");
+		b.add_string("tokenizer.ggml.pre", pre);
+		b.add_string_array("tokenizer.ggml.tokens", tokens);
+		b.add_i32_array("tokenizer.ggml.token_type", types);
+		b.add_string_array("tokenizer.ggml.merges", merges);
+		b.add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(id_sampling_end));
+		b.add_bool("tokenizer.ggml.add_bos_token", false);
+		return b.build();
+	}
+};
+
+std::vector<int32_t> byte_ids(const std::string &s)
+{
+	std::vector<int32_t> ids;
+	for (unsigned char c : s)
+		ids.push_back(static_cast<int32_t>(c));
+	return ids;
+}
+
+void append_ids(std::vector<int32_t> &dst, const std::vector<int32_t> &src)
+{
+	dst.insert(dst.end(), src.begin(), src.end());
+}
+
+void test_inkling2_ignore_merges()
+{
+	Inkling2Vocab v;
+	std::string err;
+
+	{
+		TempFile tf;
+		CHECK(tf.write_all(v.build_gguf("inkling2")));
+		cinder::GgufFile gguf;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::Tokenizer tok;
+		CHECK_EQ(tok.load_from_gguf(gguf, &err), 0);
+
+		/* Whole pre-token present in the vocab: emitted directly even though no
+		 * merge sequence reaches it. */
+		CHECK_EQ(tok.encode("Hello", false, false), (std::vector<int32_t>{v.id_hello}));
+		/* Not a whole vocab entry: normal BPE ("w o" -> "wo"; "r" stays). */
+		CHECK_EQ(tok.encode("wor", false, false), (std::vector<int32_t>{v.id_wo, 'r'}));
+		/* The decision is per pre-token, not per string. */
+		CHECK_EQ(tok.encode("Hello x", false, false),
+			 (std::vector<int32_t>{v.id_hello, ' ', 'x'}));
+		CHECK_EQ(tok.decode(tok.encode("Hello wor", false, false)), std::string("Hello wor"));
+	}
+	{
+		/* Same vocab, qwen-style pre: merges alone decide, so "Hello" falls apart. */
+		TempFile tf;
+		CHECK(tf.write_all(v.build_gguf("qwen2")));
+		cinder::GgufFile gguf;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::Tokenizer tok;
+		CHECK_EQ(tok.load_from_gguf(gguf, &err), 0);
+		CHECK_EQ(tok.encode("Hello", false, false), byte_ids("Hello"));
+	}
+	/* Accepted aliases of the same pre-tokenizer. */
+	for (const char *alias : {"gpt-4o", "o200k"}) {
+		TempFile tf;
+		CHECK(tf.write_all(v.build_gguf(alias)));
+		cinder::GgufFile gguf;
+		CHECK_EQ(gguf.open(tf.path, &err), 0);
+		cinder::Tokenizer tok;
+		CHECK_EQ(tok.load_from_gguf(gguf, &err), 0);
+		CHECK_EQ(tok.encode("Hello", false, false), (std::vector<int32_t>{v.id_hello}));
+	}
+}
+
+void test_inkling2_chat_format()
+{
+	Inkling2Vocab v;
+	std::string err;
+	TempFile tf;
+	CHECK(tf.write_all(v.build_gguf("inkling2")));
+	cinder::GgufFile gguf;
+	CHECK_EQ(gguf.open(tf.path, &err), 0);
+	cinder::Tokenizer tok;
+	CHECK_EQ(tok.load_from_gguf(gguf, &err), 0);
+	CHECK_EQ(tok.eos_id(), v.id_sampling_end);
+	CHECK(tok.is_eos(v.id_sampling_end));
+	CHECK(!tok.add_bos_default());
+
+	const cinder::ArchKind arch = cinder::ArchKind::Inkling2Loop;
+
+	/* format_chat_prompt: text form, then its token sequence. */
+	const std::string with_sys = tok.format_chat_prompt(arch, "u", "s");
+	CHECK_EQ(with_sys,
+		 std::string("<|message_system|><|content_text|>s<|end_message|>"
+			     "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+			     "<|message_user|><|content_text|>u<|end_message|>"));
+	const std::string no_sys = tok.format_chat_prompt(arch, "u");
+	CHECK_EQ(no_sys,
+		 std::string("<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+			     "<|message_user|><|content_text|>u<|end_message|>"));
+
+	auto msg = [&](int32_t role, const std::string &content) {
+		std::vector<int32_t> ids{role, v.id_text};
+		append_ids(ids, byte_ids(content));
+		ids.push_back(v.id_end);
+		return ids;
+	};
+	const std::string eff09 = "Thinking effort level: 0.9";
+	const std::string eff0  = "Thinking effort level: 0";
+
+	std::vector<int32_t> want_prompt;
+	append_ids(want_prompt, msg(v.id_system, "s"));
+	append_ids(want_prompt, msg(v.id_system, eff09));
+	append_ids(want_prompt, msg(v.id_user, "u"));
+	CHECK_EQ(tok.encode(with_sys, false, true), want_prompt);
+
+	/* format_messages: system + user + assistant + user, thinking off. */
+	const std::vector<cinder::ChatMessage> convo = {
+		{"system", "s"}, {"user", "u"}, {"assistant", "a"}, {"user", "v"},
+	};
+	std::vector<int32_t> want;
+	append_ids(want, msg(v.id_system, "s"));
+	const uint32_t want_prefix = static_cast<uint32_t>(want.size());
+	append_ids(want, msg(v.id_system, eff0));
+	append_ids(want, msg(v.id_user, "u"));
+	append_ids(want, msg(v.id_model, "a"));
+	want.push_back(v.id_sampling_end);
+	append_ids(want, msg(v.id_user, "v"));
+
+	for (bool gen_prompt : {false, true}) {
+		std::vector<int32_t> ids{12345};
+		uint32_t prefix = 99u;
+		tok.format_messages(arch, convo, gen_prompt, /*enable_thinking=*/false, ids, &prefix);
+		CHECK_EQ(ids, want);
+		CHECK_EQ(prefix, want_prefix);
+	}
+
+	/* Thinking on switches the effort value only; tool role is rendered. */
+	{
+		const std::vector<cinder::ChatMessage> m2 = {
+			{"user", "u"}, {"tool", "t"},
+		};
+		std::vector<int32_t> ids;
+		uint32_t prefix = 99u;
+		tok.format_messages(arch, m2, true, /*enable_thinking=*/true, ids, &prefix);
+		std::vector<int32_t> w;
+		append_ids(w, msg(v.id_system, eff09));
+		append_ids(w, msg(v.id_user, "u"));
+		append_ids(w, msg(v.id_tool, "t"));
+		CHECK_EQ(ids, w);
+		CHECK_EQ(prefix, 0u); /* no leading system message */
+	}
+
+	/* Only system messages: the effort message goes last. */
+	{
+		const std::vector<cinder::ChatMessage> m3 = {{"system", "s"}};
+		std::vector<int32_t> ids;
+		uint32_t prefix = 99u;
+		tok.format_messages(arch, m3, true, /*enable_thinking=*/false, ids, &prefix);
+		std::vector<int32_t> w = msg(v.id_system, "s");
+		const uint32_t p = static_cast<uint32_t>(w.size());
+		append_ids(w, msg(v.id_system, eff0));
+		CHECK_EQ(ids, w);
+		CHECK_EQ(prefix, p);
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -2033,6 +2547,16 @@ int main()
 	test_multi_shard_mixed_alignment();
 	test_stage2b2_dequant_known_vectors();
 	test_metadata_overflow_bounds();
+	test_nvfp4_type_contract();
+	test_nvfp4_ue4m3_scale_decode();
+	test_nvfp4_dequant_exact_values();
+	test_nvfp4_quant_format_matrix();
+	test_nvfp4_gguf_tensor_parse();
+	test_o200k_pretokenizer_ascii();
+	test_o200k_pretokenizer_contractions_and_whitespace();
+	test_o200k_pretokenizer_non_ascii();
+	test_inkling2_ignore_merges();
+	test_inkling2_chat_format();
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_gguf: %d FAILED\n", g_failures);

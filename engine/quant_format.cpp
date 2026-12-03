@@ -351,6 +351,25 @@ float ggml_dot_row(const WeightBundle &b,
 		return sum;
 	}
 
+	case GgmlType::NVFP4: {
+		const uint64_t nb = ne0 / 64u;
+		for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {
+			const uint8_t *blk = row_ptr + blk_i * 36u;
+			const uint8_t *qs = blk + 4u;
+			const float *xb = x + blk_i * 64u;
+			for (int s = 0; s < 4; s++) {
+				float bsum = 0.0f;
+				for (int j = 0; j < 8; j++) {
+					const uint8_t q = qs[s * 8 + j];
+					bsum += xb[s * 16 + j]     * static_cast<float>(kvalues_nvfp4[q & 0x0Fu]) +
+						xb[s * 16 + j + 8] * static_cast<float>(kvalues_nvfp4[q >> 4]);
+				}
+				sum += ue4m3_to_f32(blk[s]) * bsum;
+			}
+		}
+		return sum;
+	}
+
 	case GgmlType::Q8_0: {
 		const uint64_t nb = ne0 / 32u;
 		for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {

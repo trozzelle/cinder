@@ -64,6 +64,14 @@ struct ChatSegment {
 	int32_t     token   = -1; /* >= 0: emit this token id directly (e.g. BOS), text ignored */
 };
 
+/*
+ * Regex-free GPT-4o / o200k pre-tokenizer (case-split words with attached
+ * contractions, digit runs of 1..3, punctuation runs absorbing trailing
+ * \r \n /, newline-aware whitespace). Non-ASCII UTF-8 codepoints are
+ * treated as letters.
+ */
+std::vector<std::string> pretokenize_o200k(const std::string &seg);
+
 class Tokenizer {
 public:
 	Tokenizer() = default;
@@ -141,6 +149,7 @@ private:
 	int32_t bos_id_  = -1;
 	int32_t eos_id_  = -1;
 	bool    is_gpt2_ = false;
+	bool    pre_o200k_ = false;
 	bool    add_bos_default_ = false;
 	std::string chat_template_;
 	/* Qwen XML tool-call history: non-string scalars render as JSON (true/null) instead of Python str() (True/None). */

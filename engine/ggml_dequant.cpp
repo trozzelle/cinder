@@ -2,7 +2,7 @@
  * Cinder Stage 2b.1 / 2b.2: engine/ggml_dequant.cpp
  *
  * Shared GGML dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K,
- * Q5_K, Q6_K, IQ4_NL) and tensor validation helpers.
+ * Q5_K, Q6_K, IQ4_NL, NVFP4) and tensor validation helpers.
  */
 
 #include "ggml_dequant.h"
@@ -99,6 +99,24 @@ void dequantize_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, float *
 			for (int l = 0; l < 16; l++) {
 				dst[l]      = d * static_cast<float>(kvalues_iq4nl[qs[l] & 0x0Fu]);
 				dst[l + 16] = d * static_cast<float>(kvalues_iq4nl[qs[l] >> 4]);
+			}
+		}
+		return;
+	}
+
+	case GgmlType::NVFP4: {
+		const uint64_t nb = ne0 / 64u;
+		for (uint64_t b = 0; b < nb; b++) {
+			const uint8_t *blk = row_ptr + b * 36u;
+			const uint8_t *qs = blk + 4u;
+			float *dst = out + b * 64u;
+			for (int s = 0; s < 4; s++) {
+				const float d = ue4m3_to_f32(blk[s]);
+				for (int j = 0; j < 8; j++) {
+					const uint8_t q = qs[s * 8 + j];
+					dst[s * 16 + j]     = static_cast<float>(kvalues_nvfp4[q & 0x0Fu]) * d;
+					dst[s * 16 + j + 8] = static_cast<float>(kvalues_nvfp4[q >> 4]) * d;
+				}
 			}
 		}
 		return;
