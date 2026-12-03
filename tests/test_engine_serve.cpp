@@ -2640,6 +2640,28 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 		CHECK(calls_done >= 2u && after_reasoning >= 1u,
 		      "sampled forced calls must include calls after a reasoning block: calls=" + std::to_string(calls_done) +
 			      " after_reasoning=" + std::to_string(after_reasoning));
+		/* auto + json_object: a JSON answer is never split into tool calls, even when its strings quote tool-call markup. */
+		for (int seed = 1; seed <= 12; seed++) {
+			const std::string ab = std::string(R"({"model":"q35-tools","messages":[{"role":"user","content":"Weather in Paris?"}],)") +
+					       R"("temperature":1.0,"seed":)" + std::to_string(seed) +
+					       R"(,"max_tokens":256,"tool_choice":"auto","response_format":{"type":"json_object"},"tools":)" + kTestTools + "}";
+			JsonValue aj = parse_resp_json(post_chat(port, ab));
+			const JsonValue *ac = first_choice(aj);
+			const JsonValue *am = ac ? ac->find("message") : nullptr;
+			CHECK(ac && am && ac->find("finish_reason"), "auto + json_object response shape");
+			const std::string afr = ac->find("finish_reason")->as_string();
+			const JsonValue *atc = am->find("tool_calls");
+			bool ok = afr == "length";
+			if (afr == "tool_calls") {
+				ok = atc && atc->is_array() && !atc->as_array().empty() && am->find("content") && am->find("content")->is_null();
+				for (size_t k = 0; ok && k < atc->as_array().size(); k++)
+					ok = tool_call_ok(atc->as_array()[k]);
+			} else if (afr == "stop") {
+				JsonValue parsed;
+				ok = !atc && json_parse(first_content(aj), parsed) == 0 && parsed.is_object();
+			}
+			CHECK(ok, "auto + json_object (seed " + std::to_string(seed) + "): " + json_stringify(aj));
+		}
 		srv.stop();
 	}
 	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
