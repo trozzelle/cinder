@@ -12,6 +12,7 @@
 #include "metal_quant_ops.h"
 #include "model_config.h"
 #include "quant_exl3.h"
+#include "quant_fp4.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -259,6 +260,42 @@ int main()
 		CHECK(reg.encode_embed(nil, emb_exl3, &emb_tok, nil, nil, 1u, 256u) == -ENOTSUP,
 		      "EXL3 encode_embed must be -ENOTSUP (embeddings stay GgmlBlock)");
 
+		/* Built-in Fp4 (NVFP4 & MXFP4): registration, validate_bundle(), and embedding guard */
+		CHECK(reg.find_ops(WeightFormat::Fp4) != nullptr, "Fp4 registered as a built-in Metal handler");
+		WeightBundle wb_fp4{};
+		wb_fp4.format                  = WeightFormat::Fp4;
+		wb_fp4.ggml_type               = GgmlType::Unknown;
+		wb_fp4.n_planes                = 3u;
+		wb_fp4.bits                    = 4u;
+		wb_fp4.group_size              = kFp4Nvfp4GroupSize;
+		wb_fp4.format_flags            = kFp4FlagHasGlobalScale;
+		wb_fp4.materialized            = false;
+		wb_fp4.planes[0].dtype         = PlaneDtype::U8;
+		wb_fp4.planes[0].layout        = PlaneLayout::RowMajor;
+		wb_fp4.planes[0].row_bytes     = 32u;
+		wb_fp4.planes[0].nbytes        = 32u * 16u;
+		wb_fp4.planes[0].expert_stride = 32u * 16u;
+		wb_fp4.planes[1].dtype         = PlaneDtype::F8E4M3;
+		wb_fp4.planes[1].layout        = PlaneLayout::Tiled2D;
+		wb_fp4.planes[1].tile_r        = 1u;
+		wb_fp4.planes[1].tile_k        = 16u;
+		wb_fp4.planes[1].row_bytes     = 4u;
+		wb_fp4.planes[1].nbytes        = 4u * 16u;
+		wb_fp4.planes[1].expert_stride = 4u * 16u;
+		wb_fp4.planes[2].dtype         = PlaneDtype::F32;
+		wb_fp4.planes[2].layout        = PlaneLayout::InputVec;
+		wb_fp4.planes[2].row_bytes     = 4u;
+		wb_fp4.planes[2].nbytes        = 4u;
+		wb_fp4.planes[2].expert_stride = 0u;
+		CHECK(reg.validate_bundle(wb_fp4, 64u, 16u, false) == 0, "valid NVFP4 bundle");
+		CHECK(reg.validate_bundle(wb_fp4, 64u, 16u, true) == 0, "valid NVFP4 expert bundle");
+		CHECK(reg.validate_bundle(wb_fp4, 56u, 16u, false) == -EINVAL, "NVFP4 rejects K % 16 != 0");
+		MetalWeight emb_fp4{};
+		emb_fp4.format   = WeightFormat::Fp4;
+		emb_fp4.n_planes = 2u;
+		CHECK(reg.encode_embed(nil, emb_fp4, &emb_tok, nil, nil, 1u, 64u) == -ENOTSUP,
+		      "FP4 encode_embed must be -ENOTSUP (embeddings stay GgmlBlock)");
+
 		/* 2. register_ops() validation, duplicate rejection, and custom Tiled2D+aux dispatch */
 		CustomMetalState cst{};
 		{
@@ -313,8 +350,8 @@ int main()
 			mw.plane_layouts[2] = PlaneLayout::OutputVec;
 			CHECK(reg2.supports_weight(mw), "custom supports_weight passes");
 
-			/* Verify -ENOSPC when filling remaining slots (built-ins use 4 of 8) */
-			for (uint32_t slot = 0u; slot < 3u; slot++) {
+			/* Verify -ENOSPC when filling remaining slots (built-ins use 5 of 8) */
+			for (uint32_t slot = 0u; slot < 2u; slot++) {
 				MetalQuantOps extra = ops;
 				extra.format = static_cast<WeightFormat>(100u + slot);
 				CHECK(reg2.register_ops(extra, &cst) == 0, "register up to kMaxEntries");
@@ -323,8 +360,8 @@ int main()
 			overflow_ops.format = static_cast<WeightFormat>(200u);
 			CHECK(reg2.register_ops(overflow_ops, &cst) == -ENOSPC, "overflow returns -ENOSPC");
 		}
-		/* Destructor invokes release_pipelines() for all 4 custom entries registered in reg2 */
-		CHECK(cst.release_calls == 4, "destructor calls release_pipelines on registered ops");
+		/* Destructor invokes release_pipelines() for all 3 custom entries registered in reg2 */
+		CHECK(cst.release_calls == 3, "destructor calls release_pipelines on registered ops");
 
 		/* 3. Balanced retain/release on MetalWeight shared InputVec buffer (when Metal device exists) */
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

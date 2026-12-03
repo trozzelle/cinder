@@ -12,6 +12,7 @@
  *       quant_mlx.metal  (zero-copy 3-plane MLX Affine: Q4/Q8_G{32,64,128})
  *       quant_fp8.metal  (zero-copy 2-plane FP8 E4M3FN: Tiled2D/OutputVec/InputVec)
  *       quant_exl3.metal (zero-copy 3-plane native EXL3 trellis + Hadamard: decode GEMV, 32x128 MMA, MoE)
+ *       quant_fp4.metal  (zero-copy 2-4 plane native FP4 E2M1: NVFP4 block-16 & OCP MXFP4 block-32)
  *   - Inkling 2 (inkling2_loop) architecture kernels: inkling2_ops.metal
  */
 
@@ -25,6 +26,7 @@ using namespace metal;
 #include "quant_mlx.metal"
 #include "quant_fp8.metal"
 #include "quant_exl3.metal"
+#include "quant_fp4.metal"
 #include "inkling2_ops.metal"
 
 /* -------------------------------------------------------------------------- */

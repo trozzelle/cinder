@@ -386,6 +386,7 @@ private:
 	void    *mlx_state_  = nullptr;
 	void    *fp8_state_  = nullptr;
 	void    *exl3_state_ = nullptr;
+	void    *fp4_state_  = nullptr;
 	bool     metal4_mpp_ = false;
 };
 
