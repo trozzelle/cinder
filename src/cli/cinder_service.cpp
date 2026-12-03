@@ -1032,4 +1032,41 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 	return 2;
 }
 
+bool is_managed_service_loaded(const std::string &label)
+{
+	if (label.empty())
+		return false;
+	std::string ignored;
+	return run_cmd_capture({"/bin/launchctl", "print", gui_domain() + "/" + label}, ignored) == 0;
+}
+
+std::vector<std::string> list_running_managed_servers()
+{
+	std::vector<std::string> out;
+	for (const char *lbl : {kLabelLoomServe, kLabelServe}) {
+		if (is_managed_service_loaded(lbl))
+			out.emplace_back(lbl);
+	}
+	return out;
+}
+
+int stop_managed_service(const std::string &label)
+{
+	if (label.empty())
+		return -EINVAL;
+	bootout_label(default_agents_dir(), label.c_str());
+	return is_managed_service_loaded(label) ? -ETIMEDOUT : 0;
+}
+
+int start_managed_service(const std::string &label)
+{
+	if (label.empty())
+		return -EINVAL;
+	const std::string agents_dir = default_agents_dir();
+	const std::string plist = plist_path_for(agents_dir, label.c_str());
+	if (!file_exists(plist))
+		return -ENOENT;
+	return bootstrap_label(agents_dir, label.c_str());
+}
+
 } /* namespace cinder::cli */
