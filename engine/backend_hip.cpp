@@ -4581,7 +4581,8 @@ private:
 		/* Gated DeltaNet recurrence + per-head RMSNorm + SiLU(z) / Sigmoid(z) gate */
 		{
 			void *delta_s_slot = slot_ptr(st.delta_s, slot_id, st.s_bytes);
-			const uint32_t g_sig = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			const uint32_t g_sig  = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			const uint32_t vh_int = cfg_.ssm_v_head_interleaved ? 1u : 0u;
 			if (deltanet_chunk_dispatch_ok(n_tokens, rec_h != 0u)) {
 				/* 2-stage on-chip-state Chunked WY prefill (single sequence, no per-token history). */
 				const uint32_t v_heads  = cfg_.ssm_val_heads;
@@ -4592,7 +4593,7 @@ private:
 					    dn_q_norm_buf_, dn_k_norm_buf_, dn_w_buf_, dn_u_buf_, dn_g_cum_buf_,
 					    n_tokens, cfg_.ssm_qkv_dim,
 					    cfg_.ssm_key_heads, v_heads,
-					    cfg_.ssm_key_dim, cfg_.ssm_val_dim, n_chunks);
+					    cfg_.ssm_key_dim, cfg_.ssm_val_dim, n_chunks, vh_int);
 				if (rc != 0)
 					return rc;
 				rc = launch((cfg_.ssm_key_dim == 64u) ? fn_deltanet_chunk_state_k64_
@@ -4620,7 +4621,7 @@ private:
 					    n_tokens, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
 					    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
 					    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps,
-					    g_sig, rec_h, max_sl, sl_off);
+					    g_sig, rec_h, max_sl, sl_off, vh_int);
 				if (rc != 0)
 					return rc;
 			}
@@ -4664,13 +4665,14 @@ private:
 			const unsigned int shared_bytes = align16_u32(
 				(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
 				 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
-			const uint32_t g_sig = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			const uint32_t g_sig  = cfg_.ssm_gate_sigmoid ? 1u : 0u;
+			const uint32_t vh_int = cfg_.ssm_v_head_interleaved ? 1u : 0u;
 			rc = launch(fn_deltanet_batched_, cfg_.ssm_val_heads, n_items, 128u, shared_bytes,
 				    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
 				    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, st.delta_s, lin_y_buf_,
 				    batch_slots_buf_, n_items, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,
 				    cfg_.ssm_key_heads, cfg_.ssm_val_heads,
-				    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps, g_sig);
+				    cfg_.ssm_key_dim, cfg_.ssm_val_dim, cfg_.rms_eps, g_sig, vh_int);
 			if (rc != 0)
 				return rc;
 		}

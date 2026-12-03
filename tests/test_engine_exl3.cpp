@@ -1316,6 +1316,8 @@ void test_exl3_cpu_e2e_qwen35_moe_parity()
 	CHECK(s_ref->parse_model_config(cfg_r, &err) == 0, err.c_str());
 	CHECK(cfg_e.arch == ArchKind::Qwen35Moe && cfg_e.tied_embeddings,
 	      "Qwen35Moe config must parse with tied_embeddings");
+	CHECK(cfg_e.ssm_v_head_interleaved && cfg_r.ssm_v_head_interleaved,
+	      "HF safetensors Qwen35Moe must use interleaved DeltaNet value-to-key head mapping");
 
 	auto cpu_exl3 = create_cpu_backend();
 	auto cpu_ref  = create_cpu_backend();

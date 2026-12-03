@@ -101,7 +101,8 @@ void deltanet_step_oracle(const float *qkv_conv, const float *z_all, const float
 			  const float *dt_bias, const float *ssm_a, const float *norm_w,
 			  float *S_all, float *y_out, uint32_t n_tokens,
 			  uint32_t k_heads, uint32_t v_heads, uint32_t k_dim, uint32_t v_dim,
-			  uint32_t qkv_dim, float rms_eps, bool gate_sigmoid)
+			  uint32_t qkv_dim, float rms_eps, bool gate_sigmoid,
+			  bool v_head_interleaved = false)
 {
 	const uint32_t qk_total  = k_heads * k_dim;
 	const uint32_t inner_dim = v_heads * v_dim;
@@ -131,7 +132,8 @@ void deltanet_step_oracle(const float *qkv_conv, const float *z_all, const float
 		}
 
 		for (uint32_t vh = 0; vh < v_heads; vh++) {
-			const uint32_t kh = vh % k_heads;
+			const uint32_t kh_rep = (v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+			const uint32_t kh     = v_head_interleaved ? ((vh / kh_rep) % k_heads) : (vh % k_heads);
 			const float *qh = q_ptr + static_cast<size_t>(kh) * k_dim;
 			const float *kp = k_ptr + static_cast<size_t>(kh) * k_dim;
 			const float *vp = v_ptr + static_cast<size_t>(vh) * v_dim;
@@ -210,7 +212,8 @@ double max_abs_diff(const std::vector<float> &a, const std::vector<float> &b)
 	return m;
 }
 
-void run_wy_case(uint32_t n_tokens, uint32_t k_dim, uint32_t v_dim, bool gate_sigmoid, DecayMode mode)
+void run_wy_case(uint32_t n_tokens, uint32_t k_dim, uint32_t v_dim, bool gate_sigmoid, DecayMode mode,
+		 bool v_head_interleaved = false)
 {
 	constexpr uint32_t k_heads = 2u, v_heads = 4u;
 	const uint32_t qk_total  = k_heads * k_dim;
@@ -257,14 +260,15 @@ void run_wy_case(uint32_t n_tokens, uint32_t k_dim, uint32_t v_dim, bool gate_si
 
 	deltanet_step_oracle(qkv.data(), z.data(), a.data(), b.data(), dt_bias.data(), ssm_a.data(), norm_w.data(),
 			     S_ref.data(), y_ref.data(), n_tokens, k_heads, v_heads, k_dim, v_dim, qkv_dim,
-			     rms_eps, gate_sigmoid);
+			     rms_eps, gate_sigmoid, v_head_interleaved);
 	deltanet_chunk_wy_ref_cpu(qkv.data(), z.data(), a.data(), b.data(), dt_bias.data(), ssm_a.data(),
 				  norm_w.data(), S_wy.data(), y_wy.data(), n_tokens, k_heads, v_heads, k_dim, v_dim,
-				  qkv_dim, rms_eps, gate_sigmoid);
+				  qkv_dim, rms_eps, gate_sigmoid, v_head_interleaved);
 
-	char label[160];
-	std::snprintf(label, sizeof(label), "n=%u K=%u V=%u gate=%s decay=%s", n_tokens, k_dim, v_dim,
-		      gate_sigmoid ? "sigmoid" : "silu", decay_name(mode));
+	char label[180];
+	std::snprintf(label, sizeof(label), "n=%u K=%u V=%u gate=%s decay=%s vh=%s", n_tokens, k_dim, v_dim,
+		      gate_sigmoid ? "sigmoid" : "silu", decay_name(mode),
+		      v_head_interleaved ? "interleaved" : "tiled");
 
 	if (!all_finite(y_wy) || !all_finite(S_wy) || !all_finite(y_ref) || !all_finite(S_ref)) {
 		std::fprintf(stderr, "[FAIL] %s: NaN/Inf in outputs\n", label);
@@ -293,6 +297,9 @@ void test_wy_vs_recurrence()
 				for (bool gs : {false, true})
 					for (DecayMode m : modes)
 						run_wy_case(n, k, v, gs, m);
+	for (uint32_t n : {1u, 32u, 65u})
+		for (bool gs : {false, true})
+			run_wy_case(n, 64u, 64u, gs, DecayMode::Mixed, true);
 }
 
 /* Prefill split into two calls must carry the state: chunking is invisible across call boundaries. */

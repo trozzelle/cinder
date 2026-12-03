@@ -4595,6 +4595,7 @@ private:
 			cp.rms_eps      = cfg_.rms_eps;
 			cp.gate_sigmoid = cfg_.ssm_gate_sigmoid ? 1u : 0u;
 			cp.n_chunks     = n_chunks;
+			cp.v_head_interleaved = cfg_.ssm_v_head_interleaved ? 1u : 0u;
 			const MTLSize tg128 = MTLSizeMake(128u, 1u, 1u);
 
 			/* 1. L2-norm Q/K, cumulative decay, exact WY factors W and U */
@@ -4651,6 +4652,7 @@ private:
 			dp.record_history   = (rec_hist && st.hist_s != nil) ? 1u : 0u;
 			dp.max_hist_slots   = rec_hist ? rec_history_max_slots_ : 0u;
 			dp.hist_slot_offset = rec_hist ? ssm_hist_off : 0u;
+			dp.v_head_interleaved = cfg_.ssm_v_head_interleaved ? 1u : 0u;
 
 			[enc setComputePipelineState:(batched ? pso_deltanet_batched_ : pso_deltanet_)];
 			[enc setBuffer:lin_qkv_conv_buf_ offset:0 atIndex:0];

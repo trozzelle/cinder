@@ -34,6 +34,17 @@
  *      checkpoint (k_heads 2, v_heads 4, k_dim in {64, 128}, v_dim 128): multi-chunk +
  *      decode carry-over (33 -> 65 -> 1), long chunks (256, 512) and fast / slow decay,
  *      comparing logits and the recurrent conv1d + S state against CpuRefBackend.
+ *   6. EXL3 (--format exl3, WeightFormat::Exl3): dense GEMM sweep over the 3inst / mcg / mul1
+ *      codebooks (3inst 4 bpw; mcg 3 / 4 / 6 bpw; mul1 2 / 2.5 / 4 bpw; F16 / BF16 / F32 suh and
+ *      svh planes) x (K,R) in {(256,256), (512,384), (256,200) padded to N_pad = 256} x
+ *      M in {1,4,8,17,32,64,128} x has_bias in {0,1} on Scalar / Wmma / Mpp (Metal) and
+ *      Scalar / Wmma (HIP), then end-to-end parity of a synthetic 1-layer qwen35moe EXL3
+ *      safetensors checkpoint (separate and fused gate_up experts, balanced / skewed routing, full
+ *      and expert-split slices, MetalBackend / HipBackend vs CpuRefBackend). The dense oracle is
+ *      the production CPU block dequantizer (cross-checked against exl3_cpu_ops().dot_row on a
+ *      deterministic sample). EXL3 mixes each 128-wide block through a Hadamard transform and the
+ *      matrix-core kernels round the rotated activations to FP16, so the EXL3 ceilings are
+ *      calibrated on the CPU against that exact numerics model.
  *
  * Error model: dot-product errors are measured componentwise against
  * cond = sum_k |w_k * x_k| (+ |bias|), so ceilings are data-scale independent
@@ -50,6 +61,8 @@
  * 1-layer FullAttention (head_dim 128 / 256, 16 heads / 4 KV heads, cold pos = 0 and warm
  * pos = 1024) and Gated DeltaNet (16 key / 32 value heads, 128 x 128) layers are timed the
  * same way for n_tokens in {64, 128, 512}.
+ * EXL3 weights (4.00bpw mcg, 3.00bpw mcg, 2.50bpw mul1; K = 4096, R in {4096, 12288}; M in
+ * {1, 8, 32, 64, 128, 512}) are timed through the same dense table.
  *
  * Backends: Metal (MetalQuantRegistry + MetalBackend) and HIP (dlopen'd
  * libamdhip64 + r9700_ops.hsaco through HipQuantRegistry + HipBackend; no
@@ -67,6 +80,7 @@
 #include "model_config.h"
 #include "model_store.h"
 #include "moe_grouping.h"
+#include "quant_exl3.h"
 #include "quant_format.h"
 #include "metal_ops_embedded.inc"
 
@@ -108,6 +122,8 @@ namespace {
 constexpr uint32_t kDenseMs[]   = {1u, 4u, 7u, 8u, 16u, 17u, 32u, 64u, 128u};
 constexpr uint32_t kMaxDenseM   = 128u;
 constexpr uint32_t kPerfMs[]    = {1u, 8u, 16u, 32u, 64u, 128u, 512u};
+constexpr uint32_t kExl3DenseMs[] = {1u, 4u, 8u, 17u, 32u, 64u, 128u};
+constexpr uint32_t kExl3PerfMs[]  = {1u, 8u, 32u, 64u, 128u, 512u};
 constexpr uint32_t kPerfWarmup  = 5u;
 constexpr uint32_t kPerfIters   = 20u;
 constexpr float    kYSentinel   = -7777.0f; /* marks output elements a kernel never wrote */
@@ -263,7 +279,7 @@ struct TempDir {
 /* -------------------------------------------------------------------------- */
 
 enum class Mode { Exact, Perf, Both };
-enum class FormatSel { All, Ggml, Mlx, Fp8, Moe, Attn, DeltaNet };
+enum class FormatSel { All, Ggml, Mlx, Fp8, Exl3, Moe, Attn, DeltaNet };
 
 struct Options {
 	bool        run_metal = true;
@@ -287,6 +303,7 @@ struct Options {
 	bool want_moe() const { return format == FormatSel::All || format == FormatSel::Moe; }
 	bool want_attn() const { return format == FormatSel::All || format == FormatSel::Attn; }
 	bool want_deltanet() const { return format == FormatSel::All || format == FormatSel::DeltaNet; }
+	bool want_exl3() const { return format == FormatSel::All || format == FormatSel::Exl3; }
 };
 
 void print_help(const char *prog)
@@ -305,12 +322,14 @@ void print_help(const char *prog)
 		"                                   'all' runs scalar plus every available matrix-core path and\n"
 		"                                   prints [SKIP] for unavailable ones; an explicitly requested\n"
 		"                                   unavailable path fails.\n"
-		"  --format <all|ggml|mlx|fp8|moe|attn|deltanet>\n"
-		"                                   Weight formats / suites to run (default: all). ggml, mlx and\n"
-		"                                   fp8 select the dense sweeps, lane probes and microbenchmarks\n"
-		"                                   of that format; moe selects the MoE suites; attn and deltanet\n"
-		"                                   select the end-to-end FullAttention / Gated DeltaNet parity\n"
-		"                                   and microbenchmark suites.\n"
+		"  --format <all|ggml|mlx|fp8|exl3|moe|attn|deltanet>\n"
+		"                                   Weight formats / suites to run (default: all). ggml, mlx, fp8\n"
+		"                                   and exl3 select the dense sweeps, lane probes and\n"
+		"                                   microbenchmarks of that format (exl3 also runs its end-to-end\n"
+		"                                   synthetic MoE parity suite); moe selects the GGUF / MLX / FP8\n"
+		"                                   MoE suites; attn and deltanet select the end-to-end\n"
+		"                                   FullAttention / Gated DeltaNet parity and microbenchmark\n"
+		"                                   suites.\n"
 		"  --hip-lib <path>                 libamdhip64.dylib (or CINDER_HIP_LIB; default\n"
 		"                                   build/hip/libamdhip64.dylib)\n"
 		"  --hsaco <path>                   r9700_ops.hsaco (or CINDER_HSACO; default\n"
@@ -424,6 +443,8 @@ bool parse_args(int argc, char **argv, Options &o)
 				o.format = FormatSel::Attn;
 			else if (v == "deltanet")
 				o.format = FormatSel::DeltaNet;
+			else if (v == "exl3")
+				o.format = FormatSel::Exl3;
 			else
 				return bad("invalid --format", v);
 		} else if (a == "--hip-lib") {
@@ -628,6 +649,9 @@ struct HostWeight {
 	/* FP8 scale-plane geometry (tolerance classification / reporting) */
 	PlaneLayout  scale_layout = PlaneLayout::RowMajor;
 	uint16_t     tile_r = 1u, tile_k = 1u, phase = 0u;
+	/* EXL3 only: production block dequantization ([R, K] row-major; empty for perf weights) and the
+	 * decoded suh [K] / svh [N_pad] plane values (oracle weights / CPU numerics simulation). */
+	std::vector<float> dense, suh_f, svh_f;
 
 	HostWeight() = default;
 	HostWeight(const HostWeight &) = delete;
@@ -1040,6 +1064,126 @@ std::unique_ptr<HostWeight> make_fp8_code_weight(uint16_t tr, uint16_t tk, uint3
 	return (finalize_view(*w) == 0) ? std::move(w) : nullptr;
 }
 
+/* ---- EXL3 (circular trellis + suh / svh Hadamard vectors) generators ------ */
+
+uint32_t ceil_128(uint32_t r)
+{
+	return (r + (kExl3HadamardDim - 1u)) & ~(kExl3HadamardDim - 1u);
+}
+
+const char *exl3_codebook_name(Exl3Codebook cb)
+{
+	switch (cb) {
+	case Exl3Codebook::Inst3: return "3inst";
+	case Exl3Codebook::Mcg:   return "mcg";
+	case Exl3Codebook::Mul1:  return "mul1";
+	}
+	return "?";
+}
+
+/* Bits per weight from the halves count: "4" or "2.5". */
+std::string exl3_bpw_str(uint32_t halves)
+{
+	return (halves & 1u) ? str_printf("%u.5", halves / 2u) : str_printf("%u", halves / 2u);
+}
+
+float plane_float_at(const std::vector<uint8_t> &buf, size_t idx, PlaneDtype dt)
+{
+	const uint8_t *p = buf.data() + idx * plane_dtype_bytes(dt);
+	if (dt == PlaneDtype::F32) {
+		float v = 0.0f;
+		std::memcpy(&v, p, 4u);
+		return v;
+	}
+	return (dt == PlaneDtype::F16) ? f16_to_f32(read_u16_le(p)) : bf16_to_f32(read_u16_le(p));
+}
+
+/* Row-major [R, K] dequantization through the production CPU block dequantizer. */
+std::vector<float> exl3_dense_rows(const WeightBundle &wb, uint32_t K, uint32_t R)
+{
+	std::vector<float> W(static_cast<size_t>(R) * K);
+	const uint32_t n_blk = static_cast<uint32_t>(wb.format_meta[1]) / kExl3HadamardDim;
+	parallel_for(n_blk, [&](uint32_t b) {
+		std::vector<float> blk(static_cast<size_t>(kExl3HadamardDim) * K);
+		exl3_dequant_block_128(wb, b, K, blk.data());
+		for (uint32_t c = 0u; c < kExl3HadamardDim; c++) {
+			const uint32_t r = b * kExl3HadamardDim + c;
+			if (r >= R)
+				break;
+			std::memcpy(W.data() + static_cast<size_t>(r) * K, blk.data() + static_cast<size_t>(c) * K,
+				    static_cast<size_t>(K) * sizeof(float));
+		}
+	});
+	return W;
+}
+
+/*
+ * Random trellis words (every state is reachable) and +-[0.5, 1] * mag suh / svh vectors.
+ * N_pad = ceil_128(R); R < N_pad makes svh a Tiled2D(128, 1) plane (OutputVec otherwise). `dense`
+ * is only built on request: perf weights skip the (slow) CPU dequantization.
+ */
+std::unique_ptr<HostWeight> make_exl3_weight(uint32_t K, uint32_t R, uint32_t halves, Exl3Codebook cb,
+					     PlaneDtype suh_dt, PlaneDtype svh_dt, uint64_t seed, float mag,
+					     bool build_dense)
+{
+	if (K == 0u || (K % kExl3HadamardDim) != 0u || R == 0u || !exl3_halves_valid(halves, cb) ||
+	    !plane_dtype_is_float(suh_dt) || !plane_dtype_is_float(svh_dt))
+		return nullptr;
+	const uint32_t n_pad  = ceil_128(R);
+	const bool     padded = (n_pad != R);
+	const uint64_t tb     = exl3_trellis_nbytes(K, n_pad, halves);
+	if (tb == 0u)
+		return nullptr;
+	auto w = std::make_unique<HostWeight>();
+	w->name = (suh_dt == svh_dt)
+			  ? str_printf("EXL3_%s_%sbpw_%s", exl3_codebook_name(cb), exl3_bpw_str(halves).c_str(),
+				       plane_dtype_str(suh_dt))
+			  : str_printf("EXL3_%s_%sbpw_%s/%s", exl3_codebook_name(cb), exl3_bpw_str(halves).c_str(),
+				       plane_dtype_str(suh_dt), plane_dtype_str(svh_dt));
+	w->format = WeightFormat::Exl3;
+	w->K = K;
+	w->R = w->R_full = R;
+	SplitMix64 rng(seed);
+	w->bytes[0].resize(static_cast<size_t>(tb));
+	rng.fill_bytes(w->bytes[0].data(), w->bytes[0].size());
+	w->bytes[1].resize(static_cast<size_t>(K) * plane_dtype_bytes(suh_dt));
+	w->bytes[2].resize(static_cast<size_t>(n_pad) * plane_dtype_bytes(svh_dt));
+	w->suh_f.resize(K);
+	w->svh_f.resize(n_pad);
+	for (uint32_t i = 0u; i < K; i++) {
+		const float sgn = rng.below(2u) ? -1.0f : 1.0f;
+		write_plane_float(w->bytes[1], i, suh_dt, sgn * rng.uniform(0.5f * mag, mag));
+		w->suh_f[i] = plane_float_at(w->bytes[1], i, suh_dt);
+	}
+	for (uint32_t i = 0u; i < n_pad; i++) {
+		const float sgn = rng.below(2u) ? -1.0f : 1.0f;
+		write_plane_float(w->bytes[2], i, svh_dt, sgn * rng.uniform(0.5f * mag, mag));
+		w->svh_f[i] = plane_float_at(w->bytes[2], i, svh_dt);
+	}
+	WeightBundle &b  = w->full;
+	b.format         = WeightFormat::Exl3;
+	b.ggml_type      = GgmlType::Unknown;
+	b.n_planes       = 3u;
+	b.bits           = halves / 2u;
+	b.group_size     = kExl3HadamardDim;
+	b.format_flags   = static_cast<uint32_t>(cb) | ((halves & 1u) ? kExl3FlagHalfBit : 0u);
+	b.format_meta[0] = halves;
+	b.format_meta[1] = n_pad;
+	b.materialized   = true;
+	const uint32_t svh_eb = static_cast<uint32_t>(plane_dtype_bytes(svh_dt));
+	wire_plane(*w, 0u, 0u, tb, PlaneDtype::I16, PlaneLayout::OpaqueBlob, static_cast<uint16_t>(kExl3TileDim),
+		   static_cast<uint16_t>(kExl3TileDim));
+	wire_plane(*w, 1u, 0u, w->bytes[1].size(), suh_dt, PlaneLayout::InputVec, 1u, 1u);
+	wire_plane(*w, 2u, padded ? svh_eb * kExl3HadamardDim : svh_eb, w->bytes[2].size(), svh_dt,
+		   padded ? PlaneLayout::Tiled2D : PlaneLayout::OutputVec,
+		   padded ? static_cast<uint16_t>(kExl3HadamardDim) : static_cast<uint16_t>(1u), 1u);
+	if (finalize_view(*w) != 0)
+		return nullptr;
+	if (build_dense)
+		w->dense = exl3_dense_rows(w->full, K, R);
+	return w;
+}
+
 /* True when the HIP native-FP8 WMMA kernel (fp8_fp8 with dynamic activation quantization)
  * is eligible: any non-Tiled2D scale layout, or Tiled2D with tile_k % 16 == 0 (matches
  * fp8_wmma_native_ok() in engine/hip_quant_ops.cpp; row scales are indexed per output row). */
@@ -1068,12 +1212,76 @@ struct Oracle {
 };
 
 /*
+ * EXL3 oracle. The production dot_row / dequant_row re-decode a whole 128-column block per call
+ * (K * 128 trellis decodes), far too slow for a (rows x R) sweep. The reference is therefore the
+ * production block dequantizer (HostWeight::dense) dotted in double precision, and a deterministic
+ * (m, r) sample is cross-checked against exl3_cpu_ops().dot_row (including the last, padded rows).
+ */
+void compute_oracle_exl3(const HostWeight &w, const std::vector<float> &x, uint32_t rows, Oracle &o)
+{
+	const QuantCpuOps &ops = exl3_cpu_ops();
+	o.rows = rows;
+	o.K    = w.K;
+	o.R    = w.R;
+	o.x    = x;
+	o.ref.assign(static_cast<size_t>(rows) * w.R, 0.0f);
+	o.cond.assign(static_cast<size_t>(rows) * w.R, 0.0);
+	o.xnorm.assign(rows, 0.0f);
+	o.wnorm.assign(w.R, 0.0f);
+	o.self_check_worst = 0.0;
+	o.self_check_ok    = (w.dense.size() == static_cast<size_t>(w.R) * w.K && ops.dot_row != nullptr);
+	if (!o.self_check_ok)
+		return;
+	for (uint32_t m = 0u; m < rows; m++) {
+		double s = 0.0;
+		for (uint32_t k = 0u; k < w.K; k++)
+			s += static_cast<double>(x[static_cast<size_t>(m) * w.K + k]) *
+			     static_cast<double>(x[static_cast<size_t>(m) * w.K + k]);
+		o.xnorm[m] = static_cast<float>(std::sqrt(s));
+	}
+	parallel_for(w.R, [&](uint32_t r) {
+		const float *wr = w.dense.data() + static_cast<size_t>(r) * w.K;
+		double wn = 0.0;
+		for (uint32_t k = 0u; k < w.K; k++)
+			wn += static_cast<double>(wr[k]) * static_cast<double>(wr[k]);
+		o.wnorm[r] = static_cast<float>(std::sqrt(wn));
+		for (uint32_t m = 0u; m < rows; m++) {
+			const float *xm = x.data() + static_cast<size_t>(m) * w.K;
+			double dq = 0.0, cd = 0.0;
+			for (uint32_t k = 0u; k < w.K; k++) {
+				const double p = static_cast<double>(wr[k]) * static_cast<double>(xm[k]);
+				dq += p;
+				cd += std::fabs(p);
+			}
+			o.ref[static_cast<size_t>(m) * w.R + r]  = static_cast<float>(dq);
+			o.cond[static_cast<size_t>(m) * w.R + r] = cd;
+		}
+	});
+	std::vector<uint32_t> rs = {0u, w.R / 2u, w.R - 1u};
+	if (w.R > kExl3HadamardDim)
+		rs.push_back(kExl3HadamardDim);
+	for (uint32_t m : {0u, rows / 2u, rows - 1u}) {
+		for (uint32_t r : rs) {
+			const size_t i  = static_cast<size_t>(m) * w.R + r;
+			const float dot = ops.dot_row(w.full, r, x.data() + static_cast<size_t>(m) * w.K, w.K);
+			const double dev = std::fabs(static_cast<double>(dot) - static_cast<double>(o.ref[i])) / (o.cond[i] + 1e-12);
+			o.self_check_worst = std::max(o.self_check_worst, dev);
+		}
+	}
+	o.self_check_ok = (o.self_check_worst <= 1e-4);
+}
+
+/*
  * ref[m][r] = QuantCpuOps::dot_row (the production CPU matvec). Independently, the row is
  * dequantized and dotted in double precision to produce the componentwise condition
  * scale cond[m][r] = sum_k |w_k x_k| and to cross-check dot_row itself.
  */
 void compute_oracle(const HostWeight &w, const std::vector<float> &x, uint32_t rows, Oracle &o)
 {
+	if (w.format == WeightFormat::Exl3) {
+		compute_oracle_exl3(w, x, rows, o);
+		return;
+	}
 	const QuantCpuOps *ops = find_quant_cpu_ops(w.format);
 	o.rows = rows;
 	o.K    = w.K;
@@ -1140,6 +1348,17 @@ Tol tol_scalar() { return Tol{"scalar", false, 1e-4, 1e-4, 1e-4, 0.999999}; }
 Tol tol_mma() { return Tol{"mma(f16/bf16)", false, 5e-3, 0.0, 1e-2, 0.9999}; }
 Tol tol_fp8_native() { return Tol{"mma(fp8_fp8)", false, 2.5e-2, 0.0, 1e-1, 0.9995}; }
 Tol tol_exact() { return Tol{"exact", true, 0.0, 0.0, 0.0, 1.0}; }
+
+/*
+ * EXL3 ceilings. GEMV / Scalar: FP32 rotations + FP32 accumulation only (Metal measures
+ * max_rel_cond ~1.5e-7). Matrix-core paths: the rotated activations H(x * suh) are rounded to FP16 once
+ * (weights are exact FP16 codebook values; Metal measures max_rel_cond ~1.0e-4, simulated 5e-5 .. 9e-5);
+ * the ceilings sit 4 - 10x above that and 2 - 3 orders of magnitude below the generic half-MMA bound, yet
+ * run_exl3_calibration() proves they still reject every transpose / swizzle / dropped-tile / wrong-codebook /
+ * missing-rotation fault.
+ */
+Tol tol_exl3_scalar() { return Tol{"exl3 gemv(fp32)", false, 1e-6, 1e-5, 5e-7, 0.99999999}; }
+Tol tol_exl3_mma() { return Tol{"exl3 mma(f16 act)", false, 4e-4, 5e-3, 3e-4, 0.9999995}; }
 
 struct ErrStats {
 	uint32_t nonfinite = 0u;
@@ -1461,6 +1680,224 @@ bool run_calibration()
 	return ok;
 }
 
+/*
+ * EXL3 numerics model. The kernels compute y = sv * (H_N-mixed sum_k xr_k Wq[k, :]) with
+ * xr = H_K(x * suh) per 128-wide chunk; because H_N and the sum commute, that equals
+ * sv * sum_k xr_k Vr[k, r] with Vr = H_K(W[r, :] / (sv_r suh)) per chunk, recovered here from the
+ * dequantized oracle weights. The knobs inject the numerics of correct kernels (FP16 rounding of xr)
+ * and of broken ones (missing suh / H_K / sv, dropped K chunk).
+ */
+struct Exl3Sim {
+	bool     round_act_f16 = true; /* matrix-core path: xr rounded to FP16 */
+	bool     use_suh       = true;
+	bool     use_hk        = true;
+	bool     use_sv        = true;
+	uint32_t k_chunks      = 0u; /* 0: every 128-wide K chunk */
+};
+
+std::vector<float> simulate_exl3(const HostWeight &w, const std::vector<float> &x, uint32_t M, const Exl3Sim &s)
+{
+	const uint32_t K = w.K, R = w.R, nk = K / kExl3HadamardDim;
+	const uint32_t k_end = ((s.k_chunks == 0u) ? nk : s.k_chunks) * kExl3HadamardDim;
+	std::vector<float> vr(static_cast<size_t>(R) * K);
+	parallel_for(R, [&](uint32_t r) {
+		float t[kExl3HadamardDim];
+		for (uint32_t kc = 0u; kc < nk; kc++) {
+			const size_t base = static_cast<size_t>(r) * K + static_cast<size_t>(kc) * kExl3HadamardDim;
+			for (uint32_t i = 0u; i < kExl3HadamardDim; i++)
+				t[i] = w.dense[base + i] / (w.svh_f[r] * w.suh_f[kc * kExl3HadamardDim + i]);
+			exl3_fwht_128(t);
+			std::memcpy(vr.data() + base, t, sizeof(t));
+		}
+	});
+	std::vector<float> xr(static_cast<size_t>(M) * K);
+	for (uint32_t m = 0u; m < M; m++) {
+		for (uint32_t kc = 0u; kc < nk; kc++) {
+			float t[kExl3HadamardDim];
+			const size_t base = static_cast<size_t>(m) * K + static_cast<size_t>(kc) * kExl3HadamardDim;
+			for (uint32_t i = 0u; i < kExl3HadamardDim; i++)
+				t[i] = x[base + i] * (s.use_suh ? w.suh_f[kc * kExl3HadamardDim + i] : 1.0f);
+			if (s.use_hk)
+				exl3_fwht_128(t);
+			for (uint32_t i = 0u; i < kExl3HadamardDim; i++)
+				xr[base + i] = s.round_act_f16 ? round_f16(t[i]) : t[i];
+		}
+	}
+	std::vector<float> out(static_cast<size_t>(M) * R);
+	parallel_for(R, [&](uint32_t r) {
+		const float *vrr = vr.data() + static_cast<size_t>(r) * K;
+		for (uint32_t m = 0u; m < M; m++) {
+			const float *xm = xr.data() + static_cast<size_t>(m) * K;
+			double acc = 0.0;
+			for (uint32_t k = 0u; k < k_end; k++)
+				acc += static_cast<double>(xm[k]) * static_cast<double>(vrr[k]);
+			out[static_cast<size_t>(m) * R + r] = static_cast<float>(acc * (s.use_sv ? w.svh_f[r] : 1.0f));
+		}
+	});
+	return out;
+}
+
+/*
+ * CPU-only EXL3 gate calibration: the ceilings must accept the simulated numerics of correct kernels
+ * (FP32 GEMV, FP16-rotated-activation matrix cores), the scalar ceiling must reject the FP16 numerics,
+ * and the matrix-core ceiling must reject transposes / swizzles / NaN / dropped tiles / missing bias and
+ * the EXL3-specific faults (wrong codebook, missing suh / svh / K Hadamard, dropped K chunk).
+ */
+bool run_exl3_calibration()
+{
+	struct Cal {
+		uint32_t     K, R, halves;
+		Exl3Codebook cb;
+		PlaneDtype   dt;
+	};
+	static const Cal cals[] = {
+		{512u, 384u, 8u, Exl3Codebook::Mcg,   PlaneDtype::F16},
+		{256u, 200u, 5u, Exl3Codebook::Mul1,  PlaneDtype::BF16},
+		{384u, 256u, 6u, Exl3Codebook::Inst3, PlaneDtype::F32},
+	};
+	const uint32_t M = kMaxDenseM;
+	bool ok = true;
+	uint32_t n_faults = 0u;
+	double worst_mma = 0.0, worst_scalar = 0.0;
+	std::string detail;
+	for (const Cal &c : cals) {
+		const uint64_t seed = 0xCA11E300ull + c.K + c.R;
+		auto w = make_exl3_weight(c.K, c.R, c.halves, c.cb, c.dt, c.dt, seed, 0.45f, true);
+		if (!w) {
+			rep_fail("calibration: failed to build synthetic EXL3 weights");
+			return false;
+		}
+		const uint32_t R = c.R;
+		SplitMix64 rng(seed ^ 0x5851F42D4C957F2Dull);
+		std::vector<float> x(static_cast<size_t>(M) * c.K), bias(R);
+		for (float &v : x)
+			v = rng.uniform(-1.0f, 1.0f);
+		for (float &v : bias)
+			v = rng.uniform(-1.0f, 1.0f);
+		Oracle o;
+		compute_oracle(*w, x, M, o);
+		if (!o.self_check_ok) {
+			rep_fail("calibration: EXL3 CPU oracle dot_row disagrees with the block dequantizer for %s (worst %.3e)",
+				 w->name.c_str(), o.self_check_worst);
+			return false;
+		}
+		const Tol mma = tol_exl3_mma(), scal = tol_exl3_scalar();
+		auto cmp = [&](const std::vector<float> &got, const float *b, const Tol &t) {
+			return compare_dense(got.data(), o.ref.data(), o.cond.data(), o.xnorm.data(), o.wnorm.data(), b,
+					     M, R, t);
+		};
+		auto biased = [&](std::vector<float> v) {
+			for (uint32_t m = 0u; m < M; m++)
+				for (uint32_t r = 0u; r < R; r++)
+					v[static_cast<size_t>(m) * R + r] += bias[r];
+			return v;
+		};
+
+		/* (1) correct numerics pass their path ceiling. */
+		Exl3Sim fp32;
+		fp32.round_act_f16 = false;
+		const std::vector<float> g32 = simulate_exl3(*w, x, M, fp32);
+		const std::vector<float> g16 = simulate_exl3(*w, x, M, Exl3Sim{});
+		const ErrStats s32 = cmp(g32, nullptr, scal);
+		const ErrStats s16 = cmp(g16, nullptr, mma);
+		worst_scalar = std::max(worst_scalar, s32.max_rel_cond / scal.max_rel_cond);
+		worst_mma    = std::max(worst_mma, s16.max_rel_cond / mma.max_rel_cond);
+		detail += str_printf(" %s:fp32=%.1e/%.0e,f16=%.1e/%.0e", w->name.c_str(), s32.max_rel_cond,
+				     scal.max_rel_cond, s16.max_rel_cond, mma.max_rel_cond);
+		if (!s32.pass) {
+			rep_fail("calibration: correct FP32 EXL3 numerics rejected on %s:%s (ceiling %s)", w->name.c_str(),
+				 s32.why.c_str(), scal.name);
+			ok = false;
+		}
+		if (!s16.pass) {
+			rep_fail("calibration: correct FP16-activation EXL3 numerics rejected on %s:%s (ceiling %s)",
+				 w->name.c_str(), s16.why.c_str(), mma.name);
+			ok = false;
+		}
+
+		/* (2) the scalar ceiling rejects FP16 activation rounding (an accidental half GEMV). */
+		n_faults++;
+		if (cmp(g16, nullptr, scal).pass) {
+			rep_fail("calibration: EXL3 scalar ceiling failed to reject FP16-activation numerics on %s",
+				 w->name.c_str());
+			ok = false;
+		}
+
+		/* (3) injected faults on the correct (biased) output must be rejected by the matrix-core ceiling. */
+		const std::vector<float> with_bias = biased(g16);
+		if (!cmp(with_bias, bias.data(), mma).pass) {
+			rep_fail("calibration: correct biased EXL3 numerics rejected on %s", w->name.c_str());
+			ok = false;
+		}
+		auto expect_reject = [&](const char *what, const std::vector<float> &bad, const float *b) {
+			n_faults++;
+			if (cmp(bad, b, mma).pass) {
+				rep_fail("calibration: injected EXL3 fault '%s' was NOT rejected on %s", what, w->name.c_str());
+				ok = false;
+			}
+		};
+		std::vector<float> bad(with_bias);
+		for (uint32_t m = 0u; m < M; m++)
+			for (uint32_t r = 0u; r < R; r++)
+				bad[static_cast<size_t>(m) * R + r] = with_bias[static_cast<size_t>(r % M) * R + (m % R)];
+		expect_reject("transposed output", bad, bias.data());
+		for (uint32_t m = 0u; m < M; m++)
+			for (uint32_t r = 0u; r < R; r++)
+				bad[static_cast<size_t>(m) * R + r] =
+					with_bias[static_cast<size_t>(m) * R + ((r ^ 1u) < R ? (r ^ 1u) : r)];
+		expect_reject("adjacent-column lane swizzle", bad, bias.data());
+		for (uint32_t m = 0u; m < M; m++)
+			for (uint32_t r = 0u; r < R; r++)
+				bad[static_cast<size_t>(m) * R + r] =
+					with_bias[static_cast<size_t>((m ^ 1u) < M ? (m ^ 1u) : m) * R + r];
+		expect_reject("adjacent-row lane swizzle", bad, bias.data());
+		bad = with_bias;
+		bad[17u * R + 5u] = std::numeric_limits<float>::quiet_NaN();
+		expect_reject("NaN element", bad, bias.data());
+		expect_reject("missing bias", g16, bias.data());
+		bad = with_bias;
+		for (uint32_t m = 0u; m < M; m++)
+			for (uint32_t r = R - 44u; r < R; r++)
+				bad[static_cast<size_t>(m) * R + r] = 0.0f;
+		expect_reject("dropped output tile", bad, bias.data());
+		bad = with_bias;
+		for (uint32_t m = M - 7u; m < M; m++)
+			for (uint32_t r = 0u; r < R; r++)
+				bad[static_cast<size_t>(m) * R + r] = kYSentinel;
+		expect_reject("unwritten tail rows", bad, bias.data());
+		Exl3Sim f;
+		f = Exl3Sim{};
+		f.k_chunks = c.K / kExl3HadamardDim - 1u;
+		expect_reject("dropped trailing K chunk", biased(simulate_exl3(*w, x, M, f)), bias.data());
+		f = Exl3Sim{};
+		f.use_suh = false;
+		expect_reject("missing suh sign vector", biased(simulate_exl3(*w, x, M, f)), bias.data());
+		f = Exl3Sim{};
+		f.use_hk = false;
+		expect_reject("missing K Hadamard rotation", biased(simulate_exl3(*w, x, M, f)), bias.data());
+		f = Exl3Sim{};
+		f.use_sv = false;
+		expect_reject("missing svh output scale", biased(simulate_exl3(*w, x, M, f)), bias.data());
+		if ((c.halves & 1u) == 0u) {
+			/* identical trellis words and vectors (same seed), different procedural codebook */
+			const Exl3Codebook alt = (c.cb == Exl3Codebook::Inst3) ? Exl3Codebook::Mcg : Exl3Codebook::Inst3;
+			auto w2 = make_exl3_weight(c.K, c.R, c.halves, alt, c.dt, c.dt, seed, 0.45f, true);
+			if (!w2) {
+				rep_fail("calibration: failed to build the wrong-codebook EXL3 weight");
+				return false;
+			}
+			expect_reject("wrong codebook", biased(simulate_exl3(*w2, x, M, Exl3Sim{})), bias.data());
+		}
+	}
+	if (ok) {
+		rep_pass("gate calibration (EXL3): simulated FP32 / FP16-activation Hadamard numerics within ceilings "
+			 "(worst %.0f%% / %.0f%% of ceiling:%s); scalar ceiling rejects FP16-activation numerics; "
+			 "%u injected faults rejected",
+			 worst_scalar * 100.0, worst_mma * 100.0, detail.c_str(), n_faults);
+	}
+	return ok;
+}
+
 } /* namespace */
 
 namespace {
@@ -1661,6 +2098,8 @@ public:
 		mw.bits         = w.view.bits;
 		mw.group_size   = w.view.group_size;
 		mw.format_flags = w.view.format_flags;
+		mw.format_meta[0] = w.view.format_meta[0];
+		mw.format_meta[1] = w.view.format_meta[1];
 		mw.K            = w.K;
 		mw.R            = w.R;
 		for (uint32_t p = 0u; p < w.view.n_planes; p++) {
@@ -2056,6 +2495,8 @@ public:
 		hw.bits        = w.view.bits;
 		hw.group_size  = w.view.group_size;
 		hw.format_flags = w.view.format_flags;
+		hw.format_meta[0] = w.view.format_meta[0];
+		hw.format_meta[1] = w.view.format_meta[1];
 		hw.K           = w.K;
 		hw.R           = w.R;
 		for (uint32_t p = 0u; p < w.view.n_planes; p++) {
@@ -2358,6 +2799,10 @@ namespace {
 
 Tol pick_tol(const GpuBackendOps &be, MatmulPath path, const HostWeight &w, uint32_t M)
 {
+	if (w.format == WeightFormat::Exl3) {
+		/* Both backends route n_tokens < kWmmaMinTokens to the GEMV kernel on every path. */
+		return (path == MatmulPath::Scalar || M < kWmmaMinTokens) ? tol_exl3_scalar() : tol_exl3_mma();
+	}
 	if (path == MatmulPath::Scalar)
 		return tol_scalar();
 	/* HIP native fp8_fp8 WMMA quantizes activations to FP8 (dynamic per-block scale). */
@@ -2636,6 +3081,7 @@ struct DenseKind {
 	std::string name;
 	const char *family;
 	std::vector<std::pair<uint32_t, uint32_t>> shapes; /* (K, R) */
+	std::vector<uint32_t> ms{std::begin(kDenseMs), std::end(kDenseMs)};
 	std::function<std::unique_ptr<HostWeight>(uint32_t K, uint32_t R, uint64_t seed)> make;
 };
 
@@ -2698,6 +3144,30 @@ std::vector<DenseKind> build_dense_kinds(const Options &o)
 			v.push_back(std::move(k));
 		}
 	}
+	if (o.want_exl3()) {
+		struct E3 { Exl3Codebook cb; uint32_t halves; PlaneDtype dt; };
+		static const E3 variants[] = {
+			{Exl3Codebook::Inst3, 8u,  PlaneDtype::F16},
+			{Exl3Codebook::Mcg,   6u,  PlaneDtype::BF16},
+			{Exl3Codebook::Mcg,   8u,  PlaneDtype::F16},
+			{Exl3Codebook::Mcg,   12u, PlaneDtype::F32},
+			{Exl3Codebook::Mul1,  4u,  PlaneDtype::F16},
+			{Exl3Codebook::Mul1,  5u,  PlaneDtype::F16},
+			{Exl3Codebook::Mul1,  8u,  PlaneDtype::BF16},
+		};
+		for (const E3 &e : variants) {
+			DenseKind k;
+			k.family = "exl3";
+			k.shapes = {{256u, 256u}, {512u, 384u}, {256u, 200u}}; /* (256, 200): N_pad = 256, svh Tiled2D(128, 1) */
+			k.ms.assign(std::begin(kExl3DenseMs), std::end(kExl3DenseMs));
+			k.make = [e](uint32_t K, uint32_t R, uint64_t seed) {
+				return make_exl3_weight(K, R, e.halves, e.cb, e.dt, e.dt, seed, 0.45f, true);
+			};
+			auto probe = make_exl3_weight(128u, 128u, e.halves, e.cb, e.dt, e.dt, 1u, 0.45f, false);
+			k.name = probe ? probe->name : std::string("EXL3");
+			v.push_back(std::move(k));
+		}
+	}
 	return v;
 }
 
@@ -2744,7 +3214,7 @@ void run_dense_exact(GpuBackendOps &be, const Options &opt, const std::vector<Pa
 				if (!plans[pi].run)
 					continue;
 				const MatmulPath path = plans[pi].path;
-				for (uint32_t M : kDenseMs) {
+				for (uint32_t M : kind.ms) {
 					for (uint32_t has_bias = 0u; has_bias < 2u; has_bias++) {
 						const uint32_t x_off = has_bias ? 1u : 0u;
 						const Tol tol = pick_tol(be, path, *w, M);
@@ -3318,6 +3788,386 @@ bool emit_fp8_model(const MoeDims &d, const Structured &st, uint64_t seed, const
 	       write_safetensors(dir / "model.safetensors", ts);
 }
 
+/* ---- EXL3 safetensors emitter + fused gate_up adapter --------------------- */
+
+struct Exl3Cfg {
+	uint32_t     halves;
+	Exl3Codebook cb;
+	PlaneDtype   suh_dt, svh_dt;
+};
+
+/*
+ * Appends <stem>.{trellis,suh,svh[,mcg|mul1]}: random trellis words and +-[0.5, 1] * mag vectors.
+ * A non-null su_in reuses that suh vector (fused gate / up share one input rotation); su_out receives
+ * the suh vector used.
+ */
+void sf_exl3_projection(std::vector<SfTensor> &ts, const std::string &stem, uint32_t R, uint32_t K,
+			const Exl3Cfg &c, SplitMix64 &rng, float mag, const std::vector<float> *su_in = nullptr,
+			std::vector<float> *su_out = nullptr)
+{
+	const uint32_t n_pad = ceil_128(R);
+	SfTensor tr;
+	tr.name  = stem + ".trellis";
+	tr.dtype = "I16";
+	tr.shape = {K / 16u, n_pad / 16u, 8u * c.halves};
+	tr.bytes.resize(static_cast<size_t>(exl3_trellis_nbytes(K, n_pad, c.halves)));
+	rng.fill_bytes(tr.bytes.data(), tr.bytes.size());
+	ts.push_back(std::move(tr));
+	std::vector<float> su(K), sv(n_pad);
+	if (su_in) {
+		su = *su_in;
+	} else {
+		for (float &v : su) {
+			const float sgn = rng.below(2u) ? -1.0f : 1.0f;
+			v = sgn * rng.uniform(0.5f * mag, mag);
+		}
+	}
+	for (float &v : sv) {
+		const float sgn = rng.below(2u) ? -1.0f : 1.0f;
+		v = sgn * rng.uniform(0.5f * mag, mag);
+	}
+	sf_float(ts, stem + ".suh", {K}, su, c.suh_dt);
+	sf_float(ts, stem + ".svh", {n_pad}, sv, c.svh_dt);
+	if (su_out)
+		*su_out = su;
+	if (c.cb != Exl3Codebook::Inst3) {
+		SfTensor mk;
+		mk.name  = stem + (c.cb == Exl3Codebook::Mcg ? ".mcg" : ".mul1");
+		mk.dtype = "F16";
+		mk.shape = {0u};
+		ts.push_back(std::move(mk));
+	}
+}
+
+/*
+ * Qwen3.5-MoE EXL3 safetensors directory: 1 linear-attention layer + routed experts + gated shared
+ * expert with mixed codebooks / widths / scale dtypes. The loader recovers a logical row count
+ * below N_pad only for the LM head, so every projection is a multiple of 128 rows except the tiny
+ * in_proj_a / in_proj_b (R = 4; left BF16 like real checkpoints) and the untied EXL3 lm_head
+ * (V = 64 -> N_pad = 128, svh Tiled2D). Every expert's gate / up projection shares one configuration
+ * AND one suh vector, so the fused [gate | up] layout served by Exl3FusedGateUpStore is bit-equivalent
+ * to the separate tensors and one CpuRefBackend reference serves both layouts.
+ */
+bool emit_exl3_model(const MoeDims &d, const Structured &st, uint64_t seed, const fs::path &dir)
+{
+	SplitMix64 rng(seed);
+	std::vector<SfTensor> ts;
+	hf_common_tensors(ts, d, st, rng, 0.0f /* HF zero-centered norms */);
+	const std::string p0 = "language_model.model.layers.0.";
+	constexpr float kMagA = 0.15f, kMagE = 0.3f;
+	auto proj = [&](const std::string &stem, uint32_t rows, uint32_t K, const Exl3Cfg &c, float mag) {
+		sf_exl3_projection(ts, stem, rows, K, c, rng, mag);
+	};
+	proj(p0 + "linear_attn.in_proj_qkv", d.sqkv(), d.D, {8u, Exl3Codebook::Mcg,   PlaneDtype::F16,  PlaneDtype::F16}, kMagA);
+	proj(p0 + "linear_attn.in_proj_z",   d.sinn(), d.D, {6u, Exl3Codebook::Inst3, PlaneDtype::F16,  PlaneDtype::BF16}, kMagA);
+	for (const char *ab : {"linear_attn.in_proj_a", "linear_attn.in_proj_b"}) {
+		std::vector<float> w(static_cast<size_t>(d.SVH) * d.D);
+		for (float &v : w)
+			v = rng.uniform(-0.02f, 0.02f);
+		sf_float(ts, p0 + ab + ".weight", {d.SVH, d.D}, w, PlaneDtype::BF16);
+	}
+	proj(p0 + "linear_attn.out_proj",    d.D, d.sinn(), {5u, Exl3Codebook::Mul1,  PlaneDtype::F32,  PlaneDtype::F16}, kMagA);
+	const Exl3Cfg gu = {8u, Exl3Codebook::Mcg,  PlaneDtype::F16, PlaneDtype::F16};
+	const Exl3Cfg dn = {7u, Exl3Codebook::Mul1, PlaneDtype::F32, PlaneDtype::F16};
+	for (uint32_t e = 0u; e < d.NE; e++) {
+		const std::string ep = p0 + "mlp.experts." + std::to_string(e) + ".";
+		std::vector<float> su;
+		sf_exl3_projection(ts, ep + "gate_proj", d.DFF_E, d.D, gu, rng, kMagE, nullptr, &su);
+		sf_exl3_projection(ts, ep + "up_proj", d.DFF_E, d.D, gu, rng, kMagE, &su);
+		sf_exl3_projection(ts, ep + "down_proj", d.D, d.DFF_E, dn, rng, kMagE);
+	}
+	if (d.shared_expert) {
+		proj(p0 + "mlp.shared_expert.gate_proj", d.DFF_S, d.D, {8u, Exl3Codebook::Inst3, PlaneDtype::F16, PlaneDtype::F16}, kMagE);
+		proj(p0 + "mlp.shared_expert.up_proj",   d.DFF_S, d.D, {8u, Exl3Codebook::Inst3, PlaneDtype::F16, PlaneDtype::F16}, kMagE);
+		proj(p0 + "mlp.shared_expert.down_proj", d.D, d.DFF_S, {6u, Exl3Codebook::Mcg,   PlaneDtype::F16, PlaneDtype::F16}, kMagE);
+	}
+	/* untied, padded head: V = 64 logical rows in an N_pad = 128 trellis */
+	sf_exl3_projection(ts, "language_model.lm_head", d.V, d.D, {7u, Exl3Codebook::Mul1, PlaneDtype::F16, PlaneDtype::F16},
+			   rng, 0.25f);
+	JsonValue qcfg = JsonValue::make_object();
+	qcfg["quant_method"] = "exl3";
+	qcfg["version"]      = 1;
+	JsonValue root = JsonValue::make_object();
+	root["model_type"]          = "qwen3_5_moe";
+	JsonValue tcfg = hf_text_config(d);
+	tcfg["tie_word_embeddings"] = false;
+	root["text_config"]         = std::move(tcfg);
+	root["quantization_config"] = std::move(qcfg);
+	return write_text_file(dir / "config.json", json_stringify(root)) &&
+	       write_safetensors(dir / "model.safetensors", ts);
+}
+
+/*
+ * EXL3 checkpoints carry per-expert gate_proj / up_proj stems, so the loader never produces the fused
+ * `ffn_gate_up_exps.weight` layout the backends accept. This adapter serves exactly that layout from the
+ * same bytes: per expert the fused trellis interleaves the gate / up tile rows
+ * ([K/16, 2 * F/16, 8 * halves]), suh is the (shared) gate / up input vector and svh is
+ * [svh_gate | svh_up]. The CpuRefBackend oracle loads the undecorated store: the CPU expert slice op
+ * cannot address a sub-block of a fused EXL3 projection.
+ */
+class Exl3FusedGateUpStore final : public ModelStore {
+public:
+	explicit Exl3FusedGateUpStore(const ModelStore &inner) : inner_(inner) {}
+
+	/* Fuses blk.<layer>.ffn_{gate,up}_exps.weight; 0 or a negative errno (message in err). */
+	int fuse_layer(uint32_t layer, std::string &err)
+	{
+		const std::string pfx = "blk." + std::to_string(layer) + ".";
+		Fused fz;
+		fz.gate_name = pfx + "ffn_gate_exps.weight";
+		fz.up_name   = pfx + "ffn_up_exps.weight";
+		const TensorView *g = inner_.find_tensor(fz.gate_name);
+		const TensorView *u = inner_.find_tensor(fz.up_name);
+		if (!g || !u || g->format != WeightFormat::Exl3 || u->format != WeightFormat::Exl3 || g->ndims != 3u ||
+		    u->ndims != 3u || g->dims[0] != u->dims[0] || g->dims[1] != u->dims[1] || g->dims[2] != u->dims[2]) {
+			err = "fused gate_up needs matching EXL3 gate / up expert stacks";
+			return -EINVAL;
+		}
+		const WeightBundle &gb = g->bundle, &ub = u->bundle;
+		if (gb.format_flags != ub.format_flags || gb.format_meta[0] != ub.format_meta[0] ||
+		    gb.format_meta[1] != ub.format_meta[1] || gb.planes[1].dtype != ub.planes[1].dtype ||
+		    gb.planes[2].dtype != ub.planes[2].dtype || g->dims[1] != gb.format_meta[1] ||
+		    (g->dims[1] % kExl3HadamardDim) != 0u) {
+			err = "fused gate_up needs identical gate / up configuration and d_ff_exp % 128 == 0";
+			return -EINVAL;
+		}
+		fz.view         = *g;
+		fz.view.name    = pfx + "ffn_gate_up_exps.weight";
+		fz.view.dims[1] = 2u * g->dims[1];
+		fz.view.data    = nullptr;
+		WeightBundle &fb = fz.view.bundle;
+		fb.format_meta[1] = 2u * gb.format_meta[1];
+		fb.materialized   = false;
+		for (uint32_t p = 0u; p < fb.n_planes; p++)
+			fb.planes[p].data = nullptr;
+		fb.planes[0].nbytes        = 2u * gb.planes[0].nbytes;
+		fb.planes[0].expert_stride = 2u * gb.planes[0].expert_stride;
+		fb.planes[2].nbytes        = 2u * gb.planes[2].nbytes;
+		fb.planes[2].expert_stride = 2u * gb.planes[2].expert_stride;
+		fz.view.nbytes             = fb.planes[0].nbytes;
+		hidden_.insert(fz.gate_name);
+		hidden_.insert(fz.up_name);
+		fused_[fz.view.name] = std::move(fz);
+		return 0;
+	}
+
+	bool   is_open() const override { return inner_.is_open(); }
+	size_t file_size() const override { return inner_.file_size(); }
+	size_t shard_count() const override { return inner_.shard_count(); }
+
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		auto it = fused_.find(name);
+		if (it != fused_.end())
+			return &it->second.view;
+		return hidden_.count(name) != 0u ? nullptr : inner_.find_tensor(name);
+	}
+
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	{
+		inner_.for_each_tensor([&](const std::string &n, const TensorView &tv) {
+			if (hidden_.count(n) == 0u)
+				fn(n, tv);
+		});
+		for (const auto &kv : fused_)
+			fn(kv.first, kv.second.view);
+	}
+
+	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+	{
+		return inner_.parse_model_config(out, err);
+	}
+
+	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+	{
+		return inner_.load_tokenizer(tok, err);
+	}
+
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch, const uint8_t **out_ptr,
+			       size_t *out_nbytes, std::string *err = nullptr) const override
+	{
+		if (fused_.count(tv.name) != 0u)
+			return -ENOTSUP;
+		return inner_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+	}
+
+	int materialize_bundle(const TensorView &tv, std::vector<std::vector<uint8_t>> &plane_scratch,
+			       WeightBundle &out, std::string *err = nullptr) const override
+	{
+		auto it = fused_.find(tv.name);
+		if (it == fused_.end())
+			return inner_.materialize_bundle(tv, plane_scratch, out, err);
+		const Fused &fz = it->second;
+		std::vector<std::vector<uint8_t>> gs, us;
+		WeightBundle gb{}, ub{};
+		int rc = inner_.materialize_bundle(*inner_.find_tensor(fz.gate_name), gs, gb, err);
+		if (rc == 0)
+			rc = inner_.materialize_bundle(*inner_.find_tensor(fz.up_name), us, ub, err);
+		if (rc != 0)
+			return rc;
+		const WeightBundle &fb = fz.view.bundle;
+		const uint64_t E       = fz.view.dims[2];
+		const uint64_t tb      = gb.planes[0].expert_stride; /* per-expert gate trellis bytes */
+		const uint64_t svh_per = gb.planes[2].expert_stride;
+		const uint64_t suh_n   = gb.planes[1].nbytes;
+		const uint64_t tile_b  = 2u * exl3_tile_words_u16(static_cast<uint32_t>(gb.format_meta[0]));
+		const uint64_t k_tiles = fz.view.dims[0] / kExl3TileDim;
+		const uint64_t row_b   = (gb.format_meta[1] / kExl3TileDim) * tile_b; /* gate tiles per K-tile row */
+		if (k_tiles * row_b != tb || suh_n != ub.planes[1].nbytes ||
+		    std::memcmp(gb.planes[1].data, ub.planes[1].data, static_cast<size_t>(suh_n)) != 0) {
+			if (err)
+				*err = "fused gate_up needs identical suh vectors and consistent trellis geometry";
+			return -EINVAL;
+		}
+		plane_scratch.assign(3u, std::vector<uint8_t>());
+		plane_scratch[0].resize(static_cast<size_t>(E * 2u * tb));
+		uint8_t *dst = plane_scratch[0].data();
+		for (uint64_t e = 0u; e < E; e++) {
+			for (uint64_t kt = 0u; kt < k_tiles; kt++) {
+				std::memcpy(dst, gb.planes[0].data + e * tb + kt * row_b, static_cast<size_t>(row_b));
+				dst += row_b;
+				std::memcpy(dst, ub.planes[0].data + e * tb + kt * row_b, static_cast<size_t>(row_b));
+				dst += row_b;
+			}
+		}
+		plane_scratch[1].assign(gb.planes[1].data, gb.planes[1].data + suh_n);
+		plane_scratch[2].resize(static_cast<size_t>(E * 2u * svh_per));
+		dst = plane_scratch[2].data();
+		for (uint64_t e = 0u; e < E; e++) {
+			std::memcpy(dst, gb.planes[2].data + e * svh_per, static_cast<size_t>(svh_per));
+			dst += svh_per;
+			std::memcpy(dst, ub.planes[2].data + e * svh_per, static_cast<size_t>(svh_per));
+			dst += svh_per;
+		}
+		out = fb;
+		for (uint32_t p = 0u; p < 3u; p++)
+			out.planes[p].data = plane_scratch[p].data();
+		out.materialized = true;
+		return 0;
+	}
+
+private:
+	struct Fused {
+		std::string gate_name, up_name;
+		TensorView  view;
+	};
+	const ModelStore            &inner_;
+	std::map<std::string, Fused> fused_;
+	std::set<std::string>        hidden_;
+};
+
+/*
+ * CPU reference store for the EXL3 MoE parity runs: the same checkpoint with every EXL3 projection replaced
+ * by its dense F32 matrix from the production block dequantizer (exl3_dequant_block_128). The CPU EXL3 oracle
+ * (dot_row) re-decodes a whole 128-column block per output row (~1 ms at K = 256), which would turn the
+ * per-token reference of every scenario into minutes; the oracle itself is cross-checked against this dense
+ * reference once per backend run (check_exl3_cpu_oracle).
+ */
+class Exl3DequantRefStore final : public ModelStore {
+public:
+	explicit Exl3DequantRefStore(const ModelStore &inner) : inner_(inner) {}
+
+	/* Dequantizes every EXL3 tensor of the inner store; 0 or a negative errno (message in err). */
+	int build(std::string &err)
+	{
+		int rc = 0;
+		inner_.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+			if (rc == 0 && tv.format == WeightFormat::Exl3)
+				rc = dequantize(name, tv, err);
+		});
+		return rc;
+	}
+
+	bool   is_open() const override { return inner_.is_open(); }
+	size_t file_size() const override { return inner_.file_size(); }
+	size_t shard_count() const override { return inner_.shard_count(); }
+
+	const TensorView *find_tensor(const std::string &name) const override
+	{
+		auto it = dense_.find(name);
+		return it != dense_.end() ? &it->second.view : inner_.find_tensor(name);
+	}
+
+	void for_each_tensor(const std::function<void(const std::string &, const TensorView &)> &fn) const override
+	{
+		inner_.for_each_tensor([&](const std::string &n, const TensorView &tv) {
+			auto it = dense_.find(n);
+			fn(n, it != dense_.end() ? it->second.view : tv);
+		});
+	}
+
+	int parse_model_config(ModelConfig &out, std::string *err = nullptr) const override
+	{
+		return inner_.parse_model_config(out, err);
+	}
+
+	int load_tokenizer(Tokenizer &tok, std::string *err = nullptr) const override
+	{
+		return inner_.load_tokenizer(tok, err);
+	}
+
+	int materialize_tensor(const TensorView &tv, std::vector<uint8_t> &scratch, const uint8_t **out_ptr,
+			       size_t *out_nbytes, std::string *err = nullptr) const override
+	{
+		auto it = dense_.find(tv.name);
+		if (it == dense_.end())
+			return inner_.materialize_tensor(tv, scratch, out_ptr, out_nbytes, err);
+		*out_ptr    = it->second.view.data;
+		*out_nbytes = it->second.view.nbytes;
+		return 0;
+	}
+
+	int materialize_bundle(const TensorView &tv, std::vector<std::vector<uint8_t>> &plane_scratch,
+			       WeightBundle &out, std::string *err = nullptr) const override
+	{
+		if (dense_.count(tv.name) != 0u)
+			return ModelStore::materialize_bundle(tv, plane_scratch, out, err);
+		return inner_.materialize_bundle(tv, plane_scratch, out, err);
+	}
+
+private:
+	struct Dense {
+		TensorView         view;
+		std::vector<float> data;
+	};
+
+	int dequantize(const std::string &name, const TensorView &tv, std::string &err)
+	{
+		std::vector<std::vector<uint8_t>> scratch;
+		WeightBundle wb{};
+		const int rc = inner_.materialize_bundle(tv, scratch, wb, &err);
+		if (rc != 0)
+			return rc;
+		const uint32_t K = static_cast<uint32_t>(tv.dims[0]);
+		const uint32_t R = static_cast<uint32_t>(tv.dims[1]);
+		const uint32_t E = (tv.ndims == 3u) ? static_cast<uint32_t>(tv.dims[2]) : 1u;
+		std::vector<float> all;
+		all.reserve(static_cast<size_t>(E) * R * K);
+		for (uint32_t e = 0u; e < E; e++) {
+			WeightBundle sub = wb;
+			if (tv.ndims == 3u) {
+				for (uint32_t p = 0u; p < sub.n_planes; p++)
+					sub.planes[p].data += static_cast<size_t>(e) * wb.planes[p].expert_stride;
+			}
+			const std::vector<float> W = exl3_dense_rows(sub, K, R);
+			all.insert(all.end(), W.begin(), W.end());
+		}
+		Dense &slot = dense_[name];
+		slot.data   = std::move(all);
+		slot.view   = tv;
+		slot.view.format = WeightFormat::GgmlBlock;
+		slot.view.type   = GgmlType::F32;
+		slot.view.data   = reinterpret_cast<const uint8_t *>(slot.data.data());
+		slot.view.nbytes = slot.data.size() * sizeof(float);
+		slot.view.bundle = WeightBundle{}; /* rebuilt as the 1-plane F32 bundle below */
+		slot.view.bundle = weight_bundle_from_tensor_view(slot.view);
+		return 0;
+	}
+
+	const ModelStore            &inner_;
+	std::map<std::string, Dense> dense_;
+};
+
 /* -------------------------------------------------------------------------- */
 /* End-to-end MoE prefill parity: GPU backend vs CpuRefBackend                */
 /* -------------------------------------------------------------------------- */
@@ -3421,7 +4271,38 @@ RoutingStats expected_routing(const MoeDims &d, const std::vector<int32_t> &toks
 	return rs;
 }
 
-void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+/*
+ * Cross-check of the CPU EXL3 oracle itself: a short 4-token CpuRefBackend forward on the EXL3 store
+ * (dot_row per output row) must reproduce the dense dequantized-F32 reference the scenarios compare against.
+ */
+void check_exl3_cpu_oracle(GpuBackendOps &be, const ModelStore &exl3_store, const ModelStore &dense_store,
+			   const ModelConfig &cfg, const MoeDims &d)
+{
+	std::vector<int32_t> toks(4u);
+	for (uint32_t i = 0u; i < 4u; i++)
+		toks[i] = static_cast<int32_t>(i % d.V);
+	auto forward = [&](const ModelStore &s, std::vector<float> &out) {
+		auto cpu = create_cpu_backend();
+		return cpu && cpu->load_model(s, cfg, 0u, cfg.n_layers, true, true) == 0 && cpu->alloc_state(128u) == 0 &&
+		       run_forward(*cpu, toks, cfg.n_layers, cfg.vocab_size, out) == 0;
+	};
+	std::vector<float> ref, got;
+	if (!forward(dense_store, ref) || !forward(exl3_store, got)) {
+		rep_fail("%s moe EXL3 CPU oracle check: CPU forward failed", be.name());
+		return;
+	}
+	const LogitCmp lc = compare_logits(ref, got, static_cast<uint32_t>(toks.size()), cfg.vocab_size);
+	if (lc.finite && lc.max_abs <= 1e-4 && lc.cos_min >= 0.999999) {
+		rep_pass("%s moe EXL3 CPU oracle (dot_row) vs dequantized F32 reference: n_tokens=%zu max_abs=%.2e min_cos=%.7f |logit|<=%.2f",
+			 be.name(), toks.size(), lc.max_abs, lc.cos_min, lc.max_logit);
+	} else {
+		rep_fail("%s moe EXL3 CPU oracle (dot_row) disagrees with the dequantized F32 reference: max_abs=%.3e "
+			 "min_cos=%.7f finite=%d",
+			 be.name(), lc.max_abs, lc.cos_min, lc.finite ? 1 : 0);
+	}
+}
+
+void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans, bool exl3_suite)
 {
 	/* GPU weights/KV are rebuilt per (scenario, path): set_matmul_path is applied before load_model. */
 	static const MoeModelSpec models[] = {
@@ -3431,6 +4312,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 		{"GGUF_Q8_0_fused",  "gguf", GgmlType::Q8_0, true},
 		{"MLX_Q4_G64",       "mlx",  GgmlType::Unknown, false},
 		{"FP8_T2D[128,128]", "fp8",  GgmlType::Unknown, false},
+		{"EXL3",             "exl3", GgmlType::Unknown, false},
 	};
 	static const MoeScenario scenarios[] = {
 		{"balanced/full",   false, 0u, 0u},
@@ -3446,6 +4328,8 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 
 	for (size_t mi = 0u; mi < std::size(models); mi++) {
 		const MoeModelSpec &ms = models[mi];
+		if ((std::strcmp(ms.family, "exl3") == 0) != exl3_suite)
+			continue;
 		TempDir td(std::string("moe_") + std::to_string(mi));
 		fs::path model_path;
 		bool emitted = false;
@@ -3456,6 +4340,9 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 		} else if (std::strcmp(ms.family, "mlx") == 0) {
 			model_path = td.path;
 			emitted = emit_mlx_model(d, st, seed, td.path);
+		} else if (std::strcmp(ms.family, "exl3") == 0) {
+			model_path = td.path;
+			emitted = emit_exl3_model(d, st, seed, td.path);
 		} else {
 			model_path = td.path;
 			emitted = emit_fp8_model(d, st, seed, td.path);
@@ -3475,6 +4362,33 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 			rep_fail("%s moe %s: parse_model_config failed or mismatched: %s", be.name(), ms.name, err.c_str());
 			continue;
 		}
+		/* EXL3 checkpoints carry per-expert gate / up stems: the fused layout is served by an adapter. */
+		std::unique_ptr<Exl3FusedGateUpStore> fused_store;
+		if (std::strcmp(ms.family, "exl3") == 0) {
+			fused_store = std::make_unique<Exl3FusedGateUpStore>(*store);
+			if (fused_store->fuse_layer(0u, err) != 0) {
+				rep_fail("%s moe %s: fusing gate_up failed: %s", be.name(), ms.name, err.c_str());
+				continue;
+			}
+		}
+		struct GpuLayout {
+			const char       *tag;
+			const ModelStore *store;
+		};
+		std::vector<GpuLayout> layouts = {{"", store.get()}};
+		if (fused_store)
+			layouts.push_back({"_fused", fused_store.get()});
+		/* CPU reference: dense dequantized F32 projections (the dot_row oracle is cross-checked once below). */
+		std::unique_ptr<Exl3DequantRefStore> ref_store;
+		if (std::strcmp(ms.family, "exl3") == 0) {
+			ref_store = std::make_unique<Exl3DequantRefStore>(*store);
+			if (ref_store->build(err) != 0) {
+				rep_fail("%s moe %s: dequantizing the CPU reference failed: %s", be.name(), ms.name, err.c_str());
+				continue;
+			}
+			check_exl3_cpu_oracle(be, *store, *ref_store, cfg, d);
+		}
+		const ModelStore &cpu_store = ref_store ? static_cast<const ModelStore &>(*ref_store) : *store;
 
 		for (const MoeScenario &sc : scenarios) {
 			const uint32_t es = sc.exp_start;
@@ -3519,9 +4433,10 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 			}
 
 			auto cpu = create_cpu_backend();
-			if (!cpu || cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true, slice) != 0 ||
-			    cpu->alloc_state(128u) != 0) {
-				rep_fail("%s moe %s %s: CPU reference load failed", be.name(), ms.name, sc.name);
+			const int cpu_lrc = cpu ? cpu->load_model(cpu_store, cfg, 0u, cfg.n_layers, true, true, slice) : -ENOMEM;
+			const int cpu_src = (cpu && cpu_lrc == 0) ? cpu->alloc_state(128u) : cpu_lrc;
+			if (cpu_src != 0) {
+				rep_fail("%s moe %s %s: CPU reference load failed (rc=%d)", be.name(), ms.name, sc.name, cpu_src);
 				continue;
 			}
 			std::map<uint32_t, std::vector<float>> cpu_logits;
@@ -3537,12 +4452,22 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 				continue;
 			}
 
-			for (const PathPlan &pl : plans) {
+			struct GpuRun {
+				const GpuLayout *lay;
+				const PathPlan  *pl;
+			};
+			std::vector<GpuRun> gpu_runs;
+			for (const GpuLayout &lay : layouts)
+				for (const PathPlan &p : plans)
+					gpu_runs.push_back({&lay, &p});
+			for (const GpuRun &run : gpu_runs) {
+				const PathPlan &pl = *run.pl;
+				const std::string label = std::string(ms.name) + run.lay->tag;
 				if (!pl.run)
 					continue;
 				auto gpu = be.make_backend();
 				if (!gpu) {
-					rep_fail("%s moe %s %s: backend creation failed", be.name(), ms.name, sc.name);
+					rep_fail("%s moe %s %s: backend creation failed", be.name(), label.c_str(), sc.name);
 					break;
 				}
 				const int prc = gpu->set_matmul_path(pl.path);
@@ -3557,17 +4482,22 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 					}
 					continue;
 				}
-				if (gpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true, slice) != 0 ||
+				if (gpu->load_model(*run.lay->store, cfg, 0u, cfg.n_layers, true, true, slice) != 0 ||
 				    gpu->alloc_state(128u) != 0) {
-					rep_fail("%s moe %s %s path=%s: GPU load failed", be.name(), ms.name, sc.name,
+					rep_fail("%s moe %s %s path=%s: GPU load failed", be.name(), label.c_str(), sc.name,
 						 matmul_path_name(pl.path));
 					continue;
 				}
 				const bool scalar = (pl.path == MatmulPath::Scalar);
+				const bool exl3_moe = (std::strcmp(ms.family, "exl3") == 0);
 				const bool fp8_native_moe = !scalar && be.is_hip() &&
 							    (std::strcmp(ms.family, "fp8") == 0);
-				const double tol_abs = scalar ? 5e-3 : (fp8_native_moe ? 1.5e-1 : 2e-2);
-				const double tol_cos = scalar ? 0.99999 : 0.9995;
+				/* EXL3 (Metal: GEMV FP32 chain max_abs <= 7e-6, min_cos = 1.0000000; matrix-core paths round
+				 * every rotated activation to FP16: max_abs <= 4e-3, min_cos >= 0.999997 at |logit| ~ 2
+				 * through 7 chained EXL3 matmuls): ceilings sit 4 - 15x above the measurements. */
+				const double tol_abs = exl3_moe ? (scalar ? 1e-4 : 1.5e-2)
+								: (scalar ? 5e-3 : (fp8_native_moe ? 1.5e-1 : 2e-2));
+				const double tol_cos = exl3_moe ? (scalar ? 0.999999 : 0.99999) : (scalar ? 0.99999 : 0.9995);
 				double worst_abs = 0.0, worst_cos = 1.0, max_logit = 0.0;
 				uint32_t n_fail = 0u;
 				for (uint32_t n : ns) {
@@ -3575,7 +4505,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 					const int frc = run_forward(*gpu, make_tokens(n), cfg.n_layers, cfg.vocab_size, got);
 					if (frc != 0) {
 						n_fail++;
-						rep_detail("%s moe %s %s path=%s n_tokens=%u: forward failed rc=%d", be.name(), ms.name,
+						rep_detail("%s moe %s %s path=%s n_tokens=%u: forward failed rc=%d", be.name(), label.c_str(),
 							   sc.name, matmul_path_name(pl.path), n, frc);
 						continue;
 					}
@@ -3588,7 +4518,7 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 						n_fail++;
 						rep_detail("%s moe %s %s path=%s n_tokens=%u: %s max_abs=%.3e (ceil %.1e) at token %u, "
 							   "min per-token cosine=%.7f (floor %.5f), logits |max|=%.3g",
-							   be.name(), ms.name, sc.name, matmul_path_name(pl.path), n,
+							   be.name(), label.c_str(), sc.name, matmul_path_name(pl.path), n,
 							   lc.finite ? "logit mismatch:" : "NaN/Inf in logits:", lc.max_abs, tol_abs,
 							   lc.worst_tok, lc.cos_min, tol_cos, lc.max_logit);
 					}
@@ -3596,17 +4526,17 @@ void run_moe_e2e(GpuBackendOps &be, const Options &opt, const std::vector<PathPl
 				if (n_fail == 0u) {
 					rep_pass("%s moe %-16s %-15s path=%-6s n_tokens={%zu cfgs} max_abs=%.2e min_cos=%.7f "
 						 "|logit|<=%.2f routing@%u{max_rows=%u empty=%u tiles=%u/%u routed=%u/%u}",
-						 be.name(), ms.name, sc.name, matmul_path_name(pl.path), ns.size(), worst_abs,
+						 be.name(), label.c_str(), sc.name, matmul_path_name(pl.path), ns.size(), worst_abs,
 						 worst_cos, max_logit, ns.back(), rs_last.max_rows, rs_last.empty, rs_last.tiles,
 						 rs_last.tiles_bound, rs_last.routed, rs_last.total);
 				} else {
-					rep_fail("%s moe %-16s %-15s path=%-6s %u/%zu n_tokens configs FAILED", be.name(), ms.name,
+					rep_fail("%s moe %-16s %-15s path=%-6s %u/%zu n_tokens configs FAILED", be.name(), label.c_str(),
 						 sc.name, matmul_path_name(pl.path), n_fail, ns.size());
 				}
 				JsonValue rec = JsonValue::make_object();
 				rec["backend"]  = be.name();
 				rec["suite"]    = "moe_e2e";
-				rec["kind"]     = std::string(ms.name) + " " + sc.name;
+				rec["kind"]     = label + " " + sc.name;
 				rec["family"]   = ms.family;
 				rec["path"]     = matmul_path_name(pl.path);
 				rec["cases"]    = jint(static_cast<int64_t>(ns.size()));
@@ -4176,6 +5106,10 @@ struct PerfFormat {
 	std::function<std::unique_ptr<HostWeight>(uint32_t K, uint32_t R)> make;
 };
 
+struct PerfShape {
+	uint32_t K, R;
+};
+
 /* Perf weights replicate 64 generated rows: content does not affect GPU timing. */
 std::vector<PerfFormat> build_perf_formats(const Options &o)
 {
@@ -4207,6 +5141,29 @@ std::vector<PerfFormat> build_perf_formats(const Options &o)
 		f.make   = [](uint32_t K, uint32_t R) {
 			return make_fp8_weight(PlaneLayout::Tiled2D, PlaneDtype::F32, 128u, 128u, 0u, K, R,
 					       0xBE17F00Full + K, 0.3f, kGenRows);
+		};
+		v.push_back(std::move(f));
+	}
+	return v;
+}
+
+/* 4.00bpw mcg, 3.00bpw mcg, 2.50bpw mul1 (F16 suh / svh); content does not affect GPU timing. */
+std::vector<PerfFormat> build_perf_formats_exl3()
+{
+	struct E3 { Exl3Codebook cb; uint32_t halves; };
+	static const E3 variants[] = {
+		{Exl3Codebook::Mcg, 8u},
+		{Exl3Codebook::Mcg, 6u},
+		{Exl3Codebook::Mul1, 5u},
+	};
+	std::vector<PerfFormat> v;
+	for (const E3 &e : variants) {
+		PerfFormat f;
+		f.name   = str_printf("EXL3_%s_%.2fbpw", exl3_codebook_name(e.cb), static_cast<double>(e.halves) / 2.0);
+		f.family = "exl3";
+		f.make   = [e](uint32_t K, uint32_t R) {
+			return make_exl3_weight(K, R, e.halves, e.cb, PlaneDtype::F16, PlaneDtype::F16,
+						0xBE17F010ull + K + R, 0.45f, false);
 		};
 		v.push_back(std::move(f));
 	}
@@ -4264,11 +5221,10 @@ TimeStat time_runs(Run &&run_once)
 	return ts;
 }
 
-void run_dense_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+void run_dense_perf_suite(GpuBackendOps &be, const std::vector<PathPlan> &plans,
+			  const std::vector<PerfFormat> &formats, const std::vector<PerfShape> &shapes,
+			  const std::vector<uint32_t> &ms_list)
 {
-	struct Shape { uint32_t K, R; };
-	static const Shape shapes[] = {{4096u, 4096u}, {4096u, 14336u}, {14336u, 4096u}};
-	const std::vector<PerfFormat> formats = build_perf_formats(opt);
 	const std::vector<MatmulPath> order   = perf_path_order(plans);
 	constexpr uint32_t kMaxM = 512u;
 
@@ -4276,7 +5232,7 @@ void run_dense_perf(GpuBackendOps &be, const Options &opt, const std::vector<Pat
 		 be.name(), kPerfWarmup, kPerfIters, be.is_hip() ? " (hipEvent when available)" : " (MTLCommandBuffer GPU timestamps)");
 	std::map<uint32_t, std::vector<float>> x_cache;
 	for (const PerfFormat &pf : formats) {
-		for (const Shape &sh : shapes) {
+		for (const PerfShape &sh : shapes) {
 			auto w = pf.make(sh.K, sh.R);
 			if (!w) {
 				rep_fail("%s perf %s K=%u R=%u: failed to build weights", be.name(), pf.name.c_str(), sh.K, sh.R);
@@ -4298,7 +5254,7 @@ void run_dense_perf(GpuBackendOps &be, const Options &opt, const std::vector<Pat
 				continue;
 			}
 			const double wbytes = static_cast<double>(w->plane_bytes_total());
-			for (uint32_t M : kPerfMs) {
+			for (uint32_t M : ms_list) {
 				double base_ms = 0.0;
 				for (MatmulPath path : order) {
 					const TimeStat ts = time_runs([&](double &ms) {
@@ -4340,6 +5296,20 @@ void run_dense_perf(GpuBackendOps &be, const Options &opt, const std::vector<Pat
 			}
 		}
 	}
+}
+
+void run_dense_perf(GpuBackendOps &be, const Options &opt, const std::vector<PathPlan> &plans)
+{
+	static const std::vector<PerfShape> shapes = {{4096u, 4096u}, {4096u, 14336u}, {14336u, 4096u}};
+	run_dense_perf_suite(be, plans, build_perf_formats(opt), shapes,
+			     std::vector<uint32_t>(std::begin(kPerfMs), std::end(kPerfMs)));
+}
+
+void run_exl3_perf(GpuBackendOps &be, const std::vector<PathPlan> &plans)
+{
+	static const std::vector<PerfShape> shapes = {{4096u, 4096u}, {4096u, 12288u}};
+	run_dense_perf_suite(be, plans, build_perf_formats_exl3(), shapes,
+			     std::vector<uint32_t>(std::begin(kExl3PerfMs), std::end(kExl3PerfMs)));
 }
 
 /*
@@ -4658,6 +5628,7 @@ const char *format_name(FormatSel f)
 	case FormatSel::Moe:  return "moe";
 	case FormatSel::Attn:     return "attn";
 	case FormatSel::DeltaNet: return "deltanet";
+	case FormatSel::Exl3: return "exl3";
 	}
 	return "?";
 }
@@ -4692,10 +5663,12 @@ void run_backend_suites(GpuBackendOps &be, const Options &opt)
 		if (any_path_runs(plans)) {
 			if (opt.want_ggml() || opt.want_fp8())
 				run_lane_probes(be, opt, plans);
-			if (opt.want_ggml() || opt.want_mlx() || opt.want_fp8())
+			if (opt.want_ggml() || opt.want_mlx() || opt.want_fp8() || opt.want_exl3())
 				run_dense_exact(be, opt, plans);
 			if (opt.want_moe())
-				run_moe_e2e(be, opt, plans);
+				run_moe_e2e(be, opt, plans, false);
+			if (opt.want_exl3())
+				run_moe_e2e(be, opt, plans, true);
 			if (opt.want_attn())
 				run_attn_e2e(be, opt, plans);
 			if (opt.want_deltanet())
@@ -4714,6 +5687,8 @@ void run_backend_suites(GpuBackendOps &be, const Options &opt)
 				run_attn_perf(be, opt, plans);
 			if (opt.want_deltanet())
 				run_deltanet_perf(be, opt, plans);
+			if (opt.want_exl3())
+				run_exl3_perf(be, plans);
 		}
 	}
 }
@@ -4727,6 +5702,8 @@ int run_gate(const Options &opt)
 
 	if (opt.run_exact())
 		(void)run_calibration();
+	if (opt.run_exact() && opt.want_exl3())
+		(void)run_exl3_calibration();
 
 	if (opt.run_metal) {
 		MetalOps mo;

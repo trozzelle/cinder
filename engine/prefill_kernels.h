@@ -68,7 +68,8 @@ inline uint64_t deltanet_chunk_scratch_bytes(uint32_t max_tokens, uint32_t v_hea
  * FP32 CPU reference of the exact Chunked WY Gated DeltaNet prefill (C = kDeltaNetChunkSize,
  * partial tail chunk L <= C). Matches the step-by-step recurrence in backend_cpu.cpp:
  *   g_t = ssm_a[vh] * softplus(a_t + dt_bias[vh]) (softplus(x) = x for x > 20), beta_t = sigmoid(b_t),
- *   kh = vh % k_heads, Q scaled by 1/sqrt(k_dim) and L2-normalized with eps 1e-6, K L2-normalized.
+ *   kh = vh % k_heads (tiled) or (vh / (v_heads / k_heads)) % k_heads (interleaved),
+ *   Q scaled by 1/sqrt(k_dim) and L2-normalized with eps 1e-6, K L2-normalized.
  *
  * Layouts (row-major):
  *   qkv_conv [n_tokens, qkv_dim]  post-conv/SiLU, [Q: k_heads*k_dim | K: k_heads*k_dim | V: v_heads*v_dim]
@@ -82,7 +83,8 @@ inline void deltanet_chunk_wy_ref_cpu(const float *qkv_conv, const float *z_all,
 				      const float *ssm_norm_w, float *delta_s, float *y_out,
 				      uint32_t n_tokens, uint32_t k_heads, uint32_t v_heads,
 				      uint32_t k_dim, uint32_t v_dim, uint32_t qkv_dim,
-				      float rms_eps, bool gate_sigmoid)
+				      float rms_eps, bool gate_sigmoid,
+				      bool v_head_interleaved = false)
 {
 	constexpr uint32_t C = kDeltaNetChunkSize;
 	if (n_tokens == 0u || v_heads == 0u || k_heads == 0u)
@@ -127,7 +129,8 @@ inline void deltanet_chunk_wy_ref_cpu(const float *qkv_conv, const float *z_all,
 	std::vector<float> Yr(static_cast<size_t>(v_dim));
 
 	for (uint32_t vh = 0; vh < v_heads; vh++) {
-		const uint32_t kh = vh % k_heads;
+		const uint32_t kh_rep = (v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+		const uint32_t kh     = v_head_interleaved ? ((vh / kh_rep) % k_heads) : (vh % k_heads);
 		float *S = delta_s + static_cast<size_t>(vh) * k_dim * v_dim;
 
 		for (uint32_t c0 = 0; c0 < n_tokens; c0 += C) {

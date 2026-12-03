@@ -140,6 +140,7 @@ struct DeltaNetParams {
 	cinder_u32 record_history;
 	cinder_u32 max_hist_slots;
 	cinder_u32 hist_slot_offset;
+	cinder_u32 v_head_interleaved;
 };
 
 struct DeltaNetChunkParams {
@@ -153,6 +154,7 @@ struct DeltaNetChunkParams {
 	float      rms_eps;
 	cinder_u32 gate_sigmoid;
 	cinder_u32 n_chunks;
+	cinder_u32 v_head_interleaved;
 };
 
 struct CastWireParams {
