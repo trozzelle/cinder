@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: macOS arm64 offline CI
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print host and toolchain versions
+        run: |
+          uname -a
+          sw_vers
+          clang --version
+          python3 --version
+          ruby --version
+          echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+
+      - name: Check weight format encapsulation seams
+        run: make check-format-seams
+
+      - name: Build cinder CLI
+        run: make -j"$(sysctl -n hw.ncpu)" cli
+
+      - name: Build all ASAN tests and run headless CPU suite
+        run: make -j"$(sysctl -n hw.ncpu)" test-asan-cpu
+
+      - name: Verify installer, prefix relocatability, dist archive, and Homebrew formula
+        run: make test-cinder-install

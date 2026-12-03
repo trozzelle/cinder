@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (SemVer, e.g. 0.2.0; leading v is stripped)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Build, verify, and upload workflow artifacts without publishing a GitHub Release or tap PR'
+        required: false
+        default: true
+        type: boolean
+      include_hip:
+        description: 'Include ROCm HIP 7 runtime and R9700 HSACO kernels in the release tarball'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-release:
+    name: Build macOS arm64 release archive
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha256: ${{ steps.formula.outputs.sha256 }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Derive and validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_INCLUDE_HIP: ${{ inputs.include_hip }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            raw_version="$REF_NAME"
+            should_publish="true"
+          else
+            raw_version="$INPUT_VERSION"
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              should_publish="false"
+            else
+              should_publish="true"
+            fi
+          fi
+
+          version="${raw_version#v}"
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ ! "$version" =~ $semver_re ]]; then
+            echo "error: invalid release version '$raw_version' (expected SemVer X.Y.Z without build metadata)" >&2
+            exit 1
+          fi
+
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          include_hip="false"
+          if [[ "$INPUT_INCLUDE_HIP" == "true" ]]; then
+            include_hip="true"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=v${version}"
+            echo "should_publish=${should_publish}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "include_hip=${include_hip}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release version: ${version} (tag=v${version}, publish=${should_publish}, prerelease=${is_prerelease}, include_hip=${include_hip})"
+
+      - name: Print host and toolchain versions
+        run: |
+          uname -a
+          sw_vers
+          clang --version
+          python3 --version
+          ruby --version
+          echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+
+      - name: Install optional HIP build dependencies
+        if: steps.meta.outputs.include_hip == 'true'
+        run: brew install cmake ninja llvm@22 lld@22
+
+      - name: Build release binaries
+        env:
+          INCLUDE_HIP: ${{ steps.meta.outputs.include_hip }}
+        run: |
+          set -euo pipefail
+          NCPU="$(sysctl -n hw.ncpu)"
+          make -j"$NCPU" lib-cinder
+          make -j"$NCPU" cli cinderd cinder-stat metal engine serve
+          if [[ "$INCLUDE_HIP" == "true" ]]; then
+            make hip
+            make engine-hsaco
+          fi
+
+      - name: Package release archive and verify checksums and relocatability
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          INCLUDE_HIP: ${{ steps.meta.outputs.include_hip }}
+        run: |
+          set -euo pipefail
+          if [[ "$INCLUDE_HIP" == "true" ]]; then
+            make dist VERSION="$VERSION" NO_DEPS=1 STAGE_EXISTING=1
+          else
+            make dist VERSION="$VERSION" NO_HIP=1 NO_DEPS=1 STAGE_EXISTING=1
+          fi
+
+          ARCHIVE="dist/cinder-${VERSION}-macos-arm64.tar.gz"
+          test -f "$ARCHIVE"
+          test -f "${ARCHIVE}.sha256"
+          test -f "dist/SHA256SUMS"
+
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          (cd dist && shasum -a 256 -c "$(basename "${ARCHIVE}.sha256")")
+
+          TMP_EXTRACT="$(mktemp -d "${TMPDIR:-/tmp}/cinder-release-verify.XXXXXX")"
+          trap 'rm -rf "$TMP_EXTRACT"' EXIT
+          tar -xzf "$ARCHIVE" -C "$TMP_EXTRACT"
+          EXTRACTED="$TMP_EXTRACT/cinder-${VERSION}-macos-arm64"
+
+          ARTIFACTS=(
+            "$EXTRACTED/bin/cinder"
+            "$EXTRACTED/libexec/cinder/cinderd"
+            "$EXTRACTED/libexec/cinder/cinder-stat"
+            "$EXTRACTED/libexec/cinder/cinder-infer"
+            "$EXTRACTED/libexec/cinder/cinder-serve"
+            "$EXTRACTED/lib/libcinder_metal.dylib"
+          )
+          if [[ "$INCLUDE_HIP" == "true" ]]; then
+            ARTIFACTS+=(
+              "$EXTRACTED/lib/libamdhip64.dylib"
+              "$EXTRACTED/lib/libmlg_drm.dylib"
+              "$EXTRACTED/lib/libdrm_mlg.dylib"
+            )
+            test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
+          fi
+
+          for artifact in "${ARTIFACTS[@]}"; do
+            test -f "$artifact"
+            bad="$(otool -L "$artifact" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
+            if [[ -n "$bad" ]]; then
+              echo "error: non-relocatable otool -L in $artifact: $bad" >&2
+              exit 1
+            fi
+          done
+
+          (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
+          (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
+
+          make test-cinder-install
+
+      - name: Render Homebrew formula
+        id: formula
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          SHA256="$(awk '{print $1}' "dist/cinder-${VERSION}-macos-arm64.tar.gz.sha256")"
+          bash scripts/render-homebrew-formula.sh \
+            --version "$VERSION" \
+            --sha256 "$SHA256" \
+            --template packaging/homebrew/cinder.rb.in \
+            --output dist/cinder.rb
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinder-${{ steps.meta.outputs.version }}-macos-arm64
+          path: |
+            dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz
+            dist/cinder-${{ steps.meta.outputs.version }}-macos-arm64.tar.gz.sha256
+            dist/SHA256SUMS
+            dist/cinder.rb
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/cinder-${VERSION}-macos-arm64.tar.gz"
+            "dist/cinder-${VERSION}-macos-arm64.tar.gz.sha256"
+            "dist/SHA256SUMS"
+            "dist/cinder.rb"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            CREATE_ARGS=(
+              --title "Cinder ${TAG}"
+              --generate-notes
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              CREATE_ARGS+=(--target "$GITHUB_SHA")
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
+          fi
+
+  update-homebrew-tap:
+    name: Open Homebrew tap formula PR
+    needs: build-and-release
+    if: needs.build-and-release.outputs.should_publish == 'true' && needs.build-and-release.outputs.is_prerelease != 'true' && vars.HOMEBREW_TAP_REPO != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check Homebrew tap token configuration
+        id: tap_auth
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n "$TAP_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap PR."
+          fi
+
+      - name: Download rendered Homebrew formula
+        if: steps.tap_auth.outputs.enabled == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: cinder-${{ needs.build-and-release.outputs.version }}-macos-arm64
+          path: dist
+
+      - name: Checkout Homebrew tap repository
+        if: steps.tap_auth.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.HOMEBREW_TAP_REPO }}
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap-repo
+
+      - name: Update Formula/cinder.rb and open PR
+        if: steps.tap_auth.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+          VERSION: ${{ needs.build-and-release.outputs.version }}
+          TAG: ${{ needs.build-and-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd tap-repo
+          BRANCH="cinder/${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH"
+          mkdir -p Formula
+          cp ../dist/cinder.rb Formula/cinder.rb
+
+          if git diff --quiet -- Formula/cinder.rb && [[ -z "$(git ls-files --others --exclude-standard Formula/cinder.rb)" ]]; then
+            echo "Formula/cinder.rb is already up to date for ${TAG}."
+            exit 0
+          fi
+
+          git add Formula/cinder.rb
+          git commit -m "cinder ${VERSION}"
+          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+          REMOTE_OID="$(git rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+          git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_OID}" origin "HEAD:${BRANCH}"
+
+          if gh pr list --repo "$TAP_REPO" --head "$BRANCH" --state open --json number --jq 'length' | grep -q '^0$'; then
+            gh pr create \
+              --repo "$TAP_REPO" \
+              --head "$BRANCH" \
+              --title "cinder ${VERSION}" \
+              --body "Update Cinder Homebrew formula for release \`${TAG}\`."
+          else
+            echo "Updated existing open PR for branch ${BRANCH}."
+          fi

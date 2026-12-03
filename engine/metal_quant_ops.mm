@@ -245,7 +245,9 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_moe_gu_nvfp4   = nil;
 
 	/* Inkling 2 fused gate/up experts with the SiTU activation, in ggml_variant() order */
-	id<MTLComputePipelineState> pso_moe_gu_situ[kGgmlVariants] = {};
+	id<MTLComputePipelineState> pso_moe_gu_situ[kGgmlVariants]             = {};
+	id<MTLComputePipelineState> pso_moe_grouped_gu_situ_mma[kGgmlVariants] = {};
+	id<MTLComputePipelineState> pso_moe_grouped_gu_situ_mpp[kGgmlVariants] = {};
 
 	id<MTLComputePipelineState> pso_moe_down_f32    = nil;
 	id<MTLComputePipelineState> pso_moe_down_f16    = nil;
@@ -321,6 +323,8 @@ void ggml_release_pipelines(void *raw)
 		release_pso(st->*(spec.slot));
 	for (size_t v = 0u; v < kGgmlVariants; v++) {
 		release_pso(st->pso_moe_gu_situ[v]);
+		release_pso(st->pso_moe_grouped_gu_situ_mma[v]);
+		release_pso(st->pso_moe_grouped_gu_situ_mpp[v]);
 		st->mma[v].release();
 		st->mpp[v].release();
 	}
@@ -344,13 +348,22 @@ int ggml_init_pipelines(void *raw,
 		}
 	}
 	for (size_t v = 0u; v < kGgmlVariants; v++) {
-		char situ_name[64];
+		char situ_name[96];
 		std::snprintf(situ_name, sizeof(situ_name), "moe_gate_up_situ_%s", kGgmlVariantNames[v]);
 		st->pso_moe_gu_situ[v] = make_pso(device, library, situ_name);
+		std::snprintf(situ_name, sizeof(situ_name), "moe_grouped_gate_up_situ_%s_mma", kGgmlVariantNames[v]);
+		st->pso_moe_grouped_gu_situ_mma[v] = make_pso(device, library, situ_name);
+		if (metal4_library != nil) {
+			std::snprintf(situ_name, sizeof(situ_name), "moe_grouped_gate_up_situ_%s_mpp",
+				      kGgmlVariantNames[v]);
+			st->pso_moe_grouped_gu_situ_mpp[v] = make_pso(device, metal4_library, situ_name);
+		}
 		if (st->pso_moe_gu_situ[v] == nil ||
+		    st->pso_moe_grouped_gu_situ_mma[v] == nil ||
 		    !make_matrix_core_set(device, library, kGgmlVariantNames[v], "mma", st->mma[v]) ||
 		    (metal4_library != nil &&
-		     !make_matrix_core_set(device, metal4_library, kGgmlVariantNames[v], "mpp", st->mpp[v]))) {
+		     (st->pso_moe_grouped_gu_situ_mpp[v] == nil ||
+		      !make_matrix_core_set(device, metal4_library, kGgmlVariantNames[v], "mpp", st->mpp[v])))) {
 			ggml_release_pipelines(st);
 			return -EINVAL;
 		}
@@ -776,6 +789,74 @@ int ggml_encode_moe_gate_up_situ(const void *raw,
 	const uint32_t row_tgs = (d_ff_exp + 3u) / 4u;
 	[enc dispatchThreadgroups:MTLSizeMake(row_tgs, n_tokens * top_k, 1u)
 	    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	return 0;
+}
+
+int ggml_encode_moe_grouped_gate_up_situ(const void *raw,
+					 id<MTLComputeCommandEncoder> enc,
+					 id<MTLBuffer> sorted_x,
+					 const MetalExpertWeight &gate_up_w,
+					 id<MTLBuffer> gate_up_scale,
+					 id<MTLBuffer> tile_map,
+					 id<MTLBuffer> indirect_args,
+					 id<MTLBuffer> sorted_act,
+					 uint32_t d_model,
+					 uint32_t d_ff_exp,
+					 uint32_t exp_start,
+					 float beta,
+					 float linear_beta,
+					 MatmulPath matmul_path)
+{
+	const auto *st = static_cast<const GgmlMetalState *>(raw);
+	if (!st || enc == nil || sorted_x == nil || gate_up_scale == nil ||
+	    tile_map == nil || indirect_args == nil || sorted_act == nil ||
+	    d_model == 0u || d_ff_exp == 0u ||
+	    !std::isfinite(beta) || beta == 0.0f ||
+	    !std::isfinite(linear_beta) || linear_beta == 0.0f)
+		return -EINVAL;
+	if (!ggml_supports_expert_weight(raw, gate_up_w) || gate_up_w.bufs[0] == nil ||
+	    gate_up_w.n_experts == 0u)
+		return -EINVAL;
+	if (gate_up_w.K != d_model || static_cast<uint64_t>(gate_up_w.R) < 2ULL * d_ff_exp)
+		return -EINVAL;
+	const uint64_t scale_end = static_cast<uint64_t>(exp_start) + static_cast<uint64_t>(gate_up_w.n_experts);
+	if (scale_end > static_cast<uint64_t>([gate_up_scale length]) / sizeof(float))
+		return -EINVAL;
+
+	const int v = ggml_variant(gate_up_w.type);
+	if (v < 0)
+		return -ENOTSUP;
+
+	KernelClass cls = KernelClass::Scalar;
+	const int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
+	if (rc != 0)
+		return rc;
+	if (cls == KernelClass::Scalar)
+		return -ENOTSUP;
+	id<MTLComputePipelineState> pso = ((cls == KernelClass::Mpp)
+						   ? st->pso_moe_grouped_gu_situ_mpp
+						   : st->pso_moe_grouped_gu_situ_mma)[v];
+	if (pso == nil)
+		return -ENOTSUP;
+
+	MetalMoeGroupedGgmlSituParams gp{};
+	gp.exp_stride     = gate_up_w.expert_stride[0];
+	gp.up_base_offset = static_cast<uint64_t>(d_ff_exp) * gate_up_w.row_bytes[0];
+	gp.K              = d_model;
+	gp.R              = d_ff_exp;
+	gp.row_bytes      = gate_up_w.row_bytes[0];
+	gp.exp_start      = exp_start;
+	gp.beta           = beta;
+	gp.linear_beta    = linear_beta;
+
+	[enc setComputePipelineState:pso];
+	[enc setBuffer:sorted_x offset:0 atIndex:0];
+	[enc setBuffer:gate_up_w.bufs[0] offset:0 atIndex:1];
+	[enc setBuffer:gate_up_scale offset:0 atIndex:2];
+	[enc setBuffer:tile_map offset:0 atIndex:3];
+	[enc setBuffer:sorted_act offset:0 atIndex:4];
+	[enc setBytes:&gp length:sizeof(gp) atIndex:5];
+	dispatch_grouped(enc, indirect_args, offsetof(MetalMoeIndirectArgs, gate_up));
 	return 0;
 }
 
@@ -1598,6 +1679,7 @@ const MetalQuantOps kGgmlMetalOps = {
 	&ggml_encode_moe_grouped_gate_up,
 	&ggml_encode_moe_grouped_down,
 	&ggml_encode_moe_gate_up_situ,
+	&ggml_encode_moe_grouped_gate_up_situ,
 };
 
 const MetalQuantOps kMlxMetalOps = {
@@ -2470,6 +2552,12 @@ bool MetalQuantRegistry::supports_grouped_moe(WeightFormat fmt) const
 	return e && e->ops.encode_moe_grouped_gate_up && e->ops.encode_moe_grouped_down;
 }
 
+bool MetalQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
+{
+	const Entry *e = find_entry(fmt);
+	return e && e->ops.encode_moe_grouped_gate_up_situ && e->ops.encode_moe_grouped_down;
+}
+
 int MetalQuantRegistry::encode_embed(id<MTLComputeCommandEncoder> enc,
 				     const MetalWeight &emb,
 				     const int32_t *token_ids_inline,
@@ -2590,6 +2678,29 @@ int MetalQuantRegistry::encode_moe_grouped_gate_up(id<MTLComputeCommandEncoder> 
 	return e->ops.encode_moe_grouped_gate_up(e->state, enc, sorted_x, gate_w, up_w,
 						 fused_gate_up, tile_map, indirect_args,
 						 sorted_act, d_model, d_ff_exp, matmul_path);
+}
+
+int MetalQuantRegistry::encode_moe_grouped_gate_up_situ(id<MTLComputeCommandEncoder> enc,
+							id<MTLBuffer> sorted_x,
+							const MetalExpertWeight &gate_up_w,
+							id<MTLBuffer> gate_up_scale,
+							id<MTLBuffer> tile_map,
+							id<MTLBuffer> indirect_args,
+							id<MTLBuffer> sorted_act,
+							uint32_t d_model,
+							uint32_t d_ff_exp,
+							uint32_t exp_start,
+							float beta,
+							float linear_beta,
+							MatmulPath matmul_path) const
+{
+	const Entry *e = find_entry(gate_up_w.format);
+	if (!e || !e->ops.encode_moe_grouped_gate_up_situ)
+		return -ENOTSUP;
+	return e->ops.encode_moe_grouped_gate_up_situ(e->state, enc, sorted_x, gate_up_w,
+						      gate_up_scale, tile_map, indirect_args,
+						      sorted_act, d_model, d_ff_exp, exp_start,
+						      beta, linear_beta, matmul_path);
 }
 
 int MetalQuantRegistry::encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc,

@@ -9,7 +9,8 @@
  *   - moe_down_weighted_reduce_<ggml>
  *   - moe_gate_up_situ_<ggml> (Inkling 2: per-expert output scale + softcapped SiTU activation)
  *   - matmul_<ggml>_wmma + moe_grouped_gate_up_swiglu_<ggml>_wmma +
- *     moe_grouped_down_<ggml>_wmma (RDNA 4 matrix-core prefill and token-grouped MoE)
+ *     moe_grouped_gate_up_situ_<ggml>_wmma + moe_grouped_down_<ggml>_wmma
+ *     (RDNA 4 matrix-core prefill and token-grouped MoE)
  */
 #ifndef CINDER_QUANT_GGML_HIP
 #define CINDER_QUANT_GGML_HIP
@@ -1980,11 +1981,12 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_nvfp4,  GGML_NVFP4)
 
 /* -------------------------------------------------------------------------- */
 /* 4. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (12 types)    */
-/*    matmul_<type>_wmma, moe_grouped_gate_up_swiglu_<type>_wmma and          */
-/*    moe_grouped_down_<type>_wmma on 64 x 64 x 32 tiles with 128 threads     */
-/*    (4 wave32s). BF16 weights run v_wmma_f32_16x16x16_bf16, every other     */
-/*    type decodes into f16 and runs v_wmma_f32_16x16x16_f16. Activations     */
-/*    are staged as FP32 -> f16/bf16; accumulation is FP32.                   */
+/*    matmul_<type>_wmma, moe_grouped_gate_up_swiglu_<type>_wmma,             */
+/*    moe_grouped_gate_up_situ_<type>_wmma and moe_grouped_down_<type>_wmma   */
+/*    on 64 x 64 x 32 tiles with 128 threads (4 wave32s). BF16 weights run    */
+/*    v_wmma_f32_16x16x16_bf16, every other type decodes into f16 and runs    */
+/*    v_wmma_f32_16x16x16_f16. Activations are staged as FP32 -> f16/bf16;    */
+/*    accumulation is FP32.                                                   */
 /* -------------------------------------------------------------------------- */
 
 template <uint32_t QTYPE>
@@ -2252,6 +2254,129 @@ __device__ __forceinline__ void moe_grouped_gate_up_ggml_wmma_impl(const float  
 				       });
 }
 
+/* Fused SiTU epilogue (Inkling 2): scaled gate + up -> beta * tanh(g / beta) * sigmoid(g) * (linear_beta * tanh(u / linear_beta)). */
+__device__ __forceinline__ void ggml_wmma_epilogue_situ_store(float       *Out,
+							      uint32_t     ldo,
+							      const f32x8 (&cg)[2][2],
+							      const f32x8 (&cu)[2][2],
+							      uint32_t     rows_valid,
+							      uint32_t     n0,
+							      uint32_t     n_valid,
+							      float        expert_scale,
+							      float        beta,
+							      float        linear_beta,
+							      uint32_t     wave,
+							      uint32_t     lane)
+{
+	const uint32_t wm = wave >> 1;
+	const uint32_t wn = wave & 1u;
+#pragma unroll
+	for (uint32_t fi = 0u; fi < 2u; fi++) {
+#pragma unroll
+		for (uint32_t fj = 0u; fj < 2u; fj++) {
+			const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
+			if (col >= n_valid)
+				continue;
+#pragma unroll
+			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
+				if (row < rows_valid) {
+					const float g = cg[fi][fj][e] * expert_scale;
+					const float u = cu[fi][fj][e] * expert_scale;
+					const float a = beta * tanhf(g / beta) * sigmoid_f32(g);
+					const float b = linear_beta * tanhf(u / linear_beta);
+					Out[static_cast<uint64_t>(row) * ldo + col] = a * b;
+				}
+			}
+		}
+	}
+}
+
+template <typename T, typename GLoad, typename ULoad>
+__device__ __forceinline__ void ggml_wmma_gemm2_situ_block(const float *X,
+							   uint32_t     rows_valid,
+							   uint32_t     K,
+							   float       *Out,
+							   uint32_t     ldo,
+							   uint32_t     n0,
+							   uint32_t     n_valid,
+							   float        expert_scale,
+							   float        beta,
+							   float        linear_beta,
+							   const GLoad &load_g,
+							   const ULoad &load_u)
+{
+	__shared__ T sh_A[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bg[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ T sh_Bu[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+
+	const uint32_t tid  = threadIdx.x;
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+
+	f32x8 cg[2][2];
+	f32x8 cu[2][2];
+#pragma unroll
+	for (uint32_t i = 0u; i < 2u; i++) {
+#pragma unroll
+		for (uint32_t j = 0u; j < 2u; j++) {
+			cg[i][j] = wmma_zero_acc();
+			cu[i][j] = wmma_zero_acc();
+		}
+	}
+
+	for (uint32_t k0 = 0u; k0 < K; k0 += WMMA_BK) {
+		hip_wmma_load_a_tile<T>(sh_A, X, rows_valid, k0, K, tid);
+		load_g(sh_Bg, k0, tid);
+		load_u(sh_Bu, k0, tid);
+		__syncthreads();
+		hip_wmma_kstep2<T>(sh_A, sh_Bg, sh_Bu, cg, cu, wave, lane);
+		__syncthreads();
+	}
+	ggml_wmma_epilogue_situ_store(Out, ldo, cg, cu, rows_valid, n0, n_valid,
+				      expert_scale, beta, linear_beta, wave, lane);
+}
+
+template <uint32_t QTYPE>
+__device__ __forceinline__ void moe_grouped_gate_up_situ_ggml_wmma_impl(const float      *sorted_x,
+									const uint8_t    *gate_up_w,
+									const float      *expert_scale,
+									const HipMoeTile *tile_map,
+									const uint32_t   *tile_count,
+									float            *sorted_act,
+									uint32_t          d_model,
+									uint32_t          d_ff_exp,
+									uint32_t          exp_start,
+									uint32_t          row_bytes,
+									uint64_t          exp_stride,
+									uint64_t          up_base_offset,
+									float             beta,
+									float             linear_beta)
+{
+	if (blockIdx.y >= tile_count[0])
+		return;
+	typedef typename GgmlWmmaElem<QTYPE>::type T;
+	const HipMoeTile tile = tile_map[blockIdx.y];
+	const uint32_t   n0   = blockIdx.x * WMMA_BN;
+	if (n0 >= d_ff_exp)
+		return;
+	const uint8_t *gw = gate_up_w + static_cast<uint64_t>(tile.local_exp) * exp_stride;
+	const uint8_t *uw = gw + up_base_offset;
+	const float    gs = expert_scale[exp_start + tile.local_exp];
+	ggml_wmma_gemm2_situ_block<T>(sorted_x + static_cast<uint64_t>(tile.m_start) * d_model,
+				      tile.m_len, d_model,
+				      sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp,
+				      d_ff_exp, n0, d_ff_exp, gs, beta, linear_beta,
+				      [&](T *sh_B, uint32_t k0, uint32_t tid) {
+					      ggml_wmma_load_b_tile<QTYPE>(sh_B, gw, row_bytes, n0,
+									   d_ff_exp, k0, d_model, tid);
+				      },
+				      [&](T *sh_B, uint32_t k0, uint32_t tid) {
+					      ggml_wmma_load_b_tile<QTYPE>(sh_B, uw, row_bytes, n0,
+									   d_ff_exp, k0, d_model, tid);
+				      });
+}
+
 template <uint32_t QTYPE>
 __device__ __forceinline__ void moe_grouped_down_ggml_wmma_impl(const float      *sorted_act,
 								const uint8_t    *down_w,
@@ -2315,6 +2440,28 @@ moe_grouped_gate_up_swiglu_##TYPE_NAME##_wmma(const float      *sorted_x,       
 						  gate_row_bytes, up_row_bytes,            \
 						  gate_exp_stride, up_exp_stride,          \
 						  up_base_offset);                         \
+}                                                                                          \
+extern "C" __global__ __launch_bounds__(128) void                                          \
+moe_grouped_gate_up_situ_##TYPE_NAME##_wmma(const float      *sorted_x,                    \
+					    const uint8_t    *gate_up_w,                   \
+					    const float      *expert_scale,                \
+					    const HipMoeTile *tile_map,                    \
+					    const uint32_t   *tile_count,                  \
+					    float            *sorted_act,                  \
+					    uint32_t          d_model,                     \
+					    uint32_t          d_ff_exp,                    \
+					    uint32_t          exp_start,                   \
+					    uint32_t          row_bytes,                   \
+					    uint64_t          exp_stride,                  \
+					    uint64_t          up_base_offset,              \
+					    float             beta,                        \
+					    float             linear_beta)                 \
+{                                                                                          \
+	moe_grouped_gate_up_situ_ggml_wmma_impl<QTYPE>(sorted_x, gate_up_w, expert_scale,  \
+						       tile_map, tile_count, sorted_act,   \
+						       d_model, d_ff_exp, exp_start,       \
+						       row_bytes, exp_stride,              \
+						       up_base_offset, beta, linear_beta); \
 }                                                                                          \
 extern "C" __global__ __launch_bounds__(128) void                                          \
 moe_grouped_down_##TYPE_NAME##_wmma(const float      *sorted_act,                          \

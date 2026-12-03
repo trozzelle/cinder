@@ -261,6 +261,29 @@ struct MetalQuantOps {
 				       uint32_t exp_end,
 				       float beta,
 				       float linear_beta) = nullptr;
+
+	/*
+	 * Optional token-grouped Inkling 2 fused gate/up MoE with the SiTU activation
+	 * (nullable; the registry returns -ENOTSUP when a slot is null). sorted_x holds
+	 * rows grouped by local expert; tile_map holds MoeGroupTileDesc entries and
+	 * indirect_args the indirect threadgroup dispatch arguments produced by
+	 * moe_group_tokens. gate_up_scale holds one FP32 output scale per expert, indexed
+	 * by global expert id (exp_start + tile.local_exp).
+	 */
+	int (*encode_moe_grouped_gate_up_situ)(const void *state,
+					       id<MTLComputeCommandEncoder> enc,
+					       id<MTLBuffer> sorted_x,
+					       const MetalExpertWeight &gate_up_w,
+					       id<MTLBuffer> gate_up_scale,
+					       id<MTLBuffer> tile_map,
+					       id<MTLBuffer> indirect_args,
+					       id<MTLBuffer> sorted_act,
+					       uint32_t d_model,
+					       uint32_t d_ff_exp,
+					       uint32_t exp_start,
+					       float beta,
+					       float linear_beta,
+					       MatmulPath matmul_path) = nullptr;
 };
 
 class MetalQuantRegistry {
@@ -287,6 +310,7 @@ public:
 	bool supports_weight(const MetalWeight &w) const;
 	bool supports_expert_weight(const MetalExpertWeight &w) const;
 	bool supports_grouped_moe(WeightFormat fmt) const;
+	bool supports_grouped_moe_situ(WeightFormat fmt) const;
 
 	int encode_embed(id<MTLComputeCommandEncoder> enc,
 			 const MetalWeight &emb,
@@ -360,6 +384,21 @@ public:
 				       uint32_t d_model,
 				       uint32_t d_ff_exp,
 				       MatmulPath matmul_path = MatmulPath::Auto) const;
+
+	/* -ENOTSUP unless the weight's format registered encode_moe_grouped_gate_up_situ. */
+	int encode_moe_grouped_gate_up_situ(id<MTLComputeCommandEncoder> enc,
+					    id<MTLBuffer> sorted_x,
+					    const MetalExpertWeight &gate_up_w,
+					    id<MTLBuffer> gate_up_scale,
+					    id<MTLBuffer> tile_map,
+					    id<MTLBuffer> indirect_args,
+					    id<MTLBuffer> sorted_act,
+					    uint32_t d_model,
+					    uint32_t d_ff_exp,
+					    uint32_t exp_start,
+					    float beta,
+					    float linear_beta,
+					    MatmulPath matmul_path = MatmulPath::Auto) const;
 
 	int encode_moe_grouped_down(id<MTLComputeCommandEncoder> enc,
 				    id<MTLBuffer> sorted_act,

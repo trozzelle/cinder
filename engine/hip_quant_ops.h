@@ -227,6 +227,37 @@ struct HipQuantOps {
 				       uint32_t exp_end,
 				       float beta,
 				       float linear_beta) = nullptr;
+
+	/*
+	 * Optional token-grouped Inkling 2 SiTU gate+up entry (nullable; the registry returns
+	 * -ENOTSUP when null). sorted_x holds rows grouped by local expert; tile_map holds
+	 * MoeGroupTileDesc entries and tile_count_buf the device-side tile count produced by
+	 * moe_group_tokens (max_tiles bounds the grid). expert_scale holds one FP32 output scale
+	 * per expert indexed by global expert id (exp_start + tile.local_exp).
+	 */
+	int (*launch_moe_grouped_gate_up_situ)(const void *state,
+					       const HipQuantLaunchCtx &lc,
+					       void *sorted_x,
+					       const HipExpertWeight &gate_up,
+					       void *expert_scale,
+					       void *tile_map,
+					       void *tile_count_buf,
+					       void *sorted_act,
+					       uint32_t max_tiles,
+					       uint32_t d_model,
+					       uint32_t d_ff_exp,
+					       uint32_t exp_start,
+					       float beta,
+					       float linear_beta) = nullptr;
+
+	/*
+	 * Optional per-layer veto for the grouped SiTU MoE path (nullable). Called only after
+	 * format checks pass; return false when this layer's expert weights cannot be served by
+	 * launch_moe_grouped_gate_up_situ / launch_moe_grouped_down.
+	 */
+	bool (*supports_grouped_moe_situ_layer)(const void *state,
+						const HipExpertWeight &gate_up,
+						const HipExpertWeight &down) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -251,6 +282,9 @@ public:
 					const HipExpertWeight &up,
 					bool fused_gate_up,
 					const HipExpertWeight &down) const;
+	bool supports_grouped_moe_situ(WeightFormat fmt) const;
+	bool supports_grouped_moe_situ_layer(const HipExpertWeight &gate_up,
+					     const HipExpertWeight &down) const;
 
 	int launch_embed(const HipQuantLaunchCtx &lc,
 			 const HipWeight &emb,
@@ -331,6 +365,21 @@ public:
 				    uint32_t exp_end,
 				    float beta,
 				    float linear_beta) const;
+
+	/* Token-grouped SiTU gate+up (Inkling 2); -ENOTSUP when the expert format has no handler. */
+	int launch_moe_grouped_gate_up_situ(const HipQuantLaunchCtx &lc,
+					    void *sorted_x,
+					    const HipExpertWeight &gate_up,
+					    void *expert_scale,
+					    void *tile_map,
+					    void *tile_count_buf,
+					    void *sorted_act,
+					    uint32_t max_tiles,
+					    uint32_t d_model,
+					    uint32_t d_ff_exp,
+					    uint32_t exp_start,
+					    float beta,
+					    float linear_beta) const;
 
 private:
 	struct Impl;

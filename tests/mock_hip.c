@@ -191,7 +191,14 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hip
 			return 1;
 		g_st.fail_memcpy_after--;
 	}
-	if (dst && src && size > 0u)
+	if (g_st.copy_log_count < MOCK_HIP_COPY_LOG_CAP) {
+		struct mock_hip_copy_record *rec = &g_st.copy_log[g_st.copy_log_count++];
+		rec->dst   = dst;
+		rec->src   = src;
+		rec->bytes = size;
+		rec->kind  = kind;
+	}
+	if (dst && src && size > 0u && !(kind == MOCK_HIP_COPY_H2D && g_st.copy_skip_h2d_data))
 		memcpy(dst, src, size);
 	g_st.memcpy_count++;
 	if (kind == 1) {
