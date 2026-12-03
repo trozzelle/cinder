@@ -1367,6 +1367,22 @@ void test_round4_regressions()
 		ParseOut d = feed(call("<parameter=obj>\n{\"city\": \"Rome}\n</parameter>\n") + "\nDone.", chunk, false);
 		CHECK(d.calls.size() == 1u && d.content == "\nDone.",
 		      "unclosed JSON string in the last parameter, then text" + cs + ": content='" + d.content + "'");
+		/* A later odd quote does not let a malformed JSON value swallow the next parameters and calls. */
+		ParseOut q = feed(call("<parameter=obj>\n{\"city\": \"Rome}\n</parameter>\n<parameter=n>\n4\n</parameter>\n") + "\n" +
+					  call("<parameter=note>\nis 6\" tall\n</parameter>\n"),
+				  chunk, false);
+		CHECK(q.calls.size() == 2u && q.calls[0].arguments == R"({"obj":"{\"city\": \"Rome}","n":4})" &&
+			      q.calls[1].arguments == R"({"note":"is 6\" tall"})",
+		      "malformed JSON value then a later quote" + cs + ": " + std::to_string(q.calls.size()) + " calls");
+		/* A cut-off value under a grammar runs to the end of the block: tag-like text stays in it. */
+		ParseOut e = feed("<tool_call>\n<function=f>\n<parameter=note>\nab <parameter=x> cd", chunk, true);
+		CHECK(e.calls.size() == 1u && e.calls[0].arguments == R"({"note":"ab <parameter=x> cd"})",
+		      "cut-off well-formed value keeps tag-like text" + cs + ": " +
+			      (e.calls.empty() ? std::string("<none>") : e.calls[0].arguments));
+		/* Under a grammar a bare <function=...> is answer text, never a call. */
+		ParseOut fjson = feed("{\"syntax\": \"<function=name>\"}", chunk, true);
+		CHECK(fjson.calls.empty() && fjson.content == "{\"syntax\": \"<function=name>\"}",
+		      "well-formed JSON answer with <function= text" + cs + ": content='" + fjson.content + "'");
 	}
 	std::printf("[PASS] round4_regressions\n");
 }

@@ -532,12 +532,20 @@ size_t xml_param_end(const std::string &body, size_t vs, bool json_typed, bool c
 				aware = i;
 			}
 		}
-		if (aware != std::string::npos)
+		JsonValue scratch;
+		if (recover && aware != std::string::npos && aware != plain &&
+		    !parse_ordered(trim_view(std::string_view(body).substr(vs, aware - vs)), scratch)) {
+			/* A skipped "</parameter>" must sit inside a real JSON string; otherwise quote parity is off. */
+			end = plain;
+			if (complete && fallback)
+				*fallback = true;
+		} else if (aware != std::string::npos) {
 			end = aware;
-		else if (!complete)
+		} else if (!complete) {
 			end = std::string::npos;
-		else if (plain != std::string::npos && fallback)
+		} else if (plain != std::string::npos && fallback) {
 			*fallback = true;
+		}
 	}
 	if (recover) {
 		const size_t op = xml_value_opener(body, vs, json_typed);
@@ -636,7 +644,8 @@ bool ToolCallStreamParser::parse_qwen_xml(const std::string &body, std::vector<P
 			/* Unterminated value (malformed output): it ends at the next parameter or the body end. */
 			if (clean)
 				*clean = false;
-			vend = well_formed_ ? body.find(kOpen, kend + 1u) : xml_value_opener(body, kend + 1u, json_typed);
+			/* Under a grammar a cut-off value can only continue: it runs to the end of the block. */
+			vend = well_formed_ ? std::string::npos : xml_value_opener(body, kend + 1u, json_typed);
 			if (vend == std::string::npos)
 				vend = body.size();
 			next = vend;
@@ -780,7 +789,8 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 		if (state_ == State::Text) {
 			size_t at = pending_.find(kToolOpen);
 			std::string_view open = kToolOpen, close = kToolClose;
-			if (fmt_ == ToolCallFormat::QwenXml) {
+			/* Bare <function=...> blocks only occur without a grammar (forced calls are always wrapped). */
+			if (fmt_ == ToolCallFormat::QwenXml && !well_formed_) {
 				const size_t af = pending_.find(kFnOpen);
 				if (af != std::string::npos && (at == std::string::npos || af < at)) {
 					at    = af;
@@ -797,7 +807,7 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 			}
 			if (at == std::string::npos) {
 				size_t hold = final ? 0u : partial_tag_suffix(pending_, kToolOpen);
-				if (!final && fmt_ == ToolCallFormat::QwenXml) {
+				if (!final && fmt_ == ToolCallFormat::QwenXml && !well_formed_) {
 					hold = std::max(hold, partial_tag_suffix(pending_, kFnOpen));
 					if (saw_call_)
 						hold = std::max(hold, partial_tag_suffix(pending_, kToolClose));
