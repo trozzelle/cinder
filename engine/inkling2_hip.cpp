@@ -307,12 +307,14 @@ public:
 			(void)bind_thread();
 			if (stream_ && sync_ev_)
 				(void)sync();
+			/* Handlers release their device tables in reset(); those live in registry_pool_, which goes last. */
+			quant_registry_.reset();
 			free_pool(logits_pool_);
 			free_pool(scratch_pool_);
 			free_pool(state_pool_);
 			free_pool(weight_pool_);
+			free_pool(registry_pool_);
 			free_pool(persist_pool_);
-			quant_registry_.reset();
 			if (sync_ev_) {
 				(void)api_.hipEventDestroy(sync_ev_);
 				sync_ev_ = nullptr;
@@ -329,8 +331,11 @@ public:
 		}
 	}
 
-	int init(const std::string &hip_lib_path, const std::string &hsaco_path)
+	int init(const std::string &hip_lib_path, const std::string &hsaco_path, const HipQuantOps *extra_ops,
+		 void *extra_state)
 	{
+		extra_ops_   = extra_ops;
+		extra_state_ = extra_state;
 		std::string resolved = resolve_hip_lib_path(hip_lib_path);
 		if (resolved.empty()) {
 			std::fprintf(stderr,
@@ -844,14 +849,16 @@ private:
 		pool.ptrs.clear();
 	}
 
+	/* Releases one allocation of `pool`; a pointer the pool does not own is never handed to hipFree. */
 	void free_one(DevPool &pool, void *ptr)
 	{
 		if (!ptr)
 			return;
-		(void)sync();
 		const auto it = std::find(pool.ptrs.begin(), pool.ptrs.end(), ptr);
-		if (it != pool.ptrs.end())
-			pool.ptrs.erase(it);
+		if (it == pool.ptrs.end())
+			return;
+		(void)sync(); /* teardown-only drain: a failed one is dropped like in free_pool() */
+		pool.ptrs.erase(it);
 		(void)api_.hipFree(ptr);
 	}
 
@@ -956,16 +963,20 @@ private:
 			fn, gx, gy, gz, bx, by, bz, shared_bytes, params);
 	}
 
+	/*
+	 * Handler-owned device tables (ADR 0002 section 7: allocated in load_functions, freed by the handler's
+	 * reset()) live in registry_pool_, which load_model() / clear_model() never release.
+	 */
 	static int alloc_upload_thunk(void *ctx, const void *src, size_t nbytes, void *&out_dev)
 	{
 		auto *self = static_cast<Inkling2HipBackend *>(ctx);
-		return self->upload_raw(self->weight_pool_, src, nbytes, out_dev);
+		return self->upload_raw(self->registry_pool_, src, nbytes, out_dev);
 	}
 
 	static void free_dev_thunk(void *ctx, void *dev_ptr)
 	{
 		auto *self = static_cast<Inkling2HipBackend *>(ctx);
-		self->free_one(self->weight_pool_, dev_ptr);
+		self->free_one(self->registry_pool_, dev_ptr);
 	}
 
 	HipQuantLaunchCtx quant_launch_ctx() const
@@ -980,6 +991,8 @@ private:
 
 	int resolve_kernels()
 	{
+		if (extra_ops_ && quant_registry_.register_ops(*extra_ops_, extra_state_) != 0)
+			return -EINVAL;
 		HipQuantDeviceOps dev_ops{};
 		dev_ops.ctx          = this;
 		dev_ops.alloc_upload = &Inkling2HipBackend::alloc_upload_thunk;
@@ -1796,6 +1809,8 @@ private:
 	bool          token_ids_pending_ = false;
 
 	HipQuantRegistry quant_registry_;
+	const HipQuantOps *extra_ops_   = nullptr; /* optional additional handler, registered before the kernels load */
+	void              *extra_state_ = nullptr;
 	MatmulPath       matmul_path_ = MatmulPath::Auto;
 
 	hipFunction_t fn_rmsnorm_        = nullptr;
@@ -1815,6 +1830,7 @@ private:
 	DevPool state_pool_;
 	DevPool scratch_pool_;
 	DevPool logits_pool_;
+	DevPool registry_pool_; /* handler-owned device tables (ADR 0002 section 7), outside the weight teardown */
 	void   *dummy_buf_ = nullptr;
 
 	bool                       model_loaded_ = false;
@@ -1847,10 +1863,12 @@ private:
 } /* anonymous namespace */
 
 std::unique_ptr<ComputeBackend> create_inkling2_hip_backend(const std::string &hip_lib_path,
-							    const std::string &hsaco_path)
+							    const std::string &hsaco_path,
+							    const HipQuantOps *extra_ops,
+							    void *extra_state)
 {
 	auto backend = std::make_unique<Inkling2HipBackend>();
-	if (backend->init(hip_lib_path, hsaco_path) != 0)
+	if (backend->init(hip_lib_path, hsaco_path, extra_ops, extra_state) != 0)
 		return nullptr;
 	return backend;
 }

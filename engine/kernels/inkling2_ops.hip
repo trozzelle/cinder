@@ -663,15 +663,7 @@ extern "C" __global__ __launch_bounds__(128) void ink2_router(const float *logit
 				}
 			}
 		}
-#pragma unroll
-		for (int mask = 16; mask > 0; mask >>= 1) {
-			const float    ov = __shfl_xor(best_v, mask, 32);
-			const uint32_t oe = __shfl_xor(best_e, mask, 32);
-			if (ov > best_v || (ov == best_v && oe < best_e)) {
-				best_v = ov;
-				best_e = oe;
-			}
-		}
+		wave32_argmax_lowidx(best_v, best_e);
 		const float pk = sh_prob[best_e];
 		if ((best_e & 31u) == lane)
 			taken |= 1u << (best_e >> 5);

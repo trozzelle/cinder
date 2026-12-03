@@ -212,6 +212,15 @@ constexpr uint32_t kTypeF32 = 0u, kTypeQ8_0 = 8u, kTypeBf16 = 30u, kTypeNvfp4 = 
 constexpr uint32_t kVisits = kLayers + (kPasses - 1u) * (kLoopEnd - kLoopStart); /* 10 */
 constexpr uint32_t kQd = kH * kHd, kKvd = kHkv * kHd;
 
+/* Layer geometry of a synthetic checkpoint: prelude [0, loop_start), core [loop_start, loop_end), coda. */
+struct Geo {
+	uint32_t layers, loop_start, loop_end;
+};
+constexpr Geo kGeoDefault{kLayers, kLoopStart, kLoopEnd}; /* the loop core is one attention-residual block */
+constexpr Geo kGeoTwoBlock{8u, 2u, 6u};                   /* the core spans two blocks: a non-empty loop bank */
+/* Differs from the depth-mix / controller epsilon (1e-6) so a swapped epsilon changes a decoded argument. */
+constexpr float kFixtureRmsEps = 1e-5f;
+
 bool is_swa_layer(uint32_t l) { return ((l + 1u) % 2u) != 0u; }
 bool nvfp4_layer(uint32_t l) { return l < 4u; }
 
@@ -346,18 +355,18 @@ std::vector<uint8_t> raw_bytes(size_t n) { return std::vector<uint8_t>(n, 0u); }
 size_t q8_bytes(size_t elems) { return elems / 32u * 34u; }
 size_t nvfp4_bytes(size_t elems) { return elems / 64u * 36u; }
 
-bool write_model(const std::string &path)
+bool write_model(const std::string &path, const Geo &g = kGeoDefault)
 {
 	GgufWriter w;
 	const std::string a = "inkling2_loop.";
 	w.str("general.architecture", "inkling2_loop");
-	w.u32(a + "block_count", kLayers);
+	w.u32(a + "block_count", g.layers);
 	w.u32(a + "context_length", 4096u);
 	w.u32(a + "embedding_length", kD);
 	w.u32(a + "feed_forward_length", kFf);
-	w.u32_arr(a + "attention.head_count", std::vector<uint32_t>(kLayers, kH));
-	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(kLayers, kHkv));
-	w.f32(a + "attention.layer_norm_rms_epsilon", 1e-6f);
+	w.u32_arr(a + "attention.head_count", std::vector<uint32_t>(g.layers, kH));
+	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(g.layers, kHkv));
+	w.f32(a + "attention.layer_norm_rms_epsilon", kFixtureRmsEps);
 	w.u32(a + "expert_count", kExperts);
 	w.u32(a + "expert_used_count", kTopK);
 	w.u32(a + "attention.key_length", kHd);
@@ -365,8 +374,8 @@ bool write_model(const std::string &path)
 	w.u32(a + "attention.key_length_swa", kHd);
 	w.u32(a + "attention.value_length_swa", kHd);
 	w.u32(a + "loop.count", kPasses);
-	w.u32(a + "loop.start", kLoopStart);
-	w.u32(a + "loop.end", kLoopEnd);
+	w.u32(a + "loop.start", g.loop_start);
+	w.u32(a + "loop.end", g.loop_end);
 	w.u32(a + "loop.gate_rank", kRank);
 	w.boolean(a + "loop.varying", false);
 	w.u32(a + "vocab_size", kVocabPad);
@@ -375,7 +384,7 @@ bool write_model(const std::string &path)
 	w.u32(a + "rope.dimension_count", 0u);
 	w.u32(a + "attention.sliding_window", kWindow);
 	std::vector<bool> pattern;
-	for (uint32_t l = 0u; l < kLayers; l++)
+	for (uint32_t l = 0u; l < g.layers; l++)
 		pattern.push_back(is_swa_layer(l));
 	w.bool_arr(a + "attention.sliding_window_pattern", pattern);
 	w.u32(a + "shortconv.l_cache", kConv);
@@ -403,7 +412,7 @@ bool write_model(const std::string &path)
 	w.tensor("output.weight", {kD, kVocabPad}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kVocabPad)));
 	w.tensor("output_norm.weight", {kD}, kTypeF32, f32s(kD, 1.0f));
 	w.tensor("output_res_query.weight", {kD}, kTypeF32, f32s(kD, 0.1f));
-	for (uint32_t l = 0u; l < kLayers; l++) {
+	for (uint32_t l = 0u; l < g.layers; l++) {
 		const std::string b = "blk." + std::to_string(l) + ".";
 		const bool swa = is_swa_layer(l);
 		const uint32_t ext = swa ? kWindow : kExtent;
@@ -453,7 +462,7 @@ bool write_model(const std::string &path)
 			w.tensor(b + "ffn_down_exps.weight", {kFf, kD, kExperts}, kTypeQ8_0,
 				 raw_bytes(q8_bytes(static_cast<size_t>(kFf) * kD * kExperts)));
 		}
-		if (l >= kLoopStart && l < kLoopEnd) {
+		if (l >= g.loop_start && l < g.loop_end) {
 			w.tensor(b + "loop_msg_query.weight", {kD, 4u}, kTypeF32, f32s(kD * 4u, 0.1f));
 			for (const char *c : {"q", "k", "v", "ffn"}) {
 				const std::string cb = b + "loop_" + c + "_ctrl_";
@@ -471,9 +480,9 @@ struct Model {
 	std::unique_ptr<ModelStore> store;
 	ModelConfig                 cfg;
 
-	bool open()
+	bool open(const Geo &g = kGeoDefault)
 	{
-		if (!write_model(file.path))
+		if (!write_model(file.path, g))
 			return false;
 		std::string err;
 		if (open_model_store(file.path, store, &err) != 0)
@@ -502,15 +511,15 @@ std::vector<int32_t> tokens(uint32_t n, uint32_t first = 3u)
 }
 
 /* Layer of every visit, in schedule order: prelude, core x passes, coda. */
-std::vector<uint32_t> visit_layers()
+std::vector<uint32_t> visit_layers(const Geo &g = kGeoDefault)
 {
 	std::vector<uint32_t> v;
-	for (uint32_t l = 0u; l < kLoopStart; l++)
+	for (uint32_t l = 0u; l < g.loop_start; l++)
 		v.push_back(l);
 	for (uint32_t p = 0u; p < kPasses; p++)
-		for (uint32_t l = kLoopStart; l < kLoopEnd; l++)
+		for (uint32_t l = g.loop_start; l < g.loop_end; l++)
 			v.push_back(l);
-	for (uint32_t l = kLoopEnd; l < kLayers; l++)
+	for (uint32_t l = g.loop_end; l < g.layers; l++)
 		v.push_back(l);
 	return v;
 }
@@ -532,17 +541,22 @@ std::unique_ptr<ComputeBackend> make_backend()
 	return create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path);
 }
 
-/* A loaded backend with `slots` state arenas. */
-std::unique_ptr<ComputeBackend> make_ready(uint32_t slots)
+/* A loaded backend with `slots` state arenas over a synthetic checkpoint. */
+std::unique_ptr<ComputeBackend> make_ready_for(const Model &m, uint32_t slots)
 {
 	auto be = make_backend();
 	if (!be)
 		return nullptr;
-	if (be->load_model(*g_env->model.store, g_env->model.cfg, 0u, g_env->model.cfg.n_layers, true,
-			   true) != 0 ||
+	if (be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) != 0 ||
 	    be->alloc_state_paged(kv_cfg(slots)) != 0)
 		return nullptr;
 	return be;
+}
+
+/* A loaded backend over the default checkpoint. */
+std::unique_ptr<ComputeBackend> make_ready(uint32_t slots)
+{
+	return make_ready_for(g_env->model, slots);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -591,7 +605,7 @@ void test_load_failures()
 		CHECK_EQ(st()->module_load_count, 1);
 		CHECK_EQ(st()->last_stream_flags, 0x01u);
 		CHECK_EQ(st()->last_event_flags, 0x02u);
-		CHECK_EQ(st()->active_allocs, 1); /* the null-argument placeholder buffer */
+		CHECK_EQ(st()->active_allocs, 2); /* the null-argument placeholder and the EXL3 registry scratch */
 	}
 	CHECK_EQ(st()->module_unload_count, 1);
 	CHECK_EQ(st()->active_allocs, 0);
@@ -807,6 +821,156 @@ void test_sync_failure_on_regrowth()
 /* 3. Launch structure of a forward                                            */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Launch wiring of one decode token, derived by hand from the visit schedule: the block states every depth
+ * and message mix reads, the residual-stream slot every block push writes, how the kernels of a visit feed
+ * one another and the epsilon of every norm class.
+ */
+struct Wiring {
+	std::string           mix_kind;  /* F: FFN depth mix, A: attention depth mix, M: message mix, X: final head mix */
+	std::vector<uint32_t> mix_nb;    /* block states every mix reads (a[2]) */
+	std::vector<uint32_t> mix_nq;    /* queries every mix produces (a[8]) */
+	std::vector<uint32_t> push_slot; /* residual-stream slot every block push writes */
+};
+
+/* Layers 0..5, blocks of 2, core [2, 4) x 3 passes: one core block, so the loop bank is empty. */
+Wiring default_wiring()
+{
+	return {"FAFAFAF" "MAFMAFMAFMAF" "AFAF" "X",
+		{1, 1, 1, 1, 2, 2, 2, 0, 1, 2, 0, 2, 2, 0, 1, 2, 0, 2, 2, 2, 3, 3, 3, 3},
+		{1, 3, 1, 1, 1, 3, 1, 4, 1, 1, 4, 3, 1, 4, 1, 1, 4, 3, 1, 1, 1, 3, 1, 1},
+		{0, 1, 1, 1, 2}};
+}
+
+/* Layers 0..7, blocks of 2, core [2, 6) x 3 passes: two core blocks, so one block sits in the loop bank. */
+Wiring two_block_wiring()
+{
+	return {"FAFAFAFAFAF" "MAFMAFMAFMAF" "MAFMAFMAFMAF" "AFAF" "X",
+		{1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 1, 1, 2, 1, 2, 2, 1, 2, 3, 1, 3, 3, 1, 1, 2, 1, 2, 2, 1, 2, 3, 1, 3, 3,
+		 3, 4, 4, 4, 4},
+		{1, 3, 1, 1, 1, 3, 1, 1, 1, 3, 1, 4, 1, 1, 4, 3, 1, 4, 1, 1, 4, 3, 1, 4, 1, 1, 4, 3, 1, 4, 1, 1, 4, 3, 1,
+		 1, 1, 3, 1, 1},
+		{0, 1, 2, 1, 2, 1, 2, 3}};
+}
+
+void check_wiring(const Geo &g, const std::vector<Launch> &all, const Wiring &want)
+{
+	const auto               layers = visit_layers(g);
+	const unsigned long long stride = static_cast<unsigned long long>(kScratchGrainRows) * kD; /* elements per block slot */
+	const float              mix_eps = 1e-6f; /* depth mixes, block pushes and controller gates */
+
+	const auto mix = by_name(all, "ink2_mix");
+	CHECK(!mix.empty());
+	CHECK_EQ(mix.size(), want.mix_kind.size());
+	CHECK_EQ(want.mix_nb.size(), want.mix_kind.size());
+	CHECK_EQ(want.mix_nq.size(), want.mix_kind.size());
+	for (size_t i = 0u; i < mix.size(); i++) {
+		const Launch &m    = *mix[i];
+		const bool    wide = want.mix_kind[i] == 'A' || want.mix_kind[i] == 'M';
+		CHECK_EQ(m.a[1], stride);
+		CHECK_EQ(m.a[2], want.mix_nb[i]);
+		CHECK_EQ(m.a[6], wide ? stride : 0ull);
+		CHECK_EQ(m.a[7], 1u);
+		CHECK_EQ(m.a[8], want.mix_nq[i]);
+		CHECK_EQ(m.a[9], kD);
+		CHECK(m.f(10) == mix_eps);
+	}
+
+	/* Block pushes are unweighted, use the mix epsilon and write consecutive residual-stream slots; every
+	 * weighted norm (embedding, attention / FFN inputs, output) uses the model's rms_eps. */
+	const unsigned long long blocks_base = mix[0]->a[0];
+	std::vector<uint32_t>    pushes;
+	for (const Launch *r : by_name(all, "ink2_rmsnorm")) {
+		if (r->a[1] == 0u) {
+			CHECK(r->f(5) == mix_eps);
+			CHECK_EQ((r->a[2] - blocks_base) % (stride * 4u), 0u);
+			pushes.push_back(static_cast<uint32_t>((r->a[2] - blocks_base) / (stride * 4u)));
+		} else {
+			CHECK(r->f(5) == kFixtureRmsEps);
+		}
+	}
+	CHECK(pushes == want.push_slot);
+
+	/* Message mixes read one bank and write one message buffer; the controllers read slot (i % 4) of it. */
+	const Launch *first_msg = nullptr;
+	for (size_t i = 0u; i < mix.size(); i++) {
+		if (want.mix_kind[i] != 'M')
+			continue;
+		if (!first_msg)
+			first_msg = mix[i];
+		CHECK_EQ(mix[i]->a[0], first_msg->a[0]); /* previous-pass block bank */
+		CHECK_EQ(mix[i]->a[3], first_msg->a[3]); /* previous-pass output stream */
+		CHECK_EQ(mix[i]->a[5], first_msg->a[5]); /* message buffers */
+	}
+	CHECK(first_msg != nullptr);
+	CHECK(first_msg->a[0] != blocks_base);
+	const auto cc = by_name(all, "ink2_ctrl_concat");
+	const auto ca = by_name(all, "ink2_ctrl_apply");
+	CHECK_EQ(cc.size(), ca.size());
+	CHECK(!cc.empty());
+	for (size_t i = 0u; i < cc.size(); i++) {
+		CHECK(cc[i]->f(5) == mix_eps);
+		CHECK_EQ(cc[i]->a[0], ca[i]->a[0]);
+		CHECK_EQ(cc[i]->a[1], ca[i]->a[1]);
+		CHECK_EQ(ca[i]->a[5], kD);
+		const unsigned long long off = ca[i]->a[1] - first_msg->a[5];
+		CHECK_EQ(off % (stride * 4u), 0u);
+		CHECK_EQ(off / (stride * 4u), i % 4u);
+		CHECK_EQ(ca[i]->a[0] == ca[i]->a[4], i % 4u == 3u); /* only the FFN controller updates its input in place */
+	}
+
+	/* Producer -> consumer pointers inside every visit. */
+	const auto prep = by_name(all, "ink2_qkrv_prep");
+	const auto att  = by_name(all, "ink2_attention");
+	const auto com  = by_name(all, "ink2_kv_commit");
+	const auto cv   = by_name(all, "ink2_conv");
+	const auto mrg  = by_name(all, "ink2_residual_merge");
+	const auto rt   = by_name(all, "ink2_router");
+	std::vector<const Launch *> situ, down;
+	for (const Launch &l : all) {
+		if (l.name.compare(0u, 17u, "moe_gate_up_situ_") == 0)
+			situ.push_back(&l);
+		else if (l.name.compare(0u, 25u, "moe_down_weighted_reduce_") == 0)
+			down.push_back(&l);
+	}
+	const size_t nv = layers.size();
+	CHECK_EQ(prep.size(), nv);
+	CHECK_EQ(att.size(), nv);
+	CHECK_EQ(com.size(), nv);
+	CHECK_EQ(rt.size(), nv);
+	CHECK_EQ(situ.size(), nv);
+	CHECK_EQ(down.size(), nv);
+	CHECK_EQ(cv.size(), 4u * nv);
+	CHECK_EQ(mrg.size(), 2u * nv);
+	for (size_t v = 0u; v < nv; v++) {
+		const Launch &p = *prep[v], &a = *att[v], &c = *com[v], &r = *rt[v], &s = *situ[v], &d = *down[v];
+		CHECK(p.f(15) == 0.1f);  /* log-scale alpha */
+		CHECK(p.f(16) == 3.0f);  /* qk clip */
+		CHECK(p.f(17) == 1.5f);  /* relative clip */
+		CHECK(p.f(18) == kFixtureRmsEps);
+		CHECK_EQ(cv[4u * v + 0u]->a[4], p.a[2]); /* K enters the prep after its short convolution */
+		CHECK_EQ(cv[4u * v + 1u]->a[4], p.a[3]); /* so does V */
+		CHECK_EQ(p.a[0], a.a[0]);                /* clipped / scaled queries and relative states */
+		CHECK_EQ(p.a[1], a.a[1]);
+		CHECK_EQ(p.a[6], a.a[4]);                /* F16 chunk K / V feed the attention ... */
+		CHECK_EQ(p.a[7], a.a[5]);
+		CHECK_EQ(a.a[4], c.a[0]);                /* ... and the commit */
+		CHECK_EQ(a.a[5], c.a[1]);
+		CHECK_EQ(r.a[3], s.a[2]);                /* routed ids and weights reach the SiTU and down kernels */
+		CHECK_EQ(s.a[2], d.a[2]);
+		CHECK_EQ(r.a[4], d.a[3]);
+		CHECK_EQ(s.a[4], d.a[0]);                /* activations */
+		CHECK_EQ(d.a[4], cv[4u * v + 3u]->a[0]); /* MoE output -> FFN post-convolution */
+		CHECK_EQ(cv[4u * v + 2u]->a[4], mrg[2u * v]->a[1]);
+		CHECK_EQ(cv[4u * v + 3u]->a[4], mrg[2u * v + 1u]->a[1]);
+		CHECK_EQ(mrg[2u * v]->a[0], mrg[0]->a[0]); /* every merge updates the same residual stream */
+		CHECK_EQ(mrg[2u * v + 1u]->a[0], mrg[0]->a[0]);
+		CHECK_EQ(mrg[2u * v]->a[2], kD);
+		CHECK_EQ(mrg[2u * v]->a[3], layers[v] % kBlock == 0u ? 1u : 0u); /* the first layer of a block replaces */
+		CHECK_EQ(mrg[2u * v + 1u]->a[3], 0u);
+	}
+}
+
 void test_decode_launches()
 {
 	g_mock.reset_state();
@@ -814,12 +978,14 @@ void test_decode_launches()
 	CHECK(be != nullptr);
 	CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0);
 	const mock_hip_state *s = st();
-	const uint32_t rms_bits = [] { const float e = 1e-6f; uint32_t b; std::memcpy(&b, &e, 4u); return b; }();
 
 	const int32_t tok = 11;
 	st()->launch_log_count = 0;
 	CHECK(be->embed_tokens(&tok, 1u) == 0);
+	const int copies = st()->memcpy_count;
 	CHECK(be->run_layer_range_slot(0u, kLayers, 1u, 0u, 1u) == 0);
+	/* prelude stream + 2 passes x (previous-pass output + stream restore); the bank holds no blocks */
+	CHECK_EQ(st()->memcpy_count - copies, 5);
 	std::vector<float> logits(kVocab, 0.0f);
 	CHECK(be->final_norm_and_lm_head(1u, true, logits.data()) == 0);
 	CHECK_EQ(s->pending_async_ops, 0); /* the logits copy is synchronized before returning */
@@ -936,11 +1102,189 @@ void test_decode_launches()
 		}
 	}
 
-	/* The embedding norm and every unweighted block push use the contract epsilons. */
-	const auto rn = by_name(all, "ink2_rmsnorm");
-	CHECK(!rn.empty());
-	CHECK_EQ(rn.front()->a[5], rms_bits);
+	/* Epsilons, depth-mix / message nb sequence, block-push slots and producer -> consumer pointers. */
+	check_wiring(kGeoDefault, all, default_wiring());
 	std::printf("  [PASS] decode forward: %zu launches, per-visit arguments and geometry\n", all.size());
+}
+
+/*
+ * A core spanning two attention-residual blocks: the loop bank holds one block, so the bank copy and the
+ * message mixes over a non-empty bank execute.
+ */
+void test_two_block_core_launches()
+{
+	Model m;
+	CHECK(m.open(kGeoTwoBlock));
+	CHECK_EQ(m.cfg.n_layers, kGeoTwoBlock.layers);
+	g_mock.reset_state();
+	auto be = make_ready_for(m, 1u);
+	CHECK(be != nullptr);
+	CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0);
+	const mock_hip_state *s = st();
+
+	const int32_t tok = 11;
+	st()->launch_log_count = 0;
+	CHECK(be->embed_tokens(&tok, 1u) == 0);
+	const int copies = s->memcpy_count;
+	CHECK(be->run_layer_range_slot(0u, kGeoTwoBlock.layers, 0u, 0u, 1u) == 0);
+	/* prelude stream + 2 passes x (1 bank block + previous-pass output + stream restore) */
+	CHECK_EQ(s->memcpy_count - copies, 7);
+	std::vector<float> logits(kVocab, 0.0f);
+	CHECK(be->final_norm_and_lm_head(1u, true, logits.data()) == 0);
+	const auto all = launches();
+	check_wiring(kGeoTwoBlock, all, two_block_wiring());
+
+	/* The bank receives the blocks pushed after the first core block (slot 2 here), nothing else. */
+	const auto   mix = by_name(all, "ink2_mix");
+	const Launch *msg = nullptr;
+	for (const Launch *l : mix) {
+		if (l->a[8] == 4u) {
+			msg = l;
+			break;
+		}
+	}
+	CHECK(msg != nullptr);
+	auto *blocks   = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(mix[0]->a[0]));
+	auto *bank     = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(msg->a[0]));
+	auto *bank_out = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(msg->a[3]));
+	auto *x        = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(by_name(all, "ink2_residual_merge")[0]->a[0]));
+	const size_t row_bytes  = static_cast<size_t>(kD) * 4u;
+	const size_t slot_bytes = static_cast<size_t>(kScratchGrainRows) * kD * 4u;
+	for (unsigned k = 1u; k <= 3u; k++)
+		std::memset(blocks + k * slot_bytes, static_cast<int>(0x10u + k), row_bytes);
+	std::memset(bank, 0xEE, row_bytes);
+	std::memset(bank_out, 0xDD, row_bytes);
+	std::memset(x, 0x77, row_bytes);
+	CHECK(be->embed_tokens(&tok, 1u) == 0); /* no kernel runs under the mock: only the copies move data */
+	CHECK(be->run_layer_range_slot(0u, kGeoTwoBlock.layers, 0u, 0u, 1u) == 0);
+	for (size_t i = 0u; i < row_bytes; i++) {
+		CHECK_EQ(bank[i], 0x12);     /* block slot nb_prelude + 1 + 0 */
+		CHECK_EQ(bank_out[i], 0x77); /* the stream at the end of the previous pass */
+	}
+	be.reset();
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+	std::printf("  [PASS] two-block core: bank copy, message mixes over a non-empty bank, block-push slots\n");
+}
+
+/* A weight-format handler that keeps one shared device table for the backend's lifetime (ADR 0002 section 7). */
+struct TableHandler {
+	void *table  = nullptr;
+	int   loads  = 0;
+	int   resets = 0;
+};
+
+HipQuantOps table_handler_ops()
+{
+	HipQuantOps ops{};
+	ops.format         = static_cast<WeightFormat>(97u);
+	ops.name           = "table_handler";
+	ops.load_functions = [](void *state, void *, HipQuantGetFn, const HipQuantDeviceOps *dev_ops) -> int {
+		auto *h = static_cast<TableHandler *>(state);
+		if (!dev_ops || !dev_ops->alloc_upload)
+			return -EINVAL;
+		uint8_t host[64];
+		for (size_t i = 0u; i < sizeof(host); i++)
+			host[i] = static_cast<uint8_t>(0xA0u + i);
+		void     *dev = nullptr;
+		const int rc  = dev_ops->alloc_upload(dev_ops->ctx, host, sizeof(host), dev);
+		if (rc != 0)
+			return rc;
+		h->table = dev;
+		h->loads++;
+		return 0;
+	};
+	ops.reset = [](void *state, const HipQuantDeviceOps *dev_ops) {
+		auto *h = static_cast<TableHandler *>(state);
+		h->resets++;
+		if (h->table && dev_ops && dev_ops->free_dev) {
+			dev_ops->free_dev(dev_ops->ctx, h->table);
+			dev_ops->free_dev(dev_ops->ctx, h->table); /* a repeated free must be ignored, never a second hipFree */
+			h->table = nullptr;
+		}
+	};
+	ops.validate_bundle = [](const WeightBundle &, uint32_t, uint32_t, bool) -> int { return 0; };
+	ops.launch_embed    = [](const void *, const HipQuantLaunchCtx &, const HipWeight &, void *, void *,
+				 uint32_t, uint32_t, int32_t) -> int { return 0; };
+	ops.launch_matmul   = [](const void *, const HipQuantLaunchCtx &, void *, uint32_t, const HipWeight &,
+				 void *, void *) -> int { return 0; };
+	ops.launch_moe_gate_up = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+				    const HipExpertWeight &, bool, void *, void *, uint32_t, uint32_t, uint32_t,
+				    uint32_t, uint32_t, uint32_t) -> int { return 0; };
+	ops.launch_moe_down = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &, void *,
+				 void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) -> int {
+		return 0;
+	};
+	return ops;
+}
+
+/*
+ * Device tables a handler allocates in load_functions belong to the registry, not to the weights: a model
+ * reload must not free them, teardown frees them exactly once (reset() before the pool), and a failed
+ * creation after they were allocated releases them.
+ */
+void test_registry_tables_isolated_from_model_reload()
+{
+	g_mock.reset_state();
+	TableHandler h;
+	HipQuantOps  ops = table_handler_ops();
+	{
+		auto be = create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path, &ops, &h);
+		CHECK(be != nullptr);
+		CHECK_EQ(h.loads, 1);
+		CHECK(h.table != nullptr);
+		CHECK_EQ(st()->active_allocs, 3); /* the placeholder, the EXL3 registry scratch and the handler's table */
+
+		const Model &m = g_env->model;
+		CHECK(be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) == 0);
+		void     *table = h.table;
+		const int live  = st()->active_allocs;
+		/* A reload releases the weights only; ASan flags a freed table in the reads below. */
+		CHECK(be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) == 0);
+		CHECK(h.table == table);
+		CHECK_EQ(h.resets, 1); /* only the registry's own load-time reset: load_model never resets handlers */
+		CHECK_EQ(st()->active_allocs, live);
+		const auto *bytes = static_cast<const uint8_t *>(table);
+		CHECK_EQ(bytes[0], 0xA0u);
+		CHECK_EQ(bytes[63], 0xA0u + 63u);
+		CHECK(be->alloc_state_paged(kv_cfg(1u)) == 0);
+		const auto ids = tokens(2u);
+		CHECK(be->embed_tokens(ids.data(), 2u) == 0);
+		CHECK(be->run_layer_range_slot(0u, m.cfg.n_layers, 0u, 0u, 2u) == 0);
+	}
+	CHECK(h.table == nullptr);
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->free_while_async_pending, 0);
+
+	/* A failure after the table was allocated (the last kernel lookup) releases it once. */
+	g_mock.reset_state();
+	TableHandler counted;
+	int          lookups = 0;
+	{
+		auto be = create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path, &ops, &counted);
+		CHECK(be != nullptr);
+		lookups = st()->get_fn_calls;
+	}
+	CHECK(lookups > 0);
+	CHECK_EQ(st()->active_allocs, 0);
+	g_mock.reset_state();
+	TableHandler failed;
+	st()->fail_get_fn_index = lookups - 1;
+	CHECK(create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path, &ops, &failed) == nullptr);
+	CHECK_EQ(failed.loads, 1);
+	CHECK(failed.table == nullptr);
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->module_unload_count, st()->module_load_count);
+
+	/* A handler for an already registered format is rejected before anything is loaded. */
+	g_mock.reset_state();
+	HipQuantOps  dup = ops;
+	TableHandler unused;
+	dup.format = WeightFormat::GgmlBlock;
+	CHECK(create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path, &dup, &unused) == nullptr);
+	CHECK_EQ(unused.loads, 0);
+	CHECK_EQ(st()->active_allocs, 0);
+	std::printf("  [PASS] handler device tables survive model reloads and are released exactly once\n");
 }
 
 void test_prefill_and_batched_launches()
@@ -1046,7 +1390,7 @@ void test_rejections()
 	ModelConfig other = m.cfg;
 	other.arch = ArchKind::Llama;
 	CHECK(be->load_model(*m.store, other, 0u, kLayers, true, true) == -EINVAL);
-	CHECK_EQ(st()->malloc_count, 1); /* only the base buffer: every rejection precedes any upload */
+	CHECK_EQ(st()->malloc_count, 2); /* placeholder + EXL3 registry scratch: every rejection precedes any upload */
 
 	/* Dimensions outside the kernel bounds are rejected before any weight is read. */
 	ModelConfig big_head = m.cfg;
@@ -1059,7 +1403,7 @@ void test_rejections()
 	ModelConfig many_experts = m.cfg;
 	many_experts.n_experts = 1024u;
 	CHECK(be->load_model(*m.store, many_experts, 0u, kLayers, true, true) == -ENOTSUP);
-	CHECK_EQ(st()->malloc_count, 1);
+	CHECK_EQ(st()->malloc_count, 2);
 
 	CHECK(be->load_model(*m.store, m.cfg, 0u, kLayers, true, true) == 0);
 	KvPoolConfig kv = kv_cfg(2u);
@@ -1509,6 +1853,8 @@ int main(int argc, char **argv)
 	test_allocation_rollback();
 	test_sync_failure_on_regrowth();
 	test_decode_launches();
+	test_two_block_core_launches();
+	test_registry_tables_isolated_from_model_reload();
 	test_prefill_and_batched_launches();
 	test_rejections();
 	test_nvfp4_and_situ_registry();

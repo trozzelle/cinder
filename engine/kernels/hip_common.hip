@@ -203,6 +203,25 @@ __device__ __forceinline__ float wave32_max(float v)
 	return v;
 }
 
+/*
+ * Wave32 (value, index) argmax with a lowest-index tie-break: every lane passes its candidate and every
+ * lane receives the wave's winner (butterfly over __shfl_xor). For finite keys the comparator is
+ * associative, so the winner is the first maximum of an ascending-index scan. All 32 lanes must call it
+ * together.
+ */
+__device__ __forceinline__ void wave32_argmax_lowidx(float &v, uint32_t &idx)
+{
+#pragma unroll
+	for (int mask = 16; mask > 0; mask >>= 1) {
+		const float    ov = __shfl_xor(v, mask, 32);
+		const uint32_t oi = __shfl_xor(idx, mask, 32);
+		if (ov > v || (ov == v && oi < idx)) {
+			v   = ov;
+			idx = oi;
+		}
+	}
+}
+
 /* Wave32 exchange with lane (lane ^ lane_mask): every one of the 32 lanes must participate */
 __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 {
