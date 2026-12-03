@@ -214,7 +214,10 @@ kernel void deltanet_chunk_wy_prep(device const float          *qkv_conv    [[bu
 		return;
 
 	const uint  L        = min(DN_CHUNK_C, p.n_tokens - t0);
-	const uint  kh       = (p.k_heads > 0u) ? (vh % p.k_heads) : 0u;
+	const uint  kh_rep   = (p.k_heads > 0u && p.v_heads >= p.k_heads) ? (p.v_heads / p.k_heads) : 1u;
+	const uint  kh       = (p.k_heads > 0u)
+		? ((p.v_head_interleaved != 0u) ? ((vh / kh_rep) % p.k_heads) : (vh % p.k_heads))
+		: 0u;
 	const uint  k_dim    = p.k_dim;
 	const uint  v_dim    = p.v_dim;
 	const ulong qk_total = ulong(p.k_heads) * ulong(k_dim);

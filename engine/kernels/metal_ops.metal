@@ -961,7 +961,10 @@ inline void deltanet_recurrence_step(device const float      *qkv_conv,
 	threadgroup float *y_sh = tg_mem + 2u * p.k_dim;
 
 	const uint qk_total = p.k_heads * p.k_dim;
-	const uint kh       = (p.k_heads > 0u) ? (vh % p.k_heads) : 0u;
+	const uint kh_rep   = (p.k_heads > 0u && p.v_heads >= p.k_heads) ? (p.v_heads / p.k_heads) : 1u;
+	const uint kh       = (p.k_heads > 0u)
+		? ((p.v_head_interleaved != 0u) ? ((vh / kh_rep) % p.k_heads) : (vh % p.k_heads))
+		: 0u;
 	const float q_scale = rsqrt(float(p.k_dim));
 	const uint k_dim4   = p.k_dim & ~3u;
 

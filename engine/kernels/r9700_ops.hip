@@ -1252,7 +1252,8 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const
 						    uint32_t     gate_sigmoid,
 						    uint32_t     record_history,
 						    uint32_t     max_hist_slots,
-						    uint32_t     hist_slot_offset)
+						    uint32_t     hist_slot_offset,
+						    uint32_t     v_head_interleaved)
 {
 	const uint32_t vh = blockIdx.x;
 	if (vh >= v_heads)
@@ -1267,7 +1268,10 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm(const
 	__shared__ float sh_red1[32];
 
 	const uint32_t qk_total    = k_heads * k_dim;
-	const uint32_t kh          = (k_heads > 0u) ? (vh % k_heads) : 0u;
+	const uint32_t kh_rep      = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+	const uint32_t kh          = (k_heads > 0u)
+		? ((v_head_interleaved != 0u) ? ((vh / kh_rep) % k_heads) : (vh % k_heads))
+		: 0u;
 	const float    q_scale     = rsqrtf(static_cast<float>(k_dim));
 	const uint64_t head_s_size = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim);
 	const uint64_t s_base      = static_cast<uint64_t>(vh) * head_s_size;
@@ -1306,7 +1310,8 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm_batch
 							    uint32_t        k_dim,
 							    uint32_t        v_dim,
 							    float           rms_eps,
-							    uint32_t        gate_sigmoid)
+							    uint32_t        gate_sigmoid,
+							    uint32_t        v_head_interleaved)
 {
 	const uint32_t vh = blockIdx.x;
 	const uint32_t t  = blockIdx.y;
@@ -1322,7 +1327,10 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_recurrence_norm_batch
 	__shared__ float sh_red1[32];
 
 	const uint32_t qk_total    = k_heads * k_dim;
-	const uint32_t kh          = (k_heads > 0u) ? (vh % k_heads) : 0u;
+	const uint32_t kh_rep      = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+	const uint32_t kh          = (k_heads > 0u)
+		? ((v_head_interleaved != 0u) ? ((vh / kh_rep) % k_heads) : (vh % k_heads))
+		: 0u;
 	const float    q_scale     = rsqrtf(static_cast<float>(k_dim));
 	const uint64_t head_s_size = static_cast<uint64_t>(k_dim) * static_cast<uint64_t>(v_dim);
 	const uint64_t slot_s_size = static_cast<uint64_t>(v_heads) * head_s_size;

@@ -57,7 +57,8 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_chunk_wy_prep(
 	uint32_t     v_heads,
 	uint32_t     k_dim,
 	uint32_t     v_dim,
-	uint32_t     n_chunks)
+	uint32_t     n_chunks,
+	uint32_t     v_head_interleaved)
 {
 	const uint32_t vh = blockIdx.x;
 	const uint32_t c  = blockIdx.y;
@@ -79,7 +80,10 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_chunk_wy_prep(
 	const uint32_t tid           = threadIdx.x;
 	const uint32_t warp          = tid >> 5;
 	const uint32_t lane          = tid & 31u;
-	const uint32_t kh            = (k_heads > 0u) ? (vh % k_heads) : 0u;
+	const uint32_t kh_rep        = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+	const uint32_t kh            = (k_heads > 0u)
+		? ((v_head_interleaved != 0u) ? ((vh / kh_rep) % k_heads) : (vh % k_heads))
+		: 0u;
 	const uint64_t qk_total      = static_cast<uint64_t>(k_heads) * k_dim;
 	const uint64_t head_tok_base = static_cast<uint64_t>(vh) * n_tokens;
 	const float    q_scale       = rsqrtf(static_cast<float>(k_dim));

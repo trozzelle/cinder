@@ -289,6 +289,7 @@ struct ModelConfig {
 	uint32_t ssm_qkv_dim      = 0; /* 2 * key_heads * key_dim + val_heads * val_dim */
 	uint32_t ssm_inner_dim    = 0; /* val_heads * val_dim */
 	bool     ssm_gate_sigmoid = false; /* true for qwen4exp (sigmoid(z)), false for qwen35 (silu(z)) */
+	bool     ssm_v_head_interleaved = false; /* false: GGUF tiled (vh % k_heads); true: HF safetensors (vh / (v_heads / k_heads)) */
 
 	/* MoE fields (qwen35moe / qwen4exp) */
 	uint32_t n_experts            = 0;

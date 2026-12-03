@@ -3211,7 +3211,10 @@ private:
 
 			/* 4. Per-head Gated DeltaNet recurrent update + gated RMSNorm */
 			for (uint32_t vh = 0; vh < v_heads; vh++) {
-				const uint32_t kh = (k_heads > 0u) ? (vh % k_heads) : 0u;
+				const uint32_t kh_rep = (k_heads > 0u && v_heads >= k_heads) ? (v_heads / k_heads) : 1u;
+				const uint32_t kh     = (k_heads > 0u)
+					? (cfg_.ssm_v_head_interleaved ? ((vh / kh_rep) % k_heads) : (vh % k_heads))
+					: 0u;
 				const float *qh   = q_ptr + static_cast<size_t>(kh) * k_dim;
 				const float *kh_p = k_ptr + static_cast<size_t>(kh) * k_dim;
 				const float *vh_p = v_ptr + static_cast<size_t>(vh) * v_dim;

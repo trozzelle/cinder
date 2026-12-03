@@ -635,6 +635,7 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 		cfg_.ssm_inner_dim = cfg_.ssm_val_heads * cfg_.ssm_val_dim;
 		cfg_.ssm_qkv_dim   = 2u * cfg_.ssm_key_heads * cfg_.ssm_key_dim + cfg_.ssm_inner_dim;
 		cfg_.ssm_gate_sigmoid = (cfg_.arch == ArchKind::Qwen4Exp);
+		cfg_.ssm_v_head_interleaved = true;
 
 		cfg_.layer_kinds.resize(cfg_.n_layers, LayerKind::FullAttention);
 		if (const JsonValue *lt = tc->find("layer_types");

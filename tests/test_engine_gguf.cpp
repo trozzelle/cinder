@@ -658,6 +658,7 @@ void test_qwen35_hybrid_config()
 	CHECK_EQ(cfg.ssm_val_dim, 16u);
 	CHECK_EQ(cfg.ssm_inner_dim, 64u);
 	CHECK_EQ(cfg.ssm_qkv_dim, 128u);
+	CHECK(!cfg.ssm_v_head_interleaved);
 	CHECK(gguf.find_tensor("blk.0.post_attention_norm.weight") != nullptr);
 
 	/* Also verify fallback inference when optional SSM metadata keys are omitted. */
