@@ -282,11 +282,11 @@ void test_schema_errors_and_builder_checks()
 {
 	struct E { const char *schema; int rc; };
 	const E cases[] = {
-		{R"({"type":"string","pattern":"^a"})", -ENOTSUP},
-		{R"({"type":"number","multipleOf":2})", -ENOTSUP},
+		{R"({"type":"string","pattern":"(a)\\1"})", -ENOTSUP},
+		{R"({"type":"number","multipleOf":10007})", -ENOTSUP},
 		{R"({"type":"array","uniqueItems":true})", -ENOTSUP},
-		{R"({"type":"number","minimum":0.5})", -ENOTSUP},
-		{R"({"type":"number","exclusiveMinimum":0})", -ENOTSUP},
+		{R"({"type":"number","minimum":1e16})", -ENOTSUP},
+		{R"({"type":"number","exclusiveMinimum":1e-13})", -ENOTSUP},
 		{R"({"$ref":"#/$defs/missing"})", -EINVAL},
 		{R"({"$ref":"https://example.com/s.json"})", -ENOTSUP},
 		{R"({"type":"wat"})", -EINVAL},
@@ -763,7 +763,7 @@ void test_tool_grammars()
 	      "auto + response_format allows a tool call or schema JSON");
 
 	std::vector<ToolFunction> badtools;
-	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string","pattern":"x"}}}}}])"),
+	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}}])"),
 			  badtools, &err) == 0, err);
 	ToolGrammarSpec bs;
 	bs.tools = &badtools;
@@ -2043,6 +2043,446 @@ void test_mask_latency_bench()
 	std::printf("[PASS] mask_latency_bench\n");
 }
 
+/* ---- PR B1: regex pattern, fractional number bounds, multipleOf -------- */
+
+void test_regex_patterns()
+{
+	int rc = 0;
+	std::string err;
+
+	/* 1. Anchored vs unanchored semantics (including newlines across unanchored matches). */
+	auto unanch = schema_grammar(R"({"type":"string","pattern":"foo"})");
+	CHECK(unanch != nullptr, "unanchored pattern compiles");
+	for (const char *s : {R"("foo")", R"("barfoobaz")", R"("line1\nfoo\nline2")", R"("\"foo\"")", R"("\\foo\\")"})
+		CHECK(exact_match(unanch, s), std::string("unanchored foo accepts ") + s);
+	for (const char *s : {R"("")", R"("fo")", R"("bar")", R"("FOO")"})
+		CHECK(!full_match(unanch, s), std::string("unanchored foo rejects ") + s);
+
+	auto anch = schema_grammar(R"({"type":"string","pattern":"^foo$"})");
+	CHECK(anch && exact_match(anch, R"("foo")") && !full_match(anch, R"("afoo")") &&
+		      !full_match(anch, R"("fooa")") && !full_match(anch, R"("")"),
+	      "anchored ^foo$");
+
+	auto start_only = schema_grammar(R"({"type":"string","pattern":"^foo"})");
+	CHECK(start_only && exact_match(start_only, R"("foo")") && exact_match(start_only, R"("foobar\nbaz")") &&
+		      !full_match(start_only, R"("xfoo")"),
+	      "start-anchored ^foo");
+
+	auto end_only = schema_grammar(R"({"type":"string","pattern":"bar$"})");
+	CHECK(end_only && exact_match(end_only, R"("bar")") && exact_match(end_only, R"("x\nbar")") &&
+		      exact_match(end_only, R"("barbar")") && !full_match(end_only, R"("barx")"),
+	      "end-anchored bar$");
+
+	auto alt_anch = schema_grammar(R"({"type":"string","pattern":"^foo|bar$"})");
+	CHECK(alt_anch && exact_match(alt_anch, R"("foox")") && exact_match(alt_anch, R"("xbar")") &&
+		      exact_match(alt_anch, R"("foo")") && exact_match(alt_anch, R"("bar")") &&
+		      !full_match(alt_anch, R"("xfoox")") && !full_match(alt_anch, R"("xbarx")"),
+	      "anchors inside alternation ^foo|bar$");
+
+	auto empty_anch = schema_grammar(R"({"type":"string","pattern":"^$"})");
+	CHECK(empty_anch && exact_match(empty_anch, R"("")") && !full_match(empty_anch, R"("a")"), "anchored empty ^$");
+
+	auto empty_unanch = schema_grammar(R"({"type":"string","pattern":""})");
+	CHECK(empty_unanch && exact_match(empty_unanch, R"("")") && exact_match(empty_unanch, R"("abc\n\"\\")"),
+	      "empty unanchored pattern matches any string");
+
+	/* 2. Dot (non-\n), character classes, negated classes, escapes, quantifiers, groups. */
+	auto dot = schema_grammar(R"({"type":"string","pattern":"^a.b$"})");
+	CHECK(dot && exact_match(dot, R"("axb")") && exact_match(dot, R"("a\"b")") && exact_match(dot, R"("a\\b")") &&
+		      exact_match(dot, R"("a\tb")") && exact_match(dot, R"("a\rb")") && exact_match(dot, R"("a\u0000b")") &&
+		      exact_match(dot, "\"a\xC3\xA9""b\"") && exact_match(dot, R"("a\u00e9b")") &&
+		      exact_match(dot, "\"a\xF0\x9F\x98\x80""b\"") &&
+		      !full_match(dot, R"("a\nb")") && !full_match(dot, R"("a\u000ab")") && !full_match(dot, R"("a\u000Ab")") &&
+		      !full_match(dot, R"("ab")") && !full_match(dot, R"("axxb")"),
+	      "dot matches any non-\\n char including JSON escapes and UTF-8, rejects \\n");
+
+	auto cls = schema_grammar(R"({"type":"string","pattern":"^[a-z0-9_-]+$"})");
+	CHECK(cls && exact_match(cls, R"("abc_09-z")") && !full_match(cls, R"("")") && !full_match(cls, R"("ABC")") &&
+		      !full_match(cls, R"("a b")"),
+	      "character class [a-z0-9_-]+");
+
+	auto neg_cls = schema_grammar(R"({"type":"string","pattern":"^[^0-9]+$"})");
+	CHECK(neg_cls && exact_match(neg_cls, R"("abc\n\t\"\\")") && exact_match(neg_cls, "\"\xC3\xA9\"") &&
+		      !full_match(neg_cls, R"("a1b")") && !full_match(neg_cls, R"("0")"),
+	      "negated class [^0-9]+");
+
+	auto shorthands = schema_grammar(R"({"type":"string","pattern":"^\\d+\\s+\\w+\\D\\W\\S$"})");
+	CHECK(shorthands && exact_match(shorthands, R"("42 \t\nab_1X!z")") &&
+		      !full_match(shorthands, R"("42 ab_10!z")") && !full_match(shorthands, R"("42 ab_1X! ")") &&
+		      !full_match(shorthands, R"("42 ab_1Xaz")"),
+	      "\\d/\\D/\\w/\\W/\\s/\\S shorthands");
+
+	auto quants = schema_grammar(R"({"type":"string","pattern":"^(?:ab){2,3}c?d*e+f{2}g{1,}$"})");
+	CHECK(quants && exact_match(quants, R"("ababefgg")") == false &&
+		      exact_match(quants, R"("ababeffg")") && exact_match(quants, R"("abababcdrdddeeeffggg")") == false &&
+		      exact_match(quants, R"("abababcdddeeeffggg")") && !full_match(quants, R"("abeffg")") &&
+		      !full_match(quants, R"("ababababeffg")") && !full_match(quants, R"("ababffg")") &&
+		      !full_match(quants, R"("ababeff")"),
+	      "grouping and quantifiers {m,n}, ?, *, +, {m}, {m,}");
+
+	auto lazy_q = schema_grammar(R"({"type":"string","pattern":"^a+?b{1,2}?c*?d??$"})");
+	CHECK(lazy_q && exact_match(lazy_q, R"("ab")") && exact_match(lazy_q, R"("aaabbcccd")") &&
+		      !full_match(lazy_q, R"("b")") && !full_match(lazy_q, R"("abbb")"),
+	      "lazy quantifiers accepted with exact language");
+
+	/* 3. JSON string escaping: quotes, backslashes, control chars, hex/unicode escapes. */
+	auto json_esc = schema_grammar(R"({"type":"string","pattern":"^a\"b\\\\c\\nd\\te\\rf\\x00g\\x1fh\\u00e9$"})");
+	CHECK(json_esc != nullptr, "json escape pattern compiles");
+	CHECK(exact_match(json_esc, R"("a\"b\\c\nd\te\rf\u0000g\u001fh\u00e9")"), "short and \\u escapes match");
+	CHECK(exact_match(json_esc, "\"a\\\"b\\\\c\\u000ad\\u0009e\\u000df\\u0000g\\u001Fh\xC3\xA9\""),
+	      "\\u00XX equivalents and raw UTF-8 match");
+	CHECK(!full_match(json_esc, "\"a\"b\\\\c\\nd\\te\\rf\\u0000g\\u001fh\\u00e9\""), "unescaped quote rejected");
+	CHECK(!full_match(json_esc, std::string("\"a\\\"b\\\\c\nd\\te\\rf\\u0000g\\u001fh\\u00e9\"")),
+	      "raw control newline rejected inside JSON string");
+
+	auto iso_date = schema_grammar(R"({"type":"string","pattern":"^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])$"})");
+	CHECK(iso_date && exact_match(iso_date, R"("2026-12-03")") && exact_match(iso_date, R"("1999-02-28")") &&
+		      !full_match(iso_date, R"("2026-00-10")") && !full_match(iso_date, R"("2026-13-01")") &&
+		      !full_match(iso_date, R"("2026-12-32")"),
+	      "ISO date regex");
+
+	/* 4. Raw-byte mode (json_string = false, reused by XML parameter schemas). */
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.json_string = false;
+		ro.anchored    = false;
+		uint32_t rule = 0u;
+		CHECK(compile_regex_rule(b, "^a\"b\\\\c\\nd\\u00e9$", ro, rule, &err) == 0, "raw regex compiles: " + err);
+		auto g = std::make_shared<Grammar>();
+		CHECK(b.finish(rule, *g, &err) == 0, err);
+		CHECK(exact_match(g, "a\"b\\c\nd\xC3\xA9"), "raw regex accepts unescaped quotes/backslash/newline/UTF-8");
+		CHECK(!full_match(g, "a\\\"b\\\\c\\nd\\u00e9"), "raw regex rejects JSON-escaped spelling");
+	}
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.json_string = false;
+		ro.anchored    = false;
+		uint32_t rule = 0u;
+		CHECK(compile_regex_rule(b, "bar", ro, rule, &err) == 0, "raw unanchored compiles: " + err);
+		auto g = std::make_shared<Grammar>();
+		CHECK(b.finish(rule, *g, &err) == 0, err);
+		CHECK(exact_match(g, "foo\nbar\nbaz") && !full_match(g, "foobaz"), "raw unanchored matches across newlines");
+	}
+
+	/* 5. pattern combined with minLength / maxLength, and type inference without explicit type. */
+	auto pat_len = schema_grammar(R"({"type":"string","pattern":"^[a-z]+$","minLength":2,"maxLength":4})");
+	CHECK(pat_len && exact_match(pat_len, R"("ab")") && exact_match(pat_len, R"("abcd")") &&
+		      !full_match(pat_len, R"("a")") && !full_match(pat_len, R"("abcde")") && !full_match(pat_len, R"("12")"),
+	      "pattern + minLength/maxLength");
+
+	auto unanch_len = schema_grammar(R"({"pattern":"foo","minLength":5,"maxLength":6})");
+	CHECK(unanch_len && exact_match(unanch_len, R"("xfooy")") && exact_match(unanch_len, R"("xxfooy")") &&
+		      !full_match(unanch_len, R"("foo")") && !full_match(unanch_len, R"("xfoo")") &&
+		      !full_match(unanch_len, R"("xxxfooy")"),
+	      "unanchored pattern + length bounds + inferred string type");
+
+	CHECK(schema_grammar(R"({"type":"string","pattern":"^abc$","maxLength":2})", &rc) == nullptr && rc == -EINVAL,
+	      "contradictory pattern + maxLength returns -EINVAL");
+
+	/* 6. Unsupported constructs -> explicit -ENOTSUP. */
+	for (const char *pat : {R"((a)\1)", R"((a)(b)\2)", R"((?=a)a)", R"((?!a)b)", R"((?<=a)b)", R"((?<!a)b)",
+				R"(\bfoo\b)", R"(\Bfoo)", R"((?i)abc)", R"(\p{L})"}) {
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = pat;
+		Grammar g;
+		std::string e;
+		const int r = build_json_schema_grammar(s, g, &e);
+		CHECK(r == -ENOTSUP && !e.empty(), std::string("unsupported regex ") + pat + " got " + std::to_string(r));
+	}
+
+	/* 7. Cap overflows -> explicit -E2BIG. */
+	for (const char *pat : {"a{257}", "a{1,300}", "a{200}b{200}c{200}", "^[ab]*a[ab]{8}$"}) {
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = pat;
+		Grammar g;
+		std::string e;
+		const int r = build_json_schema_grammar(s, g, &e);
+		CHECK(r == -E2BIG && !e.empty(), std::string("cap-overflow regex ") + pat + " got " + std::to_string(r) + " (" + e + ")");
+	}
+	CHECK(schema_grammar(R"({"type":"string","pattern":"[ab]*a[ab]{4}","minLength":1,"maxLength":50})", &rc) == nullptr &&
+		      rc == -E2BIG,
+	      "pattern + length product DFA cap returns -E2BIG");
+
+	/* 8. Syntax errors and unsatisfiable patterns -> -EINVAL. */
+	for (const char *pat : {"(abc", "abc)", "[abc", "[z-a]", "a{5,2}", "a**", "*abc", "^*", "abc\\", "\\x1", "\\u123",
+				"a^b", "a$b", "[]", "[\\d-a]"}) {
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = pat;
+		Grammar g;
+		std::string e;
+		const int r = build_json_schema_grammar(s, g, &e);
+		CHECK(r == -EINVAL && !e.empty(), std::string("invalid regex ") + pat + " got " + std::to_string(r));
+	}
+
+	/* Deep nesting fails safely on a 512 KiB stack. */
+	{
+		int deep_rc = 0;
+		run_on_small_stack([&]() {
+			JsonValue s = JsonValue::make_object();
+			s["type"]    = "string";
+			s["pattern"] = std::string(100, '(') + "a" + std::string(100, ')');
+			Grammar g;
+			std::string e;
+			deep_rc = build_json_schema_grammar(s, g, &e);
+		});
+		CHECK(deep_rc == -EINVAL, "deeply nested regex rejected without stack overflow");
+	}
+	std::printf("[PASS] regex_patterns\n");
+}
+
+void test_fractional_number_bounds()
+{
+	int rc = 0;
+	std::string err;
+
+	/* 1. Closed fractional range [0.25, 1.75]. */
+	auto r1 = schema_grammar(R"({"type":"number","minimum":0.25,"maximum":1.75})");
+	CHECK(r1 != nullptr, "number [0.25, 1.75] compiles");
+	for (const char *s : {"0.25", "0.250", "0.2500", "0.251", "0.3", "0.9999", "1", "1.0", "1.000", "1.7", "1.7499", "1.75", "1.750"})
+		CHECK(exact_match(r1, s), std::string("[0.25,1.75] accepts ") + s);
+	for (const char *s : {"0", "0.0", "0.2", "0.24", "0.249999", "1.750001", "1.76", "1.8", "2", "-0.25", "-1"})
+		CHECK(!full_match(r1, s), std::string("[0.25,1.75] rejects ") + s);
+
+	/* 2. Open unit interval (0.0, 1.0): trailing-zero equality violations MUST be rejected. */
+	auto r2 = schema_grammar(R"({"type":"number","exclusiveMinimum":0.0,"exclusiveMaximum":1.0})");
+	CHECK(r2 != nullptr, "number (0, 1) compiles");
+	for (const char *s : {"0.0001", "0.0000000000000001", "0.1", "0.5", "0.9", "0.9999", "0.9999999999999999"})
+		CHECK(exact_match(r2, s), std::string("(0,1) accepts ") + s);
+	for (const char *s : {"0", "0.0", "0.00", "0.000", "0.0000000000000000", "-0", "-0.0", "-0.000",
+			      "1", "1.0", "1.00", "1.000", "-0.1", "1.0001", "2"})
+		CHECK(!full_match(r2, s), std::string("(0,1) rejects ") + s);
+
+	/* 3. Tight open interval sharing integer prefix (0.25, 0.251). */
+	auto r3 = schema_grammar(R"({"type":"number","exclusiveMinimum":0.25,"exclusiveMaximum":0.251})");
+	CHECK(r3 != nullptr, "number (0.25, 0.251) compiles");
+	for (const char *s : {"0.2501", "0.2500001", "0.2505", "0.2509999"})
+		CHECK(exact_match(r3, s), std::string("(0.25,0.251) accepts ") + s);
+	for (const char *s : {"0.25", "0.250", "0.2500", "0.251", "0.2510", "0.2511", "0.2499", "0.26"})
+		CHECK(!full_match(r3, s), std::string("(0.25,0.251) rejects ") + s);
+
+	/* 4. Exact point interval [0.25, 0.25]. */
+	auto pt = schema_grammar(R"({"type":"number","minimum":0.25,"maximum":0.25})");
+	CHECK(pt && exact_match(pt, "0.25") && exact_match(pt, "0.250") && exact_match(pt, "0.25000") &&
+		      !full_match(pt, "0.2") && !full_match(pt, "0.249") && !full_match(pt, "0.2501"),
+	      "point fractional range [0.25, 0.25]");
+
+	/* 5. Negative ranges [-3.5, -1.25] and (-3.5, -1.25). */
+	auto neg_c = schema_grammar(R"({"type":"number","minimum":-3.5,"maximum":-1.25})");
+	CHECK(neg_c != nullptr, "number [-3.5, -1.25] compiles");
+	for (const char *s : {"-3.5", "-3.500", "-3.49", "-3", "-3.0", "-2.5", "-2", "-1.999", "-1.25", "-1.250"})
+		CHECK(exact_match(neg_c, s), std::string("[-3.5,-1.25] accepts ") + s);
+	for (const char *s : {"-3.5001", "-3.6", "-4", "-1.2499", "-1.2", "-1", "-0.5", "0", "1.25", "2"})
+		CHECK(!full_match(neg_c, s), std::string("[-3.5,-1.25] rejects ") + s);
+
+	auto neg_o = schema_grammar(R"({"type":"number","exclusiveMinimum":-3.5,"exclusiveMaximum":-1.25})");
+	CHECK(neg_o && exact_match(neg_o, "-3.4999") && exact_match(neg_o, "-1.2501") &&
+		      !full_match(neg_o, "-3.5") && !full_match(neg_o, "-3.500") &&
+		      !full_match(neg_o, "-1.25") && !full_match(neg_o, "-1.250"),
+	      "open negative range (-3.5, -1.25)");
+
+	/* 6. Cross-zero ranges [-0.5, 2.5] and (-0.5, 0.5). */
+	auto cz = schema_grammar(R"({"type":"number","minimum":-0.5,"maximum":2.5})");
+	CHECK(cz != nullptr, "cross-zero [-0.5, 2.5] compiles");
+	for (const char *s : {"-0.5", "-0.500", "-0.0001", "0", "0.0", "0.0001", "1.5", "2", "2.5", "2.50"})
+		CHECK(exact_match(cz, s), std::string("[-0.5,2.5] accepts ") + s);
+	for (const char *s : {"-0.5001", "-1", "-0", "-0.0", "2.5001", "3"})
+		CHECK(!full_match(cz, s), std::string("[-0.5,2.5] rejects ") + s);
+
+	/* 7. Draft-04 boolean exclusiveMinimum / exclusiveMaximum (standalone and via allOf). */
+	auto d4 = schema_grammar(R"({"type":"number","minimum":0.5,"exclusiveMinimum":true,"maximum":1.5,"exclusiveMaximum":true})");
+	CHECK(d4 && exact_match(d4, "0.5001") && exact_match(d4, "1.4999") &&
+		      !full_match(d4, "0.5") && !full_match(d4, "0.500") && !full_match(d4, "1.5") && !full_match(d4, "1.500"),
+	      "Draft-04 boolean exclusive bounds on number");
+
+	auto d4_all = schema_grammar(R"({"allOf":[{"type":"number","minimum":0.5,"exclusiveMinimum":true},{"maximum":1.25}]})");
+	CHECK(d4_all && exact_match(d4_all, "0.501") && exact_match(d4_all, "1.25") &&
+		      !full_match(d4_all, "0.5") && !full_match(d4_all, "1.251"),
+	      "Draft-04 exclusiveMinimum folded through allOf");
+
+	/* 8. One-sided bounds and 12-fractional-digit precision. */
+	auto pos_only = schema_grammar(R"({"type":"number","exclusiveMinimum":0})");
+	CHECK(pos_only && exact_match(pos_only, "0.00001") && exact_match(pos_only, "42") &&
+		      !full_match(pos_only, "0") && !full_match(pos_only, "0.000") && !full_match(pos_only, "-1"),
+	      "one-sided exclusiveMinimum: 0");
+
+	auto neg_only = schema_grammar(R"({"type":"number","exclusiveMaximum":0})");
+	CHECK(neg_only && exact_match(neg_only, "-0.00001") && exact_match(neg_only, "-42") &&
+		      !full_match(neg_only, "0") && !full_match(neg_only, "0.0") && !full_match(neg_only, "-0") &&
+		      !full_match(neg_only, "-0.000") && !full_match(neg_only, "0.1"),
+	      "one-sided exclusiveMaximum: 0");
+
+	auto prec12 = schema_grammar(R"({"type":"number","minimum":0.000000000001,"maximum":0.000000000002})");
+	CHECK(prec12 && exact_match(prec12, "0.000000000001") && exact_match(prec12, "0.0000000000015") &&
+		      exact_match(prec12, "0.000000000002") && !full_match(prec12, "0.0000000000009") &&
+		      !full_match(prec12, "0.0000000000021"),
+	      "12 fractional digits supported");
+
+	/* 9. Error and cap checks. */
+	CHECK(schema_grammar(R"({"type":"number","minimum":2.5,"maximum":1.5})", &rc) == nullptr && rc == -EINVAL,
+	      "inverted fractional bounds -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","minimum":1.5,"exclusiveMaximum":1.5})", &rc) == nullptr && rc == -EINVAL,
+	      "equal bounds with exclusive -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","minimum":9.1e15})", &rc) == nullptr && rc == -ENOTSUP,
+	      "magnitude > 9e15 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","minimum":0.0000000000001})", &rc) == nullptr && rc == -ENOTSUP,
+	      "> 12 fractional digits -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","exclusiveMinimum":"bad"})", &rc) == nullptr && rc == -EINVAL,
+	      "non-number exclusiveMinimum -> -EINVAL");
+	std::printf("[PASS] fractional_number_bounds\n");
+}
+
+void test_multiple_of()
+{
+	int rc = 0;
+
+	/* 1. Unbounded integer multipleOf: 5, 3, 7 (exhaustive over -1000..1000). */
+	for (int d : {5, 3, 7}) {
+		auto g = schema_grammar(R"({"type":"integer","multipleOf":)" + std::to_string(d) + "}");
+		CHECK(g != nullptr, "integer multipleOf=" + std::to_string(d) + " compiles");
+		for (int v = -1000; v <= 1000; v++) {
+			const bool want = (v % d) == 0;
+			CHECK(exact_match(g, std::to_string(v)) == want,
+			      "integer multipleOf=" + std::to_string(d) + " mismatch at " + std::to_string(v));
+		}
+		CHECK(!full_match(g, "-0") && !full_match(g, "05") && !full_match(g, std::to_string(d) + ".0"),
+		      "integer multipleOf rejects -0, leading zeros, fractions");
+	}
+
+	/* 2. Bounded integer multipleOf (small finite trie, large digit-DP, one-sided, fractional multipleOf). */
+	auto int_0_100 = schema_grammar(R"({"type":"integer","minimum":0,"maximum":100,"multipleOf":5})");
+	CHECK(int_0_100 != nullptr, "integer [0,100] multipleOf 5 compiles");
+	for (int v = -20; v <= 120; v++) {
+		const bool want = v >= 0 && v <= 100 && (v % 5 == 0);
+		CHECK(exact_match(int_0_100, std::to_string(v)) == want, "int [0,100] mod 5 at " + std::to_string(v));
+	}
+
+	auto int_large = schema_grammar(R"({"type":"integer","minimum":-50000,"maximum":50000,"multipleOf":7})");
+	CHECK(int_large != nullptr, "large bounded integer multipleOf 7 compiles");
+	for (int v : {-50001, -49994, -49993, -700, -7, -1, 0, 1, 7, 14, 1001, 49994, 49995, 50001}) {
+		const bool want = v >= -50000 && v <= 50000 && (v % 7 == 0);
+		CHECK(exact_match(int_large, std::to_string(v)) == want, "large int mod 7 at " + std::to_string(v));
+	}
+
+	auto int_oneside = schema_grammar(R"({"type":"integer","minimum":10,"multipleOf":3})");
+	CHECK(int_oneside && exact_match(int_oneside, "12") && exact_match(int_oneside, "102") &&
+		      exact_match(int_oneside, "999999") && !full_match(int_oneside, "9") &&
+		      !full_match(int_oneside, "10") && !full_match(int_oneside, "11") && !full_match(int_oneside, "-12"),
+	      "one-sided integer minimum:10 multipleOf:3");
+
+	auto int_frac_mo = schema_grammar(R"({"type":"integer","multipleOf":1.5})");
+	CHECK(int_frac_mo && exact_match(int_frac_mo, "0") && exact_match(int_frac_mo, "3") &&
+		      exact_match(int_frac_mo, "-6") && !full_match(int_frac_mo, "1") &&
+		      !full_match(int_frac_mo, "2") && !full_match(int_frac_mo, "1.5"),
+	      "integer with fractional multipleOf: 1.5 reduces to mod 3");
+
+	CHECK(schema_grammar(R"({"type":"integer","minimum":1,"maximum":4,"multipleOf":5})", &rc) == nullptr && rc == -EINVAL,
+	      "unsatisfiable integer bounds + multipleOf -> -EINVAL");
+
+	/* 3. Decimal multipleOf on type: "number" (0.5, 0.25, 0.1, 0.05, 0.01, 1.5). */
+	auto mo025 = schema_grammar(R"({"type":"number","multipleOf":0.25})");
+	CHECK(mo025 != nullptr, "number multipleOf 0.25 compiles");
+	for (const char *s : {"0", "0.0", "0.00", "0.25", "0.5", "0.50", "0.75", "1.25", "-0.75", "-0.25", "-2.50", "2", "100.000"})
+		CHECK(exact_match(mo025, s), std::string("multipleOf 0.25 accepts ") + s);
+	for (const char *s : {"1.26", "0.51", "0.123", "0.1", "0.2", "0.7", "-0.3", "-0.01", "0.251"})
+		CHECK(!full_match(mo025, s), std::string("multipleOf 0.25 rejects ") + s);
+
+	auto mo05 = schema_grammar(R"({"type":"number","multipleOf":0.5})");
+	CHECK(mo05 && exact_match(mo05, "0") && exact_match(mo05, "0.5") && exact_match(mo05, "0.50") &&
+		      exact_match(mo05, "-1.5") && exact_match(mo05, "2") &&
+		      !full_match(mo05, "0.25") && !full_match(mo05, "0.51") && !full_match(mo05, "1.1"),
+	      "number multipleOf 0.5");
+
+	auto mo01 = schema_grammar(R"({"multipleOf":0.1})"); /* inferred type: number */
+	CHECK(mo01 && exact_match(mo01, "0") && exact_match(mo01, "0.1") && exact_match(mo01, "-3.7") &&
+		      exact_match(mo01, "1.200") && !full_match(mo01, "0.12") && !full_match(mo01, "0.123"),
+	      "inferred-type number multipleOf 0.1");
+
+	auto mo005 = schema_grammar(R"({"type":"number","multipleOf":0.05})");
+	CHECK(mo005 && exact_match(mo005, "0.05") && exact_match(mo005, "0.1") && exact_match(mo005, "0.15") &&
+		      exact_match(mo005, "-0.75") && exact_match(mo005, "2") &&
+		      !full_match(mo005, "0.01") && !full_match(mo005, "0.12") && !full_match(mo005, "0.123"),
+	      "number multipleOf 0.05");
+
+	auto mo001 = schema_grammar(R"({"type":"number","multipleOf":0.01})");
+	CHECK(mo001 && exact_match(mo001, "0.01") && exact_match(mo001, "1.25") && exact_match(mo001, "-0.990") &&
+		      !full_match(mo001, "0.123") && !full_match(mo001, "0.001"),
+	      "number multipleOf 0.01");
+
+	auto mo15 = schema_grammar(R"({"type":"number","multipleOf":1.5})");
+	CHECK(mo15 && exact_match(mo15, "0") && exact_match(mo15, "1.5") && exact_match(mo15, "3") &&
+		      exact_match(mo15, "3.0") && exact_match(mo15, "4.50") && exact_match(mo15, "-1.5") &&
+		      exact_match(mo15, "-22.5") && !full_match(mo15, "1") && !full_match(mo15, "2") &&
+		      !full_match(mo15, "2.5") && !full_match(mo15, "3.5"),
+	      "number multipleOf 1.5 (p_int = 3)");
+
+	/* 4. Bounded decimal multipleOf (small finite trie + one-sided / large bounded). */
+	auto b_mo = schema_grammar(R"({"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1,"multipleOf":0.25})");
+	CHECK(b_mo && exact_match(b_mo, "0.25") && exact_match(b_mo, "0.5") && exact_match(b_mo, "0.50") &&
+		      exact_match(b_mo, "0.75") && !full_match(b_mo, "0") && !full_match(b_mo, "0.0") &&
+		      !full_match(b_mo, "1") && !full_match(b_mo, "1.0") && !full_match(b_mo, "0.3"),
+	      "bounded open (0, 1) multipleOf 0.25");
+
+	auto oneside_mo = schema_grammar(R"({"type":"number","minimum":1.5,"multipleOf":1.5})");
+	CHECK(oneside_mo && exact_match(oneside_mo, "1.5") && exact_match(oneside_mo, "3") &&
+		      exact_match(oneside_mo, "4.5") && exact_match(oneside_mo, "150.0") &&
+		      !full_match(oneside_mo, "0") && !full_match(oneside_mo, "-1.5") && !full_match(oneside_mo, "2.5"),
+	      "one-sided minimum:1.5 multipleOf:1.5");
+
+	auto large_mo = schema_grammar(R"({"type":"number","minimum":-1000,"maximum":1000,"multipleOf":0.25})");
+	CHECK(large_mo && exact_match(large_mo, "-1000") && exact_match(large_mo, "-0.75") &&
+		      exact_match(large_mo, "0") && exact_match(large_mo, "999.75") && exact_match(large_mo, "1000.0") &&
+		      !full_match(large_mo, "-1000.25") && !full_match(large_mo, "1000.25") && !full_match(large_mo, "1.26"),
+	      "large bounded [-1000, 1000] multipleOf 0.25");
+
+	/* 5. Invalid and over-cap multipleOf. */
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":0})", &rc) == nullptr && rc == -EINVAL, "multipleOf: 0 -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":-2})", &rc) == nullptr && rc == -EINVAL, "multipleOf: -2 -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"integer","multipleOf":-5})", &rc) == nullptr && rc == -EINVAL, "int multipleOf: -5 -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":"5"})", &rc) == nullptr && rc == -EINVAL, "non-number multipleOf -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":10007})", &rc) == nullptr && rc == -ENOTSUP, "multipleOf: 10007 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"integer","multipleOf":1001})", &rc) == nullptr && rc == -ENOTSUP, "multipleOf: 1001 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":0.0000001})", &rc) == nullptr && rc == -ENOTSUP, "multipleOf s>6 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","exclusiveMinimum":0,"exclusiveMaximum":0.25,"multipleOf":0.25})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "empty bounded multipleOf -> -EINVAL");
+	std::printf("[PASS] multiple_of\n");
+}
+
+void test_b1_token_mask_fuzz()
+{
+	std::mt19937 rng(20261203u);
+	SynthVocab v = make_vocab(rng, 2500u);
+	auto trie = TokenTrie::build(v.texts, v.excluded, {v.eos});
+
+	auto g_pat = schema_grammar(R"({"type":"object","properties":{
+		"code":{"type":"string","pattern":"^[a-z]{2}-[0-9]{2,3}$"},
+		"note":{"type":"string","pattern":"ab","minLength":3,"maxLength":6},
+		"ratio":{"type":"number","exclusiveMinimum":0.0,"exclusiveMaximum":1.0},
+		"temp":{"type":"number","minimum":-3.5,"maximum":2.5},
+		"step":{"type":"integer","minimum":0,"maximum":100,"multipleOf":5},
+		"price":{"type":"number","multipleOf":0.25}},
+		"required":["code","note","ratio","temp","step","price"]})");
+	CHECK(g_pat != nullptr, "combined B1 schema compiles");
+
+	auto g_mo_neg = schema_grammar(R"({"type":"object","properties":{
+		"a":{"type":"number","exclusiveMinimum":0.25,"exclusiveMaximum":0.251},
+		"b":{"type":"number","multipleOf":1.5},
+		"c":{"type":"string","pattern":"^a\"b\\\\c\\n[a-z]+$"}},
+		"required":["a","b","c"]})");
+	CHECK(g_mo_neg != nullptr, "combined B1 edge schema compiles");
+
+	for (uint32_t seed = 1; seed <= 12; seed++) {
+		walk_and_compare("b1_combined", g_pat, v, trie, 700u + seed, 60, true);
+		walk_and_compare("b1_edges", g_mo_neg, v, trie, 800u + seed, 60, true);
+	}
+	std::printf("[PASS] b1_token_mask_fuzz\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2066,6 +2506,10 @@ int main()
 	test_tool_chat_templates();
 	test_chat_template_review_fixes();
 	test_chat_template_token_merging();
+	test_regex_patterns();
+	test_fractional_number_bounds();
+	test_multiple_of();
+	test_b1_token_mask_fuzz();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);
