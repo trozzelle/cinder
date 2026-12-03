@@ -699,11 +699,12 @@ JsonValue tool_call_json(const ParsedToolCall &c, const std::string &id, int64_t
 /*
  * Grammar for a chat request: forced tool calls (tool_choice "required" / named
  * function), tool calls or a JSON answer ("auto" + response_format), or a plain
- * response_format. out stays empty when the request is unconstrained.
+ * response_format. out stays empty when the request is unconstrained. root
+ * carries the optional reasoning block that may precede the answer.
  */
 int build_request_grammar(bool tools_active, ToolCallFormat fmt, const std::vector<ToolFunction> &tools,
 			  const ToolChoice &choice, bool parallel, const ResponseFormat &rf,
-			  std::shared_ptr<const Grammar> &out, std::string &err)
+			  const GrammarRootOptions &root, std::shared_ptr<const Grammar> &out, std::string &err)
 {
 	out.reset();
 	const bool forced = tools_active && (choice.mode == ToolChoiceMode::Required ||
@@ -721,11 +722,12 @@ int build_request_grammar(bool tools_active, ToolCallFormat fmt, const std::vect
 		spec.parallel           = parallel;
 		spec.allow_json_content = !forced;
 		spec.content_schema     = rf.kind == ResponseFormat::Kind::JsonSchema ? rf.schema : nullptr;
+		spec.root               = root;
 		rc = build_tool_call_grammar(spec, *g, &err);
 	} else if (rf.kind == ResponseFormat::Kind::JsonObject) {
-		rc = build_json_object_grammar(*g, &err);
+		rc = build_json_object_grammar(*g, &err, root);
 	} else {
-		rc = build_json_schema_grammar(*rf.schema, *g, &err);
+		rc = build_json_schema_grammar(*rf.schema, *g, &err, root);
 	}
 	if (rc != 0) {
 		if (err.empty())
@@ -916,6 +918,11 @@ void CinderServer::stop()
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
 	engine_.shutdown();
+	{
+		/* The trie belongs to this model's tokenizer; a restart may load another model. */
+		std::lock_guard<std::mutex> lk(trie_mu_);
+		token_trie_.reset();
+	}
 
 	if (listen_fd_ >= 0) {
 		::close(listen_fd_);
@@ -1025,6 +1032,8 @@ void CinderServer::worker_loop()
 		uint32_t submitted = 0u;
 		for (auto &job : newly_queued) {
 			requests_total_.fetch_add(1u, std::memory_order_relaxed);
+			if (job->req.constraint)
+				constrained_requests_total_.fetch_add(1u, std::memory_order_relaxed);
 			const auto t0 = std::chrono::steady_clock::now();
 			BatchSubmitItem bitem{};
 			bitem.req      = job->req;
@@ -1577,8 +1586,13 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		return;
 	}
 	bool parallel_calls = true;
-	if (const JsonValue *pv = j.find("parallel_tool_calls"); pv && pv->is_bool())
+	if (const JsonValue *pv = j.find("parallel_tool_calls"); pv && !pv->is_null()) {
+		if (!pv->is_bool()) {
+			send_json_error(fd, 400, "'parallel_tool_calls' must be a boolean");
+			return;
+		}
 		parallel_calls = pv->as_bool(true);
+	}
 	const ToolCallFormat tool_fmt =
 		tool_call_format_for(engine_.config().arch, engine_.tokenizer().has_llama3_chat_tokens());
 	const bool tools_active = !tools.empty() && choice.mode != ToolChoiceMode::None;
@@ -1593,19 +1607,24 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		send_json_error(fd, 400, perr);
 		return;
 	}
+	/*
+	 * With reasoning enabled the answer may follow one <think>...</think> block;
+	 * the grammar admits it optionally, so the answer is constrained whether or
+	 * not the model opens the block.
+	 */
+	GrammarRootOptions root_opts;
+	if (split_reason) {
+		root_opts.optional_block_open  = "<think>";
+		root_opts.optional_block_close = "</think>";
+	}
 	std::shared_ptr<const Grammar> grammar;
-	if (build_request_grammar(tools_active, tool_fmt, tools, choice, parallel_calls, rfmt, grammar, perr) != 0) {
+	if (build_request_grammar(tools_active, tool_fmt, tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
 		send_json_error(fd, 400, perr);
 		return;
 	}
 	std::shared_ptr<TokenConstraint> constraint;
-	if (grammar) {
-		/* With reasoning enabled the grammar applies to the answer after </think>. */
-		GrammarConstraintOptions copts;
-		if (split_reason)
-			copts.activate_after = "</think>";
-		constraint = std::make_shared<GrammarConstraint>(grammar, token_trie(), std::move(copts));
-	}
+	if (grammar)
+		constraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
@@ -1631,8 +1650,6 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 
 	job->req.cancel_flag = &job->cancel_flag;
 	job->req.constraint  = constraint;
-	if (constraint)
-		constrained_requests_total_.fetch_add(1u, std::memory_order_relaxed);
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));

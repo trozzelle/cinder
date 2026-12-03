@@ -2143,6 +2143,24 @@ JsonValue parse_resp_json(const std::string &resp)
 	return j;
 }
 
+/* choices[0] of a chat completion response, or nullptr when the response has another shape. */
+const JsonValue *first_choice(const JsonValue &j)
+{
+	const JsonValue *c = j.is_object() ? j.find("choices") : nullptr;
+	if (!c || !c->is_array() || c->as_array().empty())
+		return nullptr;
+	return &c->as_array()[0];
+}
+
+/* choices[0].message.content as text ("" when absent or null). */
+std::string first_content(const JsonValue &j)
+{
+	const JsonValue *ch = first_choice(j);
+	const JsonValue *m  = ch ? ch->find("message") : nullptr;
+	const JsonValue *c  = m ? m->find("content") : nullptr;
+	return c && c->is_string() ? c->as_string() : std::string();
+}
+
 struct SseSummary {
 	std::string            content;
 	std::vector<JsonValue> tool_calls;
@@ -2286,8 +2304,10 @@ void test_serve_structured_outputs(const fs::path &dir)
 		std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"x"}],"max_tokens":24,)" + no_think +
 				   R"(,"response_format":{"type":"json_object"}})";
 		JsonValue j = parse_resp_json(post_chat(port, body));
-		const JsonValue &ch = j.find("choices")->as_array()[0];
-		const std::string content = ch.find("message")->find("content")->as_string();
+		const JsonValue *chp = first_choice(j);
+		CHECK(chp && chp->find("message") && chp->find("finish_reason"), "json_object response shape");
+		const JsonValue &ch = *chp;
+		const std::string content = first_content(j);
 		const size_t first = content.find_first_not_of(" \t\r\n");
 		CHECK(first != std::string::npos && content[first] == '{', "json_object output starts an object: " + content);
 		JsonValue parsed;
@@ -2317,8 +2337,7 @@ void test_serve_structured_outputs(const fs::path &dir)
 			th.emplace_back([&, i]() {
 				const std::string extra = R"(,"temperature":0.9,"seed":)" + std::to_string(11 + i);
 				const std::string r = post_chat(port, schema_req(i % 2u == 0u, extra));
-				out[i] = (i % 2u == 0u) ? summarize_sse(r).content
-							: parse_resp_json(r).find("choices")->as_array()[0].find("message")->find("content")->as_string();
+				out[i] = (i % 2u == 0u) ? summarize_sse(r).content : first_content(parse_resp_json(r));
 			});
 		}
 		for (auto &t : th)
@@ -2351,7 +2370,48 @@ void test_serve_structured_outputs(const fs::path &dir)
 		}
 		CHECK(drained, "constrained request must be cancelled after disconnect");
 	}
-	CHECK(metric_u64(port, "cinder_serve_constrained_requests_total") >= 8u, "constrained request counter");
+	/*
+	 * 7. Thinking left at the server default: whether a sampled run opens <think> or answers at once,
+	 * any content it produces is schema-valid (never unconstrained text), and some runs do answer.
+	 */
+	{
+		size_t answered = 0u;
+		for (int seed = 1; seed <= 12; seed++) {
+			const std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"Pick a color."}],"max_tokens":192,)"
+						 R"("temperature":1.0,"seed":)" + std::to_string(seed) +
+						 R"(,"response_format":{"type":"json_schema","json_schema":{"name":"pick","schema":)" +
+						 std::string(kTestSchema) + "}}";
+			for (bool stream : {false, true}) {
+				const std::string r = post_chat(port, body + (stream ? R"(,"stream":true})" : "}"));
+				std::string content, finish;
+				if (stream) {
+					SseSummary s = summarize_sse(r);
+					CHECK(s.done, "default-thinking stream completes");
+					content = s.content;
+					finish  = s.finish;
+				} else {
+					JsonValue j = parse_resp_json(r);
+					const JsonValue *ch = first_choice(j);
+					CHECK(r.find("200 OK") != std::string::npos && ch && ch->find("finish_reason"),
+					      "default-thinking json_schema: " + http_body(r));
+					content = first_content(j);
+					finish  = ch->find("finish_reason")->as_string();
+				}
+				if (content.empty()) {
+					CHECK(finish == "length", "an empty answer only happens when thinking hits max_tokens");
+					continue;
+				}
+				CHECK(finish == "stop" && schema_output_ok(content),
+				      "default-thinking content must satisfy the schema (seed " + std::to_string(seed) + "): " + content);
+				answered++;
+			}
+		}
+		CHECK(answered >= 2u, "some default-thinking runs must produce an answer: " + std::to_string(answered));
+	}
+	/* 8. Requests rejected or cancelled before they run are not counted as constrained. */
+	CHECK(metric_u64(port, "cinder_serve_constrained_requests_total") >= 10u &&
+		      metric_u64(port, "cinder_serve_constrained_requests_total") <= metric_u64(port, "cinder_serve_requests_total"),
+	      "constrained request counter counts only submitted requests");
 	srv.stop();
 	std::printf("[PASS] serve_structured_outputs (json_schema/json_object, SSE, 4-client batch, cancel, 400s)\n");
 }
@@ -2396,9 +2456,10 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 		/* 3. Required with parallel calls allowed: every completed call is valid. */
 		{
 			JsonValue j = parse_resp_json(post_chat(port, req(R"("required")", R"(,"max_tokens":160)")));
-			const JsonValue &ch = j.find("choices")->as_array()[0];
-			const std::string fr = ch.find("finish_reason")->as_string();
-			const JsonValue *tcs = ch.find("message")->find("tool_calls");
+			const JsonValue *chp = first_choice(j);
+			CHECK(chp && chp->find("message") && chp->find("finish_reason"), "parallel tool calls response shape");
+			const std::string fr = chp->find("finish_reason")->as_string();
+			const JsonValue *tcs = chp->find("message")->find("tool_calls");
 			CHECK((fr == "tool_calls" || fr == "length") && tcs && !tcs->as_array().empty(), "parallel tool calls");
 			for (const JsonValue &tc : tcs->as_array())
 				CHECK(tool_call_ok(tc), "parallel tool call valid");
@@ -2413,16 +2474,58 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 				kTestTools + "}";
 			std::string r = post_chat(port, body);
 			JsonValue j = parse_resp_json(r);
-			CHECK(r.find("200 OK") != std::string::npos &&
-				      tool_call_ok(j.find("choices")->as_array()[0].find("message")->find("tool_calls")->as_array()[0]),
+			const JsonValue *chp = first_choice(j);
+			const JsonValue *tcs = (chp && chp->find("message")) ? chp->find("message")->find("tool_calls") : nullptr;
+			CHECK(r.find("200 OK") != std::string::npos && tcs && tcs->is_array() && !tcs->as_array().empty() &&
+				      tool_call_ok(tcs->as_array()[0]),
 			      "multi-turn tool conversation: " + http_body(r));
 		}
 		/* 5. tool_choice "none": plain completion, no tool parsing. */
 		{
 			JsonValue j = parse_resp_json(post_chat(port, req(R"("none")", "")));
-			const JsonValue &ch = j.find("choices")->as_array()[0];
-			CHECK(!ch.find("message")->find("tool_calls") && ch.find("finish_reason")->as_string() != "tool_calls",
+			const JsonValue *chp = first_choice(j);
+			CHECK(chp && chp->find("message") && chp->find("finish_reason"), "tool_choice none response shape");
+			CHECK(!chp->find("message")->find("tool_calls") && chp->find("finish_reason")->as_string() != "tool_calls",
 			      "tool_choice none yields no tool calls");
+		}
+		/* 5b. tool_choice "auto" + response_format: either schema-valid tool calls or schema-valid JSON content. */
+		{
+			const std::string extra = R"(,"max_tokens":256,"response_format":{"type":"json_schema","json_schema":{"name":"pick","schema":)" +
+						  std::string(kTestSchema) + "}}";
+			std::string r = post_chat(port, req(R"("auto")", extra));
+			JsonValue j = parse_resp_json(r);
+			const JsonValue *chp = first_choice(j);
+			CHECK(r.find("200 OK") != std::string::npos && chp && chp->find("message") && chp->find("finish_reason"),
+			      "auto + response_format: " + http_body(r));
+			const JsonValue *tcs = chp->find("message")->find("tool_calls");
+			const std::string fr = chp->find("finish_reason")->as_string();
+			bool ok = false;
+			if (fr == "tool_calls" && tcs && tcs->is_array() && !tcs->as_array().empty()) {
+				ok = true;
+				for (const JsonValue &tc : tcs->as_array())
+					ok = ok && tool_call_ok(tc);
+			} else {
+				ok = fr == "stop" && schema_output_ok(first_content(j));
+			}
+			CHECK(ok, "auto + response_format yields valid tool calls or schema JSON: " + http_body(r));
+		}
+		/* 5c. Thinking left at the default: a forced call still comes out, with null content. */
+		{
+			const std::string body = std::string(R"({"model":"q3-tools","messages":[{"role":"user","content":"Weather in Paris?"}],)") +
+						 R"("temperature":0,"max_tokens":512,"parallel_tool_calls":false,"tool_choice":"required","tools":)" +
+						 kTestTools + "}";
+			std::string r = post_chat(port, body);
+			JsonValue j = parse_resp_json(r);
+			const JsonValue *chp = first_choice(j);
+			const JsonValue *msg = chp ? chp->find("message") : nullptr;
+			const JsonValue *tcs = msg ? msg->find("tool_calls") : nullptr;
+			CHECK(chp && msg && chp->find("finish_reason")->as_string() == "tool_calls" && tcs && tcs->as_array().size() == 1u &&
+				      tool_call_ok(tcs->as_array()[0]) && msg->find("content") && msg->find("content")->is_null(),
+			      "default-thinking forced tool call: " + http_body(r));
+			SseSummary s = summarize_sse(post_chat(port, body.substr(0, body.size() - 1u) + R"(,"stream":true})"));
+			CHECK(s.done && s.finish == "tool_calls" && s.tool_calls.size() == 1u && tool_call_ok(s.tool_calls[0]) &&
+				      s.content.empty(),
+			      "default-thinking streamed forced call carries no whitespace content: '" + s.content + "'");
 		}
 		/* 6. Validation errors. */
 		{
@@ -2442,6 +2545,8 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 						 R"({"type":"object","properties":{"a":{"type":"string","pattern":"x"}}}}}]})",
 					"pattern"),
 			      "unsupported tool parameter schema");
+			CHECK(expect400(base + R"(,"tools":)" + kTestTools + R"(,"parallel_tool_calls":"false"})", "parallel_tool_calls"),
+			      "non-boolean parallel_tool_calls");
 		}
 		CHECK(metric_u64(port, "cinder_serve_tool_calls_total") >= 3u, "tool call counter");
 		srv.stop();
@@ -2464,16 +2569,65 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 				      "qwen xml streamed tool call");
 			} else {
 				JsonValue j = parse_resp_json(r);
-				const JsonValue &ch = j.find("choices")->as_array()[0];
-				const JsonValue *tcs = ch.find("message")->find("tool_calls");
-				CHECK(ch.find("finish_reason")->as_string() == "tool_calls" && tcs && tcs->as_array().size() == 1u &&
-					      tool_call_ok(tcs->as_array()[0]),
+				const JsonValue *chp = first_choice(j);
+				const JsonValue *tcs = (chp && chp->find("message")) ? chp->find("message")->find("tool_calls") : nullptr;
+				CHECK(chp && chp->find("finish_reason") && chp->find("finish_reason")->as_string() == "tool_calls" && tcs &&
+					      tcs->as_array().size() == 1u && tool_call_ok(tcs->as_array()[0]),
 				      "qwen xml tool call: " + http_body(r));
 			}
 		}
 		srv.stop();
 	}
 	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
+}
+
+/* Allows every token and counts calls: shows masking runs per token and gates speculation. */
+struct CountingConstraint final : TokenConstraint {
+	uint32_t masks   = 0u;
+	uint32_t accepts = 0u;
+	void     mask_logits(float *, uint32_t) override { masks++; }
+	bool     accept_token(int32_t) override
+	{
+		accepts++;
+		return true;
+	}
+};
+
+void test_constrained_requests_skip_speculation(const fs::path &tmp_root)
+{
+	fs::path mtp_dir = tmp_root / "q35_mtp_constrained";
+	create_tiny_qwen35_mtp_dir(mtp_dir);
+	EngineOptions opts;
+	opts.model_path    = mtp_dir.string();
+	opts.mode          = ExecMode::Speculative;
+	opts.draft_mode    = DraftMode::Mtp;
+	opts.target_gpu    = GpuChoice::Cpu;
+	opts.draft_gpu     = GpuChoice::Cpu;
+	opts.draft_tokens  = 2u;
+	opts.wire_f32      = true;
+	opts.context_len   = 64u;
+	opts.prefill_chunk = 4u;
+	opts.temperature   = 0.0f;
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+	GenerateRequest plain;
+	plain.prompt_ids = {1, 2, 3, 4, 5, 6};
+	plain.max_tokens = 8u;
+	RunStats sp;
+	CHECK(eng.generate(plain, sp, nullptr, &err) == 0, err.c_str());
+	CHECK(sp.spec_drafted > 0u, "unconstrained request uses MTP speculation");
+	GenerateRequest constrained = plain;
+	auto cc = std::make_shared<CountingConstraint>();
+	constrained.constraint = cc;
+	RunStats sc;
+	CHECK(eng.generate(constrained, sc, nullptr, &err) == 0, err.c_str());
+	CHECK(sc.spec_drafted == 0u && !sc.generated_ids.empty(), "constrained request never drafts");
+	CHECK(cc->accepts >= sc.generated_ids.size() && cc->masks == cc->accepts,
+	      "every sampled token is masked then accepted: masks=" + std::to_string(cc->masks) +
+		      " accepts=" + std::to_string(cc->accepts) + " generated=" + std::to_string(sc.generated_ids.size()));
+	eng.shutdown();
+	std::printf("[PASS] constrained_requests_skip_speculation (MTP spec mode, CPU)\n");
 }
 
 } /* namespace */
@@ -2510,6 +2664,7 @@ int main(int argc, char **argv)
 	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
 	test_serve_structured_outputs(q3_json_dir);
 	test_serve_tool_calls(q3_json_dir, q35_json_dir);
+	test_constrained_requests_skip_speculation(tmp_dir);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);
