@@ -39,7 +39,8 @@ inline float read_f32_unaligned(const uint8_t *p)
 int validate_scalar_scale_plane(const WeightPlane &pl,
 				bool is_expert,
 				uint64_t n_exp_check,
-				bool require_data)
+				bool require_data,
+				bool check_values)
 {
 	if (pl.dtype != PlaneDtype::F32)
 		return -EINVAL;
@@ -63,13 +64,117 @@ int validate_scalar_scale_plane(const WeightPlane &pl,
 		}
 	}
 
-	if (require_data) {
+	if (require_data && check_values) {
 		for (uint64_t i = 0u; i < n_floats; i++) {
 			const float v = read_f32_unaligned(pl.data + static_cast<size_t>(i * sizeof(float)));
 			if (!std::isfinite(v) || v <= 0.0f)
 				return -EINVAL;
 		}
 	}
+	return 0;
+}
+
+int validate_bundle_impl(const WeightBundle &wb,
+			 uint32_t K,
+			 uint32_t R,
+			 bool is_expert,
+			 uint32_t expected_experts,
+			 bool scan_values)
+{
+	if (wb.format != WeightFormat::Fp4 || wb.ggml_type != GgmlType::Unknown ||
+	    wb.bits != 4u || K == 0u || R == 0u)
+		return -EINVAL;
+	if ((wb.format_flags & ~kFp4KnownFlagsMask) != 0u)
+		return -EINVAL;
+
+	const bool is_mxfp4   = fp4_is_mxfp4(wb.format_flags);
+	const bool has_global = fp4_has_global_scale(wb.format_flags);
+	const bool has_input  = fp4_has_input_scale(wb.format_flags);
+	if (is_mxfp4 && (has_global || has_input))
+		return -EINVAL;
+
+	const uint32_t gs = fp4_expected_group_size(wb.format_flags);
+	if (wb.group_size != gs || wb.n_planes != fp4_expected_n_planes(wb.format_flags))
+		return -EINVAL;
+	if ((K % gs) != 0u)
+		return -EINVAL;
+
+	const uint64_t w_rb = static_cast<uint64_t>(K / 2u);
+	const uint64_t s_rb = static_cast<uint64_t>(K / gs);
+	uint64_t w_per_exp = 0u, s_per_exp = 0u;
+	if (!checked_mul_u64(static_cast<uint64_t>(R), w_rb, w_per_exp) ||
+	    !checked_mul_u64(static_cast<uint64_t>(R), s_rb, s_per_exp) ||
+	    w_per_exp == 0u || s_per_exp == 0u)
+		return -EINVAL;
+
+	const WeightPlane &p0 = wb.planes[0];
+	if (p0.dtype != PlaneDtype::U8 || p0.layout != PlaneLayout::RowMajor ||
+	    p0.tile_row_phase != 0u || static_cast<uint64_t>(p0.row_bytes) != w_rb ||
+	    w_per_exp > static_cast<uint64_t>(p0.nbytes))
+		return -EINVAL;
+	if (wb.materialized && !p0.data)
+		return -EINVAL;
+
+	const WeightPlane &p1 = wb.planes[1];
+	const PlaneDtype expected_s_dt = is_mxfp4 ? PlaneDtype::U8 : PlaneDtype::F8E4M3;
+	if (p1.dtype != expected_s_dt || p1.layout != PlaneLayout::Tiled2D ||
+	    p1.tile_r != 1u || p1.tile_k != static_cast<uint16_t>(gs) ||
+	    p1.tile_row_phase != 0u || static_cast<uint64_t>(p1.row_bytes) != s_rb ||
+	    s_per_exp > static_cast<uint64_t>(p1.nbytes))
+		return -EINVAL;
+	if (wb.materialized && !p1.data)
+		return -EINVAL;
+
+	uint64_t n_exp_check = 1u;
+	if (is_expert) {
+		if (p0.expert_stride != w_per_exp || p1.expert_stride != s_per_exp)
+			return -EINVAL;
+		n_exp_check = (expected_experts > 0u)
+				      ? static_cast<uint64_t>(expected_experts)
+				      : (static_cast<uint64_t>(p0.nbytes) / w_per_exp);
+		if (n_exp_check == 0u || n_exp_check > kU32Max)
+			return -EINVAL;
+		const uint32_t n_exp = static_cast<uint32_t>(n_exp_check);
+		for (uint32_t p = 0u; p < wb.n_planes; p++) {
+			uint64_t stride = 0u;
+			size_t off = 0u, len = 0u;
+			if (weight_plane_expert_slice_span(wb.planes[p], R, 0u, n_exp,
+							   stride, off, len) != 0)
+				return -EINVAL;
+		}
+	}
+
+	if (scan_values && wb.materialized) {
+		uint64_t scan_bytes = 0u;
+		if (!checked_mul_u64(n_exp_check, s_per_exp, scan_bytes) ||
+		    scan_bytes > static_cast<uint64_t>(p1.nbytes) ||
+		    scan_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+			return -EINVAL;
+		if (is_mxfp4) {
+			if (std::memchr(p1.data, 0xFF, static_cast<size_t>(scan_bytes)) != nullptr)
+				return -EINVAL;
+		} else {
+			if (std::memchr(p1.data, 0x7F, static_cast<size_t>(scan_bytes)) != nullptr ||
+			    std::memchr(p1.data, 0xFF, static_cast<size_t>(scan_bytes)) != nullptr)
+				return -EINVAL;
+		}
+	}
+
+	if (has_global) {
+		const uint32_t gp = fp4_global_scale_plane(wb.format_flags);
+		if (gp >= wb.n_planes ||
+		    validate_scalar_scale_plane(wb.planes[gp], is_expert, n_exp_check,
+						wb.materialized, scan_values) != 0)
+			return -EINVAL;
+	}
+	if (has_input) {
+		const uint32_t ip = fp4_input_scale_plane(wb.format_flags);
+		if (ip >= wb.n_planes ||
+		    validate_scalar_scale_plane(wb.planes[ip], is_expert, n_exp_check,
+						wb.materialized, scan_values) != 0)
+			return -EINVAL;
+	}
+
 	return 0;
 }
 
@@ -131,14 +236,14 @@ bool fp4_row_planes_bounds_ok(const WeightBundle &b,
 	if (has_global) {
 		const uint32_t gp = fp4_global_scale_plane(b.format_flags);
 		if (gp >= b.n_planes ||
-		    validate_scalar_scale_plane(b.planes[gp], false, 1u, true) != 0)
+		    validate_scalar_scale_plane(b.planes[gp], false, 1u, true, true) != 0)
 			return false;
 		gscale = read_f32_unaligned(b.planes[gp].data);
 	}
 	if (has_input) {
 		const uint32_t ip = fp4_input_scale_plane(b.format_flags);
 		if (ip >= b.n_planes ||
-		    validate_scalar_scale_plane(b.planes[ip], false, 1u, true) != 0)
+		    validate_scalar_scale_plane(b.planes[ip], false, 1u, true, true) != 0)
 			return false;
 	}
 
@@ -189,9 +294,16 @@ int fp4_slice_rows(const TensorView &mat,
 		   TensorView &out)
 {
 	if (mat.format != WeightFormat::Fp4 || mat.type != GgmlType::Unknown ||
-	    mat.ndims != 2u || !mat.bundle.materialized)
+	    mat.ndims != 2u || !mat.bundle.materialized ||
+	    mat.dims[0] == 0u || mat.dims[1] == 0u ||
+	    mat.dims[0] > kU32Max || mat.dims[1] > kU32Max)
 		return -EINVAL;
-	if (fp4_validate_matrix(mat, mat.dims[0], mat.dims[1]) != 0)
+	if (validate_bundle_impl(mat.bundle,
+				 static_cast<uint32_t>(mat.dims[0]),
+				 static_cast<uint32_t>(mat.dims[1]),
+				 /*is_expert=*/false,
+				 /*expected_experts=*/1u,
+				 /*scan_values=*/false) != 0)
 		return -EINVAL;
 	const uint64_t R = mat.dims[1];
 	if (n_rows == 0u || row_off > R || n_rows > R - row_off)
@@ -236,9 +348,17 @@ int fp4_slice_expert(const TensorView &t3d,
 		     TensorView &out)
 {
 	if (t3d.format != WeightFormat::Fp4 || t3d.type != GgmlType::Unknown ||
-	    t3d.ndims != 3u || !t3d.bundle.materialized || expert_idx >= t3d.dims[2])
+	    t3d.ndims != 3u || !t3d.bundle.materialized ||
+	    t3d.dims[0] == 0u || t3d.dims[1] == 0u || t3d.dims[2] == 0u ||
+	    t3d.dims[0] > kU32Max || t3d.dims[1] > kU32Max || t3d.dims[2] > kU32Max ||
+	    expert_idx >= t3d.dims[2])
 		return -EINVAL;
-	if (fp4_validate_expert(t3d, t3d.dims[0], t3d.dims[1], t3d.dims[2]) != 0)
+	if (validate_bundle_impl(t3d.bundle,
+				 static_cast<uint32_t>(t3d.dims[0]),
+				 static_cast<uint32_t>(t3d.dims[1]),
+				 /*is_expert=*/true,
+				 static_cast<uint32_t>(t3d.dims[2]),
+				 /*scan_values=*/false) != 0)
 		return -EINVAL;
 	const uint64_t R    = t3d.dims[1];
 	const uint64_t rows = (n_rows > 0u) ? n_rows : R;
@@ -400,95 +520,7 @@ int fp4_validate_bundle(const WeightBundle &wb,
 			bool is_expert,
 			uint32_t expected_experts)
 {
-	if (wb.format != WeightFormat::Fp4 || wb.ggml_type != GgmlType::Unknown ||
-	    wb.bits != 4u || K == 0u || R == 0u)
-		return -EINVAL;
-	if ((wb.format_flags & ~kFp4KnownFlagsMask) != 0u)
-		return -EINVAL;
-
-	const bool is_mxfp4   = fp4_is_mxfp4(wb.format_flags);
-	const bool has_global = fp4_has_global_scale(wb.format_flags);
-	const bool has_input  = fp4_has_input_scale(wb.format_flags);
-	if (is_mxfp4 && (has_global || has_input))
-		return -EINVAL;
-
-	const uint32_t gs = fp4_expected_group_size(wb.format_flags);
-	if (wb.group_size != gs || wb.n_planes != fp4_expected_n_planes(wb.format_flags))
-		return -EINVAL;
-	if ((K % gs) != 0u)
-		return -EINVAL;
-
-	const uint64_t w_rb = static_cast<uint64_t>(K / 2u);
-	const uint64_t s_rb = static_cast<uint64_t>(K / gs);
-	uint64_t w_per_exp = 0u, s_per_exp = 0u;
-	if (!checked_mul_u64(static_cast<uint64_t>(R), w_rb, w_per_exp) ||
-	    !checked_mul_u64(static_cast<uint64_t>(R), s_rb, s_per_exp) ||
-	    w_per_exp == 0u || s_per_exp == 0u)
-		return -EINVAL;
-
-	const WeightPlane &p0 = wb.planes[0];
-	if (p0.dtype != PlaneDtype::U8 || p0.layout != PlaneLayout::RowMajor ||
-	    p0.tile_row_phase != 0u || static_cast<uint64_t>(p0.row_bytes) != w_rb ||
-	    w_per_exp > static_cast<uint64_t>(p0.nbytes))
-		return -EINVAL;
-	if (wb.materialized && !p0.data)
-		return -EINVAL;
-
-	const WeightPlane &p1 = wb.planes[1];
-	const PlaneDtype expected_s_dt = is_mxfp4 ? PlaneDtype::U8 : PlaneDtype::F8E4M3;
-	if (p1.dtype != expected_s_dt || p1.layout != PlaneLayout::Tiled2D ||
-	    p1.tile_r != 1u || p1.tile_k != static_cast<uint16_t>(gs) ||
-	    p1.tile_row_phase != 0u || static_cast<uint64_t>(p1.row_bytes) != s_rb ||
-	    s_per_exp > static_cast<uint64_t>(p1.nbytes))
-		return -EINVAL;
-	if (wb.materialized && !p1.data)
-		return -EINVAL;
-
-	uint64_t n_exp_check = 1u;
-	if (is_expert) {
-		if (p0.expert_stride != w_per_exp || p1.expert_stride != s_per_exp)
-			return -EINVAL;
-		n_exp_check = (expected_experts > 0u)
-				      ? static_cast<uint64_t>(expected_experts)
-				      : (static_cast<uint64_t>(p0.nbytes) / w_per_exp);
-		if (n_exp_check == 0u || n_exp_check > kU32Max)
-			return -EINVAL;
-		const uint32_t n_exp = static_cast<uint32_t>(n_exp_check);
-		for (uint32_t p = 0u; p < wb.n_planes; p++) {
-			uint64_t stride = 0u;
-			size_t off = 0u, len = 0u;
-			if (weight_plane_expert_slice_span(wb.planes[p], R, 0u, n_exp,
-							   stride, off, len) != 0)
-				return -EINVAL;
-		}
-	}
-
-	if (is_mxfp4 && wb.materialized) {
-		uint64_t scan_bytes = 0u;
-		if (!checked_mul_u64(n_exp_check, s_per_exp, scan_bytes) ||
-		    scan_bytes > static_cast<uint64_t>(p1.nbytes) ||
-		    scan_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
-			return -EINVAL;
-		if (std::memchr(p1.data, 0xFF, static_cast<size_t>(scan_bytes)) != nullptr)
-			return -EINVAL;
-	}
-
-	if (has_global) {
-		const uint32_t gp = fp4_global_scale_plane(wb.format_flags);
-		if (gp >= wb.n_planes ||
-		    validate_scalar_scale_plane(wb.planes[gp], is_expert, n_exp_check,
-						wb.materialized) != 0)
-			return -EINVAL;
-	}
-	if (has_input) {
-		const uint32_t ip = fp4_input_scale_plane(wb.format_flags);
-		if (ip >= wb.n_planes ||
-		    validate_scalar_scale_plane(wb.planes[ip], is_expert, n_exp_check,
-						wb.materialized) != 0)
-			return -EINVAL;
-	}
-
-	return 0;
+	return validate_bundle_impl(wb, K, R, is_expert, expected_experts, /*scan_values=*/true);
 }
 
 void fp4_dequant_block(const WeightBundle &wb,

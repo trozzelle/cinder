@@ -609,6 +609,21 @@ void test_fp4_validation_and_registry()
 		mx.s_bytes[5] = 0xFFu;
 		CHECK(validate_weight_matrix(&mx.tv, 64u, 16u) == -EINVAL,
 		      "MXFP4 E8M0 0xFF NaN scale byte rejected");
+
+		/* NVFP4 FP8 E4M3FN 0x7F and 0xFF NaN weight_scale bytes rejected */
+		for (uint8_t nan_b : {uint8_t{0x7Fu}, uint8_t{0xFFu}}) {
+			Fp4SyntheticMatrix nv_nan;
+			nv_nan.init(64u, 16u, false, true, false, PlaneLayout::InputVec, rng);
+			nv_nan.s_bytes[7] = nan_b;
+			CHECK(validate_weight_matrix(&nv_nan.tv, 64u, 16u) == -EINVAL,
+			      "NVFP4 E4M3FN 0x7F/0xFF NaN weight_scale rejected in 2D");
+
+			Fp4SyntheticExpert ex_nan;
+			ex_nan.init(64u, 16u, 3u, false, true, false, false, PlaneLayout::InputVec, rng);
+			ex_nan.s_bytes[ex_nan.s_bytes.size() - 1u] = nan_b;
+			CHECK(validate_weight_expert(&ex_nan.tv, 64u, 16u, 3u) == -EINVAL,
+			      "NVFP4 E4M3FN 0x7F/0xFF NaN weight_scale rejected in 3D expert");
+		}
 	}
 	{
 		/* 3D expert bad expert_stride rejected */
@@ -1180,6 +1195,54 @@ void test_fp4_store_multishard_and_variants()
 		}
 	}
 
+	/* 3. MXFP4 _blocks / _scales suffix pairing (2D dense + 4D fused MoE experts) */
+	{
+		TempDir td("store_mxfp4_underscore_suffix");
+		write_text(td.path / "config.json",
+			R"({"model_type":"qwen3_5_moe","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"moe_intermediate_size":32,"num_experts":2,"num_experts_per_tok":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"full_attention_interval":1,"quantization_config":{"quant_method":"mxfp4","group_size":32}})");
+
+		std::vector<SfTensor> ts, ref_ts;
+		add_mxfp4_2d(ts, &ref_ts, "model.layers.0.mlp.gate_proj", 32u, 64u, true, rng);
+		ts[0].name = "model.layers.0.mlp.gate_proj_blocks";
+		ts[1].name = "model.layers.0.mlp.gate_proj_scales";
+		add_mxfp4_3d(ts, &ref_ts, "model.layers.0.mlp.experts.gate_up_proj", 2u, 64u, 64u, true, rng);
+		ts[2].name = "model.layers.0.mlp.experts.gate_up_proj_blocks";
+		ts[3].name = "model.layers.0.mlp.experts.gate_up_proj_scales";
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		const TensorView *g  = store->find_tensor("blk.0.ffn_gate.weight");
+		const TensorView *gu = store->find_tensor("blk.0.ffn_gate_up_exps.weight");
+		CHECK(g && validate_weight_matrix(g, 64u, 32u) == 0, "_blocks/_scales 2D validates");
+		CHECK(gu && validate_weight_expert(gu, 64u, 64u, 2u) == 0, "_blocks/_scales 4D validates");
+		std::vector<float> got_g, got_gu;
+		CHECK(load_weight_f32(g, got_g) == 0 && load_weight_f32(gu, got_gu) == 0,
+		      "_blocks/_scales load_weight_f32");
+		std::vector<float> exp_g(ref_ts[0].bytes.size() / 4u), exp_gu(ref_ts[1].bytes.size() / 4u);
+		std::memcpy(exp_g.data(), ref_ts[0].bytes.data(), ref_ts[0].bytes.size());
+		std::memcpy(exp_gu.data(), ref_ts[1].bytes.data(), ref_ts[1].bytes.size());
+		CHECK(got_g == exp_g && got_gu == exp_gu, "_blocks/_scales dequant bit-exact match");
+	}
+
+	/* 4. text_config.quantization_config routing + nested quantization.quant_algo/group_size with outer null */
+	{
+		TempDir td("store_text_config_nested_qcfg");
+		write_text(td.path / "config.json",
+			R"({"model_type":"qwen3","quantization_config":{"modules_to_not_convert":["visual"]},"text_config":{"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":64,"intermediate_size":64,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"quantization_config":{"quant_method":"modelopt","group_size":null,"quantization":{"quant_algo":"NVFP4","group_size":16}}}})");
+		std::vector<SfTensor> ts, ref_ts;
+		add_nvfp4_2d(ts, &ref_ts, "model.layers.0.self_attn.q_proj", 32u, 64u, true, true, rng);
+		write_safetensors_file(td.path / "model.safetensors", ts);
+
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(td.path.string(), store, &err) == 0, err.c_str());
+		const TensorView *q = store->find_tensor("blk.0.attn_q.weight");
+		CHECK(q && q->format == WeightFormat::Fp4 && validate_weight_matrix(q, 64u, 32u) == 0,
+		      "text_config + nested quantization.quant_algo/group_size with outer null loads cleanly");
+	}
+
 	std::printf("[PASS] fp4_store_multishard_and_variants\n");
 }
 
@@ -1217,12 +1280,15 @@ void test_fp4_store_negative_cases()
 		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"modelopt"}})",
 		minimal_bf16, -ENOTSUP);
 
-	/* 2. Wrong group_size in quantization_config -> -EINVAL */
+	/* 2. Wrong group_size in quantization_config (incl. outer null + nested invalid group_size) -> -EINVAL */
 	check_open_rc("nvfp4_bad_gs",
 		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"nvfp4","group_size":32}})",
 		minimal_bf16, -EINVAL);
 	check_open_rc("mxfp4_bad_gs",
 		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"mxfp4","group_size":16}})",
+		minimal_bf16, -EINVAL);
+	check_open_rc("modelopt_outer_null_nested_bad_gs",
+		R"({"model_type":"qwen3","vocab_size":32,"num_hidden_layers":1,"hidden_size":32,"intermediate_size":32,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"quantization_config":{"quant_method":"modelopt","group_size":null,"quantization":{"quant_algo":"NVFP4","group_size":32}}})",
 		minimal_bf16, -EINVAL);
 
 	const std::string nv_cfg =
@@ -1279,12 +1345,32 @@ void test_fp4_store_negative_cases()
 		}
 	}
 
-	/* 7. MXFP4 E8M0 0xFF NaN scale -> -EINVAL */
+	/* 7. MXFP4 E8M0 0xFF NaN scale & NVFP4 E4M3FN 0x7F/0xFF NaN scale -> -EINVAL */
 	{
 		std::vector<SfTensor> ts;
 		add_mxfp4_2d(ts, nullptr, "model.layers.0.self_attn.q_proj", 16u, 64u, true, rng);
 		ts[1].bytes[3] = 0xFFu;
 		check_open_rc("mxfp4_nan_e8m0", mx_cfg, ts, -EINVAL);
+
+		for (uint8_t nan_b : {uint8_t{0x7Fu}, uint8_t{0xFFu}}) {
+			std::vector<SfTensor> nv_ts;
+			add_nvfp4_2d(nv_ts, nullptr, "model.layers.0.self_attn.q_proj", 16u, 64u, true, false, rng);
+			nv_ts[1].bytes[4] = nan_b;
+			check_open_rc("nvfp4_nan_f8_" + std::to_string(nan_b), nv_cfg, nv_ts, -EINVAL);
+		}
+	}
+
+	/* 7b. Non-U8 .blocks / _blocks tensors must be rejected with -EINVAL (never float Direct) */
+	{
+		std::vector<SfTensor> ts_dot;
+		add_float_sf_tensor(ts_dot, "model.layers.0.self_attn.q_proj.blocks", {16u, 64u},
+				    std::vector<float>(16u * 64u, 0.25f), "BF16");
+		check_open_rc("non_u8_dot_blocks", mx_cfg, ts_dot, -EINVAL);
+
+		std::vector<SfTensor> ts_us;
+		add_float_sf_tensor(ts_us, "model.layers.0.self_attn.q_proj_blocks", {16u, 64u},
+				    std::vector<float>(16u * 64u, 0.25f), "F32");
+		check_open_rc("non_u8_underscore_blocks", mx_cfg, ts_us, -EINVAL);
 	}
 
 	/* 8. Ambiguous .scales + .weight_scale or .blocks + .weight -> -EINVAL */

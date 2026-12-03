@@ -428,13 +428,14 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 	const uint32_t expected_gs =
 		(mode == CheckpointMode::Mxfp4) ? kFp4Mxfp4GroupSize : kFp4Nvfp4GroupSize;
 	if (qcfg && qcfg->is_object()) {
-		const JsonValue *gs_obj = qcfg;
-		if (!qcfg->find("group_size") && !qcfg->find("block_size")) {
-			if (const JsonValue *sub = qcfg->find("quantization"); sub && sub->is_object())
-				gs_obj = sub;
-		}
+		const JsonValue *sub = qcfg->find("quantization");
+		if (sub && !sub->is_object())
+			sub = nullptr;
 		for (const char *gkey : {"group_size", "block_size"}) {
-			if (const JsonValue *gv = gs_obj->find(gkey); gv && !gv->is_null()) {
+			const JsonValue *gv = qcfg->find(gkey);
+			if ((!gv || gv->is_null()) && sub)
+				gv = sub->find(gkey);
+			if (gv && !gv->is_null()) {
 				if (!gv->is_int() || gv->as_int(-1) != static_cast<int64_t>(expected_gs)) {
 					set_err(err, std::string("invalid FP4 ") + gkey +
 						     " (expected " + std::to_string(expected_gs) + ")");
@@ -465,10 +466,15 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 		rec.view.name = canon;
 		rec.primary   = rt;
 
+		const bool is_blocks_suf = has_suf && (raw_suf == "blocks" || raw_suf == "_blocks");
+		const bool is_weight_suf = has_suf && (raw_suf == "weight");
+		if (is_blocks_suf && rt.dtype != PlaneDtype::U8) {
+			set_err(err, "FP4 .blocks/_blocks tensor '" + raw_name + "' must have U8 dtype");
+			return -EINVAL;
+		}
+
 		/* Case 1: Native FP4 quantized weight (U8 packed E2M1 nibbles) */
 		if (rt.dtype == PlaneDtype::U8) {
-			const bool is_blocks_suf = has_suf && (raw_suf == "blocks" || raw_suf == "_blocks");
-			const bool is_weight_suf = has_suf && (raw_suf == "weight");
 			if (!is_blocks_suf && !is_weight_suf) {
 				set_err(err, "FP4 U8 tensor '" + raw_name +
 					     "' must have .weight or .blocks suffix");
@@ -534,6 +540,13 @@ int Fp4SafetensorsStore::build_canonical_recipes(std::string *err)
 				    w_total != static_cast<uint64_t>(rt.nbytes) ||
 				    s_total != static_cast<uint64_t>(sc.nbytes)) {
 					set_err(err, "NVFP4 byte size mismatch on '" + raw_name + "'");
+					return -EINVAL;
+				}
+				if (sc.data && sc.nbytes > 0u &&
+				    (std::memchr(sc.data, 0x7F, sc.nbytes) != nullptr ||
+				     std::memchr(sc.data, 0xFF, sc.nbytes) != nullptr)) {
+					set_err(err, "invalid FP8 E4M3FN NaN (0x7F/0xFF) scale on '" +
+						     sc.raw_name + "'");
 					return -EINVAL;
 				}
 
