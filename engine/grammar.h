@@ -139,6 +139,12 @@ public:
 
 	/* Rule matching exactly one of the given sequences. */
 	uint32_t alt_rule(std::vector<Seq> alts);
+	/*
+	 * Mark rule as a union whose alternatives can run in parallel (schema anyOf).
+	 * finish() rejects a union whose branches' worst fan-outs sum past the matcher's
+	 * per-state cap, since such a grammar could only be matched inexactly.
+	 */
+	void     mark_union(uint32_t rule) { union_rules_.push_back(rule); }
 
 	/*
 	 * Rule matching min..max (kGrammarRepInf = unbounded) repetitions of item,
@@ -180,6 +186,7 @@ private:
 	std::vector<std::string>      patterns_;
 	size_t                        n_elems_ = 0u;
 	bool                          overflow_ = false;
+	std::vector<uint32_t>         union_rules_;
 
 	uint32_t ws_rule_ = UINT32_MAX;
 	uint32_t string_rule_ = UINT32_MAX, number_rule_ = UINT32_MAX;
@@ -438,6 +445,8 @@ public:
 	/* Grammar reached a state where no token (not even EOS) was allowed. */
 	bool failed() const { return failed_; }
 	bool can_end() const { return active_ && matcher_.can_end(); }
+	/* The matcher hit its state cap: the failure is a grammar-size limit, not a dead state. */
+	bool overflowed() const { return matcher_.overflowed(); }
 
 	/* Test/diagnostic access: mask bitset after mask_logits(). */
 	const std::vector<uint64_t> &last_mask() const { return mask_; }

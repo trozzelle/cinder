@@ -233,20 +233,30 @@ uint32_t GrammarBuilder::literal_set_rule(std::vector<std::string> lits)
 {
 	std::sort(lits.begin(), lits.end());
 	lits.erase(std::unique(lits.begin(), lits.end()), lits.end());
-	/* Prefix tree with path compression: each rule fans out by distinct next byte only. */
-	auto build = [&](auto &&self, size_t lo, size_t hi, size_t depth) -> uint32_t {
-		const uint32_t r = add_rule();
-		size_t i = lo;
-		if (i < hi && lits[i].size() == depth) {
-			add_alt(r, {});
+	/*
+	 * Prefix tree with path compression: each rule fans out by distinct next byte only.
+	 * Built with an explicit work stack (no recursion), so literal depth never touches the C stack.
+	 */
+	struct Work {
+		uint32_t rule;
+		size_t   lo, hi, depth;
+	};
+	const uint32_t root = add_rule();
+	std::vector<Work> work{{root, 0u, lits.size(), 0u}};
+	while (!work.empty() && !overflow_) {
+		const Work w = work.back();
+		work.pop_back();
+		size_t i = w.lo;
+		if (i < w.hi && lits[i].size() == w.depth) {
+			add_alt(w.rule, {});
 			i++;
 		}
-		while (i < hi && !overflow_) {
-			const char b = lits[i][depth];
+		while (i < w.hi && !overflow_) {
+			const char b = lits[i][w.depth];
 			size_t j = i + 1u;
-			while (j < hi && lits[j][depth] == b)
+			while (j < w.hi && lits[j][w.depth] == b)
 				j++;
-			size_t d2 = depth + 1u;
+			size_t d2 = w.depth + 1u;
 			for (;;) {
 				bool extend = true;
 				for (size_t k = i; k < j && extend; k++)
@@ -255,15 +265,17 @@ uint32_t GrammarBuilder::literal_set_rule(std::vector<std::string> lits)
 					break;
 				d2++;
 			}
-			Seq s = literal(std::string_view(lits[i]).substr(depth, d2 - depth));
-			if (!(j - i == 1u && lits[i].size() == d2))
-				s.push_back(ref(self(self, i, j, d2)));
-			add_alt(r, std::move(s));
+			Seq s = literal(std::string_view(lits[i]).substr(w.depth, d2 - w.depth));
+			if (!(j - i == 1u && lits[i].size() == d2)) {
+				const uint32_t child = add_rule();
+				s.push_back(ref(child));
+				work.push_back({child, i, j, d2});
+			}
+			add_alt(w.rule, std::move(s));
 			i = j;
 		}
-		return r;
-	};
-	return build(build, 0u, lits.size(), 0u);
+	}
+	return root;
 }
 
 uint32_t GrammarBuilder::json_string_excluding_rule(std::vector<std::string> names)
@@ -275,33 +287,40 @@ uint32_t GrammarBuilder::json_string_excluding_rule(std::vector<std::string> nam
 	/* free_tail ::= safe* tail '"' : the string already differs from every excluded name. */
 	const uint32_t free_tail = add_rule();
 	add_alt(free_tail, {rep(safe, 0u, kGrammarRepInf), ref(string_tail_rule_), byte('"')});
-	auto build = [&](auto &&self, size_t lo, size_t hi, size_t depth) -> uint32_t {
-		const uint32_t r = add_rule();
-		size_t i = lo;
-		const bool terminal = (i < hi && names[i].size() == depth);
-		if (terminal)
-			i++;
+	/* Trie over the names, built with an explicit work stack (name length never touches the C stack). */
+	struct Work {
+		uint32_t rule;
+		size_t   lo, hi, depth;
+	};
+	const uint32_t body = add_rule();
+	std::vector<Work> work{{body, 0u, names.size(), 0u}};
+	while (!work.empty() && !overflow_) {
+		const Work w = work.back();
+		work.pop_back();
+		size_t i = w.lo;
+		if (i < w.hi && names[i].size() == w.depth)
+			i++; /* an excluded name ends here: no closing quote at this node */
 		else
-			add_alt(r, {byte('"')});
+			add_alt(w.rule, {byte('"')});
 		ByteSet other = safe;
-		while (i < hi && !overflow_) {
-			const uint8_t b = static_cast<uint8_t>(names[i][depth]);
+		while (i < w.hi && !overflow_) {
+			const uint8_t b = static_cast<uint8_t>(names[i][w.depth]);
 			size_t j = i + 1u;
-			while (j < hi && static_cast<uint8_t>(names[j][depth]) == b)
+			while (j < w.hi && static_cast<uint8_t>(names[j][w.depth]) == b)
 				j++;
 			if (safe.test(b)) {
 				other.w[b >> 6] &= ~(uint64_t{1} << (b & 63u));
-				add_alt(r, {byte(b), ref(self(self, i, j, depth + 1u))});
+				const uint32_t child = add_rule();
+				add_alt(w.rule, {byte(b), ref(child)});
+				work.push_back({child, i, j, w.depth + 1u});
 			}
 			i = j;
 		}
 		if (!other.empty())
-			add_alt(r, {chars(other), ref(free_tail)});
+			add_alt(w.rule, {chars(other), ref(free_tail)});
 		/* Escapes leave the excluded-name prefix (names are matched on their unescaped spelling). */
-		add_alt(r, {ref(esc_rule_), ref(free_tail)});
-		return r;
-	};
-	const uint32_t body = build(build, 0u, names.size(), 0u);
+		add_alt(w.rule, {ref(esc_rule_), ref(free_tail)});
+	}
 	const uint32_t r = add_rule();
 	add_alt(r, {byte('"'), ref(body)});
 	return r;
@@ -613,6 +632,8 @@ int GrammarBuilder::finish(uint32_t root, Grammar &out, std::string *err) const
 		}
 	}
 	std::vector<uint8_t> color(nr, 0u);
+	std::vector<uint32_t> order; /* left-call postorder */
+	order.reserve(nr);
 	std::vector<std::pair<uint32_t, size_t>> st;
 	for (size_t s0 = 0; s0 < nr; s0++) {
 		if (color[s0] != 0u)
@@ -633,7 +654,104 @@ int GrammarBuilder::finish(uint32_t root, Grammar &out, std::string *err) const
 				}
 			} else {
 				color[r] = 2u;
+				order.push_back(r);
 				st.pop_back();
+			}
+		}
+	}
+
+	/*
+	 * Parse-state fan-out bound: how many matcher states one position can expand to
+	 * before the next byte (alternatives entered through nullable prefixes, Rep tops
+	 * counted and passed through when nullable). A grammar whose bound exceeds the
+	 * matcher's per-state cap could only be matched inexactly, so it is rejected
+	 * here rather than failing on the first token at decode time.
+	 */
+	static constexpr uint64_t kSat = uint64_t{1} << 32;
+	auto sat_add = [](uint64_t a, uint64_t b) { return std::min<uint64_t>(a + b, kSat); };
+	std::vector<uint64_t> rule_fan(nr, 0u);
+	for (uint32_t r : order) { /* left-call postorder: callees first */
+		uint64_t f = 0u;
+		for (uint32_t a = out.alt_begin[r]; a < out.alt_begin[r + 1u]; a++) {
+			for (uint32_t p = out.alt_starts[a]; out.elems[p].kind != GElemKind::End; p++) {
+				const GElem &e = out.elems[p];
+				if (e.kind == GElemKind::Ref) {
+					f = sat_add(f, rule_fan[e.arg]);
+					if (!out.nullable[e.arg])
+						break;
+				} else {
+					f = sat_add(f, 1u);
+					if (!(e.kind == GElemKind::Rep && e.min == 0u))
+						break;
+				}
+			}
+		}
+		rule_fan[r] = f;
+	}
+	uint64_t worst = 0u;
+	std::vector<uint64_t> pos_fan(out.elems.size(), 0u);
+	for (size_t p = out.elems.size(); p-- > 0;) {
+		const GElem &e = out.elems[p];
+		uint64_t f = 0u;
+		if (e.kind == GElemKind::Ref)
+			f = sat_add(rule_fan[e.arg], out.nullable[e.arg] ? pos_fan[p + 1u] : 0u);
+		else if (e.kind == GElemKind::Rep && e.min == 0u)
+			f = sat_add(1u, pos_fan[p + 1u]);
+		else if (e.kind != GElemKind::End)
+			f = 1u;
+		pos_fan[p] = f;
+		worst = std::max(worst, f);
+	}
+	if (worst > kMaxTopsPerState) {
+		set_err(err, "grammar is too ambiguous: up to " + std::to_string(worst) +
+				     " parse states per step (limit " + std::to_string(kMaxTopsPerState) +
+				     "); reduce anyOf branches or optional properties");
+		return -ENOTSUP;
+	}
+	if (!union_rules_.empty()) {
+		/*
+		 * Union branches are alive together until their bytes tell them apart, so the
+		 * fan-outs at their entry positions add up: for each branch, the worst position
+		 * of the branch rule itself (after following $ref wrapper rules), or a nested
+		 * union's own entry fan-out. Deeper positions are reached only once the branches
+		 * have diverged; a state that still overflows there fails safe at decode time.
+		 */
+		std::vector<uint8_t> is_union(nr, 0u);
+		for (uint32_t u : union_rules_)
+			if (u < nr)
+				is_union[u] = 1u;
+		auto entry_fan = [&](uint32_t b) {
+			/* Follow rules whose only alternative is a single reference ($ref wrappers). */
+			for (int hops = 0; hops < 64 && !is_union[b]; hops++) {
+				if (out.alt_begin[b + 1u] - out.alt_begin[b] != 1u)
+					break;
+				const uint32_t p = out.alt_starts[out.alt_begin[b]];
+				if (out.elems[p].kind != GElemKind::Ref || out.elems[p + 1u].kind != GElemKind::End)
+					break;
+				b = out.elems[p].arg;
+			}
+			uint64_t f = rule_fan[b];
+			if (is_union[b])
+				return f;
+			for (uint32_t a = out.alt_begin[b]; a < out.alt_begin[b + 1u]; a++)
+				for (uint32_t p = out.alt_starts[a]; out.elems[p].kind != GElemKind::End; p++)
+					f = std::max(f, pos_fan[p]);
+			return f;
+		};
+		for (uint32_t u : union_rules_) {
+			if (u >= nr)
+				continue;
+			uint64_t sum = 0u;
+			for (uint32_t a = out.alt_begin[u]; a < out.alt_begin[u + 1u]; a++) {
+				const uint32_t p = out.alt_starts[a];
+				const bool single_ref = out.elems[p].kind == GElemKind::Ref && out.elems[p + 1u].kind == GElemKind::End;
+				sum = sat_add(sum, single_ref ? entry_fan(out.elems[p].arg) : pos_fan[p]);
+			}
+			if (sum > kMaxTopsPerState) {
+				set_err(err, "grammar is too ambiguous: anyOf branches can need up to " + std::to_string(sum) +
+						     " parse states per step together (limit " + std::to_string(kMaxTopsPerState) +
+						     "); reduce anyOf branches or optional properties");
+				return -ENOTSUP;
 			}
 		}
 	}
@@ -1489,6 +1607,17 @@ bool is_upper_bound_key(const std::string &k)
 	return k == "maximum" || k == "exclusiveMaximum" || k == "maxLength" || k == "maxItems";
 }
 
+bool json_value_has_type(const JsonValue &v, const std::vector<std::string> &types)
+{
+	for (const std::string &t : types) {
+		if ((t == "string" && v.is_string()) || (t == "boolean" && v.is_bool()) || (t == "null" && v.is_null()) ||
+		    (t == "object" && v.is_object()) || (t == "array" && v.is_array()) || (t == "number" && v.is_number()) ||
+		    (t == "integer" && v.is_number() && (v.is_int() || std::floor(v.as_double()) == v.as_double())))
+			return true;
+	}
+	return false;
+}
+
 } /* namespace */
 
 int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable)
@@ -1556,6 +1685,26 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 			if (rc != 0)
 				return rc;
 			p = inner;
+		}
+		/* Draft-4 boolean exclusive flags belong to their own bound: fold them in before bounds are merged. */
+		const JsonValue *xmin = p->find("exclusiveMinimum"), *xmax = p->find("exclusiveMaximum");
+		if ((xmin && xmin->is_bool()) || (xmax && xmax->is_bool())) {
+			auto norm = std::make_unique<JsonValue>(JsonValue::make_object());
+			for (const std::string *k : p->ordered_keys()) {
+				if (*k != "minimum" && *k != "maximum" && *k != "exclusiveMinimum" && *k != "exclusiveMaximum")
+					(*norm)[*k] = *p->find(*k);
+			}
+			auto fold = [&](const char *bound, const char *excl, const JsonValue *x) {
+				const JsonValue *b = p->find(bound);
+				if (x && !x->is_bool())
+					(*norm)[excl] = *x;
+				if (b)
+					(*norm)[(x && x->is_bool() && x->as_bool()) ? excl : bound] = *b;
+			};
+			fold("minimum", "exclusiveMinimum", xmin);
+			fold("maximum", "exclusiveMaximum", xmax);
+			p = norm.get();
+			owned_.push_back(std::move(norm));
 		}
 		const bool part_nullable = p->find("nullable") && p->find("nullable")->as_bool(false);
 		if (p->find("type") || p->find("enum") || p->find("const")) {
@@ -1649,6 +1798,20 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 			req.push_back(JsonValue(r));
 		(*m)["required"] = std::move(req);
 	}
+	/* const / enum that no value of the merged type satisfies: the merge has no instance. */
+	if (have_types) {
+		std::vector<const JsonValue *> lits;
+		if (const JsonValue *c = m->find("const"))
+			lits.push_back(c);
+		if (const JsonValue *en = m->find("enum"); en && en->is_array())
+			for (const JsonValue &v : en->as_array())
+				lits.push_back(&v);
+		bool any = lits.empty();
+		for (const JsonValue *v : lits)
+			any = any || json_value_has_type(*v, types);
+		if (!any)
+			return unsat("'allOf' const/enum has no value of the merged 'type'");
+	}
 	merged = m.get();
 	owned_.push_back(std::move(m));
 	return 0;
@@ -1709,23 +1872,30 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 
 	const bool nullable = schema.find("nullable") && schema.find("nullable")->as_bool(false);
 
-	if (const JsonValue *c = schema.find("const")) {
-		std::vector<const JsonValue *> vals{c};
-		JsonValue null_v(nullptr);
-		if (nullable)
-			vals.push_back(&null_v);
-		return compile_literals(vals, out_rule);
-	}
-	if (const JsonValue *en = schema.find("enum")) {
-		if (!en->is_array())
-			return fail(-EINVAL, "'enum' must be an array");
+	/* const / enum values must also satisfy a sibling 'type' (e.g. one merged in from an anyOf parent). */
+	const std::vector<std::string> lit_types = schema.find("type") ? schema_types(*schema.find("type"))
+								      : std::vector<std::string>{};
+	if (schema.find("const") || schema.find("enum")) {
 		std::vector<const JsonValue *> vals;
-		for (const JsonValue &v : en->as_array())
-			vals.push_back(&v);
+		if (const JsonValue *c = schema.find("const")) {
+			vals.push_back(c);
+		} else {
+			const JsonValue *en = schema.find("enum");
+			if (!en->is_array())
+				return fail(-EINVAL, "'enum' must be an array");
+			for (const JsonValue &v : en->as_array())
+				vals.push_back(&v);
+		}
+		std::vector<const JsonValue *> kept;
+		for (const JsonValue *v : vals)
+			if (lit_types.empty() || (v->is_null() && nullable) || json_value_has_type(*v, lit_types))
+				kept.push_back(v);
+		if (!vals.empty() && kept.empty())
+			return fail(-EINVAL, "no 'enum'/'const' value matches the declared 'type'");
 		JsonValue null_v(nullptr);
 		if (nullable)
-			vals.push_back(&null_v);
-		return compile_literals(vals, out_rule);
+			kept.push_back(&null_v);
+		return compile_literals(kept, out_rule);
 	}
 
 	std::vector<GrammarBuilder::Seq> alts;
@@ -1825,6 +1995,8 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 		return 0;
 	}
 	out_rule = b_.alt_rule(std::move(alts));
+	if (any_of)
+		b_.mark_union(out_rule);
 	return 0;
 }
 

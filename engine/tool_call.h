@@ -94,7 +94,7 @@ private:
 	std::string                      block_open_;
 	std::string                      hold_ws_;
 	bool                             saw_call_        = false;
-	bool                             emitted_text_    = false;
+	bool                             holding_ws_      = true; /* before the first text and after each call */
 	bool                             leading_ws_only_ = true;
 
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
@@ -102,6 +102,10 @@ private:
 	bool parse_hermes(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
 	bool parse_qwen_xml(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
 	bool parse_llama3(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;
+	/* Qwen XML: is the parameter typed as JSON (non-string), so its value ends outside JSON strings? */
+	bool param_json_typed(const ToolFunction *fn, const std::string &key) const;
+	/* Qwen XML: does pos fall inside an open parameter value of the block body? */
+	bool xml_inside_parameter(const std::string &body, size_t pos) const;
 };
 
 /* Unique OpenAI-style tool call id ("call_" + 24 hex chars). */

@@ -30,6 +30,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <pthread.h>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -844,7 +845,7 @@ void test_schema_review_regressions()
 		props += "}}";
 		CHECK(schema_grammar(props, &rc) == nullptr && rc == -ENOTSUP, "300 consecutive optional properties");
 	}
-	/* State-cap overflow is a hard failure of the constraint, never a silent truncation. */
+	/* Parallel anyOf branches whose fan-outs add up past the matcher cap are rejected at compile time. */
 	{
 		std::string nested = R"({"anyOf":[)";
 		for (int o = 0; o < 8; o++) {
@@ -854,8 +855,23 @@ void test_schema_review_regressions()
 			nested += "]}";
 		}
 		nested += "]}";
-		auto wide = schema_grammar(nested);
-		CHECK(wide != nullptr, "wide nested anyOf compiles");
+		std::string e2;
+		CHECK(schema_grammar(nested, &rc, &e2) == nullptr && rc == -ENOTSUP && e2.find("ambiguous") != std::string::npos,
+		      "8 x 200 parallel anyOf branches are rejected: " + e2);
+	}
+	/* A grammar that still overflows at decode time fails the constraint safe, never silently truncated. */
+	{
+		GrammarBuilder b;
+		std::vector<GrammarBuilder::Seq> outer;
+		for (int o = 0; o < 8; o++) {
+			std::vector<GrammarBuilder::Seq> inner;
+			for (int i = 0; i < 200; i++)
+				inner.push_back(b.literal("k" + std::to_string(o) + "_" + std::to_string(i) + "\""));
+			outer.push_back({b.byte('"'), GrammarBuilder::ref(b.alt_rule(std::move(inner)))});
+		}
+		const uint32_t root = b.alt_rule(std::move(outer));
+		auto wide = std::make_shared<Grammar>();
+		CHECK(b.finish(root, *wide, &err) == 0, err);
 		GrammarMatcher m(wide);
 		CHECK(!m.overflowed() && m.advance("\"") && m.overflowed(), "1600 states after the opening quote exceed the cap");
 		std::mt19937 rng(5u);
@@ -868,8 +884,8 @@ void test_schema_review_regressions()
 		size_t n_allowed = 0;
 		for (uint32_t i = 0; i < V; i++)
 			n_allowed += std::isfinite(logits[i]) ? 1u : 0u;
-		CHECK(gc.failed() && n_allowed == 1u && std::isfinite(logits[static_cast<size_t>(v.eos)]),
-		      "overflowed matcher fails safe to EOS only");
+		CHECK(gc.failed() && gc.overflowed() && n_allowed == 1u && std::isfinite(logits[static_cast<size_t>(v.eos)]),
+		      "overflowed matcher fails safe to EOS only and reports the overflow");
 	}
 
 	/* Extra keys never repeat declared names. */
@@ -1040,6 +1056,149 @@ void test_constraint_and_tool_review_regressions()
 		CHECK(c == "<b>Bold</b>" && calls.empty(), "streamed llama text");
 	}
 	std::printf("[PASS] constraint_and_tool_review_regressions\n");
+}
+
+/* Runs fn on a thread with a 512 KiB stack (what server connection threads get by default on macOS). */
+void run_on_small_stack(const std::function<void()> &fn)
+{
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 512u * 1024u);
+	pthread_t th;
+	auto trampoline = [](void *p) -> void * {
+		(*static_cast<const std::function<void()> *>(p))();
+		return nullptr;
+	};
+	if (pthread_create(&th, &attr, trampoline, const_cast<std::function<void()> *>(&fn)) == 0)
+		pthread_join(th, nullptr);
+	pthread_attr_destroy(&attr);
+}
+
+void test_round2_regressions()
+{
+	int rc = 0;
+	std::string err;
+	/* Long property names and deep literal trees build without recursion (512 KiB stack). */
+	{
+		int rc_name = 1, rc_huge = 1, rc_enum = 1;
+		bool name_ok = false, enum_ok = false;
+		run_on_small_stack([&]() {
+			const std::string name(1800, 'a');
+			auto g = schema_grammar(R"({"type":"object","properties":{")" + name + R"(":{"type":"integer"}},"additionalProperties":true})",
+						&rc_name);
+			name_ok = g && full_match(g, "{\"" + name + "\":1,\"b\":2}") && !full_match(g, "{\"" + name + "\":1,\"" + name + "\":2}");
+			schema_grammar(R"({"type":"object","properties":{")" + std::string(60000, 'a') +
+					       R"(":{"type":"integer"}},"additionalProperties":true})",
+				       &rc_huge);
+			std::string en = R"({"enum":[)";
+			for (int i = 0; i < 1500; i++)
+				en += (i ? ",\"" : "\"") + std::string(static_cast<size_t>(i), 'a') + "b\"";
+			en += "]}";
+			auto ge = schema_grammar(en, &rc_enum);
+			enum_ok = ge && full_match(ge, "\"" + std::string(1499, 'a') + "b\"") && !full_match(ge, "\"" + std::string(1500, 'a') + "b\"");
+		});
+		CHECK(rc_name == 0 && name_ok, "1800-char property name with extra keys compiles on a small stack");
+		CHECK(rc_huge == 0 || rc_huge == -E2BIG, "60000-char property name compiles or reports a size limit");
+		CHECK(rc_enum == 0 && enum_ok, "1500-level literal tree compiles on a small stack");
+	}
+	/* Fan-out across parallel anyOf branches is checked at compile time; recursive unions are not penalized. */
+	{
+		std::string props, branches;
+		for (int i = 0; i < 46; i++) {
+			props += (i ? "," : "") + std::string("\"f") + std::to_string(i) + R"(":{"type":"string"})";
+			branches += (i ? "," : "") + std::string(R"({"required":["f)") + std::to_string(i) + "\"]}";
+		}
+		std::string e2;
+		CHECK(schema_grammar(R"({"type":"object","properties":{)" + props + R"(},"additionalProperties":false,"anyOf":[)" +
+					     branches + "]}",
+				     &rc, &e2) == nullptr && rc == -ENOTSUP,
+		      "at least one of 46 fields is rejected up front: " + e2);
+		auto objs = [](int n_branches, int n_props) {
+			std::string s = R"({"anyOf":[)";
+			for (int b = 0; b < n_branches; b++) {
+				s += (b ? "," : "") + std::string(R"({"type":"object","properties":{)");
+				for (int p = 0; p < n_props; p++)
+					s += (p ? "," : "") + std::string("\"b") + std::to_string(b) + "p" + std::to_string(p) + R"(":{"type":"integer"})";
+				s += "}}";
+			}
+			return s + "]}";
+		};
+		CHECK(schema_grammar(objs(40, 26), &rc) == nullptr && rc == -ENOTSUP, "40 x 26 optional properties rejected");
+		auto ok20 = schema_grammar(objs(20, 30));
+		CHECK(ok20 && full_match(ok20, R"({"b3p7":1,"b3p9":2})"), "20 x 30 optional properties still compile");
+		std::string ast = R"({"$defs":{"E":{"anyOf":[)";
+		for (int k = 0; k < 40; k++)
+			ast += (k ? "," : "") + std::string(R"({"type":"object","properties":{"kind":{"const":"k)") + std::to_string(k) +
+			       R"("},"arg":{"$ref":"#/$defs/E"}},"required":["kind"]})";
+		ast += R"(]}},"$ref":"#/$defs/E"})";
+		auto ag = schema_grammar(ast, &rc, &e2);
+		CHECK(ag && full_match(ag, R"({"kind":"k3","arg":{"kind":"k39"}})"), "recursive 40-kind union compiles: " + e2);
+	}
+	/* enum / const respect a sibling type, including one merged in from an anyOf parent. */
+	auto te = schema_grammar(R"({"type":"string","anyOf":[{"const":"a"},{"const":1}]})");
+	CHECK(te && full_match(te, R"("a")") && !full_match(te, "1"), "anyOf branch whose const contradicts the type drops out");
+	auto te2 = schema_grammar(R"({"type":"string","enum":["a",1]})");
+	CHECK(te2 && full_match(te2, R"("a")") && !full_match(te2, "1"), "enum values outside the type are dropped");
+	/* Draft-4 boolean exclusive bounds stay with their own bound when allOf merges bounds. */
+	auto x4 = schema_grammar(R"({"allOf":[{"type":"integer","minimum":3,"exclusiveMinimum":true},{"minimum":5}]})");
+	CHECK(x4 && full_match(x4, "5") && full_match(x4, "9") && !full_match(x4, "4"), "draft-4 exclusiveMinimum in allOf");
+	auto x5 = schema_grammar(R"({"allOf":[{"type":"integer","minimum":3,"exclusiveMinimum":true},{"minimum":5,"maximum":5}]})");
+	CHECK(x5 && full_match(x5, "5") && !full_match(x5, "6"), "draft-4 exclusiveMinimum with a tighter closed range");
+
+	/* Qwen XML: raw enum literals (incl. null), multi-part allOf objects, closing tags inside values. */
+	std::vector<ToolFunction> tools;
+	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object",
+		"$defs":{"Loc":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}},
+		"properties":{"mixed":{"type":["string","null"],"enum":["a","b",null]},"lit":{"enum":["x",1,true]},
+		"multi":{"allOf":[{"$ref":"#/$defs/Loc"},{"required":["city"]}]},"note":{"type":"string"}}}}},
+		{"type":"function","function":{"name":"h","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}}])"),
+			  tools, &err) == 0, err);
+	auto pcall = [&](const std::string &params) {
+		return "<tool_call>\n<function=f>\n" + params + "</function>\n</tool_call>";
+	};
+	for (size_t chunk : {1u, 3u, 1000u}) {
+		ParseOut o = run_parser(ToolCallFormat::QwenXml, &tools,
+					pcall("<parameter=mixed>\na\n</parameter>\n<parameter=lit>\n1\n</parameter>\n"
+					      "<parameter=multi>\n{\"city\": \"a</parameter>b</tool_call>\"}\n</parameter>\n"
+					      "<parameter=note>\nsay </tool_call> or </function> here\n</parameter>\n") + "\nDone.",
+					chunk);
+		CHECK(o.calls.size() == 1u &&
+			      o.calls[0].arguments ==
+				      R"({"mixed":"a","lit":1,"multi":{"city":"a</parameter>b</tool_call>"},"note":"say </tool_call> or </function> here"})" &&
+			      o.content == "\nDone.",
+		      "xml values keep closing tags (chunk " + std::to_string(chunk) + "): " +
+			      (o.calls.empty() ? std::string("<none>") : o.calls[0].arguments) + " content='" + o.content + "'");
+	}
+	ParseOut onull = run_parser(ToolCallFormat::QwenXml, &tools,
+				    pcall("<parameter=mixed>\nnull\n</parameter>\n<parameter=lit>\ntrue\n</parameter>\n"), 2u);
+	CHECK(onull.calls.size() == 1u && onull.calls[0].arguments == R"({"mixed":null,"lit":true})",
+	      "xml enum null / bool literals: " + (onull.calls.empty() ? std::string("<none>") : onull.calls[0].arguments));
+	ToolGrammarSpec spec;
+	spec.tools       = &tools;
+	spec.fmt         = ToolCallFormat::QwenXml;
+	spec.choice.mode = ToolChoiceMode::Function;
+	spec.choice.name = "f";
+	auto xg = std::make_shared<Grammar>();
+	CHECK(build_tool_call_grammar(spec, *xg, &err) == 0, err);
+	CHECK(full_match(xg, pcall("<parameter=mixed>\na\n</parameter>\n")) &&
+		      full_match(xg, pcall("<parameter=mixed>\nnull\n</parameter>\n<parameter=lit>\n1\n</parameter>\n")) &&
+		      !full_match(xg, pcall("<parameter=mixed>\n\"a\"\n</parameter>\n")) &&
+		      full_match(xg, pcall("<parameter=multi>\n{\"city\": \"R\"}\n</parameter>\n")) &&
+		      !full_match(xg, pcall("<parameter=multi>\nRome\n</parameter>\n")),
+	      "xml grammar: raw enum literals and multi-part allOf objects");
+	/* Hermes: a closing tag inside a JSON string is part of the arguments. */
+	ParseOut hz = run_parser(ToolCallFormat::Hermes, &tools,
+				 "<tool_call>\n{\"name\": \"h\", \"arguments\": {\"text\": \"x</tool_call>y\"}}\n</tool_call>", 2u);
+	CHECK(hz.calls.size() == 1u && hz.calls[0].arguments == R"({"text":"x</tool_call>y"})" && hz.content.empty(),
+	      "hermes closing tag inside a string: content='" + hz.content + "'");
+	/* Whitespace after text that follows a call does not depend on chunking. */
+	const std::string after = "<tool_call>\n{\"name\": \"h\", \"arguments\": {}}\n</tool_call>\n\nDone.\n";
+	for (size_t chunk : {1u, 2u, 5u, 1000u}) {
+		ParseOut o = run_parser(ToolCallFormat::Hermes, &tools, after, chunk);
+		CHECK(o.calls.size() == 1u && o.content == "\n\nDone.\n",
+		      "post-call text with chunk " + std::to_string(chunk) + ": '" + o.content + "'");
+	}
+	std::printf("[PASS] round2_regressions\n");
 }
 
 /* ---- Chat templates ---------------------------------------------------- */
@@ -1685,6 +1844,7 @@ int main()
 	test_tool_grammars();
 	test_schema_review_regressions();
 	test_constraint_and_tool_review_regressions();
+	test_round2_regressions();
 	test_tool_chat_templates();
 	test_chat_template_review_fixes();
 	test_chat_template_token_merging();
