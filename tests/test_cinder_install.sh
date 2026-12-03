@@ -25,14 +25,14 @@ fail() {
 echo "=== test_cinder_install.sh ==="
 
 # 1. ./install.sh --dry-run (default)
-echo "  [1/7] testing ./install.sh --dry-run (default)"
+echo "  [1/8] testing ./install.sh --dry-run (default)"
 dry_default="$(bash "$ROOT/install.sh" --dry-run)"
 grep -q "TinyGPU.app" <<<"$dry_default" || fail "default dry-run missing TinyGPU.app"
 grep -q "llvm@22" <<<"$dry_default" || fail "default dry-run missing llvm@22"
 grep -q "install-prefix.sh" <<<"$dry_default" || fail "default dry-run missing install-prefix.sh"
 
 # 2. ./install.sh --dry-run --extra radv,llama-vulkan
-echo "  [2/7] testing ./install.sh --dry-run --extra radv,llama-vulkan"
+echo "  [2/8] testing ./install.sh --dry-run --extra radv,llama-vulkan"
 dry_extra="$(bash "$ROOT/install.sh" --dry-run --extra radv,llama-vulkan)"
 grep -q "radv" <<<"$dry_extra" || fail "extra dry-run missing radv"
 grep -q "llama-vulkan" <<<"$dry_extra" || fail "extra dry-run missing llama-vulkan"
@@ -40,7 +40,7 @@ grep -q "meson" <<<"$dry_extra" || fail "extra dry-run missing meson"
 grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
 
 # 3. Build fast offline core artifacts needed for staging check
-echo "  [3/7] building cli, cinder-stat, and libcinder_metal.dylib"
+echo "  [3/8] building cli, cinder-stat, and libcinder_metal.dylib"
 make -C "$ROOT" -s cli cinder-stat metal
 
 # The Metal 4 library is optional (built only when the toolchain supports it); make sure
@@ -55,7 +55,7 @@ fi
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
-echo "  [4/7] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
+echo "  [4/8] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
 bash "$ROOT/scripts/install-prefix.sh" \
   --prefix "$TMP_PREFIX" \
   --bin-dir "$TMP_BIN" \
@@ -88,7 +88,7 @@ for artifact in \
 done
 
 # 5. Invoke staged binary directly and via symlink from /tmp
-echo "  [5/7] invoking staged cinder and symlink from /tmp"
+echo "  [5/8] invoking staged cinder and symlink from /tmp"
 ver_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" --version)"
 grep -q "0.1.0-test" <<<"$ver_out" || fail "cinder --version output unexpected: $ver_out"
 
@@ -106,7 +106,7 @@ PYEOF
 # 6. Verify release archive generation (--dist-dir --stage-existing)
 TMP_DIST="$TMP_ROOT/dist"
 TMP_EXTRACT="$TMP_ROOT/extract"
-echo "  [6/7] verifying --dist-dir release archive + SHA256SUMS"
+echo "  [6/8] verifying --dist-dir release archive + SHA256SUMS"
 bash "$ROOT/scripts/install-prefix.sh" \
   --dist-dir "$TMP_DIST" \
   --version "0.1.0-test" \
@@ -139,7 +139,7 @@ dist_ver_json="$(cd /tmp && "$EXTRACTED_ROOT/bin/cinder" version --json)"
 grep -q '"layout":"installed"' <<<"$dist_ver_json" || fail "extracted archive cinder version --json failed: $dist_ver_json"
 
 # 7. Verify scripts/fetch-mac-linuxgpu.sh against a temporary local git repo
-echo "  [7/7] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
+echo "  [7/8] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
 MOCK_UPSTREAM="$TMP_ROOT/mock_mlg_upstream"
 MOCK_MLG_DEST="$TMP_ROOT/mock_mlg_dest"
 mkdir -p "$MOCK_UPSTREAM"
@@ -168,6 +168,62 @@ MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$PIN_SHA" MLG_DIR="$MOCK_MLG_DEST"  
 # Mismatched pin must fail cleanly
 if MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$OTHER_SHA" MLG_DIR="$MOCK_MLG_DEST"   bash "$ROOT/scripts/fetch-mac-linuxgpu.sh" >/dev/null 2>&1; then
   fail "fetch-mac-linuxgpu should reject mismatched commit pin"
+fi
+
+# 8. Verify scripts/render-homebrew-formula.sh (valid render, placeholder check, ruby -c, negative inputs)
+echo "  [8/8] testing scripts/render-homebrew-formula.sh"
+DIST_SHA256="$(awk '{print $1}' "${ARCHIVE}.sha256")"
+DIST_SHA256_UPPER="$(printf '%s' "$DIST_SHA256" | tr '[:lower:]' '[:upper:]')"
+RENDERED_FORMULA="$TMP_ROOT/Formula/cinder.rb"
+
+bash "$ROOT/scripts/render-homebrew-formula.sh" \
+  --version "0.1.0-test" \
+  --sha256 "$DIST_SHA256_UPPER" \
+  --template "$ROOT/packaging/homebrew/cinder.rb.in" \
+  --output "$RENDERED_FORMULA"
+
+[[ -f "$RENDERED_FORMULA" ]] || fail "rendered Homebrew formula missing"
+if grep -qE '@[A-Z0-9_]+@' "$RENDERED_FORMULA"; then
+  fail "rendered Homebrew formula still contains @...@ placeholders"
+fi
+grep -q 'version "0.1.0-test"' "$RENDERED_FORMULA" || fail "rendered formula missing version"
+grep -q 'releases/download/v0.1.0-test/cinder-0.1.0-test-macos-arm64.tar.gz' "$RENDERED_FORMULA" || fail "rendered formula missing expected release url"
+grep -q "sha256 \"${DIST_SHA256}\"" "$RENDERED_FORMULA" || fail "rendered formula missing lowercase sha256"
+grep -q 'cinder gpu --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder gpu --help smoke test"
+
+if command -v ruby >/dev/null 2>&1; then
+  ruby -c "$RENDERED_FORMULA" >/dev/null || fail "rendered formula failed ruby -c"
+fi
+
+# Stdout mode must match file output byte-for-byte
+RENDERED_STDOUT="$TMP_ROOT/cinder_stdout.rb"
+bash "$ROOT/scripts/render-homebrew-formula.sh" \
+  --version "0.1.0-test" \
+  --sha256 "$DIST_SHA256" > "$RENDERED_STDOUT"
+cmp -s "$RENDERED_FORMULA" "$RENDERED_STDOUT" || fail "stdout render differs from --output file"
+
+# Invalid version inputs must fail
+for bad_ver in "v0.1.0" "0.1" "not-a-version" "1.2.3+build" "1.2.3-." "1.2.3-.." "1.2.3-" ""; do
+  if bash "$ROOT/scripts/render-homebrew-formula.sh" \
+      --version "$bad_ver" --sha256 "$DIST_SHA256" >/dev/null 2>&1; then
+    fail "render-homebrew-formula should reject invalid version '$bad_ver'"
+  fi
+done
+
+# Invalid sha256 inputs must fail
+for bad_sha in "deadbeef" "$(printf 'z%.0s' {1..64})" "${DIST_SHA256}0" ""; do
+  if bash "$ROOT/scripts/render-homebrew-formula.sh" \
+      --version "0.1.0" --sha256 "$bad_sha" >/dev/null 2>&1; then
+    fail "render-homebrew-formula should reject invalid sha256 '$bad_sha'"
+  fi
+done
+
+# Template with unreplaced placeholder must fail
+BAD_TEMPLATE="$TMP_ROOT/bad.rb.in"
+printf 'class Bad < Formula\n  url "@UNREPLACED_TOKEN@"\nend\n' > "$BAD_TEMPLATE"
+if bash "$ROOT/scripts/render-homebrew-formula.sh" \
+    --version "0.1.0" --sha256 "$DIST_SHA256" --template "$BAD_TEMPLATE" >/dev/null 2>&1; then
+  fail "render-homebrew-formula should reject template with unreplaced placeholders"
 fi
 
 echo "=== ALL test_cinder_install.sh PASSED ==="
