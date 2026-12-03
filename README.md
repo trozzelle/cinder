@@ -8,7 +8,7 @@ Apple Silicon Macs support Thunderbolt 5 (`80 Gb/s`) but do not include a native
 
 On top of `cinderd`, Cinder provides:
 
-- **Unified Native CLI & Relocatable Packaging (`cinder`, `./install.sh`):** Zero-dependency C++20 entrypoint (`serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `status`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `version`) with executable-relative prefix resolution (`~/.local/cinder`), automatic prerequisite installation, and relocatable release archives (`make dist`).
+- **Unified Native CLI & Relocatable Packaging (`cinder`, `./install.sh`):** Zero-dependency C++20 entrypoint (`serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `gpu`, `status`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `version`) with executable-relative prefix resolution (`~/.local/cinder`), automatic prerequisite installation, and relocatable release archives (`make dist`).
 - **Persistent GPU Daemon & Telemetry (`cinderd`, `cinder-stat`):** Single-GPU ownership with per-client crash isolation, zero-copy `MAP_SHARED` DART slab transport, zero-leak client teardown, live GPU sensors/memory/DART telemetry, `launchd` background services, and optional Negent Dockr telemetry integration.
 - **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside an N-slot cross-GPU FIFO handoff ring (`cinder_metal_ring`) with ARM64 coherence barriers for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
 - **Heterogeneous Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`):** Self-contained C++20/ObjC++ LLM runtime with symmetric CPU, Metal 4 MSL, and AMD `gfx1201` HIP 7 backends:
@@ -153,7 +153,34 @@ models:
     checkEndpoint: /health
 ```
 
-### 5. Background Services (`launchd`) & Dock Telemetry
+### 5. Multi-Device GPU Scheduling (`cinder gpu`)
+
+Coordinate Apple Silicon Metal and AMD R9700 workloads across terminals, scripts, and parallel development worktrees without a background scheduler daemon (state lives under `~/.cache/cinder/gpu`, overridable via `$CINDER_GPU_STATE_DIR`):
+
+```sh
+# Inspect Metal & R9700 leases, FIFO reservations, queue, history, and live cinderd telemetry
+cinder gpu status               # add --json for machine-readable output
+
+# Run synchronously in strict FIFO order (Metal and R9700 jobs overlap concurrently)
+cinder gpu run --device metal -- make exact-gate
+cinder gpu run --device r9700 -- cinder infer /path/to/model.gguf --mode single-hip --prompt "Hello"
+cinder gpu run --device both  -- cinder infer /path/to/model.gguf --mode layer-split --prompt "Hello"
+
+# Submit detached async jobs, follow logs, wait for exit code, or cancel cleanly
+JOB_ID=$(cinder gpu submit --device r9700 --label hip-check -- cinder infer /path/to/model.gguf --mode single-hip --prompt "Hello")
+cinder gpu logs "$JOB_ID" -f
+cinder gpu wait "$JOB_ID"
+cinder gpu cancel "$JOB_ID"     # terminates the full process group (--force sends SIGKILL)
+
+# Pause/resume scheduling on one GPU without blocking the other
+cinder gpu pause r9700 --reason "manual testing" --stop-services
+cinder gpu resume r9700
+```
+
+- **Strict FIFO dual-GPU reservation:** Queued `--device both` (or `all`) jobs reserve whichever GPU frees first so bursts of single-GPU jobs cannot starve heterogeneous dual-GPU runs.
+- **Automatic R9700 service yield & drain-restore:** Jobs targeting `r9700` automatically yield managed `launchd` model servers (`com.cinder.loom-serve`, `com.cinder.serve`) before running and restore them once the R9700 queue drains (pass `--no-yield` to opt out).
+
+### 6. Background Services (`launchd`) & Dock Telemetry
 
 Install persistent user LaunchAgents (`com.cinder.cinderd`, optional `com.cinder.serve` or `com.cinder.loom-serve`, and optional `com.cinder.dock-agent` for Negent Console v1):
 
@@ -177,7 +204,7 @@ cinder service uninstall
 
 Keep models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC prompts (`cinder service install` warns if a `/Volumes/*` path is configured).
 
-### 6. Optional Compatibility Runtimes & `cinder exec`
+### 7. Optional Compatibility Runtimes & `cinder exec`
 
 ```sh
 # Inspect or install optional runtimes into your prefix
@@ -209,7 +236,7 @@ zig build native-hip -Dhip=true -Dhip-arch=gfx1201 -Doptimize=ReleaseFast \
 ./zig-out/native-hip/bin/tensorfold-native serve /path/to/model-dir --host 127.0.0.1 --port 18099 --context 4096
 ```
 
-> **Note:** Pause any active resident VRAM consumer (such as `com.cinder.loom-serve`) before launching another large HIP/Vulkan/engine client so VRAM and KFD queue scheduling are not contended.
+> **Note:** Wrap R9700 commands with `cinder gpu run --device r9700 -- ...` (or run `cinder gpu pause r9700 --stop-services`) so managed resident VRAM consumers (`com.cinder.loom-serve`, `com.cinder.serve`) are yielded cleanly before launching another large HIP/Vulkan/engine client.
 
 ## Building from Source & Release Packaging
 

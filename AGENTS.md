@@ -28,6 +28,20 @@ Cinder is a zero-SIP userspace AMD RDNA 4 (`amdgpu` + `amdkfd`) runtime and hete
 - In every code PR description and verification comment, explicitly state each affected backend/platform as **`verified`** (with commands/models run) or **`unrun`** (e.g., `CPU: verified | Metal 4: verified | R9700 HIP: unrun (mock-only)`). **Unrun is never implied passed.**
 - Never kill a DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` or `cinder_probe` is safe because unmodified `TinyGPU.app` stays alive and `Stop_Impl` cleans up client DMA handles.
 
+## Multi-Device GPU Scheduling for Development (`cinder gpu`)
+
+Use `cinder gpu` (`./build/cinder gpu` in-tree or installed `cinder gpu`, state under `~/.cache/cinder/gpu` or `$CINDER_GPU_STATE_DIR`) to coordinate live GPU tests, parity checks, and benchmarks across concurrent sessions or `git worktree`s (superseding single-lock `scripts/cinder-gpu-lock.sh` for multi-device workflows):
+
+- **Device targeting & parallelism:**
+  - `--device metal` (Metal 4-only tests/gates such as `make exact-gate`, `make perf-gate`, `make test-engine-fp8-metal`, `make test-engine-exl3-metal`) runs in parallel with R9700 workloads without disturbing resident R9700 services.
+  - `--device r9700` (R9700 HIP 7 / Vulkan / HSA runs) automatically yields managed LaunchAgents (`com.cinder.loom-serve`, `com.cinder.serve`) before execution and restores them once the R9700 queue drains (pass `--no-yield` to opt out).
+  - `--device both` / `all` (heterogeneous dual-GPU `layer-split`, `expert-split`, `speculative`, `prefill-decode`, or `test-metal-dual` runs) uses strict FIFO head-of-line reservation so single-GPU bursts cannot starve dual-GPU jobs.
+- **Sync & async workflows:**
+  - Synchronous: `cinder gpu run --device <metal|r9700|both> [--timeout SECS] [--no-wait] [--label NAME] -- <cmd...>`
+  - Detached async: `cinder gpu submit --device <metal|r9700|both> -- <cmd...>`, monitored via `cinder gpu status [--json]`, `cinder gpu logs <job_id> [-n N] [-f]`, `cinder gpu wait <job_id>`, and stopped cleanly via `cinder gpu cancel <job_id> [--force]`.
+  - Maintenance / manual exclusivity: `cinder gpu pause <metal|r9700|both> [--reason TEXT] [--stop-services]` and `cinder gpu resume <metal|r9700|both>` (pausing one GPU does not block scheduling on the other).
+- **Service & process hygiene:** Never kill unmanaged GPU processes or `cinderd`; `cinder gpu` only auto-yields managed `launchd` model servers (`com.cinder.loom-serve`, `com.cinder.serve`) via `launchctl`.
+
 ## Inference Engine Format Encapsulation Contract (`docs/adr/0002-weight-format-encapsulation-contract.md`)
 
 When implementing a new weight format (e.g., EXL3, FP8, AWQ, GPTQ, ParoQuant) or modifying an existing one (GGUF, MLX Affine), you MUST preserve these non-negotiable architectural seams:
