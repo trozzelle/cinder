@@ -18,13 +18,16 @@
  * (metal4_quant_exl3.metal). The Metal 3.1 kernels below the guard use the simdgroup_matrix
  * engine of metal_mma.metal verbatim:
  *   matmul_exl3_gemv                       decode / Scalar path, 1 token per threadgroup row
+ *   matmul_exl3_gemv_splitk / _reduce      deterministic 2-pass Split-K decode GEMV (128 / 32 threads)
  *   matmul_exl3_mma                        32 x 128 matrix-core prefill
  *   moe_gate_up_swiglu_exl3                per-token MoE gate + up + SwiGLU (separate or fused)
- *   moe_down_weighted_reduce_exl3          per-token MoE down + weighted reduce (no atomics)
+ *   moe_gate_up_exl3_partial / _reduce     deterministic 2-pass Split-K MoE gate/up (128 / 32 threads)
+ *   moe_down_weighted_reduce_exl3          single-pass MoE down + weighted reduce fallback (no atomics)
+ *   moe_down_exl3_partial / _reduce        top_k-parallel + Split-K MoE down (128 / 32 threads)
  *   moe_grouped_gate_up_swiglu_exl3_mma    token-grouped MoE gate/up SwiGLU
  *   moe_grouped_down_exl3_mma              token-grouped MoE down
- * All of them run 128 threads (4 simdgroups) per threadgroup, one 128-column Hadamard block of
- * the output per threadgroup column.
+ * Compute kernels run 128 threads (4 simdgroups) per 128-column Hadamard block; Split-K reduction
+ * kernels run 32 threads (1 simdgroup) with zero threadgroup barriers.
  */
 #ifndef CINDER_ENGINE_QUANT_EXL3_METAL
 #define CINDER_ENGINE_QUANT_EXL3_METAL

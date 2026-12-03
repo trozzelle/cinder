@@ -798,6 +798,9 @@ void test_matmul_parity(id<MTLDevice> dev,
 	add(256u, 384u, 8u, Exl3Codebook::Mcg);
 	add(256u, 384u, 6u, Exl3Codebook::Inst3);
 	add(128u, 128u, 8u, Exl3Codebook::Mul1);
+	/* Split-K > 1 shapes (K >= 512 -> total_chunks >= 4) on unpadded & padded R */
+	add(1024u, 256u, 8u, Exl3Codebook::Mcg);
+	add(1024u, 200u, 5u, Exl3Codebook::Mul1);
 
 	struct PathCase {
 		MatmulPath path;
@@ -813,9 +816,9 @@ void test_matmul_parity(id<MTLDevice> dev,
 		paths.push_back({MatmulPath::Mpp, 8u, true});
 		paths.push_back({MatmulPath::Mpp, 64u, true});
 		paths.push_back({MatmulPath::Mpp, 129u, true});
-		paths.push_back({MatmulPath::Auto, 65u, true}); /* Auto resolves to Mpp with the Metal 4 library */
+		paths.push_back({MatmulPath::Auto, 65u, true}); /* Auto selects MMA/MPP by (n_tokens, R) */
 	} else {
-		paths.push_back({MatmulPath::Auto, 65u, true}); /* ... and to Wmma without it */
+		paths.push_back({MatmulPath::Auto, 65u, true}); /* ... and MMA without Metal 4 */
 	}
 
 	std::mt19937 rng(8301u);
@@ -949,6 +952,8 @@ void test_moe_decode_parity(id<MTLDevice> dev, id<MTLCommandQueue> queue, const 
 		{256u, 128u, 256u, true,  false}, /* fused gate_up, one block per half */
 		{256u, 256u, 128u, true,  true},  /* fused gate_up, two blocks per half */
 		{384u, 256u, 256u, false, false}, /* three K macro-steps, two column blocks */
+		{512u, 512u, 512u, false, false}, /* Split-K > 1 separate heterogeneous gate/up + down */
+		{512u, 512u, 300u, true,  true},  /* Split-K > 1 fused gate/up + padded down + shared suh */
 	};
 	const uint32_t exp_start = 1u, exp_end = 3u; /* local experts [1, 3) of 4 */
 	const uint32_t n_tokens = 4u, top_k = 2u;

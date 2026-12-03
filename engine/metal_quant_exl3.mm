@@ -8,11 +8,11 @@
  *   plane 2  svh      F16 / BF16 / F32 OutputVec [R]  or Tiled2D(128, 1) when N_pad > R
  *   format_flags = codebook | (half-bit ? 4 : 0), format_meta = {halves, N_pad}, group_size = 128
  *
- * Dispatch (all kernels run 128 threads per threadgroup, one 128-column Hadamard block per
- * threadgroup column; N_pad is always a multiple of 128):
- *   Scalar, or n_tokens < kWmmaMinTokens   matmul_exl3_gemv        grid (N_pad / 128, n_tokens)
- *   Wmma (Auto without Metal 4)            matmul_exl3_mma         grid (N_pad / 128, ceil(n / 32))
- *   Mpp  (Auto with Metal 4)               matmul_exl3_mpp         grid (N_pad / 128, ceil(n / 64))
+ * Dispatch (compute kernels run 128 threads / 4 simdgroups per 128-column Hadamard block;
+ * Split-K / top_k-parallel reduction kernels run 32 threads / 1 simdgroup with zero barriers):
+ *   Scalar / small-M Auto                  matmul_exl3_gemv or Split-K partial+reduce
+ *   Wmma / medium-M Auto                   matmul_exl3_mma         grid (N_pad / 128, ceil(n / 32))
+ *   Mpp  / large-M Auto (with Metal 4)     matmul_exl3_mpp         grid (N_pad / 128, ceil(n / 64))
  * Embedding lookup is not an EXL3 operation (embeddings stay GgmlBlock): encode_embed is
  * -ENOTSUP. The token-grouped MoE kernels consume the indirect dispatch records of
  * moe_group_tokens unchanged (see quant_exl3.metal for the 64 -> 128 column mapping).
@@ -267,12 +267,17 @@ id<MTLComputePipelineState> exl3_get_specialized_pso(const Exl3MetalState *st,
 	id<MTLComputePipelineState> pso = make_pso(st->device, lib, meta.name, true, halves, codebook);
 	if (pso == nil || [pso maxTotalThreadsPerThreadgroup] < METAL_MATMUL_THREADS) {
 		release_pso(pso);
+		/* Cache retained fallback so a deterministic specialization failure is not retried per dispatch. */
+		slot.store(static_cast<void *>([fallback retain]), std::memory_order_release);
 		return fallback;
 	}
 	slot.store(static_cast<void *>(pso), std::memory_order_release);
 	return pso;
 }
 
+/* Private grow-on-demand scratch for Split-K / top_k-parallel decode. Callers serialize
+ * command encoding per MetalBackend instance on one command queue (buffer stays retained by
+ * each command buffer once encoded). */
 id<MTLBuffer> exl3_ensure_scratch(const Exl3MetalState *st, size_t need_bytes)
 {
 	if (!st || st->device == nil || need_bytes == 0u || need_bytes > kExl3MaxScratch)
