@@ -220,17 +220,17 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
-            EXTRA_ARGS=()
+            CREATE_ARGS=(
+              --title "Cinder ${TAG}"
+              --generate-notes
+            )
             if [[ "$IS_PRERELEASE" == "true" ]]; then
-              EXTRA_ARGS+=(--prerelease)
+              CREATE_ARGS+=(--prerelease)
             fi
             if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-              EXTRA_ARGS+=(--target "$GITHUB_SHA")
+              CREATE_ARGS+=(--target "$GITHUB_SHA")
             fi
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --title "Cinder ${TAG}" \
-              --generate-notes \
-              "${EXTRA_ARGS[@]}"
+            gh release create "$TAG" "${ASSETS[@]}" "${CREATE_ARGS[@]}"
           fi
 
   update-homebrew-tap:
