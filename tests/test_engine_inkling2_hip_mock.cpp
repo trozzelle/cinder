@@ -1603,6 +1603,8 @@ struct BigUpload {
 	int            mallocs       = 0; /* device allocations made by the upload */
 	int            syncs         = 0; /* event synchronizations inside the upload */
 	int            pending       = -1; /* asynchronous operations still in flight when the upload returned */
+	int            live_before   = -1; /* device allocations alive before the upload ... */
+	int            live_after    = -1; /* ... and the moment it returned, before any backend teardown */
 };
 
 HipQuantOps big_upload_ops()
@@ -1619,9 +1621,11 @@ HipQuantOps big_upload_ops()
 		u->copies_before        = s->memcpy_count;
 		const int mallocs       = s->malloc_count;
 		const int syncs         = s->event_sync_count;
+		u->live_before          = s->active_allocs;
 		u->rc                   = dev_ops->alloc_upload(dev_ops->ctx, u->host, u->bytes, u->dev);
 		u->log_last             = s->copy_log_count;
 		u->pending              = s->pending_async_ops;
+		u->live_after           = s->active_allocs;
 		u->mallocs              = s->malloc_count - mallocs;
 		u->syncs                = s->event_sync_count - syncs;
 		return u->rc;
@@ -1707,6 +1711,8 @@ void test_chunked_h2d_upload()
 		CHECK(create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path, &ops, &u) == nullptr);
 		CHECK_EQ(u.rc, -EIO);
 		CHECK(u.dev == nullptr);
+		CHECK_EQ(u.mallocs, 1);
+		CHECK_EQ(u.live_after, u.live_before); /* the failed plane is freed on return, not at backend teardown */
 		CHECK_EQ(u.log_last - u.log_first, fail_chunk); /* the chunks before the failing one went through */
 		CHECK_EQ(st()->active_allocs, 0);
 		CHECK_EQ(st()->free_while_async_pending, 0);
@@ -3145,6 +3151,9 @@ void test_expert_split_validation()
 	CHECK_EQ(active, n * kTopK);
 
 	/* Order: experts of the visit, then its finish. */
+	/* The attention half of the open visit is not part of the cursor yet: no boundary hand-over until finish. */
+	CHECK(prim.write_hidden_to_shared(slab, kBoundaryOff, n, true) == -EINVAL);
+	CHECK(prim.write_hidden_to_shared(slab, kBoundaryOff, n, false) == -EINVAL);
 	CHECK(prim.run_layer_split_moe_finish(0u, n, nullptr, kOutOff, false, true) == -EINVAL); /* before the experts */
 	CHECK(prim.run_layer_split_moe_local(1u, n) == -EINVAL);                                 /* another visit */
 	CHECK(prim.run_layer_split_moe_local(0u, n + 1u) == -EINVAL);                            /* another token count */
@@ -3159,9 +3168,18 @@ void test_expert_split_validation()
 		CHECK(prim.run_layer_split_moe_finish(0u, n, slab, sz + 4u, true, f32) == -EINVAL);
 	}
 	CHECK_EQ(work_done(), before_finish);
+	CHECK(prim.write_hidden_to_shared(slab, kBoundaryOff, n, true) == -EINVAL); /* still open after the experts */
 	CHECK(prim.run_layer_split_moe_finish(0u, n, nullptr, kOutOff, false, true) == 0);
 	CHECK(prim.run_layer_split_moe_finish(0u, n, nullptr, kOutOff, false, true) == -EINVAL); /* the visit is consumed */
 	CHECK(prim.run_layer_split_moe_local(0u, n) == -EINVAL);
+	{
+		/* Finish committed the cursor: one block opened by visit 0, the state stands before visit 1. */
+		CHECK(prim.write_hidden_to_shared(slab, kBoundaryOff, n, true) == 0);
+		Inkling2BoundaryHeader h{};
+		std::memcpy(&h, p.slab.cpu() + kBoundaryOff, sizeof(h));
+		CHECK_EQ(h.visit_idx, 1u);
+		CHECK_EQ(h.nb, 1u);
+	}
 
 	/* A visit-range pass, a batched pass or an expert pass overwrites the scratch of a pending visit: it is dropped. */
 	CHECK(begin(1u, n, 0u, kInOff, kRouteOff, true) == 0);
@@ -3229,6 +3247,66 @@ void test_expert_split_validation()
 
 	p.primary.reset();
 	p.worker.reset();
+
+	/*
+	 * A pending visit that opens an attention-residual block stages its cursor: dropping it (a visit-range pass
+	 * re-runs the visit) must not leave that block counted, or the re-run opens a second one and walks off the
+	 * block-state buffer. The hand-over after the full re-run carries the block count of an undisturbed run.
+	 */
+	{
+		Model two;
+		CHECK(two.open(kGeoTwoBlock, &scales));
+		const uint32_t n_visits = static_cast<uint32_t>(visit_layers(kGeoTwoBlock).size());
+		const uint32_t coda     = n_visits - (kGeoTwoBlock.layers - kGeoTwoBlock.loop_end);
+		const uint32_t core_open = kGeoTwoBlock.loop_start + 2u; /* layer 4: opens a block inside the first pass */
+		CHECK_EQ(visit_layers(kGeoTwoBlock)[core_open] % kBlock, 0u);
+		CHECK_EQ(visit_layers(kGeoTwoBlock)[coda] % kBlock, 0u);
+		for (const uint32_t open_visit : {core_open, coda}) {
+			ExpertPair q;
+			CHECK(make_expert_pair(two, 4u, 8u, 0u, 4u, false, q));
+			ComputeBackend           &qp   = *q.primary;
+			cinder_metal_buf_t *const qslab = q.slab.buf();
+			auto handed_blocks = [&](uint32_t &nb_out) {
+				if (qp.write_hidden_to_shared(qslab, kBoundaryOff, n, true) != 0)
+					return false;
+				Inkling2BoundaryHeader h{};
+				std::memcpy(&h, q.slab.cpu() + kBoundaryOff, sizeof(h));
+				nb_out = h.nb;
+				return true;
+			};
+			CHECK(qp.embed_tokens(toks.data(), n) == 0);
+			CHECK(qp.run_layer_range_slot(0u, n_visits, 0u, pos, n) == 0);
+			uint32_t nb_clean = 0xDEADu;
+			CHECK(handed_blocks(nb_clean));
+
+			CHECK(qp.embed_tokens(toks.data(), n) == 0);
+			CHECK(qp.run_layer_range_slot(0u, open_visit, 0u, pos, n) == 0);
+			uint32_t nb_before = 0xDEADu;
+			CHECK(handed_blocks(nb_before));
+			active = 0xDEADu;
+			CHECK(qp.run_layer_split_moe_begin_slot(open_visit, 0u, pos, n, 0u, 4u, qslab, kInOff, kRouteOff,
+								true, &active) == 0);
+			CHECK(qp.write_hidden_to_shared(qslab, kBoundaryOff, n, true) == -EINVAL); /* the visit is open */
+			CHECK(qp.run_layer_range_slot(open_visit, open_visit + 1u, 0u, pos, n) == 0); /* drops it, re-runs it */
+			uint32_t nb_after = 0xDEADu;
+			CHECK(handed_blocks(nb_after));
+			CHECK_EQ(nb_after, nb_before + 1u); /* exactly the one block the visit opens */
+
+			/* The same through the batched begin, then on to the end of the schedule. */
+			CHECK(qp.embed_tokens(toks.data(), n) == 0);
+			CHECK(qp.run_layer_range_slot(0u, open_visit, 0u, pos, n) == 0);
+			BatchItem two_items[2] = {{0u, pos}, {1u, pos}};
+			CHECK(qp.run_layer_split_moe_begin_batched(open_visit, two_items, 2u, 0u, 4u, qslab, kInOff,
+								   kRouteOff, true, &active) == 0);
+			CHECK(qp.write_hidden_to_shared(qslab, kBoundaryOff, n, true) == -EINVAL);
+			CHECK(qp.run_layer_range_batched(open_visit, n_visits, two_items, 2u) == 0);
+			uint32_t nb_end = 0xDEADu;
+			CHECK(handed_blocks(nb_end));
+			CHECK_EQ(nb_end, nb_clean);
+			q.primary.reset();
+			q.worker.reset();
+		}
+	}
 	CHECK_EQ(st()->active_allocs, 0);
 	CHECK_EQ(st()->free_while_async_pending, 0);
 	std::printf("  [PASS] expert-split validation: order, layout, bounds, route header, dropped visits, worker limits\n");

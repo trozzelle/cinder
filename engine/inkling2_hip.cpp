@@ -862,6 +862,9 @@ public:
 			return -EINVAL;
 		if (n_tokens > n_hidden_ || depth_n_tokens_ != n_tokens || !s_.base)
 			return -EINVAL;
+		/* An open expert-split visit has run the attention half of a visit the cursor does not yet include. */
+		if (split_visit_ != 0xFFFFFFFFu)
+			return -EINVAL;
 		if ((byte_offset & 3u) != 0u)
 			return -EINVAL;
 
@@ -1055,10 +1058,10 @@ public:
 		rc = run_visit_pre_moe(slot_id, pos, n_tokens, 0u, visit, cur.nb, has_msgs);
 		if (rc != 0)
 			return rc;
-		depth_cur_ = cur;
-		n_hidden_  = n_tokens;
+		n_hidden_ = n_tokens;
 
-		split_batched_ = false;
+		split_depth_cur_ = cur;
+		split_batched_   = false;
 		split_slot_id_ = slot_id;
 		split_batch_items_.clear();
 		return finish_split_moe_route(visit, phys, n_tokens, remote_exp_start, remote_exp_end,
@@ -1112,10 +1115,10 @@ public:
 				return rc;
 			end_cur = row_cur;
 		}
-		depth_cur_ = end_cur;
-		n_hidden_  = n_items;
+		n_hidden_ = n_items;
 
-		split_batched_ = true;
+		split_depth_cur_ = end_cur;
+		split_batched_   = true;
 		split_slot_id_ = 0u;
 		split_batch_items_.assign(items, items + n_items);
 		return finish_split_moe_route(visit, phys, n_items, remote_exp_start, remote_exp_end,
@@ -1243,6 +1246,7 @@ public:
 
 		const uint32_t next_v = visit + 1u;
 		depth_visit_idx_      = next_v;
+		depth_cur_            = split_depth_cur_;
 		prune_dead_loop_state(depth_cur_, next_v);
 		if (next_v == static_cast<uint32_t>(schedule_.size()))
 			final_blocks_ = depth_cur_.nb;
@@ -1501,8 +1505,10 @@ private:
 				rc = sync();
 			else
 				(void)sync();
-			if (rc != 0)
+			if (rc != 0) {
+				free_one(pool, ptr);
 				return rc;
+			}
 			off += chunk;
 		}
 		out_ptr = ptr;
@@ -2326,6 +2332,7 @@ private:
 		split_batched_     = false;
 		split_local_ready_ = false;
 		split_slot_id_     = 0u;
+		split_depth_cur_   = HipDepthCursor{};
 		split_batch_items_.clear();
 	}
 
@@ -2414,6 +2421,8 @@ private:
 			const uint32_t nbank = (cur.nb > n_prelude_blks + 1u)
 						       ? (cur.nb - n_prelude_blks - 1u)
 						       : 0u;
+			if (nbank > n_bank_)
+				return -EINVAL;
 			int rc = 0;
 			if (nbank > 0u) {
 				const float *src_blocks =
@@ -2890,6 +2899,8 @@ private:
 		/* The first layer of each block opens a new residual stream. */
 		const bool opens = (layer % ik.attn_res_block) == 0u;
 		if (opens) {
+			if (nb >= max_blocks_)
+				return -EINVAL;
 			float *slot_row = s_.blocks + (static_cast<size_t>(nb) * cap + t0) * dsz;
 			rc = k_rmsnorm(x, nullptr, slot_row, n, d, kMixNormEps);
 			if (rc != 0)
@@ -3062,6 +3073,7 @@ private:
 	bool                   split_batched_     = false;
 	bool                   split_local_ready_ = false; /* the experts of split_visit_ have run on this backend */
 	uint32_t               split_slot_id_     = 0u;
+	HipDepthCursor         split_depth_cur_{}; /* cursor after the pending visit's attention half; committed by finish */
 	std::vector<BatchItem> split_batch_items_;
 	std::vector<int32_t>   host_moe_ids_;
 	std::vector<float>     host_moe_weights_;
