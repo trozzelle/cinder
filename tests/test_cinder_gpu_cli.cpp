@@ -25,9 +25,11 @@
 #include <sstream>
 #include <string>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <util.h>
 #include <vector>
 
 using namespace cinder;
@@ -966,6 +968,103 @@ void test_worker_killed_retains_lease_while_child_pgid_alive()
 	std::printf("  [PASS] worker_killed_retains_lease_while_child_pgid_alive\n");
 }
 
+void test_detached_worker_external_sigstop_and_interactive_pty()
+{
+	const std::string root = make_temp_dir("stop_pty");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	GpuPlatformOps ops = svc.make_ops();
+
+	/* 1. External SIGSTOP + SIGCONT on a detached async child must NOT stop the worker. */
+	const std::string ready = root + "/stop.ready";
+	const std::string go    = root + "/stop.go";
+	auto s1 = run_gpu_captured(
+		{"submit", "--device", "metal", "--state-dir", state_dir, "--",
+		 "/bin/sh", "-c",
+		 "touch '" + ready + "'; while [ ! -f '" + go + "' ]; do sleep 0.02; done; echo resumed_ok"},
+		ops);
+	assert(s1.exit_code == 0);
+	const std::string id1 = trim_newlines(s1.stdout_str);
+	assert(wait_for_file(ready));
+
+	GpuSchedState cur;
+	std::string err;
+	for (int i = 0; i < 50; ++i) {
+		assert(load_gpu_sched_state_file(state_dir + "/state.json", cur, err) == 0);
+		if (!cur.active.empty() && cur.active[0].child_pgid > 0)
+			break;
+		::usleep(20000);
+	}
+	assert(cur.active.size() == 1u);
+	const pid_t pgid = static_cast<pid_t>(cur.active[0].child_pgid);
+	assert(::kill(-pgid, SIGSTOP) == 0);
+	::usleep(120000); /* Give worker multiple poll ticks while child is stopped. */
+	write_file_text(go, "1\n");
+	assert(::kill(-pgid, SIGCONT) == 0);
+
+	auto w1 = run_gpu_captured({"wait", id1, "--timeout", "10", "--state-dir", state_dir}, ops);
+	assert(w1.exit_code == 0);
+	auto l1 = run_gpu_captured({"logs", id1, "--state-dir", state_dir}, ops);
+	assert(l1.exit_code == 0 && l1.stdout_str == "resumed_ok\n");
+
+	/* 2. Interactive PTY `run` hands off foreground TTY without hanging on SIGTTIN/SIGTTOU. */
+	int master_fd = -1;
+	int slave_fd  = -1;
+	assert(::openpty(&master_fd, &slave_fd, nullptr, nullptr, nullptr) == 0);
+
+	std::fflush(stdout);
+	std::fflush(stderr);
+	pid_t pty_pid = ::fork();
+	assert(pty_pid >= 0);
+	if (pty_pid == 0) {
+		::close(master_fd);
+		assert(::setsid() >= 0);
+		(void)::ioctl(slave_fd, TIOCSCTTY, 0);
+		::dup2(slave_fd, STDIN_FILENO);
+		::dup2(slave_fd, STDOUT_FILENO);
+		::dup2(slave_fd, STDERR_FILENO);
+		if (slave_fd > STDERR_FILENO)
+			::close(slave_fd);
+		InstallPaths paths;
+		int rc = cmd_gpu_with_ops(
+			paths,
+			{"run", "--device", "metal", "--state-dir", state_dir, "--",
+			 "/bin/sh", "-c", "read line; echo TTY_GOT:$line"},
+			ops);
+		std::fflush(stdout);
+		_exit(rc);
+	}
+	::close(slave_fd);
+	::usleep(120000);
+	const char *msg = "hello_pty\n";
+	assert(::write(master_fd, msg, std::strlen(msg)) == static_cast<ssize_t>(std::strlen(msg)));
+
+	std::string pty_out;
+	char buf[1024];
+	int ws = 0;
+	int flags = ::fcntl(master_fd, F_GETFL, 0);
+	(void)::fcntl(master_fd, F_SETFL, flags | O_NONBLOCK);
+	bool exited = false;
+	for (int t = 0; t < 250; ++t) {
+		ssize_t n = ::read(master_fd, buf, sizeof(buf));
+		if (n > 0)
+			pty_out.append(buf, static_cast<size_t>(n));
+		if (!exited && ::waitpid(pty_pid, &ws, WNOHANG) == pty_pid)
+			exited = true;
+		if (exited && n <= 0)
+			break;
+		::usleep(20000);
+	}
+	::close(master_fd);
+	if (!exited)
+		while (::waitpid(pty_pid, &ws, 0) < 0 && errno == EINTR) {}
+	assert(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+	assert(pty_out.find("TTY_GOT:hello_pty") != std::string::npos);
+
+	rm_rf(root);
+	std::printf("  [PASS] detached_worker_external_sigstop_and_interactive_pty\n");
+}
+
 } /* namespace */
 
 int main()
@@ -983,6 +1082,7 @@ int main()
 	test_logs_follow_and_log_truncation();
 	test_cancel_force_and_restore_failure_single_attempt();
 	test_worker_killed_retains_lease_while_child_pgid_alive();
+	test_detached_worker_external_sigstop_and_interactive_pty();
 	std::printf("All Cinder GPU scheduler CLI integration tests passed.\n");
 	return 0;
 }

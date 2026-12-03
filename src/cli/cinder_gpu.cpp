@@ -606,14 +606,15 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 	bool reaped = false;
 
 	while (!reaped) {
-		pid_t wr = ::waitpid(child, &wstatus, WNOHANG | WUNTRACED);
+		const int wait_opts = WNOHANG | (handoff_tty ? WUNTRACED : 0);
+		pid_t wr = ::waitpid(child, &wstatus, wait_opts);
 		if (wr == child) {
-			if (WIFSTOPPED(wstatus)) {
-				/* Propagate job-control stop cleanly and restore TTY on resume. */
-				if (handoff_tty)
-					set_tty_fg_pgrp_safe(STDIN_FILENO, parent_pgrp);
+			if (handoff_tty && WIFSTOPPED(wstatus)) {
+				/* Propagate interactive job-control stop cleanly and hand TTY back
+				 * only if resumed in the foreground (fg), never on bg. */
+				set_tty_fg_pgrp_safe(STDIN_FILENO, parent_pgrp);
 				(void)::raise(SIGSTOP);
-				if (handoff_tty)
+				if (::tcgetpgrp(STDIN_FILENO) == parent_pgrp)
 					set_tty_fg_pgrp_safe(STDIN_FILENO, child);
 				(void)::kill(-child, SIGCONT);
 				continue;
