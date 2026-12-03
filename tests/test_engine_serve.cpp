@@ -2346,7 +2346,7 @@ void test_serve_structured_outputs(const fs::path &dir)
 		for (int i = 0; i < 64; i++)
 			inner += (i ? "," : "") + std::string("\"o") + std::to_string(i) + R"(":{"type":"boolean"})";
 		inner += "}}";
-		for (int b = 0; b < 16; b++)
+		for (int b = 0; b < 32; b++)
 			branches += (b ? "," : "") + std::string(R"({"type":"object","additionalProperties":false,"required":["k","b)") +
 				    std::to_string(b) + R"("],"properties":{"k":)" + inner + R"(,"b)" + std::to_string(b) + R"(":{"type":"integer"}}})";
 		const std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"x"}],"max_tokens":96,"temperature":0,)" +

@@ -1656,6 +1656,8 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 	/* Tool calls are split out of the post-reasoning content stream. */
 	ToolCallStreamParser tparser(tool_fmt, &tools);
+	/* Under a tool grammar the output is well formed: no recovery heuristics for malformed calls. */
+	tparser.set_well_formed(grammar != nullptr);
 	std::vector<ParsedToolCall> calls;
 	std::vector<std::string> call_ids;
 	size_t calls_sent = 0u;
