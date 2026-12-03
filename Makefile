@@ -166,7 +166,7 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_gpu_state.o \
 	$(CLI_OBJ_DIR)/cinder_gpu.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
 
 all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar
 
@@ -443,7 +443,7 @@ $(ASAN_DIR)/test_cinder_gpu_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_gpu_cli.o 
 
 -include $(wildcard $(ASAN_OBJ_DIR)/*.d)
 
-ASAN_TEST_BINS := \
+ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_wire \
 	$(ASAN_DIR)/test_cinder_bar_trap \
 	$(ASAN_DIR)/test_cinder_slab_pool \
@@ -456,10 +456,6 @@ ASAN_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_inkling2 \
 	$(ASAN_DIR)/test_engine_moe_grouping \
 	$(ASAN_DIR)/test_engine_prefill_math \
-	$(ASAN_DIR)/test_engine_metal_quant \
-	$(ASAN_DIR)/test_engine_fp8_metal \
-	$(ASAN_DIR)/test_engine_exl3_metal \
-	$(ASAN_DIR)/test_engine_inkling2_metal \
 	$(ASAN_DIR)/test_engine_kv_pool \
 	$(ASAN_DIR)/test_mock_hip.dylib \
 	$(ASAN_DIR)/test_engine_hip_mock \
@@ -474,7 +470,15 @@ ASAN_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_gpu_state \
 	$(ASAN_DIR)/test_cinder_gpu_cli
 
-test-asan: check-format-seams $(ASAN_TEST_BINS)
+ASAN_METAL_TEST_BINS := \
+	$(ASAN_DIR)/test_engine_metal_quant \
+	$(ASAN_DIR)/test_engine_fp8_metal \
+	$(ASAN_DIR)/test_engine_exl3_metal \
+	$(ASAN_DIR)/test_engine_inkling2_metal
+
+ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
+
+test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_wire
 	./$(ASAN_DIR)/test_cinder_bar_trap
 	./$(ASAN_DIR)/test_cinder_slab_pool
@@ -487,10 +491,6 @@ test-asan: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_inkling2
 	./$(ASAN_DIR)/test_engine_moe_grouping
 	./$(ASAN_DIR)/test_engine_prefill_math
-	./$(ASAN_DIR)/test_engine_metal_quant
-	./$(ASAN_DIR)/test_engine_fp8_metal
-	./$(ASAN_DIR)/test_engine_exl3_metal
-	./$(ASAN_DIR)/test_engine_inkling2_metal
 	./$(ASAN_DIR)/test_engine_kv_pool
 	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
@@ -504,6 +504,12 @@ test-asan: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_gpu_state
 	./$(ASAN_DIR)/test_cinder_gpu_cli
 	bash tests/test_cinder_gpu_lock.sh
+
+test-asan: test-asan-cpu
+	./$(ASAN_DIR)/test_engine_metal_quant
+	./$(ASAN_DIR)/test_engine_fp8_metal
+	./$(ASAN_DIR)/test_engine_exl3_metal
+	./$(ASAN_DIR)/test_engine_inkling2_metal
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
