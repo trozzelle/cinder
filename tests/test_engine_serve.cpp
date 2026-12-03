@@ -2340,6 +2340,25 @@ void test_serve_structured_outputs(const fs::path &dir)
 		}
 		CHECK(expect400(R"("json")", "response_format"), "non-object response_format");
 	}
+	/* 4b. Branches sharing the prefix {"k":{...}} pass the compile-time check but overflow while decoding. */
+	{
+		std::string inner = R"({"type":"object","additionalProperties":false,"properties":{)", branches;
+		for (int i = 0; i < 64; i++)
+			inner += (i ? "," : "") + std::string("\"o") + std::to_string(i) + R"(":{"type":"boolean"})";
+		inner += "}}";
+		for (int b = 0; b < 16; b++)
+			branches += (b ? "," : "") + std::string(R"({"type":"object","additionalProperties":false,"required":["k","b)") +
+				    std::to_string(b) + R"("],"properties":{"k":)" + inner + R"(,"b)" + std::to_string(b) + R"(":{"type":"integer"}}})";
+		const std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"x"}],"max_tokens":96,"temperature":0,)" +
+					 no_think + R"(,"response_format":{"type":"json_schema","json_schema":{"name":"o","schema":{"anyOf":[)" +
+					 branches + "]}}}";
+		const std::string r = post_chat(port, body + "}");
+		CHECK(r.find("500 Internal Server Error") != std::string::npos && http_body(r).find("parse-state") != std::string::npos,
+		      "decode-time grammar overflow is a 500: " + http_body(r));
+		const std::string rs = post_chat(port, body + R"(,"stream":true})");
+		CHECK(rs.find("data: [DONE]") == std::string::npos && rs.find("\"finish_reason\":\"stop\"") == std::string::npos,
+		      "an overflowed stream ends without a finish chunk or [DONE]");
+	}
 	/* 5. Four concurrent constrained clients (mixed streaming, sampling seeds) in one batch. */
 	{
 		std::vector<std::string> out(4u);
@@ -2539,38 +2558,6 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 			CHECK(s.done && s.finish == "tool_calls" && s.tool_calls.size() == 1u && tool_call_ok(s.tool_calls[0]) &&
 				      s.content.empty(),
 			      "default-thinking streamed forced call carries no whitespace content: '" + s.content + "'");
-			/* Sampled runs: some open a reasoning block before the call; every finished call has no content. */
-			size_t calls_done = 0u, after_reasoning = 0u;
-			for (int seed = 1; seed <= 12; seed++) {
-				const std::string sb = std::string(R"({"model":"q3-tools","messages":[{"role":"user","content":"Weather in Paris?"}],)") +
-						       R"("temperature":1.0,"seed":)" + std::to_string(seed) +
-						       R"(,"max_tokens":256,"parallel_tool_calls":false,"tool_choice":"required","tools":)" + kTestTools;
-				JsonValue sj = parse_resp_json(post_chat(port, sb + "}"));
-				const JsonValue *sc = first_choice(sj);
-				const JsonValue *sm = sc ? sc->find("message") : nullptr;
-				CHECK(sc && sm && sc->find("finish_reason"), "sampled forced call response shape");
-				const std::string fr = sc->find("finish_reason")->as_string();
-				if (fr == "tool_calls") {
-					const JsonValue *stc = sm->find("tool_calls");
-					CHECK(stc && stc->as_array().size() == 1u && tool_call_ok(stc->as_array()[0]) && sm->find("content") &&
-						      sm->find("content")->is_null(),
-					      "sampled forced call (seed " + std::to_string(seed) + "): " + json_stringify(sj));
-					calls_done++;
-					const JsonValue *rc = sm->find("reasoning_content");
-					after_reasoning += (rc && rc->is_string() && !rc->as_string().empty()) ? 1u : 0u;
-				} else {
-					CHECK(fr == "length", "a forced call only ends without a call at max_tokens: " + fr);
-				}
-				SseSummary ss = summarize_sse(post_chat(port, sb + R"(,"stream":true})"));
-				CHECK(ss.done && (ss.finish == "length" ||
-						  (ss.finish == "tool_calls" && ss.tool_calls.size() == 1u && tool_call_ok(ss.tool_calls[0]) &&
-						   ss.content.empty())),
-				      "sampled streamed forced call (seed " + std::to_string(seed) + "): finish=" + ss.finish + " content='" +
-					      ss.content + "'");
-			}
-			CHECK(calls_done >= 2u && after_reasoning >= 1u,
-			      "sampled forced calls must include calls after a reasoning block: calls=" + std::to_string(calls_done) +
-				      " after_reasoning=" + std::to_string(after_reasoning));
 		}
 		/* 6. Validation errors. */
 		{
@@ -2621,6 +2608,38 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 				      "qwen xml tool call: " + http_body(r));
 			}
 		}
+		/* Thinking at the default, sampled: some calls follow a reasoning block; every finished call has no content. */
+		size_t calls_done = 0u, after_reasoning = 0u;
+		for (int seed = 1; seed <= 12; seed++) {
+			const std::string sb = std::string(R"({"model":"q35-tools","messages":[{"role":"user","content":"Weather in Paris?"}],)") +
+					       R"("temperature":1.0,"seed":)" + std::to_string(seed) +
+					       R"(,"max_tokens":256,"parallel_tool_calls":false,"tool_choice":"required","tools":)" + kTestTools;
+			JsonValue sj = parse_resp_json(post_chat(port, sb + "}"));
+			const JsonValue *sc = first_choice(sj);
+			const JsonValue *sm = sc ? sc->find("message") : nullptr;
+			CHECK(sc && sm && sc->find("finish_reason"), "sampled forced call response shape");
+			const std::string fr = sc->find("finish_reason")->as_string();
+			if (fr == "tool_calls") {
+				const JsonValue *stc = sm->find("tool_calls");
+				CHECK(stc && stc->as_array().size() == 1u && tool_call_ok(stc->as_array()[0]) && sm->find("content") &&
+					      sm->find("content")->is_null(),
+				      "sampled forced call (seed " + std::to_string(seed) + "): " + json_stringify(sj));
+				calls_done++;
+				const JsonValue *rc = sm->find("reasoning_content");
+				after_reasoning += (rc && rc->is_string() && !rc->as_string().empty()) ? 1u : 0u;
+			} else {
+				CHECK(fr == "length", "a forced call only ends without a call at max_tokens: " + fr);
+			}
+			SseSummary ss = summarize_sse(post_chat(port, sb + R"(,"stream":true})"));
+			CHECK(ss.done && (ss.finish == "length" ||
+					  (ss.finish == "tool_calls" && ss.tool_calls.size() == 1u && tool_call_ok(ss.tool_calls[0]) &&
+					   ss.content.empty())),
+			      "sampled streamed forced call (seed " + std::to_string(seed) + "): finish=" + ss.finish + " content='" +
+				      ss.content + "'");
+		}
+		CHECK(calls_done >= 2u && after_reasoning >= 1u,
+		      "sampled forced calls must include calls after a reasoning block: calls=" + std::to_string(calls_done) +
+			      " after_reasoning=" + std::to_string(after_reasoning));
 		srv.stop();
 	}
 	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
