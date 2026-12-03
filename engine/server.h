@@ -9,6 +9,7 @@
 #ifndef CINDER_ENGINE_SERVER_H
 #define CINDER_ENGINE_SERVER_H
 
+#include "grammar.h"
 #include "scheduler.h"
 
 #include <atomic>
@@ -124,6 +125,13 @@ private:
 	std::atomic<uint64_t>    spec_drafted_total_{0u};
 	std::atomic<uint64_t>    spec_accepted_total_{0u};
 	std::atomic<uint64_t>    req_id_counter_{0u};
+	std::atomic<uint64_t>    constrained_requests_total_{0u};
+	std::atomic<uint64_t>    tool_calls_total_{0u};
+
+	/* Shared token trie for grammar-constrained requests (built on first use). */
+	std::mutex                       trie_mu_;
+	std::shared_ptr<const TokenTrie> token_trie_;
+	std::shared_ptr<const TokenTrie> token_trie();
 
 	void worker_loop();
 	void accept_loop();

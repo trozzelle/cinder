@@ -14,6 +14,7 @@
 #include "cinder_metal_ring.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "token_constraint.h"
 #include "tokenizer.h"
 
 #include <atomic>
@@ -139,6 +140,13 @@ struct GenerateRequest {
 
 	std::vector<std::string> stop_strings;
 	std::atomic<bool>       *cancel_flag = nullptr;
+
+	/*
+	 * Optional per-request grammar constraint (structured outputs / forced tool
+	 * calls). Applied to the host logits row before every sampled token; such
+	 * requests never take the solo speculative path.
+	 */
+	std::shared_ptr<TokenConstraint> constraint;
 };
 
 struct RunStats {

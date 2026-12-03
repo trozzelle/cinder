@@ -15,7 +15,7 @@ On top of `cinderd`, Cinder provides:
   - **Architectures:** `llama`, `qwen2`, `qwen3`, `qwen35` (hybrid Gated DeltaNet + Full Attention), `qwen35moe` (MoE + embedded MTP), and `qwen4exp` (mHC + QSA + PLE + MoE + standalone/embedded MTP).
   - **Weight formats:** Multi-shard GGUF (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`), native zero-copy 3-plane MLX 4-bit/8-bit Affine safetensors (`MLX_Q4_G{32,64,128}`, `MLX_Q8_G{32,64,128}`), native zero-copy 2-plane Hugging Face FP8 E4M3FN safetensors (`quant_method: "fp8"`, 2D block-scaled `weight_scale_inv`, per-channel/per-tensor `weight_scale`, dynamic FP32 activations), and native zero-copy 3-plane ExLlamaV3 (`EXL3`) safetensors (`3inst`, `mcg`, and `mul1` procedural codebooks; integer `1..8` bpw and half-bit `1.5`/`2.5`/`3.5` bpw `mul1`; `suh`/`svh` and legacy bit-packed `su`/`sv` sign vectors; fused 128-point Hadamard on CPU, Metal 3.1/4, and R9700 HIP 7).
   - **Execution modes:** `single-metal`, `single-hip`, `single-cpu`, VRAM-aware `layer-split`, heterogeneous `expert-split`, `prefill-decode`, and zero-replay `speculative` (external drafter or native MTP).
-  - **Serving features (`cinder-serve`):** OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions` with `<think>` reasoning extraction and `stream_options.include_usage`, `/v1/completions`, `/v1/status`, Prometheus `/metrics`), `1..16`-slot iteration-level continuous batching with chunked prefill, hybrid speculative auto-switch, paged KV cache (`block_size = 16`) with independent `F16`/`Q8_0`/`Q4_0` K/V quantization, adaptive 2-pass Split-K FlashDecoding, tiled paged FlashAttention prefill, 2-stage Chunked WY Gated DeltaNet prefill, in-VRAM Copy-on-Write (CoW) prefix sharing, host-RAM hybrid `PrefixCache`, graceful preemption under memory pressure, and clean `SIGTERM` drain for `llama-swap`.
+  - **Serving features (`cinder-serve`):** OpenAI-compatible HTTP/SSE server (`/health`, `/v1/models`, `/v1/chat/completions` with `<think>` reasoning extraction, `stream_options.include_usage`, tool calling (`tools` / `tool_choice` / `parallel_tool_calls`) and structured outputs (`response_format` `json_object` / `json_schema`) via grammar-constrained decoding, `/v1/completions`, `/v1/status`, Prometheus `/metrics`), `1..16`-slot iteration-level continuous batching with chunked prefill, hybrid speculative auto-switch, paged KV cache (`block_size = 16`) with independent `F16`/`Q8_0`/`Q4_0` K/V quantization, adaptive 2-pass Split-K FlashDecoding, tiled paged FlashAttention prefill, 2-stage Chunked WY Gated DeltaNet prefill, in-VRAM Copy-on-Write (CoW) prefix sharing, host-RAM hybrid `PrefixCache`, graceful preemption under memory pressure, and clean `SIGTERM` drain for `llama-swap`.
 - **Compatibility GPU Runtimes over `cinderd`:**
   - **Native macOS HIP 7 (`libamdhip64.dylib` + `cinder-hipcc.sh`):** Built from `ROCm/hrx-system` `libhrx` over `libamdf`, capable of compiling `gfx1201` HSACO kernels and running unmodified HIP 7 applications (including TensorFold).
   - **`ROCm/hrx-system` (`libamdf` + `loom-serve`):** Native macOS arm64 build for Loom JIT serving (e.g. Inkling 2 Mini).
@@ -114,10 +114,29 @@ cinder serve /path/to/model.gguf \
 Endpoints exposed by `cinder-serve`:
 - `GET /health` — returns `503` while loading and `200` once ready
 - `GET /v1/models` — OpenAI model listing
-- `POST /v1/chat/completions` — streaming SSE & non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`)
+- `POST /v1/chat/completions` — streaming SSE & non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, tool calling, structured outputs)
 - `POST /v1/completions` — text completions
 - `GET /v1/status` — runtime status including `cinder.batch` and `cinder.kv_pool`
-- `GET /metrics` — Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, etc.)
+- `GET /metrics` — Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, etc.)
+
+#### Tool Calling & Structured Outputs
+
+`/v1/chat/completions` accepts the OpenAI `tools`, `tool_choice` (`"auto"`, `"none"`, `"required"`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls`, and `response_format` fields:
+
+```sh
+curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+  "tools": [{"type": "function", "function": {"name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
+  "tool_choice": "required"
+}'
+```
+
+- **Tool-call formats** follow each model's native chat template: Hermes JSON `<tool_call>` blocks for `qwen2` / `qwen3`, Qwen XML `<tool_call><function=…><parameter=…>` blocks for `qwen35` / `qwen35moe` / `qwen4exp`, and Llama 3.x JSON calls for Llama 3 vocabularies. Tool definitions, assistant `tool_calls` history and `tool` role results are rendered into the prompt exactly as the model's template does. Generated calls are returned as `message.tool_calls` with `finish_reason: "tool_calls"`. When streaming, each call arrives as one complete `delta.tool_calls` entry once it closes.
+- **`tool_choice: "auto"`** lets the model decide; calls are parsed from its output. **`"required"`** and **named functions** constrain decoding so the output is always a well-formed call whose arguments satisfy the function's `parameters` schema. **`"none"`** omits the tool definitions from the prompt.
+- **`response_format`:** `{"type": "json_object"}` constrains the answer to a JSON object; `{"type": "json_schema", "json_schema": {"name": ..., "schema": {...}}}` constrains it to the schema. When thinking is enabled, the constraint applies to the answer after `</think>`. With `tool_choice: "auto"`, the model can answer with either tool calls or the requested JSON.
+- **Supported JSON Schema subset:** `type` (including type arrays), `properties` / `required` / `additionalProperties`, `items` / `prefixItems` / `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf` (treated as `anyOf`), `allOf` over object schemas, local `$ref` (including recursive `#/$defs/...`), `nullable`, string `minLength` / `maxLength`, integer `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum`, and integral `number` bounds. Properties are generated in schema order, and objects that declare `properties` allow no extra keys unless `additionalProperties` permits them. `format` and annotations are ignored. Schemas that use assertions the decoder cannot enforce (`pattern`, `multipleOf`, `uniqueItems: true`, `not`, `if` / `then` / `else`, ...) are rejected with `400`.
+- Constrained requests run on the batched decode path (never solo speculative decoding) and keep their grammar state through preemption and cancellation.
 
 #### Example `llama-swap` Configuration
 

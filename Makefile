@@ -255,6 +255,8 @@ ASAN_ENGINE_HIP_OBJS := \
 ASAN_ENGINE_FULL_OBJS := \
 	$(ASAN_ENGINE_CPU_OBJS) \
 	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
+	$(ASAN_OBJ_DIR)/engine_grammar.o \
+	$(ASAN_OBJ_DIR)/engine_tool_call.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
 	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
 	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
@@ -949,7 +951,7 @@ $(ENGINE_OBJ_DIR)/scheduler.o: engine/scheduler.cpp engine/scheduler.h engine/pr
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/scheduler_exec.o: engine/scheduler_exec.cpp engine/scheduler.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h
+$(ENGINE_OBJ_DIR)/scheduler_exec.o: engine/scheduler_exec.cpp engine/scheduler.h engine/token_constraint.h engine/prefix_cache.h engine/reasoning_parser.h engine/sampling.h engine/backend.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -957,7 +959,7 @@ $(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/scheduler.
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/scheduler.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/scheduler.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

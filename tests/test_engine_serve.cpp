@@ -43,7 +43,7 @@ int g_fails = 0;
 #define CHECK(cond, msg) do {                                             \
 	if (!(cond)) {                                                    \
 		std::fprintf(stderr, "[FAIL] %s:%d: %s\n",                \
-			     __FILE__, __LINE__, (msg));                  \
+			     __FILE__, __LINE__, std::string(msg).c_str()); \
 		g_fails++;                                                \
 		return;                                                   \
 	}                                                                 \
@@ -115,11 +115,78 @@ void write_sf(const fs::path &p, const std::vector<SfT> &ts)
 			static_cast<std::streamsize>(t.bytes.size()));
 }
 
+/* GPT-2 byte-level BPE spelling of raw bytes (bytes_to_unicode mapping). */
+std::string gpt2_spell(std::string_view s)
+{
+	auto printable = [](uint32_t x) { return (x >= 33u && x <= 126u) || (x >= 161u && x <= 172u) || x >= 174u; };
+	std::string out;
+	for (unsigned char b : s) {
+		uint32_t cp = b;
+		if (!printable(b)) {
+			uint32_t n = 0u;
+			for (uint32_t x = 0u; x < b; x++)
+				n += printable(x) ? 0u : 1u;
+			cp = 256u + n;
+		}
+		if (cp < 0x80u) {
+			out.push_back(static_cast<char>(cp));
+		} else {
+			out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+			out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+		}
+	}
+	return out;
+}
+
+/* Byte-level vocabulary able to spell JSON and tool-call markup (printable ASCII + newline + common pieces). */
+const std::vector<std::string> &json_vocab_pieces()
+{
+	static const std::vector<std::string> pieces = [] {
+		std::vector<std::string> p;
+		for (int c = 0x20; c < 0x7F; c++)
+			p.emplace_back(1, static_cast<char>(c));
+		p.emplace_back("\n");
+		for (const char *t : {"true", "false", "null", "{\"", "\":", "\",", "\"}", "\": \"", "Paris", "Rome", "city",
+				      "unit", "get_weather", "<function=", "</function>", "<parameter=", "</parameter>"})
+			p.emplace_back(t);
+		return p;
+	}();
+	return pieces;
+}
+
+/* Added tokens follow the pieces: <|im_start|>, <|im_end|>, <think>, </think>, <tool_call>, </tool_call>. */
+uint32_t json_vocab_size() { return static_cast<uint32_t>(json_vocab_pieces().size()) + 6u; }
+
+void write_json_tokenizer(const fs::path &dir)
+{
+	const auto &pieces = json_vocab_pieces();
+	JsonValue vocab = JsonValue::make_object();
+	for (size_t i = 0; i < pieces.size(); i++)
+		vocab[gpt2_spell(pieces[i])] = static_cast<int64_t>(i);
+	JsonValue added = JsonValue::make_array();
+	int64_t id = static_cast<int64_t>(pieces.size());
+	for (auto [s, is_sp] : std::vector<std::pair<const char *, bool>>{
+		     {"<|im_start|>", true}, {"<|im_end|>", true}, {"<think>", false},
+		     {"</think>", false}, {"<tool_call>", false}, {"</tool_call>", false}}) {
+		JsonValue a = JsonValue::make_object();
+		a["id"] = id++;
+		a["content"] = s;
+		a["special"] = is_sp;
+		added.push_back(std::move(a));
+	}
+	JsonValue m = JsonValue::make_object();
+	m["type"] = "BPE"; m["vocab"] = std::move(vocab); m["merges"] = JsonValue::make_array();
+	JsonValue dec = JsonValue::make_object(); dec["type"] = "ByteLevel";
+	JsonValue tj = JsonValue::make_object();
+	tj["model"] = std::move(m); tj["added_tokens"] = std::move(added); tj["decoder"] = std::move(dec);
+	write_text(dir / "tokenizer.json", json_stringify(tj));
+}
+
 /* Create a tiny deterministic 2-layer Qwen3.5 MLX checkpoint (1 linear + 1 full) */
-void create_tiny_qwen35_dir(const fs::path &dir)
+void create_tiny_qwen35_dir(const fs::path &dir, bool json_vocab = false)
 {
 	fs::create_directories(dir);
-	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	const uint32_t V = json_vocab ? json_vocab_size() : 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
 	const uint32_t SKH = 2u, SVH = 2u, SKD = 16u, SVD = 16u;
 	const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD; /* 96 */
 	const uint32_t SINN = SVH * SVD;                  /* 32 */
@@ -153,6 +220,9 @@ void create_tiny_qwen35_dir(const fs::path &dir)
 	cfg["linear_value_head_dim"]   = static_cast<int64_t>(SVD);
 	write_text(dir / "config.json", json_stringify(cfg));
 
+	if (json_vocab) {
+		write_json_tokenizer(dir);
+	} else {
 	JsonValue vocab = JsonValue::make_object();
 	for (uint32_t i = 0; i < V - 4u; i++) {
 		std::string s = (i < 26u) ? std::string(1, static_cast<char>('a' + i))
@@ -178,6 +248,7 @@ void create_tiny_qwen35_dir(const fs::path &dir)
 	JsonValue tj = JsonValue::make_object();
 	tj["model"] = std::move(m); tj["added_tokens"] = std::move(added); tj["decoder"] = std::move(dec);
 	write_text(dir / "tokenizer.json", json_stringify(tj));
+	}
 
 	std::vector<SfT> ts;
 	add_bf16(ts, "model.embed_tokens.weight", {V, D}, rvec(V * D));
@@ -418,10 +489,10 @@ void test_hybrid_prefix_cache_parity(const fs::path &model_dir, bool cpu_only)
 }
 
 /* Create a tiny pure-attention Qwen3 dir (for partial-prefix & EOS+stop tests) */
-void create_tiny_qwen3_dir(const fs::path &dir, bool force_eos_on_second_step = false)
+void create_tiny_qwen3_dir(const fs::path &dir, bool force_eos_on_second_step = false, bool json_vocab = false)
 {
 	fs::create_directories(dir);
-	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	const uint32_t V = json_vocab ? json_vocab_size() : 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
 	std::mt19937 rng(555u);
 	std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
 	auto rvec = [&](size_t n) {
@@ -444,6 +515,9 @@ void create_tiny_qwen3_dir(const fs::path &dir, bool force_eos_on_second_step = 
 	cfg["tie_word_embeddings"] = false;
 	write_text(dir / "config.json", json_stringify(cfg));
 
+	if (json_vocab) {
+		write_json_tokenizer(dir);
+	} else {
 	JsonValue vocab = JsonValue::make_object();
 	for (uint32_t i = 0; i < V - 4u; i++) {
 		std::string s = (i < 26u) ? std::string(1, static_cast<char>('a' + i))
@@ -469,6 +543,7 @@ void create_tiny_qwen3_dir(const fs::path &dir, bool force_eos_on_second_step = 
 	JsonValue tj = JsonValue::make_object();
 	tj["model"] = std::move(m); tj["added_tokens"] = std::move(added); tj["decoder"] = std::move(dec);
 	write_text(dir / "tokenizer.json", json_stringify(tj));
+	}
 
 	std::vector<SfT> ts;
 	std::vector<float> emb = rvec(V * D);
@@ -2051,6 +2126,356 @@ void test_serve_single_slot_kv_pool_cap_and_cleanup(const fs::path &model_dir, b
 		    cpu_only ? "cpu" : "metal");
 }
 
+/* ---- Tool calling & structured outputs (grammar-constrained decoding) ---- */
+
+std::string post_chat(uint16_t port, const std::string &body)
+{
+	return http_request(port,
+			    "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+			    "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+}
+
+JsonValue parse_resp_json(const std::string &resp)
+{
+	JsonValue j;
+	if (json_parse(http_body(resp), j) != 0)
+		return JsonValue(nullptr);
+	return j;
+}
+
+struct SseSummary {
+	std::string            content;
+	std::vector<JsonValue> tool_calls;
+	std::string            finish;
+	bool                   done = false;
+};
+
+SseSummary summarize_sse(const std::string &raw)
+{
+	SseSummary s;
+	s.done = raw.find("data: [DONE]") != std::string::npos;
+	size_t pos = 0u;
+	while ((pos = raw.find("data: {", pos)) != std::string::npos) {
+		size_t eol = raw.find('\n', pos);
+		std::string line = raw.substr(pos + 6u, eol == std::string::npos ? std::string::npos : eol - pos - 6u);
+		JsonValue j;
+		if (json_parse(line, j) == 0) {
+			const JsonValue *choices = j.find("choices");
+			if (choices && choices->is_array() && !choices->as_array().empty()) {
+				const JsonValue &ch = choices->as_array()[0];
+				if (const JsonValue *d = ch.find("delta")) {
+					if (const JsonValue *c = d->find("content"); c && c->is_string())
+						s.content += c->as_string();
+					if (const JsonValue *tc = d->find("tool_calls"); tc && tc->is_array())
+						for (const JsonValue &e : tc->as_array())
+							s.tool_calls.push_back(e);
+				}
+				if (const JsonValue *f = ch.find("finish_reason"); f && f->is_string())
+					s.finish = f->as_string();
+			}
+		}
+		if (eol == std::string::npos)
+			break;
+		pos = eol + 1u;
+	}
+	return s;
+}
+
+uint64_t metric_u64(uint16_t port, const char *name)
+{
+	const std::string m = http_request(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	const std::string key = std::string("\n") + name + " ";
+	const size_t p = m.find(key);
+	return p == std::string::npos ? 0u : std::strtoull(m.c_str() + p + key.size(), nullptr, 10);
+}
+
+const char *const kTestSchema =
+	R"({"type":"object","properties":{"color":{"enum":["red","green"]},"ok":{"type":"boolean"},)"
+	R"("n":{"type":"integer","minimum":1,"maximum":9}},"required":["color","ok","n"]})";
+
+bool schema_output_ok(const std::string &text)
+{
+	JsonValue j;
+	if (json_parse(text, j) != 0 || !j.is_object())
+		return false;
+	const JsonValue *c = j.find("color"), *ok = j.find("ok"), *n = j.find("n");
+	return c && c->is_string() && (c->as_string() == "red" || c->as_string() == "green") && ok && ok->is_bool() &&
+	       n && n->is_int() && n->as_int() >= 1 && n->as_int() <= 9 && j.as_object().size() == 3u;
+}
+
+const char *const kTestTools =
+	R"([{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object",)"
+	R"("properties":{"city":{"type":"string","enum":["Paris","Rome"]},"unit":{"type":"string","enum":["C","F"]}},)"
+	R"("required":["city"]}}},{"type":"function","function":{"name":"get_time","parameters":{"type":"object",)"
+	R"("properties":{"tz":{"enum":["UTC","CET"]}},"required":["tz"]}}}])";
+
+bool tool_call_ok(const JsonValue &tc, const char *want_name = nullptr)
+{
+	const JsonValue *id = tc.find("id"), *type = tc.find("type"), *fn = tc.find("function");
+	if (!id || !id->is_string() || id->as_string().rfind("call_", 0) != 0 || !type || type->as_string() != "function" ||
+	    !fn || !fn->is_object())
+		return false;
+	const JsonValue *name = fn->find("name"), *args = fn->find("arguments");
+	if (!name || !name->is_string() || !args || !args->is_string())
+		return false;
+	if (want_name && name->as_string() != want_name)
+		return false;
+	JsonValue a;
+	if (json_parse(args->as_string(), a) != 0 || !a.is_object())
+		return false;
+	if (name->as_string() == "get_weather") {
+		const JsonValue *city = a.find("city"), *unit = a.find("unit");
+		return city && (city->as_string() == "Paris" || city->as_string() == "Rome") &&
+		       (!unit || unit->as_string() == "C" || unit->as_string() == "F");
+	}
+	if (name->as_string() == "get_time") {
+		const JsonValue *tz = a.find("tz");
+		return tz && (tz->as_string() == "UTC" || tz->as_string() == "CET") && a.as_object().size() == 1u;
+	}
+	return false;
+}
+
+ServerOptions constrained_server_opts(const fs::path &dir, const char *alias)
+{
+	ServerOptions s;
+	s.host                  = "127.0.0.1";
+	s.port                  = 0u;
+	s.model_alias           = alias;
+	s.engine.model_path     = dir.string();
+	s.engine.mode           = ExecMode::SingleCpu;
+	s.engine.context_len    = 4096u;
+	s.engine.max_tokens     = 64u;
+	s.engine.max_batch_size = 4u;
+	s.engine.prefill_chunk  = 256u;
+	s.engine.temperature    = 0.0f;
+	return s;
+}
+
+void test_serve_structured_outputs(const fs::path &dir)
+{
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(constrained_server_opts(dir, "q3-json"), &err) == 0, err.c_str());
+	CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+	const std::string no_think = R"("chat_template_kwargs":{"enable_thinking":false})";
+	/* Bounded schema: whitespace gaps are capped, so 512 tokens always suffice to finish. */
+	auto schema_req = [&](bool stream, const std::string &extra) {
+		return std::string(R"({"model":"q3-json","messages":[{"role":"user","content":"Pick a color."}],"max_tokens":512,)") +
+		       no_think + R"(,"response_format":{"type":"json_schema","json_schema":{"name":"pick","strict":true,"schema":)" +
+		       kTestSchema + "}}" + (stream ? R"(,"stream":true)" : "") + extra + "}";
+	};
+
+	/* 1. Non-streaming json_schema: schema-valid JSON content, natural stop. */
+	{
+		std::string r = post_chat(port, schema_req(false, R"(,"temperature":0)"));
+		CHECK(r.find("200 OK") != std::string::npos, "json_schema request must succeed: " + http_body(r));
+		JsonValue j = parse_resp_json(r);
+		const JsonValue &ch = j.find("choices")->as_array()[0];
+		const std::string content = ch.find("message")->find("content")->as_string();
+		CHECK(schema_output_ok(content), "json_schema content must satisfy the schema: " + http_body(r));
+		CHECK(ch.find("finish_reason")->as_string() == "stop", "json_schema finishes with stop");
+	}
+	/* 2. Streaming json_schema. */
+	{
+		SseSummary s = summarize_sse(post_chat(port, schema_req(true, R"(,"temperature":0)")));
+		CHECK(s.done && s.finish == "stop" && schema_output_ok(s.content), "streamed json_schema content: " + s.content);
+	}
+	/* 3. json_object: output is a JSON object (or a valid prefix of one when cut by max_tokens). */
+	{
+		std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"x"}],"max_tokens":24,)" + no_think +
+				   R"(,"response_format":{"type":"json_object"}})";
+		JsonValue j = parse_resp_json(post_chat(port, body));
+		const JsonValue &ch = j.find("choices")->as_array()[0];
+		const std::string content = ch.find("message")->find("content")->as_string();
+		const size_t first = content.find_first_not_of(" \t\r\n");
+		CHECK(first != std::string::npos && content[first] == '{', "json_object output starts an object: " + content);
+		JsonValue parsed;
+		if (ch.find("finish_reason")->as_string() == "stop")
+			CHECK(json_parse(content, parsed) == 0 && parsed.is_object(), "finished json_object output parses");
+	}
+	/* 4. Validation errors are 400s with explicit messages. */
+	{
+		auto expect400 = [&](const std::string &rf, const char *needle) -> bool {
+			std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"x"}],"response_format":)" + rf + "}";
+			std::string r = post_chat(port, body);
+			return r.find("400 Bad Request") != std::string::npos && http_body(r).find(needle) != std::string::npos;
+		};
+		CHECK(expect400(R"({"type":"xml"})", "unsupported response_format"), "unknown response_format type");
+		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x"}})", "schema"), "json_schema without schema");
+		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"string","pattern":"a+"}}})", "pattern"),
+		      "unsupported schema keyword");
+		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"$ref":"#/$defs/none"}}})", "$ref"),
+		      "unresolvable $ref");
+		CHECK(expect400(R"("json")", "response_format"), "non-object response_format");
+	}
+	/* 5. Four concurrent constrained clients (mixed streaming, sampling seeds) in one batch. */
+	{
+		std::vector<std::string> out(4u);
+		std::vector<std::thread> th;
+		for (size_t i = 0; i < 4u; i++) {
+			th.emplace_back([&, i]() {
+				const std::string extra = R"(,"temperature":0.9,"seed":)" + std::to_string(11 + i);
+				const std::string r = post_chat(port, schema_req(i % 2u == 0u, extra));
+				out[i] = (i % 2u == 0u) ? summarize_sse(r).content
+							: parse_resp_json(r).find("choices")->as_array()[0].find("message")->find("content")->as_string();
+			});
+		}
+		for (auto &t : th)
+			t.join();
+		for (size_t i = 0; i < 4u; i++)
+			CHECK(schema_output_ok(out[i]), "concurrent constrained client " + std::to_string(i) + ": " + out[i]);
+	}
+	/* 6. Disconnect mid-stream of a long constrained request: the slot is released. */
+	{
+		int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+		CHECK(fd >= 0, "socket");
+		struct sockaddr_in sa{};
+		sa.sin_family = AF_INET;
+		sa.sin_port   = htons(port);
+		inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+		CHECK(::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0, "connect");
+		const std::string body = R"({"model":"q3-json","messages":[{"role":"user","content":"x"}],"max_tokens":3000,)" +
+					 no_think + R"(,"stream":true,"response_format":{"type":"json_object"}})";
+		const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+					"Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+		(void)::send(fd, req.data(), req.size(), 0);
+		char buf[256];
+		CHECK(::recv(fd, buf, sizeof(buf), 0) > 0, "constrained stream started");
+		::close(fd);
+		bool drained = false;
+		for (int w = 0; w < 300 && !drained; w++) {
+			drained = metric_u64(port, "cinder_serve_active_requests") == 0u;
+			if (!drained)
+				usleep(10000);
+		}
+		CHECK(drained, "constrained request must be cancelled after disconnect");
+	}
+	CHECK(metric_u64(port, "cinder_serve_constrained_requests_total") >= 8u, "constrained request counter");
+	srv.stop();
+	std::printf("[PASS] serve_structured_outputs (json_schema/json_object, SSE, 4-client batch, cancel, 400s)\n");
+}
+
+void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
+{
+	const std::string no_think = R"("chat_template_kwargs":{"enable_thinking":false})";
+	{
+		CinderServer srv;
+		std::string err;
+		CHECK(srv.start(constrained_server_opts(q3_dir, "q3-tools"), &err) == 0, err.c_str());
+		CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+		const uint16_t port = srv.bound_port();
+		auto req = [&](const std::string &choice, const std::string &extra) {
+			return std::string(R"({"model":"q3-tools","messages":[{"role":"user","content":"Weather in Paris?"}],)") +
+			       no_think + R"(,"temperature":0,"max_tokens":96,"tools":)" + kTestTools + R"(,"tool_choice":)" + choice +
+			       extra + "}";
+		};
+
+		/* 1. Required, one call, non-streaming (Hermes JSON format). */
+		{
+			std::string r = post_chat(port, req(R"("required")", R"(,"parallel_tool_calls":false)"));
+			CHECK(r.find("200 OK") != std::string::npos, "required tool call request: " + http_body(r));
+			JsonValue j = parse_resp_json(r);
+			const JsonValue &ch = j.find("choices")->as_array()[0];
+			const JsonValue *msg = ch.find("message");
+			CHECK(ch.find("finish_reason")->as_string() == "tool_calls", "finish_reason tool_calls");
+			CHECK(msg->find("content")->is_null(), "content is null for a pure tool call");
+			const JsonValue *tcs = msg->find("tool_calls");
+			CHECK(tcs && tcs->as_array().size() == 1u && tool_call_ok(tcs->as_array()[0]),
+			      "one schema-valid tool call: " + http_body(r));
+		}
+		/* 2. Named function, streaming: one complete tool_calls delta + finish_reason tool_calls. */
+		{
+			SseSummary s = summarize_sse(post_chat(port, req(R"({"type":"function","function":{"name":"get_time"}})",
+									 R"(,"stream":true,"parallel_tool_calls":false)")));
+			CHECK(s.done && s.finish == "tool_calls" && s.tool_calls.size() == 1u &&
+				      s.tool_calls[0].find("index")->as_int(-1) == 0 && tool_call_ok(s.tool_calls[0], "get_time") &&
+				      s.content.empty(),
+			      "streamed named tool call");
+		}
+		/* 3. Required with parallel calls allowed: every completed call is valid. */
+		{
+			JsonValue j = parse_resp_json(post_chat(port, req(R"("required")", R"(,"max_tokens":160)")));
+			const JsonValue &ch = j.find("choices")->as_array()[0];
+			const std::string fr = ch.find("finish_reason")->as_string();
+			const JsonValue *tcs = ch.find("message")->find("tool_calls");
+			CHECK((fr == "tool_calls" || fr == "length") && tcs && !tcs->as_array().empty(), "parallel tool calls");
+			for (const JsonValue &tc : tcs->as_array())
+				CHECK(tool_call_ok(tc), "parallel tool call valid");
+		}
+		/* 4. Multi-turn: assistant tool_calls + tool result in history. */
+		{
+			std::string body = std::string(R"({"model":"q3-tools","messages":[{"role":"system","content":"Be brief."},)"
+				R"({"role":"user","content":"Weather in Rome?"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1",)"
+				R"("type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Rome\"}"}}]},)"
+				R"({"role":"tool","tool_call_id":"call_1","content":"{\"temp\":21}"}],)") + no_think +
+				R"(,"temperature":0,"max_tokens":96,"parallel_tool_calls":false,"tool_choice":"required","tools":)" +
+				kTestTools + "}";
+			std::string r = post_chat(port, body);
+			JsonValue j = parse_resp_json(r);
+			CHECK(r.find("200 OK") != std::string::npos &&
+				      tool_call_ok(j.find("choices")->as_array()[0].find("message")->find("tool_calls")->as_array()[0]),
+			      "multi-turn tool conversation: " + http_body(r));
+		}
+		/* 5. tool_choice "none": plain completion, no tool parsing. */
+		{
+			JsonValue j = parse_resp_json(post_chat(port, req(R"("none")", "")));
+			const JsonValue &ch = j.find("choices")->as_array()[0];
+			CHECK(!ch.find("message")->find("tool_calls") && ch.find("finish_reason")->as_string() != "tool_calls",
+			      "tool_choice none yields no tool calls");
+		}
+		/* 6. Validation errors. */
+		{
+			auto expect400 = [&](const std::string &body, const char *needle) -> bool {
+				std::string r = post_chat(port, body);
+				return r.find("400 Bad Request") != std::string::npos && http_body(r).find(needle) != std::string::npos;
+			};
+			const std::string base = R"({"model":"q3-tools","messages":[{"role":"user","content":"x"}])";
+			CHECK(expect400(base + R"(,"tools":{}})", "'tools' must be an array"), "tools must be an array");
+			CHECK(expect400(base + R"(,"tools":)" + kTestTools + R"(,"tool_choice":{"type":"function","function":{"name":"nope"}}})",
+					"unknown function"),
+			      "unknown named function");
+			CHECK(expect400(base + R"(,"tool_choice":"required"})", "required"), "required without tools");
+			CHECK(expect400(R"({"model":"q3-tools","messages":[{"role":"assistant","tool_calls":[{"function":{}}]}]})", "name"),
+			      "malformed message tool_calls");
+			CHECK(expect400(base + R"(,"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":)"
+						 R"({"type":"object","properties":{"a":{"type":"string","pattern":"x"}}}}}]})",
+					"pattern"),
+			      "unsupported tool parameter schema");
+		}
+		CHECK(metric_u64(port, "cinder_serve_tool_calls_total") >= 3u, "tool call counter");
+		srv.stop();
+	}
+	/* 7. Qwen XML family (qwen35): required call parsed into typed JSON arguments. */
+	{
+		CinderServer srv;
+		std::string err;
+		CHECK(srv.start(constrained_server_opts(q35_dir, "q35-tools"), &err) == 0, err.c_str());
+		CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+		const uint16_t port = srv.bound_port();
+		for (bool stream : {false, true}) {
+			std::string body = std::string(R"({"model":"q35-tools","messages":[{"role":"user","content":"Time?"}],)") + no_think +
+					   R"(,"temperature":0,"max_tokens":96,"parallel_tool_calls":false,"tool_choice":"required","tools":)" +
+					   kTestTools + (stream ? R"(,"stream":true})" : "}");
+			std::string r = post_chat(port, body);
+			if (stream) {
+				SseSummary s = summarize_sse(r);
+				CHECK(s.done && s.finish == "tool_calls" && s.tool_calls.size() == 1u && tool_call_ok(s.tool_calls[0]),
+				      "qwen xml streamed tool call");
+			} else {
+				JsonValue j = parse_resp_json(r);
+				const JsonValue &ch = j.find("choices")->as_array()[0];
+				const JsonValue *tcs = ch.find("message")->find("tool_calls");
+				CHECK(ch.find("finish_reason")->as_string() == "tool_calls" && tcs && tcs->as_array().size() == 1u &&
+					      tool_call_ok(tcs->as_array()[0]),
+				      "qwen xml tool call: " + http_body(r));
+			}
+		}
+		srv.stop();
+	}
+	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -2068,6 +2493,10 @@ int main(int argc, char **argv)
 	fs::remove_all(tmp_dir);
 	fs::path q35_dir = tmp_dir / "q35";
 	create_tiny_qwen35_dir(q35_dir);
+	fs::path q3_json_dir = tmp_dir / "q3_json";
+	create_tiny_qwen3_dir(q3_json_dir, false, /*json_vocab=*/true);
+	fs::path q35_json_dir = tmp_dir / "q35_json";
+	create_tiny_qwen35_dir(q35_json_dir, /*json_vocab=*/true);
 
 	test_stop_filter_with_eos(tmp_dir);
 	test_hybrid_prefix_cache_parity(q35_dir, cpu_only);
@@ -2079,6 +2508,8 @@ int main(int argc, char **argv)
 	test_batched_stop_under_active_load(q35_dir);
 	test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/true);
 	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
+	test_serve_structured_outputs(q3_json_dir);
+	test_serve_tool_calls(q3_json_dir, q35_json_dir);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);

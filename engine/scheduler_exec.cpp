@@ -96,6 +96,23 @@ inline EngineOptions effective_opts_for(const EngineOptions &base, const Generat
 	return eff;
 }
 
+/*
+ * Sample one token from a host logits row, applying the request's grammar
+ * constraint (structured outputs / forced tool calls) when present: mask the
+ * row in place, sample, then advance the constraint with the chosen token.
+ */
+inline int32_t sample_request_token(float *logits, uint32_t vocab, const GenerateRequest &req,
+				    const EngineOptions &opts, std::mt19937_64 &rng)
+{
+	TokenConstraint *c = req.constraint.get();
+	if (c)
+		c->mask_logits(logits, vocab);
+	const int32_t tok = sample_token(logits, vocab, opts, rng);
+	if (c)
+		(void)c->accept_token(tok);
+	return tok;
+}
+
 using TimeInterval = std::pair<SteadyClock::time_point, SteadyClock::time_point>;
 
 double merged_intervals_us(std::vector<TimeInterval> intervals)
@@ -1522,9 +1539,11 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 			transition_slot0_from_spec(*slots_[0]);
 		}
 
+		/* Constrained requests decode on the batched path: speculative drafts are not grammar-masked. */
 		const bool solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
 					free_sid == 0u && prior_active == 0u &&
-					remaining_after == 0u && !has_external_waiters);
+					remaining_after == 0u && !has_external_waiters &&
+					!item.req.constraint);
 
 		auto &slot = *slots_[free_sid];
 		slot.clear();
@@ -2586,7 +2605,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	}
 
 	eng_.refresh_kv_pool_stats();
-	const int32_t first_tok = sample_token(batch_logits_.data(), V, slot.eff_opts, slot.rng);
+	const int32_t first_tok = sample_request_token(batch_logits_.data(), V, slot.item.req, slot.eff_opts, slot.rng);
 	emit_token(slot, first_tok);
 	slot.cur_tok = first_tok;
 
@@ -3059,11 +3078,11 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if ((slot.pos & (kKvBlockSize - 1u)) == 0u)
 			commit_slot_kv_blocks(sid, slot.processed.data(), prev_pos, 1u);
 
-		const float *row = batch_logits_.data() + static_cast<size_t>(i) * V;
+		float *row = batch_logits_.data() + static_cast<size_t>(i) * V;
 		if (eng_.opts_.dump_logits)
 			slot.stats.last_logits.assign(row, row + V);
 
-		const int32_t next_tok = sample_token(row, V, slot.eff_opts, slot.rng);
+		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.eff_opts, slot.rng);
 		emit_token(slot, next_tok);
 		slot.cur_tok = next_tok;
 
