@@ -16,12 +16,14 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
+#include "inkling2_model.h"
 #include "kernels/metal_params.h"
 #include "ggml_dequant.h"
 #include "inkling2_synth.h"
 #include "metal_quant_ops.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "moe_grouping.h"
 #include "quant_format.h"
 #include "scheduler.h"
 #include "metal_ops_embedded.inc"
@@ -489,6 +491,342 @@ void test_situ_moe(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> 
 	std::printf("  [PASS] SiTU fused gate/up + weighted down reduce vs CPU (NVFP4, Q8_0, slices)\n");
 }
 
+id<MTLLibrary> load_test_metal4_library(id<MTLDevice> dev)
+{
+#if defined(__MAC_26_0)
+	if (@available(macOS 26.0, *)) {
+		if (![dev supportsFamily:MTLGPUFamilyApple10])
+			return nil;
+	} else {
+		return nil;
+	}
+#else
+	(void)dev;
+	return nil;
+#endif
+	const char *candidates[] = {
+		"build/engine/metal4_ops.metallib",
+		"engine/metal4_ops.metallib",
+	};
+	for (const char *cpath : candidates) {
+		if (access(cpath, R_OK) != 0)
+			continue;
+		NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:cpath]];
+		NSError *err = nil;
+		id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&err];
+		if (lib != nil)
+			return lib;
+	}
+	return nil;
+}
+
+void check_grouped_situ_moe(id<MTLDevice> dev,
+			    id<MTLCommandQueue> queue,
+			    id<MTLLibrary> lib,
+			    const MetalQuantRegistry &reg,
+			    GgmlType type,
+			    MatmulPath path,
+			    bool slice,
+			    uint32_t seed)
+{
+	const uint32_t E = 6u, topk = 2u, n = 12u, d = 128u, ff = 64u;
+	const float beta = 4.0f, lbeta = 25.0f;
+	Synth synth(seed);
+	std::mt19937 rng(seed);
+	HostGgml gu, dn;
+	gu.init(type, d, 2u * ff, E, synth);
+	dn.init(type, ff, d, E, synth);
+	std::vector<float> gscale = random_floats(rng, E, 0.4f);
+	for (float &s : gscale)
+		s += 1.0f;
+	const std::vector<float> x = random_floats(rng, static_cast<size_t>(n) * d, 1.5f);
+	std::uniform_int_distribution<int> edist(0, static_cast<int>(E) - 1);
+	std::vector<int32_t> ids(static_cast<size_t>(n) * topk);
+	for (size_t i = 0u; i < ids.size(); i++)
+		ids[i] = (i == 5u) ? -1 : edist(rng);
+	const std::vector<float> wts = random_floats(rng, static_cast<size_t>(n) * topk, 1.5f);
+	const uint32_t first = slice ? 1u : 0u, last = slice ? 4u : E;
+	const uint32_t n_local = last - first;
+
+	NSError *err = nil;
+	auto mk_pso = [&](const char *name) -> id<MTLComputePipelineState> {
+		id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+		if (fn == nil)
+			return nil;
+		id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+		[fn release];
+		return pso;
+	};
+	id<MTLComputePipelineState> pso_grp = mk_pso("moe_group_tokens");
+	id<MTLComputePipelineState> pso_gat = mk_pso("moe_gather_sorted_x");
+	id<MTLComputePipelineState> pso_ung = mk_pso("moe_ungroup_weighted_reduce");
+	CHECK(pso_grp != nil && pso_gat != nil && pso_ung != nil, "grouped MoE helper PSOs");
+
+	MetalExpertWeight wgu = gu.to_experts(dev, first, n_local);
+	MetalExpertWeight wdn = dn.to_experts(dev, first, n_local);
+	id<MTLBuffer> xb = upload_vec(dev, x);
+	id<MTLBuffer> sb = upload_vec(dev, gscale);
+	id<MTLBuffer> ib = upload_vec(dev, ids);
+	id<MTLBuffer> wb = upload_vec(dev, wts);
+	const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+	const uint32_t max_tiles = moe_max_group_tiles(n, topk, n_local, tile_m);
+	const uint32_t n_rows = n * topk;
+	id<MTLBuffer> eoff = alloc(dev, (n_local + 1u) * sizeof(uint32_t));
+	id<MTLBuffer> toff = alloc(dev, (n_local + 1u) * sizeof(uint32_t));
+	id<MTLBuffer> sidx = alloc(dev, n_rows * sizeof(uint32_t));
+	id<MTLBuffer> tmap = alloc(dev, std::max(1u, max_tiles) * sizeof(MetalMoeTileDesc));
+	id<MTLBuffer> ts2s = alloc(dev, n_rows * sizeof(uint32_t));
+	id<MTLBuffer> ind  = alloc(dev, sizeof(MetalMoeIndirectArgs));
+	id<MTLBuffer> sx   = alloc(dev, static_cast<size_t>(n_rows) * d * sizeof(float));
+	id<MTLBuffer> sact = alloc(dev, static_cast<size_t>(n_rows) * ff * sizeof(float));
+	id<MTLBuffer> ob   = alloc(dev, static_cast<size_t>(n) * d * sizeof(float));
+
+	const bool ok = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+		MetalMoeGroupParams gp{};
+		gp.n_tokens     = n;
+		gp.top_k        = topk;
+		gp.exp_start    = first;
+		gp.exp_end      = last;
+		gp.tile_m       = tile_m;
+		gp.gate_up_cols = ff;
+		gp.down_cols    = d;
+		gp.col_tile     = METAL_MATMUL_BN;
+		[enc setComputePipelineState:pso_grp];
+		[enc setBuffer:ib offset:0 atIndex:0];
+		[enc setBuffer:eoff offset:0 atIndex:1];
+		[enc setBuffer:toff offset:0 atIndex:2];
+		[enc setBuffer:sidx offset:0 atIndex:3];
+		[enc setBuffer:ts2s offset:0 atIndex:4];
+		[enc setBuffer:tmap offset:0 atIndex:5];
+		[enc setBuffer:ind offset:0 atIndex:6];
+		[enc setBytes:&gp length:sizeof(gp) atIndex:7];
+		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		MetalMoeGatherParams ga{d, n_local, n_rows, 0u};
+		[enc setComputePipelineState:pso_gat];
+		[enc setBuffer:xb offset:0 atIndex:0];
+		[enc setBuffer:sidx offset:0 atIndex:1];
+		[enc setBuffer:eoff offset:0 atIndex:2];
+		[enc setBuffer:sx offset:0 atIndex:3];
+		[enc setBytes:&ga length:sizeof(ga) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((d + 255u) / 256u, n_rows, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		int rc = reg.encode_moe_grouped_gate_up_situ(
+			enc, sx, wgu, sb, tmap, ind, sact, d, ff, first, beta, lbeta, path);
+		if (rc != 0)
+			return rc;
+		rc = reg.encode_moe_grouped_down(enc, sact, wdn, tmap, ind, sx, ff, d, path);
+		if (rc != 0)
+			return rc;
+
+		MetalMoeUngroupParams ug{n, topk, d, 0u};
+		[enc setComputePipelineState:pso_ung];
+		[enc setBuffer:sx offset:0 atIndex:0];
+		[enc setBuffer:ts2s offset:0 atIndex:1];
+		[enc setBuffer:wb offset:0 atIndex:2];
+		[enc setBuffer:ob offset:0 atIndex:3];
+		[enc setBytes:&ug length:sizeof(ug) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((d + 255u) / 256u, n, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		return 0;
+	});
+	CHECK(ok, "grouped SiTU gate/up + down execute");
+
+	std::vector<float> out_ref(static_cast<size_t>(n) * d, 0.0f);
+	for (uint32_t t = 0u; t < n; t++) {
+		for (uint32_t k = 0u; k < topk; k++) {
+			const int32_t e = ids[t * topk + k];
+			if (e < 0 || static_cast<uint32_t>(e) < first || static_cast<uint32_t>(e) >= last)
+				continue;
+			std::vector<float> act(ff);
+			for (uint32_t j = 0u; j < ff; j++) {
+				const float g = static_cast<float>(dot_ref(gu.row(j, e), x.data() + t * d)) * gscale[e];
+				const float u = static_cast<float>(dot_ref(gu.row(ff + j, e), x.data() + t * d)) * gscale[e];
+				act[j] = situ_ref(g, u, beta, lbeta);
+			}
+			for (uint32_t r = 0u; r < d; r++)
+				out_ref[static_cast<size_t>(t) * d + r] +=
+					wts[t * topk + k] * static_cast<float>(dot_ref(dn.row(r, e), act.data()));
+		}
+	}
+	const Diff dout = diff_of(read_floats(ob, out_ref.size()), out_ref);
+	std::printf("    grouped SiTU %s %s%s: max |gpu - cpu| = %.3e (ref max %.3f, rel %.3e)\n",
+		    matmul_path_name(path),
+		    type == GgmlType::NVFP4 ? "NVFP4" : "Q8_0",
+		    slice ? " (slice)" : "",
+		    dout.max_abs, dout.ref_max, dout.rel());
+	CHECK(dout.rel() < 2e-2, "grouped SiTU matches CPU within half-precision matrix-core tolerance");
+
+	for (id<MTLBuffer> b : {xb, sb, ib, wb, eoff, toff, sidx, tmap, ts2s, ind, sx, sact, ob})
+		[b release];
+	wgu.release();
+	wdn.release();
+	[pso_grp release];
+	[pso_gat release];
+	[pso_ung release];
+}
+
+void test_grouped_situ_moe(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib)
+{
+	id<MTLLibrary> m4lib = load_test_metal4_library(dev);
+	MetalQuantRegistry reg;
+	CHECK(reg.init_pipelines(dev, lib, m4lib) == 0, "registry pipelines with optional Metal 4");
+	CHECK(reg.supports_grouped_moe_situ(WeightFormat::GgmlBlock), "GGML supports grouped SiTU");
+	CHECK(!reg.supports_grouped_moe_situ(WeightFormat::MlxAffine), "MLX does not support grouped SiTU");
+	CHECK(!reg.supports_grouped_moe_situ(WeightFormat::Fp8Block2D), "FP8 does not support grouped SiTU");
+	CHECK(!reg.supports_grouped_moe_situ(WeightFormat::Exl3), "EXL3 does not support grouped SiTU");
+
+	check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::NVFP4, MatmulPath::Wmma, false, 21u);
+	check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::NVFP4, MatmulPath::Wmma, true, 22u);
+	check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::Q8_0, MatmulPath::Wmma, false, 23u);
+	check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::Q8_0, MatmulPath::Wmma, true, 24u);
+	if (reg.has_metal4_mpp()) {
+		check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::NVFP4, MatmulPath::Mpp, false, 25u);
+		check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::NVFP4, MatmulPath::Mpp, true, 26u);
+		check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::Q8_0, MatmulPath::Mpp, false, 27u);
+		check_grouped_situ_moe(dev, queue, lib, reg, GgmlType::Q8_0, MatmulPath::Mpp, true, 28u);
+	} else {
+		std::printf("    grouped SiTU MPP: Metal 4 unavailable on this device; skipped\n");
+	}
+	if (m4lib != nil)
+		[m4lib release];
+	std::printf("  [PASS] Grouped SiTU matrix-core MoE (MMA%s, NVFP4 & Q8_0, full & slices)\n",
+		    reg.has_metal4_mpp() ? " + MPP" : "");
+}
+
+void test_fused_copy_bank_and_prep_commit(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib)
+{
+	NSError *err = nil;
+	id<MTLFunction> cb_fn = [lib newFunctionWithName:@"ink2_copy_bank"];
+	CHECK(cb_fn != nil, "ink2_copy_bank exists");
+	id<MTLComputePipelineState> cb_pso = [dev newComputePipelineStateWithFunction:cb_fn error:&err];
+	[cb_fn release];
+	CHECK(cb_pso != nil, "ink2_copy_bank pipeline");
+
+	/* Coalesced strided multi-block copy: 4 blocks, src_stride=96, dst_stride=128, count=64. */
+	const uint32_t n_blocks = 4u, count = 64u, src_stride = 96u, dst_stride = 128u;
+	std::mt19937 rng(901u);
+	const std::vector<float> src = random_floats(rng, n_blocks * src_stride, 5.0f);
+	const std::vector<float> dst_init(n_blocks * dst_stride, -999.0f);
+	id<MTLBuffer> bsrc = upload_vec(dev, src);
+	id<MTLBuffer> bdst = upload_vec(dev, dst_init);
+	Ink2CopyBankParams cbp{};
+	cbp.src_stride = src_stride;
+	cbp.dst_stride = dst_stride;
+	cbp.count      = count;
+	cbp.n_blocks   = n_blocks;
+	const bool ok_cb = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+		[enc setComputePipelineState:cb_pso];
+		[enc setBuffer:bsrc offset:0 atIndex:0];
+		[enc setBuffer:bdst offset:0 atIndex:1];
+		[enc setBytes:&cbp length:sizeof(cbp) atIndex:2];
+		[enc dispatchThreads:MTLSizeMake(count, n_blocks, 1u)
+		 threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+		return 0;
+	});
+	CHECK(ok_cb, "ink2_copy_bank executes");
+	const std::vector<float> got_dst = read_floats(bdst, dst_init.size());
+	std::vector<float> want_dst = dst_init;
+	for (uint32_t b = 0u; b < n_blocks; b++)
+		for (uint32_t i = 0u; i < count; i++)
+			want_dst[b * dst_stride + i] = src[b * src_stride + i];
+	CHECK(std::equal(want_dst.begin(), want_dst.end(), got_dst.begin()),
+	      "ink2_copy_bank copies all blocks with exact stride and leaves padding untouched");
+	[bsrc release];
+	[bdst release];
+	[cb_pso release];
+
+	/* ink2_qkrv_kv_commit vs ink2_qkrv_prep + ink2_kv_commit across ring wrap-around. */
+	auto mk_pso = [&](const char *name) -> id<MTLComputePipelineState> {
+		id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+		if (fn == nil)
+			return nil;
+		id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+		[fn release];
+		return pso;
+	};
+	id<MTLComputePipelineState> p_prep = mk_pso("ink2_qkrv_prep");
+	id<MTLComputePipelineState> p_comm = mk_pso("ink2_kv_commit");
+	id<MTLComputePipelineState> p_fuse = mk_pso("ink2_qkrv_kv_commit");
+	CHECK(p_prep != nil && p_comm != nil && p_fuse != nil, "prep/commit/fused PSOs");
+
+	const uint32_t H = 4u, Hkv = 2u, hd = 32u, R = 8u, rows = 4u, pos = 11u;
+	const uint32_t kvd = Hkv * hd;
+	const std::vector<float> q0 = random_floats(rng, H * hd, 2.0f);
+	const std::vector<float> qc = random_floats(rng, H * hd, 1.0f);
+	const std::vector<float> r0 = random_floats(rng, H * R, 2.0f);
+	const std::vector<float> rc = random_floats(rng, H * R, 1.0f);
+	const std::vector<float> k0 = random_floats(rng, kvd, 2.0f);
+	const std::vector<float> v0 = random_floats(rng, kvd, 2.0f);
+	const std::vector<uint16_t> cache_init(rows * kvd, 0x3C00u);
+
+	id<MTLBuffer> bq1 = upload_vec(dev, q0), bq2 = upload_vec(dev, q0);
+	id<MTLBuffer> br1 = upload_vec(dev, r0), br2 = upload_vec(dev, r0);
+	id<MTLBuffer> bqc = upload_vec(dev, qc), brc = upload_vec(dev, rc);
+	id<MTLBuffer> bk  = upload_vec(dev, k0), bv  = upload_vec(dev, v0);
+	id<MTLBuffer> bkc = alloc(dev, kvd * sizeof(uint16_t));
+	id<MTLBuffer> bvc = alloc(dev, kvd * sizeof(uint16_t));
+	id<MTLBuffer> bkr1 = upload_vec(dev, cache_init), bvr1 = upload_vec(dev, cache_init);
+	id<MTLBuffer> bkr2 = upload_vec(dev, cache_init), bvr2 = upload_vec(dev, cache_init);
+
+	const bool ok_ref = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+		Ink2PrepParams pp{1u, pos, H, Hkv, hd, R, 4u, 1u, 0.1f, 3.0f, 1.5f, 1e-6f};
+		[enc setComputePipelineState:p_prep];
+		[enc setBuffer:bq1 offset:0 atIndex:0];
+		[enc setBuffer:bqc offset:0 atIndex:1];
+		[enc setBuffer:br1 offset:0 atIndex:2];
+		[enc setBuffer:brc offset:0 atIndex:3];
+		[enc setBuffer:bk offset:0 atIndex:4];
+		[enc setBuffer:bv offset:0 atIndex:5];
+		[enc setBuffer:bkc offset:0 atIndex:6];
+		[enc setBuffer:bvc offset:0 atIndex:7];
+		[enc setBytes:&pp length:sizeof(pp) atIndex:8];
+		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		Ink2CommitParams cp{pos, kvd, rows, 0u, 1u, 0u, 0u, 0u};
+		[enc setComputePipelineState:p_comm];
+		[enc setBuffer:bkc offset:0 atIndex:0];
+		[enc setBuffer:bvc offset:0 atIndex:1];
+		[enc setBuffer:bkr1 offset:0 atIndex:2];
+		[enc setBuffer:bvr1 offset:0 atIndex:3];
+		[enc setBytes:&cp length:sizeof(cp) atIndex:4];
+		[enc dispatchThreads:MTLSizeMake(kvd, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+		return 0;
+	});
+	const bool ok_fuse = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+		Ink2PrepCommitParams pcp{pos, rows, H, Hkv, hd, R, 4u, 1u, 0.1f, 3.0f, 1.5f, 1e-6f};
+		[enc setComputePipelineState:p_fuse];
+		[enc setBuffer:bq2 offset:0 atIndex:0];
+		[enc setBuffer:bqc offset:0 atIndex:1];
+		[enc setBuffer:br2 offset:0 atIndex:2];
+		[enc setBuffer:brc offset:0 atIndex:3];
+		[enc setBuffer:bk offset:0 atIndex:4];
+		[enc setBuffer:bv offset:0 atIndex:5];
+		[enc setBuffer:bkr2 offset:0 atIndex:6];
+		[enc setBuffer:bvr2 offset:0 atIndex:7];
+		[enc setBytes:&pcp length:sizeof(pcp) atIndex:8];
+		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		return 0;
+	});
+	CHECK(ok_ref && ok_fuse, "prep+commit and fused ink2_qkrv_kv_commit execute");
+	CHECK(diff_of(read_floats(bq2, q0.size()), read_floats(bq1, q0.size())).max_abs == 0.0,
+	      "fused Q output is bit-exact");
+	CHECK(diff_of(read_floats(br2, r0.size()), read_floats(br1, r0.size())).max_abs == 0.0,
+	      "fused rel output is bit-exact");
+	CHECK(std::memcmp([bkr1 contents], [bkr2 contents], rows * kvd * sizeof(uint16_t)) == 0 &&
+	      std::memcmp([bvr1 contents], [bvr2 contents], rows * kvd * sizeof(uint16_t)) == 0,
+	      "fused KV ring output is bit-exact across wrap-around");
+
+	for (id<MTLBuffer> b : {bq1, bq2, br1, br2, bqc, brc, bk, bv, bkc, bvc, bkr1, bvr1, bkr2, bvr2})
+		[b release];
+	[p_prep release];
+	[p_comm release];
+	[p_fuse release];
+	std::printf("  [PASS] ink2_copy_bank and decode-fused ink2_qkrv_kv_commit are bit-exact\n");
+}
+
 void test_situ_registry_contract(id<MTLDevice> dev, id<MTLLibrary> lib)
 {
 	MetalQuantRegistry reg;
@@ -502,12 +840,18 @@ void test_situ_registry_contract(id<MTLDevice> dev, id<MTLLibrary> lib)
 		CHECK(reg.encode_moe_gate_up_situ(nil, nil, w, nil, nil, nil, 1u, 1u, 64u, 32u, 0u, 1u,
 						  4.0f, 25.0f) == -ENOTSUP,
 		      "SiTU is -ENOTSUP for formats without the entry");
+		CHECK(reg.encode_moe_grouped_gate_up_situ(nil, nil, w, nil, nil, nil, nil, 64u, 32u, 0u,
+							  4.0f, 25.0f, MatmulPath::Wmma) == -ENOTSUP,
+		      "grouped SiTU is -ENOTSUP for formats without the entry");
 		const MetalQuantOps *ops = reg.find_ops(f);
 		CHECK(ops == nullptr || ops->encode_moe_gate_up_situ == nullptr,
 		      "only the GGML handler offers SiTU");
+		CHECK(ops == nullptr || ops->encode_moe_grouped_gate_up_situ == nullptr,
+		      "only the GGML handler offers grouped SiTU");
 	}
 	const MetalQuantOps *ggml = reg.find_ops(WeightFormat::GgmlBlock);
 	CHECK(ggml != nullptr && ggml->encode_moe_gate_up_situ != nullptr, "GGML handler offers SiTU");
+	CHECK(ggml->encode_moe_grouped_gate_up_situ != nullptr, "GGML handler offers grouped SiTU");
 
 	/* Invalid GGML arguments are -EINVAL, not a dispatch. */
 	Synth synth(5u);
@@ -530,6 +874,21 @@ void test_situ_registry_contract(id<MTLDevice> dev, id<MTLLibrary> lib)
 		id<MTLBuffer> small = alloc(dev, 4u); /* scale buffer holds one expert, two are needed */
 		CHECK(reg.encode_moe_gate_up_situ(enc, buf, w, small, buf, buf, 1u, 1u, 128u, 64u, 0u, 2u,
 						  4.0f, 25.0f) == -EINVAL, "short scale buffer is rejected");
+		CHECK(reg.encode_moe_grouped_gate_up_situ(enc, buf, w, buf, buf, buf, buf, 128u, 64u, 0u,
+							  4.0f, 25.0f, MatmulPath::Scalar) == -ENOTSUP,
+		      "grouped SiTU rejects Scalar path");
+		CHECK(reg.encode_moe_grouped_gate_up_situ(enc, buf, w, buf, buf, buf, buf, 128u, 64u, 0u,
+							  0.0f, 25.0f, MatmulPath::Wmma) == -EINVAL,
+		      "grouped SiTU zero gate softcap is rejected");
+		CHECK(reg.encode_moe_grouped_gate_up_situ(enc, buf, w, buf, buf, buf, buf, 96u, 64u, 0u,
+							  4.0f, 25.0f, MatmulPath::Wmma) == -EINVAL,
+		      "grouped SiTU d_model mismatch is rejected");
+		CHECK(reg.encode_moe_grouped_gate_up_situ(enc, buf, w, buf, buf, buf, buf, 128u, 65u, 0u,
+							  4.0f, 25.0f, MatmulPath::Wmma) == -EINVAL,
+		      "grouped SiTU d_ff larger than half the rows is rejected");
+		CHECK(reg.encode_moe_grouped_gate_up_situ(enc, buf, w, small, buf, buf, buf, 128u, 64u, 1u,
+							  4.0f, 25.0f, MatmulPath::Wmma) == -EINVAL,
+		      "grouped SiTU short scale buffer is rejected");
 		[small release];
 		[enc endEncoding];
 		[q release];
@@ -976,8 +1335,8 @@ bool run_matrix_core(uint32_t seed, MatmulPath path, float &diff, double &cos, c
 		return false;
 	*active = matmul_path_name(m.gpu->active_matmul_path());
 
-	/* A 13-token prefill is matrix-core eligible (>= 8 tokens): half operands, FP32 accumulation. */
-	const uint32_t T = static_cast<uint32_t>(kSeq.size());
+	/* A 12-token prefill exercises grouped SiTU MoE (>= kMoeGroupMinTokens = 8) on Wmma/Mpp/Auto. */
+	const uint32_t T = 12u;
 	std::vector<float> want, got;
 	RC(step(*m.cpu, kLayers, kVocab, kSeq, 0u, T, 0u, want));
 	RC(step(*m.gpu, kLayers, kVocab, kSeq, 0u, T, 0u, got));
@@ -989,7 +1348,7 @@ bool run_matrix_core(uint32_t seed, MatmulPath path, float &diff, double &cos, c
 
 void test_matrix_core_paths()
 {
-	const MatmulPath paths[] = {MatmulPath::Wmma, MatmulPath::Mpp, MatmulPath::Auto};
+	const MatmulPath paths[] = {MatmulPath::Scalar, MatmulPath::Wmma, MatmulPath::Mpp, MatmulPath::Auto};
 	for (MatmulPath path : paths) {
 		if (path == MatmulPath::Mpp) {
 			auto probe = create_inkling2_metal_backend(nullptr);
@@ -1003,24 +1362,561 @@ void test_matrix_core_paths()
 		float  worst_agreeing = 0.0f;
 		double min_cos = 1.0;
 		const char *active = "";
+		const float tol = (path == MatmulPath::Scalar) ? kExactTol : kMatrixCoreTol;
+		const size_t min_agree = (path == MatmulPath::Scalar) ? kNumSeeds : kMatrixCoreMinAgree;
 		for (uint32_t seed : kSeeds) {
 			float diff = 0.0f;
 			double cos = 0.0;
-			CHECK(run_matrix_core(seed, path, diff, cos, &active), "matrix-core prefill runs");
-			CHECK(std::isfinite(diff) && cos > 0.5, "matrix-core logits are finite and correlated with the CPU oracle");
+			CHECK(run_matrix_core(seed, path, diff, cos, &active), "prefill n=12 runs");
+			CHECK(std::isfinite(diff) && cos > 0.5, "prefill logits are finite and correlated with the CPU oracle");
 			min_cos = std::min(min_cos, cos);
-			if (diff <= kMatrixCoreTol) {
+			if (diff <= tol) {
 				agree++;
 				worst_agreeing = std::max(worst_agreeing, diff);
 			}
 		}
-		std::printf("    --matmul-path %s (runs as %s): %zu of %zu seeds within %.2f of the CPU oracle "
+		std::printf("    n=12 --matmul-path %s (runs as %s): %zu of %zu seeds within %.3g of the CPU oracle "
 			    "(largest agreeing difference %.3e), lowest cosine %.4f\n",
-			    matmul_path_name(path), active, agree, kNumSeeds, static_cast<double>(kMatrixCoreTol),
+			    matmul_path_name(path), active, agree, kNumSeeds, static_cast<double>(tol),
 			    static_cast<double>(worst_agreeing), min_cos);
-		CHECK(agree >= kMatrixCoreMinAgree, "matrix-core prefill stays close to the CPU oracle on most seeds");
+		CHECK(agree >= min_agree, "n=12 prefill stays close to the CPU oracle");
 	}
-	std::printf("  [PASS] Metal Inkling 2 matrix-core paths stay close to the CPU oracle\n");
+	std::printf("  [PASS] Metal Inkling 2 n=12 prefill (Scalar + grouped SiTU MMA/MPP/Auto) == CPU oracle\n");
+}
+
+class ScopedSharedBuf {
+public:
+	ScopedSharedBuf() = default;
+	~ScopedSharedBuf()
+	{
+		if (buf_)
+			cinder_metal_buf_destroy(buf_);
+		if (mctx_)
+			cinder_metal_ctx_destroy(mctx_);
+	}
+	ScopedSharedBuf(const ScopedSharedBuf &) = delete;
+	ScopedSharedBuf &operator=(const ScopedSharedBuf &) = delete;
+
+	bool init(size_t min_bytes)
+	{
+		if (cinder_metal_ctx_create(&mctx_) != 0 || !mctx_)
+			return false;
+		const size_t sz = ((std::max<size_t>(min_bytes, CINDER_METAL_PAGE_SIZE) +
+				    CINDER_METAL_PAGE_SIZE - 1u) /
+				   CINDER_METAL_PAGE_SIZE) * CINDER_METAL_PAGE_SIZE;
+		void *raw = nullptr;
+		if (posix_memalign(&raw, CINDER_METAL_PAGE_SIZE, sz) != 0 || !raw)
+			return false;
+		std::memset(raw, 0, sz);
+		auto free_raw = [](void *, void *ptr, size_t) { std::free(ptr); };
+		if (cinder_metal_buf_wrap(mctx_, raw, 0u, sz, CINDER_METAL_FLAG_ALLOW_STAGED,
+					  free_raw, nullptr, &buf_) != 0 || !buf_) {
+			std::free(raw);
+			return false;
+		}
+		return true;
+	}
+
+	cinder_metal_ctx_t *mctx() const { return mctx_; }
+	cinder_metal_buf_t *buf() const { return buf_; }
+
+private:
+	cinder_metal_ctx_t *mctx_ = nullptr;
+	cinder_metal_buf_t *buf_  = nullptr;
+};
+
+/* Synthetic Inkling 2 checkpoint with configurable attn_res.block_size (block_size=1 gives n_bank=1). */
+std::string write_model_block_size(const std::string &path, uint32_t seed, uint32_t block_size)
+{
+	Synth s(seed);
+	GgufWriter w;
+	const std::string a = "inkling2_loop.";
+	w.str("general.architecture", "inkling2_loop");
+	w.u32(a + "block_count", kLayers);
+	w.u32(a + "context_length", 4096u);
+	w.u32(a + "embedding_length", kD);
+	w.u32(a + "feed_forward_length", kFf);
+	w.u32_arr(a + "attention.head_count", std::vector<uint32_t>(kLayers, kH));
+	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(kLayers, kHkv));
+	w.f32(a + "attention.layer_norm_rms_epsilon", kParityRmsEps);
+	w.u32(a + "expert_count", kExperts);
+	w.u32(a + "expert_used_count", kTopK);
+	w.u32(a + "attention.key_length", kHd);
+	w.u32(a + "attention.value_length", kHd);
+	w.u32(a + "attention.key_length_swa", kHd);
+	w.u32(a + "attention.value_length_swa", kHd);
+	w.u32(a + "loop.count", kPasses);
+	w.u32(a + "loop.start", kLoopStart);
+	w.u32(a + "loop.end", kLoopEnd);
+	w.u32(a + "loop.gate_rank", kRank);
+	w.boolean(a + "loop.varying", false);
+	w.u32(a + "vocab_size", kVocabPad);
+	w.u32(a + "vocab_size_unpadded", kVocab);
+	w.u32(a + "expert_feed_forward_length", kFf);
+	w.u32(a + "rope.dimension_count", 0u);
+	w.u32(a + "attention.sliding_window", kWindow);
+	std::vector<bool> pattern;
+	for (uint32_t l = 0u; l < kLayers; l++)
+		pattern.push_back(is_swa_layer(l));
+	w.bool_arr(a + "attention.sliding_window_pattern", pattern);
+	w.u32(a + "shortconv.l_cache", kConv);
+	w.f32(a + "expert_weights_scale", 8.0f);
+	w.f32(a + "activation.situ_beta", 4.0f);
+	w.f32(a + "activation.situ_linear_beta", 25.0f);
+	w.u32(a + "attn_res.block_size", block_size);
+	w.f32(a + "final_logit_softcapping", kSoftcap);
+	w.u32(a + "attention.relative_length", kRel);
+	w.u32(a + "attention.relative_extent", kExtent);
+	w.f32(a + "attention.qk_clip", kQkClip);
+	w.f32(a + "attention.relative_clip", kRelClip);
+	w.u32(a + "attention.log_scale_floor", kLogFloor);
+	w.f32(a + "attention.log_scale_alpha", kAlpha);
+	w.str("tokenizer.ggml.model", "gpt2");
+	w.str("tokenizer.ggml.pre", "inkling2");
+	std::vector<std::string> vocab;
+	for (uint32_t i = 0u; i < kVocab; i++)
+		vocab.push_back("t" + std::to_string(i));
+	w.str_arr("tokenizer.ggml.tokens", vocab);
+	w.u32("tokenizer.ggml.eos_token_id", kVocab - 1u);
+
+	const uint32_t qd = kH * kHd, kvd = kHkv * kHd;
+	w.tensor("token_embd.weight", {kD, kVocabPad}, kTypeQ8_0, s.q8_0(kD * kVocabPad, 0.01f));
+	w.tensor("token_embd_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+	w.tensor("output.weight", {kD, kVocabPad}, kTypeQ8_0, s.q8_0(kD * kVocabPad, 0.004f));
+	w.tensor("output_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+	w.tensor("output_res_query.weight", {kD}, kTypeF32, s.f32(kD, 0.5f));
+	for (uint32_t l = 0u; l < kLayers; l++) {
+		const std::string b = "blk." + std::to_string(l) + ".";
+		const bool swa = is_swa_layer(l);
+		const uint32_t ext = swa ? kWindow : kExtent;
+		w.tensor(b + "attn_q.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		w.tensor(b + "attn_k.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
+		w.tensor(b + "attn_v.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
+		w.tensor(b + "attn_output.weight", {qd, kD}, kTypeQ8_0, s.q8_0(qd * kD, 0.003f));
+		w.tensor(b + "attn_gate.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		w.tensor(b + "attn_rel.weight", {kD, kH * kRel}, kTypeQ8_0, s.q8_0(kD * kH * kRel, 0.003f));
+		w.tensor(b + "attn_sink_proj.weight", {kD, kH}, kTypeBf16, s.bf16(kD * kH, 0.2f));
+		w.tensor(b + "attn_q_clip.weight", {kHd, kH}, kTypeF32, s.f32(kHd * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_rel_clip.weight", {kRel, kH}, kTypeF32, s.f32(kRel * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_rel_bias.weight", {kRel, ext}, kTypeF32, s.f32(kRel * ext, 0.8f));
+		w.tensor(b + "attn_k_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));
+		w.tensor(b + "attn_v_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));
+		w.tensor(b + "attn_post_conv.weight", {kConv, kD}, kTypeF32, s.f32(kConv * kD, 0.5f));
+		w.tensor(b + "ffn_post_conv.weight", {kConv, kD}, kTypeF32, s.f32(kConv * kD, 0.5f));
+		if (swa) {
+			w.tensor(b + "attn_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+		} else {
+			w.tensor(b + "attn_q_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_k_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_v_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_k_conv_proj.weight", {kD, kConv * kHkv}, kTypeBf16,
+				 s.bf16(kD * kConv * kHkv, 0.1f));
+			w.tensor(b + "attn_v_conv_proj.weight", {kD, kConv * kHkv}, kTypeBf16,
+				 s.bf16(kD * kConv * kHkv, 0.1f));
+		}
+		if (l > 0u) {
+			const uint32_t nq = swa ? 1u : 3u;
+			w.tensor(b + "attn_res_query.weight", {kD, nq}, kTypeF32, s.f32(kD * nq, 0.5f));
+		}
+		w.tensor(b + "ffn_res_query.weight", {kD}, kTypeF32, s.f32(kD, 0.5f));
+		w.tensor(b + "ffn_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+		w.tensor(b + "ffn_gate_inp.weight", {kD, kExperts}, kTypeF32, s.f32(kD * kExperts, 0.3f));
+		w.tensor(b + "exp_probs_b.bias", {kExperts}, kTypeF32, s.f32(kExperts, 0.2f));
+		w.tensor(b + "ffn_gate_up_exps.weight", {kD, 2u * kFf, kExperts}, kTypeQ8_0,
+			 s.q8_0(static_cast<size_t>(kD) * 2u * kFf * kExperts, 0.002f));
+		w.tensor(b + "ffn_down_exps.weight", {kFf, kD, kExperts}, kTypeQ8_0,
+			 s.q8_0(static_cast<size_t>(kFf) * kD * kExperts, 0.002f));
+		w.tensor(b + "ffn_gate_up_exps.scale", {kExperts}, kTypeF32, s.f32(kExperts, 0.3f, 1.0f));
+		w.tensor(b + "ffn_down_exps.scale", {kExperts}, kTypeF32, s.f32(kExperts, 0.3f, 1.0f));
+		if (l >= kLoopStart && l < kLoopEnd) {
+			w.tensor(b + "loop_msg_query.weight", {kD, 4u}, kTypeF32, s.f32(kD * 4u, 0.5f));
+			for (const char *c : {"q", "k", "v", "ffn"}) {
+				const std::string cb = b + "loop_" + c + "_ctrl_";
+				w.tensor(cb + "down.weight", {2u * kD, kRank}, kTypeF32, s.f32(2u * kD * kRank, 0.2f));
+				w.tensor(cb + "gain.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
+				w.tensor(cb + "forget.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
+			}
+		}
+	}
+	return w.write(path) ? path : std::string();
+}
+
+int run_expert_split_step(ComputeBackend &primary,
+			  ComputeBackend &secondary,
+			  const ModelConfig &cfg,
+			  uint32_t remote_start,
+			  uint32_t remote_end,
+			  cinder_metal_buf_t *shared,
+			  const std::vector<int32_t> &ids,
+			  uint32_t from,
+			  uint32_t to,
+			  uint32_t slot,
+			  bool wire_f32,
+			  std::vector<float> &logits,
+			  uint32_t &active_visits_out)
+{
+	const uint32_t n = to - from;
+	const uint32_t n_visits = cfg.inkling2.n_visits(cfg.n_layers);
+	const size_t elem_b = wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t io_b   = static_cast<size_t>(n) * cfg.d_model * elem_b;
+	const size_t in_off    = 0u;
+	const size_t out_off   = ((io_b + 63u) & ~size_t(63u));
+	const size_t route_off = ((out_off + io_b + 63u) & ~size_t(63u));
+
+	int rc = primary.embed_tokens(ids.data() + from, n);
+	if (rc != 0)
+		return rc;
+	for (uint32_t v = 0u; v < n_visits; v++) {
+		uint32_t remote_active = 0u;
+		rc = primary.run_layer_split_moe_begin_slot(
+			v, slot, from, n, remote_start, remote_end,
+			shared, in_off, route_off, wire_f32, &remote_active);
+		if (rc != 0)
+			return rc;
+		if (remote_active > 0u) {
+			active_visits_out++;
+			rc = secondary.run_moe_experts_from_shared(
+				v, n, shared, in_off, route_off, out_off, wire_f32);
+			if (rc != 0)
+				return rc;
+		}
+		rc = primary.run_layer_split_moe_local(v, n);
+		if (rc != 0)
+			return rc;
+		rc = primary.run_layer_split_moe_finish(
+			v, n, shared, out_off, remote_active > 0u, wire_f32);
+		if (rc != 0)
+			return rc;
+	}
+	logits.assign(cfg.vocab_size, 0.0f);
+	return primary.final_norm_and_lm_head(n, true, logits.data());
+}
+
+int run_layer_split_step(ComputeBackend &primary,
+			 ComputeBackend &secondary,
+			 const ModelConfig &cfg,
+			 const std::vector<Inkling2VisitSegment> &segs,
+			 cinder_metal_buf_t *shared,
+			 const std::vector<int32_t> &ids,
+			 uint32_t from,
+			 uint32_t to,
+			 uint32_t slot,
+			 bool wire_f32,
+			 std::vector<float> &logits)
+{
+	const uint32_t n = to - from;
+	int rc = primary.embed_tokens(ids.data() + from, n);
+	if (rc != 0)
+		return rc;
+	for (size_t s = 0u; s < segs.size(); s++) {
+		ComputeBackend &owner = (segs[s].owner_gpu == 0u) ? primary : secondary;
+		if (s > 0u) {
+			rc = owner.read_hidden_from_shared(shared, 0u, n, wire_f32);
+			if (rc != 0)
+				return rc;
+		}
+		rc = owner.run_layer_range_slot(segs[s].visit_start, segs[s].visit_end,
+						slot, from, n);
+		if (rc != 0)
+			return rc;
+		if (s + 1u < segs.size()) {
+			rc = owner.write_hidden_to_shared(shared, 0u, n, wire_f32);
+			if (rc != 0)
+				return rc;
+		}
+	}
+	logits.assign(cfg.vocab_size, 0.0f);
+	return secondary.final_norm_and_lm_head(n, true, logits.data());
+}
+
+void test_metal_cpu_expert_split_parity()
+{
+	const std::string p = tmp_path("expsplit");
+	CHECK(!write_parity_model(p, 41u).empty(), "write model");
+	std::unique_ptr<ModelStore> store;
+	ModelConfig cfg;
+	std::string err;
+	CHECK(open_model_store(p, store, &err) == 0 && store->parse_model_config(cfg, &err) == 0,
+	      "open/parse expert-split model");
+	unlink(p.c_str());
+
+	ScopedSharedBuf slab;
+	CHECK(slab.init(256u * 1024u), "alloc shared slab");
+
+	auto ref_cpu = create_inkling2_cpu_backend();
+	CHECK(load_one(*store, cfg, *ref_cpu, 3u) == 0, "load CPU oracle");
+	const uint32_t T = static_cast<uint32_t>(kSeq.size());
+	const uint32_t cuts[] = {0u, 4u, 9u, T};
+	std::vector<float> ref_logits;
+	for (size_t i = 0u; i + 1u < 4u; i++)
+		CHECK(step(*ref_cpu, kLayers, kVocab, kSeq, cuts[i], cuts[i + 1u], 0u, ref_logits) == 0,
+		      "ref chunked");
+
+	/* Both directions (Metal primary + CPU secondary, and CPU primary + Metal secondary), FP32 & FP16 wire. */
+	for (bool metal_primary : {true, false}) {
+		for (bool wire_f32 : {true, false}) {
+			const uint32_t remote_n = 4u;
+			auto prim = metal_primary ? create_inkling2_metal_backend(slab.mctx())
+						  : create_inkling2_cpu_backend();
+			auto sec  = metal_primary ? create_inkling2_cpu_backend()
+						  : create_inkling2_metal_backend(slab.mctx());
+			CHECK(prim != nullptr && sec != nullptr, "create split pair");
+			if (metal_primary)
+				CHECK(prim->set_matmul_path(MatmulPath::Scalar) == 0, "scalar primary");
+			else
+				CHECK(sec->set_matmul_path(MatmulPath::Scalar) == 0, "scalar secondary");
+
+			ExpertSlice pslice{};
+			pslice.exp_start    = remote_n;
+			pslice.exp_end      = kExperts;
+			pslice.experts_only = false;
+			ExpertSlice sslice{};
+			sslice.exp_start    = 0u;
+			sslice.exp_end      = remote_n;
+			sslice.experts_only = true;
+			CHECK(prim->load_model(*store, cfg, 0u, kLayers, true, true, pslice) == 0,
+			      "load primary expert-split");
+			CHECK(sec->load_model(*store, cfg, 0u, kLayers, false, false, sslice) == 0,
+			      "load secondary experts_only");
+			KvPoolConfig kv{64u, 3u, 0u, KvCacheType::F16, KvCacheType::F16};
+			CHECK(prim->alloc_state_paged(kv) == 0 && sec->alloc_state_paged(kv) == 0,
+			      "alloc expert-split state");
+
+			std::vector<float> got_logits;
+			uint32_t active_v = 0u;
+			for (size_t i = 0u; i + 1u < 4u; i++) {
+				CHECK(run_expert_split_step(*prim, *sec, cfg, 0u, remote_n, slab.buf(),
+							    kSeq, cuts[i], cuts[i + 1u], 0u, wire_f32,
+							    got_logits, active_v) == 0,
+				      "expert-split chunk");
+			}
+			const float diff = max_abs_diff(ref_logits, got_logits);
+			const float tol  = wire_f32 ? kExactTol : 5e-2f;
+			std::printf("    expert-split %s wire=%s: diff=%.3e (active_visits=%u)\n",
+				    metal_primary ? "Metal+CPU" : "CPU+Metal",
+				    wire_f32 ? "f32" : "f16", static_cast<double>(diff), active_v);
+			CHECK(diff <= tol && active_v > 0u, "expert-split chunked parity");
+
+			/* Single-token decode (exercises fused ink2_qkrv_kv_commit) + batched multi-slot decode. */
+			if (wire_f32) {
+				std::vector<int32_t> other = {8, 30, 4, 19, 12};
+				std::vector<float> ref_tok, split_tok;
+				ref_cpu->reset_slot(1u);
+				prim->reset_slot(1u);
+				for (uint32_t t = 0u; t < 4u; t++) {
+					CHECK(step(*ref_cpu, kLayers, kVocab, other, t, t + 1u, 1u, ref_tok) == 0, "ref s1");
+					CHECK(run_expert_split_step(*prim, *sec, cfg, 0u, remote_n, slab.buf(),
+								    other, t, t + 1u, 1u, true, split_tok, active_v) == 0,
+					      "split s1");
+				}
+				CHECK(max_abs_diff(ref_tok, split_tok) <= kExactTol, "expert-split decode parity");
+
+				const int32_t pair[2] = {kSeq[0], other[4]};
+				const BatchItem items[2] = {{0u, T}, {1u, 4u}};
+				std::vector<float> ref_both(2u * kVocab), split_both(2u * kVocab);
+				auto ref_b = create_inkling2_cpu_backend();
+				CHECK(load_one(*store, cfg, *ref_b, 3u) == 0, "fresh ref");
+				std::vector<float> tmp;
+				for (size_t i = 0u; i + 1u < 4u; i++)
+					CHECK(step(*ref_b, kLayers, kVocab, kSeq, cuts[i], cuts[i + 1u], 0u, tmp) == 0, "s0");
+				for (uint32_t t = 0u; t < 4u; t++)
+					CHECK(step(*ref_b, kLayers, kVocab, other, t, t + 1u, 1u, tmp) == 0, "s1");
+				CHECK(ref_b->embed_tokens(pair, 2u) == 0 &&
+				      ref_b->run_layer_range_batched(0u, kLayers, items, 2u) == 0 &&
+				      ref_b->final_norm_and_lm_head(2u, false, ref_both.data()) == 0, "ref batched");
+
+				const uint32_t n_visits = cfg.inkling2.n_visits(cfg.n_layers);
+				const size_t io_b = 2u * kD * sizeof(float);
+				const size_t out_off = ((io_b + 63u) & ~size_t(63u));
+				const size_t route_off = ((out_off + io_b + 63u) & ~size_t(63u));
+				CHECK(prim->embed_tokens(pair, 2u) == 0, "split batched embed");
+				for (uint32_t v = 0u; v < n_visits; v++) {
+					uint32_t ra = 0u;
+					CHECK(prim->run_layer_split_moe_begin_batched(
+						      v, items, 2u, 0u, remote_n, slab.buf(),
+						      0u, route_off, true, &ra) == 0, "split batched begin");
+					if (ra > 0u) {
+						CHECK(sec->run_moe_experts_from_shared(
+							      v, 2u, slab.buf(), 0u, route_off,
+							      out_off, true) == 0, "split batched remote");
+					}
+					CHECK(prim->run_layer_split_moe_local(v, 2u) == 0 &&
+					      prim->run_layer_split_moe_finish(
+						      v, 2u, slab.buf(), out_off, ra > 0u, true) == 0,
+					      "split batched local+finish");
+				}
+				CHECK(prim->final_norm_and_lm_head(2u, false, split_both.data()) == 0, "split batched head");
+				CHECK(max_abs_diff(ref_both, split_both) <= kExactTol,
+				      "expert-split batched decode parity");
+			}
+			CHECK(prim->sync() == 0 && sec->sync() == 0, "expert-split sync");
+		}
+	}
+	std::printf("  [PASS] Metal+CPU & CPU+Metal expert-split parity (chunked, decode, batched; FP32/FP16)\n");
+}
+
+void test_metal_cpu_layer_split_parity()
+{
+	const std::string p = tmp_path("lyrsplit");
+	CHECK(!write_parity_model(p, 53u).empty(), "write model");
+	std::unique_ptr<ModelStore> store;
+	ModelConfig cfg;
+	std::string err;
+	CHECK(open_model_store(p, store, &err) == 0 && store->parse_model_config(cfg, &err) == 0,
+	      "open/parse layer-split model");
+	unlink(p.c_str());
+
+	ScopedSharedBuf slab;
+	CHECK(slab.init(256u * 1024u), "alloc shared slab");
+
+	auto ref_cpu = create_inkling2_cpu_backend();
+	CHECK(load_one(*store, cfg, *ref_cpu, 3u) == 0, "load CPU oracle");
+	const uint32_t T = static_cast<uint32_t>(kSeq.size());
+	const uint32_t cuts[] = {0u, 3u, 8u, T};
+	std::vector<float> ref_logits;
+	for (size_t i = 0u; i + 1u < 4u; i++)
+		CHECK(step(*ref_cpu, kLayers, kVocab, kSeq, cuts[i], cuts[i + 1u], 0u, ref_logits) == 0,
+		      "ref chunked");
+
+	/* Test splits at loop_start, loop_end, and mid-core (loop_start + 1), both Metal+CPU and CPU+Metal. */
+	const uint32_t splits[] = {kLoopStart, kLoopEnd, kLoopStart + 1u};
+	for (uint32_t split_layer : splits) {
+		std::vector<Inkling2VisitSegment> segs;
+		CHECK(inkling2_plan_layer_split_segments(cfg, split_layer, segs) == 0, "plan");
+		for (bool metal_primary : {true, false}) {
+			for (bool wire_f32 : {true, false}) {
+				auto prim = metal_primary ? create_inkling2_metal_backend(slab.mctx())
+							  : create_inkling2_cpu_backend();
+				auto sec  = metal_primary ? create_inkling2_cpu_backend()
+							  : create_inkling2_metal_backend(slab.mctx());
+				CHECK(prim != nullptr && sec != nullptr, "create layer-split pair");
+				if (metal_primary)
+					CHECK(prim->set_matmul_path(MatmulPath::Scalar) == 0, "scalar prim");
+				else
+					CHECK(sec->set_matmul_path(MatmulPath::Scalar) == 0, "scalar sec");
+
+				CHECK(prim->load_model(*store, cfg, 0u, split_layer, true, false) == 0,
+				      "load primary layer-split");
+				CHECK(sec->load_model(*store, cfg, split_layer, kLayers, false, true) == 0,
+				      "load secondary layer-split");
+				KvPoolConfig kv{64u, 3u, 0u, KvCacheType::F16, KvCacheType::F16};
+				CHECK(prim->alloc_state_paged(kv) == 0 && sec->alloc_state_paged(kv) == 0,
+				      "alloc layer-split state");
+
+				std::vector<float> got_logits;
+				for (size_t i = 0u; i + 1u < 4u; i++) {
+					CHECK(run_layer_split_step(*prim, *sec, cfg, segs, slab.buf(),
+								   kSeq, cuts[i], cuts[i + 1u], 0u,
+								   wire_f32, got_logits) == 0,
+					      "layer-split chunk");
+				}
+				const float diff = max_abs_diff(ref_logits, got_logits);
+				const float tol  = wire_f32 ? kExactTol : 5e-2f;
+				std::printf("    layer-split L=%u %s wire=%s: diff=%.3e\n",
+					    split_layer, metal_primary ? "Metal+CPU" : "CPU+Metal",
+					    wire_f32 ? "f32" : "f16", static_cast<double>(diff));
+				CHECK(diff <= tol, "layer-split chunked parity");
+
+				if (wire_f32 && split_layer == kLoopStart + 1u) {
+					std::vector<int32_t> other = {6, 15, 22};
+					std::vector<float> tmp;
+					for (uint32_t t = 0u; t < 3u; t++)
+						CHECK(run_layer_split_step(*prim, *sec, cfg, segs, slab.buf(),
+									   other, t, t + 1u, 1u, true, tmp) == 0,
+						      "layer-split s1");
+
+					auto ref_b = create_inkling2_cpu_backend();
+					CHECK(load_one(*store, cfg, *ref_b, 3u) == 0, "fresh ref");
+					for (size_t i = 0u; i + 1u < 4u; i++)
+						CHECK(step(*ref_b, kLayers, kVocab, kSeq, cuts[i], cuts[i + 1u], 0u, tmp) == 0, "s0");
+					for (uint32_t t = 0u; t < 3u; t++)
+						CHECK(step(*ref_b, kLayers, kVocab, other, t, t + 1u, 1u, tmp) == 0, "s1");
+
+					const int32_t pair[2] = {kSeq[1], other[0]};
+					const BatchItem items[2] = {{0u, T}, {1u, 3u}};
+					std::vector<float> ref_both(2u * kVocab), lyr_both(2u * kVocab);
+					CHECK(ref_b->embed_tokens(pair, 2u) == 0 &&
+					      ref_b->run_layer_range_batched(0u, kLayers, items, 2u) == 0 &&
+					      ref_b->final_norm_and_lm_head(2u, false, ref_both.data()) == 0, "ref batched");
+
+					CHECK(prim->embed_tokens(pair, 2u) == 0, "lyr batched embed");
+					for (size_t s = 0u; s < segs.size(); s++) {
+						ComputeBackend &owner = (segs[s].owner_gpu == 0u) ? *prim : *sec;
+						if (s > 0u)
+							CHECK(owner.read_hidden_from_shared(slab.buf(), 0u, 2u, true) == 0,
+							      "lyr batched read");
+						CHECK(owner.run_layer_range_batched(segs[s].visit_start,
+										    segs[s].visit_end,
+										    items, 2u) == 0,
+						      "lyr batched range");
+						if (s + 1u < segs.size())
+							CHECK(owner.write_hidden_to_shared(slab.buf(), 0u, 2u, true) == 0,
+							      "lyr batched write");
+					}
+					CHECK(sec->final_norm_and_lm_head(2u, false, lyr_both.data()) == 0,
+					      "lyr batched head");
+					CHECK(max_abs_diff(ref_both, lyr_both) <= kExactTol,
+					      "layer-split mid-core batched parity");
+				}
+				CHECK(prim->sync() == 0 && sec->sync() == 0, "layer-split sync");
+			}
+		}
+	}
+
+	/*
+	 * Verify non-empty bank[0..n_bank) + bank_out + prelude_x round-trip AND coalesced
+	 * ink2_copy_bank across a mid-core split using block_size = 1 (n_bank = 1 > 0).
+	 */
+	const std::string pb = tmp_path("lyrsplit_bank");
+	CHECK(!write_model_block_size(pb, 67u, 1u).empty(), "write block_size=1 model");
+	std::unique_ptr<ModelStore> bstore;
+	ModelConfig bcfg;
+	CHECK(open_model_store(pb, bstore, &err) == 0 && bstore->parse_model_config(bcfg, &err) == 0,
+	      "open/parse block_size=1 model");
+	unlink(pb.c_str());
+	CHECK(inkling2_bank_blocks(bcfg) == 1u, "n_bank == 1 for block_size=1 core");
+
+	auto ref_b_cpu = create_inkling2_cpu_backend();
+	auto ref_b_mtl = create_inkling2_metal_backend(slab.mctx());
+	CHECK(ref_b_mtl != nullptr && ref_b_mtl->set_matmul_path(MatmulPath::Scalar) == 0, "metal block_size=1");
+	CHECK(load_one(*bstore, bcfg, *ref_b_cpu, 1u) == 0 && load_one(*bstore, bcfg, *ref_b_mtl, 1u) == 0,
+	      "load block_size=1 single");
+	std::vector<float> ref_b_logits, mtl_b_logits;
+	CHECK(step(*ref_b_cpu, kLayers, kVocab, kSeq, 0u, 5u, 0u, ref_b_logits) == 0 &&
+	      step(*ref_b_cpu, kLayers, kVocab, kSeq, 5u, 6u, 0u, ref_b_logits) == 0, "cpu bank");
+	CHECK(step(*ref_b_mtl, kLayers, kVocab, kSeq, 0u, 5u, 0u, mtl_b_logits) == 0 &&
+	      step(*ref_b_mtl, kLayers, kVocab, kSeq, 5u, 6u, 0u, mtl_b_logits) == 0, "metal bank");
+	CHECK(max_abs_diff(ref_b_logits, mtl_b_logits) <= kExactTol,
+	      "single-Metal block_size=1 (ink2_copy_bank + ink2_qkrv_kv_commit) == CPU");
+
+	std::vector<Inkling2VisitSegment> segs_b;
+	CHECK(inkling2_plan_layer_split_segments(bcfg, kLoopStart + 1u, segs_b) == 0, "plan bank mid-core");
+	for (bool metal_primary : {true, false}) {
+		auto pb0 = metal_primary ? create_inkling2_metal_backend(slab.mctx()) : create_inkling2_cpu_backend();
+		auto pb1 = metal_primary ? create_inkling2_cpu_backend() : create_inkling2_metal_backend(slab.mctx());
+		CHECK(pb0 != nullptr && pb1 != nullptr, "create bank pair");
+		if (metal_primary)
+			CHECK(pb0->set_matmul_path(MatmulPath::Scalar) == 0, "scalar pb0");
+		else
+			CHECK(pb1->set_matmul_path(MatmulPath::Scalar) == 0, "scalar pb1");
+		CHECK(pb0->load_model(*bstore, bcfg, 0u, kLoopStart + 1u, true, false) == 0 &&
+		      pb1->load_model(*bstore, bcfg, kLoopStart + 1u, kLayers, false, true) == 0,
+		      "load bank layer-split");
+		KvPoolConfig kv1{64u, 1u, 0u, KvCacheType::F16, KvCacheType::F16};
+		CHECK(pb0->alloc_state_paged(kv1) == 0 && pb1->alloc_state_paged(kv1) == 0, "alloc bank state");
+		std::vector<float> got_b_logits;
+		CHECK(run_layer_split_step(*pb0, *pb1, bcfg, segs_b, slab.buf(),
+					   kSeq, 0u, 5u, 0u, true, got_b_logits) == 0 &&
+		      run_layer_split_step(*pb0, *pb1, bcfg, segs_b, slab.buf(),
+					   kSeq, 5u, 6u, 0u, true, got_b_logits) == 0,
+		      "bank mid-core prefill+decode");
+		const float bdiff = max_abs_diff(ref_b_logits, got_b_logits);
+		std::printf("    layer-split block_size=1 mid-core %s: diff=%.3e\n",
+			    metal_primary ? "Metal+CPU" : "CPU+Metal", static_cast<double>(bdiff));
+		CHECK(bdiff <= kExactTol, "mid-core block_size=1 bank transfer parity");
+		CHECK(pb0->sync() == 0 && pb1->sync() == 0, "bank sync");
+	}
+	std::printf("  [PASS] Metal+CPU & CPU+Metal layer-split parity (loop_start, loop_end, mid-core, block_size=1)\n");
 }
 
 void test_rejections()
@@ -1037,19 +1933,41 @@ void test_rejections()
 	auto be = create_inkling2_metal_backend(nullptr);
 	CHECK(be != nullptr, "create the Metal backend");
 	CHECK(be->kind() == BackendKind::Metal, "backend kind");
-	CHECK(be->load_model(*store, cfg, 0u, 3u, true, false) == -ENOTSUP, "partial layer ranges are rejected");
-	ExpertSlice slice{};
-	slice.experts_only = true;
-	CHECK(be->load_model(*store, cfg, 0u, kLayers, true, true, slice) == -ENOTSUP, "expert slices are rejected");
+	ExpertSlice bad_exp_only{};
+	bad_exp_only.experts_only = true;
+	CHECK(be->load_model(*store, cfg, 0u, kLayers, true, false, bad_exp_only) == -EINVAL,
+	      "experts_only with load_embed is rejected");
+	CHECK(be->load_model(*store, cfg, 0u, kLayers, false, true, bad_exp_only) == -EINVAL,
+	      "experts_only with load_head is rejected");
+	ExpertSlice bad_exp_range{};
+	bad_exp_range.exp_start = 5u;
+	bad_exp_range.exp_end   = 3u;
+	CHECK(be->load_model(*store, cfg, 0u, kLayers, true, true, bad_exp_range) == -EINVAL,
+	      "inverted expert range is rejected");
+	CHECK(be->load_model(*store, cfg, 4u, 2u, true, true) == -EINVAL, "inverted layer range is rejected");
+	CHECK(be->load_model(*store, cfg, 0u, kLayers + 1u, true, true) == -EINVAL, "out-of-bounds layer_end");
 	ModelConfig dense = cfg;
 	dense.arch = ArchKind::Llama;
 	CHECK(be->load_model(*store, dense, 0u, kLayers, true, true) == -EINVAL, "non-Inkling 2 configs are rejected");
 	CHECK(be->alloc_state_paged(KvPoolConfig{16u, 1u, 0u, KvCacheType::F16, KvCacheType::F16}) == -EINVAL,
 	      "state needs a loaded model");
-	CHECK(be->load_model(*store, cfg, 0u, kLayers, true, true) == 0, "full load");
+
+	/* Partial layer-split load validates unowned layer visits and missing lm_head. */
+	CHECK(be->load_model(*store, cfg, 0u, 3u, true, false) == 0, "partial layer-split load");
 	KvPoolConfig kv{};
 	kv.max_seq_len = 32u;
 	kv.max_slots   = 2u;
+	kv.kv_type_k   = KvCacheType::F16;
+	CHECK(be->alloc_state_paged(kv) == 0, "alloc partial state");
+	const int32_t tok0 = 1;
+	CHECK(be->embed_tokens(&tok0, 1u) == 0, "embed on partial primary");
+	CHECK(be->run_layer_range_slot(0u, 4u, 0u, 0u, 1u) == -EINVAL,
+	      "visit owning unowned physical layer is rejected");
+	std::vector<float> logits(kVocab);
+	CHECK(be->final_norm_and_lm_head(1u, true, logits.data()) == -ENOTSUP,
+	      "lm_head without load_head is rejected");
+
+	CHECK(be->load_model(*store, cfg, 0u, kLayers, true, true) == 0, "full load");
 	kv.kv_type_k   = KvCacheType::Q8_0;
 	CHECK(be->alloc_state_paged(kv) == -ENOTSUP, "quantized KV is rejected");
 	kv.kv_type_k = KvCacheType::F16;
@@ -1066,11 +1984,9 @@ void test_rejections()
 	const int32_t neg[1] = {-1};
 	CHECK(be->embed_tokens(neg, 1u) == -EINVAL, "negative ids are rejected");
 	CHECK(be->embed_tokens(ids, 3u) == 0, "embed");
-	CHECK(be->run_layer_range_slot(0u, 3u, 0u, 0u, 3u) == -ENOTSUP, "partial forward rejected");
 	CHECK(be->run_layer_range_slot(0u, kLayers, 2u, 0u, 3u) == -EINVAL, "slot out of range");
 	CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, 4u) == -EINVAL, "more tokens than embedded");
 	CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 30u, 3u) == -EINVAL, "past the context");
-	std::vector<float> logits(kVocab);
 	CHECK(be->final_norm_and_lm_head(3u, true, logits.data()) == -EINVAL, "head before any forward");
 	CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, 3u) == 0, "forward");
 	CHECK(be->final_norm_and_lm_head(4u, true, logits.data()) == -EINVAL, "head beyond the hidden rows");
@@ -1080,7 +1996,34 @@ void test_rejections()
 	CHECK(be->embed_tokens(ids, 2u) == 0, "embed pair");
 	CHECK(be->run_layer_range_batched(0u, kLayers, dup, 2u) == -EINVAL, "duplicate slots are rejected");
 	CHECK(be->snapshot_recurrent_state() == -ENOTSUP, "no recurrent snapshots");
-	CHECK(be->write_hidden_to_shared(nullptr, 0u, 1u, true) == -ENOTSUP, "no hidden transport");
+	CHECK(be->write_hidden_to_shared(nullptr, 0u, 1u, true) == -EINVAL, "null shared buffer rejected");
+	CHECK(be->read_hidden_from_shared(nullptr, 0u, 1u, true) == -EINVAL, "null shared buffer read rejected");
+	{
+		ScopedSharedBuf slab;
+		CHECK(slab.init(64u * 1024u), "alloc shared slab for rejection checks");
+		CHECK(be->embed_tokens(ids, 1u) == 0, "embed single token for shared rejection checks");
+		CHECK(be->write_hidden_to_shared(slab.buf(), 2u, 1u, true) == -EINVAL,
+		      "misaligned byte_offset rejected on write_hidden_to_shared");
+		CHECK(be->read_hidden_from_shared(slab.buf(), 2u, 1u, true) == -EINVAL,
+		      "misaligned byte_offset rejected on read_hidden_from_shared");
+		CHECK(be->write_hidden_to_shared(slab.buf(), 0u, 1u, true) == 0,
+		      "aligned write_hidden_to_shared succeeds");
+		struct cinder_metal_buf_info info{};
+		CHECK(cinder_metal_buf_get_info(slab.buf(), &info) == 0 && info.cpu_ptr != nullptr,
+		      "inspect shared slab");
+		Inkling2BoundaryHeader hdr{};
+		std::memcpy(&hdr, info.cpu_ptr, sizeof(hdr));
+		hdr.nb = 1u; /* visit 0 expects nb == 0 */
+		std::memcpy(info.cpu_ptr, &hdr, sizeof(hdr));
+		CHECK(be->read_hidden_from_shared(slab.buf(), 0u, 1u, true) == -EINVAL,
+		      "malformed boundary header shape mismatch rejected");
+		uint32_t ra = 0u;
+		CHECK(be->run_layer_split_moe_begin_slot(0u, 0u, 0u, 1u, 0u, 1u,
+							 slab.buf(), 0u, 258u, true, &ra) == -EINVAL,
+		      "misaligned route_offset rejected on run_layer_split_moe_begin_slot");
+		CHECK(be->run_moe_experts_from_shared(0u, 1u, slab.buf(), 0u, 258u, 512u, true) == -EINVAL,
+		      "misaligned route_offset rejected on run_moe_experts_from_shared");
+	}
 	CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0, "scalar path");
 	CHECK(be->sync() == 0, "no pending Metal error");
 
@@ -1186,7 +2129,9 @@ int main()
 	}
 	test_nvfp4_dense(dev, queue, lib);
 	test_situ_moe(dev, queue, lib);
+	test_grouped_situ_moe(dev, queue, lib);
 	test_situ_registry_contract(dev, lib);
+	test_fused_copy_bank_and_prep_commit(dev, queue, lib);
 	test_attention_kernels(dev, queue, lib);
 	[lib release];
 	[queue release];
@@ -1194,6 +2139,8 @@ int main()
 
 	test_scalar_parity();
 	test_matrix_core_paths();
+	test_metal_cpu_expert_split_parity();
+	test_metal_cpu_layer_split_parity();
 	test_rejections();
 	test_engine_single_metal_generate();
 	if (g_fails) {

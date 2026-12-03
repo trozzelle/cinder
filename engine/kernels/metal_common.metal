@@ -103,4 +103,11 @@ inline float softplus_f32(float x)
 	return log(1.0f + exp(x));
 }
 
+inline float situ_f32(float g, float u, float beta, float linear_beta)
+{
+	const float gate = beta * precise::tanh(g / beta) * (1.0f / (1.0f + precise::exp(-g)));
+	const float lin  = linear_beta * precise::tanh(u / linear_beta);
+	return gate * lin;
+}
+
 #endif /* CINDER_ENGINE_METAL_COMMON_METAL */
