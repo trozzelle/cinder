@@ -6,6 +6,7 @@
 #include "server.h"
 #include "json.h"
 #include "reasoning_parser.h"
+#include "tool_call.h"
 
 #include <algorithm>
 #include <cctype>
@@ -599,6 +600,144 @@ std::string extract_message_text(const JsonValue &content_val)
 	return {};
 }
 
+/* Parse OpenAI chat messages, including assistant tool_calls history and tool results. */
+int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, std::string &err)
+{
+	out.clear();
+	out.reserve(msgs.as_array().size());
+	for (const JsonValue &mv : msgs.as_array()) {
+		if (!mv.is_object()) {
+			err = "each message must be an object";
+			return -EINVAL;
+		}
+		ChatMessage cm;
+		if (const JsonValue *rv = mv.find("role"); rv && rv->is_string())
+			cm.role = rv->as_string();
+		if (cm.role == "developer")
+			cm.role = "system";
+		else if (cm.role == "function")
+			cm.role = "tool";
+		if (const JsonValue *cv = mv.find("content"))
+			cm.content = extract_message_text(*cv);
+		if (cm.role == "assistant") {
+			if (const JsonValue *rc = mv.find("reasoning_content"); rc && rc->is_string())
+				cm.reasoning_content = rc->as_string();
+			if (const JsonValue *tc = mv.find("tool_calls")) {
+				if (parse_message_tool_calls(*tc, cm.tool_calls, &err) != 0)
+					return -EINVAL;
+			}
+		} else if (cm.role == "tool") {
+			if (const JsonValue *id = mv.find("tool_call_id"); id && id->is_string())
+				cm.tool_call_id = id->as_string();
+		}
+		out.push_back(std::move(cm));
+	}
+	return 0;
+}
+
+struct ResponseFormat {
+	enum class Kind : uint8_t {
+		Text,
+		JsonObject,
+		JsonSchema,
+	};
+	Kind             kind   = Kind::Text;
+	const JsonValue *schema = nullptr; /* JsonSchema */
+};
+
+int parse_response_format(const JsonValue *rf, ResponseFormat &out, std::string &err)
+{
+	out = ResponseFormat{};
+	if (!rf || rf->is_null())
+		return 0;
+	const JsonValue *type = rf->is_object() ? rf->find("type") : nullptr;
+	if (!type || !type->is_string()) {
+		err = "'response_format' must be an object with a string 'type'";
+		return -EINVAL;
+	}
+	const std::string &t = type->as_string();
+	if (t == "text")
+		return 0;
+	if (t == "json_object") {
+		out.kind = ResponseFormat::Kind::JsonObject;
+		return 0;
+	}
+	if (t == "json_schema") {
+		const JsonValue *js = rf->find("json_schema");
+		if (!js || !js->is_object()) {
+			err = "response_format.json_schema must be an object";
+			return -EINVAL;
+		}
+		const JsonValue *schema = js->find("schema");
+		if (!schema || !(schema->is_object() || schema->is_bool())) {
+			err = "response_format.json_schema.schema must be a JSON schema object";
+			return -EINVAL;
+		}
+		out.kind   = ResponseFormat::Kind::JsonSchema;
+		out.schema = schema;
+		return 0;
+	}
+	err = "unsupported response_format type '" + t + "' (expected text, json_object or json_schema)";
+	return -EINVAL;
+}
+
+/* OpenAI tool_calls entry; index >= 0 adds the streaming delta index. */
+JsonValue tool_call_json(const ParsedToolCall &c, const std::string &id, int64_t index)
+{
+	JsonValue fn = JsonValue::make_object();
+	fn["name"]      = c.name;
+	fn["arguments"] = c.arguments;
+	JsonValue tc = JsonValue::make_object();
+	if (index >= 0)
+		tc["index"] = index;
+	tc["id"]       = id;
+	tc["type"]     = "function";
+	tc["function"] = std::move(fn);
+	return tc;
+}
+
+/*
+ * Grammar for a chat request: forced tool calls (tool_choice "required" / named
+ * function), tool calls or a JSON answer ("auto" + response_format), or a plain
+ * response_format. out stays empty when the request is unconstrained. root
+ * carries the optional reasoning block that may precede the answer.
+ */
+int build_request_grammar(bool tools_active, ToolCallFormat fmt, const std::vector<ToolFunction> &tools,
+			  const ToolChoice &choice, bool parallel, const ResponseFormat &rf,
+			  const GrammarRootOptions &root, std::shared_ptr<const Grammar> &out, std::string &err)
+{
+	out.reset();
+	const bool forced = tools_active && (choice.mode == ToolChoiceMode::Required ||
+					     choice.mode == ToolChoiceMode::Function);
+	const bool wants_json = rf.kind != ResponseFormat::Kind::Text;
+	if (!forced && !wants_json)
+		return 0;
+	auto g = std::make_shared<Grammar>();
+	int rc = 0;
+	if (tools_active) {
+		ToolGrammarSpec spec;
+		spec.fmt                = fmt;
+		spec.tools              = &tools;
+		spec.choice             = choice;
+		spec.parallel           = parallel;
+		spec.allow_json_content = !forced;
+		spec.content_schema     = rf.kind == ResponseFormat::Kind::JsonSchema ? rf.schema : nullptr;
+		spec.root               = root;
+		rc = build_tool_call_grammar(spec, *g, &err);
+	} else if (rf.kind == ResponseFormat::Kind::JsonObject) {
+		rc = build_json_object_grammar(*g, &err, root);
+	} else {
+		rc = build_json_schema_grammar(*rf.schema, *g, &err, root);
+	}
+	if (rc != 0) {
+		if (err.empty())
+			err = "invalid response_format or tool parameter schema";
+		return rc;
+	}
+	out = std::move(g);
+	return 0;
+}
+
 } /* namespace */
 
 CinderServer::CinderServer() = default;
@@ -779,6 +918,11 @@ void CinderServer::stop()
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
 	engine_.shutdown();
+	{
+		/* The trie belongs to this model's tokenizer; a restart may load another model. */
+		std::lock_guard<std::mutex> lk(trie_mu_);
+		token_trie_.reset();
+	}
 
 	if (listen_fd_ >= 0) {
 		::close(listen_fd_);
@@ -888,6 +1032,8 @@ void CinderServer::worker_loop()
 		uint32_t submitted = 0u;
 		for (auto &job : newly_queued) {
 			requests_total_.fetch_add(1u, std::memory_order_relaxed);
+			if (job->req.constraint)
+				constrained_requests_total_.fetch_add(1u, std::memory_order_relaxed);
 			const auto t0 = std::chrono::steady_clock::now();
 			BatchSubmitItem bitem{};
 			bitem.req      = job->req;
@@ -1227,8 +1373,20 @@ std::string CinderServer::format_metrics() const
 	   << "# TYPE cinder_serve_kv_shared_hits_total counter\n"
 	   << "cinder_serve_kv_shared_hits_total " << kvs.pool.shared_block_hits << "\n"
 	   << "# TYPE cinder_serve_kv_preemptions_total counter\n"
-	   << "cinder_serve_kv_preemptions_total " << kvs.preemptions << "\n";
+	   << "cinder_serve_kv_preemptions_total " << kvs.preemptions << "\n"
+	   << "# TYPE cinder_serve_constrained_requests_total counter\n"
+	   << "cinder_serve_constrained_requests_total " << constrained_requests_total_.load(std::memory_order_relaxed) << "\n"
+	   << "# TYPE cinder_serve_tool_calls_total counter\n"
+	   << "cinder_serve_tool_calls_total " << tool_calls_total_.load(std::memory_order_relaxed) << "\n";
 	return ss.str();
+}
+
+std::shared_ptr<const TokenTrie> CinderServer::token_trie()
+{
+	std::lock_guard<std::mutex> lk(trie_mu_);
+	if (!token_trie_)
+		token_trie_ = TokenTrie::build(engine_.tokenizer());
+	return token_trie_;
 }
 
 void CinderServer::handle_connection(int fd)
@@ -1303,7 +1461,9 @@ bool CinderServer::parse_ready_json_request(int fd, const std::string &body, Jso
 		return false;
 	}
 	std::string perr;
-	if (json_parse(body, out, &perr) != 0 || !out.is_object()) {
+	JsonParseOptions po;
+	po.preserve_key_order = true; /* tool schemas / response_format property order is significant */
+	if (json_parse(body, out, &perr, po) != 0 || !out.is_object()) {
 		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
 		return false;
 	}
@@ -1390,18 +1550,10 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	}
 
 	std::vector<ChatMessage> messages;
-	messages.reserve(msgs_v->as_array().size());
-	for (const JsonValue &mv : msgs_v->as_array()) {
-		if (!mv.is_object()) {
-			send_json_error(fd, 400, "each message must be an object");
-			return;
-		}
-		ChatMessage cm;
-		if (const JsonValue *rv = mv.find("role"); rv && rv->is_string())
-			cm.role = rv->as_string();
-		if (const JsonValue *cv = mv.find("content"))
-			cm.content = extract_message_text(*cv);
-		messages.push_back(std::move(cm));
+	std::string perr;
+	if (parse_chat_messages(*msgs_v, messages, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
 	}
 
 	bool stream = false;
@@ -1419,6 +1571,61 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		if (const JsonValue *et = ctk->find("enable_thinking"); et && et->is_bool())
 			enable_thinking = et->as_bool(enable_thinking);
 	}
+	const bool split_reason = reasoning_enabled_for_model() && enable_thinking;
+
+	/* OpenAI tool calling: tools / tool_choice / parallel_tool_calls. */
+	std::vector<ToolFunction> tools;
+	const JsonValue *tools_v = j.find("tools");
+	if (tools_v && !tools_v->is_null() && parse_tools(*tools_v, tools, &perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	ToolChoice choice;
+	if (parse_tool_choice(j.find("tool_choice"), tools, choice, &perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	bool parallel_calls = true;
+	if (const JsonValue *pv = j.find("parallel_tool_calls"); pv && !pv->is_null()) {
+		if (!pv->is_bool()) {
+			send_json_error(fd, 400, "'parallel_tool_calls' must be a boolean");
+			return;
+		}
+		parallel_calls = pv->as_bool(true);
+	}
+	const ToolCallFormat tool_fmt =
+		tool_call_format_for(engine_.config().arch, engine_.tokenizer().has_llama3_chat_tokens());
+	const bool tools_active = !tools.empty() && choice.mode != ToolChoiceMode::None;
+	if (tools_active && tool_fmt == ToolCallFormat::None) {
+		send_json_error(fd, 400, "tool calling is not supported for this model's chat template");
+		return;
+	}
+
+	/* Structured outputs: response_format json_object / json_schema. */
+	ResponseFormat rfmt;
+	if (parse_response_format(j.find("response_format"), rfmt, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	/*
+	 * With reasoning enabled the answer may follow one <think>...</think> block;
+	 * the grammar admits it optionally, so the answer is constrained whether or
+	 * not the model opens the block.
+	 */
+	GrammarRootOptions root_opts;
+	if (split_reason) {
+		root_opts.optional_block_open  = "<think>";
+		root_opts.optional_block_close = "</think>";
+	}
+	std::shared_ptr<const Grammar> grammar;
+	if (build_request_grammar(tools_active, tool_fmt, tools, choice, parallel_calls, rfmt, root_opts, grammar, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	std::shared_ptr<GrammarConstraint> gconstraint;
+	if (grammar)
+		gconstraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
+	std::shared_ptr<TokenConstraint> constraint = gconstraint;
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
@@ -1426,7 +1633,7 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	uint32_t sys_prefix_len = 0u;
 	engine_.tokenizer().format_messages(
 		engine_.config().arch, messages, true, enable_thinking,
-		job->req.prompt_ids, &sys_prefix_len);
+		job->req.prompt_ids, &sys_prefix_len, tools_active ? tools_v : nullptr);
 	job->req.prefix_checkpoint_pos = sys_prefix_len;
 
 	if (job->req.prompt_ids.empty()) {
@@ -1443,10 +1650,29 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	}
 
 	job->req.cancel_flag = &job->cancel_flag;
+	job->req.constraint  = constraint;
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
-	const bool split_reason   = reasoning_enabled_for_model() && enable_thinking;
+	/* Tool calls are split out of the post-reasoning content stream. */
+	ToolCallStreamParser tparser(tool_fmt, &tools);
+	/* Under a tool grammar the output is well formed: no recovery heuristics for malformed calls. */
+	tparser.set_well_formed(grammar != nullptr);
+	std::vector<ParsedToolCall> calls;
+	std::vector<std::string> call_ids;
+	size_t calls_sent = 0u;
+	auto route_content = [&](std::string_view in, std::string &out_content) {
+		if (tools_active)
+			tparser.feed(in, out_content, calls);
+		else
+			out_content.append(in);
+	};
+	auto assign_call_ids = [&]() {
+		if (!parallel_calls && calls.size() > 1u)
+			calls.resize(1u);
+		while (call_ids.size() < calls.size())
+			call_ids.push_back(make_tool_call_id());
+	};
 
 	ReasoningStreamParser rparser(split_reason, false);
 	Utf8StreamBuffer utf8_buf;
@@ -1458,7 +1684,8 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	auto send_sse_delta = [&](const std::string &reasoning,
 				  const std::string &content,
 				  const char *finish_reason,
-				  const JsonValue *usage_obj) {
+				  const JsonValue *usage_obj,
+				  const JsonValue *tool_calls = nullptr) {
 		if (!sse.ok)
 			return;
 		JsonValue chunk = JsonValue::make_object();
@@ -1478,6 +1705,8 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 				delta["reasoning_content"] = reasoning;
 			if (!content.empty())
 				delta["content"] = content;
+			if (tool_calls)
+				delta["tool_calls"] = *tool_calls;
 
 			JsonValue ch = JsonValue::make_object();
 			ch["index"]         = 0;
@@ -1489,6 +1718,17 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		if (usage_obj != nullptr)
 			chunk["usage"] = *usage_obj;
 		(void)sse.send_json(chunk);
+	};
+
+	/* Stream each completed tool call once (id, type, name and full arguments in one delta). */
+	auto flush_tool_calls = [&]() {
+		assign_call_ids();
+		for (; calls_sent < calls.size(); calls_sent++) {
+			JsonValue arr = JsonValue::make_array();
+			arr.push_back(tool_call_json(calls[calls_sent], call_ids[calls_sent],
+						     static_cast<int64_t>(calls_sent)));
+			send_sse_delta("", "", nullptr, nullptr, &arr);
+		}
 	};
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
@@ -1503,13 +1743,16 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 			std::string safe = utf8_buf.feed(piece);
 			if (!safe.empty()) {
 				ReasoningDelta d = rparser.feed(safe);
-				if (!d.reasoning.empty() || !d.content.empty())
-					send_sse_delta(d.reasoning, d.content, nullptr, nullptr);
+				std::string content;
+				route_content(d.content, content);
+				if (!d.reasoning.empty() || !content.empty())
+					send_sse_delta(d.reasoning, content, nullptr, nullptr);
+				flush_tool_calls();
 			}
 		} else {
 			ReasoningDelta d = rparser.feed(piece);
 			full_reasoning.append(d.reasoning);
-			full_content.append(d.content);
+			route_content(d.content, full_content);
 		}
 	};
 
@@ -1539,6 +1782,17 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		}
 		return;
 	}
+	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "stop". */
+	if (gconstraint && gconstraint->overflowed()) {
+		if (!sse.started)
+			send_json_error(fd, 500,
+					"the response_format / tool grammar exceeded the decoder's parse-state limit; "
+					"simplify the schema (fewer anyOf branches or optional properties)",
+					"server_error");
+		else
+			sse.finish_eof();
+		return;
+	}
 
 	ReasoningDelta tail;
 	if (stream) {
@@ -1552,12 +1806,22 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	ReasoningDelta fin = rparser.finish();
 	tail.reasoning.append(fin.reasoning);
 	tail.content.append(fin.content);
+	std::string tail_content;
+	route_content(tail.content, tail_content);
+	if (tools_active)
+		tparser.finish(tail_content, calls);
+	assign_call_ids();
+	if (!calls.empty())
+		tool_calls_total_.fetch_add(calls.size(), std::memory_order_relaxed);
 	const char *finish_reason = compute_finish_reason(job->req, job->stats, engine_.tokenizer());
+	if (!calls.empty() && std::strcmp(finish_reason, "stop") == 0)
+		finish_reason = "tool_calls";
 	JsonValue usage = build_usage_json(job->stats);
 
 	if (stream) {
-		if (!tail.reasoning.empty() || !tail.content.empty())
-			send_sse_delta(tail.reasoning, tail.content, nullptr, nullptr);
+		if (!tail.reasoning.empty() || !tail_content.empty())
+			send_sse_delta(tail.reasoning, tail_content, nullptr, nullptr);
+		flush_tool_calls();
 		send_sse_delta("", "", finish_reason, nullptr);
 		if (include_usage)
 			send_sse_delta("", "", nullptr, &usage);
@@ -1566,13 +1830,19 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	}
 
 	full_reasoning.append(tail.reasoning);
-	full_content.append(tail.content);
+	full_content.append(tail_content);
 
 	JsonValue msg = JsonValue::make_object();
 	msg["role"]    = "assistant";
-	msg["content"] = full_content;
+	msg["content"] = (full_content.empty() && !calls.empty()) ? JsonValue(nullptr) : JsonValue(full_content);
 	if (!full_reasoning.empty())
 		msg["reasoning_content"] = full_reasoning;
+	if (!calls.empty()) {
+		JsonValue arr = JsonValue::make_array();
+		for (size_t k = 0; k < calls.size(); k++)
+			arr.push_back(tool_call_json(calls[k], call_ids[k], -1));
+		msg["tool_calls"] = std::move(arr);
+	}
 
 	JsonValue ch = JsonValue::make_object();
 	ch["index"]         = 0;
