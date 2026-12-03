@@ -951,6 +951,9 @@ void test_gpt2_bpe_tokenizer()
 	b.add_i32_array("tokenizer.ggml.token_type", types);
 	b.add_string_array("tokenizer.ggml.merges", merges);
 	b.add_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(id_im_end));
+	const std::string chat_tmpl =
+		"{%- set args_value = args_value | string if args_value is string else args_value | tojson | safe %}\n";
+	b.add_string("tokenizer.chat_template", chat_tmpl);
 
 	TempFile tf;
 	CHECK(tf.write_all(b.build()));
@@ -962,6 +965,18 @@ void test_gpt2_bpe_tokenizer()
 	cinder::Tokenizer tok;
 	CHECK_EQ(tok.load_from_gguf(gguf, &err), 0);
 	CHECK(tok.is_gpt2_bpe());
+	CHECK_EQ(tok.chat_template(), chat_tmpl);
+	{
+		/* A Qwen3.6-style tool-call argument rule in the template renders JSON scalars (true), not Python (True). */
+		cinder::ChatMessage call;
+		call.role = "assistant";
+		call.tool_calls.push_back(cinder::ChatToolCall{"call_1", "f", "{\"flag\":true}"});
+		std::string rendered;
+		for (const cinder::ChatSegment &seg :
+		     tok.render_messages(cinder::ArchKind::Qwen35, {call}, false, false))
+			rendered += seg.text;
+		CHECK(rendered.find("<parameter=flag>\ntrue\n</parameter>") != std::string::npos);
+	}
 	CHECK_EQ(tok.eos_id(), id_im_end);
 	CHECK(tok.is_eos(id_im_end));
 	CHECK(tok.is_eos(id_eot));

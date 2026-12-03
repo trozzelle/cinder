@@ -426,7 +426,58 @@ void apply_rank_merges(std::vector<std::string> &syms,
 	}
 }
 
+/*
+ * Qwen3.6+ and qwen4exp templates render tool-call history parameters with
+ * `args_value | string if args_value is string else args_value | tojson` (JSON true/null);
+ * Qwen3.5 templates end that expression in `else args_value | string` (Python True/None).
+ * Whitespace is ignored so `args_value|tojson` spellings match too.
+ */
+bool template_renders_json_scalar_args(const std::string &tmpl)
+{
+	std::string compact;
+	compact.reserve(tmpl.size());
+	for (char c : tmpl) {
+		if (!std::isspace(static_cast<unsigned char>(c)))
+			compact.push_back(c);
+	}
+	return compact.find("elseargs_value|tojson") != std::string::npos;
+}
+
 } /* namespace */
+
+void Tokenizer::set_chat_template(std::string tmpl)
+{
+	chat_template_         = std::move(tmpl);
+	qwen_xml_json_scalars_ = template_renders_json_scalar_args(chat_template_);
+}
+
+void Tokenizer::index_special_tokens()
+{
+	std::sort(special_list_.begin(), special_list_.end(),
+		  [](const std::string &a, const std::string &b) {
+			  if (a.size() != b.size())
+				  return a.size() > b.size();
+			  return a < b;
+		  });
+	special_start_.fill(false);
+	for (const std::string &sp : special_list_) {
+		if (!sp.empty())
+			special_start_[static_cast<unsigned char>(sp[0])] = true;
+	}
+}
+
+size_t Tokenizer::match_special(const std::string &text, size_t pos, int32_t &id) const
+{
+	if (!special_start_[static_cast<unsigned char>(text[pos])])
+		return 0u;
+	for (const std::string &sp : special_list_) {
+		if (sp.size() <= text.size() - pos && text.compare(pos, sp.size(), sp) == 0) {
+			id = special_tokens_.at(sp);
+			return sp.size();
+		}
+	}
+	return 0u;
+}
 
 int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 {
@@ -442,6 +493,8 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 	eos_id_ = -1;
 	is_gpt2_ = false;
 	add_bos_default_ = false;
+	special_start_.fill(false);
+	set_chat_template(std::string());
 
 	if (!gguf.is_open()) {
 		set_err(err, "GgufFile is not open");
@@ -480,6 +533,10 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 	std::string tok_pre;
 	gguf.get_string("tokenizer.ggml.model", tok_model);
 	gguf.get_string("tokenizer.ggml.pre", tok_pre);
+
+	std::string chat_tmpl;
+	gguf.get_string("tokenizer.chat_template", chat_tmpl);
+	set_chat_template(std::move(chat_tmpl));
 
 	if (tok_model == "gpt2") {
 		is_gpt2_ = true;
@@ -530,12 +587,7 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 		}
 	}
 
-	std::sort(special_list_.begin(), special_list_.end(),
-		  [](const std::string &a, const std::string &b) {
-			  if (a.size() != b.size())
-				  return a.size() > b.size();
-			  return a < b;
-		  });
+	index_special_tokens();
 
 	return 0;
 }
@@ -775,32 +827,20 @@ std::vector<int32_t> Tokenizer::encode(const std::string &text,
 		return out;
 	}
 
-	std::array<bool, 256> start_char{};
-	for (const std::string &sp : special_list_) {
-		if (!sp.empty())
-			start_char[static_cast<unsigned char>(sp[0])] = true;
-	}
-
 	size_t seg_start = 0;
 	size_t i = 0;
 	while (i < text.size()) {
-		bool matched = false;
-		if (start_char[static_cast<unsigned char>(text[i])]) {
-			for (const std::string &sp : special_list_) {
-				if (sp.size() <= text.size() - i &&
-				    text.compare(i, sp.size(), sp) == 0) {
-					if (i > seg_start)
-						encode_seg(text.substr(seg_start, i - seg_start));
-					out.push_back(special_tokens_.at(sp));
-					i += sp.size();
-					seg_start = i;
-					matched = true;
-					break;
-				}
-			}
-		}
-		if (!matched)
+		int32_t id = -1;
+		const size_t n = match_special(text, i, id);
+		if (n == 0u) {
 			i++;
+			continue;
+		}
+		if (i > seg_start)
+			encode_seg(text.substr(seg_start, i - seg_start));
+		out.push_back(id);
+		i += n;
+		seg_start = i;
 	}
 
 	if (seg_start < text.size())
@@ -974,6 +1014,8 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 	eos_id_ = -1;
 	is_gpt2_ = true;
 	add_bos_default_ = false;
+	special_start_.fill(false);
+	set_chat_template(std::string());
 
 	std::string tok_raw;
 	std::string tok_path = join_path(dir_path, "tokenizer.json");
@@ -1169,6 +1211,10 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 		}
 	};
 
+	/* Hugging Face keeps the chat template in chat_template.jinja (preferred) or tokenizer_config.json. */
+	std::string chat_tmpl;
+	read_text_file(join_path(dir_path, "chat_template.jinja"), chat_tmpl);
+
 	std::string tc_raw;
 	if (read_text_file(join_path(dir_path, "tokenizer_config.json"), tc_raw)) {
 		JsonValue tc;
@@ -1176,6 +1222,11 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 			if (const JsonValue *add_bos = tc.find("add_bos_token");
 			    add_bos && add_bos->is_bool())
 				add_bos_default_ = add_bos->as_bool(false);
+
+			if (chat_tmpl.empty()) {
+				if (const JsonValue *ct = tc.find("chat_template"); ct && ct->is_string())
+					chat_tmpl = ct->as_string();
+			}
 
 			auto extract_tok_str = [](const JsonValue *v, std::string &out) -> bool {
 				if (!v)
@@ -1203,6 +1254,8 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 				register_eos_by_str(eos_str);
 		}
 	}
+
+	set_chat_template(std::move(chat_tmpl));
 
 	std::string cfg_raw;
 	if (read_text_file(join_path(dir_path, "config.json"), cfg_raw)) {
@@ -1256,54 +1309,305 @@ int Tokenizer::load_from_hf_json(const std::string &dir_path, std::string *err)
 	special_list_.reserve(special_tokens_.size());
 	for (const auto &kv : special_tokens_)
 		special_list_.push_back(kv.first);
-	std::sort(special_list_.begin(), special_list_.end(),
-		  [](const std::string &a, const std::string &b) {
-			  return a.size() != b.size() ? a.size() > b.size() : a < b;
-		  });
+	index_special_tokens();
 
 	return 0;
 }
 
-void Tokenizer::format_messages(ArchKind arch,
-				const std::vector<ChatMessage> &messages,
-				bool add_generation_prompt,
-				bool enable_thinking,
-				std::vector<int32_t> &out_ids,
-				uint32_t *out_system_prefix_len) const
+ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 {
-	out_ids.clear();
-	if (out_system_prefix_len)
-		*out_system_prefix_len = 0u;
+	switch (arch) {
+	case ArchKind::Qwen2:
+	case ArchKind::Qwen3:
+		return ToolCallFormat::Hermes;
+	case ArchKind::Qwen35:
+	case ArchKind::Qwen35Moe:
+	case ArchKind::Qwen4Exp:
+		return ToolCallFormat::QwenXml;
+	case ArchKind::Llama:
+		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
+	}
+	return ToolCallFormat::None;
+}
+
+const char *tool_call_format_name(ToolCallFormat fmt)
+{
+	switch (fmt) {
+	case ToolCallFormat::Hermes:     return "hermes";
+	case ToolCallFormat::QwenXml:    return "qwen-xml";
+	case ToolCallFormat::Llama3Json: return "llama3-json";
+	case ToolCallFormat::None:       break;
+	}
+	return "none";
+}
+
+bool Tokenizer::has_llama3_chat_tokens() const
+{
+	return token_to_id_.find("<|begin_of_text|>") != token_to_id_.end() &&
+	       token_to_id_.find("<|start_header_id|>") != token_to_id_.end();
+}
+
+std::vector<int32_t> Tokenizer::eos_token_ids() const
+{
+	std::vector<int32_t> ids(eos_ids_.begin(), eos_ids_.end());
+	std::sort(ids.begin(), ids.end());
+	return ids;
+}
+
+bool Tokenizer::is_control_token(int32_t id) const
+{
+	if (id < 0 || static_cast<size_t>(id) >= vocab_.size())
+		return false;
+	if (static_cast<size_t>(id) < token_types_.size() && token_types_[static_cast<size_t>(id)] == 3)
+		return true;
+	const std::string &t = vocab_[static_cast<size_t>(id)];
+	if (special_tokens_.find(t) != special_tokens_.end() && is_special_pattern(t))
+		return true;
+	return id == bos_id_ || is_eos(id);
+}
+
+namespace {
+
+std::string trim_copy(std::string_view s)
+{
+	size_t a = 0, b = s.size();
+	while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r'))
+		a++;
+	while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r'))
+		b--;
+	return std::string(s.substr(a, b - a));
+}
+
+std::string strip_char(std::string_view s, char c, bool left, bool right)
+{
+	size_t a = 0, b = s.size();
+	while (left && a < b && s[a] == c)
+		a++;
+	while (right && b > a && s[b - 1] == c)
+		b--;
+	return std::string(s.substr(a, b - a));
+}
+
+bool tc_is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+std::string_view trim_view(std::string_view s)
+{
+	size_t a = 0, b = s.size();
+	while (a < b && tc_is_ws(s[a]))
+		a++;
+	while (b > a && tc_is_ws(s[b - 1]))
+		b--;
+	return s.substr(a, b - a);
+}
+
+std::string dumps(const JsonValue &v) { return json_dumps_python(v); }
+
+bool parse_ordered(std::string_view text, JsonValue &out)
+{
+	JsonParseOptions po;
+	po.preserve_key_order = true;
+	return json_parse(text, out, nullptr, po) == 0;
+}
+
+/*
+ * Qwen XML tool-call history parameter value: strings verbatim, containers as JSON, other scalars as
+ * JSON (Qwen3.6+ `| tojson`) or Python str() (Qwen3.5 `| string`: True/False/None).
+ */
+std::string xml_param_value(const JsonValue &v, bool json_scalars)
+{
+	if (v.is_string())
+		return v.as_string();
+	if (!json_scalars) {
+		if (v.is_bool())
+			return v.as_bool() ? "True" : "False";
+		if (v.is_null())
+			return "None";
+	}
+	return dumps(v);
+}
+
+constexpr std::string_view kQwenXmlInstructions =
+	"\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+	"<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+	"<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+	"</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+	"- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested "
+	"within <tool_call></tool_call> XML tags\n"
+	"- Required parameters MUST be specified\n"
+	"- You may provide optional reasoning for your function call in natural language BEFORE the function call, "
+	"but NOT after\n"
+	"- If there is no function call available, answer the question like normal with your current knowledge and do "
+	"not tell the user about function calls\n</IMPORTANT>";
+
+/* ------------------------------------------------------------------------ */
+/* Chat-template pieces                                                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * Body of the tools system turn. system_text is messages[0] when that is a system message (nullptr
+ * otherwise); default_system selects the Qwen2.5 template's built-in persona for that case.
+ */
+void append_tools_system_body(ToolCallFormat fmt, const JsonValue &tools, const std::string *system_text,
+			      bool default_system, std::vector<ChatSegment> &out)
+{
+	auto lit = [&](std::string s) { out.push_back(ChatSegment{std::move(s), true}); };
+	auto usr = [&](std::string s) {
+		if (!s.empty())
+			out.push_back(ChatSegment{std::move(s), false});
+	};
+	const JsonValue::Array empty;
+	const JsonValue::Array &arr = tools.is_array() ? tools.as_array() : empty;
+
+	if (fmt == ToolCallFormat::Hermes) {
+		if (system_text) {
+			usr(*system_text);
+			lit("\n\n");
+		} else if (default_system) {
+			lit("You are Qwen, created by Alibaba Cloud. You are a helpful assistant.\n\n");
+		}
+		lit("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+		    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+		for (const JsonValue &t : arr) {
+			lit("\n");
+			usr(dumps(t));
+		}
+		lit("\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+		    "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, "
+		    "\"arguments\": <args-json-object>}\n</tool_call>");
+		return;
+	}
+	/* ToolCallFormat::QwenXml */
+	lit("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+	for (const JsonValue &t : arr) {
+		lit("\n");
+		usr(dumps(t));
+	}
+	lit("\n</tools>" + std::string(kQwenXmlInstructions));
+	if (system_text) {
+		const std::string_view sys = trim_view(*system_text);
+		if (!sys.empty()) {
+			lit("\n\n");
+			usr(std::string(sys));
+		}
+	}
+}
+
+void append_llama3_tools_user_prefix(const JsonValue &tools, std::vector<ChatSegment> &out)
+{
+	out.push_back(ChatSegment{
+		"Given the following functions, please respond with a JSON for a function call with its proper "
+		"arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, "
+		"\"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n",
+		true});
+	if (!tools.is_array())
+		return;
+	JsonDumpsOptions o;
+	o.indent = 4;
+	for (const JsonValue &t : tools.as_array()) {
+		out.push_back(ChatSegment{json_dumps_python(t, o), false});
+		out.push_back(ChatSegment{"\n\n", true});
+	}
+}
+
+void append_assistant_tool_calls(ToolCallFormat fmt, const std::vector<ChatToolCall> &calls,
+				 bool content_nonempty, bool json_scalars, std::vector<ChatSegment> &out)
+{
+	auto lit = [&](std::string s) { out.push_back(ChatSegment{std::move(s), true}); };
+	auto usr = [&](std::string s) {
+		if (!s.empty())
+			out.push_back(ChatSegment{std::move(s), false});
+	};
+	for (size_t i = 0; i < calls.size(); i++) {
+		const ChatToolCall &c = calls[i];
+		JsonValue args;
+		const bool args_obj = parse_ordered(c.arguments, args) && args.is_object();
+		switch (fmt) {
+		case ToolCallFormat::Hermes:
+			if (i > 0u || content_nonempty)
+				lit("\n");
+			lit("<tool_call>\n{\"name\": \"");
+			usr(c.name);
+			lit("\", \"arguments\": ");
+			usr(args_obj ? dumps(args) : c.arguments);
+			lit("}\n</tool_call>");
+			break;
+		case ToolCallFormat::QwenXml:
+			if (i == 0u)
+				lit(content_nonempty ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=");
+			else
+				lit("\n<tool_call>\n<function=");
+			usr(c.name);
+			lit(">\n");
+			if (args_obj) {
+				for (const std::string *k : args.ordered_keys()) {
+					const JsonValue &v = *args.find(*k);
+					lit("<parameter=");
+					usr(*k);
+					lit(">\n");
+					usr(xml_param_value(v, json_scalars));
+					lit("\n</parameter>\n");
+				}
+			}
+			lit("</function>\n</tool_call>");
+			break;
+		case ToolCallFormat::Llama3Json:
+			if (i > 0u)
+				lit("\n");
+			lit("{\"name\": \"");
+			usr(c.name);
+			lit("\", \"parameters\": ");
+			usr(args_obj ? dumps(args) : c.arguments);
+			lit("}");
+			break;
+		case ToolCallFormat::None:
+			break;
+		}
+	}
+}
+
+
+} /* namespace */
+
+std::vector<ChatSegment> Tokenizer::render_messages(ArchKind arch,
+						    const std::vector<ChatMessage> &messages,
+						    bool add_generation_prompt,
+						    bool enable_thinking,
+						    const JsonValue *tools,
+						    size_t *out_system_prefix_segments) const
+{
+	std::vector<ChatSegment> out;
+	if (out_system_prefix_segments)
+		*out_system_prefix_segments = 0u;
 
 	const bool is_qwen = (arch == ArchKind::Qwen2 || arch == ArchKind::Qwen3 ||
 			      arch == ArchKind::Qwen35 || arch == ArchKind::Qwen35Moe ||
 			      arch == ArchKind::Qwen4Exp);
 	const bool is_qwen_thinking_arch = (arch == ArchKind::Qwen3 || arch == ArchKind::Qwen35 ||
 					    arch == ArchKind::Qwen35Moe || arch == ArchKind::Qwen4Exp);
-	const bool is_llama3 = (arch == ArchKind::Llama &&
-				token_to_id_.find("<|begin_of_text|>") != token_to_id_.end() &&
-				token_to_id_.find("<|start_header_id|>") != token_to_id_.end());
+	const bool is_llama3 = (arch == ArchKind::Llama && has_llama3_chat_tokens());
+	const ToolCallFormat fmt = tool_call_format_for(arch, is_llama3);
+	const bool has_tools = tools && tools->is_array() && !tools->as_array().empty() &&
+			       fmt != ToolCallFormat::None;
 
-	auto append_encoded = [&](const std::string &text, bool parse_special) {
-		if (text.empty())
-			return;
-		std::vector<int32_t> part = encode(text, false, parse_special);
-		out_ids.insert(out_ids.end(), part.begin(), part.end());
+	auto lit = [&](std::string s) { out.push_back(ChatSegment{std::move(s), true, -1}); };
+	auto usr = [&](std::string s) {
+		if (!s.empty())
+			out.push_back(ChatSegment{std::move(s), false, -1});
 	};
 
 	auto append_msg = [&](const ChatMessage &m) {
 		const std::string role = m.role.empty() ? "user" : m.role;
 		if (is_qwen) {
-			append_encoded("<|im_start|>", true);
-			append_encoded(role + "\n", false);
-			append_encoded(m.content, false);
-			append_encoded("<|im_end|>\n", true);
+			lit("<|im_start|>");
+			usr(role + "\n");
+			usr(m.content);
+			lit("<|im_end|>\n");
 		} else if (is_llama3) {
-			append_encoded("<|start_header_id|>", true);
-			append_encoded(role, false);
-			append_encoded("<|end_header_id|>\n\n", true);
-			append_encoded(m.content, false);
-			append_encoded("<|eot_id|>", true);
+			lit("<|start_header_id|>");
+			usr(role);
+			lit("<|end_header_id|>\n\n");
+			usr(m.content);
+			lit("<|eot_id|>");
 		} else {
 			std::string plain;
 			if (!m.role.empty()) {
@@ -1312,37 +1616,231 @@ void Tokenizer::format_messages(ArchKind arch,
 			}
 			plain += m.content;
 			plain += "\n";
-			append_encoded(plain, false);
+			usr(plain);
 		}
 	};
 
-	if (is_llama3) {
-		append_encoded("<|begin_of_text|>", true);
-	} else if (add_bos_default_ && bos_id_ >= 0) {
-		out_ids.push_back(bos_id_);
-	}
+	/* Assistant turn in the Qwen templates: reasoning wrapping after the last user query + tool calls. */
+	auto append_qwen_assistant = [&](const ChatMessage &m, bool after_last_query, bool is_last) {
+		std::string content   = m.content;
+		std::string reasoning = m.reasoning_content;
+		/* Only the thinking templates split </think> history; Qwen2.5 renders content as-is. */
+		if (is_qwen_thinking_arch && reasoning.empty()) {
+			const size_t e = content.find("</think>");
+			if (e != std::string::npos) {
+				std::string before = content.substr(0, e);
+				const size_t s = before.rfind("<think>");
+				reasoning = strip_char(s == std::string::npos ? before : before.substr(s + 7u), '\n', true, true);
+				content   = strip_char(std::string_view(content).substr(e + 8u), '\n', true, false);
+			}
+		}
+		bool wrap = false;
+		if (fmt == ToolCallFormat::QwenXml) {
+			content   = trim_copy(content);
+			reasoning = trim_copy(reasoning);
+			wrap      = after_last_query;
+		} else if (is_qwen_thinking_arch) {
+			reasoning = strip_char(reasoning, '\n', true, true);
+			wrap      = after_last_query && (is_last || !reasoning.empty());
+			if (wrap)
+				content = strip_char(content, '\n', true, false);
+		}
+		lit("<|im_start|>");
+		usr("assistant\n");
+		if (wrap) {
+			lit("<think>\n");
+			usr(reasoning);
+			lit("\n</think>\n\n");
+		}
+		usr(content);
+		if (!m.tool_calls.empty()) {
+			const bool nonempty = (fmt == ToolCallFormat::QwenXml) ? !trim_copy(content).empty() : !content.empty();
+			append_assistant_tool_calls(fmt, m.tool_calls, nonempty, qwen_xml_json_scalars_, out);
+		}
+		lit("<|im_end|>\n");
+	};
+
+	if (is_llama3)
+		lit("<|begin_of_text|>");
+	else if (add_bos_default_ && bos_id_ >= 0)
+		out.push_back(ChatSegment{std::string(), true, bos_id_});
 
 	size_t sys_end = 0;
 	while (sys_end < messages.size() && messages[sys_end].role == "system")
 		sys_end++;
 
-	for (size_t i = 0; i < sys_end; i++)
-		append_msg(messages[i]);
-	if (sys_end > 0 && out_system_prefix_len)
-		*out_system_prefix_len = static_cast<uint32_t>(out_ids.size());
+	size_t first = sys_end;
+	if (has_tools && is_qwen) {
+		/* The Qwen templates fold only messages[0] into the tools turn; later system messages stay separate turns. */
+		lit("<|im_start|>");
+		usr("system\n");
+		append_tools_system_body(fmt, *tools, sys_end > 0u ? &messages[0].content : nullptr,
+					 arch == ArchKind::Qwen2, out);
+		lit("<|im_end|>\n");
+		for (size_t i = 1; i < sys_end; i++)
+			append_msg(messages[i]);
+	} else if (has_tools && is_llama3) {
+		lit("<|start_header_id|>");
+		usr("system");
+		lit("<|end_header_id|>\n\n");
+		lit("Environment: ipython\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n");
+		if (sys_end > 0u)
+			usr(trim_copy(messages[0].content));
+		lit("<|eot_id|>");
+		first = sys_end > 0u ? 1u : 0u;
+		for (size_t i = first; i < sys_end; i++)
+			append_msg(messages[i]);
+		first = sys_end;
+	} else {
+		for (size_t i = 0; i < sys_end; i++)
+			append_msg(messages[i]);
+	}
+	if ((sys_end > 0u || has_tools) && out_system_prefix_segments)
+		*out_system_prefix_segments = out.size();
 
-	for (size_t i = sys_end; i < messages.size(); i++)
-		append_msg(messages[i]);
+	if (has_tools && is_llama3 && first < messages.size()) {
+		lit("<|start_header_id|>");
+		usr("user");
+		lit("<|end_header_id|>\n\n");
+		append_llama3_tools_user_prefix(*tools, out);
+		usr(trim_copy(messages[first].content));
+		lit("<|eot_id|>");
+		first++;
+	}
+
+	/* Qwen templates: index of the last real user query (tool responses do not count). */
+	size_t last_query = 0u;
+	bool   have_query = false;
+	for (size_t i = messages.size(); i-- > 0;) {
+		if (messages[i].role != "user")
+			continue;
+		const std::string c = trim_copy(messages[i].content);
+		if (c.rfind("<tool_response>", 0) == 0 && c.size() >= 16u &&
+		    c.compare(c.size() - 16u, 16u, "</tool_response>") == 0)
+			continue;
+		last_query = i;
+		have_query = true;
+		break;
+	}
+
+	for (size_t i = first; i < messages.size(); i++) {
+		const ChatMessage &m = messages[i];
+		const bool is_last = (i + 1u == messages.size());
+		if (is_qwen && m.role == "assistant") {
+			append_qwen_assistant(m, have_query && i > last_query, is_last);
+		} else if (is_qwen && m.role == "tool") {
+			if (i == first || messages[i - 1u].role != "tool") {
+				lit("<|im_start|>");
+				usr("user");
+			}
+			lit("\n<tool_response>\n");
+			usr(fmt == ToolCallFormat::QwenXml ? trim_copy(m.content) : m.content);
+			lit("\n</tool_response>");
+			if (is_last || messages[i + 1u].role != "tool")
+				lit("<|im_end|>\n");
+		} else if (is_llama3 && m.role == "assistant" && !m.tool_calls.empty()) {
+			lit("<|start_header_id|>");
+			usr("assistant");
+			lit("<|end_header_id|>\n\n");
+			append_assistant_tool_calls(fmt, m.tool_calls, false, false, out);
+			lit("<|eot_id|>");
+		} else if (is_llama3 && (m.role == "tool" || m.role == "ipython")) {
+			lit("<|start_header_id|>");
+			usr("ipython");
+			lit("<|end_header_id|>\n\n");
+			/* Llama 3.1 template quirk: string content counts as iterable and is rendered via tojson. */
+			usr(dumps(JsonValue(m.content)));
+			lit("<|eot_id|>");
+		} else {
+			append_msg(m);
+		}
+	}
 
 	if (add_generation_prompt) {
 		if (is_qwen) {
-			append_encoded("<|im_start|>assistant\n", true);
+			lit("<|im_start|>assistant\n");
 			if (is_qwen_thinking_arch && !enable_thinking)
-				append_encoded("<think>\n\n</think>\n\n", true);
+				lit("<think>\n\n</think>\n\n");
 		} else if (is_llama3) {
-			append_encoded("<|start_header_id|>assistant<|end_header_id|>\n\n", true);
+			lit("<|start_header_id|>assistant<|end_header_id|>\n\n");
 		}
 	}
+	return out;
+}
+
+void Tokenizer::format_messages(ArchKind arch,
+				const std::vector<ChatMessage> &messages,
+				bool add_generation_prompt,
+				bool enable_thinking,
+				std::vector<int32_t> &out_ids,
+				uint32_t *out_system_prefix_len,
+				const JsonValue *tools) const
+{
+	out_ids.clear();
+	if (out_system_prefix_len)
+		*out_system_prefix_len = 0u;
+
+	size_t sys_segments = 0u;
+	const std::vector<ChatSegment> segs =
+		render_messages(arch, messages, add_generation_prompt, enable_thinking, tools, &sys_segments);
+
+	/*
+	 * Plain text is encoded in maximal runs between special tokens, so BPE pre-tokenization sees the
+	 * same text encode() sees for the joined prompt. Adjacent trusted segments are scanned for
+	 * special/added tokens as one text; client text joins the pending run but is never scanned.
+	 */
+	std::string trusted;
+	std::string run;
+	auto flush_run = [&]() {
+		if (run.empty())
+			return;
+		const std::vector<int32_t> part = encode(run, false, false);
+		out_ids.insert(out_ids.end(), part.begin(), part.end());
+		run.clear();
+	};
+	auto flush_trusted = [&]() {
+		size_t start = 0;
+		for (size_t p = 0; p < trusted.size();) {
+			int32_t id = -1;
+			const size_t n = match_special(trusted, p, id);
+			if (n == 0u) {
+				p++;
+				continue;
+			}
+			run.append(trusted, start, p - start);
+			flush_run();
+			out_ids.push_back(id);
+			p += n;
+			start = p;
+		}
+		run.append(trusted, start, std::string::npos);
+		trusted.clear();
+	};
+
+	for (size_t i = 0; i < segs.size(); i++) {
+		const ChatSegment &s = segs[i];
+		if (i == sys_segments && sys_segments > 0u) {
+			/* The system prefix always ends on a run boundary so a PrefixCache checkpoint there stays valid. */
+			flush_trusted();
+			flush_run();
+			if (out_system_prefix_len)
+				*out_system_prefix_len = static_cast<uint32_t>(out_ids.size());
+		}
+		if (s.token >= 0) {
+			flush_trusted();
+			flush_run();
+			out_ids.push_back(s.token);
+		} else if (s.special) {
+			trusted += s.text;
+		} else {
+			flush_trusted();
+			run += s.text;
+		}
+	}
+	flush_trusted();
+	flush_run();
+	if (sys_segments > 0u && sys_segments == segs.size() && out_system_prefix_len)
+		*out_system_prefix_len = static_cast<uint32_t>(out_ids.size());
 }
 
 } /* namespace cinder */
