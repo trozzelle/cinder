@@ -681,6 +681,7 @@ public:
 		if (!has_head_ || experts_only_)
 			return -ENOTSUP;
 		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ ||
+		    n_tokens > depth_.n_tokens ||
 		    depth_.visit_idx != static_cast<uint32_t>(schedule_.size()) ||
 		    depth_.nb == 0u || !lm_head_.valid())
 			return -EINVAL;
@@ -988,6 +989,7 @@ public:
 		if (phys < layer_start_ || phys >= layer_end_)
 			return -EINVAL;
 
+		split_local_ready_ = false;
 		int rc = 0;
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -1005,6 +1007,7 @@ public:
 			}
 			[cb commit];
 			track_cb(cb);
+			split_local_ready_ = true;
 		}
 		return 0;
 	}
@@ -1016,7 +1019,8 @@ public:
 				       bool has_remote,
 				       bool wire_f32) override
 	{
-		if (experts_only_ || visit != split_visit_ || n_tokens != split_n_tokens_ ||
+		if (experts_only_ || !split_local_ready_ || visit != split_visit_ ||
+		    depth_.visit_idx != visit || n_tokens != split_n_tokens_ ||
 		    visit >= static_cast<uint32_t>(schedule_.size()))
 			return -EINVAL;
 		const uint32_t phys = schedule_[visit].layer;
@@ -1120,6 +1124,7 @@ public:
 					size_t out_offset,
 					bool wire_f32) override
 	{
+		clear_split_state();
 		if (!shared || n_tokens == 0u || schedule_.empty() ||
 		    visit >= static_cast<uint32_t>(schedule_.size()))
 			return -EINVAL;
@@ -2377,6 +2382,7 @@ private:
 		split_n_tokens_ = 0u;
 		split_batched_  = false;
 		split_slot_id_  = 0u;
+		split_local_ready_ = false;
 		split_batch_items_.clear();
 	}
 
@@ -2804,6 +2810,8 @@ private:
 		final_dm.n_tokens  = total_tokens;
 		prune_dead_loop_state(final_dm, v_end);
 		depth_ = final_dm;
+		n_hidden_ = total_tokens;
+		clear_split_state();
 		return 0;
 	}
 
@@ -2963,6 +2971,7 @@ private:
 		}
 
 		*out_remote_active = remote_active;
+		n_hidden_          = n_tokens;
 		split_visit_       = visit;
 		split_n_tokens_    = n_tokens;
 		split_batched_     = is_batched;
@@ -3045,6 +3054,7 @@ private:
 	uint32_t               split_visit_    = 0xFFFFFFFFu;
 	uint32_t               split_n_tokens_ = 0u;
 	bool                   split_batched_  = false;
+	bool                   split_local_ready_ = false;
 	uint32_t               split_slot_id_  = 0u;
 	std::vector<BatchItem> split_batch_items_;
 

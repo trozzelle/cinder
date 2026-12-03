@@ -1750,6 +1750,23 @@ void test_metal_cpu_expert_split_parity()
 				      "expert-split batched decode parity");
 			}
 			CHECK(prim->sync() == 0 && sec->sync() == 0, "expert-split sync");
+				/* 12-token prefill (>= kMoeGroupMinTokens) under MatmulPath::Wmma. */
+				std::vector<int32_t> prefill12(12u);
+				for (size_t i = 0u; i < prefill12.size(); i++)
+					prefill12[i] = static_cast<int32_t>((i * 5u + 3u) % kVocab);
+				ComputeBackend &metal_be = metal_primary ? *prim : *sec;
+				CHECK(metal_be.set_matmul_path(MatmulPath::Wmma) == 0, "set Wmma path");
+				ref_cpu->reset_slot(2u);
+				prim->reset_slot(2u);
+				std::vector<float> ref12, split12;
+				CHECK(step(*ref_cpu, kLayers, kVocab, prefill12, 0u, 12u, 2u, ref12) == 0,
+				      "ref 12-token prefill");
+				CHECK(run_expert_split_step(*prim, *sec, cfg, 0u, remote_n, slab.buf(),
+							    prefill12, 0u, 12u, 2u, true, split12, active_v) == 0,
+				      "split 12-token prefill");
+				CHECK(max_abs_diff(ref12, split12) <= 5e-2f && active_v > 0u,
+				      "expert-split 12-token Wmma parity");
+				CHECK(metal_be.set_matmul_path(MatmulPath::Auto) == 0, "restore Auto path");
 		}
 	}
 	std::printf("  [PASS] Metal+CPU & CPU+Metal expert-split parity (chunked, decode, batched; FP32/FP16)\n");
@@ -1992,6 +2009,11 @@ void test_rejections()
 	CHECK(be->final_norm_and_lm_head(4u, true, logits.data()) == -EINVAL, "head beyond the hidden rows");
 	CHECK(be->final_norm_and_lm_head(3u, true, nullptr) == -EINVAL, "null logits");
 	CHECK(be->final_norm_and_lm_head(3u, true, logits.data()) == 0, "head");
+	const int32_t ids4[4] = {2, 7, 11, 15};
+	CHECK(be->embed_tokens(ids4, 4u) == 0, "embed 4 tokens");
+	CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, 2u) == 0, "forward 2-token sub-batch");
+	CHECK(be->final_norm_and_lm_head(4u, true, logits.data()) == -EINVAL,
+	      "head with more tokens than forwarded is rejected");
 	const BatchItem dup[2] = {{0u, 3u}, {0u, 4u}};
 	CHECK(be->embed_tokens(ids, 2u) == 0, "embed pair");
 	CHECK(be->run_layer_range_batched(0u, kLayers, dup, 2u) == -EINVAL, "duplicate slots are rejected");
@@ -2023,6 +2045,8 @@ void test_rejections()
 		      "misaligned route_offset rejected on run_layer_split_moe_begin_slot");
 		CHECK(be->run_moe_experts_from_shared(0u, 1u, slab.buf(), 0u, 258u, 512u, true) == -EINVAL,
 		      "misaligned route_offset rejected on run_moe_experts_from_shared");
+		CHECK(be->run_layer_split_moe_finish(0u, 1u, slab.buf(), 512u, false, true) == -EINVAL,
+		      "run_layer_split_moe_finish without local rejected");
 	}
 	CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0, "scalar path");
 	CHECK(be->sync() == 0, "no pending Metal error");
