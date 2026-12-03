@@ -6,119 +6,268 @@
  *   W[K, N_pad] = diag(suh) H_K W_q H_N diag(svh)
  *   y[r]        = svh[r] * ( H_N ( W_q^T H_K (x . suh) ) )[r]      (H = I (x) H_128, orthonormal)
  *
- * Reads the raw safetensors planes directly, no CPU repacking, no extra VRAM scratch:
- *     - plane 0: trellis (const uint8_t *) I16 tiles [K / 16, N_pad / 16, 8 * halves]; every 16 x 16
- *                tile is a circular, MSB-first bitstream of 128 * halves bits holding 256 16-bit
- *                states that a procedural codebook (3inst / mcg / mul1) turns into FP16 weights
+ * Reads the raw safetensors planes directly with coalesced 32-lane wave32 dq8 tile staging and
+ * 64-bit register shift-window decoding across all 27 valid (halves, codebook) combinations, plus
+ * compile-time specialization for the four hot production formats (4bpw mcg, 3bpw mcg, 2.5bpw mul1,
+ * 2bpw mcg):
+ *     - plane 0: trellis (const uint8_t *) I16 tiles [K / 16, N_pad / 16, 8 * halves]
  *     - plane 1: suh     (const uint8_t *) F16 / BF16 / F32 input vector  [K]
  *     - plane 2: svh     (const uint8_t *) F16 / BF16 / F32 output vector [N_pad]
- *   MoE experts select their planes with per-expert byte strides (a suh stride of 0 shares one
- *   vector across experts).
  *
- * One workgroup (128 threads = 4 wave32s) owns 128 output columns, i.e. exactly one Hadamard block
- * H_N, so the rotation, the trellis decode and the scaling are fused into a single kernel.
  * Kernels:
- *     - matmul_exl3_gemv                       decode / scalar path, one token per workgroup row
- *     - matmul_exl3_wmma                       64 x 128 matrix-core prefill tile
- *     - moe_gate_up_swiglu_exl3                per (token, slot) gate + up + SwiGLU (separate or fused)
- *     - moe_down_weighted_reduce_exl3          per token down + weighted reduce (no atomics)
+ *     - matmul_exl3_gemv (+ hot combos)        single-pass decode GEMV (coalesced wave32 dq8)
+ *     - matmul_exl3_gemv_splitk (+ hot combos) deterministic Split-K GEMV partial pass
+ *     - matmul_exl3_splitk_reduce              deterministic Split-K reduce + zero-barrier FWHT + svh/bias
+ *     - matmul_exl3_wmma (+ hot combos)        64 x 128 matrix-core prefill GEMM (coalesced dq8 strips)
+ *     - moe_gate_up_swiglu_exl3 (+ hot combos) per (token, slot) gate + up + SwiGLU (separate or fused)
+ *     - moe_down_weighted_reduce_exl3          single-pass fallback per-token down + weighted reduce
+ *     - moe_down_exl3_partial (+ hot combos)   top_k-parallel + Split-K MoE down partial pass
+ *     - moe_down_exl3_reduce                   deterministic top_k + Split-K reduce + zero-barrier FWHT
  *     - moe_grouped_gate_up_swiglu_exl3_wmma   token-grouped matrix-core gate + up + SwiGLU
  *     - moe_grouped_down_exl3_wmma             token-grouped matrix-core down
- * Every cross-lane transform goes through wave32_fwht_128 / wave32_shfl_xor (hip_common.hip) and
- * the fragment layout through the shared hip_wmma.hip helpers.
+ *
+ * Every cross-lane shuffle/transform goes through hip_common.hip (wave32_shfl, wave32_shfl_xor,
+ * wave32_fwht_128) and the WMMA fragment layout through hip_wmma.hip.
  */
 #ifndef CINDER_QUANT_EXL3_HIP
 #define CINDER_QUANT_EXL3_HIP
 
 #include "hip_common.hip"
 
-static constexpr uint32_t EXL3_CB_MCG  = 1u;   /* cinder::Exl3Codebook::Mcg  (3inst == 0 is the default branch) */
-static constexpr uint32_t EXL3_CB_MUL1 = 2u;   /* cinder::Exl3Codebook::Mul1 */
-static constexpr uint32_t EXL3_HAD     = 128u; /* Hadamard block == output columns per workgroup */
-static constexpr uint32_t EXL3_XLD     = 128u; /* LDS row pitch (elements) of the rotated activation tile */
+static constexpr uint32_t EXL3_CB_INST3   = 0u;
+static constexpr uint32_t EXL3_CB_MCG     = 1u;
+static constexpr uint32_t EXL3_CB_MUL1    = 2u;
+static constexpr uint32_t EXL3_CB_GENERIC = 3u;
+static constexpr uint32_t EXL3_HAD        = 128u; /* Hadamard block == output columns per workgroup */
+static constexpr uint32_t EXL3_XLD        = 128u; /* LDS row pitch (elements) of rotated activation tile */
 
 /* -------------------------------------------------------------------------- */
-/* Trellis bitstream, tile coordinates and procedural codebooks               */
+/* Procedural codebooks & coalesced 32-lane wave32 dq8 bitstream decoder      */
 /* -------------------------------------------------------------------------- */
-
-/*
- * Position p (0..255) of the weight at (tk, tn) inside a 16 x 16 tile: the inverse of
- *   tk = 2 * (l & 3) + (j & 1) + 8 * ((j >> 1) & 1),  tn = (l >> 2) + 8 * (j >> 2),  p = 8 * l + j.
- */
-__device__ __forceinline__ uint32_t exl3_stream_index(uint32_t tk, uint32_t tn)
-{
-	return ((tn & 7u) << 5) | (((tk >> 1) & 3u) << 3) | ((tn >> 3) << 2) |
-	       (((tk >> 3) & 1u) << 1) | (tk & 1u);
-}
-
-/*
- * 16-bit trellis state of stream position p of one tile. tile_w32 points at the tile's 4 * halves
- * little-endian u32 words (the 8 * halves I16 elements), a ring of 128 * halves bits read MSB-first.
- * Even halves end position p at bit (p + 1) * halves / 2; odd halves (mul1 only) at
- * ((p + 1) * halves - ((p + 1) & 1)) / 2. Matches cinder::exl3_decode_state bit for bit.
- */
-__device__ __forceinline__ uint32_t exl3_decode_state(const uint32_t *tile_w32,
-						      uint32_t        halves,
-						      uint32_t        p)
-{
-	const uint32_t ring = 128u * halves;
-	const uint32_t p1   = p + 1u;
-	uint32_t       end_bit;
-	if ((halves & 1u) == 0u) {
-		end_bit = p1 * (halves >> 1);
-	} else {
-		const uint32_t ka = (halves - 1u) >> 1;
-		end_bit           = (p1 * (2u * ka + 1u) - (p1 & 1u)) >> 1;
-	}
-	uint32_t start = end_bit + ring - 16u; /* end_bit <= ring, so one conditional subtract wraps it */
-	start          = (start >= ring) ? (start - ring) : start;
-	const uint32_t w0  = start >> 5;
-	const uint32_t off = start & 31u;
-	const uint32_t a   = tile_w32[w0];
-	if (off <= 16u)
-		return (a >> (16u - off)) & 0xFFFFu;
-	const uint32_t w1 = (w0 + 1u == 4u * halves) ? 0u : (w0 + 1u);
-	const uint32_t b  = tile_w32[w1];
-	return ((a << (off - 16u)) | (b >> (48u - off))) & 0xFFFFu;
-}
 
 /*
  * Procedural codebook state -> FP16, bit-exact with cinder::exl3_codebook_f16_bits:
  *   3inst: x = s * 89226354 + 64248484      mcg: x = s * 0xCBAC1FED
- *          m = (x & 0x8FFF8FFF) ^ 0x3B603B60; w = f16(m & 0xFFFF) + f16(m >> 16)
- *          (both halves have exponent 12..15, so the FP32 sum is exact and rounds once to FP16)
- *   mul1:  x = s * 0x83DCD12D; h = 1024 + sum of the 4 bytes of x
- *          w = f16(h * f16(0x1EEE) + f16(0xC931))   (an integer multiple of 2^-18 below 2^21, exact in FP32)
+ *          m = (x & 0x8FFF8FFF) ^ 0x3B603B60,  value = f16(m_lo) + f16(m_hi)
+ *   mul1:  x = s * 0x83DCD12D,  h = 1024 + sum of the 4 bytes of x,
+ *          value = f16(h * f16(0x1EEE) + f16(0xC931))
+ * When CB < EXL3_CB_GENERIC, the branch collapses at compile time.
  */
-__device__ __forceinline__ _Float16 exl3_codebook_f16(uint32_t s, uint32_t codebook)
+template <uint32_t CB>
+__device__ __forceinline__ _Float16 exl3_codebook_f16_t(uint32_t s, uint32_t runtime_cb)
 {
-	if (codebook == EXL3_CB_MUL1) {
-		const uint32_t x = s * 0x83DCD12Du;
-		const uint32_t h = 1024u + (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
-		return static_cast<_Float16>(fmaf(static_cast<float>(h), 0.00676727294921875f, -10.3828125f));
+	const uint32_t cb = (CB < EXL3_CB_GENERIC) ? CB : runtime_cb;
+	if (cb == EXL3_CB_MUL1) {
+		const uint32_t x  = s * 0x83DCD12Du;
+		const uint32_t h  = 1024u + (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
+		const float    f0 = f16_bits_to_f32(0x1EEEu);
+		const float    f1 = f16_bits_to_f32(0xC931u);
+		return __builtin_bit_cast(_Float16, f32_to_f16_bits(static_cast<float>(h) * f0 + f1));
 	}
-	const uint32_t x  = (codebook == EXL3_CB_MCG) ? (s * 0xCBAC1FEDu) : (s * 89226354u + 64248484u);
-	const uint32_t m  = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-	const float    lo = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(m & 0xFFFFu)));
-	const float    hi = static_cast<float>(__builtin_bit_cast(_Float16, static_cast<uint16_t>(m >> 16)));
-	return static_cast<_Float16>(lo + hi);
+	const uint32_t x = (cb == EXL3_CB_MCG) ? (s * 0xCBAC1FEDu) : (s * 89226354u + 64248484u);
+	const uint32_t m = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
+	return __builtin_bit_cast(_Float16, static_cast<uint16_t>(m & 0xFFFFu)) +
+	       __builtin_bit_cast(_Float16, static_cast<uint16_t>(m >> 16));
+}
+
+/*
+ * Precomputed per-lane bitstream descriptor for one 16 x 16 tile:
+ * Stream position p = (lane << 3) | j (lane = 0..31, j = 0..7) maps to
+ *   tk = 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1)
+ *   tn = (lane >> 2) + 8 * (j >> 2)
+ * All 8 consecutive states of one lane occupy one contiguous window of <= 72 bits inside the
+ * 128 * halves-bit tile ring, with bit offset delta(j) = (j * halves + (j & 1)) >> 1 for BOTH
+ * even and odd halves.
+ */
+struct Exl3LaneDesc {
+	uint32_t w0;
+	uint32_t w1;
+	uint32_t w2;
+	uint32_t w3;
+	uint32_t bit_off;
+};
+
+__device__ __forceinline__ Exl3LaneDesc exl3_make_lane_desc(uint32_t halves, uint32_t lane)
+{
+	const uint32_t n32  = 4u * halves;
+	const uint32_t ring = 128u * halves;
+	const uint32_t q    = 8u * lane + 1u;
+	const uint32_t end0 = ((halves & 1u) == 0u) ? (q * (halves >> 1)) : ((q * halves - 1u) >> 1);
+	const uint32_t st0  = (end0 >= 16u) ? (end0 - 16u) : (end0 + ring - 16u);
+	Exl3LaneDesc   d;
+	d.w0      = st0 >> 5;
+	d.bit_off = st0 & 31u;
+	d.w1      = (d.w0 + 1u == n32) ? 0u : (d.w0 + 1u);
+	d.w2      = (d.w1 + 1u == n32) ? 0u : (d.w1 + 1u);
+	d.w3      = (d.w2 + 1u == n32) ? 0u : (d.w2 + 1u);
+	return d;
+}
+
+template <uint32_t HALVES>
+__device__ __forceinline__ void exl3_dq8_load_bits(const uint32_t     *tile_w32,
+						   uint32_t            runtime_halves,
+						   uint32_t            lane,
+						   const Exl3LaneDesc &d,
+						   uint32_t           &s0,
+						   uint32_t           &s1,
+						   uint32_t           &s2)
+{
+	const uint32_t h   = (HALVES != 0u) ? HALVES : runtime_halves;
+	const uint32_t n32 = 4u * h;
+	uint32_t       a0, a1, a2, a3;
+	if (h <= 8u) {
+		const uint32_t raw = (lane < n32) ? tile_w32[lane] : 0u;
+		a0 = wave32_shfl(raw, static_cast<int>(d.w0));
+		a1 = wave32_shfl(raw, static_cast<int>(d.w1));
+		a2 = (h > 4u) ? wave32_shfl(raw, static_cast<int>(d.w2)) : 0u;
+		a3 = 0u;
+	} else {
+		const uint32_t raw0 = tile_w32[lane];
+		const uint32_t raw1 = (lane + 32u < n32) ? tile_w32[lane + 32u] : 0u;
+		const int      l0   = static_cast<int>(d.w0 & 31u);
+		const int      l1   = static_cast<int>(d.w1 & 31u);
+		const int      l2   = static_cast<int>(d.w2 & 31u);
+		const uint32_t r0_0 = wave32_shfl(raw0, l0);
+		const uint32_t r1_0 = wave32_shfl(raw1, l0);
+		a0                  = (d.w0 < 32u) ? r0_0 : r1_0;
+		const uint32_t r0_1 = wave32_shfl(raw0, l1);
+		const uint32_t r1_1 = wave32_shfl(raw1, l1);
+		a1                  = (d.w1 < 32u) ? r0_1 : r1_1;
+		const uint32_t r0_2 = wave32_shfl(raw0, l2);
+		const uint32_t r1_2 = wave32_shfl(raw1, l2);
+		a2                  = (d.w2 < 32u) ? r0_2 : r1_2;
+		if (h >= 14u) {
+			const int      l3   = static_cast<int>(d.w3 & 31u);
+			const uint32_t r0_3 = wave32_shfl(raw0, l3);
+			const uint32_t r1_3 = wave32_shfl(raw1, l3);
+			a3                  = (d.w3 < 32u) ? r0_3 : r1_3;
+		} else {
+			a3 = 0u;
+		}
+	}
+	if (d.bit_off == 0u) {
+		s0 = a0;
+		s1 = a1;
+		s2 = a2;
+	} else {
+		const uint32_t rsh = 32u - d.bit_off;
+		s0                 = (a0 << d.bit_off) | (a1 >> rsh);
+		s1                 = (a1 << d.bit_off) | (a2 >> rsh);
+		s2                 = (h >= 14u) ? ((a2 << d.bit_off) | (a3 >> rsh)) : 0u;
+	}
+}
+
+__device__ __forceinline__ uint32_t exl3_extract_u16(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t bit_pos)
+{
+	if (bit_pos <= 16u)
+		return (s0 >> (16u - bit_pos)) & 0xFFFFu;
+	if (bit_pos < 32u)
+		return ((s0 << (bit_pos - 16u)) | (s1 >> (48u - bit_pos))) & 0xFFFFu;
+	const uint32_t bp = bit_pos - 32u;
+	if (bp <= 16u)
+		return (s1 >> (16u - bp)) & 0xFFFFu;
+	return ((s1 << (bp - 16u)) | (s2 >> (48u - bp))) & 0xFFFFu;
+}
+
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void exl3_dq8_tile_fma(const uint32_t     *tile_w32,
+						  uint32_t            runtime_halves,
+						  uint32_t            runtime_cb,
+						  uint32_t            lane,
+						  const Exl3LaneDesc &desc,
+						  float               x0,
+						  float               x1,
+						  float               x2,
+						  float               x3,
+						  float              &acc_lo,
+						  float              &acc_hi)
+{
+	const uint32_t h = (HALVES != 0u) ? HALVES : runtime_halves;
+	uint32_t       s0, s1, s2;
+	exl3_dq8_load_bits<HALVES>(tile_w32, h, lane, desc, s0, s1, s2);
+	const float xs[4] = {x0, x1, x2, x3};
+	if (h <= 12u) {
+		const uint64_t buf64 = (static_cast<uint64_t>(s0) << 32) | static_cast<uint64_t>(s1);
+#pragma unroll
+		for (uint32_t j = 0u; j < 4u; j++) {
+			const uint32_t bp = (j * h + (j & 1u)) >> 1;
+			const _Float16 w  = exl3_codebook_f16_t<CB>(
+				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
+			acc_lo = fmaf(static_cast<float>(w), xs[j], acc_lo);
+		}
+#pragma unroll
+		for (uint32_t j = 0u; j < 4u; j++) {
+			const uint32_t jj = j + 4u;
+			const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
+			const _Float16 w  = exl3_codebook_f16_t<CB>(
+				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
+			acc_hi = fmaf(static_cast<float>(w), xs[j], acc_hi);
+		}
+		return;
+	}
+#pragma unroll
+	for (uint32_t j = 0u; j < 4u; j++) {
+		const uint32_t bp = (j * h + (j & 1u)) >> 1;
+		const _Float16 w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
+		acc_lo            = fmaf(static_cast<float>(w), xs[j], acc_lo);
+	}
+#pragma unroll
+	for (uint32_t j = 0u; j < 4u; j++) {
+		const uint32_t jj = j + 4u;
+		const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
+		const _Float16 w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
+		acc_hi            = fmaf(static_cast<float>(w), xs[j], acc_hi);
+	}
+}
+
+/*
+ * Reduce a wave32's 2-tile (32-column) lane accumulators across the 4 K-lanes (lane & 3) and
+ * write the 32 contiguous columns into dst[wave * 32 + 0 .. 31] (LDS or global partial buffer).
+ */
+__device__ __forceinline__ void exl3_dq8_reduce_pair_store(float   *dst,
+							   uint32_t wave,
+							   uint32_t lane,
+							   float    acc0_lo,
+							   float    acc0_hi,
+							   float    acc1_lo,
+							   float    acc1_hi)
+{
+	acc0_lo += wave32_shfl_xor(acc0_lo, 1);
+	acc0_lo += wave32_shfl_xor(acc0_lo, 2);
+	acc0_hi += wave32_shfl_xor(acc0_hi, 1);
+	acc0_hi += wave32_shfl_xor(acc0_hi, 2);
+	acc1_lo += wave32_shfl_xor(acc1_lo, 1);
+	acc1_lo += wave32_shfl_xor(acc1_lo, 2);
+	acc1_hi += wave32_shfl_xor(acc1_hi, 1);
+	acc1_hi += wave32_shfl_xor(acc1_hi, 2);
+	const uint32_t k_grp = lane & 3u;
+	const uint32_t tn_lo = lane >> 2;
+	float          val;
+	if (k_grp == 0u)
+		val = acc0_lo;
+	else if (k_grp == 1u)
+		val = acc0_hi;
+	else if (k_grp == 2u)
+		val = acc1_lo;
+	else
+		val = acc1_hi;
+	dst[wave * 32u + k_grp * 8u + tn_lo] = val;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Weight operand descriptor and shared block helpers                         */
+/* Operand descriptor & rotation / strip helpers                              */
 /* -------------------------------------------------------------------------- */
 
-/* One EXL3 weight operand of a workgroup (matrix, or one routed expert, already selected). */
 struct Exl3Op {
-	const uint32_t *trellis;   /* tile (0, 0) of the matrix / expert (little-endian u32 words) */
-	const uint8_t  *suh;
-	const uint8_t  *svh;
-	uint32_t        ntn;       /* N_pad / 16: trellis tiles per tile row */
-	uint32_t        nt_off;    /* first tile column of the operand (fused up half: d_ff_exp / 16) */
-	uint32_t        col_off;   /* first svh element of the operand (fused up half: d_ff_exp) */
-	uint32_t        halves;
-	uint32_t        codebook;
-	uint32_t        suh_dtype;
+	const uint32_t *trellis;   /* selected expert's tile array, u32 words */
+	const uint8_t  *suh;       /* selected expert's suh plane (stride 0 = shared) */
+	const uint8_t  *svh;       /* selected expert's svh plane */
+	uint32_t        ntn;       /* N_pad / 16: tile columns per K tile row */
+	uint32_t        nt_off;    /* extra tile column offset (fused up half) */
+	uint32_t        col_off;   /* extra svh element offset (fused up half) */
+	uint32_t        halves;    /* 2 * bits per weight */
+	uint32_t        codebook;  /* 0 = 3inst, 1 = mcg, 2 = mul1 */
+	uint32_t        suh_dtype; /* PLANE_F32 / PLANE_F16 / PLANE_BF16 */
 	uint32_t        svh_dtype;
 };
 
@@ -152,11 +301,11 @@ __device__ __forceinline__ Exl3Op exl3_make_op(const uint8_t *trellis,
 }
 
 /* v[i] = xrow[k + i] * suh[k + i], i = 0..3 (k % 4 == 0, xrow 16-byte aligned at k). */
-__device__ __forceinline__ void exl3_load_rot_input(float          (&v)[4],
-						    const float    *xrow,
-						    const uint8_t  *suh,
-						    uint32_t        suh_dtype,
-						    uint32_t        k)
+__device__ __forceinline__ void exl3_load_rot_input(float         (&v)[4],
+						    const float   *xrow,
+						    const uint8_t *suh,
+						    uint32_t       suh_dtype,
+						    uint32_t       k)
 {
 	const float4 xv = *reinterpret_cast<const float4 *>(xrow + k);
 	v[0]            = xv.x * read_plane_scalar_f32(suh, suh_dtype, k + 0u);
@@ -185,68 +334,127 @@ __device__ __forceinline__ void exl3_fwht_128_lds(float *buf, uint32_t tid)
 	__syncthreads();
 }
 
-/*
- * Decode a 32 (K) x 64 (N) weight strip into sh_W[n * WMMA_LDS + k] (n = column within the strip,
- * k = row within the 32-deep K step): 2 x 4 tiles starting at tile (kt, nt_base). Thread tid owns
- * column tn = tid & 15 of tile ti = tid >> 4 and decodes its 16 weights two at a time (one u32 LDS
- * store each; the loop stays rolled so the 16 trellis decodes never pile up in registers and the
- * accumulators of the WMMA kernels do not spill). Callers barrier before and after the strip is read.
- */
-__device__ __forceinline__ void exl3_decode_tile_strip_64(_Float16     *sh_W,
-							  const Exl3Op &op,
-							  uint32_t      kt,
-							  uint32_t      nt_base,
-							  uint32_t      tid)
+/* Parallel in-place FWHT of two 128-element LDS vectors (wave 0 and wave 1 run concurrently). */
+__device__ __forceinline__ void exl3_fwht_128_lds_pair(float *buf0, float *buf1, uint32_t tid)
 {
-	const uint32_t  tn     = tid & 15u;
-	const uint32_t  ti     = tid >> 4;
-	const uint32_t  kt_off = ti >> 2;
-	const uint32_t  nt_off = ti & 3u;
-	const uint32_t *tile   = op.trellis + (static_cast<uint64_t>(kt + kt_off) * op.ntn +
-					       static_cast<uint64_t>(nt_base + nt_off)) *
-						      (4u * op.halves);
-	_Float16 *dst = sh_W + (nt_off * 16u + tn) * WMMA_LDS + kt_off * 16u;
+	__syncthreads();
+	const uint32_t wave = tid >> 5;
+	const uint32_t lane = tid & 31u;
+	if (wave < 2u) {
+		float *buf = (wave == 0u) ? buf0 : buf1;
+		float  v[4];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++)
+			v[i] = buf[4u * lane + i];
+		wave32_fwht_128(v);
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++)
+			buf[4u * lane + i] = v[i];
+	}
+	__syncthreads();
+}
+
+/*
+ * Decode a 32 (K) x 64 (N) weight strip into sh_W[n * WMMA_LDS + k] (2 x 4 = 8 tiles starting at
+ * tile (kt, nt_base)) using coalesced wave32 dq8 staging: each of the 4 waves decodes 2 tiles and
+ * stores 4 packed FP16 pairs (4-byte aligned uint32_t writes) per lane.
+ */
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void exl3_decode_tile_strip_64(_Float16           *sh_W,
+							  const Exl3Op       &op,
+							  const Exl3LaneDesc &desc,
+							  uint32_t            kt,
+							  uint32_t            nt_base,
+							  uint32_t            wave,
+							  uint32_t            lane)
+{
+	const uint32_t h       = (HALVES != 0u) ? HALVES : op.halves;
+	const uint32_t tk_base = 2u * (lane & 3u);
+	const uint32_t tn_lo   = lane >> 2;
+	const uint32_t tn_hi   = tn_lo + 8u;
+
 #pragma unroll 1
-	for (uint32_t j = 0u; j < 8u; j++) {
-		const _Float16 w0 = exl3_codebook_f16(
-			exl3_decode_state(tile, op.halves, exl3_stream_index(2u * j, tn)), op.codebook);
-		const _Float16 w1 = exl3_codebook_f16(
-			exl3_decode_state(tile, op.halves, exl3_stream_index(2u * j + 1u, tn)), op.codebook);
-		const uint32_t pk = static_cast<uint32_t>(__builtin_bit_cast(uint16_t, w0)) |
-				    (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, w1)) << 16);
-		__builtin_memcpy(dst + 2u * j, &pk, sizeof(pk));
+	for (uint32_t p = 0u; p < 2u; p++) {
+		const uint32_t  ti     = wave * 2u + p;
+		const uint32_t  kt_off = ti >> 2;
+		const uint32_t  nt_off = ti & 3u;
+		const uint32_t *tile   = op.trellis + (static_cast<uint64_t>(kt + kt_off) * op.ntn +
+						       static_cast<uint64_t>(nt_base + nt_off)) *
+							      (4u * h);
+		uint32_t s0, s1, s2;
+		exl3_dq8_load_bits<HALVES>(tile, h, lane, desc, s0, s1, s2);
+
+		auto decode_pair = [&](uint32_t j0) -> uint32_t {
+			uint32_t       st0, st1;
+			const uint32_t bp0 = (j0 * h + (j0 & 1u)) >> 1;
+			const uint32_t j1  = j0 + 1u;
+			const uint32_t bp1 = (j1 * h + (j1 & 1u)) >> 1;
+			if (h <= 12u) {
+				const uint64_t buf64 =
+					(static_cast<uint64_t>(s0) << 32) | static_cast<uint64_t>(s1);
+				st0 = static_cast<uint32_t>((buf64 >> (48u - bp0)) & 0xFFFFull);
+				st1 = static_cast<uint32_t>((buf64 >> (48u - bp1)) & 0xFFFFull);
+			} else {
+				st0 = exl3_extract_u16(s0, s1, s2, bp0);
+				st1 = exl3_extract_u16(s0, s1, s2, bp1);
+			}
+			const uint16_t w0 = __builtin_bit_cast(uint16_t, exl3_codebook_f16_t<CB>(st0, op.codebook));
+			const uint16_t w1 = __builtin_bit_cast(uint16_t, exl3_codebook_f16_t<CB>(st1, op.codebook));
+			return static_cast<uint32_t>(w0) | (static_cast<uint32_t>(w1) << 16);
+		};
+
+		_Float16 *dst_lo = sh_W + (nt_off * 16u + tn_lo) * WMMA_LDS + kt_off * 16u + tk_base;
+		_Float16 *dst_hi = sh_W + (nt_off * 16u + tn_hi) * WMMA_LDS + kt_off * 16u + tk_base;
+		const uint32_t pk0 = decode_pair(0u);
+		__builtin_memcpy(dst_lo, &pk0, sizeof(pk0));
+		const uint32_t pk1 = decode_pair(2u);
+		__builtin_memcpy(dst_lo + 8u, &pk1, sizeof(pk1));
+		const uint32_t pk2 = decode_pair(4u);
+		__builtin_memcpy(dst_hi, &pk2, sizeof(pk2));
+		const uint32_t pk3 = decode_pair(6u);
+		__builtin_memcpy(dst_hi + 8u, &pk3, sizeof(pk3));
 	}
 }
 
 /* -------------------------------------------------------------------------- */
-/* GEMV block: one token row x 128 output columns x K (decode / per-slot MoE)  */
+/* GEMV block: one token row x 128 output columns x [k_begin, k_end)          */
 /* -------------------------------------------------------------------------- */
 
 /*
- * z[o] = sum_k x_rot[k] * W_q[k, n0 + tid] (still before H_N and svh) for each of the NOP operands,
- * where x_rot = H_128 (x . suh) per 128-wide K chunk. Wave o rotates operand o's chunk into LDS;
- * thread tid then owns column tid: tile column tid >> 4, column tid & 15 inside the tile, and walks
- * the 8 K tiles of the chunk decoding 16 weights per tile. Contains barriers: block-uniform call.
+ * Computes partial pre-H_N dot product z[o][0..127] over K in [k_begin, k_end) (multiples of 128)
+ * using coalesced wave32 dq8 staging and stores each operand's 128 columns directly into dst[o].
+ * Each wave owns 2 adjacent N-tiles (32 columns), reusing rotated sh_x quartets across both tiles.
  */
-template <uint32_t NOP>
-__device__ __forceinline__ void exl3_gemv_block(const float *xrow,
-						const Exl3Op (&op)[NOP],
-						uint32_t      K,
-						uint32_t      n0,
-						float (&z)[NOP],
-						uint32_t      tid)
+template <uint32_t NOP, uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void exl3_gemv_block_range(const float *xrow,
+						      const Exl3Op (&op)[NOP],
+						      uint32_t      k_begin,
+						      uint32_t      k_end,
+						      uint32_t      n0,
+						      float        *dst[NOP],
+						      uint32_t      tid)
 {
 	__shared__ float sh_x[NOP][EXL3_HAD];
 
-	const uint32_t wave = tid >> 5;
-	const uint32_t lane = tid & 31u;
-	const uint32_t tn   = tid & 15u;
-	const uint32_t ntl  = tid >> 4;
+	const uint32_t wave    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t tk_base = 2u * (lane & 3u);
+
+	Exl3LaneDesc desc[NOP];
 #pragma unroll
 	for (uint32_t o = 0u; o < NOP; o++)
-		z[o] = 0.0f;
+		desc[o] = exl3_make_lane_desc((HALVES != 0u) ? HALVES : op[o].halves, lane);
 
-	for (uint32_t k0 = 0u; k0 < K; k0 += EXL3_HAD) {
+	float acc0_lo[NOP], acc0_hi[NOP], acc1_lo[NOP], acc1_hi[NOP];
+#pragma unroll
+	for (uint32_t o = 0u; o < NOP; o++) {
+		acc0_lo[o] = 0.0f;
+		acc0_hi[o] = 0.0f;
+		acc1_lo[o] = 0.0f;
+		acc1_hi[o] = 0.0f;
+	}
+
+	for (uint32_t k0 = k_begin; k0 < k_end; k0 += EXL3_HAD) {
 #pragma unroll
 		for (uint32_t o = 0u; o < NOP; o++) {
 			if (wave == o) {
@@ -262,35 +470,39 @@ __device__ __forceinline__ void exl3_gemv_block(const float *xrow,
 
 #pragma unroll
 		for (uint32_t o = 0u; o < NOP; o++) {
-			const uint32_t nt  = op[o].nt_off + (n0 >> 4) + ntl;
-			float          acc = z[o];
+			const uint32_t h   = (HALVES != 0u) ? HALVES : op[o].halves;
+			const uint32_t nt0 = op[o].nt_off + (n0 >> 4) + wave * 2u;
+			const uint32_t nt1 = nt0 + 1u;
 			for (uint32_t kl = 0u; kl < 8u; kl++) {
-				const uint32_t *tile = op[o].trellis +
-						       (static_cast<uint64_t>((k0 >> 4) + kl) * op[o].ntn + nt) *
-							       (4u * op[o].halves);
-#pragma unroll
-				for (uint32_t tk = 0u; tk < 16u; tk++) {
-					const uint32_t s = exl3_decode_state(tile, op[o].halves,
-									     exl3_stream_index(tk, tn));
-					acc = fmaf(static_cast<float>(exl3_codebook_f16(s, op[o].codebook)),
-						   sh_x[o][kl * 16u + tk], acc);
-				}
+				const uint32_t kb = kl * 16u + tk_base;
+				const float    x0 = sh_x[o][kb + 0u];
+				const float    x1 = sh_x[o][kb + 1u];
+				const float    x2 = sh_x[o][kb + 8u];
+				const float    x3 = sh_x[o][kb + 9u];
+				const uint64_t row_tile =
+					static_cast<uint64_t>((k0 >> 4) + kl) * op[o].ntn;
+				const uint32_t *t0 = op[o].trellis + (row_tile + nt0) * (4u * h);
+				const uint32_t *t1 = op[o].trellis + (row_tile + nt1) * (4u * h);
+				exl3_dq8_tile_fma<HALVES, CB>(t0, h, op[o].codebook, lane, desc[o],
+							      x0, x1, x2, x3, acc0_lo[o], acc0_hi[o]);
+				exl3_dq8_tile_fma<HALVES, CB>(t1, h, op[o].codebook, lane, desc[o],
+							      x0, x1, x2, x3, acc1_lo[o], acc1_hi[o]);
 			}
-			z[o] = acc;
 		}
-		__syncthreads();
+		if (k0 + EXL3_HAD < k_end)
+			__syncthreads();
 	}
+
+#pragma unroll
+	for (uint32_t o = 0u; o < NOP; o++)
+		exl3_dq8_reduce_pair_store(dst[o], wave, lane,
+					   acc0_lo[o], acc0_hi[o], acc1_lo[o], acc1_hi[o]);
 }
 
 /* -------------------------------------------------------------------------- */
-/* WMMA block: 64 token rows x 128 output columns x K on the matrix cores      */
+/* WMMA block: 64 token rows x 128 output columns x K on the matrix cores     */
 /* -------------------------------------------------------------------------- */
 
-/*
- * Main loop: rotated activations sh_x [rows][128] and one decoded 64-column weight strip sh_w.
- * Epilogue: the same LDS re-used as a [32][128] FP32 tile per operand (sh_x[o] and c[o] have the
- * same size and offset).
- */
 template <uint32_t NOP>
 union Exl3WmmaLds {
 	struct {
@@ -302,20 +514,7 @@ union Exl3WmmaLds {
 static_assert(sizeof(float) * (WMMA_BM / 2u) * EXL3_HAD == sizeof(_Float16) * WMMA_BM * EXL3_XLD,
 	      "the FP32 epilogue tile must exactly overlay the rotated activation tile");
 
-/*
- * One 64 x 128 output tile of Y_o = (X H_K-rotated) . W_q H_N diag(svh) for NOP operands sharing the
- * activation rows X (first row of the tile, row stride K, FP32; rows_valid <= 64 are live):
- *   - per 128-wide K chunk each wave rotates 16 rows with wave32_fwht_128 into sh_x (FP16),
- *   - per 32-deep K step and 64-column half the strip is decoded into sh_w, then 2 x 2 WMMA
- *     fragments per wave accumulate FP32 c[o][half][fi][fj] (wave (wm, wn) owns rows 32 * wm and
- *     columns 32 * wn of each half),
- *   - the epilogue runs two 32-row passes: the owning waves spill their accumulators to LDS, every
- *     wave transforms 8 rows with wave32_fwht_128, multiplies svh and hands (row, col, y[o]) for
- *     every column col < n_valid of the rows < rows_valid to epi.
- * op[o].nt_off / col_off shift the operand's tile column / svh element (fused up half); n0 is the
- * block's first output column (multiple of 128). Contains barriers: block-uniform call.
- */
-template <uint32_t NOP, typename Epi>
+template <uint32_t NOP, uint32_t HALVES, uint32_t CB, typename Epi>
 __device__ __forceinline__ void exl3_wmma_block(const float *X,
 						uint32_t     rows_valid,
 						uint32_t     K,
@@ -331,6 +530,11 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 	const uint32_t lane = tid & 31u;
 	const uint32_t wm   = wave >> 1;
 	const uint32_t wn   = wave & 1u;
+
+	Exl3LaneDesc desc[NOP];
+#pragma unroll
+	for (uint32_t o = 0u; o < NOP; o++)
+		desc[o] = exl3_make_lane_desc((HALVES != 0u) ? HALVES : op[o].halves, lane);
 
 	f32x8 c[NOP][2][2][2]; /* [operand][column half][fi][fj] */
 #pragma unroll
@@ -355,9 +559,9 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 			for (uint32_t i = 0u; i < 4u; i++)
 				sv[i] = read_plane_scalar_f32(op[o].suh, op[o].suh_dtype, k0 + 4u * lane + i);
 			for (uint32_t rr = 0u; rr < 16u; rr++) {
-				const uint32_t row = wave * 16u + rr;
+				const uint32_t row  = wave * 16u + rr;
 				float          v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-				if (row < rows_valid) { /* wave-uniform */
+				if (row < rows_valid) {
 					const float4 xv = *reinterpret_cast<const float4 *>(
 						X + static_cast<uint64_t>(row) * K + k0 + 4u * lane);
 					v[0] = xv.x * sv[0];
@@ -366,39 +570,45 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 					v[3] = xv.w * sv[3];
 					wave32_fwht_128(v);
 				}
-				uint2 w;
-				w.x = wmma_pack2<_Float16>(v[0], v[1]);
-				w.y = wmma_pack2<_Float16>(v[2], v[3]);
-				__builtin_memcpy(&lds.mma.x[o][row * EXL3_XLD + 4u * lane], &w, sizeof(w));
+				uint16_t hbits[4];
+#pragma unroll
+				for (uint32_t i = 0u; i < 4u; i++)
+					hbits[i] = f32_to_f16_bits(v[i]);
+				__builtin_memcpy(lds.mma.x[o] + row * EXL3_XLD + 4u * lane, hbits, sizeof(hbits));
 			}
 		}
 		__syncthreads();
 
-		/* 2. 32-deep K steps: decode a 64-column strip, then accumulate it on the matrix cores */
-		for (uint32_t ks32 = 0u; ks32 < EXL3_HAD; ks32 += 32u) {
+		/* 2. Four 32-deep K steps x two 64-column halves */
+		for (uint32_t ks = 0u; ks < 4u; ks++) {
+			const uint32_t kt = (k0 >> 4) + ks * 2u;
 #pragma unroll
-			for (uint32_t h = 0u; h < 2u; h++) {
+			for (uint32_t half = 0u; half < 2u; half++) {
 #pragma unroll
 				for (uint32_t o = 0u; o < NOP; o++)
-					exl3_decode_tile_strip_64(lds.mma.w[o], op[o], (k0 + ks32) >> 4,
-								  op[o].nt_off + (n0 >> 4) + 4u * h, tid);
+					exl3_decode_tile_strip_64<HALVES, CB>(
+						lds.mma.w[o], op[o], desc[o], kt,
+						op[o].nt_off + (n0 >> 4) + half * 4u, wave, lane);
 				__syncthreads();
+
 #pragma unroll
 				for (uint32_t o = 0u; o < NOP; o++) {
 #pragma unroll
-					for (uint32_t ks = 0u; ks < 2u; ks++) {
-						const f16x8 a0 = wmma_load_a_16x16<f16x8, _Float16>(
-							lds.mma.x[o], EXL3_XLD, wm * 32u, ks32 + ks * 16u, lane);
-						const f16x8 a1 = wmma_load_a_16x16<f16x8, _Float16>(
-							lds.mma.x[o], EXL3_XLD, wm * 32u + 16u, ks32 + ks * 16u, lane);
-						const f16x8 b0 = wmma_load_b_16x16<f16x8, _Float16>(
-							lds.mma.w[o], WMMA_LDS, wn * 32u, ks * 16u, lane);
-						const f16x8 b1 = wmma_load_b_16x16<f16x8, _Float16>(
-							lds.mma.w[o], WMMA_LDS, wn * 32u + 16u, ks * 16u, lane);
-						c[o][h][0][0] = wmma_step(a0, b0, c[o][h][0][0]);
-						c[o][h][0][1] = wmma_step(a0, b1, c[o][h][0][1]);
-						c[o][h][1][0] = wmma_step(a1, b0, c[o][h][1][0]);
-						c[o][h][1][1] = wmma_step(a1, b1, c[o][h][1][1]);
+					for (uint32_t sub = 0u; sub < 2u; sub++) {
+						const uint32_t kx = ks * WMMA_BK + sub * 16u;
+						const uint32_t kw = sub * 16u;
+						const f16x8    a0 = wmma_load_a_16x16<f16x8>(
+                                                        lds.mma.x[o], EXL3_XLD, wm * 32u, kx, lane);
+						const f16x8 a1 = wmma_load_a_16x16<f16x8>(
+							lds.mma.x[o], EXL3_XLD, wm * 32u + 16u, kx, lane);
+						const f16x8 b0 = wmma_load_b_16x16<f16x8>(
+							lds.mma.w[o], WMMA_LDS, wn * 32u, kw, lane);
+						const f16x8 b1 = wmma_load_b_16x16<f16x8>(
+							lds.mma.w[o], WMMA_LDS, wn * 32u + 16u, kw, lane);
+						c[o][half][0][0] = wmma_step_f16(a0, b0, c[o][half][0][0]);
+						c[o][half][0][1] = wmma_step_f16(a0, b1, c[o][half][0][1]);
+						c[o][half][1][0] = wmma_step_f16(a1, b0, c[o][half][1][0]);
+						c[o][half][1][1] = wmma_step_f16(a1, b1, c[o][half][1][1]);
 					}
 				}
 				__syncthreads();
@@ -406,7 +616,7 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 		}
 	}
 
-	/* 3. Epilogue: H_N across the 128 columns of every row, svh, caller-defined store */
+	/* 3. Epilogue: two 32-row passes -> H_N in registers -> svh -> caller store */
 	float sv[NOP][4];
 #pragma unroll
 	for (uint32_t o = 0u; o < NOP; o++) {
@@ -414,13 +624,14 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 		for (uint32_t i = 0u; i < 4u; i++) {
 			const uint32_t col = n0 + 4u * lane + i;
 			sv[o][i]           = (col < n_valid)
-					     ? read_plane_scalar_f32(op[o].svh, op[o].svh_dtype, op[o].col_off + col)
-					     : 0.0f;
+						     ? read_plane_scalar_f32(op[o].svh, op[o].svh_dtype,
+									     op[o].col_off + col)
+						     : 0.0f;
 		}
 	}
-#pragma unroll
+
 	for (uint32_t pass = 0u; pass < 2u; pass++) {
-		if (wm == pass) { /* wave-uniform: the two waves holding rows 32 * pass .. 32 * pass + 31 */
+		if (wm == pass) {
 #pragma unroll
 			for (uint32_t o = 0u; o < NOP; o++) {
 #pragma unroll
@@ -429,22 +640,25 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 					for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
 						for (uint32_t fj = 0u; fj < 2u; fj++) {
-							const uint32_t col = h * 64u + wn * 32u + fj * 16u + wmma_c_col(lane);
+							const uint32_t col = h * 64u + wn * 32u + fj * 16u +
+									     wmma_c_col(lane);
 #pragma unroll
-							for (uint32_t e = 0u; e < 8u; e++)
-								lds.c[o][(fi * 16u + wmma_c_row(lane, e)) * EXL3_HAD + col] =
-									c[o][h][fi][fj][e];
+							for (uint32_t e = 0u; e < 8u; e++) {
+								const uint32_t r = fi * 16u + wmma_c_row(lane, e);
+								lds.c[o][r * EXL3_HAD + col] = c[o][h][fi][fj][e];
+							}
 						}
 					}
 				}
 			}
 		}
 		__syncthreads();
+
 		for (uint32_t rr = 0u; rr < 8u; rr++) {
 			const uint32_t row_loc = wave * 8u + rr;
 			const uint32_t row     = pass * 32u + row_loc;
-			if (row >= rows_valid) /* wave-uniform */
-				continue;
+			if (row >= rows_valid)
+				break;
 			float v[NOP][4];
 #pragma unroll
 			for (uint32_t o = 0u; o < NOP; o++) {
@@ -470,26 +684,25 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 }
 
 /* -------------------------------------------------------------------------- */
-/* 1. matmul_exl3_gemv: decode / scalar path                                  */
-/*    Grid: (N_pad / 128, n_tokens, 1), Block: (128, 1, 1)                    */
+/* Templated kernel implementations                                           */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gemv(
-	const float   *X,
-	const uint8_t *trellis,
-	const uint8_t *suh,
-	const uint8_t *svh,
-	const float   *bias,
-	float         *Y,
-	uint32_t       n_tokens,
-	uint32_t       K,
-	uint32_t       R,
-	uint32_t       n_pad,
-	uint32_t       halves,
-	uint32_t       codebook,
-	uint32_t       suh_dtype,
-	uint32_t       svh_dtype,
-	uint32_t       has_bias)
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void matmul_exl3_gemv_impl(const float   *X,
+						      const uint8_t *trellis,
+						      const uint8_t *suh,
+						      const uint8_t *svh,
+						      const float   *bias,
+						      float         *Y,
+						      uint32_t       n_tokens,
+						      uint32_t       K,
+						      uint32_t       R,
+						      uint32_t       n_pad,
+						      uint32_t       halves,
+						      uint32_t       codebook,
+						      uint32_t       suh_dtype,
+						      uint32_t       svh_dtype,
+						      uint32_t       has_bias)
 {
 	__shared__ float sh_z[EXL3_HAD];
 
@@ -499,12 +712,13 @@ extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gemv(
 	if (n0 >= n_pad || t >= n_tokens)
 		return;
 
-	const Exl3Op op[1] = {exl3_make_op(trellis, suh, svh, 0ull, 0ull, 0ull, 0ull, n_pad, halves,
-					   codebook, suh_dtype, svh_dtype, 0u, 0u)};
-	float z[1];
-	exl3_gemv_block<1u>(X + static_cast<uint64_t>(t) * K, op, K, n0, z, tid);
+	const Exl3Op op[1] = {exl3_make_op(trellis, suh, svh, 0ull, 0ull, 0ull, 0ull, n_pad,
+					   (HALVES != 0u) ? HALVES : halves,
+					   (CB < EXL3_CB_GENERIC) ? CB : codebook,
+					   suh_dtype, svh_dtype, 0u, 0u)};
+	float *dst[1] = {sh_z};
+	exl3_gemv_block_range<1u, HALVES, CB>(X + static_cast<uint64_t>(t) * K, op, 0u, K, n0, dst, tid);
 
-	sh_z[tid] = z[0];
 	exl3_fwht_128_lds(sh_z, tid);
 	const uint32_t col = n0 + tid;
 	if (col < R) {
@@ -515,27 +729,56 @@ extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gemv(
 	}
 }
 
-/* -------------------------------------------------------------------------- */
-/* 2. matmul_exl3_wmma: 64 x 128 matrix-core prefill GEMM                     */
-/*    Grid: (N_pad / 128, ceil(n_tokens / 64), 1), Block: (128, 1, 1)         */
-/* -------------------------------------------------------------------------- */
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void matmul_exl3_gemv_splitk_impl(const float   *X,
+							     const uint8_t *trellis,
+							     const uint8_t *suh,
+							     float         *partial,
+							     uint32_t       n_tokens,
+							     uint32_t       K,
+							     uint32_t       n_pad,
+							     uint32_t       halves,
+							     uint32_t       codebook,
+							     uint32_t       suh_dtype,
+							     uint32_t       split_k)
+{
+	const uint32_t n0  = blockIdx.x * EXL3_HAD;
+	const uint32_t t   = blockIdx.y;
+	const uint32_t sk  = blockIdx.z;
+	const uint32_t tid = threadIdx.x;
+	if (n0 >= n_pad || t >= n_tokens || sk >= split_k)
+		return;
 
-extern "C" __global__ __launch_bounds__(128) void matmul_exl3_wmma(
-	const float   *X,
-	const uint8_t *trellis,
-	const uint8_t *suh,
-	const uint8_t *svh,
-	const float   *bias,
-	float         *Y,
-	uint32_t       n_tokens,
-	uint32_t       K,
-	uint32_t       R,
-	uint32_t       n_pad,
-	uint32_t       halves,
-	uint32_t       codebook,
-	uint32_t       suh_dtype,
-	uint32_t       svh_dtype,
-	uint32_t       has_bias)
+	const uint32_t k_chunks = K >> 7;
+	const uint32_t c_begin  = (sk * k_chunks) / split_k;
+	const uint32_t c_end    = ((sk + 1u) * k_chunks) / split_k;
+
+	const Exl3Op op[1] = {exl3_make_op(trellis, suh, nullptr, 0ull, 0ull, 0ull, 0ull, n_pad,
+					   (HALVES != 0u) ? HALVES : halves,
+					   (CB < EXL3_CB_GENERIC) ? CB : codebook,
+					   suh_dtype, PLANE_F32, 0u, 0u)};
+	float *out_p = partial + (static_cast<uint64_t>(t) * split_k + sk) * n_pad + n0;
+	float *dst[1] = {out_p};
+	exl3_gemv_block_range<1u, HALVES, CB>(X + static_cast<uint64_t>(t) * K, op,
+					      c_begin * EXL3_HAD, c_end * EXL3_HAD, n0, dst, tid);
+}
+
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void matmul_exl3_wmma_impl(const float   *X,
+						      const uint8_t *trellis,
+						      const uint8_t *suh,
+						      const uint8_t *svh,
+						      const float   *bias,
+						      float         *Y,
+						      uint32_t       n_tokens,
+						      uint32_t       K,
+						      uint32_t       R,
+						      uint32_t       n_pad,
+						      uint32_t       halves,
+						      uint32_t       codebook,
+						      uint32_t       suh_dtype,
+						      uint32_t       svh_dtype,
+						      uint32_t       has_bias)
 {
 	const uint32_t n0 = blockIdx.x * EXL3_HAD;
 	const uint32_t m0 = blockIdx.y * WMMA_BM;
@@ -543,53 +786,50 @@ extern "C" __global__ __launch_bounds__(128) void matmul_exl3_wmma(
 		return;
 	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
 
-	const Exl3Op op[1] = {exl3_make_op(trellis, suh, svh, 0ull, 0ull, 0ull, 0ull, n_pad, halves,
-					   codebook, suh_dtype, svh_dtype, 0u, 0u)};
-	exl3_wmma_block<1u>(X + static_cast<uint64_t>(m0) * K, rows_valid, K, op, n0, R,
-			    [&](uint32_t row, uint32_t col, const float (&y)[1]) {
-				    const float bv = (has_bias != 0u) ? bias[col] : 0.0f;
-				    Y[static_cast<uint64_t>(m0 + row) * R + col] = y[0] + bv;
-			    });
+	const Exl3Op op[1] = {exl3_make_op(trellis, suh, svh, 0ull, 0ull, 0ull, 0ull, n_pad,
+					   (HALVES != 0u) ? HALVES : halves,
+					   (CB < EXL3_CB_GENERIC) ? CB : codebook,
+					   suh_dtype, svh_dtype, 0u, 0u)};
+	exl3_wmma_block<1u, HALVES, CB>(X + static_cast<uint64_t>(m0) * K, rows_valid, K, op, n0, R,
+					[&](uint32_t row, uint32_t col, const float (&y)[1]) {
+						const float bv = (has_bias != 0u) ? bias[col] : 0.0f;
+						Y[static_cast<uint64_t>(m0 + row) * R + col] = y[0] + bv;
+					});
 }
 
-/* -------------------------------------------------------------------------- */
-/* 3. moe_gate_up_swiglu_exl3: separate or 128-aligned fused gate + up        */
-/*    Grid: (ceil(d_ff_exp / 128), n_tokens * top_k, 1), Block: (128, 1, 1)   */
-/* -------------------------------------------------------------------------- */
-
-extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_exl3(
-	const float   *X,
-	const uint8_t *g_trellis,
-	const uint8_t *g_suh,
-	const uint8_t *g_svh,
-	const uint8_t *u_trellis,
-	const uint8_t *u_suh,
-	const uint8_t *u_svh,
-	const int32_t *expert_ids,
-	float         *moe_act,
-	uint32_t       n_tokens,
-	uint32_t       d_model,
-	uint32_t       d_ff_exp,
-	uint32_t       top_k,
-	uint32_t       exp_start,
-	uint32_t       exp_end,
-	uint32_t       fused_gate_up,
-	uint32_t       g_n_pad,
-	uint32_t       g_halves,
-	uint32_t       g_codebook,
-	uint32_t       g_suh_dtype,
-	uint32_t       g_svh_dtype,
-	uint32_t       u_n_pad,
-	uint32_t       u_halves,
-	uint32_t       u_codebook,
-	uint32_t       u_suh_dtype,
-	uint32_t       u_svh_dtype,
-	uint64_t       g_trellis_stride,
-	uint64_t       g_suh_stride,
-	uint64_t       g_svh_stride,
-	uint64_t       u_trellis_stride,
-	uint64_t       u_suh_stride,
-	uint64_t       u_svh_stride)
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void moe_gate_up_swiglu_exl3_impl(const float   *X,
+							     const uint8_t *g_trellis,
+							     const uint8_t *g_suh,
+							     const uint8_t *g_svh,
+							     const uint8_t *u_trellis,
+							     const uint8_t *u_suh,
+							     const uint8_t *u_svh,
+							     const int32_t *expert_ids,
+							     float         *moe_act,
+							     uint32_t       n_tokens,
+							     uint32_t       d_model,
+							     uint32_t       d_ff_exp,
+							     uint32_t       top_k,
+							     uint32_t       exp_start,
+							     uint32_t       exp_end,
+							     uint32_t       fused_gate_up,
+							     uint32_t       g_n_pad,
+							     uint32_t       g_halves,
+							     uint32_t       g_codebook,
+							     uint32_t       g_suh_dtype,
+							     uint32_t       g_svh_dtype,
+							     uint32_t       u_n_pad,
+							     uint32_t       u_halves,
+							     uint32_t       u_codebook,
+							     uint32_t       u_suh_dtype,
+							     uint32_t       u_svh_dtype,
+							     uint64_t       g_trellis_stride,
+							     uint64_t       g_suh_stride,
+							     uint64_t       g_svh_stride,
+							     uint64_t       u_trellis_stride,
+							     uint64_t       u_suh_stride,
+							     uint64_t       u_svh_stride)
 {
 	__shared__ float sh_z[2][EXL3_HAD];
 
@@ -610,16 +850,18 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_exl3(
 
 	const Exl3Op op[2] = {
 		exl3_make_op(g_trellis, g_suh, g_svh, le, g_trellis_stride, g_suh_stride, g_svh_stride, g_n_pad,
-			     g_halves, g_codebook, g_suh_dtype, g_svh_dtype, 0u, 0u),
+			     (HALVES != 0u) ? HALVES : g_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : g_codebook,
+			     g_suh_dtype, g_svh_dtype, 0u, 0u),
 		exl3_make_op(u_trellis, u_suh, u_svh, le, u_trellis_stride, u_suh_stride, u_svh_stride, u_n_pad,
-			     u_halves, u_codebook, u_suh_dtype, u_svh_dtype, u_nt_off, u_colo)};
-	float z[2];
-	exl3_gemv_block<2u>(X + static_cast<uint64_t>(t) * d_model, op, d_model, n0, z, tid);
+			     (HALVES != 0u) ? HALVES : u_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : u_codebook,
+			     u_suh_dtype, u_svh_dtype, u_nt_off, u_colo)};
+	float *dst[2] = {sh_z[0], sh_z[1]};
+	exl3_gemv_block_range<2u, HALVES, CB>(X + static_cast<uint64_t>(t) * d_model, op,
+					      0u, d_model, n0, dst, tid);
 
-	sh_z[0][tid] = z[0];
-	sh_z[1][tid] = z[1];
-	exl3_fwht_128_lds(sh_z[0], tid);
-	exl3_fwht_128_lds(sh_z[1], tid);
+	exl3_fwht_128_lds_pair(sh_z[0], sh_z[1], tid);
 	const uint32_t col = n0 + tid;
 	if (col < d_ff_exp) {
 		const float g = sh_z[0][tid] * read_plane_scalar_f32(op[0].svh, op[0].svh_dtype, op[0].col_off + col);
@@ -628,10 +870,156 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_exl3(
 	}
 }
 
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void moe_down_exl3_partial_impl(const float   *moe_act,
+							   const uint8_t *d_trellis,
+							   const uint8_t *d_suh,
+							   const int32_t *expert_ids,
+							   float         *partial,
+							   uint32_t       n_tokens,
+							   uint32_t       d_ff_exp,
+							   uint32_t       top_k,
+							   uint32_t       exp_start,
+							   uint32_t       exp_end,
+							   uint32_t       n_pad,
+							   uint32_t       halves,
+							   uint32_t       codebook,
+							   uint32_t       suh_dtype,
+							   uint32_t       split_k,
+							   uint64_t       trellis_stride,
+							   uint64_t       suh_stride)
+{
+	const uint32_t n0  = blockIdx.x * EXL3_HAD;
+	const uint32_t tk  = blockIdx.y;
+	const uint32_t sk  = blockIdx.z;
+	const uint32_t tid = threadIdx.x;
+	if (n0 >= n_pad || tk >= n_tokens * top_k || sk >= split_k)
+		return;
+
+	const int32_t eid = expert_ids[tk];
+	if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
+		return;
+
+	const uint64_t le       = static_cast<uint64_t>(static_cast<uint32_t>(eid) - exp_start);
+	const uint32_t k_chunks = d_ff_exp >> 7;
+	const uint32_t c_begin  = (sk * k_chunks) / split_k;
+	const uint32_t c_end    = ((sk + 1u) * k_chunks) / split_k;
+
+	const Exl3Op op[1] = {exl3_make_op(d_trellis, d_suh, nullptr, le, trellis_stride, suh_stride, 0ull, n_pad,
+					   (HALVES != 0u) ? HALVES : halves,
+					   (CB < EXL3_CB_GENERIC) ? CB : codebook,
+					   suh_dtype, PLANE_F32, 0u, 0u)};
+	float *out_p  = partial + (static_cast<uint64_t>(tk) * split_k + sk) * n_pad + n0;
+	float *dst[1] = {out_p};
+	exl3_gemv_block_range<1u, HALVES, CB>(moe_act + static_cast<uint64_t>(tk) * d_ff_exp, op,
+					      c_begin * EXL3_HAD, c_end * EXL3_HAD, n0, dst, tid);
+}
+
 /* -------------------------------------------------------------------------- */
-/* 4. moe_down_weighted_reduce_exl3: down projection + weighted reduce        */
-/*    Grid: (ceil(d_model / 128), n_tokens, 1), Block: (128, 1, 1)            */
-/*    Loops over the top_k slots inside the workgroup: no atomics.            */
+/* Reduction kernels (1 wave32 per 128-column block: zero barriers, zero LDS) */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(32) void matmul_exl3_splitk_reduce(
+	const float   *partial,
+	const uint8_t *svh,
+	const float   *bias,
+	float         *Y,
+	uint32_t       n_tokens,
+	uint32_t       R,
+	uint32_t       n_pad,
+	uint32_t       svh_dtype,
+	uint32_t       has_bias,
+	uint32_t       split_k)
+{
+	const uint32_t n0   = blockIdx.x * EXL3_HAD;
+	const uint32_t t    = blockIdx.y;
+	const uint32_t lane = threadIdx.x;
+	if (n0 >= n_pad || t >= n_tokens)
+		return;
+
+	float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	for (uint32_t sk = 0u; sk < split_k; sk++) {
+		const float4 p = *reinterpret_cast<const float4 *>(
+			partial + (static_cast<uint64_t>(t) * split_k + sk) * n_pad + n0 + 4u * lane);
+		v[0] += p.x;
+		v[1] += p.y;
+		v[2] += p.z;
+		v[3] += p.w;
+	}
+	wave32_fwht_128(v);
+
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t col = n0 + 4u * lane + i;
+		if (col < R) {
+			float y = v[i] * read_plane_scalar_f32(svh, svh_dtype, col);
+			if (has_bias != 0u)
+				y += bias[col];
+			Y[static_cast<uint64_t>(t) * R + col] = y;
+		}
+	}
+}
+
+extern "C" __global__ __launch_bounds__(32) void moe_down_exl3_reduce(
+	const float   *partial,
+	const uint8_t *d_svh,
+	const int32_t *expert_ids,
+	const float   *expert_weights,
+	float         *out,
+	uint32_t       n_tokens,
+	uint32_t       d_model,
+	uint32_t       top_k,
+	uint32_t       exp_start,
+	uint32_t       exp_end,
+	uint32_t       n_pad,
+	uint32_t       svh_dtype,
+	uint32_t       split_k,
+	uint64_t       svh_stride)
+{
+	const uint32_t n0   = blockIdx.x * EXL3_HAD;
+	const uint32_t t    = blockIdx.y;
+	const uint32_t lane = threadIdx.x;
+	if (n0 >= d_model || t >= n_tokens)
+		return;
+
+	float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	for (uint32_t s = 0u; s < top_k; s++) {
+		const uint64_t tk  = static_cast<uint64_t>(t) * top_k + s;
+		const int32_t  eid = expert_ids[tk];
+		if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
+			continue;
+		const uint64_t le = static_cast<uint64_t>(static_cast<uint32_t>(eid) - exp_start);
+
+		float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+		for (uint32_t sk = 0u; sk < split_k; sk++) {
+			const float4 p = *reinterpret_cast<const float4 *>(
+				partial + (tk * split_k + sk) * n_pad + n0 + 4u * lane);
+			v[0] += p.x;
+			v[1] += p.y;
+			v[2] += p.z;
+			v[3] += p.w;
+		}
+		wave32_fwht_128(v);
+
+		const uint8_t *svh_e = d_svh + le * svh_stride;
+		const float    w     = expert_weights[tk];
+#pragma unroll
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t col = n0 + 4u * lane + i;
+			const float    yv  = v[i] * read_plane_scalar_f32(svh_e, svh_dtype, col);
+			acc[i]             = fmaf(yv, w, acc[i]);
+		}
+	}
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t col = n0 + 4u * lane + i;
+		if (col < d_model)
+			out[static_cast<uint64_t>(t) * d_model + col] = acc[i];
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* Single-pass MoE down fallback & grouped MoE WMMA kernels                   */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_exl3(
@@ -671,16 +1059,16 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_exl3(
 		const uint64_t tk  = static_cast<uint64_t>(t) * top_k + s;
 		const int32_t  eid = expert_ids[tk];
 		if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
-			continue; /* block-uniform */
+			continue;
 		const uint64_t le = static_cast<uint64_t>(static_cast<uint32_t>(eid) - exp_start);
 
 		const Exl3Op op[1] = {exl3_make_op(d_trellis, d_suh, d_svh, le, trellis_stride, suh_stride,
 						   svh_stride, n_pad, halves, codebook, suh_dtype, svh_dtype, 0u,
 						   0u)};
-		float z[1];
-		exl3_gemv_block<1u>(moe_act + tk * d_ff_exp, op, d_ff_exp, n0, z, tid);
+		float *dst[1] = {sh_z};
+		exl3_gemv_block_range<1u, 0u, EXL3_CB_GENERIC>(moe_act + tk * d_ff_exp, op, 0u, d_ff_exp, n0, dst,
+							       tid);
 
-		sh_z[tid] = z[0];
 		exl3_fwht_128_lds(sh_z, tid);
 		const float y = sh_z[tid] * read_plane_scalar_f32(op[0].svh, svh_dtype, col);
 		acc           = fmaf(y, expert_weights[tk], acc);
@@ -688,11 +1076,6 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_weighted_reduce_exl3(
 	if (col < d_model)
 		out[static_cast<uint64_t>(t) * d_model + col] = acc;
 }
-
-/* -------------------------------------------------------------------------- */
-/* 5. moe_grouped_gate_up_swiglu_exl3_wmma: token-grouped gate + up + SwiGLU  */
-/*    Grid: (ceil(d_ff_exp / 128), max_tiles, 1), Block: (128, 1, 1)          */
-/* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_exl3_wmma(
 	const float      *sorted_x,
@@ -742,16 +1125,12 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_gate_up_swiglu_exl
 		exl3_make_op(u_trellis, u_suh, u_svh, le, u_trellis_stride, u_suh_stride, u_svh_stride, u_n_pad,
 			     u_halves, u_codebook, u_suh_dtype, u_svh_dtype, u_nt_off, u_colo)};
 	float *const act = sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp;
-	exl3_wmma_block<2u>(sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model, op, n0,
-			    d_ff_exp, [&](uint32_t row, uint32_t col, const float (&y)[2]) {
-				    act[static_cast<uint64_t>(row) * d_ff_exp + col] = silu_f32(y[0]) * y[1];
-			    });
+	exl3_wmma_block<2u, 0u, EXL3_CB_GENERIC>(
+		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model, op, n0, d_ff_exp,
+		[&](uint32_t row, uint32_t col, const float (&y)[2]) {
+			act[static_cast<uint64_t>(row) * d_ff_exp + col] = silu_f32(y[0]) * y[1];
+		});
 }
-
-/* -------------------------------------------------------------------------- */
-/* 6. moe_grouped_down_exl3_wmma: token-grouped down projection               */
-/*    Grid: (ceil(d_model / 128), max_tiles, 1), Block: (128, 1, 1)           */
-/* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma(
 	const float      *sorted_act,
@@ -783,10 +1162,80 @@ extern "C" __global__ __launch_bounds__(128) void moe_grouped_down_exl3_wmma(
 					   trellis_stride, suh_stride, svh_stride, n_pad, halves, codebook,
 					   suh_dtype, svh_dtype, 0u, 0u)};
 	float *const out = sorted_out + static_cast<uint64_t>(tile.m_start) * d_model;
-	exl3_wmma_block<1u>(sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp, op, n0,
-			    d_model, [&](uint32_t row, uint32_t col, const float (&y)[1]) {
-				    out[static_cast<uint64_t>(row) * d_model + col] = y[0];
-			    });
+	exl3_wmma_block<1u, 0u, EXL3_CB_GENERIC>(
+		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp, op, n0, d_model,
+		[&](uint32_t row, uint32_t col, const float (&y)[1]) {
+			out[static_cast<uint64_t>(row) * d_model + col] = y[0];
+		});
 }
+
+/* -------------------------------------------------------------------------- */
+/* Generic + hot-combo specialized entry points                               */
+/* -------------------------------------------------------------------------- */
+
+#define DEFINE_EXL3_KERNEL_FAMILY(SFX, H, CB)                                                                 \
+extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gemv##SFX(                                      \
+	const float *X, const uint8_t *trellis, const uint8_t *suh, const uint8_t *svh, const float *bias,    \
+	float *Y, uint32_t n_tokens, uint32_t K, uint32_t R, uint32_t n_pad, uint32_t halves,                 \
+	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint32_t has_bias)                         \
+{                                                                                                             \
+	matmul_exl3_gemv_impl<H, CB>(X, trellis, suh, svh, bias, Y, n_tokens, K, R, n_pad, halves, codebook,  \
+				     suh_dtype, svh_dtype, has_bias);                                         \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gemv_splitk##SFX(                               \
+	const float *X, const uint8_t *trellis, const uint8_t *suh, float *partial, uint32_t n_tokens,        \
+	uint32_t K, uint32_t n_pad, uint32_t halves, uint32_t codebook, uint32_t suh_dtype, uint32_t split_k) \
+{                                                                                                             \
+	matmul_exl3_gemv_splitk_impl<H, CB>(X, trellis, suh, partial, n_tokens, K, n_pad, halves, codebook,   \
+					    suh_dtype, split_k);                                              \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void matmul_exl3_wmma##SFX(                                      \
+	const float *X, const uint8_t *trellis, const uint8_t *suh, const uint8_t *svh, const float *bias,    \
+	float *Y, uint32_t n_tokens, uint32_t K, uint32_t R, uint32_t n_pad, uint32_t halves,                 \
+	uint32_t codebook, uint32_t suh_dtype, uint32_t svh_dtype, uint32_t has_bias)                         \
+{                                                                                                             \
+	matmul_exl3_wmma_impl<H, CB>(X, trellis, suh, svh, bias, Y, n_tokens, K, R, n_pad, halves, codebook,  \
+				     suh_dtype, svh_dtype, has_bias);                                         \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_exl3##SFX(                               \
+	const float *X, const uint8_t *g_trellis, const uint8_t *g_suh, const uint8_t *g_svh,                 \
+	const uint8_t *u_trellis, const uint8_t *u_suh, const uint8_t *u_svh, const int32_t *expert_ids,      \
+	float *moe_act, uint32_t n_tokens, uint32_t d_model, uint32_t d_ff_exp, uint32_t top_k,               \
+	uint32_t exp_start, uint32_t exp_end, uint32_t fused_gate_up, uint32_t g_n_pad, uint32_t g_halves,    \
+	uint32_t g_codebook, uint32_t g_suh_dtype, uint32_t g_svh_dtype, uint32_t u_n_pad, uint32_t u_halves, \
+	uint32_t u_codebook, uint32_t u_suh_dtype, uint32_t u_svh_dtype, uint64_t g_trellis_stride,           \
+	uint64_t g_suh_stride, uint64_t g_svh_stride, uint64_t u_trellis_stride, uint64_t u_suh_stride,       \
+	uint64_t u_svh_stride)                                                                                \
+{                                                                                                             \
+	moe_gate_up_swiglu_exl3_impl<H, CB>(X, g_trellis, g_suh, g_svh, u_trellis, u_suh, u_svh, expert_ids,  \
+					    moe_act, n_tokens, d_model, d_ff_exp, top_k, exp_start, exp_end,  \
+					    fused_gate_up, g_n_pad, g_halves, g_codebook, g_suh_dtype,        \
+					    g_svh_dtype, u_n_pad, u_halves, u_codebook, u_suh_dtype,          \
+					    u_svh_dtype, g_trellis_stride, g_suh_stride, g_svh_stride,        \
+					    u_trellis_stride, u_suh_stride, u_svh_stride);                    \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void moe_down_exl3_partial##SFX(                                 \
+	const float *moe_act, const uint8_t *d_trellis, const uint8_t *d_suh, const int32_t *expert_ids,      \
+	float *partial, uint32_t n_tokens, uint32_t d_ff_exp, uint32_t top_k, uint32_t exp_start,             \
+	uint32_t exp_end, uint32_t n_pad, uint32_t halves, uint32_t codebook, uint32_t suh_dtype,             \
+	uint32_t split_k, uint64_t trellis_stride, uint64_t suh_stride)                                       \
+{                                                                                                             \
+	moe_down_exl3_partial_impl<H, CB>(moe_act, d_trellis, d_suh, expert_ids, partial, n_tokens, d_ff_exp, \
+					  top_k, exp_start, exp_end, n_pad, halves, codebook, suh_dtype,      \
+					  split_k, trellis_stride, suh_stride);                               \
+}
+
+/* Generic runtime-parameterized fallback + 4 hot production (halves, codebook) combos */
+DEFINE_EXL3_KERNEL_FAMILY(,         0u, EXL3_CB_GENERIC)
+DEFINE_EXL3_KERNEL_FAMILY(_h8_mcg,  8u, EXL3_CB_MCG)
+DEFINE_EXL3_KERNEL_FAMILY(_h6_mcg,  6u, EXL3_CB_MCG)
+DEFINE_EXL3_KERNEL_FAMILY(_h5_mul1, 5u, EXL3_CB_MUL1)
+DEFINE_EXL3_KERNEL_FAMILY(_h4_mcg,  4u, EXL3_CB_MCG)
+
+#undef DEFINE_EXL3_KERNEL_FAMILY
 
 #endif /* CINDER_QUANT_EXL3_HIP */

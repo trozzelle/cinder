@@ -5,11 +5,11 @@
  * OpaqueBlob, [1] = suh InputVec, [2] = svh OutputVec / Tiled2D(128, 1) when N_pad > R).
  *
  * Every kernel owns 128 output columns per workgroup (one Hadamard block), so grids are sized by
- * N_pad / 128. Matrix products take the GEMV kernel for decode shapes (n_tokens < kWmmaMinTokens)
- * or MatmulPath::Scalar and the 64 x 128 RDNA 4 WMMA kernel otherwise; the per-token MoE kernels
- * serve decode, the token-grouped WMMA kernels serve prefill. Embedding lookups stay GgmlBlock and
- * are rejected here. Weight bundles are validated with the same exl3_validate_bundle the CPU oracle
- * and the model loader use.
+ * N_pad / 128. Decode shapes route to coalesced wave32 dq8 GEMV (with deterministic 2-pass Split-K
+ * when bounded device scratch is available and the base grid under-fills R9700's 64 CUs), and MoE
+ * decode down routes to top_k-parallel + Split-K partial/reduce passes when scratch fits (falling
+ * back cleanly to single-pass when scratch is absent or exceeded). Hot production (halves, codebook)
+ * combinations dispatch to compile-time specialized kernels; all 27 valid combinations are supported.
  */
 
 #include "hip_quant_exl3.h"
@@ -19,14 +19,21 @@
 #include <cerrno>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace cinder {
 namespace {
 
 /* Output columns per workgroup (== Hadamard block), token rows per WMMA workgroup (WMMA_BM), threads */
-constexpr uint32_t kExl3Cols     = kExl3HadamardDim;
-constexpr uint32_t kExl3WmmaRows = 64u;
-constexpr uint32_t kExl3Threads  = 128u;
+constexpr uint32_t kExl3Cols          = kExl3HadamardDim;
+constexpr uint32_t kExl3WmmaRows      = 64u;
+constexpr uint32_t kExl3Threads       = 128u;
+constexpr uint32_t kExl3ReduceThreads = 32u;
+
+/* Target >= 256 workgroups (4 WGs/CU across R9700's 64 CUs) for Split-K decode concurrency. */
+constexpr uint32_t kExl3TargetWgs      = 256u;
+constexpr uint32_t kExl3MaxSplitK      = 16u;
+constexpr size_t   kExl3HipScratchBytes = 4u * 1024u * 1024u; /* 4 MiB = 1,048,576 FP32 partials */
 
 /* Everything a kernel needs to know about one validated EXL3 matrix / expert stack. */
 struct Exl3Geom {
@@ -48,6 +55,66 @@ unsigned int exl3_blocks(uint32_t n)
 unsigned int exl3_wmma_row_tiles(uint32_t n_tokens)
 {
 	return (n_tokens + kExl3WmmaRows - 1u) / kExl3WmmaRows;
+}
+
+/* Map hot production (halves, codebook) pairs to Exl3HipState::spec[] index, or -1 for generic. */
+int exl3_hot_combo_index(uint32_t halves, uint32_t codebook)
+{
+	if (halves == 8u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
+		return 0;
+	if (halves == 6u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
+		return 1;
+	if (halves == 5u && codebook == static_cast<uint32_t>(Exl3Codebook::Mul1))
+		return 2;
+	if (halves == 4u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
+		return 3;
+	return -1;
+}
+
+/* Safe byte-size check for a single split slice: n_rows * n_pad * sizeof(float). Returns 0 on overflow. */
+uint64_t exl3_per_split_bytes(uint32_t n_rows, uint32_t n_pad)
+{
+	const uint64_t elems = static_cast<uint64_t>(n_rows) * static_cast<uint64_t>(n_pad);
+	if (elems == 0u || elems > std::numeric_limits<uint64_t>::max() / sizeof(float))
+		return 0u;
+	return elems * sizeof(float);
+}
+
+/*
+ * Choose deterministic Split-K factor for decode GEMV / MoE down partials.
+ * Returns 1 when scratch is unavailable, too small for >= 2 splits, or base grid already fills R9700.
+ */
+uint32_t exl3_pick_split_k(uint32_t n_blocks,
+			   uint32_t n_rows,
+			   uint32_t K,
+			   uint32_t n_pad,
+			   size_t   scratch_bytes)
+{
+	if (scratch_bytes == 0u || K < 2u * kExl3Cols || n_blocks == 0u || n_rows == 0u)
+		return 1u;
+	const uint32_t k_chunks  = K / kExl3Cols;
+	const uint64_t per_split = exl3_per_split_bytes(n_rows, n_pad);
+	if (per_split == 0u || per_split > static_cast<uint64_t>(scratch_bytes))
+		return 1u;
+	const uint64_t max_sk = static_cast<uint64_t>(scratch_bytes) / per_split;
+	if (max_sk < 2u)
+		return 1u;
+
+	const uint64_t base_wgs = static_cast<uint64_t>(n_blocks) * static_cast<uint64_t>(n_rows);
+	if (base_wgs >= kExl3TargetWgs)
+		return 1u;
+
+	uint32_t sk = static_cast<uint32_t>((kExl3TargetWgs + base_wgs - 1u) / base_wgs);
+	if (sk > kExl3MaxSplitK)
+		sk = kExl3MaxSplitK;
+	if (sk > k_chunks)
+		sk = k_chunks;
+	/* Keep at least 2 Hadamard chunks (256 K) per split when K >= 512 to amortize launch/reduce */
+	if (k_chunks >= 4u && sk > k_chunks / 2u)
+		sk = k_chunks / 2u;
+	if (static_cast<uint64_t>(sk) > max_sk)
+		sk = static_cast<uint32_t>(max_sk);
+	return (sk >= 2u) ? sk : 1u;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -76,54 +143,122 @@ bool exl3_grouped_path_ok(const HipQuantLaunchCtx &lc)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Kernel table                                                               */
+/* Kernel table & scratch lifecycle                                           */
 /* -------------------------------------------------------------------------- */
+
+void exl3_hip_reset(void *state, const HipQuantDeviceOps *dev_ops)
+{
+	auto &st = *static_cast<Exl3HipState *>(state);
+	if (st.scratch_dev && dev_ops && dev_ops->free_dev)
+		dev_ops->free_dev(dev_ops->ctx, st.scratch_dev);
+	st = Exl3HipState{};
+}
 
 int exl3_hip_load_functions(void *state,
 			    void *loader_ctx,
 			    HipQuantGetFn get_fn,
-			    const HipQuantDeviceOps * /*dev_ops*/)
+			    const HipQuantDeviceOps *dev_ops)
 {
 	auto &st = *static_cast<Exl3HipState *>(state);
-	struct Spec {
+	struct BaseSpec {
 		const char *name;
 		hipFunction_t Exl3HipState::*slot;
 	};
-	static const Spec kSpecs[] = {
+	static const BaseSpec kBaseSpecs[] = {
 		{"matmul_exl3_gemv",                     &Exl3HipState::fn_gemv},
 		{"matmul_exl3_wmma",                     &Exl3HipState::fn_wmma},
 		{"moe_gate_up_swiglu_exl3",              &Exl3HipState::fn_moe_gu},
 		{"moe_down_weighted_reduce_exl3",        &Exl3HipState::fn_moe_down},
 		{"moe_grouped_gate_up_swiglu_exl3_wmma", &Exl3HipState::fn_moe_grouped_gu_wmma},
 		{"moe_grouped_down_exl3_wmma",           &Exl3HipState::fn_moe_grouped_down_wmma},
+		{"matmul_exl3_gemv_splitk",              &Exl3HipState::fn_gemv_splitk},
+		{"matmul_exl3_splitk_reduce",            &Exl3HipState::fn_splitk_reduce},
+		{"moe_down_exl3_partial",                &Exl3HipState::fn_moe_down_partial},
+		{"moe_down_exl3_reduce",                 &Exl3HipState::fn_moe_down_reduce},
+	};
+	struct HotSpec {
+		const char *gemv;
+		const char *gemv_splitk;
+		const char *wmma;
+		const char *moe_gu;
+		const char *moe_down_partial;
+	};
+	static const HotSpec kHotSpecs[kExl3HipHotCombos] = {
+		{
+			"matmul_exl3_gemv_h8_mcg",
+			"matmul_exl3_gemv_splitk_h8_mcg",
+			"matmul_exl3_wmma_h8_mcg",
+			"moe_gate_up_swiglu_exl3_h8_mcg",
+			"moe_down_exl3_partial_h8_mcg",
+		},
+		{
+			"matmul_exl3_gemv_h6_mcg",
+			"matmul_exl3_gemv_splitk_h6_mcg",
+			"matmul_exl3_wmma_h6_mcg",
+			"moe_gate_up_swiglu_exl3_h6_mcg",
+			"moe_down_exl3_partial_h6_mcg",
+		},
+		{
+			"matmul_exl3_gemv_h5_mul1",
+			"matmul_exl3_gemv_splitk_h5_mul1",
+			"matmul_exl3_wmma_h5_mul1",
+			"moe_gate_up_swiglu_exl3_h5_mul1",
+			"moe_down_exl3_partial_h5_mul1",
+		},
+		{
+			"matmul_exl3_gemv_h4_mcg",
+			"matmul_exl3_gemv_splitk_h4_mcg",
+			"matmul_exl3_wmma_h4_mcg",
+			"moe_gate_up_swiglu_exl3_h4_mcg",
+			"moe_down_exl3_partial_h4_mcg",
+		},
 	};
 
-	/* All six symbols or none: a partial load never leaves a half-populated table behind. */
+	/* All 30 symbols or none: a partial load never leaves a half-populated table behind. */
 	Exl3HipState loaded{};
-	for (const auto &sp : kSpecs) {
+	for (const auto &sp : kBaseSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
 		if (rc != 0) {
-			st = Exl3HipState{};
+			exl3_hip_reset(state, dev_ops);
 			return rc;
+		}
+	}
+	for (uint32_t i = 0u; i < kExl3HipHotCombos; i++) {
+		const HotSpec      &hs = kHotSpecs[i];
+		Exl3HipSpecKernels &sk = loaded.spec[i];
+		int rc = get_fn(loader_ctx, hs.gemv, sk.fn_gemv);
+		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.gemv_splitk, sk.fn_gemv_splitk);
+		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.wmma, sk.fn_wmma);
+		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.moe_gu, sk.fn_moe_gu);
+		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.moe_down_partial, sk.fn_moe_down_partial);
+		if (rc != 0) {
+			exl3_hip_reset(state, dev_ops);
+			return rc;
+		}
+	}
+
+	/* Release any previous scratch before allocating a fresh bounded scratch buffer. */
+	exl3_hip_reset(state, dev_ops);
+	if (dev_ops && dev_ops->alloc_upload && dev_ops->free_dev) {
+		std::vector<uint8_t> zeros(kExl3HipScratchBytes, 0u);
+		void                *scratch = nullptr;
+		if (dev_ops->alloc_upload(dev_ops->ctx, zeros.data(), zeros.size(), scratch) == 0 && scratch) {
+			loaded.scratch_dev   = scratch;
+			loaded.scratch_bytes = kExl3HipScratchBytes;
 		}
 	}
 	st = loaded;
 	return 0;
 }
 
-void exl3_hip_reset(void *state, const HipQuantDeviceOps * /*dev_ops*/)
-{
-	*static_cast<Exl3HipState *>(state) = Exl3HipState{};
-}
-
 /* -------------------------------------------------------------------------- */
-/* Weight validation (shared with the CPU oracle through exl3_validate_bundle)  */
+/* Bundle reconstruction & validation                                         */
 /* -------------------------------------------------------------------------- */
 
-/*
- * A HipWeight / HipExpertWeight is the uploaded image of a WeightBundle; rebuild the bundle (plane
- * extents are the uploaded spans) so one exl3_validate_bundle serves loader, CPU oracle and HIP.
- */
 template <typename W>
 WeightBundle exl3_bundle_common(const W &w)
 {
@@ -165,7 +300,7 @@ WeightBundle exl3_bundle_of_experts(const HipExpertWeight &w)
 	return wb;
 }
 
-/* Fill the kernel geometry of an already validated bundle. */
+/* Extract the kernel-facing geometry of an already validated bundle. */
 int exl3_fill_geom(const WeightBundle &wb, Exl3Geom &g)
 {
 	if (wb.format_meta[1] > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
@@ -260,7 +395,7 @@ int exl3_hip_launch_matmul(const void *state,
 		return -EINVAL;
 	const auto &st = *static_cast<const Exl3HipState *>(state);
 
-	Exl3Geom g;
+	Exl3Geom  g;
 	const int rc = exl3_check_matrix(w, g);
 	if (rc != 0)
 		return rc;
@@ -268,24 +403,55 @@ int exl3_hip_launch_matmul(const void *state,
 	const Exl3Route route = exl3_route_matmul(lc, n_tokens);
 	if (route == Exl3Route::Unsupported)
 		return -ENOTSUP;
+
+	const int          hot      = exl3_hot_combo_index(g.halves, g.codebook);
+	const unsigned int gx       = g.n_pad / kExl3Cols;
+	void              *trellis  = w.bufs[0];
+	void              *suh      = w.bufs[1];
+	void              *svh      = w.bufs[2];
+	void              *bias_p   = bias ? bias : lc.dummy_buf;
+	uint32_t           K        = w.K;
+	uint32_t           R        = w.R;
+	uint32_t           has_bias = bias ? 1u : 0u;
+
+	if (route == Exl3Route::Gemv && st.scratch_dev && st.fn_gemv_splitk && st.fn_splitk_reduce) {
+		uint32_t split_k = exl3_pick_split_k(gx, n_tokens, K, g.n_pad, st.scratch_bytes);
+		if (split_k >= 2u) {
+			hipFunction_t fn_sk = (hot >= 0 && st.spec[hot].fn_gemv_splitk)
+						      ? st.spec[hot].fn_gemv_splitk
+						      : st.fn_gemv_splitk;
+			void *partial = st.scratch_dev;
+			void *p1[]    = {
+				&x, &trellis, &suh, &partial,
+				&n_tokens, &K, &g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &split_k
+			};
+			const int rc1 = lc.launch_kernel(lc.ctx, fn_sk, gx, n_tokens, split_k,
+							 kExl3Threads, 1u, 1u, 0u, p1);
+			if (rc1 != 0)
+				return rc1;
+
+			void *p2[] = {
+				&partial, &svh, &bias_p, &y,
+				&n_tokens, &R, &g.n_pad, &g.svh_dtype, &has_bias, &split_k
+			};
+			return lc.launch_kernel(lc.ctx, st.fn_splitk_reduce, gx, n_tokens, 1u,
+						kExl3ReduceThreads, 1u, 1u, 0u, p2);
+		}
+	}
+
 	const bool    use_wmma = (route == Exl3Route::Wmma);
-	hipFunction_t fn       = use_wmma ? st.fn_wmma : st.fn_gemv;
+	hipFunction_t fn       = nullptr;
+	if (use_wmma)
+		fn = (hot >= 0 && st.spec[hot].fn_wmma) ? st.spec[hot].fn_wmma : st.fn_wmma;
+	else
+		fn = (hot >= 0 && st.spec[hot].fn_gemv) ? st.spec[hot].fn_gemv : st.fn_gemv;
 	if (!fn)
 		return -EINVAL;
-
-	void    *trellis  = w.bufs[0];
-	void    *suh      = w.bufs[1];
-	void    *svh      = w.bufs[2];
-	void    *bias_p   = bias ? bias : lc.dummy_buf;
-	uint32_t K        = w.K;
-	uint32_t R        = w.R;
-	uint32_t has_bias = bias ? 1u : 0u;
 
 	void *params[] = {
 		&x, &trellis, &suh, &svh, &bias_p, &y,
 		&n_tokens, &K, &R, &g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype, &has_bias
 	};
-	const unsigned int gx = g.n_pad / kExl3Cols;
 	const unsigned int gy = use_wmma ? exl3_wmma_row_tiles(n_tokens) : n_tokens;
 	return lc.launch_kernel(lc.ctx, fn, gx, gy, 1u, kExl3Threads, 1u, 1u, 0u, params);
 }
@@ -331,6 +497,11 @@ int exl3_hip_launch_moe_gate_up(const void *state,
 	if (!exl3_local_range_ok(gate, exp_start, exp_end) || !exl3_local_range_ok(u_ref, exp_start, exp_end))
 		return -EINVAL;
 
+	int hot = -1;
+	if (gg.halves == ug.halves && gg.codebook == ug.codebook)
+		hot = exl3_hot_combo_index(gg.halves, gg.codebook);
+	hipFunction_t fn = (hot >= 0 && st.spec[hot].fn_moe_gu) ? st.spec[hot].fn_moe_gu : st.fn_moe_gu;
+
 	void    *g_trellis = gate.bufs[0];
 	void    *g_suh     = gate.bufs[1];
 	void    *g_svh     = gate.bufs[2];
@@ -347,7 +518,7 @@ int exl3_hip_launch_moe_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, st.fn_moe_gu, exl3_blocks(d_ff_exp), n_tokens * top_k, 1u,
+	return lc.launch_kernel(lc.ctx, fn, exl3_blocks(d_ff_exp), n_tokens * top_k, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 
@@ -383,9 +554,42 @@ int exl3_hip_launch_moe_down(const void *state,
 	if (!exl3_local_range_ok(down, exp_start, exp_end))
 		return -EINVAL;
 
-	void *d_trellis = down.bufs[0];
-	void *d_suh     = down.bufs[1];
-	void *d_svh     = down.bufs[2];
+	void              *d_trellis = down.bufs[0];
+	void              *d_suh     = down.bufs[1];
+	void              *d_svh     = down.bufs[2];
+	const unsigned int gx        = exl3_blocks(d_model);
+
+	/* top_k-parallel + Split-K two-pass MoE down whenever top_k >= 2 and bounded scratch fits. */
+	if (top_k >= 2u && st.scratch_dev && st.fn_moe_down_partial && st.fn_moe_down_reduce) {
+		const uint32_t total_slots = n_tokens * top_k;
+		const uint64_t per_split   = exl3_per_split_bytes(total_slots, g.n_pad);
+		if (per_split != 0u && per_split <= static_cast<uint64_t>(st.scratch_bytes)) {
+			uint32_t split_k = exl3_pick_split_k(gx, total_slots, d_ff_exp, g.n_pad, st.scratch_bytes);
+			const int     hot = exl3_hot_combo_index(g.halves, g.codebook);
+			hipFunction_t fn_part = (hot >= 0 && st.spec[hot].fn_moe_down_partial)
+							? st.spec[hot].fn_moe_down_partial
+							: st.fn_moe_down_partial;
+			void *partial = st.scratch_dev;
+			void *p1[]    = {
+				&moe_act, &d_trellis, &d_suh, &expert_ids, &partial,
+				&n_tokens, &d_ff_exp, &top_k, &exp_start, &exp_end,
+				&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &split_k,
+				&g.trellis_stride, &g.suh_stride
+			};
+			const int rc1 = lc.launch_kernel(lc.ctx, fn_part, gx, total_slots, split_k,
+							 kExl3Threads, 1u, 1u, 0u, p1);
+			if (rc1 != 0)
+				return rc1;
+
+			void *p2[] = {
+				&partial, &d_svh, &expert_ids, &expert_weights, &out,
+				&n_tokens, &d_model, &top_k, &exp_start, &exp_end,
+				&g.n_pad, &g.svh_dtype, &split_k, &g.svh_stride
+			};
+			return lc.launch_kernel(lc.ctx, st.fn_moe_down_reduce, gx, n_tokens, 1u,
+						kExl3ReduceThreads, 1u, 1u, 0u, p2);
+		}
+	}
 
 	void *params[] = {
 		&moe_act, &d_trellis, &d_suh, &d_svh, &expert_ids, &expert_weights, &out,
@@ -393,7 +597,7 @@ int exl3_hip_launch_moe_down(const void *state,
 		&g.n_pad, &g.halves, &g.codebook, &g.suh_dtype, &g.svh_dtype,
 		&g.trellis_stride, &g.suh_stride, &g.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, st.fn_moe_down, exl3_blocks(d_model), n_tokens, 1u,
+	return lc.launch_kernel(lc.ctx, st.fn_moe_down, gx, n_tokens, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 

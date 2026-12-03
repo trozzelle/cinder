@@ -711,6 +711,17 @@ __device__ __forceinline__ void fp8_wmma_fold_block(f32x8 (&c_total)[2][2],
 	}
 }
 
+/* Shared activation staging buffer: 4 sub-tiles for the single-pass block_k == 128 fast path,
+ * or 1 sub-tile + reduction/inv scratch for general block_k != 128. */
+union Fp8WmmaActLds {
+	uint8_t a4[4][WMMA_BM * WMMA_LDS];
+	struct {
+		uint8_t a1[WMMA_BM * WMMA_LDS];
+		float   part[WMMA_THREADS];
+		float   inv[WMMA_BM];
+	} gen;
+};
+
 __device__ __forceinline__ void matmul_fp8_wmma_fp8_impl(const float   *X,
 							 const uint8_t *W,
 							 const uint8_t *scales,
@@ -728,11 +739,9 @@ __device__ __forceinline__ void matmul_fp8_wmma_fp8_impl(const float   *X,
 							 uint32_t       tile_row_phase,
 							 uint32_t       has_bias)
 {
-	__shared__ uint8_t sh_A8[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ uint8_t sh_B8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ float   sh_part[WMMA_THREADS];
-	__shared__ float   sh_sx[WMMA_BM];
-	__shared__ float   sh_inv[WMMA_BM];
+	__shared__ Fp8WmmaActLds sh_act __attribute__((aligned(16)));
+	__shared__ uint8_t       sh_B8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ float         sh_sx[WMMA_BM];
 
 	const uint32_t n0 = blockIdx.x * WMMA_BN;
 	const uint32_t m0 = blockIdx.y * WMMA_BM;
@@ -761,20 +770,44 @@ __device__ __forceinline__ void matmul_fp8_wmma_fp8_impl(const float   *X,
 		fp8_wmma_col_scales(sw, scales, scale_dtype, scale_layout, 0u, scale_row_elems, tile_r,
 				    tile_row_phase, 0u, n0, R, wave, lane);
 
-	for (uint32_t kb0 = 0u; kb0 < K; kb0 += block_k) {
-		const uint32_t kb1 = (K - kb0 < block_k) ? K : (kb0 + block_k);
-		fp8_wmma_block_scales(sh_part, sh_sx, sh_inv, Xt, rows_valid, kb0, kb1, K, tid);
-		if (tiled)
-			fp8_wmma_col_scales(sw, scales, scale_dtype, scale_layout, kb0 / tile_k,
-					    scale_row_elems, tile_r, tile_row_phase, 0u, n0, R, wave, lane);
-		for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
-			hip_wmma_pack_a_tile_fp8(sh_A8, Xt, sh_inv, rows_valid, k0, kb1, K, tid);
-			fp8_wmma_load_b_tile_fp8(sh_B8, W, w_row_bytes, 0u, n0, R, k0, kb1, tid);
-			__syncthreads();
-			hip_wmma_kstep_fp8(sh_A8, sh_B8, c_blk, wave, lane);
-			__syncthreads();
+	if (block_k == 128u) {
+		for (uint32_t kb0 = 0u; kb0 < K; kb0 += 128u) {
+			const uint32_t kb1 = (K - kb0 < 128u) ? K : (kb0 + 128u);
+			hip_wmma_stage_a_block128_fp8(sh_act.a4, sh_sx, Xt, rows_valid, kb0, kb1, K, wave, lane);
+			if (tiled)
+				fp8_wmma_col_scales(sw, scales, scale_dtype, scale_layout, kb0 / tile_k,
+						    scale_row_elems, tile_r, tile_row_phase, 0u, n0, R, wave, lane);
+			const uint32_t n_steps = (kb1 - kb0 + WMMA_BK - 1u) / WMMA_BK;
+			for (uint32_t s = 0u; s < n_steps; s++) {
+				const uint32_t k0 = kb0 + s * WMMA_BK;
+				fp8_wmma_load_b_tile_fp8(sh_B8, W, w_row_bytes, 0u, n0, R, k0, kb1, tid);
+				__syncthreads();
+				hip_wmma_kstep_fp8(sh_act.a4[s], sh_B8, c_blk, wave, lane);
+				if (s + 1u < n_steps)
+					__syncthreads();
+			}
+			fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+			if (kb1 < K)
+				__syncthreads();
 		}
-		fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+	} else {
+		for (uint32_t kb0 = 0u; kb0 < K; kb0 += block_k) {
+			const uint32_t kb1 = (K - kb0 < block_k) ? K : (kb0 + block_k);
+			fp8_wmma_block_scales(sh_act.gen.part, sh_sx, sh_act.gen.inv, Xt, rows_valid, kb0, kb1, K, tid);
+			if (tiled)
+				fp8_wmma_col_scales(sw, scales, scale_dtype, scale_layout, kb0 / tile_k,
+						    scale_row_elems, tile_r, tile_row_phase, 0u, n0, R, wave, lane);
+			for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
+				hip_wmma_pack_a_tile_fp8(sh_act.gen.a1, Xt, sh_act.gen.inv, rows_valid, k0, kb1, K, tid);
+				fp8_wmma_load_b_tile_fp8(sh_B8, W, w_row_bytes, 0u, n0, R, k0, kb1, tid);
+				__syncthreads();
+				hip_wmma_kstep_fp8(sh_act.gen.a1, sh_B8, c_blk, wave, lane);
+				__syncthreads();
+			}
+			fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+			if (kb1 < K)
+				__syncthreads();
+		}
 	}
 	hip_wmma_epilogue_store(Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, c_total, rows_valid,
 				n0, R, wave, lane);
@@ -842,12 +875,10 @@ __device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_fp8_impl(const floa
 {
 	if (blockIdx.y >= tile_count[0])
 		return;
-	__shared__ uint8_t sh_A8[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ uint8_t sh_Bg8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ uint8_t sh_Bu8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ float   sh_part[WMMA_THREADS];
-	__shared__ float   sh_sx[WMMA_BM];
-	__shared__ float   sh_inv[WMMA_BM];
+	__shared__ Fp8WmmaActLds sh_act __attribute__((aligned(16)));
+	__shared__ uint8_t       sh_Bg8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ uint8_t       sh_Bu8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ float         sh_sx[WMMA_BM];
 
 	const HipMoeTile tile = tile_map[blockIdx.y];
 	const uint32_t   n0   = blockIdx.x * WMMA_BN;
@@ -891,27 +922,60 @@ __device__ __forceinline__ void moe_grouped_gate_up_fp8_wmma_fp8_impl(const floa
 		fp8_wmma_col_scales(swu, us, u_scale_dtype, u_scale_layout, 0u, u_scale_row_elems, u_tile_r,
 				    0u, u_row_off, n0, d_ff_exp, wave, lane);
 
-	for (uint32_t kb0 = 0u; kb0 < d_model; kb0 += block_k) {
-		const uint32_t kb1 = (d_model - kb0 < block_k) ? d_model : (kb0 + block_k);
-		fp8_wmma_block_scales(sh_part, sh_sx, sh_inv, Xt, rows_valid, kb0, kb1, d_model, tid);
-		if (g_tiled)
-			fp8_wmma_col_scales(swg, gs, g_scale_dtype, g_scale_layout, kb0 / g_tile_k,
-					    g_scale_row_elems, g_tile_r, 0u, 0u, n0, d_ff_exp, wave, lane);
-		if (u_tiled)
-			fp8_wmma_col_scales(swu, us, u_scale_dtype, u_scale_layout, kb0 / u_tile_k,
-					    u_scale_row_elems, u_tile_r, 0u, u_row_off, n0, d_ff_exp, wave,
-					    lane);
-		for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
-			hip_wmma_pack_a_tile_fp8(sh_A8, Xt, sh_inv, rows_valid, k0, kb1, d_model, tid);
-			fp8_wmma_load_b_tile_fp8(sh_Bg8, gw, g_w_row_bytes, 0u, n0, d_ff_exp, k0, kb1, tid);
-			fp8_wmma_load_b_tile_fp8(sh_Bu8, uw, u_w_row_bytes, u_row_off, n0, d_ff_exp, k0, kb1,
-						 tid);
-			__syncthreads();
-			hip_wmma_kstep2_fp8(sh_A8, sh_Bg8, sh_Bu8, cg_blk, cu_blk, wave, lane);
-			__syncthreads();
+	if (block_k == 128u) {
+		for (uint32_t kb0 = 0u; kb0 < d_model; kb0 += 128u) {
+			const uint32_t kb1 = (d_model - kb0 < 128u) ? d_model : (kb0 + 128u);
+			hip_wmma_stage_a_block128_fp8(sh_act.a4, sh_sx, Xt, rows_valid, kb0, kb1, d_model, wave, lane);
+			if (g_tiled)
+				fp8_wmma_col_scales(swg, gs, g_scale_dtype, g_scale_layout, kb0 / g_tile_k,
+						    g_scale_row_elems, g_tile_r, 0u, 0u, n0, d_ff_exp, wave, lane);
+			if (u_tiled)
+				fp8_wmma_col_scales(swu, us, u_scale_dtype, u_scale_layout, kb0 / u_tile_k,
+						    u_scale_row_elems, u_tile_r, 0u, u_row_off, n0, d_ff_exp, wave,
+						    lane);
+			const uint32_t n_steps = (kb1 - kb0 + WMMA_BK - 1u) / WMMA_BK;
+			for (uint32_t s = 0u; s < n_steps; s++) {
+				const uint32_t k0 = kb0 + s * WMMA_BK;
+				fp8_wmma_load_b_tile_fp8(sh_Bg8, gw, g_w_row_bytes, 0u, n0, d_ff_exp, k0, kb1, tid);
+				fp8_wmma_load_b_tile_fp8(sh_Bu8, uw, u_w_row_bytes, u_row_off, n0, d_ff_exp, k0, kb1,
+							 tid);
+				__syncthreads();
+				hip_wmma_kstep2_fp8(sh_act.a4[s], sh_Bg8, sh_Bu8, cg_blk, cu_blk, wave, lane);
+				if (s + 1u < n_steps)
+					__syncthreads();
+			}
+			fp8_wmma_fold_block(cg_total, cg_blk, sh_sx, swg, wave, lane);
+			fp8_wmma_fold_block(cu_total, cu_blk, sh_sx, swu, wave, lane);
+			if (kb1 < d_model)
+				__syncthreads();
 		}
-		fp8_wmma_fold_block(cg_total, cg_blk, sh_sx, swg, wave, lane);
-		fp8_wmma_fold_block(cu_total, cu_blk, sh_sx, swu, wave, lane);
+	} else {
+		for (uint32_t kb0 = 0u; kb0 < d_model; kb0 += block_k) {
+			const uint32_t kb1 = (d_model - kb0 < block_k) ? d_model : (kb0 + block_k);
+			fp8_wmma_block_scales(sh_act.gen.part, sh_sx, sh_act.gen.inv, Xt, rows_valid, kb0, kb1,
+					      d_model, tid);
+			if (g_tiled)
+				fp8_wmma_col_scales(swg, gs, g_scale_dtype, g_scale_layout, kb0 / g_tile_k,
+						    g_scale_row_elems, g_tile_r, 0u, 0u, n0, d_ff_exp, wave, lane);
+			if (u_tiled)
+				fp8_wmma_col_scales(swu, us, u_scale_dtype, u_scale_layout, kb0 / u_tile_k,
+						    u_scale_row_elems, u_tile_r, 0u, u_row_off, n0, d_ff_exp, wave,
+						    lane);
+			for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
+				hip_wmma_pack_a_tile_fp8(sh_act.gen.a1, Xt, sh_act.gen.inv, rows_valid, k0, kb1,
+							 d_model, tid);
+				fp8_wmma_load_b_tile_fp8(sh_Bg8, gw, g_w_row_bytes, 0u, n0, d_ff_exp, k0, kb1, tid);
+				fp8_wmma_load_b_tile_fp8(sh_Bu8, uw, u_w_row_bytes, u_row_off, n0, d_ff_exp, k0, kb1,
+							 tid);
+				__syncthreads();
+				hip_wmma_kstep2_fp8(sh_act.gen.a1, sh_Bg8, sh_Bu8, cg_blk, cu_blk, wave, lane);
+				__syncthreads();
+			}
+			fp8_wmma_fold_block(cg_total, cg_blk, sh_sx, swg, wave, lane);
+			fp8_wmma_fold_block(cu_total, cu_blk, sh_sx, swu, wave, lane);
+			if (kb1 < d_model)
+				__syncthreads();
+		}
 	}
 	hip_wmma_epilogue_swiglu_store(sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp,
 				       cg_total, cu_total, rows_valid, n0, d_ff_exp, wave, lane);
@@ -991,11 +1055,9 @@ __device__ __forceinline__ void moe_grouped_down_fp8_wmma_fp8_impl(const float  
 {
 	if (blockIdx.y >= tile_count[0])
 		return;
-	__shared__ uint8_t sh_A8[WMMA_BM * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ uint8_t sh_B8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
-	__shared__ float   sh_part[WMMA_THREADS];
-	__shared__ float   sh_sx[WMMA_BM];
-	__shared__ float   sh_inv[WMMA_BM];
+	__shared__ Fp8WmmaActLds sh_act __attribute__((aligned(16)));
+	__shared__ uint8_t       sh_B8[WMMA_BN * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ float         sh_sx[WMMA_BM];
 
 	const HipMoeTile tile = tile_map[blockIdx.y];
 	const uint32_t   n0   = blockIdx.x * WMMA_BN;
@@ -1027,20 +1089,46 @@ __device__ __forceinline__ void moe_grouped_down_fp8_wmma_fp8_impl(const float  
 		fp8_wmma_col_scales(sw, ds, scale_dtype, scale_layout, 0u, scale_row_elems, tile_r, 0u, 0u,
 				    n0, d_model, wave, lane);
 
-	for (uint32_t kb0 = 0u; kb0 < d_ff_exp; kb0 += block_k) {
-		const uint32_t kb1 = (d_ff_exp - kb0 < block_k) ? d_ff_exp : (kb0 + block_k);
-		fp8_wmma_block_scales(sh_part, sh_sx, sh_inv, Xt, rows_valid, kb0, kb1, d_ff_exp, tid);
-		if (tiled)
-			fp8_wmma_col_scales(sw, ds, scale_dtype, scale_layout, kb0 / tile_k,
-					    scale_row_elems, tile_r, 0u, 0u, n0, d_model, wave, lane);
-		for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
-			hip_wmma_pack_a_tile_fp8(sh_A8, Xt, sh_inv, rows_valid, k0, kb1, d_ff_exp, tid);
-			fp8_wmma_load_b_tile_fp8(sh_B8, dw, w_row_bytes, 0u, n0, d_model, k0, kb1, tid);
-			__syncthreads();
-			hip_wmma_kstep_fp8(sh_A8, sh_B8, c_blk, wave, lane);
-			__syncthreads();
+	if (block_k == 128u) {
+		for (uint32_t kb0 = 0u; kb0 < d_ff_exp; kb0 += 128u) {
+			const uint32_t kb1 = (d_ff_exp - kb0 < 128u) ? d_ff_exp : (kb0 + 128u);
+			hip_wmma_stage_a_block128_fp8(sh_act.a4, sh_sx, Xt, rows_valid, kb0, kb1, d_ff_exp, wave, lane);
+			if (tiled)
+				fp8_wmma_col_scales(sw, ds, scale_dtype, scale_layout, kb0 / tile_k,
+						    scale_row_elems, tile_r, 0u, 0u, n0, d_model, wave, lane);
+			const uint32_t n_steps = (kb1 - kb0 + WMMA_BK - 1u) / WMMA_BK;
+			for (uint32_t s = 0u; s < n_steps; s++) {
+				const uint32_t k0 = kb0 + s * WMMA_BK;
+				fp8_wmma_load_b_tile_fp8(sh_B8, dw, w_row_bytes, 0u, n0, d_model, k0, kb1, tid);
+				__syncthreads();
+				hip_wmma_kstep_fp8(sh_act.a4[s], sh_B8, c_blk, wave, lane);
+				if (s + 1u < n_steps)
+					__syncthreads();
+			}
+			fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+			if (kb1 < d_ff_exp)
+				__syncthreads();
 		}
-		fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+	} else {
+		for (uint32_t kb0 = 0u; kb0 < d_ff_exp; kb0 += block_k) {
+			const uint32_t kb1 = (d_ff_exp - kb0 < block_k) ? d_ff_exp : (kb0 + block_k);
+			fp8_wmma_block_scales(sh_act.gen.part, sh_sx, sh_act.gen.inv, Xt, rows_valid, kb0, kb1,
+					      d_ff_exp, tid);
+			if (tiled)
+				fp8_wmma_col_scales(sw, ds, scale_dtype, scale_layout, kb0 / tile_k,
+						    scale_row_elems, tile_r, 0u, 0u, n0, d_model, wave, lane);
+			for (uint32_t k0 = kb0; k0 < kb1; k0 += WMMA_BK) {
+				hip_wmma_pack_a_tile_fp8(sh_act.gen.a1, Xt, sh_act.gen.inv, rows_valid, k0, kb1,
+							 d_ff_exp, tid);
+				fp8_wmma_load_b_tile_fp8(sh_B8, dw, w_row_bytes, 0u, n0, d_model, k0, kb1, tid);
+				__syncthreads();
+				hip_wmma_kstep_fp8(sh_act.gen.a1, sh_B8, c_blk, wave, lane);
+				__syncthreads();
+			}
+			fp8_wmma_fold_block(c_total, c_blk, sh_sx, sw, wave, lane);
+			if (kb1 < d_ff_exp)
+				__syncthreads();
+		}
 	}
 	hip_wmma_epilogue_store(sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr,
 				0u, c_total, rows_valid, n0, d_model, wave, lane);
