@@ -356,7 +356,8 @@ std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor
 				const std::string cb = b + "loop_" + c + "_ctrl_";
 				w.tensor(cb + "down.weight", {2u * kD, kRank}, kTypeF32, s.f32(2u * kD * kRank, 0.2f));
 				w.tensor(cb + "gain.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
-				if (!(drop_tensor && l == kLoopStart && c[0] == 'v'))
+				/* Drop two tensors: the error must name the first one resolved. */
+				if (!(drop_tensor && l == kLoopStart && (c[0] == 'v' || c[0] == 'f')))
 					w.tensor(cb + "forget.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
 			}
 		}
