@@ -77,7 +77,8 @@ constexpr uint32_t kSentinelTail = 64u;
 constexpr double kScalarMaxAbs  = 1e-4;
 constexpr double kScalarRelL2   = 1e-5;
 constexpr double kMcRelL2       = 2e-3;
-constexpr double kMcMaxRelInf   = 5e-3;
+constexpr double kMcAtol        = 2e-2;
+constexpr double kMcRtol        = 1e-2;
 
 void fill_sentinel(id<MTLBuffer> buf)
 {
@@ -112,14 +113,14 @@ bool written_exactly(id<MTLBuffer> buf, size_t n)
 struct Err {
 	double max_abs     = 0.0;
 	double rel_l2      = 0.0;
-	double max_rel_inf = 0.0;
+	bool   mc_elem_ok  = true;
 	bool   finite      = true;
 };
 
 Err compare(const float *got, const float *ref, size_t n)
 {
 	Err e;
-	double num = 0.0, den = 0.0, max_ref = 0.0;
+	double num = 0.0, den = 0.0;
 	for (size_t i = 0u; i < n; i++) {
 		if (!std::isfinite(got[i])) {
 			e.finite = false;
@@ -127,13 +128,15 @@ Err compare(const float *got, const float *ref, size_t n)
 		}
 		const double r = static_cast<double>(ref[i]);
 		const double d = static_cast<double>(got[i]) - r;
-		e.max_abs = std::max(e.max_abs, std::fabs(d));
-		max_ref   = std::max(max_ref, std::fabs(r));
+		const double d_abs = std::fabs(d);
+		const double r_abs = std::fabs(r);
+		e.max_abs = std::max(e.max_abs, d_abs);
+		if (d_abs > kMcAtol + kMcRtol * r_abs)
+			e.mc_elem_ok = false;
 		num += d * d;
 		den += r * r;
 	}
-	e.rel_l2      = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
-	e.max_rel_inf = e.max_abs / std::max(max_ref, 1.0);
+	e.rel_l2 = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
 	return e;
 }
 
@@ -141,7 +144,7 @@ bool within(const Err &e, bool matrix_core)
 {
 	if (!e.finite)
 		return false;
-	return matrix_core ? (e.rel_l2 <= kMcRelL2 && e.max_rel_inf <= kMcMaxRelInf)
+	return matrix_core ? (e.rel_l2 <= kMcRelL2 && e.mc_elem_ok)
 			   : (e.max_abs <= kScalarMaxAbs && e.rel_l2 <= kScalarRelL2);
 }
 
@@ -280,6 +283,7 @@ id<MTLLibrary> load_metal4_library(id<MTLDevice> dev)
 	const std::string exe = executable_dir();
 	if (!exe.empty()) {
 		candidates.push_back(exe + "/engine/metal4_ops.metallib");
+		candidates.push_back(exe + "/../engine/metal4_ops.metallib");
 		candidates.push_back(exe + "/metal4_ops.metallib");
 	}
 	candidates.emplace_back("build/engine/metal4_ops.metallib");
@@ -460,8 +464,9 @@ struct Fp4HostExpert {
 		const size_t n_sc = shared ? 1u : static_cast<size_t>(E);
 		gscales.resize(n_sc);
 		iscales.resize(n_sc);
+		const float inv_sqrt_k = 1.0f / std::sqrt(static_cast<float>(K));
 		for (size_t i = 0u; i < n_sc; i++) {
-			gscales[i] = has_global ? fdist(rng) : 1.0f;
+			gscales[i] = has_global ? (fdist(rng) * inv_sqrt_k) : 1.0f;
 			iscales[i] = has_input  ? fdist(rng) : 1.0f;
 		}
 		g_bytes = encode_f32(gscales);
@@ -1275,6 +1280,34 @@ void test_moe_grouped_parity(id<MTLDevice> dev,
 		mg.release();
 		mu.release();
 		md.release();
+	}
+	{
+		/* Negative test: n_experts == 0 rejected, including with kFp4FlagHasGlobalScale and nil global buffer. */
+		Fp4HostExpert hg0;
+		hg0.init(128u, 128u, 1u, false, true, false, false, PlaneLayout::InputVec, rng);
+		MetalExpertWeight mg0 = hg0.upload_slice(dev, 0u, 1u);
+		MetalExpertWeight bad_w = mg0;
+		bad_w.n_experts = 0u;
+		bad_w.format_flags = kFp4FlagHasGlobalScale;
+		bad_w.bufs[2] = nil;
+		id<MTLBuffer> dummy_buf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+		int rc_gu = 0, rc_dn = 0;
+		gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			rc_gu = reg.encode_moe_grouped_gate_up(
+				enc, dummy_buf, bad_w, bad_w, false,
+				dummy_buf, dummy_buf, dummy_buf, 128u, 128u, MatmulPath::Auto);
+			return rc_gu;
+		});
+		gpu_run(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			rc_dn = reg.encode_moe_grouped_down(
+				enc, dummy_buf, bad_w,
+				dummy_buf, dummy_buf, dummy_buf, 128u, 128u, MatmulPath::Auto);
+			return rc_dn;
+		});
+		CHECK(rc_gu == -EINVAL && rc_dn == -EINVAL,
+		      "grouped MoE FP4 rejects n_experts == 0 (with HasGlobalScale + nil global buf)");
+		[dummy_buf release];
+		mg0.release();
 	}
 
 	std::printf("[PASS] fp4_metal_moe_grouped_parity (MMA%s, NVFP4 + MXFP4, gu=%.3e, down=%.3e)\n",

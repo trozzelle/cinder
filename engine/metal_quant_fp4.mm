@@ -663,7 +663,8 @@ int fp4_mtl_encode_moe_grouped_gate_up(const void *raw,
 		return -EINVAL;
 
 	const MetalExpertWeight &u_ref = fused_gate_up ? gate_w : up_w;
-	if (!fp4_mtl_supports_expert_weight(raw, gate_w) ||
+	if (gate_w.n_experts == 0u || u_ref.n_experts == 0u ||
+	    !fp4_mtl_supports_expert_weight(raw, gate_w) ||
 	    !fp4_mtl_supports_expert_weight(raw, u_ref))
 		return -EINVAL;
 	Fp4Geom gg, ug;
@@ -744,7 +745,8 @@ int fp4_mtl_encode_moe_grouped_down(const void *raw,
 	if (!st || enc == nil || sorted_act == nil || tile_map == nil ||
 	    indirect_args == nil || sorted_out == nil || d_ff_exp == 0u || d_model == 0u)
 		return -EINVAL;
-	if (!fp4_mtl_supports_expert_weight(raw, down_w) ||
+	if (down_w.n_experts == 0u ||
+	    !fp4_mtl_supports_expert_weight(raw, down_w) ||
 	    down_w.bufs[0] == nil || down_w.bufs[1] == nil)
 		return -EINVAL;
 	Fp4Geom dg;
