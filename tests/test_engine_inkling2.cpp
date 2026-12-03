@@ -238,7 +238,8 @@ private:
 	std::mt19937 rng_;
 };
 
-std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor = false)
+std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor = false,
+			uint32_t passes = kPasses, bool scaled_q = false)
 {
 	Synth s(seed);
 	GgufWriter w;
@@ -257,7 +258,7 @@ std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor
 	w.u32(a + "attention.value_length", kHd);
 	w.u32(a + "attention.key_length_swa", kHd);
 	w.u32(a + "attention.value_length_swa", kHd);
-	w.u32(a + "loop.count", kPasses);
+	w.u32(a + "loop.count", passes);
 	w.u32(a + "loop.start", kLoopStart);
 	w.u32(a + "loop.end", kLoopEnd);
 	w.u32(a + "loop.gate_rank", kRank);
@@ -302,6 +303,8 @@ std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor
 		const bool swa = is_swa_layer(l);
 		const uint32_t ext = swa ? kWindow : kExtent;
 		w.tensor(b + "attn_q.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		if (scaled_q && l == 0u)
+			w.tensor(b + "attn_q.scale", {1u}, kTypeF32, s.f32(1u, 0.1f, 1.0f));
 		w.tensor(b + "attn_k.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
 		w.tensor(b + "attn_v.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
 		w.tensor(b + "attn_output.weight", {qd, kD}, kTypeQ8_0, s.q8_0(qd * kD, 0.003f));
@@ -856,17 +859,20 @@ void test_chunked_prefill_and_slots()
 	CHECK(step(*m.be, kSeq, 0u, T, 1u, chunk) == 0, "single-chunk prefill after reset");
 	CHECK(max_abs_diff(tok, chunk) <= 1e-5f, "reset_slot restores a clean sequence");
 
-	/* Batched decode across slots matches per-slot decode and keeps slots isolated. */
+	/*
+	 * Batched decode across slots at different positions (tau, ring row,
+	 * window start and bias distances all differ) matches per-slot decode.
+	 */
 	std::vector<int32_t> other = {8, 8, 30, 4, 19};
 	m.be->reset_slot(0u);
 	m.be->reset_slot(2u);
 	std::vector<float> solo0, solo2;
-	for (uint32_t t = 0u; t < 4u; t++) {
+	for (uint32_t t = 0u; t < 6u; t++)
 		CHECK(step(*m.be, kSeq, t, t + 1u, 0u, solo0) == 0, "slot 0 prefill");
+	for (uint32_t t = 0u; t < 3u; t++)
 		CHECK(step(*m.be, other, t, t + 1u, 2u, solo2) == 0, "slot 2 prefill");
-	}
-	const int32_t pair[2] = {kSeq[4], other[4]};
-	const BatchItem items[2] = {{0u, 4u}, {2u, 4u}};
+	const int32_t pair[2] = {kSeq[6], other[3]};
+	const BatchItem items[2] = {{0u, 6u}, {2u, 3u}};
 	std::vector<float> both(2u * kVocab);
 	CHECK(m.be->embed_tokens(pair, 2u) == 0, "batched embed");
 	CHECK(m.be->run_layer_range_batched(0u, kLayers, items, 2u) == 0, "batched decode");
@@ -878,9 +884,9 @@ void test_chunked_prefill_and_slots()
 	const int rrc = load(p2, ref, 1u);
 	unlink(p2.c_str());
 	CHECK(rrc == 0, "load 2");
-	CHECK(step(*ref.be, kSeq, 0u, 5u, 0u, solo0) == 0, "solo slot 0");
+	CHECK(step(*ref.be, kSeq, 0u, 7u, 0u, solo0) == 0, "solo slot 0");
 	ref.be->reset_slot(0u);
-	CHECK(step(*ref.be, other, 0u, 5u, 0u, solo2) == 0, "solo slot 2");
+	CHECK(step(*ref.be, other, 0u, 4u, 0u, solo2) == 0, "solo slot 2");
 	CHECK(max_abs_diff(std::vector<float>(both.begin(), both.begin() + kVocab), solo0) <= 1e-5f,
 	      "batched row 0 == solo decode");
 	CHECK(max_abs_diff(std::vector<float>(both.begin() + kVocab, both.end()), solo2) <= 1e-5f,
@@ -929,6 +935,31 @@ void test_rejections()
 	CHECK(be2->load_model(*broken.store, broken.cfg, 0u, kLayers, true, true) == -ENOENT,
 	      "missing tensors fail the load");
 	unlink(q.c_str());
+	Inkling2Weights partial;
+	std::string rerr;
+	CHECK(resolve_inkling2_weights(*broken.store, broken.cfg, partial, &rerr) == -ENOENT,
+	      "resolver reports the missing tensor");
+	CHECK(rerr.find("blk.2.loop_v_ctrl_forget.weight") != std::string::npos,
+	      "the error names the first missing tensor");
+
+	/* Output-scale companions on dense matrices are rejected, not ignored. */
+	const std::string sq = tmp_path("rej_scaled");
+	CHECK(!write_model(sq, 5u, false, kPasses, true).empty(), "write scaled model");
+	Loaded scaled;
+	CHECK(open_model_store(sq, scaled.store, &err) == 0, "open scaled");
+	CHECK(scaled.store->parse_model_config(scaled.cfg, &err) == 0, "parse scaled");
+	auto be3 = create_inkling2_cpu_backend();
+	CHECK(be3->load_model(*scaled.store, scaled.cfg, 0u, kLayers, true, true) == -ENOTSUP,
+	      "scaled dense matrices are rejected");
+	unlink(sq.c_str());
+
+	/* An oversized loop count is rejected before any schedule is built. */
+	const std::string big = tmp_path("rej_loop");
+	CHECK(!write_model(big, 5u, false, 0x80000001u).empty(), "write oversized loop model");
+	Loaded huge;
+	CHECK(open_model_store(big, huge.store, &err) == 0, "open oversized loop");
+	CHECK(huge.store->parse_model_config(huge.cfg, &err) == -EINVAL, "oversized loop rejected");
+	unlink(big.c_str());
 	unlink(p.c_str());
 	std::printf("  [PASS] unsupported ranges, slices, KV formats, topologies, missing tensors\n");
 }

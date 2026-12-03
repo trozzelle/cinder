@@ -119,7 +119,7 @@ inline size_t ggml_row_nbytes(GgmlType t, uint64_t ne0)
 inline constexpr uint32_t kMaxWeightPlanes = 4u;
 
 enum class WeightFormat : uint32_t {
-	GgmlBlock  = 0, /* 1-plane 1D GGML block layout (F32..IQ4_NL, BF16) */
+	GgmlBlock  = 0, /* 1-plane 1D GGML block layout (F32..IQ4_NL, BF16, NVFP4) */
 	MlxAffine  = 1, /* 3-plane native MLX affine: [0]=U32 weight, [1]=scales, [2]=biases */
 	Fp8Block2D = 2, /* 2-plane native FP8 E4M3FN: [0]=F8E4M3 weights, [1]=Tiled2D/OutputVec/InputVec float scales */
 	Exl3       = 3, /* 3-plane native EXL3: [0]=I16 trellis OpaqueBlob, [1]=suh InputVec, [2]=svh OutputVec/Tiled2D */

@@ -21,6 +21,11 @@ void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
+/*
+ * Tensor resolver with a sticky first error: once a lookup fails, later calls
+ * return that error without work, so the reported message and code always
+ * describe the first failure.
+ */
 class Resolver {
 public:
 	Resolver(const ModelStore &store, Inkling2Weights &w, std::string *err)
@@ -28,98 +33,107 @@ public:
 	{
 	}
 
-	/* Matrix [in, out]; optional tensors leave `out` empty and return 0. */
-	int matrix(const std::string &name, uint64_t in, uint64_t out, TensorView &dst,
-		   bool optional = false)
+	/* Matrix [in, out]. */
+	int matrix(const std::string &name, uint64_t in, uint64_t out, TensorView &dst)
 	{
-		const TensorView *tv = store_.find_tensor(name);
-		if (!tv) {
-			if (optional)
-				return 0;
-			set_err(err_, "inkling2: missing tensor '" + name + "'");
-			return -ENOENT;
-		}
-		int rc = materialize(*tv, dst);
-		if (rc != 0)
-			return rc;
-		rc = validate_weight_matrix(&dst, in, out);
-		if (rc != 0) {
-			set_err(err_, "inkling2: tensor '" + name + "' has unexpected shape or format");
-			return rc;
-		}
+		if (rc_ != 0)
+			return rc_;
+		/* Output / input scale companions are not applied to dense matrices. */
+		if (has_companion(name, "scale") || has_companion(name, "input_scale"))
+			return fail(-ENOTSUP, "inkling2: scaled matrix '" + name + "' is not supported");
+		const TensorView *tv = find(name);
+		if (!tv || materialize(*tv, dst) != 0)
+			return rc_;
+		if (validate_weight_matrix(&dst, in, out) != 0)
+			return fail(-EINVAL, "inkling2: tensor '" + name + "' has unexpected shape or format");
 		return 0;
 	}
 
+	/* Expert stack [in, out, n_exp]; per-expert output scales are read separately. */
 	int experts(const std::string &name, uint64_t in, uint64_t out, uint64_t n_exp,
 		    TensorView &dst)
 	{
-		const TensorView *tv = store_.find_tensor(name);
-		if (!tv) {
-			set_err(err_, "inkling2: missing tensor '" + name + "'");
-			return -ENOENT;
-		}
-		int rc = materialize(*tv, dst);
-		if (rc != 0)
-			return rc;
-		rc = validate_weight_expert(&dst, in, out, n_exp);
-		if (rc != 0) {
-			set_err(err_, "inkling2: expert tensor '" + name + "' has unexpected shape or format");
-			return rc;
-		}
+		if (rc_ != 0)
+			return rc_;
+		if (has_companion(name, "input_scale"))
+			return fail(-ENOTSUP, "inkling2: input-scaled experts '" + name + "' are not supported");
+		const TensorView *tv = find(name);
+		if (!tv || materialize(*tv, dst) != 0)
+			return rc_;
+		if (validate_weight_expert(&dst, in, out, n_exp) != 0)
+			return fail(-EINVAL, "inkling2: expert tensor '" + name + "' has unexpected shape or format");
 		return 0;
 	}
 
 	/* Small dense tensor dequantized to FP32 with an exact element count. */
 	int vec(const std::string &name, uint64_t n, std::vector<float> &dst, bool optional = false)
 	{
-		const TensorView *tv = store_.find_tensor(name);
-		if (!tv) {
-			if (optional)
-				return 0;
-			set_err(err_, "inkling2: missing tensor '" + name + "'");
-			return -ENOENT;
-		}
+		if (rc_ != 0)
+			return rc_;
+		if (optional && !store_.find_tensor(name))
+			return 0;
+		const TensorView *tv = find(name);
 		TensorView m;
-		int rc = materialize(*tv, m);
-		if (rc != 0)
-			return rc;
-		if (m.nelements() != n) {
-			set_err(err_, "inkling2: tensor '" + name + "' has " +
-				     std::to_string(m.nelements()) + " elements, expected " +
-				     std::to_string(n));
-			return -EINVAL;
-		}
-		rc = load_weight_f32(&m, dst);
-		if (rc != 0 || dst.size() != n) {
-			set_err(err_, "inkling2: cannot dequantize tensor '" + name + "'");
-			return rc != 0 ? rc : -EINVAL;
-		}
+		if (!tv || materialize(*tv, m) != 0)
+			return rc_;
+		if (m.nelements() != n)
+			return fail(-EINVAL, "inkling2: tensor '" + name + "' has " +
+						     std::to_string(m.nelements()) + " elements, expected " +
+						     std::to_string(n));
+		if (load_weight_f32(&m, dst) != 0 || dst.size() != n)
+			return fail(-EINVAL, "inkling2: cannot dequantize tensor '" + name + "'");
 		return 0;
 	}
 
 	/* Like vec(), and additionally pins dims[0] (GGML innermost) to `ne0`. */
 	int table(const std::string &name, uint64_t ne0, uint64_t ne1, std::vector<float> &dst)
 	{
+		if (rc_ != 0)
+			return rc_;
 		const TensorView *tv = store_.find_tensor(name);
-		if (tv && (tv->dims[0] != ne0 || tv->nelements() != ne0 * ne1)) {
-			set_err(err_, "inkling2: tensor '" + name + "' must be [" +
-				     std::to_string(ne0) + ", " + std::to_string(ne1) + "]");
-			return -EINVAL;
-		}
+		if (tv && (tv->dims[0] != ne0 || tv->nelements() != ne0 * ne1))
+			return fail(-EINVAL, "inkling2: tensor '" + name + "' must be [" +
+						     std::to_string(ne0) + ", " + std::to_string(ne1) + "]");
 		return vec(name, ne0 * ne1, dst);
 	}
 
 private:
+	int fail(int rc, const std::string &msg)
+	{
+		if (rc_ == 0) {
+			rc_ = rc;
+			set_err(err_, msg);
+		}
+		return rc_;
+	}
+
+	const TensorView *find(const std::string &name)
+	{
+		const TensorView *tv = store_.find_tensor(name);
+		if (!tv)
+			fail(-ENOENT, "inkling2: missing tensor '" + name + "'");
+		return tv;
+	}
+
+	/* "<stem>.weight" -> does "<stem>.<suffix>" exist? */
+	bool has_companion(const std::string &name, const char *suffix) const
+	{
+		const std::string kWeight = ".weight";
+		if (name.size() <= kWeight.size() ||
+		    name.compare(name.size() - kWeight.size(), kWeight.size(), kWeight) != 0)
+			return false;
+		return store_.find_tensor(name.substr(0, name.size() - kWeight.size()) + "." + suffix) !=
+		       nullptr;
+	}
+
 	int materialize(const TensorView &tv, TensorView &dst)
 	{
 		dst = tv;
 		std::vector<std::vector<uint8_t>> scratch;
 		std::string merr;
-		int rc = store_.materialize_bundle(tv, scratch, dst.bundle, &merr);
-		if (rc != 0) {
-			set_err(err_, "inkling2: cannot materialize '" + tv.name + "': " + merr);
-			return rc;
-		}
+		const int rc = store_.materialize_bundle(tv, scratch, dst.bundle, &merr);
+		if (rc != 0)
+			return fail(rc, "inkling2: cannot materialize '" + tv.name + "': " + merr);
 		if (!scratch.empty())
 			w_.plane_storage.push_back(std::move(scratch));
 		return 0;
@@ -128,6 +142,7 @@ private:
 	const ModelStore &store_;
 	Inkling2Weights  &w_;
 	std::string      *err_;
+	int               rc_ = 0;
 };
 
 } /* namespace */

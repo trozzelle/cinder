@@ -1305,6 +1305,16 @@ static int parse_inkling2_params(const GgufFile &g,
 			     std::to_string(ik.loop_passes) + " for block size " + std::to_string(blk));
 		return -EINVAL;
 	}
+	{
+		/* Bound the visit schedule like block_count (per-visit KV/conv state). */
+		const uint64_t visits = static_cast<uint64_t>(out.n_layers) +
+					static_cast<uint64_t>(ik.loop_passes - 1u) *
+						(ik.loop_end - ik.loop_start);
+		if (visits > 4096u) {
+			set_err(err, "inkling2_loop: loop schedule exceeds 4096 layer visits");
+			return -EINVAL;
+		}
+	}
 	if (ik.shortconv_kernel < 2u || ik.shortconv_kernel > 64u) {
 		set_err(err, "inkling2_loop: short-convolution kernel must be in [2, 64]");
 		return -EINVAL;
@@ -1856,6 +1866,15 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		if (!ggml_type_supported(tv.type)) {
 			set_err(err, "unsupported GGML quant type for model tensor '" +
 				     tv.name + "'");
+			return -ENOTSUP;
+		}
+		/*
+		 * NVFP4 checkpoints carry per-tensor output / input scale companions;
+		 * only the Inkling 2 loader applies them (and rejects the rest).
+		 */
+		if (tv.type == GgmlType::NVFP4 && !out.is_inkling2()) {
+			set_err(err, "NVFP4 model tensor '" + tv.name +
+				     "' is only supported for inkling2_loop");
 			return -ENOTSUP;
 		}
 	}

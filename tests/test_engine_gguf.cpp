@@ -2197,6 +2197,11 @@ void test_nvfp4_gguf_tensor_parse()
 {
 	GgufBuilder b(/*version=*/3, /*alignment=*/32);
 	b.add_string("general.architecture", "llama");
+	b.add_u32("llama.block_count", 1u);
+	b.add_u32("llama.embedding_length", 64u);
+	b.add_u32("llama.feed_forward_length", 3u);
+	b.add_u32("llama.attention.head_count", 1u);
+	b.add_u32("llama.vocab_size", 8u);
 	b.add_tensor("blk.0.ffn_gate_exps.weight", cinder::GgmlType::NVFP4, {128, 4, 2}, 0x21);
 	b.add_tensor("blk.0.ffn_up.weight", cinder::GgmlType::NVFP4, {64, 3}, 0x22);
 
@@ -2218,6 +2223,11 @@ void test_nvfp4_gguf_tensor_parse()
 	CHECK(up != nullptr);
 	CHECK_EQ(static_cast<uint32_t>(up->type), 40u);
 	CHECK_EQ(up->nbytes, static_cast<size_t>(36 * 3));
+
+	/* NVFP4 scale companions are only applied by the inkling2_loop loader. */
+	cinder::ModelConfig cfg;
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), -ENOTSUP);
+	CHECK(err.find("NVFP4") != std::string::npos);
 }
 
 /* ------------------------------------------------------------------------- */
