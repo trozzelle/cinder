@@ -154,6 +154,27 @@ public:
 
 	bool   over_budget() const { return overflow_ || n_elems_ > kMaxElems || rules_.size() > kMaxRules; }
 	size_t n_elems() const { return n_elems_; }
+	struct Snapshot {
+		size_t   n_rules          = 0u;
+		size_t   n_sets           = 0u;
+		size_t   n_patterns       = 0u;
+		size_t   n_elems          = 0u;
+		bool     overflow         = false;
+		size_t   n_union_rules    = 0u;
+		uint32_t ws_rule          = UINT32_MAX;
+		uint32_t string_rule      = UINT32_MAX;
+		uint32_t number_rule      = UINT32_MAX;
+		uint32_t esc_rule         = UINT32_MAX;
+		uint32_t string_tail_rule = UINT32_MAX;
+		uint32_t opt_frac_rule    = UINT32_MAX;
+		uint32_t char_unit_rule   = UINT32_MAX;
+		uint32_t integer_rule     = UINT32_MAX;
+		uint32_t value_rule       = UINT32_MAX;
+		uint32_t object_rule      = UINT32_MAX;
+		uint32_t array_rule       = UINT32_MAX;
+	};
+	Snapshot snapshot() const;
+	void     restore(const Snapshot &s);
 
 	/* Validate (no left recursion through nullable prefixes, refs in range) and flatten. */
 	int finish(uint32_t root, Grammar &out, std::string *err) const;
@@ -341,31 +362,49 @@ private:
 
 /*
  * JSON Schema (subset) -> grammar rules. Supported: type (incl. arrays),
- * properties / required / additionalProperties (absent with `properties`
- * present means no extra keys; extra keys never repeat a declared name),
- * items / prefixItems / minItems / maxItems, enum / const, anyOf / oneOf (as
- * anyOf; sibling keywords apply to every branch), allOf (merged: types
- * intersected, bounds tightened, shared properties combined), local $ref
- * (#/$defs/..., #/definitions/..., recursion), nullable, string minLength /
+ * properties / required / additionalProperties (absent with `properties` or
+ * `patternProperties` present means no extra keys; extra keys never repeat a
+ * declared name), propertyNames, patternProperties (up to 8 regex-keyed
+ * schemas), minProperties / maxProperties (0..32), dependentRequired (up to 16
+ * participating properties), items / prefixItems / minItems / maxItems /
+ * contains / minContains / maxContains (0..16), enum / const, anyOf / oneOf
+ * (as anyOf; sibling keywords apply to every branch), allOf (merged: types
+ * intersected, bounds tightened, shared properties combined), discriminated
+ * if / then / else (object property const/enum or required key check), local
+ * $ref (#/$defs/..., #/definitions/..., recursion), nullable, string minLength /
  * maxLength (code points) and bounded ECMA-262 regular-subset pattern,
  * integer and number minimum / maximum / exclusiveMinimum / exclusiveMaximum
  * within +-9e15 (up to 12 fractional digits on number), and bounded rational/
  * decimal multipleOf (p / 10^s, p <= 1000, s <= 6). format and annotations are
- * ignored. Assertions that cannot be enforced (uniqueItems: true, not,
- * if/then/else, backreferences, lookarounds, ...) fail with -ENOTSUP.
+ * ignored. Assertions that cannot be enforced (uniqueItems: true, arbitrary
+ * not, non-discriminable if, $dynamicRef / $recursiveRef, backreferences,
+ * lookarounds, ...) fail with -ENOTSUP.
  */
+struct RegexDfa;
+
 class JsonSchemaCompiler {
 public:
-	JsonSchemaCompiler(GrammarBuilder &b, const JsonValue &root) : b_(b), root_(root) {}
+	JsonSchemaCompiler(GrammarBuilder &b, const JsonValue &root)
+		: b_(b), root_(root),
+		  internal_prefix_(std::string(1u, '\x01') +
+				   std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this))) + "_")
+	{}
 
 	/* Rule matching one JSON value valid for schema (a subschema of root). */
 	int compile(const JsonValue &schema, uint32_t &out_rule);
 
 	/* Follow $ref chains; nullptr + error on unresolvable refs. */
 	const JsonValue *resolve(const JsonValue &schema);
+	/*
+	 * Merge $ref / allOf parts into one schema. When unsatisfiable is non-null, a
+	 * contradiction (disjoint types, false schema) sets it and returns -EINVAL
+	 * without recording an error, so anyOf branches can be skipped.
+	 */
+	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
 
-	/* Most branches accepted in one anyOf/oneOf, and longest run of consecutive optional properties. */
-	static constexpr size_t kMaxSchemaAlternatives = 256u;
+	/* Most branches accepted in one anyOf/oneOf, longest run of optional properties, and max schema nesting depth. */
+	static constexpr size_t   kMaxSchemaAlternatives = 256u;
+	static constexpr uint32_t kMaxSchemaDepth        = 96u;
 
 	const std::string &error() const { return err_; }
 
@@ -374,15 +413,26 @@ private:
 	const JsonValue &root_;
 	std::string      err_;
 	int              err_rc_ = -EINVAL; /* code of the first recorded error */
+	bool             last_fail_unsat_ = false;
 	std::map<std::string, uint32_t> ref_rules_;
 	std::vector<std::unique_ptr<JsonValue>> owned_; /* merged allOf schemas */
 	uint32_t         depth_ = 0u;
+	uint32_t         str_dfa_depth_ = 0u;
 	uint32_t         merge_depth_ = 0u;
 	uint32_t         merge_count_ = 0u; /* total merges (bounded: shared definitions can fan out exponentially) */
 	std::unordered_map<const JsonValue *, const JsonValue *> merge_memo_; /* schema -> merged result */
+	std::string      internal_prefix_; /* unforgeable per-instance prefix for synthesized constraints */
+
+	std::string ikey(const char *suffix) const { return internal_prefix_ + suffix; }
 
 	int fail(int rc, const std::string &msg);
+	int fail_unsat(const std::string &msg);
+	int try_compile_unsat(const JsonValue &schema, uint32_t &out_rule, bool &unsat);
+	int extract_const_enum_literals(const JsonValue &s, std::vector<JsonValue> &out_vals);
+	int compile_string_subschema_to_dfa(const JsonValue &schema, uint32_t max_states,
+					    RegexDfa &out, bool &is_empty, std::string *err = nullptr);
 	int compile_inner(const JsonValue &schema, uint32_t &out_rule);
+	int compile_if_then_else(const JsonValue &schema, uint32_t &out_rule);
 	int compile_typed(const JsonValue &schema, const std::string &type, GrammarBuilder::Seq &out);
 	int compile_object(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_array(const JsonValue &schema, GrammarBuilder::Seq &out);
@@ -390,12 +440,10 @@ private:
 	int compile_integer(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_number(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_literals(const std::vector<const JsonValue *> &vals, uint32_t &out_rule);
-	/*
-	 * Merge $ref / allOf parts into one schema. When unsatisfiable is non-null, a
-	 * contradiction (disjoint types, false schema) sets it and returns -EINVAL
-	 * without recording an error, so anyOf branches can be skipped.
-	 */
-	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
+	int negate_const_enum(const JsonValue *base_prop, const std::vector<const JsonValue *> &excluded,
+			      const JsonValue *&out_schema, bool &unsatisfiable);
+	int negate_contains_item(const JsonValue *item_schema, const JsonValue &contains_schema,
+				 const JsonValue *&out_schema, bool &unsatisfiable);
 	const JsonValue *lookup_pointer(const std::string &ref);
 };
 
@@ -407,11 +455,14 @@ private:
  * Note: '.' matches any valid Unicode scalar value except '\n' (U+000A).
  */
 struct RegexCompileOptions {
-	bool     json_string    = true;
-	bool     anchored       = false; /* false: JSON Schema unanchored semantics unless ^/$ present */
-	uint32_t max_nfa_states = 512u;
-	uint32_t max_dfa_states = 256u;
-	uint32_t max_repeat     = 256u;
+	bool        json_string      = true;
+	bool        anchored         = false; /* false: JSON Schema unanchored semantics unless ^/$ present */
+	uint32_t    max_nfa_states   = 512u;
+	uint32_t    max_dfa_states   = 256u;
+	uint32_t    max_repeat       = 256u;
+	int64_t     min_length       = 0;     /* optional code point minLength (>= 0) */
+	int64_t     max_length       = -1;    /* optional code point maxLength (< 0: unbounded) */
+	std::string forbid_substring;         /* optional forbidden literal substring */
 };
 
 /*
