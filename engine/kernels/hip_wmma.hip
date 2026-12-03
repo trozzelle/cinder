@@ -577,6 +577,28 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float v)
 	return static_cast<uint8_t>(sign | code);
 }
 
+/*
+ * Clamp finite/infinite values to [-448, 448] while preserving NaN (both comparisons are
+ * false for NaN), so hardware v_cvt_pk_fp8_f32 saturates finite overflow to 0x7E / 0xFE
+ * instead of encoding NaN (0x7F / 0xFF).
+ */
+__device__ __forceinline__ float fp8_e4m3fn_clamp(float v)
+{
+	if (v > 448.0f)
+		return 448.0f;
+	if (v < -448.0f)
+		return -448.0f;
+	return v;
+}
+
+/* Pack 4 FP32 values into 4 little-endian OCP FP8 E4M3FN bytes via gfx1201 v_cvt_pk_fp8_f32. */
+__device__ __forceinline__ uint32_t f32x4_to_fp8_e4m3fn_pk(float v0, float v1, float v2, float v3)
+{
+	int pk = __builtin_amdgcn_cvt_pk_fp8_f32(fp8_e4m3fn_clamp(v0), fp8_e4m3fn_clamp(v1), 0, false);
+	pk     = __builtin_amdgcn_cvt_pk_fp8_f32(fp8_e4m3fn_clamp(v2), fp8_e4m3fn_clamp(v3), pk, true);
+	return static_cast<uint32_t>(pk);
+}
+
 /* One BK = 32 step of FP8 x FP8 WMMA: c[i][j] += A_i * B_j^T (operands are E4M3FN bytes). */
 __device__ __forceinline__ void hip_wmma_kstep_fp8(const uint8_t *sh_A8,
 						   const uint8_t *sh_B8,
@@ -686,19 +708,91 @@ __device__ __forceinline__ void hip_wmma_pack_a_tile_fp8(uint8_t     *sh_A8,
 	uint8_t       *dst   = sh_A8 + row * WMMA_LDS + kh * 16u;
 	uint32_t       pk[4] = {0u, 0u, 0u, 0u};
 	if (row < rows_valid) {
-		const float   *src = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
-		const float    inv = inv_sx[row];
-		const uint32_t kb  = k0 + kh * 16u;
+		const float   *src   = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+		const float    inv   = inv_sx[row];
+		const uint32_t kb    = k0 + kh * 16u;
+		const bool     align = (((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) && (((K | kb) & 3u) == 0u));
 #pragma unroll
-		for (uint32_t e = 0u; e < 16u; e++) {
-			const uint32_t k = kb + e;
-			const uint32_t b = (k < k_end)
-					   ? static_cast<uint32_t>(f32_to_fp8_e4m3fn(src[k] * inv))
-					   : 0u;
-			pk[e >> 2] |= b << ((e & 3u) * 8u);
+		for (uint32_t q = 0u; q < 4u; q++) {
+			const uint32_t k = kb + q * 4u;
+			if (k + 4u <= k_end && align) {
+				const float4 f = *reinterpret_cast<const float4 *>(src + k);
+				pk[q] = f32x4_to_fp8_e4m3fn_pk(f.x * inv, f.y * inv, f.z * inv, f.w * inv);
+			} else if (k < k_end) {
+				const float v0 = src[k] * inv;
+				const float v1 = (k + 1u < k_end) ? (src[k + 1u] * inv) : 0.0f;
+				const float v2 = (k + 2u < k_end) ? (src[k + 2u] * inv) : 0.0f;
+				const float v3 = (k + 3u < k_end) ? (src[k + 3u] * inv) : 0.0f;
+				pk[q] = f32x4_to_fp8_e4m3fn_pk(v0, v1, v2, v3);
+			}
 		}
 	}
 	__builtin_memcpy(dst, pk, sizeof(pk));
+}
+
+/*
+ * Single-pass staging of one 128-K scale block X[0 .. 64) x [kb0, kb1) (kb1 - kb0 <= 128) into
+ * four 64 x 32 FP8 LDS sub-tiles sh_A8[0..3][64 * WMMA_LDS] and per-row dynamic scales sh_sx[64]:
+ *   - Each wave32 assigns 8 lanes (k_lane = lane & 7) per row, stepping 4 rows per iteration across
+ *     4 iterations (16 rows per wave x 4 waves = 64 rows).
+ *   - Each lane loads 4 coalesced float4s (s = 0..3 at kb0 + s * 32 + k_lane * 4) into registers,
+ *     computes row amax across its 8-lane group with 3 wave32_shfl_xor steps (zero LDS, zero
+ *     barriers), writes sh_sx[row], and packs all 4 sub-tiles via hardware v_cvt_pk_fp8_f32.
+ * Caller must __syncthreads() before reading sh_A8 or sh_sx across waves.
+ */
+__device__ __forceinline__ void hip_wmma_stage_a_block128_fp8(uint8_t      sh_A8[4][WMMA_BM * WMMA_LDS],
+							      float       *sh_sx,
+							      const float *X,
+							      uint32_t     rows_valid,
+							      uint32_t     kb0,
+							      uint32_t     kb1,
+							      uint32_t     K,
+							      uint32_t     wave,
+							      uint32_t     lane)
+{
+	const uint32_t k_lane = lane & 7u;
+	const uint32_t r_sub  = lane >> 3;
+	const bool     align  = (((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) && (((K | kb0) & 3u) == 0u));
+
+#pragma unroll
+	for (uint32_t ri = 0u; ri < 4u; ri++) {
+		const uint32_t row = wave * 16u + ri * 4u + r_sub;
+		float4         fv[4];
+		float          amax = 0.0f;
+		if (row < rows_valid) {
+			const float *src = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+#pragma unroll
+			for (uint32_t s = 0u; s < 4u; s++) {
+				const uint32_t k = kb0 + s * WMMA_BK + k_lane * 4u;
+				if (k + 4u <= kb1 && align) {
+					fv[s] = *reinterpret_cast<const float4 *>(src + k);
+				} else {
+					fv[s].x = (k + 0u < kb1) ? src[k + 0u] : 0.0f;
+					fv[s].y = (k + 1u < kb1) ? src[k + 1u] : 0.0f;
+					fv[s].z = (k + 2u < kb1) ? src[k + 2u] : 0.0f;
+					fv[s].w = (k + 3u < kb1) ? src[k + 3u] : 0.0f;
+				}
+				amax = fmaxf(amax, fmaxf(fmaxf(fabsf(fv[s].x), fabsf(fv[s].y)),
+							 fmaxf(fabsf(fv[s].z), fabsf(fv[s].w))));
+			}
+		} else {
+#pragma unroll
+			for (uint32_t s = 0u; s < 4u; s++)
+				fv[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+		}
+		amax = fmaxf(amax, wave32_shfl_xor(amax, 1));
+		amax = fmaxf(amax, wave32_shfl_xor(amax, 2));
+		amax = fmaxf(amax, wave32_shfl_xor(amax, 4));
+		if (k_lane == 0u)
+			sh_sx[row] = amax / 448.0f;
+		const float inv = (amax >= 1.0e-30f) ? (448.0f / amax) : 0.0f;
+#pragma unroll
+		for (uint32_t s = 0u; s < 4u; s++) {
+			const uint32_t pk = f32x4_to_fp8_e4m3fn_pk(fv[s].x * inv, fv[s].y * inv,
+								   fv[s].z * inv, fv[s].w * inv);
+			__builtin_memcpy(sh_A8[s] + row * WMMA_LDS + k_lane * 4u, &pk, sizeof(pk));
+		}
+	}
 }
 
 #endif /* CINDER_HIP_WMMA_HIP */

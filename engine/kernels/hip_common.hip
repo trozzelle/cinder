@@ -187,6 +187,17 @@ __device__ __forceinline__ float wave32_shfl_xor(float v, int lane_mask)
 	return __shfl_xor(v, lane_mask, 32);
 }
 
+/* Wave32 arbitrary lane read: every one of the 32 lanes must participate */
+__device__ __forceinline__ uint32_t wave32_shfl(uint32_t v, int src_lane)
+{
+	return static_cast<uint32_t>(__shfl(static_cast<int>(v), src_lane, 32));
+}
+
+__device__ __forceinline__ float wave32_shfl(float v, int src_lane)
+{
+	return __shfl(v, src_lane, 32);
+}
+
 /*
  * In-register orthonormal 128-point Sylvester Walsh-Hadamard transform across one wave32.
  * Lane l holds elements 4 * l + i (i = 0..3): the two low index bits are butterflied inside the
