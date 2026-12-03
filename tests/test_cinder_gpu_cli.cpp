@@ -757,6 +757,215 @@ void test_symlink_state_dir_rejected()
 	std::printf("  [PASS] symlink_state_dir_rejected\n");
 }
 
+void test_sighup_process_group_cleanup()
+{
+	const std::string root = make_temp_dir("sighup");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	GpuPlatformOps ops = svc.make_ops();
+
+	const std::string gpid_file  = root + "/grandchild.pid";
+	const std::string ready_file = root + "/ready";
+
+	std::fflush(stdout);
+	std::fflush(stderr);
+	pid_t child = ::fork();
+	assert(child >= 0);
+	if (child == 0) {
+		InstallPaths paths;
+		int rc = cmd_gpu_with_ops(
+			paths,
+			{"run", "--device", "metal", "--state-dir", state_dir, "--",
+			 "/bin/sh", "-c",
+			 "sleep 30 & echo $! > '" + gpid_file + "'; touch '" + ready_file + "'; wait"},
+			ops);
+		_exit(rc);
+	}
+
+	assert(wait_for_file(ready_file));
+	pid_t gpid = static_cast<pid_t>(std::strtol(trim_newlines(read_file_text(gpid_file)).c_str(), nullptr, 10));
+	assert(gpid > 0 && ::kill(gpid, 0) == 0);
+
+	assert(::kill(child, SIGHUP) == 0);
+	int ws = 0;
+	while (::waitpid(child, &ws, 0) < 0 && errno == EINTR) {}
+	assert(WIFSIGNALED(ws) && WTERMSIG(ws) == SIGHUP);
+	assert(wait_for_pid_dead(gpid, 5000));
+
+	auto st_res = run_gpu_captured({"status", "--json", "--state-dir", state_dir}, ops);
+	assert(st_res.exit_code == 0);
+	JsonValue st_json = parse_json_or_die(st_res.stdout_str);
+	assert(st_json["devices"]["metal"]["state"].as_string() == "idle");
+	assert(st_json["history"].as_array().size() == 1u);
+	assert(st_json["history"].as_array()[0]["status"].as_string() == "cancelled");
+
+	rm_rf(root);
+	std::printf("  [PASS] sighup_process_group_cleanup\n");
+}
+
+void test_logs_follow_and_log_truncation()
+{
+	const std::string root = make_temp_dir("logs_follow");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	GpuPlatformOps ops = svc.make_ops();
+
+	/* Pre-populate a stale job_0001.log before state.json exists; submit must truncate it. */
+	std::string err;
+	assert(ensure_safe_gpu_state_dir(state_dir, err) == 0);
+	write_file_text(state_dir + "/jobs/job_0001.log", "STALE_OLD_LINE\n");
+
+	const std::string gate = root + "/gate";
+	auto s1 = run_gpu_captured(
+		{"submit", "--device", "metal", "--state-dir", state_dir, "--",
+		 "/bin/sh", "-c",
+		 "echo first_line; while [ ! -f '" + gate + "' ]; do sleep 0.02; done; echo final_line"},
+		ops);
+	assert(s1.exit_code == 0);
+	const std::string id1 = trim_newlines(s1.stdout_str);
+	assert(id1 == "job_0001");
+
+	/* Start `logs -f` in a child while job is still running, then release gate. */
+	int pipefd[2] = {-1, -1};
+	assert(::pipe(pipefd) == 0);
+	std::fflush(stdout);
+	std::fflush(stderr);
+	pid_t lpid = ::fork();
+	assert(lpid >= 0);
+	if (lpid == 0) {
+		::close(pipefd[0]);
+		::dup2(pipefd[1], STDOUT_FILENO);
+		::close(pipefd[1]);
+		InstallPaths paths;
+		int rc = cmd_gpu_with_ops(paths, {"logs", id1, "-f", "--state-dir", state_dir}, ops);
+		std::fflush(stdout);
+		_exit(rc);
+	}
+	::close(pipefd[1]);
+
+	::usleep(120000);
+	write_file_text(gate, "go\n");
+
+	std::string followed;
+	char buf[1024];
+	while (true) {
+		ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+		if (n > 0)
+			followed.append(buf, static_cast<size_t>(n));
+		else if (n < 0 && errno == EINTR)
+			continue;
+		else
+			break;
+	}
+	::close(pipefd[0]);
+	int ws = 0;
+	while (::waitpid(lpid, &ws, 0) < 0 && errno == EINTR) {}
+	assert(WIFEXITED(ws) && WEXITSTATUS(ws) == 0);
+	assert(followed == "first_line\nfinal_line\n");
+
+	rm_rf(root);
+	std::printf("  [PASS] logs_follow_and_log_truncation\n");
+}
+
+void test_cancel_force_and_restore_failure_single_attempt()
+{
+	const std::string root = make_temp_dir("force_restore");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	svc.set_running({"com.cinder.loom-serve"});
+	GpuPlatformOps ops = svc.make_ops();
+
+	/* Simulate permanently disabled LaunchAgent (start_service always returns -EPERM). */
+	const std::string start_attempts_file = root + "/start_attempts.log";
+	ops.start_service = [start_attempts_file](const std::string &lbl) -> int {
+		std::ofstream ofs(start_attempts_file, std::ios::out | std::ios::app);
+		ofs << lbl << "\n";
+		return -EPERM;
+	};
+
+	auto r1 = run_gpu_captured({"run", "--device", "r9700", "--state-dir", state_dir, "--", "/usr/bin/true"}, ops);
+	assert(r1.exit_code == 0);
+	/* Repeated status calls MUST NOT retry the permanently failing start_service. */
+	assert(run_gpu_captured({"status", "--json", "--state-dir", state_dir}, ops).exit_code == 0);
+	assert(run_gpu_captured({"status", "--json", "--state-dir", state_dir}, ops).exit_code == 0);
+	assert(read_file_text(start_attempts_file) == "com.cinder.loom-serve\n");
+
+	/* cancel --force kills a child that ignores SIGTERM. */
+	const std::string ready = root + "/trap.ready";
+	auto sf = run_gpu_captured(
+		{"submit", "--device", "metal", "--state-dir", state_dir, "--",
+		 "/bin/sh", "-c", "trap '' TERM; touch '" + ready + "'; sleep 30"},
+		ops);
+	assert(sf.exit_code == 0);
+	const std::string idf = trim_newlines(sf.stdout_str);
+	assert(wait_for_file(ready));
+
+	assert(run_gpu_captured({"cancel", idf, "--force", "--state-dir", state_dir}, ops).exit_code == 0);
+	auto wf = run_gpu_captured({"wait", idf, "--json", "--timeout", "10", "--state-dir", state_dir}, ops);
+	assert(wf.exit_code != 0);
+	JsonValue wf_json = parse_json_or_die(wf.stdout_str);
+	assert(wf_json["status"].as_string() == "cancelled");
+
+	rm_rf(root);
+	std::printf("  [PASS] cancel_force_and_restore_failure_single_attempt\n");
+}
+
+void test_worker_killed_retains_lease_while_child_pgid_alive()
+{
+	const std::string root = make_temp_dir("orphan_pgid");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	svc.set_running({"com.cinder.loom-serve"});
+	GpuPlatformOps ops = svc.make_ops();
+
+	const std::string ready = root + "/orph.ready";
+	auto s1 = run_gpu_captured(
+		{"submit", "--device", "r9700", "--state-dir", state_dir, "--",
+		 "/bin/sh", "-c", "touch '" + ready + "'; sleep 30"},
+		ops);
+	assert(s1.exit_code == 0);
+	const std::string id1 = trim_newlines(s1.stdout_str);
+	assert(wait_for_file(ready));
+
+	GpuSchedState cur;
+	std::string err;
+	for (int i = 0; i < 50; ++i) {
+		assert(load_gpu_sched_state_file(state_dir + "/state.json", cur, err) == 0);
+		if (!cur.active.empty() && cur.active[0].child_pgid > 0)
+			break;
+		::usleep(20000);
+	}
+	assert(cur.active.size() == 1u && cur.active[0].id == id1);
+	const pid_t wpid = static_cast<pid_t>(cur.active[0].worker_pid);
+	const pid_t pgid = static_cast<pid_t>(cur.active[0].child_pgid);
+
+	/* Kill ONLY worker_pid while leaving child_pgid alive -> lease MUST stay held! */
+	(void)::kill(wpid, SIGKILL);
+	assert(wait_for_pid_dead(wpid, 5000));
+
+	auto st_mid = run_gpu_captured({"status", "--json", "--state-dir", state_dir}, ops);
+	assert(st_mid.exit_code == 0);
+	JsonValue mid_json = parse_json_or_die(st_mid.stdout_str);
+	assert(mid_json["devices"]["r9700"]["state"].as_string() == "busy");
+	assert(mid_json["active"].as_array().size() == 1u);
+	assert(svc.read_events().size() == 1u); /* STOP only, NOT restored while child still runs! */
+
+	/* Now kill the orphaned child_pgid -> status reaps job and restores loom-serve! */
+	(void)::kill(-pgid, SIGKILL);
+	assert(wait_for_pid_dead(pgid, 5000));
+
+	auto st_end = run_gpu_captured({"status", "--json", "--state-dir", state_dir}, ops);
+	assert(st_end.exit_code == 0);
+	JsonValue end_json = parse_json_or_die(st_end.stdout_str);
+	assert(end_json["devices"]["r9700"]["state"].as_string() == "idle");
+	assert(end_json["active"].as_array().empty());
+	auto evs = svc.read_events();
+	assert(evs.size() == 2u && evs[1] == "START com.cinder.loom-serve");
+
+	rm_rf(root);
+	std::printf("  [PASS] worker_killed_retains_lease_while_child_pgid_alive\n");
+}
+
 } /* namespace */
 
 int main()
@@ -770,6 +979,10 @@ int main()
 	test_pause_resume_isolation_and_stop_services();
 	test_auto_yield_burst_no_yield_telemetry_and_crash_recovery();
 	test_symlink_state_dir_rejected();
+	test_sighup_process_group_cleanup();
+	test_logs_follow_and_log_truncation();
+	test_cancel_force_and_restore_failure_single_attempt();
+	test_worker_killed_retains_lease_while_child_pgid_alive();
 	std::printf("All Cinder GPU scheduler CLI integration tests passed.\n");
 	return 0;
 }

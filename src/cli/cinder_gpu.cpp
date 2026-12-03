@@ -60,6 +60,10 @@ public:
 			installed_int_ = true;
 		if (::sigaction(SIGTERM, &sa, &old_term_) == 0)
 			installed_term_ = true;
+		if (::sigaction(SIGHUP, &sa, &old_hup_) == 0)
+			installed_hup_ = true;
+		if (::sigaction(SIGQUIT, &sa, &old_quit_) == 0)
+			installed_quit_ = true;
 	}
 
 	~SignalGuard()
@@ -77,6 +81,14 @@ public:
 			::sigaction(SIGTERM, &old_term_, nullptr);
 			installed_term_ = false;
 		}
+		if (installed_hup_) {
+			::sigaction(SIGHUP, &old_hup_, nullptr);
+			installed_hup_ = false;
+		}
+		if (installed_quit_) {
+			::sigaction(SIGQUIT, &old_quit_, nullptr);
+			installed_quit_ = false;
+		}
 	}
 
 	SignalGuard(const SignalGuard &) = delete;
@@ -85,8 +97,12 @@ public:
 private:
 	struct sigaction old_int_ {};
 	struct sigaction old_term_ {};
+	struct sigaction old_hup_ {};
+	struct sigaction old_quit_ {};
 	bool installed_int_  = false;
 	bool installed_term_ = false;
+	bool installed_hup_  = false;
+	bool installed_quit_ = false;
 };
 
 void reraise_signal_default(int sig)
@@ -99,6 +115,19 @@ void reraise_signal_default(int sig)
 	sa.sa_flags = 0;
 	::sigaction(sig, &sa, nullptr);
 	::raise(sig);
+}
+
+/* Safely transfer controlling TTY foreground process group while blocking SIGTTOU. */
+void set_tty_fg_pgrp_safe(int fd, pid_t pgrp)
+{
+	sigset_t block, prev;
+	sigemptyset(&block);
+	sigaddset(&block, SIGTTOU);
+	sigaddset(&block, SIGTTIN);
+	if (::sigprocmask(SIG_BLOCK, &block, &prev) == 0) {
+		(void)::tcsetpgrp(fd, pgrp);
+		(void)::sigprocmask(SIG_SETMASK, &prev, nullptr);
+	}
 }
 
 std::string state_file_path(const std::string &state_dir)
@@ -282,6 +311,7 @@ void ensure_r9700_yielded(const std::string &state_dir,
 {
 	const int64_t my_pid = static_cast<int64_t>(::getpid());
 	bool claimed = false;
+	bool timed_out_waiting = false;
 
 	for (uint32_t attempt = 0u; attempt < kYieldTransitionRetries; ++attempt) {
 		bool need_yield = false;
@@ -309,25 +339,28 @@ void ensure_r9700_yielded(const std::string &state_dir,
 		if (rc != 0 || !need_yield || claimed)
 			break;
 		if (busy) {
+			if (attempt + 1u == kYieldTransitionRetries)
+				timed_out_waiting = true;
 			ops.sleep_ms(50u);
 			if (g_gpu_sig != 0)
 				break;
 		}
 	}
 
-	if (!claimed)
+	if (!claimed) {
+		if (timed_out_waiting) {
+			std::fprintf(stderr,
+				     "cinder gpu: warning: timed out waiting for R9700 service yield transition\n");
+		}
 		return;
+	}
 
 	bool stopped_any = false;
 	const std::vector<std::string> running = ops.list_running_servers();
 	for (const auto &lbl : running) {
-		int stop_rc = ops.stop_service(lbl);
-		if (stop_rc != 0) {
-			std::fprintf(stderr, "cinder gpu: warning: failed to yield service %s (rc=%d)\n",
-				     lbl.c_str(), stop_rc);
-		}
-		stopped_any = true;
-		std::string err;
+		/* Persist label BEFORE stopping service so a crash during bootout cannot
+		 * permanently lose track of a stopped LaunchAgent. */
+		std::string rec_err;
 		(void)with_locked_state(
 			state_dir, ops,
 			[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
@@ -335,7 +368,14 @@ void ensure_r9700_yielded(const std::string &state_dir,
 					dirty = true;
 				return 0;
 			},
-			err);
+			rec_err);
+
+		int stop_rc = ops.stop_service(lbl);
+		if (stop_rc != 0) {
+			std::fprintf(stderr, "cinder gpu: warning: failed to yield service %s (rc=%d)\n",
+				     lbl.c_str(), stop_rc);
+		}
+		stopped_any = true;
 	}
 
 	/* If we stopped a managed server, wait briefly for cinderd active_clients to drain. */
@@ -420,23 +460,24 @@ void maybe_restore_r9700_services(const std::string &state_dir, const GpuPlatfor
 			break;
 
 		int start_rc = ops.start_service(lbl);
-		if (start_rc == 0 || start_rc == -ENOENT) {
-			(void)with_locked_state(
-				state_dir, ops,
-				[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
-					auto &v = st.yield_state.yielded_labels;
-					auto it = std::find(v.begin(), v.end(), lbl);
-					if (it != v.end()) {
-						v.erase(it);
-						dirty = true;
-					}
-					return 0;
-				},
-				err);
-		} else {
-			std::fprintf(stderr, "cinder gpu: warning: failed to restore service %s (rc=%d)\n",
+		if (start_rc != 0 && start_rc != -ENOENT) {
+			std::fprintf(stderr, "cinder gpu: warning: failed to restore service %s (rc=%d); skipping further retries\n",
 				     lbl.c_str(), start_rc);
 		}
+		/* Always clear label after attempting restore (success, missing plist, or failure)
+		 * so a disabled service is not retried on every status/wait poll. */
+		(void)with_locked_state(
+			state_dir, ops,
+			[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
+				auto &v = st.yield_state.yielded_labels;
+				auto it = std::find(v.begin(), v.end(), lbl);
+				if (it != v.end()) {
+					v.erase(it);
+					dirty = true;
+				}
+				return 0;
+			},
+			err);
 	}
 
 	std::string err;
@@ -475,6 +516,10 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 	}
 
 	const std::string dev_env = format_gpu_device_mask(job.devices);
+	const pid_t parent_pgrp   = ::getpgrp();
+	const bool handoff_tty    = !detached_stdio &&
+				    ::isatty(STDIN_FILENO) != 0 &&
+				    ::tcgetpgrp(STDIN_FILENO) == parent_pgrp;
 
 	std::fflush(stdout);
 	std::fflush(stderr);
@@ -488,12 +533,16 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 
 	if (child == 0) {
 		(void)::setpgid(0, 0);
+		if (handoff_tty)
+			set_tty_fg_pgrp_safe(STDIN_FILENO, ::getpid());
 
 		struct sigaction dfl {};
 		dfl.sa_handler = SIG_DFL;
 		sigemptyset(&dfl.sa_mask);
 		::sigaction(SIGINT, &dfl, nullptr);
 		::sigaction(SIGTERM, &dfl, nullptr);
+		::sigaction(SIGHUP, &dfl, nullptr);
+		::sigaction(SIGQUIT, &dfl, nullptr);
 
 		if (detached_stdio) {
 			if (!job.cwd.empty())
@@ -530,8 +579,10 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 		_exit(e == ENOENT ? 127 : 126);
 	}
 
-	/* Establish child's own process group from parent side too (closes fork/exec race). */
+	/* Establish child's own process group (and TTY handoff if interactive) from parent side too. */
 	(void)::setpgid(child, child);
+	if (handoff_tty)
+		set_tty_fg_pgrp_safe(STDIN_FILENO, child);
 
 	{
 		std::string err;
@@ -555,14 +606,26 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 	bool reaped = false;
 
 	while (!reaped) {
-		pid_t wr = ::waitpid(child, &wstatus, WNOHANG);
+		pid_t wr = ::waitpid(child, &wstatus, WNOHANG | WUNTRACED);
 		if (wr == child) {
+			if (WIFSTOPPED(wstatus)) {
+				/* Propagate job-control stop cleanly and restore TTY on resume. */
+				if (handoff_tty)
+					set_tty_fg_pgrp_safe(STDIN_FILENO, parent_pgrp);
+				(void)::raise(SIGSTOP);
+				if (handoff_tty)
+					set_tty_fg_pgrp_safe(STDIN_FILENO, child);
+				(void)::kill(-child, SIGCONT);
+				continue;
+			}
 			reaped = true;
 			break;
 		}
 		if (wr < 0) {
 			if (errno == EINTR)
 				continue;
+			if (handoff_tty)
+				set_tty_fg_pgrp_safe(STDIN_FILENO, parent_pgrp);
 			out.exit_code = -1;
 			out.status    = GpuJobStatus::Failed;
 			out.error     = std::string("waitpid failed: ") + std::strerror(errno);
@@ -585,7 +648,7 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 				terminating = true;
 				cancelled   = true;
 				out.caught_sig = sig;
-				int fwd_sig = (sig == SIGINT) ? SIGINT : SIGTERM;
+				int fwd_sig = (sig == SIGINT || sig == SIGHUP || sig == SIGQUIT) ? sig : SIGTERM;
 				(void)::kill(-child, fwd_sig);
 			}
 		} else {
@@ -595,6 +658,19 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 		}
 
 		ops.sleep_ms(50u);
+	}
+
+	if (handoff_tty)
+		set_tty_fg_pgrp_safe(STDIN_FILENO, parent_pgrp);
+
+	/* When the child owned the foreground TTY, Ctrl-C/Ctrl-\/SIGHUP may hit the child
+	 * directly without signalling cinder; treat those as an interrupted cancellation. */
+	if (handoff_tty && !cancelled && WIFSIGNALED(wstatus)) {
+		int tsig = WTERMSIG(wstatus);
+		if (tsig == SIGINT || tsig == SIGTERM || tsig == SIGHUP || tsig == SIGQUIT) {
+			cancelled      = true;
+			out.caught_sig = tsig;
+		}
 	}
 
 	/* On signal/cancel, sweep any surviving members in the child's process group
@@ -1040,6 +1116,10 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 		state_dir, ops,
 		[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &pruned) -> int {
 			job.id             = allocate_next_gpu_job_id(st);
+			if (job.id.empty()) {
+				err = "exhausted GPU job ID space";
+				return -ERANGE;
+			}
 			job.devices        = dev_mask;
 			job.mode           = GpuJobMode::Sync;
 			job.status         = GpuJobStatus::Queued;
@@ -1283,6 +1363,10 @@ int cmd_gpu_submit(const InstallPaths &paths,
 		state_dir, ops,
 		[&](GpuSchedState &st, bool &dirty, std::vector<std::string> &) -> int {
 			job_id = allocate_next_gpu_job_id(st);
+			if (job_id.empty()) {
+				err = "exhausted GPU job ID space";
+				return -ERANGE;
+			}
 			dirty = true;
 			return 0;
 		},
@@ -1293,7 +1377,7 @@ int cmd_gpu_submit(const InstallPaths &paths,
 	}
 
 	const std::string lp = job_log_path(state_dir, job_id);
-	int logfd = ::open(lp.c_str(), O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	int logfd = ::open(lp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (logfd < 0) {
 		std::fprintf(stderr, "cinder gpu submit: failed to create log '%s': %s\n",
 			     lp.c_str(), std::strerror(errno));
@@ -1641,6 +1725,16 @@ int cmd_gpu_logs(const std::vector<std::string> &args, const GpuPlatformOps &ops
 
 	SignalGuard sig_guard;
 	while (g_gpu_sig == 0) {
+		/* Check terminal status BEFORE draining so bytes written right before
+		 * transition to terminal state are always flushed before exiting. */
+		bool terminal = true;
+		GpuSchedState st;
+		std::string ignore_err;
+		if (load_gpu_sched_state_file(state_file_path(state_dir), st, ignore_err) == 0) {
+			if (const GpuJobRecord *j = find_gpu_job(st, job_id))
+				terminal = gpu_job_status_is_terminal(j->status);
+		}
+
 		bool saw_data = false;
 		while (true) {
 			ssize_t n = ::read(fd, buf, sizeof(buf));
@@ -1656,14 +1750,7 @@ int cmd_gpu_logs(const std::vector<std::string> &args, const GpuPlatformOps &ops
 		if (saw_data)
 			std::fflush(stdout);
 
-		bool terminal = true;
-		GpuSchedState st;
-		std::string ignore_err;
-		if (load_gpu_sched_state_file(state_file_path(state_dir), st, ignore_err) == 0) {
-			if (const GpuJobRecord *j = find_gpu_job(st, job_id))
-				terminal = gpu_job_status_is_terminal(j->status);
-		}
-		if (terminal && !saw_data)
+		if (terminal)
 			break;
 		ops.sleep_ms(kPollIntervalMs);
 	}
@@ -1957,7 +2044,8 @@ GpuPlatformOps default_gpu_platform_ops()
 {
 	GpuPlatformOps ops;
 	ops.is_pid_alive = [](int64_t pid) -> bool {
-		if (pid <= 0)
+		/* Positive pid checks a single process; negative -pgid (< -1) checks a process group. */
+		if (pid == 0 || pid == -1)
 			return false;
 		if (::kill(static_cast<pid_t>(pid), 0) == 0)
 			return true;
