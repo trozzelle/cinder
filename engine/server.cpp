@@ -1622,9 +1622,10 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		send_json_error(fd, 400, perr);
 		return;
 	}
-	std::shared_ptr<TokenConstraint> constraint;
+	std::shared_ptr<GrammarConstraint> gconstraint;
 	if (grammar)
-		constraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
+		gconstraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
+	std::shared_ptr<TokenConstraint> constraint = gconstraint;
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
@@ -1777,6 +1778,17 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 		} else {
 			sse.finish_eof();
 		}
+		return;
+	}
+	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "stop". */
+	if (gconstraint && gconstraint->overflowed()) {
+		if (!sse.started)
+			send_json_error(fd, 500,
+					"the response_format / tool grammar exceeded the decoder's parse-state limit; "
+					"simplify the schema (fewer anyOf branches or optional properties)",
+					"server_error");
+		else
+			sse.finish_eof();
 		return;
 	}
 

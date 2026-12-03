@@ -2327,6 +2327,17 @@ void test_serve_structured_outputs(const fs::path &dir)
 		      "unsupported schema keyword");
 		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"$ref":"#/$defs/none"}}})", "$ref"),
 		      "unresolvable $ref");
+		{
+			std::string props, branches;
+			for (int i = 0; i < 46; i++) {
+				props += (i ? "," : "") + std::string("\"f") + std::to_string(i) + R"(":{"type":"string"})";
+				branches += (i ? "," : "") + std::string(R"({"required":["f)") + std::to_string(i) + "\"]}";
+			}
+			CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{)" + props +
+						R"(},"additionalProperties":false,"anyOf":[)" + branches + "]}}}",
+					"ambiguous"),
+			      "schema whose anyOf branches overflow the matcher is a 400, not an empty completion");
+		}
 		CHECK(expect400(R"("json")", "response_format"), "non-object response_format");
 	}
 	/* 5. Four concurrent constrained clients (mixed streaming, sampling seeds) in one batch. */
@@ -2397,8 +2408,10 @@ void test_serve_structured_outputs(const fs::path &dir)
 					content = first_content(j);
 					finish  = ch->find("finish_reason")->as_string();
 				}
-				if (content.empty()) {
-					CHECK(finish == "length", "an empty answer only happens when thinking hits max_tokens");
+				if (finish == "length") {
+					/* Cut off by max_tokens (thinking or a late answer): whatever answer text exists is a JSON prefix. */
+					const size_t f = content.find_first_not_of(" \t\r\n");
+					CHECK(f == std::string::npos || content[f] == '{', "a truncated answer is still constrained JSON: " + content);
 					continue;
 				}
 				CHECK(finish == "stop" && schema_output_ok(content),
@@ -2408,10 +2421,10 @@ void test_serve_structured_outputs(const fs::path &dir)
 		}
 		CHECK(answered >= 2u, "some default-thinking runs must produce an answer: " + std::to_string(answered));
 	}
-	/* 8. Requests rejected or cancelled before they run are not counted as constrained. */
+	/* 8. The constrained counter is incremented by the worker for submitted requests only, so it never exceeds the total. */
 	CHECK(metric_u64(port, "cinder_serve_constrained_requests_total") >= 10u &&
 		      metric_u64(port, "cinder_serve_constrained_requests_total") <= metric_u64(port, "cinder_serve_requests_total"),
-	      "constrained request counter counts only submitted requests");
+	      "constrained request counter never exceeds submitted requests");
 	srv.stop();
 	std::printf("[PASS] serve_structured_outputs (json_schema/json_object, SSE, 4-client batch, cancel, 400s)\n");
 }
@@ -2526,6 +2539,38 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 			CHECK(s.done && s.finish == "tool_calls" && s.tool_calls.size() == 1u && tool_call_ok(s.tool_calls[0]) &&
 				      s.content.empty(),
 			      "default-thinking streamed forced call carries no whitespace content: '" + s.content + "'");
+			/* Sampled runs: some open a reasoning block before the call; every finished call has no content. */
+			size_t calls_done = 0u, after_reasoning = 0u;
+			for (int seed = 1; seed <= 12; seed++) {
+				const std::string sb = std::string(R"({"model":"q3-tools","messages":[{"role":"user","content":"Weather in Paris?"}],)") +
+						       R"("temperature":1.0,"seed":)" + std::to_string(seed) +
+						       R"(,"max_tokens":256,"parallel_tool_calls":false,"tool_choice":"required","tools":)" + kTestTools;
+				JsonValue sj = parse_resp_json(post_chat(port, sb + "}"));
+				const JsonValue *sc = first_choice(sj);
+				const JsonValue *sm = sc ? sc->find("message") : nullptr;
+				CHECK(sc && sm && sc->find("finish_reason"), "sampled forced call response shape");
+				const std::string fr = sc->find("finish_reason")->as_string();
+				if (fr == "tool_calls") {
+					const JsonValue *stc = sm->find("tool_calls");
+					CHECK(stc && stc->as_array().size() == 1u && tool_call_ok(stc->as_array()[0]) && sm->find("content") &&
+						      sm->find("content")->is_null(),
+					      "sampled forced call (seed " + std::to_string(seed) + "): " + json_stringify(sj));
+					calls_done++;
+					const JsonValue *rc = sm->find("reasoning_content");
+					after_reasoning += (rc && rc->is_string() && !rc->as_string().empty()) ? 1u : 0u;
+				} else {
+					CHECK(fr == "length", "a forced call only ends without a call at max_tokens: " + fr);
+				}
+				SseSummary ss = summarize_sse(post_chat(port, sb + R"(,"stream":true})"));
+				CHECK(ss.done && (ss.finish == "length" ||
+						  (ss.finish == "tool_calls" && ss.tool_calls.size() == 1u && tool_call_ok(ss.tool_calls[0]) &&
+						   ss.content.empty())),
+				      "sampled streamed forced call (seed " + std::to_string(seed) + "): finish=" + ss.finish + " content='" +
+					      ss.content + "'");
+			}
+			CHECK(calls_done >= 2u && after_reasoning >= 1u,
+			      "sampled forced calls must include calls after a reasoning block: calls=" + std::to_string(calls_done) +
+				      " after_reasoning=" + std::to_string(after_reasoning));
 		}
 		/* 6. Validation errors. */
 		{
