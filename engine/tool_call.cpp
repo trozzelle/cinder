@@ -64,7 +64,8 @@ bool parse_ordered(std::string_view text, JsonValue &out)
 	return json_parse(text, out, nullptr, po) == 0;
 }
 
-constexpr std::string_view kXmlParamTerm = "\n</parameter>\n";
+constexpr std::string_view kXmlParamTerm  = "\n</parameter>\n";
+constexpr std::string_view kXmlParamClose = "</parameter>";
 
 const ToolFunction *find_tool(const std::vector<ToolFunction> *tools, const std::string &name)
 {
@@ -270,14 +271,18 @@ size_t partial_tag_suffix(std::string_view buf, std::string_view tag)
 	return 0u;
 }
 
-/* Convert one Qwen XML parameter value using its JSON schema type(s). */
-JsonValue convert_xml_param(const std::string &raw, const JsonValue *schema)
+/*
+ * JSON types a Qwen XML parameter schema admits: its own type / enum / const and
+ * those of its anyOf / oneOf members, with local $ref resolved against root.
+ */
+std::vector<std::string> xml_schema_types(const JsonValue &root, const JsonValue *schema)
 {
 	std::vector<std::string> types;
-	auto collect = [&](const JsonValue &s) {
-		if (!s.is_object())
+	auto collect = [&](const JsonValue &s0) {
+		const JsonValue *s = json_schema_resolve(root, s0);
+		if (!s || !s->is_object())
 			return;
-		if (const JsonValue *t = s.find("type")) {
+		if (const JsonValue *t = s->find("type")) {
 			if (t->is_string())
 				types.push_back(t->as_string());
 			else if (t->is_array())
@@ -285,19 +290,32 @@ JsonValue convert_xml_param(const std::string &raw, const JsonValue *schema)
 					if (x.is_string())
 						types.push_back(x.as_string());
 		}
-		if (const JsonValue *en = s.find("enum"); en && en->is_array() && !en->as_array().empty()) {
-			const JsonValue &f = en->as_array()[0];
-			types.push_back(f.is_string() ? "string" : f.is_bool() ? "boolean" : f.is_int() ? "integer" : f.is_number() ? "number" : "object");
-		}
+		const JsonValue *lit = s->find("const");
+		if (const JsonValue *en = s->find("enum"); en && en->is_array() && !en->as_array().empty())
+			lit = &en->as_array()[0];
+		if (lit)
+			types.push_back(lit->is_string() ? "string" : lit->is_bool() ? "boolean" : lit->is_int() ? "integer"
+					: lit->is_number() ? "number" : lit->is_null() ? "null" : "object");
+		if (s->find("nullable") && s->find("nullable")->as_bool(false))
+			types.push_back("null");
 	};
 	if (schema) {
 		collect(*schema);
-		for (const char *k : {"anyOf", "oneOf"}) {
-			if (const JsonValue *alts = schema->find(k); alts && alts->is_array())
-				for (const JsonValue &a : alts->as_array())
-					collect(a);
+		if (const JsonValue *s = json_schema_resolve(root, *schema); s && s->is_object()) {
+			for (const char *k : {"anyOf", "oneOf"}) {
+				if (const JsonValue *alts = s->find(k); alts && alts->is_array())
+					for (const JsonValue &a : alts->as_array())
+						collect(a);
+			}
 		}
 	}
+	return types;
+}
+
+/* Convert one Qwen XML parameter value using its JSON schema type(s); root resolves local $ref. */
+JsonValue convert_xml_param(const std::string &raw, const JsonValue *schema, const JsonValue &root)
+{
+	const std::vector<std::string> types = xml_schema_types(root, schema);
 	auto has = [&](const char *t) { return std::find(types.begin(), types.end(), t) != types.end(); };
 	if (raw == "null" && (types.empty() || has("null")))
 		return JsonValue(nullptr);
@@ -330,6 +348,8 @@ JsonValue convert_xml_param(const std::string &raw, const JsonValue *schema)
 		if (l == "false")
 			return JsonValue(false);
 	}
+	if (has("null") && (t == "None" || t == "null"))
+		return JsonValue(nullptr);
 	if (has("object") || has("array")) {
 		JsonValue v;
 		if (parse_ordered(t, v) && (v.is_object() || v.is_array()))
@@ -377,7 +397,8 @@ bool ToolCallStreamParser::parse_qwen_xml(const std::string &body, std::vector<P
 	if (c.name.empty() || c.name.find('\n') != std::string::npos)
 		return false;
 	const ToolFunction *fn = find_tool(tools_, c.name);
-	const JsonValue *props = fn ? fn->parameters.find("properties") : nullptr;
+	const JsonValue *proot = fn ? json_schema_resolve(fn->parameters, fn->parameters) : nullptr;
+	const JsonValue *props = (proot && proot->is_object()) ? proot->find("properties") : nullptr;
 	JsonValue args = JsonValue::make_object();
 	size_t pos = gt + 1u;
 	static constexpr std::string_view kOpen = "<parameter=", kClose = "</parameter>";
@@ -405,7 +426,7 @@ bool ToolCallStreamParser::parse_qwen_xml(const std::string &body, std::vector<P
 		const JsonValue *ps = (props && props->is_object()) ? props->find(key) : nullptr;
 		if (key.empty())
 			return false;
-		args[key] = convert_xml_param(val, ps);
+		args[key] = convert_xml_param(val, ps, fn ? fn->parameters : args);
 		pos = next;
 	}
 	c.arguments = dumps_compact(args);
@@ -457,13 +478,14 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 	auto emit_text = [&](std::string_view t) {
 		if (t.empty())
 			return;
-		if (saw_call_) {
-			/* Hold whitespace between/after tool calls; flush it only before real text. */
+		if (saw_call_ || !emitted_text_) {
+			/* Hold whitespace before, between and after tool calls; flush it only before real text. */
 			hold_ws_.append(t);
 			if (trim_view(hold_ws_).empty())
 				return;
 			out_content.append(hold_ws_);
 			hold_ws_.clear();
+			emitted_text_ = true;
 			return;
 		}
 		out_content.append(t);
@@ -480,10 +502,12 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 				return;
 			}
 			static constexpr std::string_view kPyTag = "<|python_tag|>";
-			const bool maybe_tag = tv.size() < kPyTag.size() ? kPyTag.substr(0, tv.size()) == tv
-									  : tv.substr(0, kPyTag.size()) == kPyTag;
-			if (tv[0] == '{' || maybe_tag) {
+			if (tv[0] == '{' || (tv.size() >= kPyTag.size() && tv.substr(0, kPyTag.size()) == kPyTag)) {
 				state_ = State::Llama3Buffer;
+			} else if (tv.size() < kPyTag.size() && kPyTag.substr(0, tv.size()) == tv) {
+				if (!final)
+					return; /* still a strict prefix of the tag: decide on more text */
+				leading_ws_only_ = false;
 			} else {
 				leading_ws_only_ = false;
 			}
@@ -543,8 +567,6 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 				}
 				emit_text(std::string_view(pending_).substr(0, pending_.size() - hold));
 				pending_.erase(0, pending_.size() - hold);
-				if (final && saw_call_)
-					hold_ws_.clear();
 				return;
 			}
 			emit_text(std::string_view(pending_).substr(0, at));
@@ -599,6 +621,10 @@ void ToolCallStreamParser::feed(std::string_view text, std::string &out_content,
 void ToolCallStreamParser::finish(std::string &out_content, std::vector<ParsedToolCall> &out_calls)
 {
 	drain(out_content, out_calls, true);
+	/* Whitespace-only text next to tool calls is dropped; without calls it is the content. */
+	if (!saw_call_)
+		out_content.append(hold_ws_);
+	hold_ws_.clear();
 }
 
 /* ------------------------------------------------------------------------ */
@@ -607,15 +633,83 @@ void ToolCallStreamParser::finish(std::string &out_content, std::vector<ParsedTo
 
 namespace {
 
-int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &schema, GrammarBuilder::Seq &out,
-		  std::string *err)
+int xml_consecutive_optional_check(size_t run, std::string *err)
 {
-	const JsonValue *s = c.resolve(schema);
-	if (!s) {
-		set_err(err, c.error());
+	if (run > JsonSchemaCompiler::kMaxSchemaAlternatives) {
+		set_err(err, "more than 256 consecutive optional parameters are not supported");
+		return -ENOTSUP;
+	}
+	return 0;
+}
+
+bool has_string_assertions(const JsonValue &s)
+{
+	return s.find("pattern") || s.find("minLength") || s.find("maxLength");
+}
+
+/* Raw (unescaped) string value with min..max code points, then the parameter terminator. */
+int xml_bounded_string(GrammarBuilder &b, const JsonValue &s, GrammarBuilder::Seq &out, std::string *err)
+{
+	int64_t min_len = 0, max_len = -1;
+	if (const JsonValue *v = s.find("minLength")) {
+		if (!v->is_number() || v->as_int(-1) < 0) {
+			set_err(err, "'minLength' must be a non-negative integer");
+			return -EINVAL;
+		}
+		min_len = v->as_int(0);
+	}
+	if (const JsonValue *v = s.find("maxLength")) {
+		if (!v->is_number() || v->as_int(-1) < 0) {
+			set_err(err, "'maxLength' must be a non-negative integer");
+			return -EINVAL;
+		}
+		max_len = v->as_int(0);
+	}
+	if (max_len >= 0 && max_len < min_len) {
+		set_err(err, "'maxLength' is smaller than 'minLength'");
 		return -EINVAL;
 	}
-	auto free_text = [&]() { out.push_back(b.until(kXmlParamTerm)); return 0; };
+	if (min_len > 4096 || max_len > 4096) {
+		set_err(err, "string length bounds above 4096 are not supported");
+		return -ENOTSUP;
+	}
+	/* '<' is excluded so a bounded value can never contain the closing tag. */
+	ByteSet ascii;
+	ascii.set('\t');
+	ascii.set('\n');
+	ascii.set('\r');
+	ascii.set_range(0x20, 0x7E);
+	ascii.w['<' >> 6] &= ~(uint64_t{1} << ('<' & 63));
+	ByteSet cont, l2, l3, l4;
+	cont.set_range(0x80, 0xBF);
+	l2.set_range(0xC2, 0xDF);
+	l3.set_range(0xE0, 0xEF);
+	l4.set_range(0xF0, 0xF4);
+	const uint32_t unit = b.alt_rule({{b.chars(ascii)},
+					  {b.chars(l2), b.chars(cont)},
+					  {b.chars(l3), b.chars(cont), b.chars(cont)},
+					  {b.chars(l4), b.chars(cont), b.chars(cont), b.chars(cont)}});
+	const uint32_t umax = max_len < 0 ? kGrammarRepInf : static_cast<uint32_t>(max_len);
+	out.push_back(GrammarBuilder::ref(
+		b.repeat_rule({GrammarBuilder::ref(unit)}, {}, static_cast<uint32_t>(min_len), umax)));
+	b.append_literal(out, kXmlParamTerm);
+	return 0;
+}
+
+int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &root, const JsonValue &schema,
+		  GrammarBuilder::Seq &out, std::string *err)
+{
+	const JsonValue *s = json_schema_resolve(root, schema);
+	if (!s) {
+		set_err(err, "unresolvable $ref in tool parameters");
+		return -EINVAL;
+	}
+	/* Free text ends at the first closing tag, exactly where the parser ends it. */
+	auto free_text = [&]() {
+		out.push_back(b.until(kXmlParamClose));
+		b.append_literal(out, "\n");
+		return 0;
+	};
 	auto json_then_term = [&](const JsonValue &sub) {
 		uint32_t r = 0u;
 		int rc = c.compile(sub, r);
@@ -627,20 +721,22 @@ int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &sch
 		b.append_literal(out, kXmlParamTerm);
 		return 0;
 	};
-	if (!s->is_object())
+	if (!s->is_object()) {
+		if (s->is_bool() && !s->as_bool()) {
+			set_err(err, "schema 'false' can never be satisfied");
+			return -EINVAL;
+		}
 		return free_text();
+	}
 	if (const JsonValue *en = s->find("enum"); en && en->is_array() && !en->as_array().empty()) {
 		bool all_str = true;
 		for (const JsonValue &v : en->as_array())
 			all_str = all_str && v.is_string();
 		if (all_str) {
-			std::vector<GrammarBuilder::Seq> alts;
-			for (const JsonValue &v : en->as_array()) {
-				GrammarBuilder::Seq a = b.literal(v.as_string());
-				b.append_literal(a, kXmlParamTerm);
-				alts.push_back(std::move(a));
-			}
-			out.push_back(GrammarBuilder::ref(b.alt_rule(std::move(alts))));
+			std::vector<std::string> lits;
+			for (const JsonValue &v : en->as_array())
+				lits.push_back(v.as_string() + std::string(kXmlParamTerm));
+			out.push_back(GrammarBuilder::ref(b.literal_set_rule(std::move(lits))));
 			return 0;
 		}
 		return json_then_term(*s);
@@ -650,32 +746,53 @@ int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &sch
 		b.append_literal(out, kXmlParamTerm);
 		return 0;
 	}
-	const JsonValue *t = s->find("type");
-	if (t && t->is_string()) {
-		const std::string &ty = t->as_string();
-		if (ty == "string")
-			return free_text();
-		if (ty == "boolean") {
-			std::vector<GrammarBuilder::Seq> alts;
-			for (const char *lit : {"true", "false", "True", "False"}) {
-				GrammarBuilder::Seq a = b.literal(lit);
-				b.append_literal(a, kXmlParamTerm);
-				alts.push_back(std::move(a));
+	const std::vector<std::string> types = xml_schema_types(root, s);
+	auto has = [&](const char *t) { return std::find(types.begin(), types.end(), t) != types.end(); };
+	if (types.empty())
+		return free_text(); /* no type information: the parser keeps the raw text */
+	if (has("string")) {
+		/* Strings are rendered raw, so the value is free text (the parser keeps it as a string). */
+		const JsonValue *t = s->find("type");
+		if (t && t->is_string() && t->as_string() == "string" && !s->find("anyOf") && !s->find("oneOf")) {
+			if (s->find("pattern")) {
+				set_err(err, "unsupported JSON schema keyword 'pattern'");
+				return -ENOTSUP;
 			}
-			out.push_back(GrammarBuilder::ref(b.alt_rule(std::move(alts))));
-			return 0;
+			if (s->find("minLength") || s->find("maxLength"))
+				return xml_bounded_string(b, *s, out, err);
+			return free_text();
 		}
-		return json_then_term(*s);
+		bool asserted = has_string_assertions(*s);
+		for (const char *k : {"anyOf", "oneOf"}) {
+			if (const JsonValue *alts = s->find(k); alts && alts->is_array()) {
+				for (const JsonValue &a : alts->as_array()) {
+					const JsonValue *ra = json_schema_resolve(root, a);
+					asserted = asserted || (ra && ra->is_object() && has_string_assertions(*ra));
+				}
+			}
+		}
+		if (asserted) {
+			set_err(err, "string assertions inside a union are not supported for this model's tool-call format");
+			return -ENOTSUP;
+		}
+		return free_text();
 	}
-	return free_text();
+	if (types.size() == 1u && types[0] == "boolean") {
+		std::vector<std::string> lits;
+		for (const char *lit : {"true", "false", "True", "False"})
+			lits.push_back(std::string(lit) + std::string(kXmlParamTerm));
+		out.push_back(GrammarBuilder::ref(b.literal_set_rule(std::move(lits))));
+		return 0;
+	}
+	return json_then_term(*s);
 }
 
 int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, int64_t &out_rule, std::string *err)
 {
 	JsonSchemaCompiler c(b, fn.parameters);
-	const JsonValue *root = c.resolve(fn.parameters);
+	const JsonValue *root = json_schema_resolve(fn.parameters, fn.parameters);
 	if (!root) {
-		set_err(err, c.error());
+		set_err(err, "unresolvable $ref in tool parameters");
 		return -EINVAL;
 	}
 	const JsonValue *props = root->is_object() ? root->find("properties") : nullptr;
@@ -690,7 +807,8 @@ int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, int64_t &out_rule
 		GrammarBuilder::Seq item = b.literal("<parameter=");
 		item.push_back(b.rep(name, 1u, 64u));
 		b.append_literal(item, ">\n");
-		item.push_back(b.until(kXmlParamTerm));
+		item.push_back(b.until(kXmlParamClose));
+		b.append_literal(item, "\n");
 		out_rule = b.repeat_rule(item, {}, 0u, kGrammarRepInf);
 		return 0;
 	}
@@ -700,11 +818,17 @@ int xml_params_rule(GrammarBuilder &b, const ToolFunction &fn, int64_t &out_rule
 			if (r.is_string())
 				required.push_back(r.as_string());
 	const auto keys = props->ordered_keys();
+	size_t run = 0u;
+	for (const std::string *k : keys) {
+		run = std::find(required.begin(), required.end(), *k) != required.end() ? 0u : run + 1u;
+		if (int rc = xml_consecutive_optional_check(run, err); rc != 0)
+			return rc;
+	}
 	int64_t next = -1;
 	for (size_t ii = keys.size(); ii-- > 0;) {
 		const std::string &k = *keys[ii];
 		GrammarBuilder::Seq s = b.literal("<parameter=" + k + ">\n");
-		int rc = xml_value_seq(b, c, *props->find(k), s, err);
+		int rc = xml_value_seq(b, c, fn.parameters, *props->find(k), s, err);
 		if (rc != 0)
 			return rc;
 		if (next >= 0)
@@ -756,8 +880,16 @@ int build_tool_call_grammar(const ToolGrammarSpec &spec, Grammar &out, std::stri
 		} else {
 			uint32_t args = 0u;
 			if (fn.has_parameters) {
+				/* Arguments must be a JSON object whatever the schema's root allows. */
+				JsonValue parts = JsonValue::make_array();
+				parts.push_back(fn.parameters);
+				JsonValue obj = JsonValue::make_object();
+				obj["type"] = "object";
+				parts.push_back(std::move(obj));
+				JsonValue wrapped = JsonValue::make_object();
+				wrapped["allOf"]  = std::move(parts);
 				JsonSchemaCompiler c(b, fn.parameters);
-				int rc = c.compile(fn.parameters, args);
+				int rc = c.compile(wrapped, args);
 				if (rc != 0) {
 					set_err(err, "tool '" + fn.name + "': " + c.error());
 					return rc;
@@ -786,8 +918,7 @@ int build_tool_call_grammar(const ToolGrammarSpec &spec, Grammar &out, std::stri
 	if (spec.parallel && spec.fmt != ToolCallFormat::Llama3Json)
 		calls = b.repeat_rule({GrammarBuilder::ref(call)}, b.literal("\n"), 1u, kGrammarRepInf);
 
-	const uint32_t root = b.add_rule();
-	b.add_alt(root, {b.json_ws(), GrammarBuilder::ref(calls)});
+	uint32_t answer = calls;
 	if (spec.allow_json_content) {
 		uint32_t content = 0u;
 		if (spec.content_schema) {
@@ -800,9 +931,9 @@ int build_tool_call_grammar(const ToolGrammarSpec &spec, Grammar &out, std::stri
 		} else {
 			content = b.json_object_rule();
 		}
-		b.add_alt(root, {b.json_ws(), GrammarBuilder::ref(content)});
+		answer = b.alt_rule({{GrammarBuilder::ref(calls)}, {GrammarBuilder::ref(content)}});
 	}
-	return b.finish(root, out, err);
+	return finish_grammar_root(b, answer, spec.root, out, err);
 }
 
 } /* namespace cinder */

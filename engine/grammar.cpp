@@ -206,12 +206,105 @@ uint32_t GrammarBuilder::repeat_rule(const Seq &item, const Seq &sep, uint32_t m
 
 GElem GrammarBuilder::json_ws()
 {
+	/* ws ::= eps | ' ' | '\n' [ \t]{0,20}: one optional space, or one newline plus indentation. */
+	if (ws_rule_ == UINT32_MAX) {
+		ByteSet indent;
+		indent.set(' ');
+		indent.set('\t');
+		ws_rule_ = add_rule();
+		add_alt(ws_rule_, {});
+		add_alt(ws_rule_, {byte(' ')});
+		add_alt(ws_rule_, {byte('\n'), rep(indent, 0u, kJsonMaxWs)});
+	}
+	return ref(ws_rule_);
+}
+
+GElem GrammarBuilder::json_lead_ws()
+{
 	ByteSet ws;
 	ws.set(' ');
 	ws.set('\t');
 	ws.set('\n');
 	ws.set('\r');
 	return rep(ws, 0u, kJsonMaxWs);
+}
+
+uint32_t GrammarBuilder::literal_set_rule(std::vector<std::string> lits)
+{
+	std::sort(lits.begin(), lits.end());
+	lits.erase(std::unique(lits.begin(), lits.end()), lits.end());
+	/* Prefix tree with path compression: each rule fans out by distinct next byte only. */
+	auto build = [&](auto &&self, size_t lo, size_t hi, size_t depth) -> uint32_t {
+		const uint32_t r = add_rule();
+		size_t i = lo;
+		if (i < hi && lits[i].size() == depth) {
+			add_alt(r, {});
+			i++;
+		}
+		while (i < hi && !overflow_) {
+			const char b = lits[i][depth];
+			size_t j = i + 1u;
+			while (j < hi && lits[j][depth] == b)
+				j++;
+			size_t d2 = depth + 1u;
+			for (;;) {
+				bool extend = true;
+				for (size_t k = i; k < j && extend; k++)
+					extend = lits[k].size() > d2 && lits[k][d2] == lits[i][d2];
+				if (!extend)
+					break;
+				d2++;
+			}
+			Seq s = literal(std::string_view(lits[i]).substr(depth, d2 - depth));
+			if (!(j - i == 1u && lits[i].size() == d2))
+				s.push_back(ref(self(self, i, j, d2)));
+			add_alt(r, std::move(s));
+			i = j;
+		}
+		return r;
+	};
+	return build(build, 0u, lits.size(), 0u);
+}
+
+uint32_t GrammarBuilder::json_string_excluding_rule(std::vector<std::string> names)
+{
+	build_json_value_rules();
+	std::sort(names.begin(), names.end());
+	names.erase(std::unique(names.begin(), names.end()), names.end());
+	const ByteSet safe = json_string_safe_set();
+	/* free_tail ::= safe* tail '"' : the string already differs from every excluded name. */
+	const uint32_t free_tail = add_rule();
+	add_alt(free_tail, {rep(safe, 0u, kGrammarRepInf), ref(string_tail_rule_), byte('"')});
+	auto build = [&](auto &&self, size_t lo, size_t hi, size_t depth) -> uint32_t {
+		const uint32_t r = add_rule();
+		size_t i = lo;
+		const bool terminal = (i < hi && names[i].size() == depth);
+		if (terminal)
+			i++;
+		else
+			add_alt(r, {byte('"')});
+		ByteSet other = safe;
+		while (i < hi && !overflow_) {
+			const uint8_t b = static_cast<uint8_t>(names[i][depth]);
+			size_t j = i + 1u;
+			while (j < hi && static_cast<uint8_t>(names[j][depth]) == b)
+				j++;
+			if (safe.test(b)) {
+				other.w[b >> 6] &= ~(uint64_t{1} << (b & 63u));
+				add_alt(r, {byte(b), ref(self(self, i, j, depth + 1u))});
+			}
+			i = j;
+		}
+		if (!other.empty())
+			add_alt(r, {chars(other), ref(free_tail)});
+		/* Escapes leave the excluded-name prefix (names are matched on their unescaped spelling). */
+		add_alt(r, {ref(esc_rule_), ref(free_tail)});
+		return r;
+	};
+	const uint32_t body = build(build, 0u, names.size(), 0u);
+	const uint32_t r = add_rule();
+	add_alt(r, {byte('"'), ref(body)});
+	return r;
 }
 
 void GrammarBuilder::build_json_value_rules()
@@ -226,11 +319,32 @@ void GrammarBuilder::build_json_value_rules()
 	ByteSet esc_c;
 	for (char c : std::string_view("\"\\/bfnrt"))
 		esc_c.set(static_cast<uint8_t>(c));
+	ByteSet d_set;
+	d_set.set('d');
+	d_set.set('D');
+	ByteSet nonsurr_hi = digit_set(); /* first hex digit of a non-surrogate code unit: 0-9 a-c e-f */
+	nonsurr_hi.set_range('a', 'c');
+	nonsurr_hi.set_range('A', 'C');
+	nonsurr_hi.set_range('e', 'f');
+	nonsurr_hi.set_range('E', 'F');
+	ByteSet hi_surr; /* second digit of a high surrogate D800-DBFF */
+	hi_surr.set_range('8', '9');
+	hi_surr.set_range('a', 'b');
+	hi_surr.set_range('A', 'B');
+	ByteSet lo_surr; /* second digit of a low surrogate DC00-DFFF */
+	lo_surr.set_range('c', 'f');
+	lo_surr.set_range('C', 'F');
 
-	/* esc ::= '\' [\"\\/bfnrt] | '\' 'u' hex{4} */
+	/*
+	 * esc ::= '\' [\"\\/bfnrt] | '\u' non-surrogate | '\u' high-surrogate '\u' low-surrogate
+	 * (lone surrogates are rejected, like json_parse does).
+	 */
 	const uint32_t esc = add_rule();
 	add_alt(esc, {byte('\\'), chars(esc_c)});
-	add_alt(esc, {byte('\\'), byte('u'), chars(hex), chars(hex), chars(hex), chars(hex)});
+	add_alt(esc, {byte('\\'), byte('u'), chars(nonsurr_hi), chars(hex), chars(hex), chars(hex)});
+	add_alt(esc, {byte('\\'), byte('u'), chars(d_set), chars(range_set('0', '7')), chars(hex), chars(hex)});
+	add_alt(esc, {byte('\\'), byte('u'), chars(d_set), chars(hi_surr), chars(hex), chars(hex), byte('\\'), byte('u'),
+		      chars(d_set), chars(lo_surr), chars(hex), chars(hex)});
 	esc_rule_ = esc;
 
 	/* tail ::= eps | esc safe* tail ; string ::= '"' safe* tail '"' */
@@ -249,7 +363,7 @@ void GrammarBuilder::build_json_value_rules()
 	add_alt(integer_rule_, {ref(int_body)});
 	add_alt(integer_rule_, {byte('-'), ref(int_body)});
 
-	/* number ::= integer ('.' [0-9]{1,16})? ([eE] [+-]? [0-9]{1,3})? */
+	/* number ::= integer ('.' [0-9]{1,16})? ([eE] [+-]? [0-9]{1,2})? (finite doubles only) */
 	const uint32_t frac = add_rule();
 	add_alt(frac, {});
 	add_alt(frac, {byte('.'), rep(digit_set(), 1u, 16u)});
@@ -262,36 +376,52 @@ void GrammarBuilder::build_json_value_rules()
 	sign_set.set('-');
 	const uint32_t expo = add_rule();
 	add_alt(expo, {});
-	add_alt(expo, {chars(e_set), rep(sign_set, 0u, 1u), rep(digit_set(), 1u, 3u)});
+	add_alt(expo, {chars(e_set), rep(sign_set, 0u, 1u), rep(digit_set(), 1u, 2u)});
 	number_rule_ = add_rule();
 	add_alt(number_rule_, {ref(integer_rule_), ref(frac), ref(expo)});
 
-	value_rule_  = add_rule();
-	object_rule_ = add_rule();
-	array_rule_  = add_rule();
-
+	/*
+	 * Generic values nest at most kJsonMaxDepth containers deep (json_parse accepts 128),
+	 * built bottom-up: value_d -> object_d / array_d -> value_{d+1}.
+	 */
 	const GElem ws = json_ws();
-	/* members ::= string ws ':' ws value mtail ; mtail ::= eps | ws ',' ws string ws ':' ws value mtail */
-	const uint32_t mtail = add_rule();
-	add_alt(mtail, {});
-	add_alt(mtail, {ws, byte(','), ws, ref(string_rule_), ws, byte(':'), ws, ref(value_rule_), ref(mtail)});
-	add_alt(object_rule_, {byte('{'), ws, byte('}')});
-	add_alt(object_rule_, {byte('{'), ws, ref(string_rule_), ws, byte(':'), ws, ref(value_rule_), ref(mtail),
-			       ws, byte('}')});
-
-	const uint32_t atail = add_rule();
-	add_alt(atail, {});
-	add_alt(atail, {ws, byte(','), ws, ref(value_rule_), ref(atail)});
-	add_alt(array_rule_, {byte('['), ws, byte(']')});
-	add_alt(array_rule_, {byte('['), ws, ref(value_rule_), ref(atail), ws, byte(']')});
-
-	add_alt(value_rule_, {ref(object_rule_)});
-	add_alt(value_rule_, {ref(array_rule_)});
-	add_alt(value_rule_, {ref(string_rule_)});
-	add_alt(value_rule_, {ref(number_rule_)});
-	add_alt(value_rule_, literal("true"));
-	add_alt(value_rule_, literal("false"));
-	add_alt(value_rule_, literal("null"));
+	uint32_t inner = add_rule(); /* deepest level: scalars and empty containers */
+	add_alt(inner, {ref(string_rule_)});
+	add_alt(inner, {ref(number_rule_)});
+	add_alt(inner, literal("true"));
+	add_alt(inner, literal("false"));
+	add_alt(inner, literal("null"));
+	add_alt(inner, {byte('{'), ws, byte('}')});
+	add_alt(inner, {byte('['), ws, byte(']')});
+	for (uint32_t d = kJsonMaxDepth; d-- > 0u;) {
+		const uint32_t obj = add_rule();
+		const uint32_t arr = add_rule();
+		const uint32_t val = add_rule();
+		/* members ::= string ws ':' ws value mtail ; mtail ::= eps | ws ',' ws string ws ':' ws value mtail */
+		const uint32_t mtail = add_rule();
+		add_alt(mtail, {});
+		add_alt(mtail, {ws, byte(','), ws, ref(string_rule_), ws, byte(':'), ws, ref(inner), ref(mtail)});
+		add_alt(obj, {byte('{'), ws, byte('}')});
+		add_alt(obj, {byte('{'), ws, ref(string_rule_), ws, byte(':'), ws, ref(inner), ref(mtail), ws, byte('}')});
+		const uint32_t atail = add_rule();
+		add_alt(atail, {});
+		add_alt(atail, {ws, byte(','), ws, ref(inner), ref(atail)});
+		add_alt(arr, {byte('['), ws, byte(']')});
+		add_alt(arr, {byte('['), ws, ref(inner), ref(atail), ws, byte(']')});
+		add_alt(val, {ref(obj)});
+		add_alt(val, {ref(arr)});
+		add_alt(val, {ref(string_rule_)});
+		add_alt(val, {ref(number_rule_)});
+		add_alt(val, literal("true"));
+		add_alt(val, literal("false"));
+		add_alt(val, literal("null"));
+		inner = val;
+		if (d == 0u) {
+			value_rule_  = val;
+			object_rule_ = obj;
+			array_rule_  = arr;
+		}
+	}
 }
 
 uint32_t GrammarBuilder::json_string_rule() { build_json_value_rules(); return string_rule_; }
@@ -338,23 +468,59 @@ int GrammarBuilder::finish(uint32_t root, Grammar &out, std::string *err) const
 		set_err(err, "grammar root rule out of range");
 		return -EINVAL;
 	}
-	out = Grammar{};
-	out.sets = sets_;
-	out.root = root;
-	out.alt_begin.resize(nr + 1u);
-	for (size_t r = 0; r < nr; r++) {
-		if (rules_[r].empty()) {
-			set_err(err, "grammar rule " + std::to_string(r) + " has no alternatives");
-			return -EINVAL;
-		}
-		out.alt_begin[r] = static_cast<uint32_t>(out.alt_starts.size());
-		for (const Seq &s : rules_[r]) {
-			out.alt_starts.push_back(static_cast<uint32_t>(out.elems.size()));
+	for (const auto &alts : rules_) {
+		for (const Seq &s : alts) {
 			for (const GElem &e : s) {
 				if (e.kind == GElemKind::Ref && e.arg >= nr) {
 					set_err(err, "grammar reference to undefined rule");
 					return -EINVAL;
 				}
+			}
+		}
+	}
+	/*
+	 * Productive rules (derive at least one finite string), fixed point. Alternatives
+	 * that reference unproductive rules can never complete, so they are dropped: the
+	 * matcher then never steers generation into an unfinishable branch.
+	 */
+	std::vector<uint8_t> productive(nr, 0u);
+	auto alt_productive = [&](const Seq &s) {
+		for (const GElem &e : s) {
+			if (e.kind == GElemKind::Ref && !productive[e.arg])
+				return false;
+		}
+		return true;
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (size_t r = 0; r < nr; r++) {
+			if (productive[r])
+				continue;
+			for (const Seq &s : rules_[r]) {
+				if (alt_productive(s)) {
+					productive[r] = 1u;
+					changed = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!productive[root]) {
+		set_err(err, "grammar has no finite sentence (the schema can never be completed)");
+		return -EINVAL;
+	}
+
+	out = Grammar{};
+	out.sets = sets_;
+	out.root = root;
+	out.alt_begin.resize(nr + 1u);
+	for (size_t r = 0; r < nr; r++) {
+		out.alt_begin[r] = static_cast<uint32_t>(out.alt_starts.size());
+		for (const Seq &s : rules_[r]) {
+			if (!alt_productive(s))
+				continue;
+			out.alt_starts.push_back(static_cast<uint32_t>(out.elems.size()));
+			for (const GElem &e : s) {
 				if (e.kind == GElemKind::Rep && e.max == 0u)
 					continue; /* matches only the empty string */
 				out.elems.push_back(e);
@@ -628,6 +794,7 @@ void GrammarMatcher::reset()
 	tops_.clear();
 	accept_ = false;
 	fast_node_ = kNone;
+	overflow_  = false;
 	const Grammar &g = *g_;
 	for (uint32_t a = g.alt_begin[g.root]; a < g.alt_begin[g.root + 1u]; a++)
 		expand(g.alt_starts[a], kNone, -1, tops_, 0u, accept_, 0u);
@@ -661,8 +828,10 @@ void GrammarMatcher::add_top(std::vector<uint32_t> &out, size_t seg, uint32_t po
 		if (t.pos == pos && t.count == count && same_chain(t.parent, parent))
 			return;
 	}
-	if (out.size() - seg >= kMaxTopsPerState)
+	if (out.size() - seg >= kMaxTopsPerState) {
+		overflow_ = true; /* state no longer exact: the constraint fails safe (EOS only) */
 		return;
+	}
 	out.push_back(new_node(pos, parent, count));
 }
 
@@ -676,8 +845,10 @@ void GrammarMatcher::add_existing_top(std::vector<uint32_t> &out, size_t seg, ui
 		if (t.pos == n.pos && t.count == n.count && same_chain(t.parent, n.parent))
 			return;
 	}
-	if (out.size() - seg >= kMaxTopsPerState)
+	if (out.size() - seg >= kMaxTopsPerState) {
+		overflow_ = true;
 		return;
+	}
 	out.push_back(node);
 }
 
@@ -696,8 +867,10 @@ inline uint32_t rep_next_count(const GElem &e, uint32_t count)
 void GrammarMatcher::expand(uint32_t pos, uint32_t parent, int c, std::vector<uint32_t> &out, size_t seg,
 			    bool &accept, uint32_t depth)
 {
-	if (depth > kMaxExpandDepth)
+	if (depth > kMaxExpandDepth) {
+		overflow_ = true;
 		return;
+	}
 	const Grammar &g = *g_;
 	for (;;) {
 		const GElem &e = g.elems[pos];
@@ -1167,6 +1340,8 @@ void int_range(GrammarBuilder &b, bool has_lo, int64_t lo, bool has_hi, int64_t 
 bool json_number_to_i64(const JsonValue &v, bool ceil_mode, int64_t &out)
 {
 	if (v.is_int()) {
+		if (v.as_int() > 9000000000000000ll || v.as_int() < -9000000000000000ll)
+			return false;
 		out = v.as_int();
 		return true;
 	}
@@ -1279,17 +1454,70 @@ int JsonSchemaCompiler::compile_literals(const std::vector<const JsonValue *> &v
 {
 	if (vals.empty())
 		return fail(-EINVAL, "'enum' must not be empty");
-	std::vector<GrammarBuilder::Seq> alts;
+	/* Shortest round-trip number spelling (0.1, not 0.10000000000000001); prefix-shared alternatives. */
+	JsonDumpsOptions compact;
+	compact.compact = true;
+	std::vector<std::string> lits;
+	lits.reserve(vals.size());
 	for (const JsonValue *v : vals)
-		alts.push_back(b_.literal(json_stringify(*v)));
-	out_rule = b_.alt_rule(std::move(alts));
+		lits.push_back(json_dumps_python(*v, compact));
+	out_rule = b_.literal_set_rule(std::move(lits));
 	return 0;
 }
 
-int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&merged)
+namespace {
+
+std::vector<std::string> schema_types(const JsonValue &t)
 {
-	auto m = std::make_unique<JsonValue>(JsonValue::make_object());
+	std::vector<std::string> out;
+	if (t.is_string())
+		out.push_back(t.as_string());
+	else if (t.is_array())
+		for (const JsonValue &x : t.as_array())
+			if (x.is_string())
+				out.push_back(x.as_string());
+	return out;
+}
+
+bool is_lower_bound_key(const std::string &k)
+{
+	return k == "minimum" || k == "exclusiveMinimum" || k == "minLength" || k == "minItems";
+}
+
+bool is_upper_bound_key(const std::string &k)
+{
+	return k == "maximum" || k == "exclusiveMaximum" || k == "maxLength" || k == "maxItems";
+}
+
+} /* namespace */
+
+int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable)
+{
+	if (merge_depth_ >= 32u)
+		return fail(-EINVAL, "cyclic or too deeply nested 'allOf'/'$ref'");
+	struct DepthGuard {
+		uint32_t &d;
+		explicit DepthGuard(uint32_t &x) : d(x) { d++; }
+		~DepthGuard() { d--; }
+	} guard(merge_depth_);
+	auto unsat = [&](const std::string &msg) {
+		if (unsatisfiable) {
+			*unsatisfiable = true;
+			return -EINVAL;
+		}
+		return fail(-EINVAL, msg);
+	};
+
+	/* Property order: the referenced base first, then the extending siblings, then allOf entries. */
 	std::vector<const JsonValue *> parts;
+	if (const JsonValue *r = schema.find("$ref")) {
+		if (!r->is_string())
+			return fail(-EINVAL, "$ref must be a string");
+		const JsonValue *t = lookup_pointer(r->as_string());
+		if (!t)
+			return err_rc_;
+		parts.push_back(t);
+	}
 	{
 		JsonValue self = JsonValue::make_object();
 		for (const std::string *k : schema.ordered_keys()) {
@@ -1299,14 +1527,6 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 		owned_.push_back(std::make_unique<JsonValue>(std::move(self)));
 		parts.push_back(owned_.back().get());
 	}
-	if (const JsonValue *r = schema.find("$ref")) {
-		if (!r->is_string())
-			return fail(-EINVAL, "$ref must be a string");
-		const JsonValue *t = lookup_pointer(r->as_string());
-		if (!t)
-			return err_rc_;
-		parts.push_back(t);
-	}
 	if (const JsonValue *all = schema.find("allOf")) {
 		if (!all->is_array() || all->as_array().empty())
 			return fail(-EINVAL, "'allOf' must be a non-empty array");
@@ -1314,55 +1534,112 @@ int JsonSchemaCompiler::merge_all_of(const JsonValue &schema, const JsonValue *&
 			parts.push_back(&s);
 	}
 
+	auto m = std::make_unique<JsonValue>(JsonValue::make_object());
 	JsonValue props = JsonValue::make_object();
-	std::vector<std::string> required;
-	bool have_props = false;
+	std::vector<std::string> required, types;
+	bool have_props = false, have_types = false;
+	size_t n_nullable = 0u, n_null_restricting = 0u;
 	for (const JsonValue *p0 : parts) {
 		const JsonValue *p = resolve(*p0);
 		if (!p)
 			return err_rc_;
 		if (p->is_bool()) {
 			if (!p->as_bool())
-				return fail(-EINVAL, "'allOf' contains a false schema");
+				return unsat("'allOf' contains a false schema");
 			continue;
 		}
 		if (!p->is_object())
 			return fail(-EINVAL, "'allOf' entries must be schemas");
-		if (p->find("allOf") || (p->find("$ref") && p != p0)) {
+		if (p->find("allOf") || p->find("$ref")) {
 			const JsonValue *inner = nullptr;
-			int rc = merge_all_of(*p, inner);
+			int rc = merge_all_of(*p, inner, unsatisfiable);
 			if (rc != 0)
 				return rc;
 			p = inner;
 		}
+		const bool part_nullable = p->find("nullable") && p->find("nullable")->as_bool(false);
+		if (p->find("type") || p->find("enum") || p->find("const")) {
+			n_null_restricting++;
+			n_nullable += part_nullable ? 1u : 0u;
+		}
 		for (const std::string *k : p->ordered_keys()) {
 			const JsonValue &v = *p->find(*k);
+			const JsonValue *cur = m->find(*k);
 			if (*k == "properties" && v.is_object()) {
 				have_props = true;
-				for (const std::string *pk : v.ordered_keys())
-					props[*pk] = *v.find(*pk);
+				for (const std::string *pk : v.ordered_keys()) {
+					if (const JsonValue *prev = props.find(*pk)) {
+						/* Declared in several parts: the value must satisfy all of them. */
+						JsonValue arr = JsonValue::make_array();
+						arr.push_back(*prev);
+						arr.push_back(*v.find(*pk));
+						JsonValue both = JsonValue::make_object();
+						both["allOf"] = std::move(arr);
+						props[*pk]    = std::move(both);
+					} else {
+						props[*pk] = *v.find(*pk);
+					}
+				}
 			} else if (*k == "required" && v.is_array()) {
 				for (const JsonValue &r : v.as_array()) {
 					if (r.is_string() &&
 					    std::find(required.begin(), required.end(), r.as_string()) == required.end())
 						required.push_back(r.as_string());
 				}
+			} else if (*k == "type") {
+				std::vector<std::string> ts = schema_types(v);
+				if (part_nullable && std::find(ts.begin(), ts.end(), "null") == ts.end())
+					ts.push_back("null");
+				if (!have_types) {
+					types      = std::move(ts);
+					have_types = true;
+				} else {
+					std::vector<std::string> inter;
+					for (const std::string &a : types) {
+						for (const std::string &b : ts) {
+							std::string keep;
+							if (a == b)
+								keep = a;
+							else if ((a == "integer" && b == "number") || (a == "number" && b == "integer"))
+								keep = "integer";
+							if (!keep.empty() && std::find(inter.begin(), inter.end(), keep) == inter.end())
+								inter.push_back(keep);
+						}
+					}
+					types = std::move(inter);
+				}
+				if (types.empty())
+					return unsat("'allOf' type constraints can never be satisfied");
 			} else if (*k == "additionalProperties") {
-				const JsonValue *cur = m->find(*k);
 				if (!cur || (v.is_bool() && !v.as_bool()))
 					(*m)[*k] = v;
-			} else if (*k == "allOf" || *k == "$ref") {
-				continue;
-			} else if (is_annotation_key(*k)) {
-				continue;
-			} else {
-				const JsonValue *cur = m->find(*k);
-				if (!cur)
+				else if (cur->is_object() && v.is_object() && json_stringify(*cur) != json_stringify(v))
+					return fail(-ENOTSUP, "'allOf' with different 'additionalProperties' schemas is not supported");
+			} else if ((is_lower_bound_key(*k) || is_upper_bound_key(*k)) && v.is_number()) {
+				/* Tightest bound wins. */
+				if (!cur || !cur->is_number() ||
+				    (is_lower_bound_key(*k) ? v.as_double() > cur->as_double() : v.as_double() < cur->as_double()))
 					(*m)[*k] = v;
-				else if (json_stringify(*cur) != json_stringify(v))
-					return fail(-ENOTSUP, "'allOf' with conflicting '" + *k + "' is not supported");
+			} else if (*k == "allOf" || *k == "$ref" || *k == "nullable" || is_annotation_key(*k)) {
+				continue;
+			} else if (!cur) {
+				(*m)[*k] = v;
+			} else if (json_stringify(*cur) != json_stringify(v)) {
+				return fail(-ENOTSUP, "'allOf' with conflicting '" + *k + "' is not supported");
 			}
 		}
+	}
+	if (have_types) {
+		if (types.size() == 1u) {
+			(*m)["type"] = types[0];
+		} else {
+			JsonValue t = JsonValue::make_array();
+			for (const std::string &s : types)
+				t.push_back(JsonValue(s));
+			(*m)["type"] = std::move(t);
+		}
+	} else if (n_nullable > 0u && n_nullable == n_null_restricting) {
+		(*m)["nullable"] = true;
 	}
 	if (have_props)
 		(*m)["properties"] = std::move(props);
@@ -1453,18 +1730,54 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 
 	std::vector<GrammarBuilder::Seq> alts;
 	const JsonValue *any_of = schema.find("anyOf");
+	const JsonValue *one_of = schema.find("oneOf");
+	if (any_of && one_of)
+		return fail(-ENOTSUP, "'anyOf' together with 'oneOf' is not supported");
 	if (!any_of)
-		any_of = schema.find("oneOf");
+		any_of = one_of;
 	if (any_of) {
 		if (!any_of->is_array() || any_of->as_array().empty())
 			return fail(-EINVAL, "'anyOf'/'oneOf' must be a non-empty array");
+		if (any_of->as_array().size() > kMaxSchemaAlternatives)
+			return fail(-ENOTSUP, "'anyOf'/'oneOf' with more than 256 branches is not supported");
+		/* Sibling assertions apply to every branch: compile each branch as allOf(siblings, branch). */
+		JsonValue siblings = JsonValue::make_object();
+		bool has_siblings = false;
+		for (const std::string *k : schema.ordered_keys()) {
+			if (*k == "anyOf" || *k == "oneOf" || *k == "nullable" || is_annotation_key(*k))
+				continue;
+			siblings[*k] = *schema.find(*k);
+			has_siblings = true;
+		}
 		for (const JsonValue &sub : any_of->as_array()) {
 			uint32_t r = 0u;
-			int rc = compile(sub, r);
-			if (rc != 0)
-				return rc;
+			if (!has_siblings) {
+				int rc = compile(sub, r);
+				if (rc != 0)
+					return rc;
+			} else {
+				auto combo = std::make_unique<JsonValue>(JsonValue::make_object());
+				JsonValue both = JsonValue::make_array();
+				both.push_back(siblings);
+				both.push_back(sub);
+				(*combo)["allOf"] = std::move(both);
+				const JsonValue *cp = combo.get();
+				owned_.push_back(std::move(combo));
+				const JsonValue *merged = nullptr;
+				bool branch_unsat = false;
+				int rc = merge_all_of(*cp, merged, &branch_unsat);
+				if (branch_unsat)
+					continue; /* branch contradicts the siblings: it has no instance */
+				if (rc != 0)
+					return rc;
+				rc = compile(*merged, r);
+				if (rc != 0)
+					return rc;
+			}
 			alts.push_back({GrammarBuilder::ref(r)});
 		}
+		if (alts.empty() && !nullable)
+			return fail(-EINVAL, "no 'anyOf'/'oneOf' branch can be satisfied");
 	} else {
 		std::vector<std::string> types;
 		if (const JsonValue *t = schema.find("type")) {
@@ -1596,22 +1909,22 @@ int JsonSchemaCompiler::compile_integer(const JsonValue &schema, GrammarBuilder:
 	int64_t v = 0;
 	if (mn) {
 		if (!json_number_to_i64(*mn, true, v))
-			return fail(-EINVAL, "'minimum' must be a number within +-9e15");
+			return fail(mn->is_number() ? -ENOTSUP : -EINVAL, "'minimum' must be a number within +-9e15");
 		take_lo((emn && emn->is_bool() && emn->as_bool() && mn->as_double() == static_cast<double>(v)) ? v + 1 : v);
 	}
 	if (mx) {
 		if (!json_number_to_i64(*mx, false, v))
-			return fail(-EINVAL, "'maximum' must be a number within +-9e15");
+			return fail(mx->is_number() ? -ENOTSUP : -EINVAL, "'maximum' must be a number within +-9e15");
 		take_hi((emx && emx->is_bool() && emx->as_bool() && mx->as_double() == static_cast<double>(v)) ? v - 1 : v);
 	}
 	if (emn && emn->is_number()) {
 		if (!json_number_to_i64(*emn, false, v))
-			return fail(-EINVAL, "'exclusiveMinimum' must be a number within +-9e15");
+			return fail(-ENOTSUP, "'exclusiveMinimum' must be a number within +-9e15");
 		take_lo(v + 1);
 	}
 	if (emx && emx->is_number()) {
 		if (!json_number_to_i64(*emx, true, v))
-			return fail(-EINVAL, "'exclusiveMaximum' must be a number within +-9e15");
+			return fail(-ENOTSUP, "'exclusiveMaximum' must be a number within +-9e15");
 		take_hi(v - 1);
 	}
 	if (!has_lo && !has_hi) {
@@ -1742,6 +2055,17 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 		if (!found)
 			return fail(-ENOTSUP, "required property '" + r + "' is not declared in 'properties'");
 	}
+	/* Each run of consecutive optional properties fans out into one matcher state per property. */
+	{
+		size_t run = 0u, worst = 0u;
+		for (const std::string *k : keys) {
+			const bool req = std::find(required.begin(), required.end(), *k) != required.end();
+			run   = req ? 0u : run + 1u;
+			worst = std::max(worst, run);
+		}
+		if (worst + (allow_addl ? 1u : 0u) > kMaxSchemaAlternatives)
+			return fail(-ENOTSUP, "objects with more than 256 consecutive optional properties are not supported");
+	}
 
 	const GElem ws = b_.json_ws();
 	GrammarBuilder::Seq sep{ws, b_.byte(','), ws};
@@ -1769,8 +2093,13 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 		} else {
 			av = b_.json_value_rule();
 		}
-		GrammarBuilder::Seq kva{GrammarBuilder::ref(b_.json_string_rule()), ws, b_.byte(':'), ws,
-					GrammarBuilder::ref(av)};
+		/* Extra keys never repeat a declared property name. */
+		std::vector<std::string> declared;
+		for (const std::string *k : keys)
+			declared.push_back(*k);
+		const uint32_t key_rule = declared.empty() ? b_.json_string_rule()
+							   : b_.json_string_excluding_rule(std::move(declared));
+		GrammarBuilder::Seq kva{GrammarBuilder::ref(key_rule), ws, b_.byte(':'), ws, GrammarBuilder::ref(av)};
 		const uint32_t a_rest = b_.add_rule();
 		b_.add_alt(a_rest, {});
 		GrammarBuilder::Seq s = sep;
@@ -1845,6 +2174,8 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 		prefix = items; /* draft-04 tuple form */
 		items  = schema.find("additionalItems");
 	}
+	if (prefix && prefix->is_array() && prefix->as_array().empty())
+		prefix = nullptr; /* an empty tuple constrains nothing */
 	bool extra_allowed = true;
 	uint32_t item_rule = 0u;
 	if (items) {
@@ -1920,15 +2251,32 @@ int JsonSchemaCompiler::compile_array(const JsonValue &schema, GrammarBuilder::S
 	return 0;
 }
 
-int build_json_object_grammar(Grammar &out, std::string *err)
+int finish_grammar_root(GrammarBuilder &b, uint32_t answer, const GrammarRootOptions &opts, Grammar &out,
+			std::string *err)
 {
-	GrammarBuilder b;
-	const uint32_t root = b.add_rule();
-	b.add_alt(root, {b.json_ws(), GrammarBuilder::ref(b.json_object_rule())});
+	const uint32_t body = b.add_rule();
+	b.add_alt(body, {b.json_lead_ws(), GrammarBuilder::ref(answer)});
+	uint32_t root = body;
+	if (!opts.optional_block_open.empty() && !opts.optional_block_close.empty()) {
+		root = b.add_rule();
+		GrammarBuilder::Seq s{b.json_lead_ws()};
+		b.append_literal(s, opts.optional_block_open);
+		s.push_back(b.until(opts.optional_block_close));
+		s.push_back(GrammarBuilder::ref(body));
+		b.add_alt(root, std::move(s));
+		b.add_alt(root, {GrammarBuilder::ref(body)});
+	}
 	return b.finish(root, out, err);
 }
 
-int build_json_schema_grammar(const JsonValue &schema, Grammar &out, std::string *err)
+int build_json_object_grammar(Grammar &out, std::string *err, const GrammarRootOptions &opts)
+{
+	GrammarBuilder b;
+	return finish_grammar_root(b, b.json_object_rule(), opts, out, err);
+}
+
+int build_json_schema_grammar(const JsonValue &schema, Grammar &out, std::string *err,
+			      const GrammarRootOptions &opts)
 {
 	GrammarBuilder b;
 	JsonSchemaCompiler c(b, schema);
@@ -1938,9 +2286,27 @@ int build_json_schema_grammar(const JsonValue &schema, Grammar &out, std::string
 		set_err(err, c.error().empty() ? "invalid JSON schema" : c.error());
 		return rc;
 	}
-	const uint32_t root = b.add_rule();
-	b.add_alt(root, {b.json_ws(), GrammarBuilder::ref(r)});
-	return b.finish(root, out, err);
+	return finish_grammar_root(b, r, opts, out, err);
+}
+
+const JsonValue *json_schema_resolve(const JsonValue &root, const JsonValue &schema)
+{
+	GrammarBuilder scratch;
+	JsonSchemaCompiler c(scratch, root);
+	const JsonValue *cur = c.resolve(schema);
+	/* Unwrap single-entry allOf wrappers (how generators reference nested models with annotations). */
+	for (int hops = 0; cur && hops < 16 && cur->is_object(); hops++) {
+		const JsonValue *all = cur->find("allOf");
+		if (!all || !all->is_array() || all->as_array().size() != 1u)
+			break;
+		bool only = true;
+		for (const std::string *k : cur->ordered_keys())
+			only = only && (*k == "allOf" || is_annotation_key(*k));
+		if (!only)
+			break;
+		cur = c.resolve(all->as_array()[0]);
+	}
+	return cur;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1975,19 +2341,19 @@ void GrammarConstraint::mask_logits(float *logits, uint32_t vocab_size)
 		eos_saved_[i] = (static_cast<uint32_t>(eos[i]) < vocab_size) ? logits[eos[i]] : 0.0f;
 
 	const uint32_t words = trie_->mask_words();
-	if (failed_) {
-		std::memset(mask_.data(), 0, static_cast<size_t>(words) * sizeof(uint64_t));
-		eos_allowed_ = true;
-	} else {
+	if (!failed_) {
 		matcher_.fill_token_mask(*trie_, set_tables_, mask_.data());
 		eos_allowed_ = matcher_.can_end();
 		bool any = eos_allowed_;
 		for (uint32_t w = 0; w < words && !any; w++)
 			any = mask_[w] != 0u;
-		if (!any) {
-			failed_      = true;
-			eos_allowed_ = true;
-		}
+		/* Dead or no longer exact (state cap hit): fail safe, EOS only. */
+		if (!any || matcher_.overflowed())
+			failed_ = true;
+	}
+	if (failed_) {
+		std::memset(mask_.data(), 0, static_cast<size_t>(words) * sizeof(uint64_t));
+		eos_allowed_ = true;
 	}
 
 	constexpr float kNegInf = -std::numeric_limits<float>::infinity();
@@ -2028,15 +2394,16 @@ bool GrammarConstraint::accept_token(int32_t token_id)
 		const std::string rest = pending_.substr(at + trig.size());
 		pending_.clear();
 		pending_.shrink_to_fit();
-		if (!rest.empty() && !matcher_.advance(rest))
+		if ((!rest.empty() && !matcher_.advance(rest)) || matcher_.overflowed())
 			failed_ = true;
 		return true;
 	}
 	if (trie_->is_eos(token_id))
-		return eos_allowed_ || matcher_.can_end();
+		return failed_ || matcher_.can_end();
 	if (failed_)
 		return false;
-	if (!trie_->is_included(token_id) || !matcher_.advance(trie_->token_text(token_id))) {
+	if (!trie_->is_included(token_id) || !matcher_.advance(trie_->token_text(token_id)) ||
+	    matcher_.overflowed()) {
 		failed_ = true;
 		return false;
 	}

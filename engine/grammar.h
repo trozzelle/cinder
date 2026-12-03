@@ -153,18 +153,25 @@ public:
 	int finish(uint32_t root, Grammar &out, std::string *err) const;
 
 	/* Commonly used JSON building blocks (built on first use, then cached). */
-	GElem    json_ws();               /* bounded JSON whitespace gap (inline element) */
+	GElem    json_ws();               /* JSON gap inside values: eps | ' ' | '\n' [ \t]{0,20} */
+	GElem    json_lead_ws();          /* leading whitespace before a top-level value: [ \t\r\n]{0,20} */
 	uint32_t json_string_rule();      /* any JSON string */
 	uint32_t json_number_rule();      /* JSON number with bounded digit counts */
 	uint32_t json_integer_rule();     /* JSON integer with bounded digit counts */
-	uint32_t json_value_rule();       /* any JSON value */
+	uint32_t json_value_rule();       /* any JSON value, at most kJsonMaxDepth containers deep */
 	uint32_t json_object_rule();      /* any JSON object */
 	uint32_t json_array_rule();       /* any JSON array */
 	uint32_t json_opt_frac_rule();    /* optional '.' digits */
 	uint32_t json_string_tail_rule(); /* string body continuation after unbounded safe bytes */
 	uint32_t json_char_unit_rule();   /* one string code point (UTF-8 sequence or escape) */
 
-	static constexpr uint32_t kJsonMaxWs = 20u;
+	/* Exactly one of the given byte strings, as a prefix-shared rule tree (fan-out <= 256 per state). */
+	uint32_t literal_set_rule(std::vector<std::string> lits);
+	/* Any JSON string whose unescaped spelling is none of names (escaped spellings are always accepted). */
+	uint32_t json_string_excluding_rule(std::vector<std::string> names);
+
+	static constexpr uint32_t kJsonMaxWs    = 20u;
+	static constexpr uint32_t kJsonMaxDepth = 32u;
 
 private:
 	std::vector<std::vector<Seq>> rules_;
@@ -174,6 +181,7 @@ private:
 	size_t                        n_elems_ = 0u;
 	bool                          overflow_ = false;
 
+	uint32_t ws_rule_ = UINT32_MAX;
 	uint32_t string_rule_ = UINT32_MAX, number_rule_ = UINT32_MAX;
 	uint32_t esc_rule_ = UINT32_MAX, string_tail_rule_ = UINT32_MAX, opt_frac_rule_ = UINT32_MAX;
 	uint32_t char_unit_rule_ = UINT32_MAX;
@@ -265,6 +273,11 @@ public:
 	bool can_end() const;
 	/* True when at least one more byte can be accepted. */
 	bool can_continue() const { return !tops_.empty(); }
+	/*
+	 * A state-size or expansion-depth cap was hit: some parse states were
+	 * dropped, so the matcher is no longer exact. Callers must stop trusting it.
+	 */
+	bool overflowed() const { return overflow_; }
 
 	/*
 	 * Bitset (trie.mask_words() words) of tokens whose bytes can come next. EOS
@@ -293,6 +306,7 @@ private:
 	std::vector<Node>     arena_;
 	std::vector<uint32_t> tops_;
 	bool                  accept_ = false;
+	bool                  overflow_ = false;
 
 	/* Scratch buffers (preallocated, reused). */
 	std::vector<uint32_t> buf_;        /* DFS / step output tops, segmented by depth */
@@ -321,11 +335,13 @@ private:
 /*
  * JSON Schema (subset) -> grammar rules. Supported: type (incl. arrays),
  * properties / required / additionalProperties (absent with `properties`
- * present means no extra keys), items / prefixItems / minItems / maxItems,
- * enum / const, anyOf / oneOf (as anyOf), allOf over object schemas, local
- * $ref (#/$defs/..., #/definitions/..., recursion), nullable, string
- * minLength / maxLength (code points), integer minimum / maximum /
- * exclusiveMinimum / exclusiveMaximum, number minimum / maximum with integral
+ * present means no extra keys; extra keys never repeat a declared name),
+ * items / prefixItems / minItems / maxItems, enum / const, anyOf / oneOf (as
+ * anyOf; sibling keywords apply to every branch), allOf (merged: types
+ * intersected, bounds tightened, shared properties combined), local $ref
+ * (#/$defs/..., #/definitions/..., recursion), nullable, string minLength /
+ * maxLength (code points), integer minimum / maximum / exclusiveMinimum /
+ * exclusiveMaximum within +-9e15, number minimum / maximum with integral
  * values. format and annotations are ignored. Assertions that cannot be
  * enforced (pattern, multipleOf, uniqueItems: true, not, if/then/else, ...)
  * fail with -ENOTSUP.
@@ -340,6 +356,9 @@ public:
 	/* Follow $ref chains; nullptr + error on unresolvable refs. */
 	const JsonValue *resolve(const JsonValue &schema);
 
+	/* Most branches accepted in one anyOf/oneOf, and longest run of consecutive optional properties. */
+	static constexpr size_t kMaxSchemaAlternatives = 256u;
+
 	const std::string &error() const { return err_; }
 
 private:
@@ -350,6 +369,7 @@ private:
 	std::map<std::string, uint32_t> ref_rules_;
 	std::vector<std::unique_ptr<JsonValue>> owned_; /* merged allOf schemas */
 	uint32_t         depth_ = 0u;
+	uint32_t         merge_depth_ = 0u;
 
 	int fail(int rc, const std::string &msg);
 	int compile_inner(const JsonValue &schema, uint32_t &out_rule);
@@ -360,17 +380,48 @@ private:
 	int compile_integer(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_number(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_literals(const std::vector<const JsonValue *> &vals, uint32_t &out_rule);
-	int merge_all_of(const JsonValue &schema, const JsonValue *&merged);
+	/*
+	 * Merge $ref / allOf parts into one schema. When unsatisfiable is non-null, a
+	 * contradiction (disjoint types, false schema) sets it and returns -EINVAL
+	 * without recording an error, so anyOf branches can be skipped.
+	 */
+	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
 	const JsonValue *lookup_pointer(const std::string &ref);
 };
 
+/*
+ * Resolve schema (a subschema of root) through local $ref chains and
+ * single-entry allOf wrappers. Returns schema itself when nothing applies and
+ * nullptr when a reference cannot be resolved.
+ */
+const JsonValue *json_schema_resolve(const JsonValue &root, const JsonValue &schema);
+
+/*
+ * Root shape shared by the response_format and tool-call grammars. With
+ * optional_block_open/close set (e.g. "<think>" / "</think>"), the answer may be
+ * preceded by one free-text block: root ::= ws open Until(close) answer | answer.
+ * The answer is then constrained whether or not the model opens the block.
+ */
+struct GrammarRootOptions {
+	std::string optional_block_open;
+	std::string optional_block_close;
+};
+
+/* Finish b with root ::= [optional block] json_lead_ws answer. */
+int finish_grammar_root(GrammarBuilder &b, uint32_t answer, const GrammarRootOptions &opts, Grammar &out,
+			std::string *err);
+
 /* Grammar for response_format json_object: optional leading whitespace + one JSON object. */
-int build_json_object_grammar(Grammar &out, std::string *err);
+int build_json_object_grammar(Grammar &out, std::string *err, const GrammarRootOptions &opts = {});
 /* Grammar for response_format json_schema: optional leading whitespace + one value valid for schema. */
-int build_json_schema_grammar(const JsonValue &schema, Grammar &out, std::string *err);
+int build_json_schema_grammar(const JsonValue &schema, Grammar &out, std::string *err,
+			      const GrammarRootOptions &opts = {});
 
 struct GrammarConstraintOptions {
-	/* If non-empty, the constraint stays inactive until the generated text contains this trigger. */
+	/*
+	 * If non-empty, the constraint stays inactive until the generated text contains
+	 * this trigger (use when the prompt itself already opened a reasoning block).
+	 */
 	std::string activate_after;
 };
 

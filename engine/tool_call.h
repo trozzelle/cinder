@@ -66,7 +66,8 @@ struct ParsedToolCall {
  * Incremental parser splitting generated content into plain text and tool
  * calls. Text that can still become a tool-call tag is held back; completed
  * calls are reported once their closing tag arrives. Malformed blocks fall back
- * to plain content.
+ * to plain content. Whitespace-only text before, between or after tool calls
+ * is dropped (held until real text arrives).
  */
 class ToolCallStreamParser {
 public:
@@ -92,7 +93,8 @@ private:
 	std::string                      block_close_;
 	std::string                      block_open_;
 	std::string                      hold_ws_;
-	bool                             saw_call_      = false;
+	bool                             saw_call_        = false;
+	bool                             emitted_text_    = false;
 	bool                             leading_ws_only_ = true;
 
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
@@ -115,6 +117,7 @@ struct ToolGrammarSpec {
 	/* Also allow a JSON answer instead of tool calls (tool_choice "auto" + response_format). */
 	bool                             allow_json_content = false;
 	const JsonValue                 *content_schema     = nullptr; /* nullptr: any JSON object */
+	GrammarRootOptions               root;                         /* e.g. optional <think> block */
 };
 
 /* Grammar matching one or more (parallel) tool calls in the family format, then nothing else. */

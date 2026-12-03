@@ -10,6 +10,7 @@
 
 #include "gguf.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -85,6 +86,13 @@ public:
 	 * out_system_prefix_len at the end of leading system messages for hybrid
 	 * PrefixCache checkpointing. tools (optional) is the OpenAI `tools` array,
 	 * rendered in the model family's native tool-calling chat template.
+	 *
+	 * The ids equal encode() of the joined template text: plain text (trusted template
+	 * literals and client text alike) is encoded in maximal runs between special tokens, so
+	 * BPE pre-tokenization never restarts at a segment boundary. Only trusted template
+	 * literals can produce special/added tokens; client text never does. The system prefix
+	 * always ends a run (in the chat templates it ends right before a special token), so its
+	 * ids never depend on the text that follows.
 	 */
 	void format_messages(ArchKind arch,
 			     const std::vector<ChatMessage> &messages,
@@ -117,6 +125,8 @@ public:
 	bool     is_gpt2_bpe() const { return is_gpt2_; }
 	bool     add_bos_default() const { return add_bos_default_; }
 	bool     should_add_bos(const std::string &text) const;
+	/* The model's Jinja chat template (GGUF tokenizer.chat_template, HF chat_template.jinja or tokenizer_config.json); empty if none. */
+	const std::string &chat_template() const { return chat_template_; }
 
 private:
 	std::vector<std::string>            vocab_;
@@ -132,9 +142,20 @@ private:
 	int32_t eos_id_  = -1;
 	bool    is_gpt2_ = false;
 	bool    add_bos_default_ = false;
+	std::string chat_template_;
+	/* Qwen XML tool-call history: non-string scalars render as JSON (true/null) instead of Python str() (True/None). */
+	bool qwen_xml_json_scalars_ = false;
+	std::array<bool, 256> special_start_{}; /* first bytes of special_list_ entries */
 
 	std::vector<int32_t> encode_segment_gpt2(const std::string &seg) const;
 	std::vector<int32_t> encode_segment_spm(const std::string &seg) const;
+
+	/* Stores the chat template and derives the template-dependent rendering rules. */
+	void   set_chat_template(std::string tmpl);
+	/* Sorts special_list_ longest-first and indexes its first bytes; call after filling special_list_. */
+	void   index_special_tokens();
+	/* Length of the special/added-token string at text[pos] (0 if none); id receives its token. */
+	size_t match_special(const std::string &text, size_t pos, int32_t &id) const;
 };
 
 } /* namespace cinder */
