@@ -4035,14 +4035,15 @@ void test_scheduler_single_hip()
 	CHECK_EQ(st()->active_allocs, 0);
 	CHECK_EQ(st()->free_while_async_pending, 0);
 
-	/* Multi-backend topologies stay unavailable for the looped core. */
-	EngineOptions split = opts;
-	split.mode       = ExecMode::LayerSplit;
-	split.first_gpu  = GpuChoice::Hip;
-	split.second_gpu = GpuChoice::Cpu;
-	DualGpuEngine eng2;
-	CHECK_EQ(eng2.init(split, &err), -ENOTSUP);
-	CHECK(err.find("single-hip") != std::string::npos);
+	/* Speculative and prefill-decode topologies stay unavailable for the looped core. */
+	for (ExecMode bad_mode : {ExecMode::Speculative, ExecMode::PrefillDecode}) {
+		EngineOptions bad = opts;
+		bad.mode             = bad_mode;
+		bad.draft_model_path = opts.model_path;
+		DualGpuEngine eng2;
+		CHECK_EQ(eng2.init(bad, &err), -ENOTSUP);
+		CHECK(err.find("single-hip") != std::string::npos);
+	}
 	std::printf("  [PASS] scheduler: single-hip serves inkling2_loop with the Inkling 2 HIP backend\n");
 }
 

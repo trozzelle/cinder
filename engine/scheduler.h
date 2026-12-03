@@ -13,6 +13,7 @@
 #include "cinder_metal.h"
 #include "cinder_metal_ring.h"
 #include "model_config.h"
+#include "inkling2_model.h"
 #include "model_store.h"
 #include "token_constraint.h"
 #include "tokenizer.h"
@@ -301,6 +302,7 @@ private:
 	void                            refresh_kv_pool_stats();
 
 	uint32_t resolved_split_layer_        = 0;
+	std::vector<Inkling2VisitSegment> inkling2_segments_;
 	uint32_t resolved_hip_experts_        = 0;
 	size_t   expert_in_offset_            = 0;
 	size_t   expert_route_offset_         = 0;

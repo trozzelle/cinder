@@ -2119,20 +2119,301 @@ void test_engine_single_metal_generate()
 	}
 	CHECK(agree >= kEngineMinAgree, "single-metal greedy chains equal the single-cpu chains on nearly every seed");
 
-	/* Multi-backend topologies stay rejected: Inkling 2 runs only on single-cpu, single-metal or single-hip. */
+	/* Speculative and prefill-decode topologies stay rejected for Inkling 2. */
 	const std::string q = tmp_path("eng_split");
 	CHECK(!write_model(q, 31u).empty(), "write model");
-	EngineOptions opts{};
-	opts.model_path  = q;
-	opts.mode        = ExecMode::LayerSplit;
-	opts.context_len = 32u;
-	DualGpuEngine bad;
-	std::string err;
-	CHECK(bad.init(opts, &err) == -ENOTSUP, "layer-split is rejected for inkling2_loop");
-	CHECK(err.find("single-metal") != std::string::npos, "the rejection names single-metal");
+	for (ExecMode bad_mode : {ExecMode::Speculative, ExecMode::PrefillDecode}) {
+		EngineOptions opts{};
+		opts.model_path       = q;
+		opts.draft_model_path = q;
+		opts.mode             = bad_mode;
+		opts.context_len      = 32u;
+		DualGpuEngine bad;
+		std::string err;
+		CHECK(bad.init(opts, &err) == -ENOTSUP, "speculative/prefill-decode rejected for inkling2_loop");
+		CHECK(err.find("single-metal") != std::string::npos, "the rejection names single-metal");
+	}
 	unlink(q.c_str());
 	std::printf("  [PASS] single-metal engine greedy generation == single-cpu on %u of %u seeds\n", agree,
 		    kEngineSeeds);
+}
+
+int run_batched_prompts_metal(const EngineOptions &opts,
+			      const std::vector<std::vector<int32_t>> &prompts,
+			      uint32_t max_tokens,
+			      std::vector<RunStats> &out_stats,
+			      std::string *err_out)
+{
+	DualGpuEngine eng;
+	int rc = eng.init(opts, err_out);
+	if (rc != 0)
+		return rc;
+
+	const size_t n = prompts.size();
+	out_stats.assign(n, RunStats{});
+	std::vector<int> rcs(n, -1);
+	std::vector<std::string> errs(n);
+	size_t done_cnt = 0u;
+
+	for (size_t i = 0u; i < n; i++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[i];
+		item.req.max_tokens = max_tokens;
+		item.on_done = [&, i](int cb_rc, const RunStats &st, const std::string &cb_err) {
+			rcs[i]       = cb_rc;
+			out_stats[i] = st;
+			errs[i]      = cb_err;
+			done_cnt++;
+		};
+		rc = eng.submit_batch_request(std::move(item));
+		if (rc != 0) {
+			if (err_out)
+				*err_out = "submit_batch_request failed";
+			return rc;
+		}
+	}
+
+	std::string step_err;
+	while (done_cnt < n) {
+		if (!eng.step_batch(&step_err, false) && done_cnt < n) {
+			if (err_out)
+				*err_out = step_err.empty() ? "batch stalled" : step_err;
+			return -EIO;
+		}
+	}
+	for (size_t i = 0u; i < n; i++) {
+		if (rcs[i] != 0) {
+			if (err_out)
+				*err_out = errs[i];
+			return rcs[i];
+		}
+	}
+	return 0;
+}
+
+void test_engine_metal_expert_split()
+{
+	const std::string p = tmp_path("eng_mtl_expsplit");
+	CHECK(!write_parity_model(p, 41u).empty(), "write model");
+	const std::vector<int32_t> prompt(kSeq.begin(), kSeq.begin() + 9);
+
+	EngineOptions ref_opts{};
+	ref_opts.model_path         = p;
+	ref_opts.mode               = ExecMode::SingleCpu;
+	ref_opts.context_len        = 48u;
+	ref_opts.prefill_chunk      = 5u;
+	ref_opts.prefix_cache_slots = 0u;
+	ref_opts.dump_logits        = true;
+	ref_opts.matmul_path        = MatmulPath::Scalar;
+
+	DualGpuEngine ref_eng, ref_1_eng;
+	std::string err;
+	RunStats ref_st, ref_1tok;
+	CHECK(ref_eng.init(ref_opts, &err) == 0 &&
+	      ref_eng.generate(prompt, 6u, ref_st, nullptr, &err) == 0, "single-cpu ref");
+	CHECK(ref_1_eng.init(ref_opts, &err) == 0 &&
+	      ref_1_eng.generate(prompt, 1u, ref_1tok, nullptr, &err) == 0, "single-cpu 1-tok ref");
+
+	for (bool metal_primary : {true, false}) {
+		for (bool wire_f32 : {true, false}) {
+			EngineOptions opts = ref_opts;
+			opts.mode         = ExecMode::ExpertSplit;
+			opts.first_gpu    = metal_primary ? GpuChoice::Metal : GpuChoice::Cpu;
+			opts.second_gpu   = metal_primary ? GpuChoice::Cpu : GpuChoice::Metal;
+			opts.expert_ratio = wire_f32 ? 0.5f : 0.0f;
+			opts.wire_f32     = wire_f32;
+
+			DualGpuEngine eng;
+			CHECK(eng.init(opts, &err) == 0, "expert-split init");
+			RunStats st;
+			CHECK(eng.generate(prompt, 6u, st, nullptr, &err) == 0, "expert-split generate");
+			CHECK(st.generated_tokens == 6u, "generated 6 tokens");
+			CHECK(st.expert_split_count > 0u, "expert_split_count > 0");
+			CHECK(st.expert_split_active_layers > 0u, "expert_split_active_layers > 0");
+			CHECK(st.handoff_count > 0u, "handoff_count > 0");
+
+			if (wire_f32) {
+				const float d = max_abs_diff(st.last_logits, ref_st.last_logits);
+				std::printf("    engine expert-split %s wire=f32: logit_diff=%.3e\n",
+					    metal_primary ? "Metal+CPU" : "CPU+Metal", static_cast<double>(d));
+				CHECK(st.generated_ids == ref_st.generated_ids,
+				      "expert-split FP32 greedy tokens match single-cpu");
+				CHECK(d <= kExactTol, "expert-split FP32 logits match single-cpu");
+			} else {
+				DualGpuEngine eng1;
+				RunStats st1;
+				CHECK(eng1.init(opts, &err) == 0 &&
+				      eng1.generate(prompt, 1u, st1, nullptr, &err) == 0, "expert-split f16 1-tok");
+				const float d16 = max_abs_diff(st1.last_logits, ref_1tok.last_logits);
+				std::printf("    engine expert-split %s wire=f16: prefill_diff=%.3e\n",
+					    metal_primary ? "Metal+CPU" : "CPU+Metal", static_cast<double>(d16));
+				CHECK(d16 <= 5e-2f, "expert-split FP16 prefill logits match single-cpu");
+			}
+		}
+
+		/* Batched multi-slot parity */
+		const std::vector<std::vector<int32_t>> prompts = {
+			std::vector<int32_t>(kSeq.begin(), kSeq.begin() + 9),
+			{8, 30, 4, 19, 12},
+		};
+		EngineOptions bref = ref_opts;
+		bref.prefill_chunk  = 4u;
+		bref.max_batch_size = 2u;
+		EngineOptions bes = bref;
+		bes.mode         = ExecMode::ExpertSplit;
+		bes.first_gpu    = metal_primary ? GpuChoice::Metal : GpuChoice::Cpu;
+		bes.second_gpu   = metal_primary ? GpuChoice::Cpu : GpuChoice::Metal;
+		bes.expert_ratio = 0.5f;
+		bes.wire_f32     = true;
+
+		std::vector<RunStats> ref_batch, es_batch;
+		CHECK(run_batched_prompts_metal(bref, prompts, 4u, ref_batch, &err) == 0, "cpu batched");
+		CHECK(run_batched_prompts_metal(bes, prompts, 4u, es_batch, &err) == 0, "expert-split batched");
+		for (size_t i = 0u; i < prompts.size(); i++) {
+			CHECK(es_batch[i].generated_ids == ref_batch[i].generated_ids,
+			      "batched expert-split tokens match single-cpu");
+			CHECK(max_abs_diff(es_batch[i].last_logits, ref_batch[i].last_logits) <= kExactTol,
+			      "batched expert-split logits match single-cpu");
+		}
+	}
+	unlink(p.c_str());
+
+	/* MatmulPath::Auto multi-seed greedy agreement guard (Metal+CPU) */
+	constexpr uint32_t kAutoSeeds = 5u;
+	constexpr uint32_t kAutoMinAgree = 4u;
+	uint32_t agree = 0u;
+	for (uint32_t i = 0u; i < kAutoSeeds; i++) {
+		const std::string sp = tmp_path("eng_es_auto");
+		CHECK(!write_parity_model(sp, 41u + i).empty(), "write model");
+		EngineOptions o_cpu = ref_opts;
+		o_cpu.model_path = sp;
+		EngineOptions o_es = o_cpu;
+		o_es.mode         = ExecMode::ExpertSplit;
+		o_es.first_gpu    = GpuChoice::Metal;
+		o_es.second_gpu   = GpuChoice::Cpu;
+		o_es.expert_ratio = 0.5f;
+		o_es.wire_f32     = true;
+		o_es.matmul_path  = MatmulPath::Auto;
+
+		DualGpuEngine ec, ee;
+		RunStats sc, se;
+		CHECK(ec.init(o_cpu, &err) == 0 && ec.generate(prompt, 4u, sc, nullptr, &err) == 0 &&
+		      ee.init(o_es, &err) == 0 && ee.generate(prompt, 4u, se, nullptr, &err) == 0,
+		      "expert-split auto generate");
+		unlink(sp.c_str());
+		if (sc.generated_ids == se.generated_ids)
+			agree++;
+	}
+	CHECK(agree >= kAutoMinAgree, "Metal+CPU ExpertSplit Auto agrees with SingleCpu on nearly all seeds");
+	std::printf("  [PASS] Metal+CPU & CPU+Metal DualGpuEngine ExpertSplit (Scalar+Auto, f32/f16, batched)\n");
+}
+
+void test_engine_metal_layer_split()
+{
+	const std::string p = tmp_path("eng_mtl_lyrsplit");
+	CHECK(!write_parity_model(p, 53u).empty(), "write model");
+	const std::vector<int32_t> prompt(kSeq.begin(), kSeq.begin() + 9);
+
+	EngineOptions ref_opts{};
+	ref_opts.model_path         = p;
+	ref_opts.mode               = ExecMode::SingleCpu;
+	ref_opts.context_len        = 48u;
+	ref_opts.prefill_chunk      = 5u; /* 9-token prompt prefills as 5 + 4 */
+	ref_opts.prefix_cache_slots = 0u;
+	ref_opts.dump_logits        = true;
+	ref_opts.matmul_path        = MatmulPath::Scalar;
+
+	DualGpuEngine ref_eng, ref_1_eng;
+	std::string err;
+	RunStats ref_st, ref_1tok;
+	CHECK(ref_eng.init(ref_opts, &err) == 0 &&
+	      ref_eng.generate(prompt, 6u, ref_st, nullptr, &err) == 0, "single-cpu ref");
+	CHECK(ref_1_eng.init(ref_opts, &err) == 0 &&
+	      ref_1_eng.generate(prompt, 1u, ref_1tok, nullptr, &err) == 0, "single-cpu 1-tok ref");
+
+	struct Case {
+		uint32_t split_layer;
+		bool     wire_f32;
+		uint64_t expected_handoffs;
+	};
+	const Case cases[] = {
+		{0u, true, 7u},
+		{kLoopStart, true, 7u},
+		{kLoopStart, false, 7u},
+		{kLoopEnd, true, 7u},
+		{kLoopStart + 1u, true, 35u},
+		{kLoopStart + 1u, false, 35u},
+	};
+	for (bool metal_primary : {true, false}) {
+		for (const Case &c : cases) {
+			EngineOptions opts = ref_opts;
+			opts.mode        = ExecMode::LayerSplit;
+			opts.first_gpu   = metal_primary ? GpuChoice::Metal : GpuChoice::Cpu;
+			opts.second_gpu  = metal_primary ? GpuChoice::Cpu : GpuChoice::Metal;
+			opts.split_layer = c.split_layer;
+			opts.wire_f32    = c.wire_f32;
+
+			DualGpuEngine eng;
+			CHECK(eng.init(opts, &err) == 0, "layer-split init");
+			RunStats st;
+			CHECK(eng.generate(prompt, 6u, st, nullptr, &err) == 0, "layer-split generate");
+			CHECK(st.generated_tokens == 6u, "generated 6 tokens");
+			CHECK(st.handoff_count == c.expected_handoffs, "handoff_count matches schedule");
+
+			if (c.wire_f32) {
+				const float d = max_abs_diff(st.last_logits, ref_st.last_logits);
+				std::printf("    engine layer-split L=%u %s wire=f32: logit_diff=%.3e\n",
+					    c.split_layer, metal_primary ? "Metal+CPU" : "CPU+Metal",
+					    static_cast<double>(d));
+				CHECK(st.generated_ids == ref_st.generated_ids,
+				      "layer-split FP32 greedy tokens match single-cpu");
+				CHECK(d <= kExactTol, "layer-split FP32 logits match single-cpu");
+			} else {
+				DualGpuEngine eng1;
+				RunStats st1;
+				CHECK(eng1.init(opts, &err) == 0 &&
+				      eng1.generate(prompt, 1u, st1, nullptr, &err) == 0, "layer-split f16 1-tok");
+				const float d16 = max_abs_diff(st1.last_logits, ref_1tok.last_logits);
+				std::printf("    engine layer-split L=%u %s wire=f16: prefill_diff=%.3e\n",
+					    c.split_layer, metal_primary ? "Metal+CPU" : "CPU+Metal",
+					    static_cast<double>(d16));
+				CHECK(d16 <= 5e-2f, "layer-split FP16 prefill logits match single-cpu");
+			}
+		}
+
+		/* Batched multi-slot parity at loop_start and mid-core */
+		const std::vector<std::vector<int32_t>> prompts = {
+			std::vector<int32_t>(kSeq.begin(), kSeq.begin() + 9),
+			{8, 30, 4, 19, 12},
+		};
+		EngineOptions bref = ref_opts;
+		bref.prefill_chunk  = 4u;
+		bref.max_batch_size = 2u;
+		std::vector<RunStats> ref_batch;
+		CHECK(run_batched_prompts_metal(bref, prompts, 4u, ref_batch, &err) == 0, "cpu batched");
+
+		for (uint32_t split_l : {kLoopStart, kLoopStart + 1u}) {
+			EngineOptions bls = bref;
+			bls.mode        = ExecMode::LayerSplit;
+			bls.first_gpu   = metal_primary ? GpuChoice::Metal : GpuChoice::Cpu;
+			bls.second_gpu  = metal_primary ? GpuChoice::Cpu : GpuChoice::Metal;
+			bls.split_layer = split_l;
+			bls.wire_f32    = true;
+
+			std::vector<RunStats> ls_batch;
+			CHECK(run_batched_prompts_metal(bls, prompts, 4u, ls_batch, &err) == 0,
+			      "layer-split batched");
+			for (size_t i = 0u; i < prompts.size(); i++) {
+				CHECK(ls_batch[i].generated_ids == ref_batch[i].generated_ids,
+				      "batched layer-split tokens match single-cpu");
+				CHECK(max_abs_diff(ls_batch[i].last_logits, ref_batch[i].last_logits) <= kExactTol,
+				      "batched layer-split logits match single-cpu");
+			}
+		}
+	}
+
+	unlink(p.c_str());
+	std::printf("  [PASS] Metal+CPU & CPU+Metal DualGpuEngine LayerSplit (auto, loop_start/end, mid-core, batched)\n");
 }
 
 } /* namespace */
@@ -2167,6 +2448,8 @@ int main()
 	test_metal_cpu_layer_split_parity();
 	test_rejections();
 	test_engine_single_metal_generate();
+	test_engine_metal_expert_split();
+	test_engine_metal_layer_split();
 	if (g_fails) {
 		std::printf("test_engine_inkling2_metal: %d FAILED\n", g_fails);
 		return 1;
