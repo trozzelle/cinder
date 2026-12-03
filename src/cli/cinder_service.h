@@ -73,6 +73,12 @@ std::string render_dock_agent_plist(const InstallPaths &paths,
 int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args);
 int cmd_logs(const InstallPaths &paths, const std::vector<std::string> &args);
 
+/* Shared managed LaunchAgent helpers used by `cinder service` and `cinder gpu`. */
+bool is_managed_service_loaded(const std::string &label);
+std::vector<std::string> list_running_managed_servers();
+int stop_managed_service(const std::string &label);
+int start_managed_service(const std::string &label);
+
 } /* namespace cinder::cli */
 
 #endif /* CINDER_CLI_SERVICE_H */

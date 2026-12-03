@@ -8,6 +8,7 @@
 #include "cli/cinder_chat.h"
 #include "cli/cinder_daemon_check.h"
 #include "cli/cinder_doctor.h"
+#include "cli/cinder_gpu.h"
 #include "cli/cinder_hipcc.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
@@ -44,6 +45,7 @@ void print_usage()
 		"\n"
 		"Daemon, Services & Diagnostics:\n"
 		"  daemon  [flags...]            Run cinderd userspace GPU daemon in foreground\n"
+		"  gpu     <status|run|submit|...> Schedule Metal & R9700 GPU workloads (FIFO + auto-yield)\n"
 		"  status  [flags...]            Show live GPU sensors, VRAM, DART & clients (alias: stat)\n"
 		"  doctor  [--json]              Verify SIP, TinyGPU.app, R9700, cinderd, and prefix\n"
 		"  service <install|status|...>  Manage macOS launchd LaunchAgents\n"
@@ -350,6 +352,8 @@ int main(int argc, char **argv)
 		return cmd_version(paths, sub_args);
 	if (cmd == "daemon")
 		return exec_binary(find_libexec_binary(paths, "cinderd"), sub_args);
+	if (cmd == "gpu")
+		return cmd_gpu(paths, sub_args);
 	if (cmd == "status" || cmd == "stat") {
 		if (!args_request_help(sub_args)) {
 			const std::string sock = extract_socket_arg(sub_args);
