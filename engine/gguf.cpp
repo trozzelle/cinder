@@ -411,6 +411,7 @@ GgmlType decode_ggml_type(uint32_t raw)
 	case 14: return GgmlType::Q6_K;
 	case 20: return GgmlType::IQ4_NL;
 	case 30: return GgmlType::BF16;
+	case 40: return GgmlType::NVFP4;
 	default: return GgmlType::Unknown;
 	}
 }
@@ -1219,6 +1220,141 @@ void GgufFile::for_each_tensor(
 		fn(tv.name, tv);
 }
 
+/*
+ * Inkling 2 (inkling2_loop) looped-transformer hyperparameters. Mirrors the
+ * reference loader validation: uniform attention geometry, a loop core that
+ * starts and ends on attention-residual block boundaries, and a padded
+ * vocabulary that covers the tokenizer.
+ */
+static int parse_inkling2_params(const GgufFile &g,
+				 const std::string &p,
+				 ModelConfig &out,
+				 std::string *err)
+{
+	Inkling2Params &ik = out.inkling2;
+	auto req_u32 = [&](const char *key, uint32_t &dst) -> bool {
+		if (g.get_u32(p + key, dst) && dst > 0u)
+			return true;
+		set_err(err, "missing or zero '" + p + key + "'");
+		return false;
+	};
+	auto req_f32 = [&](const char *key, float &dst, bool allow_zero) -> bool {
+		if (g.get_f32(p + key, dst) && std::isfinite(dst) &&
+		    (allow_zero ? dst >= 0.0f : dst > 0.0f))
+			return true;
+		set_err(err, "missing or invalid '" + p + key + "'");
+		return false;
+	};
+
+	if (!req_u32("vocab_size_unpadded", out.vocab_size) ||
+	    !req_u32("loop.start", ik.loop_start) ||
+	    !req_u32("loop.end", ik.loop_end) ||
+	    !req_u32("loop.count", ik.loop_passes) ||
+	    !req_u32("loop.gate_rank", ik.loop_gate_rank) ||
+	    !req_u32("attn_res.block_size", ik.attn_res_block) ||
+	    !req_u32("attention.sliding_window", ik.sliding_window) ||
+	    !req_u32("attention.relative_length", ik.rel_dim) ||
+	    !req_u32("attention.relative_extent", ik.rel_extent) ||
+	    !req_u32("attention.log_scale_floor", ik.log_scale_floor) ||
+	    !req_u32("shortconv.l_cache", ik.shortconv_kernel) ||
+	    !req_f32("attention.qk_clip", ik.qk_clip, false) ||
+	    !req_f32("attention.relative_clip", ik.rel_clip, false) ||
+	    !req_f32("attention.log_scale_alpha", ik.log_scale_alpha, true) ||
+	    !req_f32("activation.situ_beta", ik.situ_beta, false) ||
+	    !req_f32("activation.situ_linear_beta", ik.situ_linear_beta, false))
+		return -EINVAL;
+
+	ik.final_logit_softcap = 0.0f;
+	if (g.find_meta(p + "final_logit_softcapping") &&
+	    !req_f32("final_logit_softcapping", ik.final_logit_softcap, true))
+		return -EINVAL;
+
+	bool varying = false;
+	if (g.get_bool(p + "loop.varying", varying) && varying) {
+		set_err(err, "inkling2_loop: variable loop passes are not supported");
+		return -ENOTSUP;
+	}
+
+	ik.vocab_padded = out.vocab_size;
+	g.get_u32(p + "vocab_size", ik.vocab_padded);
+	if (const TensorView *emb = g.find_tensor("token_embd.weight");
+	    emb && emb->ndims >= 2 && emb->dims[1] <= std::numeric_limits<uint32_t>::max())
+		ik.vocab_padded = static_cast<uint32_t>(emb->dims[1]);
+	if (out.vocab_size > ik.vocab_padded) {
+		set_err(err, "inkling2_loop: unpadded vocabulary exceeds the embedding rows");
+		return -EINVAL;
+	}
+
+	std::vector<uint32_t> pattern;
+	if (!g.get_u32_array(p + "attention.sliding_window_pattern", pattern) ||
+	    pattern.size() != out.n_layers) {
+		set_err(err, "inkling2_loop: '" + p +
+			     "attention.sliding_window_pattern' must list every layer");
+		return -EINVAL;
+	}
+	ik.swa_layers.assign(pattern.size(), 0u);
+	for (size_t i = 0; i < pattern.size(); i++)
+		ik.swa_layers[i] = pattern[i] != 0u ? 1u : 0u;
+
+	const uint32_t blk = ik.attn_res_block;
+	if (ik.loop_passes < 2u || ik.loop_start >= ik.loop_end ||
+	    ik.loop_end > out.n_layers || (ik.loop_start % blk) != 0u ||
+	    (ik.loop_end % blk) != 0u) {
+		set_err(err, "inkling2_loop: invalid loop core [" + std::to_string(ik.loop_start) +
+			     ", " + std::to_string(ik.loop_end) + ") x " +
+			     std::to_string(ik.loop_passes) + " for block size " + std::to_string(blk));
+		return -EINVAL;
+	}
+	if (ik.shortconv_kernel < 2u || ik.shortconv_kernel > 64u) {
+		set_err(err, "inkling2_loop: short-convolution kernel must be in [2, 64]");
+		return -EINVAL;
+	}
+	if (out.n_mtp_layers != 0u) {
+		set_err(err, "inkling2_loop: nextn MTP blocks are not supported");
+		return -ENOTSUP;
+	}
+
+	/* Attention geometry must be uniform across layers and both layer kinds. */
+	std::vector<uint32_t> heads;
+	std::vector<uint32_t> kv_heads;
+	if (g.get_u32_array(p + "attention.head_count", heads)) {
+		for (uint32_t h : heads) {
+			if (h != out.n_heads) {
+				set_err(err, "inkling2_loop: per-layer head counts must be uniform");
+				return -ENOTSUP;
+			}
+		}
+	}
+	if (g.get_u32_array(p + "attention.head_count_kv", kv_heads)) {
+		for (uint32_t h : kv_heads) {
+			if (h != out.n_kv_heads) {
+				set_err(err, "inkling2_loop: per-layer KV head counts must be uniform");
+				return -ENOTSUP;
+			}
+		}
+	}
+	uint32_t v_len = out.head_dim;
+	uint32_t k_swa = out.head_dim;
+	uint32_t v_swa = out.head_dim;
+	g.get_u32(p + "attention.value_length", v_len);
+	g.get_u32(p + "attention.key_length_swa", k_swa);
+	g.get_u32(p + "attention.value_length_swa", v_swa);
+	if (v_len != out.head_dim || k_swa != out.head_dim || v_swa != out.head_dim) {
+		set_err(err, "inkling2_loop: key/value head sizes must match across layer kinds");
+		return -ENOTSUP;
+	}
+	if (!out.is_moe() || out.n_experts_used == 0u || out.d_ff_expert == 0u) {
+		set_err(err, "inkling2_loop: incomplete MoE dimensions");
+		return -EINVAL;
+	}
+
+	out.rotary_dim = 0u; /* no RoPE: positions enter through the relative bias */
+	out.rope_theta = 0.0f;
+	out.layer_kinds.assign(out.n_layers, LayerKind::FullAttention);
+	out.has_attn_output_gate = true;
+	return 0;
+}
+
 int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 {
 	out = ModelConfig{};
@@ -1245,6 +1381,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Qwen35Moe;
 	} else if (out.arch_name == "qwen4exp") {
 		out.arch = ArchKind::Qwen4Exp;
+	} else if (out.arch_name == "inkling2_loop") {
+		out.arch = ArchKind::Inkling2Loop;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1635,11 +1773,17 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		get_u32_array(p + "ple.head_vocab_sizes", out.ple_head_vocab_sizes);
 	}
 
-	/* Validate core dimensions. */
+	if (out.is_inkling2()) {
+		const int irc = parse_inkling2_params(*this, p, out, err);
+		if (irc != 0)
+			return irc;
+	}
+
+	/* Validate core dimensions (Inkling 2 has no RoPE: rotary_dim == 0). */
 	if (out.vocab_size == 0 || out.d_model == 0 ||
 	    (!out.is_moe() && out.d_ff == 0) ||
 	    out.n_heads == 0 || out.n_kv_heads == 0 || out.head_dim == 0 ||
-	    out.rotary_dim == 0 || out.max_seq_len == 0) {
+	    (out.rotary_dim == 0 && !out.is_inkling2()) || out.max_seq_len == 0) {
 		set_err(err, "one or more required model dimensions are zero");
 		return -EINVAL;
 	}

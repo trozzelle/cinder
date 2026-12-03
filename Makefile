@@ -134,6 +134,8 @@ ENGINE_CORE_OBJS := \
 	$(ENGINE_OBJ_DIR)/backend_state_coordinator.o \
 	$(ENGINE_OBJ_DIR)/model_weight_manifest.o \
 	$(ENGINE_OBJ_DIR)/backend_cpu.o \
+	$(ENGINE_OBJ_DIR)/inkling2_model.o \
+	$(ENGINE_OBJ_DIR)/inkling2_cpu.o \
 	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
 	$(ENGINE_OBJ_DIR)/metal_quant_exl3.o \
 	$(ENGINE_OBJ_DIR)/backend_metal.o \
@@ -241,7 +243,9 @@ ASAN_ENGINE_CPU_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_kv_block_pool.o \
 	$(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o \
 	$(ASAN_OBJ_DIR)/engine_model_weight_manifest.o \
-	$(ASAN_OBJ_DIR)/engine_backend_cpu.o
+	$(ASAN_OBJ_DIR)/engine_backend_cpu.o \
+	$(ASAN_OBJ_DIR)/engine_inkling2_model.o \
+	$(ASAN_OBJ_DIR)/engine_inkling2_cpu.o
 
 ASAN_ENGINE_HIP_OBJS := \
 	$(ASAN_ENGINE_STORE_OBJS) \
@@ -345,6 +349,10 @@ $(ASAN_DIR)/test_engine_exl3: $(ASAN_OBJ_DIR)/test_cpp_test_engine_exl3.o $(ASAN
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_exl3.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
 
+$(ASAN_DIR)/test_engine_inkling2: $(ASAN_OBJ_DIR)/test_cpp_test_engine_inkling2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_inkling2.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
 $(ASAN_DIR)/test_engine_moe_grouping: $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_grouping.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_grouping.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
@@ -417,6 +425,7 @@ ASAN_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_mlx \
 	$(ASAN_DIR)/test_engine_fp8 \
 	$(ASAN_DIR)/test_engine_exl3 \
+	$(ASAN_DIR)/test_engine_inkling2 \
 	$(ASAN_DIR)/test_engine_moe_grouping \
 	$(ASAN_DIR)/test_engine_prefill_math \
 	$(ASAN_DIR)/test_engine_metal_quant \
@@ -443,6 +452,7 @@ test-asan: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_mlx
 	./$(ASAN_DIR)/test_engine_fp8
 	./$(ASAN_DIR)/test_engine_exl3
+	./$(ASAN_DIR)/test_engine_inkling2
 	./$(ASAN_DIR)/test_engine_moe_grouping
 	./$(ASAN_DIR)/test_engine_prefill_math
 	./$(ASAN_DIR)/test_engine_metal_quant
@@ -920,6 +930,14 @@ $(ENGINE_OBJ_DIR)/model_weight_manifest.o: engine/model_weight_manifest.cpp engi
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
 $(ENGINE_OBJ_DIR)/backend_cpu.o: engine/backend_cpu.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/inkling2_model.o: engine/inkling2_model.cpp engine/inkling2_model.h engine/model_store.h engine/model_config.h engine/quant_format.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_OBJ_DIR)/inkling2_cpu.o: engine/inkling2_cpu.cpp engine/inkling2_model.h engine/cpu_parallel.h engine/backend.h engine/kv_block_pool.h engine/ggml_dequant.h engine/quant_format.h engine/model_store.h engine/model_config.h src/cinder_metal.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

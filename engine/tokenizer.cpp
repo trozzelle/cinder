@@ -479,6 +479,158 @@ size_t Tokenizer::match_special(const std::string &text, size_t pos, int32_t &id
 	return 0u;
 }
 
+namespace {
+
+enum class O200kClass : uint8_t { Upper, Lower, Letter, Digit, Newline, Space, Other };
+
+struct O200kUnit {
+	O200kClass cls;
+	size_t     len;
+};
+
+/* Classify the unit at s[pos]. ASCII is exact; any valid non-ASCII codepoint
+ * is a Letter (Lo: member of both the "upper" and "lower" word classes);
+ * invalid UTF-8 bytes are single-byte Other units. */
+O200kUnit o200k_unit(const std::string &s, size_t pos)
+{
+	const unsigned char c = static_cast<unsigned char>(s[pos]);
+	if (c >= 'A' && c <= 'Z')
+		return {O200kClass::Upper, 1};
+	if (c >= 'a' && c <= 'z')
+		return {O200kClass::Lower, 1};
+	if (c >= '0' && c <= '9')
+		return {O200kClass::Digit, 1};
+	if (c == '\n' || c == '\r')
+		return {O200kClass::Newline, 1};
+	if (is_ascii_space(c))
+		return {O200kClass::Space, 1};
+	if (c >= 0x80u) {
+		uint32_t cp = 0;
+		const size_t len = decode_utf8(s, pos, cp);
+		if (len > 0)
+			return {O200kClass::Letter, len};
+	}
+	return {O200kClass::Other, 1};
+}
+
+/* Alternatives 1 and 2 (case-split words) starting at `start`, after the
+ * optional prefix has been consumed. Returns the match end or 0.
+ *   alt 1: U* L+ contraction?      alt 2: U+ L* contraction?
+ * with U = [Lu Lt Lm Lo M], L = [Ll Lm Lo M]. A Letter belongs to both, an
+ * ASCII uppercase only to U and an ASCII lowercase only to L; the regex
+ * backtracking of U* is resolved in closed form below. */
+size_t o200k_match_word(const std::string &s, size_t start)
+{
+	const size_t n = s.size();
+	size_t p = start;
+	size_t last_letter_end = 0;
+	while (p < n) {
+		const O200kUnit u = o200k_unit(s, p);
+		if (u.cls == O200kClass::Upper) {
+			p += u.len;
+		} else if (u.cls == O200kClass::Letter) {
+			p += u.len;
+			last_letter_end = p;
+		} else {
+			break;
+		}
+	}
+
+	size_t end = 0;
+	if (p < n && o200k_unit(s, p).cls == O200kClass::Lower) {
+		end = p;
+		while (end < n) {
+			const O200kUnit u = o200k_unit(s, end);
+			if (u.cls != O200kClass::Lower && u.cls != O200kClass::Letter)
+				break;
+			end += u.len;
+		}
+	} else if (last_letter_end > 0) {
+		/* U* backs off to the last Letter, which L+ then consumes alone. */
+		end = last_letter_end;
+	} else if (p > start) {
+		end = p; /* alt 2: all-uppercase run */
+	} else {
+		return 0;
+	}
+	return end + match_contraction(s, end);
+}
+
+} /* namespace */
+
+/* Regex-free equivalent of the GPT-4o / o200k pre-tokenizer pattern. */
+std::vector<std::string> pretokenize_o200k(const std::string &seg)
+{
+	std::vector<std::string> chunks;
+	const size_t n = seg.size();
+	size_t i = 0;
+
+	while (i < n) {
+		const O200kUnit u = o200k_unit(seg, i);
+		size_t end = 0;
+
+		/* 1/2. [^\r\n\p{L}\p{N}]? word */
+		const bool is_word_start = u.cls == O200kClass::Upper || u.cls == O200kClass::Lower ||
+					   u.cls == O200kClass::Letter;
+		if (is_word_start) {
+			end = o200k_match_word(seg, i);
+		} else if (u.cls != O200kClass::Newline && u.cls != O200kClass::Digit &&
+			   i + u.len < n) {
+			end = o200k_match_word(seg, i + u.len);
+		}
+
+		/* 3. \p{N}{1,3} */
+		if (end == 0 && u.cls == O200kClass::Digit) {
+			end = i;
+			while (end < n && end - i < 3 && o200k_unit(seg, end).cls == O200kClass::Digit)
+				end++;
+		}
+
+		/* 4.  ?[^\s\p{L}\p{N}]+[\r\n/]* */
+		if (end == 0) {
+			size_t p = (seg[i] == ' ') ? i + 1 : i;
+			size_t q = p;
+			while (q < n) {
+				const O200kUnit v = o200k_unit(seg, q);
+				if (v.cls != O200kClass::Other)
+					break;
+				q += v.len;
+			}
+			if (q > p) {
+				while (q < n && (seg[q] == '\r' || seg[q] == '\n' || seg[q] == '/'))
+					q++;
+				end = q;
+			}
+		}
+
+		if (end == 0 && (u.cls == O200kClass::Space || u.cls == O200kClass::Newline)) {
+			size_t j = i;
+			size_t last_nl = 0;
+			while (j < n) {
+				const O200kClass c = o200k_unit(seg, j).cls;
+				if (c != O200kClass::Space && c != O200kClass::Newline)
+					break;
+				j++;
+				if (c == O200kClass::Newline)
+					last_nl = j;
+			}
+			if (last_nl > 0)
+				end = last_nl;               /* 5. \s*[\r\n]+ */
+			else if (j == n || j - i >= 2)
+				end = (j == n) ? j : j - 1;  /* 6. \s+(?!\S) */
+			else
+				end = j;                     /* 7. \s+ */
+		}
+
+		if (end <= i)
+			end = i + u.len; /* unreachable for valid classification; guarantees progress */
+		chunks.push_back(seg.substr(i, end - i));
+		i = end;
+	}
+
+	return chunks;
+}
+
 int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 {
 	vocab_.clear();
@@ -492,6 +644,7 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 	bos_id_ = -1;
 	eos_id_ = -1;
 	is_gpt2_ = false;
+	pre_o200k_ = false;
 	add_bos_default_ = false;
 	special_start_.fill(false);
 	set_chat_template(std::string());
@@ -546,6 +699,9 @@ int Tokenizer::load_from_gguf(const GgufFile &gguf, std::string *err)
 		    tok_pre.find("gpt") != std::string::npos)) {
 		is_gpt2_ = true;
 	}
+
+	pre_o200k_ = is_gpt2_ && (tok_pre == "inkling2" || tok_pre == "gpt-4o" ||
+				  tok_pre == "gpt4o" || tok_pre == "o200k");
 
 	uint32_t tmp = 0;
 	if (gguf.get_u32("tokenizer.ggml.bos_token_id", tmp) && tmp < vocab_.size())
@@ -616,13 +772,27 @@ std::vector<int32_t> Tokenizer::encode_segment_gpt2(const std::string &seg) cons
 		return ids;
 
 	const Gpt2ByteMap &bmap = gpt2_byte_map();
-	std::vector<std::string> chunks = pretokenize_gpt2(seg);
+	std::vector<std::string> chunks = pre_o200k_ ? pretokenize_o200k(seg)
+							     : pretokenize_gpt2(seg);
 
 	for (const std::string &chunk : chunks) {
 		std::vector<std::string> syms;
 		syms.reserve(chunk.size());
 		for (unsigned char b : chunk)
 			syms.push_back(bmap.byte_to_utf8[b]);
+
+		/* ignore_merges (inkling2 / GPT-4o): a pre-token that is a whole
+		 * vocab entry is emitted directly, without running BPE merges. */
+		if (pre_o200k_) {
+			std::string whole;
+			whole.reserve(chunk.size() * 2u);
+			for (const std::string &sym : syms)
+				whole += sym;
+			if (auto wit = token_to_id_.find(whole); wit != token_to_id_.end()) {
+				ids.push_back(wit->second);
+				continue;
+			}
+		}
 
 		apply_rank_merges(syms, merge_ranks_);
 
@@ -971,6 +1141,19 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 			return out;
 		}
 		return user_prompt;
+	}
+	case ArchKind::Inkling2Loop: {
+		std::string out;
+		if (!system_prompt.empty()) {
+			out += "<|message_system|><|content_text|>";
+			out += system_prompt;
+			out += "<|end_message|>";
+		}
+		out += "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+		out += "<|message_user|><|content_text|>";
+		out += user_prompt;
+		out += "<|end_message|>";
+		return out;
 	}
 	}
 	return user_prompt;
@@ -1326,6 +1509,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::QwenXml;
 	case ArchKind::Llama:
 		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
+	case ArchKind::Inkling2Loop: /* native Inkling 2 tool-call format not implemented */
+		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;
 }
@@ -1594,6 +1779,43 @@ std::vector<ChatSegment> Tokenizer::render_messages(ArchKind arch,
 		if (!s.empty())
 			out.push_back(ChatSegment{std::move(s), false, -1});
 	};
+
+	if (arch == ArchKind::Inkling2Loop) {
+		/* No BOS and no generation prompt. The thinking-effort system message
+		 * follows the leading system messages. Tool declarations are not rendered. */
+		auto append_inkling2 = [&](const char *role_tok, const std::string &content) {
+			lit(std::string(role_tok) + "<|content_text|>");
+			usr(content);
+			lit("<|end_message|>");
+		};
+
+		size_t lead = 0;
+		while (lead < messages.size() && messages[lead].role == "system")
+			lead++;
+		for (size_t i = 0; i < lead; i++)
+			append_inkling2("<|message_system|>", messages[i].content);
+		if (lead > 0 && out_system_prefix_segments)
+			*out_system_prefix_segments = out.size();
+
+		append_inkling2("<|message_system|>",
+				enable_thinking ? "Thinking effort level: 0.9"
+						: "Thinking effort level: 0");
+
+		for (size_t i = lead; i < messages.size(); i++) {
+			const ChatMessage &m = messages[i];
+			if (m.role == "system") {
+				append_inkling2("<|message_system|>", m.content);
+			} else if (m.role == "assistant") {
+				append_inkling2("<|message_model|>", m.content);
+				lit("<|content_model_end_sampling|>");
+			} else if (m.role == "tool") {
+				append_inkling2("<|message_tool|>", m.content);
+			} else {
+				append_inkling2("<|message_user|>", m.content);
+			}
+		}
+		return out;
+	}
 
 	auto append_msg = [&](const ChatMessage &m) {
 		const std::string role = m.role.empty() ? "user" : m.role;

@@ -688,7 +688,7 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 
 	switch (choice) {
 	case GpuChoice::Cpu:
-		b = create_cpu_backend();
+		b = cfg_.is_inkling2() ? create_inkling2_cpu_backend() : create_cpu_backend();
 		if (!b)
 			set_err(err, "create_cpu_backend returned null");
 		break;
@@ -864,6 +864,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "quantized KV cache (q8_0/q4_0) requires head_dim % 32 == 0");
 		shutdown();
 		return -EINVAL;
+	}
+
+	/*
+	 * Inkling 2 keeps its looped core, depth residuals and per-visit state on
+	 * one backend; only the CPU reference is available in this build.
+	 */
+	if (cfg_.is_inkling2() && opts_.mode != ExecMode::SingleCpu) {
+		set_err(err, std::string("inkling2_loop supports only single-cpu (requested ") +
+				     exec_mode_name(opts_.mode) + ")");
+		shutdown();
+		return -ENOTSUP;
 	}
 
 	switch (opts_.mode) {

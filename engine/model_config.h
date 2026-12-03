@@ -3,7 +3,8 @@
  *
  * Plain-data model configuration, GGUF quantization metadata, tensor
  * descriptors, MoE expert-split wire structures, and Qwen3.5/3.6/3.8
- * (qwen35, qwen35moe, qwen4exp) hyperparameters shared across all backends.
+ * (qwen35, qwen35moe, qwen4exp) plus Inkling 2 (inkling2_loop)
+ * hyperparameters shared across all backends.
  */
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
@@ -22,6 +23,7 @@ enum class ArchKind : uint32_t {
 	Qwen35    = 3,
 	Qwen35Moe = 4, /* Qwen3.5/3.6-35B-A3B hybrid DeltaNet + FullAttn + MoE */
 	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
+	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
 };
 
 enum class LayerKind : uint32_t {
@@ -42,6 +44,7 @@ enum class GgmlType : uint32_t {
 	Q6_K        = 14,
 	IQ4_NL      = 20, /* Used on qwen4exp lazy-gathered PLE table */
 	BF16        = 30,
+	NVFP4       = 40, /* Upstream ggml NVFP4: 64-element blocks, 4 UE4M3 sub-block scales + 32 B E2M1 nibbles */
 	Unknown     = 0xFFFFFFFFu,
 };
 
@@ -59,6 +62,7 @@ inline uint32_t ggml_block_size(GgmlType t)
 	case GgmlType::Q4_K:
 	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:        return 256u;
+	case GgmlType::NVFP4:       return 64u;
 	default:                    return 0u;
 	}
 }
@@ -77,6 +81,7 @@ inline size_t ggml_type_size(GgmlType t)
 	case GgmlType::Q5_K:        return 176u; /* fp16 d, dmin + 12 B scales + 32 B qh + 128 B qs */
 	case GgmlType::Q6_K:        return 210u; /* 128 B ql + 64 B qh + 16 B scales + fp16 d */
 	case GgmlType::IQ4_NL:      return 18u;  /* fp16 d + 16 B nibbles (16-entry non-linear LUT) */
+	case GgmlType::NVFP4:       return 36u;  /* 4 B UE4M3 scales (one per 16 elements) + 32 B E2M1 nibbles */
 	default:                    return 0u;
 	}
 }
@@ -95,6 +100,7 @@ inline bool ggml_type_supported(GgmlType t)
 	case GgmlType::Q5_K:
 	case GgmlType::Q6_K:
 	case GgmlType::IQ4_NL:
+	case GgmlType::NVFP4:
 		return true;
 	default:
 		return false;
@@ -253,6 +259,47 @@ struct MoeRouteHeader {
 	uint32_t reserved        = 0u;
 };
 
+/*
+ * Inkling 2 (inkling2_loop) looped-transformer hyperparameters.
+ *
+ * Physical layers [0, loop_start) run once (prelude), [loop_start, loop_end)
+ * run loop_passes times with shared weights (core), and [loop_end, n_layers)
+ * run once (coda). Every execution of a physical layer is one "visit"; each
+ * visit owns its own KV cache and short-convolution state. Position enters
+ * only through the clipped relative bias (no RoPE).
+ */
+struct Inkling2Params {
+	uint32_t vocab_padded        = 0u;   /* token_embd / lm_head rows (>= ModelConfig::vocab_size) */
+	uint32_t loop_start          = 0u;   /* first looped physical layer */
+	uint32_t loop_end            = 0u;   /* one past the last looped physical layer */
+	uint32_t loop_passes         = 1u;
+	uint32_t loop_gate_rank      = 0u;   /* rank of the cross-pass message controllers */
+	uint32_t attn_res_block      = 0u;   /* layers per attention-residual block */
+	uint32_t sliding_window      = 0u;   /* local window (tokens) of sliding layers */
+	std::vector<uint8_t> swa_layers;     /* per physical layer: 1 = sliding window, 0 = full */
+	uint32_t rel_dim             = 0u;   /* relative-state channels per head */
+	uint32_t rel_extent          = 0u;   /* relative-bias extent of full-attention layers */
+	uint32_t shortconv_kernel    = 0u;   /* causal short-convolution taps */
+	uint32_t log_scale_floor     = 0u;   /* tau = 1 + alpha * ln(max(1, (pos + 1) / floor)) */
+	float    log_scale_alpha     = 0.0f;
+	float    qk_clip             = 0.0f; /* max L2 norm of each Q / K head vector */
+	float    rel_clip            = 0.0f; /* max L2 norm of each relative-state head vector */
+	float    situ_beta           = 0.0f; /* expert gate softcap */
+	float    situ_linear_beta    = 0.0f; /* expert up softcap */
+	float    final_logit_softcap = 0.0f;
+
+	bool     is_swa(uint32_t layer) const
+	{
+		return layer < swa_layers.size() && swa_layers[layer] != 0u;
+	}
+	uint32_t loop_layers() const { return loop_end - loop_start; }
+	/* Visits per token: n_layers + (loop_passes - 1) * loop_layers() */
+	uint32_t n_visits(uint32_t n_layers) const
+	{
+		return n_layers + (loop_passes - 1u) * loop_layers();
+	}
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -324,10 +371,14 @@ struct ModelConfig {
 	std::vector<uint32_t> ple_head_offsets;
 	std::vector<uint32_t> ple_head_vocab_sizes;
 
+	/* Inkling 2 looped transformer (arch == ArchKind::Inkling2Loop) */
+	Inkling2Params inkling2;
+
 	bool is_moe() const { return n_experts > 0u; }
 	bool has_mhc() const { return hc_mult > 1u; }
 	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
 	bool has_mtp() const { return n_mtp_layers > 0u; }
+	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
 	uint32_t mtp_layer_idx() const { return n_layers; }
 	uint32_t residual_dim() const { return d_model * hc_mult; }
 
