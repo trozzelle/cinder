@@ -27,5 +27,6 @@ class Cinder < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/cinder --version")
+    assert_match "Usage: cinder gpu", shell_output("#{bin}/cinder gpu --help")
   end
 end

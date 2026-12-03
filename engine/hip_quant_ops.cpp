@@ -4,12 +4,14 @@
  * Built-in HIP quantization format handlers (WeightFormat::GgmlBlock,
  * native zero-copy 3-plane WeightFormat::MlxAffine, and native zero-copy
  * 2-plane WeightFormat::Fp8Block2D) and HipQuantRegistry, which also owns the
- * WeightFormat::Exl3 handler implemented in hip_quant_exl3.cpp.
+ * WeightFormat::Exl3 handler (hip_quant_exl3.cpp) and WeightFormat::Fp4
+ * handler (hip_quant_fp4.cpp).
  */
 
 #include "hip_quant_ops.h"
 
 #include "hip_quant_exl3.h"
+#include "hip_quant_fp4.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -106,7 +108,8 @@ struct GgmlHipState {
 	hipFunction_t fn_moe_dn_wmma[kGgmlWmmaTypes] = {};
 
 	/* SiTU gate+up (Inkling 2) kernels indexed by ggml_type_index() */
-	hipFunction_t fn_moe_gu_situ[kGgmlWmmaTypes] = {};
+	hipFunction_t fn_moe_gu_situ[kGgmlWmmaTypes]      = {};
+	hipFunction_t fn_moe_gu_situ_wmma[kGgmlWmmaTypes] = {};
 };
 
 bool ggml_type_is_pure(GgmlType t)
@@ -234,6 +237,15 @@ const char *const kGgmlSituNames[kGgmlWmmaTypes] = {
 	"moe_gate_up_situ_q5_k", "moe_gate_up_situ_q6_k", "moe_gate_up_situ_iq4_nl", "moe_gate_up_situ_nvfp4",
 };
 
+const char *const kGgmlSituWmmaNames[kGgmlWmmaTypes] = {
+	"moe_grouped_gate_up_situ_f32_wmma",    "moe_grouped_gate_up_situ_f16_wmma",
+	"moe_grouped_gate_up_situ_bf16_wmma",   "moe_grouped_gate_up_situ_q4_0_wmma",
+	"moe_grouped_gate_up_situ_q5_0_wmma",   "moe_grouped_gate_up_situ_q5_1_wmma",
+	"moe_grouped_gate_up_situ_q8_0_wmma",   "moe_grouped_gate_up_situ_q4_k_wmma",
+	"moe_grouped_gate_up_situ_q5_k_wmma",   "moe_grouped_gate_up_situ_q6_k_wmma",
+	"moe_grouped_gate_up_situ_iq4_nl_wmma", "moe_grouped_gate_up_situ_nvfp4_wmma",
+};
+
 int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 			const HipQuantDeviceOps * /*dev_ops*/)
 {
@@ -298,6 +310,11 @@ int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 	}
 	for (uint32_t i = 0u; i < kGgmlWmmaTypes; i++) {
 		int rc = get_fn(loader_ctx, kGgmlSituNames[i], st.fn_moe_gu_situ[i]);
+		if (rc != 0)
+			return rc;
+	}
+	for (uint32_t i = 0u; i < kGgmlWmmaTypes; i++) {
+		int rc = get_fn(loader_ctx, kGgmlSituWmmaNames[i], st.fn_moe_gu_situ_wmma[i]);
 		if (rc != 0)
 			return rc;
 	}
@@ -604,6 +621,50 @@ int ggml_launch_moe_grouped_gate_up(const void *state,
 	return lc.launch_kernel(lc.ctx, fn, wmma_tiles(d_ff_exp), max_tiles, 1u, 128u, 1u, 1u, 0u, params);
 }
 
+int ggml_launch_moe_grouped_gate_up_situ(const void *state,
+					 const HipQuantLaunchCtx &lc,
+					 void *sorted_x,
+					 const HipExpertWeight &gate_up,
+					 void *expert_scale,
+					 void *tile_map,
+					 void *tile_count_buf,
+					 void *sorted_act,
+					 uint32_t max_tiles,
+					 uint32_t d_model,
+					 uint32_t d_ff_exp,
+					 uint32_t exp_start,
+					 float beta,
+					 float linear_beta)
+{
+	if (max_tiles == 0u || d_model == 0u || d_ff_exp == 0u)
+		return 0;
+	if (!sorted_x || !expert_scale || !tile_map || !tile_count_buf || !sorted_act)
+		return -EINVAL;
+	if (!grouped_moe_path_ok(lc))
+		return -ENOTSUP;
+	const auto &st = *static_cast<const GgmlHipState *>(state);
+	if (gate_up.n_planes != 1u || gate_up.plane_layouts[0] != PlaneLayout::RowMajor ||
+	    !gate_up.valid() || gate_up.K != d_model || gate_up.R != 2u * d_ff_exp ||
+	    !(beta > 0.0f) || !(linear_beta > 0.0f))
+		return -EINVAL;
+	if (!ggml_type_is_pure(gate_up.type))
+		return -ENOTSUP;
+	const int     ti = ggml_type_index(gate_up.type);
+	hipFunction_t fn = (ti >= 0) ? st.fn_moe_gu_situ_wmma[ti] : nullptr;
+	if (!fn)
+		return -ENOTSUP;
+
+	void    *w_buf = gate_up.bufs[0];
+	uint32_t rb    = gate_up.row_bytes[0];
+	uint64_t str   = gate_up.expert_stride[0];
+	uint64_t uoff  = static_cast<uint64_t>(d_ff_exp) * static_cast<uint64_t>(rb);
+	void *params[] = {
+		&sorted_x, &w_buf, &expert_scale, &tile_map, &tile_count_buf, &sorted_act,
+		&d_model, &d_ff_exp, &exp_start, &rb, &str, &uoff, &beta, &linear_beta
+	};
+	return lc.launch_kernel(lc.ctx, fn, wmma_tiles(d_ff_exp), max_tiles, 1u, 128u, 1u, 1u, 0u, params);
+}
+
 int ggml_launch_moe_grouped_down(const void *state,
 				 const HipQuantLaunchCtx &lc,
 				 void *sorted_act,
@@ -662,6 +723,27 @@ bool ggml_supports_grouped_moe_layer(const void *state,
 	const int gi = ggml_type_index(gate.type);
 	const int di = ggml_type_index(down.type);
 	return gi >= 0 && di >= 0 && st.fn_moe_gu_wmma[gi] && st.fn_moe_dn_wmma[di];
+}
+
+/*
+ * Per-layer gate for the grouped SiTU path of GGML experts: the checks ggml_launch_moe_grouped_gate_up_situ and
+ * ggml_launch_moe_grouped_down apply (pure RowMajor single-plane weights, loaded kernels), so the backend keeps a
+ * layer those kernels would reject on the per-token path before it sorts and gathers any rows. The fused
+ * gate+up and the down stack each have their own kernel, so their types are independent.
+ */
+bool ggml_supports_grouped_moe_situ_layer(const void *state,
+					  const HipExpertWeight &gate_up,
+					  const HipExpertWeight &down)
+{
+	const auto &st = *static_cast<const GgmlHipState *>(state);
+	for (const HipExpertWeight *w : {&gate_up, &down}) {
+		if (w->n_planes != 1u || w->plane_layouts[0] != PlaneLayout::RowMajor ||
+		    !w->valid() || !ggml_type_is_pure(w->type))
+			return false;
+	}
+	const int gi = ggml_type_index(gate_up.type);
+	const int di = ggml_type_index(down.type);
+	return gi >= 0 && di >= 0 && st.fn_moe_gu_situ_wmma[gi] && st.fn_moe_dn_wmma[di];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1968,6 +2050,8 @@ const HipQuantOps kGgmlHipOps = {
 	&ggml_launch_moe_grouped_down,
 	&ggml_supports_grouped_moe_layer,
 	&ggml_launch_moe_gate_up_situ,
+	&ggml_launch_moe_grouped_gate_up_situ,
+	&ggml_supports_grouped_moe_situ_layer,
 };
 
 const HipQuantOps kMlxHipOps = {
@@ -1983,6 +2067,7 @@ const HipQuantOps kMlxHipOps = {
 	&mlx_launch_moe_grouped_gate_up,
 	&mlx_launch_moe_grouped_down,
 	&mlx_supports_grouped_moe_layer,
+	nullptr,
 	nullptr,
 };
 
@@ -2000,6 +2085,7 @@ const HipQuantOps kFp8HipOps = {
 	&fp8_hip_launch_moe_grouped_down,
 	&fp8_hip_supports_grouped_moe_layer,
 	nullptr,
+	nullptr,
 };
 
 } /* namespace */
@@ -2011,6 +2097,7 @@ struct HipQuantRegistry::Impl {
 	MlxHipState       mlx_state;
 	Fp8HipState       fp8_state;
 	Exl3HipState      exl3_state;
+	Fp4HipState       fp4_state;
 	HipQuantDeviceOps dev_ops{};
 	bool              has_dev_ops = false;
 
@@ -2027,6 +2114,7 @@ struct HipQuantRegistry::Impl {
 		entries[count++] = Entry{kMlxHipOps,  &mlx_state};
 		entries[count++] = Entry{kFp8HipOps,  &fp8_state};
 		entries[count++] = Entry{exl3_hip_ops(), &exl3_state};
+		entries[count++] = Entry{hip_fp4_quant_ops(), &fp4_state};
 	}
 
 	const Entry *lookup(WeightFormat fmt) const
@@ -2142,6 +2230,25 @@ bool HipQuantRegistry::supports_grouped_moe_layer(const HipExpertWeight &gate,
 	if (!e->ops.supports_grouped_moe_layer)
 		return true;
 	return e->ops.supports_grouped_moe_layer(e->state, gate, up, fused_gate_up, down);
+}
+
+bool HipQuantRegistry::supports_grouped_moe_situ(WeightFormat fmt) const
+{
+	const auto *e = impl_->lookup(fmt);
+	return e && e->ops.launch_moe_grouped_gate_up_situ && e->ops.launch_moe_grouped_down;
+}
+
+bool HipQuantRegistry::supports_grouped_moe_situ_layer(const HipExpertWeight &gate_up,
+						       const HipExpertWeight &down) const
+{
+	if (gate_up.format != down.format)
+		return false;
+	const auto *e = impl_->lookup(gate_up.format);
+	if (!e || !e->ops.launch_moe_grouped_gate_up_situ || !e->ops.launch_moe_grouped_down)
+		return false;
+	if (!e->ops.supports_grouped_moe_situ_layer)
+		return true;
+	return e->ops.supports_grouped_moe_situ_layer(e->state, gate_up, down);
 }
 
 int HipQuantRegistry::launch_embed(const HipQuantLaunchCtx &lc,
@@ -2292,6 +2399,31 @@ int HipQuantRegistry::launch_moe_gate_up_situ(const HipQuantLaunchCtx &lc,
 	return e->ops.launch_moe_gate_up_situ(e->state, lc, x, gate_up, expert_ids, expert_scale,
 					      moe_act, n_tokens, d_model, d_ff_exp, top_k,
 					      exp_start, exp_end, beta, linear_beta);
+}
+
+int HipQuantRegistry::launch_moe_grouped_gate_up_situ(const HipQuantLaunchCtx &lc,
+						      void *sorted_x,
+						      const HipExpertWeight &gate_up,
+						      void *expert_scale,
+						      void *tile_map,
+						      void *tile_count_buf,
+						      void *sorted_act,
+						      uint32_t max_tiles,
+						      uint32_t d_model,
+						      uint32_t d_ff_exp,
+						      uint32_t exp_start,
+						      float beta,
+						      float linear_beta) const
+{
+	if (!lc.launch_kernel)
+		return -EINVAL;
+	const auto *e = impl_->lookup(gate_up.format);
+	if (!e || !e->ops.launch_moe_grouped_gate_up_situ)
+		return -ENOTSUP;
+	return e->ops.launch_moe_grouped_gate_up_situ(e->state, lc, sorted_x, gate_up,
+						      expert_scale, tile_map, tile_count_buf,
+						      sorted_act, max_tiles, d_model, d_ff_exp,
+						      exp_start, beta, linear_beta);
 }
 
 } /* namespace cinder */

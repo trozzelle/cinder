@@ -14,15 +14,16 @@
  * embedding and the expert GEMMs run through the format-dispatched HipQuantRegistry, so any
  * weight format with a HIP handler works unchanged (this file never inspects block layouts).
  *
- * Topology: the looped core and the depth residuals need the whole stack on one device, so only
- * single-GPU forward is offered; hidden / state transport and snapshots return -ENOTSUP like the
- * CPU reference. One in-order stream carries the whole forward: run_layer_range_* only queue work
- * and final_norm_and_lm_head synchronizes after copying the logits out.
+ * Topology: supports single-GPU forward, dual-GPU expert-split (4-stage split-MoE + experts_only),
+ * and visit-aware layer-split (Inkling2BoundaryState over zero-copy or host-staged shared slabs).
+ * Weight uploads stream in <= 128 MiB synchronized H2D chunks to stay within Apple's DART staging
+ * window. One in-order stream carries the forward pass.
  */
 
 #include "backend.h"
 #include "hip_quant_ops.h"
 #include "inkling2_model.h"
+#include "moe_grouping.h"
 #include "quant_format.h"
 
 #include <algorithm>
@@ -66,6 +67,9 @@ struct HipApi {
 
 	hipError_t (*hipMalloc)(void **, size_t) = nullptr;
 	hipError_t (*hipFree)(void *) = nullptr;
+	hipError_t (*hipHostMalloc)(void **, size_t, unsigned int) = nullptr;
+	hipError_t (*hipHostGetDevicePointer)(void **, void *, unsigned int) = nullptr;
+	hipError_t (*hipHostFree)(void *) = nullptr;
 	hipError_t (*hipMemcpyAsync)(void *, const void *, size_t, int, hipStream_t) = nullptr;
 	hipError_t (*hipMemsetAsync)(void *, int, size_t, hipStream_t) = nullptr;
 
@@ -202,6 +206,9 @@ constexpr uint32_t kEltBlock    = 256u;  /* elementwise / conv / commit kernels 
 constexpr uint32_t kAttnBlock   = 128u;  /* ink2_attention / ink2_qkrv_prep / ink2_router workgroup */
 constexpr uint32_t kScratchAlign = 256u;
 constexpr uint32_t kScratchGrain = 64u;  /* scratch token capacity granularity */
+constexpr size_t   kInk2H2DChunkBytes = 128u * 1024u * 1024u; /* <= 256 MiB DART staging chunk */
+constexpr uint32_t kMoeGroupTileM           = 64u;  /* matches WMMA_BM */
+constexpr uint32_t kMoeGroupMaxLocalExperts = 512u; /* matches MOE_GROUP_MAX_LOCAL */
 
 inline uint64_t align_up(uint64_t v, uint64_t a)
 {
@@ -226,10 +233,7 @@ struct HipInkLayer {
 	HipWeight ctrl_gain[kInkling2CtrlCount];
 	HipWeight ctrl_forget[kInkling2CtrlCount];
 
-	float *attn_norm      = nullptr;
-	float *q_inp_norm     = nullptr;
-	float *k_inp_norm     = nullptr;
-	float *v_inp_norm     = nullptr;
+	float *in_norm_w      = nullptr; /* [3][d]: attn_norm x3 (SWA), or [q; k; v] input norms (full) */
 	float *q_clip         = nullptr;
 	float *rel_clip       = nullptr;
 	float *rel_bias       = nullptr;
@@ -244,6 +248,17 @@ struct HipInkLayer {
 	float *gate_up_scale  = nullptr;
 	float *down_scale     = nullptr;
 	float *msg_query      = nullptr;
+
+	std::vector<float> host_down_scale; /* [n_experts] for split-MoE wire weight scaling */
+	bool               down_scale_is_ones = true;
+};
+
+/* Cross-visit depth-residual and loop-pass metadata mirroring Inkling2CpuBackend::DepthState. */
+struct HipDepthCursor {
+	uint32_t nb            = 0u;
+	uint32_t n_bank        = 0u;
+	bool     has_prelude_x = false;
+	bool     has_bank      = false;
 };
 
 /* Byte layout of one slot's state arena: [conv histories of every visit][K | V of every visit]. */
@@ -295,6 +310,15 @@ struct HipScratch {
 	float    *moe_out2 = nullptr;    /* [cap][d] */
 	float    *emb = nullptr;         /* [cap][d]           embedding rows before the norm */
 	int32_t  *token_ids = nullptr;   /* [cap] */
+
+	/* Token-grouped MoE prefill buffers (zero-sync counting sort + WMMA tiles) */
+	uint32_t         *moe_expert_offsets = nullptr; /* [n_local + 1] */
+	uint32_t         *moe_sorted_tok_idx = nullptr; /* [cap * top_k] */
+	uint32_t         *moe_tok_slot_map   = nullptr; /* [cap * top_k] */
+	MoeGroupTileDesc *moe_tile_map       = nullptr; /* [max_tiles] */
+	uint32_t         *moe_tile_count     = nullptr; /* [1] */
+	float            *moe_sorted_x       = nullptr; /* [cap * top_k * d] (aliases sorted_out) */
+	uint32_t          moe_group_n_local  = 0u;
 };
 
 class Inkling2HipBackend final : public ComputeBackend {
@@ -309,6 +333,7 @@ public:
 				(void)sync();
 			/* Handlers release their device tables in reset(); those live in registry_pool_, which goes last. */
 			quant_registry_.reset();
+			free_pool(wire_pool_);
 			free_pool(logits_pool_);
 			free_pool(scratch_pool_);
 			free_pool(state_pool_);
@@ -360,6 +385,9 @@ public:
 		(void)load_sym(dl, "hipGetErrorName",          api.hipGetErrorName, false);
 		ok &= load_sym(dl, "hipMalloc",                api.hipMalloc);
 		ok &= load_sym(dl, "hipFree",                  api.hipFree);
+		ok &= load_sym(dl, "hipHostMalloc",            api.hipHostMalloc);
+		ok &= load_sym(dl, "hipHostGetDevicePointer",  api.hipHostGetDevicePointer);
+		ok &= load_sym(dl, "hipHostFree",              api.hipHostFree);
 		ok &= load_sym(dl, "hipMemcpyAsync",           api.hipMemcpyAsync);
 		ok &= load_sym(dl, "hipMemsetAsync",           api.hipMemsetAsync);
 		ok &= load_sym(dl, "hipModuleLoadData",        api.hipModuleLoadData);
@@ -405,6 +433,9 @@ public:
 		else
 			device_name_ = "AMD Radeon AI PRO R9700 (gfx1201)";
 		api_ = api;
+		hip_alloc_fns_.host_malloc             = api_.hipHostMalloc;
+		hip_alloc_fns_.host_get_device_pointer = api_.hipHostGetDevicePointer;
+		hip_alloc_fns_.host_free               = api_.hipHostFree;
 
 		hrc = api_.hipStreamCreateWithFlags(&stream_, kHipStreamNonBlocking);
 		if (hrc != kHipSuccess || !stream_) {
@@ -480,6 +511,11 @@ public:
 		return (matmul_path_ == MatmulPath::Auto) ? MatmulPath::Wmma : matmul_path_;
 	}
 
+	const struct cinder_metal_hip_fns *hip_alloc_fns() const override
+	{
+		return api_.dl ? &hip_alloc_fns_ : nullptr;
+	}
+
 	int bind_thread() override
 	{
 		if (!api_.dl || !api_.hipSetDevice)
@@ -503,11 +539,16 @@ public:
 	{
 		if (!cfg.is_inkling2())
 			return -EINVAL;
-		/* The looped core and depth residuals need the whole stack on one backend. */
-		if (layer_start != 0u || layer_end != cfg.n_layers || !load_embed || !load_head ||
-		    slice.experts_only || slice.load_mtp || slice.exp_start != 0u ||
-		    (slice.exp_end != 0xFFFFFFFFu && slice.exp_end != cfg.n_experts))
+		if (slice.load_mtp)
 			return -ENOTSUP;
+		if (layer_start > layer_end || layer_end > cfg.n_layers)
+			return -EINVAL;
+		if (slice.experts_only && (load_embed || load_head || !cfg.is_moe()))
+			return -EINVAL;
+		const uint32_t e0 = slice.exp_start;
+		const uint32_t e1 = (slice.exp_end == 0xFFFFFFFFu) ? cfg.n_experts : slice.exp_end;
+		if (e0 > e1 || e1 > cfg.n_experts)
+			return -EINVAL;
 		if (!api_.dl || !module_)
 			return -ENODEV;
 
@@ -520,9 +561,16 @@ public:
 		if (rc != 0)
 			return rc;
 
+		Inkling2LoadPlan plan{};
+		plan.layer_start  = layer_start;
+		plan.layer_end    = layer_end;
+		plan.load_embed   = load_embed;
+		plan.load_head    = load_head;
+		plan.experts_only = slice.experts_only;
+
 		Inkling2Weights w;
 		std::string     err;
-		rc = resolve_inkling2_weights(store, cfg, w, &err);
+		rc = resolve_inkling2_weights_slice(store, cfg, plan, w, &err);
 		if (rc != 0) {
 			std::fprintf(stderr, "Inkling2HipBackend: %s\n", err.c_str());
 			return rc;
@@ -531,10 +579,17 @@ public:
 		clear_state();
 		clear_scratch();
 		clear_model();
-		cfg_        = cfg;
-		schedule_   = inkling2_visit_schedule(cfg_);
-		max_blocks_ = max_blocks;
-		n_bank_     = n_bank;
+		cfg_          = cfg;
+		schedule_     = inkling2_visit_schedule(cfg_);
+		max_blocks_   = max_blocks;
+		n_bank_       = n_bank;
+		layer_start_  = layer_start;
+		layer_end_    = layer_end;
+		has_embed_    = (!slice.experts_only && load_embed);
+		has_head_     = (!slice.experts_only && load_head);
+		experts_only_ = slice.experts_only;
+		exp_start_    = e0;
+		exp_end_      = e1;
 		rc = upload_model(w);
 		if (rc != 0) {
 			clear_model();
@@ -557,19 +612,30 @@ public:
 			return rc;
 
 		clear_state();
+		if (experts_only_) {
+			max_seq_len_ = kv.max_seq_len;
+			return 0;
+		}
+
 		const uint32_t kvd  = cfg_.n_kv_heads * cfg_.head_dim;
 		const uint64_t hist = static_cast<uint64_t>(inkling2_conv_channels(cfg_)) *
 				      (cfg_.inkling2.shortconv_kernel - 1u) * sizeof(float);
 		uint64_t off = 0u;
 		vstate_.assign(schedule_.size(), {});
 		for (size_t v = 0u; v < schedule_.size(); v++) {
+			const uint32_t l = schedule_[v].layer;
+			if (l < layer_start_ || l >= layer_end_)
+				continue;
 			vstate_[v].conv_off = static_cast<size_t>(off);
 			off += align_up(hist, kScratchAlign);
 		}
 		conv_bytes_ = static_cast<size_t>(off);
 		for (size_t v = 0u; v < schedule_.size(); v++) {
+			const uint32_t l = schedule_[v].layer;
+			if (l < layer_start_ || l >= layer_end_)
+				continue;
 			HipVisitState &st = vstate_[v];
-			st.kv_rows = cfg_.inkling2.is_swa(schedule_[v].layer)
+			st.kv_rows = cfg_.inkling2.is_swa(l)
 					     ? std::min(cfg_.inkling2.sliding_window, kv.max_seq_len)
 					     : kv.max_seq_len;
 			const uint64_t kv_bytes = static_cast<uint64_t>(st.kv_rows) * kvd * sizeof(uint16_t);
@@ -585,11 +651,13 @@ public:
 		slot_bytes_ = static_cast<size_t>(off);
 
 		slots_.assign(kv.max_slots, nullptr);
-		for (uint32_t s = 0u; s < kv.max_slots; s++) {
-			slots_[s] = alloc_zero(state_pool_, slot_bytes_);
-			if (!slots_[s]) {
-				clear_state();
-				return -ENOMEM;
+		if (slot_bytes_ > 0u) {
+			for (uint32_t s = 0u; s < kv.max_slots; s++) {
+				slots_[s] = alloc_zero(state_pool_, slot_bytes_);
+				if (!slots_[s]) {
+					clear_state();
+					return -ENOMEM;
+				}
 			}
 		}
 		max_seq_len_ = kv.max_seq_len;
@@ -603,7 +671,7 @@ public:
 
 	void reset_slot(uint32_t slot_id) override
 	{
-		if (slot_id >= slots_.size() || !slots_[slot_id] || conv_bytes_ == 0u)
+		if (experts_only_ || slot_id >= slots_.size() || !slots_[slot_id] || conv_bytes_ == 0u)
 			return;
 		(void)bind_thread();
 		(void)memset_async(slots_[slot_id], 0, conv_bytes_);
@@ -620,7 +688,7 @@ public:
 
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
-		if (!model_loaded_ || !token_ids || n_tokens == 0u)
+		if (!model_loaded_ || !has_embed_ || experts_only_ || !token_ids || n_tokens == 0u)
 			return -EINVAL;
 		for (uint32_t t = 0u; t < n_tokens; t++) {
 			const int32_t id = token_ids[t];
@@ -657,8 +725,12 @@ public:
 		rc = k_rmsnorm(s_.emb, token_embd_norm_, s_.x, n_tokens, cfg_.d_model, cfg_.rms_eps);
 		if (rc != 0)
 			return rc;
-		n_hidden_      = n_tokens;
-		final_blocks_  = 0u;
+		n_hidden_        = n_tokens;
+		depth_visit_idx_ = 0u;
+		depth_n_tokens_  = n_tokens;
+		depth_cur_       = HipDepthCursor{};
+		final_blocks_    = 0u;
+		clear_split_state();
 		return 0;
 	}
 
@@ -670,15 +742,29 @@ public:
 	{
 		if (layer_start == layer_end)
 			return 0;
-		if (layer_start != 0u || layer_end != cfg_.n_layers)
-			return -ENOTSUP;
-		if (!model_loaded_ || slots_.empty() || slot_id >= slots_.size() || n_tokens == 0u ||
-		    n_tokens > n_hidden_)
+		uint32_t v_start = 0u, v_end = 0u;
+		int rc = resolve_visit_range(layer_start, layer_end, v_start, v_end);
+		if (rc != 0)
+			return rc;
+		if (slots_.empty() || slot_id >= slots_.size() || n_tokens == 0u || n_tokens > n_hidden_)
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
-		final_blocks_ = 0u;
-		return run_stack(slot_id, pos, n_tokens, 0u);
+		if (v_start > 0u && (depth_visit_idx_ != v_start || depth_n_tokens_ != n_tokens))
+			return -EINVAL;
+
+		/* The pass overwrites the scratch a pending expert-split visit still reads. */
+		clear_split_state();
+		HipDepthCursor cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
+		rc = run_visit_range(slot_id, pos, n_tokens, 0u, v_start, v_end, cur);
+		if (rc != 0)
+			return rc;
+		n_hidden_        = n_tokens;
+		depth_visit_idx_ = v_end;
+		depth_n_tokens_  = n_tokens;
+		depth_cur_       = cur;
+		final_blocks_    = (v_end == static_cast<uint32_t>(schedule_.size())) ? depth_cur_.nb : 0u;
+		return 0;
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -688,26 +774,44 @@ public:
 	{
 		if (n_items == 0u || layer_start == layer_end)
 			return 0;
-		if (layer_start != 0u || layer_end != cfg_.n_layers)
-			return -ENOTSUP;
-		int rc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		uint32_t v_start = 0u, v_end = 0u;
+		int rc = resolve_visit_range(layer_start, layer_end, v_start, v_end);
 		if (rc != 0)
 			return rc;
-		if (!model_loaded_ || slots_.empty() || n_items > n_hidden_)
+		rc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		if (rc != 0)
+			return rc;
+		if (slots_.empty() || n_items > n_hidden_)
 			return -EINVAL;
-		final_blocks_ = 0u;
+		if (v_start > 0u && (depth_visit_idx_ != v_start || depth_n_tokens_ != n_items))
+			return -EINVAL;
+
+		/* The pass overwrites the scratch a pending expert-split visit still reads. */
+		clear_split_state();
+		HipDepthCursor end_cur{};
 		/* One single-token pass per item over its own scratch row. */
 		for (uint32_t i = 0u; i < n_items; i++) {
-			rc = run_stack(items[i].slot_id, items[i].pos, 1u, i);
+			HipDepthCursor row_cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
+			rc = run_visit_range(items[i].slot_id, items[i].pos, 1u, i, v_start, v_end, row_cur);
 			if (rc != 0)
 				return rc;
+			end_cur = row_cur;
 		}
+		n_hidden_        = n_items;
+		depth_visit_idx_ = v_end;
+		depth_n_tokens_  = n_items;
+		depth_cur_       = end_cur;
+		final_blocks_    = (v_end == static_cast<uint32_t>(schedule_.size())) ? depth_cur_.nb : 0u;
 		return 0;
 	}
 
 	int final_norm_and_lm_head(uint32_t n_tokens, bool last_token_only, float *logits_out) override
 	{
-		if (!model_loaded_ || !logits_out || n_tokens == 0u || n_tokens > n_hidden_ ||
+		if (!model_loaded_)
+			return -EINVAL;
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ || n_tokens > depth_n_tokens_ ||
 		    final_blocks_ == 0u)
 			return -EINVAL;
 		const uint32_t d     = cfg_.d_model;
@@ -715,13 +819,10 @@ public:
 		const uint32_t n_out = last_token_only ? 1u : n_tokens;
 		const uint32_t vocab = cfg_.vocab_size; /* unpadded rows only */
 
-		/* Depth mix of the final residual stream with every block state, then the output norm. */
+		/* Depth mix of the final residual stream with every block state, with fused output RMSNorm. */
 		int rc = k_mix(s_.blocks + static_cast<size_t>(first) * d, blk_stride(), final_blocks_,
-			       s_.x + static_cast<size_t>(first) * d, output_res_query_, s_.f, 0u,
-			       n_out, 1u, d, kMixNormEps);
-		if (rc != 0)
-			return rc;
-		rc = k_rmsnorm(s_.f, output_norm_, s_.f, n_out, d, cfg_.rms_eps);
+			       s_.x + static_cast<size_t>(first) * d, output_res_query_, output_norm_,
+			       s_.f, 0u, n_out, 1u, d, kMixNormEps, cfg_.rms_eps);
 		if (rc != 0)
 			return rc;
 
@@ -747,15 +848,505 @@ public:
 		return sync();
 	}
 
-	/* Single-backend topology only: hidden / state transport is not offered. */
-	int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override
+	/*
+	 * Zero-copy / host-staged Inkling2BoundaryState transport for visit-aware layer-split:
+	 * serializes Inkling2BoundaryHeader + x + blk[0..nb) + optional prelude_x
+	 * + optional (bank[0..n_bank) + bank_out), matching Inkling2CpuBackend byte-for-byte.
+	 */
+	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+				   size_t byte_offset,
+				   uint32_t n_tokens,
+				   bool wire_f32) override
 	{
-		return -ENOTSUP;
+		if (!model_loaded_ || !shared || n_tokens == 0u || experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if (n_tokens > n_hidden_ || depth_n_tokens_ != n_tokens || !s_.base)
+			return -EINVAL;
+		/* An open expert-split visit has run the attention half of a visit the cursor does not yet include. */
+		if (split_visit_ != 0xFFFFFFFFu)
+			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		Inkling2BoundaryHeader hdr{};
+		hdr.magic         = kInkling2BoundaryMagic;
+		hdr.version       = kInkling2BoundaryVersion;
+		hdr.n_tokens      = n_tokens;
+		hdr.d_model       = cfg_.d_model;
+		hdr.nb            = depth_cur_.nb;
+		hdr.n_bank        = depth_cur_.has_bank ? depth_cur_.n_bank : 0u;
+		hdr.has_prelude_x = depth_cur_.has_prelude_x ? 1u : 0u;
+		hdr.has_bank      = depth_cur_.has_bank ? 1u : 0u;
+		hdr.wire_f32      = wire_f32 ? 1u : 0u;
+		hdr.visit_idx     = depth_visit_idx_;
+
+		const size_t total_bytes = inkling2_boundary_state_bytes(
+			hdr.n_tokens, hdr.d_model, hdr.nb, hdr.n_bank,
+			depth_cur_.has_prelude_x, depth_cur_.has_bank, wire_f32);
+		if (total_bytes == 0u || byte_offset > info.size || total_bytes > info.size - byte_offset)
+			return -EINVAL;
+
+		const size_t nd           = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t tensor_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		size_t       cur_off      = byte_offset + sizeof(hdr);
+
+		std::memcpy(static_cast<uint8_t *>(info.cpu_ptr) + byte_offset, &hdr, sizeof(hdr));
+
+		auto emit = [&](const float *dev_ptr) -> int {
+			int erc = enqueue_export_f32_to_shared(const_cast<float *>(dev_ptr), nd, info, cur_off, wire_f32);
+			cur_off += tensor_bytes;
+			return erc;
+		};
+
+		rc = emit(s_.x);
+		for (uint32_t b = 0u; rc == 0 && b < hdr.nb; b++)
+			rc = emit(s_.blocks + static_cast<size_t>(b) * blk_stride());
+		if (rc == 0 && depth_cur_.has_prelude_x)
+			rc = emit(s_.prelude_x);
+		if (rc == 0 && depth_cur_.has_bank) {
+			for (uint32_t b = 0u; rc == 0 && b < hdr.n_bank; b++)
+				rc = emit(s_.bank + static_cast<size_t>(b) * blk_stride());
+			if (rc == 0)
+				rc = emit(s_.bank_out);
+		}
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		return sync();
 	}
-	int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override
+
+	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+				    size_t byte_offset,
+				    uint32_t n_tokens,
+				    bool wire_f32) override
 	{
-		return -ENOTSUP;
+		if (!model_loaded_ || !shared || n_tokens == 0u || experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+		if (byte_offset > info.size || sizeof(Inkling2BoundaryHeader) > info.size - byte_offset)
+			return -EINVAL;
+
+		Inkling2BoundaryHeader hdr{};
+		std::memcpy(&hdr, static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset, sizeof(hdr));
+		if (hdr.magic != kInkling2BoundaryMagic ||
+		    hdr.version != kInkling2BoundaryVersion ||
+		    hdr.n_tokens != n_tokens ||
+		    hdr.d_model != cfg_.d_model ||
+		    hdr.wire_f32 != (wire_f32 ? 1u : 0u) ||
+		    hdr.has_prelude_x > 1u ||
+		    hdr.has_bank > 1u ||
+		    hdr.visit_idx > static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+
+		const bool has_prelude_x = (hdr.has_prelude_x != 0u);
+		const bool has_bank      = (hdr.has_bank != 0u);
+
+		/* The packet carries exactly the state a backend holds before the visit it names. */
+		uint32_t exp_nb = 0u, exp_n_bank = 0u;
+		bool     exp_has_prelude_x = false, exp_has_bank = false;
+		if (inkling2_expected_boundary_shape(cfg_, hdr.visit_idx, exp_nb, exp_n_bank,
+						     exp_has_prelude_x, exp_has_bank) != 0)
+			return -EINVAL;
+		if (hdr.nb != exp_nb || hdr.n_bank != exp_n_bank ||
+		    has_prelude_x != exp_has_prelude_x || has_bank != exp_has_bank)
+			return -EINVAL;
+		const size_t total_bytes   = inkling2_boundary_state_bytes(
+			hdr.n_tokens, hdr.d_model, hdr.nb, hdr.n_bank,
+			has_prelude_x, has_bank, wire_f32);
+		if (total_bytes == 0u || total_bytes > info.size - byte_offset)
+			return -EINVAL;
+
+		rc = ensure_scratch(n_tokens);
+		if (rc != 0)
+			return rc;
+
+		const size_t nd           = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t tensor_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		size_t       cur_off      = byte_offset + sizeof(hdr);
+
+		auto recv = [&](float *dev_ptr) -> int {
+			int irc = enqueue_import_f32_from_shared(info, cur_off, dev_ptr, nd, wire_f32);
+			cur_off += tensor_bytes;
+			return irc;
+		};
+
+		rc = recv(s_.x);
+		for (uint32_t b = 0u; rc == 0 && b < hdr.nb; b++)
+			rc = recv(s_.blocks + static_cast<size_t>(b) * blk_stride());
+		if (rc == 0 && has_prelude_x)
+			rc = recv(s_.prelude_x);
+		if (rc == 0 && has_bank) {
+			for (uint32_t b = 0u; rc == 0 && b < hdr.n_bank; b++)
+				rc = recv(s_.bank + static_cast<size_t>(b) * blk_stride());
+			if (rc == 0)
+				rc = recv(s_.bank_out);
+		}
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		n_hidden_                = n_tokens;
+		depth_visit_idx_         = hdr.visit_idx;
+		depth_n_tokens_          = n_tokens;
+		depth_cur_.nb            = hdr.nb;
+		depth_cur_.n_bank        = hdr.n_bank;
+		depth_cur_.has_prelude_x = has_prelude_x;
+		depth_cur_.has_bank      = has_bank;
+		final_blocks_            = (hdr.visit_idx == static_cast<uint32_t>(schedule_.size())) ? hdr.nb : 0u;
+		clear_split_state();
+		return 0;
 	}
+
+	/* ------------------------------------------------------------------ */
+	/* Dual-GPU MoE expert-split primitives (visit-indexed)               */
+	/* ------------------------------------------------------------------ */
+
+	int run_layer_split_moe_begin_slot(uint32_t visit,
+					   uint32_t slot_id,
+					   uint32_t pos,
+					   uint32_t n_tokens,
+					   uint32_t remote_exp_start,
+					   uint32_t remote_exp_end,
+					   cinder_metal_buf_t *shared,
+					   size_t in_offset,
+					   size_t route_offset,
+					   bool wire_f32,
+					   uint32_t *out_remote_active) override
+	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		clear_split_state();
+		if (!model_loaded_ || experts_only_ || schedule_.empty() || !shared || !out_remote_active ||
+		    n_tokens == 0u || n_tokens > n_hidden_ || slot_id >= slots_.size())
+			return -EINVAL;
+		if (visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+			return -EINVAL;
+		if (depth_visit_idx_ != visit || depth_n_tokens_ != n_tokens)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
+		if (rc != 0)
+			return rc;
+
+		HipDepthCursor cur = (visit == 0u) ? HipDepthCursor{} : depth_cur_;
+		bool has_msgs = false;
+		rc = prepare_visit_boundary(cur, visit, n_tokens, 0u, has_msgs);
+		if (rc != 0)
+			return rc;
+		rc = run_visit_pre_moe(slot_id, pos, n_tokens, 0u, visit, cur.nb, has_msgs);
+		if (rc != 0)
+			return rc;
+		n_hidden_ = n_tokens;
+
+		split_depth_cur_ = cur;
+		split_batched_   = false;
+		split_slot_id_ = slot_id;
+		split_batch_items_.clear();
+		return finish_split_moe_route(visit, phys, n_tokens, remote_exp_start, remote_exp_end,
+					      info, in_offset, route_offset, wire_f32, out_remote_active);
+	}
+
+	int run_layer_split_moe_begin_batched(uint32_t visit,
+					      const BatchItem *items,
+					      uint32_t n_items,
+					      uint32_t remote_exp_start,
+					      uint32_t remote_exp_end,
+					      cinder_metal_buf_t *shared,
+					      size_t in_offset,
+					      size_t route_offset,
+					      bool wire_f32,
+					      uint32_t *out_remote_active) override
+	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		if (n_items == 0u)
+			return 0;
+		clear_split_state();
+		if (!model_loaded_ || experts_only_ || schedule_.empty() || !shared || !out_remote_active ||
+		    slots_.empty())
+			return -EINVAL;
+		if (visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+		int rc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		if (rc != 0)
+			return rc;
+		if (n_items > n_hidden_ || depth_visit_idx_ != visit || depth_n_tokens_ != n_items)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		rc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
+		if (rc != 0)
+			return rc;
+
+		HipDepthCursor end_cur{};
+		for (uint32_t i = 0u; i < n_items; i++) {
+			HipDepthCursor row_cur = (visit == 0u) ? HipDepthCursor{} : depth_cur_;
+			bool has_msgs = false;
+			rc = prepare_visit_boundary(row_cur, visit, 1u, i, has_msgs);
+			if (rc != 0)
+				return rc;
+			rc = run_visit_pre_moe(items[i].slot_id, items[i].pos, 1u, i, visit, row_cur.nb, has_msgs);
+			if (rc != 0)
+				return rc;
+			end_cur = row_cur;
+		}
+		n_hidden_ = n_items;
+
+		split_depth_cur_ = end_cur;
+		split_batched_   = true;
+		split_slot_id_ = 0u;
+		split_batch_items_.assign(items, items + n_items);
+		return finish_split_moe_route(visit, phys, n_items, remote_exp_start, remote_exp_end,
+					      info, in_offset, route_offset, wire_f32, out_remote_active);
+	}
+
+	int run_layer_split_moe_local(uint32_t visit, uint32_t n_tokens) override
+	{
+		if (!model_loaded_ || experts_only_ || visit != split_visit_ || n_tokens != split_n_tokens_)
+			return -EINVAL;
+		if (visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+		const int rc = run_moe_local_experts(layers_[phys], n_tokens, s_.f, s_.ids, s_.wts, s_.moe_act,
+						     s_.moe_out);
+		if (rc != 0)
+			return rc;
+		split_local_ready_ = true;
+		return 0;
+	}
+
+	int run_layer_split_moe_finish(uint32_t visit,
+				       uint32_t n_tokens,
+				       cinder_metal_buf_t *shared,
+				       size_t out_offset,
+				       bool has_remote,
+				       bool wire_f32) override
+	{
+		if (!model_loaded_ || experts_only_ || visit != split_visit_ || n_tokens != split_n_tokens_ ||
+		    !split_local_ready_)
+			return -EINVAL;
+		if (visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+
+		const uint32_t d  = cfg_.d_model;
+		const size_t   nd = static_cast<size_t>(n_tokens) * d;
+		if (has_remote) {
+			if (!shared || nd > std::numeric_limits<uint32_t>::max())
+				return -EINVAL;
+			struct cinder_metal_buf_info info{};
+			int rc = cinder_metal_buf_get_info(shared, &info);
+			if (rc != 0)
+				return rc;
+			const size_t out_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			if (out_offset > info.size || out_bytes > info.size - out_offset)
+				return -EINVAL;
+			if (wire_f32 && (out_offset & 3u) != 0u)
+				return -EINVAL;
+			if (!wire_f32 && (out_offset & 1u) != 0u)
+				return -EINVAL;
+
+			if (info.r9700_gpuva != 0u) {
+				if (wire_f32) {
+					const auto *src_dev = reinterpret_cast<const float *>(
+						static_cast<uintptr_t>(info.r9700_gpuva + out_offset));
+					rc = launch(fn_add_residual_, grid_for(nd, kEltBlock), 1u, kEltBlock,
+						    s_.moe_out, src_dev, static_cast<uint32_t>(nd));
+				} else {
+					const auto *src_base = reinterpret_cast<const uint16_t *>(
+						static_cast<uintptr_t>(info.r9700_gpuva));
+					rc = launch(fn_add_f16_, grid_for(nd, kEltBlock), 1u, kEltBlock,
+						    src_base, s_.moe_out, static_cast<uint64_t>(out_offset >> 1),
+						    static_cast<uint32_t>(nd));
+				}
+				if (rc != 0)
+					return rc;
+			} else {
+				if (!info.cpu_ptr)
+					return -EIO;
+				rc = ensure_wire_f16_buf(out_bytes);
+				if (rc != 0)
+					return rc;
+				rc = memcpy_async(wire_f16_buf_,
+						  static_cast<const uint8_t *>(info.cpu_ptr) + out_offset,
+						  out_bytes, kHipMemcpyHostToDevice);
+				if (rc != 0)
+					return rc;
+				if (wire_f32) {
+					rc = launch(fn_add_residual_, grid_for(nd, kEltBlock), 1u, kEltBlock,
+						    s_.moe_out, static_cast<const float *>(wire_f16_buf_),
+						    static_cast<uint32_t>(nd));
+				} else {
+					rc = launch(fn_add_f16_, grid_for(nd, kEltBlock), 1u, kEltBlock,
+						    static_cast<const uint16_t *>(wire_f16_buf_), s_.moe_out,
+						    static_cast<uint64_t>(0u), static_cast<uint32_t>(nd));
+				}
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+			}
+		}
+
+		const HipInkLayer   &lw  = layers_[phys];
+		const HipVisitState &vs  = vstate_[visit];
+		const uint32_t       kvd = cfg_.n_kv_heads * cfg_.head_dim;
+		const uint32_t       K   = cfg_.inkling2.shortconv_kernel;
+		const uint32_t       P   = K - 1u;
+		const size_t ffn_hist_off = (2u * static_cast<size_t>(kvd) + d) * P;
+		int rc = 0;
+		if (!split_batched_) {
+			auto  *arena = static_cast<uint8_t *>(slots_[split_slot_id_]);
+			float *hist  = reinterpret_cast<float *>(arena + vs.conv_off) + ffn_hist_off;
+			rc = k_conv(s_.moe_out, lw.ffn_post_conv, nullptr, hist, s_.moe_out2, n_tokens, d, K, 0u);
+		} else {
+			for (uint32_t i = 0u; i < n_tokens && rc == 0; i++) {
+				auto  *arena = static_cast<uint8_t *>(slots_[split_batch_items_[i].slot_id]);
+				float *hist  = reinterpret_cast<float *>(arena + vs.conv_off) + ffn_hist_off;
+				rc = k_conv(s_.moe_out + static_cast<size_t>(i) * d, lw.ffn_post_conv, nullptr,
+					    hist, s_.moe_out2 + static_cast<size_t>(i) * d, 1u, d, K, 0u);
+			}
+		}
+		if (rc == 0)
+			rc = k_residual_merge(s_.x, s_.moe_out2, static_cast<uint32_t>(nd), 0u);
+		if (rc != 0)
+			return rc;
+
+		const uint32_t next_v = visit + 1u;
+		depth_visit_idx_      = next_v;
+		depth_cur_            = split_depth_cur_;
+		prune_dead_loop_state(depth_cur_, next_v);
+		if (next_v == static_cast<uint32_t>(schedule_.size()))
+			final_blocks_ = depth_cur_.nb;
+		clear_split_state();
+		return 0;
+	}
+
+	int run_moe_experts_from_shared(uint32_t visit,
+					uint32_t n_tokens,
+					cinder_metal_buf_t *shared,
+					size_t in_offset,
+					size_t route_offset,
+					size_t out_offset,
+					bool wire_f32) override
+	{
+		if (!model_loaded_ || !shared || n_tokens == 0u || schedule_.empty() ||
+		    visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		const uint32_t d           = cfg_.d_model;
+		const uint32_t top_k       = cfg_.n_experts_used;
+		const size_t   nd          = static_cast<size_t>(n_tokens) * d;
+		const size_t   io_bytes    = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		const size_t   total_tk    = static_cast<size_t>(n_tokens) * top_k;
+		const size_t   route_bytes = sizeof(MoeRouteHeader) +
+					     total_tk * (sizeof(int32_t) + sizeof(float));
+
+		if (in_offset > info.size || io_bytes > info.size - in_offset ||
+		    out_offset > info.size || io_bytes > info.size - out_offset ||
+		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if ((route_offset & 3u) != 0u)
+			return -EINVAL;
+		if (wire_f32 && ((in_offset & 3u) != 0u || (out_offset & 3u) != 0u))
+			return -EINVAL;
+		if (!wire_f32 && ((in_offset & 1u) != 0u || (out_offset & 1u) != 0u))
+			return -EINVAL;
+
+		const uint8_t *rp = static_cast<const uint8_t *>(info.cpu_ptr) + route_offset;
+		MoeRouteHeader hdr{};
+		std::memcpy(&hdr, rp, sizeof(hdr));
+		if (hdr.n_tokens != n_tokens || hdr.top_k != top_k)
+			return -EINVAL;
+
+		/* The experts overwrite the scratch a pending expert-split visit of this backend still reads. */
+		clear_split_state();
+		rc = ensure_scratch(n_tokens);
+		if (rc != 0)
+			return rc;
+		if (moe_wts_pending_) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+
+		const HipInkLayer &lw = layers_[phys];
+		host_moe_ids_.resize(total_tk);
+		host_moe_weights_.resize(total_tk);
+		std::memcpy(host_moe_ids_.data(), rp + sizeof(hdr), total_tk * sizeof(int32_t));
+		std::memcpy(host_moe_weights_.data(), rp + sizeof(hdr) + total_tk * sizeof(int32_t),
+			    total_tk * sizeof(float));
+		if (!lw.down_scale_is_ones) {
+			for (size_t i = 0u; i < total_tk; i++) {
+				const int32_t eid = host_moe_ids_[i];
+				if (eid >= 0 && static_cast<uint32_t>(eid) < lw.host_down_scale.size())
+					host_moe_weights_[i] *= lw.host_down_scale[static_cast<uint32_t>(eid)];
+			}
+		}
+
+		rc = memcpy_async(s_.ids, host_moe_ids_.data(), total_tk * sizeof(int32_t),
+				  kHipMemcpyHostToDevice);
+		if (rc == 0)
+			rc = memcpy_async(s_.wts, host_moe_weights_.data(), total_tk * sizeof(float),
+					  kHipMemcpyHostToDevice);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		moe_wts_pending_ = true;
+
+		rc = enqueue_import_f32_from_shared(info, in_offset, s_.f, nd, wire_f32);
+		if (rc == 0)
+			rc = run_moe_local_experts(lw, n_tokens, s_.f, s_.ids, s_.wts, s_.moe_act, s_.moe_out);
+		if (rc == 0)
+			rc = enqueue_export_f32_to_shared(s_.moe_out, nd, info, out_offset, wire_f32);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		return sync();
+	}
+
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
 	int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override
 	{
@@ -786,6 +1377,7 @@ public:
 		}
 		stream_dirty_      = false;
 		token_ids_pending_ = false;
+		moe_wts_pending_   = false;
 		return 0;
 	}
 
@@ -890,7 +1482,11 @@ private:
 		return 0;
 	}
 
-	/* Allocate + copy + wait, so the host source can be released as soon as this returns. */
+	/*
+	 * Single device allocation in R9700 GDDR6, streamed H2D in <= 128 MiB synchronized chunks so
+	 * large expert weight planes stay within Apple's DART staging window. The host source can be
+	 * released as soon as this returns.
+	 */
 	int upload_raw(DevPool &pool, const void *data, size_t bytes, void *&out_ptr)
 	{
 		out_ptr = nullptr;
@@ -899,13 +1495,22 @@ private:
 		void *ptr = alloc_in(pool, bytes);
 		if (!ptr)
 			return -ENOMEM;
-		int rc = memcpy_async(ptr, data, bytes, kHipMemcpyHostToDevice);
-		if (rc == 0)
-			rc = sync();
-		else
-			(void)sync();
-		if (rc != 0)
-			return rc;
+		auto       *dst = static_cast<uint8_t *>(ptr);
+		const auto *src = static_cast<const uint8_t *>(data);
+		size_t      off = 0u;
+		while (off < bytes) {
+			const size_t chunk = std::min(bytes - off, kInk2H2DChunkBytes);
+			int rc = memcpy_async(dst + off, src + off, chunk, kHipMemcpyHostToDevice);
+			if (rc == 0)
+				rc = sync();
+			else
+				(void)sync();
+			if (rc != 0) {
+				free_one(pool, ptr);
+				return rc;
+			}
+			off += chunk;
+		}
 		out_ptr = ptr;
 		return 0;
 	}
@@ -1005,17 +1610,26 @@ private:
 			hipFunction_t Inkling2HipBackend::*slot;
 		};
 		static const KernelSpec kSpecs[] = {
-			{"ink2_rmsnorm",        &Inkling2HipBackend::fn_rmsnorm_},
-			{"ink2_mix",            &Inkling2HipBackend::fn_mix_},
-			{"ink2_ctrl_concat",    &Inkling2HipBackend::fn_ctrl_concat_},
-			{"ink2_ctrl_apply",     &Inkling2HipBackend::fn_ctrl_apply_},
-			{"ink2_conv",           &Inkling2HipBackend::fn_conv_},
-			{"ink2_qkrv_prep",      &Inkling2HipBackend::fn_qkrv_prep_},
-			{"ink2_attention",      &Inkling2HipBackend::fn_attention_},
-			{"ink2_kv_commit",      &Inkling2HipBackend::fn_kv_commit_},
-			{"ink2_residual_merge", &Inkling2HipBackend::fn_residual_merge_},
-			{"ink2_router",         &Inkling2HipBackend::fn_router_},
-			{"ink2_softcap",        &Inkling2HipBackend::fn_softcap_},
+			{"ink2_rmsnorm",                &Inkling2HipBackend::fn_rmsnorm_},
+			{"ink2_mix",                    &Inkling2HipBackend::fn_mix_},
+			{"ink2_copy_bank",              &Inkling2HipBackend::fn_copy_bank_},
+			{"ink2_ctrl_concat",            &Inkling2HipBackend::fn_ctrl_concat_},
+			{"ink2_ctrl_apply",             &Inkling2HipBackend::fn_ctrl_apply_},
+			{"ink2_conv",                   &Inkling2HipBackend::fn_conv_},
+			{"ink2_qkrv_prep",              &Inkling2HipBackend::fn_qkrv_prep_},
+			{"ink2_qkrv_kv_commit",         &Inkling2HipBackend::fn_qkrv_kv_commit_},
+			{"ink2_attention",              &Inkling2HipBackend::fn_attention_},
+			{"ink2_kv_commit",              &Inkling2HipBackend::fn_kv_commit_},
+			{"ink2_residual_merge",         &Inkling2HipBackend::fn_residual_merge_},
+			{"ink2_router",                 &Inkling2HipBackend::fn_router_},
+			{"ink2_softcap",                &Inkling2HipBackend::fn_softcap_},
+			{"moe_group_tokens",            &Inkling2HipBackend::fn_moe_group_},
+			{"moe_gather_sorted_x",         &Inkling2HipBackend::fn_moe_gather_},
+			{"moe_ungroup_weighted_reduce", &Inkling2HipBackend::fn_moe_ungroup_},
+			{"pack_fp32_to_fp16",           &Inkling2HipBackend::fn_pack_f16_},
+			{"unpack_fp16_to_fp32",         &Inkling2HipBackend::fn_unpack_f16_},
+			{"add_fp16_to_fp32",            &Inkling2HipBackend::fn_add_f16_},
+			{"add_residual",                &Inkling2HipBackend::fn_add_residual_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -1038,15 +1652,24 @@ private:
 		return launch(fn_rmsnorm_, rows, 1u, kNormBlock, x, w, out, rows, dim, eps);
 	}
 
-	/* out[qi * out_qstride + t * d + i] = depth mix of block slots 0..nb-1 and rms(cur[t]). */
+	/* out[qi * out_qstride + t * d + i] = depth mix of block slots 0..nb-1 and rms(cur[t]), with optional fused RMSNorm. */
 	int k_mix(const float *blocks, uint64_t stride, uint32_t nb, const float *cur,
-		  const float *queries, float *out, uint64_t out_qstride, uint32_t n, uint32_t nq,
-		  uint32_t d, float eps) const
+		  const float *queries, const float *norm_w, float *out, uint64_t out_qstride,
+		  uint32_t n, uint32_t nq, uint32_t d, float eps, float norm_eps) const
 	{
 		if (n == 0u || nq == 0u)
 			return 0;
-		return launch(fn_mix_, n, nq, kNormBlock, blocks, stride, nb, cur, queries, out,
-			      out_qstride, n, nq, d, eps);
+		return launch(fn_mix_, n, nq, kNormBlock, blocks, stride, nb, cur, queries, norm_w, out,
+			      out_qstride, n, nq, d, eps, norm_eps);
+	}
+
+	int k_copy_bank(const float *src, float *dst, uint64_t stride, uint32_t span_elems,
+			uint32_t n_bank) const
+	{
+		if (n_bank == 0u || span_elems == 0u)
+			return 0;
+		return launch(fn_copy_bank_, grid_for(span_elems, kEltBlock), n_bank, kEltBlock,
+			      src, dst, stride, span_elems, n_bank);
 	}
 
 	int k_ctrl_concat(const float *cur, const float *msg, float *g, uint32_t n, uint32_t d) const
@@ -1175,13 +1798,17 @@ private:
 		return 0;
 	}
 
-	/* All experts of a [K, R, E] stack (a single local slice [0, E)). */
-	int upload_experts(const TensorView &tv, HipExpertWeight &out)
+	/* Expert slice [exp_start, exp_end) of a [K, R, E] stack. */
+	int upload_experts(const TensorView &tv, uint32_t exp_start, uint32_t exp_end, HipExpertWeight &out)
 	{
+		out = HipExpertWeight{};
 		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u || tv.dims[2] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[2] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const uint32_t n_exp = static_cast<uint32_t>(tv.dims[2]);
+		if (exp_start > exp_end || exp_end > n_exp)
 			return -EINVAL;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
@@ -1190,15 +1817,17 @@ private:
 							 static_cast<uint32_t>(tv.dims[1]), true);
 		if (rc != 0)
 			return rc;
+		if (exp_start == exp_end)
+			return 0;
 
-		const uint32_t n_exp = static_cast<uint32_t>(tv.dims[2]);
+		const uint32_t n_local = exp_end - exp_start;
 		uint64_t exp_strides[kMaxWeightPlanes]{};
 		size_t   slice_offs[kMaxWeightPlanes]{};
 		size_t   slice_bytes[kMaxWeightPlanes]{};
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			if (!wb.planes[p].data ||
-			    weight_plane_expert_slice_span(wb.planes[p], tv.dims[1], 0u, n_exp, exp_strides[p],
-							   slice_offs[p], slice_bytes[p]) != 0 ||
+			    weight_plane_expert_slice_span(wb.planes[p], tv.dims[1], exp_start, n_local,
+							   exp_strides[p], slice_offs[p], slice_bytes[p]) != 0 ||
 			    slice_bytes[p] == 0u)
 				return -EINVAL;
 		}
@@ -1214,7 +1843,7 @@ private:
 		tmp.format_meta[1] = wb.format_meta[1];
 		tmp.K              = static_cast<uint32_t>(tv.dims[0]);
 		tmp.R              = static_cast<uint32_t>(tv.dims[1]);
-		tmp.n_local        = n_exp;
+		tmp.n_local        = n_local;
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			tmp.plane_dtypes[p]  = wb.planes[p].dtype;
 			tmp.plane_layouts[p] = wb.planes[p].layout;
@@ -1261,67 +1890,99 @@ private:
 			if (rc == 0)
 				rc = upload_vec(v, p);
 		};
-		mat(src.wq, dst.wq);
-		mat(src.wk, dst.wk);
-		mat(src.wv, dst.wv);
-		mat(src.wo, dst.wo);
-		mat(src.wgate, dst.wgate);
-		mat(src.wrel, dst.wrel);
-		mat(src.wsink, dst.wsink);
-		if (!src.swa) {
-			mat(src.k_conv_proj, dst.k_conv_proj);
-			mat(src.v_conv_proj, dst.v_conv_proj);
-		}
-		mat(src.router, dst.router);
-		if (rc == 0)
-			rc = upload_experts(src.gate_up_exps, dst.gate_up);
-		if (rc == 0)
-			rc = upload_experts(src.down_exps, dst.down);
-		if (src.has_loop) {
-			for (uint32_t c = 0u; c < kInkling2CtrlCount; c++) {
-				mat(src.ctrl_down[c], dst.ctrl_down[c]);
-				mat(src.ctrl_gain[c], dst.ctrl_gain[c]);
-				mat(src.ctrl_forget[c], dst.ctrl_forget[c]);
+
+		if (!experts_only_) {
+			mat(src.wq, dst.wq);
+			mat(src.wk, dst.wk);
+			mat(src.wv, dst.wv);
+			mat(src.wo, dst.wo);
+			mat(src.wgate, dst.wgate);
+			mat(src.wrel, dst.wrel);
+			mat(src.wsink, dst.wsink);
+			if (!src.swa) {
+				mat(src.k_conv_proj, dst.k_conv_proj);
+				mat(src.v_conv_proj, dst.v_conv_proj);
 			}
-			vec(src.msg_query, dst.msg_query);
+			mat(src.router, dst.router);
+			if (src.has_loop) {
+				for (uint32_t c = 0u; c < kInkling2CtrlCount; c++) {
+					mat(src.ctrl_down[c], dst.ctrl_down[c]);
+					mat(src.ctrl_gain[c], dst.ctrl_gain[c]);
+					mat(src.ctrl_forget[c], dst.ctrl_forget[c]);
+				}
+				vec(src.msg_query, dst.msg_query);
+			}
+
+			/* Pack [3][d] attention input norms contiguously for fused ink2_mix RMSNorm. */
+			std::vector<float> packed_in_norm;
+			packed_in_norm.reserve(3u * static_cast<size_t>(cfg_.d_model));
+			if (src.swa) {
+				for (uint32_t j = 0u; j < 3u; j++)
+					packed_in_norm.insert(packed_in_norm.end(),
+							      src.attn_norm.begin(), src.attn_norm.end());
+			} else {
+				packed_in_norm.insert(packed_in_norm.end(),
+						      src.q_inp_norm.begin(), src.q_inp_norm.end());
+				packed_in_norm.insert(packed_in_norm.end(),
+						      src.k_inp_norm.begin(), src.k_inp_norm.end());
+				packed_in_norm.insert(packed_in_norm.end(),
+						      src.v_inp_norm.begin(), src.v_inp_norm.end());
+			}
+			vec(packed_in_norm, dst.in_norm_w);
+			vec(src.q_clip, dst.q_clip);
+			vec(src.rel_clip, dst.rel_clip);
+			vec(src.rel_bias, dst.rel_bias);
+			vec(src.k_conv, dst.k_conv);
+			vec(src.v_conv, dst.v_conv);
+			vec(src.attn_post_conv, dst.attn_post_conv);
+			vec(src.ffn_post_conv, dst.ffn_post_conv);
+			vec(src.attn_res_query, dst.attn_res_query);
+			vec(src.ffn_res_query, dst.ffn_res_query);
+			vec(src.ffn_norm, dst.ffn_norm);
+			vec(src.router_bias, dst.router_bias);
 		}
-		vec(src.attn_norm, dst.attn_norm);
-		vec(src.q_inp_norm, dst.q_inp_norm);
-		vec(src.k_inp_norm, dst.k_inp_norm);
-		vec(src.v_inp_norm, dst.v_inp_norm);
-		vec(src.q_clip, dst.q_clip);
-		vec(src.rel_clip, dst.rel_clip);
-		vec(src.rel_bias, dst.rel_bias);
-		vec(src.k_conv, dst.k_conv);
-		vec(src.v_conv, dst.v_conv);
-		vec(src.attn_post_conv, dst.attn_post_conv);
-		vec(src.ffn_post_conv, dst.ffn_post_conv);
-		vec(src.attn_res_query, dst.attn_res_query);
-		vec(src.ffn_res_query, dst.ffn_res_query);
-		vec(src.ffn_norm, dst.ffn_norm);
-		vec(src.router_bias, dst.router_bias);
+
+		if (rc == 0)
+			rc = upload_experts(src.gate_up_exps, exp_start_, exp_end_, dst.gate_up);
+		if (rc == 0)
+			rc = upload_experts(src.down_exps, exp_start_, exp_end_, dst.down);
 		vec(src.gate_up_scale, dst.gate_up_scale);
 		vec(src.down_scale, dst.down_scale);
+		if (rc == 0) {
+			dst.host_down_scale    = src.down_scale;
+			dst.down_scale_is_ones = true;
+			for (float s : dst.host_down_scale) {
+				if (s != 1.0f) {
+					dst.down_scale_is_ones = false;
+					break;
+				}
+			}
+		}
 		return rc;
 	}
 
 	int upload_model(const Inkling2Weights &w)
 	{
-		int rc = upload_matrix(w.token_embd, token_embd_);
-		if (rc == 0)
+		int rc = 0;
+		if (has_embed_) {
+			rc = upload_matrix(w.token_embd, token_embd_);
+			if (rc == 0)
+				rc = upload_vec(w.token_embd_norm, token_embd_norm_);
+		}
+		if (rc == 0 && has_head_) {
 			rc = upload_matrix(w.lm_head, lm_head_);
-		if (rc == 0)
-			rc = upload_vec(w.token_embd_norm, token_embd_norm_);
-		if (rc == 0)
-			rc = upload_vec(w.output_norm, output_norm_);
-		if (rc == 0)
-			rc = upload_vec(w.output_res_query, output_res_query_);
+			if (rc == 0)
+				rc = upload_vec(w.output_norm, output_norm_);
+			if (rc == 0)
+				rc = upload_vec(w.output_res_query, output_res_query_);
+			if (rc == 0)
+				lm_head_.R = cfg_.vocab_size; /* the padded vocabulary rows never produce logits */
+		}
 		if (rc != 0)
 			return rc;
-		lm_head_.R = cfg_.vocab_size; /* the padded vocabulary rows never produce logits */
 
 		layers_.assign(w.layers.size(), HipInkLayer{});
-		for (size_t l = 0u; l < w.layers.size(); l++) {
+		for (uint32_t l = layer_start_; l < layer_end_; l++) {
 			rc = upload_layer(w.layers[l], layers_[l]);
 			if (rc != 0)
 				return rc;
@@ -1340,8 +2001,15 @@ private:
 		output_res_query_ = nullptr;
 		layers_.clear();
 		schedule_.clear();
-		max_blocks_ = 0u;
-		n_bank_     = 0u;
+		max_blocks_   = 0u;
+		n_bank_       = 0u;
+		layer_start_  = 0u;
+		layer_end_    = 0u;
+		has_embed_    = false;
+		has_head_     = false;
+		experts_only_ = false;
+		exp_start_    = 0u;
+		exp_end_      = 0u;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1361,9 +2029,34 @@ private:
 	void clear_scratch()
 	{
 		free_pool(scratch_pool_);
+		free_pool(wire_pool_);
 		s_ = HipScratch{};
-		n_hidden_     = 0u;
-		final_blocks_ = 0u;
+		wire_f16_buf_    = nullptr;
+		wire_f16_bytes_  = 0u;
+		n_hidden_        = 0u;
+		final_blocks_    = 0u;
+		depth_visit_idx_ = 0u;
+		depth_n_tokens_  = 0u;
+		depth_cur_       = HipDepthCursor{};
+		clear_split_state();
+	}
+
+	int ensure_wire_f16_buf(size_t bytes)
+	{
+		if (wire_f16_buf_ && bytes <= wire_f16_bytes_)
+			return 0;
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		free_pool(wire_pool_);
+		wire_f16_buf_   = nullptr;
+		wire_f16_bytes_ = 0u;
+		void *p = alloc_in(wire_pool_, bytes);
+		if (!p)
+			return -ENOMEM;
+		wire_f16_buf_   = p;
+		wire_f16_bytes_ = bytes;
+		return 0;
 	}
 
 	int ensure_scratch(uint32_t n_tokens)
@@ -1378,15 +2071,18 @@ private:
 			align_up(std::max<uint64_t>(n_tokens, max_slots()), kScratchGrain));
 		clear_scratch();
 
-		const uint64_t cap  = want;
-		const uint64_t d    = cfg_.d_model;
-		const uint64_t H    = cfg_.n_heads;
-		const uint64_t Hkv  = cfg_.n_kv_heads;
-		const uint64_t qd   = H * cfg_.head_dim;
-		const uint64_t kvd  = Hkv * cfg_.head_dim;
-		const uint64_t K    = cfg_.inkling2.shortconv_kernel;
-		const uint64_t topk = cfg_.n_experts_used;
-		const uint64_t bank = std::max<uint32_t>(1u, n_bank_);
+		const uint64_t cap     = want;
+		const uint64_t d       = cfg_.d_model;
+		const uint64_t H       = cfg_.n_heads;
+		const uint64_t Hkv     = cfg_.n_kv_heads;
+		const uint64_t qd      = H * cfg_.head_dim;
+		const uint64_t kvd     = Hkv * cfg_.head_dim;
+		const uint64_t K       = cfg_.inkling2.shortconv_kernel;
+		const uint64_t topk    = cfg_.n_experts_used;
+		const uint64_t bank    = std::max<uint32_t>(1u, n_bank_);
+		const uint32_t n_local = std::max<uint32_t>(1u, exp_end_ - exp_start_);
+		const uint32_t max_tiles = std::max<uint32_t>(
+			1u, moe_max_group_tiles(want, cfg_.n_experts_used, n_local, kMoeGroupTileM));
 
 		uint64_t total = 0u;
 		auto place = [&](uint64_t bytes) {
@@ -1394,42 +2090,58 @@ private:
 			total += align_up(bytes, kScratchAlign);
 			return off;
 		};
-		const uint64_t o_x        = place(cap * d * 4u);
-		const uint64_t o_prelude  = place(cap * d * 4u);
-		const uint64_t o_blocks   = place(static_cast<uint64_t>(max_blocks_) * cap * d * 4u);
-		const uint64_t o_bank     = place(bank * cap * d * 4u);
-		const uint64_t o_bank_out = place(cap * d * 4u);
-		const uint64_t o_msgs     = place(4u * cap * d * 4u);
-		const uint64_t o_mix      = place(3u * cap * d * 4u);
-		const uint64_t o_in       = place(3u * cap * d * 4u);
-		const uint64_t o_ctrl_g   = place(cap * 2u * d * 4u);
-		const uint64_t o_ctrl_low = place(cap * cfg_.inkling2.loop_gate_rank * 4u);
-		const uint64_t o_cgain    = place(cap * d * 4u);
-		const uint64_t o_cforget  = place(cap * d * 4u);
-		const uint64_t o_q        = place(cap * qd * 4u);
-		const uint64_t o_k        = place(cap * kvd * 4u);
-		const uint64_t o_v        = place(cap * kvd * 4u);
-		const uint64_t o_kc       = place(cap * kvd * 4u);
-		const uint64_t o_vc       = place(cap * kvd * 4u);
-		const uint64_t o_rel      = place(cap * H * cfg_.inkling2.rel_dim * 4u);
-		const uint64_t o_sink     = place(cap * H * 4u);
-		const uint64_t o_gate     = place(cap * qd * 4u);
-		const uint64_t o_dyn_k    = place(cap * K * Hkv * 4u);
-		const uint64_t o_dyn_v    = place(cap * K * Hkv * 4u);
-		const uint64_t o_k16      = place(cap * kvd * 2u);
-		const uint64_t o_v16      = place(cap * kvd * 2u);
-		const uint64_t o_att      = place(cap * qd * 4u);
-		const uint64_t o_o        = place(cap * d * 4u);
-		const uint64_t o_o2       = place(cap * d * 4u);
-		const uint64_t o_f        = place(cap * d * 4u);
-		const uint64_t o_logits   = place(cap * cfg_.n_experts * 4u);
-		const uint64_t o_ids      = place(cap * topk * 4u);
-		const uint64_t o_wts      = place(cap * topk * 4u);
-		const uint64_t o_act      = place(cap * topk * cfg_.d_ff_expert * 4u);
-		const uint64_t o_moe_out  = place(cap * d * 4u);
-		const uint64_t o_moe_out2 = place(cap * d * 4u);
-		const uint64_t o_emb      = place(cap * d * 4u);
-		const uint64_t o_tok      = place(cap * 4u);
+
+		uint64_t o_x = 0u, o_prelude = 0u, o_blocks = 0u, o_bank = 0u, o_bank_out = 0u;
+		uint64_t o_msgs = 0u, o_mix = 0u, o_in = 0u, o_ctrl_g = 0u, o_ctrl_low = 0u;
+		uint64_t o_cgain = 0u, o_cforget = 0u, o_q = 0u, o_k = 0u, o_v = 0u;
+		uint64_t o_kc = 0u, o_vc = 0u, o_rel = 0u, o_sink = 0u, o_gate = 0u;
+		uint64_t o_dyn_k = 0u, o_dyn_v = 0u, o_k16 = 0u, o_v16 = 0u, o_att = 0u;
+		uint64_t o_o = 0u, o_o2 = 0u, o_logits = 0u, o_moe_out2 = 0u, o_emb = 0u, o_tok = 0u;
+
+		if (!experts_only_) {
+			o_x        = place(cap * d * 4u);
+			o_prelude  = place(cap * d * 4u);
+			o_blocks   = place(static_cast<uint64_t>(max_blocks_) * cap * d * 4u);
+			o_bank     = place(bank * cap * d * 4u);
+			o_bank_out = place(cap * d * 4u);
+			o_msgs     = place(4u * cap * d * 4u);
+			o_mix      = place(3u * cap * d * 4u);
+			o_in       = place(3u * cap * d * 4u);
+			o_ctrl_g   = place(cap * 2u * d * 4u);
+			o_ctrl_low = place(cap * cfg_.inkling2.loop_gate_rank * 4u);
+			o_cgain    = place(cap * d * 4u);
+			o_cforget  = place(cap * d * 4u);
+			o_q        = place(cap * qd * 4u);
+			o_k        = place(cap * kvd * 4u);
+			o_v        = place(cap * kvd * 4u);
+			o_kc       = place(cap * kvd * 4u);
+			o_vc       = place(cap * kvd * 4u);
+			o_rel      = place(cap * H * cfg_.inkling2.rel_dim * 4u);
+			o_sink     = place(cap * H * 4u);
+			o_gate     = place(cap * qd * 4u);
+			o_dyn_k    = place(cap * K * Hkv * 4u);
+			o_dyn_v    = place(cap * K * Hkv * 4u);
+			o_k16      = place(cap * kvd * 2u);
+			o_v16      = place(cap * kvd * 2u);
+			o_att      = place(cap * qd * 4u);
+			o_o        = place(cap * d * 4u);
+			o_o2       = place(cap * d * 4u);
+			o_logits   = place(cap * cfg_.n_experts * 4u);
+			o_moe_out2 = place(cap * d * 4u);
+			o_emb      = place(cap * d * 4u);
+			o_tok      = place(cap * 4u);
+		}
+		const uint64_t o_f         = place(cap * d * 4u);
+		const uint64_t o_ids       = place(cap * topk * 4u);
+		const uint64_t o_wts       = place(cap * topk * 4u);
+		const uint64_t o_act       = place(cap * topk * cfg_.d_ff_expert * 4u);
+		const uint64_t o_moe_out   = place(cap * d * 4u);
+		const uint64_t o_grp_off   = place((static_cast<uint64_t>(n_local) + 1u) * sizeof(uint32_t));
+		const uint64_t o_grp_tok   = place(cap * topk * sizeof(uint32_t));
+		const uint64_t o_grp_slot  = place(cap * topk * sizeof(uint32_t));
+		const uint64_t o_grp_tiles = place(static_cast<uint64_t>(max_tiles) * sizeof(MoeGroupTileDesc));
+		const uint64_t o_grp_cnt   = place(sizeof(uint32_t));
+		const uint64_t o_grp_x     = place(cap * topk * d * sizeof(float));
 
 		if (total > std::numeric_limits<size_t>::max())
 			return -ENOMEM;
@@ -1440,44 +2152,53 @@ private:
 		}
 		auto at = [&](uint64_t off) { return static_cast<uint8_t *>(base) + off; };
 		HipScratch s;
-		s.cap = want;
+		s.cap  = want;
 		s.base = base;
-		s.x           = reinterpret_cast<float *>(at(o_x));
-		s.prelude_x   = reinterpret_cast<float *>(at(o_prelude));
-		s.blocks      = reinterpret_cast<float *>(at(o_blocks));
-		s.bank        = reinterpret_cast<float *>(at(o_bank));
-		s.bank_out    = reinterpret_cast<float *>(at(o_bank_out));
-		s.msgs        = reinterpret_cast<float *>(at(o_msgs));
-		s.mix         = reinterpret_cast<float *>(at(o_mix));
-		s.in          = reinterpret_cast<float *>(at(o_in));
-		s.ctrl_g      = reinterpret_cast<float *>(at(o_ctrl_g));
-		s.ctrl_low    = reinterpret_cast<float *>(at(o_ctrl_low));
-		s.ctrl_gain   = reinterpret_cast<float *>(at(o_cgain));
-		s.ctrl_forget = reinterpret_cast<float *>(at(o_cforget));
-		s.q           = reinterpret_cast<float *>(at(o_q));
-		s.k           = reinterpret_cast<float *>(at(o_k));
-		s.v           = reinterpret_cast<float *>(at(o_v));
-		s.kc          = reinterpret_cast<float *>(at(o_kc));
-		s.vc          = reinterpret_cast<float *>(at(o_vc));
-		s.rel         = reinterpret_cast<float *>(at(o_rel));
-		s.sink        = reinterpret_cast<float *>(at(o_sink));
-		s.gate        = reinterpret_cast<float *>(at(o_gate));
-		s.dyn_k       = reinterpret_cast<float *>(at(o_dyn_k));
-		s.dyn_v       = reinterpret_cast<float *>(at(o_dyn_v));
-		s.k16         = reinterpret_cast<uint16_t *>(at(o_k16));
-		s.v16         = reinterpret_cast<uint16_t *>(at(o_v16));
-		s.att         = reinterpret_cast<float *>(at(o_att));
-		s.o           = reinterpret_cast<float *>(at(o_o));
-		s.o2          = reinterpret_cast<float *>(at(o_o2));
-		s.f           = reinterpret_cast<float *>(at(o_f));
-		s.router_logits = reinterpret_cast<float *>(at(o_logits));
-		s.ids         = reinterpret_cast<int32_t *>(at(o_ids));
-		s.wts         = reinterpret_cast<float *>(at(o_wts));
-		s.moe_act     = reinterpret_cast<float *>(at(o_act));
-		s.moe_out     = reinterpret_cast<float *>(at(o_moe_out));
-		s.moe_out2    = reinterpret_cast<float *>(at(o_moe_out2));
-		s.emb         = reinterpret_cast<float *>(at(o_emb));
-		s.token_ids   = reinterpret_cast<int32_t *>(at(o_tok));
+		if (!experts_only_) {
+			s.x             = reinterpret_cast<float *>(at(o_x));
+			s.prelude_x     = reinterpret_cast<float *>(at(o_prelude));
+			s.blocks        = reinterpret_cast<float *>(at(o_blocks));
+			s.bank          = reinterpret_cast<float *>(at(o_bank));
+			s.bank_out      = reinterpret_cast<float *>(at(o_bank_out));
+			s.msgs          = reinterpret_cast<float *>(at(o_msgs));
+			s.mix           = reinterpret_cast<float *>(at(o_mix));
+			s.in            = reinterpret_cast<float *>(at(o_in));
+			s.ctrl_g        = reinterpret_cast<float *>(at(o_ctrl_g));
+			s.ctrl_low      = reinterpret_cast<float *>(at(o_ctrl_low));
+			s.ctrl_gain     = reinterpret_cast<float *>(at(o_cgain));
+			s.ctrl_forget   = reinterpret_cast<float *>(at(o_cforget));
+			s.q             = reinterpret_cast<float *>(at(o_q));
+			s.k             = reinterpret_cast<float *>(at(o_k));
+			s.v             = reinterpret_cast<float *>(at(o_v));
+			s.kc            = reinterpret_cast<float *>(at(o_kc));
+			s.vc            = reinterpret_cast<float *>(at(o_vc));
+			s.rel           = reinterpret_cast<float *>(at(o_rel));
+			s.sink          = reinterpret_cast<float *>(at(o_sink));
+			s.gate          = reinterpret_cast<float *>(at(o_gate));
+			s.dyn_k         = reinterpret_cast<float *>(at(o_dyn_k));
+			s.dyn_v         = reinterpret_cast<float *>(at(o_dyn_v));
+			s.k16           = reinterpret_cast<uint16_t *>(at(o_k16));
+			s.v16           = reinterpret_cast<uint16_t *>(at(o_v16));
+			s.att           = reinterpret_cast<float *>(at(o_att));
+			s.o             = reinterpret_cast<float *>(at(o_o));
+			s.o2            = reinterpret_cast<float *>(at(o_o2));
+			s.router_logits = reinterpret_cast<float *>(at(o_logits));
+			s.moe_out2      = reinterpret_cast<float *>(at(o_moe_out2));
+			s.emb           = reinterpret_cast<float *>(at(o_emb));
+			s.token_ids     = reinterpret_cast<int32_t *>(at(o_tok));
+		}
+		s.f                  = reinterpret_cast<float *>(at(o_f));
+		s.ids                = reinterpret_cast<int32_t *>(at(o_ids));
+		s.wts                = reinterpret_cast<float *>(at(o_wts));
+		s.moe_act            = reinterpret_cast<float *>(at(o_act));
+		s.moe_out            = reinterpret_cast<float *>(at(o_moe_out));
+		s.moe_expert_offsets = reinterpret_cast<uint32_t *>(at(o_grp_off));
+		s.moe_sorted_tok_idx = reinterpret_cast<uint32_t *>(at(o_grp_tok));
+		s.moe_tok_slot_map   = reinterpret_cast<uint32_t *>(at(o_grp_slot));
+		s.moe_tile_map       = reinterpret_cast<MoeGroupTileDesc *>(at(o_grp_tiles));
+		s.moe_tile_count     = reinterpret_cast<uint32_t *>(at(o_grp_cnt));
+		s.moe_sorted_x       = reinterpret_cast<float *>(at(o_grp_x));
+		s.moe_group_n_local  = n_local;
 		s_ = s;
 		return 0;
 	}
@@ -1501,72 +2222,474 @@ private:
 	}
 
 	/* ------------------------------------------------------------------ */
+	/* Shared-slab wire conversion helpers                                */
+	/* ------------------------------------------------------------------ */
+
+	int enqueue_export_f32_to_shared(float *src_f32,
+					 size_t n_elems,
+					 const struct cinder_metal_buf_info &info,
+					 size_t byte_offset,
+					 bool wire_f32)
+	{
+		if (n_elems > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
+			return -EINVAL;
+		if (wire_f32 && (byte_offset & 3u) != 0u)
+			return -EINVAL;
+		if (!wire_f32 && (byte_offset & 1u) != 0u)
+			return -EINVAL;
+
+		if (info.r9700_gpuva != 0u) {
+			if (wire_f32) {
+				void *dst_dev = reinterpret_cast<void *>(
+					static_cast<uintptr_t>(info.r9700_gpuva + byte_offset));
+				return memcpy_async(dst_dev, src_f32, n_bytes, kHipMemcpyDeviceToDevice);
+			}
+			auto *dst_base = reinterpret_cast<uint16_t *>(static_cast<uintptr_t>(info.r9700_gpuva));
+			return launch(fn_pack_f16_, grid_for(n_elems, kEltBlock), 1u, kEltBlock,
+				      static_cast<const float *>(src_f32), dst_base,
+				      static_cast<uint64_t>(byte_offset >> 1), static_cast<uint32_t>(n_elems));
+		}
+
+		if (!info.cpu_ptr)
+			return -EIO;
+		uint8_t *dst_host = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
+		if (wire_f32)
+			return memcpy_async(dst_host, src_f32, n_bytes, kHipMemcpyDeviceToHost);
+
+		int rc = ensure_wire_f16_buf(n_bytes);
+		if (rc != 0)
+			return rc;
+		rc = launch(fn_pack_f16_, grid_for(n_elems, kEltBlock), 1u, kEltBlock,
+			    static_cast<const float *>(src_f32), static_cast<uint16_t *>(wire_f16_buf_),
+			    static_cast<uint64_t>(0u), static_cast<uint32_t>(n_elems));
+		if (rc != 0)
+			return rc;
+		return memcpy_async(dst_host, wire_f16_buf_, n_bytes, kHipMemcpyDeviceToHost);
+	}
+
+	int enqueue_import_f32_from_shared(const struct cinder_metal_buf_info &info,
+					   size_t byte_offset,
+					   float *dst_f32,
+					   size_t n_elems,
+					   bool wire_f32)
+	{
+		if (n_elems > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
+			return -EINVAL;
+		if (wire_f32 && (byte_offset & 3u) != 0u)
+			return -EINVAL;
+		if (!wire_f32 && (byte_offset & 1u) != 0u)
+			return -EINVAL;
+
+		if (info.r9700_gpuva != 0u) {
+			if (wire_f32) {
+				const void *src_dev = reinterpret_cast<const void *>(
+					static_cast<uintptr_t>(info.r9700_gpuva + byte_offset));
+				return memcpy_async(dst_f32, src_dev, n_bytes, kHipMemcpyDeviceToDevice);
+			}
+			const auto *src_base = reinterpret_cast<const uint16_t *>(
+				static_cast<uintptr_t>(info.r9700_gpuva));
+			return launch(fn_unpack_f16_, grid_for(n_elems, kEltBlock), 1u, kEltBlock,
+				      src_base, dst_f32, static_cast<uint64_t>(byte_offset >> 1),
+				      static_cast<uint32_t>(n_elems));
+		}
+
+		if (!info.cpu_ptr)
+			return -EIO;
+		const uint8_t *src_host = static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset;
+		if (wire_f32)
+			return memcpy_async(dst_f32, src_host, n_bytes, kHipMemcpyHostToDevice);
+
+		int rc = ensure_wire_f16_buf(n_bytes);
+		if (rc != 0)
+			return rc;
+		rc = memcpy_async(wire_f16_buf_, src_host, n_bytes, kHipMemcpyHostToDevice);
+		if (rc != 0)
+			return rc;
+		return launch(fn_unpack_f16_, grid_for(n_elems, kEltBlock), 1u, kEltBlock,
+			      static_cast<const uint16_t *>(wire_f16_buf_), dst_f32,
+			      static_cast<uint64_t>(0u), static_cast<uint32_t>(n_elems));
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Visit-range, depth-state, and split-MoE helpers                    */
+	/* ------------------------------------------------------------------ */
+
+	bool owns_full_stack() const
+	{
+		return !experts_only_ && layer_start_ == 0u && layer_end_ == cfg_.n_layers;
+	}
+
+	void clear_split_state()
+	{
+		split_visit_       = 0xFFFFFFFFu;
+		split_n_tokens_    = 0u;
+		split_batched_     = false;
+		split_local_ready_ = false;
+		split_slot_id_     = 0u;
+		split_depth_cur_   = HipDepthCursor{};
+		split_batch_items_.clear();
+	}
+
+	/*
+	 * Resolve [arg_start, arg_end) to visit indices [v_start, v_end).
+	 *
+	 * Compatibility sentinel: when this backend owns the full physical stack
+	 * (`owns_full_stack() == true`), callers using the single-GPU convention
+	 * `(0, cfg_.n_layers)` map to the full visit schedule `[0, n_visits)`.
+	 * Partial-stack backends (`!owns_full_stack()`) always interpret
+	 * `[arg_start, arg_end)` strictly as visit indices and reject any visit
+	 * whose physical layer falls outside `[layer_start_, layer_end_)`.
+	 */
+	int resolve_visit_range(uint32_t arg_start, uint32_t arg_end,
+				uint32_t &v_start, uint32_t &v_end) const
+	{
+		if (!model_loaded_ || experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if (arg_start == arg_end) {
+			v_start = arg_start;
+			v_end   = arg_end;
+			return 0;
+		}
+		const uint32_t n_visits = static_cast<uint32_t>(schedule_.size());
+		if (owns_full_stack() && arg_start == 0u && arg_end == cfg_.n_layers) {
+			v_start = 0u;
+			v_end   = n_visits;
+			return 0;
+		}
+		if (arg_start > arg_end || arg_end > n_visits)
+			return -EINVAL;
+		for (uint32_t v = arg_start; v < arg_end; v++) {
+			const uint32_t l = schedule_[v].layer;
+			if (l < layer_start_ || l >= layer_end_)
+				return -EINVAL;
+		}
+		v_start = arg_start;
+		v_end   = arg_end;
+		return 0;
+	}
+
+	void prune_dead_loop_state(HipDepthCursor &cur, uint32_t next_v) const
+	{
+		const Inkling2Params &ik  = cfg_.inkling2;
+		const uint32_t n_prelude  = ik.loop_start;
+		const uint32_t core_len   = ik.loop_end - ik.loop_start;
+		const uint32_t core_end_v = n_prelude + ik.loop_passes * core_len;
+		if (next_v >= core_end_v) {
+			cur.has_prelude_x = false;
+			cur.n_bank        = 0u;
+			cur.has_bank      = false;
+		} else if (next_v > n_prelude && core_len > 0u &&
+			   schedule_[next_v].core && schedule_[next_v].layer == ik.loop_start) {
+			cur.n_bank   = 0u;
+			cur.has_bank = false;
+		}
+	}
+
+	int prepare_visit_boundary(HipDepthCursor &cur, uint32_t v, uint32_t n, uint32_t t0,
+				   bool &has_msgs)
+	{
+		has_msgs = false;
+		const Inkling2Params &ik     = cfg_.inkling2;
+		const uint32_t n_prelude     = ik.loop_start;
+		const uint32_t core_len      = ik.loop_end - ik.loop_start;
+		const uint32_t core_end_v    = n_prelude + ik.loop_passes * core_len;
+		const uint32_t n_prelude_blks = inkling2_prelude_blocks(cfg_);
+		const size_t   row           = static_cast<size_t>(t0) * cfg_.d_model;
+		const size_t   span          = static_cast<size_t>(n) * cfg_.d_model * sizeof(float);
+
+		if (v == n_prelude && core_len > 0u) {
+			if (ik.loop_passes > 1u) {
+				int rc = memcpy_async(s_.prelude_x + row, s_.x + row, span, kHipMemcpyDeviceToDevice);
+				if (rc != 0)
+					return rc;
+				cur.has_prelude_x = true;
+			} else {
+				cur.has_prelude_x = false;
+			}
+			cur.n_bank   = 0u;
+			cur.has_bank = false;
+		} else if (schedule_[v].core && schedule_[v].pass > 0u &&
+			   schedule_[v].layer == ik.loop_start) {
+			if (!cur.has_prelude_x || cur.nb < n_prelude_blks)
+				return -EINVAL;
+			const uint32_t nbank = (cur.nb > n_prelude_blks + 1u)
+						       ? (cur.nb - n_prelude_blks - 1u)
+						       : 0u;
+			if (nbank > n_bank_)
+				return -EINVAL;
+			int rc = 0;
+			if (nbank > 0u) {
+				const float *src_blocks =
+					s_.blocks + static_cast<size_t>(n_prelude_blks + 1u) * blk_stride() + row;
+				rc = k_copy_bank(src_blocks, s_.bank + row, blk_stride(), n * cfg_.d_model, nbank);
+			}
+			if (rc == 0)
+				rc = memcpy_async(s_.bank_out + row, s_.x + row, span, kHipMemcpyDeviceToDevice);
+			if (rc == 0)
+				rc = memcpy_async(s_.x + row, s_.prelude_x + row, span, kHipMemcpyDeviceToDevice);
+			if (rc != 0)
+				return rc;
+			cur.n_bank   = nbank;
+			cur.has_bank = true;
+			cur.nb       = n_prelude_blks;
+			if (schedule_[v].pass + 1u >= ik.loop_passes)
+				cur.has_prelude_x = false;
+		} else if (v == core_end_v) {
+			cur.has_prelude_x = false;
+			cur.n_bank        = 0u;
+			cur.has_bank      = false;
+		}
+
+		if (schedule_[v].core && schedule_[v].pass > 0u) {
+			if (!cur.has_bank)
+				return -EINVAL;
+			const uint32_t l = schedule_[v].layer;
+			int rc = k_mix(s_.bank + row, blk_stride(), cur.n_bank, s_.bank_out + row,
+				       layers_[l].msg_query, nullptr, s_.msgs + row, blk_stride(), n,
+				       kInkling2CtrlCount, cfg_.d_model, kMixNormEps, 0.0f);
+			if (rc != 0)
+				return rc;
+			has_msgs = true;
+		}
+		return 0;
+	}
+
+	int validate_split_moe_shared(cinder_metal_buf_t *shared,
+				      uint32_t n_tokens,
+				      size_t in_offset,
+				      size_t route_offset,
+				      bool wire_f32,
+				      struct cinder_metal_buf_info &info) const
+	{
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+		const size_t in_elems = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t in_bytes = in_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		const size_t route_entries = static_cast<size_t>(n_tokens) * cfg_.n_experts_used;
+		const size_t route_bytes = sizeof(MoeRouteHeader) +
+					   route_entries * (sizeof(int32_t) + sizeof(float));
+		if (in_offset > info.size || in_bytes > info.size - in_offset ||
+		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if ((route_offset & 3u) != 0u)
+			return -EINVAL;
+		if (wire_f32 && (in_offset & 3u) != 0u)
+			return -EINVAL;
+		if (!wire_f32 && (in_offset & 1u) != 0u)
+			return -EINVAL;
+		return 0;
+	}
+
+	int finish_split_moe_route(uint32_t visit,
+				   uint32_t phys_layer,
+				   uint32_t n_tokens,
+				   uint32_t remote_exp_start,
+				   uint32_t remote_exp_end,
+				   const struct cinder_metal_buf_info &info,
+				   size_t in_offset,
+				   size_t route_offset,
+				   bool wire_f32,
+				   uint32_t *out_remote_active)
+	{
+		const HipInkLayer &lw = layers_[phys_layer];
+		const uint32_t E      = cfg_.n_experts;
+		const uint32_t top_k  = cfg_.n_experts_used;
+		const size_t   nd     = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t   total_tk = static_cast<size_t>(n_tokens) * top_k;
+
+		if (moe_wts_pending_) {
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+
+		/* Route without down_scale so the shared route table matches Inkling2CpuBackend's wire contract. */
+		int rc = mm(s_.f, n_tokens, lw.router, s_.router_logits);
+		if (rc == 0)
+			rc = launch(fn_router_, n_tokens, 1u, kAttnBlock,
+				    static_cast<const float *>(s_.router_logits),
+				    static_cast<const float *>(lw.router_bias),
+				    static_cast<const float *>(nullptr), s_.ids, s_.wts, E, top_k,
+				    static_cast<uint32_t>(cfg_.expert_weights_norm ? 1u : 0u),
+				    cfg_.expert_weights_scale);
+		if (rc == 0)
+			rc = enqueue_export_f32_to_shared(s_.f, nd, info, in_offset, wire_f32);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+
+		host_moe_ids_.resize(total_tk);
+		host_moe_weights_.resize(total_tk);
+		rc = memcpy_async(host_moe_ids_.data(), s_.ids, total_tk * sizeof(int32_t),
+				  kHipMemcpyDeviceToHost);
+		if (rc == 0)
+			rc = memcpy_async(host_moe_weights_.data(), s_.wts, total_tk * sizeof(float),
+					  kHipMemcpyDeviceToHost);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		uint32_t remote_active = 0u;
+		for (int32_t eid : host_moe_ids_) {
+			if (eid >= 0 &&
+			    static_cast<uint32_t>(eid) >= remote_exp_start &&
+			    static_cast<uint32_t>(eid) < remote_exp_end)
+				remote_active++;
+		}
+
+		if (remote_active > 0u) {
+			MoeRouteHeader hdr{};
+			hdr.n_tokens        = n_tokens;
+			hdr.top_k           = top_k;
+			hdr.n_active_remote = remote_active;
+			hdr.reserved        = 0u;
+
+			uint8_t *rp = static_cast<uint8_t *>(info.cpu_ptr) + route_offset;
+			std::memcpy(rp, &hdr, sizeof(hdr));
+			rp += sizeof(hdr);
+			std::memcpy(rp, host_moe_ids_.data(), total_tk * sizeof(int32_t));
+			rp += total_tk * sizeof(int32_t);
+			std::memcpy(rp, host_moe_weights_.data(), total_tk * sizeof(float));
+		}
+
+		/* Fold per-expert down_scale into device s_.wts for local expert execution when non-unit. */
+		if (exp_end_ > exp_start_ && !lw.down_scale_is_ones) {
+			for (size_t i = 0u; i < total_tk; i++) {
+				const int32_t eid = host_moe_ids_[i];
+				if (eid >= 0 && static_cast<uint32_t>(eid) < lw.host_down_scale.size())
+					host_moe_weights_[i] *= lw.host_down_scale[static_cast<uint32_t>(eid)];
+			}
+			rc = memcpy_async(s_.wts, host_moe_weights_.data(), total_tk * sizeof(float),
+					  kHipMemcpyHostToDevice);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			moe_wts_pending_ = true;
+		}
+
+		*out_remote_active = remote_active;
+		split_visit_       = visit;
+		split_n_tokens_    = n_tokens;
+		return 0;
+	}
+
+	bool use_grouped_moe(const HipInkLayer &lw, uint32_t n_tokens) const
+	{
+		const uint32_t n_local = exp_end_ - exp_start_;
+		return n_tokens >= kMoeGroupMinTokens &&
+		       n_local > 0u && n_local <= kMoeGroupMaxLocalExperts &&
+		       active_matmul_path() != MatmulPath::Scalar &&
+		       s_.moe_tile_map != nullptr && n_local <= s_.moe_group_n_local &&
+		       static_cast<uint64_t>(n_tokens) * cfg_.n_experts_used <=
+			       std::numeric_limits<uint32_t>::max() &&
+		       quant_registry_.supports_grouped_moe_situ_layer(lw.gate_up, lw.down);
+	}
+
+	int run_moe_local_experts(const HipInkLayer &lw,
+				  uint32_t n_tokens,
+				  float *f_in,
+				  int32_t *ids,
+				  float *wts,
+				  float *act,
+				  float *moe_out) const
+	{
+		const uint32_t d    = cfg_.d_model;
+		const uint32_t topk = cfg_.n_experts_used;
+		const uint32_t ff   = cfg_.d_ff_expert;
+		const uint32_t e0   = exp_start_;
+		const uint32_t e1   = exp_end_;
+		if (e0 >= e1)
+			return memset_async(moe_out, 0, static_cast<size_t>(n_tokens) * d * sizeof(float));
+
+		const Inkling2Params &ik = cfg_.inkling2;
+		if (use_grouped_moe(lw, n_tokens)) {
+			const uint32_t n_local   = e1 - e0;
+			const uint32_t n_slots   = n_tokens * topk;
+			const uint32_t max_tiles = moe_max_group_tiles(n_tokens, topk, n_local, kMoeGroupTileM);
+			const HipQuantLaunchCtx lc = quant_launch_ctx();
+
+			/* 1. Counting sort of (token, slot) pairs by local expert */
+			int rc = launch(fn_moe_group_, 1u, 1u, kEltBlock,
+					static_cast<const int32_t *>(ids),
+					s_.moe_expert_offsets, s_.moe_sorted_tok_idx, s_.moe_tok_slot_map,
+					s_.moe_tile_map, s_.moe_tile_count,
+					n_tokens, topk, e0, e1);
+			if (rc != 0)
+				return rc;
+
+			/* 2. Gather activations into expert order */
+			rc = launch(fn_moe_gather_, n_slots, 1u, kEltBlock,
+				    static_cast<const float *>(f_in),
+				    static_cast<const uint32_t *>(s_.moe_sorted_tok_idx),
+				    static_cast<const uint32_t *>(s_.moe_expert_offsets),
+				    s_.moe_sorted_x, n_local, d);
+			if (rc != 0)
+				return rc;
+
+			/* 3. Grouped SiTU WMMA gate + up -> act (sorted_act) */
+			rc = quant_registry_.launch_moe_grouped_gate_up_situ(
+				lc, s_.moe_sorted_x, lw.gate_up, lw.gate_up_scale,
+				s_.moe_tile_map, s_.moe_tile_count, act, max_tiles,
+				d, ff, e0, ik.situ_beta, ik.situ_linear_beta);
+			if (rc != 0)
+				return rc;
+
+			/* 4. Grouped down WMMA -> sorted_out (aliases s_.moe_sorted_x) */
+			rc = quant_registry_.launch_moe_grouped_down(
+				lc, act, lw.down, s_.moe_tile_map, s_.moe_tile_count,
+				s_.moe_sorted_x, max_tiles, ff, d);
+			if (rc != 0)
+				return rc;
+
+			/* 5. Deterministic weighted un-group (down_scale already folded into wts) */
+			return launch(fn_moe_ungroup_, grid_for(d, kEltBlock), n_tokens, kEltBlock,
+				      static_cast<const float *>(s_.moe_sorted_x),
+				      static_cast<const uint32_t *>(s_.moe_tok_slot_map),
+				      static_cast<const float *>(wts),
+				      moe_out, n_tokens, d, topk);
+		}
+
+		/* Scalar path (decode n_tokens < 8 or explicit MatmulPath::Scalar) */
+		int rc = quant_registry_.launch_moe_gate_up_situ(
+			quant_launch_ctx(), f_in, lw.gate_up, ids, lw.gate_up_scale, act,
+			n_tokens, d, ff, topk, e0, e1, ik.situ_beta, ik.situ_linear_beta);
+		if (rc == 0)
+			rc = quant_registry_.launch_moe_down(
+				quant_launch_ctx(), act, lw.down, ids, wts, moe_out,
+				n_tokens, d, ff, topk, e0, e1);
+		return rc;
+	}
+
+	/* ------------------------------------------------------------------ */
 	/* Forward                                                            */
 	/* ------------------------------------------------------------------ */
 
-	/*
-	 * One token chunk of one slot flowing through the visit schedule, addressing scratch rows
-	 * [t0, t0 + n). Mirrors Inkling2CpuBackend::run_stack: the prelude, then loop_passes x core
-	 * (every pass after the first restarts from the prelude stream and reads the previous pass
-	 * through message controllers), then the coda.
-	 */
-	int run_stack(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0)
+	int run_visit_range(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0,
+			    uint32_t v_start, uint32_t v_end, HipDepthCursor &cur)
 	{
-		const Inkling2Params &ik = cfg_.inkling2;
-		const size_t row  = static_cast<size_t>(t0) * cfg_.d_model;
-		const size_t span = static_cast<size_t>(n) * cfg_.d_model * sizeof(float);
-		uint32_t nb = 0u; /* block states in use */
-		size_t   v  = 0u;
-		int      rc = 0;
-
-		for (; v < schedule_.size() && !schedule_[v].core; v++) {
-			rc = run_visit(slot, pos, n, t0, v, nb, false);
+		for (uint32_t v = v_start; v < v_end; v++) {
+			bool has_msgs = false;
+			int rc = prepare_visit_boundary(cur, v, n, t0, has_msgs);
+			if (rc != 0)
+				return rc;
+			rc = run_visit(slot, pos, n, t0, v, cur.nb, has_msgs);
 			if (rc != 0)
 				return rc;
 		}
-
-		const uint32_t nb_prelude = nb;
-		rc = memcpy_async(s_.prelude_x + row, s_.x + row, span, kHipMemcpyDeviceToDevice);
-		if (rc != 0)
-			return rc;
-		for (uint32_t pass = 0u; pass < ik.loop_passes; pass++) {
-			if (pass > 0u) {
-				/* bank = blocks pushed by the previous pass after its first one; bank_out = stream. */
-				const uint32_t nbank = nb - nb_prelude - 1u;
-				for (uint32_t b = 0u; b < nbank; b++) {
-					rc = memcpy_async(s_.bank + (static_cast<size_t>(b) * s_.cap) * cfg_.d_model + row,
-							  s_.blocks + (static_cast<size_t>(nb_prelude + 1u + b) * s_.cap) *
-									      cfg_.d_model + row,
-							  span, kHipMemcpyDeviceToDevice);
-					if (rc != 0)
-						return rc;
-				}
-				rc = memcpy_async(s_.bank_out + row, s_.x + row, span, kHipMemcpyDeviceToDevice);
-				if (rc == 0)
-					rc = memcpy_async(s_.x + row, s_.prelude_x + row, span, kHipMemcpyDeviceToDevice);
-				if (rc != 0)
-					return rc;
-				nb = nb_prelude;
-			}
-			for (uint32_t l = ik.loop_start; l < ik.loop_end; l++, v++) {
-				if (pass > 0u) {
-					rc = k_mix(s_.bank + row, blk_stride(), n_bank_, s_.bank_out + row,
-						   layers_[l].msg_query, s_.msgs + row, blk_stride(), n,
-						   kInkling2CtrlCount, cfg_.d_model, kMixNormEps);
-					if (rc != 0)
-						return rc;
-				}
-				rc = run_visit(slot, pos, n, t0, v, nb, pass > 0u);
-				if (rc != 0)
-					return rc;
-			}
-		}
-		for (; v < schedule_.size(); v++) {
-			rc = run_visit(slot, pos, n, t0, v, nb, false);
-			if (rc != 0)
-				return rc;
-		}
-		final_blocks_ = nb;
+		prune_dead_loop_state(cur, v_end);
 		return 0;
 	}
 
@@ -1590,89 +2713,98 @@ private:
 		return rc;
 	}
 
-	int run_visit(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit, uint32_t &nb,
-		      bool msgs)
+	/* Executes attention, residual update, and pre-MoE depth-mix/norm; leaves FFN input in row t0 of s_.f. */
+	int run_visit_pre_moe(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit,
+			      uint32_t &nb, bool msgs)
 	{
-		const Inkling2Params &ik   = cfg_.inkling2;
+		const Inkling2Params &ik    = cfg_.inkling2;
 		const uint32_t        layer = schedule_[visit].layer;
 		const HipInkLayer    &lw    = layers_[layer];
 		const HipVisitState  &vs    = vstate_[visit];
 		uint8_t *arena = static_cast<uint8_t *>(slots_[slot]);
 
-		const uint32_t d    = cfg_.d_model;
-		const uint32_t H    = cfg_.n_heads;
-		const uint32_t Hkv  = cfg_.n_kv_heads;
-		const uint32_t hd   = cfg_.head_dim;
-		const uint32_t qd   = H * hd;
-		const uint32_t kvd  = Hkv * hd;
-		const uint32_t R    = ik.rel_dim;
-		const uint32_t K    = ik.shortconv_kernel;
-		const uint32_t P    = K - 1u;
-		const uint32_t E    = cfg_.n_experts;
-		const uint32_t topk = cfg_.n_experts_used;
-		const uint32_t ff   = cfg_.d_ff_expert;
-		const size_t   cap  = s_.cap;
-		const size_t   dsz  = d;
+		const uint32_t d   = cfg_.d_model;
+		const uint32_t H   = cfg_.n_heads;
+		const uint32_t Hkv = cfg_.n_kv_heads;
+		const uint32_t hd  = cfg_.head_dim;
+		const uint32_t qd  = H * hd;
+		const uint32_t kvd = Hkv * hd;
+		const uint32_t R   = ik.rel_dim;
+		const uint32_t K   = ik.shortconv_kernel;
+		const uint32_t P   = K - 1u;
+		const size_t   cap = s_.cap;
+		const size_t   dsz = d;
 
 		/* Row t0 of a [comp][cap][width] scratch buffer. */
 		auto rowp = [&](float *base, size_t comp, size_t width) {
 			return base + (comp * cap + t0) * width;
 		};
-		float *x     = rowp(s_.x, 0u, dsz);
-		float *hist  = reinterpret_cast<float *>(arena + vs.conv_off);
+		float    *x      = rowp(s_.x, 0u, dsz);
+		float    *hist   = reinterpret_cast<float *>(arena + vs.conv_off);
 		uint16_t *kcache = reinterpret_cast<uint16_t *>(arena + vs.k_off);
 		uint16_t *vcache = reinterpret_cast<uint16_t *>(arena + vs.v_off);
-		int rc = 0;
+		int       rc     = 0;
 
 		/* Attention inputs: one depth mix (sliding) or one each for Q, K, V (full). */
 		const uint32_t nq = lw.attn_res_nq;
-		const float *src[3] = {x, x, x};
-		if (nq > 0u) {
-			float *mixed = rowp(s_.mix, 0u, dsz);
-			rc = k_mix(rowp(s_.blocks, 0u, dsz), blk_stride(), nb, x, lw.attn_res_query, mixed,
-				   blk_stride(), n, nq, d, kMixNormEps);
-			if (rc != 0)
-				return rc;
-			for (uint32_t j = 0u; j < 3u; j++)
-				src[j] = mixed + (lw.swa ? 0u : j) * cap * dsz;
-		}
-		const float *norm_w[3] = {lw.swa ? lw.attn_norm : lw.q_inp_norm,
-					  lw.swa ? lw.attn_norm : lw.k_inp_norm,
-					  lw.swa ? lw.attn_norm : lw.v_inp_norm};
 		float *in[3] = {rowp(s_.in, 0u, dsz), rowp(s_.in, 1u, dsz), rowp(s_.in, 2u, dsz)};
 		const float *qin = in[0];
 		const float *kin = in[0];
 		const float *vin = in[0];
-		if (msgs) {
-			for (uint32_t j = 0u; j < 3u; j++) {
-				rc = control(src[j], rowp(s_.msgs, j, dsz), lw, j, n, in[j]);
-				if (rc == 0)
-					rc = k_rmsnorm(in[j], norm_w[j], in[j], n, d, cfg_.rms_eps);
-				if (rc != 0)
-					return rc;
-			}
-			kin = in[1];
-			vin = in[2];
-		} else if (lw.swa) {
-			rc = k_rmsnorm(src[0], norm_w[0], in[0], n, d, cfg_.rms_eps);
+		if (!msgs && nq > 0u) {
+			/* Fused depth-mix + input RMSNorm directly into in[0..nq). */
+			rc = k_mix(rowp(s_.blocks, 0u, dsz), blk_stride(), nb, x, lw.attn_res_query,
+				   lw.in_norm_w, in[0], blk_stride(), n, nq, d, kMixNormEps, cfg_.rms_eps);
 			if (rc != 0)
 				return rc;
+			if (!lw.swa) {
+				kin = in[1];
+				vin = in[2];
+			}
 		} else {
-			for (uint32_t j = 0u; j < 3u; j++) {
-				rc = k_rmsnorm(src[j], norm_w[j], in[j], n, d, cfg_.rms_eps);
+			const float *src[3] = {x, x, x};
+			if (nq > 0u) {
+				float *mixed = rowp(s_.mix, 0u, dsz);
+				rc = k_mix(rowp(s_.blocks, 0u, dsz), blk_stride(), nb, x, lw.attn_res_query,
+					   nullptr, mixed, blk_stride(), n, nq, d, kMixNormEps, 0.0f);
 				if (rc != 0)
 					return rc;
+				for (uint32_t j = 0u; j < 3u; j++)
+					src[j] = mixed + (lw.swa ? 0u : j) * cap * dsz;
 			}
-			kin = in[1];
-			vin = in[2];
+			if (msgs) {
+				for (uint32_t j = 0u; j < 3u; j++) {
+					rc = control(src[j], rowp(s_.msgs, j, dsz), lw, j, n, in[j]);
+					if (rc == 0)
+						rc = k_rmsnorm(in[j], lw.in_norm_w + static_cast<size_t>(j) * dsz,
+							       in[j], n, d, cfg_.rms_eps);
+					if (rc != 0)
+						return rc;
+				}
+				kin = in[1];
+				vin = in[2];
+			} else if (lw.swa) {
+				rc = k_rmsnorm(src[0], lw.in_norm_w, in[0], n, d, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+			} else {
+				for (uint32_t j = 0u; j < 3u; j++) {
+					rc = k_rmsnorm(src[j], lw.in_norm_w + static_cast<size_t>(j) * dsz,
+						       in[j], n, d, cfg_.rms_eps);
+					if (rc != 0)
+						return rc;
+				}
+				kin = in[1];
+				vin = in[2];
+			}
 		}
 
-		float *q    = rowp(s_.q, 0u, qd);
-		float *k    = rowp(s_.k, 0u, kvd);
-		float *val  = rowp(s_.v, 0u, kvd);
-		float *rel  = rowp(s_.rel, 0u, static_cast<size_t>(H) * R);
-		float *sink = rowp(s_.sink, 0u, H);
-		float *gate = rowp(s_.gate, 0u, qd);
+		float *q     = rowp(s_.q, 0u, qd);
+		float *k     = rowp(s_.k, 0u, kvd);
+		float *val   = rowp(s_.v, 0u, kvd);
+		float *rel   = rowp(s_.rel, 0u, static_cast<size_t>(H) * R);
+		float *sink  = rowp(s_.sink, 0u, H);
+		float *gate  = rowp(s_.gate, 0u, qd);
 		float *dyn_k = rowp(s_.dyn_k, 0u, static_cast<size_t>(K) * Hkv);
 		float *dyn_v = rowp(s_.dyn_v, 0u, static_cast<size_t>(K) * Hkv);
 		rc = mm(qin, n, lw.wq, q);
@@ -1704,35 +2836,55 @@ private:
 		if (rc != 0)
 			return rc;
 
-		/* Q / relative-state clip + log-length scale, K clip, V RMSNorm -> F16 chunk K / V. */
-		uint16_t *k16 = s_.k16 + static_cast<size_t>(t0) * kvd;
-		uint16_t *v16 = s_.v16 + static_cast<size_t>(t0) * kvd;
-		rc = launch(fn_qkrv_prep_, grid_for(2u * H + 2u * Hkv, 4u), n, kAttnBlock,
-			    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
-			    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
-			    k16, v16, H, Hkv, hd, R, pos, static_cast<uint32_t>(lw.swa ? 0u : 1u),
-			    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
-		if (rc != 0)
-			return rc;
-
-		/* Attention over the visit cache (earlier chunks) and this chunk, then commit the chunk. */
+		/* Q / K / R / V preparation and attention: single-token decode fuses KV ring commit. */
 		float *att = rowp(s_.att, 0u, qd);
-		rc = launch(fn_attention_, n, H, kAttnBlock,
-			    static_cast<const float *>(q), static_cast<const float *>(rel),
-			    static_cast<const float *>(sink), static_cast<const float *>(gate),
-			    static_cast<const uint16_t *>(k16), static_cast<const uint16_t *>(v16),
-			    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
-			    static_cast<const float *>(lw.rel_bias), att, H, Hkv, hd, R, pos,
-			    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
-		if (rc != 0)
-			return rc;
-		const uint32_t commit_first = (n > vs.kv_rows) ? (n - vs.kv_rows) : 0u;
-		rc = launch(fn_kv_commit_,
-			    grid_for(static_cast<uint64_t>(n - commit_first) * kvd, kEltBlock), 1u, kEltBlock,
-			    static_cast<const uint16_t *>(k16), static_cast<const uint16_t *>(v16), kcache,
-			    vcache, n, kvd, pos, vs.kv_rows);
-		if (rc != 0)
-			return rc;
+		if (n == 1u) {
+			const uint64_t slot_off = static_cast<uint64_t>(pos % vs.kv_rows) * kvd;
+			rc = launch(fn_qkrv_kv_commit_, grid_for(2u * H + 2u * Hkv, 4u), 1u, kAttnBlock,
+				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
+				    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
+				    kcache, vcache, H, Hkv, hd, R, pos, vs.kv_rows,
+				    static_cast<uint32_t>(lw.swa ? 0u : 1u),
+				    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch(fn_attention_, 1u, H, kAttnBlock,
+				    static_cast<const float *>(q), static_cast<const float *>(rel),
+				    static_cast<const float *>(sink), static_cast<const float *>(gate),
+				    static_cast<const uint16_t *>(kcache + slot_off),
+				    static_cast<const uint16_t *>(vcache + slot_off),
+				    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
+				    static_cast<const float *>(lw.rel_bias), att, H, Hkv, hd, R, pos,
+				    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
+			if (rc != 0)
+				return rc;
+		} else {
+			uint16_t *k16 = s_.k16 + static_cast<size_t>(t0) * kvd;
+			uint16_t *v16 = s_.v16 + static_cast<size_t>(t0) * kvd;
+			rc = launch(fn_qkrv_prep_, grid_for(2u * H + 2u * Hkv, 4u), n, kAttnBlock,
+				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
+				    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
+				    k16, v16, H, Hkv, hd, R, pos, static_cast<uint32_t>(lw.swa ? 0u : 1u),
+				    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch(fn_attention_, n, H, kAttnBlock,
+				    static_cast<const float *>(q), static_cast<const float *>(rel),
+				    static_cast<const float *>(sink), static_cast<const float *>(gate),
+				    static_cast<const uint16_t *>(k16), static_cast<const uint16_t *>(v16),
+				    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
+				    static_cast<const float *>(lw.rel_bias), att, H, Hkv, hd, R, pos,
+				    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
+			if (rc != 0)
+				return rc;
+			const uint32_t commit_first = (n > vs.kv_rows) ? (n - vs.kv_rows) : 0u;
+			rc = launch(fn_kv_commit_,
+				    grid_for(static_cast<uint64_t>(n - commit_first) * kvd, kEltBlock), 1u, kEltBlock,
+				    static_cast<const uint16_t *>(k16), static_cast<const uint16_t *>(v16), kcache,
+				    vcache, n, kvd, pos, vs.kv_rows);
+			if (rc != 0)
+				return rc;
+		}
 
 		/* Output projection + post-convolution. */
 		float *o  = rowp(s_.o, 0u, dsz);
@@ -1747,6 +2899,8 @@ private:
 		/* The first layer of each block opens a new residual stream. */
 		const bool opens = (layer % ik.attn_res_block) == 0u;
 		if (opens) {
+			if (nb >= max_blocks_)
+				return -EINVAL;
 			float *slot_row = s_.blocks + (static_cast<size_t>(nb) * cap + t0) * dsz;
 			rc = k_rmsnorm(x, nullptr, slot_row, n, d, kMixNormEps);
 			if (rc != 0)
@@ -1757,22 +2911,57 @@ private:
 		if (rc != 0)
 			return rc;
 
-		/* MoE branch. */
+		/* Pre-MoE depth mix, optional cross-pass controller, and RMSNorm (fused when !msgs). */
 		float *f = rowp(s_.f, 0u, dsz);
-		rc = k_mix(rowp(s_.blocks, 0u, dsz), blk_stride(), nb, x, lw.ffn_res_query, f, 0u, n, 1u, d,
-			   kMixNormEps);
-		if (rc == 0 && msgs)
-			rc = control(f, rowp(s_.msgs, kInkling2CtrlFfn, dsz), lw, kInkling2CtrlFfn, n, f);
-		if (rc == 0)
-			rc = k_rmsnorm(f, lw.ffn_norm, f, n, d, cfg_.rms_eps);
+		if (!msgs) {
+			rc = k_mix(rowp(s_.blocks, 0u, dsz), blk_stride(), nb, x, lw.ffn_res_query,
+				   lw.ffn_norm, f, 0u, n, 1u, d, kMixNormEps, cfg_.rms_eps);
+		} else {
+			rc = k_mix(rowp(s_.blocks, 0u, dsz), blk_stride(), nb, x, lw.ffn_res_query,
+				   nullptr, f, 0u, n, 1u, d, kMixNormEps, 0.0f);
+			if (rc == 0)
+				rc = control(f, rowp(s_.msgs, kInkling2CtrlFfn, dsz), lw, kInkling2CtrlFfn, n, f);
+			if (rc == 0)
+				rc = k_rmsnorm(f, lw.ffn_norm, f, n, d, cfg_.rms_eps);
+		}
+		return rc;
+	}
+
+	int run_visit(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit, uint32_t &nb,
+		      bool msgs)
+	{
+		int rc = run_visit_pre_moe(slot, pos, n, t0, visit, nb, msgs);
 		if (rc != 0)
 			return rc;
 
+		const Inkling2Params &ik    = cfg_.inkling2;
+		const uint32_t        layer = schedule_[visit].layer;
+		const HipInkLayer    &lw    = layers_[layer];
+		const HipVisitState  &vs    = vstate_[visit];
+		uint8_t *arena = static_cast<uint8_t *>(slots_[slot]);
+
+		const uint32_t d    = cfg_.d_model;
+		const uint32_t kvd  = cfg_.n_kv_heads * cfg_.head_dim;
+		const uint32_t K    = ik.shortconv_kernel;
+		const uint32_t P    = K - 1u;
+		const uint32_t E    = cfg_.n_experts;
+		const uint32_t topk = cfg_.n_experts_used;
+		const uint32_t ff   = cfg_.d_ff_expert;
+		const size_t   cap  = s_.cap;
+		const size_t   dsz  = d;
+
+		auto rowp = [&](float *base, size_t comp, size_t width) {
+			return base + (comp * cap + t0) * width;
+		};
+		float   *x       = rowp(s_.x, 0u, dsz);
+		float   *hist    = reinterpret_cast<float *>(arena + vs.conv_off);
+		float   *f       = rowp(s_.f, 0u, dsz);
 		float   *logits  = rowp(s_.router_logits, 0u, E);
 		int32_t *ids     = s_.ids + static_cast<size_t>(t0) * topk;
 		float   *wts     = s_.wts + static_cast<size_t>(t0) * topk;
 		float   *act     = s_.moe_act + static_cast<size_t>(t0) * topk * ff;
 		float   *moe_out = rowp(s_.moe_out, 0u, dsz);
+
 		rc = mm(f, n, lw.router, logits);
 		if (rc == 0)
 			rc = launch(fn_router_, n, 1u, kAttnBlock, static_cast<const float *>(logits),
@@ -1781,12 +2970,7 @@ private:
 				    static_cast<uint32_t>(cfg_.expert_weights_norm ? 1u : 0u),
 				    cfg_.expert_weights_scale);
 		if (rc == 0)
-			rc = quant_registry_.launch_moe_gate_up_situ(quant_launch_ctx(), f, lw.gate_up, ids,
-								     lw.gate_up_scale, act, n, d, ff, topk, 0u,
-								     E, ik.situ_beta, ik.situ_linear_beta);
-		if (rc == 0)
-			rc = quant_registry_.launch_moe_down(quant_launch_ctx(), act, lw.down, ids, wts,
-							     moe_out, n, d, ff, topk, 0u, E);
+			rc = run_moe_local_experts(lw, n, f, ids, wts, act, moe_out);
 		float *moe_out2 = rowp(s_.moe_out2, 0u, dsz);
 		if (rc == 0)
 			rc = k_conv(moe_out, lw.ffn_post_conv, nullptr,
@@ -1801,12 +2985,14 @@ private:
 	/* ------------------------------------------------------------------ */
 
 	HipApi        api_{};
+	struct cinder_metal_hip_fns hip_alloc_fns_{};
 	std::string   device_name_;
 	hipModule_t   module_   = nullptr;
 	hipStream_t   stream_   = nullptr;
 	hipEvent_t    sync_ev_  = nullptr;
-	mutable bool  stream_dirty_ = false;
+	mutable bool  stream_dirty_      = false;
 	bool          token_ids_pending_ = false;
+	bool          moe_wts_pending_   = false;
 
 	HipQuantRegistry quant_registry_;
 	const HipQuantOps *extra_ops_   = nullptr; /* optional additional handler, registered before the kernels load */
@@ -1815,20 +3001,30 @@ private:
 
 	hipFunction_t fn_rmsnorm_        = nullptr;
 	hipFunction_t fn_mix_            = nullptr;
+	hipFunction_t fn_copy_bank_      = nullptr;
 	hipFunction_t fn_ctrl_concat_    = nullptr;
 	hipFunction_t fn_ctrl_apply_     = nullptr;
 	hipFunction_t fn_conv_           = nullptr;
 	hipFunction_t fn_qkrv_prep_      = nullptr;
+	hipFunction_t fn_qkrv_kv_commit_ = nullptr;
 	hipFunction_t fn_attention_      = nullptr;
 	hipFunction_t fn_kv_commit_      = nullptr;
 	hipFunction_t fn_residual_merge_ = nullptr;
 	hipFunction_t fn_router_         = nullptr;
 	hipFunction_t fn_softcap_        = nullptr;
+	hipFunction_t fn_moe_group_      = nullptr;
+	hipFunction_t fn_moe_gather_     = nullptr;
+	hipFunction_t fn_moe_ungroup_    = nullptr;
+	hipFunction_t fn_pack_f16_       = nullptr;
+	hipFunction_t fn_unpack_f16_     = nullptr;
+	hipFunction_t fn_add_f16_        = nullptr;
+	hipFunction_t fn_add_residual_   = nullptr;
 
 	DevPool persist_pool_;
 	DevPool weight_pool_;
 	DevPool state_pool_;
 	DevPool scratch_pool_;
+	DevPool wire_pool_;
 	DevPool logits_pool_;
 	DevPool registry_pool_; /* handler-owned device tables (ADR 0002 section 7), outside the weight teardown */
 	void   *dummy_buf_ = nullptr;
@@ -1836,8 +3032,15 @@ private:
 	bool                       model_loaded_ = false;
 	ModelConfig                cfg_;
 	std::vector<Inkling2Visit> schedule_;
-	uint32_t                   max_blocks_ = 0u; /* block-state slots per token */
-	uint32_t                   n_bank_     = 0u; /* previous-pass blocks read by the controllers */
+	uint32_t                   max_blocks_   = 0u; /* block-state slots per token */
+	uint32_t                   n_bank_       = 0u; /* previous-pass blocks read by the controllers */
+	uint32_t                   layer_start_  = 0u;
+	uint32_t                   layer_end_    = 0u;
+	bool                       has_embed_    = false;
+	bool                       has_head_     = false;
+	bool                       experts_only_ = false;
+	uint32_t                   exp_start_    = 0u;
+	uint32_t                   exp_end_      = 0u;
 
 	HipWeight               token_embd_;
 	HipWeight               lm_head_;
@@ -1852,12 +3055,28 @@ private:
 	size_t                     conv_bytes_  = 0u;
 	uint32_t                   max_seq_len_ = 0u;
 
-	HipScratch s_;
-	uint32_t   n_hidden_     = 0u;
-	uint32_t   final_blocks_ = 0u;
-	float     *logits_buf_   = nullptr;
-	size_t     logits_bytes_ = 0u;
+	HipScratch     s_;
+	void          *wire_f16_buf_   = nullptr;
+	size_t         wire_f16_bytes_ = 0u;
+	uint32_t       n_hidden_        = 0u;
+	uint32_t       final_blocks_    = 0u;
+	uint32_t       depth_visit_idx_ = 0u;
+	uint32_t       depth_n_tokens_  = 0u;
+	HipDepthCursor depth_cur_{};
+	float         *logits_buf_   = nullptr;
+	size_t         logits_bytes_ = 0u;
 	std::vector<int32_t> host_token_ids_;
+
+	/* Transient state across run_layer_split_moe_{begin,local,finish}. */
+	uint32_t               split_visit_       = 0xFFFFFFFFu;
+	uint32_t               split_n_tokens_    = 0u;
+	bool                   split_batched_     = false;
+	bool                   split_local_ready_ = false; /* the experts of split_visit_ have run on this backend */
+	uint32_t               split_slot_id_     = 0u;
+	HipDepthCursor         split_depth_cur_{}; /* cursor after the pending visit's attention half; committed by finish */
+	std::vector<BatchItem> split_batch_items_;
+	std::vector<int32_t>   host_moe_ids_;
+	std::vector<float>     host_moe_weights_;
 };
 
 } /* anonymous namespace */

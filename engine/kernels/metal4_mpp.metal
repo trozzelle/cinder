@@ -190,4 +190,69 @@ inline void metal_mpp_gemm_swiglu_store(threadgroup T        *sh_A,
 	}
 }
 
+/*
+ * Grouped-MoE gate/up GEMM with the Inkling 2 SiTU epilogue and per-expert output
+ * scale `es` fused on the cooperative tensors.
+ */
+template <typename T, typename BLoadGate, typename BLoadUp>
+inline void metal_mpp_gemm_situ_store(threadgroup T          *sh_A,
+				      threadgroup T          *sh_Bg,
+				      threadgroup T          *sh_Bu,
+				      device const float     *X,
+				      uint                    m0,
+				      uint                    M,
+				      uint                    K,
+				      thread const BLoadGate &gate,
+				      thread const BLoadUp   &up,
+				      float                   es,
+				      float                   beta,
+				      float                   linear_beta,
+				      device float           *Y,
+				      uint                    n0,
+				      uint                    R,
+				      uint                    tid)
+{
+	using tile_t = tensor<threadgroup T, extents<int32_t, 32, 64>, tensor_inline>;
+	constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+		64, 64, 32, false, true, false,
+		mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+	mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+
+	tile_t tA(sh_A, extents<int32_t, 32, 64>());
+	tile_t tBg(sh_Bg, extents<int32_t, 32, 64>());
+	tile_t tBu(sh_Bu, extents<int32_t, 32, 64>());
+	auto cG = op.get_destination_cooperative_tensor<tile_t, tile_t, float>();
+	auto cU = op.get_destination_cooperative_tensor<tile_t, tile_t, float>();
+
+	#pragma unroll
+	for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+		if (cG.is_valid_element(i)) {
+			cG[i] = 0.0f;
+			cU[i] = 0.0f;
+		}
+	}
+
+	for (uint k0 = 0u; k0 < K; k0 += MPP_BK) {
+		metal_mpp_load_a_tile<T>(sh_A, X, m0, k0, M, K, tid);
+		gate.load(sh_Bg, k0, tid);
+		up.load(sh_Bu, k0, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		op.run(tA, tBg, cG);
+		op.run(tA, tBu, cU);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+
+	#pragma unroll
+	for (uint16_t i = 0; i < cG.get_capacity(); ++i) {
+		if (cG.is_valid_element(i)) {
+			const auto idx = cG.get_multidimensional_index(i);
+			const uint n   = n0 + uint(idx[0]);
+			const uint m   = m0 + uint(idx[1]);
+			if (m < M && n < R)
+				Y[ulong(m) * ulong(R) + ulong(n)] =
+					situ_f32(cG[i] * es, cU[i] * es, beta, linear_beta);
+		}
+	}
+}
+
 #endif /* CINDER_ENGINE_METAL4_MPP_METAL */

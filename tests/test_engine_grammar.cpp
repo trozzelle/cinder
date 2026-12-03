@@ -282,11 +282,11 @@ void test_schema_errors_and_builder_checks()
 {
 	struct E { const char *schema; int rc; };
 	const E cases[] = {
-		{R"({"type":"string","pattern":"^a"})", -ENOTSUP},
-		{R"({"type":"number","multipleOf":2})", -ENOTSUP},
+		{R"({"type":"string","pattern":"(a)\\1"})", -ENOTSUP},
+		{R"({"type":"number","multipleOf":10007})", -ENOTSUP},
 		{R"({"type":"array","uniqueItems":true})", -ENOTSUP},
-		{R"({"type":"number","minimum":0.5})", -ENOTSUP},
-		{R"({"type":"number","exclusiveMinimum":0})", -ENOTSUP},
+		{R"({"type":"number","minimum":1e16})", -ENOTSUP},
+		{R"({"type":"number","exclusiveMinimum":1e-13})", -ENOTSUP},
 		{R"({"$ref":"#/$defs/missing"})", -EINVAL},
 		{R"({"$ref":"https://example.com/s.json"})", -ENOTSUP},
 		{R"({"type":"wat"})", -EINVAL},
@@ -763,7 +763,7 @@ void test_tool_grammars()
 	      "auto + response_format allows a tool call or schema JSON");
 
 	std::vector<ToolFunction> badtools;
-	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"string","pattern":"x"}}}}}])"),
+	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}}])"),
 			  badtools, &err) == 0, err);
 	ToolGrammarSpec bs;
 	bs.tools = &badtools;
@@ -1020,16 +1020,35 @@ void test_constraint_and_tool_review_regressions()
 		      !full_match(h, "<tool_call>\n{\"name\": \"anyargs\", \"arguments\": 5}\n</tool_call>"),
 	      "parameters {} still forces object arguments");
 	{
-		std::vector<ToolFunction> bad;
-		CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string","pattern":"x"}}}}},
-			{"type":"function","function":{"name":"g","parameters":{"type":"array"}}}])"), bad, &err) == 0, err);
+		std::vector<ToolFunction> ptools;
+		CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string","pattern":"^a\"b$"}},"required":["s"]}}},
+			{"type":"function","function":{"name":"f_len","parameters":{"type":"object","properties":{"s":{"type":"string","pattern":"ab","minLength":3,"maxLength":5}},"required":["s"]}}},
+			{"type":"function","function":{"name":"f_backref","parameters":{"type":"object","properties":{"s":{"type":"string","pattern":"(a)\\1"}}}}},
+			{"type":"function","function":{"name":"f_union","parameters":{"type":"object","properties":{"s":{"anyOf":[{"type":"string","pattern":"x"},{"type":"integer"}]}}}}},
+			{"type":"function","function":{"name":"g","parameters":{"type":"array"}}}])"), ptools, &err) == 0, err);
 		ToolGrammarSpec bs;
-		bs.tools = &bad;
+		bs.tools = &ptools;
 		bs.choice.mode = ToolChoiceMode::Function;
 		bs.choice.name = "f";
 		bs.fmt = ToolCallFormat::QwenXml;
+		auto xg = std::make_shared<Grammar>();
+		CHECK(build_tool_call_grammar(bs, *xg, &err) == 0, "xml raw pattern compiles: " + err);
+		CHECK(full_match(xg, "<tool_call>\n<function=f>\n<parameter=s>\na\"b\n</parameter>\n</function>\n</tool_call>") &&
+			      !full_match(xg, "<tool_call>\n<function=f>\n<parameter=s>\na\\\"b\n</parameter>\n</function>\n</tool_call>") &&
+			      !full_match(xg, "<tool_call>\n<function=f>\n<parameter=s>\naxb\n</parameter>\n</function>\n</tool_call>"),
+		      "xml pattern matches raw unescaped bytes");
+		bs.choice.name = "f_len";
+		auto xlg = std::make_shared<Grammar>();
+		CHECK(build_tool_call_grammar(bs, *xlg, &err) == 0, "xml pattern + length compiles: " + err);
+		CHECK(full_match(xlg, "<tool_call>\n<function=f_len>\n<parameter=s>\nxab\n</parameter>\n</function>\n</tool_call>") &&
+			      !full_match(xlg, "<tool_call>\n<function=f_len>\n<parameter=s>\nab\n</parameter>\n</function>\n</tool_call>") &&
+			      !full_match(xlg, "<tool_call>\n<function=f_len>\n<parameter=s>\n</parameter>\n</parameter>\n</function>\n</tool_call>"),
+		      "xml pattern + length forbids closing tag and enforces length");
 		Grammar gg;
-		CHECK(build_tool_call_grammar(bs, gg, &err) == -ENOTSUP, "xml pattern parameter is unsupported: " + err);
+		bs.choice.name = "f_backref";
+		CHECK(build_tool_call_grammar(bs, gg, &err) == -ENOTSUP, "xml backref pattern is unsupported: " + err);
+		bs.choice.name = "f_union";
+		CHECK(build_tool_call_grammar(bs, gg, &err) == -ENOTSUP, "xml union pattern is unsupported: " + err);
 		bs.choice.name = "g";
 		bs.fmt = ToolCallFormat::Hermes;
 		CHECK(build_tool_call_grammar(bs, gg, &err) == -EINVAL, "non-object parameters schema: " + err);
@@ -2043,6 +2062,1196 @@ void test_mask_latency_bench()
 	std::printf("[PASS] mask_latency_bench\n");
 }
 
+/* ---- Regex pattern, fractional number bounds, multipleOf --------------- */
+
+void test_regex_patterns()
+{
+	int rc = 0;
+	std::string err;
+
+	/* 1. Anchored vs unanchored semantics (including newlines across unanchored matches). */
+	auto unanch = schema_grammar(R"({"type":"string","pattern":"foo"})");
+	CHECK(unanch != nullptr, "unanchored pattern compiles");
+	for (const char *s : {R"("foo")", R"("barfoobaz")", R"("line1\nfoo\nline2")", R"("\"foo\"")", R"("\\foo\\")"})
+		CHECK(exact_match(unanch, s), std::string("unanchored foo accepts ") + s);
+	for (const char *s : {R"("")", R"("fo")", R"("bar")", R"("FOO")"})
+		CHECK(!full_match(unanch, s), std::string("unanchored foo rejects ") + s);
+
+	auto anch = schema_grammar(R"({"type":"string","pattern":"^foo$"})");
+	CHECK(anch && exact_match(anch, R"("foo")") && !full_match(anch, R"("afoo")") &&
+		      !full_match(anch, R"("fooa")") && !full_match(anch, R"("")"),
+	      "anchored ^foo$");
+
+	auto start_only = schema_grammar(R"({"type":"string","pattern":"^foo"})");
+	CHECK(start_only && exact_match(start_only, R"("foo")") && exact_match(start_only, R"("foobar\nbaz")") &&
+		      !full_match(start_only, R"("xfoo")"),
+	      "start-anchored ^foo");
+
+	auto end_only = schema_grammar(R"({"type":"string","pattern":"bar$"})");
+	CHECK(end_only && exact_match(end_only, R"("bar")") && exact_match(end_only, R"("x\nbar")") &&
+		      exact_match(end_only, R"("barbar")") && !full_match(end_only, R"("barx")"),
+	      "end-anchored bar$");
+
+	auto alt_anch = schema_grammar(R"({"type":"string","pattern":"^foo|bar$"})");
+	CHECK(alt_anch && exact_match(alt_anch, R"("foox")") && exact_match(alt_anch, R"("xbar")") &&
+		      exact_match(alt_anch, R"("foo")") && exact_match(alt_anch, R"("bar")") &&
+		      !full_match(alt_anch, R"("xfoox")") && !full_match(alt_anch, R"("xbarx")"),
+	      "anchors inside alternation ^foo|bar$");
+
+	auto empty_anch = schema_grammar(R"({"type":"string","pattern":"^$"})");
+	CHECK(empty_anch && exact_match(empty_anch, R"("")") && !full_match(empty_anch, R"("a")"), "anchored empty ^$");
+
+	auto empty_unanch = schema_grammar(R"({"type":"string","pattern":""})");
+	CHECK(empty_unanch && exact_match(empty_unanch, R"("")") && exact_match(empty_unanch, R"("abc\n\"\\")"),
+	      "empty unanchored pattern matches any string");
+
+	/* 2. Dot (non-\n), character classes, negated classes, escapes, quantifiers, groups. */
+	auto dot = schema_grammar(R"({"type":"string","pattern":"^a.b$"})");
+	CHECK(dot && exact_match(dot, R"("axb")") && exact_match(dot, R"("a\"b")") && exact_match(dot, R"("a\\b")") &&
+		      exact_match(dot, R"("a\tb")") && exact_match(dot, R"("a\rb")") && exact_match(dot, R"("a\u0000b")") &&
+		      exact_match(dot, "\"a\xC3\xA9""b\"") && exact_match(dot, R"("a\u00e9b")") &&
+		      exact_match(dot, "\"a\xF0\x9F\x98\x80""b\"") &&
+		      !full_match(dot, R"("a\nb")") && !full_match(dot, R"("a\u000ab")") && !full_match(dot, R"("a\u000Ab")") &&
+		      !full_match(dot, R"("ab")") && !full_match(dot, R"("axxb")"),
+	      "dot matches any non-\\n char including JSON escapes and UTF-8, rejects \\n");
+
+	auto cls = schema_grammar(R"({"type":"string","pattern":"^[a-z0-9_-]+$"})");
+	CHECK(cls && exact_match(cls, R"("abc_09-z")") && !full_match(cls, R"("")") && !full_match(cls, R"("ABC")") &&
+		      !full_match(cls, R"("a b")"),
+	      "character class [a-z0-9_-]+");
+
+	auto neg_cls = schema_grammar(R"({"type":"string","pattern":"^[^0-9]+$"})");
+	CHECK(neg_cls && exact_match(neg_cls, R"("abc\n\t\"\\")") && exact_match(neg_cls, "\"\xC3\xA9\"") &&
+		      !full_match(neg_cls, R"("a1b")") && !full_match(neg_cls, R"("0")"),
+	      "negated class [^0-9]+");
+
+	auto shorthands = schema_grammar(R"({"type":"string","pattern":"^\\d+\\s+\\w+\\D\\W\\S$"})");
+	CHECK(shorthands && exact_match(shorthands, R"("42 \t\nab_1X!z")") &&
+		      !full_match(shorthands, R"("42 ab_10!z")") && !full_match(shorthands, R"("42 ab_1X! ")") &&
+		      !full_match(shorthands, R"("42 ab_1Xaz")"),
+	      "\\d/\\D/\\w/\\W/\\s/\\S shorthands");
+
+	auto quants = schema_grammar(R"({"type":"string","pattern":"^(?:ab){2,3}c?d*e+f{2}g{1,}$"})");
+	CHECK(quants && exact_match(quants, R"("ababefgg")") == false &&
+		      exact_match(quants, R"("ababeffg")") && exact_match(quants, R"("abababcdrdddeeeffggg")") == false &&
+		      exact_match(quants, R"("abababcdddeeeffggg")") && !full_match(quants, R"("abeffg")") &&
+		      !full_match(quants, R"("ababababeffg")") && !full_match(quants, R"("ababffg")") &&
+		      !full_match(quants, R"("ababeff")"),
+	      "grouping and quantifiers {m,n}, ?, *, +, {m}, {m,}");
+
+	auto lazy_q = schema_grammar(R"({"type":"string","pattern":"^a+?b{1,2}?c*?d??$"})");
+	CHECK(lazy_q && exact_match(lazy_q, R"("ab")") && exact_match(lazy_q, R"("aaabbcccd")") &&
+		      !full_match(lazy_q, R"("b")") && !full_match(lazy_q, R"("abbb")"),
+	      "lazy quantifiers accepted with exact language");
+
+	/* 3. JSON string escaping: quotes, backslashes, control chars, hex/unicode escapes. */
+	auto json_esc = schema_grammar(R"({"type":"string","pattern":"^a\"b\\\\c\\nd\\te\\rf\\x00g\\x1fh\\u00e9$"})");
+	CHECK(json_esc != nullptr, "json escape pattern compiles");
+	CHECK(exact_match(json_esc, R"("a\"b\\c\nd\te\rf\u0000g\u001fh\u00e9")"), "short and \\u escapes match");
+	CHECK(exact_match(json_esc, "\"a\\\"b\\\\c\\u000ad\\u0009e\\u000df\\u0000g\\u001Fh\xC3\xA9\""),
+	      "\\u00XX equivalents and raw UTF-8 match");
+	CHECK(!full_match(json_esc, "\"a\"b\\\\c\\nd\\te\\rf\\u0000g\\u001fh\\u00e9\""), "unescaped quote rejected");
+	CHECK(!full_match(json_esc, std::string("\"a\\\"b\\\\c\nd\\te\\rf\\u0000g\\u001fh\\u00e9\"")),
+	      "raw control newline rejected inside JSON string");
+
+	auto iso_date = schema_grammar(R"({"type":"string","pattern":"^\\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\\d|3[01])$"})");
+	CHECK(iso_date && exact_match(iso_date, R"("2026-12-03")") && exact_match(iso_date, R"("1999-02-28")") &&
+		      !full_match(iso_date, R"("2026-00-10")") && !full_match(iso_date, R"("2026-13-01")") &&
+		      !full_match(iso_date, R"("2026-12-32")"),
+	      "ISO date regex");
+
+	/* Unicode \u{...} with leading zeros (e.g., \u{0000041} -> 'A') and orphaned {0} subtree pruning. */
+	auto u_leadz = schema_grammar(R"({"type":"string","pattern":"^\\u{0000041}\\u{000000000001F600}$"})");
+	CHECK(u_leadz && exact_match(u_leadz, "\"A\xF0\x9F\x98\x80\"") && !full_match(u_leadz, R"("B")"),
+	      "\\u{...} accepts leading zeros within Unicode scalar range");
+	{
+		/* Orphaned {0} subtree with >256 CharSets must not trip reachable CharSet/NFA cap. */
+		std::string dead_sub = "^(?:" + std::string(300, 'x') + "){0}ok$";
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = dead_sub;
+		Grammar g;
+		std::string e;
+		CHECK(build_json_schema_grammar(s, g, &e) == 0 && exact_match(std::make_shared<Grammar>(g), R"("ok")") &&
+			      !full_match(std::make_shared<Grammar>(g), R"("xok")"),
+		      "unreachable {0} subtree does not count against NFA/minterm caps: " + e);
+	}
+
+	/* 4. Raw-byte mode (json_string = false, reused by XML parameter schemas). */
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.json_string = false;
+		ro.anchored    = false;
+		uint32_t rule = 0u;
+		CHECK(compile_regex_rule(b, "^a\"b\\\\c\\nd\\u00e9$", ro, rule, &err) == 0, "raw regex compiles: " + err);
+		auto g = std::make_shared<Grammar>();
+		CHECK(b.finish(rule, *g, &err) == 0, err);
+		CHECK(exact_match(g, "a\"b\\c\nd\xC3\xA9"), "raw regex accepts unescaped quotes/backslash/newline/UTF-8");
+		CHECK(!full_match(g, "a\\\"b\\\\c\\nd\\u00e9"), "raw regex rejects JSON-escaped spelling");
+	}
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.json_string = false;
+		ro.anchored    = false;
+		uint32_t rule = 0u;
+		CHECK(compile_regex_rule(b, "bar", ro, rule, &err) == 0, "raw unanchored compiles: " + err);
+		auto g = std::make_shared<Grammar>();
+		CHECK(b.finish(rule, *g, &err) == 0, err);
+		CHECK(exact_match(g, "foo\nbar\nbaz") && !full_match(g, "foobaz"), "raw unanchored matches across newlines");
+	}
+
+	/* 5. pattern combined with minLength / maxLength, and type inference without explicit type. */
+	auto pat_len = schema_grammar(R"({"type":"string","pattern":"^[a-z]+$","minLength":2,"maxLength":4})");
+	CHECK(pat_len && exact_match(pat_len, R"("ab")") && exact_match(pat_len, R"("abcd")") &&
+		      !full_match(pat_len, R"("a")") && !full_match(pat_len, R"("abcde")") && !full_match(pat_len, R"("12")"),
+	      "pattern + minLength/maxLength");
+
+	auto unanch_len = schema_grammar(R"({"pattern":"foo","minLength":5,"maxLength":6})");
+	CHECK(unanch_len && exact_match(unanch_len, R"("xfooy")") && exact_match(unanch_len, R"("xxfooy")") &&
+		      !full_match(unanch_len, R"("foo")") && !full_match(unanch_len, R"("xfoo")") &&
+		      !full_match(unanch_len, R"("xxxfooy")"),
+	      "unanchored pattern + length bounds + inferred string type");
+
+	CHECK(schema_grammar(R"({"type":"string","pattern":"^abc$","maxLength":2})", &rc) == nullptr && rc == -EINVAL,
+	      "contradictory pattern + maxLength returns -EINVAL");
+
+	/* 6. Unsupported constructs -> explicit -ENOTSUP. */
+	for (const char *pat : {R"((a)\1)", R"((a)(b)\2)", R"((?=a)a)", R"((?!a)b)", R"((?<=a)b)", R"((?<!a)b)",
+				R"(\bfoo\b)", R"(\Bfoo)", R"((?i)abc)", R"(\p{L})"}) {
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = pat;
+		Grammar g;
+		std::string e;
+		const int r = build_json_schema_grammar(s, g, &e);
+		CHECK(r == -ENOTSUP && !e.empty(), std::string("unsupported regex ") + pat + " got " + std::to_string(r));
+	}
+
+	/* 7. Cap overflows -> explicit -E2BIG. */
+	for (const char *pat : {"a{257}", "a{1,300}", "a{200}b{200}c{200}", "^[ab]*a[ab]{8}$"}) {
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = pat;
+		Grammar g;
+		std::string e;
+		const int r = build_json_schema_grammar(s, g, &e);
+		CHECK(r == -E2BIG && !e.empty(), std::string("cap-overflow regex ") + pat + " got " + std::to_string(r) + " (" + e + ")");
+	}
+	CHECK(schema_grammar(R"({"type":"string","pattern":"[ab]*a[ab]{4}","minLength":1,"maxLength":50})", &rc) == nullptr &&
+		      rc == -E2BIG,
+	      "pattern + length product DFA cap returns -E2BIG");
+	/* Adversarial oversized pattern bytes, AST node count, and reachable CharSet count fail fast with -E2BIG. */
+	{
+		const std::vector<std::string> big_pats = {
+			std::string(5000, 'a'),        /* > 4096 bytes */
+			std::string(2100, '|'),        /* > 2048 AST nodes */
+			std::string(300, 'a'),         /* > 256 reachable CharSet nodes (> max_nfa_states/2) */
+		};
+		for (const std::string &bp : big_pats) {
+			JsonValue s = JsonValue::make_object();
+			s["type"]    = "string";
+			s["pattern"] = bp;
+			Grammar g;
+			std::string e;
+			const int r = build_json_schema_grammar(s, g, &e);
+			CHECK(r == -E2BIG && !e.empty(), "oversized pattern/AST must return -E2BIG, got " + std::to_string(r));
+		}
+	}
+	/* max_dfa_states == 0 returns -E2BIG on initial state. */
+	{
+		GrammarBuilder b;
+		RegexCompileOptions ro;
+		ro.max_dfa_states = 0u;
+		uint32_t rule = 0u;
+		std::string e;
+		CHECK(compile_regex_rule(b, "^a$", ro, rule, &e) == -E2BIG && !e.empty(),
+		      "max_dfa_states == 0 must return -E2BIG");
+	}
+
+	/* 8. Syntax errors and unsatisfiable patterns -> -EINVAL. */
+	for (const char *pat : {"(abc", "abc)", "[abc", "[z-a]", "a{5,2}", "a**", "*abc", "^*", "abc\\", "\\x1", "\\u123",
+				"\\u{110000}", "\\u{00000000000000001}", "a^b", "a$b", "[]", "[\\d-a]"}) {
+		JsonValue s = JsonValue::make_object();
+		s["type"]    = "string";
+		s["pattern"] = pat;
+		Grammar g;
+		std::string e;
+		const int r = build_json_schema_grammar(s, g, &e);
+		CHECK(r == -EINVAL && !e.empty(), std::string("invalid regex ") + pat + " got " + std::to_string(r));
+	}
+
+	/* Deep nesting fails safely on a 512 KiB stack. */
+	{
+		int deep_rc = 0;
+		run_on_small_stack([&]() {
+			JsonValue s = JsonValue::make_object();
+			s["type"]    = "string";
+			s["pattern"] = std::string(100, '(') + "a" + std::string(100, ')');
+			Grammar g;
+			std::string e;
+			deep_rc = build_json_schema_grammar(s, g, &e);
+		});
+		CHECK(deep_rc == -EINVAL, "deeply nested regex rejected without stack overflow");
+	}
+	std::printf("[PASS] regex_patterns\n");
+}
+
+void test_fractional_number_bounds()
+{
+	int rc = 0;
+	std::string err;
+
+	/* 1. Closed fractional range [0.25, 1.75]. */
+	auto r1 = schema_grammar(R"({"type":"number","minimum":0.25,"maximum":1.75})");
+	CHECK(r1 != nullptr, "number [0.25, 1.75] compiles");
+	for (const char *s : {"0.25", "0.250", "0.2500", "0.251", "0.3", "0.9999", "1", "1.0", "1.000", "1.7", "1.7499", "1.75", "1.750"})
+		CHECK(exact_match(r1, s), std::string("[0.25,1.75] accepts ") + s);
+	for (const char *s : {"0", "0.0", "0.2", "0.24", "0.249999", "1.750001", "1.76", "1.8", "2", "-0.25", "-1"})
+		CHECK(!full_match(r1, s), std::string("[0.25,1.75] rejects ") + s);
+
+	/* 2. Open unit interval (0.0, 1.0): trailing-zero equality violations MUST be rejected. */
+	auto r2 = schema_grammar(R"({"type":"number","exclusiveMinimum":0.0,"exclusiveMaximum":1.0})");
+	CHECK(r2 != nullptr, "number (0, 1) compiles");
+	for (const char *s : {"0.0001", "0.0000000000000001", "0.1", "0.5", "0.9", "0.9999", "0.9999999999999999"})
+		CHECK(exact_match(r2, s), std::string("(0,1) accepts ") + s);
+	for (const char *s : {"0", "0.0", "0.00", "0.000", "0.0000000000000000", "-0", "-0.0", "-0.000",
+			      "1", "1.0", "1.00", "1.000", "-0.1", "1.0001", "2"})
+		CHECK(!full_match(r2, s), std::string("(0,1) rejects ") + s);
+
+	/* 3. Tight open interval sharing integer prefix (0.25, 0.251). */
+	auto r3 = schema_grammar(R"({"type":"number","exclusiveMinimum":0.25,"exclusiveMaximum":0.251})");
+	CHECK(r3 != nullptr, "number (0.25, 0.251) compiles");
+	for (const char *s : {"0.2501", "0.2500001", "0.2505", "0.2509999"})
+		CHECK(exact_match(r3, s), std::string("(0.25,0.251) accepts ") + s);
+	for (const char *s : {"0.25", "0.250", "0.2500", "0.251", "0.2510", "0.2511", "0.2499", "0.26"})
+		CHECK(!full_match(r3, s), std::string("(0.25,0.251) rejects ") + s);
+
+	/* 4. Exact point interval [0.25, 0.25]. */
+	auto pt = schema_grammar(R"({"type":"number","minimum":0.25,"maximum":0.25})");
+	CHECK(pt && exact_match(pt, "0.25") && exact_match(pt, "0.250") && exact_match(pt, "0.25000") &&
+		      !full_match(pt, "0.2") && !full_match(pt, "0.249") && !full_match(pt, "0.2501"),
+	      "point fractional range [0.25, 0.25]");
+
+	/* 5. Negative ranges [-3.5, -1.25] and (-3.5, -1.25). */
+	auto neg_c = schema_grammar(R"({"type":"number","minimum":-3.5,"maximum":-1.25})");
+	CHECK(neg_c != nullptr, "number [-3.5, -1.25] compiles");
+	for (const char *s : {"-3.5", "-3.500", "-3.49", "-3", "-3.0", "-2.5", "-2", "-1.999", "-1.25", "-1.250"})
+		CHECK(exact_match(neg_c, s), std::string("[-3.5,-1.25] accepts ") + s);
+	for (const char *s : {"-3.5001", "-3.6", "-4", "-1.2499", "-1.2", "-1", "-0.5", "0", "1.25", "2"})
+		CHECK(!full_match(neg_c, s), std::string("[-3.5,-1.25] rejects ") + s);
+
+	auto neg_o = schema_grammar(R"({"type":"number","exclusiveMinimum":-3.5,"exclusiveMaximum":-1.25})");
+	CHECK(neg_o && exact_match(neg_o, "-3.4999") && exact_match(neg_o, "-1.2501") &&
+		      !full_match(neg_o, "-3.5") && !full_match(neg_o, "-3.500") &&
+		      !full_match(neg_o, "-1.25") && !full_match(neg_o, "-1.250"),
+	      "open negative range (-3.5, -1.25)");
+
+	/* 6. Cross-zero ranges [-0.5, 2.5] and (-0.5, 0.5). */
+	auto cz = schema_grammar(R"({"type":"number","minimum":-0.5,"maximum":2.5})");
+	CHECK(cz != nullptr, "cross-zero [-0.5, 2.5] compiles");
+	for (const char *s : {"-0.5", "-0.500", "-0.0001", "0", "0.0", "0.0001", "1.5", "2", "2.5", "2.50"})
+		CHECK(exact_match(cz, s), std::string("[-0.5,2.5] accepts ") + s);
+	for (const char *s : {"-0.5001", "-1", "-0", "-0.0", "2.5001", "3"})
+		CHECK(!full_match(cz, s), std::string("[-0.5,2.5] rejects ") + s);
+
+	/* 7. Draft-04 boolean exclusiveMinimum / exclusiveMaximum (standalone and via allOf). */
+	auto d4 = schema_grammar(R"({"type":"number","minimum":0.5,"exclusiveMinimum":true,"maximum":1.5,"exclusiveMaximum":true})");
+	CHECK(d4 && exact_match(d4, "0.5001") && exact_match(d4, "1.4999") &&
+		      !full_match(d4, "0.5") && !full_match(d4, "0.500") && !full_match(d4, "1.5") && !full_match(d4, "1.500"),
+	      "Draft-04 boolean exclusive bounds on number");
+
+	auto d4_all = schema_grammar(R"({"allOf":[{"type":"number","minimum":0.5,"exclusiveMinimum":true},{"maximum":1.25}]})");
+	CHECK(d4_all && exact_match(d4_all, "0.501") && exact_match(d4_all, "1.25") &&
+		      !full_match(d4_all, "0.5") && !full_match(d4_all, "1.251"),
+	      "Draft-04 exclusiveMinimum folded through allOf");
+
+	/* 8. One-sided bounds and 12-fractional-digit precision. */
+	auto pos_only = schema_grammar(R"({"type":"number","exclusiveMinimum":0})");
+	CHECK(pos_only && exact_match(pos_only, "0.00001") && exact_match(pos_only, "42") &&
+		      !full_match(pos_only, "0") && !full_match(pos_only, "0.000") && !full_match(pos_only, "-1"),
+	      "one-sided exclusiveMinimum: 0");
+
+	auto neg_only = schema_grammar(R"({"type":"number","exclusiveMaximum":0})");
+	CHECK(neg_only && exact_match(neg_only, "-0.00001") && exact_match(neg_only, "-42") &&
+		      !full_match(neg_only, "0") && !full_match(neg_only, "0.0") && !full_match(neg_only, "-0") &&
+		      !full_match(neg_only, "-0.000") && !full_match(neg_only, "0.1"),
+	      "one-sided exclusiveMaximum: 0");
+
+	auto prec12 = schema_grammar(R"({"type":"number","minimum":0.000000000001,"maximum":0.000000000002})");
+	CHECK(prec12 && exact_match(prec12, "0.000000000001") && exact_match(prec12, "0.0000000000015") &&
+		      exact_match(prec12, "0.000000000002") && !full_match(prec12, "0.0000000000009") &&
+		      !full_match(prec12, "0.0000000000021"),
+	      "12 fractional digits supported");
+
+	/* 9. Error and cap checks. */
+	CHECK(schema_grammar(R"({"type":"number","minimum":2.5,"maximum":1.5})", &rc) == nullptr && rc == -EINVAL,
+	      "inverted fractional bounds -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","minimum":1.5,"exclusiveMaximum":1.5})", &rc) == nullptr && rc == -EINVAL,
+	      "equal bounds with exclusive -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","minimum":9.1e15})", &rc) == nullptr && rc == -ENOTSUP,
+	      "magnitude > 9e15 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","minimum":0.0000000000001})", &rc) == nullptr && rc == -ENOTSUP,
+	      "> 12 fractional digits -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","exclusiveMinimum":"bad"})", &rc) == nullptr && rc == -EINVAL,
+	      "non-number exclusiveMinimum -> -EINVAL");
+	std::printf("[PASS] fractional_number_bounds\n");
+}
+
+void test_multiple_of()
+{
+	int rc = 0;
+
+	/* 1. Unbounded integer multipleOf: 5, 3, 7 (exhaustive over -1000..1000). */
+	for (int d : {5, 3, 7}) {
+		auto g = schema_grammar(R"({"type":"integer","multipleOf":)" + std::to_string(d) + "}");
+		CHECK(g != nullptr, "integer multipleOf=" + std::to_string(d) + " compiles");
+		for (int v = -1000; v <= 1000; v++) {
+			const bool want = (v % d) == 0;
+			CHECK(exact_match(g, std::to_string(v)) == want,
+			      "integer multipleOf=" + std::to_string(d) + " mismatch at " + std::to_string(v));
+		}
+		CHECK(!full_match(g, "-0") && !full_match(g, "05") && !full_match(g, std::to_string(d) + ".0"),
+		      "integer multipleOf rejects -0, leading zeros, fractions");
+	}
+
+	/* 2. Bounded integer multipleOf (small finite trie, large digit-DP, one-sided, fractional multipleOf). */
+	auto int_0_100 = schema_grammar(R"({"type":"integer","minimum":0,"maximum":100,"multipleOf":5})");
+	CHECK(int_0_100 != nullptr, "integer [0,100] multipleOf 5 compiles");
+	for (int v = -20; v <= 120; v++) {
+		const bool want = v >= 0 && v <= 100 && (v % 5 == 0);
+		CHECK(exact_match(int_0_100, std::to_string(v)) == want, "int [0,100] mod 5 at " + std::to_string(v));
+	}
+
+	auto int_large = schema_grammar(R"({"type":"integer","minimum":-50000,"maximum":50000,"multipleOf":7})");
+	CHECK(int_large != nullptr, "large bounded integer multipleOf 7 compiles");
+	for (int v : {-50001, -49994, -49993, -700, -7, -1, 0, 1, 7, 14, 1001, 49994, 49995, 50001}) {
+		const bool want = v >= -50000 && v <= 50000 && (v % 7 == 0);
+		CHECK(exact_match(int_large, std::to_string(v)) == want, "large int mod 7 at " + std::to_string(v));
+	}
+
+	auto int_oneside = schema_grammar(R"({"type":"integer","minimum":10,"multipleOf":3})");
+	CHECK(int_oneside && exact_match(int_oneside, "12") && exact_match(int_oneside, "102") &&
+		      exact_match(int_oneside, "999999") && !full_match(int_oneside, "9") &&
+		      !full_match(int_oneside, "10") && !full_match(int_oneside, "11") && !full_match(int_oneside, "-12"),
+	      "one-sided integer minimum:10 multipleOf:3");
+
+	auto int_frac_mo = schema_grammar(R"({"type":"integer","multipleOf":1.5})");
+	CHECK(int_frac_mo && exact_match(int_frac_mo, "0") && exact_match(int_frac_mo, "3") &&
+		      exact_match(int_frac_mo, "-6") && !full_match(int_frac_mo, "1") &&
+		      !full_match(int_frac_mo, "2") && !full_match(int_frac_mo, "1.5"),
+	      "integer with fractional multipleOf: 1.5 reduces to mod 3");
+
+	CHECK(schema_grammar(R"({"type":"integer","minimum":1,"maximum":4,"multipleOf":5})", &rc) == nullptr && rc == -EINVAL,
+	      "unsatisfiable integer bounds + multipleOf -> -EINVAL");
+
+	/* 3. Decimal multipleOf on type: "number" (0.5, 0.25, 0.1, 0.05, 0.01, 1.5). */
+	auto mo025 = schema_grammar(R"({"type":"number","multipleOf":0.25})");
+	CHECK(mo025 != nullptr, "number multipleOf 0.25 compiles");
+	for (const char *s : {"0", "0.0", "0.00", "0.25", "0.5", "0.50", "0.75", "1.25", "-0.75", "-0.25", "-2.50", "2", "100.000"})
+		CHECK(exact_match(mo025, s), std::string("multipleOf 0.25 accepts ") + s);
+	for (const char *s : {"1.26", "0.51", "0.123", "0.1", "0.2", "0.7", "-0.3", "-0.01", "0.251"})
+		CHECK(!full_match(mo025, s), std::string("multipleOf 0.25 rejects ") + s);
+
+	auto mo05 = schema_grammar(R"({"type":"number","multipleOf":0.5})");
+	CHECK(mo05 && exact_match(mo05, "0") && exact_match(mo05, "0.5") && exact_match(mo05, "0.50") &&
+		      exact_match(mo05, "-1.5") && exact_match(mo05, "2") &&
+		      !full_match(mo05, "0.25") && !full_match(mo05, "0.51") && !full_match(mo05, "1.1"),
+	      "number multipleOf 0.5");
+
+	auto mo01 = schema_grammar(R"({"multipleOf":0.1})"); /* inferred type: number */
+	CHECK(mo01 && exact_match(mo01, "0") && exact_match(mo01, "0.1") && exact_match(mo01, "-3.7") &&
+		      exact_match(mo01, "1.200") && !full_match(mo01, "0.12") && !full_match(mo01, "0.123"),
+	      "inferred-type number multipleOf 0.1");
+
+	auto mo005 = schema_grammar(R"({"type":"number","multipleOf":0.05})");
+	CHECK(mo005 && exact_match(mo005, "0.05") && exact_match(mo005, "0.1") && exact_match(mo005, "0.15") &&
+		      exact_match(mo005, "-0.75") && exact_match(mo005, "2") &&
+		      !full_match(mo005, "0.01") && !full_match(mo005, "0.12") && !full_match(mo005, "0.123"),
+	      "number multipleOf 0.05");
+
+	auto mo001 = schema_grammar(R"({"type":"number","multipleOf":0.01})");
+	CHECK(mo001 && exact_match(mo001, "0.01") && exact_match(mo001, "1.25") && exact_match(mo001, "-0.990") &&
+		      !full_match(mo001, "0.123") && !full_match(mo001, "0.001"),
+	      "number multipleOf 0.01");
+
+	auto mo15 = schema_grammar(R"({"type":"number","multipleOf":1.5})");
+	CHECK(mo15 && exact_match(mo15, "0") && exact_match(mo15, "1.5") && exact_match(mo15, "3") &&
+		      exact_match(mo15, "3.0") && exact_match(mo15, "4.50") && exact_match(mo15, "-1.5") &&
+		      exact_match(mo15, "-22.5") && !full_match(mo15, "1") && !full_match(mo15, "2") &&
+		      !full_match(mo15, "2.5") && !full_match(mo15, "3.5"),
+	      "number multipleOf 1.5 (p_int = 3)");
+
+	/* 4. Bounded decimal multipleOf (small finite trie + one-sided / large bounded). */
+	auto b_mo = schema_grammar(R"({"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1,"multipleOf":0.25})");
+	CHECK(b_mo && exact_match(b_mo, "0.25") && exact_match(b_mo, "0.5") && exact_match(b_mo, "0.50") &&
+		      exact_match(b_mo, "0.75") && !full_match(b_mo, "0") && !full_match(b_mo, "0.0") &&
+		      !full_match(b_mo, "1") && !full_match(b_mo, "1.0") && !full_match(b_mo, "0.3"),
+	      "bounded open (0, 1) multipleOf 0.25");
+
+	auto oneside_mo = schema_grammar(R"({"type":"number","minimum":1.5,"multipleOf":1.5})");
+	CHECK(oneside_mo && exact_match(oneside_mo, "1.5") && exact_match(oneside_mo, "3") &&
+		      exact_match(oneside_mo, "4.5") && exact_match(oneside_mo, "150.0") &&
+		      !full_match(oneside_mo, "0") && !full_match(oneside_mo, "-1.5") && !full_match(oneside_mo, "2.5"),
+	      "one-sided minimum:1.5 multipleOf:1.5");
+
+	auto large_mo = schema_grammar(R"({"type":"number","minimum":-1000,"maximum":1000,"multipleOf":0.25})");
+	CHECK(large_mo && exact_match(large_mo, "-1000") && exact_match(large_mo, "-0.75") &&
+		      exact_match(large_mo, "0") && exact_match(large_mo, "999.75") && exact_match(large_mo, "1000.0") &&
+		      !full_match(large_mo, "-1000.25") && !full_match(large_mo, "1000.25") && !full_match(large_mo, "1.26"),
+	      "large bounded [-1000, 1000] multipleOf 0.25");
+
+	/* 5. Invalid and over-cap multipleOf. */
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":0})", &rc) == nullptr && rc == -EINVAL, "multipleOf: 0 -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":-2})", &rc) == nullptr && rc == -EINVAL, "multipleOf: -2 -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"integer","multipleOf":-5})", &rc) == nullptr && rc == -EINVAL, "int multipleOf: -5 -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":"5"})", &rc) == nullptr && rc == -EINVAL, "non-number multipleOf -> -EINVAL");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":10007})", &rc) == nullptr && rc == -ENOTSUP, "multipleOf: 10007 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"integer","multipleOf":1001})", &rc) == nullptr && rc == -ENOTSUP, "multipleOf: 1001 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","multipleOf":0.0000001})", &rc) == nullptr && rc == -ENOTSUP, "multipleOf s>6 -> -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"number","exclusiveMinimum":0,"exclusiveMaximum":0.25,"multipleOf":0.25})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "empty bounded multipleOf -> -EINVAL");
+	std::printf("[PASS] multiple_of\n");
+}
+
+void test_regex_numeric_token_mask_fuzz()
+{
+	std::mt19937 rng(20261203u);
+	SynthVocab v = make_vocab(rng, 2500u);
+	auto trie = TokenTrie::build(v.texts, v.excluded, {v.eos});
+
+	auto g_pat = schema_grammar(R"({"type":"object","properties":{
+		"code":{"type":"string","pattern":"^[a-z]{2}-[0-9]{2,3}$"},
+		"note":{"type":"string","pattern":"ab","minLength":3,"maxLength":6},
+		"ratio":{"type":"number","exclusiveMinimum":0.0,"exclusiveMaximum":1.0},
+		"temp":{"type":"number","minimum":-3.5,"maximum":2.5},
+		"step":{"type":"integer","minimum":0,"maximum":100,"multipleOf":5},
+		"price":{"type":"number","multipleOf":0.25}},
+		"required":["code","note","ratio","temp","step","price"]})");
+	CHECK(g_pat != nullptr, "combined regex/numeric schema compiles");
+
+	auto g_mo_neg = schema_grammar(R"({"type":"object","properties":{
+		"a":{"type":"number","exclusiveMinimum":0.25,"exclusiveMaximum":0.251},
+		"b":{"type":"number","multipleOf":1.5},
+		"c":{"type":"string","pattern":"^a\"b\\\\c\\n[a-z]+$"}},
+		"required":["a","b","c"]})");
+	CHECK(g_mo_neg != nullptr, "combined regex/numeric edge schema compiles");
+
+	for (uint32_t seed = 1; seed <= 12; seed++) {
+		walk_and_compare("regex_numeric_combined", g_pat, v, trie, 700u + seed, 60, true);
+		walk_and_compare("regex_numeric_edges", g_mo_neg, v, trie, 800u + seed, 60, true);
+	}
+	std::printf("[PASS] regex_numeric_token_mask_fuzz\n");
+}
+
+/* ---- Object/array structural keywords and conditional schemas ----------- */
+
+void test_object_structural_keywords()
+{
+	int rc = 0;
+	std::string err;
+
+	/* 1. propertyNames: pattern, length, enum, false, and large length fallback. */
+	auto pn_pat = schema_grammar(R"({"type":"object","propertyNames":{"pattern":"^[a-z_][a-z0-9_]*$","maxLength":8},"additionalProperties":{"type":"integer"}})");
+	CHECK(pn_pat && exact_match(pn_pat, R"({})") && exact_match(pn_pat, R"({"x_1":42})") &&
+		      !full_match(pn_pat, R"({"1bad":42})") && !full_match(pn_pat, R"({"toolongname":42})"),
+	      "propertyNames pattern + maxLength");
+
+	auto pn_enum = schema_grammar(R"({"type":"object","propertyNames":{"enum":["alpha","beta"]},"properties":{"alpha":{"type":"integer"},"gamma":{"type":"integer"}}})");
+	CHECK(pn_enum && exact_match(pn_enum, R"({"alpha":1})") && !full_match(pn_enum, R"({"gamma":1})"),
+	      "propertyNames enum filters optional declared properties");
+
+	CHECK(schema_grammar(R"({"type":"object","propertyNames":{"enum":["alpha"]},"properties":{"gamma":{"type":"integer"}},"required":["gamma"]})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "required property violating propertyNames returns -EINVAL");
+
+	auto pn_non_str = schema_grammar(R"({"type":"object","propertyNames":{"type":"integer"}})");
+	CHECK(pn_non_str && exact_match(pn_non_str, R"({})") && !full_match(pn_non_str, R"({"a":1})"),
+	      "propertyNames non-string admits only empty object");
+
+	auto pn_long = schema_grammar(R"({"type":"object","propertyNames":{"type":"string","minLength":300,"maxLength":305},"additionalProperties":{"type":"integer"}})");
+	CHECK(pn_long != nullptr, "large length-only propertyNames compiles via direct string rule");
+
+	/* 2. patternProperties + explicit properties + additionalProperties. */
+	auto pp = schema_grammar(R"({"type":"object",
+		"properties":{"id":{"type":"string"},"x_special":{"type":"integer","minimum":0}},
+		"required":["id"],
+		"patternProperties":{
+			"^x_":{"type":"integer","maximum":10},
+			"^s_":{"type":"string","pattern":"^[a-z]+$"},
+			"^forbid_":{"type":"boolean"}
+		},
+		"additionalProperties":false})");
+	CHECK(pp && exact_match(pp, R"({"id":"ok","x_special":5,"x_extra":-3,"s_tag":"abc"})") &&
+		      !full_match(pp, R"({"id":"ok","x_special":11})") &&
+		      !full_match(pp, R"({"id":"ok","x_special":-1})") &&
+		      !full_match(pp, R"({"id":"ok","s_tag":"BAD"})") &&
+		      !full_match(pp, R"({"id":"ok","other":1})"),
+	      "patternProperties + properties intersection + additionalProperties:false");
+	/* Declared key cannot be emitted a second time via patternProperties. */
+	CHECK(!full_match(pp, R"({"id":"ok","x_special":1,"x_special":2})"),
+	      "patternProperties excludes declared property names");
+
+	/* patternProperties false forbids matching keys (both extra and optional declared). */
+	auto pp_false = schema_grammar(R"({"type":"object",
+		"properties":{"ok":{"type":"integer"},"bad_opt":{"type":"integer"}},
+		"patternProperties":{"^bad_":{"type":"boolean","const":false},"^drop_":false},
+		"additionalProperties":{"type":"string"}})");
+	CHECK(pp_false && exact_match(pp_false, R"({"ok":1,"extra":"hi"})") &&
+		      !full_match(pp_false, R"({"drop_me":"hi"})") &&
+		      !full_match(pp_false, R"({"bad_opt":1})"),
+	      "patternProperties:false forbids matching keys");
+
+	/* Identical-schema overlapping patternProperties allowed; conflicting schemas -> -ENOTSUP; >8 -> -ENOTSUP. */
+	auto pp_same = schema_grammar(R"({"type":"object","patternProperties":{"^a":{"type":"integer"},"b$":{"type":"integer"}}})");
+	CHECK(pp_same && exact_match(pp_same, R"({"ab":7})"), "identical-schema overlapping patternProperties allowed");
+	CHECK(schema_grammar(R"({"type":"object","patternProperties":{"^a":{"type":"integer"},"b$":{"type":"string"}}})", &rc) == nullptr &&
+		      rc == -ENOTSUP,
+	      "conflicting overlapping patternProperties returns -ENOTSUP");
+	{
+		std::string pats;
+		for (int i = 0; i < 9; i++)
+			pats += (i ? "," : "") + std::string("\"^p") + std::to_string(i) + R"(":{"type":"integer"})";
+		CHECK(schema_grammar(R"({"type":"object","patternProperties":{)" + pats + "}}", &rc) == nullptr && rc == -ENOTSUP,
+		      "more than 8 patternProperties returns -ENOTSUP");
+	}
+
+	/* 3. minProperties / maxProperties (0..32). */
+	auto mp = schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"}},"minProperties":1,"maxProperties":2})");
+	CHECK(mp && !full_match(mp, R"({})") && exact_match(mp, R"({"a":1})") && exact_match(mp, R"({"a":1,"c":3})") &&
+		      !full_match(mp, R"({"a":1,"b":2,"c":3})"),
+	      "minProperties/maxProperties with fixed properties");
+
+	auto mp_addl = schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"string"},"minProperties":2,"maxProperties":3})");
+	CHECK(mp_addl && !full_match(mp_addl, R"({"a":1})") && exact_match(mp_addl, R"({"a":1,"x":"y"})") &&
+		      exact_match(mp_addl, R"({"x":"y","z":"w"})") && !full_match(mp_addl, R"({"a":1,"x":"y","z":"w","q":"r"})"),
+	      "minProperties/maxProperties with additionalProperties");
+
+	auto mp_zero = schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"}},"maxProperties":0})");
+	CHECK(mp_zero && exact_match(mp_zero, R"({})") && !full_match(mp_zero, R"({"a":1})"),
+	      "maxProperties:0 admits only empty object");
+
+	CHECK(schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"],"maxProperties":1})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "required > maxProperties returns -EINVAL");
+	CHECK(schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"}},"minProperties":2})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "minProperties > available properties returns -EINVAL");
+	CHECK(schema_grammar(R"({"type":"object","minProperties":3,"maxProperties":1})", &rc) == nullptr && rc == -EINVAL,
+	      "maxProperties < minProperties returns -EINVAL");
+	CHECK(schema_grammar(R"({"type":"object","maxProperties":33})", &rc) == nullptr && rc == -ENOTSUP,
+	      "maxProperties > 32 returns -ENOTSUP");
+
+	/* 4. dependentRequired (forward, backward, transitive, combined with min/maxProperties). */
+	auto dep = schema_grammar(R"({"type":"object",
+		"properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"integer"},"d":{"type":"integer"}},
+		"dependentRequired":{"a":["b"],"b":["c"],"d":["a"]}})");
+	CHECK(dep && exact_match(dep, R"({})") && exact_match(dep, R"({"c":3})") && exact_match(dep, R"({"b":2,"c":3})") &&
+		      exact_match(dep, R"({"a":1,"b":2,"c":3})") && exact_match(dep, R"({"a":1,"b":2,"c":3,"d":4})") &&
+		      !full_match(dep, R"({"a":1,"b":2})") && !full_match(dep, R"({"d":4,"b":2,"c":3})"),
+	      "dependentRequired enforces forward, backward, and transitive dependencies");
+
+	CHECK(schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"}},"dependentRequired":{"a":["missing"]}})", &rc) == nullptr &&
+		      rc == -ENOTSUP,
+	      "dependentRequired undeclared target returns -ENOTSUP");
+	{
+		std::string props, deps;
+		for (int i = 0; i < 17; i++) {
+			props += (i ? "," : "") + std::string("\"p") + std::to_string(i) + R"(":{"type":"integer"})";
+		}
+		deps = R"("p0":[)";
+		for (int i = 1; i < 17; i++)
+			deps += (i > 1 ? "," : "") + std::string("\"p") + std::to_string(i) + "\"";
+		deps += "]";
+		CHECK(schema_grammar(R"({"type":"object","properties":{)" + props + R"(},"dependentRequired":{)" + deps + "}}", &rc) == nullptr &&
+			      rc == -ENOTSUP,
+		      "dependentRequired > 16 properties returns -ENOTSUP");
+	}
+
+	std::printf("[PASS] object_structural_keywords\n");
+}
+
+void test_array_contains()
+{
+	int rc = 0;
+
+	/* 1. Default contains (minContains=1), combined with items and length bounds. */
+	auto c1 = schema_grammar(R"({"type":"array","items":{"type":"integer","minimum":0,"maximum":9},"contains":{"const":5},"minItems":2,"maxItems":3})");
+	CHECK(c1 && exact_match(c1, "[1,5]") && exact_match(c1, "[5,5,5]") &&
+		      !full_match(c1, "[5]") && !full_match(c1, "[1,2]") && !full_match(c1, "[1,5,2,3]"),
+	      "contains default minContains=1");
+
+	/* 2. Bounded minContains + maxContains on unbounded-length array. */
+	auto c2 = schema_grammar(R"({"type":"array","items":{"type":"integer","minimum":0,"maximum":9},"contains":{"minimum":7},"minContains":1,"maxContains":2})");
+	CHECK(c2 && exact_match(c2, "[7]") && exact_match(c2, "[1,7,2,8,3]") &&
+		      !full_match(c2, "[1,2,3]") && !full_match(c2, "[7,8,9]"),
+	      "minContains=1, maxContains=2 on unbounded array");
+
+	/* 3. minContains=0 with maxContains=1 + string pattern predicate. */
+	auto c3 = schema_grammar(R"({"type":"array","items":{"type":"string"},"contains":{"pattern":"^ok_"},"minContains":0,"maxContains":1,"maxItems":3})");
+	CHECK(c3 && exact_match(c3, "[]") && exact_match(c3, R"(["no","ok_1","nope"])") &&
+		      !full_match(c3, R"(["ok_1","ok_2"])"),
+	      "minContains=0 maxContains=1 with string pattern");
+
+	/* 4. prefixItems + contains. */
+	auto c4 = schema_grammar(R"({"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}],"items":{"type":"integer"},"contains":{"type":"integer","minimum":10},"minContains":1,"maxContains":1})");
+	CHECK(c4 && exact_match(c4, R"(["a",10,3])") && exact_match(c4, R"(["a",2,15])") &&
+		      !full_match(c4, R"(["a",2,3])") && !full_match(c4, R"(["a",10,15])"),
+	      "prefixItems + contains + maxContains=1");
+
+	/* 5. Boolean contains + error / cap checks. */
+	auto c_true = schema_grammar(R"({"type":"array","items":{"type":"integer"},"contains":true,"minContains":2,"maxContains":2})");
+	CHECK(c_true && exact_match(c_true, "[1,2]") && !full_match(c_true, "[1]") && !full_match(c_true, "[1,2,3]"),
+	      "contains:true tightens length bounds");
+	auto c_false = schema_grammar(R"({"type":"array","items":{"type":"integer"},"contains":false,"minContains":0})");
+	CHECK(c_false && exact_match(c_false, "[]") && exact_match(c_false, "[1,2]"),
+	      "contains:false + minContains=0");
+	CHECK(schema_grammar(R"({"type":"array","contains":false})", &rc) == nullptr && rc == -EINVAL,
+	      "contains:false with default minContains=1 returns -EINVAL");
+	CHECK(schema_grammar(R"({"type":"array","contains":{"const":1},"minContains":17})", &rc) == nullptr && rc == -ENOTSUP,
+	      "minContains > 16 returns -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"array","contains":{"const":1},"maxContains":17})", &rc) == nullptr && rc == -ENOTSUP,
+	      "maxContains > 16 returns -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"array","contains":{"const":1},"minContains":3,"maxContains":2})", &rc) == nullptr && rc == -EINVAL,
+	      "maxContains < minContains returns -EINVAL");
+	CHECK(schema_grammar(R"({"type":"array","items":{"type":"number"},"contains":{"type":"integer"},"maxContains":1})", &rc) == nullptr && rc == -ENOTSUP,
+	      "maxContains complementing integer within number returns -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"array","contains":{"type":"array","minItems":1},"maxContains":1})", &rc) == nullptr && rc == -ENOTSUP,
+	      "maxContains with non-complementable contains returns -ENOTSUP");
+
+	std::printf("[PASS] array_contains\n");
+}
+
+void test_if_then_else()
+{
+	int rc = 0;
+
+	/* 1. Discriminator property const + required. */
+	auto ite1 = schema_grammar(R"({
+		"type":"object",
+		"properties":{
+			"kind":{"type":"string"},
+			"a_val":{"type":"integer"},
+			"b_val":{"type":"boolean"}
+		},
+		"required":["kind"],
+		"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},
+		"then":{"required":["a_val"]},
+		"else":{"required":["b_val"]}
+	})");
+	CHECK(ite1 && exact_match(ite1, R"({"kind":"a","a_val":7})") &&
+		      exact_match(ite1, R"({"kind":"b","b_val":true})") &&
+		      !full_match(ite1, R"({"kind":"a","b_val":true})") &&
+		      !full_match(ite1, R"({"kind":"b","a_val":7})"),
+	      "if/then/else const discriminator");
+
+	/* 2. Optional discriminator property (no required in if: absent key takes then). */
+	auto ite_opt = schema_grammar(R"({
+		"type":"object",
+		"properties":{"kind":{"type":"string"},"x":{"type":"integer"},"y":{"type":"string"}},
+		"if":{"properties":{"kind":{"const":"a"}}},
+		"then":{"required":["x"]},
+		"else":{"required":["y"]}
+	})");
+	CHECK(ite_opt && exact_match(ite_opt, R"({"x":1})") && exact_match(ite_opt, R"({"kind":"a","x":1})") &&
+		      exact_match(ite_opt, R"({"kind":"b","y":"hi"})") &&
+		      !full_match(ite_opt, R"({"kind":"b","x":1})"),
+	      "if/then/else optional property absent matches then");
+
+	/* 3. Enum discriminator (integer enum) + required-only discriminator. */
+	auto ite_enum = schema_grammar(R"({
+		"type":"object",
+		"properties":{"code":{"type":"integer","minimum":1,"maximum":4},"tag":{"type":"string"},"num":{"type":"integer"}},
+		"required":["code"],
+		"if":{"properties":{"code":{"enum":[1,2]}},"required":["code"]},
+		"then":{"required":["tag"]},
+		"else":{"required":["num"]}
+	})");
+	CHECK(ite_enum && exact_match(ite_enum, R"({"code":1,"tag":"ok"})") &&
+		      exact_match(ite_enum, R"({"code":3,"num":9})") &&
+		      !full_match(ite_enum, R"({"code":2,"num":9})") &&
+		      !full_match(ite_enum, R"({"code":4,"tag":"ok"})"),
+	      "if/then/else integer enum discriminator");
+
+	auto ite_req = schema_grammar(R"({
+		"type":"object",
+		"properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":["string","integer"]}},
+		"if":{"required":["a","b"]},
+		"then":{"properties":{"c":{"type":"string"}},"required":["c"]},
+		"else":{"properties":{"c":{"type":"integer"}}}
+	})");
+	CHECK(ite_req && exact_match(ite_req, R"({"a":1,"b":2,"c":"yes"})") &&
+		      exact_match(ite_req, R"({"a":1,"c":5})") &&
+		      !full_match(ite_req, R"({"a":1,"b":2,"c":5})") &&
+		      !full_match(ite_req, R"({"a":1,"c":"yes"})"),
+	      "if/then/else required-keys discriminator");
+
+	auto ite_req_forbid = schema_grammar(R"({
+		"type":"object",
+		"properties":{"a":{"type":"integer"},"b":{"type":"integer"},"c":{"type":"string"}},
+		"if":{"required":["a","b"]},
+		"then":{"required":["c"]},
+		"else":{"properties":{"c":{"type":"integer"}}}
+	})");
+	CHECK(ite_req_forbid && exact_match(ite_req_forbid, R"({"a":1,"b":2,"c":"yes"})") &&
+		      exact_match(ite_req_forbid, R"({"a":1})") &&
+		      !full_match(ite_req_forbid, R"({"a":1,"c":5})") &&
+		      !full_match(ite_req_forbid, R"({"a":1,"c":"yes"})"),
+	      "if/then/else forbids optional property with contradictory else intersection");
+
+	/* 4. Non-discriminable if -> -ENOTSUP. */
+	CHECK(schema_grammar(R"({"type":"object","properties":{"s":{"type":"string"}},"if":{"properties":{"s":{"pattern":"^a"}}},"then":{"required":["s"]}})", &rc) == nullptr &&
+		      rc == -ENOTSUP,
+	      "non-discriminable regex if returns -ENOTSUP");
+	CHECK(schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"if":{"properties":{"a":{"const":1},"b":{"const":2}}},"then":{}})", &rc) == nullptr &&
+		      rc == -ENOTSUP,
+	      "multi-property if returns -ENOTSUP");
+
+	std::printf("[PASS] if_then_else\n");
+}
+
+void test_tool_call_schema_expansion()
+{
+	std::vector<ToolFunction> tools;
+	std::string err;
+	const std::string tjson = R"([{
+		"type":"function",
+		"function":{
+			"name":"submit_order",
+			"parameters":{
+				"type":"object",
+				"properties":{
+					"sku":{"type":"string","pattern":"^[A-Z]{2}-[0-9]{3}$"},
+					"qty":{"type":"integer","minimum":1,"maximum":10,"multipleOf":2},
+					"coupon":{"type":"string","pattern":"^[a-z]+$"},
+					"tags":{"type":"array","items":{"type":"string"},"contains":{"const":"rush"},"minContains":1,"maxContains":1},
+					"kind":{"type":"string"},
+					"expedite":{"type":"boolean"}
+				},
+				"required":["sku","qty","kind"],
+				"dependentRequired":{"coupon":["tags"]},
+				"if":{"properties":{"kind":{"const":"fast"}},"required":["kind"]},
+				"then":{"required":["expedite"]}
+			}
+		}
+	}])";
+	CHECK(parse_tools(parse_or_die(tjson), tools, &err) == 0, err);
+	ToolGrammarSpec spec;
+	spec.tools = &tools;
+	spec.choice.mode = ToolChoiceMode::Required;
+	spec.parallel = false;
+
+	spec.fmt = ToolCallFormat::Hermes;
+	auto hg = std::make_shared<Grammar>();
+	CHECK(build_tool_call_grammar(spec, *hg, &err) == 0, "hermes expanded tool grammar: " + err);
+	CHECK(full_match(hg, "<tool_call>\n{\"name\": \"submit_order\", \"arguments\": {\"sku\": \"AB-123\", \"qty\": 4, \"kind\": \"fast\", \"expedite\": true}}\n</tool_call>") &&
+		      full_match(hg, "<tool_call>\n{\"name\": \"submit_order\", \"arguments\": {\"sku\": \"AB-123\", \"qty\": 2, \"coupon\": \"save\", \"tags\": [\"rush\", \"vip\"], \"kind\": \"std\"}}\n</tool_call>") &&
+		      !full_match(hg, "<tool_call>\n{\"name\": \"submit_order\", \"arguments\": {\"sku\": \"AB-123\", \"qty\": 3, \"kind\": \"std\"}}\n</tool_call>") &&
+		      !full_match(hg, "<tool_call>\n{\"name\": \"submit_order\", \"arguments\": {\"sku\": \"AB-123\", \"qty\": 2, \"coupon\": \"save\", \"kind\": \"std\"}}\n</tool_call>") &&
+		      !full_match(hg, "<tool_call>\n{\"name\": \"submit_order\", \"arguments\": {\"sku\": \"AB-123\", \"qty\": 2, \"kind\": \"fast\"}}\n</tool_call>"),
+	      "hermes tool grammar enforces pattern, multipleOf, dependentRequired, contains, and if/then");
+
+	spec.fmt = ToolCallFormat::QwenXml;
+	auto xg = std::make_shared<Grammar>();
+	CHECK(build_tool_call_grammar(spec, *xg, &err) == -ENOTSUP,
+	      "qwen xml rejects unsupported root dependentRequired/if keywords with -ENOTSUP");
+
+	std::vector<ToolFunction> qtools;
+	const std::string qtjson = R"([{
+		"type":"function",
+		"function":{
+			"name":"submit_order",
+			"parameters":{
+				"type":"object",
+				"properties":{
+					"sku":{"allOf":[{"type":"string"},{"pattern":"^[A-Z]{2}-[0-9]{3}$"}]},
+					"qty":{"type":"integer","minimum":1,"maximum":10,"multipleOf":2},
+					"tags":{"type":"array","items":{"type":"string"},"contains":{"const":"rush"},"minContains":1,"maxContains":1},
+					"kind":{"type":"string"}
+				},
+				"required":["sku","qty","kind"]
+			}
+		}
+	}])";
+	CHECK(parse_tools(parse_or_die(qtjson), qtools, &err) == 0, err);
+	ToolGrammarSpec qspec;
+	qspec.tools = &qtools;
+	qspec.choice.mode = ToolChoiceMode::Required;
+	qspec.parallel = false;
+	qspec.fmt = ToolCallFormat::QwenXml;
+	CHECK(build_tool_call_grammar(qspec, *xg, &err) == 0, "qwen xml expanded tool grammar: " + err);
+	CHECK(full_match(xg, "<tool_call>\n<function=submit_order>\n<parameter=sku>\nAB-123\n</parameter>\n<parameter=qty>\n4\n</parameter>\n<parameter=tags>\n[\"rush\",\"ok\"]\n</parameter>\n<parameter=kind>\nstd\n</parameter>\n</function>\n</tool_call>") &&
+		      !full_match(xg, "<tool_call>\n<function=submit_order>\n<parameter=sku>\nbad\n</parameter>\n<parameter=qty>\n4\n</parameter>\n<parameter=kind>\nstd\n</parameter>\n</function>\n</tool_call>") &&
+		      !full_match(xg, "<tool_call>\n<function=submit_order>\n<parameter=sku>\nAB-123\n</parameter>\n<parameter=qty>\n3\n</parameter>\n<parameter=kind>\nstd\n</parameter>\n</function>\n</tool_call>") &&
+		      !full_match(xg, "<tool_call>\n<function=submit_order>\n<parameter=sku>\nAB-123\n</parameter>\n<parameter=qty>\n4\n</parameter>\n<parameter=tags>\n[\"rush\",\"rush\"]\n</parameter>\n<parameter=kind>\nstd\n</parameter>\n</function>\n</tool_call>"),
+	      "qwen xml tool grammar enforces allOf raw pattern, multipleOf, and nested contains");
+
+	for (const char *bad_params : {
+		R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"dependentRequired":{"a":["b"]}})",
+		R"({"type":"object","properties":{"a":{"type":"string"}},"if":{"properties":{"a":{"const":"x"}}},"then":{"required":["a"]}})",
+		R"({"type":"object","properties":{"a":{"type":"string"}},"minProperties":1})",
+		R"({"type":"object","properties":{"a":{"type":"string"}},"maxProperties":1})",
+		R"({"type":"object","patternProperties":{"^x_":{"type":"integer"}}})",
+		R"({"type":"object","propertyNames":{"pattern":"^[a-z]+$"}})",
+		R"({"type":"object","properties":{"a":{"type":"string"}},"not":{"required":["a"]}})",
+		R"({"type":"object","properties":{"a":{"type":"string"}},"anyOf":[{"required":["a"]}]})",
+		R"({"type":"object","properties":{"s":{"type":"string","pattern":"^a","not":{"const":"ab"}}}})",
+		R"({"type":"object","properties":{"s":{"type":"string","if":{"const":"a"},"then":{"minLength":1}}}})"
+	}) {
+		std::vector<ToolFunction> bt;
+		CHECK(parse_tools(parse_or_die(std::string(R"([{"type":"function","function":{"name":"f","parameters":)") +
+					       bad_params + "}}]"),
+				  bt, &err) == 0,
+		      err);
+		ToolGrammarSpec bspec;
+		bspec.tools = &bt;
+		bspec.fmt = ToolCallFormat::QwenXml;
+		bspec.choice.mode = ToolChoiceMode::Required;
+		Grammar bg;
+		CHECK(build_tool_call_grammar(bspec, bg, &err) == -ENOTSUP,
+		      std::string("qwen xml rejects unsupported schema: ") + bad_params);
+	}
+	std::printf("[PASS] tool_call_schema_expansion\n");
+}
+
+void test_schema_expansion_token_mask_fuzz()
+{
+	std::mt19937 rng(20261204u);
+	SynthVocab v = make_vocab(rng, 2500u);
+	auto trie = TokenTrie::build(v.texts, v.excluded, {v.eos});
+
+	auto g_obj_arr = schema_grammar(R"({
+		"type":"object",
+		"properties":{
+			"kind":{"type":"string"},
+			"a":{"type":"integer","minimum":0,"maximum":9},
+			"b":{"type":"string","pattern":"^[a-z]{1,4}$"},
+			"arr":{"type":"array","items":{"type":"integer","minimum":1,"maximum":5},"contains":{"const":3},"minContains":1,"maxContains":2,"maxItems":4}
+		},
+		"required":["kind"],
+		"patternProperties":{"^x_":{"type":"number","multipleOf":0.5,"minimum":0.0,"maximum":2.0}},
+		"propertyNames":{"pattern":"^(?:kind|a|b|arr|x_[a-z]{1,2})$"},
+		"dependentRequired":{"a":["b"]},
+		"minProperties":2,
+		"maxProperties":4,
+		"if":{"properties":{"kind":{"const":"A"}},"required":["kind"]},
+		"then":{"required":["arr"]},
+		"else":{"required":["a"]}
+	})");
+	CHECK(g_obj_arr != nullptr, "combined structural/conditional fuzz schema compiles");
+
+	std::vector<ToolFunction> tools;
+	std::string err;
+	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"run","parameters":{"type":"object",
+		"properties":{"code":{"type":"string","pattern":"^[a-z]{2}[0-9]{1,2}$","minLength":3,"maxLength":4},
+		"items":{"type":"array","items":{"type":"integer","minimum":0,"maximum":5},"contains":{"minimum":4},"minContains":1,"maxContains":1}},
+		"required":["code"]}}}])"), tools, &err) == 0, err);
+	ToolGrammarSpec xspec;
+	xspec.tools = &tools;
+	xspec.fmt = ToolCallFormat::QwenXml;
+	xspec.choice.mode = ToolChoiceMode::Required;
+	xspec.parallel = false;
+	auto g_xml = std::make_shared<Grammar>();
+	CHECK(build_tool_call_grammar(xspec, *g_xml, &err) == 0, "qwen xml fuzz grammar compiles: " + err);
+
+	for (uint32_t seed = 1; seed <= 12; seed++) {
+		walk_and_compare("schema_expansion_obj_arr_cond", g_obj_arr, v, trie, 900u + seed, 60, true);
+		walk_and_compare("schema_expansion_qwen_xml_pat", g_xml, v, trie, 1000u + seed, 60, false);
+	}
+	std::printf("[PASS] schema_expansion_token_mask_fuzz\n");
+}
+
+void test_schema_complement_and_xml_hardening()
+{
+	int rc = 0;
+
+	/* 1. Escaped excl_str forms (\u0061dmin, escaped quote/newline) are rejected by complement. */
+	auto excl_plain = schema_grammar(R"({"type":"array","items":{"type":"string"},"contains":{"const":"admin"},"minContains":0,"maxContains":0})");
+	CHECK(excl_plain && exact_match(excl_plain, R"(["user"])") &&
+		      !full_match(excl_plain, R"(["admin"])") &&
+		      !full_match(excl_plain, R"(["\u0061dmin"])"),
+	      "maxContains:0 rejects \\u00XX escaped spellings of excluded string literal");
+
+	auto excl_esc = schema_grammar(R"({"type":"array","items":{"type":"string"},"contains":{"const":"a\"b\nc"},"minContains":0,"maxContains":0})");
+	CHECK(excl_esc && exact_match(excl_esc, R"(["a\"b"])") &&
+		      !full_match(excl_esc, R"(["a\"b\nc"])"),
+	      "maxContains:0 rejects excluded string containing quote and newline");
+
+	auto ite_esc = schema_grammar(R"({"type":"object","properties":{"kind":{"type":"string"},"x":{"type":"integer"}},"required":["kind"],"if":{"properties":{"kind":{"const":"a\"b"}},"required":["kind"]},"then":{"required":["x"]},"else":{}})");
+	CHECK(ite_esc && exact_match(ite_esc, R"({"kind":"a\"b","x":1})") &&
+		      exact_match(ite_esc, R"({"kind":"other"})") &&
+		      !full_match(ite_esc, R"({"kind":"\u0061\"b"})"),
+	      "if/then/else complement rejects \\u00XX escaped spelling of quote-containing discriminator");
+
+	/* 2. Transactional pruning of unsatisfiable synthesized branches & Case 1 anyOf intersection. */
+	auto obj_maxc = schema_grammar(R"({"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"}},"required":["kind"]},"contains":{"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"]},"maxContains":1})");
+	CHECK(obj_maxc && exact_match(obj_maxc, R"([{"kind":"a"},{"kind":"b"}])") &&
+		      !full_match(obj_maxc, R"([{"kind":"a"},{"kind":"a"}])"),
+	      "discriminated-object contains + maxContains prunes impossible forbid branch");
+
+	auto req_maxc = schema_grammar(R"({"type":"array","items":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a"]},"contains":{"type":"object","required":["a","b"]},"maxContains":1})");
+	CHECK(req_maxc && exact_match(req_maxc, R"([{"a":1,"b":2},{"a":3}])") &&
+		      !full_match(req_maxc, R"([{"a":1,"b":2},{"a":3,"b":4}])"),
+	      "required-keys contains + maxContains prunes forbid on item-required key");
+
+	auto int_maxc = schema_grammar(R"({"type":"array","items":{"type":"integer","minimum":0,"maximum":10},"contains":{"type":"integer","minimum":0,"maximum":5},"maxContains":1})");
+	CHECK(int_maxc && exact_match(int_maxc, R"([3,7])") && !full_match(int_maxc, R"([2,4])") &&
+		      !full_match(int_maxc, R"([-1,3])"),
+	      "overlapping integer range contains + maxContains prunes empty lower branch");
+
+	auto num_maxc = schema_grammar(R"({"type":"array","items":{"type":"number","minimum":0,"maximum":10},"contains":{"type":"number","minimum":0,"maximum":5},"maxContains":1})");
+	CHECK(num_maxc && exact_match(num_maxc, R"([3.5,7.5])") && !full_match(num_maxc, R"([2.5,4.5])"),
+	      "overlapping number range contains + maxContains prunes empty lower branch");
+
+	auto str_full = schema_grammar(R"({"type":"array","items":{"type":"string","pattern":"^a$"},"contains":{"type":"string","pattern":"^a$"},"maxContains":1})");
+	CHECK(str_full && !full_match(str_full, R"([])") && exact_match(str_full, R"(["a"])") &&
+		      !full_match(str_full, R"(["a","a"])"),
+	      "explicit type:string contains covering all items sets empty complement");
+
+	auto mo_gap = schema_grammar(R"({"type":"object","properties":{"n":{"type":"integer","minimum":0,"maximum":4,"multipleOf":2},"x":{"type":["boolean","integer"]}},"required":["n"],"if":{"properties":{"n":{"enum":[0,2]}},"required":["n"]},"then":{"properties":{"x":{"type":"boolean"}},"required":["x"]},"else":{"properties":{"x":{"type":"integer"}},"required":["x"]}})");
+	CHECK(mo_gap && exact_match(mo_gap, R"({"n":4,"x":7})") && exact_match(mo_gap, R"({"n":2,"x":true})") &&
+		      !full_match(mo_gap, R"({"n":4,"x":true})"),
+	      "negate_const_enum with multipleOf prunes empty parity gap [1,1]");
+
+	auto any_items = schema_grammar(R"({"type":"array","items":{"anyOf":[{"type":"string","pattern":"^[a-z]+$"},{"type":"integer","minimum":10}]},"contains":{"const":"foo"},"maxContains":1})");
+	CHECK(any_items && exact_match(any_items, R"(["foo","bar",12])") &&
+		      !full_match(any_items, R"(["foo","foo"])") &&
+		      !full_match(any_items, R"(["foo",5])") &&
+		      !full_match(any_items, R"(["foo","BAD"])"),
+	      "Case 1 negate_contains_item intersects with anyOf items without dropping constraints");
+
+	auto any_enum_items = schema_grammar(R"({"type":"array","items":{"anyOf":[{"enum":["a","b"]},{"type":"integer"}]},"contains":{"const":"a"},"maxContains":1})");
+	CHECK(any_enum_items && exact_match(any_enum_items, R"(["a","b",1])") &&
+		      !full_match(any_enum_items, R"(["a","a"])"),
+	      "Case 1 negate_contains_item filters enum inside anyOf items");
+
+	auto ite_prune = schema_grammar(R"({"type":"object","properties":{"k":{"type":"string"},"n":{"type":"integer","maximum":5}},"required":["k"],"if":{"properties":{"k":{"const":"a"}},"required":["k"]},"then":{"properties":{"n":{"minimum":10}},"required":["n"]},"else":{}})");
+	CHECK(ite_prune && exact_match(ite_prune, R"({"k":"b","n":3})") && !full_match(ite_prune, R"({"k":"a","n":10})"),
+	      "compile_if_then_else prunes branch with contradictory numeric bounds");
+
+	auto pp_allof_unsat = schema_grammar(R"({"allOf":[{"type":"object","properties":{"ok":{"type":"integer"}},"patternProperties":{"^x_":{"type":"integer","minimum":10}}},{"type":"object","patternProperties":{"^x_":{"type":"integer","maximum":5}}}]})");
+	CHECK(pp_allof_unsat && exact_match(pp_allof_unsat, R"({"ok":1})") &&
+		      !full_match(pp_allof_unsat, R"({"x_a":7})"),
+	      "allOf-merged unsatisfiable patternProperties schema forbids matching keys");
+
+	CHECK(schema_grammar(R"({"type":"object","properties":{"a":{"type":"integer"}},"if":{"properties":{"a":{"const":1}}},"then":{"properties":{"x":{"type":"string","minLength":-1}}}})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "malformed then schema still returns -EINVAL");
+
+	/* 3. compile_if_then_else merged key-allowance + non-object outer types. */
+	auto ite_then_decl = schema_grammar(R"({"type":"object","properties":{"x":{"type":"integer"}},"if":{"properties":{"kind":{"const":"a"}}},"then":{"properties":{"kind":{"type":"string"},"y":{"type":"integer"}},"required":["y"]},"else":{"properties":{"kind":{"type":"string"}},"required":["x"]}})");
+	CHECK(ite_then_decl && exact_match(ite_then_decl, R"({"kind":"a","y":1})") &&
+		      exact_match(ite_then_decl, R"({"y":1})") &&
+		      exact_match(ite_then_decl, R"({"x":2,"kind":"b"})") &&
+		      !full_match(ite_then_decl, R"({"x":2})") &&
+		      !full_match(ite_then_decl, R"({"kind":"b","y":1})"),
+	      "if/then where then declares discriminator key enforces discriminator const");
+
+	auto ite_then_req = schema_grammar(R"({"type":"object","properties":{"x":{"type":"integer"}},"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{"properties":{"kind":{"type":"string"},"y":{"type":"integer"}},"required":["y"]},"else":{"required":["x"]}})");
+	CHECK(ite_then_req && exact_match(ite_then_req, R"({"kind":"a","y":1})") &&
+		      exact_match(ite_then_req, R"({"x":2})") &&
+		      !full_match(ite_then_req, R"({"kind":"b","y":1})"),
+	      "if/then with required discriminator declared in then preserves Branch 1");
+
+	auto ite_outer_null = schema_grammar(R"({"type":["object","null"],"properties":{"kind":{"type":"string"},"x":{"type":"integer"}},"if":{"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{"required":["x"]},"else":{}})");
+	CHECK(ite_outer_null && exact_match(ite_outer_null, R"(null)") &&
+		      exact_match(ite_outer_null, R"({"kind":"a","x":1})") &&
+		      !full_match(ite_outer_null, R"({"kind":"a"})"),
+	      "if/then/else preserves non-object outer type null");
+
+	auto ite_outer_str = schema_grammar(R"({"type":["object","string"],"properties":{"kind":{"type":"string"},"x":{"type":"integer"}},"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{"type":"object","required":["x"]},"else":{"type":"object"}})");
+	CHECK(ite_outer_str && !full_match(ite_outer_str, R"("hi")") &&
+		      exact_match(ite_outer_str, R"({"kind":"a","x":1})"),
+	      "non-object outer type pairs with then when if lacks type:object");
+
+	/* 4. Case 5 empty required: [] and const+enum+nullable. */
+	auto case5_empty_req = schema_grammar(R"({"type":"array","items":{"type":"object","properties":{"k":{"type":"string"}}},"contains":{"type":"object","properties":{"k":{"const":"a"}},"required":[]},"maxContains":1})");
+	CHECK(case5_empty_req && exact_match(case5_empty_req, R"([{"k":"a"},{"k":"b"}])") &&
+		      !full_match(case5_empty_req, R"([{"k":"a"},{}])"),
+	      "Case 5 empty required:[] treats missing dk as matching contains");
+
+	auto case5_nullable = schema_grammar(R"({"type":"array","items":{"type":"object","properties":{"k":{"type":["string","null"]}}},"contains":{"type":"object","properties":{"k":{"const":"a","nullable":true}},"required":["k"]},"maxContains":1})");
+	CHECK(case5_nullable && exact_match(case5_nullable, R"([{"k":"a"},{"k":"b"}])") &&
+		      !full_match(case5_nullable, R"([{"k":"a"},{"k":null}])"),
+	      "Case 5 nullable:true excludes null from non-matching complement");
+
+	auto case5_both = schema_grammar(R"({"type":"array","items":{"type":"object","properties":{"k":{"type":"string"}}},"contains":{"type":"object","properties":{"k":{"const":"a","enum":["a","b"]}},"required":["k"]},"maxContains":1})");
+	CHECK(case5_both && exact_match(case5_both, R"([{"k":"a"},{"k":"b"}])") &&
+		      !full_match(case5_both, R"([{"k":"a"},{"k":"a"}])"),
+	      "Case 5 intersects const with enum");
+
+	/* 5. merge_all_of implicit minContains=1 and orphan keywords. */
+	auto mc_impl = schema_grammar(R"({"allOf":[{"type":"array","contains":{"const":1}},{"type":"array","contains":{"const":1},"minContains":0}]})");
+	CHECK(mc_impl && exact_match(mc_impl, R"([1])") && !full_match(mc_impl, R"([])"),
+	      "allOf preserves implicit minContains=1 against minContains=0");
+
+	auto mc_orphan = schema_grammar(R"({"allOf":[{"type":"array","contains":{"const":1}},{"minContains":0,"maxContains":0}]})");
+	CHECK(mc_orphan && exact_match(mc_orphan, R"([1,1])") && !full_match(mc_orphan, R"([])"),
+	      "allOf ignores orphan minContains/maxContains without contains");
+
+	auto ite_orphan_then = schema_grammar(R"({"allOf":[{"type":"object","properties":{"a":{"type":"integer"}}},{"then":{"required":["a"]}}]})");
+	CHECK(ite_orphan_then && exact_match(ite_orphan_then, R"({})"),
+	      "allOf ignores orphan then without if");
+
+	auto ite_orphan_else = schema_grammar(R"({"allOf":[{"type":"object","properties":{"a":{"type":"integer"}},"if":{"properties":{"a":{"const":1}}},"then":{}},{"else":{"required":["a"]}}]})");
+	CHECK(ite_orphan_else && exact_match(ite_orphan_else, R"({})"),
+	      "allOf ignores orphan else without if");
+
+	/* 6. $ref / allOf / if inside propertyNames. */
+	auto pn_ref = schema_grammar(R"({"$defs":{"KeyPat":{"pattern":"^[a-z]{2}$"}},"type":"object","propertyNames":{"anyOf":[{"$ref":"#/$defs/KeyPat"}]},"additionalProperties":{"type":"integer"}})");
+	CHECK(pn_ref && exact_match(pn_ref, R"({"ab":1})") && !full_match(pn_ref, R"({"abc":1})"),
+	      "propertyNames resolves $ref inside anyOf");
+
+	auto pn_allof = schema_grammar(R"({"type":"object","propertyNames":{"anyOf":[{"allOf":[{"pattern":"^a"},{"maxLength":3}]}]},"additionalProperties":{"type":"integer"}})");
+	CHECK(pn_allof && exact_match(pn_allof, R"({"ab":1})") && !full_match(pn_allof, R"({"ba":1})") &&
+		      !full_match(pn_allof, R"({"abcd":1})"),
+	      "propertyNames merges allOf inside anyOf");
+
+	CHECK(schema_grammar(R"({"type":"object","propertyNames":{"type":"string","if":{"const":"a"},"then":{"minLength":1},"else":{"maxLength":2}}})", &rc) == nullptr &&
+		      rc == -ENOTSUP,
+	      "propertyNames with if/then/else returns -ENOTSUP");
+
+	CHECK(schema_grammar(R"({"type":"object","propertyNames":{"properties":{"a":{"type":"string"}}}})", &rc) == nullptr &&
+		      rc == -ENOTSUP,
+	      "propertyNames with non-string structural assertion returns -ENOTSUP");
+
+
+	/* 7. Cyclic $ref through anyOf in string sub-schema DFA returns -EINVAL cleanly. */
+	CHECK(schema_grammar(R"({"$defs":{"S":{"anyOf":[{"$ref":"#/$defs/S"},{"const":"a"}]}},"type":"object","propertyNames":{"$ref":"#/$defs/S"}})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "cyclic $ref through anyOf in propertyNames returns -EINVAL without stack overflow");
+	CHECK(schema_grammar(R"({"$defs":{"S":{"anyOf":[{"$ref":"#/$defs/S"},{"const":"a"}]}},"type":"array","items":{"type":"string"},"contains":{"$ref":"#/$defs/S"},"maxContains":0})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "cyclic $ref through anyOf in negated string contains returns -EINVAL");
+
+	/* 8. Qwen XML stream parser merges allOf and $ref-with-siblings consistently with grammar. */
+	{
+		std::vector<ToolFunction> xtools;
+		std::string xerr;
+		CHECK(parse_tools(parse_or_die(R"([
+			{"type":"function","function":{"name":"order","parameters":{
+				"$defs":{"Flag":{"type":"boolean"},"Mode":{"enum":["auto",1]}},
+				"allOf":[
+					{"type":"object","properties":{
+						"qty":{"type":"integer"},
+						"flag":{"$ref":"#/$defs/Flag","description":"flag"},
+						"tags":{"type":"array","items":{"type":"string"}},
+						"meta":{"type":"object","properties":{"note":{"type":"string"}}},
+						"mode":{"allOf":[{"enum":["auto",1]},{"nullable":false}]},
+						"mode_ref":{"$ref":"#/$defs/Mode","nullable":false},
+						"fixed":{"allOf":[{"const":2},{"type":"integer"}]}
+					}},
+					{"required":["qty","flag","tags","meta","mode","mode_ref","fixed"]}
+				]
+			}}}
+		])"), xtools, &xerr) == 0, xerr);
+
+		ToolGrammarSpec xspec;
+		xspec.fmt          = ToolCallFormat::QwenXml;
+		xspec.tools        = &xtools;
+		xspec.choice.mode  = ToolChoiceMode::Required;
+		Grammar xg;
+		CHECK(build_tool_call_grammar(xspec, xg, &xerr) == 0, xerr);
+
+		const std::string xml_call =
+			"<tool_call>\n<function=order>\n"
+			"<parameter=qty>\n4\n</parameter>\n"
+			"<parameter=flag>\ntrue\n</parameter>\n"
+			"<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n"
+			"<parameter=meta>\n{\"note\":\"keep </parameter> inside\"}\n</parameter>\n"
+			"<parameter=mode>\n1\n</parameter>\n"
+			"<parameter=mode_ref>\nauto\n</parameter>\n"
+			"<parameter=fixed>\n2\n</parameter>\n"
+			"</function>\n</tool_call>";
+		auto xg_ptr = std::make_shared<const Grammar>(std::move(xg));
+		CHECK(exact_match(xg_ptr, xml_call), "Qwen XML grammar accepts allOf/$ref-with-siblings call");
+
+		for (size_t chunk : {1u, 3u, 1000u}) {
+			for (bool wf : {false, true}) {
+				ToolCallStreamParser xp(ToolCallFormat::QwenXml, &xtools);
+				xp.set_well_formed(wf);
+				ParseOut xo;
+				for (size_t i = 0; i < xml_call.size(); i += chunk)
+					xp.feed(std::string_view(xml_call).substr(i, chunk), xo.content, xo.calls);
+				xp.finish(xo.content, xo.calls);
+				CHECK(xo.content.empty() && xo.calls.size() == 1u &&
+					      xo.calls[0].name == "order" &&
+					      xo.calls[0].arguments ==
+						      R"({"qty":4,"flag":true,"tags":["a","b"],"meta":{"note":"keep </parameter> inside"},"mode":1,"mode_ref":"auto","fixed":2})",
+				      "Qwen XML stream parser merges allOf and $ref siblings (chunk=" +
+					      std::to_string(chunk) + ", wf=" + std::to_string(wf) + ")");
+			}
+		}
+	}
+
+	/* 9. Synthesized overlays preserve implicitly open object semantics. */
+	auto open_req_ite = schema_grammar(R"({"type":"object","if":{"required":["a"]},"then":{"minProperties":2},"else":{"maxProperties":1}})");
+	CHECK(open_req_ite && exact_match(open_req_ite, R"({"a":1,"b":2})") &&
+		      exact_match(open_req_ite, R"({"b":1})") &&
+		      exact_match(open_req_ite, R"({})") &&
+		      !full_match(open_req_ite, R"({"a":1})") &&
+		      !full_match(open_req_ite, R"({"b":1,"c":2})"),
+	      "if/required then/else preserves open object semantics for extra keys");
+
+	auto open_prop_ite = schema_grammar(R"({"type":"object","if":{"properties":{"kind":{"const":"a"}}},"then":{},"else":{}})");
+	CHECK(open_prop_ite && exact_match(open_prop_ite, R"({"kind":"a","x":1})") &&
+		      exact_match(open_prop_ite, R"({"kind":"b","x":1})") &&
+		      exact_match(open_prop_ite, R"({"x":1})"),
+	      "if/properties then/else preserves open object semantics");
+
+	auto closed_prop_ite = schema_grammar(R"({"type":"object","properties":{"kind":{"type":"string"}},"additionalProperties":false,"if":{"properties":{"kind":{"const":"a"}}},"then":{},"else":{}})");
+	CHECK(closed_prop_ite && exact_match(closed_prop_ite, R"({"kind":"a"})") &&
+		      exact_match(closed_prop_ite, R"({"kind":"b"})") &&
+		      !full_match(closed_prop_ite, R"({"kind":"b","x":1})"),
+	      "if/properties with explicit additionalProperties:false stays closed");
+
+	auto open_case5 = schema_grammar(R"({"type":"array","contains":{"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"]},"minContains":0,"maxContains":0})");
+	CHECK(open_case5 && exact_match(open_case5, R"([])") &&
+		      exact_match(open_case5, R"([{"x":1}])") &&
+		      exact_match(open_case5, R"([{"kind":"b"}])") &&
+		      exact_match(open_case5, R"([{"kind":"b","x":1}])") &&
+		      !full_match(open_case5, R"([{"kind":"a"}])") &&
+		      !full_match(open_case5, R"([{"kind":"a","x":1}])"),
+	      "Case 5 negated contains preserves open object semantics");
+
+	/* 10. maxProperties < minProperties as unsat and transactional per-type pruning in compile_inner. */
+	auto ite_max_lt_min = schema_grammar(R"({"type":"object","if":{"required":["a"]},"then":{"minProperties":2,"maxProperties":1},"else":{"maxProperties":1}})");
+	CHECK(ite_max_lt_min && exact_match(ite_max_lt_min, R"({})") &&
+		      exact_match(ite_max_lt_min, R"({"b":1})") &&
+		      !full_match(ite_max_lt_min, R"({"a":1})") &&
+		      !full_match(ite_max_lt_min, R"({"a":1,"b":2})"),
+	      "maxProperties < minProperties in synthesized conditional branch prunes cleanly");
+
+	auto multi_nonobj_prune = schema_grammar(R"({"type":["object","string","integer"],"maximum":5,"properties":{"kind":{"type":"string"}},"if":{"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{},"else":{"minimum":10}})");
+	CHECK(multi_nonobj_prune && exact_match(multi_nonobj_prune, R"("hello")") &&
+		      exact_match(multi_nonobj_prune, R"({"kind":"a"})") &&
+		      !full_match(multi_nonobj_prune, R"(3)") &&
+		      !full_match(multi_nonobj_prune, R"(12)") &&
+		      exact_match(multi_nonobj_prune, R"({"kind":"b"})"),
+	      "multi-type non-object branch prunes unsatisfiable integer without dropping string");
+
+	auto multi_null_int = schema_grammar(R"({"type":["null","integer"],"minimum":10,"maximum":5})");
+	CHECK(multi_null_int && exact_match(multi_null_int, R"(null)") && !full_match(multi_null_int, R"(7)"),
+	      "multi-type schema prunes unsatisfiable integer while keeping null");
+
+	/* 11. Unsatisfiable if.properties.kind without required routes absent-key and non-objects to then. */
+	auto unsat_disc_opt = schema_grammar(R"({"type":"object","properties":{"x":{"type":"integer"}},"if":{"properties":{"kind":{"const":"a","type":"integer"}}},"then":{"required":["x"]},"else":{"properties":{"kind":{"type":"string"}},"required":["kind"]}})");
+	CHECK(unsat_disc_opt && exact_match(unsat_disc_opt, R"({"x":1})") &&
+		      exact_match(unsat_disc_opt, R"({"kind":"b"})") &&
+		      !full_match(unsat_disc_opt, R"({})"),
+	      "unsatisfiable optional discriminator property routes omitting object to then");
+
+	auto unsat_disc_nonobj = schema_grammar(R"({"type":["object","null"],"if":{"properties":{"kind":{"allOf":[{"const":"a"},{"type":"integer"}]}},"required":["kind"]},"then":{"type":"null"},"else":{"type":"object"}})");
+	CHECK(unsat_disc_nonobj && exact_match(unsat_disc_nonobj, R"(null)") &&
+		      exact_match(unsat_disc_nonobj, R"({})") &&
+		      exact_match(unsat_disc_nonobj, R"({"kind":1})"),
+	      "unsatisfiable discriminator property without type:object routes non-object to then");
+
+	std::printf("[PASS] schema_complement_and_xml_hardening\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2066,6 +3275,16 @@ int main()
 	test_tool_chat_templates();
 	test_chat_template_review_fixes();
 	test_chat_template_token_merging();
+	test_regex_patterns();
+	test_fractional_number_bounds();
+	test_multiple_of();
+	test_regex_numeric_token_mask_fuzz();
+	test_object_structural_keywords();
+	test_array_contains();
+	test_if_then_else();
+	test_tool_call_schema_expansion();
+	test_schema_expansion_token_mask_fuzz();
+	test_schema_complement_and_xml_hardening();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);
