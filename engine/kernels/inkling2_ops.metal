@@ -63,6 +63,22 @@ kernel void ink2_copy_f32(device const float *src [[buffer(0)]],
 	dst[gid] = src[gid];
 }
 
+/*
+ * ink2_copy_bank: coalesced copy of n_blocks strided [count] slices in one dispatch.
+ *   Grid: (count, n_blocks, 1) threads; dst[b * dst_stride + i] = src[b * src_stride + i].
+ */
+kernel void ink2_copy_bank(device const float          *src [[buffer(0)]],
+			   device float                *dst [[buffer(1)]],
+			   constant Ink2CopyBankParams &p   [[buffer(2)]],
+			   uint2 gid                        [[thread_position_in_grid]])
+{
+	const uint i = gid.x;
+	const uint b = gid.y;
+	if (i >= p.count || b >= p.n_blocks)
+		return;
+	dst[ulong(b) * p.dst_stride + ulong(i)] = src[ulong(b) * p.src_stride + ulong(i)];
+}
+
 /* -------------------------------------------------------------------------- */
 /* ink2_mix                                                                   */
 /*   Grid: (nq, n) threadgroups, INK2_MIX_THREADS threads.                    */
@@ -314,6 +330,66 @@ inline void ink2_l2_clip(device float *x, device const float *scale, uint len, f
 		x[i] = x[i] * f * tau;
 }
 
+inline void ink2_qkrv_prep_token(device float       *q,
+				 device const float *q_clip,
+				 device float       *rel,
+				 device const float *rel_clip,
+				 device float       *k,
+				 device float       *v,
+				 device half        *dst_k,
+				 device half        *dst_v,
+				 uint                abs_pos,
+				 uint                H,
+				 uint                Hkv,
+				 uint                hd,
+				 uint                R,
+				 uint                log_floor,
+				 uint                use_tau,
+				 float               alpha,
+				 float               qk_clip,
+				 float               rel_clip_thr,
+				 float               rms_eps,
+				 uint                sg,
+				 uint                lane,
+				 uint                n_sg)
+{
+	float tau = 1.0f;
+	if (use_tau != 0u)
+		tau = 1.0f + alpha * precise::log(max(1.0f, float(abs_pos + 1u) / float(log_floor)));
+
+	const uint total = 2u * H + 2u * Hkv;
+	for (uint vec = sg; vec < total; vec += n_sg) {
+		if (vec < H) {
+			ink2_l2_clip(q + ulong(vec) * hd, q_clip + ulong(vec) * hd, hd, qk_clip, tau, lane);
+		} else if (vec < 2u * H) {
+			const uint h = vec - H;
+			ink2_l2_clip(rel + ulong(h) * R, rel_clip + ulong(h) * R, R, rel_clip_thr, tau, lane);
+		} else if (vec < 2u * H + Hkv) {
+			const uint h = vec - 2u * H;
+			device float *x = k + ulong(h) * hd;
+			device half *dst = dst_k + ulong(h) * hd;
+			float ss = 0.0f;
+			for (uint i = lane; i < hd; i += 32u)
+				ss = fma(x[i], x[i], ss);
+			ss = simd_sum(ss);
+			const float f = qk_clip / max(precise::sqrt(ss), qk_clip);
+			for (uint i = lane; i < hd; i += 32u)
+				dst[i] = half(x[i] * f);
+		} else {
+			const uint h = vec - 2u * H - Hkv;
+			device float *x = v + ulong(h) * hd;
+			device half *dst = dst_v + ulong(h) * hd;
+			float ss = 0.0f;
+			for (uint i = lane; i < hd; i += 32u)
+				ss = fma(x[i], x[i], ss);
+			ss = simd_sum(ss);
+			const float s = 1.0f / precise::sqrt(ss / float(hd) + rms_eps);
+			for (uint i = lane; i < hd; i += 32u)
+				dst[i] = half(x[i] * s);
+		}
+	}
+}
+
 kernel void ink2_qkrv_prep(device float       *q      [[buffer(0)]],
 			   device const float *q_clip [[buffer(1)]],
 			   device float       *rel    [[buffer(2)]],
@@ -330,42 +406,39 @@ kernel void ink2_qkrv_prep(device float       *q      [[buffer(0)]],
 {
 	if (t >= p.n)
 		return;
-	float tau = 1.0f;
-	if (p.use_tau != 0u)
-		tau = 1.0f + p.alpha * precise::log(max(1.0f, float(p.pos + t + 1u) / float(p.log_floor)));
-
 	const uint H = p.H, Hkv = p.Hkv, hd = p.hd, R = p.R;
-	const uint total = 2u * H + 2u * Hkv;
-	for (uint vec = sg; vec < total; vec += n_sg) {
-		if (vec < H) {
-			ink2_l2_clip(q + (ulong(t) * H + vec) * hd, q_clip + ulong(vec) * hd, hd, p.qk_clip, tau, lane);
-		} else if (vec < 2u * H) {
-			const uint h = vec - H;
-			ink2_l2_clip(rel + (ulong(t) * H + h) * R, rel_clip + ulong(h) * R, R, p.rel_clip, tau, lane);
-		} else if (vec < 2u * H + Hkv) {
-			const uint h = vec - 2u * H;
-			device float *x = k + (ulong(t) * Hkv + h) * hd;
-			device half *dst = kc + (ulong(t) * Hkv + h) * hd;
-			float ss = 0.0f;
-			for (uint i = lane; i < hd; i += 32u)
-				ss = fma(x[i], x[i], ss);
-			ss = simd_sum(ss);
-			const float f = p.qk_clip / max(precise::sqrt(ss), p.qk_clip);
-			for (uint i = lane; i < hd; i += 32u)
-				dst[i] = half(x[i] * f);
-		} else {
-			const uint h = vec - 2u * H - Hkv;
-			device float *x = v + (ulong(t) * Hkv + h) * hd;
-			device half *dst = vc + (ulong(t) * Hkv + h) * hd;
-			float ss = 0.0f;
-			for (uint i = lane; i < hd; i += 32u)
-				ss = fma(x[i], x[i], ss);
-			ss = simd_sum(ss);
-			const float s = 1.0f / precise::sqrt(ss / float(hd) + p.rms_eps);
-			for (uint i = lane; i < hd; i += 32u)
-				dst[i] = half(x[i] * s);
-		}
-	}
+	const ulong kvd = ulong(Hkv) * ulong(hd);
+	ink2_qkrv_prep_token(q + ulong(t) * ulong(H) * ulong(hd), q_clip,
+			     rel + ulong(t) * ulong(H) * ulong(R), rel_clip,
+			     k + ulong(t) * kvd, v + ulong(t) * kvd,
+			     kc + ulong(t) * kvd, vc + ulong(t) * kvd,
+			     p.pos + t, H, Hkv, hd, R, p.log_floor, p.use_tau,
+			     p.alpha, p.qk_clip, p.rel_clip, p.rms_eps, sg, lane, n_sg);
+}
+
+/*
+ * ink2_qkrv_kv_commit: single-token decode (n == 1) fused Q/K/R/V prep + KV ring write.
+ * Writes the prepared F16 K/V directly to kcache/vcache row (pos % rows), eliminating
+ * both the temporary kc/vc write and the subsequent ink2_kv_commit launch.
+ */
+kernel void ink2_qkrv_kv_commit(device float                  *q        [[buffer(0)]],
+				device const float            *q_clip   [[buffer(1)]],
+				device float                  *rel      [[buffer(2)]],
+				device const float            *rel_clip [[buffer(3)]],
+				device float                  *k        [[buffer(4)]],
+				device float                  *v        [[buffer(5)]],
+				device half                   *kcache   [[buffer(6)]],
+				device half                   *vcache   [[buffer(7)]],
+				constant Ink2PrepCommitParams &p        [[buffer(8)]],
+				uint sg                                 [[simdgroup_index_in_threadgroup]],
+				uint lane                               [[thread_index_in_simdgroup]],
+				uint n_sg                               [[simdgroups_per_threadgroup]])
+{
+	const ulong ring_off = ulong(p.pos % p.rows) * ulong(p.Hkv) * ulong(p.hd);
+	ink2_qkrv_prep_token(q, q_clip, rel, rel_clip, k, v,
+			     kcache + ring_off, vcache + ring_off,
+			     p.pos, p.H, p.Hkv, p.hd, p.R, p.log_floor, p.use_tau,
+			     p.alpha, p.qk_clip, p.rel_clip, p.rms_eps, sg, lane, n_sg);
 }
 
 /* -------------------------------------------------------------------------- */

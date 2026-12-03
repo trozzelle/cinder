@@ -246,4 +246,39 @@ inline void metal_mma_epilogue_swiglu_store(threadgroup float                   
 	metal_mma_write_tile(sh_C, Y, Y, 0u, m0, n0, M, R, tid);
 }
 
+/*
+ * Grouped-MoE gate/up epilogue with the Inkling 2 SiTU activation and per-expert
+ * output scale `es` applied to both gate and up accumulators in registers.
+ */
+inline void metal_mma_epilogue_situ_store(threadgroup float                    *sh_C,
+					  device float                         *Y,
+					  thread simdgroup_float8x8 (&acc_gate)[2][4],
+					  thread simdgroup_float8x8 (&acc_up)[2][4],
+					  float                                 es,
+					  float                                 beta,
+					  float                                 linear_beta,
+					  uint                                  m0,
+					  uint                                  n0,
+					  uint                                  M,
+					  uint                                  R,
+					  uint                                  sg_m,
+					  uint                                  sg_n,
+					  uint                                  tid)
+{
+	#pragma unroll
+	for (uint i = 0u; i < 2u; i++) {
+		#pragma unroll
+		for (uint j = 0u; j < 4u; j++) {
+			thread auto &g = acc_gate[i][j].thread_elements();
+			thread auto &u = acc_up[i][j].thread_elements();
+			g[0] = situ_f32(g[0] * es, u[0] * es, beta, linear_beta);
+			g[1] = situ_f32(g[1] * es, u[1] * es, beta, linear_beta);
+		}
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	metal_mma_stage_acc(sh_C, acc_gate, sg_m, sg_n);
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	metal_mma_write_tile(sh_C, Y, Y, 0u, m0, n0, M, R, tid);
+}
+
 #endif /* CINDER_ENGINE_METAL_MMA_METAL */
