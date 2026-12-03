@@ -5011,6 +5011,37 @@ void test_hip_exl3_registry()
 		CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, w_k128, nullptr, y_ptr) == 0);
 		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gemv_h8_mcg");
 
+		/* Dense single-pass fallback when base grid already fills >= 256 WGs (R=32768 -> gx=256, M=1) */
+		const HipWeight w_wide = exl3_test_weight(s_h8, 4096u, 32768u, 0x1000u);
+		cap.launches.clear();
+		CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, w_wide, nullptr, y_ptr) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gemv_h8_mcg");
+
+		/* Dense WMMA route still selected at n_tokens >= 8 even with Split-K scratch present */
+		cap.launches.clear();
+		CHECK(reg_sk.launch_matmul(lc, x_ptr, 8u, w_big, nullptr, y_ptr) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_wmma_h8_mcg");
+
+		/* Non-hot combo (halves=10, Inst3) launches generic matmul_exl3_gemv_splitk + reduce */
+		const Exl3Shape s_gen  = {10u, Exl3Codebook::Inst3, PlaneDtype::F32, PlaneDtype::F32};
+		const HipWeight w_gen  = exl3_test_weight(s_gen, 2048u, 256u, 0x1000u);
+		cap.sig  = kSigExl3SplitK;
+		cap.sig2 = kSigExl3SplitKReduce;
+		cap.launches.clear();
+		CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, w_gen, nullptr, y_ptr) == 0);
+		CHECK(cap.launches.size() == 2u && cap.launches[0].name == "matmul_exl3_gemv_splitk" &&
+		      cap.launches[0].gz == 8u && cap.launches[1].name == "matmul_exl3_splitk_reduce");
+
+		/* split_k clamps at K=256 (k_chunks=2 -> sk=2), K=384 (k_chunks=3 -> sk=3), and K=512 (k_chunks/2 -> sk=2) */
+		for (auto [k_dim, want_sk] : std::initializer_list<std::pair<uint32_t, unsigned int>>{
+			     {256u, 2u}, {384u, 3u}, {512u, 2u}}) {
+			const HipWeight wk = exl3_test_weight(s_gen, k_dim, 256u, 0x1000u);
+			cap.launches.clear();
+			CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, wk, nullptr, y_ptr) == 0);
+			CHECK(cap.launches.size() == 2u && cap.launches[0].name == "matmul_exl3_gemv_splitk" &&
+			      cap.launches[0].gz == want_sk && cap.launches[1].args[9] == want_sk);
+		}
+
 		/* top_k-parallel + Split-K MoE down: d_model=2048 (16 blocks), d_ff=1024 (8 chunks), top_k=8, M=1 ->
 		 * total_slots=8, base_wgs=128, split_k=2 -> 256 WGs; hot h5_mul1 */
 		const Exl3Shape       s_h5  = {5u, Exl3Codebook::Mul1, PlaneDtype::BF16, PlaneDtype::F16};
@@ -5046,9 +5077,29 @@ void test_hip_exl3_registry()
 			CHECK(p2.args == want_p2);
 		}
 
-		/* MoE down single-pass fallback when top_k == 1 */
+		/* MoE two-pass with split_k == 1 (gz == 1): d_model=4096 (32 blocks) x top_k=8 -> 256 WGs */
+		const HipExpertWeight d_moe_w = exl3_test_expert(s_h5, 1024u, 4096u, 4u, 0x4000u);
+		cap.launches.clear();
+		CHECK(reg_sk.launch_moe_down(lc, act, d_moe_w, ids, wts, out, 1u, 4096u, 1024u, 8u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 2u && cap.launches[0].name == "moe_down_exl3_partial_h5_mul1" &&
+		      cap.launches[0].gx == 32u && cap.launches[0].gy == 8u && cap.launches[0].gz == 1u &&
+		      cap.launches[1].name == "moe_down_exl3_reduce" && cap.launches[1].args[12] == 1u);
+
+		/* Non-hot MoE down launches generic moe_down_exl3_partial + moe_down_exl3_reduce */
+		const HipExpertWeight d_gen = exl3_test_expert(s_gen, 1024u, 2048u, 4u, 0x4000u);
+		cap.launches.clear();
+		CHECK(reg_sk.launch_moe_down(lc, act, d_gen, ids, wts, out, 1u, 2048u, 1024u, 8u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 2u && cap.launches[0].name == "moe_down_exl3_partial" &&
+		      cap.launches[1].name == "moe_down_exl3_reduce");
+
+		/* MoE down single-pass fallback when per_split exceeds 4 MiB scratch (129 * 4 * 2048 * 4 > 4 MiB) */
 		cap.sig  = kSigExl3Down;
 		cap.sig2 = nullptr;
+		cap.launches.clear();
+		CHECK(reg_sk.launch_moe_down(lc, act, d_moe, ids, wts, out, 129u, 2048u, 1024u, 4u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_exl3");
+
+		/* MoE down single-pass fallback when top_k == 1 */
 		cap.launches.clear();
 		CHECK(reg_sk.launch_moe_down(lc, act, d_moe, ids, wts, out, 1u, 2048u, 1024u, 1u, 0u, 4u) == 0);
 		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_exl3");
@@ -5057,7 +5108,16 @@ void test_hip_exl3_registry()
 		reg_sk.reset();
 		CHECK(fctx.allocs == 1 && fctx.frees == 1);
 
-		/* OOM during optional scratch pre-alloc degrades gracefully to single-pass GEMV with zero leaks */
+		/* Symbol-load failure sweep with dev_ops allocates nothing when any EXL3 symbol fails */
+		for (int slot = 0; slot < 30; slot++) {
+			Exl3HipState bad_st{};
+			MockLoader   fl;
+			fl.fail_at = slot;
+			CHECK(exl3_hip_ops().load_functions(&bad_st, &fl, mock_get_fn, &dops) == -ENOENT);
+			CHECK(fctx.allocs == 1 && fctx.frees == 1 && bad_st.scratch_dev == nullptr);
+		}
+
+		/* OOM during optional scratch pre-alloc degrades gracefully to single-pass dense & MoE with zero leaks */
 		fctx.fail_alloc = true;
 		MockLoader loom;
 		CHECK(reg_sk.load_functions(&loom, mock_get_fn, &dops) == 0);
@@ -5067,6 +5127,10 @@ void test_hip_exl3_registry()
 		cap.launches.clear();
 		CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, w_big, nullptr, y_ptr) == 0);
 		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gemv_h8_mcg");
+		cap.sig = kSigExl3Down;
+		cap.launches.clear();
+		CHECK(reg_sk.launch_moe_down(lc, act, d_moe, ids, wts, out, 1u, 2048u, 1024u, 8u, 0u, 4u) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "moe_down_weighted_reduce_exl3");
 		reg_sk.reset();
 		CHECK(fctx.allocs == 1 && fctx.frees == 1);
 	}
@@ -6211,18 +6275,15 @@ void run_tests(const std::string &mock_lib_path)
 
 	/* 11. Stage 2b.3b multi-slot state, batched decode, upload_batch_meta caching/partial-fail, & slot snapshots */
 	{
-		/* 11a. init() OOM on batch_slots_buf_ (2nd alloc) and batch_positions_buf_ (3rd alloc) */
-		reset_state();
-		get_state()->fail_malloc_after = 1;
-		CHECK(create_hip_backend(mock_lib_path, elf_hsaco.path) == nullptr);
-		CHECK(get_state()->active_allocs == 0);
-
-		reset_state();
-		get_state()->fail_malloc_after = 2;
-		CHECK(create_hip_backend(mock_lib_path, elf_hsaco.path) == nullptr);
-		CHECK(get_state()->active_allocs == 0);
+		/* 11a. init() OOM on dummy_buf_ (alloc #1, after EXL3 optional scratch #0),
+		 *      batch_slots_buf_ (alloc #2), and batch_positions_buf_ (alloc #3) */
+		for (int fail_idx : {1, 2, 3}) {
+			reset_state();
+			get_state()->fail_malloc_after = fail_idx;
+			CHECK(create_hip_backend(mock_lib_path, elf_hsaco.path) == nullptr);
+			CHECK(get_state()->active_allocs == 0);
+		}
 		get_state()->fail_malloc_after = -1;
-
 		/* 11b. Qwen3.5 hybrid (LinearAttention + FullAttention): alloc_state_slots, batch_meta, snapshots */
 		TempFile q35_tf;
 		write_minimal_qwen35_gguf(q35_tf);
