@@ -49,7 +49,6 @@ inline void exl3_mpp_gemm_block128(thread const Exl3Operand &op,
 				   uint                      has_bias,
 				   uint                      epi_mode,
 				   threadgroup float        *sh_mem,
-				   uint                      tid,
 				   uint                      sg,
 				   uint                      lane)
 {
@@ -77,6 +76,7 @@ inline void exl3_mpp_gemm_block128(thread const Exl3Operand &op,
 	}
 
 	const uint nt0 = (op.col_off + n0) >> 4;
+	const Exl3LaneDesc lane_desc = exl3_make_lane_desc(op.halves, lane);
 	for (uint k0 = 0u; k0 < K; k0 += 128u) {
 		float s[4];
 		exl3_load_suh4(op.suh, op.suh_dtype, k0, lane, s);
@@ -86,12 +86,12 @@ inline void exl3_mpp_gemm_block128(thread const Exl3Operand &op,
 			const uint kt = (k0 >> 4) + 2u * ks;
 			tile_t tA(sh_X + ks * EXL3_MPP_A_TILE, extents<int32_t, 32, 64>());
 			exl3_decode_tile_strip_64<MPP_LD>(sh_B, op.trellis, kt, nt0, op.n_tiles_total,
-							  op.halves, op.codebook, tid);
+							  op.halves, op.codebook, lane_desc, sg, lane);
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			mm.run(tA, tB, cT_L);
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			exl3_decode_tile_strip_64<MPP_LD>(sh_B, op.trellis, kt, nt0 + 4u, op.n_tiles_total,
-							  op.halves, op.codebook, tid);
+							  op.halves, op.codebook, lane_desc, sg, lane);
 			threadgroup_barrier(mem_flags::mem_threadgroup);
 			mm.run(tA, tB, cT_R);
 			threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -136,7 +136,6 @@ kernel void matmul_exl3_mpp(device const float            *X       [[buffer(0)]]
 			    device float                  *Y       [[buffer(5)]],
 			    constant MetalExl3MatmulParams &p      [[buffer(6)]],
 			    uint2 tgid                             [[threadgroup_position_in_grid]],
-			    uint  tid                              [[thread_index_in_threadgroup]],
 			    uint  sg                               [[simdgroup_index_in_threadgroup]],
 			    uint  lane                             [[thread_index_in_simdgroup]])
 {
@@ -146,10 +145,12 @@ kernel void matmul_exl3_mpp(device const float            *X       [[buffer(0)]]
 	if (n0 >= p.N_pad || m0 >= p.n_tokens)
 		return;
 	const Exl3Operand op = exl3_make_operand(trellis, suh, svh, 0ul, 0ul, 0ul,
-						 p.suh_dtype, p.svh_dtype, p.halves, p.codebook,
+						 p.suh_dtype, p.svh_dtype,
+						 exl3_resolve_halves(p.halves),
+						 exl3_resolve_codebook(p.codebook),
 						 p.N_pad >> 4, 0u);
 	exl3_mpp_gemm_block128(op, X, m0, p.n_tokens, p.K, n0, p.R, Y, bias, p.has_bias,
-			       EXL3_EPI_STORE, (threadgroup float *)sh_mem4, tid, sg, lane);
+			       EXL3_EPI_STORE, (threadgroup float *)sh_mem4, sg, lane);
 }
 
 /*
@@ -170,7 +171,6 @@ kernel void moe_grouped_gate_up_swiglu_exl3_mpp(
 		device float                      *sorted_act [[buffer(8)]],
 		constant MetalExl3MoeGroupedParams &p         [[buffer(9)]],
 		uint2 tgid                                     [[threadgroup_position_in_grid]],
-		uint  tid                                      [[thread_index_in_threadgroup]],
 		uint  sg                                       [[simdgroup_index_in_threadgroup]],
 		uint  lane                                     [[thread_index_in_simdgroup]])
 {
@@ -188,20 +188,22 @@ kernel void moe_grouped_gate_up_swiglu_exl3_mpp(
 	const Exl3Operand g = exl3_make_operand(gate_trel, gate_suh, gate_svh,
 						le * p.gate_trel_stride, le * p.gate_suh_stride,
 						le * p.gate_svh_stride, p.gate_suh_dtype, p.gate_svh_dtype,
-						p.gate_halves, p.gate_codebook, ntn, 0u);
+						exl3_resolve_halves(p.gate_halves),
+						exl3_resolve_codebook(p.gate_codebook), ntn, 0u);
 	const Exl3Operand u = exl3_make_operand(up_trel, up_suh, up_svh,
 						le * p.up_trel_stride, le * p.up_suh_stride,
 						le * p.up_svh_stride, p.up_suh_dtype, p.up_svh_dtype,
-						p.up_halves, p.up_codebook, ntn, col_off);
+						exl3_resolve_halves(p.up_halves),
+						exl3_resolve_codebook(p.up_codebook), ntn, col_off);
 	device const float *Xt = sorted_x + ulong(td.m_start) * ulong(p.K);
 	device float       *Yt = sorted_act + ulong(td.m_start) * ulong(p.R);
 	threadgroup float  *sh_mem = (threadgroup float *)sh_mem4;
 
 	exl3_mpp_gemm_block128(g, Xt, 0u, td.m_len, p.K, n0, p.R, Yt, Yt, 0u, EXL3_EPI_STORE,
-			       sh_mem, tid, sg, lane);
+			       sh_mem, sg, lane);
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 	exl3_mpp_gemm_block128(u, Xt, 0u, td.m_len, p.K, n0, p.R, Yt, Yt, 0u, EXL3_EPI_SWIGLU,
-			       sh_mem, tid, sg, lane);
+			       sh_mem, sg, lane);
 }
 
 kernel void moe_grouped_down_exl3_mpp(
@@ -213,7 +215,6 @@ kernel void moe_grouped_down_exl3_mpp(
 		device float                      *sorted_out [[buffer(5)]],
 		constant MetalExl3MoeGroupedParams &p         [[buffer(6)]],
 		uint2 tgid                                     [[threadgroup_position_in_grid]],
-		uint  tid                                      [[thread_index_in_threadgroup]],
 		uint  sg                                       [[simdgroup_index_in_threadgroup]],
 		uint  lane                                     [[thread_index_in_simdgroup]])
 {
@@ -229,11 +230,12 @@ kernel void moe_grouped_down_exl3_mpp(
 	const Exl3Operand d = exl3_make_operand(down_trel, down_suh, down_svh,
 						le * p.gate_trel_stride, le * p.gate_suh_stride,
 						le * p.gate_svh_stride, p.gate_suh_dtype, p.gate_svh_dtype,
-						p.gate_halves, p.gate_codebook, p.N_pad >> 4, 0u);
+						exl3_resolve_halves(p.gate_halves),
+						exl3_resolve_codebook(p.gate_codebook), p.N_pad >> 4, 0u);
 	device const float *Xt = sorted_act + ulong(td.m_start) * ulong(p.K);
 	device float       *Yt = sorted_out + ulong(td.m_start) * ulong(p.R);
 	exl3_mpp_gemm_block128(d, Xt, 0u, td.m_len, p.K, n0, p.R, Yt, Yt, 0u, EXL3_EPI_STORE,
-			       (threadgroup float *)sh_mem4, tid, sg, lane);
+			       (threadgroup float *)sh_mem4, sg, lane);
 }
 
 #endif /* CINDER_ENGINE_METAL4_QUANT_EXL3_METAL */

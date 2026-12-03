@@ -86,6 +86,41 @@ int select_kernel_class(MatmulPath path, uint32_t n_tokens, bool have_mpp, Kerne
 	return 0;
 }
 
+/*
+ * Shape-aware dense matrix-core selector for MatmulPath::Auto (Stage 1A.5):
+ *   - Explicit Scalar / Wmma / Mpp retain the exact kWmmaMinTokens (8) contract so
+ *     Layer 2 exactness and A/B gates exercise every matrix-core path at M >= 8.
+ *   - Auto avoids under-occupied 64-column matrix-core grids at small (M, R) where
+ *     the 4-row-per-TG scalar GEMM saturates the GPU, and chooses 32-row MMA over
+ *     64-row MPP until MPP launches enough threadgroups (>= 256) with M > 64.
+ */
+int select_dense_kernel_class(MatmulPath path,
+			      uint32_t n_tokens,
+			      uint32_t R,
+			      uint32_t min_mc_small_r,
+			      uint32_t min_mc_large_r,
+			      bool have_mpp,
+			      KernelClass &out)
+{
+	if (path != MatmulPath::Auto)
+		return select_kernel_class(path, n_tokens, have_mpp, out);
+	const uint32_t col_tiles = (R + METAL_MATMUL_BN - 1u) / METAL_MATMUL_BN;
+	const uint32_t min_mc_m  = (col_tiles >= 128u) ? min_mc_large_r : min_mc_small_r;
+	if (n_tokens < min_mc_m) {
+		out = KernelClass::Scalar;
+		return 0;
+	}
+	if (!have_mpp) {
+		out = KernelClass::Mma;
+		return 0;
+	}
+	const uint32_t mpp_tgs = col_tiles * ((n_tokens + METAL_MATMUL_BM_MPP - 1u) / METAL_MATMUL_BM_MPP);
+	out = (n_tokens > METAL_MATMUL_BM_MPP && mpp_tgs >= 256u)
+		      ? KernelClass::Mpp
+		      : KernelClass::Mma;
+	return 0;
+}
+
 /* Matrix-core pipelines of one weight variant: dense matmul + grouped MoE gate/up + grouped MoE down. */
 struct MatrixCorePsoSet {
 	id<MTLComputePipelineState> matmul  = nil;
@@ -483,7 +518,10 @@ int ggml_encode_matmul(const void *raw,
 		if (matmul_path == MatmulPath::Mpp && !st->have_mpp)
 			return -ENOTSUP;
 	} else {
-		const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+		const int src = select_dense_kernel_class(matmul_path, n_tokens, w.R,
+							  /*min_mc_small_r=*/65u,
+							  /*min_mc_large_r=*/32u,
+							  st->have_mpp, cls);
 		if (src != 0)
 			return src;
 	}
@@ -1001,7 +1039,10 @@ int mlx_encode_matmul(const void *raw,
 	    !mlx_supports_weight(raw, w))
 		return -EINVAL;
 	KernelClass cls = KernelClass::Scalar;
-	const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+	const int src = select_dense_kernel_class(matmul_path, n_tokens, w.R,
+						  /*min_mc_small_r=*/48u,
+						  /*min_mc_large_r=*/16u,
+						  st->have_mpp, cls);
 	if (src != 0)
 		return src;
 
@@ -1833,7 +1874,10 @@ int fp8_encode_matmul(const void *raw,
 	    !fp8_supports_weight(raw, w))
 		return -EINVAL;
 	KernelClass cls = KernelClass::Scalar;
-	const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+	const int src = select_dense_kernel_class(matmul_path, n_tokens, w.R,
+						  /*min_mc_small_r=*/48u,
+						  /*min_mc_large_r=*/16u,
+						  st->have_mpp, cls);
 	if (src != 0)
 		return src;
 

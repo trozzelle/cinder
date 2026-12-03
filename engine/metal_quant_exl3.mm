@@ -8,11 +8,11 @@
  *   plane 2  svh      F16 / BF16 / F32 OutputVec [R]  or Tiled2D(128, 1) when N_pad > R
  *   format_flags = codebook | (half-bit ? 4 : 0), format_meta = {halves, N_pad}, group_size = 128
  *
- * Dispatch (all kernels run 128 threads per threadgroup, one 128-column Hadamard block per
- * threadgroup column; N_pad is always a multiple of 128):
- *   Scalar, or n_tokens < kWmmaMinTokens   matmul_exl3_gemv        grid (N_pad / 128, n_tokens)
- *   Wmma (Auto without Metal 4)            matmul_exl3_mma         grid (N_pad / 128, ceil(n / 32))
- *   Mpp  (Auto with Metal 4)               matmul_exl3_mpp         grid (N_pad / 128, ceil(n / 64))
+ * Dispatch (compute kernels run 128 threads / 4 simdgroups per 128-column Hadamard block;
+ * Split-K / top_k-parallel reduction kernels run 32 threads / 1 simdgroup with zero barriers):
+ *   Scalar / small-M Auto                  matmul_exl3_gemv or Split-K partial+reduce
+ *   Wmma / medium-M Auto                   matmul_exl3_mma         grid (N_pad / 128, ceil(n / 32))
+ *   Mpp  / large-M Auto (with Metal 4)     matmul_exl3_mpp         grid (N_pad / 128, ceil(n / 64))
  * Embedding lookup is not an EXL3 operation (embeddings stay GgmlBlock): encode_embed is
  * -ENOTSUP. The token-grouped MoE kernels consume the indirect dispatch records of
  * moe_group_tokens unchanged (see quant_exl3.metal for the 64 -> 128 column mapping).
@@ -25,13 +25,15 @@
 #include "kernels/metal_params.h"
 #include "quant_exl3.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <mutex>
 #include <type_traits>
-
 namespace cinder {
 namespace {
 
@@ -45,15 +47,38 @@ inline void release_pso(id<MTLComputePipelineState> &pso)
 
 id<MTLComputePipelineState> make_pso(id<MTLDevice> device,
 				     id<MTLLibrary> library,
-				     const char *fn_name)
+				     const char *fn_name,
+				     bool use_fc = false,
+				     uint32_t halves_fc = 0u,
+				     uint32_t codebook_fc = 0xFFFFFFFFu)
 {
 	NSString *name = [NSString stringWithUTF8String:fn_name];
-	id<MTLFunction> fn = [library newFunctionWithName:name];
-	if (fn == nil) {
-		std::fprintf(stderr, "MetalQuantRegistry: kernel function '%s' not found\n", fn_name);
-		return nil;
-	}
+	id<MTLFunction> fn = nil;
 	NSError *err = nil;
+	if (use_fc) {
+		MTLFunctionConstantValues *fcv = [[MTLFunctionConstantValues alloc] init];
+		if (halves_fc != 0u)
+			[fcv setConstantValue:&halves_fc type:MTLDataTypeUInt atIndex:0];
+		if (codebook_fc <= 2u)
+			[fcv setConstantValue:&codebook_fc type:MTLDataTypeUInt atIndex:1];
+		fn = [library newFunctionWithName:name constantValues:fcv error:&err];
+		[fcv release];
+		if (fn == nil) {
+			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
+						      : "unknown error";
+			std::fprintf(stderr,
+				     "MetalQuantRegistry: function '%s' (h=%u, cb=%u) failed: %s\n",
+				     fn_name, halves_fc, codebook_fc, desc);
+			return nil;
+		}
+	} else {
+		fn = [library newFunctionWithName:name];
+		if (fn == nil) {
+			std::fprintf(stderr, "MetalQuantRegistry: kernel function '%s' not found\n", fn_name);
+			return nil;
+		}
+	}
+	err = nil;
 	id<MTLComputePipelineState> pso =
 		[device newComputePipelineStateWithFunction:fn error:&err];
 	[fn release];
@@ -67,16 +92,23 @@ id<MTLComputePipelineState> make_pso(id<MTLDevice> device,
 
 /* Kernel family used for one dispatch (same selection contract as every other format). */
 enum class KernelClass {
-	Scalar, /* GEMV kernels */
+	Scalar, /* GEMV / Split-K GEMV kernels */
 	Mma,    /* Metal 3.1 simdgroup_matrix kernels, 32-token tiles */
 	Mpp,    /* Metal 4 MetalPerformancePrimitives matmul2d kernels, 64-token tiles */
 };
 
 /*
- * Scalar, or fewer than kWmmaMinTokens rows -> Scalar; Mpp -> Mpp (or -ENOTSUP without a
- * Metal 4 library); Auto -> Mpp when the Metal 4 library is loaded, else Mma; Wmma -> Mma.
+ * Maps the requested MatmulPath onto a kernel family for one dense EXL3 dispatch:
+ *   - Explicit Scalar / Wmma / Mpp keep the exact kWmmaMinTokens (8) contract so
+ *     Layer 2 exactness and A/B gates exercise every matrix-core path at M >= 8.
+ *   - Auto selects dynamically by (n_tokens, N_pad) once matrix-core TGs beat
+ *     coalesced Split-K GEMV.
  */
-int select_kernel_class(MatmulPath path, uint32_t n_tokens, bool have_mpp, KernelClass &out)
+int select_kernel_class(MatmulPath path,
+			uint32_t n_tokens,
+			uint32_t n_pad,
+			bool have_mpp,
+			KernelClass &out)
 {
 	if (path == MatmulPath::Mpp && !have_mpp)
 		return -ENOTSUP;
@@ -84,61 +116,256 @@ int select_kernel_class(MatmulPath path, uint32_t n_tokens, bool have_mpp, Kerne
 		out = KernelClass::Scalar;
 		return 0;
 	}
-	out = (path == MatmulPath::Mpp || (path == MatmulPath::Auto && have_mpp))
+	if (path == MatmulPath::Wmma) {
+		out = KernelClass::Mma;
+		return 0;
+	}
+	if (path == MatmulPath::Mpp) {
+		out = KernelClass::Mpp;
+		return 0;
+	}
+	/* Auto path: tuned against coalesced dq8 Split-K GEMV vs dq8 MMA/MPP. */
+	const uint32_t col_blocks = (n_pad + kExl3HadamardDim - 1u) / kExl3HadamardDim;
+	const uint32_t min_mc_m   = (col_blocks >= 64u) ? 16u : 40u;
+	if (n_tokens < min_mc_m) {
+		out = KernelClass::Scalar;
+		return 0;
+	}
+	if (!have_mpp) {
+		out = KernelClass::Mma;
+		return 0;
+	}
+	const uint32_t mpp_tgs = col_blocks * ((n_tokens + METAL_MATMUL_BM_MPP - 1u) / METAL_MATMUL_BM_MPP);
+	out = (n_tokens >= METAL_MATMUL_BM_MPP && mpp_tgs >= 96u)
 		      ? KernelClass::Mpp
 		      : KernelClass::Mma;
 	return 0;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Pipeline state                                                             */
+/* Pipeline state + lazy per-(halves, codebook) specialized PSO cache         */
 /* -------------------------------------------------------------------------- */
 
+enum Exl3SpecKind : uint32_t {
+	kSpecGemv            = 0u,
+	kSpecGemvSplitK      = 1u,
+	kSpecMma             = 2u,
+	kSpecMpp             = 3u,
+	kSpecMoeGu           = 4u,
+	kSpecMoeGuPartial    = 5u,
+	kSpecMoeDown         = 6u,
+	kSpecMoeDownPartial  = 7u,
+	kSpecMoeGroupedGuMma = 8u,
+	kSpecMoeGroupedDnMma = 9u,
+	kSpecMoeGroupedGuMpp = 10u,
+	kSpecMoeGroupedDnMpp = 11u,
+	kSpecKindCount       = 12u,
+};
+
+constexpr uint32_t kExl3SpecCodebooks = 3u;
+constexpr uint32_t kExl3SpecMaxHalves = 17u; /* valid halves in [2..16] */
+constexpr size_t   kExl3InitScratch   = 4u * 1024u * 1024u;
+constexpr size_t   kExl3MaxScratch    = 32u * 1024u * 1024u;
+
 struct Exl3MetalState {
+	id<MTLDevice>               device                   = nil;
+	id<MTLLibrary>              library                  = nil;
+	id<MTLLibrary>              metal4_library           = nil;
 	id<MTLComputePipelineState> pso_gemv                 = nil;
+	id<MTLComputePipelineState> pso_gemv_splitk          = nil;
+	id<MTLComputePipelineState> pso_splitk_reduce        = nil;
 	id<MTLComputePipelineState> pso_mma                  = nil;
 	id<MTLComputePipelineState> pso_mpp                  = nil;
 	id<MTLComputePipelineState> pso_moe_gu               = nil;
+	id<MTLComputePipelineState> pso_moe_gu_partial       = nil;
+	id<MTLComputePipelineState> pso_moe_gu_reduce        = nil;
 	id<MTLComputePipelineState> pso_moe_down             = nil;
+	id<MTLComputePipelineState> pso_moe_down_partial     = nil;
+	id<MTLComputePipelineState> pso_moe_down_reduce      = nil;
 	id<MTLComputePipelineState> pso_moe_grouped_gu_mma   = nil;
 	id<MTLComputePipelineState> pso_moe_grouped_down_mma = nil;
 	id<MTLComputePipelineState> pso_moe_grouped_gu_mpp   = nil;
 	id<MTLComputePipelineState> pso_moe_grouped_down_mpp = nil;
 	bool                        have_mpp                 = false;
+
+	mutable std::mutex          cache_mu;
+	mutable std::atomic<void *> spec_psos[kSpecKindCount][kExl3SpecCodebooks][kExl3SpecMaxHalves]{};
+	mutable id<MTLBuffer>       scratch_buf   = nil;
+	mutable size_t              scratch_bytes = 0u;
 };
 
 struct Exl3PsoSpec {
 	const char *name;
 	bool        metal4; /* built from the Metal 4 companion library, only when it is loaded */
+	bool        uses_fc;
+	uint32_t    min_threads;
 	id<MTLComputePipelineState> Exl3MetalState::*slot;
 };
 
 const Exl3PsoSpec kExl3PsoSpecs[] = {
+	{"matmul_exl3_gemv",                    false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_gemv},
+	{"matmul_exl3_gemv_splitk",             false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_gemv_splitk},
+	{"matmul_exl3_splitk_reduce",           false, false, 32u,                  &Exl3MetalState::pso_splitk_reduce},
+	{"matmul_exl3_mma",                     false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_mma},
+	{"moe_gate_up_swiglu_exl3",             false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_gu},
+	{"moe_gate_up_exl3_partial",            false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_gu_partial},
+	{"moe_gate_up_swiglu_exl3_reduce",      false, false, 32u,                  &Exl3MetalState::pso_moe_gu_reduce},
+	{"moe_down_weighted_reduce_exl3",       false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_down},
+	{"moe_down_exl3_partial",               false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_down_partial},
+	{"moe_down_exl3_reduce",                false, false, 32u,                  &Exl3MetalState::pso_moe_down_reduce},
+	{"moe_grouped_gate_up_swiglu_exl3_mma", false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_grouped_gu_mma},
+	{"moe_grouped_down_exl3_mma",           false, true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_grouped_down_mma},
+	{"matmul_exl3_mpp",                     true,  true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_mpp},
+	{"moe_grouped_gate_up_swiglu_exl3_mpp", true,  true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_grouped_gu_mpp},
+	{"moe_grouped_down_exl3_mpp",           true,  true,  METAL_MATMUL_THREADS, &Exl3MetalState::pso_moe_grouped_down_mpp},
+};
+
+struct Exl3SpecMeta {
+	const char *name;
+	bool        metal4;
+	id<MTLComputePipelineState> Exl3MetalState::*fallback_slot;
+};
+
+const Exl3SpecMeta kExl3SpecMeta[kSpecKindCount] = {
 	{"matmul_exl3_gemv",                    false, &Exl3MetalState::pso_gemv},
+	{"matmul_exl3_gemv_splitk",             false, &Exl3MetalState::pso_gemv_splitk},
 	{"matmul_exl3_mma",                     false, &Exl3MetalState::pso_mma},
+	{"matmul_exl3_mpp",                     true,  &Exl3MetalState::pso_mpp},
 	{"moe_gate_up_swiglu_exl3",             false, &Exl3MetalState::pso_moe_gu},
+	{"moe_gate_up_exl3_partial",            false, &Exl3MetalState::pso_moe_gu_partial},
 	{"moe_down_weighted_reduce_exl3",       false, &Exl3MetalState::pso_moe_down},
+	{"moe_down_exl3_partial",               false, &Exl3MetalState::pso_moe_down_partial},
 	{"moe_grouped_gate_up_swiglu_exl3_mma", false, &Exl3MetalState::pso_moe_grouped_gu_mma},
 	{"moe_grouped_down_exl3_mma",           false, &Exl3MetalState::pso_moe_grouped_down_mma},
-	{"matmul_exl3_mpp",                     true,  &Exl3MetalState::pso_mpp},
 	{"moe_grouped_gate_up_swiglu_exl3_mpp", true,  &Exl3MetalState::pso_moe_grouped_gu_mpp},
 	{"moe_grouped_down_exl3_mpp",           true,  &Exl3MetalState::pso_moe_grouped_down_mpp},
 };
+
+id<MTLComputePipelineState> exl3_get_specialized_pso(const Exl3MetalState *st,
+						     Exl3SpecKind kind,
+						     uint32_t halves,
+						     uint32_t codebook)
+{
+	const auto &meta = kExl3SpecMeta[kind];
+	id<MTLComputePipelineState> fallback = st->*(meta.fallback_slot);
+	if (fallback == nil || halves < 2u || halves >= kExl3SpecMaxHalves || codebook >= kExl3SpecCodebooks)
+		return fallback;
+	id<MTLLibrary> lib = meta.metal4 ? st->metal4_library : st->library;
+	if (st->device == nil || lib == nil)
+		return fallback;
+
+	auto &slot = st->spec_psos[kind][codebook][halves];
+	void *cached = slot.load(std::memory_order_acquire);
+	if (cached != nullptr)
+		return static_cast<id<MTLComputePipelineState>>(cached);
+
+	std::lock_guard<std::mutex> lk(st->cache_mu);
+	cached = slot.load(std::memory_order_relaxed);
+	if (cached != nullptr)
+		return static_cast<id<MTLComputePipelineState>>(cached);
+
+	id<MTLComputePipelineState> pso = make_pso(st->device, lib, meta.name, true, halves, codebook);
+	if (pso == nil || [pso maxTotalThreadsPerThreadgroup] < METAL_MATMUL_THREADS) {
+		release_pso(pso);
+		/* Cache retained fallback so a deterministic specialization failure is not retried per dispatch. */
+		slot.store(static_cast<void *>([fallback retain]), std::memory_order_release);
+		return fallback;
+	}
+	slot.store(static_cast<void *>(pso), std::memory_order_release);
+	return pso;
+}
+
+/* Private grow-on-demand scratch for Split-K / top_k-parallel decode. Callers serialize
+ * command encoding per MetalBackend instance on one command queue (buffer stays retained by
+ * each command buffer once encoded). */
+id<MTLBuffer> exl3_ensure_scratch(const Exl3MetalState *st, size_t need_bytes)
+{
+	if (!st || st->device == nil || need_bytes == 0u || need_bytes > kExl3MaxScratch)
+		return nil;
+	std::lock_guard<std::mutex> lk(st->cache_mu);
+	if (st->scratch_buf != nil && st->scratch_bytes >= need_bytes)
+		return st->scratch_buf;
+	size_t alloc_bytes = std::max<size_t>(need_bytes, kExl3InitScratch);
+	alloc_bytes = std::min<size_t>(alloc_bytes, kExl3MaxScratch);
+	id<MTLBuffer> buf = [st->device newBufferWithLength:alloc_bytes
+						    options:MTLResourceStorageModePrivate];
+	if (buf == nil)
+		return nil;
+	if (st->scratch_buf != nil)
+		[st->scratch_buf release];
+	st->scratch_buf   = buf;
+	st->scratch_bytes = alloc_bytes;
+	return buf;
+}
+
+uint32_t exl3_choose_split_k(uint32_t base_tgs, uint32_t K, uint32_t min_chunks_per_split)
+{
+	const uint32_t total_chunks = K / kExl3HadamardDim;
+	if (base_tgs == 0u || total_chunks < 2u * min_chunks_per_split)
+		return 1u;
+	constexpr uint32_t kTargetTgs = 384u;
+	if (base_tgs >= kTargetTgs)
+		return 1u;
+	uint32_t sk = (kTargetTgs + base_tgs - 1u) / base_tgs;
+	const uint32_t max_sk = std::min<uint32_t>(16u, total_chunks / min_chunks_per_split);
+	if (sk > max_sk)
+		sk = max_sk;
+	/* Prefer an exact divisor of total_chunks near sk for balanced K-ranges across splits. */
+	while (sk > 2u && (total_chunks % sk) != 0u) {
+		if (sk + 1u <= max_sk && (total_chunks % (sk + 1u)) == 0u) {
+			sk++;
+			break;
+		}
+		sk--;
+	}
+	return (sk < 2u) ? 1u : sk;
+}
 
 void exl3_mtl_release_pipelines(void *raw)
 {
 	auto *st = static_cast<Exl3MetalState *>(raw);
 	if (!st)
 		return;
+	{
+		std::lock_guard<std::mutex> lk(st->cache_mu);
+		for (uint32_t k = 0u; k < kSpecKindCount; k++) {
+			for (uint32_t cb = 0u; cb < kExl3SpecCodebooks; cb++) {
+				for (uint32_t h = 0u; h < kExl3SpecMaxHalves; h++) {
+					void *p = st->spec_psos[k][cb][h].exchange(nullptr, std::memory_order_acq_rel);
+					if (p != nullptr) {
+						id<MTLComputePipelineState> pso = static_cast<id<MTLComputePipelineState>>(p);
+						[pso release];
+					}
+				}
+			}
+		}
+		if (st->scratch_buf != nil) {
+			[st->scratch_buf release];
+			st->scratch_buf = nil;
+		}
+		st->scratch_bytes = 0u;
+	}
 	for (const auto &spec : kExl3PsoSpecs)
 		release_pso(st->*(spec.slot));
+	if (st->metal4_library != nil) {
+		[st->metal4_library release];
+		st->metal4_library = nil;
+	}
+	if (st->library != nil) {
+		[st->library release];
+		st->library = nil;
+	}
+	if (st->device != nil) {
+		[st->device release];
+		st->device = nil;
+	}
 	st->have_mpp = false;
 }
 
 /*
  * Builds the Metal 3.1 PSOs from `library` and, when the Metal 4 companion library is
  * loaded, the MPP PSOs from it. Any failure (missing kernel, PSO compile error, a
- * threadgroup limit below the 128 threads every EXL3 kernel needs) rolls everything back.
+ * threadgroup limit below the required threads) rolls everything back.
  */
 int exl3_mtl_init_pipelines(void *raw,
 			    id<MTLDevice> device,
@@ -153,27 +380,29 @@ int exl3_mtl_init_pipelines(void *raw,
 		if (spec.metal4 && metal4_library == nil)
 			continue;
 		id<MTLComputePipelineState> pso =
-			make_pso(device, spec.metal4 ? metal4_library : library, spec.name);
+			make_pso(device, spec.metal4 ? metal4_library : library, spec.name, spec.uses_fc);
 		if (pso == nil) {
 			exl3_mtl_release_pipelines(st);
 			return -EIO;
 		}
-		if ([pso maxTotalThreadsPerThreadgroup] < METAL_MATMUL_THREADS) {
+		if ([pso maxTotalThreadsPerThreadgroup] < spec.min_threads) {
 			std::fprintf(stderr,
 				     "MetalQuantRegistry: PSO '%s' supports only %lu threads per threadgroup (need %u)\n",
 				     spec.name,
 				     static_cast<unsigned long>([pso maxTotalThreadsPerThreadgroup]),
-				     static_cast<unsigned>(METAL_MATMUL_THREADS));
+				     static_cast<unsigned>(spec.min_threads));
 			release_pso(pso);
 			exl3_mtl_release_pipelines(st);
 			return -EIO;
 		}
 		st->*(spec.slot) = pso;
 	}
-	st->have_mpp = (metal4_library != nil);
+	st->device         = [device retain];
+	st->library        = [library retain];
+	st->metal4_library = (metal4_library != nil) ? [metal4_library retain] : nil;
+	st->have_mpp       = (metal4_library != nil);
 	return 0;
 }
-
 /* -------------------------------------------------------------------------- */
 /* Geometry & weight checks                                                   */
 /* -------------------------------------------------------------------------- */
@@ -371,18 +600,11 @@ int exl3_mtl_encode_matmul(const void *raw,
 		return -EINVAL;
 
 	KernelClass cls = KernelClass::Scalar;
-	const int src = select_kernel_class(matmul_path, n_tokens, st->have_mpp, cls);
+	const int src = select_kernel_class(matmul_path, n_tokens, g.n_pad, st->have_mpp, cls);
 	if (src != 0)
 		return src;
-	id<MTLComputePipelineState> pso = nil;
-	uint32_t tile_m = 1u;
-	switch (cls) {
-	case KernelClass::Scalar: pso = st->pso_gemv; tile_m = 1u;                       break;
-	case KernelClass::Mma:    pso = st->pso_mma;  tile_m = METAL_MATMUL_BM_MMA;      break;
-	case KernelClass::Mpp:    pso = st->pso_mpp;  tile_m = METAL_MATMUL_BM_MPP;      break;
-	}
-	if (pso == nil)
-		return -ENOTSUP;
+
+	const uint32_t n_blocks = g.n_pad / kExl3HadamardDim;
 
 	MetalExl3MatmulParams p{};
 	p.n_tokens  = n_tokens;
@@ -394,6 +616,62 @@ int exl3_mtl_encode_matmul(const void *raw,
 	p.suh_dtype = g.suh_dtype;
 	p.svh_dtype = g.svh_dtype;
 	p.has_bias  = (bias != nil) ? 1u : 0u;
+	p.split_k   = 1u;
+
+	if (cls == KernelClass::Scalar) {
+		const uint32_t base_tgs = n_blocks * n_tokens;
+		uint32_t split_k = exl3_choose_split_k(base_tgs, g.K, /*min_chunks_per_split=*/2u);
+		id<MTLBuffer> scratch = nil;
+		if (split_k > 1u && st->pso_gemv_splitk != nil && st->pso_splitk_reduce != nil) {
+			const uint64_t need = static_cast<uint64_t>(n_tokens) * split_k * g.n_pad * sizeof(float);
+			if (need <= kExl3MaxScratch)
+				scratch = exl3_ensure_scratch(st, static_cast<size_t>(need));
+		}
+		if (scratch != nil) {
+			p.split_k = split_k;
+			id<MTLComputePipelineState> pso_p1 =
+				exl3_get_specialized_pso(st, kSpecGemvSplitK, g.halves, g.codebook);
+			[enc setComputePipelineState:pso_p1];
+			[enc setBuffer:x offset:static_cast<NSUInteger>(x_byte_offset) atIndex:0];
+			[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+			[enc setBuffer:w.bufs[1] offset:0 atIndex:2];
+			[enc setBuffer:scratch offset:0 atIndex:3];
+			[enc setBytes:&p length:sizeof(p) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_tokens, split_k)
+			    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+
+			[enc setComputePipelineState:st->pso_splitk_reduce];
+			[enc setBuffer:scratch offset:0 atIndex:0];
+			[enc setBuffer:w.bufs[2] offset:0 atIndex:1];
+			[enc setBuffer:(bias != nil ? bias : dummy_buf) offset:0 atIndex:2];
+			[enc setBuffer:y offset:0 atIndex:3];
+			[enc setBytes:&p length:sizeof(p) atIndex:4];
+			[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_tokens, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+			return 0;
+		}
+		id<MTLComputePipelineState> pso =
+			exl3_get_specialized_pso(st, kSpecGemv, g.halves, g.codebook);
+		if (pso == nil)
+			return -ENOTSUP;
+		[enc setComputePipelineState:pso];
+		[enc setBuffer:x offset:static_cast<NSUInteger>(x_byte_offset) atIndex:0];
+		[enc setBuffer:w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:w.bufs[1] offset:0 atIndex:2];
+		[enc setBuffer:w.bufs[2] offset:0 atIndex:3];
+		[enc setBuffer:(bias != nil ? bias : dummy_buf) offset:0 atIndex:4];
+		[enc setBuffer:y offset:0 atIndex:5];
+		[enc setBytes:&p length:sizeof(p) atIndex:6];
+		[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+		return 0;
+	}
+
+	const Exl3SpecKind kind = (cls == KernelClass::Mpp) ? kSpecMpp : kSpecMma;
+	const uint32_t tile_m   = (cls == KernelClass::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+	id<MTLComputePipelineState> pso = exl3_get_specialized_pso(st, kind, g.halves, g.codebook);
+	if (pso == nil)
+		return -ENOTSUP;
 
 	[enc setComputePipelineState:pso];
 	[enc setBuffer:x offset:static_cast<NSUInteger>(x_byte_offset) atIndex:0];
@@ -403,8 +681,7 @@ int exl3_mtl_encode_matmul(const void *raw,
 	[enc setBuffer:(bias != nil ? bias : dummy_buf) offset:0 atIndex:4];
 	[enc setBuffer:y offset:0 atIndex:5];
 	[enc setBytes:&p length:sizeof(p) atIndex:6];
-	[enc dispatchThreadgroups:MTLSizeMake(g.n_pad / kExl3HadamardDim,
-					      (n_tokens + tile_m - 1u) / tile_m, 1u)
+	[enc dispatchThreadgroups:MTLSizeMake(n_blocks, (n_tokens + tile_m - 1u) / tile_m, 1u)
 	    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 	return 0;
 }
@@ -499,6 +776,10 @@ int exl3_mtl_encode_moe_gate_up(const void *raw,
 	    (exp_end - exp_start) > u_ref.n_experts)
 		return -EINVAL;
 
+	const uint32_t n_blocks = (d_ff_exp + kExl3HadamardDim - 1u) / kExl3HadamardDim;
+	const uint32_t n_slots  = n_tokens * top_k;
+	const bool same_spec    = (gg.halves == ug.halves && gg.codebook == ug.codebook);
+
 	MetalExl3MoeParams p{};
 	p.n_tokens      = n_tokens;
 	p.top_k         = top_k;
@@ -508,9 +789,50 @@ int exl3_mtl_encode_moe_gate_up(const void *raw,
 	p.exp_start     = exp_start;
 	p.exp_end       = exp_end;
 	p.fused_gate_up = fused_gate_up ? 1u : 0u;
+	p.split_k       = 1u;
 	exl3_mtl_fill_gate_up_strides(p, gate_w, u_ref, gg, ug);
 
-	[enc setComputePipelineState:st->pso_moe_gu];
+	uint32_t split_k = exl3_choose_split_k(n_blocks * n_slots, d_model, /*min_chunks_per_split=*/2u);
+	id<MTLBuffer> scratch = nil;
+	if (split_k > 1u && st->pso_moe_gu_partial != nil && st->pso_moe_gu_reduce != nil) {
+		const uint64_t r_pad = static_cast<uint64_t>(n_blocks) * kExl3HadamardDim;
+		const uint64_t need  = static_cast<uint64_t>(n_slots) * split_k * 2ULL * r_pad * sizeof(float);
+		if (need <= kExl3MaxScratch)
+			scratch = exl3_ensure_scratch(st, static_cast<size_t>(need));
+	}
+	if (scratch != nil) {
+		p.split_k = split_k;
+		id<MTLComputePipelineState> pso_p1 = same_spec
+			? exl3_get_specialized_pso(st, kSpecMoeGuPartial, gg.halves, gg.codebook)
+			: st->pso_moe_gu_partial;
+		[enc setComputePipelineState:pso_p1];
+		[enc setBuffer:x offset:0 atIndex:0];
+		[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
+		[enc setBuffer:u_ref.bufs[0] offset:0 atIndex:3];
+		[enc setBuffer:u_ref.bufs[1] offset:0 atIndex:4];
+		[enc setBuffer:expert_ids offset:0 atIndex:5];
+		[enc setBuffer:scratch offset:0 atIndex:6];
+		[enc setBytes:&p length:sizeof(p) atIndex:7];
+		[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_slots, split_k)
+		    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+
+		[enc setComputePipelineState:st->pso_moe_gu_reduce];
+		[enc setBuffer:scratch offset:0 atIndex:0];
+		[enc setBuffer:gate_w.bufs[2] offset:0 atIndex:1];
+		[enc setBuffer:u_ref.bufs[2] offset:0 atIndex:2];
+		[enc setBuffer:expert_ids offset:0 atIndex:3];
+		[enc setBuffer:moe_act offset:0 atIndex:4];
+		[enc setBytes:&p length:sizeof(p) atIndex:5];
+		[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_slots, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+		return 0;
+	}
+
+	id<MTLComputePipelineState> pso = same_spec
+		? exl3_get_specialized_pso(st, kSpecMoeGu, gg.halves, gg.codebook)
+		: st->pso_moe_gu;
+	[enc setComputePipelineState:pso];
 	[enc setBuffer:x offset:0 atIndex:0];
 	[enc setBuffer:gate_w.bufs[0] offset:0 atIndex:1];
 	[enc setBuffer:gate_w.bufs[1] offset:0 atIndex:2];
@@ -521,8 +843,7 @@ int exl3_mtl_encode_moe_gate_up(const void *raw,
 	[enc setBuffer:expert_ids offset:0 atIndex:7];
 	[enc setBuffer:moe_act offset:0 atIndex:8];
 	[enc setBytes:&p length:sizeof(p) atIndex:9];
-	[enc dispatchThreadgroups:MTLSizeMake((d_ff_exp + kExl3HadamardDim - 1u) / kExl3HadamardDim,
-					      static_cast<NSUInteger>(n_tokens) * top_k, 1u)
+	[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_slots, 1u)
 	    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 	return 0;
 }
@@ -570,6 +891,9 @@ int exl3_mtl_encode_moe_down(const void *raw,
 	if (exp_start >= exp_end || (exp_end - exp_start) > down_w.n_experts)
 		return -EINVAL;
 
+	const uint32_t n_blocks = (d_model + kExl3HadamardDim - 1u) / kExl3HadamardDim;
+	const uint32_t n_slots  = n_tokens * top_k;
+
 	MetalExl3MoeParams p{};
 	p.n_tokens         = n_tokens;
 	p.top_k            = top_k;
@@ -586,8 +910,51 @@ int exl3_mtl_encode_moe_down(const void *raw,
 	p.gate_trel_stride = down_w.expert_stride[0];
 	p.gate_suh_stride  = down_w.expert_stride[1];
 	p.gate_svh_stride  = down_w.expert_stride[2];
+	p.split_k          = 1u;
 
-	[enc setComputePipelineState:st->pso_moe_down];
+	/* Parallelize across top_k (and optionally K) whenever top_k > 1 or split_k > 1. */
+	uint32_t split_k = exl3_choose_split_k(n_blocks * n_slots, d_ff_exp, /*min_chunks_per_split=*/2u);
+	const bool use_parallel = (top_k > 1u || split_k > 1u);
+	id<MTLBuffer> scratch = nil;
+	if (use_parallel && st->pso_moe_down_partial != nil && st->pso_moe_down_reduce != nil) {
+		const uint64_t r_pad = static_cast<uint64_t>(n_blocks) * kExl3HadamardDim;
+		uint64_t need = static_cast<uint64_t>(n_slots) * split_k * r_pad * sizeof(float);
+		if (need > kExl3MaxScratch && split_k > 1u) {
+			split_k = 1u;
+			need = static_cast<uint64_t>(n_slots) * r_pad * sizeof(float);
+		}
+		if (need <= kExl3MaxScratch)
+			scratch = exl3_ensure_scratch(st, static_cast<size_t>(need));
+	}
+	if (scratch != nil) {
+		p.split_k = split_k;
+		id<MTLComputePipelineState> pso_p1 =
+			exl3_get_specialized_pso(st, kSpecMoeDownPartial, dg.halves, dg.codebook);
+		[enc setComputePipelineState:pso_p1];
+		[enc setBuffer:moe_act offset:0 atIndex:0];
+		[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
+		[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
+		[enc setBuffer:expert_ids offset:0 atIndex:3];
+		[enc setBuffer:scratch offset:0 atIndex:4];
+		[enc setBytes:&p length:sizeof(p) atIndex:5];
+		[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_slots, split_k)
+		    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
+
+		[enc setComputePipelineState:st->pso_moe_down_reduce];
+		[enc setBuffer:scratch offset:0 atIndex:0];
+		[enc setBuffer:down_w.bufs[2] offset:0 atIndex:1];
+		[enc setBuffer:expert_ids offset:0 atIndex:2];
+		[enc setBuffer:expert_weights offset:0 atIndex:3];
+		[enc setBuffer:out_buf offset:0 atIndex:4];
+		[enc setBytes:&p length:sizeof(p) atIndex:5];
+		[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(32u, 1u, 1u)];
+		return 0;
+	}
+
+	id<MTLComputePipelineState> pso =
+		exl3_get_specialized_pso(st, kSpecMoeDown, dg.halves, dg.codebook);
+	[enc setComputePipelineState:pso];
 	[enc setBuffer:moe_act offset:0 atIndex:0];
 	[enc setBuffer:down_w.bufs[0] offset:0 atIndex:1];
 	[enc setBuffer:down_w.bufs[1] offset:0 atIndex:2];
@@ -596,8 +963,7 @@ int exl3_mtl_encode_moe_down(const void *raw,
 	[enc setBuffer:expert_weights offset:0 atIndex:5];
 	[enc setBuffer:out_buf offset:0 atIndex:6];
 	[enc setBytes:&p length:sizeof(p) atIndex:7];
-	[enc dispatchThreadgroups:MTLSizeMake((d_model + kExl3HadamardDim - 1u) / kExl3HadamardDim,
-					      n_tokens, 1u)
+	[enc dispatchThreadgroups:MTLSizeMake(n_blocks, n_tokens, 1u)
 	    threadsPerThreadgroup:MTLSizeMake(METAL_MATMUL_THREADS, 1u, 1u)];
 	return 0;
 }
@@ -635,15 +1001,23 @@ int exl3_mtl_encode_moe_grouped_gate_up(const void *raw,
 	if (!exl3_mtl_check_gate_up(raw, gate_w, u_ref, fused_gate_up, d_model, d_ff_exp, gg, ug))
 		return -EINVAL;
 
-	KernelClass cls = KernelClass::Scalar;
-	const int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
-	if (rc != 0)
-		return rc;
-	id<MTLComputePipelineState> pso = (cls == KernelClass::Mpp) ? st->pso_moe_grouped_gu_mpp
-								    : st->pso_moe_grouped_gu_mma;
-	if (cls == KernelClass::Scalar || pso == nil)
+	if (matmul_path == MatmulPath::Mpp && !st->have_mpp)
 		return -ENOTSUP;
-
+	if (matmul_path == MatmulPath::Scalar)
+		return -ENOTSUP;
+	const bool use_mpp = (matmul_path == MatmulPath::Mpp ||
+			      (matmul_path == MatmulPath::Auto && st->have_mpp));
+	const bool same_spec = (gg.halves == ug.halves && gg.codebook == ug.codebook);
+	id<MTLComputePipelineState> pso = nil;
+	if (same_spec) {
+		pso = exl3_get_specialized_pso(st,
+					       use_mpp ? kSpecMoeGroupedGuMpp : kSpecMoeGroupedGuMma,
+					       gg.halves, gg.codebook);
+	} else {
+		pso = use_mpp ? st->pso_moe_grouped_gu_mpp : st->pso_moe_grouped_gu_mma;
+	}
+	if (pso == nil)
+		return -ENOTSUP;
 	MetalExl3MoeGroupedParams p{};
 	p.K               = d_model;
 	p.R               = d_ff_exp;
@@ -699,15 +1073,16 @@ int exl3_mtl_encode_moe_grouped_down(const void *raw,
 	if (!exl3_mtl_check_down(raw, down_w, d_ff_exp, d_model, dg))
 		return -EINVAL;
 
-	KernelClass cls = KernelClass::Scalar;
-	const int rc = select_kernel_class(matmul_path, kWmmaMinTokens, st->have_mpp, cls);
-	if (rc != 0)
-		return rc;
-	id<MTLComputePipelineState> pso = (cls == KernelClass::Mpp) ? st->pso_moe_grouped_down_mpp
-								    : st->pso_moe_grouped_down_mma;
-	if (cls == KernelClass::Scalar || pso == nil)
+	if (matmul_path == MatmulPath::Mpp && !st->have_mpp)
 		return -ENOTSUP;
-
+	if (matmul_path == MatmulPath::Scalar)
+		return -ENOTSUP;
+	const bool use_mpp = (matmul_path == MatmulPath::Mpp ||
+			      (matmul_path == MatmulPath::Auto && st->have_mpp));
+	id<MTLComputePipelineState> pso = exl3_get_specialized_pso(
+		st, use_mpp ? kSpecMoeGroupedDnMpp : kSpecMoeGroupedDnMma, dg.halves, dg.codebook);
+	if (pso == nil)
+		return -ENOTSUP;
 	MetalExl3MoeGroupedParams p{};
 	p.K                = d_ff_exp;
 	p.R                = d_model;
