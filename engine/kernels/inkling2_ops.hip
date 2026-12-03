@@ -5,14 +5,17 @@
  * reproduces the CPU oracle (engine/inkling2_cpu.cpp) kernel for kernel:
  *   - ink2_rmsnorm        row RMSNorm with optional weight (in place or out of place)
  *   - ink2_mix            depth attention residual: softmax mix over normalized block states
+ *                         with optional fused per-query RMSNorm
+ *   - ink2_copy_bank      coalesced copy of n_bank depth-residual blocks in one launch
  *   - ink2_ctrl_concat    [rms(cur); rms(msg)] controller input
  *   - ink2_ctrl_apply     cur - tanh(forget) * cur + tanh(gain) * msg
  *   - ink2_conv           causal depthwise short convolution with optional dynamic taps
  *   - ink2_qkrv_prep      Q / relative-state L2 clip + log-length scale, K clip, V RMSNorm (F16 K / V out)
+ *   - ink2_qkrv_kv_commit single-token decode fused Q / K / R / V prep + direct KV ring commit
  *   - ink2_attention      relative-bias + per-token sink attention, sigmoid output gate
  *   - ink2_kv_commit      chunk K / V -> per-visit F16 cache (ring safe)
  *   - ink2_residual_merge x = replace ? o : x + o
- *   - ink2_router         sigmoid router, biased top-k, normalized weights, down-scale folded in
+ *   - ink2_router         sigmoid router, biased top-k, normalized weights, optional down-scale folded in
  *   - ink2_softcap        tanh(z / cap) * cap
  * No quantized weight is decoded here: matmuls, embeddings and expert GEMMs go through the
  * format-dispatched quant kernels (quant_<fmt>.hip). All kernels take plain scalar / pointer
@@ -81,6 +84,8 @@ extern "C" __global__ __launch_bounds__(256) void ink2_rmsnorm(const float *x,
 /* ink2_mix: depth attention residual. For every (token, query):               */
 /*   states = block slots 0..nb-1 (already normalized) + rms(cur[t])           */
 /*   out[qi][t] = sum_j softmax_j(q . s_j / sqrt(d)) s_j                       */
+/*   When norm_w != nullptr, applies a fused RMSNorm(out[qi][t], norm_eps) *   */
+/*   norm_w[qi] in place inside the same workgroup.                            */
 /*   Block slot b, token t lives at blocks + b * blk_stride + t * d; cur and   */
 /*   out rows are t * d (out also qi * out_qstride). Callers shift the base    */
 /*   pointers to address a token sub-range.                                    */
@@ -92,12 +97,14 @@ extern "C" __global__ __launch_bounds__(256) void ink2_mix(const float *blocks,
 							   uint32_t     nb,
 							   const float *cur,
 							   const float *queries,
+							   const float *norm_w,
 							   float       *out,
 							   uint64_t     out_qstride,
 							   uint32_t     n_tokens,
 							   uint32_t     nq,
 							   uint32_t     d,
-							   float        eps)
+							   float        eps,
+							   float        norm_eps)
 {
 	const uint32_t t    = blockIdx.x;
 	const uint32_t qi   = blockIdx.y;
@@ -168,6 +175,7 @@ extern "C" __global__ __launch_bounds__(256) void ink2_mix(const float *blocks,
 
 	float *orow = out + static_cast<uint64_t>(qi) * out_qstride +
 		      static_cast<uint64_t>(t) * static_cast<uint64_t>(d);
+	float ss2 = 0.0f;
 	for (uint32_t i = tid; i < d; i += blockDim.x) {
 		float acc = 0.0f;
 		for (uint32_t j = 0u; j < nb; j++) {
@@ -177,7 +185,46 @@ extern "C" __global__ __launch_bounds__(256) void ink2_mix(const float *blocks,
 		}
 		acc = fmaf(sh_sc[nb], cr[i] * inv, acc);
 		orow[i] = acc;
+		ss2 = fmaf(acc, acc, ss2);
 	}
+	if (norm_w != nullptr) {
+		ss2 = wave32_sum(ss2);
+		if (lane == 0u)
+			sh_red[warp] = ss2;
+		__syncthreads();
+		if (warp == 0u) {
+			float v = (lane < n_warps) ? sh_red[lane] : 0.0f;
+			v = wave32_sum(v);
+			if (lane == 0u)
+				sh_red[0] = 1.0f / sqrtf(v / static_cast<float>(d) + norm_eps);
+		}
+		__syncthreads();
+		const float  inv2 = sh_red[0];
+		const float *w    = norm_w + static_cast<uint64_t>(qi) * static_cast<uint64_t>(d);
+		for (uint32_t i = tid; i < d; i += blockDim.x)
+			orow[i] = orow[i] * inv2 * w[i];
+	}
+}
+
+/* -------------------------------------------------------------------------- */
+/* ink2_copy_bank: coalesced copy of n_bank depth-residual block slots in one */
+/*   dispatch: dst[b * stride + i] = src[b * stride + i], b in [0, n_bank),   */
+/*   i in [0, span_elems).                                                    */
+/*   Grid: (ceil(span_elems / 256), n_bank, 1), Block: (256, 1, 1)            */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void ink2_copy_bank(const float *src,
+								 float       *dst,
+								 uint64_t     stride,
+								 uint32_t     span_elems,
+								 uint32_t     n_bank)
+{
+	const uint32_t b = blockIdx.y;
+	const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (b >= n_bank || i >= span_elems)
+		return;
+	const uint64_t off = static_cast<uint64_t>(b) * stride + static_cast<uint64_t>(i);
+	dst[off] = src[off];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -331,27 +378,28 @@ extern "C" __global__ __launch_bounds__(256) void ink2_conv(const float *in,
 /*   Grid: (ceil((2 H + 2 Hkv) / 4), n_tokens, 1), Block: (128, 1, 1)          */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          *q,
-								 float          *rel,
-								 const float    *k,
-								 const float    *v,
-								 const float    *q_clip_scale,
-								 const float    *rel_clip_scale,
-								 uint16_t       *k_out,
-								 uint16_t       *v_out,
-								 uint32_t        n_heads,
-								 uint32_t        n_kv_heads,
-								 uint32_t        head_dim,
-								 uint32_t        rel_dim,
-								 uint32_t        pos,
-								 uint32_t        apply_tau,
-								 uint32_t        log_floor,
-								 float           log_alpha,
-								 float           qk_clip,
-								 float           rel_clip,
-								 float           rms_eps)
+__device__ __forceinline__ void ink2_qkrv_prep_impl(float       *q,
+						    float       *rel,
+						    const float *k,
+						    const float *v,
+						    const float *q_clip_scale,
+						    const float *rel_clip_scale,
+						    uint16_t    *k_out,
+						    uint16_t    *v_out,
+						    uint64_t     kv_dst_base,
+						    uint32_t     t,
+						    uint32_t     n_heads,
+						    uint32_t     n_kv_heads,
+						    uint32_t     head_dim,
+						    uint32_t     rel_dim,
+						    uint32_t     pos,
+						    uint32_t     apply_tau,
+						    uint32_t     log_floor,
+						    float        log_alpha,
+						    float        qk_clip,
+						    float        rel_clip,
+						    float        rms_eps)
 {
-	const uint32_t t    = blockIdx.y;
 	const uint32_t wave = threadIdx.x >> 5;
 	const uint32_t lane = threadIdx.x & 31u;
 	const uint32_t row  = blockIdx.x * 4u + wave;
@@ -379,9 +427,10 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          
 	const uint64_t off = is_r ? (static_cast<uint64_t>(t) * n_heads + h) * rel_dim
 				  : (is_q ? (static_cast<uint64_t>(t) * n_heads + h) * head_dim
 					  : (static_cast<uint64_t>(t) * n_kv_heads + h) * head_dim);
-	const float *src   = is_q ? q : (is_r ? rel : (is_k ? k : v));
-	const float *scale = is_q ? (q_clip_scale + static_cast<uint64_t>(h) * head_dim)
-				  : (is_r ? (rel_clip_scale + static_cast<uint64_t>(h) * rel_dim) : nullptr);
+	const uint64_t kv_dst = kv_dst_base + off;
+	const float   *src    = is_q ? q : (is_r ? rel : (is_k ? k : v));
+	const float   *scale  = is_q ? (q_clip_scale + static_cast<uint64_t>(h) * head_dim)
+				     : (is_r ? (rel_clip_scale + static_cast<uint64_t>(h) * rel_dim) : nullptr);
 
 	float x[INK2_MAX_HD / 32u];
 	float ss = 0.0f;
@@ -406,7 +455,7 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          
 		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
 			const uint32_t i = lane + 32u * e;
 			if (i < len)
-				v_out[off + i] = f32_to_f16_bits(x[e] * s);
+				v_out[kv_dst + i] = f32_to_f16_bits(x[e] * s);
 		}
 		return;
 	}
@@ -420,13 +469,76 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          
 			continue;
 		float a = x[e] * f;
 		if (is_k) {
-			k_out[off + i] = f32_to_f16_bits(a);
+			k_out[kv_dst + i] = f32_to_f16_bits(a);
 		} else {
 			if (apply_tau != 0u)
 				a *= tau;
 			(is_q ? q : rel)[off + i] = a;
 		}
 	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          *q,
+								 float          *rel,
+								 const float    *k,
+								 const float    *v,
+								 const float    *q_clip_scale,
+								 const float    *rel_clip_scale,
+								 uint16_t       *k_out,
+								 uint16_t       *v_out,
+								 uint32_t        n_heads,
+								 uint32_t        n_kv_heads,
+								 uint32_t        head_dim,
+								 uint32_t        rel_dim,
+								 uint32_t        pos,
+								 uint32_t        apply_tau,
+								 uint32_t        log_floor,
+								 float           log_alpha,
+								 float           qk_clip,
+								 float           rel_clip,
+								 float           rms_eps)
+{
+	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_out, v_out, 0ull,
+			    blockIdx.y, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau,
+			    log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
+}
+
+/* -------------------------------------------------------------------------- */
+/* ink2_qkrv_kv_commit: single-token decode (n_tokens == 1) fused Q/K/R/V     */
+/*   preparation writing F16 K / V directly into ring slot (pos % kv_rows).   */
+/*   Safe before ink2_attention because every history key j in [j0, pos - 1]  */
+/*   maps to a distinct slot j % kv_rows != pos % kv_rows.                    */
+/*   Grid: (ceil((2 H + 2 Hkv) / 4), 1, 1), Block: (128, 1, 1)                */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit(float       *q,
+								      float       *rel,
+								      const float *k,
+								      const float *v,
+								      const float *q_clip_scale,
+								      const float *rel_clip_scale,
+								      uint16_t    *k_cache,
+								      uint16_t    *v_cache,
+								      uint32_t     n_heads,
+								      uint32_t     n_kv_heads,
+								      uint32_t     head_dim,
+								      uint32_t     rel_dim,
+								      uint32_t     pos,
+								      uint32_t     kv_rows,
+								      uint32_t     apply_tau,
+								      uint32_t     log_floor,
+								      float        log_alpha,
+								      float        qk_clip,
+								      float        rel_clip,
+								      float        rms_eps)
+{
+	if (kv_rows == 0u)
+		return;
+	const uint64_t slot_off = static_cast<uint64_t>(pos % kv_rows) *
+				  static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
+	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, slot_off,
+			    0u, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau,
+			    log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -675,11 +787,12 @@ extern "C" __global__ __launch_bounds__(128) void ink2_router(const float *logit
 	}
 
 	if (lane < top_k) {
-		const float denom = (norm_weights != 0u) ? (sum + 1e-20f) : 1.0f;
-		const float wt    = my_p / denom * weights_scale;
-		const uint64_t o  = static_cast<uint64_t>(t) * top_k + lane;
-		expert_ids[o]     = static_cast<int32_t>(my_e);
-		expert_weights[o] = wt * down_scale[my_e];
+		const float    denom = (norm_weights != 0u) ? (sum + 1e-20f) : 1.0f;
+		const float    wt    = my_p / denom * weights_scale;
+		const float    ds    = (down_scale != nullptr) ? down_scale[my_e] : 1.0f;
+		const uint64_t o     = static_cast<uint64_t>(t) * top_k + lane;
+		expert_ids[o]        = static_cast<int32_t>(my_e);
+		expert_weights[o]    = wt * ds;
 	}
 }
 

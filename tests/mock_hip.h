@@ -31,6 +31,24 @@ struct mock_hip_launch_record {
 	unsigned long long args[MOCK_HIP_MAX_ARGS];   /* pointers / u32 / u64 values; f32 as its bit pattern */
 };
 
+/*
+ * Bounded log of successful hipMemcpyAsync calls (destination, source, byte count, direction): the
+ * chunk structure of one large upload and the tensor layout of a shared-slab transfer are visible to
+ * tests without decoding the copied bytes.
+ */
+#define MOCK_HIP_COPY_LOG_CAP 512
+
+#define MOCK_HIP_COPY_H2D 1
+#define MOCK_HIP_COPY_D2H 2
+#define MOCK_HIP_COPY_D2D 3
+
+struct mock_hip_copy_record {
+	const void *dst;
+	const void *src;
+	size_t      bytes;
+	int         kind; /* MOCK_HIP_COPY_H2D / D2H / D2D (the HIP memcpy kind) */
+};
+
 struct mock_hip_state {
 	int          fail_init;
 	int          device_count;
@@ -75,6 +93,16 @@ struct mock_hip_state {
 	 */
 	int                           launch_log_count;
 	struct mock_hip_launch_record launch_log[MOCK_HIP_LAUNCH_LOG_CAP];
+	/*
+	 * Appended after launch_log: successful copies in order since the last reset.
+	 * copy_log_count saturates at MOCK_HIP_COPY_LOG_CAP (memcpy_count keeps counting); tests clear
+	 * the log by zeroing copy_log_count. While copy_skip_h2d_data is nonzero a host-to-device copy
+	 * is logged but moves no bytes, so a test can upload a multi-hundred-MiB plane without ever
+	 * touching its pages.
+	 */
+	int                         copy_skip_h2d_data;
+	int                         copy_log_count;
+	struct mock_hip_copy_record copy_log[MOCK_HIP_COPY_LOG_CAP];
 };
 
 struct mock_hip_state *mock_hip_get_state(void);
