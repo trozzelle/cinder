@@ -491,7 +491,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_inkling2
 	./$(ASAN_DIR)/test_engine_moe_grouping
 	./$(ASAN_DIR)/test_engine_prefill_math
-	./$(ASAN_DIR)/test_engine_kv_pool
+	./$(ASAN_DIR)/test_engine_kv_pool --cpu-only
 	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_inkling2_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
 	./$(ASAN_DIR)/test_engine_batch
@@ -510,6 +510,7 @@ test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_fp8_metal
 	./$(ASAN_DIR)/test_engine_exl3_metal
 	./$(ASAN_DIR)/test_engine_inkling2_metal
+
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm

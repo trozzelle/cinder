@@ -49,7 +49,7 @@ done
 [[ -n "$VERSION" ]] || die "--version is required"
 [[ -n "$SHA256" ]] || die "--sha256 is required"
 
-SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
+SEMVER_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
 if [[ ! "$VERSION" =~ $SEMVER_RE ]]; then
   die "invalid --version '$VERSION' (expected SemVer X.Y.Z without leading 'v')"
 fi

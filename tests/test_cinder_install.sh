@@ -203,7 +203,7 @@ bash "$ROOT/scripts/render-homebrew-formula.sh" \
 cmp -s "$RENDERED_FORMULA" "$RENDERED_STDOUT" || fail "stdout render differs from --output file"
 
 # Invalid version inputs must fail
-for bad_ver in "v0.1.0" "0.1" "not-a-version" ""; do
+for bad_ver in "v0.1.0" "0.1" "not-a-version" "1.2.3+build" "1.2.3-." "1.2.3-.." "1.2.3-" ""; do
   if bash "$ROOT/scripts/render-homebrew-formula.sh" \
       --version "$bad_ver" --sha256 "$DIST_SHA256" >/dev/null 2>&1; then
     fail "render-homebrew-formula should reject invalid version '$bad_ver'"

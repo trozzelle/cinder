@@ -40,6 +40,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       sha256: ${{ steps.formula.outputs.sha256 }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,18 +60,23 @@ jobs:
             should_publish="true"
           else
             raw_version="$INPUT_VERSION"
-            should_publish="false"
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              should_publish="false"
+            else
+              should_publish="true"
+            fi
           fi
 
           version="${raw_version#v}"
-          semver_re='^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
           if [[ ! "$version" =~ $semver_re ]]; then
-            echo "error: invalid release version '$raw_version' (expected SemVer X.Y.Z)" >&2
+            echo "error: invalid release version '$raw_version' (expected SemVer X.Y.Z without build metadata)" >&2
             exit 1
           fi
 
-          if [[ "$INPUT_DRY_RUN" == "true" ]]; then
-            should_publish="false"
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
           fi
 
           include_hip="false"
@@ -82,10 +88,11 @@ jobs:
             echo "version=${version}"
             echo "tag=v${version}"
             echo "should_publish=${should_publish}"
+            echo "is_prerelease=${is_prerelease}"
             echo "include_hip=${include_hip}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Release version: ${version} (tag=v${version}, publish=${should_publish}, include_hip=${include_hip})"
+          echo "Release version: ${version} (tag=v${version}, publish=${should_publish}, prerelease=${is_prerelease}, include_hip=${include_hip})"
 
       - name: Print host and toolchain versions
         run: |
@@ -120,9 +127,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$INCLUDE_HIP" == "true" ]]; then
-            make dist VERSION="$VERSION" NO_DEPS=1
+            make dist VERSION="$VERSION" NO_DEPS=1 STAGE_EXISTING=1
           else
-            make dist VERSION="$VERSION" NO_HIP=1 NO_DEPS=1
+            make dist VERSION="$VERSION" NO_HIP=1 NO_DEPS=1 STAGE_EXISTING=1
           fi
 
           ARCHIVE="dist/cinder-${VERSION}-macos-arm64.tar.gz"
@@ -138,13 +145,24 @@ jobs:
           tar -xzf "$ARCHIVE" -C "$TMP_EXTRACT"
           EXTRACTED="$TMP_EXTRACT/cinder-${VERSION}-macos-arm64"
 
-          for artifact in \
-            "$EXTRACTED/bin/cinder" \
-            "$EXTRACTED/libexec/cinder/cinderd" \
-            "$EXTRACTED/libexec/cinder/cinder-stat" \
-            "$EXTRACTED/libexec/cinder/cinder-infer" \
-            "$EXTRACTED/libexec/cinder/cinder-serve" \
-            "$EXTRACTED/lib/libcinder_metal.dylib"; do
+          ARTIFACTS=(
+            "$EXTRACTED/bin/cinder"
+            "$EXTRACTED/libexec/cinder/cinderd"
+            "$EXTRACTED/libexec/cinder/cinder-stat"
+            "$EXTRACTED/libexec/cinder/cinder-infer"
+            "$EXTRACTED/libexec/cinder/cinder-serve"
+            "$EXTRACTED/lib/libcinder_metal.dylib"
+          )
+          if [[ "$INCLUDE_HIP" == "true" ]]; then
+            ARTIFACTS+=(
+              "$EXTRACTED/lib/libamdhip64.dylib"
+              "$EXTRACTED/lib/libmlg_drm.dylib"
+              "$EXTRACTED/lib/libdrm_mlg.dylib"
+            )
+            test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
+          fi
+
+          for artifact in "${ARTIFACTS[@]}"; do
             test -f "$artifact"
             bad="$(otool -L "$artifact" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
             if [[ -n "$bad" ]]; then
@@ -153,8 +171,8 @@ jobs:
             fi
           done
 
-          (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -q "$VERSION")
-          (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -q "Usage: cinder gpu")
+          (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
+          (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
 
           make test-cinder-install
 
@@ -187,8 +205,10 @@ jobs:
         if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           VERSION: ${{ steps.meta.outputs.version }}
           TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           ASSETS=(
@@ -201,8 +221,11 @@ jobs:
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             EXTRA_ARGS=()
-            if [[ "$VERSION" == *-* ]]; then
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
               EXTRA_ARGS+=(--prerelease)
+            fi
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              EXTRA_ARGS+=(--target "$GITHUB_SHA")
             fi
             gh release create "$TAG" "${ASSETS[@]}" \
               --title "Cinder ${TAG}" \
@@ -213,7 +236,7 @@ jobs:
   update-homebrew-tap:
     name: Open Homebrew tap formula PR
     needs: build-and-release
-    if: needs.build-and-release.outputs.should_publish == 'true' && vars.HOMEBREW_TAP_REPO != ''
+    if: needs.build-and-release.outputs.should_publish == 'true' && needs.build-and-release.outputs.is_prerelease != 'true' && vars.HOMEBREW_TAP_REPO != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -269,7 +292,9 @@ jobs:
 
           git add Formula/cinder.rb
           git commit -m "cinder ${VERSION}"
-          git push --force-with-lease origin "HEAD:${BRANCH}"
+          git fetch origin "refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+          REMOTE_OID="$(git rev-parse --verify "refs/remotes/origin/${BRANCH}" 2>/dev/null || true)"
+          git push --force-with-lease="refs/heads/${BRANCH}:${REMOTE_OID}" origin "HEAD:${BRANCH}"
 
           if gh pr list --repo "$TAP_REPO" --head "$BRANCH" --state open --json number --jq 'length' | grep -q '^0$'; then
             gh pr create \
