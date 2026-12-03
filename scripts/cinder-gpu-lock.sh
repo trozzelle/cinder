@@ -88,6 +88,10 @@ if [[ ! -d "$LOCK_PARENT" ]]; then
 	echo "cinder-gpu-lock: lock parent directory does not exist: ${LOCK_PARENT}" >&2
 	exit 2
 fi
+if [[ ! -w "$LOCK_PARENT" ]]; then
+	echo "cinder-gpu-lock: lock parent directory is not writable: ${LOCK_PARENT}" >&2
+	exit 2
+fi
 if [[ -e "$LOCK_DIR" && ! -d "$LOCK_DIR" ]]; then
 	echo "cinder-gpu-lock: lock path exists and is not a directory: ${LOCK_DIR}" >&2
 	exit 2
@@ -117,13 +121,17 @@ release_lock() {
 on_signal() {
 	local sig="$1"
 	if [[ -n "$CMD_PID" ]]; then
-		# Non-interactive bash starts background children with SIGINT ignored,
-		# so forward SIGTERM on both INT and TERM to stop the child promptly.
+		# Forward SIGTERM to the direct child in case the signal was delivered
+		# only to this wrapper rather than the whole foreground process group.
 		kill -TERM "$CMD_PID" 2>/dev/null || true
 		wait "$CMD_PID" 2>/dev/null || true
 		CMD_PID=""
 	fi
 	release_lock
+	# Re-raise the signal so calling shells/loops observe signal termination
+	# (WIFSIGNALED) instead of continuing after a normal exit 130/143.
+	trap - "$sig" EXIT
+	kill -"$sig" "$$" 2>/dev/null || true
 	if [[ "$sig" == "INT" ]]; then
 		exit 130
 	fi
@@ -156,7 +164,7 @@ is_pid_alive() {
 }
 
 dir_mtime() {
-	stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || true
+	stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || true
 }
 
 # Serialize stale-lock inspection/reaping via ${LOCK_DIR}.reap so concurrent
@@ -263,7 +271,15 @@ while true; do
 done
 
 set +e
-"$@" <&0 &
+# Non-interactive bash starts background children with SIGINT and SIGQUIT
+# ignored, which grandchildren inherit (causing terminal Ctrl-C to miss them).
+# Reset INT/QUIT to DEFAULT via perl before exec so the wrapped process tree
+# behaves like a normal foreground command.
+if command -v perl >/dev/null 2>&1; then
+	perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or do { print STDERR "cinder-gpu-lock: $ARGV[0]: $!\n"; exit 127 }' -- "$@" <&0 &
+else
+	"$@" <&0 &
+fi
 CMD_PID=$!
 wait "$CMD_PID"
 RC=$?
