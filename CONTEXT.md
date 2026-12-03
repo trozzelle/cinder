@@ -121,8 +121,12 @@ _Avoid_: Dashboard service, metrics daemon
 ### Unified CLI & Packaging
 
 **`cinder` CLI**:
-The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `status`/`stat`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, and `version`, and enforces mode-aware fail-fast `cinderd` checks (allowing `single-metal`/`single-cpu` without `cinderd`).
+The zero-dependency native C++20 orchestrator (`src/cli/`, built as `bin/cinder`) that resolves its installation prefix relative to `_NSGetExecutablePath()` + `realpath()`, provides `serve`, `chat`, `infer`, `pull`, `models`, `daemon`, `gpu`, `status`/`stat`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, and `version`, and enforces mode-aware fail-fast `cinderd` checks (allowing `single-metal`/`single-cpu` without `cinderd`).
 _Avoid_: Wrapper script, shell launcher
+
+**GPU Scheduler (`cinder gpu`)**:
+The zero-daemon multi-device GPU coordinator (`src/cli/cinder_gpu_state.{h,cpp}`, `src/cli/cinder_gpu.{h,cpp}`) scheduling exclusive Apple Silicon Metal and AMD R9700 leases across concurrent processes via `flock(2)` on `~/.cache/cinder/gpu/coord.lock` (or `$CINDER_GPU_STATE_DIR`) and atomic `state.json` persistence, supporting parallel single-GPU execution, strict FIFO dual-GPU (`both`/`all`) head-of-line reservation, per-device pause isolation, process-group/TTY signal cleanup, double-fork detached async workers (`submit`/`wait`/`logs`/`cancel`), process-group-aware dead-PID reaping, live `cinderd` telemetry, and lock-free `transition_pid` LaunchAgent auto-yield/drain-restore for `com.cinder.loom-serve` and `com.cinder.serve`.
+_Avoid_: GPU daemon, job server, lock script
 
 **Relocatable Install Prefix**:
 The self-contained directory tree (`~/.local/cinder` by default, staged by `scripts/install-prefix.sh` via `./install.sh`, `make install`, or `make dist`) containing `bin/cinder`, `libexec/cinder/`, `lib/` (with `@rpath`/`@loader_path`/`@executable_path` Mach-O relocation verified by `otool -L`), `share/cinder/` (`VERSION`, `install.json`, `r9700_ops.hsaco`, `rocm-sysroot/`), and `share/vulkan/icd.d/radeon_icd.json`.
