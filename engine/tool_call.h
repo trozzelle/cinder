@@ -105,6 +105,7 @@ private:
 	bool                             leading_ws_only_ = true;
 	size_t                           skipped_close_   = std::string::npos; /* first closing tag read as value text */
 	bool                             well_formed_     = false;
+	bool                             answer_text_     = false; /* well formed: the answer is a JSON value, not calls */
 
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
 	bool parse_block(const std::string &open, const std::string &body, std::vector<ParsedToolCall> &out_calls,

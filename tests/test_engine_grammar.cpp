@@ -1383,6 +1383,12 @@ void test_round4_regressions()
 		ParseOut fjson = feed("{\"syntax\": \"<function=name>\"}", chunk, true);
 		CHECK(fjson.calls.empty() && fjson.content == "{\"syntax\": \"<function=name>\"}",
 		      "well-formed JSON answer with <function= text" + cs + ": content='" + fjson.content + "'");
+		/* Under a grammar an answer that starts as JSON stays answer text, even when its strings quote <tool_call> markup. */
+		const std::string quoted =
+			R"({"answer": "use <tool_call>\n<function=f>\n<parameter=note>\nx\n</parameter>\n</function>\n</tool_call>"})";
+		ParseOut tq = feed(quoted, chunk, true);
+		CHECK(tq.calls.empty() && tq.content == quoted,
+		      "well-formed JSON answer quoting <tool_call> markup" + cs + ": " + std::to_string(tq.calls.size()) + " calls");
 	}
 	std::printf("[PASS] round4_regressions\n");
 }

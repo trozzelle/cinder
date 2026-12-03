@@ -785,6 +785,28 @@ void ToolCallStreamParser::drain(std::string &out_content, std::vector<ParsedToo
 
 	static constexpr std::string_view kToolOpen = "<tool_call>", kToolClose = "</tool_call>";
 	static constexpr std::string_view kFnOpen = "<function=", kFnClose = "</function>";
+	/*
+	 * Under a grammar the answer is either tool calls, which start with <tool_call>, or one JSON
+	 * value: once it starts with anything else, all of it is answer text, tag-like strings included.
+	 */
+	if (well_formed_ && leading_ws_only_ && state_ == State::Text) {
+		const size_t first = pending_.find_first_not_of(" \t\r\n");
+		if (first == std::string::npos) {
+			if (!final)
+				return;
+		} else {
+			const std::string_view rest = std::string_view(pending_).substr(first);
+			if (!final && rest.size() < kToolOpen.size() && kToolOpen.substr(0, rest.size()) == rest)
+				return;
+			leading_ws_only_ = false;
+			answer_text_     = rest.substr(0, kToolOpen.size()) != kToolOpen;
+		}
+	}
+	if (answer_text_) {
+		emit_text(pending_);
+		pending_.clear();
+		return;
+	}
 	for (;;) {
 		if (state_ == State::Text) {
 			size_t at = pending_.find(kToolOpen);
