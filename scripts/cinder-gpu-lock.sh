@@ -118,13 +118,162 @@ release_lock() {
 	fi
 }
 
+collect_signal_targets() {
+	local cmd_pid="$1"
+	local self_pid="$$"
+	ps -axo pid=,ppid=,pgid= 2>/dev/null | awk -v self="$self_pid" -v cmd="$cmd_pid" '
+		{
+			p = $1 + 0
+			pp[p] = $2 + 0
+			pg[p] = $3 + 0
+			pids[++n] = p
+			if (pp[p] == self && p != cmd) {
+				helper[p] = 1
+			}
+		}
+		function is_under(pid, root,    cur, steps) {
+			cur = pid
+			steps = 0
+			while (cur > 1 && steps < 128) {
+				if (cur == root) return 1
+				if (!(cur in pp)) break
+				cur = pp[cur]
+				steps++
+			}
+			return 0
+		}
+		function is_helper(pid,    cur, steps) {
+			cur = pid
+			steps = 0
+			while (cur > 1 && steps < 128) {
+				if (cur in helper) return 1
+				if (!(cur in pp)) break
+				cur = pp[cur]
+				steps++
+			}
+			return 0
+		}
+		END {
+			self_leader = (self in pg && pg[self] == self) ? 1 : 0
+			for (i = 1; i <= n; i++) {
+				p = pids[i]
+				if (p == self || is_helper(p)) continue
+				if (is_under(p, cmd)) {
+					print p
+				} else if (self_leader && pg[p] == self) {
+					print p
+				}
+			}
+		}
+	' || true
+}
+
+is_pid_non_zombie() {
+	local p="$1"
+	local stat_val=""
+	if ! kill -0 "$p" 2>/dev/null; then
+		return 1
+	fi
+	stat_val="$(ps -o stat= -p "$p" 2>/dev/null | tr -d '[:space:]' || true)"
+	[[ -n "$stat_val" && "$stat_val" != Z* ]]
+}
+
+stop_command_tree() {
+	local cmd_pid="$1"
+	local -a targets=()
+	local p=""
+
+	while IFS= read -r p; do
+		[[ "$p" =~ ^[0-9]+$ ]] && targets+=("$p")
+	done < <(collect_signal_targets "$cmd_pid")
+
+	# Ensure the direct child is always tracked even if ps missed it.
+	local found_cmd=0
+	for p in "${targets[@]+"${targets[@]}"}"; do
+		if [[ "$p" == "$cmd_pid" ]]; then
+			found_cmd=1
+			break
+		fi
+	done
+	if [[ "$found_cmd" -eq 0 ]]; then
+		targets+=("$cmd_pid")
+	fi
+
+	# Signal descendants first so an intermediate shell cannot exit on SIGTERM
+	# and orphan grandchildren before we terminate them.
+	for p in "${targets[@]+"${targets[@]}"}"; do
+		if [[ "$p" != "$cmd_pid" ]]; then
+			kill -TERM "$p" 2>/dev/null || true
+		fi
+	done
+	kill -TERM "$cmd_pid" 2>/dev/null || true
+
+	# Wait with bounded timeout for the child and every descendant to exit,
+	# sweeping any late-spawned descendants in the process tree/group.
+	local i=0
+	local any_alive=0
+	while [[ "$i" -lt 25 ]]; do
+		if [[ -n "$cmd_pid" ]] && ! is_pid_non_zombie "$cmd_pid"; then
+			wait "$cmd_pid" 2>/dev/null || true
+		fi
+		while IFS= read -r p; do
+			[[ "$p" =~ ^[0-9]+$ ]] || continue
+			local known=0
+			local cur=""
+			for cur in "${targets[@]+"${targets[@]}"}"; do
+				if [[ "$cur" == "$p" ]]; then
+					known=1
+					break
+				fi
+			done
+			if [[ "$known" -eq 0 ]]; then
+				targets+=("$p")
+				kill -TERM "$p" 2>/dev/null || true
+			fi
+		done < <(collect_signal_targets "$cmd_pid")
+
+		any_alive=0
+		for p in "${targets[@]+"${targets[@]}"}"; do
+			if kill -0 "$p" 2>/dev/null; then
+				any_alive=1
+				break
+			fi
+		done
+		if [[ "$any_alive" -eq 0 ]]; then
+			break
+		fi
+		sleep 0.05
+		i=$((i + 1))
+	done
+
+	# SIGKILL fallback if any process ignored SIGTERM or failed to unwind in time.
+	if [[ "$any_alive" -eq 1 ]]; then
+		for p in "${targets[@]+"${targets[@]}"}"; do
+			kill -KILL "$p" 2>/dev/null || true
+		done
+		wait "$cmd_pid" 2>/dev/null || true
+		local j=0
+		while [[ "$j" -lt 10 ]]; do
+			any_alive=0
+			for p in "${targets[@]+"${targets[@]}"}"; do
+				if kill -0 "$p" 2>/dev/null; then
+					any_alive=1
+					break
+				fi
+			done
+			[[ "$any_alive" -eq 0 ]] && break
+			sleep 0.05
+			j=$((j + 1))
+		done
+	else
+		wait "$cmd_pid" 2>/dev/null || true
+	fi
+}
+
 on_signal() {
 	local sig="$1"
 	if [[ -n "$CMD_PID" ]]; then
-		# Forward SIGTERM to the direct child in case the signal was delivered
-		# only to this wrapper rather than the whole foreground process group.
-		kill -TERM "$CMD_PID" 2>/dev/null || true
-		wait "$CMD_PID" 2>/dev/null || true
+		stop_command_tree "$CMD_PID"
 		CMD_PID=""
 	fi
 	release_lock

@@ -2046,11 +2046,8 @@ inline void moe_gate_up_situ_impl(device const float          *X          ,
 	const float es = gu_scale[eid];
 	const float g  = dot_quant_row_simd<QTYPE>(xt, grow, p.d_model, lane) * es;
 	const float u  = dot_quant_row_simd<QTYPE>(xt, urow, p.d_model, lane) * es;
-	if (lane == 0u) {
-		const float gate = p.beta * precise::tanh(g / p.beta) * (1.0f / (1.0f + precise::exp(-g)));
-		const float lin  = p.linear_beta * precise::tanh(u / p.linear_beta);
-		moe_act[ulong(tk) * ulong(p.d_ff_exp) + ulong(r)] = gate * lin;
-	}
+	if (lane == 0u)
+		moe_act[ulong(tk) * ulong(p.d_ff_exp) + ulong(r)] = situ_f32(g, u, p.beta, p.linear_beta);
 }
 
 #define DEFINE_MOE_GATE_UP_SITU_KERNEL(NAME, QTYPE)                                     \
@@ -2359,6 +2356,89 @@ DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q5_k,   GGML_Q5_K,   half)
 DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(q6_k,   GGML_Q6_K,   half)
 DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(iq4_nl, GGML_IQ4_NL, half)
 DEFINE_MOE_GROUPED_GGML_MMA_KERNELS(nvfp4,  GGML_NVFP4,  half)
+
+/*
+ * moe_grouped_gate_up_situ_<type>_mma:
+ *   Grid: (ceil(d_ff_exp / 64), tile_count, 1) from moe_group_tokens
+ *   Fused [2 * d_ff_exp, d_model] gate/up experts with per-expert output scale
+ *   gu_scale[exp_start + local_exp] and the Inkling 2 SiTU activation.
+ */
+template <uint QTYPE, typename T_MMA>
+inline void moe_grouped_gate_up_situ_ggml_mma_impl(device const float                     *sorted_x,
+						   device const uchar                     *gate_up_w,
+						   device const float                     *gu_scale,
+						   device const MetalMoeTileDesc          *tile_map,
+						   device float                           *sorted_act,
+						   constant MetalMoeGroupedGgmlSituParams &p,
+						   threadgroup float                      *sh_mem,
+						   uint2                                   tgid,
+						   uint                                    tid,
+						   uint                                    sg)
+{
+	const uint n0 = tgid.x * MMA_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+
+	threadgroup T_MMA *sh_A  = (threadgroup T_MMA *)sh_mem;
+	threadgroup T_MMA *sh_Bg = sh_A + MMA_BM * MMA_LD;
+	threadgroup T_MMA *sh_Bu = sh_Bg + MMA_BN * MMA_LD;
+	const uint sg_m    = sg >> 1;
+	const uint sg_n    = sg & 1u;
+	const uint n_valid = min(MMA_BN, p.R - n0);
+	device const float *Xt = sorted_x + ulong(td.m_start) * ulong(p.K);
+	device const uchar *Wg = gate_up_w + ulong(td.local_exp) * p.exp_stride +
+				 ulong(n0) * ulong(p.row_bytes);
+	device const uchar *Wu = Wg + p.up_base_offset;
+	const float es = gu_scale[p.exp_start + td.local_exp];
+
+	simdgroup_float8x8 acc_g[2][4];
+	simdgroup_float8x8 acc_u[2][4];
+	metal_mma_zero_acc(acc_g);
+	metal_mma_zero_acc(acc_u);
+	for (uint k0 = 0u; k0 < p.K; k0 += MMA_BK) {
+		metal_mma_load_a_tile<T_MMA>(sh_A, Xt, 0u, k0, td.m_len, p.K, tid);
+		ggml_load_b_tile<QTYPE, T_MMA, MMA_LD>(sh_Bg, Wg, p.row_bytes, n_valid, k0, p.K, tid);
+		ggml_load_b_tile<QTYPE, T_MMA, MMA_LD>(sh_Bu, Wu, p.row_bytes, n_valid, k0, p.K, tid);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		metal_mma_kstep2<T_MMA>(sh_A, sh_Bg, sh_Bu, acc_g, acc_u, sg_m, sg_n);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+	metal_mma_epilogue_situ_store(sh_mem, sorted_act + ulong(td.m_start) * ulong(p.R),
+				      acc_g, acc_u, es, p.beta, p.linear_beta,
+				      0u, n0, td.m_len, p.R, sg_m, sg_n, tid);
+}
+
+#define DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(SUFFIX, QTYPE, T_MMA)                                \
+kernel void moe_grouped_gate_up_situ_##SUFFIX##_mma(                                                \
+		device const float                     *sorted_x   [[buffer(0)]],                   \
+		device const uchar                     *gate_up_w  [[buffer(1)]],                   \
+		device const float                     *gu_scale   [[buffer(2)]],                   \
+		device const MetalMoeTileDesc          *tile_map   [[buffer(3)]],                   \
+		device float                           *sorted_act [[buffer(4)]],                   \
+		constant MetalMoeGroupedGgmlSituParams &p          [[buffer(5)]],                   \
+		uint2 tgid                                         [[threadgroup_position_in_grid]],\
+		uint  tid                                          [[thread_index_in_threadgroup]], \
+		uint  sg                                           [[simdgroup_index_in_threadgroup]]) \
+{                                                                                                    \
+	threadgroup float sh_mem[MMA_SMEM_GATE_UP_FLOATS];                                           \
+	moe_grouped_gate_up_situ_ggml_mma_impl<QTYPE, T_MMA>(sorted_x, gate_up_w, gu_scale,          \
+							     tile_map, sorted_act, p, sh_mem,        \
+							     tgid, tid, sg);                         \
+}
+
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(f32,    GGML_F32,    half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(f16,    GGML_F16,    half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(bf16,   GGML_BF16,   bfloat)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q4_0,   GGML_Q4_0,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q5_0,   GGML_Q5_0,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q5_1,   GGML_Q5_1,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q8_0,   GGML_Q8_0,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q4_k,   GGML_Q4_K,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q5_k,   GGML_Q5_K,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(q6_k,   GGML_Q6_K,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(iq4_nl, GGML_IQ4_NL, half)
+DEFINE_MOE_GROUPED_SITU_GGML_MMA_KERNEL(nvfp4,  GGML_NVFP4,  half)
 
 #endif /* CINDER_METAL4_COMPANION */
 

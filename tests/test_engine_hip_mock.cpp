@@ -87,17 +87,18 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 38 scalar + 36 WMMA + 12 SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6 = 171 symbols.
+ *   GGML 38 scalar + 36 WMMA + 12 SiTU + 12 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6 = 183 symbols.
  */
-constexpr size_t kSymGgmlWmma = 38u;
-constexpr size_t kSymGgmlSitu = 74u;
-constexpr size_t kSymMlx      = 86u;
-constexpr size_t kSymMlxWmma  = 106u;
-constexpr size_t kSymFp8      = 124u;
-constexpr size_t kSymFp8Wmma  = 129u;
-constexpr size_t kSymExl3     = 135u;
-constexpr size_t kSymFp4      = 165u;
-constexpr size_t kSymTotal    = 171u;
+constexpr size_t kSymGgmlWmma     = 38u;
+constexpr size_t kSymGgmlSitu     = 74u;
+constexpr size_t kSymGgmlSituWmma = 86u;
+constexpr size_t kSymMlx          = 98u;
+constexpr size_t kSymMlxWmma      = 118u;
+constexpr size_t kSymFp8          = 136u;
+constexpr size_t kSymFp8Wmma      = 141u;
+constexpr size_t kSymExl3         = 147u;
+constexpr size_t kSymFp4          = 177u;
+constexpr size_t kSymTotal        = 183u;
 
 struct TempFile {
 	std::string path;
@@ -1094,7 +1095,7 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 38 + 36 + 12 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3 and 6 FP4 = 171 quant symbols */
+	/* Full load resolves 38 + 36 + 12 + 12 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3 and 6 FP4 = 183 quant symbols */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
@@ -1106,7 +1107,9 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymGgmlWmma] == "matmul_f32_wmma");
 	CHECK(loader.names[kSymGgmlSitu - 1u] == "moe_grouped_down_nvfp4_wmma");
 	CHECK(loader.names[kSymGgmlSitu] == "moe_gate_up_situ_f32");
-	CHECK(loader.names[kSymMlx - 1u] == "moe_gate_up_situ_nvfp4");
+	CHECK(loader.names[kSymGgmlSituWmma - 1u] == "moe_gate_up_situ_nvfp4");
+	CHECK(loader.names[kSymGgmlSituWmma] == "moe_grouped_gate_up_situ_f32_wmma");
+	CHECK(loader.names[kSymMlx - 1u] == "moe_grouped_gate_up_situ_nvfp4_wmma");
 	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
 	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
 	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
@@ -3854,7 +3857,7 @@ void test_hip_wmma_registry()
 		return ok && cap.launches.empty();
 	};
 
-	/* 2. A load failure at ANY of the 60 *_wmma / grouped symbols or 12 SiTU symbols rolls the whole registry back */
+	/* 2. A load failure at ANY of the 60 *_wmma / grouped symbols or 24 SiTU symbols rolls the whole registry back */
 	size_t n_wmma_slots = 0u;
 	size_t n_situ_slots = 0u;
 	for (size_t slot = 0u; slot < kSymExl3; slot++) {
@@ -3872,7 +3875,7 @@ void test_hip_wmma_registry()
 		CHECK(all_unloaded(r));
 	}
 	CHECK(n_wmma_slots == 60u);
-	CHECK(n_situ_slots == 12u);
+	CHECK(n_situ_slots == 24u);
 
 	/* reset() drops every handle and a reload restores them */
 	reg.reset();

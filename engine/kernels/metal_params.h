@@ -765,6 +765,32 @@ struct Ink2SoftcapParams {
 	cinder_u32 pad1;
 };
 
+/* ink2_copy_bank: coalesced copy of n_blocks strided [count] slices in one dispatch. */
+struct Ink2CopyBankParams {
+	cinder_u64 src_stride; /* elements between consecutive source blocks */
+	cinder_u64 dst_stride; /* elements between consecutive destination blocks */
+	cinder_u32 count;      /* elements copied per block */
+	cinder_u32 n_blocks;   /* number of blocks copied */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* ink2_qkrv_kv_commit: single-token decode fused Q/K/R/V prep + KV ring write. */
+struct Ink2PrepCommitParams {
+	cinder_u32 pos;
+	cinder_u32 rows;       /* rows of the cache ring */
+	cinder_u32 H;
+	cinder_u32 Hkv;
+	cinder_u32 hd;
+	cinder_u32 R;
+	cinder_u32 log_floor;
+	cinder_u32 use_tau;    /* 1 on full-attention layers */
+	float      alpha;
+	float      qk_clip;
+	float      rel_clip;
+	float      rms_eps;
+};
+
 /* moe_gate_up_situ_<type>: fused gate/up experts with the per-expert scale and the SiTU activation. */
 struct MoeGateUpSituParams {
 	cinder_u64 exp_stride;     /* bytes between experts of the fused [2 * d_ff_exp, d_model] tensor */
@@ -783,6 +809,20 @@ struct MoeGateUpSituParams {
 	cinder_u32 pad2;
 };
 
+/* moe_grouped_gate_up_situ_<type>_{mma,mpp}: grouped fused gate/up experts with SiTU activation. */
+struct MetalMoeGroupedGgmlSituParams {
+	cinder_u64 exp_stride;     /* bytes between experts of fused [2 * d_ff_exp, d_model] */
+	cinder_u64 up_base_offset; /* byte offset of up rows inside an expert */
+	cinder_u32 K;              /* d_model */
+	cinder_u32 R;              /* d_ff_exp */
+	cinder_u32 row_bytes;
+	cinder_u32 exp_start;      /* global expert id of local_exp == 0 (indexes gu_scale) */
+	float      beta;           /* gate softcap */
+	float      linear_beta;    /* up softcap */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -798,11 +838,14 @@ static_assert(sizeof(Ink2MixParams) % 16u == 0u, "Ink2MixParams must be 16-byte 
 static_assert(sizeof(Ink2CtrlParams) % 16u == 0u, "Ink2CtrlParams must be 16-byte multiple");
 static_assert(sizeof(Ink2ConvParams) % 16u == 0u, "Ink2ConvParams must be 16-byte multiple");
 static_assert(sizeof(Ink2PrepParams) % 16u == 0u, "Ink2PrepParams must be 16-byte multiple");
+static_assert(sizeof(Ink2PrepCommitParams) % 16u == 0u, "Ink2PrepCommitParams must be 16-byte multiple");
 static_assert(sizeof(Ink2AttnParams) % 16u == 0u, "Ink2AttnParams must be 16-byte multiple");
 static_assert(sizeof(Ink2CommitParams) % 16u == 0u, "Ink2CommitParams must be 16-byte multiple");
+static_assert(sizeof(Ink2CopyBankParams) % 16u == 0u, "Ink2CopyBankParams must be 16-byte multiple");
 static_assert(sizeof(Ink2RouterParams) % 16u == 0u, "Ink2RouterParams must be 16-byte multiple");
 static_assert(sizeof(Ink2SoftcapParams) % 16u == 0u, "Ink2SoftcapParams must be 16-byte multiple");
 static_assert(sizeof(MoeGateUpSituParams) % 16u == 0u, "MoeGateUpSituParams must be 16-byte multiple");
+static_assert(sizeof(MetalMoeGroupedGgmlSituParams) % 16u == 0u, "MetalMoeGroupedGgmlSituParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */

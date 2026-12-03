@@ -22,10 +22,12 @@
 #import <Metal/Metal.h>
 
 #include "backend.h"
+#include "ggml_dequant.h"
 #include "inkling2_model.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
 #include "metal_quant_ops.h"
+#include "moe_grouping.h"
 #include "quant_format.h"
 
 #include <algorithm>
@@ -133,6 +135,31 @@ inline size_t f32_bytes(size_t elems)
 	return elems * sizeof(float);
 }
 
+void write_floats_wire(uint8_t *dst, const float *src, size_t n, bool wire_f32)
+{
+	if (wire_f32) {
+		std::memcpy(dst, src, n * sizeof(float));
+		return;
+	}
+	for (size_t i = 0u; i < n; i++) {
+		const uint16_t h = f32_to_f16(src[i]);
+		std::memcpy(dst + i * sizeof(uint16_t), &h, sizeof(uint16_t));
+	}
+}
+
+void read_floats_wire(const uint8_t *src, float *dst, size_t n, bool wire_f32)
+{
+	if (wire_f32) {
+		std::memcpy(dst, src, n * sizeof(float));
+		return;
+	}
+	for (size_t i = 0u; i < n; i++) {
+		uint16_t h = 0u;
+		std::memcpy(&h, src + i * sizeof(uint16_t), sizeof(uint16_t));
+		dst[i] = f16_to_f32(h);
+	}
+}
+
 /* Weights of one physical layer. */
 struct LayerGpu {
 	bool     swa         = false;
@@ -161,6 +188,7 @@ struct LayerGpu {
 	id<MTLBuffer> gate_up_scale   = nil;
 	id<MTLBuffer> down_scale      = nil;
 	id<MTLBuffer> msg_query       = nil;
+	std::vector<float> host_down_scale;
 
 	void release()
 	{
@@ -181,6 +209,7 @@ struct LayerGpu {
 					 &down_scale, &msg_query};
 		for (id<MTLBuffer> *b : bufs)
 			release_buf(*b);
+		host_down_scale.clear();
 	}
 };
 
@@ -194,13 +223,13 @@ struct VisitGpu {
 
 /* Transient buffers of one forward over up to `cap` tokens. */
 struct Scratch {
-	uint32_t cap = 0u;
+	uint32_t cap                   = 0u;
+	uint32_t moe_group_experts_cap = 0u;
 
-	id<MTLBuffer> hidden = nil; /* [cap][d]: embedding in, final residual out */
-	id<MTLBuffer> x[3]   = {};  /* rotating residual buffers [cap][d] */
-	id<MTLBuffer> blk     = nil; /* [max_blocks][cap][d] normalized block states */
-	id<MTLBuffer> fin_blk = nil; /* [max_blocks][cap][d] block states at the end of the stack */
-	id<MTLBuffer> bank    = nil; /* [max_blocks][cap][d] message bank of the previous pass */
+	id<MTLBuffer> hidden    = nil; /* [cap][d]: embedding in, current/final residual out */
+	id<MTLBuffer> x[3]      = {};  /* rotating residual buffers [cap][d] */
+	id<MTLBuffer> blk       = nil; /* [max_blocks][cap][d] normalized block states */
+	id<MTLBuffer> bank      = nil; /* [max_blocks][cap][d] message bank of the previous pass */
 	id<MTLBuffer> bank_out  = nil; /* [cap][d] residual at the end of the previous pass */
 	id<MTLBuffer> prelude_x = nil; /* [cap][d] residual at the end of the prelude */
 	id<MTLBuffer> in_buf = nil; /* [3][n][d] normalized q / k / v (and FFN) inputs */
@@ -215,18 +244,30 @@ struct Scratch {
 	id<MTLBuffer> dyn_k = nil, dyn_v = nil, att = nil;
 	id<MTLBuffer> kc = nil, vc = nil; /* [n][kv_dim] F16 chunk K / V */
 
-	id<MTLBuffer> router_logits  = nil;
-	id<MTLBuffer> expert_ids     = nil;
-	id<MTLBuffer> expert_weights = nil;
-	id<MTLBuffer> moe_act        = nil;
-	id<MTLBuffer> head_h         = nil; /* [cap][d] */
+	id<MTLBuffer> router_logits      = nil;
+	id<MTLBuffer> expert_ids         = nil;
+	id<MTLBuffer> expert_weights     = nil;
+	id<MTLBuffer> moe_act            = nil;
+	id<MTLBuffer> moe_expert_offsets = nil;
+	id<MTLBuffer> moe_tile_offsets   = nil;
+	id<MTLBuffer> moe_sorted_idx     = nil;
+	id<MTLBuffer> moe_tok_slot       = nil;
+	id<MTLBuffer> moe_tile_map       = nil;
+	id<MTLBuffer> moe_indirect       = nil;
+	id<MTLBuffer> moe_sorted_x       = nil;
+	id<MTLBuffer> split_ffn_in       = nil; /* [cap][d] pre-MoE normalized input for split-MoE */
+	id<MTLBuffer> split_local_out    = nil; /* [cap][d] local/remote MoE partial output */
+	id<MTLBuffer> head_h             = nil; /* [cap][d] */
 
 	void release()
 	{
-		id<MTLBuffer> *singles[] = {&hidden, &blk, &fin_blk, &bank, &bank_out, &prelude_x,
+		id<MTLBuffer> *singles[] = {&hidden, &blk, &bank, &bank_out, &prelude_x,
 					    &in_buf, &mixed, &msgs, &ctrl_g, &q, &k, &v, &rel, &sink,
 					    &gate, &dyn_k, &dyn_v, &att, &kc, &vc, &router_logits,
-					    &expert_ids, &expert_weights, &moe_act, &head_h};
+					    &expert_ids, &expert_weights, &moe_act,
+					    &moe_expert_offsets, &moe_tile_offsets, &moe_sorted_idx,
+					    &moe_tok_slot, &moe_tile_map, &moe_indirect, &moe_sorted_x,
+					    &split_ffn_in, &split_local_out, &head_h};
 		for (id<MTLBuffer> *b : singles)
 			release_buf(*b);
 		for (uint32_t i = 0u; i < 3u; i++) {
@@ -235,8 +276,21 @@ struct Scratch {
 			release_buf(ctrl_gain[i]);
 			release_buf(ctrl_forget[i]);
 		}
-		cap = 0u;
+		cap                   = 0u;
+		moe_group_experts_cap = 0u;
 	}
+};
+
+/* Cross-visit depth-residual and loop-pass metadata mirroring Scratch GPU buffers. */
+struct DepthMeta {
+	uint32_t visit_idx     = 0u;
+	uint32_t n_tokens      = 0u;
+	uint32_t nb            = 0u;
+	uint32_t n_bank        = 0u;
+	bool     has_prelude_x = false;
+	bool     has_bank      = false;
+
+	void clear() { *this = DepthMeta{}; }
 };
 
 /* Per-forward bookkeeping shared by the visit encoders. */
@@ -368,18 +422,32 @@ public:
 	{
 		if (!cfg.is_inkling2())
 			return -EINVAL;
-		/* The looped core and depth residuals need the whole stack on one backend. */
-		if (layer_start != 0u || layer_end != cfg.n_layers || !load_embed || !load_head ||
-		    slice.experts_only || slice.load_mtp || slice.exp_start != 0u ||
-		    (slice.exp_end != 0xFFFFFFFFu && slice.exp_end != cfg.n_experts))
+		if (slice.load_mtp)
 			return -ENOTSUP;
+		if (layer_start > layer_end || layer_end > cfg.n_layers)
+			return -EINVAL;
+		if (slice.experts_only && (load_embed || load_head || !cfg.is_moe()))
+			return -EINVAL;
+
+		const uint32_t e0 = slice.exp_start;
+		const uint32_t e1 = (slice.exp_end == 0xFFFFFFFFu) ? cfg.n_experts : slice.exp_end;
+		if (e0 > e1 || e1 > cfg.n_experts)
+			return -EINVAL;
+
 		int rc = check_kernel_limits(cfg);
 		if (rc != 0)
 			return rc;
 
+		Inkling2LoadPlan plan{};
+		plan.layer_start  = layer_start;
+		plan.layer_end    = layer_end;
+		plan.load_embed   = load_embed;
+		plan.load_head    = load_head;
+		plan.experts_only = slice.experts_only;
+
 		Inkling2Weights w;
 		std::string err;
-		rc = resolve_inkling2_weights(store, cfg, w, &err);
+		rc = resolve_inkling2_weights_slice(store, cfg, plan, w, &err);
 		if (rc != 0) {
 			if (!err.empty())
 				std::fprintf(stderr, "Inkling2MetalBackend: %s\n", err.c_str());
@@ -392,16 +460,31 @@ public:
 			scratch_.release();
 			release_buf(logits_buf_);
 			clear_weights();
-			cfg_      = cfg;
-			schedule_ = inkling2_visit_schedule(cfg_);
+			cfg_          = cfg;
+			schedule_     = inkling2_visit_schedule(cfg_);
+			layer_start_  = layer_start;
+			layer_end_    = layer_end;
+			has_embed_    = (!slice.experts_only && load_embed);
+			has_head_     = (!slice.experts_only && load_head);
+			experts_only_ = slice.experts_only;
+			exp_start_    = e0;
+			exp_end_      = e1;
 			rc = upload_weights(w);
 			if (rc != 0) {
 				clear_weights();
 				schedule_.clear();
+				layer_start_  = 0u;
+				layer_end_    = 0u;
+				has_embed_    = false;
+				has_head_     = false;
+				experts_only_ = false;
+				exp_start_    = 0u;
+				exp_end_      = 0u;
 			}
 		}
-		n_hidden_     = 0u;
-		n_fin_blocks_ = 0u;
+		n_hidden_ = 0u;
+		depth_.clear();
+		clear_split_state();
 		return rc;
 	}
 
@@ -415,6 +498,15 @@ public:
 			return -ENOTSUP;
 
 		(void)sync();
+		if (experts_only_) {
+			@autoreleasepool {
+				clear_state();
+			}
+			max_slots_   = kv.max_slots;
+			max_seq_len_ = kv.max_seq_len;
+			return 0;
+		}
+
 		const uint32_t kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
 		const size_t conv_bytes = f32_bytes(static_cast<size_t>(inkling2_conv_channels(cfg_)) *
 						    (cfg_.inkling2.shortconv_kernel - 1u));
@@ -425,8 +517,11 @@ public:
 			for (auto &slot : slots_) {
 				slot.resize(schedule_.size());
 				for (size_t v = 0u; v < schedule_.size() && rc == 0; v++) {
+					const uint32_t l = schedule_[v].layer;
+					if (l < layer_start_ || l >= layer_end_)
+						continue;
 					VisitGpu &st = slot[v];
-					st.rows = cfg_.inkling2.is_swa(schedule_[v].layer)
+					st.rows = cfg_.inkling2.is_swa(l)
 							  ? std::min(cfg_.inkling2.sliding_window, kv.max_seq_len)
 							  : kv.max_seq_len;
 					const size_t kv_bytes = static_cast<size_t>(st.rows) * kv_dim * sizeof(uint16_t);
@@ -474,7 +569,7 @@ public:
 
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
-		if (schedule_.empty() || !token_ids || n_tokens == 0u)
+		if (schedule_.empty() || !has_embed_ || experts_only_ || !token_ids || n_tokens == 0u)
 			return -EINVAL;
 		for (uint32_t t = 0u; t < n_tokens; t++) {
 			if (token_ids[t] < 0 || static_cast<uint32_t>(token_ids[t]) >= cfg_.vocab_size)
@@ -517,8 +612,11 @@ public:
 			[cb commit];
 			track_cb(cb);
 		}
-		n_hidden_     = n_tokens;
-		n_fin_blocks_ = 0u;
+		n_hidden_ = n_tokens;
+		depth_.clear();
+		depth_.visit_idx = 0u;
+		depth_.n_tokens  = n_tokens;
+		clear_split_state();
 		return 0;
 	}
 
@@ -530,18 +628,23 @@ public:
 	{
 		if (layer_start == layer_end)
 			return 0;
-		if (layer_start != 0u || layer_end != cfg_.n_layers)
-			return -ENOTSUP;
+		uint32_t v_start = 0u, v_end = 0u;
+		int rc = resolve_visit_range(layer_start, layer_end, v_start, v_end);
+		if (rc != 0)
+			return rc;
 		if (slot_id >= slots_.size() || n_tokens == 0u || n_tokens > n_hidden_)
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+			return -EINVAL;
+		if (v_start > 0u && (depth_.visit_idx != v_start || depth_.n_tokens != n_tokens))
 			return -EINVAL;
 
 		Pass pass;
 		pass.slot = slot_id;
 		pass.pos  = pos;
 		pass.n    = n_tokens;
-		return run_passes(&pass, 1u);
+		pass.row0 = 0u;
+		return run_visit_range_passes(&pass, 1u, v_start, v_end, n_tokens);
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -551,26 +654,36 @@ public:
 	{
 		if (n_items == 0u || layer_start == layer_end)
 			return 0;
-		if (layer_start != 0u || layer_end != cfg_.n_layers)
-			return -ENOTSUP;
-		const int rc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		uint32_t v_start = 0u, v_end = 0u;
+		int rc = resolve_visit_range(layer_start, layer_end, v_start, v_end);
+		if (rc != 0)
+			return rc;
+		rc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
 		if (rc != 0)
 			return rc;
 		if (n_items > n_hidden_ || slots_.empty())
 			return -EINVAL;
+		if (v_start > 0u && (depth_.visit_idx != v_start || depth_.n_tokens != n_items))
+			return -EINVAL;
+
 		Pass passes[kMaxBatchSlots];
 		for (uint32_t i = 0u; i < n_items; i++) {
 			passes[i].slot = items[i].slot_id;
 			passes[i].pos  = items[i].pos;
 			passes[i].n    = 1u;
+			passes[i].row0 = i;
 		}
-		return run_passes(passes, n_items);
+		return run_visit_range_passes(passes, n_items, v_start, v_end, n_items);
 	}
 
 	int final_norm_and_lm_head(uint32_t n_tokens, bool last_token_only, float *logits_out) override
 	{
-		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ || n_fin_blocks_ == 0u ||
-		    !lm_head_.valid())
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ ||
+		    n_tokens > depth_.n_tokens ||
+		    depth_.visit_idx != static_cast<uint32_t>(schedule_.size()) ||
+		    depth_.nb == 0u || !lm_head_.valid())
 			return -EINVAL;
 		const uint32_t d = cfg_.d_model;
 		const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
@@ -588,7 +701,7 @@ public:
 				return -ENOMEM;
 
 			/* Depth mix of the final residual stream with every block state, then output norm. */
-			encode_mix(enc, at(scratch_.fin_blk), block_stride(), n_fin_blocks_,
+			encode_mix(enc, at(scratch_.blk), block_stride(), depth_.nb,
 				   at(scratch_.hidden), first, n_out, at(output_res_query_), 1u, nil,
 				   at(scratch_.head_h));
 			encode_rmsnorm(enc, at(scratch_.head_h), output_norm_w_, at(scratch_.head_h), n_out, d,
@@ -617,15 +730,541 @@ public:
 		return rc;
 	}
 
-	/* Single-backend topologies only: hidden/state transport is not offered. */
-	int write_hidden_to_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override
+	/*
+	 * Zero-copy Inkling2BoundaryState transport for visit-aware layer-split:
+	 * byte-identical to Inkling2CpuBackend (Inkling2BoundaryHeader + x + blk[0..nb) +
+	 * optional prelude_x + optional (bank[0..n_bank) + bank_out)).
+	 */
+	int write_hidden_to_shared(cinder_metal_buf_t *shared,
+				   size_t byte_offset,
+				   uint32_t n_tokens,
+				   bool wire_f32) override
 	{
-		return -ENOTSUP;
+		if (!shared || n_tokens == 0u || experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
+			return -EINVAL;
+		if (n_tokens > n_hidden_ || depth_.n_tokens != n_tokens || scratch_.cap < n_tokens)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		Inkling2BoundaryHeader hdr{};
+		hdr.magic         = kInkling2BoundaryMagic;
+		hdr.version       = kInkling2BoundaryVersion;
+		hdr.n_tokens      = n_tokens;
+		hdr.d_model       = cfg_.d_model;
+		hdr.nb            = depth_.nb;
+		hdr.n_bank        = depth_.has_bank ? depth_.n_bank : 0u;
+		hdr.has_prelude_x = depth_.has_prelude_x ? 1u : 0u;
+		hdr.has_bank      = depth_.has_bank ? 1u : 0u;
+		hdr.wire_f32      = wire_f32 ? 1u : 0u;
+		hdr.visit_idx     = depth_.visit_idx;
+
+		const size_t total_bytes = inkling2_boundary_state_bytes(
+			hdr.n_tokens, hdr.d_model, hdr.nb, hdr.n_bank,
+			depth_.has_prelude_x, depth_.has_bank, wire_f32);
+		if (total_bytes == 0u || byte_offset > info.size || total_bytes > info.size - byte_offset)
+			return -EINVAL;
+
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		const size_t nd           = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t elem_bytes   = wire_f32 ? sizeof(float) : sizeof(uint16_t);
+		const size_t tensor_bytes = nd * elem_bytes;
+		const size_t stride       = block_stride();
+		uint8_t *p = static_cast<uint8_t *>(info.cpu_ptr) + byte_offset;
+
+		std::memcpy(p, &hdr, sizeof(hdr));
+		p += sizeof(hdr);
+
+		const auto *h_ptr = static_cast<const float *>([scratch_.hidden contents]);
+		write_floats_wire(p, h_ptr, nd, wire_f32);
+		p += tensor_bytes;
+
+		const auto *blk_ptr = static_cast<const float *>([scratch_.blk contents]);
+		for (uint32_t b = 0u; b < hdr.nb; b++) {
+			write_floats_wire(p, blk_ptr + static_cast<size_t>(b) * stride, nd, wire_f32);
+			p += tensor_bytes;
+		}
+		if (depth_.has_prelude_x) {
+			const auto *pre_ptr = static_cast<const float *>([scratch_.prelude_x contents]);
+			write_floats_wire(p, pre_ptr, nd, wire_f32);
+			p += tensor_bytes;
+		}
+		if (depth_.has_bank) {
+			const auto *bank_ptr = static_cast<const float *>([scratch_.bank contents]);
+			for (uint32_t b = 0u; b < hdr.n_bank; b++) {
+				write_floats_wire(p, bank_ptr + static_cast<size_t>(b) * stride, nd, wire_f32);
+				p += tensor_bytes;
+			}
+			const auto *bo_ptr = static_cast<const float *>([scratch_.bank_out contents]);
+			write_floats_wire(p, bo_ptr, nd, wire_f32);
+			p += tensor_bytes;
+		}
+		return 0;
 	}
-	int read_hidden_from_shared(cinder_metal_buf_t *, size_t, uint32_t, bool) override
+
+	int read_hidden_from_shared(cinder_metal_buf_t *shared,
+				    size_t byte_offset,
+				    uint32_t n_tokens,
+				    bool wire_f32) override
 	{
-		return -ENOTSUP;
+		if (!shared || n_tokens == 0u || experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if ((byte_offset & 3u) != 0u)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+		if (byte_offset > info.size || sizeof(Inkling2BoundaryHeader) > info.size - byte_offset)
+			return -EINVAL;
+
+		const uint8_t *p = static_cast<const uint8_t *>(info.cpu_ptr) + byte_offset;
+		Inkling2BoundaryHeader hdr{};
+		std::memcpy(&hdr, p, sizeof(hdr));
+		p += sizeof(hdr);
+
+		if (hdr.magic != kInkling2BoundaryMagic ||
+		    hdr.version != kInkling2BoundaryVersion ||
+		    hdr.n_tokens != n_tokens ||
+		    hdr.d_model != cfg_.d_model ||
+		    hdr.wire_f32 != (wire_f32 ? 1u : 0u) ||
+		    hdr.has_prelude_x > 1u ||
+		    hdr.has_bank > 1u ||
+		    hdr.visit_idx > static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+
+		const bool has_prelude_x = (hdr.has_prelude_x != 0u);
+		const bool has_bank      = (hdr.has_bank != 0u);
+
+		uint32_t exp_nb = 0u, exp_n_bank = 0u;
+		bool exp_has_prelude_x = false, exp_has_bank = false;
+		if (inkling2_expected_boundary_shape(cfg_, hdr.visit_idx, exp_nb, exp_n_bank,
+						     exp_has_prelude_x, exp_has_bank) != 0)
+			return -EINVAL;
+		if (hdr.nb != exp_nb || hdr.n_bank != exp_n_bank ||
+		    has_prelude_x != exp_has_prelude_x || has_bank != exp_has_bank)
+			return -EINVAL;
+		const size_t total_bytes = inkling2_boundary_state_bytes(
+			hdr.n_tokens, hdr.d_model, hdr.nb, hdr.n_bank,
+			has_prelude_x, has_bank, wire_f32);
+		if (total_bytes == 0u || total_bytes > info.size - byte_offset)
+			return -EINVAL;
+
+		rc = ensure_scratch(n_tokens);
+		if (rc != 0)
+			return rc;
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		const size_t nd           = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		const size_t elem_bytes   = wire_f32 ? sizeof(float) : sizeof(uint16_t);
+		const size_t tensor_bytes = nd * elem_bytes;
+		const size_t stride       = block_stride();
+
+		auto *h_ptr = static_cast<float *>([scratch_.hidden contents]);
+		read_floats_wire(p, h_ptr, nd, wire_f32);
+		p += tensor_bytes;
+
+		auto *blk_ptr = static_cast<float *>([scratch_.blk contents]);
+		for (uint32_t b = 0u; b < hdr.nb; b++) {
+			read_floats_wire(p, blk_ptr + static_cast<size_t>(b) * stride, nd, wire_f32);
+			p += tensor_bytes;
+		}
+		if (has_prelude_x) {
+			auto *pre_ptr = static_cast<float *>([scratch_.prelude_x contents]);
+			read_floats_wire(p, pre_ptr, nd, wire_f32);
+			p += tensor_bytes;
+		}
+		if (has_bank) {
+			auto *bank_ptr = static_cast<float *>([scratch_.bank contents]);
+			for (uint32_t b = 0u; b < hdr.n_bank; b++) {
+				read_floats_wire(p, bank_ptr + static_cast<size_t>(b) * stride, nd, wire_f32);
+				p += tensor_bytes;
+			}
+			auto *bo_ptr = static_cast<float *>([scratch_.bank_out contents]);
+			read_floats_wire(p, bo_ptr, nd, wire_f32);
+			p += tensor_bytes;
+		}
+
+		n_hidden_            = n_tokens;
+		depth_.visit_idx     = hdr.visit_idx;
+		depth_.n_tokens      = n_tokens;
+		depth_.nb            = hdr.nb;
+		depth_.n_bank        = hdr.n_bank;
+		depth_.has_prelude_x = has_prelude_x;
+		depth_.has_bank      = has_bank;
+		clear_split_state();
+		return 0;
 	}
+
+	/* ------------------------------------------------------------------ */
+	/* Dual-GPU MoE expert-split primitives (visit-indexed)               */
+	/* ------------------------------------------------------------------ */
+
+	int run_layer_split_moe_begin_slot(uint32_t visit,
+					   uint32_t slot_id,
+					   uint32_t pos,
+					   uint32_t n_tokens,
+					   uint32_t remote_exp_start,
+					   uint32_t remote_exp_end,
+					   cinder_metal_buf_t *shared,
+					   size_t in_offset,
+					   size_t route_offset,
+					   bool wire_f32,
+					   uint32_t *out_remote_active) override
+	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		clear_split_state();
+		if (experts_only_ || schedule_.empty() || !shared || !out_remote_active ||
+		    n_tokens == 0u || n_tokens > n_hidden_ || slot_id >= slots_.size())
+			return -EINVAL;
+		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
+			return -EINVAL;
+
+		Pass pass;
+		pass.slot = slot_id;
+		pass.pos  = pos;
+		pass.n    = n_tokens;
+		pass.row0 = 0u;
+		return run_layer_split_moe_begin_impl(visit, &pass, 1u, n_tokens, false, slot_id,
+						      nullptr, remote_exp_start, remote_exp_end,
+						      shared, in_offset, route_offset,
+						      wire_f32, out_remote_active);
+	}
+
+	int run_layer_split_moe_begin_batched(uint32_t visit,
+					      const BatchItem *items,
+					      uint32_t n_items,
+					      uint32_t remote_exp_start,
+					      uint32_t remote_exp_end,
+					      cinder_metal_buf_t *shared,
+					      size_t in_offset,
+					      size_t route_offset,
+					      bool wire_f32,
+					      uint32_t *out_remote_active) override
+	{
+		if (out_remote_active)
+			*out_remote_active = 0u;
+		if (n_items == 0u)
+			return 0;
+		clear_split_state();
+		if (experts_only_ || schedule_.empty() || !shared || !out_remote_active || slots_.empty())
+			return -EINVAL;
+		const int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_, true);
+		if (vrc != 0)
+			return vrc;
+		if (n_items > n_hidden_)
+			return -EINVAL;
+
+		Pass passes[kMaxBatchSlots];
+		for (uint32_t i = 0u; i < n_items; i++) {
+			passes[i].slot = items[i].slot_id;
+			passes[i].pos  = items[i].pos;
+			passes[i].n    = 1u;
+			passes[i].row0 = i;
+		}
+		return run_layer_split_moe_begin_impl(visit, passes, n_items, n_items, true, 0u,
+						      items, remote_exp_start, remote_exp_end,
+						      shared, in_offset, route_offset,
+						      wire_f32, out_remote_active);
+	}
+
+	int run_layer_split_moe_local(uint32_t visit, uint32_t n_tokens) override
+	{
+		if (experts_only_ || visit != split_visit_ || n_tokens != split_n_tokens_ ||
+		    visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+
+		split_local_ready_ = false;
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+			if (enc == nil)
+				return -ENOMEM;
+
+			encode_moe_experts(enc, layers_[phys], scratch_.split_ffn_in, n_tokens,
+					   scratch_.split_local_out);
+			[enc endEncoding];
+			if (enc_err_ != 0) {
+				rc = enc_err_;
+				enc_err_ = 0;
+				return rc;
+			}
+			[cb commit];
+			track_cb(cb);
+			split_local_ready_ = true;
+		}
+		return 0;
+	}
+
+	int run_layer_split_moe_finish(uint32_t visit,
+				       uint32_t n_tokens,
+				       cinder_metal_buf_t *shared,
+				       size_t out_offset,
+				       bool has_remote,
+				       bool wire_f32) override
+	{
+		if (experts_only_ || !split_local_ready_ || visit != split_visit_ ||
+		    depth_.visit_idx != visit || n_tokens != split_n_tokens_ ||
+		    visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+
+		const uint32_t d   = cfg_.d_model;
+		const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
+		const uint32_t P   = cfg_.inkling2.shortconv_kernel - 1u;
+		const size_t nd    = static_cast<size_t>(n_tokens) * d;
+
+		id<MTLBuffer> shared_mtl = nil;
+		struct cinder_metal_buf_info info{};
+		if (has_remote) {
+			if (!shared)
+				return -EINVAL;
+			int rc = cinder_metal_buf_get_info(shared, &info);
+			if (rc != 0 || (!info.mtl_buffer && !info.cpu_ptr))
+				return rc != 0 ? rc : -EIO;
+			const size_t out_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			if (out_offset > info.size || out_bytes > info.size - out_offset)
+				return -EINVAL;
+			if (wire_f32 && (out_offset & 3u) != 0u)
+				return -EINVAL;
+			if (!wire_f32 && (out_offset & 1u) != 0u)
+				return -EINVAL;
+			shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
+			if (shared_mtl == nil) {
+				/* Host-only fallback when no MTLBuffer wraps the shared slab. */
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				std::vector<float> remote(nd);
+				read_floats_wire(static_cast<const uint8_t *>(info.cpu_ptr) + out_offset,
+						 remote.data(), nd, wire_f32);
+				auto *loc = static_cast<float *>([scratch_.split_local_out contents]);
+				for (size_t i = 0u; i < nd; i++)
+					loc[i] += remote[i];
+			}
+		}
+
+		const LayerGpu &lw = layers_[phys];
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+			if (enc == nil)
+				return -ENOMEM;
+
+			if (has_remote && shared_mtl != nil) {
+				if (wire_f32) {
+					encode_add(enc, at(scratch_.split_local_out), at(shared_mtl, out_offset), nd);
+				} else {
+					CastWireParams cp{};
+					cp.half_offset = static_cast<uint64_t>(out_offset >> 1);
+					cp.count       = static_cast<uint32_t>(nd);
+					cp.pad         = 0u;
+					[enc setComputePipelineState:pso_add_f16_];
+					[enc setBuffer:shared_mtl offset:0 atIndex:0];
+					[enc setBuffer:scratch_.split_local_out offset:0 atIndex:1];
+					[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+					dispatch_1d(enc, pso_add_f16_, cp.count);
+				}
+			}
+
+			const size_t ffn_hist_bytes = f32_bytes((2u * static_cast<size_t>(kvd) + d) * P);
+			if (!split_batched_) {
+				VisitGpu &vst = slots_[split_slot_id_][visit];
+				encode_conv(enc, at(scratch_.split_local_out), d, n_tokens, lw.ffn_post_conv,
+					    at(vst.conv, ffn_hist_bytes), Ref{}, 0u);
+			} else {
+				for (uint32_t i = 0u; i < n_tokens; i++) {
+					VisitGpu &vst = slots_[split_batch_items_[i].slot_id][visit];
+					encode_conv(enc, at(scratch_.split_local_out, f32_bytes(static_cast<size_t>(i) * d)),
+						    d, 1u, lw.ffn_post_conv,
+						    at(vst.conv, ffn_hist_bytes), Ref{}, 0u);
+				}
+			}
+			encode_add(enc, at(scratch_.hidden), at(scratch_.split_local_out), nd);
+			[enc endEncoding];
+			if (enc_err_ != 0) {
+				rc = enc_err_;
+				enc_err_ = 0;
+				return rc;
+			}
+			[cb commit];
+			track_cb(cb);
+		}
+
+		depth_.visit_idx = visit + 1u;
+		prune_dead_loop_state(depth_, depth_.visit_idx);
+		clear_split_state();
+		return 0;
+	}
+
+	int run_moe_experts_from_shared(uint32_t visit,
+					uint32_t n_tokens,
+					cinder_metal_buf_t *shared,
+					size_t in_offset,
+					size_t route_offset,
+					size_t out_offset,
+					bool wire_f32) override
+	{
+		clear_split_state();
+		if (!shared || n_tokens == 0u || schedule_.empty() ||
+		    visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		const uint32_t d     = cfg_.d_model;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const size_t nd      = static_cast<size_t>(n_tokens) * d;
+		const size_t io_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		const size_t route_entries = static_cast<size_t>(n_tokens) * top_k;
+		const size_t route_bytes = sizeof(MoeRouteHeader) +
+					   route_entries * (sizeof(int32_t) + sizeof(float));
+
+		if (in_offset > info.size || io_bytes > info.size - in_offset ||
+		    out_offset > info.size || io_bytes > info.size - out_offset ||
+		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if ((route_offset & 3u) != 0u)
+			return -EINVAL;
+		if (wire_f32 && ((in_offset & 3u) != 0u || (out_offset & 3u) != 0u))
+			return -EINVAL;
+		if (!wire_f32 && ((in_offset & 1u) != 0u || (out_offset & 1u) != 0u))
+			return -EINVAL;
+
+		auto *base = static_cast<uint8_t *>(info.cpu_ptr);
+		MoeRouteHeader hdr{};
+		std::memcpy(&hdr, base + route_offset, sizeof(hdr));
+		if (hdr.n_tokens != n_tokens || hdr.top_k != top_k)
+			return -EINVAL;
+
+		rc = ensure_scratch(n_tokens);
+		if (rc != 0)
+			return rc;
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		const LayerGpu &lw = layers_[phys];
+		const uint8_t *rp = base + route_offset + sizeof(hdr);
+		auto *dst_ids = static_cast<int32_t *>([scratch_.expert_ids contents]);
+		auto *dst_wts = static_cast<float *>([scratch_.expert_weights contents]);
+		std::memcpy(dst_ids, rp, route_entries * sizeof(int32_t));
+		rp += route_entries * sizeof(int32_t);
+		std::memcpy(dst_wts, rp, route_entries * sizeof(float));
+		for (size_t i = 0u; i < route_entries; i++) {
+			const int32_t eid = dst_ids[i];
+			if (eid >= 0 && static_cast<size_t>(eid) < lw.host_down_scale.size())
+				dst_wts[i] *= lw.host_down_scale[static_cast<size_t>(eid)];
+		}
+
+		id<MTLBuffer> shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
+		if (shared_mtl == nil)
+			read_floats_wire(base + in_offset, static_cast<float *>([scratch_.split_ffn_in contents]),
+					 nd, wire_f32);
+
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil)
+				return -ENOMEM;
+
+			if (wire_f32 && shared_mtl != nil) {
+				id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+				if (blit == nil)
+					return -ENOMEM;
+				[blit copyFromBuffer:shared_mtl
+					sourceOffset:static_cast<NSUInteger>(in_offset)
+					    toBuffer:scratch_.split_ffn_in
+				   destinationOffset:0u
+						size:static_cast<NSUInteger>(io_bytes)];
+				[blit endEncoding];
+			}
+
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (enc == nil)
+				return -ENOMEM;
+
+			if (!wire_f32 && shared_mtl != nil) {
+				CastWireParams cp{};
+				cp.half_offset = static_cast<uint64_t>(in_offset >> 1);
+				cp.count       = static_cast<uint32_t>(nd);
+				cp.pad         = 0u;
+				[enc setComputePipelineState:pso_unpack_f16_];
+				[enc setBuffer:shared_mtl offset:0 atIndex:0];
+				[enc setBuffer:scratch_.split_ffn_in offset:0 atIndex:1];
+				[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+				dispatch_1d(enc, pso_unpack_f16_, cp.count);
+			}
+
+			encode_moe_experts(enc, lw, scratch_.split_ffn_in, n_tokens, scratch_.split_local_out);
+
+			if (!wire_f32 && shared_mtl != nil) {
+				CastWireParams cp{};
+				cp.half_offset = static_cast<uint64_t>(out_offset >> 1);
+				cp.count       = static_cast<uint32_t>(nd);
+				cp.pad         = 0u;
+				[enc setComputePipelineState:pso_pack_f16_];
+				[enc setBuffer:scratch_.split_local_out offset:0 atIndex:0];
+				[enc setBuffer:shared_mtl offset:0 atIndex:1];
+				[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+				dispatch_1d(enc, pso_pack_f16_, cp.count);
+			}
+
+			[enc endEncoding];
+			if (enc_err_ != 0) {
+				rc = enc_err_;
+				enc_err_ = 0;
+				return rc;
+			}
+
+			if (wire_f32 && shared_mtl != nil) {
+				id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+				if (blit == nil)
+					return -ENOMEM;
+				[blit copyFromBuffer:scratch_.split_local_out
+					sourceOffset:0u
+					    toBuffer:shared_mtl
+				   destinationOffset:static_cast<NSUInteger>(out_offset)
+						size:static_cast<NSUInteger>(io_bytes)];
+				[blit endEncoding];
+			}
+
+			rc = commit_and_wait(cb);
+			if (rc != 0)
+				return rc;
+		}
+		if (shared_mtl == nil)
+			write_floats_wire(base + out_offset,
+					  static_cast<const float *>([scratch_.split_local_out contents]),
+					  nd, wire_f32);
+		return 0;
+	}
+
+	/* Prefill-decode layer-state export/import remains unsupported for inkling2_loop. */
 	size_t layer_state_bytes(uint32_t, uint32_t) const override { return 0u; }
 	int export_layer_state(uint32_t, uint32_t, uint32_t, cinder_metal_buf_t *, size_t) override
 	{
@@ -674,18 +1313,27 @@ private:
 	static const std::vector<PsoSpec> &pso_table()
 	{
 		static const std::vector<PsoSpec> kTable = {
-			{"ink2_copy_f32",    &Inkling2MetalBackend::pso_copy_,        1u},
-			{"rmsnorm",          &Inkling2MetalBackend::pso_rmsnorm_,     256u},
-			{"add_residual",     &Inkling2MetalBackend::pso_add_res_,     1u},
-			{"ink2_mix",         &Inkling2MetalBackend::pso_mix_,         kMixThreads},
-			{"ink2_ctrl_concat", &Inkling2MetalBackend::pso_ctrl_concat_, kMixThreads},
-			{"ink2_ctrl_apply",  &Inkling2MetalBackend::pso_ctrl_apply_,  kMixThreads},
-			{"ink2_conv",        &Inkling2MetalBackend::pso_conv_,        64u},
-			{"ink2_qkrv_prep",   &Inkling2MetalBackend::pso_prep_,        128u},
-			{"ink2_attention",   &Inkling2MetalBackend::pso_attn_,        32u * kAttnSimdgroups},
-			{"ink2_kv_commit",   &Inkling2MetalBackend::pso_commit_,      1u},
-			{"ink2_router",      &Inkling2MetalBackend::pso_router_,      128u},
-			{"ink2_softcap",     &Inkling2MetalBackend::pso_softcap_,     1u},
+			{"ink2_copy_f32",               &Inkling2MetalBackend::pso_copy_,        1u},
+			{"ink2_copy_bank",              &Inkling2MetalBackend::pso_copy_bank_,   1u},
+			{"zero_f32",                    &Inkling2MetalBackend::pso_zero_f32_,    1u},
+			{"rmsnorm",                     &Inkling2MetalBackend::pso_rmsnorm_,     256u},
+			{"add_residual",                &Inkling2MetalBackend::pso_add_res_,     1u},
+			{"pack_fp32_to_fp16",           &Inkling2MetalBackend::pso_pack_f16_,    1u},
+			{"unpack_fp16_to_fp32",         &Inkling2MetalBackend::pso_unpack_f16_,  1u},
+			{"add_fp16_to_fp32",            &Inkling2MetalBackend::pso_add_f16_,     1u},
+			{"ink2_mix",                    &Inkling2MetalBackend::pso_mix_,         kMixThreads},
+			{"ink2_ctrl_concat",            &Inkling2MetalBackend::pso_ctrl_concat_, kMixThreads},
+			{"ink2_ctrl_apply",             &Inkling2MetalBackend::pso_ctrl_apply_,  kMixThreads},
+			{"ink2_conv",                   &Inkling2MetalBackend::pso_conv_,        64u},
+			{"ink2_qkrv_prep",              &Inkling2MetalBackend::pso_prep_,        128u},
+			{"ink2_qkrv_kv_commit",         &Inkling2MetalBackend::pso_prep_commit_, 128u},
+			{"ink2_attention",              &Inkling2MetalBackend::pso_attn_,        32u * kAttnSimdgroups},
+			{"ink2_kv_commit",              &Inkling2MetalBackend::pso_commit_,      1u},
+			{"ink2_router",                 &Inkling2MetalBackend::pso_router_,      128u},
+			{"ink2_softcap",                &Inkling2MetalBackend::pso_softcap_,     1u},
+			{"moe_group_tokens",            &Inkling2MetalBackend::pso_moe_group_,   256u},
+			{"moe_gather_sorted_x",         &Inkling2MetalBackend::pso_moe_gather_,  256u},
+			{"moe_ungroup_weighted_reduce", &Inkling2MetalBackend::pso_moe_ungroup_, 256u},
 		};
 		return kTable;
 	}
@@ -951,7 +1599,9 @@ private:
 		const uint32_t n_blocks = (ik.attn_res_block > 0u)
 						  ? ceil_div(cfg.n_layers, ik.attn_res_block)
 						  : 0u;
-		bool ok = cfg.n_heads > 0u && cfg.n_kv_heads > 0u && (cfg.n_heads % cfg.n_kv_heads) == 0u &&
+		bool ok = cfg.n_layers > 0u &&
+			  ik.loop_start <= ik.loop_end && ik.loop_end <= cfg.n_layers &&
+			  cfg.n_heads > 0u && cfg.n_kv_heads > 0u && (cfg.n_heads % cfg.n_kv_heads) == 0u &&
 			  cfg.head_dim > 0u && (cfg.head_dim % 4u) == 0u && cfg.head_dim <= kMaxHeadDim &&
 			  ik.rel_dim > 0u && ik.rel_dim <= kMaxRelDim &&
 			  ik.shortconv_kernel >= 2u && ik.shortconv_kernel <= kMaxConvTaps &&
@@ -1039,14 +1689,20 @@ private:
 		return 0;
 	}
 
-	/* Every expert of a 3D tensor [K, R, n_experts]. */
-	int upload_experts(const TensorView &tv, MetalExpertWeight &out)
+	/* Expert slice [exp_start, exp_end) of a 3D tensor [K, R, n_experts]. */
+	int upload_experts(const TensorView &tv, MetalExpertWeight &out,
+			   uint32_t exp_start, uint32_t exp_end)
 	{
 		out.release();
+		if (exp_start == exp_end)
+			return 0;
 		if (tv.ndims < 3u || tv.dims[0] == 0u || tv.dims[1] == 0u || tv.dims[2] == 0u ||
 		    tv.dims[0] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[1] > std::numeric_limits<uint32_t>::max() ||
 		    tv.dims[2] > std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+		const uint32_t total_exp = static_cast<uint32_t>(tv.dims[2]);
+		if (exp_start > exp_end || exp_end > total_exp)
 			return -EINVAL;
 		const WeightBundle wb = weight_bundle_from_tensor_view(tv);
 		if (!wb.materialized || wb.n_planes == 0u || wb.n_planes > kMaxWeightPlanes)
@@ -1056,7 +1712,7 @@ private:
 		if (rc != 0)
 			return rc;
 
-		const uint32_t n_exp = static_cast<uint32_t>(tv.dims[2]);
+		const uint32_t n_local = exp_end - exp_start;
 		out.format         = wb.format;
 		out.type           = (wb.ggml_type != GgmlType::Unknown) ? wb.ggml_type : tv.type;
 		out.n_planes       = wb.n_planes;
@@ -1067,15 +1723,15 @@ private:
 		out.format_meta[1] = wb.format_meta[1];
 		out.K              = static_cast<uint32_t>(tv.dims[0]);
 		out.R              = static_cast<uint32_t>(tv.dims[1]);
-		out.n_experts      = n_exp;
+		out.n_experts      = n_local;
 
 		for (uint32_t p = 0u; p < wb.n_planes; p++) {
 			const WeightPlane &pl = wb.planes[p];
 			uint64_t exp_stride = 0u;
 			size_t byte_off = 0u, slice_bytes = 0u;
 			if (!pl.data ||
-			    weight_plane_expert_slice_span(pl, tv.dims[1], 0u, n_exp, exp_stride, byte_off,
-							   slice_bytes) != 0 ||
+			    weight_plane_expert_slice_span(pl, tv.dims[1], exp_start, n_local, exp_stride,
+							   byte_off, slice_bytes) != 0 ||
 			    slice_bytes == 0u) {
 				out.release();
 				return -EINVAL;
@@ -1104,36 +1760,48 @@ private:
 	int upload_layer(uint32_t l, const Inkling2LayerWeights &src)
 	{
 		LayerGpu &lw = layers_[l];
-		lw.swa         = src.swa;
-		lw.has_loop    = src.has_loop;
-		lw.rel_extent  = src.rel_extent;
-		lw.attn_res_nq = src.attn_res_nq;
+		lw.swa             = src.swa;
+		lw.has_loop        = src.has_loop;
+		lw.rel_extent      = src.rel_extent;
+		lw.attn_res_nq     = src.attn_res_nq;
+		lw.host_down_scale = src.down_scale;
 
 		int rc = 0;
 		auto chk = [&](int v) {
 			if (rc == 0)
 				rc = v;
 		};
-		chk(upload_matrix(src.wq, lw.wq));
-		chk(upload_matrix(src.wk, lw.wk));
-		chk(upload_matrix(src.wv, lw.wv));
-		chk(upload_matrix(src.wo, lw.wo));
-		chk(upload_matrix(src.wgate, lw.wgate));
-		chk(upload_matrix(src.wrel, lw.wrel));
-		chk(upload_matrix(src.wsink, lw.wsink));
-		chk(upload_matrix(src.router, lw.router));
-		if (!src.swa) {
-			chk(upload_matrix(src.k_conv_proj, lw.k_conv_proj));
-			chk(upload_matrix(src.v_conv_proj, lw.v_conv_proj));
+		if (!experts_only_) {
+			chk(upload_matrix(src.wq, lw.wq));
+			chk(upload_matrix(src.wk, lw.wk));
+			chk(upload_matrix(src.wv, lw.wv));
+			chk(upload_matrix(src.wo, lw.wo));
+			chk(upload_matrix(src.wgate, lw.wgate));
+			chk(upload_matrix(src.wrel, lw.wrel));
+			chk(upload_matrix(src.wsink, lw.wsink));
+			chk(upload_matrix(src.router, lw.router));
+			if (!src.swa) {
+				chk(upload_matrix(src.k_conv_proj, lw.k_conv_proj));
+				chk(upload_matrix(src.v_conv_proj, lw.v_conv_proj));
+			}
 		}
-		chk(upload_experts(src.gate_up_exps, lw.gate_up));
-		chk(upload_experts(src.down_exps, lw.down));
+		if (exp_start_ < exp_end_) {
+			chk(upload_experts(src.gate_up_exps, lw.gate_up, exp_start_, exp_end_));
+			chk(upload_experts(src.down_exps, lw.down, exp_start_, exp_end_));
+		}
 		if (rc != 0)
 			return rc;
-		/* The registry must offer the SiTU gate/up kernel for this expert format. */
-		const MetalQuantOps *ops = quant_reg_.find_ops(lw.gate_up.format);
-		if (!ops || !ops->encode_moe_gate_up_situ)
-			return -ENOTSUP;
+		if (exp_start_ < exp_end_) {
+			/* The registry must offer the SiTU gate/up kernel for this expert format. */
+			const MetalQuantOps *ops = quant_reg_.find_ops(lw.gate_up.format);
+			if (!ops || !ops->encode_moe_gate_up_situ)
+				return -ENOTSUP;
+		}
+
+		chk(upload_vector(src.gate_up_scale, lw.gate_up_scale));
+		chk(upload_vector(src.down_scale, lw.down_scale));
+		if (experts_only_)
+			return rc;
 
 		std::vector<float> in_norms;
 		if (src.swa) {
@@ -1157,8 +1825,6 @@ private:
 		chk(upload_vector(src.ffn_res_query, lw.ffn_res_query));
 		chk(upload_vector(src.ffn_norm, lw.ffn_norm));
 		chk(upload_vector(src.router_bias, lw.router_bias));
-		chk(upload_vector(src.gate_up_scale, lw.gate_up_scale));
-		chk(upload_vector(src.down_scale, lw.down_scale));
 		if (src.has_loop) {
 			chk(upload_vector(src.msg_query, lw.msg_query));
 			for (uint32_t c = 0u; c < kInkling2CtrlCount; c++) {
@@ -1172,24 +1838,32 @@ private:
 
 	int upload_weights(const Inkling2Weights &w)
 	{
-		int rc = upload_matrix(w.token_embd, token_embd_);
-		if (rc == 0)
-			rc = upload_vector(w.token_embd_norm, embd_norm_w_);
-		if (rc == 0)
+		int rc = 0;
+		if (has_embed_) {
+			rc = upload_matrix(w.token_embd, token_embd_);
+			if (rc == 0)
+				rc = upload_vector(w.token_embd_norm, embd_norm_w_);
+		}
+		if (rc == 0 && has_head_) {
 			rc = upload_vector(w.output_norm, output_norm_w_);
-		if (rc == 0)
-			rc = upload_vector(w.output_res_query, output_res_query_);
-		/* Only the unpadded vocabulary rows are computed. */
-		if (rc == 0)
-			rc = upload_matrix(w.lm_head, lm_head_, cfg_.vocab_size);
-		if (rc == 0) {
+			if (rc == 0)
+				rc = upload_vector(w.output_res_query, output_res_query_);
+			/* Only the unpadded vocabulary rows are computed. */
+			if (rc == 0)
+				rc = upload_matrix(w.lm_head, lm_head_, cfg_.vocab_size);
+		}
+		if (rc == 0 && !experts_only_) {
 			const std::vector<float> ones(cfg_.d_model, 1.0f);
 			rc = upload_vector(ones, ones_);
+			if (rc == 0) {
+				const std::vector<float> ones_exp(cfg_.n_experts, 1.0f);
+				rc = upload_vector(ones_exp, ones_exp_);
+			}
 		}
 		if (rc != 0)
 			return rc;
-		layers_.assign(w.layers.size(), LayerGpu{});
-		for (uint32_t l = 0u; l < w.layers.size() && rc == 0; l++)
+		layers_.assign(cfg_.n_layers, LayerGpu{});
+		for (uint32_t l = layer_start_; l < layer_end_ && rc == 0; l++)
 			rc = upload_layer(l, w.layers[l]);
 		return rc;
 	}
@@ -1202,6 +1876,7 @@ private:
 		release_buf(output_norm_w_);
 		release_buf(output_res_query_);
 		release_buf(ones_);
+		release_buf(ones_exp_);
 		for (LayerGpu &lw : layers_)
 			lw.release();
 		layers_.clear();
@@ -1244,6 +1919,7 @@ private:
 		const size_t K    = ik.shortconv_kernel;
 		const size_t nd   = static_cast<size_t>(cap) * d;
 		const size_t rank = ik.loop_gate_rank;
+		const uint32_t n_local = exp_end_ - exp_start_;
 
 		Scratch &s = scratch_;
 		s.cap = cap;
@@ -1252,46 +1928,72 @@ private:
 			dst = alloc_buf(f32_bytes(elems));
 			ok = ok && dst != nil;
 		};
-		f32(s.hidden, nd);
-		for (uint32_t i = 0u; i < 3u; i++)
-			f32(s.x[i], nd);
-		f32(s.blk, n_blocks * nd);
-		f32(s.fin_blk, n_blocks * nd);
-		f32(s.bank, n_blocks * nd);
-		f32(s.bank_out, nd);
-		f32(s.prelude_x, nd);
-		f32(s.in_buf, 3u * nd);
-		f32(s.mixed, 3u * nd);
-		f32(s.msgs, 4u * nd);
-		f32(s.ctrl_g, 6u * nd);
-		for (uint32_t i = 0u; i < 3u; i++) {
-			f32(s.ctrl_low[i], static_cast<size_t>(cap) * rank);
-			f32(s.ctrl_gain[i], nd);
-			f32(s.ctrl_forget[i], nd);
-		}
-		f32(s.q, static_cast<size_t>(cap) * qd);
-		f32(s.k, static_cast<size_t>(cap) * kvd);
-		f32(s.v, static_cast<size_t>(cap) * kvd);
-		f32(s.rel, static_cast<size_t>(cap) * cfg_.n_heads * ik.rel_dim);
-		f32(s.sink, static_cast<size_t>(cap) * cfg_.n_heads);
-		f32(s.gate, static_cast<size_t>(cap) * qd);
-		f32(s.dyn_k, static_cast<size_t>(cap) * K * cfg_.n_kv_heads);
-		f32(s.dyn_v, static_cast<size_t>(cap) * K * cfg_.n_kv_heads);
-		f32(s.att, static_cast<size_t>(cap) * qd);
-		s.kc = alloc_buf(static_cast<size_t>(cap) * kvd * sizeof(uint16_t));
-		s.vc = alloc_buf(static_cast<size_t>(cap) * kvd * sizeof(uint16_t));
-		f32(s.router_logits, static_cast<size_t>(cap) * cfg_.n_experts);
+
+		/* MoE + split-MoE buffers (needed in both full and experts_only modes). */
+		f32(s.split_ffn_in, nd);
+		f32(s.split_local_out, nd);
 		s.expert_ids = alloc_buf(static_cast<size_t>(cap) * cfg_.n_experts_used * sizeof(int32_t));
 		f32(s.expert_weights, static_cast<size_t>(cap) * cfg_.n_experts_used);
 		f32(s.moe_act, static_cast<size_t>(cap) * cfg_.n_experts_used * cfg_.d_ff_expert);
-		f32(s.head_h, nd);
-		ok = ok && s.kc != nil && s.vc != nil && s.expert_ids != nil;
+		ok = ok && s.expert_ids != nil;
+
+		if (n_local > 0u && n_local <= METAL_MOE_GROUP_MAX_LOCAL_EXPERTS) {
+			const size_t max_rows  = static_cast<size_t>(cap) * cfg_.n_experts_used;
+			const uint32_t max_tiles = moe_max_group_tiles(
+				cap, cfg_.n_experts_used, n_local, METAL_MATMUL_BM_MMA);
+			s.moe_expert_offsets = alloc_buf((static_cast<size_t>(n_local) + 1u) * sizeof(uint32_t));
+			s.moe_tile_offsets   = alloc_buf((static_cast<size_t>(n_local) + 1u) * sizeof(uint32_t));
+			s.moe_sorted_idx     = alloc_buf(max_rows * sizeof(uint32_t));
+			s.moe_tok_slot       = alloc_buf(max_rows * sizeof(uint32_t));
+			s.moe_tile_map       = alloc_buf(static_cast<size_t>(std::max(1u, max_tiles)) *
+							 sizeof(MetalMoeTileDesc));
+			s.moe_indirect       = alloc_buf(sizeof(MetalMoeIndirectArgs));
+			f32(s.moe_sorted_x, max_rows * d);
+			s.moe_group_experts_cap = n_local;
+			ok = ok && s.moe_expert_offsets != nil && s.moe_tile_offsets != nil &&
+			     s.moe_sorted_idx != nil && s.moe_tok_slot != nil &&
+			     s.moe_tile_map != nil && s.moe_indirect != nil;
+		}
+
+		if (!experts_only_) {
+			f32(s.hidden, nd);
+			for (uint32_t i = 0u; i < 3u; i++)
+				f32(s.x[i], nd);
+			f32(s.blk, n_blocks * nd);
+			f32(s.bank, n_blocks * nd);
+			f32(s.bank_out, nd);
+			f32(s.prelude_x, nd);
+			f32(s.in_buf, 3u * nd);
+			f32(s.mixed, 3u * nd);
+			f32(s.msgs, 4u * nd);
+			f32(s.ctrl_g, 6u * nd);
+			for (uint32_t i = 0u; i < 3u; i++) {
+				f32(s.ctrl_low[i], static_cast<size_t>(cap) * rank);
+				f32(s.ctrl_gain[i], nd);
+				f32(s.ctrl_forget[i], nd);
+			}
+			f32(s.q, static_cast<size_t>(cap) * qd);
+			f32(s.k, static_cast<size_t>(cap) * kvd);
+			f32(s.v, static_cast<size_t>(cap) * kvd);
+			f32(s.rel, static_cast<size_t>(cap) * cfg_.n_heads * ik.rel_dim);
+			f32(s.sink, static_cast<size_t>(cap) * cfg_.n_heads);
+			f32(s.gate, static_cast<size_t>(cap) * qd);
+			f32(s.dyn_k, static_cast<size_t>(cap) * K * cfg_.n_kv_heads);
+			f32(s.dyn_v, static_cast<size_t>(cap) * K * cfg_.n_kv_heads);
+			f32(s.att, static_cast<size_t>(cap) * qd);
+			s.kc = alloc_buf(static_cast<size_t>(cap) * kvd * sizeof(uint16_t));
+			s.vc = alloc_buf(static_cast<size_t>(cap) * kvd * sizeof(uint16_t));
+			f32(s.router_logits, static_cast<size_t>(cap) * cfg_.n_experts);
+			f32(s.head_h, nd);
+			ok = ok && s.kc != nil && s.vc != nil;
+		}
 		if (!ok) {
 			s.release();
 			return -ENOMEM;
 		}
-		n_hidden_     = 0u;
-		n_fin_blocks_ = 0u;
+		n_hidden_ = 0u;
+		depth_.clear();
+		clear_split_state();
 		return 0;
 	}
 
@@ -1342,6 +2044,40 @@ private:
 		[enc setBuffer:dst.b offset:dst.off atIndex:1];
 		[enc setBytes:&p length:sizeof(p) atIndex:2];
 		dispatch_1d(enc, pso_copy_, p.count);
+	}
+
+	/* Coalesced copy of n_blocks strided [count] slices in a single dispatch. */
+	void encode_copy_bank(id<MTLComputeCommandEncoder> enc,
+			      Ref src, size_t src_stride,
+			      Ref dst, size_t dst_stride,
+			      size_t count, uint32_t n_blocks)
+	{
+		if (count == 0u || n_blocks == 0u)
+			return;
+		Ink2CopyBankParams p{};
+		p.src_stride = static_cast<uint64_t>(src_stride);
+		p.dst_stride = static_cast<uint64_t>(dst_stride);
+		p.count      = static_cast<uint32_t>(count);
+		p.n_blocks   = n_blocks;
+		[enc setComputePipelineState:pso_copy_bank_];
+		[enc setBuffer:src.b offset:src.off atIndex:0];
+		[enc setBuffer:dst.b offset:dst.off atIndex:1];
+		[enc setBytes:&p length:sizeof(p) atIndex:2];
+		NSUInteger tg = std::min<NSUInteger>(256u, std::max<NSUInteger>(1u, [pso_copy_bank_ maxTotalThreadsPerThreadgroup]));
+		tg = std::min<NSUInteger>(tg, p.count);
+		[enc dispatchThreads:MTLSizeMake(p.count, n_blocks, 1u)
+		 threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+	}
+
+	void encode_zero(id<MTLComputeCommandEncoder> enc, Ref dst, size_t count)
+	{
+		if (count == 0u)
+			return;
+		ElemParams p{static_cast<uint32_t>(count)};
+		[enc setComputePipelineState:pso_zero_f32_];
+		[enc setBuffer:dst.b offset:dst.off atIndex:0];
+		[enc setBytes:&p length:sizeof(p) atIndex:1];
+		dispatch_1d(enc, pso_zero_f32_, p.count);
 	}
 
 	/* out = rmsnorm(x) * w[w_off ...] row by row; x and out may alias. */
@@ -1484,15 +2220,296 @@ private:
 		 threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64u, channels), 1u, 1u)];
 	}
 
+	void encode_router(id<MTLComputeCommandEncoder> enc, const LayerGpu &lw,
+			   uint32_t n, bool fold_down_scale)
+	{
+		Ink2RouterParams rp{};
+		rp.n             = n;
+		rp.n_experts     = cfg_.n_experts;
+		rp.top_k         = cfg_.n_experts_used;
+		rp.norm_weights  = cfg_.expert_weights_norm ? 1u : 0u;
+		rp.weights_scale = cfg_.expert_weights_scale;
+		rp.norm_eps      = kRouterNormEps;
+		[enc setComputePipelineState:pso_router_];
+		[enc setBuffer:scratch_.router_logits offset:0 atIndex:0];
+		[enc setBuffer:lw.router_bias offset:0 atIndex:1];
+		[enc setBuffer:(fold_down_scale ? lw.down_scale : ones_exp_) offset:0 atIndex:2];
+		[enc setBuffer:scratch_.expert_ids offset:0 atIndex:3];
+		[enc setBuffer:scratch_.expert_weights offset:0 atIndex:4];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:5];
+		[enc dispatchThreadgroups:MTLSizeMake(ceil_div(n, 4u), 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	}
+
+	/*
+	 * Token-grouped SiTU MoE prefill for n_tokens >= kMoeGroupMinTokens when
+	 * matmul_path != Scalar. Uses zero-sync moe_group_tokens -> moe_gather_sorted_x ->
+	 * encode_moe_grouped_gate_up_situ -> encode_moe_grouped_down ->
+	 * moe_ungroup_weighted_reduce. expert_weights already holds down_scale-folded weights.
+	 */
+	bool encode_moe_grouped_experts(id<MTLComputeCommandEncoder> enc,
+					const LayerGpu &lw,
+					id<MTLBuffer> x_buf,
+					uint32_t n_tokens,
+					id<MTLBuffer> out_buf)
+	{
+		const MatmulPath path    = active_matmul_path();
+		const uint32_t   n_local = exp_end_ - exp_start_;
+		const uint32_t   top_k   = cfg_.n_experts_used;
+		const uint32_t   d_ff    = cfg_.d_ff_expert;
+		const uint32_t   d_model = cfg_.d_model;
+		if (n_tokens < kMoeGroupMinTokens || path == MatmulPath::Scalar || top_k == 0u ||
+		    n_local == 0u || n_local > METAL_MOE_GROUP_MAX_LOCAL_EXPERTS ||
+		    n_local > scratch_.moe_group_experts_cap ||
+		    scratch_.moe_sorted_x == nil || n_tokens > scratch_.cap)
+			return false;
+		if (!quant_reg_.supports_grouped_moe_situ(lw.gate_up.format) ||
+		    !quant_reg_.supports_grouped_moe(lw.down.format))
+			return false;
+
+		const uint32_t tile_m = (path == MatmulPath::Mpp) ? METAL_MATMUL_BM_MPP : METAL_MATMUL_BM_MMA;
+		const uint32_t n_rows = n_tokens * top_k;
+		const Inkling2Params &ik = cfg_.inkling2;
+
+		MetalMoeGroupParams gp{};
+		gp.n_tokens     = n_tokens;
+		gp.top_k        = top_k;
+		gp.exp_start    = exp_start_;
+		gp.exp_end      = exp_end_;
+		gp.tile_m       = tile_m;
+		gp.gate_up_cols = d_ff;
+		gp.down_cols    = d_model;
+		gp.col_tile     = METAL_MATMUL_BN;
+		[enc setComputePipelineState:pso_moe_group_];
+		[enc setBuffer:scratch_.expert_ids offset:0 atIndex:0];
+		[enc setBuffer:scratch_.moe_expert_offsets offset:0 atIndex:1];
+		[enc setBuffer:scratch_.moe_tile_offsets offset:0 atIndex:2];
+		[enc setBuffer:scratch_.moe_sorted_idx offset:0 atIndex:3];
+		[enc setBuffer:scratch_.moe_tok_slot offset:0 atIndex:4];
+		[enc setBuffer:scratch_.moe_tile_map offset:0 atIndex:5];
+		[enc setBuffer:scratch_.moe_indirect offset:0 atIndex:6];
+		[enc setBytes:&gp length:sizeof(gp) atIndex:7];
+		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		MetalMoeGatherParams ga{};
+		ga.d_model  = d_model;
+		ga.n_local  = n_local;
+		ga.max_rows = n_rows;
+		[enc setComputePipelineState:pso_moe_gather_];
+		[enc setBuffer:x_buf offset:0 atIndex:0];
+		[enc setBuffer:scratch_.moe_sorted_idx offset:0 atIndex:1];
+		[enc setBuffer:scratch_.moe_expert_offsets offset:0 atIndex:2];
+		[enc setBuffer:scratch_.moe_sorted_x offset:0 atIndex:3];
+		[enc setBytes:&ga length:sizeof(ga) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), n_rows, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		/* sorted_act reuses moe_act; sorted_out reuses moe_sorted_x (dead after gate/up). */
+		int rc = quant_reg_.encode_moe_grouped_gate_up_situ(
+			enc, scratch_.moe_sorted_x, lw.gate_up, lw.gate_up_scale,
+			scratch_.moe_tile_map, scratch_.moe_indirect, scratch_.moe_act,
+			d_model, d_ff, exp_start_, ik.situ_beta, ik.situ_linear_beta, path);
+		if (rc == -ENOTSUP)
+			return false;
+		if (rc == 0) {
+			rc = quant_reg_.encode_moe_grouped_down(
+				enc, scratch_.moe_act, lw.down, scratch_.moe_tile_map,
+				scratch_.moe_indirect, scratch_.moe_sorted_x, d_ff, d_model, path);
+			if (rc == -ENOTSUP)
+				return false;
+		}
+		if (rc != 0) {
+			note_error(rc, "encode_moe_grouped_situ");
+			return true;
+		}
+
+		MetalMoeUngroupParams ug{};
+		ug.n_tokens = n_tokens;
+		ug.top_k    = top_k;
+		ug.d_model  = d_model;
+		[enc setComputePipelineState:pso_moe_ungroup_];
+		[enc setBuffer:scratch_.moe_sorted_x offset:0 atIndex:0];
+		[enc setBuffer:scratch_.moe_tok_slot offset:0 atIndex:1];
+		[enc setBuffer:scratch_.expert_weights offset:0 atIndex:2];
+		[enc setBuffer:out_buf offset:0 atIndex:3];
+		[enc setBytes:&ug length:sizeof(ug) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake(ceil_div(d_model, 256u), n_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+		return true;
+	}
+
+	/* Dispatches local routed experts [exp_start_, exp_end_) over x_buf -> out_buf. */
+	void encode_moe_experts(id<MTLComputeCommandEncoder> enc,
+				const LayerGpu &lw,
+				id<MTLBuffer> x_buf,
+				uint32_t n_tokens,
+				id<MTLBuffer> out_buf)
+	{
+		const uint32_t d = cfg_.d_model;
+		if (exp_start_ >= exp_end_) {
+			encode_zero(enc, at(out_buf), static_cast<size_t>(n_tokens) * d);
+			return;
+		}
+		if (encode_moe_grouped_experts(enc, lw, x_buf, n_tokens, out_buf))
+			return;
+		const Inkling2Params &ik = cfg_.inkling2;
+		int rc = quant_reg_.encode_moe_gate_up_situ(
+			enc, x_buf, lw.gate_up, lw.gate_up_scale, scratch_.expert_ids,
+			scratch_.moe_act, n_tokens, cfg_.n_experts_used, d, cfg_.d_ff_expert,
+			exp_start_, exp_end_, ik.situ_beta, ik.situ_linear_beta);
+		if (rc != 0)
+			note_error(rc, "encode_moe_gate_up_situ");
+		rc = quant_reg_.encode_moe_down(
+			enc, scratch_.moe_act, lw.down, scratch_.expert_ids, scratch_.expert_weights,
+			out_buf, n_tokens, cfg_.n_experts_used, cfg_.d_ff_expert, d, exp_start_, exp_end_);
+		if (rc != 0)
+			note_error(rc, "encode_moe_down");
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Visit-schedule & boundary state machine (mirrors Inkling2CpuBackend)*/
+	/* ------------------------------------------------------------------ */
+
+	bool owns_full_stack() const
+	{
+		return !experts_only_ && layer_start_ == 0u && layer_end_ == cfg_.n_layers;
+	}
+
+	void clear_split_state()
+	{
+		split_visit_    = 0xFFFFFFFFu;
+		split_n_tokens_ = 0u;
+		split_batched_  = false;
+		split_slot_id_  = 0u;
+		split_local_ready_ = false;
+		split_batch_items_.clear();
+	}
+
+	int resolve_visit_range(uint32_t arg_start, uint32_t arg_end,
+				uint32_t &v_start, uint32_t &v_end) const
+	{
+		if (experts_only_ || schedule_.empty())
+			return -EINVAL;
+		if (arg_start == arg_end) {
+			v_start = arg_start;
+			v_end   = arg_end;
+			return 0;
+		}
+		const uint32_t n_visits = static_cast<uint32_t>(schedule_.size());
+		if (owns_full_stack() && arg_start == 0u && arg_end == cfg_.n_layers) {
+			v_start = 0u;
+			v_end   = n_visits;
+			return 0;
+		}
+		if (arg_start > arg_end || arg_end > n_visits)
+			return -EINVAL;
+		for (uint32_t v = arg_start; v < arg_end; v++) {
+			const uint32_t l = schedule_[v].layer;
+			if (l < layer_start_ || l >= layer_end_)
+				return -EINVAL;
+		}
+		v_start = arg_start;
+		v_end   = arg_end;
+		return 0;
+	}
+
+	void prune_dead_loop_state(DepthMeta &s, uint32_t next_v) const
+	{
+		const Inkling2Params &ik  = cfg_.inkling2;
+		const uint32_t n_prelude  = ik.loop_start;
+		const uint32_t core_len   = ik.loop_end - ik.loop_start;
+		const uint32_t core_end_v = n_prelude + ik.loop_passes * core_len;
+		if (next_v >= core_end_v) {
+			s.has_prelude_x = false;
+			s.has_bank      = false;
+			s.n_bank        = 0u;
+		} else if (next_v > n_prelude && core_len > 0u &&
+			   schedule_[next_v].core && schedule_[next_v].layer == ik.loop_start) {
+			s.has_bank = false;
+			s.n_bank   = 0u;
+		}
+	}
+
+	int encode_prepare_visit_boundary(id<MTLComputeCommandEncoder> enc,
+					  uint32_t v,
+					  const Pass &ps,
+					  DepthMeta &dm,
+					  bool &has_msgs)
+	{
+		has_msgs = false;
+		const Inkling2Params &ik    = cfg_.inkling2;
+		const uint32_t d            = cfg_.d_model;
+		const size_t nd             = static_cast<size_t>(ps.n) * d;
+		const size_t row_off        = f32_bytes(static_cast<size_t>(ps.row0) * d);
+		const uint32_t n_prelude    = ik.loop_start;
+		const uint32_t core_len     = ik.loop_end - ik.loop_start;
+		const uint32_t core_end_v   = n_prelude + ik.loop_passes * core_len;
+		const uint32_t n_prelude_blks = inkling2_prelude_blocks(cfg_);
+
+		if (v == n_prelude && core_len > 0u) {
+			if (ik.loop_passes > 1u) {
+				encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.prelude_x, row_off), nd);
+				dm.has_prelude_x = true;
+			} else {
+				dm.has_prelude_x = false;
+			}
+			dm.has_bank = false;
+			dm.n_bank   = 0u;
+		} else if (schedule_[v].core && schedule_[v].pass > 0u &&
+			   schedule_[v].layer == ik.loop_start) {
+			if (!dm.has_prelude_x || dm.nb < n_prelude_blks)
+				return -EINVAL;
+			dm.n_bank = (dm.nb > n_prelude_blks + 1u) ? (dm.nb - n_prelude_blks - 1u) : 0u;
+			if (dm.n_bank > 0u) {
+				encode_copy_bank(
+					enc,
+					at(scratch_.blk, f32_bytes(static_cast<size_t>(n_prelude_blks + 1u) *
+								   block_stride()) + row_off),
+					block_stride(),
+					at(scratch_.bank, row_off),
+					block_stride(),
+					nd, dm.n_bank);
+			}
+			encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.bank_out, row_off), nd);
+			dm.has_bank = true;
+			encode_copy(enc, at(scratch_.prelude_x, row_off), at(scratch_.x[cur_]), nd);
+			dm.nb = n_prelude_blks;
+			if (schedule_[v].pass + 1u >= ik.loop_passes)
+				dm.has_prelude_x = false;
+		} else if (v == core_end_v) {
+			dm.has_prelude_x = false;
+			dm.has_bank      = false;
+			dm.n_bank        = 0u;
+		}
+
+		if (schedule_[v].core && schedule_[v].pass > 0u) {
+			if (!dm.has_bank)
+				return -EINVAL;
+			const LayerGpu &lw = layers_[schedule_[v].layer];
+			encode_mix(enc, at(scratch_.bank, row_off), block_stride(), dm.n_bank,
+				   at(scratch_.bank_out, row_off), 0u, ps.n,
+				   at(lw.msg_query), kInkling2CtrlCount, nil, at(scratch_.msgs));
+			has_msgs = true;
+		}
+		return 0;
+	}
+
 	/* ------------------------------------------------------------------ */
 	/* One visit of one layer                                              */
 	/* ------------------------------------------------------------------ */
 
 	/*
-	 * `cur_` indexes the rotating residual buffer holding the layer input; on return it
-	 * holds the layer output. `nb_` counts the block states pushed so far.
+	 * Runs depth-mix, attention (with fused decode ink2_qkrv_kv_commit for n == 1),
+	 * post-attn conv, block push / residual add, and pre-MoE depth-mix + controller +
+	 * ffn_norm into `ffn_in_dst`. Leaves post-attention residual in x[cur_].
 	 */
-	void encode_visit(id<MTLComputeCommandEncoder> enc, uint32_t v, const Pass &ps, bool msgs)
+	void encode_visit_pre_moe(id<MTLComputeCommandEncoder> enc,
+				  uint32_t v,
+				  const Pass &ps,
+				  bool msgs,
+				  DepthMeta &dm,
+				  Ref ffn_in_dst)
 	{
 		const Inkling2Params &ik = cfg_.inkling2;
 		const uint32_t l  = schedule_[v].layer;
@@ -1509,22 +2526,23 @@ private:
 		const uint32_t P   = K - 1u;
 		const uint32_t kvd = Hkv * hd;
 		const size_t nd    = static_cast<size_t>(n) * d;
+		const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
 		const bool swa     = lw.swa;
 
-		const Ref x_in = at(s.x[cur_]);
-		const Ref blocks = at(s.blk);
+		const Ref x_in   = at(s.x[cur_]);
+		const Ref blocks = at(s.blk, row_off);
 
 		/* Attention inputs: one depth mix (sliding) or one each for Q, K, V (full). */
 		const Ref in_buf = at(s.in_buf);
 		Ref in_j[3];
 		if (lw.attn_res_nq > 0u) {
 			if (!msgs) {
-				encode_mix(enc, blocks, block_stride(), nb_, x_in, 0u, n,
+				encode_mix(enc, blocks, block_stride(), dm.nb, x_in, 0u, n,
 					   at(lw.attn_res_query), lw.attn_res_nq, lw.in_norm_w, in_buf);
 				for (uint32_t j = 0u; j < 3u; j++)
 					in_j[j] = at(s.in_buf, f32_bytes((swa ? 0u : j) * nd));
 			} else {
-				encode_mix(enc, blocks, block_stride(), nb_, x_in, 0u, n,
+				encode_mix(enc, blocks, block_stride(), dm.nb, x_in, 0u, n,
 					   at(lw.attn_res_query), lw.attn_res_nq, nil, at(s.mixed));
 				encode_controllers(enc, lw, 0u, 3u, n, at(s.mixed), swa ? 0u : nd,
 						   lw.in_norm_w, in_buf);
@@ -1562,32 +2580,6 @@ private:
 		encode_conv(enc, at(s.v), kvd, n, lw.v_conv, at(vst.conv, f32_bytes(static_cast<size_t>(kvd) * P)),
 			    swa ? Ref{} : at(s.dyn_v), swa ? 0u : Hkv);
 
-		Ink2PrepParams pp{};
-		pp.n         = n;
-		pp.pos       = ps.pos;
-		pp.H         = H;
-		pp.Hkv       = Hkv;
-		pp.hd        = hd;
-		pp.R         = R;
-		pp.log_floor = ik.log_scale_floor;
-		pp.use_tau   = swa ? 0u : 1u;
-		pp.alpha     = ik.log_scale_alpha;
-		pp.qk_clip   = ik.qk_clip;
-		pp.rel_clip  = ik.rel_clip;
-		pp.rms_eps   = cfg_.rms_eps;
-		[enc setComputePipelineState:pso_prep_];
-		[enc setBuffer:s.q offset:0 atIndex:0];
-		[enc setBuffer:lw.q_clip offset:0 atIndex:1];
-		[enc setBuffer:s.rel offset:0 atIndex:2];
-		[enc setBuffer:lw.rel_clip offset:0 atIndex:3];
-		[enc setBuffer:s.k offset:0 atIndex:4];
-		[enc setBuffer:s.v offset:0 atIndex:5];
-		[enc setBuffer:s.kc offset:0 atIndex:6];
-		[enc setBuffer:s.vc offset:0 atIndex:7];
-		[enc setBytes:&pp length:sizeof(pp) atIndex:8];
-		[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-
-		/* Attention over the chunk and the cache, then commit the chunk to the cache ring. */
 		Ink2AttnParams ap{};
 		ap.n          = n;
 		ap.pos        = ps.pos;
@@ -1600,34 +2592,112 @@ private:
 		ap.rel_extent = lw.rel_extent;
 		ap.scale      = 1.0f / std::sqrt(static_cast<float>(hd));
 		ap.split      = attention_split(n * H);
-		[enc setComputePipelineState:pso_attn_];
-		[enc setBuffer:s.q offset:0 atIndex:0];
-		[enc setBuffer:s.rel offset:0 atIndex:1];
-		[enc setBuffer:s.sink offset:0 atIndex:2];
-		[enc setBuffer:s.gate offset:0 atIndex:3];
-		[enc setBuffer:s.kc offset:0 atIndex:4];
-		[enc setBuffer:s.vc offset:0 atIndex:5];
-		[enc setBuffer:vst.k offset:0 atIndex:6];
-		[enc setBuffer:vst.v offset:0 atIndex:7];
-		[enc setBuffer:lw.rel_bias offset:0 atIndex:8];
-		[enc setBuffer:s.att offset:0 atIndex:9];
-		[enc setBytes:&ap length:sizeof(ap) atIndex:10];
-		[enc dispatchThreadgroups:MTLSizeMake(ceil_div(n * H, kAttnSimdgroups / ap.split), 1u, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(32u * kAttnSimdgroups, 1u, 1u)];
 
-		Ink2CommitParams cp{};
-		cp.pos     = ps.pos;
-		cp.kvd     = kvd;
-		cp.rows    = vst.rows;
-		cp.t0      = (n > vst.rows) ? n - vst.rows : 0u;
-		cp.n_write = n - cp.t0;
-		[enc setComputePipelineState:pso_commit_];
-		[enc setBuffer:s.kc offset:0 atIndex:0];
-		[enc setBuffer:s.vc offset:0 atIndex:1];
-		[enc setBuffer:vst.k offset:0 atIndex:2];
-		[enc setBuffer:vst.v offset:0 atIndex:3];
-		[enc setBytes:&cp length:sizeof(cp) atIndex:4];
-		dispatch_1d(enc, pso_commit_, cp.n_write * kvd);
+		if (n == 1u) {
+			/*
+			 * Single-token decode: fuse KV ring commit directly into Q/K/R/V prep,
+			 * writing row (pos % rows) of vst.{k,v} and pointing ink2_attention's
+			 * chunk K/V slice at that committed row (eliminates ink2_kv_commit).
+			 */
+			Ink2PrepCommitParams pcp{};
+			pcp.pos       = ps.pos;
+			pcp.rows      = vst.rows;
+			pcp.H         = H;
+			pcp.Hkv       = Hkv;
+			pcp.hd        = hd;
+			pcp.R         = R;
+			pcp.log_floor = ik.log_scale_floor;
+			pcp.use_tau   = swa ? 0u : 1u;
+			pcp.alpha     = ik.log_scale_alpha;
+			pcp.qk_clip   = ik.qk_clip;
+			pcp.rel_clip  = ik.rel_clip;
+			pcp.rms_eps   = cfg_.rms_eps;
+			[enc setComputePipelineState:pso_prep_commit_];
+			[enc setBuffer:s.q offset:0 atIndex:0];
+			[enc setBuffer:lw.q_clip offset:0 atIndex:1];
+			[enc setBuffer:s.rel offset:0 atIndex:2];
+			[enc setBuffer:lw.rel_clip offset:0 atIndex:3];
+			[enc setBuffer:s.k offset:0 atIndex:4];
+			[enc setBuffer:s.v offset:0 atIndex:5];
+			[enc setBuffer:vst.k offset:0 atIndex:6];
+			[enc setBuffer:vst.v offset:0 atIndex:7];
+			[enc setBytes:&pcp length:sizeof(pcp) atIndex:8];
+			[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+			const NSUInteger ring_byte_off =
+				static_cast<NSUInteger>(static_cast<size_t>(ps.pos % vst.rows) * kvd * sizeof(uint16_t));
+			[enc setComputePipelineState:pso_attn_];
+			[enc setBuffer:s.q offset:0 atIndex:0];
+			[enc setBuffer:s.rel offset:0 atIndex:1];
+			[enc setBuffer:s.sink offset:0 atIndex:2];
+			[enc setBuffer:s.gate offset:0 atIndex:3];
+			[enc setBuffer:vst.k offset:ring_byte_off atIndex:4];
+			[enc setBuffer:vst.v offset:ring_byte_off atIndex:5];
+			[enc setBuffer:vst.k offset:0 atIndex:6];
+			[enc setBuffer:vst.v offset:0 atIndex:7];
+			[enc setBuffer:lw.rel_bias offset:0 atIndex:8];
+			[enc setBuffer:s.att offset:0 atIndex:9];
+			[enc setBytes:&ap length:sizeof(ap) atIndex:10];
+			[enc dispatchThreadgroups:MTLSizeMake(ceil_div(H, kAttnSimdgroups / ap.split), 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(32u * kAttnSimdgroups, 1u, 1u)];
+		} else {
+			Ink2PrepParams pp{};
+			pp.n         = n;
+			pp.pos       = ps.pos;
+			pp.H         = H;
+			pp.Hkv       = Hkv;
+			pp.hd        = hd;
+			pp.R         = R;
+			pp.log_floor = ik.log_scale_floor;
+			pp.use_tau   = swa ? 0u : 1u;
+			pp.alpha     = ik.log_scale_alpha;
+			pp.qk_clip   = ik.qk_clip;
+			pp.rel_clip  = ik.rel_clip;
+			pp.rms_eps   = cfg_.rms_eps;
+			[enc setComputePipelineState:pso_prep_];
+			[enc setBuffer:s.q offset:0 atIndex:0];
+			[enc setBuffer:lw.q_clip offset:0 atIndex:1];
+			[enc setBuffer:s.rel offset:0 atIndex:2];
+			[enc setBuffer:lw.rel_clip offset:0 atIndex:3];
+			[enc setBuffer:s.k offset:0 atIndex:4];
+			[enc setBuffer:s.v offset:0 atIndex:5];
+			[enc setBuffer:s.kc offset:0 atIndex:6];
+			[enc setBuffer:s.vc offset:0 atIndex:7];
+			[enc setBytes:&pp length:sizeof(pp) atIndex:8];
+			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+			/* Attention over the chunk and the cache, then commit the chunk to the cache ring. */
+			[enc setComputePipelineState:pso_attn_];
+			[enc setBuffer:s.q offset:0 atIndex:0];
+			[enc setBuffer:s.rel offset:0 atIndex:1];
+			[enc setBuffer:s.sink offset:0 atIndex:2];
+			[enc setBuffer:s.gate offset:0 atIndex:3];
+			[enc setBuffer:s.kc offset:0 atIndex:4];
+			[enc setBuffer:s.vc offset:0 atIndex:5];
+			[enc setBuffer:vst.k offset:0 atIndex:6];
+			[enc setBuffer:vst.v offset:0 atIndex:7];
+			[enc setBuffer:lw.rel_bias offset:0 atIndex:8];
+			[enc setBuffer:s.att offset:0 atIndex:9];
+			[enc setBytes:&ap length:sizeof(ap) atIndex:10];
+			[enc dispatchThreadgroups:MTLSizeMake(ceil_div(n * H, kAttnSimdgroups / ap.split), 1u, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(32u * kAttnSimdgroups, 1u, 1u)];
+
+			Ink2CommitParams cp{};
+			cp.pos     = ps.pos;
+			cp.kvd     = kvd;
+			cp.rows    = vst.rows;
+			cp.t0      = (n > vst.rows) ? n - vst.rows : 0u;
+			cp.n_write = n - cp.t0;
+			[enc setComputePipelineState:pso_commit_];
+			[enc setBuffer:s.kc offset:0 atIndex:0];
+			[enc setBuffer:s.vc offset:0 atIndex:1];
+			[enc setBuffer:vst.k offset:0 atIndex:2];
+			[enc setBuffer:vst.v offset:0 atIndex:3];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:4];
+			dispatch_1d(enc, pso_commit_, cp.n_write * kvd);
+		}
 
 		/* Output projection and post convolution. */
 		const uint32_t o_idx = (cur_ + 1u) % 3u;
@@ -1637,146 +2707,280 @@ private:
 
 		/* The first layer of each block opens a new residual stream. */
 		if (l % ik.attn_res_block == 0u) {
-			encode_rmsnorm(enc, x_in, ones_, at(s.blk, f32_bytes(static_cast<size_t>(nb_) * block_stride())),
+			encode_rmsnorm(enc, x_in, ones_,
+				       at(s.blk, f32_bytes(static_cast<size_t>(dm.nb) * block_stride()) + row_off),
 				       n, d, kMixNormEps);
-			nb_++;
+			dm.nb++;
 		} else {
 			encode_add(enc, at(s.x[o_idx]), x_in, nd);
 		}
 		cur_ = o_idx;
 
-		/* MoE branch. */
+		/* Pre-MoE depth mix, optional cross-pass controller, and RMSNorm. */
 		const Ref x_mid = at(s.x[cur_]);
 		if (!msgs) {
-			encode_mix(enc, blocks, block_stride(), nb_, x_mid, 0u, n, at(lw.ffn_res_query), 1u,
-				   lw.ffn_norm, at(s.in_buf));
+			encode_mix(enc, blocks, block_stride(), dm.nb, x_mid, 0u, n, at(lw.ffn_res_query), 1u,
+				   lw.ffn_norm, ffn_in_dst);
 		} else {
-			encode_mix(enc, blocks, block_stride(), nb_, x_mid, 0u, n, at(lw.ffn_res_query), 1u,
+			encode_mix(enc, blocks, block_stride(), dm.nb, x_mid, 0u, n, at(lw.ffn_res_query), 1u,
 				   nil, at(s.mixed));
 			encode_controllers(enc, lw, kInkling2CtrlFfn, 1u, n, at(s.mixed), 0u, lw.ffn_norm,
-					   at(s.in_buf));
+					   ffn_in_dst);
 		}
+	}
+
+	void encode_visit(id<MTLComputeCommandEncoder> enc, uint32_t v, const Pass &ps, bool msgs, DepthMeta &dm)
+	{
+		const uint32_t l   = schedule_[v].layer;
+		const LayerGpu &lw = layers_[l];
+		VisitGpu &vst      = slots_[ps.slot][v];
+		const Scratch &s   = scratch_;
+		const uint32_t n   = ps.n;
+		const uint32_t d   = cfg_.d_model;
+		const uint32_t kvd = cfg_.n_kv_heads * cfg_.head_dim;
+		const uint32_t P   = cfg_.inkling2.shortconv_kernel - 1u;
+		const size_t nd    = static_cast<size_t>(n) * d;
+
+		encode_visit_pre_moe(enc, v, ps, msgs, dm, at(s.in_buf));
+
+		const Ref x_mid = at(s.x[cur_]);
 		mm(enc, at(s.in_buf), n, lw.router, s.router_logits);
+		encode_router(enc, lw, n, /*fold_down_scale=*/true);
 
-		Ink2RouterParams rp{};
-		rp.n             = n;
-		rp.n_experts     = cfg_.n_experts;
-		rp.top_k         = cfg_.n_experts_used;
-		rp.norm_weights  = cfg_.expert_weights_norm ? 1u : 0u;
-		rp.weights_scale = cfg_.expert_weights_scale;
-		rp.norm_eps      = kRouterNormEps;
-		[enc setComputePipelineState:pso_router_];
-		[enc setBuffer:s.router_logits offset:0 atIndex:0];
-		[enc setBuffer:lw.router_bias offset:0 atIndex:1];
-		[enc setBuffer:lw.down_scale offset:0 atIndex:2];
-		[enc setBuffer:s.expert_ids offset:0 atIndex:3];
-		[enc setBuffer:s.expert_weights offset:0 atIndex:4];
-		[enc setBytes:&rp length:sizeof(rp) atIndex:5];
-		[enc dispatchThreadgroups:MTLSizeMake(ceil_div(n, 4u), 1u, 1u)
-		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-
-		int rc = quant_reg_.encode_moe_gate_up_situ(enc, s.in_buf, lw.gate_up, lw.gate_up_scale,
-							    s.expert_ids, s.moe_act, n, cfg_.n_experts_used, d,
-							    cfg_.d_ff_expert, 0u, cfg_.n_experts, ik.situ_beta,
-							    ik.situ_linear_beta);
-		if (rc != 0)
-			note_error(rc, "encode_moe_gate_up_situ");
 		const uint32_t m_idx = (cur_ + 1u) % 3u;
-		rc = quant_reg_.encode_moe_down(enc, s.moe_act, lw.down, s.expert_ids, s.expert_weights,
-						s.x[m_idx], n, cfg_.n_experts_used, cfg_.d_ff_expert, d, 0u,
-						cfg_.n_experts);
-		if (rc != 0)
-			note_error(rc, "encode_moe_down");
+		encode_moe_experts(enc, lw, s.in_buf, n, s.x[m_idx]);
 		encode_conv(enc, at(s.x[m_idx]), d, n, lw.ffn_post_conv,
 			    at(vst.conv, f32_bytes((2u * static_cast<size_t>(kvd) + d) * P)), Ref{}, 0u);
 		encode_add(enc, at(s.x[m_idx]), x_mid, nd);
 		cur_ = m_idx;
 	}
 
-	/* ------------------------------------------------------------------ */
-	/* The whole stack                                                     */
-	/* ------------------------------------------------------------------ */
-
-	/* Encodes prelude, loop passes and coda for one chunk; the result stays in x[cur_] / blk. */
-	void encode_stack(id<MTLComputeCommandEncoder> enc, const Pass &ps)
+	int run_visit_range_passes(const Pass *passes,
+				   uint32_t count,
+				   uint32_t v_start,
+				   uint32_t v_end,
+				   uint32_t total_tokens)
 	{
-		const Inkling2Params &ik = cfg_.inkling2;
-		const size_t nd = static_cast<size_t>(ps.n) * cfg_.d_model;
-		nb_  = 0u;
-		cur_ = 0u;
-		encode_copy(enc, at(scratch_.hidden, f32_bytes(static_cast<size_t>(ps.row0) * cfg_.d_model)),
-			    at(scratch_.x[cur_]), nd);
-
-		uint32_t v = 0u;
-		for (; v < schedule_.size() && !schedule_[v].core; v++)
-			encode_visit(enc, v, ps, false);
-
-		uint32_t prelude_nb = nb_;
-		if (ik.loop_passes > 1u)
-			encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.prelude_x), nd);
-		for (uint32_t pass = 0u; pass < ik.loop_passes; pass++) {
-			uint32_t n_bank = 0u;
-			if (pass > 0u) {
-				/* The previous pass's later blocks and output feed the messages; restart from the prelude. */
-				n_bank = nb_ - prelude_nb - 1u;
-				for (uint32_t b = 0u; b < n_bank; b++)
-					encode_copy(enc,
-						    at(scratch_.blk, f32_bytes(static_cast<size_t>(prelude_nb + 1u + b) *
-									       block_stride())),
-						    at(scratch_.bank, f32_bytes(static_cast<size_t>(b) * block_stride())),
-						    nd);
-				encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.bank_out), nd);
-				encode_copy(enc, at(scratch_.prelude_x), at(scratch_.x[cur_]), nd);
-				nb_ = prelude_nb;
-			}
-			for (uint32_t l = ik.loop_start; l < ik.loop_end; l++, v++) {
-				if (pass > 0u) {
-					encode_mix(enc, at(scratch_.bank), block_stride(), n_bank, at(scratch_.bank_out), 0u,
-						   ps.n, at(layers_[l].msg_query), kInkling2CtrlCount, nil,
-						   at(scratch_.msgs));
-				}
-				encode_visit(enc, v, ps, pass > 0u);
-			}
+		const uint32_t d = cfg_.d_model;
+		DepthMeta init_dm{};
+		if (v_start > 0u) {
+			init_dm = depth_;
+		} else {
+			init_dm.visit_idx = 0u;
+			init_dm.n_tokens  = total_tokens;
 		}
-		for (; v < schedule_.size(); v++)
-			encode_visit(enc, v, ps, false);
 
-		/* Publish the final residual and block states for the head (or the next item). */
-		encode_copy(enc, at(scratch_.x[cur_]),
-			    at(scratch_.hidden, f32_bytes(static_cast<size_t>(ps.row0) * cfg_.d_model)), nd);
-		for (uint32_t b = 0u; b < nb_; b++)
-			encode_copy(enc, at(scratch_.blk, f32_bytes(static_cast<size_t>(b) * block_stride())),
-				    at(scratch_.fin_blk, f32_bytes(static_cast<size_t>(b) * block_stride() +
-								   static_cast<size_t>(ps.row0) * cfg_.d_model)),
-				    nd);
-	}
-
-	/* One command buffer for `count` single-slot passes (a chunk, or one token per batch item). */
-	int run_passes(Pass *passes, uint32_t count)
-	{
 		int rc = 0;
+		DepthMeta final_dm = init_dm;
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
 			if (enc == nil)
 				return -ENOMEM;
-			uint32_t blocks_after = 0u;
-			for (uint32_t i = 0u; i < count; i++) {
-				passes[i].row0 = (count == 1u) ? 0u : i;
-				encode_stack(enc, passes[i]);
-				blocks_after = nb_;
+
+			for (uint32_t i = 0u; i < count && rc == 0; i++) {
+				const Pass &ps = passes[i];
+				const size_t nd = static_cast<size_t>(ps.n) * d;
+				const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
+				DepthMeta dm = init_dm;
+				cur_ = 0u;
+				encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd);
+				for (uint32_t v = v_start; v < v_end; v++) {
+					bool has_msgs = false;
+					rc = encode_prepare_visit_boundary(enc, v, ps, dm, has_msgs);
+					if (rc != 0)
+						break;
+					encode_visit(enc, v, ps, has_msgs, dm);
+				}
+				if (rc == 0) {
+					encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd);
+					final_dm = dm;
+				}
 			}
 			[enc endEncoding];
-			if (enc_err_ != 0) {
-				rc = enc_err_;
+			if (rc != 0 || enc_err_ != 0) {
+				rc = rc != 0 ? rc : enc_err_;
 				enc_err_ = 0;
-				return rc; /* never committed: the results would be garbage */
+				return rc;
 			}
 			[cb commit];
 			track_cb(cb);
-			n_fin_blocks_ = blocks_after;
 		}
-		return rc;
+		final_dm.visit_idx = v_end;
+		final_dm.n_tokens  = total_tokens;
+		prune_dead_loop_state(final_dm, v_end);
+		depth_ = final_dm;
+		n_hidden_ = total_tokens;
+		clear_split_state();
+		return 0;
+	}
+
+	int run_layer_split_moe_begin_impl(uint32_t visit,
+					   const Pass *passes,
+					   uint32_t count,
+					   uint32_t n_tokens,
+					   bool is_batched,
+					   uint32_t slot_id,
+					   const BatchItem *batch_items,
+					   uint32_t remote_exp_start,
+					   uint32_t remote_exp_end,
+					   cinder_metal_buf_t *shared,
+					   size_t in_offset,
+					   size_t route_offset,
+					   bool wire_f32,
+					   uint32_t *out_remote_active)
+	{
+		if (visit >= static_cast<uint32_t>(schedule_.size()))
+			return -EINVAL;
+		const uint32_t phys = schedule_[visit].layer;
+		if (phys < layer_start_ || phys >= layer_end_)
+			return -EINVAL;
+		if (depth_.visit_idx != visit || depth_.n_tokens != n_tokens || scratch_.cap < n_tokens)
+			return -EINVAL;
+
+		struct cinder_metal_buf_info info{};
+		int rc = cinder_metal_buf_get_info(shared, &info);
+		if (rc != 0 || !info.cpu_ptr)
+			return rc != 0 ? rc : -EIO;
+
+		const uint32_t d     = cfg_.d_model;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const size_t nd      = static_cast<size_t>(n_tokens) * d;
+		const size_t in_bytes = nd * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+		const size_t total_tk = static_cast<size_t>(n_tokens) * top_k;
+		const size_t route_bytes = sizeof(MoeRouteHeader) +
+					   total_tk * (sizeof(int32_t) + sizeof(float));
+		if (in_offset > info.size || in_bytes > info.size - in_offset ||
+		    route_offset > info.size || route_bytes > info.size - route_offset)
+			return -EINVAL;
+		if ((route_offset & 3u) != 0u)
+			return -EINVAL;
+		if (wire_f32 && (in_offset & 3u) != 0u)
+			return -EINVAL;
+		if (!wire_f32 && (in_offset & 1u) != 0u)
+			return -EINVAL;
+
+		const LayerGpu &lw = layers_[phys];
+		id<MTLBuffer> shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
+		DepthMeta post_dm = depth_;
+
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+			if (enc == nil)
+				return -ENOMEM;
+
+			for (uint32_t i = 0u; i < count && rc == 0; i++) {
+				const Pass &ps = passes[i];
+				const size_t nd_i = static_cast<size_t>(ps.n) * d;
+				const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
+				DepthMeta dm = depth_;
+				cur_ = 0u;
+				encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd_i);
+				bool has_msgs = false;
+				rc = encode_prepare_visit_boundary(enc, visit, ps, dm, has_msgs);
+				if (rc != 0)
+					break;
+				encode_visit_pre_moe(enc, visit, ps, has_msgs, dm,
+						     at(scratch_.split_ffn_in, row_off));
+				encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd_i);
+				post_dm = dm;
+			}
+
+			if (rc == 0) {
+				mm(enc, at(scratch_.split_ffn_in), n_tokens, lw.router, scratch_.router_logits);
+				/* Leave router weights unscaled for wire parity with Inkling2CpuBackend. */
+				encode_router(enc, lw, n_tokens, /*fold_down_scale=*/false);
+				if (!wire_f32 && shared_mtl != nil) {
+					CastWireParams cp{};
+					cp.half_offset = static_cast<uint64_t>(in_offset >> 1);
+					cp.count       = static_cast<uint32_t>(nd);
+					cp.pad         = 0u;
+					[enc setComputePipelineState:pso_pack_f16_];
+					[enc setBuffer:scratch_.split_ffn_in offset:0 atIndex:0];
+					[enc setBuffer:shared_mtl offset:0 atIndex:1];
+					[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+					dispatch_1d(enc, pso_pack_f16_, cp.count);
+				}
+			}
+
+			[enc endEncoding];
+			if (rc != 0 || enc_err_ != 0) {
+				rc = rc != 0 ? rc : enc_err_;
+				enc_err_ = 0;
+				return rc;
+			}
+
+			if (wire_f32 && shared_mtl != nil) {
+				id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+				if (blit == nil)
+					return -ENOMEM;
+				[blit copyFromBuffer:scratch_.split_ffn_in
+					sourceOffset:0u
+					    toBuffer:shared_mtl
+				   destinationOffset:static_cast<NSUInteger>(in_offset)
+						size:static_cast<NSUInteger>(in_bytes)];
+				[blit endEncoding];
+			}
+
+			rc = commit_and_wait(cb);
+			if (rc != 0)
+				return rc;
+		}
+
+		depth_           = post_dm;
+		depth_.visit_idx = visit;
+		depth_.n_tokens  = n_tokens;
+
+		const auto *eids = static_cast<const int32_t *>([scratch_.expert_ids contents]);
+		auto       *ewts = static_cast<float *>([scratch_.expert_weights contents]);
+		uint32_t remote_active = 0u;
+		for (size_t i = 0u; i < total_tk; i++) {
+			const int32_t eid = eids[i];
+			if (eid >= 0 &&
+			    static_cast<uint32_t>(eid) >= remote_exp_start &&
+			    static_cast<uint32_t>(eid) < remote_exp_end)
+				remote_active++;
+		}
+
+		if (remote_active > 0u) {
+			auto *base = static_cast<uint8_t *>(info.cpu_ptr);
+			if (shared_mtl == nil) {
+				write_floats_wire(base + in_offset,
+						  static_cast<const float *>([scratch_.split_ffn_in contents]),
+						  nd, wire_f32);
+			}
+			MoeRouteHeader hdr{};
+			hdr.n_tokens        = n_tokens;
+			hdr.top_k           = top_k;
+			hdr.n_active_remote = remote_active;
+			hdr.reserved        = 0u;
+			uint8_t *rp = base + route_offset;
+			std::memcpy(rp, &hdr, sizeof(hdr));
+			rp += sizeof(hdr);
+			std::memcpy(rp, eids, total_tk * sizeof(int32_t));
+			rp += total_tk * sizeof(int32_t);
+			std::memcpy(rp, ewts, total_tk * sizeof(float));
+		}
+
+		/* Fold per-expert down_scale into scratch_.expert_weights for local experts. */
+		for (size_t i = 0u; i < total_tk; i++) {
+			const int32_t eid = eids[i];
+			if (eid >= 0 && static_cast<size_t>(eid) < lw.host_down_scale.size())
+				ewts[i] *= lw.host_down_scale[static_cast<size_t>(eid)];
+		}
+
+		*out_remote_active = remote_active;
+		n_hidden_          = n_tokens;
+		split_visit_       = visit;
+		split_n_tokens_    = n_tokens;
+		split_batched_     = is_batched;
+		split_slot_id_     = slot_id;
+		if (is_batched && batch_items)
+			split_batch_items_.assign(batch_items, batch_items + n_tokens);
+		else
+			split_batch_items_.clear();
+		return 0;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1796,20 +3000,36 @@ private:
 	MatmulPath          matmul_path_ = MatmulPath::Auto;
 
 	id<MTLComputePipelineState> pso_copy_        = nil;
+	id<MTLComputePipelineState> pso_copy_bank_   = nil;
+	id<MTLComputePipelineState> pso_zero_f32_    = nil;
 	id<MTLComputePipelineState> pso_rmsnorm_     = nil;
 	id<MTLComputePipelineState> pso_add_res_     = nil;
+	id<MTLComputePipelineState> pso_pack_f16_    = nil;
+	id<MTLComputePipelineState> pso_unpack_f16_  = nil;
+	id<MTLComputePipelineState> pso_add_f16_     = nil;
 	id<MTLComputePipelineState> pso_mix_         = nil;
 	id<MTLComputePipelineState> pso_ctrl_concat_ = nil;
 	id<MTLComputePipelineState> pso_ctrl_apply_  = nil;
 	id<MTLComputePipelineState> pso_conv_        = nil;
 	id<MTLComputePipelineState> pso_prep_        = nil;
+	id<MTLComputePipelineState> pso_prep_commit_ = nil;
 	id<MTLComputePipelineState> pso_attn_        = nil;
 	id<MTLComputePipelineState> pso_commit_      = nil;
 	id<MTLComputePipelineState> pso_router_      = nil;
 	id<MTLComputePipelineState> pso_softcap_     = nil;
+	id<MTLComputePipelineState> pso_moe_group_   = nil;
+	id<MTLComputePipelineState> pso_moe_gather_  = nil;
+	id<MTLComputePipelineState> pso_moe_ungroup_ = nil;
 
 	ModelConfig                cfg_;
 	std::vector<Inkling2Visit> schedule_;
+	uint32_t                   layer_start_  = 0u;
+	uint32_t                   layer_end_    = 0u;
+	bool                       has_embed_    = false;
+	bool                       has_head_     = false;
+	bool                       experts_only_ = false;
+	uint32_t                   exp_start_    = 0u;
+	uint32_t                   exp_end_      = 0u;
 	std::vector<LayerGpu>      layers_;
 	MetalWeight                token_embd_;
 	MetalWeight                lm_head_;
@@ -1817,6 +3037,7 @@ private:
 	id<MTLBuffer>              output_norm_w_    = nil;
 	id<MTLBuffer>              output_res_query_ = nil;
 	id<MTLBuffer>              ones_             = nil;
+	id<MTLBuffer>              ones_exp_         = nil;
 
 	std::vector<std::vector<VisitGpu>> slots_;
 	uint32_t                           max_slots_   = 0u;
@@ -1825,10 +3046,17 @@ private:
 	Scratch       scratch_;
 	id<MTLBuffer> logits_buf_    = nil;
 	uint32_t      n_hidden_      = 0u; /* tokens in the hidden buffer */
-	uint32_t      n_fin_blocks_  = 0u; /* block states available to the head */
-	uint32_t      nb_            = 0u; /* block states pushed in the current stack */
+	DepthMeta     depth_;              /* cross-visit depth-residual and loop-pass metadata */
 	uint32_t      cur_           = 0u; /* rotating residual buffer holding the current stream */
 	int           enc_err_       = 0;
+
+	/* Transient state across run_layer_split_moe_{begin,local,finish}. */
+	uint32_t               split_visit_    = 0xFFFFFFFFu;
+	uint32_t               split_n_tokens_ = 0u;
+	bool                   split_batched_  = false;
+	bool                   split_local_ready_ = false;
+	uint32_t               split_slot_id_  = 0u;
+	std::vector<BatchItem> split_batch_items_;
 
 	std::vector<id<MTLCommandBuffer>> pending_cbs_;
 	bool                              pending_error_ = false;

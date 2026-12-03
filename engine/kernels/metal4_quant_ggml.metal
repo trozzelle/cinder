@@ -185,4 +185,70 @@ DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(q6_k,   GGML_Q6_K,   half)
 DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(iq4_nl, GGML_IQ4_NL, half)
 DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(nvfp4,  GGML_NVFP4,  half)
 
+/*
+ * Token-grouped Inkling 2 SiTU gate/up GEMM (indirect dispatch, one tile of <= 64 rows
+ * of one local expert per threadgroup) with per-expert output scale gu_scale[exp_start + local_exp].
+ */
+template <uint QTYPE, typename T>
+inline void moe_grouped_gate_up_situ_ggml_mpp_impl(device const float                     *sorted_x,
+						   device const uchar                     *gate_up_w,
+						   device const float                     *gu_scale,
+						   device const MetalMoeTileDesc          *tile_map,
+						   device float                           *sorted_act,
+						   constant MetalMoeGroupedGgmlSituParams &p,
+						   threadgroup T                          *sh_A,
+						   threadgroup T                          *sh_Bg,
+						   threadgroup T                          *sh_Bu,
+						   uint2                                   tgid,
+						   uint                                    tid)
+{
+	const uint n0 = tgid.x * MPP_BN;
+	if (n0 >= p.R)
+		return;
+	const MetalMoeTileDesc td = tile_map[tgid.y];
+	const uint n_valid = min(MPP_BN, p.R - n0);
+	device const uchar *Wg = gate_up_w + ulong(td.local_exp) * p.exp_stride +
+				 ulong(n0) * ulong(p.row_bytes);
+	const MetalMppGgmlTile<QTYPE, T> gate{Wg, p.row_bytes, n_valid, p.K};
+	const MetalMppGgmlTile<QTYPE, T> up{Wg + p.up_base_offset, p.row_bytes, n_valid, p.K};
+	const float es = gu_scale[p.exp_start + td.local_exp];
+	metal_mpp_gemm_situ_store<T>(sh_A, sh_Bg, sh_Bu,
+				     sorted_x + ulong(td.m_start) * ulong(p.K),
+				     0u, td.m_len, p.K, gate, up,
+				     es, p.beta, p.linear_beta,
+				     sorted_act + ulong(td.m_start) * ulong(p.R), n0, p.R, tid);
+}
+
+#define DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(SUFFIX, QTYPE, T)                                   \
+kernel void moe_grouped_gate_up_situ_##SUFFIX##_mpp(                                                \
+		device const float                     *sorted_x   [[buffer(0)]],                   \
+		device const uchar                     *gate_up_w  [[buffer(1)]],                   \
+		device const float                     *gu_scale   [[buffer(2)]],                   \
+		device const MetalMoeTileDesc          *tile_map   [[buffer(3)]],                   \
+		device float                           *sorted_act [[buffer(4)]],                   \
+		constant MetalMoeGroupedGgmlSituParams &p          [[buffer(5)]],                   \
+		uint2 tgid                                         [[threadgroup_position_in_grid]],\
+		uint  tid                                          [[thread_index_in_threadgroup]]) \
+{                                                                                                   \
+	threadgroup T sh_A[MPP_TILE_ELEMS];                                                         \
+	threadgroup T sh_Bg[MPP_TILE_ELEMS];                                                        \
+	threadgroup T sh_Bu[MPP_TILE_ELEMS];                                                        \
+	moe_grouped_gate_up_situ_ggml_mpp_impl<QTYPE, T>(sorted_x, gate_up_w, gu_scale, tile_map,   \
+							 sorted_act, p, sh_A, sh_Bg, sh_Bu,         \
+							 tgid, tid);                                \
+}
+
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(f32,    GGML_F32,    half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(f16,    GGML_F16,    half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(bf16,   GGML_BF16,   bfloat)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q4_0,   GGML_Q4_0,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q5_0,   GGML_Q5_0,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q5_1,   GGML_Q5_1,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q8_0,   GGML_Q8_0,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q4_k,   GGML_Q4_K,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q5_k,   GGML_Q5_K,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q6_k,   GGML_Q6_K,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(iq4_nl, GGML_IQ4_NL, half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(nvfp4,  GGML_NVFP4,  half)
+
 #endif /* CINDER_ENGINE_METAL4_QUANT_GGML_METAL */
