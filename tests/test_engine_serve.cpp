@@ -2339,6 +2339,73 @@ void test_serve_structured_outputs(const fs::path &dir)
 			      "schema whose anyOf branches overflow the matcher is a 400, not an empty completion");
 		}
 		CHECK(expect400(R"("json")", "response_format"), "non-object response_format");
+		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"string","pattern":"(a)\\1"}}})",
+				"backreference"),
+		      "unsupported regex backreference");
+		CHECK(expect400(R"({"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"s":{"type":"string"}},"if":{"properties":{"s":{"pattern":"^a"}}},"then":{"required":["s"]}}}})",
+				"non-discriminable"),
+		      "unsupported non-discriminable if");
+	}
+	/* 4a. Expanded schema features (pattern, fractional bounds, multipleOf, patternProperties, dependentRequired, contains, if/then/else). */
+	{
+		const std::string exp_schema = R"({
+			"type":"object",
+			"properties":{
+				"code":{"type":"string","pattern":"^[a-z]{2}-[0-9]{2}$"},
+				"score":{"type":"number","exclusiveMinimum":0.25,"maximum":1.75,"multipleOf":0.25},
+				"kind":{"enum":["a","b"]},
+				"flag":{"type":"integer","minimum":0,"maximum":9},
+				"tags":{"type":"array","items":{"type":"integer","minimum":1,"maximum":3},"contains":{"const":2},"minContains":1,"maxContains":1,"maxItems":3}
+			},
+			"required":["code","score","kind"],
+			"patternProperties":{"^m_[a-z]$":{"type":"integer","minimum":1,"maximum":5}},
+			"propertyNames":{"pattern":"^(?:code|score|kind|flag|tags|m_[a-z])$"},
+			"dependentRequired":{"flag":["tags"]},
+			"minProperties":3,
+			"maxProperties":5,
+			"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},
+			"then":{"required":["flag"]},
+			"else":{"properties":{"flag":{"type":"integer","minimum":0,"maximum":1}}}
+		})";
+		const std::string req = R"({"model":"q3-json","messages":[{"role":"user","content":"Generate record."}],"max_tokens":512,"temperature":0,)" +
+					no_think + R"(,"response_format":{"type":"json_schema","json_schema":{"name":"rec","strict":true,"schema":)" +
+					exp_schema + "}}}";
+		const std::string r = post_chat(port, req);
+		CHECK(r.find("200 OK") != std::string::npos, "expanded json_schema request must succeed: " + http_body(r));
+		JsonValue j = parse_resp_json(r);
+		const JsonValue *chp = first_choice(j);
+		CHECK(chp && chp->find("finish_reason") && chp->find("finish_reason")->as_string() == "stop",
+		      "expanded json_schema finishes with stop: " + http_body(r));
+		JsonValue obj;
+		CHECK(json_parse(first_content(j), obj) == 0 && obj.is_object(), "expanded json_schema parses as object: " + first_content(j));
+		const JsonValue *code = obj.find("code"), *score = obj.find("score"), *kind = obj.find("kind"),
+				*flag = obj.find("flag"), *tags = obj.find("tags");
+		const bool code_ok = code && code->is_string() && code->as_string().size() == 5u &&
+				     code->as_string()[0] >= 'a' && code->as_string()[0] <= 'z' &&
+				     code->as_string()[1] >= 'a' && code->as_string()[1] <= 'z' &&
+				     code->as_string()[2] == '-' &&
+				     code->as_string()[3] >= '0' && code->as_string()[3] <= '9' &&
+				     code->as_string()[4] >= '0' && code->as_string()[4] <= '9';
+		const double sv = score && score->is_number() ? score->as_double() : -1.0;
+		const bool score_ok = score && score->is_number() && sv > 0.25 && sv <= 1.75 &&
+				      std::fabs(sv * 4.0 - std::round(sv * 4.0)) < 1e-9;
+		const bool kind_ok = kind && kind->is_string() && (kind->as_string() == "a" || kind->as_string() == "b");
+		const bool cond_ok = kind_ok && (kind->as_string() == "a" ? (flag && flag->is_int() && flag->as_int() >= 0 && flag->as_int() <= 9)
+									   : (!flag || (flag->is_int() && flag->as_int() >= 0 && flag->as_int() <= 1)));
+		bool dep_tags_ok = true;
+		if (flag) {
+			if (!tags || !tags->is_array() || tags->as_array().empty() || tags->as_array().size() > 3u) {
+				dep_tags_ok = false;
+			} else {
+				int twos = 0;
+				for (const JsonValue &tv : tags->as_array())
+					if (tv.is_int() && tv.as_int() == 2)
+						twos++;
+				dep_tags_ok = (twos == 1);
+			}
+		}
+		CHECK(code_ok && score_ok && cond_ok && dep_tags_ok && obj.as_object().size() >= 3u && obj.as_object().size() <= 5u,
+		      "expanded json_schema satisfies all constraints: " + first_content(j));
 	}
 	/* 4b. Branches sharing the prefix {"k":{...}} pass the compile-time check but overflow while decoding. */
 	{
@@ -2577,8 +2644,57 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 						 R"({"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}}]})",
 					"uniqueItems"),
 			      "unsupported tool parameter schema");
+			CHECK(expect400(base + R"(,"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":)"
+						 R"({"type":"object","properties":{"s":{"type":"string","pattern":"(a)\\1"}}}}}]})",
+					"backreference"),
+			      "unsupported tool parameter regex backreference");
 			CHECK(expect400(base + R"(,"tools":)" + kTestTools + R"(,"parallel_tool_calls":"false"})", "parallel_tool_calls"),
 			      "non-boolean parallel_tool_calls");
+		}
+		/* 6b. Hermes tool call with expanded parameter schema (pattern, fractional bounds, multipleOf, patternProperties, dependentRequired, if/then/else). */
+		{
+			const std::string exp_tools = R"([{"type":"function","function":{"name":"submit","parameters":{
+				"type":"object",
+				"properties":{
+					"code":{"type":"string","pattern":"^[a-z]{2}[0-9]{2}$"},
+					"ratio":{"type":"number","exclusiveMinimum":0.25,"maximum":1.25,"multipleOf":0.25},
+					"kind":{"enum":["a","b"]},
+					"extra":{"type":"integer","minimum":1,"maximum":5},
+					"dep":{"type":"integer","minimum":1,"maximum":5}
+				},
+				"required":["code","ratio","kind"],
+				"patternProperties":{"^k_[a-z]$":{"type":"integer","minimum":0,"maximum":3}},
+				"dependentRequired":{"extra":["dep"]},
+				"maxProperties":6,
+				"if":{"properties":{"kind":{"const":"a"}},"required":["kind"]},
+				"then":{"required":["extra"]},
+				"else":{"properties":{"extra":{"type":"integer","minimum":1,"maximum":2}}}
+			}}}])";
+			const std::string body = R"({"model":"q3-tools","messages":[{"role":"user","content":"Submit."}],"max_tokens":512,"temperature":0,)" +
+						 no_think + R"(,"parallel_tool_calls":false,"tool_choice":"required","tools":)" + exp_tools + "}";
+			const std::string r = post_chat(port, body);
+			CHECK(r.find("200 OK") != std::string::npos, "hermes expanded tool call succeeds: " + http_body(r));
+			JsonValue j = parse_resp_json(r);
+			const JsonValue *chp = first_choice(j);
+			const JsonValue *tcs = (chp && chp->find("message")) ? chp->find("message")->find("tool_calls") : nullptr;
+			CHECK(chp && chp->find("finish_reason") && chp->find("finish_reason")->as_string() == "tool_calls" &&
+				      tcs && tcs->as_array().size() == 1u,
+			      "hermes expanded tool call finishes cleanly: " + http_body(r));
+			JsonValue args;
+			const std::string astr = tcs ? tcs->as_array()[0].find("function")->find("arguments")->as_string() : "";
+			CHECK(json_parse(astr, args) == 0 && args.is_object(), "hermes expanded tool args parse: " + astr);
+			const JsonValue *code = args.find("code"), *ratio = args.find("ratio"), *kind = args.find("kind"),
+					*extra = args.find("extra"), *dep = args.find("dep");
+			const bool code_ok = code && code->is_string() && code->as_string().size() == 4u &&
+					     code->as_string()[0] >= 'a' && code->as_string()[0] <= 'z' &&
+					     code->as_string()[2] >= '0' && code->as_string()[2] <= '9';
+			const double rv = ratio && ratio->is_number() ? ratio->as_double() : -1.0;
+			const bool ratio_ok = ratio && ratio->is_number() && rv > 0.25 && rv <= 1.25 &&
+					      std::fabs(rv * 4.0 - std::round(rv * 4.0)) < 1e-9;
+			const bool cond_ok = kind && kind->is_string() &&
+					     (kind->as_string() == "a" ? (extra != nullptr) : true) &&
+					     (!extra || dep != nullptr);
+			CHECK(code_ok && ratio_ok && cond_ok, "hermes expanded tool args satisfy schema: " + astr);
 		}
 		CHECK(metric_u64(port, "cinder_serve_tool_calls_total") >= 3u, "tool call counter");
 		srv.stop();
@@ -2661,6 +2777,40 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 				ok = !atc && json_parse(first_content(aj), parsed) == 0 && parsed.is_object();
 			}
 			CHECK(ok, "auto + json_object (seed " + std::to_string(seed) + "): " + json_stringify(aj));
+		}
+		/* 7b. Qwen XML tool call with raw pattern + nested schema expansion, plus 400 for backreference. */
+		{
+			const std::string qxml_tools = R"([{"type":"function","function":{"name":"submit","parameters":{
+				"type":"object",
+				"properties":{
+					"code":{"type":"string","pattern":"^[a-z]{2}-[0-9]{2}$"},
+					"meta":{"type":"object","properties":{"n":{"type":"number","minimum":0.5,"maximum":1.5,"multipleOf":0.5}},"required":["n"]}
+				},
+				"required":["code","meta"]
+			}}}])";
+			const std::string body = R"({"model":"q35-tools","messages":[{"role":"user","content":"Submit."}],"max_tokens":512,"temperature":0,)" +
+						 no_think + R"(,"parallel_tool_calls":false,"tool_choice":"required","tools":)" + qxml_tools + "}";
+			const std::string r = post_chat(port, body);
+			CHECK(r.find("200 OK") != std::string::npos, "qwen xml pattern tool call succeeds: " + http_body(r));
+			JsonValue j = parse_resp_json(r);
+			const JsonValue *chp = first_choice(j);
+			const JsonValue *tcs = (chp && chp->find("message")) ? chp->find("message")->find("tool_calls") : nullptr;
+			CHECK(chp && chp->find("finish_reason") && chp->find("finish_reason")->as_string() == "tool_calls" &&
+				      tcs && tcs->as_array().size() == 1u,
+			      "qwen xml pattern tool call finishes cleanly: " + http_body(r));
+			JsonValue args;
+			const std::string astr = tcs ? tcs->as_array()[0].find("function")->find("arguments")->as_string() : "";
+			CHECK(json_parse(astr, args) == 0 && args.is_object(), "qwen xml pattern args parse: " + astr);
+			const JsonValue *code = args.find("code"), *meta = args.find("meta");
+			const JsonValue *mn = (meta && meta->is_object()) ? meta->find("n") : nullptr;
+			const bool code_ok = code && code->is_string() && code->as_string().size() == 5u && code->as_string()[2] == '-';
+			const bool meta_ok = mn && mn->is_number() && mn->as_double() >= 0.5 && mn->as_double() <= 1.5;
+			CHECK(code_ok && meta_ok, "qwen xml pattern + nested multipleOf args satisfy schema: " + astr);
+
+			const std::string bad_body = R"({"model":"q35-tools","messages":[{"role":"user","content":"x"}],"tool_choice":"required","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"s":{"type":"string","pattern":"(a)\\1"}}}}}]})";
+			const std::string br = post_chat(port, bad_body);
+			CHECK(br.find("400 Bad Request") != std::string::npos && http_body(br).find("backreference") != std::string::npos,
+			      "qwen xml tool call rejects regex backreference with 400: " + http_body(br));
 		}
 		srv.stop();
 	}

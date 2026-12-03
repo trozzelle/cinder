@@ -944,10 +944,10 @@ bool has_string_assertions(const JsonValue &s)
 	return s.find("pattern") || s.find("minLength") || s.find("maxLength");
 }
 
-/* Raw (unescaped) string value with min..max code points, then the parameter terminator. */
-int xml_bounded_string(GrammarBuilder &b, const JsonValue &s, GrammarBuilder::Seq &out, std::string *err)
+int parse_xml_string_bounds(const JsonValue &s, int64_t &min_len, int64_t &max_len, std::string *err)
 {
-	int64_t min_len = 0, max_len = -1;
+	min_len = 0;
+	max_len = -1;
 	if (const JsonValue *v = s.find("minLength")) {
 		if (!v->is_number() || v->as_int(-1) < 0) {
 			set_err(err, "'minLength' must be a non-negative integer");
@@ -970,6 +970,16 @@ int xml_bounded_string(GrammarBuilder &b, const JsonValue &s, GrammarBuilder::Se
 		set_err(err, "string length bounds above 4096 are not supported");
 		return -ENOTSUP;
 	}
+	return 0;
+}
+
+/* Raw (unescaped) string value with min..max code points, then the parameter terminator. */
+int xml_bounded_string(GrammarBuilder &b, const JsonValue &s, GrammarBuilder::Seq &out, std::string *err)
+{
+	int64_t min_len = 0, max_len = -1;
+	int rc = parse_xml_string_bounds(s, min_len, max_len, err);
+	if (rc != 0)
+		return rc;
 	/* '<' is excluded so a bounded value can never contain the closing tag. */
 	ByteSet ascii;
 	ascii.set('\t');
@@ -1051,9 +1061,28 @@ int xml_value_seq(GrammarBuilder &b, JsonSchemaCompiler &c, const JsonValue &roo
 		/* Strings are rendered raw, so the value is free text (the parser keeps it as a string). */
 		const JsonValue *t = s->find("type");
 		if (t && t->is_string() && t->as_string() == "string" && !s->find("anyOf") && !s->find("oneOf")) {
-			if (s->find("pattern")) {
-				set_err(err, "unsupported JSON schema keyword 'pattern'");
-				return -ENOTSUP;
+			if (const JsonValue *pat = s->find("pattern")) {
+				if (!pat->is_string()) {
+					set_err(err, "'pattern' must be a string");
+					return -EINVAL;
+				}
+				int64_t min_len = 0, max_len = -1;
+				int rc = parse_xml_string_bounds(*s, min_len, max_len, err);
+				if (rc != 0)
+					return rc;
+				RegexCompileOptions ropts;
+				ropts.json_string      = false;
+				ropts.anchored         = false;
+				ropts.min_length       = min_len;
+				ropts.max_length       = max_len;
+				ropts.forbid_substring = std::string(kXmlParamClose);
+				uint32_t rule = 0u;
+				rc = compile_regex_rule(b, pat->as_string(), ropts, rule, err);
+				if (rc != 0)
+					return rc;
+				out.push_back(GrammarBuilder::ref(rule));
+				b.append_literal(out, kXmlParamTerm);
+				return 0;
 			}
 			if (s->find("minLength") || s->find("maxLength"))
 				return xml_bounded_string(b, *s, out, err);

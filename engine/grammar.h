@@ -341,22 +341,31 @@ private:
 
 /*
  * JSON Schema (subset) -> grammar rules. Supported: type (incl. arrays),
- * properties / required / additionalProperties (absent with `properties`
- * present means no extra keys; extra keys never repeat a declared name),
- * items / prefixItems / minItems / maxItems, enum / const, anyOf / oneOf (as
- * anyOf; sibling keywords apply to every branch), allOf (merged: types
- * intersected, bounds tightened, shared properties combined), local $ref
- * (#/$defs/..., #/definitions/..., recursion), nullable, string minLength /
+ * properties / required / additionalProperties (absent with `properties` or
+ * `patternProperties` present means no extra keys; extra keys never repeat a
+ * declared name), propertyNames, patternProperties (up to 8 regex-keyed
+ * schemas), minProperties / maxProperties (0..32), dependentRequired (up to 16
+ * participating properties), items / prefixItems / minItems / maxItems /
+ * contains / minContains / maxContains (0..16), enum / const, anyOf / oneOf
+ * (as anyOf; sibling keywords apply to every branch), allOf (merged: types
+ * intersected, bounds tightened, shared properties combined), discriminated
+ * if / then / else (object property const/enum or required key check), local
+ * $ref (#/$defs/..., #/definitions/..., recursion), nullable, string minLength /
  * maxLength (code points) and bounded ECMA-262 regular-subset pattern,
  * integer and number minimum / maximum / exclusiveMinimum / exclusiveMaximum
  * within +-9e15 (up to 12 fractional digits on number), and bounded rational/
  * decimal multipleOf (p / 10^s, p <= 1000, s <= 6). format and annotations are
- * ignored. Assertions that cannot be enforced (uniqueItems: true, not,
- * if/then/else, backreferences, lookarounds, ...) fail with -ENOTSUP.
+ * ignored. Assertions that cannot be enforced (uniqueItems: true, arbitrary
+ * not, non-discriminable if, $dynamicRef / $recursiveRef, backreferences,
+ * lookarounds, ...) fail with -ENOTSUP.
  */
 class JsonSchemaCompiler {
 public:
-	JsonSchemaCompiler(GrammarBuilder &b, const JsonValue &root) : b_(b), root_(root) {}
+	JsonSchemaCompiler(GrammarBuilder &b, const JsonValue &root)
+		: b_(b), root_(root),
+		  internal_prefix_(std::string(1u, '\x01') +
+				   std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(this))) + "_")
+	{}
 
 	/* Rule matching one JSON value valid for schema (a subschema of root). */
 	int compile(const JsonValue &schema, uint32_t &out_rule);
@@ -380,9 +389,13 @@ private:
 	uint32_t         merge_depth_ = 0u;
 	uint32_t         merge_count_ = 0u; /* total merges (bounded: shared definitions can fan out exponentially) */
 	std::unordered_map<const JsonValue *, const JsonValue *> merge_memo_; /* schema -> merged result */
+	std::string      internal_prefix_; /* unforgeable per-instance prefix for synthesized constraints */
+
+	std::string ikey(const char *suffix) const { return internal_prefix_ + suffix; }
 
 	int fail(int rc, const std::string &msg);
 	int compile_inner(const JsonValue &schema, uint32_t &out_rule);
+	int compile_if_then_else(const JsonValue &schema, uint32_t &out_rule);
 	int compile_typed(const JsonValue &schema, const std::string &type, GrammarBuilder::Seq &out);
 	int compile_object(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_array(const JsonValue &schema, GrammarBuilder::Seq &out);
@@ -390,6 +403,10 @@ private:
 	int compile_integer(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_number(const JsonValue &schema, GrammarBuilder::Seq &out);
 	int compile_literals(const std::vector<const JsonValue *> &vals, uint32_t &out_rule);
+	int negate_const_enum(const JsonValue *base_prop, const std::vector<const JsonValue *> &excluded,
+			      const JsonValue *&out_schema, bool &unsatisfiable);
+	int negate_contains_item(const JsonValue *item_schema, const JsonValue &contains_schema,
+				 const JsonValue *&out_schema, bool &unsatisfiable);
 	/*
 	 * Merge $ref / allOf parts into one schema. When unsatisfiable is non-null, a
 	 * contradiction (disjoint types, false schema) sets it and returns -EINVAL
@@ -407,11 +424,14 @@ private:
  * Note: '.' matches any valid Unicode scalar value except '\n' (U+000A).
  */
 struct RegexCompileOptions {
-	bool     json_string    = true;
-	bool     anchored       = false; /* false: JSON Schema unanchored semantics unless ^/$ present */
-	uint32_t max_nfa_states = 512u;
-	uint32_t max_dfa_states = 256u;
-	uint32_t max_repeat     = 256u;
+	bool        json_string      = true;
+	bool        anchored         = false; /* false: JSON Schema unanchored semantics unless ^/$ present */
+	uint32_t    max_nfa_states   = 512u;
+	uint32_t    max_dfa_states   = 256u;
+	uint32_t    max_repeat       = 256u;
+	int64_t     min_length       = 0;     /* optional code point minLength (>= 0) */
+	int64_t     max_length       = -1;    /* optional code point maxLength (< 0: unbounded) */
+	std::string forbid_substring;         /* optional forbidden literal substring */
 };
 
 /*
