@@ -402,8 +402,9 @@ public:
 	 */
 	int merge_all_of(const JsonValue &schema, const JsonValue *&merged, bool *unsatisfiable = nullptr);
 
-	/* Most branches accepted in one anyOf/oneOf, and longest run of consecutive optional properties. */
-	static constexpr size_t kMaxSchemaAlternatives = 256u;
+	/* Most branches accepted in one anyOf/oneOf, longest run of optional properties, and max schema nesting depth. */
+	static constexpr size_t   kMaxSchemaAlternatives = 256u;
+	static constexpr uint32_t kMaxSchemaDepth        = 96u;
 
 	const std::string &error() const { return err_; }
 
@@ -416,6 +417,7 @@ private:
 	std::map<std::string, uint32_t> ref_rules_;
 	std::vector<std::unique_ptr<JsonValue>> owned_; /* merged allOf schemas */
 	uint32_t         depth_ = 0u;
+	uint32_t         str_dfa_depth_ = 0u;
 	uint32_t         merge_depth_ = 0u;
 	uint32_t         merge_count_ = 0u; /* total merges (bounded: shared definitions can fan out exponentially) */
 	std::unordered_map<const JsonValue *, const JsonValue *> merge_memo_; /* schema -> merged result */

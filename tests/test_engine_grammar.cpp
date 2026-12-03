@@ -3117,6 +3117,138 @@ void test_schema_complement_and_xml_hardening()
 		      rc == -ENOTSUP,
 	      "propertyNames with non-string structural assertion returns -ENOTSUP");
 
+
+	/* 7. Cyclic $ref through anyOf in string sub-schema DFA returns -EINVAL cleanly. */
+	CHECK(schema_grammar(R"({"$defs":{"S":{"anyOf":[{"$ref":"#/$defs/S"},{"const":"a"}]}},"type":"object","propertyNames":{"$ref":"#/$defs/S"}})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "cyclic $ref through anyOf in propertyNames returns -EINVAL without stack overflow");
+	CHECK(schema_grammar(R"({"$defs":{"S":{"anyOf":[{"$ref":"#/$defs/S"},{"const":"a"}]}},"type":"array","items":{"type":"string"},"contains":{"$ref":"#/$defs/S"},"maxContains":0})", &rc) == nullptr &&
+		      rc == -EINVAL,
+	      "cyclic $ref through anyOf in negated string contains returns -EINVAL");
+
+	/* 8. Qwen XML stream parser merges allOf and $ref-with-siblings consistently with grammar. */
+	{
+		std::vector<ToolFunction> xtools;
+		std::string xerr;
+		CHECK(parse_tools(parse_or_die(R"([
+			{"type":"function","function":{"name":"order","parameters":{
+				"$defs":{"Flag":{"type":"boolean"},"Mode":{"enum":["auto",1]}},
+				"allOf":[
+					{"type":"object","properties":{
+						"qty":{"type":"integer"},
+						"flag":{"$ref":"#/$defs/Flag","description":"flag"},
+						"tags":{"type":"array","items":{"type":"string"}},
+						"meta":{"type":"object","properties":{"note":{"type":"string"}}},
+						"mode":{"allOf":[{"enum":["auto",1]},{"nullable":false}]},
+						"mode_ref":{"$ref":"#/$defs/Mode","nullable":false},
+						"fixed":{"allOf":[{"const":2},{"type":"integer"}]}
+					}},
+					{"required":["qty","flag","tags","meta","mode","mode_ref","fixed"]}
+				]
+			}}}
+		])"), xtools, &xerr) == 0, xerr);
+
+		ToolGrammarSpec xspec;
+		xspec.fmt          = ToolCallFormat::QwenXml;
+		xspec.tools        = &xtools;
+		xspec.choice.mode  = ToolChoiceMode::Required;
+		Grammar xg;
+		CHECK(build_tool_call_grammar(xspec, xg, &xerr) == 0, xerr);
+
+		const std::string xml_call =
+			"<tool_call>\n<function=order>\n"
+			"<parameter=qty>\n4\n</parameter>\n"
+			"<parameter=flag>\ntrue\n</parameter>\n"
+			"<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n"
+			"<parameter=meta>\n{\"note\":\"keep </parameter> inside\"}\n</parameter>\n"
+			"<parameter=mode>\n1\n</parameter>\n"
+			"<parameter=mode_ref>\nauto\n</parameter>\n"
+			"<parameter=fixed>\n2\n</parameter>\n"
+			"</function>\n</tool_call>";
+		auto xg_ptr = std::make_shared<const Grammar>(std::move(xg));
+		CHECK(exact_match(xg_ptr, xml_call), "Qwen XML grammar accepts allOf/$ref-with-siblings call");
+
+		for (size_t chunk : {1u, 3u, 1000u}) {
+			for (bool wf : {false, true}) {
+				ToolCallStreamParser xp(ToolCallFormat::QwenXml, &xtools);
+				xp.set_well_formed(wf);
+				ParseOut xo;
+				for (size_t i = 0; i < xml_call.size(); i += chunk)
+					xp.feed(std::string_view(xml_call).substr(i, chunk), xo.content, xo.calls);
+				xp.finish(xo.content, xo.calls);
+				CHECK(xo.content.empty() && xo.calls.size() == 1u &&
+					      xo.calls[0].name == "order" &&
+					      xo.calls[0].arguments ==
+						      R"({"qty":4,"flag":true,"tags":["a","b"],"meta":{"note":"keep </parameter> inside"},"mode":1,"mode_ref":"auto","fixed":2})",
+				      "Qwen XML stream parser merges allOf and $ref siblings (chunk=" +
+					      std::to_string(chunk) + ", wf=" + std::to_string(wf) + ")");
+			}
+		}
+	}
+
+	/* 9. Synthesized overlays preserve implicitly open object semantics. */
+	auto open_req_ite = schema_grammar(R"({"type":"object","if":{"required":["a"]},"then":{"minProperties":2},"else":{"maxProperties":1}})");
+	CHECK(open_req_ite && exact_match(open_req_ite, R"({"a":1,"b":2})") &&
+		      exact_match(open_req_ite, R"({"b":1})") &&
+		      exact_match(open_req_ite, R"({})") &&
+		      !full_match(open_req_ite, R"({"a":1})") &&
+		      !full_match(open_req_ite, R"({"b":1,"c":2})"),
+	      "if/required then/else preserves open object semantics for extra keys");
+
+	auto open_prop_ite = schema_grammar(R"({"type":"object","if":{"properties":{"kind":{"const":"a"}}},"then":{},"else":{}})");
+	CHECK(open_prop_ite && exact_match(open_prop_ite, R"({"kind":"a","x":1})") &&
+		      exact_match(open_prop_ite, R"({"kind":"b","x":1})") &&
+		      exact_match(open_prop_ite, R"({"x":1})"),
+	      "if/properties then/else preserves open object semantics");
+
+	auto closed_prop_ite = schema_grammar(R"({"type":"object","properties":{"kind":{"type":"string"}},"additionalProperties":false,"if":{"properties":{"kind":{"const":"a"}}},"then":{},"else":{}})");
+	CHECK(closed_prop_ite && exact_match(closed_prop_ite, R"({"kind":"a"})") &&
+		      exact_match(closed_prop_ite, R"({"kind":"b"})") &&
+		      !full_match(closed_prop_ite, R"({"kind":"b","x":1})"),
+	      "if/properties with explicit additionalProperties:false stays closed");
+
+	auto open_case5 = schema_grammar(R"({"type":"array","contains":{"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"]},"minContains":0,"maxContains":0})");
+	CHECK(open_case5 && exact_match(open_case5, R"([])") &&
+		      exact_match(open_case5, R"([{"x":1}])") &&
+		      exact_match(open_case5, R"([{"kind":"b"}])") &&
+		      exact_match(open_case5, R"([{"kind":"b","x":1}])") &&
+		      !full_match(open_case5, R"([{"kind":"a"}])") &&
+		      !full_match(open_case5, R"([{"kind":"a","x":1}])"),
+	      "Case 5 negated contains preserves open object semantics");
+
+	/* 10. maxProperties < minProperties as unsat and transactional per-type pruning in compile_inner. */
+	auto ite_max_lt_min = schema_grammar(R"({"type":"object","if":{"required":["a"]},"then":{"minProperties":2,"maxProperties":1},"else":{"maxProperties":1}})");
+	CHECK(ite_max_lt_min && exact_match(ite_max_lt_min, R"({})") &&
+		      exact_match(ite_max_lt_min, R"({"b":1})") &&
+		      !full_match(ite_max_lt_min, R"({"a":1})") &&
+		      !full_match(ite_max_lt_min, R"({"a":1,"b":2})"),
+	      "maxProperties < minProperties in synthesized conditional branch prunes cleanly");
+
+	auto multi_nonobj_prune = schema_grammar(R"({"type":["object","string","integer"],"maximum":5,"properties":{"kind":{"type":"string"}},"if":{"type":"object","properties":{"kind":{"const":"a"}},"required":["kind"]},"then":{},"else":{"minimum":10}})");
+	CHECK(multi_nonobj_prune && exact_match(multi_nonobj_prune, R"("hello")") &&
+		      exact_match(multi_nonobj_prune, R"({"kind":"a"})") &&
+		      !full_match(multi_nonobj_prune, R"(3)") &&
+		      !full_match(multi_nonobj_prune, R"(12)") &&
+		      exact_match(multi_nonobj_prune, R"({"kind":"b"})"),
+	      "multi-type non-object branch prunes unsatisfiable integer without dropping string");
+
+	auto multi_null_int = schema_grammar(R"({"type":["null","integer"],"minimum":10,"maximum":5})");
+	CHECK(multi_null_int && exact_match(multi_null_int, R"(null)") && !full_match(multi_null_int, R"(7)"),
+	      "multi-type schema prunes unsatisfiable integer while keeping null");
+
+	/* 11. Unsatisfiable if.properties.kind without required routes absent-key and non-objects to then. */
+	auto unsat_disc_opt = schema_grammar(R"({"type":"object","properties":{"x":{"type":"integer"}},"if":{"properties":{"kind":{"const":"a","type":"integer"}}},"then":{"required":["x"]},"else":{"properties":{"kind":{"type":"string"}},"required":["kind"]}})");
+	CHECK(unsat_disc_opt && exact_match(unsat_disc_opt, R"({"x":1})") &&
+		      exact_match(unsat_disc_opt, R"({"kind":"b"})") &&
+		      !full_match(unsat_disc_opt, R"({})"),
+	      "unsatisfiable optional discriminator property routes omitting object to then");
+
+	auto unsat_disc_nonobj = schema_grammar(R"({"type":["object","null"],"if":{"properties":{"kind":{"allOf":[{"const":"a"},{"type":"integer"}]}},"required":["kind"]},"then":{"type":"null"},"else":{"type":"object"}})");
+	CHECK(unsat_disc_nonobj && exact_match(unsat_disc_nonobj, R"(null)") &&
+		      exact_match(unsat_disc_nonobj, R"({})") &&
+		      exact_match(unsat_disc_nonobj, R"({"kind":1})"),
+	      "unsatisfiable discriminator property without type:object routes non-object to then");
+
 	std::printf("[PASS] schema_complement_and_xml_hardening\n");
 }
 

@@ -3248,6 +3248,19 @@ bool is_unsupported_key(const std::string &k, const JsonValue &v)
 	return false;
 }
 
+bool is_implicitly_open_object(const JsonValue *s)
+{
+	if (!s)
+		return true;
+	if (!s->is_object())
+		return false;
+	const JsonValue *ps = s->find("properties");
+	const JsonValue *pp = s->find("patternProperties");
+	const bool has_props = ps && ps->is_object() && !ps->as_object().empty();
+	const bool has_pat   = pp && pp->is_object() && !pp->as_object().empty();
+	return !has_props && !has_pat && !s->find("additionalProperties") && !s->find("unevaluatedProperties");
+}
+
 bool parse_nonneg_int(const JsonValue &v, int64_t &out)
 {
 	if (!v.is_number())
@@ -4326,7 +4339,7 @@ const JsonValue *JsonSchemaCompiler::resolve(const JsonValue &schema)
 
 int JsonSchemaCompiler::compile(const JsonValue &schema, uint32_t &out_rule)
 {
-	if (++depth_ > 96u) {
+	if (++depth_ > kMaxSchemaDepth) {
 		depth_--;
 		return fail(-EINVAL, "JSON schema nesting too deep");
 	}
@@ -4573,6 +4586,16 @@ int JsonSchemaCompiler::compile_string_subschema_to_dfa(const JsonValue &schema,
 {
 	is_empty = false;
 	out      = RegexDfa{};
+	if (str_dfa_depth_ >= kMaxSchemaDepth) {
+		const std::string msg = "JSON schema nesting too deep";
+		set_err(err, msg);
+		return fail(-EINVAL, msg);
+	}
+	struct DepthGuard {
+		uint32_t &d;
+		explicit DepthGuard(uint32_t &x) : d(x) { d++; }
+		~DepthGuard() { d--; }
+	} guard(str_dfa_depth_);
 	const JsonValue *sp = resolve(schema);
 	if (!sp) {
 		set_err(err, err_);
@@ -5503,13 +5526,44 @@ int JsonSchemaCompiler::compile_inner(const JsonValue &schema, uint32_t &out_rul
 		if (types.empty()) {
 			alts.push_back({GrammarBuilder::ref(b_.json_value_rule())});
 		} else {
+			std::string unsat_msg;
 			for (const std::string &ty : types) {
+				const GrammarBuilder::Snapshot snap = b_.snapshot();
+				auto saved_refs                     = ref_rules_;
+				const std::string saved_err         = err_;
+				const int saved_rc                  = err_rc_;
+				const bool saved_unsat              = last_fail_unsat_;
+				err_.clear();
+				err_rc_          = -EINVAL;
+				last_fail_unsat_ = false;
 				GrammarBuilder::Seq s;
 				int rc = compile_typed(schema, ty, s);
-				if (rc != 0)
-					return rc;
-				alts.push_back(std::move(s));
+				if (rc == 0) {
+					err_             = saved_err;
+					err_rc_          = saved_rc;
+					last_fail_unsat_ = saved_unsat;
+					alts.push_back(std::move(s));
+					continue;
+				}
+				b_.restore(snap);
+				ref_rules_ = std::move(saved_refs);
+				if (rc == -EINVAL && last_fail_unsat_) {
+					if (unsat_msg.empty())
+						unsat_msg = err_;
+					err_             = saved_err;
+					err_rc_          = saved_rc;
+					last_fail_unsat_ = saved_unsat;
+					continue;
+				}
+				if (!saved_err.empty()) {
+					err_             = saved_err;
+					err_rc_          = saved_rc;
+					last_fail_unsat_ = saved_unsat;
+				}
+				return rc;
 			}
+			if (alts.empty() && !nullable)
+				return fail_unsat(unsat_msg.empty() ? "no schema type can be satisfied" : unsat_msg);
 		}
 	}
 	if (nullable)
@@ -6166,6 +6220,17 @@ int JsonSchemaCompiler::negate_const_enum(const JsonValue *base_prop, const std:
 			unsatisfiable = true;
 			return 0;
 		}
+	}
+
+	if (excluded.empty()) {
+		if (bp) {
+			out_schema = bp;
+		} else {
+			auto any_s = std::make_unique<JsonValue>(JsonValue::make_object());
+			out_schema = any_s.get();
+			owned_.push_back(std::move(any_s));
+		}
+		return 0;
 	}
 
 	auto is_excluded = [&](const JsonValue &v) {
@@ -7095,6 +7160,8 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 								JsonValue po = JsonValue::make_object();
 								po[dk]      = base_prop ? *base_prop : JsonValue::make_object();
 								b["properties"] = std::move(po);
+								if (is_implicitly_open_object(is_res))
+									b["additionalProperties"] = true;
 								JsonValue rq = JsonValue::make_array();
 								rq.push_back(JsonValue(dk));
 								b["required"] = std::move(rq);
@@ -7116,6 +7183,8 @@ int JsonSchemaCompiler::negate_contains_item(const JsonValue *item_schema, const
 								JsonValue po = JsonValue::make_object();
 								po[dk]      = *neg_p;
 								b["properties"] = std::move(po);
+								if (is_implicitly_open_object(is_res))
+									b["additionalProperties"] = true;
 								JsonValue rq = JsonValue::make_array();
 								rq.push_back(JsonValue(dk));
 								b["required"] = std::move(rq);
@@ -7242,7 +7311,7 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 					bool pu = false;
 					int rc = merge_all_of(*pv, pv, &pu);
 					if (pu) {
-						disc.kind = IfDiscriminator::Kind::BoolFalse;
+						disc.kind = IfDiscriminator::Kind::PropConstEnum;
 						pv = nullptr;
 					} else if (rc != 0) {
 						return rc;
@@ -7260,8 +7329,7 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 					int rc = extract_const_enum_literals(*pv, disc.prop_vals);
 					if (rc != 0)
 						return rc;
-					disc.kind = disc.prop_vals.empty() ? IfDiscriminator::Kind::BoolFalse
-									   : IfDiscriminator::Kind::PropConstEnum;
+					disc.kind = IfDiscriminator::Kind::PropConstEnum;
 				}
 			} else if (ir) {
 				if (!ir->is_array() || ir->as_array().empty())
@@ -7518,7 +7586,7 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 				rc = merged_allows_key(*m_then, disc.prop_key, is_decl, is_req, prop_s, allowed);
 				if (rc != 0)
 					return rc;
-				if (!allowed) {
+				if (!allowed || disc.prop_vals.empty()) {
 					if (!disc.prop_required) {
 						JsonValue cond = JsonValue::make_object();
 						cond["type"]   = "object";
@@ -7558,6 +7626,8 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 						rq.push_back(JsonValue(disc.prop_key));
 						cond["required"] = std::move(rq);
 					}
+					if (is_implicitly_open_object(m_then))
+						cond["additionalProperties"] = true;
 					rc = try_branch({*m_then, std::move(cond)});
 					if (rc != 0)
 						return rc;
@@ -7597,6 +7667,8 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 						JsonValue rq       = JsonValue::make_array();
 						rq.push_back(JsonValue(disc.prop_key));
 						cond["required"] = std::move(rq);
+						if (is_implicitly_open_object(m_else))
+							cond["additionalProperties"] = true;
 						rc = try_branch({*m_else, std::move(cond)});
 						if (rc != 0)
 							return rc;
@@ -7649,8 +7721,11 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 				}
 				if (all_allowed) {
 					cond["required"] = std::move(rq);
-					if (have_add_ps)
+					if (have_add_ps) {
 						cond["properties"] = std::move(add_ps);
+						if (is_implicitly_open_object(m_then))
+							cond["additionalProperties"] = true;
+					}
 					rc = try_branch({*m_then, std::move(cond)});
 					if (rc != 0)
 						return rc;
@@ -7702,8 +7777,11 @@ int JsonSchemaCompiler::compile_if_then_else(const JsonValue &schema, uint32_t &
 							}
 						}
 						cond["required"] = std::move(rq);
-						if (have_add_ps)
+						if (have_add_ps) {
 							cond["properties"] = std::move(add_ps);
+							if (is_implicitly_open_object(m_else))
+								cond["additionalProperties"] = true;
+						}
 					}
 					if (branch_ok) {
 						rc = try_branch({*m_else, std::move(cond)});
@@ -7762,7 +7840,7 @@ int JsonSchemaCompiler::compile_object(const JsonValue &schema, GrammarBuilder::
 			return fail(-EINVAL, "'maxProperties' must be a non-negative integer");
 	}
 	if (max_props >= 0 && max_props < min_props)
-		return fail(-EINVAL, "'maxProperties' is smaller than 'minProperties'");
+		return fail_unsat("'maxProperties' is smaller than 'minProperties'");
 	if (min_props > kMaxObjPropBound || max_props > kMaxObjPropBound)
 		return fail(-ENOTSUP, "object property count bounds above 32 are not supported");
 	const bool has_max_props = max_props >= 0;
