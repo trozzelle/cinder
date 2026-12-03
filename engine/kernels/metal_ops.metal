@@ -11,6 +11,7 @@
  *       quant_ggml.metal (1-plane GGML blocks: F32..IQ4_NL, BF16)
  *       quant_mlx.metal  (zero-copy 3-plane MLX Affine: Q4/Q8_G{32,64,128})
  *       quant_fp8.metal  (zero-copy 2-plane FP8 E4M3FN: Tiled2D/OutputVec/InputVec)
+ *       quant_exl3.metal (zero-copy 3-plane native EXL3 trellis + Hadamard: decode GEMV, 32x128 MMA, MoE)
  */
 
 #include <metal_stdlib>
@@ -22,6 +23,7 @@ using namespace metal;
 #include "quant_ggml.metal"
 #include "quant_mlx.metal"
 #include "quant_fp8.metal"
+#include "quant_exl3.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 2. rmsnorm: per-row RMSNorm (supports in-place and x_elem_offset)          */

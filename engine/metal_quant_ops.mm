@@ -3,7 +3,8 @@
  *
  * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane),
  * WeightFormat::MlxAffine (zero-copy 3-plane), and WeightFormat::Fp8Block2D
- * (zero-copy 2-plane), owned by MetalQuantRegistry
+ * (zero-copy 2-plane), owned by MetalQuantRegistry, which also registers the
+ * WeightFormat::Exl3 handler of metal_quant_exl3.mm
  * (-fno-objc-arc, manual retain/release).
  */
 
@@ -11,6 +12,7 @@
 #import <Metal/Metal.h>
 
 #include "metal_quant_ops.h"
+#include "metal_quant_exl3.h"
 #include "kernels/metal_params.h"
 
 #include <cerrno>
@@ -2220,12 +2222,15 @@ MetalQuantRegistry::MetalQuantRegistry()
 	auto gs = std::make_unique<GgmlMetalState>();
 	auto ms = std::make_unique<MlxMetalState>();
 	auto fs = std::make_unique<Fp8MetalState>();
+	void *es = exl3_metal_state_create();
 	ggml_state_ = gs.release();
 	mlx_state_  = ms.release();
 	fp8_state_  = fs.release();
+	exl3_state_ = es;
 	entries_[count_++] = Entry{kGgmlMetalOps, ggml_state_};
 	entries_[count_++] = Entry{kMlxMetalOps,  mlx_state_};
 	entries_[count_++] = Entry{kFp8MetalOps,  fp8_state_};
+	entries_[count_++] = Entry{exl3_metal_ops(), exl3_state_};
 }
 
 MetalQuantRegistry::~MetalQuantRegistry()
@@ -2236,9 +2241,11 @@ MetalQuantRegistry::~MetalQuantRegistry()
 	delete static_cast<GgmlMetalState *>(ggml_state_);
 	delete static_cast<MlxMetalState *>(mlx_state_);
 	delete static_cast<Fp8MetalState *>(fp8_state_);
+	exl3_metal_state_destroy(exl3_state_);
 	ggml_state_ = nullptr;
 	mlx_state_  = nullptr;
 	fp8_state_  = nullptr;
+	exl3_state_ = nullptr;
 }
 
 int MetalQuantRegistry::register_ops(const MetalQuantOps &ops, void *state)
