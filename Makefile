@@ -214,124 +214,240 @@ test-metal-adapters: build/test_cinder_metal_adapters
 check-format-seams:
 	bash scripts/check-format-seams.sh --self-test
 
-test-asan: check-format-seams $(METAL_DYLIB) $(ENGINE_METAL_EMBED) $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_metal.o
-	@mkdir -p build/asan
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
-		tests/test_cinder_wire.c src/cinder_wire.c -lpthread -o build/asan/test_cinder_wire
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=undefined -fno-omit-frame-pointer \
-		tests/test_cinder_bar_trap.c src/cinder_bar_trap.c -lpthread -o build/asan/test_cinder_bar_trap
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
-		tests/test_cinder_slab_pool.c src/cinder_slab_pool.c -lpthread -o build/asan/test_cinder_slab_pool
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
-		tests/test_cinder_kfd_sysfs.c src/cinder_kfd_sysfs.c -o build/asan/test_cinder_kfd_sysfs
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
-		tests/test_cinder_metal_ring.c src/cinder_metal_ring.c -lpthread -o build/asan/test_cinder_metal_ring
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_gguf.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/json.cpp -o build/asan/test_engine_gguf
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -DCINDER_MLX_TEST_CPU_ONLY=1 tests/test_engine_mlx.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/backend_cpu.cpp \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_mlx
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_fp8.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/backend_cpu.cpp \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_fp8
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_exl3.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/backend_cpu.cpp \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_exl3
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_moe_grouping.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/backend_cpu.cpp \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o build/asan/test_engine_moe_grouping
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_prefill_math.cpp -o build/asan/test_engine_prefill_math
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_kv_pool.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
-		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_metal.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_kv_pool
-	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer \
-		tests/mock_hip.c -o build/asan/test_mock_hip.dylib
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_hip_mock.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/json.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_hip_mock
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -DCINDER_BATCH_TEST_CPU_ONLY=1 tests/test_engine_batch.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
-		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_metal.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_batch
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_parity.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
-		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_metal.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_parity
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_serve.cpp engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
-		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/prefix_cache.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp engine/hip_quant_ops.cpp engine/hip_quant_exl3.cpp engine/backend_hip.cpp engine/scheduler.cpp engine/scheduler_exec.cpp engine/server.cpp $(ENGINE_OBJ_DIR)/metal_quant_ops.o $(ENGINE_OBJ_DIR)/metal_quant_exl3.o $(ENGINE_OBJ_DIR)/backend_metal.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_serve
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -Ibuild/engine -c engine/metal_quant_ops.mm -o build/asan/metal_quant_ops_asan.o
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -Ibuild/engine -c engine/metal_quant_exl3.mm -o build/asan/metal_quant_exl3_asan.o
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -Ibuild/engine -c engine/backend_metal.mm -o build/asan/backend_metal_asan.o
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_engine_metal_quant.mm build/asan/metal_quant_ops_asan.o build/asan/metal_quant_exl3_asan.o engine/quant_exl3.cpp \
-		-framework Metal -framework Foundation -o build/asan/test_engine_metal_quant
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -Ibuild/engine -c tests/test_engine_fp8_metal.mm -o build/asan/test_engine_fp8_metal_asan.o
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine build/asan/test_engine_fp8_metal_asan.o engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
-		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp build/asan/metal_quant_ops_asan.o build/asan/metal_quant_exl3_asan.o build/asan/backend_metal_asan.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_fp8_metal
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine -Ibuild/engine -c tests/test_engine_exl3_metal.mm -o build/asan/test_engine_exl3_metal_asan.o
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine build/asan/test_engine_exl3_metal_asan.o engine/json.cpp engine/gguf.cpp engine/ggml_dequant.cpp engine/quant_format.cpp engine/quant_exl3.cpp engine/safetensors_hf.cpp \
-		engine/mlx_safetensors.cpp engine/fp8_safetensors.cpp engine/exl3_safetensors.cpp engine/model_store.cpp engine/tokenizer.cpp engine/kv_block_pool.cpp engine/backend_state_coordinator.cpp engine/model_weight_manifest.cpp \
-		engine/backend_cpu.cpp build/asan/metal_quant_ops_asan.o build/asan/metal_quant_exl3_asan.o build/asan/backend_metal_asan.o \
-		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal \
-		-framework Metal -framework Foundation -lpthread -ldl -o build/asan/test_engine_exl3_metal
-	./build/asan/test_cinder_wire
-	./build/asan/test_cinder_bar_trap
-	./build/asan/test_cinder_slab_pool
-	./build/asan/test_cinder_kfd_sysfs
-	./build/asan/test_cinder_metal_ring
-	./build/asan/test_engine_gguf
-	./build/asan/test_engine_mlx
-	./build/asan/test_engine_fp8
-	./build/asan/test_engine_exl3
-	./build/asan/test_engine_moe_grouping
-	./build/asan/test_engine_prefill_math
-	./build/asan/test_engine_metal_quant
-	./build/asan/test_engine_fp8_metal
-	./build/asan/test_engine_exl3_metal
-	./build/asan/test_engine_kv_pool
-	./build/asan/test_engine_hip_mock ./build/asan/test_mock_hip.dylib
-	./build/asan/test_engine_batch
-	./build/asan/test_engine_parity --cpu-only
-	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -c src/cinder_wire.c -o build/asan/cinder_wire_asan.o
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_cinder_cli.cpp src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp \
-		src/cli/cinder_doctor.cpp src/cli/cinder_hipcc.cpp engine/json.cpp build/asan/cinder_wire_asan.o \
-		-lpthread -o build/asan/test_cinder_cli
-	./build/asan/test_engine_serve --cpu-only
-	./build/asan/test_cinder_cli
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_cinder_models_chat.cpp src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp \
-		src/cli/cinder_models.cpp src/cli/cinder_chat.cpp engine/json.cpp build/asan/cinder_wire_asan.o \
-		-lpthread -o build/asan/test_cinder_models_chat
-	./build/asan/test_cinder_models_chat
-	$(CXX) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
-		-Isrc -Iengine tests/test_cinder_service_runtime.cpp src/cli/cinder_paths.cpp src/cli/cinder_daemon_check.cpp \
-		src/cli/cinder_service.cpp src/cli/cinder_runtime.cpp engine/json.cpp build/asan/cinder_wire_asan.o \
-		-lpthread -o build/asan/test_cinder_service_runtime
-	./build/asan/test_cinder_service_runtime
+ASAN_DIR         := build/asan
+ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
+ASAN_CFLAGS      := $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
+ASAN_CXXFLAGS    := -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
+ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
+ASAN_LDFLAGS     := -fsanitize=address,undefined
+
+ASAN_ENGINE_STORE_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_json.o \
+	$(ASAN_OBJ_DIR)/engine_gguf.o \
+	$(ASAN_OBJ_DIR)/engine_ggml_dequant.o \
+	$(ASAN_OBJ_DIR)/engine_quant_format.o \
+	$(ASAN_OBJ_DIR)/engine_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_safetensors_hf.o \
+	$(ASAN_OBJ_DIR)/engine_mlx_safetensors.o \
+	$(ASAN_OBJ_DIR)/engine_fp8_safetensors.o \
+	$(ASAN_OBJ_DIR)/engine_exl3_safetensors.o \
+	$(ASAN_OBJ_DIR)/engine_model_store.o \
+	$(ASAN_OBJ_DIR)/engine_tokenizer.o
+
+ASAN_ENGINE_CPU_OBJS := \
+	$(ASAN_ENGINE_STORE_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_kv_block_pool.o \
+	$(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o \
+	$(ASAN_OBJ_DIR)/engine_model_weight_manifest.o \
+	$(ASAN_OBJ_DIR)/engine_backend_cpu.o
+
+ASAN_ENGINE_HIP_OBJS := \
+	$(ASAN_ENGINE_STORE_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_kv_block_pool.o \
+	$(ASAN_OBJ_DIR)/engine_backend_state_coordinator.o \
+	$(ASAN_OBJ_DIR)/engine_model_weight_manifest.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_backend_hip.o
+
+ASAN_ENGINE_FULL_OBJS := \
+	$(ASAN_ENGINE_CPU_OBJS) \
+	$(ASAN_OBJ_DIR)/engine_prefix_cache.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_ops.o \
+	$(ASAN_OBJ_DIR)/engine_hip_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_backend_hip.o \
+	$(ASAN_OBJ_DIR)/engine_scheduler.o \
+	$(ASAN_OBJ_DIR)/engine_scheduler_exec.o
+
+ASAN_METAL_OBJS := \
+	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o \
+	$(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o \
+	$(ASAN_OBJ_DIR)/engine_mm_backend_metal.o
+
+ASAN_REL_METAL_OBJS := \
+	$(ENGINE_OBJ_DIR)/metal_quant_ops.o \
+	$(ENGINE_OBJ_DIR)/metal_quant_exl3.o \
+	$(ENGINE_OBJ_DIR)/backend_metal.o
+
+$(ASAN_OBJ_DIR)/src_%.o: src/%.c
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CC) $(ASAN_CFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_%.o: engine/%.cpp
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/engine_mm_%.o: engine/%.mm $(ENGINE_METAL_EMBED)
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/cli_%.o: src/cli/%.cpp
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_c_%.o: tests/%.c
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CC) $(ASAN_CFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_cpp_%.o: tests/%.cpp
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_mm_%.o: tests/%.mm $(ENGINE_METAL_EMBED)
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_OBJCXXFLAGS) -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o: tests/test_engine_mlx.cpp
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -DCINDER_MLX_TEST_CPU_ONLY=1 -c $< -o $@
+
+$(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o: tests/test_engine_batch.cpp
+	@mkdir -p $(ASAN_OBJ_DIR)
+	$(CXX) $(ASAN_CXXFLAGS) -DCINDER_BATCH_TEST_CPU_ONLY=1 -c $< -o $@
+
+$(ASAN_DIR)/test_cinder_wire: $(ASAN_OBJ_DIR)/test_c_test_cinder_wire.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_cinder_bar_trap: tests/test_cinder_bar_trap.c src/cinder_bar_trap.c src/cinder_bar_trap.h
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(CINDER_MOD_CFLAGS) -fsanitize=undefined -fno-omit-frame-pointer tests/test_cinder_bar_trap.c src/cinder_bar_trap.c -lpthread -o $@
+
+$(ASAN_DIR)/test_cinder_slab_pool: $(ASAN_OBJ_DIR)/test_c_test_cinder_slab_pool.o $(ASAN_OBJ_DIR)/src_cinder_slab_pool.o
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_cinder_kfd_sysfs: $(ASAN_OBJ_DIR)/test_c_test_cinder_kfd_sysfs.o $(ASAN_OBJ_DIR)/src_cinder_kfd_sysfs.o
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(ASAN_LDFLAGS) $^ -o $@
+
+$(ASAN_DIR)/test_cinder_metal_ring: $(ASAN_OBJ_DIR)/test_c_test_cinder_metal_ring.o $(ASAN_OBJ_DIR)/src_cinder_metal_ring.o
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_gguf: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_STORE_OBJS)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+
+$(ASAN_DIR)/test_engine_mlx: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_fp8: $(ASAN_OBJ_DIR)/test_cpp_test_engine_fp8.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_fp8.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_exl3: $(ASAN_OBJ_DIR)/test_cpp_test_engine_exl3.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_exl3.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_moe_grouping: $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_grouping.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_moe_grouping.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
+
+$(ASAN_DIR)/test_engine_prefill_math: $(ASAN_OBJ_DIR)/test_cpp_test_engine_prefill_math.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+
+$(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_mock_hip.dylib: tests/mock_hip.c tests/mock_hip.h
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(CINDER_MOD_CFLAGS) -fPIC -dynamiclib -fsanitize=address,undefined -fno-omit-frame-pointer tests/mock_hip.c -o $@
+
+$(ASAN_DIR)/test_engine_hip_mock: $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_HIP_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_hip_mock.o $(ASAN_ENGINE_HIP_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_batch: $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_parity: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parity.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_parity.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_OBJ_DIR)/engine_server.o $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_OBJ_DIR)/engine_server.o $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_metal_quant: $(ASAN_OBJ_DIR)/test_mm_test_engine_metal_quant.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_ops.o $(ASAN_OBJ_DIR)/engine_mm_metal_quant_exl3.o $(ASAN_OBJ_DIR)/engine_quant_exl3.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -framework Metal -framework Foundation -o $@
+
+$(ASAN_DIR)/test_engine_fp8_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_fp8_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_fp8_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_engine_exl3_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_exl3_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_exl3_metal.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
+$(ASAN_DIR)/test_cinder_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_doctor.o $(ASAN_OBJ_DIR)/cli_cinder_hipcc.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_cinder_models_chat: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_models_chat.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_models.o $(ASAN_OBJ_DIR)/cli_cinder_chat.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_cinder_service_runtime: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_service_runtime.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_runtime.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+-include $(wildcard $(ASAN_OBJ_DIR)/*.d)
+
+ASAN_TEST_BINS := \
+	$(ASAN_DIR)/test_cinder_wire \
+	$(ASAN_DIR)/test_cinder_bar_trap \
+	$(ASAN_DIR)/test_cinder_slab_pool \
+	$(ASAN_DIR)/test_cinder_kfd_sysfs \
+	$(ASAN_DIR)/test_cinder_metal_ring \
+	$(ASAN_DIR)/test_engine_gguf \
+	$(ASAN_DIR)/test_engine_mlx \
+	$(ASAN_DIR)/test_engine_fp8 \
+	$(ASAN_DIR)/test_engine_exl3 \
+	$(ASAN_DIR)/test_engine_moe_grouping \
+	$(ASAN_DIR)/test_engine_prefill_math \
+	$(ASAN_DIR)/test_engine_metal_quant \
+	$(ASAN_DIR)/test_engine_fp8_metal \
+	$(ASAN_DIR)/test_engine_exl3_metal \
+	$(ASAN_DIR)/test_engine_kv_pool \
+	$(ASAN_DIR)/test_mock_hip.dylib \
+	$(ASAN_DIR)/test_engine_hip_mock \
+	$(ASAN_DIR)/test_engine_batch \
+	$(ASAN_DIR)/test_engine_parity \
+	$(ASAN_DIR)/test_engine_serve \
+	$(ASAN_DIR)/test_cinder_cli \
+	$(ASAN_DIR)/test_cinder_models_chat \
+	$(ASAN_DIR)/test_cinder_service_runtime
+
+test-asan: check-format-seams $(ASAN_TEST_BINS)
+	./$(ASAN_DIR)/test_cinder_wire
+	./$(ASAN_DIR)/test_cinder_bar_trap
+	./$(ASAN_DIR)/test_cinder_slab_pool
+	./$(ASAN_DIR)/test_cinder_kfd_sysfs
+	./$(ASAN_DIR)/test_cinder_metal_ring
+	./$(ASAN_DIR)/test_engine_gguf
+	./$(ASAN_DIR)/test_engine_mlx
+	./$(ASAN_DIR)/test_engine_fp8
+	./$(ASAN_DIR)/test_engine_exl3
+	./$(ASAN_DIR)/test_engine_moe_grouping
+	./$(ASAN_DIR)/test_engine_prefill_math
+	./$(ASAN_DIR)/test_engine_metal_quant
+	./$(ASAN_DIR)/test_engine_fp8_metal
+	./$(ASAN_DIR)/test_engine_exl3_metal
+	./$(ASAN_DIR)/test_engine_kv_pool
+	./$(ASAN_DIR)/test_engine_hip_mock ./$(ASAN_DIR)/test_mock_hip.dylib
+	./$(ASAN_DIR)/test_engine_batch
+	./$(ASAN_DIR)/test_engine_parity --cpu-only
+	./$(ASAN_DIR)/test_engine_serve --cpu-only
+	./$(ASAN_DIR)/test_cinder_cli
+	./$(ASAN_DIR)/test_cinder_models_chat
+	./$(ASAN_DIR)/test_cinder_service_runtime
+	bash tests/test_cinder_gpu_lock.sh
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
 test-drm: build/test_cinder_drm
