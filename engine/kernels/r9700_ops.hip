@@ -7,8 +7,9 @@
  *   - Qwen3.5 (hybrid Gated DeltaNet linear + gated full attention)
  *   - Qwen3.5/3.6 MoE (qwen35moe: routed top-K + sigmoid-gated shared expert + MTP)
  *   - Qwen3.8-Flash-Next (qwen4exp: mHC 4-stream + QSA sparse indexer + PLE + Q5_1 MoE + MTP)
+ *   - Inkling 2 (inkling2_loop: looped core, depth residuals, relative-bias/sink attention): inkling2_ops.hip
  *   - Modular quantization kernels:
- *       * quant_ggml.hip: 11 GGML block types (F32..BF16, IQ4_NL)
+ *       * quant_ggml.hip: 12 GGML block types (F32..BF16, IQ4_NL, NVFP4) + Inkling 2 SiTU gate-up
  *       * quant_mlx.hip:  native zero-copy 3-plane MLX Affine Q4/Q8 G32/G64/G128
  *       * quant_fp8.hip:  native zero-copy 2-plane FP8 E4M3FN (Tiled2D/OutputVec/InputVec)
  *       * quant_exl3.hip: native zero-copy 3-plane ExLlamaV3 trellis + Hadamard (3inst/mcg/mul1)
@@ -31,6 +32,7 @@
 #include "quant_mlx.hip"
 #include "quant_fp8.hip"
 #include "quant_exl3.hip"
+#include "inkling2_ops.hip"
 
 /* -------------------------------------------------------------------------- */
 /* Paged KV cache layout & packing helpers                                    */

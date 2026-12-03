@@ -675,6 +675,9 @@ std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(cinder_metal_ctx_t
 std::unique_ptr<ComputeBackend> create_metal_backend(cinder_metal_ctx_t *mctx);
 std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_path,
 						   const std::string &hsaco_path);
+/* Inkling 2 (inkling2_loop) R9700 HIP backend (single-hip topology). */
+std::unique_ptr<ComputeBackend> create_inkling2_hip_backend(const std::string &hip_lib_path,
+							    const std::string &hsaco_path);
 
 } /* namespace cinder */
 

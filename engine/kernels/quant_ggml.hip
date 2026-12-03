@@ -2,11 +2,12 @@
  * Cinder: engine/kernels/quant_ggml.hip
  *
  * Pure 1-plane GGML block quantization HIP 7 kernels for AMD R9700 (gfx1201, Wave32):
- *   11 GGML types: F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL
+ *   12 GGML types: F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, NVFP4
  *   - embed_lookup
  *   - matmul_<ggml>
  *   - moe_gate_up_swiglu_<ggml> + moe_gate_up_swiglu_generic
  *   - moe_down_weighted_reduce_<ggml>
+ *   - moe_gate_up_situ_<ggml> (Inkling 2: per-expert output scale + softcapped SiTU activation)
  *   - matmul_<ggml>_wmma + moe_grouped_gate_up_swiglu_<ggml>_wmma +
  *     moe_grouped_down_<ggml>_wmma (RDNA 4 matrix-core prefill and token-grouped MoE)
  */
@@ -335,6 +336,33 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_Q8_0>(const float   *
 	return wave32_sum(sum);
 }
 
+/*
+ * NVFP4: 64-element block = 4 UE4M3 sub-block scales (one per 16 elements) + 32 E2M1 nibble bytes.
+ * Sub-block s owns bytes qs[8 s .. 8 s + 8): byte j holds element 16 s + j (low nibble) and
+ * element 16 s + j + 8 (high nibble). One lane = one nibble byte, so a wave covers one block.
+ */
+template <>
+__device__ __forceinline__ float dot_quant_row_wave32<GGML_NVFP4>(const float   *x,
+								  const uint8_t *wr,
+								  uint32_t       K,
+								  uint32_t       lane)
+{
+	const uint32_t nb = K >> 6;
+	const uint32_t s  = lane >> 3;
+	const uint32_t xo = s * 16u + (lane & 7u);
+	float sum = 0.0f;
+	for (uint32_t b = 0u; b < nb; b++) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(b) * 36ull;
+		const float d = ue4m3_to_f32(blk[s]);
+		const uint32_t q = blk[4u + lane];
+		const float *xb = x + static_cast<uint64_t>(b) * 64ull + xo;
+		const float bdot = xb[0] * static_cast<float>(kvalues_nvfp4[q & 0x0Fu]) +
+				   xb[8] * static_cast<float>(kvalues_nvfp4[q >> 4]);
+		sum = fmaf(d, bdot, sum);
+	}
+	return wave32_sum(sum);
+}
+
 template <>
 __device__ __forceinline__ float dot_quant_row_wave32<GGML_Q4_K>(const float   *x,
 								 const uint8_t *wr,
@@ -497,6 +525,7 @@ __device__ __forceinline__ float dot_quant_row_any(uint32_t       qtype,
 	case GGML_Q5_K:   return dot_quant_row_wave32<GGML_Q5_K>(x, wr, K, lane);
 	case GGML_Q6_K:   return dot_quant_row_wave32<GGML_Q6_K>(x, wr, K, lane);
 	case GGML_IQ4_NL: return dot_quant_row_wave32<GGML_IQ4_NL>(x, wr, K, lane);
+	case GGML_NVFP4:  return dot_quant_row_wave32<GGML_NVFP4>(x, wr, K, lane);
 	default:          return 0.0f;
 	}
 }
@@ -712,6 +741,19 @@ extern "C" __global__ __launch_bounds__(256) void embed_lookup(const uint8_t *em
 		}
 		return;
 	}
+	case GGML_NVFP4: {
+		const uint32_t nb = d_model >> 6;
+		const uint32_t s  = lane >> 3;
+		const uint32_t j  = lane & 7u;
+		for (uint32_t b = warp; b < nb; b += n_warps) {
+			const uint8_t *blk = row + static_cast<uint64_t>(b) * 36ull;
+			const float d = ue4m3_to_f32(blk[s]);
+			const uint32_t q = blk[4u + lane];
+			dst[b * 64u + s * 16u + j]      = d * static_cast<float>(kvalues_nvfp4[q & 0x0Fu]);
+			dst[b * 64u + s * 16u + j + 8u] = d * static_cast<float>(kvalues_nvfp4[q >> 4]);
+		}
+		return;
+	}
 	default:
 		for (uint32_t i = tid; i < d_model; i += tg_size)
 			dst[i] = 0.0f;
@@ -720,7 +762,7 @@ extern "C" __global__ __launch_bounds__(256) void embed_lookup(const uint8_t *em
 }
 
 /* -------------------------------------------------------------------------- */
-/* 2. Specialized quantized matrix multiplication kernels (all 11 GGML types) */
+/* 2. Specialized quantized matrix multiplication kernels (all 12 GGML types) */
 /*    Grid: (ceil(R / 4), ceil(n_tokens / 8), 1), Block: (128, 1, 1)          */
 /*    Decode (nt == 1) uses vectorized dot_quant_row_wave32<QTYPE>;           */
 /*    Prefill (nt > 1) tiles up to 8 tokens per weight load.                  */
@@ -1559,8 +1601,70 @@ extern "C" __global__ __launch_bounds__(128) void matmul_q6_k(const float   *X,
 	}
 }
 
+extern "C" __global__ __launch_bounds__(128) void matmul_nvfp4(const float   *X,
+				       const uint8_t *W,
+				       const float   *bias,
+				       float         *Y,
+				       uint32_t       n_tokens,
+				       uint32_t       K,
+				       uint32_t       R,
+				       uint32_t       row_bytes,
+				       uint32_t       has_bias)
+{
+	const uint32_t warp    = threadIdx.x >> 5;
+	const uint32_t lane    = threadIdx.x & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const uint32_t r       = blockIdx.x * n_warps + warp;
+	const uint32_t t0      = blockIdx.y * MATMUL_TILE_T;
+	if (r >= R || t0 >= n_tokens)
+		return;
+	const uint32_t nt = (n_tokens - t0 < MATMUL_TILE_T) ? (n_tokens - t0) : MATMUL_TILE_T;
+	const uint64_t K64 = static_cast<uint64_t>(K);
+	const float   *xbase = X + static_cast<uint64_t>(t0) * K64;
+	const uint8_t *wr = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
+
+	if (nt == 1u) {
+		float total = dot_quant_row_wave32<GGML_NVFP4>(xbase, wr, K, lane);
+		if (lane == 0u) {
+			if (has_bias != 0u)
+				total += bias[r];
+			Y[static_cast<uint64_t>(t0) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total;
+		}
+		return;
+	}
+
+	const uint32_t nb = K >> 6;
+	const uint32_t s  = lane >> 3;
+	const uint32_t xo = s * 16u + (lane & 7u);
+	float sum[MATMUL_TILE_T] = {0, 0, 0, 0, 0, 0, 0, 0};
+	for (uint32_t b = 0u; b < nb; b++) {
+		const uint8_t *blk = wr + static_cast<uint64_t>(b) * 36ull;
+		const float d = ue4m3_to_f32(blk[s]);
+		const uint32_t q = blk[4u + lane];
+		const float w0 = d * static_cast<float>(kvalues_nvfp4[q & 0x0Fu]);
+		const float w1 = d * static_cast<float>(kvalues_nvfp4[q >> 4]);
+		const uint64_t idx = static_cast<uint64_t>(b) * 64ull + xo;
+#pragma unroll
+		for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+			if (ti < nt) {
+				const float *xt = xbase + static_cast<uint64_t>(ti) * K64;
+				sum[ti] += xt[idx] * w0 + xt[idx + 8ull] * w1;
+			}
+		}
+	}
+	const float bv = (has_bias != 0u) ? bias[r] : 0.0f;
+#pragma unroll
+	for (uint32_t ti = 0u; ti < MATMUL_TILE_T; ti++) {
+		if (ti < nt) {
+			float total = wave32_sum(sum[ti]);
+			if (lane == 0u)
+				Y[static_cast<uint64_t>(t0 + ti) * static_cast<uint64_t>(R) + static_cast<uint64_t>(r)] = total + bv;
+		}
+	}
+}
+
 /* -------------------------------------------------------------------------- */
-/* 3. MoE Expert Gate+Up SwiGLU & Down Weighted Reduce (all 11 GGML types)    */
+/* 3. MoE Expert Gate+Up SwiGLU & Down Weighted Reduce (all 12 GGML types)    */
 /* -------------------------------------------------------------------------- */
 
 /*
@@ -1648,6 +1752,7 @@ DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q4_k,   GGML_Q4_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q5_k,   GGML_Q5_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_q6_k,   GGML_Q6_K)
 DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_iq4_nl, GGML_IQ4_NL)
+DEFINE_MOE_GATE_UP_HIP(moe_gate_up_swiglu_nvfp4,  GGML_NVFP4)
 
 #undef DEFINE_MOE_GATE_UP_HIP
 
@@ -1696,6 +1801,101 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_generic(con
 		moe_act[static_cast<uint64_t>(tk) * static_cast<uint64_t>(d_ff_exp) + static_cast<uint64_t>(r)] =
 			silu_f32(g) * u;
 }
+
+/*
+ * moe_gate_up_situ_<quant> (Inkling 2): fused gate+up experts with a per-expert output scale and the
+ * softcapped SiTU activation
+ *   g   = expert_scale[e] * (gate_row . x),  u = expert_scale[e] * (up_row . x)
+ *   act = beta * tanh(g / beta) * sigmoid(g) * (linear_beta * tanh(u / linear_beta))
+ * Gate rows are rows [0, d_ff_exp) and up rows [d_ff_exp, 2 * d_ff_exp) of every expert plane
+ * (up_base_offset = d_ff_exp * row_bytes); expert_scale is indexed by the global expert id.
+ *   Grid: (ceil(d_ff_exp / 4), n_tokens * top_k, 1), Block: (128, 1, 1)
+ */
+template <uint32_t QTYPE>
+__device__ __forceinline__ void moe_gate_up_situ_impl(const float   *X,
+						      const uint8_t *gate_up_w,
+						      const int32_t *expert_ids,
+						      const float   *expert_scale,
+						      float         *moe_act,
+						      uint32_t       n_tokens,
+						      uint32_t       d_model,
+						      uint32_t       d_ff_exp,
+						      uint32_t       top_k,
+						      uint32_t       exp_start,
+						      uint32_t       exp_end,
+						      uint32_t       row_bytes,
+						      uint64_t       exp_stride,
+						      uint64_t       up_base_offset,
+						      float          beta,
+						      float          linear_beta)
+{
+	const uint32_t warp    = threadIdx.x >> 5;
+	const uint32_t lane    = threadIdx.x & 31u;
+	const uint32_t n_warps = blockDim.x >> 5;
+	const uint32_t r       = blockIdx.x * n_warps + warp;
+	const uint32_t tk      = blockIdx.y;
+	if (r >= d_ff_exp || tk >= n_tokens * top_k)
+		return;
+
+	const int32_t eid = expert_ids[tk];
+	if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
+		return;
+
+	const uint32_t le = static_cast<uint32_t>(eid) - exp_start;
+	const uint32_t t  = tk / top_k;
+	const float   *xt   = X + static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model);
+	const uint8_t *grow = gate_up_w + static_cast<uint64_t>(le) * exp_stride +
+			      static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
+	const uint8_t *urow = grow + up_base_offset;
+
+	const float gs = expert_scale[eid];
+	const float g  = dot_quant_row_wave32<QTYPE>(xt, grow, d_model, lane) * gs;
+	const float u  = dot_quant_row_wave32<QTYPE>(xt, urow, d_model, lane) * gs;
+	if (lane == 0u) {
+		const float a = beta * tanhf(g / beta) * sigmoid_f32(g);
+		const float b = linear_beta * tanhf(u / linear_beta);
+		moe_act[static_cast<uint64_t>(tk) * static_cast<uint64_t>(d_ff_exp) + static_cast<uint64_t>(r)] = a * b;
+	}
+}
+
+#define DEFINE_MOE_GATE_UP_SITU_HIP(NAME, QTYPE)                                    \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float   *X,            \
+				const uint8_t *gate_up_w,                           \
+				const int32_t *expert_ids,                          \
+				const float   *expert_scale,                        \
+				float         *moe_act,                             \
+				uint32_t       n_tokens,                            \
+				uint32_t       d_model,                             \
+				uint32_t       d_ff_exp,                            \
+				uint32_t       top_k,                               \
+				uint32_t       exp_start,                           \
+				uint32_t       exp_end,                             \
+				uint32_t       row_bytes,                           \
+				uint64_t       exp_stride,                          \
+				uint64_t       up_base_offset,                      \
+				float          beta,                                \
+				float          linear_beta)                         \
+{                                                                                   \
+	moe_gate_up_situ_impl<QTYPE>(X, gate_up_w, expert_ids, expert_scale,        \
+				     moe_act, n_tokens, d_model, d_ff_exp, top_k,   \
+				     exp_start, exp_end, row_bytes, exp_stride,     \
+				     up_base_offset, beta, linear_beta);            \
+}
+
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_f32,    GGML_F32)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_f16,    GGML_F16)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_bf16,   GGML_BF16)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q4_0,   GGML_Q4_0)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q5_0,   GGML_Q5_0)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q5_1,   GGML_Q5_1)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q8_0,   GGML_Q8_0)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q4_k,   GGML_Q4_K)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q5_k,   GGML_Q5_K)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_q6_k,   GGML_Q6_K)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_iq4_nl, GGML_IQ4_NL)
+DEFINE_MOE_GATE_UP_SITU_HIP(moe_gate_up_situ_nvfp4,  GGML_NVFP4)
+
+#undef DEFINE_MOE_GATE_UP_SITU_HIP
 
 /*
  * moe_down_weighted_reduce_<quant>:
@@ -1774,11 +1974,12 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q4_k,   GGML_Q4_K)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q5_k,   GGML_Q5_K)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_q6_k,   GGML_Q6_K)
 DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_nl, GGML_IQ4_NL)
+DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_nvfp4,  GGML_NVFP4)
 
 #undef DEFINE_MOE_DOWN_HIP
 
 /* -------------------------------------------------------------------------- */
-/* 4. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (11 types)    */
+/* 4. Matrix-core (WMMA) dense GEMM + token-grouped MoE kernels (12 types)    */
 /*    matmul_<type>_wmma, moe_grouped_gate_up_swiglu_<type>_wmma and          */
 /*    moe_grouped_down_<type>_wmma on 64 x 64 x 32 tiles with 128 threads     */
 /*    (4 wave32s). BF16 weights run v_wmma_f32_16x16x16_bf16, every other     */
@@ -1972,6 +2173,20 @@ __device__ __forceinline__ void ggml_wmma_load_b_tile(typename GgmlWmmaElem<QTYP
 			v[e] = ds * static_cast<float>(static_cast<int32_t>(nib | (h2 << 4)) - 32);
 		}
 		wmma_store_f32x16<T>(dst, v);
+	} else if constexpr (QTYPE == GGML_NVFP4) {
+		/* A 16-element lane step is exactly one UE4M3 sub-block s of 64-element block kb >> 6 */
+		const uint32_t s   = (kb >> 4) & 3u;
+		const uint8_t *blk = wr + static_cast<uint64_t>(kb >> 6) * 36ull;
+		const float    d   = ue4m3_to_f32(blk[s]);
+		const uint8_t *qs  = blk + 4u + s * 8u;
+		float          v[16];
+#pragma unroll
+		for (uint32_t e = 0u; e < 8u; e++) {
+			const uint32_t q = qs[e];
+			v[e]      = d * static_cast<float>(kvalues_nvfp4[q & 0x0Fu]);
+			v[e + 8u] = d * static_cast<float>(kvalues_nvfp4[q >> 4]);
+		}
+		wmma_store_f32x16<T>(dst, v);
 	}
 }
 
@@ -2128,6 +2343,7 @@ DEFINE_GGML_WMMA_HIP(q4_k,   GGML_Q4_K)
 DEFINE_GGML_WMMA_HIP(q5_k,   GGML_Q5_K)
 DEFINE_GGML_WMMA_HIP(q6_k,   GGML_Q6_K)
 DEFINE_GGML_WMMA_HIP(iq4_nl, GGML_IQ4_NL)
+DEFINE_GGML_WMMA_HIP(nvfp4,  GGML_NVFP4)
 
 #undef DEFINE_GGML_WMMA_HIP
 

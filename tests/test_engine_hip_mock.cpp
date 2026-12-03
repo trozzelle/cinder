@@ -82,6 +82,20 @@ int g_failures = 0;
 		}                                                                                    \
 	} while (0)
 
+/*
+ * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
+ * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
+ *   GGML 38 scalar + 36 WMMA + 12 SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30 = 165 symbols.
+ */
+constexpr size_t kSymGgmlWmma = 38u;
+constexpr size_t kSymGgmlSitu = 74u;
+constexpr size_t kSymMlx      = 86u;
+constexpr size_t kSymMlxWmma  = 106u;
+constexpr size_t kSymFp8      = 124u;
+constexpr size_t kSymFp8Wmma  = 129u;
+constexpr size_t kSymExl3     = 135u;
+constexpr size_t kSymTotal    = 165u;
+
 struct TempFile {
 	std::string path;
 	TempFile()
@@ -1077,28 +1091,34 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 35 + 33 GGML, 20 + 18 MLX, 5 + 6 FP8 and 30 EXL3 = 147 quant symbols */
+	/* Full load resolves 38 + 36 + 12 GGML, 20 + 18 MLX, 5 + 6 FP8 and 30 EXL3 = 165 quant symbols (scalar first, then WMMA) */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 147u);
+	CHECK(loader.names.size() == kSymTotal);
 	CHECK(loader.names[0] == "embed_lookup");
 	CHECK(loader.names[4] == "matmul_q4_0");
-	CHECK(loader.names[35] == "matmul_f32_wmma");
-	CHECK(loader.names[68] == "embed_lookup_mlx");
-	CHECK(loader.names[88] == "matmul_mlx_q4_g32_wmma");
-	CHECK(loader.names[106] == "embed_lookup_fp8");
-	CHECK(loader.names[107] == "matmul_fp8_gemv");
-	CHECK(loader.names[108] == "matmul_fp8_gemm");
-	CHECK(loader.names[109] == "moe_gate_up_swiglu_fp8");
-	CHECK(loader.names[110] == "moe_down_weighted_reduce_fp8");
-	CHECK(loader.names[111] == "matmul_fp8_wmma_fp8");
-	CHECK(loader.names[116] == "moe_grouped_down_fp8_wmma_f16");
-	CHECK(loader.names[117] == "matmul_exl3_gemv");
-	CHECK(loader.names[118] == "matmul_exl3_wmma");
-	CHECK(loader.names[119] == "moe_gate_up_swiglu_exl3");
-	CHECK(loader.names[120] == "moe_down_weighted_reduce_exl3");
-	CHECK(loader.names[121] == "moe_grouped_gate_up_swiglu_exl3_wmma");
-	CHECK(loader.names[122] == "moe_grouped_down_exl3_wmma");
+	CHECK(loader.names[12] == "matmul_nvfp4");
+	CHECK(loader.names[24] == "moe_gate_up_swiglu_nvfp4");
+	CHECK(loader.names[37] == "moe_down_weighted_reduce_nvfp4");
+	CHECK(loader.names[kSymGgmlWmma] == "matmul_f32_wmma");
+	CHECK(loader.names[kSymGgmlSitu - 1u] == "moe_grouped_down_nvfp4_wmma");
+	CHECK(loader.names[kSymGgmlSitu] == "moe_gate_up_situ_f32");
+	CHECK(loader.names[kSymMlx - 1u] == "moe_gate_up_situ_nvfp4");
+	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
+	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
+	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
+	CHECK(loader.names[kSymFp8 + 1u] == "matmul_fp8_gemv");
+	CHECK(loader.names[kSymFp8 + 2u] == "matmul_fp8_gemm");
+	CHECK(loader.names[kSymFp8 + 3u] == "moe_gate_up_swiglu_fp8");
+	CHECK(loader.names[kSymFp8 + 4u] == "moe_down_weighted_reduce_fp8");
+	CHECK(loader.names[kSymFp8Wmma] == "matmul_fp8_wmma_fp8");
+	CHECK(loader.names[kSymExl3 - 1u] == "moe_grouped_down_fp8_wmma_f16");
+	CHECK(loader.names[kSymExl3] == "matmul_exl3_gemv");
+	CHECK(loader.names[kSymExl3 + 1u] == "matmul_exl3_wmma");
+	CHECK(loader.names[kSymExl3 + 2u] == "moe_gate_up_swiglu_exl3");
+	CHECK(loader.names[kSymExl3 + 3u] == "moe_down_weighted_reduce_exl3");
+	CHECK(loader.names[kSymExl3 + 4u] == "moe_grouped_gate_up_swiglu_exl3_wmma");
+	CHECK(loader.names[kSymExl3 + 5u] == "moe_grouped_down_exl3_wmma");
 
 	cap.loader = &loader;
 
@@ -2288,8 +2308,8 @@ void test_hip_fp8_quant_registry()
 
 	HipQuantRegistry reg;
 
-	/* 1. Rollback check for each of the 11 FP8 symbols (indices 106..116) */
-	for (int fail_idx = 106; fail_idx < 117; fail_idx++) {
+	/* 1. Rollback check for each of the 11 FP8 symbols */
+	for (int fail_idx = static_cast<int>(kSymFp8); fail_idx < static_cast<int>(kSymExl3); fail_idx++) {
 		MockLoader fl;
 		fl.fail_at = fail_idx;
 		CHECK(reg.load_functions(&fl, mock_get_fn) == -ENOENT);
@@ -2315,10 +2335,10 @@ void test_hip_fp8_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x20u), 4u, fw, nullptr, fake_ptr(0x30u)) == -EINVAL);
 	}
 
-	/* Load all 147 symbols cleanly */
+	/* Load all 165 symbols cleanly */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 147u);
+	CHECK(loader.names.size() == kSymTotal);
 	cap.loader = &loader;
 
 	/* 2. validate_bundle() positive & negative cases (2D + 3D experts) */
@@ -3344,11 +3364,11 @@ struct WmmaGgmlCase {
 	GgmlType    type;
 	const char *tag;
 };
-constexpr WmmaGgmlCase kWmmaGgmlCases[11] = {
+constexpr WmmaGgmlCase kWmmaGgmlCases[12] = {
 	{GgmlType::F32,    "f32"},   {GgmlType::F16,    "f16"},   {GgmlType::BF16,  "bf16"},
 	{GgmlType::Q4_0,   "q4_0"},  {GgmlType::Q5_0,   "q5_0"},  {GgmlType::Q5_1,  "q5_1"},
 	{GgmlType::Q8_0,   "q8_0"},  {GgmlType::Q4_K,   "q4_k"},  {GgmlType::Q5_K,  "q5_k"},
-	{GgmlType::Q6_K,   "q6_k"},  {GgmlType::IQ4_NL, "iq4_nl"},
+	{GgmlType::Q6_K,   "q6_k"},  {GgmlType::IQ4_NL, "iq4_nl"}, {GgmlType::NVFP4, "nvfp4"},
 };
 
 struct WmmaMlxCase {
@@ -3760,24 +3780,24 @@ void test_hip_wmma_registry()
 	HipQuantRegistry reg;
 	MockLoader       loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 147u);
+	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
 	{
 		std::vector<std::string> sorted = loader.names;
 		std::sort(sorted.begin(), sorted.end());
 		CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
 	}
-	for (size_t i = 0u; i < 11u; i++) {
+	for (size_t i = 0u; i < 12u; i++) {
 		const std::string t = kWmmaGgmlCases[i].tag;
-		CHECK_EQ_STR(loader.names[35u + 3u * i], "matmul_" + t + "_wmma");
-		CHECK_EQ_STR(loader.names[36u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
-		CHECK_EQ_STR(loader.names[37u + 3u * i], "moe_grouped_down_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[kSymGgmlWmma + 3u * i], "matmul_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[kSymGgmlWmma + 1u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[kSymGgmlWmma + 2u + 3u * i], "moe_grouped_down_" + t + "_wmma");
 	}
 	for (size_t i = 0u; i < 6u; i++) {
 		const std::string t = kWmmaMlxCases[i].tag;
-		CHECK_EQ_STR(loader.names[88u + 3u * i], "matmul_" + t + "_wmma");
-		CHECK_EQ_STR(loader.names[89u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
-		CHECK_EQ_STR(loader.names[90u + 3u * i], "moe_grouped_down_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[kSymMlxWmma + 3u * i], "matmul_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[kSymMlxWmma + 1u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
+		CHECK_EQ_STR(loader.names[kSymMlxWmma + 2u + 3u * i], "moe_grouped_down_" + t + "_wmma");
 	}
 	static const char *const kFp8Wmma[6] = {
 		"matmul_fp8_wmma_fp8",
@@ -3788,7 +3808,7 @@ void test_hip_wmma_registry()
 		"moe_grouped_down_fp8_wmma_f16",
 	};
 	for (size_t i = 0u; i < 6u; i++)
-		CHECK_EQ_STR(loader.names[111u + i], kFp8Wmma[i]);
+		CHECK_EQ_STR(loader.names[kSymFp8Wmma + i], kFp8Wmma[i]);
 
 	/* A registry whose load failed or was reset holds no stale handle: nothing may launch */
 	auto all_unloaded = [&](HipQuantRegistry &r) -> bool {
@@ -3825,28 +3845,32 @@ void test_hip_wmma_registry()
 		return ok && cap.launches.empty();
 	};
 
-	/* 2. A load failure at ANY of the 57 *_wmma / grouped symbols rolls the whole registry back */
+	/* 2. A load failure at ANY of the 60 *_wmma / grouped symbols or 12 SiTU symbols rolls the whole registry back */
 	size_t n_wmma_slots = 0u;
-	for (int slot = 0; slot < 117; slot++) {
-		const bool is_wmma = (slot >= 35 && slot < 68) || (slot >= 88 && slot < 106) || slot >= 111;
-		if (!is_wmma)
+	size_t n_situ_slots = 0u;
+	for (size_t slot = 0u; slot < kSymExl3; slot++) {
+		const bool is_wmma = (slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
+				     (slot >= kSymMlxWmma && slot < kSymFp8) || slot >= kSymFp8Wmma;
+		const bool is_situ = slot >= kSymGgmlSitu && slot < kSymMlx;
+		if (!is_wmma && !is_situ)
 			continue;
-		n_wmma_slots++;
+		(is_wmma ? n_wmma_slots : n_situ_slots)++;
 		HipQuantRegistry r;
 		MockLoader       fl;
-		fl.fail_at = slot;
+		fl.fail_at = static_cast<int>(slot);
 		CHECK(r.load_functions(&fl, mock_get_fn) == -ENOENT);
-		CHECK(fl.names.size() == static_cast<size_t>(slot));
+		CHECK(fl.names.size() == slot);
 		CHECK(all_unloaded(r));
 	}
-	CHECK(n_wmma_slots == 57u);
+	CHECK(n_wmma_slots == 60u);
+	CHECK(n_situ_slots == 12u);
 
 	/* reset() drops every handle and a reload restores them */
 	reg.reset();
 	CHECK(all_unloaded(reg));
 	loader.names.clear();
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 147u);
+	CHECK(loader.names.size() == kSymTotal);
 
 	/* 3. GGML dense routing: n_tokens < 8 stays scalar, n_tokens >= 8 takes the 64x64 WMMA kernel; F32 weights
 	 *    (e.g. the MoE router) always keep the exact FP32 scalar kernel */
@@ -4348,14 +4372,14 @@ void test_hip_exl3_registry()
 	void *const x_ptr = wmma_ptr(0xA000u);
 	void *const y_ptr = wmma_ptr(0xC000u);
 
-	/* 1. Built-in registration; the 30 EXL3 symbols follow the 117 GGML / MLX / FP8 ones */
+	/* 1. Built-in registration; the 30 EXL3 symbols follow the 135 GGML / MLX / FP8 ones */
 	HipQuantRegistry reg;
 	CHECK(reg.find(WeightFormat::Exl3) != nullptr);
 	CHECK(std::strcmp(reg.find(WeightFormat::Exl3)->name, "exl3") == 0);
 	CHECK(reg.supports_grouped_moe(WeightFormat::Exl3));
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 147u);
+	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
 	static const char *const kExl3Symbols[30] = {
 		"matmul_exl3_gemv",
@@ -4390,7 +4414,7 @@ void test_hip_exl3_registry()
 		"moe_down_exl3_partial_h4_mcg",
 	};
 	for (size_t i = 0u; i < 30u; i++)
-		CHECK_EQ_STR(loader.names[117u + i], kExl3Symbols[i]);
+		CHECK_EQ_STR(loader.names[kSymExl3 + i], kExl3Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
 		std::sort(sorted.begin(), sorted.end());
@@ -4428,12 +4452,12 @@ void test_hip_exl3_registry()
 		ok = ok && !r.supports_grouped_moe_layer(eg, eg, false, eg);
 		return ok && cap.launches.empty();
 	};
-	for (int slot = 117; slot < 147; slot++) {
+	for (size_t slot = kSymExl3; slot < kSymTotal; slot++) {
 		HipQuantRegistry r;
 		MockLoader       fl;
-		fl.fail_at = slot;
+		fl.fail_at = static_cast<int>(slot);
 		CHECK(r.load_functions(&fl, mock_get_fn) == -ENOENT);
-		CHECK(fl.names.size() == static_cast<size_t>(slot));
+		CHECK(fl.names.size() == slot);
 		CHECK(exl3_unloaded(r));
 		const HipWeight gw = wmma_ggml_weight(GgmlType::F32, 256u, 64u, 0x1000u);
 		CHECK(r.launch_matmul(lc, x_ptr, 1u, gw, nullptr, y_ptr) < 0); /* GGML handles loaded before EXL3 are gone */
@@ -4442,7 +4466,7 @@ void test_hip_exl3_registry()
 	CHECK(exl3_unloaded(reg));
 	loader.names.clear();
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
-	CHECK(loader.names.size() == 147u);
+	CHECK(loader.names.size() == kSymTotal);
 
 	/* 3. validate_bundle: every valid codebook x width pair, padded N_pad > R, every float dtype pairing */
 	{
@@ -5237,8 +5261,8 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 
-	/* 2. Every kernel symbol is required: a missing one (any of the 123 quant symbols, including the 57
-	 *    *_wmma / grouped ones and the 6 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
+	/* 2. Every kernel symbol is required: a missing one (any of the 165 quant symbols, including the
+	 *    *_wmma / grouped ones, the 12 SiTU ones and the 30 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
 	reset_state();
 	int n_symbols = 0;
 	{
@@ -5246,7 +5270,7 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		CHECK(hip != nullptr);
 		n_symbols = get_state()->get_fn_calls;
 	}
-	CHECK(n_symbols > 123 + 3);
+	CHECK(n_symbols > static_cast<int>(kSymTotal) + 3);
 	for (int k = 0; k < n_symbols; k++) {
 		reset_state();
 		get_state()->fail_get_fn_index = k;

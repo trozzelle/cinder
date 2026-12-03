@@ -203,6 +203,30 @@ struct HipQuantOps {
 					   const HipExpertWeight &up,
 					   bool fused_gate_up,
 					   const HipExpertWeight &down) = nullptr;
+
+	/*
+	 * Optional Inkling 2 SiTU gate+up entry (nullable; the registry returns -ENOTSUP when null).
+	 * `gate_up` is the fused [2 * d_ff_exp, d_model] expert stack (gate rows, then up rows, per
+	 * expert). act[tk][r] = situ(scale[e] * gate_r . x, scale[e] * up_r . x) with
+	 *   situ(g, u) = beta * tanh(g / beta) * sigmoid(g) * (linear_beta * tanh(u / linear_beta))
+	 * for tk = token * top_k + slot and e = expert_ids[tk] in [exp_start, exp_end).
+	 * `expert_scale` is a device float[n_experts] indexed by the global expert id.
+	 */
+	int (*launch_moe_gate_up_situ)(const void *state,
+				       const HipQuantLaunchCtx &lc,
+				       void *x,
+				       const HipExpertWeight &gate_up,
+				       void *expert_ids,
+				       void *expert_scale,
+				       void *moe_act,
+				       uint32_t n_tokens,
+				       uint32_t d_model,
+				       uint32_t d_ff_exp,
+				       uint32_t top_k,
+				       uint32_t exp_start,
+				       uint32_t exp_end,
+				       float beta,
+				       float linear_beta) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -291,6 +315,22 @@ public:
 				    uint32_t max_tiles,
 				    uint32_t d_ff_exp,
 				    uint32_t d_model) const;
+
+	/* Fused SiTU gate+up (Inkling 2); -ENOTSUP when the expert format has no handler. */
+	int launch_moe_gate_up_situ(const HipQuantLaunchCtx &lc,
+				    void *x,
+				    const HipExpertWeight &gate_up,
+				    void *expert_ids,
+				    void *expert_scale,
+				    void *moe_act,
+				    uint32_t n_tokens,
+				    uint32_t d_model,
+				    uint32_t d_ff_exp,
+				    uint32_t top_k,
+				    uint32_t exp_start,
+				    uint32_t exp_end,
+				    float beta,
+				    float linear_beta) const;
 
 private:
 	struct Impl;

@@ -13,15 +13,22 @@
 extern "C" {
 #endif
 
-/* Bounded log of successful hipModuleLaunchKernel calls (kernel name + launch geometry). */
-#define MOCK_HIP_LAUNCH_LOG_CAP  256
+/*
+ * Bounded log of successful hipModuleLaunchKernel calls (kernel name + launch geometry). When a
+ * kernel signature is registered (mock_hip_set_signature), the launch arguments are decoded into
+ * args[] as well.
+ */
+#define MOCK_HIP_LAUNCH_LOG_CAP  4096
 #define MOCK_HIP_LAUNCH_NAME_MAX 64
+#define MOCK_HIP_MAX_ARGS        24
 
 struct mock_hip_launch_record {
 	char         name[MOCK_HIP_LAUNCH_NAME_MAX]; /* "" when the function handle is unknown */
 	unsigned int gx, gy, gz;
 	unsigned int bx, by, bz;
 	unsigned int shared;
+	int          n_args;                          /* 0 when no signature is registered */
+	unsigned long long args[MOCK_HIP_MAX_ARGS];   /* pointers / u32 / u64 values; f32 as its bit pattern */
 };
 
 struct mock_hip_state {
@@ -32,6 +39,7 @@ struct mock_hip_state {
 	int          fail_malloc_after; /* -1 = never; 0 = fail next */
 	int          fail_memcpy_after; /* -1 = never */
 	int          fail_launch_after; /* -1 = never */
+	int          fail_event_sync_after; /* -1 = never; n = the (n+1)-th hipEventSynchronize fails once, queued work stays pending */
 	int          malloc_count;
 	int          free_count;
 	int          active_allocs;
@@ -71,6 +79,19 @@ struct mock_hip_state {
 
 struct mock_hip_state *mock_hip_get_state(void);
 void mock_hip_reset_state(void);
+
+/*
+ * Name requested by the idx-th hipModuleGetFunction call since the last hipModuleLoadData
+ * ("" when idx is out of range or the name was not recorded).
+ */
+const char *mock_hip_function_name(int idx);
+
+/*
+ * Register the parameter list of a kernel: one char per parameter, 'p' pointer, 'u' uint32_t,
+ * 'i' int32_t, 'Q' uint64_t, 'f' float (stored as its IEEE bit pattern). Survives
+ * mock_hip_reset_state. Returns 0, or -1 when the table is full or the signature is too long.
+ */
+int mock_hip_set_signature(const char *kernel, const char *sig);
 
 #ifdef __cplusplus
 }

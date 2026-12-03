@@ -30,6 +30,7 @@ static constexpr uint32_t GGML_Q5_K   = 13u;
 static constexpr uint32_t GGML_Q6_K   = 14u;
 static constexpr uint32_t GGML_IQ4_NL = 20u;
 static constexpr uint32_t GGML_BF16   = 30u;
+static constexpr uint32_t GGML_NVFP4  = 40u;
 
 /* Matches cinder::PlaneDtype in engine/model_config.h */
 static constexpr uint32_t PLANE_F32  = 1u;
@@ -41,6 +42,11 @@ static constexpr uint32_t MATMUL_TILE_T = 8u;
 __device__ static constexpr int8_t kvalues_iq4nl[16] = {
 	-127, -104, -83, -65, -49, -35, -22, -10,
 	   1,   13,  25,  38,  53,  69,  89, 113
+};
+
+/* E2M1 code points doubled so they are exact integers (NVFP4); matches cinder::kvalues_nvfp4. */
+__device__ static constexpr int8_t kvalues_nvfp4[16] = {
+	0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
 /* -------------------------------------------------------------------------- */
@@ -79,6 +85,22 @@ __device__ __forceinline__ uint32_t read_u32_le(const uint8_t *p)
 __device__ __forceinline__ float read_f16_le(const uint8_t *p)
 {
 	return f16_bits_to_f32(read_u16_le(p));
+}
+
+/*
+ * UE4M3 (unsigned, 4-bit exponent, 3-bit mantissa, bias 7) NVFP4 sub-block scale, halved to
+ * compensate for the doubled E2M1 table. 0x00 and 0x7F (NaN) decode to 0; exponent 0 is
+ * subnormal (man * 2^-9). Bit-identical to cinder::ue4m3_to_f32 (engine/ggml_dequant.h).
+ */
+__device__ __forceinline__ float ue4m3_to_f32(uint8_t x)
+{
+	if (x == 0u || x == 0x7Fu)
+		return 0.0f;
+	const uint32_t e = (static_cast<uint32_t>(x) >> 3) & 0xFu;
+	const uint32_t m = static_cast<uint32_t>(x) & 7u;
+	if (e == 0u)
+		return static_cast<float>(m) * (1.0f / 1024.0f);
+	return __uint_as_float(((e + 119u) << 23) | (m << 20));
 }
 
 __device__ __forceinline__ void write_u16_le(uint8_t *p, uint16_t v)
