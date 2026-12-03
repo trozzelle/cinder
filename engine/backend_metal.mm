@@ -3710,7 +3710,7 @@ private:
 			   size_t x_byte_offset = 0u) const
 	{
 		int rc = quant_reg_.encode_matmul(enc, x, x_byte_offset, n_tokens, w,
-						  bias, dummy_buf_, y, active_matmul_path());
+						  bias, dummy_buf_, y, matmul_path_);
 		if (rc != 0) {
 			std::fprintf(stderr,
 				     "MetalBackend: encode_matmul failed (rc=%d, fmt=%u, type=%u)\n",
@@ -4802,10 +4802,16 @@ private:
 		const uint32_t   d_ff_exp = cfg_.d_ff_expert;
 		const uint32_t   d_model  = cfg_.d_model;
 		if (n_tokens < kMoeGroupMinTokens || path == MatmulPath::Scalar || top_k == 0u ||
-		    n_local > METAL_MOE_GROUP_MAX_LOCAL_EXPERTS || n_local > moe_group_experts_cap_ ||
+		    n_local == 0u || n_local > METAL_MOE_GROUP_MAX_LOCAL_EXPERTS ||
+		    n_local > moe_group_experts_cap_ ||
 		    moe_sorted_x_buf_ == nil || n_tokens > scratch_tokens_)
 			return false;
-
+		/* Under Auto, stay on per-token MoE until experts average >= 6 routed rows
+		 * (avoids sparse 64-row grouped tiles under-utilizing matrix cores at M=8..32).
+		 * Explicit Wmma/Mpp keep the kMoeGroupMinTokens (8) contract for exact/perf gates. */
+		if (matmul_path_ == MatmulPath::Auto &&
+		    static_cast<uint64_t>(n_tokens) * top_k < 6ULL * n_local)
+			return false;
 		const MetalExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const MetalExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
 		const MetalExpertWeight &down_w = lw.ffn_down_exps;

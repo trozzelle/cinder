@@ -592,7 +592,7 @@ struct MetalExl3MatmulParams {
 	cinder_u32 suh_dtype;
 	cinder_u32 svh_dtype;
 	cinder_u32 has_bias;
-	cinder_u32 pad;
+	cinder_u32 split_k;
 };
 
 /*
@@ -624,6 +624,10 @@ struct MetalExl3MoeParams {
 	cinder_u64 up_trel_stride;
 	cinder_u64 up_suh_stride;
 	cinder_u64 up_svh_stride;
+	cinder_u32 split_k;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 /* Token-grouped MoE prefill GEMMs (the down weight rides in the gate_* fields). */
