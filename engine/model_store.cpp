@@ -7,6 +7,7 @@
 
 #include "model_store.h"
 #include "exl3_safetensors.h"
+#include "fp4_safetensors.h"
 #include "fp8_safetensors.h"
 #include "gguf.h"
 #include "json.h"
@@ -46,50 +47,72 @@ bool file_has_gguf_magic(const std::string &path)
 	return n == 4 && std::memcmp(magic, "GGUF", 4) == 0;
 }
 
-std::string find_quant_method_in_obj(const JsonValue *obj)
+std::string extract_quant_algo_from_obj(const JsonValue *qcfg)
 {
-	if (!obj || !obj->is_object())
+	if (!qcfg || !qcfg->is_object())
 		return {};
-	for (const char *key : {"quantization", "quantization_config"}) {
-		if (const JsonValue *qcfg = obj->find(key); qcfg && qcfg->is_object()) {
-			if (const JsonValue *qm = qcfg->find("quant_method"); qm && qm->is_string())
-				return qm->as_string();
-		}
+	if (const JsonValue *qa = qcfg->find("quant_algo"); qa && qa->is_string())
+		return qa->as_string();
+	if (const JsonValue *sub = qcfg->find("quantization"); sub && sub->is_object()) {
+		if (const JsonValue *qa = sub->find("quant_algo"); qa && qa->is_string())
+			return qa->as_string();
 	}
 	return {};
 }
 
-void inspect_safetensors_quant_method(const std::string &dir_path,
-				      std::string &out_method)
+bool find_quant_info_in_obj(const JsonValue *obj,
+			    std::string &out_method,
+			    std::string &out_algo)
+{
+	if (!obj || !obj->is_object())
+		return false;
+	for (const char *key : {"quantization", "quantization_config"}) {
+		if (const JsonValue *qcfg = obj->find(key); qcfg && qcfg->is_object()) {
+			if (const JsonValue *qm = qcfg->find("quant_method");
+			    qm && qm->is_string() && !qm->as_string().empty()) {
+				out_method = qm->as_string();
+				out_algo   = extract_quant_algo_from_obj(qcfg);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void inspect_safetensors_quant_info(const std::string &dir_path,
+				    std::string &out_method,
+				    std::string &out_algo)
 {
 	out_method.clear();
+	out_algo.clear();
 	std::string cfg_raw;
 	std::string cfg_path = hf_join_path(dir_path, "config.json");
 	if (hf_read_file_string(cfg_path, cfg_raw)) {
 		JsonValue root;
 		if (json_parse(cfg_raw, root, nullptr) == 0 && root.is_object()) {
-			out_method = find_quant_method_in_obj(&root);
-			if (out_method.empty()) {
-				if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object())
-					out_method = find_quant_method_in_obj(tc);
+			if (find_quant_info_in_obj(&root, out_method, out_algo))
+				return;
+			if (const JsonValue *tc = root.find("text_config"); tc && tc->is_object()) {
+				if (find_quant_info_in_obj(tc, out_method, out_algo))
+					return;
 			}
 		}
 	}
-	if (!out_method.empty())
-		return;
 
-	/* Fallback: standalone quantization_config.json (e.g. ExLlamaV3 checkpoints). */
+	/* Fallback: standalone quantization_config.json (e.g. ExLlamaV3 / ModelOpt checkpoints). */
 	std::string q_raw;
 	if (!hf_read_file_string(hf_join_path(dir_path, "quantization_config.json"), q_raw))
 		return;
 	JsonValue q_root;
 	if (json_parse(q_raw, q_root, nullptr) != 0 || !q_root.is_object())
 		return;
-	if (const JsonValue *qm = q_root.find("quant_method"); qm && qm->is_string()) {
+	if (const JsonValue *qm = q_root.find("quant_method");
+	    qm && qm->is_string() && !qm->as_string().empty()) {
 		out_method = qm->as_string();
+		out_algo   = extract_quant_algo_from_obj(&q_root);
 		return;
 	}
-	out_method = find_quant_method_in_obj(&q_root);
+	find_quant_info_in_obj(&q_root, out_method, out_algo);
 }
 
 } /* namespace */
@@ -157,7 +180,8 @@ int open_model_store(const std::string &path,
 	if (is_safetensors) {
 		const std::string dir = S_ISDIR(st.st_mode) ? path : hf_parent_dir(path);
 		std::string qmethod;
-		inspect_safetensors_quant_method(dir, qmethod);
+		std::string qalgo;
+		inspect_safetensors_quant_info(dir, qmethod, qalgo);
 		if (qmethod == "fp8") {
 			auto store = std::make_unique<Fp8SafetensorsStore>();
 			int rc = store->open(path, err);
@@ -173,6 +197,28 @@ int open_model_store(const std::string &path,
 				return rc;
 			out = std::move(store);
 			return 0;
+		}
+		if (qmethod == "mxfp4" || qmethod == "nvfp4") {
+			auto store = std::make_unique<Fp4SafetensorsStore>();
+			int rc = store->open(path, err);
+			if (rc != 0)
+				return rc;
+			out = std::move(store);
+			return 0;
+		}
+		if (qmethod == "modelopt") {
+			if (qalgo == "NVFP4" || qalgo == "nvfp4" ||
+			    qalgo == "FP4" || qalgo == "fp4") {
+				auto store = std::make_unique<Fp4SafetensorsStore>();
+				int rc = store->open(path, err);
+				if (rc != 0)
+					return rc;
+				out = std::move(store);
+				return 0;
+			}
+			set_err(err, "unsupported modelopt quant_algo '" + qalgo +
+				     "' in " + dir + " (only NVFP4/FP4 is supported)");
+			return -ENOTSUP;
 		}
 		if (qmethod == "exl2" ||
 		    qmethod == "awq" || qmethod == "gptq" ||

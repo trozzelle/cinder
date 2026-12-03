@@ -49,7 +49,7 @@ struct QuantCpuOps {
 			 uint64_t ne0) = nullptr;
 };
 
-/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D). */
+/* Lookup a registered CPU format handler (built-ins: GgmlBlock, MlxAffine, Fp8Block2D, Exl3, Fp4). */
 const QuantCpuOps *find_quant_cpu_ops(WeightFormat fmt);
 
 /*
