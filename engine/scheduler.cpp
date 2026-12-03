@@ -126,7 +126,8 @@ uint64_t estimate_head_weight_bytes(const ModelStore &store, const ModelConfig &
 			has_output = true;
 		} else if (name == "token_embd.weight") {
 			emb_bytes = tv.total_nbytes();
-		} else if (name == "output_norm.weight") {
+		} else if (name == "output_norm.weight" ||
+			   (cfg.is_inkling2() && name == "output_res_query.weight")) {
 			bytes += tv.total_nbytes();
 		} else if (want_mhc &&
 			   (name.compare(0u, 10u, "output_hc_") == 0 ||
@@ -157,6 +158,21 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 	uint64_t bytes = 0u;
 	const uint64_t seq   = static_cast<uint64_t>(ctx_len);
 	const uint64_t slots = std::max<uint64_t>(1ull, static_cast<uint64_t>(n_slots));
+
+	if (cfg.is_inkling2()) {
+		const Inkling2Params &ik = cfg.inkling2;
+		const uint64_t visits = (layer >= ik.loop_start && layer < ik.loop_end)
+						? std::max<uint64_t>(1ull, ik.loop_passes)
+						: 1ull;
+		const uint64_t kv_rows = ik.is_swa(layer)
+						? std::min<uint64_t>(ik.sliding_window, seq)
+						: seq;
+		const uint64_t kv_bytes = 2ull * kv_rows * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+		const uint64_t conv_ch = 2ull * cfg.n_kv_heads * cfg.head_dim + 2ull * cfg.d_model;
+		const uint64_t conv_hist = (ik.shortconv_kernel > 1u) ? (ik.shortconv_kernel - 1u) : 0ull;
+		const uint64_t conv_bytes = conv_ch * conv_hist * sizeof(float);
+		return slots * visits * (kv_bytes + conv_bytes);
+	}
 
 	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
 		if (include_paged_kv) {
@@ -426,11 +442,33 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	if (opts.split_layer > 0u && opts.split_layer < cfg.n_layers)
 		return opts.split_layer;
 
+	auto pick_clean_inkling2_split = [&](uint32_t target, auto &&fits) -> uint32_t {
+		const uint32_t cands[2] = {cfg.inkling2.loop_start, cfg.inkling2.loop_end};
+		uint32_t best = 0u;
+		uint32_t best_dist = UINT32_MAX;
+		for (uint32_t c : cands) {
+			if (c == 0u || c >= cfg.n_layers || !fits(c))
+				continue;
+			const uint32_t dist = (c >= target) ? (c - target) : (target - c);
+			if (best == 0u || dist < best_dist) {
+				best = c;
+				best_dist = dist;
+			}
+		}
+		return best;
+	};
+
 	const bool first_is_hip  = (opts.first_gpu == GpuChoice::Hip);
 	const bool second_is_hip = (opts.second_gpu == GpuChoice::Hip);
-	if (first_is_hip == second_is_hip)
-		return std::max<uint32_t>(1u, cfg.n_layers / 2u);
-
+	if (first_is_hip == second_is_hip) {
+		const uint32_t half = std::max<uint32_t>(1u, cfg.n_layers / 2u);
+		if (cfg.is_inkling2()) {
+			const uint32_t clean = pick_clean_inkling2_split(half, [](uint32_t) { return true; });
+			if (clean > 0u)
+				return clean;
+		}
+		return half;
+	}
 	const double budget_bytes = resolve_hip_budget_bytes(opts);
 	const uint32_t ctx_len    = effective_context_len(cfg, opts);
 	const uint32_t n_slots    = effective_batch_slots(opts);
@@ -456,11 +494,23 @@ uint32_t resolve_split_layer(const ModelStore &store,
 		if (const TensorView *emb = store.find_tensor("token_embd.weight"))
 			fixed_bytes += emb->total_nbytes();
 
-		if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes) {
-			const uint32_t bw_cap = static_cast<uint32_t>(
-				std::lround(0.35 * static_cast<double>(cfg.n_layers)));
-			return std::clamp<uint32_t>(bw_cap, 1u, max_split);
+		const uint32_t bw_target = std::clamp<uint32_t>(
+			static_cast<uint32_t>(std::lround(0.35 * static_cast<double>(cfg.n_layers))),
+			1u, max_split);
+		if (cfg.is_inkling2()) {
+			auto fits_fwd = [&](uint32_t c) {
+				uint64_t sum = fixed_bytes;
+				for (uint32_t l = 0u; l < c; l++)
+					sum += per_layer_total[l];
+				return static_cast<double>(sum) <= budget_bytes;
+			};
+			const uint32_t clean = pick_clean_inkling2_split(bw_target, fits_fwd);
+			if (clean > 0u)
+				return clean;
 		}
+
+		if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes)
+			return bw_target;
 
 		uint64_t accum = fixed_bytes;
 		uint32_t split = 0u;
@@ -476,12 +526,24 @@ uint32_t resolve_split_layer(const ModelStore &store,
 	/* second_is_hip && !first_is_hip: HIP hosts tail layers [split, n_layers) + head */
 	const uint64_t fixed_bytes = scratch_bytes +
 				     estimate_head_weight_bytes(store, cfg, /*has_embed=*/false);
-	if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes) {
-		const uint32_t hip_layers = std::clamp<uint32_t>(
-			static_cast<uint32_t>(std::lround(0.35 * static_cast<double>(cfg.n_layers))),
-			1u, max_split);
-		return std::clamp<uint32_t>(cfg.n_layers - hip_layers, 1u, max_split);
+	const uint32_t hip_target = std::clamp<uint32_t>(
+		static_cast<uint32_t>(std::lround(0.35 * static_cast<double>(cfg.n_layers))),
+		1u, max_split);
+	const uint32_t split_target = std::clamp<uint32_t>(cfg.n_layers - hip_target, 1u, max_split);
+	if (cfg.is_inkling2()) {
+		auto fits_rev = [&](uint32_t c) {
+			uint64_t sum = fixed_bytes;
+			for (uint32_t l = c; l < cfg.n_layers; l++)
+				sum += per_layer_total[l];
+			return static_cast<double>(sum) <= budget_bytes;
+		};
+		const uint32_t clean = pick_clean_inkling2_split(split_target, fits_rev);
+		if (clean > 0u)
+			return clean;
 	}
+
+	if (static_cast<double>(fixed_bytes + all_layers_bytes) <= budget_bytes)
+		return split_target;
 
 	uint64_t accum = fixed_bytes;
 	uint32_t hip_layers = 0u;
@@ -598,6 +660,7 @@ void DualGpuEngine::shutdown()
 	shared_zero_copy_           = false;
 	effective_slots_            = 1u;
 	resolved_split_layer_       = 0u;
+	inkling2_segments_.clear();
 	resolved_hip_experts_       = 0u;
 	expert_in_offset_           = 0u;
 	expert_route_offset_        = 0u;
@@ -868,15 +931,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	}
 
 	/*
-	 * Inkling 2 keeps its looped core, depth residuals and per-visit state on
-	 * one backend: only the single-backend topologies that have an Inkling 2
-	 * implementation (CPU reference, Metal, R9700 HIP) are available.
+	 * Inkling 2 supports single-backend modes plus visit-aware LayerSplit and
+	 * ExpertSplit; Speculative and PrefillDecode remain unsupported.
 	 */
 	const bool inkling2_topology_ok = opts_.mode == ExecMode::SingleCpu ||
 					  opts_.mode == ExecMode::SingleMetal ||
-					  opts_.mode == ExecMode::SingleHip;
+					  opts_.mode == ExecMode::SingleHip ||
+					  opts_.mode == ExecMode::LayerSplit ||
+					  opts_.mode == ExecMode::ExpertSplit;
 	if (cfg_.is_inkling2() && !inkling2_topology_ok) {
-		set_err(err, std::string("inkling2_loop supports only single-cpu, single-metal and single-hip (requested ") +
+		set_err(err, std::string("inkling2_loop supports only single-cpu, single-metal, single-hip, "
+					 "layer-split and expert-split (requested ") +
 				     exec_mode_name(opts_.mode) + ")");
 		shutdown();
 		return -ENOTSUP;
@@ -929,6 +994,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EINVAL;
 		}
 		resolved_split_layer_ = resolve_split_layer(*store_, cfg_, opts_);
+		inkling2_segments_.clear();
+		if (cfg_.is_inkling2()) {
+			rc = inkling2_plan_layer_split_segments(cfg_, resolved_split_layer_, inkling2_segments_);
+			if (rc != 0 || inkling2_segments_.empty()) {
+				set_err(err, "inkling2_plan_layer_split_segments failed (" + std::to_string(rc) + ")");
+				shutdown();
+				return rc != 0 ? rc : -EINVAL;
+			}
+		}
+		const bool head_on_primary = cfg_.is_inkling2() && !inkling2_segments_.empty() &&
+					     inkling2_segments_.back().owner_gpu == 0u;
 
 		primary_   = make_backend(opts_.first_gpu, err);
 		secondary_ = make_backend(opts_.second_gpu, err);
@@ -937,13 +1013,13 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EIO;
 		}
 
-		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true, false);
+		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true, head_on_primary);
 		if (rc != 0) {
 			set_err(err, "layer-split primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		rc = secondary_->load_model(*store_, cfg_, resolved_split_layer_, cfg_.n_layers, false, true);
+		rc = secondary_->load_model(*store_, cfg_, resolved_split_layer_, cfg_.n_layers, false, !head_on_primary);
 		if (rc != 0) {
 			set_err(err, "layer-split secondary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
@@ -971,16 +1047,42 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 		/* Keep LayerSplit 4-slot arena inside a single 64 MiB Cinder DART slab. */
 		constexpr size_t kMaxLayerSplitSlot = 16u * 1024u * 1024u;
-		const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-		const size_t per_tok_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
-		if (per_tok_bytes > 0u) {
-			const uint32_t max_chunk = std::max<uint32_t>(
-				1u, static_cast<uint32_t>(kMaxLayerSplitSlot / per_tok_bytes));
-			if (opts_.prefill_chunk > max_chunk)
-				opts_.prefill_chunk = max_chunk;
+		size_t raw_slot = 0u;
+		if (cfg_.is_inkling2()) {
+			const size_t one_tok = inkling2_boundary_state_bytes(cfg_, 1u, opts_.wire_f32);
+			if (one_tok <= sizeof(Inkling2BoundaryHeader)) {
+				set_err(err, "invalid inkling2 boundary state sizing");
+				shutdown();
+				return -EINVAL;
+			}
+			const size_t per_tok_payload = one_tok - sizeof(Inkling2BoundaryHeader);
+			if (per_tok_payload > 0u && kMaxLayerSplitSlot > sizeof(Inkling2BoundaryHeader)) {
+				const uint32_t max_chunk = std::max<uint32_t>(
+					1u, static_cast<uint32_t>((kMaxLayerSplitSlot - sizeof(Inkling2BoundaryHeader)) /
+								  per_tok_payload));
+				if (opts_.prefill_chunk > max_chunk)
+					opts_.prefill_chunk = max_chunk;
+			}
+			const uint32_t max_toks = static_cast<uint32_t>(
+				std::max<size_t>(opts_.prefill_chunk, effective_slots_));
+			raw_slot = inkling2_boundary_state_bytes(cfg_, max_toks, opts_.wire_f32);
+			if (raw_slot == 0u) {
+				set_err(err, "inkling2 boundary state size overflow");
+				shutdown();
+				return -EINVAL;
+			}
+		} else {
+			const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+			const size_t per_tok_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+			if (per_tok_bytes > 0u) {
+				const uint32_t max_chunk = std::max<uint32_t>(
+					1u, static_cast<uint32_t>(kMaxLayerSplitSlot / per_tok_bytes));
+				if (opts_.prefill_chunk > max_chunk)
+					opts_.prefill_chunk = max_chunk;
+			}
+			const size_t max_toks = std::max<size_t>(opts_.prefill_chunk, effective_slots_);
+			raw_slot = max_toks * per_tok_bytes;
 		}
-		const size_t max_toks = std::max<size_t>(opts_.prefill_chunk, effective_slots_);
-		const size_t raw_slot = max_toks * per_tok_bytes;
 		const size_t slot_stride = align_up(std::max<size_t>(raw_slot, CINDER_METAL_PAGE_SIZE),
 						    CINDER_METAL_PAGE_SIZE);
 		const uint32_t slot_count = 4u;

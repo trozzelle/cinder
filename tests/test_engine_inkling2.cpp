@@ -629,12 +629,16 @@ void test_rejections()
 	CHECK(be->final_norm_and_lm_head(1u, true, dummy_logits.data()) == -ENOTSUP,
 	      "lm_head without load_head is rejected");
 
-	EngineOptions opts{};
-	opts.model_path = p;
-	opts.mode = ExecMode::LayerSplit;
-	opts.context_len = 32u;
-	DualGpuEngine eng;
-	CHECK(eng.init(opts, &err) == -ENOTSUP, "multi-backend scheduler topologies remain gated");
+	for (ExecMode bad_mode : {ExecMode::Speculative, ExecMode::PrefillDecode}) {
+		EngineOptions opts{};
+		opts.model_path       = p;
+		opts.draft_model_path = p;
+		opts.mode             = bad_mode;
+		opts.context_len      = 32u;
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == -ENOTSUP,
+		      "speculative and prefill-decode remain gated for inkling2_loop");
+	}
 
 	const std::string q = tmp_path("rej_missing");
 	CHECK(!write_model(q, 5u, true).empty(), "write model without a controller tensor");
@@ -1563,6 +1567,342 @@ void test_cpu_layer_split_parity()
 	std::printf("  [PASS] CPU+CPU layer-split parity (loop_start, loop_end, mid-core + n_bank>0)\n");
 }
 
+int run_batched_prompts(const EngineOptions &opts,
+			const std::vector<std::vector<int32_t>> &prompts,
+			uint32_t max_tokens,
+			std::vector<RunStats> &out_stats,
+			std::string *err_out)
+{
+	DualGpuEngine eng;
+	int rc = eng.init(opts, err_out);
+	if (rc != 0)
+		return rc;
+
+	const size_t n = prompts.size();
+	out_stats.assign(n, RunStats{});
+	std::vector<int> rcs(n, -1);
+	std::vector<std::string> errs(n);
+	size_t done_cnt = 0u;
+
+	for (size_t i = 0u; i < n; i++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[i];
+		item.req.max_tokens = max_tokens;
+		item.on_done = [&, i](int cb_rc, const RunStats &st, const std::string &cb_err) {
+			rcs[i]       = cb_rc;
+			out_stats[i] = st;
+			errs[i]      = cb_err;
+			done_cnt++;
+		};
+		rc = eng.submit_batch_request(std::move(item));
+		if (rc != 0) {
+			if (err_out)
+				*err_out = "submit_batch_request failed";
+			return rc;
+		}
+	}
+
+	std::string step_err;
+	while (done_cnt < n) {
+		if (!eng.step_batch(&step_err, false) && done_cnt < n) {
+			if (err_out)
+				*err_out = step_err.empty() ? "batch stalled" : step_err;
+			return -EIO;
+		}
+	}
+	for (size_t i = 0u; i < n; i++) {
+		if (rcs[i] != 0) {
+			if (err_out)
+				*err_out = errs[i];
+			return rcs[i];
+		}
+	}
+	return 0;
+}
+
+void test_inkling2_auto_split_resolver()
+{
+	const std::string p = tmp_path("autosplit");
+	CHECK(!write_model(p, 19u).empty(), "write model");
+	Loaded m;
+	std::string err;
+	CHECK(open_model_store(p, m.store, &err) == 0 &&
+	      m.store->parse_model_config(m.cfg, &err) == 0, "open/parse model");
+	unlink(p.c_str());
+
+	/* Symmetric CPU+CPU auto-split prefers clean loop boundary over mid-core layer 3. */
+	{
+		EngineOptions opts{};
+		opts.mode        = ExecMode::LayerSplit;
+		opts.first_gpu   = GpuChoice::Cpu;
+		opts.second_gpu  = GpuChoice::Cpu;
+		opts.split_layer = 0u;
+		opts.context_len = 48u;
+		const uint32_t split = resolve_split_layer(*m.store, m.cfg, opts);
+		CHECK(split == kLoopStart || split == kLoopEnd,
+		      "symmetric auto-split picks loop_start or loop_end");
+		std::vector<Inkling2VisitSegment> segs;
+		CHECK(inkling2_plan_layer_split_segments(m.cfg, split, segs) == 0 && segs.size() == 2u,
+		      "symmetric auto-split produces 2 segments");
+	}
+
+	/* Asymmetric Hip+Metal / Metal+Hip prefers clean boundary when VRAM allows, and falls back under tight budget. */
+	{
+		ModelConfig big = m.cfg;
+		big.n_layers            = 16u;
+		big.d_model             = 4096u;
+		big.n_heads             = 32u;
+		big.n_kv_heads          = 8u;
+		big.head_dim            = 128u;
+		big.max_seq_len         = 65536u;
+		big.inkling2.loop_start = 4u;
+		big.inkling2.loop_end   = 12u;
+		big.inkling2.swa_layers.assign(16u, 0u);
+
+		EngineOptions fwd{};
+		fwd.mode               = ExecMode::LayerSplit;
+		fwd.first_gpu          = GpuChoice::Hip;
+		fwd.second_gpu         = GpuChoice::Metal;
+		fwd.split_layer        = 0u;
+		fwd.context_len        = 64u;
+		fwd.hip_vram_budget_gb = 28.0f;
+		const uint32_t sp_fwd = resolve_split_layer(*m.store, big, fwd);
+		CHECK(sp_fwd == 4u || sp_fwd == 12u, "ample Hip+Metal picks clean loop boundary");
+
+		EngineOptions rev = fwd;
+		rev.first_gpu  = GpuChoice::Metal;
+		rev.second_gpu = GpuChoice::Hip;
+		const uint32_t sp_rev = resolve_split_layer(*m.store, big, rev);
+		CHECK(sp_rev == 12u, "ample Metal+Hip picks loop_end");
+
+		EngineOptions tight = fwd;
+		tight.context_len        = 65536u;
+		tight.max_batch_size     = 16u;
+		tight.hip_vram_budget_gb = 1.0f;
+		const uint32_t sp_tight = resolve_split_layer(*m.store, big, tight);
+		CHECK(sp_tight > 0u && sp_tight < big.inkling2.loop_start,
+		      "tight VRAM budget falls back below loop_start");
+	}
+	std::printf("  [PASS] inkling2_loop auto-split resolver (clean loop boundaries + tight-VRAM fallback)\n");
+}
+
+void test_engine_cpu_expert_split()
+{
+	const std::string p = tmp_path("eng_expsplit");
+	CHECK(!write_model(p, 41u).empty(), "write model");
+	const std::vector<int32_t> prompt(kSeq.begin(), kSeq.begin() + 9);
+
+	EngineOptions ref_opts{};
+	ref_opts.model_path         = p;
+	ref_opts.mode               = ExecMode::SingleCpu;
+	ref_opts.context_len        = 48u;
+	ref_opts.prefill_chunk      = 5u;
+	ref_opts.prefix_cache_slots = 0u;
+	ref_opts.dump_logits        = true;
+
+	DualGpuEngine ref_eng;
+	std::string err;
+	CHECK(ref_eng.init(ref_opts, &err) == 0, "single-cpu init");
+	RunStats ref_st;
+	CHECK(ref_eng.generate(prompt, 6u, ref_st, nullptr, &err) == 0, "single-cpu generate");
+	CHECK(ref_st.generated_tokens == 6u, "single-cpu generated 6 tokens");
+
+	struct Case {
+		float ratio;
+		bool  wire_f32;
+	};
+	const Case cases[] = {
+		{0.0f, true},
+		{0.5f, true},
+		{0.5f, false},
+	};
+	RunStats ref_1tok;
+	{
+		DualGpuEngine r1;
+		CHECK(r1.init(ref_opts, &err) == 0 && r1.generate(prompt, 1u, ref_1tok, nullptr, &err) == 0,
+		      "single-cpu 1-token ref");
+	}
+	for (const Case &c : cases) {
+		EngineOptions opts = ref_opts;
+		opts.mode         = ExecMode::ExpertSplit;
+		opts.first_gpu    = GpuChoice::Cpu;
+		opts.second_gpu   = GpuChoice::Cpu;
+		opts.expert_ratio = c.ratio;
+		opts.wire_f32     = c.wire_f32;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, "cpu+cpu expert-split init");
+		RunStats st;
+		CHECK(eng.generate(prompt, 6u, st, nullptr, &err) == 0, "cpu+cpu expert-split generate");
+		CHECK(st.generated_tokens == 6u, "cpu+cpu expert-split generated 6 tokens");
+		CHECK(st.expert_split_count > 0u, "expert_split_count > 0");
+		CHECK(st.expert_split_active_layers > 0u, "expert_split_active_layers > 0");
+		CHECK(st.handoff_count > 0u, "expert-split handoff_count > 0");
+		if (c.wire_f32) {
+			CHECK(st.generated_ids == ref_st.generated_ids,
+			      "cpu+cpu expert-split FP32 greedy tokens match single-cpu");
+			CHECK(max_abs_diff(st.last_logits, ref_st.last_logits) <= 1e-5f,
+			      "cpu+cpu expert-split FP32 logits match single-cpu");
+		} else {
+			RunStats st1;
+			DualGpuEngine eng1;
+			CHECK(eng1.init(opts, &err) == 0 && eng1.generate(prompt, 1u, st1, nullptr, &err) == 0,
+			      "cpu+cpu expert-split FP16 1-token generate");
+			const float d16 = max_abs_diff(st1.last_logits, ref_1tok.last_logits);
+			if (d16 > 5e-2f)
+				std::fprintf(stderr, "  FP16 1-tok prefill diff=%g\n", d16);
+			CHECK(d16 <= 5e-2f,
+			      "cpu+cpu expert-split FP16 prefill logits match single-cpu");
+		}
+	}
+
+	/* Batched multi-slot across 3 prompts of varying lengths */
+	const std::vector<std::vector<int32_t>> prompts = {
+		std::vector<int32_t>(kSeq.begin(), kSeq.begin() + 9),
+		{8, 30, 4, 19, 12},
+		{6, 15, 22},
+	};
+	EngineOptions bref = ref_opts;
+	bref.prefill_chunk  = 4u;
+	bref.max_batch_size = 3u;
+	EngineOptions bes = bref;
+	bes.mode         = ExecMode::ExpertSplit;
+	bes.first_gpu    = GpuChoice::Cpu;
+	bes.second_gpu   = GpuChoice::Cpu;
+	bes.expert_ratio = 0.5f;
+	bes.wire_f32     = true;
+
+	std::vector<RunStats> ref_batch, es_batch;
+	CHECK(run_batched_prompts(bref, prompts, 5u, ref_batch, &err) == 0, "single-cpu batched");
+	CHECK(run_batched_prompts(bes, prompts, 5u, es_batch, &err) == 0, "expert-split batched");
+	for (size_t i = 0u; i < prompts.size(); i++) {
+		CHECK(es_batch[i].generated_ids == ref_batch[i].generated_ids,
+		      "batched expert-split greedy tokens match single-cpu");
+		CHECK(max_abs_diff(es_batch[i].last_logits, ref_batch[i].last_logits) <= 1e-5f,
+		      "batched expert-split logits match single-cpu");
+		CHECK(es_batch[i].expert_split_active_layers > 0u, "batched active layers > 0");
+	}
+
+	unlink(p.c_str());
+	std::printf("  [PASS] CPU+CPU DualGpuEngine ExpertSplit (auto/0.5, f32/f16, chunked+decode, batched)\n");
+}
+
+void test_engine_cpu_layer_split()
+{
+	const std::string p = tmp_path("eng_lyrsplit");
+	CHECK(!write_model(p, 43u).empty(), "write model");
+	const std::vector<int32_t> prompt(kSeq.begin(), kSeq.begin() + 9);
+
+	EngineOptions ref_opts{};
+	ref_opts.model_path         = p;
+	ref_opts.mode               = ExecMode::SingleCpu;
+	ref_opts.context_len        = 48u;
+	ref_opts.prefill_chunk      = 5u; /* 9-token prompt prefills as 5 + 4 */
+	ref_opts.prefix_cache_slots = 0u;
+	ref_opts.dump_logits        = true;
+
+	DualGpuEngine ref_eng;
+	std::string err;
+	CHECK(ref_eng.init(ref_opts, &err) == 0, "single-cpu init");
+	RunStats ref_st;
+	CHECK(ref_eng.generate(prompt, 6u, ref_st, nullptr, &err) == 0, "single-cpu generate");
+	CHECK(ref_st.generated_tokens == 6u, "single-cpu generated 6 tokens");
+
+	struct Case {
+		uint32_t split_layer;
+		bool     wire_f32;
+		uint64_t expected_handoffs; /* (2 prefill chunks + 5 decode steps) * (n_segs - 1) */
+	};
+	const Case cases[] = {
+		{0u, true, 7u},
+		{kLoopStart, true, 7u},
+		{kLoopStart, false, 7u},
+		{kLoopEnd, true, 7u},
+		{kLoopStart + 1u, true, 35u},
+		{kLoopStart + 1u, false, 35u},
+	};
+	for (const Case &c : cases) {
+		EngineOptions opts = ref_opts;
+		opts.mode        = ExecMode::LayerSplit;
+		opts.first_gpu   = GpuChoice::Cpu;
+		opts.second_gpu  = GpuChoice::Cpu;
+		opts.split_layer = c.split_layer;
+		opts.wire_f32    = c.wire_f32;
+
+		DualGpuEngine eng;
+		CHECK(eng.init(opts, &err) == 0, "cpu+cpu layer-split init");
+		RunStats st;
+		CHECK(eng.generate(prompt, 6u, st, nullptr, &err) == 0, "cpu+cpu layer-split generate");
+		CHECK(st.generated_ids == ref_st.generated_ids,
+		      "cpu+cpu layer-split greedy tokens match single-cpu");
+		CHECK(st.handoff_count == c.expected_handoffs,
+		      "cpu+cpu layer-split handoff_count matches segment schedule");
+		if (c.wire_f32) {
+			CHECK(max_abs_diff(st.last_logits, ref_st.last_logits) <= 1e-5f,
+			      "cpu+cpu layer-split FP32 logits match single-cpu");
+		}
+	}
+
+	/* Mid-core split with block_size = 1 (n_bank > 0 + prelude_x + bank_out across shared slab) */
+	{
+		const std::string pb = tmp_path("eng_lyr_bank");
+		CHECK(!write_model_block_size(pb, 67u, 1u).empty(), "write block_size=1 model");
+		EngineOptions oref = ref_opts;
+		oref.model_path    = pb;
+		oref.prefill_chunk = 4u;
+		EngineOptions ols  = oref;
+		ols.mode           = ExecMode::LayerSplit;
+		ols.first_gpu      = GpuChoice::Cpu;
+		ols.second_gpu     = GpuChoice::Cpu;
+		ols.split_layer    = kLoopStart + 1u;
+		ols.wire_f32       = true;
+
+		DualGpuEngine e_ref, e_ls;
+		CHECK(e_ref.init(oref, &err) == 0 && e_ls.init(ols, &err) == 0, "block_size=1 init");
+		RunStats s_ref, s_ls;
+		const std::vector<int32_t> p7(kSeq.begin(), kSeq.begin() + 7);
+		CHECK(e_ref.generate(p7, 4u, s_ref, nullptr, &err) == 0 &&
+		      e_ls.generate(p7, 4u, s_ls, nullptr, &err) == 0, "block_size=1 generate");
+		unlink(pb.c_str());
+		CHECK(s_ls.generated_ids == s_ref.generated_ids, "block_size=1 mid-core tokens match");
+		CHECK(max_abs_diff(s_ls.last_logits, s_ref.last_logits) <= 1e-5f,
+		      "block_size=1 mid-core logits match");
+	}
+
+	/* Batched multi-slot across 3 prompts for both loop_start and mid-core splits */
+	const std::vector<std::vector<int32_t>> prompts = {
+		std::vector<int32_t>(kSeq.begin(), kSeq.begin() + 9),
+		{8, 30, 4, 19, 12},
+		{6, 15, 22},
+	};
+	EngineOptions bref = ref_opts;
+	bref.prefill_chunk  = 4u;
+	bref.max_batch_size = 3u;
+	std::vector<RunStats> ref_batch;
+	CHECK(run_batched_prompts(bref, prompts, 5u, ref_batch, &err) == 0, "single-cpu batched");
+
+	for (uint32_t split_l : {kLoopStart, kLoopStart + 1u}) {
+		EngineOptions bls = bref;
+		bls.mode        = ExecMode::LayerSplit;
+		bls.first_gpu   = GpuChoice::Cpu;
+		bls.second_gpu  = GpuChoice::Cpu;
+		bls.split_layer = split_l;
+		bls.wire_f32    = true;
+
+		std::vector<RunStats> ls_batch;
+		CHECK(run_batched_prompts(bls, prompts, 5u, ls_batch, &err) == 0, "layer-split batched");
+		for (size_t i = 0u; i < prompts.size(); i++) {
+			CHECK(ls_batch[i].generated_ids == ref_batch[i].generated_ids,
+			      "batched layer-split greedy tokens match single-cpu");
+			CHECK(max_abs_diff(ls_batch[i].last_logits, ref_batch[i].last_logits) <= 1e-5f,
+			      "batched layer-split logits match single-cpu");
+		}
+	}
+
+	unlink(p.c_str());
+	std::printf("  [PASS] CPU+CPU DualGpuEngine LayerSplit (auto, loop_start/end, mid-core, n_bank>0, batched)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1576,6 +1916,9 @@ int main()
 	test_cpu_layer_split_parity();
 	test_rejections();
 	test_engine_single_cpu_generate();
+	test_inkling2_auto_split_resolver();
+	test_engine_cpu_expert_split();
+	test_engine_cpu_layer_split();
 	if (g_fails) {
 		std::printf("test_engine_inkling2: %d FAILED\n", g_fails);
 		return 1;

@@ -60,6 +60,23 @@ bool has_recurrent_state(const ModelConfig &cfg)
 {
 	return has_linear_layers(cfg) || cfg.has_ple();
 }
+size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg,
+				       uint32_t visit_idx,
+				       uint32_t n_tokens,
+				       bool wire_f32)
+{
+	uint32_t nb = 0u, n_bank = 0u;
+	bool has_pre = false, has_bank = false;
+	size_t bytes = 0u;
+	if (inkling2_expected_boundary_shape(cfg, visit_idx, nb, n_bank, has_pre, has_bank) == 0) {
+		bytes = inkling2_boundary_state_bytes(
+			n_tokens, cfg.d_model, nb, n_bank, has_pre, has_bank, wire_f32);
+	}
+	if (bytes == 0u)
+		bytes = inkling2_boundary_state_bytes(cfg, n_tokens, wire_f32);
+	return bytes;
+}
+
 
 int sync_shared_direction(cinder_metal_buf_t *shared,
 			  BackendKind src,
@@ -341,8 +358,18 @@ struct DualGpuEngine::ExecState {
 	int run_expert_split_layers(const BatchItem *items, uint32_t slot_id,
 				    uint32_t pos, uint32_t n_tokens,
 				    const std::vector<uint32_t> &stat_slots, std::string *err);
+	int run_layer_split_handoff_between(ComputeBackend *src, ComputeBackend *dst,
+					    uint32_t n_tokens, size_t payload_bytes,
+					    uint32_t seq_tag, double &handoff_us,
+					    uint64_t &handoff_count, std::string *err);
 	int run_layer_split_handoff(uint32_t n_tokens, uint32_t seq_tag,
 				    double &handoff_us, uint64_t &handoff_count, std::string *err);
+	int run_inkling2_layer_split_step(const BatchItem *items, uint32_t slot_id,
+					  uint32_t pos, uint32_t n_tokens,
+					  const int32_t *token_ids, bool compute_logits,
+					  bool last_token_only, uint32_t seq_tag,
+					  const std::vector<uint32_t> &stat_slots,
+					  std::string *err);
 };
 
 struct DualGpuEngine::ExecState::SlotCtx {
@@ -1596,35 +1623,42 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 	update_status_gauges(has_external_waiters);
 }
 
-int DualGpuEngine::ExecState::run_layer_split_handoff(uint32_t n_tokens,
-					       uint32_t seq_tag,
-					       double &handoff_us,
-					       uint64_t &handoff_count,
-					       std::string *err)
+int DualGpuEngine::ExecState::run_layer_split_handoff_between(ComputeBackend *src,
+								  ComputeBackend *dst,
+								  uint32_t n_tokens,
+								  size_t payload_bytes,
+								  uint32_t seq_tag,
+								  double &handoff_us,
+								  uint64_t &handoff_count,
+								  std::string *err)
 {
-	const size_t elem_bytes = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t n_bytes    = static_cast<size_t>(n_tokens) * eng_.cfg_.residual_dim() * elem_bytes;
-	const uint32_t dir      = (eng_.primary_->kind() == BackendKind::Metal)
-					  ? CINDER_METAL_DIR_METAL_TO_R9700
-					  : CINDER_METAL_DIR_R9700_TO_METAL;
+	const uint32_t dir = (src->kind() == BackendKind::Metal)
+				     ? CINDER_METAL_DIR_METAL_TO_R9700
+				     : CINDER_METAL_DIR_R9700_TO_METAL;
 
 	const auto th0 = SteadyClock::now();
 	struct cinder_metal_ring_slot wslot{};
 	int rc = cinder_metal_ring_acquire_write(eng_.ring_, UINT64_MAX, &wslot);
+	if (rc == 0 && payload_bytes > wslot.capacity)
+		rc = -EINVAL;
 	if (rc == 0)
-		rc = eng_.primary_->write_hidden_to_shared(eng_.shared_, wslot.byte_offset, n_tokens, eng_.opts_.wire_f32);
+		rc = src->write_hidden_to_shared(eng_.shared_, wslot.byte_offset, n_tokens, eng_.opts_.wire_f32);
 	if (rc == 0)
-		rc = eng_.primary_->sync();
-	if (rc == 0)
-		rc = cinder_metal_ring_publish(eng_.ring_, wslot.slot_index, n_bytes, dir, seq_tag);
-
+		rc = src->sync();
+	if (rc == 0) {
+		/* Inkling 2 backends serialize Inkling2BoundaryState directly through
+		 * info.cpu_ptr; pass 0 sync bytes so staged ring sync never copies
+		 * mtl_buffer over cpu_ptr while keeping publish/acquire barriers. */
+		const size_t sync_bytes = eng_.cfg_.is_inkling2() ? 0u : payload_bytes;
+		rc = cinder_metal_ring_publish(eng_.ring_, wslot.slot_index, sync_bytes, dir, seq_tag);
+	}
 	struct cinder_metal_ring_slot rslot{};
 	if (rc == 0)
 		rc = cinder_metal_ring_acquire_read(eng_.ring_, UINT64_MAX, &rslot);
 	if (rc == 0)
-		rc = eng_.secondary_->bind_thread();
+		rc = dst->bind_thread();
 	if (rc == 0)
-		rc = eng_.secondary_->read_hidden_from_shared(eng_.shared_, rslot.byte_offset, n_tokens, eng_.opts_.wire_f32);
+		rc = dst->read_hidden_from_shared(eng_.shared_, rslot.byte_offset, n_tokens, eng_.opts_.wire_f32);
 	if (rc == 0)
 		rc = cinder_metal_ring_release_read(eng_.ring_, rslot.slot_index);
 	const auto th1 = SteadyClock::now();
@@ -1640,6 +1674,83 @@ int DualGpuEngine::ExecState::run_layer_split_handoff(uint32_t n_tokens,
 	return 0;
 }
 
+int DualGpuEngine::ExecState::run_layer_split_handoff(uint32_t n_tokens,
+					       uint32_t seq_tag,
+					       double &handoff_us,
+					       uint64_t &handoff_count,
+					       std::string *err)
+{
+	const size_t elem_bytes = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t n_bytes    = static_cast<size_t>(n_tokens) * eng_.cfg_.residual_dim() * elem_bytes;
+	return run_layer_split_handoff_between(
+		eng_.primary_.get(), eng_.secondary_.get(),
+		n_tokens, n_bytes, seq_tag, handoff_us, handoff_count, err);
+}
+
+int DualGpuEngine::ExecState::run_inkling2_layer_split_step(const BatchItem *items,
+								uint32_t slot_id,
+								uint32_t pos,
+								uint32_t n_tokens,
+								const int32_t *token_ids,
+								bool compute_logits,
+								bool last_token_only,
+								uint32_t seq_tag,
+								const std::vector<uint32_t> &stat_slots,
+								std::string *err)
+{
+	const auto &segs = eng_.inkling2_segments_;
+	if (segs.empty()) {
+		set_err(err, "inkling2 layer-split segments are empty");
+		return -EINVAL;
+	}
+
+	int rc = eng_.primary_->embed_tokens(token_ids, n_tokens);
+	if (rc != 0)
+		return rc;
+
+	double h_us = 0.0;
+	uint64_t h_cnt = 0u;
+
+	for (size_t s = 0u; s < segs.size(); s++) {
+		const Inkling2VisitSegment &seg = segs[s];
+		ComputeBackend *owner = (seg.owner_gpu == 0u) ? eng_.primary_.get() : eng_.secondary_.get();
+		rc = owner->bind_thread();
+		if (rc == 0) {
+			rc = items
+				     ? owner->run_layer_range_batched(seg.visit_start, seg.visit_end, items, n_tokens)
+				     : owner->run_layer_range_slot(seg.visit_start, seg.visit_end, slot_id, pos, n_tokens);
+		}
+		if (rc != 0)
+			return rc;
+
+		if (s + 1u < segs.size()) {
+			ComputeBackend *next_owner =
+				(segs[s + 1u].owner_gpu == 0u) ? eng_.primary_.get() : eng_.secondary_.get();
+			const size_t payload_bytes = inkling2_boundary_payload_bytes(
+				eng_.cfg_, seg.visit_end, n_tokens, eng_.opts_.wire_f32);
+			rc = run_layer_split_handoff_between(
+				owner, next_owner, n_tokens, payload_bytes,
+				seq_tag + static_cast<uint32_t>(s), h_us, h_cnt, err);
+			if (rc != 0)
+				return rc;
+		}
+	}
+
+	for (uint32_t sid : stat_slots) {
+		slots_[sid]->stats.handoff_total_us += h_us;
+		slots_[sid]->stats.handoff_count    += h_cnt;
+	}
+
+	ComputeBackend *final_owner =
+		(segs.back().owner_gpu == 0u) ? eng_.primary_.get() : eng_.secondary_.get();
+	rc = final_owner->bind_thread();
+	if (rc == 0 && compute_logits)
+		rc = final_owner->final_norm_and_lm_head(n_tokens, last_token_only, batch_logits_.data());
+	if (rc == 0)
+		rc = final_owner->sync();
+	return rc;
+}
+
 int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 					       uint32_t slot_id,
 					       uint32_t pos,
@@ -1653,7 +1764,10 @@ int DualGpuEngine::ExecState::run_expert_split_layers(const BatchItem *items,
 	const BackendKind pk = eng_.primary_->kind();
 	const BackendKind sk = eng_.secondary_->kind();
 
-	for (uint32_t l = 0u; l < eng_.cfg_.n_layers; l++) {
+	const uint32_t n_iters = eng_.cfg_.is_inkling2()
+					 ? eng_.cfg_.inkling2.n_visits(eng_.cfg_.n_layers)
+					 : eng_.cfg_.n_layers;
+	for (uint32_t l = 0u; l < n_iters; l++) {
 		uint32_t remote_active = 0u;
 		int lrc = items
 			  ? eng_.primary_->run_layer_split_moe_begin_batched(
@@ -2168,17 +2282,20 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 							   std::string *err)
 {
 	cancelled_out = false;
-	const auto &prompt_ids  = slot.item.req.prompt_ids;
-	const uint32_t split    = eng_.resolved_split_layer_;
-	const uint32_t chunk    = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
-	const uint32_t seg_len  = seg_end - seg_start;
-	const uint32_t n_chunks = (seg_len + chunk - 1u) / chunk;
-	const size_t elem_bytes = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t res_dim    = eng_.cfg_.residual_dim();
-	const uint32_t dir      = (eng_.primary_->kind() == BackendKind::Metal)
-					  ? CINDER_METAL_DIR_METAL_TO_R9700
-					  : CINDER_METAL_DIR_R9700_TO_METAL;
-
+	const auto &prompt_ids     = slot.item.req.prompt_ids;
+	const bool is_ink2          = eng_.cfg_.is_inkling2();
+	const uint32_t v0_start     = is_ink2 ? eng_.inkling2_segments_[0].visit_start : 0u;
+	const uint32_t v0_end       = is_ink2 ? eng_.inkling2_segments_[0].visit_end : eng_.resolved_split_layer_;
+	const uint32_t v1_start     = is_ink2 ? eng_.inkling2_segments_[1].visit_start : eng_.resolved_split_layer_;
+	const uint32_t v1_end       = is_ink2 ? eng_.inkling2_segments_[1].visit_end : eng_.cfg_.n_layers;
+	const uint32_t chunk        = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const uint32_t seg_len      = seg_end - seg_start;
+	const uint32_t n_chunks     = (seg_len + chunk - 1u) / chunk;
+	const size_t elem_bytes     = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
+	const size_t res_dim        = eng_.cfg_.residual_dim();
+	const uint32_t dir          = (eng_.primary_->kind() == BackendKind::Metal)
+					      ? CINDER_METAL_DIR_METAL_TO_R9700
+					      : CINDER_METAL_DIR_R9700_TO_METAL;
 	std::atomic<bool> failed{false};
 	int prod_rc = 0;
 	int cons_rc = 0;
@@ -2211,7 +2328,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
 			if (rc == 0)
-				rc = eng_.primary_->run_layer_range_slot(0u, split, slot.id, p, n);
+				rc = eng_.primary_->run_layer_range_slot(v0_start, v0_end, slot.id, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			if (rc != 0) {
@@ -2230,15 +2347,22 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			}
 
 			const auto th0 = SteadyClock::now();
-			const size_t payload = static_cast<size_t>(n) * res_dim * elem_bytes;
-			rc = eng_.primary_->write_hidden_to_shared(eng_.shared_, rslot.byte_offset, n,
-								   eng_.opts_.wire_f32);
+			const size_t payload = is_ink2
+						       ? inkling2_boundary_payload_bytes(
+								 eng_.cfg_, v0_end, n, eng_.opts_.wire_f32)
+						       : (static_cast<size_t>(n) * res_dim * elem_bytes);
+			if (payload > rslot.capacity)
+				rc = -EINVAL;
+			if (rc == 0)
+				rc = eng_.primary_->write_hidden_to_shared(eng_.shared_, rslot.byte_offset, n,
+									   eng_.opts_.wire_f32);
 			if (rc == 0)
 				rc = eng_.primary_->sync();
 			if (rc == 0) {
 				const uint64_t tag = (static_cast<uint64_t>(p) << 32) |
 						     static_cast<uint64_t>(n);
-				rc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index, payload, dir, tag);
+				const size_t sync_bytes = is_ink2 ? 0u : payload;
+				rc = cinder_metal_ring_publish(eng_.ring_, rslot.slot_index, sync_bytes, dir, tag);
 			}
 			const auto th1 = SteadyClock::now();
 			prod_intervals.emplace_back(th0, th1);
@@ -2287,7 +2411,7 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			if (rc == 0 && eng_.cfg_.has_ple())
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
-				rc = eng_.secondary_->run_layer_range_slot(split, eng_.cfg_.n_layers, slot.id, p, n);
+				rc = eng_.secondary_->run_layer_range_slot(v1_start, v1_end, slot.id, p, n);
 			if (rc == 0 && compute_logits && c + 1u == n_chunks)
 				rc = eng_.secondary_->final_norm_and_lm_head(n, true, batch_logits_.data());
 			if (rc == 0)
@@ -2427,7 +2551,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 				       preempted_.empty() &&
 				       !has_external_waiters);
 	const bool use_pd_prefill = (eng_.opts_.mode == ExecMode::PrefillDecode);
+	const bool ls_two_segments = !eng_.cfg_.is_inkling2() ||
+				     (eng_.inkling2_segments_.size() == 2u &&
+				      eng_.inkling2_segments_[0].owner_gpu == 0u &&
+				      eng_.inkling2_segments_[1].owner_gpu == 1u);
 	const bool use_ls_solo_pipe = (eng_.opts_.mode == ExecMode::LayerSplit &&
+				       ls_two_segments &&
 				       solo_uncontended &&
 				       (target_end - p) > chunk_cap);
 	const bool use_spec_ext_solo = (eng_.opts_.mode == ExecMode::Speculative &&
@@ -2489,6 +2618,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		}
 
 		case ExecMode::LayerSplit: {
+			if (eng_.cfg_.is_inkling2()) {
+				rc = run_inkling2_layer_split_step(
+					nullptr, slot.id, p, n, prompt_ids.data() + p,
+					is_last_chunk, true, p, {slot.id}, err);
+				break;
+			}
 			if (eng_.cfg_.has_ple())
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -3000,6 +3135,12 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	}
 
 	case ExecMode::LayerSplit: {
+		if (eng_.cfg_.is_inkling2()) {
+			rc = run_inkling2_layer_split_step(
+				items, 0u, 0u, B, toks,
+				true, false, items[0].pos, dec_slots, err);
+			break;
+		}
 		if (eng_.cfg_.has_ple())
 			rc = eng_.primary_->set_ple_tokens_batched(items, toks, B);
 		if (rc == 0)
