@@ -119,7 +119,7 @@ Endpoints exposed by `cinder-serve`:
 - `POST /v1/completions` — text completions (including `frequency_penalty`/`presence_penalty`/`logit_bias` and integer `logprobs`)
 - `POST /v1/embeddings` — single or batched (up to 64) string or token-ID embeddings via `extract_last_hidden()` across all backends and execution modes (`mean`/`last` pooling, optional Matryoshka `dimensions`, `float`/`base64` encoding)
 - `POST /v1/messages` — Anthropic Messages API adapter (streaming SSE & non-streaming, thinking blocks, tool definitions and `tool_use` / `tool_result` mapping)
-- `POST /v1/responses` — OpenAI Responses API adapter (streaming SSE & non-streaming, function tools, structured outputs, `previous_response_id` state chaining)
+- `POST /v1/responses` — stateless OpenAI Responses API adapter (streaming SSE & non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call` / `function_call_output` items, function tools, structured outputs; `previous_response_id` is not stored)
 - `GET /v1/status` — runtime status including `cinder.batch` and `cinder.kv_pool`
 - `GET /metrics` — Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, etc.)
 
