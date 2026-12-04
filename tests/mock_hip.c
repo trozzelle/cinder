@@ -3,7 +3,8 @@
  *
  * Minimal mock libamdhip64.dylib for offline unit & ASan/UBSan testing of
  * HipBackend (init/error rollback, HSACO validation, alloc_state OOM sync-before-free,
- * stream_dirty_ sync elision, and zero-leak VRAM teardown).
+ * stream_dirty_ sync elision, and zero-leak VRAM teardown) and of the HIP Graph decode
+ * cache (stream capture, instantiate, replay and handle-leak accounting).
  */
 #include "mock_hip.h"
 
@@ -38,6 +39,76 @@ static struct {
 } g_sigs[MOCK_MAX_SIGS];
 static int g_sig_count;
 
+/*
+ * HIP Graph handles. A hipGraph_t owns the kernel nodes of one capture; hipGraphInstantiate copies
+ * them into an independent hipGraphExec_t (the source graph may be destroyed right after, like the
+ * real runtime). Every live handle sits in a registry so a destroy of a stale or foreign handle is
+ * reported (graph_bad_destroys) instead of corrupting the heap, and mock_hip_reset_state() frees
+ * whatever a test left behind.
+ */
+#define MOCK_MAX_GRAPH_HANDLES 256
+
+struct mock_graph {
+	int                            n_kernels;
+	int                            cap;
+	struct mock_hip_launch_record *kernels;
+};
+
+static struct mock_graph *g_capture;                              /* the open capture, NULL when idle */
+static struct mock_graph *g_graph_tab[MOCK_MAX_GRAPH_HANDLES];    /* live hipGraph_t handles */
+static struct mock_graph *g_exec_tab[MOCK_MAX_GRAPH_HANDLES];     /* live hipGraphExec_t handles */
+
+static void mock_graph_free(struct mock_graph *g)
+{
+	if (!g)
+		return;
+	free(g->kernels);
+	free(g);
+}
+
+static int mock_handle_add(struct mock_graph **tab, struct mock_graph *g)
+{
+	for (int i = 0; i < MOCK_MAX_GRAPH_HANDLES; i++) {
+		if (!tab[i]) {
+			tab[i] = g;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int mock_handle_take(struct mock_graph **tab, const void *g)
+{
+	for (int i = 0; i < MOCK_MAX_GRAPH_HANDLES; i++) {
+		if (g && tab[i] == g) {
+			tab[i] = NULL;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int mock_handle_live(struct mock_graph **tab, const void *g)
+{
+	for (int i = 0; i < MOCK_MAX_GRAPH_HANDLES; i++) {
+		if (g && tab[i] == g)
+			return 1;
+	}
+	return 0;
+}
+
+static void mock_graph_reset(void)
+{
+	mock_graph_free(g_capture);
+	g_capture = NULL;
+	for (int i = 0; i < MOCK_MAX_GRAPH_HANDLES; i++) {
+		mock_graph_free(g_graph_tab[i]);
+		g_graph_tab[i] = NULL;
+		mock_graph_free(g_exec_tab[i]);
+		g_exec_tab[i] = NULL;
+	}
+}
+
 int mock_hip_set_signature(const char *kernel, const char *sig)
 {
 	if (!kernel || !sig || strlen(kernel) >= MOCK_HIP_LAUNCH_NAME_MAX || strlen(sig) > MOCK_HIP_MAX_ARGS)
@@ -63,6 +134,7 @@ struct mock_hip_state *mock_hip_get_state(void)
 
 void mock_hip_reset_state(void)
 {
+	mock_graph_reset();
 	memset(&g_st, 0, sizeof(g_st));
 	memset(g_fn_names, 0, sizeof(g_fn_names));
 	g_st.device_count = 1;
@@ -123,6 +195,8 @@ hipError_t hipMalloc(void **ptr, size_t size)
 {
 	if (!ptr)
 		return 1;
+	if (g_capture)
+		g_st.illegal_capture_ops++;
 	if (g_st.fail_malloc_after >= 0) {
 		if (g_st.fail_malloc_after == 0) {
 			*ptr = NULL;
@@ -143,6 +217,8 @@ hipError_t hipFree(void *ptr)
 {
 	if (!ptr)
 		return 0;
+	if (g_capture)
+		g_st.illegal_capture_ops++;
 	if (g_st.pending_async_ops > 0)
 		g_st.free_while_async_pending++;
 	free(ptr);
@@ -156,6 +232,8 @@ hipError_t hipHostMalloc(void **ptr, size_t size, unsigned int flags)
 	(void)flags;
 	if (!ptr)
 		return 1;
+	if (g_capture)
+		g_st.illegal_capture_ops++;
 	void *p = NULL;
 	if (posix_memalign(&p, 16384u, size > 0u ? size : 16384u) != 0 || !p)
 		return 2;
@@ -178,6 +256,8 @@ hipError_t hipHostFree(void *ptr)
 {
 	if (!ptr)
 		return 0;
+	if (g_capture)
+		g_st.illegal_capture_ops++;
 	free(ptr);
 	g_st.host_free_count++;
 	return 0;
@@ -190,6 +270,13 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hip
 		if (g_st.fail_memcpy_after == 0)
 			return 1;
 		g_st.fail_memcpy_after--;
+	}
+	if (g_capture) {
+		/* A memcpy node: recorded, never performed. Crossing the host boundary is capture-unsafe. */
+		if (kind == MOCK_HIP_COPY_H2D || kind == MOCK_HIP_COPY_D2H)
+			g_st.illegal_capture_ops++;
+		g_st.captured_copy_nodes++;
+		return 0;
 	}
 	if (g_st.copy_log_count < MOCK_HIP_COPY_LOG_CAP) {
 		struct mock_hip_copy_record *rec = &g_st.copy_log[g_st.copy_log_count++];
@@ -213,6 +300,10 @@ hipError_t hipMemcpyAsync(void *dst, const void *src, size_t size, int kind, hip
 hipError_t hipMemsetAsync(void *dst, int value, size_t size, hipStream_t stream)
 {
 	(void)stream;
+	if (g_capture) {
+		g_st.captured_copy_nodes++;
+		return 0;
+	}
 	if (dst && size > 0u)
 		memset(dst, value, size);
 	g_st.memset_count++;
@@ -258,13 +349,46 @@ hipError_t hipModuleGetFunction(hipFunction_t *fn, hipModule_t mod, const char *
 	return 0;
 }
 
+/* Fills a launch record: name, geometry and, when the kernel has a registered signature, its decoded arguments. */
+static void mock_fill_record(struct mock_hip_launch_record *rec, const char *nm,
+			     unsigned int gx, unsigned int gy, unsigned int gz,
+			     unsigned int bx, unsigned int by, unsigned int bz,
+			     unsigned int shared, void **params)
+{
+	size_t n = strlen(nm);
+	if (n >= sizeof(rec->name))
+		n = sizeof(rec->name) - 1u;
+	memcpy(rec->name, nm, n);
+	rec->name[n] = '\0';
+	rec->gx = gx; rec->gy = gy; rec->gz = gz;
+	rec->bx = bx; rec->by = by; rec->bz = bz;
+	rec->shared = shared;
+	rec->n_args = 0;
+	for (int i = 0; i < g_sig_count && params; i++) {
+		if (strcmp(g_sigs[i].name, nm) != 0)
+			continue;
+		const char *sg = g_sigs[i].sig;
+		rec->n_args = (int)strlen(sg);
+		for (int a = 0; a < rec->n_args; a++) {
+			switch (sg[a]) {
+			case 'p': rec->args[a] = (unsigned long long)(uintptr_t)*(void **)params[a]; break;
+			case 'u': rec->args[a] = *(const uint32_t *)params[a]; break;
+			case 'i': rec->args[a] = (uint32_t)(*(const int32_t *)params[a]); break;
+			case 'f': rec->args[a] = *(const uint32_t *)params[a]; break;
+			default:  rec->args[a] = *(const uint64_t *)params[a]; break;
+			}
+		}
+		break;
+	}
+}
+
 hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 				 unsigned int gx, unsigned int gy, unsigned int gz,
 				 unsigned int bx, unsigned int by, unsigned int bz,
 				 unsigned int shared, hipStream_t stream,
 				 void **params, void **extra)
 {
-	(void)stream; (void)params; (void)extra;
+	(void)stream; (void)extra;
 	if (g_st.fail_launch_after >= 0) {
 		if (g_st.fail_launch_after == 0)
 			return 1;
@@ -274,33 +398,29 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 	const char *nm = "";
 	if (raw >= 0x2000u && raw < 0x2000u + MOCK_MAX_FNS)
 		nm = g_fn_names[raw - 0x2000u];
-	if (g_st.launch_log_count < MOCK_HIP_LAUNCH_LOG_CAP) {
-		struct mock_hip_launch_record *rec = &g_st.launch_log[g_st.launch_log_count++];
-		size_t n = strlen(nm);
-		if (n >= sizeof(rec->name))
-			n = sizeof(rec->name) - 1u;
-		memcpy(rec->name, nm, n);
-		rec->name[n] = '\0';
-		rec->gx = gx; rec->gy = gy; rec->gz = gz;
-		rec->bx = bx; rec->by = by; rec->bz = bz;
-		rec->shared = shared;
-		for (int i = 0; i < g_sig_count && params; i++) {
-			if (strcmp(g_sigs[i].name, nm) != 0)
-				continue;
-			const char *sg = g_sigs[i].sig;
-			rec->n_args = (int)strlen(sg);
-			for (int a = 0; a < rec->n_args; a++) {
-				switch (sg[a]) {
-				case 'p': rec->args[a] = (unsigned long long)(uintptr_t)*(void **)params[a]; break;
-				case 'u': rec->args[a] = *(const uint32_t *)params[a]; break;
-				case 'i': rec->args[a] = (uint32_t)(*(const int32_t *)params[a]); break;
-				case 'f': rec->args[a] = *(const uint32_t *)params[a]; break;
-				default:  rec->args[a] = *(const uint64_t *)params[a]; break;
-				}
-			}
-			break;
+
+	if (g_capture) {
+		/* A kernel node: recorded into the open capture, executed only by a later hipGraphLaunch. */
+		if (g_capture->n_kernels == g_capture->cap) {
+			const int cap = g_capture->cap ? 2 * g_capture->cap : 64;
+			struct mock_hip_launch_record *grown =
+				realloc(g_capture->kernels, (size_t)cap * sizeof(*grown));
+			if (!grown)
+				return 2;
+			g_capture->kernels = grown;
+			g_capture->cap     = cap;
 		}
+		struct mock_hip_launch_record *node = &g_capture->kernels[g_capture->n_kernels++];
+		mock_fill_record(node, nm, gx, gy, gz, bx, by, bz, shared, params);
+		if (g_st.graph_node_log_count < MOCK_HIP_GRAPH_LOG_CAP)
+			g_st.graph_node_log[g_st.graph_node_log_count++] = *node;
+		g_st.captured_kernel_nodes++;
+		return 0;
 	}
+
+	if (g_st.launch_log_count < MOCK_HIP_LAUNCH_LOG_CAP)
+		mock_fill_record(&g_st.launch_log[g_st.launch_log_count++], nm, gx, gy, gz, bx, by, bz, shared,
+				 params);
 	if (raw >= 0x2000u && raw < 0x2000u + MOCK_MAX_FNS) {
 		if (strcmp(nm, "kv_cache_write_paged") == 0)
 			g_st.launch_kv_write_paged++;
@@ -356,6 +476,8 @@ hipError_t hipEventDestroy(hipEvent_t ev)
 hipError_t hipEventRecord(hipEvent_t ev, hipStream_t stream)
 {
 	(void)ev; (void)stream;
+	if (g_capture)
+		g_st.illegal_capture_ops++;
 	g_st.event_record_count++;
 	return 0;
 }
@@ -363,6 +485,8 @@ hipError_t hipEventRecord(hipEvent_t ev, hipStream_t stream)
 hipError_t hipEventSynchronize(hipEvent_t ev)
 {
 	(void)ev;
+	if (g_capture)
+		g_st.illegal_capture_ops++;
 	g_st.event_sync_count++;
 	if (g_st.fail_event_sync_after >= 0) {
 		if (g_st.fail_event_sync_after == 0) {
@@ -372,5 +496,125 @@ hipError_t hipEventSynchronize(hipEvent_t ev)
 		g_st.fail_event_sync_after--;
 	}
 	g_st.pending_async_ops = 0;
+	return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* HIP Graph stream capture                                                    */
+/* -------------------------------------------------------------------------- */
+
+hipError_t hipStreamBeginCapture(hipStream_t stream, int mode)
+{
+	(void)stream; (void)mode;
+	g_st.capture_begin_calls++;
+	if (g_st.fail_capture)
+		return 801; /* hipErrorNotSupported */
+	if (g_capture)
+		return 401; /* hipErrorIllegalState: a capture is already open */
+	g_capture = calloc(1u, sizeof(*g_capture));
+	if (!g_capture)
+		return 2;
+	g_st.capture_active = 1;
+	return 0;
+}
+
+hipError_t hipStreamEndCapture(hipStream_t stream, void **graph)
+{
+	(void)stream;
+	if (!graph)
+		return 1;
+	*graph = NULL;
+	if (!g_capture)
+		return 401; /* hipErrorIllegalState: nothing is being captured */
+	struct mock_graph *g = g_capture;
+	g_capture = NULL;
+	g_st.capture_active = 0;
+	if (g_st.fail_end_capture) {
+		mock_graph_free(g); /* an invalidated capture leaves no graph behind */
+		return 901;         /* hipErrorStreamCaptureInvalidated */
+	}
+	if (!mock_handle_add(g_graph_tab, g)) {
+		mock_graph_free(g);
+		return 2;
+	}
+	g_st.live_graphs++;
+	g_st.captures++;
+	*graph = g;
+	return 0;
+}
+
+hipError_t hipGraphInstantiate(void **exec, void *graph, void *err_node, char *log, size_t log_size)
+{
+	(void)err_node;
+	if (log && log_size > 0u)
+		log[0] = '\0';
+	if (!exec)
+		return 1;
+	*exec = NULL;
+	if (!mock_handle_live(g_graph_tab, graph))
+		return 1;
+	if (g_st.fail_instantiate)
+		return 2;
+	const struct mock_graph *src = (const struct mock_graph *)graph;
+	struct mock_graph *e = calloc(1u, sizeof(*e));
+	if (!e)
+		return 2;
+	if (src->n_kernels > 0) {
+		e->kernels = malloc((size_t)src->n_kernels * sizeof(*e->kernels));
+		if (!e->kernels) {
+			free(e);
+			return 2;
+		}
+		memcpy(e->kernels, src->kernels, (size_t)src->n_kernels * sizeof(*e->kernels));
+	}
+	e->n_kernels = src->n_kernels;
+	e->cap       = src->n_kernels;
+	if (!mock_handle_add(g_exec_tab, e)) {
+		mock_graph_free(e);
+		return 2;
+	}
+	g_st.live_graph_execs++;
+	g_st.graph_instantiates++;
+	*exec = e;
+	return 0;
+}
+
+hipError_t hipGraphLaunch(void *exec, hipStream_t stream)
+{
+	(void)stream;
+	if (!mock_handle_live(g_exec_tab, exec))
+		return 1;
+	if (g_capture) {
+		g_st.illegal_capture_ops++; /* launching a graph into a capturing stream is never intended here */
+		return 401;
+	}
+	if (g_st.fail_graph_launch)
+		return 719; /* hipErrorLaunchFailure */
+	const struct mock_graph *e = (const struct mock_graph *)exec;
+	g_st.graph_launches++;
+	g_st.graph_replayed_nodes += e->n_kernels;
+	g_st.pending_async_ops++;
+	return 0;
+}
+
+hipError_t hipGraphDestroy(void *graph)
+{
+	if (!mock_handle_take(g_graph_tab, graph)) {
+		g_st.graph_bad_destroys++;
+		return 1;
+	}
+	mock_graph_free((struct mock_graph *)graph);
+	g_st.live_graphs--;
+	return 0;
+}
+
+hipError_t hipGraphExecDestroy(void *exec)
+{
+	if (!mock_handle_take(g_exec_tab, exec)) {
+		g_st.graph_bad_destroys++;
+		return 1;
+	}
+	mock_graph_free((struct mock_graph *)exec);
+	g_st.live_graph_execs--;
 	return 0;
 }

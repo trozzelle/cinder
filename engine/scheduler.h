@@ -122,6 +122,13 @@ struct EngineOptions {
 	/* Matrix-core GEMM path selection (applied to every created backend) */
 	MatmulPath  matmul_path        = MatmulPath::Auto;
 
+	/*
+	 * R9700 HIP Graph decode capture: single-token decode steps of the HIP backends are recorded once and
+	 * replayed with one graph launch, falling back to eager kernel launches whenever graphs are unavailable
+	 * or fail. `false` (--no-hip-graph) turns capture off; CINDER_NO_HIP_GRAPH=1 does the same.
+	 */
+	bool        enable_hip_graph   = true;
+
 	/* HIP paths */
 	std::string hip_lib_path;
 	std::string hsaco_path;

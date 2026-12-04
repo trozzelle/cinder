@@ -27,6 +27,7 @@
 #include "backend.h"
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
+#include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "mock_hip.h"
@@ -173,6 +174,15 @@ const KernelSig kSupportSigs[] = {
 	{"add_residual",                "ppu"},
 };
 
+/*
+ * Indirect decode kernels the HIP Graph path launches instead of ink2_qkrv_kv_commit / ink2_attention: the position
+ * is read from the device-side DecodeStepArgs (the pointer right after the buffers), not passed as a scalar.
+ */
+const KernelSig kInk2IndSigs[] = {
+	{"ink2_qkrv_kv_commit_ind", "pppppppppuuuuuuuffff"},
+	{"ink2_attention_ind",      "pppppppppuuuuuuu"},
+};
+
 const char *const kGgmlTags[12] = {"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1",
 				   "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "nvfp4"};
 
@@ -189,6 +199,8 @@ void register_signatures()
 	for (const auto &k : kInk2Sigs)
 		set_sig(k.name, k.sig);
 	for (const auto &k : kSupportSigs)
+		set_sig(k.name, k.sig);
+	for (const auto &k : kInk2IndSigs)
 		set_sig(k.name, k.sig);
 	set_sig("embed_lookup", "pppuuuui");
 	for (const char *tag : kGgmlTags) {
@@ -221,22 +233,36 @@ struct Launch {
 	}
 };
 
+/* A launch or graph-node record as a plain value. */
+Launch to_launch(const mock_hip_launch_record &r)
+{
+	Launch l;
+	l.name = r.name;
+	l.g[0] = r.gx; l.g[1] = r.gy; l.g[2] = r.gz;
+	l.b[0] = r.bx; l.b[1] = r.by; l.b[2] = r.bz;
+	l.n_args = r.n_args;
+	for (int k = 0; k < r.n_args; k++)
+		l.a[k] = r.args[k];
+	return l;
+}
+
 /* Launches recorded since log entry `first` (0: since the last log clear). */
 std::vector<Launch> launches(int first = 0)
 {
 	std::vector<Launch> out;
 	const mock_hip_state *s = st();
-	for (int i = first; i < s->launch_log_count; i++) {
-		const mock_hip_launch_record &r = s->launch_log[i];
-		Launch l;
-		l.name = r.name;
-		l.g[0] = r.gx; l.g[1] = r.gy; l.g[2] = r.gz;
-		l.b[0] = r.bx; l.b[1] = r.by; l.b[2] = r.bz;
-		l.n_args = r.n_args;
-		for (int k = 0; k < r.n_args; k++)
-			l.a[k] = r.args[k];
-		out.push_back(std::move(l));
-	}
+	for (int i = first; i < s->launch_log_count; i++)
+		out.push_back(to_launch(s->launch_log[i]));
+	return out;
+}
+
+/* Kernel nodes recorded into HIP Graph captures since the graph-node log was last cleared. */
+std::vector<Launch> graph_nodes()
+{
+	std::vector<Launch> out;
+	const mock_hip_state *s = st();
+	for (int i = 0; i < s->graph_node_log_count; i++)
+		out.push_back(to_launch(s->graph_node_log[i]));
 	return out;
 }
 
@@ -4047,6 +4073,615 @@ void test_scheduler_single_hip()
 	std::printf("  [PASS] scheduler: single-hip serves inkling2_loop with the Inkling 2 HIP backend\n");
 }
 
+/* -------------------------------------------------------------------------- */
+/* 9. HIP Graph decode capture                                                 */
+/* -------------------------------------------------------------------------- */
+
+/* Overrides CINDER_NO_HIP_GRAPH for one scope (nullptr unsets it); the previous value is restored on exit. */
+struct ScopedGraphEnv {
+	std::string saved;
+	bool        had = false;
+
+	explicit ScopedGraphEnv(const char *value)
+	{
+		if (const char *old = std::getenv(kHipGraphDisableEnv)) {
+			had   = true;
+			saved = old;
+		}
+		set(value);
+	}
+	~ScopedGraphEnv() { set(had ? saved.c_str() : nullptr); }
+	ScopedGraphEnv(const ScopedGraphEnv &) = delete;
+	ScopedGraphEnv &operator=(const ScopedGraphEnv &) = delete;
+
+private:
+	static void set(const char *value)
+	{
+		if (value)
+			::setenv(kHipGraphDisableEnv, value, 1);
+		else
+			::unsetenv(kHipGraphDisableEnv);
+	}
+};
+
+/* One decode token on `slot` at `pos`: embedding, the whole 10-visit forward, the output head. */
+int decode_token(ComputeBackend &be, uint32_t slot, uint32_t pos)
+{
+	const int32_t      tok = 11;
+	std::vector<float> logits(kVocab, 0.0f);
+	int rc = be.embed_tokens(&tok, 1u);
+	if (rc == 0)
+		rc = be.run_layer_range_slot(0u, kLayers, slot, pos, 1u);
+	if (rc == 0)
+		rc = be.final_norm_and_lm_head(1u, true, logits.data());
+	return rc;
+}
+
+/* A ready backend on the scalar matmul path (the path test_decode_launches counts kernels on). */
+std::unique_ptr<ComputeBackend> make_graph_ready(uint32_t slots)
+{
+	auto be = make_ready(slots);
+	if (!be || be->set_matmul_path(MatmulPath::Scalar) != 0)
+		return nullptr;
+	return be;
+}
+
+bool is_indirect_kernel(const std::string &name)
+{
+	return name.size() > 4u && name.compare(name.size() - 4u, 4u, "_ind") == 0;
+}
+
+/* The embedding (embed + embedding norm) and the output head (final mix, lm head, softcap) bracket the visits. */
+constexpr size_t kEagerHead = 2u, kEagerTail = 3u;
+
+/* The launches of one decode token with graphs off, and the allocations a freshly created backend holds. */
+struct EagerToken {
+	std::vector<Launch> launches;
+	int                 created_allocs = 0;
+};
+
+bool eager_token(EagerToken &out)
+{
+	ScopedGraphEnv off("1");
+	g_mock.reset_state();
+	auto be = make_backend();
+	REQUIRE(be != nullptr);
+	out.created_allocs = st()->active_allocs;
+	REQUIRE(be->load_model(*g_env->model.store, g_env->model.cfg, 0u, kLayers, true, true) == 0);
+	REQUIRE(be->alloc_state_paged(kv_cfg(2u)) == 0);
+	REQUIRE(be->set_matmul_path(MatmulPath::Scalar) == 0);
+	st()->launch_log_count = 0;
+	REQUIRE_EQ(decode_token(*be, 0u, 0u), 0);
+	REQUIRE_EQ(st()->capture_begin_calls, 0);
+	out.launches = launches();
+	return true;
+}
+
+/* The DecodeStepArgs of the last host-to-device upload (the mock's "device" pointers are host pointers). */
+const DecodeStepArgs *uploaded_step_args()
+{
+	const mock_hip_state *s = st();
+	for (int i = s->copy_log_count - 1; i >= 0; i--) {
+		const mock_hip_copy_record &c = s->copy_log[i];
+		if (c.kind == MOCK_HIP_COPY_H2D && c.bytes == sizeof(DecodeStepArgs))
+			return static_cast<const DecodeStepArgs *>(c.dst);
+	}
+	return nullptr;
+}
+
+constexpr int kStepArgsArg = 8; /* d_step_args in ink2_qkrv_kv_commit_ind and ink2_attention_ind */
+
+void test_graph_decode_capture_and_replay()
+{
+	EagerToken eager;
+	CHECK(eager_token(eager));
+	const std::vector<Launch> &ref = eager.launches;
+	CHECK_EQ(ref.size(), 330u); /* the full token, see test_decode_launches */
+	CHECK(ref[0].name == "embed_lookup" && ref[1].name == "ink2_rmsnorm");
+	CHECK(ref[ref.size() - 3u].name == "ink2_mix" && ref[ref.size() - 2u].name == "matmul_q8_0" &&
+	      ref.back().name == "ink2_softcap");
+	const size_t body = ref.size() - kEagerHead - kEagerTail;
+	const Launch &ref_final_mix = ref[ref.size() - 3u];
+
+	ScopedGraphEnv on(nullptr);
+	g_mock.reset_state();
+	auto be = make_backend();
+	CHECK(be != nullptr);
+	CHECK_EQ(st()->active_allocs, eager.created_allocs + 1); /* the 64-byte DecodeStepArgs buffer */
+	CHECK(be->load_model(*g_env->model.store, g_env->model.cfg, 0u, kLayers, true, true) == 0);
+	CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
+	CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0);
+	const mock_hip_state *s = st();
+
+	/* The first token of a slot records the 10-visit forward once and launches it: 325 kernels and the 5 stream
+	 * copies at the loop boundaries become graph nodes; only the embedding and the output head stay eager. */
+	st()->launch_log_count = 0;
+	st()->copy_log_count   = 0;
+	const int launches0    = s->launch_count;
+	const int copies0      = s->memcpy_count;
+	CHECK_EQ(decode_token(*be, 1u, 0u), 0);
+	CHECK_EQ(s->capture_begin_calls, 1);
+	CHECK_EQ(s->captures, 1);
+	CHECK_EQ(s->graph_instantiates, 1);
+	CHECK_EQ(s->graph_launches, 1);
+	CHECK_EQ(s->live_graphs, 0);
+	CHECK_EQ(s->live_graph_execs, 1);
+	CHECK_EQ(s->capture_active, 0);
+	CHECK_EQ(s->illegal_capture_ops, 0); /* no host copy, sync or allocation inside the captured forward */
+	CHECK_EQ(s->pending_async_ops, 0);
+	CHECK_EQ(s->launch_count - launches0, static_cast<int>(kEagerHead + kEagerTail));
+	CHECK_EQ(s->captured_kernel_nodes, static_cast<int>(body));
+	CHECK_EQ(s->captured_copy_nodes, 5);
+	CHECK_EQ(s->memcpy_count - copies0, 2); /* the DecodeStepArgs upload and the logits readback */
+	const DecodeStepArgs *dev = uploaded_step_args();
+	CHECK(dev != nullptr);
+	CHECK_EQ(dev->pos, 0u);
+	CHECK_EQ(dev->n_kv, 1u);
+	CHECK_EQ(dev->slot_id, 1u);
+	CHECK_EQ(dev->flags, 0u);
+	{
+		/* Same kernels in the same order as the eager forward; the fused commit and the attention are the indirect
+		 * variants and keep every other (non-pointer) argument. */
+		const auto nodes = graph_nodes();
+		CHECK_EQ(nodes.size(), body);
+		size_t        ind    = 0u;
+		const Launch *commit = nullptr;
+		for (size_t i = 0u; i < body; i++) {
+			const Launch &n = nodes[i];
+			const Launch &e = ref[kEagerHead + i];
+			for (int k = 0; k < 3; k++) {
+				CHECK_EQ(n.g[k], e.g[k]);
+				CHECK_EQ(n.b[k], e.b[k]);
+			}
+			if (!is_indirect_kernel(n.name)) {
+				CHECK(same_shape(n, e));
+				continue;
+			}
+			ind++;
+			CHECK_EQ(n.a[kStepArgsArg], reinterpret_cast<uintptr_t>(dev));
+			if (n.name == "ink2_qkrv_kv_commit_ind") {
+				CHECK(e.name == "ink2_qkrv_kv_commit");
+				for (int k = 0; k < 4; k++)
+					CHECK_EQ(n.a[9 + k], e.a[8 + k]); /* heads, kv heads, head_dim, rel_dim */
+				CHECK_EQ(n.a[13], e.a[13]);            /* ring rows */
+				CHECK_EQ(n.a[14], e.a[14]);            /* apply_tau */
+				CHECK_EQ(n.a[15], e.a[15]);            /* log floor */
+				for (int k = 16; k < 20; k++)
+					CHECK_EQ(n.a[k], e.a[k]);      /* log alpha, clips, eps */
+				commit = &n;
+			} else {
+				CHECK(n.name == "ink2_attention_ind" && e.name == "ink2_attention");
+				for (int k = 0; k < 4; k++)
+					CHECK_EQ(n.a[9 + k], e.a[10 + k]); /* heads, kv heads, head_dim, rel_dim */
+				CHECK_EQ(n.a[13], e.a[15]);            /* window */
+				CHECK_EQ(n.a[14], e.a[16]);            /* ring rows */
+				CHECK_EQ(n.a[15], e.a[17]);            /* relative extent */
+				/* The attention reads the visit cache the commit of the same visit just wrote. */
+				CHECK(commit != nullptr);
+				CHECK_EQ(n.a[4], commit->a[6]);        /* K cache */
+				CHECK_EQ(n.a[5], commit->a[7]);        /* V cache */
+				commit = nullptr;
+			}
+		}
+		CHECK_EQ(ind, 2u * kVisits);
+		CHECK_EQ(by_name(nodes, "ink2_attention").size(), 0u);
+		CHECK_EQ(by_name(nodes, "ink2_qkrv_kv_commit").size(), 0u);
+		CHECK_EQ(by_name(nodes, "ink2_attention_ind").size(), kVisits);
+		CHECK_EQ(by_name(nodes, "ink2_qkrv_kv_commit_ind").size(), kVisits);
+	}
+
+	/* Tokens 1..9 replay it: one graph launch each, only the 5 eager kernels enqueued, the step args follow the
+	 * position, and the output head sees the same block-state count the recording left behind. */
+	for (uint32_t pos = 1u; pos < 10u; pos++) {
+		st()->launch_log_count = 0;
+		st()->copy_log_count   = 0;
+		const int l0           = s->launch_count;
+		const int c0           = s->memcpy_count;
+		CHECK_EQ(decode_token(*be, 1u, pos), 0);
+		CHECK_EQ(s->captures, 1);
+		CHECK_EQ(s->graph_launches, static_cast<int>(pos) + 1);
+		CHECK_EQ(s->launch_count - l0, static_cast<int>(kEagerHead + kEagerTail));
+		CHECK_EQ(s->memcpy_count - c0, 2);
+		CHECK_EQ(s->illegal_capture_ops, 0);
+		CHECK_EQ(s->pending_async_ops, 0);
+		const DecodeStepArgs *d = uploaded_step_args();
+		CHECK(d == dev); /* the same device buffer, rewritten */
+		CHECK_EQ(d->pos, pos);
+		CHECK_EQ(d->n_kv, pos + 1u);
+		CHECK_EQ(d->slot_id, 1u);
+		const auto host = launches();
+		CHECK_EQ(host.size(), kEagerHead + kEagerTail);
+		CHECK(host[2].name == "ink2_mix");
+		CHECK_EQ(host[2].a[2], ref_final_mix.a[2]);
+	}
+	CHECK_EQ(s->graph_node_log_count, static_cast<int>(body)); /* nothing was recorded again */
+
+	/* Another slot owns other state arenas, so it records its own graph; slot 1's graph stays valid. */
+	CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+	CHECK_EQ(s->captures, 2);
+	CHECK_EQ(s->live_graph_execs, 2);
+	CHECK_EQ(decode_token(*be, 1u, 10u), 0);
+	CHECK_EQ(decode_token(*be, 0u, 1u), 0);
+	CHECK_EQ(s->captures, 2);
+	CHECK_EQ(s->graph_launches, 10 + 1 + 2);
+
+	/* The engine's decode loop calls the batched entry point: a batch of one is a single-token decode too and
+	 * replays slot 1's graph, while a batch of two keeps the per-item eager passes. */
+	{
+		const int captures = s->captures;
+		const int replays  = s->graph_launches;
+		const int32_t tok  = 11;
+		CHECK(be->embed_tokens(&tok, 1u) == 0);
+		const BatchItem one[1] = {{1u, 11u}};
+		st()->launch_log_count = 0;
+		st()->copy_log_count   = 0;
+		CHECK(be->run_layer_range_batched(0u, kLayers, one, 1u) == 0);
+		CHECK_EQ(s->captures, captures);
+		CHECK_EQ(s->graph_launches, replays + 1);
+		CHECK_EQ(launches().size(), 0u); /* the layer range is one graph launch, nothing else enqueued */
+		const DecodeStepArgs *d = uploaded_step_args();
+		CHECK(d != nullptr);
+		CHECK_EQ(d->pos, 11u);
+		CHECK_EQ(d->slot_id, 1u);
+		CHECK(be->sync() == 0);
+
+		const int32_t two_tok[2] = {11, 11};
+		const BatchItem two[2]   = {{0u, 2u}, {1u, 12u}};
+		CHECK(be->embed_tokens(two_tok, 2u) == 0);
+		const int begins       = s->capture_begin_calls;
+		st()->launch_log_count = 0;
+		CHECK(be->run_layer_range_batched(0u, kLayers, two, 2u) == 0);
+		CHECK_EQ(s->capture_begin_calls, begins);
+		CHECK_EQ(s->graph_launches, replays + 1);
+		const auto host = launches();
+		CHECK_EQ(by_name(host, "ink2_attention").size(), 2u * kVisits);
+		CHECK_EQ(by_name(host, "ink2_attention_ind").size(), 0u);
+		CHECK(be->sync() == 0);
+	}
+
+	/* A prefill chunk never takes the graph path: the position-argument kernels, no capture attempt. */
+	{
+		const int begins = s->capture_begin_calls;
+		const auto ids   = tokens(3u);
+		CHECK(be->embed_tokens(ids.data(), 3u) == 0);
+		st()->launch_log_count = 0;
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 2u, 3u) == 0);
+		CHECK_EQ(s->capture_begin_calls, begins);
+		const auto host = launches();
+		CHECK_EQ(by_name(host, "ink2_qkrv_prep").size(), kVisits);
+		CHECK_EQ(by_name(host, "ink2_attention_ind").size(), 0u);
+		CHECK(be->sync() == 0);
+	}
+
+	be.reset();
+	CHECK_EQ(s->live_graph_execs, 0);
+	CHECK_EQ(s->live_graphs, 0);
+	CHECK_EQ(s->graph_bad_destroys, 0);
+	CHECK_EQ(s->active_allocs, 0);
+	std::printf("  [PASS] graph decode: one capture, %d replays at 1 graph launch + %zu eager launches per token\n",
+		    9, kEagerHead + kEagerTail);
+}
+
+/* A replay is only valid if the recording baked in nothing that changes with the position. */
+void test_graph_recording_is_position_independent()
+{
+	ScopedGraphEnv on(nullptr);
+	g_mock.reset_state();
+	auto be = make_graph_ready(1u);
+	CHECK(be != nullptr);
+	const mock_hip_state *s = st();
+	st()->graph_node_log_count = 0;
+	CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+	const auto first = graph_nodes();
+	CHECK_EQ(first.size(), 325u);
+
+	be->reset_slot(0u); /* drops the graph: the next token records the forward again, at another position */
+	CHECK_EQ(s->live_graph_execs, 0);
+	st()->graph_node_log_count = 0;
+	CHECK_EQ(decode_token(*be, 0u, 5u), 0);
+	const auto second = graph_nodes();
+	CHECK_EQ(s->captures, 2);
+	CHECK_EQ(second.size(), first.size());
+	for (size_t i = 0u; i < first.size(); i++) {
+		CHECK(first[i].name == second[i].name);
+		CHECK_EQ(first[i].n_args, second[i].n_args);
+		for (int k = 0; k < 3; k++) {
+			CHECK_EQ(first[i].g[k], second[i].g[k]);
+			CHECK_EQ(first[i].b[k], second[i].b[k]);
+		}
+		for (int k = 0; k < first[i].n_args; k++)
+			CHECK_EQ(first[i].a[k], second[i].a[k]);
+	}
+	std::printf("  [PASS] graph recording: %zu nodes identical when captured at position 0 and at position 5\n",
+		    first.size());
+}
+
+/* Every event that can change a buffer, weight or kernel choice a graph froze destroys all graphs. */
+void test_graph_invalidation()
+{
+	ScopedGraphEnv on(nullptr);
+	g_mock.reset_state();
+	auto be = make_ready(2u);
+	CHECK(be != nullptr);
+	const mock_hip_state *s = st();
+	int captures = 0;
+	/* A decode step on `slot` that must (re)record the forward. */
+	auto capture = [&](uint32_t slot) {
+		CHECK_EQ(decode_token(*be, slot, 0u), 0);
+		captures++;
+		CHECK_EQ(s->captures, captures);
+		CHECK(s->live_graph_execs >= 1);
+	};
+	auto all_destroyed = [&]() {
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(s->live_graphs, 0);
+		CHECK_EQ(s->graph_bad_destroys, 0);
+	};
+
+	capture(0u);
+	capture(1u);
+	CHECK_EQ(s->live_graph_execs, 2);
+
+	be->reset_slot(1u); /* a slot's state was rewritten: every graph goes, not only its own */
+	all_destroyed();
+	capture(0u);
+
+	be->reset_state();
+	all_destroyed();
+	capture(1u);
+
+	CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0); /* another kernel family */
+	all_destroyed();
+	capture(0u);
+
+	/* The per-slot state arenas are reallocated. */
+	CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
+	all_destroyed();
+	capture(0u);
+
+	/* The token scratch regrows past its capacity: every scratch pointer a graph froze moved. */
+	{
+		const auto big = tokens(kScratchGrainRows + 1u);
+		CHECK(be->embed_tokens(big.data(), kScratchGrainRows + 1u) == 0);
+		all_destroyed();
+		capture(0u);
+	}
+
+	/* A new model replaces the weights (and with them the state arenas). */
+	CHECK(be->load_model(*g_env->model.store, g_env->model.cfg, 0u, kLayers, true, true) == 0);
+	all_destroyed();
+	CHECK(be->alloc_state_paged(kv_cfg(1u)) == 0);
+	capture(0u);
+
+	be.reset();
+	all_destroyed();
+	CHECK_EQ(s->active_allocs, 0);
+	std::printf("  [PASS] graph invalidation: slot / state reset, matmul path, state, scratch, model reload, teardown\n");
+}
+
+/* A failed capture, instantiate or launch never fails inference: the token runs eagerly and nothing leaks. */
+void test_graph_eager_fallback()
+{
+	EagerToken eager;
+	CHECK(eager_token(eager));
+	struct Case {
+		const char *name;
+		int mock_hip_state::*knob;
+		int                  captures; /* completed captures the injected failure still allows */
+	};
+	const Case cases[] = {
+		{"hipStreamBeginCapture", &mock_hip_state::fail_capture, 0},
+		{"hipStreamEndCapture", &mock_hip_state::fail_end_capture, 0},
+		{"hipGraphInstantiate", &mock_hip_state::fail_instantiate, 1},
+		{"hipGraphLaunch", &mock_hip_state::fail_graph_launch, 1},
+	};
+	ScopedGraphEnv on(nullptr);
+	for (const Case &c : cases) {
+		g_mock.reset_state();
+		auto be = make_graph_ready(1u);
+		CHECK(be != nullptr);
+		const mock_hip_state *s = st();
+		st()->*(c.knob)         = 1;
+		st()->launch_log_count  = 0;
+		const int l0            = s->launch_count;
+		CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+		CHECK_EQ(s->captures, c.captures);
+		CHECK_EQ(s->live_graphs, 0);
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(s->capture_active, 0);
+		CHECK_EQ(s->graph_bad_destroys, 0);
+		/* The whole token ran for real, through the indirect kernels the failed graph would have replayed. */
+		CHECK_EQ(static_cast<size_t>(s->launch_count - l0), eager.launches.size());
+		const auto host = launches();
+		CHECK_EQ(by_name(host, "ink2_attention_ind").size(), kVisits);
+		CHECK_EQ(by_name(host, "ink2_qkrv_kv_commit_ind").size(), kVisits);
+		CHECK_EQ(s->pending_async_ops, 0);
+
+		/* Later tokens do not retry the capture on every step. */
+		const int begins = s->capture_begin_calls;
+		CHECK_EQ(decode_token(*be, 0u, 1u), 0);
+		CHECK_EQ(s->capture_begin_calls, begins);
+		CHECK_EQ(s->live_graph_execs, 0);
+
+		/* A new request (the slot is reset) tries again, and succeeds once the runtime does. */
+		st()->*(c.knob) = 0;
+		be->reset_slot(0u);
+		const int captures = s->captures;
+		CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+		CHECK_EQ(s->captures, captures + 1);
+		CHECK_EQ(s->live_graph_execs, 1);
+		CHECK_EQ(s->illegal_capture_ops, 0);
+		be.reset();
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* A replay that fails to launch drops its graph and runs that token eagerly. */
+	g_mock.reset_state();
+	{
+		auto be = make_graph_ready(1u);
+		CHECK(be != nullptr);
+		const mock_hip_state *s = st();
+		CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+		CHECK_EQ(s->live_graph_execs, 1);
+		st()->fail_graph_launch = 1;
+		st()->launch_log_count  = 0;
+		const int l0            = s->launch_count;
+		CHECK_EQ(decode_token(*be, 0u, 1u), 0);
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(static_cast<size_t>(s->launch_count - l0), eager.launches.size());
+		CHECK_EQ(s->graph_bad_destroys, 0);
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+	std::printf("  [PASS] graph fallback: capture / end-capture / instantiate / launch failures run eagerly with rc 0\n");
+}
+
+/* Graphs stay off when asked to and when the HSACO or device memory lacks what they need. */
+void test_graph_disabled_and_missing_kernels()
+{
+	EagerToken eager;
+	CHECK(eager_token(eager));
+
+	/* Decodes one token and checks it ran the ordinary eager kernels, with no capture attempt. */
+	auto expect_eager_token = [&](ComputeBackend &be, uint32_t pos) {
+		st()->launch_log_count = 0;
+		const int begins       = st()->capture_begin_calls;
+		CHECK_EQ(decode_token(be, 0u, pos), 0);
+		CHECK_EQ(st()->capture_begin_calls, begins);
+		CHECK_EQ(st()->live_graph_execs, 0);
+		const auto host = launches();
+		CHECK_EQ(host.size(), eager.launches.size());
+		for (size_t i = 0u; i < host.size(); i++)
+			CHECK(host[i].name == eager.launches[i].name);
+	};
+
+	/* 1. CINDER_NO_HIP_GRAPH=1 (what --no-hip-graph exports): eager kernels and no step buffer; "0" does not disable. */
+	{
+		ScopedGraphEnv off("1");
+		g_mock.reset_state();
+		auto be = make_graph_ready(1u);
+		CHECK(be != nullptr);
+		expect_eager_token(*be, 0u);
+		expect_eager_token(*be, 1u);
+		CHECK_EQ(st()->captures, 0);
+		CHECK_EQ(st()->graph_launches, 0);
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+	{
+		ScopedGraphEnv zero("0");
+		g_mock.reset_state();
+		auto be = make_graph_ready(1u);
+		CHECK(be != nullptr);
+		CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+		CHECK_EQ(st()->captures, 1);
+	}
+
+	ScopedGraphEnv on(nullptr);
+
+	/* 2. An HSACO without the indirect decode kernels: graphs are off, inference runs on the eager kernels. */
+	std::vector<int> ind_slots;
+	g_mock.reset_state();
+	{
+		auto be = make_backend();
+		CHECK(be != nullptr);
+		for (int i = 0; i < st()->get_fn_calls; i++) {
+			if (is_indirect_kernel(g_mock.function_name(i)))
+				ind_slots.push_back(i);
+		}
+	}
+	CHECK_EQ(ind_slots.size(), 2u); /* the fused commit and the attention */
+	for (int slot : ind_slots) {
+		g_mock.reset_state();
+		st()->fail_get_fn_index = slot;
+		auto be = make_backend();
+		CHECK(be != nullptr);
+		CHECK(be->load_model(*g_env->model.store, g_env->model.cfg, 0u, kLayers, true, true) == 0);
+		CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
+		CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0);
+		expect_eager_token(*be, 0u);
+		be.reset();
+		CHECK_EQ(st()->active_allocs, 0);
+	}
+
+	/* 3. The step buffer is the last allocation of backend creation: when it fails, graphs are off, nothing leaks. */
+	g_mock.reset_state();
+	{
+		auto be = make_backend();
+		CHECK(be != nullptr);
+	}
+	const int creation_mallocs = st()->malloc_count;
+	g_mock.reset_state();
+	st()->fail_malloc_after = creation_mallocs - 1;
+	{
+		auto be = make_backend();
+		CHECK(be != nullptr);
+		st()->fail_malloc_after = -1;
+		CHECK_EQ(st()->active_allocs, eager.created_allocs);
+		CHECK(be->load_model(*g_env->model.store, g_env->model.cfg, 0u, kLayers, true, true) == 0);
+		CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
+		CHECK(be->set_matmul_path(MatmulPath::Scalar) == 0);
+		expect_eager_token(*be, 0u);
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+	std::printf("  [PASS] graph off: CINDER_NO_HIP_GRAPH, missing indirect kernels, step buffer allocation failure\n");
+}
+
+/* cinder-infer / cinder-serve export --no-hip-graph (EngineOptions::enable_hip_graph == false) before the engine starts. */
+void test_graph_scheduler_single_hip()
+{
+	ScopedGraphEnv on(nullptr);
+	EngineOptions opts{};
+	opts.model_path         = g_env->model.file.path;
+	opts.mode               = ExecMode::SingleHip;
+	opts.context_len        = 48u;
+	opts.prefill_chunk      = 5u;
+	opts.prefix_cache_slots = 0u;
+	opts.hip_lib_path       = g_env->lib;
+	opts.hsaco_path         = g_env->hsaco.path;
+	opts.matmul_path        = MatmulPath::Scalar;
+	CHECK(opts.enable_hip_graph); /* graphs are on unless asked otherwise */
+	const std::vector<int32_t> prompt = tokens(7u);
+	std::string err;
+
+	/* Default: the decode steps of a generation run through one recorded graph. */
+	g_mock.reset_state();
+	hip_graph_apply_option(opts.enable_hip_graph);
+	{
+		DualGpuEngine eng;
+		const int rc = eng.init(opts, &err);
+		if (rc != 0)
+			std::fprintf(stderr, "  init: %s\n", err.c_str());
+		CHECK_EQ(rc, 0);
+		RunStats stats;
+		CHECK_EQ(eng.generate(prompt, 4u, stats, nullptr, &err), 0);
+		CHECK(stats.generated_tokens >= 3u);
+		CHECK(st()->captures >= 1);
+		CHECK(st()->graph_launches > st()->captures); /* later decode steps replay instead of recording */
+		CHECK_EQ(st()->illegal_capture_ops, 0);
+	}
+	CHECK_EQ(st()->live_graph_execs, 0);
+	CHECK_EQ(st()->active_allocs, 0);
+
+	/* --no-hip-graph: nothing is captured, every token takes the eager kernels. */
+	g_mock.reset_state();
+	EngineOptions off = opts;
+	off.enable_hip_graph = false;
+	{
+		ScopedGraphEnv restore(nullptr);
+		hip_graph_apply_option(off.enable_hip_graph);
+		DualGpuEngine eng;
+		CHECK_EQ(eng.init(off, &err), 0);
+		RunStats stats;
+		CHECK_EQ(eng.generate(prompt, 4u, stats, nullptr, &err), 0);
+		CHECK(stats.generated_tokens >= 3u);
+		CHECK_EQ(st()->capture_begin_calls, 0);
+		CHECK_EQ(st()->graph_launches, 0);
+		CHECK(!by_name(launches(), "ink2_attention").empty());
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+	std::printf("  [PASS] scheduler: single-hip decode replays a graph; --no-hip-graph keeps it eager\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -4076,6 +4711,9 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	g_env = &env;
+	/* The suites above the HIP Graph ones assert the eager launch structure kernel by kernel, so they run with graph
+	 * capture off; the graph suites switch it back on for the backends they create. */
+	::setenv(kHipGraphDisableEnv, "1", 1);
 
 	std::printf("=== test_engine_inkling2_hip_mock ===\n");
 	test_load_failures();
@@ -4099,6 +4737,12 @@ int main(int argc, char **argv)
 	test_nvfp4_and_situ_registry();
 	test_grouped_situ_registry();
 	test_scheduler_single_hip();
+	test_graph_decode_capture_and_replay();
+	test_graph_recording_is_position_independent();
+	test_graph_invalidation();
+	test_graph_eager_fallback();
+	test_graph_disabled_and_missing_kernels();
+	test_graph_scheduler_single_hip();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_inkling2_hip_mock: %d FAILED\n", g_failures);
 		return 1;

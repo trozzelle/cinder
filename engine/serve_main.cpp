@@ -5,6 +5,7 @@
  * SIGINT/SIGTERM self-pipe shutdown for llama-swap and launchd.
  */
 #include "cli_options.h"
+#include "hip_graph_cache.h"
 #include "server.h"
 
 #include <cerrno>
@@ -81,6 +82,7 @@ void print_usage(const char *prog)
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
+		"  --no-hip-graph              Disable HIP Graph decode capture on R9700 (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");
@@ -165,6 +167,8 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
+		} else if (a == "--no-hip-graph") {
+			sopts.engine.enable_hip_graph = false;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
 			return 2;
@@ -172,6 +176,7 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(sopts.engine, cli_state);
+	hip_graph_apply_option(sopts.engine.enable_hip_graph);
 
 	if (sopts.engine.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model is required\n");

@@ -19,6 +19,7 @@
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
+#include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "model_weight_manifest.h"
 #include "moe_grouping.h"
@@ -91,6 +92,9 @@ struct HipApi {
 	hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
 	hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
 	hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
+
+	/* Optional (an older runtime may lack them): HIP Graph capture and replay. */
+	HipGraphApi graph;
 };
 
 template <typename FnPtr>
@@ -298,6 +302,8 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 		g_dev_name = "AMD Radeon AI PRO R9700 (gfx1201)";
 	}
 
+	api.graph = load_hip_graph_api(dl);
+
 	g_api   = api;
 	g_ready = true;
 	device_name_out = g_dev_name;
@@ -343,6 +349,15 @@ inline uint32_t choose_split_k(uint32_t max_seq,
 	const uint32_t by_seq = max_seq / 256u;
 	return std::clamp(std::min(want, by_seq), 2u, kMaxSplitK);
 }
+
+/*
+ * Marks a decode step that is recorded for, or runs in place of, a HIP Graph: its position-dependent
+ * kernels are the indirect variants that read DecodeStepArgs, and attention uses the split count the
+ * graph was keyed with.
+ */
+struct GraphDecodeStep {
+	uint32_t n_splits = 1u;
+};
 
 /* -------------------------------------------------------------------------- */
 /* HIP VRAM weight & state structs (HipWeight / HipExpertWeight in header)    */
@@ -506,6 +521,7 @@ public:
 			free_dev(dummy_buf_);
 			free_dev(batch_slots_buf_);
 			free_dev(batch_positions_buf_);
+			free_dev(d_step_args_);
 			quant_registry_.reset();
 
 			if (sync_ev_) {
@@ -600,6 +616,18 @@ public:
 		if (!dummy_buf_ || !batch_slots_buf_ || !batch_positions_buf_)
 			return -ENOMEM;
 
+		/*
+		 * HIP Graph decode capture is optional: a runtime or HSACO without it, or a failed buffer,
+		 * just leaves decode eager. The DecodeStepArgs buffer stays the last allocation of creation.
+		 */
+		if (!hip_graph_disabled_by_env() && hip_->graph.available() && resolve_graph_kernels()) {
+			d_step_args_ = alloc_zero_dev(kDecodeStepArgsBufferBytes);
+			if (d_step_args_) {
+				graph_cache_.init(hip_->graph);
+				graph_enabled_ = true;
+			}
+		}
+
 		return 0;
 	}
 
@@ -614,6 +642,7 @@ public:
 	{
 		if (path == MatmulPath::Mpp)
 			return -ENOTSUP;
+		invalidate_graphs(); /* captured launches froze the kernel family */
 		matmul_path_ = path;
 		return 0;
 	}
@@ -917,11 +946,13 @@ public:
 
 	void reset_state() override
 	{
+		invalidate_graphs();
 		state_coord_.reset_state(*this);
 	}
 
 	void reset_slot(uint32_t slot_id) override
 	{
+		invalidate_graphs();
 		state_coord_.reset_slot(slot_id, *this);
 	}
 
@@ -1195,16 +1226,9 @@ public:
 		}
 
 		h_nextn_tokens_ = 0u;
-		for (uint32_t l = layer_start; l < layer_end; l++) {
-			const size_t idx = l - layer_start_;
-			const auto &lw   = layers_[idx];
-			auto &st         = states_[idx];
-
-			int rc = run_full_layer(lw, st, pos, n_tokens, slot_id);
-			if (rc != 0)
-				return rc;
-		}
-		return 0;
+		if (graph_decode_eligible(layer_start, layer_end, n_tokens))
+			return run_layers_graphed(layer_start, layer_end, slot_id, pos);
+		return run_layer_loop(layer_start, layer_end, pos, n_tokens, slot_id, nullptr);
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -1232,6 +1256,17 @@ public:
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
 			if (erc != 0)
 				return erc;
+		}
+
+		/* A single item is a single-token decode: it replays as a graph like run_layer_range_slot does. */
+		if (n_items == 1u && graph_decode_eligible(layer_start, layer_end, 1u)) {
+			if (need_paged) {
+				int src = sync_block_tables();
+				if (src != 0)
+					return src;
+			}
+			h_nextn_tokens_ = 0u;
+			return run_layers_graphed(layer_start, layer_end, items[0].slot_id, items[0].pos);
 		}
 
 		uint32_t slot_ids[kMaxBatchSlots];
@@ -2117,6 +2152,7 @@ public:
 		token_ids_pending_   = false;
 		batch_meta_pending_  = false;
 		block_table_pending_ = false;
+		step_args_pending_   = false;
 		return 0;
 	}
 
@@ -2242,6 +2278,31 @@ private:
 				return -EINVAL;
 		}
 		return 0;
+	}
+
+	/*
+	 * The indirect decode kernels HIP Graph capture needs. They are optional: an HSACO built without
+	 * them runs decode eagerly, so a missing one is not an error.
+	 */
+	bool resolve_graph_kernels()
+	{
+		static const KernelSpec kGraphSpecs[] = {
+			{"rope_apply_ind",                 &HipBackend::fn_rope_ind_},
+			{"kv_cache_write_paged_ind",       &HipBackend::fn_kv_write_paged_ind_},
+			{"gqa_attention_paged_ind",        &HipBackend::fn_gqa_paged_ind_},
+			{"gqa_attention_paged_splitk_ind", &HipBackend::fn_gqa_paged_splitk_ind_},
+		};
+		for (const auto &spec : kGraphSpecs) {
+			hipFunction_t &fn = this->*(spec.slot);
+			if (hip_->hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				std::fprintf(stderr, "HipBackend: HSACO has no '%s'; HIP Graph decode capture disabled\n",
+					     spec.name);
+				for (const auto &cleared : kGraphSpecs)
+					this->*(cleared.slot) = nullptr;
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -2373,6 +2434,124 @@ private:
 	{
 		void *params[] = { const_cast<void *>(static_cast<const void *>(&args))... };
 		return launch_kernel(fn, gx, gy, gz, bx, 1u, 1u, shared_bytes, params);
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* HIP Graph decode capture                                           */
+	/* ------------------------------------------------------------------ */
+
+	/*
+	 * A single-token decode step through a layer range replays as one graph when every kernel in it is
+	 * a static launch: graphs on, paged KV (the indirect attention kernels read block tables), no
+	 * recurrent history ring (its cursor is a host-advanced kernel argument) and no QSA or PLE layer
+	 * (their launch arguments follow the host position).
+	 */
+	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
+	{
+		if (!graph_enabled_ || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_)
+			return false;
+		for (uint32_t l = layer_start; l < layer_end; l++) {
+			const HipLayerWeights &lw = layers_[l - layer_start_];
+			if (lw.has_qsa || lw.has_ple)
+				return false;
+		}
+		return true;
+	}
+
+	/* Attention split count for n_items queries over max_seq cached rows (1 = one pass). */
+	uint32_t attention_split_count(uint32_t n_items, uint32_t max_seq) const
+	{
+		if (n_items <= splitk_max_items_ && splitk_o_buf_ && splitk_ml_buf_)
+			return choose_split_k(max_seq, cfg_.n_heads, n_items, kHipSplitKTargetWg);
+		return 1u;
+	}
+
+	/* Uploads the step's DecodeStepArgs: an ordinary async copy, never part of a recording. */
+	int upload_step_args(uint32_t pos, uint32_t slot_id)
+	{
+		if (step_args_pending_) {
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u};
+		int rc = memcpy_async(d_step_args_, &h_step_args_, sizeof(h_step_args_), kHipMemcpyHostToDevice);
+		if (rc != 0)
+			return rc;
+		step_args_pending_ = true;
+		return 0;
+	}
+
+	int run_layer_loop(uint32_t layer_start,
+			   uint32_t layer_end,
+			   uint32_t pos,
+			   uint32_t n_tokens,
+			   uint32_t slot_id,
+			   const GraphDecodeStep *ind)
+	{
+		for (uint32_t l = layer_start; l < layer_end; l++) {
+			const size_t idx = l - layer_start_;
+			int rc = run_full_layer(layers_[idx], states_[idx], pos, n_tokens, slot_id, false, ind);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/*
+	 * One single-token decode step of a layer range through the graph cache: DecodeStepArgs go to the
+	 * device first, then the whole range replays as one graph, recorded by the first step with this
+	 * key. Without a usable graph the cache runs the same indirect kernels eagerly.
+	 */
+	int run_layers_graphed(uint32_t layer_start, uint32_t layer_end, uint32_t slot_id, uint32_t pos)
+	{
+		int rc = upload_step_args(pos, slot_id);
+		if (rc != 0)
+			return rc;
+
+		const GraphDecodeStep mode{range_has_full_attn(layer_start, layer_end)
+						   ? attention_split_count(1u, pos + 1u) : 1u};
+		HipGraphKey key{};
+		key.v_start     = layer_start;
+		key.v_end       = layer_end;
+		key.slot_id     = slot_id;
+		key.matmul_path = static_cast<uint32_t>(active_matmul_path());
+		key.kv_gen      = graph_gen_;
+		key.shape       = mode.n_splits;
+
+		/* A recording starts from an idle stream. */
+		if (stream_dirty_ && graph_cache_.needs_capture(key)) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+
+		struct Step {
+			HipBackend            *self;
+			uint32_t               layer_start;
+			uint32_t               layer_end;
+			uint32_t               pos;
+			uint32_t               slot_id;
+			const GraphDecodeStep *mode;
+		} step{this, layer_start, layer_end, pos, slot_id, &mode};
+		rc = graph_cache_.run_or_capture(key, stream_, [&step]() {
+			return step.self->run_layer_loop(step.layer_start, step.layer_end, step.pos, 1u,
+							 step.slot_id, step.mode);
+		});
+		stream_dirty_ = true; /* a replay leaves work on the stream */
+		return rc;
+	}
+
+	/*
+	 * Destroys every cached graph. A graph freezes buffer and weight pointers, kernel choices and the
+	 * slot / layer range it ran, so it cannot outlive a change to any of them.
+	 */
+	void invalidate_graphs()
+	{
+		graph_gen_++;
+		if (graph_cache_.size() != 0u)
+			(void)sync(); /* a replay in flight may still read what is about to change */
+		graph_cache_.invalidate_all();
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -2756,6 +2935,7 @@ private:
 
 	void clear_weights()
 	{
+		invalidate_graphs();
 		if (lm_head_aliased_) {
 			lm_head_ = HipWeight{};
 			lm_head_aliased_ = false;
@@ -2916,6 +3096,7 @@ private:
 
 	void clear_state()
 	{
+		invalidate_graphs();
 		for (auto &st : states_)
 			release_layer_state(st);
 		states_.clear();
@@ -3116,6 +3297,7 @@ private:
 
 	void clear_token_scratch()
 	{
+		invalidate_graphs();
 		free_dev(token_ids_buf_);
 		free_dev(hidden_buf_);
 		free_dev(x_norm_buf_);
@@ -4091,6 +4273,29 @@ private:
 		return 0;
 	}
 
+	/* Rotary embedding of n_tokens x n_heads vectors; a HIP Graph decode step reads pos from DecodeStepArgs. */
+	int launch_rope(void *vec,
+			uint32_t n_tokens,
+			uint32_t n_heads,
+			uint32_t hd,
+			uint32_t rdim,
+			uint32_t pos,
+			uint32_t neox,
+			bool use_step_args) const
+	{
+		const uint32_t total = n_tokens * n_heads * (rdim >> 1);
+		if (total == 0u)
+			return 0;
+		const unsigned int grid_x = (total + 255u) / 256u;
+		if (use_step_args)
+			return launch(fn_rope_ind_, grid_x, 1u, 256u, 0u,
+				      vec, d_step_args_, n_tokens, n_heads, hd, rdim,
+				      cfg_.rope_theta, neox);
+		return launch(fn_rope_, grid_x, 1u, 256u, 0u,
+			      vec, n_tokens, n_heads, hd, rdim, pos,
+			      cfg_.rope_theta, neox);
+	}
+
 	int launch_kv_write_paged(void *k_in,
 				  void *v_in,
 				  void *k_pool,
@@ -4098,7 +4303,8 @@ private:
 				  uint32_t n_tokens,
 				  uint32_t slot_id,
 				  uint32_t pos_base,
-				  bool is_batched) const
+				  bool is_batched,
+				  const GraphDecodeStep *ind = nullptr) const
 	{
 		const uint32_t nkvh        = cfg_.n_kv_heads;
 		const uint32_t hd          = cfg_.head_dim;
@@ -4109,6 +4315,16 @@ private:
 		if (total == 0u)
 			return 0;
 		const unsigned int grid_x = static_cast<unsigned int>((total + 255u) / 256u);
+		if (ind)
+			return launch(fn_kv_write_paged_ind_, grid_x, 1u, 256u, 0u,
+				      k_in, v_in, k_pool, v_pool, block_table_buf_, d_step_args_,
+				      n_tokens, nkvh, hd,
+				      state_coord_.kv_pool().max_blocks_per_slot(),
+				      static_cast<uint32_t>(state_coord_.kv_type_k()),
+				      static_cast<uint32_t>(state_coord_.kv_type_v()),
+				      static_cast<uint32_t>(state_coord_.k_row_bytes()),
+				      static_cast<uint32_t>(state_coord_.v_row_bytes()),
+				      use_group32);
 		return launch(fn_kv_write_paged_, grid_x, 1u, 256u, 0u,
 			      k_in, v_in, k_pool, v_pool, block_table_buf_,
 			      is_batched ? batch_slots_buf_ : dummy_buf_,
@@ -4133,7 +4349,8 @@ private:
 				       uint32_t pos_base,
 				       uint32_t max_seq,
 				       bool has_output_gate,
-				       bool is_batched) const
+				       bool is_batched,
+				       const GraphDecodeStep *ind = nullptr) const
 	{
 		const uint32_t nh         = cfg_.n_heads;
 		const uint32_t nkvh       = cfg_.n_kv_heads;
@@ -4171,11 +4388,17 @@ private:
 			}
 		}
 
-		uint32_t n_splits = 1u;
-		if (n_items <= splitk_max_items_ && splitk_o_buf_ && splitk_ml_buf_)
-			n_splits = choose_split_k(max_seq, nh, n_items, kHipSplitKTargetWg);
+		/* A graph step uses the split count it was keyed with; the indirect kernels read slot and KV rows from DecodeStepArgs. */
+		const uint32_t n_splits = ind ? ind->n_splits : attention_split_count(n_items, max_seq);
 
 		if (n_splits <= 1u) {
+			if (ind)
+				return launch(fn_gqa_paged_ind_, nh, n_items, 128u, sh,
+					      q_in, k_pool, v_pool, block_table_buf_,
+					      gate_p, out_buf, d_step_args_,
+					      n_items, nh, nkvh, hd,
+					      max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					      has_gate, attn_scale);
 			return launch(fn_gqa_paged_, nh, n_items, 128u, sh,
 				      q_in, k_pool, v_pool, block_table_buf_,
 				      gate_p, out_buf, slots_p, pos_p,
@@ -4184,12 +4407,18 @@ private:
 				      has_gate, batched_u, attn_scale);
 		}
 
-		int rc = launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
-				  q_in, k_pool, v_pool, block_table_buf_,
-				  splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
-				  n_items, nh, nkvh, hd, slot_id, pos_base,
-				  max_blks, kv_tk, kv_tv, k_rb, v_rb,
-				  batched_u, n_splits, attn_scale);
+		int rc = ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u, sh,
+					q_in, k_pool, v_pool, block_table_buf_,
+					splitk_o_buf_, splitk_ml_buf_, d_step_args_,
+					n_items, nh, nkvh, hd,
+					max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					n_splits, attn_scale)
+			     : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
+					q_in, k_pool, v_pool, block_table_buf_,
+					splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
+					n_items, nh, nkvh, hd, slot_id, pos_base,
+					max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					batched_u, n_splits, attn_scale);
 		if (rc != 0)
 			return rc;
 		return launch(fn_gqa_splitk_reduce_, nh, n_items, 128u, 0u,
@@ -4202,7 +4431,8 @@ private:
 			       uint32_t pos,
 			       uint32_t n_tokens,
 			       uint32_t slot_id = 0u,
-			       bool is_mtp = false) const
+			       bool is_mtp = false,
+			       const GraphDecodeStep *ind = nullptr) const
 	{
 		const uint32_t nh   = cfg_.n_heads;
 		const uint32_t nkvh = cfg_.n_kv_heads;
@@ -4215,26 +4445,14 @@ private:
 			return rc;
 
 		if (rdim >= 2u) {
-			const uint32_t half_r = rdim >> 1;
-			const uint32_t neox   = cfg_.rope_neox ? 1u : 0u;
+			const uint32_t neox = cfg_.rope_neox ? 1u : 0u;
 
-			const uint32_t q_total = n_tokens * nh * half_r;
-			if (q_total > 0u) {
-				rc = launch(fn_rope_, (q_total + 255u) / 256u, 1u, 256u, 0u,
-					    q_active, n_tokens, nh, hd, rdim, pos,
-					    cfg_.rope_theta, neox);
-				if (rc != 0)
-					return rc;
-			}
-
-			const uint32_t k_total = n_tokens * nkvh * half_r;
-			if (k_total > 0u) {
-				rc = launch(fn_rope_, (k_total + 255u) / 256u, 1u, 256u, 0u,
-					    k_buf_, n_tokens, nkvh, hd, rdim, pos,
-					    cfg_.rope_theta, neox);
-				if (rc != 0)
-					return rc;
-			}
+			rc = launch_rope(q_active, n_tokens, nh, hd, rdim, pos, neox, ind != nullptr);
+			if (rc != 0)
+				return rc;
+			rc = launch_rope(k_buf_, n_tokens, nkvh, hd, rdim, pos, neox, ind != nullptr);
+			if (rc != 0)
+				return rc;
 		}
 
 		/* Slot-0-only MTP uses legacy contiguous FP16 KV cache */
@@ -4262,7 +4480,7 @@ private:
 
 		/* Write K, V into head-major paged KV pools */
 		rc = launch_kv_write_paged(k_buf_, v_buf_, st.k_pool, st.v_pool,
-					   n_tokens, slot_id, pos, /*is_batched=*/false);
+					   n_tokens, slot_id, pos, /*is_batched=*/false, ind);
 		if (rc != 0)
 			return rc;
 
@@ -4353,7 +4571,7 @@ private:
 			rc = launch_gqa_paged_or_splitk(q_active, st.k_pool, st.v_pool,
 							gate_buf_, attn_out_buf_,
 							n_tokens, slot_id, pos, pos + n_tokens,
-							lw.has_output_gate, /*is_batched=*/false);
+							lw.has_output_gate, /*is_batched=*/false, ind);
 			if (rc != 0)
 				return rc;
 		}
@@ -4687,7 +4905,8 @@ private:
 					uint32_t slot_id,
 					const uint32_t *batch_slots,
 					const uint32_t *batch_positions,
-					bool is_mtp = false) const
+					bool is_mtp = false,
+					const GraphDecodeStep *ind = nullptr) const
 	{
 		int rc = 0;
 		if (lw.hc_attn.valid) {
@@ -4707,7 +4926,7 @@ private:
 				rc = run_linear_attention_batched(lw, st, n_tokens);
 		} else {
 			if (lw.kind == LayerKind::FullAttention)
-				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp);
+				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind);
 			else
 				rc = run_linear_attention(lw, st, n_tokens, slot_id);
 		}
@@ -4968,7 +5187,8 @@ private:
 				uint32_t slot_id,
 				const uint32_t *batch_slots,
 				const uint32_t *batch_positions,
-				bool is_mtp = false) const
+				bool is_mtp = false,
+				const GraphDecodeStep *ind = nullptr) const
 	{
 		int rc = 0;
 		if (lw.has_ple) {
@@ -4977,7 +5197,7 @@ private:
 				return rc;
 		}
 		rc = run_attention_sublayer_impl(lw, st, pos, n_tokens, slot_id,
-						 batch_slots, batch_positions, is_mtp);
+						 batch_slots, batch_positions, is_mtp, ind);
 		if (rc != 0)
 			return rc;
 		rc = run_pre_ffn_norm(lw, n_tokens);
@@ -5013,9 +5233,10 @@ private:
 			   uint32_t pos,
 			   uint32_t n_tokens,
 			   uint32_t slot_id = 0u,
-			   bool is_mtp = false) const
+			   bool is_mtp = false,
+			   const GraphDecodeStep *ind = nullptr) const
 	{
-		return run_full_layer_impl(lw, st, pos, n_tokens, slot_id, nullptr, nullptr, is_mtp);
+		return run_full_layer_impl(lw, st, pos, n_tokens, slot_id, nullptr, nullptr, is_mtp, ind);
 	}
 
 	int run_full_layer_batched(const HipLayerWeights &lw,
@@ -5575,6 +5796,14 @@ private:
 	void        *dummy_buf_    = nullptr;
 	mutable bool stream_dirty_ = false;
 
+	/* HIP Graph decode capture (hip_graph_cache.h) */
+	HipGraphDecodeCache graph_cache_;
+	bool                graph_enabled_     = false;   /* API, indirect kernels and step buffer present, not disabled */
+	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
+	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
+	DecodeStepArgs      h_step_args_{};
+	bool                step_args_pending_ = false;   /* the async upload of h_step_args_ is still in flight */
+
 	/* Resolved HSACO kernel functions (format-specific quant kernels live in quant_registry_) */
 	HipQuantRegistry quant_registry_;
 	hipFunction_t fn_rmsnorm_           = nullptr;
@@ -5623,6 +5852,10 @@ private:
 	hipFunction_t fn_deltanet_chunk_state_k64_ = nullptr;
 	hipFunction_t fn_deltanet_chunk_state_k128_ = nullptr;
 	hipFunction_t fn_deltanet_rms_norm_gate_   = nullptr;
+	hipFunction_t fn_rope_ind_                 = nullptr;
+	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
+	hipFunction_t fn_gqa_paged_ind_            = nullptr;
+	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
 
 	/* Model metadata & layer / expert slice */
 	const ModelStore                 *active_store_ = nullptr;

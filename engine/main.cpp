@@ -7,6 +7,7 @@
  */
 
 #include "cli_options.h"
+#include "hip_graph_cache.h"
 #include "scheduler.h"
 
 #include <algorithm>
@@ -70,6 +71,7 @@ void print_usage(const char *prog)
 		"  --dump-logits               Print top-5 final step logits to stderr\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
+		"  --no-hip-graph              Disable HIP Graph decode capture on R9700 (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");
@@ -162,6 +164,8 @@ int main(int argc, char **argv)
 			}
 		} else if (arg == "--dump-logits") {
 			opts.dump_logits = true;
+		} else if (arg == "--no-hip-graph") {
+			opts.enable_hip_graph = false;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -170,6 +174,7 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(opts, cli_state);
+	hip_graph_apply_option(opts.enable_hip_graph);
 
 	if (opts.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model <path> is required\n");
