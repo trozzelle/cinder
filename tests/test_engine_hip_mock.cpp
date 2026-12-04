@@ -9600,6 +9600,96 @@ void test_hip_glm5(const std::string &mock_lib_path,
 		CHECK(s1b_all_launches(st, "dsa_topk_select", 2, 6u, 1u, 256u));
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 10. A one-tap KDA convolution (short_conv_kernel_size == 1) keeps no convolution history: its layers hold no
+	 *     conv_state and no conv history ring, yet prefill, decode and history recording still run, the delta-rule
+	 *     state is still recorded and rolled back, and the convolution kernel still receives a valid state pointer. */
+	{
+		Glm5HipSpec one_tap = spec;
+		one_tap.conv        = 1u;
+		TempDir td_c("glm5c");
+		CHECK(!td_c.path.empty());
+		write_glm5_hip_checkpoint(td_c.path, one_tap);
+		std::unique_ptr<ModelStore> store_c;
+		CHECK(open_model_store(td_c.path.string(), store_c, &err) == 0);
+		ModelConfig cfg_c;
+		CHECK(store_c->parse_model_config(cfg_c, &err) == 0);
+		CHECK_EQ(cfg_c.glm5.kda.conv_kernel, 1);
+		CHECK_EQ(cfg_c.glm5.kda.conv_state_elems(), 0);
+		const size_t s_bytes = cfg_c.glm5.kda.delta_state_elems() * sizeof(float);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store_c, cfg_c, 0u, cfg_c.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_slots(128u, 4u) == 0);
+		mock_hip_state *st = get_state();
+
+		/* chunked prefill and per-token decode: every convolution launch carries one tap and a non-null state pointer */
+		CHECK(hip->embed_tokens(toks.data(), 16u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg_c.n_layers, 0u, 16u) == 0);
+		CHECK(s1b_all_launches(st, "kda_conv_silu", 2, 1u, 3u, 256u));
+		CHECK_EQ(s1b_count(st, "kda_chunk_wy_prep"), 2);
+		for (int i = 0; i < 2; i++) {
+			const mock_hip_launch_record *cv = mla_find(st, "kda_conv_silu", i);
+			CHECK(cv != nullptr);
+			CHECK(cv->args[2] != 0u); /* conv_state: a valid scratch pointer although no history is kept */
+			CHECK_EQ(cv->args[8], 1); /* one tap */
+			CHECK_EQ(cv->args[12], 0);
+		}
+		const int32_t one = 3;
+		CHECK(hip->embed_tokens(&one, 1u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg_c.n_layers, 16u, 1u) == 0);
+		CHECK(s1b_all_launches(st, "kda_decode_step", 2, spec.kh, 1u, 128u));
+		CHECK_EQ(mla_find(st, "kda_decode_step")->args[14], 0); /* history off */
+
+		/* history mode: each step's delta-rule state is recorded although there is no convolution history, and the
+		 * rollback restores it from the ring */
+		CHECK(hip->set_recurrent_history_mode(true, 4u) == 0);
+		CHECK(hip->embed_tokens(toks.data(), 4u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg_c.n_layers, 0u, 4u) == 0);
+		CHECK_EQ(s1b_count(st, "kda_chunk_wy_prep"), 0);
+		CHECK(s1b_all_launches(st, "kda_decode_step", 2, spec.kh, 1u, 128u));
+		uint64_t state_ptr[2] = {0u, 0u};
+		uint64_t ring_ptr[2]  = {0u, 0u};
+		for (int i = 0; i < 2; i++) {
+			const mock_hip_launch_record *cv = mla_find(st, "kda_conv_silu", i);
+			const mock_hip_launch_record *ds = mla_find(st, "kda_decode_step", i);
+			CHECK(cv != nullptr && ds != nullptr);
+			CHECK(cv->args[2] != 0u);
+			CHECK_EQ(cv->args[12], 1); /* recording (a zero-length ring: nothing is written) */
+			CHECK_EQ(ds->args[14], 1); /* the delta state is recorded */
+			CHECK_EQ(ds->args[15], 4);
+			CHECK(ds->args[7] != 0u);
+			state_ptr[i] = ds->args[5];
+			ring_ptr[i]  = ds->args[7];
+		}
+		st->copy_log_count = 0;
+		CHECK(hip->commit_recurrent_slot(2u) == 0);
+		for (int i = 0; i < 2; i++) {
+			/* ring entry 2 of the layer's history copies back over its slot-0 state; no convolution copy exists */
+			int hits = 0;
+			for (int k = 0; k < st->copy_log_count; k++) {
+				const mock_hip_copy_record &c = st->copy_log[k];
+				if (c.kind == MOCK_HIP_COPY_D2D && c.bytes == s_bytes &&
+				    reinterpret_cast<uintptr_t>(c.dst) == state_ptr[i] &&
+				    reinterpret_cast<uintptr_t>(c.src) == ring_ptr[i] + 2u * s_bytes)
+					hits++;
+			}
+			CHECK_EQ(hits, 1);
+		}
+		CHECK_EQ(st->copy_log_count, 2);
+
+		/* snapshot round trip: the absent convolution state contributes nothing to the payload and breaks nothing */
+		StateSnapshot snap_c;
+		CHECK(hip->capture_state_snapshot_slot(0u, 17u, 0u, snap_c) == 0);
+		CHECK_EQ(snap_c.payload.size(),
+			 sizeof(StateSnapshotHeader) + 2u * 17u * (kv_row_bytes + idx_row_bytes) + 2u * s_bytes);
+		CHECK(hip->restore_state_snapshot_slot(2u, snap_c, 0u, 0u) == 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
 }
 
 void run_tests(const std::string &mock_lib_path)

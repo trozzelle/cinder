@@ -6098,13 +6098,16 @@ private:
 		const uint32_t   H  = kp.num_heads;
 		const uint32_t   hd = kp.head_dim;
 		const uint32_t   K  = kp.conv_kernel;
-		if (!kda_raw_buf_ || kda_rows_ == 0u || !st.conv_state || !st.delta_s || (batched && n_tokens > kda_rows_))
+		/* conv_kernel == 1 keeps no convolution history: such a layer holds no conv_state, only the delta-rule state */
+		if (!kda_raw_buf_ || kda_rows_ == 0u || (st.conv_bytes > 0u && !st.conv_state) || !st.delta_s ||
+		    (batched && n_tokens > kda_rows_))
 			return -EINVAL;
 
 		const uint32_t d      = cfg_.d_model;
 		const uint32_t stride = kda_rows_ * W; /* elements between the q | k | v streams of the scratch */
 		const uint32_t b_flag = batched ? 1u : 0u;
-		const bool     rec    = !batched && slot_id == 0u && rec_history_enabled_ && st.hist_conv && st.hist_s;
+		const bool     rec    = !batched && slot_id == 0u && rec_history_enabled_ &&
+					(st.conv_bytes == 0u || st.hist_conv) && st.hist_s;
 		const uint32_t rec_h  = rec ? 1u : 0u;
 		const uint32_t max_sl = rec_history_max_slots_;
 		const uint32_t sl_off = st.hist_ssm_cursor;
@@ -6112,6 +6115,7 @@ private:
 		const float    eps     = 1e-6f;
 		void *slots  = batched ? batch_slots_buf_ : dummy_buf_;
 		void *hist_c = st.hist_conv ? st.hist_conv : dummy_buf_;
+		void *conv_st = st.conv_state ? st.conv_state : dummy_buf_; /* conv_kernel == 1: kept nowhere, never dereferenced */
 		void *hist_s = st.hist_s ? st.hist_s : dummy_buf_;
 		void *raw_k  = ptr_add_bytes(kda_raw_buf_, static_cast<size_t>(stride) * sizeof(float));
 		void *raw_v  = ptr_add_bytes(kda_raw_buf_, static_cast<size_t>(2u) * stride * sizeof(float));
@@ -6149,7 +6153,7 @@ private:
 
 			/* causal depthwise convolution + SiLU of q | k | v, carrying (and optionally recording) the history */
 			rc = launch3d(fn_kda_conv_silu_, (W + 255u) / 256u, 3u, batched ? m : 1u, 256u, 0u,
-				      kda_raw_buf_, lw.kda_conv, st.conv_state, kda_conv_buf_, hist_c, slots,
+				      kda_raw_buf_, lw.kda_conv, conv_st, kda_conv_buf_, hist_c, slots,
 				      m, W, K, slot_id, stride, b_flag, rec_h, max_sl, sl_off + t0);
 			if (rc != 0)
 				return rc;
