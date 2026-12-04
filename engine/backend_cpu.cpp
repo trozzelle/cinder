@@ -696,6 +696,22 @@ public:
 		return 0;
 	}
 
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!has_head_ || !out_hidden || n_tokens == 0u)
+			return -EINVAL;
+		const uint32_t d       = cfg_.d_model;
+		const uint32_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
+			return -EINVAL;
+
+		if (cfg_.has_mhc())
+			run_hc_mix(hidden_.data(), output_hc_head_, n_tokens, out_hidden, nullptr);
+		else
+			rmsnorm_rows(hidden_.data(), output_norm_w_.data(), out_hidden, n_tokens, d, cfg_.rms_eps);
+		return 0;
+	}
+
 	int write_hidden_to_shared(cinder_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
