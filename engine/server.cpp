@@ -1661,8 +1661,9 @@ std::string CinderServer::format_status_json() const
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
 		if (bs.max_slots <= 1u) {
-			bs.active_slots     = static_cast<uint32_t>(active);
-			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
+			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
+			bs.active_slots = static_cast<uint32_t>(active);
 		} else {
 			queued += bs.pending_slots;
 		}
@@ -1742,8 +1743,9 @@ std::string CinderServer::format_metrics() const
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
 		if (bs.max_slots <= 1u) {
-			bs.active_slots     = static_cast<uint32_t>(active);
-			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
+			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
+			bs.active_slots = static_cast<uint32_t>(active);
 		} else {
 			queued += bs.pending_slots;
 		}
@@ -2002,6 +2004,8 @@ int CinderServer::enqueue_embed_and_wait(int fd,
 void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
 {
 	embedding_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	/* The engine is idle while an embedding runs on slot 0: report the server busy for the whole job. */
+	active_requests_.store(1u, std::memory_order_relaxed);
 	int rc = 0;
 	std::string err;
 	uint64_t tokens = 0u;
@@ -2027,6 +2031,8 @@ void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
 	}
 	if (rc == 0)
 		prompt_tokens_total_.fetch_add(tokens, std::memory_order_relaxed);
+	/* Idle again before the client is released: a status poll right after the response must not see a stale 1. */
+	active_requests_.store(0u, std::memory_order_relaxed);
 	{
 		std::lock_guard<std::mutex> lk(job->mu);
 		job->rc   = rc;
