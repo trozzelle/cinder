@@ -199,7 +199,7 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_gpu_state.o \
 	$(CLI_OBJ_DIR)/cinder_gpu.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
 
 all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-wire test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-serve test-engine-grammar
 
@@ -992,6 +992,10 @@ test-engine-mla-metal: build/test_engine_mla_metal
 	./build/test_engine_mla_metal
 test-engine-glm5-metal: build/test_engine_glm5_metal
 	./build/test_engine_glm5_metal
+test-engine-mla-hip: build/test_engine_mla_hip
+	./build/test_engine_mla_hip
+test-engine-glm5-hip: build/test_engine_glm5_hip
+	./build/test_engine_glm5_hip
 test-engine-moe-grouping: build/test_engine_moe_grouping
 	./build/test_engine_moe_grouping
 
@@ -1313,6 +1317,20 @@ build/test_engine_mla_metal: tests/test_engine_mla_metal.mm $(ENGINE_CORE_OBJS) 
 build/test_engine_glm5_metal: tests/test_engine_glm5_metal.mm $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED)
 	@mkdir -p build
 	$(CXX) $(ENGINE_OBJCXXFLAGS) tests/test_engine_glm5_metal.mm $(ENGINE_CORE_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_mla_hip: tests/test_engine_mla_metal.mm $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED)
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -DCINDER_LIVE_HIP_TEST=1 tests/test_engine_mla_metal.mm $(ENGINE_CORE_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
+build/test_engine_glm5_hip: tests/test_engine_glm5_metal.mm $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB) $(ENGINE_METAL_EMBED)
+	@mkdir -p build
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -DCINDER_LIVE_HIP_TEST=1 tests/test_engine_glm5_metal.mm $(ENGINE_CORE_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"

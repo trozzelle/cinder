@@ -24,9 +24,13 @@
 #include "backend.h"
 #include "ggml_dequant.h"
 #include "json.h"
+#ifndef CINDER_LIVE_HIP_TEST
 #include "kernels/metal_params.h"
+#endif
 #include "kv_block_pool.h"
+#ifndef CINDER_LIVE_HIP_TEST
 #include "metal_ops_embedded.inc"
+#endif
 #include "mla_model.h"
 #include "model_config.h"
 #include "model_store.h"
@@ -65,6 +69,48 @@ double g_worst_rel = 0.0;
 			return;                                                                    \
 		}                                                                                  \
 	} while (0)
+
+#ifdef CINDER_LIVE_HIP_TEST
+std::string test_env_or(const char *name, const char *fallback)
+{
+	const char *v = std::getenv(name);
+	return (v && v[0]) ? std::string(v) : std::string(fallback);
+}
+#endif
+
+std::unique_ptr<ComputeBackend> create_primary_gpu_backend()
+{
+#ifdef CINDER_LIVE_HIP_TEST
+	return create_hip_backend(test_env_or("CINDER_HIP_LIB", ""),
+				  test_env_or("CINDER_HSACO", "build/engine/r9700_ops.hsaco"));
+#else
+	return create_metal_backend(nullptr);
+#endif
+}
+
+#ifdef CINDER_LIVE_HIP_TEST
+constexpr const char *kPrimaryName        = "HIP";
+constexpr const char *kPrimaryBackendName = "HipBackend";
+constexpr const char *kPairLabel          = "HIP+Metal";
+constexpr const char *kSingleLabel        = "single-hip";
+constexpr const char *kPrimarySuiteTag    = "test_engine_mla_hip";
+constexpr ExecMode    kPrimarySingle      = ExecMode::SingleHip;
+constexpr GpuChoice   kPrimaryGpu         = GpuChoice::Hip;
+constexpr GpuChoice   kPartnerGpu         = GpuChoice::Metal;
+constexpr uint32_t    kWideKvLoraReject   = 1056u; /* > MLA_MAX_KVL (1024) */
+#else
+constexpr const char *kPrimaryName        = "Metal";
+constexpr const char *kPrimaryBackendName = "MetalBackend";
+constexpr const char *kPairLabel          = "Metal+CPU";
+constexpr const char *kSingleLabel        = "single-metal";
+constexpr const char *kPrimarySuiteTag    = "test_engine_mla_metal";
+constexpr ExecMode    kPrimarySingle      = ExecMode::SingleMetal;
+constexpr GpuChoice   kPrimaryGpu         = GpuChoice::Metal;
+constexpr GpuChoice   kPartnerGpu         = GpuChoice::Cpu;
+constexpr uint32_t    kWideKvLoraReject   = 544u; /* > Metal 512 tile */
+#endif
+
+#ifndef CINDER_LIVE_HIP_TEST
 
 /* ------------------------------------------------------------------------ */
 /* Metal helpers                                                            */
@@ -1076,6 +1122,7 @@ void test_swiglu_kernels(const Gpu &g)
 	std::printf("  [PASS] swiglu_limit + mla_moe_gate_up_limit (clamped SwiGLU, routed expert range filter)\n");
 }
 
+#endif /* !CINDER_LIVE_HIP_TEST */
 /* ------------------------------------------------------------------------ */
 /* Synthetic DeepSeek-MLA checkpoints                                       */
 /* (the generator of tests/test_engine_mla.cpp, without its textbook oracle) */
@@ -1846,9 +1893,9 @@ Open open_rig(const std::string &path, Rig &r, bool metal, MatmulPath mp, const 
 		g_fails++;
 		return Open::Fail;
 	}
-	r.be = metal ? create_metal_backend(nullptr) : create_cpu_backend();
+	r.be = metal ? create_primary_gpu_backend() : create_cpu_backend();
 	if (!r.be) {
-		std::fprintf(stderr, "[FAIL] cannot create the %s backend\n", metal ? "Metal" : "CPU");
+		std::fprintf(stderr, "[FAIL] cannot create the %s backend\n", metal ? kPrimaryName : "CPU");
 		g_fails++;
 		return Open::Fail;
 	}
@@ -1956,7 +2003,11 @@ bool cpu_reference(const std::string &path, const std::vector<int32_t> &toks, Kv
 	return true;
 }
 
+#ifdef CINDER_LIVE_HIP_TEST
+const MatmulPath kPaths[] = {MatmulPath::Scalar, MatmulPath::Wmma};
+#else
 const MatmulPath kPaths[] = {MatmulPath::Scalar, MatmulPath::Wmma, MatmulPath::Mpp};
+#endif
 
 /*
  * Logit tolerance against CpuRefBackend, relative to max(1, max |logit|). The Metal side keeps kv_b as
@@ -2137,9 +2188,15 @@ void test_metal_matches_cpu_variants()
 			g_worst_rel = 0.0;
 		}
 	}
-	std::printf("  [PASS] MetalBackend MLA == CpuRefBackend (%zu checkpoints x matmul paths: prefill / chunked / decode;"
+#ifdef CINDER_LIVE_HIP_TEST
+	std::printf("  [PASS] %s MLA == CpuRefBackend (%zu checkpoints x matmul paths: prefill / chunked / decode;"
+		    " worst relative logit error scalar %.1e, wmma %.1e)\n",
+		    kPrimaryBackendName, variants.size(), path_worst[0], path_worst[1]);
+#else
+	std::printf("  [PASS] %s MLA == CpuRefBackend (%zu checkpoints x matmul paths: prefill / chunked / decode;"
 		    " worst relative logit error scalar %.1e, wmma %.1e, mpp %.1e)\n",
-		    variants.size(), path_worst[0], path_worst[1], path_worst[2]);
+		    kPrimaryBackendName, variants.size(), path_worst[0], path_worst[1], path_worst[2]);
+#endif
 }
 
 void test_batched_slots_are_isolated()
@@ -2620,7 +2677,7 @@ void test_kv_cache_types_and_limits()
 	/* A latent row wider than the kernels' register tiles is refused up front, not mis-executed. */
 	SynthCfg wide;
 	wide.mtp = false;
-	wide.kvl = 544u; /* > 512 */
+	wide.kvl = kWideKvLoraReject;
 	wide.dense_ff = 64u;
 	const SynthModel mw = gen_model(wide, 6602u, QuantKind::None);
 	std::string pw;
@@ -2630,11 +2687,12 @@ void test_kv_cache_types_and_limits()
 	std::unique_ptr<ModelStore> store;
 	ModelConfig cfg;
 	CHECK(open_model_store(pw, store, &err) == 0 && store->parse_model_config(cfg, &err) == 0, "wide checkpoint parses");
-	auto be = create_metal_backend(nullptr);
-	CHECK(be != nullptr, "Metal backend");
+	auto be = create_primary_gpu_backend();
+	CHECK(be != nullptr, "primary GPU backend");
 	CHECK(be->load_model(*store, cfg, 0u, cfg.n_layers, true, true, {}) == -ENOTSUP,
-	      "kv_lora_rank above 512 is rejected with -ENOTSUP");
+	      "kv_lora_rank above kernel limit is rejected with -ENOTSUP");
 
+#ifndef CINDER_LIVE_HIP_TEST
 	/*
 	 * A query nope width whose staged fp32 row alone exceeds the device's threadgroup memory passes the register-tile
 	 * limits, yet is refused at load (once the pipelines are compiled) instead of failing at the first forward.
@@ -2658,6 +2716,7 @@ void test_kv_cache_types_and_limits()
 	CHECK(be_deep != nullptr, "Metal backend");
 	CHECK(be_deep->load_model(*store_deep, cfg_deep, 0u, cfg_deep.n_layers, true, true, {}) == -ENOTSUP,
 	      "an MLA row beyond the device's threadgroup memory is rejected with -ENOTSUP");
+#endif
 	std::printf("  [PASS] latent KV cache row-width validation, unsupported MLA geometry and threadgroup-memory limit\n");
 }
 
@@ -2686,6 +2745,10 @@ EngineOptions engine_opts(const std::string &path, ExecMode mode, GpuChoice a = 
 	o.wire_f32           = true;
 	o.prefix_cache_slots = 0u;
 	o.matmul_path        = MatmulPath::Scalar;
+#ifdef CINDER_LIVE_HIP_TEST
+	o.hip_lib_path       = test_env_or("CINDER_HIP_LIB", "");
+	o.hsaco_path         = test_env_or("CINDER_HSACO", "build/engine/r9700_ops.hsaco");
+#endif
 	return o;
 }
 
@@ -2897,9 +2960,9 @@ void test_engine_metal_cpu_topologies()
 
 		/* single-metal: scalar kernels, then the matrix-core path (decompressed FlashAttention prefill) */
 		for (MatmulPath mp : {MatmulPath::Scalar, MatmulPath::Wmma}) {
-			EngineOptions o = engine_opts(em.path, ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal);
+			EngineOptions o = engine_opts(em.path, kPrimarySingle, kPrimaryGpu, kPrimaryGpu);
 			o.matmul_path   = mp;
-			const std::string what = tag + " / single-metal [" + matmul_path_name(mp) + "]";
+			const std::string what = tag + " / single-" + device_name(kPrimaryGpu) + " [" + matmul_path_name(mp) + "]";
 			RunStats st;
 			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, kTol, what))
 				return;
@@ -2908,9 +2971,9 @@ void test_engine_metal_cpu_topologies()
 		/* layer-split: both directions with an explicit cut, the automatic cut, and the FP16 hidden-state wire */
 		struct LsCase { GpuChoice a, b; uint32_t split; bool f32; };
 		const LsCase ls_cases[] = {
-			{GpuChoice::Metal, GpuChoice::Cpu, 1u, true},
-			{GpuChoice::Cpu, GpuChoice::Metal, 0u, true},
-			{GpuChoice::Metal, GpuChoice::Cpu, 1u, false},
+			{kPrimaryGpu, kPartnerGpu, 1u, true},
+			{kPartnerGpu, kPrimaryGpu, 0u, true},
+			{kPrimaryGpu, GpuChoice::Cpu, 1u, false},
 		};
 		for (const LsCase &k : ls_cases) {
 			EngineOptions o = engine_opts(em.path, ExecMode::LayerSplit, k.a, k.b);
@@ -2927,9 +2990,9 @@ void test_engine_metal_cpu_topologies()
 		/* expert-split: Metal trunk + CPU worker, CPU trunk + Metal worker (automatic ratio), FP16 wire */
 		struct EsCase { GpuChoice a, b; float ratio; bool f32; };
 		const EsCase es_cases[] = {
-			{GpuChoice::Metal, GpuChoice::Cpu, 0.375f, true},
-			{GpuChoice::Cpu, GpuChoice::Metal, 0.0f, true},
-			{GpuChoice::Metal, GpuChoice::Cpu, 0.375f, false},
+			{kPrimaryGpu, kPartnerGpu, 0.375f, true},
+			{kPartnerGpu, kPrimaryGpu, 0.0f, true},
+			{kPrimaryGpu, GpuChoice::Cpu, 0.375f, false},
 		};
 		for (const EsCase &k : es_cases) {
 			EngineOptions o = engine_opts(em.path, ExecMode::ExpertSplit, k.a, k.b);
@@ -2949,10 +3012,13 @@ void test_engine_metal_cpu_topologies()
 		/* prefill-decode: Metal prefills for the CPU and the CPU for Metal (overlapped pass, then chunked prefill) */
 		for (int dir = 0; dir < 2; dir++) {
 			EngineOptions o = engine_opts(em.path, ExecMode::PrefillDecode,
-						      dir == 0 ? GpuChoice::Metal : GpuChoice::Cpu,
-						      dir == 0 ? GpuChoice::Cpu : GpuChoice::Metal);
+						      dir == 0 ? kPrimaryGpu : kPartnerGpu,
+						      dir == 0 ? kPartnerGpu : kPrimaryGpu);
 			o.prefill_chunk = (dir == 0) ? 64u : 6u;
-			const std::string what = tag + (dir == 0 ? " / prefill-decode metal->cpu" : " / prefill-decode cpu->metal, chunked");
+			const std::string what = tag + " / prefill-decode " +
+						 device_name(dir == 0 ? kPrimaryGpu : kPartnerGpu) + "->" +
+						 device_name(dir == 0 ? kPartnerGpu : kPrimaryGpu) +
+						 (dir == 1 ? ", chunked" : "");
 			RunStats st;
 			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, kTol, what))
 				return;
@@ -2965,9 +3031,9 @@ void test_engine_metal_cpu_topologies()
 		if (V.cfg.mtp) {
 			struct MtpCase { GpuChoice target, draft; bool standalone; uint32_t chunk; };
 			const MtpCase mtp_cases[] = {
-				{GpuChoice::Metal, GpuChoice::Cpu, false, 64u},
-				{GpuChoice::Cpu, GpuChoice::Metal, true, 64u},
-				{GpuChoice::Metal, GpuChoice::Metal, false, 7u},
+				{kPrimaryGpu, kPartnerGpu, false, 64u},
+				{kPartnerGpu, kPrimaryGpu, true, 64u},
+				{kPrimaryGpu, kPrimaryGpu, false, 7u},
 			};
 			for (const MtpCase &k : mtp_cases) {
 				EngineOptions o = engine_opts(em.path, ExecMode::Speculative, k.target, k.draft);
@@ -2996,9 +3062,10 @@ void test_engine_metal_cpu_topologies()
 		g_fails++;
 		return;
 	}
-	std::printf("  [PASS] DualGpuEngine MLA Metal+CPU: single-metal / layer-split / expert-split / prefill-decode / native MTP == "
+	std::printf("  [PASS] DualGpuEngine MLA %s: %s / layer-split / expert-split / prefill-decode / native MTP == "
 		    "single-cpu (%zu checkpoints; MTP accepted %llu of %llu drafts)\n",
-		    variants.size(), static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+		    kPairLabel, kSingleLabel, variants.size(), static_cast<unsigned long long>(mtp_accepted),
+		    static_cast<unsigned long long>(mtp_drafted));
 }
 
 void test_engine_metal_cpu_batched_slots()
@@ -3025,10 +3092,10 @@ void test_engine_metal_cpu_batched_slots()
 
 	struct Case { const char *name; ExecMode mode; GpuChoice a, b; };
 	const Case cases[] = {
-		{"single-metal", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal},
-		{"layer-split metal->cpu", ExecMode::LayerSplit, GpuChoice::Metal, GpuChoice::Cpu},
-		{"expert-split metal+cpu", ExecMode::ExpertSplit, GpuChoice::Metal, GpuChoice::Cpu},
-		{"native MTP metal target", ExecMode::Speculative, GpuChoice::Metal, GpuChoice::Cpu},
+		{"single-gpu", kPrimarySingle, kPrimaryGpu, kPrimaryGpu},
+		{"layer-split", ExecMode::LayerSplit, kPrimaryGpu, kPartnerGpu},
+		{"expert-split", ExecMode::ExpertSplit, kPrimaryGpu, kPartnerGpu},
+		{"native MTP", ExecMode::Speculative, kPrimaryGpu, kPartnerGpu},
 	};
 	for (const Case &k : cases) {
 		EngineOptions o  = engine_opts(em.path, k.mode, k.a, k.b);
@@ -3050,7 +3117,7 @@ void test_engine_metal_cpu_batched_slots()
 			if (!same_generation(st[i], ref[i], 5e-3, std::string("batched ") + k.name + " slot " + std::to_string(i)))
 				return;
 	}
-	std::printf("  [PASS] DualGpuEngine MLA batched decode over 4 slots on Metal topologies == single-slot CpuRefBackend\n");
+	std::printf("  [PASS] DualGpuEngine MLA batched decode over 4 slots on %s topologies == single-slot CpuRefBackend\n", kPairLabel);
 }
 
 /* Every pooling mode of embed_sequence() on `o` is within tol * max(1, max|reference|) of the CPU engine's. */
@@ -3122,13 +3189,13 @@ void test_engine_metal_cpu_embeddings()
 
 	struct Case { const char *name; ExecMode mode; GpuChoice a, b; uint32_t split; uint32_t chunk; };
 	const Case cases[] = {
-		{"single-metal", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal, 1u, 64u},
-		{"single-metal, chunked prefill", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal, 1u, 6u},
-		{"layer-split metal->cpu", ExecMode::LayerSplit, GpuChoice::Metal, GpuChoice::Cpu, 1u, 64u},
-		{"layer-split cpu->metal (auto cut), chunked prefill", ExecMode::LayerSplit, GpuChoice::Cpu, GpuChoice::Metal, 0u, 6u},
-		{"expert-split metal+cpu", ExecMode::ExpertSplit, GpuChoice::Metal, GpuChoice::Cpu, 1u, 64u},
-		{"prefill-decode metal->cpu", ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Cpu, 1u, 64u},
-		{"native MTP metal target", ExecMode::Speculative, GpuChoice::Metal, GpuChoice::Cpu, 1u, 64u},
+		{"single-gpu", kPrimarySingle, kPrimaryGpu, kPrimaryGpu, 1u, 64u},
+		{"single-gpu, chunked prefill", kPrimarySingle, kPrimaryGpu, kPrimaryGpu, 1u, 6u},
+		{"layer-split primary->partner", ExecMode::LayerSplit, kPrimaryGpu, kPartnerGpu, 1u, 64u},
+		{"layer-split partner->primary (auto cut), chunked prefill", ExecMode::LayerSplit, kPartnerGpu, kPrimaryGpu, 0u, 6u},
+		{"expert-split primary+partner", ExecMode::ExpertSplit, kPrimaryGpu, kPartnerGpu, 1u, 64u},
+		{"prefill-decode primary->partner", ExecMode::PrefillDecode, kPrimaryGpu, kPartnerGpu, 1u, 64u},
+		{"native MTP primary target", ExecMode::Speculative, kPrimaryGpu, kPartnerGpu, 1u, 64u},
 	};
 	for (const Case &k : cases) {
 		EngineOptions o = engine_opts(em.path, k.mode, k.a, k.b);
@@ -3139,7 +3206,7 @@ void test_engine_metal_cpu_embeddings()
 		if (!embeddings_close_to_cpu(o, prompt, ref, 5e-3, k.name))
 			return;
 	}
-	std::printf("  [PASS] DualGpuEngine MLA embeddings: Metal topologies pool the CPU engine's final hidden states\n");
+	std::printf("  [PASS] DualGpuEngine MLA embeddings: %s topologies pool the CPU engine's final hidden states\n", kPairLabel);
 }
 
 void test_engine_metal_cpu_prefix_sharing()
@@ -3164,7 +3231,7 @@ void test_engine_metal_cpu_prefix_sharing()
 
 	/* Metal pins A's sealed latent blocks for B, with no host snapshot cache involved. */
 	{
-		EngineOptions o = engine_opts(em.path, ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal);
+		EngineOptions o = engine_opts(em.path, kPrimarySingle, kPrimaryGpu, kPrimaryGpu);
 		o.max_tokens    = 6u;
 		DualGpuEngine eng;
 		std::string err;
@@ -3182,7 +3249,7 @@ void test_engine_metal_cpu_prefix_sharing()
 
 	/* Metal target + CPU MTP drafter: B continues A's exact history from a host snapshot (latent KV, MTP cache, boundary hidden). */
 	{
-		EngineOptions o      = engine_opts(em.path, ExecMode::Speculative, GpuChoice::Metal, GpuChoice::Cpu);
+		EngineOptions o      = engine_opts(em.path, ExecMode::Speculative, kPrimaryGpu, kPartnerGpu);
 		o.draft_mode         = DraftMode::Mtp;
 		o.max_tokens         = 7u;
 		o.prefix_cache_slots = 4u;
@@ -3211,14 +3278,29 @@ void test_engine_metal_cpu_prefix_sharing()
 		    !same_generation(sb, ref_b2, 5e-3, "B restored from a snapshot"))
 			return;
 	}
-	std::printf("  [PASS] DualGpuEngine MLA prefix sharing: Metal CoW over latent blocks and host snapshots through native MTP\n");
+	std::printf("  [PASS] DualGpuEngine MLA prefix sharing: %s CoW over latent blocks and host snapshots through native MTP\n", kPrimaryName);
 }
 
 } /* namespace */
 
 int main()
 {
-	std::printf("=== test_engine_mla_metal ===\n");
+	std::printf("=== %s ===\n", kPrimarySuiteTag);
+#ifdef CINDER_LIVE_HIP_TEST
+	{
+		auto probe = create_primary_gpu_backend();
+		if (!probe) {
+			const char *req = std::getenv("CINDER_REQUIRE_HIP");
+			if (req && req[0] && std::strcmp(req, "0") != 0) {
+				std::fprintf(stderr, "[FAIL] CINDER_REQUIRE_HIP=1 set but no live R9700 HIP device is available\n");
+				return 1;
+			}
+			std::printf("[SKIP] No live R9700 HIP device available (set CINDER_REQUIRE_HIP=1 to fail).\n");
+			return 0;
+		}
+	}
+	@autoreleasepool {
+#else
 	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 	if (dev == nil) {
 		std::printf("No Metal device available; skipping.\n");
@@ -3244,6 +3326,7 @@ int main()
 		[g.queue release];
 	}
 	[dev release];
+#endif
 
 	test_metal_matches_cpu_variants();
 	test_batched_slots_are_isolated();
@@ -3257,10 +3340,13 @@ int main()
 	test_engine_metal_cpu_batched_slots();
 	test_engine_metal_cpu_prefix_sharing();
 	test_engine_metal_cpu_embeddings();
+#ifdef CINDER_LIVE_HIP_TEST
+	}
+#endif
 	if (g_fails) {
-		std::printf("test_engine_mla_metal: %d FAILED\n", g_fails);
+		std::printf("%s: %d FAILED\n", kPrimarySuiteTag, g_fails);
 		return 1;
 	}
-	std::printf("=== ALL test_engine_mla_metal PASSED ===\n");
+	std::printf("=== ALL %s PASSED ===\n", kPrimarySuiteTag);
 	return 0;
 }
