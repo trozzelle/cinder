@@ -115,6 +115,16 @@ TokenLogprob compute_token_logprob(const float *logits,
 			sum += std::exp(static_cast<double>(logits[i]) - max_logit);
 	}
 	const double log_norm = max_logit + std::log(sum);
+	double h_nats = 0.0;
+	for (uint32_t i = 0u; i < vocab_size; i++) {
+		if (!std::isfinite(logits[i]))
+			continue;
+		const double lp_i = static_cast<double>(logits[i]) - log_norm;
+		const double p_i  = std::exp(lp_i);
+		if (p_i > 0.0)
+			h_nats -= p_i * lp_i;
+	}
+	out.entropy = static_cast<float>(h_nats > 0.0 ? h_nats : 0.0);
 	auto logprob_of = [log_norm](float v) { return static_cast<float>(static_cast<double>(v) - log_norm); };
 
 	if (chosen_id >= 0 && static_cast<uint32_t>(chosen_id) < vocab_size &&

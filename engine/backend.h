@@ -26,6 +26,11 @@
 
 namespace cinder {
 
+namespace scope {
+struct ScopePlan;
+struct ScopeStepCapture;
+} /* namespace scope */
+
 enum class BackendKind : uint32_t {
 	Cpu   = 0,
 	Metal = 1,
@@ -686,6 +691,29 @@ public:
 	 * switching a HIP backend off destroys every graph it recorded and keeps its decode on the eager launches.
 	 */
 	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
+
+	/*
+	 * Optional mechanistic interpretability capture & intervention seams (cinder::scope).
+	 * Default implementations are zero-overhead no-ops / -ENOTSUP so backends without
+	 * scope instrumentation stay untouched.
+	 */
+	virtual void set_scope_context(const scope::ScopePlan * /*plan*/,
+				       scope::ScopeStepCapture * /*capture*/) {}
+	virtual void set_scope_context_batched(const scope::ScopePlan *const * /*plans*/,
+					       scope::ScopeStepCapture *const * /*captures*/,
+					       uint32_t /*n_items*/) {}
+	virtual int collapse_hc_hidden(const float * /*res_rows*/,
+				       uint32_t /*n_rows*/,
+				       float * /*d_model_out*/)
+	{
+		return -ENOTSUP;
+	}
+	virtual int project_hidden_to_logits(const float * /*d_model_rows*/,
+					     uint32_t /*n_rows*/,
+					     float * /*logits_out*/)
+	{
+		return -ENOTSUP;
+	}
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend();
