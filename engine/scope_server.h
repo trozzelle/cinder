@@ -37,6 +37,7 @@ struct ScopeStatusSnapshot {
 	uint64_t    active_requests = 0u;
 	bool        reasoning = false;
 	std::string thinking_format; /* "qwen", "deepseek", or empty for null */
+	bool        ready = true;
 };
 
 std::unordered_map<std::string, std::string> parse_query_params(std::string_view query);
@@ -90,7 +91,8 @@ public:
 	                                      const Tokenizer                                    &tok,
 	                                      GenerateRequest                                    &req,
 	                                      std::function<void(uint32_t)>                      &on_prefill,
-	                                      std::function<void(const ScopeTokenEvent &)>       &on_token);
+	                                      std::function<void(const ScopeTokenEvent &)>       &on_token,
+	                                      bool                                                peer_is_loopback = true);
 
 	void          shutdown();
 	ScopeLiveHub &hub() { return hub_; }

@@ -268,6 +268,11 @@ void ScopeServer::handle_http(int                        fd,
 		return;
 	}
 
+	if (!snap.ready) {
+		send_json_response(fd, 503, "Service Unavailable", make_detail_json("server not ready"));
+		return;
+	}
+
 	if (method == "GET" && path == "/scope/api/status") {
 		JsonValue root  = JsonValue::make_object();
 		root["engine"]  = JsonValue(std::string("cinder"));
@@ -302,6 +307,10 @@ void ScopeServer::handle_http(int                        fd,
 		bool        want_lens    = is_truthy_param(params, "lens");
 		bool        want_writes  = is_truthy_param(params, "writes");
 		uint64_t    sub_id       = hub_.subscribe(client_id, want_experts, want_lens, want_writes, fd);
+		if (sub_id == 0u) {
+			send_json_response(fd, 503, "Service Unavailable", make_detail_json("too many live scope subscribers"));
+			return;
+		}
 		hub_.serve_sse_loop(sub_id, stop_requested);
 		return;
 	}
@@ -327,8 +336,11 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
     const Tokenizer                                    &tok,
     GenerateRequest                                    &req,
     std::function<void(uint32_t)>                      &on_prefill,
-    std::function<void(const ScopeTokenEvent &)>       &on_token)
+    std::function<void(const ScopeTokenEvent &)>       &on_token,
+    bool                                                peer_is_loopback)
 {
+	if (!peer_is_loopback)
+		return RequestHookGuard{};
 	ScopeRequestHeaders hdrs = parse_scope_headers(headers);
 	if (!hdrs.trace)
 		return RequestHookGuard{};

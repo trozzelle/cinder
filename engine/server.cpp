@@ -2019,12 +2019,16 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 	if (req.path.rfind("/scope/", 0u) == 0u) {
+		const Phase p = phase_.load(std::memory_order_acquire);
 		scope::ScopeStatusSnapshot snap;
+		snap.ready           = (p == Phase::Ready);
 		snap.model_name      = model_alias_;
 		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
-		snap.reasoning       = reasoning_enabled_for_model();
-		if (snap.reasoning)
-			snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
+		if (snap.ready) {
+			snap.reasoning = reasoning_enabled_for_model();
+			if (snap.reasoning)
+				snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
+		}
 		if (scope_server_)
 			scope_server_->handle_http(fd, req.method, req.path, req.query, req.body, snap, stop_requested_);
 		return;
@@ -2578,7 +2582,8 @@ void CinderServer::handle_chat_completions(int fd,
 	job->req.constraint  = constraint;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token)
+						  job->req, job->on_scope_prefill, job->on_scope_token,
+						  scope::is_loopback_peer(fd))
 	    : scope::ScopeServer::RequestHookGuard{};
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
@@ -2862,7 +2867,8 @@ void CinderServer::handle_completions(int fd,
 	job->req.cancel_flag = &job->cancel_flag;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token)
+						  job->req, job->on_scope_prefill, job->on_scope_token,
+						  scope::is_loopback_peer(fd))
 	    : scope::ScopeServer::RequestHookGuard{};
 
 	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
@@ -3033,7 +3039,8 @@ void CinderServer::handle_anthropic_messages(int fd,
 	const std::shared_ptr<PendingJob> job = prep.job;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token)
+						  job->req, job->on_scope_prefill, job->on_scope_token,
+						  scope::is_loopback_peer(fd))
 	    : scope::ScopeServer::RequestHookGuard{};
 
 	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
@@ -3155,7 +3162,8 @@ void CinderServer::handle_responses(int fd,
 	}
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  prep.job->req, prep.job->on_scope_prefill, prep.job->on_scope_token)
+						  prep.job->req, prep.job->on_scope_prefill, prep.job->on_scope_token,
+						  scope::is_loopback_peer(fd))
 	    : scope::ScopeServer::RequestHookGuard{};
 	const std::shared_ptr<PendingJob> job = prep.job;
 

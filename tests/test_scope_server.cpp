@@ -327,10 +327,55 @@ static void test_server_integration()
 	fs::remove(gguf_path);
 }
 
+static void test_non_loopback_trace_and_not_ready()
+{
+	ScopeServer ss(15000u);
+	Tokenizer   tok;
+
+	/* 1. Non-loopback peer must not attach request hooks even with X-Scope-Trace: on. */
+	{
+		std::unordered_map<std::string, std::string> hdrs{{"x-scope-trace", "on"}, {"x-scope-client", "c1"}};
+		GenerateRequest                              req;
+		std::function<void(uint32_t)>                on_prefill;
+		std::function<void(const ScopeTokenEvent &)> on_token;
+		auto guard = ss.attach_request_hooks(hdrs, "m", tok, req, on_prefill, on_token, /*peer_is_loopback=*/false);
+		assert(!guard.active());
+		assert(!req.scope_plan);
+		assert(!on_prefill);
+		assert(!on_token);
+	}
+
+	/* 2. Loopback /scope/ request when snap.ready == false returns 503 Service Unavailable. */
+	{
+		int fds[2]{-1, -1};
+		assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+		ScopeStatusSnapshot snap;
+		snap.ready      = false;
+		snap.model_name = "m";
+		std::atomic<bool> stop{false};
+		ss.handle_http(fds[0], "GET", "/scope/api/status", "", "", snap, stop);
+		::close(fds[0]);
+
+		std::string resp;
+		char        buf[1024];
+		for (;;) {
+			ssize_t n = ::recv(fds[1], buf, sizeof(buf), 0);
+			if (n <= 0)
+				break;
+			resp.append(buf, static_cast<size_t>(n));
+		}
+		::close(fds[1]);
+		assert(resp.find("503 Service Unavailable") != std::string::npos);
+		assert(resp.find("server not ready") != std::string::npos);
+	}
+	ss.shutdown();
+}
+
 int main()
 {
 	test_helpers();
 	test_server_integration();
+	test_non_loopback_trace_and_not_ready();
 	std::printf("test_scope_server: PASS\n");
 	return 0;
 }

@@ -165,6 +165,8 @@ uint64_t ScopeLiveHub::subscribe(const std::string &client_id,
 	sub->fd           = fd;
 
 	std::lock_guard<std::mutex> lk(mu_);
+	if (subscribers_.size() >= kMaxSubscribers)
+		return 0u;
 	uint64_t                    id = next_sub_id_++;
 	sub->id                        = id;
 	if (stop_requested_.load(std::memory_order_acquire))
@@ -189,7 +191,9 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		return;
 	}
 
-	const auto wait_dur = std::chrono::milliseconds(heartbeat_ms_);
+	const auto hb_dur   = std::chrono::milliseconds(heartbeat_ms_);
+	const auto poll_dur = std::chrono::milliseconds(std::min<uint32_t>(heartbeat_ms_, 250u));
+	auto       last_activity = std::chrono::steady_clock::now();
 	while (!stop_requested_.load(std::memory_order_acquire) && !server_stop.load(std::memory_order_acquire)) {
 		std::deque<PendingFrame> batch;
 		bool                     timed_out = false;
@@ -197,7 +201,7 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		{
 			std::unique_lock<std::mutex> lk(sub->mu);
 			if (sub->queue.empty() && !sub->closed) {
-				sub->cv.wait_for(lk, wait_dur, [&] {
+				sub->cv.wait_for(lk, poll_dur, [&] {
 					return !sub->queue.empty() || sub->closed ||
 					       stop_requested_.load(std::memory_order_acquire) ||
 					       server_stop.load(std::memory_order_acquire);
@@ -217,8 +221,12 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 			break;
 
 		if (timed_out) {
-			if (!send_sse_chunk(sub->fd, ": ping\n\n"))
-				break;
+			const auto now = std::chrono::steady_clock::now();
+			if (now - last_activity >= hb_dur) {
+				if (!send_sse_chunk(sub->fd, ": ping\n\n"))
+					break;
+				last_activity = now;
+			}
 			continue;
 		}
 
@@ -232,6 +240,7 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		}
 		if (!send_ok)
 			break;
+		last_activity = std::chrono::steady_clock::now();
 	}
 
 	/* Best-effort terminal chunk if socket is still writable. */

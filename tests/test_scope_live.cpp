@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <string>
 #include <sys/socket.h>
@@ -164,11 +165,58 @@ static void test_hub_backpressure()
 	::close(fds[1]);
 }
 
+static void test_subscriber_cap()
+{
+	ScopeLiveHub hub(15000u);
+	std::vector<uint64_t> ids;
+	for (size_t i = 0u; i < ScopeLiveHub::kMaxSubscribers; ++i) {
+		uint64_t id = hub.subscribe("c", false, false, false, -1);
+		assert(id != 0u);
+		ids.push_back(id);
+	}
+	assert(hub.active_subscriber_count() == ScopeLiveHub::kMaxSubscribers);
+	assert(hub.subscribe("c", false, false, false, -1) == 0u);
+
+	hub.unsubscribe(ids.back());
+	ids.pop_back();
+	uint64_t id2 = hub.subscribe("c", false, false, false, -1);
+	assert(id2 != 0u);
+	hub.shutdown();
+}
+
+static void test_fast_disconnect()
+{
+	ScopeLiveHub      hub(15000u);
+	std::atomic<bool> stop{false};
+	int               fds[2]{-1, -1};
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+	uint64_t sub_id = hub.subscribe("fast-dc", false, false, false, fds[0]);
+	assert(sub_id != 0u);
+
+	std::thread t([&] { hub.serve_sse_loop(sub_id, stop); });
+	/* Wait for SSE headers so we know serve_sse_loop is in its poll loop. */
+	std::string hdrs = read_nonblocking_until(fds[1], "text/event-stream");
+	assert(hdrs.find("text/event-stream") != std::string::npos);
+
+	const auto t0 = std::chrono::steady_clock::now();
+	::close(fds[1]);
+	t.join();
+	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+	    std::chrono::steady_clock::now() - t0);
+	assert(elapsed.count() < 1000);
+	assert(hub.active_subscriber_count() == 0u);
+	::close(fds[0]);
+}
+
 int main()
 {
+	std::signal(SIGPIPE, SIG_IGN);
 	test_formatters();
 	test_hub_fanout_and_isolation();
 	test_hub_backpressure();
+	test_subscriber_cap();
+	test_fast_disconnect();
 	std::printf("test_scope_live: PASS\n");
 	return 0;
 }

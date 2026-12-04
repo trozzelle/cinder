@@ -34,6 +34,7 @@ std::string format_end_event(const std::string &rid, uint32_t n_tokens, const st
 class ScopeLiveHub {
 public:
 	static constexpr size_t kMaxPendingFrames = 512u;
+	static constexpr size_t kMaxSubscribers   = 16u;
 
 	explicit ScopeLiveHub(uint32_t heartbeat_ms = 15000u);
 	~ScopeLiveHub();
