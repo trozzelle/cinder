@@ -85,7 +85,7 @@ std::unique_ptr<ComputeBackend> create_primary_gpu_backend()
 {
 #ifdef CINDER_LIVE_HIP_TEST
 	return create_hip_backend(test_env_or("CINDER_HIP_LIB", ""),
-				  test_env_or("CINDER_HSACO", "build/engine/r9700_ops.hsaco"));
+				  test_env_or("CINDER_HSACO", ""));
 #else
 	return create_metal_backend(nullptr);
 #endif
@@ -2111,7 +2111,7 @@ bool make_rig(const std::string &path, Dev dev, MatmulPath mp, Rig &r, uint32_t 
 	if (rc == 0)
 		rc = r.be->alloc_state_slots(max_seq, slots);
 	if (rc != 0) {
-		std::fprintf(stderr, "[FAIL] %s rig for '%s': %d\n", dev == Dev::Metal ? "Metal" : "CPU", path.c_str(), rc);
+		std::fprintf(stderr, "[FAIL] %s rig for '%s': %d\n", dev == Dev::Metal ? kPrimaryName : "CPU", path.c_str(), rc);
 		g_fails++;
 		return false;
 	}
@@ -2985,7 +2985,7 @@ EngineOptions engine_opts(const std::string &path, ExecMode mode, GpuChoice a = 
 	o.dump_logits   = true;
 #ifdef CINDER_LIVE_HIP_TEST
 	o.hip_lib_path  = test_env_or("CINDER_HIP_LIB", "");
-	o.hsaco_path    = test_env_or("CINDER_HSACO", "build/engine/r9700_ops.hsaco");
+	o.hsaco_path    = test_env_or("CINDER_HSACO", "");
 #endif
 	return o;
 }
@@ -3204,7 +3204,7 @@ void test_engine_metal_cpu_topologies()
 			const LsCase cases[] = {
 				{kPrimaryGpu, kPartnerGpu, 2u, true, 64u},
 				{kPartnerGpu, kPrimaryGpu, 0u, true, 64u},
-				{kPrimaryGpu, kPrimaryGpu, 2u, false, 64u},
+				{kPrimaryGpu, kPartnerGpu, 2u, false, 64u},
 				{kPrimaryGpu, kPartnerGpu, 2u, true, 7u},
 			};
 			for (const LsCase &k : cases) {
@@ -3227,7 +3227,7 @@ void test_engine_metal_cpu_topologies()
 			const EsCase cases[] = {
 				{kPrimaryGpu, kPartnerGpu, 0.375f, true},
 				{kPartnerGpu, kPrimaryGpu, 0.0f, true},
-				{kPrimaryGpu, kPrimaryGpu, 0.375f, false},
+				{kPrimaryGpu, kPartnerGpu, 0.375f, false},
 			};
 			for (const EsCase &k : cases) {
 				EngineOptions o = engine_opts(em.path, ExecMode::ExpertSplit, k.a, k.b);
@@ -3295,8 +3295,8 @@ void test_engine_metal_cpu_topologies()
 	}
 	if (!(mtp_accepted > 0u && mtp_accepted < mtp_drafted)) {
 		std::fprintf(stderr,
-			     "[FAIL] Glm5Next Metal MTP runs must both accept and reject drafts, got %llu of %llu\n",
-			     static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+			     "[FAIL] Glm5Next %s MTP runs must both accept and reject drafts, got %llu of %llu\n",
+			     kPairLabel, static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
 		g_fails++;
 		return;
 	}
@@ -3551,6 +3551,14 @@ int main()
 			std::printf("[SKIP] No live R9700 HIP device available (set CINDER_REQUIRE_HIP=1 to fail).\n");
 			return 0;
 		}
+	}
+	{
+		id<MTLDevice> mdev = MTLCreateSystemDefaultDevice();
+		if (mdev == nil) {
+			std::fprintf(stderr, "[FAIL] No Metal device available for HIP+Metal dual-GPU suite\n");
+			return 1;
+		}
+		[mdev release];
 	}
 	@autoreleasepool {
 #else

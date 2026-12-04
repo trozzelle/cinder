@@ -992,9 +992,9 @@ test-engine-mla-metal: build/test_engine_mla_metal
 	./build/test_engine_mla_metal
 test-engine-glm5-metal: build/test_engine_glm5_metal
 	./build/test_engine_glm5_metal
-test-engine-mla-hip: build/test_engine_mla_hip
+test-engine-mla-hip: build/test_engine_mla_hip build/engine/r9700_ops.hsaco
 	./build/test_engine_mla_hip
-test-engine-glm5-hip: build/test_engine_glm5_hip
+test-engine-glm5-hip: build/test_engine_glm5_hip build/engine/r9700_ops.hsaco
 	./build/test_engine_glm5_hip
 test-engine-moe-grouping: build/test_engine_moe_grouping
 	./build/test_engine_moe_grouping

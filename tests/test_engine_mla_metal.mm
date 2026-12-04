@@ -82,7 +82,7 @@ std::unique_ptr<ComputeBackend> create_primary_gpu_backend()
 {
 #ifdef CINDER_LIVE_HIP_TEST
 	return create_hip_backend(test_env_or("CINDER_HIP_LIB", ""),
-				  test_env_or("CINDER_HSACO", "build/engine/r9700_ops.hsaco"));
+				  test_env_or("CINDER_HSACO", ""));
 #else
 	return create_metal_backend(nullptr);
 #endif
@@ -1903,7 +1903,7 @@ Open open_rig(const std::string &path, Rig &r, bool metal, MatmulPath mp, const 
 		return Open::Skip;
 	const int rc = r.be->load_model(*r.store, r.cfg, 0u, mtp_only ? 0u : r.cfg.n_layers, embed, head, slice);
 	if (rc != 0) {
-		std::fprintf(stderr, "[FAIL] %s load_model('%s') -> %d\n", metal ? "MetalBackend" : "CpuRefBackend", path.c_str(), rc);
+		std::fprintf(stderr, "[FAIL] %s load_model('%s') -> %d\n", metal ? kPrimaryBackendName : "CpuRefBackend", path.c_str(), rc);
 		g_fails++;
 		return Open::Fail;
 	}
@@ -2747,7 +2747,7 @@ EngineOptions engine_opts(const std::string &path, ExecMode mode, GpuChoice a = 
 	o.matmul_path        = MatmulPath::Scalar;
 #ifdef CINDER_LIVE_HIP_TEST
 	o.hip_lib_path       = test_env_or("CINDER_HIP_LIB", "");
-	o.hsaco_path         = test_env_or("CINDER_HSACO", "build/engine/r9700_ops.hsaco");
+	o.hsaco_path         = test_env_or("CINDER_HSACO", "");
 #endif
 	return o;
 }
@@ -2973,7 +2973,7 @@ void test_engine_metal_cpu_topologies()
 		const LsCase ls_cases[] = {
 			{kPrimaryGpu, kPartnerGpu, 1u, true},
 			{kPartnerGpu, kPrimaryGpu, 0u, true},
-			{kPrimaryGpu, GpuChoice::Cpu, 1u, false},
+			{kPrimaryGpu, kPartnerGpu, 1u, false},
 		};
 		for (const LsCase &k : ls_cases) {
 			EngineOptions o = engine_opts(em.path, ExecMode::LayerSplit, k.a, k.b);
@@ -2992,7 +2992,7 @@ void test_engine_metal_cpu_topologies()
 		const EsCase es_cases[] = {
 			{kPrimaryGpu, kPartnerGpu, 0.375f, true},
 			{kPartnerGpu, kPrimaryGpu, 0.0f, true},
-			{kPrimaryGpu, GpuChoice::Cpu, 0.375f, false},
+			{kPrimaryGpu, kPartnerGpu, 0.375f, false},
 		};
 		for (const EsCase &k : es_cases) {
 			EngineOptions o = engine_opts(em.path, ExecMode::ExpertSplit, k.a, k.b);
@@ -3298,6 +3298,14 @@ int main()
 			std::printf("[SKIP] No live R9700 HIP device available (set CINDER_REQUIRE_HIP=1 to fail).\n");
 			return 0;
 		}
+	}
+	{
+		id<MTLDevice> mdev = MTLCreateSystemDefaultDevice();
+		if (mdev == nil) {
+			std::fprintf(stderr, "[FAIL] No Metal device available for HIP+Metal dual-GPU suite\n");
+			return 1;
+		}
+		[mdev release];
 	}
 	@autoreleasepool {
 #else
