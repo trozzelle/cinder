@@ -252,6 +252,7 @@ bool is_mlx_repo_file(const std::string &path)
 	    lc == "generation_config.json" ||
 	    lc == "quantize_config.json" ||
 	    lc == "hf_quant_config.json" ||
+	    lc == "quantization_config.json" ||
 	    lc == "model.safetensors.index.json" ||
 	    lc == "vocab.json" ||
 	    lc == "merges.txt" ||
@@ -1025,20 +1026,41 @@ std::string label_for_quant_token(const std::string &raw)
 	return "";
 }
 
-/* Label for a quantization block ({quant_method, quant_algo}); modelopt defers to its algo. */
+/* Label for a quantization block: quant_algo (top-level or nested under "quantization", the
+ * ModelOpt layout) wins, then quant_method. Empty when neither names a known format. */
 std::string label_for_quant_block(const JsonValue &q)
 {
-	const std::string *algo   = json_string_field(q, "quant_algo");
-	const std::string *method = json_string_field(q, "quant_method");
+	if (!q.is_object())
+		return "";
+	const std::string *algo = json_string_field(q, "quant_algo");
+	if (!algo) {
+		if (const JsonValue *sub = q.find("quantization"); sub && sub->is_object())
+			algo = json_string_field(*sub, "quant_algo");
+	}
 	if (algo) {
 		std::string l = label_for_quant_token(*algo);
 		if (!l.empty())
 			return l;
 	}
-	if (method) {
+	if (const std::string *method = json_string_field(q, "quant_method")) {
 		std::string l = label_for_quant_token(*method);
 		if (!l.empty())
 			return l;
+	}
+	return "";
+}
+
+/* Same lookup order as the engine's safetensors quant probe: root "quantization" /
+ * "quantization_config", skipping blocks that name no known format (e.g. only
+ * modules_to_not_convert, or MLX group_size/bits). */
+std::string label_for_config_object(const JsonValue &obj)
+{
+	for (const char *key : {"quantization", "quantization_config"}) {
+		if (const JsonValue *q = obj.find(key); q && q->is_object()) {
+			std::string l = label_for_quant_block(*q);
+			if (!l.empty())
+				return l;
+		}
 	}
 	return "";
 }
@@ -1051,23 +1073,34 @@ std::string detect_cached_model_format(const std::string &model_dir,
 	if (manifest_format == "gguf")
 		return "GGUF";
 
-	/* ModelOpt export: hf_quant_config.json {"quantization": {"quant_algo": "NVFP4" | "FP8" | ...}}. */
-	JsonValue hfq;
-	if (read_small_json_object(model_dir + "/hf_quant_config.json", hfq)) {
-		if (const JsonValue *q = hfq.find("quantization"); q && q->is_object()) {
-			std::string l = label_for_quant_block(*q);
+	JsonValue cfg;
+	if (read_small_json_object(model_dir + "/config.json", cfg)) {
+		std::string l = label_for_config_object(cfg);
+		if (!l.empty())
+			return l;
+		if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object()) {
+			l = label_for_config_object(*tc);
 			if (!l.empty())
 				return l;
 		}
 	}
 
-	JsonValue cfg;
-	if (read_small_json_object(model_dir + "/config.json", cfg)) {
-		if (const JsonValue *q = cfg.find("quantization_config"); q && q->is_object()) {
-			std::string l = label_for_quant_block(*q);
-			if (!l.empty())
-				return l;
-		}
+	/* Standalone quantization_config.json (ExLlamaV3 / ModelOpt checkpoints). */
+	JsonValue qcfg;
+	if (read_small_json_object(model_dir + "/quantization_config.json", qcfg)) {
+		std::string l = label_for_quant_block(qcfg);
+		if (l.empty())
+			l = label_for_config_object(qcfg);
+		if (!l.empty())
+			return l;
+	}
+
+	/* ModelOpt export: {"quantization": {"quant_algo": "NVFP4" | "FP8" | ...}}. */
+	JsonValue hfq;
+	if (read_small_json_object(model_dir + "/hf_quant_config.json", hfq)) {
+		std::string l = label_for_quant_block(hfq);
+		if (!l.empty())
+			return l;
 	}
 	return "MLX";
 }

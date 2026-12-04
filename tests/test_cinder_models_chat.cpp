@@ -659,6 +659,23 @@ void test_pull_selects_hf_quant_config_and_detects_weight_format()
 	assert(has_quant_cfg);
 	assert(files.size() == 6u);
 
+	/* Standalone quantization_config.json (ExLlamaV3 / ModelOpt) is selected at top level only. */
+	std::vector<HfTreeEntry> qcfg_tree = {
+		{"config.json", "file", 1200, ""},
+		{"quantization_config.json", "file", 200, ""},
+		{"nested/quantization_config.json", "file", 200, ""},
+		{"model.safetensors", "file", 200000, "sha1"},
+	};
+	assert(select_hf_download_files(qcfg_tree, "", fmt, files, choices, &err) == 0);
+	assert(fmt == "mlx");
+	assert(files.size() == 3u);
+	bool has_qcfg = false;
+	for (const auto &f : files) {
+		assert(f.path != "nested/quantization_config.json");
+		has_qcfg = has_qcfg || f.path == "quantization_config.json";
+	}
+	assert(has_qcfg);
+
 	/* Weight-format detection from config.json + hf_quant_config.json. */
 	const std::string tmp = make_temp_dir("fmt");
 	auto make_model = [&](const char *name, const char *cfg, const char *hfq) {
@@ -690,6 +707,36 @@ void test_pull_selects_hf_quant_config_and_detects_weight_format()
 	const std::string d_mlx = make_model("mlx", R"({"quantization":{"group_size":64,"bits":4}})", nullptr);
 	const std::string d_plain = make_model("plain", R"({"model_type":"qwen3"})", nullptr);
 	const std::string d_badjson = make_model("badjson", "{not json", "also not json");
+
+	/* Standalone quantization_config.json: top-level method, nested ModelOpt algo, and
+	 * a config.json that carries no quantization info. */
+	const std::string d_qcfg_exl3 = make_model("qcfgexl3", R"({"model_type":"llama"})", nullptr);
+	write_file_str(d_qcfg_exl3 + "/quantization_config.json", R"({"quant_method":"exl3","bits":4.0})");
+	const std::string d_qcfg_mo = make_model("qcfgmo", R"({"model_type":"llama"})", nullptr);
+	write_file_str(d_qcfg_mo + "/quantization_config.json",
+		       R"({"quant_method":"modelopt","quantization":{"quant_algo":"NVFP4"}})");
+	const std::string d_qcfg_wrapped = make_model("qcfgwrap", R"({"model_type":"llama"})", nullptr);
+	write_file_str(d_qcfg_wrapped + "/quantization_config.json",
+		       R"({"quantization_config":{"quant_method":"mxfp4"}})");
+	/* text_config.quantization_config, even when root quantization_config names no format. */
+	const std::string d_text_cfg = make_model("textcfg",
+		R"({"quantization_config":{"modules_to_not_convert":["lm_head"]},)"
+		R"("text_config":{"quantization_config":{"quant_method":"fp8"}}})", nullptr);
+	const std::string d_text_cfg_q = make_model("textcfgq",
+		R"({"text_config":{"quantization":{"quant_method":"nvfp4"}}})", nullptr);
+	/* Root "quantization" with quant_method; MLX-style group_size/bits stays MLX. */
+	const std::string d_root_quant = make_model("rootquant",
+		R"({"quantization":{"quant_method":"mxfp4","group_size":32}})", nullptr);
+	/* ModelOpt nested quantization.quant_algo inside config.json's quantization_config. */
+	const std::string d_nested_algo = make_model("nestedalgo",
+		R"({"quantization_config":{"quant_method":"modelopt","quantization":{"quant_algo":"FP8"}}})", nullptr);
+	assert(detect_cached_model_format(d_qcfg_exl3, "mlx") == "EXL3");
+	assert(detect_cached_model_format(d_qcfg_mo, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_qcfg_wrapped, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_text_cfg, "mlx") == "FP8");
+	assert(detect_cached_model_format(d_text_cfg_q, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_root_quant, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_nested_algo, "mlx") == "FP8");
 
 	assert(detect_cached_model_format(d_nvfp4, "mlx") == "FP4");
 	assert(detect_cached_model_format(d_modelopt_fp8, "mlx") == "FP8");
