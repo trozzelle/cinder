@@ -123,6 +123,104 @@ int resolve_mhc_block(const ModelStore &store,
 	return 0;
 }
 
+/*
+ * DeepSeek-family Multi-head Latent Attention projections. Queries are LoRA-factored
+ * (q_a -> q_a_norm -> q_b) when cfg.mla.q_lora_rank > 0, else a direct q projection; keys and
+ * values come from kv_a ([kv_lora_rank | rope] rows) expanded per head by kv_b, which current
+ * GGUFs may ship pre-split per head as k_b / v_b (3D tensors, one slice per head).
+ */
+int resolve_mla_attention(const ModelStore &store,
+			  const ModelConfig &cfg,
+			  const std::string &pfx,
+			  MlaAttnWeightManifest &out)
+{
+	out = MlaAttnWeightManifest{};
+	const MlaParams &m = cfg.mla;
+	if (cfg.n_heads == 0u || m.kv_lora_rank == 0u || m.qk_nope_head_dim == 0u || m.v_head_dim == 0u)
+		return -EINVAL;
+
+	const uint64_t heads   = cfg.n_heads;
+	const uint64_t q_dim   = heads * m.qk_head_dim();
+	const uint64_t kv_rows = m.kv_row_elems();
+	const uint64_t kvb_out = heads * (static_cast<uint64_t>(m.qk_nope_head_dim) + m.v_head_dim);
+	const uint64_t o_in    = heads * m.v_head_dim;
+
+	out.has_q_lora = (m.q_lora_rank > 0u);
+	if (out.has_q_lora) {
+		const TensorView *qa  = store.find_tensor(pfx + "attn_q_a.weight");
+		const TensorView *qan = store.find_tensor(pfx + "attn_q_a_norm.weight");
+		const TensorView *qb  = store.find_tensor(pfx + "attn_q_b.weight");
+		if (!qa || !qan || !qb)
+			return -ENOENT;
+		if (validate_weight_matrix(qa, cfg.d_model, m.q_lora_rank) != 0 ||
+		    validate_f32_vector_tensor(qan, m.q_lora_rank) != 0 ||
+		    validate_weight_matrix(qb, m.q_lora_rank, q_dim) != 0)
+			return -EINVAL;
+		out.q_a      = qa;
+		out.q_a_norm = qan;
+		out.q_b      = qb;
+		if (const TensorView *b = store.find_tensor(pfx + "attn_q_a.bias")) {
+			if (validate_f32_vector_tensor(b, m.q_lora_rank) != 0)
+				return -EINVAL;
+			out.q_a_bias = b;
+		}
+	} else {
+		const TensorView *wq = store.find_tensor(pfx + "attn_q.weight");
+		if (!wq)
+			return -ENOENT;
+		if (validate_weight_matrix(wq, cfg.d_model, q_dim) != 0)
+			return -EINVAL;
+		out.q = wq;
+		if (const TensorView *b = store.find_tensor(pfx + "attn_q.bias")) {
+			if (validate_f32_vector_tensor(b, q_dim) != 0)
+				return -EINVAL;
+			out.q_bias = b;
+		}
+	}
+
+	const TensorView *kva  = store.find_tensor(pfx + "attn_kv_a_mqa.weight");
+	const TensorView *kvan = store.find_tensor(pfx + "attn_kv_a_norm.weight");
+	const TensorView *kvb  = store.find_tensor(pfx + "attn_kv_b.weight");
+	const TensorView *kb   = store.find_tensor(pfx + "attn_k_b.weight");
+	const TensorView *vb   = store.find_tensor(pfx + "attn_v_b.weight");
+	const TensorView *wo   = store.find_tensor(pfx + "attn_output.weight");
+	if (!kva || !kvan || !wo || (!kvb && (!kb || !vb)))
+		return -ENOENT;
+
+	if (validate_weight_matrix(kva, cfg.d_model, kv_rows) != 0 ||
+	    validate_f32_vector_tensor(kvan, m.kv_lora_rank) != 0 ||
+	    validate_weight_matrix(wo, o_in, cfg.d_model) != 0)
+		return -EINVAL;
+	if (kvb) {
+		if (validate_weight_matrix(kvb, m.kv_lora_rank, kvb_out) != 0)
+			return -EINVAL;
+		out.kv_b = kvb;
+	} else {
+		if (validate_weight_expert(kb, m.qk_nope_head_dim, m.kv_lora_rank, heads) != 0 ||
+		    validate_weight_expert(vb, m.kv_lora_rank, m.v_head_dim, heads) != 0)
+			return -EINVAL;
+		out.split_kv_b = true;
+		out.k_b        = kb;
+		out.v_b        = vb;
+	}
+	out.kv_a      = kva;
+	out.kv_a_norm = kvan;
+	out.output    = wo;
+
+	if (const TensorView *b = store.find_tensor(pfx + "attn_kv_a_mqa.bias")) {
+		if (validate_f32_vector_tensor(b, kv_rows) != 0)
+			return -EINVAL;
+		out.kv_a_bias = b;
+	}
+	if (const TensorView *b = store.find_tensor(pfx + "attn_output.bias")) {
+		if (validate_f32_vector_tensor(b, cfg.d_model) != 0)
+			return -EINVAL;
+		out.output_bias = b;
+	}
+	out.present = true;
+	return 0;
+}
+
 int resolve_moe_weights(const ModelStore &store,
 			const ModelConfig &cfg,
 			const std::string &pfx,
@@ -148,6 +246,17 @@ int resolve_moe_weights(const ModelStore &store,
 		if (validate_weight_matrix(router, cfg.d_model, cfg.n_experts) != 0)
 			return -EINVAL;
 		out.router = router;
+	}
+
+	/* DeepSeek noaux_tc: per-expert score correction added to the routing scores of the selection only. */
+	if (!experts_only && cfg.is_deepseek_mla()) {
+		if (const TensorView *rb = store.find_tensor(pfx + "exp_probs_b.bias")) {
+			if (validate_f32_vector_tensor(rb, cfg.n_experts) != 0)
+				return -EINVAL;
+			out.router_bias = rb;
+		} else if (cfg.has_router_bias) {
+			return -ENOENT;
+		}
 	}
 
 	const TensorView *gu_exps = store.find_tensor(pfx + "ffn_gate_up_exps.weight");
@@ -225,6 +334,8 @@ int resolve_moe_weights(const ModelStore &store,
 			/* Partial shared-expert tensors or config-promised shared expert missing */
 			if (sg || su || sgu || sd)
 				return -ENOENT;
+			if (cfg.is_deepseek_mla() && cfg.has_shared_expert)
+				return -ENOENT;
 		}
 	}
 
@@ -250,6 +361,11 @@ int resolve_layer_weights(const ModelStore &store,
 	if (experts_only) {
 		if (!cfg.is_moe())
 			return -EINVAL;
+		/* Leading dense layers (first_k_dense_replace) hold no experts for a worker to serve. */
+		if (cfg.is_deepseek_mla() && !store.find_tensor(pfx + "ffn_gate_inp.weight") &&
+		    store.find_tensor(pfx + "ffn_gate.weight")) {
+			return 0;
+		}
 		return resolve_moe_weights(store, cfg, pfx, true, exp_start, exp_end,
 					   lw.moe, manifest);
 	}
@@ -372,7 +488,13 @@ int resolve_layer_weights(const ModelStore &store,
 	}
 
 	/* Attention vs LinearAttention (Gated DeltaNet) */
-	if (lw.kind == LayerKind::FullAttention) {
+	if (cfg.is_deepseek_mla()) {
+		manifest.has_any_full = true;
+		manifest.has_any_mla  = true;
+		const int mrc = resolve_mla_attention(store, cfg, pfx, lw.mla_attn);
+		if (mrc != 0)
+			return mrc;
+	} else if (lw.kind == LayerKind::FullAttention) {
 		manifest.has_any_full = true;
 		if (cfg.n_heads == 0u || cfg.n_kv_heads == 0u || cfg.head_dim == 0u)
 			return -EINVAL;
@@ -643,9 +765,9 @@ int resolve_mtp_block(const ModelStore &store,
 		}
 	}
 
-	const std::string layer_pfx = (store.find_tensor(blk_pfx + "attn_q.weight") != nullptr)
-					      ? blk_pfx
-					      : std::string("nextn.");
+	const bool blk_has_attn = store.find_tensor(blk_pfx + "attn_q.weight") != nullptr ||
+				  store.find_tensor(blk_pfx + "attn_kv_a_mqa.weight") != nullptr;
+	const std::string layer_pfx = blk_has_attn ? blk_pfx : std::string("nextn.");
 	int rc = resolve_layer_weights(store, cfg, cfg.mtp_layer_idx(), layer_pfx,
 				       /*is_mtp_layer=*/true, /*experts_only=*/false,
 				       0u, cfg.n_experts, mtp.layer, manifest);

@@ -88,6 +88,7 @@ const char *arch_fallback_name(const ModelConfig &cfg)
 	case ArchKind::Qwen35Moe: return "qwen35moe";
 	case ArchKind::Qwen4Exp:  return "qwen4exp";
 	case ArchKind::Inkling2Loop: return "inkling2_loop";
+	case ArchKind::DeepSeekMla: return "deepseek2";
 	}
 	return "unknown";
 }

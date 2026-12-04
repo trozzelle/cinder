@@ -13,16 +13,21 @@
 
 namespace cinder {
 
+/*
+ * V is optional: a latent (MLA) cache has batch.v_row_bytes == 0 and no V pool, so only the
+ * [c_kv | k_pe] rows of the K pool move.
+ */
 void transfer_kv_range_direct(const StateTransferBatch &batch,
 			      const StateTransferOp &op,
 			      uint8_t *k_pool_base,
 			      uint8_t *v_pool_base)
 {
-	if (op.n_tokens == 0u || !k_pool_base || !v_pool_base || !op.host_k || !op.host_v)
+	const size_t v_rb = batch.v_row_bytes;
+	if (op.n_tokens == 0u || !k_pool_base || !op.host_k ||
+	    (v_rb > 0u && (!v_pool_base || !op.host_v)))
 		return;
 	const uint32_t nkvh = batch.n_kv_heads;
 	const size_t   k_rb = batch.k_row_bytes;
-	const size_t   v_rb = batch.v_row_bytes;
 	for (uint32_t t = 0u; t < op.n_tokens; t++) {
 		const uint32_t p          = op.pos_start + t;
 		const uint32_t b_rel      = (p >> kKvBlockShift) - op.block_start;
@@ -30,16 +35,19 @@ void transfer_kv_range_direct(const StateTransferBatch &batch,
 		const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
 		for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
 			const uint64_t k_dev = kv_pool_row_offset(phys, kvh, off_in_blk, nkvh, k_rb);
-			const uint64_t v_dev = kv_pool_row_offset(phys, kvh, off_in_blk, nkvh, v_rb);
 			const size_t   k_hst = (static_cast<size_t>(t) * nkvh + kvh) * k_rb;
-			const size_t   v_hst = (static_cast<size_t>(t) * nkvh + kvh) * v_rb;
-			if (batch.is_read) {
+			if (batch.is_read)
 				std::memcpy(op.host_k + k_hst, k_pool_base + k_dev, k_rb);
-				std::memcpy(op.host_v + v_hst, v_pool_base + v_dev, v_rb);
-			} else {
+			else
 				std::memcpy(k_pool_base + k_dev, op.host_k + k_hst, k_rb);
+			if (v_rb == 0u)
+				continue;
+			const uint64_t v_dev = kv_pool_row_offset(phys, kvh, off_in_blk, nkvh, v_rb);
+			const size_t   v_hst = (static_cast<size_t>(t) * nkvh + kvh) * v_rb;
+			if (batch.is_read)
+				std::memcpy(op.host_v + v_hst, v_pool_base + v_dev, v_rb);
+			else
 				std::memcpy(v_pool_base + v_dev, op.host_v + v_hst, v_rb);
-			}
 		}
 	}
 }
@@ -49,21 +57,24 @@ void pack_kv_range_to_stage(const StateTransferBatch &batch,
 			    uint8_t *k_stage_base,
 			    uint8_t *v_stage_base)
 {
-	if (op.n_tokens == 0u || !k_stage_base || !v_stage_base || !op.host_k || !op.host_v)
+	const size_t v_rb = batch.v_row_bytes;
+	if (op.n_tokens == 0u || !k_stage_base || !op.host_k ||
+	    (v_rb > 0u && (!v_stage_base || !op.host_v)))
 		return;
 	const uint32_t nkvh = batch.n_kv_heads;
 	const size_t   k_rb = batch.k_row_bytes;
-	const size_t   v_rb = batch.v_row_bytes;
 	for (uint32_t t = 0u; t < op.n_tokens; t++) {
 		const uint32_t p          = op.pos_start + t;
 		const uint32_t b_rel      = (p >> kKvBlockShift) - op.block_start;
 		const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
 		for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
 			const uint64_t k_dst = kv_pool_row_offset(b_rel, kvh, off_in_blk, nkvh, k_rb);
-			const uint64_t v_dst = kv_pool_row_offset(b_rel, kvh, off_in_blk, nkvh, v_rb);
 			const size_t   k_src = (static_cast<size_t>(t) * nkvh + kvh) * k_rb;
-			const size_t   v_src = (static_cast<size_t>(t) * nkvh + kvh) * v_rb;
 			std::memcpy(k_stage_base + k_dst, op.host_k + k_src, k_rb);
+			if (v_rb == 0u)
+				continue;
+			const uint64_t v_dst = kv_pool_row_offset(b_rel, kvh, off_in_blk, nkvh, v_rb);
+			const size_t   v_src = (static_cast<size_t>(t) * nkvh + kvh) * v_rb;
 			std::memcpy(v_stage_base + v_dst, op.host_v + v_src, v_rb);
 		}
 	}
@@ -74,21 +85,24 @@ void unpack_kv_stage_to_host(const StateTransferBatch &batch,
 			     const uint8_t *k_stage_base,
 			     const uint8_t *v_stage_base)
 {
-	if (op.n_tokens == 0u || !k_stage_base || !v_stage_base || !op.host_k || !op.host_v)
+	const size_t v_rb = batch.v_row_bytes;
+	if (op.n_tokens == 0u || !k_stage_base || !op.host_k ||
+	    (v_rb > 0u && (!v_stage_base || !op.host_v)))
 		return;
 	const uint32_t nkvh = batch.n_kv_heads;
 	const size_t   k_rb = batch.k_row_bytes;
-	const size_t   v_rb = batch.v_row_bytes;
 	for (uint32_t t = 0u; t < op.n_tokens; t++) {
 		const uint32_t p          = op.pos_start + t;
 		const uint32_t b_rel      = (p >> kKvBlockShift) - op.block_start;
 		const uint32_t off_in_blk = p & (kKvBlockSize - 1u);
 		for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
 			const uint64_t k_src = kv_pool_row_offset(b_rel, kvh, off_in_blk, nkvh, k_rb);
-			const uint64_t v_src = kv_pool_row_offset(b_rel, kvh, off_in_blk, nkvh, v_rb);
 			const size_t   k_dst = (static_cast<size_t>(t) * nkvh + kvh) * k_rb;
-			const size_t   v_dst = (static_cast<size_t>(t) * nkvh + kvh) * v_rb;
 			std::memcpy(op.host_k + k_dst, k_stage_base + k_src, k_rb);
+			if (v_rb == 0u)
+				continue;
+			const uint64_t v_src = kv_pool_row_offset(b_rel, kvh, off_in_blk, nkvh, v_rb);
+			const size_t   v_dst = (static_cast<size_t>(t) * nkvh + kvh) * v_rb;
 			std::memcpy(op.host_v + v_dst, v_stage_base + v_src, v_rb);
 		}
 	}
@@ -148,14 +162,16 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 		}
 	}
 
+	/* A latent (MLA) cache holds one K row per token; its V type is never used. */
+	const bool latent = geom_.latent_kv;
 	if (!geom_.experts_only && (owns_full_attn || geom_.head_dim > 0u)) {
 		if (!kv_type_valid_for_head_dim(cfg.kv_type_k, geom_.head_dim) ||
-		    !kv_type_valid_for_head_dim(cfg.kv_type_v, geom_.head_dim))
+		    (!latent && !kv_type_valid_for_head_dim(cfg.kv_type_v, geom_.head_dim)))
 			return -EINVAL;
 	}
 
 	const size_t k_rb = (geom_.head_dim > 0u) ? kv_row_bytes(cfg.kv_type_k, geom_.head_dim) : 0u;
-	const size_t v_rb = (geom_.head_dim > 0u) ? kv_row_bytes(cfg.kv_type_v, geom_.head_dim) : 0u;
+	const size_t v_rb = (geom_.head_dim > 0u && !latent) ? kv_row_bytes(cfg.kv_type_v, geom_.head_dim) : 0u;
 
 	KvBlockPool new_pool;
 	DeviceStateAllocPlan plan{};
@@ -344,13 +360,21 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 		return 0u;
 	size_t bytes = 0u;
 	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
-		const size_t k_rb = (k_row_bytes_ > 0u)
-					    ? k_row_bytes_
-					    : kv_row_bytes(kv_type_k_, cfg.head_dim);
-		const size_t v_rb = (v_row_bytes_ > 0u)
-					    ? v_row_bytes_
-					    : kv_row_bytes(kv_type_v_, cfg.head_dim);
-		bytes += static_cast<size_t>(n_tokens) * cfg.n_kv_heads * (k_rb + v_rb);
+		if (cfg.is_deepseek_mla()) {
+			/* One latent [c_kv | k_pe] row per token, no V cache. */
+			const size_t k_rb = (k_row_bytes_ > 0u)
+						    ? k_row_bytes_
+						    : kv_row_bytes(kv_type_k_, cfg.mla.kv_row_elems());
+			bytes += static_cast<size_t>(n_tokens) * k_rb;
+		} else {
+			const size_t k_rb = (k_row_bytes_ > 0u)
+						    ? k_row_bytes_
+						    : kv_row_bytes(kv_type_k_, cfg.head_dim);
+			const size_t v_rb = (v_row_bytes_ > 0u)
+						    ? v_row_bytes_
+						    : kv_row_bytes(kv_type_v_, cfg.head_dim);
+			bytes += static_cast<size_t>(n_tokens) * cfg.n_kv_heads * (k_rb + v_rb);
+		}
 		if (cfg.qsa_compress_ratio(layer) > 0u && cfg.indexer_head_dim > 0u) {
 			bytes += static_cast<size_t>(n_tokens) *
 				 cfg.indexer_head_dim * sizeof(float);
@@ -604,7 +628,7 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 			total_bytes += ld.ple_conv_bytes;
 		}
 		if (eff_mtp > 0u)
-			total_bytes += 2u * mtp_bytes;
+			total_bytes += (geom_.latent_kv ? 1u : 2u) * mtp_bytes; /* latent: K plane only */
 	}
 
 	out.payload.resize(total_bytes);
@@ -702,14 +726,16 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 			batch.ops.push_back(mk);
 			off += mtp_bytes;
 
-			StateTransferOp mv{};
-			mv.kind     = StateTransferKind::AuxSlice;
-			mv.aux_kind = StateAuxKind::MtpV;
-			mv.slot_id  = 0u;
-			mv.bytes    = mtp_bytes;
-			mv.host_ptr = out.payload.data() + off;
-			batch.ops.push_back(mv);
-			off += mtp_bytes;
+			if (!geom_.latent_kv) {
+				StateTransferOp mv{};
+				mv.kind     = StateTransferKind::AuxSlice;
+				mv.aux_kind = StateAuxKind::MtpV;
+				mv.slot_id  = 0u;
+				mv.bytes    = mtp_bytes;
+				mv.host_ptr = out.payload.data() + off;
+				batch.ops.push_back(mv);
+				off += mtp_bytes;
+			}
 		}
 	}
 
@@ -793,7 +819,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 		}
 		if (geom_.has_mtp && hdr.mtp_seq_len > 0u) {
 			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride16 * sizeof(uint16_t);
-			if (!advance(stored_kv) || !advance(stored_kv))
+			if (!advance(stored_kv) || (!geom_.latent_kv && !advance(stored_kv)))
 				return -EINVAL;
 		}
 	}
@@ -932,16 +958,18 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 			batch.ops.push_back(mk);
 		}
 		off += stored_kv;
-		if (copy_kv > 0u) {
-			StateTransferOp mv{};
-			mv.kind     = StateTransferKind::AuxSlice;
-			mv.aux_kind = StateAuxKind::MtpV;
-			mv.slot_id  = 0u;
-			mv.bytes    = copy_kv;
-			mv.host_ptr = pay + off;
-			batch.ops.push_back(mv);
+		if (!geom_.latent_kv) { /* a latent MTP cache has no V plane */
+			if (copy_kv > 0u) {
+				StateTransferOp mv{};
+				mv.kind     = StateTransferKind::AuxSlice;
+				mv.aux_kind = StateAuxKind::MtpV;
+				mv.slot_id  = 0u;
+				mv.bytes    = copy_kv;
+				mv.host_ptr = pay + off;
+				batch.ops.push_back(mv);
+			}
+			off += stored_kv;
 		}
-		off += stored_kv;
 	}
 
 	int rc = adapter.transfer_batch(batch);
