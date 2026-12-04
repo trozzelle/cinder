@@ -122,6 +122,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/hip_wmma.hip \
 	engine/kernels/hip_flash_attn.hip \
 	engine/kernels/mla_ops.hip \
+	engine/kernels/glm5_ops.hip \
 	engine/kernels/hip_deltanet_chunk.hip \
 	engine/kernels/quant_ggml.hip \
 	engine/kernels/quant_mlx.hip \
@@ -1150,7 +1151,7 @@ $(ENGINE_OBJ_DIR)/hip_graph_cache.o: engine/hip_graph_cache.cpp engine/hip_graph
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/mla_model.h engine/ggml_dequant.h engine/quant_format.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/mla_model.h engine/glm5_model.h engine/ggml_dequant.h engine/quant_format.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 

@@ -8539,6 +8539,7 @@ void test_hip_mla(const std::string &mock_lib_path,
 	CHECK(set_sig("moe_router_noaux_tc", (std::string(4u, 'p') + std::string(8u, 'u') + "f").c_str()) == 0);
 	CHECK(set_sig("mla_kv_commit", (std::string(6u, 'p') + std::string(11u, 'u') + "f").c_str()) == 0);
 	CHECK(set_sig("mla_decode_splitk_p1", (std::string(8u, 'p') + std::string(14u, 'u') + "f").c_str()) == 0);
+	CHECK(set_sig("glm5_moe_gather_rows", "pppuu") == 0);
 
 	MlaGgufSpec spec;
 	TempFile    tf;
@@ -8769,9 +8770,6 @@ void test_hip_mla(const std::string &mock_lib_path,
 		mock_hip_state *st = get_state();
 		const int mallocs = st->malloc_count;
 		const int copies  = st->memcpy_count;
-		ModelConfig limited = cfg;
-		limited.swiglu_limit = 4.0f; /* the fused routed-expert kernels cannot clamp the activation */
-		CHECK(hip->load_model(gguf, limited, 0u, limited.n_layers, true, true) == -ENOTSUP);
 		ModelConfig many_groups = cfg;
 		many_groups.n_group     = 129u;
 		many_groups.topk_group  = 1u;
@@ -8779,6 +8777,31 @@ void test_hip_mla(const std::string &mock_lib_path,
 		CHECK_EQ(st->malloc_count, mallocs);
 		CHECK_EQ(st->memcpy_count, copies);
 		CHECK(hip->load_model(gguf, cfg, 0u, cfg.n_layers, true, true) == 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 5b. A routed-expert swiglu_limit runs the clamped per-expert path: the 16 tokens' top-k rows are gathered by expert,
+	 *     activated by the clamp kernel and scattered back (the dense / shared FFNs clamp too). */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		ModelConfig limited  = cfg;
+		limited.swiglu_limit = 4.0f;
+		CHECK(hip->load_model(gguf, limited, 0u, limited.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_slots(64u, 4u) == 0);
+		mock_hip_state *st = get_state();
+		CHECK(hip->embed_tokens(toks.data(), 16u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, limited.n_layers, 0u, 16u) == 0);
+		const int gathers = s1b_count(st, "glm5_moe_gather_rows");
+		CHECK(gathers >= 1);
+		CHECK_EQ(s1b_count(st, "glm5_moe_scatter_add"), gathers);
+		uint64_t rows = 0u;
+		for (int i = 0; i < gathers; i++)
+			rows += mla_find(st, "glm5_moe_gather_rows", i)->args[3] & 0xffffffffull;
+		CHECK_EQ(rows, 16u * limited.n_experts_used); /* the mock router leaves every id at expert 0 */
+		CHECK(s1b_count(st, "mla_swiglu_limit") + s1b_count(st, "glm5_swiglu_limit_fused") >= gathers + 1);
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 
@@ -8886,8 +8909,563 @@ void test_hip_mla(const std::string &mock_lib_path,
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 
-	/* 8. A routed-expert swiglu_limit is refused when only the MTP block holds routed experts (empty trunk slice):
-	 *    the MTP block always carries every expert. Nothing is allocated, and the same partition loads without it. */
+	/* 8. A routed-expert swiglu_limit with only the MTP block holding routed experts (empty trunk slice) loads and
+	 *    serves its MTP token through the clamped per-expert path: every routed row is gathered and scattered once. */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		ExpertSlice empty_trunk{};
+		empty_trunk.exp_start = 0u;
+		empty_trunk.exp_end   = 0u;
+		empty_trunk.load_mtp  = true;
+		ModelConfig limited   = mtp_cfg;
+		limited.swiglu_limit  = 4.0f;
+		CHECK(hip->load_model(mtp_gguf, limited, 0u, 0u, true, true, empty_trunk) == 0);
+		CHECK(hip->alloc_state(64u) == 0);
+
+		cinder_metal_ctx_t *mctx   = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		mock_hip_state *   st  = get_state();
+		const int32_t      tok = 3;
+		std::vector<float> logits(mtp_cfg.vocab_size, 0.0f);
+		st->launch_log_count = 0;
+		const int step_rc = hip->run_mtp_step(&tok, 0u, 1u, shared, 0u, true, logits.data());
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+		CHECK_EQ(step_rc, 0);
+		const int gathers = s1b_count(st, "glm5_moe_gather_rows");
+		CHECK(gathers >= 1);
+		CHECK_EQ(s1b_count(st, "glm5_moe_scatter_add"), gathers);
+		uint64_t rows = 0u;
+		for (int i = 0; i < gathers; i++)
+			rows += mla_find(st, "glm5_moe_gather_rows", i)->args[3] & 0xffffffffull;
+		CHECK_EQ(rows, mtp_cfg.n_experts_used); /* the one token routed to its top-k experts */
+		CHECK(s1b_count(st, "mla_swiglu_limit") >= gathers);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+}
+
+/* ------------------------------------------------------------------------- */
+/* GLM-5.3-Flash (Glm5Next): generalized mHC, Kimi Delta Attention layers and DeepSeek Sparse Attention layers */
+/* ------------------------------------------------------------------------- */
+
+/* Geometry of the synthetic checkpoint: layers 0 / 2 are KDA, layers 1 / 3 are DSA; layers 2 / 3 route experts. */
+struct Glm5HipSpec {
+	uint32_t D = 64u, vocab = 48u, layers = 4u, first_dense = 2u, hc = 4u, sinkhorn = 6u;
+	uint32_t kh = 2u, kd = 32u, conv = 4u;
+	uint32_t H = 4u, nope = 32u, v = 32u, kvl = 32u, qlora = 32u, rope = 0u;
+	uint32_t ih = 4u, id = 32u, kpool = 2u, topk = 64u;
+	uint32_t dense_ff = 64u, n_exp = 8u, top_k = 2u, d_ff_exp = 32u, n_shared = 1u;
+	float    swiglu_limit = 2.0f;
+	bool     compress     = true;
+
+	bool     is_dsa(uint32_t l) const { return (l & 1u) != 0u; }
+	uint32_t kw() const { return kh * kd; }
+	uint32_t dq() const { return nope + rope; }
+	uint32_t row() const { return kvl + rope; }
+};
+
+JsonValue glm5_hip_config_json(const Glm5HipSpec &s)
+{
+	JsonValue t = JsonValue::make_object();
+	t["model_type"]            = "glm5_next_text";
+	t["vocab_size"]            = static_cast<int64_t>(s.vocab);
+	t["hidden_size"]           = static_cast<int64_t>(s.D);
+	t["intermediate_size"]     = static_cast<int64_t>(s.dense_ff);
+	t["moe_intermediate_size"] = static_cast<int64_t>(s.d_ff_exp);
+	t["num_hidden_layers"]     = static_cast<int64_t>(s.layers);
+	t["num_attention_heads"]   = static_cast<int64_t>(s.H);
+	t["num_key_value_heads"]   = static_cast<int64_t>(s.H);
+	t["head_dim"]              = 0;
+	t["n_routed_experts"]      = static_cast<int64_t>(s.n_exp);
+	t["n_shared_experts"]      = static_cast<int64_t>(s.n_shared);
+	t["num_experts_per_tok"]   = static_cast<int64_t>(s.top_k);
+	t["first_k_dense_replace"] = static_cast<int64_t>(s.first_dense);
+	t["n_group"]               = 1;
+	t["topk_group"]            = 1;
+	t["routed_scaling_factor"] = 1.7;
+	t["norm_topk_prob"]        = true;
+	t["scoring_func"]          = "sigmoid";
+	t["topk_method"]           = "noaux_tc";
+	t["swiglu_limit"]          = static_cast<double>(s.swiglu_limit);
+	t["q_lora_rank"]           = static_cast<int64_t>(s.qlora);
+	t["kv_lora_rank"]          = static_cast<int64_t>(s.kvl);
+	t["qk_nope_head_dim"]      = static_cast<int64_t>(s.nope);
+	t["v_head_dim"]            = static_cast<int64_t>(s.v);
+	t["qk_rope_head_dim"]      = static_cast<int64_t>(s.rope);
+	if (s.rope == 0u)
+		t["mla_use_nope"] = true;
+	t["rope_theta"]                       = 10000.0;
+	t["index_n_heads"]                    = static_cast<int64_t>(s.ih);
+	t["index_head_dim"]                   = static_cast<int64_t>(s.id);
+	t["index_topk"]                       = static_cast<int64_t>(s.topk);
+	t["index_kpool"]                      = static_cast<int64_t>(s.kpool);
+	t["index_kpool_compress"]             = s.compress;
+	t["index_kpool_always_select_tail"]   = true;
+	t["index_share_for_mtp_iteration"]    = true;
+	t["indexer_rope_interleave"]          = true;
+	t["mhc"]                              = true;
+	t["hc_mult"]                          = static_cast<int64_t>(s.hc);
+	t["hc_eps"]                           = 1e-6;
+	t["hc_sinkhorn_iters"]                = static_cast<int64_t>(s.sinkhorn);
+	t["rms_norm_eps"]                     = 1e-6;
+	t["max_position_embeddings"]          = 256;
+	t["tie_word_embeddings"]              = false;
+	t["num_nextn_predict_layers"]         = 1;
+
+	JsonValue lac = JsonValue::make_object();
+	lac["num_heads"]             = static_cast<int64_t>(s.kh);
+	lac["head_dim"]              = static_cast<int64_t>(s.kd);
+	lac["short_conv_kernel_size"] = static_cast<int64_t>(s.conv);
+	lac["gate_lower_bound"]      = -5.0;
+	JsonValue full = JsonValue::make_array(), kda = JsonValue::make_array();
+	JsonValue types = JsonValue::make_array(), mlp = JsonValue::make_array(), indexer = JsonValue::make_array();
+	for (uint32_t l = 0u; l < s.layers; l++) {
+		(s.is_dsa(l) ? full : kda).push_back(static_cast<int64_t>(l));
+		types.push_back(s.is_dsa(l) ? "deepseek_sparse_attention" : "linear_attention");
+		mlp.push_back(l < s.first_dense ? "dense" : "sparse");
+		indexer.push_back("full");
+	}
+	lac["full_attn_layers"] = std::move(full);
+	lac["kda_layers"]       = std::move(kda);
+	t["linear_attn_config"] = std::move(lac);
+	t["layer_types"]        = std::move(types);
+	t["mlp_layer_types"]    = std::move(mlp);
+	t["indexer_types"]      = std::move(indexer);
+	return t;
+}
+
+/* The HF-layout checkpoint of the spec: BF16 matrices with deterministic pseudo-random values (kernels never run). */
+void write_glm5_hip_checkpoint(const fs::path &dir, const Glm5HipSpec &s)
+{
+	std::mt19937                          rng(20260511u);
+	std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+	std::vector<MlxSfTensor>              ts;
+	auto tensor = [&](const std::string &name, const std::vector<uint64_t> &shape, float amp, float base, const char *dtype) {
+		size_t n = 1u;
+		for (uint64_t d : shape)
+			n *= static_cast<size_t>(d);
+		std::vector<float> vals(n);
+		for (float &x : vals)
+			x = base + amp * uni(rng);
+		add_mlx_float_tensor(ts, name, shape, vals, dtype);
+	};
+	auto mat = [&](const std::string &stem, uint64_t rows, uint64_t cols) {
+		tensor(stem + ".weight", {rows, cols}, 1.7f / std::sqrt(static_cast<float>(cols)), 0.0f, "BF16");
+	};
+	auto vec = [&](const std::string &name, uint64_t n, float amp, float base) { tensor(name, {n}, amp, base, "BF16"); };
+
+	const uint64_t    D    = s.D;
+	const std::string root = "model.language_model.";
+	auto hc_params = [&](const std::string &p, const char *site) {
+		const uint64_t    rows = static_cast<uint64_t>(2u + s.hc) * s.hc;
+		const std::string b    = p + "hc_" + site + "_";
+		tensor(b + "fn", {rows, static_cast<uint64_t>(s.hc) * D}, 1.0f / 16.0f, 0.0f, "BF16");
+		vec(b + "base", rows, 1.0f, 0.0f);
+		tensor(b + "scale", {3u}, 0.4f, 0.8f, "BF16");
+	};
+	auto attn_kda = [&](const std::string &a) {
+		const uint64_t W = s.kw();
+		mat(a + "q_proj", W, D);
+		mat(a + "k_proj", W, D);
+		mat(a + "v_proj", W, D);
+		mat(a + "o_proj", D, W);
+		mat(a + "g_a_proj", s.kd, D);
+		mat(a + "g_b_proj", W, s.kd);
+		mat(a + "b_proj", s.kh, D);
+		vec(a + "o_norm.weight", s.kd, 0.2f, 1.0f);
+		mat(a + "f_a_proj", s.kd, D);
+		mat(a + "f_b_proj", W, s.kd);
+		tensor(a + "A_log", {1u, 1u, static_cast<uint64_t>(s.kh), 1u}, 0.7f, 0.0f, "F32");
+		vec(a + "dt_bias", W, 1.0f, 0.0f);
+		for (const char *conv : {"q_conv1d", "k_conv1d", "v_conv1d"})
+			tensor(a + conv + ".weight", {W, 1u, static_cast<uint64_t>(s.conv)}, 0.8f, 0.0f, "BF16");
+	};
+	auto attn_dsa = [&](const std::string &a) {
+		mat(a + "q_a_proj", s.qlora, D);
+		vec(a + "q_a_layernorm.weight", s.qlora, 0.2f, 1.0f);
+		mat(a + "q_b_proj", static_cast<uint64_t>(s.H) * s.dq(), s.qlora);
+		mat(a + "kv_a_proj_with_mqa", s.row(), D);
+		vec(a + "kv_a_layernorm.weight", s.kvl, 0.2f, 1.0f);
+		mat(a + "kv_b_proj", static_cast<uint64_t>(s.H) * (s.nope + s.v), s.kvl);
+		mat(a + "o_proj", D, static_cast<uint64_t>(s.H) * s.v);
+		const std::string ix = a + "indexer.";
+		mat(ix + "wq_b", static_cast<uint64_t>(s.ih) * s.id, s.qlora);
+		mat(ix + "wk", s.id, D);
+		mat(ix + "weights_proj", s.ih, D);
+		vec(ix + "k_norm.weight", s.id, 0.2f, 1.0f);
+		vec(ix + "k_norm.bias", s.id, 0.3f, 0.0f);
+		tensor(ix + "index_kpool_compress_ape", {static_cast<uint64_t>(s.kpool), static_cast<uint64_t>(s.id)}, 1.0f, 0.0f, "BF16");
+		tensor(ix + "index_kpool_compress_gate", {static_cast<uint64_t>(s.id), D}, 0.3f, 0.0f, "BF16");
+	};
+	auto ffn = [&](const std::string &p, bool moe) {
+		if (!moe) {
+			mat(p + "mlp.gate_proj", s.dense_ff, D);
+			mat(p + "mlp.up_proj", s.dense_ff, D);
+			mat(p + "mlp.down_proj", D, s.dense_ff);
+			return;
+		}
+		mat(p + "mlp.gate", s.n_exp, D);
+		vec(p + "mlp.gate.e_score_correction_bias", s.n_exp, 0.4f, 0.0f);
+		for (uint32_t e = 0u; e < s.n_exp; e++) {
+			const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+			mat(ep + "gate_proj", s.d_ff_exp, D);
+			mat(ep + "up_proj", s.d_ff_exp, D);
+			mat(ep + "down_proj", D, s.d_ff_exp);
+		}
+		const uint64_t sh = static_cast<uint64_t>(s.d_ff_exp) * s.n_shared;
+		mat(p + "mlp.shared_experts.gate_proj", sh, D);
+		mat(p + "mlp.shared_experts.up_proj", sh, D);
+		mat(p + "mlp.shared_experts.down_proj", D, sh);
+	};
+
+	mat(root + "embed_tokens", s.vocab, D);
+	vec(root + "norm.weight", D, 0.2f, 1.0f);
+	mat("lm_head", s.vocab, D);
+	for (uint32_t l = 0u; l < s.layers; l++) {
+		const std::string p = root + "layers." + std::to_string(l) + ".";
+		vec(p + "input_layernorm.weight", D, 0.2f, 1.0f);
+		vec(p + "post_attention_layernorm.weight", D, 0.2f, 1.0f);
+		hc_params(p, "attn");
+		hc_params(p, "ffn");
+		if (s.is_dsa(l))
+			attn_dsa(p + "self_attn.");
+		else
+			attn_kda(p + "self_attn.");
+		ffn(p, l >= s.first_dense);
+	}
+	/* the multi-token-prediction block follows the trunk: a DSA + MoE layer without hyper-connections */
+	const std::string mp = root + "layers." + std::to_string(s.layers) + ".";
+	vec(mp + "input_layernorm.weight", D, 0.2f, 1.0f);
+	vec(mp + "post_attention_layernorm.weight", D, 0.2f, 1.0f);
+	attn_dsa(mp + "self_attn.");
+	ffn(mp, true);
+	mat(mp + "eh_proj", D, 2u * D);
+	vec(mp + "enorm.weight", D, 0.2f, 1.0f);
+	vec(mp + "hnorm.weight", D, 0.2f, 1.0f);
+	vec(mp + "shared_head.norm.weight", D, 0.2f, 1.0f);
+	mat(mp + "embed_tokens", s.vocab, D);
+	mat(mp + "shared_head.head", s.vocab, D);
+
+	write_mlx_safetensors(dir / "model.safetensors", ts);
+	write_mlx_text(dir / "config.json", json_stringify(glm5_hip_config_json(s)));
+}
+
+/*
+ * Glm5Next on the mock device. Kernels never execute, so the assertions pin the dispatch: which kernels launch with which
+ * geometry and arguments for prefill / decode / batched decode / history / snapshots / MTP, the clamped per-expert MoE
+ * grouping (the router outputs are poked into the mock device memory), state sizing and allocation-failure rollback.
+ */
+void test_hip_glm5(const std::string &mock_lib_path,
+		   const std::string &hsaco_path,
+		   mock_hip_state *(*get_state)(),
+		   void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	auto function_name = reinterpret_cast<const char *(*)(int)>(dlsym(mock, "mock_hip_function_name"));
+	auto set_sig       = reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(function_name != nullptr && set_sig != nullptr);
+	/* Launch-argument layouts asserted below: p pointer, u uint32_t, f float, in kernel parameter order. */
+	static const struct {
+		const char *name;
+		const char *sig;
+	} kSigs[] = {
+		{"moe_router_noaux_tc", "ppppuuuuuuuuf"},
+		{"mla_kv_commit", "ppppppuuuuuuuuuuuf"},
+		{"mla_decode_splitk_p1", "ppppppppuuuuuuuuuuuuuuf"},
+		{"mla_swiglu_limit", "pppuf"},
+		{"glm5_hc_mix_dot", "ppppuuu"},
+		{"glm5_hc_pre", "ppppppppuuuuff"},
+		{"glm5_hc_post", "pppuuu"},
+		{"kda_decay_gate", "ppppuuuf"},
+		{"kda_conv_silu", "ppppppuuuuuuuuu"},
+		{"kda_decode_step", "pppppppppuuuuuuuuff"},
+		{"kda_chunk_wy_prep", "pppppppppppuuuuff"},
+		{"kda_chunk_wy_state", "ppppppppuuuuu"},
+		{"kda_o_norm_gate", "pppuuuf"},
+		{"dsa_k_norm_rope_commit", "ppppppppuuuuuuuuuuf"},
+		{"dsa_kpool_compress", "pppuuuu"},
+		{"dsa_index_score", "ppppppuuuuuuuuuuf"},
+		{"dsa_topk_select", "ppppuuuuuu"},
+		{"mla_decode_sparse_splitk_p1", "ppppppppppuuuuuuuuuuuuuuuuf"},
+		{"mla_decode_sparse_splitk_p2", "pppuuuu"},
+		{"glm5_moe_gather_rows", "pppuu"},
+		{"glm5_moe_scatter_add", "ppppuu"},
+		{"glm5_swiglu_limit_fused", "ppuuf"},
+	};
+	for (const auto &e : kSigs)
+		CHECK(set_sig(e.name, e.sig) == 0);
+
+	const Glm5HipSpec spec;
+	TempDir           td("glm5");
+	CHECK(!td.path.empty());
+	write_glm5_hip_checkpoint(td.path, spec);
+	std::unique_ptr<ModelStore> store;
+	std::string                 err;
+	CHECK(open_model_store(td.path.string(), store, &err) == 0);
+	ModelConfig cfg;
+	CHECK(store->parse_model_config(cfg, &err) == 0);
+	CHECK(cfg.is_glm5());
+	CHECK_EQ(cfg.n_layers, 4);
+	const unsigned       H = cfg.n_heads;
+	std::vector<int32_t> toks(128u);
+	for (size_t i = 0u; i < toks.size(); i++)
+		toks[i] = static_cast<int32_t>((i * 7u + 1u) % spec.vocab);
+	ExpertSlice mtp_slice{};
+	mtp_slice.load_mtp = true;
+	const size_t   kv_row_bytes  = static_cast<size_t>(cfg.mla.kv_row_elems()) * sizeof(uint16_t);
+	const size_t   idx_row_bytes = static_cast<size_t>(2u) * cfg.glm5.dsa.head_dim * sizeof(float);
+	const size_t   kda_bytes     = (cfg.glm5.kda.conv_state_elems() + cfg.glm5.kda.delta_state_elems()) * sizeof(float);
+
+	/* 1. Every Glm5Next kernel symbol is required: a missing one fails creation with the module unloaded. */
+	static const char *const kGlm5Kernels[] = {
+		"glm5_hc_mix_dot",         "glm5_hc_pre",           "glm5_hc_post",         "kda_decay_gate",
+		"kda_conv_silu",           "kda_decode_step",       "kda_chunk_wy_prep",    "kda_chunk_wy_state",
+		"kda_o_norm_gate",         "dsa_k_norm_rope_commit", "dsa_kpool_compress",   "dsa_index_score",
+		"dsa_topk_select",         "mla_decode_sparse_splitk_p1", "mla_decode_sparse_splitk_p2",
+		"glm5_moe_gather_rows",    "glm5_moe_scatter_add",  "glm5_swiglu_limit_fused",
+	};
+	reset_state();
+	std::vector<int> fn_slots;
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		for (const char *want : kGlm5Kernels) {
+			int found = -1;
+			for (int i = 0; i < get_state()->get_fn_calls; i++) {
+				if (std::strcmp(function_name(i), want) == 0)
+					found = i;
+			}
+			CHECK(found >= 0);
+			fn_slots.push_back(found);
+		}
+	}
+	for (int slot : fn_slots) {
+		reset_state();
+		get_state()->fail_get_fn_index = slot;
+		CHECK(create_hip_backend(mock_lib_path, hsaco_path) == nullptr);
+		CHECK_EQ(get_state()->module_unload_count, 1);
+		CHECK_EQ(get_state()->active_allocs, 0);
+	}
+
+	/* 2. Dispatch of the three layer kinds, the clamped experts, batched decode, snapshots and snapshot restore. */
+	reset_state();
+	int total_mallocs = 0;
+	int total_h2d     = 0;
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_slots(128u, 4u) == 0);
+		mock_hip_state *st = get_state();
+
+		/* 80-token prefill of slot 0: mHC around all 8 sublayers; chunked WY KDA; DSA with the first 65 tokens dense
+		 * (every block selected) and the 15 later ones through the indexer / top-k / sparse Split-K attention. */
+		CHECK(hip->embed_tokens(toks.data(), 80u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg.n_layers, 0u, 80u) == 0);
+		CHECK(s1b_all_launches(st, "glm5_hc_mix_dot", 8, 24u, 80u, 256u));
+		CHECK_EQ(s1b_count(st, "glm5_hc_pre"), 8);
+		CHECK_EQ(s1b_count(st, "glm5_hc_post"), 8);
+		CHECK(s1b_all_launches(st, "kda_chunk_wy_prep", 2, 3u, spec.kh, 256u));
+		CHECK(s1b_all_launches(st, "kda_chunk_wy_state", 2, spec.kh, (spec.kd + 15u) / 16u, 128u));
+		CHECK_EQ(s1b_count(st, "kda_decode_step"), 0);
+		CHECK_EQ(s1b_count(st, "kda_decay_gate"), 2);
+		CHECK_EQ(s1b_count(st, "kda_conv_silu"), 2);
+		CHECK_EQ(s1b_count(st, "kda_o_norm_gate"), 2);
+		CHECK(s1b_all_launches(st, "dsa_k_norm_rope_commit", 2, 80u, 1u, 256u));
+		CHECK(s1b_all_launches(st, "dsa_kpool_compress", 2, 40u, 1u, 256u));
+		CHECK_EQ(s1b_count(st, "mla_prefill_flash"), 2);
+		CHECK(s1b_all_launches(st, "dsa_index_score", 2, 1u, 15u, 256u));
+		CHECK(s1b_all_launches(st, "dsa_topk_select", 2, 15u, 1u, 256u));
+		CHECK(s1b_all_launches(st, "mla_decode_sparse_splitk_p2", 2, H, 15u, 128u));
+		CHECK(s1b_all_launches(st, "moe_router_noaux_tc", 2, 80u, 1u, 128u));
+		const mock_hip_launch_record *ck = mla_find(st, "dsa_k_norm_rope_commit");
+		CHECK(ck != nullptr);
+		CHECK_EQ(ck->args[16], 1); /* compressed indexer: the key-pool gate half is committed */
+		const mock_hip_launch_record *cp = mla_find(st, "dsa_kpool_compress");
+		CHECK(cp != nullptr);
+		CHECK_EQ(cp->args[3], 0); /* first block */
+		CHECK_EQ(cp->args[4], spec.kpool);
+		CHECK_EQ(cp->args[5], spec.id);
+		CHECK_EQ(cp->args[6], 1); /* gated pooling */
+
+		/* Router outputs are poked into the mock device memory (no kernel runs): token t picks experts t % 8 and
+		 * (t + 3) % 8 with weights 0.25 / 0.5, so each of the 8 experts of the two MoE layers serves exactly 20 rows. */
+		const mock_hip_launch_record *router = mla_find(st, "moe_router_noaux_tc");
+		CHECK(router != nullptr);
+		uint32_t *ids_dev = reinterpret_cast<uint32_t *>(static_cast<uintptr_t>(router->args[2]));
+		float    *w_dev   = reinterpret_cast<float *>(static_cast<uintptr_t>(router->args[3]));
+		for (uint32_t t = 0u; t < 80u; t++) {
+			for (uint32_t k = 0u; k < spec.top_k; k++) {
+				ids_dev[t * spec.top_k + k] = (t + 3u * k) % spec.n_exp;
+				w_dev[t * spec.top_k + k]   = 0.25f * static_cast<float>(k + 1u);
+			}
+		}
+		CHECK(hip->embed_tokens(toks.data(), 80u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 80u) == 0);
+		CHECK(s1b_all_launches(st, "glm5_moe_gather_rows", 16, 1u, 20u, 256u));
+		CHECK(s1b_all_launches(st, "glm5_moe_scatter_add", 16, 1u, 20u, 256u));
+		/* dense FFN of layers 0 / 1 + shared expert of layers 2 / 3 + 16 routed (expert, layer) pairs */
+		CHECK_EQ(s1b_count(st, "mla_swiglu_limit") + s1b_count(st, "glm5_swiglu_limit_fused"), 2 + 2 + 16);
+		const mock_hip_launch_record *g0 = mla_find(st, "glm5_moe_gather_rows");
+		const mock_hip_launch_record *s0 = mla_find(st, "glm5_moe_scatter_add");
+		CHECK(g0 != nullptr && s0 != nullptr);
+		CHECK_EQ(g0->args[4], cfg.d_model);
+		const uint32_t *rows0 = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(g0->args[1]));
+		const float    *wts0  = reinterpret_cast<const float *>(static_cast<uintptr_t>(s0->args[2]));
+		static const uint32_t kExpert0Rows[4] = {0u, 5u, 8u, 13u}; /* tokens routing to expert 0, ascending */
+		for (int i = 0; i < 4; i++) {
+			CHECK_EQ(rows0[i], kExpert0Rows[i]);
+			CHECK(wts0[i] == ((i & 1) ? 0.5f : 0.25f));
+		}
+
+		/* decode of slot 0 at position 80: 40 pooled blocks exceed the 32 selectable, so it is sparse; block 40 is not
+		 * complete yet (no pooling); the KDA layers step the recurrence once */
+		const int32_t one = 3;
+		CHECK(hip->embed_tokens(&one, 1u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg.n_layers, 80u, 1u) == 0);
+		CHECK(s1b_all_launches(st, "kda_decode_step", 2, spec.kh, 1u, 128u));
+		CHECK_EQ(s1b_count(st, "kda_chunk_wy_prep"), 0);
+		CHECK_EQ(s1b_count(st, "dsa_kpool_compress"), 0);
+		CHECK(s1b_all_launches(st, "dsa_index_score", 2, 1u, 1u, 256u));
+		CHECK(s1b_all_launches(st, "dsa_topk_select", 2, 1u, 1u, 256u));
+		CHECK(s1b_all_launches(st, "mla_decode_sparse_splitk_p2", 2, H, 1u, 128u));
+		CHECK_EQ(s1b_count(st, "mla_prefill_flash"), 0);
+		CHECK_EQ(s1b_count(st, "mla_decode_splitk_p1"), 0);
+		const mock_hip_launch_record *sp1 = mla_find(st, "mla_decode_sparse_splitk_p1");
+		CHECK(sp1 != nullptr);
+		CHECK(sp1->args[4] != 0u && sp1->args[5] != 0u); /* block selection / count */
+		CHECK(sp1->args[6] != 0u && sp1->args[7] != 0u); /* Split-K partials */
+		CHECK_EQ(sp1->args[22], 0);                      /* paged cache */
+		CHECK_EQ(sp1->args[24], spec.kpool);
+		CHECK_EQ(sp1->args[25], spec.topk / spec.kpool);
+		/* position 81 completes block 40: one block is pooled per DSA layer */
+		CHECK(hip->embed_tokens(&one, 1u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg.n_layers, 81u, 1u) == 0);
+		CHECK(s1b_all_launches(st, "dsa_kpool_compress", 2, 1u, 1u, 256u));
+		CHECK_EQ(mla_find(st, "dsa_kpool_compress")->args[3], 40);
+
+		/* batched decode of slots 0 (position 82) and 1 (position 80): one launch per kernel covers both items */
+		const BatchItem items[2] = {{0u, 82u}, {1u, 80u}};
+		const int32_t   btoks[2] = {4, 5};
+		CHECK(hip->embed_tokens(btoks, 2u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, items, 2u) == 0);
+		CHECK(s1b_all_launches(st, "kda_decode_step", 2, spec.kh, 2u, 128u));
+		CHECK(s1b_all_launches(st, "dsa_k_norm_rope_commit", 2, 2u, 1u, 256u));
+		CHECK(s1b_all_launches(st, "dsa_index_score", 2, 1u, 2u, 256u));
+		CHECK(s1b_all_launches(st, "mla_decode_sparse_splitk_p2", 2, H, 2u, 128u));
+		CHECK_EQ(s1b_count(st, "dsa_kpool_compress"), 0);
+		CHECK_EQ(mla_find(st, "kda_decode_step")->args[13], 1); /* batched */
+
+		/* snapshots: the K plane and the indexer rows scale with the sequence, the KDA state does not */
+		StateSnapshot snap80, snap40;
+		CHECK(hip->capture_state_snapshot_slot(1u, 80u, 0u, snap80) == 0);
+		CHECK(hip->capture_state_snapshot_slot(1u, 40u, 0u, snap40) == 0);
+		CHECK_EQ(snap80.payload.size() - snap40.payload.size(), 40u * 2u * (kv_row_bytes + idx_row_bytes));
+		CHECK_EQ(snap80.payload.size(),
+			 sizeof(StateSnapshotHeader) + 2u * 80u * (kv_row_bytes + idx_row_bytes) + 2u * kda_bytes);
+		/* a restored slot re-pools every complete block from the restored indexer rows */
+		CHECK(hip->restore_state_snapshot_slot(2u, snap80, 0u, 0u) == 0);
+		CHECK(hip->embed_tokens(&one, 1u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 2u, 80u, 1u) == 0);
+		CHECK(s1b_all_launches(st, "dsa_kpool_compress", 2, 40u, 1u, 256u));
+		CHECK_EQ(mla_find(st, "dsa_kpool_compress")->args[3], 0);
+		CHECK(hip->sync() == 0);
+		total_mallocs = st->malloc_count;
+		total_h2d     = st->memcpy_count;
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 3. A hipMalloc / hipMemcpyAsync failure at any step of load + state + prefill leaks nothing (strided sweep). */
+	CHECK(total_mallocs > 40);
+	for (int mode = 0; mode < 2; mode++) {
+		const int limit  = mode == 0 ? total_mallocs : total_h2d;
+		const int stride = std::max(1, limit / 150);
+		for (int k = 0; k < limit; k += stride) {
+			reset_state();
+			if (mode == 0)
+				get_state()->fail_malloc_after = k;
+			else
+				get_state()->fail_memcpy_after = k;
+			{
+				auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+				if (hip) {
+					int rc = hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true);
+					if (rc == 0)
+						rc = hip->alloc_state_slots(128u, 4u);
+					if (rc == 0)
+						rc = hip->embed_tokens(toks.data(), 16u);
+					if (rc == 0)
+						rc = hip->run_layer_range(0u, cfg.n_layers, 0u, 16u);
+					if (rc != 0)
+						CHECK(rc < 0);
+					(void)hip->sync();
+				}
+			}
+			CHECK_EQ(get_state()->active_allocs, 0);
+		}
+	}
+
+	/* 4. Recurrent-history mode: slot 0's KDA layers step token by token and record each step's state. */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_slots(128u, 4u) == 0);
+		CHECK(hip->set_recurrent_history_mode(true, 4u) == 0);
+		mock_hip_state *st = get_state();
+		CHECK(hip->embed_tokens(toks.data(), 16u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg.n_layers, 0u, 16u) == 0);
+		CHECK_EQ(s1b_count(st, "kda_chunk_wy_prep"), 0);
+		CHECK(s1b_all_launches(st, "kda_decode_step", 2, spec.kh, 1u, 128u));
+		const mock_hip_launch_record *rec = mla_find(st, "kda_decode_step");
+		CHECK(rec != nullptr);
+		CHECK_EQ(rec->args[9], 16);  /* the 16 tokens step inside one launch */
+		CHECK_EQ(rec->args[14], 1);  /* record_history */
+		CHECK_EQ(rec->args[15], 4);  /* history slots */
+		/* the other slots are not recorded: they take the chunked form */
+		CHECK(hip->embed_tokens(toks.data(), 16u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 1u, 0u, 16u) == 0);
+		CHECK_EQ(s1b_count(st, "kda_chunk_wy_prep"), 2);
+		CHECK_EQ(s1b_count(st, "kda_decode_step"), 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 5. HIP Graph decode stays eager for Glm5Next: no capture is attempted even with graphs enabled. */
+	{
+		ScopedGraphEnv on(nullptr);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state(128u) == 0);
+		mock_hip_state *st = get_state();
+		for (uint32_t pos = 0u; pos < 3u; pos++) {
+			const int32_t tok = static_cast<int32_t>(pos + 1u);
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, pos, 1u) == 0);
+		}
+		CHECK_EQ(st->capture_begin_calls, 0);
+		CHECK_EQ(st->captures, 0);
+		CHECK_EQ(st->graph_launches, 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 6. Geometry the kernels cannot serve (KDA head_dim above one wave's registers, more indexer heads than the score
+	 *    kernel stages) fails with -ENOTSUP before any device state changes; the supported checkpoint still loads. */
 	reset_state();
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
@@ -8895,16 +9473,131 @@ void test_hip_mla(const std::string &mock_lib_path,
 		mock_hip_state *st      = get_state();
 		const int       mallocs = st->malloc_count;
 		const int       copies  = st->memcpy_count;
-		ExpertSlice     empty_trunk{};
-		empty_trunk.exp_start = 0u;
-		empty_trunk.exp_end   = 0u;
-		empty_trunk.load_mtp  = true;
-		ModelConfig limited   = mtp_cfg;
-		limited.swiglu_limit  = 4.0f;
-		CHECK(hip->load_model(mtp_gguf, limited, 0u, 0u, true, true, empty_trunk) == -ENOTSUP);
+		for (int which = 0; which < 2; which++) {
+			Glm5HipSpec over = spec;
+			if (which == 0)
+				over.kd = 160u;
+			else
+				over.ih = 72u;
+			TempDir td_o("glm5o");
+			CHECK(!td_o.path.empty());
+			write_glm5_hip_checkpoint(td_o.path, over);
+			std::unique_ptr<ModelStore> store_o;
+			CHECK(open_model_store(td_o.path.string(), store_o, &err) == 0);
+			ModelConfig cfg_o;
+			CHECK(store_o->parse_model_config(cfg_o, &err) == 0);
+			CHECK(hip->load_model(*store_o, cfg_o, 0u, cfg_o.n_layers, true, true) == -ENOTSUP);
+		}
 		CHECK_EQ(st->malloc_count, mallocs);
 		CHECK_EQ(st->memcpy_count, copies);
-		CHECK(hip->load_model(mtp_gguf, mtp_cfg, 0u, 0u, true, true, empty_trunk) == 0);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 7. Embedded MTP block: it commits into its own contiguous F16 cache, reaches the sparse path past 65 tokens, and
+	 *    its K plane and indexer rows join the snapshot. */
+	reset_state();
+	{
+		auto trunk = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(trunk != nullptr);
+		CHECK(trunk->load_model(*store, cfg, 0u, cfg.n_layers, true, true, mtp_slice) == 0);
+		CHECK(trunk->alloc_state(128u) == 0);
+		cinder_metal_ctx_t *mctx   = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, trunk->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		mock_hip_state *st = get_state();
+		CHECK(trunk->embed_tokens(toks.data(), 70u) == 0);
+		CHECK(trunk->run_layer_range(0u, cfg.n_layers, 0u, 70u) == 0);
+		CHECK(trunk->export_mtp_hidden(shared, 0u, 70u, true) == 0);
+		st->launch_log_count = 0;
+		const int step_rc = trunk->run_mtp_step(toks.data(), 0u, 70u, shared, 0u, true, nullptr);
+		StateSnapshot msnap;
+		const int     snap_rc = trunk->capture_state_snapshot_slot(0u, 70u, 70u, msnap);
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+		CHECK_EQ(step_rc, 0);
+		CHECK_EQ(s1b_count(st, "glm5_hc_pre"), 0); /* the MTP block has no hyper-connections */
+		const mock_hip_launch_record *mc = mla_find(st, "mla_kv_commit");
+		CHECK(mc != nullptr);
+		CHECK_EQ(mc->args[16], 1); /* contiguous FP16 MTP cache, not the paged pool */
+		CHECK_EQ(s1b_count(st, "dsa_index_score"), 1);
+		const mock_hip_launch_record *msp = mla_find(st, "mla_decode_sparse_splitk_p1");
+		CHECK(msp != nullptr);
+		CHECK_EQ(msp->args[22], 1);
+		CHECK(snap_rc == 0);
+		CHECK_EQ(msnap.payload.size(),
+			 sizeof(StateSnapshotHeader) + 3u * 70u * (kv_row_bytes + idx_row_bytes) + 2u * kda_bytes);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 8. A standalone MTP block ([0, 0) trunk range, no paged KV pool) still owns its Split-K / DSA scratch. */
+	reset_state();
+	{
+		auto mtp_only = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(mtp_only != nullptr);
+		CHECK(mtp_only->load_model(*store, cfg, 0u, 0u, true, true, mtp_slice) == 0);
+		CHECK(mtp_only->alloc_state(128u) == 0);
+		cinder_metal_ctx_t *mctx   = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		mock_hip_state *   st = get_state();
+		std::vector<float> logits(static_cast<size_t>(70u) * cfg.vocab_size, 0.0f); /* [n_tokens][vocab] */
+		st->launch_log_count = 0;
+		const int short_rc = mtp_only->run_mtp_step(toks.data(), 0u, 1u, shared, 0u, true, logits.data());
+		CHECK_EQ(short_rc, 0);
+		const mock_hip_launch_record *dp1 = mla_find(st, "mla_decode_splitk_p1");
+		CHECK(dp1 != nullptr);
+		CHECK(dp1->args[4] != 0u && dp1->args[5] != 0u); /* splitk_o / splitk_ml scratch */
+		CHECK_EQ(dp1->args[20], 1);                      /* contiguous latent cache */
+		CHECK_EQ(s1b_count(st, "dsa_index_score"), 0);
+		st->launch_log_count = 0;
+		const int long_rc = mtp_only->run_mtp_step(toks.data(), 0u, 70u, shared, 0u, true, logits.data());
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+		CHECK_EQ(long_rc, 0);
+		CHECK_EQ(s1b_count(st, "dsa_index_score"), 1);
+		const mock_hip_launch_record *sp1 = mla_find(st, "mla_decode_sparse_splitk_p1");
+		CHECK(sp1 != nullptr);
+		CHECK(sp1->args[4] != 0u && sp1->args[5] != 0u && sp1->args[6] != 0u && sp1->args[7] != 0u);
+		CHECK_EQ(sp1->args[22], 1);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 9. An uncompressed indexer (kpool == 1): the block is its own pooled key; no gate half is committed or pooled. */
+	{
+		Glm5HipSpec uncompressed = spec;
+		uncompressed.kpool       = 1u;
+		uncompressed.compress    = false;
+		TempDir td_u("glm5u");
+		CHECK(!td_u.path.empty());
+		write_glm5_hip_checkpoint(td_u.path, uncompressed);
+		std::unique_ptr<ModelStore> store_u;
+		CHECK(open_model_store(td_u.path.string(), store_u, &err) == 0);
+		ModelConfig cfg_u;
+		CHECK(store_u->parse_model_config(cfg_u, &err) == 0);
+		CHECK_EQ(cfg_u.glm5.dsa.kpool, 1);
+		reset_state();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store_u, cfg_u, 0u, cfg_u.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_slots(128u, 4u) == 0);
+		mock_hip_state *st = get_state();
+		CHECK(hip->embed_tokens(toks.data(), 70u) == 0);
+		st->launch_log_count = 0;
+		CHECK(hip->run_layer_range(0u, cfg_u.n_layers, 0u, 70u) == 0);
+		const mock_hip_launch_record *ck = mla_find(st, "dsa_k_norm_rope_commit");
+		CHECK(ck != nullptr);
+		CHECK_EQ(ck->args[16], 0); /* no gate half */
+		CHECK(s1b_all_launches(st, "dsa_kpool_compress", 2, 70u, 1u, 256u));
+		const mock_hip_launch_record *cp = mla_find(st, "dsa_kpool_compress");
+		CHECK(cp != nullptr);
+		CHECK_EQ(cp->args[4], 1);
+		CHECK_EQ(cp->args[6], 0); /* pooled key = the key itself */
+		/* limit seq = 64: the first 64 tokens are dense, the last 6 sparse over 70 single-token blocks (2 score tiles) */
+		CHECK(s1b_all_launches(st, "dsa_index_score", 2, 2u, 6u, 256u));
+		CHECK(s1b_all_launches(st, "dsa_topk_select", 2, 6u, 1u, 256u));
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
 }
@@ -10301,6 +10994,7 @@ void run_tests(const std::string &mock_lib_path)
 
 	/* 17. DeepSeek-family MLA: compressed latent KV, absorbed / decompressed attention, noaux_tc routing, MTP */
 	test_hip_mla(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_glm5(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* Verify zero VRAM and host leaks on teardown */
 	CHECK(get_state()->active_allocs == 0);
