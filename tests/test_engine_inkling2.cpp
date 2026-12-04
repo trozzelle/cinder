@@ -2329,6 +2329,91 @@ void test_engine_prefix_cache_hit()
 	}
 }
 
+/*
+ * Geometry arithmetic never wraps: a request or a model whose block counts or snapshot offsets overflow their
+ * integer type is rejected, never turned into a smaller allocation or a garbled layout than it needs.
+ */
+void test_kv_ring_block_overflow_guard()
+{
+	const std::string p = tmp_path("kvring_ovf");
+	CHECK(!write_model(p, 7u).empty(), "write model");
+	Loaded m;
+	std::string err;
+	int rc = open_model_store(p, m.store, &err);
+	unlink(p.c_str());
+	CHECK(rc == 0 && m.store->parse_model_config(m.cfg, &err) == 0, "open + parse");
+	const auto sched = inkling2_visit_schedule(m.cfg);
+
+	/*
+	 * 16 slots over a sliding window and a context of 2^32 - 1 tokens: every slot rings over 2^28 blocks and
+	 * 16 * 2^28 wraps 32 bits to zero. Layer 0 alone is a sliding layer, so no block pool is sized (and nothing
+	 * allocated) before the ring product is formed.
+	 */
+	ModelConfig wide = m.cfg;
+	wide.inkling2.sliding_window = 0xFFFFFFFFu;
+	KvPoolConfig huge = kv_cfg(16u);
+	huge.max_seq_len  = 0xFFFFFFFFu;
+	Inkling2KvState kv;
+	CHECK(kv.configure(wide, sched, 0u, 1u, huge) == -EINVAL, "16 slots * 2^28 ring blocks wrap 32 bits");
+	CHECK(!kv.configured(), "a rejected configure leaves nothing behind");
+
+	huge.max_slots = 15u; /* 15 * 2^28 is the largest ring product that still fits 32 bits */
+	CHECK(kv.configure(wide, sched, 0u, 1u, huge) == 0, "the largest ring that fits is accepted");
+	CHECK(kv.visit(0u).ring_blocks == (1u << 28) && kv.visit(0u).phys_blocks == 15u * (1u << 28),
+	      "ring geometry at the limit");
+	std::printf("  [PASS] KV geometry: slots * ring blocks overflow is rejected, the largest fitting ring is accepted\n");
+}
+
+void test_snapshot_layout_overflow_guard()
+{
+	const std::string p = tmp_path("snap_ovf");
+	CHECK(!write_model(p, 7u).empty(), "write model");
+	Loaded m;
+	std::string err;
+	int rc = open_model_store(p, m.store, &err);
+	unlink(p.c_str());
+	CHECK(rc == 0 && m.store->parse_model_config(m.cfg, &err) == 0, "open + parse");
+	const auto sched = inkling2_visit_schedule(m.cfg);
+
+	/*
+	 * KV rows of 2^31 bytes (2^14 heads x 2^16 dims, F16) over 2^32 - 1 tokens make one entry span about 2^64
+	 * bytes: the running offset wraps 64 bits to a small number the 2^63 size limit would accept.
+	 */
+	ModelConfig fat = m.cfg;
+	fat.n_kv_heads  = 1u << 14;
+	fat.head_dim    = 1u << 16;
+	Inkling2SnapshotLayout lay;
+	CHECK(inkling2_snapshot_layout(fat, sched, 0u, kLayers, 0xFFFFFFFFu, KvCacheType::F16, KvCacheType::F16,
+				       lay) == -EINVAL,
+	      "full entries of 2^32 - 1 rows wrap the offsets");
+	CHECK(lay.visits.empty() && lay.total_bytes == 0u, "a rejected layout is empty");
+	fat.inkling2.sliding_window = 0xFFFFFFFFu; /* sliding entries as large as full ones: the very first entry wraps */
+	CHECK(inkling2_snapshot_layout(fat, sched, 0u, kLayers, 0xFFFFFFFFu, KvCacheType::F16, KvCacheType::F16,
+				       lay) == -EINVAL,
+	      "sliding entries of 2^32 - 1 rows wrap the offsets too");
+	CHECK(lay.visits.empty() && lay.total_bytes == 0u, "a rejected layout is empty");
+
+	/* Large but representable layouts keep exact offsets, well above 2^32. */
+	fat.inkling2.sliding_window = kWindow;
+	const uint32_t rows = 1u << 20;
+	CHECK(inkling2_snapshot_layout(fat, sched, 0u, kLayers, rows, KvCacheType::F16, KvCacheType::F16, lay) == 0,
+	      "a 2^20-row layout of 2^31-byte rows fits");
+	const uint64_t row_bytes = 1ull << 31; /* K or V of one position */
+	const uint64_t conv      = static_cast<uint64_t>(inkling2_conv_channels(fat)) * (kConv - 1u) * sizeof(float);
+	CHECK(lay.conv_bytes == conv, "conv bytes of one visit");
+	uint64_t cursor = sizeof(StateSnapshotHeader);
+	for (const auto &sv : lay.visits) {
+		const uint64_t n = is_swa_layer(sched[sv.visit].layer) ? kWindow : rows;
+		CHECK(sv.n_rows == n, "rows per entry");
+		CHECK(sv.k_offset == cursor && sv.v_offset == cursor + n * row_bytes &&
+			      sv.conv_offset == cursor + 2u * n * row_bytes,
+		      "offsets chain exactly past 2^32");
+		cursor += 2u * n * row_bytes + conv;
+	}
+	CHECK(lay.total_bytes == cursor && cursor > (1ull << 32), "entries tile the payload");
+	std::printf("  [PASS] snapshot layout: offset wraparound is rejected, huge exact layouts keep exact offsets\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2350,6 +2435,8 @@ int main()
 	test_quantized_kv_tracks_f16();
 	test_cow_blocks_and_state_snapshots();
 	test_engine_prefix_cache_hit();
+	test_kv_ring_block_overflow_guard();
+	test_snapshot_layout_overflow_guard();
 	if (g_fails) {
 		std::printf("test_engine_inkling2: %d FAILED\n", g_fails);
 		return 1;

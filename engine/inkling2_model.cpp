@@ -551,16 +551,19 @@ int inkling2_snapshot_layout(const ModelConfig &cfg,
 		e.n_rows    = e.swa ? std::min(seq_len, ik.sliding_window) : seq_len;
 		e.pos_start = seq_len - e.n_rows;
 
-		uint64_t k_bytes = 0u, v_bytes = 0u;
+		/* Every running sum is checked: a wrapped offset would pass the size limit below as a small number. */
+		uint64_t k_bytes = 0u, v_bytes = 0u, v_off = 0u, conv_off = 0u, next = 0u;
 		if (__builtin_mul_overflow(static_cast<uint64_t>(e.n_rows), k_row, &k_bytes) ||
-		    __builtin_mul_overflow(static_cast<uint64_t>(e.n_rows), v_row, &v_bytes))
+		    __builtin_mul_overflow(static_cast<uint64_t>(e.n_rows), v_row, &v_bytes) ||
+		    __builtin_add_overflow(off, k_bytes, &v_off) ||
+		    __builtin_add_overflow(v_off, v_bytes, &conv_off) ||
+		    __builtin_add_overflow(conv_off, conv, &next) ||
+		    next > std::numeric_limits<size_t>::max() / 2u)
 			return -EINVAL;
 		e.k_offset    = static_cast<size_t>(off);
-		e.v_offset    = static_cast<size_t>(off + k_bytes);
-		e.conv_offset = static_cast<size_t>(off + k_bytes + v_bytes);
-		off += k_bytes + v_bytes + conv;
-		if (off > std::numeric_limits<size_t>::max() / 2u)
-			return -EINVAL;
+		e.v_offset    = static_cast<size_t>(v_off);
+		e.conv_offset = static_cast<size_t>(conv_off);
+		off           = next;
 		visits.push_back(e);
 	}
 	out.total_bytes = static_cast<size_t>(off);
@@ -633,7 +636,13 @@ int Inkling2KvState::configure(const ModelConfig &cfg,
 	for (Inkling2VisitKv &g : visits) {
 		if (!g.owned)
 			continue;
-		g.phys_blocks = (g.ring_blocks != 0u) ? kv.max_slots * g.ring_blocks : pool_blocks;
+		/* A sliding visit keeps a private ring per slot: its 32-bit block count must not wrap. */
+		if (g.ring_blocks != 0u) {
+			if (__builtin_mul_overflow(kv.max_slots, g.ring_blocks, &g.phys_blocks))
+				return -EINVAL;
+		} else {
+			g.phys_blocks = pool_blocks;
+		}
 		uint64_t blk = 0u, bytes = 0u;
 		if (__builtin_mul_overflow(static_cast<uint64_t>(g.phys_blocks) * cfg.n_kv_heads,
 					   static_cast<uint64_t>(kKvBlockSize) * std::max(k_rb, v_rb), &blk) ||
