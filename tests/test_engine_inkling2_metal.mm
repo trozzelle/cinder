@@ -738,7 +738,11 @@ void test_fused_copy_bank_and_prep_commit(id<MTLDevice> dev, id<MTLCommandQueue>
 	[bdst release];
 	[cb_pso release];
 
-	/* ink2_qkrv_kv_commit vs ink2_qkrv_prep + ink2_kv_commit across ring wrap-around. */
+	/*
+	 * ink2_qkrv_kv_commit vs ink2_qkrv_prep + ink2_kv_commit on a wrapped sliding ring (slot 1 of 2) for
+	 * every cache row format. A quantized store scales K / V in place before packing, so afterwards the
+	 * scratch holds exactly the values the CPU codec has to reproduce byte for byte.
+	 */
 	auto mk_pso = [&](const char *name) -> id<MTLComputePipelineState> {
 		id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
 		if (fn == nil)
@@ -752,7 +756,9 @@ void test_fused_copy_bank_and_prep_commit(id<MTLDevice> dev, id<MTLCommandQueue>
 	id<MTLComputePipelineState> p_fuse = mk_pso("ink2_qkrv_kv_commit");
 	CHECK(p_prep != nil && p_comm != nil && p_fuse != nil, "prep/commit/fused PSOs");
 
-	const uint32_t H = 4u, Hkv = 2u, hd = 32u, R = 8u, rows = 4u, pos = 11u;
+	const uint32_t H = 4u, Hkv = 2u, hd = 32u, R = 8u;
+	const uint32_t ring_blocks = 2u, ring_base = 2u; /* slot 1 of a 2-slot ring */
+	const uint32_t pos = 40u;                        /* ring block (40 >> 4) % 2 = 0, row 8: the ring has wrapped */
 	const uint32_t kvd = Hkv * hd;
 	const std::vector<float> q0 = random_floats(rng, H * hd, 2.0f);
 	const std::vector<float> qc = random_floats(rng, H * hd, 1.0f);
@@ -760,71 +766,153 @@ void test_fused_copy_bank_and_prep_commit(id<MTLDevice> dev, id<MTLCommandQueue>
 	const std::vector<float> rc = random_floats(rng, H * R, 1.0f);
 	const std::vector<float> k0 = random_floats(rng, kvd, 2.0f);
 	const std::vector<float> v0 = random_floats(rng, kvd, 2.0f);
-	const std::vector<uint16_t> cache_init(rows * kvd, 0x3C00u);
+	struct Fmt {
+		const char *name;
+		KvCacheType k, v;
+	};
+	const Fmt fmts[] = {{"F16", KvCacheType::F16, KvCacheType::F16},
+			    {"Q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0},
+			    {"Q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0},
+			    {"K Q8_0 / V Q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0}};
+	id<MTLBuffer> btab = alloc(dev, 16u); /* a sliding visit never reads the block table */
+	for (const Fmt &f : fmts) {
+		const uint32_t krb = static_cast<uint32_t>(kv_row_bytes(f.k, hd));
+		const uint32_t vrb = static_cast<uint32_t>(kv_row_bytes(f.v, hd));
+		const size_t kpool_bytes = static_cast<size_t>(2u * ring_blocks) * Hkv * 16u * krb;
+		const size_t vpool_bytes = static_cast<size_t>(2u * ring_blocks) * Hkv * 16u * vrb;
+		const std::vector<uint8_t> kinit(kpool_bytes, 0x3Cu), vinit(vpool_bytes, 0x3Cu);
 
-	id<MTLBuffer> bq1 = upload_vec(dev, q0), bq2 = upload_vec(dev, q0);
-	id<MTLBuffer> br1 = upload_vec(dev, r0), br2 = upload_vec(dev, r0);
-	id<MTLBuffer> bqc = upload_vec(dev, qc), brc = upload_vec(dev, rc);
-	id<MTLBuffer> bk  = upload_vec(dev, k0), bv  = upload_vec(dev, v0);
-	id<MTLBuffer> bkc = alloc(dev, kvd * sizeof(uint16_t));
-	id<MTLBuffer> bvc = alloc(dev, kvd * sizeof(uint16_t));
-	id<MTLBuffer> bkr1 = upload_vec(dev, cache_init), bvr1 = upload_vec(dev, cache_init);
-	id<MTLBuffer> bkr2 = upload_vec(dev, cache_init), bvr2 = upload_vec(dev, cache_init);
+		id<MTLBuffer> bq1 = upload_vec(dev, q0), bq2 = upload_vec(dev, q0);
+		id<MTLBuffer> br1 = upload_vec(dev, r0), br2 = upload_vec(dev, r0);
+		id<MTLBuffer> bqc = upload_vec(dev, qc), brc = upload_vec(dev, rc);
+		id<MTLBuffer> bk1 = upload_vec(dev, k0), bk2 = upload_vec(dev, k0);
+		id<MTLBuffer> bv1 = upload_vec(dev, v0), bv2 = upload_vec(dev, v0);
+		id<MTLBuffer> bkc = alloc(dev, static_cast<size_t>(Hkv) * krb);
+		id<MTLBuffer> bvc = alloc(dev, static_cast<size_t>(Hkv) * vrb);
+		id<MTLBuffer> bkr1 = upload_vec(dev, kinit), bvr1 = upload_vec(dev, vinit);
+		id<MTLBuffer> bkr2 = upload_vec(dev, kinit), bvr2 = upload_vec(dev, vinit);
 
-	const bool ok_ref = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
-		Ink2PrepParams pp{1u, pos, H, Hkv, hd, R, 4u, 1u, 0.1f, 3.0f, 1.5f, 1e-6f};
-		[enc setComputePipelineState:p_prep];
-		[enc setBuffer:bq1 offset:0 atIndex:0];
-		[enc setBuffer:bqc offset:0 atIndex:1];
-		[enc setBuffer:br1 offset:0 atIndex:2];
-		[enc setBuffer:brc offset:0 atIndex:3];
-		[enc setBuffer:bk offset:0 atIndex:4];
-		[enc setBuffer:bv offset:0 atIndex:5];
-		[enc setBuffer:bkc offset:0 atIndex:6];
-		[enc setBuffer:bvc offset:0 atIndex:7];
-		[enc setBytes:&pp length:sizeof(pp) atIndex:8];
-		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		const bool ok_ref = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			Ink2PrepParams pp{};
+			pp.n = 1u;
+			pp.pos = pos;
+			pp.H = H;
+			pp.Hkv = Hkv;
+			pp.hd = hd;
+			pp.R = R;
+			pp.log_floor = 4u;
+			pp.use_tau = 1u;
+			pp.alpha = 0.1f;
+			pp.qk_clip = 3.0f;
+			pp.rel_clip = 1.5f;
+			pp.rms_eps = 1e-6f;
+			pp.kv_type_k = static_cast<uint32_t>(f.k);
+			pp.kv_type_v = static_cast<uint32_t>(f.v);
+			pp.k_row_bytes = krb;
+			pp.v_row_bytes = vrb;
+			[enc setComputePipelineState:p_prep];
+			[enc setBuffer:bq1 offset:0 atIndex:0];
+			[enc setBuffer:bqc offset:0 atIndex:1];
+			[enc setBuffer:br1 offset:0 atIndex:2];
+			[enc setBuffer:brc offset:0 atIndex:3];
+			[enc setBuffer:bk1 offset:0 atIndex:4];
+			[enc setBuffer:bv1 offset:0 atIndex:5];
+			[enc setBuffer:bkc offset:0 atIndex:6];
+			[enc setBuffer:bvc offset:0 atIndex:7];
+			[enc setBytes:&pp length:sizeof(pp) atIndex:8];
+			[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-		Ink2CommitParams cp{pos, kvd, rows, 0u, 1u, 0u, 0u, 0u};
-		[enc setComputePipelineState:p_comm];
-		[enc setBuffer:bkc offset:0 atIndex:0];
-		[enc setBuffer:bvc offset:0 atIndex:1];
-		[enc setBuffer:bkr1 offset:0 atIndex:2];
-		[enc setBuffer:bvr1 offset:0 atIndex:3];
-		[enc setBytes:&cp length:sizeof(cp) atIndex:4];
-		[enc dispatchThreads:MTLSizeMake(kvd, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
-		return 0;
-	});
-	const bool ok_fuse = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
-		Ink2PrepCommitParams pcp{pos, rows, H, Hkv, hd, R, 4u, 1u, 0.1f, 3.0f, 1.5f, 1e-6f};
-		[enc setComputePipelineState:p_fuse];
-		[enc setBuffer:bq2 offset:0 atIndex:0];
-		[enc setBuffer:bqc offset:0 atIndex:1];
-		[enc setBuffer:br2 offset:0 atIndex:2];
-		[enc setBuffer:brc offset:0 atIndex:3];
-		[enc setBuffer:bk offset:0 atIndex:4];
-		[enc setBuffer:bv offset:0 atIndex:5];
-		[enc setBuffer:bkr2 offset:0 atIndex:6];
-		[enc setBuffer:bvr2 offset:0 atIndex:7];
-		[enc setBytes:&pcp length:sizeof(pcp) atIndex:8];
-		[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
-		return 0;
-	});
-	CHECK(ok_ref && ok_fuse, "prep+commit and fused ink2_qkrv_kv_commit execute");
-	CHECK(diff_of(read_floats(bq2, q0.size()), read_floats(bq1, q0.size())).max_abs == 0.0,
-	      "fused Q output is bit-exact");
-	CHECK(diff_of(read_floats(br2, r0.size()), read_floats(br1, r0.size())).max_abs == 0.0,
-	      "fused rel output is bit-exact");
-	CHECK(std::memcmp([bkr1 contents], [bkr2 contents], rows * kvd * sizeof(uint16_t)) == 0 &&
-	      std::memcmp([bvr1 contents], [bvr2 contents], rows * kvd * sizeof(uint16_t)) == 0,
-	      "fused KV ring output is bit-exact across wrap-around");
+			Ink2CommitParams cp{};
+			cp.pos = pos;
+			cp.Hkv = Hkv;
+			cp.k_row_bytes = krb;
+			cp.v_row_bytes = vrb;
+			cp.ring_blocks = ring_blocks;
+			cp.ring_base = ring_base;
+			cp.t0 = 0u;
+			cp.n_write = 1u;
+			[enc setComputePipelineState:p_comm];
+			[enc setBuffer:bkc offset:0 atIndex:0];
+			[enc setBuffer:bvc offset:0 atIndex:1];
+			[enc setBuffer:bkr1 offset:0 atIndex:2];
+			[enc setBuffer:bvr1 offset:0 atIndex:3];
+			[enc setBuffer:btab offset:0 atIndex:4];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:5];
+			[enc dispatchThreads:MTLSizeMake(Hkv * (std::max(krb, vrb) / 2u), 1u, 1u)
+			 threadsPerThreadgroup:MTLSizeMake(8u, 1u, 1u)];
+			return 0;
+		});
+		const bool ok_fuse = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+			Ink2PrepCommitParams pcp{};
+			pcp.pos = pos;
+			pcp.H = H;
+			pcp.Hkv = Hkv;
+			pcp.hd = hd;
+			pcp.R = R;
+			pcp.log_floor = 4u;
+			pcp.use_tau = 1u;
+			pcp.alpha = 0.1f;
+			pcp.qk_clip = 3.0f;
+			pcp.rel_clip = 1.5f;
+			pcp.rms_eps = 1e-6f;
+			pcp.kv_type_k = static_cast<uint32_t>(f.k);
+			pcp.kv_type_v = static_cast<uint32_t>(f.v);
+			pcp.k_row_bytes = krb;
+			pcp.v_row_bytes = vrb;
+			pcp.ring_blocks = ring_blocks;
+			pcp.ring_base = ring_base;
+			[enc setComputePipelineState:p_fuse];
+			[enc setBuffer:bq2 offset:0 atIndex:0];
+			[enc setBuffer:bqc offset:0 atIndex:1];
+			[enc setBuffer:br2 offset:0 atIndex:2];
+			[enc setBuffer:brc offset:0 atIndex:3];
+			[enc setBuffer:bk2 offset:0 atIndex:4];
+			[enc setBuffer:bv2 offset:0 atIndex:5];
+			[enc setBuffer:bkr2 offset:0 atIndex:6];
+			[enc setBuffer:bvr2 offset:0 atIndex:7];
+			[enc setBytes:&pcp length:sizeof(pcp) atIndex:8];
+			[enc setBuffer:btab offset:0 atIndex:9];
+			[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+			return 0;
+		});
+		CHECK(ok_ref && ok_fuse, "prep+commit and fused ink2_qkrv_kv_commit execute");
+		CHECK(diff_of(read_floats(bq2, q0.size()), read_floats(bq1, q0.size())).max_abs == 0.0,
+		      "fused Q output is bit-exact");
+		CHECK(diff_of(read_floats(br2, r0.size()), read_floats(br1, r0.size())).max_abs == 0.0,
+		      "fused rel output is bit-exact");
+		CHECK(std::memcmp([bkr1 contents], [bkr2 contents], kpool_bytes) == 0 &&
+		      std::memcmp([bvr1 contents], [bvr2 contents], vpool_bytes) == 0,
+		      "fused KV ring output is bit-exact across wrap-around");
 
-	for (id<MTLBuffer> b : {bq1, bq2, br1, br2, bqc, brc, bk, bv, bkc, bvc, bkr1, bvr1, bkr2, bvr2})
-		[b release];
+		/* Quantized rows are byte-identical to the CPU codec applied to the values the kernel packed. */
+		const uint32_t phys = ring_base + ((pos >> 4) % ring_blocks);
+		const uint32_t off  = pos & 15u;
+		struct Stream {
+			KvCacheType t;
+			uint32_t    rb;
+			id<MTLBuffer> vals, pool;
+		};
+		for (const Stream &st : {Stream{f.k, krb, bk2, bkr2}, Stream{f.v, vrb, bv2, bvr2}}) {
+			if (st.t == KvCacheType::F16)
+				continue;
+			const float *vals = static_cast<const float *>([st.vals contents]);
+			const uint8_t *pool = static_cast<const uint8_t *>([st.pool contents]);
+			std::vector<uint8_t> want(st.rb);
+			for (uint32_t h = 0u; h < Hkv; h++) {
+				quantize_kv_row(st.t, vals + h * hd, want.data(), hd);
+				CHECK(std::memcmp(pool + kv_pool_row_offset(phys, h, off, Hkv, st.rb), want.data(), st.rb) == 0,
+				      "quantized KV row == CPU codec of the packed values");
+			}
+		}
+		std::printf("    fused prep+commit %-16s bit-exact vs prep + commit\n", f.name);
+		for (id<MTLBuffer> b : {bq1, bq2, br1, br2, bqc, brc, bk1, bk2, bv1, bv2, bkc, bvc, bkr1, bvr1, bkr2, bvr2})
+			[b release];
+	}
+	[btab release];
 	[p_prep release];
 	[p_comm release];
 	[p_fuse release];
-	std::printf("  [PASS] ink2_copy_bank and decode-fused ink2_qkrv_kv_commit are bit-exact\n");
+	std::printf("  [PASS] ink2_copy_bank and decode-fused ink2_qkrv_kv_commit (F16 / Q8_0 / Q4_0) are bit-exact\n");
 }
 
 void test_situ_registry_contract(id<MTLDevice> dev, id<MTLLibrary> lib)
@@ -904,38 +992,85 @@ void test_situ_registry_contract(id<MTLDevice> dev, id<MTLLibrary> lib)
 
 struct AttnCase {
 	const char *name;
-	uint32_t n, pos, H, Hkv, hd, R, window, rows, rel_extent;
+	uint32_t n, pos, H, Hkv, hd, R, window, ring_blocks, rel_extent;
+	uint32_t committed; /* 1: the token itself is already in the cache (fused decode commit), cache_end = pos + 1 */
 };
 
-std::vector<uint16_t> random_halves(std::mt19937 &rng, size_t n)
-{
-	std::uniform_real_distribution<float> u(-1.0f, 1.0f);
-	std::vector<uint16_t> v(n);
-	for (uint16_t &x : v)
-		x = f32_to_f16(u(rng));
-	return v;
-}
+/* Host mirror of the kernels' paged addressing: a sliding visit rings over its slot's blocks, a full one uses a table row. */
+struct PagedView {
+	uint32_t              ring_blocks = 0u;
+	uint32_t              ring_base   = 0u;
+	std::vector<uint32_t> table;
+	uint32_t phys(uint32_t p) const
+	{
+		const uint32_t lb = p >> 4;
+		return ring_blocks != 0u ? ring_base + lb % ring_blocks : table[lb];
+	}
+};
 
-/* Largest |gpu - reference| of ink2_attention for one geometry and key split. */
+/* Largest |gpu - reference| of ink2_attention for one geometry, key split and cache row formats. */
 double attention_diff(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComputePipelineState> pso,
-		      const AttnCase &c, uint32_t split, bool *ran)
+		      const AttnCase &c, uint32_t split, KvCacheType kt, KvCacheType vt, bool *ran)
 {
 	std::mt19937 rng(1234u + c.pos);
 	const uint32_t kvd = c.Hkv * c.hd;
+	const uint32_t krb = static_cast<uint32_t>(kv_row_bytes(kt, c.hd));
+	const uint32_t vrb = static_cast<uint32_t>(kv_row_bytes(vt, c.hd));
+	const uint32_t cache_end = c.pos + c.committed;
+	const uint32_t total = c.pos + c.n;
 	const std::vector<float> q = random_floats(rng, static_cast<size_t>(c.n) * c.H * c.hd, 1.0f);
 	const std::vector<float> rel = random_floats(rng, static_cast<size_t>(c.n) * c.H * c.R, 1.0f);
 	const std::vector<float> sink = random_floats(rng, static_cast<size_t>(c.n) * c.H, 2.0f);
 	const std::vector<float> gate = random_floats(rng, static_cast<size_t>(c.n) * c.H * c.hd, 2.0f);
 	const std::vector<float> bias = random_floats(rng, static_cast<size_t>(c.rel_extent) * c.R, 0.5f);
-	const std::vector<uint16_t> kc = random_halves(rng, static_cast<size_t>(c.n) * kvd);
-	const std::vector<uint16_t> vc = random_halves(rng, static_cast<size_t>(c.n) * kvd);
-	const std::vector<uint16_t> kr = random_halves(rng, static_cast<size_t>(c.rows) * kvd);
-	const std::vector<uint16_t> vr = random_halves(rng, static_cast<size_t>(c.rows) * kvd);
+	const std::vector<float> kf = random_floats(rng, static_cast<size_t>(total) * kvd, 1.0f);
+	const std::vector<float> vf = random_floats(rng, static_cast<size_t>(total) * kvd, 1.0f);
+
+	PagedView view;
+	view.ring_blocks = c.ring_blocks;
+	uint32_t pool_blocks = 0u;
+	std::vector<uint32_t> tables;
+	if (c.ring_blocks != 0u) {
+		view.ring_base = c.ring_blocks; /* slot 1 of 2 */
+		pool_blocks    = 2u * c.ring_blocks;
+		tables.assign(2u, 0u);
+	} else {
+		const uint32_t nblk = (total + 15u) / 16u + 1u;
+		pool_blocks = nblk;
+		view.table.resize(nblk);
+		for (uint32_t b = 0u; b < nblk; b++)
+			view.table[b] = nblk - 1u - b; /* reversed: no block maps to itself */
+		tables.assign(2u * nblk, kInvalidKvBlock); /* slot 0's row stays invalid; the kernel gets slot 1's */
+		std::copy(view.table.begin(), view.table.end(), tables.begin() + nblk);
+	}
+	const uint32_t table_off = c.ring_blocks != 0u ? 0u : static_cast<uint32_t>(view.table.size() * sizeof(uint32_t));
+	std::vector<uint8_t> kpool(static_cast<size_t>(pool_blocks) * c.Hkv * 16u * krb, 0xA5u);
+	std::vector<uint8_t> vpool(static_cast<size_t>(pool_blocks) * c.Hkv * 16u * vrb, 0xA5u);
+	std::vector<uint8_t> kstage(static_cast<size_t>(c.n) * c.Hkv * krb, 0u);
+	std::vector<uint8_t> vstage(static_cast<size_t>(c.n) * c.Hkv * vrb, 0u);
+
+	auto row_k = [&](uint32_t j, uint32_t g) -> uint8_t * {
+		if (j >= cache_end)
+			return &kstage[(static_cast<size_t>(j - c.pos) * c.Hkv + g) * krb];
+		return &kpool[kv_pool_row_offset(view.phys(j), g, j & 15u, c.Hkv, krb)];
+	};
+	auto row_v = [&](uint32_t j, uint32_t g) -> uint8_t * {
+		if (j >= cache_end)
+			return &vstage[(static_cast<size_t>(j - c.pos) * c.Hkv + g) * vrb];
+		return &vpool[kv_pool_row_offset(view.phys(j), g, j & 15u, c.Hkv, vrb)];
+	};
+	for (uint32_t j = 0u; j < total; j++) { /* increasing positions: the newest writer of a ring row wins */
+		for (uint32_t g = 0u; g < c.Hkv; g++) {
+			quantize_kv_row(kt, &kf[(static_cast<size_t>(j) * c.Hkv + g) * c.hd], row_k(j, g), c.hd);
+			quantize_kv_row(vt, &vf[(static_cast<size_t>(j) * c.Hkv + g) * c.hd], row_v(j, g), c.hd);
+		}
+	}
 
 	id<MTLBuffer> bq = upload_vec(dev, q), brel = upload_vec(dev, rel), bsink = upload_vec(dev, sink);
 	id<MTLBuffer> bgate = upload_vec(dev, gate), bbias = upload_vec(dev, bias);
-	id<MTLBuffer> bkc = upload_vec(dev, kc), bvc = upload_vec(dev, vc);
-	id<MTLBuffer> bkr = upload_vec(dev, kr), bvr = upload_vec(dev, vr);
+	id<MTLBuffer> bks = upload_vec(dev, kstage), bvs = upload_vec(dev, vstage);
+	id<MTLBuffer> bkp = upload_vec(dev, kpool), bvp = upload_vec(dev, vpool);
+	id<MTLBuffer> btab = upload_vec(dev, tables);
 	id<MTLBuffer> bout = alloc(dev, static_cast<size_t>(c.n) * c.H * c.hd * sizeof(float));
 
 	Ink2AttnParams ap{};
@@ -946,16 +1081,23 @@ double attention_diff(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComput
 	ap.hd = c.hd;
 	ap.R = c.R;
 	ap.window = c.window;
-	ap.rows = c.rows;
+	ap.cache_end = cache_end;
 	ap.rel_extent = c.rel_extent;
 	ap.scale = 1.0f / std::sqrt(static_cast<float>(c.hd));
 	ap.split = split;
+	ap.kv_type_k = static_cast<uint32_t>(kt);
+	ap.kv_type_v = static_cast<uint32_t>(vt);
+	ap.k_row_bytes = krb;
+	ap.v_row_bytes = vrb;
+	ap.ring_blocks = c.ring_blocks;
+	ap.ring_base = view.ring_base;
 	*ran = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
 		[enc setComputePipelineState:pso];
-		id<MTLBuffer> bufs[] = {bq, brel, bsink, bgate, bkc, bvc, bkr, bvr, bbias, bout};
+		id<MTLBuffer> bufs[] = {bq, brel, bsink, bgate, bks, bvs, bkp, bvp, bbias, bout};
 		for (NSUInteger i = 0u; i < 10u; i++)
 			[enc setBuffer:bufs[i] offset:0 atIndex:i];
 		[enc setBytes:&ap length:sizeof(ap) atIndex:10];
+		[enc setBuffer:btab offset:table_off atIndex:11];
 		const uint32_t pairs_per_tg = 8u / split;
 		[enc dispatchThreadgroups:MTLSizeMake((c.n * c.H + pairs_per_tg - 1u) / pairs_per_tg, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
@@ -971,12 +1113,8 @@ double attention_diff(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComput
 			const size_t th = static_cast<size_t>(t) * c.H + h;
 			std::vector<double> s;
 			for (uint32_t j = j0; j <= pa; j++) {
-				const uint16_t *krow = (j >= c.pos) ? &kc[static_cast<size_t>(j - c.pos) * kvd + g * c.hd]
-								    : &kr[static_cast<size_t>(j % c.rows) * kvd + g * c.hd];
-				double dp = 0.0;
-				for (uint32_t d = 0u; d < c.hd; d++)
-					dp += static_cast<double>(q[th * c.hd + d]) * static_cast<double>(f16_to_f32(krow[d]));
-				double sc = dp * static_cast<double>(ap.scale);
+				double sc = static_cast<double>(dot_kv_row(kt, row_k(j, g), &q[th * c.hd], c.hd)) *
+					    static_cast<double>(ap.scale);
 				const uint32_t dist = pa - j;
 				if (dist < c.rel_extent)
 					for (uint32_t r = 0u; r < c.R; r++)
@@ -988,15 +1126,11 @@ double attention_diff(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComput
 			for (double v : s)
 				m = std::max(m, v);
 			double denom = std::exp(static_cast<double>(sink[th]) - m);
-			std::vector<double> acc(c.hd, 0.0);
+			std::vector<float> acc(c.hd, 0.0f);
 			for (size_t i = 0u; i < s.size(); i++) {
 				const double w = std::exp(s[i] - m);
 				denom += w;
-				const uint32_t j = j0 + static_cast<uint32_t>(i);
-				const uint16_t *vrow = (j >= c.pos) ? &vc[static_cast<size_t>(j - c.pos) * kvd + g * c.hd]
-								    : &vr[static_cast<size_t>(j % c.rows) * kvd + g * c.hd];
-				for (uint32_t d = 0u; d < c.hd; d++)
-					acc[d] += w * static_cast<double>(f16_to_f32(vrow[d]));
+				axpy_kv_row(vt, row_v(j0 + static_cast<uint32_t>(i), g), static_cast<float>(w), acc.data(), c.hd);
 			}
 			for (uint32_t d = 0u; d < c.hd; d++) {
 				const double gt = gate[th * c.hd + d];
@@ -1005,7 +1139,7 @@ double attention_diff(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLComput
 		}
 	}
 	const Diff d = diff_of(read_floats(bout, want.size()), want);
-	for (id<MTLBuffer> b : {bq, brel, bsink, bgate, bbias, bkc, bvc, bkr, bvr, bout})
+	for (id<MTLBuffer> b : {bq, brel, bsink, bgate, bbias, bks, bvs, bkp, bvp, btab, bout})
 		[b release];
 	return d.max_abs;
 }
@@ -1021,77 +1155,134 @@ void test_attention_kernels(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTL
 
 	/* Geometry of the real checkpoint (hd 128, 16 relative channels, 3 query heads per KV head), an
 	 * odd head size with a scalar relative-bias tail, and the widest supported head. Cases cross
-	 * 32-key blocks, the window edge, ring wrap-around and the chunk / cache boundary. */
+	 * 32-key blocks, the window edge, ring wrap-around, the chunk / cache boundary, table-addressed
+	 * (reversed block table) full attention and the decode that already committed its own key. */
 	const AttnCase cases[] = {
-		{"decode, full attention, 201 keys", 1u, 200u, 6u, 2u, 128u, 16u, 0u, 256u, 150u},
-		{"decode, window 100 on a 100-row ring past a wrap", 1u, 300u, 6u, 2u, 128u, 16u, 100u, 100u, 1024u},
-		{"chunk of 40 across cache and chunk keys", 40u, 75u, 6u, 2u, 128u, 16u, 64u, 64u, 48u},
-		{"hd 20, R 3, 3 tokens", 3u, 90u, 4u, 2u, 20u, 3u, 0u, 128u, 60u},
-		{"hd 256, R 64, window 50", 2u, 70u, 2u, 1u, 256u, 64u, 50u, 64u, 40u},
+		{"decode, table-addressed full attention, 201 keys", 1u, 200u, 6u, 2u, 128u, 16u, 0u, 0u, 150u, 1u},
+		{"decode, window 100 on an 8-block ring past a wrap", 1u, 300u, 6u, 2u, 128u, 16u, 100u, 8u, 1024u, 1u},
+		{"chunk of 40 across cache and chunk keys, 5-block ring", 40u, 75u, 6u, 2u, 128u, 16u, 64u, 5u, 48u, 0u},
+		{"hd 20, R 3, 3 tokens, table-addressed", 3u, 90u, 4u, 2u, 20u, 3u, 0u, 0u, 60u, 0u},
+		{"hd 256, R 64, window 50, 5-block ring", 2u, 70u, 2u, 1u, 256u, 64u, 50u, 5u, 40u, 0u},
 	};
+	struct Fmt {
+		const char *name;
+		KvCacheType k, v;
+	};
+	const Fmt fmts[] = {{"F16", KvCacheType::F16, KvCacheType::F16},
+			    {"Q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0},
+			    {"Q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0},
+			    {"K Q4_0 / V F16", KvCacheType::Q4_0, KvCacheType::F16}};
 	double worst = 0.0;
 	for (const AttnCase &c : cases) {
-		double case_worst = 0.0;
-		for (uint32_t split : {1u, 2u, 4u, 8u}) {
-			bool ran = false;
-			const double d = attention_diff(dev, queue, pso, c, split, &ran);
-			CHECK(ran, "attention kernel executes");
-			case_worst = std::max(case_worst, d);
+		for (const Fmt &f : fmts) {
+			if (c.hd % 32u != 0u && f.k != KvCacheType::F16)
+				continue; /* quantized rows need whole groups of 32 */
+			if (c.hd % 32u != 0u && f.v != KvCacheType::F16)
+				continue;
+			double case_worst = 0.0;
+			for (uint32_t split : {1u, 2u, 4u, 8u}) {
+				bool ran = false;
+				const double d = attention_diff(dev, queue, pso, c, split, f.k, f.v, &ran);
+				CHECK(ran, "attention kernel executes");
+				case_worst = std::max(case_worst, d);
+			}
+			std::printf("    attention %-52s %-15s max |gpu - ref| over splits 1/2/4/8 = %.3e\n", c.name,
+				    f.name, case_worst);
+			CHECK(case_worst < 5e-5, "ink2_attention matches the reference for every key split and KV format");
+			worst = std::max(worst, case_worst);
 		}
-		std::printf("    attention %-52s max |gpu - ref| over splits 1/2/4/8 = %.3e\n", c.name, case_worst);
-		CHECK(case_worst < 5e-5, "ink2_attention matches the reference for every key split");
-		worst = std::max(worst, case_worst);
 	}
 	[pso release];
 
-	/* ink2_kv_commit: the newest token wins every ring row and rows beyond the chunk stay untouched. */
+	/*
+	 * ink2_kv_commit: the newest token wins every ring row of a sliding visit, a table-addressed visit
+	 * keeps every token, and rows beyond the chunk stay untouched.
+	 */
 	id<MTLFunction> cfn = [lib newFunctionWithName:@"ink2_kv_commit"];
 	CHECK(cfn != nil, "ink2_kv_commit is in the library");
 	id<MTLComputePipelineState> cpso = [dev newComputePipelineStateWithFunction:cfn error:&err];
 	[cfn release];
 	CHECK(cpso != nil, "ink2_kv_commit pipeline");
-	struct CommitCase { uint32_t n, pos, rows; };
-	for (const CommitCase &cc : {CommitCase{50u, 30u, 16u}, CommitCase{5u, 14u, 16u}, CommitCase{16u, 0u, 16u}}) {
-		const uint32_t kvd = 8u;
-		std::mt19937 rng(77u + cc.n);
-		const std::vector<uint16_t> kc = random_halves(rng, static_cast<size_t>(cc.n) * kvd);
-		const std::vector<uint16_t> vc = random_halves(rng, static_cast<size_t>(cc.n) * kvd);
-		std::vector<uint16_t> kr(static_cast<size_t>(cc.rows) * kvd, 0x7bffu), vr = kr; /* sentinel: 65504 */
-		id<MTLBuffer> bkc = upload_vec(dev, kc), bvc = upload_vec(dev, vc);
-		id<MTLBuffer> bkr = upload_vec(dev, kr), bvr = upload_vec(dev, vr);
-		Ink2CommitParams cp{};
-		cp.pos = cc.pos;
-		cp.kvd = kvd;
-		cp.rows = cc.rows;
-		cp.t0 = cc.n > cc.rows ? cc.n - cc.rows : 0u;
-		cp.n_write = cc.n - cp.t0;
-		const bool ok = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
-			[enc setComputePipelineState:cpso];
-			[enc setBuffer:bkc offset:0 atIndex:0];
-			[enc setBuffer:bvc offset:0 atIndex:1];
-			[enc setBuffer:bkr offset:0 atIndex:2];
-			[enc setBuffer:bvr offset:0 atIndex:3];
-			[enc setBytes:&cp length:sizeof(cp) atIndex:4];
-			[enc dispatchThreads:MTLSizeMake(cp.n_write * kvd, 1u, 1u)
-			    threadsPerThreadgroup:MTLSizeMake(8u, 1u, 1u)];
-			return 0;
-		});
-		CHECK(ok, "kv commit executes");
-		std::vector<uint16_t> want_k = kr, want_v = vr;
-		for (uint32_t t = cp.t0; t < cc.n; t++)
-			for (uint32_t i = 0u; i < kvd; i++) {
-				want_k[static_cast<size_t>((cc.pos + t) % cc.rows) * kvd + i] = kc[static_cast<size_t>(t) * kvd + i];
-				want_v[static_cast<size_t>((cc.pos + t) % cc.rows) * kvd + i] = vc[static_cast<size_t>(t) * kvd + i];
+	struct CommitCase {
+		uint32_t n, pos, ring_blocks;
+	};
+	const CommitCase ccases[] = {{50u, 30u, 2u}, {5u, 14u, 2u}, {32u, 0u, 2u}, {40u, 8u, 0u}};
+	const Fmt cfmts[] = {{"F16", KvCacheType::F16, KvCacheType::F16},
+			     {"K Q8_0 / V Q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0},
+			     {"K Q4_0 / V Q8_0", KvCacheType::Q4_0, KvCacheType::Q8_0}};
+	const uint32_t Hkv = 2u, hd = 32u;
+	for (const CommitCase &cc : ccases) {
+		for (const Fmt &f : cfmts) {
+			const uint32_t krb = static_cast<uint32_t>(kv_row_bytes(f.k, hd));
+			const uint32_t vrb = static_cast<uint32_t>(kv_row_bytes(f.v, hd));
+			std::mt19937 rng(77u + cc.n);
+			std::uniform_int_distribution<int> byte(0, 255);
+			std::vector<uint8_t> kc(static_cast<size_t>(cc.n) * Hkv * krb), vc(static_cast<size_t>(cc.n) * Hkv * vrb);
+			for (uint8_t &b : kc)
+				b = static_cast<uint8_t>(byte(rng));
+			for (uint8_t &b : vc)
+				b = static_cast<uint8_t>(byte(rng));
+			PagedView view;
+			view.ring_blocks = cc.ring_blocks;
+			uint32_t pool_blocks;
+			if (cc.ring_blocks != 0u) {
+				view.ring_base = cc.ring_blocks;
+				pool_blocks    = 2u * cc.ring_blocks;
+			} else {
+				pool_blocks = (cc.pos + cc.n + 15u) / 16u + 1u;
+				view.table.resize(pool_blocks);
+				for (uint32_t b = 0u; b < pool_blocks; b++)
+					view.table[b] = (b * 3u + 1u) % pool_blocks; /* a permutation: pool_blocks is coprime to 3 */
 			}
-		const uint16_t *gk = static_cast<const uint16_t *>([bkr contents]);
-		const uint16_t *gv = static_cast<const uint16_t *>([bvr contents]);
-		CHECK(std::equal(want_k.begin(), want_k.end(), gk) && std::equal(want_v.begin(), want_v.end(), gv),
-		      "ring rows hold the newest chunk tokens and nothing else");
-		for (id<MTLBuffer> b : {bkc, bvc, bkr, bvr})
-			[b release];
+			const std::vector<uint8_t> kinit(static_cast<size_t>(pool_blocks) * Hkv * 16u * krb, 0x7Bu);
+			const std::vector<uint8_t> vinit(static_cast<size_t>(pool_blocks) * Hkv * 16u * vrb, 0x7Bu);
+			std::vector<uint32_t> tab = view.table.empty() ? std::vector<uint32_t>(1u, 0u) : view.table;
+			id<MTLBuffer> bkc = upload_vec(dev, kc), bvc = upload_vec(dev, vc);
+			id<MTLBuffer> bkr = upload_vec(dev, kinit), bvr = upload_vec(dev, vinit);
+			id<MTLBuffer> btab = upload_vec(dev, tab);
+			const uint32_t keep = cc.ring_blocks != 0u ? cc.ring_blocks * 16u : cc.n;
+			Ink2CommitParams cp{};
+			cp.pos = cc.pos;
+			cp.Hkv = Hkv;
+			cp.k_row_bytes = krb;
+			cp.v_row_bytes = vrb;
+			cp.ring_blocks = cc.ring_blocks;
+			cp.ring_base = view.ring_base;
+			cp.t0 = cc.n > keep ? cc.n - keep : 0u;
+			cp.n_write = cc.n - cp.t0;
+			const bool ok = run_gpu(queue, [&](id<MTLComputeCommandEncoder> enc) {
+				[enc setComputePipelineState:cpso];
+				[enc setBuffer:bkc offset:0 atIndex:0];
+				[enc setBuffer:bvc offset:0 atIndex:1];
+				[enc setBuffer:bkr offset:0 atIndex:2];
+				[enc setBuffer:bvr offset:0 atIndex:3];
+				[enc setBuffer:btab offset:0 atIndex:4];
+				[enc setBytes:&cp length:sizeof(cp) atIndex:5];
+				[enc dispatchThreads:MTLSizeMake(cp.n_write * Hkv * (std::max(krb, vrb) / 2u), 1u, 1u)
+				    threadsPerThreadgroup:MTLSizeMake(8u, 1u, 1u)];
+				return 0;
+			});
+			CHECK(ok, "kv commit executes");
+			std::vector<uint8_t> want_k = kinit, want_v = vinit;
+			for (uint32_t t = cp.t0; t < cc.n; t++) {
+				const uint32_t p = cc.pos + t;
+				for (uint32_t g = 0u; g < Hkv; g++) {
+					std::memcpy(&want_k[kv_pool_row_offset(view.phys(p), g, p & 15u, Hkv, krb)],
+						    &kc[(static_cast<size_t>(t) * Hkv + g) * krb], krb);
+					std::memcpy(&want_v[kv_pool_row_offset(view.phys(p), g, p & 15u, Hkv, vrb)],
+						    &vc[(static_cast<size_t>(t) * Hkv + g) * vrb], vrb);
+				}
+			}
+			CHECK(std::memcmp([bkr contents], want_k.data(), want_k.size()) == 0 &&
+			      std::memcmp([bvr contents], want_v.data(), want_v.size()) == 0,
+			      "pool rows hold the newest chunk tokens and nothing else");
+			for (id<MTLBuffer> b : {bkc, bvc, bkr, bvr, btab})
+				[b release];
+		}
 	}
 	[cpso release];
-	std::printf("  [PASS] ink2_attention (split 1/2/4/8, worst %.3e) and ink2_kv_commit ring semantics\n", worst);
+	std::printf("  [PASS] ink2_attention (F16 / Q8_0 / Q4_0, paged ring + table, split 1/2/4/8, worst %.3e) "
+		    "and ink2_kv_commit paged semantics\n", worst);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1986,7 +2177,9 @@ void test_rejections()
 
 	CHECK(be->load_model(*store, cfg, 0u, kLayers, true, true) == 0, "full load");
 	kv.kv_type_k   = KvCacheType::Q8_0;
-	CHECK(be->alloc_state_paged(kv) == -ENOTSUP, "quantized KV is rejected");
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "quantized KV needs head_dim % 32 == 0 (the model has 16)");
+	kv.kv_type_k = static_cast<KvCacheType>(7);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "an unknown KV type is rejected");
 	kv.kv_type_k = KvCacheType::F16;
 	kv.max_slots = kMaxBatchSlots + 1u;
 	CHECK(be->alloc_state_paged(kv) == -EINVAL, "too many slots");
@@ -2459,6 +2652,198 @@ void test_engine_metal_layer_split()
 	std::printf("  [PASS] Metal+CPU & CPU+Metal DualGpuEngine LayerSplit (auto, loop_start/end, mid-core, batched)\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* Paged / quantized KV and copy-on-write prefix snapshots                    */
+/* ------------------------------------------------------------------------ */
+
+constexpr uint32_t kHd32 = 32u; /* quantized KV rows need head_dim % 32 == 0 */
+
+std::vector<int32_t> lcg_ids(uint32_t n, uint32_t seed)
+{
+	std::vector<int32_t> ids(n);
+	uint32_t x = seed * 2654435761u + 1u;
+	for (int32_t &id : ids) {
+		x  = x * 1664525u + 1013904223u;
+		id = static_cast<int32_t>((x >> 16) % (kVocab - 1u));
+	}
+	return ids;
+}
+
+int load_pair_kv(const std::string &path, Loaded &m, const KvPoolConfig &kv, bool with_cpu)
+{
+	std::string err;
+	int rc = open_model_store(path, m.store, &err);
+	if (rc != 0)
+		return rc;
+	rc = m.store->parse_model_config(m.cfg, &err);
+	if (rc != 0)
+		return rc;
+	m.gpu = create_inkling2_metal_backend(nullptr);
+	if (!m.gpu)
+		return -ENODEV;
+	rc = m.gpu->set_matmul_path(MatmulPath::Scalar);
+	if (rc != 0)
+		return rc;
+	rc = m.gpu->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true);
+	if (rc == 0)
+		rc = m.gpu->alloc_state_paged(kv);
+	if (rc != 0 || !with_cpu)
+		return rc;
+	m.cpu = create_inkling2_cpu_backend();
+	rc = m.cpu->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true);
+	return rc != 0 ? rc : m.cpu->alloc_state_paged(kv);
+}
+
+/*
+ * Metal against the CPU backend with the same quantized cache. Both quantize with the same codec, but a
+ * rounding tie flipped by FP noise moves a whole quantization step, so (like the matrix-core paths) the
+ * comparison passes when most seeds agree; a defective kernel disagrees on every seed.
+ */
+void test_metal_quantized_kv_parity()
+{
+	struct Fmt {
+		const char *name;
+		KvCacheType k, v;
+		float       tol;
+	};
+	const Fmt fmts[] = {{"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0, 2e-2f},
+			    {"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0, 5e-2f},
+			    {"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0, 5e-2f},
+			    {"k=f16 v=q8_0", KvCacheType::F16, KvCacheType::Q8_0, 2e-2f}};
+	constexpr uint32_t kTokens = 20u;
+	for (const Fmt &f : fmts) {
+		size_t agree = 0u;
+		float  worst_agreeing = 0.0f;
+		for (uint32_t seed : kSeeds) {
+			const std::string p = tmp_path("qkv");
+			CHECK(!write_model(p, seed, false, kPasses, false, kParityRmsEps, kHd32).empty(), "write model");
+			KvPoolConfig kv{};
+			kv.max_seq_len = 64u;
+			kv.max_slots   = 2u;
+			kv.kv_type_k   = f.k;
+			kv.kv_type_v   = f.v;
+			Loaded m;
+			const int lrc = load_pair_kv(p, m, kv, true);
+			unlink(p.c_str());
+			CHECK(lrc == 0, "load CPU and Metal with the same KV types");
+			const std::vector<int32_t> ids = lcg_ids(kTokens, seed);
+			float worst = 0.0f;
+			std::vector<float> want, got, chunk;
+			for (uint32_t t = 0u; t < kTokens; t++) {
+				CHECK(step(*m.cpu, kLayers, kVocab, ids, t, t + 1u, 0u, want) == 0, "CPU decode");
+				CHECK(step(*m.gpu, kLayers, kVocab, ids, t, t + 1u, 0u, got) == 0, "Metal decode");
+				worst = std::max(worst, max_abs_diff(got, want));
+			}
+			/* A chunked prefill reads every key back through the cache exactly like decode does. */
+			const uint32_t cuts[] = {0u, 3u, 9u, kTokens};
+			for (size_t i = 0u; i + 1u < 4u; i++)
+				CHECK(step(*m.gpu, kLayers, kVocab, ids, cuts[i], cuts[i + 1u], 1u, chunk) == 0,
+				      "Metal chunked prefill");
+			worst = std::max(worst, max_abs_diff(chunk, want));
+			CHECK(m.gpu->sync() == 0, "sync");
+			if (worst <= f.tol) {
+				agree++;
+				worst_agreeing = std::max(worst_agreeing, worst);
+			}
+		}
+		std::printf("    Metal vs CPU, KV %-14s %zu of %zu seeds agree within %.0e (largest agreeing %.3e)\n",
+			    f.name, agree, kNumSeeds, static_cast<double>(f.tol), static_cast<double>(worst_agreeing));
+		CHECK(agree >= kMatrixCoreMinAgree, "Metal quantized KV matches the CPU backend on most seeds");
+	}
+	std::printf("  [PASS] Metal paged Q8_0 / Q4_0 / mixed KV decode + chunked prefill == CPU backend\n");
+}
+
+void test_metal_cow_prefix_snapshots()
+{
+	const std::string p = tmp_path("cow");
+	CHECK(!write_model(p, 53u, false, kPasses, false, 1e-6f, kHd32).empty(), "write model");
+	const std::vector<int32_t> ids = lcg_ids(48u, 9u);
+	const KvCacheType kts[] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+
+	for (KvCacheType kt : kts) {
+		KvPoolConfig kv{};
+		kv.max_seq_len = 64u;
+		kv.max_slots   = 2u;
+		kv.kv_type_k   = kt;
+		kv.kv_type_v   = kt;
+		Loaded m;
+		CHECK(load_pair_kv(p, m, kv, false) == 0, "load");
+		ComputeBackend &be = *m.gpu;
+		CHECK(be.kv_pool_stats().total_blocks == 8u, "pool = 2 slots * 4 blocks");
+
+		/* Slot 0: 40 tokens in one chunk; sealing publishes the two full blocks. */
+		std::vector<float> l0;
+		CHECK(step(be, kLayers, kVocab, ids, 0u, 40u, 0u, l0) == 0, "slot 0 prefill");
+		CHECK(be.commit_full_kv_blocks(0u, ids.data(), 0u, 40u) == 0, "seal blocks");
+		KvPoolStats ps = be.kv_pool_stats();
+		CHECK(ps.used_blocks == 3u && ps.shared_block_hits == 0u, "3 blocks held, nothing shared yet");
+
+		StateSnapshot snap;
+		CHECK(be.capture_state_snapshot_slot(0u, 40u, 0u, snap) == 0, "capture");
+		StateSnapshotHeader hdr{};
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		CHECK(snap.seq_len == 40u && hdr.magic == kSnapMagicMetal && hdr.seq_len == 40u &&
+			      hdr.kv_type_k == static_cast<uint32_t>(kt) && hdr.kv_type_v == static_cast<uint32_t>(kt),
+		      "snapshot header names the backend, length and KV types");
+
+		/* Slot 1 shares the two sealed blocks and copies only the tail block. */
+		uint32_t matched = 0u;
+		CHECK(be.match_and_pin_prefix_blocks(1u, ids.data(), 40u, matched) == 0 && matched == 32u,
+		      "two full blocks match");
+		CHECK(be.kv_pool_stats().shared_block_hits == 2u, "two shared-block hits");
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 40u, matched >> kKvBlockShift) == 0, "restore");
+		CHECK(be.kv_pool_stats().used_blocks == 4u, "shared blocks are not copied: one private tail block");
+
+		/* A forward never writes a shared (immutable) block. */
+		const int32_t tok0 = ids[16];
+		CHECK(be.embed_tokens(&tok0, 1u) == 0, "embed");
+		CHECK(be.run_layer_range_slot(0u, kLayers, 1u, 16u, 1u) == -EINVAL,
+		      "write into a shared block is rejected");
+
+		/* Both slots continue identically: the restored state is byte-for-byte the original one. */
+		std::vector<float> a, b;
+		for (uint32_t t = 40u; t < 46u; t++) {
+			CHECK(step(be, kLayers, kVocab, ids, t, t + 1u, 0u, a) == 0 &&
+			      step(be, kLayers, kVocab, ids, t, t + 1u, 1u, b) == 0, "continue");
+			CHECK(max_abs_diff(a, b) <= 1e-5f, "restored slot continues like the original");
+		}
+
+		/* Releasing both slots leaves the sealed blocks warm and nothing in use. */
+		be.reset_slot(0u);
+		be.reset_slot(1u);
+		ps = be.kv_pool_stats();
+		CHECK(ps.used_blocks == 0u && ps.warm_blocks == 2u, "slot release: used == 0, sealed blocks warm");
+
+		/* A cold restore (nothing pinned) copies every row and matches a full recompute. */
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 40u, 0u) == 0, "cold restore");
+		CHECK(step(be, kLayers, kVocab, ids, 40u, 41u, 1u, b) == 0, "continue after the cold restore");
+		Loaded cold;
+		KvPoolConfig kv1 = kv;
+		kv1.max_slots    = 1u;
+		CHECK(load_pair_kv(p, cold, kv1, false) == 0, "reference");
+		std::vector<float> r;
+		CHECK(step(*cold.gpu, kLayers, kVocab, ids, 0u, 41u, 0u, r) == 0, "full recompute");
+		CHECK(max_abs_diff(b, r) <= 1e-3f, "cold-restored slot == full recompute");
+		be.reset_slot(1u);
+		CHECK(be.kv_pool_stats().used_blocks == 0u, "clean");
+
+		/* Malformed snapshots are rejected before anything is modified. */
+		StateSnapshot bad = snap;
+		bad.payload[0] ^= 0x5Au;
+		CHECK(be.restore_state_snapshot_slot(1u, bad, 40u, 0u) == -EINVAL, "wrong magic");
+		bad = snap;
+		bad.payload.pop_back();
+		CHECK(be.restore_state_snapshot_slot(1u, bad, 40u, 0u) == -EINVAL, "truncated payload");
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 32u, 0u) == -EINVAL,
+		      "recurrent state only restores at the captured length");
+		CHECK(be.kv_pool_stats().used_blocks == 0u, "rejections allocate nothing");
+		CHECK(be.capture_state_snapshot_slot(1u, 8u, 0u, snap) == -EINVAL, "capture of an empty slot");
+		CHECK(be.sync() == 0, "sync");
+	}
+	unlink(p.c_str());
+	std::printf("  [PASS] Metal CoW block sharing + state snapshots (F16 / Q8_0 / Q4_0, cold + shared restore)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2490,6 +2875,8 @@ int main()
 	test_metal_cpu_expert_split_parity();
 	test_metal_cpu_layer_split_parity();
 	test_rejections();
+	test_metal_quantized_kv_parity();
+	test_metal_cow_prefix_snapshots();
 	test_engine_single_metal_generate();
 	test_engine_metal_expert_split();
 	test_engine_metal_layer_split();

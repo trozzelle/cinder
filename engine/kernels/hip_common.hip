@@ -276,6 +276,118 @@ __device__ __forceinline__ void wave32_fwht_128(float v[4])
 }
 
 /* -------------------------------------------------------------------------- */
+/* Paged KV (F16 / Q8_0 / Q4_0) layout & row codecs                           */
+/*   Pool layout [block][kv_head][16 rows][row_bytes]; a row holds one head's  */
+/*   head_dim elements as F16, GGML Q8_0 (34-byte groups of 32) or GGML Q4_0   */
+/*   (18-byte groups of 32, split-half nibbles), matching quantize_kv_row.     */
+/*   Shared by the generic paged kernels (r9700_ops.hip, hip_flash_attn.hip)   */
+/*   and the Inkling 2 kernels (inkling2_ops.hip).                             */
+/* -------------------------------------------------------------------------- */
+
+static constexpr uint32_t KV_TYPE_F16    = 0u;
+static constexpr uint32_t KV_TYPE_Q8_0   = 1u;
+static constexpr uint32_t KV_TYPE_Q4_0   = 2u;
+static constexpr uint32_t KV_BLOCK_SIZE  = 16u;
+static constexpr uint32_t KV_BLOCK_SHIFT = 4u;
+
+__device__ __forceinline__ uint64_t kv_pool_row_offset(uint32_t phys_blk,
+						       uint32_t kvh,
+						       uint32_t off_in_blk,
+						       uint32_t n_kv_heads,
+						       uint32_t row_bytes)
+{
+	return (static_cast<uint64_t>(phys_blk) * static_cast<uint64_t>(n_kv_heads) +
+		static_cast<uint64_t>(kvh)) *
+		       (static_cast<uint64_t>(KV_BLOCK_SIZE) * static_cast<uint64_t>(row_bytes)) +
+	       static_cast<uint64_t>(off_in_blk) * static_cast<uint64_t>(row_bytes);
+}
+
+/* Pack 32 floats into F16 (64 B), Q8_0 (34 B), or Q4_0 (18 B split-half nibbles).
+ * Matches CpuRefBackend::quantize_kv_row() rounding & scale math identically. */
+__device__ __forceinline__ void kv_pack_group32(uint32_t     kv_type,
+						const float *src32,
+						uint8_t     *dst)
+{
+	if (kv_type == KV_TYPE_F16) {
+		for (uint32_t j = 0u; j < 32u; j++)
+			write_u16_le(dst + j * 2u, f32_to_f16_bits(src32[j]));
+		return;
+	}
+	if (kv_type == KV_TYPE_Q8_0) {
+		float amax = 0.0f;
+		for (uint32_t j = 0u; j < 32u; j++) {
+			const float a = fabsf(src32[j]);
+			if (a > amax)
+				amax = a;
+		}
+		const float d  = amax / 127.0f;
+		const float id = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
+		write_u16_le(dst, f32_to_f16_bits(d));
+		int8_t *qs = reinterpret_cast<int8_t *>(dst + 2u);
+		for (uint32_t j = 0u; j < 32u; j++) {
+			float scaled = src32[j] * id;
+			if (!isfinite(scaled))
+				scaled = 0.0f;
+			else
+				scaled = fminf(fmaxf(scaled, -127.0f), 127.0f);
+			int32_t q = static_cast<int32_t>(rintf(scaled));
+			if (q < -127)
+				q = -127;
+			else if (q > 127)
+				q = 127;
+			qs[j] = static_cast<int8_t>(q);
+		}
+		return;
+	}
+	if (kv_type == KV_TYPE_Q4_0) {
+		float amax = 0.0f;
+		float amax_signed = 0.0f;
+		for (uint32_t j = 0u; j < 32u; j++) {
+			const float a = fabsf(src32[j]);
+			if (a > amax) {
+				amax = a;
+				amax_signed = src32[j];
+			}
+		}
+		const float d  = amax_signed / -8.0f;
+		const float id = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
+		write_u16_le(dst, f32_to_f16_bits(d));
+		uint8_t *qs = dst + 2u;
+		for (uint32_t j = 0u; j < 16u; j++) {
+			const float f0 = src32[j] * id + 8.5f;
+			const float f1 = src32[j + 16u] * id + 8.5f;
+			const int32_t lo = !(f0 > 0.0f) ? 0 : ((f0 >= 15.0f) ? 15 : static_cast<int32_t>(f0));
+			const int32_t hi = !(f1 > 0.0f) ? 0 : ((f1 >= 15.0f) ? 15 : static_cast<int32_t>(f1));
+			qs[j] = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+		}
+	}
+}
+
+__device__ __forceinline__ float kv_load_elem(uint32_t       kv_type,
+					      const uint8_t *row,
+					      uint32_t       d)
+{
+	if (kv_type == KV_TYPE_F16)
+		return read_f16_le(row + static_cast<uint64_t>(d) * 2ull);
+	const uint32_t grp = d >> 5;
+	const uint32_t j   = d & 31u;
+	if (kv_type == KV_TYPE_Q8_0) {
+		const uint8_t *blk = row + static_cast<uint64_t>(grp) * 34ull;
+		const float sc = read_f16_le(blk);
+		const int32_t q = static_cast<int32_t>(static_cast<int8_t>(blk[2u + j]));
+		return sc * static_cast<float>(q);
+	}
+	if (kv_type == KV_TYPE_Q4_0) {
+		const uint8_t *blk = row + static_cast<uint64_t>(grp) * 18ull;
+		const float sc = read_f16_le(blk);
+		const uint8_t b = blk[2u + (j & 15u)];
+		const uint32_t nib = (j < 16u) ? (b & 0x0Fu) : (b >> 4);
+		return sc * static_cast<float>(static_cast<int32_t>(nib) - 8);
+	}
+	return 0.0f;
+}
+
+/* -------------------------------------------------------------------------- */
 /* RDNA 4 (gfx1201) wave32 matrix-core engine shared by every kernel module   */
 /* -------------------------------------------------------------------------- */
 

@@ -11,9 +11,11 @@
  *   ink2_ctrl_apply     cur - tanh(forget) * cur + tanh(gain) * message, then RMS norm
  *   ink2_conv           causal depthwise short convolution with residual, carried
  *                       history and optional dynamic (token-dependent) taps
- *   ink2_qkrv_prep      per-head L2 clips, log-scaled positions, V RMS norm, F16 rounding
- *   ink2_attention      relative-bias + per-token sink attention with sigmoid output gate
- *   ink2_kv_commit      writes a chunk's K / V into the visit cache ring
+ *   ink2_qkrv_prep      per-head L2 clips, log-scaled positions, V RMS norm, K / V rounded into the
+ *                       cache row format (F16, Q8_0 or Q4_0)
+ *   ink2_attention      relative-bias + per-token sink attention with sigmoid output gate; keys are
+ *                       dequantized on read from the paged visit cache or the chunk's staged rows
+ *   ink2_kv_commit      copies a chunk's staged K / V rows into the paged visit cache
  *   ink2_router         sigmoid routing with selection bias and folded expert scales
  *   ink2_softcap        tanh logit softcap
  *   ink2_copy_f32       FP32 copy
@@ -310,10 +312,49 @@ kernel void ink2_conv(device float       *x    [[buffer(0)]],
 }
 
 /* -------------------------------------------------------------------------- */
+/* Paged KV addressing and row stores                                         */
+/*   Position p of a slot lives in physical block                             */
+/*     ring_blocks != 0 ? ring_base + (p >> 4) % ring_blocks : table[p >> 4]  */
+/*   of the visit's [block][Hkv][16 rows][row_bytes] array (kv_pool_row_offset);*/
+/*   `table` is the slot's block-table row (full-attention visits only).      */
+/*   A sliding visit keeps a private ring, so the row of position p is        */
+/*   overwritten by position p + 16 * ring_blocks, which its window never     */
+/*   reaches.                                                                 */
+/* -------------------------------------------------------------------------- */
+
+inline uint ink2_phys_block(device const uint *table, uint ring_blocks, uint ring_base, uint pos)
+{
+	const uint lb = pos >> 4;
+	return (ring_blocks != 0u) ? ring_base + (lb % ring_blocks) : table[lb];
+}
+
+/*
+ * Rounds x[0, hd) * f into one cache row (F16, Q8_0 or Q4_0). x is the head's FP32 staging row, which a
+ * quantized store scales in place so the shared group codec (kv_pack_group32) packs exactly the values
+ * the CPU reference quantizes.
+ */
+inline void ink2_store_kv_row(uint kv_type, device float *x, float f, device uchar *dst, uint hd, uint lane)
+{
+	if (kv_type == KV_TYPE_F16) {
+		device half *h = (device half *)dst;
+		for (uint i = lane; i < hd; i += 32u)
+			h[i] = half(x[i] * f);
+		return;
+	}
+	for (uint i = lane; i < hd; i += 32u)
+		x[i] = x[i] * f;
+	simdgroup_barrier(mem_flags::mem_device);
+	const uint ng = hd >> 5;
+	if (lane < ng)
+		kv_pack_group32(kv_type, x + ulong(lane) * 32ul, dst + ulong(lane) * ulong(kv_group_bytes(kv_type)));
+}
+
+/* -------------------------------------------------------------------------- */
 /* ink2_qkrv_prep                                                             */
 /*   Grid: (n) threadgroups, 128 threads; a simdgroup handles one head vector. */
 /*   Q / relative: x *= scale; x *= thr / max(|x|, thr); x *= tau (full layers)*/
-/*   K: x *= thr / max(|x|, thr);  V: x *= 1 / rms(x);  K / V rounded to F16.  */
+/*   K: x *= thr / max(|x|, thr);  V: x *= 1 / rms(x);  K / V stored in the    */
+/*   cache row format: token t, head h at kc + (t * Hkv + h) * row_bytes.      */
 /* -------------------------------------------------------------------------- */
 
 inline void ink2_l2_clip(device float *x, device const float *scale, uint len, float thr, float tau, uint lane)
@@ -330,14 +371,19 @@ inline void ink2_l2_clip(device float *x, device const float *scale, uint len, f
 		x[i] = x[i] * f * tau;
 }
 
+/* dst_k / dst_v address head 0 of the token's row; head h is h * (k|v)_head_stride bytes further. */
 inline void ink2_qkrv_prep_token(device float       *q,
 				 device const float *q_clip,
 				 device float       *rel,
 				 device const float *rel_clip,
 				 device float       *k,
 				 device float       *v,
-				 device half        *dst_k,
-				 device half        *dst_v,
+				 device uchar       *dst_k,
+				 uint                k_head_stride,
+				 uint                kv_type_k,
+				 device uchar       *dst_v,
+				 uint                v_head_stride,
+				 uint                kv_type_v,
 				 uint                abs_pos,
 				 uint                H,
 				 uint                Hkv,
@@ -367,25 +413,21 @@ inline void ink2_qkrv_prep_token(device float       *q,
 		} else if (vec < 2u * H + Hkv) {
 			const uint h = vec - 2u * H;
 			device float *x = k + ulong(h) * hd;
-			device half *dst = dst_k + ulong(h) * hd;
 			float ss = 0.0f;
 			for (uint i = lane; i < hd; i += 32u)
 				ss = fma(x[i], x[i], ss);
 			ss = simd_sum(ss);
 			const float f = qk_clip / max(precise::sqrt(ss), qk_clip);
-			for (uint i = lane; i < hd; i += 32u)
-				dst[i] = half(x[i] * f);
+			ink2_store_kv_row(kv_type_k, x, f, dst_k + ulong(h) * ulong(k_head_stride), hd, lane);
 		} else {
 			const uint h = vec - 2u * H - Hkv;
 			device float *x = v + ulong(h) * hd;
-			device half *dst = dst_v + ulong(h) * hd;
 			float ss = 0.0f;
 			for (uint i = lane; i < hd; i += 32u)
 				ss = fma(x[i], x[i], ss);
 			ss = simd_sum(ss);
 			const float s = 1.0f / precise::sqrt(ss / float(hd) + rms_eps);
-			for (uint i = lane; i < hd; i += 32u)
-				dst[i] = half(x[i] * s);
+			ink2_store_kv_row(kv_type_v, x, s, dst_v + ulong(h) * ulong(v_head_stride), hd, lane);
 		}
 	}
 }
@@ -396,8 +438,8 @@ kernel void ink2_qkrv_prep(device float       *q      [[buffer(0)]],
 			   device const float *rel_clip [[buffer(3)]],
 			   device float       *k      [[buffer(4)]],
 			   device float       *v      [[buffer(5)]],
-			   device half        *kc     [[buffer(6)]],
-			   device half        *vc     [[buffer(7)]],
+			   device uchar       *kc     [[buffer(6)]],
+			   device uchar       *vc     [[buffer(7)]],
 			   constant Ink2PrepParams &p [[buffer(8)]],
 			   uint t                     [[threadgroup_position_in_grid]],
 			   uint sg                    [[simdgroup_index_in_threadgroup]],
@@ -411,15 +453,17 @@ kernel void ink2_qkrv_prep(device float       *q      [[buffer(0)]],
 	ink2_qkrv_prep_token(q + ulong(t) * ulong(H) * ulong(hd), q_clip,
 			     rel + ulong(t) * ulong(H) * ulong(R), rel_clip,
 			     k + ulong(t) * kvd, v + ulong(t) * kvd,
-			     kc + ulong(t) * kvd, vc + ulong(t) * kvd,
+			     kc + ulong(t) * ulong(Hkv) * ulong(p.k_row_bytes), p.k_row_bytes, p.kv_type_k,
+			     vc + ulong(t) * ulong(Hkv) * ulong(p.v_row_bytes), p.v_row_bytes, p.kv_type_v,
 			     p.pos + t, H, Hkv, hd, R, p.log_floor, p.use_tau,
 			     p.alpha, p.qk_clip, p.rel_clip, p.rms_eps, sg, lane, n_sg);
 }
 
 /*
- * ink2_qkrv_kv_commit: single-token decode (n == 1) fused Q/K/R/V prep + KV ring write.
- * Writes the prepared F16 K/V directly to kcache/vcache row (pos % rows), eliminating
- * both the temporary kc/vc write and the subsequent ink2_kv_commit launch.
+ * ink2_qkrv_kv_commit: single-token decode (n == 1) fused Q/K/R/V prep + KV commit.
+ * Writes the prepared K / V rows straight into the visit's paged cache at position p.pos, eliminating
+ * both the staged chunk rows and the subsequent ink2_kv_commit launch; ink2_attention then reads the
+ * token's own key back from the cache (cache_end = pos + 1).
  */
 kernel void ink2_qkrv_kv_commit(device float                  *q        [[buffer(0)]],
 				device const float            *q_clip   [[buffer(1)]],
@@ -427,16 +471,21 @@ kernel void ink2_qkrv_kv_commit(device float                  *q        [[buffer
 				device const float            *rel_clip [[buffer(3)]],
 				device float                  *k        [[buffer(4)]],
 				device float                  *v        [[buffer(5)]],
-				device half                   *kcache   [[buffer(6)]],
-				device half                   *vcache   [[buffer(7)]],
+				device uchar                  *kcache   [[buffer(6)]],
+				device uchar                  *vcache   [[buffer(7)]],
 				constant Ink2PrepCommitParams &p        [[buffer(8)]],
+				device const uint             *table    [[buffer(9)]],
 				uint sg                                 [[simdgroup_index_in_threadgroup]],
 				uint lane                               [[thread_index_in_simdgroup]],
 				uint n_sg                               [[simdgroups_per_threadgroup]])
 {
-	const ulong ring_off = ulong(p.pos % p.rows) * ulong(p.Hkv) * ulong(p.hd);
+	const uint phys = ink2_phys_block(table, p.ring_blocks, p.ring_base, p.pos);
+	const uint off  = p.pos & (KV_BLOCK_SIZE - 1u);
 	ink2_qkrv_prep_token(q, q_clip, rel, rel_clip, k, v,
-			     kcache + ring_off, vcache + ring_off,
+			     kcache + kv_pool_row_offset(phys, 0u, off, p.Hkv, p.k_row_bytes),
+			     KV_BLOCK_SIZE * p.k_row_bytes, p.kv_type_k,
+			     vcache + kv_pool_row_offset(phys, 0u, off, p.Hkv, p.v_row_bytes),
+			     KV_BLOCK_SIZE * p.v_row_bytes, p.kv_type_v,
 			     p.pos, p.H, p.Hkv, p.hd, p.R, p.log_floor, p.use_tau,
 			     p.alpha, p.qk_clip, p.rel_clip, p.rms_eps, sg, lane, n_sg);
 }
@@ -447,25 +496,44 @@ kernel void ink2_qkrv_kv_commit(device float                  *q        [[buffer
 /*   One (token, head) pair is served by `split` (1, 2, 4 or 8) simdgroups that */
 /*   take interleaved blocks of 32 keys; the partial online-softmax states are  */
 /*   merged through threadgroup memory. Keys j in [max(0, p - window + 1), p]   */
-/*   (p = pos + t): j >= pos come from the chunk's F16 K / V, j < pos from the  */
-/*   visit cache ring row j % rows. Per block lane = key for the logits         */
-/*   (q . k * scale + bias[dist] . rel while dist < rel_extent) and lane owns   */
-/*   four consecutive head dims per 128 for the value sum. The softmax starts   */
-/*   at the sink logit, which carries no value, and is seeded by part 0 only.   */
-/*   The output is multiplied by sigmoid(gate).                                 */
+/*   (p = pos + t): j >= cache_end come from the chunk's staged rows kc / vc    */
+/*   (row j - pos), j < cache_end from the paged visit cache (kcache / vcache,  */
+/*   addressed through ink2_phys_block); both hold F16 / Q8_0 / Q4_0 rows that  */
+/*   are dequantized on read. A chunk keeps cache_end = pos; the fused decode   */
+/*   commit has already written the token itself, so decode uses pos + 1.       */
+/*   Per block lane = key for the logits (q . k * scale + bias[dist] . rel while*/
+/*   dist < rel_extent) and lane owns four consecutive head dims per 128 for    */
+/*   the value sum. The softmax starts at the sink logit, which carries no      */
+/*   value, and is seeded by part 0 only. The output is multiplied by           */
+/*   sigmoid(gate).                                                             */
 /* -------------------------------------------------------------------------- */
+
+inline device const uchar *ink2_kv_row(device const uchar *staged,
+				       device const uchar *cache,
+				       device const uint  *table,
+				       constant Ink2AttnParams &p,
+				       uint                j,
+				       uint                g,
+				       uint                row_bytes)
+{
+	if (j >= p.cache_end)
+		return staged + (ulong(j - p.pos) * ulong(p.Hkv) + ulong(g)) * ulong(row_bytes);
+	const uint phys = ink2_phys_block(table, p.ring_blocks, p.ring_base, j);
+	return cache + kv_pool_row_offset(phys, g, j & (KV_BLOCK_SIZE - 1u), p.Hkv, row_bytes);
+}
 
 kernel void ink2_attention(device const float *q        [[buffer(0)]],
 			   device const float *rel      [[buffer(1)]],
 			   device const float *sink     [[buffer(2)]],
 			   device const float *gate     [[buffer(3)]],
-			   device const half  *kc       [[buffer(4)]],
-			   device const half  *vc       [[buffer(5)]],
-			   device const half  *kcache   [[buffer(6)]],
-			   device const half  *vcache   [[buffer(7)]],
+			   device const uchar *kc       [[buffer(4)]],
+			   device const uchar *vc       [[buffer(5)]],
+			   device const uchar *kcache   [[buffer(6)]],
+			   device const uchar *vcache   [[buffer(7)]],
 			   device const float *rel_bias [[buffer(8)]],
 			   device float       *att      [[buffer(9)]],
 			   constant Ink2AttnParams &p   [[buffer(10)]],
+			   device const uint  *table    [[buffer(11)]],
 			   uint tgid                    [[threadgroup_position_in_grid]],
 			   uint sg                      [[simdgroup_index_in_threadgroup]],
 			   uint lane                    [[thread_index_in_simdgroup]])
@@ -484,7 +552,6 @@ kernel void ink2_attention(device const float *q        [[buffer(0)]],
 
 	const uint hd  = p.hd;
 	const uint R   = p.R;
-	const uint kvd = p.Hkv * hd;
 	uint t = 0u, h = 0u;
 	float m = -INK2_NEG_BIG;
 	float l = 0.0f;
@@ -516,12 +583,10 @@ kernel void ink2_attention(device const float *q        [[buffer(0)]],
 			const bool valid = j <= pa;
 			float s = -INFINITY;
 			if (valid) {
-				device const half *krow = (j >= p.pos)
-					? kc + ulong(j - p.pos) * kvd + ulong(g) * hd
-					: kcache + ulong(j % p.rows) * kvd + ulong(g) * hd;
+				device const uchar *krow = ink2_kv_row(kc, kcache, table, p, j, g, p.k_row_bytes);
 				float dotp = 0.0f;
 				for (uint i = 0u; i < hd; i += 4u) {
-					const float4 k4 = float4(*(device const half4 *)(krow + i));
+					const float4 k4 = kv_load4(p.kv_type_k, krow, i);
 					const float4 q4 = *(threadgroup const float4 *)&qs[sg][i];
 					dotp = fma(q4.x, k4.x, dotp);
 					dotp = fma(q4.y, k4.y, dotp);
@@ -559,14 +624,11 @@ kernel void ink2_attention(device const float *q        [[buffer(0)]],
 			const uint nk = min(32u, pa + 1u - kb);
 			for (uint kk = 0u; kk < nk; kk++) {
 				const float pk = simd_shuffle(pj, kk);
-				const uint jk = kb + kk;
-				device const half *vrow = (jk >= p.pos)
-					? vc + ulong(jk - p.pos) * kvd + ulong(g) * hd
-					: vcache + ulong(jk % p.rows) * kvd + ulong(g) * hd;
+				device const uchar *vrow = ink2_kv_row(vc, vcache, table, p, kb + kk, g, p.v_row_bytes);
 				for (uint c = 0u; c < INK2_ATT_MAX_VPL; c++) {
 					const uint di = 4u * (lane + 32u * c);
 					if (di < hd)
-						acc[c] = fma(float4(pk), float4(*(device const half4 *)(vrow + di)), acc[c]);
+						acc[c] = fma(float4(pk), kv_load4(p.kv_type_v, vrow, di), acc[c]);
 				}
 			}
 			m = m_new;
@@ -623,25 +685,45 @@ kernel void ink2_attention(device const float *q        [[buffer(0)]],
 }
 
 /* -------------------------------------------------------------------------- */
-/* ink2_kv_commit: cache[(pos + t) % rows] = chunk[t] for the last `rows`     */
-/* chunk tokens, so the newest writer wins a wrapping ring.                   */
+/* ink2_kv_commit: copies the staged K / V rows of chunk tokens [t0, n) into   */
+/* the visit's paged cache (position pos + t); a sliding visit commits only   */
+/* the last 16 * ring_blocks tokens, so the newest writer wins a wrapping     */
+/* ring. One thread moves one 16-bit word of one (token, head) row; rows are  */
+/* 2-byte multiples in every format.                                          */
 /* -------------------------------------------------------------------------- */
 
-kernel void ink2_kv_commit(device const half *kc     [[buffer(0)]],
-			   device const half *vc     [[buffer(1)]],
-			   device half       *kcache [[buffer(2)]],
-			   device half       *vcache [[buffer(3)]],
-			   constant Ink2CommitParams &p [[buffer(4)]],
-			   uint gid                  [[thread_position_in_grid]])
+kernel void ink2_kv_commit(device const uchar *kc     [[buffer(0)]],
+			   device const uchar *vc     [[buffer(1)]],
+			   device uchar       *kcache [[buffer(2)]],
+			   device uchar       *vcache [[buffer(3)]],
+			   device const uint  *table  [[buffer(4)]],
+			   constant Ink2CommitParams &p [[buffer(5)]],
+			   uint gid                   [[thread_position_in_grid]])
 {
-	if (gid >= p.n_write * p.kvd)
+	const uint k_words = p.k_row_bytes >> 1;
+	const uint v_words = p.v_row_bytes >> 1;
+	const uint words   = max(k_words, v_words);
+	const uint per_tok = p.Hkv * words;
+	if (gid >= p.n_write * per_tok)
 		return;
-	const uint tt = p.t0 + gid / p.kvd;
-	const uint c  = gid % p.kvd;
-	const ulong dst = ulong((p.pos + tt) % p.rows) * ulong(p.kvd) + ulong(c);
-	const ulong src = ulong(tt) * ulong(p.kvd) + ulong(c);
-	kcache[dst] = kc[src];
-	vcache[dst] = vc[src];
+	const uint tt  = p.t0 + gid / per_tok;
+	const uint rem = gid % per_tok;
+	const uint g   = rem / words;
+	const uint w   = rem % words;
+	const uint pos  = p.pos + tt;
+	const uint phys = ink2_phys_block(table, p.ring_blocks, p.ring_base, pos);
+	const uint off  = pos & (KV_BLOCK_SIZE - 1u);
+	const ulong src = (ulong(tt) * ulong(p.Hkv) + ulong(g));
+	if (w < k_words) {
+		device const ushort *s = (device const ushort *)(kc + src * ulong(p.k_row_bytes));
+		device ushort *d = (device ushort *)(kcache + kv_pool_row_offset(phys, g, off, p.Hkv, p.k_row_bytes));
+		d[w] = s[w];
+	}
+	if (w < v_words) {
+		device const ushort *s = (device const ushort *)(vc + src * ulong(p.v_row_bytes));
+		device ushort *d = (device ushort *)(vcache + kv_pool_row_offset(phys, g, off, p.Hkv, p.v_row_bytes));
+		d[w] = s[w];
+	}
 }
 
 /* -------------------------------------------------------------------------- */

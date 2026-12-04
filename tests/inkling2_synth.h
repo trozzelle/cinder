@@ -206,8 +206,14 @@ private:
 	std::mt19937 rng_;
 };
 
+/*
+ * head_dim defaults to kHd; quantized KV caches (Q8_0 / Q4_0) need a multiple of 32, so tests that exercise
+ * them write the model with head_dim = 32 (every projection follows the head dimension). top_k routed experts
+ * per token default to kTopK; top_k == kExperts removes the discontinuous expert selection.
+ */
 inline std::string write_model(const std::string &path, uint32_t seed, bool drop_tensor = false,
-			       uint32_t passes = kPasses, bool scaled_q = false, float rms_eps = 1e-6f)
+			       uint32_t passes = kPasses, bool scaled_q = false, float rms_eps = 1e-6f,
+			       uint32_t head_dim = kHd, uint32_t top_k = kTopK)
 {
 	Synth s(seed);
 	GgufWriter w;
@@ -221,11 +227,11 @@ inline std::string write_model(const std::string &path, uint32_t seed, bool drop
 	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(kLayers, kHkv));
 	w.f32(a + "attention.layer_norm_rms_epsilon", rms_eps);
 	w.u32(a + "expert_count", kExperts);
-	w.u32(a + "expert_used_count", kTopK);
-	w.u32(a + "attention.key_length", kHd);
-	w.u32(a + "attention.value_length", kHd);
-	w.u32(a + "attention.key_length_swa", kHd);
-	w.u32(a + "attention.value_length_swa", kHd);
+	w.u32(a + "expert_used_count", top_k);
+	w.u32(a + "attention.key_length", head_dim);
+	w.u32(a + "attention.value_length", head_dim);
+	w.u32(a + "attention.key_length_swa", head_dim);
+	w.u32(a + "attention.value_length_swa", head_dim);
 	w.u32(a + "loop.count", passes);
 	w.u32(a + "loop.start", kLoopStart);
 	w.u32(a + "loop.end", kLoopEnd);
@@ -260,7 +266,7 @@ inline std::string write_model(const std::string &path, uint32_t seed, bool drop
 	w.str_arr("tokenizer.ggml.tokens", vocab);
 	w.u32("tokenizer.ggml.eos_token_id", kVocab - 1u);
 
-	const uint32_t qd = kH * kHd, kvd = kHkv * kHd;
+	const uint32_t qd = kH * head_dim, kvd = kHkv * head_dim;
 	w.tensor("token_embd.weight", {kD, kVocabPad}, kTypeQ8_0, s.q8_0(kD * kVocabPad, 0.01f));
 	w.tensor("token_embd_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
 	w.tensor("output.weight", {kD, kVocabPad}, kTypeQ8_0, s.q8_0(kD * kVocabPad, 0.004f));
@@ -279,7 +285,7 @@ inline std::string write_model(const std::string &path, uint32_t seed, bool drop
 		w.tensor(b + "attn_gate.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
 		w.tensor(b + "attn_rel.weight", {kD, kH * kRel}, kTypeQ8_0, s.q8_0(kD * kH * kRel, 0.003f));
 		w.tensor(b + "attn_sink_proj.weight", {kD, kH}, kTypeBf16, s.bf16(kD * kH, 0.2f));
-		w.tensor(b + "attn_q_clip.weight", {kHd, kH}, kTypeF32, s.f32(kHd * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_q_clip.weight", {head_dim, kH}, kTypeF32, s.f32(head_dim * kH, 0.3f, 1.0f));
 		w.tensor(b + "attn_rel_clip.weight", {kRel, kH}, kTypeF32, s.f32(kRel * kH, 0.3f, 1.0f));
 		w.tensor(b + "attn_rel_bias.weight", {kRel, ext}, kTypeF32, s.f32(kRel * ext, 0.8f));
 		w.tensor(b + "attn_k_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));

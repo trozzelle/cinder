@@ -161,17 +161,29 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 
 	if (cfg.is_inkling2()) {
 		const Inkling2Params &ik = cfg.inkling2;
-		const uint64_t visits = (layer >= ik.loop_start && layer < ik.loop_end)
-						? std::max<uint64_t>(1ull, ik.loop_passes)
-						: 1ull;
-		const uint64_t kv_rows = ik.is_swa(layer)
-						? std::min<uint64_t>(ik.sliding_window, seq)
-						: seq;
-		const uint64_t kv_bytes = 2ull * kv_rows * cfg.n_kv_heads * cfg.head_dim * sizeof(uint16_t);
+		const uint64_t visits = inkling2_layer_visits(ik, layer);
 		const uint64_t conv_ch = 2ull * cfg.n_kv_heads * cfg.head_dim + 2ull * cfg.d_model;
 		const uint64_t conv_hist = (ik.shortconv_kernel > 1u) ? (ik.shortconv_kernel - 1u) : 0ull;
 		const uint64_t conv_bytes = conv_ch * conv_hist * sizeof(float);
-		return slots * visits * (kv_bytes + conv_bytes);
+
+		/*
+		 * Full-attention visits share the paged K / V block pool (in the configured K / V types, left out
+		 * when the caller sizes the pool from the remaining budget); sliding visits keep a private ring
+		 * per slot.
+		 */
+		uint32_t pool_blocks = 0u;
+		if (include_paged_kv) {
+			pool_blocks = KvBlockPool::default_pool_blocks(static_cast<uint32_t>(slots), ctx_len,
+								       opts.kv_pool_tokens);
+			if (pool_blocks == 0u) {
+				pool_blocks = static_cast<uint32_t>(std::min<uint64_t>(
+					0xFFFFFFFFull,
+					std::max<uint64_t>(1ull, slots * KvBlockPool::blocks_for_tokens(ctx_len))));
+			}
+		}
+		return inkling2_layer_kv_bytes(cfg, layer, static_cast<uint32_t>(slots), ctx_len, pool_blocks,
+					       opts.kv_type_k, opts.kv_type_v) +
+		       slots * visits * conv_bytes;
 	}
 
 	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
@@ -344,8 +356,13 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 	if (hip_owns_layers && hip_layer_end > hip_layer_start && effective_slots > 1u) {
 		uint64_t n_hip_full = 0u;
 		for (uint32_t l = hip_layer_start; l < hip_layer_end && l < cfg.n_layers; l++) {
-			if (cfg.layer_kind(l) == LayerKind::FullAttention)
+			if (cfg.is_inkling2()) {
+				/* Every visit of a table-addressed layer holds a K / V array over the pool's blocks. */
+				if (!inkling2_layer_uses_ring(cfg.inkling2, l))
+					n_hip_full += inkling2_layer_visits(cfg.inkling2, l);
+			} else if (cfg.layer_kind(l) == LayerKind::FullAttention) {
 				n_hip_full++;
+			}
 		}
 		if (n_hip_full > 0u) {
 			const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)

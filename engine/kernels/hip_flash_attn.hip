@@ -21,8 +21,8 @@
  *   k_pool/v_pool: paged pool [num_blocks, n_kv_heads, KV_BLOCK_SIZE, row_bytes]
  *   block_tables : [slot_id * max_blocks_per_slot + blk_idx] -> physical block (single slot_id)
  *
- * Dependencies: #included by r9700_ops.hip after the paged-KV helpers (KV_TYPE_*, KV_BLOCK_SIZE,
- * KV_BLOCK_SHIFT, kv_pool_row_offset, kv_load_elem), which this file consumes and never redefines;
+ * Dependencies: #included by r9700_ops.hip; the paged-KV helpers (KV_TYPE_*, KV_BLOCK_SIZE, KV_BLOCK_SHIFT,
+ * kv_pool_row_offset, kv_load_elem) come from hip_common.hip, which this file consumes and never redefines;
  * the WMMA fragment/step primitives and scalar activations come from hip_wmma.hip / hip_common.hip.
  * Zero atomics (PCIe or global): every reduction is a wave32 shuffle or an LDS barrier hand-off.
  *
