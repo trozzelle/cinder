@@ -49,22 +49,38 @@ inline void set_err(std::string *err, const std::string &msg)
 		*err = msg;
 }
 
-bool has_linear_layers(const ModelConfig &cfg)
+bool has_recurrent_layers(const ModelConfig &cfg)
 {
 	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::LinearAttention)
+		if (layer_kind_is_recurrent(cfg.layer_kind(l)))
 			return true;
 	}
 	return false;
 }
 
 /*
- * Recurrent state a prefix snapshot has to carry: DeltaNet / PLE state, or the short-convolution history of
- * every Inkling 2 visit. Such a snapshot only restores at the exact token boundary it was captured at.
+ * Per-slot sparse-indexer state kept outside KvBlockPool (DSA / QSA key rows and pooled blocks).
+ * Skipping prefill via KV-block-only CoW pinning would leave these indexer rows empty on the new slot.
+ */
+bool has_per_slot_indexer_layers(const ModelConfig &cfg)
+{
+	for (uint32_t l = 0u; l < cfg.n_layers; l++) {
+		if (cfg.layer_kind(l) == LayerKind::DsaMla)
+			return true;
+		if (cfg.qsa_compress_ratio(l) > 0u && cfg.indexer_head_dim > 0u)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Recurrent state a prefix snapshot or speculative rollback has to carry: DeltaNet / KDA / PLE state,
+ * or the short-convolution history of every Inkling 2 visit. Such a snapshot only restores at the exact
+ * token boundary it was captured at.
  */
 bool has_recurrent_state(const ModelConfig &cfg)
 {
-	return has_linear_layers(cfg) || cfg.has_ple() || cfg.is_inkling2();
+	return has_recurrent_layers(cfg) || cfg.has_ple() || cfg.is_inkling2();
 }
 size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg,
 				       uint32_t visit_idx,
@@ -834,10 +850,12 @@ bool DualGpuEngine::ExecState::is_slot_hybrid(bool solo_spec) const
 {
 	const bool is_mtp_spec = (solo_spec && eng_.opts_.draft_mode == DraftMode::Mtp);
 	return has_recurrent_state(eng_.cfg_) ||
+	       has_per_slot_indexer_layers(eng_.cfg_) ||
 	       is_mtp_spec ||
 	       (solo_spec &&
 		eng_.opts_.draft_mode == DraftMode::External &&
-		has_recurrent_state(eng_.draft_cfg_));
+		(has_recurrent_state(eng_.draft_cfg_) ||
+		 has_per_slot_indexer_layers(eng_.draft_cfg_)));
 }
 
 bool DualGpuEngine::ExecState::should_stop_slot(const SlotCtx &slot, int32_t tok_id, bool check_context) const
@@ -976,7 +994,7 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 				return;
 			struct cinder_metal_buf_info bi{};
 			const size_t h_row_bytes =
-				static_cast<size_t>(eng_.cfg_.residual_dim()) *
+				static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) *
 				(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
 			if (cinder_metal_buf_get_info(eng_.shared_, &bi) != 0 ||
 			    !bi.cpu_ptr || mtp_h_offset > bi.size ||
@@ -1198,7 +1216,7 @@ uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool s
 	}
 
 	const size_t expected_h_row_bytes =
-		static_cast<size_t>(eng_.cfg_.residual_dim()) *
+		static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) *
 		(eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t));
 	if ((require_sec && hit->secondary_snap.empty()) ||
 	    (is_mtp_spec && hit->secondary_snap.mtp_boundary_h.size() != expected_h_row_bytes)) {
@@ -2049,7 +2067,7 @@ int DualGpuEngine::ExecState::run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, u
 	if (rc == 0 && !pf_info.cpu_ptr)
 		rc = -EIO;
 	const size_t elem_bytes  = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
+	const size_t h_row_bytes = static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) * elem_bytes;
 	const size_t dst_off     = slot.mtp_has_prev_h ? h_row_bytes : 0u;
 	if (rc == 0)
 		rc = eng_.primary_->export_mtp_hidden(eng_.shared_, dst_off, n, eng_.opts_.wire_f32);
@@ -2150,7 +2168,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 
 	for (uint32_t l = 0u; l < eng_.cfg_.n_layers; l++) {
 		const size_t begin = jobs.size();
-		if (eng_.cfg_.layer_kind(l) == LayerKind::LinearAttention) {
+		if (layer_kind_is_recurrent(eng_.cfg_.layer_kind(l))) {
 			const size_t b = eng_.primary_->layer_state_bytes(l, prompt_len);
 			if (b > slot_stride) {
 				set_err(err, "linear layer state exceeds ring slot_stride");
@@ -2974,7 +2992,7 @@ int DualGpuEngine::ExecState::commit_speculative_round_state(SlotCtx &slot,
 	const bool draft_has_rec     = !is_mtp && has_recurrent_state(eng_.draft_cfg_);
 	const uint32_t accepted_len  = commit_idx + 1u;
 	const size_t elem_bytes      = eng_.opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-	const size_t h_row_bytes     = static_cast<size_t>(eng_.cfg_.residual_dim()) * elem_bytes;
+	const size_t h_row_bytes     = static_cast<size_t>(eng_.cfg_.mtp_hidden_dim()) * elem_bytes;
 	int rc = 0;
 
 	if (is_mtp) {

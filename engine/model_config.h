@@ -532,6 +532,8 @@ struct ModelConfig {
 	bool uses_mla() const { return is_deepseek_mla() || is_glm5(); }
 	uint32_t mtp_layer_idx() const { return n_layers; }
 	uint32_t residual_dim() const { return d_model * hc_mult; }
+	/* Hidden row width handed from the trunk to the MTP block (GLM-5.3 hands head-normed d_model, not its hc streams). */
+	uint32_t mtp_hidden_dim() const { return is_glm5() ? d_model : residual_dim(); }
 
 	LayerKind layer_kind(uint32_t l) const
 	{
