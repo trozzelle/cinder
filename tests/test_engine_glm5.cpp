@@ -19,6 +19,7 @@
 #include "model_config.h"
 #include "model_store.h"
 #include "model_weight_manifest.h"
+#include "safetensors_hf.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1115,6 +1116,12 @@ void test_glm5_config_rejections()
 		{"indexer without key compression", [](JsonValue &j) { j["index_kpool_compress"] = false; }, -ENOTSUP},
 		{"indexer without tail retention", [](JsonValue &j) { j["index_kpool_always_select_tail"] = false; }, -ENOTSUP},
 		{"MLA softmax scoring with noaux_tc", [](JsonValue &j) { j["scoring_func"] = "softmax"; }, -EINVAL},
+		{"positional head wider than the indexer head (index_head_dim is 128)",
+		 [](JsonValue &j) {
+			 j["qk_rope_head_dim"] = 192;
+			 j["mla_use_nope"] = false;
+		 },
+		 -EINVAL},
 		{"YaRN scaling of the indexer's positional head",
 		 [](JsonValue &j) {
 			 j["qk_rope_head_dim"] = 8;
@@ -1153,7 +1160,59 @@ void test_glm5_config_rejections()
 		CHECK(cfg.glm5.dsa.kpool == 1u && !cfg.glm5.dsa.compress && !cfg.glm5.dsa.always_select_tail, "kpool 1 indexer flags");
 		CHECK(!cfg.glm5.dsa.rope_interleave, "indexer_rope_interleave is parsed");
 	}
+
+	/* The indexer rotates the first qk_rope_head_dim elements of its heads: exactly index_head_dim of them is the limit. */
+	{
+		JsonValue j = flash_text_config();
+		j["qk_rope_head_dim"] = 128;
+		j["mla_use_nope"] = false;
+		ModelConfig cfg = flash_base_config(j);
+		std::string err;
+		CHECK(glm5_apply_hf_config(&j, &j, cfg, &err) == 0, err.c_str());
+		CHECK(cfg.mla.rope_dim() == 128u && cfg.glm5.dsa.head_dim == 128u, "a positional head as wide as the indexer head is accepted");
+	}
 	std::printf("[PASS] GLM-5.3 config rejections\n");
+}
+
+/* The quantization probe asks hf_expected_in_dim_for_canonical for the input width of each projection by canonical name. */
+void test_hf_expected_in_dim_for_glm5_names()
+{
+	JsonValue j = flash_text_config();
+	ModelConfig cfg = flash_base_config(j);
+	std::string err;
+	CHECK(glm5_apply_hf_config(&j, &j, cfg, &err) == 0, err.c_str());
+	const uint64_t D = cfg.d_model;
+	struct Probe {
+		const char *canon;
+		uint64_t    want;
+	};
+	const Probe probes[] = {
+		/* the key-pool gate is a [head_dim][d_model] projection whose canonical name carries no `.weight` */
+		{"blk.3.indexer.index_kpool_compress_gate", D},
+		{"blk.3.indexer.wk.weight", D},
+		{"blk.3.indexer.weights_proj.weight", D},
+		{"blk.3.indexer.wq_b.weight", cfg.mla.q_lora_rank},
+		{"blk.0.kda_f_a.weight", D},
+		{"blk.0.kda_g_a.weight", D},
+		{"blk.0.kda_b.weight", D},
+		{"blk.0.kda_f_b.weight", cfg.glm5.kda.head_dim},
+		{"blk.0.kda_g_b.weight", cfg.glm5.kda.head_dim},
+		{"blk.0.attn_output.weight", cfg.glm5.kda.width()},                                    /* KDA: the heads' values */
+		{"blk.3.attn_output.weight", static_cast<uint64_t>(cfg.n_heads) * cfg.mla.v_head_dim}, /* DSA: MLA heads */
+		{"blk.45.nextn.eh_proj.weight", 2u * D},
+		{"blk.3.indexer.k_norm.weight", 0u}, /* a norm vector has no quantized input width */
+	};
+	for (const Probe &pr : probes) {
+		const uint64_t got = hf_expected_in_dim_for_canonical(pr.canon, cfg);
+		if (got != pr.want) {
+			std::fprintf(stderr, "[FAIL] hf_expected_in_dim_for_canonical('%s') = %llu (want %llu)\n", pr.canon,
+				     static_cast<unsigned long long>(got), static_cast<unsigned long long>(pr.want));
+			g_fails++;
+			return;
+		}
+	}
+	std::printf("[PASS] expected input widths of the GLM-5.3 projections by canonical name (%zu probes)\n",
+		    sizeof(probes) / sizeof(probes[0]));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1193,6 +1252,7 @@ struct SynthCfg {
 	float    rope_theta = 10000.0f;
 	/* DSA indexer */
 	uint32_t ih = 4u, id = 32u, kpool = 2u, topk = 64u;
+	bool     compress = true; /* index_kpool_compress; false: an uncompressed indexer (kpool 1) with no key-pool tensors */
 	/* MoE */
 	uint32_t dense_ff = 64u, n_exp = 8u, top_k = 2u, d_ff_exp = 32u, n_shared = 1u;
 	float    routed_scale = 1.7f;
@@ -1661,8 +1721,10 @@ void sf_layer(std::vector<SfTensor> &ts, const SynthCfg &c, const SynthLayer &L,
 		sf_mat(ts, ix + "weights_proj", m.wproj);
 		sf_vec(ts, ix + "k_norm.weight", m.k_norm_w);
 		sf_vec(ts, ix + "k_norm.bias", m.k_norm_b);
-		sf_floats(ts, ix + "index_kpool_compress_ape", m.ape, {c.kpool, c.id});
-		sf_floats(ts, ix + "index_kpool_compress_gate", m.gate.w, {c.id, c.D});
+		if (c.compress) {
+			sf_floats(ts, ix + "index_kpool_compress_ape", m.ape, {c.kpool, c.id});
+			sf_floats(ts, ix + "index_kpool_compress_gate", m.gate.w, {c.id, c.D});
+		}
 	}
 	sf_ffn(ts, c, p, L.ffn);
 }
@@ -1703,7 +1765,7 @@ JsonValue hf_config_json(const SynthCfg &c, QuantKind qk)
 	t["index_head_dim"] = static_cast<int64_t>(c.id);
 	t["index_topk"] = static_cast<int64_t>(c.topk);
 	t["index_kpool"] = static_cast<int64_t>(c.kpool);
-	t["index_kpool_compress"] = true;
+	t["index_kpool_compress"] = c.compress;
 	t["index_kpool_always_select_tail"] = true;
 	t["index_share_for_mtp_iteration"] = true;
 	t["indexer_rope_interleave"] = true;
@@ -1831,7 +1893,7 @@ bool config_matches(const ModelConfig &cfg, const SynthCfg &c, const char *what)
 		return bad("kda");
 	const DsaIndexerParams &d = cfg.glm5.dsa;
 	if (d.n_heads != c.ih || d.head_dim != c.id || d.kpool != c.kpool || d.topk != c.topk) return bad("dsa");
-	if (!d.compress || !d.always_select_tail || !d.rope_interleave || !d.share_for_mtp)    return bad("dsa flags");
+	if (d.compress != c.compress || !d.always_select_tail || !d.rope_interleave || !d.share_for_mtp) return bad("dsa flags");
 	if (cfg.glm5.sinkhorn_iters != c.sinkhorn || cfg.glm5.hc_eps != c.hc_eps)              return bad("sinkhorn");
 	if (cfg.n_experts != c.n_exp || cfg.n_experts_used != c.top_k || cfg.d_ff_expert != c.d_ff_exp) return bad("experts");
 	if (cfg.d_ff_shared != c.d_ff_shared() || !cfg.has_shared_expert) return bad("shared expert");
@@ -1940,8 +2002,10 @@ bool manifest_matches(const OpenedStore &o, const SynthCfg &c, const char *what)
 	auto indexer_ok = [&](const DsaIndexerWeightManifest &x) {
 		return x.present && mat_ok(x.wq_b, c.qlora, static_cast<uint64_t>(c.ih) * c.id) && mat_ok(x.wk, c.D, c.id) &&
 		       mat_ok(x.weights_proj, c.D, c.ih) && x.k_norm && x.k_norm->nelements() == c.id && x.k_norm_bias &&
-		       x.k_norm_bias->nelements() == c.id && x.pool_ape && x.pool_ape->nelements() == static_cast<uint64_t>(c.kpool) * c.id &&
-		       mat_ok(x.pool_gate, c.D, c.id);
+		       x.k_norm_bias->nelements() == c.id &&
+		       (c.compress ? (x.pool_ape && x.pool_ape->nelements() == static_cast<uint64_t>(c.kpool) * c.id &&
+				      mat_ok(x.pool_gate, c.D, c.id))
+				   : (!x.pool_ape && !x.pool_gate)); /* no key compression: no key-pool tensors */
 	};
 	auto ffn_ok = [&](const LayerWeightManifest &lw, bool moe) {
 		if (lw.moe.present != moe)
@@ -2105,6 +2169,32 @@ void test_manifest_errors_and_expert_only()
 		{"missing kv_a_layernorm", drop(L1 + "self_attn.kv_a_layernorm.weight"), -ENOENT},
 		{"missing MTP block hc-free norms", drop(MT + "input_layernorm.weight"), -ENOENT},
 		{"missing MTP indexer", drop(MT + "self_attn.indexer.wk.weight"), -ENOENT},
+		/* A convolution tensor must reduce to exactly a [kernel, channels] matrix once its singleton axes are dropped. */
+		{"convolution with three non-singleton axes", reshape(L0 + "self_attn.q_conv1d.weight", {2u, W / 2u, c.conv}), -EINVAL},
+		{"convolution flattened to one axis", reshape(L0 + "self_attn.k_conv1d.weight", {W * c.conv}), -EINVAL},
+		{"convolution folded into one column", reshape(L0 + "self_attn.k_conv1d.weight", {W * c.conv, 1u}), -EINVAL},
+		{"convolution with four axes", reshape(L0 + "self_attn.v_conv1d.weight", {W, 1u, 1u, c.conv}), -EINVAL},
+		/* The MTP block mixes d_model-wide rows: [enorm(embed) | hnorm(h)] -> eh_proj -> d_model. */
+		{"MTP enorm, hnorm and eh_proj sized for the hc streams",
+		 [&](std::vector<SfTensor> &ts) {
+			 reshape(MT + "enorm.weight", {4u * c.D})(ts);
+			 reshape(MT + "hnorm.weight", {4u * c.D})(ts);
+			 reshape(MT + "eh_proj.weight", {c.D, 8u * c.D})(ts);
+		 },
+		 -EINVAL},
+		{"MTP enorm sized for the hc streams",
+		 [&](std::vector<SfTensor> &ts) {
+			 reshape(MT + "enorm.weight", {4u * c.D})(ts);
+			 reshape(MT + "eh_proj.weight", {c.D, 5u * c.D})(ts);
+		 },
+		 -EINVAL},
+		{"MTP hnorm sized for the hc streams",
+		 [&](std::vector<SfTensor> &ts) {
+			 reshape(MT + "hnorm.weight", {4u * c.D})(ts);
+			 reshape(MT + "eh_proj.weight", {c.D, 5u * c.D})(ts);
+		 },
+		 -EINVAL},
+		{"MTP eh_proj projecting onto the hc streams", reshape(MT + "eh_proj.weight", {4u * c.D, 2u * c.D}), -EINVAL},
 	};
 	for (const Case &k : cases) {
 		ExpertSlice slice;
@@ -2131,6 +2221,109 @@ void test_manifest_errors_and_expert_only()
 	      "worker holds its expert slice, not the router");
 	CHECK(!man.layers[2].glm5_hc_attn.valid && !man.layers[2].kda_attn.present, "worker resolves no attention or mHC tensors");
 	std::printf("[PASS] manifest errors (%zu cases) and expert-only dense layers\n", cases.size());
+}
+
+/* The manifest re-checks the indexer geometry the config parser guarantees: a config built by hand must not slip past it. */
+void test_manifest_rejects_inconsistent_indexer_params()
+{
+	TempDir td("indexer_params");
+	auto build = [&](const SynthCfg &sc, const char *tag, uint32_t seed, const JsonValue *cfg_json, OpenedStore &o) {
+		const SynthModel m = gen_model(sc, seed, QuantKind::None);
+		const fs::path dir = td.path / tag;
+		fs::create_directories(dir);
+		write_mlx_dir(m, dir, QuantKind::None, cfg_json);
+		return open_synth(dir.string(), o);
+	};
+	auto resolve = [&](const OpenedStore &o, const std::function<void(ModelConfig &)> &mutate) {
+		ModelConfig cfg = o.cfg;
+		mutate(cfg);
+		ModelWeightManifest man;
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, ExpertSlice{}};
+		return resolve_model_weights(*o.store, cfg, plan, man);
+	};
+
+	SynthCfg ok;
+	ok.rope = 8u;
+	ok.id = 8u; /* the indexer head is exactly as wide as the positional head */
+	OpenedStore o_ok;
+	if (!build(ok, "ok", 62u, nullptr, o_ok))
+		return;
+	CHECK(resolve(o_ok, [](ModelConfig &) {}) == 0, "an indexer head as wide as the positional head resolves");
+	CHECK(resolve(o_ok, [](ModelConfig &cfg) { cfg.glm5.dsa.topk = 0u; }) == -EINVAL, "index_topk of zero is refused");
+	CHECK(resolve(o_ok, [](ModelConfig &cfg) { cfg.glm5.dsa.topk = 7u; }) == -EINVAL,
+	      "index_topk that is not a multiple of index_kpool is refused");
+
+	/* Indexer head 4 under a positional head of 8: the tensors match the narrow head, so only the width rule can refuse. */
+	SynthCfg narrow = ok;
+	narrow.id = 4u;
+	const JsonValue valid_json = hf_config_json(ok, QuantKind::None); /* parses; the mutation below narrows the indexer */
+	OpenedStore o_narrow;
+	if (!build(narrow, "narrow", 63u, &valid_json, o_narrow))
+		return;
+	CHECK(resolve(o_narrow, [&](ModelConfig &cfg) { cfg.glm5.dsa.head_dim = narrow.id; }) == -EINVAL,
+	      "an indexer head narrower than the positional head is refused");
+
+	/* The same narrow indexer is fine once the positional head fits in it. */
+	SynthCfg fits = narrow;
+	fits.rope = 4u;
+	OpenedStore o_fits;
+	if (!build(fits, "fits", 64u, nullptr, o_fits))
+		return;
+	CHECK(resolve(o_fits, [](ModelConfig &) {}) == 0, "a narrow indexer head resolves when the positional head fits");
+	std::printf("[PASS] manifest rejects an indexer narrower than the positional head and inconsistent index_topk\n");
+}
+
+/* Without key compression (index_kpool 1) there is nothing to pool: such a checkpoint carries no key-pool tensors. */
+void test_uncompressed_indexer_manifest()
+{
+	TempDir td("uncompressed_indexer");
+	SynthCfg c;
+	c.kpool = 1u;
+	c.topk = 6u;
+	c.compress = false;
+	const SynthModel m = gen_model(c, 65u, QuantKind::None);
+	const fs::path plain = td.path / "plain";
+	fs::create_directories(plain);
+	write_mlx_dir(m, plain, QuantKind::None);
+	OpenedStore o;
+	if (!open_synth(plain.string(), o) || !manifest_matches(o, c, "uncompressed indexer without key-pool tensors"))
+		return;
+	CHECK(o.cfg.glm5.dsa.kpool == 1u && !o.cfg.glm5.dsa.compress, "the indexer is configured uncompressed");
+
+	/* The same model shipping its (unused) key-pool tensors: tolerated, and validated when present. */
+	SynthCfg shipped = c;
+	shipped.compress = true;
+	const SynthModel ms = gen_model(shipped, 65u, QuantKind::None);
+	const JsonValue uncompressed_json = hf_config_json(c, QuantKind::None);
+	std::unique_ptr<ModelStore> keep;
+	int serial = 0;
+	auto resolve = [&](const std::function<void(std::vector<SfTensor> &)> &mutate, ModelWeightManifest &man) {
+		const fs::path dir = td.path / ("s" + std::to_string(serial++));
+		fs::create_directories(dir);
+		write_mlx_dir(ms, dir, QuantKind::None, &uncompressed_json, mutate);
+		std::string err;
+		ModelConfig cfg;
+		if (open_model_store(dir.string(), keep, &err) != 0 || keep->parse_model_config(cfg, &err) != 0)
+			return -999;
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, ExpertSlice{}};
+		return resolve_model_weights(*keep, cfg, plan, man);
+	};
+	ModelWeightManifest man;
+	CHECK(resolve([](std::vector<SfTensor> &) {}, man) == 0, "key-pool tensors on an uncompressed indexer are tolerated");
+	CHECK(man.layers[1].dsa_indexer.pool_ape && man.layers[1].dsa_indexer.pool_gate, "and resolved when present");
+	const std::string gate = "model.language_model.layers.1.self_attn.indexer.index_kpool_compress_gate";
+	CHECK(resolve(
+		      [&](std::vector<SfTensor> &ts) {
+			      for (SfTensor &t : ts) {
+				      if (t.name != gate)
+					      continue;
+				      t.shape = {c.id, c.D + 8u};
+				      t.bytes.assign(static_cast<size_t>(c.id) * (c.D + 8u) * 2u, 0u);
+			      }
+		      },
+		      man) == -EINVAL,
+	      "a key-pool gate of the wrong shape is refused even when compression is off");
+	std::printf("[PASS] uncompressed indexer: no key-pool tensors required, shipped ones validated\n");
 }
 
 void test_store_ignores_vision_tower_and_duplicate_mtp_tensors()
@@ -2841,6 +3034,11 @@ std::vector<E2eVariant> e2e_variants()
 		c.swiglu_limit = 0.0f;
 		v.push_back({"original layout, F32: two mHC streams, unclamped SwiGLU, two shared experts", c, QuantKind::None, 2e-3, 5011u});
 	}
+	{
+		SynthCfg c = sparse_cfg(1u, 6u); /* index_kpool 1, index_kpool_compress false: no key-pool tensors in the checkpoint */
+		c.compress = false;
+		v.push_back({"original layout, F32: uncompressed indexer (index_kpool 1), no key-pool tensors", c, QuantKind::None, 2e-3, 5021u});
+	}
 	return v;
 }
 
@@ -3433,9 +3631,12 @@ int main()
 	test_glm5_config_flash_real_size();
 	test_glm5_config_layer_types();
 	test_glm5_config_rejections();
+	test_hf_expected_in_dim_for_glm5_names();
 	test_hf_config_end_to_end();
 	test_manifest_original_and_mlx_lm_layouts();
 	test_manifest_errors_and_expert_only();
+	test_manifest_rejects_inconsistent_indexer_params();
+	test_uncompressed_indexer_manifest();
 	test_store_ignores_vision_tower_and_duplicate_mtp_tensors();
 	test_backend_matches_textbook_oracle();
 	test_backend_kda_prefill_across_chunk_boundary();

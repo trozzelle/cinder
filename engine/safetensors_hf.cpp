@@ -270,7 +270,7 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 	if (ends_with(canon, ".kda_f_a.weight") || ends_with(canon, ".kda_g_a.weight") ||
 	    ends_with(canon, ".kda_b.weight") || ends_with(canon, ".indexer.wk.weight") ||
 	    ends_with(canon, ".indexer.weights_proj.weight") ||
-	    ends_with(canon, ".indexer.index_kpool_compress_gate.weight")) {
+	    ends_with(canon, ".indexer.index_kpool_compress_gate")) { /* canonical names carry no `.weight` here */
 		return cfg.d_model;
 	}
 	if (ends_with(canon, ".kda_f_b.weight") || ends_with(canon, ".kda_g_b.weight"))

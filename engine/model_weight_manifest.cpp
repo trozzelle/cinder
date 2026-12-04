@@ -47,20 +47,33 @@ int validate_conv1d_tensor_shape(const TensorView *conv, uint32_t conv_k, uint32
 	const uint64_t total = static_cast<uint64_t>(conv_k) * channels;
 	if (conv->nelements() != total)
 		return -EINVAL;
-	if (conv->ndims == 2u || conv->ndims == 3u) {
-		/* Singleton axes carry no layout: [C, 1, K] and [C, K, 1] both reduce to a 2D [K, C] / [C, K]. */
-		uint64_t d[3];
-		uint32_t n = 0u;
-		for (uint32_t i = 0u; i < conv->ndims; i++) {
-			if (conv->dims[i] != 1u)
-				d[n++] = conv->dims[i];
-		}
-		if (n == 2u) {
-			const bool k_by_c = (d[0] == conv_k && d[1] == channels);
-			const bool c_by_k = (d[0] == channels && d[1] == conv_k);
-			if (!k_by_c && !c_by_k)
-				return -EINVAL;
-		}
+	if (conv->ndims != 2u && conv->ndims != 3u)
+		return -EINVAL;
+	/*
+	 * Singleton axes carry no layout: [C, 1, K] and [C, K, 1] both reduce to a 2D [K, C] / [C, K]. What is left
+	 * must be exactly the kernel and channel axes (those of them that are not 1), in either order.
+	 */
+	uint64_t d[3];
+	uint32_t n = 0u;
+	for (uint32_t i = 0u; i < conv->ndims; i++) {
+		if (conv->dims[i] != 1u)
+			d[n++] = conv->dims[i];
+	}
+	uint64_t want[2];
+	uint32_t n_want = 0u;
+	if (conv_k != 1u)
+		want[n_want++] = conv_k;
+	if (channels != 1u)
+		want[n_want++] = channels;
+	if (n != n_want)
+		return -EINVAL;
+	if (n == 2u) {
+		const bool k_by_c = (d[0] == conv_k && d[1] == channels);
+		const bool c_by_k = (d[0] == channels && d[1] == conv_k);
+		if (!k_by_c && !c_by_k)
+			return -EINVAL;
+	} else if (n == 1u && d[0] != want[0]) {
+		return -EINVAL;
 	}
 	return 0;
 }
@@ -336,6 +349,9 @@ int resolve_dsa_indexer(const ModelStore &store,
 	const DsaIndexerParams &dp = cfg.glm5.dsa;
 	if (dp.n_heads == 0u || dp.head_dim == 0u || dp.kpool == 0u)
 		return -EINVAL;
+	/* The geometry the config parser guarantees, re-checked for a config built by hand. */
+	if (cfg.mla.rope_dim() > dp.head_dim || dp.topk == 0u || (dp.topk % dp.kpool) != 0u)
+		return -EINVAL;
 
 	const TensorView *wq_b = store.find_tensor(pfx + "indexer.wq_b.weight");
 	const TensorView *wk   = store.find_tensor(pfx + "indexer.wk.weight");
@@ -344,19 +360,25 @@ int resolve_dsa_indexer(const ModelStore &store,
 	const TensorView *knb  = store.find_tensor(pfx + "indexer.k_norm.bias");
 	const TensorView *ape  = find_tensor_any(store, pfx, {"indexer.index_kpool_compress_ape"});
 	const TensorView *gate = find_tensor_any(store, pfx, {"indexer.index_kpool_compress_gate"});
-	if (!wq_b || !wk || !wp || !kn || !ape || !gate)
+	if (!wq_b || !wk || !wp || !kn)
+		return -ENOENT;
+	/*
+	 * The key-pool gate and position bias exist only with key compression: an uncompressed indexer (one key per
+	 * block) pools nothing and ships neither. Whichever of them is present is validated.
+	 */
+	if ((dp.compress || dp.kpool > 1u) && (!ape || !gate))
 		return -ENOENT;
 
 	const uint64_t hd = dp.head_dim;
 	if (validate_weight_matrix(wq_b, cfg.mla.q_lora_rank, static_cast<uint64_t>(dp.n_heads) * hd) != 0 ||
 	    validate_weight_matrix(wk, cfg.d_model, hd) != 0 ||
 	    validate_weight_matrix(wp, cfg.d_model, dp.n_heads) != 0 ||
-	    validate_weight_matrix(gate, cfg.d_model, hd) != 0)
+	    (gate && validate_weight_matrix(gate, cfg.d_model, hd) != 0))
 		return -EINVAL;
 	if (validate_f32_vector_tensor(kn, hd) != 0 || (knb && validate_f32_vector_tensor(knb, hd) != 0))
 		return -EINVAL;
-	if (validate_f32_vector_tensor(ape, static_cast<uint64_t>(dp.kpool) * hd) != 0 || ape->ndims != 2u ||
-	    ape->dims[0] != hd || ape->dims[1] != dp.kpool)
+	if (ape && (validate_f32_vector_tensor(ape, static_cast<uint64_t>(dp.kpool) * hd) != 0 || ape->ndims != 2u ||
+		    ape->dims[0] != hd || ape->dims[1] != dp.kpool))
 		return -EINVAL;
 
 	out.wq_b         = wq_b;
@@ -914,6 +936,13 @@ int resolve_mtp_block(const ModelStore &store,
 		    (ne != cfg.d_model && ne != cfg.residual_dim()))
 			return -EINVAL;
 		h_dim = static_cast<uint32_t>(ne);
+	}
+
+	if (cfg.is_glm5()) {
+		/* The GLM-5.3 MTP block mixes d_model-wide rows: [enorm(embed) | hnorm(h)] (2 * d_model) -> eh_proj -> d_model. */
+		if (e_dim != cfg.d_model || h_dim != cfg.d_model || eh->dims[0] != 2u * static_cast<uint64_t>(cfg.d_model) ||
+		    eh->dims[1] != cfg.d_model)
+			return -EINVAL;
 	}
 
 	const TensorView *shn = store.find_tensor(blk_pfx + "nextn.shared_head_norm.weight");

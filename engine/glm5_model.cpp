@@ -196,6 +196,12 @@ int glm5_apply_hf_config(const JsonValue *text_cfg,
 			     std::to_string(d.kpool) + ")");
 		return -EINVAL;
 	}
+	if (cfg.mla.rope_dim() > d.head_dim) {
+		/* The indexer rotates the first qk_rope_head_dim elements of each query / key head: they must exist. */
+		set_err(err, "qk_rope_head_dim (" + std::to_string(cfg.mla.rope_dim()) + ") exceeds index_head_dim (" +
+			     std::to_string(d.head_dim) + ")");
+		return -EINVAL;
+	}
 	cfg_bool(text_cfg, root_cfg, "index_kpool_compress", d.compress);
 	cfg_bool(text_cfg, root_cfg, "index_kpool_always_select_tail", d.always_select_tail);
 	cfg_bool(text_cfg, root_cfg, "index_share_for_mtp_iteration", d.share_for_mtp);

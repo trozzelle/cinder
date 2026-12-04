@@ -2310,6 +2310,7 @@ private:
 			const TensorView *src;
 			TensorView       *dst;
 		};
+		/* The key-pool gate and position bias are absent from an uncompressed (one key per block) indexer. */
 		const Slot views[] = {
 			{d.wq_b, &lw.dsa_wq_b},
 			{d.wk, &lw.dsa_wk},
@@ -2317,19 +2318,26 @@ private:
 			{d.pool_gate, &lw.dsa_gate},
 		};
 		for (const Slot &s : views) {
+			if (!s.src)
+				continue;
 			const TensorView *mv = materialize_view(store, s.src);
 			if (!mv)
 				return -EIO;
 			*s.dst = *mv;
 		}
+		if (!d.wq_b || !d.wk || !d.weights_proj || (dp.kpool > 1u && (!d.pool_gate || !d.pool_ape)))
+			return -EINVAL; /* blocks of several keys are pooled by the gate and the position bias */
 		int rc = 0;
-		if ((rc = load_f32_vec(store, d.k_norm, lw.dsa_k_norm_w)) != 0 ||
-		    (rc = load_f32_vec(store, d.pool_ape, lw.dsa_ape)) != 0)
+		if ((rc = load_f32_vec(store, d.k_norm, lw.dsa_k_norm_w)) != 0)
+			return rc;
+		lw.dsa_ape.clear();
+		if (d.pool_ape && (rc = load_f32_vec(store, d.pool_ape, lw.dsa_ape)) != 0)
 			return rc;
 		lw.dsa_k_norm_b.clear();
 		if (d.k_norm_bias && (rc = load_f32_vec(store, d.k_norm_bias, lw.dsa_k_norm_b)) != 0)
 			return rc;
-		if (lw.dsa_k_norm_w.size() != dp.head_dim || lw.dsa_ape.size() != static_cast<size_t>(dp.kpool) * dp.head_dim ||
+		if (lw.dsa_k_norm_w.size() != dp.head_dim ||
+		    (!lw.dsa_ape.empty() && lw.dsa_ape.size() != static_cast<size_t>(dp.kpool) * dp.head_dim) ||
 		    (!lw.dsa_k_norm_b.empty() && lw.dsa_k_norm_b.size() != dp.head_dim))
 			return -EINVAL;
 		return 0;
@@ -3310,14 +3318,17 @@ private:
 		if (st.dsa_idx.size() < total * idx_row || st.dsa_pool.size() < (total / kpool) * id)
 			return -EINVAL;
 
+		/* A one-key block is its own pooled key (softmax over one element is 1): no pool gate, no position bias. */
+		const bool identity_pool = kpool == 1u;
 		std::vector<float> iq(static_cast<size_t>(n_tokens) * ih * id);
 		std::vector<float> iw(static_cast<size_t>(n_tokens) * ih);
 		std::vector<float> ik(static_cast<size_t>(n_tokens) * id);
-		std::vector<float> ig(static_cast<size_t>(n_tokens) * id);
+		std::vector<float> ig(identity_pool ? 0u : static_cast<size_t>(n_tokens) * id);
 		matmul(qr.data(), n_tokens, lw.dsa_wq_b, nullptr, iq.data());
 		matmul(x_norm, n_tokens, lw.dsa_wk, nullptr, ik.data());
 		matmul(x_norm, n_tokens, lw.dsa_wproj, nullptr, iw.data());
-		matmul(x_norm, n_tokens, lw.dsa_gate, nullptr, ig.data());
+		if (!identity_pool)
+			matmul(x_norm, n_tokens, lw.dsa_gate, nullptr, ig.data());
 
 		const float  w_scale = 1.0f / std::sqrt(static_cast<float>(ih) * static_cast<float>(id));
 		const float *k_bias  = lw.dsa_k_norm_b.empty() ? nullptr : lw.dsa_k_norm_b.data();
@@ -3333,11 +3344,19 @@ private:
 				iw[static_cast<size_t>(t) * ih + h] *= w_scale;
 			float *dst = st.dsa_idx.data() + (static_cast<size_t>(pos) + t) * idx_row;
 			std::memcpy(dst, ikt, static_cast<size_t>(id) * sizeof(float));
-			std::memcpy(dst + id, ig.data() + static_cast<size_t>(t) * id, static_cast<size_t>(id) * sizeof(float));
+			if (identity_pool)
+				std::memset(dst + id, 0, static_cast<size_t>(id) * sizeof(float)); /* the row keeps its [key | gate] layout */
+			else
+				std::memcpy(dst + id, ig.data() + static_cast<size_t>(t) * id, static_cast<size_t>(id) * sizeof(float));
 		}
 
 		std::vector<float> kb(static_cast<size_t>(kpool) * id), gb(static_cast<size_t>(kpool) * id);
 		auto pool_block = [&](uint32_t b) {
+			if (identity_pool) {
+				std::memcpy(st.dsa_pool.data() + static_cast<size_t>(b) * id, st.dsa_idx.data() + static_cast<size_t>(b) * idx_row,
+					    static_cast<size_t>(id) * sizeof(float));
+				return;
+			}
 			for (uint32_t j = 0u; j < kpool; j++) {
 				const float *r = st.dsa_idx.data() + (static_cast<size_t>(b) * kpool + j) * idx_row;
 				std::memcpy(kb.data() + static_cast<size_t>(j) * id, r, static_cast<size_t>(id) * sizeof(float));
