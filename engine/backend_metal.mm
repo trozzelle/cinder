@@ -1976,6 +1976,9 @@ public:
 				[cb commit];
 				track_cb(cb);
 			}
+			/* x_norm_buf_ now holds exactly these rows, so they are the window any narrower export is served from. */
+			h_nextn_first_t_ = last_hidden_tokens_ - n_tokens;
+			h_nextn_tokens_  = n_tokens;
 			return export_f32_buf_to_shared(x_norm_buf_, ne, shared, byte_offset, wire_f32, 0u);
 		}
 

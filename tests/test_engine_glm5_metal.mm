@@ -2752,6 +2752,93 @@ void test_e2e_embedded_and_standalone_mtp()
 	std::printf("  [PASS] embedded MTP block (prefix, chained draft, snapshot over the latent + indexer caches) and the standalone [0, 0) slice\n");
 }
 
+/*
+ * export_mtp_hidden hands the MTP block the trailing n rows of the last trunk pass, head-normed. MetalBackend keeps the rows the head
+ * pass produced as a staging window and recomputes them over the same buffer when an export is wider than that window. Whatever the
+ * order of head passes and export widths, every export must still be the trailing n rows, as CpuRefBackend returns them.
+ */
+void test_e2e_mtp_hidden_export_windows()
+{
+	TempDir td("mtpwin");
+	SynthCfg c = sparse_cfg(2u, 8u);
+	c.mtp = false; /* exporting the trunk hidden needs no MTP block */
+	const SynthModel m = gen_model(c, 5700u, QuantKind::None);
+	std::string path;
+	if (!materialize(m, QuantKind::None, td, "win", path))
+		return;
+	constexpr uint32_t N = 7u;
+	const size_t D = c.D;
+	const std::vector<int32_t> toks = rand_tokens(61u, N, c.vocab);
+
+	struct Sequence {
+		const char           *name;
+		bool                  last_token_only; /* the head pass covers the last row only, or every row */
+		std::vector<uint32_t> widths;          /* export widths in call order */
+	};
+	const std::vector<Sequence> sequences = {
+		{"last-token head, every row, then one row", true, {N, 1u}},
+		{"last-token head, one row, every row, then one row again", true, {1u, N, 1u}},
+		{"last-token head, every row, narrower windows, every row again", true, {N, 3u, 1u, N}},
+		{"all-rows head, mixed widths", false, {1u, 3u, N, 2u}},
+	};
+
+	/* One trunk pass over the prompt, the head pass, then each export in order; rows[i] holds export i. */
+	auto run = [&](Rig &r, const Sequence &s, std::vector<std::vector<float>> &rows) {
+		std::vector<float> logits(static_cast<size_t>(s.last_token_only ? 1u : N) * c.vocab);
+		if (r.be->embed_tokens(toks.data(), N) != 0 || r.be->run_layer_range_slot(0u, r.cfg.n_layers, 0u, 0u, N) != 0 ||
+		    r.be->final_norm_and_lm_head(N, s.last_token_only, logits.data()) != 0)
+			return false;
+		ScopedSharedBuf sh;
+		if (!sh.init(1u << 16))
+			return false;
+		rows.clear();
+		for (const uint32_t w : s.widths) {
+			if (r.be->export_mtp_hidden(sh.buf(), 0u, w, true) != 0)
+				return false;
+			const float *p = reinterpret_cast<const float *>(sh.host());
+			rows.emplace_back(p, p + static_cast<size_t>(w) * D);
+		}
+		return true;
+	};
+
+	for (const Sequence &s : sequences) {
+		Rig cpu;
+		std::vector<std::vector<float>> ref;
+		if (!make_rig(path, Dev::Cpu, MatmulPath::Scalar, cpu, 64u, 1u))
+			return;
+		CHECK(run(cpu, s, ref), "CpuRefBackend runs the head pass and the exports");
+		if (&s == &sequences.front())
+			CHECK(max_abs_diff(ref[0].data(), ref[0].data() + (N - 1u) * D, D) > 0.1f,
+			      "the first and last exported rows differ, so a window that serves the wrong row is visible");
+
+		for (const PathCase &pc : metal_paths()) {
+			Rig r;
+			std::vector<std::vector<float>> got;
+			if (!make_rig(path, Dev::Metal, pc.mp, r, 64u, 1u))
+				return;
+			CHECK(run(r, s, got), "MetalBackend runs the head pass and the exports");
+			const std::string tag = std::string(s.name) + " / " + pc.name;
+			for (size_t i = 0u; i < s.widths.size(); i++) {
+				const std::string what = "export " + std::to_string(i) + " (" + std::to_string(s.widths[i]) + " rows): " + tag;
+				if (!logits_match(got[i].data(), ref[i].data(), ref[i].size(), pc.tol, what))
+					return;
+			}
+			/* Exports of one trunk pass agree on every shared trailing row, whatever window served them. */
+			for (size_t i = 0u; i < s.widths.size(); i++) {
+				for (size_t j = 0u; j < s.widths.size(); j++) {
+					if (s.widths[j] < s.widths[i])
+						continue;
+					const float *tail = got[j].data() + static_cast<size_t>(s.widths[j] - s.widths[i]) * D;
+					const std::string what = "export " + std::to_string(i) + " is the tail of export " + std::to_string(j) + ": " + tag;
+					if (!logits_match(got[i].data(), tail, got[i].size(), 1e-5, what))
+						return;
+				}
+			}
+		}
+	}
+	std::printf("  [PASS] MTP hidden export windows: any export width after any head pass == CpuRefBackend (4 sequences x 3 matmul paths)\n");
+}
+
 void test_e2e_kv_cache_types()
 {
 	TempDir td("kvtypes");
@@ -2835,6 +2922,7 @@ int main()
 		test_e2e_recurrent_rollback_and_history();
 		test_e2e_expert_split_matches_monolithic();
 		test_e2e_embedded_and_standalone_mtp();
+		test_e2e_mtp_hidden_export_windows();
 		test_e2e_kv_cache_types();
 	}
 	if (g_fails != 0) {
