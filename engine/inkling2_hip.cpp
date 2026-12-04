@@ -4,8 +4,9 @@
  * AMD Radeon AI PRO R9700 (gfx1201, RDNA 4) HIP 7 ComputeBackend for Inkling 2
  * (inkling2_loop) over dlopen(libamdhip64.dylib) + the precompiled r9700_ops.hsaco. It
  * reproduces the FP32 CPU oracle (engine/inkling2_cpu.cpp) visit for visit:
- *   - 48-visit looped schedule (prelude, shared-weight core x passes, coda); every visit owns an
- *     F16 KV cache (ring buffer on sliding layers) and a causal short-convolution history,
+ *   - 48-visit looped schedule (prelude, shared-weight core x passes, coda); every visit owns paged K / V
+ *     (F16, Q8_0 or Q4_0 rows, K and V independent: sliding layers ring over private per-slot blocks, full
+ *     layers share one copy-on-write block pool with prefix caching) and a causal short-convolution history,
  *   - depth attention residuals over normalized block states, cross-pass message controllers,
  *   - relative-bias + sink attention (no RoPE) with Q / K / relative-state clipping,
  *   - sigmoid-routed MoE with per-expert scales and the softcapped SiTU activation,
@@ -41,6 +42,7 @@
 #include <memory>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace cinder {
@@ -265,12 +267,11 @@ struct HipDepthCursor {
 	bool     has_bank      = false;
 };
 
-/* Byte layout of one slot's state arena: [conv histories of every visit][K | V of every visit]. */
+/* Byte layout of one slot's state arena: the short-convolution histories of the owned visits, back to back.
+ * K / V are not per slot: every visit keeps one K and one V array (kv_k_ / kv_v_) of 16-token blocks, indexed
+ * through the visit's ring or the pool's block table. */
 struct HipVisitState {
-	size_t   conv_off = 0u;
-	size_t   k_off    = 0u;
-	size_t   v_off    = 0u;
-	uint32_t kv_rows  = 0u;
+	size_t conv_off = 0u;
 };
 
 /* Device scratch carved out of one allocation; widths are per token, `cap` tokens deep. */
@@ -300,8 +301,8 @@ struct HipScratch {
 	float    *gate = nullptr;        /* [cap][H hd] */
 	float    *dyn_k = nullptr;       /* [cap][K Hkv]       dynamic conv taps */
 	float    *dyn_v = nullptr;       /* [cap][K Hkv] */
-	uint16_t *k16 = nullptr;         /* [cap][Hkv hd]      chunk K (F16) */
-	uint16_t *v16 = nullptr;         /* [cap][Hkv hd]      chunk V (F16) */
+	uint8_t  *kstage = nullptr;      /* [cap][Hkv][k_row_bytes] chunk K rows in the cache row format */
+	uint8_t  *vstage = nullptr;      /* [cap][Hkv][v_row_bytes] chunk V rows in the cache row format */
 	float    *att = nullptr;         /* [cap][H hd] */
 	float    *o = nullptr;           /* [cap][d]           attention output projection */
 	float    *o2 = nullptr;          /* [cap][d]           ... after the post-convolution */
@@ -638,8 +639,14 @@ public:
 			return -EINVAL;
 		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
 			return -EINVAL;
-		if (kv.kv_type_k != KvCacheType::F16 || kv.kv_type_v != KvCacheType::F16)
-			return -ENOTSUP;
+
+		/* Configure aside: a rejected request (a KV type the head dimension cannot hold) keeps the current state and graphs. */
+		Inkling2KvState fresh;
+		if (!experts_only_) {
+			const int crc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
+			if (crc != 0)
+				return crc;
+		}
 		int rc = bind_thread();
 		if (rc != 0)
 			return rc;
@@ -650,49 +657,52 @@ public:
 			return 0;
 		}
 
-		const uint32_t kvd  = cfg_.n_kv_heads * cfg_.head_dim;
-		const uint64_t hist = static_cast<uint64_t>(inkling2_conv_channels(cfg_)) *
-				      (cfg_.inkling2.shortconv_kernel - 1u) * sizeof(float);
+		/* Every owned visit keeps its convolution history in the slot arena and one K / V array of 16-token blocks. */
+		const uint32_t n_visits = static_cast<uint32_t>(schedule_.size());
+		vstate_.assign(n_visits, {});
 		uint64_t off = 0u;
-		vstate_.assign(schedule_.size(), {});
-		for (size_t v = 0u; v < schedule_.size(); v++) {
-			const uint32_t l = schedule_[v].layer;
-			if (l < layer_start_ || l >= layer_end_)
+		for (uint32_t v = 0u; v < n_visits; v++) {
+			if (!fresh.visit(v).owned)
 				continue;
 			vstate_[v].conv_off = static_cast<size_t>(off);
-			off += align_up(hist, kScratchAlign);
+			off += align_up(fresh.conv_bytes(), kScratchAlign);
 		}
 		conv_bytes_ = static_cast<size_t>(off);
-		for (size_t v = 0u; v < schedule_.size(); v++) {
-			const uint32_t l = schedule_[v].layer;
-			if (l < layer_start_ || l >= layer_end_)
+
+		kv_k_.assign(n_visits, nullptr);
+		kv_v_.assign(n_visits, nullptr);
+		for (uint32_t v = 0u; v < n_visits; v++) {
+			if (!fresh.visit(v).owned)
 				continue;
-			HipVisitState &st = vstate_[v];
-			st.kv_rows = cfg_.inkling2.is_swa(l)
-					     ? std::min(cfg_.inkling2.sliding_window, kv.max_seq_len)
-					     : kv.max_seq_len;
-			const uint64_t kv_bytes = static_cast<uint64_t>(st.kv_rows) * kvd * sizeof(uint16_t);
-			st.k_off = static_cast<size_t>(off);
-			off += align_up(kv_bytes, kScratchAlign);
-			st.v_off = static_cast<size_t>(off);
-			off += align_up(kv_bytes, kScratchAlign);
-			if (off > std::numeric_limits<size_t>::max() / 2u) {
+			/* K / V rows are only read after they were written: only the convolution histories start zeroed. */
+			kv_k_[v] = alloc_in(state_pool_, static_cast<size_t>(fresh.visit_k_bytes(v)));
+			kv_v_[v] = alloc_in(state_pool_, static_cast<size_t>(fresh.visit_v_bytes(v)));
+			if (!kv_k_[v] || !kv_v_[v]) {
 				clear_state();
-				return -EINVAL;
+				return -ENOMEM;
 			}
 		}
-		slot_bytes_ = static_cast<size_t>(off);
-
 		slots_.assign(kv.max_slots, nullptr);
-		if (slot_bytes_ > 0u) {
+		if (conv_bytes_ > 0u) {
 			for (uint32_t s = 0u; s < kv.max_slots; s++) {
-				slots_[s] = alloc_zero(state_pool_, slot_bytes_);
+				slots_[s] = alloc_zero(state_pool_, conv_bytes_);
 				if (!slots_[s]) {
 					clear_state();
 					return -ENOMEM;
 				}
 			}
 		}
+		if (fresh.has_pool()) {
+			/* The device table starts unmapped, like the host table of a fresh pool (kInvalidKvBlock is all ones). */
+			const size_t table_bytes = fresh.pool().block_table_count() * sizeof(uint32_t);
+			block_table_buf_ = alloc_in(state_pool_, table_bytes);
+			rc = block_table_buf_ ? memset_async(block_table_buf_, 0xFF, table_bytes) : -ENOMEM;
+			if (rc != 0) {
+				clear_state();
+				return rc;
+			}
+		}
+		kv_          = std::move(fresh);
 		max_seq_len_ = kv.max_seq_len;
 		return 0;
 	}
@@ -702,20 +712,132 @@ public:
 		return static_cast<uint32_t>(std::max<size_t>(1u, slots_.size()));
 	}
 
+	/* ---- paged KV pool surface (full-attention visits) ---- */
+
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		return kv_.can_reserve(items, n_items);
+	}
+
+	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
+	{
+		return kv_.reserve(items, n_items);
+	}
+
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const override
+	{
+		return kv_.count_matching_prefix_blocks(token_ids, n_tokens);
+	}
+
+	int match_and_pin_prefix_blocks(uint32_t slot_id,
+					const int32_t *token_ids,
+					uint32_t n_tokens,
+					uint32_t &matched_tokens_out) override
+	{
+		return kv_.match_and_pin_prefix_blocks(slot_id, token_ids, n_tokens, matched_tokens_out);
+	}
+
+	int commit_full_kv_blocks(uint32_t slot_id,
+				  const int32_t *all_token_ids,
+				  uint32_t pos_start,
+				  uint32_t n_tokens) override
+	{
+		return kv_.commit_full_blocks(slot_id, all_token_ids, pos_start, n_tokens);
+	}
+
+	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
+	{
+		kv_.truncate_slot(slot_id, keep_blocks);
+	}
+
+	KvPoolStats kv_pool_stats() const override { return kv_.stats(); }
+
+	/* ---- prefix snapshots: per-visit K / V rows (the window tail on sliding visits) + short-convolution taps ---- */
+
+	int capture_state_snapshot_slot(uint32_t slot_id,
+					uint32_t seq_len,
+					uint32_t /*mtp_seq_len*/,
+					StateSnapshot &out) override
+	{
+		out = StateSnapshot{};
+		if (!model_loaded_ || experts_only_ || slot_id >= slots_.size())
+			return -EINVAL;
+		Inkling2SnapshotPlan plan;
+		int rc = kv_.plan_capture(slot_id, seq_len, kSnapMagicHip, plan);
+		if (rc != 0)
+			return rc;
+		rc = bind_thread();
+		if (rc != 0)
+			return rc;
+
+		/* The copies queue behind every forward already submitted, so they see the rows those wrote. */
+		StateSnapshot snap;
+		snap.seq_len = seq_len;
+		snap.payload.resize(plan.layout.total_bytes);
+		std::memcpy(snap.payload.data(), &plan.hdr, sizeof(plan.hdr));
+		std::vector<uint8_t> stage_k, stage_v;
+		for (const Inkling2SnapshotVisit &sv : plan.layout.visits) {
+			rc = read_visit_snapshot(slot_id, sv, plan.layout.conv_bytes, snap.payload.data(), stage_k,
+						 stage_v);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+		}
+		rc = sync();
+		if (rc != 0)
+			return rc;
+		out = std::move(snap);
+		return 0;
+	}
+
+	int restore_state_snapshot_slot(uint32_t slot_id,
+					const StateSnapshot &snap,
+					uint32_t restore_seq_len,
+					uint32_t skip_kv_blocks) override
+	{
+		if (!model_loaded_ || experts_only_ || slot_id >= slots_.size())
+			return -EINVAL;
+		/* The pool bookkeeping is host-side and the device copies queue behind the forwards already submitted. */
+		Inkling2SnapshotPlan plan;
+		int rc = kv_.begin_restore(slot_id, snap, kSnapMagicHip, restore_seq_len, skip_kv_blocks, plan);
+		if (rc != 0)
+			return rc;
+		rc = bind_thread();
+		if (rc != 0)
+			return rc;
+
+		std::vector<uint8_t> stage_k, stage_v;
+		for (const Inkling2SnapshotVisit &sv : plan.layout.visits) {
+			uint32_t pos0 = 0u, rows = 0u;
+			inkling2_restore_span(sv, plan.skip_kv_blocks, pos0, rows);
+			rc = write_visit_snapshot(slot_id, sv, pos0, rows, plan.layout.conv_bytes, snap.payload.data(),
+						  stage_k, stage_v);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+		}
+		return sync();
+	}
+
 	void reset_slot(uint32_t slot_id) override
 	{
 		invalidate_graphs();
-		if (experts_only_ || slot_id >= slots_.size() || !slots_[slot_id] || conv_bytes_ == 0u)
+		if (experts_only_ || slot_id >= slots_.size())
 			return;
-		(void)bind_thread();
-		(void)memset_async(slots_[slot_id], 0, conv_bytes_);
+		kv_.release_slot(slot_id);
+		zero_conv_history(slot_id);
 	}
 
 	void reset_state() override
 	{
 		invalidate_graphs();
+		if (experts_only_)
+			return;
+		kv_.release_all();
 		for (uint32_t s = 0u; s < slots_.size(); s++)
-			reset_slot(s);
+			zero_conv_history(s);
 	}
 
 	int snapshot_recurrent_state() override { return -ENOTSUP; }
@@ -788,6 +910,10 @@ public:
 		if (v_start > 0u && (depth_visit_idx_ != v_start || depth_n_tokens_ != n_tokens))
 			return -EINVAL;
 
+		rc = prepare_kv_blocks(v_start, v_end, slot_id, pos, n_tokens);
+		if (rc != 0)
+			return rc;
+
 		/* The pass overwrites the scratch a pending expert-split visit still reads. */
 		clear_split_state();
 		HipDepthCursor cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
@@ -822,6 +948,10 @@ public:
 			return -EINVAL;
 		if (v_start > 0u && (depth_visit_idx_ != v_start || depth_n_tokens_ != n_items))
 			return -EINVAL;
+
+		rc = prepare_kv_blocks_batched(v_start, v_end, items, n_items);
+		if (rc != 0)
+			return rc;
 
 		/* The pass overwrites the scratch a pending expert-split visit still reads. */
 		clear_split_state();
@@ -1088,6 +1218,9 @@ public:
 		int rc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
 		if (rc != 0)
 			return rc;
+		rc = prepare_kv_blocks(visit, visit + 1u, slot_id, pos, n_tokens);
+		if (rc != 0)
+			return rc;
 
 		HipDepthCursor cur = (visit == 0u) ? HipDepthCursor{} : depth_cur_;
 		bool has_msgs = false;
@@ -1139,6 +1272,9 @@ public:
 
 		struct cinder_metal_buf_info info{};
 		rc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
+		if (rc != 0)
+			return rc;
+		rc = prepare_kv_blocks_batched(visit, visit + 1u, items, n_items);
 		if (rc != 0)
 			return rc;
 
@@ -1414,10 +1550,11 @@ public:
 				     hrc, err_name(api_, hrc));
 			return -EIO;
 		}
-		stream_dirty_      = false;
-		token_ids_pending_ = false;
-		moe_wts_pending_   = false;
-		step_args_pending_ = false;
+		stream_dirty_        = false;
+		token_ids_pending_   = false;
+		moe_wts_pending_     = false;
+		step_args_pending_   = false;
+		block_table_pending_ = false;
 		return 0;
 	}
 
@@ -2200,12 +2337,223 @@ private:
 	void clear_state()
 	{
 		invalidate_graphs();
+		clear_split_state(); /* a pending expert-split visit reads the arenas about to be freed */
 		free_pool(state_pool_);
 		slots_.clear();
 		vstate_.clear();
-		slot_bytes_  = 0u;
+		kv_k_.clear();
+		kv_v_.clear();
+		block_table_buf_ = nullptr;
+		host_block_table_.clear();
+		block_table_pending_ = false;
+		kv_.clear();
 		conv_bytes_  = 0u;
 		max_seq_len_ = 0u;
+	}
+
+	/* Zeroes the short-convolution history of one slot; K / V rows need no reset: they are written before they are read. */
+	void zero_conv_history(uint32_t slot_id)
+	{
+		if (slot_id >= slots_.size() || !slots_[slot_id] || conv_bytes_ == 0u)
+			return;
+		(void)bind_thread();
+		(void)memset_async(slots_[slot_id], 0, conv_bytes_);
+	}
+
+	/*
+	 * Mirrors the host block table of the full-attention visits into block_table_buf_: one async copy per dirty
+	 * slot range, never part of a graph recording. The graphs read the table when they replay, so a table that
+	 * grows needs no new recording. The host staging copy is only rewritten once the previous upload has landed.
+	 */
+	int sync_block_tables()
+	{
+		if (!kv_.has_pool())
+			return 0;
+		KvBlockPool &pool = kv_.pool();
+		if (!pool.any_dirty())
+			return 0;
+		if (!block_table_buf_)
+			return -EINVAL;
+		if (block_table_pending_) {
+			const int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		const uint32_t *src           = pool.block_table_data();
+		const size_t    total_entries = pool.block_table_count();
+		if (host_block_table_.size() != total_entries)
+			host_block_table_.resize(total_entries, kInvalidKvBlock);
+		const uint32_t stride = pool.max_blocks_per_slot();
+		for (uint32_t s = 0u; s < pool.max_slots(); s++) {
+			uint32_t lo = 0u, hi = 0u;
+			if (!pool.slot_dirty_range(s, lo, hi))
+				continue;
+			const size_t off   = static_cast<size_t>(s) * stride + lo;
+			const size_t bytes = static_cast<size_t>(hi - lo) * sizeof(uint32_t);
+			std::memcpy(host_block_table_.data() + off, src + off, bytes);
+			const int rc = memcpy_async(static_cast<uint8_t *>(block_table_buf_) + off * sizeof(uint32_t),
+						    host_block_table_.data() + off, bytes, kHipMemcpyHostToDevice);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			block_table_pending_ = true;
+		}
+		pool.clear_dirty();
+		return 0;
+	}
+
+	/*
+	 * Before a pass over the visits [v_start, v_end): their full-attention visits write positions
+	 * [pos, pos + n_tokens) of `slot`, so the slot's table must cover them through blocks only it owns (-EINVAL for a
+	 * sealed or shared block, -ENOSPC when the pool is exhausted; nothing changes on failure) and the device table
+	 * must hold them. Both happen here, outside any graph recording.
+	 */
+	int prepare_kv_blocks(uint32_t v_start, uint32_t v_end, uint32_t slot, uint32_t pos, uint32_t n_tokens)
+	{
+		if (!kv_.range_has_pool_visit(v_start, v_end))
+			return 0;
+		const int rc = kv_.ensure_writable(slot, pos, n_tokens);
+		return rc != 0 ? rc : sync_block_tables();
+	}
+
+	int prepare_kv_blocks_batched(uint32_t v_start, uint32_t v_end, const BatchItem *items, uint32_t n_items)
+	{
+		if (!kv_.range_has_pool_visit(v_start, v_end))
+			return 0;
+		const int rc = kv_.ensure_writable_batch(items, n_items);
+		return rc != 0 ? rc : sync_block_tables();
+	}
+
+	/* Blocks of K / V a snapshot copy stages on the host per round trip. */
+	static constexpr uint32_t kSnapStageBlocks = 128u;
+
+	/*
+	 * One visit of a capture: rows [pos_start, pos_start + n_rows) of the slot gathered token-major into the payload
+	 * (K at sv.k_offset, V at sv.v_offset) and the slot's convolution history copied behind them. The device arrays
+	 * are paged, so whole blocks are staged on the host first and the rows picked out of those images; the history
+	 * copy is only queued, the caller drains the stream.
+	 */
+	int read_visit_snapshot(uint32_t slot_id,
+				const Inkling2SnapshotVisit &sv,
+				size_t conv_bytes,
+				uint8_t *payload,
+				std::vector<uint8_t> &stage_k,
+				std::vector<uint8_t> &stage_v)
+	{
+		const uint32_t nkvh  = kv_.n_kv_heads();
+		const size_t   k_rb  = kv_.k_row_bytes();
+		const size_t   v_rb  = kv_.v_row_bytes();
+		const size_t   k_blk = static_cast<size_t>(nkvh) * kKvBlockSize * k_rb; /* bytes of one block image */
+		const size_t   v_blk = static_cast<size_t>(nkvh) * kKvBlockSize * v_rb;
+		const auto    *k_dev = static_cast<const uint8_t *>(kv_k_[sv.visit]);
+		const auto    *v_dev = static_cast<const uint8_t *>(kv_v_[sv.visit]);
+		const uint32_t end   = sv.pos_start + sv.n_rows;
+
+		for (uint32_t pos = sv.pos_start; pos < end;) {
+			const uint32_t lb0 = pos >> kKvBlockShift;
+			const uint32_t lb1 =
+				std::min<uint32_t>(lb0 + kSnapStageBlocks, ((end - 1u) >> kKvBlockShift) + 1u);
+			stage_k.resize(static_cast<size_t>(lb1 - lb0) * k_blk);
+			stage_v.resize(static_cast<size_t>(lb1 - lb0) * v_blk);
+			for (uint32_t lb = lb0; lb < lb1; lb++) {
+				const uint32_t phys = kv_.phys_block(sv.visit, slot_id, lb << kKvBlockShift);
+				if (phys == kInvalidKvBlock)
+					return -EINVAL;
+				int rc = memcpy_async(stage_k.data() + static_cast<size_t>(lb - lb0) * k_blk,
+						      k_dev + kv_pool_row_offset(phys, 0u, 0u, nkvh, k_rb), k_blk,
+						      kHipMemcpyDeviceToHost);
+				if (rc == 0)
+					rc = memcpy_async(stage_v.data() + static_cast<size_t>(lb - lb0) * v_blk,
+							  v_dev + kv_pool_row_offset(phys, 0u, 0u, nkvh, v_rb), v_blk,
+							  kHipMemcpyDeviceToHost);
+				if (rc != 0)
+					return rc;
+			}
+			const int rc = sync();
+			if (rc != 0)
+				return rc;
+			const uint32_t chunk_end = std::min(end, lb1 << kKvBlockShift);
+			for (; pos < chunk_end; pos++) {
+				const uint32_t bi  = (pos >> kKvBlockShift) - lb0;
+				const uint32_t off = pos & (kKvBlockSize - 1u);
+				for (uint32_t g = 0u; g < nkvh; g++) {
+					const size_t row = static_cast<size_t>(pos - sv.pos_start) * nkvh + g;
+					std::memcpy(payload + sv.k_offset + row * k_rb,
+						    stage_k.data() + kv_pool_row_offset(bi, g, off, nkvh, k_rb), k_rb);
+					std::memcpy(payload + sv.v_offset + row * v_rb,
+						    stage_v.data() + kv_pool_row_offset(bi, g, off, nkvh, v_rb), v_rb);
+				}
+			}
+		}
+		return memcpy_async(payload + sv.conv_offset,
+				    static_cast<const uint8_t *>(slots_[slot_id]) + vstate_[sv.visit].conv_off,
+				    conv_bytes, kHipMemcpyDeviceToHost);
+	}
+
+	/*
+	 * One visit of a restore: rows [pos0, pos0 + rows) of the payload scattered into the slot's blocks and its
+	 * convolution history uploaded. Whole block images are built on the host (rows the snapshot does not carry stay
+	 * zero: a later token writes them before it reads them) and uploaded block by block; blocks below pos0, shared
+	 * copy-on-write with other slots, are never touched. The stream is drained after every staged round trip, so
+	 * the staging buffers can be rewritten, and by the caller at the end.
+	 */
+	int write_visit_snapshot(uint32_t slot_id,
+				 const Inkling2SnapshotVisit &sv,
+				 uint32_t pos0,
+				 uint32_t rows,
+				 size_t conv_bytes,
+				 const uint8_t *payload,
+				 std::vector<uint8_t> &stage_k,
+				 std::vector<uint8_t> &stage_v)
+	{
+		const uint32_t nkvh  = kv_.n_kv_heads();
+		const size_t   k_rb  = kv_.k_row_bytes();
+		const size_t   v_rb  = kv_.v_row_bytes();
+		const size_t   k_blk = static_cast<size_t>(nkvh) * kKvBlockSize * k_rb;
+		const size_t   v_blk = static_cast<size_t>(nkvh) * kKvBlockSize * v_rb;
+		auto          *k_dev = static_cast<uint8_t *>(kv_k_[sv.visit]);
+		auto          *v_dev = static_cast<uint8_t *>(kv_v_[sv.visit]);
+		const uint32_t end   = pos0 + rows;
+
+		for (uint32_t pos = pos0; pos < end;) {
+			const uint32_t lb0 = pos >> kKvBlockShift;
+			const uint32_t lb1 =
+				std::min<uint32_t>(lb0 + kSnapStageBlocks, ((end - 1u) >> kKvBlockShift) + 1u);
+			stage_k.assign(static_cast<size_t>(lb1 - lb0) * k_blk, 0u);
+			stage_v.assign(static_cast<size_t>(lb1 - lb0) * v_blk, 0u);
+			const uint32_t chunk_end = std::min(end, lb1 << kKvBlockShift);
+			for (; pos < chunk_end; pos++) {
+				const uint32_t bi  = (pos >> kKvBlockShift) - lb0;
+				const uint32_t off = pos & (kKvBlockSize - 1u);
+				for (uint32_t g = 0u; g < nkvh; g++) {
+					const size_t row = static_cast<size_t>(pos - sv.pos_start) * nkvh + g;
+					std::memcpy(stage_k.data() + kv_pool_row_offset(bi, g, off, nkvh, k_rb),
+						    payload + sv.k_offset + row * k_rb, k_rb);
+					std::memcpy(stage_v.data() + kv_pool_row_offset(bi, g, off, nkvh, v_rb),
+						    payload + sv.v_offset + row * v_rb, v_rb);
+				}
+			}
+			for (uint32_t lb = lb0; lb < lb1; lb++) {
+				const uint32_t phys = kv_.phys_block(sv.visit, slot_id, lb << kKvBlockShift);
+				if (phys == kInvalidKvBlock)
+					return -EINVAL;
+				int rc = memcpy_async(k_dev + kv_pool_row_offset(phys, 0u, 0u, nkvh, k_rb),
+						      stage_k.data() + static_cast<size_t>(lb - lb0) * k_blk, k_blk,
+						      kHipMemcpyHostToDevice);
+				if (rc == 0)
+					rc = memcpy_async(v_dev + kv_pool_row_offset(phys, 0u, 0u, nkvh, v_rb),
+							  stage_v.data() + static_cast<size_t>(lb - lb0) * v_blk, v_blk,
+							  kHipMemcpyHostToDevice);
+				if (rc != 0)
+					return rc;
+			}
+			const int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		return memcpy_async(static_cast<uint8_t *>(slots_[slot_id]) + vstate_[sv.visit].conv_off,
+				    payload + sv.conv_offset, conv_bytes, kHipMemcpyHostToDevice);
 	}
 
 	void clear_scratch()
@@ -2278,7 +2626,7 @@ private:
 		uint64_t o_msgs = 0u, o_mix = 0u, o_in = 0u, o_ctrl_g = 0u, o_ctrl_low = 0u;
 		uint64_t o_cgain = 0u, o_cforget = 0u, o_q = 0u, o_k = 0u, o_v = 0u;
 		uint64_t o_kc = 0u, o_vc = 0u, o_rel = 0u, o_sink = 0u, o_gate = 0u;
-		uint64_t o_dyn_k = 0u, o_dyn_v = 0u, o_k16 = 0u, o_v16 = 0u, o_att = 0u;
+		uint64_t o_dyn_k = 0u, o_dyn_v = 0u, o_kstage = 0u, o_vstage = 0u, o_att = 0u;
 		uint64_t o_o = 0u, o_o2 = 0u, o_logits = 0u, o_moe_out2 = 0u, o_emb = 0u, o_tok = 0u;
 
 		if (!experts_only_) {
@@ -2304,8 +2652,9 @@ private:
 			o_gate     = place(cap * qd * 4u);
 			o_dyn_k    = place(cap * K * Hkv * 4u);
 			o_dyn_v    = place(cap * K * Hkv * 4u);
-			o_k16      = place(cap * kvd * 2u);
-			o_v16      = place(cap * kvd * 2u);
+			/* Staged chunk rows in the cache row format: an F16 row is the widest, so every K / V type fits. */
+			o_kstage   = place(cap * kvd * 2u);
+			o_vstage   = place(cap * kvd * 2u);
 			o_att      = place(cap * qd * 4u);
 			o_o        = place(cap * d * 4u);
 			o_o2       = place(cap * d * 4u);
@@ -2360,8 +2709,8 @@ private:
 			s.gate          = reinterpret_cast<float *>(at(o_gate));
 			s.dyn_k         = reinterpret_cast<float *>(at(o_dyn_k));
 			s.dyn_v         = reinterpret_cast<float *>(at(o_dyn_v));
-			s.k16           = reinterpret_cast<uint16_t *>(at(o_k16));
-			s.v16           = reinterpret_cast<uint16_t *>(at(o_v16));
+			s.kstage        = at(o_kstage);
+			s.vstage        = at(o_vstage);
 			s.att           = reinterpret_cast<float *>(at(o_att));
 			s.o             = reinterpret_cast<float *>(at(o_o));
 			s.o2            = reinterpret_cast<float *>(at(o_o2));
@@ -2924,9 +3273,25 @@ private:
 		};
 		float    *x      = rowp(s_.x, 0u, dsz);
 		float    *hist   = reinterpret_cast<float *>(arena + vs.conv_off);
-		uint16_t *kcache = reinterpret_cast<uint16_t *>(arena + vs.k_off);
-		uint16_t *vcache = reinterpret_cast<uint16_t *>(arena + vs.v_off);
+		uint8_t  *kcache = static_cast<uint8_t *>(kv_k_[visit]);
+		uint8_t  *vcache = static_cast<uint8_t *>(kv_v_[visit]);
 		int       rc     = 0;
+
+		/*
+		 * Paged K / V addressing of this visit (engine/kernels/inkling2_ops.hip): a sliding visit rings over its
+		 * slot's private blocks (ring / ring_base arguments, no table read), every other visit reads the slot's
+		 * row of the device block table. Row sizes follow the configured K / V cache types.
+		 */
+		const uint32_t  ring      = kv_.visit(static_cast<uint32_t>(visit)).ring_blocks;
+		const uint32_t  ring_base = ring * slot;
+		const uint32_t *table     = (ring != 0u)
+						    ? static_cast<const uint32_t *>(dummy_buf_)
+						    : static_cast<const uint32_t *>(block_table_buf_) +
+							      static_cast<size_t>(slot) * kv_.pool().max_blocks_per_slot();
+		const uint32_t  kt  = static_cast<uint32_t>(kv_.type_k());
+		const uint32_t  vt  = static_cast<uint32_t>(kv_.type_v());
+		const uint32_t  krb = static_cast<uint32_t>(kv_.k_row_bytes());
+		const uint32_t  vrb = static_cast<uint32_t>(kv_.v_row_bytes());
 
 		/* Attention inputs: one depth mix (sliding) or one each for Q, K, V (full). */
 		const uint32_t nq = lw.attn_res_nq;
@@ -3019,71 +3384,78 @@ private:
 		if (rc != 0)
 			return rc;
 
-		/* Q / K / R / V preparation and attention: single-token decode fuses KV ring commit. */
-		float *att = rowp(s_.att, 0u, qd);
+		/* Q / K / R / V preparation and attention over the paged cache; single-token decode fuses the KV commit. */
+		float         *att    = rowp(s_.att, 0u, qd);
+		const uint32_t tau    = lw.swa ? 0u : 1u;
+		const uint32_t window = lw.swa ? ik.sliding_window : 0u;
 		if (n == 1u && use_step_args) {
-			/* HIP Graph step: the position is read from DecodeStepArgs, so the recording holds at every position. */
+			/*
+			 * HIP Graph step: the position comes from DecodeStepArgs and the block table is read when the graph
+			 * replays, so one recording holds at every position, across block boundaries included.
+			 */
 			rc = launch(fn_qkrv_kv_commit_ind_, grid_for(2u * H + 2u * Hkv, 4u), 1u, kAttnBlock,
 				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
 				    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
-				    kcache, vcache, static_cast<const uint32_t *>(d_step_args_), H, Hkv, hd, R,
-				    vs.kv_rows, static_cast<uint32_t>(lw.swa ? 0u : 1u),
-				    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
+				    kcache, vcache, table, static_cast<const uint32_t *>(d_step_args_), H, Hkv, hd, R,
+				    tau, ik.log_scale_floor, kt, vt, krb, vrb, ring, ring_base,
+				    ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
 			if (rc != 0)
 				return rc;
 			rc = launch(fn_attention_ind_, 1u, H, kAttnBlock,
 				    static_cast<const float *>(q), static_cast<const float *>(rel),
 				    static_cast<const float *>(sink), static_cast<const float *>(gate),
-				    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
-				    static_cast<const float *>(lw.rel_bias), att,
-				    static_cast<const uint32_t *>(d_step_args_), H, Hkv, hd, R,
-				    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
+				    static_cast<const uint8_t *>(kcache), static_cast<const uint8_t *>(vcache),
+				    static_cast<const float *>(lw.rel_bias), att, table,
+				    static_cast<const uint32_t *>(d_step_args_), H, Hkv, hd, R, window, kt, vt, krb, vrb,
+				    ring, ring_base, lw.rel_extent);
 			if (rc != 0)
 				return rc;
 		} else if (n == 1u) {
-			const uint64_t slot_off = static_cast<uint64_t>(pos % vs.kv_rows) * kvd;
 			rc = launch(fn_qkrv_kv_commit_, grid_for(2u * H + 2u * Hkv, 4u), 1u, kAttnBlock,
 				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
 				    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
-				    kcache, vcache, H, Hkv, hd, R, pos, vs.kv_rows,
-				    static_cast<uint32_t>(lw.swa ? 0u : 1u),
-				    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
+				    kcache, vcache, table, H, Hkv, hd, R, pos, tau, ik.log_scale_floor, kt, vt, krb, vrb,
+				    ring, ring_base, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
 			if (rc != 0)
 				return rc;
+			/* The commit has stored the token's own K / V: the cache holds every key (cache_end = pos + 1). */
 			rc = launch(fn_attention_, 1u, H, kAttnBlock,
 				    static_cast<const float *>(q), static_cast<const float *>(rel),
 				    static_cast<const float *>(sink), static_cast<const float *>(gate),
-				    static_cast<const uint16_t *>(kcache + slot_off),
-				    static_cast<const uint16_t *>(vcache + slot_off),
-				    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
-				    static_cast<const float *>(lw.rel_bias), att, H, Hkv, hd, R, pos,
-				    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
+				    static_cast<const uint8_t *>(kcache), static_cast<const uint8_t *>(vcache),
+				    static_cast<const uint8_t *>(kcache), static_cast<const uint8_t *>(vcache),
+				    static_cast<const float *>(lw.rel_bias), att, table, H, Hkv, hd, R, pos, window,
+				    pos + 1u, kt, vt, krb, vrb, ring, ring_base, lw.rel_extent);
 			if (rc != 0)
 				return rc;
 		} else {
-			uint16_t *k16 = s_.k16 + static_cast<size_t>(t0) * kvd;
-			uint16_t *v16 = s_.v16 + static_cast<size_t>(t0) * kvd;
+			uint8_t *kstage = s_.kstage + static_cast<size_t>(t0) * Hkv * krb;
+			uint8_t *vstage = s_.vstage + static_cast<size_t>(t0) * Hkv * vrb;
 			rc = launch(fn_qkrv_prep_, grid_for(2u * H + 2u * Hkv, 4u), n, kAttnBlock,
 				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
 				    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
-				    k16, v16, H, Hkv, hd, R, pos, static_cast<uint32_t>(lw.swa ? 0u : 1u),
-				    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
+				    kstage, vstage, H, Hkv, hd, R, pos, tau, ik.log_scale_floor, kt, vt, krb, vrb,
+				    ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
 			if (rc != 0)
 				return rc;
+			/* The chunk's own keys (j >= pos) are still staged; everything before it is in the cache. */
 			rc = launch(fn_attention_, n, H, kAttnBlock,
 				    static_cast<const float *>(q), static_cast<const float *>(rel),
 				    static_cast<const float *>(sink), static_cast<const float *>(gate),
-				    static_cast<const uint16_t *>(k16), static_cast<const uint16_t *>(v16),
-				    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
-				    static_cast<const float *>(lw.rel_bias), att, H, Hkv, hd, R, pos,
-				    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
+				    static_cast<const uint8_t *>(kstage), static_cast<const uint8_t *>(vstage),
+				    static_cast<const uint8_t *>(kcache), static_cast<const uint8_t *>(vcache),
+				    static_cast<const float *>(lw.rel_bias), att, table, H, Hkv, hd, R, pos, window, pos,
+				    kt, vt, krb, vrb, ring, ring_base, lw.rel_extent);
 			if (rc != 0)
 				return rc;
-			const uint32_t commit_first = (n > vs.kv_rows) ? (n - vs.kv_rows) : 0u;
-			rc = launch(fn_kv_commit_,
-				    grid_for(static_cast<uint64_t>(n - commit_first) * kvd, kEltBlock), 1u, kEltBlock,
-				    static_cast<const uint16_t *>(k16), static_cast<const uint16_t *>(v16), kcache,
-				    vcache, n, kvd, pos, vs.kv_rows);
+			/* A ring keeps the newest 16 * ring tokens: the older ones of a long chunk would be overwritten. */
+			const uint32_t keep    = (ring != 0u) ? ring * kKvBlockSize : n;
+			const uint32_t first   = (n > keep) ? (n - keep) : 0u;
+			const uint32_t n_write = n - first;
+			const uint32_t words   = std::max(krb, vrb) / 2u;
+			rc = launch(fn_kv_commit_, grid_for(static_cast<uint64_t>(n_write) * Hkv * words, kEltBlock), 1u,
+				    kEltBlock, static_cast<const uint8_t *>(kstage), static_cast<const uint8_t *>(vstage),
+				    kcache, vcache, table, Hkv, krb, vrb, ring, ring_base, pos, first, n_write);
 			if (rc != 0)
 				return rc;
 		}
@@ -3262,11 +3634,18 @@ private:
 	float                  *output_res_query_ = nullptr;
 	std::vector<HipInkLayer> layers_;
 
-	std::vector<void *>        slots_;      /* one state arena per slot */
+	std::vector<void *>        slots_;      /* one state arena per slot: the convolution histories of the owned visits */
 	std::vector<HipVisitState> vstate_;
-	size_t                     slot_bytes_  = 0u;
-	size_t                     conv_bytes_  = 0u;
+	size_t                     conv_bytes_  = 0u; /* one slot's arena */
 	uint32_t                   max_seq_len_ = 0u;
+
+	/* Paged K / V (Inkling2KvState owns the geometry, the block pool and the snapshot framing). */
+	Inkling2KvState        kv_;
+	std::vector<void *>    kv_k_;                       /* per visit: K array of 16-token blocks (null when not owned) */
+	std::vector<void *>    kv_v_;                       /* per visit: V array */
+	void                  *block_table_buf_     = nullptr; /* device mirror of the pool's block table (full visits) */
+	std::vector<uint32_t>  host_block_table_;           /* staging for its uploads */
+	bool                   block_table_pending_ = false; /* an async copy out of host_block_table_ is in flight */
 
 	HipScratch     s_;
 	void          *wire_f16_buf_   = nullptr;

@@ -20,7 +20,7 @@ extern "C" {
  */
 #define MOCK_HIP_LAUNCH_LOG_CAP  4096
 #define MOCK_HIP_LAUNCH_NAME_MAX 64
-#define MOCK_HIP_MAX_ARGS        24
+#define MOCK_HIP_MAX_ARGS        32
 
 struct mock_hip_launch_record {
 	char         name[MOCK_HIP_LAUNCH_NAME_MAX]; /* "" when the function handle is unknown */
@@ -54,6 +54,14 @@ struct mock_hip_copy_record {
 	const void *src;
 	size_t      bytes;
 	int         kind; /* MOCK_HIP_COPY_H2D / D2H / D2D (the HIP memcpy kind) */
+};
+
+/* Bounded log of successful hipMalloc calls (see alloc_log in mock_hip_state). */
+#define MOCK_HIP_ALLOC_LOG_CAP 4096
+
+struct mock_hip_alloc_record {
+	const void *ptr;
+	size_t      bytes; /* the requested size */
 };
 
 struct mock_hip_state {
@@ -139,6 +147,16 @@ struct mock_hip_state {
 	int graph_bad_destroys;     /* destroy calls on a handle that is not live */
 	int graph_node_log_count;   /* saturates at MOCK_HIP_GRAPH_LOG_CAP; tests clear it by zeroing */
 	struct mock_hip_launch_record graph_node_log[MOCK_HIP_GRAPH_LOG_CAP];
+
+	/*
+	 * Appended after graph_node_log: successful hipMalloc calls in order since the last reset (pointer and
+	 * requested size), so a test can read the byte size of a device buffer from a pointer it saw in a launch
+	 * argument. alloc_log_count saturates at MOCK_HIP_ALLOC_LOG_CAP (malloc_count keeps counting); tests clear
+	 * the log by zeroing alloc_log_count. A pointer freed and allocated again appears twice: look it up from the
+	 * newest entry down.
+	 */
+	int                          alloc_log_count;
+	struct mock_hip_alloc_record alloc_log[MOCK_HIP_ALLOC_LOG_CAP];
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

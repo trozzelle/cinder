@@ -208,6 +208,11 @@ hipError_t hipMalloc(void **ptr, size_t size)
 	if (!p)
 		return 2;
 	*ptr = p;
+	if (g_st.alloc_log_count < MOCK_HIP_ALLOC_LOG_CAP) {
+		g_st.alloc_log[g_st.alloc_log_count].ptr   = p;
+		g_st.alloc_log[g_st.alloc_log_count].bytes = size;
+		g_st.alloc_log_count++;
+	}
 	g_st.malloc_count++;
 	g_st.active_allocs++;
 	return 0;

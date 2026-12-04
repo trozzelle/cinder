@@ -10,13 +10,15 @@
  *   - ink2_ctrl_concat    [rms(cur); rms(msg)] controller input
  *   - ink2_ctrl_apply     cur - tanh(forget) * cur + tanh(gain) * msg
  *   - ink2_conv           causal depthwise short convolution with optional dynamic taps
- *   - ink2_qkrv_prep      Q / relative-state L2 clip + log-length scale, K clip, V RMSNorm (F16 K / V out)
- *   - ink2_qkrv_kv_commit single-token decode fused Q / K / R / V prep + direct KV ring commit
- *   - ink2_attention      relative-bias + per-token sink attention, sigmoid output gate
+ *   - ink2_qkrv_prep      Q / relative-state L2 clip + log-length scale, K clip, V RMSNorm; K / V leave as staged
+ *                         rows of the cache row format (F16, Q8_0 or Q4_0, K and V independent)
+ *   - ink2_qkrv_kv_commit single-token decode fused Q / K / R / V prep + commit into the paged KV cache
+ *   - ink2_attention      relative-bias + per-token sink attention over staged chunk rows and the paged
+ *                         cache (block table or per-slot ring), sigmoid output gate
  *   - ink2_qkrv_kv_commit_ind, ink2_attention_ind
  *                         the same two decode kernels reading the token position from the
  *                         device-resident DecodeStepArgs (HIP Graph replay, hip_graph_cache.h)
- *   - ink2_kv_commit      chunk K / V -> per-visit F16 cache (ring safe)
+ *   - ink2_kv_commit      staged chunk K / V rows -> paged per-visit cache (ring safe)
  *   - ink2_residual_merge x = replace ? o : x + o
  *   - ink2_router         sigmoid router, biased top-k, normalized weights, optional down-scale folded in
  *   - ink2_softcap        tanh(z / cap) * cap
@@ -379,13 +381,119 @@ extern "C" __global__ __launch_bounds__(256) void ink2_conv(const float *in,
 }
 
 /* -------------------------------------------------------------------------- */
+/* Paged KV addressing and row stores                                          */
+/*   Position p of a slot lives in physical block                              */
+/*     ring_blocks != 0 ? ring_base + (p >> 4) % ring_blocks : table[p >> 4]   */
+/*   of the visit's [block][Hkv][16 rows][row_bytes] K / V array               */
+/*   (kv_pool_row_offset, hip_common.hip). `table` is the slot's row of the    */
+/*   block table and is only read by table-addressed (full-attention) visits.  */
+/*   A sliding visit keeps a private ring of ring_blocks blocks per slot, so   */
+/*   the row of position p is overwritten by position p + 16 * ring_blocks,    */
+/*   which its window never reaches. K and V rows are F16, Q8_0 or Q4_0        */
+/*   (kv_type_k / kv_type_v, independent of each other); k_row_bytes /         */
+/*   v_row_bytes are the bytes of one head's row in that format.               */
+/* -------------------------------------------------------------------------- */
+
+__device__ __forceinline__ uint32_t ink2_phys_block(const uint32_t *table,
+						    uint32_t        ring_blocks,
+						    uint32_t        ring_base,
+						    uint32_t        pos)
+{
+	const uint32_t lb = pos >> KV_BLOCK_SHIFT;
+	return (ring_blocks != 0u) ? ring_base + (lb % ring_blocks) : table[lb];
+}
+
+/* Element d of one cache row; F16 rows are read as halves directly (they are 2-byte aligned). */
+__device__ __forceinline__ float ink2_kv_elem(uint32_t kv_type, const uint8_t *row, uint32_t d)
+{
+	if (kv_type == KV_TYPE_F16)
+		return f16_bits_to_f32(reinterpret_cast<const uint16_t *>(row)[d]);
+	return kv_load_elem(kv_type, row, d);
+}
+
+/*
+ * Stores one head's prepared row (x[e] is element lane + 32 e, already scaled) into a cache row of `kv_type`.
+ * A 32-element Q8_0 / Q4_0 group is exactly register slot e across the wave, so its scale comes from wave
+ * reductions and every lane quantizes its own element with the arithmetic of kv_pack_group32 (hence of the CPU
+ * reference); Q4_0 pairs element j with j + 16 through one xor exchange. Quantized rows are whole groups (the host
+ * rejects other head dimensions). All 32 lanes of the wave must call it together.
+ */
+__device__ __forceinline__ void ink2_store_kv_row(uint32_t kv_type,
+						  const float (&x)[INK2_MAX_HD / 32u],
+						  uint32_t len,
+						  uint8_t *dst,
+						  uint32_t lane)
+{
+	if (kv_type == KV_TYPE_F16) {
+		uint16_t *h = reinterpret_cast<uint16_t *>(dst);
+#pragma unroll
+		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
+			const uint32_t i = lane + 32u * e;
+			if (i < len)
+				h[i] = f32_to_f16_bits(x[e]);
+		}
+		return;
+	}
+
+	const uint32_t n_groups = len >> 5;
+	const bool     q8       = (kv_type == KV_TYPE_Q8_0);
+#pragma unroll
+	for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
+		if (e >= n_groups)
+			continue;
+		uint8_t    *blk = dst + static_cast<uint64_t>(e) * (q8 ? 34u : 18u);
+		const float v   = x[e];
+		if (q8) {
+			const float amax = wave32_shfl(wave32_max(fabsf(v)), 0);
+			const float d    = amax / 127.0f;
+			const float id   = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
+			float       scaled = v * id;
+			if (!isfinite(scaled))
+				scaled = 0.0f;
+			else
+				scaled = fminf(fmaxf(scaled, -127.0f), 127.0f);
+			int32_t qv = static_cast<int32_t>(rintf(scaled));
+			if (qv < -127)
+				qv = -127;
+			else if (qv > 127)
+				qv = 127;
+			reinterpret_cast<int8_t *>(blk + 2u)[lane] = static_cast<int8_t>(qv);
+			if (lane == 0u)
+				write_u16_le(blk, f32_to_f16_bits(d));
+		} else {
+			/* The scale follows the signed element of largest magnitude (the lowest lane on a tie). */
+			float    key = fabsf(v);
+			uint32_t at  = lane;
+			wave32_argmax_lowidx(key, at);
+			const float amax_signed = (key > 0.0f) ? wave32_shfl(v, static_cast<int>(at)) : 0.0f;
+			const float d           = amax_signed / -8.0f;
+			const float id          = (fabsf(d) >= 1e-30f) ? (1.0f / d) : 0.0f;
+			const float hi_v        = wave32_shfl_xor(v, 16); /* lane j < 16 receives element j + 16 */
+			if (lane < 16u) {
+				const float   f0 = v * id + 8.5f;
+				const float   f1 = hi_v * id + 8.5f;
+				const int32_t lo = !(f0 > 0.0f) ? 0 : ((f0 >= 15.0f) ? 15 : static_cast<int32_t>(f0));
+				const int32_t hi = !(f1 > 0.0f) ? 0 : ((f1 >= 15.0f) ? 15 : static_cast<int32_t>(f1));
+				blk[2u + lane]   = static_cast<uint8_t>((lo & 0x0F) | ((hi & 0x0F) << 4));
+			}
+			if (lane == 0u)
+				write_u16_le(blk, f32_to_f16_bits(d));
+		}
+	}
+}
+
+/* -------------------------------------------------------------------------- */
 /* ink2_qkrv_prep: per-head vector preparation, one wave32 per head row.       */
 /*   Q   (row kind 0): x *= q_clip[h]; x *= qk_clip / max(|x|, qk_clip); x *= tau   (tau on full layers) */
 /*   R   (row kind 1): x *= rel_clip[h]; x *= rel_clip / max(|x|, rel_clip); x *= tau */
-/*   K   (row kind 2): x *= qk_clip / max(|x|, qk_clip)            -> F16 k_out */
-/*   V   (row kind 3): x / rms(x) (eps)                            -> F16 v_out */
+/*   K   (row kind 2): x *= qk_clip / max(|x|, qk_clip)            -> K cache row  */
+/*   V   (row kind 3): x / rms(x) (eps)                            -> V cache row  */
 /*   tau = 1 + alpha * ln(max(1, (pos + t + 1) / floor)).                      */
-/*   Q and R are updated in place; K / V are read from F32 and written as F16.  */
+/*   Q and R are updated in place; K / V are read from F32 and stored as cache */
+/*   rows (F16 / Q8_0 / Q4_0): head h of the token's row is h * (k|v)_head_stride */
+/*   bytes after k_dst / v_dst. The chunk kernel stages the rows of token t at */
+/*   (t * Hkv + h) * row_bytes; the decode kernel writes the cache row of its  */
+/*   position directly.                                                        */
 /*   Grid: (ceil((2 H + 2 Hkv) / 4), n_tokens, 1), Block: (128, 1, 1)          */
 /* -------------------------------------------------------------------------- */
 
@@ -395,15 +503,18 @@ __device__ __forceinline__ void ink2_qkrv_prep_impl(float       *q,
 						    const float *v,
 						    const float *q_clip_scale,
 						    const float *rel_clip_scale,
-						    uint16_t    *k_out,
-						    uint16_t    *v_out,
-						    uint64_t     kv_dst_base,
+						    uint8_t     *k_dst,
+						    uint32_t     k_head_stride,
+						    uint32_t     kv_type_k,
+						    uint8_t     *v_dst,
+						    uint32_t     v_head_stride,
+						    uint32_t     kv_type_v,
 						    uint32_t     t,
 						    uint32_t     n_heads,
 						    uint32_t     n_kv_heads,
 						    uint32_t     head_dim,
 						    uint32_t     rel_dim,
-						    uint32_t     pos,
+						    uint32_t     abs_pos,
 						    uint32_t     apply_tau,
 						    uint32_t     log_floor,
 						    float        log_alpha,
@@ -420,7 +531,7 @@ __device__ __forceinline__ void ink2_qkrv_prep_impl(float       *q,
 
 	float tau = 1.0f;
 	if (apply_tau != 0u)
-		tau = 1.0f + log_alpha * logf(fmaxf(1.0f, static_cast<float>(pos + t + 1u) /
+		tau = 1.0f + log_alpha * logf(fmaxf(1.0f, static_cast<float>(abs_pos + 1u) /
 							  static_cast<float>(log_floor)));
 
 	const bool is_q = row < n_heads;
@@ -438,7 +549,6 @@ __device__ __forceinline__ void ink2_qkrv_prep_impl(float       *q,
 	const uint64_t off = is_r ? (static_cast<uint64_t>(t) * n_heads + h) * rel_dim
 				  : (is_q ? (static_cast<uint64_t>(t) * n_heads + h) * head_dim
 					  : (static_cast<uint64_t>(t) * n_kv_heads + h) * head_dim);
-	const uint64_t kv_dst = kv_dst_base + off;
 	const float   *src    = is_q ? q : (is_r ? rel : (is_k ? k : v));
 	const float   *scale  = is_q ? (q_clip_scale + static_cast<uint64_t>(h) * head_dim)
 				     : (is_r ? (rel_clip_scale + static_cast<uint64_t>(h) * rel_dim) : nullptr);
@@ -463,29 +573,30 @@ __device__ __forceinline__ void ink2_qkrv_prep_impl(float       *q,
 		/* V: unweighted RMSNorm */
 		const float s = 1.0f / sqrtf(ss / static_cast<float>(len) + rms_eps);
 #pragma unroll
-		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
-			const uint32_t i = lane + 32u * e;
-			if (i < len)
-				v_out[kv_dst + i] = f32_to_f16_bits(x[e] * s);
-		}
+		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++)
+			x[e] *= s;
+		ink2_store_kv_row(kv_type_v, x, len, v_dst + static_cast<uint64_t>(h) * v_head_stride, lane);
 		return;
 	}
 
 	const float thr = is_r ? rel_clip : qk_clip;
 	const float f   = thr / fmaxf(sqrtf(ss), thr);
+	if (is_k) {
+#pragma unroll
+		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++)
+			x[e] *= f;
+		ink2_store_kv_row(kv_type_k, x, len, k_dst + static_cast<uint64_t>(h) * k_head_stride, lane);
+		return;
+	}
 #pragma unroll
 	for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
 		const uint32_t i = lane + 32u * e;
 		if (i >= len)
 			continue;
 		float a = x[e] * f;
-		if (is_k) {
-			k_out[kv_dst + i] = f32_to_f16_bits(a);
-		} else {
-			if (apply_tau != 0u)
-				a *= tau;
-			(is_q ? q : rel)[off + i] = a;
-		}
+		if (apply_tau != 0u)
+			a *= tau;
+		(is_q ? q : rel)[off + i] = a;
 	}
 }
 
@@ -495,8 +606,8 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          
 								 const float    *v,
 								 const float    *q_clip_scale,
 								 const float    *rel_clip_scale,
-								 uint16_t       *k_out,
-								 uint16_t       *v_out,
+								 uint8_t        *k_out,
+								 uint8_t        *v_out,
 								 uint32_t        n_heads,
 								 uint32_t        n_kv_heads,
 								 uint32_t        head_dim,
@@ -504,85 +615,111 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          
 								 uint32_t        pos,
 								 uint32_t        apply_tau,
 								 uint32_t        log_floor,
+								 uint32_t        kv_type_k,
+								 uint32_t        kv_type_v,
+								 uint32_t        k_row_bytes,
+								 uint32_t        v_row_bytes,
 								 float           log_alpha,
 								 float           qk_clip,
 								 float           rel_clip,
 								 float           rms_eps)
 {
-	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_out, v_out, 0ull,
-			    blockIdx.y, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau,
-			    log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
+	const uint32_t t = blockIdx.y;
+	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale,
+			    k_out + static_cast<uint64_t>(t) * n_kv_heads * k_row_bytes, k_row_bytes, kv_type_k,
+			    v_out + static_cast<uint64_t>(t) * n_kv_heads * v_row_bytes, v_row_bytes, kv_type_v,
+			    t, n_heads, n_kv_heads, head_dim, rel_dim, pos + t, apply_tau, log_floor, log_alpha,
+			    qk_clip, rel_clip, rms_eps);
 }
 
 /* -------------------------------------------------------------------------- */
 /* ink2_qkrv_kv_commit: single-token decode (n_tokens == 1) fused Q/K/R/V     */
-/*   preparation writing F16 K / V directly into ring slot (pos % kv_rows).   */
-/*   Safe before ink2_attention because every history key j in [j0, pos - 1]  */
-/*   maps to a distinct slot j % kv_rows != pos % kv_rows.                    */
-/*   Grid: (ceil((2 H + 2 Hkv) / 4), 1, 1), Block: (128, 1, 1)                */
+/*   preparation writing the token's K / V rows straight into the visit's      */
+/*   paged cache at position `pos`. ink2_attention then reads the token's own  */
+/*   key back from the cache (cache_end = pos + 1). Safe before the attention  */
+/*   because the row of `pos` overwrites a position (pos - 16 * ring_blocks on  */
+/*   a ring) that no window reaches.                                           */
+/*   Grid: (ceil((2 H + 2 Hkv) / 4), 1, 1), Block: (128, 1, 1)                 */
 /* -------------------------------------------------------------------------- */
 
-__device__ __forceinline__ void ink2_qkrv_kv_commit_impl(float       *q,
-							 float       *rel,
-							 const float *k,
-							 const float *v,
-							 const float *q_clip_scale,
-							 const float *rel_clip_scale,
-							 uint16_t    *k_cache,
-							 uint16_t    *v_cache,
-							 uint32_t     n_heads,
-							 uint32_t     n_kv_heads,
-							 uint32_t     head_dim,
-							 uint32_t     rel_dim,
-							 uint32_t     pos,
-							 uint32_t     kv_rows,
-							 uint32_t     apply_tau,
-							 uint32_t     log_floor,
-							 float        log_alpha,
-							 float        qk_clip,
-							 float        rel_clip,
-							 float        rms_eps)
+__device__ __forceinline__ void ink2_qkrv_kv_commit_impl(float          *q,
+							 float          *rel,
+							 const float    *k,
+							 const float    *v,
+							 const float    *q_clip_scale,
+							 const float    *rel_clip_scale,
+							 uint8_t        *k_cache,
+							 uint8_t        *v_cache,
+							 const uint32_t *table,
+							 uint32_t        n_heads,
+							 uint32_t        n_kv_heads,
+							 uint32_t        head_dim,
+							 uint32_t        rel_dim,
+							 uint32_t        pos,
+							 uint32_t        apply_tau,
+							 uint32_t        log_floor,
+							 uint32_t        kv_type_k,
+							 uint32_t        kv_type_v,
+							 uint32_t        k_row_bytes,
+							 uint32_t        v_row_bytes,
+							 uint32_t        ring_blocks,
+							 uint32_t        ring_base,
+							 float           log_alpha,
+							 float           qk_clip,
+							 float           rel_clip,
+							 float           rms_eps)
 {
-	if (kv_rows == 0u)
-		return;
-	const uint64_t slot_off = static_cast<uint64_t>(pos % kv_rows) *
-				  static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
-	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, slot_off,
-			    0u, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau,
-			    log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
+	const uint32_t phys = ink2_phys_block(table, ring_blocks, ring_base, pos);
+	const uint32_t off  = pos & (KV_BLOCK_SIZE - 1u);
+	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale,
+			    k_cache + kv_pool_row_offset(phys, 0u, off, n_kv_heads, k_row_bytes),
+			    KV_BLOCK_SIZE * k_row_bytes, kv_type_k,
+			    v_cache + kv_pool_row_offset(phys, 0u, off, n_kv_heads, v_row_bytes),
+			    KV_BLOCK_SIZE * v_row_bytes, kv_type_v,
+			    0u, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau, log_floor, log_alpha,
+			    qk_clip, rel_clip, rms_eps);
 }
 
-extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit(float       *q,
-								      float       *rel,
-								      const float *k,
-								      const float *v,
-								      const float *q_clip_scale,
-								      const float *rel_clip_scale,
-								      uint16_t    *k_cache,
-								      uint16_t    *v_cache,
-								      uint32_t     n_heads,
-								      uint32_t     n_kv_heads,
-								      uint32_t     head_dim,
-								      uint32_t     rel_dim,
-								      uint32_t     pos,
-								      uint32_t     kv_rows,
-								      uint32_t     apply_tau,
-								      uint32_t     log_floor,
-								      float        log_alpha,
-								      float        qk_clip,
-								      float        rel_clip,
-								      float        rms_eps)
+extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit(float          *q,
+								      float          *rel,
+								      const float    *k,
+								      const float    *v,
+								      const float    *q_clip_scale,
+								      const float    *rel_clip_scale,
+								      uint8_t        *k_cache,
+								      uint8_t        *v_cache,
+								      const uint32_t *table,
+								      uint32_t        n_heads,
+								      uint32_t        n_kv_heads,
+								      uint32_t        head_dim,
+								      uint32_t        rel_dim,
+								      uint32_t        pos,
+								      uint32_t        apply_tau,
+								      uint32_t        log_floor,
+								      uint32_t        kv_type_k,
+								      uint32_t        kv_type_v,
+								      uint32_t        k_row_bytes,
+								      uint32_t        v_row_bytes,
+								      uint32_t        ring_blocks,
+								      uint32_t        ring_base,
+								      float           log_alpha,
+								      float           qk_clip,
+								      float           rel_clip,
+								      float           rms_eps)
 {
-	ink2_qkrv_kv_commit_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, n_heads,
-				 n_kv_heads, head_dim, rel_dim, pos, kv_rows, apply_tau, log_floor,
-				 log_alpha, qk_clip, rel_clip, rms_eps);
+	ink2_qkrv_kv_commit_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, table, n_heads,
+				 n_kv_heads, head_dim, rel_dim, pos, apply_tau, log_floor, kv_type_k, kv_type_v,
+				 k_row_bytes, v_row_bytes, ring_blocks, ring_base, log_alpha, qk_clip, rel_clip,
+				 rms_eps);
 }
 
 /* -------------------------------------------------------------------------- */
 /* ink2_qkrv_kv_commit_ind: ink2_qkrv_kv_commit with the token position read   */
 /*   from d_step_args[DECODE_STEP_ARG_POS] (device-resident DecodeStepArgs)   */
 /*   instead of a launch argument, so a recorded HIP Graph replays at every    */
-/*   position. Same grid and block.                                            */
+/*   position. The block table is read at replay time too: the host uploads    */
+/*   its new entries ahead of the graph launch, so a table that grows needs    */
+/*   no new recording. Same grid and block.                                    */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit_ind(float          *q,
@@ -591,45 +728,75 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit_ind(float 
 									  const float    *v,
 									  const float    *q_clip_scale,
 									  const float    *rel_clip_scale,
-									  uint16_t       *k_cache,
-									  uint16_t       *v_cache,
+									  uint8_t        *k_cache,
+									  uint8_t        *v_cache,
+									  const uint32_t *table,
 									  const uint32_t *d_step_args,
 									  uint32_t        n_heads,
 									  uint32_t        n_kv_heads,
 									  uint32_t        head_dim,
 									  uint32_t        rel_dim,
-									  uint32_t        kv_rows,
 									  uint32_t        apply_tau,
 									  uint32_t        log_floor,
+									  uint32_t        kv_type_k,
+									  uint32_t        kv_type_v,
+									  uint32_t        k_row_bytes,
+									  uint32_t        v_row_bytes,
+									  uint32_t        ring_blocks,
+									  uint32_t        ring_base,
 									  float           log_alpha,
 									  float           qk_clip,
 									  float           rel_clip,
 									  float           rms_eps)
 {
-	ink2_qkrv_kv_commit_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, n_heads,
-				 n_kv_heads, head_dim, rel_dim, d_step_args[DECODE_STEP_ARG_POS], kv_rows,
-				 apply_tau, log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
+	ink2_qkrv_kv_commit_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, table, n_heads,
+				 n_kv_heads, head_dim, rel_dim, d_step_args[DECODE_STEP_ARG_POS], apply_tau,
+				 log_floor, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, ring_blocks, ring_base,
+				 log_alpha, qk_clip, rel_clip, rms_eps);
 }
 
 /* -------------------------------------------------------------------------- */
 /* ink2_attention: relative-bias + sink attention for one (token, head).       */
 /*   p = pos + t; keys j in [max(0, p - window + 1), p] (window == 0: [0, p]);  */
-/*   keys j >= pos come from the chunk F16 buffer, j < pos from the visit       */
-/*   cache slot j % kv_rows. logit = q . k / sqrt(hd) + (p - j < rel_extent ?   */
+/*   keys j >= cache_end come from the chunk's staged rows (row j - pos of     */
+/*   k_staged / v_staged), the others from the paged visit cache (k_cache /    */
+/*   v_cache through ink2_phys_block); both hold F16 / Q8_0 / Q4_0 rows that    */
+/*   are dequantized on read. A chunk passes cache_end = pos (its own keys are */
+/*   still staged); the fused decode commit has already written the token, so  */
+/*   decode passes pos + 1. logit = q . k / sqrt(hd) + (p - j < rel_extent ?    */
 /*   rel_bias[p - j] . rel : 0); the sink logit joins the softmax without a     */
 /*   value; the result is scaled by sigmoid(gate). Online softmax: each of the  */
 /*   four waves owns keys j = j0 + wave (mod 4) and the partials merge in LDS.  */
 /*   Grid: (n_tokens, n_heads, 1), Block: (128, 1, 1)                          */
 /* -------------------------------------------------------------------------- */
 
+__device__ __forceinline__ const uint8_t *ink2_kv_row(const uint8_t  *staged,
+						      const uint8_t  *cache,
+						      const uint32_t *table,
+						      uint32_t        j,
+						      uint32_t        pos,
+						      uint32_t        cache_end,
+						      uint32_t        g,
+						      uint32_t        n_kv_heads,
+						      uint32_t        row_bytes,
+						      uint32_t        ring_blocks,
+						      uint32_t        ring_base)
+{
+	if (j >= cache_end)
+		return staged + (static_cast<uint64_t>(j - pos) * n_kv_heads + g) * row_bytes;
+	const uint32_t phys = ink2_phys_block(table, ring_blocks, ring_base, j);
+	return cache + kv_pool_row_offset(phys, g, j & (KV_BLOCK_SIZE - 1u), n_kv_heads, row_bytes);
+}
+
 __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 						    const float    *rel,
 						    const float    *sink,
 						    const float    *gate,
-						    const uint16_t *k_chunk,
-						    const uint16_t *v_chunk,
-						    const uint16_t *k_cache,
-						    const uint16_t *v_cache,
+						    const uint8_t  *k_staged,
+						    const uint8_t  *v_staged,
+						    const uint8_t  *k_cache,
+						    const uint8_t  *v_cache,
+						    const uint32_t *table,
 						    const float    *rel_bias,
 						    float          *out,
 						    uint32_t        n_heads,
@@ -638,7 +805,13 @@ __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 						    uint32_t        rel_dim,
 						    uint32_t        pos,
 						    uint32_t        window,
-						    uint32_t        kv_rows,
+						    uint32_t        cache_end,
+						    uint32_t        kv_type_k,
+						    uint32_t        kv_type_v,
+						    uint32_t        k_row_bytes,
+						    uint32_t        v_row_bytes,
+						    uint32_t        ring_blocks,
+						    uint32_t        ring_base,
 						    uint32_t        rel_extent)
 {
 	const uint32_t t    = blockIdx.x;
@@ -646,7 +819,6 @@ __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 	const uint32_t tid  = threadIdx.x;
 	const uint32_t wave = tid >> 5;
 	const uint32_t lane = tid & 31u;
-	const uint32_t kvd  = n_kv_heads * head_dim;
 	const uint32_t qd   = n_heads * head_dim;
 	const uint32_t g    = h / (n_heads / n_kv_heads);
 	const uint32_t p    = pos + t;
@@ -682,17 +854,17 @@ __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 	}
 
 	for (uint32_t j = j0 + wave; j <= p; j += 4u) {
-		const uint64_t row = (j >= pos) ? (static_cast<uint64_t>(j - pos) * kvd)
-						: (static_cast<uint64_t>(j % kv_rows) * kvd);
-		const uint16_t *krow = ((j >= pos) ? k_chunk : k_cache) + row + static_cast<uint64_t>(g) * head_dim;
-		const uint16_t *vrow = ((j >= pos) ? v_chunk : v_cache) + row + static_cast<uint64_t>(g) * head_dim;
+		const uint8_t *krow = ink2_kv_row(k_staged, k_cache, table, j, pos, cache_end, g, n_kv_heads,
+						  k_row_bytes, ring_blocks, ring_base);
+		const uint8_t *vrow = ink2_kv_row(v_staged, v_cache, table, j, pos, cache_end, g, n_kv_heads,
+						  v_row_bytes, ring_blocks, ring_base);
 
 		float s = 0.0f;
 #pragma unroll
 		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
 			const uint32_t i = lane + 32u * e;
 			if (i < head_dim)
-				s = fmaf(qreg[e], f16_bits_to_f32(krow[i]), s);
+				s = fmaf(qreg[e], ink2_kv_elem(kv_type_k, krow, i), s);
 		}
 		s = warp_sum_32(s) * scale;
 
@@ -713,7 +885,7 @@ __device__ __forceinline__ void ink2_attention_impl(const float    *q,
 		for (uint32_t e = 0u; e < INK2_MAX_HD / 32u; e++) {
 			const uint32_t i = lane + 32u * e;
 			if (i < head_dim)
-				acc[e] = fmaf(pj, f16_bits_to_f32(vrow[i]), acc[e] * corr);
+				acc[e] = fmaf(pj, ink2_kv_elem(kv_type_v, vrow, i), acc[e] * corr);
 		}
 		m = m_new;
 	}
@@ -748,86 +920,121 @@ extern "C" __global__ __launch_bounds__(128) void ink2_attention(const float    
 								 const float    *rel,
 								 const float    *sink,
 								 const float    *gate,
-								 const uint16_t *k_chunk,
-								 const uint16_t *v_chunk,
-								 const uint16_t *k_cache,
-								 const uint16_t *v_cache,
+								 const uint8_t  *k_staged,
+								 const uint8_t  *v_staged,
+								 const uint8_t  *k_cache,
+								 const uint8_t  *v_cache,
 								 const float    *rel_bias,
 								 float          *out,
+								 const uint32_t *table,
 								 uint32_t        n_heads,
 								 uint32_t        n_kv_heads,
 								 uint32_t        head_dim,
 								 uint32_t        rel_dim,
 								 uint32_t        pos,
 								 uint32_t        window,
-								 uint32_t        kv_rows,
+								 uint32_t        cache_end,
+								 uint32_t        kv_type_k,
+								 uint32_t        kv_type_v,
+								 uint32_t        k_row_bytes,
+								 uint32_t        v_row_bytes,
+								 uint32_t        ring_blocks,
+								 uint32_t        ring_base,
 								 uint32_t        rel_extent)
 {
-	ink2_attention_impl(q, rel, sink, gate, k_chunk, v_chunk, k_cache, v_cache, rel_bias, out, n_heads,
-			    n_kv_heads, head_dim, rel_dim, pos, window, kv_rows, rel_extent);
+	ink2_attention_impl(q, rel, sink, gate, k_staged, v_staged, k_cache, v_cache, table, rel_bias, out,
+			    n_heads, n_kv_heads, head_dim, rel_dim, pos, window, cache_end, kv_type_k, kv_type_v,
+			    k_row_bytes, v_row_bytes, ring_blocks, ring_base, rel_extent);
 }
 
 /* -------------------------------------------------------------------------- */
 /* ink2_attention_ind: single-token (n_tokens == 1) ink2_attention for a HIP   */
-/*   Graph replay. The position comes from d_step_args[DECODE_STEP_ARG_POS];   */
-/*   the chunk K / V is the ring slot (pos % kv_rows) that                     */
-/*   ink2_qkrv_kv_commit_ind just wrote, so k_cache / v_cache are the only     */
-/*   K / V inputs. Grid: (1, n_heads, 1), Block: (128, 1, 1)                   */
+/*   Graph replay. The position comes from d_step_args[DECODE_STEP_ARG_POS]    */
+/*   and every key, the token's own included, from the paged cache that        */
+/*   ink2_qkrv_kv_commit_ind just wrote (cache_end = pos + 1, so no staged     */
+/*   rows are read). Grid: (1, n_heads, 1), Block: (128, 1, 1)                 */
 /* -------------------------------------------------------------------------- */
 
 extern "C" __global__ __launch_bounds__(128) void ink2_attention_ind(const float    *q,
 								     const float    *rel,
 								     const float    *sink,
 								     const float    *gate,
-								     const uint16_t *k_cache,
-								     const uint16_t *v_cache,
+								     const uint8_t  *k_cache,
+								     const uint8_t  *v_cache,
 								     const float    *rel_bias,
 								     float          *out,
+								     const uint32_t *table,
 								     const uint32_t *d_step_args,
 								     uint32_t        n_heads,
 								     uint32_t        n_kv_heads,
 								     uint32_t        head_dim,
 								     uint32_t        rel_dim,
 								     uint32_t        window,
-								     uint32_t        kv_rows,
+								     uint32_t        kv_type_k,
+								     uint32_t        kv_type_v,
+								     uint32_t        k_row_bytes,
+								     uint32_t        v_row_bytes,
+								     uint32_t        ring_blocks,
+								     uint32_t        ring_base,
 								     uint32_t        rel_extent)
 {
-	const uint32_t pos      = d_step_args[DECODE_STEP_ARG_POS];
-	const uint64_t slot_off = static_cast<uint64_t>(pos % kv_rows) *
-				  static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
-	ink2_attention_impl(q, rel, sink, gate, k_cache + slot_off, v_cache + slot_off, k_cache, v_cache,
-			    rel_bias, out, n_heads, n_kv_heads, head_dim, rel_dim, pos, window, kv_rows,
-			    rel_extent);
+	const uint32_t pos = d_step_args[DECODE_STEP_ARG_POS];
+	ink2_attention_impl(q, rel, sink, gate, k_cache, v_cache, k_cache, v_cache, table, rel_bias, out, n_heads,
+			    n_kv_heads, head_dim, rel_dim, pos, window, d_step_args[DECODE_STEP_ARG_N_KV],
+			    kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, ring_blocks, ring_base, rel_extent);
 }
 
 /* -------------------------------------------------------------------------- */
-/* ink2_kv_commit: chunk K / V (F16) -> per-visit cache. Token t lands in ring  */
-/*   slot (pos + t) % kv_rows; only the last kv_rows tokens of a chunk are      */
-/*   written so every slot has exactly one (latest) writer.                     */
-/*   Grid: (ceil((n_tokens - first) * kvd / 256), 1, 1), Block: (256, 1, 1)     */
-/*   with first = max(0, n_tokens - kv_rows).                                   */
+/* ink2_kv_commit: copies the staged K / V rows of chunk tokens [first, first + */
+/*   n_write) into the visit's paged cache (position pos + t). A sliding visit  */
+/*   commits only the last 16 * ring_blocks tokens of a chunk, so the newest    */
+/*   writer wins a wrapping ring and every row has exactly one writer. One      */
+/*   thread moves one 16-bit word of one (token, head) row (rows are 2-byte     */
+/*   multiples in every format).                                                */
+/*   Grid: (ceil(n_write * Hkv * max(k, v words) / 256), 1, 1), Block: (256, 1, 1) */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(256) void ink2_kv_commit(const uint16_t *k_chunk,
-								 const uint16_t *v_chunk,
-								 uint16_t       *k_cache,
-								 uint16_t       *v_cache,
-								 uint32_t        n_tokens,
-								 uint32_t        kvd,
+extern "C" __global__ __launch_bounds__(256) void ink2_kv_commit(const uint8_t  *k_staged,
+								 const uint8_t  *v_staged,
+								 uint8_t        *k_cache,
+								 uint8_t        *v_cache,
+								 const uint32_t *table,
+								 uint32_t        n_kv_heads,
+								 uint32_t        k_row_bytes,
+								 uint32_t        v_row_bytes,
+								 uint32_t        ring_blocks,
+								 uint32_t        ring_base,
 								 uint32_t        pos,
-								 uint32_t        kv_rows)
+								 uint32_t        first,
+								 uint32_t        n_write)
 {
-	const uint32_t first = (n_tokens > kv_rows) ? (n_tokens - kv_rows) : 0u;
-	const uint64_t total = static_cast<uint64_t>(n_tokens - first) * kvd;
-	const uint64_t gid   = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-	if (gid >= total)
+	const uint32_t k_words = k_row_bytes >> 1;
+	const uint32_t v_words = v_row_bytes >> 1;
+	const uint32_t words   = (k_words > v_words) ? k_words : v_words;
+	const uint64_t per_tok = static_cast<uint64_t>(n_kv_heads) * words;
+	const uint64_t gid     = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (gid >= static_cast<uint64_t>(n_write) * per_tok)
 		return;
-	const uint32_t t   = first + static_cast<uint32_t>(gid / kvd);
-	const uint32_t i   = static_cast<uint32_t>(gid % kvd);
-	const uint64_t dst = static_cast<uint64_t>((pos + t) % kv_rows) * kvd + i;
-	const uint64_t src = static_cast<uint64_t>(t) * kvd + i;
-	k_cache[dst] = k_chunk[src];
-	v_cache[dst] = v_chunk[src];
+	const uint32_t tt   = first + static_cast<uint32_t>(gid / per_tok);
+	const uint32_t rem  = static_cast<uint32_t>(gid % per_tok);
+	const uint32_t g    = rem / words;
+	const uint32_t w    = rem % words;
+	const uint32_t p    = pos + tt;
+	const uint32_t phys = ink2_phys_block(table, ring_blocks, ring_base, p);
+	const uint32_t off  = p & (KV_BLOCK_SIZE - 1u);
+	const uint64_t src  = static_cast<uint64_t>(tt) * n_kv_heads + g;
+	if (w < k_words) {
+		const uint16_t *s = reinterpret_cast<const uint16_t *>(k_staged + src * k_row_bytes);
+		uint16_t       *d = reinterpret_cast<uint16_t *>(k_cache +
+								 kv_pool_row_offset(phys, g, off, n_kv_heads, k_row_bytes));
+		d[w] = s[w];
+	}
+	if (w < v_words) {
+		const uint16_t *s = reinterpret_cast<const uint16_t *>(v_staged + src * v_row_bytes);
+		uint16_t       *d = reinterpret_cast<uint16_t *>(v_cache +
+								 kv_pool_row_offset(phys, g, off, n_kv_heads, v_row_bytes));
+		d[w] = s[w];
+	}
 }
 
 /* -------------------------------------------------------------------------- */

@@ -149,6 +149,54 @@ struct KernelSig {
 	const char *sig;
 };
 
+/*
+ * Parameter indices of the kernels that address the paged KV cache of a visit. Position p of a slot lives in
+ * physical block (Ring != 0 ? RingBase + (p >> 4) % Ring : Table[p >> 4]) of the visit's [block][Hkv][16][row
+ * bytes] K / V arrays; TypeK / TypeV are the KvCacheType codes (0 F16, 1 Q8_0, 2 Q4_0) and RowK / RowV the bytes
+ * of one head's row in that format. Each namespace pairs the indices with the signature string the mock decodes
+ * the launch with, and Count must equal that string's length.
+ */
+namespace prep { /* ink2_qkrv_prep: chunk Q / R / K / V preparation, K / V leave as staged rows in the cache format */
+enum Arg { Q, Rel, K, V, QClip, RelClip, KOut, VOut, H, Hkv, Hd, R, Pos, Tau, Floor, TypeK, TypeV, RowK, RowV,
+	   Alpha, QkClip, RelThr, Eps, Count };
+constexpr const char *kSig = "ppppppppuuuuuuuuuuuffff";
+static_assert(std::char_traits<char>::length(kSig) == Count, "ink2_qkrv_prep signature");
+} /* namespace prep */
+
+namespace commit { /* ink2_qkrv_kv_commit: decode Q / R / K / V preparation fused with the paged KV commit */
+enum Arg { Q, Rel, K, V, QClip, RelClip, KCache, VCache, Table, H, Hkv, Hd, R, Pos, Tau, Floor, TypeK, TypeV,
+	   RowK, RowV, Ring, RingBase, Alpha, QkClip, RelThr, Eps, Count };
+constexpr const char *kSig = "pppppppppuuuuuuuuuuuuuffff";
+static_assert(std::char_traits<char>::length(kSig) == Count, "ink2_qkrv_kv_commit signature");
+} /* namespace commit */
+
+namespace commit_ind { /* ink2_qkrv_kv_commit_ind: the same with the position read from the DecodeStepArgs */
+enum Arg { Q, Rel, K, V, QClip, RelClip, KCache, VCache, Table, Step, H, Hkv, Hd, R, Tau, Floor, TypeK, TypeV,
+	   RowK, RowV, Ring, RingBase, Alpha, QkClip, RelThr, Eps, Count };
+constexpr const char *kSig = "ppppppppppuuuuuuuuuuuuffff";
+static_assert(std::char_traits<char>::length(kSig) == Count, "ink2_qkrv_kv_commit_ind signature");
+} /* namespace commit_ind */
+
+namespace attn { /* ink2_attention: keys >= CacheEnd come from the staged chunk rows, the others from the cache */
+enum Arg { Q, Rel, Sink, Gate, KChunk, VChunk, KCache, VCache, RelBias, Out, Table, H, Hkv, Hd, R, Pos, Window,
+	   CacheEnd, TypeK, TypeV, RowK, RowV, Ring, RingBase, Extent, Count };
+constexpr const char *kSig = "pppppppppppuuuuuuuuuuuuuu";
+static_assert(std::char_traits<char>::length(kSig) == Count, "ink2_attention signature");
+} /* namespace attn */
+
+namespace attn_ind { /* ink2_attention_ind: single-token attention over the cache, position from the step args */
+enum Arg { Q, Rel, Sink, Gate, KCache, VCache, RelBias, Out, Table, Step, H, Hkv, Hd, R, Window, TypeK, TypeV,
+	   RowK, RowV, Ring, RingBase, Extent, Count };
+constexpr const char *kSig = "ppppppppppuuuuuuuuuuuu";
+static_assert(std::char_traits<char>::length(kSig) == Count, "ink2_attention_ind signature");
+} /* namespace attn_ind */
+
+namespace kvc { /* ink2_kv_commit: staged chunk rows [T0, T0 + NWrite) -> the paged cache */
+enum Arg { KChunk, VChunk, KCache, VCache, Table, Hkv, RowK, RowV, Ring, RingBase, Pos, T0, NWrite, Count };
+constexpr const char *kSig = "pppppuuuuuuuu";
+static_assert(std::char_traits<char>::length(kSig) == Count, "ink2_kv_commit signature");
+} /* namespace kvc */
+
 const KernelSig kInk2Sigs[] = {
 	{"ink2_rmsnorm",        "pppuuf"},
 	{"ink2_mix",            "pQuppppQuuuff"},
@@ -156,10 +204,10 @@ const KernelSig kInk2Sigs[] = {
 	{"ink2_ctrl_concat",    "pppuuf"},
 	{"ink2_ctrl_apply",     "pppppu"},
 	{"ink2_conv",           "pppppuuuu"},
-	{"ink2_qkrv_prep",      "ppppppppuuuuuuuffff"},
-	{"ink2_qkrv_kv_commit", "ppppppppuuuuuuuuffff"},
-	{"ink2_attention",      "ppppppppppuuuuuuuu"},
-	{"ink2_kv_commit",      "ppppuuuu"},
+	{"ink2_qkrv_prep",      prep::kSig},
+	{"ink2_qkrv_kv_commit", commit::kSig},
+	{"ink2_attention",      attn::kSig},
+	{"ink2_kv_commit",      kvc::kSig},
 	{"ink2_residual_merge", "ppuu"},
 	{"ink2_router",         "pppppuuuf"},
 	{"ink2_softcap",        "pQf"},
@@ -178,11 +226,11 @@ const KernelSig kSupportSigs[] = {
 
 /*
  * Indirect decode kernels the HIP Graph path launches instead of ink2_qkrv_kv_commit / ink2_attention: the position
- * is read from the device-side DecodeStepArgs (the pointer right after the buffers), not passed as a scalar.
+ * is read from the device-side DecodeStepArgs (the Step pointer), not passed as a scalar.
  */
 const KernelSig kInk2IndSigs[] = {
-	{"ink2_qkrv_kv_commit_ind", "pppppppppuuuuuuuffff"},
-	{"ink2_attention_ind",      "pppppppppuuuuuuu"},
+	{"ink2_qkrv_kv_commit_ind", commit_ind::kSig},
+	{"ink2_attention_ind",      attn_ind::kSig},
 };
 
 const char *const kGgmlTags[17] = {"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k",
@@ -336,13 +384,19 @@ constexpr uint32_t kTypeF32 = 0u, kTypeQ8_0 = 8u, kTypeBf16 = 30u, kTypeNvfp4 = 
 constexpr uint32_t kVisits = kLayers + (kPasses - 1u) * (kLoopEnd - kLoopStart); /* 10 */
 constexpr uint32_t kQd = kH * kHd, kKvd = kHkv * kHd;
 
-/* Layer geometry of a synthetic checkpoint: prelude [0, loop_start), core [loop_start, loop_end), coda. */
+/*
+ * Layer geometry of a synthetic checkpoint: prelude [0, loop_start), core [loop_start, loop_end), coda; head_dim is
+ * 16 unless the checkpoint exercises a quantized KV cache, whose rows need a multiple of 32.
+ */
 struct Geo {
 	uint32_t layers, loop_start, loop_end;
+	uint32_t head_dim = kHd;
 };
+constexpr uint32_t kHd32 = 32u;
 constexpr Geo kGeoDefault{kLayers, kLoopStart, kLoopEnd}; /* the loop core is one attention-residual block */
 constexpr Geo kGeoTwoBlock{8u, 2u, 6u};                   /* the core spans two blocks: a non-empty loop bank */
 constexpr Geo kGeoThreeBlock{10u, 2u, 8u};               /* the core spans three blocks: a bank of two blocks */
+constexpr Geo kGeoHd32{kLayers, kLoopStart, kLoopEnd, kHd32}; /* head_dim 32: every KV cache type fits */
 /* Differs from the depth-mix / controller epsilon (1e-6) so a swapped epsilon changes a decoded argument. */
 constexpr float kFixtureRmsEps = 1e-5f;
 
@@ -501,10 +555,10 @@ bool write_model(const std::string &path, const Geo &g = kGeoDefault,
 	w.f32(a + "attention.layer_norm_rms_epsilon", kFixtureRmsEps);
 	w.u32(a + "expert_count", kExperts);
 	w.u32(a + "expert_used_count", kTopK);
-	w.u32(a + "attention.key_length", kHd);
-	w.u32(a + "attention.value_length", kHd);
-	w.u32(a + "attention.key_length_swa", kHd);
-	w.u32(a + "attention.value_length_swa", kHd);
+	w.u32(a + "attention.key_length", g.head_dim);
+	w.u32(a + "attention.value_length", g.head_dim);
+	w.u32(a + "attention.key_length_swa", g.head_dim);
+	w.u32(a + "attention.value_length_swa", g.head_dim);
 	w.u32(a + "loop.count", kPasses);
 	w.u32(a + "loop.start", g.loop_start);
 	w.u32(a + "loop.end", g.loop_end);
@@ -544,22 +598,23 @@ bool write_model(const std::string &path, const Geo &g = kGeoDefault,
 	w.tensor("output.weight", {kD, kVocabPad}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kVocabPad)));
 	w.tensor("output_norm.weight", {kD}, kTypeF32, f32s(kD, 1.0f));
 	w.tensor("output_res_query.weight", {kD}, kTypeF32, f32s(kD, 0.1f));
+	const uint32_t qd = kH * g.head_dim, kvd = kHkv * g.head_dim;
 	for (uint32_t l = 0u; l < g.layers; l++) {
 		const std::string b = "blk." + std::to_string(l) + ".";
 		const bool swa = is_swa_layer(l);
 		const uint32_t ext = swa ? kWindow : kExtent;
-		w.tensor(b + "attn_q.weight", {kD, kQd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kQd)));
-		w.tensor(b + "attn_k.weight", {kD, kKvd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kKvd)));
-		w.tensor(b + "attn_v.weight", {kD, kKvd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kKvd)));
-		w.tensor(b + "attn_output.weight", {kQd, kD}, kTypeQ8_0, raw_bytes(q8_bytes(kQd * kD)));
-		w.tensor(b + "attn_gate.weight", {kD, kQd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kQd)));
+		w.tensor(b + "attn_q.weight", {kD, qd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * qd)));
+		w.tensor(b + "attn_k.weight", {kD, kvd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kvd)));
+		w.tensor(b + "attn_v.weight", {kD, kvd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kvd)));
+		w.tensor(b + "attn_output.weight", {qd, kD}, kTypeQ8_0, raw_bytes(q8_bytes(qd * kD)));
+		w.tensor(b + "attn_gate.weight", {kD, qd}, kTypeQ8_0, raw_bytes(q8_bytes(kD * qd)));
 		w.tensor(b + "attn_rel.weight", {kD, kH * kRel}, kTypeQ8_0, raw_bytes(q8_bytes(kD * kH * kRel)));
 		w.tensor(b + "attn_sink_proj.weight", {kD, kH}, kTypeBf16, raw_bytes(kD * kH * 2u));
-		w.tensor(b + "attn_q_clip.weight", {kHd, kH}, kTypeF32, f32s(kHd * kH, 1.0f));
+		w.tensor(b + "attn_q_clip.weight", {g.head_dim, kH}, kTypeF32, f32s(g.head_dim * kH, 1.0f));
 		w.tensor(b + "attn_rel_clip.weight", {kRel, kH}, kTypeF32, f32s(kRel * kH, 1.0f));
 		w.tensor(b + "attn_rel_bias.weight", {kRel, ext}, kTypeF32, f32s(kRel * ext, 0.1f));
-		w.tensor(b + "attn_k_conv.weight", {kConv, kKvd}, kTypeF32, f32s(kConv * kKvd, 0.1f));
-		w.tensor(b + "attn_v_conv.weight", {kConv, kKvd}, kTypeF32, f32s(kConv * kKvd, 0.1f));
+		w.tensor(b + "attn_k_conv.weight", {kConv, kvd}, kTypeF32, f32s(kConv * kvd, 0.1f));
+		w.tensor(b + "attn_v_conv.weight", {kConv, kvd}, kTypeF32, f32s(kConv * kvd, 0.1f));
 		w.tensor(b + "attn_post_conv.weight", {kConv, kD}, kTypeF32, f32s(kConv * kD, 0.1f));
 		w.tensor(b + "ffn_post_conv.weight", {kConv, kD}, kTypeF32, f32s(kConv * kD, 0.1f));
 		if (swa) {
@@ -630,11 +685,16 @@ struct Model {
 constexpr uint32_t kMaxSeq = 32u;
 constexpr uint32_t kScratchGrainRows = 64u; /* scratch token capacity granularity of the backend */
 
-KvPoolConfig kv_cfg(uint32_t slots)
+/* A KV pool of `slots` slots over `max_seq` positions; K and V default to F16 rows, pool_tokens 0 sizes the pool automatically. */
+KvPoolConfig kv_cfg(uint32_t slots, KvCacheType k = KvCacheType::F16, KvCacheType v = KvCacheType::F16,
+		    uint32_t max_seq = kMaxSeq, uint32_t pool_tokens = 0u)
 {
 	KvPoolConfig kv{};
-	kv.max_seq_len = kMaxSeq;
-	kv.max_slots   = slots;
+	kv.max_seq_len    = max_seq;
+	kv.max_slots      = slots;
+	kv.kv_pool_tokens = pool_tokens;
+	kv.kv_type_k      = k;
+	kv.kv_type_v      = v;
 	return kv;
 }
 
@@ -677,22 +737,165 @@ std::unique_ptr<ComputeBackend> make_backend()
 	return create_inkling2_hip_backend(g_env->lib, g_env->hsaco.path);
 }
 
-/* A loaded backend with `slots` state arenas over a synthetic checkpoint. */
-std::unique_ptr<ComputeBackend> make_ready_for(const Model &m, uint32_t slots)
+/* A loaded backend over a synthetic checkpoint with the given KV pool. */
+std::unique_ptr<ComputeBackend> make_ready_cfg(const Model &m, const KvPoolConfig &kv)
 {
 	auto be = make_backend();
 	if (!be)
 		return nullptr;
-	if (be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) != 0 ||
-	    be->alloc_state_paged(kv_cfg(slots)) != 0)
+	if (be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true) != 0 || be->alloc_state_paged(kv) != 0)
 		return nullptr;
 	return be;
+}
+
+/* A loaded backend with `slots` F16 KV slots over a synthetic checkpoint. */
+std::unique_ptr<ComputeBackend> make_ready_for(const Model &m, uint32_t slots)
+{
+	return make_ready_cfg(m, kv_cfg(slots));
 }
 
 /* A loaded backend over the default checkpoint. */
 std::unique_ptr<ComputeBackend> make_ready(uint32_t slots)
 {
 	return make_ready_for(g_env->model, slots);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Paged KV geometry                                                           */
+/* -------------------------------------------------------------------------- */
+
+uint32_t blocks_for(uint32_t tokens) { return (tokens + 15u) / 16u; }
+
+/* Bytes of one head's row: F16, GGML Q8_0 (34 B per 32 elements) or Q4_0 (18 B per 32 elements). */
+uint32_t row_bytes_of(KvCacheType t, uint32_t hd)
+{
+	switch (t) {
+	case KvCacheType::F16:  return hd * 2u;
+	case KvCacheType::Q8_0: return hd / 32u * 34u;
+	case KvCacheType::Q4_0: return hd / 32u * 18u;
+	}
+	return 0u;
+}
+
+/*
+ * What the KV cache of a backend must look like, derived from first principles (the geometry the CPU and Metal
+ * backends use): a sliding visit rings over ceil(window / 16) + 1 private blocks per slot (never more than the
+ * context has), every other visit addresses one pool of slots * ceil(max_seq / 16) blocks through its slot's
+ * block-table row.
+ */
+struct KvCtx {
+	uint32_t    hd          = kHd;
+	KvCacheType k           = KvCacheType::F16;
+	KvCacheType v           = KvCacheType::F16;
+	uint32_t    max_seq     = kMaxSeq;
+	uint32_t    slots       = 1u;
+	uint32_t    pool_tokens = 0u;
+
+	uint32_t row_k() const { return row_bytes_of(k, hd); }
+	uint32_t row_v() const { return row_bytes_of(v, hd); }
+	uint32_t blocks_per_slot() const { return blocks_for(max_seq); }
+	uint32_t pool_blocks() const
+	{
+		return pool_tokens != 0u ? std::max(1u, blocks_for(pool_tokens)) : slots * blocks_per_slot();
+	}
+	uint32_t ring_blocks(uint32_t layer) const
+	{
+		return is_swa_layer(layer) ? std::min(blocks_for(kWindow) + 1u, blocks_per_slot()) : 0u;
+	}
+	uint32_t phys_blocks(uint32_t layer) const
+	{
+		const uint32_t ring = ring_blocks(layer);
+		return ring != 0u ? slots * ring : pool_blocks();
+	}
+	uint64_t array_bytes(uint32_t layer, uint32_t row) const
+	{
+		return static_cast<uint64_t>(phys_blocks(layer)) * kHkv * 16u * row;
+	}
+	KvPoolConfig cfg() const { return kv_cfg(slots, k, v, max_seq, pool_tokens); }
+};
+
+/* The cache-addressing arguments of one KV-touching launch. */
+struct KvView {
+	unsigned long long kcache = 0u, vcache = 0u, table = 0u, ring = 0u, ring_base = 0u;
+	unsigned long long type_k = 0u, type_v = 0u, row_k = 0u, row_v = 0u;
+};
+
+KvView view_of(const Launch &l)
+{
+	KvView w;
+	if (l.name == "ink2_qkrv_kv_commit") {
+		w = {l.a[commit::KCache], l.a[commit::VCache], l.a[commit::Table], l.a[commit::Ring],
+		     l.a[commit::RingBase], l.a[commit::TypeK], l.a[commit::TypeV], l.a[commit::RowK], l.a[commit::RowV]};
+	} else if (l.name == "ink2_qkrv_kv_commit_ind") {
+		w = {l.a[commit_ind::KCache], l.a[commit_ind::VCache], l.a[commit_ind::Table], l.a[commit_ind::Ring],
+		     l.a[commit_ind::RingBase], l.a[commit_ind::TypeK], l.a[commit_ind::TypeV], l.a[commit_ind::RowK],
+		     l.a[commit_ind::RowV]};
+	} else if (l.name == "ink2_attention") {
+		w = {l.a[attn::KCache], l.a[attn::VCache], l.a[attn::Table], l.a[attn::Ring], l.a[attn::RingBase],
+		     l.a[attn::TypeK], l.a[attn::TypeV], l.a[attn::RowK], l.a[attn::RowV]};
+	} else if (l.name == "ink2_attention_ind") {
+		w = {l.a[attn_ind::KCache], l.a[attn_ind::VCache], l.a[attn_ind::Table], l.a[attn_ind::Ring],
+		     l.a[attn_ind::RingBase], l.a[attn_ind::TypeK], l.a[attn_ind::TypeV], l.a[attn_ind::RowK],
+		     l.a[attn_ind::RowV]};
+	}
+	return w;
+}
+
+/* ink2_kv_commit carries no KV types: they only matter for the rows the preparation kernel staged. */
+KvView view_of_kv_commit(const Launch &l)
+{
+	KvView w;
+	w.kcache    = l.a[kvc::KCache];
+	w.vcache    = l.a[kvc::VCache];
+	w.table     = l.a[kvc::Table];
+	w.ring      = l.a[kvc::Ring];
+	w.ring_base = l.a[kvc::RingBase];
+	w.row_k     = l.a[kvc::RowK];
+	w.row_v     = l.a[kvc::RowV];
+	return w;
+}
+
+/*
+ * A launch of one visit of physical `layer` on `slot` addresses the cache the way the geometry says: ring visits
+ * pass their ring length and the slot's first ring block, table visits the slot's row of the block table (the
+ * base of the table buffer is `table_base`); the row format follows the configured K / V types.
+ */
+bool check_kv_view(const KvView &w, const KvCtx &c, uint32_t layer, uint32_t slot, unsigned long long table_base,
+		   bool with_types = true)
+{
+	const uint32_t ring = c.ring_blocks(layer);
+	REQUIRE_EQ(w.ring, ring);
+	REQUIRE_EQ(w.ring_base, ring * slot);
+	REQUIRE_EQ(w.row_k, c.row_k());
+	REQUIRE_EQ(w.row_v, c.row_v());
+	if (with_types) {
+		REQUIRE_EQ(w.type_k, static_cast<uint32_t>(c.k));
+		REQUIRE_EQ(w.type_v, static_cast<uint32_t>(c.v));
+	}
+	REQUIRE(w.kcache != 0u && w.vcache != 0u && w.kcache != w.vcache);
+	if (ring == 0u) {
+		REQUIRE_EQ(w.table, table_base + static_cast<unsigned long long>(slot) * c.blocks_per_slot() * 4u);
+	} else {
+		REQUIRE(w.table != 0u); /* never dereferenced: any valid device pointer */
+	}
+	return true;
+}
+
+/* Base of the device block-table buffer, from a table-addressed visit's launch on `slot`. */
+unsigned long long table_base_of(const KvView &w, const KvCtx &c, uint32_t slot)
+{
+	return w.table - static_cast<unsigned long long>(slot) * c.blocks_per_slot() * 4u;
+}
+
+/* Byte size of the device allocation that starts at `p` (0 when the mock never handed it out). */
+size_t alloc_bytes(unsigned long long p)
+{
+	const mock_hip_state *s = st();
+	for (int i = s->alloc_log_count - 1; i >= 0; i--) {
+		if (reinterpret_cast<uintptr_t>(s->alloc_log[i].ptr) == p)
+			return s->alloc_log[i].bytes;
+	}
+	return 0u;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1181,7 +1384,7 @@ void check_wiring(const Geo &g, const std::vector<Launch> &all, const Wiring &wa
 	}
 
 	/* Producer -> consumer pointers inside every visit. One decode token prepares Q / K / R / V and commits
-	 * the KV ring slot in a single launch: the chunk-path pair is never launched. */
+	 * the token's K / V row into the paged cache in a single launch: the chunk-path pair is never launched. */
 	const auto kvc = by_name(all, "ink2_qkrv_kv_commit");
 	const auto att = by_name(all, "ink2_attention");
 	const auto cv  = by_name(all, "ink2_conv");
@@ -1207,23 +1410,24 @@ void check_wiring(const Geo &g, const std::vector<Launch> &all, const Wiring &wa
 	for (size_t v = 0u; v < nv; v++) {
 		const bool    swa = is_swa_layer(layers[v]);
 		const Launch &p = *kvc[v], &a = *att[v], &r = *rt[v], &s = *situ[v], &d = *down[v];
-		CHECK_EQ(p.n_args, 20);
-		CHECK_EQ(p.a[12], 0u);                        /* pos */
-		CHECK_EQ(p.a[13], swa ? kWindow : kMaxSeq);   /* ring rows */
-		CHECK_EQ(p.a[14], swa ? 0u : 1u);             /* log-length scale on full layers only */
-		CHECK_EQ(p.a[15], kLogFloor);
-		CHECK(p.f(16) == 0.1f);  /* log-scale alpha */
-		CHECK(p.f(17) == 3.0f);  /* qk clip */
-		CHECK(p.f(18) == 1.5f);  /* relative clip */
-		CHECK(p.f(19) == kFixtureRmsEps);
-		CHECK_EQ(cv[4u * v + 0u]->a[4], p.a[2]); /* K enters the commit after its short convolution */
-		CHECK_EQ(cv[4u * v + 1u]->a[4], p.a[3]); /* so does V */
-		CHECK_EQ(p.a[0], a.a[0]);                /* clipped / scaled queries and relative states */
-		CHECK_EQ(p.a[1], a.a[1]);
-		CHECK_EQ(p.a[6], a.a[6]);                /* the commit writes the very cache the attention reads ... */
-		CHECK_EQ(p.a[7], a.a[7]);
-		CHECK_EQ(a.a[4], a.a[6]);                /* ... and the token's own K / V come from its ring slot (0 at pos 0) */
-		CHECK_EQ(a.a[5], a.a[7]);
+		CHECK_EQ(p.n_args, commit::Count);
+		CHECK_EQ(p.a[commit::Pos], 0u);
+		CHECK_EQ(p.a[commit::Ring], swa ? 2u : 0u);   /* ring length of a sliding visit; table-addressed otherwise */
+		CHECK_EQ(p.a[commit::Tau], swa ? 0u : 1u);    /* log-length scale on full layers only */
+		CHECK_EQ(p.a[commit::Floor], kLogFloor);
+		CHECK(p.f(commit::Alpha) == 0.1f);            /* log-scale alpha */
+		CHECK(p.f(commit::QkClip) == 3.0f);           /* qk clip */
+		CHECK(p.f(commit::RelThr) == 1.5f);           /* relative clip */
+		CHECK(p.f(commit::Eps) == kFixtureRmsEps);
+		CHECK_EQ(cv[4u * v + 0u]->a[4], p.a[commit::K]); /* K enters the commit after its short convolution */
+		CHECK_EQ(cv[4u * v + 1u]->a[4], p.a[commit::V]); /* so does V */
+		CHECK_EQ(p.a[commit::Q], a.a[attn::Q]);          /* clipped / scaled queries and relative states */
+		CHECK_EQ(p.a[commit::Rel], a.a[attn::Rel]);
+		CHECK_EQ(p.a[commit::KCache], a.a[attn::KCache]); /* the commit writes the very cache the attention reads ... */
+		CHECK_EQ(p.a[commit::VCache], a.a[attn::VCache]);
+		CHECK_EQ(p.a[commit::Table], a.a[attn::Table]);
+		CHECK_EQ(a.a[attn::Pos], 0u);
+		CHECK_EQ(a.a[attn::CacheEnd], 1u);               /* ... and the token's own K / V are read back from it (pos + 1) */
 		CHECK_EQ(r.a[3], s.a[2]);                /* routed ids and weights reach the SiTU and down kernels */
 		CHECK_EQ(s.a[2], d.a[2]);
 		CHECK_EQ(r.a[4], d.a[3]);
@@ -1252,8 +1456,9 @@ void test_decode_launches()
 	CHECK(be->embed_tokens(&tok, 1u) == 0);
 	const int copies = st()->memcpy_count;
 	CHECK(be->run_layer_range_slot(0u, kLayers, 1u, 0u, 1u) == 0);
-	/* prelude stream + 2 passes x (previous-pass output + stream restore); the bank holds no blocks */
-	CHECK_EQ(st()->memcpy_count - copies, 5);
+	/* prelude stream + 2 passes x (previous-pass output + stream restore); the bank holds no blocks. The first
+	 * token of the slot also allocates its first pool block, so one block-table upload precedes the forward. */
+	CHECK_EQ(st()->memcpy_count - copies, 5 + 1);
 	std::vector<float> logits(kVocab, 0.0f);
 	CHECK(be->final_norm_and_lm_head(1u, true, logits.data()) == 0);
 	CHECK_EQ(s->pending_async_ops, 0); /* the logits copy is synchronized before returning */
@@ -1307,41 +1512,46 @@ void test_decode_launches()
 	CHECK_EQ(lm.back()->a[5], kD);     /* K */
 	CHECK_EQ(lm.back()->a[6], kVocab); /* R */
 
-	/* Per-visit attention arguments: window / ring rows / relative extent follow the layer kind. */
+	/* Per-visit attention arguments: window / relative extent follow the layer kind, the cache arguments the paged geometry. */
 	const auto layers = visit_layers();
 	const auto att = by_name(all, "ink2_attention");
 	const auto kvc = by_name(all, "ink2_qkrv_kv_commit");
 	CHECK_EQ(att.size(), layers.size());
 	CHECK_EQ(kvc.size(), layers.size());
+	KvCtx kv0;
+	kv0.slots = 2u;
+	CHECK(layers.size() > 1u && !is_swa_layer(layers[1]));
+	const unsigned long long table_base = table_base_of(view_of(*kvc[1]), kv0, 1u); /* visit 1: a table-addressed layer */
 	std::set<unsigned long long> k_caches;
 	for (size_t v = 0u; v < layers.size(); v++) {
 		const bool swa = is_swa_layer(layers[v]);
 		const Launch &l = *att[v];
-		CHECK_EQ(l.n_args, 18);
+		CHECK_EQ(l.n_args, attn::Count);
 		CHECK_EQ(l.g[0], 1u);  /* tokens */
 		CHECK_EQ(l.g[1], kH);  /* heads */
 		CHECK_EQ(l.b[0], 128u);
-		CHECK_EQ(l.a[10], kH);
-		CHECK_EQ(l.a[11], kHkv);
-		CHECK_EQ(l.a[12], kHd);
-		CHECK_EQ(l.a[13], kRel);
-		CHECK_EQ(l.a[14], 0u);                                /* pos */
-		CHECK_EQ(l.a[15], swa ? kWindow : 0u);                /* window */
-		CHECK_EQ(l.a[16], swa ? kWindow : kMaxSeq);           /* kv_rows */
-		CHECK_EQ(l.a[17], swa ? kWindow : kExtent);           /* rel_extent */
-		CHECK(k_caches.insert(l.a[6]).second);                /* every visit owns its cache */
-		CHECK(l.a[6] != l.a[7]);                              /* K and V caches are distinct */
+		CHECK_EQ(l.a[attn::H], kH);
+		CHECK_EQ(l.a[attn::Hkv], kHkv);
+		CHECK_EQ(l.a[attn::Hd], kHd);
+		CHECK_EQ(l.a[attn::R], kRel);
+		CHECK_EQ(l.a[attn::Pos], 0u);
+		CHECK_EQ(l.a[attn::Window], swa ? kWindow : 0u);
+		CHECK_EQ(l.a[attn::CacheEnd], 1u);                    /* the token itself is read back from the cache */
+		CHECK_EQ(l.a[attn::Extent], swa ? kWindow : kExtent); /* relative extent */
+		CHECK(check_kv_view(view_of(l), kv0, layers[v], 1u, table_base));
+		CHECK(k_caches.insert(l.a[attn::KCache]).second);     /* every visit owns its cache */
 		const Launch &c = *kvc[v];
 		CHECK_EQ(c.g[0], (2u * kH + 2u * kHkv + 3u) / 4u);    /* one wave32 per Q / R / K / V head row */
 		CHECK_EQ(c.g[1], 1u);
 		CHECK_EQ(c.b[0], 128u);
-		CHECK_EQ(c.a[8], kH);
-		CHECK_EQ(c.a[9], kHkv);
-		CHECK_EQ(c.a[10], kHd);
-		CHECK_EQ(c.a[11], kRel);
-		CHECK_EQ(c.a[13], l.a[16]);                           /* ring rows */
-		CHECK_EQ(c.a[6], l.a[6]);                             /* the commit writes the cache attention reads */
-		CHECK_EQ(c.a[7], l.a[7]);
+		CHECK_EQ(c.a[commit::H], kH);
+		CHECK_EQ(c.a[commit::Hkv], kHkv);
+		CHECK_EQ(c.a[commit::Hd], kHd);
+		CHECK_EQ(c.a[commit::R], kRel);
+		CHECK(check_kv_view(view_of(c), kv0, layers[v], 1u, table_base));
+		CHECK_EQ(c.a[commit::KCache], l.a[attn::KCache]);     /* the commit writes the cache attention reads */
+		CHECK_EQ(c.a[commit::VCache], l.a[attn::VCache]);
+		CHECK_EQ(c.a[commit::Table], l.a[attn::Table]);
 	}
 
 	/* Convolution histories of one visit sit back to back: K, V, attention out, FFN out. */
@@ -1418,8 +1628,9 @@ void test_multi_block_core_launches()
 	CHECK(be->embed_tokens(&tok, 1u) == 0);
 	const int copies = s->memcpy_count;
 	CHECK(be->run_layer_range_slot(0u, kGeoTwoBlock.layers, 0u, 0u, 1u) == 0);
-	/* prelude stream + 2 passes x (previous-pass output + stream restore); the bank is copied by a kernel */
-	CHECK_EQ(s->memcpy_count - copies, 5);
+	/* prelude stream + 2 passes x (previous-pass output + stream restore); the bank is copied by a kernel; the
+	 * slot's first pool block reaches the device block table in one more upload */
+	CHECK_EQ(s->memcpy_count - copies, 5 + 1);
 	std::vector<float> logits(kVocab, 0.0f);
 	CHECK(be->final_norm_and_lm_head(1u, true, logits.data()) == 0);
 	const auto all = launches();
@@ -1469,7 +1680,7 @@ void test_multi_block_core_launches()
 	CHECK(be3->embed_tokens(&tok, 1u) == 0);
 	const int copies3 = s->memcpy_count;
 	CHECK(be3->run_layer_range_slot(0u, kGeoThreeBlock.layers, 0u, 0u, 1u) == 0);
-	CHECK_EQ(s->memcpy_count - copies3, 5);
+	CHECK_EQ(s->memcpy_count - copies3, 5 + 1); /* five stream copies and the block-table upload */
 	CHECK(be3->final_norm_and_lm_head(1u, true, logits.data()) == 0);
 	const auto all3 = launches();
 	ScratchView sv3;
@@ -1929,22 +2140,50 @@ void test_prefill_and_batched_launches()
 	const auto com = by_name(all, "ink2_kv_commit");
 	const auto prep = by_name(all, "ink2_qkrv_prep");
 	CHECK_EQ(att.size(), layers.size());
+	CHECK_EQ(com.size(), layers.size());
+	CHECK_EQ(prep.size(), layers.size());
+	KvCtx kv0;
+	kv0.slots = 2u;
+	CHECK(layers.size() > 1u && !is_swa_layer(layers[1]));
+	const unsigned long long table_base = table_base_of(view_of(*att[1]), kv0, 0u); /* visit 1: a table-addressed layer */
 	for (size_t v = 0u; v < layers.size(); v++) {
 		const bool swa = is_swa_layer(layers[v]);
-		CHECK_EQ(att[v]->g[0], n);
-		CHECK_EQ(att[v]->a[14], 5u); /* pos */
-		/* Only the last kv_rows tokens of the chunk are committed (latest writer wins in the ring). */
-		const unsigned long long rows = swa ? kWindow : kMaxSeq;
-		const unsigned long long first = n > rows ? n - rows : 0u;
-		CHECK_EQ(com[v]->g[0], (((n - first) * kKvd) + 255u) / 256u);
-		CHECK_EQ(com[v]->a[4], n);
-		CHECK_EQ(com[v]->a[6], 5u);
-		CHECK_EQ(com[v]->a[7], rows);
-		CHECK_EQ(prep[v]->g[0], (2u * kH + 2u * kHkv + 3u) / 4u);
-		CHECK_EQ(prep[v]->g[1], n);
-		CHECK_EQ(prep[v]->a[12], 5u);               /* pos */
-		CHECK_EQ(prep[v]->a[13], swa ? 0u : 1u);    /* tau only on full layers */
-		CHECK_EQ(prep[v]->a[14], kLogFloor);
+		const Launch &a = *att[v], &k = *com[v], &p = *prep[v];
+		CHECK_EQ(a.n_args, attn::Count);
+		CHECK_EQ(a.g[0], n);
+		CHECK_EQ(a.a[attn::Pos], 5u);
+		CHECK_EQ(a.a[attn::CacheEnd], 5u); /* a chunk reads its own keys (from pos on) from the staged rows */
+		CHECK(check_kv_view(view_of(a), kv0, layers[v], 0u, table_base));
+		CHECK_EQ(a.a[attn::KChunk], p.a[prep::KOut]); /* the attention reads the rows the preparation staged ... */
+		CHECK_EQ(a.a[attn::VChunk], p.a[prep::VOut]);
+		CHECK_EQ(k.a[kvc::KChunk], p.a[prep::KOut]);  /* ... and the commit moves those same rows into the cache */
+		CHECK_EQ(k.a[kvc::VChunk], p.a[prep::VOut]);
+		CHECK(check_kv_view(view_of_kv_commit(k), kv0, layers[v], 0u, table_base, false));
+		CHECK_EQ(k.a[kvc::KCache], a.a[attn::KCache]);
+		CHECK_EQ(k.a[kvc::VCache], a.a[attn::VCache]);
+		CHECK_EQ(k.a[kvc::Table], a.a[attn::Table]);
+		/* A sliding visit only keeps its newest 16 * ring_blocks positions (32 here, more than the 9-token chunk),
+		 * so a long chunk commits just its tail; the 9 tokens all fit. */
+		const unsigned long long ring = kv0.ring_blocks(layers[v]);
+		const unsigned long long keep = swa ? ring * 16u : n;
+		const unsigned long long t0   = n > keep ? n - keep : 0u;
+		const unsigned long long words = std::max(kv0.row_k(), kv0.row_v()) / 2u;
+		CHECK_EQ(k.a[kvc::Hkv], kHkv);
+		CHECK_EQ(k.a[kvc::Pos], 5u);
+		CHECK_EQ(k.a[kvc::T0], t0);
+		CHECK_EQ(k.a[kvc::NWrite], n - t0);
+		CHECK_EQ(k.g[0], ((n - t0) * kHkv * words + 255u) / 256u); /* one thread per 16-bit word of each row */
+		CHECK_EQ(k.b[0], 256u);
+		CHECK_EQ(p.n_args, prep::Count);
+		CHECK_EQ(p.g[0], (2u * kH + 2u * kHkv + 3u) / 4u);
+		CHECK_EQ(p.g[1], n);
+		CHECK_EQ(p.a[prep::Pos], 5u);
+		CHECK_EQ(p.a[prep::Tau], swa ? 0u : 1u);    /* tau only on full layers */
+		CHECK_EQ(p.a[prep::Floor], kLogFloor);
+		CHECK_EQ(p.a[prep::TypeK], 0u);             /* F16 rows */
+		CHECK_EQ(p.a[prep::TypeV], 0u);
+		CHECK_EQ(p.a[prep::RowK], kv0.row_k());
+		CHECK_EQ(p.a[prep::RowV], kv0.row_v());
 	}
 	CHECK(by_name(all, "ink2_qkrv_kv_commit").empty()); /* the fused commit is a single-token kernel */
 	/* 9 >= 8 tokens on the matrix-core path: every visit runs the token-grouped SiTU sequence, never the
@@ -1968,13 +2207,16 @@ void test_prefill_and_batched_launches()
 	const auto batt = by_name(all, "ink2_attention");
 	CHECK_EQ(batt.size(), 2u * kVisits);
 	for (size_t v = 0u; v < kVisits; v++) {
-		CHECK_EQ(batt[v]->a[14], 6u);          /* item 0 */
-		CHECK_EQ(batt[kVisits + v]->a[14], 2u); /* item 1 */
-		CHECK(batt[v]->a[6] != batt[kVisits + v]->a[6]); /* slot state is independent */
-		CHECK_EQ(batt[v]->a[0] + kQd * 4u, batt[kVisits + v]->a[0]); /* next token row of the scratch */
+		CHECK_EQ(batt[v]->a[attn::Pos], 6u);           /* item 0 */
+		CHECK_EQ(batt[kVisits + v]->a[attn::Pos], 2u); /* item 1 */
+		/* The cache arrays belong to the visit, not to a slot: both items address the same arrays, each through
+		 * its own block-table row or ring (checked below). */
+		CHECK_EQ(batt[v]->a[attn::KCache], batt[kVisits + v]->a[attn::KCache]);
+		CHECK_EQ(batt[v]->a[attn::VCache], batt[kVisits + v]->a[attn::VCache]);
+		CHECK_EQ(batt[v]->a[attn::Q] + kQd * 4u, batt[kVisits + v]->a[attn::Q]); /* next token row of the scratch */
 	}
-	/* Every single-token pass commits its own ring slot (pos % kv_rows) in the fused Q / K / R / V kernel and
-	 * the attention then reads the token's own K / V back from that slot. */
+	/* Every single-token pass commits its token's row into its own slot's blocks in the fused Q / K / R / V
+	 * kernel and the attention then reads the token's own K / V back from the cache (cache_end = pos + 1). */
 	const auto bkvc = by_name(all, "ink2_qkrv_kv_commit");
 	CHECK_EQ(bkvc.size(), 2u * kVisits);
 	CHECK(by_name(all, "ink2_qkrv_prep").empty());
@@ -1982,17 +2224,16 @@ void test_prefill_and_batched_launches()
 	const unsigned long long item_pos[2] = {6u, 2u};
 	for (size_t i = 0u; i < 2u; i++) {
 		for (size_t v = 0u; v < kVisits; v++) {
-			const bool                     swa      = is_swa_layer(layers[v]);
-			const unsigned long long       kv_rows  = swa ? kWindow : kMaxSeq;
-			const unsigned long long       slot_off = (item_pos[i] % kv_rows) * kKvd * 2u; /* bytes */
-			const Launch                  &c        = *bkvc[i * kVisits + v];
-			const Launch                  &a        = *batt[i * kVisits + v];
-			CHECK_EQ(c.a[12], item_pos[i]);
-			CHECK_EQ(c.a[13], kv_rows);
-			CHECK_EQ(c.a[6], a.a[6]);
-			CHECK_EQ(c.a[7], a.a[7]);
-			CHECK_EQ(a.a[4], a.a[6] + slot_off);
-			CHECK_EQ(a.a[5], a.a[7] + slot_off);
+			const Launch &c = *bkvc[i * kVisits + v];
+			const Launch &a = *batt[i * kVisits + v];
+			CHECK_EQ(c.a[commit::Pos], item_pos[i]);
+			CHECK_EQ(a.a[attn::Pos], item_pos[i]);
+			CHECK_EQ(a.a[attn::CacheEnd], item_pos[i] + 1u);
+			CHECK(check_kv_view(view_of(c), kv0, layers[v], static_cast<uint32_t>(i), table_base));
+			CHECK(check_kv_view(view_of(a), kv0, layers[v], static_cast<uint32_t>(i), table_base));
+			CHECK_EQ(c.a[commit::KCache], a.a[attn::KCache]);
+			CHECK_EQ(c.a[commit::VCache], a.a[attn::VCache]);
+			CHECK_EQ(c.a[commit::Table], a.a[attn::Table]);
 		}
 	}
 	std::vector<float> logits(2u * kVocab, 0.0f);
@@ -2000,12 +2241,15 @@ void test_prefill_and_batched_launches()
 	all = launches();
 	CHECK_EQ(by_name(all, "ink2_softcap").back()->a[1], 2u * kVocab);
 
-	/* reset_slot only clears the convolution history of that slot. */
+	/* reset_slot clears the convolution history of that slot and returns its pool blocks (slot 0 keeps its own). */
+	CHECK_EQ(be->kv_pool_stats().used_blocks, 2u); /* one block per slot: slot 0 up to position 13, slot 1 up to 2 */
 	const int memsets = st()->memset_count;
 	be->reset_slot(1u);
 	CHECK_EQ(st()->memset_count, memsets + 1);
+	CHECK_EQ(be->kv_pool_stats().used_blocks, 1u);
 	be->reset_slot(99u); /* out of range: silent no-op */
 	CHECK_EQ(st()->memset_count, memsets + 1);
+	CHECK_EQ(be->kv_pool_stats().used_blocks, 1u);
 	CHECK(be->sync() == 0);
 	std::printf("  [PASS] chunked prefill past the window and batched decode launch structure\n");
 }
@@ -2068,12 +2312,20 @@ void test_rejections()
 	CHECK_EQ(st()->malloc_count, 2);
 
 	CHECK(be->load_model(*m.store, m.cfg, 0u, kLayers, true, true) == 0);
-	KvPoolConfig kv = kv_cfg(2u);
-	kv.kv_type_k = KvCacheType::Q8_0;
-	CHECK(be->alloc_state_paged(kv) == -ENOTSUP);
-	kv = kv_cfg(2u);
-	kv.kv_type_v = KvCacheType::Q4_0;
-	CHECK(be->alloc_state_paged(kv) == -ENOTSUP);
+	/* A quantized row is whole 32-element groups: the fixture's head_dim of 16 cannot hold one. An unknown type
+	 * is as invalid. Nothing is allocated for a rejected request. */
+	const int state_mallocs = st()->malloc_count;
+	KvPoolConfig kv = kv_cfg(2u, KvCacheType::Q8_0);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	kv = kv_cfg(2u, KvCacheType::F16, KvCacheType::Q4_0);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	kv = kv_cfg(2u, KvCacheType::Q4_0, KvCacheType::Q8_0);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	kv = kv_cfg(2u, static_cast<KvCacheType>(7u));
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	kv = kv_cfg(2u, KvCacheType::F16, static_cast<KvCacheType>(3u));
+	CHECK(be->alloc_state_paged(kv) == -EINVAL);
+	CHECK_EQ(st()->malloc_count, state_mallocs);
 	CHECK(be->alloc_state_paged(kv_cfg(0u)) == -EINVAL);
 	CHECK(be->alloc_state_paged(kv_cfg(kMaxBatchSlots + 1u)) == -EINVAL);
 	kv = kv_cfg(2u);
@@ -3384,6 +3636,9 @@ void test_expert_split_batched()
 	CHECK_EQ(st()->launch_count + st()->memcpy_count, before);
 
 	const auto layers = visit_layers();
+	const KvCtx kv0 = [] { KvCtx c; c.slots = 2u; return c; }();
+	unsigned long long arena_delta = 0u; /* distance between the two slots' history arenas, equal at every visit */
+	unsigned long long table_base  = 0u; /* block-table buffer, learned from the first table-addressed visit */
 	for (uint32_t v = 0u; v < kVisits; v++) {
 		const bool nv   = nvfp4_layer(layers[v]);
 		int        mark = st()->launch_log_count;
@@ -3397,11 +3652,20 @@ void test_expert_split_batched()
 		CHECK_EQ(att.size(), n);
 		CHECK_EQ(kvc.size(), n);
 		CHECK_EQ(rt.size(), 1u);
+		if (table_base == 0u && kv0.ring_blocks(layers[v]) == 0u)
+			table_base = table_base_of(view_of(*att[0]), kv0, items[0].slot_id);
 		for (uint32_t i = 0u; i < n; i++) {
-			CHECK_EQ(att[i]->a[14], items[i].pos);
-			CHECK_EQ(kvc[i]->a[12], items[i].pos);
+			CHECK_EQ(att[i]->a[attn::Pos], items[i].pos);
+			CHECK_EQ(kvc[i]->a[commit::Pos], items[i].pos);
+			CHECK(check_kv_view(view_of(*att[i]), kv0, layers[v], items[i].slot_id, table_base));
+			CHECK(check_kv_view(view_of(*kvc[i]), kv0, layers[v], items[i].slot_id, table_base));
 		}
-		CHECK(att[0]->a[6] != att[1]->a[6]);                       /* each item has its own slot state */
+		/* The cache arrays belong to the visit; each item reaches its own blocks through its slot's ring / table row. */
+		CHECK_EQ(att[0]->a[attn::KCache], att[1]->a[attn::KCache]);
+		if (kv0.ring_blocks(layers[v]) != 0u)
+			CHECK_EQ(att[1]->a[attn::RingBase] - att[0]->a[attn::RingBase], kv0.ring_blocks(layers[v]));
+		else
+			CHECK_EQ(att[1]->a[attn::Table] - att[0]->a[attn::Table], kv0.blocks_per_slot() * 4u);
 		CHECK_EQ(att[0]->a[0] + kQd * 4u, att[1]->a[0]);           /* and its own row of the scratch */
 		CHECK_EQ(rt[0]->g[0], n);                                  /* one router launch over both rows */
 		MoeRouteHeader hdr{};
@@ -3426,7 +3690,13 @@ void test_expert_split_batched()
 		for (uint32_t i = 0u; i < n; i++)
 			CHECK_EQ(conv[i]->a[5], 1u); /* one token per item */
 		CHECK_EQ(conv[0]->a[0] + kD * 4u, conv[1]->a[0]);                  /* its own row of the MoE output */
-		CHECK_EQ(conv[1]->a[3] - conv[0]->a[3], att[1]->a[6] - att[0]->a[6]); /* its own slot's history */
+		{
+			const unsigned long long delta = conv[1]->a[3] - conv[0]->a[3]; /* its own slot's history */
+			if (v == 0u)
+				arena_delta = delta;
+			CHECK(delta != 0u);
+			CHECK_EQ(delta, arena_delta);
+		}
 		CHECK_EQ(mrg[0]->a[2], n * kD);
 	}
 	std::vector<float> logits(n * kVocab, 0.0f);
@@ -4197,7 +4467,9 @@ const DecodeStepArgs *uploaded_step_args()
 	return nullptr;
 }
 
-constexpr int kStepArgsArg = 8; /* d_step_args in ink2_qkrv_kv_commit_ind and ink2_attention_ind */
+constexpr int kStepArgsArg = commit_ind::Step; /* d_step_args: the same slot in ink2_qkrv_kv_commit_ind and ink2_attention_ind */
+static_assert(static_cast<int>(commit_ind::Step) == static_cast<int>(attn_ind::Step),
+	      "both indirect kernels take the step args at one index");
 
 void test_graph_decode_capture_and_replay()
 {
@@ -4240,7 +4512,9 @@ void test_graph_decode_capture_and_replay()
 	CHECK_EQ(s->launch_count - launches0, static_cast<int>(kEagerHead + kEagerTail));
 	CHECK_EQ(s->captured_kernel_nodes, static_cast<int>(body));
 	CHECK_EQ(s->captured_copy_nodes, 5);
-	CHECK_EQ(s->memcpy_count - copies0, 2); /* the DecodeStepArgs upload and the logits readback */
+	/* The slot's first block-table entry, the DecodeStepArgs upload and the logits readback: the table upload is an
+	 * ordinary copy ahead of the graph, never a node of it. */
+	CHECK_EQ(s->memcpy_count - copies0, 3);
 	const DecodeStepArgs *dev = uploaded_step_args();
 	CHECK(dev != nullptr);
 	CHECK_EQ(dev->pos, 0u);
@@ -4269,25 +4543,43 @@ void test_graph_decode_capture_and_replay()
 			CHECK_EQ(n.a[kStepArgsArg], reinterpret_cast<uintptr_t>(dev));
 			if (n.name == "ink2_qkrv_kv_commit_ind") {
 				CHECK(e.name == "ink2_qkrv_kv_commit");
-				for (int k = 0; k < 4; k++)
-					CHECK_EQ(n.a[9 + k], e.a[8 + k]); /* heads, kv heads, head_dim, rel_dim */
-				CHECK_EQ(n.a[13], e.a[13]);            /* ring rows */
-				CHECK_EQ(n.a[14], e.a[14]);            /* apply_tau */
-				CHECK_EQ(n.a[15], e.a[15]);            /* log floor */
-				for (int k = 16; k < 20; k++)
-					CHECK_EQ(n.a[k], e.a[k]);      /* log alpha, clips, eps */
+				CHECK_EQ(n.a[commit_ind::H], e.a[commit::H]);
+				CHECK_EQ(n.a[commit_ind::Hkv], e.a[commit::Hkv]);
+				CHECK_EQ(n.a[commit_ind::Hd], e.a[commit::Hd]);
+				CHECK_EQ(n.a[commit_ind::R], e.a[commit::R]);
+				CHECK_EQ(n.a[commit_ind::Tau], e.a[commit::Tau]);
+				CHECK_EQ(n.a[commit_ind::Floor], e.a[commit::Floor]);
+				CHECK_EQ(n.a[commit_ind::TypeK], e.a[commit::TypeK]);
+				CHECK_EQ(n.a[commit_ind::TypeV], e.a[commit::TypeV]);
+				CHECK_EQ(n.a[commit_ind::RowK], e.a[commit::RowK]);
+				CHECK_EQ(n.a[commit_ind::RowV], e.a[commit::RowV]);
+				CHECK_EQ(n.a[commit_ind::Ring], e.a[commit::Ring]);
+				CHECK_EQ(n.a[commit_ind::RingBase], e.a[commit::Ring] * 1u); /* the graph recorded slot 1 (the eager token slot 0) */
+				CHECK_EQ(n.a[commit_ind::Alpha], e.a[commit::Alpha]);        /* log alpha, clips, eps */
+				CHECK_EQ(n.a[commit_ind::QkClip], e.a[commit::QkClip]);
+				CHECK_EQ(n.a[commit_ind::RelThr], e.a[commit::RelThr]);
+				CHECK_EQ(n.a[commit_ind::Eps], e.a[commit::Eps]);
 				commit = &n;
 			} else {
 				CHECK(n.name == "ink2_attention_ind" && e.name == "ink2_attention");
-				for (int k = 0; k < 4; k++)
-					CHECK_EQ(n.a[9 + k], e.a[10 + k]); /* heads, kv heads, head_dim, rel_dim */
-				CHECK_EQ(n.a[13], e.a[15]);            /* window */
-				CHECK_EQ(n.a[14], e.a[16]);            /* ring rows */
-				CHECK_EQ(n.a[15], e.a[17]);            /* relative extent */
-				/* The attention reads the visit cache the commit of the same visit just wrote. */
+				CHECK_EQ(n.a[attn_ind::H], e.a[attn::H]);
+				CHECK_EQ(n.a[attn_ind::Hkv], e.a[attn::Hkv]);
+				CHECK_EQ(n.a[attn_ind::Hd], e.a[attn::Hd]);
+				CHECK_EQ(n.a[attn_ind::R], e.a[attn::R]);
+				CHECK_EQ(n.a[attn_ind::Window], e.a[attn::Window]);
+				CHECK_EQ(n.a[attn_ind::TypeK], e.a[attn::TypeK]);
+				CHECK_EQ(n.a[attn_ind::TypeV], e.a[attn::TypeV]);
+				CHECK_EQ(n.a[attn_ind::RowK], e.a[attn::RowK]);
+				CHECK_EQ(n.a[attn_ind::RowV], e.a[attn::RowV]);
+				CHECK_EQ(n.a[attn_ind::Ring], e.a[attn::Ring]);
+				CHECK_EQ(n.a[attn_ind::RingBase], e.a[attn::Ring] * 1u);
+				CHECK_EQ(n.a[attn_ind::Extent], e.a[attn::Extent]);
+				/* The attention reads the visit cache (through the slot's table row or ring) the commit of the same
+				 * visit just wrote. */
 				CHECK(commit != nullptr);
-				CHECK_EQ(n.a[4], commit->a[6]);        /* K cache */
-				CHECK_EQ(n.a[5], commit->a[7]);        /* V cache */
+				CHECK_EQ(n.a[attn_ind::KCache], commit->a[commit_ind::KCache]);
+				CHECK_EQ(n.a[attn_ind::VCache], commit->a[commit_ind::VCache]);
+				CHECK_EQ(n.a[attn_ind::Table], commit->a[commit_ind::Table]);
 				commit = nullptr;
 			}
 		}
@@ -4800,6 +5092,761 @@ void test_graph_per_backend_switch()
 	std::printf("  [PASS] graph switch: set_hip_graph_enabled is per backend, off destroys graphs, on records again\n");
 }
 
+/* -------------------------------------------------------------------------- */
+/* 10. Paged / quantized KV, copy-on-write prefix blocks, state snapshots        */
+/* -------------------------------------------------------------------------- */
+
+struct KvTypeCase {
+	const char *name;
+	KvCacheType k, v;
+};
+
+/* Plain, quantized and mixed cache types: K and V choose their row format independently. */
+const KvTypeCase kKvTypeCases[] = {
+	{"f16", KvCacheType::F16, KvCacheType::F16},
+	{"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0},
+	{"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0},
+	{"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0},
+	{"k=f16 v=q8_0", KvCacheType::F16, KvCacheType::Q8_0},
+};
+constexpr size_t kKvTypeCaseCount = sizeof(kKvTypeCases) / sizeof(kKvTypeCases[0]);
+
+/* The launches of one decode token of `slot` at `pos`. */
+bool decode_launches(ComputeBackend &be, uint32_t slot, uint32_t pos, std::vector<Launch> &out)
+{
+	st()->launch_log_count = 0;
+	REQUIRE_EQ(decode_token(be, slot, pos), 0);
+	out = launches();
+	return true;
+}
+
+/* Entry `i` of the device block table that starts at `base` (the mock's device pointers are host pointers). */
+uint32_t table_entry(unsigned long long base, size_t i)
+{
+	return static_cast<const uint32_t *>(dev_ptr(base))[i];
+}
+
+/* Host-to-device copies since copy-log entry `from` that land inside [base, base + bytes). */
+std::vector<mock_hip_copy_record> copies_into(int from, unsigned long long base, size_t bytes)
+{
+	std::vector<mock_hip_copy_record> out;
+	const mock_hip_state             *s = st();
+	for (int i = from; i < s->copy_log_count; i++) {
+		const mock_hip_copy_record &r = s->copy_log[i];
+		const unsigned long long    d = addr(r.dst);
+		if (r.kind == MOCK_HIP_COPY_H2D && d >= base && d < base + bytes)
+			out.push_back(r);
+	}
+	return out;
+}
+
+void fill_pattern(unsigned long long a, size_t n, uint32_t tag)
+{
+	auto    *p = static_cast<uint8_t *>(dev_ptr(a));
+	uint32_t x = 0x9E3779B9u * (tag + 1u);
+	for (size_t i = 0u; i < n; i++) {
+		x    = x * 1664525u + 1013904223u;
+		p[i] = static_cast<uint8_t>(x >> 24);
+	}
+}
+
+struct PoolCounters {
+	int launches, copies;
+};
+
+PoolCounters device_work() { return {st()->launch_count, st()->memcpy_count + st()->memset_count}; }
+
+bool same_pool(const KvPoolStats &a, const KvPoolStats &b)
+{
+	return a.used_blocks == b.used_blocks && a.free_blocks == b.free_blocks && a.warm_blocks == b.warm_blocks &&
+	       a.shared_block_hits == b.shared_block_hits;
+}
+
+/* Per visit: the K / V arrays (shared by every slot), the slot's convolution arena and the block table base. */
+struct SlotView {
+	std::vector<unsigned long long> kcache, vcache, hist;
+	unsigned long long              table = 0u;
+};
+
+bool slot_view_of(const std::vector<Launch> &all, const KvCtx &c, uint32_t slot, SlotView &out)
+{
+	const auto layers = visit_layers();
+	const auto att    = by_name(all, "ink2_attention");
+	const auto cv     = by_name(all, "ink2_conv");
+	REQUIRE_EQ(att.size(), layers.size());
+	REQUIRE_EQ(cv.size(), 4u * layers.size());
+	out = SlotView{};
+	for (size_t v = 0u; v < layers.size(); v++) {
+		out.kcache.push_back(att[v]->a[attn::KCache]);
+		out.vcache.push_back(att[v]->a[attn::VCache]);
+		out.hist.push_back(cv[4u * v]->a[3]); /* the K convolution history opens the visit's arena */
+		if (out.table == 0u && c.ring_blocks(layers[v]) == 0u)
+			out.table = table_base_of(view_of(*att[v]), c, slot);
+	}
+	REQUIRE(out.table != 0u);
+	return true;
+}
+
+/* Physical block holding position `p` of `slot` in a visit of `layer`, from the geometry alone. */
+uint32_t phys_of(const SlotView &sv, const KvCtx &c, uint32_t layer, uint32_t slot, uint32_t p)
+{
+	const uint32_t ring = c.ring_blocks(layer);
+	if (ring != 0u)
+		return slot * ring + (p >> 4) % ring;
+	return table_entry(sv.table, static_cast<size_t>(slot) * c.blocks_per_slot() + (p >> 4));
+}
+
+/* Row of position `p`, head `g` in a [block][Hkv][16 rows][row bytes] array. */
+const uint8_t *row_at(unsigned long long array, uint32_t phys, uint32_t g, uint32_t p, uint32_t row_bytes)
+{
+	return static_cast<const uint8_t *>(dev_ptr(array)) +
+	       ((static_cast<size_t>(phys) * kHkv + g) * 16u + (p & 15u)) * row_bytes;
+}
+
+/*
+ * Every K / V row and convolution history a snapshot carries equals the device bytes of `slot`. Rows of a full
+ * visit below `skip_blocks` blocks live in blocks shared with other slots and are not compared.
+ */
+bool snapshot_matches_device(const StateSnapshot &snap, const Inkling2SnapshotLayout &lay, const SlotView &arr,
+			     const std::vector<unsigned long long> &hist, const KvCtx &c, uint32_t slot,
+			     uint32_t skip_blocks)
+{
+	const auto     layers = visit_layers();
+	const uint8_t *pl     = snap.payload.data();
+	for (const Inkling2SnapshotVisit &e : lay.visits) {
+		for (uint32_t i = 0u; i < e.n_rows; i++) {
+			const uint32_t p = e.pos_start + i;
+			if (!e.swa && p < skip_blocks * 16u)
+				continue;
+			const uint32_t phys = phys_of(arr, c, layers[e.visit], slot, p);
+			REQUIRE(phys != kInvalidKvBlock);
+			for (uint32_t g = 0u; g < kHkv; g++) {
+				const size_t row = static_cast<size_t>(i) * kHkv + g;
+				REQUIRE(std::memcmp(pl + e.k_offset + row * c.row_k(),
+						    row_at(arr.kcache[e.visit], phys, g, p, c.row_k()), c.row_k()) == 0);
+				REQUIRE(std::memcmp(pl + e.v_offset + row * c.row_v(),
+						    row_at(arr.vcache[e.visit], phys, g, p, c.row_v()), c.row_v()) == 0);
+			}
+		}
+		REQUIRE(std::memcmp(pl + e.conv_offset, dev_ptr(hist[e.visit]), lay.conv_bytes) == 0);
+	}
+	return true;
+}
+
+void test_paged_kv_geometry_across_types()
+{
+	Model m32;
+	CHECK(m32.open(kGeoHd32));
+	const auto layers = visit_layers();
+	for (const KvTypeCase &t : kKvTypeCases) {
+		for (const uint32_t pool_tokens : {0u, 48u, 80u}) {
+			KvCtx c;
+			c.hd          = kHd32;
+			c.k           = t.k;
+			c.v           = t.v;
+			c.slots       = 2u;
+			c.pool_tokens = pool_tokens;
+			g_mock.reset_state();
+			auto be = make_ready_cfg(m32, c.cfg());
+			CHECK(be != nullptr);
+			const KvPoolStats ps = be->kv_pool_stats();
+			CHECK_EQ(ps.total_blocks, c.pool_blocks());
+			CHECK_EQ(static_cast<int>(ps.kv_type_k), static_cast<int>(t.k));
+			CHECK_EQ(static_cast<int>(ps.kv_type_v), static_cast<int>(t.v));
+
+			std::vector<Launch> all;
+			CHECK(decode_launches(*be, 1u, 0u, all));
+			const auto com = by_name(all, "ink2_qkrv_kv_commit");
+			const auto att = by_name(all, "ink2_attention");
+			CHECK_EQ(com.size(), layers.size());
+			CHECK_EQ(att.size(), layers.size());
+			CHECK(!is_swa_layer(layers[1]));
+			const unsigned long long table_base = table_base_of(view_of(*com[1]), c, 1u);
+			CHECK_EQ(alloc_bytes(table_base), static_cast<size_t>(c.slots) * c.blocks_per_slot() * 4u);
+			for (size_t v = 0u; v < layers.size(); v++) {
+				const KvView w = view_of(*com[v]);
+				CHECK(check_kv_view(w, c, layers[v], 1u, table_base));
+				CHECK(check_kv_view(view_of(*att[v]), c, layers[v], 1u, table_base));
+				/* blocks x kv heads x 16 rows x row bytes, separately for K and V */
+				CHECK_EQ(alloc_bytes(w.kcache), c.array_bytes(layers[v], c.row_k()));
+				CHECK_EQ(alloc_bytes(w.vcache), c.array_bytes(layers[v], c.row_v()));
+			}
+		}
+	}
+	std::printf("  [PASS] paged KV geometry: %zu K / V type pairs x 3 pool sizes (array and table sizes, row formats)\n",
+		    kKvTypeCaseCount);
+}
+
+void test_chunk_commit_window_on_sliding_rings()
+{
+	Model m32;
+	CHECK(m32.open(kGeoHd32));
+	const auto layers = visit_layers();
+	for (const size_t ti : {size_t{0}, size_t{3}}) {
+		const KvTypeCase &t = kKvTypeCases[ti];
+		g_mock.reset_state();
+		KvCtx c;
+		c.hd      = kHd32;
+		c.k       = t.k;
+		c.v       = t.v;
+		c.max_seq = 80u; /* 5 blocks per slot: a sliding visit's ring is 2 blocks = 32 rows */
+		auto be = make_ready_cfg(m32, c.cfg());
+		CHECK(be != nullptr);
+		const uint32_t n   = 40u;
+		const auto     ids = tokens(n);
+		st()->launch_log_count = 0;
+		CHECK(be->embed_tokens(ids.data(), n) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, n) == 0);
+		auto       all = launches();
+		const auto com = by_name(all, "ink2_kv_commit");
+		CHECK_EQ(com.size(), layers.size());
+		const unsigned long long words = std::max(c.row_k(), c.row_v()) / 2u;
+		for (size_t v = 0u; v < layers.size(); v++) {
+			const bool               swa   = is_swa_layer(layers[v]);
+			const unsigned long long first = swa ? n - 32u : 0u; /* a 40-token chunk overruns a 32-row ring by 8 rows */
+			CHECK_EQ(c.ring_blocks(layers[v]), swa ? 2u : 0u);
+			CHECK_EQ(com[v]->a[kvc::T0], first);
+			CHECK_EQ(com[v]->a[kvc::NWrite], n - first);
+			CHECK_EQ(com[v]->g[0], ((n - first) * kHkv * words + 255u) / 256u);
+		}
+		/* The next chunk reads everything before it from the cache and stages only its own rows. */
+		st()->launch_log_count = 0;
+		CHECK(be->embed_tokens(ids.data(), 8u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, n, 8u) == 0);
+		all            = launches();
+		const auto att = by_name(all, "ink2_attention");
+		CHECK_EQ(att.size(), layers.size());
+		for (const Launch *a : att) {
+			CHECK_EQ(a->a[attn::Pos], n);
+			CHECK_EQ(a->a[attn::CacheEnd], n);
+		}
+	}
+	std::printf("  [PASS] chunk commit: a chunk longer than a sliding ring writes only the ring's newest rows\n");
+}
+
+void test_block_table_upload_and_growth()
+{
+	g_mock.reset_state();
+	KvCtx c;
+	c.slots   = 2u;
+	c.max_seq = 48u; /* 3 blocks per slot, a pool of 6 */
+	auto be = make_ready_cfg(g_env->model, c.cfg());
+	CHECK(be != nullptr);
+	const mock_hip_state *s      = st();
+	const size_t          stride = c.blocks_per_slot();
+	const size_t          bytes  = c.slots * stride * 4u;
+
+	/* A pass over sliding visits only has no table to maintain: no block is taken, nothing is uploaded. */
+	const int32_t tok = 11;
+	CHECK(be->embed_tokens(&tok, 1u) == 0);
+	int mark = s->copy_log_count;
+	CHECK(be->run_layer_range_slot(0u, 1u, 0u, 0u, 1u) == 0);
+	CHECK_EQ(be->kv_pool_stats().used_blocks, 0u);
+	CHECK_EQ(s->copy_log_count, mark);
+
+	std::vector<Launch> all;
+	mark = s->copy_log_count;
+	CHECK(decode_launches(*be, 0u, 0u, all));
+	const auto com0 = by_name(all, "ink2_qkrv_kv_commit");
+	CHECK(com0.size() > 1u && !is_swa_layer(visit_layers()[1]));
+	const unsigned long long base = table_base_of(view_of(*com0[1]), c, 0u);
+	/* A fresh table is unmapped; the first token maps block 0 of slot 0 with one 4-byte copy ahead of the forward. */
+	auto up = copies_into(mark, base, bytes);
+	CHECK_EQ(up.size(), 1u);
+	CHECK_EQ(up[0].bytes, 4u);
+	CHECK_EQ(addr(up[0].dst), base);
+	CHECK(table_entry(base, 0u) != kInvalidKvBlock);
+	for (size_t i = 1u; i < c.slots * stride; i++)
+		CHECK_EQ(table_entry(base, i), kInvalidKvBlock);
+
+	/* Inside a block the table does not change, so nothing is uploaded. */
+	for (uint32_t pos = 1u; pos < 16u; pos++) {
+		mark = s->copy_log_count;
+		CHECK(decode_launches(*be, 0u, pos, all));
+		CHECK_EQ(copies_into(mark, base, bytes).size(), 0u);
+	}
+	/* Position 16 opens block 1: one new entry. */
+	mark = s->copy_log_count;
+	CHECK(decode_launches(*be, 0u, 16u, all));
+	up = copies_into(mark, base, bytes);
+	CHECK_EQ(up.size(), 1u);
+	CHECK_EQ(up[0].bytes, 4u);
+	CHECK_EQ(addr(up[0].dst), base + 4u);
+	const uint32_t b0 = table_entry(base, 0u), b1 = table_entry(base, 1u);
+	CHECK(b1 != kInvalidKvBlock && b1 != b0);
+	/* Slot 1 owns the next row of the table. */
+	mark = s->copy_log_count;
+	CHECK(decode_launches(*be, 1u, 0u, all));
+	up = copies_into(mark, base, bytes);
+	CHECK_EQ(up.size(), 1u);
+	CHECK_EQ(addr(up[0].dst), base + stride * 4u);
+	const uint32_t c0 = table_entry(base, stride);
+	CHECK(c0 != kInvalidKvBlock && c0 != b0 && c0 != b1);
+	CHECK_EQ(be->kv_pool_stats().used_blocks, 3u);
+	CHECK_EQ(table_entry(base, 2u), kInvalidKvBlock); /* slot 0's third block is not mapped yet */
+
+	/* Releasing a slot unmaps its entries: a stale one would let the kernels read a block another slot owns. */
+	be->reset_slot(0u);
+	mark = s->copy_log_count;
+	CHECK(decode_launches(*be, 0u, 0u, all));
+	CHECK(!copies_into(mark, base, bytes).empty());
+	CHECK(table_entry(base, 0u) != kInvalidKvBlock);
+	CHECK_EQ(table_entry(base, 1u), kInvalidKvBlock);
+	CHECK_EQ(be->kv_pool_stats().used_blocks, 2u);
+	std::printf("  [PASS] block table: first mapping, growth at a block boundary, per-slot rows, entries unmapped on release\n");
+}
+
+void test_cow_prefix_sharing_and_write_guards()
+{
+	KvCtx c;
+	c.slots   = 2u;
+	c.max_seq = 48u;
+	const auto   ids    = tokens(48u);
+	const size_t stride = c.blocks_per_slot();
+	{
+		g_mock.reset_state();
+		auto be = make_ready_cfg(g_env->model, c.cfg());
+		CHECK(be != nullptr);
+		const mock_hip_state *s = st();
+
+		/* Slot 0 prefills 40 tokens in one chunk (blocks 0..2) and seals the two full ones. */
+		st()->launch_log_count = 0;
+		CHECK(be->embed_tokens(ids.data(), 40u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, 40u) == 0);
+		const auto all0 = launches();
+		const auto att0 = by_name(all0, "ink2_attention");
+		CHECK(att0.size() > 1u);
+		const unsigned long long base = table_base_of(view_of(*att0[1]), c, 0u);
+		CHECK_EQ(be->kv_pool_stats().used_blocks, 3u);
+		CHECK(be->commit_full_kv_blocks(0u, ids.data(), 0u, 40u) == 0);
+		CHECK_EQ(be->count_matching_prefix_blocks(ids.data(), 40u), 2u);
+		const uint32_t sealed0 = table_entry(base, 0u), sealed1 = table_entry(base, 1u);
+
+		/* Slot 1 pins the sealed blocks instead of recomputing them. */
+		uint32_t matched = 0u;
+		CHECK(be->match_and_pin_prefix_blocks(1u, ids.data(), 40u, matched) == 0);
+		CHECK_EQ(matched, 32u);
+		KvPoolStats ps = be->kv_pool_stats();
+		CHECK_EQ(ps.shared_block_hits, 2u);
+		CHECK_EQ(ps.used_blocks, 3u); /* shared, not copied */
+
+		/* Its first forward continues at position 32: shared blocks 0 and 1 plus one private block. */
+		CHECK(be->embed_tokens(&ids[32], 1u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 1u, 32u, 1u) == 0);
+		CHECK_EQ(be->kv_pool_stats().used_blocks, 4u);
+		CHECK_EQ(table_entry(base, stride + 0u), sealed0);
+		CHECK_EQ(table_entry(base, stride + 1u), sealed1);
+		const uint32_t tail1 = table_entry(base, stride + 2u);
+		CHECK(tail1 != kInvalidKvBlock && tail1 != table_entry(base, 2u));
+
+		/* Sealed and shared blocks are immutable: a write into one is refused before anything is launched. */
+		CHECK(be->embed_tokens(ids.data(), 4u) == 0);
+		const PoolCounters work   = device_work();
+		const KvPoolStats  before = be->kv_pool_stats();
+		CHECK_EQ(be->run_layer_range_slot(0u, kLayers, 1u, 16u, 1u), -EINVAL); /* slot 1: shared block 1 */
+		CHECK_EQ(be->run_layer_range_slot(0u, kLayers, 0u, 16u, 1u), -EINVAL); /* slot 0: its own sealed block 1 */
+		CHECK_EQ(be->run_layer_range_slot(0u, kLayers, 1u, 30u, 4u), -EINVAL); /* a chunk that starts in block 1 */
+		BatchItem hit[2] = {{0u, 16u}, {1u, 40u}};
+		CHECK_EQ(be->run_layer_range_batched(0u, kLayers, hit, 2u), -EINVAL); /* one item writes a sealed block */
+		CHECK_EQ(s->launch_count, work.launches);
+		CHECK_EQ(s->memcpy_count + s->memset_count, work.copies);
+		CHECK(same_pool(be->kv_pool_stats(), before));
+		/* The private tail blocks stay writable. */
+		CHECK(be->run_layer_range_slot(0u, kLayers, 1u, 40u, 1u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 40u, 1u) == 0);
+
+		/* A released slot leaves its sealed blocks warm; the next request pins them again. */
+		be->reset_slot(0u);
+		be->reset_slot(1u);
+		ps = be->kv_pool_stats();
+		CHECK_EQ(ps.used_blocks, 0u);
+		CHECK_EQ(ps.warm_blocks, 2u);
+		matched = 0u;
+		CHECK(be->match_and_pin_prefix_blocks(0u, ids.data(), 40u, matched) == 0);
+		CHECK_EQ(matched, 32u);
+		ps = be->kv_pool_stats();
+		CHECK(ps.shared_block_hits > 2u);
+		CHECK_EQ(ps.warm_blocks, 0u);
+		CHECK_EQ(ps.used_blocks, 2u);
+		CHECK(be->embed_tokens(&ids[32], 1u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 32u, 1u) == 0);
+		CHECK_EQ(table_entry(base, 0u), sealed0); /* the device table maps the reused blocks again */
+		CHECK_EQ(table_entry(base, 1u), sealed1);
+		CHECK(table_entry(base, 2u) != kInvalidKvBlock);
+
+		/* Truncating drops the blocks past the kept prefix from the pool and from the device table. */
+		be->truncate_slot_kv_blocks(0u, 1u);
+		CHECK_EQ(be->kv_pool_stats().used_blocks, 1u);
+		CHECK(be->embed_tokens(&ids[16], 1u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 16u, 1u) == 0);
+		CHECK(table_entry(base, 1u) != kInvalidKvBlock && table_entry(base, 1u) != sealed1);
+		CHECK_EQ(table_entry(base, 2u), kInvalidKvBlock);
+	}
+
+	/* An exhausted pool refuses the write with nothing modified, and the preflight agrees. */
+	{
+		g_mock.reset_state();
+		KvCtx tight   = c;
+		tight.pool_tokens = 48u; /* 3 blocks shared by two slots */
+		auto be = make_ready_cfg(g_env->model, tight.cfg());
+		CHECK(be != nullptr);
+		const mock_hip_state *s = st();
+		CHECK(be->embed_tokens(ids.data(), 40u) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, 40u) == 0); /* takes all three */
+		CHECK(be->embed_tokens(ids.data(), 1u) == 0);
+		const PoolCounters work   = device_work();
+		const KvPoolStats  before = be->kv_pool_stats();
+		const BatchItem    need[1] = {{1u, 0u}};
+		CHECK_EQ(be->run_layer_range_slot(0u, kLayers, 1u, 0u, 1u), -ENOSPC);
+		CHECK_EQ(be->run_layer_range_batched(0u, kLayers, need, 1u), -ENOSPC);
+		CHECK(!be->can_reserve_batch_kv_blocks(need, 1u));
+		CHECK_EQ(be->reserve_batch_kv_blocks(need, 1u), -ENOSPC);
+		CHECK_EQ(s->launch_count, work.launches);
+		CHECK_EQ(s->memcpy_count + s->memset_count, work.copies);
+		CHECK(same_pool(be->kv_pool_stats(), before));
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 40u, 1u) == 0); /* slot 0 still has its own blocks */
+	}
+	std::printf("  [PASS] CoW prefix blocks: pin / share / seal / warm reuse / truncate, write guards, -ENOSPC without mutation\n");
+}
+
+void test_expert_split_begin_write_guards()
+{
+	Model m;
+	CHECK(m.open(kGeoDefault));
+	ExpertPair p;
+	CHECK(make_expert_pair(m, 4u, 8u, 0u, 4u, false, p));
+	ComputeBackend           &prim = *p.primary;
+	cinder_metal_buf_t *const slab = p.slab.buf();
+	constexpr uint32_t        n    = 2u;
+	const auto                toks = tokens(n);
+	const auto                ids  = tokens(32u);
+	uint32_t                  active = 0u;
+
+	/* Visit 0 is a sliding layer; its finish leaves the cursor before visit 1, the first table-addressed one. */
+	CHECK(prim.embed_tokens(toks.data(), n) == 0);
+	CHECK(prim.run_layer_split_moe_begin_slot(0u, 0u, 3u, n, 0u, 4u, slab, kInOff, kRouteOff, true, &active) == 0);
+	CHECK(prim.run_layer_split_moe_local(0u, n) == 0);
+	CHECK(prim.run_layer_split_moe_finish(0u, n, nullptr, kOutOff, false, true) == 0);
+	CHECK(prim.run_layer_split_moe_begin_slot(1u, 0u, 3u, n, 0u, 4u, slab, kInOff, kRouteOff, true, &active) == 0);
+	CHECK_EQ(prim.kv_pool_stats().used_blocks, 1u); /* block 0 of slot 0 now exists ... */
+	CHECK(prim.commit_full_kv_blocks(0u, ids.data(), 0u, 16u) == 0); /* ... and is sealed */
+
+	const PoolCounters work = device_work();
+	CHECK_EQ(prim.run_layer_split_moe_begin_slot(1u, 0u, 3u, n, 0u, 4u, slab, kInOff, kRouteOff, true, &active),
+		 -EINVAL);
+	const BatchItem hit[2] = {{0u, 3u}, {1u, 3u}};
+	CHECK_EQ(prim.run_layer_split_moe_begin_batched(1u, hit, 2u, 0u, 4u, slab, kInOff, kRouteOff, true, &active),
+		 -EINVAL);
+	CHECK_EQ(st()->launch_count, work.launches);
+	CHECK_EQ(st()->memcpy_count + st()->memset_count, work.copies);
+	/* The guard is per slot: slot 1 has no sealed block. */
+	CHECK(prim.run_layer_split_moe_begin_slot(1u, 1u, 3u, n, 0u, 4u, slab, kInOff, kRouteOff, true, &active) == 0);
+	CHECK_EQ(prim.kv_pool_stats().used_blocks, 2u);
+	std::printf("  [PASS] expert-split begin: writes into sealed blocks are refused (slot and batched entry points)\n");
+}
+
+void test_state_snapshots()
+{
+	Model m32;
+	CHECK(m32.open(kGeoHd32));
+	const auto     layers = visit_layers();
+	const auto     sched  = inkling2_visit_schedule(m32.cfg);
+	const auto     ids    = tokens(48u);
+	const uint32_t n      = 40u;
+	const size_t   conv   = static_cast<size_t>(2u * kHkv * kHd32 + 2u * kD) * (kConv - 1u) * 4u;
+	for (const KvTypeCase &t : kKvTypeCases) {
+		g_mock.reset_state();
+		KvCtx c;
+		c.hd      = kHd32;
+		c.k       = t.k;
+		c.v       = t.v;
+		c.slots   = 2u;
+		c.max_seq = 48u;
+		auto be = make_ready_cfg(m32, c.cfg());
+		CHECK(be != nullptr);
+		const mock_hip_state *s      = st();
+		const size_t          stride = c.blocks_per_slot();
+
+		/* Slot 1's convolution arena first (then released); slot 0 prefills 40 tokens and seals its full blocks. */
+		std::vector<Launch> all;
+		CHECK(decode_launches(*be, 1u, 0u, all));
+		SlotView sv1;
+		CHECK(slot_view_of(all, c, 1u, sv1));
+		be->reset_slot(1u);
+		st()->launch_log_count = 0;
+		CHECK(be->embed_tokens(ids.data(), n) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, n) == 0);
+		all = launches();
+		SlotView sv0;
+		CHECK(slot_view_of(all, c, 0u, sv0));
+		CHECK(be->commit_full_kv_blocks(0u, ids.data(), 0u, n) == 0);
+
+		/* The mock runs no kernel: seed the K / V arrays and both convolution histories with patterns. */
+		for (size_t v = 0u; v < layers.size(); v++) {
+			const uint32_t tag = static_cast<uint32_t>(v);
+			fill_pattern(sv0.kcache[v], alloc_bytes(sv0.kcache[v]), 100u + tag);
+			fill_pattern(sv0.vcache[v], alloc_bytes(sv0.vcache[v]), 200u + tag);
+			fill_pattern(sv0.hist[v], conv, 300u + tag);
+			fill_pattern(sv1.hist[v], conv, 400u + tag);
+		}
+
+		/* Capture: header, size, every K / V row (token-major) and convolution history of the slot. */
+		StateSnapshot snap;
+		CHECK(be->capture_state_snapshot_slot(0u, n, 0u, snap) == 0);
+		Inkling2SnapshotLayout lay;
+		CHECK(inkling2_snapshot_layout(m32.cfg, sched, 0u, kLayers, n, t.k, t.v, lay) == 0);
+		CHECK_EQ(lay.conv_bytes, conv);
+		CHECK_EQ(snap.seq_len, n);
+		CHECK_EQ(snap.payload.size(), lay.total_bytes);
+		StateSnapshotHeader hdr{};
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		CHECK(hdr.magic == kSnapMagicHip && hdr.version == 2u && hdr.layer_start == 0u && hdr.layer_end == kLayers &&
+		      hdr.seq_len == n && hdr.kv_type_k == static_cast<uint32_t>(t.k) &&
+		      hdr.kv_type_v == static_cast<uint32_t>(t.v));
+		CHECK(snapshot_matches_device(snap, lay, sv0, sv0.hist, c, 0u, 0u));
+
+		/* Cold restore into slot 1: its rows and history equal the snapshot's. */
+		CHECK(be->restore_state_snapshot_slot(1u, snap, n, 0u) == 0);
+		CHECK(decode_launches(*be, 1u, n, all)); /* the next token uploads slot 1's table row */
+		CHECK(snapshot_matches_device(snap, lay, sv0, sv1.hist, c, 1u, 0u));
+
+		/* Shared restore: slot 1 pins slot 0's sealed blocks and only the private tail is written. */
+		be->reset_slot(1u);
+		uint32_t matched = 0u;
+		CHECK(be->match_and_pin_prefix_blocks(1u, ids.data(), n, matched) == 0);
+		CHECK_EQ(matched, 32u);
+		const uint32_t shared[2] = {table_entry(sv0.table, 0u), table_entry(sv0.table, 1u)};
+		for (size_t v = 0u; v < layers.size(); v++) { /* poison them: a restore that touched them would erase it */
+			if (c.ring_blocks(layers[v]) != 0u)
+				continue;
+			for (const uint32_t blk : shared) {
+				std::memset(static_cast<uint8_t *>(dev_ptr(sv0.kcache[v])) + static_cast<size_t>(blk) * kHkv * 16u * c.row_k(),
+					    0xEE, static_cast<size_t>(kHkv) * 16u * c.row_k());
+				std::memset(static_cast<uint8_t *>(dev_ptr(sv0.vcache[v])) + static_cast<size_t>(blk) * kHkv * 16u * c.row_v(),
+					    0xEE, static_cast<size_t>(kHkv) * 16u * c.row_v());
+			}
+		}
+		CHECK(be->restore_state_snapshot_slot(1u, snap, n, 2u) == 0);
+		CHECK(decode_launches(*be, 1u, n, all));
+		CHECK_EQ(be->kv_pool_stats().used_blocks, 4u);
+		CHECK_EQ(table_entry(sv0.table, stride + 0u), shared[0]);
+		CHECK_EQ(table_entry(sv0.table, stride + 1u), shared[1]);
+		CHECK(snapshot_matches_device(snap, lay, sv0, sv1.hist, c, 1u, 2u));
+		for (size_t v = 0u; v < layers.size(); v++) {
+			if (c.ring_blocks(layers[v]) != 0u)
+				continue;
+			for (const uint32_t blk : shared) {
+				const uint8_t *kb = static_cast<const uint8_t *>(dev_ptr(sv0.kcache[v])) + static_cast<size_t>(blk) * kHkv * 16u * c.row_k();
+				const uint8_t *vb = static_cast<const uint8_t *>(dev_ptr(sv0.vcache[v])) + static_cast<size_t>(blk) * kHkv * 16u * c.row_v();
+				for (size_t i = 0u; i < static_cast<size_t>(kHkv) * 16u * c.row_k(); i++)
+					CHECK_EQ(kb[i], 0xEE); /* shared blocks are never written by a restore */
+				for (size_t i = 0u; i < static_cast<size_t>(kHkv) * 16u * c.row_v(); i++)
+					CHECK_EQ(vb[i], 0xEE);
+			}
+		}
+
+		/* Malformed or mismatched snapshots are refused before the pool or the device is touched. */
+		be->reset_slot(1u);
+		const KvPoolStats pool0 = be->kv_pool_stats();
+		const PoolCounters work = device_work();
+		StateSnapshot      bad  = snap;
+		bad.payload[0] ^= 0x5Au;
+		CHECK_EQ(be->restore_state_snapshot_slot(1u, bad, n, 0u), -EINVAL); /* wrong magic */
+		bad = snap;
+		bad.payload.pop_back();
+		CHECK_EQ(be->restore_state_snapshot_slot(1u, bad, n, 0u), -EINVAL);   /* truncated payload */
+		CHECK_EQ(be->restore_state_snapshot_slot(1u, snap, 32u, 0u), -EINVAL); /* recurrent state: full length only */
+		CHECK_EQ(be->restore_state_snapshot_slot(1u, snap, n, 3u), -EINVAL);  /* more shared blocks than the slot has */
+		CHECK_EQ(be->restore_state_snapshot_slot(99u, snap, n, 0u), -EINVAL); /* no such slot */
+		StateSnapshot none;
+		CHECK_EQ(be->capture_state_snapshot_slot(1u, 8u, 0u, none), -EINVAL);  /* slot 1 holds no block */
+		CHECK_EQ(be->capture_state_snapshot_slot(0u, 49u, 0u, none), -EINVAL); /* beyond the context */
+		CHECK(none.empty());
+		CHECK_EQ(s->launch_count, work.launches);
+		CHECK_EQ(s->memcpy_count + s->memset_count, work.copies);
+		CHECK(same_pool(be->kv_pool_stats(), pool0));
+		KvCtx other = c; /* a backend with other KV types cannot take the snapshot */
+		other.k     = (t.k == KvCacheType::F16) ? KvCacheType::Q8_0 : KvCacheType::F16;
+		auto be2 = make_ready_cfg(m32, other.cfg());
+		CHECK(be2 != nullptr);
+		CHECK_EQ(be2->restore_state_snapshot_slot(0u, snap, n, 0u), -EINVAL);
+		CHECK_EQ(be2->kv_pool_stats().used_blocks, 0u);
+	}
+
+	/* A restore into an exhausted pool is refused and changes nothing. */
+	{
+		g_mock.reset_state();
+		KvCtx c;
+		c.hd          = kHd32;
+		c.slots       = 2u;
+		c.max_seq     = 48u;
+		c.pool_tokens = 48u; /* 3 blocks */
+		auto be = make_ready_cfg(m32, c.cfg());
+		CHECK(be != nullptr);
+		CHECK(be->embed_tokens(ids.data(), n) == 0);
+		CHECK(be->run_layer_range_slot(0u, kLayers, 0u, 0u, n) == 0);
+		StateSnapshot snap;
+		CHECK(be->capture_state_snapshot_slot(0u, n, 0u, snap) == 0);
+		const KvPoolStats before = be->kv_pool_stats();
+		const PoolCounters work  = device_work();
+		CHECK_EQ(be->restore_state_snapshot_slot(1u, snap, n, 0u), -ENOSPC);
+		CHECK(same_pool(be->kv_pool_stats(), before));
+		CHECK_EQ(st()->memcpy_count + st()->memset_count, work.copies);
+	}
+
+	/* Experts-only workers hold no KV and no recurrent state: nothing to capture or restore. */
+	{
+		g_mock.reset_state();
+		auto be = make_backend();
+		CHECK(be != nullptr);
+		ExpertSlice ws;
+		ws.exp_start    = 0u;
+		ws.exp_end      = 4u;
+		ws.experts_only = true;
+		CHECK(be->load_model(*g_env->model.store, g_env->model.cfg, 0u, kLayers, false, false, ws) == 0);
+		CHECK(be->alloc_state_paged(kv_cfg(2u)) == 0);
+		StateSnapshot snap, none;
+		CHECK_EQ(be->capture_state_snapshot_slot(0u, 4u, 0u, none), -EINVAL);
+		CHECK_EQ(be->restore_state_snapshot_slot(0u, snap, 4u, 0u), -EINVAL);
+	}
+	std::printf("  [PASS] state snapshots: %zu K / V type pairs (capture rows + history, cold and shared restore, rejections, -ENOSPC)\n",
+		    kKvTypeCaseCount);
+}
+
+void test_scheduler_prefix_cache()
+{
+	struct Case {
+		const char *name;
+		Geo         geo;
+		KvCacheType k, v;
+	};
+	const Case cases[] = {
+		{"f16", kGeoDefault, KvCacheType::F16, KvCacheType::F16},
+		{"k=q8_0 v=q4_0", kGeoHd32, KvCacheType::Q8_0, KvCacheType::Q4_0},
+	};
+	for (const Case &cs : cases) {
+		g_mock.reset_state();
+		Model m;
+		CHECK(m.open(cs.geo));
+		EngineOptions opts{};
+		opts.model_path         = m.file.path;
+		opts.mode               = ExecMode::SingleHip;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 7u;
+		opts.prefix_cache_slots = 4u;
+		opts.hip_lib_path       = g_env->lib;
+		opts.hsaco_path         = g_env->hsaco.path;
+		opts.matmul_path        = MatmulPath::Scalar;
+		opts.kv_type_k          = cs.k;
+		opts.kv_type_v          = cs.v;
+		std::string err;
+		{
+			DualGpuEngine eng;
+			const int     rc = eng.init(opts, &err);
+			if (rc != 0)
+				std::fprintf(stderr, "  init: %s\n", err.c_str());
+			CHECK_EQ(rc, 0);
+
+			/* Turn 1: 20 prompt tokens and 3 generated; the finished request leaves a snapshot at 22 tokens. */
+			const std::vector<int32_t> prompt = tokens(20u);
+			RunStats                   t1;
+			CHECK(eng.generate(prompt, 3u, t1, nullptr, &err) == 0 && t1.generated_ids.size() == 3u);
+			CHECK(!t1.prefix_cache_hit && t1.cached_prompt_tokens == 0u);
+			CHECK(eng.prefix_cache_stats().entries >= 1u);
+			CHECK_EQ(eng.kv_pool_stats().pool.used_blocks, 0u);
+
+			/* Turn 2 extends turn 1 (its prompt and first two generated tokens) with new text. */
+			std::vector<int32_t> prompt2 = prompt;
+			prompt2.push_back(t1.generated_ids[0]);
+			prompt2.push_back(t1.generated_ids[1]);
+			const std::vector<int32_t> tail = tokens(6u, 17u);
+			prompt2.insert(prompt2.end(), tail.begin(), tail.end());
+			RunStats t2;
+			CHECK(eng.generate(prompt2, 3u, t2, nullptr, &err) == 0);
+			CHECK(t2.prefix_cache_hit && t2.cached_prompt_tokens == 22u);
+			CHECK_EQ(t2.prefill_tokens_computed, prompt2.size() - 22u);
+			const KvPoolStats pool = eng.kv_pool_stats().pool;
+			CHECK(pool.shared_block_hits > 0u); /* the sealed 16-token block was shared copy-on-write */
+			CHECK_EQ(pool.used_blocks, 0u);
+
+			eng.clear_prefix_cache();
+			RunStats full;
+			CHECK(eng.generate(prompt2, 3u, full, nullptr, &err) == 0);
+			CHECK(!full.prefix_cache_hit && full.cached_prompt_tokens == 0u);
+			CHECK(full.generated_ids == t2.generated_ids);
+			CHECK_EQ(eng.kv_pool_stats().pool.used_blocks, 0u);
+		}
+		CHECK_EQ(st()->active_allocs, 0);
+		CHECK_EQ(st()->free_while_async_pending, 0);
+		std::printf("  [PASS] scheduler: prefix-cache hit through the Inkling 2 HIP backend (%s)\n", cs.name);
+	}
+}
+
+void test_graph_paged_kv_table_and_types()
+{
+	ScopedGraphEnv on(nullptr);
+	Model m32;
+	CHECK(m32.open(kGeoHd32));
+	g_mock.reset_state();
+	KvCtx c;
+	c.hd      = kHd32;
+	c.slots   = 2u;
+	c.max_seq = 48u;
+	auto be = make_ready_cfg(m32, c.cfg());
+	CHECK(be != nullptr && be->set_matmul_path(MatmulPath::Scalar) == 0);
+	const mock_hip_state *s = st();
+
+	/* One recording serves every position, the one that opens a new block included: the table is read at replay. */
+	for (uint32_t pos = 0u; pos < 18u; pos++) {
+		CHECK_EQ(decode_token(*be, 0u, pos), 0);
+		CHECK_EQ(s->captures, 1);
+		CHECK_EQ(s->graph_launches, static_cast<int>(pos) + 1);
+		CHECK_EQ(s->illegal_capture_ops, 0); /* the table upload is an ordinary copy outside the capture */
+	}
+	/* Another slot records its own graph over its own block-table row. */
+	CHECK_EQ(decode_token(*be, 1u, 0u), 0);
+	CHECK_EQ(s->captures, 2);
+	const auto nodes0  = graph_nodes();
+	const auto commits = by_name(nodes0, "ink2_qkrv_kv_commit_ind");
+	CHECK_EQ(commits.size(), 2u * kVisits);
+	CHECK_EQ(commits[kVisits + 1u]->a[commit_ind::Table], commits[1]->a[commit_ind::Table] + c.blocks_per_slot() * 4u);
+	CHECK_EQ(commits[kVisits]->a[commit_ind::RingBase], commits[0]->a[commit_ind::Ring]); /* ring base = ring * slot */
+
+	/* New KV types change the frozen row formats: the state reallocation drops the graphs and the next token records again. */
+	KvCtx q = c;
+	q.k     = KvCacheType::Q8_0;
+	q.v     = KvCacheType::Q4_0;
+	CHECK(be->alloc_state_paged(q.cfg()) == 0);
+	CHECK_EQ(s->live_graph_execs, 0);
+	st()->graph_node_log_count = 0;
+	CHECK_EQ(decode_token(*be, 0u, 0u), 0);
+	CHECK_EQ(s->captures, 3);
+	const auto nodes1 = graph_nodes();
+	const auto atts   = by_name(nodes1, "ink2_attention_ind");
+	CHECK_EQ(atts.size(), kVisits);
+	for (const Launch *a : atts) {
+		CHECK_EQ(a->a[attn_ind::TypeK], 1u);
+		CHECK_EQ(a->a[attn_ind::TypeV], 2u);
+		CHECK_EQ(a->a[attn_ind::RowK], q.row_k());
+		CHECK_EQ(a->a[attn_ind::RowV], q.row_v());
+	}
+
+	/* A rejected reallocation changes nothing: the recorded graph replays. */
+	KvPoolConfig bad = q.cfg();
+	bad.kv_type_v    = static_cast<KvCacheType>(7u);
+	CHECK_EQ(be->alloc_state_paged(bad), -EINVAL);
+	CHECK_EQ(s->live_graph_execs, 1);
+	const int replays = s->graph_launches;
+	CHECK_EQ(decode_token(*be, 0u, 1u), 0);
+	CHECK_EQ(s->captures, 3);
+	CHECK_EQ(s->graph_launches, replays + 1);
+	CHECK_EQ(s->illegal_capture_ops, 0);
+	be.reset();
+	CHECK_EQ(s->live_graph_execs, 0);
+	CHECK_EQ(s->active_allocs, 0);
+	std::printf("  [PASS] graph decode over paged KV: replay across a block boundary, per-slot table rows, new KV types re-record\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -4862,6 +5909,14 @@ int main(int argc, char **argv)
 	test_graph_disabled_and_missing_kernels();
 	test_graph_scheduler_single_hip();
 	test_graph_per_backend_switch();
+	test_paged_kv_geometry_across_types();
+	test_chunk_commit_window_on_sliding_rings();
+	test_block_table_upload_and_growth();
+	test_cow_prefix_sharing_and_write_guards();
+	test_expert_split_begin_write_guards();
+	test_state_snapshots();
+	test_scheduler_prefix_cache();
+	test_graph_paged_kv_table_and_types();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_inkling2_hip_mock: %d FAILED\n", g_failures);
 		return 1;
