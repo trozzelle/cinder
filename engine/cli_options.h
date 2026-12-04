@@ -369,6 +369,10 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 		opts.hsaco_path = v;
 		return 1;
 	}
+	if (arg == "--no-hip-graph") {
+		opts.enable_hip_graph = false;
+		return 1;
+	}
 	return 0;
 }
 

@@ -38,6 +38,13 @@ struct mock_hip_launch_record {
  */
 #define MOCK_HIP_COPY_LOG_CAP 512
 
+/*
+ * Bounded log of kernel nodes recorded into HIP Graph captures (see the graph section of
+ * mock_hip_state): the nodes of every capture in capture order, with the same decoded launch
+ * geometry and arguments as launch_log records.
+ */
+#define MOCK_HIP_GRAPH_LOG_CAP 4096
+
 #define MOCK_HIP_COPY_H2D 1
 #define MOCK_HIP_COPY_D2H 2
 #define MOCK_HIP_COPY_D2D 3
@@ -103,6 +110,35 @@ struct mock_hip_state {
 	int                         copy_skip_h2d_data;
 	int                         copy_log_count;
 	struct mock_hip_copy_record copy_log[MOCK_HIP_COPY_LOG_CAP];
+	/*
+	 * Appended after copy_log: HIP Graph stream-capture emulation (hipStreamBeginCapture,
+	 * hipStreamEndCapture, hipGraphInstantiate, hipGraphLaunch, hipGraphDestroy,
+	 * hipGraphExecDestroy). While a capture is open, hipModuleLaunchKernel, hipMemcpyAsync and
+	 * hipMemsetAsync record graph nodes instead of executing: kernel nodes land in graph_node_log
+	 * and in neither launch_log nor launch_count, copy / memset nodes only bump
+	 * captured_copy_nodes. hipGraphLaunch counts but never executes a kernel (the mock never does).
+	 * Operations that are unsafe inside a capture (host <-> device copies, event record / sync,
+	 * device and host allocation, free) still run but bump illegal_capture_ops, so a test can
+	 * assert that a captured body stayed capture-safe.
+	 */
+	int fail_capture;           /* nonzero: hipStreamBeginCapture fails */
+	int fail_end_capture;       /* nonzero: hipStreamEndCapture fails and drops the capture */
+	int fail_instantiate;       /* nonzero: hipGraphInstantiate fails */
+	int fail_graph_launch;      /* nonzero: hipGraphLaunch fails */
+	int capture_begin_calls;    /* hipStreamBeginCapture calls, successful or not */
+	int capture_active;         /* a capture is currently open */
+	int captures;               /* completed captures (successful hipStreamEndCapture) */
+	int graph_instantiates;     /* successful hipGraphInstantiate calls */
+	int graph_launches;         /* successful hipGraphLaunch calls */
+	int live_graphs;            /* hipGraph_t handles created and not yet destroyed */
+	int live_graph_execs;       /* hipGraphExec_t handles created and not yet destroyed */
+	int graph_replayed_nodes;   /* kernel nodes of the graphs launched (summed over graph_launches) */
+	int captured_kernel_nodes;  /* kernel launches recorded into a capture (summed over captures) */
+	int captured_copy_nodes;    /* memcpy / memset operations recorded into a capture */
+	int illegal_capture_ops;    /* capture-unsafe operations issued while a capture was open */
+	int graph_bad_destroys;     /* destroy calls on a handle that is not live */
+	int graph_node_log_count;   /* saturates at MOCK_HIP_GRAPH_LOG_CAP; tests clear it by zeroing */
+	struct mock_hip_launch_record graph_node_log[MOCK_HIP_GRAPH_LOG_CAP];
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

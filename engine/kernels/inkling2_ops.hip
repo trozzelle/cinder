@@ -13,6 +13,9 @@
  *   - ink2_qkrv_prep      Q / relative-state L2 clip + log-length scale, K clip, V RMSNorm (F16 K / V out)
  *   - ink2_qkrv_kv_commit single-token decode fused Q / K / R / V prep + direct KV ring commit
  *   - ink2_attention      relative-bias + per-token sink attention, sigmoid output gate
+ *   - ink2_qkrv_kv_commit_ind, ink2_attention_ind
+ *                         the same two decode kernels reading the token position from the
+ *                         device-resident DecodeStepArgs (HIP Graph replay, hip_graph_cache.h)
  *   - ink2_kv_commit      chunk K / V -> per-visit F16 cache (ring safe)
  *   - ink2_residual_merge x = replace ? o : x + o
  *   - ink2_router         sigmoid router, biased top-k, normalized weights, optional down-scale folded in
@@ -32,6 +35,14 @@ static constexpr uint32_t INK2_MAX_HD      = 256u; /* head_dim */
 static constexpr uint32_t INK2_MAX_REL     = 64u;  /* relative-state channels per head */
 static constexpr uint32_t INK2_MAX_EXPERTS = 512u;
 static constexpr uint32_t INK2_MAX_TOPK    = 32u;
+
+/* DecodeStepArgs (engine/hip_graph_cache.h): four uint32 words the host uploads to a device buffer before every
+ * graph-replayed decode step. The *_ind kernels read them instead of taking the values as launch arguments, so a
+ * launch sequence captured once stays valid at every position. */
+static constexpr uint32_t DECODE_STEP_ARG_POS   = 0u; /* position of the decoded token (KV rows already committed) */
+static constexpr uint32_t DECODE_STEP_ARG_N_KV  = 1u; /* KV rows visible to the token, itself included (pos + 1) */
+static constexpr uint32_t DECODE_STEP_ARG_SLOT  = 2u; /* KV state slot */
+static constexpr uint32_t DECODE_STEP_ARG_FLAGS = 3u; /* reserved */
 
 /* -------------------------------------------------------------------------- */
 /* ink2_rmsnorm: out[r] = x[r] / rms(x[r]) * (w ? w : 1)                       */
@@ -511,6 +522,36 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_prep(float          
 /*   Grid: (ceil((2 H + 2 Hkv) / 4), 1, 1), Block: (128, 1, 1)                */
 /* -------------------------------------------------------------------------- */
 
+__device__ __forceinline__ void ink2_qkrv_kv_commit_impl(float       *q,
+							 float       *rel,
+							 const float *k,
+							 const float *v,
+							 const float *q_clip_scale,
+							 const float *rel_clip_scale,
+							 uint16_t    *k_cache,
+							 uint16_t    *v_cache,
+							 uint32_t     n_heads,
+							 uint32_t     n_kv_heads,
+							 uint32_t     head_dim,
+							 uint32_t     rel_dim,
+							 uint32_t     pos,
+							 uint32_t     kv_rows,
+							 uint32_t     apply_tau,
+							 uint32_t     log_floor,
+							 float        log_alpha,
+							 float        qk_clip,
+							 float        rel_clip,
+							 float        rms_eps)
+{
+	if (kv_rows == 0u)
+		return;
+	const uint64_t slot_off = static_cast<uint64_t>(pos % kv_rows) *
+				  static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
+	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, slot_off,
+			    0u, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau,
+			    log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
+}
+
 extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit(float       *q,
 								      float       *rel,
 								      const float *k,
@@ -532,13 +573,42 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit(float     
 								      float        rel_clip,
 								      float        rms_eps)
 {
-	if (kv_rows == 0u)
-		return;
-	const uint64_t slot_off = static_cast<uint64_t>(pos % kv_rows) *
-				  static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
-	ink2_qkrv_prep_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, slot_off,
-			    0u, n_heads, n_kv_heads, head_dim, rel_dim, pos, apply_tau,
-			    log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
+	ink2_qkrv_kv_commit_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, n_heads,
+				 n_kv_heads, head_dim, rel_dim, pos, kv_rows, apply_tau, log_floor,
+				 log_alpha, qk_clip, rel_clip, rms_eps);
+}
+
+/* -------------------------------------------------------------------------- */
+/* ink2_qkrv_kv_commit_ind: ink2_qkrv_kv_commit with the token position read   */
+/*   from d_step_args[DECODE_STEP_ARG_POS] (device-resident DecodeStepArgs)   */
+/*   instead of a launch argument, so a recorded HIP Graph replays at every    */
+/*   position. Same grid and block.                                            */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit_ind(float          *q,
+									  float          *rel,
+									  const float    *k,
+									  const float    *v,
+									  const float    *q_clip_scale,
+									  const float    *rel_clip_scale,
+									  uint16_t       *k_cache,
+									  uint16_t       *v_cache,
+									  const uint32_t *d_step_args,
+									  uint32_t        n_heads,
+									  uint32_t        n_kv_heads,
+									  uint32_t        head_dim,
+									  uint32_t        rel_dim,
+									  uint32_t        kv_rows,
+									  uint32_t        apply_tau,
+									  uint32_t        log_floor,
+									  float           log_alpha,
+									  float           qk_clip,
+									  float           rel_clip,
+									  float           rms_eps)
+{
+	ink2_qkrv_kv_commit_impl(q, rel, k, v, q_clip_scale, rel_clip_scale, k_cache, v_cache, n_heads,
+				 n_kv_heads, head_dim, rel_dim, d_step_args[DECODE_STEP_ARG_POS], kv_rows,
+				 apply_tau, log_floor, log_alpha, qk_clip, rel_clip, rms_eps);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -552,24 +622,24 @@ extern "C" __global__ __launch_bounds__(128) void ink2_qkrv_kv_commit(float     
 /*   Grid: (n_tokens, n_heads, 1), Block: (128, 1, 1)                          */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(128) void ink2_attention(const float    *q,
-								 const float    *rel,
-								 const float    *sink,
-								 const float    *gate,
-								 const uint16_t *k_chunk,
-								 const uint16_t *v_chunk,
-								 const uint16_t *k_cache,
-								 const uint16_t *v_cache,
-								 const float    *rel_bias,
-								 float          *out,
-								 uint32_t        n_heads,
-								 uint32_t        n_kv_heads,
-								 uint32_t        head_dim,
-								 uint32_t        rel_dim,
-								 uint32_t        pos,
-								 uint32_t        window,
-								 uint32_t        kv_rows,
-								 uint32_t        rel_extent)
+__device__ __forceinline__ void ink2_attention_impl(const float    *q,
+						    const float    *rel,
+						    const float    *sink,
+						    const float    *gate,
+						    const uint16_t *k_chunk,
+						    const uint16_t *v_chunk,
+						    const uint16_t *k_cache,
+						    const uint16_t *v_cache,
+						    const float    *rel_bias,
+						    float          *out,
+						    uint32_t        n_heads,
+						    uint32_t        n_kv_heads,
+						    uint32_t        head_dim,
+						    uint32_t        rel_dim,
+						    uint32_t        pos,
+						    uint32_t        window,
+						    uint32_t        kv_rows,
+						    uint32_t        rel_extent)
 {
 	const uint32_t t    = blockIdx.x;
 	const uint32_t h    = blockIdx.y;
@@ -672,6 +742,62 @@ extern "C" __global__ __launch_bounds__(128) void ink2_attention(const float    
 		const float o = sh_acc[0][i] * f0 + sh_acc[1][i] * f1 + sh_acc[2][i] * f2 + sh_acc[3][i] * f3;
 		orow[i] = (o / L) * sigmoid_f32(grow[i]);
 	}
+}
+
+extern "C" __global__ __launch_bounds__(128) void ink2_attention(const float    *q,
+								 const float    *rel,
+								 const float    *sink,
+								 const float    *gate,
+								 const uint16_t *k_chunk,
+								 const uint16_t *v_chunk,
+								 const uint16_t *k_cache,
+								 const uint16_t *v_cache,
+								 const float    *rel_bias,
+								 float          *out,
+								 uint32_t        n_heads,
+								 uint32_t        n_kv_heads,
+								 uint32_t        head_dim,
+								 uint32_t        rel_dim,
+								 uint32_t        pos,
+								 uint32_t        window,
+								 uint32_t        kv_rows,
+								 uint32_t        rel_extent)
+{
+	ink2_attention_impl(q, rel, sink, gate, k_chunk, v_chunk, k_cache, v_cache, rel_bias, out, n_heads,
+			    n_kv_heads, head_dim, rel_dim, pos, window, kv_rows, rel_extent);
+}
+
+/* -------------------------------------------------------------------------- */
+/* ink2_attention_ind: single-token (n_tokens == 1) ink2_attention for a HIP   */
+/*   Graph replay. The position comes from d_step_args[DECODE_STEP_ARG_POS];   */
+/*   the chunk K / V is the ring slot (pos % kv_rows) that                     */
+/*   ink2_qkrv_kv_commit_ind just wrote, so k_cache / v_cache are the only     */
+/*   K / V inputs. Grid: (1, n_heads, 1), Block: (128, 1, 1)                   */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(128) void ink2_attention_ind(const float    *q,
+								     const float    *rel,
+								     const float    *sink,
+								     const float    *gate,
+								     const uint16_t *k_cache,
+								     const uint16_t *v_cache,
+								     const float    *rel_bias,
+								     float          *out,
+								     const uint32_t *d_step_args,
+								     uint32_t        n_heads,
+								     uint32_t        n_kv_heads,
+								     uint32_t        head_dim,
+								     uint32_t        rel_dim,
+								     uint32_t        window,
+								     uint32_t        kv_rows,
+								     uint32_t        rel_extent)
+{
+	const uint32_t pos      = d_step_args[DECODE_STEP_ARG_POS];
+	const uint64_t slot_off = static_cast<uint64_t>(pos % kv_rows) *
+				  static_cast<uint64_t>(n_kv_heads) * static_cast<uint64_t>(head_dim);
+	ink2_attention_impl(q, rel, sink, gate, k_cache + slot_off, v_cache + slot_off, k_cache, v_cache,
+			    rel_bias, out, n_heads, n_kv_heads, head_dim, rel_dim, pos, window, kv_rows,
+			    rel_extent);
 }
 
 /* -------------------------------------------------------------------------- */

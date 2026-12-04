@@ -15,6 +15,11 @@
  *       * quant_fp4.hip:  native zero-copy 2-4 plane FP4 E2M1 (NVFP4 block-16 & MXFP4 block-32)
  *       * quant_exl3.hip: native zero-copy 3-plane ExLlamaV3 trellis + Hadamard (3inst/mcg/mul1)
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
+ *   - HIP Graph decode replay: rope_apply_ind, kv_cache_write_paged_ind, gqa_attention_paged_ind and
+ *       gqa_attention_paged_splitk_ind (plus the ink2_*_ind kernels of inkling2_ops.hip) read the
+ *       decoded token's position / KV rows / slot from a device-resident uint32_t d_step_args[4]
+ *       (DecodeStepArgs, engine/hip_graph_cache.h) instead of launch scalars, so one captured launch
+ *       sequence stays valid at every position.
  *
  * Compiled offline to HSACO:
  *   scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Iengine/kernels \
@@ -246,14 +251,14 @@ __device__ __forceinline__ void rope_apply_pair(float   *vec,
 	vec[base + idx1] = x0 * s + x1 * c;
 }
 
-extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
-				      uint32_t n_tokens,
-				      uint32_t n_heads,
-				      uint32_t head_dim,
-				      uint32_t rotary_dim,
-				      uint32_t pos,
-				      float    rope_theta,
-				      uint32_t rope_neox)
+__device__ __forceinline__ void rope_apply_impl(float   *vec,
+						uint32_t n_tokens,
+						uint32_t n_heads,
+						uint32_t head_dim,
+						uint32_t rotary_dim,
+						uint32_t pos,
+						float    rope_theta,
+						uint32_t rope_neox)
 {
 	const uint32_t gid    = blockIdx.x * blockDim.x + threadIdx.x;
 	const uint32_t half_r = rotary_dim >> 1;
@@ -267,6 +272,33 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
 	const uint32_t h  = th % n_heads;
 
 	rope_apply_pair(vec, t, h, i, pos + t, n_heads, head_dim, rotary_dim, rope_theta, rope_neox);
+}
+
+extern "C" __global__ __launch_bounds__(256) void rope_apply(float   *vec,
+				      uint32_t n_tokens,
+				      uint32_t n_heads,
+				      uint32_t head_dim,
+				      uint32_t rotary_dim,
+				      uint32_t pos,
+				      float    rope_theta,
+				      uint32_t rope_neox)
+{
+	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, pos, rope_theta, rope_neox);
+}
+
+/* rope_apply_ind: rope_apply for a HIP Graph decode replay. The position is read from
+ * d_step_args[DECODE_STEP_ARG_POS] (device-resident DecodeStepArgs) instead of a launch scalar. */
+extern "C" __global__ __launch_bounds__(256) void rope_apply_ind(float          *vec,
+					  const uint32_t *d_step_args,
+					  uint32_t        n_tokens,
+					  uint32_t        n_heads,
+					  uint32_t        head_dim,
+					  uint32_t        rotary_dim,
+					  float           rope_theta,
+					  uint32_t        rope_neox)
+{
+	rope_apply_impl(vec, n_tokens, n_heads, head_dim, rotary_dim, d_step_args[DECODE_STEP_ARG_POS],
+			rope_theta, rope_neox);
 }
 
 extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float          *vec,
@@ -451,7 +483,7 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention(const float    *
 /* 5b. Stage 2b.4 Paged KV Write, Paged GQA & Adaptive Split-K FlashDecoding  */
 /* -------------------------------------------------------------------------- */
 
-extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged(
+__device__ __forceinline__ void kv_cache_write_paged_impl(
 	const float    *k_in,
 	const float    *v_in,
 	uint8_t        *k_pool,
@@ -534,6 +566,58 @@ extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged(
 			       static_cast<uint64_t>(d) * 2ull;
 	write_u16_le(k_pool + k_dst, f32_to_f16_bits(k_in[gid]));
 	write_u16_le(v_pool + v_dst, f32_to_f16_bits(v_in[gid]));
+}
+
+extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged(
+	const float    *k_in,
+	const float    *v_in,
+	uint8_t        *k_pool,
+	uint8_t        *v_pool,
+	const uint32_t *block_tables,
+	const uint32_t *slot_ids,
+	const uint32_t *positions,
+	uint32_t        n_tokens,
+	uint32_t        n_kv_heads,
+	uint32_t        head_dim,
+	uint32_t        slot_id,
+	uint32_t        pos_base,
+	uint32_t        max_blocks_per_slot,
+	uint32_t        kv_type_k,
+	uint32_t        kv_type_v,
+	uint32_t        k_row_bytes,
+	uint32_t        v_row_bytes,
+	uint32_t        is_batched,
+	uint32_t        use_group32)
+{
+	kv_cache_write_paged_impl(k_in, v_in, k_pool, v_pool, block_tables, slot_ids, positions, n_tokens,
+				  n_kv_heads, head_dim, slot_id, pos_base, max_blocks_per_slot, kv_type_k,
+				  kv_type_v, k_row_bytes, v_row_bytes, is_batched, use_group32);
+}
+
+/* kv_cache_write_paged_ind: kv_cache_write_paged for a HIP Graph decode replay. The slot and the first
+ * position come from d_step_args[DECODE_STEP_ARG_SLOT / DECODE_STEP_ARG_POS]; token t of the chunk lands
+ * at position pos + t of that slot (single sequence, never batched). */
+extern "C" __global__ __launch_bounds__(256) void kv_cache_write_paged_ind(
+	const float    *k_in,
+	const float    *v_in,
+	uint8_t        *k_pool,
+	uint8_t        *v_pool,
+	const uint32_t *block_tables,
+	const uint32_t *d_step_args,
+	uint32_t        n_tokens,
+	uint32_t        n_kv_heads,
+	uint32_t        head_dim,
+	uint32_t        max_blocks_per_slot,
+	uint32_t        kv_type_k,
+	uint32_t        kv_type_v,
+	uint32_t        k_row_bytes,
+	uint32_t        v_row_bytes,
+	uint32_t        use_group32)
+{
+	kv_cache_write_paged_impl(k_in, v_in, k_pool, v_pool, block_tables, nullptr, nullptr, n_tokens,
+				  n_kv_heads, head_dim, d_step_args[DECODE_STEP_ARG_SLOT],
+				  d_step_args[DECODE_STEP_ARG_POS], max_blocks_per_slot, kv_type_k, kv_type_v,
+				  k_row_bytes, v_row_bytes, 0u, use_group32);
 }
 
 /* Shared block-range online-softmax core across 4 Wave32 warps (blockDim.x == 128).
@@ -640,6 +724,67 @@ __device__ __forceinline__ void gqa_paged_block_range(const float    *qh,
 	l_global_out = l_global;
 }
 
+/* One (head h, item t) of paged GQA attention over the first seq_len cached rows of slot sid. sh_o is the
+ * 4 * head_dim float LDS partial buffer; sh_m / sh_l hold 4 floats each. Shared by the launch-scalar kernel and
+ * the DecodeStepArgs (_ind) kernel. */
+__device__ __forceinline__ void gqa_attention_paged_head(const float    *q,
+							 const uint8_t  *k_pool,
+							 const uint8_t  *v_pool,
+							 const uint32_t *block_tables,
+							 const float    *gate,
+							 float          *out,
+							 float          *sh_o,
+							 float          *sh_m,
+							 float          *sh_l,
+							 uint32_t        h,
+							 uint32_t        t,
+							 uint32_t        sid,
+							 uint32_t        seq_len,
+							 uint32_t        n_heads,
+							 uint32_t        n_kv_heads,
+							 uint32_t        head_dim,
+							 uint32_t        max_blocks_per_slot,
+							 uint32_t        kv_type_k,
+							 uint32_t        kv_type_v,
+							 uint32_t        k_row_bytes,
+							 uint32_t        v_row_bytes,
+							 uint32_t        has_output_gate,
+							 float           scale)
+{
+	const uint32_t tid        = threadIdx.x;
+	const uint32_t tg_size    = blockDim.x;
+	const uint32_t n_warps    = tg_size >> 5;
+	const uint32_t gqa_ratio  = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+	const uint32_t kvh        = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+	const uint32_t total_blks = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
+
+	const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+				 static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
+	const uint32_t *slot_bt = block_tables +
+				  static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot);
+
+	bool  have_m   = false;
+	float m_global = -INFINITY;
+	float l_global = 0.0f;
+	float sg_scale[4];
+
+	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
+			      kvh, n_kv_heads, head_dim, seq_len, 0u, total_blks,
+			      kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale,
+			      have_m, m_global, l_global, sg_scale);
+
+	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	for (uint32_t i = tid; i < head_dim; i += tg_size) {
+		float acc = 0.0f;
+		for (uint32_t k = 0u; k < n_warps; k++)
+			acc = fmaf(sh_o[k * head_dim + i], sg_scale[k], acc);
+		float val = acc * inv_l;
+		if (has_output_gate != 0u)
+			val *= sigmoid_f32(gate[q_base + i]);
+		out[q_base + i] = val;
+	}
+}
+
 extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	const float    *q,
 	const uint8_t  *k_pool,
@@ -673,19 +818,107 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	__shared__ float sh_m[4];
 	__shared__ float sh_l[4];
 
-	const uint32_t tid        = threadIdx.x;
-	const uint32_t tg_size    = blockDim.x;
-	const uint32_t n_warps    = tg_size >> 5;
-	const uint32_t gqa_ratio  = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
-	const uint32_t kvh        = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
-	const uint32_t sid        = (is_batched != 0u) ? slot_ids[t] : slot_id;
-	const uint32_t seq_len    = (is_batched != 0u) ? (positions[t] + 1u) : (pos_base + t + 1u);
-	const uint32_t total_blks = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
+	const uint32_t sid     = (is_batched != 0u) ? slot_ids[t] : slot_id;
+	const uint32_t seq_len = (is_batched != 0u) ? (positions[t] + 1u) : (pos_base + t + 1u);
 
-	const uint64_t q_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
-				 static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
-	const uint32_t *slot_bt = block_tables +
-				  static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot);
+	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t, sid,
+				 seq_len, n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k,
+				 kv_type_v, k_row_bytes, v_row_bytes, has_output_gate, scale);
+}
+
+/* gqa_attention_paged_ind: gqa_attention_paged for a HIP Graph decode replay (single sequence). The slot and
+ * the visible KV rows come from d_step_args[DECODE_STEP_ARG_SLOT / DECODE_STEP_ARG_N_KV]; item t attends to
+ * n_kv + t rows. Same grid, block and dynamic LDS (4 * head_dim floats). */
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_ind(
+	const float    *q,
+	const uint8_t  *k_pool,
+	const uint8_t  *v_pool,
+	const uint32_t *block_tables,
+	const float    *gate,
+	float          *out,
+	const uint32_t *d_step_args,
+	uint32_t        n_items,
+	uint32_t        n_heads,
+	uint32_t        n_kv_heads,
+	uint32_t        head_dim,
+	uint32_t        max_blocks_per_slot,
+	uint32_t        kv_type_k,
+	uint32_t        kv_type_v,
+	uint32_t        k_row_bytes,
+	uint32_t        v_row_bytes,
+	uint32_t        has_output_gate,
+	float           scale)
+{
+	const uint32_t h = blockIdx.x;
+	const uint32_t t = blockIdx.y;
+	if (h >= n_heads || t >= n_items)
+		return;
+
+	extern __shared__ float sh_o[];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
+
+	gqa_attention_paged_head(q, k_pool, v_pool, block_tables, gate, out, sh_o, sh_m, sh_l, h, t,
+				 d_step_args[DECODE_STEP_ARG_SLOT], d_step_args[DECODE_STEP_ARG_N_KV] + t,
+				 n_heads, n_kv_heads, head_dim, max_blocks_per_slot, kv_type_k, kv_type_v,
+				 k_row_bytes, v_row_bytes, has_output_gate, scale);
+}
+
+/* One (head h, item t, split) partial of paged split-K attention over the first seq_len cached rows of slot sid;
+ * writes the normalized partial output and its (m, l) pair for gqa_splitk_reduce. sh_o / sh_m / sh_l as in
+ * gqa_attention_paged_head. Shared by the launch-scalar kernel and the DecodeStepArgs (_ind) kernel. */
+__device__ __forceinline__ void gqa_attention_paged_splitk_head(const float    *q,
+								const uint8_t  *k_pool,
+								const uint8_t  *v_pool,
+								const uint32_t *block_tables,
+								float          *splitk_o,
+								float          *splitk_ml,
+								float          *sh_o,
+								float          *sh_m,
+								float          *sh_l,
+								uint32_t        h,
+								uint32_t        t,
+								uint32_t        split,
+								uint32_t        sid,
+								uint32_t        seq_len,
+								uint32_t        n_heads,
+								uint32_t        n_kv_heads,
+								uint32_t        head_dim,
+								uint32_t        max_blocks_per_slot,
+								uint32_t        kv_type_k,
+								uint32_t        kv_type_v,
+								uint32_t        k_row_bytes,
+								uint32_t        v_row_bytes,
+								uint32_t        n_splits,
+								float           scale)
+{
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t n_warps = tg_size >> 5;
+
+	const uint32_t total_blks     = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
+	const uint32_t blks_per_split = (total_blks + n_splits - 1u) / n_splits;
+	const uint32_t b0             = split * blks_per_split;
+	const uint32_t b1             = (b0 + blks_per_split < total_blks) ? (b0 + blks_per_split) : total_blks;
+
+	const uint64_t ml_idx = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+				 static_cast<uint64_t>(h)) * static_cast<uint64_t>(n_splits) +
+				static_cast<uint64_t>(split);
+
+	if (b0 >= total_blks) {
+		if (tid == 0u) {
+			splitk_ml[ml_idx * 2ull]       = -INFINITY;
+			splitk_ml[ml_idx * 2ull + 1ull] = 0.0f;
+		}
+		return;
+	}
+
+	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
+	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
+	const uint64_t q_base    = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
+				    static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
+	const uint32_t *slot_bt  = block_tables +
+				   static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot);
 
 	bool  have_m   = false;
 	float m_global = -INFINITY;
@@ -693,19 +926,22 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged(
 	float sg_scale[4];
 
 	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-			      kvh, n_kv_heads, head_dim, seq_len, 0u, total_blks,
+			      kvh, n_kv_heads, head_dim, seq_len, b0, b1,
 			      kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale,
 			      have_m, m_global, l_global, sg_scale);
 
+	if (tid == 0u) {
+		splitk_ml[ml_idx * 2ull]        = have_m ? m_global : -INFINITY;
+		splitk_ml[ml_idx * 2ull + 1ull] = l_global;
+	}
+
 	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
+	float *o_dst = splitk_o + ml_idx * static_cast<uint64_t>(head_dim);
 	for (uint32_t i = tid; i < head_dim; i += tg_size) {
 		float acc = 0.0f;
 		for (uint32_t k = 0u; k < n_warps; k++)
 			acc = fmaf(sh_o[k * head_dim + i], sg_scale[k], acc);
-		float val = acc * inv_l;
-		if (has_output_gate != 0u)
-			val *= sigmoid_f32(gate[q_base + i]);
-		out[q_base + i] = val;
+		o_dst[i] = acc * inv_l;
 	}
 }
 
@@ -739,63 +975,58 @@ extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk(
 	if (h >= n_heads || t >= n_items || n_splits == 0u || n_splits > 32u || split >= n_splits)
 		return;
 
-	const uint32_t tid     = threadIdx.x;
-	const uint32_t tg_size = blockDim.x;
-	const uint32_t n_warps = tg_size >> 5;
+	extern __shared__ float sh_o[];
+	__shared__ float sh_m[4];
+	__shared__ float sh_l[4];
+
 	const uint32_t sid     = (is_batched != 0u) ? slot_ids[t] : slot_id;
 	const uint32_t seq_len = (is_batched != 0u) ? (positions[t] + 1u) : (pos_base + t + 1u);
 
-	const uint32_t total_blks     = (seq_len + KV_BLOCK_SIZE - 1u) >> KV_BLOCK_SHIFT;
-	const uint32_t blks_per_split = (total_blks + n_splits - 1u) / n_splits;
-	const uint32_t b0             = split * blks_per_split;
-	const uint32_t b1             = (b0 + blks_per_split < total_blks) ? (b0 + blks_per_split) : total_blks;
+	gqa_attention_paged_splitk_head(q, k_pool, v_pool, block_tables, splitk_o, splitk_ml, sh_o, sh_m, sh_l,
+					h, t, split, sid, seq_len, n_heads, n_kv_heads, head_dim,
+					max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
+					n_splits, scale);
+}
 
-	const uint64_t ml_idx = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
-				 static_cast<uint64_t>(h)) * static_cast<uint64_t>(n_splits) +
-				static_cast<uint64_t>(split);
-
-	if (b0 >= total_blks) {
-		if (tid == 0u) {
-			splitk_ml[ml_idx * 2ull]       = -INFINITY;
-			splitk_ml[ml_idx * 2ull + 1ull] = 0.0f;
-		}
+/* gqa_attention_paged_splitk_ind: gqa_attention_paged_splitk for a HIP Graph decode replay (single sequence).
+ * The slot and the visible KV rows come from d_step_args[DECODE_STEP_ARG_SLOT / DECODE_STEP_ARG_N_KV]; the
+ * split count is fixed by the recording (it sets the grid), splits past the last block write an empty
+ * (m = -inf, l = 0) pair that gqa_splitk_reduce skips. Same block and dynamic LDS (4 * head_dim floats). */
+extern "C" __global__ __launch_bounds__(128) void gqa_attention_paged_splitk_ind(
+	const float    *q,
+	const uint8_t  *k_pool,
+	const uint8_t  *v_pool,
+	const uint32_t *block_tables,
+	float          *splitk_o,
+	float          *splitk_ml,
+	const uint32_t *d_step_args,
+	uint32_t        n_items,
+	uint32_t        n_heads,
+	uint32_t        n_kv_heads,
+	uint32_t        head_dim,
+	uint32_t        max_blocks_per_slot,
+	uint32_t        kv_type_k,
+	uint32_t        kv_type_v,
+	uint32_t        k_row_bytes,
+	uint32_t        v_row_bytes,
+	uint32_t        n_splits,
+	float           scale)
+{
+	const uint32_t h     = blockIdx.x;
+	const uint32_t t     = blockIdx.y;
+	const uint32_t split = blockIdx.z;
+	if (h >= n_heads || t >= n_items || n_splits == 0u || n_splits > 32u || split >= n_splits)
 		return;
-	}
 
 	extern __shared__ float sh_o[];
 	__shared__ float sh_m[4];
 	__shared__ float sh_l[4];
 
-	const uint32_t gqa_ratio = (n_kv_heads > 0u) ? (n_heads / n_kv_heads) : 1u;
-	const uint32_t kvh       = (gqa_ratio > 0u) ? (h / gqa_ratio) : 0u;
-	const uint64_t q_base    = (static_cast<uint64_t>(t) * static_cast<uint64_t>(n_heads) +
-				    static_cast<uint64_t>(h)) * static_cast<uint64_t>(head_dim);
-	const uint32_t *slot_bt  = block_tables +
-				   static_cast<uint64_t>(sid) * static_cast<uint64_t>(max_blocks_per_slot);
-
-	bool  have_m   = false;
-	float m_global = -INFINITY;
-	float l_global = 0.0f;
-	float sg_scale[4];
-
-	gqa_paged_block_range(q + q_base, k_pool, v_pool, slot_bt, sh_o, sh_m, sh_l,
-			      kvh, n_kv_heads, head_dim, seq_len, b0, b1,
-			      kv_type_k, kv_type_v, k_row_bytes, v_row_bytes, scale,
-			      have_m, m_global, l_global, sg_scale);
-
-	if (tid == 0u) {
-		splitk_ml[ml_idx * 2ull]        = have_m ? m_global : -INFINITY;
-		splitk_ml[ml_idx * 2ull + 1ull] = l_global;
-	}
-
-	const float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
-	float *o_dst = splitk_o + ml_idx * static_cast<uint64_t>(head_dim);
-	for (uint32_t i = tid; i < head_dim; i += tg_size) {
-		float acc = 0.0f;
-		for (uint32_t k = 0u; k < n_warps; k++)
-			acc = fmaf(sh_o[k * head_dim + i], sg_scale[k], acc);
-		o_dst[i] = acc * inv_l;
-	}
+	gqa_attention_paged_splitk_head(q, k_pool, v_pool, block_tables, splitk_o, splitk_ml, sh_o, sh_m, sh_l,
+					h, t, split, d_step_args[DECODE_STEP_ARG_SLOT],
+					d_step_args[DECODE_STEP_ARG_N_KV] + t, n_heads, n_kv_heads, head_dim,
+					max_blocks_per_slot, kv_type_k, kv_type_v, k_row_bytes, v_row_bytes,
+					n_splits, scale);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(

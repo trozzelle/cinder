@@ -81,6 +81,7 @@ void print_usage(const char *prog)
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
+		"  --no-hip-graph              Disable HIP Graph decode capture on R9700 (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");

@@ -791,6 +791,7 @@ std::unique_ptr<ComputeBackend> DualGpuEngine::make_backend(GpuChoice choice, st
 				     std::to_string(rc) + ")");
 		return nullptr;
 	}
+	b->set_hip_graph_enabled(opts_.enable_hip_graph);
 	return b;
 }
 

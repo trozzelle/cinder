@@ -21,6 +21,7 @@
  */
 
 #include "backend.h"
+#include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "inkling2_model.h"
 #include "moe_grouping.h"
@@ -89,6 +90,9 @@ struct HipApi {
 	hipError_t (*hipEventDestroy)(hipEvent_t) = nullptr;
 	hipError_t (*hipEventRecord)(hipEvent_t, hipStream_t) = nullptr;
 	hipError_t (*hipEventSynchronize)(hipEvent_t) = nullptr;
+
+	/* Optional (an older runtime may lack them): HIP Graph capture and replay. */
+	HipGraphApi graph;
 };
 
 template <typename FnPtr>
@@ -331,6 +335,7 @@ public:
 			(void)bind_thread();
 			if (stream_ && sync_ev_)
 				(void)sync();
+			invalidate_graphs();
 			/* Handlers release their device tables in reset(); those live in registry_pool_, which goes last. */
 			quant_registry_.reset();
 			free_pool(wire_pool_);
@@ -432,6 +437,7 @@ public:
 			device_name_ = name;
 		else
 			device_name_ = "AMD Radeon AI PRO R9700 (gfx1201)";
+		api.graph = load_hip_graph_api(dl);
 		api_ = api;
 		hip_alloc_fns_.host_malloc             = api_.hipHostMalloc;
 		hip_alloc_fns_.host_get_device_pointer = api_.hipHostGetDevicePointer;
@@ -492,6 +498,18 @@ public:
 		dummy_buf_ = alloc_zero(persist_pool_, 16u);
 		if (!dummy_buf_)
 			return -ENOMEM;
+
+		/*
+		 * HIP Graph decode capture is optional: a runtime or HSACO without it, or a failed buffer, just
+		 * leaves decode eager. The DecodeStepArgs buffer stays the last allocation of creation.
+		 */
+		if (!hip_graph_disabled_by_env() && api_.graph.available() && resolve_graph_kernels()) {
+			d_step_args_ = alloc_zero(persist_pool_, kDecodeStepArgsBufferBytes);
+			if (d_step_args_) {
+				graph_cache_.init(api_.graph);
+				graph_ready_ = true;
+			}
+		}
 		return 0;
 	}
 
@@ -503,12 +521,27 @@ public:
 	{
 		if (path == MatmulPath::Mpp)
 			return -ENOTSUP;
+		invalidate_graphs(); /* captured launches froze the kernel family */
 		matmul_path_ = path;
 		return 0;
 	}
 	MatmulPath active_matmul_path() const override
 	{
 		return (matmul_path_ == MatmulPath::Auto) ? MatmulPath::Wmma : matmul_path_;
+	}
+
+	/*
+	 * HIP Graph decode capture for this backend only (EngineOptions::enable_hip_graph); CINDER_NO_HIP_GRAPH=1 when
+	 * the backend was created takes it away for good. Switching it off destroys every recorded graph and keeps
+	 * decode on the eager launches.
+	 */
+	void set_hip_graph_enabled(bool enabled) override
+	{
+		if (enabled == graph_requested_)
+			return;
+		graph_requested_ = enabled;
+		if (!enabled)
+			invalidate_graphs();
 	}
 
 	const struct cinder_metal_hip_fns *hip_alloc_fns() const override
@@ -671,6 +704,7 @@ public:
 
 	void reset_slot(uint32_t slot_id) override
 	{
+		invalidate_graphs();
 		if (experts_only_ || slot_id >= slots_.size() || !slots_[slot_id] || conv_bytes_ == 0u)
 			return;
 		(void)bind_thread();
@@ -679,6 +713,7 @@ public:
 
 	void reset_state() override
 	{
+		invalidate_graphs();
 		for (uint32_t s = 0u; s < slots_.size(); s++)
 			reset_slot(s);
 	}
@@ -756,7 +791,9 @@ public:
 		/* The pass overwrites the scratch a pending expert-split visit still reads. */
 		clear_split_state();
 		HipDepthCursor cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
-		rc = run_visit_range(slot_id, pos, n_tokens, 0u, v_start, v_end, cur);
+		rc = graph_decode_eligible(n_tokens)
+			     ? run_visit_range_graphed(slot_id, pos, v_start, v_end, cur)
+			     : run_visit_range(slot_id, pos, n_tokens, 0u, v_start, v_end, cur);
 		if (rc != 0)
 			return rc;
 		n_hidden_        = n_tokens;
@@ -789,10 +826,12 @@ public:
 		/* The pass overwrites the scratch a pending expert-split visit still reads. */
 		clear_split_state();
 		HipDepthCursor end_cur{};
-		/* One single-token pass per item over its own scratch row. */
+		/* One single-token pass per item over its own scratch row; a single item replays as a graph. */
 		for (uint32_t i = 0u; i < n_items; i++) {
 			HipDepthCursor row_cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
-			rc = run_visit_range(items[i].slot_id, items[i].pos, 1u, i, v_start, v_end, row_cur);
+			rc = (n_items == 1u && graph_decode_eligible(1u))
+				     ? run_visit_range_graphed(items[i].slot_id, items[i].pos, v_start, v_end, row_cur)
+				     : run_visit_range(items[i].slot_id, items[i].pos, 1u, i, v_start, v_end, row_cur);
 			if (rc != 0)
 				return rc;
 			end_cur = row_cur;
@@ -1378,6 +1417,7 @@ public:
 		stream_dirty_      = false;
 		token_ids_pending_ = false;
 		moe_wts_pending_   = false;
+		step_args_pending_ = false;
 		return 0;
 	}
 
@@ -1540,6 +1580,118 @@ private:
 		return launch_kernel(fn, gx, gy, 1u, bx, 1u, 1u, 0u, params);
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* HIP Graph decode capture                                           */
+	/* ------------------------------------------------------------------ */
+
+	/*
+	 * A single-token decode step replays as one graph: every kernel in it is a static launch, and the
+	 * two position-dependent ones (fused Q / K / R / V commit, attention) read DecodeStepArgs.
+	 */
+	bool graph_decode_eligible(uint32_t n_tokens) const { return graph_ready_ && graph_requested_ && n_tokens == 1u; }
+
+	/*
+	 * A depth cursor as one word (block counts stay far below 256): the start shape of a graph key and
+	 * the end state a replay restores.
+	 */
+	static uint32_t pack_depth_cursor(const HipDepthCursor &c)
+	{
+		return (c.nb & 0xFFu) | ((c.n_bank & 0xFFu) << 8) | (c.has_prelude_x ? (1u << 16) : 0u) |
+		       (c.has_bank ? (1u << 17) : 0u);
+	}
+
+	static HipDepthCursor unpack_depth_cursor(uint64_t word)
+	{
+		HipDepthCursor c{};
+		c.nb            = static_cast<uint32_t>(word & 0xFFu);
+		c.n_bank        = static_cast<uint32_t>((word >> 8) & 0xFFu);
+		c.has_prelude_x = ((word >> 16) & 1u) != 0u;
+		c.has_bank      = ((word >> 17) & 1u) != 0u;
+		return c;
+	}
+
+	/* Uploads the step's DecodeStepArgs: an ordinary async copy, never part of a recording. */
+	int upload_step_args(uint32_t pos, uint32_t slot_id)
+	{
+		if (step_args_pending_) {
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		h_step_args_ = DecodeStepArgs{pos, pos + 1u, slot_id, 0u};
+		int rc = memcpy_async(d_step_args_, &h_step_args_, sizeof(h_step_args_), kHipMemcpyHostToDevice);
+		if (rc != 0)
+			return rc;
+		step_args_pending_ = true;
+		return 0;
+	}
+
+	/*
+	 * One single-token decode step of a visit range through the graph cache: DecodeStepArgs go to the
+	 * device first, then the whole forward replays as one graph, recorded by the first step with this
+	 * key. Without a usable graph the cache runs the same indirect kernels eagerly. `cur` is the depth
+	 * cursor before the range on entry and after it on return; a replay restores the end state the
+	 * recording left.
+	 */
+	int run_visit_range_graphed(uint32_t slot, uint32_t pos, uint32_t v_start, uint32_t v_end,
+				    HipDepthCursor &cur)
+	{
+		int rc = upload_step_args(pos, slot);
+		if (rc != 0)
+			return rc;
+
+		HipGraphKey key{};
+		key.v_start     = v_start;
+		key.v_end       = v_end;
+		key.slot_id     = slot;
+		key.matmul_path = static_cast<uint32_t>(active_matmul_path());
+		key.kv_gen      = graph_gen_;
+		key.shape       = pack_depth_cursor(cur);
+
+		/* A recording starts from an idle stream. */
+		if (stream_dirty_ && graph_cache_.needs_capture(key)) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+
+		uint64_t end_state = 0u;
+		struct Step {
+			Inkling2HipBackend   *self;
+			uint32_t              slot;
+			uint32_t              pos;
+			uint32_t              v_start;
+			uint32_t              v_end;
+			const HipDepthCursor *start;
+			uint64_t             *end_state;
+		} step{this, slot, pos, v_start, v_end, &cur, &end_state};
+		rc = graph_cache_.run_or_capture(key, stream_, [&step]() {
+			HipDepthCursor c = *step.start; /* a retry restarts from the same cursor */
+			const int      r = step.self->run_visit_range(step.slot, step.pos, 1u, 0u, step.v_start,
+								      step.v_end, c, true);
+			if (r == 0)
+				*step.end_state = pack_depth_cursor(c);
+			return r;
+		}, nullptr, &end_state);
+		stream_dirty_ = true; /* a replay leaves work on the stream */
+		if (rc != 0)
+			return rc;
+		cur = unpack_depth_cursor(end_state);
+		return 0;
+	}
+
+	/*
+	 * Destroys every cached graph. A graph freezes buffer and weight pointers, kernel choices and the
+	 * slot / visit range it ran, so it cannot outlive a change to any of them.
+	 */
+	void invalidate_graphs()
+	{
+		graph_gen_++;
+		if (graph_cache_.size() != 0u)
+			(void)sync(); /* a replay in flight may still read what is about to change */
+		graph_cache_.invalidate_all();
+	}
+
 	int get_kernel(const char *name, hipFunction_t &out)
 	{
 		const hipError_t hrc = api_.hipModuleGetFunction(&out, module_, name);
@@ -1636,6 +1788,34 @@ private:
 				return -EINVAL;
 		}
 		return 0;
+	}
+
+	/*
+	 * The indirect decode kernels HIP Graph capture needs. They are optional: an HSACO built without
+	 * them runs decode eagerly, so a missing one is not an error.
+	 */
+	bool resolve_graph_kernels()
+	{
+		struct KernelSpec {
+			const char *name;
+			hipFunction_t Inkling2HipBackend::*slot;
+		};
+		static const KernelSpec kGraphSpecs[] = {
+			{"ink2_qkrv_kv_commit_ind", &Inkling2HipBackend::fn_qkrv_kv_commit_ind_},
+			{"ink2_attention_ind",      &Inkling2HipBackend::fn_attention_ind_},
+		};
+		for (const auto &spec : kGraphSpecs) {
+			hipFunction_t &fn = this->*(spec.slot);
+			if (api_.hipModuleGetFunction(&fn, module_, spec.name) != kHipSuccess || !fn) {
+				std::fprintf(stderr,
+					     "Inkling2HipBackend: HSACO has no '%s'; HIP Graph decode capture disabled\n",
+					     spec.name);
+				for (const auto &cleared : kGraphSpecs)
+					this->*(cleared.slot) = nullptr;
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1992,6 +2172,7 @@ private:
 
 	void clear_model()
 	{
+		invalidate_graphs();
 		model_loaded_ = false;
 		free_pool(weight_pool_);
 		token_embd_ = HipWeight{};
@@ -2018,6 +2199,7 @@ private:
 
 	void clear_state()
 	{
+		invalidate_graphs();
 		free_pool(state_pool_);
 		slots_.clear();
 		vstate_.clear();
@@ -2028,6 +2210,7 @@ private:
 
 	void clear_scratch()
 	{
+		invalidate_graphs();
 		free_pool(scratch_pool_);
 		free_pool(wire_pool_);
 		s_ = HipScratch{};
@@ -2678,14 +2861,14 @@ private:
 	/* ------------------------------------------------------------------ */
 
 	int run_visit_range(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0,
-			    uint32_t v_start, uint32_t v_end, HipDepthCursor &cur)
+			    uint32_t v_start, uint32_t v_end, HipDepthCursor &cur, bool use_step_args = false)
 	{
 		for (uint32_t v = v_start; v < v_end; v++) {
 			bool has_msgs = false;
 			int rc = prepare_visit_boundary(cur, v, n, t0, has_msgs);
 			if (rc != 0)
 				return rc;
-			rc = run_visit(slot, pos, n, t0, v, cur.nb, has_msgs);
+			rc = run_visit(slot, pos, n, t0, v, cur.nb, has_msgs, use_step_args);
 			if (rc != 0)
 				return rc;
 		}
@@ -2715,7 +2898,7 @@ private:
 
 	/* Executes attention, residual update, and pre-MoE depth-mix/norm; leaves FFN input in row t0 of s_.f. */
 	int run_visit_pre_moe(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit,
-			      uint32_t &nb, bool msgs)
+			      uint32_t &nb, bool msgs, bool use_step_args = false)
 	{
 		const Inkling2Params &ik    = cfg_.inkling2;
 		const uint32_t        layer = schedule_[visit].layer;
@@ -2838,7 +3021,26 @@ private:
 
 		/* Q / K / R / V preparation and attention: single-token decode fuses KV ring commit. */
 		float *att = rowp(s_.att, 0u, qd);
-		if (n == 1u) {
+		if (n == 1u && use_step_args) {
+			/* HIP Graph step: the position is read from DecodeStepArgs, so the recording holds at every position. */
+			rc = launch(fn_qkrv_kv_commit_ind_, grid_for(2u * H + 2u * Hkv, 4u), 1u, kAttnBlock,
+				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
+				    static_cast<const float *>(lw.q_clip), static_cast<const float *>(lw.rel_clip),
+				    kcache, vcache, static_cast<const uint32_t *>(d_step_args_), H, Hkv, hd, R,
+				    vs.kv_rows, static_cast<uint32_t>(lw.swa ? 0u : 1u),
+				    ik.log_scale_floor, ik.log_scale_alpha, ik.qk_clip, ik.rel_clip, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch(fn_attention_ind_, 1u, H, kAttnBlock,
+				    static_cast<const float *>(q), static_cast<const float *>(rel),
+				    static_cast<const float *>(sink), static_cast<const float *>(gate),
+				    static_cast<const uint16_t *>(kcache), static_cast<const uint16_t *>(vcache),
+				    static_cast<const float *>(lw.rel_bias), att,
+				    static_cast<const uint32_t *>(d_step_args_), H, Hkv, hd, R,
+				    lw.swa ? ik.sliding_window : 0u, vs.kv_rows, lw.rel_extent);
+			if (rc != 0)
+				return rc;
+		} else if (n == 1u) {
 			const uint64_t slot_off = static_cast<uint64_t>(pos % vs.kv_rows) * kvd;
 			rc = launch(fn_qkrv_kv_commit_, grid_for(2u * H + 2u * Hkv, 4u), 1u, kAttnBlock,
 				    q, rel, static_cast<const float *>(kc), static_cast<const float *>(vc),
@@ -2928,9 +3130,9 @@ private:
 	}
 
 	int run_visit(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit, uint32_t &nb,
-		      bool msgs)
+		      bool msgs, bool use_step_args = false)
 	{
-		int rc = run_visit_pre_moe(slot, pos, n, t0, visit, nb, msgs);
+		int rc = run_visit_pre_moe(slot, pos, n, t0, visit, nb, msgs, use_step_args);
 		if (rc != 0)
 			return rc;
 
@@ -2994,6 +3196,15 @@ private:
 	bool          token_ids_pending_ = false;
 	bool          moe_wts_pending_   = false;
 
+	/* HIP Graph decode capture (hip_graph_cache.h) */
+	HipGraphDecodeCache graph_cache_;
+	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
+	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
+	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
+	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
+	DecodeStepArgs      h_step_args_{};
+	bool                step_args_pending_ = false;   /* the async upload of h_step_args_ is still in flight */
+
 	HipQuantRegistry quant_registry_;
 	const HipQuantOps *extra_ops_   = nullptr; /* optional additional handler, registered before the kernels load */
 	void              *extra_state_ = nullptr;
@@ -3019,6 +3230,8 @@ private:
 	hipFunction_t fn_unpack_f16_     = nullptr;
 	hipFunction_t fn_add_f16_        = nullptr;
 	hipFunction_t fn_add_residual_   = nullptr;
+	hipFunction_t fn_qkrv_kv_commit_ind_ = nullptr;
+	hipFunction_t fn_attention_ind_      = nullptr;
 
 	DevPool persist_pool_;
 	DevPool weight_pool_;
