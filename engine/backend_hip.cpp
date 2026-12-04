@@ -692,6 +692,10 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		/* MLA attention kernels are not available on the R9700 yet: fail before touching device state. */
+		if (cfg.is_deepseek_mla())
+			return -ENOTSUP;
+
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);

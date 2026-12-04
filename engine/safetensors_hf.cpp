@@ -6,6 +6,7 @@
  */
 
 #include "safetensors_hf.h"
+#include "mla_model.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -227,8 +228,16 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 	    ends_with(canon, ".ffn_gate_inp_shexp.weight")) {
 		return cfg.d_model;
 	}
-	if (ends_with(canon, ".attn_output.weight"))
-		return static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
+	if (ends_with(canon, ".attn_q_a.weight") || ends_with(canon, ".attn_kv_a_mqa.weight"))
+		return cfg.d_model;
+	if (ends_with(canon, ".attn_q_b.weight"))
+		return cfg.mla.q_lora_rank;
+	if (ends_with(canon, ".attn_kv_b.weight"))
+		return cfg.mla.kv_lora_rank;
+	if (ends_with(canon, ".attn_output.weight")) {
+		return static_cast<uint64_t>(cfg.n_heads) *
+		       (cfg.is_deepseek_mla() ? cfg.mla.v_head_dim : cfg.head_dim);
+	}
 	if (ends_with(canon, ".ssm_out.weight"))
 		return cfg.ssm_inner_dim;
 	if (ends_with(canon, ".ffn_down.weight"))
@@ -312,6 +321,16 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "self_attn.q_norm.weight") { out_canon = pfx + "attn_q_norm.weight"; return true; }
 	if (sub == "self_attn.k_norm.weight") { out_canon = pfx + "attn_k_norm.weight"; return true; }
 
+	/* DeepSeek-family MLA attention (kv_a_proj_with_mqa emits [kv_lora_rank | rope] rows). */
+	if (sub == "self_attn.q_a_proj.weight")           { out_canon = pfx + "attn_q_a.weight"; return true; }
+	if (sub == "self_attn.q_a_proj.bias")             { out_canon = pfx + "attn_q_a.bias"; return true; }
+	if (sub == "self_attn.q_a_layernorm.weight")      { out_canon = pfx + "attn_q_a_norm.weight"; return true; }
+	if (sub == "self_attn.q_b_proj.weight")           { out_canon = pfx + "attn_q_b.weight"; return true; }
+	if (sub == "self_attn.kv_a_proj_with_mqa.weight") { out_canon = pfx + "attn_kv_a_mqa.weight"; return true; }
+	if (sub == "self_attn.kv_a_proj_with_mqa.bias")   { out_canon = pfx + "attn_kv_a_mqa.bias"; return true; }
+	if (sub == "self_attn.kv_a_layernorm.weight")     { out_canon = pfx + "attn_kv_a_norm.weight"; return true; }
+	if (sub == "self_attn.kv_b_proj.weight")          { out_canon = pfx + "attn_kv_b.weight"; return true; }
+
 	if (sub == "linear_attn.in_proj_qkv.weight")  { out_canon = pfx + "attn_qkv.weight"; return true; }
 	if (sub == "linear_attn.in_proj_qkvz.weight") { out_canon = pfx + "attn_qkvz.weight"; return true; }
 	if (sub == "linear_attn.in_proj_z.weight")    { out_canon = pfx + "attn_gate.weight"; return true; }
@@ -336,6 +355,24 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "mlp.shared_expert.gate_proj.weight"){ out_canon = pfx + "ffn_gate_shexp.weight"; return true; }
 	if (sub == "mlp.shared_expert.up_proj.weight")  { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
 	if (sub == "mlp.shared_expert.down_proj.weight"){ out_canon = pfx + "ffn_down_shexp.weight"; return true; }
+
+	/* DeepSeek-family routed-expert score correction and (ungated) shared experts. */
+	if (sub == "mlp.gate.e_score_correction_bias")      { out_canon = pfx + "exp_probs_b.bias"; return true; }
+	if (sub == "mlp.shared_experts.gate_proj.weight")   { out_canon = pfx + "ffn_gate_shexp.weight"; return true; }
+	if (sub == "mlp.shared_experts.up_proj.weight")     { out_canon = pfx + "ffn_up_shexp.weight"; return true; }
+	if (sub == "mlp.shared_experts.down_proj.weight")   { out_canon = pfx + "ffn_down_shexp.weight"; return true; }
+
+	/*
+	 * DeepSeek-family embedded multi-token-prediction block: layer index n_layers carries the
+	 * usual transformer weights plus the nextn projections. Its embed_tokens / shared_head.head
+	 * duplicate the trunk tensors and are left unmapped.
+	 */
+	if (cfg.is_deepseek_mla() && layer == cfg.n_layers) {
+		if (sub == "enorm.weight")             { out_canon = pfx + "nextn.enorm.weight"; return true; }
+		if (sub == "hnorm.weight")             { out_canon = pfx + "nextn.hnorm.weight"; return true; }
+		if (sub == "eh_proj.weight")           { out_canon = pfx + "nextn.eh_proj.weight"; return true; }
+		if (sub == "shared_head.norm.weight")  { out_canon = pfx + "nextn.shared_head_norm.weight"; return true; }
+	}
 
 	if (starts_with(sub, "mlp.experts.")) {
 		size_t edot = sub.find('.', 12u);
@@ -572,6 +609,8 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 		cfg_.arch = ArchKind::Qwen2;
 	else if (mtype == "llama")
 		cfg_.arch = ArchKind::Llama;
+	else if (mla_hf_model_type_supported(mtype, tc, rt))
+		cfg_.arch = ArchKind::DeepSeekMla;
 	else {
 		set_err(err, "unsupported safetensors model_type: '" + mtype + "'");
 		return -ENOTSUP;
@@ -664,6 +703,12 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 	get_u32_any(tc, rt, "indexer_n_heads", cfg_.indexer_n_heads);
 	get_u32_any(tc, rt, "indexer_head_dim", cfg_.indexer_head_dim);
 	get_u32_any(tc, rt, "indexer_top_k", cfg_.indexer_top_k);
+
+	if (cfg_.arch == ArchKind::DeepSeekMla) {
+		const int mrc = mla_apply_hf_config(tc, rt, cfg_, err);
+		if (mrc != 0)
+			return mrc;
+	}
 
 	if (cfg_.vocab_size == 0u || cfg_.n_layers == 0u || cfg_.d_model == 0u ||
 	    cfg_.n_heads == 0u || cfg_.head_dim == 0u) {

@@ -2,10 +2,12 @@
  * Cinder Stage 2b.1 / 2b.2: engine/gguf.cpp
  *
  * Zero-dependency, mmap-backed single- and multi-shard GGUF v2/v3 reader and
- * ModelConfig parser for Llama, Qwen2, Qwen3, Qwen3.5/3.6 (dense + MoE), and
- * Qwen3.8-Flash-Next (qwen4exp) checkpoints.
+ * ModelConfig parser for Llama, Qwen2, Qwen3, Qwen3.5/3.6 (dense + MoE),
+ * Qwen3.8-Flash-Next (qwen4exp), Inkling 2, and DeepSeek-family MLA (deepseek2)
+ * checkpoints.
  */
 #include "gguf.h"
+#include "mla_model.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -1368,6 +1370,66 @@ static int parse_inkling2_params(const GgufFile &g,
 	return 0;
 }
 
+/*
+ * DeepSeek-family `deepseek2` metadata (MLA ranks and per-head sizes, YaRN, noaux_tc / softmax
+ * routing). The raw keys are gathered here; mla_apply_gguf_meta() owns their interpretation so
+ * the GGUF and HF front ends agree on the resulting ModelConfig.
+ */
+static int parse_deepseek_mla_params(const GgufFile &g,
+				     const std::string &p,
+				     uint32_t first_moe_layer,
+				     ModelConfig &out,
+				     std::string *err)
+{
+	MlaGgufMeta meta;
+	g.get_u32(p + "attention.q_lora_rank", meta.q_lora_rank);
+	g.get_u32(p + "attention.kv_lora_rank", meta.kv_lora_rank);
+	g.get_u32(p + "attention.key_length", meta.key_length);
+	g.get_u32(p + "attention.value_length", meta.value_length);
+	g.get_u32(p + "attention.key_length_mla", meta.key_length_mla);
+	g.get_u32(p + "attention.value_length_mla", meta.value_length_mla);
+	if (!g.get_u32(p + "rope.dimension_count", meta.rope_dim)) {
+		set_err(err, "missing '" + p + "rope.dimension_count'");
+		return -EINVAL;
+	}
+
+	std::string scaling_type;
+	if (g.get_string(p + "rope.scaling.type", scaling_type)) {
+		if (scaling_type == "yarn") {
+			meta.rope_scaling_yarn = true;
+		} else if (!scaling_type.empty() && scaling_type != "none") {
+			set_err(err, "unsupported '" + p + "rope.scaling.type' '" + scaling_type +
+				     "' for MLA (only yarn is implemented)");
+			return -ENOTSUP;
+		}
+	}
+	g.get_f32(p + "rope.scaling.factor", meta.rope_scaling_factor);
+	g.get_u32(p + "rope.scaling.original_context_length", meta.rope_orig_ctx);
+	g.get_f32(p + "rope.scaling.yarn_log_multiplier", meta.yarn_log_mul);
+	g.get_f32(p + "rope.scaling.yarn_beta_fast", meta.yarn_beta_fast);
+	g.get_f32(p + "rope.scaling.yarn_beta_slow", meta.yarn_beta_slow);
+	if (!std::isfinite(meta.rope_scaling_factor) || !std::isfinite(meta.yarn_log_mul) ||
+	    !std::isfinite(meta.yarn_beta_fast) || !std::isfinite(meta.yarn_beta_slow)) {
+		set_err(err, "non-finite YaRN metadata under '" + p + "rope.scaling.*'");
+		return -EINVAL;
+	}
+
+	g.get_u32(p + "leading_dense_block_count", meta.leading_dense_blocks);
+	g.get_u32(p + "expert_shared_count", meta.expert_shared_count);
+	g.get_u32(p + "expert_group_count", meta.expert_group_count);
+	g.get_u32(p + "expert_group_used_count", meta.expert_group_used);
+	g.get_u32(p + "expert_gating_func", meta.expert_gating_func);
+	g.get_f32(p + "expert_weights_scale", meta.expert_weights_scale);
+	g.get_bool(p + "expert_weights_norm", meta.expert_weights_norm);
+	if (!std::isfinite(meta.expert_weights_scale)) {
+		set_err(err, "non-finite '" + p + "expert_weights_scale'");
+		return -EINVAL;
+	}
+	meta.has_router_bias =
+		g.find_tensor("blk." + std::to_string(first_moe_layer) + ".exp_probs_b.bias") != nullptr;
+	return mla_apply_gguf_meta(meta, out, err);
+}
+
 int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 {
 	out = ModelConfig{};
@@ -1396,6 +1458,8 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		out.arch = ArchKind::Qwen4Exp;
 	} else if (out.arch_name == "inkling2_loop") {
 		out.arch = ArchKind::Inkling2Loop;
+	} else if (out.arch_name == "deepseek2") {
+		out.arch = ArchKind::DeepSeekMla;
 	} else {
 		set_err(err, "unsupported general.architecture '" + out.arch_name + "'");
 		return -ENOTSUP;
@@ -1469,32 +1533,38 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 		}
 	}
 
+	/* DeepSeek-family models lead with dense layers: expert shapes live on the first MoE layer. */
+	uint32_t first_moe_layer = 0u;
+	if (out.arch == ArchKind::DeepSeekMla)
+		get_u32(p + "leading_dense_block_count", first_moe_layer);
+	const std::string moe_blk = "blk." + std::to_string(first_moe_layer) + ".";
+
 	/* MoE fields (qwen35moe / qwen4exp) */
 	get_u32(p + "expert_count", out.n_experts);
 	get_u32(p + "expert_used_count", out.n_experts_used);
 
 	if (!get_u32_or_first(p + "expert_feed_forward_length", out.d_ff_expert)) {
-		if (const TensorView *exp_gate = find_tensor("blk.0.ffn_gate_exps.weight");
+		if (const TensorView *exp_gate = find_tensor(moe_blk + "ffn_gate_exps.weight");
 		    exp_gate && exp_gate->ndims >= 2 &&
 		    exp_gate->dims[1] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_expert = static_cast<uint32_t>(exp_gate->dims[1]);
-		} else if (const TensorView *exp_gu = find_tensor("blk.0.ffn_gate_up_exps.weight");
+		} else if (const TensorView *exp_gu = find_tensor(moe_blk + "ffn_gate_up_exps.weight");
 			   exp_gu && exp_gu->ndims >= 2 && (exp_gu->dims[1] % 2u) == 0u &&
 			   (exp_gu->dims[1] / 2u) <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_expert = static_cast<uint32_t>(exp_gu->dims[1] / 2u);
-		} else if (const TensorView *exp_down = find_tensor("blk.0.ffn_down_exps.weight");
+		} else if (const TensorView *exp_down = find_tensor(moe_blk + "ffn_down_exps.weight");
 			   exp_down && exp_down->ndims >= 2 &&
 			   exp_down->dims[0] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_expert = static_cast<uint32_t>(exp_down->dims[0]);
 		}
 	}
 
-	const TensorView *shexp_gate = find_tensor("blk.0.ffn_gate_shexp.weight");
+	const TensorView *shexp_gate = find_tensor(moe_blk + "ffn_gate_shexp.weight");
 	if (!get_u32_or_first(p + "expert_shared_feed_forward_length", out.d_ff_shared)) {
 		if (shexp_gate && shexp_gate->ndims >= 2 &&
 		    shexp_gate->dims[1] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_shared = static_cast<uint32_t>(shexp_gate->dims[1]);
-		} else if (const TensorView *shexp_down = find_tensor("blk.0.ffn_down_shexp.weight");
+		} else if (const TensorView *shexp_down = find_tensor(moe_blk + "ffn_down_shexp.weight");
 			   shexp_down && shexp_down->ndims >= 2 &&
 			   shexp_down->dims[0] <= std::numeric_limits<uint32_t>::max()) {
 			out.d_ff_shared = static_cast<uint32_t>(shexp_down->dims[0]);
@@ -1792,11 +1862,17 @@ int GgufFile::parse_model_config(ModelConfig &out, std::string *err) const
 			return irc;
 	}
 
-	/* Validate core dimensions (Inkling 2 has no RoPE: rotary_dim == 0). */
+	if (out.is_deepseek_mla()) {
+		const int mrc = parse_deepseek_mla_params(*this, p, first_moe_layer, out, err);
+		if (mrc != 0)
+			return mrc;
+	}
+
+	/* Validate core dimensions (Inkling 2 has no RoPE, and NoPE MLA no rotary branch: rotary_dim == 0). */
 	if (out.vocab_size == 0 || out.d_model == 0 ||
 	    (!out.is_moe() && out.d_ff == 0) ||
 	    out.n_heads == 0 || out.n_kv_heads == 0 || out.head_dim == 0 ||
-	    (out.rotary_dim == 0 && !out.is_inkling2()) || out.max_seq_len == 0) {
+	    (out.rotary_dim == 0 && !out.is_inkling2() && !out.is_deepseek_mla()) || out.max_seq_len == 0) {
 		set_err(err, "one or more required model dimensions are zero");
 		return -EINVAL;
 	}
