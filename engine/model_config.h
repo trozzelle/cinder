@@ -3,8 +3,9 @@
  *
  * Plain-data model configuration, GGUF quantization metadata, tensor
  * descriptors, MoE expert-split wire structures, and Qwen3.5/3.6/3.8
- * (qwen35, qwen35moe, qwen4exp) plus Inkling 2 (inkling2_loop)
- * hyperparameters shared across all backends.
+ * (qwen35, qwen35moe, qwen4exp), Inkling 2 (inkling2_loop), and
+ * DeepSeek-family MLA (deepseek2: DeepSeek-V2/V3/R1, GLM-4.7-Flash,
+ * Kimi-K2) hyperparameters shared across all backends.
  */
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
@@ -24,6 +25,7 @@ enum class ArchKind : uint32_t {
 	Qwen35Moe = 4, /* Qwen3.5/3.6-35B-A3B hybrid DeltaNet + FullAttn + MoE */
 	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
 	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
+	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
 };
 
 enum class LayerKind : uint32_t {
@@ -321,6 +323,40 @@ struct Inkling2Params {
 	}
 };
 
+/*
+ * Multi-head Latent Attention (arch == ArchKind::DeepSeekMla).
+ *
+ * Every attention layer caches ONE compressed row per token, [c_kv | k_pe]
+ * (kv_lora_rank + rope_dim() elements), instead of per-head K/V. Per-head keys
+ * and values are recovered through the kv_b projection:
+ *     k_nope[h] = W_UK[h] c_kv   (qk_nope_head_dim)
+ *     v[h]      = W_UV[h] c_kv   (v_head_dim)
+ * The q / k head dimension is qk_nope_head_dim + rope_dim().
+ */
+struct MlaParams {
+	uint32_t q_lora_rank      = 0u;      /* 0: direct Q projection (DeepSeek-V2-Lite) */
+	uint32_t kv_lora_rank     = 0u;
+	uint32_t qk_nope_head_dim = 0u;
+	uint32_t qk_rope_head_dim = 0u;
+	uint32_t v_head_dim       = 0u;
+	bool     mla_use_nope     = false;   /* NoPE: no positional q_pe / k_pe branch at all */
+	bool     rope_interleave  = true;    /* true: pairs (2i, 2i+1); false: NeoX split-half pairs (i, i + rope/2) */
+	float    attn_scale       = 0.0f;    /* final softmax scale: yarn_mscale^2 / sqrt(qk_head_dim()) */
+
+	/* YaRN extension of the RoPE branch (rope_yarn_factor <= 1 keeps plain RoPE). */
+	float    rope_yarn_factor    = 1.0f;
+	uint32_t rope_yarn_orig_ctx  = 0u;
+	float    rope_yarn_beta_fast = 32.0f;
+	float    rope_yarn_beta_slow = 1.0f;
+	float    rope_yarn_mscale    = 1.0f; /* cos/sin magnitude: yarn_mscale(mscale) / yarn_mscale(mscale_all_dim) */
+
+	/* Positional width actually present in q_pe / k_pe (0 when mla_use_nope). */
+	uint32_t rope_dim() const { return mla_use_nope ? 0u : qk_rope_head_dim; }
+	uint32_t qk_head_dim() const { return qk_nope_head_dim + rope_dim(); }
+	/* Elements of one compressed KV row: kv_lora_rank + (mla_use_nope ? 0 : qk_rope_head_dim). */
+	uint32_t kv_row_elems() const { return kv_lora_rank + rope_dim(); }
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -395,11 +431,30 @@ struct ModelConfig {
 	/* Inkling 2 looped transformer (arch == ArchKind::Inkling2Loop) */
 	Inkling2Params inkling2;
 
+	/* DeepSeek-family MLA attention (arch == ArchKind::DeepSeekMla) */
+	MlaParams mla;
+
+	/*
+	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
+	 * activation. n_experts / n_experts_used / d_ff_expert / d_ff_shared /
+	 * has_shared_expert above describe the experts; routed_scaling_factor and
+	 * norm_topk_prob mirror expert_weights_scale / expert_weights_norm.
+	 */
+	uint32_t first_k_dense_replace = 0u;    /* leading trunk layers that use the dense FFN */
+	uint32_t n_group               = 1u;    /* expert groups (1: ungrouped top-k) */
+	uint32_t topk_group            = 1u;    /* groups kept per token */
+	float    routed_scaling_factor = 1.0f;
+	bool     norm_topk_prob        = false;
+	bool     moe_router_sigmoid    = false; /* sigmoid gating (noaux_tc); false: softmax gating */
+	bool     has_router_bias       = false; /* e_score_correction_bias: biases expert selection only */
+	float    swiglu_limit          = 0.0f;  /* > 0: silu(min(gate, L)) * clamp(up, -L, L) in MoE experts */
+
 	bool is_moe() const { return n_experts > 0u; }
 	bool has_mhc() const { return hc_mult > 1u; }
 	bool has_ple() const { return ple_n_heads > 0u && !ple_layers.empty(); }
 	bool has_mtp() const { return n_mtp_layers > 0u; }
 	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
+	bool is_deepseek_mla() const { return arch == ArchKind::DeepSeekMla; }
 	uint32_t mtp_layer_idx() const { return n_layers; }
 	uint32_t residual_dim() const { return d_model * hc_mult; }
 
@@ -416,8 +471,13 @@ struct ModelConfig {
 			return 0u;
 		size_t bytes = 0u;
 		if (layer_kind(layer) == LayerKind::FullAttention) {
-			bytes += 2u * static_cast<size_t>(n_tokens) *
-				 n_kv_heads * head_dim * sizeof(uint16_t);
+			if (is_deepseek_mla()) {
+				/* One latent [c_kv | k_pe] row per token, no V cache. */
+				bytes += static_cast<size_t>(n_tokens) * mla.kv_row_elems() * sizeof(uint16_t);
+			} else {
+				bytes += 2u * static_cast<size_t>(n_tokens) *
+					 n_kv_heads * head_dim * sizeof(uint16_t);
+			}
 			if (qsa_compress_ratio(layer) > 0u && indexer_head_dim > 0u) {
 				bytes += static_cast<size_t>(n_tokens) *
 					 indexer_head_dim * sizeof(float);

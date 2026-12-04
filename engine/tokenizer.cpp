@@ -1155,6 +1155,13 @@ std::string Tokenizer::format_chat_prompt(ArchKind arch,
 		out += "<|end_message|>";
 		return out;
 	}
+	case ArchKind::DeepSeekMla:
+		/*
+		 * DeepSeek-V3, GLM-4.7 and Kimi-K2 ship different chat templates under one
+		 * architecture: callers render the checkpoint's own template, the raw prompt
+		 * is the neutral default.
+		 */
+		break;
 	}
 	return user_prompt;
 }
@@ -1511,6 +1518,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
 	case ArchKind::Inkling2Loop:
 		return ToolCallFormat::Inkling2;
+	case ArchKind::DeepSeekMla: /* tool-call format depends on the checkpoint family; not implemented */
+		return ToolCallFormat::None;
 	}
 	return ToolCallFormat::None;
 }

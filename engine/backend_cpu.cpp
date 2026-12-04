@@ -16,6 +16,7 @@
 #include "backend_state_coordinator.h"
 #include "cpu_parallel.h"
 #include "ggml_dequant.h"
+#include "mla_model.h"
 #include "model_weight_manifest.h"
 #include "quant_format.h"
 
@@ -110,6 +111,21 @@ struct CpuLayerWeights {
 	std::vector<float> attn_k_norm_w;
 	bool               has_output_gate = false;
 
+	/* MLA attention (cfg.arch == DeepSeekMla): replaces the FullAttention projections above */
+	bool               is_mla     = false;
+	bool               mla_q_lora = false;
+	TensorView         mla_q;           /* direct Q: [d_model, n_heads * qk_head_dim] */
+	TensorView         mla_q_a;         /* [d_model, q_lora_rank] */
+	TensorView         mla_q_b;         /* [q_lora_rank, n_heads * qk_head_dim] */
+	TensorView         mla_kv_a;        /* [d_model, kv_lora_rank + rope] */
+	std::vector<float> mla_q_a_norm_w;  /* [q_lora_rank] */
+	std::vector<float> mla_kv_a_norm_w; /* [kv_lora_rank] */
+	std::vector<float> mla_q_bias;
+	std::vector<float> mla_q_a_bias;
+	std::vector<float> mla_kv_a_bias;
+	std::vector<float> mla_w_uk;        /* [n_heads][qk_nope][kv_lora], dequantized at load */
+	std::vector<float> mla_w_uv;        /* [n_heads][v_head][kv_lora], dequantized at load */
+
 	/* QSA indexer weights (when has_qsa) */
 	TensorView         indexer_q_proj; /* [d_model, indexer_n_heads * indexer_head_dim] */
 	TensorView         indexer_k_proj; /* [d_model, indexer_head_dim] */
@@ -134,6 +150,7 @@ struct CpuLayerWeights {
 
 	/* MoE FFN (when is_moe) */
 	TensorView ffn_gate_inp;      /* [d_model, n_experts] */
+	std::vector<float> router_bias; /* [n_experts] noaux_tc score correction; empty when absent */
 	TensorView ffn_gate_exps;     /* [d_model, d_ff_expert, n_experts] */
 	TensorView ffn_up_exps;       /* [d_model, d_ff_expert, n_experts] */
 	TensorView ffn_gate_up_exps;  /* [d_model, 2 * d_ff_expert, n_experts] */
@@ -278,13 +295,18 @@ public:
 			has_mtp_ = true;
 		}
 
+		if (cfg_.is_deepseek_mla())
+			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, mla_inv_freq_);
+
 		{
 			BackendStateGeometry geom{};
 			geom.magic            = kSnapMagicCpu;
 			geom.layer_start      = layer_start_;
 			geom.layer_end        = layer_end_;
 			geom.n_kv_heads       = cfg_.n_kv_heads;
-			geom.head_dim         = cfg_.head_dim;
+			/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
+			geom.head_dim         = cfg_.is_deepseek_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
+			geom.latent_kv        = cfg_.is_deepseek_mla();
 			geom.indexer_head_dim = cfg_.indexer_head_dim;
 			geom.experts_only     = experts_only_;
 			geom.has_mtp          = has_mtp_;
@@ -671,6 +693,22 @@ public:
 		}
 
 		matmul(normed.data(), out_tokens, lm_head_, nullptr, logits_out);
+		return 0;
+	}
+
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!has_head_ || !out_hidden || n_tokens == 0u)
+			return -EINVAL;
+		const uint32_t d       = cfg_.d_model;
+		const uint32_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
+			return -EINVAL;
+
+		if (cfg_.has_mhc())
+			run_hc_mix(hidden_.data(), output_hc_head_, n_tokens, out_hidden, nullptr);
+		else
+			rmsnorm_rows(hidden_.data(), output_norm_w_.data(), out_hidden, n_tokens, d, cfg_.rms_eps);
 		return 0;
 	}
 
@@ -1256,8 +1294,11 @@ public:
 				     n_tokens, d, cfg_.rms_eps);
 		}
 
-		int rc = run_full_attention(mtp_layer_, mtp_state_, x_norm.data(), pos, n_tokens,
-					    block_out.data());
+		int rc = mtp_layer_.is_mla
+				 ? run_mla_attention_contiguous(mtp_layer_, mtp_state_, x_norm.data(), pos, n_tokens,
+								block_out.data())
+				 : run_full_attention(mtp_layer_, mtp_state_, x_norm.data(), pos, n_tokens,
+						      block_out.data());
 		if (rc != 0)
 			return rc;
 
@@ -1537,8 +1578,11 @@ private:
 				     n_tokens, d, cfg_.rms_eps);
 		}
 
-		if (lw.kind == LayerKind::FullAttention)
+		if (lw.kind == LayerKind::FullAttention) {
+			if (lw.is_mla)
+				return run_mla_attention_paged(idx, slot_id, x_norm.data(), pos, n_tokens, block_out.data());
 			return run_full_attention_paged(idx, slot_id, x_norm.data(), pos, n_tokens, block_out.data());
+		}
 		return run_linear_attention(lw, st, x_norm.data(), n_tokens,
 					    block_out.data(), record_history);
 	}
@@ -1580,9 +1624,11 @@ private:
 			auto &st = slot_states_[sid][idx];
 			const float *xi = x_norm.data() + static_cast<size_t>(i) * d;
 			float *oi = block_out.data() + static_cast<size_t>(i) * d;
-			int rc = (lw.kind == LayerKind::FullAttention)
-				? run_full_attention_paged(idx, sid, xi, items[i].pos, 1u, oi)
-				: run_linear_attention(lw, st, xi, 1u, oi, false);
+			int rc = lw.is_mla
+				? run_mla_attention_paged(idx, sid, xi, items[i].pos, 1u, oi)
+				: (lw.kind == LayerKind::FullAttention)
+					? run_full_attention_paged(idx, sid, xi, items[i].pos, 1u, oi)
+					: run_linear_attention(lw, st, xi, 1u, oi, false);
 			if (rc != 0)
 				return rc;
 		}
@@ -1738,6 +1784,7 @@ private:
 		lm_head_    = TensorView{};
 		ple_embd_   = TensorView{};
 		output_norm_w_.clear();
+		mla_inv_freq_.clear();
 		output_hc_head_ = CpuHcBlock{};
 		layers_.clear();
 		paged_kv_layers_.clear();
@@ -2052,6 +2099,12 @@ private:
 			return -EIO;
 		lw.ffn_gate_inp = *router;
 
+		if (m.router_bias) {
+			int rc = load_f32_vec(store, m.router_bias, lw.router_bias);
+			if (rc != 0)
+				return rc;
+		}
+
 		if (m.has_shared_expert) {
 			if (m.shared_fused_gate_up) {
 				const TensorView *sgu = materialize_view(store, m.shared_gate_up);
@@ -2088,8 +2141,11 @@ private:
 				     const LayerWeightManifest &m,
 				     CpuLayerWeights &lw) const
 	{
-		if (m.experts_only)
+		if (m.experts_only) {
+			if (!m.moe.present)
+				return 0; /* a leading dense layer owns no routed experts */
 			return load_moe_from_manifest(store, m.moe, lw);
+		}
 
 		lw.kind     = m.kind;
 		lw.uses_mhc = m.hc_attn.valid;
@@ -2128,7 +2184,10 @@ private:
 			lw.ple_idx = m.ple.ple_layer_idx;
 		}
 
-		if (m.kind == LayerKind::FullAttention) {
+		if (m.mla_attn.present) {
+			if ((rc = load_mla_from_manifest(store, m.mla_attn, lw)) != 0)
+				return rc;
+		} else if (m.kind == LayerKind::FullAttention) {
 			const TensorView *wq = materialize_view(store, m.full_attn.q);
 			const TensorView *wk = materialize_view(store, m.full_attn.k);
 			const TensorView *wv = materialize_view(store, m.full_attn.v);
@@ -2277,10 +2336,15 @@ private:
 	{
 		if (lw.kind == LayerKind::FullAttention) {
 			if (alloc_contiguous_kv) {
-				const size_t kv_elems = static_cast<size_t>(max_seq) *
-							cfg_.n_kv_heads * cfg_.head_dim;
+				const size_t row_stride = lw.is_mla
+								  ? static_cast<size_t>(cfg_.mla.kv_row_elems())
+								  : static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+				const size_t kv_elems = static_cast<size_t>(max_seq) * row_stride;
 				st.k_cache.assign(kv_elems, 0u);
-				st.v_cache.assign(kv_elems, 0u);
+				if (lw.is_mla)
+					st.v_cache.clear(); /* latent cache: no V */
+				else
+					st.v_cache.assign(kv_elems, 0u);
 			} else {
 				st.k_cache.clear();
 				st.v_cache.clear();
@@ -2568,6 +2632,235 @@ private:
 			rmsnorm_vec(mean_k.data(), lw.indexer_k_norm.data(), dst, idx_hd, cfg_.rms_eps);
 			apply_rope_vec(dst, idx_rdim, b * kpool, cfg_.rope_theta, true);
 		}
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* MLA: DeepSeek-family latent attention over a compressed KV cache    */
+	/* ------------------------------------------------------------------ */
+
+	int load_mla_from_manifest(const ModelStore &store,
+				   const MlaAttnWeightManifest &a,
+				   CpuLayerWeights &lw) const
+	{
+		const MlaParams &p = cfg_.mla;
+		const size_t heads = cfg_.n_heads;
+		const size_t nope  = p.qk_nope_head_dim;
+		const size_t dv    = p.v_head_dim;
+		const size_t kvl   = p.kv_lora_rank;
+		int rc = 0;
+
+		lw.is_mla     = true;
+		lw.mla_q_lora = a.has_q_lora;
+		if (a.has_q_lora) {
+			const TensorView *qa = materialize_view(store, a.q_a);
+			const TensorView *qb = materialize_view(store, a.q_b);
+			if (!qa || !qb)
+				return -EIO;
+			lw.mla_q_a = *qa;
+			lw.mla_q_b = *qb;
+			if ((rc = load_f32_vec(store, a.q_a_norm, lw.mla_q_a_norm_w)) != 0)
+				return rc;
+			if (a.q_a_bias && (rc = load_f32_vec(store, a.q_a_bias, lw.mla_q_a_bias)) != 0)
+				return rc;
+		} else {
+			const TensorView *wq = materialize_view(store, a.q);
+			if (!wq)
+				return -EIO;
+			lw.mla_q = *wq;
+			if (a.q_bias && (rc = load_f32_vec(store, a.q_bias, lw.mla_q_bias)) != 0)
+				return rc;
+		}
+
+		const TensorView *kva = materialize_view(store, a.kv_a);
+		const TensorView *wo  = materialize_view(store, a.output);
+		if (!kva || !wo)
+			return -EIO;
+		lw.mla_kv_a    = *kva;
+		lw.attn_output = *wo;
+		if ((rc = load_f32_vec(store, a.kv_a_norm, lw.mla_kv_a_norm_w)) != 0)
+			return rc;
+		if (a.kv_a_bias && (rc = load_f32_vec(store, a.kv_a_bias, lw.mla_kv_a_bias)) != 0)
+			return rc;
+		if (a.output_bias && (rc = load_f32_vec(store, a.output_bias, lw.attn_output_bias)) != 0)
+			return rc;
+
+		/*
+		 * W_UK / W_UV are dequantized once through the format-agnostic loader, so attention
+		 * runs on FP32 whatever quantization the checkpoint used for kv_b.
+		 */
+		lw.mla_w_uk.assign(heads * nope * kvl, 0.0f);
+		lw.mla_w_uv.assign(heads * dv * kvl, 0.0f);
+		std::vector<float> raw;
+		if (!a.split_kv_b) {
+			if ((rc = load_f32_vec(store, a.kv_b, raw)) != 0)
+				return rc;
+			if (raw.size() != heads * (nope + dv) * kvl)
+				return -EINVAL;
+			for (size_t h = 0u; h < heads; h++) {
+				const float *src = raw.data() + h * (nope + dv) * kvl;
+				std::memcpy(lw.mla_w_uk.data() + h * nope * kvl, src, nope * kvl * sizeof(float));
+				std::memcpy(lw.mla_w_uv.data() + h * dv * kvl, src + nope * kvl, dv * kvl * sizeof(float));
+			}
+		} else {
+			/* attn_k_b is [H][kv_lora][nope] (the transpose of W_UK); attn_v_b is [H][v][kv_lora] (W_UV). */
+			if ((rc = load_f32_vec(store, a.k_b, raw)) != 0)
+				return rc;
+			if (raw.size() != heads * kvl * nope)
+				return -EINVAL;
+			for (size_t h = 0u; h < heads; h++)
+				for (size_t j = 0u; j < kvl; j++)
+					for (size_t i = 0u; i < nope; i++)
+						lw.mla_w_uk[(h * nope + i) * kvl + j] = raw[(h * kvl + j) * nope + i];
+			if ((rc = load_f32_vec(store, a.v_b, lw.mla_w_uv)) != 0)
+				return rc;
+			if (lw.mla_w_uv.size() != heads * dv * kvl)
+				return -EINVAL;
+		}
+		return 0;
+	}
+
+	/*
+	 * Per-token MLA projections: the RoPE-rotated queries [n][n_heads * qk_head_dim] and the
+	 * finished compressed cache rows [n][kv_row_elems] = [c_kv | RoPE(k_pe)].
+	 */
+	void mla_project(const CpuLayerWeights &lw,
+			 const float *x_norm,
+			 uint32_t pos,
+			 uint32_t n_tokens,
+			 std::vector<float> &q,
+			 std::vector<float> &rows) const
+	{
+		const MlaParams &p = cfg_.mla;
+		const uint32_t   H   = cfg_.n_heads;
+		const uint32_t   dq  = p.qk_head_dim();
+		const uint32_t   row = p.kv_row_elems();
+
+		q.resize(static_cast<size_t>(n_tokens) * H * dq);
+		if (lw.mla_q_lora) {
+			const uint32_t r = p.q_lora_rank;
+			std::vector<float> ca(static_cast<size_t>(n_tokens) * r);
+			std::vector<float> can(static_cast<size_t>(n_tokens) * r);
+			matmul(x_norm, n_tokens, lw.mla_q_a, &lw.mla_q_a_bias, ca.data());
+			for (uint32_t t = 0u; t < n_tokens; t++)
+				mla_rmsnorm(ca.data() + static_cast<size_t>(t) * r, lw.mla_q_a_norm_w.data(),
+					    can.data() + static_cast<size_t>(t) * r, r, cfg_.rms_eps);
+			matmul(can.data(), n_tokens, lw.mla_q_b, nullptr, q.data());
+		} else {
+			matmul(x_norm, n_tokens, lw.mla_q, &lw.mla_q_bias, q.data());
+		}
+
+		std::vector<float> kv_raw(static_cast<size_t>(n_tokens) * row);
+		matmul(x_norm, n_tokens, lw.mla_kv_a, &lw.mla_kv_a_bias, kv_raw.data());
+
+		rows.resize(static_cast<size_t>(n_tokens) * row);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			mla_rope_q(p, H, pos + t, mla_inv_freq_.data(), q.data() + static_cast<size_t>(t) * H * dq);
+			mla_make_latent_row(p, kv_raw.data() + static_cast<size_t>(t) * row, lw.mla_kv_a_norm_w.data(),
+					    cfg_.rms_eps, pos + t, mla_inv_freq_.data(),
+					    rows.data() + static_cast<size_t>(t) * row);
+		}
+	}
+
+	/*
+	 * Causal attention of n_tokens queries over latent rows [0, pos + n_tokens): the decompressed
+	 * formulation for prefill-sized calls, the absorbed one for decode. Both are the same function.
+	 */
+	void mla_attend(const CpuLayerWeights &lw,
+			const std::vector<float> &q,
+			const std::vector<float> &latent,
+			uint32_t pos,
+			uint32_t n_tokens,
+			std::vector<float> &attn_out) const
+	{
+		attn_out.assign(static_cast<size_t>(n_tokens) * cfg_.n_heads * cfg_.mla.v_head_dim, 0.0f);
+		if (n_tokens >= kMlaDecompressMinTokens) {
+			mla_attention_decompressed_ref(cfg_.mla, cfg_.n_heads, q.data(), latent.data(),
+						       lw.mla_w_uk.data(), lw.mla_w_uv.data(), pos, n_tokens,
+						       attn_out.data());
+		} else {
+			mla_attention_absorbed_ref(cfg_.mla, cfg_.n_heads, q.data(), latent.data(),
+						   lw.mla_w_uk.data(), lw.mla_w_uv.data(), pos, n_tokens,
+						   attn_out.data());
+		}
+	}
+
+	/* MLA over the paged latent pool: one K row per token, in the configured KV cache type. */
+	int run_mla_attention_paged(size_t layer_idx,
+				    uint32_t slot_id,
+				    const float *x_norm,
+				    uint32_t pos,
+				    uint32_t n_tokens,
+				    float *out_proj)
+	{
+		if (!state_coord_.has_paged_kv() || layer_idx >= paged_kv_layers_.size())
+			return -EINVAL;
+		const auto &lw      = layers_[layer_idx];
+		auto       &pk      = paged_kv_layers_[layer_idx];
+		const auto &kv_pool = state_coord_.kv_pool();
+		const auto  kv_tk   = state_coord_.kv_type_k();
+		const size_t k_rb   = state_coord_.k_row_bytes();
+		const uint32_t row  = cfg_.mla.kv_row_elems();
+
+		std::vector<float> q, rows;
+		mla_project(lw, x_norm, pos, n_tokens, q, rows);
+
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const uint32_t cur_pos = pos + t;
+			const uint32_t blk     = cur_pos >> kKvBlockShift;
+			if (!kv_pool.is_block_writable(slot_id, blk))
+				return -EINVAL;
+			const uint32_t phys_blk = kv_pool.lookup_block(slot_id, blk);
+			if (phys_blk == kInvalidKvBlock)
+				return -EINVAL;
+			const uint64_t k_off = kv_pool_row_offset(phys_blk, 0u, cur_pos & (kKvBlockSize - 1u), 1u, k_rb);
+			quantize_kv_row(kv_tk, rows.data() + static_cast<size_t>(t) * row,
+					pk.k_pool.data() + k_off, row);
+		}
+
+		const uint32_t total = pos + n_tokens;
+		std::vector<float> latent(static_cast<size_t>(total) * row, 0.0f);
+		for (uint32_t s = 0u; s < total; s++) {
+			const uint32_t phys_blk = kv_pool.lookup_block(slot_id, s >> kKvBlockShift);
+			if (phys_blk == kInvalidKvBlock)
+				return -EINVAL;
+			const uint64_t k_off = kv_pool_row_offset(phys_blk, 0u, s & (kKvBlockSize - 1u), 1u, k_rb);
+			axpy_kv_row(kv_tk, pk.k_pool.data() + k_off, 1.0f, latent.data() + static_cast<size_t>(s) * row, row);
+		}
+
+		std::vector<float> attn_out;
+		mla_attend(lw, q, latent, pos, n_tokens, attn_out);
+		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, out_proj);
+		return 0;
+	}
+
+	/* MLA over the contiguous FP16 latent cache of the slot-0-only MTP block. */
+	int run_mla_attention_contiguous(const CpuLayerWeights &lw,
+					 CpuLayerState &st,
+					 const float *x_norm,
+					 uint32_t pos,
+					 uint32_t n_tokens,
+					 float *out_proj) const
+	{
+		const uint32_t row   = cfg_.mla.kv_row_elems();
+		const size_t   total = static_cast<size_t>(pos) + n_tokens;
+		if (st.k_cache.size() < total * row)
+			return -EINVAL;
+
+		std::vector<float> q, rows;
+		mla_project(lw, x_norm, pos, n_tokens, q, rows);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			uint16_t *dst = st.k_cache.data() + (static_cast<size_t>(pos) + t) * row;
+			for (uint32_t i = 0u; i < row; i++)
+				dst[i] = f32_to_f16(rows[static_cast<size_t>(t) * row + i]);
+		}
+		std::vector<float> latent(total * row);
+		for (size_t i = 0u; i < latent.size(); i++)
+			latent[i] = f16_to_f32(st.k_cache[i]);
+
+		std::vector<float> attn_out;
+		mla_attend(lw, q, latent, pos, n_tokens, attn_out);
+		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, out_proj);
+		return 0;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -3210,6 +3503,25 @@ private:
 		std::vector<float> logits(static_cast<size_t>(n_tokens) * n_exp);
 		matmul(x_norm, n_tokens, lw.ffn_gate_inp, nullptr, logits.data());
 
+		if (cfg_.is_deepseek_mla()) {
+			/* DeepSeek routing: sigmoid + score-correction bias + group limit (noaux_tc) or V2 softmax. */
+			exp_ids.resize(static_cast<size_t>(n_tokens) * top_k);
+			exp_weights.resize(static_cast<size_t>(n_tokens) * top_k);
+			const float *bias = (lw.router_bias.size() == n_exp) ? lw.router_bias.data() : nullptr;
+			for (uint32_t t = 0; t < n_tokens; t++) {
+				const float *lt = logits.data() + static_cast<size_t>(t) * n_exp;
+				int32_t *ids = exp_ids.data() + static_cast<size_t>(t) * top_k;
+				float *wts = exp_weights.data() + static_cast<size_t>(t) * top_k;
+				if (cfg_.moe_router_sigmoid)
+					mla_route_noaux_tc_cpu(lt, bias, n_exp, top_k, cfg_.n_group, cfg_.topk_group,
+							       cfg_.norm_topk_prob, cfg_.routed_scaling_factor, ids, wts);
+				else
+					mla_route_softmax_cpu(lt, n_exp, top_k, cfg_.n_group, cfg_.topk_group,
+							      cfg_.norm_topk_prob, cfg_.routed_scaling_factor, ids, wts);
+			}
+			return;
+		}
+
 		exp_ids.resize(static_cast<size_t>(n_tokens) * top_k);
 		exp_weights.resize(static_cast<size_t>(n_tokens) * top_k);
 
@@ -3299,7 +3611,8 @@ private:
 				matmul(xt, 1u, wg, nullptr, gate.data());
 				matmul(xt, 1u, wu, nullptr, up.data());
 				for (uint32_t i = 0; i < d_ff_exp; i++)
-					gate[i] = silu_f32(gate[i]) * up[i];
+					gate[i] = (cfg_.swiglu_limit > 0.0f) ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit)
+									     : silu_f32(gate[i]) * up[i];
 				matmul(gate.data(), 1u, wd, nullptr, down.data());
 
 				for (uint32_t i = 0; i < d; i++)
@@ -3324,7 +3637,8 @@ private:
 		matmul(x_norm, n_tokens, lw.ffn_gate_shexp, nullptr, sg.data());
 		matmul(x_norm, n_tokens, lw.ffn_up_shexp,   nullptr, su.data());
 		for (size_t i = 0; i < n_ff; i++)
-			sg[i] = silu_f32(sg[i]) * su[i];
+			sg[i] = (cfg_.swiglu_limit > 0.0f) ? mla_swiglu(sg[i], su[i], cfg_.swiglu_limit)
+							   : silu_f32(sg[i]) * su[i];
 		matmul(sg.data(), n_tokens, lw.ffn_down_shexp, nullptr, sd.data());
 
 		for (uint32_t t = 0; t < n_tokens; t++) {
@@ -3389,6 +3703,7 @@ private:
 	BackendStateCoordinator                  state_coord_;
 	std::vector<std::vector<CpuLayerState>>  slot_states_;
 	std::vector<float>                       hidden_;
+	std::vector<float>                       mla_inv_freq_; /* RoPE pair frequencies of the MLA rotary branch */
 
 	/* PLE shared table & per-slot token history */
 	TensorView                        ple_embd_;

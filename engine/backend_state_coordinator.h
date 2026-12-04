@@ -38,6 +38,7 @@ struct BackendStateGeometry {
 	bool     has_mtp            = false;
 	bool     has_ple            = false;
 	bool     require_4b_align   = false; /* Metal shared-buffer offset alignment check */
+	bool     latent_kv          = false; /* MLA: one latent K row per token in the K pool, no V pool / plane */
 	bool     require_mtl_buffer = false; /* Metal requires info.mtl_buffer != nullptr */
 	std::vector<StateLayerDesc> layers;  /* size == layer_end - layer_start (empty if experts_only) */
 };

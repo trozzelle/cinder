@@ -483,6 +483,20 @@ public:
 					   float *logits_out) = 0;
 
 	/*
+	 * Final normalized hidden states for embeddings: runs the same output RMSNorm (or the mHC / Inkling 2
+	 * depth head plus output norm) as final_norm_and_lm_head() over all n_tokens rows of the backend's
+	 * hidden buffer, but never multiplies by lm_head. Writes [n_tokens, d_model] FP32 to out_hidden
+	 * (host memory) and leaves the layer state untouched. The backend must own the head (load_head), as
+	 * for final_norm_and_lm_head(). Backends without support keep the -ENOTSUP default.
+	 */
+	virtual int extract_last_hidden(uint32_t n_tokens, float *out_hidden)
+	{
+		(void)n_tokens;
+		(void)out_hidden;
+		return -ENOTSUP;
+	}
+
+	/*
 	 * Zero-copy hidden-state transfer against a Stage 2a cinder_metal_buf_t slot.
 	 * Transfers n_tokens * cfg.residual_dim() elements (d_model * hc_mult).
 	 * wire_f32 == false converts FP32 <-> FP16 (2 B/elem); true transfers raw FP32.

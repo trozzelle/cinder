@@ -6,9 +6,10 @@
  * (CpuRefBackend, MetalBackend, HipBackend).
  *
  * Resolves all tensor alias fallbacks, fused-vs-split tensor layouts
- * (mHC down_inject, GDN attn_qkvz / ssm_ba, MoE gate_up_exps / gate_up_shexp),
- * shape/type invariants, and derived layer/MTP metadata in one place without
- * copying or materializing multi-GB weight buffers.
+ * (mHC down_inject, GDN attn_qkvz / ssm_ba, MoE gate_up_exps / gate_up_shexp,
+ * MLA q_a / q_b / kv_a / kv_b), shape/type invariants, and derived layer/MTP
+ * metadata in one place without copying or materializing multi-GB weight
+ * buffers.
  */
 #ifndef CINDER_ENGINE_MODEL_WEIGHT_MANIFEST_H
 #define CINDER_ENGINE_MODEL_WEIGHT_MANIFEST_H
@@ -117,6 +118,7 @@ struct MoeWeightManifest {
 	const TensorView *shared_up            = nullptr;
 	const TensorView *shared_down          = nullptr;
 	const TensorView *shared_gate_inp      = nullptr;
+	const TensorView *router_bias          = nullptr; /* e_score_correction_bias [n_experts] (DeepSeek noaux_tc) */
 };
 
 struct DenseFfnWeightManifest {
@@ -124,6 +126,36 @@ struct DenseFfnWeightManifest {
 	const TensorView *gate = nullptr;
 	const TensorView *up   = nullptr;
 	const TensorView *down = nullptr;
+};
+
+/*
+ * DeepSeek-family Multi-head Latent Attention projections (cfg.arch ==
+ * ArchKind::DeepSeekMla). Queries are either LoRA-factored (q_a -> q_a_norm ->
+ * q_b) or direct (q); keys and values come from the compressed kv_a projection
+ * ([kv_lora_rank | rope] rows) whose first kv_lora_rank outputs are normalised
+ * by kv_a_norm and expanded per head by kv_b ([n_heads * (nope + v)] rows).
+ * Current GGUF checkpoints may ship kv_b already split per head as k_b / v_b
+ * (3D tensors with one slice per head), and mlx-lm checkpoints as embed_q /
+ * unembed_out (the same two layouts under HF names), instead.
+ */
+struct MlaAttnWeightManifest {
+	bool              present      = false;
+	bool              has_q_lora   = false;
+	bool              split_kv_b   = false;   /* k_b + v_b instead of kv_b */
+	const TensorView *q            = nullptr; /* direct Q: [d_model, n_heads * qk_head_dim] */
+	const TensorView *q_a          = nullptr; /* [d_model, q_lora_rank] */
+	const TensorView *q_a_norm     = nullptr; /* [q_lora_rank] */
+	const TensorView *q_b          = nullptr; /* [q_lora_rank, n_heads * qk_head_dim] */
+	const TensorView *kv_a         = nullptr; /* [d_model, kv_lora_rank + rope] */
+	const TensorView *kv_a_norm    = nullptr; /* [kv_lora_rank] */
+	const TensorView *kv_b         = nullptr; /* [kv_lora_rank, n_heads * (nope + v)] */
+	const TensorView *k_b          = nullptr; /* split form: [nope, kv_lora_rank, n_heads] */
+	const TensorView *v_b          = nullptr; /* split form: [kv_lora_rank, v, n_heads] */
+	const TensorView *output       = nullptr; /* [n_heads * v_head_dim, d_model] */
+	const TensorView *q_bias       = nullptr; /* attention_bias checkpoints only: direct q, q_a, kv_a, output */
+	const TensorView *q_a_bias     = nullptr;
+	const TensorView *kv_a_bias    = nullptr;
+	const TensorView *output_bias  = nullptr;
 };
 
 struct LayerWeightManifest {
@@ -137,6 +169,7 @@ struct LayerWeightManifest {
 	PleLayerWeightManifest   ple;
 	FullAttnWeightManifest   full_attn;
 	LinearAttnWeightManifest linear_attn;
+	MlaAttnWeightManifest    mla_attn;
 	MoeWeightManifest        moe;
 	DenseFfnWeightManifest   dense_ffn;
 };
@@ -181,6 +214,7 @@ struct ModelWeightManifest {
 	bool     has_any_moe     = false;
 	bool     has_any_shexp   = false;
 	bool     has_any_qsa     = false;
+	bool     has_any_mla     = false;
 	bool     has_any_ple     = false;
 	uint32_t max_hc_low_rank = 0u;
 	uint32_t min_qsa_kpool   = 0u;
