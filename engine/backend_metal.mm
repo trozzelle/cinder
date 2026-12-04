@@ -20,6 +20,7 @@
 #include "ggml_dequant.h"
 #include "metal_quant_ops.h"
 #include "model_weight_manifest.h"
+#include "mla_model.h"
 #include "quant_format.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
@@ -50,6 +51,22 @@ namespace {
 inline size_t align16(size_t n)
 {
 	return (n + 15u) & ~size_t{15u};
+}
+
+/* Threadgroup bytes of mla_prefill_flash (layout documented in mla_ops.metal). */
+inline size_t mla_flash_tg_bytes(uint32_t dq, uint32_t dv)
+{
+	const size_t dqp = (dq + 7u) & ~size_t{7u};
+	const size_t dvp = (dv + 7u) & ~size_t{7u};
+	const size_t dmax = std::max(dqp, dvp);
+	size_t b = 0u;
+	b += 32u * (dqp + 8u) * 2u;   /* sh_Q: 32 query rows, half */
+	b += 16u * (dmax + 8u) * 2u;  /* sh_KV: one 16-position K / V tile, half */
+	b += 32u * 16u * 4u;          /* sh_S */
+	b += 32u * 16u * 2u;          /* sh_P */
+	b += 4u * 64u * 4u;           /* o_fix: one 8x8 tile per simdgroup */
+	b += 3u * 32u * 4u;           /* sh_m, sh_l, sh_alpha */
+	return align16(b);
 }
 
 inline void release_buf(id<MTLBuffer> &buf)
@@ -303,6 +320,27 @@ struct MetalMhcWeights {
 	bool          valid    = false;
 };
 
+/*
+ * DeepSeek-family Multi-head Latent Attention projections of one layer (cfg.arch == DeepSeekMla).
+ * Every matrix goes through the quantization registry, so any checkpoint format works; kv_b alone
+ * is dequantized once into the FP16 absorbed-weight cache w_kvb [n_heads * (qk_nope + v_head)]
+ * [kv_lora] that both the absorbed decode kernels and the prefill decompression GEMM read.
+ */
+struct MetalMlaWeights {
+	bool          present      = false;
+	bool          has_q_lora   = false;
+	MetalWeight   q;            /* direct Q (q_lora_rank == 0) */
+	MetalWeight   q_a;
+	MetalWeight   q_b;
+	MetalWeight   kv_a;
+	id<MTLBuffer> q_bias       = nil;
+	id<MTLBuffer> q_a_bias     = nil;
+	id<MTLBuffer> kv_a_bias    = nil;
+	id<MTLBuffer> q_a_norm_w   = nil;
+	id<MTLBuffer> kv_a_norm_w  = nil;
+	id<MTLBuffer> w_kvb        = nil;
+};
+
 struct MetalLayerWeights {
 	LayerKind kind = LayerKind::FullAttention;
 
@@ -310,6 +348,9 @@ struct MetalLayerWeights {
 	id<MTLBuffer>   ffn_norm_w  = nil;
 	MetalMhcWeights hc_attn;
 	MetalMhcWeights hc_ffn;
+
+	/* DeepSeek-family MLA attention; its output projection is attn_output below */
+	MetalMlaWeights mla;
 
 	/* FullAttention */
 	MetalWeight   attn_q;
@@ -374,6 +415,9 @@ struct MetalLayerWeights {
 	MetalExpertWeight ffn_up_exps;
 	MetalExpertWeight ffn_gate_up_exps;
 	MetalExpertWeight ffn_down_exps;
+	id<MTLBuffer>     moe_router_bias   = nil; /* e_score_correction_bias [n_experts] (noaux_tc) */
+	id<MTLBuffer>     moe_gate_f16      = nil; /* swiglu_limit layers: FP16 [n_local][d_ff_exp][d_model] */
+	id<MTLBuffer>     moe_up_f16        = nil;
 
 	bool          has_shared_expert  = false;
 	id<MTLBuffer> ffn_gate_inp_shexp = nil;
@@ -556,10 +600,6 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		/* MLA attention kernels are not available on Metal yet: fail before touching device state. */
-		if (cfg.is_deepseek_mla())
-			return -ENOTSUP;
-
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
@@ -604,10 +644,17 @@ public:
 			has_any_shexp_   = manifest.has_any_shexp;
 			has_any_qsa_     = manifest.has_any_qsa;
 			has_any_ple_     = manifest.has_any_ple;
+			has_any_mla_     = manifest.has_any_mla;
 			max_hc_low_rank_ = manifest.max_hc_low_rank;
 			min_qsa_kpool_   = manifest.min_qsa_kpool;
 			max_d_ff_        = manifest.max_d_ff;
 			max_d_ff_shared_ = manifest.max_d_ff_shared;
+
+			if (cfg_.is_deepseek_mla()) {
+				rc = prepare_mla_backend();
+				if (rc != 0)
+					goto fail;
+			}
 
 			if (manifest.has_embed) {
 				rc = upload_matrix_weight(*manifest.token_embd, token_embd_);
@@ -660,7 +707,7 @@ public:
 
 			{
 				const NSUInteger max_tg_mem = [device_ maxThreadgroupMemoryLength];
-				if (has_any_full_) {
+				if (has_any_full_ && !cfg_.is_deepseek_mla()) {
 					const size_t attn_dyn = align16(4u * static_cast<size_t>(cfg_.head_dim) * sizeof(float));
 					size_t attn_static = std::max({
 						static_cast<size_t>([pso_gqa_attn_ staticThreadgroupMemoryLength]),
@@ -704,8 +751,10 @@ public:
 				geom.magic              = kSnapMagicMetal;
 				geom.layer_start        = layer_start_;
 				geom.layer_end          = layer_end_;
-				geom.n_kv_heads         = cfg_.n_kv_heads;
-				geom.head_dim           = cfg_.head_dim;
+				geom.n_kv_heads         = cfg_.is_deepseek_mla() ? 1u : cfg_.n_kv_heads;
+				/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
+				geom.head_dim           = cfg_.is_deepseek_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
+				geom.latent_kv          = cfg_.is_deepseek_mla();
 				geom.indexer_head_dim   = cfg_.indexer_head_dim;
 				geom.experts_only       = experts_only_;
 				geom.has_mtp            = mtp_.loaded;
@@ -1175,6 +1224,11 @@ public:
 				return brc;
 		}
 
+		/* DeepSeek MLA: K / V decompression scratch for a multi-token matrix-core call (grown between calls) */
+		int mrc = ensure_mla_kvb(spec);
+		if (mrc != 0)
+			return mrc;
+
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 			if (cb == nil)
@@ -1449,6 +1503,10 @@ public:
 			}
 		}
 
+		rc = ensure_mla_kvb(spec);
+		if (rc != 0)
+			return rc;
+
 		@autoreleasepool {
 			id<MTLBuffer> shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -1469,8 +1527,7 @@ public:
 
 			/* 3. Router logits + Top-K selection (if MoE layer) */
 			if (lw.is_moe) {
-				encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_inp, nil, moe_logits_buf_);
-				encode_moe_router_topk(enc, n_tokens);
+				encode_moe_route(enc, lw, n_tokens);
 			}
 
 			/* 4. Pack x_norm_buf_ -> shared@in_offset in same command buffer */
@@ -1902,6 +1959,10 @@ public:
 				return rc;
 			std::memcpy([token_ids_buf_ contents], token_ids, ids_bytes);
 		}
+
+		rc = ensure_mla_kvb(SlotBatchSpec::single(0u, pos, n_tokens));
+		if (rc != 0)
+			return rc;
 
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -2396,6 +2457,7 @@ private:
 		quant_reg_.release_pipelines();
 		for (const auto &spec : pso_table())
 			release_pso(this->*(spec.slot));
+		release_mla_pipelines();
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -2796,6 +2858,22 @@ private:
 		release_weight(lw.ffn_gate_shexp);
 		release_weight(lw.ffn_up_shexp);
 		release_weight(lw.ffn_down_shexp);
+
+		release_weight(lw.mla.q);
+		release_weight(lw.mla.q_a);
+		release_weight(lw.mla.q_b);
+		release_weight(lw.mla.kv_a);
+		release_buf(lw.mla.q_bias);
+		release_buf(lw.mla.q_a_bias);
+		release_buf(lw.mla.kv_a_bias);
+		release_buf(lw.mla.q_a_norm_w);
+		release_buf(lw.mla.kv_a_norm_w);
+		release_buf(lw.mla.w_kvb);
+		lw.mla.present    = false;
+		lw.mla.has_q_lora = false;
+		release_buf(lw.moe_router_bias);
+		release_buf(lw.moe_gate_f16);
+		release_buf(lw.moe_up_f16);
 	}
 
 	void release_layer_state(MetalLayerState &st)
@@ -2888,6 +2966,9 @@ private:
 		has_any_shexp_      = false;
 		has_any_qsa_        = false;
 		has_any_ple_        = false;
+		has_any_mla_        = false;
+		mla_flash_ok_       = false;
+		release_buf(mla_inv_freq_buf_);
 		experts_only_       = false;
 		min_qsa_kpool_      = 0u;
 		max_d_ff_           = 0u;
@@ -2927,6 +3008,7 @@ private:
 		release_buf(splitk_o_buf_);
 		release_buf(splitk_ml_buf_);
 		splitk_cap_items_      = 0u;
+		mla_splitk_cap_hs_     = 0u;
 		ple_token_history_slots_.clear();
 		max_seq_len_           = 0u;
 		max_slots_             = 0u;
@@ -2999,6 +3081,14 @@ private:
 		release_buf(mtp_h_norm_buf_);
 		release_buf(mtp_eh_buf_);
 		release_buf(mtp_hidden_buf_);
+		release_buf(mla_q_a_buf_);
+		release_buf(mla_kv_raw_buf_);
+		release_buf(mla_stage_buf_);
+		release_buf(mla_qabs_buf_);
+		release_buf(mla_olat_buf_);
+		release_buf(mla_kvb_buf_);
+		mla_kvb_cap_bytes_  = 0u;
+		mla_absorb_cap_     = 0u;
 		scratch_tokens_     = 0u;
 		qsa_scores_max_blk_ = 0u;
 		qsa_sel_max_blk_    = 0u;
@@ -3064,6 +3154,15 @@ private:
 				if (v_pool_bytes > 0u) {
 					st.v_pool = alloc_zero_buf(v_pool_bytes);
 					if (st.v_pool == nil)
+						return -ENOMEM;
+				}
+			} else if (cfg_.is_deepseek_mla()) {
+				/* Contiguous FP16 latent cache [pos][kv_row_elems] of the slot-0-only MTP block (no V). */
+				const size_t kv_bytes = static_cast<size_t>(max_seq_len) * cfg_.mla.kv_row_elems() * sizeof(uint16_t);
+				st.kv_bytes = kv_bytes;
+				if (kv_bytes > 0u) {
+					st.k_cache = alloc_zero_buf(ns * kv_bytes);
+					if (st.k_cache == nil)
 						return -ENOMEM;
 				}
 			} else {
@@ -3145,6 +3244,160 @@ private:
 		       deltanet_chunk_dims_eligible(cfg_.ssm_key_dim, cfg_.ssm_val_dim);
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* DeepSeek-family MLA: pipelines, geometry limits, RoPE table, scratch */
+	/* ------------------------------------------------------------------ */
+
+	static const std::vector<PsoSpec> &mla_pso_table()
+	{
+		static const std::vector<PsoSpec> kTable = {
+			{"mla_rope_interleaved",  &MetalBackend::pso_mla_rope_},
+			{"mla_kv_commit",         &MetalBackend::pso_mla_commit_},
+			{"mla_absorb_q_proj",     &MetalBackend::pso_mla_absorb_q_},
+			{"mla_absorb_o_proj",     &MetalBackend::pso_mla_absorb_o_},
+			{"mla_decode_splitk_p1",  &MetalBackend::pso_mla_decode_p1_},
+			{"mla_decode_splitk_p2",  &MetalBackend::pso_mla_decode_p2_},
+			{"mla_decompress_kv",     &MetalBackend::pso_mla_decompress_},
+			{"mla_prefill_flash",     &MetalBackend::pso_mla_flash_},
+			{"moe_router_noaux_tc",   &MetalBackend::pso_mla_router_},
+			{"swiglu_limit",          &MetalBackend::pso_swiglu_limit_},
+			{"mla_moe_gate_up_limit", &MetalBackend::pso_mla_moe_limit_},
+		};
+		return kTable;
+	}
+
+	/* The MLA pipelines are only compiled for checkpoints that need them. */
+	int ensure_mla_pipelines()
+	{
+		for (const auto &spec : mla_pso_table()) {
+			if (this->*(spec.slot) != nil)
+				continue;
+			this->*(spec.slot) = make_pso(spec.name);
+			if (this->*(spec.slot) == nil) {
+				release_mla_pipelines();
+				return -EINVAL;
+			}
+		}
+		return 0;
+	}
+
+	void release_mla_pipelines()
+	{
+		for (const auto &spec : mla_pso_table())
+			release_pso(this->*(spec.slot));
+	}
+
+	/*
+	 * MLA setup for a load_model(): geometry limits of the kernels' register tiles, the lazily
+	 * compiled pipelines, whether the FlashAttention prefill tiles fit this device, and the
+	 * RoPE inverse-frequency table (YaRN included).
+	 */
+	int prepare_mla_backend()
+	{
+		const MlaParams &mp = cfg_.mla;
+		const uint32_t rope = mp.rope_dim();
+		const uint32_t dq   = mp.qk_head_dim();
+		const uint32_t dv   = mp.v_head_dim;
+		const size_t max_tg_mem = static_cast<size_t>([device_ maxThreadgroupMemoryLength]);
+
+		/* 16 latent values and 4 rope values per lane bound the decode kernels' registers. */
+		if (cfg_.n_heads == 0u || mp.kv_lora_rank == 0u || mp.kv_lora_rank > 512u || rope > 128u ||
+		    (rope & 1u) != 0u || mp.qk_nope_head_dim == 0u || dv == 0u ||
+		    4u * static_cast<size_t>(mp.kv_lora_rank) * sizeof(float) > max_tg_mem) {
+			std::fprintf(stderr,
+				     "MetalBackend: unsupported MLA geometry (kv_lora_rank=%u, qk_nope=%u, rope=%u, v_head=%u)\n",
+				     mp.kv_lora_rank, mp.qk_nope_head_dim, rope, dv);
+			return -ENOTSUP;
+		}
+		if (cfg_.is_moe()) {
+			const size_t groups = std::max<size_t>(1u, cfg_.n_group);
+			const size_t router_tg = align16((2u * static_cast<size_t>(cfg_.n_experts) + 2u * groups) * sizeof(float));
+			if (cfg_.n_experts_used > 32u || router_tg > max_tg_mem) {
+				std::fprintf(stderr, "MetalBackend: unsupported MLA router (%u experts, top-%u)\n",
+					     cfg_.n_experts, cfg_.n_experts_used);
+				return -ENOTSUP;
+			}
+		}
+
+		int rc = ensure_mla_pipelines();
+		if (rc != 0)
+			return rc;
+		for (const auto &spec : mla_pso_table()) {
+			const bool flash_tile = (this->*(spec.slot) == pso_mla_flash_) ||
+						(this->*(spec.slot) == pso_mla_decompress_);
+			if (!flash_tile && [this->*(spec.slot) maxTotalThreadsPerThreadgroup] < 128u) {
+				std::fprintf(stderr, "MetalBackend: MLA kernel '%s' cannot run 128-thread groups on this device\n",
+					     spec.name);
+				return -ENOTSUP;
+			}
+		}
+		mla_flash_ok_ = dq <= 256u && dv <= 256u && mla_flash_tg_bytes(dq, dv) <= max_tg_mem &&
+				[pso_mla_flash_ maxTotalThreadsPerThreadgroup] >= 128u &&
+				[pso_mla_decompress_ maxTotalThreadsPerThreadgroup] >= 128u;
+
+		release_buf(mla_inv_freq_buf_);
+		if (rope >= 2u) {
+			std::vector<float> inv;
+			mla_rope_inv_freq(mp, cfg_.rope_theta, inv);
+			mla_inv_freq_buf_ = upload_raw_buf(inv.data(), inv.size() * sizeof(float));
+			if (mla_inv_freq_buf_ == nil)
+				return -ENOMEM;
+		}
+		return 0;
+	}
+
+	/* Decompressing the prefix is worth its K / V scratch on the matrix-core paths for multi-token single-sequence calls. */
+	bool mla_wants_decompress(const SlotBatchSpec &spec) const
+	{
+		return mla_flash_ok_ && matmul_path_ != MatmulPath::Scalar && !spec.is_batched() &&
+		       spec.n_tokens >= kMlaDecompressMinTokens;
+	}
+
+	size_t mla_kvb_bytes(const SlotBatchSpec &spec) const
+	{
+		const size_t cols = static_cast<size_t>(cfg_.n_heads) * (cfg_.mla.qk_nope_head_dim + cfg_.mla.v_head_dim);
+		return (static_cast<size_t>(spec.pos) + spec.n_tokens) * cols * sizeof(uint16_t);
+	}
+
+	bool mla_use_decompress(const SlotBatchSpec &spec) const
+	{
+		return mla_wants_decompress(spec) && mla_kvb_buf_ != nil && mla_kvb_bytes(spec) <= mla_kvb_cap_bytes_;
+	}
+
+	/*
+	 * Grows the decompressed K / V scratch for a call that will use it (outside any encoder: growing
+	 * drains in-flight work). A call that does not fit the budget, or whose allocation fails, simply
+	 * runs the absorbed kernels, which need no scratch beyond the fixed chunk buffers.
+	 */
+	int ensure_mla_kvb(const SlotBatchSpec &spec)
+	{
+		if (!cfg_.is_deepseek_mla() || !mla_wants_decompress(spec))
+			return 0;
+		const size_t need = mla_kvb_bytes(spec);
+		if (need == 0u || need > kMlaKvbBudgetBytes || need > static_cast<size_t>([device_ maxBufferLength]))
+			return 0;
+		if (mla_kvb_buf_ != nil && need <= mla_kvb_cap_bytes_)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		const size_t grown = std::min(kMlaKvbBudgetBytes, std::max(need, 2u * mla_kvb_cap_bytes_));
+		@autoreleasepool {
+			release_buf(mla_kvb_buf_);
+			mla_kvb_cap_bytes_ = 0u;
+			mla_kvb_buf_ = alloc_shared_buf(grown);
+			if (mla_kvb_buf_ != nil) {
+				mla_kvb_cap_bytes_ = grown;
+			} else {
+				mla_kvb_buf_ = alloc_shared_buf(need);
+				if (mla_kvb_buf_ != nil)
+					mla_kvb_cap_bytes_ = need;
+			}
+		}
+		return 0;
+	}
+
 	int ensure_scratch(uint32_t n_tokens)
 	{
 		const size_t qsa_kpool = (min_qsa_kpool_ > 0u) ? min_qsa_kpool_ : cfg_.indexer_kpool;
@@ -3171,6 +3424,9 @@ private:
 		const size_t d_ff      = (max_d_ff_ > 0u) ? max_d_ff_ : cfg_.d_ff;
 		const size_t d_ff_sh   = (max_d_ff_shared_ > 0u) ? max_d_ff_shared_ : cfg_.d_ff_shared;
 		const size_t q_dim     = static_cast<size_t>(cfg_.n_heads) * cfg_.head_dim;
+		const size_t attn_out_dim = cfg_.is_deepseek_mla()
+						    ? std::max<size_t>(q_dim, static_cast<size_t>(cfg_.n_heads) * cfg_.mla.v_head_dim)
+						    : q_dim;
 		const size_t kv_dim    = static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 		const bool need_trunk  = (!experts_only_ || mtp_.loaded);
 
@@ -3249,7 +3505,7 @@ private:
 				q_raw_buf_    = alloc_shared_buf(static_cast<size_t>(cap) * q_raw_dim * sizeof(float));
 				k_buf_        = alloc_shared_buf(static_cast<size_t>(cap) * kv_dim * sizeof(float));
 				v_buf_        = alloc_shared_buf(static_cast<size_t>(cap) * kv_dim * sizeof(float));
-				attn_out_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * q_dim * sizeof(float));
+				attn_out_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * attn_out_dim * sizeof(float));
 				if (!q_raw_buf_ || !k_buf_ || !v_buf_ || !attn_out_buf_)
 					goto oom;
 				if (has_any_gate_) {
@@ -3273,6 +3529,23 @@ private:
 					qsa_scores_max_blk_ = max_blk;
 					qsa_sel_max_blk_    = n_sel;
 				}
+			}
+
+			if (need_trunk && has_any_mla_) {
+				const MlaParams &mp = cfg_.mla;
+				const size_t row     = mp.kv_row_elems();
+				const size_t chunk   = std::min<size_t>(cap, kMlaAbsorbChunk);
+				const size_t lat_f   = chunk * cfg_.n_heads * mp.kv_lora_rank;
+				mla_kv_raw_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * row * sizeof(float));
+				mla_stage_buf_  = alloc_shared_buf(static_cast<size_t>(cap) * row * sizeof(float));
+				mla_qabs_buf_   = alloc_shared_buf(lat_f * sizeof(float));
+				mla_olat_buf_   = alloc_shared_buf(lat_f * sizeof(float));
+				if (mp.q_lora_rank > 0u)
+					mla_q_a_buf_ = alloc_shared_buf(static_cast<size_t>(cap) * mp.q_lora_rank * sizeof(float));
+				if (!mla_kv_raw_buf_ || !mla_stage_buf_ || !mla_qabs_buf_ || !mla_olat_buf_ ||
+				    (mp.q_lora_rank > 0u && !mla_q_a_buf_))
+					goto oom;
+				mla_absorb_cap_ = static_cast<uint32_t>(chunk);
 			}
 
 			if (!experts_only_ && has_any_linear_) {
@@ -3408,6 +3681,126 @@ private:
 		return (out_buf != nil) ? 0 : -ENOMEM;
 	}
 
+	/*
+	 * MLA projections: q_a / q_b / q / kv_a / output through the quantization registry, and the
+	 * FP16 absorbed-weight cache of kv_b (or of the pre-split k_b / v_b GGUF tensors).
+	 */
+	int upload_mla_attention(const MlaAttnWeightManifest &a, MetalLayerWeights &lw)
+	{
+		const MlaParams &mp = cfg_.mla;
+		MetalMlaWeights &m  = lw.mla;
+		const size_t H    = cfg_.n_heads;
+		const size_t nope = mp.qk_nope_head_dim;
+		const size_t dv   = mp.v_head_dim;
+		const size_t kvl  = mp.kv_lora_rank;
+		int rc = 0;
+
+		m.has_q_lora = a.has_q_lora;
+		if (a.has_q_lora) {
+			if ((rc = upload_matrix_weight(*a.q_a, m.q_a)) != 0 ||
+			    (rc = upload_matrix_weight(*a.q_b, m.q_b)) != 0 ||
+			    (rc = upload_f32_tensor(a.q_a_norm, mp.q_lora_rank, m.q_a_norm_w)) != 0)
+				return rc;
+			if (a.q_a_bias && (rc = upload_f32_tensor(a.q_a_bias, mp.q_lora_rank, m.q_a_bias)) != 0)
+				return rc;
+		} else {
+			if ((rc = upload_matrix_weight(*a.q, m.q)) != 0)
+				return rc;
+			if (a.q_bias && (rc = upload_f32_tensor(a.q_bias, H * mp.qk_head_dim(), m.q_bias)) != 0)
+				return rc;
+		}
+		if ((rc = upload_matrix_weight(*a.kv_a, m.kv_a)) != 0 ||
+		    (rc = upload_f32_tensor(a.kv_a_norm, kvl, m.kv_a_norm_w)) != 0 ||
+		    (rc = upload_matrix_weight(*a.output, lw.attn_output)) != 0)
+			return rc;
+		if (a.kv_a_bias && (rc = upload_f32_tensor(a.kv_a_bias, mp.kv_row_elems(), m.kv_a_bias)) != 0)
+			return rc;
+		if (a.output_bias && (rc = upload_f32_tensor(a.output_bias, cfg_.d_model, lw.attn_output_bias)) != 0)
+			return rc;
+
+		/* W_kvb [H * (nope + v)][kv_lora]: per head, W_UK rows then W_UV rows (the HF kv_b layout). */
+		std::vector<float> raw;
+		std::vector<uint16_t> half(H * (nope + dv) * kvl);
+		if (!a.split_kv_b) {
+			if ((rc = load_tensor_f32_from_store(active_store_, a.kv_b, upload_scratch_, raw)) != 0)
+				return rc;
+			if (raw.size() != half.size())
+				return -EINVAL;
+			for (size_t i = 0u; i < half.size(); i++)
+				half[i] = f32_to_f16(raw[i]);
+		} else {
+			/* attn_k_b is [H][kv_lora][nope] (the transpose of W_UK); attn_v_b is [H][v][kv_lora] (W_UV). */
+			std::vector<float> v_raw;
+			if ((rc = load_tensor_f32_from_store(active_store_, a.k_b, upload_scratch_, raw)) != 0 ||
+			    (rc = load_tensor_f32_from_store(active_store_, a.v_b, upload_scratch_, v_raw)) != 0)
+				return rc;
+			if (raw.size() != H * kvl * nope || v_raw.size() != H * dv * kvl)
+				return -EINVAL;
+			for (size_t h = 0u; h < H; h++) {
+				uint16_t *dst = half.data() + h * (nope + dv) * kvl;
+				for (size_t j = 0u; j < kvl; j++)
+					for (size_t i = 0u; i < nope; i++)
+						dst[i * kvl + j] = f32_to_f16(raw[(h * kvl + j) * nope + i]);
+				for (size_t i = 0u; i < dv * kvl; i++)
+					dst[nope * kvl + i] = f32_to_f16(v_raw[h * dv * kvl + i]);
+			}
+		}
+		m.w_kvb = upload_raw_buf(half.data(), half.size() * sizeof(uint16_t));
+		if (m.w_kvb == nil)
+			return -ENOMEM;
+		m.present = true;
+		return 0;
+	}
+
+	/*
+	 * Routed experts of a layer whose activation is clamped (swiglu_limit > 0). The registry's fused
+	 * gate / up kernels cannot apply the limit, so these layers keep their gate and up projections as
+	 * FP16 [n_local][d_ff_exp][d_model] (dequantized once through the format-agnostic loader) and run
+	 * mla_moe_gate_up_limit; the down projection stays in the registry. This costs VRAM against the
+	 * checkpoint's own encoding; per-format limited-SwiGLU kernels would remove it.
+	 */
+	int upload_moe_limit_experts(const MoeWeightManifest &m, MetalLayerWeights &lw)
+	{
+		const uint32_t n_local = m.exp_end - m.exp_start;
+		if (n_local == 0u)
+			return 0;
+		const size_t F    = m.d_ff_expert;
+		const size_t D    = cfg_.d_model;
+		const size_t per  = F * D;
+		const size_t rows = m.fused_gate_up ? 2u * F : F; /* output rows per expert of the loaded tensor */
+		std::vector<float> raw;
+		std::vector<uint16_t> half(static_cast<size_t>(n_local) * per);
+
+		auto to_half = [&](size_t row_off, id<MTLBuffer> &out) -> int {
+			for (size_t e = 0u; e < n_local; e++) {
+				const float *src = raw.data() + ((static_cast<size_t>(m.exp_start) + e) * rows + row_off) * D;
+				uint16_t *dst = half.data() + e * per;
+				for (size_t i = 0u; i < per; i++)
+					dst[i] = f32_to_f16(src[i]);
+			}
+			out = upload_raw_buf(half.data(), half.size() * sizeof(uint16_t));
+			return (out != nil) ? 0 : -ENOMEM;
+		};
+		auto load = [&](const TensorView *tv) -> int {
+			int rc = load_tensor_f32_from_store(active_store_, tv, upload_scratch_, raw);
+			if (rc != 0)
+				return rc;
+			return (raw.size() == static_cast<size_t>(cfg_.n_experts) * rows * D) ? 0 : -EINVAL;
+		};
+
+		int rc = 0;
+		if (m.fused_gate_up) {
+			if ((rc = load(m.gate_up_exps)) != 0 || (rc = to_half(0u, lw.moe_gate_f16)) != 0 ||
+			    (rc = to_half(F, lw.moe_up_f16)) != 0)
+				return rc;
+		} else {
+			if ((rc = load(m.gate_exps)) != 0 || (rc = to_half(0u, lw.moe_gate_f16)) != 0 ||
+			    (rc = load(m.up_exps)) != 0 || (rc = to_half(0u, lw.moe_up_f16)) != 0)
+				return rc;
+		}
+		return 0;
+	}
+
 	int upload_moe_weights(const MoeWeightManifest &m, MetalLayerWeights &lw)
 	{
 		lw.is_moe    = true;
@@ -3417,8 +3810,14 @@ private:
 		int rc = 0;
 		if (m.router && (rc = upload_matrix_weight(*m.router, lw.ffn_gate_inp)) != 0)
 			return rc;
+		if (m.router_bias &&
+		    (rc = upload_f32_tensor(m.router_bias, cfg_.n_experts, lw.moe_router_bias)) != 0)
+			return rc;
 
-		if (m.fused_gate_up) {
+		if (cfg_.is_deepseek_mla() && cfg_.swiglu_limit > 0.0f) {
+			if ((rc = upload_moe_limit_experts(m, lw)) != 0)
+				return rc;
+		} else if (m.fused_gate_up) {
 			if ((rc = upload_expert_slice(*m.gate_up_exps, m.exp_start, m.exp_end,
 						      lw.ffn_gate_up_exps)) != 0)
 				return rc;
@@ -3457,8 +3856,10 @@ private:
 	int upload_layer(const LayerWeightManifest &m, MetalLayerWeights &lw)
 	{
 		lw.kind = m.kind;
-		if (m.experts_only)
-			return upload_moe_weights(m.moe, lw);
+		if (m.experts_only) {
+			/* leading dense layers (first_k_dense_replace) hold no experts for a worker to serve */
+			return m.moe.present ? upload_moe_weights(m.moe, lw) : 0;
+		}
 
 		int rc = 0;
 		if (m.hc_attn.valid) {
@@ -3505,7 +3906,10 @@ private:
 			lw.has_ple = true;
 		}
 
-		if (m.kind == LayerKind::FullAttention) {
+		if (m.mla_attn.present) {
+			if ((rc = upload_mla_attention(m.mla_attn, lw)) != 0)
+				return rc;
+		} else if (m.kind == LayerKind::FullAttention) {
 			lw.has_output_gate = m.full_attn.has_output_gate;
 			if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
 			    (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
@@ -4702,7 +5106,9 @@ private:
 				       n_tokens, cfg_.d_model, cfg_.rms_eps);
 		}
 
-		if (lw.kind == LayerKind::FullAttention)
+		if (lw.mla.present)
+			encode_mla_attention_impl(enc, lw, st, spec);
+		else if (lw.kind == LayerKind::FullAttention)
 			encode_full_attention_impl(enc, lw, st, spec);
 		else
 			encode_linear_attention_impl(enc, lw, st, spec);
@@ -4780,6 +5186,45 @@ private:
 		[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:2];
 		[enc setBytes:&rp length:sizeof(rp) atIndex:3];
 		const size_t tg_bytes = align16(static_cast<size_t>(cfg_.n_experts) * sizeof(float));
+		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
+		[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	}
+
+	/*
+	 * Router logits + expert selection. DeepSeek-family MLA checkpoints route with moe_router_noaux_tc
+	 * (sigmoid + score-correction bias or softmax, group-limited top-k); every other architecture keeps
+	 * the softmax top-k of moe_router_topk.
+	 */
+	void encode_moe_route(id<MTLComputeCommandEncoder> enc,
+			      const MetalLayerWeights &lw,
+			      uint32_t n_tokens) const
+	{
+		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_inp, nil, moe_logits_buf_);
+		if (!cfg_.is_deepseek_mla()) {
+			encode_moe_router_topk(enc, n_tokens);
+			return;
+		}
+
+		MlaRouterParams rp{};
+		rp.n_tokens     = n_tokens;
+		rp.n_experts    = cfg_.n_experts;
+		rp.top_k        = cfg_.n_experts_used;
+		rp.n_group      = cfg_.n_group;
+		rp.topk_group   = cfg_.topk_group;
+		rp.norm_topk    = cfg_.norm_topk_prob ? 1u : 0u;
+		rp.sigmoid      = cfg_.moe_router_sigmoid ? 1u : 0u;
+		rp.has_bias     = (lw.moe_router_bias != nil) ? 1u : 0u;
+		rp.routed_scale = cfg_.routed_scaling_factor;
+
+		[enc setComputePipelineState:pso_mla_router_];
+		[enc setBuffer:moe_logits_buf_ offset:0 atIndex:0];
+		[enc setBuffer:(lw.moe_router_bias != nil ? lw.moe_router_bias : dummy_buf_) offset:0 atIndex:1];
+		[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:2];
+		[enc setBuffer:moe_exp_weights_buf_ offset:0 atIndex:3];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:4];
+		const size_t groups   = std::max<size_t>(1u, cfg_.n_group);
+		const size_t tg_bytes = align16((2u * static_cast<size_t>(cfg_.n_experts) + 2u * groups) * sizeof(float));
 		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(tg_bytes) atIndex:0];
 		[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
@@ -4906,6 +5351,10 @@ private:
 			encode_zero_f32(enc, out_buf, n_tokens * cfg_.d_model);
 			return;
 		}
+		if (lw.moe_gate_f16 != nil && lw.moe_up_f16 != nil) {
+			encode_mla_limit_experts(enc, lw, n_tokens, out_buf);
+			return;
+		}
 		if (encode_moe_grouped_experts(enc, lw, n_tokens, out_buf))
 			return;
 
@@ -4951,7 +5400,17 @@ private:
 
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_shexp, nil, shexp_gate_buf_);
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_up_shexp,   nil, shexp_up_buf_);
-		{
+		if (cfg_.is_deepseek_mla() && cfg_.swiglu_limit > 0.0f) {
+			SwigluLimitParams sp{};
+			sp.count = n_sh;
+			sp.limit = cfg_.swiglu_limit;
+			[enc setComputePipelineState:pso_swiglu_limit_];
+			[enc setBuffer:shexp_gate_buf_ offset:0 atIndex:0];
+			[enc setBuffer:shexp_up_buf_ offset:0 atIndex:1];
+			[enc setBuffer:shexp_gate_buf_ offset:0 atIndex:2];
+			[enc setBytes:&sp length:sizeof(sp) atIndex:3];
+			dispatch_1d(enc, pso_swiglu_limit_, n_sh);
+		} else {
 			ElemParams ep{n_sh};
 			[enc setComputePipelineState:pso_swiglu_];
 			[enc setBuffer:shexp_gate_buf_ offset:0 atIndex:0];
@@ -5000,8 +5459,7 @@ private:
 
 		encode_pre_ffn_norm(enc, lw, n_tokens);
 		if (lw.is_moe) {
-			encode_matmul(enc, x_norm_buf_, n_tokens, lw.ffn_gate_inp, nil, moe_logits_buf_);
-			encode_moe_router_topk(enc, n_tokens);
+			encode_moe_route(enc, lw, n_tokens);
 			encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
 			if (lw.has_shared_expert)
 				encode_shared_expert_add(enc, lw, n_tokens, proj_buf_);
@@ -5009,6 +5467,389 @@ private:
 			encode_dense_swiglu_body(enc, lw, n_tokens, proj_buf_);
 		}
 		encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* DeepSeek-family MLA attention encoding                             */
+	/* ------------------------------------------------------------------ */
+
+	/* Where the latent rows of this layer live: the paged K pool, or the contiguous FP16 MTP cache. */
+	struct MlaCacheView {
+		id<MTLBuffer> pool       = nil;
+		id<MTLBuffer> bt         = nil;
+		NSUInteger    pool_off   = 0u;
+		uint32_t      kv_type    = 0u;
+		uint32_t      row_bytes  = 0u;
+		uint32_t      max_blocks = 0u;
+		uint32_t      is_paged   = 0u;
+	};
+
+	MlaCacheView mla_cache_view(const MetalLayerState &st, const SlotBatchSpec &spec) const
+	{
+		MlaCacheView v;
+		if (st.k_pool != nil) {
+			v.pool       = st.k_pool;
+			v.bt         = block_table_buf_;
+			v.kv_type    = static_cast<uint32_t>(state_coord_.kv_type_k());
+			v.row_bytes  = static_cast<uint32_t>(state_coord_.k_row_bytes());
+			v.max_blocks = state_coord_.kv_pool().max_blocks_per_slot();
+			v.is_paged   = 1u;
+		} else {
+			v.pool      = st.k_cache;
+			v.bt        = dummy_buf_;
+			v.pool_off  = static_cast<NSUInteger>(spec.slot_id) * st.kv_bytes;
+			v.kv_type   = 0u; /* KV_TYPE_F16 */
+			v.row_bytes = cfg_.mla.kv_row_elems() * static_cast<uint32_t>(sizeof(uint16_t));
+		}
+		return v;
+	}
+
+	/* In-place RoPE of the q_pe / k_pe slice [col_off, col_off + rope_dim) of every row. */
+	void encode_mla_rope(id<MTLComputeCommandEncoder> enc,
+			     id<MTLBuffer> vec,
+			     uint32_t n_rows,
+			     uint32_t row_stride,
+			     uint32_t col_off,
+			     const SlotBatchSpec &spec) const
+	{
+		const MlaParams &mp = cfg_.mla;
+		const uint32_t rope = mp.rope_dim();
+		if (rope < 2u)
+			return;
+		const uint32_t n       = spec.n_tokens;
+		const bool     batched = spec.is_batched();
+
+		MlaRopeParams rp{};
+		rp.n_tokens   = n;
+		rp.n_rows     = n_rows;
+		rp.row_stride = row_stride;
+		rp.col_off    = col_off;
+		rp.rope_dim   = rope;
+		rp.pos_base   = batched ? 0u : spec.pos;
+		rp.is_batched = batched ? 1u : 0u;
+		rp.neox       = mp.rope_interleave ? 0u : 1u;
+		rp.mscale     = mp.rope_yarn_mscale;
+
+		[enc setComputePipelineState:pso_mla_rope_];
+		[enc setBuffer:vec offset:0 atIndex:0];
+		if (batched)
+			[enc setBytes:spec.batch_positions length:static_cast<NSUInteger>(n) * sizeof(uint32_t) atIndex:1];
+		else
+			[enc setBuffer:dummy_buf_ offset:0 atIndex:1];
+		[enc setBuffer:mla_inv_freq_buf_ offset:0 atIndex:2];
+		[enc setBytes:&rp length:sizeof(rp) atIndex:3];
+		dispatch_1d(enc, pso_mla_rope_, n * n_rows * (rope >> 1));
+	}
+
+	/* Split-K width of an absorbed decode call: fill ~kMetalTargetWg groups, as choose_split_k. */
+	uint32_t choose_mla_split_k(uint32_t max_seq, uint32_t n_items) const
+	{
+		if (max_seq < kSplitKMinSeq || n_items == 0u || splitk_o_buf_ == nil || splitk_ml_buf_ == nil)
+			return 1u;
+		const uint64_t wg = static_cast<uint64_t>(cfg_.n_heads) * n_items;
+		if (wg >= kMetalTargetWg)
+			return 1u;
+		const uint32_t want   = static_cast<uint32_t>((kMetalTargetWg + wg - 1u) / wg);
+		const uint32_t by_seq = max_seq / 256u;
+		const uint32_t by_cap = static_cast<uint32_t>(mla_splitk_cap_hs_ / wg);
+		const uint32_t n      = std::min({want, by_seq, by_cap, kMaxSplitK});
+		return (n >= 2u) ? n : 1u;
+	}
+
+	/*
+	 * Absorbed attention over the latent cache (decode, batched decode, and the Scalar path's
+	 * prefill): q_nope @ W_UK -> split-K softmax over [c_kv | k_pe] -> o_lat @ W_UV. Items run in
+	 * chunks that bound the q_abs / o_lat scratch; every chunk attends to the cache rows the
+	 * commit step of this call already wrote.
+	 */
+	void encode_mla_absorbed_attn(id<MTLComputeCommandEncoder> enc,
+				      const MetalLayerWeights &lw,
+				      const MetalLayerState &st,
+				      const SlotBatchSpec &spec) const
+	{
+		const MlaParams &mp = cfg_.mla;
+		const uint32_t H    = cfg_.n_heads;
+		const uint32_t nope = mp.qk_nope_head_dim;
+		const uint32_t dq   = mp.qk_head_dim();
+		const uint32_t dv   = mp.v_head_dim;
+		const uint32_t kvl  = mp.kv_lora_rank;
+		const uint32_t n    = spec.n_tokens;
+		const bool batched  = spec.is_batched();
+		const MlaCacheView cv = mla_cache_view(st, spec);
+		const uint32_t chunk_cap = std::max<uint32_t>(1u, mla_absorb_cap_);
+
+		for (uint32_t c0 = 0u; c0 < n; c0 += chunk_cap) {
+			const uint32_t m = std::min(chunk_cap, n - c0);
+			uint32_t max_seq = 0u;
+			if (batched) {
+				for (uint32_t i = 0u; i < m; i++)
+					max_seq = std::max(max_seq, spec.batch_positions[c0 + i] + 1u);
+			} else {
+				max_seq = spec.pos + c0 + m;
+			}
+			const uint32_t n_splits = choose_mla_split_k(max_seq, m);
+			const NSUInteger q_off  = static_cast<NSUInteger>(c0) * H * dq * sizeof(float);
+			const NSUInteger o_off  = static_cast<NSUInteger>(c0) * H * dv * sizeof(float);
+			const NSUInteger meta_bytes = static_cast<NSUInteger>(m) * sizeof(uint32_t);
+
+			MlaAbsorbParams ap{};
+			ap.n_items  = m;
+			ap.n_heads  = H;
+			ap.kv_lora  = kvl;
+			ap.qk_nope  = nope;
+			ap.v_head   = dv;
+			ap.q_stride = dq;
+
+			[enc setComputePipelineState:pso_mla_absorb_q_];
+			[enc setBuffer:q_raw_buf_ offset:q_off atIndex:0];
+			[enc setBuffer:lw.mla.w_kvb offset:0 atIndex:1];
+			[enc setBuffer:mla_qabs_buf_ offset:0 atIndex:2];
+			[enc setBytes:&ap length:sizeof(ap) atIndex:3];
+			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(align16(static_cast<size_t>(nope) * sizeof(float))) atIndex:0];
+			[enc dispatchThreadgroups:MTLSizeMake((kvl + 127u) / 128u, H, m)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+			MlaDecodeParams dp{};
+			dp.n_items             = m;
+			dp.n_heads             = H;
+			dp.kv_lora             = kvl;
+			dp.rope_dim            = mp.rope_dim();
+			dp.slot_id             = batched ? 0u : spec.slot_id;
+			dp.pos_base            = batched ? 0u : (spec.pos + c0);
+			dp.max_blocks_per_slot = cv.max_blocks;
+			dp.kv_type             = cv.kv_type;
+			dp.row_bytes           = cv.row_bytes;
+			dp.is_batched          = batched ? 1u : 0u;
+			dp.is_paged            = cv.is_paged;
+			dp.n_splits            = n_splits;
+			dp.q_stride            = dq;
+			dp.q_pe_off            = nope;
+			dp.scale               = mp.attn_scale;
+
+			[enc setComputePipelineState:pso_mla_decode_p1_];
+			[enc setBuffer:mla_qabs_buf_ offset:0 atIndex:0];
+			[enc setBuffer:q_raw_buf_ offset:q_off atIndex:1];
+			[enc setBuffer:cv.pool offset:cv.pool_off atIndex:2];
+			[enc setBuffer:cv.bt offset:0 atIndex:3];
+			if (batched) {
+				[enc setBytes:spec.batch_slot_ids + c0 length:meta_bytes atIndex:4];
+				[enc setBytes:spec.batch_positions + c0 length:meta_bytes atIndex:5];
+			} else {
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:4];
+				[enc setBuffer:dummy_buf_ offset:0 atIndex:5];
+			}
+			[enc setBuffer:splitk_o_buf_ offset:0 atIndex:6];
+			[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:7];
+			[enc setBytes:&dp length:sizeof(dp) atIndex:8];
+			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(align16(4u * static_cast<size_t>(kvl) * sizeof(float))) atIndex:0];
+			[enc dispatchThreadgroups:MTLSizeMake(H, m, n_splits)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+			MlaDecodeReduceParams rp{};
+			rp.n_items  = m;
+			rp.n_heads  = H;
+			rp.kv_lora  = kvl;
+			rp.n_splits = n_splits;
+			[enc setComputePipelineState:pso_mla_decode_p2_];
+			[enc setBuffer:splitk_o_buf_ offset:0 atIndex:0];
+			[enc setBuffer:splitk_ml_buf_ offset:0 atIndex:1];
+			[enc setBuffer:mla_olat_buf_ offset:0 atIndex:2];
+			[enc setBytes:&rp length:sizeof(rp) atIndex:3];
+			[enc dispatchThreadgroups:MTLSizeMake(H, m, 1u)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+			[enc setComputePipelineState:pso_mla_absorb_o_];
+			[enc setBuffer:mla_olat_buf_ offset:0 atIndex:0];
+			[enc setBuffer:lw.mla.w_kvb offset:0 atIndex:1];
+			[enc setBuffer:attn_out_buf_ offset:o_off atIndex:2];
+			[enc setBytes:&ap length:sizeof(ap) atIndex:3];
+			[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(align16(static_cast<size_t>(kvl) * sizeof(float))) atIndex:0];
+			[enc dispatchThreadgroups:MTLSizeMake((dv + 3u) / 4u, H, m)
+			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+		}
+	}
+
+	/*
+	 * Decompressed attention (multi-token single-sequence calls on the matrix-core paths): the whole
+	 * prefix [0, pos + n) is expanded to per-head K_nope / V by one GEMM against W_kvb, then a causal
+	 * FlashAttention over [K_nope | k_pe] / V reads each cache block once per 32 query tokens.
+	 */
+	void encode_mla_decompressed_attn(id<MTLComputeCommandEncoder> enc,
+					  const MetalLayerWeights &lw,
+					  const MetalLayerState &st,
+					  const SlotBatchSpec &spec) const
+	{
+		const MlaParams &mp = cfg_.mla;
+		const uint32_t H    = cfg_.n_heads;
+		const uint32_t nope = mp.qk_nope_head_dim;
+		const uint32_t dq   = mp.qk_head_dim();
+		const uint32_t dv   = mp.v_head_dim;
+		const uint32_t kvl  = mp.kv_lora_rank;
+		const uint32_t n    = spec.n_tokens;
+		const uint32_t total = spec.pos + n;
+		const uint32_t ncols = H * (nope + dv);
+		const MlaCacheView cv = mla_cache_view(st, spec);
+
+		MlaDecompressParams dp{};
+		dp.total               = total;
+		dp.kv_lora             = kvl;
+		dp.out_cols            = ncols;
+		dp.slot_id             = spec.slot_id;
+		dp.max_blocks_per_slot = cv.max_blocks;
+		dp.kv_type             = cv.kv_type;
+		dp.row_bytes           = cv.row_bytes;
+		dp.is_paged            = cv.is_paged;
+		[enc setComputePipelineState:pso_mla_decompress_];
+		[enc setBuffer:cv.pool offset:cv.pool_off atIndex:0];
+		[enc setBuffer:lw.mla.w_kvb offset:0 atIndex:1];
+		[enc setBuffer:mla_kvb_buf_ offset:0 atIndex:2];
+		[enc setBuffer:cv.bt offset:0 atIndex:3];
+		[enc setBytes:&dp length:sizeof(dp) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake((ncols + 63u) / 64u, (total + 31u) / 32u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		MlaFlashParams fp{};
+		fp.n_tokens            = n;
+		fp.n_heads             = H;
+		fp.qk_nope             = nope;
+		fp.rope_dim            = mp.rope_dim();
+		fp.v_head              = dv;
+		fp.kv_lora             = kvl;
+		fp.pos_base            = spec.pos;
+		fp.slot_id             = spec.slot_id;
+		fp.max_blocks_per_slot = cv.max_blocks;
+		fp.kv_type             = cv.kv_type;
+		fp.row_bytes           = cv.row_bytes;
+		fp.is_paged            = cv.is_paged;
+		fp.scale               = mp.attn_scale;
+		[enc setComputePipelineState:pso_mla_flash_];
+		[enc setBuffer:q_raw_buf_ offset:0 atIndex:0];
+		[enc setBuffer:mla_kvb_buf_ offset:0 atIndex:1];
+		[enc setBuffer:cv.pool offset:cv.pool_off atIndex:2];
+		[enc setBuffer:cv.bt offset:0 atIndex:3];
+		[enc setBuffer:attn_out_buf_ offset:0 atIndex:4];
+		[enc setBytes:&fp length:sizeof(fp) atIndex:5];
+		[enc setThreadgroupMemoryLength:static_cast<NSUInteger>(mla_flash_tg_bytes(dq, dv)) atIndex:0];
+		[enc dispatchThreadgroups:MTLSizeMake(H, (n + 31u) / 32u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+	}
+
+	/*
+	 * One MLA attention sublayer, x_norm_buf_ -> proj_buf_: Q (LoRA-factored or direct), the
+	 * compressed kv_a projection, RoPE of q_pe / k_pe, RMSNorm + commit of the latent row, attention
+	 * over the latent cache (decompressed or absorbed) and the output projection.
+	 */
+	void encode_mla_attention_impl(id<MTLComputeCommandEncoder> enc,
+				       const MetalLayerWeights &lw,
+				       MetalLayerState &st,
+				       const SlotBatchSpec &spec) const
+	{
+		const MlaParams &mp = cfg_.mla;
+		const MetalMlaWeights &a = lw.mla;
+		const uint32_t H    = cfg_.n_heads;
+		const uint32_t nope = mp.qk_nope_head_dim;
+		const uint32_t rope = mp.rope_dim();
+		const uint32_t dq   = nope + rope;
+		const uint32_t kvl  = mp.kv_lora_rank;
+		const uint32_t row  = mp.kv_row_elems();
+		const uint32_t n    = spec.n_tokens;
+		const bool batched  = spec.is_batched();
+		const MlaCacheView cv = mla_cache_view(st, spec);
+		const NSUInteger meta_bytes = static_cast<NSUInteger>(n) * sizeof(uint32_t);
+
+		/* Queries [n][H * dq]: q_a -> RMSNorm -> q_b, or one direct projection */
+		if (a.has_q_lora) {
+			encode_matmul(enc, x_norm_buf_, n, a.q_a, a.q_a_bias, mla_q_a_buf_);
+			encode_rmsnorm(enc, mla_q_a_buf_, 0u, a.q_a_norm_w, mla_q_a_buf_, n, mp.q_lora_rank, cfg_.rms_eps);
+			encode_matmul(enc, mla_q_a_buf_, n, a.q_b, nil, q_raw_buf_);
+		} else {
+			encode_matmul(enc, x_norm_buf_, n, a.q, a.q_bias, q_raw_buf_);
+		}
+		/* Compressed keys / values [n][kv_lora | rope] */
+		encode_matmul(enc, x_norm_buf_, n, a.kv_a, a.kv_a_bias, mla_kv_raw_buf_);
+
+		encode_mla_rope(enc, q_raw_buf_, H, dq, nope, spec);
+		encode_mla_rope(enc, mla_kv_raw_buf_, 1u, row, kvl, spec);
+
+		/* RMSNorm(c_kv), k_pe -> the latent row of every token, in the cache's element type */
+		MlaCommitParams cp{};
+		cp.n_tokens            = n;
+		cp.kv_lora             = kvl;
+		cp.rope_dim            = rope;
+		cp.row_elems           = row;
+		cp.slot_id             = batched ? 0u : spec.slot_id;
+		cp.pos_base            = batched ? 0u : spec.pos;
+		cp.max_blocks_per_slot = cv.max_blocks;
+		cp.kv_type             = cv.kv_type;
+		cp.row_bytes           = cv.row_bytes;
+		cp.is_batched          = batched ? 1u : 0u;
+		cp.is_paged            = cv.is_paged;
+		cp.eps                 = cfg_.rms_eps;
+		[enc setComputePipelineState:pso_mla_commit_];
+		[enc setBuffer:mla_kv_raw_buf_ offset:0 atIndex:0];
+		[enc setBuffer:a.kv_a_norm_w offset:0 atIndex:1];
+		[enc setBuffer:mla_stage_buf_ offset:0 atIndex:2];
+		[enc setBuffer:cv.pool offset:cv.pool_off atIndex:3];
+		[enc setBuffer:cv.bt offset:0 atIndex:4];
+		if (batched) {
+			[enc setBytes:spec.batch_slot_ids length:meta_bytes atIndex:5];
+			[enc setBytes:spec.batch_positions length:meta_bytes atIndex:6];
+		} else {
+			[enc setBuffer:dummy_buf_ offset:0 atIndex:5];
+			[enc setBuffer:dummy_buf_ offset:0 atIndex:6];
+		}
+		[enc setBytes:&cp length:sizeof(cp) atIndex:7];
+		[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		if (mla_use_decompress(spec))
+			encode_mla_decompressed_attn(enc, lw, st, spec);
+		else
+			encode_mla_absorbed_attn(enc, lw, st, spec);
+
+		encode_matmul(enc, attn_out_buf_, n, lw.attn_output, lw.attn_output_bias, proj_buf_);
+	}
+
+	/*
+	 * Routed experts of a swiglu_limit layer: clamped gate / up from the FP16 expert copies, then the
+	 * registry's weighted down projection over the experts this backend owns.
+	 */
+	void encode_mla_limit_experts(id<MTLComputeCommandEncoder> enc,
+				      const MetalLayerWeights &lw,
+				      uint32_t n_tokens,
+				      id<MTLBuffer> out_buf) const
+	{
+		const uint32_t top_k    = cfg_.n_experts_used;
+		const uint32_t d_ff_exp = cfg_.d_ff_expert;
+
+		MlaMoeLimitParams p{};
+		p.n_tokens  = n_tokens;
+		p.top_k     = top_k;
+		p.d_model   = cfg_.d_model;
+		p.d_ff_exp  = d_ff_exp;
+		p.exp_start = lw.exp_start;
+		p.exp_end   = lw.exp_end;
+		p.limit     = cfg_.swiglu_limit;
+		[enc setComputePipelineState:pso_mla_moe_limit_];
+		[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+		[enc setBuffer:lw.moe_gate_f16 offset:0 atIndex:1];
+		[enc setBuffer:lw.moe_up_f16 offset:0 atIndex:2];
+		[enc setBuffer:moe_exp_ids_buf_ offset:0 atIndex:3];
+		[enc setBuffer:moe_act_buf_ offset:0 atIndex:4];
+		[enc setBytes:&p length:sizeof(p) atIndex:5];
+		[enc dispatchThreadgroups:MTLSizeMake((d_ff_exp + 3u) / 4u, n_tokens * top_k, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+
+		int rc = quant_reg_.encode_moe_down(enc, moe_act_buf_, lw.ffn_down_exps,
+						    moe_exp_ids_buf_, moe_exp_weights_buf_, out_buf,
+						    n_tokens, top_k, d_ff_exp, cfg_.d_model,
+						    lw.exp_start, lw.exp_end);
+		if (rc != 0) {
+			std::fprintf(stderr,
+				     "MetalBackend: encode_moe_down failed (rc=%d, fmt=%u)\n",
+				     rc, static_cast<unsigned>(lw.ffn_down_exps.format));
+			pending_error_ = true;
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -5200,7 +6041,14 @@ private:
 		uint32_t splitk_cap_items = 0u;
 		size_t   splitk_o_bytes   = 0u;
 		size_t   splitk_ml_bytes  = 0u;
-		if (plan.has_paged_kv) {
+		uint32_t mla_splitk_cap_hs = 0u;
+		if (plan.has_paged_kv && cfg_.is_deepseek_mla()) {
+			/* Absorbed split-K partials: one kv_lora row per (item, head, split). */
+			mla_splitk_cap_hs = static_cast<uint32_t>(std::max<uint64_t>(
+				2ULL * kMetalTargetWg, static_cast<uint64_t>(kMlaAbsorbChunk) * cfg_.n_heads));
+			splitk_o_bytes  = static_cast<size_t>(mla_splitk_cap_hs) * cfg_.mla.kv_lora_rank * sizeof(float);
+			splitk_ml_bytes = static_cast<size_t>(mla_splitk_cap_hs) * 2u * sizeof(float);
+		} else if (plan.has_paged_kv) {
 			const uint32_t nh_safe = std::max<uint32_t>(1u, cfg_.n_heads);
 			splitk_cap_items = std::max(
 				plan.max_slots, (kMetalTargetWg + nh_safe - 1u) / nh_safe);
@@ -5246,6 +6094,7 @@ private:
 					return -ENOMEM;
 				}
 				splitk_cap_items_ = splitk_cap_items;
+				mla_splitk_cap_hs_ = mla_splitk_cap_hs;
 			}
 
 			if (cfg_.has_ple() && !experts_only_) {
@@ -5322,11 +6171,12 @@ private:
 					if (op.layer_idx >= states_.size())
 						return -EINVAL;
 					auto &st = states_[op.layer_idx];
-					if (st.k_pool == nil || st.v_pool == nil)
+					/* a latent (MLA) cache has no V pool: batch.v_row_bytes == 0 */
+					if (st.k_pool == nil || (batch.v_row_bytes > 0u && st.v_pool == nil))
 						return -EINVAL;
 					auto *k_base = static_cast<uint8_t *>([st.k_pool contents]);
-					auto *v_base = static_cast<uint8_t *>([st.v_pool contents]);
-					if (!k_base || !v_base)
+					auto *v_base = (st.v_pool != nil) ? static_cast<uint8_t *>([st.v_pool contents]) : nullptr;
+					if (!k_base || (batch.v_row_bytes > 0u && !v_base))
 						return -EIO;
 					if (op.shared_info && op.shared_info->mtl_buffer) {
 						id<MTLBuffer> sh = static_cast<id<MTLBuffer>>(op.shared_info->mtl_buffer);
@@ -5543,10 +6393,27 @@ private:
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k128_ = nil;
 	id<MTLComputePipelineState> pso_dn_rms_norm_gate_        = nil;
 
+	/* DeepSeek-family MLA pipelines (compiled by the first MLA load_model) */
+	id<MTLComputePipelineState> pso_mla_rope_       = nil;
+	id<MTLComputePipelineState> pso_mla_commit_     = nil;
+	id<MTLComputePipelineState> pso_mla_absorb_q_   = nil;
+	id<MTLComputePipelineState> pso_mla_absorb_o_   = nil;
+	id<MTLComputePipelineState> pso_mla_decode_p1_  = nil;
+	id<MTLComputePipelineState> pso_mla_decode_p2_  = nil;
+	id<MTLComputePipelineState> pso_mla_decompress_ = nil;
+	id<MTLComputePipelineState> pso_mla_flash_      = nil;
+	id<MTLComputePipelineState> pso_mla_router_     = nil;
+	id<MTLComputePipelineState> pso_swiglu_limit_   = nil;
+	id<MTLComputePipelineState> pso_mla_moe_limit_  = nil;
+
 	/* Stage 2b.4 paged KV pool & Split-K FlashDecoding state */
 	static constexpr uint32_t kMaxSplitK     = 32u;
 	static constexpr uint32_t kSplitKMinSeq  = 512u;
 	static constexpr uint32_t kMetalTargetWg = 160u;
+
+	/* DeepSeek MLA: absorbed-attention items per chunk, decompressed K / V scratch ceiling */
+	static constexpr uint32_t kMlaAbsorbChunk    = 32u;
+	static constexpr size_t   kMlaKvbBudgetBytes = size_t{1} << 30;
 
 	BackendStateCoordinator state_coord_;
 	id<MTLBuffer> block_table_buf_  = nil;
@@ -5576,6 +6443,7 @@ private:
 	bool        has_any_shexp_         = false;
 	bool        has_any_qsa_           = false;
 	bool        has_any_ple_           = false;
+	bool        has_any_mla_           = false;
 	bool        rec_history_enabled_   = false;
 	uint32_t    rec_history_max_slots_ = 0u;
 	uint32_t    hist_alloc_slots_      = 0u;
@@ -5670,6 +6538,19 @@ private:
 	id<MTLBuffer> mtp_h_norm_buf_      = nil;
 	id<MTLBuffer> mtp_eh_buf_          = nil;
 	id<MTLBuffer> mtp_hidden_buf_      = nil;
+
+	/* DeepSeek MLA scratch: q_a, kv_a output, commit staging, absorbed q / o_lat chunks, decompressed K / V */
+	id<MTLBuffer> mla_q_a_buf_         = nil;
+	id<MTLBuffer> mla_kv_raw_buf_      = nil;
+	id<MTLBuffer> mla_stage_buf_       = nil;
+	id<MTLBuffer> mla_qabs_buf_        = nil;
+	id<MTLBuffer> mla_olat_buf_        = nil;
+	id<MTLBuffer> mla_kvb_buf_         = nil;
+	size_t        mla_kvb_cap_bytes_   = 0u;
+	uint32_t      mla_absorb_cap_      = 0u;
+	uint32_t      mla_splitk_cap_hs_   = 0u;
+	id<MTLBuffer> mla_inv_freq_buf_    = nil;
+	bool          mla_flash_ok_        = false;
 	id<MTLBuffer> logits_buf_          = nil;
 };
 
