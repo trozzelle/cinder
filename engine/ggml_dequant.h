@@ -2,9 +2,9 @@
  * Cinder Stage 2b.1 / 2b.2: engine/ggml_dequant.h
  *
  * Shared IEEE-754 FP16/BF16 conversions, alignment-safe GGML block
- * dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K,
- * IQ4_NL, NVFP4), and tensor validation helpers shared across CPU, Metal 4, and
- * R9700 HIP backends.
+ * dequantization (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
+ * Q5_K, Q6_K, IQ3_XXS, IQ4_NL, IQ3_S, IQ4_XS, NVFP4), and tensor validation
+ * helpers shared across CPU, Metal 4, and R9700 HIP backends.
  */
 #ifndef CINDER_ENGINE_GGML_DEQUANT_H
 #define CINDER_ENGINE_GGML_DEQUANT_H

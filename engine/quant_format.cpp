@@ -236,6 +236,30 @@ void ggml_dequant_row(const WeightBundle &b,
 	dequantize_row(b.ggml_type, b.planes[0].data + row_off, ne0, out);
 }
 
+/*
+ * Q2_K / Q3_K / IQ3_XXS / IQ3_S / IQ4_XS rows: decode one 256-element
+ * super-block at a time and dot it with the matching activations.
+ * dequantize_row() stays the single source of truth for their layouts, so
+ * dot_weight_row() == dot(dequant_weight_row(), x) by construction.
+ */
+float dot_super_block_row(GgmlType type, const uint8_t *row_ptr, uint64_t ne0, const float *x)
+{
+	constexpr uint64_t kSuperBlock = 256u;
+	const size_t block_bytes = ggml_type_size(type);
+	const uint64_t nb = ne0 / kSuperBlock;
+	float w[kSuperBlock];
+	float sum = 0.0f;
+	for (uint64_t blk_i = 0; blk_i < nb; blk_i++) {
+		dequantize_row(type, row_ptr + blk_i * block_bytes, kSuperBlock, w);
+		const float *xb = x + blk_i * kSuperBlock;
+		float bsum = 0.0f;
+		for (uint64_t i = 0; i < kSuperBlock; i++)
+			bsum += xb[i] * w[i];
+		sum += bsum;
+	}
+	return sum;
+}
+
 float ggml_dot_row(const WeightBundle &b,
 		   uint64_t row_idx,
 		   const float *x,
@@ -497,6 +521,13 @@ float ggml_dot_row(const WeightBundle &b,
 		}
 		return sum;
 	}
+
+	case GgmlType::Q2_K:
+	case GgmlType::Q3_K:
+	case GgmlType::IQ3_XXS:
+	case GgmlType::IQ3_S:
+	case GgmlType::IQ4_XS:
+		return dot_super_block_row(b.ggml_type, row_ptr, ne0, x);
 
 	default:
 		return 0.0f;
