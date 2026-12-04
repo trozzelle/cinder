@@ -896,6 +896,158 @@ struct MetalMoeGroupedGgmlSituParams {
 	cinder_u32 pad1;
 };
 
+/* -------------------------------------------------------------------------- */
+/* DeepSeek-family Multi-head Latent Attention (ArchKind::DeepSeekMla):         */
+/* engine/kernels/mla_ops.metal.                                               */
+/*                                                                            */
+/* Every struct below is a multiple of 16 bytes so host (Objective-C++) and     */
+/* MSL layouts agree without implicit padding. One compressed "latent row" is  */
+/* [c_kv | k_pe] = kv_lora + rope_dim elements; the paged cache holds one such  */
+/* row per token (is_paged == 1: head-major KV pool with a single KV head and   */
+/* row_bytes per row, kv_type = KV_TYPE_*), the MTP block a contiguous FP16     */
+/* cache [pos][row_elems] (is_paged == 0).                                     */
+/* -------------------------------------------------------------------------- */
+
+/* mla_rope_interleaved: rotates [col_off, col_off + rope_dim) of every row in place. */
+struct MlaRopeParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_rows;      /* rows per token: n_heads for q, 1 for the kv_a output */
+	cinder_u32 row_stride;  /* floats per row: qk_head_dim for q, kv_row_elems for kv_a */
+	cinder_u32 col_off;     /* first rotated column of a row: qk_nope_head_dim / kv_lora_rank */
+	cinder_u32 rope_dim;    /* rotated width (even) */
+	cinder_u32 pos_base;    /* absolute position of token 0 when is_batched == 0 */
+	cinder_u32 is_batched;  /* positions[t] holds the absolute position of token t */
+	cinder_u32 neox;        /* 1: pairs (i, i + rope_dim / 2); 0: pairs (2i, 2i + 1) */
+	float      mscale;      /* cos / sin magnitude (YaRN) */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* mla_kv_commit: RMS-norms c_kv and writes [c_kv | k_pe] rows into the latent cache. */
+struct MlaCommitParams {
+	cinder_u32 n_tokens;
+	cinder_u32 kv_lora;
+	cinder_u32 rope_dim;
+	cinder_u32 row_elems;   /* kv_lora + rope_dim: floats per kv_a row and per latent row */
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type;
+	cinder_u32 row_bytes;
+	cinder_u32 is_batched;
+	cinder_u32 is_paged;
+	float      eps;
+};
+
+/* mla_absorb_q_proj / mla_absorb_o_proj over the FP16 kv_b cache [n_heads * (qk_nope + v_head)][kv_lora]. */
+struct MlaAbsorbParams {
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 kv_lora;
+	cinder_u32 qk_nope;
+	cinder_u32 v_head;
+	cinder_u32 q_stride;    /* floats per (item, head) row of q: qk_head_dim */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* mla_decode_splitk_p1: absorbed attention over [c_kv | k_pe] for one key split. */
+struct MlaDecodeParams {
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 kv_lora;
+	cinder_u32 rope_dim;
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type;
+	cinder_u32 row_bytes;
+	cinder_u32 is_batched;
+	cinder_u32 is_paged;
+	cinder_u32 n_splits;
+	cinder_u32 q_stride;    /* floats per (item, head) row of q: qk_head_dim */
+	cinder_u32 q_pe_off;    /* offset of q_pe inside a q row: qk_nope_head_dim */
+	float      scale;
+	cinder_u32 pad0;
+};
+
+/* mla_decode_splitk_p2: log-sum-exp merge of the key splits into o_lat. */
+struct MlaDecodeReduceParams {
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 kv_lora;
+	cinder_u32 n_splits;
+};
+
+/* mla_decompress_kv: kvb[s][n] = sum_j c_kv[s][j] * W_kvb[n][j] for s < total (FP16 output). */
+struct MlaDecompressParams {
+	cinder_u32 total;       /* latent rows decompressed: [0, total) */
+	cinder_u32 kv_lora;
+	cinder_u32 out_cols;    /* n_heads * (qk_nope + v_head) */
+	cinder_u32 slot_id;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type;
+	cinder_u32 row_bytes;
+	cinder_u32 is_paged;
+};
+
+/* mla_prefill_flash: causal FlashAttention over decompressed keys / values (qk_dim != v_dim). */
+struct MlaFlashParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 qk_nope;
+	cinder_u32 rope_dim;
+	cinder_u32 v_head;
+	cinder_u32 kv_lora;
+	cinder_u32 pos_base;    /* absolute position of query token 0 */
+	cinder_u32 slot_id;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type;
+	cinder_u32 row_bytes;
+	cinder_u32 is_paged;
+	float      scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* moe_router_noaux_tc: sigmoid + score-correction bias (or softmax) group-limited top-k routing. */
+struct MlaRouterParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_experts;
+	cinder_u32 top_k;
+	cinder_u32 n_group;
+	cinder_u32 topk_group;
+	cinder_u32 norm_topk;
+	cinder_u32 sigmoid;     /* 1: noaux_tc sigmoid scores, 0: softmax group-limited greedy */
+	cinder_u32 has_bias;
+	float      routed_scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* swiglu_limit: out = silu(min(gate, limit)) * clamp(up, -limit, limit). */
+struct SwigluLimitParams {
+	cinder_u32 count;
+	float      limit;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* mla_moe_gate_up_limit: routed-expert gate / up (FP16 [n_local][d_ff_exp][d_model]) with the limited SwiGLU. */
+struct MlaMoeLimitParams {
+	cinder_u32 n_tokens;
+	cinder_u32 top_k;
+	cinder_u32 d_model;
+	cinder_u32 d_ff_exp;
+	cinder_u32 exp_start;
+	cinder_u32 exp_end;
+	float      limit;
+	cinder_u32 pad0;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -922,6 +1074,16 @@ static_assert(sizeof(Ink2RouterParams) % 16u == 0u, "Ink2RouterParams must be 16
 static_assert(sizeof(Ink2SoftcapParams) % 16u == 0u, "Ink2SoftcapParams must be 16-byte multiple");
 static_assert(sizeof(MoeGateUpSituParams) % 16u == 0u, "MoeGateUpSituParams must be 16-byte multiple");
 static_assert(sizeof(MetalMoeGroupedGgmlSituParams) % 16u == 0u, "MetalMoeGroupedGgmlSituParams must be 16-byte multiple");
+static_assert(sizeof(MlaRopeParams) % 16u == 0u, "MlaRopeParams must be 16-byte multiple");
+static_assert(sizeof(MlaCommitParams) % 16u == 0u, "MlaCommitParams must be 16-byte multiple");
+static_assert(sizeof(MlaAbsorbParams) % 16u == 0u, "MlaAbsorbParams must be 16-byte multiple");
+static_assert(sizeof(MlaDecodeParams) % 16u == 0u, "MlaDecodeParams must be 16-byte multiple");
+static_assert(sizeof(MlaDecodeReduceParams) % 16u == 0u, "MlaDecodeReduceParams must be 16-byte multiple");
+static_assert(sizeof(MlaDecompressParams) % 16u == 0u, "MlaDecompressParams must be 16-byte multiple");
+static_assert(sizeof(MlaFlashParams) % 16u == 0u, "MlaFlashParams must be 16-byte multiple");
+static_assert(sizeof(MlaRouterParams) % 16u == 0u, "MlaRouterParams must be 16-byte multiple");
+static_assert(sizeof(SwigluLimitParams) % 16u == 0u, "SwigluLimitParams must be 16-byte multiple");
+static_assert(sizeof(MlaMoeLimitParams) % 16u == 0u, "MlaMoeLimitParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
