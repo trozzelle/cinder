@@ -22,6 +22,7 @@
 #include "backend.h"
 #include "backend_state_coordinator.h"
 #include "ggml_dequant.h"
+#include "glm5_model.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "mla_model.h"
@@ -356,13 +357,29 @@ constexpr uint32_t kMlaRouterMaxTopK    = 64u;   /* MLA_ROUTER_MAX_TOPK */
 /* Items one absorbed attention launch covers: a decode batch (kMaxBatchSlots) or a call below the prefill threshold. */
 constexpr uint32_t kMlaAbsMaxItems = std::max(kMlaDecompressMinTokens - 1u, kMaxBatchSlots);
 
+/*
+ * GLM-5.3-Flash (glm5_ops.hip): the generalized mHC, KDA and DSA kernels stage their working sets in static LDS and registers,
+ * so the geometry they serve is bounded; load_model() refuses a wider model before it touches device state.
+ */
+constexpr uint32_t kGlm5MaxHc       = 16u;    /* GLM5_MAX_HC: residual streams */
+constexpr uint32_t kKdaMaxHeadDim   = 128u;   /* KDA_MAX_HD */
+constexpr uint32_t kKdaMaxConvHist  = 7u;     /* KDA_MAX_CONV_HIST: conv_kernel - 1 */
+constexpr uint32_t kDsaMaxHeadDim   = 256u;   /* DSA_MAX_HD */
+constexpr uint32_t kDsaMaxHeads     = 64u;    /* DSA_MAX_HEADS */
+constexpr uint32_t kDsaMaxQRow      = 8192u;  /* DSA_MAX_QROW: heads * head_dim staged in LDS */
+constexpr uint32_t kDsaMaxKpool     = 16u;    /* DSA_MAX_KPOOL */
+constexpr uint32_t kDsaMaxBlocks    = 65536u; /* DSA_MAX_BLOCKS: pooled blocks one sequence's top-k select holds */
+constexpr uint32_t kDsaScoreBlocks  = 64u;    /* DSA_SCORE_BLOCKS: blocks one dsa_index_score workgroup scores */
+constexpr uint32_t kGlm5SparseItems = 64u;    /* queries per sparse DSA launch group */
+constexpr uint32_t kKdaSubBatch     = 512u;   /* tokens per KDA scratch pass (a multiple of the 32-token WY chunk) */
+
 /* Decompressed prefill keeps at most this many bytes of per-head k_nope | v (and latent rows) resident per key chunk. */
 constexpr size_t kMlaPrefillScratchBytes = size_t{192} << 20;
 
-/* 0, or -ENOTSUP when the MLA kernels cannot serve the model; checked before any device state changes. */
+/* 0, or -ENOTSUP when the MLA / GLM-5.3 kernels cannot serve the model; checked before any device state changes. */
 int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &manifest)
 {
-	if (!cfg.is_deepseek_mla())
+	if (!cfg.uses_mla())
 		return 0;
 	const auto reject = [](const char *what, uint32_t value, uint32_t limit) {
 		std::fprintf(stderr, "HipBackend: MLA %s=%u exceeds the kernel limit %u\n", what, value, limit);
@@ -384,19 +401,35 @@ int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &mani
 			if (cfg.n_group > kMlaRouterMaxGroups)
 				return reject("n_group", cfg.n_group, kMlaRouterMaxGroups);
 		}
-	}
-	/*
-	 * The fused routed-expert kernels of the quant registries cannot clamp the SwiGLU activation: refuse a limit
-	 * whenever this partition runs routed experts, in its trunk expert slice or in the MTP block (which always
-	 * holds every expert, whatever the trunk slice).
-	 */
-	const bool trunk_routed = manifest.has_any_moe && manifest.exp_end > manifest.exp_start;
-	const bool mtp_routed   = manifest.mtp.present && manifest.mtp.layer.moe.present &&
-				  manifest.mtp.layer.moe.exp_end > manifest.mtp.layer.moe.exp_start;
-	if (cfg.swiglu_limit > 0.0f && (trunk_routed || mtp_routed)) {
-		std::fprintf(stderr, "HipBackend: MLA routed-expert swiglu_limit=%g is not supported\n",
-			     static_cast<double>(cfg.swiglu_limit));
-		return -ENOTSUP;
+		if (cfg.is_glm5()) {
+			if (cfg.hc_mult == 0u || cfg.hc_mult > kGlm5MaxHc)
+				return reject("hc_mult", cfg.hc_mult, kGlm5MaxHc);
+			if (manifest.has_any_kda) {
+				const KdaParams &kp = cfg.glm5.kda;
+				if (kp.head_dim == 0u || kp.head_dim > kKdaMaxHeadDim)
+					return reject("kda head_dim", kp.head_dim, kKdaMaxHeadDim);
+				if (kp.conv_hist() > kKdaMaxConvHist)
+					return reject("kda conv history", kp.conv_hist(), kKdaMaxConvHist);
+			}
+			if (manifest.has_any_dsa || (manifest.mtp.present && manifest.mtp.layer.dsa_indexer.present)) {
+				const DsaIndexerParams &dp = cfg.glm5.dsa;
+				if (dp.head_dim == 0u || dp.head_dim > kDsaMaxHeadDim)
+					return reject("indexer head_dim", dp.head_dim, kDsaMaxHeadDim);
+				if (dp.n_heads == 0u || dp.n_heads > kDsaMaxHeads)
+					return reject("indexer heads", dp.n_heads, kDsaMaxHeads);
+				if (static_cast<uint64_t>(dp.n_heads) * dp.head_dim > kDsaMaxQRow)
+					return reject("indexer heads * head_dim", dp.n_heads * dp.head_dim, kDsaMaxQRow);
+				if (dp.kpool == 0u || dp.kpool > kDsaMaxKpool)
+					return reject("index_kpool", dp.kpool, kDsaMaxKpool);
+				if (p.rope_dim() > dp.head_dim)
+					return reject("qk_rope_head_dim", p.rope_dim(), dp.head_dim);
+				if (dp.topk < dp.kpool || (dp.topk % dp.kpool) != 0u) {
+					std::fprintf(stderr, "HipBackend: index_topk=%u must be a positive multiple of index_kpool=%u\n",
+						     dp.topk, dp.kpool);
+					return -ENOTSUP;
+				}
+			}
+		}
 	}
 	return 0;
 }
@@ -438,6 +471,14 @@ struct HipMhcWeights {
 	uint32_t  low_rank = 0u;
 	bool      is_fused = false;
 	bool      valid    = false;
+};
+
+/* GLM-5.3 generalized mHC site: fn [(2 + hc) * hc][hc * d_model], base [(2 + hc) * hc], scale [3] (all FP32). */
+struct HipGlm5Hc {
+	void *fn    = nullptr;
+	void *base  = nullptr;
+	void *scale = nullptr;
+	bool  valid = false;
 };
 
 struct HipLayerWeights {
@@ -530,6 +571,31 @@ struct HipLayerWeights {
 	HipWeight       ffn_down_shexp;
 	void           *ffn_gate_inp_shexp = nullptr;
 	void           *moe_router_bias    = nullptr; /* DeepSeek e_score_correction_bias [n_experts] (noaux_tc) */
+
+	/* GLM-5.3 generalized mHC sites (attention / FFN); the layer norms above stay in use */
+	HipGlm5Hc glm5_hc_attn;
+	HipGlm5Hc glm5_hc_ffn;
+
+	/* GLM-5.3 Kimi Delta Attention (q / k / v / output reuse attn_q / attn_k / attn_v / attn_output) */
+	HipWeight kda_f_a; /* [d_model -> head_dim]: low-rank decay gate */
+	HipWeight kda_f_b; /* [head_dim -> width] */
+	HipWeight kda_g_a; /* [d_model -> head_dim]: low-rank output gate */
+	HipWeight kda_g_b; /* [head_dim -> width] */
+	HipWeight kda_b;   /* [d_model -> num_heads]: delta-rule step size */
+	void     *kda_a_log   = nullptr; /* float [num_heads] */
+	void     *kda_dt_bias = nullptr; /* float [width] */
+	void     *kda_o_norm  = nullptr; /* float [head_dim] */
+	void     *kda_conv    = nullptr; /* float [3 * width][conv_kernel]: q | k | v taps */
+
+	/* GLM-5.3 DeepSeek Sparse Attention indexer (rides on the MLA projections above) */
+	bool      has_dsa = false;
+	HipWeight dsa_wq_b;   /* [q_lora_rank -> indexer heads * head_dim] */
+	HipWeight dsa_wk;     /* [d_model -> head_dim] */
+	HipWeight dsa_wproj;  /* [d_model -> indexer heads] */
+	HipWeight dsa_gate;   /* [d_model -> head_dim]: key-pool gate (index_kpool > 1) */
+	void     *dsa_k_norm_w = nullptr; /* float [head_dim]: indexer key LayerNorm weight */
+	void     *dsa_k_norm_b = nullptr; /* float [head_dim]: its bias (absent: none) */
+	void     *dsa_ape      = nullptr; /* float [kpool][head_dim]: key-pool position bias (index_kpool > 1) */
 };
 
 struct HipMtpWeights {
@@ -561,6 +627,13 @@ struct HipLayerState {
 	void  *idx_k_pool        = nullptr;
 	size_t idx_k_raw_bytes   = 0u;
 	size_t idx_k_pool_bytes  = 0u;
+
+	/* GLM-5.3 DSA indexer: per-token [key | pool gate] rows [slot][max_seq][2 * head_dim] and pooled keys [slot][blocks][head_dim] */
+	void                 *dsa_idx        = nullptr;
+	void                 *dsa_pool       = nullptr;
+	size_t                dsa_idx_bytes  = 0u; /* per slot */
+	size_t                dsa_pool_bytes = 0u; /* per slot */
+	std::vector<uint32_t> dsa_pooled;          /* per slot: pooled blocks already built (host bookkeeping) */
 
 	/* LinearAttention FP32 recurrent states + snapshots + history ring */
 	void    *conv_state       = nullptr;
@@ -773,9 +846,6 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		/* GLM-5.3 (KDA / DSA / generalized mHC) has no GPU kernels yet. */
-		if (cfg.arch == ArchKind::Glm5Next)
-			return -ENOTSUP;
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
@@ -825,6 +895,8 @@ public:
 		has_any_shexp_       = manifest.has_any_shexp;
 		has_any_qsa_         = manifest.has_any_qsa;
 		has_any_mla_         = manifest.has_any_mla;
+		has_any_kda_         = manifest.has_any_kda;
+		has_any_dsa_         = manifest.has_any_dsa;
 		has_any_ple_         = manifest.has_any_ple;
 		max_hc_low_rank_     = manifest.max_hc_low_rank;
 		min_qsa_kpool_       = manifest.min_qsa_kpool;
@@ -886,7 +958,7 @@ public:
 		}
 
 		/* YaRN-aware RoPE pair frequencies of the MLA positional branch (absent for NoPE). */
-		if (!experts_only_ && cfg_.is_deepseek_mla() && (manifest.has_any_mla || manifest.mtp.present)) {
+		if (!experts_only_ && cfg_.uses_mla() && (manifest.has_any_mla || manifest.mtp.present)) {
 			std::vector<float> inv_freq;
 			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, inv_freq);
 			if (!inv_freq.empty()) {
@@ -899,11 +971,11 @@ public:
 		/* Validate per-workgroup LDS footprint against RDNA 4 (gfx1201) 64 KiB LDS limit */
 		if (!experts_only_) {
 			constexpr size_t kMaxLdsBytes = 65536u;
-			const bool need_full_lds = !cfg_.is_deepseek_mla() && (has_any_full_ ||
+			const bool need_full_lds = !cfg_.uses_mla() && (has_any_full_ ||
 				(mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention));
 			const bool need_linear_lds = has_any_linear_ ||
 				(mtp_.loaded && mtp_.layer.kind == LayerKind::LinearAttention);
-			const bool need_moe_router_lds = !cfg_.is_deepseek_mla() && (has_any_moe_ ||
+			const bool need_moe_router_lds = !cfg_.uses_mla() && (has_any_moe_ ||
 				(mtp_.loaded && mtp_.layer.is_moe));
 			const bool need_qsa_lds = has_any_qsa_ ||
 				(mtp_.loaded && mtp_.layer.has_qsa);
@@ -967,11 +1039,12 @@ public:
 			geom.layer_end        = layer_end_;
 			geom.n_kv_heads       = cfg_.n_kv_heads;
 			/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
-			geom.head_dim         = cfg_.is_deepseek_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
-			geom.latent_kv        = cfg_.is_deepseek_mla();
+			geom.head_dim         = cfg_.uses_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
+			geom.latent_kv        = cfg_.uses_mla();
 			geom.indexer_head_dim = cfg_.indexer_head_dim;
 			geom.experts_only     = experts_only_;
 			geom.has_mtp          = mtp_.loaded;
+			geom.mtp_dsa_idx_dim  = (mtp_.loaded && cfg_.is_glm5() && mtp_.layer.has_dsa) ? cfg_.glm5.dsa.head_dim : 0u;
 			geom.has_ple          = cfg_.has_ple() && has_any_ple_;
 			if (!experts_only_) {
 				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
@@ -994,6 +1067,11 @@ public:
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
 						ld.s_bytes    = s_b;
+					} else if (lw.kind == LayerKind::KdaLinearAttention) {
+						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
+						ld.s_bytes    = cfg_.glm5.kda.delta_state_elems() * sizeof(float);
+					} else if (lw.kind == LayerKind::DsaMla) {
+						ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
 					}
 					if (lw.has_ple)
 						ld.ple_conv_bytes = ple_b;
@@ -1419,9 +1497,10 @@ public:
 	{
 		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
 			return -EINVAL;
-		if (!cfg_.has_mhc() && !output_norm_w_)
+		const bool glm5_head = cfg_.is_glm5();
+		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
 			return -EINVAL;
-		if (cfg_.has_mhc() && !hc_head_.valid)
+		if (cfg_.has_mhc() && !glm5_head && !hc_head_.valid)
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || !hidden_buf_)
 			return -EINVAL;
@@ -1436,7 +1515,26 @@ public:
 			return rc;
 
 		void *lm_in = x_norm_buf_;
-		if (cfg_.has_mhc()) {
+		if (glm5_head) {
+			/*
+			 * GLM-5.3 head: the mean of the hc streams, RMS-normalized. With an MTP block the normalized rows of every token
+			 * stay in h_nextn_buf_ ([n_tokens][d_model]): the first draft's h is the trunk's head-normed hidden.
+			 */
+			const uint32_t rows = h_nextn_buf_ ? n_tokens : out_tokens;
+			const uint32_t row0 = h_nextn_buf_ ? 0u : first_t;
+			void *src = ptr_add_bytes(hidden_buf_, static_cast<size_t>(row0) * cfg_.residual_dim() * sizeof(float));
+			rc = launch_mhc_mean_collapse(src, x_norm_buf_, rows);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(x_norm_buf_, 0u, output_norm_w_, h_nextn_buf_ ? h_nextn_buf_ : x_norm_buf_,
+					    rows, cfg_.d_model, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			if (h_nextn_buf_) {
+				h_nextn_tokens_ = n_tokens;
+				lm_in = ptr_add_bytes(h_nextn_buf_, static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+			}
+		} else if (cfg_.has_mhc()) {
 			/* Save pre-output_hc 4-stream residual for MTP */
 			if (h_nextn_buf_) {
 				const size_t h_bytes = static_cast<size_t>(n_tokens) *
@@ -1482,15 +1580,20 @@ public:
 	{
 		if (!has_head_ || !out_hidden || n_tokens == 0u)
 			return -EINVAL;
-		if (!cfg_.has_mhc() && !output_norm_w_)
+		const bool glm5_head = cfg_.is_glm5();
+		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
 			return -EINVAL;
-		if (cfg_.has_mhc() && !hc_head_.valid)
+		if (cfg_.has_mhc() && !glm5_head && !hc_head_.valid)
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || !hidden_buf_ || !x_norm_buf_)
 			return -EINVAL;
 
 		int rc = 0;
-		if (cfg_.has_mhc()) {
+		if (glm5_head) {
+			rc = launch_mhc_mean_collapse(hidden_buf_, x_norm_buf_, n_tokens);
+			if (rc == 0)
+				rc = launch_rmsnorm(x_norm_buf_, 0u, output_norm_w_, x_norm_buf_, n_tokens, cfg_.d_model, cfg_.rms_eps);
+		} else if (cfg_.has_mhc()) {
 			rc = run_mhc_pre_mix(hidden_buf_, 0u, hc_head_, n_tokens, x_norm_buf_, nullptr);
 		} else {
 			rc = launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
@@ -1712,7 +1815,7 @@ public:
 			bslots = batch_slots;
 			bpos   = batch_positions;
 		}
-		if (lw.kind == LayerKind::FullAttention && state_coord_.has_paged_kv()) {
+		if (layer_kind_has_kv(lw.kind) && state_coord_.has_paged_kv()) {
 			rc = sync_block_tables();
 			if (rc != 0)
 				return rc;
@@ -2009,7 +2112,7 @@ public:
 		if (scratch_tokens_ < n_tokens)
 			return -EINVAL;
 
-		const size_t h_dim   = cfg_.residual_dim();
+		const size_t h_dim   = cfg_.is_glm5() ? static_cast<size_t>(cfg_.d_model) : static_cast<size_t>(cfg_.residual_dim());
 		const size_t n_elems = static_cast<size_t>(n_tokens) * h_dim;
 		void  *src_buf = hidden_buf_;
 		size_t src_elem_off = 0u;
@@ -2020,7 +2123,19 @@ public:
 		} else {
 			const uint32_t row_off = (last_hidden_tokens_ >= n_tokens)
 						 ? (last_hidden_tokens_ - n_tokens) : 0u;
-			if (!cfg_.has_mhc()) {
+			if (cfg_.is_glm5()) {
+				/* GLM-5.3 hands the MTP block the head-normed d_model hidden, not its hc streams */
+				if (!output_norm_w_)
+					return -EINVAL;
+				void *rows = ptr_add_bytes(hidden_buf_, static_cast<size_t>(row_off) * cfg_.residual_dim() * sizeof(float));
+				int rc = launch_mhc_mean_collapse(rows, x_norm_buf_, n_tokens);
+				if (rc == 0)
+					rc = launch_rmsnorm(x_norm_buf_, 0u, output_norm_w_, x_norm_buf_, n_tokens, cfg_.d_model, cfg_.rms_eps);
+				if (rc != 0)
+					return rc;
+				src_buf      = x_norm_buf_;
+				src_elem_off = 0u;
+			} else if (!cfg_.has_mhc()) {
 				if (!output_norm_w_)
 					return -EINVAL;
 				int rc = launch_rmsnorm(hidden_buf_, row_off * cfg_.d_model,
@@ -2054,6 +2169,8 @@ public:
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
+		if (cfg_.is_glm5())
+			return run_mtp_step_glm5(token_ids, pos, n_tokens, h_shared, h_offset, wire_f32, logits_out);
 
 		const bool mtp_uses_mhc = mtp_.layer.hc_attn.valid;
 		void *fallback_hn_buf = nullptr;
@@ -2274,7 +2391,10 @@ public:
 		return rc;
 	}
 
-	int sync() override
+	int sync() override { return sync_impl(); }
+
+	/* const so the clamped-SwiGLU expert path (run_moe_limited_experts) can drain the stream in the middle of a layer. */
+	int sync_impl() const
 	{
 		if (!hip_ || !stream_ || !sync_ev_)
 			return -ENODEV;
@@ -2301,6 +2421,117 @@ public:
 	}
 
 private:
+	/*
+	 * GLM-5.3 MTP block (embedded after the trunk or standalone on a [0, 0) slice): [RMSNorm(embed; enorm) | RMSNorm(h; hnorm)]
+	 * -> eh_proj, then one plain-residual DSA + MoE block with its own latent and indexer caches (no hyper-connections) and
+	 * shared_head.norm -> lm_head. The first draft's h is the trunk's head-normed [n_tokens][d_model] hidden (shared buffer);
+	 * chained drafts feed the block output from before shared_head.norm.
+	 */
+	int run_mtp_step_glm5(const int32_t *token_ids,
+			      uint32_t pos,
+			      uint32_t n_tokens,
+			      cinder_metal_buf_t *h_shared,
+			      size_t h_offset,
+			      bool wire_f32,
+			      float *logits_out)
+	{
+		const uint32_t d = cfg_.d_model;
+		if (mtp_.layer.kind != LayerKind::DsaMla || !mtp_.enorm_w || !mtp_.hnorm_w || mtp_.enorm_dim != d ||
+		    mtp_.hnorm_dim != d || mtp_.eh_proj.K != 2u * d || mtp_.eh_proj.R != d)
+			return -EINVAL;
+		void *head_norm = mtp_.head_norm_w ? mtp_.head_norm_w : output_norm_w_;
+		if (logits_out != nullptr && !head_norm)
+			return -EINVAL;
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const int32_t id = token_ids[t];
+			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
+				return -EINVAL;
+		}
+		const size_t h_elems = static_cast<size_t>(n_tokens) * d;
+		if (h_shared == nullptr && (mtp_h_tokens_ < n_tokens || !mtp_h_buf_))
+			return -EINVAL;
+
+		int rc = ensure_scratch(n_tokens);
+		if (rc != 0)
+			return rc;
+		const size_t logits_bytes = static_cast<size_t>(n_tokens) * cfg_.vocab_size * sizeof(float);
+		if (logits_out != nullptr) {
+			rc = ensure_logits_buf(logits_bytes);
+			if (rc != 0)
+				return rc;
+		}
+
+		size_t h_read_off = 0u;
+		if (h_shared != nullptr) {
+			rc = ensure_mtp_h_buf(n_tokens, false);
+			if (rc != 0)
+				return rc;
+			rc = import_f32_buf_from_shared(h_shared, h_offset, mtp_h_buf_, h_elems, wire_f32);
+			if (rc != 0)
+				return rc;
+			mtp_h_tokens_ = n_tokens;
+		} else {
+			h_read_off = static_cast<size_t>(mtp_h_tokens_ - n_tokens) * d;
+		}
+		void *h_read = ptr_add_bytes(mtp_h_buf_, h_read_off * sizeof(float));
+
+		int32_t single_tok_id = -1;
+		if (n_tokens == 1u) {
+			single_tok_id = token_ids[0];
+		} else {
+			if (token_ids_pending_) {
+				rc = sync();
+				if (rc != 0)
+					return rc;
+			}
+			host_token_ids_.assign(token_ids, token_ids + n_tokens);
+			rc = memcpy_async(token_ids_buf_, host_token_ids_.data(),
+					  static_cast<size_t>(n_tokens) * sizeof(int32_t), kHipMemcpyHostToDevice);
+			if (rc != 0)
+				return rc;
+			token_ids_pending_ = true;
+		}
+
+		rc = launch_embed(mtp_e_buf_, n_tokens, single_tok_id);
+		if (rc == 0)
+			rc = launch_rmsnorm(mtp_e_buf_, 0u, mtp_.enorm_w, mtp_e_buf_, n_tokens, d, cfg_.rms_eps);
+		if (rc == 0)
+			rc = launch_rmsnorm(h_read, 0u, mtp_.hnorm_w, mtp_h_norm_buf_, n_tokens, d, cfg_.rms_eps);
+		if (rc == 0)
+			rc = launch_concat_2d(mtp_e_buf_, mtp_h_norm_buf_, mtp_eh_buf_, n_tokens, d, d);
+		if (rc == 0)
+			rc = launch_matmul(mtp_eh_buf_, n_tokens, mtp_.eh_proj, nullptr, mtp_hidden_buf_);
+		if (rc != 0)
+			return rc;
+
+		/* the block runs on mtp_hidden_buf_ without touching the trunk's hidden_buf_ */
+		void *saved_hidden = hidden_buf_;
+		hidden_buf_        = mtp_hidden_buf_;
+		rc = run_full_layer(mtp_.layer, mtp_state_, pos, n_tokens, 0u, /*is_mtp=*/true);
+		hidden_buf_ = saved_hidden;
+		if (rc != 0)
+			return rc;
+
+		if (logits_out != nullptr) {
+			rc = launch_rmsnorm(mtp_hidden_buf_, 0u, head_norm, x_norm_buf_, n_tokens, d, cfg_.rms_eps);
+			if (rc == 0)
+				rc = launch_matmul(x_norm_buf_, n_tokens, lm_head_, nullptr, logits_buf_);
+			if (rc != 0)
+				return rc;
+		}
+		rc = memcpy_async(mtp_h_buf_, mtp_hidden_buf_, h_elems * sizeof(float), kHipMemcpyDeviceToDevice);
+		if (rc == 0 && logits_out != nullptr)
+			rc = memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
+		if (rc != 0)
+			return rc;
+		rc = sync();
+		if (rc == 0) {
+			h_nextn_tokens_ = 0u;
+			mtp_h_tokens_   = n_tokens;
+		}
+		return rc;
+	}
+
 	/* ------------------------------------------------------------------ */
 	/* Kernel symbol lookup                                               */
 	/* ------------------------------------------------------------------ */
@@ -2426,6 +2657,24 @@ private:
 			{"mla_prefill_flash",                 &HipBackend::fn_mla_flash_},
 			{"moe_router_noaux_tc",               &HipBackend::fn_moe_router_noaux_},
 			{"mla_swiglu_limit",                  &HipBackend::fn_mla_swiglu_limit_},
+			{"glm5_hc_mix_dot",                   &HipBackend::fn_glm5_hc_mix_dot_},
+			{"glm5_hc_pre",                       &HipBackend::fn_glm5_hc_pre_},
+			{"glm5_hc_post",                      &HipBackend::fn_glm5_hc_post_},
+			{"kda_decay_gate",                    &HipBackend::fn_kda_decay_gate_},
+			{"kda_conv_silu",                     &HipBackend::fn_kda_conv_silu_},
+			{"kda_decode_step",                   &HipBackend::fn_kda_decode_step_},
+			{"kda_chunk_wy_prep",                 &HipBackend::fn_kda_wy_prep_},
+			{"kda_chunk_wy_state",                &HipBackend::fn_kda_wy_state_},
+			{"kda_o_norm_gate",                   &HipBackend::fn_kda_o_norm_gate_},
+			{"dsa_k_norm_rope_commit",            &HipBackend::fn_dsa_k_commit_},
+			{"dsa_kpool_compress",                &HipBackend::fn_dsa_kpool_},
+			{"dsa_index_score",                   &HipBackend::fn_dsa_score_},
+			{"dsa_topk_select",                   &HipBackend::fn_dsa_topk_},
+			{"mla_decode_sparse_splitk_p1",       &HipBackend::fn_mla_sparse_p1_},
+			{"mla_decode_sparse_splitk_p2",       &HipBackend::fn_mla_sparse_p2_},
+			{"glm5_moe_gather_rows",              &HipBackend::fn_glm5_moe_gather_},
+			{"glm5_moe_scatter_add",              &HipBackend::fn_glm5_moe_scatter_},
+			{"glm5_swiglu_limit_fused",           &HipBackend::fn_glm5_swiglu_fused_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -2607,7 +2856,7 @@ private:
 	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
 	{
 		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_ ||
-		    cfg_.is_deepseek_mla())
+		    cfg_.uses_mla())
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
@@ -3043,6 +3292,14 @@ private:
 		hc = HipMhcWeights{};
 	}
 
+	void release_glm5_hc(HipGlm5Hc &hc)
+	{
+		free_dev(hc.fn);
+		free_dev(hc.base);
+		free_dev(hc.scale);
+		hc = HipGlm5Hc{};
+	}
+
 	void release_layer_weights(HipLayerWeights &lw)
 	{
 		free_dev(lw.attn_norm_w);
@@ -3101,6 +3358,24 @@ private:
 		free_dev(lw.mla_q_a_bias);
 		free_dev(lw.mla_kv_a_bias);
 		free_dev(lw.moe_router_bias);
+		release_glm5_hc(lw.glm5_hc_attn);
+		release_glm5_hc(lw.glm5_hc_ffn);
+		release_weight(lw.kda_f_a);
+		release_weight(lw.kda_f_b);
+		release_weight(lw.kda_g_a);
+		release_weight(lw.kda_g_b);
+		release_weight(lw.kda_b);
+		free_dev(lw.kda_a_log);
+		free_dev(lw.kda_dt_bias);
+		free_dev(lw.kda_o_norm);
+		free_dev(lw.kda_conv);
+		release_weight(lw.dsa_wq_b);
+		release_weight(lw.dsa_wk);
+		release_weight(lw.dsa_wproj);
+		release_weight(lw.dsa_gate);
+		free_dev(lw.dsa_k_norm_w);
+		free_dev(lw.dsa_k_norm_b);
+		free_dev(lw.dsa_ape);
 	}
 
 	void clear_weights()
@@ -3135,6 +3410,8 @@ private:
 		has_any_qsa_         = false;
 		has_any_mla_         = false;
 		has_any_ple_         = false;
+		has_any_kda_         = false;
+		has_any_dsa_         = false;
 		experts_only_        = false;
 		min_qsa_kpool_       = 0u;
 		max_d_ff_            = 0u;
@@ -3171,6 +3448,8 @@ private:
 		free_dev(st.v_pool);
 		free_dev(st.idx_k_raw);
 		free_dev(st.idx_k_pool);
+		free_dev(st.dsa_idx);
+		free_dev(st.dsa_pool);
 		free_dev(st.conv_state);
 		free_dev(st.delta_s);
 		free_dev(st.snap_conv_state);
@@ -3186,7 +3465,7 @@ private:
 	bool range_has_full_attn(uint32_t layer_start, uint32_t layer_end) const
 	{
 		for (uint32_t l = layer_start; l < layer_end; l++) {
-			if (layers_[l - layer_start_].kind == LayerKind::FullAttention)
+			if (layer_kind_has_kv(layers_[l - layer_start_].kind))
 				return true;
 		}
 		return false;
@@ -3338,10 +3617,10 @@ private:
 			      size_t v_pool_bytes = 0u)
 	{
 		const size_t ns = static_cast<size_t>(max_slots);
-		if (lw.kind == LayerKind::FullAttention) {
+		if (layer_kind_has_kv(lw.kind)) {
 			if (is_mtp) {
 				/* MLA keeps one compressed [c_kv | k_pe] row per token and no V cache. */
-				const bool   latent    = cfg_.is_deepseek_mla();
+				const bool   latent    = cfg_.uses_mla();
 				const size_t row_elems = latent ? static_cast<size_t>(cfg_.mla.kv_row_elems())
 								: static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
 				const size_t kv_bytes  = static_cast<size_t>(max_seq) * row_elems * sizeof(uint16_t);
@@ -3389,13 +3668,33 @@ private:
 				    memset_async(st.idx_k_pool, 0, total_pool) != 0)
 					return -EIO;
 			}
+			if (lw.has_dsa) {
+				/* GLM-5.3 indexer: per-token [key | pool gate] rows (the state snapshot's wire format) and the pooled keys */
+				const DsaIndexerParams &dp = cfg_.glm5.dsa;
+				st.dsa_idx_bytes  = static_cast<size_t>(max_seq) * 2u * dp.head_dim * sizeof(float);
+				st.dsa_pool_bytes = (static_cast<size_t>(max_seq / dp.kpool) + 2u) * dp.head_dim * sizeof(float);
+				const size_t total_idx  = ns * st.dsa_idx_bytes;
+				const size_t total_pool = ns * st.dsa_pool_bytes;
+				st.dsa_idx  = alloc_dev(total_idx);
+				st.dsa_pool = alloc_dev(total_pool);
+				if (!st.dsa_idx || !st.dsa_pool)
+					return -ENOMEM;
+				if (memset_async(st.dsa_idx, 0, total_idx) != 0 || memset_async(st.dsa_pool, 0, total_pool) != 0)
+					return -EIO;
+				st.dsa_pooled.assign(ns, 0u);
+			}
 		} else {
-			const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
-						 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
-						 : 0u;
-			st.conv_bytes = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
-			st.s_bytes    = static_cast<size_t>(cfg_.ssm_val_heads) *
-					cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
+			if (lw.kind == LayerKind::KdaLinearAttention) {
+				st.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
+				st.s_bytes    = cfg_.glm5.kda.delta_state_elems() * sizeof(float);
+			} else {
+				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
+							 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
+							 : 0u;
+				st.conv_bytes = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist * sizeof(float);
+				st.s_bytes    = static_cast<size_t>(cfg_.ssm_val_heads) *
+						cfg_.ssm_key_dim * cfg_.ssm_val_dim * sizeof(float);
+			}
 			if (st.conv_bytes > 0u) {
 				const size_t total_conv = ns * st.conv_bytes;
 				st.conv_state      = alloc_dev(total_conv);
@@ -3449,6 +3748,8 @@ private:
 		zero_buf(st.conv_state, st.conv_bytes);
 		zero_buf(st.delta_s, st.s_bytes);
 		zero_buf(st.ple_conv_state, st.ple_conv_bytes);
+		for (size_t s = slot_start; s < static_cast<size_t>(slot_start) + ns && s < st.dsa_pooled.size(); s++)
+			st.dsa_pooled[s] = 0u; /* the pooled keys are rebuilt from rows written after the reset */
 		if (slot_start == 0u) {
 			if (st.snap_conv_state && st.conv_bytes > 0u)
 				(void)memset_async(st.snap_conv_state, 0, st.conv_bytes);
@@ -3543,12 +3844,41 @@ private:
 		free_dev(mla_kpe_buf_);
 		free_dev(mla_kvb_buf_);
 		free_dev(mla_ml_buf_);
+		free_dev(glm5_hc_dots_buf_);
+		free_dev(glm5_hc_sumsq_buf_);
+		free_dev(kda_raw_buf_);
+		free_dev(kda_conv_buf_);
+		free_dev(kda_f_buf_);
+		free_dev(kda_g_buf_);
+		free_dev(kda_b_buf_);
+		free_dev(kda_low_buf_);
+		free_dev(kda_y_buf_);
+		free_dev(kda_w_buf_);
+		free_dev(kda_u_buf_);
+		free_dev(kda_qd_buf_);
+		free_dev(kda_kd_buf_);
+		free_dev(kda_aq_buf_);
+		free_dev(kda_gl_buf_);
+		free_dev(dsa_ik_buf_);
+		free_dev(dsa_ig_buf_);
+		free_dev(dsa_iw_buf_);
+		free_dev(dsa_iq_buf_);
+		free_dev(dsa_scores_buf_);
+		free_dev(dsa_sel_buf_);
+		free_dev(dsa_cnt_buf_);
+		free_dev(moe_lim_x_buf_);
+		free_dev(moe_lim_g_buf_);
+		free_dev(moe_lim_u_buf_);
+		free_dev(moe_lim_rows_buf_);
+		free_dev(moe_lim_w_buf_);
 		scratch_tokens_     = 0u;
 		h_nextn_tokens_     = 0u;
 		last_hidden_tokens_ = 0u;
 		qsa_scores_max_blk_ = 0u;
 		qsa_sel_max_blk_    = 0u;
 		mla_chunk_keys_     = 0u;
+		kda_rows_           = 0u;
+		dsa_scores_max_blk_ = 0u;
 	}
 
 	void clear_scratch()
@@ -3615,13 +3945,19 @@ private:
 		const size_t need_qsa_sel = (!experts_only_ && has_any_qsa_ && qsa_kpool > 0u)
 					    ? std::max<size_t>(1u, static_cast<size_t>(cfg_.indexer_top_k) / qsa_kpool)
 					    : 0u;
+		const size_t need_dsa_blk = dsa_scratch_wanted()
+					    ? (std::max<size_t>(max_seq_len_, cfg_.max_seq_len) / cfg_.glm5.dsa.kpool + 2u)
+					    : 0u;
 		if (n_tokens <= scratch_tokens_ && x_norm_buf_ != nullptr &&
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
 		    qsa_sel_max_blk_ >= need_qsa_sel &&
 		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
 		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()) &&
 		    (mla_q_buf_ != nullptr || !mla_scratch_wanted()) &&
-		    (mla_kvb_buf_ != nullptr || !mla_prefill_scratch_wanted()))
+		    (mla_kvb_buf_ != nullptr || !mla_prefill_scratch_wanted()) &&
+		    dsa_scores_max_blk_ >= need_dsa_blk &&
+		    (kda_raw_buf_ != nullptr || !kda_scratch_wanted()) &&
+		    (moe_lim_x_buf_ != nullptr || !moe_limit_scratch_wanted()))
 			return 0;
 
 		int rc = sync();
@@ -3673,6 +4009,16 @@ private:
 				if (!moe_logits_buf_)
 					goto oom;
 			}
+			if (moe_limit_scratch_wanted()) {
+				/* clamped-SwiGLU experts run one at a time over the tokens routed to them (run_moe_limited_experts) */
+				moe_lim_x_buf_    = alloc_dev(static_cast<size_t>(cap) * d * sizeof(float));
+				moe_lim_g_buf_    = alloc_dev(static_cast<size_t>(cap) * 2u * cfg_.d_ff_expert * sizeof(float));
+				moe_lim_u_buf_    = alloc_dev(static_cast<size_t>(cap) * cfg_.d_ff_expert * sizeof(float));
+				moe_lim_rows_buf_ = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(uint32_t));
+				moe_lim_w_buf_    = alloc_dev(static_cast<size_t>(cap) * top_k * sizeof(float));
+				if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ || !moe_lim_w_buf_)
+					goto oom;
+			}
 		}
 
 		/*
@@ -3708,7 +4054,14 @@ private:
 				goto oom;
 		}
 
-		if (!experts_only_ && cfg_.has_mhc()) {
+		if (!experts_only_ && cfg_.is_glm5() && cfg_.has_mhc()) {
+			const size_t rows = (2u + static_cast<size_t>(cfg_.hc_mult)) * cfg_.hc_mult;
+			mhc_inject_buf_    = alloc_dev(static_cast<size_t>(cap) * glm5_mhc_inject_width(cfg_.hc_mult) * sizeof(float));
+			glm5_hc_dots_buf_  = alloc_dev(static_cast<size_t>(cap) * rows * sizeof(float));
+			glm5_hc_sumsq_buf_ = alloc_dev(static_cast<size_t>(cap) * sizeof(float));
+			if (!mhc_inject_buf_ || !glm5_hc_dots_buf_ || !glm5_hc_sumsq_buf_)
+				goto oom;
+		} else if (!experts_only_ && cfg_.has_mhc()) {
 			const size_t lr = std::max<uint32_t>(1u, max_hc_low_rank_);
 			mhc_xn_buf_     = alloc_dev(static_cast<size_t>(cap) * res_d * sizeof(float));
 			mhc_lo_buf_     = alloc_dev(static_cast<size_t>(cap) * lr * sizeof(float));
@@ -3720,7 +4073,7 @@ private:
 				goto oom;
 		}
 
-		if (!experts_only_ && (has_any_full_ || mtp_.loaded) && !cfg_.is_deepseek_mla()) {
+		if (!experts_only_ && (has_any_full_ || mtp_.loaded) && !cfg_.uses_mla()) {
 			const size_t q_raw_dim = has_any_gate_ ? (2u * q_dim) : q_dim;
 			q_raw_buf_    = alloc_dev(static_cast<size_t>(cap) * q_raw_dim * sizeof(float));
 			k_buf_        = alloc_dev(static_cast<size_t>(cap) * kv_dim * sizeof(float));
@@ -3745,8 +4098,8 @@ private:
 			mla_q_buf_      = alloc_dev(static_cast<size_t>(cap) * H * dq * sizeof(float));
 			mla_kv_raw_buf_ = alloc_dev(static_cast<size_t>(cap) * mp.kv_row_elems() * sizeof(float));
 			mla_attn_buf_   = alloc_dev(static_cast<size_t>(cap) * H * dv * sizeof(float));
-			mla_qabs_buf_   = alloc_dev(static_cast<size_t>(kMlaAbsMaxItems) * H * kvl * sizeof(float));
-			mla_olat_buf_   = alloc_dev(static_cast<size_t>(kMlaAbsMaxItems) * H * kvl * sizeof(float));
+			mla_qabs_buf_   = alloc_dev(static_cast<size_t>(mla_abs_items()) * H * kvl * sizeof(float));
+			mla_olat_buf_   = alloc_dev(static_cast<size_t>(mla_abs_items()) * H * kvl * sizeof(float));
 			if (!mla_q_buf_ || !mla_kv_raw_buf_ || !mla_attn_buf_ || !mla_qabs_buf_ || !mla_olat_buf_)
 				goto oom;
 			if (mp.q_lora_rank > 0u) {
@@ -3766,6 +4119,53 @@ private:
 					goto oom;
 				mla_chunk_keys_ = static_cast<uint32_t>(keys);
 			}
+		}
+
+		if (dsa_scratch_wanted()) {
+			/* DSA indexer: per-token keys / gates / head weights of a call, plus one sparse group's queries, scores and selection */
+			const DsaIndexerParams &dp = cfg_.glm5.dsa;
+			const size_t id      = dp.head_dim;
+			const size_t ih      = dp.n_heads;
+			const size_t keep    = std::max<size_t>(1u, dp.topk / dp.kpool);
+			const size_t max_blk = std::max<size_t>(16u, need_dsa_blk);
+			dsa_ik_buf_     = alloc_dev(static_cast<size_t>(cap) * id * sizeof(float));
+			dsa_ig_buf_     = alloc_dev(static_cast<size_t>(cap) * id * sizeof(float));
+			dsa_iw_buf_     = alloc_dev(static_cast<size_t>(cap) * ih * sizeof(float));
+			dsa_iq_buf_     = alloc_dev(static_cast<size_t>(kGlm5SparseItems) * ih * id * sizeof(float));
+			dsa_scores_buf_ = alloc_dev(static_cast<size_t>(kGlm5SparseItems) * max_blk * sizeof(float));
+			dsa_sel_buf_    = alloc_dev(static_cast<size_t>(kGlm5SparseItems) * keep * sizeof(uint32_t));
+			dsa_cnt_buf_    = alloc_dev(static_cast<size_t>(kGlm5SparseItems) * sizeof(uint32_t));
+			if (!dsa_ik_buf_ || !dsa_ig_buf_ || !dsa_iw_buf_ || !dsa_iq_buf_ || !dsa_scores_buf_ || !dsa_sel_buf_ ||
+			    !dsa_cnt_buf_)
+				goto oom;
+			dsa_scores_max_blk_ = max_blk;
+		}
+
+		if (kda_scratch_wanted()) {
+			/* KDA passes of kda_rows_ tokens: projections, convolved streams, gates, recurrence output, chunked WY scratch */
+			const KdaParams &kp = cfg_.glm5.kda;
+			const size_t W    = kp.width();
+			const size_t H    = kp.num_heads;
+			const size_t hd   = kp.head_dim;
+			const size_t rows = (std::min<size_t>(cap, kKdaSubBatch) / kKdaChunkSize) * kKdaChunkSize;
+			kda_raw_buf_  = alloc_dev(3u * rows * W * sizeof(float));
+			kda_conv_buf_ = alloc_dev(3u * rows * W * sizeof(float));
+			kda_f_buf_    = alloc_dev(rows * W * sizeof(float));
+			kda_g_buf_    = alloc_dev(rows * W * sizeof(float));
+			kda_b_buf_    = alloc_dev(rows * H * sizeof(float));
+			kda_low_buf_  = alloc_dev(rows * hd * sizeof(float));
+			kda_y_buf_    = alloc_dev(rows * W * sizeof(float));
+			kda_w_buf_    = alloc_dev(H * rows * hd * sizeof(float));
+			kda_u_buf_    = alloc_dev(H * rows * hd * sizeof(float));
+			kda_qd_buf_   = alloc_dev(H * rows * hd * sizeof(float));
+			kda_kd_buf_   = alloc_dev(H * rows * hd * sizeof(float));
+			kda_aq_buf_   = alloc_dev(H * rows * kKdaChunkSize * sizeof(float));
+			kda_gl_buf_   = alloc_dev(H * (rows / kKdaChunkSize) * hd * sizeof(float));
+			if (!kda_raw_buf_ || !kda_conv_buf_ || !kda_f_buf_ || !kda_g_buf_ || !kda_b_buf_ || !kda_low_buf_ ||
+			    !kda_y_buf_ || !kda_w_buf_ || !kda_u_buf_ || !kda_qd_buf_ || !kda_kd_buf_ || !kda_aq_buf_ ||
+			    !kda_gl_buf_)
+				goto oom;
+			kda_rows_ = static_cast<uint32_t>(rows);
 		}
 
 		if (!experts_only_ && has_any_qsa_ && cfg_.indexer_n_heads > 0u && cfg_.indexer_head_dim > 0u) {
@@ -4066,6 +4466,96 @@ private:
 		return upload_mla_kv_b_dense(m, lw.mla_kv_b);
 	}
 
+	/* GLM-5.3 generalized mHC site: fn, base and scale as FP32 (read by glm5_hc_mix_dot / glm5_hc_pre). */
+	int upload_glm5_hc(const Glm5HcWeightManifest &m, HipGlm5Hc &out)
+	{
+		const size_t hc = cfg_.hc_mult;
+		release_glm5_hc(out);
+		int rc = upload_f32_tensor(m.fn, (2u + hc) * hc * hc * cfg_.d_model, out.fn);
+		if (rc == 0)
+			rc = upload_f32_tensor(m.base, (2u + hc) * hc, out.base);
+		if (rc == 0)
+			rc = upload_f32_tensor(m.scale, 3u, out.scale);
+		if (rc != 0) {
+			release_glm5_hc(out);
+			return rc;
+		}
+		out.valid = true;
+		return 0;
+	}
+
+	/*
+	 * GLM-5.3 Kimi Delta Attention projections: matrices through the quant registry (q / k / v / output reuse the attention
+	 * slots), a_log / dt_bias / o_norm as FP32 and the q | k | v convolution taps as one [3 * width][kernel] FP32 matrix.
+	 */
+	int upload_kda_attention(const KdaAttnWeightManifest &a, HipLayerWeights &lw)
+	{
+		const KdaParams &kp = cfg_.glm5.kda;
+		const uint32_t   W  = kp.width();
+		const uint32_t   K  = kp.conv_kernel;
+		if (!a.q || !a.k || !a.v || !a.f_a || !a.f_b || !a.g_a || !a.g_b || !a.b || !a.output)
+			return -EINVAL;
+		int rc = 0;
+		if ((rc = upload_matrix_weight(*a.q, lw.attn_q)) != 0 || (rc = upload_matrix_weight(*a.k, lw.attn_k)) != 0 ||
+		    (rc = upload_matrix_weight(*a.v, lw.attn_v)) != 0 || (rc = upload_matrix_weight(*a.f_a, lw.kda_f_a)) != 0 ||
+		    (rc = upload_matrix_weight(*a.f_b, lw.kda_f_b)) != 0 ||
+		    (rc = upload_matrix_weight(*a.g_a, lw.kda_g_a)) != 0 ||
+		    (rc = upload_matrix_weight(*a.g_b, lw.kda_g_b)) != 0 || (rc = upload_matrix_weight(*a.b, lw.kda_b)) != 0 ||
+		    (rc = upload_matrix_weight(*a.output, lw.attn_output)) != 0 ||
+		    (rc = upload_f32_tensor(a.a_log, kp.num_heads, lw.kda_a_log)) != 0 ||
+		    (rc = upload_f32_tensor(a.dt_bias, W, lw.kda_dt_bias)) != 0 ||
+		    (rc = upload_f32_tensor(a.o_norm, kp.head_dim, lw.kda_o_norm)) != 0)
+			return rc;
+
+		std::vector<float> conv;
+		if (a.fused_conv) {
+			rc = load_conv1d_f32_from_store(active_store_, a.conv, K, 3u * W, upload_scratch_, conv);
+			if (rc != 0)
+				return rc;
+		} else {
+			const TensorView *parts[3] = {a.q_conv, a.k_conv, a.v_conv};
+			for (const TensorView *cv : parts) {
+				std::vector<float> part;
+				rc = load_conv1d_f32_from_store(active_store_, cv, K, W, upload_scratch_, part);
+				if (rc != 0)
+					return rc;
+				conv.insert(conv.end(), part.begin(), part.end());
+			}
+		}
+		if (conv.size() != static_cast<size_t>(3u) * W * K)
+			return -EINVAL;
+		return upload_raw_dev_rc(conv.data(), conv.size() * sizeof(float), lw.kda_conv);
+	}
+
+	/*
+	 * GLM-5.3 DSA indexer: wq_b / wk / weights_proj (and, for blocks of several keys, the key-pool gate) through the quant
+	 * registry; k_norm, its bias and the key-pool position bias as FP32. An uncompressed indexer (kpool == 1) pools a one-key
+	 * block as the key itself and ships neither pool tensor, so none is loaded.
+	 */
+	int upload_dsa_indexer(const DsaIndexerWeightManifest &d, HipLayerWeights &lw)
+	{
+		const DsaIndexerParams &dp = cfg_.glm5.dsa;
+		if (!lw.mla_q_lora || !d.wq_b || !d.wk || !d.weights_proj || !d.k_norm)
+			return -EINVAL; /* the indexer reads the normalized q_a latent */
+		if (dp.kpool > 1u && (!d.pool_gate || !d.pool_ape))
+			return -EINVAL; /* blocks of several keys are pooled by the gate and the position bias */
+		int rc = 0;
+		if ((rc = upload_matrix_weight(*d.wq_b, lw.dsa_wq_b)) != 0 ||
+		    (rc = upload_matrix_weight(*d.wk, lw.dsa_wk)) != 0 ||
+		    (rc = upload_matrix_weight(*d.weights_proj, lw.dsa_wproj)) != 0 ||
+		    (rc = upload_f32_tensor(d.k_norm, dp.head_dim, lw.dsa_k_norm_w)) != 0)
+			return rc;
+		if (d.k_norm_bias && (rc = upload_f32_tensor(d.k_norm_bias, dp.head_dim, lw.dsa_k_norm_b)) != 0)
+			return rc;
+		if (dp.kpool > 1u) {
+			if ((rc = upload_matrix_weight(*d.pool_gate, lw.dsa_gate)) != 0 ||
+			    (rc = upload_f32_tensor(d.pool_ape, static_cast<size_t>(dp.kpool) * dp.head_dim, lw.dsa_ape)) != 0)
+				return rc;
+		}
+		lw.has_dsa = true;
+		return 0;
+	}
+
 	int upload_layer(const LayerWeightManifest &m, HipLayerWeights &lw)
 	{
 		lw.kind = m.kind;
@@ -4087,6 +4577,12 @@ private:
 				return rc;
 		} else {
 			if ((rc = upload_f32_tensor(m.ffn_norm, cfg_.d_model, lw.ffn_norm_w)) != 0)
+				return rc;
+		}
+		if (m.glm5_hc_attn.valid) {
+			/* GLM-5.3: the generalized mHC mixes and collapses the streams, then the usual norms run on the collapsed row */
+			if ((rc = upload_glm5_hc(m.glm5_hc_attn, lw.glm5_hc_attn)) != 0 ||
+			    (rc = upload_glm5_hc(m.glm5_hc_ffn, lw.glm5_hc_ffn)) != 0)
 				return rc;
 		}
 
@@ -4119,9 +4615,16 @@ private:
 			lw.has_ple = true;
 		}
 
-		if (cfg_.is_deepseek_mla()) {
+		if (m.kda_attn.present) {
+			if ((rc = upload_kda_attention(m.kda_attn, lw)) != 0)
+				return rc;
+		} else if (cfg_.uses_mla()) {
 			if ((rc = upload_mla_attention(m.mla_attn, lw)) != 0)
 				return rc;
+			if (m.dsa_indexer.present && (rc = upload_dsa_indexer(m.dsa_indexer, lw)) != 0)
+				return rc;
+			if (m.kind == LayerKind::DsaMla && !lw.has_dsa)
+				return -EINVAL; /* a DSA layer without its indexer cannot select keys */
 		} else if (m.kind == LayerKind::FullAttention) {
 			lw.has_output_gate = m.full_attn.has_output_gate;
 			if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
@@ -5247,7 +5750,7 @@ private:
 	/* True when this instance runs MLA attention (a worker that serves only experts keeps no attention scratch). */
 	bool mla_scratch_wanted() const
 	{
-		return cfg_.is_deepseek_mla() && !experts_only_ && (has_any_mla_ || mtp_.loaded);
+		return cfg_.uses_mla() && !experts_only_ && (has_any_mla_ || mtp_.loaded);
 	}
 
 	/* True when the decompressed-prefill chunk scratch is provisioned (the Scalar path never uses it). */
@@ -5275,6 +5778,30 @@ private:
 		if (cfg_.n_heads == 0u || cfg_.n_heads >= kHipSplitKTargetWg)
 			return 1u;
 		return std::clamp((kHipSplitKTargetWg + cfg_.n_heads - 1u) / cfg_.n_heads, 2u, kMaxSplitK);
+	}
+
+	/* Queries one absorbed attention launch group covers (GLM-5.3 prefill also runs its sparse DSA groups this wide). */
+	uint32_t mla_abs_items() const
+	{
+		return cfg_.is_glm5() ? std::max(kMlaAbsMaxItems, kGlm5SparseItems) : kMlaAbsMaxItems;
+	}
+
+	/* True when this instance runs GLM-5.3 Kimi Delta Attention layers (a worker that serves only experts keeps no scratch). */
+	bool kda_scratch_wanted() const
+	{
+		return cfg_.is_glm5() && has_any_kda_ && !experts_only_;
+	}
+
+	/* True when this instance runs DSA layers (trunk or MTP block). */
+	bool dsa_scratch_wanted() const
+	{
+		return cfg_.is_glm5() && !experts_only_ && (has_any_dsa_ || (mtp_.loaded && mtp_.layer.has_dsa));
+	}
+
+	/* True when routed experts run the clamped SwiGLU (silu(min(gate, L)) * clamp(up, -L, L)) one expert at a time. */
+	bool moe_limit_scratch_wanted() const
+	{
+		return cfg_.swiglu_limit > 0.0f && (has_any_moe_ || (mtp_.loaded && mtp_.layer.is_moe));
 	}
 
 	uint32_t mla_split_count(uint32_t n_items, uint32_t max_seq) const
@@ -5390,7 +5917,7 @@ private:
 	 * (q_abs = W_UK^T q_nope), Split-K FlashDecoding reads only the compressed rows, and W_UV maps the latent
 	 * output back per head. Serves decode, small chunks, batched slots and prefill without matrix cores.
 	 * Batched items sit at positions batch_positions_buf_[i] of slot batch_slots_buf_[i]; an unbatched call
-	 * covers positions [pos_base, pos_base + n_items) of slot_id in sub-chunks of kMlaAbsMaxItems tokens.
+	 * covers positions [pos_base, pos_base + n_items) of slot_id in sub-chunks of mla_abs_items() tokens.
 	 */
 	int mla_attend_absorbed(const HipLayerWeights &lw,
 				void *k_cache,
@@ -5414,8 +5941,8 @@ private:
 		void               *bt    = block_table_buf_ ? block_table_buf_ : dummy_buf_;
 		void               *w_kvb = lw.mla_kv_b.bufs[0];
 
-		for (uint32_t off = 0u; off < n_items; off += kMlaAbsMaxItems) {
-			const uint32_t n       = std::min(kMlaAbsMaxItems, n_items - off);
+		for (uint32_t off = 0u; off < n_items; off += mla_abs_items()) {
+			const uint32_t n       = std::min(mla_abs_items(), n_items - off);
 			void          *q_c     = ptr_add_bytes(mla_q_buf_, static_cast<size_t>(off) * H * dq * sizeof(float));
 			void          *attn_c  = ptr_add_bytes(mla_attn_buf_, static_cast<size_t>(off) * H * dv * sizeof(float));
 			const uint32_t max_seq = batched ? batched_max_seq : (pos_base + off + n);
@@ -5523,6 +6050,367 @@ private:
 		return launch_matmul(mla_attn_buf_, n_items, lw.attn_output, lw.attn_output_bias, proj_buf_);
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* GLM-5.3-Flash: generalized mHC, Kimi Delta Attention, DSA (glm5_ops.hip) */
+	/* ------------------------------------------------------------------ */
+
+	/*
+	 * mHC pre-mix of one GLM-5.3 site: the mix is the flat stream state's projection by fn, RMS-normalized; its Sinkhorn
+	 * gates collapse the streams, the layer's RMSNorm yields the branch input (x_norm_buf_) and the post | comb record the
+	 * matching glm5_hc_post folds the branch output back with lands in mhc_inject_buf_.
+	 */
+	int run_glm5_hc_pre(const HipGlm5Hc &hc, void *norm_w, uint32_t n_tokens) const
+	{
+		const uint32_t hcm  = cfg_.hc_mult;
+		const uint32_t rows = (2u + hcm) * hcm;
+		const uint32_t flat = hcm * cfg_.d_model;
+		int rc = launch(fn_glm5_hc_mix_dot_, rows, n_tokens, 256u, 0u,
+				hidden_buf_, hc.fn, glm5_hc_dots_buf_, glm5_hc_sumsq_buf_, n_tokens, rows, flat);
+		if (rc != 0)
+			return rc;
+		return launch(fn_glm5_hc_pre_, n_tokens, 1u, 256u, 0u,
+			      hidden_buf_, glm5_hc_dots_buf_, glm5_hc_sumsq_buf_, hc.base, hc.scale, norm_w,
+			      x_norm_buf_, mhc_inject_buf_, n_tokens, hcm, cfg_.d_model,
+			      cfg_.glm5.sinkhorn_iters, cfg_.glm5.hc_eps, cfg_.rms_eps);
+	}
+
+	/* hidden[t][s] = post[s] * branch[t] + sum_j comb[j][s] * hidden[t][j], in place. */
+	int run_glm5_hc_post(void *branch, uint32_t n_tokens) const
+	{
+		return launch(fn_glm5_hc_post_, (cfg_.d_model + 255u) / 256u, n_tokens, 256u, 0u,
+			      hidden_buf_, branch, mhc_inject_buf_, n_tokens, cfg_.hc_mult, cfg_.d_model);
+	}
+
+	/*
+	 * One KDA sublayer for n_tokens tokens of slot_id (decode-sized calls step token by token, prefill-sized calls run the
+	 * chunked WY form) or, batched, for n_tokens single-token items of the slots in batch_slots_buf_. Unbatched calls
+	 * longer than the scratch (kda_rows_ tokens) run in passes: the conv history and the delta-rule state carry across them
+	 * exactly as across two calls.
+	 */
+	int run_kda_attention(const HipLayerWeights &lw,
+			      HipLayerState &st,
+			      uint32_t n_tokens,
+			      uint32_t slot_id,
+			      bool batched) const
+	{
+		const KdaParams &kp = cfg_.glm5.kda;
+		const uint32_t   W  = kp.width();
+		const uint32_t   H  = kp.num_heads;
+		const uint32_t   hd = kp.head_dim;
+		const uint32_t   K  = kp.conv_kernel;
+		/* conv_kernel == 1 keeps no convolution history: such a layer holds no conv_state, only the delta-rule state */
+		if (!kda_raw_buf_ || kda_rows_ == 0u || (st.conv_bytes > 0u && !st.conv_state) || !st.delta_s ||
+		    (batched && n_tokens > kda_rows_))
+			return -EINVAL;
+
+		const uint32_t d      = cfg_.d_model;
+		const uint32_t stride = kda_rows_ * W; /* elements between the q | k | v streams of the scratch */
+		const uint32_t b_flag = batched ? 1u : 0u;
+		const bool     rec    = !batched && slot_id == 0u && rec_history_enabled_ &&
+					(st.conv_bytes == 0u || st.hist_conv) && st.hist_s;
+		const uint32_t rec_h  = rec ? 1u : 0u;
+		const uint32_t max_sl = rec_history_max_slots_;
+		const uint32_t sl_off = st.hist_ssm_cursor;
+		const float    q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+		const float    eps     = 1e-6f;
+		void *slots  = batched ? batch_slots_buf_ : dummy_buf_;
+		void *hist_c = st.hist_conv ? st.hist_conv : dummy_buf_;
+		void *conv_st = st.conv_state ? st.conv_state : dummy_buf_; /* conv_kernel == 1: kept nowhere, never dereferenced */
+		void *hist_s = st.hist_s ? st.hist_s : dummy_buf_;
+		void *raw_k  = ptr_add_bytes(kda_raw_buf_, static_cast<size_t>(stride) * sizeof(float));
+		void *raw_v  = ptr_add_bytes(kda_raw_buf_, static_cast<size_t>(2u) * stride * sizeof(float));
+		void *conv_k = ptr_add_bytes(kda_conv_buf_, static_cast<size_t>(stride) * sizeof(float));
+		void *conv_v = ptr_add_bytes(kda_conv_buf_, static_cast<size_t>(2u) * stride * sizeof(float));
+
+		for (uint32_t t0 = 0u; t0 < n_tokens; t0 += kda_rows_) {
+			const uint32_t m = std::min(kda_rows_, n_tokens - t0);
+			void *x   = ptr_add_bytes(x_norm_buf_, static_cast<size_t>(t0) * d * sizeof(float));
+			void *out = ptr_add_bytes(proj_buf_, static_cast<size_t>(t0) * d * sizeof(float));
+
+			int rc = launch_matmul(x, m, lw.attn_q, nullptr, kda_raw_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x, m, lw.attn_k, nullptr, raw_k);
+			if (rc == 0)
+				rc = launch_matmul(x, m, lw.attn_v, nullptr, raw_v);
+			if (rc == 0)
+				rc = launch_matmul(x, m, lw.kda_f_a, nullptr, kda_low_buf_);
+			if (rc == 0)
+				rc = launch_matmul(kda_low_buf_, m, lw.kda_f_b, nullptr, kda_f_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x, m, lw.kda_g_a, nullptr, kda_low_buf_);
+			if (rc == 0)
+				rc = launch_matmul(kda_low_buf_, m, lw.kda_g_b, nullptr, kda_g_buf_);
+			if (rc == 0)
+				rc = launch_matmul(x, m, lw.kda_b, nullptr, kda_b_buf_);
+			if (rc != 0)
+				return rc;
+
+			/* per-channel log-decay of the f projection and beta = sigmoid(b), both in place */
+			rc = launch(fn_kda_decay_gate_, (m * W + 255u) / 256u, 1u, 256u, 0u,
+				    kda_f_buf_, lw.kda_dt_bias, lw.kda_a_log, kda_b_buf_, m, H, hd, kp.gate_lower_bound);
+			if (rc != 0)
+				return rc;
+
+			/* causal depthwise convolution + SiLU of q | k | v, carrying (and optionally recording) the history */
+			rc = launch3d(fn_kda_conv_silu_, (W + 255u) / 256u, 3u, batched ? m : 1u, 256u, 0u,
+				      kda_raw_buf_, lw.kda_conv, conv_st, kda_conv_buf_, hist_c, slots,
+				      m, W, K, slot_id, stride, b_flag, rec_h, max_sl, sl_off + t0);
+			if (rc != 0)
+				return rc;
+
+			if (!batched && !rec && m >= kMlaDecompressMinTokens) {
+				const uint32_t n_chunks = (m + kKdaChunkSize - 1u) / kKdaChunkSize;
+				rc = launch(fn_kda_wy_prep_, n_chunks, H, 256u, 0u,
+					    kda_conv_buf_, conv_k, conv_v, kda_f_buf_, kda_b_buf_,
+					    kda_w_buf_, kda_u_buf_, kda_qd_buf_, kda_kd_buf_, kda_aq_buf_, kda_gl_buf_,
+					    m, n_chunks, H, hd, q_scale, eps);
+				if (rc == 0)
+					rc = launch(fn_kda_wy_state_, H, (hd + 15u) / 16u, 128u, 0u,
+						    kda_w_buf_, kda_u_buf_, kda_qd_buf_, kda_kd_buf_, kda_aq_buf_, kda_gl_buf_,
+						    st.delta_s, kda_y_buf_, m, n_chunks, H, hd, slot_id);
+			} else {
+				rc = launch(fn_kda_decode_step_, H, batched ? m : 1u, 128u, 0u,
+					    kda_conv_buf_, conv_k, conv_v, kda_f_buf_, kda_b_buf_, st.delta_s, kda_y_buf_,
+					    hist_s, slots, m, H, hd, slot_id, b_flag, rec_h, max_sl, sl_off + t0, q_scale, eps);
+			}
+			if (rc != 0)
+				return rc;
+
+			rc = launch(fn_kda_o_norm_gate_, H, m, 128u, 0u, kda_y_buf_, kda_g_buf_, lw.kda_o_norm, m, H, hd, cfg_.rms_eps);
+			if (rc == 0)
+				rc = launch_matmul(kda_y_buf_, m, lw.attn_output, nullptr, out);
+			if (rc != 0)
+				return rc;
+		}
+		if (rec)
+			st.hist_ssm_cursor += n_tokens;
+		return 0;
+	}
+
+	/*
+	 * Leading items of positions [pos, pos + n) that attend every key: a query with seq = position + 1 pooled-block
+	 * count seq / kpool <= topk / kpool selects all of them, so the dense latent attention serves it exactly.
+	 */
+	uint32_t dsa_dense_prefix(uint32_t pos, uint32_t n) const
+	{
+		const DsaIndexerParams &dp = cfg_.glm5.dsa;
+		const uint64_t limit = static_cast<uint64_t>(dp.topk / dp.kpool + 1u) * dp.kpool - 1u; /* largest such seq */
+		return (limit <= pos) ? 0u : static_cast<uint32_t>(std::min<uint64_t>(n, limit - pos));
+	}
+
+	uint32_t dsa_idx_rows(const HipLayerState &st) const
+	{
+		return static_cast<uint32_t>(st.dsa_idx_bytes / (2u * static_cast<size_t>(cfg_.glm5.dsa.head_dim) * sizeof(float)));
+	}
+
+	/*
+	 * The indexer's per-token rows of n_tokens tokens: key (LayerNorm + RoPE) and key-pool gate land as [key | gate]
+	 * at the token's position of its slot; the head weights stay in dsa_iw_buf_ for the sparse groups. An uncompressed
+	 * indexer (kpool == 1) has no key-pool gate: its rows carry a zero gate half and the block is its own pooled key.
+	 */
+	int dsa_index_commit(const HipLayerWeights &lw,
+			     const HipLayerState &st,
+			     uint32_t n_tokens,
+			     uint32_t slot_id,
+			     uint32_t pos,
+			     bool batched) const
+	{
+		const DsaIndexerParams &dp = cfg_.glm5.dsa;
+		if (!dsa_ik_buf_ || !st.dsa_idx)
+			return -EINVAL;
+		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.dsa_wk, nullptr, dsa_ik_buf_);
+		if (rc == 0 && dp.kpool > 1u)
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.dsa_gate, nullptr, dsa_ig_buf_);
+		if (rc == 0)
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.dsa_wproj, nullptr, dsa_iw_buf_);
+		if (rc != 0)
+			return rc;
+		return launch(fn_dsa_k_commit_, n_tokens, 1u, 256u, 0u,
+			      dsa_ik_buf_, dsa_ig_buf_, lw.dsa_k_norm_w, lw.dsa_k_norm_b ? lw.dsa_k_norm_b : dummy_buf_,
+			      mla_inv_freq_buf_ ? mla_inv_freq_buf_ : dummy_buf_, st.dsa_idx,
+			      batched ? batch_slots_buf_ : dummy_buf_, batched ? batch_positions_buf_ : dummy_buf_,
+			      n_tokens, dp.head_dim, cfg_.mla.rope_dim(), slot_id, pos, dsa_idx_rows(st),
+			      batched ? 1u : 0u, lw.dsa_k_norm_b ? 1u : 0u, dp.kpool > 1u ? 1u : 0u, dp.rope_interleave ? 0u : 1u, 1e-6f);
+	}
+
+	/*
+	 * Pooled keys of the blocks that rows [pos, pos + n) of one slot complete. Blocks from the first one not pooled yet (or
+	 * from the block of pos, which a rewind or restore may have left stale) up to the last complete one are rebuilt.
+	 */
+	int dsa_pool_range(const HipLayerWeights &lw, HipLayerState &st, uint32_t slot, uint32_t pos, uint32_t n) const
+	{
+		const DsaIndexerParams &dp = cfg_.glm5.dsa;
+		if (slot >= st.dsa_pooled.size() || !st.dsa_pool)
+			return -EINVAL;
+		const uint32_t first = std::min(st.dsa_pooled[slot], pos / dp.kpool);
+		const uint32_t end   = (pos + n) / dp.kpool;
+		if (end > first) {
+			int rc = launch(fn_dsa_kpool_, end - first, 1u, 256u, 0u,
+					slot_ptr(st.dsa_idx, slot, st.dsa_idx_bytes), dp.kpool > 1u ? lw.dsa_ape : dummy_buf_,
+					slot_ptr(st.dsa_pool, slot, st.dsa_pool_bytes), first, dp.kpool, dp.head_dim,
+					dp.kpool > 1u ? 1u : 0u);
+			if (rc != 0)
+				return rc;
+		}
+		st.dsa_pooled[slot] = end;
+		return 0;
+	}
+
+	/*
+	 * Sparse absorbed attention of items [first, first + n_items) of the per-token buffers, in groups of kGlm5SparseItems:
+	 * indexer queries, block scores over the pooled keys, exact top-(topk / kpool) block selection and Split-K attention over
+	 * the selected blocks plus the tail tokens. Unbatched items sit at positions pos + row of slot_id; batched items (one per
+	 * slot, n_items <= kGlm5SparseItems) at the positions / slots of the batch metadata. An item whose pooled block count fits
+	 * the selection attends every key.
+	 */
+	int dsa_attend_sparse(const HipLayerWeights &lw,
+			      const HipLayerState &st,
+			      void *k_cache,
+			      uint32_t first,
+			      uint32_t n_items,
+			      uint32_t slot_id,
+			      uint32_t pos,
+			      bool batched,
+			      uint32_t batched_max_pos,
+			      bool contiguous) const
+	{
+		if (!dsa_iq_buf_ || !dsa_scores_buf_ || !dsa_sel_buf_ || !dsa_cnt_buf_ || !splitk_o_buf_ || !splitk_ml_buf_ ||
+		    !mla_qabs_buf_ || !mla_olat_buf_ || !st.dsa_pool || (batched && n_items > kGlm5SparseItems))
+			return -EINVAL;
+		const DsaIndexerParams &dp   = cfg_.glm5.dsa;
+		const MlaParams        &p    = cfg_.mla;
+		const MlaCacheView      view = mla_cache_view(contiguous);
+		const uint32_t H     = cfg_.n_heads;
+		const uint32_t nope  = p.qk_nope_head_dim;
+		const uint32_t rope  = p.rope_dim();
+		const uint32_t dq    = p.qk_head_dim();
+		const uint32_t dv    = p.v_head_dim;
+		const uint32_t kvl   = p.kv_lora_rank;
+		const uint32_t ih    = dp.n_heads;
+		const uint32_t id    = dp.head_dim;
+		const uint32_t kpool = dp.kpool;
+		const uint32_t keep  = dp.topk / dp.kpool;
+		const uint32_t max_blk     = static_cast<uint32_t>(dsa_scores_max_blk_);
+		const uint32_t pool_blocks = static_cast<uint32_t>(st.dsa_pool_bytes / (static_cast<size_t>(id) * sizeof(float)));
+		const float    w_scale     = 1.0f / std::sqrt(static_cast<float>(ih) * static_cast<float>(id));
+		const uint32_t b_flag      = batched ? 1u : 0u;
+		const uint32_t c_flag      = contiguous ? 1u : 0u;
+		void *bt    = block_table_buf_ ? block_table_buf_ : dummy_buf_;
+		void *w_kvb = lw.mla_kv_b.bufs[0];
+		void *slots = batched ? batch_slots_buf_ : dummy_buf_;
+		void *poss  = batched ? batch_positions_buf_ : dummy_buf_;
+
+		for (uint32_t off = 0u; off < n_items; off += kGlm5SparseItems) {
+			const uint32_t m   = std::min(kGlm5SparseItems, n_items - off);
+			const uint32_t row = first + off;
+			const uint32_t gp  = pos + row; /* position of the group's first item (unbatched) */
+			void *q_c    = ptr_add_bytes(mla_q_buf_, static_cast<size_t>(row) * H * dq * sizeof(float));
+			void *qr_c   = ptr_add_bytes(mla_qan_buf_, static_cast<size_t>(row) * p.q_lora_rank * sizeof(float));
+			void *iw_c   = ptr_add_bytes(dsa_iw_buf_, static_cast<size_t>(row) * ih * sizeof(float));
+			void *attn_c = ptr_add_bytes(mla_attn_buf_, static_cast<size_t>(row) * H * dv * sizeof(float));
+			const uint32_t max_pos = batched ? batched_max_pos : (gp + m - 1u);
+			const uint32_t max_np  = (max_pos + 1u) / kpool;
+			const uint32_t ns      = mla_split_count(m, std::min(max_pos + 1u, dp.topk + kpool));
+
+			/* indexer queries: iq = qr . wq_b, RoPE on the positional head of each indexer head */
+			int rc = launch_matmul(qr_c, m, lw.dsa_wq_b, nullptr, dsa_iq_buf_);
+			if (rc == 0 && rope > 0u) {
+				const uint64_t total = static_cast<uint64_t>(m) * ih * (rope >> 1);
+				rc = launch(fn_mla_rope_, (total + 255u) / 256u, 1u, 256u, 0u,
+					    dsa_iq_buf_, mla_inv_freq_buf_, poss, m, ih, ih * id, id, 0u, rope, gp,
+					    b_flag, 1.0f, dp.rope_interleave ? 0u : 1u);
+			}
+			/* absorbed MLA queries: q_abs = W_UK^T q_nope */
+			if (rc == 0)
+				rc = launch3d(fn_mla_absorb_q_, H, m, (kvl + 127u) / 128u, 128u, 0u,
+					      q_c, w_kvb, mla_qabs_buf_, m, H, nope, dv, kvl, dq);
+			/* block scores, exact top-k block selection (ascending), absorbed Split-K attention over the selection */
+			if (rc == 0)
+				rc = launch(fn_dsa_score_, (max_np + kDsaScoreBlocks - 1u) / kDsaScoreBlocks, m, 256u, 0u,
+					    dsa_iq_buf_, iw_c, st.dsa_pool, dsa_scores_buf_, slots, poss, m, ih, id, kpool, keep,
+					    slot_id, gp, pool_blocks, max_blk, b_flag, w_scale);
+			if (rc == 0)
+				rc = launch(fn_dsa_topk_, m, 1u, 256u, 0u,
+					    dsa_scores_buf_, poss, dsa_sel_buf_, dsa_cnt_buf_, m, kpool, keep, max_blk, gp, b_flag);
+			if (rc == 0)
+				rc = launch3d(fn_mla_sparse_p1_, H, m, ns, 128u, 0u,
+					      mla_qabs_buf_, q_c, k_cache, bt, dsa_sel_buf_, dsa_cnt_buf_,
+					      splitk_o_buf_, splitk_ml_buf_, slots, poss, m, H, kvl, rope, dq, nope,
+					      slot_id, gp, view.max_blocks, view.kv_type, view.row_bytes, b_flag, c_flag, ns,
+					      kpool, keep, p.attn_scale);
+			if (rc == 0)
+				rc = launch(fn_mla_sparse_p2_, H, m, 128u, 0u,
+					    splitk_o_buf_, splitk_ml_buf_, mla_olat_buf_, m, H, kvl, ns);
+			if (rc == 0)
+				rc = launch3d(fn_mla_absorb_o_, H, m, (dv + 15u) / 16u, 128u, 0u,
+					      mla_olat_buf_, w_kvb, attn_c, m, H, nope, dv, kvl);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/* One DSA attention sublayer for n_tokens consecutive tokens of one slot (or of the slot-0 MTP block). */
+	int run_dsa_attention(const HipLayerWeights &lw,
+			      HipLayerState &st,
+			      uint32_t pos,
+			      uint32_t n_tokens,
+			      uint32_t slot_id,
+			      bool is_mtp) const
+	{
+		int rc = mla_project_and_commit(lw, st, n_tokens, slot_id, pos, /*batched=*/false, is_mtp);
+		if (rc == 0)
+			rc = dsa_index_commit(lw, st, n_tokens, slot_id, pos, /*batched=*/false);
+		if (rc == 0)
+			rc = dsa_pool_range(lw, st, slot_id, pos, n_tokens);
+		if (rc != 0)
+			return rc;
+
+		void *k_cache = is_mtp ? st.k_cache : st.k_pool;
+		const uint32_t nd = dsa_dense_prefix(pos, n_tokens);
+		if (nd > 0u) {
+			rc = mla_decompress_prefill_ok(nd)
+				     ? mla_attend_decompressed(lw, k_cache, nd, slot_id, pos, is_mtp)
+				     : mla_attend_absorbed(lw, k_cache, nd, slot_id, pos, /*batched=*/false, 0u, is_mtp);
+			if (rc != 0)
+				return rc;
+		}
+		if (nd < n_tokens) {
+			rc = dsa_attend_sparse(lw, st, k_cache, nd, n_tokens - nd, slot_id, pos, /*batched=*/false, 0u, is_mtp);
+			if (rc != 0)
+				return rc;
+		}
+		return launch_matmul(mla_attn_buf_, n_tokens, lw.attn_output, lw.attn_output_bias, proj_buf_);
+	}
+
+	/* One DSA attention sublayer for n_items single-token decode items of distinct slots (batched decode). */
+	int run_dsa_attention_batched(const HipLayerWeights &lw,
+				      HipLayerState &st,
+				      const uint32_t *slots,
+				      const uint32_t *positions,
+				      uint32_t n_items) const
+	{
+		int rc = mla_project_and_commit(lw, st, n_items, 0u, 0u, /*batched=*/true, /*is_mtp=*/false);
+		if (rc == 0)
+			rc = dsa_index_commit(lw, st, n_items, 0u, 0u, /*batched=*/true);
+		if (rc != 0)
+			return rc;
+		uint32_t max_pos   = 0u;
+		bool     all_dense = true;
+		for (uint32_t i = 0u; i < n_items; i++) {
+			rc = dsa_pool_range(lw, st, slots[i], positions[i], 1u);
+			if (rc != 0)
+				return rc;
+			max_pos   = std::max(max_pos, positions[i]);
+			all_dense = all_dense && dsa_dense_prefix(positions[i], 1u) == 1u;
+		}
+		rc = all_dense ? mla_attend_absorbed(lw, st.k_pool, n_items, 0u, 0u, /*batched=*/true, max_pos + 1u, false)
+			       : dsa_attend_sparse(lw, st, st.k_pool, 0u, n_items, 0u, 0u, /*batched=*/true, max_pos, false);
+		if (rc != 0)
+			return rc;
+		return launch_matmul(mla_attn_buf_, n_items, lw.attn_output, lw.attn_output_bias, proj_buf_);
+	}
+
 	int run_attention_sublayer_impl(const HipLayerWeights &lw,
 					HipLayerState &st,
 					uint32_t pos,
@@ -5534,7 +6422,9 @@ private:
 					const GraphDecodeStep *ind = nullptr) const
 	{
 		int rc = 0;
-		if (lw.hc_attn.valid) {
+		if (lw.glm5_hc_attn.valid) {
+			rc = run_glm5_hc_pre(lw.glm5_hc_attn, lw.attn_norm_w, n_tokens);
+		} else if (lw.hc_attn.valid) {
 			rc = run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_attn,
 					     n_tokens, x_norm_buf_, mhc_inject_buf_);
 		} else {
@@ -5545,14 +6435,22 @@ private:
 			return rc;
 
 		if (batch_slots) {
-			if (lw.is_mla)
+			if (lw.kind == LayerKind::KdaLinearAttention)
+				rc = run_kda_attention(lw, st, n_tokens, 0u, /*batched=*/true);
+			else if (lw.has_dsa)
+				rc = run_dsa_attention_batched(lw, st, batch_slots, batch_positions, n_tokens);
+			else if (lw.is_mla)
 				rc = run_mla_attention_batched(lw, st, batch_positions, n_tokens);
 			else if (lw.kind == LayerKind::FullAttention)
 				rc = run_full_attention_batched(lw, st, batch_slots, batch_positions, n_tokens);
 			else
 				rc = run_linear_attention_batched(lw, st, n_tokens);
 		} else {
-			if (lw.is_mla)
+			if (lw.kind == LayerKind::KdaLinearAttention)
+				rc = run_kda_attention(lw, st, n_tokens, slot_id, /*batched=*/false);
+			else if (lw.has_dsa)
+				rc = run_dsa_attention(lw, st, pos, n_tokens, slot_id, is_mtp);
+			else if (lw.is_mla)
 				rc = run_mla_attention(lw, st, pos, n_tokens, slot_id, is_mtp);
 			else if (lw.kind == LayerKind::FullAttention)
 				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind);
@@ -5562,6 +6460,8 @@ private:
 		if (rc != 0)
 			return rc;
 
+		if (lw.glm5_hc_attn.valid)
+			return run_glm5_hc_post(proj_buf_, n_tokens);
 		if (lw.hc_attn.valid)
 			return run_mhc_post_combine(hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
 		return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
@@ -5569,6 +6469,8 @@ private:
 
 	int run_pre_ffn_norm(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
+		if (lw.glm5_hc_ffn.valid)
+			return run_glm5_hc_pre(lw.glm5_hc_ffn, lw.ffn_norm_w, n_tokens);
 		if (lw.hc_ffn.valid) {
 			return run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_ffn,
 					       n_tokens, x_norm_buf_, mhc_inject_buf_);
@@ -5579,6 +6481,8 @@ private:
 
 	int run_post_ffn_residual(const HipLayerWeights &lw, uint32_t n_tokens, void *ffn_out) const
 	{
+		if (lw.glm5_hc_ffn.valid)
+			return run_glm5_hc_post(ffn_out, n_tokens);
 		if (lw.hc_ffn.valid)
 			return run_mhc_post_combine(hidden_buf_, ffn_out, mhc_inject_buf_, n_tokens);
 		return launch_add_residual(hidden_buf_, ffn_out, n_tokens * cfg_.d_model);
@@ -5597,8 +6501,14 @@ private:
 			return rc;
 
 		if (n_ff > 0u) {
-			rc = launch(fn_swiglu_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
-				    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff);
+			if (cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
+				/* GLM-5.3 clamps its dense SwiGLU like the experts': silu(min(gate, L)) * clamp(up, -L, L) */
+				rc = launch(fn_mla_swiglu_limit_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
+					    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff, cfg_.swiglu_limit);
+			} else {
+				rc = launch(fn_swiglu_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
+					    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff);
+			}
 			if (rc != 0)
 				return rc;
 		}
@@ -5608,7 +6518,7 @@ private:
 
 	int launch_moe_router_topk(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
-		if (cfg_.is_deepseek_mla()) {
+		if (cfg_.uses_mla()) {
 			/* DeepSeek noaux_tc (sigmoid + score-correction bias + group limit) or V2 softmax group-limited greedy */
 			return launch(fn_moe_router_noaux_, n_tokens, 1u, 128u, 0u,
 				      moe_logits_buf_, lw.moe_router_bias ? lw.moe_router_bias : dummy_buf_,
@@ -5636,6 +6546,9 @@ private:
 		if (lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
 			return launch_zero_f32(out_buf, n_tokens * cfg_.d_model);
 
+		if (cfg_.swiglu_limit > 0.0f)
+			return run_moe_limited_experts(lw, n_tokens, out_buf);
+
 		const HipQuantLaunchCtx lc = quant_launch_ctx();
 		const HipExpertWeight &gate_w = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
 		const HipExpertWeight &up_w   = lw.moe_fused_gate_up ? lw.ffn_gate_up_exps : lw.ffn_up_exps;
@@ -5661,6 +6574,165 @@ private:
 			cfg_.d_ff_expert, cfg_.n_experts_used, lw.exp_start, lw.exp_end);
 	}
 
+	/*
+	 * Device view of one local expert of an expert tensor as an ordinary matrix: every plane advances by its expert stride and
+	 * nothing is copied, so the registry's matmul serves it whatever the quantization. (A fused gate_up tensor yields the
+	 * [gate | up] matrix of 2 * d_ff_expert rows.)
+	 */
+	int expert_weight_view(const HipExpertWeight &ew, uint32_t local, HipWeight &out) const
+	{
+		out = HipWeight{};
+		if (!ew.valid() || local >= ew.n_local)
+			return -EINVAL;
+		out.format         = ew.format;
+		out.type           = ew.type;
+		out.n_planes       = ew.n_planes;
+		out.bits           = ew.bits;
+		out.group_size     = ew.group_size;
+		out.format_flags   = ew.format_flags;
+		out.format_meta[0] = ew.format_meta[0];
+		out.format_meta[1] = ew.format_meta[1];
+		out.K              = ew.K;
+		out.R              = ew.R;
+		for (uint32_t p = 0u; p < ew.n_planes; p++) {
+			out.plane_dtypes[p]   = ew.plane_dtypes[p];
+			out.plane_layouts[p]  = ew.plane_layouts[p];
+			out.row_bytes[p]      = ew.row_bytes[p];
+			out.plane_bytes[p]    = static_cast<size_t>(ew.expert_stride[p] > 0u ? ew.expert_stride[p] : ew.plane_bytes[p]);
+			out.tile_r[p]         = ew.tile_r[p];
+			out.tile_k[p]         = ew.tile_k[p];
+			out.tile_row_phase[p] = 0u;
+			out.bufs[p]           = ptr_add_bytes(ew.bufs[p], static_cast<size_t>(ew.expert_stride[p]) * local);
+		}
+		return 0;
+	}
+
+	/*
+	 * Routed experts with the clamped SwiGLU (silu(min(gate, L)) * clamp(up, -L, L); the fused registry kernels cannot clamp).
+	 * The router's picks come back to the host once, the (token, slot) pairs of this partition group by local expert, and each
+	 * active expert runs gather -> gate / up matmuls -> clamped activation -> down matmul -> weighted scatter-add through the
+	 * registry's matmul on per-expert weight views: any weight format, no extra VRAM, one stream drain per MoE layer.
+	 */
+	int run_moe_limited_experts(const HipLayerWeights &lw, uint32_t n_tokens, void *out_buf) const
+	{
+		const uint32_t top_k   = cfg_.n_experts_used;
+		const uint32_t d       = cfg_.d_model;
+		const uint32_t d_ff    = cfg_.d_ff_expert;
+		const uint32_t n_local = lw.exp_end - lw.exp_start;
+		const size_t   total   = static_cast<size_t>(n_tokens) * top_k;
+		if (!moe_lim_x_buf_ || !moe_lim_g_buf_ || !moe_lim_u_buf_ || !moe_lim_rows_buf_ || !moe_lim_w_buf_ ||
+		    top_k == 0u || d_ff == 0u)
+			return -EINVAL;
+
+		host_lim_ids_.resize(total);
+		host_lim_wts_.resize(total);
+		int rc = memcpy_async(host_lim_ids_.data(), moe_exp_ids_buf_, total * sizeof(int32_t), kHipMemcpyDeviceToHost);
+		if (rc == 0)
+			rc = memcpy_async(host_lim_wts_.data(), moe_exp_weights_buf_, total * sizeof(float), kHipMemcpyDeviceToHost);
+		if (rc != 0) {
+			(void)sync_impl();
+			return rc;
+		}
+		rc = sync_impl();
+		if (rc != 0)
+			return rc;
+
+		/* CSR of the pairs routed to this partition: expert offsets, token rows and routing weights, expert after expert */
+		const auto local_of = [&](int32_t e) -> int64_t {
+			return (e >= 0 && static_cast<uint32_t>(e) >= lw.exp_start && static_cast<uint32_t>(e) < lw.exp_end)
+				       ? static_cast<int64_t>(static_cast<uint32_t>(e) - lw.exp_start)
+				       : -1;
+		};
+		host_lim_offsets_.assign(static_cast<size_t>(n_local) + 1u, 0u);
+		for (size_t i = 0u; i < total; i++) {
+			const int64_t le = local_of(host_lim_ids_[i]);
+			if (le >= 0)
+				host_lim_offsets_[static_cast<size_t>(le) + 1u]++;
+		}
+		for (uint32_t e = 0u; e < n_local; e++)
+			host_lim_offsets_[e + 1u] += host_lim_offsets_[e];
+		const uint32_t n_pairs = host_lim_offsets_[n_local];
+		host_lim_rows_.assign(std::max<size_t>(1u, n_pairs), 0u);
+		host_lim_row_wts_.assign(std::max<size_t>(1u, n_pairs), 0.0f);
+		{
+			std::vector<uint32_t> fill(host_lim_offsets_.begin(), host_lim_offsets_.end() - 1);
+			for (size_t i = 0u; i < total; i++) {
+				const int64_t le = local_of(host_lim_ids_[i]);
+				if (le < 0)
+					continue;
+				const uint32_t o = fill[static_cast<size_t>(le)]++;
+				host_lim_rows_[o]    = static_cast<uint32_t>(i / top_k);
+				host_lim_row_wts_[o] = host_lim_wts_[i];
+			}
+		}
+
+		rc = launch_zero_f32(out_buf, n_tokens * d);
+		if (rc != 0 || n_pairs == 0u)
+			return rc;
+		rc = memcpy_async(moe_lim_rows_buf_, host_lim_rows_.data(), n_pairs * sizeof(uint32_t), kHipMemcpyHostToDevice);
+		if (rc == 0)
+			rc = memcpy_async(moe_lim_w_buf_, host_lim_row_wts_.data(), n_pairs * sizeof(float), kHipMemcpyHostToDevice);
+		if (rc != 0) {
+			(void)sync_impl();
+			return rc;
+		}
+
+		const bool             fused  = lw.moe_fused_gate_up;
+		const HipExpertWeight &gate_w = fused ? lw.ffn_gate_up_exps : lw.ffn_gate_exps;
+		for (uint32_t e = 0u; e < n_local; e++) {
+			const uint32_t o = host_lim_offsets_[e];
+			const uint32_t c = host_lim_offsets_[e + 1u] - o;
+			if (c == 0u)
+				continue;
+			HipWeight wg, wu, wd;
+			rc = expert_weight_view(gate_w, e, wg);
+			if (rc == 0 && !fused)
+				rc = expert_weight_view(lw.ffn_up_exps, e, wu);
+			if (rc == 0)
+				rc = expert_weight_view(lw.ffn_down_exps, e, wd);
+			if (rc != 0) {
+				(void)sync_impl();
+				return rc;
+			}
+			/* A real router picks an expert once per token, so c <= n_tokens; the chunks only bound the gather scratch. */
+			const uint32_t chunk = std::max(1u, scratch_tokens_);
+			for (uint32_t r0 = 0u; r0 < c; r0 += chunk) {
+				const uint32_t cc    = std::min(chunk, c - r0);
+				const uint32_t n_act = cc * d_ff;
+				void *rows = ptr_add_bytes(moe_lim_rows_buf_, (static_cast<size_t>(o) + r0) * sizeof(uint32_t));
+				void *wts  = ptr_add_bytes(moe_lim_w_buf_, (static_cast<size_t>(o) + r0) * sizeof(float));
+				rc = launch(fn_glm5_moe_gather_, (d + 255u) / 256u, cc, 256u, 0u,
+					    x_norm_buf_, rows, moe_lim_x_buf_, cc, d);
+				if (fused) {
+					/* one matmul of the [gate | up] rows, then the clamped activation of its two halves */
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_x_buf_, cc, wg, nullptr, moe_lim_g_buf_);
+					if (rc == 0)
+						rc = launch(fn_glm5_swiglu_fused_, (d_ff + 255u) / 256u, cc, 256u, 0u,
+							    moe_lim_g_buf_, moe_lim_u_buf_, cc, d_ff, cfg_.swiglu_limit);
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_u_buf_, cc, wd, nullptr, moe_lim_x_buf_);
+				} else {
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_x_buf_, cc, wg, nullptr, moe_lim_g_buf_);
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_x_buf_, cc, wu, nullptr, moe_lim_u_buf_);
+					if (rc == 0)
+						rc = launch(fn_mla_swiglu_limit_, (n_act + 255u) / 256u, 1u, 256u, 0u,
+							    moe_lim_g_buf_, moe_lim_u_buf_, moe_lim_g_buf_, n_act, cfg_.swiglu_limit);
+					if (rc == 0)
+						rc = launch_matmul(moe_lim_g_buf_, cc, wd, nullptr, moe_lim_x_buf_);
+				}
+				if (rc == 0)
+					rc = launch(fn_glm5_moe_scatter_, (d + 255u) / 256u, cc, 256u, 0u,
+						    moe_lim_x_buf_, rows, wts, out_buf, cc, d);
+				if (rc != 0)
+					return rc;
+			}
+		}
+		return 0;
+	}
+
 	bool moe_layer_supports_grouped(const HipLayerWeights &lw) const
 	{
 		if (!lw.is_moe || lw.exp_end <= lw.exp_start || !lw.ffn_down_exps.valid())
@@ -5676,6 +6748,8 @@ private:
 	{
 		if (active_matmul_path() == MatmulPath::Scalar)
 			return false;
+		if (cfg_.swiglu_limit > 0.0f)
+			return false; /* the clamped-SwiGLU experts run one expert at a time (run_moe_limited_experts) */
 		if (!has_any_moe_ && !(mtp_.loaded && mtp_.layer.is_moe))
 			return false;
 		const uint32_t n_local = (exp_end_ > exp_start_) ? (exp_end_ - exp_start_) : 0u;
@@ -6032,7 +7106,7 @@ private:
 			return 0;
 		if (states_.size() != layers_.size())
 			return -EINVAL;
-		if (!has_any_linear_ && !has_any_ple_)
+		if (!has_any_linear_ && !has_any_kda_ && !has_any_ple_)
 			return 0;
 
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
@@ -6097,7 +7171,7 @@ private:
 			       const KvBlockPool &initial_pool) override
 	{
 		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */
-		const bool want_splitk = plan.has_paged_kv || (cfg_.is_deepseek_mla() && mtp_.loaded);
+		const bool want_splitk = plan.has_paged_kv || (cfg_.uses_mla() && mtp_.loaded);
 		size_t bt_bytes        = 0u;
 		size_t splitk_o_bytes  = 0u;
 		size_t splitk_ml_bytes = 0u;
@@ -6107,11 +7181,11 @@ private:
 			/*
 			 * Split-K decode scratch: one normalized partial per (item, head, split). GQA partials are
 			 * head_dim wide for plan.max_slots items and kMaxSplitK splits; MLA partials are kv_lora_rank
-			 * wide (the latent output) for up to kMlaAbsMaxItems items and the largest split count
+			 * wide (the latent output) for up to mla_abs_items() items and the largest split count
 			 * choose_split_k() can pick for n_heads.
 			 */
-			const bool     mla      = cfg_.is_deepseek_mla();
-			const uint64_t n_items  = mla ? kMlaAbsMaxItems : plan.max_slots;
+			const bool     mla      = cfg_.uses_mla();
+			const uint64_t n_items  = mla ? mla_abs_items() : plan.max_slots;
 			const uint64_t n_splits = mla ? mla_split_capacity() : kMaxSplitK;
 			const uint64_t o_dim    = mla ? cfg_.mla.kv_lora_rank : cfg_.head_dim;
 			uint64_t sh = 0u, shs = 0u, shsd = 0u, ob = 0u, mlb = 0u;
@@ -6125,6 +7199,14 @@ private:
 				return -EINVAL;
 			splitk_o_bytes  = static_cast<size_t>(ob);
 			splitk_ml_bytes = static_cast<size_t>(mlb);
+		}
+
+		/* The DSA top-k select keeps one bit per pooled block of a sequence in LDS. */
+		if ((has_any_dsa_ || (mtp_.loaded && mtp_.layer.has_dsa)) && cfg_.glm5.dsa.kpool > 0u &&
+		    static_cast<uint64_t>(plan.max_seq_len / cfg_.glm5.dsa.kpool) + 2u > kDsaMaxBlocks) {
+			std::fprintf(stderr, "HipBackend: DSA context %u tokens exceeds the %u pooled blocks the top-k select holds\n",
+				     plan.max_seq_len, kDsaMaxBlocks);
+			return -EINVAL;
 		}
 
 		int rc = bind_thread();
@@ -6162,8 +7244,8 @@ private:
 				rc = -ENOMEM;
 				goto fail;
 			}
-			splitk_max_items_ = cfg_.is_deepseek_mla() ? kMlaAbsMaxItems : max_slots_;
-			mla_splitk_cap_   = cfg_.is_deepseek_mla() ? mla_split_capacity() : 1u;
+			splitk_max_items_ = cfg_.uses_mla() ? mla_abs_items() : max_slots_;
+			mla_splitk_cap_   = cfg_.uses_mla() ? mla_split_capacity() : 1u;
 		}
 
 		states_.resize(layers_.size());
@@ -6369,6 +7451,10 @@ private:
 					dev_ptr = mtp_state_.k_cache;
 				} else if (op.aux_kind == StateAuxKind::MtpV) {
 					dev_ptr = mtp_state_.v_cache;
+				} else if (op.aux_kind == StateAuxKind::MtpDsaIdx) {
+					dev_ptr = mtp_state_.dsa_idx;
+					if (!batch.is_read && !mtp_state_.dsa_pooled.empty())
+						mtp_state_.dsa_pooled[0] = 0u; /* rewritten rows: the pooled keys are rebuilt on demand */
 				} else {
 					if (op.layer_idx >= states_.size())
 						return fail_drain(-EINVAL);
@@ -6385,6 +7471,11 @@ private:
 						break;
 					case StateAuxKind::PleConv:
 						dev_ptr = slot_ptr(st.ple_conv_state, op.slot_id, st.ple_conv_bytes);
+						break;
+					case StateAuxKind::DsaIdx:
+						dev_ptr = slot_ptr(st.dsa_idx, op.slot_id, st.dsa_idx_bytes);
+						if (!batch.is_read && op.slot_id < st.dsa_pooled.size())
+							st.dsa_pooled[op.slot_id] = 0u; /* rewritten rows: the pooled keys are rebuilt on demand */
 						break;
 					default:
 						return fail_drain(-EINVAL);
@@ -6470,7 +7561,7 @@ private:
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
 	DecodeStepArgs      h_step_args_{};
-	bool                step_args_pending_ = false;   /* the async upload of h_step_args_ is still in flight */
+	mutable bool        step_args_pending_ = false;   /* the async upload of h_step_args_ is still in flight */
 
 	/* Resolved HSACO kernel functions (format-specific quant kernels live in quant_registry_) */
 	HipQuantRegistry quant_registry_;
@@ -6595,7 +7686,7 @@ private:
 	BackendStateCoordinator state_coord_;
 	void                 *block_table_buf_     = nullptr;
 	std::vector<uint32_t> host_block_table_;
-	bool                  block_table_pending_ = false;
+	mutable bool          block_table_pending_ = false;
 	void                 *splitk_o_buf_        = nullptr;
 	void                 *splitk_ml_buf_       = nullptr;
 	uint32_t              splitk_max_items_    = 0u;
@@ -6605,8 +7696,8 @@ private:
 	uint32_t             scratch_tokens_    = 0u;
 	size_t               logits_cap_        = 0u;
 	size_t               wire_f16_cap_      = 0u;
-	bool                 token_ids_pending_   = false;
-	bool                 batch_meta_pending_  = false;
+	mutable bool         token_ids_pending_   = false;
+	mutable bool         batch_meta_pending_  = false;
 	uint32_t             batch_meta_cached_n_ = 0u;
 	uint32_t             host_batch_slots_[kMaxBatchSlots]{};
 	uint32_t             host_batch_positions_[kMaxBatchSlots]{};
@@ -6688,13 +7779,71 @@ private:
 	void    *mla_qan_buf_      = nullptr; /* float [cap, q_lora_rank]: q_a_norm output */
 	void    *mla_kv_raw_buf_   = nullptr; /* float [cap, kv_lora_rank + rope]: kv_a output */
 	void    *mla_attn_buf_     = nullptr; /* float [cap, n_heads * v_head_dim]: attention output / flash O accumulator */
-	void    *mla_qabs_buf_     = nullptr; /* float [kMlaAbsMaxItems, n_heads, kv_lora_rank]: absorbed queries */
-	void    *mla_olat_buf_     = nullptr; /* float [kMlaAbsMaxItems, n_heads, kv_lora_rank]: latent attention outputs */
+	void    *mla_qabs_buf_     = nullptr; /* float [mla_abs_items(), n_heads, kv_lora_rank]: absorbed queries */
+	void    *mla_olat_buf_     = nullptr; /* float [mla_abs_items(), n_heads, kv_lora_rank]: latent attention outputs */
 	void    *mla_ckv_buf_      = nullptr; /* float [mla_chunk_keys_, kv_lora_rank]: gathered c_kv of one key chunk */
 	void    *mla_kpe_buf_      = nullptr; /* float [mla_chunk_keys_, max(rope, 1)]: gathered k_pe */
 	void    *mla_kvb_buf_      = nullptr; /* float [mla_chunk_keys_, n_heads * (nope + v)]: decompressed k_nope | v */
 	void    *mla_ml_buf_       = nullptr; /* float [cap, n_heads, 2]: flash running (m, l) */
 	uint32_t mla_chunk_keys_   = 0u;      /* keys per decompressed prefill chunk the scratch holds */
+
+	/* GLM-5.3-Flash (ArchKind::Glm5Next) scratch (see ensure_scratch): generalized mHC, KDA, DSA indexer, clamped-SwiGLU experts */
+	void    *glm5_hc_dots_buf_   = nullptr; /* float [cap, (2 + hc) * hc]: fn . x of every mix projection row */
+	void    *glm5_hc_sumsq_buf_  = nullptr; /* float [cap]: sum of squares of the flat stream state */
+	void    *kda_raw_buf_        = nullptr; /* float [3, kda_rows_, width]: raw q | k | v projections */
+	void    *kda_conv_buf_       = nullptr; /* float [3, kda_rows_, width]: convolved q | k | v */
+	void    *kda_f_buf_          = nullptr; /* float [kda_rows_, width]: f projection, then the per-channel log-decay */
+	void    *kda_g_buf_          = nullptr; /* float [kda_rows_, width]: output gate projection */
+	void    *kda_b_buf_          = nullptr; /* float [kda_rows_, num_heads]: beta projection, then sigmoid */
+	void    *kda_low_buf_        = nullptr; /* float [kda_rows_, head_dim]: rank of the f / g projections */
+	void    *kda_y_buf_          = nullptr; /* float [kda_rows_, width]: recurrence output */
+	void    *kda_w_buf_          = nullptr; /* float [num_heads, kda_rows_, head_dim]: chunked WY scratch */
+	void    *kda_u_buf_          = nullptr;
+	void    *kda_qd_buf_         = nullptr;
+	void    *kda_kd_buf_         = nullptr;
+	void    *kda_aq_buf_         = nullptr; /* float [num_heads, kda_rows_, 32] */
+	void    *kda_gl_buf_         = nullptr; /* float [num_heads, ceil(kda_rows_ / 32), head_dim] */
+	uint32_t kda_rows_           = 0u;      /* tokens one KDA scratch pass holds */
+	void    *dsa_ik_buf_         = nullptr; /* float [cap, indexer head_dim]: raw indexer keys */
+	void    *dsa_ig_buf_         = nullptr; /* float [cap, indexer head_dim]: key-pool gates */
+	void    *dsa_iw_buf_         = nullptr; /* float [cap, indexer heads]: per-head score weights */
+	void    *dsa_iq_buf_         = nullptr; /* float [kGlm5SparseItems, indexer heads * head_dim]: indexer queries */
+	void    *dsa_scores_buf_     = nullptr; /* float [kGlm5SparseItems, dsa_scores_max_blk_]: block scores */
+	void    *dsa_sel_buf_        = nullptr; /* uint32 [kGlm5SparseItems, topk / kpool]: selected blocks */
+	void    *dsa_cnt_buf_        = nullptr; /* uint32 [kGlm5SparseItems]: selected block counts */
+	size_t   dsa_scores_max_blk_ = 0u;
+	void    *moe_lim_x_buf_      = nullptr; /* float [cap, d_model]: rows routed to one expert, then its down projection */
+	void    *moe_lim_g_buf_      = nullptr; /* float [cap, d_ff_expert]: gate (then the clamped activation) */
+	void    *moe_lim_u_buf_      = nullptr; /* float [cap, d_ff_expert]: up */
+	void    *moe_lim_rows_buf_   = nullptr; /* uint32 [cap * top_k]: tokens of each active expert, expert after expert */
+	void    *moe_lim_w_buf_      = nullptr; /* float [cap * top_k]: their routing weights */
+	mutable std::vector<int32_t>  host_lim_ids_;
+	mutable std::vector<float>    host_lim_wts_;
+	mutable std::vector<uint32_t> host_lim_rows_;
+	mutable std::vector<float>    host_lim_row_wts_;
+	mutable std::vector<uint32_t> host_lim_offsets_;
+
+	/* GLM-5.3-Flash kernels (glm5_ops.hip) */
+	hipFunction_t fn_glm5_hc_mix_dot_  = nullptr;
+	hipFunction_t fn_glm5_hc_pre_      = nullptr;
+	hipFunction_t fn_glm5_hc_post_     = nullptr;
+	hipFunction_t fn_kda_decay_gate_   = nullptr;
+	hipFunction_t fn_kda_conv_silu_    = nullptr;
+	hipFunction_t fn_kda_decode_step_  = nullptr;
+	hipFunction_t fn_kda_wy_prep_      = nullptr;
+	hipFunction_t fn_kda_wy_state_     = nullptr;
+	hipFunction_t fn_kda_o_norm_gate_  = nullptr;
+	hipFunction_t fn_dsa_k_commit_     = nullptr;
+	hipFunction_t fn_dsa_kpool_        = nullptr;
+	hipFunction_t fn_dsa_score_        = nullptr;
+	hipFunction_t fn_dsa_topk_         = nullptr;
+	hipFunction_t fn_mla_sparse_p1_    = nullptr;
+	hipFunction_t fn_mla_sparse_p2_    = nullptr;
+	hipFunction_t fn_glm5_moe_gather_  = nullptr;
+	hipFunction_t fn_glm5_moe_scatter_ = nullptr;
+	hipFunction_t fn_glm5_swiglu_fused_ = nullptr;
+	bool          has_any_kda_         = false;
+	bool          has_any_dsa_         = false;
 };
 
 } /* anonymous namespace */

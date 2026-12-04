@@ -1013,6 +1013,10 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
  * noaux_tc MoE routing; consumes the paged-KV helpers above and the FlashAttention constants / helpers just included. */
 #include "mla_ops.hip"
 
+/* GLM-5.3-Flash (ArchKind::Glm5Next): generalized mHC, Kimi Delta Attention, DeepSeek Sparse Attention indexer + sparse
+ * absorbed decode, clamped-SwiGLU expert helpers; consumes the MLA constants and latent row addressing just included. */
+#include "glm5_ops.hip"
+
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. Elementwise helpers: swiglu_mul, add_residual, zero_f32, concat_2d  */
 /* -------------------------------------------------------------------------- */
