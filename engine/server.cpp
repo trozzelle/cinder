@@ -8,6 +8,7 @@
 #include "json.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
+#include "scope_server.h"
 #include "server_anthropic.h"
 #include "server_responses.h"
 #include "tool_call.h"
@@ -155,7 +156,7 @@ void send_http_response(int fd,
 	   << "Content-Length: " << body.size() << "\r\n"
 	   << "Access-Control-Allow-Origin: *\r\n"
 	   << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, "
-	      "Anthropic-Dangerous-Direct-Browser-Access\r\n"
+	      "Anthropic-Dangerous-Direct-Browser-Access, X-Scope-Trace, X-Scope-Trace-Client, X-Scope-Steer, X-Scope-Edit\r\n"
 	   << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
 	   << "Connection: close\r\n\r\n";
 	std::string hdr = ss.str();
@@ -275,6 +276,8 @@ const char *compute_finish_reason(const GenerateRequest &req,
 struct HttpRequest {
 	std::string method;
 	std::string path;
+	std::string query;
+	std::unordered_map<std::string, std::string> headers;
 	std::string body;
 };
 
@@ -486,6 +489,7 @@ int read_http_request(int fd, HttpRequest &out)
 	std::string raw_path(req_line.substr(sp1 + 1u, sp2 - sp1 - 1u));
 	size_t qmark = raw_path.find('?');
 	out.path = (qmark == std::string::npos) ? raw_path : raw_path.substr(0, qmark);
+	out.query = (qmark == std::string::npos) ? std::string() : raw_path.substr(qmark + 1u);
 
 	bool has_content_len = false;
 	bool is_chunked = false;
@@ -508,6 +512,7 @@ int read_http_request(int fd, HttpRequest &out)
 				return 400;
 			std::string k = lower_ascii(raw_name);
 			std::string v = trim_ws(line.substr(colon + 1u));
+			out.headers[k] = v;
 			if (k == "content-length") {
 				if (has_content_len || v.empty())
 					return 400;
@@ -1224,7 +1229,7 @@ private:
 
 } /* namespace */
 
-CinderServer::CinderServer() = default;
+CinderServer::CinderServer() : scope_server_(std::make_unique<scope::ScopeServer>()) {}
 
 CinderServer::~CinderServer()
 {
@@ -1307,6 +1312,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	stop_requested_.store(false, std::memory_order_release);
 	phase_.store(Phase::Loading, std::memory_order_release);
 	init_error_.clear();
+	scope_server_ = std::make_unique<scope::ScopeServer>();
 
 	worker_thread_ = std::thread(&CinderServer::worker_loop, this);
 	accept_thread_ = std::thread(&CinderServer::accept_loop, this);
@@ -1381,6 +1387,8 @@ void CinderServer::stop()
 		phase_.store(Phase::Stopping, std::memory_order_release);
 	}
 	phase_cv_.notify_all();
+	if (scope_server_)
+		scope_server_->shutdown();
 
 	/* Wake accept_loop */
 	if (wake_pipe_[1] >= 0) {
@@ -1600,6 +1608,8 @@ void CinderServer::worker_loop()
 			bitem.on_token = make_queued_on_token(job);
 			if (job->req.include_logprobs)
 				bitem.on_logprob = make_queued_on_logprob(job);
+			bitem.on_scope_prefill = job->on_scope_prefill;
+			bitem.on_scope_token   = job->on_scope_token;
 			bitem.on_done  = [this, job, t0](int jrc,
 							 const RunStats &st,
 							 const std::string &jerr) {
@@ -2008,16 +2018,31 @@ void CinderServer::handle_connection(int fd)
 		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", format_metrics());
 		return;
 	}
+	if (req.path.rfind("/scope/", 0u) == 0u) {
+		const Phase p = phase_.load(std::memory_order_acquire);
+		scope::ScopeStatusSnapshot snap;
+		snap.ready           = (p == Phase::Ready);
+		snap.model_name      = model_alias_;
+		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
+		if (snap.ready) {
+			snap.reasoning = reasoning_enabled_for_model();
+			if (snap.reasoning)
+				snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
+		}
+		if (scope_server_)
+			scope_server_->handle_http(fd, req.method, req.path, req.query, req.body, snap, stop_requested_);
+		return;
+	}
 	if (req.path == "/v1/chat/completions") {
 		if (!require_method("POST"))
 			return;
-		handle_chat_completions(fd, req.body);
+		handle_chat_completions(fd, req.body, req.headers);
 		return;
 	}
 	if (req.path == "/v1/completions") {
 		if (!require_method("POST"))
 			return;
-		handle_completions(fd, req.body);
+		handle_completions(fd, req.body, req.headers);
 		return;
 	}
 	if (req.path == "/v1/embeddings") {
@@ -2031,13 +2056,13 @@ void CinderServer::handle_connection(int fd)
 			send_anthropic_error(fd, 405, "method not allowed");
 			return;
 		}
-		handle_anthropic_messages(fd, req.body);
+		handle_anthropic_messages(fd, req.body, req.headers);
 		return;
 	}
 	if (req.path == "/v1/responses") {
 		if (!require_method("POST"))
 			return;
-		handle_responses(fd, req.body);
+		handle_responses(fd, req.body, req.headers);
 		return;
 	}
 
@@ -2435,7 +2460,9 @@ void CinderServer::handle_embeddings(int fd, const std::string &body)
 	send_http_response(fd, 200, "application/json", out);
 }
 
-void CinderServer::handle_chat_completions(int fd, const std::string &body)
+void CinderServer::handle_chat_completions(int fd,
+					   const std::string &body,
+					   const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
 	if (!parse_ready_json_request(fd, body, j))
@@ -2553,6 +2580,11 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 
 	job->req.cancel_flag = &job->cancel_flag;
 	job->req.constraint  = constraint;
+	auto scope_guard = scope_server_
+	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
+						  job->req, job->on_scope_prefill, job->on_scope_token,
+						  scope::is_loopback_peer(fd))
+	    : scope::ScopeServer::RequestHookGuard{};
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -2780,7 +2812,9 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	send_http_response(fd, 200, "application/json", json_stringify(resp));
 }
 
-void CinderServer::handle_completions(int fd, const std::string &body)
+void CinderServer::handle_completions(int fd,
+				      const std::string &body,
+				      const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
 	if (!parse_ready_json_request(fd, body, j))
@@ -2831,6 +2865,11 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	}
 
 	job->req.cancel_flag = &job->cancel_flag;
+	auto scope_guard = scope_server_
+	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
+						  job->req, job->on_scope_prefill, job->on_scope_token,
+						  scope::is_loopback_peer(fd))
+	    : scope::ScopeServer::RequestHookGuard{};
 
 	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -2966,7 +3005,9 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	send_http_response(fd, 200, "application/json", json_stringify(resp));
 }
 
-void CinderServer::handle_anthropic_messages(int fd, const std::string &body)
+void CinderServer::handle_anthropic_messages(int fd,
+					     const std::string &body,
+					     const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
 	if (!parse_ready_json_request(fd, body, j, ApiErrorStyle::Anthropic))
@@ -2996,6 +3037,11 @@ void CinderServer::handle_anthropic_messages(int fd, const std::string &body)
 		return;
 	}
 	const std::shared_ptr<PendingJob> job = prep.job;
+	auto scope_guard = scope_server_
+	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
+						  job->req, job->on_scope_prefill, job->on_scope_token,
+						  scope::is_loopback_peer(fd))
+	    : scope::ScopeServer::RequestHookGuard{};
 
 	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
 					static_cast<uint32_t>(job->req.prompt_ids.size()));
@@ -3079,7 +3125,9 @@ void CinderServer::handle_anthropic_messages(int fd, const std::string &body)
 							     stop_sequence, usage));
 }
 
-void CinderServer::handle_responses(int fd, const std::string &body)
+void CinderServer::handle_responses(int fd,
+				    const std::string &body,
+				    const std::unordered_map<std::string, std::string> &headers)
 {
 	JsonValue j;
 	if (!parse_ready_json_request(fd, body, j))
@@ -3112,6 +3160,11 @@ void CinderServer::handle_responses(int fd, const std::string &body)
 		send_json_error(fd, code, perr);
 		return;
 	}
+	auto scope_guard = scope_server_
+	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
+						  prep.job->req, prep.job->on_scope_prefill, prep.job->on_scope_token,
+						  scope::is_loopback_peer(fd))
+	    : scope::ScopeServer::RequestHookGuard{};
 	const std::shared_ptr<PendingJob> job = prep.job;
 
 	ResponsesBuilder builder(make_responses_id("resp_"), model_alias_, static_cast<int64_t>(std::time(nullptr)), p.echo,

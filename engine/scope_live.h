@@ -1,0 +1,98 @@
+/*
+ * Cinder Scope: engine/scope_live.h
+ *
+ * Thread-safe loopback SSE fan-out hub for live mechanistic interpretability
+ * telemetry (start, prefill, token, end) with bounded per-subscriber queues
+ * and configurable keepalive heartbeats.
+ */
+#ifndef CINDER_ENGINE_SCOPE_LIVE_H
+#define CINDER_ENGINE_SCOPE_LIVE_H
+
+#include "scope_types.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace cinder {
+class Tokenizer;
+}
+
+namespace cinder::scope {
+
+std::string format_start_event(const std::string &rid, const std::string &model);
+std::string format_prefill_event(const std::string &rid, uint32_t read);
+std::string format_token_event(const std::string &rid, const ScopeTokenEvent &ev, const Tokenizer &tok);
+std::string format_end_event(const std::string &rid, uint32_t n_tokens, const std::string &trace_id);
+
+class ScopeLiveHub {
+public:
+	static constexpr size_t kMaxPendingFrames = 512u;
+	static constexpr size_t kMaxSubscribers   = 16u;
+
+	explicit ScopeLiveHub(uint32_t heartbeat_ms = 15000u);
+	~ScopeLiveHub();
+
+	ScopeLiveHub(const ScopeLiveHub &)            = delete;
+	ScopeLiveHub &operator=(const ScopeLiveHub &) = delete;
+
+	uint64_t subscribe(const std::string &client_id,
+	                   bool               want_experts,
+	                   bool               want_lens,
+	                   bool               want_writes,
+	                   int                fd);
+
+	void serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_stop);
+	void unsubscribe(uint64_t sub_id);
+
+	void broadcast_start(const std::string &client_id, const std::string &rid, const std::string &model);
+	void broadcast_prefill(const std::string &client_id, const std::string &rid, uint32_t read);
+	void broadcast_token(const std::string     &client_id,
+	                     const std::string     &rid,
+	                     const ScopeTokenEvent &ev,
+	                     const Tokenizer       &tok);
+	void broadcast_end(const std::string &client_id,
+	                   const std::string &rid,
+	                   uint32_t           n_tokens,
+	                   const std::string &trace_id);
+
+	void   shutdown();
+	size_t active_subscriber_count() const;
+
+private:
+	struct PendingFrame {
+		std::string json;
+		bool        lifecycle = false;
+	};
+
+	struct Subscriber {
+		uint64_t                 id = 0u;
+		std::string              client_id;
+		bool                     want_experts = false;
+		bool                     want_lens    = false;
+		bool                     want_writes  = false;
+		int                      fd           = -1;
+		std::mutex               mu;
+		std::condition_variable  cv;
+		std::deque<PendingFrame> queue;
+		bool                     closed = false;
+	};
+
+	void enqueue_to_client(const std::string &client_id, std::string json, bool lifecycle);
+
+	uint32_t                                              heartbeat_ms_ = 15000u;
+	std::atomic<bool>                                     stop_requested_{false};
+	mutable std::mutex                                    mu_;
+	uint64_t                                              next_sub_id_ = 1u;
+	std::unordered_map<uint64_t, std::shared_ptr<Subscriber>> subscribers_;
+};
+
+} /* namespace cinder::scope */
+
+#endif /* CINDER_ENGINE_SCOPE_LIVE_H */
