@@ -1,7 +1,7 @@
 /*
  * Cinder: engine/metal_quant_ops.mm
  *
- * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane, 12 types),
+ * Built-in Metal 4 quantization handlers for WeightFormat::GgmlBlock (1-plane, 17 types),
  * WeightFormat::MlxAffine (zero-copy 3-plane), and WeightFormat::Fp8Block2D
  * (zero-copy 2-plane), owned by MetalQuantRegistry, which also registers the
  * WeightFormat::Exl3 handler of metal_quant_exl3.mm
@@ -185,14 +185,15 @@ void dispatch_grouped(id<MTLComputeCommandEncoder> enc,
 }
 
 /* -------------------------------------------------------------------------- */
-/* Built-in handler 1: WeightFormat::GgmlBlock (12 pure GGML block types)     */
+/* Built-in handler 1: WeightFormat::GgmlBlock (17 pure GGML block types)     */
 /* -------------------------------------------------------------------------- */
 
-constexpr size_t kGgmlVariants = 12u;
+constexpr size_t kGgmlVariants = 17u;
 
 /* Kernel-name suffix of every GGML type, in ggml_variant() order. */
 const char *const kGgmlVariantNames[kGgmlVariants] = {
 	"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "nvfp4",
+	"q2_k", "q3_k", "iq3_xxs", "iq3_s", "iq4_xs",
 };
 
 /* Index into kGgmlVariantNames for a GGML type, or -1 when unsupported. */
@@ -211,6 +212,11 @@ int ggml_variant(GgmlType t)
 	case GgmlType::Q6_K:   return 9;
 	case GgmlType::IQ4_NL: return 10;
 	case GgmlType::NVFP4:  return 11;
+	case GgmlType::Q2_K:    return 12;
+	case GgmlType::Q3_K:    return 13;
+	case GgmlType::IQ3_XXS: return 14;
+	case GgmlType::IQ3_S:   return 15;
+	case GgmlType::IQ4_XS:  return 16;
 	default:               return -1;
 	}
 }
@@ -230,6 +236,11 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_matmul_q6_k   = nil;
 	id<MTLComputePipelineState> pso_matmul_iq4_nl = nil;
 	id<MTLComputePipelineState> pso_matmul_nvfp4  = nil;
+	id<MTLComputePipelineState> pso_matmul_q2_k    = nil;
+	id<MTLComputePipelineState> pso_matmul_q3_k    = nil;
+	id<MTLComputePipelineState> pso_matmul_iq3_xxs = nil;
+	id<MTLComputePipelineState> pso_matmul_iq3_s   = nil;
+	id<MTLComputePipelineState> pso_matmul_iq4_xs  = nil;
 
 	id<MTLComputePipelineState> pso_moe_gu_f32     = nil;
 	id<MTLComputePipelineState> pso_moe_gu_f16     = nil;
@@ -244,6 +255,11 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_moe_gu_iq4_nl  = nil;
 	id<MTLComputePipelineState> pso_moe_gu_generic = nil;
 	id<MTLComputePipelineState> pso_moe_gu_nvfp4   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_q2_k    = nil;
+	id<MTLComputePipelineState> pso_moe_gu_q3_k    = nil;
+	id<MTLComputePipelineState> pso_moe_gu_iq3_xxs = nil;
+	id<MTLComputePipelineState> pso_moe_gu_iq3_s   = nil;
+	id<MTLComputePipelineState> pso_moe_gu_iq4_xs  = nil;
 
 	/* Inkling 2 fused gate/up experts with the SiTU activation, in ggml_variant() order */
 	id<MTLComputePipelineState> pso_moe_gu_situ[kGgmlVariants]             = {};
@@ -262,6 +278,11 @@ struct GgmlMetalState {
 	id<MTLComputePipelineState> pso_moe_down_q6_k   = nil;
 	id<MTLComputePipelineState> pso_moe_down_iq4_nl = nil;
 	id<MTLComputePipelineState> pso_moe_down_nvfp4  = nil;
+	id<MTLComputePipelineState> pso_moe_down_q2_k    = nil;
+	id<MTLComputePipelineState> pso_moe_down_q3_k    = nil;
+	id<MTLComputePipelineState> pso_moe_down_iq3_xxs = nil;
+	id<MTLComputePipelineState> pso_moe_down_iq3_s   = nil;
+	id<MTLComputePipelineState> pso_moe_down_iq4_xs  = nil;
 
 	/* Matrix-core kernels: Metal 3.1 simdgroup_matrix and (optional) Metal 4 MPP */
 	MatrixCorePsoSet mma[kGgmlVariants];
@@ -288,6 +309,11 @@ const GgmlPsoSpec kGgmlPsoSpecs[] = {
 	{"matmul_q6_k",                      &GgmlMetalState::pso_matmul_q6_k},
 	{"matmul_iq4_nl",                    &GgmlMetalState::pso_matmul_iq4_nl},
 	{"matmul_nvfp4",                     &GgmlMetalState::pso_matmul_nvfp4},
+	{"matmul_q2_k",                      &GgmlMetalState::pso_matmul_q2_k},
+	{"matmul_q3_k",                      &GgmlMetalState::pso_matmul_q3_k},
+	{"matmul_iq3_xxs",                   &GgmlMetalState::pso_matmul_iq3_xxs},
+	{"matmul_iq3_s",                     &GgmlMetalState::pso_matmul_iq3_s},
+	{"matmul_iq4_xs",                    &GgmlMetalState::pso_matmul_iq4_xs},
 	{"moe_gate_up_swiglu_f32",           &GgmlMetalState::pso_moe_gu_f32},
 	{"moe_gate_up_swiglu_f16",           &GgmlMetalState::pso_moe_gu_f16},
 	{"moe_gate_up_swiglu_bf16",          &GgmlMetalState::pso_moe_gu_bf16},
@@ -300,6 +326,11 @@ const GgmlPsoSpec kGgmlPsoSpecs[] = {
 	{"moe_gate_up_swiglu_q6_k",          &GgmlMetalState::pso_moe_gu_q6_k},
 	{"moe_gate_up_swiglu_iq4_nl",        &GgmlMetalState::pso_moe_gu_iq4_nl},
 	{"moe_gate_up_swiglu_nvfp4",         &GgmlMetalState::pso_moe_gu_nvfp4},
+	{"moe_gate_up_swiglu_q2_k",          &GgmlMetalState::pso_moe_gu_q2_k},
+	{"moe_gate_up_swiglu_q3_k",          &GgmlMetalState::pso_moe_gu_q3_k},
+	{"moe_gate_up_swiglu_iq3_xxs",       &GgmlMetalState::pso_moe_gu_iq3_xxs},
+	{"moe_gate_up_swiglu_iq3_s",         &GgmlMetalState::pso_moe_gu_iq3_s},
+	{"moe_gate_up_swiglu_iq4_xs",        &GgmlMetalState::pso_moe_gu_iq4_xs},
 	{"moe_gate_up_swiglu_generic",       &GgmlMetalState::pso_moe_gu_generic},
 	{"moe_down_weighted_reduce_f32",     &GgmlMetalState::pso_moe_down_f32},
 	{"moe_down_weighted_reduce_f16",     &GgmlMetalState::pso_moe_down_f16},
@@ -313,6 +344,11 @@ const GgmlPsoSpec kGgmlPsoSpecs[] = {
 	{"moe_down_weighted_reduce_q6_k",    &GgmlMetalState::pso_moe_down_q6_k},
 	{"moe_down_weighted_reduce_iq4_nl",  &GgmlMetalState::pso_moe_down_iq4_nl},
 	{"moe_down_weighted_reduce_nvfp4",   &GgmlMetalState::pso_moe_down_nvfp4},
+	{"moe_down_weighted_reduce_q2_k",    &GgmlMetalState::pso_moe_down_q2_k},
+	{"moe_down_weighted_reduce_q3_k",    &GgmlMetalState::pso_moe_down_q3_k},
+	{"moe_down_weighted_reduce_iq3_xxs", &GgmlMetalState::pso_moe_down_iq3_xxs},
+	{"moe_down_weighted_reduce_iq3_s",   &GgmlMetalState::pso_moe_down_iq3_s},
+	{"moe_down_weighted_reduce_iq4_xs",  &GgmlMetalState::pso_moe_down_iq4_xs},
 };
 
 void ggml_release_pipelines(void *raw)
@@ -388,6 +424,11 @@ id<MTLComputePipelineState> ggml_matmul_pso(const GgmlMetalState *st, GgmlType t
 	case GgmlType::Q6_K:   return st->pso_matmul_q6_k;
 	case GgmlType::IQ4_NL: return st->pso_matmul_iq4_nl;
 	case GgmlType::NVFP4:  return st->pso_matmul_nvfp4;
+	case GgmlType::Q2_K:    return st->pso_matmul_q2_k;
+	case GgmlType::Q3_K:    return st->pso_matmul_q3_k;
+	case GgmlType::IQ3_XXS: return st->pso_matmul_iq3_xxs;
+	case GgmlType::IQ3_S:   return st->pso_matmul_iq3_s;
+	case GgmlType::IQ4_XS:  return st->pso_matmul_iq4_xs;
 	default:               return nil;
 	}
 }
@@ -407,6 +448,11 @@ id<MTLComputePipelineState> ggml_moe_gu_pso(const GgmlMetalState *st, GgmlType t
 	case GgmlType::Q6_K:   return st->pso_moe_gu_q6_k;
 	case GgmlType::IQ4_NL: return st->pso_moe_gu_iq4_nl;
 	case GgmlType::NVFP4:  return st->pso_moe_gu_nvfp4;
+	case GgmlType::Q2_K:    return st->pso_moe_gu_q2_k;
+	case GgmlType::Q3_K:    return st->pso_moe_gu_q3_k;
+	case GgmlType::IQ3_XXS: return st->pso_moe_gu_iq3_xxs;
+	case GgmlType::IQ3_S:   return st->pso_moe_gu_iq3_s;
+	case GgmlType::IQ4_XS:  return st->pso_moe_gu_iq4_xs;
 	default:               return nil;
 	}
 }
@@ -426,6 +472,11 @@ id<MTLComputePipelineState> ggml_moe_down_pso(const GgmlMetalState *st, GgmlType
 	case GgmlType::Q6_K:   return st->pso_moe_down_q6_k;
 	case GgmlType::IQ4_NL: return st->pso_moe_down_iq4_nl;
 	case GgmlType::NVFP4:  return st->pso_moe_down_nvfp4;
+	case GgmlType::Q2_K:    return st->pso_moe_down_q2_k;
+	case GgmlType::Q3_K:    return st->pso_moe_down_q3_k;
+	case GgmlType::IQ3_XXS: return st->pso_moe_down_iq3_xxs;
+	case GgmlType::IQ3_S:   return st->pso_moe_down_iq3_s;
+	case GgmlType::IQ4_XS:  return st->pso_moe_down_iq4_xs;
 	default:               return nil;
 	}
 }

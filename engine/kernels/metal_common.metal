@@ -14,10 +14,15 @@ constant uint GGML_Q4_0   = 2u;
 constant uint GGML_Q5_0   = 6u;
 constant uint GGML_Q5_1   = 7u;
 constant uint GGML_Q8_0   = 8u;
+constant uint GGML_Q2_K   = 10u;
+constant uint GGML_Q3_K   = 11u;
 constant uint GGML_Q4_K   = 12u;
 constant uint GGML_Q5_K   = 13u;
 constant uint GGML_Q6_K   = 14u;
+constant uint GGML_IQ3_XXS = 18u;
 constant uint GGML_IQ4_NL = 20u;
+constant uint GGML_IQ3_S  = 21u;
+constant uint GGML_IQ4_XS = 23u;
 constant uint GGML_BF16   = 30u;
 constant uint GGML_NVFP4  = 40u;
 
