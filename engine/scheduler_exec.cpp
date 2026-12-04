@@ -1597,8 +1597,10 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 					      ? std::max(restore_blks, prompt_blks)
 					      : restore_blks;
 	const uint32_t full_limit   = pre.pos & ~(kKvBlockSize - 1u);
+	const bool isolate_kv       = pre.item.req.scope_plan &&
+				      pre.item.req.scope_plan->isolates_prefix_cache();
 	uint32_t shared_blks = 0u;
-	if (full_limit > 0u && pre.processed.size() >= full_limit)
+	if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit)
 		shared_blks = count_shared_prefix_blocks(pre.processed.data(), full_limit);
 	const uint32_t unshared_target = (target_blks > shared_blks) ? (target_blks - shared_blks) : 0u;
 	const uint32_t need_blks       = unshared_target + kDecodeHeadroomBlocks;
@@ -1625,7 +1627,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	if (pre.pos > 0u) {
 		uint32_t pinned_pri = 0u;
 		uint32_t pinned_sec = 0u;
-		if (full_limit > 0u && pre.processed.size() >= full_limit) {
+		if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit) {
 			if (pri_has_kv && eng_.primary_->bind_thread() == 0)
 				(void)eng_.primary_->match_and_pin_prefix_blocks(
 					free_sid, pre.processed.data(), full_limit, pinned_pri);
@@ -1683,7 +1685,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 			return true;
 		}
 
-		if (full_limit > 0u && pre.processed.size() >= full_limit) {
+		if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit) {
 			if (pri_has_kv && full_limit > pinned_pri && eng_.primary_->bind_thread() == 0)
 				(void)eng_.primary_->commit_full_kv_blocks(
 					free_sid, pre.processed.data(), pinned_pri, full_limit - pinned_pri);
@@ -1776,8 +1778,11 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 				    !is_req_cancelled(front_req) &&
 				    !cancel_all_flag_.load(std::memory_order_acquire) &&
 				    prior_active > 0u) {
+					const bool isolate_kv =
+						front_req.scope_plan &&
+						front_req.scope_plan->isolates_prefix_cache();
 					uint32_t shared_blks = 0u;
-					if (!is_hybrid && prompt_len > kKvBlockSize) {
+					if (!is_hybrid && !isolate_kv && prompt_len > kKvBlockSize) {
 						shared_blks = count_shared_prefix_blocks(
 							front_req.prompt_ids.data(), prompt_len - 1u);
 					}
