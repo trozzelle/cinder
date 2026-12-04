@@ -1,12 +1,15 @@
 /*
  * Cinder Stage 2b.3a: engine/server.cpp
  *
- * Zero-dependency POSIX HTTP/1.1 + SSE OpenAI-compatible inference server.
+ * Zero-dependency POSIX HTTP/1.1 + SSE inference server: OpenAI chat / completions / embeddings, plus the
+ * Anthropic Messages (/v1/messages) and OpenAI Responses (/v1/responses) adapters over the same engine queue.
  */
 #include "server.h"
 #include "json.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
+#include "server_anthropic.h"
+#include "server_responses.h"
 #include "tool_call.h"
 
 #include <algorithm>
@@ -151,7 +154,8 @@ void send_http_response(int fd,
 	   << "Content-Type: " << content_type << "\r\n"
 	   << "Content-Length: " << body.size() << "\r\n"
 	   << "Access-Control-Allow-Origin: *\r\n"
-	   << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+	   << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, "
+	      "Anthropic-Dangerous-Direct-Browser-Access\r\n"
 	   << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
 	   << "Connection: close\r\n\r\n";
 	std::string hdr = ss.str();
@@ -209,6 +213,19 @@ struct SseStream {
 			return false;
 		std::string line = "data: " + json_stringify(chunk) + "\n\n";
 		if (!send_chunk(fd, line)) {
+			ok = false;
+			cancel_flag.store(true, std::memory_order_relaxed);
+			return false;
+		}
+		return true;
+	}
+
+	/* Sends frames that are already "event: ...\ndata: ...\n\n" (the Anthropic and Responses wire formats). */
+	bool send_raw(const std::string &frames)
+	{
+		if (!ensure_started())
+			return false;
+		if (!send_chunk(fd, frames)) {
 			ok = false;
 			cancel_flag.store(true, std::memory_order_relaxed);
 			return false;
@@ -412,6 +429,22 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 	}
 }
 
+/*
+ * The path of the request target on the first line of the bytes received so far; "" while the line, or the end of its
+ * target, has not arrived. A request that is turned away before its headers are complete can still be answered in the
+ * error envelope of the endpoint it was addressed to.
+ */
+std::string peek_request_path(std::string_view received)
+{
+	const std::string_view line = received.substr(0u, received.find("\r\n"));
+	const size_t           sp   = line.find(' ');
+	if (sp == std::string_view::npos)
+		return {};
+	const std::string_view target = line.substr(sp + 1u);
+	const size_t           end    = target.find_first_of(" ?");
+	return end == std::string_view::npos ? std::string() : std::string(target.substr(0u, end));
+}
+
 /* Returns 0 on valid request, >0 HTTP error code on client error, -1 on EOF/IO error. */
 int read_http_request(int fd, HttpRequest &out)
 {
@@ -428,8 +461,10 @@ int read_http_request(int fd, HttpRequest &out)
 		buf.append(tmp, static_cast<size_t>(n));
 		hdr_end = buf.find("\r\n\r\n", search_from);
 		const size_t hdr_bytes = (hdr_end == std::string::npos) ? buf.size() : hdr_end;
-		if (hdr_bytes > kMaxHttpHeaderBytes)
+		if (hdr_bytes > kMaxHttpHeaderBytes) {
+			out.path = peek_request_path(buf);
 			return 413;
+		}
 	}
 
 	std::string_view hdr_block(buf.data(), hdr_end);
@@ -1072,6 +1107,116 @@ std::string base64_encode(const uint8_t *data, size_t n)
 	}
 	return out;
 }
+
+/* ---- Protocol adapters (/v1/messages, /v1/responses) ---- */
+
+void send_anthropic_error(int fd, int code, const std::string &msg)
+{
+	send_http_response(fd, code, "application/json",
+			   format_anthropic_error(anthropic_error_type_for_status(code), msg));
+}
+
+/*
+ * Splits the token stream of one generation into reasoning, answer text and completed tool calls for the protocol
+ * adapters. What it reports follows the model's own order, in whole UTF-8 characters (invalid bytes become U+FFFD,
+ * JSON cannot carry them): reasoning, then answer text, each tool call once its closing tag has arrived. With
+ * parallel_calls == false only the first call is reported.
+ */
+class OutputRouter {
+public:
+	struct Sink {
+		std::function<void(const std::string &)>    reasoning;
+		std::function<void(const std::string &)>    text;
+		std::function<void(const ParsedToolCall &)> tool_call;
+	};
+
+	OutputRouter(bool split_reasoning, bool tools_active, ToolCallFormat fmt, const std::vector<ToolFunction> *tools,
+		     bool well_formed, bool parallel_calls, Sink sink)
+		: reasoning_(split_reasoning, false),
+		  tools_active_(tools_active),
+		  calls_parser_(fmt, tools),
+		  parallel_(parallel_calls),
+		  sink_(std::move(sink))
+	{
+		/* Under a grammar the output is well formed: no recovery heuristics for malformed calls. */
+		calls_parser_.set_well_formed(well_formed);
+	}
+
+	/* The text of one generated token. */
+	void feed(const std::string &piece)
+	{
+		const std::string whole = utf8_.feed(piece);
+		if (whole.empty())
+			return;
+		const ReasoningDelta d = reasoning_.feed(whole);
+		if (!d.reasoning.empty() && d.content.empty())
+			reasoning_tokens_++;
+		route(d);
+	}
+
+	/* End of generation: whatever the parsers still hold back. */
+	void finish()
+	{
+		const std::string rest = utf8_.finish();
+		if (!rest.empty())
+			route(reasoning_.feed(rest));
+		route(reasoning_.finish());
+		if (tools_active_) {
+			std::string                 text;
+			std::vector<ParsedToolCall> calls;
+			calls_parser_.finish(text, calls);
+			deliver(text, calls);
+		}
+	}
+
+	size_t   tool_calls() const { return calls_; }
+	/* Generated tokens that carried only reasoning text (a count, not an exact split at the block's edges). */
+	uint32_t reasoning_tokens() const { return reasoning_tokens_; }
+
+private:
+	ReasoningStreamParser  reasoning_;
+	Utf8StreamBuffer       utf8_;
+	bool                   tools_active_;
+	ToolCallStreamParser   calls_parser_;
+	bool                   parallel_;
+	Sink                   sink_;
+	size_t                 calls_            = 0u;
+	uint32_t               reasoning_tokens_ = 0u;
+
+	void route(const ReasoningDelta &d)
+	{
+		if (!d.reasoning.empty() && sink_.reasoning)
+			sink_.reasoning(utf8_lossy(d.reasoning));
+		if (d.content.empty())
+			return;
+		if (!tools_active_) {
+			if (sink_.text)
+				sink_.text(utf8_lossy(d.content));
+			return;
+		}
+		std::string                 text;
+		std::vector<ParsedToolCall> calls;
+		calls_parser_.feed(d.content, text, calls);
+		deliver(text, calls);
+	}
+
+	void deliver(const std::string &text, const std::vector<ParsedToolCall> &calls)
+	{
+		if (!text.empty() && sink_.text)
+			sink_.text(utf8_lossy(text));
+		for (const ParsedToolCall &c : calls) {
+			if (!parallel_ && calls_ >= 1u)
+				break;
+			calls_++;
+			if (!sink_.tool_call)
+				continue;
+			ParsedToolCall clean;
+			clean.name      = utf8_lossy(c.name);
+			clean.arguments = utf8_lossy(c.arguments);
+			sink_.tool_call(clean);
+		}
+	}
+};
 
 } /* namespace */
 
@@ -1813,7 +1958,11 @@ void CinderServer::handle_connection(int fd)
 	if (rrc < 0)
 		return;
 	if (rrc > 0) {
-		send_json_error(fd, rrc, http_status_text(rrc));
+		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
+		if (req.path == "/v1/messages")
+			send_anthropic_error(fd, rrc, http_status_text(rrc));
+		else
+			send_json_error(fd, rrc, http_status_text(rrc));
 		return;
 	}
 
@@ -1873,24 +2022,124 @@ void CinderServer::handle_connection(int fd)
 		handle_embeddings(fd, req.body);
 		return;
 	}
+	if (req.path == "/v1/messages") {
+		if (req.method != "POST") {
+			send_anthropic_error(fd, 405, "method not allowed");
+			return;
+		}
+		handle_anthropic_messages(fd, req.body);
+		return;
+	}
+	if (req.path == "/v1/responses") {
+		if (!require_method("POST"))
+			return;
+		handle_responses(fd, req.body);
+		return;
+	}
 
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
 }
 
-bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out)
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, ApiErrorStyle style)
 {
+	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
+		if (style == ApiErrorStyle::Anthropic)
+			send_anthropic_error(fd, code, msg);
+		else
+			send_json_error(fd, code, msg, openai_type);
+	};
 	if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		reject(503, "server not ready", "service_unavailable");
 		return false;
 	}
 	std::string perr;
 	JsonParseOptions po;
 	po.preserve_key_order = true; /* tool schemas / response_format property order is significant */
 	if (json_parse(body, out, &perr, po) != 0 || !out.is_object()) {
-		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		reject(400, perr.empty() ? "invalid JSON body" : perr, "invalid_request_error");
 		return false;
 	}
 	return true;
+}
+
+/* A protocol request in engine terms: what prepare_adapter_job turns into a PendingJob. */
+struct CinderServer::AdapterJobSpec {
+	const std::vector<ChatMessage>  *messages            = nullptr;
+	const std::vector<ToolFunction> *tools               = nullptr;
+	const JsonValue                 *chat_tools          = nullptr; /* OpenAI `tools` array, rendered by the chat template */
+	ToolChoice                       tool_choice;
+	bool                             parallel_tool_calls = true;
+	ResponseFormat                   format;
+	bool                             enable_thinking     = false;
+	uint32_t                         max_tokens          = 0u; /* 0: the server default */
+	float                            temperature         = -1.0f;
+	float                            top_p               = -1.0f;
+	int32_t                          top_k               = -1;
+	const std::vector<std::string>  *stop_sequences      = nullptr;
+};
+
+struct CinderServer::PreparedAdapterJob {
+	std::shared_ptr<PendingJob>        job;
+	std::shared_ptr<GrammarConstraint> constraint; /* null when the request is unconstrained */
+	ToolCallFormat                     tool_format     = ToolCallFormat::None;
+	bool                               tools_active    = false;
+	bool                               split_reasoning = false;
+};
+
+int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err)
+{
+	out.split_reasoning = reasoning_enabled_for_model() && spec.enable_thinking;
+	out.tool_format     = tool_call_format_for(engine_.config().arch, engine_.tokenizer().has_llama3_chat_tokens());
+	out.tools_active    = !spec.tools->empty() && spec.tool_choice.mode != ToolChoiceMode::None;
+	if (out.tools_active && out.tool_format == ToolCallFormat::None) {
+		err = "tool calling is not supported for this model's chat template";
+		return 400;
+	}
+
+	/* With reasoning enabled the answer may follow one <think>...</think> block, which the grammar admits. */
+	GrammarRootOptions root_opts;
+	if (out.split_reasoning) {
+		root_opts.optional_block_open  = "<think>";
+		root_opts.optional_block_close = "</think>";
+	}
+	std::shared_ptr<const Grammar> grammar;
+	if (build_request_grammar(out.tools_active, out.tool_format, *spec.tools, spec.tool_choice, spec.parallel_tool_calls,
+				  spec.format, root_opts, grammar, err) != 0)
+		return 400;
+	if (grammar)
+		out.constraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
+
+	auto job             = std::make_shared<PendingJob>();
+	job->req.max_tokens  = spec.max_tokens != 0u ? spec.max_tokens
+						     : (opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
+	job->req.temperature = spec.temperature;
+	job->req.top_p       = spec.top_p;
+	job->req.top_k       = spec.top_k;
+	if (spec.stop_sequences)
+		job->req.stop_strings = *spec.stop_sequences;
+
+	uint32_t sys_prefix_len = 0u;
+	engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true, spec.enable_thinking,
+					    job->req.prompt_ids, &sys_prefix_len, out.tools_active ? spec.chat_tools : nullptr);
+	job->req.prefix_checkpoint_pos = sys_prefix_len;
+	if (job->req.prompt_ids.empty()) {
+		err = "formatted prompt is empty";
+		return 400;
+	}
+	if (job->req.prompt_ids.size() > engine_.options().context_len) {
+		err = "prompt is too long: " + std::to_string(job->req.prompt_ids.size()) +
+		      " tokens exceed the server context_len (" + std::to_string(engine_.options().context_len) + ")";
+		return 400;
+	}
+	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		err = "prompt is too long: " + std::to_string(job->req.prompt_ids.size()) +
+		      " tokens exceed the --kv-pool-tokens capacity (" + std::to_string(engine_.effective_kv_seq_limit()) + ")";
+		return 400;
+	}
+	job->req.cancel_flag = &job->cancel_flag;
+	job->req.constraint  = out.constraint;
+	out.job              = std::move(job);
+	return 0;
 }
 
 int CinderServer::enqueue_and_wait(int fd,
@@ -2711,6 +2960,232 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	resp["usage"]   = std::move(usage);
 
 	send_http_response(fd, 200, "application/json", json_stringify(resp));
+}
+
+void CinderServer::handle_anthropic_messages(int fd, const std::string &body)
+{
+	JsonValue j;
+	if (!parse_ready_json_request(fd, body, j, ApiErrorStyle::Anthropic))
+		return;
+	AnthropicParseResult p;
+	std::string perr;
+	if (parse_anthropic_messages_request(j, p, perr) != 0) {
+		send_anthropic_error(fd, 400, perr);
+		return;
+	}
+
+	AdapterJobSpec spec;
+	spec.messages            = &p.messages;
+	spec.tools               = &p.tools;
+	spec.chat_tools          = &p.chat_tools;
+	spec.tool_choice         = p.tool_choice;
+	spec.parallel_tool_calls = p.parallel_tool_calls;
+	spec.enable_thinking     = p.enable_thinking;
+	spec.max_tokens          = p.max_tokens;
+	spec.temperature         = p.temperature;
+	spec.top_p               = p.top_p;
+	spec.top_k               = p.top_k;
+	spec.stop_sequences      = &p.stop_sequences;
+	PreparedAdapterJob prep;
+	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
+		send_anthropic_error(fd, code, perr);
+		return;
+	}
+	const std::shared_ptr<PendingJob> job = prep.job;
+
+	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
+					static_cast<uint32_t>(job->req.prompt_ids.size()));
+	SseStream sse{fd, job->cancel_flag};
+	auto emit = [&](const std::string &frames) {
+		if (!frames.empty())
+			(void)sse.send_raw(frames);
+	};
+	/* A failure is an HTTP error until the first event has gone out, an in-band error event after. */
+	auto fail = [&](int code, const std::string &msg) {
+		if (!sse.started) {
+			send_anthropic_error(fd, code, msg);
+		} else {
+			emit(builder.error(anthropic_error_type_for_status(code), msg));
+			sse.finish_eof();
+		}
+	};
+	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools, prep.constraint != nullptr,
+			    p.parallel_tool_calls,
+			    {[&](const std::string &t) { emit(builder.add_thinking(t)); },
+			     [&](const std::string &t) { emit(builder.add_text(t)); },
+			     [&](const ParsedToolCall &c) {
+				     emit(builder.add_tool_use(make_anthropic_tool_use_id(), c.name, c.arguments));
+			     }});
+
+	job->on_token = [&](int32_t tok_id, const std::string &piece) {
+		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+			return;
+		if (peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			sse.ok = false;
+			return;
+		}
+		router.feed(piece);
+	};
+
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+		send_anthropic_error(fd, rej, reject_msg ? reject_msg : "service unavailable");
+		return;
+	}
+	if (job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+		sse.finish_eof(); /* the client went away (or stopped reading) */
+		return;
+	}
+	if (job->stats.cancelled || job->rc == -ECANCELED) {
+		fail(503, job->err.empty() ? "request cancelled" : job->err);
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ENOSPC)
+			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
+		else
+			fail(500, job->err.empty() ? "generation failed" : job->err);
+		return;
+	}
+	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty end_turn. */
+	if (prep.constraint && prep.constraint->overflowed()) {
+		fail(500, "the tool grammar exceeded the decoder's parse-state limit; simplify the tool input_schema "
+			  "(fewer anyOf branches or optional properties)");
+		return;
+	}
+
+	router.finish();
+	const RunStats &st        = job->stats;
+	const size_t    n_calls   = router.tool_calls();
+	const bool      hit_length = std::strcmp(compute_finish_reason(job->req, st, engine_.tokenizer()), "length") == 0;
+	if (n_calls > 0u)
+		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
+	const char *stop_reason = anthropic_stop_reason(hit_length, st.stopped_by_sequence, n_calls > 0u);
+	const std::string stop_sequence =
+		std::strcmp(stop_reason, "stop_sequence") == 0 ? st.matched_stop : std::string();
+	const AnthropicUsage usage = anthropic_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens);
+	emit(builder.finish(stop_reason, stop_sequence, usage));
+	if (p.stream) {
+		sse.finish_eof();
+		return;
+	}
+	send_http_response(fd, 200, "application/json",
+			   format_anthropic_message_response(builder.id(), model_alias_, builder.blocks(), stop_reason,
+							     stop_sequence, usage));
+}
+
+void CinderServer::handle_responses(int fd, const std::string &body)
+{
+	JsonValue j;
+	if (!parse_ready_json_request(fd, body, j))
+		return;
+	ResponsesParseResult p;
+	std::string perr;
+	if (parse_openai_responses_request(j, p, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+
+	AdapterJobSpec spec;
+	spec.messages            = &p.messages;
+	spec.tools               = &p.tools;
+	spec.chat_tools          = &p.chat_tools;
+	spec.tool_choice         = p.tool_choice;
+	spec.parallel_tool_calls = p.parallel_tool_calls;
+	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
+		spec.format.kind = ResponseFormat::Kind::JsonObject;
+	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {
+		spec.format.kind   = ResponseFormat::Kind::JsonSchema;
+		spec.format.schema = &p.text_format.schema;
+	}
+	spec.enable_thinking = p.enable_thinking.value_or(opts_.default_enable_thinking);
+	spec.max_tokens      = p.max_output_tokens;
+	spec.temperature     = p.temperature;
+	spec.top_p           = p.top_p;
+	PreparedAdapterJob prep;
+	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
+		send_json_error(fd, code, perr);
+		return;
+	}
+	const std::shared_ptr<PendingJob> job = prep.job;
+
+	ResponsesBuilder builder(make_responses_id("resp_"), model_alias_, static_cast<int64_t>(std::time(nullptr)), p.echo,
+				 p.stream);
+	SseStream sse{fd, job->cancel_flag};
+	auto emit = [&](const std::string &frames) {
+		if (!frames.empty())
+			(void)sse.send_raw(frames);
+	};
+	/* A failure is an HTTP error until the first event has gone out, a response.failed event after. */
+	auto fail = [&](int code, const std::string &msg) {
+		if (!sse.started) {
+			send_json_error(fd, code, msg,
+					code == 400 ? "invalid_request_error"
+						    : (code == 503 ? "service_unavailable" : "server_error"));
+		} else {
+			emit(builder.fail(code == 400 ? "invalid_request_error" : "server_error", msg));
+			sse.finish_eof();
+		}
+	};
+	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools, prep.constraint != nullptr,
+			    p.parallel_tool_calls,
+			    {[&](const std::string &t) { emit(builder.add_reasoning(t)); },
+			     [&](const std::string &t) { emit(builder.add_text(t)); },
+			     [&](const ParsedToolCall &c) { emit(builder.add_function_call(make_tool_call_id(), c.name, c.arguments)); }});
+
+	job->on_token = [&](int32_t tok_id, const std::string &piece) {
+		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+			return;
+		if (peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			sse.ok = false;
+			return;
+		}
+		router.feed(piece);
+	};
+
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
+		return;
+	}
+	if (job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+		sse.finish_eof(); /* the client went away (or stopped reading) */
+		return;
+	}
+	if (job->stats.cancelled || job->rc == -ECANCELED) {
+		fail(503, job->err.empty() ? "request cancelled" : job->err);
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ENOSPC)
+			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
+		else
+			fail(500, job->err.empty() ? "generation failed" : job->err);
+		return;
+	}
+	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "completed". */
+	if (prep.constraint && prep.constraint->overflowed()) {
+		fail(500, "the text.format / tool grammar exceeded the decoder's parse-state limit; simplify the schema "
+			  "(fewer anyOf branches or optional properties)");
+		return;
+	}
+
+	router.finish();
+	const RunStats &st         = job->stats;
+	const size_t    n_calls    = router.tool_calls();
+	const bool      hit_length = std::strcmp(compute_finish_reason(job->req, st, engine_.tokenizer()), "length") == 0;
+	if (n_calls > 0u)
+		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
+	const ResponsesUsage usage =
+		responses_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens, router.reasoning_tokens());
+	emit(builder.finish(hit_length, usage));
+	if (p.stream) {
+		sse.finish_eof();
+		return;
+	}
+	send_http_response(fd, 200, "application/json", builder.response_json());
 }
 
 } /* namespace cinder */
