@@ -13,6 +13,7 @@
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
+#include "scope_lens.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -855,6 +856,10 @@ void DualGpuEngine::shutdown()
 		std::lock_guard<std::mutex> lk(kv_stats_mu_);
 		cached_kv_stats_ = KvPoolStats{};
 	}
+	{
+		std::lock_guard<std::mutex> lk(jlens_mu_);
+		active_jlens_.reset();
+	}
 }
 
 PrefixCacheStats DualGpuEngine::prefix_cache_stats() const
@@ -873,6 +878,18 @@ void DualGpuEngine::clear_prefix_cache()
 			secondary_->reset_state();
 		refresh_kv_pool_stats();
 	}
+}
+
+void DualGpuEngine::set_active_jlens(std::shared_ptr<const scope::LoadedJlens> jlens)
+{
+	std::lock_guard<std::mutex> lk(jlens_mu_);
+	active_jlens_ = std::move(jlens);
+}
+
+std::shared_ptr<const scope::LoadedJlens> DualGpuEngine::active_jlens() const
+{
+	std::lock_guard<std::mutex> lk(jlens_mu_);
+	return active_jlens_;
 }
 
 uint32_t DualGpuEngine::compute_effective_kv_seq_limit() const

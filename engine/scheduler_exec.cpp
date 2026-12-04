@@ -12,6 +12,7 @@
 #include "prefix_cache.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
+#include "scope_lens.h"
 
 #include <algorithm>
 #include <atomic>
@@ -195,10 +196,143 @@ void release_scope_events(SlotSampling &s, const ScopeTokenCallback &cb, bool in
 	}
 }
 
+struct ScopeStepTelemetry {
+	scope::ScopeStepCapture          step;
+	std::vector<scope::TokenLensRow> lens_active;
+	std::vector<scope::TokenLensRow> lens_logit;
+	bool                             lens_is_jlens = false;
+};
+
+uint32_t scope_depth_count(const ModelConfig &cfg)
+{
+	return cfg.is_inkling2() ? cfg.inkling2.n_visits(cfg.n_layers) : cfg.n_layers;
+}
+
+class ScopedBackendScope {
+public:
+	ScopedBackendScope() = default;
+	ScopedBackendScope(ComputeBackend *backend,
+			   const scope::ScopePlan *plan,
+			   scope::ScopeStepCapture *cap)
+	    : backend_(backend)
+	{
+		if (backend_ && plan && cap)
+			backend_->set_scope_context(plan, cap);
+		else
+			backend_ = nullptr;
+	}
+	ScopedBackendScope(ComputeBackend *backend,
+			   const scope::ScopePlan *const *plans,
+			   scope::ScopeStepCapture *const *caps,
+			   uint32_t n_items)
+	    : backend_(backend)
+	{
+		if (backend_ && plans && caps && n_items > 0u)
+			backend_->set_scope_context_batched(plans, caps, n_items);
+		else
+			backend_ = nullptr;
+	}
+	~ScopedBackendScope()
+	{
+		if (backend_)
+			backend_->set_scope_context(nullptr, nullptr);
+	}
+	ScopedBackendScope(const ScopedBackendScope &)            = delete;
+	ScopedBackendScope &operator=(const ScopedBackendScope &) = delete;
+
+private:
+	ComputeBackend *backend_ = nullptr;
+};
+
+void merge_split_step_captures(const scope::ScopeStepCapture &primary_cap,
+			       const scope::ScopeStepCapture &secondary_cap,
+			       uint32_t v0_start,
+			       uint32_t v0_end,
+			       uint32_t v1_start,
+			       uint32_t v1_end,
+			       const ModelConfig &cfg,
+			       scope::ScopeStepCapture &out)
+{
+	out = primary_cap;
+	const uint32_t total_l = scope_depth_count(cfg);
+	const uint32_t wk = std::max(primary_cap.write_k, secondary_cap.write_k);
+	if (!secondary_cap.writes.empty() && wk > 0u) {
+		out.write_k = wk;
+		if (out.writes.size() < static_cast<size_t>(total_l) * wk)
+			out.writes.resize(static_cast<size_t>(total_l) * wk, 0.0f);
+		for (uint32_t l = v1_start; l < v1_end && l < total_l; l++) {
+			const size_t off = static_cast<size_t>(l) * wk;
+			if (off + wk <= secondary_cap.writes.size())
+				std::copy_n(secondary_cap.writes.data() + off, wk, out.writes.data() + off);
+		}
+	}
+	if (!secondary_cap.shares.empty()) {
+		if (out.shares.size() < total_l)
+			out.shares.resize(total_l, 0.0f);
+		for (uint32_t l = v1_start; l < v1_end && l < total_l; l++) {
+			if (l < secondary_cap.shares.size())
+				out.shares[l] = secondary_cap.shares[l];
+		}
+	}
+	const uint32_t rk = std::max(primary_cap.read_k, secondary_cap.read_k);
+	if (!secondary_cap.reads.empty() && rk > 0u) {
+		out.read_k = rk;
+		if (out.reads.size() < static_cast<size_t>(total_l) * rk)
+			out.reads.resize(static_cast<size_t>(total_l) * rk, 0.0f);
+		for (uint32_t l = v1_start; l < v1_end && l < total_l; l++) {
+			const size_t off = static_cast<size_t>(l) * rk;
+			if (off + rk <= secondary_cap.reads.size())
+				std::copy_n(secondary_cap.reads.data() + off, rk, out.reads.data() + off);
+		}
+	}
+	if (secondary_cap.n_moe_layers > 0u && secondary_cap.expert_k > 0u) {
+		const uint32_t ek = secondary_cap.expert_k;
+		out.n_moe_layers  = std::max(out.n_moe_layers, secondary_cap.n_moe_layers);
+		out.expert_k      = ek;
+		const size_t tot  = static_cast<size_t>(out.n_moe_layers) * ek;
+		if (out.expert_ids.size() < tot)
+			out.expert_ids.resize(tot, 0u);
+		if (out.expert_shares.size() < tot)
+			out.expert_shares.resize(tot, 0u);
+		const uint32_t dense_k = cfg.is_inkling2() ? 0u : cfg.first_k_dense_replace;
+		for (uint32_t l = v1_start; l < v1_end; l++) {
+			if (l < dense_k)
+				continue;
+			const uint32_t m = l - dense_k;
+			const size_t off = static_cast<size_t>(m) * ek;
+			if (off + ek <= secondary_cap.expert_ids.size() &&
+			    off + ek <= secondary_cap.expert_shares.size() &&
+			    off + ek <= out.expert_ids.size()) {
+				std::copy_n(secondary_cap.expert_ids.data() + off, ek, out.expert_ids.data() + off);
+				std::copy_n(secondary_cap.expert_shares.data() + off, ek, out.expert_shares.data() + off);
+			}
+		}
+	}
+	if (!secondary_cap.lens_captured.empty()) {
+		const size_t n_lens = secondary_cap.lens_captured.size();
+		const size_t rdim   = cfg.residual_dim();
+		if (out.lens_captured.size() < n_lens)
+			out.lens_captured.resize(n_lens, 0u);
+		if (out.lens_hidden.size() < n_lens * rdim)
+			out.lens_hidden.resize(n_lens * rdim, 0.0f);
+		for (size_t i = 0u; i < n_lens; i++) {
+			if (secondary_cap.lens_captured[i] &&
+			    (i + 1u) * rdim <= secondary_cap.lens_hidden.size()) {
+				std::copy_n(secondary_cap.lens_hidden.data() + i * rdim, rdim,
+					    out.lens_hidden.data() + i * rdim);
+				out.lens_captured[i] = 1u;
+			}
+		}
+	}
+	(void)v0_start;
+	(void)v0_end;
+}
+
 scope::ScopeTokenEvent build_scope_token_event(int32_t tok_id,
 					       const std::string &piece,
 					       uint32_t n_layers,
-					       const TokenLogprob *lp)
+					       const TokenLogprob *lp,
+					       ScopeStepTelemetry *telemetry = nullptr)
 {
 	scope::ScopeTokenEvent ev;
 	ev.token_id = tok_id;
@@ -215,6 +349,12 @@ scope::ScopeTokenEvent build_scope_token_event(int32_t tok_id,
 				break;
 			ev.alts.emplace_back(alt_id, std::exp(alt_lp));
 		}
+	}
+	if (telemetry) {
+		ev.step          = std::move(telemetry->step);
+		ev.lens_active   = std::move(telemetry->lens_active);
+		ev.lens_logit    = std::move(telemetry->lens_logit);
+		ev.lens_is_jlens = telemetry->lens_is_jlens;
 	}
 	return ev;
 }
@@ -419,7 +559,9 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 			 uint32_t layer_end,
 			 uint32_t &last_n_out,
 			 const std::atomic<bool> *cancel_flag,
-			 const std::atomic<bool> &global_cancel)
+			 const std::atomic<bool> &global_cancel,
+			 const scope::ScopePlan *scope_plan = nullptr,
+			 scope::ScopeStepCapture *scope_cap = nullptr)
 {
 	const uint32_t chunk = std::max<uint32_t>(1u, chunk_cap);
 	uint32_t pos = start_pos;
@@ -429,6 +571,8 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 		    global_cancel.load(std::memory_order_acquire))
 			return -ECANCELED;
 		const uint32_t n = std::min(chunk, end_pos - pos);
+		const bool is_last = (pos + n == end_pos);
+		ScopedBackendScope scope_guard(is_last ? backend : nullptr, scope_plan, scope_cap);
 		int rc = cfg.has_ple()
 				 ? backend->set_ple_tokens_slot(0u, prompt_ids.data() + pos, pos, n)
 				 : 0;
@@ -547,7 +691,13 @@ struct DualGpuEngine::ExecState {
 	bool try_resume_preempted(uint32_t free_sid, bool has_external_waiters);
 	void admit_pending(bool has_external_waiters);
 	void finish_slot(uint32_t slot_id, int rc, const std::string &err_msg);
-	void emit_token(SlotCtx &slot, int32_t tok_id, const TokenLogprob *lp = nullptr);
+	void emit_token(SlotCtx &slot, int32_t tok_id, const TokenLogprob *lp = nullptr,
+			ScopeStepTelemetry *telemetry = nullptr);
+	ComputeBackend *head_backend_for_step(bool is_prefill) const;
+	void finalize_scope_telemetry(ComputeBackend *head_backend,
+				      const scope::ScopePlan *plan,
+				      scope::ScopeStepCapture &&cap,
+				      ScopeStepTelemetry &out);
 	void save_slot_checkpoint(SlotCtx &slot, uint32_t seq_n, bool include_secondary,
 				  size_t mtp_h_offset = 0u);
 
@@ -556,9 +706,13 @@ struct DualGpuEngine::ExecState {
 
 	int run_mtp_prefill_chunk(SlotCtx &slot, uint32_t p, uint32_t n);
 	void arm_solo_spec_slot0(SlotCtx &slot);
-	int run_prefill_decode_prefill(SlotCtx &slot, bool &cancelled_out, std::string *err);
+	int run_prefill_decode_prefill(SlotCtx &slot, bool &cancelled_out, std::string *err,
+				       const scope::ScopePlan *scope_plan = nullptr,
+				       scope::ScopeStepCapture *scope_cap = nullptr);
 	int run_layer_split_solo_prefill(SlotCtx &slot, uint32_t p, uint32_t target_end,
-					 bool compute_logits, bool &cancelled_out, std::string *err);
+					 bool compute_logits, bool &cancelled_out, std::string *err,
+					 const scope::ScopePlan *scope_plan = nullptr,
+					 scope::ScopeStepCapture *scope_cap = nullptr);
 	int run_spec_ext_solo_prefill(SlotCtx &slot, uint32_t p, uint32_t target_end,
 				      bool compute_logits, bool &cancelled_out, std::string *err);
 	int run_prefill_chunk(SlotCtx &slot, bool has_external_waiters, std::string *err);
@@ -967,7 +1121,42 @@ void DualGpuEngine::ExecState::transition_slot0_from_spec(SlotCtx &slot)
 	spec_mode_active_.store(false, std::memory_order_relaxed);
 }
 
-void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const TokenLogprob *lp)
+ComputeBackend *DualGpuEngine::ExecState::head_backend_for_step(bool is_prefill) const
+{
+	if (eng_.opts_.mode == ExecMode::PrefillDecode)
+		return is_prefill ? eng_.primary_.get() : eng_.secondary_.get();
+	if (eng_.opts_.mode == ExecMode::LayerSplit) {
+		if (eng_.cfg_.is_inkling2() && !eng_.inkling2_segments_.empty())
+			return (eng_.inkling2_segments_.back().owner_gpu == 0u) ? eng_.primary_.get()
+									       : eng_.secondary_.get();
+		return eng_.secondary_.get();
+	}
+	return eng_.primary_.get();
+}
+
+void DualGpuEngine::ExecState::finalize_scope_telemetry(ComputeBackend *head_backend,
+							const scope::ScopePlan *plan,
+							scope::ScopeStepCapture &&cap,
+							ScopeStepTelemetry &out)
+{
+	out = ScopeStepTelemetry{};
+	out.step = std::move(cap);
+	if (!plan || !head_backend)
+		return;
+	if ((plan->flags & scope::kScopeCaptureLens) == 0u || plan->lens_layers.empty())
+		return;
+	if (head_backend->bind_thread() != 0)
+		return;
+	const auto jlens = eng_.active_jlens();
+	(void)scope::compute_step_lens_rows(
+		*head_backend, eng_.cfg_.d_model, eng_.cfg_.residual_dim(), eng_.cfg_.vocab_size,
+		*plan, out.step, jlens.get(), out.lens_active, out.lens_logit, out.lens_is_jlens);
+}
+
+void DualGpuEngine::ExecState::emit_token(SlotCtx &slot,
+					  int32_t tok_id,
+					  const TokenLogprob *lp,
+					  ScopeStepTelemetry *telemetry)
 {
 	slot.stats.generated_ids.push_back(tok_id);
 	slot.stats.generated_tokens++;
@@ -978,6 +1167,7 @@ void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const T
 	const bool is_eos       = tok_id >= 0 && eng_.tok_.is_eos(tok_id);
 	const bool report_lp    = slot.item.req.include_logprobs && slot.item.on_logprob && !is_eos;
 	const bool report_scope = static_cast<bool>(slot.item.on_scope_token) && !is_eos;
+	const uint32_t n_depth  = scope_depth_count(eng_.cfg_);
 
 	auto make_client_lp = [&]() -> TokenLogprob {
 		TokenLogprob trimmed = *lp;
@@ -997,7 +1187,7 @@ void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const T
 				s.pending.push_back({t_start, t_end, make_client_lp()});
 			if (report_scope)
 				s.scope_pending.push_back(
-					{t_start, t_end, build_scope_token_event(tok_id, piece, eng_.cfg_.n_layers, lp)});
+					{t_start, t_end, build_scope_token_event(tok_id, piece, n_depth, lp, telemetry)});
 			s.text_bytes = t_end;
 		}
 		std::string safe = slot.stop_filter.feed(piece);
@@ -1028,7 +1218,7 @@ void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const T
 		if (report_lp && lp)
 			slot.item.on_logprob(tok_id, make_client_lp());
 		if (report_scope) {
-			scope::ScopeTokenEvent ev = build_scope_token_event(tok_id, piece, eng_.cfg_.n_layers, lp);
+			scope::ScopeTokenEvent ev = build_scope_token_event(tok_id, piece, n_depth, lp, telemetry);
 			ev.index = slot.samp.scope_token_idx++;
 			slot.item.on_scope_token(ev);
 		}
@@ -2232,7 +2422,9 @@ void DualGpuEngine::ExecState::arm_solo_spec_slot0(SlotCtx &slot)
 
 int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 							 bool &cancelled_out,
-							 std::string *err)
+							 std::string *err,
+							 const scope::ScopePlan *scope_plan,
+							 scope::ScopeStepCapture *scope_cap)
 {
 	cancelled_out = false;
 	const auto &prompt_ids = slot.item.req.prompt_ids;
@@ -2298,6 +2490,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 
 		std::thread producer([&]() {
 			int rc = eng_.primary_->bind_thread();
+			ScopedBackendScope pd_scope_guard(eng_.primary_.get(), scope_plan, scope_cap);
 			if (rc == 0 && eng_.cfg_.has_ple())
 				rc = eng_.primary_->set_ple_tokens_slot(0u, prompt_ids.data(), 0u, prompt_len);
 			if (rc == 0)
@@ -2444,7 +2637,8 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 		uint32_t last_n = 0u;
 		rc = prefill_chunks_slot0(eng_.primary_.get(), eng_.cfg_, chunk, prompt_ids,
 					  0u, prompt_len, 0u, eng_.cfg_.n_layers, last_n,
-					  slot.item.req.cancel_flag, cancel_all_flag_);
+					  slot.item.req.cancel_flag, cancel_all_flag_,
+					  scope_plan, scope_cap);
 		if (rc == -ECANCELED || is_cancelled_any(slot.item.req)) {
 			cancelled_out = true;
 			return 0;
@@ -2585,9 +2779,14 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 							   uint32_t seg_end,
 							   bool compute_logits,
 							   bool &cancelled_out,
-							   std::string *err)
+							   std::string *err,
+							   const scope::ScopePlan *scope_plan,
+							   scope::ScopeStepCapture *scope_cap)
 {
 	cancelled_out = false;
+	scope::ScopeStepCapture cap_primary;
+	scope::ScopeStepCapture cap_secondary;
+	const bool do_scope_cap = (scope_plan != nullptr && scope_cap != nullptr && compute_logits);
 	const auto &prompt_ids     = slot.item.req.prompt_ids;
 	const bool is_ink2          = eng_.cfg_.is_inkling2();
 	const uint32_t v0_start     = is_ink2 ? eng_.inkling2_segments_[0].visit_start : 0u;
@@ -2629,6 +2828,9 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			const uint32_t p = seg_start + c * chunk;
 			const uint32_t n = std::min(chunk, seg_end - p);
 			rc = 0;
+			const bool cap_this = do_scope_cap && (c + 1u == n_chunks);
+			ScopedBackendScope p_scope_guard(cap_this ? eng_.primary_.get() : nullptr,
+							 scope_plan, &cap_primary);
 			if (eng_.cfg_.has_ple())
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -2714,6 +2916,9 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			if (rc == 0 && rel_rc != 0)
 				rc = rel_rc;
 
+			const bool cap_this = do_scope_cap && (c + 1u == n_chunks);
+			ScopedBackendScope s_scope_guard(cap_this ? eng_.secondary_.get() : nullptr,
+							 scope_plan, &cap_secondary);
 			if (rc == 0 && eng_.cfg_.has_ple())
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -2732,6 +2937,10 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 
 	producer.join();
 	consumer.join();
+	if (do_scope_cap && !failed.load(std::memory_order_acquire) && prod_rc == 0 && cons_rc == 0) {
+		merge_split_step_captures(cap_primary, cap_secondary, v0_start, v0_end, v1_start, v1_end,
+					  eng_.cfg_, *scope_cap);
+	}
 
 	if (is_cancelled_any(slot.item.req)) {
 		eng_.sync_backends();
@@ -2891,11 +3100,19 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	bool cancelled_mid_prefill = false;
 	int rc = 0;
 
+	const scope::ScopePlan *pf_scope_plan =
+		(is_last_chunk && slot.item.on_scope_token && slot.item.req.scope_plan &&
+		 slot.item.req.scope_plan->active())
+			? slot.item.req.scope_plan.get()
+			: nullptr;
+	scope::ScopeStepCapture pf_scope_cap;
+	scope::ScopeStepCapture *pf_scope_cap_ptr = pf_scope_plan ? &pf_scope_cap : nullptr;
+
 	if (use_pd_prefill) {
-		rc = run_prefill_decode_prefill(slot, cancelled_mid_prefill, err);
+		rc = run_prefill_decode_prefill(slot, cancelled_mid_prefill, err, pf_scope_plan, pf_scope_cap_ptr);
 	} else if (use_ls_solo_pipe) {
 		rc = run_layer_split_solo_prefill(slot, p, target_end, is_last_chunk,
-						  cancelled_mid_prefill, err);
+						  cancelled_mid_prefill, err, pf_scope_plan, pf_scope_cap_ptr);
 	} else if (use_spec_ext_solo) {
 		rc = run_spec_ext_solo_prefill(slot, p, target_end, is_last_chunk,
 					       cancelled_mid_prefill, err);
@@ -2910,6 +3127,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		case ExecMode::SingleCpu:
 		case ExecMode::SingleMetal:
 		case ExecMode::SingleHip: {
+			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.has_ple())
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -2924,6 +3142,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		}
 
 		case ExecMode::LayerSplit: {
+			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
+			ScopedBackendScope s_scope(eng_.secondary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.is_inkling2()) {
 				rc = run_inkling2_layer_split_step(
 					nullptr, slot.id, p, n, prompt_ids.data() + p,
@@ -2952,6 +3172,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		}
 
 		case ExecMode::ExpertSplit: {
+			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.has_ple())
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -2966,6 +3187,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		}
 
 		case ExecMode::Speculative: {
+			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
 			if (eng_.cfg_.has_ple())
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
@@ -3058,7 +3280,12 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 						       slot.eff_opts, slot.rng,
 						       first_need_lp ? &first_lp : nullptr,
 						       first_wants_scope ? 11u : 0u);
-	emit_token(slot, first_tok, first_need_lp ? &first_lp : nullptr);
+	ScopeStepTelemetry pf_telemetry;
+	if (pf_scope_plan)
+		finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/true), pf_scope_plan,
+					 std::move(pf_scope_cap), pf_telemetry);
+	emit_token(slot, first_tok, first_need_lp ? &first_lp : nullptr,
+		   pf_scope_plan ? &pf_telemetry : nullptr);
 	slot.cur_tok = first_tok;
 
 	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
@@ -3460,11 +3687,32 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		return rc;
 	}
 
+	bool any_dec_scope = false;
+	const scope::ScopePlan *dec_plans[kMaxBatchSlots]{};
+	scope::ScopeStepCapture *dec_cap_ptrs[kMaxBatchSlots]{};
+	std::vector<scope::ScopeStepCapture> dec_caps;
+	for (uint32_t i = 0u; i < B; i++) {
+		const auto &slot = *slots_[dec_slots[i]];
+		if (slot.item.on_scope_token && slot.item.req.scope_plan && slot.item.req.scope_plan->active()) {
+			any_dec_scope = true;
+			dec_plans[i]  = slot.item.req.scope_plan.get();
+		}
+	}
+	if (any_dec_scope) {
+		dec_caps.resize(B);
+		for (uint32_t i = 0u; i < B; i++) {
+			if (dec_plans[i])
+				dec_cap_ptrs[i] = &dec_caps[i];
+		}
+	}
+
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
 	case ExecMode::SingleMetal:
 	case ExecMode::SingleHip:
 	case ExecMode::Speculative: {
+		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
+					   dec_plans, dec_cap_ptrs, B);
 		if (eng_.cfg_.has_ple())
 			rc = eng_.primary_->set_ple_tokens_batched(items, toks, B);
 		if (rc == 0)
@@ -3479,6 +3727,10 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	}
 
 	case ExecMode::LayerSplit: {
+		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
+					   dec_plans, dec_cap_ptrs, B);
+		ScopedBackendScope s_scope(any_dec_scope ? eng_.secondary_.get() : nullptr,
+					   dec_plans, dec_cap_ptrs, B);
 		if (eng_.cfg_.is_inkling2()) {
 			rc = run_inkling2_layer_split_step(
 				items, 0u, 0u, B, toks,
@@ -3515,6 +3767,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	}
 
 	case ExecMode::ExpertSplit: {
+		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
+					   dec_plans, dec_cap_ptrs, B);
 		if (eng_.cfg_.has_ple())
 			rc = eng_.primary_->set_ple_tokens_batched(items, toks, B);
 		if (rc == 0)
@@ -3529,6 +3783,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	}
 
 	case ExecMode::PrefillDecode: {
+		ScopedBackendScope s_scope(any_dec_scope ? eng_.secondary_.get() : nullptr,
+					   dec_plans, dec_cap_ptrs, B);
 		if (eng_.cfg_.has_ple())
 			rc = eng_.secondary_->set_ple_tokens_batched(items, toks, B);
 		if (rc == 0)
@@ -3576,7 +3832,13 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.samp, slot.eff_opts, slot.rng,
 							      need_lp ? &next_lp : nullptr,
 							      wants_scope ? 11u : 0u);
-		emit_token(slot, next_tok, need_lp ? &next_lp : nullptr);
+		ScopeStepTelemetry dec_telemetry;
+		if (any_dec_scope && dec_plans[i]) {
+			finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/false), dec_plans[i],
+						 std::move(dec_caps[i]), dec_telemetry);
+		}
+		emit_token(slot, next_tok, need_lp ? &next_lp : nullptr,
+			   (any_dec_scope && dec_plans[i]) ? &dec_telemetry : nullptr);
 		slot.cur_tok = next_tok;
 
 		if (should_stop_slot(slot, next_tok, /*check_context=*/true)) {

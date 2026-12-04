@@ -19,6 +19,10 @@
 #include "tokenizer.h"
 #include "scope_types.h"
 
+namespace cinder::scope {
+struct LoadedJlens;
+}
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -318,6 +322,8 @@ public:
 	}
 	PrefixCacheStats   prefix_cache_stats() const;
 	void               clear_prefix_cache();
+	void set_active_jlens(std::shared_ptr<const scope::LoadedJlens> jlens);
+	std::shared_ptr<const scope::LoadedJlens> active_jlens() const;
 
 	int generate(const std::vector<int32_t> &prompt_ids,
 		     uint32_t max_tokens,
@@ -376,6 +382,8 @@ private:
 
 	mutable std::mutex              kv_stats_mu_;
 	KvPoolStats                     cached_kv_stats_{};
+	mutable std::mutex                        jlens_mu_;
+	std::shared_ptr<const scope::LoadedJlens> active_jlens_;
 	uint32_t                        effective_kv_seq_limit_ = 0u;
 	uint32_t                        compute_effective_kv_seq_limit() const;
 	void                            refresh_kv_pool_stats();

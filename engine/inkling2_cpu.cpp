@@ -23,6 +23,7 @@
 #include "backend.h"
 #include "cpu_parallel.h"
 #include "ggml_dequant.h"
+#include "scope_types.h"
 #include "inkling2_model.h"
 #include "quant_format.h"
 
@@ -447,10 +448,11 @@ public:
 			c.has_bank      = depth_.has_bank;
 		}
 
-		rc = run_visit_range(c, v_start, v_end);
+		if (scope_plan_ && scope_capture_)
+			scope_prepare_capture(*scope_plan_, *scope_capture_);
+		rc = run_visit_range(c, v_start, v_end, scope_plan_, scope_capture_);
 		if (rc != 0)
 			return rc;
-
 		std::copy(c.x.begin(), c.x.end(), hidden_.begin());
 		n_hidden_            = n_tokens;
 		depth_.visit_idx     = v_end;
@@ -506,10 +508,15 @@ public:
 			if (v_start > 0u)
 				extract_depth_row(depth_, i, d, c);
 
-			rc = run_visit_range(c, v_start, v_end);
+			const scope::ScopePlan *bplan =
+				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
+			scope::ScopeStepCapture *bcap =
+				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
+			if (bplan && bcap)
+				scope_prepare_capture(*bplan, *bcap);
+			rc = run_visit_range(c, v_start, v_end, bplan, bcap);
 			if (rc != 0)
 				return rc;
-
 			std::copy(c.x.begin(), c.x.end(), next_hidden.begin() + static_cast<ptrdiff_t>(i * d));
 			if (i == 0u) {
 				merged.blocks.assign(c.blocks.size(), std::vector<float>(n_items * d, 0.0f));
@@ -566,6 +573,68 @@ public:
 		if (!out_hidden || check_finished_stack(n_tokens) != 0)
 			return -EINVAL;
 		depth_head_rows(0u, n_tokens, out_hidden);
+		return 0;
+	}
+
+	void set_scope_context(const scope::ScopePlan *plan,
+			       scope::ScopeStepCapture *capture) override
+	{
+		scope_plan_    = plan;
+		scope_capture_ = capture;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+	}
+
+	void set_scope_context_batched(const scope::ScopePlan *const *plans,
+				       scope::ScopeStepCapture *const *captures,
+				       uint32_t n_items) override
+	{
+		scope_plan_    = nullptr;
+		scope_capture_ = nullptr;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+		if (plans && captures && n_items > 0u) {
+			scope_batch_plans_.assign(plans, plans + n_items);
+			scope_batch_captures_.assign(captures, captures + n_items);
+		}
+	}
+
+	int collapse_hc_hidden(const float *res_rows,
+			       uint32_t n_rows,
+			       float *d_model_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!res_rows || !d_model_out || n_rows == 0u)
+			return -EINVAL;
+		std::memcpy(d_model_out, res_rows,
+			    static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+		return 0;
+	}
+
+	int project_hidden_to_logits(const float *d_model_rows,
+				     uint32_t n_rows,
+				     float *logits_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!d_model_rows || !logits_out || n_rows == 0u)
+			return -EINVAL;
+		const uint32_t d     = cfg_.d_model;
+		const uint32_t vocab = cfg_.vocab_size;
+		std::vector<float> normed(static_cast<size_t>(n_rows) * d);
+		for (uint32_t t = 0u; t < n_rows; t++) {
+			const size_t off = static_cast<size_t>(t) * d;
+			rmsnorm_row(d_model_rows + off, w_.output_norm.data(),
+				    normed.data() + off, d, cfg_.rms_eps);
+		}
+		matmul(w_.lm_head, normed.data(), n_rows, d, vocab, logits_out);
+		const float cap = cfg_.inkling2.final_logit_softcap;
+		if (cap > 0.0f) {
+			const size_t n = static_cast<size_t>(n_rows) * vocab;
+			for (size_t i = 0u; i < n; i++)
+				logits_out[i] = std::tanh(logits_out[i] / cap) * cap;
+		}
 		return 0;
 	}
 
@@ -808,9 +877,13 @@ public:
 		if (rc != 0)
 			return rc;
 
+		if (scope_plan_ && scope_capture_) {
+			scope_prepare_capture(*scope_plan_, *scope_capture_);
+			if ((scope_plan_->flags & scope::kScopeCaptureWrites) != 0u)
+				split_pre_hidden_ = c.x;
+		}
 		std::vector<float> ffn_in;
-		run_visit_pre_moe(c, visit, has_msgs ? &msgs : nullptr, ffn_in);
-
+		run_visit_pre_moe(c, visit, has_msgs ? &msgs : nullptr, ffn_in, scope_plan_, scope_capture_);
 		std::copy(c.x.begin(), c.x.end(), hidden_.begin());
 		n_hidden_            = n_tokens;
 		depth_.blocks        = std::move(c.blocks);
@@ -889,9 +962,21 @@ public:
 			if (rc != 0)
 				return rc;
 
+			const scope::ScopePlan *bplan =
+				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
+			scope::ScopeStepCapture *bcap =
+				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
+			if (bplan && bcap) {
+				scope_prepare_capture(*bplan, *bcap);
+				if ((bplan->flags & scope::kScopeCaptureWrites) != 0u) {
+					if (split_pre_hidden_.size() < static_cast<size_t>(n_items) * d)
+						split_pre_hidden_.assign(static_cast<size_t>(n_items) * d, 0.0f);
+					std::copy(c.x.begin(), c.x.end(),
+						  split_pre_hidden_.begin() + static_cast<ptrdiff_t>(i * d));
+				}
+			}
 			std::vector<float> row_ffn;
-			run_visit_pre_moe(c, visit, has_msgs ? &msgs : nullptr, row_ffn);
-
+			run_visit_pre_moe(c, visit, has_msgs ? &msgs : nullptr, row_ffn, bplan, bcap);
 			std::copy(c.x.begin(), c.x.end(), next_hidden.begin() + static_cast<ptrdiff_t>(i * d));
 			std::copy(row_ffn.begin(), row_ffn.end(),
 				  ffn_in_all.begin() + static_cast<ptrdiff_t>(i * d));
@@ -1004,6 +1089,27 @@ public:
 					hidden_[off + j] += row[j];
 			}
 		}
+		if (!split_batched_) {
+			if (scope_plan_ && scope_capture_ && n_tokens > 0u) {
+				const size_t t_off = static_cast<size_t>(n_tokens - 1u) * d;
+				const float *h_before =
+					(split_pre_hidden_.size() >= t_off + d) ? (split_pre_hidden_.data() + t_off) : nullptr;
+				scope_record_writes_and_lens(visit, h_before, hidden_.data() + t_off,
+							     *scope_plan_, *scope_capture_);
+			}
+		} else {
+			const size_t lim = std::min<size_t>(
+				n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+			for (size_t i = 0u; i < lim; i++) {
+				if (!scope_batch_plans_[i] || !scope_batch_captures_[i])
+					continue;
+				const size_t t_off = i * d;
+				const float *h_before =
+					(split_pre_hidden_.size() >= t_off + d) ? (split_pre_hidden_.data() + t_off) : nullptr;
+				scope_record_writes_and_lens(visit, h_before, hidden_.data() + t_off,
+							     *scope_batch_plans_[i], *scope_batch_captures_[i]);
+			}
+		}
 
 		const uint32_t next_v = visit + 1u;
 		depth_.visit_idx = next_v;
@@ -1011,6 +1117,7 @@ public:
 		if (next_v == static_cast<uint32_t>(schedule_.size()))
 			final_blocks_ = depth_.blocks;
 		clear_split_state();
+		split_pre_hidden_.clear();
 		return 0;
 	}
 
@@ -1323,7 +1430,20 @@ private:
 		const uint32_t top_k = cfg_.n_experts_used;
 		split_ffn_in_ = std::move(ffn_in);
 		run_moe_router(lw, split_ffn_in_, n_tokens, split_exp_ids_, split_exp_weights_);
-
+		if (!split_batched_) {
+			if (scope_plan_ && scope_capture_ && n_tokens > 0u)
+				scope_record_routing(visit, split_exp_ids_, split_exp_weights_, n_tokens - 1u,
+						     *scope_plan_, *scope_capture_);
+		} else {
+			const size_t lim = std::min<size_t>(
+				n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+			for (size_t i = 0u; i < lim; i++) {
+				if (scope_batch_plans_[i] && scope_batch_captures_[i])
+					scope_record_routing(visit, split_exp_ids_, split_exp_weights_,
+							     static_cast<uint32_t>(i),
+							     *scope_batch_plans_[i], *scope_batch_captures_[i]);
+			}
+		}
 		uint32_t remote_active = 0u;
 		for (int32_t eid : split_exp_ids_) {
 			if (eid >= 0 &&
@@ -1411,7 +1531,10 @@ private:
 	}
 
 	/* out = sum_j softmax_j(q . s_j / sqrt(d)) s_j over already-normalized states. */
-	void mix_states(const std::vector<const float *> &states, const float *q, float *out) const
+	void mix_states(const std::vector<const float *> &states,
+			const float *q,
+			float *out,
+			std::vector<float> *weights_out = nullptr) const
 	{
 		const uint32_t d = cfg_.d_model;
 		const float scale = 1.0f / std::sqrt(static_cast<float>(d));
@@ -1426,9 +1549,13 @@ private:
 			s = std::exp(s - m);
 			den += s;
 		}
+		if (weights_out)
+			weights_out->resize(states.size());
 		std::fill(out, out + d, 0.0f);
 		for (size_t j = 0u; j < states.size(); j++) {
 			const float p = sc[j] / den;
+			if (weights_out)
+				(*weights_out)[j] = p;
 			for (uint32_t i = 0u; i < d; i++)
 				out[i] += p * states[j][i];
 		}
@@ -1437,25 +1564,38 @@ private:
 	/*
 	 * Depth mix for every token of a chunk with nq learned queries:
 	 * out[qi][t] = mix(blocks[*][t] U {norm(cur[t])}, query[qi]).
+	 * If last_tok_weights_out is non-null, writes the mean attention weights
+	 * across queries for the last token (t = n - 1) over the `blocks.size() + 1` sources.
 	 */
 	std::vector<std::vector<float>> mix(const std::vector<std::vector<float>> &blocks,
 					    const std::vector<float> &cur,
 					    const float *queries,
 					    uint32_t nq,
-					    uint32_t n) const
+					    uint32_t n,
+					    std::vector<float> *last_tok_weights_out = nullptr) const
 	{
 		const uint32_t d = cfg_.d_model;
 		std::vector<std::vector<float>> out(nq, std::vector<float>(static_cast<size_t>(n) * d));
 		std::vector<float> nc(d);
 		std::vector<const float *> states(blocks.size() + 1u);
+		std::vector<float> q_weights;
+		if (last_tok_weights_out)
+			last_tok_weights_out->assign(states.size(), 0.0f);
 		for (uint32_t t = 0u; t < n; t++) {
 			const size_t row = static_cast<size_t>(t) * d;
 			rmsnorm_row(cur.data() + row, nullptr, nc.data(), d, kMixNormEps);
 			for (size_t b = 0u; b < blocks.size(); b++)
 				states[b] = blocks[b].data() + row;
 			states.back() = nc.data();
-			for (uint32_t qi = 0u; qi < nq; qi++)
-				mix_states(states, queries + static_cast<size_t>(qi) * d, out[qi].data() + row);
+			const bool record_w = (last_tok_weights_out != nullptr && t + 1u == n);
+			for (uint32_t qi = 0u; qi < nq; qi++) {
+				mix_states(states, queries + static_cast<size_t>(qi) * d, out[qi].data() + row,
+					   record_w ? &q_weights : nullptr);
+				if (record_w) {
+					for (size_t j = 0u; j < q_weights.size(); j++)
+						(*last_tok_weights_out)[j] += q_weights[j] / static_cast<float>(nq);
+				}
+			}
 		}
 		return out;
 	}
@@ -1523,7 +1663,11 @@ private:
 		}
 	}
 
-	int run_visit_range(Chunk &c, uint32_t v_start, uint32_t v_end)
+	int run_visit_range(Chunk &c,
+			    uint32_t v_start,
+			    uint32_t v_end,
+			    const scope::ScopePlan *plan = nullptr,
+			    scope::ScopeStepCapture *cap = nullptr)
 	{
 		for (uint32_t v = v_start; v < v_end; v++) {
 			std::vector<std::vector<float>> msgs;
@@ -1531,14 +1675,16 @@ private:
 			int rc = prepare_visit_boundary(c, v, msgs, has_msgs);
 			if (rc != 0)
 				return rc;
-			run_visit(c, v, has_msgs ? &msgs : nullptr);
+			run_visit(c, v, has_msgs ? &msgs : nullptr, plan, cap);
 		}
 		prune_dead_loop_state(c, v_end);
 		return 0;
 	}
 
 	void run_visit_pre_moe(Chunk &c, size_t v, const std::vector<std::vector<float>> *msgs,
-			       std::vector<float> &ffn_in_out)
+			       std::vector<float> &ffn_in_out,
+			       const scope::ScopePlan *plan = nullptr,
+			       scope::ScopeStepCapture *cap = nullptr)
 	{
 		const Inkling2Params &ik = cfg_.inkling2;
 		const uint32_t layer = schedule_[v].layer;
@@ -1559,9 +1705,13 @@ private:
 		const std::vector<float> inp = c.x;
 
 		/* Attention inputs: one depth mix (sliding) or one each for Q, K, V (full). */
+		const bool want_reads = (plan != nullptr && cap != nullptr &&
+					 (plan->flags & scope::kScopeCaptureWrites) != 0u);
+		std::vector<float> read_w;
 		std::vector<std::vector<float>> in(3u, c.x);
 		if (lw.attn_res_nq > 0u) {
-			auto mixed = mix(c.blocks, c.x, lw.attn_res_query.data(), lw.attn_res_nq, n);
+			auto mixed = mix(c.blocks, c.x, lw.attn_res_query.data(), lw.attn_res_nq, n,
+					 want_reads ? &read_w : nullptr);
 			for (uint32_t j = 0u; j < 3u; j++)
 				in[j] = mixed[lw.swa ? 0u : j];
 		}
@@ -1720,13 +1870,21 @@ private:
 		}
 
 		/* Pre-MoE depth mix, optional cross-pass controller, and RMSNorm. */
-		ffn_in_out = std::move(mix(c.blocks, c.x, lw.ffn_res_query.data(), 1u, n)[0]);
+		const bool fallback_reads = want_reads && read_w.empty();
+		ffn_in_out = std::move(mix(c.blocks, c.x, lw.ffn_res_query.data(), 1u, n,
+					   fallback_reads ? &read_w : nullptr)[0]);
+		if (want_reads && !read_w.empty())
+			scope_record_reads(static_cast<uint32_t>(v), read_w, *plan, *cap);
 		if (msgs)
 			control(ffn_in_out, (*msgs)[kInkling2CtrlFfn], lw, kInkling2CtrlFfn, n);
 		norm_rows(ffn_in_out, lw.ffn_norm);
 	}
 
-	void run_visit(Chunk &c, size_t v, const std::vector<std::vector<float>> *msgs)
+	void run_visit(Chunk &c,
+		       size_t v,
+		       const std::vector<std::vector<float>> *msgs,
+		       const scope::ScopePlan *plan = nullptr,
+		       scope::ScopeStepCapture *cap = nullptr)
 	{
 		const uint32_t layer = schedule_[v].layer;
 		const Inkling2LayerWeights &lw = w_.layers[layer];
@@ -1736,12 +1894,21 @@ private:
 		const uint32_t P   = cfg_.inkling2.shortconv_kernel - 1u;
 		const size_t nd    = static_cast<size_t>(c.n) * d;
 
+		std::vector<float> h_before;
+		if (plan && cap && (plan->flags & scope::kScopeCaptureWrites) != 0u && c.n > 0u) {
+			const size_t t_off = static_cast<size_t>(c.n - 1u) * d;
+			h_before.assign(c.x.begin() + static_cast<ptrdiff_t>(t_off),
+					c.x.begin() + static_cast<ptrdiff_t>(t_off + d));
+		}
+
 		std::vector<float> ffn_in;
-		run_visit_pre_moe(c, v, msgs, ffn_in);
+		run_visit_pre_moe(c, v, msgs, ffn_in, plan, cap);
 
 		std::vector<int32_t> exp_ids;
 		std::vector<float> exp_weights;
 		run_moe_router(lw, ffn_in, c.n, exp_ids, exp_weights);
+		if (plan && cap && (plan->flags & scope::kScopeCaptureRouting) != 0u && c.n > 0u)
+			scope_record_routing(static_cast<uint32_t>(v), exp_ids, exp_weights, c.n - 1u, *plan, *cap);
 
 		std::vector<float> moe_out(nd, 0.0f);
 		run_moe_routed_subset(lw, ffn_in, c.n, exp_ids, exp_weights,
@@ -1751,6 +1918,14 @@ private:
 		convolve(moe_out, d, lw.ffn_post_conv, nullptr, 0u, hist, c.n);
 		for (size_t i = 0u; i < nd; i++)
 			c.x[i] += moe_out[i];
+
+		if (plan && cap && c.n > 0u) {
+			const size_t t_off = static_cast<size_t>(c.n - 1u) * d;
+			scope_record_writes_and_lens(static_cast<uint32_t>(v),
+						     h_before.empty() ? nullptr : h_before.data(),
+						     c.x.data() + t_off,
+						     *plan, *cap);
+		}
 	}
 
 	void run_moe_router(const Inkling2LayerWeights &lw,
@@ -1868,6 +2043,144 @@ private:
 		}
 	}
 
+	uint32_t scope_read_k() const
+	{
+		const uint32_t blk = std::max<uint32_t>(1u, cfg_.inkling2.attn_res_block);
+		return 1u + (cfg_.n_layers + blk - 1u) / blk;
+	}
+
+	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
+	{
+		const uint32_t V = static_cast<uint32_t>(schedule_.size());
+		if (V == 0u)
+			return;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
+			cap.write_k = 1u;
+			if (cap.writes.size() != V)
+				cap.writes.assign(V, 0.0f);
+			if (cap.shares.size() != V)
+				cap.shares.assign(V, 0.0f);
+			const uint32_t rk = scope_read_k();
+			cap.read_k = rk;
+			if (cap.reads.size() != static_cast<size_t>(V) * rk)
+				cap.reads.assign(static_cast<size_t>(V) * rk, 0.0f);
+		}
+		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
+			const uint32_t k = cfg_.n_experts_used;
+			cap.n_moe_layers = V;
+			cap.expert_k     = k;
+			const size_t tot = static_cast<size_t>(V) * k;
+			if (cap.expert_ids.size() != tot)
+				cap.expert_ids.assign(tot, 0u);
+			if (cap.expert_shares.size() != tot)
+				cap.expert_shares.assign(tot, 0u);
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			const size_t n_lens = plan.lens_layers.size();
+			const size_t d      = cfg_.d_model;
+			if (cap.lens_hidden.size() != n_lens * d)
+				cap.lens_hidden.assign(n_lens * d, 0.0f);
+			if (cap.lens_captured.size() != n_lens)
+				cap.lens_captured.assign(n_lens, 0u);
+		}
+	}
+
+	void scope_record_reads(uint32_t visit,
+				const std::vector<float> &weights,
+				const scope::ScopePlan &plan,
+				scope::ScopeStepCapture &cap) const
+	{
+		if ((plan.flags & scope::kScopeCaptureWrites) == 0u || cap.read_k == 0u ||
+		    visit >= schedule_.size())
+			return;
+		const size_t dst_off = static_cast<size_t>(visit) * cap.read_k;
+		if (dst_off + cap.read_k > cap.reads.size())
+			return;
+		std::fill_n(cap.reads.data() + dst_off, cap.read_k, 0.0f);
+		const size_t n_copy = std::min<size_t>(weights.size(), cap.read_k);
+		for (size_t j = 0u; j < n_copy; j++)
+			cap.reads[dst_off + j] = weights[j];
+	}
+
+	void scope_record_routing(uint32_t visit,
+				  const std::vector<int32_t> &exp_ids,
+				  const std::vector<float> &exp_weights,
+				  uint32_t tok_idx,
+				  const scope::ScopePlan &plan,
+				  scope::ScopeStepCapture &cap) const
+	{
+		if ((plan.flags & scope::kScopeCaptureRouting) == 0u || !cfg_.is_moe() ||
+		    cfg_.n_experts_used == 0u || visit >= cap.n_moe_layers)
+			return;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const size_t src_off = static_cast<size_t>(tok_idx) * top_k;
+		const size_t dst_off = static_cast<size_t>(visit) * top_k;
+		if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size() ||
+		    dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
+			return;
+		double sum_w = 0.0;
+		for (uint32_t k = 0u; k < top_k; k++) {
+			const float w = exp_weights[src_off + k];
+			if (std::isfinite(w) && w > 0.0f)
+				sum_w += static_cast<double>(w);
+		}
+		for (uint32_t k = 0u; k < top_k; k++) {
+			const int32_t eid = exp_ids[src_off + k];
+			cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
+			const float w = exp_weights[src_off + k];
+			if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
+				const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
+				cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
+			} else {
+				cap.expert_shares[dst_off + k] = 0u;
+			}
+		}
+	}
+
+	void scope_record_writes_and_lens(uint32_t visit,
+					  const float *h_before,
+					  const float *h_after,
+					  const scope::ScopePlan &plan,
+					  scope::ScopeStepCapture &cap) const
+	{
+		if (!h_after || visit >= schedule_.size())
+			return;
+		const uint32_t d = cfg_.d_model;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u && h_before &&
+		    visit < cap.writes.size() && visit < cap.shares.size()) {
+			const uint32_t phys = schedule_[visit].layer;
+			const bool new_block = (phys % cfg_.inkling2.attn_res_block == 0u);
+			double delta_sq = 0.0;
+			double base_sq  = 0.0;
+			for (uint32_t i = 0u; i < d; i++) {
+				const double b    = static_cast<double>(h_before[i]);
+				const double a    = static_cast<double>(h_after[i]);
+				const double diff = new_block ? a : (a - b);
+				delta_sq += diff * diff;
+				base_sq  += b * b;
+			}
+			cap.writes[visit] = static_cast<float>(std::sqrt(delta_sq));
+			if (visit == 0u) {
+				cap.shares[visit] = 0.0f;
+			} else {
+				const double denom = std::max(std::sqrt(base_sq), 1e-12);
+				cap.shares[visit]  = static_cast<float>(std::sqrt(delta_sq) / denom);
+			}
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
+			if (it != plan.lens_layers.end() && *it == visit) {
+				const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
+				if (slot_idx < cap.lens_captured.size() &&
+				    (slot_idx + 1u) * d <= cap.lens_hidden.size()) {
+					std::memcpy(cap.lens_hidden.data() + slot_idx * d,
+						    h_after, static_cast<size_t>(d) * sizeof(float));
+					cap.lens_captured[slot_idx] = 1u;
+				}
+			}
+		}
+	}
+
 	ModelConfig                          cfg_;
 	Inkling2Weights                      w_;
 	std::vector<Inkling2Visit>           schedule_;
@@ -1897,6 +2210,13 @@ private:
 	std::vector<int32_t>   split_exp_ids_;
 	std::vector<float>     split_exp_weights_;
 	std::vector<float>     split_local_out_;
+	std::vector<float>     split_pre_hidden_;
+
+	/* Cinder Scope capture context (non-owning; cleared by RAII guard after each step) */
+	const scope::ScopePlan                *scope_plan_    = nullptr;
+	scope::ScopeStepCapture               *scope_capture_ = nullptr;
+	std::vector<const scope::ScopePlan *>  scope_batch_plans_;
+	std::vector<scope::ScopeStepCapture *> scope_batch_captures_;
 
 	std::unique_ptr<SimplePool> pool_;
 	std::string                 load_err_;
