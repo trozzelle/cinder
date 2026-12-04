@@ -276,6 +276,55 @@ void test_engine_scope_callbacks()
 		CHECK(visible_text == scope_events[0].text + scope_events[1].text,
 		      "visible output must match the two released scope tokens");
 	}
+
+	/* 4. PrefixCache & CoW KV isolation: an intervened / non-zero steer_signature plan
+	 *    must neither hit existing cached prefixes nor publish steered entries. */
+	{
+		eng.clear_prefix_cache();
+		auto run_one = [&](std::shared_ptr<const scope::ScopePlan> sp, RunStats &out_st) {
+			bool d = false;
+			int r = -1;
+			BatchSubmitItem it;
+			it.req.prompt_ids            = {1, 2, 3, 4, 5, 6};
+			it.req.prefix_checkpoint_pos = 4u;
+			it.req.max_tokens            = 1u;
+			it.req.temperature           = 0.0f;
+			it.req.scope_plan            = std::move(sp);
+			it.on_done = [&](int rc, const RunStats &st, const std::string &) {
+				d = true;
+				r = rc;
+				out_st = st;
+			};
+			CHECK(eng.submit_batch_request(std::move(it)) == 0, "submit isolation test failed");
+			while (!d)
+				(void)eng.step_batch(&err);
+			CHECK(r == 0, "isolation test run failed");
+		};
+
+		auto steered_plan = std::make_shared<scope::ScopePlan>();
+		steered_plan->steer_signature = 0xCAFEu;
+		steered_plan->disable_lookup  = true;
+
+		RunStats st_steered;
+		run_one(steered_plan, st_steered);
+		CHECK(!st_steered.prefix_cache_hit, "intervened request must not hit prefix cache");
+		CHECK(eng.prefix_cache_stats().entries == 0u,
+		      "intervened request must not insert into shared PrefixCache");
+
+		/* Unsteered traced request populates PrefixCache */
+		RunStats st_plain1;
+		run_one(plan, st_plain1);
+		CHECK(eng.prefix_cache_stats().entries > 0u,
+		      "unsteered traced request should populate PrefixCache");
+
+		/* Subsequent intervened request must NOT hit the unsteered cached prefix */
+		RunStats st_steered2;
+		run_one(steered_plan, st_steered2);
+		CHECK(!st_steered2.prefix_cache_hit,
+		      "intervened request must bypass existing unsteered PrefixCache entries");
+		CHECK(st_steered2.cached_prompt_tokens == 0u,
+		      "intervened request must not reuse cached prompt tokens");
+	}
 }
 
 } /* namespace */

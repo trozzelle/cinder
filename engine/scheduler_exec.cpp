@@ -1044,6 +1044,7 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 {
 	if (eng_.opts_.mode == ExecMode::PrefillDecode ||
 	    !eng_.prefix_cache_ || !eng_.prefix_cache_->enabled() ||
+	    (slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache()) ||
 	    seq_n == 0u || seq_n >= eng_.opts_.context_len || slot.processed.size() < seq_n)
 		return;
 
@@ -1214,6 +1215,10 @@ void DualGpuEngine::ExecState::commit_slot_kv_blocks(uint32_t slot_id,
 {
 	if (!tokens || n_tokens == 0u || eng_.opts_.mode == ExecMode::PrefillDecode)
 		return;
+	if (slot_id < slots_.size() && slots_[slot_id] &&
+	    slots_[slot_id]->item.req.scope_plan &&
+	    slots_[slot_id]->item.req.scope_plan->isolates_prefix_cache())
+		return;
 	if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
 		(void)eng_.primary_->commit_full_kv_blocks(slot_id, tokens, pos_start, n_tokens);
 	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
@@ -1228,6 +1233,8 @@ void DualGpuEngine::ExecState::commit_slot_kv_blocks(uint32_t slot_id,
 uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool solo_spec, bool record_miss)
 {
 	if (eng_.opts_.mode == ExecMode::PrefillDecode)
+		return 0u;
+	if (slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache())
 		return 0u;
 
 	const auto &prompt_ids = slot.item.req.prompt_ids;
@@ -1841,7 +1848,8 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 			continue;
 		}
 		/* Penalties, bias, logprobs and scope tracing are exact only on the row a token is sampled from: no solo speculation. */
-		const bool scope_active = (item.req.scope_plan && item.req.scope_plan->active());
+		const bool scope_active = (item.req.scope_plan && item.req.scope_plan->active()) ||
+					  static_cast<bool>(item.on_scope_token);
 		const bool needs_exact_decode = !pen.empty() || item.req.include_logprobs || scope_active;
 
 		/*

@@ -38,7 +38,8 @@ struct ScopePlan {
 	bool                  capture_prefill = false;
 
 	bool has_intervention() const { return !steer_ops.empty() || disable_lookup; }
-	bool active() const { return flags != kScopeCaptureNone || has_intervention(); }
+	bool isolates_prefix_cache() const { return steer_signature != 0u || has_intervention(); }
+	bool active() const { return flags != kScopeCaptureNone || has_intervention() || capture_prefill; }
 };
 
 struct ScopeStepCapture {
