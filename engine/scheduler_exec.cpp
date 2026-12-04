@@ -130,6 +130,91 @@ inline int32_t sample_request_token(float *logits, uint32_t vocab, const Generat
 	return tok;
 }
 
+/*
+ * Constrained counterpart of verify_speculative_drafts() for a request whose constraint is back at its pre-round
+ * state. Row i of verify_logits (the target's logits after verify_tokens[i]) is masked in place just before it is
+ * used, once the constraint has accepted drafts 0..i-1: the target distribution p_i then has the same legal
+ * support as the equally masked draft distribution q_i that d_i was drawn from. Greedy matching or Leviathan
+ * rejection sampling over that shared support keeps the output distribution identical to non-speculative
+ * constrained decoding, and the residual max(0, p_i - q_i) is zero outside the legal tokens by construction.
+ *
+ * The constraint ends up advanced over the tokens the caller emits: the accepted drafts and the bonus /
+ * resampled token, which is skipped when the sequence ended on an accepted EOS or the accepted drafts already
+ * use up emit_budget (nothing is emitted after them). The Leviathan step mirrors verify_speculative_drafts().
+ */
+void verify_constrained_drafts(TokenConstraint &constraint, const Tokenizer &tok, float *verify_logits,
+			       uint32_t vocab_size, const int32_t *verify_tokens, uint32_t K, uint32_t emit_budget,
+			       const EngineOptions &eff_opts, bool stochastic,
+			       const std::vector<std::vector<float>> &draft_probs, std::mt19937_64 &rng,
+			       std::vector<float> &target_p, std::vector<float> &residual_p,
+			       uint32_t &out_n_accepted, int32_t &out_bonus_tok)
+{
+	out_n_accepted = 0u;
+	out_bonus_tok  = verify_tokens[0];
+	for (uint32_t i = 0u; i < K; i++) {
+		float *row          = verify_logits + static_cast<size_t>(i) * vocab_size;
+		const int32_t d_tok = verify_tokens[i + 1u];
+		constraint.mask_logits(row, vocab_size);
+
+		bool accepted       = false;
+		int32_t replacement = 0;
+		if (!stochastic) {
+			replacement = argmax_token(row, vocab_size);
+			accepted    = (replacement == d_tok);
+		} else {
+			build_filtered_probs(row, vocab_size, eff_opts.temperature, eff_opts.top_k, eff_opts.top_p,
+					     target_p);
+			const bool d_ok = (d_tok >= 0 && static_cast<uint32_t>(d_tok) < vocab_size);
+			const float px  = d_ok ? target_p[static_cast<size_t>(d_tok)] : 0.0f;
+			const float qx  = (d_ok && i < draft_probs.size() &&
+					   static_cast<size_t>(d_tok) < draft_probs[i].size())
+						  ? draft_probs[i][static_cast<size_t>(d_tok)]
+						  : 0.0f;
+			const float accept_prob = (qx > 0.0f) ? std::min(1.0f, px / qx) : (px > 0.0f ? 1.0f : 0.0f);
+			std::uniform_real_distribution<float> coin(0.0f, 1.0f);
+			accepted = coin(rng) < accept_prob;
+			if (!accepted) {
+				residual_p.resize(vocab_size);
+				double rsum = 0.0;
+				for (uint32_t v = 0u; v < vocab_size; v++) {
+					const float qv   = (i < draft_probs.size() && v < draft_probs[i].size())
+								   ? draft_probs[i][v]
+								   : 0.0f;
+					const float diff = target_p[v] - qv;
+					residual_p[v]    = diff > 0.0f ? diff : 0.0f;
+					rsum += static_cast<double>(residual_p[v]);
+				}
+				if (rsum > 0.0) {
+					const float inv = static_cast<float>(1.0 / rsum);
+					for (uint32_t v = 0u; v < vocab_size; v++)
+						residual_p[v] *= inv;
+					replacement = sample_from_probs(residual_p, rng);
+				} else {
+					replacement = sample_from_probs(target_p, rng);
+				}
+			}
+		}
+
+		if (!accepted) {
+			out_bonus_tok = replacement;
+			(void)constraint.accept_token(replacement);
+			return;
+		}
+		out_n_accepted++;
+		out_bonus_tok = d_tok;
+		(void)constraint.accept_token(d_tok);
+		if (tok.is_eos(d_tok))
+			return;
+	}
+
+	if (out_n_accepted >= emit_budget)
+		return;
+	float *bonus_row = verify_logits + static_cast<size_t>(K) * vocab_size;
+	constraint.mask_logits(bonus_row, vocab_size);
+	out_bonus_tok = sample_token(bonus_row, vocab_size, eff_opts, rng);
+	(void)constraint.accept_token(out_bonus_tok);
+}
+
 using TimeInterval = std::pair<SteadyClock::time_point, SteadyClock::time_point>;
 
 double merged_intervals_us(std::vector<TimeInterval> intervals)
@@ -269,6 +354,7 @@ struct DualGpuEngine::ExecState {
 	std::vector<float>              batch_logits_;
 	std::vector<float>              draft_logits_;
 	std::vector<float>              verify_logits_;
+	std::vector<float>              verify_raw_logits_; /* unmasked target rows (dump_logits of a constrained round) */
 	std::vector<int32_t>            verify_tokens_;
 	std::vector<std::vector<float>> draft_probs_;
 	std::vector<float>              target_p_;
@@ -1566,11 +1652,9 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 			transition_slot0_from_spec(*slots_[0]);
 		}
 
-		/* Constrained requests decode on the batched path: speculative drafts are not grammar-masked. */
 		const bool solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
 					free_sid == 0u && prior_active == 0u &&
-					remaining_after == 0u && !has_external_waiters &&
-					!item.req.constraint);
+					remaining_after == 0u && !has_external_waiters);
 
 		auto &slot = *slots_[free_sid];
 		slot.clear();
@@ -2895,7 +2979,7 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 					    : static_cast<uint32_t>(
 						      (CINDER_METAL_PAGE_SIZE - sizeof(uint32_t)) /
 						      sizeof(int32_t));
-	const uint32_t K = std::min<uint32_t>(
+	uint32_t K = std::min<uint32_t>(
 		{eng_.opts_.draft_tokens, remaining, ctx_left > 1u ? (ctx_left - 1u) : 0u, max_pkt_k});
 
 	if (K == 0u) {
@@ -2939,6 +3023,13 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 		return rc;
 	}
 
+	/*
+	 * A constrained request drafts under its grammar: draft logits are masked and the constraint advances
+	 * with every draft, then it is rewound so verification re-advances it with the tokens actually emitted.
+	 */
+	TokenConstraint *constraint = slot.item.req.constraint.get();
+	if (constraint)
+		constraint->save_checkpoint();
 	int32_t d_in = slot.cur_tok;
 	for (uint32_t i = 0u; i < K; i++) {
 		if (is_mtp) {
@@ -2968,10 +3059,21 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 			set_err(err, "speculative draft step failed (" + std::to_string(rc) + ")");
 			return rc;
 		}
+		if (constraint)
+			constraint->mask_logits(draft_logits_.data(), V);
 		int32_t next_d = sample_token(draft_logits_.data(), V, slot.eff_opts, slot.rng,
 					      stochastic ? &draft_probs_[i] : nullptr);
 		verify_tokens_[i + 1u] = next_d;
 		d_in = next_d;
+		/* A draft the grammar refuses or that ends the sequence is the last one: nothing legal follows it. */
+		if (constraint && (!constraint->accept_token(next_d) || eng_.tok_.is_eos(next_d))) {
+			K = i + 1u;
+			break;
+		}
+	}
+	if (constraint) {
+		constraint->restore_checkpoint();
+		verify_tokens_.resize(K + 1u);
 	}
 
 	verify_logits_.resize(static_cast<size_t>(K + 1u) * V);
@@ -2993,9 +3095,18 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 
 	uint32_t n_accepted = 0u;
 	int32_t bonus_tok = 0;
-	verify_speculative_drafts(verify_logits_.data(), V, verify_tokens_.data(), K,
-				  slot.eff_opts, stochastic, draft_probs_, slot.rng,
-				  target_p_, residual_p_, n_accepted, bonus_tok);
+	if (constraint) {
+		/* Rows are masked in place; dump_logits reports the raw target logits like the batched path does. */
+		if (eng_.opts_.dump_logits)
+			verify_raw_logits_.assign(verify_logits_.begin(), verify_logits_.end());
+		verify_constrained_drafts(*constraint, eng_.tok_, verify_logits_.data(), V, verify_tokens_.data(), K,
+					  remaining, slot.eff_opts, stochastic, draft_probs_, slot.rng,
+					  target_p_, residual_p_, n_accepted, bonus_tok);
+	} else {
+		verify_speculative_drafts(verify_logits_.data(), V, verify_tokens_.data(), K,
+					  slot.eff_opts, stochastic, draft_probs_, slot.rng,
+					  target_p_, residual_p_, n_accepted, bonus_tok);
+	}
 
 	slot.stats.spec_rounds++;
 	slot.stats.spec_drafted  += K;
@@ -3028,7 +3139,8 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	}
 
 	if (eng_.opts_.dump_logits) {
-		const float *src = verify_logits_.data() + static_cast<size_t>(last_logit_idx) * V;
+		const std::vector<float> &rows = constraint ? verify_raw_logits_ : verify_logits_;
+		const float *src = rows.data() + static_cast<size_t>(last_logit_idx) * V;
 		slot.stats.last_logits.assign(src, src + V);
 	}
 

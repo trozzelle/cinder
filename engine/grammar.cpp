@@ -964,6 +964,7 @@ GrammarMatcher::GrammarMatcher(std::shared_ptr<const Grammar> g) : g_(std::move(
 	tops_.reserve(64u);
 	buf_.reserve(4096u);
 	next_tops_.reserve(64u);
+	saved_tops_.reserve(kMaxTopsPerState);
 	reset();
 }
 
@@ -974,6 +975,7 @@ void GrammarMatcher::reset()
 	accept_ = false;
 	fast_node_ = kNone;
 	overflow_  = false;
+	checkpoint_held_ = false;
 	const Grammar &g = *g_;
 	for (uint32_t a = g.alt_begin[g.root]; a < g.alt_begin[g.root + 1u]; a++)
 		expand(g.alt_starts[a], kNone, -1, tops_, 0u, accept_, 0u);
@@ -1240,7 +1242,8 @@ bool GrammarMatcher::accepts_prefix(std::string_view bytes)
 
 void GrammarMatcher::maybe_compact()
 {
-	if (arena_.size() < kCompactThreshold)
+	/* A held checkpoint is an arena length: compaction would renumber the nodes below it. */
+	if (checkpoint_held_ || arena_.size() < kCompactThreshold)
 		return;
 	remap_.assign(arena_.size(), kNone);
 	compact_arena_.clear();
@@ -1263,6 +1266,35 @@ void GrammarMatcher::maybe_compact()
 	chain.clear();
 	arena_.swap(compact_arena_);
 	fast_node_ = kNone;
+}
+
+void GrammarMatcher::save_checkpoint()
+{
+	saved_tops_.assign(tops_.begin(), tops_.end());
+	saved_arena_size_ = arena_.size();
+	saved_fast_node_  = fast_node_;
+	saved_fast_ok_    = fast_ok_;
+	saved_accept_     = accept_;
+	saved_overflow_   = overflow_;
+	checkpoint_held_  = true;
+}
+
+void GrammarMatcher::restore_checkpoint()
+{
+	if (!checkpoint_held_)
+		return;
+	/*
+	 * Nodes are immutable and every truncation in between rewound to a length taken after the
+	 * checkpoint (compaction was deferred), so the arena still holds all nodes below the saved
+	 * length unchanged: dropping the newer ones restores the stacks the saved tops point into.
+	 */
+	arena_.resize(saved_arena_size_);
+	tops_.assign(saved_tops_.begin(), saved_tops_.end());
+	fast_node_       = saved_fast_node_;
+	fast_ok_         = saved_fast_ok_;
+	accept_          = saved_accept_;
+	overflow_        = saved_overflow_;
+	checkpoint_held_ = false;
 }
 
 void GrammarMatcher::mark_tokens(uint32_t tnode)
@@ -9035,6 +9067,11 @@ GrammarConstraint::GrammarConstraint(std::shared_ptr<const Grammar> g,
 			set_tables_[p.first_excl_set] = trie_->set_table(g->sets[p.first_excl_set]);
 	}
 	eos_saved_.resize(trie_->eos_ids().size());
+	if (!active_) {
+		/* Trigger window: one trigger plus one token. Reserved so the inactive phase never allocates. */
+		pending_.reserve(opts_.activate_after.size() + trie_->max_token_len());
+		saved_pending_.reserve(opts_.activate_after.size());
+	}
 }
 
 void GrammarConstraint::mask_logits(float *logits, uint32_t vocab_size)
@@ -9096,10 +9133,10 @@ bool GrammarConstraint::accept_token(int32_t token_id)
 			return true;
 		}
 		active_ = true;
-		const std::string rest = pending_.substr(at + trig.size());
+		const std::string_view rest = std::string_view(pending_).substr(at + trig.size());
+		const bool dead             = !rest.empty() && !matcher_.advance(rest);
 		pending_.clear();
-		pending_.shrink_to_fit();
-		if ((!rest.empty() && !matcher_.advance(rest)) || matcher_.overflowed())
+		if (dead || matcher_.overflowed())
 			failed_ = true;
 		return true;
 	}
@@ -9113,6 +9150,26 @@ bool GrammarConstraint::accept_token(int32_t token_id)
 		return false;
 	}
 	return true;
+}
+
+void GrammarConstraint::save_checkpoint()
+{
+	matcher_.save_checkpoint();
+	saved_pending_.assign(pending_);
+	saved_active_    = active_;
+	saved_failed_    = failed_;
+	checkpoint_held_ = true;
+}
+
+void GrammarConstraint::restore_checkpoint()
+{
+	if (!checkpoint_held_)
+		return;
+	matcher_.restore_checkpoint();
+	pending_.assign(saved_pending_);
+	active_          = saved_active_;
+	failed_          = saved_failed_;
+	checkpoint_held_ = false;
 }
 
 } /* namespace cinder */
