@@ -3026,10 +3026,10 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 	/*
 	 * A constrained request drafts under its grammar: draft logits are masked and the constraint advances
 	 * with every draft, then it is rewound so verification re-advances it with the tokens actually emitted.
+	 * The guard rewinds on a failed draft step too, so an error never leaves unemitted drafts accepted.
 	 */
 	TokenConstraint *constraint = slot.item.req.constraint.get();
-	if (constraint)
-		constraint->save_checkpoint();
+	ScopedConstraintCheckpoint window(constraint);
 	int32_t d_in = slot.cur_tok;
 	for (uint32_t i = 0u; i < K; i++) {
 		if (is_mtp) {
@@ -3071,10 +3071,9 @@ int DualGpuEngine::ExecState::run_speculative_round_slot0(SlotCtx &slot, std::st
 			break;
 		}
 	}
-	if (constraint) {
-		constraint->restore_checkpoint();
+	window.restore();
+	if (constraint)
 		verify_tokens_.resize(K + 1u);
-	}
 
 	verify_logits_.resize(static_cast<size_t>(K + 1u) * V);
 	rc = eng_.primary_->bind_thread();

@@ -34,6 +34,7 @@
 #include <new>
 #include <pthread.h>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -3338,10 +3339,15 @@ struct RollbackCase {
 	size_t                         kept = 0u;       /* leading drafted tokens accepted again after the rollback */
 };
 
+/* How a drafted window ends: the round restores explicitly, or a draft step fails and leaves the scope early. */
+enum class WindowEnd { Restored, DraftStepFailed };
+
 /* A constraint rolled back over a drafted run must behave exactly like one that never saw it. */
-void run_rollback_case(const RollbackCase &c, const SynthVocab &v, const std::shared_ptr<const TokenTrie> &trie)
+void run_rollback_case(const RollbackCase &c, WindowEnd end, const SynthVocab &v,
+		       const std::shared_ptr<const TokenTrie> &trie)
 {
-	const uint32_t V = static_cast<uint32_t>(v.texts.size());
+	const uint32_t    V     = static_cast<uint32_t>(v.texts.size());
+	const std::string label = end == WindowEnd::Restored ? c.label : c.label + ", draft step fails";
 	GrammarConstraintOptions o;
 	if (c.trigger)
 		o.activate_after = "</think>";
@@ -3350,32 +3356,53 @@ void run_rollback_case(const RollbackCase &c, const SynthVocab &v, const std::sh
 	for (const std::string &t : c.prefix) {
 		const int32_t id = vocab_id(v, t);
 		CHECK(id >= 0 && spec.accept_token(id) && fresh.accept_token(id),
-		      c.label + ": prefix token '" + t + "' must be accepted");
+		      label + ": prefix token '" + t + "' must be accepted");
 	}
 	const LogitRow at_checkpoint = masked_row(fresh, V);
 
-	spec.save_checkpoint();
+	std::vector<int32_t> drafted;
 	for (const std::string &t : c.drafted) {
 		const int32_t id = vocab_id(v, t);
-		CHECK(id >= 0, c.label + ": drafted token '" + t + "' is missing from the vocabulary");
-		/* Like the decode loop: mask the row, then accept the token the mask let through. */
-		CHECK(std::isfinite(masked_row(spec, V)[static_cast<size_t>(id)]) && spec.accept_token(id),
-		      c.label + ": drafted token '" + t + "' must be legal");
+		CHECK(id >= 0, label + ": drafted token '" + t + "' is missing from the vocabulary");
+		drafted.push_back(id);
 	}
-	CHECK(!same_row(masked_row(spec, V), at_checkpoint) || spec.active() != fresh.active(),
-	      c.label + ": the drafted tokens must move the constraint");
-	spec.restore_checkpoint();
+
+	/*
+	 * The speculative window. A failing draft step returns from the scope without calling restore(), the way
+	 * run_speculative_round_slot0() does, and the guard has to rewind the constraint on the way out.
+	 */
+	const size_t steps = end == WindowEnd::Restored ? drafted.size() : drafted.size() - 1u;
+	std::string  illegal;
+	bool         moved  = false;
+	auto         window = [&]() -> int {
+		ScopedConstraintCheckpoint guard(&spec);
+		for (size_t i = 0; i < steps; i++) {
+			/* Like the decode loop: mask the row, then accept the token the mask let through. */
+			const bool legal = std::isfinite(masked_row(spec, V)[static_cast<size_t>(drafted[i])]) &&
+					   spec.accept_token(drafted[i]);
+			if (!legal && illegal.empty())
+				illegal = c.drafted[i];
+		}
+		moved = !same_row(masked_row(spec, V), at_checkpoint) || spec.active() != fresh.active();
+		if (end == WindowEnd::DraftStepFailed)
+			return -ENOSPC;
+		guard.restore();
+		return 0;
+	};
+	const int rc = window();
+	CHECK(rc == (end == WindowEnd::Restored ? 0 : -ENOSPC), label + ": unexpected window result " + std::to_string(rc));
+	CHECK(illegal.empty(), label + ": drafted token '" + illegal + "' must be legal");
+	CHECK(moved, label + ": the drafted tokens must move the constraint");
 
 	CHECK(same_row(masked_row(spec, V), at_checkpoint) && spec.active() == fresh.active() &&
 		      spec.failed() == fresh.failed() && spec.can_end() == fresh.can_end(),
-	      c.label + ": restore must return the checkpoint's token mask and flags");
+	      label + ": leaving the window must return the checkpoint's token mask and flags");
 	for (size_t i = 0; i < c.kept; i++) {
-		const int32_t id = vocab_id(v, c.drafted[i]);
-		CHECK(spec.accept_token(id) && fresh.accept_token(id),
-		      c.label + ": kept token '" + c.drafted[i] + "' must be accepted again");
+		CHECK(spec.accept_token(drafted[i]) && fresh.accept_token(drafted[i]),
+		      label + ": kept token '" + c.drafted[i] + "' must be accepted again");
 	}
 	const std::string why = first_divergence(spec, fresh, v, 11u, 60);
-	CHECK(why.empty(), c.label + ": rolled-back constraint diverges from a fresh one: " + why);
+	CHECK(why.empty(), label + ": rolled-back constraint diverges from a fresh one: " + why);
 }
 
 void test_constraint_checkpoint_rollback()
@@ -3413,7 +3440,7 @@ void test_constraint_checkpoint_rollback()
 	const std::vector<RollbackCase> cases = {
 		{"think block opens and closes", think, false, {}, {"<think>", "ab", "</think>", "{\""}, 3u},
 		{"inside a think block", think, false, {"<think>", "ab"}, {"abc", "</think>", "{\"", "name"}, 2u},
-		{"mid JSON string", answer, false, {"{\"", "name", "\": \""}, {"ab", "\xC3", "\xA9", "\","}, 2u},
+		{"mid JSON string", answer, false, {"{\"", "name", "\": \""}, {"ab", "\xC3", "\xA9", "\",", "\""}, 2u},
 		{"between the bytes of one UTF-8 character", answer, false, {"{\"", "name", "\": \"", "ab", "\xC3"},
 		 {"\xA9", "abc", "\",", "\""}, 3u},
 		{"trigger window of an inactive constraint", answer, true, {"<", "/", "t"},
@@ -3422,8 +3449,10 @@ void test_constraint_checkpoint_rollback()
 		{"window completes the object", answer, false, {"{\"", "name", "\": \"", "ab", "\",", "\"", "n"},
 		 {"\":", "12", "}"}, 1u},
 	};
-	for (const RollbackCase &c : cases)
-		run_rollback_case(c, v, trie);
+	for (const RollbackCase &c : cases) {
+		run_rollback_case(c, WindowEnd::Restored, v, trie);
+		run_rollback_case(c, WindowEnd::DraftStepFailed, v, trie);
+	}
 
 	/* A dead end reached inside the window is rolled back with it: failed() belongs to the checkpoint. */
 	{
@@ -3474,14 +3503,14 @@ void test_constraint_checkpoint_rollback()
 			path.push_back(vocab_id(v, t));
 		std::vector<float> row(V);
 		auto round = [&]() {
-			gc.save_checkpoint();
+			ScopedConstraintCheckpoint window(&gc);
 			bool ok = true;
 			for (int32_t t : path) {
 				std::fill(row.begin(), row.end(), 0.5f);
 				gc.mask_logits(row.data(), V);
 				ok = gc.accept_token(t) && ok;
 			}
-			gc.restore_checkpoint();
+			window.restore();
 			std::fill(row.begin(), row.end(), 0.5f);
 			gc.mask_logits(row.data(), V);
 			return ok;
@@ -3554,6 +3583,89 @@ void test_matcher_checkpoint_across_arena_compaction()
 	std::printf("[PASS] matcher_checkpoint_across_arena_compaction (window peaked at %zu arena nodes)\n", peak);
 }
 
+/* Records every call the guard makes and keeps a token history it can rewind, like a real constraint. */
+struct CallCountingConstraint final : TokenConstraint {
+	std::vector<int32_t> accepted;
+	size_t               saved    = 0u;
+	uint32_t             saves    = 0u;
+	uint32_t             restores = 0u;
+
+	void mask_logits(float *, uint32_t) override {}
+	bool accept_token(int32_t token_id) override
+	{
+		accepted.push_back(token_id);
+		return true;
+	}
+	void save_checkpoint() override
+	{
+		saved = accepted.size();
+		saves++;
+	}
+	void restore_checkpoint() override
+	{
+		accepted.resize(saved);
+		restores++;
+	}
+};
+
+/* One save and one restore per window, whichever way the window ends. */
+void test_scoped_constraint_checkpoint()
+{
+	const std::vector<int32_t> before = {7};
+
+	/* restore() rewinds at once; leaving the scope afterwards must not restore a second time. */
+	{
+		CallCountingConstraint c;
+		c.accept_token(7);
+		{
+			ScopedConstraintCheckpoint window(&c);
+			CHECK(c.saves == 1u && c.restores == 0u, "constructing the scope saves the checkpoint");
+			c.accept_token(8);
+			c.accept_token(9);
+			window.restore();
+			CHECK(c.restores == 1u && c.accepted == before, "restore() rewinds the window immediately");
+			window.restore();
+			CHECK(c.restores == 1u, "a second restore() does nothing");
+		}
+		CHECK(c.saves == 1u && c.restores == 1u, "leaving the scope after restore() must not restore again");
+	}
+
+	/* A failed draft step leaves the window with an error code before restore() is reached. */
+	{
+		CallCountingConstraint c;
+		c.accept_token(7);
+		auto window = [&](bool step_fails) -> int {
+			ScopedConstraintCheckpoint guard(&c);
+			c.accept_token(8);
+			if (step_fails)
+				return -ENOSPC;
+			c.accept_token(9);
+			guard.restore();
+			return 0;
+		};
+		CHECK(window(true) == -ENOSPC, "the failing window reports its error");
+		CHECK(c.saves == 1u && c.restores == 1u && c.accepted == before,
+		      "a window left by an error return must rewind the drafts it accepted");
+		CHECK(window(false) == 0 && c.saves == 2u && c.restores == 2u && c.accepted == before,
+		      "the next window gets a checkpoint of its own");
+	}
+
+	/* An exception leaves the window just the same. */
+	{
+		CallCountingConstraint c;
+		c.accept_token(7);
+		try {
+			ScopedConstraintCheckpoint window(&c);
+			c.accept_token(8);
+			throw std::runtime_error("draft step failed");
+		} catch (const std::runtime_error &) {
+		}
+		CHECK(c.saves == 1u && c.restores == 1u && c.accepted == before,
+		      "a window left by an exception must rewind the drafts it accepted");
+	}
+	std::printf("[PASS] scoped_constraint_checkpoint (explicit restore, error return, exception)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -3589,6 +3701,7 @@ int main()
 	test_schema_complement_and_xml_hardening();
 	test_constraint_checkpoint_rollback();
 	test_matcher_checkpoint_across_arena_compaction();
+	test_scoped_constraint_checkpoint();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);

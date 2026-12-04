@@ -2822,15 +2822,21 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
 }
 
+/* Thrown from a constraint callback to model an abrupt exit in the middle of a draft window. */
+struct InjectedWindowAbort {};
+
 /*
  * Legal tokens alternate parity with the number of accepted tokens, so legality depends on the whole accepted
  * history: a draft token that is never rolled back, or a token accepted twice, corrupts every later mask.
  */
 struct ParityConstraint final : TokenConstraint {
 	std::vector<int32_t> accepted;
-	size_t               saved    = 0u;
-	uint32_t             saves    = 0u;
-	uint32_t             restores = 0u;
+	size_t               saved                = 0u;
+	uint32_t             saves                = 0u;
+	uint32_t             restores             = 0u;
+	bool                 held                 = false; /* between save_checkpoint() and restore_checkpoint() */
+	uint32_t             abort_on_held_accept = 0u;    /* n > 0: throw from the n-th accept made while held */
+	uint32_t             held_accepts         = 0u;
 
 	void mask_logits(float *logits, uint32_t vocab_size) override
 	{
@@ -2841,6 +2847,8 @@ struct ParityConstraint final : TokenConstraint {
 	}
 	bool accept_token(int32_t token_id) override
 	{
+		if (held && abort_on_held_accept != 0u && ++held_accepts == abort_on_held_accept)
+			throw InjectedWindowAbort{};
 		if ((static_cast<uint32_t>(token_id) & 1u) != (accepted.size() & 1u))
 			return false;
 		accepted.push_back(token_id);
@@ -2850,19 +2858,19 @@ struct ParityConstraint final : TokenConstraint {
 	{
 		saved = accepted.size();
 		saves++;
+		held = true;
 	}
 	void restore_checkpoint() override
 	{
 		accepted.resize(saved);
 		restores++;
+		held = false;
 	}
 };
 
-/* Constrained requests draft speculatively: one checkpoint per round, rolled back to exactly the emitted tokens. */
-void check_constrained_speculation_rollback(const fs::path &tmp_root)
+/* The tiny native-MTP engine on CPU: slot 0 drafts three tokens per round. */
+EngineOptions constrained_mtp_options(const fs::path &mtp_dir)
 {
-	fs::path mtp_dir = tmp_root / "q35_mtp_constrained";
-	create_tiny_qwen35_mtp_dir(mtp_dir);
 	EngineOptions opts;
 	opts.model_path    = mtp_dir.string();
 	opts.mode          = ExecMode::Speculative;
@@ -2874,6 +2882,13 @@ void check_constrained_speculation_rollback(const fs::path &tmp_root)
 	opts.context_len   = 64u;
 	opts.prefill_chunk = 4u;
 	opts.temperature   = 0.0f;
+	return opts;
+}
+
+/* Constrained requests draft speculatively: one checkpoint per round, rolled back to exactly the emitted tokens. */
+void check_constrained_speculation_rollback(const fs::path &mtp_dir)
+{
+	const EngineOptions opts = constrained_mtp_options(mtp_dir);
 	GenerateRequest req;
 	req.prompt_ids = {1, 2, 3, 4, 5, 6};
 	req.max_tokens = 14u;
@@ -2920,6 +2935,60 @@ void check_constrained_speculation_rollback(const fs::path &tmp_root)
 	std::printf("[PASS] constrained speculation rollback (MTP, CPU): rounds=%llu drafted=%llu accepted=%llu\n",
 		    static_cast<unsigned long long>(sc.spec_rounds), static_cast<unsigned long long>(sc.spec_drafted),
 		    static_cast<unsigned long long>(sc.spec_accepted));
+}
+
+/*
+ * An abrupt exit in the middle of a draft window must not strand the constraint advanced over unemitted drafts with its
+ * checkpoint still held. No engine option makes a draft step fail (the KV limit clamps every window and the backends
+ * only reject arguments the scheduler never builds), so the exit is injected from the constraint callback: it leaves
+ * the round between save_checkpoint() and restore_checkpoint() by the same route a failed draft step takes.
+ */
+void check_constrained_speculation_aborted_window(const fs::path &mtp_dir)
+{
+	DualGpuEngine eng;
+	std::string   err;
+	CHECK(eng.init(constrained_mtp_options(mtp_dir), &err) == 0, err.c_str());
+
+	auto pc                  = std::make_shared<ParityConstraint>();
+	pc->abort_on_held_accept = 2u; /* the second draft of the first window */
+	std::vector<int32_t> emitted;
+	bool                 done = false;
+	BatchSubmitItem      item{};
+	item.req.prompt_ids = {1, 2, 3, 4, 5, 6};
+	item.req.max_tokens = 14u;
+	item.req.constraint = pc;
+	item.on_token       = [&](int32_t id, const std::string &) { emitted.push_back(id); };
+	item.on_done        = [&](int, const RunStats &, const std::string &) { done = true; };
+	CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit the constrained request");
+
+	bool        aborted = false;
+	std::string step_err;
+	try {
+		for (int guard = 0; !done; guard++) {
+			CHECK(guard < 200, "the request neither finished nor reached a draft window");
+			(void)eng.step_batch(&step_err);
+		}
+	} catch (const InjectedWindowAbort &) {
+		aborted = true;
+	}
+	CHECK(aborted, "the first draft window must be aborted by the injected fault");
+	CHECK(pc->saves == 1u && pc->restores == 1u && !pc->held,
+	      "the aborted window must still rewind its checkpoint: saves=" + std::to_string(pc->saves) +
+		      " restores=" + std::to_string(pc->restores) + (pc->held ? " (still held)" : " (released)"));
+	CHECK(emitted.size() == 1u && pc->accepted == emitted,
+	      "the constraint must hold exactly the emitted tokens, not the drafts: accepted=" +
+		      std::to_string(pc->accepted.size()) + " emitted=" + std::to_string(emitted.size()));
+
+	/* The aborted request is torn down like any cancelled one. */
+	eng.cancel_all_batch_requests();
+	for (int guard = 0; !done; guard++) {
+		CHECK(guard < 50, "a cancel must finish the aborted request");
+		(void)eng.step_batch(&step_err);
+	}
+	CHECK(eng.batch_status().active_slots == 0u, "no slot may stay active after the cancel");
+	eng.shutdown();
+	std::printf("[PASS] constrained speculation aborted window: checkpoint rewound (saves=%u restores=%u, %zu token emitted)\n",
+		    pc->saves, pc->restores, emitted.size());
 }
 
 /* A second client arriving mid-speculation moves a grammar-constrained request to batched decode without losing its state. */
@@ -2998,7 +3067,10 @@ void check_constrained_speculation_switch(const fs::path &json_dir)
 
 void test_constrained_requests_use_speculation(const fs::path &tmp_root)
 {
-	check_constrained_speculation_rollback(tmp_root);
+	fs::path mtp_dir = tmp_root / "q35_mtp_constrained";
+	create_tiny_qwen35_mtp_dir(mtp_dir);
+	check_constrained_speculation_rollback(mtp_dir);
+	check_constrained_speculation_aborted_window(mtp_dir);
 
 	fs::path json_dir = tmp_root / "q35_mtp_json";
 	create_tiny_qwen35_mtp_dir(json_dir, /*json_vocab=*/true);
@@ -3065,8 +3137,8 @@ void test_constrained_requests_use_speculation(const fs::path &tmp_root)
 	}
 	CHECK(metric_u64(port, "cinder_serve_constrained_requests_total") >= 4u, "all four requests were constrained");
 	srv.stop();
-	std::printf("[PASS] constrained_requests_use_speculation (MTP spec mode, CPU: rollback, batched switch, json_schema + "
-		    "tool_choice over HTTP, 2 concurrent clients)\n");
+	std::printf("[PASS] constrained_requests_use_speculation (MTP spec mode, CPU: rollback, aborted window, batched switch, "
+		    "json_schema + tool_choice over HTTP, 2 concurrent clients)\n");
 }
 
 } /* namespace */
