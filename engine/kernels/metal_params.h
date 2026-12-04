@@ -1075,6 +1075,170 @@ struct MlaMoeLimitParams {
 	cinder_u32 pad0;
 };
 
+/* -------------------------------------------------------------------------- */
+/* GLM-5.3 (ArchKind::Glm5Next): generalized mHC, Kimi Delta Attention, DSA   */
+/* (engine/kernels/glm5_ops.metal). Every struct is a multiple of 16 bytes.   */
+/* -------------------------------------------------------------------------- */
+
+/* glm5_mhc_pre: flat-stream RMS projection (fn / base / scale), gates, Sinkhorn mix, stream collapse + RMSNorm. */
+struct Glm5MhcPreParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc;
+	cinder_u32 dim;            /* d_model: width of one stream */
+	cinder_u32 sinkhorn_iters;
+	float      eps;            /* pre-gate / Sinkhorn epsilon */
+	float      rms_eps;        /* epsilon of the flat-stream RMS and of the collapsed RMSNorm */
+	float      scale_pre;
+	float      scale_post;
+	float      scale_comb;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* glm5_mhc_post: x_new[s] = post[s] * branch + sum_j comb[j][s] * x_old[j], in place. */
+struct Glm5MhcPostParams {
+	cinder_u32 n_tokens;
+	cinder_u32 hc;
+	cinder_u32 dim;
+	cinder_u32 pad0;
+};
+
+/* kda_gate_prep: g_log = lower_bound * sigmoid(exp(a_log) * (f_raw + dt_bias)); beta = sigmoid(b_raw); both in place. */
+struct Glm5KdaGateParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float      lower_bound;
+};
+
+/* kda_conv_silu / kda_conv_silu_batched: causal depthwise convolution + SiLU of the q | k | v streams, in place. */
+struct Glm5KdaConvParams {
+	cinder_u32 n_tokens;         /* single slot: tokens of the call; batched: one token per item */
+	cinder_u32 width;            /* channels of one stream (num_heads * head_dim) */
+	cinder_u32 conv_k;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* kda_l2norm_qk: per (token, head) L2 normalization of q (times q_scale) and k, in place. */
+struct Glm5KdaNormParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float      q_scale;
+	float      eps;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* kda_decode_step: the delta-rule recurrence, one simdgroup per (head, value row). */
+struct Glm5KdaStepParams {
+	cinder_u32 n_tokens;         /* tokens stepped per sequence (batched: 1) */
+	cinder_u32 n_items;          /* sequences: batched items, 1 for a single slot */
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	cinder_u32 is_batched;
+	cinder_u32 record_history;
+	cinder_u32 max_hist_slots;
+	cinder_u32 hist_slot_offset;
+};
+
+/* kda_chunk_wy_prep / kda_chunk_wy_state_out: exact chunked (C = 32) WY form of the recurrence. */
+struct Glm5KdaChunkParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	cinder_u32 n_chunks;
+};
+
+/* kda_output_gate: out = rmsnorm(y; o_norm) * sigmoid(g_raw) per head, in place over y. */
+struct Glm5KdaOutGateParams {
+	cinder_u32 n_tokens;
+	cinder_u32 n_heads;
+	cinder_u32 head_dim;
+	float      eps;
+};
+
+/* dsa_idx_prep: LayerNorm(k), RoPE, and the per-token [key | pool gate] row of the indexer cache. */
+struct Glm5DsaIdxParams {
+	cinder_u32 n_tokens;
+	cinder_u32 head_dim;         /* indexer head dim */
+	cinder_u32 rope_dim;         /* leading elements rotated (0: NoPE) */
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 is_batched;
+	cinder_u32 rope_neox;        /* 1: pairs (i, i + rope_dim / 2); 0: pairs (2i, 2i + 1) */
+	cinder_u32 has_bias;
+	cinder_u32 slot_stride;      /* floats between slots of the idx cache */
+	float      eps;
+	cinder_u32 has_gate;         /* 0: no pool gate (a one-key block is its own pooled key): the gate half of the row is zero */
+	cinder_u32 pad1;
+};
+
+/* dsa_pool_blocks: per completed block of kpool index keys, softmax(gate + ape)-weighted pooling (kpool == 1: the key itself). */
+struct Glm5DsaPoolParams {
+	cinder_u32 n_items;
+	cinder_u32 n_per_item;       /* index rows written per item: tokens of a single-slot call, 1 when batched */
+	cinder_u32 max_blocks;       /* x extent of the grid: blocks of the widest item */
+	cinder_u32 kpool;
+	cinder_u32 head_dim;
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 is_batched;
+	cinder_u32 idx_slot_stride;  /* floats between slots of the idx cache */
+	cinder_u32 pool_slot_stride; /* floats between slots of the pooled-key cache */
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+};
+
+/* dsa_select_blocks: block scores sum_h w[h] relu(q[h] . pool[b]) and the top keep_blocks blocks per item. */
+struct Glm5DsaSelectParams {
+	cinder_u32 n_items;
+	cinder_u32 kpool;
+	cinder_u32 keep_blocks;      /* index_topk / kpool */
+	cinder_u32 n_heads;          /* indexer heads */
+	cinder_u32 head_dim;
+	cinder_u32 max_blocks;       /* floats per item row of the score scratch */
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 is_batched;
+	cinder_u32 pool_slot_stride; /* floats between slots of the pooled-key cache */
+	float      w_scale;          /* 1 / sqrt(n_heads * head_dim) */
+	cinder_u32 pad0;
+};
+
+/* mla_decode_sparse_splitk_p1: absorbed attention over the keys dsa_select_blocks picked (plus the tail), one key split. */
+struct Glm5DsaSparseDecodeParams {
+	cinder_u32 n_items;
+	cinder_u32 n_heads;
+	cinder_u32 kv_lora;
+	cinder_u32 rope_dim;
+	cinder_u32 slot_id;
+	cinder_u32 pos_base;
+	cinder_u32 max_blocks_per_slot;
+	cinder_u32 kv_type;
+	cinder_u32 row_bytes;
+	cinder_u32 is_batched;
+	cinder_u32 is_paged;
+	cinder_u32 n_splits;
+	cinder_u32 q_stride;         /* floats per (item, head) row of q: qk_head_dim */
+	cinder_u32 q_pe_off;         /* offset of q_pe inside a q row: qk_nope_head_dim */
+	cinder_u32 kpool;
+	cinder_u32 keep_blocks;      /* blocks per item row of sel_blocks */
+	float      scale;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
+/* dsa_select_blocks writes this instead of a block count when a query attends every key. */
+#define GLM5_DSA_DENSE_SENTINEL 0xFFFFFFFFu
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1111,6 +1275,18 @@ static_assert(sizeof(MlaFlashParams) % 16u == 0u, "MlaFlashParams must be 16-byt
 static_assert(sizeof(MlaRouterParams) % 16u == 0u, "MlaRouterParams must be 16-byte multiple");
 static_assert(sizeof(SwigluLimitParams) % 16u == 0u, "SwigluLimitParams must be 16-byte multiple");
 static_assert(sizeof(MlaMoeLimitParams) % 16u == 0u, "MlaMoeLimitParams must be 16-byte multiple");
+static_assert(sizeof(Glm5MhcPreParams) % 16u == 0u, "Glm5MhcPreParams must be 16-byte multiple");
+static_assert(sizeof(Glm5MhcPostParams) % 16u == 0u, "Glm5MhcPostParams must be 16-byte multiple");
+static_assert(sizeof(Glm5KdaGateParams) % 16u == 0u, "Glm5KdaGateParams must be 16-byte multiple");
+static_assert(sizeof(Glm5KdaConvParams) % 16u == 0u, "Glm5KdaConvParams must be 16-byte multiple");
+static_assert(sizeof(Glm5KdaNormParams) % 16u == 0u, "Glm5KdaNormParams must be 16-byte multiple");
+static_assert(sizeof(Glm5KdaStepParams) % 16u == 0u, "Glm5KdaStepParams must be 16-byte multiple");
+static_assert(sizeof(Glm5KdaChunkParams) % 16u == 0u, "Glm5KdaChunkParams must be 16-byte multiple");
+static_assert(sizeof(Glm5KdaOutGateParams) % 16u == 0u, "Glm5KdaOutGateParams must be 16-byte multiple");
+static_assert(sizeof(Glm5DsaIdxParams) % 16u == 0u, "Glm5DsaIdxParams must be 16-byte multiple");
+static_assert(sizeof(Glm5DsaPoolParams) % 16u == 0u, "Glm5DsaPoolParams must be 16-byte multiple");
+static_assert(sizeof(Glm5DsaSelectParams) % 16u == 0u, "Glm5DsaSelectParams must be 16-byte multiple");
+static_assert(sizeof(Glm5DsaSparseDecodeParams) % 16u == 0u, "Glm5DsaSparseDecodeParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
