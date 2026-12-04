@@ -26,10 +26,13 @@
 #include "cli_options.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
+#include "grammar.h"
+#include "json.h"
 #include "model_config.h"
 #include "scheduler.h"
 #include "tokenizer.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +41,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -693,6 +697,28 @@ static std::vector<std::string> make_vocab(uint32_t vocab_size)
 	return tok;
 }
 
+/*
+ * Byte-level vocabulary able to spell JSON, one token per byte. Ids 0 and 1 stay "<|endoftext|>" and
+ * "<|im_end|>" (EOS) as in make_vocab(); the remaining ids are filler words the test grammars never need.
+ */
+static std::vector<std::string> make_json_vocab(uint32_t vocab_size)
+{
+	std::vector<std::string> tok;
+	tok.reserve(vocab_size);
+	tok.push_back("<|endoftext|>");
+	tok.push_back("<|im_end|>");
+	for (char c : std::string("{}[]\":,-._"))
+		tok.emplace_back(1, c);
+	for (char c = 'a'; c <= 'z'; c++)
+		tok.emplace_back(1, c);
+	for (char c = '0'; c <= '9'; c++)
+		tok.emplace_back(1, c);
+	for (size_t i = tok.size(); i < vocab_size; i++)
+		tok.push_back("t" + std::to_string(i));
+	tok.resize(vocab_size);
+	return tok;
+}
+
 static std::string write_synthetic_qwen3(GgmlType qtype, uint32_t seed)
 {
 	const uint32_t vocab     = 64;
@@ -747,7 +773,8 @@ static std::string write_synthetic_qwen3(GgmlType qtype, uint32_t seed)
 	return path;
 }
 
-static std::string write_synthetic_qwen35(GgmlType qtype, uint32_t seed, bool flip_head = false)
+static std::string write_synthetic_qwen35(GgmlType qtype, uint32_t seed, bool flip_head = false,
+					  bool json_vocab = false)
 {
 	const uint32_t vocab        = 64;
 	const uint32_t n_layers     = 4; /* layers 0,1,2 = LinearAttention, layer 3 = FullAttention */
@@ -786,7 +813,7 @@ static std::string write_synthetic_qwen35(GgmlType qtype, uint32_t seed, bool fl
 	w.add_f32("qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
 	w.add_f32("qwen35.rope.freq_base", 10000000.0f);
 	w.add_string("tokenizer.ggml.model", "gpt2");
-	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_string_array("tokenizer.ggml.tokens", json_vocab ? make_json_vocab(vocab) : make_vocab(vocab));
 	w.add_u32("tokenizer.ggml.eos_token_id", 1);
 
 	const float s = 1.0f / std::sqrt(static_cast<float>(d_model));
@@ -848,7 +875,7 @@ static std::string write_synthetic_qwen35(GgmlType qtype, uint32_t seed, bool fl
 
 	std::string path = next_temp_gguf_path(
 		"qwen35_" + std::to_string(static_cast<uint32_t>(qtype)) + "_" +
-		(flip_head ? "draft" : "target"));
+		(flip_head ? "draft" : "target") + (json_vocab ? "_json" : ""));
 	if (!w.write(path))
 		std::abort();
 	return path;
@@ -1554,7 +1581,8 @@ static void test_hardening_and_telemetry()
 	std::printf("[PASS] hardening & telemetry checks passed\n");
 }
 
-static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = false, bool force_high_accept = false)
+static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = false, bool force_high_accept = false,
+					     bool json_vocab = false)
 {
 	const uint32_t vocab        = 64;
 	const uint32_t n_trunk      = 4; /* 0..2 Linear, 3 Full */
@@ -1600,7 +1628,7 @@ static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = fal
 	w.add_f32("qwen35moe.attention.layer_norm_rms_epsilon", 1e-6f);
 	w.add_f32("qwen35moe.rope.freq_base", 10000000.0f);
 	w.add_string("tokenizer.ggml.model", "gpt2");
-	w.add_string_array("tokenizer.ggml.tokens", make_vocab(vocab));
+	w.add_string_array("tokenizer.ggml.tokens", json_vocab ? make_json_vocab(vocab) : make_vocab(vocab));
 	w.add_u32("tokenizer.ggml.eos_token_id", 1);
 
 	const float s = (force_high_accept ? 0.05f : 1.0f) / std::sqrt(static_cast<float>(d_model));
@@ -1704,7 +1732,8 @@ static std::string write_synthetic_qwen35moe(uint32_t seed, bool flip_head = fal
 	}
 
 	std::string path = "/tmp/cinder_parity_qwen35moe_" + std::to_string(getpid()) + "_" +
-			   (force_high_accept ? "hiacc" : (flip_head ? "draft" : "target")) + ".gguf";
+			   (force_high_accept ? "hiacc" : (flip_head ? "draft" : "target")) +
+			   (json_vocab ? "_json" : "") + ".gguf";
 	if (!w.write(path))
 		std::abort();
 	return path;
@@ -2838,6 +2867,297 @@ static void test_auto_placement_and_invalidation()
 	}
 }
 
+/* ---- Grammar-constrained speculative decoding ------------------------------------------------------- */
+
+static std::shared_ptr<const Grammar> schema_grammar_or_fail(const char *schema_json)
+{
+	JsonValue schema;
+	std::string err;
+	if (json_parse(schema_json, schema, &err) != 0)
+		fail(std::string("bad test schema: ") + err);
+	auto g = std::make_shared<Grammar>();
+	if (build_json_schema_grammar(schema, *g, &err) != 0)
+		fail("schema grammar failed: " + err);
+	return g;
+}
+
+/* kind ab|xy, n 0..99, ok boolean, tag up to 3 characters: free choices mixed with forced bytes. */
+static const char *const kRichSchema =
+	R"({"type":"object","properties":{"kind":{"enum":["ab","xy"]},"n":{"type":"integer","minimum":0,"maximum":99},)"
+	R"("ok":{"type":"boolean"},"tag":{"type":"string","maxLength":3}},"required":["kind","n","ok","tag"],)"
+	R"("additionalProperties":false})";
+
+/* One free choice ('a' or 'x') in an otherwise forced object: {"k":"a"} or {"k":"x"}. */
+static const char *const kChoiceSchema =
+	R"({"type":"object","properties":{"k":{"enum":["a","x"]}},"required":["k"],"additionalProperties":false})";
+
+static bool rich_output_valid(const std::string &text)
+{
+	JsonValue j;
+	if (json_parse(text, j) != 0 || !j.is_object() || j.as_object().size() != 4u)
+		return false;
+	const JsonValue *kind = j.find("kind"), *n = j.find("n"), *ok = j.find("ok"), *tag = j.find("tag");
+	return kind && kind->is_string() && (kind->as_string() == "ab" || kind->as_string() == "xy") && n &&
+	       n->is_int() && n->as_int() >= 0 && n->as_int() <= 99 && ok && ok->is_bool() && tag &&
+	       tag->is_string() && tag->as_string().size() <= 3u;
+}
+
+struct ConstrainedRun {
+	RunStats    stats;
+	std::string text; /* generated bytes without the EOS marker */
+};
+
+static std::unique_ptr<DualGpuEngine> init_engine_or_fail(const EngineOptions &opts, const std::string &label)
+{
+	auto eng = std::make_unique<DualGpuEngine>();
+	std::string err;
+	const int rc = eng->init(opts, &err);
+	if (rc != 0)
+		fail(label + " init failed (" + std::to_string(rc) + "): " + err);
+	return eng;
+}
+
+/* temperature < 0 keeps the engine default. A fresh GrammarConstraint guards every request. */
+static ConstrainedRun generate_constrained(DualGpuEngine &eng, const std::shared_ptr<const Grammar> &grammar,
+					   const std::shared_ptr<const TokenTrie> &trie,
+					   const std::vector<int32_t> &prompt, uint32_t max_tokens, uint64_t seed,
+					   float temperature, const std::string &label)
+{
+	GenerateRequest req;
+	req.prompt_ids = prompt;
+	req.max_tokens = max_tokens;
+	req.seed       = seed;
+	req.has_seed   = true;
+	if (temperature >= 0.0f)
+		req.temperature = temperature;
+	req.constraint = std::make_shared<GrammarConstraint>(grammar, trie);
+	ConstrainedRun run;
+	std::string err;
+	const int rc = eng.generate(req, run.stats, nullptr, &err);
+	if (rc != 0)
+		fail(label + " generate failed (" + std::to_string(rc) + "): " + err);
+	for (int32_t id : run.stats.generated_ids) {
+		if (!eng.tokenizer().is_eos(id))
+			run.text += eng.tokenizer().decode_token(id);
+	}
+	return run;
+}
+
+struct ChoiceLogits {
+	double a = 0.0;
+	double x = 0.0;
+};
+
+/* Raw logits of 'a' and 'x' right after {"k":" was generated (the JSON vocabulary spells every byte as one token). */
+static ChoiceLogits first_choice_logits(const std::string &model_path, const std::vector<int32_t> &prompt,
+					const std::string &label)
+{
+	EngineOptions o;
+	o.model_path         = model_path;
+	o.mode               = ExecMode::SingleCpu;
+	o.context_len        = 128;
+	o.prefill_chunk      = 4;
+	o.temperature        = 0.0f;
+	o.dump_logits        = true;
+	o.prefix_cache_slots = 0u;
+	auto eng = init_engine_or_fail(o, label);
+	const auto trie = TokenTrie::build(eng->tokenizer());
+	const ConstrainedRun run =
+		generate_constrained(*eng, schema_grammar_or_fail(kChoiceSchema), trie, prompt, 7u, 1u, 0.0f, label);
+	const uint32_t V = eng->config().vocab_size;
+	if (run.stats.generated_tokens != 7u || run.stats.last_logits.size() != V)
+		fail(label + ": expected 7 generated tokens and one logits row, got " +
+		     std::to_string(run.stats.generated_tokens) + " / " + std::to_string(run.stats.last_logits.size()));
+	ChoiceLogits out;
+	bool have_a = false, have_x = false;
+	for (uint32_t id = 0; id < V; id++) {
+		const std::string t = eng->tokenizer().decode_token(static_cast<int32_t>(id));
+		if (t == "a") {
+			out.a  = run.stats.last_logits[id];
+			have_a = true;
+		} else if (t == "x") {
+			out.x  = run.stats.last_logits[id];
+			have_x = true;
+		}
+	}
+	if (!have_a || !have_x)
+		fail(label + ": vocabulary lacks 'a' or 'x'");
+	return out;
+}
+
+/*
+ * Exactness of constrained Leviathan sampling: wherever the drafter proposes, the speculative sampler must
+ * reproduce the target's constrained distribution on the one free choice (the 7th and last generated token).
+ * The temperature is picked from the target's logit gap so the distribution is neither saturated nor flat.
+ */
+static void check_first_choice_distribution(const std::string &label, const EngineOptions &spec_opts,
+					    const std::vector<int32_t> &prompt, const ChoiceLogits &target,
+					    const ChoiceLogits *drafter, int runs)
+{
+	const double delta = target.a - target.x;
+	const double temp  = std::clamp(std::fabs(delta), 0.25, 8.0);
+	const double p_a   = 1.0 / (1.0 + std::exp(-delta / temp));
+	if (drafter) {
+		const double q_a = 1.0 / (1.0 + std::exp(-(drafter->a - drafter->x) / temp));
+		if (std::fabs(p_a - q_a) < 0.2)
+			fail(label + ": drafter and target agree on the free choice, so this check could not tell a wrong "
+				     "sampler apart (p=" + std::to_string(p_a) + " q=" + std::to_string(q_a) + ")");
+	}
+
+	auto eng = init_engine_or_fail(spec_opts, label);
+	const auto trie    = TokenTrie::build(eng->tokenizer());
+	const auto grammar = schema_grammar_or_fail(kChoiceSchema);
+	int      picked_a = 0;
+	uint64_t drafted  = 0u;
+	for (int i = 0; i < runs; i++) {
+		const ConstrainedRun run = generate_constrained(*eng, grammar, trie, prompt, 7u, 1000u + static_cast<uint64_t>(i),
+								static_cast<float>(temp), label);
+		if (run.text == "{\"k\":\"a")
+			picked_a++;
+		else if (run.text != "{\"k\":\"x")
+			fail(label + ": output outside the schema: " + run.text);
+		drafted += run.stats.spec_drafted;
+	}
+	const double freq  = static_cast<double>(picked_a) / runs;
+	const double sigma = std::sqrt(p_a * (1.0 - p_a) / runs);
+	if (drafted == 0u)
+		fail(label + ": no draft token was verified");
+	if (std::fabs(freq - p_a) > 4.0 * sigma + 0.01)
+		fail(label + ": speculative sampling picked 'a' in " + std::to_string(freq) +
+		     " of the runs, the target's constrained distribution says " + std::to_string(p_a));
+	std::printf("[PASS] %s: P(a)=%.3f over %d runs vs exact %.3f (T=%.2f drafted=%llu)\n", label.c_str(), freq,
+		    runs, p_a, temp, static_cast<unsigned long long>(drafted));
+}
+
+static void test_constrained_speculative_parity()
+{
+	ScopedFile target_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, false, true));
+	/* Head-flipped drafter: proposes the least likely legal token wherever the grammar leaves a choice. */
+	ScopedFile flipped_sf(write_synthetic_qwen35(GgmlType::Q4_K, 777u, true, true));
+	ScopedFile mtp_sf(write_synthetic_qwen35moe(1337u, false, false, true));
+	const std::vector<int32_t> prompt = {3, 17, 29, 8, 52, 11, 44};
+	const GpuChoice peer_gpu = g_cpu_only ? GpuChoice::Cpu : GpuChoice::Metal;
+	const auto rich = schema_grammar_or_fail(kRichSchema);
+
+	struct Config {
+		const char        *label;
+		const std::string *model;
+		const std::string *drafter; /* external drafter model; null = the model's native MTP head */
+		uint32_t           draft_tokens;
+		bool               drafter_is_target;
+		bool               eos_mid_window; /* exact drafter: the EOS must fall inside a draft window, not end it */
+		int                choice_runs;    /* samples of the free-choice distribution check */
+	};
+	const Config configs[] = {
+		{"external exact drafter", &target_sf.path, &target_sf.path, 3u, true, false, 0},
+		{"external exact drafter, EOS inside a window", &target_sf.path, &target_sf.path, 5u, true, true, 0},
+		{"external perturbed drafter", &target_sf.path, &flipped_sf.path, 4u, false, false, 400},
+		{"native MTP", &mtp_sf.path, nullptr, 3u, false, false, 150},
+	};
+
+	for (const Config &c : configs) {
+		EngineOptions base;
+		base.model_path         = *c.model;
+		base.context_len        = 128;
+		base.max_tokens         = 64;
+		base.prefill_chunk      = 4;
+		base.temperature        = 0.0f;
+		base.top_k              = 0;    /* sample the whole masked distribution: no top-k / top-p cut */
+		base.top_p              = 1.0f;
+		base.prefix_cache_slots = 0u;
+		EngineOptions ref_opts = base;
+		ref_opts.mode = g_cpu_only ? ExecMode::SingleCpu : ExecMode::SingleMetal;
+		EngineOptions spec_opts = base;
+		spec_opts.mode         = ExecMode::Speculative;
+		spec_opts.draft_gpu    = GpuChoice::Cpu;
+		spec_opts.target_gpu   = peer_gpu;
+		spec_opts.draft_tokens = c.draft_tokens;
+		spec_opts.draft_mode   = c.drafter ? DraftMode::External : DraftMode::Mtp;
+		if (c.drafter)
+			spec_opts.draft_model_path = *c.drafter;
+		const std::string label = std::string("constrained speculative (") + c.label + ")";
+
+		/* temp 0: speculation must emit the non-speculative constrained tokens, byte for byte. */
+		ConstrainedRun ref;
+		std::shared_ptr<const TokenTrie> trie;
+		{
+			auto ref_eng = init_engine_or_fail(ref_opts, label + " reference");
+			trie = TokenTrie::build(ref_eng->tokenizer());
+			ref  = generate_constrained(*ref_eng, rich, trie, prompt, 64u, 1u, 0.0f, label + " reference");
+			ref_eng->shutdown();
+		}
+		if (!rich_output_valid(ref.text))
+			fail(label + ": reference output outside the schema: " + ref.text);
+
+		auto eng = init_engine_or_fail(spec_opts, label);
+		const ConstrainedRun greedy = generate_constrained(*eng, rich, trie, prompt, 64u, 1u, 0.0f, label);
+		if (greedy.stats.generated_ids != ref.stats.generated_ids)
+			fail(label + " temp 0 tokens differ from the non-speculative constrained run: '" + greedy.text +
+			     "' vs '" + ref.text + "'");
+		const std::string accepted_of_drafted = std::to_string(greedy.stats.spec_accepted) + "/" +
+							std::to_string(greedy.stats.spec_drafted);
+		if (greedy.stats.spec_rounds == 0u || greedy.stats.spec_drafted == 0u)
+			fail(label + ": a constrained request must take the speculative path (rounds=" +
+			     std::to_string(greedy.stats.spec_rounds) + " accepted/drafted=" + accepted_of_drafted + ")");
+		if (c.drafter_is_target && greedy.stats.spec_accepted != greedy.stats.spec_drafted)
+			fail(label + ": an exact drafter must be accepted every time (" + accepted_of_drafted + ")");
+		if (c.drafter_is_target) {
+			/*
+			 * Every exact draft is accepted, so the round sizes show where the EOS fell: an EOS draft short of
+			 * the window end must end that window, an EOS bonus leaves every round full.
+			 */
+			const uint32_t K = c.draft_tokens;
+			const uint32_t r = static_cast<uint32_t>((greedy.stats.generated_ids.size() - 1u) % (K + 1u));
+			const bool eos_mid_window = (r != 0u && r != K);
+			if (eos_mid_window != c.eos_mid_window)
+				fail(label + ": the " + std::to_string(greedy.stats.generated_ids.size()) +
+				     "-token output no longer places the EOS as this case expects; pick another draft_tokens");
+			const bool shortened =
+				greedy.stats.spec_drafted < static_cast<uint64_t>(K) * greedy.stats.spec_rounds;
+			if (shortened != eos_mid_window)
+				fail(label + ": drafting must stop right after an EOS draft and only then (accepted/drafted=" +
+				     accepted_of_drafted + " rounds=" + std::to_string(greedy.stats.spec_rounds) + ")");
+		}
+		if (c.drafter && !c.drafter_is_target &&
+		    (greedy.stats.spec_accepted == 0u || greedy.stats.spec_accepted >= greedy.stats.spec_drafted))
+			fail(label + ": expected forced choices accepted and free choices rejected (" + accepted_of_drafted + ")");
+		std::printf("[PASS] %s temp=0: %zu tokens equal the non-speculative run, rounds=%llu accepted/drafted=%s\n",
+			    label.c_str(), greedy.stats.generated_ids.size(),
+			    static_cast<unsigned long long>(greedy.stats.spec_rounds), accepted_of_drafted.c_str());
+
+		/* temp 0.8: every sampled sequence still parses and satisfies the schema; the seed fixes the stream. */
+		uint64_t drafted = 0u, accepted = 0u;
+		std::vector<int32_t> seed1_ids;
+		for (uint64_t seed = 1u; seed <= 8u; seed++) {
+			const ConstrainedRun run = generate_constrained(*eng, rich, trie, prompt, 64u, seed, 0.8f, label);
+			if (!rich_output_valid(run.text))
+				fail(label + " temp 0.8 seed " + std::to_string(seed) + " left the schema: " + run.text);
+			drafted += run.stats.spec_drafted;
+			accepted += run.stats.spec_accepted;
+			if (seed == 1u)
+				seed1_ids = run.stats.generated_ids;
+		}
+		if (drafted == 0u || accepted == 0u)
+			fail(label + " temp 0.8 expected drafted > 0 and accepted > 0 (" + std::to_string(accepted) + "/" +
+			     std::to_string(drafted) + ")");
+		if (generate_constrained(*eng, rich, trie, prompt, 64u, 1u, 0.8f, label).stats.generated_ids != seed1_ids)
+			fail(label + " temp 0.8 must replay the same tokens for the same seed");
+		std::printf("[PASS] %s temp=0.8: 8 seeds valid, drafted=%llu accepted=%llu\n", label.c_str(),
+			    static_cast<unsigned long long>(drafted), static_cast<unsigned long long>(accepted));
+		eng->shutdown();
+
+		/* An exact drafter proposes the target's own distribution, so only the others can expose a biased sampler. */
+		if (!c.drafter_is_target) {
+			const ChoiceLogits target_logits = first_choice_logits(*c.model, prompt, label + " target logits");
+			ChoiceLogits drafter_logits;
+			if (c.drafter)
+				drafter_logits = first_choice_logits(*c.drafter, prompt, label + " drafter logits");
+			check_first_choice_distribution(label + " first choice", spec_opts, prompt, target_logits,
+							c.drafter ? &drafter_logits : nullptr, c.choice_runs);
+		}
+	}
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -2852,6 +3172,7 @@ int main(int argc, char **argv)
 		test_qwen35_hybrid_all_modes();
 		test_hardening_and_telemetry();
 		test_qwen35moe_all_modes();
+		test_constrained_speculative_parity();
 		test_qwen4exp_all_modes();
 		test_auto_placement_and_invalidation();
 	} catch (const std::exception &e) {

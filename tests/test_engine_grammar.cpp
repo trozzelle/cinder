@@ -19,6 +19,7 @@
 #include "tool_call.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -30,14 +31,37 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 #include <vector>
 
 namespace fs = std::filesystem;
 using namespace cinder;
+
+/*
+ * Heap-traffic counter: while g_count_allocs is set every operator new is tallied, so a test can show that a
+ * code path leaves the heap alone once its buffers are warm.
+ */
+namespace {
+std::atomic<bool>     g_count_allocs{false};
+std::atomic<uint64_t> g_alloc_calls{0u};
+} /* namespace */
+
+void *operator new(std::size_t n)
+{
+	if (g_count_allocs.load(std::memory_order_relaxed))
+		g_alloc_calls.fetch_add(1u, std::memory_order_relaxed);
+	if (void *p = std::malloc(n != 0u ? n : 1u))
+		return p;
+	throw std::bad_alloc();
+}
+
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
 
 namespace {
 
@@ -3252,6 +3276,396 @@ void test_schema_complement_and_xml_hardening()
 	std::printf("[PASS] schema_complement_and_xml_hardening\n");
 }
 
+/* ---- Speculative rollback ---------------------------------------------- */
+
+using LogitRow = std::vector<float>;
+
+/* The same pseudo-logits for every token, masked in place by c: a finite entry is a token that may come next. */
+LogitRow masked_row(GrammarConstraint &c, uint32_t V)
+{
+	LogitRow row(V);
+	for (uint32_t i = 0; i < V; i++)
+		row[i] = 0.01f * static_cast<float>(i % 97u) - 0.4f;
+	c.mask_logits(row.data(), V);
+	return row;
+}
+
+bool same_row(const LogitRow &a, const LogitRow &b)
+{
+	return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+int32_t vocab_id(const SynthVocab &v, const std::string &text)
+{
+	const auto it = std::find(v.texts.begin(), v.texts.end(), text);
+	return it == v.texts.end() ? -1 : static_cast<int32_t>(it - v.texts.begin());
+}
+
+/* Empty when both constraints agree on masks, flags and accept verdicts along one shared random legal walk. */
+std::string first_divergence(GrammarConstraint &a, GrammarConstraint &b, const SynthVocab &v, uint32_t seed, int steps)
+{
+	const uint32_t V = static_cast<uint32_t>(v.texts.size());
+	std::mt19937 rng(seed);
+	for (int step = 0; step < steps; step++) {
+		const LogitRow la = masked_row(a, V), lb = masked_row(b, V);
+		const std::string at = " at step " + std::to_string(step);
+		if (!same_row(la, lb))
+			return "token masks differ" + at;
+		if (a.active() != b.active() || a.failed() != b.failed() || a.can_end() != b.can_end() ||
+		    a.overflowed() != b.overflowed())
+			return "constraint flags differ" + at;
+		std::vector<int32_t> allowed;
+		for (uint32_t i = 0; i < V; i++) {
+			if (std::isfinite(la[i]))
+				allowed.push_back(static_cast<int32_t>(i));
+		}
+		if (allowed.empty())
+			break;
+		const int32_t pick = allowed[rng() % allowed.size()];
+		if (a.accept_token(pick) != b.accept_token(pick))
+			return "accept verdicts differ" + at;
+		if (pick == v.eos)
+			break;
+	}
+	return "";
+}
+
+struct RollbackCase {
+	std::string                    label;
+	std::shared_ptr<const Grammar> grammar;
+	bool                           trigger = false; /* inactive until "</think>" */
+	std::vector<std::string>       prefix;          /* accepted before the checkpoint */
+	std::vector<std::string>       drafted;         /* accepted between save and restore */
+	size_t                         kept = 0u;       /* leading drafted tokens accepted again after the rollback */
+};
+
+/* How a drafted window ends: the round restores explicitly, or a draft step fails and leaves the scope early. */
+enum class WindowEnd { Restored, DraftStepFailed };
+
+/* A constraint rolled back over a drafted run must behave exactly like one that never saw it. */
+void run_rollback_case(const RollbackCase &c, WindowEnd end, const SynthVocab &v,
+		       const std::shared_ptr<const TokenTrie> &trie)
+{
+	const uint32_t    V     = static_cast<uint32_t>(v.texts.size());
+	const std::string label = end == WindowEnd::Restored ? c.label : c.label + ", draft step fails";
+	GrammarConstraintOptions o;
+	if (c.trigger)
+		o.activate_after = "</think>";
+	GrammarConstraint spec(c.grammar, trie, o), fresh(c.grammar, trie, o);
+
+	for (const std::string &t : c.prefix) {
+		const int32_t id = vocab_id(v, t);
+		CHECK(id >= 0 && spec.accept_token(id) && fresh.accept_token(id),
+		      label + ": prefix token '" + t + "' must be accepted");
+	}
+	const LogitRow at_checkpoint = masked_row(fresh, V);
+
+	std::vector<int32_t> drafted;
+	for (const std::string &t : c.drafted) {
+		const int32_t id = vocab_id(v, t);
+		CHECK(id >= 0, label + ": drafted token '" + t + "' is missing from the vocabulary");
+		drafted.push_back(id);
+	}
+
+	/*
+	 * The speculative window. A failing draft step returns from the scope without calling restore(), the way
+	 * run_speculative_round_slot0() does, and the guard has to rewind the constraint on the way out.
+	 */
+	const size_t steps = end == WindowEnd::Restored ? drafted.size() : drafted.size() - 1u;
+	std::string  illegal;
+	bool         moved  = false;
+	auto         window = [&]() -> int {
+		ScopedConstraintCheckpoint guard(&spec);
+		for (size_t i = 0; i < steps; i++) {
+			/* Like the decode loop: mask the row, then accept the token the mask let through. */
+			const bool legal = std::isfinite(masked_row(spec, V)[static_cast<size_t>(drafted[i])]) &&
+					   spec.accept_token(drafted[i]);
+			if (!legal && illegal.empty())
+				illegal = c.drafted[i];
+		}
+		moved = !same_row(masked_row(spec, V), at_checkpoint) || spec.active() != fresh.active();
+		if (end == WindowEnd::DraftStepFailed)
+			return -ENOSPC;
+		guard.restore();
+		return 0;
+	};
+	const int rc = window();
+	CHECK(rc == (end == WindowEnd::Restored ? 0 : -ENOSPC), label + ": unexpected window result " + std::to_string(rc));
+	CHECK(illegal.empty(), label + ": drafted token '" + illegal + "' must be legal");
+	CHECK(moved, label + ": the drafted tokens must move the constraint");
+
+	CHECK(same_row(masked_row(spec, V), at_checkpoint) && spec.active() == fresh.active() &&
+		      spec.failed() == fresh.failed() && spec.can_end() == fresh.can_end(),
+	      label + ": leaving the window must return the checkpoint's token mask and flags");
+	for (size_t i = 0; i < c.kept; i++) {
+		CHECK(spec.accept_token(drafted[i]) && fresh.accept_token(drafted[i]),
+		      label + ": kept token '" + c.drafted[i] + "' must be accepted again");
+	}
+	const std::string why = first_divergence(spec, fresh, v, 11u, 60);
+	CHECK(why.empty(), label + ": rolled-back constraint diverges from a fresh one: " + why);
+}
+
+void test_constraint_checkpoint_rollback()
+{
+	std::mt19937 rng(2024u);
+	SynthVocab v = make_vocab(rng, 400u);
+	auto trie = TokenTrie::build(v.texts, v.excluded, {v.eos});
+	const uint32_t V = static_cast<uint32_t>(v.texts.size());
+	std::string err;
+
+	const char *const answer_schema =
+		R"({"type":"object","properties":{"name":{"type":"string"},"n":{"type":"integer","minimum":0,"maximum":99}},)"
+		R"("required":["name","n"],"additionalProperties":false})";
+	auto answer = schema_grammar(answer_schema);
+	CHECK(answer != nullptr, "answer schema compiles");
+	GrammarRootOptions think_root;
+	think_root.optional_block_open  = "<think>";
+	think_root.optional_block_close = "</think>";
+	auto think = std::make_shared<Grammar>();
+	CHECK(build_json_schema_grammar(parse_or_die(answer_schema), *think, &err, think_root) == 0, err);
+	std::vector<ToolFunction> tools;
+	CHECK(parse_tools(parse_or_die(R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object",)"
+				       R"("properties":{"city":{"type":"string"}},"required":["city"]}}}])"),
+			  tools, &err) == 0,
+	      err);
+	ToolGrammarSpec tool_spec;
+	tool_spec.fmt         = ToolCallFormat::QwenXml;
+	tool_spec.tools       = &tools;
+	tool_spec.choice.mode = ToolChoiceMode::Required;
+	tool_spec.root        = think_root;
+	auto tool_call = std::make_shared<Grammar>();
+	CHECK(build_tool_call_grammar(tool_spec, *tool_call, &err) == 0, err);
+
+	/* Drafted runs cross the risky states: block open/close, mid-string, mid-UTF-8, trigger window, tool call. */
+	const std::vector<RollbackCase> cases = {
+		{"think block opens and closes", think, false, {}, {"<think>", "ab", "</think>", "{\""}, 3u},
+		{"inside a think block", think, false, {"<think>", "ab"}, {"abc", "</think>", "{\"", "name"}, 2u},
+		{"mid JSON string", answer, false, {"{\"", "name", "\": \""}, {"ab", "\xC3", "\xA9", "\",", "\""}, 2u},
+		{"between the bytes of one UTF-8 character", answer, false, {"{\"", "name", "\": \"", "ab", "\xC3"},
+		 {"\xA9", "abc", "\",", "\""}, 3u},
+		{"trigger window of an inactive constraint", answer, true, {"<", "/", "t"},
+		 {"h", "i", "n", "k", ">", "{\""}, 5u},
+		{"tool call after a think block", tool_call, false, {}, {"<think>", "ab", "</think>", "<tool_call>"}, 3u},
+		{"window completes the object", answer, false, {"{\"", "name", "\": \"", "ab", "\",", "\"", "n"},
+		 {"\":", "12", "}"}, 1u},
+	};
+	for (const RollbackCase &c : cases) {
+		run_rollback_case(c, WindowEnd::Restored, v, trie);
+		run_rollback_case(c, WindowEnd::DraftStepFailed, v, trie);
+	}
+
+	/* A dead end reached inside the window is rolled back with it: failed() belongs to the checkpoint. */
+	{
+		SynthVocab tiny;
+		tiny.texts    = {"{", "x", "<eos>"};
+		tiny.excluded = {0u, 0u, 0u};
+		auto tiny_trie = TokenTrie::build(tiny.texts, tiny.excluded, {2});
+		auto ok_schema =
+			schema_grammar(R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]})");
+		CHECK(ok_schema != nullptr, "bool schema compiles");
+		GrammarConstraint gc(ok_schema, tiny_trie);
+		std::vector<float> row(3u, 0.0f);
+		gc.save_checkpoint();
+		CHECK(gc.accept_token(0), "'{' starts the object");
+		gc.mask_logits(row.data(), 3u);
+		CHECK(gc.failed(), "no token can follow '{' in this vocabulary");
+		gc.restore_checkpoint();
+		std::fill(row.begin(), row.end(), 0.0f);
+		gc.mask_logits(row.data(), 3u);
+		CHECK(!gc.failed() && std::isfinite(row[0]) && !std::isfinite(row[1]) && !std::isfinite(row[2]),
+		      "restore must revive a constraint that died inside the window");
+	}
+
+	/* A checkpoint is consumed by its restore, and restoring without one changes nothing. */
+	{
+		GrammarConstraint gc(answer, trie);
+		CHECK(gc.accept_token(vocab_id(v, "{\"")), "object opens");
+		const LogitRow before = masked_row(gc, V);
+		gc.restore_checkpoint();
+		CHECK(same_row(masked_row(gc, V), before), "restore without save_checkpoint() must leave the state alone");
+		gc.save_checkpoint();
+		CHECK(gc.accept_token(vocab_id(v, "name")), "key accepted inside the window");
+		gc.restore_checkpoint();
+		CHECK(same_row(masked_row(gc, V), before), "restore returns to the checkpoint");
+		CHECK(gc.accept_token(vocab_id(v, "name")), "key accepted again after the rollback");
+		const LogitRow after = masked_row(gc, V);
+		gc.restore_checkpoint();
+		CHECK(same_row(masked_row(gc, V), after), "a second restore without a new save must not roll back again");
+	}
+
+	/*
+	 * Repeated rounds reuse the preallocated buffers: no heap traffic once warm, whether the drafted run
+	 * crosses a think block or the trigger window of an inactive constraint.
+	 */
+	auto allocation_free_rounds = [&](GrammarConstraint &gc, const std::vector<std::string> &drafted) -> std::string {
+		std::vector<int32_t> path;
+		for (const std::string &t : drafted)
+			path.push_back(vocab_id(v, t));
+		std::vector<float> row(V);
+		auto round = [&]() {
+			ScopedConstraintCheckpoint window(&gc);
+			bool ok = true;
+			for (int32_t t : path) {
+				std::fill(row.begin(), row.end(), 0.5f);
+				gc.mask_logits(row.data(), V);
+				ok = gc.accept_token(t) && ok;
+			}
+			window.restore();
+			std::fill(row.begin(), row.end(), 0.5f);
+			gc.mask_logits(row.data(), V);
+			return ok;
+		};
+		bool ok = true;
+		for (int i = 0; i < 4; i++)
+			ok = round() && ok;
+		g_alloc_calls.store(0u);
+		g_count_allocs.store(true);
+		for (int i = 0; i < 300; i++)
+			ok = round() && ok;
+		g_count_allocs.store(false);
+		if (!ok)
+			return "a round rejected its drafted path";
+		return g_alloc_calls.load() == 0u ? "" : std::to_string(g_alloc_calls.load()) + " heap allocations in 300 rounds";
+	};
+	{
+		GrammarConstraint gc(think, trie);
+		const std::string why = allocation_free_rounds(gc, {"<think>", "ab", "</think>", "{\""});
+		CHECK(why.empty(), "think block rounds must not allocate: " + why);
+	}
+	{
+		GrammarConstraintOptions o;
+		o.activate_after = "</think>";
+		GrammarConstraint gc(answer, trie, o);
+		const std::string why = allocation_free_rounds(gc, {"<", "/", "t", "h", "i", "n", "k", ">", "{\""});
+		CHECK(why.empty(), "trigger window rounds must not allocate: " + why);
+	}
+	std::printf("[PASS] constraint_checkpoint_rollback (think/string/utf8/trigger/tool call, zero-alloc rounds)\n");
+}
+
+/* The node arena is rewound, not copied: a window that outgrows the compaction threshold must still roll back exactly. */
+void test_matcher_checkpoint_across_arena_compaction()
+{
+	auto g = std::make_shared<Grammar>();
+	std::string err;
+	CHECK(build_json_object_grammar(*g, &err) == 0, err);
+	GrammarMatcher m(g), ref(g);
+	CHECK(m.advance("{\"a\":[1,2") && ref.advance("{\"a\":[1,2"), "prefix is legal");
+
+	std::string chunk;
+	for (int i = 0; i < 500; i++)
+		chunk += ",30";
+	m.save_checkpoint();
+	size_t peak = m.arena_size();
+	for (int i = 0; i < 12; i++) {
+		CHECK(m.advance(chunk), "drafted text is legal");
+		peak = std::max(peak, m.arena_size());
+	}
+	m.restore_checkpoint();
+
+	static const char *const probes[] = {"", "]", "]}", ",", ",\"", "3", ".5", "e1", "}", "x", ",4,5]}", "-"};
+	for (const char *p : probes)
+		CHECK(m.accepts_prefix(p) == ref.accepts_prefix(p),
+		      std::string("probe '") + p + "' must behave as if the window never ran");
+	CHECK(m.can_end() == ref.can_end() && m.can_continue() == ref.can_continue() && m.overflowed() == ref.overflowed(),
+	      "restored matcher flags must match a matcher that never saw the window");
+	CHECK(peak > 70000u, "the window must outgrow the compaction threshold (arena peaked at " + std::to_string(peak) + ")");
+
+	/* Compaction is live again once the checkpoint is consumed: the arena shrinks instead of growing without bound. */
+	bool compacted = false;
+	size_t prev = m.arena_size();
+	for (int i = 0; i < 60 && !compacted; i++) {
+		CHECK(m.advance(chunk) && ref.advance(chunk), "continuation is legal");
+		compacted = m.arena_size() < prev;
+		prev = m.arena_size();
+	}
+	CHECK(compacted, "the arena must compact again after restore_checkpoint()");
+	CHECK(m.advance("]}") && ref.advance("]}") && m.can_end() && ref.can_end(), "both matchers finish the object");
+	std::printf("[PASS] matcher_checkpoint_across_arena_compaction (window peaked at %zu arena nodes)\n", peak);
+}
+
+/* Records every call the guard makes and keeps a token history it can rewind, like a real constraint. */
+struct CallCountingConstraint final : TokenConstraint {
+	std::vector<int32_t> accepted;
+	size_t               saved    = 0u;
+	uint32_t             saves    = 0u;
+	uint32_t             restores = 0u;
+
+	void mask_logits(float *, uint32_t) override {}
+	bool accept_token(int32_t token_id) override
+	{
+		accepted.push_back(token_id);
+		return true;
+	}
+	void save_checkpoint() override
+	{
+		saved = accepted.size();
+		saves++;
+	}
+	void restore_checkpoint() override
+	{
+		accepted.resize(saved);
+		restores++;
+	}
+};
+
+/* One save and one restore per window, whichever way the window ends. */
+void test_scoped_constraint_checkpoint()
+{
+	const std::vector<int32_t> before = {7};
+
+	/* restore() rewinds at once; leaving the scope afterwards must not restore a second time. */
+	{
+		CallCountingConstraint c;
+		c.accept_token(7);
+		{
+			ScopedConstraintCheckpoint window(&c);
+			CHECK(c.saves == 1u && c.restores == 0u, "constructing the scope saves the checkpoint");
+			c.accept_token(8);
+			c.accept_token(9);
+			window.restore();
+			CHECK(c.restores == 1u && c.accepted == before, "restore() rewinds the window immediately");
+			window.restore();
+			CHECK(c.restores == 1u, "a second restore() does nothing");
+		}
+		CHECK(c.saves == 1u && c.restores == 1u, "leaving the scope after restore() must not restore again");
+	}
+
+	/* A failed draft step leaves the window with an error code before restore() is reached. */
+	{
+		CallCountingConstraint c;
+		c.accept_token(7);
+		auto window = [&](bool step_fails) -> int {
+			ScopedConstraintCheckpoint guard(&c);
+			c.accept_token(8);
+			if (step_fails)
+				return -ENOSPC;
+			c.accept_token(9);
+			guard.restore();
+			return 0;
+		};
+		CHECK(window(true) == -ENOSPC, "the failing window reports its error");
+		CHECK(c.saves == 1u && c.restores == 1u && c.accepted == before,
+		      "a window left by an error return must rewind the drafts it accepted");
+		CHECK(window(false) == 0 && c.saves == 2u && c.restores == 2u && c.accepted == before,
+		      "the next window gets a checkpoint of its own");
+	}
+
+	/* An exception leaves the window just the same. */
+	{
+		CallCountingConstraint c;
+		c.accept_token(7);
+		try {
+			ScopedConstraintCheckpoint window(&c);
+			c.accept_token(8);
+			throw std::runtime_error("draft step failed");
+		} catch (const std::runtime_error &) {
+		}
+		CHECK(c.saves == 1u && c.restores == 1u && c.accepted == before,
+		      "a window left by an exception must rewind the drafts it accepted");
+	}
+	std::printf("[PASS] scoped_constraint_checkpoint (explicit restore, error return, exception)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -3285,6 +3699,9 @@ int main()
 	test_tool_call_schema_expansion();
 	test_schema_expansion_token_mask_fuzz();
 	test_schema_complement_and_xml_hardening();
+	test_constraint_checkpoint_rollback();
+	test_matcher_checkpoint_across_arena_compaction();
+	test_scoped_constraint_checkpoint();
 	test_mask_latency_bench();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_grammar: %d FAILURES\n", g_fails);

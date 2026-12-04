@@ -316,6 +316,16 @@ public:
 			     const std::vector<std::shared_ptr<const TokenTrie::SetTable>> &set_tables,
 			     uint64_t *mask);
 
+	/*
+	 * Speculative rollback. restore_checkpoint() returns the matcher to the state of the last
+	 * save_checkpoint() (overflowed() included), undoing every advance() since, and consumes the
+	 * checkpoint; without one it does nothing. Neither call allocates: the saved stack tops live
+	 * in a preallocated buffer and the append-only node arena is rewound rather than copied, so
+	 * arena compaction is deferred while a checkpoint is held.
+	 */
+	void save_checkpoint();
+	void restore_checkpoint();
+
 	/* Test helper: true if the whole byte string can be consumed from the current state. */
 	bool accepts_prefix(std::string_view bytes);
 
@@ -345,6 +355,15 @@ private:
 	const TokenTrie      *trie_ = nullptr;
 	uint32_t              fast_node_ = kNone; /* cached fast-path exactness verdict for this top */
 	bool                  fast_ok_   = false;
+
+	/* Checkpoint: the buffer is preallocated in the constructor, the arena is rewound to its saved length. */
+	std::vector<uint32_t> saved_tops_;
+	size_t                saved_arena_size_ = 0u;
+	uint32_t              saved_fast_node_  = kNone;
+	bool                  saved_fast_ok_    = false;
+	bool                  saved_accept_     = false;
+	bool                  saved_overflow_   = false;
+	bool                  checkpoint_held_  = false; /* arena compaction would invalidate saved_arena_size_ */
 
 	uint32_t new_node(uint32_t pos, uint32_t parent, uint32_t count);
 	bool     same_chain(uint32_t a, uint32_t b) const;
@@ -518,6 +537,8 @@ public:
 
 	void mask_logits(float *logits, uint32_t vocab_size) override;
 	bool accept_token(int32_t token_id) override;
+	void save_checkpoint() override;
+	void restore_checkpoint() override;
 
 	bool active() const { return active_; }
 	/* Grammar reached a state where no token (not even EOS) was allowed. */
@@ -540,6 +561,12 @@ private:
 	bool                             failed_ = false;
 	bool                             eos_allowed_ = false;
 	std::vector<float>               eos_saved_;
+
+	/* Checkpoint: the matcher keeps its own; saved_pending_ is reserved to the trigger length. */
+	std::string                      saved_pending_;
+	bool                             saved_active_    = true;
+	bool                             saved_failed_    = false;
+	bool                             checkpoint_held_ = false;
 };
 
 } /* namespace cinder */

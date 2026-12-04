@@ -6,6 +6,7 @@
  */
 
 #include "model_store.h"
+#include "compressed_tensors_safetensors.h"
 #include "exl3_safetensors.h"
 #include "fp4_safetensors.h"
 #include "fp8_safetensors.h"
@@ -220,9 +221,17 @@ int open_model_store(const std::string &path,
 				     "' in " + dir + " (only NVFP4/FP4 is supported)");
 			return -ENOTSUP;
 		}
+		if (qmethod == "compressed-tensors") {
+			auto store = std::make_unique<CompressedTensorsSafetensorsStore>();
+			int rc = store->open(path, err);
+			if (rc != 0)
+				return rc;
+			out = std::move(store);
+			return 0;
+		}
 		if (qmethod == "exl2" ||
 		    qmethod == "awq" || qmethod == "gptq" ||
-		    qmethod == "compressed-tensors" || qmethod == "fbgemm_fp8") {
+		    qmethod == "fbgemm_fp8") {
 			set_err(err, "unsupported safetensors quantization method '" + qmethod +
 				     "' in " + dir + " (format handler not registered)");
 			return -ENOTSUP;

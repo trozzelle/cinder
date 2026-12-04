@@ -20,7 +20,8 @@ namespace cinder::cli {
 struct CachedModel {
 	std::string id;          /* e.g. "mlx-community/Qwen3.5-0.8B-4bit" or "owner/repo:Q4_K_M" */
 	std::string dir_name;    /* safe directory name under models_dir */
-	std::string format;      /* "gguf" | "mlx" */
+	std::string format;      /* manifest format: "gguf" | "mlx" (safetensors directory) */
+	std::string weight_format; /* display label: GGUF | MLX | FP4 | FP8 | EXL3 | CT */
 	std::string entry_path;  /* path passed to --model (first shard .gguf or model dir) */
 	std::string revision;
 	uint64_t    total_bytes = 0u;
@@ -47,6 +48,13 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 			     std::vector<HfTreeEntry> &out_files,
 			     std::vector<std::string> &out_gguf_choices,
 			     std::string *err = nullptr);
+
+/* Display label for a cached model's weight format, derived from its manifest format and the
+ * downloaded config.json / hf_quant_config.json: "GGUF", "FP4" (nvfp4 / mxfp4 / modelopt FP4),
+ * "FP8", "EXL3", "CT" (compressed-tensors) or "MLX" (any other safetensors directory).
+ * Missing or malformed config files fall back to "MLX". */
+std::string detect_cached_model_format(const std::string &model_dir,
+				       const std::string &manifest_format);
 
 /* Resolve user MODEL argument: local file/dir -> cached model ID -> empty if not found. */
 std::string resolve_model_arg(const std::string &model_arg, const std::string &models_dir);

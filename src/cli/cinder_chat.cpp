@@ -7,6 +7,7 @@
 #include "cli/cinder_models.h"
 #include "json.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
@@ -658,44 +659,107 @@ void export_engine_env_for_child(const InstallPaths &paths)
 	}
 }
 
-struct ChatMessage {
-	std::string role;
-	std::string content;
-};
-
-std::string build_chat_request_json(const std::string &model_id,
-				    const ChatOptions &opts,
-				    const std::string &system_prompt,
-				    const std::vector<ChatMessage> &history)
+bool valid_tool_name(const std::string &n)
 {
-	JsonValue req = JsonValue::make_object();
-	req["model"]  = model_id;
-	req["stream"] = true;
-	if (opts.temperature_set)
-		req["temperature"] = static_cast<double>(opts.temperature);
-	if (opts.max_tokens > 0u)
-		req["max_tokens"] = static_cast<int64_t>(opts.max_tokens);
-	if (opts.no_thinking) {
-		JsonValue ctk = JsonValue::make_object();
-		ctk["enable_thinking"] = false;
-		req["chat_template_kwargs"] = std::move(ctk);
+	if (n.empty() || n.size() > 64u)
+		return false;
+	for (char c : n) {
+		if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-')
+			return false;
 	}
+	return true;
+}
 
-	JsonValue msgs = JsonValue::make_array();
-	if (!system_prompt.empty()) {
-		JsonValue sys = JsonValue::make_object();
-		sys["role"]    = "system";
-		sys["content"] = system_prompt;
-		msgs.push_back(std::move(sys));
+/* Resolve a "<path-or-inline-json>" flag value to JSON text: values starting with '{' or '['
+ * are inline JSON, anything else is read as a file. */
+int load_json_flag_text(const char *flag, const std::string &value, std::string &text, std::string &err)
+{
+	const std::string trimmed = trim_ws(value);
+	if (trimmed.empty()) {
+		err = std::string(flag) + " requires a file path or inline JSON";
+		return -EINVAL;
 	}
-	for (const auto &m : history) {
-		JsonValue jm = JsonValue::make_object();
-		jm["role"]    = m.role;
-		jm["content"] = m.content;
-		msgs.push_back(std::move(jm));
+	if (trimmed[0] == '{' || trimmed[0] == '[') {
+		text = trimmed;
+		return 0;
 	}
-	req["messages"] = std::move(msgs);
-	return json_stringify(req);
+	std::ifstream ifs(value);
+	if (!ifs.is_open()) {
+		err = std::string(flag) + ": cannot read file '" + value + "'";
+		return -EINVAL;
+	}
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	text = trim_ws(oss.str());
+	return 0;
+}
+
+int parse_json_schema_flag(const std::string &value, std::string &text, std::string &err)
+{
+	if (load_json_flag_text("--json-schema", value, text, err) != 0)
+		return -EINVAL;
+	JsonValue v;
+	std::string perr;
+	if (json_parse(text, v, &perr) != 0) {
+		err = "--json-schema: invalid JSON" + (perr.empty() ? std::string() : (": " + perr));
+		return -EINVAL;
+	}
+	if (!v.is_object()) {
+		err = "--json-schema must be a JSON schema object";
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/* --tools: JSON array of OpenAI function tools; names are returned for --tool-choice checks. */
+int parse_tools_flag(const std::string &path, std::string &text,
+		     std::vector<std::string> &names, std::string &err)
+{
+	names.clear();
+	if (path.empty()) {
+		err = "--tools requires a file path";
+		return -EINVAL;
+	}
+	std::ifstream ifs(path);
+	if (!ifs.is_open()) {
+		err = "--tools: cannot read file '" + path + "'";
+		return -EINVAL;
+	}
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	text = trim_ws(oss.str());
+
+	JsonValue v;
+	std::string perr;
+	if (json_parse(text, v, &perr) != 0) {
+		err = "--tools: invalid JSON" + (perr.empty() ? std::string() : (": " + perr));
+		return -EINVAL;
+	}
+	if (!v.is_array() || v.as_array().empty() || v.as_array().size() > 128u) {
+		err = "--tools must be a JSON array of 1..128 function tool definitions";
+		return -EINVAL;
+	}
+	for (size_t i = 0u; i < v.as_array().size(); ++i) {
+		const JsonValue &t = v.as_array()[i];
+		const std::string where = "--tools[" + std::to_string(i) + "]";
+		const JsonValue *type = t.is_object() ? t.find("type") : nullptr;
+		const JsonValue *fn   = t.is_object() ? t.find("function") : nullptr;
+		const JsonValue *name = (fn && fn->is_object()) ? fn->find("name") : nullptr;
+		if (!type || !type->is_string() || type->as_string() != "function" ||
+		    !name || !name->is_string() || !valid_tool_name(name->as_string())) {
+			err = where + " must be {\"type\":\"function\",\"function\":{\"name\":...}} "
+			      "with a name matching [a-zA-Z0-9_-]{1,64}";
+			return -EINVAL;
+		}
+		for (const auto &seen : names) {
+			if (seen == name->as_string()) {
+				err = where + ": duplicate function name '" + seen + "'";
+				return -EINVAL;
+			}
+		}
+		names.push_back(name->as_string());
+	}
+	return 0;
 }
 
 std::string strip_trailing_slashes(std::string s)
@@ -720,6 +784,11 @@ void print_chat_usage()
 		"  --max-tokens <N>           Maximum tokens to generate per turn\n"
 		"  --show-thinking            Display model reasoning/thinking tokens dimmed\n"
 		"  --no-thinking              Request thinking disabled via chat_template_kwargs\n"
+		"  --json-schema <file|json>  Constrain replies to a JSON schema (response_format json_schema)\n"
+		"  --json-object              Constrain replies to a JSON object (response_format json_object)\n"
+		"  --tools <file.json>        Send OpenAI function tool definitions (JSON array)\n"
+		"  --tool-choice <mode>       auto | required | none | <function name> (requires --tools)\n"
+		"  --stats                    Print prefill/decode tok/s and token counts after each reply (stderr)\n"
 		"  --startup-timeout <sec>    Max seconds to wait for managed cinder-serve /health (default: 120)\n"
 		"  -h, --help                 Show this help\n"
 		"\n"
@@ -743,6 +812,105 @@ void print_repl_help()
 
 } /* namespace */
 
+std::string build_chat_request_json(const std::string &model_id,
+				    const ChatOptions &opts,
+				    const std::string &system_prompt,
+				    const std::vector<ChatMessage> &history)
+{
+	/* Structured-output schemas and tool parameters are order-sensitive (the server builds
+	 * grammars from property order), so parse with key order and dump without sorting. */
+	JsonParseOptions po;
+	po.preserve_key_order = true;
+
+	JsonValue req = JsonValue::make_object();
+	req["model"]  = model_id;
+	req["stream"] = true;
+	if (opts.temperature_set)
+		req["temperature"] = static_cast<double>(opts.temperature);
+	if (opts.max_tokens > 0u)
+		req["max_tokens"] = static_cast<int64_t>(opts.max_tokens);
+	if (opts.no_thinking) {
+		JsonValue ctk = JsonValue::make_object();
+		ctk["enable_thinking"] = false;
+		req["chat_template_kwargs"] = std::move(ctk);
+	}
+	if (opts.show_stats) {
+		JsonValue so = JsonValue::make_object();
+		so["include_usage"] = true;
+		req["stream_options"] = std::move(so);
+	}
+	if (!opts.json_schema_raw.empty()) {
+		JsonValue schema;
+		if (json_parse(opts.json_schema_raw, schema, nullptr, po) == 0) {
+			JsonValue js = JsonValue::make_object();
+			js["name"]   = "response";
+			js["schema"] = std::move(schema);
+			JsonValue rf = JsonValue::make_object();
+			rf["type"]        = "json_schema";
+			rf["json_schema"] = std::move(js);
+			req["response_format"] = std::move(rf);
+		}
+	} else if (opts.json_object) {
+		JsonValue rf = JsonValue::make_object();
+		rf["type"] = "json_object";
+		req["response_format"] = std::move(rf);
+	}
+	if (!opts.tools_json_raw.empty()) {
+		JsonValue tools;
+		if (json_parse(opts.tools_json_raw, tools, nullptr, po) == 0)
+			req["tools"] = std::move(tools);
+	}
+	if (!opts.tool_choice.empty()) {
+		if (opts.tool_choice == "auto" || opts.tool_choice == "required" || opts.tool_choice == "none") {
+			req["tool_choice"] = opts.tool_choice;
+		} else {
+			JsonValue fn = JsonValue::make_object();
+			fn["name"] = opts.tool_choice;
+			JsonValue tc = JsonValue::make_object();
+			tc["type"]     = "function";
+			tc["function"] = std::move(fn);
+			req["tool_choice"] = std::move(tc);
+		}
+	}
+
+	JsonValue msgs = JsonValue::make_array();
+	if (!system_prompt.empty()) {
+		JsonValue sys = JsonValue::make_object();
+		sys["role"]    = "system";
+		sys["content"] = system_prompt;
+		msgs.push_back(std::move(sys));
+	}
+	for (const auto &m : history) {
+		JsonValue jm = JsonValue::make_object();
+		jm["role"]    = m.role;
+		jm["content"] = m.content;
+		msgs.push_back(std::move(jm));
+	}
+	req["messages"] = std::move(msgs);
+	JsonDumpsOptions dopts;
+	dopts.compact = true;
+	return json_dumps_python(req, dopts);
+}
+
+std::string format_chat_stats(const ChatStats &st)
+{
+	if (!st.has_usage)
+		return "[stats unavailable: server reported no token usage]";
+	auto rate = [](uint64_t tokens, double seconds) -> std::string {
+		if (tokens == 0u || !(seconds > 0.0))
+			return "-";
+		char buf[32];
+		std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(tokens) / seconds);
+		return buf;
+	};
+	/* The first completion token ends prefill, so only the remaining ones were decoded. */
+	const uint64_t decoded = st.completion_tokens > 0u ? st.completion_tokens - 1u : 0u;
+	return "[prefill " + rate(st.prompt_tokens, st.prefill_seconds) +
+	       " tok/s | decode " + rate(decoded, st.decode_seconds) +
+	       " tok/s | " + std::to_string(st.prompt_tokens) + " prompt + " +
+	       std::to_string(st.completion_tokens) + " completion tokens]";
+}
+
 int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std::string &err)
 {
 	out = ChatOptions{};
@@ -756,6 +924,9 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 		val = args[++i];
 		return true;
 	};
+
+	std::vector<std::string> tool_names;
+	bool                     tool_choice_set = false;
 
 	for (size_t i = 0u; i < args.size(); ++i) {
 		const std::string &a = args[i];
@@ -831,6 +1002,38 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 				return -EINVAL;
 			}
 			out.startup_timeout = v;
+		} else if (a == "--json-schema" || a.rfind("--json-schema=", 0u) == 0u) {
+			std::string raw;
+			if (a == "--json-schema") {
+				if (!need_val(i, "--json-schema", raw))
+					return -EINVAL;
+			} else {
+				raw = a.substr(14u);
+			}
+			if (parse_json_schema_flag(raw, out.json_schema_raw, err) != 0)
+				return -EINVAL;
+		} else if (a == "--json-object") {
+			out.json_object = true;
+		} else if (a == "--tools" || a.rfind("--tools=", 0u) == 0u) {
+			std::string raw;
+			if (a == "--tools") {
+				if (!need_val(i, "--tools", raw))
+					return -EINVAL;
+			} else {
+				raw = a.substr(8u);
+			}
+			if (parse_tools_flag(raw, out.tools_json_raw, tool_names, err) != 0)
+				return -EINVAL;
+		} else if (a == "--tool-choice" || a.rfind("--tool-choice=", 0u) == 0u) {
+			if (a == "--tool-choice") {
+				if (!need_val(i, "--tool-choice", out.tool_choice))
+					return -EINVAL;
+			} else {
+				out.tool_choice = a.substr(14u);
+			}
+			tool_choice_set = true;
+		} else if (a == "--stats") {
+			out.show_stats = true;
 		} else if (a == "--show-thinking") {
 			out.show_thinking = true;
 		} else if (a == "--no-thinking") {
@@ -849,6 +1052,23 @@ int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std:
 	if (out.show_thinking && out.no_thinking) {
 		err = "--show-thinking and --no-thinking cannot be combined";
 		return -EINVAL;
+	}
+	if (!out.json_schema_raw.empty() && out.json_object) {
+		err = "--json-schema and --json-object cannot be combined";
+		return -EINVAL;
+	}
+	if (tool_choice_set) {
+		const std::string &tc = out.tool_choice;
+		if (out.tools_json_raw.empty()) {
+			err = "--tool-choice requires --tools <file.json>";
+			return -EINVAL;
+		}
+		if (tc != "auto" && tc != "required" && tc != "none" &&
+		    std::find(tool_names.begin(), tool_names.end(), tc) == tool_names.end()) {
+			err = "--tool-choice must be auto, required, none or the name of a function in --tools"
+			      " (got '" + tc + "')";
+			return -EINVAL;
+		}
 	}
 	if (!out.url.empty()) {
 		ParsedUrl pu;
@@ -895,6 +1115,15 @@ void SseStreamParser::feed(std::string_view chunk)
 		JsonValue root;
 		if (json_parse(payload, root) != 0 || !root.is_object())
 			continue;
+		if (const JsonValue *u = root.find("usage"); u && u->is_object()) {
+			const JsonValue *pt = u->find("prompt_tokens");
+			const JsonValue *ct = u->find("completion_tokens");
+			if (pt && pt->is_number() && ct && ct->is_number()) {
+				has_usage         = true;
+				prompt_tokens     = static_cast<uint64_t>(std::max<int64_t>(0, pt->as_int(0)));
+				completion_tokens = static_cast<uint64_t>(std::max<int64_t>(0, ct->as_int(0)));
+			}
+		}
 		const JsonValue *choices = root.find("choices");
 		if (!choices || !choices->is_array() || choices->as_array().empty())
 			continue;
@@ -914,6 +1143,34 @@ void SseStreamParser::feed(std::string_view chunk)
 		else if (const JsonValue *jr2 = delta->find("reasoning"); jr2 && jr2->is_string())
 			reasoning = jr2->as_string();
 
+		bool output = !content.empty() || !reasoning.empty();
+		if (const JsonValue *jt = delta->find("tool_calls"); jt && jt->is_array()) {
+			constexpr size_t kMaxToolCalls = 128u;
+			const auto &arr = jt->as_array();
+			for (size_t k = 0u; k < arr.size(); ++k) {
+				const JsonValue &tc = arr[k];
+				if (!tc.is_object())
+					continue;
+				size_t idx = k;
+				if (const JsonValue *ji = tc.find("index"); ji && ji->is_number() && ji->as_int(0) >= 0)
+					idx = static_cast<size_t>(ji->as_int(0));
+				if (idx >= kMaxToolCalls)
+					continue;
+				if (tool_calls.size() <= idx)
+					tool_calls.resize(idx + 1u);
+				if (const JsonValue *fn = tc.find("function"); fn && fn->is_object()) {
+					if (const JsonValue *jn = fn->find("name"); jn && jn->is_string() && tool_calls[idx].name.empty())
+						tool_calls[idx].name = jn->as_string();
+					if (const JsonValue *ja = fn->find("arguments"); ja && ja->is_string())
+						tool_calls[idx].arguments.append(ja->as_string());
+				}
+				output = true;
+			}
+		}
+		if (output && !first_output_seen) {
+			first_output_seen = true;
+			first_output_at   = std::chrono::steady_clock::now();
+		}
 		if ((!content.empty() || !reasoning.empty()) && on_delta)
 			on_delta(content, reasoning);
 	}
@@ -1178,6 +1435,41 @@ int http_post_chat_stream(const std::string &url,
 	return 0;
 }
 
+namespace {
+
+/* One "[tool_call] <name> <arguments>" line per tool call streamed in this turn. */
+std::string render_tool_calls(const SseStreamParser &parser)
+{
+	std::string out;
+	for (const auto &tc : parser.tool_calls) {
+		if (tc.name.empty())
+			continue;
+		out += "[tool_call] " + tc.name + " " + (tc.arguments.empty() ? "{}" : tc.arguments) + "\n";
+	}
+	return out;
+}
+
+/* --stats footer on stderr so stdout stays the model's output only. */
+void print_turn_stats(const SseStreamParser &parser,
+		      std::chrono::steady_clock::time_point started,
+		      std::chrono::steady_clock::time_point ended)
+{
+	ChatStats st;
+	st.has_usage         = parser.has_usage;
+	st.prompt_tokens     = parser.prompt_tokens;
+	st.completion_tokens = parser.completion_tokens;
+	if (parser.first_output_seen) {
+		st.prefill_seconds = std::chrono::duration<double>(parser.first_output_at - started).count();
+		st.decode_seconds  = std::chrono::duration<double>(ended - parser.first_output_at).count();
+	} else {
+		st.prefill_seconds = std::chrono::duration<double>(ended - started).count();
+	}
+	const std::string line = format_chat_stats(st) + "\n";
+	std::fwrite(line.data(), 1u, line.size(), stderr);
+}
+
+} /* namespace */
+
 int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 {
 	ChatOptions opts;
@@ -1410,7 +1702,9 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		};
 
 		g_chat_cancel = 0;
+		const auto turn_start = std::chrono::steady_clock::now();
 		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel, &err);
+		const auto turn_end = std::chrono::steady_clock::now();
 		if (in_thinking) {
 			if (stdout_is_tty)
 				std::fputs("\x1b[0m", stdout);
@@ -1427,6 +1721,10 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 		if (!reply.empty() && reply.back() != '\n')
 			std::fputc('\n', stdout);
+		const std::string tool_text = render_tool_calls(parser);
+		std::fwrite(tool_text.data(), 1u, tool_text.size(), stdout);
+		if (opts.show_stats)
+			print_turn_stats(parser, turn_start, turn_end);
 		return 0;
 	}
 
@@ -1504,7 +1802,9 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		};
 
 		g_chat_cancel = 0;
+		const auto turn_start = std::chrono::steady_clock::now();
 		int rc = http_post_chat_stream(completions_url, req_json, parser, &g_chat_cancel, &err);
+		const auto turn_end = std::chrono::steady_clock::now();
 		if (in_thinking) {
 			if (stdout_is_tty)
 				std::fputs("\x1b[0m", stdout);
@@ -1526,7 +1826,12 @@ int cmd_chat(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 		if (!assistant_reply.empty() && assistant_reply.back() != '\n')
 			std::fputc('\n', stdout);
-		history.push_back(ChatMessage{"assistant", assistant_reply});
+		const std::string tool_text = render_tool_calls(parser);
+		std::fwrite(tool_text.data(), 1u, tool_text.size(), stdout);
+		if (opts.show_stats)
+			print_turn_stats(parser, turn_start, turn_end);
+		/* Tool calls are not executed by the REPL; keep them in history as assistant text. */
+		history.push_back(ChatMessage{"assistant", assistant_reply + tool_text});
 	}
 
 	return 0;

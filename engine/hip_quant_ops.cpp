@@ -26,7 +26,7 @@ namespace {
 
 /* Output tile edge of every *_wmma kernel (WMMA_BM / WMMA_BN in hip_wmma.hip). */
 constexpr uint32_t kWmmaTile        = 64u;
-constexpr uint32_t kGgmlWmmaTypes   = 12u;
+constexpr uint32_t kGgmlWmmaTypes   = 17u;
 constexpr uint32_t kMlxWmmaVariants = 6u;
 
 enum class MatmulRoute { Scalar, Wmma, Unsupported };
@@ -74,6 +74,11 @@ struct GgmlHipState {
 	hipFunction_t fn_matmul_q6_k   = nullptr;
 	hipFunction_t fn_matmul_iq4_nl = nullptr;
 	hipFunction_t fn_matmul_nvfp4  = nullptr;
+	hipFunction_t fn_matmul_q2_k    = nullptr;
+	hipFunction_t fn_matmul_q3_k    = nullptr;
+	hipFunction_t fn_matmul_iq3_xxs = nullptr;
+	hipFunction_t fn_matmul_iq3_s   = nullptr;
+	hipFunction_t fn_matmul_iq4_xs  = nullptr;
 
 	hipFunction_t fn_moe_gu_f32     = nullptr;
 	hipFunction_t fn_moe_gu_f16     = nullptr;
@@ -87,6 +92,11 @@ struct GgmlHipState {
 	hipFunction_t fn_moe_gu_q6_k    = nullptr;
 	hipFunction_t fn_moe_gu_iq4_nl  = nullptr;
 	hipFunction_t fn_moe_gu_nvfp4   = nullptr;
+	hipFunction_t fn_moe_gu_q2_k    = nullptr;
+	hipFunction_t fn_moe_gu_q3_k    = nullptr;
+	hipFunction_t fn_moe_gu_iq3_xxs = nullptr;
+	hipFunction_t fn_moe_gu_iq3_s   = nullptr;
+	hipFunction_t fn_moe_gu_iq4_xs  = nullptr;
 	hipFunction_t fn_moe_gu_generic = nullptr;
 
 	hipFunction_t fn_moe_dn_f32    = nullptr;
@@ -101,6 +111,11 @@ struct GgmlHipState {
 	hipFunction_t fn_moe_dn_q6_k   = nullptr;
 	hipFunction_t fn_moe_dn_iq4_nl = nullptr;
 	hipFunction_t fn_moe_dn_nvfp4  = nullptr;
+	hipFunction_t fn_moe_dn_q2_k    = nullptr;
+	hipFunction_t fn_moe_dn_q3_k    = nullptr;
+	hipFunction_t fn_moe_dn_iq3_xxs = nullptr;
+	hipFunction_t fn_moe_dn_iq3_s   = nullptr;
+	hipFunction_t fn_moe_dn_iq4_xs  = nullptr;
 
 	/* Matrix-core (WMMA) kernels indexed by ggml_type_index() */
 	hipFunction_t fn_matmul_wmma[kGgmlWmmaTypes] = {};
@@ -127,6 +142,11 @@ bool ggml_type_is_pure(GgmlType t)
 	case GgmlType::Q6_K:
 	case GgmlType::IQ4_NL:
 	case GgmlType::NVFP4:
+	case GgmlType::Q2_K:
+	case GgmlType::Q3_K:
+	case GgmlType::IQ3_XXS:
+	case GgmlType::IQ3_S:
+	case GgmlType::IQ4_XS:
 		return true;
 	default:
 		return false;
@@ -148,6 +168,11 @@ hipFunction_t ggml_matmul_fn(const GgmlHipState &st, GgmlType t)
 	case GgmlType::Q6_K:   return st.fn_matmul_q6_k;
 	case GgmlType::IQ4_NL: return st.fn_matmul_iq4_nl;
 	case GgmlType::NVFP4:  return st.fn_matmul_nvfp4;
+	case GgmlType::Q2_K:    return st.fn_matmul_q2_k;
+	case GgmlType::Q3_K:    return st.fn_matmul_q3_k;
+	case GgmlType::IQ3_XXS: return st.fn_matmul_iq3_xxs;
+	case GgmlType::IQ3_S:   return st.fn_matmul_iq3_s;
+	case GgmlType::IQ4_XS:  return st.fn_matmul_iq4_xs;
 	default:               return nullptr;
 	}
 }
@@ -167,6 +192,11 @@ hipFunction_t ggml_moe_gu_fn(const GgmlHipState &st, GgmlType t)
 	case GgmlType::Q6_K:   return st.fn_moe_gu_q6_k;
 	case GgmlType::IQ4_NL: return st.fn_moe_gu_iq4_nl;
 	case GgmlType::NVFP4:  return st.fn_moe_gu_nvfp4;
+	case GgmlType::Q2_K:    return st.fn_moe_gu_q2_k;
+	case GgmlType::Q3_K:    return st.fn_moe_gu_q3_k;
+	case GgmlType::IQ3_XXS: return st.fn_moe_gu_iq3_xxs;
+	case GgmlType::IQ3_S:   return st.fn_moe_gu_iq3_s;
+	case GgmlType::IQ4_XS:  return st.fn_moe_gu_iq4_xs;
 	default:               return nullptr;
 	}
 }
@@ -186,11 +216,16 @@ hipFunction_t ggml_moe_dn_fn(const GgmlHipState &st, GgmlType t)
 	case GgmlType::Q6_K:   return st.fn_moe_dn_q6_k;
 	case GgmlType::IQ4_NL: return st.fn_moe_dn_iq4_nl;
 	case GgmlType::NVFP4:  return st.fn_moe_dn_nvfp4;
+	case GgmlType::Q2_K:    return st.fn_moe_dn_q2_k;
+	case GgmlType::Q3_K:    return st.fn_moe_dn_q3_k;
+	case GgmlType::IQ3_XXS: return st.fn_moe_dn_iq3_xxs;
+	case GgmlType::IQ3_S:   return st.fn_moe_dn_iq3_s;
+	case GgmlType::IQ4_XS:  return st.fn_moe_dn_iq4_xs;
 	default:               return nullptr;
 	}
 }
 
-/* Compact index of the 11 pure GGML types in the *_wmma kernel tables (-1 otherwise). */
+/* Compact index of the 17 pure GGML types in the *_wmma kernel tables (-1 otherwise). */
 int ggml_type_index(GgmlType t)
 {
 	switch (t) {
@@ -206,6 +241,11 @@ int ggml_type_index(GgmlType t)
 	case GgmlType::Q6_K:   return 9;
 	case GgmlType::IQ4_NL: return 10;
 	case GgmlType::NVFP4:  return 11;
+	case GgmlType::Q2_K:    return 12;
+	case GgmlType::Q3_K:    return 13;
+	case GgmlType::IQ3_XXS: return 14;
+	case GgmlType::IQ3_S:   return 15;
+	case GgmlType::IQ4_XS:  return 16;
 	default:               return -1;
 	}
 }
@@ -229,12 +269,19 @@ const GgmlWmmaNames kGgmlWmmaNames[kGgmlWmmaTypes] = {
 	{"matmul_q6_k_wmma",   "moe_grouped_gate_up_swiglu_q6_k_wmma",   "moe_grouped_down_q6_k_wmma"},
 	{"matmul_iq4_nl_wmma", "moe_grouped_gate_up_swiglu_iq4_nl_wmma", "moe_grouped_down_iq4_nl_wmma"},
 	{"matmul_nvfp4_wmma",  "moe_grouped_gate_up_swiglu_nvfp4_wmma",  "moe_grouped_down_nvfp4_wmma"},
+	{"matmul_q2_k_wmma",    "moe_grouped_gate_up_swiglu_q2_k_wmma",    "moe_grouped_down_q2_k_wmma"},
+	{"matmul_q3_k_wmma",    "moe_grouped_gate_up_swiglu_q3_k_wmma",    "moe_grouped_down_q3_k_wmma"},
+	{"matmul_iq3_xxs_wmma", "moe_grouped_gate_up_swiglu_iq3_xxs_wmma", "moe_grouped_down_iq3_xxs_wmma"},
+	{"matmul_iq3_s_wmma",   "moe_grouped_gate_up_swiglu_iq3_s_wmma",   "moe_grouped_down_iq3_s_wmma"},
+	{"matmul_iq4_xs_wmma",  "moe_grouped_gate_up_swiglu_iq4_xs_wmma",  "moe_grouped_down_iq4_xs_wmma"},
 };
 
 const char *const kGgmlSituNames[kGgmlWmmaTypes] = {
 	"moe_gate_up_situ_f32",  "moe_gate_up_situ_f16",  "moe_gate_up_situ_bf16",  "moe_gate_up_situ_q4_0",
 	"moe_gate_up_situ_q5_0", "moe_gate_up_situ_q5_1", "moe_gate_up_situ_q8_0",  "moe_gate_up_situ_q4_k",
 	"moe_gate_up_situ_q5_k", "moe_gate_up_situ_q6_k", "moe_gate_up_situ_iq4_nl", "moe_gate_up_situ_nvfp4",
+	"moe_gate_up_situ_q2_k", "moe_gate_up_situ_q3_k", "moe_gate_up_situ_iq3_xxs", "moe_gate_up_situ_iq3_s",
+	"moe_gate_up_situ_iq4_xs",
 };
 
 const char *const kGgmlSituWmmaNames[kGgmlWmmaTypes] = {
@@ -244,6 +291,9 @@ const char *const kGgmlSituWmmaNames[kGgmlWmmaTypes] = {
 	"moe_grouped_gate_up_situ_q8_0_wmma",   "moe_grouped_gate_up_situ_q4_k_wmma",
 	"moe_grouped_gate_up_situ_q5_k_wmma",   "moe_grouped_gate_up_situ_q6_k_wmma",
 	"moe_grouped_gate_up_situ_iq4_nl_wmma", "moe_grouped_gate_up_situ_nvfp4_wmma",
+	"moe_grouped_gate_up_situ_q2_k_wmma",    "moe_grouped_gate_up_situ_q3_k_wmma",
+	"moe_grouped_gate_up_situ_iq3_xxs_wmma", "moe_grouped_gate_up_situ_iq3_s_wmma",
+	"moe_grouped_gate_up_situ_iq4_xs_wmma",
 };
 
 int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
@@ -268,6 +318,11 @@ int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		{"matmul_q6_k",                      &GgmlHipState::fn_matmul_q6_k},
 		{"matmul_iq4_nl",                    &GgmlHipState::fn_matmul_iq4_nl},
 		{"matmul_nvfp4",                     &GgmlHipState::fn_matmul_nvfp4},
+		{"matmul_q2_k",                      &GgmlHipState::fn_matmul_q2_k},
+		{"matmul_q3_k",                      &GgmlHipState::fn_matmul_q3_k},
+		{"matmul_iq3_xxs",                   &GgmlHipState::fn_matmul_iq3_xxs},
+		{"matmul_iq3_s",                     &GgmlHipState::fn_matmul_iq3_s},
+		{"matmul_iq4_xs",                    &GgmlHipState::fn_matmul_iq4_xs},
 		{"moe_gate_up_swiglu_f32",           &GgmlHipState::fn_moe_gu_f32},
 		{"moe_gate_up_swiglu_f16",           &GgmlHipState::fn_moe_gu_f16},
 		{"moe_gate_up_swiglu_bf16",          &GgmlHipState::fn_moe_gu_bf16},
@@ -280,6 +335,11 @@ int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		{"moe_gate_up_swiglu_q6_k",          &GgmlHipState::fn_moe_gu_q6_k},
 		{"moe_gate_up_swiglu_iq4_nl",        &GgmlHipState::fn_moe_gu_iq4_nl},
 		{"moe_gate_up_swiglu_nvfp4",         &GgmlHipState::fn_moe_gu_nvfp4},
+		{"moe_gate_up_swiglu_q2_k",          &GgmlHipState::fn_moe_gu_q2_k},
+		{"moe_gate_up_swiglu_q3_k",          &GgmlHipState::fn_moe_gu_q3_k},
+		{"moe_gate_up_swiglu_iq3_xxs",       &GgmlHipState::fn_moe_gu_iq3_xxs},
+		{"moe_gate_up_swiglu_iq3_s",         &GgmlHipState::fn_moe_gu_iq3_s},
+		{"moe_gate_up_swiglu_iq4_xs",        &GgmlHipState::fn_moe_gu_iq4_xs},
 		{"moe_gate_up_swiglu_generic",       &GgmlHipState::fn_moe_gu_generic},
 		{"moe_down_weighted_reduce_f32",     &GgmlHipState::fn_moe_dn_f32},
 		{"moe_down_weighted_reduce_f16",     &GgmlHipState::fn_moe_dn_f16},
@@ -293,6 +353,11 @@ int ggml_load_functions(void *state, void *loader_ctx, HipQuantGetFn get_fn,
 		{"moe_down_weighted_reduce_q6_k",    &GgmlHipState::fn_moe_dn_q6_k},
 		{"moe_down_weighted_reduce_iq4_nl",  &GgmlHipState::fn_moe_dn_iq4_nl},
 		{"moe_down_weighted_reduce_nvfp4",   &GgmlHipState::fn_moe_dn_nvfp4},
+		{"moe_down_weighted_reduce_q2_k",    &GgmlHipState::fn_moe_dn_q2_k},
+		{"moe_down_weighted_reduce_q3_k",    &GgmlHipState::fn_moe_dn_q3_k},
+		{"moe_down_weighted_reduce_iq3_xxs", &GgmlHipState::fn_moe_dn_iq3_xxs},
+		{"moe_down_weighted_reduce_iq3_s",   &GgmlHipState::fn_moe_dn_iq3_s},
+		{"moe_down_weighted_reduce_iq4_xs",  &GgmlHipState::fn_moe_dn_iq4_xs},
 	};
 	for (const auto &sp : kSpecs) {
 		int rc = get_fn(loader_ctx, sp.name, st.*(sp.slot));

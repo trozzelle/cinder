@@ -1,8 +1,9 @@
 /*
  * Cinder: engine/kernels/metal4_quant_ggml.metal
  *
- * Metal 4 MetalPerformancePrimitives matmul2d kernels for all 12 GGML block types
- * (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, NVFP4):
+ * Metal 4 MetalPerformancePrimitives matmul2d kernels for all 17 GGML block types
+ * (F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL,
+ * IQ3_S, IQ4_XS, NVFP4):
  *   matmul_<type>_mpp                          dense  Y = X . W^T (+ bias)
  *   moe_grouped_gate_up_swiglu_<type>_mpp      token-grouped MoE gate/up + SwiGLU
  *   moe_grouped_down_<type>_mpp                token-grouped MoE down projection
@@ -80,6 +81,11 @@ DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_q5_k_mpp,   GGML_Q5_K,   half)
 DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_q6_k_mpp,   GGML_Q6_K,   half)
 DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_iq4_nl_mpp, GGML_IQ4_NL, half)
 DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_nvfp4_mpp,  GGML_NVFP4,  half)
+DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_q2_k_mpp,    GGML_Q2_K,    half)
+DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_q3_k_mpp,    GGML_Q3_K,    half)
+DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_iq3_xxs_mpp, GGML_IQ3_XXS, half)
+DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_iq3_s_mpp,   GGML_IQ3_S,   half)
+DEFINE_MATMUL_GGML_MPP_KERNEL(matmul_iq4_xs_mpp,  GGML_IQ4_XS,  half)
 
 /*
  * Token-grouped MoE GEMMs (indirect dispatch, one tile of <= 64 rows of one local
@@ -184,6 +190,11 @@ DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(q5_k,   GGML_Q5_K,   half)
 DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(q6_k,   GGML_Q6_K,   half)
 DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(iq4_nl, GGML_IQ4_NL, half)
 DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(nvfp4,  GGML_NVFP4,  half)
+DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(q2_k,    GGML_Q2_K,    half)
+DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(q3_k,    GGML_Q3_K,    half)
+DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(iq3_xxs, GGML_IQ3_XXS, half)
+DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(iq3_s,   GGML_IQ3_S,   half)
+DEFINE_MOE_GROUPED_GGML_MPP_KERNELS(iq4_xs,  GGML_IQ4_XS,  half)
 
 /*
  * Token-grouped Inkling 2 SiTU gate/up GEMM (indirect dispatch, one tile of <= 64 rows
@@ -250,5 +261,10 @@ DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q5_k,   GGML_Q5_K,   half)
 DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q6_k,   GGML_Q6_K,   half)
 DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(iq4_nl, GGML_IQ4_NL, half)
 DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(nvfp4,  GGML_NVFP4,  half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q2_k,    GGML_Q2_K,    half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(q3_k,    GGML_Q3_K,    half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(iq3_xxs, GGML_IQ3_XXS, half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(iq3_s,   GGML_IQ3_S,   half)
+DEFINE_MOE_GROUPED_SITU_GGML_MPP_KERNEL(iq4_xs,  GGML_IQ4_XS,  half)
 
 #endif /* CINDER_ENGINE_METAL4_QUANT_GGML_METAL */
