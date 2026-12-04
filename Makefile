@@ -178,6 +178,8 @@ ENGINE_CORE_OBJS := \
 # HTTP server objects: the OpenAI chat/completions/embeddings handlers plus the Anthropic Messages and OpenAI Responses adapters.
 ENGINE_SERVER_OBJS := \
 	$(ENGINE_OBJ_DIR)/server.o \
+	$(ENGINE_OBJ_DIR)/scope_live.o \
+	$(ENGINE_OBJ_DIR)/scope_server.o \
 	$(ENGINE_OBJ_DIR)/server_anthropic.o \
 	$(ENGINE_OBJ_DIR)/server_responses.o
 ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OBJ_DIR)/main.d $(ENGINE_OBJ_DIR)/serve_main.d
@@ -322,6 +324,8 @@ ASAN_ENGINE_FULL_OBJS := \
 
 ASAN_ENGINE_SERVER_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_server.o \
+	$(ASAN_OBJ_DIR)/engine_scope_live.o \
+	$(ASAN_OBJ_DIR)/engine_scope_server.o \
 	$(ASAN_OBJ_DIR)/engine_server_anthropic.o \
 	$(ASAN_OBJ_DIR)/engine_server_responses.o
 
@@ -474,6 +478,14 @@ $(ASAN_DIR)/test_engine_parity: $(ASAN_OBJ_DIR)/test_cpp_test_engine_parity.o $(
 $(ASAN_DIR)/test_engine_serve: $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_serve.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+$(ASAN_DIR)/test_scope_live: $(ASAN_OBJ_DIR)/test_cpp_test_scope_live.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_scope_live.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_scope_server: $(ASAN_OBJ_DIR)/test_cpp_test_scope_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_scope_server.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_ENGINE_SERVER_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -lpthread -ldl -o $@
+
 
 $(ASAN_DIR)/test_engine_grammar: $(ASAN_OBJ_DIR)/test_cpp_test_engine_grammar.o $(ASAN_ENGINE_STORE_OBJS) $(ASAN_OBJ_DIR)/engine_grammar.o $(ASAN_OBJ_DIR)/engine_tool_call.o
 	@mkdir -p $(ASAN_DIR)
@@ -554,6 +566,8 @@ ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_scope \
 	$(ASAN_DIR)/test_engine_parity \
 	$(ASAN_DIR)/test_engine_serve \
+	$(ASAN_DIR)/test_scope_live \
+	$(ASAN_DIR)/test_scope_server \
 	$(ASAN_DIR)/test_engine_grammar \
 	$(ASAN_DIR)/test_cinder_cli \
 	$(ASAN_DIR)/test_cinder_models_chat \
@@ -596,6 +610,8 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_engine_scope
 	./$(ASAN_DIR)/test_engine_parity --cpu-only
 	./$(ASAN_DIR)/test_engine_serve --cpu-only
+	./$(ASAN_DIR)/test_scope_live
+	./$(ASAN_DIR)/test_scope_server
 	./$(ASAN_DIR)/test_engine_grammar
 	./$(ASAN_DIR)/test_cinder_cli
 	./$(ASAN_DIR)/test_cinder_models_chat
@@ -1201,6 +1217,14 @@ $(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/server_anth
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
+$(ENGINE_OBJ_DIR)/scope_live.o: engine/scope_live.cpp engine/scope_live.h engine/scope_types.h engine/json.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -MMD -MP -c engine/scope_live.cpp -o $@
+
+$(ENGINE_OBJ_DIR)/scope_server.o: engine/scope_server.cpp engine/scope_server.h engine/scope_live.h engine/scope_types.h engine/json.h engine/scheduler.h engine/tokenizer.h
+	@mkdir -p $(ENGINE_OBJ_DIR)
+	$(CXX) $(ENGINE_CXXFLAGS) -MMD -MP -c engine/scope_server.cpp -o $@
+
 $(ENGINE_OBJ_DIR)/server_anthropic.o: engine/server_anthropic.cpp engine/server_anthropic.h engine/json.h engine/tool_call.h engine/tokenizer.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
@@ -1404,6 +1428,18 @@ build/test_engine_serve: tests/test_engine_serve.cpp tests/inkling2_synth.h $(EN
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
+build/test_scope_live: tests/test_scope_live.cpp $(ENGINE_OBJ_DIR)/scope_live.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/tokenizer.o
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) $^ -lpthread -o $@
+	@echo "Built $@"
+
+build/test_scope_server: tests/test_scope_server.cpp tests/inkling2_synth.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(METAL_DYLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_scope_server.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -lpthread -ldl -o $@
+	@echo "Built $@"
+
 
 build/test_engine_grammar: tests/test_engine_grammar.cpp tests/test_engine_grammar_golden.inc $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/compressed_tensors_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/mla_model.o $(ENGINE_OBJ_DIR)/glm5_model.o $(ENGINE_OBJ_DIR)/grammar.o $(ENGINE_OBJ_DIR)/tool_call.o
 	@mkdir -p build

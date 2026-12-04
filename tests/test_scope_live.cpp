@@ -1,0 +1,174 @@
+#include "json.h"
+#include "scope_live.h"
+#include "tokenizer.h"
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace cinder;
+using namespace cinder::scope;
+
+static std::string read_nonblocking_until(int fd, const std::string &needle, int timeout_ms = 2000)
+{
+	std::string out;
+	const auto  deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	char        buf[4096];
+	while (std::chrono::steady_clock::now() < deadline) {
+		ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n > 0) {
+			out.append(buf, static_cast<size_t>(n));
+			if (!needle.empty() && out.find(needle) != std::string::npos)
+				return out;
+		} else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+	}
+	return out;
+}
+
+static void test_formatters()
+{
+	Tokenizer tok;
+
+	JsonValue s;
+	assert(json_parse(format_start_event("rid-1", "test-model"), s) == 0);
+	assert(s["type"].as_string() == "start");
+	assert(s["rid"].as_string() == "rid-1");
+	assert(s["model"].as_string() == "test-model");
+
+	JsonValue p;
+	assert(json_parse(format_prefill_event("rid-1", 42u), p) == 0);
+	assert(p["type"].as_string() == "prefill");
+	assert(p["rid"].as_string() == "rid-1");
+	assert(p["read"].as_int() == 42);
+
+	ScopeTokenEvent ev;
+	ev.index    = 3u;
+	ev.token_id = 17;
+	ev.text     = "hello";
+	ev.prob     = 0.75f;
+	ev.entropy  = 0.5f;
+	ev.n_layers = 24u;
+	ev.alts.push_back({18, 0.15f});
+
+	JsonValue t;
+	assert(json_parse(format_token_event("rid-1", ev, tok), t) == 0);
+	assert(t["type"].as_string() == "token");
+	assert(t["rid"].as_string() == "rid-1");
+	assert(t["i"].as_int() == 3);
+	assert(t["id"].as_int() == 17);
+	assert(t["text"].as_string() == "hello");
+	assert(t["n_layers"].as_int() == 24);
+	assert(t["alts"].is_array() && t["alts"].as_array().size() == 1u);
+
+	JsonValue e;
+	assert(json_parse(format_end_event("rid-1", 10u, "rid-1"), e) == 0);
+	assert(e["type"].as_string() == "end");
+	assert(e["rid"].as_string() == "rid-1");
+	assert(e["n_tokens"].as_int() == 10);
+	assert(e["trace_id"].as_string() == "rid-1");
+}
+
+static void test_hub_fanout_and_isolation()
+{
+	ScopeLiveHub      hub(50u);
+	std::atomic<bool> stop{false};
+	Tokenizer         tok;
+
+	int fds1[2]{-1, -1}, fds2[2]{-1, -1}, fds_other[2]{-1, -1};
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds1) == 0);
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds2) == 0);
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds_other) == 0);
+
+	uint64_t s1 = hub.subscribe("c1", false, false, false, fds1[0]);
+	uint64_t s2 = hub.subscribe("c1", false, false, false, fds2[0]);
+	uint64_t s3 = hub.subscribe("c2", false, false, false, fds_other[0]);
+
+	std::thread t1([&] { hub.serve_sse_loop(s1, stop); });
+	std::thread t2([&] { hub.serve_sse_loop(s2, stop); });
+	std::thread t3([&] { hub.serve_sse_loop(s3, stop); });
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+	hub.broadcast_start("c1", "r1", "m1");
+	ScopeTokenEvent ev;
+	ev.index    = 0u;
+	ev.token_id = 1;
+	ev.text     = "hi";
+	ev.prob     = 0.9f;
+	ev.entropy  = 0.1f;
+	ev.n_layers = 4u;
+	hub.broadcast_token("c1", "r1", ev, tok);
+	hub.broadcast_end("c1", "r1", 1u, "r1");
+
+	std::string out1 = read_nonblocking_until(fds1[1], "\"end\"");
+	std::string out2 = read_nonblocking_until(fds2[1], "\"end\"");
+	if (out1.find("\"start\"") == std::string::npos) { std::fprintf(stderr, "out1(%zu)=[%s]\n", out1.size(), out1.c_str()); }
+	assert(out1.find("\"start\"") != std::string::npos);
+	assert(out1.find("\"token\"") != std::string::npos);
+	assert(out1.find("\"end\"") != std::string::npos);
+	assert(out2.find("\"end\"") != std::string::npos);
+	std::string out3 = read_nonblocking_until(fds_other[1], ": ping", 300);
+	assert(out3.find("\"start\"") == std::string::npos);
+	hub.shutdown();
+	t1.join();
+	t2.join();
+	t3.join();
+
+	::close(fds1[0]);
+	::close(fds1[1]);
+	::close(fds2[0]);
+	::close(fds2[1]);
+	::close(fds_other[0]);
+	::close(fds_other[1]);
+}
+
+static void test_hub_backpressure()
+{
+	ScopeLiveHub      hub(500u);
+	std::atomic<bool> stop{false};
+	Tokenizer         tok;
+
+	int fds[2]{-1, -1};
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+	uint64_t sub_id = hub.subscribe("slow", false, false, false, fds[0]);
+
+	for (uint32_t i = 0u; i < 600u; ++i) {
+		ScopeTokenEvent ev;
+		ev.index    = i;
+		ev.token_id = static_cast<int32_t>(i);
+		ev.text     = "x";
+		ev.prob     = 0.5f;
+		ev.entropy  = 0.5f;
+		ev.n_layers = 2u;
+		hub.broadcast_token("slow", "r-bp", ev, tok);
+	}
+	hub.broadcast_end("slow", "r-bp", 600u, "r-bp");
+
+	std::thread t([&] { hub.serve_sse_loop(sub_id, stop); });
+	std::string out = read_nonblocking_until(fds[1], "\"end\"");
+	assert(out.find("\"type\":\"end\"") != std::string::npos);
+	/* Oldest token frames (i=0) were dropped when queue exceeded 512. */
+	assert(out.find("\"i\":0,") == std::string::npos);
+
+	hub.shutdown();
+	t.join();
+	::close(fds[0]);
+	::close(fds[1]);
+}
+
+int main()
+{
+	test_formatters();
+	test_hub_fanout_and_isolation();
+	test_hub_backpressure();
+	std::printf("test_scope_live: PASS\n");
+	return 0;
+}

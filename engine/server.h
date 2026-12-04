@@ -32,6 +32,10 @@
 namespace cinder {
 
 class JsonValue;
+namespace scope {
+class ScopeServer;
+}
+
 
 enum class ReasoningFormat : uint8_t {
 	Auto     = 0, /* Enable <think> split for Qwen3/3.5/3.6/3.8 */
@@ -98,6 +102,8 @@ private:
 		RunStats        stats;
 		TokenCallback   on_token;
 		TokenLogprobCallback on_logprob;
+		ScopePrefillCallback on_scope_prefill;
+		ScopeTokenCallback   on_scope_token;
 		std::atomic<bool> cancel_flag{false};
 		std::mutex      mu;
 		std::condition_variable cv;
@@ -136,6 +142,7 @@ private:
 
 	DualGpuEngine            engine_;
 	std::thread              worker_thread_;
+	std::unique_ptr<scope::ScopeServer> scope_server_;
 	std::thread              accept_thread_;
 
 	mutable std::mutex       queue_mu_;
@@ -211,11 +218,15 @@ private:
 	/* Returns 0, or the HTTP status of a rejected request with the reason in err. */
 	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
 
-	void handle_chat_completions(int fd, const std::string &body);
-	void handle_completions(int fd, const std::string &body);
+	void handle_chat_completions(int fd, const std::string &body,
+				     const std::unordered_map<std::string, std::string> &headers);
+	void handle_completions(int fd, const std::string &body,
+				const std::unordered_map<std::string, std::string> &headers);
 	void handle_embeddings(int fd, const std::string &body);
-	void handle_anthropic_messages(int fd, const std::string &body);
-	void handle_responses(int fd, const std::string &body);
+	void handle_anthropic_messages(int fd, const std::string &body,
+				       const std::unordered_map<std::string, std::string> &headers);
+	void handle_responses(int fd, const std::string &body,
+			      const std::unordered_map<std::string, std::string> &headers);
 };
 
 } /* namespace cinder */
