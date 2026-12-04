@@ -13,6 +13,7 @@
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
 #include "cli/cinder_runtime.h"
+#include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
 #include "json.h"
 
@@ -38,6 +39,7 @@ void print_usage()
 		"  serve   [MODEL] [flags...]    Start OpenAI-compatible HTTP/SSE server\n"
 		"  chat    <MODEL|--url U> ...   Interactive streaming chat (managed server or --url)\n"
 		"  infer   [MODEL] [flags...]    Run single-shot / parity CLI inference\n"
+		"  scope   <status|switch> [...] Manage local server & models for Metalscope\n"
 		"\n"
 		"Models:\n"
 		"  pull    <repo[@rev]> [...]    Download GGUF/MLX model from Hugging Face into cache\n"
@@ -372,6 +374,8 @@ int main(int argc, char **argv)
 		return cmd_chat(paths, sub_args);
 	if (cmd == "infer")
 		return cmd_engine_passthrough(paths, "cinder-infer", sub_args);
+	if (cmd == "scope")
+		return cmd_scope(paths, sub_args);
 	if (cmd == "pull")
 		return cmd_pull(paths, sub_args);
 	if (cmd == "models")
