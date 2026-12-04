@@ -8,6 +8,7 @@
  */
 
 #include "scheduler.h"
+#include "mla_model.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
 #include "prefix_cache.h"
@@ -62,8 +63,9 @@ bool has_full_attention_layers(const ModelConfig &cfg)
 	return false;
 }
 
-std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, uint32_t n_layers)
+std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
 {
+	const uint32_t n_layers = cfg.n_layers;
 	std::vector<uint64_t> per_layer(n_layers, 0u);
 	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
 		if (name.size() <= 4u || name.compare(0u, 4u, "blk.") != 0)
@@ -82,6 +84,33 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, uint32_t n_l
 		}
 		per_layer[static_cast<size_t>(l)] += tv.total_nbytes();
 	});
+
+	if (cfg.is_deepseek_mla()) {
+		/*
+		 * The R9700 keeps each MLA layer's kv_b as one dense FP32 matrix [n_heads * (nope + v)][kv_lora_rank]
+		 * (the absorbed W_UK / W_UV and the decompression matrix), dequantized once from whatever the
+		 * checkpoint ships. It replaces the stored kv_b, or the split per-head k_b / v_b, in the layer's
+		 * footprint.
+		 */
+		const MlaParams &mp = cfg.mla;
+		const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
+				       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
+				       mp.kv_lora_rank * sizeof(float);
+		for (uint32_t l = 0u; l < n_layers; l++) {
+			const std::string pfx = "blk." + std::to_string(l) + ".";
+			uint64_t stored = 0u;
+			if (const TensorView *kvb = store.find_tensor(pfx + "attn_kv_b.weight")) {
+				stored = kvb->total_nbytes();
+			} else {
+				const TensorView *kb = store.find_tensor(pfx + "attn_k_b.weight");
+				const TensorView *vb = store.find_tensor(pfx + "attn_v_b.weight");
+				if (!kb || !vb)
+					continue;
+				stored = kb->total_nbytes() + vb->total_nbytes();
+			}
+			per_layer[l] = per_layer[l] - std::min(per_layer[l], stored) + dense;
+		}
+	}
 	return per_layer;
 }
 
@@ -147,6 +176,36 @@ uint32_t effective_batch_slots(const EngineOptions &opts)
 		       : std::clamp(opts.max_batch_size, 1u, kMaxBatchSlots);
 }
 
+/*
+ * Elements of one cached K row: the compressed [c_kv | k_pe] latent of an MLA model (the row of its single
+ * "KV head"), otherwise one KV head's head_dim.
+ */
+uint32_t kv_cache_row_elems(const ModelConfig &cfg)
+{
+	return cfg.is_deepseek_mla() ? static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla)) : cfg.head_dim;
+}
+
+/*
+ * Bytes one cached token occupies in one attention layer's paged pool: the K and V rows of every KV head or,
+ * for MLA, the single compressed latent row. An MLA pool has no V plane, so the V cache type never counts.
+ */
+uint64_t kv_pool_token_bytes(const ModelConfig &cfg, const EngineOptions &opts)
+{
+	if (cfg.is_deepseek_mla())
+		return kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg));
+	return static_cast<uint64_t>(cfg.n_kv_heads) *
+	       (kv_row_bytes(opts.kv_type_k, cfg.head_dim) + kv_row_bytes(opts.kv_type_v, cfg.head_dim));
+}
+
+/* The requested K / V cache types can store the model's cached rows (MLA caches K only). */
+bool kv_types_fit_model(const ModelConfig &cfg, const EngineOptions &opts)
+{
+	if (cfg.is_deepseek_mla())
+		return kv_type_valid_for_head_dim(opts.kv_type_k, kv_cache_row_elems(cfg));
+	return kv_type_valid_for_head_dim(opts.kv_type_k, cfg.head_dim) &&
+	       kv_type_valid_for_head_dim(opts.kv_type_v, cfg.head_dim);
+}
+
 uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 					 uint32_t layer,
 					 uint32_t ctx_len,
@@ -188,17 +247,14 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 
 	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
 		if (include_paged_kv) {
-			/* Paged + quantized K + V block pool */
+			/* Paged + quantized K + V block pool (MLA: one compressed latent row per token, K plane only) */
 			uint64_t num_blocks = KvBlockPool::default_pool_blocks(
 				static_cast<uint32_t>(slots), ctx_len, opts.kv_pool_tokens);
 			if (num_blocks == 0u) {
 				const uint64_t per_slot_blks = KvBlockPool::blocks_for_tokens(ctx_len);
 				num_blocks = std::max<uint64_t>(1ull, slots * per_slot_blks);
 			}
-			const uint64_t k_rb = kv_row_bytes(opts.kv_type_k, cfg.head_dim);
-			const uint64_t v_rb = kv_row_bytes(opts.kv_type_v, cfg.head_dim);
-			bytes += num_blocks * static_cast<uint64_t>(cfg.n_kv_heads) *
-				 static_cast<uint64_t>(kKvBlockSize) * (k_rb + v_rb);
+			bytes += num_blocks * static_cast<uint64_t>(kKvBlockSize) * kv_pool_token_bytes(cfg, opts);
 		}
 		const uint32_t kpool = cfg.qsa_compress_ratio(layer);
 		if (kpool > 0u && cfg.indexer_head_dim > 0u) {
@@ -229,6 +285,42 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * ple_bytes;
 	}
 
+	return bytes;
+}
+
+/*
+ * R9700 MLA attention scratch (FP32, engine/backend_hip.cpp): the projected query and per-head output rows of
+ * one prefill chunk, the q_a / kv_a intermediates, the absorbed query and latent output of an absorbed
+ * attention launch, kv_lora_rank-wide Split-K partials, and on the matrix-core paths the bounded per-head
+ * k_nope | v working set of decompressed prefill.
+ */
+uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, const EngineOptions &opts, uint64_t cap)
+{
+	/* Tokens one absorbed launch covers: a decode batch, or a call below the decompressed-prefill threshold. */
+	constexpr uint64_t kAbsMaxItems     = std::max<uint64_t>(kMlaDecompressMinTokens - 1u, kMaxBatchSlots);
+	constexpr uint64_t kPrefillScratch  = 192ull << 20; /* HipBackend::kMlaPrefillScratchBytes */
+	constexpr uint64_t kSplitKTargetWg  = 128ull;       /* HipBackend::kHipSplitKTargetWg */
+	constexpr uint64_t kMaxSplitK       = 32ull;
+
+	const MlaParams &mp = cfg.mla;
+	const uint64_t H   = cfg.n_heads;
+	const uint64_t dq  = mp.qk_head_dim();
+	const uint64_t dv  = mp.v_head_dim;
+	const uint64_t kvl = mp.kv_lora_rank;
+	/* Largest Split-K count a decode launch can pick: none once one item fills the grid. */
+	const uint64_t splits = (H == 0u || H >= kSplitKTargetWg)
+					? 1ull
+					: std::clamp<uint64_t>((kSplitKTargetWg + H - 1ull) / H, 2ull, kMaxSplitK);
+
+	uint64_t floats = cap * H * (dq + dv);                       /* q, per-head attention output */
+	floats += cap * mp.kv_row_elems();                           /* raw kv_a projection */
+	floats += 2ull * kAbsMaxItems * H * kvl;                     /* absorbed queries, latent outputs */
+	floats += kAbsMaxItems * H * splits * (kvl + 2ull);          /* Split-K partials: row + (m, l) */
+	if (mp.q_lora_rank > 0u)
+		floats += 2ull * cap * mp.q_lora_rank;               /* q_a and its RMS-normed copy */
+	uint64_t bytes = floats * sizeof(float);
+	if (opts.matmul_path != MatmulPath::Scalar)
+		bytes += kPrefillScratch + cap * H * 2ull * sizeof(float);
 	return bytes;
 }
 
@@ -272,16 +364,20 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		/* token_ids, hidden, optional h_nextn */
 		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
 
-		const uint64_t q_dim = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
-		const uint64_t kv_dim = static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim;
-		bytes += cap * (4ull * q_dim + 2ull * kv_dim) * sizeof(float);
+		if (cfg.is_deepseek_mla()) {
+			bytes += estimate_mla_attention_scratch_bytes(cfg, opts, cap);
+		} else {
+			const uint64_t q_dim = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
+			const uint64_t kv_dim = static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim;
+			bytes += cap * (4ull * q_dim + 2ull * kv_dim) * sizeof(float);
 
-		if (has_full_attention_layers(cfg)) {
-			/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
-			const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
-			constexpr uint64_t kMaxSplitK = 32ull;
-			bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxSplitK *
-				 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
+			if (has_full_attention_layers(cfg)) {
+				/* Split-K FlashDecoding scratch (splitk_o_buf_ + splitk_ml_buf_) */
+				const uint64_t n_slots = static_cast<uint64_t>(effective_batch_slots(opts));
+				constexpr uint64_t kMaxSplitK = 32ull;
+				bytes += n_slots * static_cast<uint64_t>(cfg.n_heads) * kMaxSplitK *
+					 (static_cast<uint64_t>(cfg.head_dim) + 2ull) * sizeof(float);
+			}
 		}
 
 		if (has_linear_layers(cfg)) {
@@ -295,7 +391,8 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 								      cfg.ssm_key_dim, cfg.ssm_val_dim);
 			}
 		}
-		if (!cfg.is_moe() && cfg.d_ff > 0u)
+		/* Dense FFN scratch: every layer of a dense model, the leading dense layers of a DeepSeek-style MoE. */
+		if ((!cfg.is_moe() || cfg.first_k_dense_replace > 0u) && cfg.d_ff > 0u)
 			bytes += 2ull * cap * cfg.d_ff * sizeof(float);
 		if (cfg.has_mhc()) {
 			const uint64_t lr = std::max<uint32_t>(1u, cfg.hc_low_rank);
@@ -367,7 +464,7 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 		if (n_hip_full > 0u) {
 			const uint32_t hist_slots = (opts.mode == ExecMode::Speculative)
 						    ? (opts.draft_tokens + 1u) : 0u;
-			const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
+			const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
 			uint64_t fixed_bytes = estimate_scratch_vram_bytes(
 				cfg, opts, /*experts_only=*/false, hip_has_head, ctx_len);
 			if (hip_has_embed) {
@@ -394,10 +491,8 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 			}
 			fixed_bytes += owned_layer_w;
 
-			const uint64_t k_rb = kv_row_bytes(opts.kv_type_k, cfg.head_dim);
-			const uint64_t v_rb = kv_row_bytes(opts.kv_type_v, cfg.head_dim);
-			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(cfg.n_kv_heads) *
-							 static_cast<uint64_t>(kKvBlockSize) * (k_rb + v_rb);
+			const uint64_t per_block_bytes = n_hip_full * static_cast<uint64_t>(kKvBlockSize) *
+							 kv_pool_token_bytes(cfg, opts);
 			const double budget_bytes = resolve_hip_budget_bytes(opts);
 			const uint64_t floor_tokens = std::max<uint64_t>(
 				static_cast<uint64_t>(ctx_len), slots * 256ull);
@@ -493,7 +588,7 @@ uint32_t resolve_split_layer(const ModelStore &store,
 				    ? (opts.draft_tokens + 1u) : 0u;
 	const uint32_t max_split  = cfg.n_layers - 1u;
 
-	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
+	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
 	std::vector<uint64_t> per_layer_total(cfg.n_layers, 0u);
 	uint64_t all_layers_bytes = 0u;
 	for (uint32_t l = 0; l < cfg.n_layers; l++) {
@@ -606,7 +701,7 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 					trunk_fixed += emb->total_nbytes();
 				trunk_fixed += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
 
-				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg.n_layers);
+				const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg);
 				const uint32_t n_slots = effective_batch_slots(opts);
 				uint64_t all_layer_w = 0u;
 				for (uint32_t l = 0; l < cfg.n_layers; l++) {
@@ -941,9 +1036,11 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	effective_slots_     = effective_batch_slots(opts_);
 	opts_.max_batch_size = effective_slots_;
 
-	if (!kv_type_valid_for_head_dim(opts_.kv_type_k, cfg_.head_dim) ||
-	    !kv_type_valid_for_head_dim(opts_.kv_type_v, cfg_.head_dim)) {
-		set_err(err, "quantized KV cache (q8_0/q4_0) requires head_dim % 32 == 0");
+	if (!kv_types_fit_model(cfg_, opts_)) {
+		set_err(err, cfg_.is_deepseek_mla()
+				     ? "quantized KV cache (q8_0/q4_0) requires the compressed MLA row "
+				       "(kv_lora_rank + qk_rope_head_dim) to be a multiple of 32 elements"
+				     : "quantized KV cache (q8_0/q4_0) requires head_dim % 32 == 0");
 		shutdown();
 		return -EINVAL;
 	}
@@ -1347,7 +1444,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
 		const KvPoolConfig target_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						 opts_.kv_type_k, opts_.kv_type_v};
-		const bool draft_quant_ok = (draft_cfg_.head_dim > 0u && (draft_cfg_.head_dim % 32u) == 0u);
+		const bool draft_quant_ok = kv_type_valid_for_head_dim(KvCacheType::Q8_0, kv_cache_row_elems(draft_cfg_));
 		const KvPoolConfig draft_kv_cfg{opts_.context_len, 1u, opts_.context_len,
 						draft_quant_ok ? opts_.kv_type_k : KvCacheType::F16,
 						draft_quant_ok ? opts_.kv_type_v : KvCacheType::F16};
