@@ -5,7 +5,6 @@
  * SIGINT/SIGTERM self-pipe shutdown for llama-swap and launchd.
  */
 #include "cli_options.h"
-#include "hip_graph_cache.h"
 #include "server.h"
 
 #include <cerrno>
@@ -167,8 +166,6 @@ int main(int argc, char **argv)
 				std::fprintf(stderr, "Error: invalid --default-enable-thinking\n");
 				return 2;
 			}
-		} else if (a == "--no-hip-graph") {
-			sopts.engine.enable_hip_graph = false;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", a.c_str());
 			return 2;
@@ -176,7 +173,6 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(sopts.engine, cli_state);
-	hip_graph_apply_option(sopts.engine.enable_hip_graph);
 
 	if (sopts.engine.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model is required\n");

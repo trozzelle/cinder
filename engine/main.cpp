@@ -7,7 +7,6 @@
  */
 
 #include "cli_options.h"
-#include "hip_graph_cache.h"
 #include "scheduler.h"
 
 #include <algorithm>
@@ -164,8 +163,6 @@ int main(int argc, char **argv)
 			}
 		} else if (arg == "--dump-logits") {
 			opts.dump_logits = true;
-		} else if (arg == "--no-hip-graph") {
-			opts.enable_hip_graph = false;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -174,7 +171,6 @@ int main(int argc, char **argv)
 	}
 
 	cli::finalize_engine_options(opts, cli_state);
-	hip_graph_apply_option(opts.enable_hip_graph);
 
 	if (opts.model_path.empty()) {
 		std::fprintf(stderr, "Error: --model <path> is required\n");

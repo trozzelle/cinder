@@ -624,7 +624,7 @@ public:
 			d_step_args_ = alloc_zero_dev(kDecodeStepArgsBufferBytes);
 			if (d_step_args_) {
 				graph_cache_.init(hip_->graph);
-				graph_enabled_ = true;
+				graph_ready_ = true;
 			}
 		}
 
@@ -650,6 +650,20 @@ public:
 	MatmulPath active_matmul_path() const override
 	{
 		return (matmul_path_ == MatmulPath::Auto) ? MatmulPath::Wmma : matmul_path_;
+	}
+
+	/*
+	 * HIP Graph decode capture for this backend only (EngineOptions::enable_hip_graph); CINDER_NO_HIP_GRAPH=1 when
+	 * the backend was created takes it away for good. Switching it off destroys every recorded graph and keeps
+	 * decode on the eager launches.
+	 */
+	void set_hip_graph_enabled(bool enabled) override
+	{
+		if (enabled == graph_requested_)
+			return;
+		graph_requested_ = enabled;
+		if (!enabled)
+			invalidate_graphs();
 	}
 
 	const struct cinder_metal_hip_fns *hip_alloc_fns() const override
@@ -2440,6 +2454,9 @@ private:
 	/* HIP Graph decode capture                                           */
 	/* ------------------------------------------------------------------ */
 
+	/* Decode steps may record and replay: the runtime can, and neither the engine option nor the environment says no. */
+	bool graph_enabled() const { return graph_ready_ && graph_requested_; }
+
 	/*
 	 * A single-token decode step through a layer range replays as one graph when every kernel in it is
 	 * a static launch: graphs on, paged KV (the indirect attention kernels read block tables), no
@@ -2448,7 +2465,7 @@ private:
 	 */
 	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
 	{
-		if (!graph_enabled_ || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_)
+		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_)
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
@@ -5798,7 +5815,8 @@ private:
 
 	/* HIP Graph decode capture (hip_graph_cache.h) */
 	HipGraphDecodeCache graph_cache_;
-	bool                graph_enabled_     = false;   /* API, indirect kernels and step buffer present, not disabled */
+	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
+	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
 	DecodeStepArgs      h_step_args_{};

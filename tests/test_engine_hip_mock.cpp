@@ -7021,15 +7021,6 @@ void test_hip_graph_api_and_env(const std::string &mock_lib_path)
 	::setenv(kHipGraphDisableEnv, "true", 1);
 	CHECK(hip_graph_disabled_by_env());
 	::unsetenv(kHipGraphDisableEnv);
-
-	/* --no-hip-graph (EngineOptions::enable_hip_graph == false) exports the guard; enabled graphs never clear it. */
-	hip_graph_apply_option(true);
-	CHECK(!hip_graph_disabled_by_env());
-	hip_graph_apply_option(false);
-	CHECK(hip_graph_disabled_by_env());
-	CHECK_EQ_STR(std::getenv(kHipGraphDisableEnv), "1");
-	hip_graph_apply_option(true);
-	CHECK(hip_graph_disabled_by_env());
 }
 
 void test_hip_graph_cache(const std::string &mock_lib_path,
@@ -7926,7 +7917,7 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 			CHECK_EQ_STR(launched[i].name, eager.launches[i].name);
 	};
 
-	/* 1. CINDER_NO_HIP_GRAPH=1 (and --no-hip-graph, which exports it) keeps the eager launches and the step buffer away. */
+	/* 1. CINDER_NO_HIP_GRAPH=1 keeps the eager launches and the step buffer away. */
 	{
 		ScopedGraphEnv off("1");
 		reset_state();
@@ -8029,6 +8020,90 @@ void test_hip_graph_disabled_and_ineligible(const std::string &mock_lib_path,
 		}
 		CHECK(hip->sync() == 0);
 	}
+	CHECK_EQ(s->active_allocs, 0);
+}
+
+/*
+ * EngineOptions::enable_hip_graph reaches every HIP backend through ComputeBackend::set_hip_graph_enabled: the
+ * switch belongs to one backend, never to the process, and never goes through CINDER_NO_HIP_GRAPH.
+ */
+void test_hip_graph_per_backend_option(const std::string &mock_lib_path,
+				       const std::string &hsaco_path,
+				       mock_hip_state *(*get_state)(),
+				       void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	CHECK(register_graph_signatures(mock));
+	GraphDecodeFixture fx;
+	fx.lib   = mock_lib_path;
+	fx.hsaco = hsaco_path;
+	CHECK(fx.open());
+	mock_hip_state *s = get_state();
+	EagerReference eager;
+	CHECK(eager_reference(fx, s, reset_state, eager));
+
+	ScopedGraphEnv on(nullptr);
+	/* Decodes one token and checks it ran the ordinary eager kernels, with no capture attempt. */
+	auto expect_eager_token = [&](ComputeBackend &hip, uint32_t pos) {
+		s->launch_log_count = 0;
+		const int begins    = s->capture_begin_calls;
+		CHECK_EQ(fx.decode(hip, 0u, pos), 0);
+		CHECK_EQ(s->capture_begin_calls, begins);
+		const auto launched = host_launches(s);
+		CHECK_EQ(launched.size(), eager.launches.size());
+		for (size_t i = 0u; i < launched.size(); i++)
+			CHECK_EQ_STR(launched[i].name, eager.launches[i].name);
+	};
+
+	/* 1. A backend switched off before its first token never records, and the switch leaves the environment alone. */
+	reset_state();
+	auto off = fx.backend(64u, 1u);
+	CHECK(off != nullptr);
+	off->set_hip_graph_enabled(false);
+	CHECK(std::getenv(kHipGraphDisableEnv) == nullptr);
+	CHECK(!hip_graph_disabled_by_env());
+	expect_eager_token(*off, 0u);
+	expect_eager_token(*off, 1u);
+	CHECK_EQ(s->captures, 0);
+	CHECK_EQ(s->graph_launches, 0);
+
+	/* 2. Another backend of the same process still records and replays: the switch is per backend. */
+	auto live = fx.backend(64u, 1u);
+	CHECK(live != nullptr);
+	CHECK_EQ(fx.decode(*live, 0u, 0u), 0);
+	CHECK_EQ(s->captures, 1);
+	CHECK_EQ(s->live_graph_execs, 1);
+	CHECK_EQ(fx.decode(*live, 0u, 1u), 0);
+	CHECK_EQ(s->captures, 1);
+	CHECK_EQ(s->graph_launches, 2);
+	expect_eager_token(*off, 2u); /* the switched-off backend stays eager while the other one replays */
+	CHECK_EQ(s->captures, 1);
+	CHECK_EQ(s->graph_launches, 2);
+
+	/* 3. Switching a backend off while it holds graphs destroys them and returns it to the eager kernels. */
+	live->set_hip_graph_enabled(false);
+	CHECK_EQ(s->live_graph_execs, 0);
+	CHECK_EQ(s->live_graphs, 0);
+	CHECK_EQ(s->graph_bad_destroys, 0);
+	expect_eager_token(*live, 2u);
+	CHECK_EQ(s->captures, 1);
+
+	/* 4. Switching a backend back on records again, without touching the other backend. */
+	off->set_hip_graph_enabled(true);
+	CHECK_EQ(fx.decode(*off, 0u, 3u), 0);
+	CHECK_EQ(s->captures, 2);
+	CHECK_EQ(s->live_graph_execs, 1);
+	CHECK_EQ(fx.decode(*off, 0u, 4u), 0);
+	CHECK_EQ(s->captures, 2);
+	expect_eager_token(*live, 3u);
+	CHECK(std::getenv(kHipGraphDisableEnv) == nullptr);
+
+	live.reset();
+	off.reset();
+	CHECK_EQ(s->live_graph_execs, 0);
+	CHECK_EQ(s->live_graphs, 0);
+	CHECK_EQ(s->graph_bad_destroys, 0);
 	CHECK_EQ(s->active_allocs, 0);
 }
 
@@ -9413,6 +9488,7 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_graph_invalidation(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_eager_fallback(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_disabled_and_ineligible(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_graph_per_backend_option(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 16. Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) registry, multi-plane accounting, GEMV/WMMA & MoE */
 	test_hip_fp4_registry();

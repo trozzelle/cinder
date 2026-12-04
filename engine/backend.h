@@ -665,6 +665,13 @@ public:
 		return (path == MatmulPath::Auto || path == MatmulPath::Scalar) ? 0 : -ENOTSUP;
 	}
 	virtual MatmulPath active_matmul_path() const { return MatmulPath::Scalar; }
+
+	/*
+	 * R9700 HIP Graph decode capture on or off for this backend (EngineOptions::enable_hip_graph, applied by
+	 * DualGpuEngine to every backend it creates). On by default. Backends that cannot capture ignore it;
+	 * switching a HIP backend off destroys every graph it recorded and keeps its decode on the eager launches.
+	 */
+	virtual void set_hip_graph_enabled(bool /*enabled*/) {}
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend();

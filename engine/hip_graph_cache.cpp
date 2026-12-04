@@ -19,12 +19,6 @@ bool hip_graph_disabled_by_env()
 	return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
 
-void hip_graph_apply_option(bool enable_hip_graph)
-{
-	if (!enable_hip_graph)
-		::setenv(kHipGraphDisableEnv, "1", 1);
-}
-
 HipGraphApi load_hip_graph_api(void *dl)
 {
 	HipGraphApi api;

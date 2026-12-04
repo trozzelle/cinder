@@ -507,7 +507,7 @@ public:
 			d_step_args_ = alloc_zero(persist_pool_, kDecodeStepArgsBufferBytes);
 			if (d_step_args_) {
 				graph_cache_.init(api_.graph);
-				graph_enabled_ = true;
+				graph_ready_ = true;
 			}
 		}
 		return 0;
@@ -528,6 +528,20 @@ public:
 	MatmulPath active_matmul_path() const override
 	{
 		return (matmul_path_ == MatmulPath::Auto) ? MatmulPath::Wmma : matmul_path_;
+	}
+
+	/*
+	 * HIP Graph decode capture for this backend only (EngineOptions::enable_hip_graph); CINDER_NO_HIP_GRAPH=1 when
+	 * the backend was created takes it away for good. Switching it off destroys every recorded graph and keeps
+	 * decode on the eager launches.
+	 */
+	void set_hip_graph_enabled(bool enabled) override
+	{
+		if (enabled == graph_requested_)
+			return;
+		graph_requested_ = enabled;
+		if (!enabled)
+			invalidate_graphs();
 	}
 
 	const struct cinder_metal_hip_fns *hip_alloc_fns() const override
@@ -1574,7 +1588,7 @@ private:
 	 * A single-token decode step replays as one graph: every kernel in it is a static launch, and the
 	 * two position-dependent ones (fused Q / K / R / V commit, attention) read DecodeStepArgs.
 	 */
-	bool graph_decode_eligible(uint32_t n_tokens) const { return graph_enabled_ && n_tokens == 1u; }
+	bool graph_decode_eligible(uint32_t n_tokens) const { return graph_ready_ && graph_requested_ && n_tokens == 1u; }
 
 	/*
 	 * A depth cursor as one word (block counts stay far below 256): the start shape of a graph key and
@@ -3184,7 +3198,8 @@ private:
 
 	/* HIP Graph decode capture (hip_graph_cache.h) */
 	HipGraphDecodeCache graph_cache_;
-	bool                graph_enabled_     = false;   /* API, indirect kernels and step buffer present, not disabled */
+	bool                graph_ready_       = false;   /* runtime API, indirect kernels and step buffer present, no env veto */
+	bool                graph_requested_   = true;    /* set_hip_graph_enabled (EngineOptions::enable_hip_graph) */
 	uint32_t            graph_gen_         = 0u;      /* bumped whenever a recorded graph's frozen pointers may change */
 	void               *d_step_args_       = nullptr; /* kDecodeStepArgsBufferBytes of device memory for DecodeStepArgs */
 	DecodeStepArgs      h_step_args_{};

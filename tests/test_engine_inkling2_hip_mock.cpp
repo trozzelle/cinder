@@ -27,6 +27,7 @@
 #include "backend.h"
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
+#include "cli_options.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
 #include "inkling2_model.h"
@@ -4555,7 +4556,7 @@ void test_graph_disabled_and_missing_kernels()
 			CHECK(host[i].name == eager.launches[i].name);
 	};
 
-	/* 1. CINDER_NO_HIP_GRAPH=1 (what --no-hip-graph exports): eager kernels and no step buffer; "0" does not disable. */
+	/* 1. CINDER_NO_HIP_GRAPH=1: eager kernels and no step buffer; "0" does not disable. */
 	{
 		ScopedGraphEnv off("1");
 		g_mock.reset_state();
@@ -4626,7 +4627,10 @@ void test_graph_disabled_and_missing_kernels()
 	std::printf("  [PASS] graph off: CINDER_NO_HIP_GRAPH, missing indirect kernels, step buffer allocation failure\n");
 }
 
-/* cinder-infer / cinder-serve export --no-hip-graph (EngineOptions::enable_hip_graph == false) before the engine starts. */
+/*
+ * EngineOptions::enable_hip_graph (cinder-infer / cinder-serve --no-hip-graph) is applied to the backends of the
+ * engine it belongs to: it never goes through the process environment, so it cannot leak into another engine.
+ */
 void test_graph_scheduler_single_hip()
 {
 	ScopedGraphEnv on(nullptr);
@@ -4640,12 +4644,42 @@ void test_graph_scheduler_single_hip()
 	opts.hsaco_path         = g_env->hsaco.path;
 	opts.matmul_path        = MatmulPath::Scalar;
 	CHECK(opts.enable_hip_graph); /* graphs are on unless asked otherwise */
+
+	/* --no-hip-graph is one of the shared engine flags of both CLIs. */
+	EngineOptions off = opts;
+	{
+		cli::EngineCliState cli_state;
+		const char *argv[] = {"prog", "--no-hip-graph"};
+		int         i      = 1;
+		CHECK_EQ(cli::try_parse_engine_flag(2, const_cast<char **>(argv), i, off, cli_state), 1);
+		CHECK(!off.enable_hip_graph);
+		CHECK(opts.enable_hip_graph);
+	}
 	const std::vector<int32_t> prompt = tokens(7u);
 	std::string err;
 
-	/* Default: the decode steps of a generation run through one recorded graph. */
+	/* 1. Graphs off: nothing is captured, every token takes the eager kernels, the environment is untouched. */
 	g_mock.reset_state();
-	hip_graph_apply_option(opts.enable_hip_graph);
+	{
+		DualGpuEngine eng;
+		const int rc = eng.init(off, &err);
+		if (rc != 0)
+			std::fprintf(stderr, "  init: %s\n", err.c_str());
+		CHECK_EQ(rc, 0);
+		RunStats stats;
+		CHECK_EQ(eng.generate(prompt, 4u, stats, nullptr, &err), 0);
+		CHECK(stats.generated_tokens >= 3u);
+		CHECK_EQ(st()->capture_begin_calls, 0);
+		CHECK_EQ(st()->graph_launches, 0);
+		CHECK(!by_name(launches(), "ink2_attention").empty());
+		CHECK(by_name(launches(), "ink2_attention_ind").empty());
+	}
+	CHECK(std::getenv(kHipGraphDisableEnv) == nullptr);
+	CHECK(!hip_graph_disabled_by_env());
+	CHECK_EQ(st()->active_allocs, 0);
+
+	/* 2. The next engine of the process, left at the default, runs its decode steps through one recorded graph. */
+	g_mock.reset_state();
 	{
 		DualGpuEngine eng;
 		const int rc = eng.init(opts, &err);
@@ -4662,24 +4696,81 @@ void test_graph_scheduler_single_hip()
 	CHECK_EQ(st()->live_graph_execs, 0);
 	CHECK_EQ(st()->active_allocs, 0);
 
-	/* --no-hip-graph: nothing is captured, every token takes the eager kernels. */
+	/* 3. Engines of both settings alive at once each keep their own. */
 	g_mock.reset_state();
-	EngineOptions off = opts;
-	off.enable_hip_graph = false;
 	{
-		ScopedGraphEnv restore(nullptr);
-		hip_graph_apply_option(off.enable_hip_graph);
-		DualGpuEngine eng;
-		CHECK_EQ(eng.init(off, &err), 0);
-		RunStats stats;
-		CHECK_EQ(eng.generate(prompt, 4u, stats, nullptr, &err), 0);
-		CHECK(stats.generated_tokens >= 3u);
-		CHECK_EQ(st()->capture_begin_calls, 0);
-		CHECK_EQ(st()->graph_launches, 0);
+		DualGpuEngine eng_off;
+		DualGpuEngine eng_on;
+		CHECK_EQ(eng_off.init(off, &err), 0);
+		CHECK_EQ(eng_on.init(opts, &err), 0);
+		RunStats stats_on;
+		CHECK_EQ(eng_on.generate(prompt, 4u, stats_on, nullptr, &err), 0);
+		const int captures = st()->captures;
+		const int replays  = st()->graph_launches;
+		CHECK(captures >= 1);
+		RunStats stats_off;
+		CHECK_EQ(eng_off.generate(prompt, 4u, stats_off, nullptr, &err), 0);
+		CHECK_EQ(st()->captures, captures); /* the engine with graphs off neither recorded nor replayed */
+		CHECK_EQ(st()->graph_launches, replays);
 		CHECK(!by_name(launches(), "ink2_attention").empty());
 	}
+	CHECK_EQ(st()->live_graph_execs, 0);
 	CHECK_EQ(st()->active_allocs, 0);
-	std::printf("  [PASS] scheduler: single-hip decode replays a graph; --no-hip-graph keeps it eager\n");
+	std::printf("  [PASS] scheduler: enable_hip_graph is per engine (--no-hip-graph keeps it eager, the next engine replays)\n");
+}
+
+/* ComputeBackend::set_hip_graph_enabled on the Inkling 2 backend: per backend, destroys graphs when switched off. */
+void test_graph_per_backend_switch()
+{
+	EagerToken eager;
+	CHECK(eager_token(eager));
+
+	ScopedGraphEnv on(nullptr);
+	g_mock.reset_state();
+	auto off  = make_graph_ready(1u);
+	auto live = make_graph_ready(1u);
+	CHECK(off != nullptr && live != nullptr);
+	const mock_hip_state *s = st();
+
+	off->set_hip_graph_enabled(false);
+	CHECK(std::getenv(kHipGraphDisableEnv) == nullptr);
+	st()->launch_log_count = 0;
+	CHECK_EQ(decode_token(*off, 0u, 0u), 0);
+	CHECK_EQ(s->capture_begin_calls, 0);
+	CHECK_EQ(launches().size(), eager.launches.size());
+
+	/* Another backend of the process still records and replays. */
+	CHECK_EQ(decode_token(*live, 0u, 0u), 0);
+	CHECK_EQ(s->captures, 1);
+	CHECK_EQ(s->live_graph_execs, 1);
+	CHECK_EQ(decode_token(*live, 0u, 1u), 0);
+	CHECK_EQ(s->captures, 1);
+	CHECK_EQ(s->graph_launches, 2);
+
+	/* Switching it off destroys its graph and returns it to the eager kernels; the other one is untouched. */
+	live->set_hip_graph_enabled(false);
+	CHECK_EQ(s->live_graph_execs, 0);
+	CHECK_EQ(s->live_graphs, 0);
+	CHECK_EQ(s->graph_bad_destroys, 0);
+	st()->launch_log_count = 0;
+	const int begins = s->capture_begin_calls;
+	CHECK_EQ(decode_token(*live, 0u, 2u), 0);
+	CHECK_EQ(s->capture_begin_calls, begins);
+	CHECK_EQ(launches().size(), eager.launches.size());
+
+	/* Switching the first one on records its own graph. */
+	off->set_hip_graph_enabled(true);
+	CHECK_EQ(decode_token(*off, 0u, 1u), 0);
+	CHECK_EQ(s->captures, 2);
+	CHECK_EQ(s->live_graph_execs, 1);
+	CHECK(std::getenv(kHipGraphDisableEnv) == nullptr);
+
+	live.reset();
+	off.reset();
+	CHECK_EQ(s->live_graph_execs, 0);
+	CHECK_EQ(s->graph_bad_destroys, 0);
+	CHECK_EQ(s->active_allocs, 0);
+	std::printf("  [PASS] graph switch: set_hip_graph_enabled is per backend, off destroys graphs, on records again\n");
 }
 
 } /* namespace */
@@ -4711,7 +4802,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	g_env = &env;
-	/* The suites above the HIP Graph ones assert the eager launch structure kernel by kernel, so they run with graph
+	/* The suites before the HIP Graph ones assert the eager launch structure kernel by kernel, so they run with graph
 	 * capture off; the graph suites switch it back on for the backends they create. */
 	::setenv(kHipGraphDisableEnv, "1", 1);
 
@@ -4743,6 +4834,7 @@ int main(int argc, char **argv)
 	test_graph_eager_fallback();
 	test_graph_disabled_and_missing_kernels();
 	test_graph_scheduler_single_hip();
+	test_graph_per_backend_switch();
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_inkling2_hip_mock: %d FAILED\n", g_failures);
 		return 1;

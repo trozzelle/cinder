@@ -13,8 +13,8 @@
  * captured body may copy to or from the host, synchronize, or allocate.
  *
  * The cache never makes inference depend on graphs: when the HIP runtime does not export the graph
- * API, when graphs are disabled (--no-hip-graph / CINDER_NO_HIP_GRAPH=1), or when a capture,
- * instantiate or launch fails, the step runs through the ordinary eager launches instead.
+ * API, when graphs are disabled (EngineOptions::enable_hip_graph / --no-hip-graph, CINDER_NO_HIP_GRAPH=1), or
+ * when a capture, instantiate or launch fails, the step runs through the ordinary eager launches instead.
  */
 #ifndef CINDER_ENGINE_HIP_GRAPH_CACHE_H
 #define CINDER_ENGINE_HIP_GRAPH_CACHE_H
@@ -29,7 +29,11 @@ namespace cinder {
 /* hipStreamCaptureModeThreadLocal: the capture only sees this thread's stream operations. */
 inline constexpr int kHipStreamCaptureModeThreadLocal = 1;
 
-/* Environment guard shared by the HIP backends and the --no-hip-graph CLI flag. */
+/*
+ * Process-wide environment guard: CINDER_NO_HIP_GRAPH=1 keeps every HIP backend created afterwards eager.
+ * The per-engine switch is EngineOptions::enable_hip_graph (--no-hip-graph), applied to each backend with
+ * ComputeBackend::set_hip_graph_enabled.
+ */
 inline constexpr const char *kHipGraphDisableEnv = "CINDER_NO_HIP_GRAPH";
 
 /*
@@ -37,13 +41,6 @@ inline constexpr const char *kHipGraphDisableEnv = "CINDER_NO_HIP_GRAPH";
  * when they are created.
  */
 bool hip_graph_disabled_by_env();
-
-/*
- * Applies EngineOptions::enable_hip_graph to the process: `false` exports CINDER_NO_HIP_GRAPH=1 so
- * every HIP backend created afterwards runs eagerly; `true` leaves the environment as the caller
- * set it (an explicit CINDER_NO_HIP_GRAPH=1 still wins).
- */
-void hip_graph_apply_option(bool enable_hip_graph);
 
 /*
  * Function pointers resolved from libamdhip64.dylib (hipStreamBeginCapture, hipStreamEndCapture,
