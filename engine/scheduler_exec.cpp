@@ -146,11 +146,18 @@ struct SlotSampling {
 		size_t       end   = 0u;
 		TokenLogprob lp;
 	};
+	struct PendingScopeEvent {
+		size_t                 start = 0u;
+		size_t                 end   = 0u;
+		scope::ScopeTokenEvent ev;
+	};
 
 	SamplingPenalties                     penalties;
 	bool                                  penalties_active = false;
 	std::unordered_map<int32_t, uint32_t> gen_counts;
 	std::deque<PendingLogprob>            pending;
+	std::deque<PendingScopeEvent>         scope_pending;
+	uint32_t                              scope_token_idx = 0u;
 	size_t                                text_bytes     = 0u; /* decoded bytes of every token fed to the stop filter */
 	size_t                                released_bytes = 0u; /* bytes the stop filter has let through so far */
 };
@@ -173,6 +180,45 @@ void release_logprobs(SlotSampling &s, const TokenLogprobCallback &cb, bool incl
 	}
 }
 
+void release_scope_events(SlotSampling &s, const ScopeTokenCallback &cb, bool include_partial)
+{
+	while (!s.scope_pending.empty()) {
+		SlotSampling::PendingScopeEvent &front = s.scope_pending.front();
+		const bool visible = include_partial ? (front.start < s.released_bytes) : (front.end <= s.released_bytes);
+		if (!visible)
+			break;
+		if (cb) {
+			front.ev.index = s.scope_token_idx++;
+			cb(front.ev);
+		}
+		s.scope_pending.pop_front();
+	}
+}
+
+scope::ScopeTokenEvent build_scope_token_event(int32_t tok_id,
+					       const std::string &piece,
+					       uint32_t n_layers,
+					       const TokenLogprob *lp)
+{
+	scope::ScopeTokenEvent ev;
+	ev.token_id = tok_id;
+	ev.text     = piece;
+	ev.n_layers = n_layers;
+	if (lp) {
+		ev.prob    = std::isfinite(lp->logprob) ? std::exp(lp->logprob) : 0.0f;
+		ev.entropy = lp->entropy;
+		ev.alts.reserve(10u);
+		for (const auto &[alt_id, alt_lp] : lp->top) {
+			if (alt_id == tok_id)
+				continue;
+			if (ev.alts.size() >= 10u)
+				break;
+			ev.alts.emplace_back(alt_id, std::exp(alt_lp));
+		}
+	}
+	return ev;
+}
+
 /*
  * No stop sequence matched: whatever the filter still holds is visible text, so the logprobs of its
  * tokens are released just before the tail text that completes them.
@@ -182,6 +228,7 @@ void emit_stop_tail(StopSequenceFilter &filter, SlotSampling &samp, const BatchS
 	const std::string tail = filter.finish();
 	samp.released_bytes += tail.size();
 	release_logprobs(samp, item.on_logprob, /*include_partial=*/false);
+	release_scope_events(samp, item.on_scope_token, /*include_partial=*/false);
 	if (!tail.empty() && item.on_token)
 		item.on_token(-1, tail);
 }
@@ -195,7 +242,7 @@ void emit_stop_tail(StopSequenceFilter &filter, SlotSampling &samp, const BatchS
  */
 inline int32_t sample_request_token(float *logits, uint32_t vocab, const GenerateRequest &req,
 				    const SlotSampling &samp, const EngineOptions &opts, std::mt19937_64 &rng,
-				    TokenLogprob *lp_out)
+				    TokenLogprob *lp_out, uint32_t top_k_override = 0u)
 {
 	if (samp.penalties_active)
 		apply_sampling_penalties_and_bias(logits, vocab, samp.penalties, samp.gen_counts);
@@ -203,8 +250,10 @@ inline int32_t sample_request_token(float *logits, uint32_t vocab, const Generat
 	if (c)
 		c->mask_logits(logits, vocab);
 	const int32_t tok = sample_token(logits, vocab, opts, rng);
-	if (lp_out)
-		*lp_out = compute_token_logprob(logits, vocab, tok, req.top_logprobs);
+	if (lp_out) {
+		const uint32_t eff_top_k = std::max(req.include_logprobs ? req.top_logprobs : 0u, top_k_override);
+		*lp_out = compute_token_logprob(logits, vocab, tok, eff_top_k);
+	}
 	if (c)
 		(void)c->accept_token(tok);
 	return tok;
@@ -926,24 +975,47 @@ void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const T
 		slot.samp.gen_counts[tok_id]++;
 
 	std::string piece = eng_.tok_.decode_token(tok_id);
-	const bool is_eos    = tok_id >= 0 && eng_.tok_.is_eos(tok_id);
-	const bool report_lp = slot.item.req.include_logprobs && slot.item.on_logprob && !is_eos;
+	const bool is_eos       = tok_id >= 0 && eng_.tok_.is_eos(tok_id);
+	const bool report_lp    = slot.item.req.include_logprobs && slot.item.on_logprob && !is_eos;
+	const bool report_scope = static_cast<bool>(slot.item.on_scope_token) && !is_eos;
+
+	auto make_client_lp = [&]() -> TokenLogprob {
+		TokenLogprob trimmed = *lp;
+		if (trimmed.top.size() > slot.item.req.top_logprobs)
+			trimmed.top.resize(slot.item.req.top_logprobs);
+		return trimmed;
+	};
+
 	if (slot.stop_filter.active()) {
 		if (is_eos)
 			return;
-		if (report_lp) {
+		if (report_lp || report_scope) {
 			SlotSampling &s = slot.samp;
-			if (lp)
-				s.pending.push_back({s.text_bytes, s.text_bytes + piece.size(), *lp});
-			s.text_bytes += piece.size();
+			const size_t t_start = s.text_bytes;
+			const size_t t_end   = s.text_bytes + piece.size();
+			if (report_lp && lp)
+				s.pending.push_back({t_start, t_end, make_client_lp()});
+			if (report_scope)
+				s.scope_pending.push_back(
+					{t_start, t_end, build_scope_token_event(tok_id, piece, eng_.cfg_.n_layers, lp)});
+			s.text_bytes = t_end;
 		}
 		std::string safe = slot.stop_filter.feed(piece);
-		if (report_lp) {
+		if (report_lp || report_scope) {
 			slot.samp.released_bytes += safe.size();
-			release_logprobs(slot.samp, slot.item.on_logprob, /*include_partial=*/false);
+			if (report_lp)
+				release_logprobs(slot.samp, slot.item.on_logprob, /*include_partial=*/false);
+			if (report_scope)
+				release_scope_events(slot.samp, slot.item.on_scope_token, /*include_partial=*/false);
 			if (slot.stop_filter.stopped()) {
-				release_logprobs(slot.samp, slot.item.on_logprob, /*include_partial=*/true);
-				slot.samp.pending.clear();
+				if (report_lp) {
+					release_logprobs(slot.samp, slot.item.on_logprob, /*include_partial=*/true);
+					slot.samp.pending.clear();
+				}
+				if (report_scope) {
+					release_scope_events(slot.samp, slot.item.on_scope_token, /*include_partial=*/true);
+					slot.samp.scope_pending.clear();
+				}
 			}
 		}
 		if (!safe.empty() && slot.item.on_token)
@@ -954,7 +1026,12 @@ void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const T
 		}
 	} else {
 		if (report_lp && lp)
-			slot.item.on_logprob(tok_id, *lp);
+			slot.item.on_logprob(tok_id, make_client_lp());
+		if (report_scope) {
+			scope::ScopeTokenEvent ev = build_scope_token_event(tok_id, piece, eng_.cfg_.n_layers, lp);
+			ev.index = slot.samp.scope_token_idx++;
+			slot.item.on_scope_token(ev);
+		}
 		if (slot.item.on_token)
 			slot.item.on_token(tok_id, piece);
 	}
@@ -967,6 +1044,7 @@ void DualGpuEngine::ExecState::save_slot_checkpoint(SlotCtx &slot,
 {
 	if (eng_.opts_.mode == ExecMode::PrefillDecode ||
 	    !eng_.prefix_cache_ || !eng_.prefix_cache_->enabled() ||
+	    (slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache()) ||
 	    seq_n == 0u || seq_n >= eng_.opts_.context_len || slot.processed.size() < seq_n)
 		return;
 
@@ -1137,6 +1215,10 @@ void DualGpuEngine::ExecState::commit_slot_kv_blocks(uint32_t slot_id,
 {
 	if (!tokens || n_tokens == 0u || eng_.opts_.mode == ExecMode::PrefillDecode)
 		return;
+	if (slot_id < slots_.size() && slots_[slot_id] &&
+	    slots_[slot_id]->item.req.scope_plan &&
+	    slots_[slot_id]->item.req.scope_plan->isolates_prefix_cache())
+		return;
 	if (eng_.primary_ && eng_.primary_->bind_thread() == 0)
 		(void)eng_.primary_->commit_full_kv_blocks(slot_id, tokens, pos_start, n_tokens);
 	if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
@@ -1151,6 +1233,8 @@ void DualGpuEngine::ExecState::commit_slot_kv_blocks(uint32_t slot_id,
 uint32_t DualGpuEngine::ExecState::try_restore_slot_prefix(SlotCtx &slot, bool solo_spec, bool record_miss)
 {
 	if (eng_.opts_.mode == ExecMode::PrefillDecode)
+		return 0u;
+	if (slot.item.req.scope_plan && slot.item.req.scope_plan->isolates_prefix_cache())
 		return 0u;
 
 	const auto &prompt_ids = slot.item.req.prompt_ids;
@@ -1513,8 +1597,10 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 					      ? std::max(restore_blks, prompt_blks)
 					      : restore_blks;
 	const uint32_t full_limit   = pre.pos & ~(kKvBlockSize - 1u);
+	const bool isolate_kv       = pre.item.req.scope_plan &&
+				      pre.item.req.scope_plan->isolates_prefix_cache();
 	uint32_t shared_blks = 0u;
-	if (full_limit > 0u && pre.processed.size() >= full_limit)
+	if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit)
 		shared_blks = count_shared_prefix_blocks(pre.processed.data(), full_limit);
 	const uint32_t unshared_target = (target_blks > shared_blks) ? (target_blks - shared_blks) : 0u;
 	const uint32_t need_blks       = unshared_target + kDecodeHeadroomBlocks;
@@ -1541,7 +1627,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	if (pre.pos > 0u) {
 		uint32_t pinned_pri = 0u;
 		uint32_t pinned_sec = 0u;
-		if (full_limit > 0u && pre.processed.size() >= full_limit) {
+		if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit) {
 			if (pri_has_kv && eng_.primary_->bind_thread() == 0)
 				(void)eng_.primary_->match_and_pin_prefix_blocks(
 					free_sid, pre.processed.data(), full_limit, pinned_pri);
@@ -1599,7 +1685,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 			return true;
 		}
 
-		if (full_limit > 0u && pre.processed.size() >= full_limit) {
+		if (!isolate_kv && full_limit > 0u && pre.processed.size() >= full_limit) {
 			if (pri_has_kv && full_limit > pinned_pri && eng_.primary_->bind_thread() == 0)
 				(void)eng_.primary_->commit_full_kv_blocks(
 					free_sid, pre.processed.data(), pinned_pri, full_limit - pinned_pri);
@@ -1692,8 +1778,11 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 				    !is_req_cancelled(front_req) &&
 				    !cancel_all_flag_.load(std::memory_order_acquire) &&
 				    prior_active > 0u) {
+					const bool isolate_kv =
+						front_req.scope_plan &&
+						front_req.scope_plan->isolates_prefix_cache();
 					uint32_t shared_blks = 0u;
-					if (!is_hybrid && prompt_len > kKvBlockSize) {
+					if (!is_hybrid && !isolate_kv && prompt_len > kKvBlockSize) {
 						shared_blks = count_shared_prefix_blocks(
 							front_req.prompt_ids.data(), prompt_len - 1u);
 					}
@@ -1763,8 +1852,10 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 				item.on_done(-EINVAL, err_stats, samp_err);
 			continue;
 		}
-		/* Penalties, bias and logprobs are exact only on the row a token is sampled from: no solo speculation. */
-		const bool needs_exact_decode = !pen.empty() || item.req.include_logprobs;
+		/* Penalties, bias, logprobs and scope tracing are exact only on the row a token is sampled from: no solo speculation. */
+		const bool scope_active = (item.req.scope_plan && item.req.scope_plan->active()) ||
+					  static_cast<bool>(item.on_scope_token);
+		const bool needs_exact_decode = !pen.empty() || item.req.include_logprobs || scope_active;
 
 		/*
 		 * Option 2 Hybrid Speculative Auto-Switch:
@@ -2929,6 +3020,8 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			      prompt_ids.begin() + p + n);
 	slot.prompt_pos += n;
 	slot.pos        += n;
+	if (slot.item.on_scope_prefill)
+		slot.item.on_scope_prefill(slot.pos);
 
 	/* Seal all completed 16-token blocks for immediate in-VRAM CoW prefix sharing */
 	commit_slot_kv_blocks(slot.id, slot.processed.data(), p, n,
@@ -2956,10 +3049,16 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 
 	eng_.refresh_kv_pool_stats();
 	TokenLogprob first_lp;
-	const bool first_wants_lp = slot.item.req.include_logprobs && slot.item.on_logprob;
+	const bool first_wants_lp    = slot.item.req.include_logprobs && slot.item.on_logprob;
+	const bool first_wants_scope = static_cast<bool>(slot.item.on_scope_token) &&
+				       slot.item.req.scope_plan &&
+				       ((slot.item.req.scope_plan->flags & scope::kScopeCaptureTokenStats) != 0u);
+	const bool first_need_lp     = first_wants_lp || first_wants_scope;
 	const int32_t first_tok = sample_request_token(batch_logits_.data(), V, slot.item.req, slot.samp,
-						       slot.eff_opts, slot.rng, first_wants_lp ? &first_lp : nullptr);
-	emit_token(slot, first_tok, first_wants_lp ? &first_lp : nullptr);
+						       slot.eff_opts, slot.rng,
+						       first_need_lp ? &first_lp : nullptr,
+						       first_wants_scope ? 11u : 0u);
+	emit_token(slot, first_tok, first_need_lp ? &first_lp : nullptr);
 	slot.cur_tok = first_tok;
 
 	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
@@ -3469,10 +3568,15 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 			slot.stats.last_logits.assign(row, row + V);
 
 		TokenLogprob next_lp;
-		const bool wants_lp = slot.item.req.include_logprobs && slot.item.on_logprob;
+		const bool wants_lp    = slot.item.req.include_logprobs && slot.item.on_logprob;
+		const bool wants_scope = static_cast<bool>(slot.item.on_scope_token) &&
+					 slot.item.req.scope_plan &&
+					 ((slot.item.req.scope_plan->flags & scope::kScopeCaptureTokenStats) != 0u);
+		const bool need_lp     = wants_lp || wants_scope;
 		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.samp, slot.eff_opts, slot.rng,
-							      wants_lp ? &next_lp : nullptr);
-		emit_token(slot, next_tok, wants_lp ? &next_lp : nullptr);
+							      need_lp ? &next_lp : nullptr,
+							      wants_scope ? 11u : 0u);
+		emit_token(slot, next_tok, need_lp ? &next_lp : nullptr);
 		slot.cur_tok = next_tok;
 
 		if (should_stop_slot(slot, next_tok, /*check_context=*/true)) {

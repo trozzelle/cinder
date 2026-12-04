@@ -17,6 +17,7 @@
 #include "model_store.h"
 #include "token_constraint.h"
 #include "tokenizer.h"
+#include "scope_types.h"
 
 #include <atomic>
 #include <cstdint>
@@ -152,6 +153,7 @@ struct EngineOptions {
 struct TokenLogprob {
 	int32_t token_id = -1;
 	float   logprob  = 0.0f;
+	float   entropy  = 0.0f; /* Shannon entropy H = -sum(p * ln(p)) in nats over finite logits */
 	std::vector<std::pair<int32_t, float>> top; /* sorted desc, size <= top_logprobs */
 };
 
@@ -192,6 +194,9 @@ struct GenerateRequest {
 	 * requests never take the solo speculative path.
 	 */
 	std::shared_ptr<TokenConstraint> constraint;
+
+	/* Optional per-request interpretability capture / intervention plan (null = inactive fast path). */
+	std::shared_ptr<const scope::ScopePlan> scope_plan;
 };
 
 struct RunStats {
@@ -256,6 +261,10 @@ using TokenCallback = std::function<void(int32_t token_id, const std::string &pi
  */
 using TokenLogprobCallback = std::function<void(int32_t token_id, const TokenLogprob &lp)>;
 
+/* Optional per-request interpretability observers (active when req.scope_plan is active). */
+using ScopePrefillCallback = std::function<void(uint32_t tokens_read)>;
+using ScopeTokenCallback   = std::function<void(const scope::ScopeTokenEvent &ev)>;
+
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
@@ -265,9 +274,11 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 			     const EngineOptions &opts);
 
 struct BatchSubmitItem {
-	GenerateRequest req;
-	TokenCallback   on_token;
-	TokenLogprobCallback on_logprob; /* optional; only called when req.include_logprobs */
+	GenerateRequest      req;
+	TokenCallback        on_token;
+	TokenLogprobCallback on_logprob;       /* optional; only called when req.include_logprobs */
+	ScopePrefillCallback on_scope_prefill; /* optional; prefill progress for scope observers */
+	ScopeTokenCallback   on_scope_token;   /* optional; per-token telemetry for scope observers */
 	std::function<void(int rc, const RunStats &stats, const std::string &err)> on_done;
 };
 
