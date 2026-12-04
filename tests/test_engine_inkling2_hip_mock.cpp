@@ -19,8 +19,9 @@
  *   5. visit-aware layer-split (Inkling2BoundaryState transport, exact boundary-shape validation)
  *      and expert-split (4-stage split MoE, experts_only slices) primitives,
  *   6. -ENOTSUP / -EINVAL contract of every unsupported format, range, slice and size,
- *   7. NVFP4, SiTU gate-up and grouped SiTU gate-up dispatch in the GGML HIP registry (kernel
- *      selection, geometry, argument order, per-layer veto, -ENOTSUP for formats without a handler),
+ *   7. NVFP4 and K-/I-quant (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ4_XS) dispatch, SiTU gate-up and grouped SiTU
+ *      gate-up dispatch in the GGML HIP registry (kernel selection, geometry, argument order, per-layer
+ *      veto, -ENOTSUP for formats without a handler),
  *   8. scheduler wiring: single-hip on an Inkling 2 model runs the Inkling 2 HIP backend.
  */
 
@@ -173,8 +174,8 @@ const KernelSig kSupportSigs[] = {
 	{"add_residual",                "ppu"},
 };
 
-const char *const kGgmlTags[12] = {"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1",
-				   "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "nvfp4"};
+const char *const kGgmlTags[17] = {"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k",
+				   "q6_k", "iq4_nl", "nvfp4", "q2_k", "q3_k", "iq3_xxs", "iq3_s", "iq4_xs"};
 
 std::map<std::string, std::string> g_sig_of; /* kernel name -> signature, for launch-shape comparisons */
 
@@ -3568,18 +3569,20 @@ uint32_t f32_bits(float v)
 
 void *fake(uintptr_t v) { return reinterpret_cast<void *>(v); }
 
-constexpr uint32_t kRegD = 256u; /* model width of the registry fixtures: one Q4_K..Q6_K super-block */
+constexpr uint32_t kRegD = 256u; /* model width of the registry fixtures: one K-/I-quant super-block */
 
 struct GgmlRow {
 	GgmlType    type;
 	const char *tag;
 	uint32_t    row_bytes; /* bytes of one weight row with K = kRegD */
 };
-constexpr GgmlRow kGgmlRows[12] = {
+constexpr GgmlRow kGgmlRows[17] = {
 	{GgmlType::F32, "f32", 1024},   {GgmlType::F16, "f16", 512},     {GgmlType::BF16, "bf16", 512},
 	{GgmlType::Q4_0, "q4_0", 144},  {GgmlType::Q5_0, "q5_0", 176},   {GgmlType::Q5_1, "q5_1", 192},
 	{GgmlType::Q8_0, "q8_0", 272},  {GgmlType::Q4_K, "q4_k", 144},   {GgmlType::Q5_K, "q5_k", 176},
 	{GgmlType::Q6_K, "q6_k", 210},  {GgmlType::IQ4_NL, "iq4_nl", 144}, {GgmlType::NVFP4, "nvfp4", 144},
+	{GgmlType::Q2_K, "q2_k", 84},   {GgmlType::Q3_K, "q3_k", 110},   {GgmlType::IQ3_XXS, "iq3_xxs", 98},
+	{GgmlType::IQ3_S, "iq3_s", 110}, {GgmlType::IQ4_XS, "iq4_xs", 136},
 };
 
 HipExpertWeight ggml_experts(GgmlType type, uint32_t K, uint32_t R, uint32_t row_bytes, uint32_t n_exp)
@@ -3666,6 +3669,30 @@ void test_nvfp4_and_situ_registry()
 	CHECK(cap.launches.back().name == "embed_lookup");
 	CHECK_EQ(cap.launches.back().a[6], 40u);
 	CHECK_EQ(cap.launches.back().a[7], 7u);
+
+	/* K-/I-quant rows decode through embed_lookup under their upstream GGUF type id, the id the kernel switches on. */
+	struct SuperEmbed {
+		GgmlType type;
+		uint32_t id;
+		uint32_t block_bytes;
+	};
+	static const SuperEmbed kSuperEmbeds[] = {
+		{GgmlType::Q2_K, 10u, 84u},    {GgmlType::Q3_K, 11u, 110u}, {GgmlType::IQ3_XXS, 18u, 98u},
+		{GgmlType::IQ3_S, 21u, 110u}, {GgmlType::IQ4_XS, 23u, 136u},
+	};
+	for (const SuperEmbed &s : kSuperEmbeds) {
+		HipWeight emb    = w;
+		emb.type         = s.type;
+		emb.row_bytes[0] = 2u * s.block_bytes; /* d_model 512: two super-blocks per row */
+		cap.launches.clear();
+		CHECK_EQ(reg.launch_embed(lc, emb, nullptr, fake(0x3000u), 1u, 512u, 7), 0);
+		CHECK_EQ(cap.launches.size(), 1u);
+		CHECK(cap.launches.back().name == "embed_lookup");
+		CHECK_EQ(cap.launches.back().a[4], 512u);
+		CHECK_EQ(cap.launches.back().a[5], 2u * s.block_bytes);
+		CHECK_EQ(cap.launches.back().a[6], s.id);
+		CHECK_EQ(cap.launches.back().a[7], 7u);
+	}
 
 	/* NVFP4 experts through the existing SwiGLU / down kernels (d_model 256, d_ff 64). */
 	const uint32_t         ff64 = 64u;
