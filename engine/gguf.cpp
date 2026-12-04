@@ -406,10 +406,15 @@ GgmlType decode_ggml_type(uint32_t raw)
 	case 6:  return GgmlType::Q5_0;
 	case 7:  return GgmlType::Q5_1;
 	case 8:  return GgmlType::Q8_0;
+	case 10: return GgmlType::Q2_K;
+	case 11: return GgmlType::Q3_K;
 	case 12: return GgmlType::Q4_K;
 	case 13: return GgmlType::Q5_K;
 	case 14: return GgmlType::Q6_K;
+	case 18: return GgmlType::IQ3_XXS;
 	case 20: return GgmlType::IQ4_NL;
+	case 21: return GgmlType::IQ3_S;
+	case 23: return GgmlType::IQ4_XS;
 	case 30: return GgmlType::BF16;
 	case 40: return GgmlType::NVFP4;
 	default: return GgmlType::Unknown;
@@ -435,8 +440,6 @@ bool raw_ggml_row_nbytes(uint32_t raw, uint64_t ne0, size_t &out_bytes)
 		switch (raw) {
 		case 3:  bs = 32;  ts = 20;  break; /* Q4_1 */
 		case 9:  bs = 32;  ts = 36;  break; /* Q8_1 */
-		case 10: bs = 256; ts = 84;  break; /* Q2_K */
-		case 11: bs = 256; ts = 110; break; /* Q3_K */
 		case 15: bs = 256; ts = 292; break; /* Q8_K */
 		case 24: bs = 1;   ts = 1;   break; /* I8 */
 		case 25: bs = 1;   ts = 2;   break; /* I16 */

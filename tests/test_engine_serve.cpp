@@ -582,11 +582,11 @@ void create_tiny_qwen3_dir(const fs::path &dir, bool force_eos_on_second_step = 
 }
 
 /* Create a tiny Qwen3.5 + embedded Native MTP block directory */
-void create_tiny_qwen35_mtp_dir(const fs::path &dir)
+void create_tiny_qwen35_mtp_dir(const fs::path &dir, bool json_vocab = false)
 {
-	create_tiny_qwen35_dir(dir);
+	create_tiny_qwen35_dir(dir, json_vocab);
 	/* Rewrite config.json with mtp_num_hidden_layers = 1 and append mtp.* tensors */
-	const uint32_t V = 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	const uint32_t V = json_vocab ? json_vocab_size() : 48u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
 	const uint32_t SKH = 2u, SVH = 2u, SKD = 16u, SVD = 16u;
 	const uint32_t SQKV = 2u * SKH * SKD + SVH * SVD;
 	const uint32_t SINN = SVH * SVD;
@@ -2822,53 +2822,323 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
 }
 
-/* Allows every token and counts calls: shows masking runs per token and gates speculation. */
-struct CountingConstraint final : TokenConstraint {
-	uint32_t masks   = 0u;
-	uint32_t accepts = 0u;
-	void     mask_logits(float *, uint32_t) override { masks++; }
-	bool     accept_token(int32_t) override
+/* Thrown from a constraint callback to model an abrupt exit in the middle of a draft window. */
+struct InjectedWindowAbort {};
+
+/*
+ * Legal tokens alternate parity with the number of accepted tokens, so legality depends on the whole accepted
+ * history: a draft token that is never rolled back, or a token accepted twice, corrupts every later mask.
+ */
+struct ParityConstraint final : TokenConstraint {
+	std::vector<int32_t> accepted;
+	size_t               saved                = 0u;
+	uint32_t             saves                = 0u;
+	uint32_t             restores             = 0u;
+	bool                 held                 = false; /* between save_checkpoint() and restore_checkpoint() */
+	uint32_t             abort_on_held_accept = 0u;    /* n > 0: throw from the n-th accept made while held */
+	uint32_t             held_accepts         = 0u;
+
+	void mask_logits(float *logits, uint32_t vocab_size) override
 	{
-		accepts++;
+		for (uint32_t i = 0; i < vocab_size; i++) {
+			if ((i & 1u) != (accepted.size() & 1u))
+				logits[i] = -std::numeric_limits<float>::infinity();
+		}
+	}
+	bool accept_token(int32_t token_id) override
+	{
+		if (held && abort_on_held_accept != 0u && ++held_accepts == abort_on_held_accept)
+			throw InjectedWindowAbort{};
+		if ((static_cast<uint32_t>(token_id) & 1u) != (accepted.size() & 1u))
+			return false;
+		accepted.push_back(token_id);
 		return true;
+	}
+	void save_checkpoint() override
+	{
+		saved = accepted.size();
+		saves++;
+		held = true;
+	}
+	void restore_checkpoint() override
+	{
+		accepted.resize(saved);
+		restores++;
+		held = false;
 	}
 };
 
-void test_constrained_requests_skip_speculation(const fs::path &tmp_root)
+/* The tiny native-MTP engine on CPU: slot 0 drafts three tokens per round. */
+EngineOptions constrained_mtp_options(const fs::path &mtp_dir)
 {
-	fs::path mtp_dir = tmp_root / "q35_mtp_constrained";
-	create_tiny_qwen35_mtp_dir(mtp_dir);
 	EngineOptions opts;
 	opts.model_path    = mtp_dir.string();
 	opts.mode          = ExecMode::Speculative;
 	opts.draft_mode    = DraftMode::Mtp;
 	opts.target_gpu    = GpuChoice::Cpu;
 	opts.draft_gpu     = GpuChoice::Cpu;
-	opts.draft_tokens  = 2u;
+	opts.draft_tokens  = 3u;
 	opts.wire_f32      = true;
 	opts.context_len   = 64u;
 	opts.prefill_chunk = 4u;
 	opts.temperature   = 0.0f;
+	return opts;
+}
+
+/* Constrained requests draft speculatively: one checkpoint per round, rolled back to exactly the emitted tokens. */
+void check_constrained_speculation_rollback(const fs::path &mtp_dir)
+{
+	const EngineOptions opts = constrained_mtp_options(mtp_dir);
+	GenerateRequest req;
+	req.prompt_ids = {1, 2, 3, 4, 5, 6};
+	req.max_tokens = 14u;
+	std::string err;
+
+	/* The same constrained request decoded one token at a time is the reference. */
+	RunStats ref;
+	{
+		EngineOptions ref_opts = opts;
+		ref_opts.mode = ExecMode::SingleCpu;
+		DualGpuEngine ref_eng;
+		CHECK(ref_eng.init(ref_opts, &err) == 0, err.c_str());
+		GenerateRequest r = req;
+		r.constraint      = std::make_shared<ParityConstraint>();
+		CHECK(ref_eng.generate(r, ref, nullptr, &err) == 0, err.c_str());
+		ref_eng.shutdown();
+	}
+	CHECK(ref.generated_ids.size() >= 4u, "reference constrained run must produce several tokens");
+
+	DualGpuEngine eng;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+	RunStats plain;
+	CHECK(eng.generate(req, plain, nullptr, &err) == 0, err.c_str());
+	CHECK(plain.spec_drafted > 0u, "unconstrained request uses MTP speculation");
+
+	GenerateRequest constrained = req;
+	auto pc                     = std::make_shared<ParityConstraint>();
+	constrained.constraint      = pc;
+	RunStats sc;
+	CHECK(eng.generate(constrained, sc, nullptr, &err) == 0, err.c_str());
+	CHECK(sc.spec_rounds > 0u && sc.spec_drafted > 0u,
+	      "constrained request must take the speculative path: rounds=" + std::to_string(sc.spec_rounds) +
+		      " drafted=" + std::to_string(sc.spec_drafted));
+	CHECK(sc.generated_ids == ref.generated_ids, "speculative constrained tokens must equal the non-speculative run");
+	for (size_t i = 0; i < sc.generated_ids.size(); i++)
+		CHECK((static_cast<uint32_t>(sc.generated_ids[i]) & 1u) == (i & 1u),
+		      "token " + std::to_string(i) + " must respect the mask (draft and verify rows are both masked)");
+	CHECK(pc->accepted == sc.generated_ids,
+	      "after every rollback the constraint must hold exactly the emitted tokens");
+	CHECK(pc->saves == sc.spec_rounds && pc->restores == pc->saves,
+	      "one checkpoint saved and restored per speculative round: saves=" + std::to_string(pc->saves) +
+		      " restores=" + std::to_string(pc->restores) + " rounds=" + std::to_string(sc.spec_rounds));
+	eng.shutdown();
+	std::printf("[PASS] constrained speculation rollback (MTP, CPU): rounds=%llu drafted=%llu accepted=%llu\n",
+		    static_cast<unsigned long long>(sc.spec_rounds), static_cast<unsigned long long>(sc.spec_drafted),
+		    static_cast<unsigned long long>(sc.spec_accepted));
+}
+
+/*
+ * An abrupt exit in the middle of a draft window must not strand the constraint advanced over unemitted drafts with its
+ * checkpoint still held. No engine option makes a draft step fail (the KV limit clamps every window and the backends
+ * only reject arguments the scheduler never builds), so the exit is injected from the constraint callback: it leaves
+ * the round between save_checkpoint() and restore_checkpoint() by the same route a failed draft step takes.
+ */
+void check_constrained_speculation_aborted_window(const fs::path &mtp_dir)
+{
+	DualGpuEngine eng;
+	std::string   err;
+	CHECK(eng.init(constrained_mtp_options(mtp_dir), &err) == 0, err.c_str());
+
+	auto pc                  = std::make_shared<ParityConstraint>();
+	pc->abort_on_held_accept = 2u; /* the second draft of the first window */
+	std::vector<int32_t> emitted;
+	bool                 done = false;
+	BatchSubmitItem      item{};
+	item.req.prompt_ids = {1, 2, 3, 4, 5, 6};
+	item.req.max_tokens = 14u;
+	item.req.constraint = pc;
+	item.on_token       = [&](int32_t id, const std::string &) { emitted.push_back(id); };
+	item.on_done        = [&](int, const RunStats &, const std::string &) { done = true; };
+	CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit the constrained request");
+
+	bool        aborted = false;
+	std::string step_err;
+	try {
+		for (int guard = 0; !done; guard++) {
+			CHECK(guard < 200, "the request neither finished nor reached a draft window");
+			(void)eng.step_batch(&step_err);
+		}
+	} catch (const InjectedWindowAbort &) {
+		aborted = true;
+	}
+	CHECK(aborted, "the first draft window must be aborted by the injected fault");
+	CHECK(pc->saves == 1u && pc->restores == 1u && !pc->held,
+	      "the aborted window must still rewind its checkpoint: saves=" + std::to_string(pc->saves) +
+		      " restores=" + std::to_string(pc->restores) + (pc->held ? " (still held)" : " (released)"));
+	CHECK(emitted.size() == 1u && pc->accepted == emitted,
+	      "the constraint must hold exactly the emitted tokens, not the drafts: accepted=" +
+		      std::to_string(pc->accepted.size()) + " emitted=" + std::to_string(emitted.size()));
+
+	/* The aborted request is torn down like any cancelled one. */
+	eng.cancel_all_batch_requests();
+	for (int guard = 0; !done; guard++) {
+		CHECK(guard < 50, "a cancel must finish the aborted request");
+		(void)eng.step_batch(&step_err);
+	}
+	CHECK(eng.batch_status().active_slots == 0u, "no slot may stay active after the cancel");
+	eng.shutdown();
+	std::printf("[PASS] constrained speculation aborted window: checkpoint rewound (saves=%u restores=%u, %zu token emitted)\n",
+		    pc->saves, pc->restores, emitted.size());
+}
+
+/* A second client arriving mid-speculation moves a grammar-constrained request to batched decode without losing its state. */
+void check_constrained_speculation_switch(const fs::path &json_dir)
+{
+	EngineOptions opts;
+	opts.model_path     = json_dir.string();
+	opts.mode           = ExecMode::Speculative;
+	opts.draft_mode     = DraftMode::Mtp;
+	opts.target_gpu     = GpuChoice::Cpu;
+	opts.draft_gpu      = GpuChoice::Cpu;
+	opts.draft_tokens   = 2u;
+	opts.wire_f32       = true;
+	opts.context_len    = 512u;
+	opts.prefill_chunk  = 8u;
+	opts.max_batch_size = 2u;
+	opts.temperature    = 0.0f;
 	DualGpuEngine eng;
 	std::string err;
 	CHECK(eng.init(opts, &err) == 0, err.c_str());
-	GenerateRequest plain;
-	plain.prompt_ids = {1, 2, 3, 4, 5, 6};
-	plain.max_tokens = 8u;
-	RunStats sp;
-	CHECK(eng.generate(plain, sp, nullptr, &err) == 0, err.c_str());
-	CHECK(sp.spec_drafted > 0u, "unconstrained request uses MTP speculation");
-	GenerateRequest constrained = plain;
-	auto cc = std::make_shared<CountingConstraint>();
-	constrained.constraint = cc;
-	RunStats sc;
-	CHECK(eng.generate(constrained, sc, nullptr, &err) == 0, err.c_str());
-	CHECK(sc.spec_drafted == 0u && !sc.generated_ids.empty(), "constrained request never drafts");
-	CHECK(cc->accepts >= sc.generated_ids.size() && cc->masks == cc->accepts,
-	      "every sampled token is masked then accepted: masks=" + std::to_string(cc->masks) +
-		      " accepts=" + std::to_string(cc->accepts) + " generated=" + std::to_string(sc.generated_ids.size()));
+	const auto trie = TokenTrie::build(eng.tokenizer());
+	JsonValue schema;
+	CHECK(json_parse(kTestSchema, schema, &err) == 0, err.c_str());
+	auto grammar = std::make_shared<Grammar>();
+	CHECK(build_json_schema_grammar(schema, *grammar, &err) == 0, err.c_str());
+
+	struct Client {
+		bool        done = false;
+		int         rc   = 0;
+		RunStats    stats;
+		std::string text;
+	};
+	Client first, second;
+	auto make_item = [&](Client &c) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = {1, 2, 3, 4, 5, 6};
+		item.req.max_tokens = 96u;
+		item.req.constraint = std::make_shared<GrammarConstraint>(grammar, trie);
+		item.on_token       = [&c, &eng](int32_t id, const std::string &piece) {
+			if (!eng.tokenizer().is_eos(id))
+				c.text += piece;
+		};
+		item.on_done = [&c](int rc, const RunStats &st, const std::string &) {
+			c.done  = true;
+			c.rc    = rc;
+			c.stats = st;
+		};
+		return item;
+	};
+
+	CHECK(eng.submit_batch_request(make_item(first)) == 0, "submit first client");
+	std::string step_err;
+	for (int guard = 0; eng.batch_status().decoding_slots == 0u && !first.done; guard++) {
+		CHECK(guard < 200, "first client never reached decode");
+		(void)eng.step_batch(&step_err);
+	}
+	for (int i = 0; i < 2; i++)
+		(void)eng.step_batch(&step_err);
+	CHECK(!first.done && eng.batch_status().spec_mode_active,
+	      "first client must still be decoding in solo speculative mode when the second arrives");
+
+	CHECK(eng.submit_batch_request(make_item(second)) == 0, "submit second client");
+	for (int guard = 0; !(first.done && second.done); guard++) {
+		CHECK(guard < 4000, "clients did not finish: " + step_err);
+		(void)eng.step_batch(&step_err);
+	}
+	CHECK(first.rc == 0 && second.rc == 0, "both clients finish cleanly: " + step_err);
+	CHECK(schema_output_ok(first.text), "first client (speculative then batched) output: " + first.text);
+	CHECK(schema_output_ok(second.text), "second client (batched) output: " + second.text);
+	CHECK(first.stats.spec_rounds >= 1u, "first client speculated before the switch");
+	CHECK(second.stats.spec_drafted == 0u, "the second client never takes the solo speculative path");
 	eng.shutdown();
-	std::printf("[PASS] constrained_requests_skip_speculation (MTP spec mode, CPU)\n");
+	std::printf("[PASS] constrained speculation switches to batched decode (first: %llu rounds, both schema-valid)\n",
+		    static_cast<unsigned long long>(first.stats.spec_rounds));
+}
+
+void test_constrained_requests_use_speculation(const fs::path &tmp_root)
+{
+	fs::path mtp_dir = tmp_root / "q35_mtp_constrained";
+	create_tiny_qwen35_mtp_dir(mtp_dir);
+	check_constrained_speculation_rollback(mtp_dir);
+	check_constrained_speculation_aborted_window(mtp_dir);
+
+	fs::path json_dir = tmp_root / "q35_mtp_json";
+	create_tiny_qwen35_mtp_dir(json_dir, /*json_vocab=*/true);
+	check_constrained_speculation_switch(json_dir);
+
+	/* Over HTTP: response_format json_schema and tool_choice required run speculatively and stay schema-valid. */
+	ServerOptions so = constrained_server_opts(json_dir, "q35-mtp");
+	so.engine.mode           = ExecMode::Speculative;
+	so.engine.draft_mode     = DraftMode::Mtp;
+	so.engine.target_gpu     = GpuChoice::Cpu;
+	so.engine.draft_gpu      = GpuChoice::Cpu;
+	so.engine.draft_tokens   = 2u;
+	so.engine.wire_f32       = true;
+	so.engine.max_batch_size = 2u;
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(so, &err) == 0, err.c_str());
+	CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port        = srv.bound_port();
+	const std::string no_think = R"("chat_template_kwargs":{"enable_thinking":false})";
+	const std::string schema_body =
+		std::string(R"({"model":"q35-mtp","messages":[{"role":"user","content":"Pick a color."}],"max_tokens":512,)") +
+		R"("temperature":0,)" + no_think +
+		R"(,"response_format":{"type":"json_schema","json_schema":{"name":"pick","strict":true,"schema":)" +
+		kTestSchema + "}}}";
+	const std::string tool_body =
+		std::string(R"({"model":"q35-mtp","messages":[{"role":"user","content":"Time?"}],)") + no_think +
+		R"(,"temperature":0,"max_tokens":96,"parallel_tool_calls":false,"tool_choice":"required",)" +
+		R"("tools":)" + kTestTools + "}";
+
+	CHECK(metric_u64(port, "cinder_serve_spec_drafted_total") == 0u, "no draft before the first request");
+	{
+		const std::string r = post_chat(port, schema_body);
+		CHECK(r.find("200 OK") != std::string::npos, "json_schema request must succeed: " + http_body(r));
+		CHECK(schema_output_ok(first_content(parse_resp_json(r))),
+		      "json_schema content must satisfy the schema: " + http_body(r));
+	}
+	const uint64_t drafted_after_schema = metric_u64(port, "cinder_serve_spec_drafted_total");
+	CHECK(drafted_after_schema > 0u, "a json_schema request must draft speculatively");
+	{
+		const std::string r = post_chat(port, tool_body);
+		CHECK(r.find("200 OK") != std::string::npos, "tool_choice required request must succeed: " + http_body(r));
+		JsonValue j          = parse_resp_json(r);
+		const JsonValue *chp = first_choice(j);
+		const JsonValue *msg = chp ? chp->find("message") : nullptr;
+		const JsonValue *tcs = msg ? msg->find("tool_calls") : nullptr;
+		CHECK(chp && chp->find("finish_reason") && chp->find("finish_reason")->as_string() == "tool_calls" && tcs &&
+			      tcs->as_array().size() == 1u && tool_call_ok(tcs->as_array()[0]),
+		      "tool_choice required call must be schema-valid: " + http_body(r));
+	}
+	CHECK(metric_u64(port, "cinder_serve_spec_drafted_total") > drafted_after_schema,
+	      "a tool_choice required request must draft speculatively");
+
+	/* Two concurrent clients: the later arrival moves the earlier request to batched decode. */
+	std::string resp_a, resp_b;
+	std::thread ta([&]() { resp_a = post_chat(port, schema_body); });
+	std::thread tb([&]() { resp_b = post_chat(port, schema_body); });
+	ta.join();
+	tb.join();
+	for (const std::string *r : {&resp_a, &resp_b}) {
+		CHECK(r->find("200 OK") != std::string::npos, "concurrent json_schema request must succeed: " + http_body(*r));
+		CHECK(schema_output_ok(first_content(parse_resp_json(*r))),
+		      "concurrent json_schema content must satisfy the schema: " + http_body(*r));
+	}
+	CHECK(metric_u64(port, "cinder_serve_constrained_requests_total") >= 4u, "all four requests were constrained");
+	srv.stop();
+	std::printf("[PASS] constrained_requests_use_speculation (MTP spec mode, CPU: rollback, aborted window, batched switch, "
+		    "json_schema + tool_choice over HTTP, 2 concurrent clients)\n");
 }
 
 } /* namespace */
@@ -2905,7 +3175,7 @@ int main(int argc, char **argv)
 	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
 	test_serve_structured_outputs(q3_json_dir);
 	test_serve_tool_calls(q3_json_dir, q35_json_dir);
-	test_constrained_requests_skip_speculation(tmp_dir);
+	test_constrained_requests_use_speculation(tmp_dir);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);

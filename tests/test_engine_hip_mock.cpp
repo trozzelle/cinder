@@ -87,18 +87,18 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 38 scalar + 36 WMMA + 12 SiTU + 12 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6 = 183 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6 = 223 symbols.
  */
-constexpr size_t kSymGgmlWmma     = 38u;
-constexpr size_t kSymGgmlSitu     = 74u;
-constexpr size_t kSymGgmlSituWmma = 86u;
-constexpr size_t kSymMlx          = 98u;
-constexpr size_t kSymMlxWmma      = 118u;
-constexpr size_t kSymFp8          = 136u;
-constexpr size_t kSymFp8Wmma      = 141u;
-constexpr size_t kSymExl3         = 147u;
-constexpr size_t kSymFp4          = 177u;
-constexpr size_t kSymTotal        = 183u;
+constexpr size_t kSymGgmlWmma     = 53u;
+constexpr size_t kSymGgmlSitu     = 104u;
+constexpr size_t kSymGgmlSituWmma = 121u;
+constexpr size_t kSymMlx          = 138u;
+constexpr size_t kSymMlxWmma      = 158u;
+constexpr size_t kSymFp8          = 176u;
+constexpr size_t kSymFp8Wmma      = 181u;
+constexpr size_t kSymExl3         = 187u;
+constexpr size_t kSymFp4          = 217u;
+constexpr size_t kSymTotal        = 223u;
 
 struct TempFile {
 	std::string path;
@@ -136,8 +136,14 @@ struct TempFile {
 };
 
 /* Minimal valid 2-layer Qwen3 GGUF builder with configurable head_dim for HipBackend tests; dense_type is the
- * GGML type of the attention / FFN projection weights (norms and embeddings stay F32). */
-void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u, GgmlType dense_type = GgmlType::F32)
+ * GGML type of the attention / FFN projection weights and embd_type that of the token embedding (norms stay F32).
+ * Block formats need d and d_ff to be whole multiples of their block (256 for the K-/I-quants). */
+void write_minimal_qwen3_gguf(const TempFile &tf,
+			      uint32_t        hd         = 16u,
+			      GgmlType        dense_type = GgmlType::F32,
+			      uint32_t        d          = 32u,
+			      uint32_t        d_ff       = 64u,
+			      GgmlType        embd_type  = GgmlType::F32)
 {
 	std::vector<uint8_t> out;
 	auto push_pod = [&](auto v) {
@@ -160,7 +166,7 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u, GgmlType de
 		push_pod(v);
 	};
 
-	const uint32_t d = 32, d_ff = 64, nh = 2, nkv = 2, vocab = 16, n_layers = 2;
+	const uint32_t nh = 2, nkv = 2, vocab = 16, n_layers = 2;
 
 	struct TSpec {
 		std::string name;
@@ -172,9 +178,10 @@ void write_minimal_qwen3_gguf(const TempFile &tf, uint32_t hd = 16u, GgmlType de
 	auto add_t = [&](const std::string &name, std::vector<uint64_t> dims, GgmlType type = GgmlType::F32) {
 		size_t n = 1;
 		for (uint64_t v : dims) n *= static_cast<size_t>(v);
-		tensors.push_back(TSpec{name, std::move(dims), n * ggml_type_size(type), type});
+		const size_t nbytes = (n / static_cast<size_t>(dims[0])) * ggml_row_nbytes(type, dims[0]);
+		tensors.push_back(TSpec{name, std::move(dims), nbytes, type});
 	};
-	add_t("token_embd.weight", {d, vocab});
+	add_t("token_embd.weight", {d, vocab}, embd_type);
 	add_t("output_norm.weight", {d});
 	for (uint32_t l = 0; l < n_layers; l++) {
 		std::string p = "blk." + std::to_string(l) + ".";
@@ -1079,7 +1086,7 @@ void test_hip_quant_registry()
 	lc.launch_kernel = capture_launch;
 
 	MockLoader fail_loader;
-	fail_loader.fail_at = 40;
+	fail_loader.fail_at = static_cast<int>(kSymGgmlWmma + 2u); /* inside the first WMMA kernels of the GGML handler */
 	CHECK(reg.load_functions(&fail_loader, mock_get_fn) == -ENOENT);
 	cap.loader = &fail_loader;
 	{
@@ -1095,21 +1102,34 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_matmul(lc, fake_ptr(0x200u), 1u, gg_w, nullptr, fake_ptr(0x300u)) == -EINVAL);
 	}
 
-	/* Full load resolves 38 + 36 + 12 + 12 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3 and 6 FP4 = 183 quant symbols */
+	/* Full load resolves 53 + 51 + 17 + 17 GGML, 20 + 18 MLX, 5 + 6 FP8, 30 EXL3 and 6 FP4 = 223 quant symbols */
 	MockLoader loader;
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
 	CHECK(loader.names[0] == "embed_lookup");
 	CHECK(loader.names[4] == "matmul_q4_0");
 	CHECK(loader.names[12] == "matmul_nvfp4");
-	CHECK(loader.names[24] == "moe_gate_up_swiglu_nvfp4");
-	CHECK(loader.names[37] == "moe_down_weighted_reduce_nvfp4");
+	/* GGML scalar block: embed, 17 matmul, 17 SwiGLU gate+up, the mixed-type generic one and 17 down kernels; the
+	 * five K-/I-quant formats follow NVFP4 in every per-type group and in the SiTU tables */
+	{
+		static const char *const kGgmlTags[17] = {"f32", "f16", "bf16", "q4_0", "q5_0", "q5_1", "q8_0", "q4_k", "q5_k",
+							  "q6_k", "iq4_nl", "nvfp4", "q2_k", "q3_k", "iq3_xxs", "iq3_s", "iq4_xs"};
+		for (size_t i = 0u; i < 17u; i++) {
+			CHECK_EQ_STR(loader.names[1u + i], std::string("matmul_") + kGgmlTags[i]);
+			CHECK_EQ_STR(loader.names[18u + i], std::string("moe_gate_up_swiglu_") + kGgmlTags[i]);
+			CHECK_EQ_STR(loader.names[36u + i], std::string("moe_down_weighted_reduce_") + kGgmlTags[i]);
+			CHECK_EQ_STR(loader.names[kSymGgmlSitu + i], std::string("moe_gate_up_situ_") + kGgmlTags[i]);
+			CHECK_EQ_STR(loader.names[kSymGgmlSituWmma + i],
+				     std::string("moe_grouped_gate_up_situ_") + kGgmlTags[i] + "_wmma");
+		}
+		CHECK(loader.names[35] == "moe_gate_up_swiglu_generic");
+	}
 	CHECK(loader.names[kSymGgmlWmma] == "matmul_f32_wmma");
-	CHECK(loader.names[kSymGgmlSitu - 1u] == "moe_grouped_down_nvfp4_wmma");
+	CHECK(loader.names[kSymGgmlSitu - 1u] == "moe_grouped_down_iq4_xs_wmma");
 	CHECK(loader.names[kSymGgmlSitu] == "moe_gate_up_situ_f32");
-	CHECK(loader.names[kSymGgmlSituWmma - 1u] == "moe_gate_up_situ_nvfp4");
+	CHECK(loader.names[kSymGgmlSituWmma - 1u] == "moe_gate_up_situ_iq4_xs");
 	CHECK(loader.names[kSymGgmlSituWmma] == "moe_grouped_gate_up_situ_f32_wmma");
-	CHECK(loader.names[kSymMlx - 1u] == "moe_grouped_gate_up_situ_nvfp4_wmma");
+	CHECK(loader.names[kSymMlx - 1u] == "moe_grouped_gate_up_situ_iq4_xs_wmma");
 	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
 	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
 	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
@@ -3376,11 +3396,13 @@ struct WmmaGgmlCase {
 	GgmlType    type;
 	const char *tag;
 };
-constexpr WmmaGgmlCase kWmmaGgmlCases[12] = {
+constexpr WmmaGgmlCase kWmmaGgmlCases[17] = {
 	{GgmlType::F32,    "f32"},   {GgmlType::F16,    "f16"},   {GgmlType::BF16,  "bf16"},
 	{GgmlType::Q4_0,   "q4_0"},  {GgmlType::Q5_0,   "q5_0"},  {GgmlType::Q5_1,  "q5_1"},
 	{GgmlType::Q8_0,   "q8_0"},  {GgmlType::Q4_K,   "q4_k"},  {GgmlType::Q5_K,  "q5_k"},
 	{GgmlType::Q6_K,   "q6_k"},  {GgmlType::IQ4_NL, "iq4_nl"}, {GgmlType::NVFP4, "nvfp4"},
+	{GgmlType::Q2_K,   "q2_k"},  {GgmlType::Q3_K,   "q3_k"},  {GgmlType::IQ3_XXS, "iq3_xxs"},
+	{GgmlType::IQ3_S,  "iq3_s"}, {GgmlType::IQ4_XS, "iq4_xs"},
 };
 
 struct WmmaMlxCase {
@@ -3799,7 +3821,7 @@ void test_hip_wmma_registry()
 		std::sort(sorted.begin(), sorted.end());
 		CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
 	}
-	for (size_t i = 0u; i < 12u; i++) {
+	for (size_t i = 0u; i < sizeof(kWmmaGgmlCases) / sizeof(kWmmaGgmlCases[0]); i++) {
 		const std::string t = kWmmaGgmlCases[i].tag;
 		CHECK_EQ_STR(loader.names[kSymGgmlWmma + 3u * i], "matmul_" + t + "_wmma");
 		CHECK_EQ_STR(loader.names[kSymGgmlWmma + 1u + 3u * i], "moe_grouped_gate_up_swiglu_" + t + "_wmma");
@@ -3857,7 +3879,7 @@ void test_hip_wmma_registry()
 		return ok && cap.launches.empty();
 	};
 
-	/* 2. A load failure at ANY of the 60 *_wmma / grouped symbols or 24 SiTU symbols rolls the whole registry back */
+	/* 2. A load failure at ANY of the 75 *_wmma / grouped symbols or 34 SiTU symbols rolls the whole registry back */
 	size_t n_wmma_slots = 0u;
 	size_t n_situ_slots = 0u;
 	for (size_t slot = 0u; slot < kSymExl3; slot++) {
@@ -3874,8 +3896,8 @@ void test_hip_wmma_registry()
 		CHECK(fl.names.size() == slot);
 		CHECK(all_unloaded(r));
 	}
-	CHECK(n_wmma_slots == 60u);
-	CHECK(n_situ_slots == 24u);
+	CHECK(n_wmma_slots == 75u);
+	CHECK(n_situ_slots == 34u);
 
 	/* reset() drops every handle and a reload restores them */
 	reg.reset();
@@ -4004,7 +4026,7 @@ void test_hip_wmma_registry()
 		}
 	}
 
-	/* 6. GGML token-grouped MoE: 11 types x (gate/up + down), fused gate+up, guards */
+	/* 6. GGML token-grouped MoE: 17 types x (gate/up + down), fused gate+up, guards */
 	{
 		const uint32_t d_model = 256u, d_ff = 256u, max_tiles = 7u;
 		void *const sorted_x = wmma_ptr(0x5000u), *const tile_map = wmma_ptr(0x6000u);
@@ -4264,7 +4286,7 @@ void test_hip_wmma_registry()
 		const HipExpertWeight uf16 = wmma_ggml_expert(GgmlType::F16, d_model, d_ff, 4u, 0x3000u);
 		CHECK(!reg.supports_grouped_moe_layer(gf32, uf16, false, dq4));
 		HipExpertWeight gunk = gq4;
-		gunk.type = static_cast<GgmlType>(10u); /* Q2_K: no pure-type kernel */
+		gunk.type = static_cast<GgmlType>(3u); /* Q4_1: no pure-type kernel */
 		CHECK(!reg.supports_grouped_moe_layer(gunk, gunk, false, dq4));
 		HipExpertWeight dnull = dq4;
 		dnull.bufs[0] = nullptr;
@@ -4347,6 +4369,188 @@ void test_hip_wmma_registry()
 						  wmma_ptr(0x9000u), 4u, 64u, 64u) == -ENOTSUP);
 		CHECK(cap.launches.empty());
 	}
+}
+
+/*
+ * K-quant / I-quant super-block formats (Q2_K, Q3_K, IQ3_XXS, IQ3_S, IQ4_XS) in the GGML HIP registry: whole
+ * 256-element block validation, embedding rows under the upstream GGUF type id, per-token SwiGLU gate+up (split,
+ * fused and every mixed-type pair through the generic kernel) and weighted down reduce, and -ENOTSUP / -EINVAL for
+ * block types without a kernel. The matrix-core routing of these types is covered with the other GGML types by
+ * test_hip_wmma_registry (kWmmaGgmlCases).
+ */
+struct SuperBlockCase {
+	GgmlType    type;
+	const char *tag;
+	uint32_t    id;          /* upstream GGUF type id: what embed_lookup and moe_gate_up_swiglu_generic switch on */
+	uint32_t    block_bytes; /* bytes of one 256-element super-block */
+};
+constexpr SuperBlockCase kSuperBlockCases[5] = {
+	{GgmlType::Q2_K,    "q2_k",    10u, 84u},  {GgmlType::Q3_K,  "q3_k",  11u, 110u}, {GgmlType::IQ3_XXS, "iq3_xxs", 18u, 98u},
+	{GgmlType::IQ3_S,   "iq3_s",   21u, 110u}, {GgmlType::IQ4_XS, "iq4_xs", 23u, 136u},
+};
+
+/* embed_lookup, moe_gate_up_swiglu_<ggml>, moe_gate_up_swiglu_generic and moe_down_weighted_reduce_<ggml> arguments */
+constexpr const char *kSigGgmlEmbed    = "ppp" "uuuu" "u";
+constexpr const char *kSigGgmlMoeGU    = "ppppp" "uuuuuuuu" "qqq";
+constexpr const char *kSigGgmlMoeGUGen = "ppppp" "uuuuuuuuuu" "qqq";
+constexpr const char *kSigGgmlMoeDown  = "ppppp" "uuuuuuu" "q";
+static_assert(std::char_traits<char>::length(kSigGgmlEmbed) == 8u &&
+	      std::char_traits<char>::length(kSigGgmlMoeGU) == 16u &&
+	      std::char_traits<char>::length(kSigGgmlMoeGUGen) == 18u &&
+	      std::char_traits<char>::length(kSigGgmlMoeDown) == 13u,
+	      "kernel ABI signatures drifted from the embed_lookup / moe_* kernel parameter lists");
+
+void test_hip_ggml_superblock_registry()
+{
+	struct MockLoader {
+		std::vector<std::string> names;
+	};
+	auto mock_get_fn = [](void *ctx, const char *name, hipFunction_t &out) -> int {
+		auto &ml = *static_cast<MockLoader *>(ctx);
+		ml.names.emplace_back(name);
+		out = reinterpret_cast<hipFunction_t>(static_cast<uintptr_t>(ml.names.size()));
+		return 0;
+	};
+
+	WmmaCapture       cap;
+	int               dummy   = 0;
+	const uint64_t    dummy_p = reinterpret_cast<uintptr_t>(&dummy);
+	HipQuantLaunchCtx lc{};
+	lc.ctx           = &cap;
+	lc.dummy_buf     = &dummy;
+	lc.launch_kernel = wmma_capture_launch;
+
+	HipQuantRegistry reg;
+	MockLoader       loader;
+	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
+	cap.names = &loader.names;
+
+	const uint32_t d_model = 512u, d_ff = 256u, n_tok = 5u, top_k = 2u, exp_start = 1u, exp_end = 3u;
+	void *const    x_ptr = wmma_ptr(0x5000u), *const ids_ptr = wmma_ptr(0x6000u), *const act_ptr = wmma_ptr(0x8000u);
+	void *const    wt_ptr = wmma_ptr(0x7000u), *const out_ptr = wmma_ptr(0x9000u);
+
+	for (const SuperBlockCase &c : kSuperBlockCases) {
+		const std::string tag = c.tag;
+		const uint32_t    row_bytes = (d_model / 256u) * c.block_bytes;
+
+		/* Bundle validation accepts whole 256-element super-blocks with a long-enough row only. */
+		WeightBundle wb{};
+		wb.format              = WeightFormat::GgmlBlock;
+		wb.ggml_type           = c.type;
+		wb.n_planes            = 1u;
+		wb.planes[0].layout    = PlaneLayout::RowMajor;
+		wb.planes[0].dtype     = PlaneDtype::RawBlock;
+		wb.planes[0].row_bytes = row_bytes;
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 8u, false), 0);
+		CHECK_EQ(reg.validate_bundle(wb, d_model - 128u, 8u, false), -EINVAL);  /* 384: not a whole number of blocks */
+		CHECK_EQ(reg.validate_bundle(wb, d_model + 256u, 8u, false), -EINVAL);  /* row_bytes too small for K */
+		wb.planes[0].expert_stride = 8ull * row_bytes;
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 8u, true), 0);
+		wb.planes[0].expert_stride = 8ull * row_bytes - 1u;
+		CHECK_EQ(reg.validate_bundle(wb, d_model, 8u, true), -EINVAL);
+
+		/* Embedding rows decode through embed_lookup with the upstream GGUF type id (decode id, then id buffer). */
+		const HipWeight emb = wmma_ggml_weight(c.type, d_model, 70u, 0x1000u);
+		CHECK_EQ(emb.row_bytes[0], row_bytes);
+		cap.sig = kSigGgmlEmbed;
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb, nullptr, out_ptr, 1u, d_model, 7) == 0);
+		CHECK(wmma_expect_launch(cap, "embed_lookup", 1u, 1u, 256u,
+					 {0x1000u, dummy_p, 0x9000u, 1u, d_model, row_bytes, c.id, 7u}));
+		cap.launches.clear();
+		CHECK(reg.launch_embed(lc, emb, ids_ptr, out_ptr, 4u, d_model, -1) == 0);
+		CHECK(wmma_expect_launch(cap, "embed_lookup", 4u, 1u, 256u,
+					 {0x1000u, 0x6000u, 0x9000u, 4u, d_model, row_bytes, c.id, 0xFFFFFFFFu}));
+
+		/* Per-token SwiGLU gate+up: split gate / up tensors, then one fused [gate; up] tensor. */
+		const HipExpertWeight g  = wmma_ggml_expert(c.type, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u  = wmma_ggml_expert(c.type, d_model, d_ff, 4u, 0x3000u);
+		const HipExpertWeight gf = wmma_ggml_expert(c.type, d_model, 2u * d_ff, 4u, 0x2000u);
+		const HipExpertWeight dn = wmma_ggml_expert(c.type, d_ff, d_model, 4u, 0x4000u);
+		cap.sig = kSigGgmlMoeGU;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids_ptr, act_ptr, n_tok, d_model, d_ff, top_k, exp_start,
+					     exp_end) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_" + tag, (d_ff + 3u) / 4u, n_tok * top_k, 128u,
+					 {0x5000u, 0x2000u, 0x3000u, 0x6000u, 0x8000u, n_tok, d_model, d_ff, top_k, exp_start,
+					  exp_end, g.row_bytes[0], u.row_bytes[0], g.expert_stride[0], u.expert_stride[0], 0u}));
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, gf, gf, true, ids_ptr, act_ptr, n_tok, d_model, d_ff, top_k, exp_start,
+					     exp_end) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_" + tag, (d_ff + 3u) / 4u, n_tok * top_k, 128u,
+					 {0x5000u, 0x2000u, 0x2000u, 0x6000u, 0x8000u, n_tok, d_model, d_ff, top_k, exp_start,
+					  exp_end, gf.row_bytes[0], gf.row_bytes[0], gf.expert_stride[0], gf.expert_stride[0],
+					  static_cast<uint64_t>(d_ff) * gf.row_bytes[0]}));
+
+		/* Per-token weighted down reduce. */
+		cap.sig = kSigGgmlMoeDown;
+		cap.launches.clear();
+		CHECK(reg.launch_moe_down(lc, act_ptr, dn, ids_ptr, wt_ptr, out_ptr, n_tok, d_model, d_ff, top_k, exp_start,
+					  exp_end) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_down_weighted_reduce_" + tag, (d_model + 3u) / 4u, n_tok, 128u,
+					 {0x8000u, 0x4000u, 0x6000u, 0x7000u, 0x9000u, n_tok, d_model, d_ff, top_k, exp_start,
+					  exp_end, dn.row_bytes[0], dn.expert_stride[0]}));
+	}
+
+	/* Mixed gate / up types run the generic kernel, which switches on the two upstream GGUF type ids. */
+	cap.sig = kSigGgmlMoeGUGen;
+	size_t n_pairs = 0u;
+	for (const SuperBlockCase &a : kSuperBlockCases) {
+		for (const SuperBlockCase &b : kSuperBlockCases) {
+			if (a.id == b.id)
+				continue;
+			const HipExpertWeight g = wmma_ggml_expert(a.type, d_model, d_ff, 4u, 0x2000u);
+			const HipExpertWeight u = wmma_ggml_expert(b.type, d_model, d_ff, 4u, 0x3000u);
+			cap.launches.clear();
+			CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids_ptr, act_ptr, n_tok, d_model, d_ff, top_k,
+						     exp_start, exp_end) == 0);
+			CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_generic", (d_ff + 3u) / 4u, n_tok * top_k, 128u,
+						 {0x5000u, 0x2000u, 0x3000u, 0x6000u, 0x8000u, n_tok, d_model, d_ff, top_k, exp_start,
+						  exp_end, a.id, b.id, g.row_bytes[0], u.row_bytes[0], g.expert_stride[0],
+						  u.expert_stride[0], 0u}));
+			n_pairs++;
+		}
+	}
+	CHECK_EQ(n_pairs, 20u);
+	{
+		/* A K-quant that predates these formats mixes with an I-quant through the same generic kernel. */
+		const HipExpertWeight g = wmma_ggml_expert(GgmlType::Q4_K, d_model, d_ff, 4u, 0x2000u);
+		const HipExpertWeight u = wmma_ggml_expert(GgmlType::IQ3_S, d_model, d_ff, 4u, 0x3000u);
+		cap.launches.clear();
+		CHECK(reg.launch_moe_gate_up(lc, x_ptr, g, u, false, ids_ptr, act_ptr, n_tok, d_model, d_ff, top_k, exp_start,
+					     exp_end) == 0);
+		CHECK(wmma_expect_launch(cap, "moe_gate_up_swiglu_generic", (d_ff + 3u) / 4u, n_tok * top_k, 128u,
+					 {0x5000u, 0x2000u, 0x3000u, 0x6000u, 0x8000u, n_tok, d_model, d_ff, top_k, exp_start,
+					  exp_end, 12u, 21u, g.row_bytes[0], u.row_bytes[0], g.expert_stride[0], u.expert_stride[0],
+					  0u}));
+	}
+
+	/* Block types without a kernel (here Q8_K, raw id 15) stay rejected on every entry point, never a wrong kernel. */
+	{
+		const GgmlType         q8k = static_cast<GgmlType>(15u);
+		WeightBundle           wb{};
+		wb.format              = WeightFormat::GgmlBlock;
+		wb.ggml_type           = q8k;
+		wb.n_planes            = 1u;
+		wb.planes[0].layout    = PlaneLayout::RowMajor;
+		wb.planes[0].dtype     = PlaneDtype::RawBlock;
+		wb.planes[0].row_bytes = 292u;
+		CHECK_EQ(reg.validate_bundle(wb, 256u, 8u, false), -ENOTSUP);
+		HipWeight       w  = wmma_ggml_weight(GgmlType::Q2_K, d_model, 70u, 0x1000u);
+		w.type             = q8k;
+		HipExpertWeight e  = wmma_ggml_expert(GgmlType::Q2_K, d_model, d_ff, 4u, 0x2000u);
+		e.type             = q8k;
+		cap.launches.clear();
+		CHECK_EQ(reg.launch_embed(lc, w, nullptr, out_ptr, 1u, d_model, 7), -EINVAL);
+		CHECK_EQ(reg.launch_matmul(lc, x_ptr, 1u, w, nullptr, out_ptr), -EINVAL);
+		CHECK_EQ(reg.launch_matmul(lc, x_ptr, 64u, w, nullptr, out_ptr), -EINVAL);
+		CHECK_EQ(reg.launch_moe_gate_up(lc, x_ptr, e, e, false, ids_ptr, act_ptr, n_tok, d_model, d_ff, top_k, exp_start,
+						exp_end), -ENOTSUP);
+		CHECK_EQ(reg.launch_moe_down(lc, act_ptr, e, ids_ptr, wt_ptr, out_ptr, n_tok, d_model, d_ff, top_k, exp_start,
+					     exp_end), -EINVAL);
+		CHECK(cap.launches.empty());
+	}
+	std::printf("  [PASS] K-/I-quant super-block registry: bundle validation, embed ids, per-token MoE, mixed-type pairs\n");
 }
 
 /*
@@ -6203,8 +6407,8 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	}
 	CHECK(get_state()->active_allocs == 0);
 
-	/* 2. Every kernel symbol is required: a missing one (any of the 165 quant symbols, including the
-	 *    *_wmma / grouped ones, the 12 SiTU ones and the 30 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
+	/* 2. Every kernel symbol is required: a missing one (any of the 223 quant symbols, including the
+	 *    *_wmma / grouped ones, the 34 SiTU ones and the 30 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
 	reset_state();
 	int n_symbols = 0;
 	{
@@ -6317,6 +6521,59 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 				CHECK_EQ(wmma, 0);
 				CHECK(scalar > 0);
 			}
+		}
+		CHECK(get_state()->active_allocs == 0);
+	}
+
+	/* 3c. K-quant / I-quant projections and token embedding end to end (Qwen3, d_model = d_ff = 256, head_dim 128):
+	 *     the embedding decodes through embed_lookup, n_tokens < 8 runs matmul_<fmt>, n_tokens >= 8 matmul_<fmt>_wmma,
+	 *     and a pinned Scalar path keeps the scalar kernels */
+	for (const SuperBlockCase &c : kSuperBlockCases) {
+		TempFile sb_tf;
+		write_minimal_qwen3_gguf(sb_tf, 128u, c.type, 256u, 256u, c.type);
+		GgufFile    sb_gguf;
+		ModelConfig sb_cfg;
+		CHECK(sb_gguf.open(sb_tf.path) == 0);
+		CHECK(sb_gguf.parse_model_config(sb_cfg) == 0);
+		reset_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(sb_gguf, sb_cfg, 0u, sb_cfg.n_layers, true, true) == 0);
+			CHECK(hip->alloc_state(32u) == 0);
+			mock_hip_state *st = get_state();
+			std::vector<int32_t> toks(16);
+			for (size_t i = 0u; i < toks.size(); i++)
+				toks[i] = static_cast<int32_t>(i % sb_cfg.vocab_size);
+			const std::string scalar_name = std::string("matmul_") + c.tag;
+			const std::string wmma_name   = scalar_name + "_wmma";
+			auto launches_of = [&](const std::string &name) -> int {
+				int count = 0;
+				for (int i = 0; i < st->launch_log_count; i++) {
+					if (name == st->launch_log[i].name)
+						count++;
+				}
+				return count;
+			};
+			auto pass = [&](uint32_t n) -> int {
+				st->launch_log_count = 0;
+				int rc = hip->embed_tokens(toks.data(), n);
+				if (rc == 0)
+					rc = hip->run_layer_range(0u, sb_cfg.n_layers, 0u, n);
+				return rc;
+			};
+			CHECK(pass(7u) == 0);
+			CHECK_EQ(launches_of("embed_lookup"), 1);
+			CHECK(launches_of(scalar_name) > 0);
+			CHECK_EQ(launches_of(wmma_name), 0);
+			CHECK(pass(8u) == 0);
+			CHECK_EQ(launches_of("embed_lookup"), 1);
+			CHECK(launches_of(wmma_name) > 0);
+			CHECK_EQ(launches_of(scalar_name), 0);
+			CHECK(hip->set_matmul_path(MatmulPath::Scalar) == 0);
+			CHECK(pass(8u) == 0);
+			CHECK(launches_of(scalar_name) > 0);
+			CHECK_EQ(launches_of(wmma_name), 0);
 		}
 		CHECK(get_state()->active_allocs == 0);
 	}
@@ -8275,6 +8532,9 @@ void run_tests(const std::string &mock_lib_path)
 	/* 15. Stage 1A RDNA 4 WMMA: symbol loading / rollback, matrix-core routing, grouped-MoE kernel ABI and
 	 *     HipBackend path selection + token-grouped MoE dispatch with rollback */
 	test_hip_wmma_registry();
+
+	/* 15-ggml. K-quant / I-quant super-block formats in the GGML registry: validation, embed ids and per-token MoE */
+	test_hip_ggml_superblock_registry();
 
 	/* 15a. Native 3-plane EXL3: symbol rollback, bundle validation, GEMV / WMMA / MoE routing and grouped veto */
 	test_hip_exl3_registry();

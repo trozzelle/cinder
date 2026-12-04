@@ -251,6 +251,8 @@ bool is_mlx_repo_file(const std::string &path)
 	if (lc == "config.json" ||
 	    lc == "generation_config.json" ||
 	    lc == "quantize_config.json" ||
+	    lc == "hf_quant_config.json" ||
+	    lc == "quantization_config.json" ||
 	    lc == "model.safetensors.index.json" ||
 	    lc == "vocab.json" ||
 	    lc == "merges.txt" ||
@@ -764,7 +766,7 @@ void print_models_usage()
 		"Usage: cinder models [list [--json] | path <id> | rm <id>] [--dir <path>]\n"
 		"\n"
 		"Subcommands:\n"
-		"  list [--json]      List cached models (default)\n"
+		"  list [--json]      List cached models (default); FORMAT is GGUF, MLX, FP4, FP8, EXL3 or CT\n"
 		"  path <id>          Print resolved local entry path for a cached model\n"
 		"  rm <id>            Remove a cached model from the local store\n"
 		"\n"
@@ -988,6 +990,121 @@ int select_hf_download_files(const std::vector<HfTreeEntry> &tree,
 	return -ENOENT;
 }
 
+namespace {
+
+bool read_small_json_object(const std::string &path, JsonValue &out)
+{
+	struct stat st{};
+	if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (4 << 20))
+		return false;
+	std::ifstream ifs(path);
+	if (!ifs.is_open())
+		return false;
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	return json_parse(oss.str(), out) == 0 && out.is_object();
+}
+
+const std::string *json_string_field(const JsonValue &obj, const char *key)
+{
+	const JsonValue *v = obj.is_object() ? obj.find(key) : nullptr;
+	return (v && v->is_string()) ? &v->as_string() : nullptr;
+}
+
+/* Map one quant_method / quant_algo token to a display label; empty when unrecognized. */
+std::string label_for_quant_token(const std::string &raw)
+{
+	const std::string t = lower_ascii(raw);
+	if (t.find("fp4") != std::string::npos)
+		return "FP4";
+	if (t.find("fp8") != std::string::npos)
+		return "FP8";
+	if (t.find("exl3") != std::string::npos)
+		return "EXL3";
+	if (t == "compressed-tensors" || t == "compressed_tensors")
+		return "CT";
+	return "";
+}
+
+/* Label for a quantization block: quant_algo (top-level or nested under "quantization", the
+ * ModelOpt layout) wins, then quant_method. Empty when neither names a known format. */
+std::string label_for_quant_block(const JsonValue &q)
+{
+	if (!q.is_object())
+		return "";
+	const std::string *algo = json_string_field(q, "quant_algo");
+	if (!algo) {
+		if (const JsonValue *sub = q.find("quantization"); sub && sub->is_object())
+			algo = json_string_field(*sub, "quant_algo");
+	}
+	if (algo) {
+		std::string l = label_for_quant_token(*algo);
+		if (!l.empty())
+			return l;
+	}
+	if (const std::string *method = json_string_field(q, "quant_method")) {
+		std::string l = label_for_quant_token(*method);
+		if (!l.empty())
+			return l;
+	}
+	return "";
+}
+
+/* Same lookup order as the engine's safetensors quant probe: root "quantization" /
+ * "quantization_config", skipping blocks that name no known format (e.g. only
+ * modules_to_not_convert, or MLX group_size/bits). */
+std::string label_for_config_object(const JsonValue &obj)
+{
+	for (const char *key : {"quantization", "quantization_config"}) {
+		if (const JsonValue *q = obj.find(key); q && q->is_object()) {
+			std::string l = label_for_quant_block(*q);
+			if (!l.empty())
+				return l;
+		}
+	}
+	return "";
+}
+
+} /* namespace */
+
+std::string detect_cached_model_format(const std::string &model_dir,
+				       const std::string &manifest_format)
+{
+	if (manifest_format == "gguf")
+		return "GGUF";
+
+	JsonValue cfg;
+	if (read_small_json_object(model_dir + "/config.json", cfg)) {
+		std::string l = label_for_config_object(cfg);
+		if (!l.empty())
+			return l;
+		if (const JsonValue *tc = cfg.find("text_config"); tc && tc->is_object()) {
+			l = label_for_config_object(*tc);
+			if (!l.empty())
+				return l;
+		}
+	}
+
+	/* Standalone quantization_config.json (ExLlamaV3 / ModelOpt checkpoints). */
+	JsonValue qcfg;
+	if (read_small_json_object(model_dir + "/quantization_config.json", qcfg)) {
+		std::string l = label_for_quant_block(qcfg);
+		if (l.empty())
+			l = label_for_config_object(qcfg);
+		if (!l.empty())
+			return l;
+	}
+
+	/* ModelOpt export: {"quantization": {"quant_algo": "NVFP4" | "FP8" | ...}}. */
+	JsonValue hfq;
+	if (read_small_json_object(model_dir + "/hf_quant_config.json", hfq)) {
+		std::string l = label_for_quant_block(hfq);
+		if (!l.empty())
+			return l;
+	}
+	return "MLX";
+}
+
 std::vector<CachedModel> list_cached_models(const std::string &models_dir)
 {
 	std::vector<CachedModel> out;
@@ -1039,6 +1156,7 @@ std::vector<CachedModel> list_cached_models(const std::string &models_dir)
 		m.id         = jid->as_string();
 		m.dir_name   = dir_name;
 		m.format     = jfmt->as_string();
+		m.weight_format = detect_cached_model_format(sub_dir, m.format);
 		m.entry_path = (rel_entry == ".") ? sub_dir : (sub_dir + "/" + rel_entry);
 		if (const JsonValue *jrev = root.find("revision"); jrev && jrev->is_string())
 			m.revision = jrev->as_string();
@@ -1439,7 +1557,7 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	std::printf("Pulled %s (%s, %s)\nPath: %s\n",
 		    meta.id.c_str(),
-		    meta.format.c_str(),
+		    detect_cached_model_format(model_dir, meta.format).c_str(),
 		    format_human_bytes(meta.total_bytes).c_str(),
 		    meta.entry_path.c_str());
 	return 0;
@@ -1498,6 +1616,7 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 				o["id"]          = m.id;
 				o["dir_name"]    = m.dir_name;
 				o["format"]      = m.format;
+				o["weight_format"] = m.weight_format;
 				o["entry_path"]  = m.entry_path;
 				o["revision"]    = m.revision;
 				o["total_bytes"] = static_cast<int64_t>(m.total_bytes);
@@ -1525,7 +1644,7 @@ int cmd_models(const InstallPaths &paths, const std::vector<std::string> &args)
 			std::printf("%-*s  %-6s  %-10s  %s\n",
 				    static_cast<int>(id_w),
 				    m.id.c_str(),
-				    m.format.c_str(),
+				    m.weight_format.c_str(),
 				    format_human_bytes(m.total_bytes).c_str(),
 				    m.entry_path.c_str());
 		}

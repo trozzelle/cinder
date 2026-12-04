@@ -10,6 +10,7 @@
 
 #include "cli/cinder_paths.h"
 
+#include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <functional>
@@ -30,17 +31,61 @@ struct ChatOptions {
 	bool                     show_thinking    = false;
 	bool                     no_thinking      = false;
 	uint32_t                 startup_timeout  = 120u;
+	std::string              json_schema_raw;  /* --json-schema: validated JSON schema text (inline or file contents) */
+	bool                     json_object      = false;  /* --json-object */
+	std::string              tools_json_raw;   /* --tools: validated JSON array of OpenAI tool definitions */
+	std::string              tool_choice;      /* --tool-choice: auto | required | none | <function name> */
+	bool                     show_stats       = false;  /* --stats */
 	bool                     help             = false;
 	std::vector<std::string> serve_args;       /* flags after -- */
 };
 
 int parse_chat_args(const std::vector<std::string> &args, ChatOptions &out, std::string &err);
 
+struct ChatMessage {
+	std::string role;
+	std::string content;
+};
+
+/* Build the streaming POST /v1/chat/completions body (response_format, tools, tool_choice and
+ * stream_options.include_usage are emitted only when the corresponding options are set). */
+std::string build_chat_request_json(const std::string &model_id,
+				    const ChatOptions &opts,
+				    const std::string &system_prompt,
+				    const std::vector<ChatMessage> &history);
+
+/* Timing and token usage of one assistant turn, for the --stats footer. */
+struct ChatStats {
+	bool     has_usage         = false;
+	uint64_t prompt_tokens     = 0u;
+	uint64_t completion_tokens = 0u;
+	double   prefill_seconds   = 0.0; /* request sent -> first streamed output */
+	double   decode_seconds    = 0.0; /* first streamed output -> stream end */
+};
+
+/* "[prefill X tok/s | decode Y tok/s | P prompt + C completion tokens]" (a rate that cannot be
+ * measured prints "-"), or a one-line notice when the server reported no usage. */
+std::string format_chat_stats(const ChatStats &st);
+
+struct ChatToolCall {
+	std::string name;
+	std::string arguments;
+};
+
 /* Incremental SSE parser for OpenAI /v1/chat/completions chunks. */
 struct SseStreamParser {
 	std::string buf;
 	bool        done = false;
 	std::function<void(const std::string &content, const std::string &reasoning)> on_delta;
+
+	/* Captured from the stream: token usage (final chunk when stream_options.include_usage),
+	 * tool calls accumulated by index, and the arrival of the first content/reasoning/tool delta. */
+	bool                      has_usage         = false;
+	uint64_t                  prompt_tokens     = 0u;
+	uint64_t                  completion_tokens = 0u;
+	std::vector<ChatToolCall> tool_calls;
+	bool                      first_output_seen = false;
+	std::chrono::steady_clock::time_point first_output_at;
 	void feed(std::string_view chunk);
 };
 

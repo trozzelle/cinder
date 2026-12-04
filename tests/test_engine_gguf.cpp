@@ -4,12 +4,15 @@
  * Offline unit & ASan/UBSan test suite for engine/gguf.cpp and
  * engine/tokenizer.cpp using an in-process synthetic GGUF v2/v3 writer.
  */
+#include "backend.h"
 #include "ggml_dequant.h"
 #include "gguf.h"
 #include "model_config.h"
+#include "model_store.h"
 #include "quant_format.h"
 #include "tokenizer.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -321,6 +325,19 @@ public:
 			te.data.front() = static_cast<uint8_t>(fill_byte ^ 0x11u);
 			te.data.back()  = static_cast<uint8_t>(fill_byte ^ 0x22u);
 		}
+		tensors_.push_back(std::move(te));
+	}
+
+	void add_tensor_bytes(const std::string &name,
+			      cinder::GgmlType type,
+			      const std::vector<uint64_t> &dims,
+			      std::vector<uint8_t> bytes)
+	{
+		TensorEntry te;
+		te.name     = name;
+		te.raw_type = static_cast<uint32_t>(type);
+		te.dims     = dims;
+		te.data     = std::move(bytes);
 		tensors_.push_back(std::move(te));
 	}
 
@@ -789,7 +806,7 @@ void test_corrupt_and_truncated_gguf()
 		CHECK_EQ(gguf.open(tf.path, &err), -EOVERFLOW);
 	}
 
-	/* 9. Unsupported model quant type (Q2_K = 10) caught in parse_model_config */
+	/* 9. Unsupported model quant type (Q4_1 = 3) caught in parse_model_config */
 	{
 		GgufBuilder b(3, 32);
 		b.add_string("general.architecture", "llama");
@@ -798,8 +815,8 @@ void test_corrupt_and_truncated_gguf()
 		b.add_u32("llama.feed_forward_length", 512);
 		b.add_u32("llama.attention.head_count", 4);
 		b.add_tensor("token_embd.weight", cinder::GgmlType::F16, {256, 16});
-		/* Q2_K (raw_type=10): block_size=256, type_size=84 */
-		b.add_raw_tensor("blk.0.attn_q.weight", 10u, {256, 256}, 84u, 0x77);
+		/* Q4_1 (raw_type=3): block_size=32, type_size=20 -> 8 blocks per 256-wide row */
+		b.add_raw_tensor("blk.0.attn_q.weight", 3u, {256, 256}, 160u, 0x77);
 		TempFile tf;
 		CHECK(tf.write_all(b.build()));
 		CHECK_EQ(gguf.open(tf.path, &err), 0);
@@ -2231,6 +2248,1101 @@ void test_nvfp4_gguf_tensor_parse()
 }
 
 /* ------------------------------------------------------------------------- */
+/* K-/I-quants: Q2_K (10), Q3_K (11), IQ3_XXS (18), IQ3_S (21), IQ4_XS (23)     */
+/*                                                                           */
+/* The golden blocks were produced with upstream ggml's reference            */
+/* dequantizers; every other check compares against element-wise formulas    */
+/* written from the upstream block layouts (independent of the engine code). */
+/* ------------------------------------------------------------------------- */
+
+constexpr size_t   kKIqNoOffset   = SIZE_MAX;
+constexpr uint32_t kKIqBlockElems = 256u;
+
+struct KIqType {
+	cinder::GgmlType type;
+	const char      *name;
+	uint32_t         id;          /* upstream ggml_type value */
+	size_t           block_bytes; /* bytes per 256-element super-block */
+	size_t           d_off;       /* fp16 super-block scale */
+	size_t           dmin_off;    /* fp16 super-block min scale (Q2_K only) */
+};
+
+const KIqType kKIqTypes[] = {
+	{cinder::GgmlType::Q2_K,    "Q2_K",    10u,  84u,  80u, 82u},
+	{cinder::GgmlType::Q3_K,    "Q3_K",    11u, 110u, 108u, kKIqNoOffset},
+	{cinder::GgmlType::IQ3_XXS, "IQ3_XXS", 18u,  98u,   0u, kKIqNoOffset},
+	{cinder::GgmlType::IQ3_S,   "IQ3_S",   21u, 110u,   0u, kKIqNoOffset},
+	{cinder::GgmlType::IQ4_XS,  "IQ4_XS",  23u, 136u,   0u, kKIqNoOffset},
+};
+
+const int kKIqIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+uint64_t kiq_fnv1a64(const uint8_t *p, size_t n)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (size_t i = 0; i < n; i++) {
+		h ^= p[i];
+		h *= 0x100000001b3ull;
+	}
+	return h;
+}
+
+/* xorshift64*: deterministic across platforms (unlike std distributions). */
+class KIqRng {
+public:
+	explicit KIqRng(uint64_t seed) : s_(seed | 1u) {}
+	uint32_t next()
+	{
+		s_ ^= s_ >> 12;
+		s_ ^= s_ << 25;
+		s_ ^= s_ >> 27;
+		return static_cast<uint32_t>((s_ * 0x2545F4914F6CDD1Dull) >> 32);
+	}
+	uint8_t byte() { return static_cast<uint8_t>(next() >> 24); }
+	/* Uniform in [-1, 1) with 24-bit resolution. */
+	float sym() { return static_cast<float>(next() >> 8) * (1.0f / 8388608.0f) - 1.0f; }
+
+private:
+	uint64_t s_;
+};
+
+/* Every bit pattern is a valid K-/I-quant block, so payloads are random bytes
+ * with the fp16 scale fields replaced by finite values of mixed sign. */
+void kiq_random_block(KIqRng &rng, const KIqType &t, uint8_t *blk)
+{
+	static const float kScales[] = {0.0123f, -0.0123f, 0.5f, -0.75f, 3.25f, 1.0f / 64.0f,
+					6.5e-5f, -2.5e-4f, 0.0f};
+	constexpr uint32_t kN = sizeof(kScales) / sizeof(kScales[0]);
+	for (size_t i = 0; i < t.block_bytes; i++)
+		blk[i] = rng.byte();
+	cinder::write_u16_le(blk + t.d_off, cinder::f32_to_f16(kScales[rng.next() % kN]));
+	if (t.dmin_off != kKIqNoOffset)
+		cinder::write_u16_le(blk + t.dmin_off, cinder::f32_to_f16(kScales[rng.next() % kN]));
+}
+
+uint32_t kiq_le16(const uint8_t *p)
+{
+	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+}
+
+uint32_t kiq_le32(const uint8_t *p)
+{
+	return kiq_le16(p) | (kiq_le16(p + 2) << 16);
+}
+
+float kiq_half(const uint8_t *p)
+{
+	return cinder::f16_to_f32(static_cast<uint16_t>(kiq_le16(p)));
+}
+
+/* ksigns_iq2xs[i]: seven sign bits plus an even-parity bit in bit 7. */
+uint32_t kiq_sign_byte(uint32_t i)
+{
+	uint32_t parity = 0u;
+	for (uint32_t v = i & 127u; v != 0u; v >>= 1)
+		parity ^= v & 1u;
+	return (i & 127u) | (parity << 7);
+}
+
+/*
+ * Element-wise references. `e` is the element index inside one 256-element
+ * block; the arithmetic order matches upstream's dequantize_row_* so results
+ * agree bit-for-bit up to FMA contraction.
+ */
+
+/* scales[16] (low nibble: scale, high nibble: min) | qs[64] | d | dmin */
+float kiq_ref_q2_k(const uint8_t *b, int e)
+{
+	const int half = e / 128, grp = (e % 128) / 32, hi = (e % 32) / 16, lane = e % 16;
+	const uint8_t sc = b[e / 16];
+	const int q = (b[16 + 32 * half + 16 * hi + lane] >> (2 * grp)) & 3;
+	return kiq_half(b + 80) * static_cast<float>(sc & 15) * static_cast<float>(q) -
+	       kiq_half(b + 82) * static_cast<float>(sc >> 4);
+}
+
+/* hmask[32] | qs[64] | scales[12] (16 x 6-bit) | d */
+float kiq_ref_q3_k(const uint8_t *b, int e)
+{
+	const int half = e / 128, grp = (e % 128) / 32, hi = (e % 32) / 16, lane = e % 16;
+	const int sidx = e / 16;
+	const int g = sidx / 4, j = sidx % 4;
+	const int low4 = (b[96 + 4 * (g % 2) + j] >> (4 * (g / 2))) & 15;
+	const int high2 = (b[96 + 8 + j] >> (2 * g)) & 3;
+	const int scale = low4 | (high2 << 4);
+	const int q2 = (b[32 + 32 * half + 16 * hi + lane] >> (2 * grp)) & 3;
+	const int hbit = (b[16 * hi + lane] >> (4 * half + grp)) & 1;
+	return kiq_half(b + 108) * static_cast<float>(scale - 32) *
+	       static_cast<float>(q2 - (hbit ? 0 : 4));
+}
+
+/* d | qs[64] (grid indices) | 8 x u32 {4 x 7-bit sign index, 4-bit scale} */
+float kiq_ref_iq3_xxs(const uint8_t *b, int e, const uint32_t *grid)
+{
+	const int ib32 = e / 32, l = (e % 32) / 8, sub = (e % 8) / 4, j = e % 4;
+	const uint32_t aux = kiq_le32(b + 2 + 64 + 4 * ib32);
+	const float db = kiq_half(b) * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+	const uint32_t gv = grid[b[2 + 8 * ib32 + 2 * l + sub]];
+	const bool neg = ((kiq_sign_byte((aux >> (7 * l)) & 127u) >> (4 * sub + j)) & 1u) != 0u;
+	return db * static_cast<float>((gv >> (8 * j)) & 0xFFu) * (neg ? -1.0f : 1.0f);
+}
+
+/* d | qs[64] | qh[8] (9th grid-index bits) | signs[32] | scales[4] (8 x 4-bit) */
+float kiq_ref_iq3_s(const uint8_t *b, int e, const uint32_t *grid)
+{
+	const int h = e / 32, l = (e % 32) / 8, sub = (e % 8) / 4, j = e % 4;
+	const int idx = b[2 + 8 * h + 2 * l + sub] | (((b[66 + h] >> (2 * l + sub)) & 1) << 8);
+	const int nib = (h % 2) ? (b[106 + h / 2] >> 4) : (b[106 + h / 2] & 15);
+	const float db = kiq_half(b) * static_cast<float>(1 + 2 * nib);
+	const bool neg = ((b[74 + e / 8] >> (e % 8)) & 1) != 0;
+	return db * static_cast<float>((grid[idx] >> (8 * j)) & 0xFFu) * (neg ? -1.0f : 1.0f);
+}
+
+/* d | scales_h (u16) | scales_l[4] | qs[128] (4-bit LUT indices) */
+float kiq_ref_iq4_xs(const uint8_t *b, int e)
+{
+	const int ib = e / 32, k = e % 32;
+	const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 15) |
+		       (static_cast<int>((kiq_le16(b + 2) >> (2 * ib)) & 3u) << 4);
+	const uint8_t q = b[8 + 16 * ib + (k % 16)];
+	const int nib = (k < 16) ? (q & 15) : (q >> 4);
+	return kiq_half(b) * static_cast<float>(ls - 32) * static_cast<float>(kKIqIq4nl[nib]);
+}
+
+/*
+ * The IQ3 codebooks are read back through the public dequantizer: a block
+ * that selects entry i with unit scale and positive signs decodes to the four
+ * bytes of grid[i]. test_kiq_codebooks_match_upstream pins their fingerprints
+ * to upstream before the references below trust them.
+ */
+struct KIqGrids {
+	uint32_t iq3xxs[256];
+	uint32_t iq3s[512];
+	bool     ok;
+};
+
+bool kiq_read_grid(const float *out, size_t entries, uint32_t *grid)
+{
+	for (size_t i = 0; i < entries; i++) {
+		uint32_t v = 0u;
+		for (int j = 0; j < 4; j++) {
+			const float f = out[4 * i + static_cast<size_t>(j)];
+			if (!(f >= 0.0f && f <= 255.0f) || f != std::floor(f))
+				return false;
+			v |= static_cast<uint32_t>(f) << (8 * j);
+		}
+		grid[i] = v;
+	}
+	return true;
+}
+
+const KIqGrids &kiq_grids()
+{
+	static const KIqGrids grids = [] {
+		KIqGrids g{};
+		/* IQ3_XXS: d = 4 and sub-block scale 0 give db = 1; sign index 0 is all-positive. */
+		std::vector<uint8_t> row_xxs(4u * 98u, 0u);
+		std::vector<float>   out_xxs(4u * 256u, 0.0f);
+		for (size_t k = 0; k < 4u; k++) {
+			uint8_t *blk = row_xxs.data() + k * 98u;
+			blk[1] = 0x44; /* fp16 4.0 */
+			for (size_t m = 0; m < 64u; m++)
+				blk[2 + m] = static_cast<uint8_t>(64u * k + m);
+		}
+		cinder::dequantize_row(cinder::GgmlType::IQ3_XXS, row_xxs.data(), 1024, out_xxs.data());
+		const bool ok_xxs = kiq_read_grid(out_xxs.data(), 256u, g.iq3xxs);
+
+		/* IQ3_S: d = 1 and scale nibble 0 give db = 1; qh supplies bit 8 of the index. */
+		std::vector<uint8_t> row_s(8u * 110u, 0u);
+		std::vector<float>   out_s(8u * 256u, 0.0f);
+		for (size_t k = 0; k < 8u; k++) {
+			uint8_t *blk = row_s.data() + k * 110u;
+			blk[1] = 0x3C; /* fp16 1.0 */
+			for (size_t m = 0; m < 64u; m++)
+				blk[2 + m] = static_cast<uint8_t>((64u * k + m) & 0xFFu);
+			for (size_t m = 0; m < 8u; m++)
+				blk[66 + m] = (k >= 4u) ? 0xFFu : 0x00u;
+		}
+		cinder::dequantize_row(cinder::GgmlType::IQ3_S, row_s.data(), 2048, out_s.data());
+		const bool ok_s = kiq_read_grid(out_s.data(), 512u, g.iq3s);
+		g.ok = ok_xxs && ok_s;
+		return g;
+	}();
+	return grids;
+}
+
+float kiq_ref_elem(const KIqType &t, const uint8_t *blk, int e, const KIqGrids &g)
+{
+	switch (t.type) {
+	case cinder::GgmlType::Q2_K:    return kiq_ref_q2_k(blk, e);
+	case cinder::GgmlType::Q3_K:    return kiq_ref_q3_k(blk, e);
+	case cinder::GgmlType::IQ3_XXS: return kiq_ref_iq3_xxs(blk, e, g.iq3xxs);
+	case cinder::GgmlType::IQ3_S:   return kiq_ref_iq3_s(blk, e, g.iq3s);
+	case cinder::GgmlType::IQ4_XS:  return kiq_ref_iq4_xs(blk, e);
+	default:                        return 0.0f;
+	}
+}
+
+void kiq_reference_row(const KIqType &t, const uint8_t *row, size_t n_blocks, std::vector<float> &out)
+{
+	const KIqGrids &g = kiq_grids();
+	out.assign(n_blocks * kKIqBlockElems, 0.0f);
+	for (size_t b = 0; b < n_blocks; b++)
+		for (int e = 0; e < static_cast<int>(kKIqBlockElems); e++)
+			out[b * kKIqBlockElems + static_cast<size_t>(e)] =
+				kiq_ref_elem(t, row + b * t.block_bytes, e, g);
+}
+
+bool kiq_close(float got, float want)
+{
+	return std::isfinite(got) && std::fabs(got - want) <= 1e-6f * std::max(1.0f, std::fabs(want));
+}
+
+struct KIqGolden {
+	cinder::GgmlType type;
+	const char      *tag;
+	float            scale;        /* expected value = scaled_expected[i] * scale (exact) */
+	uint8_t          block[136];
+	int16_t          scaled_expected[256];
+};
+
+/* Block bytes and expected outputs come from upstream ggml's dequantize_row_*.
+ * Scale fields use exactly representable fp16 values, so every expected value
+ * is exact and independent of FMA contraction. "random" blocks are arbitrary
+ * bytes; "boundary" blocks pin extreme grid / sign indices, scale and min
+ * nibbles, and high bits. */
+const KIqGolden kKIqGolden[] = {
+	{cinder::GgmlType::Q2_K, "random", 0.5f,
+	 {
+		0xB4, 0xC0, 0x23, 0x86, 0xCE, 0x6F, 0x49, 0x43, 0x5B, 0x60, 0x62, 0x5E, 0xF6, 0xDA, 0x68, 0xB5,
+		0x90, 0xC4, 0x9C, 0x6F, 0x58, 0xDD, 0x83, 0xE1, 0xBB, 0x13, 0x57, 0x37, 0xD7, 0xEE, 0x19, 0x30,
+		0x28, 0x02, 0xB7, 0x5D, 0x3D, 0x31, 0xD1, 0xED, 0x43, 0x02, 0xF4, 0xB5, 0xAB, 0xA8, 0x60, 0x1E,
+		0x37, 0xBE, 0x3C, 0x23, 0x3D, 0xB2, 0x19, 0xAD, 0x63, 0xE1, 0x38, 0x07, 0x56, 0xC8, 0xBB, 0x98,
+		0xCD, 0x45, 0x5F, 0x64, 0x6B, 0xBB, 0x4D, 0xB9, 0x8A, 0x58, 0x57, 0x8F, 0x4B, 0x93, 0x84, 0xF8,
+		0x00, 0x40, 0x00, 0x38,
+	 },
+	 {
+		-11, -11, -11, 37, -11, 5, 37, 5, 37, 37, 37, 37, 37, 21, 5, -11,
+		-12, -12, -12, -12, -12, -12, -12, -12, -12, -12, -12, -12, -12, -12, -12, -12,
+		-2, 10, 34, 34, 22, 34, -2, -2, 22, -2, 10, 10, 10, 34, 22, -2,
+		40, -8, 16, 64, 64, -8, -8, 64, -8, -8, 16, 16, 40, 40, -8, 64,
+		44, -12, 44, 100, 44, 44, -12, 100, 156, 44, 44, 156, 44, 100, 44, 156,
+		114, -6, 174, 54, 174, 174, 54, 114, -6, -6, 174, 174, 114, 114, 114, 54,
+		68, 104, 68, 32, 32, 104, 68, 104, 68, -4, 32, -4, 104, 104, -4, -4,
+		-4, -4, 20, 8, -4, -4, 32, 32, 8, -4, 32, 20, 20, 20, 8, -4,
+		127, 83, -5, 127, 39, 83, 39, 39, 127, 39, -5, 127, 83, -5, 127, -5,
+		-6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6,
+		2, 18, 18, -6, 18, -6, 10, 18, -6, -6, 10, 2, 2, 10, 10, 10,
+		163, 51, 163, 51, 107, 107, 163, 107, 107, 107, 51, 163, 107, -5, 51, 107,
+		57, 57, 57, 33, 57, 57, 9, 33, 33, 33, 57, -15, 9, -15, 57, 9,
+		-13, -13, 27, 67, 67, 107, -13, 107, -13, 27, 27, -13, -13, 27, -13, 107,
+		-6, 58, -6, -6, -6, 58, -6, 58, 26, 90, -6, -6, 26, 90, 58, 58,
+		49, 9, 9, 9, 9, 29, 9, 29, 29, 9, 9, 29, 9, 29, 29, 49,
+	 }},
+	{cinder::GgmlType::Q2_K, "boundary", 0.25f,
+	 {
+		0x00, 0xFF, 0xF0, 0x0F, 0x01, 0x10, 0x8F, 0xF8, 0x55, 0xAA, 0x37, 0x73, 0xC3, 0x3C, 0x0A, 0xA0,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0x34, 0x00, 0x3E,
+	 },
+	 {
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		-90, -45, -45, -90, -90, -45, -45, -90, -90, -45, -45, -90, -90, -45, -45, -90,
+		-90, -90, -90, -90, -90, -90, -90, -90, -90, -90, -90, -90, -90, -90, -90, -90,
+		0, 45, 30, 15, 0, 45, 30, 15, 0, 45, 30, 15, 0, 45, 30, 15,
+		0, 3, 1, 2, 0, 3, 1, 2, 0, 3, 1, 2, 0, 3, 1, 2,
+		-6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6, -6,
+		-48, -3, -48, -3, -48, -3, -48, -3, -48, -3, -48, -3, -48, -3, -48, -3,
+		-90, -66, -90, -66, -90, -66, -90, -66, -90, -66, -90, -66, -90, -66, -90, -66,
+		-30, -15, -15, -30, -30, -15, -15, -30, -30, -15, -15, -30, -30, -15, -15, -30,
+		-60, -30, -30, -60, -60, -30, -30, -60, -60, -30, -30, -60, -60, -30, -30, -60,
+		-18, 3, -4, -11, -18, 3, -4, -11, -18, 3, -4, -11, -18, 3, -4, -11,
+		-42, -33, -36, -39, -42, -33, -36, -39, -42, -33, -36, -39, -42, -33, -36, -39,
+		-72, -63, -69, -66, -72, -63, -69, -66, -72, -63, -69, -66, -72, -63, -69, -66,
+		-18, 18, -6, 6, -18, 18, -6, 6, -18, 18, -6, 6, -18, 18, -6, 6,
+		0, 30, 0, 30, 0, 30, 0, 30, 0, 30, 0, 30, 0, 30, 0, 30,
+		-60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60, -60,
+	 }},
+	{cinder::GgmlType::Q3_K, "random", 0.5f,
+	 {
+		0xA9, 0x1D, 0xD3, 0x88, 0x9F, 0x29, 0x79, 0xA1, 0x30, 0x1C, 0xD3, 0xA7, 0xFF, 0xBF, 0xBF, 0xC3,
+		0x82, 0xA7, 0x79, 0x75, 0xD9, 0x22, 0xE5, 0xC9, 0xE4, 0x01, 0x0D, 0x56, 0xA6, 0xE6, 0xFC, 0x3D,
+		0x22, 0xC4, 0xFB, 0xE4, 0xB3, 0x64, 0xCA, 0x69, 0x8C, 0x8C, 0xFE, 0x0C, 0xF0, 0xE4, 0x4F, 0xA0,
+		0x27, 0x47, 0x6B, 0xAA, 0x93, 0x9E, 0xB8, 0x74, 0xB8, 0x8E, 0x76, 0xAF, 0x8C, 0x4B, 0xD5, 0x75,
+		0x27, 0x7B, 0xEF, 0x6B, 0x79, 0x64, 0x12, 0x58, 0xC2, 0x29, 0xCF, 0x37, 0xCE, 0xE4, 0x50, 0x0E,
+		0x8A, 0x7B, 0x12, 0x09, 0x2E, 0xD7, 0x0D, 0xC3, 0x27, 0x9B, 0xDE, 0xB9, 0xEE, 0x3C, 0x36, 0xFC,
+		0x94, 0x8B, 0xF9, 0x9E, 0x2A, 0x0A, 0x28, 0x76, 0x20, 0xF6, 0x5A, 0x42, 0x00, 0x38,
+	 },
+	 {
+		-56, 0, -84, 112, -84, 0, -56, -28, 112, 112, -56, 0, 0, 0, -84, 0,
+		-11, 33, 33, 22, 33, -22, 0, 0, -44, 22, 22, -11, -44, -11, -33, 11,
+		-36, -27, 18, -27, 0, -27, -18, -18, -9, -9, 27, 27, 0, 9, 27, 0,
+		14, 14, -28, -28, -56, 42, -28, -42, -28, -14, -42, 42, 42, 28, -42, -42,
+		44, 0, 22, 44, -66, 44, 88, 44, 88, 0, 22, 0, -66, -44, 0, 44,
+		12, 0, 12, -12, 18, 18, -18, 6, -18, 24, -18, -12, 0, 0, -6, -18,
+		0, 24, -8, 24, 16, 8, 24, -24, -16, 16, -8, -32, 24, 24, 8, -16,
+		104, 78, -26, 52, -52, 52, 52, -26, 52, 52, -26, 52, 52, 78, -78, -26,
+		-9, 27, 27, -9, 9, -36, 18, -36, 18, 9, 27, -9, 18, 0, 0, -18,
+		-48, -24, 48, 24, 48, -24, -72, -24, -24, -24, -48, 24, -48, -96, 48, 0,
+		-1, 2, 1, 2, 2, -1, 0, -2, 0, 2, 1, -1, -3, -1, 0, 1,
+		46, -46, 0, -46, 23, -23, -69, 92, -23, 46, 23, 46, -69, -69, -23, -69,
+		60, 30, -60, 60, 30, 60, -30, 90, 120, 60, 0, 30, 0, 60, 90, 0,
+		-64, -16, 16, 0, 32, -48, 0, 0, 32, -48, -48, 48, -32, 48, 48, -16,
+		0, 42, -42, -14, -14, 42, 56, -14, 14, 56, -42, 0, -42, -42, -14, 0,
+		-18, -9, 36, 36, 0, 9, 0, -27, 0, 18, 9, 18, -27, 0, 0, 9,
+	 }},
+	{cinder::GgmlType::Q3_K, "boundary", 1.0f,
+	 {
+		0x00, 0xFF, 0xAA, 0x55, 0x00, 0xFF, 0xAA, 0x55, 0x00, 0xFF, 0xAA, 0x55, 0x00, 0xFF, 0xAA, 0x55,
+		0x00, 0xFF, 0xAA, 0x55, 0x00, 0xFF, 0xAA, 0x55, 0x00, 0xFF, 0xAA, 0x55, 0x00, 0xFF, 0xAA, 0x55,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4, 0x00, 0xFF, 0x1B, 0xE4,
+		0x00, 0xFF, 0x0F, 0xF0, 0x21, 0x84, 0xC3, 0x3C, 0xE4, 0x1B, 0x55, 0xAA, 0x00, 0x3C,
+	 },
+	 {
+		128, -96, 32, 0, 128, -96, 32, 0, 128, -96, 32, 0, 128, -96, 32, 0,
+		-124, 93, -31, 0, -124, 93, -31, 0, -124, 93, -31, 0, -124, 93, -31, 0,
+		4, -3, -2, 3, 4, -3, -2, 3, 4, -3, -2, 3, 4, -3, -2, 3,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		60, -45, 45, -30, 60, -45, 45, -30, 60, -45, 45, -30, 60, -45, 45, -30,
+		-16, 12, -12, 8, -16, 12, -12, 8, -16, 12, -12, 8, -16, 12, -12, 8,
+		52, -39, 0, 13, 52, -39, 0, 13, 52, -39, 0, 13, 52, -39, 0, 13,
+		-48, 36, 0, -12, -48, 36, 0, -12, -48, 36, 0, -12, -48, 36, 0, -12,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		4, -3, 1, 0, 4, -3, 1, 0, 4, -3, 1, 0, 4, -3, 1, 0,
+		64, -48, -32, 48, 64, -48, -32, 48, 64, -48, -32, 48, 64, -48, -32, 48,
+		-60, 45, 30, -45, -60, 45, 30, -45, -60, 45, 30, -45, -60, 45, 30, -45,
+		-72, 54, -54, 36, -72, 54, -54, 36, -72, 54, -54, 36, -72, 54, -54, 36,
+		96, -72, 72, -48, 96, -72, 72, -48, 96, -72, 72, -48, 96, -72, 72, -48,
+		16, -12, 0, 4, 16, -12, 0, 4, 16, -12, 0, 4, 16, -12, 0, 4,
+		-12, 9, 0, -3, -12, 9, 0, -3, -12, 9, 0, -3, -12, 9, 0, -3,
+	 }},
+	{cinder::GgmlType::IQ3_XXS, "random", 2.0f,
+	 {
+		0x00, 0x44, 0xC1, 0x94, 0xDA, 0x9E, 0x1C, 0x78, 0xF6, 0x98, 0x63, 0x3C, 0xD8, 0x70, 0xF7, 0xF3,
+		0xBF, 0xCF, 0x6A, 0x27, 0xDF, 0x0B, 0xEA, 0x85, 0xD2, 0x3C, 0x64, 0x8B, 0x69, 0x0C, 0x6C, 0x94,
+		0x75, 0x7C, 0x85, 0xE2, 0xF6, 0x5F, 0xE9, 0xEF, 0xE0, 0xA3, 0x2F, 0xDE, 0x3C, 0x2C, 0xA5, 0xBD,
+		0xD1, 0x6F, 0x05, 0xB6, 0x0A, 0xF5, 0x9B, 0xEC, 0xF6, 0xE5, 0x29, 0x0E, 0x12, 0x31, 0x5C, 0x22,
+		0x3A, 0x7E, 0xB7, 0x85, 0x03, 0xFF, 0xFB, 0x16, 0xD7, 0x3D, 0xBE, 0xE3, 0xD4, 0xC7, 0xBE, 0x35,
+		0x7F, 0x08, 0xC6, 0x12, 0x9D, 0xD5, 0x1D, 0x36, 0x2A, 0x8A, 0xE1, 0xB6, 0x2C, 0xA3, 0x1B, 0xF6,
+		0x69, 0x15,
+	 },
+	 {
+		-62, -961, -682, 558, -62, -62, 186, -434, -310, -558, 961, -682, 310, 682, 310, -434,
+		310, -310, -310, -62, 62, 310, 310, -310, 62, 62, 434, -961, -558, -558, -186, 434,
+		-42, -42, 14, -70, -14, -42, -14, 42, -14, 154, -182, -154, 14, -98, 42, 70,
+		154, 42, -98, -217, -70, 42, -70, 217, 154, -70, -154, -126, 70, -217, -70, -154,
+		150, -50, -150, -250, -550, -250, 350, -50, -150, -250, -150, 650, 550, 775, -50, 50,
+		-150, -250, 775, 650, -775, 250, -550, 250, 50, -150, -450, -550, -50, -150, 50, -150,
+		14, -6, -2, -10, -22, -18, 31, -10, -10, -18, 2, -10, 6, -2, -6, -2,
+		22, 2, -6, -10, -2, -2, -6, -14, -10, -2, 10, 10, 22, 22, -10, -10,
+		837, -270, -594, 270, 486, 702, -270, -702, -54, 54, -378, 837, 270, -270, 837, -162,
+		378, 54, -837, 702, -270, -378, -54, 837, 162, 702, -162, -702, 837, -486, 486, -378,
+		-102, 34, -374, -34, -306, 442, 34, 442, 34, 102, -34, -102, 527, -374, -306, 34,
+		34, 34, 374, -238, 102, -374, 306, 306, -238, 374, 238, 374, -102, 170, -102, -170,
+		-651, 126, 42, 42, 651, -294, -210, -378, -294, 651, -42, -42, 210, -462, -210, -651,
+		294, -42, 210, 294, -462, -42, 42, -651, -42, 42, 294, -651, -378, 378, 378, -546,
+		-42, -18, 54, -6, -6, 18, 18, 6, 6, 42, -18, -6, 30, -42, -66, 6,
+		-78, -54, -66, 18, 66, -93, 30, 6, -18, -6, 6, -18, 6, -18, 42, 30,
+	 }},
+	{cinder::GgmlType::IQ3_XXS, "boundary", 2.0f,
+	 {
+		0x00, 0x44, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x80, 0x7F, 0xC0, 0x0F, 0xC0, 0x9F, 0xA0, 0xFF, 0x7F, 0x40, 0x55, 0x75, 0x01, 0x01,
+		0x01, 0x81, 0x10, 0x10, 0x18, 0x1F, 0x05, 0x05, 0x05, 0xE5, 0xE4, 0xB2, 0xF9, 0x3C, 0xFF, 0x3F,
+		0x00, 0xC0,
+	 },
+	 {
+		2, 2, 2, 2, 2, 14, 26, 31, -18, -6, -14, -10, -2, -31, -14, -10,
+		-10, 2, 2, 2, 18, 10, 22, -31, 2, -14, -2, -6, -22, -10, -22, 18,
+		62, 62, 62, 62, 62, 434, -806, -961, -558, -186, -434, -310, -62, -961, 434, 310,
+		310, -62, 62, 62, 558, 310, 682, -961, -62, 434, -62, -186, -682, -310, -682, 558,
+		-30, -30, -30, -30, -30, -210, -390, -465, 270, 90, 210, 150, 30, 465, 210, 150,
+		-150, 30, -30, 30, -270, 150, -330, 465, 30, -210, 30, -90, 330, -150, 330, -270,
+		-34, 34, 34, 34, 34, 238, 442, -527, 306, -102, 238, 170, 34, 527, 238, -170,
+		170, 34, -34, 34, 306, 170, 374, -527, 34, 238, 34, -102, 374, 170, 374, -306,
+		6, 6, 6, 6, -6, 42, 78, -93, 54, 18, 42, 30, 6, -93, 42, -30,
+		30, 6, 6, 6, 54, -30, -66, 93, 6, 42, 6, -18, -66, -30, -66, 54,
+		-58, 58, -58, 58, 58, 406, 754, 899, 522, -174, 406, -290, 58, 899, 406, 290,
+		290, 58, -58, 58, -522, 290, 638, 899, 58, 406, 58, -174, 638, -290, 638, 522,
+		14, 14, -14, 14, 14, -98, -182, -217, -126, 42, -98, 70, 14, -217, -98, 70,
+		70, -14, -14, 14, 126, -70, -154, 217, -14, -98, -14, 42, 154, -70, -154, -126,
+		-50, -50, -50, -50, -50, -350, -650, -775, -450, -150, -350, -250, -50, -775, -350, -250,
+		250, 50, 50, 50, 450, 250, 550, 775, 50, 350, 50, 150, 550, 250, 550, 450,
+	 }},
+	{cinder::GgmlType::IQ3_S, "random", 1.0f,
+	 {
+		0x00, 0x3C, 0xC9, 0x92, 0x27, 0x55, 0x45, 0xCD, 0x11, 0x27, 0x26, 0x0C, 0x4B, 0x58, 0x65, 0x0A,
+		0x8E, 0xC5, 0xC9, 0xD1, 0xF1, 0x0A, 0x11, 0x19, 0x9D, 0x4F, 0x6A, 0xE7, 0x4D, 0xC2, 0x31, 0xCC,
+		0x37, 0x9B, 0x54, 0x9F, 0x0C, 0x36, 0x49, 0x98, 0x93, 0xB8, 0x69, 0x50, 0x9A, 0xB9, 0x89, 0x92,
+		0xEB, 0x5F, 0xDE, 0xB9, 0x56, 0xBE, 0x82, 0x95, 0x5D, 0x53, 0xBC, 0xBE, 0x76, 0xB2, 0x45, 0xCA,
+		0x7E, 0x9F, 0xBB, 0xFA, 0x3E, 0xCC, 0x56, 0x78, 0x68, 0xE1, 0x29, 0x14, 0x11, 0x5B, 0xE8, 0x39,
+		0x72, 0xC5, 0x8A, 0x4A, 0x3B, 0x07, 0x50, 0xC9, 0x43, 0xF8, 0xE3, 0xA2, 0xF8, 0xD5, 0xA4, 0x18,
+		0x8A, 0x8D, 0x18, 0xF8, 0x13, 0xCA, 0xA2, 0xB5, 0x14, 0x11, 0xCC, 0x6E, 0x40, 0x4F,
+	 },
+	 {
+		-225, 175, 125, -325, 125, -25, 25, 275, 275, 325, -75, 25, -75, 225, 325, 175,
+		-75, 75, 225, 175, -25, 375, 125, 325, -375, -225, 25, -25, -75, 375, -25, 175,
+		75, 325, 75, -25, 25, -375, -275, -125, -375, 75, 225, -25, -25, -125, 375, 175,
+		125, -25, 75, 225, -25, -225, -275, 125, -275, 75, -375, 225, 25, 125, -75, -325,
+		29, -87, 29, -145, 29, 261, 203, -377, 87, -319, 145, -435, 29, 261, -319, 145,
+		-319, -319, 377, -145, -145, -29, 29, 203, -203, -87, -203, 87, 29, 261, 261, 29,
+		91, 91, 195, 13, -117, 13, -65, 65, -13, 39, 143, -91, 91, 91, -13, -169,
+		-143, -65, 65, 13, 169, 39, -13, 65, 13, 143, 65, -91, -117, -195, -13, -143,
+		-9, -1, 11, 1, 5, -3, -3, -11, 1, -15, 11, 5, 15, -9, 5, -1,
+		5, 11, 9, -7, -5, -15, -5, -3, -1, 3, -1, 11, -15, 5, -13, -3,
+		117, 45, -135, 9, 63, -81, 81, -9, 81, 9, 63, -27, -63, 99, 99, 99,
+		45, -117, 99, -81, 45, 9, 9, -99, -27, 9, -45, -135, 27, 27, 117, -9,
+		217, 93, 93, -155, -279, 279, 403, 93, 155, 155, 341, -31, -93, -93, -31, -403,
+		-403, -31, 93, 93, -155, 155, 31, 341, 155, -93, 31, -279, 155, 31, -341, -31,
+		81, -9, 135, 99, 45, -27, 135, -27, -9, 45, -9, 27, -27, -45, 99, -27,
+		45, 99, -63, 9, -45, 81, 45, 117, -27, 63, 63, 81, -45, 27, 27, 99,
+	 }},
+	{cinder::GgmlType::IQ3_S, "boundary", 1.0f,
+	 {
+		0x00, 0x3C, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE, 0x40, 0xBF, 0x00, 0xFF, 0x7F, 0x80, 0x01, 0xFE,
+		0x40, 0xBF, 0x00, 0xFF, 0xAA, 0x55, 0x81, 0x7E, 0x01, 0x80, 0x00, 0xFF, 0xA5, 0x5A, 0x01, 0x80,
+		0x7F, 0xFE, 0x00, 0xFF, 0xA5, 0x5A, 0x01, 0x80, 0x7F, 0xFE, 0x00, 0xFF, 0xA5, 0x5A, 0x01, 0x80,
+		0x7F, 0xFE, 0x00, 0xFF, 0xA5, 0x5A, 0x01, 0x80, 0x7F, 0xFE, 0x00, 0xFF, 0x1F, 0xF1,
+	 },
+	 {
+		1, 1, 1, 1, 1, 5, 9, 5, -1, -1, -3, -3, -3, -1, -3, -3,
+		-3, 1, -1, 1, 15, -1, 9, -5, 3, -7, 7, -1, -3, 5, -15, 3,
+		-7, 5, 9, 5, 1, 1, 15, 15, 11, 7, 7, 9, 1, 1, 9, -9,
+		-5, -7, -9, -5, -3, -7, -13, 15, 7, -9, -7, -7, -7, -3, -1, -13,
+		31, 31, 31, 31, 31, 31, 465, 465, -31, -31, -93, -93, -31, -31, -279, -279,
+		-93, 31, -31, 31, 93, -217, 403, -465, 93, -217, 217, -31, -217, 93, -31, 403,
+		-217, 155, 279, 155, 31, 155, 279, 155, 341, 217, 217, 279, 93, 31, 93, -93,
+		-155, -217, -279, -155, -465, -31, -279, 155, 217, -279, -217, -217, -93, -155, -465, -93,
+		217, 155, 279, 155, 31, 155, 279, 155, -31, -31, -93, -93, -93, -31, -93, -93,
+		-93, 31, -31, 31, 465, -31, 279, -155, 93, -217, 217, -31, -217, 93, -31, 403,
+		-3, 3, 3, 3, 3, 3, 45, 45, 33, 21, 21, 27, 3, 3, 27, -27,
+		-15, -21, -27, -15, -9, -21, -39, 45, 21, -27, -21, -21, -9, -15, -45, -9,
+		21, 15, 27, 15, 3, 15, 27, 15, -3, -3, -9, -9, -9, -3, -9, -9,
+		-9, 3, -3, 3, 45, -3, 27, -15, 9, -21, 21, -3, -9, 15, -45, 9,
+		-31, 31, 31, 31, 31, 155, 279, 155, 31, 31, 93, 93, 93, 31, 93, -93,
+		-93, -31, -31, -31, -465, -31, -279, 155, 93, -217, -217, -31, -217, -93, -31, -403,
+	 }},
+	{cinder::GgmlType::IQ4_XS, "random", 0.5f,
+	 {
+		0x00, 0x38, 0x0A, 0xF3, 0xAD, 0x40, 0x1B, 0x7F, 0x40, 0x6B, 0xD4, 0x5E, 0xF8, 0xCC, 0x33, 0x8F,
+		0x6E, 0x19, 0x7F, 0x47, 0xA5, 0xDA, 0xA0, 0x5E, 0x3A, 0x23, 0xFA, 0xB6, 0x2A, 0x1C, 0x51, 0xB7,
+		0x54, 0x22, 0x07, 0x1F, 0x16, 0xEB, 0xBB, 0x85, 0x7A, 0xAE, 0x5A, 0xE3, 0x5F, 0xEA, 0xCC, 0xEB,
+		0x7D, 0x5B, 0xF5, 0x55, 0xF6, 0x9E, 0xA0, 0x3B, 0x33, 0xA3, 0xAE, 0x94, 0xBB, 0x3E, 0x67, 0x58,
+		0x14, 0xFD, 0x00, 0x77, 0x93, 0x7A, 0x53, 0x90, 0xE4, 0x22, 0xF6, 0xA3, 0xB3, 0x3E, 0x0A, 0xF8,
+		0x86, 0x95, 0x4C, 0x70, 0x94, 0x38, 0xA4, 0xF8, 0x61, 0x4F, 0xE9, 0xB3, 0x30, 0x1D, 0x9B, 0x5E,
+		0x36, 0x54, 0x97, 0x16, 0x4E, 0x79, 0xF0, 0x6E, 0x0D, 0x07, 0x08, 0x6A, 0x57, 0xA1, 0x59, 0x74,
+		0x72, 0x69, 0xEB, 0x88, 0x88, 0x3C, 0x08, 0x0B, 0x2C, 0x4B, 0x80, 0x01, 0x3C, 0xF2, 0x4E, 0x46,
+		0xFA, 0xD7, 0xFD, 0xEF, 0x18, 0xFD, 0xC8, 0x44,
+	 },
+	 {
+		-1651, 494, -637, 1157, 13, 689, -845, 1469, 1157, 169, 1469, -130, -455, 325, -1651, 1157,
+		-637, -286, 897, -455, 1469, 689, -845, 13, -286, -1352, -130, -637, 325, 897, 325, -455,
+		250, -650, 250, -220, 250, 530, -1040, -100, -490, -830, -100, 1130, -220, 380, 380, -350,
+		-650, -830, 1130, 380, -830, -1040, -350, 380, -350, -830, -1270, -1040, -1040, 890, 380, 10,
+		-800, -2848, -800, 2080, -3616, -800, -1696, -1216, -2208, -1216, 1120, 1120, 704, -2848, 4064, -1216,
+		320, -800, 1120, -2848, 1120, -2848, -1696, -2848, 320, 1120, -3616, 1120, -3616, -416, -800, 2080,
+		1820, 1820, -2492, 1372, -1064, -2492, 280, -28, 1372, -1932, 3556, 280, 1820, -700, 1820, 3556,
+		1820, -700, -700, -364, -1064, 1820, 616, 980, 2912, -3164, 3556, 280, -364, 280, 980, -364,
+		-1323, -2241, -594, -1755, -1755, 2403, 675, 27, -594, -945, 1431, -3429, -1323, 27, -1323, 27,
+		2403, -2241, 3051, 675, 1026, -1755, -3429, 3051, 27, 351, -1323, -270, 351, -1755, 675, 3051,
+		3224, -3503, -403, 2015, 3937, -2139, -1178, -2759, 682, 1519, 310, 682, -2759, -403, 3937, -2759,
+		682, 1519, -2759, -1178, 2015, 3224, -403, 1085, 2015, 1085, -403, 3224, 1519, 310, -3503, 682,
+		2139, -310, 31, 775, -310, -3224, 403, -1519, -2573, 403, 1178, 31, 31, 1643, 31, 1178,
+		-3937, -3937, -3937, -682, -1085, 775, -1085, -310, -310, -682, 2759, 31, 31, -2015, -3937, -3937,
+		1219, 874, -2921, -2392, 1219, -1909, 2047, -506, 575, -230, 1587, 2599, 23, 1587, 23, -1127,
+		-1909, -1127, 23, -2921, -1495, 2599, -1127, -1127, 2599, 1587, 2599, 2047, -2392, 2599, 1219, -1127,
+	 }},
+	{cinder::GgmlType::IQ4_XS, "boundary", 0.5f,
+	 {
+		0x00, 0x38, 0xC3, 0xA5, 0x00, 0xFF, 0x1E, 0xE1, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89, 0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+		0x00, 0xFF, 0xF0, 0x0F, 0x80, 0x08, 0x76, 0x89,
+	 },
+	 {
+		-2032, 1808, -2032, 1808, -2032, 16, -352, 208, -2032, 1808, -2032, 1808, -2032, 16, -352, 208,
+		-2032, 1808, 1808, -2032, 16, -2032, -160, 16, -2032, 1808, 1808, -2032, 16, -2032, -160, 16,
+		4064, -3616, 4064, -3616, 4064, -32, 704, -416, 4064, -3616, 4064, -3616, 4064, -32, 704, -416,
+		4064, -3616, -3616, 4064, -32, 4064, 320, -32, 4064, -3616, -3616, 4064, -32, 4064, 320, -32,
+		2159, -1921, 2159, -1921, 2159, -17, 374, -221, 2159, -1921, 2159, -1921, 2159, -17, 374, -221,
+		2159, -1921, -1921, 2159, -17, 2159, 170, -17, 2159, -1921, -1921, 2159, -17, 2159, 170, -17,
+		-3937, 3503, -3937, 3503, -3937, 31, -682, 403, -3937, 3503, -3937, 3503, -3937, 31, -682, 403,
+		-3937, 3503, 3503, -3937, 31, -3937, -310, 31, -3937, 3503, 3503, -3937, 31, -3937, -310, 31,
+		254, -226, 254, -226, 254, -2, 44, -26, 254, -226, 254, -226, 254, -2, 44, -26,
+		254, -226, -226, 254, -2, 254, 20, -2, 254, -226, -226, 254, -2, 254, 20, -2,
+		1905, -1695, 1905, -1695, 1905, -15, 330, -195, 1905, -1695, 1905, -1695, 1905, -15, 330, -195,
+		1905, -1695, -1695, 1905, -15, 1905, 150, -15, 1905, -1695, -1695, 1905, -15, 1905, 150, -15,
+		-127, 113, -127, 113, -127, 1, -22, 13, -127, 113, -127, 113, -127, 1, -22, 13,
+		-127, 113, 113, -127, 1, -127, -10, 1, -127, 113, 113, -127, 1, -127, -10, 1,
+		-1778, 1582, -1778, 1582, -1778, 14, -308, 182, -1778, 1582, -1778, 1582, -1778, 14, -308, 182,
+		-1778, 1582, 1582, -1778, 14, -1778, -140, 14, -1778, 1582, 1582, -1778, 14, -1778, -140, 14,
+	 }},
+};
+
+void test_kiq_type_contract()
+{
+	for (const KIqType &t : kKIqTypes) {
+		CHECK_EQ(static_cast<uint32_t>(t.type), t.id);
+		CHECK_EQ(cinder::ggml_block_size(t.type), kKIqBlockElems);
+		CHECK_EQ(cinder::ggml_type_size(t.type), t.block_bytes);
+		CHECK(cinder::ggml_type_supported(t.type));
+		CHECK_EQ(cinder::ggml_row_nbytes(t.type, 256), t.block_bytes);
+		CHECK_EQ(cinder::ggml_row_nbytes(t.type, 512), 2u * t.block_bytes);
+		CHECK_EQ(cinder::ggml_row_nbytes(t.type, 4096), 16u * t.block_bytes);
+		CHECK_EQ(cinder::ggml_row_nbytes(t.type, 100), static_cast<size_t>(0));
+		CHECK_EQ(cinder::ggml_row_nbytes(t.type, 384), static_cast<size_t>(0));
+	}
+
+	/* Neighbouring upstream IDs without a codec must stay unsupported:
+	 * Q4_1, Q8_1, Q8_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ1_M, TQ1_0, TQ2_0, MXFP4. */
+	const uint32_t unsupported[] = {3u, 9u, 15u, 16u, 17u, 19u, 22u, 29u, 34u, 35u, 39u};
+	for (uint32_t raw : unsupported)
+		CHECK(!cinder::ggml_type_supported(static_cast<cinder::GgmlType>(raw)));
+}
+
+void test_kiq_codebooks_match_upstream()
+{
+	const KIqGrids &g = kiq_grids();
+	CHECK(g.ok);
+
+	/* FNV-1a over the little-endian entry bytes of upstream's iq3xxs_grid / iq3s_grid. */
+	uint8_t bytes_xxs[256 * 4];
+	uint8_t bytes_s[512 * 4];
+	for (size_t i = 0; i < 256u; i++)
+		for (size_t j = 0; j < 4u; j++)
+			bytes_xxs[4u * i + j] = static_cast<uint8_t>(g.iq3xxs[i] >> (8u * j));
+	for (size_t i = 0; i < 512u; i++)
+		for (size_t j = 0; j < 4u; j++)
+			bytes_s[4u * i + j] = static_cast<uint8_t>(g.iq3s[i] >> (8u * j));
+	CHECK_EQ(kiq_fnv1a64(bytes_xxs, sizeof(bytes_xxs)), 0xdfa5dc83d6a155d5ull);
+	CHECK_EQ(kiq_fnv1a64(bytes_s, sizeof(bytes_s)), 0xfa37020c25b44829ull);
+
+	/* Spot entries, including both ends of each index range and the 9th-bit boundary. */
+	CHECK_EQ(g.iq3xxs[0], 0x04040404u);
+	CHECK_EQ(g.iq3xxs[1], 0x04040414u);
+	CHECK_EQ(g.iq3xxs[127], 0x141c0c24u);
+	CHECK_EQ(g.iq3xxs[128], 0x141c3e04u);
+	CHECK_EQ(g.iq3xxs[255], 0x3e341c04u);
+	CHECK_EQ(g.iq3s[0], 0x01010101u);
+	CHECK_EQ(g.iq3s[1], 0x01010103u);
+	CHECK_EQ(g.iq3s[255], 0x05090501u);
+	CHECK_EQ(g.iq3s[256], 0x05090507u);
+	CHECK_EQ(g.iq3s[511], 0x0f0f0101u);
+
+	/* All 128 IQ3_XXS sign indices: sign pattern == 7 index bits + even-parity bit.
+	 * Entry 0 of the codebook is 4,4,4,4 and db == 1, so each element is +-4. */
+	std::vector<uint8_t> row(4u * 98u, 0u);
+	for (size_t blk = 0; blk < 4u; blk++) {
+		uint8_t *p = row.data() + blk * 98u;
+		p[1] = 0x44; /* fp16 4.0 */
+		for (size_t ib32 = 0; ib32 < 8u; ib32++) {
+			uint32_t aux = 0u;
+			for (uint32_t l = 0; l < 4u; l++)
+				aux |= static_cast<uint32_t>(32u * blk + 4u * ib32 + l) << (7u * l);
+			for (size_t k = 0; k < 4u; k++)
+				p[66 + 4u * ib32 + k] = static_cast<uint8_t>(aux >> (8u * k));
+		}
+	}
+	std::vector<float> out(1024, 0.0f);
+	cinder::dequantize_row(cinder::GgmlType::IQ3_XXS, row.data(), 1024, out.data());
+	for (uint32_t s = 0; s < 128u; s++) {
+		const uint32_t sign_byte = kiq_sign_byte(s);
+		for (uint32_t bit = 0; bit < 8u; bit++) {
+			const float want = ((sign_byte >> bit) & 1u) ? -4.0f : 4.0f;
+			CHECK_EQ(out[8u * s + bit], want);
+		}
+	}
+}
+
+void test_kiq_golden_blocks()
+{
+	for (const KIqGolden &gb : kKIqGolden) {
+		CHECK(cinder::ggml_type_size(gb.type) != 0u);
+		float out[256];
+		for (float &v : out)
+			v = -777.0f;
+		cinder::dequantize_row(gb.type, gb.block, 256, out);
+		for (int i = 0; i < 256; i++) {
+			const float want = static_cast<float>(gb.scaled_expected[i]) * gb.scale;
+			if (out[i] != want) {
+				std::fprintf(stderr,
+					     "FAIL golden type %u/%s: element %d got %.9g want %.9g\n",
+					     static_cast<uint32_t>(gb.type), gb.tag, i,
+					     static_cast<double>(out[i]), static_cast<double>(want));
+				g_failures++;
+				return;
+			}
+		}
+	}
+}
+
+void test_kiq_matches_reference_formulas()
+{
+	const KIqGrids &g = kiq_grids();
+	CHECK(g.ok);
+	constexpr size_t kBlocks = 24u;
+	for (const KIqType &t : kKIqTypes) {
+		KIqRng rng(0x1000u + t.id);
+		std::vector<uint8_t> row(kBlocks * t.block_bytes);
+		for (size_t b = 0; b < kBlocks; b++)
+			kiq_random_block(rng, t, row.data() + b * t.block_bytes);
+
+		std::vector<float> got(kBlocks * kKIqBlockElems, -777.0f);
+		cinder::dequantize_row(t.type, row.data(), kBlocks * kKIqBlockElems, got.data());
+		for (size_t b = 0; b < kBlocks; b++) {
+			for (int e = 0; e < static_cast<int>(kKIqBlockElems); e++) {
+				const float want = kiq_ref_elem(t, row.data() + b * t.block_bytes, e, g);
+				const float have = got[b * kKIqBlockElems + static_cast<size_t>(e)];
+				if (!kiq_close(have, want)) {
+					std::fprintf(stderr,
+						     "FAIL %s block %zu element %d: got %.9g want %.9g\n",
+						     t.name, b, e, static_cast<double>(have),
+						     static_cast<double>(want));
+					g_failures++;
+					return;
+				}
+			}
+		}
+	}
+}
+
+void test_kiq_quant_format_matrix()
+{
+	constexpr uint64_t K = 512u; /* two super-blocks per row */
+	constexpr uint64_t R = 3u;
+	for (const KIqType &t : kKIqTypes) {
+		const size_t rb = cinder::ggml_row_nbytes(t.type, K);
+		CHECK_EQ(rb, 2u * t.block_bytes);
+
+		KIqRng rng(0x2000u + t.id);
+		std::vector<uint8_t> data(rb * R);
+		for (size_t b = 0; b < data.size() / t.block_bytes; b++)
+			kiq_random_block(rng, t, data.data() + b * t.block_bytes);
+
+		cinder::TensorView tv{};
+		tv.name    = "w";
+		tv.format  = cinder::WeightFormat::GgmlBlock;
+		tv.type    = t.type;
+		tv.ndims   = 2;
+		tv.dims[0] = K;
+		tv.dims[1] = R;
+		tv.data    = data.data();
+		tv.nbytes  = data.size();
+		CHECK_EQ(cinder::validate_weight_matrix(&tv, K, R), 0);
+		CHECK(cinder::validate_weight_matrix(&tv, K / 2u, R) != 0);
+		cinder::TensorView short_tv = tv;
+		short_tv.nbytes = data.size() - 1u;
+		CHECK(cinder::validate_weight_matrix(&short_tv, K, R) != 0);
+
+		cinder::WeightBundle wb{};
+		wb.format    = cinder::WeightFormat::GgmlBlock;
+		wb.ggml_type = t.type;
+		wb.n_planes  = 1;
+		wb.planes[0].data      = data.data();
+		wb.planes[0].nbytes    = data.size();
+		wb.planes[0].row_bytes = static_cast<uint32_t>(rb);
+
+		std::vector<float> x(K);
+		for (float &v : x)
+			v = rng.sym();
+
+		std::vector<std::vector<float>> ref(R);
+		for (uint64_t r = 0; r < R; r++)
+			kiq_reference_row(t, data.data() + r * rb, 2, ref[r]);
+
+		for (uint64_t r = 0; r < R; r++) {
+			std::vector<float> got(K, -1.0f);
+			cinder::dequant_weight_row(wb, r, K, got.data());
+			for (uint64_t i = 0; i < K; i++)
+				CHECK(kiq_close(got[i], ref[r][i]));
+
+			double expect = 0.0, abs_sum = 0.0;
+			for (uint64_t i = 0; i < K; i++) {
+				expect  += static_cast<double>(x[i]) * static_cast<double>(ref[r][i]);
+				abs_sum += std::fabs(static_cast<double>(x[i]) * static_cast<double>(ref[r][i]));
+			}
+			const float dot = cinder::dot_weight_row(wb, r, x.data(), K);
+			CHECK(std::fabs(static_cast<double>(dot) - expect) <= 1e-5 * (1.0 + abs_sum));
+
+			/* A single block decoded on its own equals the matching slice of the row. */
+			for (size_t blk = 0; blk < 2u; blk++) {
+				float one[256];
+				cinder::dequantize_row(t.type, data.data() + r * rb + blk * t.block_bytes, 256, one);
+				for (size_t e = 0; e < 256u; e++)
+					CHECK_EQ(one[e], got[blk * 256u + e]);
+			}
+		}
+
+		/* Out-of-range row and misaligned width yield zeros, not stray reads. */
+		std::vector<float> z(K, 5.0f);
+		cinder::dequant_weight_row(wb, R, K, z.data());
+		for (float v : z)
+			CHECK_EQ(v, 0.0f);
+		std::vector<float> z300(300, 5.0f);
+		cinder::dequant_weight_row(wb, 0, 300, z300.data());
+		for (float v : z300)
+			CHECK_EQ(v, 0.0f);
+		CHECK_EQ(cinder::dot_weight_row(wb, 0, x.data(), 300), 0.0f);
+		CHECK_EQ(cinder::dot_weight_row(wb, R, x.data(), K), 0.0f);
+
+		/* Zero-copy row slice [1, 3) keeps the block layout and dequantizes to rows 1 and 2. */
+		cinder::TensorView sl{};
+		CHECK_EQ(cinder::slice_weight_rows(tv, 1, 2, sl), 0);
+		CHECK(sl.data == data.data() + rb);
+		CHECK_EQ(sl.nbytes, 2u * rb);
+		for (uint64_t rr = 0; rr < 2u; rr++) {
+			std::vector<float> got(K, -1.0f);
+			cinder::dequant_weight_row(sl.bundle, rr, K, got.data());
+			for (uint64_t i = 0; i < K; i++)
+				CHECK(kiq_close(got[i], ref[1u + rr][i]));
+		}
+		cinder::TensorView past_end{};
+		CHECK(cinder::slice_weight_rows(tv, 2, 2, past_end) != 0);
+
+		/* 3D expert tensor [K, R, 2]: slice rows [1, 3) of expert 1. */
+		std::vector<uint8_t> edata(rb * R * 2u);
+		for (size_t b = 0; b < edata.size() / t.block_bytes; b++)
+			kiq_random_block(rng, t, edata.data() + b * t.block_bytes);
+		cinder::TensorView t3d{};
+		t3d.name    = "experts";
+		t3d.format  = cinder::WeightFormat::GgmlBlock;
+		t3d.type    = t.type;
+		t3d.ndims   = 3;
+		t3d.dims[0] = K;
+		t3d.dims[1] = R;
+		t3d.dims[2] = 2;
+		t3d.data    = edata.data();
+		t3d.nbytes  = edata.size();
+		CHECK_EQ(cinder::validate_weight_expert(&t3d, K, R, 2), 0);
+		CHECK(cinder::validate_weight_expert(&t3d, K, R, 3) != 0);
+		cinder::TensorView ex{};
+		CHECK_EQ(cinder::slice_weight_expert_2d(t3d, 1, 1, 2, ex), 0);
+		CHECK(ex.data == edata.data() + (R + 1u) * rb);
+		for (uint64_t rr = 0; rr < 2u; rr++) {
+			std::vector<float> want, got(K, -1.0f);
+			kiq_reference_row(t, edata.data() + (R + 1u + rr) * rb, 2, want);
+			cinder::dequant_weight_row(ex.bundle, rr, K, got.data());
+			for (uint64_t i = 0; i < K; i++)
+				CHECK(kiq_close(got[i], want[i]));
+		}
+	}
+}
+
+void test_kiq_gguf_tensor_parse()
+{
+	GgufBuilder b(/*version=*/3, /*alignment=*/32);
+	b.add_string("general.architecture", "llama");
+	b.add_u32("llama.block_count", 1u);
+	b.add_u32("llama.embedding_length", 256u);
+	b.add_u32("llama.feed_forward_length", 256u);
+	b.add_u32("llama.attention.head_count", 4u);
+	b.add_tensor("token_embd.weight", cinder::GgmlType::F16, {256, 16});
+	const char *names[5] = {"blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+				"blk.0.attn_output.weight", "blk.0.ffn_gate.weight"};
+	for (size_t i = 0; i < 5u; i++)
+		b.add_tensor(names[i], kKIqTypes[i].type, {512, 3}, static_cast<uint8_t>(0x21 + i));
+
+	TempFile tf;
+	CHECK(tf.write_all(b.build()));
+	cinder::GgufFile gguf;
+	std::string err;
+	CHECK_EQ(gguf.open(tf.path, &err), 0);
+	CHECK_EQ(gguf.tensor_count(), 6u);
+	for (size_t i = 0; i < 5u; i++) {
+		const cinder::TensorView *tv = gguf.find_tensor(names[i]);
+		CHECK(tv != nullptr);
+		CHECK_EQ(static_cast<uint32_t>(tv->type), kKIqTypes[i].id);
+		CHECK_EQ(tv->nbytes, 3u * 2u * kKIqTypes[i].block_bytes);
+		CHECK_EQ(cinder::validate_weight_matrix(tv, 512, 3), 0);
+	}
+
+	/* The new types are accepted as model tensors (Q4_1 stays rejected in the
+	 * corrupt-GGUF test above). */
+	cinder::ModelConfig cfg;
+	CHECK_EQ(gguf.parse_model_config(cfg, &err), 0);
+
+	/* Expert tensors and rejection of row widths that are not super-block multiples. */
+	for (const KIqType &t : kKIqTypes) {
+		GgufBuilder e(/*version=*/3, /*alignment=*/32);
+		e.add_string("general.architecture", "llama");
+		e.add_tensor("exps", t.type, {256, 4, 2}, 0x31);
+		TempFile etf;
+		CHECK(etf.write_all(e.build()));
+		cinder::GgufFile eg;
+		CHECK_EQ(eg.open(etf.path, &err), 0);
+		const cinder::TensorView *tv = eg.find_tensor("exps");
+		CHECK(tv != nullptr);
+		CHECK_EQ(tv->nbytes, 4u * 2u * t.block_bytes);
+		CHECK_EQ(cinder::validate_weight_expert(tv, 256, 4, 2), 0);
+
+		GgufBuilder bad(/*version=*/3, /*alignment=*/32);
+		bad.add_string("general.architecture", "llama");
+		bad.add_raw_tensor("w", t.id, {100, 2}, t.block_bytes, 0x44);
+		TempFile btf;
+		CHECK(btf.write_all(bad.build()));
+		cinder::GgufFile bg;
+		CHECK(bg.open(btf.path, &err) != 0);
+	}
+}
+
+/* ------------------------------------------------------------------------- */
+/* CpuRefBackend end to end: a 2-layer qwen3 GGUF per K-/I-quant type against */
+/* the same model stored as F32 weights decoded by the reference formulas.    */
+/* ------------------------------------------------------------------------- */
+
+struct KIqTensor {
+	std::string           name;
+	std::vector<uint64_t> dims;
+	bool                  quantized = false;
+	std::vector<uint8_t>  qbytes;  /* quantized payload (matrices only) */
+	std::vector<float>    values;  /* F32 values: the norm, or the decoded matrix */
+};
+
+/* A rows x cols matrix of random super-blocks whose fp16 scales are tuned so the
+ * decoded weights have a root-mean-square close to `target_rms`. */
+KIqTensor kiq_random_matrix(KIqRng &rng, const KIqType &t, const std::string &name,
+			    uint32_t cols, uint32_t rows, float target_rms)
+{
+	KIqTensor m;
+	m.name      = name;
+	m.dims      = {cols, rows};
+	m.quantized = true;
+	const size_t row_blocks = cols / kKIqBlockElems;
+	const size_t n_blocks   = row_blocks * rows;
+	m.qbytes.resize(n_blocks * t.block_bytes);
+	for (uint8_t &b : m.qbytes)
+		b = rng.byte();
+
+	/* Q2_K's min scale tracks 1.5 x its scale so the decoded weights stay centred. */
+	auto set_scales = [&](float d) {
+		const uint16_t scale_h = cinder::f32_to_f16(d);
+		const uint16_t min_h   = cinder::f32_to_f16(1.5f * d);
+		for (size_t b = 0; b < n_blocks; b++) {
+			uint8_t *blk = m.qbytes.data() + b * t.block_bytes;
+			cinder::write_u16_le(blk + t.d_off, scale_h);
+			if (t.dmin_off != kKIqNoOffset)
+				cinder::write_u16_le(blk + t.dmin_off, min_h);
+		}
+	};
+	auto decode = [&]() {
+		m.values.clear();
+		for (uint32_t r = 0; r < rows; r++) {
+			std::vector<float> row;
+			kiq_reference_row(t, m.qbytes.data() + r * row_blocks * t.block_bytes, row_blocks, row);
+			m.values.insert(m.values.end(), row.begin(), row.end());
+		}
+	};
+
+	constexpr float kProbeScale = 1.0f / 64.0f;
+	set_scales(kProbeScale);
+	decode();
+	double sum_sq = 0.0;
+	for (float v : m.values)
+		sum_sq += static_cast<double>(v) * static_cast<double>(v);
+	const double rms = std::sqrt(sum_sq / static_cast<double>(m.values.size()));
+	set_scales(static_cast<float>(static_cast<double>(kProbeScale) * target_rms / rms));
+	decode();
+	return m;
+}
+
+KIqTensor kiq_random_norm(KIqRng &rng, const std::string &name, uint32_t n)
+{
+	KIqTensor v;
+	v.name = name;
+	v.dims = {n};
+	v.values.resize(n);
+	for (float &x : v.values)
+		x = 1.0f + 0.15f * rng.sym();
+	return v;
+}
+
+std::vector<uint8_t> kiq_f32_bytes(const std::vector<float> &v)
+{
+	std::vector<uint8_t> out(v.size() * sizeof(float));
+	std::memcpy(out.data(), v.data(), out.size());
+	return out;
+}
+
+/* qwen3 geometry of the e2e models. Every matrix row is exactly one super-block
+ * (K = 256), so quantized and F32 dots accumulate in the same order and the
+ * logits are expected to agree to float rounding; multi-block rows are covered
+ * by test_kiq_quant_format_matrix. */
+constexpr uint32_t kKIqD = 256u, kKIqFF = 256u, kKIqNH = 8u, kKIqNKV = 2u;
+constexpr uint32_t kKIqHD = 32u, kKIqV = 64u, kKIqL = 2u;
+
+/* quantized == true stores matrices as `matrix_type`; false stores every tensor as F32. */
+std::vector<uint8_t> kiq_build_qwen3_gguf(const std::vector<KIqTensor> &tensors,
+					  cinder::GgmlType matrix_type,
+					  bool quantized)
+{
+	GgufBuilder b(/*version=*/3, /*alignment=*/32);
+	b.add_string("general.architecture", "qwen3");
+	b.add_u32("qwen3.block_count", kKIqL);
+	b.add_u32("qwen3.embedding_length", kKIqD);
+	b.add_u32("qwen3.feed_forward_length", kKIqFF);
+	b.add_u32("qwen3.attention.head_count", kKIqNH);
+	b.add_u32("qwen3.attention.head_count_kv", kKIqNKV);
+	b.add_u32("qwen3.attention.key_length", kKIqHD);
+	b.add_u32("qwen3.context_length", 128u);
+	b.add_f32("qwen3.attention.layer_norm_rms_epsilon", 1e-6f);
+	b.add_f32("qwen3.rope.freq_base", 10000.0f);
+	for (const KIqTensor &t : tensors) {
+		if (quantized && t.quantized)
+			b.add_tensor_bytes(t.name, matrix_type, t.dims, t.qbytes);
+		else
+			b.add_tensor_bytes(t.name, cinder::GgmlType::F32, t.dims, kiq_f32_bytes(t.values));
+	}
+	return b.build();
+}
+
+/* Prefill four tokens, then decode one more, on both models and compare the logits. */
+bool kiq_cpu_e2e(const KIqType &t, std::string &why, float &prefill_diff, float &decode_diff)
+{
+	constexpr uint32_t D = kKIqD, FF = kKIqFF, NH = kKIqNH, NKV = kKIqNKV;
+	constexpr uint32_t HD = kKIqHD, V = kKIqV, L = kKIqL;
+	KIqRng rng(0x3000u + t.id);
+
+	std::vector<KIqTensor> tensors;
+	tensors.push_back(kiq_random_matrix(rng, t, "token_embd.weight", D, V, 0.06f));
+	tensors.push_back(kiq_random_norm(rng, "output_norm.weight", D));
+	tensors.push_back(kiq_random_matrix(rng, t, "output.weight", D, V, 0.06f));
+	for (uint32_t l = 0; l < L; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		tensors.push_back(kiq_random_norm(rng, p + "attn_norm.weight", D));
+		tensors.push_back(kiq_random_norm(rng, p + "ffn_norm.weight", D));
+		tensors.push_back(kiq_random_norm(rng, p + "attn_q_norm.weight", HD));
+		tensors.push_back(kiq_random_norm(rng, p + "attn_k_norm.weight", HD));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "attn_q.weight", D, NH * HD, 0.06f));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "attn_k.weight", D, NKV * HD, 0.06f));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "attn_v.weight", D, NKV * HD, 0.06f));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "attn_output.weight", NH * HD, D, 0.06f));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "ffn_gate.weight", D, FF, 0.06f));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "ffn_up.weight", D, FF, 0.06f));
+		tensors.push_back(kiq_random_matrix(rng, t, p + "ffn_down.weight", FF, D, 0.06f));
+	}
+
+	TempFile file_q, file_ref;
+	if (file_q.path.empty() || file_ref.path.empty() ||
+	    !file_q.write_all(kiq_build_qwen3_gguf(tensors, t.type, true)) ||
+	    !file_ref.write_all(kiq_build_qwen3_gguf(tensors, t.type, false))) {
+		why = "cannot write the synthetic GGUF files";
+		return false;
+	}
+
+	std::unique_ptr<cinder::ModelStore> store_q, store_ref;
+	std::string err;
+	if (cinder::open_model_store(file_q.path, store_q, &err) != 0 ||
+	    cinder::open_model_store(file_ref.path, store_ref, &err) != 0) {
+		why = "open_model_store: " + err;
+		return false;
+	}
+	const cinder::TensorView *down = store_q->find_tensor("blk.1.ffn_down.weight");
+	if (!down || down->type != t.type) {
+		why = "quantized GGUF did not keep the tensor type";
+		return false;
+	}
+
+	cinder::ModelConfig cfg_q, cfg_ref;
+	if (store_q->parse_model_config(cfg_q, &err) != 0 ||
+	    store_ref->parse_model_config(cfg_ref, &err) != 0) {
+		why = "parse_model_config: " + err;
+		return false;
+	}
+
+	auto be_q   = cinder::create_cpu_backend();
+	auto be_ref = cinder::create_cpu_backend();
+	if (be_q->load_model(*store_q, cfg_q, 0u, L, true, true) != 0 ||
+	    be_ref->load_model(*store_ref, cfg_ref, 0u, L, true, true) != 0) {
+		why = "CpuRefBackend::load_model failed";
+		return false;
+	}
+	if (be_q->alloc_state(32u) != 0 || be_ref->alloc_state(32u) != 0) {
+		why = "alloc_state failed";
+		return false;
+	}
+
+	auto step = [&](cinder::ComputeBackend &be, const int32_t *tokens, uint32_t n, uint32_t pos,
+			std::vector<float> &logits) {
+		return be.embed_tokens(tokens, n) == 0 && be.run_layer_range(0u, L, pos, n) == 0 &&
+		       be.final_norm_and_lm_head(n, true, logits.data()) == 0 && be.sync() == 0;
+	};
+	auto max_abs_diff = [&](const std::vector<float> &a, const std::vector<float> &b, float &diff) {
+		diff = 0.0f;
+		for (uint32_t i = 0; i < V; i++) {
+			if (!std::isfinite(a[i]) || !std::isfinite(b[i]))
+				return false;
+			diff = std::max(diff, std::fabs(a[i] - b[i]));
+		}
+		return true;
+	};
+
+	std::vector<float> logits_q(V, 0.0f), logits_ref(V, 0.0f);
+	const int32_t prompt[4] = {3, 17, 42, 9};
+	if (!step(*be_q, prompt, 4u, 0u, logits_q) || !step(*be_ref, prompt, 4u, 0u, logits_ref)) {
+		why = "prefill failed";
+		return false;
+	}
+	if (!max_abs_diff(logits_q, logits_ref, prefill_diff)) {
+		why = "non-finite prefill logits";
+		return false;
+	}
+	const auto [lo, hi] = std::minmax_element(logits_q.begin(), logits_q.end());
+	if (!(*hi - *lo > 0.1f)) {
+		why = "degenerate prefill logits (no spread)";
+		return false;
+	}
+
+	const int32_t next_tok = 21;
+	if (!step(*be_q, &next_tok, 1u, 4u, logits_q) || !step(*be_ref, &next_tok, 1u, 4u, logits_ref)) {
+		why = "decode failed";
+		return false;
+	}
+	if (!max_abs_diff(logits_q, logits_ref, decode_diff)) {
+		why = "non-finite decode logits";
+		return false;
+	}
+	if (!(prefill_diff < 1e-4f && decode_diff < 1e-4f)) {
+		why = "logits differ from the F32-decoded reference by >= 1e-4";
+		return false;
+	}
+	return true;
+}
+
+void test_kiq_cpu_e2e_parity()
+{
+	for (const KIqType &t : kKIqTypes) {
+		std::string why;
+		float prefill_diff = 0.0f, decode_diff = 0.0f;
+		if (!kiq_cpu_e2e(t, why, prefill_diff, decode_diff)) {
+			std::fprintf(stderr,
+				     "FAIL CpuRefBackend e2e %s: %s (prefill %.3e, decode %.3e)\n",
+				     t.name, why.c_str(), static_cast<double>(prefill_diff),
+				     static_cast<double>(decode_diff));
+			g_failures++;
+			continue;
+		}
+		std::printf("kiq_cpu_e2e %-7s prefill max_abs=%.3e decode max_abs=%.3e\n", t.name,
+			    static_cast<double>(prefill_diff), static_cast<double>(decode_diff));
+	}
+}
+
+/* ------------------------------------------------------------------------- */
 /* Inkling 2 tokenizer: o200k pre-tokenizer, ignore_merges, chat format      */
 /* ------------------------------------------------------------------------- */
 
@@ -2552,6 +3664,13 @@ int main()
 	test_nvfp4_dequant_exact_values();
 	test_nvfp4_quant_format_matrix();
 	test_nvfp4_gguf_tensor_parse();
+	test_kiq_type_contract();
+	test_kiq_codebooks_match_upstream();
+	test_kiq_golden_blocks();
+	test_kiq_matches_reference_formulas();
+	test_kiq_quant_format_matrix();
+	test_kiq_gguf_tensor_parse();
+	test_kiq_cpu_e2e_parity();
 	test_o200k_pretokenizer_ascii();
 	test_o200k_pretokenizer_contractions_and_whitespace();
 	test_o200k_pretokenizer_non_ascii();
