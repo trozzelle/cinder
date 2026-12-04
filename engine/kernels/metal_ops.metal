@@ -669,6 +669,7 @@ kernel void gqa_splitk_reduce(device const float             *o_in  [[buffer(0)]
 }
 
 #include "metal_flash_attn.metal"
+#include "mla_ops.metal"
 
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. swiglu_mul, add_residual, zero_f32, concat_2d                       */

@@ -538,33 +538,14 @@ public:
 	{
 		if (!has_head_ || experts_only_)
 			return -ENOTSUP;
-		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ || final_blocks_.empty())
+		if (!logits_out || check_finished_stack(n_tokens) != 0)
 			return -EINVAL;
-		const uint32_t d = cfg_.d_model;
-		const size_t req = static_cast<size_t>(n_tokens) * d;
-		if (hidden_.size() < req)
-			return -EINVAL;
-		for (const auto &b : final_blocks_) {
-			if (b.size() < req)
-				return -EINVAL;
-		}
+		const uint32_t d     = cfg_.d_model;
 		const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
 		const uint32_t n_out = last_token_only ? 1u : n_tokens;
 
-		/* Depth mix of the final residual stream with all block states. */
 		std::vector<float> h(static_cast<size_t>(n_out) * d);
-		std::vector<float> normed_cur(d);
-		for (uint32_t t = 0u; t < n_out; t++) {
-			const size_t row = static_cast<size_t>(first + t) * d;
-			rmsnorm_row(hidden_.data() + row, nullptr, normed_cur.data(), d, kMixNormEps);
-			std::vector<const float *> states;
-			for (const auto &b : final_blocks_)
-				states.push_back(b.data() + row);
-			states.push_back(normed_cur.data());
-			float *dst = h.data() + static_cast<size_t>(t) * d;
-			mix_states(states, w_.output_res_query.data(), dst);
-			rmsnorm_row(dst, w_.output_norm.data(), dst, d, cfg_.rms_eps);
-		}
+		depth_head_rows(first, n_out, h.data());
 
 		const uint32_t vocab = cfg_.vocab_size; /* unpadded rows only */
 		matmul(w_.lm_head, h.data(), n_out, d, vocab, logits_out);
@@ -574,6 +555,17 @@ public:
 			for (size_t i = 0u; i < n; i++)
 				logits_out[i] = std::tanh(logits_out[i] / cap) * cap;
 		}
+		return 0;
+	}
+
+	/* Embedding rows: depth head and output norm of every token, before lm_head and the logit softcap. */
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!out_hidden || check_finished_stack(n_tokens) != 0)
+			return -EINVAL;
+		depth_head_rows(0u, n_tokens, out_hidden);
 		return 0;
 	}
 
@@ -1380,6 +1372,42 @@ private:
 						dot_f32(row.data(), X + static_cast<size_t>(t) * in, in);
 			}
 		});
+	}
+
+	/* A finished stack still holds n_tokens rows of the final residual stream and of every block state. */
+	int check_finished_stack(uint32_t n_tokens) const
+	{
+		if (n_tokens == 0u || n_tokens > n_hidden_ || final_blocks_.empty())
+			return -EINVAL;
+		const size_t req = static_cast<size_t>(n_tokens) * cfg_.d_model;
+		if (hidden_.size() < req)
+			return -EINVAL;
+		for (const auto &b : final_blocks_) {
+			if (b.size() < req)
+				return -EINVAL;
+		}
+		return 0;
+	}
+
+	/*
+	 * Depth mix of the final residual stream with all block states, then the output RMSNorm, for rows
+	 * [first, first + n_out) of the finished stack; dst receives [n_out, d_model].
+	 */
+	void depth_head_rows(uint32_t first, uint32_t n_out, float *dst) const
+	{
+		const uint32_t d = cfg_.d_model;
+		std::vector<float> normed_cur(d);
+		for (uint32_t t = 0u; t < n_out; t++) {
+			const size_t row = static_cast<size_t>(first + t) * d;
+			rmsnorm_row(hidden_.data() + row, nullptr, normed_cur.data(), d, kMixNormEps);
+			std::vector<const float *> states;
+			for (const auto &b : final_blocks_)
+				states.push_back(b.data() + row);
+			states.push_back(normed_cur.data());
+			float *out = dst + static_cast<size_t>(t) * d;
+			mix_states(states, w_.output_res_query.data(), out);
+			rmsnorm_row(out, w_.output_norm.data(), out, d, cfg_.rms_eps);
+		}
 	}
 
 	/* out = sum_j softmax_j(q . s_j / sqrt(d)) s_j over already-normalized states. */

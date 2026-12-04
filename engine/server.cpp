@@ -1,11 +1,15 @@
 /*
  * Cinder Stage 2b.3a: engine/server.cpp
  *
- * Zero-dependency POSIX HTTP/1.1 + SSE OpenAI-compatible inference server.
+ * Zero-dependency POSIX HTTP/1.1 + SSE inference server: OpenAI chat / completions / embeddings, plus the
+ * Anthropic Messages (/v1/messages) and OpenAI Responses (/v1/responses) adapters over the same engine queue.
  */
 #include "server.h"
 #include "json.h"
 #include "reasoning_parser.h"
+#include "sampling.h"
+#include "server_anthropic.h"
+#include "server_responses.h"
 #include "tool_call.h"
 
 #include <algorithm>
@@ -134,6 +138,7 @@ const char *http_status_text(int code)
 	case 405: return "Method Not Allowed";
 	case 413: return "Payload Too Large";
 	case 500: return "Internal Server Error";
+	case 501: return "Not Implemented";
 	case 503: return "Service Unavailable";
 	default:  return "Error";
 	}
@@ -149,7 +154,8 @@ void send_http_response(int fd,
 	   << "Content-Type: " << content_type << "\r\n"
 	   << "Content-Length: " << body.size() << "\r\n"
 	   << "Access-Control-Allow-Origin: *\r\n"
-	   << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+	   << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, "
+	      "Anthropic-Dangerous-Direct-Browser-Access\r\n"
 	   << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
 	   << "Connection: close\r\n\r\n";
 	std::string hdr = ss.str();
@@ -207,6 +213,19 @@ struct SseStream {
 			return false;
 		std::string line = "data: " + json_stringify(chunk) + "\n\n";
 		if (!send_chunk(fd, line)) {
+			ok = false;
+			cancel_flag.store(true, std::memory_order_relaxed);
+			return false;
+		}
+		return true;
+	}
+
+	/* Sends frames that are already "event: ...\ndata: ...\n\n" (the Anthropic and Responses wire formats). */
+	bool send_raw(const std::string &frames)
+	{
+		if (!ensure_started())
+			return false;
+		if (!send_chunk(fd, frames)) {
 			ok = false;
 			cancel_flag.store(true, std::memory_order_relaxed);
 			return false;
@@ -410,6 +429,22 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 	}
 }
 
+/*
+ * The path of the request target on the first line of the bytes received so far; "" while the line, or the end of its
+ * target, has not arrived. A request that is turned away before its headers are complete can still be answered in the
+ * error envelope of the endpoint it was addressed to.
+ */
+std::string peek_request_path(std::string_view received)
+{
+	const std::string_view line = received.substr(0u, received.find("\r\n"));
+	const size_t           sp   = line.find(' ');
+	if (sp == std::string_view::npos)
+		return {};
+	const std::string_view target = line.substr(sp + 1u);
+	const size_t           end    = target.find_first_of(" ?");
+	return end == std::string_view::npos ? std::string() : std::string(target.substr(0u, end));
+}
+
 /* Returns 0 on valid request, >0 HTTP error code on client error, -1 on EOF/IO error. */
 int read_http_request(int fd, HttpRequest &out)
 {
@@ -426,8 +461,10 @@ int read_http_request(int fd, HttpRequest &out)
 		buf.append(tmp, static_cast<size_t>(n));
 		hdr_end = buf.find("\r\n\r\n", search_from);
 		const size_t hdr_bytes = (hdr_end == std::string::npos) ? buf.size() : hdr_end;
-		if (hdr_bytes > kMaxHttpHeaderBytes)
+		if (hdr_bytes > kMaxHttpHeaderBytes) {
+			out.path = peek_request_path(buf);
 			return 413;
+		}
 	}
 
 	std::string_view hdr_block(buf.data(), hdr_end);
@@ -630,6 +667,10 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 			if (const JsonValue *id = mv.find("tool_call_id"); id && id->is_string())
 				cm.tool_call_id = id->as_string();
 		}
+		if (cm.role == "assistant" || cm.role == "tool") {
+			if (const JsonValue *nm = mv.find("name"); nm && nm->is_string())
+				cm.name = nm->as_string();
+		}
 		out.push_back(std::move(cm));
 	}
 	return 0;
@@ -737,6 +778,449 @@ int build_request_grammar(bool tools_active, ToolCallFormat fmt, const std::vect
 	out = std::move(g);
 	return 0;
 }
+
+/* A JSON number that is an integer (7 or 7.0); false for fractions, NaN and out-of-range values. */
+bool json_integer(const JsonValue &v, int64_t &out)
+{
+	if (v.is_int()) {
+		out = v.as_int();
+		return true;
+	}
+	if (!v.is_number())
+		return false;
+	const double d = v.as_double();
+	if (!std::isfinite(d) || d != std::floor(d) || std::fabs(d) >= 9.0e18)
+		return false;
+	out = static_cast<int64_t>(d);
+	return true;
+}
+
+/*
+ * OpenAI sampling controls shared by /v1/chat/completions and /v1/completions: frequency_penalty,
+ * presence_penalty, logit_bias and logprobs (plus top_logprobs on chat; the legacy endpoint takes an
+ * integer `logprobs`). JSON nulls count as absent. Anything beyond the engine's hard caps is a 400.
+ */
+int parse_sampling_controls(const JsonValue &j, uint32_t vocab_size, bool legacy_logprobs,
+			    GenerateRequest &req, std::string &err)
+{
+	SamplingPenalties pen;
+	auto penalty = [&](const char *key, float &dst) -> int {
+		const JsonValue *v = j.find(key);
+		if (!v || v->is_null())
+			return 0;
+		if (!v->is_number()) {
+			err = std::string("'") + key + "' must be a number between -2 and 2";
+			return -EINVAL;
+		}
+		dst = static_cast<float>(std::clamp(v->as_double(), -1.0e30, 1.0e30));
+		return 0;
+	};
+	if (penalty("frequency_penalty", pen.frequency_penalty) != 0 ||
+	    penalty("presence_penalty", pen.presence_penalty) != 0)
+		return -EINVAL;
+
+	if (const JsonValue *lb = j.find("logit_bias"); lb && !lb->is_null()) {
+		if (!lb->is_object()) {
+			err = "'logit_bias' must be an object mapping token ids to bias values";
+			return -EINVAL;
+		}
+		if (lb->as_object().size() > kMaxLogitBiasEntries) {
+			err = "'logit_bias' accepts at most " + std::to_string(kMaxLogitBiasEntries) + " entries (got " +
+			      std::to_string(lb->as_object().size()) + ")";
+			return -EINVAL;
+		}
+		for (const auto &[key, val] : lb->as_object()) {
+			int64_t id = 0;
+			bool ok    = !key.empty() && key.size() <= 10u;
+			for (char c : key) {
+				if (c < '0' || c > '9') {
+					ok = false;
+					break;
+				}
+				id = id * 10 + (c - '0');
+			}
+			if (!ok || std::to_string(id) != key) {
+				err = "'logit_bias' key '" + key.substr(0u, 32u) + "' is not a token id (a plain non-negative integer)";
+				return -EINVAL;
+			}
+			if (id >= static_cast<int64_t>(vocab_size)) {
+				err = "'logit_bias' token id " + key + " is outside the vocabulary [0, " +
+				      std::to_string(vocab_size) + ")";
+				return -EINVAL;
+			}
+			if (!val.is_number()) {
+				err = "'logit_bias' value for token " + key + " must be a number between -100 and 100";
+				return -EINVAL;
+			}
+			pen.logit_bias.emplace_back(static_cast<int32_t>(id),
+						    static_cast<float>(std::clamp(val.as_double(), -1.0e30, 1.0e30)));
+		}
+	}
+	if (validate_sampling_penalties(pen, vocab_size, &err) != 0)
+		return -EINVAL;
+
+	bool include_logprobs = false;
+	uint32_t top_logprobs = 0u;
+	if (legacy_logprobs) {
+		if (const JsonValue *lp = j.find("logprobs"); lp && !lp->is_null()) {
+			int64_t n = 0;
+			if (lp->is_bool() || !json_integer(*lp, n) || n < 0 || n > static_cast<int64_t>(kMaxTopLogprobs)) {
+				err = "'logprobs' must be an integer between 0 and " + std::to_string(kMaxTopLogprobs);
+				return -EINVAL;
+			}
+			include_logprobs = true;
+			top_logprobs     = static_cast<uint32_t>(n);
+		}
+	} else {
+		if (const JsonValue *lp = j.find("logprobs"); lp && !lp->is_null()) {
+			if (!lp->is_bool()) {
+				err = "'logprobs' must be a boolean";
+				return -EINVAL;
+			}
+			include_logprobs = lp->as_bool(false);
+		}
+		if (const JsonValue *tl = j.find("top_logprobs"); tl && !tl->is_null()) {
+			int64_t n = 0;
+			if (!json_integer(*tl, n) || n < 0 || n > static_cast<int64_t>(kMaxTopLogprobs)) {
+				err = "'top_logprobs' must be an integer between 0 and " + std::to_string(kMaxTopLogprobs);
+				return -EINVAL;
+			}
+			if (!include_logprobs) {
+				err = "'top_logprobs' requires 'logprobs' to be true";
+				return -EINVAL;
+			}
+			top_logprobs = static_cast<uint32_t>(n);
+		}
+	}
+	if (validate_logprobs_request(include_logprobs, top_logprobs, &err) != 0)
+		return -EINVAL;
+
+	req.frequency_penalty = pen.frequency_penalty;
+	req.presence_penalty  = pen.presence_penalty;
+	req.logit_bias        = std::move(pen.logit_bias);
+	req.include_logprobs  = include_logprobs;
+	req.top_logprobs      = top_logprobs;
+	return 0;
+}
+
+/*
+ * JSON strings must be valid UTF-8, but a byte-level token can be one half of a multi-byte character: keep
+ * the valid bytes and replace every invalid one with U+FFFD (the exact bytes still travel in "bytes").
+ */
+std::string utf8_lossy(std::string_view s)
+{
+	std::string out;
+	out.reserve(s.size());
+	size_t i = 0u;
+	while (i < s.size()) {
+		const auto c = static_cast<unsigned char>(s[i]);
+		size_t len   = 0u;
+		if (c < 0x80u)
+			len = 1u;
+		else if (c >= 0xC2u && c <= 0xDFu)
+			len = 2u;
+		else if (c >= 0xE0u && c <= 0xEFu)
+			len = 3u;
+		else if (c >= 0xF0u && c <= 0xF4u)
+			len = 4u;
+		bool ok = len != 0u && i + len <= s.size();
+		for (size_t k = 1u; ok && k < len; k++)
+			ok = (static_cast<unsigned char>(s[i + k]) & 0xC0u) == 0x80u;
+		if (ok && len >= 3u) {
+			const auto c1 = static_cast<unsigned char>(s[i + 1u]);
+			if ((c == 0xE0u && c1 < 0xA0u) || (c == 0xEDu && c1 >= 0xA0u) || (c == 0xF0u && c1 < 0x90u) ||
+			    (c == 0xF4u && c1 >= 0x90u))
+				ok = false; /* overlong form, UTF-16 surrogate or beyond U+10FFFF */
+		}
+		if (ok) {
+			out.append(s.substr(i, len));
+			i += len;
+		} else {
+			out.append("\xEF\xBF\xBD");
+			i += 1u;
+		}
+	}
+	return out;
+}
+
+JsonValue token_bytes_json(std::string_view piece)
+{
+	JsonValue arr = JsonValue::make_array();
+	for (unsigned char c : piece)
+		arr.push_back(static_cast<int64_t>(c));
+	return arr;
+}
+
+/* JSON has no -inf: report a token the sampler could not choose like OpenAI does, as -9999. */
+double json_logprob(float lp)
+{
+	return std::isfinite(lp) ? static_cast<double>(lp) : -9999.0;
+}
+
+/* One OpenAI chat `logprobs.content` entry: the sampled token and its sorted top alternatives. */
+JsonValue chat_logprob_entry(const Tokenizer &tok, const TokenLogprob &lp)
+{
+	auto token_obj = [&](int32_t id, float logprob) {
+		const std::string piece = tok.decode_token(id);
+		JsonValue t = JsonValue::make_object();
+		t["token"]   = utf8_lossy(piece);
+		t["logprob"] = json_logprob(logprob);
+		t["bytes"]   = token_bytes_json(piece);
+		return t;
+	};
+	JsonValue e   = token_obj(lp.token_id, lp.logprob);
+	JsonValue top = JsonValue::make_array();
+	for (const auto &[id, v] : lp.top)
+		top.push_back(token_obj(id, v));
+	e["top_logprobs"] = std::move(top);
+	return e;
+}
+
+JsonValue chat_logprobs_json(const Tokenizer &tok, const std::vector<TokenLogprob> &lps)
+{
+	JsonValue content = JsonValue::make_array();
+	for (const TokenLogprob &lp : lps)
+		content.push_back(chat_logprob_entry(tok, lp));
+	JsonValue o  = JsonValue::make_object();
+	o["content"] = std::move(content);
+	o["refusal"] = JsonValue(nullptr);
+	return o;
+}
+
+/*
+ * Legacy /v1/completions logprobs: parallel tokens / token_logprobs / top_logprobs / text_offset arrays.
+ * Each top_logprobs object holds the top alternatives plus the sampled token itself. `text_offset` is the
+ * running character offset of each token in the completion text and is advanced across calls.
+ */
+JsonValue completion_logprobs_json(const Tokenizer &tok, const std::vector<TokenLogprob> &lps, size_t &text_offset)
+{
+	JsonValue tokens = JsonValue::make_array(), token_lps = JsonValue::make_array(),
+		  tops = JsonValue::make_array(), offsets = JsonValue::make_array();
+	for (const TokenLogprob &lp : lps) {
+		const std::string piece = tok.decode_token(lp.token_id);
+		const std::string text  = utf8_lossy(piece);
+		tokens.push_back(text);
+		token_lps.push_back(json_logprob(lp.logprob));
+		JsonValue top = JsonValue::make_object();
+		for (const auto &[id, v] : lp.top)
+			top[utf8_lossy(tok.decode_token(id))] = json_logprob(v);
+		top[text] = json_logprob(lp.logprob);
+		tops.push_back(std::move(top));
+		offsets.push_back(static_cast<int64_t>(text_offset));
+		for (unsigned char c : piece) {
+			if ((c & 0xC0u) != 0x80u)
+				text_offset++;
+		}
+	}
+	JsonValue o          = JsonValue::make_object();
+	o["tokens"]          = std::move(tokens);
+	o["token_logprobs"]  = std::move(token_lps);
+	o["top_logprobs"]    = std::move(tops);
+	o["text_offset"]     = std::move(offsets);
+	return o;
+}
+
+constexpr size_t kMaxEmbeddingInputs = 64u;
+
+/*
+ * POST /v1/embeddings `input`: a string, an array of strings, an array of token ids (one input) or an array
+ * of token-id arrays; at most 64 inputs, none empty, every token id inside the vocabulary.
+ */
+int parse_embedding_input(const JsonValue &in, const Tokenizer &tok, uint32_t vocab,
+			  std::vector<std::vector<int32_t>> &out, std::string &err)
+{
+	out.clear();
+	auto add_text = [&](const std::string &s) -> bool {
+		if (s.empty()) {
+			err = "'input' must not contain an empty string";
+			return false;
+		}
+		out.push_back(tok.encode(s, false));
+		if (out.back().empty()) {
+			err = "'input' text tokenized to an empty sequence";
+			return false;
+		}
+		return true;
+	};
+	auto add_ids = [&](const JsonValue::Array &arr) -> bool {
+		if (arr.empty()) {
+			err = "'input' must not contain an empty token array";
+			return false;
+		}
+		std::vector<int32_t> ids;
+		ids.reserve(arr.size());
+		for (const JsonValue &e : arr) {
+			int64_t v = 0;
+			if (!json_integer(e, v)) {
+				err = "'input' token arrays must contain only integers";
+				return false;
+			}
+			if (v < 0 || v >= static_cast<int64_t>(vocab)) {
+				err = "'input' token id " + std::to_string(v) + " is outside the vocabulary [0, " +
+				      std::to_string(vocab) + ")";
+				return false;
+			}
+			ids.push_back(static_cast<int32_t>(v));
+		}
+		out.push_back(std::move(ids));
+		return true;
+	};
+	const char *kShape = "'input' must be a string, an array of strings, an array of token ids or an array of token id arrays";
+
+	if (in.is_string())
+		return add_text(in.as_string()) ? 0 : -EINVAL;
+	if (!in.is_array() || in.as_array().empty()) {
+		err = in.is_array() ? "'input' must not be empty" : kShape;
+		return -EINVAL;
+	}
+	const JsonValue::Array &arr = in.as_array();
+	const bool all_numbers = std::all_of(arr.begin(), arr.end(), [](const JsonValue &v) { return v.is_number(); });
+	const bool all_strings = std::all_of(arr.begin(), arr.end(), [](const JsonValue &v) { return v.is_string(); });
+	const bool all_arrays  = std::all_of(arr.begin(), arr.end(), [](const JsonValue &v) { return v.is_array(); });
+	if (all_numbers)
+		return add_ids(arr) ? 0 : -EINVAL;
+	if (!all_strings && !all_arrays) {
+		err = kShape;
+		return -EINVAL;
+	}
+	if (arr.size() > kMaxEmbeddingInputs) {
+		err = "'input' accepts at most " + std::to_string(kMaxEmbeddingInputs) + " inputs (got " +
+		      std::to_string(arr.size()) + ")";
+		return -EINVAL;
+	}
+	for (const JsonValue &e : arr) {
+		if (all_strings ? !add_text(e.as_string()) : !add_ids(e.as_array()))
+			return -EINVAL;
+	}
+	return 0;
+}
+
+std::string base64_encode(const uint8_t *data, size_t n)
+{
+	static const char *kTable = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	out.reserve(((n + 2u) / 3u) * 4u);
+	for (size_t i = 0u; i < n; i += 3u) {
+		const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+				   (i + 1u < n ? static_cast<uint32_t>(data[i + 1u]) << 8 : 0u) |
+				   (i + 2u < n ? static_cast<uint32_t>(data[i + 2u]) : 0u);
+		out.push_back(kTable[(v >> 18) & 63u]);
+		out.push_back(kTable[(v >> 12) & 63u]);
+		out.push_back(i + 1u < n ? kTable[(v >> 6) & 63u] : '=');
+		out.push_back(i + 2u < n ? kTable[v & 63u] : '=');
+	}
+	return out;
+}
+
+/* ---- Protocol adapters (/v1/messages, /v1/responses) ---- */
+
+void send_anthropic_error(int fd, int code, const std::string &msg)
+{
+	send_http_response(fd, code, "application/json",
+			   format_anthropic_error(anthropic_error_type_for_status(code), msg));
+}
+
+/*
+ * Splits the token stream of one generation into reasoning, answer text and completed tool calls for the protocol
+ * adapters. What it reports follows the model's own order, in whole UTF-8 characters (invalid bytes become U+FFFD,
+ * JSON cannot carry them): reasoning, then answer text, each tool call once its closing tag has arrived. With
+ * parallel_calls == false only the first call is reported.
+ */
+class OutputRouter {
+public:
+	struct Sink {
+		std::function<void(const std::string &)>    reasoning;
+		std::function<void(const std::string &)>    text;
+		std::function<void(const ParsedToolCall &)> tool_call;
+	};
+
+	OutputRouter(bool split_reasoning, bool tools_active, ToolCallFormat fmt, const std::vector<ToolFunction> *tools,
+		     bool well_formed, bool parallel_calls, Sink sink)
+		: reasoning_(split_reasoning, false),
+		  tools_active_(tools_active),
+		  calls_parser_(fmt, tools),
+		  parallel_(parallel_calls),
+		  sink_(std::move(sink))
+	{
+		/* Under a grammar the output is well formed: no recovery heuristics for malformed calls. */
+		calls_parser_.set_well_formed(well_formed);
+	}
+
+	/* The text of one generated token. */
+	void feed(const std::string &piece)
+	{
+		const std::string whole = utf8_.feed(piece);
+		if (whole.empty())
+			return;
+		const ReasoningDelta d = reasoning_.feed(whole);
+		if (!d.reasoning.empty() && d.content.empty())
+			reasoning_tokens_++;
+		route(d);
+	}
+
+	/* End of generation: whatever the parsers still hold back. */
+	void finish()
+	{
+		const std::string rest = utf8_.finish();
+		if (!rest.empty())
+			route(reasoning_.feed(rest));
+		route(reasoning_.finish());
+		if (tools_active_) {
+			std::string                 text;
+			std::vector<ParsedToolCall> calls;
+			calls_parser_.finish(text, calls);
+			deliver(text, calls);
+		}
+	}
+
+	size_t   tool_calls() const { return calls_; }
+	/* Generated tokens that carried only reasoning text (a count, not an exact split at the block's edges). */
+	uint32_t reasoning_tokens() const { return reasoning_tokens_; }
+
+private:
+	ReasoningStreamParser  reasoning_;
+	Utf8StreamBuffer       utf8_;
+	bool                   tools_active_;
+	ToolCallStreamParser   calls_parser_;
+	bool                   parallel_;
+	Sink                   sink_;
+	size_t                 calls_            = 0u;
+	uint32_t               reasoning_tokens_ = 0u;
+
+	void route(const ReasoningDelta &d)
+	{
+		if (!d.reasoning.empty() && sink_.reasoning)
+			sink_.reasoning(utf8_lossy(d.reasoning));
+		if (d.content.empty())
+			return;
+		if (!tools_active_) {
+			if (sink_.text)
+				sink_.text(utf8_lossy(d.content));
+			return;
+		}
+		std::string                 text;
+		std::vector<ParsedToolCall> calls;
+		calls_parser_.feed(d.content, text, calls);
+		deliver(text, calls);
+	}
+
+	void deliver(const std::string &text, const std::vector<ParsedToolCall> &calls)
+	{
+		if (!text.empty() && sink_.text)
+			sink_.text(utf8_lossy(text));
+		for (const ParsedToolCall &c : calls) {
+			if (!parallel_ && calls_ >= 1u)
+				break;
+			calls_++;
+			if (!sink_.tool_call)
+				continue;
+			ParsedToolCall clean;
+			clean.name      = utf8_lossy(c.name);
+			clean.arguments = utf8_lossy(c.arguments);
+			sink_.tool_call(clean);
+		}
+	}
+};
 
 } /* namespace */
 
@@ -865,6 +1349,19 @@ void CinderServer::fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jo
 	jobs.clear();
 }
 
+void CinderServer::fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
+					   const char *err_msg) const
+{
+	for (auto &j : jobs) {
+		std::lock_guard<std::mutex> jlk(j->mu);
+		j->rc   = -ECANCELED;
+		j->err  = err_msg ? err_msg : "request cancelled";
+		j->done = true;
+		j->cv.notify_all();
+	}
+	jobs.clear();
+}
+
 void CinderServer::record_job_metrics(const RunStats &st, uint64_t dur_us)
 {
 	prompt_tokens_total_.fetch_add(st.prompt_tokens, std::memory_order_relaxed);
@@ -895,11 +1392,14 @@ void CinderServer::stop()
 	if (was_ready)
 		engine_.cancel_all_batch_requests();
 	std::deque<std::shared_ptr<PendingJob>> drained_queue;
+	std::deque<std::shared_ptr<EmbedJob>>   drained_embeds;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		drained_queue.swap(queue_);
+		drained_embeds.swap(embed_queue_);
 	}
 	fail_pending_jobs(drained_queue, "server shutting down");
+	fail_pending_embed_jobs(drained_embeds, "server shutting down");
 	queue_cv_.notify_all();
 
 	if (accept_thread_.joinable())
@@ -965,10 +1465,35 @@ void CinderServer::worker_loop()
 				return;
 			{
 				std::lock_guard<std::mutex> jlk(job->mu);
-				if (job->token_queue.size() >= kMaxPendingTokens) {
+				/* A request with logprobs queues up to two entries (logprob + text) per token. */
+				const size_t cap = job->req.include_logprobs ? 2u * kMaxPendingTokens : kMaxPendingTokens;
+				if (job->token_queue.size() >= cap) {
 					job->cancel_flag.store(true, std::memory_order_relaxed);
 				} else {
-					job->token_queue.emplace_back(tok_id, piece);
+					QueuedToken qt;
+					qt.id    = tok_id;
+					qt.piece = piece;
+					job->token_queue.push_back(std::move(qt));
+				}
+			}
+			job->cv.notify_one();
+		};
+	};
+	/* Logprob entries ride the same ordered queue so the HTTP thread sees each one before its text. */
+	auto make_queued_on_logprob = [](const std::shared_ptr<PendingJob> &job) -> TokenLogprobCallback {
+		return [job](int32_t tok_id, const TokenLogprob &lp) {
+			if (job->cancel_flag.load(std::memory_order_relaxed))
+				return;
+			{
+				std::lock_guard<std::mutex> jlk(job->mu);
+				if (job->token_queue.size() >= 2u * kMaxPendingTokens) {
+					job->cancel_flag.store(true, std::memory_order_relaxed);
+				} else {
+					QueuedToken qt;
+					qt.id         = tok_id;
+					qt.is_logprob = true;
+					qt.logprob    = lp;
+					job->token_queue.push_back(std::move(qt));
 				}
 			}
 			job->cv.notify_one();
@@ -977,27 +1502,32 @@ void CinderServer::worker_loop()
 
 	const uint32_t max_slots = std::max<uint32_t>(1u, engine_.max_batch_slots());
 	bool more_work = false;
+	bool generation_turn = false; /* an embedding just ran: admit waiting generation before the next one */
 	for (;;) {
 		std::deque<std::shared_ptr<PendingJob>> newly_queued;
 		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
+		std::deque<std::shared_ptr<EmbedJob>>   cancelled_embeds;
+		std::shared_ptr<EmbedJob>               embed_job;
 		bool has_external_waiters = false;
 		const BatchRuntimeStatus bstat = engine_.batch_status();
 		const uint32_t cur_active = bstat.active_slots;
-		const uint32_t free_slots = (bstat.pending_slots == 0u && max_slots > cur_active)
-						    ? (max_slots - cur_active)
-						    : 0u;
+		const bool engine_idle = !more_work && cur_active == 0u && bstat.pending_slots == 0u;
+		uint32_t free_slots = (bstat.pending_slots == 0u && max_slots > cur_active)
+					      ? (max_slots - cur_active)
+					      : 0u;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
-			if (!more_work && queue_.empty() &&
+			if (!more_work && queue_.empty() && embed_queue_.empty() &&
 			    !stop_requested_.load(std::memory_order_acquire)) {
 				queue_cv_.wait(lk, [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
-					       !queue_.empty();
+					       !queue_.empty() || !embed_queue_.empty();
 				});
 			}
 			if (stop_requested_.load(std::memory_order_acquire)) {
 				engine_.cancel_all_batch_requests();
 				cancelled_queued.swap(queue_);
+				cancelled_embeds.swap(embed_queue_);
 			} else {
 				/* Sweep cancelled jobs directly from queue_ so disconnected
 				 * queued clients never stall holding sockets or queue slots. */
@@ -1010,6 +1540,26 @@ void CinderServer::worker_loop()
 						it = queue_.erase(it);
 					} else {
 						++it;
+					}
+				}
+
+				/* Same sweep for embedding requests whose client went away while they waited. */
+				for (auto eit = embed_queue_.begin(); eit != embed_queue_.end();) {
+					if ((*eit)->cancel_flag.load(std::memory_order_relaxed)) {
+						cancelled_embeds.push_back(*eit);
+						eit = embed_queue_.erase(eit);
+					} else {
+						++eit;
+					}
+				}
+				/* An embedding needs the engine to itself: admit nothing new while one waits, and run it
+				 * as soon as the requests already in flight have drained. After each embedding the next
+				 * round belongs to generation, so a flood of embeddings cannot starve chat requests. */
+				if (!embed_queue_.empty() && !generation_turn) {
+					free_slots = 0u;
+					if (engine_idle) {
+						embed_job = std::move(embed_queue_.front());
+						embed_queue_.pop_front();
 					}
 				}
 
@@ -1028,6 +1578,16 @@ void CinderServer::worker_loop()
 				  stop_requested_.load(std::memory_order_acquire)
 					  ? "server shutting down"
 					  : "request cancelled while queued");
+		fail_pending_embed_jobs(cancelled_embeds,
+					stop_requested_.load(std::memory_order_acquire)
+						? "server shutting down"
+						: "request cancelled while queued");
+		if (embed_job) {
+			run_embed_job(embed_job);
+			generation_turn = true;
+			continue;
+		}
+		generation_turn = false;
 
 		uint32_t submitted = 0u;
 		for (auto &job : newly_queued) {
@@ -1038,6 +1598,8 @@ void CinderServer::worker_loop()
 			BatchSubmitItem bitem{};
 			bitem.req      = job->req;
 			bitem.on_token = make_queued_on_token(job);
+			if (job->req.include_logprobs)
+				bitem.on_logprob = make_queued_on_logprob(job);
 			bitem.on_done  = [this, job, t0](int jrc,
 							 const RunStats &st,
 							 const std::string &jerr) {
@@ -1234,7 +1796,7 @@ std::string CinderServer::format_status_json() const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size();
+		queued = queue_.size() + embed_queue_.size();
 	}
 
 	PrefixCacheStats pcs{};
@@ -1248,8 +1810,9 @@ std::string CinderServer::format_status_json() const
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
 		if (bs.max_slots <= 1u) {
-			bs.active_slots     = static_cast<uint32_t>(active);
-			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
+			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
+			bs.active_slots = static_cast<uint32_t>(active);
 		} else {
 			queued += bs.pending_slots;
 		}
@@ -1318,7 +1881,7 @@ std::string CinderServer::format_metrics() const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size();
+		queued = queue_.size() + embed_queue_.size();
 	}
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
@@ -1329,8 +1892,9 @@ std::string CinderServer::format_metrics() const
 		bs  = engine_.batch_status();
 		kvs = engine_.kv_pool_stats();
 		if (bs.max_slots <= 1u) {
-			bs.active_slots     = static_cast<uint32_t>(active);
-			bs.spec_mode_active = (active > 0u && opts_.engine.mode == ExecMode::Speculative);
+			/* The in-flight count is fresher than the engine gauge. spec_mode_active stays the engine's own flag:
+			 * an embedding, or a request with penalties / logprobs, never decodes speculatively. */
+			bs.active_slots = static_cast<uint32_t>(active);
 		} else {
 			queued += bs.pending_slots;
 		}
@@ -1377,7 +1941,9 @@ std::string CinderServer::format_metrics() const
 	   << "# TYPE cinder_serve_constrained_requests_total counter\n"
 	   << "cinder_serve_constrained_requests_total " << constrained_requests_total_.load(std::memory_order_relaxed) << "\n"
 	   << "# TYPE cinder_serve_tool_calls_total counter\n"
-	   << "cinder_serve_tool_calls_total " << tool_calls_total_.load(std::memory_order_relaxed) << "\n";
+	   << "cinder_serve_tool_calls_total " << tool_calls_total_.load(std::memory_order_relaxed) << "\n"
+	   << "# TYPE cinder_serve_embedding_requests_total counter\n"
+	   << "cinder_serve_embedding_requests_total " << embedding_requests_total_.load(std::memory_order_relaxed) << "\n";
 	return ss.str();
 }
 
@@ -1396,7 +1962,11 @@ void CinderServer::handle_connection(int fd)
 	if (rrc < 0)
 		return;
 	if (rrc > 0) {
-		send_json_error(fd, rrc, http_status_text(rrc));
+		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
+		if (req.path == "/v1/messages")
+			send_anthropic_error(fd, rrc, http_status_text(rrc));
+		else
+			send_json_error(fd, rrc, http_status_text(rrc));
 		return;
 	}
 
@@ -1450,24 +2020,130 @@ void CinderServer::handle_connection(int fd)
 		handle_completions(fd, req.body);
 		return;
 	}
+	if (req.path == "/v1/embeddings") {
+		if (!require_method("POST"))
+			return;
+		handle_embeddings(fd, req.body);
+		return;
+	}
+	if (req.path == "/v1/messages") {
+		if (req.method != "POST") {
+			send_anthropic_error(fd, 405, "method not allowed");
+			return;
+		}
+		handle_anthropic_messages(fd, req.body);
+		return;
+	}
+	if (req.path == "/v1/responses") {
+		if (!require_method("POST"))
+			return;
+		handle_responses(fd, req.body);
+		return;
+	}
 
 	send_json_error(fd, 404, "unknown endpoint: " + req.path);
 }
 
-bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out)
+bool CinderServer::parse_ready_json_request(int fd, const std::string &body, JsonValue &out, ApiErrorStyle style)
 {
+	auto reject = [&](int code, const std::string &msg, const char *openai_type) {
+		if (style == ApiErrorStyle::Anthropic)
+			send_anthropic_error(fd, code, msg);
+		else
+			send_json_error(fd, code, msg, openai_type);
+	};
 	if (phase_.load(std::memory_order_acquire) != Phase::Ready) {
-		send_json_error(fd, 503, "server not ready", "service_unavailable");
+		reject(503, "server not ready", "service_unavailable");
 		return false;
 	}
 	std::string perr;
 	JsonParseOptions po;
 	po.preserve_key_order = true; /* tool schemas / response_format property order is significant */
 	if (json_parse(body, out, &perr, po) != 0 || !out.is_object()) {
-		send_json_error(fd, 400, perr.empty() ? "invalid JSON body" : perr);
+		reject(400, perr.empty() ? "invalid JSON body" : perr, "invalid_request_error");
 		return false;
 	}
 	return true;
+}
+
+/* A protocol request in engine terms: what prepare_adapter_job turns into a PendingJob. */
+struct CinderServer::AdapterJobSpec {
+	const std::vector<ChatMessage>  *messages            = nullptr;
+	const std::vector<ToolFunction> *tools               = nullptr;
+	const JsonValue                 *chat_tools          = nullptr; /* OpenAI `tools` array, rendered by the chat template */
+	ToolChoice                       tool_choice;
+	bool                             parallel_tool_calls = true;
+	ResponseFormat                   format;
+	bool                             enable_thinking     = false;
+	uint32_t                         max_tokens          = 0u; /* 0: the server default */
+	float                            temperature         = -1.0f;
+	float                            top_p               = -1.0f;
+	int32_t                          top_k               = -1;
+	const std::vector<std::string>  *stop_sequences      = nullptr;
+};
+
+struct CinderServer::PreparedAdapterJob {
+	std::shared_ptr<PendingJob>        job;
+	std::shared_ptr<GrammarConstraint> constraint; /* null when the request is unconstrained */
+	ToolCallFormat                     tool_format     = ToolCallFormat::None;
+	bool                               tools_active    = false;
+	bool                               split_reasoning = false;
+};
+
+int CinderServer::prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err)
+{
+	out.split_reasoning = reasoning_enabled_for_model() && spec.enable_thinking;
+	out.tool_format     = tool_call_format_for(engine_.config().arch, engine_.tokenizer().has_llama3_chat_tokens());
+	out.tools_active    = !spec.tools->empty() && spec.tool_choice.mode != ToolChoiceMode::None;
+	if (out.tools_active && out.tool_format == ToolCallFormat::None) {
+		err = "tool calling is not supported for this model's chat template";
+		return 400;
+	}
+
+	/* With reasoning enabled the answer may follow one <think>...</think> block, which the grammar admits. */
+	GrammarRootOptions root_opts;
+	if (out.split_reasoning) {
+		root_opts.optional_block_open  = "<think>";
+		root_opts.optional_block_close = "</think>";
+	}
+	std::shared_ptr<const Grammar> grammar;
+	if (build_request_grammar(out.tools_active, out.tool_format, *spec.tools, spec.tool_choice, spec.parallel_tool_calls,
+				  spec.format, root_opts, grammar, err) != 0)
+		return 400;
+	if (grammar)
+		out.constraint = std::make_shared<GrammarConstraint>(grammar, token_trie());
+
+	auto job             = std::make_shared<PendingJob>();
+	job->req.max_tokens  = spec.max_tokens != 0u ? spec.max_tokens
+						     : (opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
+	job->req.temperature = spec.temperature;
+	job->req.top_p       = spec.top_p;
+	job->req.top_k       = spec.top_k;
+	if (spec.stop_sequences)
+		job->req.stop_strings = *spec.stop_sequences;
+
+	uint32_t sys_prefix_len = 0u;
+	engine_.tokenizer().format_messages(engine_.config().arch, *spec.messages, true, spec.enable_thinking,
+					    job->req.prompt_ids, &sys_prefix_len, out.tools_active ? spec.chat_tools : nullptr);
+	job->req.prefix_checkpoint_pos = sys_prefix_len;
+	if (job->req.prompt_ids.empty()) {
+		err = "formatted prompt is empty";
+		return 400;
+	}
+	if (job->req.prompt_ids.size() > engine_.options().context_len) {
+		err = "prompt is too long: " + std::to_string(job->req.prompt_ids.size()) +
+		      " tokens exceed the server context_len (" + std::to_string(engine_.options().context_len) + ")";
+		return 400;
+	}
+	if (job->req.prompt_ids.size() > engine_.effective_kv_seq_limit()) {
+		err = "prompt is too long: " + std::to_string(job->req.prompt_ids.size()) +
+		      " tokens exceed the --kv-pool-tokens capacity (" + std::to_string(engine_.effective_kv_seq_limit()) + ")";
+		return 400;
+	}
+	job->req.cancel_flag = &job->cancel_flag;
+	job->req.constraint  = out.constraint;
+	out.job              = std::move(job);
+	return 0;
 }
 
 int CinderServer::enqueue_and_wait(int fd,
@@ -1496,7 +2172,7 @@ int CinderServer::enqueue_and_wait(int fd,
 	 * in ::send() on a slow or stalled client socket. Always wait for job->done
 	 * even after cancellation/error so the worker releases the slot cleanly.
 	 */
-	std::deque<std::pair<int32_t, std::string>> local_tokens;
+	std::deque<QueuedToken> local_tokens;
 	for (;;) {
 		bool is_done = false;
 		{
@@ -1516,8 +2192,12 @@ int CinderServer::enqueue_and_wait(int fd,
 				for (const auto &tk : local_tokens) {
 					if (job->cancel_flag.load(std::memory_order_relaxed))
 						break;
-					if (job->on_token)
-						job->on_token(tk.first, tk.second);
+					if (tk.is_logprob) {
+						if (job->on_logprob)
+							job->on_logprob(tk.id, tk.logprob);
+					} else if (job->on_token) {
+						job->on_token(tk.id, tk.piece);
+					}
 				}
 			} catch (...) {
 				job->cancel_flag.store(true, std::memory_order_relaxed);
@@ -1535,6 +2215,224 @@ int CinderServer::enqueue_and_wait(int fd,
 		}
 	}
 	return 0;
+}
+
+int CinderServer::enqueue_embed_and_wait(int fd,
+					 const std::shared_ptr<EmbedJob> &job,
+					 const char *&reject_msg)
+{
+	reject_msg = nullptr;
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+			reject_msg = "server shutting down";
+			return 503;
+		}
+		if (embed_queue_.size() >= opts_.max_queue) {
+			reject_msg = "inference queue full";
+			return 503;
+		}
+		embed_queue_.push_back(job);
+	}
+	queue_cv_.notify_one();
+
+	/* The worker thread computes; this client thread only waits, watching for a client that went away. */
+	for (;;) {
+		{
+			std::unique_lock<std::mutex> jlk(job->mu);
+			if (!job->done)
+				job->cv.wait_for(jlk, std::chrono::milliseconds(25), [&]() { return job->done; });
+			if (job->done)
+				break;
+		}
+		if (!job->cancel_flag.load(std::memory_order_relaxed) && peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			queue_cv_.notify_one();
+		}
+	}
+	return 0;
+}
+
+void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
+{
+	embedding_requests_total_.fetch_add(1u, std::memory_order_relaxed);
+	/* The engine is idle while an embedding runs on slot 0: report the server busy for the whole job. */
+	active_requests_.store(1u, std::memory_order_relaxed);
+	int rc = 0;
+	std::string err;
+	uint64_t tokens = 0u;
+	job->out.assign(job->inputs.size(), {});
+	for (size_t i = 0u; i < job->inputs.size(); i++) {
+		if (stop_requested_.load(std::memory_order_acquire)) {
+			rc  = -ECANCELED;
+			err = "server shutting down";
+			break;
+		}
+		if (job->cancel_flag.load(std::memory_order_relaxed)) {
+			rc  = -ECANCELED;
+			err = "request cancelled";
+			break;
+		}
+		std::string ierr;
+		rc = engine_.embed_sequence(job->inputs[i], job->pool, /*l2_normalize=*/true, job->out[i], &ierr);
+		if (rc != 0) {
+			err = ierr.empty() ? "embedding failed" : ierr;
+			break;
+		}
+		tokens += job->inputs[i].size();
+	}
+	if (rc == 0)
+		prompt_tokens_total_.fetch_add(tokens, std::memory_order_relaxed);
+	/* Idle again before the client is released: a status poll right after the response must not see a stale 1. */
+	active_requests_.store(0u, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lk(job->mu);
+		job->rc   = rc;
+		job->err  = err;
+		job->done = true;
+	}
+	job->cv.notify_all();
+}
+
+void CinderServer::handle_embeddings(int fd, const std::string &body)
+{
+	JsonValue j;
+	if (!parse_ready_json_request(fd, body, j))
+		return;
+
+	const uint32_t d_model = engine_.config().d_model;
+	const uint32_t vocab   = engine_.config().vocab_size;
+
+	const JsonValue *in = j.find("input");
+	if (!in || in->is_null()) {
+		send_json_error(fd, 400,
+				"missing 'input': a string, an array of strings, an array of token ids or an array of token id arrays");
+		return;
+	}
+	auto job = std::make_shared<EmbedJob>();
+	std::string perr;
+	if (parse_embedding_input(*in, engine_.tokenizer(), vocab, job->inputs, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+	uint64_t prompt_tokens = 0u;
+	for (const std::vector<int32_t> &ids : job->inputs) {
+		if (ids.size() > engine_.options().context_len) {
+			send_json_error(fd, 400, "an input exceeds the model context (context_len=" +
+						 std::to_string(engine_.options().context_len) + " tokens)");
+			return;
+		}
+		if (ids.size() > engine_.effective_kv_seq_limit()) {
+			send_json_error(fd, 400, "an input exceeds --kv-pool-tokens capacity");
+			return;
+		}
+		prompt_tokens += ids.size();
+	}
+
+	bool base64 = false;
+	if (const JsonValue *ef = j.find("encoding_format"); ef && !ef->is_null()) {
+		if (!ef->is_string() || (ef->as_string() != "float" && ef->as_string() != "base64")) {
+			send_json_error(fd, 400, "'encoding_format' must be \"float\" or \"base64\"");
+			return;
+		}
+		base64 = (ef->as_string() == "base64");
+	}
+	uint32_t dims = d_model;
+	if (const JsonValue *dv = j.find("dimensions"); dv && !dv->is_null()) {
+		int64_t v = 0;
+		if (!json_integer(*dv, v) || v < 1 || v > static_cast<int64_t>(d_model)) {
+			send_json_error(fd, 400, "'dimensions' must be an integer between 1 and " + std::to_string(d_model));
+			return;
+		}
+		dims = static_cast<uint32_t>(v);
+	}
+	if (const JsonValue *pv = j.find("pooling"); pv && !pv->is_null()) {
+		if (!pv->is_string() || (pv->as_string() != "mean" && pv->as_string() != "last")) {
+			send_json_error(fd, 400, "'pooling' must be \"mean\" or \"last\"");
+			return;
+		}
+		job->pool = (pv->as_string() == "last") ? EmbedPoolMode::LastToken : EmbedPoolMode::Mean;
+	}
+
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_embed_and_wait(fd, job, reject_msg); rej != 0) {
+		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ECANCELED) {
+			if (!job->cancel_flag.load(std::memory_order_relaxed))
+				send_json_error(fd, 503, job->err.empty() ? "request cancelled" : job->err, "service_unavailable");
+		} else if (job->rc == -ENOTSUP) {
+			send_json_error(fd, 501, "embeddings are not supported by this model or backend", "server_error");
+		} else if (job->rc == -EINVAL || job->rc == -ENOSPC) {
+			send_json_error(fd, 400, job->err.empty() ? "invalid embedding input" : job->err);
+		} else {
+			send_json_error(fd, 500, job->err.empty() ? "embedding failed" : job->err, "server_error");
+		}
+		return;
+	}
+
+	std::string out = R"({"object":"list","data":[)";
+	char num[32];
+	for (size_t i = 0u; i < job->out.size(); i++) {
+		std::vector<float> &v = job->out[i];
+		if (v.size() != d_model) {
+			send_json_error(fd, 500, "embedding has an unexpected size", "server_error");
+			return;
+		}
+		if (dims < d_model) {
+			/* Matryoshka: keep the leading `dims` values and re-normalize them to unit length. */
+			v.resize(dims);
+			double ss = 0.0;
+			for (float x : v)
+				ss += static_cast<double>(x) * static_cast<double>(x);
+			if (ss > 0.0 && std::isfinite(ss)) {
+				const double inv = 1.0 / std::sqrt(ss);
+				for (float &x : v)
+					x = static_cast<float>(static_cast<double>(x) * inv);
+			}
+		}
+		for (float x : v) {
+			if (!std::isfinite(x)) {
+				send_json_error(fd, 500, "the model produced a non-finite embedding", "server_error");
+				return;
+			}
+		}
+		if (i != 0u)
+			out.push_back(',');
+		out += R"({"object":"embedding","index":)" + std::to_string(i) + R"(,"embedding":)";
+		if (base64) {
+			std::vector<uint8_t> bytes(v.size() * 4u);
+			for (size_t k = 0u; k < v.size(); k++) {
+				uint32_t u = 0u;
+				std::memcpy(&u, &v[k], sizeof(u));
+				bytes[4u * k + 0u] = static_cast<uint8_t>(u & 0xFFu);
+				bytes[4u * k + 1u] = static_cast<uint8_t>((u >> 8) & 0xFFu);
+				bytes[4u * k + 2u] = static_cast<uint8_t>((u >> 16) & 0xFFu);
+				bytes[4u * k + 3u] = static_cast<uint8_t>((u >> 24) & 0xFFu);
+			}
+			out.push_back('"');
+			out += base64_encode(bytes.data(), bytes.size());
+			out.push_back('"');
+		} else {
+			out.push_back('[');
+			for (size_t k = 0u; k < v.size(); k++) {
+				if (k != 0u)
+					out.push_back(',');
+				const int n = std::snprintf(num, sizeof(num), "%.9g", static_cast<double>(v[k]));
+				out.append(num, static_cast<size_t>(n > 0 ? n : 0));
+			}
+			out.push_back(']');
+		}
+		out.push_back('}');
+	}
+	out += R"(],"model":)";
+	json_append_escaped(out, model_alias_);
+	out += R"(,"usage":{"prompt_tokens":)" + std::to_string(prompt_tokens) + R"(,"total_tokens":)" +
+	       std::to_string(prompt_tokens) + "}}";
+	send_http_response(fd, 200, "application/json", out);
 }
 
 void CinderServer::handle_chat_completions(int fd, const std::string &body)
@@ -1629,6 +2527,10 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
+	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/false, job->req, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
 
 	uint32_t sys_prefix_len = 0u;
 	engine_.tokenizer().format_messages(
@@ -1680,6 +2582,8 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	std::string full_content;
 	bool sent_role = false;
 	SseStream sse{fd, job->cancel_flag};
+	std::vector<TokenLogprob> lp_all;     /* non-streaming: the logprobs of every visible token */
+	std::vector<TokenLogprob> lp_pending; /* streaming: collected since the last delta chunk */
 
 	auto send_sse_delta = [&](const std::string &reasoning,
 				  const std::string &content,
@@ -1712,6 +2616,10 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 			ch["index"]         = 0;
 			ch["delta"]         = std::move(delta);
 			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
+			if (!lp_pending.empty()) {
+				ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), lp_pending);
+				lp_pending.clear();
+			}
 			choices.push_back(std::move(ch));
 		}
 		chunk["choices"] = std::move(choices);
@@ -1729,6 +2637,13 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 						     static_cast<int64_t>(calls_sent)));
 			send_sse_delta("", "", nullptr, nullptr, &arr);
 		}
+	};
+
+	job->on_logprob = [&](int32_t, const TokenLogprob &lp) {
+		if (stream)
+			lp_pending.push_back(lp);
+		else
+			lp_all.push_back(lp);
 	};
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
@@ -1848,6 +2763,8 @@ void CinderServer::handle_chat_completions(int fd, const std::string &body)
 	ch["index"]         = 0;
 	ch["message"]       = std::move(msg);
 	ch["finish_reason"] = finish_reason;
+	if (job->req.include_logprobs)
+		ch["logprobs"] = chat_logprobs_json(engine_.tokenizer(), lp_all);
 
 	JsonValue choices = JsonValue::make_array();
 	choices.push_back(std::move(ch));
@@ -1890,6 +2807,15 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 
 	auto job = std::make_shared<PendingJob>();
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
+	std::string sampling_err;
+	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/true, job->req, sampling_err) != 0) {
+		send_json_error(fd, 400, sampling_err);
+		return;
+	}
+	if (job->req.include_logprobs && echo) {
+		send_json_error(fd, 400, "'logprobs' cannot be combined with 'echo' (prompt logprobs are not available)");
+		return;
+	}
 	job->req.prompt_ids = engine_.tokenizer().encode(prompt_text, false);
 	if (job->req.prompt_ids.empty()) {
 		send_json_error(fd, 400, "prompt tokenized to empty sequence");
@@ -1913,6 +2839,9 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	std::string full_text = echo ? prompt_text : "";
 	bool echo_sent = false;
 	SseStream sse{fd, job->cancel_flag};
+	std::vector<TokenLogprob> lp_all;
+	std::vector<TokenLogprob> lp_pending;
+	size_t lp_text_offset = 0u; /* running character offset of the logprob tokens in the completion text */
 
 	auto send_sse_text = [&](const std::string &txt,
 				 const char *finish_reason,
@@ -1931,12 +2860,23 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 			ch["index"]         = 0;
 			ch["text"]          = txt;
 			ch["finish_reason"] = finish_reason ? JsonValue(finish_reason) : JsonValue(nullptr);
+			if (!lp_pending.empty()) {
+				ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), lp_pending, lp_text_offset);
+				lp_pending.clear();
+			}
 			choices.push_back(std::move(ch));
 		}
 		chunk["choices"] = std::move(choices);
 		if (usage_obj != nullptr)
 			chunk["usage"] = *usage_obj;
 		(void)sse.send_json(chunk);
+	};
+
+	job->on_logprob = [&](int32_t, const TokenLogprob &lp) {
+		if (stream)
+			lp_pending.push_back(lp);
+		else
+			lp_all.push_back(lp);
 	};
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
@@ -2009,6 +2949,8 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	ch["index"]         = 0;
 	ch["text"]          = full_text;
 	ch["finish_reason"] = finish_reason;
+	if (job->req.include_logprobs)
+		ch["logprobs"] = completion_logprobs_json(engine_.tokenizer(), lp_all, lp_text_offset);
 
 	JsonValue choices = JsonValue::make_array();
 	choices.push_back(std::move(ch));
@@ -2022,6 +2964,232 @@ void CinderServer::handle_completions(int fd, const std::string &body)
 	resp["usage"]   = std::move(usage);
 
 	send_http_response(fd, 200, "application/json", json_stringify(resp));
+}
+
+void CinderServer::handle_anthropic_messages(int fd, const std::string &body)
+{
+	JsonValue j;
+	if (!parse_ready_json_request(fd, body, j, ApiErrorStyle::Anthropic))
+		return;
+	AnthropicParseResult p;
+	std::string perr;
+	if (parse_anthropic_messages_request(j, p, perr) != 0) {
+		send_anthropic_error(fd, 400, perr);
+		return;
+	}
+
+	AdapterJobSpec spec;
+	spec.messages            = &p.messages;
+	spec.tools               = &p.tools;
+	spec.chat_tools          = &p.chat_tools;
+	spec.tool_choice         = p.tool_choice;
+	spec.parallel_tool_calls = p.parallel_tool_calls;
+	spec.enable_thinking     = p.enable_thinking;
+	spec.max_tokens          = p.max_tokens;
+	spec.temperature         = p.temperature;
+	spec.top_p               = p.top_p;
+	spec.top_k               = p.top_k;
+	spec.stop_sequences      = &p.stop_sequences;
+	PreparedAdapterJob prep;
+	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
+		send_anthropic_error(fd, code, perr);
+		return;
+	}
+	const std::shared_ptr<PendingJob> job = prep.job;
+
+	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
+					static_cast<uint32_t>(job->req.prompt_ids.size()));
+	SseStream sse{fd, job->cancel_flag};
+	auto emit = [&](const std::string &frames) {
+		if (!frames.empty())
+			(void)sse.send_raw(frames);
+	};
+	/* A failure is an HTTP error until the first event has gone out, an in-band error event after. */
+	auto fail = [&](int code, const std::string &msg) {
+		if (!sse.started) {
+			send_anthropic_error(fd, code, msg);
+		} else {
+			emit(builder.error(anthropic_error_type_for_status(code), msg));
+			sse.finish_eof();
+		}
+	};
+	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools, prep.constraint != nullptr,
+			    p.parallel_tool_calls,
+			    {[&](const std::string &t) { emit(builder.add_thinking(t)); },
+			     [&](const std::string &t) { emit(builder.add_text(t)); },
+			     [&](const ParsedToolCall &c) {
+				     emit(builder.add_tool_use(make_anthropic_tool_use_id(), c.name, c.arguments));
+			     }});
+
+	job->on_token = [&](int32_t tok_id, const std::string &piece) {
+		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+			return;
+		if (peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			sse.ok = false;
+			return;
+		}
+		router.feed(piece);
+	};
+
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+		send_anthropic_error(fd, rej, reject_msg ? reject_msg : "service unavailable");
+		return;
+	}
+	if (job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+		sse.finish_eof(); /* the client went away (or stopped reading) */
+		return;
+	}
+	if (job->stats.cancelled || job->rc == -ECANCELED) {
+		fail(503, job->err.empty() ? "request cancelled" : job->err);
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ENOSPC)
+			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
+		else
+			fail(500, job->err.empty() ? "generation failed" : job->err);
+		return;
+	}
+	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty end_turn. */
+	if (prep.constraint && prep.constraint->overflowed()) {
+		fail(500, "the tool grammar exceeded the decoder's parse-state limit; simplify the tool input_schema "
+			  "(fewer anyOf branches or optional properties)");
+		return;
+	}
+
+	router.finish();
+	const RunStats &st        = job->stats;
+	const size_t    n_calls   = router.tool_calls();
+	const bool      hit_length = std::strcmp(compute_finish_reason(job->req, st, engine_.tokenizer()), "length") == 0;
+	if (n_calls > 0u)
+		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
+	const char *stop_reason = anthropic_stop_reason(hit_length, st.stopped_by_sequence, n_calls > 0u);
+	const std::string stop_sequence =
+		std::strcmp(stop_reason, "stop_sequence") == 0 ? st.matched_stop : std::string();
+	const AnthropicUsage usage = anthropic_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens);
+	emit(builder.finish(stop_reason, stop_sequence, usage));
+	if (p.stream) {
+		sse.finish_eof();
+		return;
+	}
+	send_http_response(fd, 200, "application/json",
+			   format_anthropic_message_response(builder.id(), model_alias_, builder.blocks(), stop_reason,
+							     stop_sequence, usage));
+}
+
+void CinderServer::handle_responses(int fd, const std::string &body)
+{
+	JsonValue j;
+	if (!parse_ready_json_request(fd, body, j))
+		return;
+	ResponsesParseResult p;
+	std::string perr;
+	if (parse_openai_responses_request(j, p, perr) != 0) {
+		send_json_error(fd, 400, perr);
+		return;
+	}
+
+	AdapterJobSpec spec;
+	spec.messages            = &p.messages;
+	spec.tools               = &p.tools;
+	spec.chat_tools          = &p.chat_tools;
+	spec.tool_choice         = p.tool_choice;
+	spec.parallel_tool_calls = p.parallel_tool_calls;
+	if (p.text_format.kind == ResponsesTextFormat::Kind::JsonObject) {
+		spec.format.kind = ResponseFormat::Kind::JsonObject;
+	} else if (p.text_format.kind == ResponsesTextFormat::Kind::JsonSchema) {
+		spec.format.kind   = ResponseFormat::Kind::JsonSchema;
+		spec.format.schema = &p.text_format.schema;
+	}
+	spec.enable_thinking = p.enable_thinking.value_or(opts_.default_enable_thinking);
+	spec.max_tokens      = p.max_output_tokens;
+	spec.temperature     = p.temperature;
+	spec.top_p           = p.top_p;
+	PreparedAdapterJob prep;
+	if (const int code = prepare_adapter_job(spec, prep, perr); code != 0) {
+		send_json_error(fd, code, perr);
+		return;
+	}
+	const std::shared_ptr<PendingJob> job = prep.job;
+
+	ResponsesBuilder builder(make_responses_id("resp_"), model_alias_, static_cast<int64_t>(std::time(nullptr)), p.echo,
+				 p.stream);
+	SseStream sse{fd, job->cancel_flag};
+	auto emit = [&](const std::string &frames) {
+		if (!frames.empty())
+			(void)sse.send_raw(frames);
+	};
+	/* A failure is an HTTP error until the first event has gone out, a response.failed event after. */
+	auto fail = [&](int code, const std::string &msg) {
+		if (!sse.started) {
+			send_json_error(fd, code, msg,
+					code == 400 ? "invalid_request_error"
+						    : (code == 503 ? "service_unavailable" : "server_error"));
+		} else {
+			emit(builder.fail(code == 400 ? "invalid_request_error" : "server_error", msg));
+			sse.finish_eof();
+		}
+	};
+	OutputRouter router(prep.split_reasoning, prep.tools_active, prep.tool_format, &p.tools, prep.constraint != nullptr,
+			    p.parallel_tool_calls,
+			    {[&](const std::string &t) { emit(builder.add_reasoning(t)); },
+			     [&](const std::string &t) { emit(builder.add_text(t)); },
+			     [&](const ParsedToolCall &c) { emit(builder.add_function_call(make_tool_call_id(), c.name, c.arguments)); }});
+
+	job->on_token = [&](int32_t tok_id, const std::string &piece) {
+		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
+			return;
+		if (peer_disconnected(fd)) {
+			job->cancel_flag.store(true, std::memory_order_relaxed);
+			sse.ok = false;
+			return;
+		}
+		router.feed(piece);
+	};
+
+	const char *reject_msg = nullptr;
+	if (int rej = enqueue_and_wait(fd, job, reject_msg); rej != 0) {
+		send_json_error(fd, rej, reject_msg ? reject_msg : "service unavailable", "service_unavailable");
+		return;
+	}
+	if (job->cancel_flag.load(std::memory_order_relaxed) || !sse.ok) {
+		sse.finish_eof(); /* the client went away (or stopped reading) */
+		return;
+	}
+	if (job->stats.cancelled || job->rc == -ECANCELED) {
+		fail(503, job->err.empty() ? "request cancelled" : job->err);
+		return;
+	}
+	if (job->rc != 0) {
+		if (job->rc == -ENOSPC)
+			fail(400, job->err.empty() ? "prompt exceeds KV pool capacity" : job->err);
+		else
+			fail(500, job->err.empty() ? "generation failed" : job->err);
+		return;
+	}
+	/* The grammar outgrew the matcher's state cap mid-decode: report it instead of an empty "completed". */
+	if (prep.constraint && prep.constraint->overflowed()) {
+		fail(500, "the text.format / tool grammar exceeded the decoder's parse-state limit; simplify the schema "
+			  "(fewer anyOf branches or optional properties)");
+		return;
+	}
+
+	router.finish();
+	const RunStats &st         = job->stats;
+	const size_t    n_calls    = router.tool_calls();
+	const bool      hit_length = std::strcmp(compute_finish_reason(job->req, st, engine_.tokenizer()), "length") == 0;
+	if (n_calls > 0u)
+		tool_calls_total_.fetch_add(n_calls, std::memory_order_relaxed);
+	const ResponsesUsage usage =
+		responses_usage(st.prompt_tokens, st.cached_prompt_tokens, st.generated_tokens, router.reasoning_tokens());
+	emit(builder.finish(hit_length, usage));
+	if (p.stream) {
+		sse.finish_eof();
+		return;
+	}
+	send_http_response(fd, 200, "application/json", builder.response_json());
 }
 
 } /* namespace cinder */

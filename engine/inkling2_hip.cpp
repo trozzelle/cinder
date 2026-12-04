@@ -983,15 +983,11 @@ public:
 		if (!logits_out || n_tokens == 0u || n_tokens > n_hidden_ || n_tokens > depth_n_tokens_ ||
 		    final_blocks_ == 0u)
 			return -EINVAL;
-		const uint32_t d     = cfg_.d_model;
 		const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
 		const uint32_t n_out = last_token_only ? 1u : n_tokens;
 		const uint32_t vocab = cfg_.vocab_size; /* unpadded rows only */
 
-		/* Depth mix of the final residual stream with every block state, with fused output RMSNorm. */
-		int rc = k_mix(s_.blocks + static_cast<size_t>(first) * d, blk_stride(), final_blocks_,
-			       s_.x + static_cast<size_t>(first) * d, output_res_query_, output_norm_,
-			       s_.f, 0u, n_out, 1u, d, kMixNormEps, cfg_.rms_eps);
+		int rc = run_depth_head(first, n_out);
 		if (rc != 0)
 			return rc;
 
@@ -1015,6 +1011,38 @@ public:
 			return rc;
 		}
 		return sync();
+	}
+
+	/* Embedding rows: depth head and output norm of every token, before lm_head and the logit softcap. */
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!model_loaded_)
+			return -EINVAL;
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!out_hidden || n_tokens == 0u || n_tokens > n_hidden_ || n_tokens > depth_n_tokens_ ||
+		    final_blocks_ == 0u)
+			return -EINVAL;
+
+		int rc = run_depth_head(0u, n_tokens);
+		if (rc != 0)
+			return rc;
+		rc = memcpy_async(out_hidden, s_.f, static_cast<size_t>(n_tokens) * cfg_.d_model * sizeof(float),
+				  kHipMemcpyDeviceToHost);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		return sync();
+	}
+
+	/* Depth mix of the final residual stream with every block state, with fused output RMSNorm, into s_.f. */
+	int run_depth_head(uint32_t first, uint32_t n_out)
+	{
+		const uint32_t d = cfg_.d_model;
+		return k_mix(s_.blocks + static_cast<size_t>(first) * d, blk_stride(), final_blocks_,
+			     s_.x + static_cast<size_t>(first) * d, output_res_query_, output_norm_,
+			     s_.f, 0u, n_out, 1u, d, kMixNormEps, cfg_.rms_eps);
 	}
 
 	/*

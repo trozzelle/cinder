@@ -8,6 +8,9 @@
  *   - Qwen3.5/3.6 MoE (qwen35moe: routed top-K + sigmoid-gated shared expert + MTP)
  *   - Qwen3.8-Flash-Next (qwen4exp: mHC 4-stream + QSA sparse indexer + PLE + Q5_1 MoE + MTP)
  *   - Inkling 2 (inkling2_loop: looped core, depth residuals, relative-bias/sink attention): inkling2_ops.hip
+ *   - DeepSeek-family MLA (deepseek2: DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2): compressed [c_kv | k_pe] paged
+ *       latent KV, absorbed Split-K decode, decompressed asymmetric-head flash prefill and noaux_tc MoE routing:
+ *       mla_ops.hip (its matrix multiplications go through the quant registry like every other layer)
  *   - Modular quantization kernels:
  *       * quant_ggml.hip: 12 GGML block types (F32..BF16, IQ4_NL, NVFP4) + Inkling 2 SiTU gate-up
  *       * quant_mlx.hip:  native zero-copy 3-plane MLX Affine Q4/Q8 G32/G64/G128
@@ -1005,6 +1008,10 @@ extern "C" __global__ __launch_bounds__(128) void gqa_splitk_reduce(
 
 /* Stage 1B: tiled paged FlashAttention prefill; consumes KV_TYPE_*, KV_BLOCK_SIZE, kv_pool_row_offset, kv_load_elem above. */
 #include "hip_flash_attn.hip"
+
+/* DeepSeek-family MLA: compressed-KV commit / gather, absorbed Split-K decode, decompressed flash prefill and
+ * noaux_tc MoE routing; consumes the paged-KV helpers above and the FlashAttention constants / helpers just included. */
+#include "mla_ops.hip"
 
 /* -------------------------------------------------------------------------- */
 /* 6 & 7. Elementwise helpers: swiglu_mul, add_residual, zero_f32, concat_2d  */

@@ -17,12 +17,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <random>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -118,17 +120,75 @@ inline EngineOptions effective_opts_for(const EngineOptions &base, const Generat
 }
 
 /*
- * Sample one token from a host logits row, applying the request's grammar
- * constraint (structured outputs / forced tool calls) when present: mask the
- * row in place, sample, then advance the constraint with the chosen token.
+ * Per-request sampling state that follows a request through preemption and resume: the validated penalties,
+ * the tokens generated so far (frequency / presence penalties count generated tokens only, never the prompt)
+ * and the logprobs of tokens whose text a stop-sequence filter is still holding back.
+ */
+struct SlotSampling {
+	struct PendingLogprob {
+		size_t       start = 0u; /* byte offset of the token's text in the decoded output */
+		size_t       end   = 0u;
+		TokenLogprob lp;
+	};
+
+	SamplingPenalties                     penalties;
+	bool                                  penalties_active = false;
+	std::unordered_map<int32_t, uint32_t> gen_counts;
+	std::deque<PendingLogprob>            pending;
+	size_t                                text_bytes     = 0u; /* decoded bytes of every token fed to the stop filter */
+	size_t                                released_bytes = 0u; /* bytes the stop filter has let through so far */
+};
+
+/*
+ * Hands over, in generation order, the pending logprobs whose token text has been released: entirely
+ * (end <= released) or, once a stop sequence matched, also the token that sequence cut through
+ * (start < released), because that token still contributed visible text.
+ */
+void release_logprobs(SlotSampling &s, const TokenLogprobCallback &cb, bool include_partial)
+{
+	while (!s.pending.empty()) {
+		const SlotSampling::PendingLogprob &front = s.pending.front();
+		const bool visible = include_partial ? (front.start < s.released_bytes) : (front.end <= s.released_bytes);
+		if (!visible)
+			break;
+		if (cb)
+			cb(front.lp.token_id, front.lp);
+		s.pending.pop_front();
+	}
+}
+
+/*
+ * No stop sequence matched: whatever the filter still holds is visible text, so the logprobs of its
+ * tokens are released just before the tail text that completes them.
+ */
+void emit_stop_tail(StopSequenceFilter &filter, SlotSampling &samp, const BatchSubmitItem &item)
+{
+	const std::string tail = filter.finish();
+	samp.released_bytes += tail.size();
+	release_logprobs(samp, item.on_logprob, /*include_partial=*/false);
+	if (!tail.empty() && item.on_token)
+		item.on_token(-1, tail);
+}
+
+/*
+ * Sample one token from a host logits row. The order is part of the contract: frequency / presence
+ * penalties and logit_bias first, then the request's grammar constraint (structured outputs / forced tool
+ * calls) masks the row in place - so a grammar-forbidden token stays -inf whatever its bias -, then the
+ * token is sampled, its logprob (when requested) is taken from that very row, and finally the constraint
+ * advances with the chosen token.
  */
 inline int32_t sample_request_token(float *logits, uint32_t vocab, const GenerateRequest &req,
-				    const EngineOptions &opts, std::mt19937_64 &rng)
+				    const SlotSampling &samp, const EngineOptions &opts, std::mt19937_64 &rng,
+				    TokenLogprob *lp_out)
 {
+	if (samp.penalties_active)
+		apply_sampling_penalties_and_bias(logits, vocab, samp.penalties, samp.gen_counts);
 	TokenConstraint *c = req.constraint.get();
 	if (c)
 		c->mask_logits(logits, vocab);
 	const int32_t tok = sample_token(logits, vocab, opts, rng);
+	if (lp_out)
+		*lp_out = compute_token_logprob(logits, vocab, tok, req.top_logprobs);
 	if (c)
 		(void)c->accept_token(tok);
 	return tok;
@@ -422,7 +482,7 @@ struct DualGpuEngine::ExecState {
 	bool try_resume_preempted(uint32_t free_sid, bool has_external_waiters);
 	void admit_pending(bool has_external_waiters);
 	void finish_slot(uint32_t slot_id, int rc, const std::string &err_msg);
-	void emit_token(SlotCtx &slot, int32_t tok_id);
+	void emit_token(SlotCtx &slot, int32_t tok_id, const TokenLogprob *lp = nullptr);
 	void save_slot_checkpoint(SlotCtx &slot, uint32_t seq_n, bool include_secondary,
 				  size_t mtp_h_offset = 0u);
 
@@ -459,7 +519,11 @@ struct DualGpuEngine::ExecState {
 					  const int32_t *token_ids, bool compute_logits,
 					  bool last_token_only, uint32_t seq_tag,
 					  const std::vector<uint32_t> &stat_slots,
-					  std::string *err);
+					  std::string *err, float *hidden_out = nullptr);
+
+	int embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool, bool l2_normalize,
+			   std::vector<float> &out, std::string *err);
+	int run_embed_chunk(const int32_t *ids, uint32_t p, uint32_t n, float *hidden_out, std::string *err);
 };
 
 struct DualGpuEngine::ExecState::SlotCtx {
@@ -470,6 +534,7 @@ struct DualGpuEngine::ExecState::SlotCtx {
 	std::mt19937_64 rng;
 	StopSequenceFilter stop_filter;
 	RunStats        stats;
+	SlotSampling    samp;
 
 	std::vector<int32_t> processed;
 	uint32_t prompt_pos        = 0u;
@@ -496,6 +561,7 @@ struct DualGpuEngine::ExecState::SlotCtx {
 		item                 = BatchSubmitItem{};
 		stop_filter          = StopSequenceFilter{};
 		stats                = RunStats{};
+		samp                 = SlotSampling{};
 		processed.clear();
 		prompt_pos           = 0u;
 		pos                  = 0u;
@@ -518,6 +584,7 @@ struct DualGpuEngine::ExecState::PreemptedSlot {
 	std::mt19937_64      rng;
 	StopSequenceFilter   stop_filter;
 	RunStats             stats;
+	SlotSampling         samp;
 	std::vector<int32_t> processed;
 	uint32_t             prompt_pos       = 0u;
 	uint32_t             pos              = 0u;
@@ -833,24 +900,45 @@ void DualGpuEngine::ExecState::transition_slot0_from_spec(SlotCtx &slot)
 	spec_mode_active_.store(false, std::memory_order_relaxed);
 }
 
-void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id)
+void DualGpuEngine::ExecState::emit_token(SlotCtx &slot, int32_t tok_id, const TokenLogprob *lp)
 {
 	slot.stats.generated_ids.push_back(tok_id);
 	slot.stats.generated_tokens++;
+	if (slot.samp.penalties_active)
+		slot.samp.gen_counts[tok_id]++;
 
 	std::string piece = eng_.tok_.decode_token(tok_id);
+	const bool is_eos    = tok_id >= 0 && eng_.tok_.is_eos(tok_id);
+	const bool report_lp = slot.item.req.include_logprobs && slot.item.on_logprob && !is_eos;
 	if (slot.stop_filter.active()) {
-		if (tok_id >= 0 && eng_.tok_.is_eos(tok_id))
+		if (is_eos)
 			return;
+		if (report_lp) {
+			SlotSampling &s = slot.samp;
+			if (lp)
+				s.pending.push_back({s.text_bytes, s.text_bytes + piece.size(), *lp});
+			s.text_bytes += piece.size();
+		}
 		std::string safe = slot.stop_filter.feed(piece);
+		if (report_lp) {
+			slot.samp.released_bytes += safe.size();
+			release_logprobs(slot.samp, slot.item.on_logprob, /*include_partial=*/false);
+			if (slot.stop_filter.stopped()) {
+				release_logprobs(slot.samp, slot.item.on_logprob, /*include_partial=*/true);
+				slot.samp.pending.clear();
+			}
+		}
 		if (!safe.empty() && slot.item.on_token)
 			slot.item.on_token(tok_id, safe);
 		if (slot.stop_filter.stopped()) {
 			slot.stats.stopped_by_sequence = true;
 			slot.stats.matched_stop = slot.stop_filter.matched_stop();
 		}
-	} else if (slot.item.on_token) {
-		slot.item.on_token(tok_id, piece);
+	} else {
+		if (report_lp && lp)
+			slot.item.on_logprob(tok_id, *lp);
+		if (slot.item.on_token)
+			slot.item.on_token(tok_id, piece);
 	}
 }
 
@@ -927,11 +1015,8 @@ void DualGpuEngine::ExecState::finish_slot(uint32_t slot_id, int rc, const std::
 		disable_spec_history_mode(slot);
 
 	if (rc == 0 && slot.stop_filter.active() &&
-	    !slot.stop_filter.stopped() && !slot.stats.cancelled) {
-		std::string tail = slot.stop_filter.finish();
-		if (!tail.empty() && slot.item.on_token)
-			slot.item.on_token(-1, tail);
-	}
+	    !slot.stop_filter.stopped() && !slot.stats.cancelled)
+		emit_stop_tail(slot.stop_filter, slot.samp, slot.item);
 	if (slot.stats.stopped_by_sequence)
 		slot.stats.cancelled = false;
 
@@ -1286,6 +1371,7 @@ int DualGpuEngine::ExecState::preempt_victim_slot(uint32_t victim_id, std::strin
 	pre->rng              = v.rng;
 	pre->stop_filter      = std::move(v.stop_filter);
 	pre->stats            = std::move(v.stats);
+	pre->samp             = std::move(v.samp);
 	pre->processed        = std::move(v.processed);
 	pre->prompt_pos       = v.prompt_pos;
 	pre->pos              = v.pos;
@@ -1479,11 +1565,8 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 			}
 			const bool clean_len_stop = (rrc == -ENOSPC && failed->stats.generated_tokens > 0u);
 			if (clean_len_stop && failed->stop_filter.active() &&
-			    !failed->stop_filter.stopped() && !failed->stats.cancelled) {
-				std::string tail = failed->stop_filter.finish();
-				if (!tail.empty() && failed->item.on_token)
-					failed->item.on_token(-1, tail);
-			}
+			    !failed->stop_filter.stopped() && !failed->stats.cancelled)
+				emit_stop_tail(failed->stop_filter, failed->samp, failed->item);
 			if (failed->stats.stopped_by_sequence)
 				failed->stats.cancelled = false;
 			auto cb = std::move(failed->item.on_done);
@@ -1525,6 +1608,7 @@ bool DualGpuEngine::ExecState::try_resume_preempted(uint32_t free_sid, bool has_
 	slot.rng                  = resumed->rng;
 	slot.stop_filter          = std::move(resumed->stop_filter);
 	slot.stats                = std::move(resumed->stats);
+	slot.samp                 = std::move(resumed->samp);
 	slot.processed            = std::move(resumed->processed);
 	slot.prompt_pos           = resumed->prompt_pos;
 	slot.pos                  = resumed->pos;
@@ -1646,6 +1730,25 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		}
 
 		/*
+		 * Sampling controls beyond the HTTP caps are refused before any backend slot is touched (the server
+		 * already answers 400; this protects every other caller of the engine API).
+		 */
+		SamplingPenalties pen;
+		pen.frequency_penalty = item.req.frequency_penalty;
+		pen.presence_penalty  = item.req.presence_penalty;
+		pen.logit_bias        = item.req.logit_bias;
+		std::string samp_err;
+		if (validate_sampling_penalties(pen, eng_.cfg_.vocab_size, &samp_err) != 0 ||
+		    validate_logprobs_request(item.req.include_logprobs, item.req.top_logprobs, &samp_err) != 0) {
+			update_status_gauges(has_external_waiters);
+			if (item.on_done)
+				item.on_done(-EINVAL, err_stats, samp_err);
+			continue;
+		}
+		/* Penalties, bias and logprobs are exact only on the row a token is sampled from: no solo speculation. */
+		const bool needs_exact_decode = !pen.empty() || item.req.include_logprobs;
+
+		/*
 		 * Option 2 Hybrid Speculative Auto-Switch:
 		 * If slot 0 is currently active in solo speculative mode and a 2nd request
 		 * is being admitted, transition slot 0 cleanly at the round boundary to
@@ -1658,7 +1761,8 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 
 		const bool solo_spec = (eng_.opts_.mode == ExecMode::Speculative &&
 					free_sid == 0u && prior_active == 0u &&
-					remaining_after == 0u && !has_external_waiters);
+					remaining_after == 0u && !has_external_waiters &&
+					!needs_exact_decode);
 
 		auto &slot = *slots_[free_sid];
 		slot.clear();
@@ -1667,6 +1771,8 @@ void DualGpuEngine::ExecState::admit_pending(bool has_external_waiters)
 		slot.eff_opts             = effective_opts_for(eng_.opts_, slot.item.req);
 		slot.rng.seed(slot.eff_opts.seed);
 		slot.stop_filter          = StopSequenceFilter(slot.item.req.stop_strings);
+		slot.samp.penalties_active = !pen.empty();
+		slot.samp.penalties        = std::move(pen);
 		slot.stats                = RunStats{};
 		slot.stats.prompt_tokens  = static_cast<uint32_t>(slot.item.req.prompt_ids.size());
 		slot.stats.shared_zero_copy = eng_.shared_zero_copy_;
@@ -1784,7 +1890,8 @@ int DualGpuEngine::ExecState::run_inkling2_layer_split_step(const BatchItem *ite
 								bool last_token_only,
 								uint32_t seq_tag,
 								const std::vector<uint32_t> &stat_slots,
-								std::string *err)
+								std::string *err,
+								float *hidden_out)
 {
 	const auto &segs = eng_.inkling2_segments_;
 	if (segs.empty()) {
@@ -1832,7 +1939,9 @@ int DualGpuEngine::ExecState::run_inkling2_layer_split_step(const BatchItem *ite
 	ComputeBackend *final_owner =
 		(segs.back().owner_gpu == 0u) ? eng_.primary_.get() : eng_.secondary_.get();
 	rc = final_owner->bind_thread();
-	if (rc == 0 && compute_logits)
+	if (rc == 0 && hidden_out)
+		rc = final_owner->extract_last_hidden(n_tokens, hidden_out);
+	else if (rc == 0 && compute_logits)
 		rc = final_owner->final_norm_and_lm_head(n_tokens, last_token_only, batch_logits_.data());
 	if (rc == 0)
 		rc = final_owner->sync();
@@ -2828,8 +2937,11 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	}
 
 	eng_.refresh_kv_pool_stats();
-	const int32_t first_tok = sample_request_token(batch_logits_.data(), V, slot.item.req, slot.eff_opts, slot.rng);
-	emit_token(slot, first_tok);
+	TokenLogprob first_lp;
+	const bool first_wants_lp = slot.item.req.include_logprobs && slot.item.on_logprob;
+	const int32_t first_tok = sample_request_token(batch_logits_.data(), V, slot.item.req, slot.samp,
+						       slot.eff_opts, slot.rng, first_wants_lp ? &first_lp : nullptr);
+	emit_token(slot, first_tok, first_wants_lp ? &first_lp : nullptr);
 	slot.cur_tok = first_tok;
 
 	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
@@ -3338,8 +3450,11 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		if (eng_.opts_.dump_logits)
 			slot.stats.last_logits.assign(row, row + V);
 
-		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.eff_opts, slot.rng);
-		emit_token(slot, next_tok);
+		TokenLogprob next_lp;
+		const bool wants_lp = slot.item.req.include_logprobs && slot.item.on_logprob;
+		const int32_t next_tok = sample_request_token(row, V, slot.item.req, slot.samp, slot.eff_opts, slot.rng,
+							      wants_lp ? &next_lp : nullptr);
+		emit_token(slot, next_tok, wants_lp ? &next_lp : nullptr);
 		slot.cur_tok = next_tok;
 
 		if (should_stop_slot(slot, next_tok, /*check_context=*/true)) {
@@ -3438,6 +3553,193 @@ bool DualGpuEngine::ExecState::step_once(std::string *err, bool has_external_wai
 }
 
 
+int DualGpuEngine::ExecState::run_embed_chunk(const int32_t *ids,
+					      uint32_t p,
+					      uint32_t n,
+					      float *hidden_out,
+					      std::string *err)
+{
+	constexpr uint32_t kSlot = 0u;
+	int rc = eng_.primary_->bind_thread();
+	if (rc != 0) {
+		set_err(err, "embedding primary bind_thread failed");
+		return rc;
+	}
+	/* The backend that owns the output head also produces the hidden rows. */
+	ComputeBackend *head = eng_.primary_.get();
+
+	switch (eng_.opts_.mode) {
+	case ExecMode::SingleCpu:
+	case ExecMode::SingleMetal:
+	case ExecMode::SingleHip:
+	case ExecMode::Speculative:    /* the target model; the draft side is never touched */
+	case ExecMode::PrefillDecode:  /* the prefill GPU holds the whole model */
+		if (eng_.cfg_.has_ple())
+			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(ids, n);
+		if (rc == 0)
+			rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, kSlot, p, n);
+		break;
+
+	case ExecMode::LayerSplit: {
+		head = eng_.secondary_.get();
+		if (eng_.cfg_.is_inkling2())
+			return run_inkling2_layer_split_step(nullptr, kSlot, p, n, ids, false, true, p, {kSlot}, err,
+							     hidden_out);
+		double h_us    = 0.0;
+		uint64_t h_cnt = 0u;
+		if (eng_.cfg_.has_ple())
+			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(ids, n);
+		if (rc == 0)
+			rc = eng_.primary_->run_layer_range_slot(0u, eng_.resolved_split_layer_, kSlot, p, n);
+		if (rc == 0)
+			rc = run_layer_split_handoff(n, p, h_us, h_cnt, err);
+		if (rc == 0 && eng_.cfg_.has_ple())
+			rc = eng_.secondary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.secondary_->run_layer_range_slot(eng_.resolved_split_layer_, eng_.cfg_.n_layers, kSlot, p, n);
+		break;
+	}
+
+	case ExecMode::ExpertSplit:
+		if (eng_.cfg_.has_ple())
+			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(ids, n);
+		if (rc == 0)
+			rc = run_expert_split_layers(nullptr, kSlot, p, n, {kSlot}, err);
+		break;
+
+	default:
+		set_err(err, "unsupported ExecMode in embedding");
+		return -EINVAL;
+	}
+
+	if (rc == 0 && hidden_out) {
+		rc = head->bind_thread();
+		if (rc == 0)
+			rc = head->extract_last_hidden(n, hidden_out);
+	}
+	if (rc == 0)
+		rc = head->sync();
+	return rc;
+}
+
+int DualGpuEngine::ExecState::embed_sequence(const std::vector<int32_t> &ids,
+					     EmbedPoolMode pool,
+					     bool l2_normalize,
+					     std::vector<float> &out,
+					     std::string *err)
+{
+	out.clear();
+	if (has_work()) {
+		set_err(err, "engine has active batch work");
+		return -EBUSY;
+	}
+	if (ids.empty()) {
+		set_err(err, "embedding input is empty");
+		return -EINVAL;
+	}
+	if (pool != EmbedPoolMode::Mean && pool != EmbedPoolMode::LastToken) {
+		set_err(err, "unknown embedding pooling mode");
+		return -EINVAL;
+	}
+	if (ids.size() > eng_.opts_.context_len) {
+		set_err(err, "embedding input exceeds context_len");
+		return -EINVAL;
+	}
+	if (ids.size() > eng_.effective_kv_seq_limit()) {
+		set_err(err, "embedding input exceeds --kv-pool-tokens capacity");
+		return -ENOSPC;
+	}
+	const uint32_t vocab = eng_.cfg_.vocab_size;
+	for (int32_t id : ids) {
+		if (id < 0 || static_cast<uint32_t>(id) >= vocab) {
+			set_err(err, "embedding input token id " + std::to_string(id) + " is outside the vocabulary");
+			return -EINVAL;
+		}
+	}
+
+	const uint32_t d         = eng_.cfg_.d_model;
+	const uint32_t n_total   = static_cast<uint32_t>(ids.size());
+	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const bool dual_kv       = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+
+	/* The engine is idle, so slot 0 is free: run there and give its KV blocks back afterwards. */
+	auto reset_slot0 = [&]() {
+		if (eng_.primary_->bind_thread() == 0)
+			eng_.primary_->reset_slot(0u);
+		if (dual_kv && eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(0u);
+	};
+	reset_slot0();
+
+	std::vector<double> acc(d, 0.0);
+	std::vector<float>  rows;
+	int rc = 0;
+	for (uint32_t p = 0u; p < n_total && rc == 0;) {
+		const uint32_t n     = std::min(chunk_cap, n_total - p);
+		const bool last      = (p + n == n_total);
+		const bool want_rows = (pool == EmbedPoolMode::Mean) || last;
+		if (want_rows)
+			rows.resize(static_cast<size_t>(n) * d);
+
+		const BatchItem item{0u, p + n - 1u};
+		rc = eng_.primary_->bind_thread();
+		if (rc == 0)
+			rc = eng_.primary_->reserve_batch_kv_blocks(&item, 1u);
+		if (rc == 0 && dual_kv) {
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0)
+				rc = eng_.secondary_->reserve_batch_kv_blocks(&item, 1u);
+		}
+		if (rc != 0) {
+			set_err(err, rc == -ENOSPC ? "embedding input exceeds KV pool capacity"
+						   : "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
+			break;
+		}
+
+		std::string chunk_err;
+		rc = run_embed_chunk(ids.data() + p, p, n, want_rows ? rows.data() : nullptr, &chunk_err);
+		if (rc != 0) {
+			set_err(err, chunk_err.empty() ? "embedding forward failed (" + std::to_string(rc) + ")" : chunk_err);
+			break;
+		}
+
+		if (pool == EmbedPoolMode::Mean) {
+			for (uint32_t t = 0u; t < n; t++) {
+				const float *row = rows.data() + static_cast<size_t>(t) * d;
+				for (uint32_t j = 0u; j < d; j++)
+					acc[j] += static_cast<double>(row[j]);
+			}
+		} else if (last) {
+			const float *row = rows.data() + static_cast<size_t>(n - 1u) * d;
+			for (uint32_t j = 0u; j < d; j++)
+				acc[j] = static_cast<double>(row[j]);
+		}
+		p += n;
+	}
+	reset_slot0();
+	eng_.refresh_kv_pool_stats();
+	if (rc != 0)
+		return rc;
+
+	const double scale = (pool == EmbedPoolMode::Mean) ? 1.0 / static_cast<double>(n_total) : 1.0;
+	double norm_sq     = 0.0;
+	for (uint32_t j = 0u; j < d; j++) {
+		acc[j] *= scale;
+		norm_sq += acc[j] * acc[j];
+	}
+	const double inv_norm = (l2_normalize && norm_sq > 0.0 && std::isfinite(norm_sq)) ? 1.0 / std::sqrt(norm_sq) : 1.0;
+	out.resize(d);
+	for (uint32_t j = 0u; j < d; j++)
+		out[j] = static_cast<float>(acc[j] * inv_norm);
+	return 0;
+}
+
 DualGpuEngine::DualGpuEngine() = default;
 
 DualGpuEngine::~DualGpuEngine()
@@ -3493,6 +3795,20 @@ BatchRuntimeStatus DualGpuEngine::batch_status() const
 		return st;
 	}
 	return exec_->status();
+}
+
+int DualGpuEngine::embed_sequence(const std::vector<int32_t> &ids,
+				  EmbedPoolMode pool,
+				  bool l2_normalize,
+				  std::vector<float> &out,
+				  std::string *err)
+{
+	out.clear();
+	if (!primary_ || !exec_) {
+		set_err(err, "engine not initialized");
+		return -EINVAL;
+	}
+	return exec_->embed_sequence(ids, pool, l2_normalize, out, err);
 }
 
 } /* namespace cinder */

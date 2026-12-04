@@ -25,6 +25,7 @@
 #include <mutex>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cinder {
@@ -68,6 +69,12 @@ using GpuChoice = BackendKind;
 enum class DraftMode : uint32_t {
 	External = 0, /* Separate draft GGUF (e.g. Qwen3.5-0.8B -> 9B/27B) */
 	Mtp      = 1, /* Native nextn MTP block (embedded or separate mtp GGUF) */
+};
+
+/* How embed_sequence() pools the per-token final hidden states into one vector. */
+enum class EmbedPoolMode : uint32_t {
+	Mean      = 0u, /* average over every input token */
+	LastToken = 1u, /* the final token's hidden state */
 };
 
 struct EngineOptions {
@@ -135,6 +142,19 @@ struct EngineOptions {
 	std::string hsaco_path;
 };
 
+/*
+ * Log-probability of one sampled token. It is the log-softmax of the very logits row the token was
+ * sampled from: after frequency/presence penalties, logit_bias and the grammar mask, before temperature,
+ * top-k and top-p, so grammar-forbidden tokens (-inf) are never counted. `logprob` is -inf only when the
+ * sampled token's own logit is -inf. `top` lists the most likely tokens sorted by descending probability
+ * (lower token id first on ties) and never contains a -inf entry.
+ */
+struct TokenLogprob {
+	int32_t token_id = -1;
+	float   logprob  = 0.0f;
+	std::vector<std::pair<int32_t, float>> top; /* sorted desc, size <= top_logprobs */
+};
+
 struct GenerateRequest {
 	std::vector<int32_t> prompt_ids;
 	uint32_t             max_tokens            = 64u;
@@ -146,6 +166,22 @@ struct GenerateRequest {
 	int32_t  top_k          = -1;
 	uint64_t seed           = 0u;
 	bool     has_seed       = false;
+
+	/*
+	 * OpenAI sampling parity. frequency_penalty / presence_penalty (each in [-2, 2]) subtract
+	 * freq * count + pres from the logit of every token generated so far; logit_bias (<= 256 entries,
+	 * |bias| <= 100, ids in [0, vocab)) adds a fixed offset per token id. Both are applied to the host
+	 * logits row strictly before the grammar constraint masks it, so a grammar-forbidden token stays -inf.
+	 * include_logprobs / top_logprobs (<= 20) report the log-probabilities of every visible sampled token
+	 * through BatchSubmitItem::on_logprob. A request that uses any of them decodes through the standard
+	 * batched path (never solo speculative decoding), so every row is exactly the one its token is sampled
+	 * from.
+	 */
+	float    frequency_penalty = 0.0f;
+	float    presence_penalty  = 0.0f;
+	std::vector<std::pair<int32_t, float>> logit_bias;
+	bool     include_logprobs  = false;
+	uint32_t top_logprobs      = 0u;
 
 	std::vector<std::string> stop_strings;
 	std::atomic<bool>       *cancel_flag = nullptr;
@@ -213,6 +249,13 @@ struct RunStats {
 
 using TokenCallback = std::function<void(int32_t token_id, const std::string &piece)>;
 
+/*
+ * Per-token log-probabilities of a request with include_logprobs. Called once for every sampled token that
+ * contributes visible text (EOS and tokens swallowed by a stop sequence are skipped), in generation order,
+ * strictly before the TokenCallback call that delivers the text containing the token's last byte.
+ */
+using TokenLogprobCallback = std::function<void(int32_t token_id, const TokenLogprob &lp)>;
+
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
@@ -224,6 +267,7 @@ uint32_t resolve_hip_experts(const ModelStore &store,
 struct BatchSubmitItem {
 	GenerateRequest req;
 	TokenCallback   on_token;
+	TokenLogprobCallback on_logprob; /* optional; only called when req.include_logprobs */
 	std::function<void(int rc, const RunStats &stats, const std::string &err)> on_done;
 };
 
@@ -274,6 +318,22 @@ public:
 		     RunStats &stats,
 		     const TokenCallback &on_token = nullptr,
 		     std::string *err = nullptr);
+
+	/*
+	 * Pooled final hidden state of `ids` (the model's last layer output after the output norm / mHC head,
+	 * before lm_head) for POST /v1/embeddings. Mean pooling averages every token's row, LastToken keeps the
+	 * final one; l2_normalize scales the result to unit length. `out` receives d_model floats.
+	 *
+	 * Runs the sequence through slot 0 of the primary (and secondary in layer-split) backend and resets it
+	 * afterwards, without touching the prefix cache. It must be called from the thread that drives
+	 * step_batch() while no request is in flight (-EBUSY otherwise): the server's worker loop drains the
+	 * engine first, so an embedding can never collide with an active generation slot.
+	 */
+	int embed_sequence(const std::vector<int32_t> &ids,
+			   EmbedPoolMode pool,
+			   bool l2_normalize,
+			   std::vector<float> &out,
+			   std::string *err = nullptr);
 
 	/* Stage 2b.3b continuous batching API */
 	int                submit_batch_request(BatchSubmitItem item);
