@@ -7,6 +7,7 @@
 
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
+#include "cli/cinder_daemon_check.h"
 #include "json.h"
 
 #include <algorithm>
@@ -189,29 +190,44 @@ bool pid_is_cinder_serve(pid_t pid)
 	return base == "cinder-serve";
 }
 
-void stop_recorded_cinder_serve()
+bool stop_recorded_cinder_serve()
 {
 	std::string raw;
 	if (!read_file_str(serving_json_path(), raw))
-		return;
+		return true;
 	cinder::JsonValue root;
 	if (cinder::json_parse(raw, root) != 0 || !root.is_object())
-		return;
+		return true;
 	const cinder::JsonValue *pid_val = root.find("pid");
 	if (!pid_val || !pid_val->is_number())
-		return;
+		return true;
 	pid_t pid = static_cast<pid_t>(pid_val->as_int(0));
 	if (!pid_is_cinder_serve(pid))
-		return;
+		return true;
 
 	std::printf("Stopping previous cinder-serve (pid %ld)...\n", static_cast<long>(pid));
 	std::fflush(stdout);
 	::kill(pid, SIGTERM);
+	bool exited = false;
 	for (int i = 0; i < 50; ++i) {
-		if (::kill(pid, 0) != 0 && errno == ESRCH)
+		if (::kill(pid, 0) != 0 && errno == ESRCH) {
+			exited = true;
 			break;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
+	if (!exited && pid_is_cinder_serve(pid)) {
+		::kill(pid, SIGKILL);
+		for (int i = 0; i < 20; ++i) {
+			if (::kill(pid, 0) != 0 && errno == ESRCH) {
+				exited = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+	}
+	::unlink(serving_json_path().c_str());
+	return exited;
 }
 
 int decode_chunked_body(const std::string &raw, std::string &out)
@@ -228,14 +244,18 @@ int decode_chunked_body(const std::string &raw, std::string &out)
 			hex.resize(semi);
 		if (hex.empty())
 			return -EPROTO;
+		errno = 0;
 		char *endp = nullptr;
 		unsigned long chunk_len = std::strtoul(hex.c_str(), &endp, 16);
-		if (endp == hex.c_str() || *endp != '\0')
+		if (errno == ERANGE || endp == hex.c_str() || *endp != '\0')
 			return -EPROTO;
 		pos = crlf + 2u;
 		if (chunk_len == 0u)
 			return 0;
-		if (pos + chunk_len + 2u > raw.size())
+		if (chunk_len > raw.size() - pos ||
+		    raw.size() - pos - chunk_len < 2u ||
+		    raw[pos + chunk_len] != '\r' ||
+		    raw[pos + chunk_len + 1u] != '\n')
 			return -EPROTO;
 		out.append(raw, pos, chunk_len);
 		pos += chunk_len + 2u;
@@ -477,6 +497,12 @@ int http_get_loopback(const std::string &host,
 			last_err = errno;
 			continue;
 		}
+#ifdef SO_NOSIGPIPE
+		{
+			int one = 1;
+			::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+		}
+#endif
 		int flags = ::fcntl(s, F_GETFL, 0);
 		if (flags >= 0)
 			::fcntl(s, F_SETFL, flags | O_NONBLOCK);
@@ -516,7 +542,8 @@ int http_get_loopback(const std::string &host,
 		return -last_err;
 	}
 
-	std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + ":" + port_str +
+	std::string host_hdr = (host.find(':') != std::string::npos) ? ("[" + host + "]") : host;
+	std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host_hdr + ":" + port_str +
 			  "\r\nConnection: close\r\n\r\n";
 	size_t sent = 0u;
 	while (sent < req.size()) {
@@ -573,6 +600,12 @@ int http_get_loopback(const std::string &host,
 		}
 		if (n == 0)
 			break;
+		static constexpr size_t kMaxHttpResponseBytes = 16u * 1024u * 1024u;
+		if (raw.size() + static_cast<size_t>(n) > kMaxHttpResponseBytes) {
+			::close(fd);
+			set_err(err, "HTTP response exceeded 16 MiB limit");
+			return -EMSGSIZE;
+		}
 		raw.append(buf, static_cast<size_t>(n));
 	}
 	::close(fd);
@@ -650,6 +683,8 @@ std::string build_scope_status_json(const std::vector<CachedModel> &cached_model
 
 		if (chat_map && chat_map->is_object()) {
 			const cinder::JsonValue *entry = chat_map->find(name);
+			if ((!entry || !entry->is_object()) && loaded && !served_model.empty())
+				entry = chat_map->find(served_model);
 			if (entry && entry->is_object()) {
 				if (const cinder::JsonValue *r = entry->find("reasoning"); r && r->is_bool())
 					reasoning = r->as_bool();
@@ -782,11 +817,21 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		std::fflush(stdout);
 		stop_managed_service("com.cinder.serve");
 	}
-	stop_recorded_cinder_serve();
+	if (!stop_recorded_cinder_serve()) {
+		std::fprintf(stderr, "cinder scope switch: failed to stop previous cinder-serve\n");
+		return 1;
+	}
 
-	std::printf("Starting cinder-serve for %s on %s...\n",
-		    args.model.c_str(), pu.base_url.c_str());
-	std::fflush(stdout);
+	{
+		int probe_status = 0;
+		std::string probe_body;
+		if (http_get_loopback(pu.host, pu.port, "/health", 300, probe_status, probe_body) == 0) {
+			std::fprintf(stderr,
+				     "cinder scope switch: port %u on %s already in use by an unmanaged server\n",
+				     static_cast<unsigned>(pu.port), pu.host.c_str());
+			return 1;
+		}
+	}
 
 	std::vector<std::string> argv_str = {
 		serve_bin,
@@ -804,6 +849,22 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		argv_str.push_back(std::to_string(args.ctx));
 	}
 
+	if (engine_args_require_hip(argv_str)) {
+		std::string sock = default_socket_path();
+		int drc = probe_cinderd(sock);
+		if (drc != 0) {
+			std::fprintf(stderr, "cinder scope switch: %s\n",
+				     format_daemon_unavailable_error(sock, drc).c_str());
+			return 1;
+		}
+	}
+
+	std::string log_path = scope_state_dir() + "/cinder-serve.log";
+
+	std::printf("Starting cinder-serve for %s on %s...\n",
+		    args.model.c_str(), pu.base_url.c_str());
+	std::fflush(stdout);
+
 	pid_t pid = ::fork();
 	if (pid < 0) {
 		std::fprintf(stderr, "cinder scope switch: fork failed: %s\n", std::strerror(errno));
@@ -811,13 +872,20 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 	}
 	if (pid == 0) {
 		::setsid();
-		int devnull = ::open("/dev/null", O_RDWR);
+		int devnull = ::open("/dev/null", O_RDONLY);
 		if (devnull >= 0) {
 			::dup2(devnull, STDIN_FILENO);
-			::dup2(devnull, STDOUT_FILENO);
-			::dup2(devnull, STDERR_FILENO);
 			if (devnull > STDERR_FILENO)
 				::close(devnull);
+		}
+		int logfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		if (logfd < 0)
+			logfd = ::open("/dev/null", O_WRONLY);
+		if (logfd >= 0) {
+			::dup2(logfd, STDOUT_FILENO);
+			::dup2(logfd, STDERR_FILENO);
+			if (logfd > STDERR_FILENO)
+				::close(logfd);
 		}
 		if (const char *e = std::getenv("CINDER_HIP_LIB"); !e || e[0] == '\0') {
 			std::string hip = find_hip_library(paths);
@@ -856,26 +924,78 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		    pu.base_url.c_str(), args.timeout_secs);
 	std::fflush(stdout);
 
+	auto terminate_child = [&]() {
+		::kill(pid, SIGTERM);
+		int ws = 0;
+		bool reaped = false;
+		for (int i = 0; i < 30; ++i) {
+			if (::waitpid(pid, &ws, WNOHANG) == pid) {
+				reaped = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+		if (!reaped) {
+			::kill(pid, SIGKILL);
+			::waitpid(pid, &ws, 0);
+		}
+		::unlink(serving_json_path().c_str());
+	};
+
+	auto print_log_tail = [&]() {
+		std::string log_data;
+		if (read_file_str(log_path, log_data) && !log_data.empty()) {
+			static constexpr size_t kTailBytes = 2048u;
+			size_t start = (log_data.size() > kTailBytes) ? (log_data.size() - kTailBytes) : 0u;
+			std::fprintf(stderr, "--- cinder-serve.log tail ---\n%s\n", log_data.c_str() + start);
+		}
+	};
+
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(args.timeout_secs);
 	while (std::chrono::steady_clock::now() < deadline) {
-		int status = 0;
-		std::string body;
-		if (http_get_loopback(pu.host, pu.port, "/health", 1000, status, body) == 0 &&
-		    status == 200) {
-			std::printf("Ready: %s serving %s (pid %ld)\n",
-				    pu.base_url.c_str(), args.model.c_str(), static_cast<long>(pid));
-			return 0;
-		}
 		int wstatus = 0;
 		pid_t wp = ::waitpid(pid, &wstatus, WNOHANG);
 		if (wp == pid) {
 			std::fprintf(stderr, "cinder scope switch: cinder-serve exited prematurely\n");
+			print_log_tail();
+			::unlink(serving_json_path().c_str());
 			return 1;
+		}
+
+		int status = 0;
+		std::string body;
+		if (http_get_loopback(pu.host, pu.port, "/health", 1000, status, body) == 0) {
+			if (status == 500) {
+				std::string err_msg;
+				cinder::JsonValue j;
+				if (cinder::json_parse(body, j) == 0 && j.is_object()) {
+					if (const cinder::JsonValue *ev = j.find("error"); ev && ev->is_string())
+						err_msg = ev->as_string();
+				}
+				std::fprintf(stderr, "cinder scope switch: cinder-serve /health returned 500%s%s\n",
+					     err_msg.empty() ? "" : ": ", err_msg.c_str());
+				print_log_tail();
+				terminate_child();
+				return 1;
+			}
+			if (status == 200) {
+				if (::waitpid(pid, &wstatus, WNOHANG) == 0) {
+					std::printf("Ready: %s serving %s (pid %ld)\n",
+						    pu.base_url.c_str(), args.model.c_str(), static_cast<long>(pid));
+					return 0;
+				}
+				std::fprintf(stderr, "cinder scope switch: cinder-serve exited prematurely\n");
+				print_log_tail();
+				::unlink(serving_json_path().c_str());
+				return 1;
+			}
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(500));
 	}
 
 	std::fprintf(stderr, "cinder scope switch: timed out waiting for /health 200 OK\n");
+	print_log_tail();
+	terminate_child();
 	return 1;
 }
 

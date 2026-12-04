@@ -197,6 +197,96 @@ void test_malformed_models_fallback()
 	assert(root["served_model"].is_null());
 }
 
+void test_ipv6_base_url()
+{
+	ParsedLoopbackUrl pu;
+	std::string err;
+	assert(parse_base_url("http://[::1]:18080", pu, err) == 0);
+	assert(pu.host == "::1");
+	assert(pu.port == 18080u);
+	assert(pu.base_url == "http://[::1]:18080");
+}
+
+void test_chunked_http_get_loopback()
+{
+	auto run_chunked = [](const char *chunked_body, int &out_rc, std::string &out_body) {
+		int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(lfd >= 0);
+		int one = 1;
+		::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in addr {};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = 0;
+		assert(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+		uint16_t port = ntohs(addr.sin_port);
+		assert(::listen(lfd, 4) == 0);
+
+		std::thread srv([&]() {
+			int cfd = ::accept(lfd, nullptr, nullptr);
+			if (cfd >= 0) {
+				char buf[1024];
+				ssize_t rn = ::recv(cfd, buf, sizeof(buf), 0);
+				(void)rn;
+				std::string resp =
+					"HTTP/1.1 200 OK\r\n"
+					"Transfer-Encoding: chunked\r\n"
+					"Connection: close\r\n\r\n";
+				resp += chunked_body;
+				ssize_t wn = ::send(cfd, resp.data(), resp.size(), 0);
+				(void)wn;
+				::close(cfd);
+			}
+		});
+
+		int status = 0;
+		std::string err;
+		out_rc = http_get_loopback("127.0.0.1", port, "/health", 2000, status, out_body, &err);
+		srv.join();
+		::close(lfd);
+	};
+
+	int rc = 0;
+	std::string body;
+	run_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", rc, body);
+	assert(rc == 0);
+	assert(body == "hello world");
+
+	run_chunked("ffffffffffffffff\r\nabc\r\n0\r\n\r\n", rc, body);
+	assert(rc == -EPROTO);
+}
+
+void test_chat_map_entry_path_fallback()
+{
+	std::vector<CachedModel> cached(1);
+	cached[0].id = "qwen-4b";
+	cached[0].entry_path = "/models/qwen-4b.gguf";
+
+	const std::string live_status = R"({
+		"models": [{"name": "/models/qwen-4b.gguf"}],
+		"chat": {
+			"/models/qwen-4b.gguf": {
+				"reasoning": true,
+				"thinking_format": "qwen3",
+				"tested": true,
+				"edit": true
+			}
+		}
+	})";
+	const std::string out = build_scope_status_json(
+		cached, live_status, "", "http://127.0.0.1:18080", true);
+	cinder::JsonValue root;
+	assert(cinder::json_parse(out, root) == 0);
+	assert(root["models"].as_array().size() == 1u);
+	const auto &m = root["models"].as_array()[0];
+	assert(m.find("name") && m.find("name")->as_string() == "qwen-4b");
+	assert(m.find("loaded") && m.find("loaded")->as_bool() == true);
+	assert(m.find("reasoning") && m.find("reasoning")->as_bool() == true);
+	assert(m.find("thinking_format") && m.find("thinking_format")->as_string() == "qwen3");
+	assert(m.find("edit") && m.find("edit")->as_bool() == true);
+}
 } /* namespace */
 
 int main()
@@ -206,6 +296,9 @@ int main()
 	test_build_scope_status_json();
 	test_http_get_loopback();
 	test_malformed_models_fallback();
+	test_ipv6_base_url();
+	test_chunked_http_get_loopback();
+	test_chat_map_entry_path_fallback();
 	std::printf("test_cinder_scope_cli: all tests passed\n");
 	return 0;
 }
