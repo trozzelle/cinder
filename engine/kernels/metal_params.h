@@ -702,7 +702,14 @@ struct Ink2ConvParams {
 	cinder_u32 pad;
 };
 
-/* ink2_qkrv_prep: per-head L2 clips, log-scaled positions, V RMS norm, F16 rounding. */
+/*
+ * Paged KV view of one visit, shared by every KV-touching Ink2 kernel below: position p of the slot lives in
+ * physical block (ring_blocks != 0 ? ring_base + (p >> 4) % ring_blocks : table[p >> 4]) of the visit's
+ * [block][Hkv][16][row_bytes] array. kv_type_* is KV_TYPE_F16 / Q8_0 / Q4_0 (0 / 1 / 2) and *_row_bytes the
+ * bytes of one head's row of that format.
+ */
+
+/* ink2_qkrv_prep: per-head L2 clips, log-scaled positions, V RMS norm, K / V rounded into staged cache rows. */
 struct Ink2PrepParams {
 	cinder_u32 n;
 	cinder_u32 pos;
@@ -716,9 +723,13 @@ struct Ink2PrepParams {
 	float      qk_clip;
 	float      rel_clip;
 	float      rms_eps;
+	cinder_u32 kv_type_k;
+	cinder_u32 kv_type_v;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
 };
 
-/* ink2_attention: relative-bias + sink attention over a chunk and the visit cache ring. */
+/* ink2_attention: relative-bias + sink attention over a chunk's staged rows and the paged visit cache. */
 struct Ink2AttnParams {
 	cinder_u32 n;
 	cinder_u32 pos;
@@ -727,23 +738,31 @@ struct Ink2AttnParams {
 	cinder_u32 hd;
 	cinder_u32 R;
 	cinder_u32 window;     /* 0: full attention */
-	cinder_u32 rows;       /* rows of the cache ring */
+	cinder_u32 cache_end;  /* keys below it come from the paged cache, the rest from the staged rows */
 	cinder_u32 rel_extent;
 	float      scale;
 	cinder_u32 split;      /* simdgroups per (token, head): 1, 2, 4 or 8 */
-	cinder_u32 pad0;
-};
-
-/* ink2_kv_commit: writes the last `rows` chunk tokens into the visit cache ring. */
-struct Ink2CommitParams {
-	cinder_u32 pos;
-	cinder_u32 kvd;
-	cinder_u32 rows;
-	cinder_u32 t0;         /* first chunk token written */
-	cinder_u32 n_write;    /* chunk tokens written: n - t0 */
+	cinder_u32 kv_type_k;
+	cinder_u32 kv_type_v;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
+	cinder_u32 ring_blocks; /* sliding visit: private ring blocks per slot; 0: table-addressed */
+	cinder_u32 ring_base;   /* first ring block of the slot */
 	cinder_u32 pad0;
 	cinder_u32 pad1;
 	cinder_u32 pad2;
+};
+
+/* ink2_kv_commit: copies the staged rows of chunk tokens [t0, n) into the paged visit cache. */
+struct Ink2CommitParams {
+	cinder_u32 pos;
+	cinder_u32 Hkv;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
+	cinder_u32 ring_blocks;
+	cinder_u32 ring_base;
+	cinder_u32 t0;         /* first chunk token written */
+	cinder_u32 n_write;    /* chunk tokens written: n - t0 */
 };
 
 /* ink2_router: sigmoid routing with selection bias and folded per-expert output scale. */
@@ -775,10 +794,9 @@ struct Ink2CopyBankParams {
 	cinder_u32 pad1;
 };
 
-/* ink2_qkrv_kv_commit: single-token decode fused Q/K/R/V prep + KV ring write. */
+/* ink2_qkrv_kv_commit: single-token decode fused Q/K/R/V prep + paged KV commit. */
 struct Ink2PrepCommitParams {
 	cinder_u32 pos;
-	cinder_u32 rows;       /* rows of the cache ring */
 	cinder_u32 H;
 	cinder_u32 Hkv;
 	cinder_u32 hd;
@@ -789,6 +807,15 @@ struct Ink2PrepCommitParams {
 	float      qk_clip;
 	float      rel_clip;
 	float      rms_eps;
+	cinder_u32 kv_type_k;
+	cinder_u32 kv_type_v;
+	cinder_u32 k_row_bytes;
+	cinder_u32 v_row_bytes;
+	cinder_u32 ring_blocks;
+	cinder_u32 ring_base;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
 };
 
 /* moe_gate_up_situ_<type>: fused gate/up experts with the per-expert scale and the SiTU activation. */

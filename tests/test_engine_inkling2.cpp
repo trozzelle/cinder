@@ -618,7 +618,9 @@ void test_rejections()
 	kv.max_seq_len = 32u;
 	kv.max_slots = 1u;
 	kv.kv_type_k = KvCacheType::Q8_0;
-	CHECK(be->alloc_state_paged(kv) == -ENOTSUP, "quantized KV is rejected");
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "quantized KV needs head_dim % 32 == 0");
+	kv.kv_type_k = static_cast<KvCacheType>(7u);
+	CHECK(be->alloc_state_paged(kv) == -EINVAL, "unknown KV type is rejected");
 	kv.kv_type_k = KvCacheType::F16;
 	CHECK(be->alloc_state_paged(kv) == 0, "F16 KV");
 	const int32_t tok0 = 3;
@@ -1903,6 +1905,430 @@ void test_engine_cpu_layer_split()
 	std::printf("  [PASS] CPU+CPU DualGpuEngine LayerSplit (auto, loop_start/end, mid-core, n_bank>0, batched)\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* Paged / quantized per-visit KV and copy-on-write prefix snapshots         */
+/* ------------------------------------------------------------------------ */
+
+constexpr uint32_t kHd32 = 32u; /* quantized KV caches need head_dim % 32 == 0 */
+
+/* Deterministic token stream that never contains the EOS token (kVocab - 1). */
+std::vector<int32_t> lcg_tokens(uint32_t n, uint32_t seed)
+{
+	std::vector<int32_t> out(n);
+	uint32_t x = seed;
+	for (uint32_t i = 0u; i < n; i++) {
+		x = x * 1664525u + 1013904223u;
+		out[i] = static_cast<int32_t>((x >> 16) % (kVocab - 1u));
+	}
+	return out;
+}
+
+KvPoolConfig kv_cfg(uint32_t slots,
+		    KvCacheType k = KvCacheType::F16,
+		    KvCacheType v = KvCacheType::F16,
+		    uint32_t pool_tokens = 0u)
+{
+	KvPoolConfig kv{};
+	kv.max_seq_len    = 64u;
+	kv.max_slots      = slots;
+	kv.kv_pool_tokens = pool_tokens;
+	kv.kv_type_k      = k;
+	kv.kv_type_v      = v;
+	return kv;
+}
+
+int load_kv(const std::string &path, Loaded &m, const KvPoolConfig &kv)
+{
+	std::string err;
+	int rc = open_model_store(path, m.store, &err);
+	if (rc != 0)
+		return rc;
+	rc = m.store->parse_model_config(m.cfg, &err);
+	if (rc != 0)
+		return rc;
+	m.be = create_inkling2_cpu_backend();
+	rc = m.be->load_model(*m.store, m.cfg, 0u, m.cfg.n_layers, true, true);
+	if (rc != 0)
+		return rc;
+	return m.be->alloc_state_paged(kv);
+}
+
+int32_t argmax_of(const std::vector<float> &v)
+{
+	return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+void test_paged_kv_geometry_and_snapshot_layout()
+{
+	const std::string p = tmp_path("kvgeo");
+	CHECK(!write_model(p, 7u).empty(), "write model");
+	Loaded m;
+	std::string err;
+	int rc = open_model_store(p, m.store, &err);
+	unlink(p.c_str());
+	CHECK(rc == 0 && m.store->parse_model_config(m.cfg, &err) == 0, "open + parse");
+	const ModelConfig &cfg = m.cfg;
+	const auto sched = inkling2_visit_schedule(cfg);
+
+	/* A sliding visit rings over ceil(window / 16) + 1 blocks, never more than the context needs. */
+	CHECK(inkling2_swa_ring_blocks(4u, 64u) == 2u, "window 4 -> 2 blocks");
+	CHECK(inkling2_swa_ring_blocks(16u, 64u) == 2u, "window 16 -> 2 blocks");
+	CHECK(inkling2_swa_ring_blocks(17u, 64u) == 3u, "window 17 -> 3 blocks");
+	CHECK(inkling2_swa_ring_blocks(1024u, 64u) == 4u, "ring is capped by the context's blocks");
+	CHECK(inkling2_swa_ring_blocks(4u, 16u) == 1u, "single-block context");
+
+	Inkling2KvState kv;
+	CHECK(kv.configure(cfg, sched, 0u, kLayers, kv_cfg(2u)) == 0, "configure F16");
+	CHECK(kv.has_pool() && kv.pool().total_blocks() == 8u, "pool = max_slots * blocks_for(max_seq_len)");
+	CHECK(kv.k_row_bytes() == kHd * 2u && kv.v_row_bytes() == kHd * 2u, "F16 row bytes");
+	uint32_t n_ring = 0u, n_table = 0u;
+	for (uint32_t v = 0u; v < sched.size(); v++) {
+		const Inkling2VisitKv &g = kv.visit(v);
+		CHECK(g.owned, "full stack: every visit is owned");
+		if (is_swa_layer(sched[v].layer)) {
+			CHECK(g.ring_blocks == 2u && g.phys_blocks == 2u * 2u, "sliding visit: ring per slot");
+			n_ring++;
+		} else {
+			CHECK(g.ring_blocks == 0u && g.phys_blocks == kv.pool().total_blocks(),
+			      "full visit: shared pool");
+			n_table++;
+		}
+	}
+	CHECK(n_ring == 5u && n_table == 5u, "5 sliding + 5 full visits");
+
+	/* Snapshot layout: header + per-visit K | V | conv; sliding visits keep only their window. */
+	const size_t conv = static_cast<size_t>(inkling2_conv_channels(cfg)) * (kConv - 1u) * sizeof(float);
+	const size_t row_kv = static_cast<size_t>(kHkv) * (kHd * 2u) * 2u; /* K + V of one position */
+	Inkling2SnapshotLayout lay;
+	CHECK(inkling2_snapshot_layout(cfg, sched, 0u, kLayers, 21u, KvCacheType::F16, KvCacheType::F16, lay) == 0,
+	      "layout");
+	CHECK(lay.visits.size() == sched.size(), "one entry per owned visit");
+	CHECK(lay.total_bytes == sizeof(StateSnapshotHeader) + 5u * (21u * row_kv + conv) +
+					 5u * (kWindow * row_kv + conv),
+	      "total bytes: full visits keep every row, sliding visits their window");
+	size_t cursor = sizeof(StateSnapshotHeader);
+	for (const auto &sv : lay.visits) {
+		CHECK(sv.k_offset == cursor, "K follows the previous entry");
+		CHECK(sv.v_offset == sv.k_offset + sv.n_rows * kHkv * kHd * 2u, "V follows K");
+		CHECK(sv.conv_offset == sv.v_offset + sv.n_rows * kHkv * kHd * 2u, "conv follows V");
+		cursor = sv.conv_offset + conv;
+		if (sv.swa)
+			CHECK(sv.n_rows == kWindow && sv.pos_start == 21u - kWindow, "window tail");
+		else
+			CHECK(sv.n_rows == 21u && sv.pos_start == 0u, "all rows");
+	}
+	CHECK(cursor == lay.total_bytes, "entries tile the payload");
+
+	/* A short sequence stores fewer rows than the window; a partial stack owns only its visits. */
+	CHECK(inkling2_snapshot_layout(cfg, sched, 0u, kLayers, 2u, KvCacheType::F16, KvCacheType::F16, lay) == 0,
+	      "short layout");
+	for (const auto &sv : lay.visits)
+		CHECK(sv.n_rows == 2u && sv.pos_start == 0u, "short sequences keep every row");
+	CHECK(inkling2_snapshot_layout(cfg, sched, 0u, 3u, 21u, KvCacheType::F16, KvCacheType::F16, lay) == 0,
+	      "partial layout");
+	CHECK(lay.visits.size() == 5u, "layers 0, 1 and three passes of layer 2");
+	for (const auto &sv : lay.visits)
+		CHECK(sched[sv.visit].layer < 3u, "owned visits only");
+	CHECK(inkling2_snapshot_layout(cfg, sched, 0u, kLayers, 21u, KvCacheType::Q8_0, KvCacheType::F16, lay) ==
+		      -EINVAL,
+	      "Q8_0 rows need head_dim % 32 == 0");
+
+	Inkling2KvState bad;
+	CHECK(bad.configure(cfg, sched, 0u, kLayers, kv_cfg(2u, KvCacheType::Q4_0)) == -EINVAL,
+	      "quantized KV on head_dim 16 is rejected");
+	CHECK(!bad.configured(), "a rejected configure leaves nothing behind");
+
+	/* A backend that owns only sliding visits has no pool and never reserves blocks. */
+	Inkling2KvState swa_only;
+	CHECK(swa_only.configure(cfg, sched, 0u, 1u, kv_cfg(2u)) == 0, "layer 0 alone");
+	CHECK(!swa_only.has_pool(), "sliding layer 0 needs no pool");
+	std::printf("  [PASS] paged per-visit KV geometry + snapshot layout\n");
+}
+
+void test_sliding_ring_wraps_over_paged_blocks()
+{
+	const std::string p = tmp_path("kvring");
+	CHECK(!write_model(p, 11u).empty(), "write model");
+	Loaded m;
+	CHECK(load_kv(p, m, kv_cfg(1u)) == 0, "load");
+	const std::vector<int32_t> ids = lcg_tokens(48u, 11u); /* the 32-row ring of a sliding visit wraps */
+	Reference ref(*m.store);
+	const auto want = ref.forward(ids);
+	unlink(p.c_str());
+	float worst = 0.0f;
+	for (uint32_t t = 0u; t < ids.size(); t++) {
+		std::vector<float> got;
+		CHECK(step(*m.be, ids, t, t + 1u, 0u, got) == 0, "decode");
+		worst = std::max(worst, max_abs_diff(got, want[t]));
+	}
+	CHECK(worst <= 2e-3f, "decode past the ring size matches the full-sequence reference");
+	std::printf("  [PASS] sliding-window ring wraps over paged blocks (48 tokens, max diff %.2e)\n", worst);
+}
+
+/*
+ * Quantized caches against the F16 cache. The synthetic network is chaotic (random weights, ten attention
+ * visits, discrete expert selection), so one seed's worst-case logit gap reflects the model's conditioning
+ * rather than the codec. These checks therefore use dense routing (top_k == experts, no expert flips), judge
+ * the relative RMS logit error over several seeds, and require it to order with the cache precision.
+ */
+struct QuantCase {
+	const char *name;
+	KvCacheType k, v;
+	double      max_rel; /* ceiling on the relative RMS logit error vs the F16 cache */
+	double      min_agree; /* floor on the greedy-token agreement fraction */
+};
+
+void test_quantized_kv_tracks_f16()
+{
+	const QuantCase cases[] = {
+		{"k=q8_0 v=f16", KvCacheType::Q8_0, KvCacheType::F16, 0.08, 0.90},
+		{"k=f16 v=q8_0", KvCacheType::F16, KvCacheType::Q8_0, 0.08, 0.90},
+		{"q8_0", KvCacheType::Q8_0, KvCacheType::Q8_0, 0.08, 0.90},
+		{"k=q8_0 v=q4_0", KvCacheType::Q8_0, KvCacheType::Q4_0, 0.65, 0.40},
+		{"q4_0", KvCacheType::Q4_0, KvCacheType::Q4_0, 0.65, 0.40},
+	};
+	constexpr size_t kCases = sizeof(cases) / sizeof(cases[0]);
+	constexpr uint32_t kSeedCount = 6u, kTokens = 13u;
+	const std::vector<int32_t> ids = lcg_tokens(kTokens, 5u);
+
+	double err2[kCases] = {}, ref2 = 0.0;
+	uint32_t agree[kCases] = {};
+	for (uint32_t seed = 1u; seed <= kSeedCount; seed++) {
+		const std::string p = tmp_path("qkv");
+		CHECK(!write_model(p, seed, false, kPasses, false, 1e-6f, kHd32, kExperts).empty(), "write model");
+		Loaded ref;
+		CHECK(load_kv(p, ref, kv_cfg(1u)) == 0, "load F16 reference");
+		std::vector<std::vector<float>> want(ids.size());
+		for (uint32_t t = 0u; t < ids.size(); t++) {
+			CHECK(step(*ref.be, ids, t, t + 1u, 0u, want[t]) == 0, "F16 decode");
+			for (float x : want[t])
+				ref2 += static_cast<double>(x) * x;
+		}
+		for (size_t ci = 0u; ci < kCases; ci++) {
+			const QuantCase &c = cases[ci];
+			Loaded q;
+			CHECK(load_kv(p, q, kv_cfg(1u, c.k, c.v)) == 0, c.name);
+			std::vector<float> got;
+			for (uint32_t t = 0u; t < ids.size(); t++) {
+				CHECK(step(*q.be, ids, t, t + 1u, 0u, got) == 0, "quantized decode");
+				for (size_t i = 0u; i < got.size(); i++) {
+					const double d = static_cast<double>(got[i]) - want[t][i];
+					err2[ci] += d * d;
+				}
+				agree[ci] += argmax_of(got) == argmax_of(want[t]) ? 1u : 0u;
+			}
+
+			/* Prefill chunks read every key back from the cache, so chunking never changes the result. */
+			Loaded chunked;
+			CHECK(load_kv(p, chunked, kv_cfg(1u, c.k, c.v)) == 0, "load chunked");
+			const uint32_t cuts[] = {0u, 4u, 9u, kTokens};
+			std::vector<float> last;
+			for (size_t i = 0u; i + 1u < sizeof(cuts) / sizeof(cuts[0]); i++)
+				CHECK(step(*chunked.be, ids, cuts[i], cuts[i + 1u], 0u, last) == 0, "chunked prefill");
+			CHECK(max_abs_diff(last, got) <= 1e-4f, "chunked prefill == token-by-token on a quantized cache");
+		}
+		unlink(p.c_str());
+	}
+
+	double rel[kCases];
+	for (size_t ci = 0u; ci < kCases; ci++) {
+		rel[ci] = std::sqrt(err2[ci] / ref2);
+		const double frac = static_cast<double>(agree[ci]) / (kSeedCount * kTokens);
+		std::printf("    %-14s rel RMS %.4f greedy agreement %.2f\n", cases[ci].name, rel[ci], frac);
+		CHECK(rel[ci] > 0.0, "the cache really is quantized");
+		CHECK(rel[ci] <= cases[ci].max_rel, cases[ci].name);
+		CHECK(frac >= cases[ci].min_agree, cases[ci].name);
+	}
+	CHECK(rel[2] * 4.0 < rel[4], "Q8_0 is far more precise than Q4_0");
+	std::printf("  [PASS] Q8_0 / Q4_0 / mixed K,V caches track the F16 cache\n");
+}
+
+void test_cow_blocks_and_state_snapshots()
+{
+	const std::string p = tmp_path("cow");
+	CHECK(!write_model(p, 53u, false, kPasses, false, 1e-6f, kHd32).empty(), "write model");
+	const std::vector<int32_t> ids = lcg_tokens(48u, 9u);
+	const KvCacheType kts[] = {KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0};
+
+	for (KvCacheType kt : kts) {
+		Loaded m;
+		CHECK(load_kv(p, m, kv_cfg(2u, kt, kt)) == 0, "load");
+		ComputeBackend &be = *m.be;
+		CHECK(be.kv_pool_stats().total_blocks == 8u, "pool = 2 slots * 4 blocks");
+
+		/* Slot 0: 40 tokens in one chunk; sealing publishes the two full blocks. */
+		std::vector<float> l0;
+		CHECK(step(be, ids, 0u, 40u, 0u, l0) == 0, "slot 0 prefill");
+		CHECK(be.commit_full_kv_blocks(0u, ids.data(), 0u, 40u) == 0, "seal blocks");
+		KvPoolStats ps = be.kv_pool_stats();
+		CHECK(ps.used_blocks == 3u && ps.shared_block_hits == 0u, "3 blocks held, nothing shared yet");
+
+		StateSnapshot snap;
+		CHECK(be.capture_state_snapshot_slot(0u, 40u, 0u, snap) == 0, "capture");
+		CHECK(snap.seq_len == 40u && !snap.empty(), "snapshot");
+		StateSnapshotHeader hdr{};
+		std::memcpy(&hdr, snap.payload.data(), sizeof(hdr));
+		CHECK(hdr.magic == kSnapMagicCpu && hdr.seq_len == 40u &&
+			      hdr.kv_type_k == static_cast<uint32_t>(kt) && hdr.kv_type_v == static_cast<uint32_t>(kt),
+		      "snapshot header names the backend, length and KV types");
+
+		/* Slot 1 shares the two sealed blocks and copies only the tail block. */
+		uint32_t matched = 0u;
+		CHECK(be.match_and_pin_prefix_blocks(1u, ids.data(), 40u, matched) == 0 && matched == 32u,
+		      "two full blocks match");
+		ps = be.kv_pool_stats();
+		CHECK(ps.shared_block_hits == 2u, "two shared-block hits");
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 40u, matched >> kKvBlockShift) == 0, "restore");
+		ps = be.kv_pool_stats();
+		CHECK(ps.used_blocks == 4u, "shared blocks are not copied: one private tail block");
+
+		/* Shared (immutable) blocks are never written. */
+		const int32_t tok0 = ids[16];
+		CHECK(be.embed_tokens(&tok0, 1u) == 0, "embed");
+		CHECK(be.run_layer_range_slot(0u, kLayers, 1u, 16u, 1u) == -EINVAL, "write into a shared block is rejected");
+
+		/* Both slots continue identically: bit-for-bit the same state. */
+		std::vector<float> a, b;
+		for (uint32_t t = 40u; t < 46u; t++) {
+			CHECK(step(be, ids, t, t + 1u, 0u, a) == 0 && step(be, ids, t, t + 1u, 1u, b) == 0, "continue");
+			CHECK(max_abs_diff(a, b) <= 1e-6f, "restored slot continues like the original");
+		}
+
+		/* Releasing both slots leaves the sealed blocks warm and nothing in use. */
+		be.reset_slot(0u);
+		be.reset_slot(1u);
+		ps = be.kv_pool_stats();
+		CHECK(ps.used_blocks == 0u && ps.warm_blocks == 2u, "slot release: used == 0, sealed blocks warm");
+
+		/* Cold restore (nothing pinned) copies every row. */
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 40u, 0u) == 0, "cold restore");
+		CHECK(step(be, ids, 40u, 41u, 1u, b) == 0, "continue after the cold restore");
+		Loaded cold;
+		CHECK(load_kv(p, cold, kv_cfg(1u, kt, kt)) == 0, "reference");
+		std::vector<float> r;
+		CHECK(step(*cold.be, ids, 0u, 41u, 0u, r) == 0, "full recompute");
+		CHECK(max_abs_diff(b, r) <= 1e-5f, "cold-restored slot == full recompute");
+		be.reset_slot(1u);
+		CHECK(be.kv_pool_stats().used_blocks == 0u, "clean");
+
+		/* Malformed snapshots are rejected before anything is modified. */
+		StateSnapshot bad = snap;
+		bad.payload[0] ^= 0x5Au;
+		CHECK(be.restore_state_snapshot_slot(1u, bad, 40u, 0u) == -EINVAL, "wrong magic");
+		bad = snap;
+		bad.payload.pop_back();
+		CHECK(be.restore_state_snapshot_slot(1u, bad, 40u, 0u) == -EINVAL, "truncated payload");
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 32u, 0u) == -EINVAL,
+		      "recurrent state only restores at the captured length");
+		CHECK(be.restore_state_snapshot_slot(1u, snap, 40u, 3u) == -EINVAL, "skip beyond the slot's blocks");
+		CHECK(be.kv_pool_stats().used_blocks == 0u, "rejections allocate nothing");
+		CHECK(be.capture_state_snapshot_slot(1u, 8u, 0u, snap) == -EINVAL, "capture of an empty slot");
+	}
+
+	/* Pool exhaustion is reported without modifying the pool. */
+	{
+		Loaded m;
+		CHECK(load_kv(p, m, kv_cfg(2u, KvCacheType::F16, KvCacheType::F16, 48u)) == 0, "3-block pool");
+		std::vector<float> l;
+		CHECK(step(*m.be, ids, 0u, 40u, 0u, l) == 0, "slot 0 takes every block");
+		StateSnapshot snap;
+		CHECK(m.be->capture_state_snapshot_slot(0u, 40u, 0u, snap) == 0, "capture");
+		const KvPoolStats before = m.be->kv_pool_stats();
+		CHECK(m.be->restore_state_snapshot_slot(1u, snap, 40u, 0u) == -ENOSPC, "no block left");
+		const KvPoolStats after = m.be->kv_pool_stats();
+		CHECK(after.used_blocks == before.used_blocks && after.free_blocks == before.free_blocks &&
+			      after.warm_blocks == before.warm_blocks,
+		      "-ENOSPC leaves the pool untouched");
+		BatchItem need{1u, 0u};
+		CHECK(!m.be->can_reserve_batch_kv_blocks(&need, 1u), "reservation preflight agrees");
+		CHECK(m.be->reserve_batch_kv_blocks(&need, 1u) == -ENOSPC, "reservation reports -ENOSPC");
+	}
+	unlink(p.c_str());
+	std::printf("  [PASS] CoW block sharing + state snapshots (F16 / Q8_0 / Q4_0, cold + shared restore, rejections)\n");
+}
+
+void test_engine_prefix_cache_hit()
+{
+	struct Case {
+		const char *name;
+		uint32_t    head_dim;
+		KvCacheType k, v;
+	};
+	const Case cases[] = {
+		{"f16", kHd, KvCacheType::F16, KvCacheType::F16},
+		{"k=q8_0 v=q4_0", kHd32, KvCacheType::Q8_0, KvCacheType::Q4_0},
+	};
+	for (const Case &c : cases) {
+		const std::string p = tmp_path("eng_pfx");
+		CHECK(!write_model(p, 71u, false, kPasses, false, 1e-6f, c.head_dim).empty(), "write model");
+		EngineOptions opts{};
+		opts.model_path         = p;
+		opts.mode               = ExecMode::SingleCpu;
+		opts.context_len        = 64u;
+		opts.prefill_chunk      = 7u;
+		opts.dump_logits        = true;
+		opts.prefix_cache_slots = 4u;
+		opts.kv_type_k          = c.k;
+		opts.kv_type_v          = c.v;
+		DualGpuEngine eng;
+		std::string err;
+		const int rc = eng.init(opts, &err);
+		if (rc != 0)
+			std::fprintf(stderr, "  init: %s\n", err.c_str());
+		CHECK(rc == 0, "init");
+
+		/* Turn 1: 20 prompt tokens, 3 generated; the finished request leaves a snapshot at 22 tokens. */
+		std::vector<int32_t> prompt = lcg_tokens(20u, 3u);
+		RunStats t1;
+		CHECK(eng.generate(prompt, 3u, t1, nullptr, &err) == 0 && t1.generated_ids.size() == 3u, "turn 1");
+		CHECK(!t1.prefix_cache_hit && t1.cached_prompt_tokens == 0u, "cold prefill");
+		CHECK(eng.prefix_cache_stats().entries >= 1u, "turn 1 left a snapshot behind");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "slot released after turn 1");
+
+		/* Turn 2 extends turn 1 (prompt + its first two generated tokens) with new text. */
+		std::vector<int32_t> prompt2 = prompt;
+		prompt2.push_back(t1.generated_ids[0]);
+		prompt2.push_back(t1.generated_ids[1]);
+		const std::vector<int32_t> tail = lcg_tokens(6u, 99u);
+		prompt2.insert(prompt2.end(), tail.begin(), tail.end());
+		RunStats t2;
+		CHECK(eng.generate(prompt2, 3u, t2, nullptr, &err) == 0, "turn 2");
+		CHECK(t2.prefix_cache_hit && t2.cached_prompt_tokens == 22u, "turn 2 reuses the 22-token prefix");
+		CHECK(t2.prefill_tokens_computed == prompt2.size() - 22u, "only the new tokens are computed");
+		const KvPoolStats pool = eng.kv_pool_stats().pool;
+		CHECK(pool.shared_block_hits > 0u, "the sealed 16-token block was shared copy-on-write");
+		CHECK(pool.used_blocks == 0u, "slot released after turn 2");
+
+		/* Uncached full-prompt reference. */
+		eng.clear_prefix_cache();
+		RunStats full;
+		CHECK(eng.generate(prompt2, 3u, full, nullptr, &err) == 0, "uncached turn 2");
+		CHECK(!full.prefix_cache_hit && full.cached_prompt_tokens == 0u, "no hit after clear");
+		CHECK(full.generated_ids == t2.generated_ids, "same tokens");
+		CHECK(max_abs_diff(full.last_logits, t2.last_logits) <= 1e-5f,
+		      "prefix-cache hit == uncached logits");
+		CHECK(eng.kv_pool_stats().pool.used_blocks == 0u, "clean teardown");
+		unlink(p.c_str());
+		std::printf("  [PASS] DualGpuEngine prefix-cache hit == uncached logits (%s)\n", c.name);
+	}
+
+	/* Quantized KV on head_dim 16 is refused by the engine with a clear error. */
+	{
+		const std::string p = tmp_path("eng_pfx_bad");
+		CHECK(!write_model(p, 71u).empty(), "write model");
+		EngineOptions opts{};
+		opts.model_path = p;
+		opts.mode       = ExecMode::SingleCpu;
+		opts.context_len = 32u;
+		opts.kv_type_k  = KvCacheType::Q8_0;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == -EINVAL && err.find("head_dim") != std::string::npos,
+		      "q8_0 needs head_dim % 32 == 0");
+		unlink(p.c_str());
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -1919,6 +2345,11 @@ int main()
 	test_inkling2_auto_split_resolver();
 	test_engine_cpu_expert_split();
 	test_engine_cpu_layer_split();
+	test_paged_kv_geometry_and_snapshot_layout();
+	test_sliding_ring_wraps_over_paged_blocks();
+	test_quantized_kv_tracks_f16();
+	test_cow_blocks_and_state_snapshots();
+	test_engine_prefix_cache_hit();
 	if (g_fails) {
 		std::printf("test_engine_inkling2: %d FAILED\n", g_fails);
 		return 1;

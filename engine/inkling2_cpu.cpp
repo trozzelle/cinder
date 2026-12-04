@@ -109,11 +109,15 @@ float dot_f32(const float *a, const float *b, uint64_t n)
 	return s;
 }
 
+/* Per-slot, per-visit short-convolution history. */
 struct VisitState {
-	std::vector<uint16_t> k;    /* [kv_rows][kv_dim] F16 */
-	std::vector<uint16_t> v;
-	uint32_t              kv_rows = 0u; /* ring size (sliding) or max_seq_len (full) */
-	std::vector<float>    conv; /* [conv_channels][kernel - 1], oldest tap first */
+	std::vector<float> conv; /* [conv_channels][kernel - 1], oldest tap first */
+};
+
+/* K / V arrays of one visit: the paged pool (full visit) or the per-slot rings (sliding visit). */
+struct VisitKv {
+	std::vector<uint8_t> k; /* [phys_blocks][kv_head][16 rows][k_row_bytes] */
+	std::vector<uint8_t> v;
 };
 
 /* Cross-visit depth-residual and loop-pass state for a contiguous token batch. */
@@ -197,6 +201,8 @@ public:
 		exp_start_    = e0;
 		exp_end_      = e1;
 		slots_.clear();
+		kv_.clear();
+		vkv_.clear();
 		max_seq_len_ = 0u;
 		hidden_.clear();
 		n_hidden_ = 0u;
@@ -212,34 +218,36 @@ public:
 			return -EINVAL;
 		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
 			return -EINVAL;
-		if (kv.kv_type_k != KvCacheType::F16 || kv.kv_type_v != KvCacheType::F16)
-			return -ENOTSUP;
 
 		if (experts_only_) {
 			slots_.clear();
+			kv_.clear();
+			vkv_.clear();
 			max_seq_len_ = kv.max_seq_len;
 			return 0;
 		}
 
-		const uint32_t kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
-		const size_t conv_n = static_cast<size_t>(inkling2_conv_channels(cfg_)) *
-				      (cfg_.inkling2.shortconv_kernel - 1u);
+		/* Configure aside so a rejected request keeps the current allocation. */
+		Inkling2KvState fresh;
+		const int rc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
+		if (rc != 0)
+			return rc;
+
+		std::vector<VisitKv> arrays(schedule_.size());
+		const size_t conv_n = fresh.conv_bytes() / sizeof(float);
 		slots_.assign(kv.max_slots, {});
-		for (auto &slot : slots_) {
+		for (auto &slot : slots_)
 			slot.resize(schedule_.size());
-			for (size_t v = 0u; v < schedule_.size(); v++) {
-				const uint32_t l = schedule_[v].layer;
-				if (l < layer_start_ || l >= layer_end_)
-					continue;
-				VisitState &st = slot[v];
-				st.kv_rows = cfg_.inkling2.is_swa(l)
-						     ? std::min(cfg_.inkling2.sliding_window, kv.max_seq_len)
-						     : kv.max_seq_len;
-				st.k.assign(static_cast<size_t>(st.kv_rows) * kv_dim, 0u);
-				st.v.assign(static_cast<size_t>(st.kv_rows) * kv_dim, 0u);
-				st.conv.assign(conv_n, 0.0f);
-			}
+		for (uint32_t v = 0u; v < static_cast<uint32_t>(schedule_.size()); v++) {
+			if (!fresh.visit(v).owned)
+				continue;
+			arrays[v].k.assign(static_cast<size_t>(fresh.visit_k_bytes(v)), 0u);
+			arrays[v].v.assign(static_cast<size_t>(fresh.visit_v_bytes(v)), 0u);
+			for (auto &slot : slots_)
+				slot[v].conv.assign(conv_n, 0.0f);
 		}
+		kv_          = std::move(fresh);
+		vkv_         = std::move(arrays);
 		max_seq_len_ = kv.max_seq_len;
 		return 0;
 	}
@@ -249,18 +257,126 @@ public:
 		return static_cast<uint32_t>(std::max<size_t>(1u, slots_.size()));
 	}
 
+	/* ---- paged KV pool surface (full visits) ---- */
+
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		return kv_.can_reserve(items, n_items);
+	}
+
+	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
+	{
+		return kv_.reserve(items, n_items);
+	}
+
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const override
+	{
+		return kv_.count_matching_prefix_blocks(token_ids, n_tokens);
+	}
+
+	int match_and_pin_prefix_blocks(uint32_t slot_id,
+					const int32_t *token_ids,
+					uint32_t n_tokens,
+					uint32_t &matched_tokens_out) override
+	{
+		return kv_.match_and_pin_prefix_blocks(slot_id, token_ids, n_tokens, matched_tokens_out);
+	}
+
+	int commit_full_kv_blocks(uint32_t slot_id,
+				  const int32_t *all_token_ids,
+				  uint32_t pos_start,
+				  uint32_t n_tokens) override
+	{
+		return kv_.commit_full_blocks(slot_id, all_token_ids, pos_start, n_tokens);
+	}
+
+	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
+	{
+		kv_.truncate_slot(slot_id, keep_blocks);
+	}
+
+	KvPoolStats kv_pool_stats() const override { return kv_.stats(); }
+
+	/* ---- prefix snapshots: per-visit K / V (window tail on sliding visits) + short-convolution taps ---- */
+
+	int capture_state_snapshot_slot(uint32_t slot_id,
+					uint32_t seq_len,
+					uint32_t /*mtp_seq_len*/,
+					StateSnapshot &out) override
+	{
+		out = StateSnapshot{};
+		if (experts_only_ || slot_id >= slots_.size())
+			return -EINVAL;
+		Inkling2SnapshotPlan plan;
+		int rc = kv_.plan_capture(slot_id, seq_len, kSnapMagicCpu, plan);
+		if (rc != 0)
+			return rc;
+
+		StateSnapshot snap;
+		snap.seq_len = seq_len;
+		snap.payload.resize(plan.layout.total_bytes);
+		std::memcpy(snap.payload.data(), &plan.hdr, sizeof(plan.hdr));
+		for (const Inkling2SnapshotVisit &sv : plan.layout.visits) {
+			VisitKv &vk = vkv_[sv.visit];
+			rc = inkling2_read_visit_rows(kv_, sv.visit, slot_id, sv.pos_start, sv.n_rows,
+						      vk.k.data(), vk.v.data(),
+						      snap.payload.data() + sv.k_offset,
+						      snap.payload.data() + sv.v_offset);
+			if (rc != 0)
+				return rc;
+			std::memcpy(snap.payload.data() + sv.conv_offset, slots_[slot_id][sv.visit].conv.data(),
+				    plan.layout.conv_bytes);
+		}
+		out = std::move(snap);
+		return 0;
+	}
+
+	int restore_state_snapshot_slot(uint32_t slot_id,
+					const StateSnapshot &snap,
+					uint32_t restore_seq_len,
+					uint32_t skip_kv_blocks) override
+	{
+		if (experts_only_ || slot_id >= slots_.size())
+			return -EINVAL;
+		Inkling2SnapshotPlan plan;
+		int rc = kv_.begin_restore(slot_id, snap, kSnapMagicCpu, restore_seq_len, skip_kv_blocks, plan);
+		if (rc != 0)
+			return rc;
+
+		const uint8_t *payload = snap.payload.data();
+		for (const Inkling2SnapshotVisit &sv : plan.layout.visits) {
+			uint32_t pos0 = 0u, rows = 0u;
+			inkling2_restore_span(sv, plan.skip_kv_blocks, pos0, rows);
+			const size_t skip_rows = static_cast<size_t>(pos0 - sv.pos_start);
+			VisitKv &vk = vkv_[sv.visit];
+			rc = inkling2_write_visit_rows(
+				kv_, sv.visit, slot_id, pos0, rows, vk.k.data(), vk.v.data(),
+				payload + sv.k_offset + skip_rows * kv_.n_kv_heads() * kv_.k_row_bytes(),
+				payload + sv.v_offset + skip_rows * kv_.n_kv_heads() * kv_.v_row_bytes());
+			if (rc != 0)
+				return rc;
+			std::memcpy(slots_[slot_id][sv.visit].conv.data(), payload + sv.conv_offset,
+				    plan.layout.conv_bytes);
+		}
+		return 0;
+	}
+
 	void reset_slot(uint32_t slot_id) override
 	{
 		if (slot_id >= slots_.size())
 			return;
+		kv_.release_slot(slot_id);
 		for (VisitState &st : slots_[slot_id])
 			std::fill(st.conv.begin(), st.conv.end(), 0.0f);
 	}
 
 	void reset_state() override
 	{
-		for (uint32_t s = 0u; s < slots_.size(); s++)
-			reset_slot(s);
+		kv_.release_all();
+		for (auto &slot : slots_) {
+			for (VisitState &st : slot)
+				std::fill(st.conv.begin(), st.conv.end(), 0.0f);
+		}
 	}
 
 	int snapshot_recurrent_state() override { return -ENOTSUP; }
@@ -309,6 +425,11 @@ public:
 			return -EINVAL;
 		if (v_start > 0u && (depth_.visit_idx != v_start || depth_.n_tokens != n_tokens))
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(v_start, v_end)) {
+			rc = kv_.ensure_writable(slot_id, pos, n_tokens);
+			if (rc != 0)
+				return rc;
+		}
 
 		const size_t nd = static_cast<size_t>(n_tokens) * cfg_.d_model;
 		Chunk c;
@@ -363,6 +484,11 @@ public:
 			return -EINVAL;
 		if (v_start > 0u && (depth_.visit_idx != v_start || depth_.n_tokens != n_items))
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(v_start, v_end)) {
+			rc = kv_.ensure_writable_batch(items, n_items);
+			if (rc != 0)
+				return rc;
+		}
 
 		const size_t d = cfg_.d_model;
 		std::vector<float> next_hidden(static_cast<size_t>(n_items) * d, 0.0f);
@@ -659,6 +785,11 @@ public:
 			return -EINVAL;
 		if (depth_.visit_idx != visit || depth_.n_tokens != n_tokens)
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(visit, visit + 1u)) {
+			const int grc = kv_.ensure_writable(slot_id, pos, n_tokens);
+			if (grc != 0)
+				return grc;
+		}
 
 		struct cinder_metal_buf_info info{};
 		int vrc = validate_split_moe_shared(shared, n_tokens, in_offset, route_offset, wire_f32, info);
@@ -733,6 +864,11 @@ public:
 			return vrc;
 		if (n_items > n_hidden_ || depth_.visit_idx != visit || depth_.n_tokens != n_items)
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(visit, visit + 1u)) {
+			const int grc = kv_.ensure_writable_batch(items, n_items);
+			if (grc != 0)
+				return grc;
+		}
 
 		struct cinder_metal_buf_info info{};
 		vrc = validate_split_moe_shared(shared, n_items, in_offset, route_offset, wire_f32, info);
@@ -1471,17 +1607,34 @@ private:
 			}
 		}
 
-		/* Attention: write each token's K/V, then attend (ring-safe ordering). */
+		/*
+		 * Attention: write each token's K/V into the visit's paged cache (quantized for Q8_0 / Q4_0), then
+		 * attend to every key of its window through that cache, so the token itself is read back exactly
+		 * like every later token will read it and chunking never changes a result. Writing token t only
+		 * ever overwrites the position 16 * ring_blocks behind it, which a ring visit's window cannot reach.
+		 */
+		VisitKv &vk = vkv_[v];
+		const KvCacheType kt = kv_.type_k();
+		const KvCacheType vt = kv_.type_v();
+		const size_t k_rb = kv_.k_row_bytes();
+		const size_t v_rb = kv_.v_row_bytes();
+		const uint32_t visit = static_cast<uint32_t>(v);
 		std::vector<float> att(static_cast<size_t>(n) * qd, 0.0f);
 		const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 		const uint32_t window = lw.swa ? ik.sliding_window : 0u;
 		std::vector<float> sc;
 		for (uint32_t t = 0u; t < n; t++) {
 			const uint32_t p = c.pos + t;
-			const size_t wr = static_cast<size_t>(p % st.kv_rows) * kvd;
-			for (uint32_t i = 0u; i < kvd; i++) {
-				st.k[wr + i] = f32_to_f16(k[static_cast<size_t>(t) * kvd + i]);
-				st.v[wr + i] = f32_to_f16(val[static_cast<size_t>(t) * kvd + i]);
+			{
+				const uint32_t phys = kv_.phys_block(visit, c.slot, p);
+				const uint32_t off  = p & (kKvBlockSize - 1u);
+				for (uint32_t g = 0u; g < Hkv; g++) {
+					const size_t src = (static_cast<size_t>(t) * Hkv + g) * hd;
+					quantize_kv_row(kt, k.data() + src,
+							vk.k.data() + kv_pool_row_offset(phys, g, off, Hkv, k_rb), hd);
+					quantize_kv_row(vt, val.data() + src,
+							vk.v.data() + kv_pool_row_offset(phys, g, off, Hkv, v_rb), hd);
+				}
 			}
 			const uint32_t j0 = (window > 0u && p + 1u > window) ? p + 1u - window : 0u;
 			const uint32_t nk = p + 1u - j0;
@@ -1493,12 +1646,10 @@ private:
 				const float s_logit = sink[static_cast<size_t>(t) * H + h];
 				float m = s_logit;
 				for (uint32_t j = j0; j <= p; j++) {
-					const size_t row = static_cast<size_t>(j % st.kv_rows) * kvd +
-							   static_cast<size_t>(g) * hd;
-					float s = 0.0f;
-					for (uint32_t i = 0u; i < hd; i++)
-						s += qh[i] * f16_to_f32(st.k[row + i]);
-					s *= scale;
+					const uint32_t blk = kv_.phys_block(visit, c.slot, j);
+					const uint8_t *krow = vk.k.data() + kv_pool_row_offset(blk, g, j & (kKvBlockSize - 1u),
+											Hkv, k_rb);
+					float s = dot_kv_row(kt, krow, qh, hd) * scale;
 					const uint32_t dist = p - j;
 					if (dist < lw.rel_extent)
 						s += dot_f32(lw.rel_bias.data() + static_cast<size_t>(dist) * R, rh, R);
@@ -1513,10 +1664,10 @@ private:
 				float *oh = att.data() + static_cast<size_t>(t) * qd + static_cast<size_t>(h) * hd;
 				for (uint32_t j = j0; j <= p; j++) {
 					const float pj = sc[j - j0] / den;
-					const size_t row = static_cast<size_t>(j % st.kv_rows) * kvd +
-							   static_cast<size_t>(g) * hd;
-					for (uint32_t i = 0u; i < hd; i++)
-						oh[i] += pj * f16_to_f32(st.v[row + i]);
+					const uint32_t blk = kv_.phys_block(visit, c.slot, j);
+					const uint8_t *vrow = vk.v.data() + kv_pool_row_offset(blk, g, j & (kKvBlockSize - 1u),
+											Hkv, v_rb);
+					axpy_kv_row(vt, vrow, pj, oh, hd);
 				}
 			}
 		}
@@ -1700,6 +1851,8 @@ private:
 	uint32_t                             exp_start_    = 0u;
 	uint32_t                             exp_end_      = 0u;
 	std::vector<std::vector<VisitState>> slots_;
+	Inkling2KvState                      kv_;
+	std::vector<VisitKv>                 vkv_;
 	uint32_t                             max_seq_len_  = 0u;
 	std::vector<float>                   hidden_;
 	uint32_t                             n_hidden_     = 0u;

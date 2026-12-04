@@ -14,6 +14,8 @@
 #ifndef CINDER_ENGINE_INKLING2_MODEL_H
 #define CINDER_ENGINE_INKLING2_MODEL_H
 
+#include "backend.h"
+#include "kv_block_pool.h"
 #include "model_config.h"
 #include "model_store.h"
 
@@ -140,6 +142,238 @@ inline uint32_t inkling2_conv_channels(const ModelConfig &cfg)
 {
 	return 2u * cfg.n_kv_heads * cfg.head_dim + 2u * cfg.d_model;
 }
+
+/* ------------------------------------------------------------------------ */
+/* Paged per-visit KV cache and copy-on-write prefix snapshots               */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * K and V of every visit live in 16-token blocks shaped like the paged pool of the other
+ * architectures: [block][kv_head][16 rows][row_bytes] with row_bytes = kv_row_bytes(type, head_dim),
+ * where K and V each use F16, Q8_0 or Q4_0 independently.
+ *   - A full-attention visit addresses its blocks through the backend's KvBlockPool block table.
+ *     Every full visit of a slot covers the same positions, so one table serves all of them and
+ *     sealed 16-token blocks are shared copy-on-write between slots with a common prefix.
+ *   - A sliding-window visit keeps a private ring of Inkling2VisitKv::ring_blocks blocks per slot:
+ *     position p lives in ring block (p >> 4) % ring_blocks, so the ring always holds the newest
+ *     16 * ring_blocks positions and never grows with the context.
+ */
+
+/* Ring blocks of a sliding window: it spans at most ceil(window / 16) + 1 blocks; capped by the context. */
+uint32_t inkling2_swa_ring_blocks(uint32_t sliding_window, uint32_t max_seq_len);
+
+/* A sliding layer with a window keeps its K / V in a private ring; every other layer is table-addressed. */
+inline bool inkling2_layer_uses_ring(const Inkling2Params &ik, uint32_t layer)
+{
+	return ik.is_swa(layer) && ik.sliding_window > 0u;
+}
+
+/* Visits of physical layer `layer` per token: loop_passes inside the core, one outside it. */
+inline uint32_t inkling2_layer_visits(const Inkling2Params &ik, uint32_t layer)
+{
+	return (layer >= ik.loop_start && layer < ik.loop_end && ik.loop_passes > 1u) ? ik.loop_passes : 1u;
+}
+
+struct Inkling2VisitKv {
+	bool     owned       = false; /* the backend's layer range owns this visit */
+	uint32_t window      = 0u;    /* attention window in tokens (0: the whole context) */
+	uint32_t ring_blocks = 0u;    /* sliding visit: private ring per slot; 0: addressed through the pool table */
+	uint32_t phys_blocks = 0u;    /* blocks in the visit's K array and in its V array */
+};
+
+/*
+ * Payload layout of a StateSnapshot of an Inkling 2 backend: one StateSnapshotHeader (v2, the backend's
+ * magic, mtp / experts_only zero) followed, for every owned visit in schedule order, by
+ *   K     [n_rows][kv_head][k_row_bytes]   token-major, positions [pos_start, pos_start + n_rows)
+ *   V     [n_rows][kv_head][v_row_bytes]
+ *   conv  F32 [conv_channels][kernel - 1], oldest tap first
+ * A full visit stores every row [0, seq_len); a sliding visit only the trailing min(seq_len, window)
+ * rows, which is all a later token can attend to. The same bytes serve every backend.
+ */
+struct Inkling2SnapshotVisit {
+	uint32_t visit       = 0u;
+	bool     swa         = false; /* sliding visit: its rows live in the slot's ring */
+	uint32_t pos_start   = 0u;
+	uint32_t n_rows      = 0u;
+	size_t   k_offset    = 0u;
+	size_t   v_offset    = 0u;
+	size_t   conv_offset = 0u;
+};
+
+struct Inkling2SnapshotLayout {
+	size_t                             total_bytes = 0u; /* header + every entry */
+	size_t                             conv_bytes  = 0u; /* of one visit */
+	std::vector<Inkling2SnapshotVisit> visits;
+};
+
+/*
+ * Layout of the snapshot of `seq_len` tokens of the visits whose physical layer is in
+ * [layer_start, layer_end). Returns -EINVAL for a KV type the head dimension cannot hold.
+ */
+int inkling2_snapshot_layout(const ModelConfig &cfg,
+			     const std::vector<Inkling2Visit> &schedule,
+			     uint32_t layer_start,
+			     uint32_t layer_end,
+			     uint32_t seq_len,
+			     KvCacheType kv_type_k,
+			     KvCacheType kv_type_v,
+			     Inkling2SnapshotLayout &out);
+
+/* Validated capture / restore plan handed to a backend's device copies. */
+struct Inkling2SnapshotPlan {
+	StateSnapshotHeader    hdr{};
+	Inkling2SnapshotLayout layout;
+	uint32_t               copy_seq       = 0u; /* tokens captured / restored */
+	uint32_t               skip_kv_blocks = 0u; /* restore: leading full-visit blocks shared copy-on-write */
+};
+
+/*
+ * Rows a restore writes for one entry: a sliding visit rewrites its whole stored window, a full visit
+ * only the rows beyond the `skip_kv_blocks` leading blocks it already shares.
+ */
+void inkling2_restore_span(const Inkling2SnapshotVisit &v,
+			   uint32_t skip_kv_blocks,
+			   uint32_t &pos_start,
+			   uint32_t &n_rows);
+
+/*
+ * Everything a backend needs to know about its paged KV without owning any device memory: the
+ * per-visit geometry, the KvBlockPool of the full visits and the snapshot framing. Backends allocate
+ * one K array and one V array of visit(v).phys_blocks blocks per owned visit, plus one convolution
+ * history per slot and visit, and run the kernels / copies this class plans.
+ */
+class Inkling2KvState {
+public:
+	/*
+	 * Validates `kv` for the model (-EINVAL: bad sizes, unknown KV types, quantized types on a head
+	 * dimension that is not a multiple of 32) and builds the geometry for visits owned by layers
+	 * [layer_start, layer_end). A failed call leaves the state cleared.
+	 */
+	int  configure(const ModelConfig &cfg,
+		       const std::vector<Inkling2Visit> &schedule,
+		       uint32_t layer_start,
+		       uint32_t layer_end,
+		       const KvPoolConfig &kv);
+	void clear();
+	bool configured() const { return configured_; }
+
+	uint32_t               n_visits() const { return static_cast<uint32_t>(visits_.size()); }
+	const Inkling2VisitKv &visit(uint32_t v) const { return visits_[v]; }
+	uint32_t               n_kv_heads() const { return n_kv_heads_; }
+	uint32_t               head_dim() const { return head_dim_; }
+	KvCacheType            type_k() const { return type_k_; }
+	KvCacheType            type_v() const { return type_v_; }
+	size_t                 k_row_bytes() const { return k_row_bytes_; }
+	size_t                 v_row_bytes() const { return v_row_bytes_; }
+	uint32_t               max_slots() const { return max_slots_; }
+	uint32_t               max_seq_len() const { return max_seq_len_; }
+	size_t                 conv_bytes() const { return conv_bytes_; }
+	/* Byte size of the K / V array of owned visit `v` (0 for a visit the backend does not own). */
+	uint64_t               visit_k_bytes(uint32_t v) const;
+	uint64_t               visit_v_bytes(uint32_t v) const;
+
+	/* True when an owned full-attention visit exists, i.e. when the block pool is in use. */
+	bool                   has_pool() const { return has_pool_; }
+	KvBlockPool           &pool() { return pool_; }
+	const KvBlockPool     &pool() const { return pool_; }
+	/* Does the visit range [v_start, v_end) contain an owned full-attention visit? */
+	bool                   range_has_pool_visit(uint32_t v_start, uint32_t v_end) const;
+
+	/* Block of pool / ring `visit` holding position `pos` of `slot`: kInvalidKvBlock when unmapped. */
+	uint32_t               phys_block(uint32_t visit, uint32_t slot, uint32_t pos) const;
+
+	/*
+	 * Forward-path write guards for full visits: every block of [pos, pos + n_tokens) already in the
+	 * slot must be private (never a sealed or shared block: -EINVAL), and the slot grows to cover the
+	 * range (-ENOSPC when the pool cannot supply it). No-ops without a pool.
+	 */
+	int                    ensure_writable(uint32_t slot, uint32_t pos, uint32_t n_tokens);
+	int                    ensure_writable_batch(const BatchItem *items, uint32_t n_items);
+
+	/* ComputeBackend paged-KV surface (no-ops without a pool). */
+	bool        can_reserve(const BatchItem *items, uint32_t n_items) const;
+	int         reserve(const BatchItem *items, uint32_t n_items);
+	uint32_t    count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const;
+	int         match_and_pin_prefix_blocks(uint32_t slot, const int32_t *token_ids, uint32_t n_tokens,
+						uint32_t &matched_tokens_out);
+	int         commit_full_blocks(uint32_t slot, const int32_t *all_token_ids, uint32_t pos_start,
+				       uint32_t n_tokens);
+	void        truncate_slot(uint32_t slot, uint32_t keep_blocks);
+	KvPoolStats stats() const;
+	void        release_slot(uint32_t slot);
+	void        release_all();
+
+	/*
+	 * Capture: checks that `slot` holds every block of [0, seq_len) and frames the snapshot. Restore
+	 * validates the snapshot against this backend (magic, layer range, KV types, exact payload size)
+	 * and `skip_kv_blocks`, then atomically prepares the slot's pool blocks (-ENOSPC leaves the
+	 * pool untouched) before the backend writes any bytes. A snapshot only restores at the length it
+	 * captured: the short-convolution history cannot be rewound.
+	 */
+	int plan_capture(uint32_t slot, uint32_t seq_len, uint32_t magic, Inkling2SnapshotPlan &out) const;
+	int begin_restore(uint32_t slot,
+			  const StateSnapshot &snap,
+			  uint32_t magic,
+			  uint32_t restore_seq_len,
+			  uint32_t skip_kv_blocks,
+			  Inkling2SnapshotPlan &out);
+
+private:
+	bool                         configured_ = false;
+	bool                         has_pool_   = false;
+	ModelConfig                  cfg_;
+	std::vector<Inkling2Visit>   schedule_;
+	uint32_t                     layer_start_ = 0u;
+	uint32_t                     layer_end_   = 0u;
+	uint32_t                     n_kv_heads_  = 0u;
+	uint32_t                     head_dim_    = 0u;
+	uint32_t                     max_slots_   = 0u;
+	uint32_t                     max_seq_len_ = 0u;
+	KvCacheType                  type_k_      = KvCacheType::F16;
+	KvCacheType                  type_v_      = KvCacheType::F16;
+	size_t                       k_row_bytes_ = 0u;
+	size_t                       v_row_bytes_ = 0u;
+	size_t                       conv_bytes_  = 0u;
+	std::vector<Inkling2VisitKv> visits_;
+	KvBlockPool                  pool_;
+};
+
+/*
+ * Moves rows [pos_start, pos_start + n_rows) of one slot between the K / V arrays of a visit (host-visible
+ * memory) and token-major host buffers ([row][kv_head][row_bytes], row 0 = position pos_start): `read`
+ * gathers the paged rows into the host buffers, `write` scatters host rows into the paged arrays.
+ * -EINVAL when a position has no block.
+ */
+int inkling2_read_visit_rows(const Inkling2KvState &kv,
+			     uint32_t visit,
+			     uint32_t slot,
+			     uint32_t pos_start,
+			     uint32_t n_rows,
+			     const uint8_t *pool_k,
+			     const uint8_t *pool_v,
+			     uint8_t *host_k,
+			     uint8_t *host_v);
+int inkling2_write_visit_rows(const Inkling2KvState &kv,
+			      uint32_t visit,
+			      uint32_t slot,
+			      uint32_t pos_start,
+			      uint32_t n_rows,
+			      uint8_t *pool_k,
+			      uint8_t *pool_v,
+			      const uint8_t *host_k,
+			      const uint8_t *host_v);
+
+/*
+ * Device bytes of the K and V arrays of every visit of physical layer `layer` (one pool-sized array
+ * pair per full visit, one ring per slot for a sliding one); `pool_blocks` is the full visits' pool.
+ */
+uint64_t inkling2_layer_kv_bytes(const ModelConfig &cfg,
+				 uint32_t layer,
+				 uint32_t max_slots,
+				 uint32_t max_seq_len,
+				 uint32_t pool_blocks,
+				 KvCacheType kv_type_k,
+				 KvCacheType kv_type_v);
 
 struct Inkling2LayerWeights {
 	bool     swa        = false;

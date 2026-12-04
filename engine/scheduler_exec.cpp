@@ -56,9 +56,13 @@ bool has_linear_layers(const ModelConfig &cfg)
 	return false;
 }
 
+/*
+ * Recurrent state a prefix snapshot has to carry: DeltaNet / PLE state, or the short-convolution history of
+ * every Inkling 2 visit. Such a snapshot only restores at the exact token boundary it was captured at.
+ */
 bool has_recurrent_state(const ModelConfig &cfg)
 {
-	return has_linear_layers(cfg) || cfg.has_ple();
+	return has_linear_layers(cfg) || cfg.has_ple() || cfg.is_inkling2();
 }
 size_t inkling2_boundary_payload_bytes(const ModelConfig &cfg,
 				       uint32_t visit_idx,

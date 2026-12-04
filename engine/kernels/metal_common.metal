@@ -115,4 +115,134 @@ inline float situ_f32(float g, float u, float beta, float linear_beta)
 	return gate * lin;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Paged KV (F16 / Q8_0 / Q4_0) row codecs                                     */
+/*   Pool layout [block][kv_head][16 rows][row_bytes]; a row holds one head's  */
+/*   head_dim elements as F16, GGML Q8_0 (34-byte groups of 32) or GGML Q4_0   */
+/*   (18-byte groups of 32, split-half nibbles), matching quantize_kv_row.      */
+/* -------------------------------------------------------------------------- */
+
+constant uint KV_TYPE_F16   = 0u;
+constant uint KV_TYPE_Q8_0  = 1u;
+constant uint KV_TYPE_Q4_0  = 2u;
+constant uint KV_BLOCK_SIZE = 16u;
+
+inline ulong kv_pool_row_offset(uint phys_blk,
+				uint kvh,
+				uint off_in_blk,
+				uint n_kv_heads,
+				uint row_bytes)
+{
+	return (ulong(phys_blk) * ulong(n_kv_heads) + ulong(kvh)) *
+		       (ulong(KV_BLOCK_SIZE) * ulong(row_bytes)) +
+	       ulong(off_in_blk) * ulong(row_bytes);
+}
+
+inline void kv_pack_group32(uint kv_type,
+			    device const float *src32,
+			    device uchar *dst)
+{
+	if (kv_type == KV_TYPE_F16) {
+		device half *dst_h = (device half *)dst;
+		for (uint j = 0u; j < 32u; j++)
+			dst_h[j] = half(src32[j]);
+		return;
+	}
+	if (kv_type == KV_TYPE_Q8_0) {
+		float amax = 0.0f;
+		for (uint j = 0u; j < 32u; j++) {
+			const float a = fabs(src32[j]);
+			if (a > amax)
+				amax = a;
+		}
+		const float d  = precise::divide(amax, 127.0f);
+		const float id = (d >= 1e-30f) ? precise::divide(1.0f, d) : 0.0f;
+		*(device half *)dst = half(d);
+		device char *qs = (device char *)(dst + 2u);
+		for (uint j = 0u; j < 32u; j++) {
+			float scaled = src32[j] * id;
+			if (!isfinite(scaled))
+				scaled = 0.0f;
+			else
+				scaled = clamp(scaled, -127.0f, 127.0f);
+			const int q = clamp(int(rint(scaled)), -127, 127);
+			qs[j] = char(q);
+		}
+		return;
+	}
+	/* KV_TYPE_Q4_0: exact GGML split-half nibble packing matching CpuRefBackend */
+	if (kv_type != KV_TYPE_Q4_0)
+		return;
+	float amax = 0.0f;
+	float amax_signed = 0.0f;
+	for (uint j = 0u; j < 32u; j++) {
+		const float a = fabs(src32[j]);
+		if (a > amax) {
+			amax = a;
+			amax_signed = src32[j];
+		}
+	}
+	const float d  = precise::divide(amax_signed, -8.0f);
+	const float id = (fabs(d) >= 1e-30f) ? precise::divide(1.0f, d) : 0.0f;
+	*(device half *)dst = half(d);
+	device uchar *qs = dst + 2u;
+	for (uint j = 0u; j < 16u; j++) {
+		const float f0 = src32[j] * id + 8.5f;
+		const float f1 = src32[j + 16u] * id + 8.5f;
+		const uint lo = !(f0 > 0.0f) ? 0u : ((f0 >= 15.0f) ? 15u : uint(int(f0)));
+		const uint hi = !(f1 > 0.0f) ? 0u : ((f1 >= 15.0f) ? 15u : uint(int(f1)));
+		qs[j] = uchar((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+	}
+}
+
+inline float kv_load_elem(uint kv_type,
+			  device const uchar *row,
+			  uint d)
+{
+	if (kv_type == KV_TYPE_F16)
+		return float(((device const half *)row)[d]);
+	const uint grp = d >> 5;
+	const uint j   = d & 31u;
+	if (kv_type == KV_TYPE_Q8_0) {
+		device const uchar *blk = row + ulong(grp) * 34ul;
+		const float sc = float(*(device const half *)blk);
+		const int q    = int(as_type<char>(blk[2u + j]));
+		return sc * float(q);
+	}
+	/* KV_TYPE_Q4_0: split-half nibbles */
+	device const uchar *blk = row + ulong(grp) * 18ul;
+	const float sc = float(*(device const half *)blk);
+	const uchar b  = blk[2u + (j & 15u)];
+	const int nib  = (j < 16u) ? int(b & 0x0Fu) : int(b >> 4);
+	return sc * float(nib - 8);
+}
+
+/* Bytes of one group of 32 elements. */
+inline uint kv_group_bytes(uint kv_type)
+{
+	return (kv_type == KV_TYPE_F16) ? 64u : ((kv_type == KV_TYPE_Q8_0) ? 34u : 18u);
+}
+
+/* Four consecutive elements d .. d + 3 of a row (d % 4 == 0). */
+inline float4 kv_load4(uint kv_type, device const uchar *row, uint d)
+{
+	if (kv_type == KV_TYPE_F16)
+		return float4(*(device const half4 *)(row + ulong(d) * 2ul));
+	const uint grp = d >> 5;
+	const uint j   = d & 31u;
+	if (kv_type == KV_TYPE_Q8_0) {
+		device const uchar *blk = row + ulong(grp) * 34ul;
+		const float sc = float(*(device const half *)blk);
+		device const uchar *qs = blk + 2u + j;
+		return sc * float4(float(as_type<char>(qs[0])), float(as_type<char>(qs[1])),
+				   float(as_type<char>(qs[2])), float(as_type<char>(qs[3])));
+	}
+	device const uchar *blk = row + ulong(grp) * 18ul;
+	const float sc = float(*(device const half *)blk);
+	device const uchar *qs = blk + 2u + (j & 15u);
+	const uint shift = (j < 16u) ? 0u : 4u;
+	return sc * float4(float(int((uint(qs[0]) >> shift) & 0x0Fu) - 8), float(int((uint(qs[1]) >> shift) & 0x0Fu) - 8),
+			   float(int((uint(qs[2]) >> shift) & 0x0Fu) - 8), float(int((uint(qs[3]) >> shift) & 0x0Fu) - 8));
+}
+
 #endif /* CINDER_ENGINE_METAL_COMMON_METAL */

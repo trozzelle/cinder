@@ -213,12 +213,12 @@ struct LayerGpu {
 	}
 };
 
-/* KV cache and convolution history of one visit of one slot. */
+/*
+ * Convolution history of one visit of one slot. K / V rows live in the backend-wide paged arrays
+ * kv_k_[visit] / kv_v_[visit] (geometry and copy-on-write bookkeeping: Inkling2KvState).
+ */
 struct VisitGpu {
-	id<MTLBuffer> k    = nil; /* [rows][kv_dim] F16 */
-	id<MTLBuffer> v    = nil;
 	id<MTLBuffer> conv = nil; /* [conv_channels][kernel - 1] F32, oldest tap first */
-	uint32_t      rows = 0u;
 };
 
 /* Transient buffers of one forward over up to `cap` tokens. */
@@ -494,8 +494,6 @@ public:
 			return -EINVAL;
 		if (kv.max_seq_len == 0u || kv.max_slots == 0u || kv.max_slots > kMaxBatchSlots)
 			return -EINVAL;
-		if (kv.kv_type_k != KvCacheType::F16 || kv.kv_type_v != KvCacheType::F16)
-			return -ENOTSUP;
 
 		(void)sync();
 		if (experts_only_) {
@@ -507,30 +505,40 @@ public:
 			return 0;
 		}
 
-		const uint32_t kv_dim = cfg_.n_kv_heads * cfg_.head_dim;
-		const size_t conv_bytes = f32_bytes(static_cast<size_t>(inkling2_conv_channels(cfg_)) *
-						    (cfg_.inkling2.shortconv_kernel - 1u));
-		int rc = 0;
+		/* Configure aside so a rejected request keeps the current allocation. */
+		Inkling2KvState fresh;
+		int rc = fresh.configure(cfg_, schedule_, layer_start_, layer_end_, kv);
+		if (rc != 0)
+			return rc;
+
+		const size_t conv_bytes = fresh.conv_bytes();
 		@autoreleasepool {
 			clear_state();
-			slots_.assign(kv.max_slots, {});
-			for (auto &slot : slots_) {
-				slot.resize(schedule_.size());
-				for (size_t v = 0u; v < schedule_.size() && rc == 0; v++) {
-					const uint32_t l = schedule_[v].layer;
-					if (l < layer_start_ || l >= layer_end_)
-						continue;
-					VisitGpu &st = slot[v];
-					st.rows = cfg_.inkling2.is_swa(l)
-							  ? std::min(cfg_.inkling2.sliding_window, kv.max_seq_len)
-							  : kv.max_seq_len;
-					const size_t kv_bytes = static_cast<size_t>(st.rows) * kv_dim * sizeof(uint16_t);
-					/* K / V rows are only read after being written; only the history is zeroed. */
-					st.k    = alloc_buf(kv_bytes);
-					st.v    = alloc_buf(kv_bytes);
-					st.conv = alloc_zero_buf(conv_bytes);
-					if (st.k == nil || st.v == nil || st.conv == nil)
+			slots_.assign(kv.max_slots, std::vector<VisitGpu>(schedule_.size()));
+			kv_k_.assign(schedule_.size(), nil);
+			kv_v_.assign(schedule_.size(), nil);
+			for (uint32_t v = 0u; v < static_cast<uint32_t>(schedule_.size()) && rc == 0; v++) {
+				if (!fresh.visit(v).owned)
+					continue;
+				/* K / V rows are only read after being written; only the history is zeroed. */
+				kv_k_[v] = alloc_buf(static_cast<size_t>(fresh.visit_k_bytes(v)));
+				kv_v_[v] = alloc_buf(static_cast<size_t>(fresh.visit_v_bytes(v)));
+				if (kv_k_[v] == nil || kv_v_[v] == nil)
+					rc = -ENOMEM;
+				for (auto &slot : slots_) {
+					slot[v].conv = alloc_zero_buf(conv_bytes);
+					if (slot[v].conv == nil)
 						rc = -ENOMEM;
+				}
+			}
+			if (rc == 0 && fresh.has_pool()) {
+				const size_t table_bytes = fresh.pool().block_table_count() * sizeof(uint32_t);
+				block_table_buf_ = alloc_buf(table_bytes);
+				if (block_table_buf_ == nil) {
+					rc = -ENOMEM;
+				} else {
+					std::memcpy([block_table_buf_ contents], fresh.pool().block_table_data(), table_bytes);
+					fresh.pool().clear_dirty();
 				}
 			}
 			if (rc != 0)
@@ -538,30 +546,152 @@ public:
 		}
 		if (rc != 0)
 			return rc;
+		kv_          = std::move(fresh);
 		max_slots_   = kv.max_slots;
 		max_seq_len_ = kv.max_seq_len;
+		/* The staged chunk rows follow the cache row format: rebuild the scratch on the next forward. */
+		scratch_.release();
+		n_hidden_ = 0u;
+		depth_.clear();
+		clear_split_state();
 		return 0;
 	}
 
 	uint32_t max_slots() const override { return std::max(1u, max_slots_); }
+
+	/* ---- paged KV pool surface (full-attention visits) ---- */
+
+	bool can_reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) const override
+	{
+		return kv_.can_reserve(items, n_items);
+	}
+
+	int reserve_batch_kv_blocks(const BatchItem *items, uint32_t n_items) override
+	{
+		return kv_.reserve(items, n_items);
+	}
+
+	uint32_t count_matching_prefix_blocks(const int32_t *token_ids, uint32_t n_tokens) const override
+	{
+		return kv_.count_matching_prefix_blocks(token_ids, n_tokens);
+	}
+
+	int match_and_pin_prefix_blocks(uint32_t slot_id,
+					const int32_t *token_ids,
+					uint32_t n_tokens,
+					uint32_t &matched_tokens_out) override
+	{
+		return kv_.match_and_pin_prefix_blocks(slot_id, token_ids, n_tokens, matched_tokens_out);
+	}
+
+	int commit_full_kv_blocks(uint32_t slot_id,
+				  const int32_t *all_token_ids,
+				  uint32_t pos_start,
+				  uint32_t n_tokens) override
+	{
+		return kv_.commit_full_blocks(slot_id, all_token_ids, pos_start, n_tokens);
+	}
+
+	void truncate_slot_kv_blocks(uint32_t slot_id, uint32_t keep_blocks) override
+	{
+		kv_.truncate_slot(slot_id, keep_blocks);
+	}
+
+	KvPoolStats kv_pool_stats() const override { return kv_.stats(); }
+
+	/* ---- prefix snapshots: per-visit K / V (window tail on sliding visits) + short-convolution taps ---- */
+
+	int capture_state_snapshot_slot(uint32_t slot_id,
+					uint32_t seq_len,
+					uint32_t /*mtp_seq_len*/,
+					StateSnapshot &out) override
+	{
+		out = StateSnapshot{};
+		if (experts_only_ || slot_id >= slots_.size())
+			return -EINVAL;
+		Inkling2SnapshotPlan plan;
+		int rc = kv_.plan_capture(slot_id, seq_len, kSnapMagicMetal, plan);
+		if (rc != 0)
+			return rc;
+		rc = sync(); /* the rows are read on the host: let every queued forward land first */
+		if (rc != 0)
+			return rc;
+
+		StateSnapshot snap;
+		snap.seq_len = seq_len;
+		snap.payload.resize(plan.layout.total_bytes);
+		std::memcpy(snap.payload.data(), &plan.hdr, sizeof(plan.hdr));
+		for (const Inkling2SnapshotVisit &sv : plan.layout.visits) {
+			rc = inkling2_read_visit_rows(kv_, sv.visit, slot_id, sv.pos_start, sv.n_rows,
+						      static_cast<const uint8_t *>([kv_k_[sv.visit] contents]),
+						      static_cast<const uint8_t *>([kv_v_[sv.visit] contents]),
+						      snap.payload.data() + sv.k_offset,
+						      snap.payload.data() + sv.v_offset);
+			if (rc != 0)
+				return rc;
+			std::memcpy(snap.payload.data() + sv.conv_offset,
+				    [slots_[slot_id][sv.visit].conv contents], plan.layout.conv_bytes);
+		}
+		out = std::move(snap);
+		return 0;
+	}
+
+	int restore_state_snapshot_slot(uint32_t slot_id,
+					const StateSnapshot &snap,
+					uint32_t restore_seq_len,
+					uint32_t skip_kv_blocks) override
+	{
+		if (experts_only_ || slot_id >= slots_.size())
+			return -EINVAL;
+		int rc = sync(); /* queued forwards may still read the blocks about to be rewritten */
+		if (rc != 0)
+			return rc;
+		Inkling2SnapshotPlan plan;
+		rc = kv_.begin_restore(slot_id, snap, kSnapMagicMetal, restore_seq_len, skip_kv_blocks, plan);
+		if (rc != 0)
+			return rc;
+
+		const uint8_t *payload = snap.payload.data();
+		for (const Inkling2SnapshotVisit &sv : plan.layout.visits) {
+			uint32_t pos0 = 0u, rows = 0u;
+			inkling2_restore_span(sv, plan.skip_kv_blocks, pos0, rows);
+			const size_t skip_rows = static_cast<size_t>(pos0 - sv.pos_start);
+			rc = inkling2_write_visit_rows(
+				kv_, sv.visit, slot_id, pos0, rows,
+				static_cast<uint8_t *>([kv_k_[sv.visit] contents]),
+				static_cast<uint8_t *>([kv_v_[sv.visit] contents]),
+				payload + sv.k_offset + skip_rows * kv_.n_kv_heads() * kv_.k_row_bytes(),
+				payload + sv.v_offset + skip_rows * kv_.n_kv_heads() * kv_.v_row_bytes());
+			if (rc != 0)
+				return rc;
+			std::memcpy([slots_[slot_id][sv.visit].conv contents], payload + sv.conv_offset,
+				    plan.layout.conv_bytes);
+		}
+		return 0;
+	}
 
 	void reset_slot(uint32_t slot_id) override
 	{
 		if (slot_id >= slots_.size())
 			return;
 		(void)sync();
-		const size_t conv_bytes = f32_bytes(static_cast<size_t>(inkling2_conv_channels(cfg_)) *
-						    (cfg_.inkling2.shortconv_kernel - 1u));
+		kv_.release_slot(slot_id);
 		for (VisitGpu &st : slots_[slot_id]) {
 			if (st.conv != nil)
-				std::memset([st.conv contents], 0, conv_bytes);
+				std::memset([st.conv contents], 0, kv_.conv_bytes());
 		}
 	}
 
 	void reset_state() override
 	{
-		for (uint32_t s = 0u; s < slots_.size(); s++)
-			reset_slot(s);
+		(void)sync();
+		kv_.release_all();
+		for (auto &slot : slots_) {
+			for (VisitGpu &st : slot) {
+				if (st.conv != nil)
+					std::memset([st.conv contents], 0, kv_.conv_bytes());
+			}
+		}
 	}
 
 	int snapshot_recurrent_state() override { return -ENOTSUP; }
@@ -638,6 +768,11 @@ public:
 			return -EINVAL;
 		if (v_start > 0u && (depth_.visit_idx != v_start || depth_.n_tokens != n_tokens))
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(v_start, v_end)) {
+			rc = kv_.ensure_writable(slot_id, pos, n_tokens);
+			if (rc != 0)
+				return rc;
+		}
 
 		Pass pass;
 		pass.slot = slot_id;
@@ -665,6 +800,11 @@ public:
 			return -EINVAL;
 		if (v_start > 0u && (depth_.visit_idx != v_start || depth_.n_tokens != n_items))
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(v_start, v_end)) {
+			rc = kv_.ensure_writable_batch(items, n_items);
+			if (rc != 0)
+				return rc;
+		}
 
 		Pass passes[kMaxBatchSlots];
 		for (uint32_t i = 0u; i < n_items; i++) {
@@ -1885,15 +2025,50 @@ private:
 	void clear_state()
 	{
 		for (auto &slot : slots_) {
-			for (VisitGpu &st : slot) {
-				release_buf(st.k);
-				release_buf(st.v);
+			for (VisitGpu &st : slot)
 				release_buf(st.conv);
-			}
 		}
 		slots_.clear();
+		for (id<MTLBuffer> &b : kv_k_)
+			release_buf(b);
+		for (id<MTLBuffer> &b : kv_v_)
+			release_buf(b);
+		kv_k_.clear();
+		kv_v_.clear();
+		release_buf(block_table_buf_);
+		kv_.clear();
 		max_slots_   = 0u;
 		max_seq_len_ = 0u;
+	}
+
+	/*
+	 * Mirrors the host block tables of the full-attention visits into block_table_buf_. The device reads
+	 * them while a queued forward runs, so the tables are only rewritten once the queue has drained.
+	 */
+	int sync_block_tables()
+	{
+		if (!kv_.has_pool())
+			return 0;
+		KvBlockPool &pool = kv_.pool();
+		if (!pool.any_dirty())
+			return 0;
+		if (block_table_buf_ == nil)
+			return -EINVAL;
+		const int rc = sync();
+		if (rc != 0)
+			return rc;
+		auto *dst = static_cast<uint32_t *>([block_table_buf_ contents]);
+		const uint32_t *src = pool.block_table_data();
+		const uint32_t stride = pool.max_blocks_per_slot();
+		for (uint32_t s = 0u; s < pool.max_slots(); s++) {
+			uint32_t lo = 0u, hi = 0u;
+			if (pool.slot_dirty_range(s, lo, hi)) {
+				const size_t off = static_cast<size_t>(s) * stride + lo;
+				std::memcpy(dst + off, src + off, static_cast<size_t>(hi - lo) * sizeof(uint32_t));
+			}
+		}
+		pool.clear_dirty();
+		return 0;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -1981,8 +2156,13 @@ private:
 			f32(s.dyn_k, static_cast<size_t>(cap) * K * cfg_.n_kv_heads);
 			f32(s.dyn_v, static_cast<size_t>(cap) * K * cfg_.n_kv_heads);
 			f32(s.att, static_cast<size_t>(cap) * qd);
-			s.kc = alloc_buf(static_cast<size_t>(cap) * kvd * sizeof(uint16_t));
-			s.vc = alloc_buf(static_cast<size_t>(cap) * kvd * sizeof(uint16_t));
+			/* Staged K / V rows of a chunk use the cache row format, so they follow the KV types. */
+			const size_t k_rb = kv_.configured() ? kv_.k_row_bytes()
+							    : kv_row_bytes(KvCacheType::F16, cfg_.head_dim);
+			const size_t v_rb = kv_.configured() ? kv_.v_row_bytes()
+							    : kv_row_bytes(KvCacheType::F16, cfg_.head_dim);
+			s.kc = alloc_buf(static_cast<size_t>(cap) * cfg_.n_kv_heads * k_rb);
+			s.vc = alloc_buf(static_cast<size_t>(cap) * cfg_.n_kv_heads * v_rb);
 			f32(s.router_logits, static_cast<size_t>(cap) * cfg_.n_experts);
 			f32(s.head_h, nd);
 			ok = ok && s.kc != nil && s.vc != nil;
@@ -2580,38 +2760,63 @@ private:
 		encode_conv(enc, at(s.v), kvd, n, lw.v_conv, at(vst.conv, f32_bytes(static_cast<size_t>(kvd) * P)),
 			    swa ? Ref{} : at(s.dyn_v), swa ? 0u : Hkv);
 
+		/* Paged K / V of this visit: a sliding visit rings over its slot's private blocks, a full one is table-addressed. */
+		const Inkling2VisitKv &vk = kv_.visit(v);
+		const uint32_t k_rb = static_cast<uint32_t>(kv_.k_row_bytes());
+		const uint32_t v_rb = static_cast<uint32_t>(kv_.v_row_bytes());
+		const uint32_t ring_blocks = vk.ring_blocks;
+		const uint32_t ring_base   = ring_blocks * ps.slot;
+		id<MTLBuffer> table_buf    = dummy_buf_;
+		NSUInteger    table_off    = 0u;
+		if (ring_blocks == 0u) {
+			table_buf = block_table_buf_;
+			table_off = static_cast<NSUInteger>(ps.slot) * kv_.pool().max_blocks_per_slot() *
+				    sizeof(uint32_t);
+		}
+
 		Ink2AttnParams ap{};
-		ap.n          = n;
-		ap.pos        = ps.pos;
-		ap.H          = H;
-		ap.Hkv        = Hkv;
-		ap.hd         = hd;
-		ap.R          = R;
-		ap.window     = swa ? ik.sliding_window : 0u;
-		ap.rows       = vst.rows;
-		ap.rel_extent = lw.rel_extent;
-		ap.scale      = 1.0f / std::sqrt(static_cast<float>(hd));
-		ap.split      = attention_split(n * H);
+		ap.n           = n;
+		ap.pos         = ps.pos;
+		ap.H           = H;
+		ap.Hkv         = Hkv;
+		ap.hd          = hd;
+		ap.R           = R;
+		ap.window      = swa ? ik.sliding_window : 0u;
+		ap.cache_end   = (n == 1u) ? ps.pos + 1u : ps.pos;
+		ap.rel_extent  = lw.rel_extent;
+		ap.scale       = 1.0f / std::sqrt(static_cast<float>(hd));
+		ap.split       = attention_split(n * H);
+		ap.kv_type_k   = static_cast<uint32_t>(kv_.type_k());
+		ap.kv_type_v   = static_cast<uint32_t>(kv_.type_v());
+		ap.k_row_bytes = k_rb;
+		ap.v_row_bytes = v_rb;
+		ap.ring_blocks = ring_blocks;
+		ap.ring_base   = ring_base;
 
 		if (n == 1u) {
 			/*
-			 * Single-token decode: fuse KV ring commit directly into Q/K/R/V prep,
-			 * writing row (pos % rows) of vst.{k,v} and pointing ink2_attention's
-			 * chunk K/V slice at that committed row (eliminates ink2_kv_commit).
+			 * Single-token decode: fuse the paged KV commit into Q/K/R/V prep (the token's own
+			 * key is then read back from the cache, cache_end = pos + 1), eliminating
+			 * ink2_kv_commit and the staged rows.
 			 */
 			Ink2PrepCommitParams pcp{};
-			pcp.pos       = ps.pos;
-			pcp.rows      = vst.rows;
-			pcp.H         = H;
-			pcp.Hkv       = Hkv;
-			pcp.hd        = hd;
-			pcp.R         = R;
-			pcp.log_floor = ik.log_scale_floor;
-			pcp.use_tau   = swa ? 0u : 1u;
-			pcp.alpha     = ik.log_scale_alpha;
-			pcp.qk_clip   = ik.qk_clip;
-			pcp.rel_clip  = ik.rel_clip;
-			pcp.rms_eps   = cfg_.rms_eps;
+			pcp.pos         = ps.pos;
+			pcp.H           = H;
+			pcp.Hkv         = Hkv;
+			pcp.hd          = hd;
+			pcp.R           = R;
+			pcp.log_floor   = ik.log_scale_floor;
+			pcp.use_tau     = swa ? 0u : 1u;
+			pcp.alpha       = ik.log_scale_alpha;
+			pcp.qk_clip     = ik.qk_clip;
+			pcp.rel_clip    = ik.rel_clip;
+			pcp.rms_eps     = cfg_.rms_eps;
+			pcp.kv_type_k   = ap.kv_type_k;
+			pcp.kv_type_v   = ap.kv_type_v;
+			pcp.k_row_bytes = k_rb;
+			pcp.v_row_bytes = v_rb;
+			pcp.ring_blocks = ring_blocks;
+			pcp.ring_base   = ring_base;
 			[enc setComputePipelineState:pso_prep_commit_];
 			[enc setBuffer:s.q offset:0 atIndex:0];
 			[enc setBuffer:lw.q_clip offset:0 atIndex:1];
@@ -2619,42 +2824,46 @@ private:
 			[enc setBuffer:lw.rel_clip offset:0 atIndex:3];
 			[enc setBuffer:s.k offset:0 atIndex:4];
 			[enc setBuffer:s.v offset:0 atIndex:5];
-			[enc setBuffer:vst.k offset:0 atIndex:6];
-			[enc setBuffer:vst.v offset:0 atIndex:7];
+			[enc setBuffer:kv_k_[v] offset:0 atIndex:6];
+			[enc setBuffer:kv_v_[v] offset:0 atIndex:7];
 			[enc setBytes:&pcp length:sizeof(pcp) atIndex:8];
+			[enc setBuffer:table_buf offset:table_off atIndex:9];
 			[enc dispatchThreadgroups:MTLSizeMake(1u, 1u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-			const NSUInteger ring_byte_off =
-				static_cast<NSUInteger>(static_cast<size_t>(ps.pos % vst.rows) * kvd * sizeof(uint16_t));
 			[enc setComputePipelineState:pso_attn_];
 			[enc setBuffer:s.q offset:0 atIndex:0];
 			[enc setBuffer:s.rel offset:0 atIndex:1];
 			[enc setBuffer:s.sink offset:0 atIndex:2];
 			[enc setBuffer:s.gate offset:0 atIndex:3];
-			[enc setBuffer:vst.k offset:ring_byte_off atIndex:4];
-			[enc setBuffer:vst.v offset:ring_byte_off atIndex:5];
-			[enc setBuffer:vst.k offset:0 atIndex:6];
-			[enc setBuffer:vst.v offset:0 atIndex:7];
+			[enc setBuffer:s.kc offset:0 atIndex:4];
+			[enc setBuffer:s.vc offset:0 atIndex:5];
+			[enc setBuffer:kv_k_[v] offset:0 atIndex:6];
+			[enc setBuffer:kv_v_[v] offset:0 atIndex:7];
 			[enc setBuffer:lw.rel_bias offset:0 atIndex:8];
 			[enc setBuffer:s.att offset:0 atIndex:9];
 			[enc setBytes:&ap length:sizeof(ap) atIndex:10];
+			[enc setBuffer:table_buf offset:table_off atIndex:11];
 			[enc dispatchThreadgroups:MTLSizeMake(ceil_div(H, kAttnSimdgroups / ap.split), 1u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(32u * kAttnSimdgroups, 1u, 1u)];
 		} else {
 			Ink2PrepParams pp{};
-			pp.n         = n;
-			pp.pos       = ps.pos;
-			pp.H         = H;
-			pp.Hkv       = Hkv;
-			pp.hd        = hd;
-			pp.R         = R;
-			pp.log_floor = ik.log_scale_floor;
-			pp.use_tau   = swa ? 0u : 1u;
-			pp.alpha     = ik.log_scale_alpha;
-			pp.qk_clip   = ik.qk_clip;
-			pp.rel_clip  = ik.rel_clip;
-			pp.rms_eps   = cfg_.rms_eps;
+			pp.n           = n;
+			pp.pos         = ps.pos;
+			pp.H           = H;
+			pp.Hkv         = Hkv;
+			pp.hd          = hd;
+			pp.R           = R;
+			pp.log_floor   = ik.log_scale_floor;
+			pp.use_tau     = swa ? 0u : 1u;
+			pp.alpha       = ik.log_scale_alpha;
+			pp.qk_clip     = ik.qk_clip;
+			pp.rel_clip    = ik.rel_clip;
+			pp.rms_eps     = cfg_.rms_eps;
+			pp.kv_type_k   = ap.kv_type_k;
+			pp.kv_type_v   = ap.kv_type_v;
+			pp.k_row_bytes = k_rb;
+			pp.v_row_bytes = v_rb;
 			[enc setComputePipelineState:pso_prep_];
 			[enc setBuffer:s.q offset:0 atIndex:0];
 			[enc setBuffer:lw.q_clip offset:0 atIndex:1];
@@ -2668,7 +2877,7 @@ private:
 			[enc dispatchThreadgroups:MTLSizeMake(n, 1u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 
-			/* Attention over the chunk and the cache, then commit the chunk to the cache ring. */
+			/* Attention over the staged chunk rows and the cache, then commit the chunk to the cache. */
 			[enc setComputePipelineState:pso_attn_];
 			[enc setBuffer:s.q offset:0 atIndex:0];
 			[enc setBuffer:s.rel offset:0 atIndex:1];
@@ -2676,27 +2885,34 @@ private:
 			[enc setBuffer:s.gate offset:0 atIndex:3];
 			[enc setBuffer:s.kc offset:0 atIndex:4];
 			[enc setBuffer:s.vc offset:0 atIndex:5];
-			[enc setBuffer:vst.k offset:0 atIndex:6];
-			[enc setBuffer:vst.v offset:0 atIndex:7];
+			[enc setBuffer:kv_k_[v] offset:0 atIndex:6];
+			[enc setBuffer:kv_v_[v] offset:0 atIndex:7];
 			[enc setBuffer:lw.rel_bias offset:0 atIndex:8];
 			[enc setBuffer:s.att offset:0 atIndex:9];
 			[enc setBytes:&ap length:sizeof(ap) atIndex:10];
+			[enc setBuffer:table_buf offset:table_off atIndex:11];
 			[enc dispatchThreadgroups:MTLSizeMake(ceil_div(n * H, kAttnSimdgroups / ap.split), 1u, 1u)
 			    threadsPerThreadgroup:MTLSizeMake(32u * kAttnSimdgroups, 1u, 1u)];
 
+			/* A sliding visit only keeps its newest 16 * ring_blocks positions, so older chunk tokens are skipped. */
+			const uint32_t keep = (ring_blocks != 0u) ? ring_blocks * kKvBlockSize : n;
 			Ink2CommitParams cp{};
-			cp.pos     = ps.pos;
-			cp.kvd     = kvd;
-			cp.rows    = vst.rows;
-			cp.t0      = (n > vst.rows) ? n - vst.rows : 0u;
-			cp.n_write = n - cp.t0;
+			cp.pos         = ps.pos;
+			cp.Hkv         = Hkv;
+			cp.k_row_bytes = k_rb;
+			cp.v_row_bytes = v_rb;
+			cp.ring_blocks = ring_blocks;
+			cp.ring_base   = ring_base;
+			cp.t0          = (n > keep) ? n - keep : 0u;
+			cp.n_write     = n - cp.t0;
 			[enc setComputePipelineState:pso_commit_];
 			[enc setBuffer:s.kc offset:0 atIndex:0];
 			[enc setBuffer:s.vc offset:0 atIndex:1];
-			[enc setBuffer:vst.k offset:0 atIndex:2];
-			[enc setBuffer:vst.v offset:0 atIndex:3];
-			[enc setBytes:&cp length:sizeof(cp) atIndex:4];
-			dispatch_1d(enc, pso_commit_, cp.n_write * kvd);
+			[enc setBuffer:kv_k_[v] offset:0 atIndex:2];
+			[enc setBuffer:kv_v_[v] offset:0 atIndex:3];
+			[enc setBuffer:table_buf offset:table_off atIndex:4];
+			[enc setBytes:&cp length:sizeof(cp) atIndex:5];
+			dispatch_1d(enc, pso_commit_, cp.n_write * Hkv * (std::max(k_rb, v_rb) / 2u));
 		}
 
 		/* Output projection and post convolution. */
@@ -2769,6 +2985,11 @@ private:
 			init_dm.visit_idx = 0u;
 			init_dm.n_tokens  = total_tokens;
 		}
+		if (kv_.range_has_pool_visit(v_start, v_end)) {
+			const int src = sync_block_tables();
+			if (src != 0)
+				return src;
+		}
 
 		int rc = 0;
 		DepthMeta final_dm = init_dm;
@@ -2837,6 +3058,14 @@ private:
 			return -EINVAL;
 		if (depth_.visit_idx != visit || depth_.n_tokens != n_tokens || scratch_.cap < n_tokens)
 			return -EINVAL;
+		if (kv_.range_has_pool_visit(visit, visit + 1u)) {
+			int grc = is_batched ? kv_.ensure_writable_batch(batch_items, n_tokens)
+					     : kv_.ensure_writable(slot_id, passes[0].pos, n_tokens);
+			if (grc == 0)
+				grc = sync_block_tables();
+			if (grc != 0)
+				return grc;
+		}
 
 		struct cinder_metal_buf_info info{};
 		int rc = cinder_metal_buf_get_info(shared, &info);
@@ -3040,6 +3269,10 @@ private:
 	id<MTLBuffer>              ones_exp_         = nil;
 
 	std::vector<std::vector<VisitGpu>> slots_;
+	Inkling2KvState                    kv_;      /* paged K / V geometry, block pool and snapshot framing */
+	std::vector<id<MTLBuffer>>         kv_k_;    /* per visit: [block][Hkv][16][k_row_bytes] */
+	std::vector<id<MTLBuffer>>         kv_v_;
+	id<MTLBuffer>                      block_table_buf_ = nil; /* [slot][max_blocks_per_slot] pool block ids */
 	uint32_t                           max_slots_   = 0u;
 	uint32_t                           max_seq_len_ = 0u;
 
