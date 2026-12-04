@@ -1461,7 +1461,7 @@ build/test_cinder_scope_cli: tests/test_cinder_scope_cli.cpp $(CLI_OBJ_DIR)/cind
 	$(CXX) $(CLI_CXXFLAGS) $^ -lpthread -o $@
 	@echo "Built $@"
 test-cinder-scope-cli: build/test_cinder_scope_cli
-
+	./build/test_cinder_scope_cli
 
 
 build/test_cinder_service_runtime: tests/test_cinder_service_runtime.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_runtime.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o

@@ -256,6 +256,18 @@ void test_chunked_http_get_loopback()
 
 	run_chunked("ffffffffffffffff\r\nabc\r\n0\r\n\r\n", rc, body);
 	assert(rc == -EPROTO);
+
+	/* Truncated chunked stream (missing terminating 0-length chunk) */
+	run_chunked("5\r\nhello\r\n", rc, body);
+	assert(rc == -EPROTO);
+
+	/* Leading sign or whitespace in chunk-size hex must be rejected */
+	run_chunked("+5\r\nhello\r\n0\r\n\r\n", rc, body);
+	assert(rc == -EPROTO);
+	run_chunked("-1\r\n\r\n0\r\n\r\n", rc, body);
+	assert(rc == -EPROTO);
+	run_chunked(" 5\r\nhello\r\n0\r\n\r\n", rc, body);
+	assert(rc == -EPROTO);
 }
 
 void test_chat_map_entry_path_fallback()

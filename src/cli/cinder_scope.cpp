@@ -244,6 +244,13 @@ int decode_chunked_body(const std::string &raw, std::string &out)
 			hex.resize(semi);
 		if (hex.empty())
 			return -EPROTO;
+		for (char c : hex) {
+			const bool is_hex = (c >= '0' && c <= '9') ||
+					    (c >= 'a' && c <= 'f') ||
+					    (c >= 'A' && c <= 'F');
+			if (!is_hex)
+				return -EPROTO;
+		}
 		errno = 0;
 		char *endp = nullptr;
 		unsigned long chunk_len = std::strtoul(hex.c_str(), &endp, 16);
@@ -260,7 +267,7 @@ int decode_chunked_body(const std::string &raw, std::string &out)
 		out.append(raw, pos, chunk_len);
 		pos += chunk_len + 2u;
 	}
-	return 0;
+	return -EPROTO;
 }
 
 } /* namespace */
@@ -859,7 +866,9 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		}
 	}
 
-	std::string log_path = scope_state_dir() + "/cinder-serve.log";
+	std::string state_dir = scope_state_dir();
+	(void)mkdir_p(state_dir);
+	std::string log_path = state_dir + "/cinder-serve.log";
 
 	std::printf("Starting cinder-serve for %s on %s...\n",
 		    args.model.c_str(), pu.base_url.c_str());
