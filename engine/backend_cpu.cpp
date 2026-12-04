@@ -16,6 +16,7 @@
 #include "backend_state_coordinator.h"
 #include "cpu_parallel.h"
 #include "ggml_dequant.h"
+#include "glm5_model.h"
 #include "mla_model.h"
 #include "model_weight_manifest.h"
 #include "quant_format.h"
@@ -73,6 +74,13 @@ struct CpuHcBlock {
 	bool               has_inject = false;
 };
 
+/* GLM-5.3 generalized mHC parameters of one sub-layer. */
+struct CpuGlm5Hc {
+	std::vector<float> fn;   /* [(2 + hc) * hc][hc * d_model] */
+	std::vector<float> base; /* [(2 + hc) * hc] */
+	float              scale[3] = {1.0f, 1.0f, 1.0f};
+};
+
 struct CpuLayerWeights {
 	LayerKind kind       = LayerKind::FullAttention;
 	bool      uses_mhc   = false;
@@ -89,6 +97,9 @@ struct CpuLayerWeights {
 	/* mHC weights (when uses_mhc) */
 	CpuHcBlock hc_attn;
 	CpuHcBlock hc_ffn;
+
+	/* GLM-5.3 generalized mHC (cfg.mhc_variant == Glm5Next): [0] attention site, [1] FFN site */
+	CpuGlm5Hc glm5_hc[2];
 
 	/* PLE weights (when has_ple) */
 	TensorView         ple_key;       /* [ple_n_heads * ple_head_dim, hc_mult * d_model] */
@@ -143,6 +154,26 @@ struct CpuLayerWeights {
 	std::vector<float> ssm_conv1d_w; /* [ssm_qkv_dim, ssm_conv_kernel] */
 	std::vector<float> ssm_norm_w;   /* [ssm_val_dim] */
 
+	/* KDA linear attention (kind == KdaLinearAttention): q / k / v / output reuse attn_q / attn_k / attn_v / attn_output */
+	TensorView         kda_f_a;      /* decay gate: [d_model, head_dim] */
+	TensorView         kda_f_b;      /* [head_dim, width] */
+	TensorView         kda_g_a;      /* output gate: [d_model, head_dim] */
+	TensorView         kda_g_b;      /* [head_dim, width] */
+	TensorView         kda_b;        /* [d_model, num_heads] */
+	std::vector<float> kda_conv;     /* [3 * width][conv_kernel]: q, k, v channels */
+	std::vector<float> kda_a_log;    /* [num_heads] */
+	std::vector<float> kda_dt_bias;  /* [width] */
+	std::vector<float> kda_o_norm;   /* [head_dim] */
+
+	/* DSA indexer (kind == DsaMla) */
+	TensorView         dsa_wq_b;     /* [q_lora_rank, n_heads * head_dim] */
+	TensorView         dsa_wk;       /* [d_model, head_dim] */
+	TensorView         dsa_wproj;    /* [d_model, n_heads] */
+	TensorView         dsa_gate;     /* key-pool gate: [d_model, head_dim] */
+	std::vector<float> dsa_k_norm_w; /* [head_dim] */
+	std::vector<float> dsa_k_norm_b; /* [head_dim], empty when the checkpoint has no bias */
+	std::vector<float> dsa_ape;      /* [kpool][head_dim] */
+
 	/* Dense SwiGLU FFN (when !is_moe) */
 	TensorView ffn_gate;
 	TensorView ffn_up;
@@ -181,6 +212,11 @@ struct CpuLayerState {
 	/* QSA indexer caches */
 	std::vector<float> idx_k_raw;  /* [max_seq_len, indexer_head_dim] */
 	std::vector<float> idx_k_pool; /* [max_seq_len / kpool, indexer_head_dim] */
+
+	/* DSA indexer: per-token [key | pool gate] rows and the pooled keys derived from them */
+	std::vector<float> dsa_idx;         /* [max_seq_len][2 * head_dim] */
+	std::vector<float> dsa_pool;        /* [max_seq_len / kpool + 1][head_dim] */
+	uint32_t           dsa_pooled = 0u; /* leading complete blocks of dsa_pool that are current */
 
 	/* LinearAttention FP32 rolling conv1d + DeltaNet S state */
 	std::vector<float> conv_state;      /* [ssm_qkv_dim, ssm_conv_kernel - 1] */
@@ -295,7 +331,7 @@ public:
 			has_mtp_ = true;
 		}
 
-		if (cfg_.is_deepseek_mla())
+		if (cfg_.uses_mla())
 			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, mla_inv_freq_);
 
 		{
@@ -305,11 +341,12 @@ public:
 			geom.layer_end        = layer_end_;
 			geom.n_kv_heads       = cfg_.n_kv_heads;
 			/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
-			geom.head_dim         = cfg_.is_deepseek_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
-			geom.latent_kv        = cfg_.is_deepseek_mla();
+			geom.head_dim         = cfg_.uses_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
+			geom.latent_kv        = cfg_.uses_mla();
 			geom.indexer_head_dim = cfg_.indexer_head_dim;
 			geom.experts_only     = experts_only_;
 			geom.has_mtp          = has_mtp_;
+			geom.mtp_dsa_idx_dim  = (has_mtp_ && cfg_.is_glm5()) ? cfg_.glm5.dsa.head_dim : 0u;
 			geom.has_ple          = cfg_.has_ple();
 			if (!experts_only_) {
 				const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
@@ -332,6 +369,11 @@ public:
 					if (lw.kind == LayerKind::LinearAttention) {
 						ld.conv_bytes = conv_b;
 						ld.s_bytes    = s_b;
+					} else if (lw.kind == LayerKind::KdaLinearAttention) {
+						ld.conv_bytes = cfg_.glm5.kda.conv_state_elems() * sizeof(float);
+						ld.s_bytes    = cfg_.glm5.kda.delta_state_elems() * sizeof(float);
+					} else if (lw.kind == LayerKind::DsaMla) {
+						ld.dsa_idx_dim = cfg_.glm5.dsa.head_dim;
 					}
 					if (lw.has_ple)
 						ld.ple_conv_bytes = ple_b;
@@ -416,7 +458,7 @@ public:
 			return -EINVAL;
 		auto &st0 = slot_states_[0];
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
-			if (layers_[idx].kind == LayerKind::LinearAttention) {
+			if (layer_kind_is_recurrent(layers_[idx].kind)) {
 				st0[idx].snap_conv_state = st0[idx].conv_state;
 				st0[idx].snap_delta_s    = st0[idx].delta_s;
 			}
@@ -432,7 +474,7 @@ public:
 			return -EINVAL;
 		auto &st0 = slot_states_[0];
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
-			if (layers_[idx].kind == LayerKind::LinearAttention) {
+			if (layer_kind_is_recurrent(layers_[idx].kind)) {
 				st0[idx].conv_state = st0[idx].snap_conv_state;
 				st0[idx].delta_s    = st0[idx].snap_delta_s;
 			}
@@ -464,7 +506,7 @@ public:
 				st.hist_ple_conv.clear();
 				continue;
 			}
-			if (layers_[idx].kind == LayerKind::LinearAttention) {
+			if (layer_kind_is_recurrent(layers_[idx].kind)) {
 				st.hist_conv_state.assign(max_slots, std::vector<float>(st.conv_state.size(), 0.0f));
 				st.hist_delta_s.assign(max_slots, std::vector<float>(st.delta_s.size(), 0.0f));
 			}
@@ -484,7 +526,7 @@ public:
 		auto &st0 = slot_states_[0];
 		for (size_t idx = 0; idx < layers_.size(); idx++) {
 			auto &st = st0[idx];
-			if (layers_[idx].kind == LayerKind::LinearAttention) {
+			if (layer_kind_is_recurrent(layers_[idx].kind)) {
 				if (slot_idx < st.hist_conv_state.size() && slot_idx < st.hist_ssm_cursor) {
 					st.conv_state = st.hist_conv_state[slot_idx];
 					st.delta_s    = st.hist_delta_s[slot_idx];
@@ -679,7 +721,13 @@ public:
 		const float *h_src = hidden_.data() + static_cast<size_t>(first_t) * res_dim;
 
 		std::vector<float> normed(static_cast<size_t>(out_tokens) * d);
-		if (cfg_.has_mhc()) {
+		if (cfg_.is_glm5()) {
+			if (glm5_head_norm(h_src, out_tokens, output_norm_w_, normed.data()) != 0)
+				return -EINVAL;
+			/* Save the head-normed [out_tokens, d_model] hidden for MTP */
+			h_nextn_ = normed;
+			h_nextn_tokens_ = out_tokens;
+		} else if (cfg_.has_mhc()) {
 			/* Save pre-head [out_tokens, hc_mult * d_model] for MTP */
 			h_nextn_.assign(h_src, h_src + static_cast<size_t>(out_tokens) * res_dim);
 			h_nextn_tokens_ = out_tokens;
@@ -705,7 +753,10 @@ public:
 		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
 			return -EINVAL;
 
-		if (cfg_.has_mhc())
+		if (cfg_.is_glm5()) {
+			if (glm5_head_norm(hidden_.data(), n_tokens, output_norm_w_, out_hidden) != 0)
+				return -EINVAL;
+		} else if (cfg_.has_mhc())
 			run_hc_mix(hidden_.data(), output_hc_head_, n_tokens, out_hidden, nullptr);
 		else
 			rmsnorm_rows(hidden_.data(), output_norm_w_.data(), out_hidden, n_tokens, d, cfg_.rms_eps);
@@ -847,7 +898,7 @@ public:
 		if (vrc != 0)
 			return vrc;
 
-		if (lw.kind == LayerKind::FullAttention && state_coord_.has_paged_kv()) {
+		if (layer_kind_has_kv(lw.kind) && state_coord_.has_paged_kv()) {
 			int erc = state_coord_.ensure_writable_slot_blocks(slot_id, pos, n_tokens);
 			if (erc != 0)
 				return erc;
@@ -909,7 +960,7 @@ public:
 		if (vrc != 0)
 			return vrc;
 
-		if (lw.kind == LayerKind::FullAttention && state_coord_.has_paged_kv()) {
+		if (layer_kind_has_kv(lw.kind) && state_coord_.has_paged_kv()) {
 			int erc = state_coord_.ensure_writable_batch_blocks(items, n_items);
 			if (erc != 0)
 				return erc;
@@ -996,8 +1047,7 @@ public:
 		}
 
 		if (lw.uses_mhc) {
-			run_hc_combine(hidden_.data(), split_local_out_.data(),
-				       split_ffn_inject_.data(), n_tokens);
+			layer_post(hidden_.data(), split_local_out_.data(), split_ffn_inject_.data(), n_tokens);
 		} else {
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
@@ -1084,7 +1134,8 @@ public:
 		if (rc != 0 || !info.cpu_ptr)
 			return rc != 0 ? rc : -EIO;
 
-		const size_t h_dim = cfg_.residual_dim();
+		/* GLM-5.3 hands the MTP block the head-normed d_model hidden, not its hc streams. */
+		const size_t h_dim = cfg_.is_glm5() ? cfg_.d_model : cfg_.residual_dim();
 		const size_t n_elems = static_cast<size_t>(n_tokens) * h_dim;
 		const size_t n_bytes = n_elems * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
 		if (byte_offset > info.size || n_bytes > info.size - byte_offset)
@@ -1096,6 +1147,16 @@ public:
 		if (h_nextn_tokens_ >= n_tokens && h_nextn_.size() >= n_elems) {
 			const size_t row_off = static_cast<size_t>(h_nextn_tokens_ - n_tokens) * h_dim;
 			src_ptr = h_nextn_.data() + row_off;
+		} else if (cfg_.is_glm5()) {
+			const size_t res = cfg_.residual_dim();
+			if (output_norm_w_.size() != cfg_.d_model || hidden_.size() < static_cast<size_t>(n_tokens) * res ||
+			    (hidden_.size() % res) != 0u)
+				return -EINVAL;
+			const size_t hidden_rows = hidden_.size() / res;
+			fallback_normed.resize(n_elems);
+			glm5_head_norm(hidden_.data() + (hidden_rows - n_tokens) * res, n_tokens, output_norm_w_,
+				       fallback_normed.data());
+			src_ptr = fallback_normed.data();
 		} else if (hidden_.size() >= n_elems && (hidden_.size() % h_dim) == 0u) {
 			const size_t hidden_rows = hidden_.size() / h_dim;
 			const size_t row_off = (hidden_rows - n_tokens) * h_dim;
@@ -1132,6 +1193,8 @@ public:
 			return -EINVAL;
 		if (pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
+		if (cfg_.is_glm5())
+			return run_mtp_step_glm5(token_ids, pos, n_tokens, h_shared, h_offset, wire_f32, logits_out);
 
 		const uint32_t d = cfg_.d_model;
 		const uint32_t hc = cfg_.hc_mult;
@@ -1366,6 +1429,90 @@ public:
 		return 0;
 	}
 
+	/*
+	 * GLM-5.3 embedded MTP block: [RMSNorm(embed; enorm) | RMSNorm(h; hnorm)] -> eh_proj, then one plain-residual
+	 * DSA + MoE block (its own latent and indexer caches) and shared_head.norm -> lm_head. The first draft's
+	 * h is the trunk's head-normed hidden; chained drafts feed the block output from before shared_head.norm.
+	 */
+	int run_mtp_step_glm5(const int32_t *token_ids,
+			      uint32_t pos,
+			      uint32_t n_tokens,
+			      cinder_metal_buf_t *h_shared,
+			      size_t h_offset,
+			      bool wire_f32,
+			      float *logits_out)
+	{
+		const uint32_t d = cfg_.d_model;
+		if (mtp_layer_.kind != LayerKind::DsaMla || mtp_enorm_w_.size() != d || mtp_hnorm_w_.size() != d ||
+		    mtp_eh_proj_.dims[0] != 2u * d || mtp_eh_proj_.dims[1] != d)
+			return -EINVAL;
+		const WeightBundle emb_b = weight_bundle_from_tensor_view(token_embd_);
+
+		std::vector<float> e_raw(static_cast<size_t>(n_tokens) * d);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const int32_t id = token_ids[t];
+			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
+				return -EINVAL;
+			dequant_weight_row(emb_b, static_cast<uint64_t>(id), d, e_raw.data() + static_cast<size_t>(t) * d);
+		}
+
+		std::vector<float> h_in(static_cast<size_t>(n_tokens) * d);
+		if (h_shared) {
+			struct cinder_metal_buf_info info;
+			int rc = cinder_metal_buf_get_info(h_shared, &info);
+			if (rc != 0 || !info.cpu_ptr)
+				return rc != 0 ? rc : -EIO;
+			const size_t h_bytes = h_in.size() * (wire_f32 ? sizeof(float) : sizeof(uint16_t));
+			if (h_offset > info.size || h_bytes > info.size - h_offset)
+				return -EINVAL;
+			read_floats_wire(static_cast<const uint8_t *>(info.cpu_ptr) + h_offset, h_in.data(), h_in.size(),
+					 wire_f32);
+		} else {
+			if (mtp_h_nextn_.size() < h_in.size())
+				return -EINVAL;
+			std::memcpy(h_in.data(), mtp_h_nextn_.data() + (mtp_h_nextn_.size() - h_in.size()),
+				    h_in.size() * sizeof(float));
+		}
+
+		std::vector<float> eh_in(static_cast<size_t>(n_tokens) * 2u * d);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			float *row = eh_in.data() + static_cast<size_t>(t) * 2u * d;
+			rmsnorm_vec(e_raw.data() + static_cast<size_t>(t) * d, mtp_enorm_w_.data(), row, d, cfg_.rms_eps);
+			rmsnorm_vec(h_in.data() + static_cast<size_t>(t) * d, mtp_hnorm_w_.data(), row + d, d, cfg_.rms_eps);
+		}
+		std::vector<float> hidden(static_cast<size_t>(n_tokens) * d);
+		matmul(eh_in.data(), n_tokens, mtp_eh_proj_, nullptr, hidden.data());
+
+		std::vector<float> x_norm(static_cast<size_t>(n_tokens) * d);
+		std::vector<float> block_out(static_cast<size_t>(n_tokens) * d);
+		rmsnorm_rows(hidden.data(), mtp_layer_.attn_norm_w.data(), x_norm.data(), n_tokens, d, cfg_.rms_eps);
+		int rc = run_dsa_attention_contiguous(mtp_layer_, mtp_state_, x_norm.data(), pos, n_tokens, block_out.data());
+		if (rc != 0)
+			return rc;
+		for (size_t i = 0u; i < hidden.size(); i++)
+			hidden[i] += block_out[i];
+
+		rmsnorm_rows(hidden.data(), mtp_layer_.ffn_norm_w.data(), x_norm.data(), n_tokens, d, cfg_.rms_eps);
+		if (mtp_layer_.is_moe)
+			run_moe_ffn(mtp_layer_, x_norm.data(), n_tokens, 0u, cfg_.n_experts, block_out.data());
+		else
+			run_swiglu_ffn(mtp_layer_, x_norm.data(), n_tokens, block_out.data());
+		for (size_t i = 0u; i < hidden.size(); i++)
+			hidden[i] += block_out[i];
+
+		mtp_h_nextn_ = hidden;
+		if (logits_out) {
+			const std::vector<float> &hn = !mtp_shared_head_norm_w_.empty() ? mtp_shared_head_norm_w_
+											: output_norm_w_;
+			if (hn.size() != d)
+				return -EINVAL;
+			std::vector<float> head_in(static_cast<size_t>(n_tokens) * d);
+			rmsnorm_rows(hidden.data(), hn.data(), head_in.data(), n_tokens, d, cfg_.rms_eps);
+			matmul(head_in.data(), n_tokens, lm_head_, nullptr, logits_out);
+		}
+		return 0;
+	}
+
 	int sync() override { return 0; }
 
 private:
@@ -1383,7 +1530,7 @@ private:
 		if (plan.has_paged_kv) {
 			paged_kv_layers_.resize(layers_.size());
 			for (size_t idx = 0; idx < layers_.size(); idx++) {
-				if (layers_[idx].kind == LayerKind::FullAttention) {
+				if (layer_kind_has_kv(layers_[idx].kind)) {
 					paged_kv_layers_[idx].k_pool.assign(plan.k_pool_bytes, 0u);
 					paged_kv_layers_[idx].v_pool.assign(plan.v_pool_bytes, 0u);
 				}
@@ -1453,12 +1600,17 @@ private:
 					return -EIO;
 				uint8_t *dev_ptr = nullptr;
 				size_t   dev_cap = 0u;
+				CpuLayerState *pool_owner = nullptr; /* a DSA indexer-row write invalidates its pooled keys */
 				if (op.aux_kind == StateAuxKind::MtpK) {
 					dev_ptr = reinterpret_cast<uint8_t *>(mtp_state_.k_cache.data());
 					dev_cap = mtp_state_.k_cache.size() * sizeof(uint16_t);
 				} else if (op.aux_kind == StateAuxKind::MtpV) {
 					dev_ptr = reinterpret_cast<uint8_t *>(mtp_state_.v_cache.data());
 					dev_cap = mtp_state_.v_cache.size() * sizeof(uint16_t);
+				} else if (op.aux_kind == StateAuxKind::MtpDsaIdx) {
+					dev_ptr    = reinterpret_cast<uint8_t *>(mtp_state_.dsa_idx.data());
+					dev_cap    = mtp_state_.dsa_idx.size() * sizeof(float);
+					pool_owner = &mtp_state_;
 				} else {
 					if (op.slot_id >= slot_states_.size() ||
 					    op.layer_idx >= slot_states_[op.slot_id].size())
@@ -1481,6 +1633,11 @@ private:
 						dev_ptr = reinterpret_cast<uint8_t *>(st.ple_conv_state.data());
 						dev_cap = st.ple_conv_state.size() * sizeof(float);
 						break;
+					case StateAuxKind::DsaIdx:
+						dev_ptr    = reinterpret_cast<uint8_t *>(st.dsa_idx.data());
+						dev_cap    = st.dsa_idx.size() * sizeof(float);
+						pool_owner = &st;
+						break;
 					default:
 						return -EINVAL;
 					}
@@ -1488,10 +1645,13 @@ private:
 				if (!dev_ptr || op.dev_byte_offset > dev_cap ||
 				    op.bytes > dev_cap - op.dev_byte_offset)
 					return -EINVAL;
-				if (batch.is_read)
+				if (batch.is_read) {
 					std::memcpy(op.host_ptr, dev_ptr + op.dev_byte_offset, op.bytes);
-				else
+				} else {
 					std::memcpy(dev_ptr + op.dev_byte_offset, op.host_ptr, op.bytes);
+					if (pool_owner)
+						pool_owner->dsa_pooled = 0u;
+				}
 			} else if (op.kind == StateTransferKind::QsaRepool) {
 				if (op.slot_id >= slot_states_.size() ||
 				    op.layer_idx >= layers_.size() ||
@@ -1534,7 +1694,7 @@ private:
 		if (!state_coord_.has_paged_kv())
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
-			if (layers_[l - layer_start_].kind == LayerKind::FullAttention)
+			if (layer_kind_has_kv(layers_[l - layer_start_].kind))
 				return true;
 		}
 		return false;
@@ -1570,18 +1730,24 @@ private:
 		}
 
 		if (lw.uses_mhc) {
-			attn_inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_attn, n_tokens,
-				   x_norm.data(), attn_inject.data());
+			attn_inject.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
+			layer_pre(lw, false, hidden_.data(), n_tokens, x_norm.data(), attn_inject.data());
 		} else {
 			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
 				     n_tokens, d, cfg_.rms_eps);
 		}
 
-		if (lw.kind == LayerKind::FullAttention) {
+		switch (lw.kind) {
+		case LayerKind::FullAttention:
 			if (lw.is_mla)
 				return run_mla_attention_paged(idx, slot_id, x_norm.data(), pos, n_tokens, block_out.data());
 			return run_full_attention_paged(idx, slot_id, x_norm.data(), pos, n_tokens, block_out.data());
+		case LayerKind::DsaMla:
+			return run_dsa_attention_paged(idx, slot_id, x_norm.data(), pos, n_tokens, block_out.data());
+		case LayerKind::KdaLinearAttention:
+			return run_kda_attention(lw, st, x_norm.data(), n_tokens, block_out.data(), record_history);
+		case LayerKind::LinearAttention:
+			break;
 		}
 		return run_linear_attention(lw, st, x_norm.data(), n_tokens,
 					    block_out.data(), record_history);
@@ -1611,9 +1777,8 @@ private:
 		}
 
 		if (lw.uses_mhc) {
-			attn_inject.resize(static_cast<size_t>(n_items) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_attn, n_items,
-				   x_norm.data(), attn_inject.data());
+			attn_inject.resize(static_cast<size_t>(n_items) * hc_inject_width());
+			layer_pre(lw, false, hidden_.data(), n_items, x_norm.data(), attn_inject.data());
 		} else {
 			rmsnorm_rows(hidden_.data(), lw.attn_norm_w.data(), x_norm.data(),
 				     n_items, d, cfg_.rms_eps);
@@ -1624,11 +1789,22 @@ private:
 			auto &st = slot_states_[sid][idx];
 			const float *xi = x_norm.data() + static_cast<size_t>(i) * d;
 			float *oi = block_out.data() + static_cast<size_t>(i) * d;
-			int rc = lw.is_mla
-				? run_mla_attention_paged(idx, sid, xi, items[i].pos, 1u, oi)
-				: (lw.kind == LayerKind::FullAttention)
-					? run_full_attention_paged(idx, sid, xi, items[i].pos, 1u, oi)
-					: run_linear_attention(lw, st, xi, 1u, oi, false);
+			int rc = -EINVAL;
+			switch (lw.kind) {
+			case LayerKind::FullAttention:
+				rc = lw.is_mla ? run_mla_attention_paged(idx, sid, xi, items[i].pos, 1u, oi)
+					       : run_full_attention_paged(idx, sid, xi, items[i].pos, 1u, oi);
+				break;
+			case LayerKind::DsaMla:
+				rc = run_dsa_attention_paged(idx, sid, xi, items[i].pos, 1u, oi);
+				break;
+			case LayerKind::KdaLinearAttention:
+				rc = run_kda_attention(lw, st, xi, 1u, oi, false);
+				break;
+			case LayerKind::LinearAttention:
+				rc = run_linear_attention(lw, st, xi, 1u, oi, false);
+				break;
+			}
 			if (rc != 0)
 				return rc;
 		}
@@ -1643,16 +1819,15 @@ private:
 	{
 		const uint32_t d = cfg_.d_model;
 		if (lw.uses_mhc) {
-			run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
+			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
 		} else {
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
 		}
 
 		if (lw.uses_mhc) {
-			inject.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
-				   x_norm.data(), inject.data());
+			inject.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
+			layer_pre(lw, true, hidden_.data(), n_tokens, x_norm.data(), inject.data());
 		} else {
 			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), x_norm.data(),
 				     n_tokens, d, cfg_.rms_eps);
@@ -1664,7 +1839,7 @@ private:
 			run_swiglu_ffn(lw, x_norm.data(), n_tokens, block_out.data());
 
 		if (lw.uses_mhc) {
-			run_hc_combine(hidden_.data(), block_out.data(), inject.data(), n_tokens);
+			layer_post(hidden_.data(), block_out.data(), inject.data(), n_tokens);
 		} else {
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
@@ -1713,7 +1888,7 @@ private:
 		const uint32_t d = cfg_.d_model;
 
 		if (lw.uses_mhc) {
-			run_hc_combine(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
+			layer_post(hidden_.data(), block_out.data(), attn_inject.data(), n_tokens);
 		} else {
 			for (size_t i = 0; i < block_out.size(); i++)
 				hidden_[i] += block_out[i];
@@ -1723,9 +1898,8 @@ private:
 		/* Pre-FFN norm / mHC mix saved for local + remote experts */
 		split_x_norm_.resize(static_cast<size_t>(n_tokens) * d);
 		if (lw.uses_mhc) {
-			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * cfg_.hc_mult);
-			run_hc_mix(hidden_.data(), lw.hc_ffn, n_tokens,
-				   split_x_norm_.data(), split_ffn_inject_.data());
+			split_ffn_inject_.resize(static_cast<size_t>(n_tokens) * hc_inject_width());
+			layer_pre(lw, true, hidden_.data(), n_tokens, split_x_norm_.data(), split_ffn_inject_.data());
 		} else {
 			split_ffn_inject_.clear();
 			rmsnorm_rows(hidden_.data(), lw.ffn_norm_w.data(), split_x_norm_.data(),
@@ -2065,6 +2239,110 @@ private:
 		return 0;
 	}
 
+	int load_glm5_hc_from_manifest(const ModelStore &store, const Glm5HcWeightManifest &m, CpuGlm5Hc &out) const
+	{
+		std::vector<float> scale;
+		int rc = load_f32_vec(store, m.fn, out.fn);
+		if (rc == 0)
+			rc = load_f32_vec(store, m.base, out.base);
+		if (rc == 0)
+			rc = load_f32_vec(store, m.scale, scale);
+		if (rc != 0)
+			return rc;
+		const size_t hc = cfg_.hc_mult;
+		if (out.fn.size() != (2u + hc) * hc * hc * cfg_.d_model || out.base.size() != (2u + hc) * hc ||
+		    scale.size() != 3u)
+			return -EINVAL;
+		for (size_t i = 0u; i < 3u; i++)
+			out.scale[i] = scale[i];
+		return 0;
+	}
+
+	int load_kda_from_manifest(const ModelStore &store, const KdaAttnWeightManifest &a, CpuLayerWeights &lw) const
+	{
+		const KdaParams &kp = cfg_.glm5.kda;
+		const uint32_t   W = kp.width(), K = kp.conv_kernel;
+		struct Slot {
+			const TensorView *src;
+			TensorView       *dst;
+		};
+		const Slot views[] = {
+			{a.q, &lw.attn_q},       {a.k, &lw.attn_k},       {a.v, &lw.attn_v},
+			{a.f_a, &lw.kda_f_a},    {a.f_b, &lw.kda_f_b},    {a.g_a, &lw.kda_g_a},
+			{a.g_b, &lw.kda_g_b},    {a.b, &lw.kda_b},        {a.output, &lw.attn_output},
+		};
+		for (const Slot &s : views) {
+			const TensorView *mv = materialize_view(store, s.src);
+			if (!mv)
+				return -EIO;
+			*s.dst = *mv;
+		}
+		int rc = 0;
+		if ((rc = load_f32_vec(store, a.a_log, lw.kda_a_log)) != 0 ||
+		    (rc = load_f32_vec(store, a.dt_bias, lw.kda_dt_bias)) != 0 ||
+		    (rc = load_f32_vec(store, a.o_norm, lw.kda_o_norm)) != 0)
+			return rc;
+		if (lw.kda_a_log.size() != kp.num_heads || lw.kda_dt_bias.size() != W ||
+		    lw.kda_o_norm.size() != kp.head_dim)
+			return -EINVAL;
+
+		std::vector<uint8_t> scratch;
+		lw.kda_conv.clear();
+		if (a.fused_conv) {
+			if ((rc = load_conv1d_f32_from_store(&store, a.conv, K, 3u * W, scratch, lw.kda_conv)) != 0)
+				return rc;
+		} else {
+			const TensorView *convs[3] = {a.q_conv, a.k_conv, a.v_conv};
+			for (const TensorView *cv : convs) {
+				std::vector<float> part;
+				if ((rc = load_conv1d_f32_from_store(&store, cv, K, W, scratch, part)) != 0)
+					return rc;
+				lw.kda_conv.insert(lw.kda_conv.end(), part.begin(), part.end());
+			}
+		}
+		return lw.kda_conv.size() == static_cast<size_t>(3u) * W * K ? 0 : -EINVAL;
+	}
+
+	int load_dsa_from_manifest(const ModelStore &store, const DsaIndexerWeightManifest &d, CpuLayerWeights &lw) const
+	{
+		const DsaIndexerParams &dp = cfg_.glm5.dsa;
+		struct Slot {
+			const TensorView *src;
+			TensorView       *dst;
+		};
+		/* The key-pool gate and position bias are absent from an uncompressed (one key per block) indexer. */
+		const Slot views[] = {
+			{d.wq_b, &lw.dsa_wq_b},
+			{d.wk, &lw.dsa_wk},
+			{d.weights_proj, &lw.dsa_wproj},
+			{d.pool_gate, &lw.dsa_gate},
+		};
+		for (const Slot &s : views) {
+			if (!s.src)
+				continue;
+			const TensorView *mv = materialize_view(store, s.src);
+			if (!mv)
+				return -EIO;
+			*s.dst = *mv;
+		}
+		if (!d.wq_b || !d.wk || !d.weights_proj || (dp.kpool > 1u && (!d.pool_gate || !d.pool_ape)))
+			return -EINVAL; /* blocks of several keys are pooled by the gate and the position bias */
+		int rc = 0;
+		if ((rc = load_f32_vec(store, d.k_norm, lw.dsa_k_norm_w)) != 0)
+			return rc;
+		lw.dsa_ape.clear();
+		if (d.pool_ape && (rc = load_f32_vec(store, d.pool_ape, lw.dsa_ape)) != 0)
+			return rc;
+		lw.dsa_k_norm_b.clear();
+		if (d.k_norm_bias && (rc = load_f32_vec(store, d.k_norm_bias, lw.dsa_k_norm_b)) != 0)
+			return rc;
+		if (lw.dsa_k_norm_w.size() != dp.head_dim ||
+		    (!lw.dsa_ape.empty() && lw.dsa_ape.size() != static_cast<size_t>(dp.kpool) * dp.head_dim) ||
+		    (!lw.dsa_k_norm_b.empty() && lw.dsa_k_norm_b.size() != dp.head_dim))
+			return -EINVAL;
+		return 0;
+	}
+
 	int load_moe_from_manifest(const ModelStore &store,
 				   const MoeWeightManifest &m,
 				   CpuLayerWeights &lw) const
@@ -2148,10 +2426,17 @@ private:
 		}
 
 		lw.kind     = m.kind;
-		lw.uses_mhc = m.hc_attn.valid;
+		lw.uses_mhc = m.hc_attn.valid || m.glm5_hc_attn.valid;
 
 		int rc = 0;
-		if (m.hc_attn.valid) {
+		if (m.glm5_hc_attn.valid) {
+			/* The norms stay: the generalized mHC collapses the streams, then the usual RMSNorm runs. */
+			if ((rc = load_glm5_hc_from_manifest(store, m.glm5_hc_attn, lw.glm5_hc[0])) != 0 ||
+			    (rc = load_glm5_hc_from_manifest(store, m.glm5_hc_ffn, lw.glm5_hc[1])) != 0 ||
+			    (rc = load_f32_vec(store, m.attn_norm, lw.attn_norm_w)) != 0 ||
+			    (rc = load_f32_vec(store, m.ffn_norm, lw.ffn_norm_w)) != 0)
+				return rc;
+		} else if (m.hc_attn.valid) {
 			if ((rc = load_hc_from_manifest(store, m.hc_attn, lw.hc_attn)) != 0 ||
 			    (rc = load_hc_from_manifest(store, m.hc_ffn, lw.hc_ffn)) != 0)
 				return rc;
@@ -2184,9 +2469,18 @@ private:
 			lw.ple_idx = m.ple.ple_layer_idx;
 		}
 
-		if (m.mla_attn.present) {
+		if (m.kda_attn.present) {
+			if ((rc = load_kda_from_manifest(store, m.kda_attn, lw)) != 0)
+				return rc;
+		} else if (m.mla_attn.present) {
 			if ((rc = load_mla_from_manifest(store, m.mla_attn, lw)) != 0)
 				return rc;
+			if (m.dsa_indexer.present) {
+				if (!lw.mla_q_lora)
+					return -EINVAL; /* the indexer reads the normalized q_a latent */
+				if ((rc = load_dsa_from_manifest(store, m.dsa_indexer, lw)) != 0)
+					return rc;
+			}
 		} else if (m.kind == LayerKind::FullAttention) {
 			const TensorView *wq = materialize_view(store, m.full_attn.q);
 			const TensorView *wk = materialize_view(store, m.full_attn.k);
@@ -2334,7 +2628,7 @@ private:
 			       bool alloc_snapshots,
 			       bool alloc_contiguous_kv) const
 	{
-		if (lw.kind == LayerKind::FullAttention) {
+		if (layer_kind_has_kv(lw.kind)) {
 			if (alloc_contiguous_kv) {
 				const size_t row_stride = lw.is_mla
 								  ? static_cast<size_t>(cfg_.mla.kv_row_elems())
@@ -2354,13 +2648,22 @@ private:
 				const size_t max_blocks = static_cast<size_t>(max_seq / lw.qsa_kpool) + 1u;
 				st.idx_k_pool.assign(max_blocks * cfg_.indexer_head_dim, 0.0f);
 			}
+			if (lw.kind == LayerKind::DsaMla) {
+				const DsaIndexerParams &dp = cfg_.glm5.dsa;
+				st.dsa_idx.assign(static_cast<size_t>(max_seq) * 2u * dp.head_dim, 0.0f);
+				st.dsa_pool.assign((static_cast<size_t>(max_seq / dp.kpool) + 1u) * dp.head_dim, 0.0f);
+				st.dsa_pooled = 0u;
+			}
 		} else {
+			const bool kda = lw.kind == LayerKind::KdaLinearAttention;
 			const size_t conv_hist = (cfg_.ssm_conv_kernel > 1u)
 						 ? static_cast<size_t>(cfg_.ssm_conv_kernel - 1u)
 						 : 0u;
-			const size_t conv_elems = static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
-			const size_t s_elems = static_cast<size_t>(cfg_.ssm_val_heads) *
-					       cfg_.ssm_key_dim * cfg_.ssm_val_dim;
+			const size_t conv_elems = kda ? cfg_.glm5.kda.conv_state_elems()
+						      : static_cast<size_t>(cfg_.ssm_qkv_dim) * conv_hist;
+			const size_t s_elems = kda ? cfg_.glm5.kda.delta_state_elems()
+						   : static_cast<size_t>(cfg_.ssm_val_heads) *
+							     cfg_.ssm_key_dim * cfg_.ssm_val_dim;
 			st.conv_state.assign(conv_elems, 0.0f);
 			st.delta_s.assign(s_elems, 0.0f);
 			if (alloc_snapshots) {
@@ -2394,6 +2697,9 @@ private:
 		std::fill(st.v_cache.begin(), st.v_cache.end(), uint16_t{0});
 		std::fill(st.idx_k_raw.begin(), st.idx_k_raw.end(), 0.0f);
 		std::fill(st.idx_k_pool.begin(), st.idx_k_pool.end(), 0.0f);
+		std::fill(st.dsa_idx.begin(), st.dsa_idx.end(), 0.0f);
+		std::fill(st.dsa_pool.begin(), st.dsa_pool.end(), 0.0f);
+		st.dsa_pooled = 0u;
 		std::fill(st.conv_state.begin(), st.conv_state.end(), 0.0f);
 		std::fill(st.delta_s.begin(), st.delta_s.end(), 0.0f);
 		std::fill(st.snap_conv_state.begin(), st.snap_conv_state.end(), 0.0f);
@@ -2407,6 +2713,82 @@ private:
 	/* ------------------------------------------------------------------ */
 	/* mHC forward math                                                   */
 	/* ------------------------------------------------------------------ */
+
+	/* Floats of the per-token record a layer's pre-mix hands its residual update. */
+	uint32_t hc_inject_width() const
+	{
+		return cfg_.mhc_variant == MhcVariant::Glm5Next ? glm5_mhc_inject_width(cfg_.hc_mult) : cfg_.hc_mult;
+	}
+
+	/*
+	 * Mix the hc streams of n_tokens tokens down to the branch input x_norm [n][d_model] and the injection
+	 * records the matching layer_post needs. ffn_site picks the layer's FFN-side parameters.
+	 */
+	void layer_pre(const CpuLayerWeights &lw,
+		       bool ffn_site,
+		       const float *hidden,
+		       uint32_t n_tokens,
+		       float *x_norm,
+		       float *inject) const
+	{
+		if (cfg_.mhc_variant != MhcVariant::Glm5Next) {
+			run_hc_mix(hidden, ffn_site ? lw.hc_ffn : lw.hc_attn, n_tokens, x_norm, inject);
+			return;
+		}
+		/* GLM-5.3: Sinkhorn mix of the flat streams, collapse by the pre gates, then the layer's RMSNorm. */
+		const CpuGlm5Hc          &hc     = lw.glm5_hc[ffn_site ? 1 : 0];
+		const std::vector<float> &norm_w = ffn_site ? lw.ffn_norm_w : lw.attn_norm_w;
+		const uint32_t H = cfg_.hc_mult, D = cfg_.d_model, W = glm5_mhc_inject_width(H);
+		Glm5MhcParams p;
+		p.hc             = H;
+		p.dim            = D;
+		p.sinkhorn_iters = cfg_.glm5.sinkhorn_iters;
+		p.eps            = cfg_.glm5.hc_eps;
+		p.rms_eps        = cfg_.rms_eps;
+		std::vector<float> pre(H), collapsed(D);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *x   = hidden + static_cast<size_t>(t) * H * D;
+			float       *rec = inject + static_cast<size_t>(t) * W;
+			glm5_mhc_mix_cpu(x, hc.fn.data(), hc.base.data(), hc.scale, p, pre.data(), rec, rec + H);
+			glm5_mhc_collapse_cpu(x, pre.data(), H, D, collapsed.data());
+			rmsnorm_vec(collapsed.data(), norm_w.data(), x_norm + static_cast<size_t>(t) * D, D, cfg_.rms_eps);
+		}
+	}
+
+	/* Fold the branch output back into the hc streams of n_tokens tokens (in place). */
+	void layer_post(float *hidden, const float *branch, const float *inject, uint32_t n_tokens) const
+	{
+		if (cfg_.mhc_variant != MhcVariant::Glm5Next) {
+			run_hc_combine(hidden, branch, inject, n_tokens);
+			return;
+		}
+		const uint32_t H = cfg_.hc_mult, D = cfg_.d_model, W = glm5_mhc_inject_width(H);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			float       *x   = hidden + static_cast<size_t>(t) * H * D;
+			const float *rec = inject + static_cast<size_t>(t) * W;
+			glm5_mhc_expand_cpu(x, branch + static_cast<size_t>(t) * D, rec, rec + H, H, D, x);
+		}
+	}
+
+	/* GLM-5.3 output head: the mean of the hc streams, RMS-normalized (h is [n_tokens][hc * d_model]). */
+	int glm5_head_norm(const float *h, uint32_t n_tokens, const std::vector<float> &norm_w, float *out) const
+	{
+		const uint32_t d = cfg_.d_model, hc = cfg_.hc_mult;
+		if (norm_w.size() != d)
+			return -EINVAL;
+		std::vector<float> mean(d);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const float *src = h + static_cast<size_t>(t) * hc * d;
+			for (uint32_t i = 0u; i < d; i++) {
+				float s = 0.0f;
+				for (uint32_t c = 0u; c < hc; c++)
+					s += src[static_cast<size_t>(c) * d + i];
+				mean[i] = s / static_cast<float>(hc);
+			}
+			rmsnorm_vec(mean.data(), norm_w.data(), out + static_cast<size_t>(t) * d, d, cfg_.rms_eps);
+		}
+		return 0;
+	}
 
 	void run_hc_mix(const float *hidden,
 			const CpuHcBlock &hc,
@@ -2728,7 +3110,8 @@ private:
 			 uint32_t pos,
 			 uint32_t n_tokens,
 			 std::vector<float> &q,
-			 std::vector<float> &rows) const
+			 std::vector<float> &rows,
+			 std::vector<float> *q_latent = nullptr) const
 	{
 		const MlaParams &p = cfg_.mla;
 		const uint32_t   H   = cfg_.n_heads;
@@ -2745,6 +3128,8 @@ private:
 				mla_rmsnorm(ca.data() + static_cast<size_t>(t) * r, lw.mla_q_a_norm_w.data(),
 					    can.data() + static_cast<size_t>(t) * r, r, cfg_.rms_eps);
 			matmul(can.data(), n_tokens, lw.mla_q_b, nullptr, q.data());
+			if (q_latent)
+				*q_latent = std::move(can);
 		} else {
 			matmul(x_norm, n_tokens, lw.mla_q, &lw.mla_q_bias, q.data());
 		}
@@ -2784,25 +3169,24 @@ private:
 		}
 	}
 
-	/* MLA over the paged latent pool: one K row per token, in the configured KV cache type. */
-	int run_mla_attention_paged(size_t layer_idx,
-				    uint32_t slot_id,
-				    const float *x_norm,
-				    uint32_t pos,
-				    uint32_t n_tokens,
-				    float *out_proj)
+	/*
+	 * Quantize the new latent rows into the slot's paged pool (one K row per token, in the configured KV
+	 * cache type) and gather the rows [0, pos + n_tokens) back as FP32.
+	 */
+	int mla_paged_store_gather(size_t layer_idx,
+				   uint32_t slot_id,
+				   const std::vector<float> &rows,
+				   uint32_t pos,
+				   uint32_t n_tokens,
+				   std::vector<float> &latent)
 	{
 		if (!state_coord_.has_paged_kv() || layer_idx >= paged_kv_layers_.size())
 			return -EINVAL;
-		const auto &lw      = layers_[layer_idx];
 		auto       &pk      = paged_kv_layers_[layer_idx];
 		const auto &kv_pool = state_coord_.kv_pool();
 		const auto  kv_tk   = state_coord_.kv_type_k();
 		const size_t k_rb   = state_coord_.k_row_bytes();
 		const uint32_t row  = cfg_.mla.kv_row_elems();
-
-		std::vector<float> q, rows;
-		mla_project(lw, x_norm, pos, n_tokens, q, rows);
 
 		for (uint32_t t = 0u; t < n_tokens; t++) {
 			const uint32_t cur_pos = pos + t;
@@ -2818,7 +3202,7 @@ private:
 		}
 
 		const uint32_t total = pos + n_tokens;
-		std::vector<float> latent(static_cast<size_t>(total) * row, 0.0f);
+		latent.assign(static_cast<size_t>(total) * row, 0.0f);
 		for (uint32_t s = 0u; s < total; s++) {
 			const uint32_t phys_blk = kv_pool.lookup_block(slot_id, s >> kKvBlockShift);
 			if (phys_blk == kInvalidKvBlock)
@@ -2826,6 +3210,48 @@ private:
 			const uint64_t k_off = kv_pool_row_offset(phys_blk, 0u, s & (kKvBlockSize - 1u), 1u, k_rb);
 			axpy_kv_row(kv_tk, pk.k_pool.data() + k_off, 1.0f, latent.data() + static_cast<size_t>(s) * row, row);
 		}
+		return 0;
+	}
+
+	/* The same for the contiguous FP16 latent cache of the slot-0-only MTP block. */
+	int mla_contiguous_store_gather(CpuLayerState &st,
+					const std::vector<float> &rows,
+					uint32_t pos,
+					uint32_t n_tokens,
+					std::vector<float> &latent) const
+	{
+		const uint32_t row   = cfg_.mla.kv_row_elems();
+		const size_t   total = static_cast<size_t>(pos) + n_tokens;
+		if (st.k_cache.size() < total * row)
+			return -EINVAL;
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			uint16_t *dst = st.k_cache.data() + (static_cast<size_t>(pos) + t) * row;
+			for (uint32_t i = 0u; i < row; i++)
+				dst[i] = f32_to_f16(rows[static_cast<size_t>(t) * row + i]);
+		}
+		latent.resize(total * row);
+		for (size_t i = 0u; i < latent.size(); i++)
+			latent[i] = f16_to_f32(st.k_cache[i]);
+		return 0;
+	}
+
+	/* MLA over the paged latent pool. */
+	int run_mla_attention_paged(size_t layer_idx,
+				    uint32_t slot_id,
+				    const float *x_norm,
+				    uint32_t pos,
+				    uint32_t n_tokens,
+				    float *out_proj)
+	{
+		if (!state_coord_.has_paged_kv() || layer_idx >= paged_kv_layers_.size())
+			return -EINVAL;
+		const auto &lw = layers_[layer_idx];
+
+		std::vector<float> q, rows, latent;
+		mla_project(lw, x_norm, pos, n_tokens, q, rows);
+		int rc = mla_paged_store_gather(layer_idx, slot_id, rows, pos, n_tokens, latent);
+		if (rc != 0)
+			return rc;
 
 		std::vector<float> attn_out;
 		mla_attend(lw, q, latent, pos, n_tokens, attn_out);
@@ -2841,25 +3267,260 @@ private:
 					 uint32_t n_tokens,
 					 float *out_proj) const
 	{
-		const uint32_t row   = cfg_.mla.kv_row_elems();
-		const size_t   total = static_cast<size_t>(pos) + n_tokens;
-		if (st.k_cache.size() < total * row)
-			return -EINVAL;
-
-		std::vector<float> q, rows;
+		std::vector<float> q, rows, latent;
 		mla_project(lw, x_norm, pos, n_tokens, q, rows);
-		for (uint32_t t = 0u; t < n_tokens; t++) {
-			uint16_t *dst = st.k_cache.data() + (static_cast<size_t>(pos) + t) * row;
-			for (uint32_t i = 0u; i < row; i++)
-				dst[i] = f32_to_f16(rows[static_cast<size_t>(t) * row + i]);
-		}
-		std::vector<float> latent(total * row);
-		for (size_t i = 0u; i < latent.size(); i++)
-			latent[i] = f16_to_f32(st.k_cache[i]);
+		int rc = mla_contiguous_store_gather(st, rows, pos, n_tokens, latent);
+		if (rc != 0)
+			return rc;
 
 		std::vector<float> attn_out;
 		mla_attend(lw, q, latent, pos, n_tokens, attn_out);
 		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, out_proj);
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* GLM-5.3 DeepSeek Sparse Attention (MLA over indexer-selected keys)  */
+	/* ------------------------------------------------------------------ */
+
+	/* Rotate the positional head of one indexer query / key row (a no-op for NoPE). */
+	void dsa_rope(float *vec, uint32_t pos) const
+	{
+		const uint32_t rope = cfg_.mla.rope_dim();
+		if (rope > 0u)
+			mla_apply_rope(vec, rope, pos, mla_inv_freq_.data(), 1.0f, cfg_.glm5.dsa.rope_interleave);
+	}
+
+	/*
+	 * Indexer + attention of n_tokens queries at positions [pos, pos + n_tokens). q is the RoPE-rotated
+	 * MLA query rows, qr the normalized q_a latent the indexer queries read, latent the FP32 latent rows
+	 * [0, pos + n_tokens). The indexer's per-token [key | pool gate] rows are written to st.dsa_idx; pooled
+	 * keys are rebuilt lazily from them (blocks at or past pos are always re-pooled, so rewritten rows and
+	 * restored state never leave a stale pool).
+	 */
+	int dsa_attend(const CpuLayerWeights &lw,
+		       CpuLayerState &st,
+		       const float *x_norm,
+		       const std::vector<float> &qr,
+		       const std::vector<float> &q,
+		       const std::vector<float> &latent,
+		       uint32_t pos,
+		       uint32_t n_tokens,
+		       std::vector<float> &attn_out) const
+	{
+		const DsaIndexerParams &dp = cfg_.glm5.dsa;
+		const uint32_t ih = dp.n_heads, id = dp.head_dim, kpool = dp.kpool;
+		const uint32_t H  = cfg_.n_heads;
+		const uint32_t dq = cfg_.mla.qk_head_dim();
+		const uint32_t dv = cfg_.mla.v_head_dim;
+		const size_t   idx_row = static_cast<size_t>(2u) * id;
+		const size_t   total   = static_cast<size_t>(pos) + n_tokens;
+		if (st.dsa_idx.size() < total * idx_row || st.dsa_pool.size() < (total / kpool) * id)
+			return -EINVAL;
+
+		/* A one-key block is its own pooled key (softmax over one element is 1): no pool gate, no position bias. */
+		const bool identity_pool = kpool == 1u;
+		std::vector<float> iq(static_cast<size_t>(n_tokens) * ih * id);
+		std::vector<float> iw(static_cast<size_t>(n_tokens) * ih);
+		std::vector<float> ik(static_cast<size_t>(n_tokens) * id);
+		std::vector<float> ig(identity_pool ? 0u : static_cast<size_t>(n_tokens) * id);
+		matmul(qr.data(), n_tokens, lw.dsa_wq_b, nullptr, iq.data());
+		matmul(x_norm, n_tokens, lw.dsa_wk, nullptr, ik.data());
+		matmul(x_norm, n_tokens, lw.dsa_wproj, nullptr, iw.data());
+		if (!identity_pool)
+			matmul(x_norm, n_tokens, lw.dsa_gate, nullptr, ig.data());
+
+		const float  w_scale = 1.0f / std::sqrt(static_cast<float>(ih) * static_cast<float>(id));
+		const float *k_bias  = lw.dsa_k_norm_b.empty() ? nullptr : lw.dsa_k_norm_b.data();
+		std::vector<float> ln(id);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			float *ikt = ik.data() + static_cast<size_t>(t) * id;
+			dsa_layernorm_cpu(ikt, lw.dsa_k_norm_w.data(), k_bias, ln.data(), id, 1e-6f);
+			std::memcpy(ikt, ln.data(), static_cast<size_t>(id) * sizeof(float));
+			dsa_rope(ikt, pos + t);
+			for (uint32_t h = 0u; h < ih; h++)
+				dsa_rope(iq.data() + (static_cast<size_t>(t) * ih + h) * id, pos + t);
+			for (uint32_t h = 0u; h < ih; h++)
+				iw[static_cast<size_t>(t) * ih + h] *= w_scale;
+			float *dst = st.dsa_idx.data() + (static_cast<size_t>(pos) + t) * idx_row;
+			std::memcpy(dst, ikt, static_cast<size_t>(id) * sizeof(float));
+			if (identity_pool)
+				std::memset(dst + id, 0, static_cast<size_t>(id) * sizeof(float)); /* the row keeps its [key | gate] layout */
+			else
+				std::memcpy(dst + id, ig.data() + static_cast<size_t>(t) * id, static_cast<size_t>(id) * sizeof(float));
+		}
+
+		std::vector<float> kb(static_cast<size_t>(kpool) * id), gb(static_cast<size_t>(kpool) * id);
+		auto pool_block = [&](uint32_t b) {
+			if (identity_pool) {
+				std::memcpy(st.dsa_pool.data() + static_cast<size_t>(b) * id, st.dsa_idx.data() + static_cast<size_t>(b) * idx_row,
+					    static_cast<size_t>(id) * sizeof(float));
+				return;
+			}
+			for (uint32_t j = 0u; j < kpool; j++) {
+				const float *r = st.dsa_idx.data() + (static_cast<size_t>(b) * kpool + j) * idx_row;
+				std::memcpy(kb.data() + static_cast<size_t>(j) * id, r, static_cast<size_t>(id) * sizeof(float));
+				std::memcpy(gb.data() + static_cast<size_t>(j) * id, r + id, static_cast<size_t>(id) * sizeof(float));
+			}
+			dsa_pool_block_cpu(kb.data(), gb.data(), lw.dsa_ape.data(), kpool, id,
+					   st.dsa_pool.data() + static_cast<size_t>(b) * id);
+		};
+
+		attn_out.assign(static_cast<size_t>(n_tokens) * H * dv, 0.0f);
+		std::vector<int32_t> ids(static_cast<size_t>(dp.topk) + kpool);
+		st.dsa_pooled = std::min(st.dsa_pooled, pos / kpool);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			const uint32_t seq = pos + t + 1u;
+			for (const uint32_t need = seq / kpool; st.dsa_pooled < need; st.dsa_pooled++)
+				pool_block(st.dsa_pooled);
+			uint32_t cnt = 0u;
+			dsa_select_topk_cpu(iq.data() + static_cast<size_t>(t) * ih * id,
+					    iw.data() + static_cast<size_t>(t) * ih, st.dsa_pool.data(), seq, dp,
+					    ids.data(), &cnt);
+			dsa_mla_attention_ref(cfg_.mla, H, q.data() + static_cast<size_t>(t) * H * dq, latent.data(),
+					      lw.mla_w_uk.data(), lw.mla_w_uv.data(), ids.data(), cnt,
+					      attn_out.data() + static_cast<size_t>(t) * H * dv);
+		}
+		return 0;
+	}
+
+	/* DSA over the slot's paged latent pool. */
+	int run_dsa_attention_paged(size_t layer_idx,
+				    uint32_t slot_id,
+				    const float *x_norm,
+				    uint32_t pos,
+				    uint32_t n_tokens,
+				    float *out_proj)
+	{
+		if (slot_id >= slot_states_.size() || layer_idx >= slot_states_[slot_id].size())
+			return -EINVAL;
+		const auto &lw = layers_[layer_idx];
+		auto       &st = slot_states_[slot_id][layer_idx];
+
+		std::vector<float> q, rows, qr, latent, attn_out;
+		mla_project(lw, x_norm, pos, n_tokens, q, rows, &qr);
+		int rc = mla_paged_store_gather(layer_idx, slot_id, rows, pos, n_tokens, latent);
+		if (rc == 0)
+			rc = dsa_attend(lw, st, x_norm, qr, q, latent, pos, n_tokens, attn_out);
+		if (rc != 0)
+			return rc;
+		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, out_proj);
+		return 0;
+	}
+
+	/* DSA over the contiguous FP16 latent cache of the slot-0-only MTP block. */
+	int run_dsa_attention_contiguous(const CpuLayerWeights &lw,
+					 CpuLayerState &st,
+					 const float *x_norm,
+					 uint32_t pos,
+					 uint32_t n_tokens,
+					 float *out_proj) const
+	{
+		std::vector<float> q, rows, qr, latent, attn_out;
+		mla_project(lw, x_norm, pos, n_tokens, q, rows, &qr);
+		int rc = mla_contiguous_store_gather(st, rows, pos, n_tokens, latent);
+		if (rc == 0)
+			rc = dsa_attend(lw, st, x_norm, qr, q, latent, pos, n_tokens, attn_out);
+		if (rc != 0)
+			return rc;
+		matmul(attn_out.data(), n_tokens, lw.attn_output, &lw.attn_output_bias, out_proj);
+		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* GLM-5.3 Kimi Delta Attention                                        */
+	/* ------------------------------------------------------------------ */
+
+	/*
+	 * Prefill-sized calls run the exact chunked (WY) form over the carried state; decode-sized calls, and
+	 * any call recording the zero-replay history, step token by token. Both are the same recurrence.
+	 */
+	int run_kda_attention(const CpuLayerWeights &lw,
+			      CpuLayerState &st,
+			      const float *x_norm,
+			      uint32_t n_tokens,
+			      float *out_proj,
+			      bool record_history) const
+	{
+		const KdaParams &kp = cfg_.glm5.kda;
+		const uint32_t W = kp.width(), H = kp.num_heads, hd = kp.head_dim, K = kp.conv_kernel;
+		const size_t   hist = kp.conv_hist();
+		if (st.conv_state.size() != kp.conv_state_elems() || st.delta_s.size() != kp.delta_state_elems())
+			return -EINVAL;
+
+		std::vector<float> raw[3];
+		const TensorView  *proj[3] = {&lw.attn_q, &lw.attn_k, &lw.attn_v};
+		for (int s = 0; s < 3; s++) {
+			raw[s].resize(static_cast<size_t>(n_tokens) * W);
+			matmul(x_norm, n_tokens, *proj[s], nullptr, raw[s].data());
+		}
+		std::vector<float> f_low(static_cast<size_t>(n_tokens) * hd), g_low(static_cast<size_t>(n_tokens) * hd);
+		std::vector<float> f_raw(static_cast<size_t>(n_tokens) * W), g_raw(static_cast<size_t>(n_tokens) * W);
+		std::vector<float> b_raw(static_cast<size_t>(n_tokens) * H);
+		matmul(x_norm, n_tokens, lw.kda_f_a, nullptr, f_low.data());
+		matmul(f_low.data(), n_tokens, lw.kda_f_b, nullptr, f_raw.data());
+		matmul(x_norm, n_tokens, lw.kda_g_a, nullptr, g_low.data());
+		matmul(g_low.data(), n_tokens, lw.kda_g_b, nullptr, g_raw.data());
+		matmul(x_norm, n_tokens, lw.kda_b, nullptr, b_raw.data());
+
+		std::vector<float> g_log(static_cast<size_t>(n_tokens) * W), beta(static_cast<size_t>(n_tokens) * H);
+		for (uint32_t t = 0u; t < n_tokens; t++) {
+			for (uint32_t h = 0u; h < H; h++) {
+				for (uint32_t d = 0u; d < hd; d++) {
+					const size_t i = static_cast<size_t>(t) * W + static_cast<size_t>(h) * hd + d;
+					g_log[i] = kda_log_decay(f_raw[i], lw.kda_dt_bias[static_cast<size_t>(h) * hd + d],
+								 lw.kda_a_log[h], kp.gate_lower_bound);
+				}
+				beta[static_cast<size_t>(t) * H + h] = sigmoid_f32(b_raw[static_cast<size_t>(t) * H + h]);
+			}
+		}
+
+		auto conv_stream = [&](uint32_t s, uint32_t n, const float *x, float *out) {
+			kda_conv_silu_cpu(lw.kda_conv.data() + static_cast<size_t>(s) * W * K, K, W, n, x,
+					  st.conv_state.data() + static_cast<size_t>(s) * W * hist, out);
+		};
+		const float q_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+		std::vector<float> y(static_cast<size_t>(n_tokens) * W);
+
+		if (n_tokens >= kMlaDecompressMinTokens && !record_history) {
+			std::vector<float> q(static_cast<size_t>(n_tokens) * W), k(q.size()), v(q.size());
+			conv_stream(0u, n_tokens, raw[0].data(), q.data());
+			conv_stream(1u, n_tokens, raw[1].data(), k.data());
+			conv_stream(2u, n_tokens, raw[2].data(), v.data());
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				kda_l2norm_heads_cpu(q.data() + static_cast<size_t>(t) * W, H, hd, 1e-6f, q_scale);
+				kda_l2norm_heads_cpu(k.data() + static_cast<size_t>(t) * W, H, hd, 1e-6f, 1.0f);
+			}
+			kda_chunk_wy_ref_cpu(kKdaChunkSize, q.data(), k.data(), v.data(), g_log.data(), beta.data(),
+					     st.delta_s.data(), y.data(), n_tokens, H, hd);
+		} else {
+			std::vector<float> q(W), k(W), v(W);
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				conv_stream(0u, 1u, raw[0].data() + static_cast<size_t>(t) * W, q.data());
+				conv_stream(1u, 1u, raw[1].data() + static_cast<size_t>(t) * W, k.data());
+				conv_stream(2u, 1u, raw[2].data() + static_cast<size_t>(t) * W, v.data());
+				kda_l2norm_heads_cpu(q.data(), H, hd, 1e-6f, q_scale);
+				kda_l2norm_heads_cpu(k.data(), H, hd, 1e-6f, 1.0f);
+				kda_step_ref_cpu(q.data(), k.data(), v.data(), g_log.data() + static_cast<size_t>(t) * W,
+						 beta.data() + static_cast<size_t>(t) * H, st.delta_s.data(),
+						 y.data() + static_cast<size_t>(t) * W, H, hd);
+				if (record_history) {
+					const uint32_t slot = st.hist_ssm_cursor;
+					if (slot < st.hist_conv_state.size()) {
+						st.hist_conv_state[slot] = st.conv_state;
+						st.hist_delta_s[slot]    = st.delta_s;
+					}
+					st.hist_ssm_cursor = slot + 1u;
+				}
+			}
+		}
+
+		std::vector<float> gated(static_cast<size_t>(n_tokens) * W);
+		for (uint32_t t = 0u; t < n_tokens; t++)
+			kda_output_gate_cpu(y.data() + static_cast<size_t>(t) * W, g_raw.data() + static_cast<size_t>(t) * W,
+					    lw.kda_o_norm.data(), cfg_.rms_eps, H, hd,
+					    gated.data() + static_cast<size_t>(t) * W);
+		matmul(gated.data(), n_tokens, lw.attn_output, nullptr, out_proj);
 		return 0;
 	}
 
@@ -3485,8 +4146,10 @@ private:
 		matmul(x_norm, n_tokens, lw.ffn_gate, nullptr, gate.data());
 		matmul(x_norm, n_tokens, lw.ffn_up,   nullptr, up.data());
 
+		/* GLM-5.3 clamps its dense SwiGLU like the experts' (swiglu_limit). */
+		const bool clamp = cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f;
 		for (size_t i = 0; i < n_ff; i++)
-			gate[i] = silu_f32(gate[i]) * up[i];
+			gate[i] = clamp ? mla_swiglu(gate[i], up[i], cfg_.swiglu_limit) : silu_f32(gate[i]) * up[i];
 
 		matmul(gate.data(), n_tokens, lw.ffn_down, nullptr, out_ffn);
 	}
@@ -3503,7 +4166,7 @@ private:
 		std::vector<float> logits(static_cast<size_t>(n_tokens) * n_exp);
 		matmul(x_norm, n_tokens, lw.ffn_gate_inp, nullptr, logits.data());
 
-		if (cfg_.is_deepseek_mla()) {
+		if (cfg_.uses_mla()) {
 			/* DeepSeek routing: sigmoid + score-correction bias + group limit (noaux_tc) or V2 softmax. */
 			exp_ids.resize(static_cast<size_t>(n_tokens) * top_k);
 			exp_weights.resize(static_cast<size_t>(n_tokens) * top_k);

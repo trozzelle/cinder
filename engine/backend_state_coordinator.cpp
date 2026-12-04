@@ -138,7 +138,7 @@ bool BackendStateCoordinator::has_owned_recurrent() const
 	if (geom_.experts_only)
 		return false;
 	for (const auto &ld : geom_.layers) {
-		if (ld.kind == LayerKind::LinearAttention || ld.ple_conv_bytes > 0u)
+		if (layer_kind_is_recurrent(ld.kind) || ld.ple_conv_bytes > 0u)
 			return true;
 	}
 	return false;
@@ -155,7 +155,7 @@ int BackendStateCoordinator::alloc_state_paged(const KvPoolConfig &cfg,
 	bool owns_full_attn = false;
 	if (!geom_.experts_only) {
 		for (const auto &ld : geom_.layers) {
-			if (ld.kind == LayerKind::FullAttention) {
+			if (layer_kind_has_kv(ld.kind)) {
 				owns_full_attn = true;
 				break;
 			}
@@ -359,8 +359,9 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 	if (layer >= cfg.n_layers)
 		return 0u;
 	size_t bytes = 0u;
-	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
-		if (cfg.is_deepseek_mla()) {
+	const LayerKind kind = cfg.layer_kind(layer);
+	if (layer_kind_has_kv(kind)) {
+		if (cfg.uses_mla()) {
 			/* One latent [c_kv | k_pe] row per token, no V cache. */
 			const size_t k_rb = (k_row_bytes_ > 0u)
 						    ? k_row_bytes_
@@ -379,6 +380,12 @@ size_t BackendStateCoordinator::layer_state_bytes(const ModelConfig &cfg,
 			bytes += static_cast<size_t>(n_tokens) *
 				 cfg.indexer_head_dim * sizeof(float);
 		}
+		if (kind == LayerKind::DsaMla) {
+			/* The indexer's per-token [key | pool gate] row; the pooled keys are derived from it. */
+			bytes += static_cast<size_t>(n_tokens) * 2u * cfg.glm5.dsa.head_dim * sizeof(float);
+		}
+	} else if (kind == LayerKind::KdaLinearAttention) {
+		bytes += (cfg.glm5.kda.conv_state_elems() + cfg.glm5.kda.delta_state_elems()) * sizeof(float);
 	} else {
 		const size_t conv_hist = (cfg.ssm_conv_kernel > 1u)
 						 ? static_cast<size_t>(cfg.ssm_conv_kernel - 1u)
@@ -445,7 +452,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 	size_t cur_off = byte_offset;
 	auto *shared_base = static_cast<uint8_t *>(info.cpu_ptr);
 
-	if (ld.kind == LayerKind::FullAttention) {
+	if (layer_kind_has_kv(ld.kind)) {
 		if (pos_start > max_seq_len_ || n_tokens > max_seq_len_ - pos_start)
 			return -EINVAL;
 		if (n_tokens == 0u && ld.ple_conv_bytes == 0u)
@@ -518,6 +525,23 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 			batch.ops.push_back(qop);
 			cur_off += qsa_bytes;
 		}
+
+		if (ld.dsa_idx_dim > 0u && n_tokens > 0u) {
+			const size_t row_bytes = static_cast<size_t>(2u) * ld.dsa_idx_dim * sizeof(float);
+			const size_t dsa_bytes = static_cast<size_t>(n_tokens) * row_bytes;
+			StateTransferOp dop{};
+			dop.kind               = StateTransferKind::AuxSlice;
+			dop.aux_kind           = StateAuxKind::DsaIdx;
+			dop.layer_idx          = static_cast<uint32_t>(idx);
+			dop.slot_id            = 0u;
+			dop.dev_byte_offset    = static_cast<size_t>(pos_start) * row_bytes;
+			dop.bytes              = dsa_bytes;
+			dop.host_ptr           = shared_base ? (shared_base + cur_off) : nullptr;
+			dop.shared_info        = &info;
+			dop.shared_byte_offset = cur_off;
+			batch.ops.push_back(dop);
+			cur_off += dsa_bytes;
+		}
 	} else {
 		if (ld.conv_bytes > 0u) {
 			StateTransferOp cop{};
@@ -560,7 +584,7 @@ int BackendStateCoordinator::transfer_layer_state(const ModelConfig &cfg,
 		batch.ops.push_back(pop);
 	}
 
-	if (!is_export && ld.kind == LayerKind::FullAttention && ld.has_qsa &&
+	if (!is_export && layer_kind_has_kv(ld.kind) && ld.has_qsa &&
 	    n_tokens > 0u && ld.qsa_kpool > 0u) {
 		const uint32_t p_start = pos_start / ld.qsa_kpool;
 		const uint32_t p_end   = (pos_start + n_tokens) / ld.qsa_kpool;
@@ -615,20 +639,27 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 	const size_t   idx_bytes   = static_cast<size_t>(seq_len) * geom_.indexer_head_dim * sizeof(float);
 	const size_t   mtp_bytes   = static_cast<size_t>(eff_mtp) * kv_stride16 * sizeof(uint16_t);
 
+	const size_t   mtp_dsa_row = static_cast<size_t>(2u) * geom_.mtp_dsa_idx_dim * sizeof(float);
+	const size_t   mtp_dsa_bytes = static_cast<size_t>(eff_mtp) * mtp_dsa_row;
+
 	size_t total_bytes = sizeof(hdr);
 	if (!geom_.experts_only) {
 		for (const auto &ld : geom_.layers) {
-			if (ld.kind == LayerKind::FullAttention) {
+			if (layer_kind_has_kv(ld.kind)) {
 				total_bytes += k_seq_bytes + v_seq_bytes;
 				if (ld.has_qsa && geom_.indexer_head_dim > 0u && seq_len > 0u)
 					total_bytes += idx_bytes;
+				if (ld.dsa_idx_dim > 0u)
+					total_bytes += static_cast<size_t>(seq_len) * 2u * ld.dsa_idx_dim * sizeof(float);
 			} else {
 				total_bytes += ld.conv_bytes + ld.s_bytes;
 			}
 			total_bytes += ld.ple_conv_bytes;
 		}
-		if (eff_mtp > 0u)
+		if (eff_mtp > 0u) {
 			total_bytes += (geom_.latent_kv ? 1u : 2u) * mtp_bytes; /* latent: K plane only */
+			total_bytes += mtp_dsa_bytes;
+		}
 	}
 
 	out.payload.resize(total_bytes);
@@ -652,7 +683,7 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 
 		for (size_t i = 0u; i < geom_.layers.size(); i++) {
 			const auto &ld = geom_.layers[i];
-			if (ld.kind == LayerKind::FullAttention) {
+			if (layer_kind_has_kv(ld.kind)) {
 				if (seq_len > 0u) {
 					StateTransferOp kv_op{};
 					kv_op.kind        = StateTransferKind::KvRange;
@@ -678,6 +709,18 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 					qop.host_ptr  = out.payload.data() + off;
 					batch.ops.push_back(qop);
 					off += idx_bytes;
+				}
+				if (ld.dsa_idx_dim > 0u && seq_len > 0u) {
+					const size_t dsa_bytes = static_cast<size_t>(seq_len) * 2u * ld.dsa_idx_dim * sizeof(float);
+					StateTransferOp dop{};
+					dop.kind      = StateTransferKind::AuxSlice;
+					dop.aux_kind  = StateAuxKind::DsaIdx;
+					dop.layer_idx = static_cast<uint32_t>(i);
+					dop.slot_id   = slot_id;
+					dop.bytes     = dsa_bytes;
+					dop.host_ptr  = out.payload.data() + off;
+					batch.ops.push_back(dop);
+					off += dsa_bytes;
 				}
 			} else {
 				if (ld.conv_bytes > 0u) {
@@ -735,6 +778,16 @@ int BackendStateCoordinator::capture_state_snapshot_slot(uint32_t slot_id,
 				mv.host_ptr = out.payload.data() + off;
 				batch.ops.push_back(mv);
 				off += mtp_bytes;
+			}
+			if (mtp_dsa_bytes > 0u) {
+				StateTransferOp md{};
+				md.kind     = StateTransferKind::AuxSlice;
+				md.aux_kind = StateAuxKind::MtpDsaIdx;
+				md.slot_id  = 0u;
+				md.bytes    = mtp_dsa_bytes;
+				md.host_ptr = out.payload.data() + off;
+				batch.ops.push_back(md);
+				off += mtp_dsa_bytes;
 			}
 		}
 	}
@@ -799,7 +852,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 			return true;
 		};
 		for (const auto &ld : geom_.layers) {
-			if (ld.kind == LayerKind::FullAttention) {
+			if (layer_kind_has_kv(ld.kind)) {
 				const size_t stored_k = static_cast<size_t>(hdr.seq_len) * nkvh * k_row_bytes_;
 				const size_t stored_v = static_cast<size_t>(hdr.seq_len) * nkvh * v_row_bytes_;
 				if (!advance(stored_k) || !advance(stored_v))
@@ -810,6 +863,8 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 					if (!advance(stored_idx))
 						return -EINVAL;
 				}
+				if (ld.dsa_idx_dim > 0u && !advance(static_cast<size_t>(hdr.seq_len) * 2u * ld.dsa_idx_dim * sizeof(float)))
+					return -EINVAL;
 			} else {
 				if (!advance(ld.conv_bytes) || !advance(ld.s_bytes))
 					return -EINVAL;
@@ -820,6 +875,9 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 		if (geom_.has_mtp && hdr.mtp_seq_len > 0u) {
 			const size_t stored_kv = static_cast<size_t>(hdr.mtp_seq_len) * kv_stride16 * sizeof(uint16_t);
 			if (!advance(stored_kv) || (!geom_.latent_kv && !advance(stored_kv)))
+				return -EINVAL;
+			if (geom_.mtp_dsa_idx_dim > 0u &&
+			    !advance(static_cast<size_t>(hdr.mtp_seq_len) * 2u * geom_.mtp_dsa_idx_dim * sizeof(float)))
 				return -EINVAL;
 		}
 	}
@@ -858,7 +916,7 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 
 	for (size_t i = 0u; i < geom_.layers.size(); i++) {
 		const auto &ld = geom_.layers[i];
-		if (ld.kind == LayerKind::FullAttention) {
+		if (layer_kind_has_kv(ld.kind)) {
 			const size_t stored_k = static_cast<size_t>(hdr.seq_len) * nkvh * k_row_bytes_;
 			const size_t stored_v = static_cast<size_t>(hdr.seq_len) * nkvh * v_row_bytes_;
 			uint8_t *src_k = pay + off;
@@ -906,6 +964,22 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 					rop.pool_end   = copy_seq / ld.qsa_kpool;
 					batch.ops.push_back(rop);
 				}
+			}
+			if (ld.dsa_idx_dim > 0u) {
+				const size_t row_bytes   = static_cast<size_t>(2u) * ld.dsa_idx_dim * sizeof(float);
+				const size_t stored_dsa  = static_cast<size_t>(hdr.seq_len) * row_bytes;
+				const size_t copy_dsa    = static_cast<size_t>(copy_seq) * row_bytes;
+				if (copy_dsa > 0u) {
+					StateTransferOp dop{};
+					dop.kind      = StateTransferKind::AuxSlice;
+					dop.aux_kind  = StateAuxKind::DsaIdx;
+					dop.layer_idx = static_cast<uint32_t>(i);
+					dop.slot_id   = slot_id;
+					dop.bytes     = copy_dsa;
+					dop.host_ptr  = pay + off;
+					batch.ops.push_back(dop);
+				}
+				off += stored_dsa;
 			}
 		} else {
 			if (ld.conv_bytes > 0u) {
@@ -969,6 +1043,21 @@ int BackendStateCoordinator::restore_state_snapshot_slot(uint32_t slot_id,
 				batch.ops.push_back(mv);
 			}
 			off += stored_kv;
+		}
+		if (geom_.mtp_dsa_idx_dim > 0u) {
+			const size_t row_bytes  = static_cast<size_t>(2u) * geom_.mtp_dsa_idx_dim * sizeof(float);
+			const size_t stored_dsa = static_cast<size_t>(hdr.mtp_seq_len) * row_bytes;
+			const size_t copy_dsa   = static_cast<size_t>(eff_mtp_copy) * row_bytes;
+			if (copy_dsa > 0u) {
+				StateTransferOp md{};
+				md.kind     = StateTransferKind::AuxSlice;
+				md.aux_kind = StateAuxKind::MtpDsaIdx;
+				md.slot_id  = 0u;
+				md.bytes    = copy_dsa;
+				md.host_ptr = pay + off;
+				batch.ops.push_back(md);
+			}
+			off += stored_dsa;
 		}
 	}
 

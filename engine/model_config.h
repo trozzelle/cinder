@@ -3,9 +3,10 @@
  *
  * Plain-data model configuration, GGUF quantization metadata, tensor
  * descriptors, MoE expert-split wire structures, and Qwen3.5/3.6/3.8
- * (qwen35, qwen35moe, qwen4exp), Inkling 2 (inkling2_loop), and
+ * (qwen35, qwen35moe, qwen4exp), Inkling 2 (inkling2_loop),
  * DeepSeek-family MLA (deepseek2: DeepSeek-V2/V3/R1, GLM-4.7-Flash,
- * Kimi-K2) hyperparameters shared across all backends.
+ * Kimi-K2) and GLM-5.3-Flash (glm5_next: KDA + DSA + generalized mHC)
+ * hyperparameters shared across all backends.
  */
 #ifndef CINDER_ENGINE_MODEL_CONFIG_H
 #define CINDER_ENGINE_MODEL_CONFIG_H
@@ -26,12 +27,27 @@ enum class ArchKind : uint32_t {
 	Qwen4Exp  = 5, /* Qwen3.8-Flash-Next: mHC + QSA + PLE + MoE + GDN(sigmoid) */
 	Inkling2Loop = 6, /* Inkling 2 Mini: looped core + AttnRes + relative-bias/sink attention + MoE */
 	DeepSeekMla  = 7, /* DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2: MLA compressed-KV attention + noaux_tc MoE (+ MTP) */
+	Glm5Next     = 8, /* GLM-5.3-Flash: KDA linear attention + DSA sparse NoPE MLA + generalized mHC + noaux_tc MoE (+ MTP) */
 };
 
 enum class LayerKind : uint32_t {
-	FullAttention   = 0,
-	LinearAttention = 1, /* Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet */
+	FullAttention      = 0,
+	LinearAttention    = 1, /* Qwen3.5 / Qwen3.6 / Qwen3.8 Gated DeltaNet */
+	KdaLinearAttention = 2, /* GLM-5.3 Kimi Delta Attention: per-key-channel decay delta rule */
+	DsaMla             = 3, /* GLM-5.3 DeepSeek Sparse Attention over compressed latent MLA rows */
 };
+
+/* Layer kinds that own a paged per-token attention cache (latent rows for MLA). */
+inline bool layer_kind_has_kv(LayerKind k)
+{
+	return k == LayerKind::FullAttention || k == LayerKind::DsaMla;
+}
+
+/* Layer kinds that own a fixed-size recurrent state (conv history + delta-rule matrix). */
+inline bool layer_kind_is_recurrent(LayerKind k)
+{
+	return k == LayerKind::LinearAttention || k == LayerKind::KdaLinearAttention;
+}
 
 /* Matches upstream ggml_type numeric IDs in GGUF v2/v3 */
 enum class GgmlType : uint32_t {
@@ -357,6 +373,58 @@ struct MlaParams {
 	uint32_t kv_row_elems() const { return kv_lora_rank + rope_dim(); }
 };
 
+/* Which hyper-connection mixing a model with hc_mult > 1 uses. */
+enum class MhcVariant : uint8_t {
+	Qwen4Exp = 0, /* low-rank dynamic mixing plus a learned static residual (qwen4exp) */
+	Glm5Next = 1, /* RMS-normalized flat projection (fn / base / scale) with a Sinkhorn residual mix (glm5_next) */
+};
+
+/*
+ * Kimi Delta Attention (GLM-5.3 linear-attention layers). Per head the state is a
+ * [head_dim (value)][head_dim (key)] matrix updated by a delta rule whose decay is a
+ * per-key-channel gate; q / k / v pass through a causal depthwise convolution first.
+ */
+struct KdaParams {
+	uint32_t num_heads        = 0u;
+	uint32_t head_dim         = 0u;
+	uint32_t conv_kernel      = 4u;
+	float    gate_lower_bound = -5.0f; /* log-decay = lower_bound * sigmoid(...), so decay >= exp(lower_bound) */
+
+	/* Width of each q / k / v projection. */
+	uint32_t width() const { return num_heads * head_dim; }
+	/* Raw inputs the causal convolution carries between calls (per channel). */
+	uint32_t conv_hist() const { return conv_kernel > 1u ? conv_kernel - 1u : 0u; }
+	/* FP32 elements of the q | k | v convolution history: [3 * width][conv_hist]. */
+	size_t conv_state_elems() const { return static_cast<size_t>(3u) * width() * conv_hist(); }
+	/* FP32 elements of the delta-rule state: [num_heads][head_dim (value)][head_dim (key)]. */
+	size_t delta_state_elems() const { return static_cast<size_t>(num_heads) * head_dim * head_dim; }
+};
+
+/*
+ * DeepSeek Sparse Attention indexer (GLM-5.3 attention layers). Keys are pooled in blocks of
+ * `kpool` tokens (a per-channel softmax over learned gates); each query scores the pooled
+ * blocks with a small multi-head ReLU dot product and attends the `topk` best tokens' worth
+ * of blocks plus the tokens of its still-incomplete tail block.
+ */
+struct DsaIndexerParams {
+	uint32_t n_heads            = 0u;
+	uint32_t head_dim           = 0u;
+	uint32_t kpool              = 4u;
+	uint32_t topk               = 2048u;   /* tokens: topk / kpool blocks are selected */
+	bool     always_select_tail = true;
+	bool     compress           = true;
+	bool     rope_interleave    = true;
+	bool     share_for_mtp      = true;
+};
+
+/* GLM-5.3-Flash (arch == ArchKind::Glm5Next) parameters beyond the shared MLA / MoE fields. */
+struct Glm5Params {
+	KdaParams        kda;
+	DsaIndexerParams dsa;
+	uint32_t         sinkhorn_iters = 20u; /* generalized mHC Sinkhorn-Knopp iterations */
+	float            hc_eps         = 1e-6f;
+};
+
 struct ModelConfig {
 	ArchKind    arch = ArchKind::Llama;
 	std::string arch_name;
@@ -404,9 +472,10 @@ struct ModelConfig {
 	bool     expert_weights_norm  = true;
 	float    expert_weights_scale = 1.0f;
 
-	/* Low-rank Hyper-Connections (qwen4exp mHC) */
-	uint32_t hc_mult     = 1; /* 1 for standard residual, 4 for qwen4exp */
-	uint32_t hc_low_rank = 0;
+	/* Hyper-Connections (qwen4exp low-rank mHC, glm5_next generalized mHC) */
+	uint32_t   hc_mult     = 1; /* 1 for standard residual, 4 for qwen4exp / glm5_next */
+	uint32_t   hc_low_rank = 0;
+	MhcVariant mhc_variant = MhcVariant::Qwen4Exp; /* only meaningful when hc_mult > 1 */
 
 	/* Sparse Indexer Attention (qwen4exp QSA) */
 	uint32_t indexer_n_heads = 0;
@@ -434,6 +503,9 @@ struct ModelConfig {
 	/* DeepSeek-family MLA attention (arch == ArchKind::DeepSeekMla) */
 	MlaParams mla;
 
+	/* GLM-5.3-Flash KDA / DSA / generalized-mHC parameters (arch == ArchKind::Glm5Next); mla above holds its MLA geometry */
+	Glm5Params glm5;
+
 	/*
 	 * DeepSeek-family MoE routing (noaux_tc / group_limited_greedy) and expert
 	 * activation. n_experts / n_experts_used / d_ff_expert / d_ff_shared /
@@ -455,6 +527,9 @@ struct ModelConfig {
 	bool has_mtp() const { return n_mtp_layers > 0u; }
 	bool is_inkling2() const { return arch == ArchKind::Inkling2Loop; }
 	bool is_deepseek_mla() const { return arch == ArchKind::DeepSeekMla; }
+	bool is_glm5() const { return arch == ArchKind::Glm5Next; }
+	/* Compressed latent-row (MLA) attention with DeepSeek-style noaux_tc MoE: DeepSeekMla and Glm5Next. */
+	bool uses_mla() const { return is_deepseek_mla() || is_glm5(); }
 	uint32_t mtp_layer_idx() const { return n_layers; }
 	uint32_t residual_dim() const { return d_model * hc_mult; }
 
@@ -470,8 +545,15 @@ struct ModelConfig {
 		if (layer >= n_layers)
 			return 0u;
 		size_t bytes = 0u;
-		if (layer_kind(layer) == LayerKind::FullAttention) {
-			if (is_deepseek_mla()) {
+		const LayerKind kind = layer_kind(layer);
+		if (kind == LayerKind::KdaLinearAttention) {
+			bytes += (glm5.kda.conv_state_elems() + glm5.kda.delta_state_elems()) * sizeof(float);
+		} else if (kind == LayerKind::DsaMla) {
+			/* One latent row per token plus the indexer's per-token [key | pool gate] row (the pooled keys are derived). */
+			bytes += static_cast<size_t>(n_tokens) * mla.kv_row_elems() * sizeof(uint16_t);
+			bytes += static_cast<size_t>(n_tokens) * 2u * glm5.dsa.head_dim * sizeof(float);
+		} else if (kind == LayerKind::FullAttention) {
+			if (uses_mla()) {
 				/* One latent [c_kv | k_pe] row per token, no V cache. */
 				bytes += static_cast<size_t>(n_tokens) * mla.kv_row_elems() * sizeof(uint16_t);
 			} else {

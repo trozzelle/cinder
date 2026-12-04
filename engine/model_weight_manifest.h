@@ -158,18 +158,72 @@ struct MlaAttnWeightManifest {
 	const TensorView *output_bias  = nullptr;
 };
 
+/*
+ * GLM-5.3 generalized mHC parameters of one sub-layer (cfg.mhc_variant == Glm5Next):
+ * fn [(2 + hc) * hc rows, hc * d_model] projects the RMS-normalized flat stream state onto the
+ * pre / post / residual-mix logits, base [(2 + hc) * hc] and scale [3] shift and scale them.
+ */
+struct Glm5HcWeightManifest {
+	bool              valid = false;
+	const TensorView *fn    = nullptr; /* [hc * d_model, (2 + hc) * hc] */
+	const TensorView *base  = nullptr; /* [(2 + hc) * hc] */
+	const TensorView *scale = nullptr; /* [3] */
+};
+
+/*
+ * Kimi Delta Attention projections of one GLM-5.3 linear-attention layer (width = num_heads *
+ * head_dim). The causal q / k / v convolutions ship either as three separate tensors or fused
+ * (q | k | v channels) in one; the decay gate is the low-rank f_a -> f_b projection.
+ */
+struct KdaAttnWeightManifest {
+	bool              present    = false;
+	bool              fused_conv = false;
+	const TensorView *q          = nullptr; /* [d_model, width] */
+	const TensorView *k          = nullptr;
+	const TensorView *v          = nullptr;
+	const TensorView *f_a        = nullptr; /* [d_model, head_dim] */
+	const TensorView *f_b        = nullptr; /* [head_dim, width] */
+	const TensorView *g_a        = nullptr; /* [d_model, head_dim] */
+	const TensorView *g_b        = nullptr; /* [head_dim, width] */
+	const TensorView *b          = nullptr; /* [d_model, num_heads] */
+	const TensorView *q_conv     = nullptr; /* separate: width channels x conv_kernel taps */
+	const TensorView *k_conv     = nullptr;
+	const TensorView *v_conv     = nullptr;
+	const TensorView *conv       = nullptr; /* fused: 3 * width channels x conv_kernel taps */
+	const TensorView *a_log      = nullptr; /* num_heads elements */
+	const TensorView *dt_bias    = nullptr; /* width elements */
+	const TensorView *o_norm     = nullptr; /* [head_dim] */
+	const TensorView *output     = nullptr; /* [width, d_model] */
+};
+
+/* GLM-5.3 DeepSeek Sparse Attention indexer of one MLA layer. */
+struct DsaIndexerWeightManifest {
+	bool              present       = false;
+	const TensorView *wq_b          = nullptr; /* [q_lora_rank, n_heads * head_dim] */
+	const TensorView *wk            = nullptr; /* [d_model, head_dim] */
+	const TensorView *weights_proj  = nullptr; /* [d_model, n_heads] */
+	const TensorView *k_norm        = nullptr; /* LayerNorm weight [head_dim] */
+	const TensorView *k_norm_bias   = nullptr; /* LayerNorm bias [head_dim] (null: none) */
+	const TensorView *pool_ape      = nullptr; /* key-pool position bias [kpool * head_dim] */
+	const TensorView *pool_gate     = nullptr; /* key-pool gate projection [d_model, head_dim] */
+};
+
 struct LayerWeightManifest {
 	uint32_t                 layer_index  = 0u;
 	LayerKind                kind         = LayerKind::FullAttention;
 	bool                     experts_only = false;
 	MhcWeightManifest        hc_attn;
 	MhcWeightManifest        hc_ffn;
+	Glm5HcWeightManifest     glm5_hc_attn;
+	Glm5HcWeightManifest     glm5_hc_ffn;
 	const TensorView        *attn_norm    = nullptr;
 	const TensorView        *ffn_norm     = nullptr;
 	PleLayerWeightManifest   ple;
 	FullAttnWeightManifest   full_attn;
 	LinearAttnWeightManifest linear_attn;
 	MlaAttnWeightManifest    mla_attn;
+	KdaAttnWeightManifest    kda_attn;
+	DsaIndexerWeightManifest dsa_indexer;
 	MoeWeightManifest        moe;
 	DenseFfnWeightManifest   dense_ffn;
 };
@@ -215,6 +269,8 @@ struct ModelWeightManifest {
 	bool     has_any_shexp   = false;
 	bool     has_any_qsa     = false;
 	bool     has_any_mla     = false;
+	bool     has_any_kda     = false;
+	bool     has_any_dsa     = false;
 	bool     has_any_ple     = false;
 	uint32_t max_hc_low_rank = 0u;
 	uint32_t min_qsa_kpool   = 0u;
