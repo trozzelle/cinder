@@ -20,6 +20,7 @@
 #include "model_store.h"
 #include "model_weight_manifest.h"
 #include "safetensors_hf.h"
+#include "scheduler.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1816,8 +1817,23 @@ JsonValue hf_config_json(const SynthCfg &c, QuantKind qk)
 	return root;
 }
 
+/* A minimal HF tokenizer.json whose vocabulary is the placeholder pieces t0 .. t<vocab - 1>. */
+void write_tiny_tokenizer(const fs::path &dir, uint32_t vocab_size)
+{
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0u; i < vocab_size; i++)
+		vocab["t" + std::to_string(i)] = static_cast<int64_t>(i);
+	JsonValue model = JsonValue::make_object();
+	model["type"]   = "BPE";
+	model["vocab"]  = std::move(vocab);
+	model["merges"] = JsonValue::make_array();
+	JsonValue root  = JsonValue::make_object();
+	root["model"]   = std::move(model);
+	write_text(dir / "tokenizer.json", json_stringify(root));
+}
+
 void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const JsonValue *cfg_override = nullptr,
-		   const std::function<void(std::vector<SfTensor> &)> &mutate = nullptr)
+		   const std::function<void(std::vector<SfTensor> &)> &mutate = nullptr, bool mtp_only = false)
 {
 	const SynthCfg &c = m.c;
 	const bool mlx = c.layout == Layout::MlxLm;
@@ -1827,7 +1843,7 @@ void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const
 	sf_vec(ts, root + "norm.weight", m.out_norm);
 	if (!c.tied)
 		sf_mat(ts, mlx ? "language_model.lm_head" : "lm_head", m.lm_head);
-	for (uint32_t l = 0u; l < c.layers; l++)
+	for (uint32_t l = 0u; !mtp_only && l < c.layers; l++)
 		sf_layer(ts, c, m.layers[l], root + "layers." + std::to_string(l) + ".", true);
 	if (c.mtp) {
 		if (mlx) {
@@ -1853,6 +1869,7 @@ void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const
 		mutate(ts);
 	write_safetensors_file(dir / "model.safetensors", ts);
 	write_text(dir / "config.json", json_stringify(cfg_override ? *cfg_override : hf_config_json(c, qk)));
+	write_tiny_tokenizer(dir, c.vocab);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2977,11 +2994,12 @@ bool logits_close(const float *got, const DVec &want, double tol, const std::str
 	return true;
 }
 
-bool materialize(const SynthModel &m, QuantKind qk, TempDir &td, const std::string &tag, std::string &path)
+bool materialize(const SynthModel &m, QuantKind qk, TempDir &td, const std::string &tag, std::string &path,
+		 bool mtp_only = false)
 {
 	const fs::path dir = td.path / tag;
 	fs::create_directories(dir);
-	write_mlx_dir(m, dir, qk);
+	write_mlx_dir(m, dir, qk, nullptr, nullptr, mtp_only);
 	path = dir.string();
 	return true;
 }
@@ -3605,6 +3623,721 @@ void test_backend_kv_cache_types()
 	std::printf("[PASS] latent KV cache types (F16, Q8_0) under the DSA path and row-width validation\n");
 }
 
+/* ------------------------------------------------------------------------- */
+/* DualGpuEngine integration: placement sizing, topologies, batching, cache  */
+/* ------------------------------------------------------------------------- */
+
+EngineOptions engine_opts(const std::string &path, ExecMode mode)
+{
+	EngineOptions o;
+	o.model_path    = path;
+	o.mode          = mode;
+	o.first_gpu     = GpuChoice::Cpu;
+	o.second_gpu    = GpuChoice::Cpu;
+	o.target_gpu    = GpuChoice::Cpu;
+	o.draft_gpu     = GpuChoice::Cpu;
+	o.prefill_gpu   = GpuChoice::Cpu;
+	o.decode_gpu    = GpuChoice::Cpu;
+	o.context_len   = 96u;
+	o.prefill_chunk = 64u;
+	o.max_tokens    = 8u;
+	o.draft_tokens  = 3u;
+	o.temperature   = 0.0f;
+	o.wire_f32      = true;
+	o.dump_logits   = true;
+	return o;
+}
+
+bool engine_run(const EngineOptions &o, const std::vector<int32_t> &prompt, RunStats &st, const std::string &what)
+{
+	DualGpuEngine eng;
+	std::string err;
+	int rc = eng.init(o, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: init returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	rc = eng.generate(prompt, o.max_tokens, st, nullptr, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: generate returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+int run_batched(const EngineOptions &o, const std::vector<std::vector<int32_t>> &prompts, uint32_t max_tokens,
+		std::vector<RunStats> &out, std::string *err)
+{
+	DualGpuEngine eng;
+	int rc = eng.init(o, err);
+	if (rc != 0)
+		return rc;
+	const size_t N = prompts.size();
+	out.assign(N, RunStats{});
+	std::vector<int> rcs(N, -1);
+	std::vector<bool> done(N, false);
+	std::string done_err;
+	for (size_t i = 0u; i < N; i++) {
+		BatchSubmitItem item;
+		item.req.prompt_ids = prompts[i];
+		item.req.max_tokens = max_tokens;
+		item.on_done = [&, i](int r, const RunStats &s, const std::string &e) {
+			rcs[i] = r;
+			out[i] = s;
+			if (r != 0 && done_err.empty())
+				done_err = e;
+			done[i] = true;
+		};
+		rc = eng.submit_batch_request(std::move(item));
+		if (rc != 0)
+			return rc;
+	}
+	std::string step_err;
+	while (eng.step_batch(&step_err, false)) {
+	}
+	for (size_t i = 0u; i < N; i++) {
+		if (!done[i] || rcs[i] != 0) {
+			if (err)
+				*err = !done_err.empty() ? done_err : step_err;
+			return rcs[i] != 0 ? rcs[i] : -EIO;
+		}
+	}
+	return 0;
+}
+
+bool same_generation(const RunStats &got, const RunStats &ref, double tol, const std::string &what)
+{
+	if (got.generated_ids != ref.generated_ids) {
+		std::fprintf(stderr, "[FAIL] %s: greedy tokens differ from the reference\n", what.c_str());
+		g_fails++;
+		return false;
+	}
+	if (ref.last_logits.empty() || got.last_logits.size() != ref.last_logits.size()) {
+		std::fprintf(stderr, "[FAIL] %s: last logits missing (%zu vs %zu values)\n", what.c_str(), got.last_logits.size(),
+			     ref.last_logits.size());
+		g_fails++;
+		return false;
+	}
+	double scale = 1.0, worst = 0.0;
+	for (size_t i = 0u; i < ref.last_logits.size(); i++) {
+		scale = std::max(scale, static_cast<double>(std::fabs(ref.last_logits[i])));
+		worst = std::max(worst, static_cast<double>(std::fabs(got.last_logits[i] - ref.last_logits[i])));
+	}
+	if (!(worst <= tol * scale)) {
+		std::fprintf(stderr, "[FAIL] %s: last logits differ by %.3e (limit %.3e)\n", what.c_str(), worst, tol * scale);
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+struct EngineModel {
+	SynthModel  m;
+	std::string path;
+	std::string mtp_path;
+};
+
+bool make_engine_model(const SynthCfg &c, uint32_t seed, QuantKind qk, TempDir &td, const std::string &tag, EngineModel &em)
+{
+	em.m = gen_model(c, seed, qk);
+	if (!materialize(em.m, qk, td, tag, em.path))
+		return false;
+	return !c.mtp || materialize(em.m, qk, td, tag + "_mtp", em.mtp_path, /*mtp_only=*/true);
+}
+
+size_t expected_pd_transfer_bytes(const SynthCfg &c, uint32_t prompt_len, KvCacheType kv_k)
+{
+	const size_t kda_b = (static_cast<size_t>(3u) * c.kw() * (c.conv > 1u ? c.conv - 1u : 0u) +
+			      static_cast<size_t>(c.kh) * c.kd * c.kd) *
+			     sizeof(float);
+	const size_t dsa_b = static_cast<size_t>(prompt_len) *
+			     (kv_row_bytes(kv_k, c.row()) + 2u * static_cast<size_t>(c.id) * sizeof(float));
+	size_t total = 0u;
+	for (uint32_t l = 0u; l < c.layers; l++)
+		total += c.is_dsa(l) ? dsa_b : kda_b;
+	return total;
+}
+
+/* ---- Placement & KV-type validation --------------------------------------------- */
+
+struct SizingModel {
+	std::unique_ptr<ModelStore> store;
+	ModelConfig                 cfg;
+};
+
+/*
+ * Scales a synthetic checkpoint's ModelConfig to GLM-5.3-Flash geometry (48 layers: 36 KDA + 12 DSA,
+ * 288 routed experts, 4 mHC streams, NoPE 512-elem MLA latent row) to verify placement sizing windows.
+ */
+bool open_glm5_sizing_model(const std::string &path, uint32_t n_layers, bool all_dsa, SizingModel &sm)
+{
+	std::string err;
+	if (open_model_store(path, sm.store, &err) != 0 || sm.store->parse_model_config(sm.cfg, &err) != 0) {
+		std::fprintf(stderr, "[FAIL] cannot open '%s': %s\n", path.c_str(), err.c_str());
+		g_fails++;
+		return false;
+	}
+	ModelConfig &c              = sm.cfg;
+	c.n_layers                  = n_layers;
+	c.max_seq_len               = 1u << 20;
+	c.d_model                   = 2048u;
+	c.hc_mult                   = 4u;
+	c.n_heads                   = 32u;
+	c.n_kv_heads                = 1u;
+	c.n_experts                 = 288u;
+	c.n_experts_used            = 8u;
+	c.d_ff                      = 10240u;
+	c.d_ff_expert               = 1024u;
+	c.d_ff_shared               = 1024u;
+	c.first_k_dense_replace     = 1u;
+	c.mla.q_lora_rank           = 1536u;
+	c.mla.kv_lora_rank          = 512u;
+	c.mla.qk_nope_head_dim      = 128u;
+	c.mla.qk_rope_head_dim      = 0u;
+	c.mla.mla_use_nope          = true;
+	c.mla.v_head_dim            = 128u;
+	c.head_dim                  = c.mla.qk_head_dim();
+	c.rotary_dim                = 0u;
+	c.glm5.kda.num_heads        = 16u;
+	c.glm5.kda.head_dim         = 128u;
+	c.glm5.kda.conv_kernel      = 4u;
+	c.glm5.dsa.n_heads          = 16u;
+	c.glm5.dsa.head_dim         = 128u;
+	c.glm5.dsa.kpool            = 4u;
+	c.glm5.dsa.topk             = 2048u;
+	c.layer_kinds.assign(n_layers, LayerKind::KdaLinearAttention);
+	for (uint32_t l = 0u; l < n_layers; l++) {
+		if (all_dsa || (l % 4u) == 3u)
+			c.layer_kinds[l] = LayerKind::DsaMla;
+	}
+	return true;
+}
+
+uint32_t hip_layers_of(const SizingModel &sm, EngineOptions o, bool hip_first)
+{
+	o.mode       = ExecMode::LayerSplit;
+	o.first_gpu  = hip_first ? GpuChoice::Hip : GpuChoice::Metal;
+	o.second_gpu = hip_first ? GpuChoice::Metal : GpuChoice::Hip;
+	const uint32_t split = resolve_split_layer(*sm.store, sm.cfg, o);
+	return hip_first ? split : sm.cfg.n_layers - split;
+}
+
+void test_engine_placement_and_kv_validation()
+{
+	TempDir td("engine_sizing");
+	SynthCfg c = sparse_cfg(2u, 8u);
+	c.layers   = 4u;
+	c.dsa_layer = {0u, 1u, 0u, 1u};
+	c.mtp      = false;
+	std::string path;
+	if (!materialize(gen_model(c, 7100u, QuantKind::None), QuantKind::None, td, "m", path))
+		return;
+
+	/* 1. DSA layers charge one K-only latent row + per-slot indexer keys and ignore --kv-type-v. */
+	{
+		SizingModel sm;
+		if (!open_glm5_sizing_model(path, 24u, /*all_dsa=*/true, sm))
+			return;
+		constexpr double kHipUsableShare = 0.9;
+		const uint32_t ctx = 65536u, slots = 4u;
+		for (KvCacheType k : {KvCacheType::F16, KvCacheType::Q8_0}) {
+			const uint64_t kv_b = KvBlockPool::default_pool_blocks(slots, ctx, 0u) * kKvBlockSize * kv_row_bytes(k, 512u);
+			const uint64_t dsa_b = static_cast<uint64_t>(slots) *
+					       (static_cast<uint64_t>(ctx) * 2ull * 128ull + ((ctx / 4ull) + 2ull) * 128ull) *
+					       sizeof(float);
+			const uint64_t per_l = kv_b + dsa_b;
+			EngineOptions o;
+			o.context_len        = ctx;
+			o.max_batch_size     = slots;
+			o.kv_type_k          = k;
+			o.matmul_path        = MatmulPath::Scalar;
+			o.hip_vram_budget_gb = static_cast<float>((10.5 * static_cast<double>(per_l) + 6.0e8) / (1e9 * kHipUsableShare));
+			for (int dir = 0; dir < 2; dir++) {
+				o.kv_type_v        = KvCacheType::F16;
+				const uint32_t f16 = hip_layers_of(sm, o, dir == 0);
+				o.kv_type_v        = KvCacheType::Q4_0;
+				const uint32_t q4  = hip_layers_of(sm, o, dir == 0);
+				CHECK(f16 == q4, "Glm5Next placement ignores --kv-type-v (K-only latent cache)");
+				CHECK(f16 > 1u && f16 < sm.cfg.n_layers - 1u, "budget cuts the DSA model in both directions");
+			}
+		}
+	}
+
+	/* 2. Mixed 48-layer (36 KDA + 12 DSA) charges KDA fixed recurrent state on KDA layers (not paged KV). */
+	{
+		SizingModel sm_mix, sm_all_dsa;
+		if (!open_glm5_sizing_model(path, 48u, false, sm_mix) || !open_glm5_sizing_model(path, 48u, true, sm_all_dsa))
+			return;
+		EngineOptions o;
+		o.context_len        = 131072u;
+		o.max_batch_size     = 8u;
+		o.matmul_path        = MatmulPath::Scalar;
+		o.hip_vram_budget_gb = 14.0f;
+		const uint32_t mix_layers = hip_layers_of(sm_mix, o, true);
+		const uint32_t dsa_layers = hip_layers_of(sm_all_dsa, o, true);
+		CHECK(mix_layers > dsa_layers, "3:1 KDA/DSA hybrid fits more R9700 layers at long context than all-DSA");
+
+		/* Speculative mode adds KDA history ring slots on KDA layers, reducing fit under a tight budget. */
+		EngineOptions o_tight = o;
+		o_tight.context_len   = 1024u;
+		o_tight.max_batch_size = 1u;
+		o_tight.hip_vram_budget_gb = 0.70f;
+		const uint32_t non_spec = hip_layers_of(sm_mix, o_tight, true);
+		o_tight.mode            = ExecMode::Speculative;
+		o_tight.draft_tokens    = 8u;
+		const uint32_t spec_fit = hip_layers_of(sm_mix, o_tight, true);
+		CHECK(spec_fit <= non_spec, "speculative KDA history ring is accounted for in placement");
+	}
+
+	/* 3. Expert-split sizing over 288 routed experts produces valid non-trivial worker counts in both directions. */
+	{
+		SizingModel sm;
+		if (!open_glm5_sizing_model(path, 48u, false, sm))
+			return;
+		EngineOptions o;
+		o.mode               = ExecMode::ExpertSplit;
+		o.first_gpu          = GpuChoice::Metal;
+		o.second_gpu         = GpuChoice::Hip;
+		o.hip_vram_budget_gb = 28.0f;
+		const uint32_t hip_worker = resolve_hip_experts(*sm.store, sm.cfg, o);
+		CHECK(hip_worker == 101u, "288-expert default 35% ratio assigns 101 experts to the R9700 worker");
+
+		o.first_gpu  = GpuChoice::Hip;
+		o.second_gpu = GpuChoice::Metal;
+		const uint32_t metal_worker = resolve_hip_experts(*sm.store, sm.cfg, o);
+		CHECK(metal_worker >= 101u && metal_worker < 288u, "HIP-trunk 288-expert split offloads >= 35% to Metal");
+	}
+
+	/* 4. DualGpuEngine::init validates --kv-type-k against mla.kv_row_elems() and ignores --kv-type-v. */
+	{
+		EngineOptions q8 = engine_opts(path, ExecMode::SingleCpu);
+		q8.kv_type_k     = KvCacheType::Q8_0;
+		q8.kv_type_v     = KvCacheType::Q4_0;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(q8, &err) == 0, "Glm5Next NoPE (32-elem latent row) accepts Q8_0 K and unconstrained V");
+
+		SynthCfg roped = sparse_cfg(2u, 8u);
+		roped.rope     = 8u; /* 32 + 8 = 40 elements, not divisible by 32 */
+		roped.mtp      = false;
+		std::string rpath;
+		if (!materialize(gen_model(roped, 7101u, QuantKind::None), QuantKind::None, td, "roped", rpath))
+			return;
+		q8.model_path = rpath;
+		DualGpuEngine eng2;
+		CHECK(eng2.init(q8, &err) == -EINVAL, "Glm5Next 40-elem latent row rejects Q8_0 K cache at init");
+	}
+	std::printf("[PASS] DualGpuEngine Glm5Next placement sizing (48-layer KDA+DSA, 288 experts) and KV-type validation\n");
+}
+
+/* ---- DualGpuEngine CPU+CPU topologies ------------------------------------------- */
+
+void test_engine_cpu_topologies()
+{
+	TempDir td("engine_topo");
+	struct Variant {
+		const char *name;
+		SynthCfg    cfg;
+		QuantKind   qk;
+		uint32_t    seed;
+	};
+	std::vector<Variant> variants;
+	{
+		SynthCfg c = sparse_cfg(2u, 8u);
+		c.first_dense = 1u;
+		variants.push_back({"original F32: KDA+DSA, mHC x4, sparse DSA, MTP", c, QuantKind::None, 7210u});
+	}
+	{
+		SynthCfg c = sparse_cfg(2u, 8u);
+		c.vocab    = 6u; /* small vocab so the MTP drafter accepts some drafts and rejects others */
+		c.first_dense = 1u;
+		variants.push_back({"original F32: 6-token vocab (accepted + rejected MTP drafts)", c, QuantKind::None, 7211u});
+	}
+	{
+		SynthCfg c      = sparse_cfg(4u, 8u);
+		c.layout        = Layout::MlxLm;
+		c.presplit_kv_b = true;
+		c.first_dense   = 1u;
+		variants.push_back({"mlx-lm 4-bit: pre-split kv_b, KDA+DSA, mHC x4, MTP", c, QuantKind::Mlx4, 7212u});
+	}
+
+	constexpr uint32_t kPrompt = 22u;
+	uint64_t mtp_drafted = 0u, mtp_accepted = 0u;
+	for (size_t vi = 0u; vi < variants.size(); vi++) {
+		const Variant &V = variants[vi];
+		const std::string tag = V.name;
+		EngineModel em;
+		if (!make_engine_model(V.cfg, V.seed, V.qk, td, "v" + std::to_string(vi), em))
+			return;
+		const std::vector<int32_t> prompt = rand_tokens(720u + static_cast<uint32_t>(vi), kPrompt, V.cfg.vocab);
+
+		const EngineOptions single = engine_opts(em.path, ExecMode::SingleCpu);
+		RunStats ref;
+		if (!engine_run(single, prompt, ref, tag + " / single-cpu"))
+			return;
+
+		/* Check single-cpu against the double-precision textbook oracle over the full generated sequence. */
+		{
+			std::vector<int32_t> full = prompt;
+			full.insert(full.end(), ref.generated_ids.begin(), ref.generated_ids.end() - 1);
+			const OracleRun oref = run_oracle(em.m, full);
+			const DVec &want     = oref.logits.back();
+			double scale = 1.0, worst = 0.0;
+			for (size_t i = 0u; i < want.size(); i++) {
+				scale = std::max(scale, std::fabs(want[i]));
+				worst = std::max(worst, std::fabs(static_cast<double>(ref.last_logits[i]) - want[i]));
+			}
+			CHECK(worst <= 3e-3 * scale, "single-cpu DualGpuEngine matches textbook oracle");
+		}
+
+		/* LayerSplit: explicit split across KDA/DSA boundary, auto cut, FP16 wire, solo overlapped chunked prefill */
+		for (int variant = 0; variant < 4; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::LayerSplit;
+			o.split_layer   = (variant == 1) ? 0u : 2u;
+			o.wire_f32      = (variant != 2);
+			o.prefill_chunk = (variant == 3) ? 7u : 64u;
+			const std::string what = tag + (variant == 0   ? " / layer-split"
+							: variant == 1 ? " / layer-split, auto cut"
+							: variant == 2 ? " / layer-split, FP16 wire"
+								       : " / layer-split, chunked overlapped prefill");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, o.wire_f32 ? 1e-4 : 5e-3, what))
+				return;
+			CHECK(st.handoff_count > 0u, "layer-split hands the 4x mHC residual across");
+		}
+
+		/* ExpertSplit: explicit ratio, automatic ratio, FP16 wire */
+		for (int variant = 0; variant < 3; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::ExpertSplit;
+			o.expert_ratio  = (variant == 1) ? 0.0f : 0.375f;
+			o.wire_f32      = (variant != 2);
+			const std::string what = tag + (variant == 0   ? " / expert-split"
+							: variant == 1 ? " / expert-split, auto ratio"
+								       : " / expert-split, FP16 wire");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, o.wire_f32 ? 1e-4 : 5e-3, what))
+				return;
+			CHECK(st.expert_split_count == 3u, "3 of the 8 routed experts live on the worker");
+			CHECK(st.expert_split_active_layers > 0u, "the worker serves routed experts");
+			if (V.cfg.first_dense > 0u)
+				CHECK(st.expert_split_skip_layers > 0u, "the leading dense layer runs locally");
+		}
+
+		/* PrefillDecode: single overlapped pass + chunked prefill streaming KDA fixed state & DSA latent+indexer */
+		for (int variant = 0; variant < 2; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::PrefillDecode;
+			o.prefill_chunk = (variant == 0) ? 64u : 6u;
+			const std::string what = tag + (variant == 0 ? " / prefill-decode" : " / prefill-decode, chunked");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 1e-4, what))
+				return;
+			CHECK(st.state_transfer_bytes == expected_pd_transfer_bytes(V.cfg, kPrompt, KvCacheType::F16),
+			      "prefill-decode streams KDA recurrent state once per layer and DSA latent+indexer rows without V");
+		}
+
+		/* Native MTP speculation: embedded block, standalone checkpoint, chunked prefill (exercises d_model MTP handoff!) */
+		if (V.cfg.mtp) {
+			for (int variant = 0; variant < 3; variant++) {
+				EngineOptions o = single;
+				o.mode          = ExecMode::Speculative;
+				o.draft_mode    = DraftMode::Mtp;
+				if (variant == 1)
+					o.mtp_model_path = em.mtp_path;
+				if (variant == 2)
+					o.prefill_chunk = 7u;
+				const std::string what = tag + (variant == 0   ? " / native MTP"
+								: variant == 1 ? " / native MTP, standalone checkpoint"
+									       : " / native MTP, chunked prefill");
+				RunStats st;
+				if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 1e-4, what))
+					return;
+				CHECK(st.spec_zero_replay, "Glm5Next KDA+DSA target speculates zero-replay via KDA history ring");
+				CHECK(st.spec_rounds > 0u && st.spec_drafted > 0u, "the MTP block drafted tokens");
+				mtp_drafted += st.spec_drafted;
+				mtp_accepted += st.spec_accepted;
+			}
+		}
+	}
+	if (!(mtp_accepted > 0u && mtp_accepted < mtp_drafted)) {
+		std::fprintf(stderr,
+			     "[FAIL] Glm5Next MTP runs must both accept and reject drafts (history commit + rollback), got %llu of %llu\n",
+			     static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+		g_fails++;
+		return;
+	}
+	std::printf("[PASS] DualGpuEngine Glm5Next CPU+CPU: layer-split / expert-split / prefill-decode / zero-replay MTP == "
+		    "single-cpu (%zu checkpoints; MTP accepted %llu of %llu drafts)\n",
+		    variants.size(), static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+}
+
+/* ---- Batched decode ------------------------------------------------------------- */
+
+void test_engine_batched_slots_match_single_slot()
+{
+	TempDir td("engine_batch");
+	SynthCfg c    = sparse_cfg(2u, 8u);
+	c.first_dense = 1u;
+	EngineModel em;
+	if (!make_engine_model(c, 7300u, QuantKind::None, td, "m", em))
+		return;
+	const uint32_t lens[4] = {6u, 21u, 3u, 35u};
+	std::vector<std::vector<int32_t>> prompts;
+	for (uint32_t i = 0u; i < 4u; i++)
+		prompts.push_back(rand_tokens(730u + i, lens[i], c.vocab));
+	constexpr uint32_t kTokens = 6u;
+
+	EngineOptions one = engine_opts(em.path, ExecMode::SingleCpu);
+	one.max_tokens    = kTokens;
+	one.prefill_chunk = 4u;
+	std::vector<RunStats> ref(prompts.size());
+	for (size_t i = 0u; i < prompts.size(); i++)
+		if (!engine_run(one, prompts[i], ref[i], "single-slot reference " + std::to_string(i)))
+			return;
+
+	for (int mode = 0; mode < 4; mode++) {
+		EngineOptions o  = one;
+		o.max_batch_size = 4u;
+		const char *name = "single-cpu";
+		if (mode == 1) {
+			o.mode        = ExecMode::LayerSplit;
+			o.split_layer = 2u;
+			name          = "layer-split";
+		} else if (mode == 2) {
+			o.mode         = ExecMode::ExpertSplit;
+			o.expert_ratio = 0.375f;
+			name           = "expert-split";
+		} else if (mode == 3) {
+			o.mode       = ExecMode::Speculative;
+			o.draft_mode = DraftMode::Mtp;
+			name         = "native MTP target";
+		}
+		std::vector<RunStats> st;
+		std::string err;
+		const int rc = run_batched(o, prompts, kTokens, st, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "[FAIL] batched %s: engine returned %d (%s)\n", name, rc, err.c_str());
+			g_fails++;
+			return;
+		}
+		for (size_t i = 0u; i < prompts.size(); i++)
+			if (!same_generation(st[i], ref[i], 1e-4, std::string("batched ") + name + " slot " + std::to_string(i)))
+				return;
+	}
+	std::printf("[PASS] DualGpuEngine Glm5Next batched decode over 4 slots (single-cpu / layer-split / expert-split / MTP "
+		    "target) == single-slot\n");
+}
+
+/* ---- Prefix cache & pure-DSA CoW safety ----------------------------------------- */
+
+void test_engine_prefix_cache_and_pure_dsa_safety()
+{
+	TempDir td("engine_prefix");
+	SynthCfg c    = sparse_cfg(2u, 8u);
+	c.first_dense = 1u;
+	EngineModel em;
+	if (!make_engine_model(c, 7400u, QuantKind::None, td, "m", em))
+		return;
+
+	const std::vector<int32_t> a = rand_tokens(740u, 22u, c.vocab);
+
+	/* 1. Hybrid KDA+DSA host-RAM PrefixCache on SingleCpu, LayerSplit, and Speculative native MTP. */
+	struct CacheCase {
+		const char *name;
+		ExecMode    mode;
+	};
+	const CacheCase cases[] = {
+		{"single-cpu", ExecMode::SingleCpu},
+		{"layer-split", ExecMode::LayerSplit},
+		{"native MTP", ExecMode::Speculative},
+	};
+	for (const CacheCase &k : cases) {
+		EngineOptions o      = engine_opts(em.path, k.mode);
+		o.max_tokens         = 7u;
+		o.split_layer        = 2u;
+		o.draft_mode         = DraftMode::Mtp;
+		o.prefix_cache_slots = 4u;
+		o.prefix_cache_mb    = 64u;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, (std::string(k.name) + " prefix-cache init").c_str());
+		RunStats sa;
+		CHECK(eng.generate(a, o.max_tokens, sa, nullptr, &err) == 0, (std::string(k.name) + " generate A").c_str());
+		CHECK(eng.prefix_cache_stats().entries >= 1u, "finished request stored a Glm5Next snapshot");
+
+		std::vector<int32_t> b = a;
+		b.insert(b.end(), sa.generated_ids.begin(), sa.generated_ids.end());
+		const std::vector<int32_t> tail = rand_tokens(741u, 5u, c.vocab);
+		b.insert(b.end(), tail.begin(), tail.end());
+
+		RunStats sb;
+		CHECK(eng.generate(b, 6u, sb, nullptr, &err) == 0, (std::string(k.name) + " generate B").c_str());
+		CHECK(sb.prefix_cache_hit && sb.cached_prompt_tokens == a.size() + sa.generated_ids.size() - 1u,
+		      "B restored KDA + DSA (+ MTP boundary hidden) from host PrefixCache");
+
+		EngineOptions cold = engine_opts(em.path, ExecMode::SingleCpu);
+		cold.max_tokens    = 6u;
+		RunStats ref_b;
+		if (!engine_run(cold, b, ref_b, std::string(k.name) + " cold B") ||
+		    !same_generation(sb, ref_b, 1e-4, std::string(k.name) + " restored B == cold B"))
+			return;
+	}
+
+	/* 2. Pure-DSA Glm5Next (zero KDA layers) with PrefixCache OFF must not CoW-skip indexer prefill. */
+	{
+		SynthCfg dsa_only  = sparse_cfg(2u, 8u);
+		dsa_only.dsa_layer = {1u, 1u, 1u, 1u};
+		dsa_only.mtp       = false;
+		std::string dpath;
+		if (!materialize(gen_model(dsa_only, 7402u, QuantKind::None), QuantKind::None, td, "pure_dsa", dpath))
+			return;
+		const std::vector<int32_t> pa = rand_tokens(742u, 38u, dsa_only.vocab);
+		std::vector<int32_t> pb(pa.begin(), pa.begin() + 33u);
+		const std::vector<int32_t> tail = rand_tokens(743u, 5u, dsa_only.vocab);
+		pb.insert(pb.end(), tail.begin(), tail.end());
+
+		EngineOptions o = engine_opts(dpath, ExecMode::SingleCpu);
+		o.max_tokens    = 6u;
+		RunStats ref_b;
+		if (!engine_run(o, pb, ref_b, "pure-DSA cold B"))
+			return;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, "pure-DSA init");
+		RunStats sa, sb;
+		CHECK(eng.generate(pa, o.max_tokens, sa, nullptr, &err) == 0, "pure-DSA generate A");
+		CHECK(eng.generate(pb, o.max_tokens, sb, nullptr, &err) == 0, "pure-DSA generate B");
+		CHECK(!sb.prefix_cache_hit, "pure-DSA without PrefixCache does not KV-only CoW-skip per-slot indexer rows");
+		if (!same_generation(sb, ref_b, 1e-4, "pure-DSA second request == cold reference"))
+			return;
+	}
+	std::printf("[PASS] DualGpuEngine Glm5Next PrefixCache (single-cpu / layer-split / MTP) and pure-DSA indexer safety\n");
+}
+
+/* ---- Pooled embeddings ---------------------------------------------------------- */
+
+DVec pooled_oracle_hidden(const OracleRun &ref, EmbedPoolMode pool, bool l2)
+{
+	DVec v = ref.hn.back();
+	if (pool == EmbedPoolMode::Mean) {
+		v.assign(v.size(), 0.0);
+		for (const DVec &h : ref.hn)
+			for (size_t j = 0u; j < h.size(); j++)
+				v[j] += h[j] / static_cast<double>(ref.hn.size());
+	}
+	if (l2) {
+		double norm_sq = 0.0;
+		for (double x : v)
+			norm_sq += x * x;
+		for (double &x : v)
+			x /= std::sqrt(norm_sq);
+	}
+	return v;
+}
+
+bool embeddings_match_oracle(const EngineOptions &o, const std::vector<int32_t> &prompt, const OracleRun &ref,
+			     const RunStats &want_gen, double tol, const std::string &what)
+{
+	DualGpuEngine eng;
+	std::string err;
+	int rc = eng.init(o, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: init returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	static const struct {
+		EmbedPoolMode pool;
+		bool          l2;
+		const char   *name;
+	} kPools[] = {{EmbedPoolMode::Mean, false, "mean"},
+		      {EmbedPoolMode::LastToken, false, "last token"},
+		      {EmbedPoolMode::Mean, true, "mean, unit length"}};
+	for (const auto &p : kPools) {
+		std::vector<float> got;
+		rc = eng.embed_sequence(prompt, p.pool, p.l2, got, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding: returned %d (%s)\n", what.c_str(), p.name, rc, err.c_str());
+			g_fails++;
+			return false;
+		}
+		const DVec want = pooled_oracle_hidden(ref, p.pool, p.l2);
+		double scale = 1.0, worst = 0.0;
+		for (double w : want)
+			scale = std::max(scale, std::fabs(w));
+		if (got.size() != want.size()) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding: %zu values, expected %zu\n", what.c_str(), p.name, got.size(),
+				     want.size());
+			g_fails++;
+			return false;
+		}
+		for (size_t j = 0u; j < want.size(); j++)
+			worst = std::max(worst, std::fabs(static_cast<double>(got[j]) - want[j]));
+		if (!(worst <= tol * scale)) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding differs from oracle by %.3e (limit %.3e)\n", what.c_str(),
+				     p.name, worst, tol * scale);
+			g_fails++;
+			return false;
+		}
+	}
+	RunStats st;
+	rc = eng.generate(prompt, o.max_tokens, st, nullptr, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: generating after embeddings returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	return same_generation(st, want_gen, 1e-4, what + " / generation after embeddings");
+}
+
+void test_engine_embeddings_match_oracle()
+{
+	TempDir td("engine_embed");
+	SynthCfg c    = sparse_cfg(2u, 8u);
+	c.first_dense = 1u;
+	EngineModel em;
+	if (!make_engine_model(c, 7500u, QuantKind::None, td, "m", em))
+		return;
+	const std::vector<int32_t> prompt = rand_tokens(750u, 22u, c.vocab);
+	const OracleRun ref               = run_oracle(em.m, prompt);
+	const EngineOptions single        = engine_opts(em.path, ExecMode::SingleCpu);
+	RunStats want_gen;
+	if (!engine_run(single, prompt, want_gen, "single-cpu reference generation"))
+		return;
+
+	struct Case {
+		const char *name;
+		ExecMode    mode;
+		uint32_t    chunk;
+	};
+	const Case cases[] = {
+		{"single-cpu", ExecMode::SingleCpu, 64u},
+		{"single-cpu, chunked prefill", ExecMode::SingleCpu, 6u},
+		{"layer-split", ExecMode::LayerSplit, 64u},
+		{"layer-split, chunked prefill", ExecMode::LayerSplit, 6u},
+		{"expert-split", ExecMode::ExpertSplit, 64u},
+		{"prefill-decode", ExecMode::PrefillDecode, 64u},
+		{"native MTP target", ExecMode::Speculative, 64u},
+	};
+	for (const Case &k : cases) {
+		EngineOptions o = single;
+		o.mode          = k.mode;
+		o.prefill_chunk = k.chunk;
+		o.split_layer   = 2u;
+		o.expert_ratio  = 0.375f;
+		if (k.mode == ExecMode::Speculative)
+			o.draft_mode = DraftMode::Mtp;
+		if (!embeddings_match_oracle(o, prompt, ref, want_gen, 3e-3, k.name))
+			return;
+	}
+	std::printf("[PASS] DualGpuEngine Glm5Next embeddings == oracle (single-cpu / layer-split / expert-split / "
+		    "prefill-decode / MTP target)\n");
+}
+
 } /* namespace */
 
 int main()
@@ -3648,6 +4381,11 @@ int main()
 	test_backend_recurrent_snapshot_rollback_and_history();
 	test_backend_expert_split_matches_monolithic();
 	test_backend_kv_cache_types();
+	test_engine_placement_and_kv_validation();
+	test_engine_cpu_topologies();
+	test_engine_batched_slots_match_single_slot();
+	test_engine_prefix_cache_and_pure_dsa_safety();
+	test_engine_embeddings_match_oracle();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_glm5: %d FAILED\n", g_fails);

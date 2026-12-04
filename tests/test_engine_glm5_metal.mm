@@ -32,6 +32,7 @@
 #include "mla_model.h"
 #include "model_config.h"
 #include "model_store.h"
+#include "scheduler.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1895,8 +1896,23 @@ JsonValue hf_config_json(const SynthCfg &c, QuantKind qk)
 	return root;
 }
 
+/* A minimal HF tokenizer.json whose vocabulary is the placeholder pieces t0 .. t<vocab - 1>. */
+void write_tiny_tokenizer(const fs::path &dir, uint32_t vocab_size)
+{
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0u; i < vocab_size; i++)
+		vocab["t" + std::to_string(i)] = static_cast<int64_t>(i);
+	JsonValue model = JsonValue::make_object();
+	model["type"]   = "BPE";
+	model["vocab"]  = std::move(vocab);
+	model["merges"] = JsonValue::make_array();
+	JsonValue root  = JsonValue::make_object();
+	root["model"]   = std::move(model);
+	write_text(dir / "tokenizer.json", json_stringify(root));
+}
+
 void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const JsonValue *cfg_override = nullptr,
-		   const std::function<void(std::vector<SfTensor> &)> &mutate = nullptr)
+		   const std::function<void(std::vector<SfTensor> &)> &mutate = nullptr, bool mtp_only = false)
 {
 	const SynthCfg &c = m.c;
 	const bool mlx = c.layout == Layout::MlxLm;
@@ -1906,7 +1922,7 @@ void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const
 	sf_vec(ts, root + "norm.weight", m.out_norm);
 	if (!c.tied)
 		sf_mat(ts, mlx ? "language_model.lm_head" : "lm_head", m.lm_head);
-	for (uint32_t l = 0u; l < c.layers; l++)
+	for (uint32_t l = 0u; !mtp_only && l < c.layers; l++)
 		sf_layer(ts, c, m.layers[l], root + "layers." + std::to_string(l) + ".", true);
 	if (c.mtp) {
 		if (mlx) {
@@ -1932,6 +1948,7 @@ void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const
 		mutate(ts);
 	write_safetensors_file(dir / "model.safetensors", ts);
 	write_text(dir / "config.json", json_stringify(cfg_override ? *cfg_override : hf_config_json(c, qk)));
+	write_tiny_tokenizer(dir, c.vocab);
 }
 
 class ScopedSharedBuf {
@@ -2103,11 +2120,12 @@ float max_abs_diff(const float *a, const float *b, size_t n)
 	return d;
 }
 
-bool materialize(const SynthModel &m, QuantKind qk, TempDir &td, const std::string &tag, std::string &path)
+bool materialize(const SynthModel &m, QuantKind qk, TempDir &td, const std::string &tag, std::string &path,
+		 bool mtp_only = false)
 {
 	const fs::path dir = td.path / tag;
 	fs::create_directories(dir);
-	write_mlx_dir(m, dir, qk);
+	write_mlx_dir(m, dir, qk, nullptr, nullptr, mtp_only);
 	path = dir.string();
 	return true;
 }
@@ -2889,6 +2907,579 @@ void test_e2e_kv_cache_types()
 	std::printf("  [PASS] latent KV cache types (F16, Q8_0) under the DSA path and row-width validation\n");
 }
 
+/* ------------------------------------------------------------------------- */
+/* DualGpuEngine Metal+CPU integration: topologies, batching, cache, embeds  */
+/* ------------------------------------------------------------------------- */
+
+const char *device_name(GpuChoice g)
+{
+	return g == GpuChoice::Metal ? "Metal" : g == GpuChoice::Hip ? "HIP" : "CPU";
+}
+
+EngineOptions engine_opts(const std::string &path, ExecMode mode, GpuChoice a = GpuChoice::Cpu, GpuChoice b = GpuChoice::Cpu)
+{
+	EngineOptions o;
+	o.model_path    = path;
+	o.mode          = mode;
+	o.first_gpu     = a;
+	o.second_gpu    = b;
+	o.target_gpu    = a;
+	o.draft_gpu     = b;
+	o.prefill_gpu   = a;
+	o.decode_gpu    = b;
+	o.context_len   = 96u;
+	o.prefill_chunk = 64u;
+	o.max_tokens    = 8u;
+	o.draft_tokens  = 3u;
+	o.temperature   = 0.0f;
+	o.wire_f32      = true;
+	o.dump_logits   = true;
+	return o;
+}
+
+bool engine_run(const EngineOptions &o, const std::vector<int32_t> &prompt, RunStats &st, const std::string &what)
+{
+	DualGpuEngine eng;
+	std::string err;
+	int rc = eng.init(o, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: init returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	rc = eng.generate(prompt, o.max_tokens, st, nullptr, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: generate returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+int run_batched(const EngineOptions &o, const std::vector<std::vector<int32_t>> &prompts, uint32_t max_tokens,
+		std::vector<RunStats> &out, std::string *err)
+{
+	DualGpuEngine eng;
+	int rc = eng.init(o, err);
+	if (rc != 0)
+		return rc;
+	const size_t N = prompts.size();
+	out.assign(N, RunStats{});
+	std::vector<int> rcs(N, -1);
+	std::vector<bool> done(N, false);
+	std::string done_err;
+	for (size_t i = 0u; i < N; i++) {
+		BatchSubmitItem item;
+		item.req.prompt_ids = prompts[i];
+		item.req.max_tokens = max_tokens;
+		item.on_done = [&, i](int r, const RunStats &s, const std::string &e) {
+			rcs[i] = r;
+			out[i] = s;
+			if (r != 0 && done_err.empty())
+				done_err = e;
+			done[i] = true;
+		};
+		rc = eng.submit_batch_request(std::move(item));
+		if (rc != 0)
+			return rc;
+	}
+	std::string step_err;
+	while (eng.step_batch(&step_err, false)) {
+	}
+	for (size_t i = 0u; i < N; i++) {
+		if (!done[i] || rcs[i] != 0) {
+			if (err)
+				*err = !done_err.empty() ? done_err : step_err;
+			return rcs[i] != 0 ? rcs[i] : -EIO;
+		}
+	}
+	return 0;
+}
+
+bool same_generation(const RunStats &got, const RunStats &ref, double tol, const std::string &what)
+{
+	if (got.generated_ids != ref.generated_ids) {
+		std::fprintf(stderr, "[FAIL] %s: greedy tokens differ from the reference\n", what.c_str());
+		g_fails++;
+		return false;
+	}
+	if (ref.last_logits.empty() || got.last_logits.size() != ref.last_logits.size()) {
+		std::fprintf(stderr, "[FAIL] %s: last logits missing (%zu vs %zu values)\n", what.c_str(), got.last_logits.size(),
+			     ref.last_logits.size());
+		g_fails++;
+		return false;
+	}
+	double scale = 1.0, worst = 0.0;
+	for (size_t i = 0u; i < ref.last_logits.size(); i++) {
+		scale = std::max(scale, static_cast<double>(std::fabs(ref.last_logits[i])));
+		worst = std::max(worst, static_cast<double>(std::fabs(got.last_logits[i] - ref.last_logits[i])));
+	}
+	if (!(worst <= tol * scale)) {
+		std::fprintf(stderr, "[FAIL] %s: last logits differ by %.3e (limit %.3e)\n", what.c_str(), worst, tol * scale);
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+/* Verifies the reference greedy chain has a clear margin above FP16/Metal rounding at every generated step. */
+bool greedy_is_decisive(const std::string &path, const std::vector<int32_t> &prompt, const RunStats &ref, double min_margin,
+			const std::string &what)
+{
+	std::vector<int32_t> seq = prompt;
+	seq.insert(seq.end(), ref.generated_ids.begin(), ref.generated_ids.end() - 1);
+	Rig cpu;
+	std::vector<float> lg;
+	if (!make_rig(path, Dev::Cpu, MatmulPath::Scalar, cpu, 96u, 1u) ||
+	    !forward(cpu, 0u, 0u, seq.data(), static_cast<uint32_t>(seq.size()), lg))
+		return false;
+	const uint32_t vocab = cpu.cfg.vocab_size;
+	double worst = 1e300;
+	for (size_t k = 0u; k < ref.generated_ids.size(); k++) {
+		const float *row = lg.data() + (prompt.size() - 1u + k) * vocab;
+		size_t best = 0u;
+		double scale = 1.0, second = -1e300;
+		for (size_t i = 0u; i < vocab; i++) {
+			scale = std::max(scale, static_cast<double>(std::fabs(row[i])));
+			if (row[i] > row[best])
+				best = i;
+		}
+		for (size_t i = 0u; i < vocab; i++)
+			if (i != best)
+				second = std::max(second, static_cast<double>(row[i]));
+		if (static_cast<int32_t>(best) != ref.generated_ids[k]) {
+			std::fprintf(stderr, "[FAIL] %s: generated token %zu is %d, CpuRefBackend greedy is %zu\n", what.c_str(), k,
+				     ref.generated_ids[k], best);
+			g_fails++;
+			return false;
+		}
+		worst = std::min(worst, (static_cast<double>(row[best]) - second) / scale);
+	}
+	if (!(worst > min_margin)) {
+		std::fprintf(stderr, "[FAIL] %s: greedy margin %.2e is too thin for cross-device parity (reseed)\n", what.c_str(), worst);
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+struct EngineModel {
+	SynthModel  m;
+	std::string path;
+	std::string mtp_path;
+};
+
+bool make_engine_model(const SynthCfg &c, uint32_t seed, QuantKind qk, TempDir &td, const std::string &tag, EngineModel &em)
+{
+	em.m = gen_model(c, seed, qk);
+	if (!materialize(em.m, qk, td, tag, em.path))
+		return false;
+	return !c.mtp || materialize(em.m, qk, td, tag + "_mtp", em.mtp_path, /*mtp_only=*/true);
+}
+
+size_t expected_pd_transfer_bytes(const SynthCfg &c, uint32_t prompt_len, KvCacheType kv_k)
+{
+	const size_t kda_b = (static_cast<size_t>(3u) * c.kw() * (c.conv > 1u ? c.conv - 1u : 0u) +
+			      static_cast<size_t>(c.kh) * c.kd * c.kd) *
+			     sizeof(float);
+	const size_t dsa_b = static_cast<size_t>(prompt_len) *
+			     (kv_row_bytes(kv_k, c.row()) + 2u * static_cast<size_t>(c.id) * sizeof(float));
+	size_t total = 0u;
+	for (uint32_t l = 0u; l < c.layers; l++)
+		total += c.is_dsa(l) ? dsa_b : kda_b;
+	return total;
+}
+
+void test_engine_metal_cpu_topologies()
+{
+	TempDir td("engine_topo");
+	struct Variant {
+		const char *name;
+		SynthCfg    cfg;
+		QuantKind   qk;
+		uint32_t    seed;
+	};
+	std::vector<Variant> variants;
+	{
+		SynthCfg c    = sparse_cfg(2u, 8u);
+		c.first_dense = 1u;
+		variants.push_back({"original F32: KDA+DSA, mHC x4, sparse DSA, MTP", c, QuantKind::None, 7210u});
+	}
+	{
+		SynthCfg c    = sparse_cfg(2u, 8u);
+		c.vocab       = 6u; /* small vocab exercises both accepted and rejected MTP drafts */
+		c.first_dense = 1u;
+		variants.push_back({"original F32: 6-token vocab (accepted + rejected MTP drafts)", c, QuantKind::None, 7211u});
+	}
+	{
+		SynthCfg c      = sparse_cfg(4u, 8u);
+		c.layout        = Layout::MlxLm;
+		c.presplit_kv_b = true;
+		c.first_dense   = 1u;
+		variants.push_back({"mlx-lm 4-bit: pre-split kv_b, KDA+DSA, mHC x4, MTP", c, QuantKind::Mlx4, 7212u});
+	}
+
+	constexpr uint32_t kPrompt = 22u;
+	constexpr double   kTol    = 8e-3;
+	uint64_t mtp_drafted = 0u, mtp_accepted = 0u;
+
+	for (size_t vi = 0u; vi < variants.size(); vi++) {
+		const Variant &V      = variants[vi];
+		const std::string tag = V.name;
+		EngineModel em;
+		if (!make_engine_model(V.cfg, V.seed, V.qk, td, "v" + std::to_string(vi), em))
+			return;
+		const std::vector<int32_t> prompt = rand_tokens(720u + static_cast<uint32_t>(vi), kPrompt, V.cfg.vocab);
+
+		RunStats ref;
+		if (!engine_run(engine_opts(em.path, ExecMode::SingleCpu), prompt, ref, tag + " / single-cpu") ||
+		    !greedy_is_decisive(em.path, prompt, ref, 1.5e-2, tag + " / single-cpu"))
+			return;
+
+		/* SingleMetal */
+		{
+			RunStats st;
+			const EngineOptions o = engine_opts(em.path, ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal);
+			if (!engine_run(o, prompt, st, tag + " / single-metal") ||
+			    !same_generation(st, ref, kTol, tag + " / single-metal"))
+				return;
+		}
+
+		/* LayerSplit: Metal->CPU, CPU->Metal (auto cut), Metal->Metal (FP16 wire), Metal->CPU (chunked overlap) */
+		{
+			struct LsCase { GpuChoice a, b; uint32_t split; bool f32; uint32_t chunk; };
+			const LsCase cases[] = {
+				{GpuChoice::Metal, GpuChoice::Cpu, 2u, true, 64u},
+				{GpuChoice::Cpu, GpuChoice::Metal, 0u, true, 64u},
+				{GpuChoice::Metal, GpuChoice::Metal, 2u, false, 64u},
+				{GpuChoice::Metal, GpuChoice::Cpu, 2u, true, 7u},
+			};
+			for (const LsCase &k : cases) {
+				EngineOptions o = engine_opts(em.path, ExecMode::LayerSplit, k.a, k.b);
+				o.split_layer   = k.split;
+				o.wire_f32      = k.f32;
+				o.prefill_chunk = k.chunk;
+				const std::string what = tag + " / layer-split " + device_name(k.a) + "->" + device_name(k.b) +
+							 (k.f32 ? "" : " (FP16 wire)") + (k.chunk != 64u ? " (chunked)" : "");
+				RunStats st;
+				if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, k.f32 ? kTol : 1.5e-2, what))
+					return;
+				CHECK(st.handoff_count > 0u, "layer-split hands the 4x mHC residual across devices");
+			}
+		}
+
+		/* ExpertSplit: Metal+CPU, CPU+Metal (auto ratio), Metal+Metal (FP16 wire) */
+		{
+			struct EsCase { GpuChoice a, b; float ratio; bool f32; };
+			const EsCase cases[] = {
+				{GpuChoice::Metal, GpuChoice::Cpu, 0.375f, true},
+				{GpuChoice::Cpu, GpuChoice::Metal, 0.0f, true},
+				{GpuChoice::Metal, GpuChoice::Metal, 0.375f, false},
+			};
+			for (const EsCase &k : cases) {
+				EngineOptions o = engine_opts(em.path, ExecMode::ExpertSplit, k.a, k.b);
+				o.expert_ratio  = k.ratio;
+				o.wire_f32      = k.f32;
+				const std::string what = tag + " / expert-split " + device_name(k.a) + "+" + device_name(k.b) +
+							 (k.f32 ? "" : " (FP16 wire)");
+				RunStats st;
+				if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, k.f32 ? kTol : 1.5e-2, what))
+					return;
+				CHECK(st.expert_split_count == 3u, "3 of the 8 routed experts live on the worker");
+				CHECK(st.expert_split_active_layers > 0u, "the worker serves routed experts");
+				if (V.cfg.first_dense > 0u)
+					CHECK(st.expert_split_skip_layers > 0u, "the leading dense layer runs locally");
+			}
+		}
+
+		/* PrefillDecode: Metal->CPU (overlapped) and CPU->Metal (chunked) */
+		{
+			struct PdCase { GpuChoice a, b; uint32_t chunk; };
+			const PdCase cases[] = {
+				{GpuChoice::Metal, GpuChoice::Cpu, 64u},
+				{GpuChoice::Cpu, GpuChoice::Metal, 6u},
+			};
+			for (const PdCase &k : cases) {
+				EngineOptions o = engine_opts(em.path, ExecMode::PrefillDecode, k.a, k.b);
+				o.prefill_chunk = k.chunk;
+				const std::string what = tag + " / prefill-decode " + device_name(k.a) + "->" + device_name(k.b) +
+							 (k.chunk != 64u ? " (chunked)" : "");
+				RunStats st;
+				if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, kTol, what))
+					return;
+				CHECK(st.state_transfer_bytes == expected_pd_transfer_bytes(V.cfg, kPrompt, KvCacheType::F16),
+				      "prefill-decode streams KDA recurrent state and DSA latent+indexer rows without V");
+			}
+		}
+
+		/* Native MTP: Metal target + CPU drafter, CPU target + Metal standalone drafter, Metal+Metal chunked */
+		if (V.cfg.mtp) {
+			struct MtpCase { GpuChoice target, draft; bool standalone; uint32_t chunk; };
+			const MtpCase mtp_cases[] = {
+				{GpuChoice::Metal, GpuChoice::Cpu, false, 64u},
+				{GpuChoice::Cpu, GpuChoice::Metal, true, 64u},
+				{GpuChoice::Metal, GpuChoice::Metal, false, 7u},
+			};
+			for (const MtpCase &k : mtp_cases) {
+				EngineOptions o = engine_opts(em.path, ExecMode::Speculative, k.target, k.draft);
+				o.draft_mode    = DraftMode::Mtp;
+				o.prefill_chunk = k.chunk;
+				if (k.standalone)
+					o.mtp_model_path = em.mtp_path;
+				const std::string what = tag + " / native MTP " + device_name(k.target) + " target, " +
+							 device_name(k.draft) + " drafter" +
+							 (k.standalone ? " (standalone)" : "") +
+							 (k.chunk != 64u ? " (chunked)" : "");
+				RunStats st;
+				if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, kTol, what))
+					return;
+				CHECK(st.spec_zero_replay, "Glm5Next KDA+DSA target speculates zero-replay via KDA history ring");
+				CHECK(st.spec_rounds > 0u && st.spec_drafted > 0u, "the MTP block drafted tokens");
+				mtp_drafted += st.spec_drafted;
+				mtp_accepted += st.spec_accepted;
+			}
+		}
+	}
+	if (!(mtp_accepted > 0u && mtp_accepted < mtp_drafted)) {
+		std::fprintf(stderr,
+			     "[FAIL] Glm5Next Metal MTP runs must both accept and reject drafts, got %llu of %llu\n",
+			     static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+		g_fails++;
+		return;
+	}
+	std::printf("  [PASS] DualGpuEngine Glm5Next Metal+CPU: single-metal / layer-split / expert-split / prefill-decode / "
+		    "zero-replay MTP == single-cpu (%zu checkpoints; MTP accepted %llu of %llu drafts)\n",
+		    variants.size(), static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+}
+
+void test_engine_metal_cpu_batched_slots()
+{
+	TempDir td("engine_batch");
+	SynthCfg c    = sparse_cfg(2u, 8u);
+	c.vocab       = 12u;
+	c.first_dense = 1u;
+	EngineModel em;
+	if (!make_engine_model(c, 7321u, QuantKind::None, td, "m", em))
+		return;
+	const uint32_t lens[4] = {6u, 21u, 3u, 35u};
+	std::vector<std::vector<int32_t>> prompts;
+	for (uint32_t i = 0u; i < 4u; i++)
+		prompts.push_back(rand_tokens(730u + i, lens[i], c.vocab));
+	constexpr uint32_t kTokens = 6u;
+
+	EngineOptions one = engine_opts(em.path, ExecMode::SingleCpu);
+	one.max_tokens    = kTokens;
+	one.prefill_chunk = 4u;
+	std::vector<RunStats> ref(prompts.size());
+	for (size_t i = 0u; i < prompts.size(); i++)
+		if (!engine_run(one, prompts[i], ref[i], "single-slot reference " + std::to_string(i)) ||
+		    !greedy_is_decisive(em.path, prompts[i], ref[i], 1.5e-2, "single-slot reference " + std::to_string(i)))
+			return;
+
+	struct Case { const char *name; ExecMode mode; GpuChoice a, b; };
+	const Case cases[] = {
+		{"single-metal", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal},
+		{"layer-split metal->cpu", ExecMode::LayerSplit, GpuChoice::Metal, GpuChoice::Cpu},
+		{"expert-split metal+cpu", ExecMode::ExpertSplit, GpuChoice::Metal, GpuChoice::Cpu},
+		{"native MTP metal target", ExecMode::Speculative, GpuChoice::Metal, GpuChoice::Cpu},
+	};
+	for (const Case &k : cases) {
+		EngineOptions o  = engine_opts(em.path, k.mode, k.a, k.b);
+		o.max_tokens     = kTokens;
+		o.prefill_chunk  = 4u;
+		o.max_batch_size = 4u;
+		o.split_layer    = 2u;
+		o.expert_ratio   = 0.375f;
+		o.draft_mode     = DraftMode::Mtp;
+		std::vector<RunStats> st;
+		std::string err;
+		const int rc = run_batched(o, prompts, kTokens, st, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "[FAIL] batched %s: engine returned %d (%s)\n", k.name, rc, err.c_str());
+			g_fails++;
+			return;
+		}
+		for (size_t i = 0u; i < prompts.size(); i++)
+			if (!same_generation(st[i], ref[i], 8e-3, std::string("batched ") + k.name + " slot " + std::to_string(i)))
+				return;
+	}
+	std::printf("  [PASS] DualGpuEngine Glm5Next batched decode over 4 slots on Metal topologies == single-slot CpuRefBackend\n");
+}
+
+void test_engine_metal_cpu_prefix_cache()
+{
+	TempDir td("engine_prefix");
+	SynthCfg c    = sparse_cfg(2u, 8u);
+	c.vocab       = 12u;
+	c.first_dense = 1u;
+	EngineModel em;
+	if (!make_engine_model(c, 7420u, QuantKind::None, td, "m", em))
+		return;
+	const std::vector<int32_t> a = rand_tokens(740u, 22u, c.vocab);
+
+	struct CacheCase { const char *name; ExecMode mode; GpuChoice a, b; };
+	const CacheCase cases[] = {
+		{"single-metal", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal},
+		{"layer-split metal->cpu", ExecMode::LayerSplit, GpuChoice::Metal, GpuChoice::Cpu},
+		{"native MTP metal+cpu", ExecMode::Speculative, GpuChoice::Metal, GpuChoice::Cpu},
+	};
+	for (const CacheCase &k : cases) {
+		EngineOptions o      = engine_opts(em.path, k.mode, k.a, k.b);
+		o.max_tokens         = 7u;
+		o.split_layer        = 2u;
+		o.draft_mode         = DraftMode::Mtp;
+		o.prefix_cache_slots = 4u;
+		o.prefix_cache_mb    = 64u;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, (std::string(k.name) + " prefix-cache init").c_str());
+		RunStats sa;
+		CHECK(eng.generate(a, o.max_tokens, sa, nullptr, &err) == 0, (std::string(k.name) + " generate A").c_str());
+		CHECK(eng.prefix_cache_stats().entries >= 1u, "finished Metal request stored a Glm5Next snapshot");
+
+		std::vector<int32_t> b = a;
+		b.insert(b.end(), sa.generated_ids.begin(), sa.generated_ids.end());
+		const std::vector<int32_t> tail = rand_tokens(741u, 5u, c.vocab);
+		b.insert(b.end(), tail.begin(), tail.end());
+
+		RunStats sb;
+		CHECK(eng.generate(b, 6u, sb, nullptr, &err) == 0, (std::string(k.name) + " generate B").c_str());
+		CHECK(sb.prefix_cache_hit && sb.cached_prompt_tokens == a.size() + sa.generated_ids.size() - 1u,
+		      "Metal B restored KDA + DSA (+ MTP boundary hidden) from host PrefixCache");
+
+		EngineOptions cold = engine_opts(em.path, ExecMode::SingleCpu);
+		cold.max_tokens    = 6u;
+		RunStats ref_b;
+		if (!engine_run(cold, b, ref_b, std::string(k.name) + " cold B") ||
+		    !greedy_is_decisive(em.path, b, ref_b, 1.5e-2, std::string(k.name) + " cold B") ||
+		    !same_generation(sb, ref_b, 8e-3, std::string(k.name) + " restored B == cold B"))
+			return;
+	}
+
+	/* Pure-DSA Glm5Next on SingleMetal with PrefixCache OFF must not CoW-skip per-slot indexer prefill. */
+	{
+		SynthCfg dsa_only  = sparse_cfg(2u, 8u);
+		dsa_only.dsa_layer = {1u, 1u, 1u, 1u};
+		dsa_only.mtp       = false;
+		std::string dpath;
+		if (!materialize(gen_model(dsa_only, 7412u, QuantKind::None), QuantKind::None, td, "pure_dsa", dpath))
+			return;
+		const std::vector<int32_t> pa = rand_tokens(742u, 38u, dsa_only.vocab);
+		std::vector<int32_t> pb(pa.begin(), pa.begin() + 33u);
+		const std::vector<int32_t> tail = rand_tokens(743u, 5u, dsa_only.vocab);
+		pb.insert(pb.end(), tail.begin(), tail.end());
+
+		EngineOptions cold = engine_opts(dpath, ExecMode::SingleCpu);
+		cold.max_tokens    = 6u;
+		RunStats ref_b;
+		if (!engine_run(cold, pb, ref_b, "pure-DSA cold B") ||
+		    !greedy_is_decisive(dpath, pb, ref_b, 1.5e-2, "pure-DSA cold B"))
+			return;
+
+		EngineOptions o = engine_opts(dpath, ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal);
+		o.max_tokens    = 6u;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, "pure-DSA single-metal init");
+		RunStats sa, sb;
+		CHECK(eng.generate(pa, o.max_tokens, sa, nullptr, &err) == 0, "pure-DSA single-metal A");
+		CHECK(eng.generate(pb, o.max_tokens, sb, nullptr, &err) == 0, "pure-DSA single-metal B");
+		CHECK(!sb.prefix_cache_hit, "pure-DSA Metal without PrefixCache does not KV-only CoW-skip indexer rows");
+		if (!same_generation(sb, ref_b, 8e-3, "pure-DSA single-metal B == cold CPU"))
+			return;
+	}
+	std::printf("  [PASS] DualGpuEngine Glm5Next Metal PrefixCache (single-metal / layer-split / MTP) and pure-DSA safety\n");
+}
+
+bool embeddings_close_to_cpu(const EngineOptions &o, const std::vector<int32_t> &prompt,
+			     const std::vector<std::vector<float>> &ref, double tol, const std::string &what)
+{
+	static const struct {
+		EmbedPoolMode pool;
+		bool          l2;
+		const char   *name;
+	} kPools[] = {{EmbedPoolMode::Mean, false, "mean"},
+		      {EmbedPoolMode::LastToken, false, "last token"},
+		      {EmbedPoolMode::Mean, true, "mean, unit length"}};
+	DualGpuEngine eng;
+	std::string err;
+	int rc = eng.init(o, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: init returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	for (size_t k = 0u; k < 3u; k++) {
+		std::vector<float> got;
+		rc = eng.embed_sequence(prompt, kPools[k].pool, kPools[k].l2, got, &err);
+		if (rc != 0 || got.size() != ref[k].size()) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding: returned %d with %zu values (%s)\n", what.c_str(),
+				     kPools[k].name, rc, got.size(), err.c_str());
+			g_fails++;
+			return false;
+		}
+		double scale = 1.0, worst = 0.0;
+		for (size_t j = 0u; j < got.size(); j++) {
+			scale = std::max(scale, static_cast<double>(std::fabs(ref[k][j])));
+			worst = std::max(worst, static_cast<double>(std::fabs(got[j] - ref[k][j])));
+		}
+		if (!(worst <= tol * scale)) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding differs from CPU engine by %.3e (limit %.3e)\n", what.c_str(),
+				     kPools[k].name, worst, tol * scale);
+			g_fails++;
+			return false;
+		}
+	}
+	return true;
+}
+
+void test_engine_metal_cpu_embeddings()
+{
+	TempDir td("engine_embed");
+	SynthCfg c    = sparse_cfg(2u, 8u);
+	c.first_dense = 1u;
+	EngineModel em;
+	if (!make_engine_model(c, 7610u, QuantKind::None, td, "m", em))
+		return;
+	const std::vector<int32_t> prompt = rand_tokens(760u, 22u, c.vocab);
+
+	std::vector<std::vector<float>> ref(3u);
+	{
+		DualGpuEngine eng;
+		std::string err;
+		const EngineOptions cpu = engine_opts(em.path, ExecMode::SingleCpu);
+		if (eng.init(cpu, &err) != 0 ||
+		    eng.embed_sequence(prompt, EmbedPoolMode::Mean, false, ref[0], &err) != 0 ||
+		    eng.embed_sequence(prompt, EmbedPoolMode::LastToken, false, ref[1], &err) != 0 ||
+		    eng.embed_sequence(prompt, EmbedPoolMode::Mean, true, ref[2], &err) != 0) {
+			std::fprintf(stderr, "[FAIL] CPU reference embeddings: %s\n", err.c_str());
+			g_fails++;
+			return;
+		}
+	}
+
+	struct Case { const char *name; ExecMode mode; GpuChoice a, b; uint32_t split; uint32_t chunk; };
+	const Case cases[] = {
+		{"single-metal", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal, 2u, 64u},
+		{"single-metal, chunked prefill", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Metal, 2u, 6u},
+		{"layer-split metal->cpu", ExecMode::LayerSplit, GpuChoice::Metal, GpuChoice::Cpu, 2u, 64u},
+		{"layer-split cpu->metal (auto cut), chunked prefill", ExecMode::LayerSplit, GpuChoice::Cpu, GpuChoice::Metal, 0u, 6u},
+		{"expert-split metal+cpu", ExecMode::ExpertSplit, GpuChoice::Metal, GpuChoice::Cpu, 2u, 64u},
+		{"prefill-decode metal->cpu", ExecMode::PrefillDecode, GpuChoice::Metal, GpuChoice::Cpu, 2u, 64u},
+		{"native MTP metal target", ExecMode::Speculative, GpuChoice::Metal, GpuChoice::Cpu, 2u, 64u},
+	};
+	for (const Case &k : cases) {
+		EngineOptions o = engine_opts(em.path, k.mode, k.a, k.b);
+		o.split_layer   = k.split;
+		o.prefill_chunk = k.chunk;
+		o.expert_ratio  = 0.375f;
+		o.draft_mode    = DraftMode::Mtp;
+		if (!embeddings_close_to_cpu(o, prompt, ref, 8e-3, k.name))
+			return;
+	}
+	std::printf("  [PASS] DualGpuEngine Glm5Next embeddings: Metal topologies pool the CPU engine's final hidden states\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2924,6 +3515,10 @@ int main()
 		test_e2e_embedded_and_standalone_mtp();
 		test_e2e_mtp_hidden_export_windows();
 		test_e2e_kv_cache_types();
+		test_engine_metal_cpu_topologies();
+		test_engine_metal_cpu_batched_slots();
+		test_engine_metal_cpu_prefix_cache();
+		test_engine_metal_cpu_embeddings();
 	}
 	if (g_fails != 0) {
 		std::fprintf(stderr, "=== test_engine_glm5_metal: %d FAILED ===\n", g_fails);

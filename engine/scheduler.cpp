@@ -8,6 +8,7 @@
  */
 
 #include "scheduler.h"
+#include "glm5_model.h"
 #include "mla_model.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
@@ -63,6 +64,24 @@ bool has_full_attention_layers(const ModelConfig &cfg)
 	return false;
 }
 
+bool has_kda_layers(const ModelConfig &cfg)
+{
+	for (uint32_t l = 0; l < cfg.n_layers; l++) {
+		if (cfg.layer_kind(l) == LayerKind::KdaLinearAttention)
+			return true;
+	}
+	return false;
+}
+
+bool has_dsa_layers(const ModelConfig &cfg)
+{
+	for (uint32_t l = 0; l < cfg.n_layers; l++) {
+		if (cfg.layer_kind(l) == LayerKind::DsaMla)
+			return true;
+	}
+	return false;
+}
+
 std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
 {
 	const uint32_t n_layers = cfg.n_layers;
@@ -85,18 +104,20 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelC
 		per_layer[static_cast<size_t>(l)] += tv.total_nbytes();
 	});
 
-	if (cfg.is_deepseek_mla()) {
+	if (cfg.uses_mla()) {
 		/*
 		 * The R9700 keeps each MLA layer's kv_b as one dense FP32 matrix [n_heads * (nope + v)][kv_lora_rank]
 		 * (the absorbed W_UK / W_UV and the decompression matrix), dequantized once from whatever the
 		 * checkpoint ships. It replaces the stored kv_b, or the split per-head k_b / v_b, in the layer's
-		 * footprint.
+		 * footprint (KDA layers of Glm5Next have no kv_b).
 		 */
 		const MlaParams &mp = cfg.mla;
 		const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
 				       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
 				       mp.kv_lora_rank * sizeof(float);
 		for (uint32_t l = 0u; l < n_layers; l++) {
+			if (!layer_kind_has_kv(cfg.layer_kind(l)))
+				continue;
 			const std::string pfx = "blk." + std::to_string(l) + ".";
 			uint64_t stored = 0u;
 			if (const TensorView *kvb = store.find_tensor(pfx + "attn_kv_b.weight")) {
@@ -182,7 +203,7 @@ uint32_t effective_batch_slots(const EngineOptions &opts)
  */
 uint32_t kv_cache_row_elems(const ModelConfig &cfg)
 {
-	return cfg.is_deepseek_mla() ? static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla)) : cfg.head_dim;
+	return cfg.uses_mla() ? static_cast<uint32_t>(mla_compressed_kv_row_elems(cfg.mla)) : cfg.head_dim;
 }
 
 /*
@@ -191,7 +212,7 @@ uint32_t kv_cache_row_elems(const ModelConfig &cfg)
  */
 uint64_t kv_pool_token_bytes(const ModelConfig &cfg, const EngineOptions &opts)
 {
-	if (cfg.is_deepseek_mla())
+	if (cfg.uses_mla())
 		return kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg));
 	return static_cast<uint64_t>(cfg.n_kv_heads) *
 	       (kv_row_bytes(opts.kv_type_k, cfg.head_dim) + kv_row_bytes(opts.kv_type_v, cfg.head_dim));
@@ -200,7 +221,7 @@ uint64_t kv_pool_token_bytes(const ModelConfig &cfg, const EngineOptions &opts)
 /* The requested K / V cache types can store the model's cached rows (MLA caches K only). */
 bool kv_types_fit_model(const ModelConfig &cfg, const EngineOptions &opts)
 {
-	if (cfg.is_deepseek_mla())
+	if (cfg.uses_mla())
 		return kv_type_valid_for_head_dim(opts.kv_type_k, kv_cache_row_elems(cfg));
 	return kv_type_valid_for_head_dim(opts.kv_type_k, cfg.head_dim) &&
 	       kv_type_valid_for_head_dim(opts.kv_type_v, cfg.head_dim);
@@ -245,7 +266,8 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 		       slots * visits * conv_bytes;
 	}
 
-	if (cfg.layer_kind(layer) == LayerKind::FullAttention) {
+	const LayerKind kind = cfg.layer_kind(layer);
+	if (layer_kind_has_kv(kind)) {
 		if (include_paged_kv) {
 			/* Paged + quantized K + V block pool (MLA: one compressed latent row per token, K plane only) */
 			uint64_t num_blocks = KvBlockPool::default_pool_blocks(
@@ -264,6 +286,19 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
 			qsa_bytes += max_blk * cfg.indexer_head_dim * sizeof(float);
 			bytes += slots * qsa_bytes;
 		}
+		if (kind == LayerKind::DsaMla && cfg.glm5.dsa.head_dim > 0u) {
+			/* Per-slot DSA indexer [key | pool gate] rows + pooled block keys (FP32) */
+			const DsaIndexerParams &dp = cfg.glm5.dsa;
+			uint64_t dsa_bytes = seq * 2ull * dp.head_dim * sizeof(float);
+			if (dp.kpool > 0u)
+				dsa_bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
+			bytes += slots * dsa_bytes;
+		}
+	} else if (kind == LayerKind::KdaLinearAttention) {
+		/* KDA conv + delta-rule S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
+		const uint64_t conv_bytes = static_cast<uint64_t>(cfg.glm5.kda.conv_state_elems()) * sizeof(float);
+		const uint64_t s_bytes    = static_cast<uint64_t>(cfg.glm5.kda.delta_state_elems()) * sizeof(float);
+		bytes += (slots + 1ull + static_cast<uint64_t>(hist_slots)) * (conv_bytes + s_bytes);
 	} else {
 		/* DeltaNet conv + S state: live (n_slots x) + slot-0 snapshot (1x) + slot-0 history ring */
 		const uint64_t conv_hist = (cfg.ssm_conv_kernel > 1u)
@@ -296,17 +331,19 @@ uint64_t estimate_layer_state_vram_bytes(const ModelConfig &cfg,
  */
 uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, const EngineOptions &opts, uint64_t cap)
 {
-	/* Tokens one absorbed launch covers: a decode batch, or a call below the decompressed-prefill threshold. */
+	/* Tokens one absorbed launch covers: a decode batch, a short call, or one GLM-5.3 sparse DSA group. */
 	constexpr uint64_t kAbsMaxItems     = std::max<uint64_t>(kMlaDecompressMinTokens - 1u, kMaxBatchSlots);
+	constexpr uint64_t kGlm5SparseItems = 64ull;        /* HipBackend::kGlm5SparseItems */
 	constexpr uint64_t kPrefillScratch  = 192ull << 20; /* HipBackend::kMlaPrefillScratchBytes */
 	constexpr uint64_t kSplitKTargetWg  = 128ull;       /* HipBackend::kHipSplitKTargetWg */
 	constexpr uint64_t kMaxSplitK       = 32ull;
 
-	const MlaParams &mp = cfg.mla;
-	const uint64_t H   = cfg.n_heads;
-	const uint64_t dq  = mp.qk_head_dim();
-	const uint64_t dv  = mp.v_head_dim;
-	const uint64_t kvl = mp.kv_lora_rank;
+	const MlaParams &mp   = cfg.mla;
+	const uint64_t H      = cfg.n_heads;
+	const uint64_t dq     = mp.qk_head_dim();
+	const uint64_t dv     = mp.v_head_dim;
+	const uint64_t kvl    = mp.kv_lora_rank;
+	const uint64_t abs_it = cfg.is_glm5() ? std::max(kAbsMaxItems, kGlm5SparseItems) : kAbsMaxItems;
 	/* Largest Split-K count a decode launch can pick: none once one item fills the grid. */
 	const uint64_t splits = (H == 0u || H >= kSplitKTargetWg)
 					? 1ull
@@ -314,8 +351,8 @@ uint64_t estimate_mla_attention_scratch_bytes(const ModelConfig &cfg, const Engi
 
 	uint64_t floats = cap * H * (dq + dv);                       /* q, per-head attention output */
 	floats += cap * mp.kv_row_elems();                           /* raw kv_a projection */
-	floats += 2ull * kAbsMaxItems * H * kvl;                     /* absorbed queries, latent outputs */
-	floats += kAbsMaxItems * H * splits * (kvl + 2ull);          /* Split-K partials: row + (m, l) */
+	floats += 2ull * abs_it * H * kvl;                           /* absorbed queries, latent outputs */
+	floats += abs_it * H * splits * (kvl + 2ull);                /* Split-K partials: row + (m, l) */
 	if (mp.q_lora_rank > 0u)
 		floats += 2ull * cap * mp.q_lora_rank;               /* q_a and its RMS-normed copy */
 	uint64_t bytes = floats * sizeof(float);
@@ -345,11 +382,15 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 			bytes += cap * (2ull * d_sh + d) * sizeof(float);
 		}
 
-		/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
-		 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
-		constexpr uint32_t kGroupedMoeMaxExperts = 512u;
-		constexpr uint32_t kGroupedMoeTileRows   = 64u;
-		if (opts.matmul_path != MatmulPath::Scalar) {
+		if (cfg.swiglu_limit > 0.0f) {
+			/* Clamped-SwiGLU experts run one expert at a time (HipBackend::moe_limit_scratch_wanted). */
+			bytes += cap * (d + 3ull * cfg.d_ff_expert) * sizeof(float);
+			bytes += cap * top_k * (sizeof(uint32_t) + sizeof(float));
+		} else if (opts.matmul_path != MatmulPath::Scalar) {
+			/* Token-grouped MoE prefill scratch: sorted activations + index maps, the worst-case
+			 * tile map, and per-expert counts/offsets (backends only group up to this many experts). */
+			constexpr uint32_t kGroupedMoeMaxExperts = 512u;
+			constexpr uint32_t kGroupedMoeTileRows   = 64u;
 			const uint32_t n_local = std::min(cfg.n_experts, kGroupedMoeMaxExperts);
 			const uint32_t cap32   = static_cast<uint32_t>(std::min<uint64_t>(cap, 0xFFFFFFFFull));
 			bytes += cap * top_k * (4ull * d + 8ull);
@@ -364,8 +405,9 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 		/* token_ids, hidden, optional h_nextn */
 		bytes += cap * (sizeof(int32_t) + 2ull * res_d * sizeof(float));
 
-		if (cfg.is_deepseek_mla()) {
-			bytes += estimate_mla_attention_scratch_bytes(cfg, opts, cap);
+		if (cfg.uses_mla()) {
+			if (has_dsa_layers(cfg) || has_full_attention_layers(cfg) || cfg.has_mtp())
+				bytes += estimate_mla_attention_scratch_bytes(cfg, opts, cap);
 		} else {
 			const uint64_t q_dim = static_cast<uint64_t>(cfg.n_heads) * cfg.head_dim;
 			const uint64_t kv_dim = static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim;
@@ -391,12 +433,42 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 								      cfg.ssm_key_dim, cfg.ssm_val_dim);
 			}
 		}
+		if (has_kda_layers(cfg)) {
+			constexpr uint64_t kKdaSubBatch = 512ull; /* HipBackend::kKdaSubBatch */
+			const KdaParams &kp = cfg.glm5.kda;
+			const uint64_t W    = kp.width();
+			const uint64_t H    = kp.num_heads;
+			const uint64_t hd   = kp.head_dim;
+			const uint64_t rows = (std::min<uint64_t>(cap, kKdaSubBatch) / kKdaChunkSize) * kKdaChunkSize;
+			const uint64_t chunks = rows / kKdaChunkSize;
+			const uint64_t kda_floats = 9ull * rows * W + rows * (H + hd) +
+						    4ull * H * rows * hd + H * rows * kKdaChunkSize +
+						    H * chunks * hd;
+			bytes += kda_floats * sizeof(float);
+		}
+		if (has_dsa_layers(cfg) && cfg.glm5.dsa.head_dim > 0u && cfg.glm5.dsa.kpool > 0u) {
+			constexpr uint64_t kGlm5SparseItems = 64ull; /* HipBackend::kGlm5SparseItems */
+			const DsaIndexerParams &dp = cfg.glm5.dsa;
+			const uint64_t id      = dp.head_dim;
+			const uint64_t ih      = dp.n_heads;
+			const uint64_t keep    = std::max<uint64_t>(1ull, dp.topk / dp.kpool);
+			const uint64_t max_blk = std::max<uint64_t>(16ull, static_cast<uint64_t>(ctx_len) / dp.kpool + 2ull);
+			bytes += (cap * (2ull * id + ih) + kGlm5SparseItems * (ih * id + max_blk)) * sizeof(float);
+			bytes += kGlm5SparseItems * (keep + 1ull) * sizeof(uint32_t);
+		}
 		/* Dense FFN scratch: every layer of a dense model, the leading dense layers of a DeepSeek-style MoE. */
 		if ((!cfg.is_moe() || cfg.first_k_dense_replace > 0u) && cfg.d_ff > 0u)
 			bytes += 2ull * cap * cfg.d_ff * sizeof(float);
 		if (cfg.has_mhc()) {
-			const uint64_t lr = std::max<uint32_t>(1u, cfg.hc_low_rank);
-			bytes += cap * (res_d + 2ull * lr + 3ull * cfg.hc_mult) * sizeof(float);
+			if (cfg.is_glm5()) {
+				const uint64_t hc = cfg.hc_mult;
+				const uint64_t rows = (2ull + hc) * hc;
+				bytes += cap * (static_cast<uint64_t>(glm5_mhc_inject_width(cfg.hc_mult)) +
+						rows + 1ull) * sizeof(float);
+			} else {
+				const uint64_t lr = std::max<uint32_t>(1u, cfg.hc_low_rank);
+				bytes += cap * (res_d + 2ull * lr + 3ull * cfg.hc_mult) * sizeof(float);
+			}
 		}
 		if (cfg.indexer_n_heads > 0u && cfg.indexer_head_dim > 0u && cfg.indexer_kpool > 0u) {
 			const uint64_t max_blk = static_cast<uint64_t>(ctx_len) / cfg.indexer_kpool + 2ull;
@@ -457,7 +529,7 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 				/* Every visit of a table-addressed layer holds a K / V array over the pool's blocks. */
 				if (!inkling2_layer_uses_ring(cfg.inkling2, l))
 					n_hip_full += inkling2_layer_visits(cfg.inkling2, l);
-			} else if (cfg.layer_kind(l) == LayerKind::FullAttention) {
+			} else if (layer_kind_has_kv(cfg.layer_kind(l))) {
 				n_hip_full++;
 			}
 		}
@@ -531,7 +603,7 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 	size_t stride = CINDER_METAL_PAGE_SIZE;
 
 	for (uint32_t l = 0; l < cfg.n_layers; l++) {
-		if (cfg.layer_kind(l) == LayerKind::LinearAttention) {
+		if (layer_kind_is_recurrent(cfg.layer_kind(l))) {
 			stride = std::max(stride, backend->layer_state_bytes(l, 1u));
 		} else {
 			size_t full_bytes = backend->layer_state_bytes(l, context_len);
@@ -1037,7 +1109,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 	opts_.max_batch_size = effective_slots_;
 
 	if (!kv_types_fit_model(cfg_, opts_)) {
-		set_err(err, cfg_.is_deepseek_mla()
+		set_err(err, cfg_.uses_mla()
 				     ? "quantized KV cache (q8_0/q4_0) requires the compressed MLA row "
 				       "(kv_lora_rank + qk_rope_head_dim) to be a multiple of 32 elements"
 				     : "quantized KV cache (q8_0/q4_0) requires head_dim % 32 == 0");
@@ -1316,8 +1388,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 					return -EINVAL;
 				}
 				if (draft_cfg_.d_model != cfg_.d_model ||
-				    draft_cfg_.residual_dim() != cfg_.residual_dim()) {
-					set_err(err, "MTP and target models must share the same d_model and residual_dim");
+				    draft_cfg_.mtp_hidden_dim() != cfg_.mtp_hidden_dim()) {
+					set_err(err, "MTP and target models must share the same d_model and MTP hidden width");
 					shutdown();
 					return -EINVAL;
 				}
@@ -1372,7 +1444,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			/* Keep MTP shared hidden-state slab inside a single 64 MiB Cinder DART slab. */
 			constexpr size_t kMaxDartSlab = 64u * 1024u * 1024u;
 			const size_t elem_bytes = opts_.wire_f32 ? sizeof(float) : sizeof(uint16_t);
-			const size_t per_row_bytes = static_cast<size_t>(cfg_.residual_dim()) * elem_bytes;
+			const size_t per_row_bytes = static_cast<size_t>(cfg_.mtp_hidden_dim()) * elem_bytes;
 			if (per_row_bytes > 0u && kMaxDartSlab > CINDER_METAL_PAGE_SIZE) {
 				const size_t max_rows =
 					(kMaxDartSlab - CINDER_METAL_PAGE_SIZE) / per_row_bytes;
