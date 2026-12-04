@@ -74,6 +74,8 @@ void print_scope_usage()
 
 std::string scope_state_dir()
 {
+	if (const char *env = std::getenv("CINDER_SCOPE_DIR"); env && env[0] != '\0')
+		return std::string(env);
 	const char *home = std::getenv("HOME");
 	std::string base = (home && home[0] != '\0') ? std::string(home) : "/tmp";
 	return base + "/.cache/cinder/scope";
@@ -632,6 +634,7 @@ std::string build_scope_status_json(const std::vector<CachedModel> &cached_model
 			const cinder::JsonValue *d_arr = models_root.find("data");
 			if (d_arr && d_arr->is_array() && !d_arr->as_array().empty()) {
 				const cinder::JsonValue *id_v = d_arr->as_array()[0].find("id");
+				if (id_v && id_v->is_string())
 					served_model = id_v->as_string();
 			}
 		}
@@ -788,6 +791,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 	std::vector<std::string> argv_str = {
 		serve_bin,
 		"--model", model_path,
+		"--model-alias", args.model,
 		"--host", pu.host,
 		"--port", std::to_string(pu.port),
 	};
@@ -796,7 +800,7 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		argv_str.push_back(args.mode);
 	}
 	if (args.ctx > 0) {
-		argv_str.push_back("--ctx");
+		argv_str.push_back("--context-len");
 		argv_str.push_back(std::to_string(args.ctx));
 	}
 
@@ -814,6 +818,21 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 			::dup2(devnull, STDERR_FILENO);
 			if (devnull > STDERR_FILENO)
 				::close(devnull);
+		}
+		if (const char *e = std::getenv("CINDER_HIP_LIB"); !e || e[0] == '\0') {
+			std::string hip = find_hip_library(paths);
+			if (!hip.empty())
+				::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
+		}
+		if (const char *e = std::getenv("CINDER_HSACO"); !e || e[0] == '\0') {
+			std::string hsaco = find_hsaco_file(paths);
+			if (!hsaco.empty())
+				::setenv("CINDER_HSACO", hsaco.c_str(), 1);
+		}
+		if (const char *e = std::getenv("CINDER_SOCKET"); !e || e[0] == '\0') {
+			std::string sock = default_socket_path();
+			if (!sock.empty())
+				::setenv("CINDER_SOCKET", sock.c_str(), 1);
 		}
 		std::vector<char *> cargv;
 		cargv.reserve(argv_str.size() + 1u);

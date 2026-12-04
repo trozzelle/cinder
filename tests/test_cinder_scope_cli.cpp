@@ -186,6 +186,17 @@ void test_http_get_loopback()
 	assert(rc < 0);
 }
 
+void test_malformed_models_fallback()
+{
+	std::vector<CachedModel> cached;
+	const std::string out = build_scope_status_json(
+		cached, "", R"({"data":[{"not_id":123}]})", "http://127.0.0.1:18080", true);
+	cinder::JsonValue root;
+	assert(cinder::json_parse(out, root) == 0);
+	assert(root["running"].as_bool() == true);
+	assert(root["served_model"].is_null());
+}
+
 } /* namespace */
 
 int main()
@@ -194,6 +205,7 @@ int main()
 	test_parse_base_url();
 	test_build_scope_status_json();
 	test_http_get_loopback();
+	test_malformed_models_fallback();
 	std::printf("test_cinder_scope_cli: all tests passed\n");
 	return 0;
 }
