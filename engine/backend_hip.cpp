@@ -9,6 +9,9 @@
  *   - Qwen3.5/3.6 MoE (qwen35moe: routed top-K + sigmoid-gated shared expert + MTP)
  *   - Qwen3.8-Flash-Next (qwen4exp: mHC 4-stream + QSA sparse indexer + lazy host-mmap
  *     PLE IQ4_NL + Q5_1 MoE + standalone/embedded MTP)
+ *   - DeepSeek-family MLA (deepseek2 / deepseek_v2 / deepseek_v3 / kimi_k2 / glm4_moe: compressed paged
+ *     [c_kv | k_pe] latent KV, absorbed Split-K decode, decompressed matrix-core prefill, noaux_tc MoE
+ *     routing, embedded MTP)
  *   - 11 GGML quant types: F32, F16, Q4_0, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16
  *   - Heterogeneous MoE expert-split (both primary and experts-only worker)
  *   - Zero-replay per-token recurrent state ring (DeltaNet + PLE)
@@ -21,6 +24,7 @@
 #include "ggml_dequant.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
+#include "mla_model.h"
 #include "model_weight_manifest.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
@@ -335,6 +339,68 @@ constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_*
 constexpr uint32_t kMoeGroupTileM           = 64u;
 constexpr uint32_t kMoeGroupMaxLocalExperts = 512u;
 
+/*
+ * DeepSeek-family MLA (mla_ops.hip). The kernels stage one latent row, one head's no-RoPE query slice and the
+ * router's per-expert scores in static LDS, so the geometry they serve is bounded; load_model() refuses a
+ * wider model before it touches device state. kMlaFlashMaxDim only gates the matrix-core prefill: wider heads
+ * prefill through the absorbed kernels instead.
+ */
+constexpr uint32_t kMlaMaxKvLora        = 1024u; /* MLA_MAX_KVL */
+constexpr uint32_t kMlaMaxRope          = 128u;  /* MLA_MAX_ROPE */
+constexpr uint32_t kMlaMaxNope          = 512u;  /* MLA_MAX_NOPE */
+constexpr uint32_t kMlaFlashMaxDim      = 256u;  /* MLA_FA_MAX_DQ / MLA_FA_MAX_DV */
+constexpr uint32_t kMlaRouterMaxExperts = 1024u; /* MLA_ROUTER_MAX_EXPERTS */
+constexpr uint32_t kMlaRouterMaxGroups  = 128u;  /* MLA_ROUTER_MAX_GROUPS */
+constexpr uint32_t kMlaRouterMaxTopK    = 64u;   /* MLA_ROUTER_MAX_TOPK */
+
+/* Items one absorbed attention launch covers: a decode batch (kMaxBatchSlots) or a call below the prefill threshold. */
+constexpr uint32_t kMlaAbsMaxItems = std::max(kMlaDecompressMinTokens - 1u, kMaxBatchSlots);
+
+/* Decompressed prefill keeps at most this many bytes of per-head k_nope | v (and latent rows) resident per key chunk. */
+constexpr size_t kMlaPrefillScratchBytes = size_t{192} << 20;
+
+/* 0, or -ENOTSUP when the MLA kernels cannot serve the model; checked before any device state changes. */
+int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &manifest)
+{
+	if (!cfg.is_deepseek_mla())
+		return 0;
+	const auto reject = [](const char *what, uint32_t value, uint32_t limit) {
+		std::fprintf(stderr, "HipBackend: MLA %s=%u exceeds the kernel limit %u\n", what, value, limit);
+		return -ENOTSUP;
+	};
+	if (!manifest.experts_only) {
+		const MlaParams &p = cfg.mla;
+		if (p.kv_lora_rank > kMlaMaxKvLora)
+			return reject("kv_lora_rank", p.kv_lora_rank, kMlaMaxKvLora);
+		if (p.rope_dim() > kMlaMaxRope)
+			return reject("qk_rope_head_dim", p.rope_dim(), kMlaMaxRope);
+		if (p.qk_nope_head_dim > kMlaMaxNope)
+			return reject("qk_nope_head_dim", p.qk_nope_head_dim, kMlaMaxNope);
+		if (manifest.has_any_moe) {
+			if (cfg.n_experts > kMlaRouterMaxExperts)
+				return reject("n_experts", cfg.n_experts, kMlaRouterMaxExperts);
+			if (cfg.n_experts_used > kMlaRouterMaxTopK)
+				return reject("n_experts_used", cfg.n_experts_used, kMlaRouterMaxTopK);
+			if (cfg.n_group > kMlaRouterMaxGroups)
+				return reject("n_group", cfg.n_group, kMlaRouterMaxGroups);
+		}
+	}
+	/*
+	 * The fused routed-expert kernels of the quant registries cannot clamp the SwiGLU activation: refuse a limit
+	 * whenever this partition runs routed experts, in its trunk expert slice or in the MTP block (which always
+	 * holds every expert, whatever the trunk slice).
+	 */
+	const bool trunk_routed = manifest.has_any_moe && manifest.exp_end > manifest.exp_start;
+	const bool mtp_routed   = manifest.mtp.present && manifest.mtp.layer.moe.present &&
+				  manifest.mtp.layer.moe.exp_end > manifest.mtp.layer.moe.exp_start;
+	if (cfg.swiglu_limit > 0.0f && (trunk_routed || mtp_routed)) {
+		std::fprintf(stderr, "HipBackend: MLA routed-expert swiglu_limit=%g is not supported\n",
+			     static_cast<double>(cfg.swiglu_limit));
+		return -ENOTSUP;
+	}
+	return 0;
+}
+
 inline uint32_t choose_split_k(uint32_t max_seq,
 			       uint32_t n_heads,
 			       uint32_t n_items,
@@ -414,6 +480,20 @@ struct HipLayerWeights {
 	void     *ssm_conv1d_w = nullptr;
 	void     *ssm_norm_w   = nullptr;
 
+	/* DeepSeek-family MLA: replaces the GQA projections above (attn_output / attn_output_bias are shared) */
+	bool      is_mla     = false;
+	bool      mla_q_lora = false;
+	HipWeight mla_q;    /* direct Q [d_model -> n_heads * qk_head_dim] */
+	HipWeight mla_q_a;  /* [d_model -> q_lora_rank] */
+	HipWeight mla_q_b;  /* [q_lora_rank -> n_heads * qk_head_dim] */
+	HipWeight mla_kv_a; /* [d_model -> kv_lora_rank + rope] */
+	HipWeight mla_kv_b; /* dense FP32 [n_heads * (nope + v)][kv_lora_rank]: W_UK then W_UV rows per head */
+	void     *mla_q_a_norm_w  = nullptr;
+	void     *mla_kv_a_norm_w = nullptr;
+	void     *mla_q_bias      = nullptr;
+	void     *mla_q_a_bias    = nullptr;
+	void     *mla_kv_a_bias   = nullptr;
+
 	/* PLE (qwen4exp) */
 	bool      has_ple               = false;
 	uint32_t  ple_layer_idx         = 0u;
@@ -449,6 +529,7 @@ struct HipLayerWeights {
 	HipWeight       ffn_up_shexp;
 	HipWeight       ffn_down_shexp;
 	void           *ffn_gate_inp_shexp = nullptr;
+	void           *moe_router_bias    = nullptr; /* DeepSeek e_score_correction_bias [n_experts] (noaux_tc) */
 };
 
 struct HipMtpWeights {
@@ -692,13 +773,12 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
-		/* MLA attention kernels are not available on the R9700 yet: fail before touching device state. */
-		if (cfg.is_deepseek_mla())
-			return -ENOTSUP;
-
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
+		if (rc != 0)
+			return rc;
+		rc = validate_mla_support(cfg, manifest);
 		if (rc != 0)
 			return rc;
 
@@ -741,6 +821,7 @@ public:
 		has_any_moe_         = manifest.has_any_moe;
 		has_any_shexp_       = manifest.has_any_shexp;
 		has_any_qsa_         = manifest.has_any_qsa;
+		has_any_mla_         = manifest.has_any_mla;
 		has_any_ple_         = manifest.has_any_ple;
 		max_hc_low_rank_     = manifest.max_hc_low_rank;
 		min_qsa_kpool_       = manifest.min_qsa_kpool;
@@ -801,15 +882,26 @@ public:
 				goto fail;
 		}
 
+		/* YaRN-aware RoPE pair frequencies of the MLA positional branch (absent for NoPE). */
+		if (!experts_only_ && cfg_.is_deepseek_mla() && (manifest.has_any_mla || manifest.mtp.present)) {
+			std::vector<float> inv_freq;
+			mla_rope_inv_freq(cfg_.mla, cfg_.rope_theta, inv_freq);
+			if (!inv_freq.empty()) {
+				rc = upload_raw_dev_rc(inv_freq.data(), inv_freq.size() * sizeof(float), mla_inv_freq_buf_);
+				if (rc != 0)
+					goto fail;
+			}
+		}
+
 		/* Validate per-workgroup LDS footprint against RDNA 4 (gfx1201) 64 KiB LDS limit */
 		if (!experts_only_) {
 			constexpr size_t kMaxLdsBytes = 65536u;
-			const bool need_full_lds = has_any_full_ ||
-				(mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention);
+			const bool need_full_lds = !cfg_.is_deepseek_mla() && (has_any_full_ ||
+				(mtp_.loaded && mtp_.layer.kind == LayerKind::FullAttention));
 			const bool need_linear_lds = has_any_linear_ ||
 				(mtp_.loaded && mtp_.layer.kind == LayerKind::LinearAttention);
-			const bool need_moe_router_lds = has_any_moe_ ||
-				(mtp_.loaded && mtp_.layer.is_moe);
+			const bool need_moe_router_lds = !cfg_.is_deepseek_mla() && (has_any_moe_ ||
+				(mtp_.loaded && mtp_.layer.is_moe));
 			const bool need_qsa_lds = has_any_qsa_ ||
 				(mtp_.loaded && mtp_.layer.has_qsa);
 
@@ -871,7 +963,9 @@ public:
 			geom.layer_start      = layer_start_;
 			geom.layer_end        = layer_end_;
 			geom.n_kv_heads       = cfg_.n_kv_heads;
-			geom.head_dim         = cfg_.head_dim;
+			/* An MLA cache row is the compressed [c_kv | k_pe] latent: one "KV head", no V. */
+			geom.head_dim         = cfg_.is_deepseek_mla() ? cfg_.mla.kv_row_elems() : cfg_.head_dim;
+			geom.latent_kv        = cfg_.is_deepseek_mla();
 			geom.indexer_head_dim = cfg_.indexer_head_dim;
 			geom.experts_only     = experts_only_;
 			geom.has_mtp          = mtp_.loaded;
@@ -1610,7 +1704,7 @@ public:
 		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, nullptr, moe_logits_buf_);
 		if (rc != 0)
 			return rc;
-		rc = launch_moe_router_topk(n_tokens);
+		rc = launch_moe_router_topk(lw, n_tokens);
 		if (rc != 0)
 			return rc;
 
@@ -2290,6 +2384,16 @@ private:
 			{"deltanet_chunk_state_out_k64",      &HipBackend::fn_deltanet_chunk_state_k64_},
 			{"deltanet_chunk_state_out_k128",     &HipBackend::fn_deltanet_chunk_state_k128_},
 			{"deltanet_rms_norm_gate",            &HipBackend::fn_deltanet_rms_norm_gate_},
+			{"mla_rope_interleaved",              &HipBackend::fn_mla_rope_},
+			{"mla_kv_commit",                     &HipBackend::fn_mla_kv_commit_},
+			{"mla_gather_latent",                 &HipBackend::fn_mla_gather_},
+			{"mla_absorb_q_proj",                 &HipBackend::fn_mla_absorb_q_},
+			{"mla_absorb_o_proj",                 &HipBackend::fn_mla_absorb_o_},
+			{"mla_decode_splitk_p1",              &HipBackend::fn_mla_p1_},
+			{"mla_decode_splitk_p2",              &HipBackend::fn_mla_p2_},
+			{"mla_prefill_flash",                 &HipBackend::fn_mla_flash_},
+			{"moe_router_noaux_tc",               &HipBackend::fn_moe_router_noaux_},
+			{"mla_swiglu_limit",                  &HipBackend::fn_mla_swiglu_limit_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -2465,11 +2569,13 @@ private:
 	 * A single-token decode step through a layer range replays as one graph when every kernel in it is
 	 * a static launch: graphs on, paged KV (the indirect attention kernels read block tables), no
 	 * recurrent history ring (its cursor is a host-advanced kernel argument) and no QSA or PLE layer
-	 * (their launch arguments follow the host position).
+	 * (their launch arguments follow the host position). MLA decode always runs eagerly: its kernels have no
+	 * indirect variants.
 	 */
 	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
 	{
-		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_)
+		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_ ||
+		    cfg_.is_deepseek_mla())
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
@@ -2952,6 +3058,17 @@ private:
 		release_weight(lw.ffn_up_shexp);
 		release_weight(lw.ffn_down_shexp);
 		free_dev(lw.ffn_gate_inp_shexp);
+		release_weight(lw.mla_q);
+		release_weight(lw.mla_q_a);
+		release_weight(lw.mla_q_b);
+		release_weight(lw.mla_kv_a);
+		release_weight(lw.mla_kv_b);
+		free_dev(lw.mla_q_a_norm_w);
+		free_dev(lw.mla_kv_a_norm_w);
+		free_dev(lw.mla_q_bias);
+		free_dev(lw.mla_q_a_bias);
+		free_dev(lw.mla_kv_a_bias);
+		free_dev(lw.moe_router_bias);
 	}
 
 	void clear_weights()
@@ -2966,6 +3083,7 @@ private:
 		release_weight(token_embd_);
 		free_dev(output_norm_w_);
 		release_mhc(hc_head_);
+		free_dev(mla_inv_freq_buf_);
 
 		for (auto &lw : layers_)
 			release_layer_weights(lw);
@@ -2983,6 +3101,7 @@ private:
 		has_any_moe_         = false;
 		has_any_shexp_       = false;
 		has_any_qsa_         = false;
+		has_any_mla_         = false;
 		has_any_ple_         = false;
 		experts_only_        = false;
 		min_qsa_kpool_       = 0u;
@@ -3128,6 +3247,7 @@ private:
 		host_block_table_.clear();
 		block_table_pending_ = false;
 		splitk_max_items_    = 0u;
+		mla_splitk_cap_      = 1u;
 		ple_token_history_slots_.clear();
 		max_seq_len_         = 0u;
 		max_slots_           = 0u;
@@ -3188,17 +3308,20 @@ private:
 		const size_t ns = static_cast<size_t>(max_slots);
 		if (lw.kind == LayerKind::FullAttention) {
 			if (is_mtp) {
-				const size_t kv_bytes = static_cast<size_t>(max_seq) *
-							cfg_.n_kv_heads * cfg_.head_dim * sizeof(uint16_t);
+				/* MLA keeps one compressed [c_kv | k_pe] row per token and no V cache. */
+				const bool   latent    = cfg_.is_deepseek_mla();
+				const size_t row_elems = latent ? static_cast<size_t>(cfg_.mla.kv_row_elems())
+								: static_cast<size_t>(cfg_.n_kv_heads) * cfg_.head_dim;
+				const size_t kv_bytes  = static_cast<size_t>(max_seq) * row_elems * sizeof(uint16_t);
 				st.kv_bytes = kv_bytes;
 				if (kv_bytes > 0u) {
 					const size_t total_kv = ns * kv_bytes;
 					st.k_cache = alloc_dev(total_kv);
-					st.v_cache = alloc_dev(total_kv);
-					if (!st.k_cache || !st.v_cache)
+					st.v_cache = latent ? nullptr : alloc_dev(total_kv);
+					if (!st.k_cache || (!latent && !st.v_cache))
 						return -ENOMEM;
 					if (memset_async(st.k_cache, 0, total_kv) != 0 ||
-					    memset_async(st.v_cache, 0, total_kv) != 0)
+					    (st.v_cache && memset_async(st.v_cache, 0, total_kv) != 0))
 						return -EIO;
 				}
 			} else {
@@ -3377,11 +3500,23 @@ private:
 		free_dev(mtp_h_norm_buf_);
 		free_dev(mtp_eh_buf_);
 		free_dev(mtp_hidden_buf_);
+		free_dev(mla_q_buf_);
+		free_dev(mla_qa_buf_);
+		free_dev(mla_qan_buf_);
+		free_dev(mla_kv_raw_buf_);
+		free_dev(mla_attn_buf_);
+		free_dev(mla_qabs_buf_);
+		free_dev(mla_olat_buf_);
+		free_dev(mla_ckv_buf_);
+		free_dev(mla_kpe_buf_);
+		free_dev(mla_kvb_buf_);
+		free_dev(mla_ml_buf_);
 		scratch_tokens_     = 0u;
 		h_nextn_tokens_     = 0u;
 		last_hidden_tokens_ = 0u;
 		qsa_scores_max_blk_ = 0u;
 		qsa_sel_max_blk_    = 0u;
+		mla_chunk_keys_     = 0u;
 	}
 
 	void clear_scratch()
@@ -3452,7 +3587,9 @@ private:
 		    qsa_scores_max_blk_ >= need_qsa_blk &&
 		    qsa_sel_max_blk_ >= need_qsa_sel &&
 		    (moe_tile_map_buf_ != nullptr || !moe_group_scratch_wanted()) &&
-		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()))
+		    (dn_q_norm_buf_ != nullptr || !dn_chunk_scratch_wanted()) &&
+		    (mla_q_buf_ != nullptr || !mla_scratch_wanted()) &&
+		    (mla_kvb_buf_ != nullptr || !mla_prefill_scratch_wanted()))
 			return 0;
 
 		int rc = sync();
@@ -3551,7 +3688,7 @@ private:
 				goto oom;
 		}
 
-		if (!experts_only_ && (has_any_full_ || mtp_.loaded)) {
+		if (!experts_only_ && (has_any_full_ || mtp_.loaded) && !cfg_.is_deepseek_mla()) {
 			const size_t q_raw_dim = has_any_gate_ ? (2u * q_dim) : q_dim;
 			q_raw_buf_    = alloc_dev(static_cast<size_t>(cap) * q_raw_dim * sizeof(float));
 			k_buf_        = alloc_dev(static_cast<size_t>(cap) * kv_dim * sizeof(float));
@@ -3564,6 +3701,38 @@ private:
 				gate_buf_ = alloc_dev(static_cast<size_t>(cap) * q_dim * sizeof(float));
 				if (!q_buf_ || !gate_buf_)
 					goto oom;
+			}
+		}
+
+		if (mla_scratch_wanted()) {
+			const MlaParams &mp  = cfg_.mla;
+			const size_t     H   = cfg_.n_heads;
+			const size_t     dq  = mp.qk_head_dim();
+			const size_t     dv  = mp.v_head_dim;
+			const size_t     kvl = mp.kv_lora_rank;
+			mla_q_buf_      = alloc_dev(static_cast<size_t>(cap) * H * dq * sizeof(float));
+			mla_kv_raw_buf_ = alloc_dev(static_cast<size_t>(cap) * mp.kv_row_elems() * sizeof(float));
+			mla_attn_buf_   = alloc_dev(static_cast<size_t>(cap) * H * dv * sizeof(float));
+			mla_qabs_buf_   = alloc_dev(static_cast<size_t>(kMlaAbsMaxItems) * H * kvl * sizeof(float));
+			mla_olat_buf_   = alloc_dev(static_cast<size_t>(kMlaAbsMaxItems) * H * kvl * sizeof(float));
+			if (!mla_q_buf_ || !mla_kv_raw_buf_ || !mla_attn_buf_ || !mla_qabs_buf_ || !mla_olat_buf_)
+				goto oom;
+			if (mp.q_lora_rank > 0u) {
+				mla_qa_buf_  = alloc_dev(static_cast<size_t>(cap) * mp.q_lora_rank * sizeof(float));
+				mla_qan_buf_ = alloc_dev(static_cast<size_t>(cap) * mp.q_lora_rank * sizeof(float));
+				if (!mla_qa_buf_ || !mla_qan_buf_)
+					goto oom;
+			}
+			if (mla_prefill_scratch_wanted()) {
+				/* decompressed prefill: one bounded chunk of gathered latent rows and their per-head k_nope | v */
+				const size_t keys = mla_prefill_chunk_keys();
+				mla_ckv_buf_ = alloc_dev(keys * kvl * sizeof(float));
+				mla_kpe_buf_ = alloc_dev(keys * std::max<size_t>(1u, mp.rope_dim()) * sizeof(float));
+				mla_kvb_buf_ = alloc_dev(keys * H * (mp.qk_nope_head_dim + dv) * sizeof(float));
+				mla_ml_buf_  = alloc_dev(static_cast<size_t>(cap) * H * 2u * sizeof(float));
+				if (!mla_ckv_buf_ || !mla_kpe_buf_ || !mla_kvb_buf_ || !mla_ml_buf_)
+					goto oom;
+				mla_chunk_keys_ = static_cast<uint32_t>(keys);
 			}
 		}
 
@@ -3726,6 +3895,9 @@ private:
 		int rc = 0;
 		if (m.router && (rc = upload_matrix_weight(*m.router, lw.ffn_gate_inp)) != 0)
 			return rc;
+		if (m.router_bias &&
+		    (rc = upload_f32_tensor(m.router_bias, cfg_.n_experts, lw.moe_router_bias)) != 0)
+			return rc;
 
 		if (m.fused_gate_up) {
 			if ((rc = upload_expert_slice(*m.gate_up_exps, m.exp_start, m.exp_end,
@@ -3763,11 +3935,112 @@ private:
 		return 0;
 	}
 
+	/*
+	 * kv_b for the MLA kernels: one dense FP32 matrix [n_heads * (nope + v)][kv_lora_rank] whose rows are,
+	 * per head, the W_UK rows followed by the W_UV rows. Whatever the checkpoint's quantization (or split
+	 * k_b / v_b storage), it is dequantized once through the format-agnostic ModelStore loader; the same
+	 * matrix drives the absorbed projections and the decompression matmul (an F32 HipWeight).
+	 */
+	int upload_mla_kv_b_dense(const MlaAttnWeightManifest &m, HipWeight &out)
+	{
+		const MlaParams &p     = cfg_.mla;
+		const size_t     heads = cfg_.n_heads;
+		const size_t     nope  = p.qk_nope_head_dim;
+		const size_t     dv    = p.v_head_dim;
+		const size_t     kvl   = p.kv_lora_rank;
+		const size_t     rows  = heads * (nope + dv);
+		if (rows == 0u || kvl == 0u || rows > std::numeric_limits<uint32_t>::max() ||
+		    kvl > std::numeric_limits<uint32_t>::max() / sizeof(float))
+			return -EINVAL;
+
+		std::vector<float> dense;
+		int rc = 0;
+		if (!m.split_kv_b) {
+			rc = load_tensor_f32_from_store(active_store_, m.kv_b, upload_scratch_, dense);
+			if (rc != 0)
+				return rc;
+			if (dense.size() != rows * kvl)
+				return -EINVAL;
+		} else {
+			/* k_b is [H][kv_lora][nope] (the transpose of W_UK); v_b is [H][v][kv_lora] (W_UV). */
+			std::vector<float> raw;
+			rc = load_tensor_f32_from_store(active_store_, m.k_b, upload_scratch_, raw);
+			if (rc != 0)
+				return rc;
+			if (raw.size() != heads * kvl * nope)
+				return -EINVAL;
+			dense.assign(rows * kvl, 0.0f);
+			for (size_t h = 0u; h < heads; h++)
+				for (size_t j = 0u; j < kvl; j++)
+					for (size_t i = 0u; i < nope; i++)
+						dense[(h * (nope + dv) + i) * kvl + j] = raw[(h * kvl + j) * nope + i];
+			rc = load_tensor_f32_from_store(active_store_, m.v_b, upload_scratch_, raw);
+			if (rc != 0)
+				return rc;
+			if (raw.size() != heads * dv * kvl)
+				return -EINVAL;
+			for (size_t h = 0u; h < heads; h++)
+				std::memcpy(dense.data() + (h * (nope + dv) + nope) * kvl, raw.data() + h * dv * kvl,
+					    dv * kvl * sizeof(float));
+		}
+
+		HipWeight tmp{};
+		tmp.type             = GgmlType::F32;
+		tmp.n_planes         = 1u;
+		tmp.K                = static_cast<uint32_t>(kvl);
+		tmp.R                = static_cast<uint32_t>(rows);
+		tmp.plane_dtypes[0]  = PlaneDtype::RawBlock;
+		tmp.plane_layouts[0] = PlaneLayout::RowMajor;
+		tmp.row_bytes[0]     = static_cast<uint32_t>(kvl * sizeof(float));
+		tmp.plane_bytes[0]   = dense.size() * sizeof(float);
+		rc = upload_raw_dev_rc(dense.data(), tmp.plane_bytes[0], tmp.bufs[0]);
+		if (rc != 0)
+			return rc;
+		release_weight(out);
+		out = tmp;
+		return 0;
+	}
+
+	/* DeepSeek-family MLA projections: matrices through the quant registry, norms / biases as FP32, kv_b dense. */
+	int upload_mla_attention(const MlaAttnWeightManifest &m, HipLayerWeights &lw)
+	{
+		const MlaParams &p     = cfg_.mla;
+		const size_t     q_dim = static_cast<size_t>(cfg_.n_heads) * p.qk_head_dim();
+		int rc = 0;
+
+		lw.is_mla     = true;
+		lw.mla_q_lora = m.has_q_lora;
+		if (m.has_q_lora) {
+			if ((rc = upload_matrix_weight(*m.q_a, lw.mla_q_a)) != 0 ||
+			    (rc = upload_matrix_weight(*m.q_b, lw.mla_q_b)) != 0 ||
+			    (rc = upload_f32_tensor(m.q_a_norm, p.q_lora_rank, lw.mla_q_a_norm_w)) != 0)
+				return rc;
+			if (m.q_a_bias && (rc = upload_f32_tensor(m.q_a_bias, p.q_lora_rank, lw.mla_q_a_bias)) != 0)
+				return rc;
+		} else {
+			if ((rc = upload_matrix_weight(*m.q, lw.mla_q)) != 0)
+				return rc;
+			if (m.q_bias && (rc = upload_f32_tensor(m.q_bias, q_dim, lw.mla_q_bias)) != 0)
+				return rc;
+		}
+		if ((rc = upload_matrix_weight(*m.kv_a, lw.mla_kv_a)) != 0 ||
+		    (rc = upload_matrix_weight(*m.output, lw.attn_output)) != 0 ||
+		    (rc = upload_f32_tensor(m.kv_a_norm, p.kv_lora_rank, lw.mla_kv_a_norm_w)) != 0)
+			return rc;
+		if (m.kv_a_bias && (rc = upload_f32_tensor(m.kv_a_bias, p.kv_row_elems(), lw.mla_kv_a_bias)) != 0)
+			return rc;
+		if (m.output_bias && (rc = upload_f32_tensor(m.output_bias, cfg_.d_model, lw.attn_output_bias)) != 0)
+			return rc;
+		return upload_mla_kv_b_dense(m, lw.mla_kv_b);
+	}
+
 	int upload_layer(const LayerWeightManifest &m, HipLayerWeights &lw)
 	{
 		lw.kind = m.kind;
-		if (m.experts_only)
-			return upload_moe_weights(m.moe, lw);
+		if (m.experts_only) {
+			/* Leading dense layers hold no experts for a worker to serve. */
+			return m.moe.present ? upload_moe_weights(m.moe, lw) : 0;
+		}
 
 		int rc = 0;
 		if (m.hc_attn.valid) {
@@ -3814,7 +4087,10 @@ private:
 			lw.has_ple = true;
 		}
 
-		if (m.kind == LayerKind::FullAttention) {
+		if (cfg_.is_deepseek_mla()) {
+			if ((rc = upload_mla_attention(m.mla_attn, lw)) != 0)
+				return rc;
+		} else if (m.kind == LayerKind::FullAttention) {
 			lw.has_output_gate = m.full_attn.has_output_gate;
 			if ((rc = upload_matrix_weight(*m.full_attn.q, lw.attn_q)) != 0 ||
 			    (rc = upload_matrix_weight(*m.full_attn.k, lw.attn_k)) != 0 ||
@@ -4919,6 +5195,302 @@ private:
 		return launch_matmul(lin_y_buf_, n_items, lw.ssm_out, nullptr, proj_buf_);
 	}
 
+	/* ------------------------------------------------------------------ */
+	/* DeepSeek-family MLA: attention over the compressed [c_kv | k_pe] KV */
+	/* ------------------------------------------------------------------ */
+
+	/* The flash prefill pads q / k and v heads to whole 16-wide WMMA fragments, up to kMlaFlashMaxDim. */
+	bool mla_flash_dims_ok() const
+	{
+		return cfg_.mla.qk_head_dim() <= kMlaFlashMaxDim && cfg_.mla.v_head_dim <= kMlaFlashMaxDim;
+	}
+
+	/* Prefill-sized calls attend over decompressed per-head K / V on the matrix cores once their scratch is resident. */
+	bool mla_decompress_prefill_ok(uint32_t n_tokens) const
+	{
+		return n_tokens >= kMlaDecompressMinTokens && active_matmul_path() != MatmulPath::Scalar &&
+		       mla_flash_dims_ok() && mla_kvb_buf_ != nullptr && mla_chunk_keys_ >= 16u;
+	}
+
+	/* True when this instance runs MLA attention (a worker that serves only experts keeps no attention scratch). */
+	bool mla_scratch_wanted() const
+	{
+		return cfg_.is_deepseek_mla() && !experts_only_ && (has_any_mla_ || mtp_.loaded);
+	}
+
+	/* True when the decompressed-prefill chunk scratch is provisioned (the Scalar path never uses it). */
+	bool mla_prefill_scratch_wanted() const
+	{
+		return mla_scratch_wanted() && active_matmul_path() != MatmulPath::Scalar && mla_flash_dims_ok();
+	}
+
+	/* Keys per decompressed prefill chunk: a bounded K / V working set whatever the context length. */
+	uint32_t mla_prefill_chunk_keys() const
+	{
+		const MlaParams &p         = cfg_.mla;
+		const size_t     row_floats = static_cast<size_t>(cfg_.n_heads) * (p.qk_nope_head_dim + p.v_head_dim) +
+					      p.kv_lora_rank + std::max<size_t>(1u, p.rope_dim());
+		size_t keys = kMlaPrefillScratchBytes / (row_floats * sizeof(float));
+		keys        = std::clamp<size_t>(keys, 256u, 8192u);
+		const size_t ctx = std::max<size_t>({static_cast<size_t>(max_seq_len_), static_cast<size_t>(cfg_.max_seq_len), 16u});
+		keys = std::min(keys, (ctx + 15u) & ~size_t{15u});
+		return static_cast<uint32_t>(keys & ~size_t{15u});
+	}
+
+	/* Largest Split-K count choose_split_k() can return for cfg_.n_heads (none once one item fills the grid). */
+	uint32_t mla_split_capacity() const
+	{
+		if (cfg_.n_heads == 0u || cfg_.n_heads >= kHipSplitKTargetWg)
+			return 1u;
+		return std::clamp((kHipSplitKTargetWg + cfg_.n_heads - 1u) / cfg_.n_heads, 2u, kMaxSplitK);
+	}
+
+	uint32_t mla_split_count(uint32_t n_items, uint32_t max_seq) const
+	{
+		return std::clamp(choose_split_k(max_seq, cfg_.n_heads, n_items, kHipSplitKTargetWg), 1u, mla_splitk_cap_);
+	}
+
+	/* Latent cache geometry: the paged pool in the configured KV type, or the contiguous FP16 cache of the MTP block. */
+	struct MlaCacheView {
+		uint32_t kv_type;
+		uint32_t row_bytes;
+		uint32_t max_blocks;
+	};
+
+	MlaCacheView mla_cache_view(bool contiguous) const
+	{
+		MlaCacheView v{};
+		v.kv_type    = contiguous ? static_cast<uint32_t>(KvCacheType::F16)
+					  : static_cast<uint32_t>(state_coord_.kv_type_k());
+		v.row_bytes  = contiguous ? static_cast<uint32_t>(cfg_.mla.kv_row_elems() * sizeof(uint16_t))
+					  : static_cast<uint32_t>(state_coord_.k_row_bytes());
+		v.max_blocks = state_coord_.has_paged_kv() ? state_coord_.kv_pool().max_blocks_per_slot() : 0u;
+		return v;
+	}
+
+	/* RoPE of the positional slice of n_tokens x n_heads vectors (q heads, or the single shared k_pe row). */
+	int launch_mla_rope(void *vec,
+			    uint32_t n_tokens,
+			    uint32_t n_heads,
+			    uint32_t row_stride,
+			    uint32_t head_stride,
+			    uint32_t rope_offset,
+			    uint32_t pos_base,
+			    bool batched) const
+	{
+		const MlaParams &p     = cfg_.mla;
+		const uint32_t   rope  = p.rope_dim();
+		const uint64_t   total = static_cast<uint64_t>(n_tokens) * n_heads * (rope >> 1);
+		if (total == 0u)
+			return 0;
+		return launch(fn_mla_rope_, static_cast<unsigned int>((total + 255u) / 256u), 1u, 256u, 0u,
+			      vec, mla_inv_freq_buf_, batched ? batch_positions_buf_ : dummy_buf_,
+			      n_tokens, n_heads, row_stride, head_stride, rope_offset, rope, pos_base,
+			      batched ? 1u : 0u, p.rope_yarn_mscale, p.rope_interleave ? 0u : 1u);
+	}
+
+	/* kv_a RMSNorm of c_kv + the finished [c_kv | k_pe] row into the latent cache (paged pool or contiguous MTP cache). */
+	int launch_mla_kv_commit(const HipLayerWeights &lw,
+				 void *k_cache,
+				 uint32_t n_tokens,
+				 uint32_t slot_id,
+				 uint32_t pos_base,
+				 bool batched,
+				 bool contiguous) const
+	{
+		const MlaParams    &p    = cfg_.mla;
+		const MlaCacheView  view = mla_cache_view(contiguous);
+		return launch(fn_mla_kv_commit_, n_tokens, 1u, 256u, 0u,
+			      mla_kv_raw_buf_, lw.mla_kv_a_norm_w, k_cache, block_table_buf_ ? block_table_buf_ : dummy_buf_,
+			      batched ? batch_slots_buf_ : dummy_buf_, batched ? batch_positions_buf_ : dummy_buf_,
+			      n_tokens, p.kv_lora_rank, p.rope_dim(), p.kv_row_elems(), slot_id, pos_base,
+			      view.max_blocks, view.kv_type, view.row_bytes, batched ? 1u : 0u, contiguous ? 1u : 0u,
+			      cfg_.rms_eps);
+	}
+
+	/* q / kv_a projections, RoPE and the latent-row commit of n_tokens tokens; their attention follows. */
+	int mla_project_and_commit(const HipLayerWeights &lw,
+				   HipLayerState &st,
+				   uint32_t n_tokens,
+				   uint32_t slot_id,
+				   uint32_t pos,
+				   bool batched,
+				   bool is_mtp) const
+	{
+		const MlaParams &p    = cfg_.mla;
+		const uint32_t   H    = cfg_.n_heads;
+		const uint32_t   dq   = p.qk_head_dim();
+		const uint32_t   rope = p.rope_dim();
+		const uint32_t   row  = p.kv_row_elems();
+
+		int rc = 0;
+		if (lw.mla_q_lora) {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.mla_q_a, lw.mla_q_a_bias, mla_qa_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(mla_qa_buf_, 0u, lw.mla_q_a_norm_w, mla_qan_buf_,
+					    n_tokens, p.q_lora_rank, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			rc = launch_matmul(mla_qan_buf_, n_tokens, lw.mla_q_b, nullptr, mla_q_buf_);
+		} else {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.mla_q, lw.mla_q_bias, mla_q_buf_);
+		}
+		if (rc != 0)
+			return rc;
+		rc = launch_matmul(x_norm_buf_, n_tokens, lw.mla_kv_a, lw.mla_kv_a_bias, mla_kv_raw_buf_);
+		if (rc != 0)
+			return rc;
+
+		if (rope > 0u) {
+			rc = launch_mla_rope(mla_q_buf_, n_tokens, H, H * dq, dq, p.qk_nope_head_dim, pos, batched);
+			if (rc != 0)
+				return rc;
+			rc = launch_mla_rope(mla_kv_raw_buf_, n_tokens, 1u, row, 0u, p.kv_lora_rank, pos, batched);
+			if (rc != 0)
+				return rc;
+		}
+		return launch_mla_kv_commit(lw, is_mtp ? st.k_cache : st.k_pool, n_tokens, slot_id, pos, batched, is_mtp);
+	}
+
+	/*
+	 * Absorbed attention (the decode formulation): the query moves into the latent space
+	 * (q_abs = W_UK^T q_nope), Split-K FlashDecoding reads only the compressed rows, and W_UV maps the latent
+	 * output back per head. Serves decode, small chunks, batched slots and prefill without matrix cores.
+	 * Batched items sit at positions batch_positions_buf_[i] of slot batch_slots_buf_[i]; an unbatched call
+	 * covers positions [pos_base, pos_base + n_items) of slot_id in sub-chunks of kMlaAbsMaxItems tokens.
+	 */
+	int mla_attend_absorbed(const HipLayerWeights &lw,
+				void *k_cache,
+				uint32_t n_items,
+				uint32_t slot_id,
+				uint32_t pos_base,
+				bool batched,
+				uint32_t batched_max_seq,
+				bool contiguous) const
+	{
+		if (!splitk_o_buf_ || !splitk_ml_buf_ || !mla_qabs_buf_ || !mla_olat_buf_)
+			return -EINVAL;
+		const MlaParams    &p     = cfg_.mla;
+		const MlaCacheView  view  = mla_cache_view(contiguous);
+		const uint32_t      H     = cfg_.n_heads;
+		const uint32_t      nope  = p.qk_nope_head_dim;
+		const uint32_t      rope  = p.rope_dim();
+		const uint32_t      dq    = p.qk_head_dim();
+		const uint32_t      dv    = p.v_head_dim;
+		const uint32_t      kvl   = p.kv_lora_rank;
+		void               *bt    = block_table_buf_ ? block_table_buf_ : dummy_buf_;
+		void               *w_kvb = lw.mla_kv_b.bufs[0];
+
+		for (uint32_t off = 0u; off < n_items; off += kMlaAbsMaxItems) {
+			const uint32_t n       = std::min(kMlaAbsMaxItems, n_items - off);
+			void          *q_c     = ptr_add_bytes(mla_q_buf_, static_cast<size_t>(off) * H * dq * sizeof(float));
+			void          *attn_c  = ptr_add_bytes(mla_attn_buf_, static_cast<size_t>(off) * H * dv * sizeof(float));
+			const uint32_t max_seq = batched ? batched_max_seq : (pos_base + off + n);
+			const uint32_t ns      = mla_split_count(n, max_seq);
+
+			int rc = launch3d(fn_mla_absorb_q_, H, n, (kvl + 127u) / 128u, 128u, 0u,
+					  q_c, w_kvb, mla_qabs_buf_, n, H, nope, dv, kvl, dq);
+			if (rc != 0)
+				return rc;
+			rc = launch3d(fn_mla_p1_, H, n, ns, 128u, 0u,
+				      mla_qabs_buf_, q_c, k_cache, bt, splitk_o_buf_, splitk_ml_buf_,
+				      batched ? batch_slots_buf_ : dummy_buf_, batched ? batch_positions_buf_ : dummy_buf_,
+				      n, H, kvl, rope, dq, nope, slot_id, pos_base + off, view.max_blocks, view.kv_type,
+				      view.row_bytes, batched ? 1u : 0u, contiguous ? 1u : 0u, ns, p.attn_scale);
+			if (rc != 0)
+				return rc;
+			rc = launch(fn_mla_p2_, H, n, 128u, 0u, splitk_o_buf_, splitk_ml_buf_, mla_olat_buf_, n, H, kvl, ns);
+			if (rc != 0)
+				return rc;
+			rc = launch3d(fn_mla_absorb_o_, H, n, (dv + 15u) / 16u, 128u, 0u,
+				      mla_olat_buf_, w_kvb, attn_c, n, H, nope, dv, kvl);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/*
+	 * Decompressed attention (the prefill formulation): the latent rows [0, pos + n_tokens) are dequantized chunk
+	 * by chunk, expanded to per-head k_nope | v by the dense kv_b matmul, and attended by the matrix-core flash
+	 * kernel, whose running softmax state carries across the chunks. Reads the same rows decode reads.
+	 */
+	int mla_attend_decompressed(const HipLayerWeights &lw,
+				    void *k_cache,
+				    uint32_t n_tokens,
+				    uint32_t slot_id,
+				    uint32_t pos,
+				    bool contiguous) const
+	{
+		const MlaParams    &p    = cfg_.mla;
+		const MlaCacheView  view = mla_cache_view(contiguous);
+		const uint32_t      H    = cfg_.n_heads;
+		const uint32_t      nope = p.qk_nope_head_dim;
+		const uint32_t      rope = p.rope_dim();
+		const uint32_t      dv   = p.v_head_dim;
+		const uint32_t      kvl  = p.kv_lora_rank;
+		void               *bt   = block_table_buf_ ? block_table_buf_ : dummy_buf_;
+		const uint32_t      total = pos + n_tokens;
+
+		for (uint32_t c0 = 0u; c0 < total; c0 += mla_chunk_keys_) {
+			const uint32_t nk = std::min(mla_chunk_keys_, total - c0);
+			int rc = launch(fn_mla_gather_, nk, 1u, 256u, 0u,
+					k_cache, bt, mla_ckv_buf_, mla_kpe_buf_, nk, c0, kvl, rope, slot_id,
+					view.max_blocks, view.kv_type, view.row_bytes, contiguous ? 1u : 0u);
+			if (rc != 0)
+				return rc;
+			rc = launch_matmul(mla_ckv_buf_, nk, lw.mla_kv_b, nullptr, mla_kvb_buf_);
+			if (rc != 0)
+				return rc;
+			rc = launch(fn_mla_flash_, H, (n_tokens + kHipFlashAttnTileQ - 1u) / kHipFlashAttnTileQ, 128u, 0u,
+				    mla_q_buf_, mla_kvb_buf_, mla_kpe_buf_, mla_attn_buf_, mla_ml_buf_,
+				    n_tokens, H, nope, rope, dv, pos, c0, nk,
+				    (c0 == 0u) ? 1u : 0u, (c0 + nk >= total) ? 1u : 0u, p.attn_scale);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	/* One MLA attention sublayer for n_tokens consecutive tokens of one slot (or of the slot-0 MTP block). */
+	int run_mla_attention(const HipLayerWeights &lw,
+			      HipLayerState &st,
+			      uint32_t pos,
+			      uint32_t n_tokens,
+			      uint32_t slot_id,
+			      bool is_mtp) const
+	{
+		int rc = mla_project_and_commit(lw, st, n_tokens, slot_id, pos, /*batched=*/false, is_mtp);
+		if (rc != 0)
+			return rc;
+		void *k_cache = is_mtp ? st.k_cache : st.k_pool;
+		rc = mla_decompress_prefill_ok(n_tokens)
+			     ? mla_attend_decompressed(lw, k_cache, n_tokens, slot_id, pos, is_mtp)
+			     : mla_attend_absorbed(lw, k_cache, n_tokens, slot_id, pos, /*batched=*/false, 0u, is_mtp);
+		if (rc != 0)
+			return rc;
+		return launch_matmul(mla_attn_buf_, n_tokens, lw.attn_output, lw.attn_output_bias, proj_buf_);
+	}
+
+	/* One MLA attention sublayer for n_items single-token decode items of distinct slots (batched decode). */
+	int run_mla_attention_batched(const HipLayerWeights &lw,
+				      HipLayerState &st,
+				      const uint32_t *positions,
+				      uint32_t n_items) const
+	{
+		int rc = mla_project_and_commit(lw, st, n_items, 0u, 0u, /*batched=*/true, /*is_mtp=*/false);
+		if (rc != 0)
+			return rc;
+		uint32_t max_seq = 0u;
+		for (uint32_t i = 0u; i < n_items; i++)
+			max_seq = std::max(max_seq, positions[i] + 1u);
+		rc = mla_attend_absorbed(lw, st.k_pool, n_items, 0u, 0u, /*batched=*/true, max_seq, /*contiguous=*/false);
+		if (rc != 0)
+			return rc;
+		return launch_matmul(mla_attn_buf_, n_items, lw.attn_output, lw.attn_output_bias, proj_buf_);
+	}
+
 	int run_attention_sublayer_impl(const HipLayerWeights &lw,
 					HipLayerState &st,
 					uint32_t pos,
@@ -4941,12 +5513,16 @@ private:
 			return rc;
 
 		if (batch_slots) {
-			if (lw.kind == LayerKind::FullAttention)
+			if (lw.is_mla)
+				rc = run_mla_attention_batched(lw, st, batch_positions, n_tokens);
+			else if (lw.kind == LayerKind::FullAttention)
 				rc = run_full_attention_batched(lw, st, batch_slots, batch_positions, n_tokens);
 			else
 				rc = run_linear_attention_batched(lw, st, n_tokens);
 		} else {
-			if (lw.kind == LayerKind::FullAttention)
+			if (lw.is_mla)
+				rc = run_mla_attention(lw, st, pos, n_tokens, slot_id, is_mtp);
+			else if (lw.kind == LayerKind::FullAttention)
 				rc = run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind);
 			else
 				rc = run_linear_attention(lw, st, n_tokens, slot_id);
@@ -4998,8 +5574,18 @@ private:
 		return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, nullptr, out_buf);
 	}
 
-	int launch_moe_router_topk(uint32_t n_tokens) const
+	int launch_moe_router_topk(const HipLayerWeights &lw, uint32_t n_tokens) const
 	{
+		if (cfg_.is_deepseek_mla()) {
+			/* DeepSeek noaux_tc (sigmoid + score-correction bias + group limit) or V2 softmax group-limited greedy */
+			return launch(fn_moe_router_noaux_, n_tokens, 1u, 128u, 0u,
+				      moe_logits_buf_, lw.moe_router_bias ? lw.moe_router_bias : dummy_buf_,
+				      moe_exp_ids_buf_, moe_exp_weights_buf_,
+				      n_tokens, cfg_.n_experts, cfg_.n_experts_used, cfg_.n_group, cfg_.topk_group,
+				      cfg_.norm_topk_prob ? 1u : 0u, cfg_.moe_router_sigmoid ? 1u : 0u,
+				      lw.moe_router_bias ? 1u : 0u, cfg_.routed_scaling_factor);
+		}
+
 		void    *logits = moe_logits_buf_;
 		void    *ids    = moe_exp_ids_buf_;
 		void    *wts    = moe_exp_weights_buf_;
@@ -5183,8 +5769,15 @@ private:
 			void    *up = shexp_up_buf_;
 			void    *op = shexp_gate_buf_;
 			uint32_t c  = n_sh;
-			void *params[] = { &gp, &up, &op, &c };
-			rc = launch_kernel(fn_swiglu_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			if (cfg_.swiglu_limit > 0.0f) {
+				/* DeepSeek-family activation limit: silu(min(gate, L)) * clamp(up, -L, L) */
+				float limit = cfg_.swiglu_limit;
+				void *limit_params[] = { &gp, &up, &op, &c, &limit };
+				rc = launch_kernel(fn_mla_swiglu_limit_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, limit_params);
+			} else {
+				void *params[] = { &gp, &up, &op, &c };
+				rc = launch_kernel(fn_swiglu_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, params);
+			}
 			if (rc != 0)
 				return rc;
 		}
@@ -5229,7 +5822,7 @@ private:
 			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, nullptr, moe_logits_buf_);
 			if (rc != 0)
 				return rc;
-			rc = launch_moe_router_topk(n_tokens);
+			rc = launch_moe_router_topk(lw, n_tokens);
 			if (rc != 0)
 				return rc;
 			rc = run_moe_local_experts(lw, n_tokens, proj_buf_);
@@ -5471,16 +6064,28 @@ private:
 	int alloc_device_state(const DeviceStateAllocPlan &plan,
 			       const KvBlockPool &initial_pool) override
 	{
+		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */
+		const bool want_splitk = plan.has_paged_kv || (cfg_.is_deepseek_mla() && mtp_.loaded);
 		size_t bt_bytes        = 0u;
 		size_t splitk_o_bytes  = 0u;
 		size_t splitk_ml_bytes = 0u;
-		if (plan.has_paged_kv) {
+		if (plan.has_paged_kv)
 			bt_bytes = initial_pool.block_table_count() * sizeof(uint32_t);
+		if (want_splitk) {
+			/*
+			 * Split-K decode scratch: one normalized partial per (item, head, split). GQA partials are
+			 * head_dim wide for plan.max_slots items and kMaxSplitK splits; MLA partials are kv_lora_rank
+			 * wide (the latent output) for up to kMlaAbsMaxItems items and the largest split count
+			 * choose_split_k() can pick for n_heads.
+			 */
+			const bool     mla      = cfg_.is_deepseek_mla();
+			const uint64_t n_items  = mla ? kMlaAbsMaxItems : plan.max_slots;
+			const uint64_t n_splits = mla ? mla_split_capacity() : kMaxSplitK;
+			const uint64_t o_dim    = mla ? cfg_.mla.kv_lora_rank : cfg_.head_dim;
 			uint64_t sh = 0u, shs = 0u, shsd = 0u, ob = 0u, mlb = 0u;
-			if (__builtin_mul_overflow(static_cast<uint64_t>(plan.max_slots),
-						   static_cast<uint64_t>(cfg_.n_heads), &sh) ||
-			    __builtin_mul_overflow(sh, static_cast<uint64_t>(kMaxSplitK), &shs) ||
-			    __builtin_mul_overflow(shs, static_cast<uint64_t>(cfg_.head_dim), &shsd) ||
+			if (__builtin_mul_overflow(n_items, static_cast<uint64_t>(cfg_.n_heads), &sh) ||
+			    __builtin_mul_overflow(sh, n_splits, &shs) ||
+			    __builtin_mul_overflow(shs, o_dim, &shsd) ||
 			    __builtin_mul_overflow(shsd, static_cast<uint64_t>(sizeof(float)), &ob) ||
 			    __builtin_mul_overflow(shs, static_cast<uint64_t>(2u * sizeof(float)), &mlb) ||
 			    ob > std::numeric_limits<size_t>::max() ||
@@ -5513,7 +6118,8 @@ private:
 			if (rc != 0)
 				goto fail;
 			block_table_pending_ = true;
-
+		}
+		if (want_splitk) {
 			splitk_o_buf_ = alloc_dev(splitk_o_bytes);
 			if (!splitk_o_buf_) {
 				rc = -ENOMEM;
@@ -5524,7 +6130,8 @@ private:
 				rc = -ENOMEM;
 				goto fail;
 			}
-			splitk_max_items_ = max_slots_;
+			splitk_max_items_ = cfg_.is_deepseek_mla() ? kMlaAbsMaxItems : max_slots_;
+			mla_splitk_cap_   = cfg_.is_deepseek_mla() ? mla_split_capacity() : 1u;
 		}
 
 		states_.resize(layers_.size());
@@ -5648,7 +6255,8 @@ private:
 				if (op.layer_idx >= states_.size())
 					return fail_drain(-EINVAL);
 				auto &st = states_[op.layer_idx];
-				if (!st.k_pool || !st.v_pool)
+				/* A latent (MLA) cache has no V pool (v_rb == 0): only its K rows move. */
+				if (!st.k_pool || (v_rb > 0u && !st.v_pool))
 					return fail_drain(-EINVAL);
 
 				if (batch.is_read) {
@@ -5664,11 +6272,13 @@ private:
 								  k_blk_bytes, kHipMemcpyDeviceToHost);
 						if (rc != 0)
 							return fail_drain(rc);
-						rc = memcpy_async(rs.v_stage.data() + static_cast<size_t>(b_rel) * v_blk_bytes,
-								  ptr_add_bytes(st.v_pool, static_cast<size_t>(phys) * v_blk_bytes),
-								  v_blk_bytes, kHipMemcpyDeviceToHost);
-						if (rc != 0)
-							return fail_drain(rc);
+						if (v_rb > 0u) {
+							rc = memcpy_async(rs.v_stage.data() + static_cast<size_t>(b_rel) * v_blk_bytes,
+									  ptr_add_bytes(st.v_pool, static_cast<size_t>(phys) * v_blk_bytes),
+									  v_blk_bytes, kHipMemcpyDeviceToHost);
+							if (rc != 0)
+								return fail_drain(rc);
+						}
 					}
 				} else {
 					write_stages.emplace_back(static_cast<size_t>(op.block_count) * k_blk_bytes, 0u);
@@ -5689,11 +6299,13 @@ private:
 									  k_blk_bytes, kHipMemcpyHostToDevice);
 							if (rc != 0)
 								return fail_drain(rc);
-							rc = memcpy_async(ptr_add_bytes(st.v_pool, static_cast<size_t>(phys) * v_blk_bytes),
-									  v_stage.data() + static_cast<size_t>(b_rel) * v_blk_bytes,
-									  v_blk_bytes, kHipMemcpyHostToDevice);
-							if (rc != 0)
-								return fail_drain(rc);
+							if (v_rb > 0u) {
+								rc = memcpy_async(ptr_add_bytes(st.v_pool, static_cast<size_t>(phys) * v_blk_bytes),
+										  v_stage.data() + static_cast<size_t>(b_rel) * v_blk_bytes,
+										  v_blk_bytes, kHipMemcpyHostToDevice);
+								if (rc != 0)
+									return fail_drain(rc);
+							}
 						} else {
 							const size_t span = static_cast<size_t>(hi - lo);
 							for (uint32_t kvh = 0u; kvh < nkvh; kvh++) {
@@ -5704,13 +6316,15 @@ private:
 										  span * k_rb, kHipMemcpyHostToDevice);
 								if (rc != 0)
 									return fail_drain(rc);
-								const uint64_t v_dev = kv_pool_row_offset(phys, kvh, lo, nkvh, v_rb);
-								const uint64_t v_src = kv_pool_row_offset(b_rel, kvh, lo, nkvh, v_rb);
-								rc = memcpy_async(ptr_add_bytes(st.v_pool, static_cast<size_t>(v_dev)),
-										  v_stage.data() + v_src,
-										  span * v_rb, kHipMemcpyHostToDevice);
-								if (rc != 0)
-									return fail_drain(rc);
+								if (v_rb > 0u) {
+									const uint64_t v_dev = kv_pool_row_offset(phys, kvh, lo, nkvh, v_rb);
+									const uint64_t v_src = kv_pool_row_offset(b_rel, kvh, lo, nkvh, v_rb);
+									rc = memcpy_async(ptr_add_bytes(st.v_pool, static_cast<size_t>(v_dev)),
+											  v_stage.data() + v_src,
+											  span * v_rb, kHipMemcpyHostToDevice);
+									if (rc != 0)
+										return fail_drain(rc);
+								}
 							}
 						}
 					}
@@ -5879,6 +6493,18 @@ private:
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
 
+	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
+	hipFunction_t fn_mla_rope_                 = nullptr;
+	hipFunction_t fn_mla_kv_commit_            = nullptr;
+	hipFunction_t fn_mla_gather_               = nullptr;
+	hipFunction_t fn_mla_absorb_q_             = nullptr;
+	hipFunction_t fn_mla_absorb_o_             = nullptr;
+	hipFunction_t fn_mla_p1_                   = nullptr;
+	hipFunction_t fn_mla_p2_                   = nullptr;
+	hipFunction_t fn_mla_flash_                = nullptr;
+	hipFunction_t fn_moe_router_noaux_         = nullptr;
+	hipFunction_t fn_mla_swiglu_limit_         = nullptr;
+
 	/* Model metadata & layer / expert slice */
 	const ModelStore                 *active_store_ = nullptr;
 	std::vector<uint8_t>              upload_scratch_;
@@ -5910,6 +6536,7 @@ private:
 	bool        has_any_shexp_         = false;
 	bool        has_any_qsa_           = false;
 	bool        has_any_ple_           = false;
+	bool        has_any_mla_           = false;
 	bool        lm_head_aliased_       = false;
 	bool        rec_history_enabled_   = false;
 	uint32_t    rec_history_max_slots_ = 0u;
@@ -5940,6 +6567,7 @@ private:
 	void                 *splitk_o_buf_        = nullptr;
 	void                 *splitk_ml_buf_       = nullptr;
 	uint32_t              splitk_max_items_    = 0u;
+	uint32_t              mla_splitk_cap_      = 1u; /* largest Split-K count the MLA decode scratch holds */
 
 	/* Dynamic VRAM scratch buffers */
 	uint32_t             scratch_tokens_    = 0u;
@@ -6020,6 +6648,21 @@ private:
 	void *mtp_hidden_buf_      = nullptr;
 	void *logits_buf_          = nullptr;
 	void *wire_f16_buf_        = nullptr;
+
+	/* DeepSeek-family MLA scratch (see ensure_scratch): projections, absorbed decode, decompressed prefill chunk */
+	void    *mla_inv_freq_buf_ = nullptr; /* float [rope_dim / 2]: YaRN-aware RoPE pair frequencies (weights-level) */
+	void    *mla_q_buf_        = nullptr; /* float [cap, n_heads * qk_head_dim] */
+	void    *mla_qa_buf_       = nullptr; /* float [cap, q_lora_rank]: q_a output */
+	void    *mla_qan_buf_      = nullptr; /* float [cap, q_lora_rank]: q_a_norm output */
+	void    *mla_kv_raw_buf_   = nullptr; /* float [cap, kv_lora_rank + rope]: kv_a output */
+	void    *mla_attn_buf_     = nullptr; /* float [cap, n_heads * v_head_dim]: attention output / flash O accumulator */
+	void    *mla_qabs_buf_     = nullptr; /* float [kMlaAbsMaxItems, n_heads, kv_lora_rank]: absorbed queries */
+	void    *mla_olat_buf_     = nullptr; /* float [kMlaAbsMaxItems, n_heads, kv_lora_rank]: latent attention outputs */
+	void    *mla_ckv_buf_      = nullptr; /* float [mla_chunk_keys_, kv_lora_rank]: gathered c_kv of one key chunk */
+	void    *mla_kpe_buf_      = nullptr; /* float [mla_chunk_keys_, max(rope, 1)]: gathered k_pe */
+	void    *mla_kvb_buf_      = nullptr; /* float [mla_chunk_keys_, n_heads * (nope + v)]: decompressed k_nope | v */
+	void    *mla_ml_buf_       = nullptr; /* float [cap, n_heads, 2]: flash running (m, l) */
+	uint32_t mla_chunk_keys_   = 0u;      /* keys per decompressed prefill chunk the scratch holds */
 };
 
 } /* anonymous namespace */
