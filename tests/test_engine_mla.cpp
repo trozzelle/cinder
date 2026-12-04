@@ -19,6 +19,7 @@
 #include "model_config.h"
 #include "model_store.h"
 #include "model_weight_manifest.h"
+#include "scheduler.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -890,6 +891,17 @@ public:
 		e.raw.insert(e.raw.end(), s.begin(), s.end());
 		kvs_.push_back(std::move(e));
 	}
+	void str_arr(const std::string &k, const std::vector<std::string> &v)
+	{
+		Kv e{k, 9u, {}};
+		app32(e.raw, 8u);
+		app64(e.raw, v.size());
+		for (const auto &s : v) {
+			app64(e.raw, s.size());
+			e.raw.insert(e.raw.end(), s.begin(), s.end());
+		}
+		kvs_.push_back(std::move(e));
+	}
 	void tensor(const std::string &name, std::vector<uint64_t> dims, uint32_t type, std::vector<uint8_t> bytes)
 	{
 		tensors_.push_back({name, std::move(dims), type, std::move(bytes)});
@@ -971,6 +983,7 @@ struct SynthOpts {
 	bool        omit_router_bias  = false;
 	bool        omit_gating_func  = false; /* no expert_gating_func key: the router bias decides sigmoid vs softmax */
 	bool        split_kv_b        = false; /* ship kv_b as per-head attn_k_b / attn_v_b (F32 weights only) */
+	bool        mtp_only          = false; /* omit every trunk layer: the standalone MTP checkpoint of a speculative draft */
 };
 
 void gguf_mat(GgufWriter &w, const SynthOpts &o, const std::string &name, const Mat &m)
@@ -1110,11 +1123,20 @@ bool write_gguf(const SynthModel &m, const std::string &path, const SynthOpts &o
 		w.f32(a + "rope.scaling.yarn_log_multiplier", 0.1f * c.yarn_mscale);
 	}
 
+	/* Placeholder pieces: the engine tests feed token ids and never detokenize. */
+	{
+		std::vector<std::string> vocab;
+		for (uint32_t i = 0u; i < c.vocab; i++)
+			vocab.push_back("t" + std::to_string(i));
+		w.str("tokenizer.ggml.model", "gpt2");
+		w.str_arr("tokenizer.ggml.tokens", vocab);
+	}
+
 	gguf_mat(w, o, "token_embd.weight", m.embed);
 	gguf_vec(w, o, "output_norm.weight", m.out_norm);
 	if (!c.tied)
 		gguf_mat(w, o, "output.weight", m.lm_head);
-	for (uint32_t l = 0u; l < c.layers; l++)
+	for (uint32_t l = 0u; !o.mtp_only && l < c.layers; l++)
 		gguf_layer(w, o, c, m.layers[l], "blk." + std::to_string(l) + ".");
 	if (c.mtp) {
 		const std::string b = "blk." + std::to_string(c.layers) + ".";
@@ -1344,7 +1366,23 @@ JsonValue hf_config_json(const SynthCfg &c, QuantKind qk)
 	return j;
 }
 
-void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const JsonValue *cfg_override = nullptr)
+/* A minimal HF tokenizer.json whose vocabulary is the placeholder pieces t0 .. t<vocab - 1>. */
+void write_tiny_tokenizer(const fs::path &dir, uint32_t vocab_size)
+{
+	JsonValue vocab = JsonValue::make_object();
+	for (uint32_t i = 0u; i < vocab_size; i++)
+		vocab["t" + std::to_string(i)] = static_cast<int64_t>(i);
+	JsonValue model = JsonValue::make_object();
+	model["type"]   = "BPE";
+	model["vocab"]  = std::move(vocab);
+	model["merges"] = JsonValue::make_array();
+	JsonValue root  = JsonValue::make_object();
+	root["model"]   = std::move(model);
+	write_text(dir / "tokenizer.json", json_stringify(root));
+}
+
+void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const JsonValue *cfg_override = nullptr,
+		   bool mtp_only = false)
 {
 	const SynthCfg &c = m.c;
 	std::vector<SfTensor> ts;
@@ -1352,7 +1390,7 @@ void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const
 	sf_vec(ts, "model.norm.weight", m.out_norm);
 	if (!c.tied)
 		sf_mat(ts, "lm_head", m.lm_head);
-	for (uint32_t l = 0u; l < c.layers; l++)
+	for (uint32_t l = 0u; !mtp_only && l < c.layers; l++)
 		sf_layer(ts, c, m.layers[l], "model.layers." + std::to_string(l) + ".");
 	if (c.mtp) {
 		const std::string p = "model.layers." + std::to_string(c.layers) + ".";
@@ -1367,6 +1405,7 @@ void write_mlx_dir(const SynthModel &m, const fs::path &dir, QuantKind qk, const
 	}
 	write_safetensors_file(dir / "model.safetensors", ts);
 	write_text(dir / "config.json", json_stringify(cfg_override ? *cfg_override : hf_config_json(c, qk)));
+	write_tiny_tokenizer(dir, c.vocab);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2358,11 +2397,12 @@ bool logits_close(const float *got, const DVec &want, double tol, const std::str
 }
 
 bool materialize(const SynthModel &m, bool gguf, QuantKind qk, bool split_kv_b, TempDir &td,
-		 const std::string &tag, std::string &path)
+		 const std::string &tag, std::string &path, bool mtp_only = false)
 {
 	if (gguf) {
 		SynthOpts o;
 		o.split_kv_b = split_kv_b;
+		o.mtp_only   = mtp_only;
 		path = (td.path / (tag + ".gguf")).string();
 		if (write_gguf(m, path, o))
 			return true;
@@ -2372,7 +2412,7 @@ bool materialize(const SynthModel &m, bool gguf, QuantKind qk, bool split_kv_b, 
 	}
 	const fs::path dir = td.path / tag;
 	fs::create_directories(dir);
-	write_mlx_dir(m, dir, qk);
+	write_mlx_dir(m, dir, qk, nullptr, mtp_only);
 	path = dir.string();
 	return true;
 }
@@ -2938,6 +2978,850 @@ void test_backend_expert_split_matches_monolithic()
 		    remote_hits);
 }
 
+/* ------------------------------------------------------------------------- */
+/* DualGpuEngine over synthetic MLA checkpoints                              */
+/* ------------------------------------------------------------------------- */
+
+/* CPU+CPU engine options over `path`: greedy, last logits dumped, FP32 wire, no host prefix cache. */
+EngineOptions engine_opts(const std::string &path, ExecMode mode)
+{
+	EngineOptions o;
+	o.mode               = mode;
+	o.model_path         = path;
+	o.first_gpu          = GpuChoice::Cpu;
+	o.second_gpu         = GpuChoice::Cpu;
+	o.prefill_gpu        = GpuChoice::Cpu;
+	o.decode_gpu         = GpuChoice::Cpu;
+	o.target_gpu         = GpuChoice::Cpu;
+	o.draft_gpu          = GpuChoice::Cpu;
+	o.context_len        = 96u;
+	o.max_tokens         = 8u;
+	o.prefill_chunk      = 64u;
+	o.draft_tokens       = 3u;
+	o.temperature        = 0.0f;
+	o.dump_logits        = true;
+	o.wire_f32           = true;
+	o.prefix_cache_slots = 0u;
+	return o;
+}
+
+bool engine_run(const EngineOptions &o, const std::vector<int32_t> &prompt, RunStats &st, const std::string &what)
+{
+	DualGpuEngine eng;
+	std::string err;
+	int rc = eng.init(o, &err);
+	if (rc == 0)
+		rc = eng.generate(prompt, o.max_tokens, st, nullptr, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: engine returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+/* `got` generated the very tokens of `ref`, and its last logits row is within tol * max(1, max|ref|) of the reference's. */
+bool same_generation(const RunStats &got, const RunStats &ref, double tol, const std::string &what)
+{
+	if (got.generated_ids != ref.generated_ids) {
+		std::fprintf(stderr, "[FAIL] %s: greedy tokens differ from the reference\n", what.c_str());
+		g_fails++;
+		return false;
+	}
+	if (ref.last_logits.empty() || got.last_logits.size() != ref.last_logits.size()) {
+		std::fprintf(stderr, "[FAIL] %s: last logits missing (%zu vs %zu values)\n", what.c_str(),
+			     got.last_logits.size(), ref.last_logits.size());
+		g_fails++;
+		return false;
+	}
+	double scale = 1.0, worst = 0.0;
+	for (size_t i = 0u; i < ref.last_logits.size(); i++) {
+		scale = std::max(scale, static_cast<double>(std::fabs(ref.last_logits[i])));
+		worst = std::max(worst, static_cast<double>(std::fabs(got.last_logits[i] - ref.last_logits[i])));
+	}
+	if (!(worst <= tol * scale)) {
+		std::fprintf(stderr, "[FAIL] %s: last logits differ by %.3e (limit %.3e)\n", what.c_str(), worst, tol * scale);
+		g_fails++;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The engine's generation is the textbook oracle's greedy continuation: the oracle, teacher-forced over
+ * prompt + generated tokens, picks every generated token with a decisive margin, and its logits at the last
+ * generated position match the dumped row.
+ */
+bool matches_oracle(const SynthModel &m, const std::vector<int32_t> &prompt, const RunStats &st, double tol,
+		    const std::string &what)
+{
+	const size_t P = prompt.size(), T = st.generated_ids.size();
+	if (T < 2u || st.last_logits.empty()) {
+		std::fprintf(stderr, "[FAIL] %s: too few generated tokens to check the oracle\n", what.c_str());
+		g_fails++;
+		return false;
+	}
+	std::vector<int32_t> seq = prompt;
+	seq.insert(seq.end(), st.generated_ids.begin(), st.generated_ids.end() - 1);
+	const OracleRun ref = run_oracle(m, seq);
+	double min_margin = 1e300;
+	for (size_t k = 0u; k < T; k++) {
+		const DVec &lg = ref.logits[P - 1u + k];
+		size_t best = 0u;
+		double scale = 1.0, second = -1e300;
+		for (size_t i = 0u; i < lg.size(); i++) {
+			scale = std::max(scale, std::fabs(lg[i]));
+			if (lg[i] > lg[best])
+				best = i;
+		}
+		for (size_t i = 0u; i < lg.size(); i++)
+			if (i != best)
+				second = std::max(second, lg[i]);
+		if (static_cast<int32_t>(best) != st.generated_ids[k]) {
+			std::fprintf(stderr, "[FAIL] %s: generated token %zu is %d, the oracle's greedy token is %zu\n",
+				     what.c_str(), k, st.generated_ids[k], best);
+			g_fails++;
+			return false;
+		}
+		min_margin = std::min(min_margin, (lg[best] - second) / scale);
+	}
+	if (!(min_margin > 1e-3)) {
+		std::fprintf(stderr, "[FAIL] %s: greedy margin %.2e is a near-tie (reseed the synthetic model)\n", what.c_str(),
+			     min_margin);
+		g_fails++;
+		return false;
+	}
+	return logits_close(st.last_logits.data(), ref.logits[P + T - 2u], tol, what + " / last logits",
+			    static_cast<uint32_t>(P + T - 2u));
+}
+
+struct EngineModel {
+	SynthModel  m;
+	std::string path;     /* the full checkpoint */
+	std::string mtp_path; /* its standalone MTP slice (empty when the model has no MTP block) */
+};
+
+bool make_engine_model(const SynthCfg &c, uint32_t seed, QuantKind qk, bool gguf, TempDir &td, const std::string &tag,
+		       EngineModel &em)
+{
+	em.m = gen_model(c, seed, qk);
+	if (!materialize(em.m, gguf, qk, false, td, tag, em.path))
+		return false;
+	return !c.mtp || materialize(em.m, gguf, qk, false, td, tag + "_mtp", em.mtp_path, /*mtp_only=*/true);
+}
+
+struct EngineVariant {
+	const char *name;
+	SynthCfg    cfg;
+	QuantKind   qk;
+	bool        gguf;
+	double      tol; /* against the oracle, relative to max(1, max |logit|) */
+};
+
+std::vector<EngineVariant> engine_variants()
+{
+	std::vector<EngineVariant> v;
+	v.push_back({"GGUF F32: dense layer 0, LoRA-Q, interleaved RoPE, MTP", SynthCfg{}, QuantKind::None, true, 2e-3});
+	{
+		SynthCfg c;
+		c.vocab = 6u; /* few tokens: the MTP drafter often agrees with the target, so accepted drafts get exercised */
+		v.push_back({"GGUF F32: 6-token vocabulary, MTP drafts often accepted", c, QuantKind::None, true, 2e-3});
+	}
+	v.push_back({"GGUF Q8_0 weights, MTP", SynthCfg{}, QuantKind::Q8_0, true, 4e-3});
+	{
+		SynthCfg c;
+		c.hf_model_type = "glm4_moe_lite";
+		c.n_shared      = 2u;
+		v.push_back({"MLX 4-bit affine: GLM-4.7-Flash layout, two shared experts, MTP", c, QuantKind::Mlx4, false, 4e-3});
+	}
+	{
+		SynthCfg c;
+		c.hf_model_type  = "glm4_moe_lite";
+		c.nope           = 32u;
+		c.presplit_kv_b  = true;
+		v.push_back({"MLX 4-bit affine: mlx-lm pre-split kv_b (embed_q / unembed_out), MTP", c, QuantKind::Mlx4, false, 4e-3});
+	}
+	{
+		SynthCfg c;
+		c.hf_model_type = "kimi_k2";
+		c.use_nope      = true;
+		c.swiglu_limit  = 0.45f;
+		c.tied          = true;
+		c.first_dense   = 0u;
+		c.mtp           = false;
+		v.push_back({"HF F32 kimi_k2: NoPE, SwiGLU limit, tied embeddings, every layer MoE", c, QuantKind::None, false, 2e-3});
+	}
+	return v;
+}
+
+/* Runs `prompts` through submit_batch_request() / step_batch() on one engine; out[i] is request i's final stats. */
+int run_batched(const EngineOptions &opts, const std::vector<std::vector<int32_t>> &prompts, uint32_t max_tokens,
+		std::vector<RunStats> &out, std::string *err)
+{
+	DualGpuEngine eng;
+	int rc = eng.init(opts, err);
+	if (rc != 0)
+		return rc;
+	const size_t n = prompts.size();
+	out.assign(n, RunStats{});
+	std::vector<int> rcs(n, -1);
+	size_t done = 0u;
+	for (size_t i = 0u; i < n; i++) {
+		BatchSubmitItem item{};
+		item.req.prompt_ids = prompts[i];
+		item.req.max_tokens = max_tokens;
+		item.on_done = [&, i](int cb_rc, const RunStats &st, const std::string &cb_err) {
+			rcs[i] = cb_rc;
+			out[i] = st;
+			if (cb_rc != 0 && err)
+				*err = cb_err;
+			done++;
+		};
+		rc = eng.submit_batch_request(std::move(item));
+		if (rc != 0)
+			return rc;
+	}
+	std::string step_err;
+	while (done < n) {
+		if (!eng.step_batch(&step_err, false) && done < n) {
+			if (err)
+				*err = step_err.empty() ? "the batch stalled" : step_err;
+			return -EIO;
+		}
+	}
+	for (size_t i = 0u; i < n; i++)
+		if (rcs[i] != 0)
+			return rcs[i];
+	return 0;
+}
+
+/* ---- Placement sizing ------------------------------------------------------ */
+
+struct SizingModel {
+	std::unique_ptr<ModelStore> store;
+	ModelConfig                 cfg;
+};
+
+/*
+ * Opens a tiny synthetic checkpoint (negligible stored weight bytes) and scales the attention geometry of its
+ * config to DeepSeek-V3 class: placement reads weight sizes from the store and every shape from the config.
+ */
+bool open_sizing_model(const std::string &path, uint32_t n_heads, SizingModel &sm)
+{
+	std::string err;
+	if (open_model_store(path, sm.store, &err) != 0 || sm.store->parse_model_config(sm.cfg, &err) != 0) {
+		std::fprintf(stderr, "[FAIL] cannot open '%s': %s\n", path.c_str(), err.c_str());
+		g_fails++;
+		return false;
+	}
+	ModelConfig &c         = sm.cfg;
+	c.max_seq_len          = 1u << 20;
+	c.n_heads              = n_heads;
+	c.mla.q_lora_rank      = 1536u;
+	c.mla.kv_lora_rank     = 512u;
+	c.mla.qk_nope_head_dim = 128u;
+	c.mla.qk_rope_head_dim = 64u;
+	c.mla.v_head_dim       = 128u;
+	c.head_dim             = c.mla.qk_head_dim();
+	c.rotary_dim           = c.mla.rope_dim();
+	return true;
+}
+
+/* A layer-split placement leaves the R9700 `layers` trunk layers (forward) or tail layers (reverse). */
+uint32_t hip_layers_of(const SizingModel &sm, EngineOptions o, bool hip_first)
+{
+	o.mode       = ExecMode::LayerSplit;
+	o.first_gpu  = hip_first ? GpuChoice::Hip : GpuChoice::Metal;
+	o.second_gpu = hip_first ? GpuChoice::Metal : GpuChoice::Hip;
+	const uint32_t split = resolve_split_layer(*sm.store, sm.cfg, o);
+	return hip_first ? split : sm.cfg.n_layers - split;
+}
+
+/* resolve_hip_budget_bytes() charges 90% of the cap. */
+constexpr double kHipUsableShare = 0.9;
+
+/* K-plane bytes of one DeepSeek-V3-class layer (576-element latent rows) in the paged pool of `slots` slots of `ctx` tokens. */
+uint64_t latent_layer_kv_bytes(KvCacheType k, uint32_t slots, uint32_t ctx)
+{
+	return KvBlockPool::default_pool_blocks(slots, ctx, 0u) * kKvBlockSize * kv_row_bytes(k, 576u);
+}
+
+/* The KV charge per layer is one compressed [c_kv | k_pe] row per token (1152 B in F16), K plane only. */
+void sizing_charges_latent_kv_row(const std::string &path)
+{
+	SizingModel sm;
+	if (!open_sizing_model(path, 16u, sm))
+		return;
+	EngineOptions o;
+	o.context_len        = 131072u;
+	o.max_batch_size     = 8u;
+	o.hip_vram_budget_gb = 19.9f;
+	const double budget  = o.hip_vram_budget_gb * 1e9 * kHipUsableShare;
+	const double per     = static_cast<double>(latent_layer_kv_bytes(KvCacheType::F16, 8u, 131072u));
+	/* 2 GB bounds every byte placement charges besides the KV pool (scratch, embedding, weights, kv_b) */
+	const uint32_t lo    = static_cast<uint32_t>(std::floor((budget - 2.0e9) / (per * 1.02)));
+	const uint32_t hi    = static_cast<uint32_t>(std::floor(budget / per));
+	for (int dir = 0; dir < 2; dir++) {
+		const uint32_t got = hip_layers_of(sm, o, dir == 0);
+		if (got < lo || got > hi) {
+			std::fprintf(stderr, "[FAIL] latent KV placement (%s): %u R9700 layers, expected %u..%u\n",
+				     dir == 0 ? "trunk" : "tail", got, lo, hi);
+			g_fails++;
+			return;
+		}
+	}
+}
+
+/* MLA has no V plane: the V cache type cannot move a placement. */
+void sizing_ignores_v_cache_type(const std::string &path)
+{
+	SizingModel sm;
+	if (!open_sizing_model(path, 16u, sm))
+		return;
+	for (KvCacheType k : {KvCacheType::F16, KvCacheType::Q8_0}) {
+		EngineOptions o;
+		o.context_len        = 131072u;
+		o.max_batch_size     = 8u;
+		o.kv_type_k          = k;
+		o.hip_vram_budget_gb = static_cast<float>(
+			(12.5 * static_cast<double>(latent_layer_kv_bytes(k, 8u, 131072u)) + 5.0e8) / (1e9 * kHipUsableShare));
+		for (int dir = 0; dir < 2; dir++) {
+			o.kv_type_v        = KvCacheType::F16;
+			const uint32_t f16 = hip_layers_of(sm, o, dir == 0);
+			o.kv_type_v        = KvCacheType::Q4_0;
+			const uint32_t q4  = hip_layers_of(sm, o, dir == 0);
+			CHECK(f16 == q4, "--kv-type-v does not change where MLA layers are placed");
+			CHECK(f16 > 1u && f16 < sm.cfg.n_layers - 1u, "the budget is tight enough to cut the model");
+		}
+	}
+}
+
+/* The absorbed kv_b (dense FP32 on the R9700) is charged per layer, however small the stored kv_b is. */
+void sizing_charges_dense_kv_b(const std::string &path)
+{
+	SizingModel sm;
+	if (!open_sizing_model(path, 128u, sm))
+		return;
+	EngineOptions o;
+	o.context_len        = 512u;
+	o.matmul_path        = MatmulPath::Scalar; /* no decompressed-prefill scratch: the dense kv_b dominates */
+	o.hip_vram_budget_gb = 1.275f;
+	const double budget  = o.hip_vram_budget_gb * 1e9 * kHipUsableShare;
+	const double dense   = 128.0 * (128.0 + 128.0) * 512.0 * sizeof(float); /* H * (nope + v) * kv_lora * 4 B */
+	const uint32_t lo    = static_cast<uint32_t>(std::floor((budget - 1.5e8) / (dense * 1.02)));
+	const uint32_t hi    = static_cast<uint32_t>(std::floor(budget / dense));
+	CHECK(lo > 0.35 * sm.cfg.n_layers + 1.0, "the window sits above the unconstrained 35% target");
+	for (int dir = 0; dir < 2; dir++) {
+		const uint32_t got = hip_layers_of(sm, o, dir == 0);
+		if (got < lo || got > hi) {
+			std::fprintf(stderr, "[FAIL] dense kv_b placement (%s): %u R9700 layers, expected %u..%u\n",
+				     dir == 0 ? "trunk" : "tail", got, lo, hi);
+			g_fails++;
+			return;
+		}
+	}
+}
+
+/* Expert-split with the R9700 as trunk: latent KV beyond the cap forces every expert but one off it. */
+void sizing_expert_split_follows_latent_kv(const std::string &path)
+{
+	SizingModel sm;
+	if (!open_sizing_model(path, 16u, sm))
+		return;
+	EngineOptions o;
+	o.mode               = ExecMode::ExpertSplit;
+	o.first_gpu          = GpuChoice::Hip;
+	o.second_gpu         = GpuChoice::Metal;
+	o.context_len        = 65536u;
+	o.max_batch_size     = 8u;
+	const double tokens  = static_cast<double>(sm.cfg.n_layers) * static_cast<double>(o.max_batch_size) * o.context_len;
+	/* between a K + V charge at head_dim 192 (768 B per token and layer) and the real latent row (1152 B) */
+	o.hip_vram_budget_gb = static_cast<float>(0.5 * tokens * (1152.0 + 768.0) / (1e9 * kHipUsableShare));
+	CHECK(resolve_hip_experts(*sm.store, sm.cfg, o) == sm.cfg.n_experts - 1u,
+	      "latent KV that does not fit pushes all but one expert to the worker");
+	o.kv_type_v = KvCacheType::Q4_0;
+	CHECK(resolve_hip_experts(*sm.store, sm.cfg, o) == sm.cfg.n_experts - 1u,
+	      "the V cache type does not change the expert split");
+	o.kv_type_v          = KvCacheType::F16;
+	o.context_len        = 512u;
+	o.max_batch_size     = 1u;
+	o.hip_vram_budget_gb = 28.0f;
+	CHECK(resolve_hip_experts(*sm.store, sm.cfg, o) == 3u, "an ample budget keeps the default 35% on the worker");
+}
+
+void test_engine_placement_sizes_mla()
+{
+	TempDir td("engine_sizing");
+	SynthCfg c;
+	c.layers = 24u;
+	c.mtp    = false;
+	const SynthModel m = gen_model(c, 8100u, QuantKind::None);
+	std::string path;
+	if (!materialize(m, true, QuantKind::None, false, td, "m", path))
+		return;
+	const int fails_before = g_fails;
+	sizing_charges_latent_kv_row(path);
+	sizing_ignores_v_cache_type(path);
+	sizing_charges_dense_kv_b(path);
+	sizing_expert_split_follows_latent_kv(path);
+	if (g_fails == fails_before)
+		std::printf("[PASS] placement sizes MLA KV as a K-only latent row and charges the dense absorbed kv_b\n");
+}
+
+/* ---- KV cache types ----------------------------------------------------------- */
+
+/* NoPE caches 32-element latent rows (a Q8_0 block) although its head_dim is 16. */
+void kv_type_q8_over_nope_latent_row()
+{
+	TempDir td("engine_kvt_nope");
+	SynthCfg nope;
+	nope.use_nope = true;
+	nope.mtp      = false;
+	EngineModel mn;
+	if (!make_engine_model(nope, 7400u, QuantKind::None, true, td, "nope", mn))
+		return;
+	const std::vector<int32_t> prompt = rand_tokens(740u, 12u, nope.vocab);
+	EngineOptions o = engine_opts(mn.path, ExecMode::SingleCpu);
+	o.max_tokens    = 4u;
+	RunStats f16, q8;
+	if (!engine_run(o, prompt, f16, "NoPE F16 latent cache"))
+		return;
+	o.kv_type_k = KvCacheType::Q8_0;
+	o.kv_type_v = KvCacheType::Q4_0; /* no V plane: this type is never used */
+	if (!engine_run(o, prompt, q8, "NoPE Q8_0 latent cache"))
+		return;
+	CHECK(q8.generated_ids.size() == f16.generated_ids.size(), "the Q8_0 cache generates as many tokens");
+	CHECK(max_abs_diff(q8.last_logits.data(), f16.last_logits.data(), f16.last_logits.size()) < 0.25f,
+	      "a Q8_0 latent cache stays close to the F16 one");
+}
+
+/* 40-element rows cannot form Q8_0 blocks, and the V type is not constrained by any width at all. */
+void kv_type_validation_uses_latent_row()
+{
+	TempDir td("engine_kvt_dflt");
+	SynthCfg dflt;
+	dflt.mtp = false;
+	EngineModel md;
+	if (!make_engine_model(dflt, 7401u, QuantKind::None, true, td, "dflt", md))
+		return;
+	DualGpuEngine eng;
+	std::string err;
+	EngineOptions od = engine_opts(md.path, ExecMode::SingleCpu);
+	od.kv_type_k = KvCacheType::Q8_0;
+	CHECK(eng.init(od, &err) == -EINVAL, "a Q8_0 K cache over a 40-element latent row is rejected");
+	od.kv_type_k = KvCacheType::F16;
+	od.kv_type_v = KvCacheType::Q8_0;
+	CHECK(eng.init(od, &err) == 0, "an MLA cache has no V plane, so --kv-type-v never meets head_dim");
+}
+
+void test_engine_kv_types_follow_latent_row()
+{
+	kv_type_q8_over_nope_latent_row();
+	kv_type_validation_uses_latent_row();
+	std::printf("[PASS] KV cache types are validated against the latent row, and V is unconstrained\n");
+}
+
+/* ---- Execution modes ---------------------------------------------------------- */
+
+void test_engine_modes_match_single_cpu()
+{
+	TempDir td("engine_modes");
+	const std::vector<EngineVariant> variants = engine_variants();
+	uint64_t mtp_drafted = 0u, mtp_accepted = 0u;
+	for (size_t vi = 0u; vi < variants.size(); vi++) {
+		const EngineVariant &V = variants[vi];
+		const std::string tag  = V.name;
+		EngineModel em;
+		if (!make_engine_model(V.cfg, 7000u + static_cast<uint32_t>(vi), V.qk, V.gguf, td, "m" + std::to_string(vi), em))
+			return;
+		constexpr uint32_t kPrompt = 20u;
+		const std::vector<int32_t> prompt = rand_tokens(700u + static_cast<uint32_t>(vi), kPrompt, V.cfg.vocab);
+		const EngineOptions single = engine_opts(em.path, ExecMode::SingleCpu);
+
+		RunStats ref;
+		if (!engine_run(single, prompt, ref, tag + " / single-cpu"))
+			return;
+		CHECK(ref.generated_ids.size() == single.max_tokens, "single-cpu generates every requested token");
+		if (!matches_oracle(em.m, prompt, ref, V.tol, tag + " / single-cpu"))
+			return;
+
+		/* layer-split: an explicit cut, the automatic cut, and the FP16 hidden-state wire */
+		for (int variant = 0; variant < 3; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::LayerSplit;
+			o.split_layer   = (variant == 1) ? 0u : 1u;
+			o.wire_f32      = (variant != 2);
+			const std::string what = tag + (variant == 0 ? " / layer-split" : variant == 1 ? " / layer-split, auto cut"
+											       : " / layer-split, FP16 wire");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, o.wire_f32 ? 1e-4 : 5e-3, what))
+				return;
+			CHECK(st.handoff_count > 0u, "layer-split hands the residual across");
+		}
+
+		/* expert-split: 3 of 8 experts on the worker, the automatic ratio, and the FP16 wire */
+		for (int variant = 0; variant < 3; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::ExpertSplit;
+			o.expert_ratio  = (variant == 1) ? 0.0f : 0.375f;
+			o.wire_f32      = (variant != 2);
+			const std::string what = tag + (variant == 0 ? " / expert-split" : variant == 1 ? " / expert-split, auto ratio"
+											       : " / expert-split, FP16 wire");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, o.wire_f32 ? 1e-4 : 5e-3, what))
+				return;
+			CHECK(st.expert_split_count == 3u, "3 of the 8 routed experts live on the worker");
+			CHECK(st.expert_split_active_layers > 0u, "the worker serves routed experts");
+			if (V.cfg.first_dense > 0u)
+				CHECK(st.expert_split_skip_layers > 0u, "the leading dense layers run locally");
+		}
+
+		/* prefill-decode: one overlapped pass, then chunked prefill streaming through the ring */
+		for (int variant = 0; variant < 2; variant++) {
+			EngineOptions o = single;
+			o.mode          = ExecMode::PrefillDecode;
+			o.prefill_chunk = (variant == 0) ? 64u : 6u;
+			const std::string what = tag + (variant == 0 ? " / prefill-decode" : " / prefill-decode, chunked");
+			RunStats st;
+			if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 1e-4, what))
+				return;
+			CHECK(st.state_transfer_bytes ==
+				      static_cast<size_t>(V.cfg.layers) * kPrompt * V.cfg.row_elems() * sizeof(uint16_t),
+			      "prefill-decode streams one latent K row per token per layer and no V rows");
+		}
+
+		/* native MTP speculation: embedded block, standalone MTP checkpoint, chunk-by-chunk MTP prefill */
+		if (V.cfg.mtp) {
+			for (int variant = 0; variant < 3; variant++) {
+				EngineOptions o = single;
+				o.mode          = ExecMode::Speculative;
+				o.draft_mode    = DraftMode::Mtp;
+				if (variant == 1)
+					o.mtp_model_path = em.mtp_path;
+				if (variant == 2)
+					o.prefill_chunk = 7u;
+				const std::string what = tag + (variant == 0 ? " / native MTP" : variant == 1
+											 ? " / native MTP, standalone checkpoint"
+											 : " / native MTP, chunked prefill");
+				RunStats st;
+				if (!engine_run(o, prompt, st, what) || !same_generation(st, ref, 1e-4, what))
+					return;
+				CHECK(st.spec_zero_replay, "an attention-only target speculates without replay");
+				CHECK(st.spec_rounds > 0u && st.spec_drafted > 0u, "the MTP block drafted tokens");
+				mtp_drafted += st.spec_drafted;
+				mtp_accepted += st.spec_accepted;
+			}
+		}
+	}
+	if (!(mtp_accepted > 0u && mtp_accepted < mtp_drafted)) {
+		std::fprintf(stderr,
+			     "[FAIL] the MTP runs must accept some drafts and reject others (verification, KV refresh and rollback), "
+			     "got %llu of %llu\n",
+			     static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+		g_fails++;
+		return;
+	}
+	std::printf("[PASS] DualGpuEngine MLA CPU+CPU: layer-split / expert-split / prefill-decode / native MTP == single-cpu "
+		    "(%zu checkpoints; MTP accepted %llu of %llu drafts)\n",
+		    variants.size(), static_cast<unsigned long long>(mtp_accepted), static_cast<unsigned long long>(mtp_drafted));
+}
+
+/* ---- Embeddings ---------------------------------------------------------------- */
+
+/* The oracle's per-token final hidden states pooled the way embed_sequence() pools them, optionally scaled to unit length. */
+DVec pooled_oracle_hidden(const OracleRun &ref, EmbedPoolMode pool, bool l2)
+{
+	DVec v = ref.hn.back();
+	if (pool == EmbedPoolMode::Mean) {
+		v.assign(v.size(), 0.0);
+		for (const DVec &h : ref.hn)
+			for (size_t j = 0u; j < h.size(); j++)
+				v[j] += h[j] / static_cast<double>(ref.hn.size());
+	}
+	if (l2) {
+		double norm_sq = 0.0;
+		for (double x : v)
+			norm_sq += x * x;
+		for (double &x : v)
+			x /= std::sqrt(norm_sq);
+	}
+	return v;
+}
+
+/*
+ * Every pooling mode of embed_sequence() on a fresh engine matches the oracle, and the engine still generates the
+ * reference tokens afterwards (the embedding released slot 0's latent blocks).
+ */
+bool embeddings_match_oracle(const EngineOptions &o, const std::vector<int32_t> &prompt, const OracleRun &ref,
+			     const RunStats &want_gen, double tol, const std::string &what)
+{
+	DualGpuEngine eng;
+	std::string err;
+	int rc = eng.init(o, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: init returned %d (%s)\n", what.c_str(), rc, err.c_str());
+		g_fails++;
+		return false;
+	}
+	static const struct {
+		EmbedPoolMode pool;
+		bool          l2;
+		const char   *name;
+	} kPools[] = {{EmbedPoolMode::Mean, false, "mean"},
+		      {EmbedPoolMode::LastToken, false, "last token"},
+		      {EmbedPoolMode::Mean, true, "mean, unit length"}};
+	for (const auto &p : kPools) {
+		std::vector<float> got;
+		rc = eng.embed_sequence(prompt, p.pool, p.l2, got, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding: returned %d (%s)\n", what.c_str(), p.name, rc,
+				     err.c_str());
+			g_fails++;
+			return false;
+		}
+		const DVec want = pooled_oracle_hidden(ref, p.pool, p.l2);
+		double scale = 1.0, worst = 0.0;
+		for (double w : want)
+			scale = std::max(scale, std::fabs(w));
+		if (got.size() != want.size()) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding: %zu values, expected %zu\n", what.c_str(), p.name,
+				     got.size(), want.size());
+			g_fails++;
+			return false;
+		}
+		for (size_t j = 0u; j < want.size(); j++)
+			worst = std::max(worst, std::fabs(static_cast<double>(got[j]) - want[j]));
+		if (!(worst <= tol * scale)) {
+			std::fprintf(stderr, "[FAIL] %s / %s embedding differs from the oracle by %.3e (limit %.3e)\n",
+				     what.c_str(), p.name, worst, tol * scale);
+			g_fails++;
+			return false;
+		}
+	}
+	RunStats st;
+	rc = eng.generate(prompt, o.max_tokens, st, nullptr, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "[FAIL] %s: generating after the embeddings returned %d (%s)\n", what.c_str(), rc,
+			     err.c_str());
+		g_fails++;
+		return false;
+	}
+	return same_generation(st, want_gen, 1e-4, what + " / generation after the embeddings");
+}
+
+void test_engine_embeddings_match_oracle()
+{
+	TempDir td("engine_embed");
+	SynthCfg c;
+	EngineModel em;
+	if (!make_engine_model(c, 7500u, QuantKind::None, true, td, "m", em))
+		return;
+	const std::vector<int32_t> prompt = rand_tokens(750u, 22u, c.vocab);
+	const OracleRun ref = run_oracle(em.m, prompt);
+	const EngineOptions single = engine_opts(em.path, ExecMode::SingleCpu);
+	RunStats want_gen;
+	if (!engine_run(single, prompt, want_gen, "single-cpu reference generation"))
+		return;
+
+	struct Case {
+		const char *name;
+		ExecMode    mode;
+		uint32_t    chunk;
+	};
+	const Case cases[] = {{"single-cpu", ExecMode::SingleCpu, 64u},
+			      {"single-cpu, chunked prefill", ExecMode::SingleCpu, 6u},
+			      {"layer-split", ExecMode::LayerSplit, 64u},
+			      {"layer-split, chunked prefill", ExecMode::LayerSplit, 6u},
+			      {"expert-split", ExecMode::ExpertSplit, 64u},
+			      {"prefill-decode", ExecMode::PrefillDecode, 64u},
+			      {"native MTP target", ExecMode::Speculative, 64u}};
+	for (const Case &k : cases) {
+		EngineOptions o = single;
+		o.mode          = k.mode;
+		o.prefill_chunk = k.chunk;
+		o.split_layer   = 1u;
+		o.expert_ratio  = 0.375f;
+		if (k.mode == ExecMode::Speculative)
+			o.draft_mode = DraftMode::Mtp;
+		if (!embeddings_match_oracle(o, prompt, ref, want_gen, 2e-3, k.name))
+			return;
+	}
+	std::printf("[PASS] embedding pooling over MLA == oracle (single-cpu / layer-split / expert-split / prefill-decode / "
+		    "MTP target)\n");
+}
+
+/* ---- Batched decode ------------------------------------------------------------ */
+
+void test_engine_batched_slots_match_single_slot()
+{
+	TempDir td("engine_batch");
+	SynthCfg c;
+	EngineModel em;
+	if (!make_engine_model(c, 7300u, QuantKind::None, true, td, "m", em))
+		return;
+	const uint32_t lens[4] = {6u, 21u, 3u, 35u};
+	std::vector<std::vector<int32_t>> prompts;
+	for (uint32_t i = 0u; i < 4u; i++)
+		prompts.push_back(rand_tokens(730u + i, lens[i], c.vocab));
+	constexpr uint32_t kTokens = 6u;
+
+	EngineOptions one = engine_opts(em.path, ExecMode::SingleCpu);
+	one.max_tokens    = kTokens;
+	one.prefill_chunk = 4u; /* chunked prefill interleaves with the other slots' decode steps */
+	std::vector<RunStats> ref(prompts.size());
+	for (size_t i = 0u; i < prompts.size(); i++)
+		if (!engine_run(one, prompts[i], ref[i], "single-slot reference " + std::to_string(i)))
+			return;
+
+	for (int mode = 0; mode < 4; mode++) {
+		EngineOptions o  = one;
+		o.max_batch_size = 4u;
+		const char *name = "single-cpu";
+		if (mode == 1) {
+			o.mode        = ExecMode::LayerSplit;
+			o.split_layer = 1u;
+			name          = "layer-split";
+		} else if (mode == 2) {
+			o.mode         = ExecMode::ExpertSplit;
+			o.expert_ratio = 0.375f;
+			name           = "expert-split";
+		} else if (mode == 3) {
+			o.mode       = ExecMode::Speculative; /* four requests at once decode batched on the target */
+			o.draft_mode = DraftMode::Mtp;
+			name         = "native MTP target";
+		}
+		std::vector<RunStats> st;
+		std::string err;
+		const int rc = run_batched(o, prompts, kTokens, st, &err);
+		if (rc != 0) {
+			std::fprintf(stderr, "[FAIL] batched %s: engine returned %d (%s)\n", name, rc, err.c_str());
+			g_fails++;
+			return;
+		}
+		for (size_t i = 0u; i < prompts.size(); i++)
+			if (!same_generation(st[i], ref[i], 1e-4, std::string("batched ") + name + " slot " + std::to_string(i)))
+				return;
+	}
+	std::printf("[PASS] batched decode over 4 slots (single-cpu / layer-split / expert-split / MTP target) == single-slot\n");
+}
+
+/* ---- Prefix sharing --------------------------------------------------------------- */
+
+void test_engine_prefix_sharing_over_latent_blocks()
+{
+	TempDir td("engine_prefix");
+	SynthCfg c;
+	c.mtp = false;
+	EngineModel em;
+	if (!make_engine_model(c, 7500u, QuantKind::None, true, td, "m", em))
+		return;
+	/* B shares A's first 33 tokens: two full 16-token latent blocks plus one more token. */
+	const std::vector<int32_t> a = rand_tokens(750u, 40u, c.vocab);
+	std::vector<int32_t> b(a.begin(), a.begin() + 33u);
+	const std::vector<int32_t> tail = rand_tokens(751u, 7u, c.vocab);
+	b.insert(b.end(), tail.begin(), tail.end());
+
+	EngineOptions o  = engine_opts(em.path, ExecMode::SingleCpu);
+	o.max_tokens     = 6u;
+	o.max_batch_size = 2u;
+	RunStats ref_a, ref_b;
+	if (!engine_run(o, a, ref_a, "cold A") || !engine_run(o, b, ref_b, "cold B"))
+		return;
+
+	/* sequentially: B pins A's sealed (now warm) blocks, no host cache involved */
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, "init");
+		RunStats sa, sb;
+		CHECK(eng.generate(a, o.max_tokens, sa, nullptr, &err) == 0, "generate A");
+		CHECK(!sa.prefix_cache_hit, "the first request finds nothing to share");
+		CHECK(eng.generate(b, o.max_tokens, sb, nullptr, &err) == 0, "generate B");
+		CHECK(sb.prefix_cache_hit && sb.cached_prompt_tokens == 32u && sb.prefill_tokens_computed == 8u,
+		      "B reuses the two sealed latent blocks and prefills only the other 8 tokens");
+		CHECK(eng.kv_pool_stats().pool.shared_block_hits >= 2u, "the pool counted two shared blocks");
+		if (!same_generation(sa, ref_a, 1e-4, "A") || !same_generation(sb, ref_b, 1e-4, "B over shared blocks"))
+			return;
+	}
+
+	/* concurrently: B joins while A decodes and shares A's live (active) blocks */
+	{
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(o, &err) == 0, "init");
+		RunStats st[2];
+		int rcs[2] = {-1, -1};
+		size_t done = 0u;
+		auto submit = [&](size_t i, const std::vector<int32_t> &p) {
+			BatchSubmitItem item{};
+			item.req.prompt_ids = p;
+			item.req.max_tokens = o.max_tokens;
+			item.on_done = [&, i](int rc, const RunStats &s, const std::string &) {
+				rcs[i] = rc;
+				st[i]  = s;
+				done++;
+			};
+			return eng.submit_batch_request(std::move(item));
+		};
+		CHECK(submit(0u, a) == 0, "submit A");
+		std::string step_err;
+		while (eng.batch_status().decoding_slots == 0u && done == 0u)
+			CHECK(eng.step_batch(&step_err, false), "A reaches decode");
+		CHECK(submit(1u, b) == 0, "submit B");
+		while (done < 2u)
+			CHECK(eng.step_batch(&step_err, false) || done == 2u, "the batch drains");
+		CHECK(rcs[0] == 0 && rcs[1] == 0, "both requests complete");
+		CHECK(st[1].prefix_cache_hit && st[1].cached_prompt_tokens == 32u, "B pins A's active blocks");
+		if (!same_generation(st[0], ref_a, 1e-4, "A (shared)") || !same_generation(st[1], ref_b, 1e-4, "B (sharing A live)"))
+			return;
+	}
+	std::printf("[PASS] CoW prefix sharing over compressed latent blocks (warm and live), engine level\n");
+}
+
+/* ---- Host-RAM snapshots through native MTP ---------------------------------------- */
+
+void test_engine_mtp_snapshot_prefix_cache()
+{
+	TempDir td("engine_mtpcache");
+	SynthCfg c; /* MTP block present */
+	EngineModel em;
+	if (!make_engine_model(c, 7600u, QuantKind::None, true, td, "m", em))
+		return;
+	const std::vector<int32_t> a = rand_tokens(760u, 20u, c.vocab);
+
+	EngineOptions o        = engine_opts(em.path, ExecMode::Speculative);
+	o.draft_mode           = DraftMode::Mtp;
+	o.max_tokens           = 7u;
+	o.prefix_cache_slots   = 4u;
+	o.prefix_cache_mb      = 64u;
+	DualGpuEngine eng;
+	std::string err;
+	CHECK(eng.init(o, &err) == 0, "init");
+	RunStats sa;
+	CHECK(eng.generate(a, o.max_tokens, sa, nullptr, &err) == 0, "generate A");
+	CHECK(sa.spec_rounds > 0u, "A decoded speculatively");
+	CHECK(eng.prefix_cache_stats().entries >= 1u, "the finished request left a snapshot behind");
+
+	/* A's snapshot covers its prompt and every generated token but the last; B continues that exact history. */
+	std::vector<int32_t> b = a;
+	b.insert(b.end(), sa.generated_ids.begin(), sa.generated_ids.end());
+	const std::vector<int32_t> tail = rand_tokens(761u, 4u, c.vocab);
+	b.insert(b.end(), tail.begin(), tail.end());
+	RunStats sb;
+	CHECK(eng.generate(b, 6u, sb, nullptr, &err) == 0, "generate B");
+	CHECK(sb.prefix_cache_hit && sb.cached_prompt_tokens == a.size() + sa.generated_ids.size() - 1u,
+	      "B restores the latent KV, the MTP cache and the boundary hidden state of A's snapshot");
+	CHECK(eng.prefix_cache_stats().hits >= 1u, "the host snapshot cache counted the hit");
+
+	EngineOptions cold = o;
+	cold.prefix_cache_slots = 0u;
+	cold.max_tokens         = 6u;
+	RunStats ref_b;
+	if (!engine_run(cold, b, ref_b, "cold B") || !same_generation(sb, ref_b, 1e-4, "B restored from a snapshot"))
+		return;
+	std::printf("[PASS] host snapshot of a native-MTP request restores the compressed KV and MTP cache\n");
+}
+
 } /* namespace */
 
 int main()
@@ -2960,6 +3844,13 @@ int main()
 	test_backend_kv_cache_types();
 	test_backend_prefix_cache_over_latent_blocks();
 	test_backend_expert_split_matches_monolithic();
+	test_engine_placement_sizes_mla();
+	test_engine_kv_types_follow_latent_row();
+	test_engine_modes_match_single_cpu();
+	test_engine_batched_slots_match_single_slot();
+	test_engine_embeddings_match_oracle();
+	test_engine_prefix_sharing_over_latent_blocks();
+	test_engine_mtp_snapshot_prefix_cache();
 	test_yarn_scale_and_frequencies();
 	test_rope_rotation();
 	test_route_noaux_tc_worked_example();
