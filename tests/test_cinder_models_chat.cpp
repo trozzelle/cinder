@@ -5,7 +5,9 @@
  * MLX / single-GGUF / multi-shard GGUF file selection, local model cache
  * listing/resolution/removal (with path-traversal and symlink guards),
  * chat CLI argument parsing, SSE streaming parser, and loopback POSIX-socket
- * HTTP/1.1 + chunked SSE client helpers.
+ * HTTP/1.1 + chunked SSE client helpers, FP4/FP8/EXL3/CT weight-format
+ * detection for pulled safetensors repos, and chat --json-schema / --tools /
+ * --tool-choice / --stats request wiring.
  */
 
 #include "cli/cinder_chat.h"
@@ -20,8 +22,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <netinet/in.h>
+#include <sstream>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -589,6 +594,517 @@ void test_loopback_http_client()
 	std::printf("  [PASS] loopback POSIX-socket HTTP GET/POST chunked SSE client & cancel\n");
 }
 
+std::string read_file_str(const std::string &path)
+{
+	std::ifstream ifs(path);
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	return oss.str();
+}
+
+/* Run fn with stdout/stderr redirected to temp files; returns fn's result. */
+int run_captured(const std::function<int()> &fn, std::string &out, std::string &errs)
+{
+	const std::string tmp = make_temp_dir("cap");
+	std::fflush(stdout);
+	std::fflush(stderr);
+	int so = ::dup(STDOUT_FILENO);
+	int se = ::dup(STDERR_FILENO);
+	int fo = ::open((tmp + "/out").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int fe = ::open((tmp + "/err").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	assert(so >= 0 && se >= 0 && fo >= 0 && fe >= 0);
+	::dup2(fo, STDOUT_FILENO);
+	::dup2(fe, STDERR_FILENO);
+	::close(fo);
+	::close(fe);
+	int rc = fn();
+	std::fflush(stdout);
+	std::fflush(stderr);
+	::dup2(so, STDOUT_FILENO);
+	::dup2(se, STDERR_FILENO);
+	::close(so);
+	::close(se);
+	out  = read_file_str(tmp + "/out");
+	errs = read_file_str(tmp + "/err");
+	rm_rf(tmp);
+	return rc;
+}
+
+void test_pull_selects_hf_quant_config_and_detects_weight_format()
+{
+	std::string fmt;
+	std::vector<HfTreeEntry> files;
+	std::vector<std::string> choices;
+	std::string err;
+
+	/* ModelOpt NVFP4 repo: hf_quant_config.json must be downloaded alongside the shards. */
+	std::vector<HfTreeEntry> fp4_tree = {
+		{"README.md", "file", 500, ""},
+		{"config.json", "file", 1200, ""},
+		{"hf_quant_config.json", "file", 300, ""},
+		{"nested/hf_quant_config.json", "file", 300, ""},
+		{"model.safetensors.index.json", "file", 900, ""},
+		{"model-00001-of-00002.safetensors", "file", 200000, "sha1"},
+		{"model-00002-of-00002.safetensors", "file", 200000, "sha2"},
+		{"tokenizer.json", "file", 4000, ""},
+	};
+	assert(select_hf_download_files(fp4_tree, "", fmt, files, choices, &err) == 0);
+	assert(fmt == "mlx");
+	bool has_quant_cfg = false;
+	for (const auto &f : files) {
+		assert(f.path != "nested/hf_quant_config.json");
+		if (f.path == "hf_quant_config.json")
+			has_quant_cfg = true;
+	}
+	assert(has_quant_cfg);
+	assert(files.size() == 6u);
+
+	/* Standalone quantization_config.json (ExLlamaV3 / ModelOpt) is selected at top level only. */
+	std::vector<HfTreeEntry> qcfg_tree = {
+		{"config.json", "file", 1200, ""},
+		{"quantization_config.json", "file", 200, ""},
+		{"nested/quantization_config.json", "file", 200, ""},
+		{"model.safetensors", "file", 200000, "sha1"},
+	};
+	assert(select_hf_download_files(qcfg_tree, "", fmt, files, choices, &err) == 0);
+	assert(fmt == "mlx");
+	assert(files.size() == 3u);
+	bool has_qcfg = false;
+	for (const auto &f : files) {
+		assert(f.path != "nested/quantization_config.json");
+		has_qcfg = has_qcfg || f.path == "quantization_config.json";
+	}
+	assert(has_qcfg);
+
+	/* Weight-format detection from config.json + hf_quant_config.json. */
+	const std::string tmp = make_temp_dir("fmt");
+	auto make_model = [&](const char *name, const char *cfg, const char *hfq) {
+		const std::string d = tmp + "/" + name;
+		assert(::mkdir(d.c_str(), 0755) == 0);
+		if (cfg)
+			write_file_str(d + "/config.json", cfg);
+		if (hfq)
+			write_file_str(d + "/hf_quant_config.json", hfq);
+		return d;
+	};
+
+	const std::string d_nvfp4 = make_model("nvfp4", R"({"model_type":"qwen3"})",
+		R"({"producer":{"name":"modelopt","version":"0.33"},"quantization":{"quant_algo":"NVFP4","group_size":16}})");
+	const std::string d_modelopt_fp8 = make_model("mofp8", R"({"model_type":"qwen3"})",
+		R"({"producer":{"name":"modelopt"},"quantization":{"quant_algo":"FP8"}})");
+	const std::string d_modelopt_cfg = make_model("mocfg",
+		R"({"quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}})", nullptr);
+	const std::string d_mxfp4 = make_model("mxfp4",
+		R"({"quantization_config":{"quant_method":"mxfp4"}})", nullptr);
+	const std::string d_nvfp4_cfg = make_model("nvfp4cfg",
+		R"({"quantization_config":{"quant_method":"NVFP4"}})", nullptr);
+	const std::string d_fp8 = make_model("fp8",
+		R"({"quantization_config":{"quant_method":"fp8","activation_scheme":"dynamic"}})", nullptr);
+	const std::string d_exl3 = make_model("exl3",
+		R"({"quantization_config":{"quant_method":"exl3","bits":4.0}})", nullptr);
+	const std::string d_ct = make_model("ct",
+		R"({"quantization_config":{"quant_method":"compressed-tensors","format":"pack-quantized"}})", nullptr);
+	const std::string d_mlx = make_model("mlx", R"({"quantization":{"group_size":64,"bits":4}})", nullptr);
+	const std::string d_plain = make_model("plain", R"({"model_type":"qwen3"})", nullptr);
+	const std::string d_badjson = make_model("badjson", "{not json", "also not json");
+
+	/* Standalone quantization_config.json: top-level method, nested ModelOpt algo, and
+	 * a config.json that carries no quantization info. */
+	const std::string d_qcfg_exl3 = make_model("qcfgexl3", R"({"model_type":"llama"})", nullptr);
+	write_file_str(d_qcfg_exl3 + "/quantization_config.json", R"({"quant_method":"exl3","bits":4.0})");
+	const std::string d_qcfg_mo = make_model("qcfgmo", R"({"model_type":"llama"})", nullptr);
+	write_file_str(d_qcfg_mo + "/quantization_config.json",
+		       R"({"quant_method":"modelopt","quantization":{"quant_algo":"NVFP4"}})");
+	const std::string d_qcfg_wrapped = make_model("qcfgwrap", R"({"model_type":"llama"})", nullptr);
+	write_file_str(d_qcfg_wrapped + "/quantization_config.json",
+		       R"({"quantization_config":{"quant_method":"mxfp4"}})");
+	/* text_config.quantization_config, even when root quantization_config names no format. */
+	const std::string d_text_cfg = make_model("textcfg",
+		R"({"quantization_config":{"modules_to_not_convert":["lm_head"]},)"
+		R"("text_config":{"quantization_config":{"quant_method":"fp8"}}})", nullptr);
+	const std::string d_text_cfg_q = make_model("textcfgq",
+		R"({"text_config":{"quantization":{"quant_method":"nvfp4"}}})", nullptr);
+	/* Root "quantization" with quant_method; MLX-style group_size/bits stays MLX. */
+	const std::string d_root_quant = make_model("rootquant",
+		R"({"quantization":{"quant_method":"mxfp4","group_size":32}})", nullptr);
+	/* ModelOpt nested quantization.quant_algo inside config.json's quantization_config. */
+	const std::string d_nested_algo = make_model("nestedalgo",
+		R"({"quantization_config":{"quant_method":"modelopt","quantization":{"quant_algo":"FP8"}}})", nullptr);
+	assert(detect_cached_model_format(d_qcfg_exl3, "mlx") == "EXL3");
+	assert(detect_cached_model_format(d_qcfg_mo, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_qcfg_wrapped, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_text_cfg, "mlx") == "FP8");
+	assert(detect_cached_model_format(d_text_cfg_q, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_root_quant, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_nested_algo, "mlx") == "FP8");
+
+	assert(detect_cached_model_format(d_nvfp4, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_modelopt_fp8, "mlx") == "FP8");
+	assert(detect_cached_model_format(d_modelopt_cfg, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_mxfp4, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_nvfp4_cfg, "mlx") == "FP4");
+	assert(detect_cached_model_format(d_fp8, "mlx") == "FP8");
+	assert(detect_cached_model_format(d_exl3, "mlx") == "EXL3");
+	assert(detect_cached_model_format(d_ct, "mlx") == "CT");
+	assert(detect_cached_model_format(d_mlx, "mlx") == "MLX");
+	assert(detect_cached_model_format(d_plain, "mlx") == "MLX");
+	assert(detect_cached_model_format(d_badjson, "mlx") == "MLX");
+	assert(detect_cached_model_format(tmp + "/does-not-exist", "mlx") == "MLX");
+	assert(detect_cached_model_format(d_nvfp4, "gguf") == "GGUF");
+
+	/* cinder models list: manifest format stays gguf|mlx, display label reflects weights. */
+	const std::string models_dir = tmp + "/models";
+	assert(::mkdir(models_dir.c_str(), 0755) == 0);
+	auto cache_model = [&](const char *dir, const char *id, const char *cfg, const char *hfq) {
+		const std::string d = models_dir + "/" + dir;
+		assert(::mkdir(d.c_str(), 0755) == 0);
+		if (cfg)
+			write_file_str(d + "/config.json", cfg);
+		if (hfq)
+			write_file_str(d + "/hf_quant_config.json", hfq);
+		write_file_str(d + "/cinder-model.json",
+			       std::string(R"({"id":")") + id +
+			       R"(","format":"mlx","entry":".","revision":"main","total_bytes":1000,"pulled_at":"2026-12-01T00:00:00Z"})");
+	};
+	cache_model("nvidia--Qwen3-NVFP4", "nvidia/Qwen3-NVFP4", R"({"model_type":"qwen3"})",
+		    R"({"producer":{"name":"modelopt"},"quantization":{"quant_algo":"NVFP4"}})");
+	cache_model("neuralmagic--Qwen3-CT", "neuralmagic/Qwen3-CT",
+		    R"({"quantization_config":{"quant_method":"compressed-tensors"}})", nullptr);
+	cache_model("mlx-community--Qwen3-4bit", "mlx-community/Qwen3-4bit",
+		    R"({"quantization":{"group_size":64,"bits":4}})", nullptr);
+	{
+		const std::string d = models_dir + "/bartowski--Llama-GGUF";
+		assert(::mkdir(d.c_str(), 0755) == 0);
+		write_file_str(d + "/m.gguf", "GGUF");
+		write_file_str(d + "/cinder-model.json",
+			       R"({"id":"bartowski/Llama-GGUF","format":"gguf","entry":"m.gguf","revision":"main","total_bytes":4,"pulled_at":"2026-12-01T00:00:00Z"})");
+	}
+
+	const auto listed = list_cached_models(models_dir);
+	assert(listed.size() == 4u);
+	assert(listed[0].id == "bartowski/Llama-GGUF" && listed[0].format == "gguf" && listed[0].weight_format == "GGUF");
+	assert(listed[1].id == "mlx-community/Qwen3-4bit" && listed[1].format == "mlx" && listed[1].weight_format == "MLX");
+	assert(listed[2].id == "neuralmagic/Qwen3-CT" && listed[2].format == "mlx" && listed[2].weight_format == "CT");
+	assert(listed[3].id == "nvidia/Qwen3-NVFP4" && listed[3].format == "mlx" && listed[3].weight_format == "FP4");
+
+	std::string out, errs;
+	assert(run_captured([&]() {
+		return cmd_models(InstallPaths{}, {"list", "--dir", models_dir});
+	}, out, errs) == 0);
+	assert(out.find("nvidia/Qwen3-NVFP4") != std::string::npos);
+	{
+		std::istringstream is(out);
+		std::string line;
+		bool saw_fp4 = false, saw_ct = false, saw_mlx = false, saw_gguf = false;
+		while (std::getline(is, line)) {
+			if (line.rfind("nvidia/Qwen3-NVFP4", 0u) == 0u)
+				saw_fp4 = line.find("  FP4 ") != std::string::npos;
+			if (line.rfind("neuralmagic/Qwen3-CT", 0u) == 0u)
+				saw_ct = line.find("  CT ") != std::string::npos;
+			if (line.rfind("mlx-community/Qwen3-4bit", 0u) == 0u)
+				saw_mlx = line.find("  MLX ") != std::string::npos;
+			if (line.rfind("bartowski/Llama-GGUF", 0u) == 0u)
+				saw_gguf = line.find("  GGUF ") != std::string::npos;
+		}
+		assert(saw_fp4 && saw_ct && saw_mlx && saw_gguf);
+	}
+
+	assert(run_captured([&]() {
+		return cmd_models(InstallPaths{}, {"list", "--json", "--dir", models_dir});
+	}, out, errs) == 0);
+	cinder::JsonValue jroot;
+	assert(cinder::json_parse(out, jroot) == 0);
+	bool json_fp4 = false;
+	for (const auto &m : jroot.find("models")->as_array()) {
+		if (m.find("id")->as_string() == "nvidia/Qwen3-NVFP4") {
+			assert(m.find("format")->as_string() == "mlx");
+			json_fp4 = m.find("weight_format")->as_string() == "FP4";
+		}
+	}
+	assert(json_fp4);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] pull selects hf_quant_config.json; models list detects FP4/FP8/EXL3/CT/MLX/GGUF\n");
+}
+
+void test_parse_chat_structured_tool_stats_flags()
+{
+	const std::string tmp = make_temp_dir("chatflags");
+	const std::string schema_path = tmp + "/schema.json";
+	const std::string tools_path  = tmp + "/tools.json";
+	write_file_str(schema_path, R"({"type":"object","properties":{"a":{"type":"string"}}})");
+	write_file_str(tools_path,
+		       R"([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}},)"
+		       R"({"type":"function","function":{"name":"lookup"}}])");
+	write_file_str(tmp + "/bad.json", "{oops");
+	write_file_str(tmp + "/empty_tools.json", "[]");
+	write_file_str(tmp + "/obj_tools.json", R"({"tools":[]})");
+	write_file_str(tmp + "/nameless_tools.json", R"([{"type":"function","function":{}}])");
+
+	ChatOptions o;
+	std::string err;
+
+	/* Defaults */
+	assert(parse_chat_args({"m"}, o, err) == 0);
+	assert(o.json_schema_raw.empty() && !o.json_object && o.tools_json_raw.empty() &&
+	       o.tool_choice.empty() && !o.show_stats);
+
+	/* Schema from file */
+	assert(parse_chat_args({"m", "--json-schema", schema_path}, o, err) == 0);
+	assert(o.json_schema_raw.find("\"properties\"") != std::string::npos);
+	/* Schema inline (separate and = forms) */
+	assert(parse_chat_args({"m", "--json-schema", R"({"type":"object"})"}, o, err) == 0);
+	assert(o.json_schema_raw == R"({"type":"object"})");
+	assert(parse_chat_args({"m", std::string("--json-schema=") + R"({"type":"string"})"}, o, err) == 0);
+	assert(o.json_schema_raw == R"({"type":"string"})");
+
+	/* json-object, stats */
+	assert(parse_chat_args({"m", "--json-object", "--stats"}, o, err) == 0);
+	assert(o.json_object && o.show_stats && o.json_schema_raw.empty());
+
+	/* Tools + each tool-choice flavor */
+	assert(parse_chat_args({"m", "--tools", tools_path}, o, err) == 0);
+	assert(o.tools_json_raw.find("get_weather") != std::string::npos);
+	assert(o.tool_choice.empty());
+	for (const char *tc : {"auto", "required", "none", "lookup", "get_weather"}) {
+		assert(parse_chat_args({"m", "--tools", tools_path, "--tool-choice", tc}, o, err) == 0);
+		assert(o.tool_choice == tc);
+	}
+	assert(parse_chat_args({"m", "--tools", tools_path, "--tool-choice=required"}, o, err) == 0);
+	assert(o.tool_choice == "required");
+
+	/* Mutually exclusive */
+	assert(parse_chat_args({"m", "--json-schema", schema_path, "--json-object"}, o, err) == -EINVAL);
+	assert(err.find("--json-schema") != std::string::npos && err.find("--json-object") != std::string::npos);
+	assert(parse_chat_args({"m", "--json-object", "--json-schema", schema_path}, o, err) == -EINVAL);
+
+	/* Invalid JSON / unreadable / wrong shape */
+	assert(parse_chat_args({"m", "--json-schema", "{oops"}, o, err) == -EINVAL);
+	assert(err.find("--json-schema") != std::string::npos);
+	assert(parse_chat_args({"m", "--json-schema", tmp + "/bad.json"}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--json-schema", tmp + "/missing.json"}, o, err) == -EINVAL);
+	assert(err.find("missing.json") != std::string::npos);
+	assert(parse_chat_args({"m", "--json-schema", "[1,2]"}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--tools", tmp + "/bad.json"}, o, err) == -EINVAL);
+	assert(err.find("--tools") != std::string::npos);
+	assert(parse_chat_args({"m", "--tools", tmp + "/missing.json"}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--tools", tmp + "/empty_tools.json"}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--tools", tmp + "/obj_tools.json"}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--tools", tmp + "/nameless_tools.json"}, o, err) == -EINVAL);
+
+	/* Invalid tool-choice: unknown function, empty, or no tools to choose from */
+	assert(parse_chat_args({"m", "--tools", tools_path, "--tool-choice", "nope"}, o, err) == -EINVAL);
+	assert(err.find("nope") != std::string::npos);
+	assert(parse_chat_args({"m", "--tools", tools_path, "--tool-choice", ""}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--tool-choice", "required"}, o, err) == -EINVAL);
+	assert(err.find("--tools") != std::string::npos);
+	assert(parse_chat_args({"m", "--tools"}, o, err) == -EINVAL);
+	assert(parse_chat_args({"m", "--json-schema"}, o, err) == -EINVAL);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] chat --json-schema/--json-object/--tools/--tool-choice/--stats parsing & validation\n");
+}
+
+void test_chat_stats_footer_format()
+{
+	ChatStats st;
+	st.has_usage         = true;
+	st.prompt_tokens     = 7u;
+	st.completion_tokens = 5u;
+	st.prefill_seconds   = 0.5;
+	st.decode_seconds    = 2.0;
+	assert(format_chat_stats(st) == "[prefill 14.0 tok/s | decode 2.0 tok/s | 7 prompt + 5 completion tokens]");
+
+	/* Single completion token or zero elapsed time: rate unknown, never inf/nan. */
+	st.completion_tokens = 1u;
+	st.decode_seconds    = 0.0;
+	assert(format_chat_stats(st) == "[prefill 14.0 tok/s | decode - tok/s | 7 prompt + 1 completion tokens]");
+	st.prefill_seconds = 0.0;
+	assert(format_chat_stats(st).find("prefill - tok/s") != std::string::npos);
+
+	ChatStats none;
+	assert(format_chat_stats(none) == "[stats unavailable: server reported no token usage]");
+
+	/* SSE parser captures the usage-only chunk (empty choices) and tool-call deltas. */
+	SseStreamParser p;
+	assert(!p.first_output_seen);
+	p.feed("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n");
+	assert(!p.has_usage && p.first_output_seen);
+	p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+	       "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}}]}\n\n");
+	p.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,"
+	       "\"function\":{\"arguments\":\"\\\"Oslo\\\"}\"}}]}}]}\n\n");
+	p.feed("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"total_tokens\":14}}\n\n");
+	p.feed("data: [DONE]\n\n");
+	assert(p.done && p.has_usage && p.prompt_tokens == 11u && p.completion_tokens == 3u);
+	assert(p.first_output_seen);
+	assert(p.tool_calls.size() == 1u);
+	assert(p.tool_calls[0].name == "get_weather");
+	assert(p.tool_calls[0].arguments == "{\"city\":\"Oslo\"}");
+
+	std::printf("  [PASS] chat --stats footer formatting, usage and tool-call SSE capture\n");
+}
+
+struct ChatLoopbackResult {
+	int         rc = -1;
+	std::string post_body;
+	std::string out;
+	std::string errs;
+};
+
+/* Serve exactly one POST /v1/chat/completions on loopback and run `cinder chat --url` against it. */
+ChatLoopbackResult run_chat_against_loopback(const std::vector<std::string> &extra_args,
+					     const std::vector<std::string> &sse_chunks)
+{
+	int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	assert(listen_fd >= 0);
+	int one = 1;
+	(void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in addr{};
+	addr.sin_family      = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port        = htons(0);
+	assert(::bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+	assert(::listen(listen_fd, 4) == 0);
+	socklen_t alen = sizeof(addr);
+	assert(::getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+	const std::string base = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+
+	ChatLoopbackResult res;
+	std::thread srv([&]() {
+		int cfd = ::accept(listen_fd, nullptr, nullptr);
+		if (cfd < 0)
+			return;
+		std::string req;
+		char buf[4096];
+		size_t header_end = std::string::npos;
+		size_t content_len = 0u;
+		while (true) {
+			ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+			if (n <= 0)
+				break;
+			req.append(buf, static_cast<size_t>(n));
+			if (header_end == std::string::npos) {
+				header_end = req.find("\r\n\r\n");
+				if (header_end != std::string::npos) {
+					size_t cl = req.find("Content-Length:");
+					if (cl != std::string::npos)
+						content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl + 15u, nullptr, 10));
+				}
+			}
+			if (header_end != std::string::npos && req.size() >= header_end + 4u + content_len)
+				break;
+		}
+		assert(req.rfind("POST /v1/chat/completions ", 0u) == 0u);
+		res.post_body = req.substr(header_end + 4u, content_len);
+		(void)send_all_raw(cfd,
+				   "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+				   "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+		for (const auto &c : sse_chunks)
+			(void)send_all_raw(cfd, chunk_wrap(c));
+		(void)send_all_raw(cfd, "0\r\n\r\n");
+		::close(cfd);
+	});
+
+	std::vector<std::string> args = {"--url", base, "--model", "test-model", "-p", "hi"};
+	args.insert(args.end(), extra_args.begin(), extra_args.end());
+	res.rc = run_captured([&]() { return cmd_chat(InstallPaths{}, args); }, res.out, res.errs);
+
+	srv.join();
+	::close(listen_fd);
+	return res;
+}
+
+void test_chat_loopback_structured_tools_stats()
+{
+	const std::string tmp = make_temp_dir("chatwire");
+	write_file_str(tmp + "/schema.json",
+		       R"({"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"required":["zeta"]})");
+	write_file_str(tmp + "/tools.json",
+		       R"([{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}])");
+
+	const std::vector<std::string> sse = {
+		"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"zeta\\\":\\\"ok\\\"}\"}}]}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+		"\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}}]}}]}\n\n",
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5,\"total_tokens\":12}}\n\n"
+		"data: [DONE]\n\n",
+	};
+
+	/* A: json_schema + tools + required + --stats */
+	{
+		auto r = run_chat_against_loopback(
+			{"--json-schema", tmp + "/schema.json", "--tools", tmp + "/tools.json",
+			 "--tool-choice", "required", "--stats"}, sse);
+		assert(r.rc == 0);
+		cinder::JsonValue body;
+		assert(cinder::json_parse(r.post_body, body) == 0);
+		const auto *rf = body.find("response_format");
+		assert(rf && rf->find("type")->as_string() == "json_schema");
+		const auto *js = rf->find("json_schema");
+		assert(js && js->find("name") && js->find("name")->is_string());
+		assert(js->find("schema")->find("type")->as_string() == "object");
+		/* Property order is significant for grammar construction: must not be re-sorted. */
+		assert(r.post_body.find("\"zeta\"") < r.post_body.find("\"alpha\""));
+		const auto *tools = body.find("tools");
+		assert(tools && tools->is_array() && tools->as_array().size() == 1u);
+		assert(tools->as_array()[0].find("function")->find("name")->as_string() == "get_weather");
+		assert(body.find("tool_choice")->is_string() && body.find("tool_choice")->as_string() == "required");
+		const auto *so = body.find("stream_options");
+		assert(so && so->find("include_usage")->as_bool(false));
+		assert(body.find("stream")->as_bool(false));
+
+		assert(r.out.find("{\"zeta\":\"ok\"}") != std::string::npos);
+		assert(r.out.find("[tool_call] get_weather {\"city\":\"Oslo\"}") != std::string::npos);
+		/* Footer goes to stderr so stdout stays machine-readable. */
+		assert(r.out.find("tok/s") == std::string::npos);
+		assert(r.errs.find("[prefill ") != std::string::npos);
+		assert(r.errs.find(" tok/s | decode ") != std::string::npos);
+		assert(r.errs.find("7 prompt + 5 completion tokens]") != std::string::npos);
+	}
+
+	/* B: json_object + named tool choice, no --stats => no stream_options and no footer */
+	{
+		auto r = run_chat_against_loopback(
+			{"--json-object", "--tools", tmp + "/tools.json", "--tool-choice", "get_weather"}, sse);
+		assert(r.rc == 0);
+		cinder::JsonValue body;
+		assert(cinder::json_parse(r.post_body, body) == 0);
+		const auto *rf = body.find("response_format");
+		assert(rf && rf->find("type")->as_string() == "json_object");
+		assert(!rf->find("json_schema"));
+		const auto *tc = body.find("tool_choice");
+		assert(tc && tc->is_object() && tc->find("type")->as_string() == "function");
+		assert(tc->find("function")->find("name")->as_string() == "get_weather");
+		assert(!body.find("stream_options"));
+		assert(r.errs.find("tok/s") == std::string::npos);
+	}
+
+	/* C: plain chat sends none of the new fields */
+	{
+		auto r = run_chat_against_loopback({}, sse);
+		assert(r.rc == 0);
+		cinder::JsonValue body;
+		assert(cinder::json_parse(r.post_body, body) == 0);
+		assert(!body.find("response_format") && !body.find("tools") &&
+		       !body.find("tool_choice") && !body.find("stream_options"));
+	}
+
+	/* D: --stats against a server that omits usage degrades to a clear notice */
+	{
+		const std::vector<std::string> no_usage = {
+			"data: {\"choices\":[{\"delta\":{\"content\":\"hey\"}}]}\n\ndata: [DONE]\n\n"};
+		auto r = run_chat_against_loopback({"--stats"}, no_usage);
+		assert(r.rc == 0);
+		assert(r.out.find("hey") != std::string::npos);
+		assert(r.errs.find("[stats unavailable: server reported no token usage]") != std::string::npos);
+	}
+
+	rm_rf(tmp);
+	std::printf("  [PASS] chat loopback wires response_format, tools, tool_choice and --stats footer\n");
+}
+
 } /* namespace */
 
 int main()
@@ -601,6 +1117,10 @@ int main()
 	test_parse_chat_args();
 	test_sse_stream_parser();
 	test_loopback_http_client();
+	test_pull_selects_hf_quant_config_and_detects_weight_format();
+	test_parse_chat_structured_tool_stats_flags();
+	test_chat_stats_footer_format();
+	test_chat_loopback_structured_tools_stats();
 	std::printf("All Cinder CLI models & chat tests PASSED.\n");
 	return 0;
 }
