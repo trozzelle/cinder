@@ -1,10 +1,13 @@
 /*
  * Cinder Stage 2b.3a: engine/server.h
  *
- * Zero-dependency POSIX HTTP/1.1 + SSE OpenAI-compatible inference server
- * (`cinder-serve`) wrapping DualGpuEngine with bounded FIFO queueing,
- * incremental <think> reasoning parsing, disconnect cancellation, clean
- * SIGTERM drain for llama-swap, and /v1/status + /metrics telemetry.
+ * Zero-dependency POSIX HTTP/1.1 + SSE inference server (`cinder-serve`) wrapping
+ * DualGpuEngine with bounded FIFO queueing, incremental <think> reasoning parsing,
+ * disconnect cancellation, clean SIGTERM drain for llama-swap, and /v1/status +
+ * /metrics telemetry. It speaks three protocols over the same engine queue: OpenAI
+ * chat / completions / embeddings, the Anthropic Messages API (/v1/messages) and the
+ * OpenAI Responses API (/v1/responses, engine/server_anthropic.* and
+ * engine/server_responses.* translate the wire formats).
  * Chat and text completions honour frequency/presence penalties, logit_bias and
  * logprobs; /v1/embeddings pools the model's final hidden states (mean or last
  * token) and runs between generation rounds on the same engine.
@@ -189,11 +192,30 @@ private:
 				   const std::shared_ptr<EmbedJob> &job,
 				   const char *&reject_msg);
 	void run_embed_job(const std::shared_ptr<EmbedJob> &job);
-	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out);
+	/*
+	 * Shared by /v1/messages and /v1/responses: a protocol request translated into engine terms (AdapterJobSpec),
+	 * and the engine job built from it (PreparedAdapterJob: prompt tokens, sampling, grammar constraint).
+	 * Defined in server.cpp.
+	 */
+	struct AdapterJobSpec;
+	struct PreparedAdapterJob;
+
+	/* Error envelope of a rejected request: {"error":{...}} (OpenAI) or {"type":"error","error":{...}} (Anthropic). */
+	enum class ApiErrorStyle : uint8_t {
+		OpenAi    = 0,
+		Anthropic = 1,
+	};
+
+	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out,
+				      ApiErrorStyle style = ApiErrorStyle::OpenAi);
+	/* Returns 0, or the HTTP status of a rejected request with the reason in err. */
+	int  prepare_adapter_job(const AdapterJobSpec &spec, PreparedAdapterJob &out, std::string &err);
 
 	void handle_chat_completions(int fd, const std::string &body);
 	void handle_completions(int fd, const std::string &body);
 	void handle_embeddings(int fd, const std::string &body);
+	void handle_anthropic_messages(int fd, const std::string &body);
+	void handle_responses(int fd, const std::string &body);
 };
 
 } /* namespace cinder */

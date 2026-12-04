@@ -20,6 +20,8 @@
 #include "sampling.h"
 #include "scheduler.h"
 #include "server.h"
+#include "server_anthropic.h"
+#include "server_responses.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -166,9 +168,8 @@ const std::vector<std::string> &json_vocab_pieces()
 /* Added tokens follow the pieces: <|im_start|>, <|im_end|>, <think>, </think>, <tool_call>, </tool_call>. */
 uint32_t json_vocab_size() { return static_cast<uint32_t>(json_vocab_pieces().size()) + 6u; }
 
-void write_json_tokenizer(const fs::path &dir)
+void write_json_tokenizer(const fs::path &dir, const std::vector<std::string> &pieces = json_vocab_pieces())
 {
-	const auto &pieces = json_vocab_pieces();
 	JsonValue vocab = JsonValue::make_object();
 	for (size_t i = 0; i < pieces.size(); i++)
 		vocab[gpt2_spell(pieces[i])] = static_cast<int64_t>(i);
@@ -5238,6 +5239,2193 @@ void test_embedding_telemetry_single_slot(const fs::path &tmp_root)
 		    "embeddings and penalized/logprob decode, plain requests still report speculation\n");
 }
 
+/* ---- Anthropic Messages API: POST /v1/messages ---- */
+
+/* Headers a standard Anthropic SDK client sends; the server accepts them and needs neither. */
+const char *const kAnthropicHeaders = "anthropic-version: 2023-06-01\r\nx-api-key: test-key\r\n";
+
+std::string post_messages(uint16_t port, const std::string &body, const char *extra_headers = kAnthropicHeaders)
+{
+	return http_request(port, std::string("POST /v1/messages HTTP/1.1\r\nHost: localhost\r\n"
+					      "Content-Type: application/json\r\n") +
+					  extra_headers + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+}
+
+/* One Server-Sent Events frame: "event: <name>\ndata: <json>\n\n". */
+struct SseFrame {
+	std::string event;
+	JsonValue   data;
+	bool        ok = false; /* both lines present and data is a JSON object whose "type" equals the event name */
+};
+
+/* Splits an SSE payload into frames; a trailing incomplete frame is dropped. */
+std::vector<SseFrame> split_sse_frames(const std::string &payload)
+{
+	std::vector<SseFrame> frames;
+	size_t pos = 0u;
+	for (;;) {
+		const size_t end = payload.find("\n\n", pos);
+		if (end == std::string::npos)
+			break;
+		const std::string frame = payload.substr(pos, end - pos);
+		pos = end + 2u;
+		SseFrame f;
+		const size_t nl = frame.find('\n');
+		if (frame.rfind("event: ", 0u) == 0u && nl != std::string::npos && frame.compare(nl + 1u, 6u, "data: ") == 0) {
+			f.event = frame.substr(7u, nl - 7u);
+			const bool parsed = json_parse(frame.substr(nl + 7u), f.data) == 0 && f.data.is_object();
+			const JsonValue *type = parsed ? f.data.find("type") : nullptr;
+			f.ok = type && type->is_string() && type->as_string() == f.event;
+		}
+		frames.push_back(std::move(f));
+	}
+	return frames;
+}
+
+/* The body of a chunked HTTP response with the chunk framing removed. */
+std::string dechunked_body(const std::string &resp)
+{
+	const std::string body = http_body(resp);
+	std::string out;
+	size_t pos = 0u;
+	while (pos < body.size()) {
+		const size_t eol = body.find("\r\n", pos);
+		if (eol == std::string::npos)
+			break;
+		const size_t len = std::strtoull(body.substr(pos, eol - pos).c_str(), nullptr, 16);
+		if (len == 0u || eol + 2u + len > body.size())
+			break;
+		out.append(body, eol + 2u, len);
+		pos = eol + 2u + len + 2u;
+	}
+	return out;
+}
+
+/* A streamed message rebuilt from its events, in the shape of a non-streamed Message. */
+struct AnthropicStream {
+	std::string              error; /* empty when the event sequence is well formed */
+	std::vector<std::string> events;
+	JsonValue                message_start;
+	JsonValue                content = JsonValue::make_array();
+	std::string              stop_reason;
+	JsonValue                stop_sequence;
+	JsonValue                delta_usage;
+	std::vector<JsonValue>   frames; /* the data of every event */
+};
+
+/*
+ * Checks the Anthropic event grammar: message_start, then blocks (content_block_start with the next index,
+ * deltas of that index, content_block_stop), then message_delta and message_stop, nothing after. Rebuilds the
+ * content blocks from the deltas.
+ */
+AnthropicStream read_anthropic_payload(const std::string &payload)
+{
+	AnthropicStream s;
+	int             phase = 0; /* 0 before message_start, 1 between blocks, 2 inside a block, 3 after message_delta, 4 done */
+	JsonValue       block;
+	std::string     partial;
+	auto bad = [&](const std::string &why) {
+		if (s.error.empty())
+			s.error = why;
+	};
+	for (const SseFrame &f : split_sse_frames(payload)) {
+		s.events.push_back(f.event);
+		s.frames.push_back(f.data);
+		if (!f.ok) {
+			bad("malformed frame '" + f.event + "'");
+			break;
+		}
+		const std::string &ev = f.event;
+		const JsonValue *ix   = f.data.find("index");
+		if (phase == 0) {
+			if (ev != "message_start") {
+				bad("first event is " + ev);
+				break;
+			}
+			s.message_start = f.data;
+			phase           = 1;
+		} else if (ev == "content_block_start") {
+			const JsonValue *cb = f.data.find("content_block");
+			if (phase != 1 || !ix || ix->as_int(-1) != static_cast<int64_t>(s.content.as_array().size()) || !cb ||
+			    !cb->is_object()) {
+				bad("content_block_start out of order");
+				break;
+			}
+			block = *cb;
+			partial.clear();
+			phase = 2;
+		} else if (ev == "content_block_delta") {
+			const JsonValue *d  = f.data.find("delta");
+			const JsonValue *dt = d ? d->find("type") : nullptr;
+			if (phase != 2 || !ix || ix->as_int(-1) != static_cast<int64_t>(s.content.as_array().size()) || !dt ||
+			    !dt->is_string()) {
+				bad("content_block_delta out of order");
+				break;
+			}
+			const std::string &t = dt->as_string();
+			if (t == "text_delta" && d->find("text")) {
+				block["text"] = block.find("text")->as_string() + d->find("text")->as_string();
+			} else if (t == "thinking_delta" && d->find("thinking")) {
+				block["thinking"] = block.find("thinking")->as_string() + d->find("thinking")->as_string();
+			} else if (t == "input_json_delta" && d->find("partial_json")) {
+				partial += d->find("partial_json")->as_string();
+			} else {
+				bad("unexpected delta " + t);
+				break;
+			}
+		} else if (ev == "content_block_stop") {
+			if (phase != 2 || !ix || ix->as_int(-1) != static_cast<int64_t>(s.content.as_array().size())) {
+				bad("content_block_stop out of order");
+				break;
+			}
+			const JsonValue *bt = block.find("type");
+			if (bt && bt->is_string() && bt->as_string() == "tool_use") {
+				JsonValue input;
+				if (json_parse(partial.empty() ? "{}" : partial, input) != 0 || !input.is_object()) {
+					bad("tool_use input_json is not an object: " + partial);
+					break;
+				}
+				block["input"] = std::move(input);
+			}
+			s.content.push_back(block);
+			phase = 1;
+		} else if (ev == "message_delta") {
+			const JsonValue *d = f.data.find("delta"), *u = f.data.find("usage");
+			if (phase != 1 || !d || !u) {
+				bad("message_delta out of order");
+				break;
+			}
+			const JsonValue *sr = d->find("stop_reason"), *ss = d->find("stop_sequence");
+			s.stop_reason       = (sr && sr->is_string()) ? sr->as_string() : std::string();
+			s.stop_sequence     = ss ? *ss : JsonValue(nullptr);
+			s.delta_usage       = *u;
+			phase               = 3;
+		} else if (ev == "message_stop") {
+			if (phase != 3) {
+				bad("message_stop out of order");
+				break;
+			}
+			phase = 4;
+		} else {
+			bad("unexpected event " + ev + " in phase " + std::to_string(phase));
+			break;
+		}
+	}
+	if (s.error.empty() && phase != 4)
+		bad("stream ended in phase " + std::to_string(phase));
+	return s;
+}
+
+AnthropicStream read_anthropic_stream(const std::string &resp) { return read_anthropic_payload(dechunked_body(resp)); }
+
+/* The same event names with every run of content_block_delta collapsed to one. */
+std::vector<std::string> collapsed_events(const std::vector<std::string> &events)
+{
+	std::vector<std::string> out;
+	for (const std::string &e : events) {
+		if (!(e == "content_block_delta" && !out.empty() && out.back() == e))
+			out.push_back(e);
+	}
+	return out;
+}
+
+/* collapsed_events() of a message with two content blocks. */
+const std::vector<std::string> kTwoBlockEvents = {"message_start",        "content_block_start", "content_block_delta", "content_block_stop",
+						  "content_block_start", "content_block_delta", "content_block_stop", "message_delta",
+						  "message_stop"};
+
+int64_t json_int_or(const JsonValue *v, int64_t def = -1) { return (v && v->is_number()) ? v->as_int(def) : def; }
+
+bool json_str_is(const JsonValue *v, const char *s) { return v && v->is_string() && v->as_string() == s; }
+
+/* A content array with every tool_use id replaced, so two runs of the same request compare equal. */
+std::string content_without_ids(const JsonValue &content)
+{
+	JsonValue copy = content;
+	if (copy.is_array()) {
+		for (JsonValue &b : copy.as_array()) {
+			if (b.is_object() && b.find("id"))
+				b["id"] = "toolu_ID";
+		}
+	}
+	return json_stringify(copy);
+}
+
+/* A tool_use block of a response to kAnthropicTools: toolu_ id, a declared tool, schema-valid input. */
+bool anthropic_tool_use_ok(const JsonValue &b, const char *want_name = nullptr)
+{
+	const JsonValue *id = b.find("id"), *name = b.find("name"), *input = b.find("input");
+	if (!json_str_is(b.find("type"), "tool_use") || !id || !id->is_string() || id->as_string().rfind("toolu_", 0u) != 0u ||
+	    !name || !name->is_string() || !input || !input->is_object())
+		return false;
+	if (want_name && name->as_string() != want_name)
+		return false;
+	if (name->as_string() == "get_weather") {
+		const JsonValue *city = input->find("city"), *unit = input->find("unit");
+		return city && city->is_string() && (city->as_string() == "Paris" || city->as_string() == "Rome") &&
+		       (!unit || (unit->is_string() && (unit->as_string() == "C" || unit->as_string() == "F")));
+	}
+	if (name->as_string() == "get_time") {
+		const JsonValue *tz = input->find("tz");
+		return tz && tz->is_string() && (tz->as_string() == "UTC" || tz->as_string() == "CET") &&
+		       input->as_object().size() == 1u;
+	}
+	return false;
+}
+
+/* The same two functions as kTestTools, declared the Anthropic way. */
+const char *const kAnthropicTools =
+	R"([{"name":"get_weather","description":"Get the weather","input_schema":{"type":"object",)"
+	R"("properties":{"city":{"type":"string","enum":["Paris","Rome"]},"unit":{"type":"string","enum":["C","F"]}},)"
+	R"("required":["city"]}},{"name":"get_time","input_schema":{"type":"object",)"
+	R"("properties":{"tz":{"enum":["UTC","CET"]}},"required":["tz"]}}])";
+
+/* An Anthropic error envelope: the HTTP status, error.type and a message containing needle. */
+bool anthropic_error_ok(const std::string &resp, int status, const char *type, const char *needle)
+{
+	if (resp.rfind("HTTP/1.1 " + std::to_string(status) + " ", 0u) != 0u)
+		return false;
+	const JsonValue j = parse_resp_json(resp);
+	const JsonValue *e = j.is_object() ? j.find("error") : nullptr;
+	if (!e || !e->is_object() || j.as_object().size() != 2u || !json_str_is(j.find("type"), "error"))
+		return false;
+	const JsonValue *msg = e->find("message");
+	return json_str_is(e->find("type"), type) && msg && msg->is_string() &&
+	       msg->as_string().find(needle) != std::string::npos;
+}
+
+/* Parses body (key order kept, like the server) and translates it; -EINVAL with err for a rejected request. */
+int translate_anthropic(const std::string &body, AnthropicParseResult &out, std::string &err)
+{
+	JsonValue        j;
+	JsonParseOptions po;
+	po.preserve_key_order = true;
+	if (json_parse(body, j, &err, po) != 0)
+		return -EPROTO; /* the test's own JSON is malformed */
+	return parse_anthropic_messages_request(j, out, err);
+}
+
+void test_anthropic_request_translation()
+{
+	std::string err;
+	AnthropicParseResult r;
+	const std::string user_hi = R"("messages":[{"role":"user","content":"hi"}])";
+
+	/* The smallest request, and its defaults. */
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":16,)" + user_hi + "}", r, err) == 0, err);
+	CHECK(r.messages.size() == 1u && r.messages[0].role == "user" && r.messages[0].content == "hi", "string content");
+	CHECK(r.max_tokens == 16u && r.temperature < 0.0f && r.top_p < 0.0f && r.top_k < 0 && !r.stream &&
+		      !r.enable_thinking && r.stop_sequences.empty() && r.tools.empty() &&
+		      r.tool_choice.mode == ToolChoiceMode::None && r.parallel_tool_calls,
+	      "defaults: server sampling, no stream, no thinking, no tools");
+
+	/* system: a string, or text blocks (extra block fields such as cache_control are ignored). */
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":1,"system":"Be brief.",)" + user_hi + "}", r, err) == 0, err);
+	CHECK(r.messages.size() == 2u && r.messages[0].role == "system" && r.messages[0].content == "Be brief." &&
+		      r.messages[1].role == "user",
+	      "a string system prompt is the first message");
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":1,"system":[{"type":"text","text":"A","cache_control":{"type":"ephemeral"}},)"
+				  R"({"type":"text","text":"B"}],"messages":[{"role":"user","content":[{"type":"text","text":"x"},)"
+				  R"({"type":"text","text":"y"}]}]})",
+				  r, err) == 0,
+	      err);
+	CHECK(r.messages.size() == 2u && r.messages[0].content == "A\n\nB" && r.messages[1].content == "x\n\ny",
+	      "text blocks join with a blank line");
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":1,"system":"",)" + user_hi + "}", r, err) == 0 &&
+		      r.messages.size() == 1u,
+	      "an empty system prompt adds no message");
+
+	/* Sampling controls, stop sequences, stream and thinking. */
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":9,"temperature":0.25,"top_p":0.5,"top_k":7,)"
+				  R"("stop_sequences":["END","\n\n"],"stream":true,"metadata":{"user_id":"u"},)" + user_hi + "}",
+				  r, err) == 0,
+	      err);
+	CHECK(r.temperature == 0.25f && r.top_p == 0.5f && r.top_k == 7 && r.stream && r.stop_sequences.size() == 2u &&
+		      r.stop_sequences[0] == "END" && r.stop_sequences[1] == "\n\n",
+	      "sampling controls are carried over");
+	for (const auto &[thinking, want] : std::vector<std::pair<std::string, bool>>{
+		     {R"({"type":"enabled","budget_tokens":2048})", true}, {R"({"type":"enabled"})", true},
+		     {R"({"type":"adaptive"})", true},                       {R"({"type":"disabled"})", false}}) {
+		CHECK(translate_anthropic(R"({"model":"m","max_tokens":1,"thinking":)" + thinking + "," + user_hi + "}", r, err) == 0,
+		      thinking + ": " + err);
+		CHECK(r.enable_thinking == want, "thinking " + thinking);
+	}
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":1,"temperature":null,"top_k":null,"thinking":null,)" + user_hi + "}",
+				  r, err) == 0 &&
+		      r.temperature < 0.0f && r.top_k < 0 && !r.enable_thinking,
+	      "JSON nulls count as absent");
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":9000000000000,)" + user_hi + "}", r, err) == 0 &&
+		      r.max_tokens == static_cast<uint32_t>(std::numeric_limits<int32_t>::max()),
+	      "an enormous max_tokens is clamped (the context limit ends generation first)");
+
+	/* An assistant turn: thinking + text + tool_use blocks become one assistant message. */
+	CHECK(translate_anthropic(
+		      R"({"model":"m","max_tokens":1,"messages":[{"role":"user","content":"Weather?"},{"role":"assistant","content":[)"
+		      R"({"type":"thinking","thinking":"Need a tool.","signature":"sig"},{"type":"redacted_thinking","data":"zzz"},)"
+		      R"({"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_a","name":"get_weather","input":{"city":"Rome","unit":"C"}},)"
+		      R"({"type":"tool_use","id":"toolu_b","name":"get_time","input":{}}]},{"role":"user","content":"ok?"}]})",
+		      r, err) == 0,
+	      err);
+	CHECK(r.messages.size() == 3u && r.messages[1].role == "assistant" && r.messages[1].content == "Checking." &&
+		      r.messages[1].reasoning_content == "Need a tool." && r.messages[1].tool_calls.size() == 2u,
+	      "assistant blocks fold into one message (redacted thinking is dropped)");
+	CHECK(r.messages[1].tool_calls[0].id == "toolu_a" && r.messages[1].tool_calls[0].name == "get_weather" &&
+		      r.messages[1].tool_calls[0].arguments == R"({"city":"Rome","unit":"C"})" &&
+		      r.messages[1].tool_calls[1].id == "toolu_b" && r.messages[1].tool_calls[1].arguments == "{}",
+	      "tool_use input becomes the call arguments in the client's key order");
+
+	/* A user turn: tool_result blocks come out as tool messages, then the remaining text as a user message. */
+	CHECK(translate_anthropic(
+		      R"({"model":"m","max_tokens":1,"messages":[{"role":"user","content":"Go."},{"role":"assistant","content":[)"
+		      R"({"type":"tool_use","id":"toolu_a","name":"get_weather","input":{}},{"type":"tool_use","id":"toolu_b","name":"get_time","input":{}}]},)"
+		      R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"21 C"},)"
+		      R"({"type":"tool_result","tool_use_id":"toolu_b","is_error":true,"content":[{"type":"text","text":"line1"},{"type":"text","text":"line2"}]},)"
+		      R"({"type":"text","text":"Thanks."}]}]})",
+		      r, err) == 0,
+	      err);
+	CHECK(r.messages.size() == 5u && r.messages[2].role == "tool" && r.messages[2].tool_call_id == "toolu_a" &&
+		      r.messages[2].content == "21 C" && r.messages[3].role == "tool" && r.messages[3].tool_call_id == "toolu_b" &&
+		      r.messages[3].content == "line1\n\nline2" && r.messages[4].role == "user" &&
+		      r.messages[4].content == "Thanks.",
+	      "tool_result blocks precede the user text");
+	CHECK(translate_anthropic(
+		      R"({"model":"m","max_tokens":1,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":""}]}]})",
+		      r, err) == 0 &&
+		      r.messages.size() == 1u && r.messages[0].role == "tool",
+	      "a lone tool_result is a single tool message");
+
+	/* tools -> engine tools and the chat-template `tools` array; tool_choice mapping. */
+	const std::string with_tools = R"({"model":"m","max_tokens":1,)" + user_hi + R"(,"tools":)" + kAnthropicTools;
+	CHECK(translate_anthropic(with_tools + "}", r, err) == 0, err);
+	CHECK(r.tools.size() == 2u && r.tools[0].name == "get_weather" && r.tools[0].description == "Get the weather" &&
+		      r.tools[0].has_parameters && r.tools[1].name == "get_time" && r.tool_choice.mode == ToolChoiceMode::Auto &&
+		      r.parallel_tool_calls,
+	      "tools default to tool_choice auto");
+	CHECK(json_dumps_python(r.chat_tools) ==
+		      R"([{"type": "function", "function": {"name": "get_weather", "description": "Get the weather", "parameters": {"type": "object", )"
+		      R"("properties": {"city": {"type": "string", "enum": ["Paris", "Rome"]}, "unit": {"type": "string", "enum": ["C", "F"]}}, )"
+		      R"("required": ["city"]}}}, {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", )"
+		      R"("properties": {"tz": {"enum": ["UTC", "CET"]}}, "required": ["tz"]}}}])",
+	      "chat_tools is the OpenAI tools array the chat templates render: " + json_dumps_python(r.chat_tools));
+	struct ChoiceCase {
+		const char    *json;
+		ToolChoiceMode mode;
+		const char    *name;
+		bool           parallel;
+	};
+	for (const ChoiceCase &c : {ChoiceCase{R"({"type":"auto"})", ToolChoiceMode::Auto, "", true},
+				    ChoiceCase{R"({"type":"auto","disable_parallel_tool_use":true})", ToolChoiceMode::Auto, "", false},
+				    ChoiceCase{R"({"type":"any"})", ToolChoiceMode::Required, "", true},
+				    ChoiceCase{R"({"type":"any","disable_parallel_tool_use":true})", ToolChoiceMode::Required, "", false},
+				    ChoiceCase{R"({"type":"none"})", ToolChoiceMode::None, "", true},
+				    ChoiceCase{R"({"type":"tool","name":"get_time"})", ToolChoiceMode::Function, "get_time", true},
+				    ChoiceCase{R"({"type":"tool","name":"get_time","disable_parallel_tool_use":true})",
+					       ToolChoiceMode::Function, "get_time", false}}) {
+		CHECK(translate_anthropic(with_tools + R"(,"tool_choice":)" + c.json + "}", r, err) == 0, std::string(c.json) + ": " + err);
+		CHECK(r.tool_choice.mode == c.mode && r.tool_choice.name == c.name && r.parallel_tool_calls == c.parallel,
+		      std::string("tool_choice ") + c.json);
+	}
+	CHECK(translate_anthropic(R"({"model":"m","max_tokens":1,)" + user_hi + R"(,"tool_choice":{"type":"auto"}})", r, err) == 0 &&
+		      r.tool_choice.mode == ToolChoiceMode::None,
+	      "tool_choice auto without tools is no tool use");
+
+	/* Rejections: every one is -EINVAL and the message names the offending field. */
+	auto with = [&](const std::string &extra) { return R"({"model":"m","max_tokens":16,)" + user_hi + "," + extra + "}"; };
+	auto msgs = [&](const std::string &messages) { return R"({"model":"m","max_tokens":16,"messages":)" + messages + "}"; };
+	const std::string tool_def_ok = R"({"name":"f","input_schema":{"type":"object"}})";
+	struct Bad {
+		std::string name, body, needle;
+	};
+	const std::vector<Bad> bad = {
+		{"body is not an object", "[1]", "JSON object"},
+		{"missing model", R"({"max_tokens":16,)" + user_hi + "}", "model"},
+		{"model is a number", R"({"model":5,"max_tokens":16,)" + user_hi + "}", "model"},
+		{"missing max_tokens", R"({"model":"m",)" + user_hi + "}", "max_tokens"},
+		{"max_tokens 0", R"({"model":"m","max_tokens":0,)" + user_hi + "}", "max_tokens"},
+		{"max_tokens negative", R"({"model":"m","max_tokens":-3,)" + user_hi + "}", "max_tokens"},
+		{"max_tokens string", R"({"model":"m","max_tokens":"16",)" + user_hi + "}", "max_tokens"},
+		{"max_tokens fraction", R"({"model":"m","max_tokens":1.5,)" + user_hi + "}", "max_tokens"},
+		{"missing messages", R"({"model":"m","max_tokens":16})", "messages"},
+		{"empty messages", msgs("[]"), "messages"},
+		{"messages is a string", msgs(R"("hi")"), "messages"},
+		{"message is a number", msgs("[1]"), "messages[0]"},
+		{"system role in messages", msgs(R"([{"role":"system","content":"x"}])"), "role"},
+		{"missing role", msgs(R"([{"content":"x"}])"), "role"},
+		{"role is a number", msgs(R"([{"role":5,"content":"x"}])"), "role"},
+		{"missing content", msgs(R"([{"role":"user"}])"), "content"},
+		{"content is a number", msgs(R"([{"role":"user","content":5}])"), "content"},
+		{"image block", msgs(R"([{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}])"), "image"},
+		{"document block", msgs(R"([{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"x"}}]}])"), "document"},
+		{"unknown block type", msgs(R"([{"role":"user","content":[{"type":"video"}]}])"), "video"},
+		{"block without type", msgs(R"([{"role":"user","content":[{"text":"x"}]}])"), "type"},
+		{"block is a string", msgs(R"([{"role":"user","content":["x"]}])"), "messages[0].content[0]"},
+		{"text block without text", msgs(R"([{"role":"user","content":[{"type":"text"}]}])"), "text"},
+		{"tool_use in a user message", msgs(R"([{"role":"user","content":[{"type":"tool_use","id":"a","name":"f","input":{}}]}])"), "tool_use"},
+		{"tool_result in an assistant message",
+		 msgs(R"([{"role":"user","content":"x"},{"role":"assistant","content":[{"type":"tool_result","tool_use_id":"a","content":"x"}]},{"role":"user","content":"y"}])"),
+		 "tool_result"},
+		{"tool_use without id", msgs(R"([{"role":"user","content":"x"},{"role":"assistant","content":[{"type":"tool_use","name":"f","input":{}}]},{"role":"user","content":"y"}])"), "id"},
+		{"tool_use without name", msgs(R"([{"role":"user","content":"x"},{"role":"assistant","content":[{"type":"tool_use","id":"a","input":{}}]},{"role":"user","content":"y"}])"), "name"},
+		{"tool_use input is an array", msgs(R"([{"role":"user","content":"x"},{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"f","input":[]}]},{"role":"user","content":"y"}])"), "input"},
+		{"tool_result without tool_use_id", msgs(R"([{"role":"user","content":[{"type":"tool_result","content":"x"}]}])"), "tool_use_id"},
+		{"image inside a tool_result", msgs(R"([{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"image","source":{}}]}]}])"), "image"},
+		{"assistant message last (prefill)", msgs(R"([{"role":"user","content":"x"},{"role":"assistant","content":"The answer is"}])"), "prefill"},
+		{"system is a number", with(R"("system":5)"), "system"},
+		{"system block is an image", with(R"("system":[{"type":"image"}])"), "system"},
+		{"tools is an object", with(R"("tools":{})"), "tools"},
+		{"tool is a string", with(R"("tools":["f"])"), "tools[0]"},
+		{"server tool", with(R"("tools":[{"type":"bash_20250124","name":"bash"}])"), "bash_20250124"},
+		{"tool without name", with(R"("tools":[{"input_schema":{"type":"object"}}])"), "name"},
+		{"tool with a bad name", with(R"("tools":[{"name":"bad name","input_schema":{"type":"object"}}])"), "name"},
+		{"duplicate tool", with(R"("tools":[)" + tool_def_ok + "," + tool_def_ok + "]"), "duplicate"},
+		{"tool without input_schema", with(R"("tools":[{"name":"f"}])"), "input_schema"},
+		{"input_schema is a string", with(R"("tools":[{"name":"f","input_schema":"x"}])"), "input_schema"},
+		{"tool description is a number", with(R"("tools":[{"name":"f","description":5,"input_schema":{"type":"object"}}])"), "description"},
+		{"tool_choice is a string", with(R"("tools":[)" + tool_def_ok + R"(],"tool_choice":"auto")"), "tool_choice"},
+		{"unknown tool_choice type", with(R"("tools":[)" + tool_def_ok + R"(],"tool_choice":{"type":"sometimes"})"), "tool_choice"},
+		{"tool_choice tool without name", with(R"("tools":[)" + tool_def_ok + R"(],"tool_choice":{"type":"tool"})"), "tool_choice"},
+		{"tool_choice names an unknown tool", with(R"("tools":[)" + tool_def_ok + R"(],"tool_choice":{"type":"tool","name":"g"})"), "'g'"},
+		{"tool_choice any without tools", with(R"("tool_choice":{"type":"any"})"), "tool_choice"},
+		{"disable_parallel_tool_use is a string", with(R"("tools":[)" + tool_def_ok + R"(],"tool_choice":{"type":"auto","disable_parallel_tool_use":"yes"})"), "disable_parallel_tool_use"},
+		{"temperature is a string", with(R"("temperature":"hot")"), "temperature"},
+		{"temperature negative", with(R"("temperature":-0.1)"), "temperature"},
+		{"temperature too high", with(R"("temperature":2.5)"), "temperature"},
+		{"top_p too high", with(R"("top_p":1.5)"), "top_p"},
+		{"top_p is a string", with(R"("top_p":"x")"), "top_p"},
+		{"top_k negative", with(R"("top_k":-1)"), "top_k"},
+		{"top_k fraction", with(R"("top_k":1.5)"), "top_k"},
+		{"top_k is a string", with(R"("top_k":"5")"), "top_k"},
+		{"stop_sequences is a string", with(R"("stop_sequences":"x")"), "stop_sequences"},
+		{"stop_sequences entry is a number", with(R"("stop_sequences":[5])"), "stop_sequences"},
+		{"stop_sequences entry is empty", with(R"("stop_sequences":[""])"), "stop_sequences"},
+		{"too many stop_sequences", with(R"("stop_sequences":["a","b","c","d","e","f","g","h","i"])"), "stop_sequences"},
+		{"stream is a string", with(R"("stream":"yes")"), "stream"},
+		{"thinking is a string", with(R"("thinking":"on")"), "thinking"},
+		{"unknown thinking type", with(R"("thinking":{"type":"sometimes"})"), "thinking"},
+		{"budget_tokens is a string", with(R"("thinking":{"type":"enabled","budget_tokens":"lots"})"), "budget_tokens"},
+	};
+	for (const Bad &b : bad) {
+		AnthropicParseResult br;
+		std::string          berr;
+		const int            rc = translate_anthropic(b.body, br, berr);
+		CHECK(rc == -EINVAL, "rejected with -EINVAL (" + b.name + "), got " + std::to_string(rc));
+		CHECK(berr.find(b.needle) != std::string::npos, "error for '" + b.name + "' names '" + b.needle + "': " + berr);
+	}
+	std::printf("[PASS] anthropic_request_translation (defaults, system, content blocks, tools, tool_choice, %zu rejected requests)\n",
+		    bad.size());
+}
+
+void test_anthropic_message_builder()
+{
+	/* Wire envelopes. */
+	{
+		const JsonValue e = [] {
+			JsonValue j;
+			json_parse(format_anthropic_error("invalid_request_error", "max_tokens: Field required \"x\""), j);
+			return j;
+		}();
+		const JsonValue *inner = e.find("error");
+		CHECK(e.is_object() && e.as_object().size() == 2u && json_str_is(e.find("type"), "error") && inner &&
+			      inner->is_object() && json_str_is(inner->find("type"), "invalid_request_error") &&
+			      json_str_is(inner->find("message"), "max_tokens: Field required \"x\""),
+		      "error envelope: " + json_stringify(e));
+		CHECK(std::string(anthropic_error_type_for_status(400)) == "invalid_request_error" &&
+			      std::string(anthropic_error_type_for_status(404)) == "not_found_error" &&
+			      std::string(anthropic_error_type_for_status(413)) == "request_too_large" &&
+			      std::string(anthropic_error_type_for_status(503)) == "overloaded_error" &&
+			      std::string(anthropic_error_type_for_status(500)) == "api_error",
+		      "error type per HTTP status");
+		const std::string a = make_anthropic_message_id(), b = make_anthropic_message_id();
+		const std::string t = make_anthropic_tool_use_id();
+		auto hex24 = [](const std::string &s, const char *prefix) {
+			const size_t n = std::strlen(prefix);
+			return s.rfind(prefix, 0u) == 0u && s.size() == n + 24u &&
+			       s.find_first_not_of("0123456789abcdef", n) == std::string::npos;
+		};
+		CHECK(hex24(a, "msg_") && hex24(t, "toolu_") && a != b, "ids: msg_/toolu_ + 24 hex, unique: " + a + " " + t);
+	}
+	/* stop_reason and the usage split. */
+	CHECK(std::string(anthropic_stop_reason(true, false, false)) == "max_tokens" &&
+		      std::string(anthropic_stop_reason(true, false, true)) == "max_tokens" &&
+		      std::string(anthropic_stop_reason(false, true, false)) == "stop_sequence" &&
+		      std::string(anthropic_stop_reason(false, true, true)) == "tool_use" &&
+		      std::string(anthropic_stop_reason(false, false, true)) == "tool_use" &&
+		      std::string(anthropic_stop_reason(false, false, false)) == "end_turn",
+	      "stop_reason precedence: max_tokens, tool_use, stop_sequence, end_turn");
+	{
+		const AnthropicUsage u = anthropic_usage(100u, 40u, 7u);
+		CHECK(u.input_tokens == 60u && u.cache_read_input_tokens == 40u && u.output_tokens == 7u &&
+			      u.cache_creation_input_tokens == 0u,
+		      "input excludes cache reads");
+		const AnthropicUsage c = anthropic_usage(10u, 50u, 1u);
+		CHECK(c.input_tokens == 0u && c.cache_read_input_tokens == 10u, "cache reads are clamped to the prompt");
+	}
+
+	/* A streamed message with every block kind, a repeated kind and an empty piece. */
+	AnthropicUsage usage;
+	usage.input_tokens            = 30u;
+	usage.cache_read_input_tokens = 12u;
+	usage.output_tokens           = 9u;
+	AnthropicMessageBuilder sb("msg_test", "test-model", /*stream=*/true, /*prompt_tokens=*/42u);
+	std::string sse;
+	sse += sb.add_thinking("let me ");
+	sse += sb.add_thinking("think");
+	sse += sb.add_text("Hel");
+	sse += sb.add_text("lo");
+	sse += sb.add_text("");
+	sse += sb.add_tool_use("toolu_1", "get_weather", R"({"city": "Paris"})");
+	sse += sb.add_tool_use("toolu_2", "get_time", "{}");
+	sse += sb.add_text("bye");
+	sse += sb.finish("tool_use", "", usage);
+	const AnthropicStream st = read_anthropic_payload(sse);
+	CHECK(st.error.empty(), "event grammar: " + st.error);
+	const std::vector<std::string> want_events = {
+		"message_start",
+		"content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+		"content_block_start", "content_block_delta", "content_block_delta", "content_block_stop",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"content_block_start", "content_block_delta", "content_block_stop",
+		"message_delta", "message_stop"};
+	CHECK(st.events == want_events, "event sequence");
+	CHECK(json_stringify(st.content) ==
+		      R"([{"signature":"","thinking":"let me think","type":"thinking"},{"text":"Hello","type":"text"},)"
+		      R"({"id":"toolu_1","input":{"city":"Paris"},"name":"get_weather","type":"tool_use"},)"
+		      R"({"id":"toolu_2","input":{},"name":"get_time","type":"tool_use"},{"text":"bye","type":"text"}])",
+	      "rebuilt content: " + json_stringify(st.content));
+	CHECK(st.stop_reason == "tool_use" && st.stop_sequence.is_null(), "message_delta stop_reason / stop_sequence");
+	CHECK(json_int_or(st.delta_usage.find("input_tokens")) == 30 && json_int_or(st.delta_usage.find("cache_read_input_tokens")) == 12 &&
+		      json_int_or(st.delta_usage.find("cache_creation_input_tokens")) == 0 &&
+		      json_int_or(st.delta_usage.find("output_tokens")) == 9,
+	      "message_delta carries the final usage: " + json_stringify(st.delta_usage));
+	{
+		const JsonValue *m = st.message_start.find("message");
+		const JsonValue *u = m ? m->find("usage") : nullptr;
+		CHECK(m && u && json_str_is(m->find("id"), "msg_test") && json_str_is(m->find("model"), "test-model") &&
+			      json_str_is(m->find("role"), "assistant") && json_str_is(m->find("type"), "message") &&
+			      m->find("content") && m->find("content")->is_array() && m->find("content")->as_array().empty() &&
+			      m->find("stop_reason") && m->find("stop_reason")->is_null() &&
+			      m->find("stop_sequence") && m->find("stop_sequence")->is_null() && json_int_or(u->find("input_tokens")) == 42,
+		      "message_start: " + json_stringify(st.message_start));
+		/* Block starts open empty; tool_use input is streamed only as input_json_delta. */
+		const JsonValue *start0 = st.frames[1].find("content_block"), *start2 = st.frames[9].find("content_block");
+		CHECK(start0 && json_str_is(start0->find("type"), "thinking") && json_str_is(start0->find("thinking"), "") &&
+			      start2 && json_str_is(start2->find("type"), "tool_use") && json_str_is(start2->find("id"), "toolu_1") &&
+			      json_str_is(start2->find("name"), "get_weather") && start2->find("input") && start2->find("input")->is_object() &&
+			      start2->find("input")->as_object().empty(),
+		      "content_block_start frames");
+	}
+	/* The non-streamed message is the same content in one object. */
+	{
+		AnthropicMessageBuilder nb("msg_test", "test-model", /*stream=*/false, 42u);
+		std::string none;
+		none += nb.add_thinking("let me ");
+		none += nb.add_thinking("think");
+		none += nb.add_text("Hel");
+		none += nb.add_text("lo");
+		none += nb.add_tool_use("toolu_1", "get_weather", R"({"city": "Paris"})");
+		none += nb.add_tool_use("toolu_2", "get_time", "{}");
+		none += nb.add_text("bye");
+		none += nb.finish("tool_use", "", usage);
+		CHECK(none.empty(), "a non-streaming builder produces no frames");
+		CHECK(nb.blocks().size() == 5u, "blocks are merged by kind");
+		JsonValue msg;
+		CHECK(json_parse(format_anthropic_message_response("msg_test", "test-model", nb.blocks(), "tool_use", "", usage), msg) == 0 &&
+			      msg.is_object(),
+		      "message JSON parses");
+		CHECK(json_stringify(*msg.find("content")) == json_stringify(st.content), "same content as the streamed message");
+		CHECK(json_str_is(msg.find("type"), "message") && json_str_is(msg.find("role"), "assistant") &&
+			      json_str_is(msg.find("id"), "msg_test") && json_str_is(msg.find("model"), "test-model") &&
+			      json_str_is(msg.find("stop_reason"), "tool_use") && msg.find("stop_sequence") &&
+			      msg.find("stop_sequence")->is_null(),
+		      "message envelope: " + json_stringify(msg));
+		const JsonValue *u = msg.find("usage");
+		CHECK(u && json_int_or(u->find("input_tokens")) == 30 && json_int_or(u->find("output_tokens")) == 9 &&
+			      json_int_or(u->find("cache_read_input_tokens")) == 12 &&
+			      json_int_or(u->find("cache_creation_input_tokens")) == 0,
+		      "message usage");
+		JsonValue stopped;
+		CHECK(json_parse(format_anthropic_message_response("m", "x", {}, "stop_sequence", "END", usage), stopped) == 0 &&
+			      json_str_is(stopped.find("stop_sequence"), "END") && stopped.find("content")->as_array().empty(),
+		      "stop_sequence is reported verbatim; no blocks is an empty content array");
+	}
+	/* No blocks at all: the message still opens and ends; an error event is a bare frame. */
+	{
+		AnthropicMessageBuilder eb("msg_e", "m", /*stream=*/true, 5u);
+		const AnthropicStream es = read_anthropic_payload(eb.finish("end_turn", "", usage));
+		const std::vector<std::string> empty_events = {"message_start", "message_delta", "message_stop"};
+		CHECK(es.error.empty() && es.events == empty_events && es.content.as_array().empty() && es.stop_reason == "end_turn",
+		      "empty message: " + es.error);
+		AnthropicMessageBuilder xb("msg_x", "m", true, 5u);
+		(void)xb.add_text("partial");
+		const std::vector<SseFrame> ef = split_sse_frames(xb.error("api_error", "engine failed"));
+		CHECK(ef.size() == 1u && ef[0].ok && ef[0].event == "error" && ef[0].data.find("error") &&
+			      json_str_is(ef[0].data.find("error")->find("type"), "api_error") &&
+			      json_str_is(ef[0].data.find("error")->find("message"), "engine failed"),
+		      "error event");
+	}
+	std::printf("[PASS] anthropic_message_builder (event grammar, merged blocks, usage, stop reasons, envelopes)\n");
+}
+
+/*
+ * A tiny Qwen3 whose greedy output is a fixed token script, whatever the prompt: every attention / MLP weight is
+ * zero, so the hidden state of a position is the embedding of its token, and lm_head sends the embedding of each
+ * token of the chain  "\n" (the last prompt token of a chat turn) -> script[0] -> ... -> script[n-1] -> <|im_end|>
+ * to the next one. Script tokens must be distinct vocabulary pieces: single characters, added tokens such as
+ * "<think>", or extra pieces (multi-character tokens the model can emit but the tokenizer never produces from
+ * text). A grammar mask overrides the script, so scripted models serve unconstrained requests.
+ */
+bool create_scripted_qwen3_dir(const fs::path &dir, const std::vector<std::string> &script,
+			       const std::vector<std::string> &extra_pieces)
+{
+	fs::create_directories(dir);
+	std::vector<std::string> pieces = json_vocab_pieces();
+	pieces.insert(pieces.end(), extra_pieces.begin(), extra_pieces.end());
+	const uint32_t n_pieces = static_cast<uint32_t>(pieces.size());
+	const uint32_t V = n_pieces + 6u, D = 64u, FF = 64u, NH = 2u, NKV = 1u, HD = 32u;
+	std::unordered_map<std::string, int32_t> id_of;
+	const char *const added[] = {"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"};
+	bool unique = true;
+	for (uint32_t i = 0; i < n_pieces; i++)
+		unique = id_of.emplace(pieces[i], static_cast<int32_t>(i)).second && unique;
+	for (uint32_t i = 0; i < 6u; i++)
+		id_of.emplace(added[i], static_cast<int32_t>(n_pieces + i));
+	std::vector<int32_t> chain{id_of.at("\n")};
+	for (const std::string &s : script) {
+		const auto it = id_of.find(s);
+		if (it == id_of.end() || std::find(chain.begin(), chain.end(), it->second) != chain.end())
+			unique = false;
+		else
+			chain.push_back(it->second);
+	}
+	chain.push_back(id_of.at("<|im_end|>"));
+	if (!unique || chain.size() > D) {
+		std::fprintf(stderr, "[FAIL] scripted model: every script token must be a distinct vocabulary piece\n");
+		g_fails++;
+		return false;
+	}
+
+	JsonValue cfg = JsonValue::make_object();
+	cfg["model_type"]          = "qwen3";
+	cfg["vocab_size"]          = static_cast<int64_t>(V);
+	cfg["num_hidden_layers"]   = 2;
+	cfg["hidden_size"]         = static_cast<int64_t>(D);
+	cfg["intermediate_size"]   = static_cast<int64_t>(FF);
+	cfg["num_attention_heads"] = static_cast<int64_t>(NH);
+	cfg["num_key_value_heads"] = static_cast<int64_t>(NKV);
+	cfg["head_dim"]            = static_cast<int64_t>(HD);
+	cfg["rms_norm_eps"]        = 1e-6;
+	cfg["rope_theta"]          = 10000.0;
+	cfg["tie_word_embeddings"] = false;
+	write_text(dir / "config.json", json_stringify(cfg));
+	write_json_tokenizer(dir, pieces);
+
+	std::vector<float> emb(static_cast<size_t>(V) * D, 0.0f), head(static_cast<size_t>(V) * D, 0.0f);
+	for (size_t i = 0u; i + 1u < chain.size(); i++) {
+		emb[static_cast<size_t>(chain[i]) * D + i]       = 4.0f;
+		head[static_cast<size_t>(chain[i + 1u]) * D + i] = 2.0f;
+	}
+	std::vector<SfT> ts;
+	add_bf16(ts, "model.embed_tokens.weight", {V, D}, emb);
+	add_bf16(ts, "lm_head.weight", {V, D}, head);
+	add_bf16(ts, "model.norm.weight", {D}, std::vector<float>(D, 1.0f));
+	for (uint32_t l = 0; l < 2u; l++) {
+		const std::string pl = "model.layers." + std::to_string(l) + ".";
+		auto zeros = [](size_t n) { return std::vector<float>(n, 0.0f); };
+		add_bf16(ts, pl + "input_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16(ts, pl + "post_attention_layernorm.weight", {D}, std::vector<float>(D, 1.0f));
+		add_bf16(ts, pl + "self_attn.q_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16(ts, pl + "self_attn.k_norm.weight", {HD}, std::vector<float>(HD, 1.0f));
+		add_bf16(ts, pl + "self_attn.q_proj.weight", {NH * HD, D}, zeros(NH * HD * D));
+		add_bf16(ts, pl + "self_attn.k_proj.weight", {NKV * HD, D}, zeros(NKV * HD * D));
+		add_bf16(ts, pl + "self_attn.v_proj.weight", {NKV * HD, D}, zeros(NKV * HD * D));
+		add_bf16(ts, pl + "self_attn.o_proj.weight", {D, NH * HD}, zeros(D * NH * HD));
+		add_bf16(ts, pl + "mlp.gate_proj.weight", {FF, D}, zeros(FF * D));
+		add_bf16(ts, pl + "mlp.up_proj.weight", {FF, D}, zeros(FF * D));
+		add_bf16(ts, pl + "mlp.down_proj.weight", {D, FF}, zeros(D * FF));
+	}
+	write_sf(dir / "model.safetensors", ts);
+	return true;
+}
+
+/* A cinder-serve over a scripted model; false (and a counted failure) when it does not start. */
+struct ScriptedServer {
+	CinderServer srv;
+	uint16_t     port = 0u;
+};
+
+bool start_scripted_server(ScriptedServer &s, const fs::path &dir, const char *alias, const std::vector<std::string> &script,
+			   const std::vector<std::string> &extra_pieces = {})
+{
+	if (!create_scripted_qwen3_dir(dir, script, extra_pieces))
+		return false;
+	std::string err;
+	if (s.srv.start(constrained_server_opts(dir, alias), &err) != 0 || s.srv.wait_ready(15000u, &err) != 0) {
+		std::fprintf(stderr, "[FAIL] scripted server '%s': %s\n", alias, err.c_str());
+		g_fails++;
+		return false;
+	}
+	s.port = s.srv.bound_port();
+	return true;
+}
+
+/* A whole tool call as one vocabulary piece (the Hermes JSON format). */
+const char *const kCallParis = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+const char *const kCallTime  = "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"tz\": \"UTC\"}}\n</tool_call>";
+
+/* Posts body as a non-streamed and as a streamed request: the events must rebuild exactly the non-streamed message. */
+void check_anthropic_stream_matches(uint16_t port, const std::string &body, const std::string &what)
+{
+	const std::string r  = post_messages(port, body);
+	const std::string rs = post_messages(port, body.substr(0u, body.size() - 1u) + R"(,"stream":true})");
+	CHECK(r.find("200 OK") != std::string::npos && r.find("application/json") != std::string::npos, what + ": " + http_body(r));
+	CHECK(rs.find("200 OK") != std::string::npos && rs.find("text/event-stream") != std::string::npos,
+	      what + " (stream): " + rs.substr(0u, 300u));
+	const JsonValue j = parse_resp_json(r);
+	const AnthropicStream s = read_anthropic_stream(rs);
+	const JsonValue *u = j.is_object() ? j.find("usage") : nullptr;
+	const JsonValue *c = j.is_object() ? j.find("content") : nullptr;
+	const JsonValue *sr = j.is_object() ? j.find("stop_reason") : nullptr;
+	const JsonValue *ss = j.is_object() ? j.find("stop_sequence") : nullptr;
+	const JsonValue *id = j.is_object() ? j.find("id") : nullptr;
+	CHECK(u && c && sr && sr->is_string() && ss && id && id->is_string(), what + ": message shape: " + http_body(r));
+	CHECK(s.error.empty(), what + ": " + s.error);
+	CHECK(content_without_ids(s.content) == content_without_ids(*c), what + ": streamed " + json_stringify(s.content) + " vs " + http_body(r));
+	CHECK(s.stop_reason == sr->as_string() && json_stringify(s.stop_sequence) == json_stringify(*ss),
+	      what + ": stop_reason / stop_sequence");
+	CHECK(json_int_or(s.delta_usage.find("output_tokens")) == json_int_or(u->find("output_tokens")), what + ": output_tokens");
+	/* Input = uncached + cache reads; the second request may hit the cache the first one filled. */
+	const int64_t total  = json_int_or(u->find("input_tokens")) + json_int_or(u->find("cache_read_input_tokens"));
+	const int64_t stotal = json_int_or(s.delta_usage.find("input_tokens")) + json_int_or(s.delta_usage.find("cache_read_input_tokens"));
+	const JsonValue *sm = s.message_start.find("message");
+	const JsonValue *su = sm ? sm->find("usage") : nullptr;
+	CHECK(total > 0 && stotal == total && su && json_int_or(su->find("input_tokens")) == total,
+	      what + ": prompt tokens " + std::to_string(stotal) + " / " + std::to_string(total));
+	const JsonValue *sid = sm ? sm->find("id") : nullptr;
+	CHECK(sm && json_str_is(sm->find("role"), "assistant") && sid && sid->is_string() &&
+		      sid->as_string().rfind("msg_", 0u) == 0u && sid->as_string() != id->as_string(),
+	      what + ": message_start identity");
+}
+
+void test_serve_anthropic_scripted(const fs::path &tmp_root)
+{
+	const std::string head = R"({"model":"claude-test","max_tokens":16,"temperature":0,"messages":[{"role":"user","content":"hello"}])";
+	/* 1. thinking, then text */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_think", "scripted-think", {"<think>", "t", "</think>", "h", "i"}),
+		      "think/text scripted server");
+		const std::string think_on = R"(,"thinking":{"type":"enabled","budget_tokens":1024},"system":"Be brief.")";
+
+		/* The same conversation through /v1/chat/completions: the scripted model must split as expected. */
+		const std::string chat = post_chat(s.port, R"({"model":"m","messages":[{"role":"system","content":"Be brief."},)"
+							   R"({"role":"user","content":"hello"}],"max_tokens":16,"temperature":0,)"
+							   R"("chat_template_kwargs":{"enable_thinking":true}})");
+		const JsonValue cj = parse_resp_json(chat);
+		const JsonValue *cm = first_choice(cj) ? first_choice(cj)->find("message") : nullptr;
+		CHECK(cm && json_str_is(cm->find("reasoning_content"), "t") && json_str_is(cm->find("content"), "hi"),
+		      "scripted model emits <think>t</think>hi: " + http_body(chat));
+		const JsonValue *cu = cj.find("usage");
+
+		const std::string r = post_messages(s.port, head + think_on + "}");
+		CHECK(r.find("200 OK") != std::string::npos && r.find("application/json") != std::string::npos, http_body(r));
+		const JsonValue j = parse_resp_json(r);
+		CHECK(json_str_is(j.find("type"), "message") && json_str_is(j.find("role"), "assistant") &&
+			      json_str_is(j.find("model"), "scripted-think") && j.find("id") &&
+			      j.find("id")->as_string().rfind("msg_", 0u) == 0u,
+		      "message envelope: " + http_body(r));
+		CHECK(json_stringify(*j.find("content")) == R"([{"signature":"","thinking":"t","type":"thinking"},{"text":"hi","type":"text"}])",
+		      "thinking block then text block: " + http_body(r));
+		CHECK(json_str_is(j.find("stop_reason"), "end_turn") && j.find("stop_sequence") && j.find("stop_sequence")->is_null(),
+		      "end_turn without a stop sequence");
+		const JsonValue *u = j.find("usage");
+		CHECK(u && cu && json_int_or(u->find("output_tokens")) == json_int_or(cu->find("completion_tokens")) &&
+			      json_int_or(u->find("input_tokens")) + json_int_or(u->find("cache_read_input_tokens")) ==
+				      json_int_or(cu->find("prompt_tokens")) &&
+			      json_int_or(u->find("cache_creation_input_tokens")) == 0,
+		      "usage matches the OpenAI path token for token: " + http_body(r));
+
+		/* Thinking off (the Anthropic default): the model's <think> text is not split out. */
+		for (const std::string &extra : {std::string(), std::string(R"(,"thinking":{"type":"disabled"})")}) {
+			const JsonValue off = parse_resp_json(post_messages(s.port, head + extra + "}"));
+			CHECK(off.is_object() && json_stringify(*off.find("content")) == R"([{"text":"<think>t</think>hi","type":"text"}])",
+			      "no thinking blocks unless enabled: " + json_stringify(off));
+		}
+		/* Header-less and header-full clients are served alike. */
+		CHECK(post_messages(s.port, head + "}", "").find("200 OK") != std::string::npos, "no anthropic headers needed");
+
+		check_anthropic_stream_matches(s.port, head + think_on + "}", "think/text");
+		const AnthropicStream st = read_anthropic_stream(post_messages(s.port, head + think_on + R"(,"stream":true})"));
+		CHECK(st.error.empty() && collapsed_events(st.events) == kTwoBlockEvents && st.frames[1].find("content_block") &&
+			      json_str_is(st.frames[1].find("content_block")->find("type"), "thinking"),
+		      "streamed event sequence: " + st.error);
+
+		/* max_tokens cuts the turn short. */
+		const std::string cut = R"({"model":"m","max_tokens":3,"temperature":0,"thinking":{"type":"enabled"},)"
+					R"("messages":[{"role":"user","content":"hello"}]})";
+		const JsonValue cj3 = parse_resp_json(post_messages(s.port, cut));
+		CHECK(json_str_is(cj3.find("stop_reason"), "max_tokens") && json_int_or(cj3.find("usage")->find("output_tokens")) == 3 &&
+			      json_stringify(*cj3.find("content")) == R"([{"signature":"","thinking":"t","type":"thinking"}])",
+		      "max_tokens stop: " + json_stringify(cj3));
+		check_anthropic_stream_matches(s.port, cut, "max_tokens");
+
+		/* A repeated system prompt is served from the prefix cache: reported as cache reads, not input. */
+		const std::string long_system(160u, 'x');
+		const std::string cached = head + R"(,"system":")" + long_system + R"("})";
+		const JsonValue first    = parse_resp_json(post_messages(s.port, cached));
+		const JsonValue second   = parse_resp_json(post_messages(s.port, cached));
+		const JsonValue *u1 = first.find("usage"), *u2 = second.find("usage");
+		CHECK(u1 && u2 &&
+			      json_int_or(u1->find("input_tokens")) + json_int_or(u1->find("cache_read_input_tokens")) ==
+				      json_int_or(u2->find("input_tokens")) + json_int_or(u2->find("cache_read_input_tokens")) &&
+			      json_int_or(u2->find("cache_read_input_tokens")) > 0 &&
+			      json_int_or(u2->find("input_tokens")) < json_int_or(u1->find("input_tokens")),
+		      "cache reads on a repeated system prompt: " + json_stringify(*u1) + " then " + json_stringify(*u2));
+	}
+	/* 2. stop sequences */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_words", "scripted-words", {"w", "o", "r", "d", "s", "!"}),
+		      "words scripted server");
+		const JsonValue plain = parse_resp_json(post_messages(s.port, head + "}"));
+		CHECK(json_stringify(*plain.find("content")) == R"([{"text":"words!","type":"text"}])" &&
+			      json_str_is(plain.find("stop_reason"), "end_turn"),
+		      "script output: " + json_stringify(plain));
+		struct StopCase {
+			const char *stops, *text, *matched;
+		};
+		for (const StopCase &c : {StopCase{R"(["!"])", "words", "!"}, StopCase{R"(["zz","s!"])", "word", "s!"},
+					  StopCase{R"(["w"])", "", "w"}}) {
+			const std::string body = head + R"(,"stop_sequences":)" + c.stops + "}";
+			const JsonValue j      = parse_resp_json(post_messages(s.port, body));
+			const std::string want = std::string(c.text).empty()
+							 ? std::string("[]")
+							 : std::string(R"([{"text":")") + c.text + R"(","type":"text"}])";
+			CHECK(json_str_is(j.find("stop_reason"), "stop_sequence") && json_str_is(j.find("stop_sequence"), c.matched) &&
+				      json_stringify(*j.find("content")) == want,
+			      std::string("stop_sequences ") + c.stops + ": " + json_stringify(j));
+			check_anthropic_stream_matches(s.port, body, std::string("stop_sequences ") + c.stops);
+		}
+		/* A stop sequence that never appears changes nothing. */
+		const JsonValue none = parse_resp_json(post_messages(s.port, head + R"(,"stop_sequences":["zz"]})"));
+		CHECK(json_str_is(none.find("stop_reason"), "end_turn") && none.find("stop_sequence")->is_null(), "unmatched stop sequence");
+	}
+	std::printf("[PASS] serve_anthropic_scripted (thinking, text, stop sequences, max_tokens, usage, stream == non-stream)\n");
+}
+
+void test_serve_anthropic_scripted_tools(const fs::path &tmp_root)
+{
+	const std::string head =
+		std::string(R"({"model":"claude-test","max_tokens":64,"temperature":0,"messages":[{"role":"user","content":"Weather in Paris?"}],"tools":)") +
+		kAnthropicTools;
+	/* 1. text, then a tool call that arrives whole in one token */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_tool", "scripted-tool", {"o", "k", kCallParis}, {kCallParis}),
+		      "tool scripted server");
+		const uint64_t before = metric_u64(s.port, "cinder_serve_tool_calls_total");
+		const std::string r   = post_messages(s.port, head + "}");
+		const JsonValue j     = parse_resp_json(r);
+		const JsonValue *c    = j.is_object() ? j.find("content") : nullptr;
+		CHECK(r.find("200 OK") != std::string::npos && c && c->is_array() && c->as_array().size() == 2u &&
+			      json_stringify(c->as_array()[0]) == R"({"text":"ok","type":"text"})" &&
+			      anthropic_tool_use_ok(c->as_array()[1], "get_weather") &&
+			      json_stringify(*c->as_array()[1].find("input")) == R"({"city":"Paris"})",
+		      "text then tool_use: " + http_body(r));
+		CHECK(json_str_is(j.find("stop_reason"), "tool_use") && j.find("stop_sequence")->is_null(), "stop_reason tool_use");
+		check_anthropic_stream_matches(s.port, head + "}", "text + tool call");
+
+		const AnthropicStream st = read_anthropic_stream(post_messages(s.port, head + R"(,"stream":true})"));
+		CHECK(st.error.empty() && collapsed_events(st.events) == kTwoBlockEvents, "streamed event sequence: " + st.error);
+		size_t tool_start = 0u; /* the content_block_start that opens the tool_use block */
+		while (tool_start < st.frames.size() &&
+		       !(st.frames[tool_start].find("content_block") &&
+			 json_str_is(st.frames[tool_start].find("content_block")->find("type"), "tool_use")))
+			tool_start++;
+		const JsonValue *tb = tool_start < st.frames.size() ? st.frames[tool_start].find("content_block") : nullptr;
+		const JsonValue *td = tool_start + 1u < st.frames.size() ? st.frames[tool_start + 1u].find("delta") : nullptr;
+		CHECK(tb && json_str_is(tb->find("type"), "tool_use") && tb->find("input") && tb->find("input")->as_object().empty() &&
+			      td && json_str_is(td->find("type"), "input_json_delta") && td->find("partial_json") &&
+			      td->find("partial_json")->as_string() == R"({"city":"Paris"})" && st.stop_reason == "tool_use",
+		      "tool_use block opens empty and streams its (compact) arguments as input_json_delta");
+		/* Four responses so far (plain, stream pair, stream) each carried one call. */
+		CHECK(metric_u64(s.port, "cinder_serve_tool_calls_total") == before + 4u, "tool call counter");
+
+		/* tool_choice none / no tools: the call text is plain output. */
+		const std::string none_body = std::string(R"({"model":"m","max_tokens":64,"temperature":0,"tools":)") + kAnthropicTools +
+					      R"(,"tool_choice":{"type":"none"},"messages":[{"role":"user","content":"x"}]})";
+		const JsonValue nj = parse_resp_json(post_messages(s.port, none_body));
+		CHECK(nj.is_object() && nj.find("content")->as_array().size() == 1u &&
+			      json_str_is(nj.find("content")->as_array()[0].find("type"), "text") &&
+			      nj.find("content")->as_array()[0].find("text")->as_string() == std::string("ok") + kCallParis &&
+			      json_str_is(nj.find("stop_reason"), "end_turn"),
+		      "tool_choice none: " + json_stringify(nj));
+		const JsonValue nt = parse_resp_json(post_messages(
+			s.port, R"({"model":"m","max_tokens":64,"temperature":0,"messages":[{"role":"user","content":"x"}]})"));
+		CHECK(nt.is_object() && nt.find("content")->as_array().size() == 1u &&
+			      json_str_is(nt.find("content")->as_array()[0].find("type"), "text") && json_str_is(nt.find("stop_reason"), "end_turn"),
+		      "no tools: the call text stays text");
+	}
+	/* 2. a call split over several tokens, after thinking and text */
+	{
+		ScriptedServer s;
+		const std::vector<std::string> extras = {"\n{\"name\": \"", "\", \"arguments\": {\"city\": \"", "\"}}\n"};
+		CHECK(start_scripted_server(s, tmp_root / "script_split", "scripted-split",
+					    {"<think>", "t", "</think>", "o", "k", "<tool_call>", extras[0], "get_weather", extras[1], "Paris",
+					     extras[2], "</tool_call>"},
+					    extras),
+		      "split-call scripted server");
+		const std::string body = head + R"(,"thinking":{"type":"enabled"}})";
+		const JsonValue j      = parse_resp_json(post_messages(s.port, body));
+		const JsonValue *c     = j.is_object() ? j.find("content") : nullptr;
+		CHECK(c && c->as_array().size() == 3u &&
+			      json_stringify(c->as_array()[0]) == R"({"signature":"","thinking":"t","type":"thinking"})" &&
+			      json_stringify(c->as_array()[1]) == R"({"text":"ok","type":"text"})" &&
+			      anthropic_tool_use_ok(c->as_array()[2], "get_weather") &&
+			      json_stringify(*c->as_array()[2].find("input")) == R"({"city":"Paris"})" &&
+			      json_str_is(j.find("stop_reason"), "tool_use"),
+		      "thinking, text, tool_use in order: " + json_stringify(j));
+		check_anthropic_stream_matches(s.port, body, "thinking + text + split tool call");
+		const AnthropicStream st = read_anthropic_stream(post_messages(s.port, body.substr(0u, body.size() - 1u) + R"(,"stream":true})"));
+		CHECK(st.error.empty() && st.content.as_array().size() == 3u && st.frames[st.frames.size() - 2u].find("delta") &&
+			      json_str_is(st.frames[st.frames.size() - 2u].find("delta")->find("stop_reason"), "tool_use"),
+		      "three blocks with increasing indices: " + st.error);
+	}
+	/* 3. two calls in one turn; disable_parallel_tool_use keeps the first */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_two", "scripted-two", {kCallParis, kCallTime}, {kCallParis, kCallTime}),
+		      "two-call scripted server");
+		const JsonValue both = parse_resp_json(post_messages(s.port, head + "}"));
+		const JsonValue *c   = both.is_object() ? both.find("content") : nullptr;
+		CHECK(c && c->as_array().size() == 2u && anthropic_tool_use_ok(c->as_array()[0], "get_weather") &&
+			      anthropic_tool_use_ok(c->as_array()[1], "get_time") &&
+			      c->as_array()[0].find("id")->as_string() != c->as_array()[1].find("id")->as_string() &&
+			      json_str_is(both.find("stop_reason"), "tool_use"),
+		      "two tool_use blocks with distinct ids: " + json_stringify(both));
+		const std::string one_body = head + R"(,"tool_choice":{"type":"auto","disable_parallel_tool_use":true}})";
+		const JsonValue one        = parse_resp_json(post_messages(s.port, one_body));
+		CHECK(one.is_object() && one.find("content")->as_array().size() == 1u &&
+			      anthropic_tool_use_ok(one.find("content")->as_array()[0], "get_weather"),
+		      "disable_parallel_tool_use keeps one call: " + json_stringify(one));
+		check_anthropic_stream_matches(s.port, one_body, "disable_parallel_tool_use");
+	}
+	std::printf("[PASS] serve_anthropic_scripted_tools (text + tool_use, split calls, parallel, tool_choice none)\n");
+}
+
+void test_serve_anthropic_grammar(const fs::path &q3_dir, const fs::path &q35_dir)
+{
+	const std::string tools = std::string(R"("tools":)") + kAnthropicTools;
+	auto request = [&](const std::string &choice, const std::string &messages, const std::string &extra = "") {
+		return std::string(R"({"model":"claude-test","max_tokens":160,"temperature":0,)") + tools + R"(,"tool_choice":)" + choice +
+		       R"(,"messages":)" + messages + extra + "}";
+	};
+	const std::string weather_q = R"([{"role":"user","content":"Weather in Paris?"}])";
+	{
+		CinderServer srv;
+		std::string  err;
+		CHECK(srv.start(constrained_server_opts(q3_dir, "q3-anthropic"), &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+		const uint16_t port = srv.bound_port();
+
+		/* tool_choice any / tool force a schema-valid call (Hermes format), streamed or not. */
+		const std::string any = request(R"({"type":"any","disable_parallel_tool_use":true})", weather_q);
+		const JsonValue j     = parse_resp_json(post_messages(port, any));
+		const JsonValue *c    = j.is_object() ? j.find("content") : nullptr;
+		CHECK(c && c->as_array().size() == 1u && anthropic_tool_use_ok(c->as_array()[0]) && json_str_is(j.find("stop_reason"), "tool_use"),
+		      "tool_choice any: " + json_stringify(j));
+		check_anthropic_stream_matches(port, any, "tool_choice any");
+		const std::string named = request(R"({"type":"tool","name":"get_time","disable_parallel_tool_use":true})", weather_q);
+		const JsonValue nj      = parse_resp_json(post_messages(port, named));
+		CHECK(nj.is_object() && nj.find("content")->as_array().size() == 1u &&
+			      anthropic_tool_use_ok(nj.find("content")->as_array()[0], "get_time") && json_str_is(nj.find("stop_reason"), "tool_use"),
+		      "tool_choice tool: " + json_stringify(nj));
+		check_anthropic_stream_matches(port, named, "tool_choice tool");
+		/* Parallel calls allowed: every completed call is valid. */
+		const JsonValue pj = parse_resp_json(post_messages(port, request(R"({"type":"any"})", weather_q)));
+		const JsonValue *pc = pj.is_object() ? pj.find("content") : nullptr;
+		bool all_ok = pc && !pc->as_array().empty();
+		for (size_t i = 0u; pc && i < pc->as_array().size(); i++)
+			all_ok = all_ok && anthropic_tool_use_ok(pc->as_array()[i]);
+		CHECK(all_ok, "parallel forced calls: " + json_stringify(pj));
+
+		/* A multi-turn tool conversation renders exactly like its OpenAI chat equivalent: same prompt tokens. */
+		const std::string history = R"([{"role":"user","content":"Weather in Rome?"},{"role":"assistant","content":[)"
+					    R"({"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Rome"}}]},)"
+					    R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"{\"temp\":21}"}]}])";
+		const std::string mt = request(R"({"type":"any","disable_parallel_tool_use":true})", history, R"(,"system":"Be brief.")");
+		const std::string mr = post_messages(port, mt);
+		const JsonValue mj   = parse_resp_json(mr);
+		CHECK(mr.find("200 OK") != std::string::npos && mj.find("content")->as_array().size() == 1u &&
+			      anthropic_tool_use_ok(mj.find("content")->as_array()[0]),
+		      "multi-turn tool_result conversation: " + http_body(mr));
+		const std::string chat_body =
+			std::string(R"({"model":"m","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Rome?"},)"
+				    R"({"role":"assistant","content":"Checking.","tool_calls":[{"id":"toolu_1","type":"function","function":)"
+				    R"({"name":"get_weather","arguments":"{\"city\":\"Rome\"}"}}]},{"role":"tool","tool_call_id":"toolu_1","content":"{\"temp\":21}"}],)"
+				    R"("temperature":0,"max_tokens":160,"parallel_tool_calls":false,"tool_choice":"required","tools":)") +
+			kTestTools + R"(,"chat_template_kwargs":{"enable_thinking":false}})";
+		const JsonValue cj = parse_resp_json(post_chat(port, chat_body));
+		const JsonValue *au = mj.find("usage"), *cu = cj.find("usage");
+		CHECK(au && cu &&
+			      json_int_or(au->find("input_tokens")) + json_int_or(au->find("cache_read_input_tokens")) ==
+				      json_int_or(cu->find("prompt_tokens")),
+		      "tool conversation prompt == OpenAI chat prompt: " + json_stringify(mj) + " vs " + json_stringify(cj));
+		/* thinking in the history of an earlier assistant turn is rendered too. */
+		const std::string with_thinking = R"([{"role":"user","content":"Weather in Rome?"},{"role":"assistant","content":[)"
+						  R"({"type":"thinking","thinking":"Use the tool.","signature":"s"},)"
+						  R"({"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Rome"}}]},)"
+						  R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"21 C"}]}])";
+		const JsonValue tj = parse_resp_json(post_messages(port, request(R"({"type":"any","disable_parallel_tool_use":true})", with_thinking)));
+		CHECK(tj.is_object() && tj.find("content") && anthropic_tool_use_ok(tj.find("content")->as_array()[0]),
+		      "assistant thinking in history: " + json_stringify(tj));
+
+		/* HTTP errors use the Anthropic envelope. */
+		struct Err {
+			const char *name;
+			std::string body;
+			int         status;
+			const char *type;
+			const char *needle;
+		};
+		const std::string ok_tail = R"("messages":[{"role":"user","content":"hi"}])";
+		const std::string huge(5000u, 'x');
+		const std::vector<Err> errs = {
+			{"malformed JSON", "{not json", 400, "invalid_request_error", ""},
+			{"missing max_tokens", R"({"model":"m",)" + ok_tail + "}", 400, "invalid_request_error", "max_tokens"},
+			{"image block",
+			 R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"http://x/y.png"}}]}]})",
+			 400, "invalid_request_error", "image"},
+			{"unknown tool_choice name", request(R"({"type":"tool","name":"nope"})", weather_q), 400, "invalid_request_error", "nope"},
+			{"unsupported tool parameter schema",
+			 R"({"model":"m","max_tokens":8,"tool_choice":{"type":"any"},"tools":[{"name":"f","input_schema":{"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}],)" +
+				 ok_tail + "}",
+			 400, "invalid_request_error", "uniqueItems"},
+			{"prompt beyond the context", R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":")" + huge + R"("}]})", 400,
+			 "invalid_request_error", "too long"},
+		};
+		for (const Err &e : errs) {
+			const std::string r = post_messages(port, e.body);
+			CHECK(anthropic_error_ok(r, e.status, e.type, e.needle), std::string(e.name) + ": " + r.substr(0u, 400u));
+		}
+		const std::string get = http_request(port, "GET /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(get.rfind("HTTP/1.1 405 ", 0u) == 0u, "GET /v1/messages is a 405");
+		/* Browser clients preflight the Anthropic headers. */
+		const std::string pre = http_request(port, "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: http://x\r\n"
+							    "Access-Control-Request-Method: POST\r\n"
+							    "Access-Control-Request-Headers: x-api-key, anthropic-version\r\n\r\n");
+		std::string pre_lower = pre;
+		for (char &ch : pre_lower)
+			ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+		CHECK(pre.rfind("HTTP/1.1 204 ", 0u) == 0u && pre_lower.find("x-api-key") != std::string::npos &&
+			      pre_lower.find("anthropic-version") != std::string::npos,
+		      "CORS preflight allows x-api-key and anthropic-version: " + pre);
+		srv.stop();
+	}
+	/* Qwen XML family: a forced call is parsed into typed input. */
+	{
+		CinderServer srv;
+		std::string  err;
+		CHECK(srv.start(constrained_server_opts(q35_dir, "q35-anthropic"), &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+		const std::string any = request(R"({"type":"any","disable_parallel_tool_use":true})", R"([{"role":"user","content":"Time?"}])");
+		const JsonValue j     = parse_resp_json(post_messages(srv.bound_port(), any));
+		CHECK(j.is_object() && j.find("content")->as_array().size() == 1u && anthropic_tool_use_ok(j.find("content")->as_array()[0]) &&
+			      json_str_is(j.find("stop_reason"), "tool_use"),
+		      "qwen xml tool_choice any: " + json_stringify(j));
+		check_anthropic_stream_matches(srv.bound_port(), any, "qwen xml tool_choice any");
+		srv.stop();
+	}
+	std::printf("[PASS] serve_anthropic_grammar (tool_choice any/tool, parallel, multi-turn == chat prompt, Qwen XML, 400 envelopes, CORS)\n");
+}
+
+/* ---- OpenAI Responses API: POST /v1/responses ---- */
+
+/* A streamed response rebuilt from its events. */
+struct ResponsesStream {
+	std::string              error; /* empty when the event sequence is well formed */
+	std::vector<std::string> events;
+	std::vector<JsonValue>   frames; /* the data of every event */
+	std::string              terminal;
+	JsonValue                created;        /* the response of response.created */
+	JsonValue                final_response; /* the response of the terminal event */
+	JsonValue                output = JsonValue::make_array(); /* the items as response.output_item.done reports them */
+};
+
+/*
+ * Checks the Responses event grammar: response.created and response.in_progress, then per output item
+ * output_item.added, the content part / delta / done events of its kind and output_item.done, then exactly one
+ * terminal event; sequence_number counts 0, 1, 2 ... and every event addresses the open item.
+ */
+ResponsesStream read_responses_payload(const std::string &payload)
+{
+	enum class Stage { None, Added, Part, TextDone, PartDone, Args, ArgsDone };
+	ResponsesStream s;
+	Stage           stage = Stage::None;
+	JsonValue       item;
+	std::string     text; /* the open item's text, or its arguments */
+	std::string     kind; /* message / reasoning / function_call */
+	int64_t         seq = 0;
+	bool            done = false;
+	auto bad = [&](const std::string &why) {
+		if (s.error.empty())
+			s.error = why;
+	};
+	for (const SseFrame &f : split_sse_frames(payload)) {
+		s.events.push_back(f.event);
+		s.frames.push_back(f.data);
+		if (!f.ok) {
+			bad("malformed frame '" + f.event + "'");
+			break;
+		}
+		if (done) {
+			bad("event after the terminal one: " + f.event);
+			break;
+		}
+		const std::string &ev = f.event;
+		const JsonValue *sn = f.data.find("sequence_number");
+		if (!sn || sn->as_int(-1) != seq) {
+			bad("sequence_number out of order at " + ev + " (want " + std::to_string(seq) + ")");
+			break;
+		}
+		seq++;
+		const JsonValue *oi = f.data.find("output_index"), *ii = f.data.find("item_id"), *ci = f.data.find("content_index");
+		const JsonValue *iid = item.is_object() ? item.find("id") : nullptr;
+		const bool at_item = oi && oi->as_int(-1) == static_cast<int64_t>(s.output.as_array().size()) && ii && ii->is_string() &&
+				     iid && ii->as_string() == iid->as_string();
+		const bool at_part = at_item && ci && ci->as_int(-1) == 0;
+		if (s.events.size() == 1u) {
+			if (ev != "response.created" || !f.data.find("response")) {
+				bad("first event is " + ev);
+				break;
+			}
+			s.created = *f.data.find("response");
+		} else if (s.events.size() == 2u) {
+			if (ev != "response.in_progress") {
+				bad("second event is " + ev);
+				break;
+			}
+		} else if (ev == "response.output_item.added") {
+			const JsonValue *it = f.data.find("item");
+			const JsonValue *ty = it ? it->find("type") : nullptr;
+			if (stage != Stage::None || !oi || oi->as_int(-1) != static_cast<int64_t>(s.output.as_array().size()) || !ty ||
+			    !ty->is_string() || !it->find("id")) {
+				bad("output_item.added out of order");
+				break;
+			}
+			item  = *it;
+			kind  = ty->as_string();
+			text.clear();
+			stage = Stage::Added;
+		} else if (ev == "response.content_part.added") {
+			if (stage != Stage::Added || !at_part || kind == "function_call") {
+				bad("content_part.added out of order");
+				break;
+			}
+			stage = Stage::Part;
+		} else if (ev == "response.output_text.delta" || ev == "response.reasoning_text.delta") {
+			const JsonValue *d = f.data.find("delta");
+			const bool right_kind = (ev == "response.output_text.delta") == (kind == "message");
+			if (stage != Stage::Part || !at_part || !d || !d->is_string() || !right_kind) {
+				bad("text delta out of order");
+				break;
+			}
+			text += d->as_string();
+		} else if (ev == "response.output_text.done" || ev == "response.reasoning_text.done") {
+			const JsonValue *t = f.data.find("text");
+			const bool right_kind = (ev == "response.output_text.done") == (kind == "message");
+			if (stage != Stage::Part || !at_part || !t || !t->is_string() || t->as_string() != text || !right_kind) {
+				bad("text done out of order or not the concatenated deltas");
+				break;
+			}
+			stage = Stage::TextDone;
+		} else if (ev == "response.content_part.done") {
+			const JsonValue *p  = f.data.find("part");
+			const JsonValue *pt = p ? p->find("text") : nullptr;
+			if (stage != Stage::TextDone || !at_part || !pt || !pt->is_string() || pt->as_string() != text) {
+				bad("content_part.done out of order");
+				break;
+			}
+			stage = Stage::PartDone;
+		} else if (ev == "response.function_call_arguments.delta") {
+			const JsonValue *d = f.data.find("delta");
+			if ((stage != Stage::Added && stage != Stage::Args) || !at_item || kind != "function_call" || !d || !d->is_string()) {
+				bad("arguments delta out of order");
+				break;
+			}
+			text += d->as_string();
+			stage = Stage::Args;
+		} else if (ev == "response.function_call_arguments.done") {
+			const JsonValue *a = f.data.find("arguments");
+			if (stage != Stage::Args || !at_item || !a || !a->is_string() || a->as_string() != text) {
+				bad("arguments done out of order or not the concatenated deltas");
+				break;
+			}
+			stage = Stage::ArgsDone;
+		} else if (ev == "response.output_item.done") {
+			const JsonValue *it = f.data.find("item");
+			const bool closed = (kind == "function_call") ? stage == Stage::ArgsDone : stage == Stage::PartDone;
+			if (!closed || !oi || oi->as_int(-1) != static_cast<int64_t>(s.output.as_array().size()) || !it || !it->is_object() ||
+			    !json_str_is(it->find("status"), "completed") || !it->find("id") || it->find("id")->as_string() != iid->as_string()) {
+				bad("output_item.done out of order");
+				break;
+			}
+			s.output.push_back(*it);
+			stage = Stage::None;
+		} else if (ev == "response.completed" || ev == "response.incomplete" || ev == "response.failed") {
+			const JsonValue *r = f.data.find("response");
+			if (stage != Stage::None || !r || !r->is_object()) {
+				bad(ev + " with an item still open");
+				break;
+			}
+			s.terminal       = ev;
+			s.final_response = *r;
+			done             = true;
+		} else {
+			bad("unexpected event " + ev);
+			break;
+		}
+	}
+	if (s.error.empty() && !done)
+		bad("stream ended without a terminal event");
+	return s;
+}
+
+ResponsesStream read_responses_stream(const std::string &resp) { return read_responses_payload(dechunked_body(resp)); }
+
+/* An output array with item and call ids replaced, so two runs of the same request compare equal. */
+std::string output_without_ids(const JsonValue &output)
+{
+	JsonValue copy = output;
+	if (copy.is_array()) {
+		for (JsonValue &it : copy.as_array()) {
+			if (it.is_object() && it.find("id"))
+				it["id"] = "ID";
+			if (it.is_object() && it.find("call_id"))
+				it["call_id"] = "CALL";
+		}
+	}
+	return json_stringify(copy);
+}
+
+/* The same two functions as kTestTools, declared the Responses way (flat, no "function" wrapper). */
+const char *const kResponsesTools =
+	R"([{"type":"function","name":"get_weather","description":"Get the weather","parameters":{"type":"object",)"
+	R"("properties":{"city":{"type":"string","enum":["Paris","Rome"]},"unit":{"type":"string","enum":["C","F"]}},)"
+	R"("required":["city"]}},{"type":"function","name":"get_time","parameters":{"type":"object",)"
+	R"("properties":{"tz":{"enum":["UTC","CET"]}},"required":["tz"]}}])";
+
+/* A function_call output item for kResponsesTools: fc_ id, call_ call_id, declared tool, schema-valid arguments. */
+bool function_call_item_ok(const JsonValue &it, const char *want_name = nullptr)
+{
+	const JsonValue *id = it.find("id"), *call_id = it.find("call_id"), *name = it.find("name"), *args = it.find("arguments");
+	if (!json_str_is(it.find("type"), "function_call") || !json_str_is(it.find("status"), "completed") || !id || !id->is_string() ||
+	    id->as_string().rfind("fc_", 0u) != 0u || !call_id || !call_id->is_string() || call_id->as_string().rfind("call_", 0u) != 0u ||
+	    !name || !name->is_string() || !args || !args->is_string())
+		return false;
+	if (want_name && name->as_string() != want_name)
+		return false;
+	JsonValue a;
+	if (json_parse(args->as_string(), a) != 0 || !a.is_object())
+		return false;
+	if (name->as_string() == "get_weather") {
+		const JsonValue *city = a.find("city"), *unit = a.find("unit");
+		return city && city->is_string() && (city->as_string() == "Paris" || city->as_string() == "Rome") &&
+		       (!unit || (unit->is_string() && (unit->as_string() == "C" || unit->as_string() == "F")));
+	}
+	if (name->as_string() == "get_time") {
+		const JsonValue *tz = a.find("tz");
+		return tz && tz->is_string() && (tz->as_string() == "UTC" || tz->as_string() == "CET") && a.as_object().size() == 1u;
+	}
+	return false;
+}
+
+/* Parses body (key order kept, like the server) and translates it; -EINVAL with err for a rejected request. */
+int translate_responses(const std::string &body, ResponsesParseResult &out, std::string &err)
+{
+	JsonValue        j;
+	JsonParseOptions po;
+	po.preserve_key_order = true;
+	if (json_parse(body, j, &err, po) != 0)
+		return -EPROTO; /* the test's own JSON is malformed */
+	return parse_openai_responses_request(j, out, err);
+}
+
+void test_responses_request_translation()
+{
+	std::string err;
+	ResponsesParseResult r;
+
+	/* The smallest request, and its defaults. */
+	CHECK(translate_responses(R"({"model":"m","input":"hi"})", r, err) == 0, err);
+	CHECK(r.messages.size() == 1u && r.messages[0].role == "user" && r.messages[0].content == "hi", "string input is one user message");
+	CHECK(r.max_output_tokens == 0u && r.temperature < 0.0f && r.top_p < 0.0f && !r.stream && !r.enable_thinking.has_value() &&
+		      r.text_format.kind == ResponsesTextFormat::Kind::Text && r.tools.empty() &&
+		      r.tool_choice.mode == ToolChoiceMode::None && r.parallel_tool_calls,
+	      "defaults: server sampling, no stream, server thinking default, no tools");
+	CHECK(translate_responses(R"({"model":"m","instructions":"Be brief.","input":"hi"})", r, err) == 0 && r.messages.size() == 2u &&
+		      r.messages[0].role == "system" && r.messages[0].content == "Be brief." && r.messages[1].role == "user",
+	      "instructions are the first (system) message");
+
+	/* Sampling controls, stream, reasoning effort, and fields that are accepted and ignored. */
+	CHECK(translate_responses(R"({"model":"m","input":"hi","max_output_tokens":77,"temperature":0.25,"top_p":0.5,"stream":true,)"
+				  R"("store":false,"metadata":{"a":"b"},"previous_response_id":null,"truncation":"auto","user":"u",)"
+				  R"("include":["reasoning.encrypted_content"],"text":{"verbosity":"low"}})",
+				  r, err) == 0,
+	      err);
+	CHECK(r.max_output_tokens == 77u && r.temperature == 0.25f && r.top_p == 0.5f && r.stream, "sampling controls are carried over");
+	for (const auto &[reasoning, want] : std::vector<std::pair<std::string, int>>{
+		     {R"({"effort":"none"})", 0}, {R"({"effort":"low"})", 1}, {R"({"effort":"medium","summary":"auto"})", 1},
+		     {R"({"effort":"high"})", 1}, {R"({"effort":null})", -1},   {R"({})", -1}}) {
+		CHECK(translate_responses(R"({"model":"m","input":"hi","reasoning":)" + reasoning + "}", r, err) == 0, reasoning + ": " + err);
+		CHECK((want < 0 ? !r.enable_thinking.has_value() : (r.enable_thinking.has_value() && *r.enable_thinking == (want == 1))),
+		      "reasoning " + reasoning);
+	}
+
+	/* Message items: with or without `type`, string or part content, developer == system. */
+	CHECK(translate_responses(
+		      R"({"model":"m","input":[{"type":"message","role":"developer","content":"Rules."},)"
+		      R"({"role":"user","content":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]},)"
+		      R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"c","annotations":[]}]},)"
+		      R"({"role":"assistant","content":"d"},{"role":"user","content":"e"}]})",
+		      r, err) == 0,
+	      err);
+	CHECK(r.messages.size() == 5u && r.messages[0].role == "system" && r.messages[0].content == "Rules." && r.messages[1].role == "user" &&
+		      r.messages[1].content == "a\n\nb" && r.messages[2].role == "assistant" && r.messages[2].content == "c" &&
+		      r.messages[3].role == "assistant" && r.messages[3].content == "d" && r.messages[4].content == "e",
+	      "message items; consecutive assistant messages stay separate turns");
+
+	/* Function calls fold into the assistant turn; outputs are tool messages. */
+	CHECK(translate_responses(
+		      R"({"model":"m","input":[{"role":"user","content":"Weather?"},)"
+		      R"({"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"Need a tool."}]},)"
+		      R"({"type":"message","role":"assistant","content":"Checking."},)"
+		      R"({"type":"function_call","call_id":"call_a","name":"get_weather","arguments":"{\"city\":\"Rome\",\"unit\":\"C\"}"},)"
+		      R"({"type":"function_call","id":"fc_2","call_id":"call_b","name":"get_time","arguments":{"tz":"UTC"}},)"
+		      R"({"type":"function_call_output","call_id":"call_a","output":"21 C"},)"
+		      R"({"type":"function_call_output","call_id":"call_b","output":[{"type":"input_text","text":"line1"},{"type":"input_text","text":"line2"}]},)"
+		      R"({"role":"user","content":"ok?"}]})",
+		      r, err) == 0,
+	      err);
+	CHECK(r.messages.size() == 5u && r.messages[1].role == "assistant" && r.messages[1].reasoning_content == "Need a tool." &&
+		      r.messages[1].content == "Checking." && r.messages[1].tool_calls.size() == 2u,
+	      "reasoning + message + calls are one assistant message");
+	CHECK(r.messages[1].tool_calls[0].id == "call_a" && r.messages[1].tool_calls[0].name == "get_weather" &&
+		      r.messages[1].tool_calls[0].arguments == R"({"city":"Rome","unit":"C"})" && r.messages[1].tool_calls[1].id == "call_b" &&
+		      r.messages[1].tool_calls[1].arguments == R"({"tz":"UTC"})",
+	      "call arguments (a JSON string, or an object dumped compactly)");
+	CHECK(r.messages[2].role == "tool" && r.messages[2].tool_call_id == "call_a" && r.messages[2].content == "21 C" &&
+		      r.messages[3].role == "tool" && r.messages[3].tool_call_id == "call_b" && r.messages[3].content == "line1\n\nline2" &&
+		      r.messages[4].role == "user" && r.messages[4].content == "ok?",
+	      "function_call_output items are tool messages");
+	/* A reasoning item without reasoning_text (summary / encrypted content only) adds nothing. */
+	CHECK(translate_responses(R"({"model":"m","input":[{"role":"user","content":"x"},{"type":"reasoning","id":"rs_1",)"
+				  R"("summary":[{"type":"summary_text","text":"s"}],"encrypted_content":"zz"},{"role":"user","content":"y"}]})",
+				  r, err) == 0 &&
+		      r.messages.size() == 2u,
+	      "summary-only reasoning is dropped");
+	/* A call after an assistant message that already has content starts a new turn only for a new message. */
+	CHECK(translate_responses(R"({"model":"m","input":[{"role":"user","content":"x"},{"role":"assistant","content":"A"},)"
+				  R"({"type":"function_call","call_id":"c","name":"f","arguments":"{}"}]})",
+				  r, err) == 0 &&
+		      r.messages.size() == 2u && r.messages[1].content == "A" && r.messages[1].tool_calls.size() == 1u && r.messages[1].tool_calls[0].arguments == "{}",
+	      "a call joins the open assistant turn");
+
+	/* text.format. */
+	const std::string schema = R"({"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]})";
+	CHECK(translate_responses(R"({"model":"m","input":"x","text":{"format":{"type":"json_schema","name":"pick","strict":true,"schema":)" + schema + "}}}",
+				  r, err) == 0,
+	      err);
+	CHECK(r.text_format.kind == ResponsesTextFormat::Kind::JsonSchema && r.text_format.name == "pick" && r.text_format.schema.is_object() &&
+		      r.text_format.schema.find("properties") != nullptr,
+	      "json_schema text format");
+	CHECK(translate_responses(R"({"model":"m","input":"x","text":{"format":{"type":"json_object"}}})", r, err) == 0 &&
+		      r.text_format.kind == ResponsesTextFormat::Kind::JsonObject,
+	      "json_object text format");
+	CHECK(translate_responses(R"({"model":"m","input":"x","text":{"format":{"type":"text"}}})", r, err) == 0 &&
+		      r.text_format.kind == ResponsesTextFormat::Kind::Text,
+	      "text format");
+
+	/* tools, tool_choice and the chat-template `tools` array. */
+	const std::string with_tools = R"({"model":"m","input":"x","tools":)" + std::string(kResponsesTools);
+	CHECK(translate_responses(with_tools + "}", r, err) == 0, err);
+	CHECK(r.tools.size() == 2u && r.tools[0].name == "get_weather" && r.tools[0].description == "Get the weather" && r.tools[0].has_parameters &&
+		      r.tools[1].name == "get_time" && r.tool_choice.mode == ToolChoiceMode::Auto && r.parallel_tool_calls,
+	      "tools default to tool_choice auto");
+	CHECK(json_dumps_python(r.chat_tools) ==
+		      R"([{"type": "function", "function": {"name": "get_weather", "description": "Get the weather", "parameters": {"type": "object", )"
+		      R"("properties": {"city": {"type": "string", "enum": ["Paris", "Rome"]}, "unit": {"type": "string", "enum": ["C", "F"]}}, )"
+		      R"("required": ["city"]}}}, {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", )"
+		      R"("properties": {"tz": {"enum": ["UTC", "CET"]}}, "required": ["tz"]}}}])",
+	      "chat_tools is the OpenAI chat tools array: " + json_dumps_python(r.chat_tools));
+	struct ChoiceCase {
+		const char    *json;
+		ToolChoiceMode mode;
+		const char    *name;
+	};
+	for (const ChoiceCase &c : {ChoiceCase{R"("auto")", ToolChoiceMode::Auto, ""}, ChoiceCase{R"("none")", ToolChoiceMode::None, ""},
+				    ChoiceCase{R"("required")", ToolChoiceMode::Required, ""},
+				    ChoiceCase{R"({"type":"function","name":"get_time"})", ToolChoiceMode::Function, "get_time"}}) {
+		CHECK(translate_responses(with_tools + R"(,"tool_choice":)" + c.json + R"(,"parallel_tool_calls":false})", r, err) == 0,
+		      std::string(c.json) + ": " + err);
+		CHECK(r.tool_choice.mode == c.mode && r.tool_choice.name == c.name && !r.parallel_tool_calls, std::string("tool_choice ") + c.json);
+	}
+	CHECK(translate_responses(R"({"model":"m","input":"x","tool_choice":"auto"})", r, err) == 0 && r.tool_choice.mode == ToolChoiceMode::None,
+	      "tool_choice auto without tools is no tool use");
+
+	/* The request settings every Response object repeats. */
+	CHECK(translate_responses(with_tools + R"(,"instructions":"Be brief.","temperature":0.5,"max_output_tokens":9,"tool_choice":"required"})", r, err) == 0,
+	      err);
+	{
+		const JsonValue *tools = r.echo.find("tools"), *tc = r.echo.find("tool_choice"), *ins = r.echo.find("instructions"),
+				*temp = r.echo.find("temperature"), *topp = r.echo.find("top_p"), *mot = r.echo.find("max_output_tokens"),
+				*par = r.echo.find("parallel_tool_calls"), *text = r.echo.find("text");
+		CHECK(r.echo.is_object() && tools && tools->is_array() && tools->as_array().size() == 2u && json_str_is(tc, "required") &&
+			      json_str_is(ins, "Be brief.") && temp && temp->is_number() && temp->as_double() == 0.5 && topp && topp->is_null() &&
+			      mot && json_int_or(mot) == 9 && par && par->is_bool() && par->as_bool(false) && text && text->find("format") &&
+			      json_str_is(text->find("format")->find("type"), "text"),
+		      "echo: " + json_stringify(r.echo));
+	}
+
+	/* Rejections: every one is -EINVAL and the message names the offending field. */
+	auto with = [&](const std::string &extra) { return R"({"model":"m","input":"hi",)" + extra + "}"; };
+	auto items = [&](const std::string &input) { return R"({"model":"m","input":)" + input + "}"; };
+	const std::string fn_ok = R"({"type":"function","name":"f","parameters":{"type":"object"}})";
+	struct Bad {
+		std::string name, body, needle;
+	};
+	const std::vector<Bad> bad = {
+		{"body is not an object", "[1]", "JSON object"},
+		{"missing model", R"({"input":"hi"})", "model"},
+		{"model is a number", R"({"model":5,"input":"hi"})", "model"},
+		{"missing input", R"({"model":"m"})", "input"},
+		{"input is null", R"({"model":"m","input":null})", "input"},
+		{"input is a number", items("5"), "input"},
+		{"empty input string", items(R"("")"), "input"},
+		{"empty input array", items("[]"), "input"},
+		{"input item is a string", items(R"(["hi"])"), "input[0]"},
+		{"web_search_call item", items(R"([{"type":"web_search_call","id":"ws_1","status":"completed"}])"), "web_search_call"},
+		{"item_reference item", items(R"([{"type":"item_reference","id":"msg_1"}])"), "item_reference"},
+		{"computer_call item", items(R"([{"type":"computer_call","call_id":"c"}])"), "computer_call"},
+		{"message role tool", items(R"([{"role":"tool","content":"x"}])"), "role"},
+		{"message without role", items(R"([{"type":"message","content":"x"}])"), "role"},
+		{"message without content", items(R"([{"role":"user"}])"), "content"},
+		{"content is a number", items(R"([{"role":"user","content":5}])"), "content"},
+		{"input_image part", items(R"([{"role":"user","content":[{"type":"input_image","image_url":"http://x/y.png"}]}])"), "input_image"},
+		{"input_file part", items(R"([{"role":"user","content":[{"type":"input_file","file_id":"file_1"}]}])"), "input_file"},
+		{"unknown part type", items(R"([{"role":"user","content":[{"type":"input_video"}]}])"), "input_video"},
+		{"text part without text", items(R"([{"role":"user","content":[{"type":"input_text"}]}])"), "text"},
+		{"function_call without call_id", items(R"([{"type":"function_call","name":"f","arguments":"{}"}])"), "call_id"},
+		{"function_call without name", items(R"([{"type":"function_call","call_id":"c","arguments":"{}"}])"), "name"},
+		{"function_call arguments are a number", items(R"([{"type":"function_call","call_id":"c","name":"f","arguments":5}])"), "arguments"},
+		{"function_call_output without call_id", items(R"([{"type":"function_call_output","output":"x"}])"), "call_id"},
+		{"function_call_output without output", items(R"([{"type":"function_call_output","call_id":"c"}])"), "output"},
+		{"previous_response_id", with(R"("previous_response_id":"resp_1")"), "previous_response_id"},
+		{"conversation", with(R"("conversation":"conv_1")"), "conversation"},
+		{"background", with(R"("background":true)"), "background"},
+		{"prompt", with(R"("prompt":{"id":"pmpt_1"})"), "prompt"},
+		{"instructions is a number", with(R"("instructions":5)"), "instructions"},
+		{"tools is an object", with(R"("tools":{})"), "tools"},
+		{"tool is a string", with(R"("tools":["f"])"), "tools[0]"},
+		{"web_search tool", with(R"("tools":[{"type":"web_search"}])"), "web_search"},
+		{"file_search tool", with(R"("tools":[{"type":"file_search","vector_store_ids":["vs_1"]}])"), "file_search"},
+		{"code_interpreter tool", with(R"("tools":[{"type":"code_interpreter","container":{"type":"auto"}}])"), "code_interpreter"},
+		{"tool without type", with(R"("tools":[{"name":"f"}])"), "tools[0].type"},
+		{"function without name", with(R"("tools":[{"type":"function","parameters":{}}])"), "name"},
+		{"function with a bad name", with(R"("tools":[{"type":"function","name":"bad name"}])"), "name"},
+		{"duplicate function", with(R"("tools":[)" + fn_ok + "," + fn_ok + "]"), "duplicate"},
+		{"parameters is a string", with(R"("tools":[{"type":"function","name":"f","parameters":"x"}])"), "parameters"},
+		{"description is a number", with(R"("tools":[{"type":"function","name":"f","description":5}])"), "description"},
+		{"tool_choice is a number", with(R"("tools":[)" + fn_ok + R"(],"tool_choice":5)"), "tool_choice"},
+		{"unknown tool_choice string", with(R"("tools":[)" + fn_ok + R"(],"tool_choice":"sometimes")"), "tool_choice"},
+		{"hosted tool_choice", with(R"("tools":[)" + fn_ok + R"(],"tool_choice":{"type":"web_search_preview"})"), "web_search_preview"},
+		{"tool_choice function without name", with(R"("tools":[)" + fn_ok + R"(],"tool_choice":{"type":"function"})"), "tool_choice"},
+		{"tool_choice names an unknown function", with(R"("tools":[)" + fn_ok + R"(],"tool_choice":{"type":"function","name":"g"})"), "'g'"},
+		{"tool_choice required without tools", with(R"("tool_choice":"required")"), "tool_choice"},
+		{"parallel_tool_calls is a string", with(R"("parallel_tool_calls":"no")"), "parallel_tool_calls"},
+		{"text is a string", with(R"("text":"json")"), "text"},
+		{"unknown text format", with(R"("text":{"format":{"type":"xml"}})"), "text.format"},
+		{"json_schema without schema", with(R"("text":{"format":{"type":"json_schema","name":"x"}})"), "schema"},
+		{"json_schema schema is a string", with(R"("text":{"format":{"type":"json_schema","name":"x","schema":"s"}})"), "schema"},
+		{"reasoning is a string", with(R"("reasoning":"high")"), "reasoning"},
+		{"effort is a number", with(R"("reasoning":{"effort":3})"), "effort"},
+		{"max_output_tokens 0", with(R"("max_output_tokens":0)"), "max_output_tokens"},
+		{"max_output_tokens negative", with(R"("max_output_tokens":-1)"), "max_output_tokens"},
+		{"max_output_tokens string", with(R"("max_output_tokens":"5")"), "max_output_tokens"},
+		{"max_output_tokens fraction", with(R"("max_output_tokens":1.5)"), "max_output_tokens"},
+		{"temperature negative", with(R"("temperature":-1)"), "temperature"},
+		{"temperature too high", with(R"("temperature":3)"), "temperature"},
+		{"temperature is a string", with(R"("temperature":"hot")"), "temperature"},
+		{"top_p too high", with(R"("top_p":2)"), "top_p"},
+		{"top_p is a string", with(R"("top_p":"x")"), "top_p"},
+		{"stream is a string", with(R"("stream":"yes")"), "stream"},
+	};
+	for (const Bad &b : bad) {
+		ResponsesParseResult br;
+		std::string          berr;
+		const int            rc = translate_responses(b.body, br, berr);
+		CHECK(rc == -EINVAL, "rejected with -EINVAL (" + b.name + "), got " + std::to_string(rc));
+		CHECK(berr.find(b.needle) != std::string::npos, "error for '" + b.name + "' names '" + b.needle + "': " + berr);
+	}
+	std::printf("[PASS] responses_request_translation (defaults, items, calls, reasoning, text.format, tools, echo, %zu rejected requests)\n",
+		    bad.size());
+}
+
+void test_responses_builder()
+{
+	CHECK(responses_usage(100u, 40u, 7u, 2u).input_tokens == 100u && responses_usage(100u, 40u, 7u, 2u).cached_tokens == 40u &&
+		      responses_usage(100u, 40u, 7u, 2u).output_tokens == 7u && responses_usage(100u, 40u, 7u, 2u).reasoning_tokens == 2u,
+	      "usage keeps the whole prompt as input");
+	CHECK(responses_usage(10u, 50u, 3u, 9u).cached_tokens == 10u && responses_usage(10u, 50u, 3u, 9u).reasoning_tokens == 3u,
+	      "cached tokens clamp to the prompt, reasoning tokens to the output");
+	{
+		const std::string a = make_responses_id("resp_"), b = make_responses_id("resp_");
+		CHECK(a.rfind("resp_", 0u) == 0u && a.size() == 5u + 24u && a.find_first_not_of("0123456789abcdef", 5u) == std::string::npos && a != b,
+		      "ids: prefix + 24 hex, unique: " + a);
+	}
+	JsonValue echo = JsonValue::make_object();
+	echo["instructions"]        = "Be brief.";
+	echo["parallel_tool_calls"] = true;
+	echo["tool_choice"]         = "auto";
+	echo["tools"]               = JsonValue::make_array();
+	ResponsesUsage usage;
+	usage.input_tokens     = 30u;
+	usage.cached_tokens    = 12u;
+	usage.output_tokens    = 9u;
+	usage.reasoning_tokens = 2u;
+
+	/* A streamed response with every item kind, a repeated kind and an empty piece. */
+	ResponsesBuilder sb("resp_test", "test-model", 1700000000, echo, /*stream=*/true);
+	std::string sse;
+	sse += sb.add_reasoning("let me ");
+	sse += sb.add_reasoning("think");
+	sse += sb.add_text("Hel");
+	sse += sb.add_text("lo");
+	sse += sb.add_text("");
+	sse += sb.add_function_call("call_1", "get_weather", R"({"city":"Paris"})");
+	sse += sb.add_function_call("call_2", "get_time", "{}");
+	sse += sb.add_text("bye");
+	sse += sb.finish(false, usage);
+	const ResponsesStream st = read_responses_payload(sse);
+	CHECK(st.error.empty(), "event grammar: " + st.error);
+	const std::vector<std::string> want_events = {
+		"response.created", "response.in_progress",
+		"response.output_item.added", "response.content_part.added", "response.reasoning_text.delta", "response.reasoning_text.delta",
+		"response.reasoning_text.done", "response.content_part.done", "response.output_item.done",
+		"response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta",
+		"response.output_text.done", "response.content_part.done", "response.output_item.done",
+		"response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.output_item.done",
+		"response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.output_item.done",
+		"response.output_item.added", "response.content_part.added", "response.output_text.delta",
+		"response.output_text.done", "response.content_part.done", "response.output_item.done",
+		"response.completed"};
+	CHECK(st.events == want_events, "event sequence");
+	CHECK(st.terminal == "response.completed", "terminal event");
+	{
+		const JsonValue *out = st.final_response.find("output");
+		CHECK(out && out->is_array() && json_stringify(*out) == json_stringify(st.output),
+		      "the terminal response lists exactly the items output_item.done reported");
+		const std::string want_out =
+			R"([{"content":[{"text":"let me think","type":"reasoning_text"}],"id":"ID","status":"completed","summary":[],"type":"reasoning"},)"
+			R"({"content":[{"annotations":[],"logprobs":[],"text":"Hello","type":"output_text"}],"id":"ID","role":"assistant","status":"completed","type":"message"},)"
+			R"({"arguments":"{\"city\":\"Paris\"}","call_id":"CALL","id":"ID","name":"get_weather","status":"completed","type":"function_call"},)"
+			R"({"arguments":"{}","call_id":"CALL","id":"ID","name":"get_time","status":"completed","type":"function_call"},)"
+			R"({"content":[{"annotations":[],"logprobs":[],"text":"bye","type":"output_text"}],"id":"ID","role":"assistant","status":"completed","type":"message"}])";
+		CHECK(output_without_ids(st.output) == want_out, "rebuilt output: " + output_without_ids(st.output));
+		const JsonValue *id0 = st.output.as_array()[0].find("id"), *id1 = st.output.as_array()[1].find("id"),
+				*id2 = st.output.as_array()[2].find("id");
+		CHECK(id0 && id1 && id2 && id0->as_string().rfind("rs_", 0u) == 0u && id1->as_string().rfind("msg_", 0u) == 0u &&
+			      id2->as_string().rfind("fc_", 0u) == 0u && id0->as_string() != id1->as_string(),
+		      "item ids: rs_ / msg_ / fc_");
+	}
+	{
+		const JsonValue &f = st.final_response;
+		const JsonValue *u = f.find("usage");
+		const JsonValue *ind = u ? u->find("input_tokens_details") : nullptr, *outd = u ? u->find("output_tokens_details") : nullptr;
+		CHECK(json_str_is(f.find("id"), "resp_test") && json_str_is(f.find("object"), "response") && json_str_is(f.find("status"), "completed") &&
+			      json_str_is(f.find("model"), "test-model") && json_int_or(f.find("created_at")) == 1700000000 && f.find("error") &&
+			      f.find("error")->is_null() && f.find("incomplete_details") && f.find("incomplete_details")->is_null() &&
+			      json_str_is(f.find("instructions"), "Be brief.") && json_str_is(f.find("tool_choice"), "auto") &&
+			      f.find("parallel_tool_calls") && f.find("tools") && f.find("tools")->is_array(),
+		      "terminal response envelope + echoed settings: " + json_stringify(f));
+		CHECK(u && ind && outd && json_int_or(u->find("input_tokens")) == 30 && json_int_or(u->find("output_tokens")) == 9 &&
+			      json_int_or(u->find("total_tokens")) == 39 && json_int_or(ind->find("cached_tokens")) == 12 &&
+			      json_int_or(outd->find("reasoning_tokens")) == 2,
+		      "usage: " + json_stringify(f));
+		const JsonValue &c = st.created;
+		CHECK(json_str_is(c.find("id"), "resp_test") && json_str_is(c.find("status"), "in_progress") && c.find("output") &&
+			      c.find("output")->is_array() && c.find("output")->as_array().empty() && c.find("usage") && c.find("usage")->is_null() &&
+			      json_str_is(c.find("instructions"), "Be brief."),
+		      "response.created: an in_progress response with no output yet: " + json_stringify(c));
+		const JsonValue *fc = st.frames[st.frames.size() - 1u].find("sequence_number");
+		CHECK(fc && json_int_or(fc) == static_cast<int64_t>(st.frames.size()) - 1, "sequence_number counts every event");
+	}
+	/* The non-streamed response holds the same items. */
+	{
+		ResponsesBuilder nb("resp_test", "test-model", 1700000000, echo, /*stream=*/false);
+		std::string none;
+		none += nb.add_reasoning("let me ");
+		none += nb.add_reasoning("think");
+		none += nb.add_text("Hel");
+		none += nb.add_text("lo");
+		none += nb.add_function_call("call_1", "get_weather", R"({"city":"Paris"})");
+		none += nb.add_function_call("call_2", "get_time", "{}");
+		none += nb.add_text("bye");
+		none += nb.finish(false, usage);
+		CHECK(none.empty(), "a non-streaming builder produces no frames");
+		CHECK(nb.items().size() == 5u, "items are merged by kind");
+		JsonValue resp;
+		CHECK(json_parse(nb.response_json(), resp) == 0 && resp.is_object(), "response JSON parses");
+		CHECK(output_without_ids(*resp.find("output")) == output_without_ids(st.output), "same output as the streamed response");
+		CHECK(json_str_is(resp.find("status"), "completed") && json_str_is(resp.find("object"), "response") && resp.find("usage") &&
+			      json_int_or(resp.find("usage")->find("total_tokens")) == 39,
+		      "response envelope: " + json_stringify(resp));
+		ResponsesBuilder pb("resp_p", "m", 5, echo, false);
+		JsonValue pending;
+		CHECK(json_parse(pb.response_json(), pending) == 0 && json_str_is(pending.find("status"), "in_progress") &&
+			      pending.find("output")->as_array().empty() && pending.find("usage")->is_null(),
+		      "before finish() the response is in_progress with no usage");
+	}
+	/* An incomplete response ends with response.incomplete; an empty one still opens and ends. */
+	{
+		ResponsesBuilder ib("resp_i", "m", 5, echo, /*stream=*/true);
+		std::string frames = ib.add_text("cut off");
+		frames += ib.finish(true, usage);
+		const ResponsesStream is = read_responses_payload(frames);
+		const JsonValue *det = is.final_response.find("incomplete_details");
+		CHECK(is.error.empty() && is.terminal == "response.incomplete" && json_str_is(is.final_response.find("status"), "incomplete") && det &&
+			      json_str_is(det->find("reason"), "max_output_tokens"),
+		      "response.incomplete: " + is.error);
+		ResponsesBuilder eb("resp_e", "m", 5, echo, true);
+		const ResponsesStream es = read_responses_payload(eb.finish(false, usage));
+		const std::vector<std::string> empty_events = {"response.created", "response.in_progress", "response.completed"};
+		CHECK(es.error.empty() && es.events == empty_events && es.output.as_array().empty(), "empty response: " + es.error);
+		ResponsesBuilder xb("resp_x", "m", 5, echo, true);
+		std::string failed = xb.add_text("partial");
+		failed += xb.fail("server_error", "engine failed");
+		const std::vector<SseFrame> ff = split_sse_frames(failed.substr(failed.rfind("event: response.failed")));
+		const JsonValue *fr = ff.size() == 1u ? ff[0].data.find("response") : nullptr;
+		const JsonValue *fe = fr ? fr->find("error") : nullptr;
+		CHECK(fr && fe && ff[0].ok && json_str_is(fr->find("status"), "failed") && json_str_is(fe->find("code"), "server_error") &&
+			      json_str_is(fe->find("message"), "engine failed"),
+		      "response.failed carries the error: " + failed);
+	}
+	std::printf("[PASS] responses_builder (event grammar, merged items, usage, incomplete/failed, envelopes)\n");
+}
+
+/* Posts body as a non-streamed and as a streamed request: the events must rebuild exactly the non-streamed response. */
+void check_responses_stream_matches(uint16_t port, const std::string &body, const std::string &what)
+{
+	const std::string r  = post_path(port, "/v1/responses", body);
+	const std::string rs = post_path(port, "/v1/responses", body.substr(0u, body.size() - 1u) + R"(,"stream":true})");
+	CHECK(r.find("200 OK") != std::string::npos && r.find("application/json") != std::string::npos, what + ": " + http_body(r));
+	CHECK(rs.find("200 OK") != std::string::npos && rs.find("text/event-stream") != std::string::npos,
+	      what + " (stream): " + rs.substr(0u, 300u));
+	CHECK(rs.find("[DONE]") == std::string::npos, what + ": a Responses stream has no [DONE] sentinel");
+	const JsonValue j = parse_resp_json(r);
+	const ResponsesStream s = read_responses_stream(rs);
+	const JsonValue *out = j.is_object() ? j.find("output") : nullptr, *status = j.is_object() ? j.find("status") : nullptr,
+			*u = j.is_object() ? j.find("usage") : nullptr, *id = j.is_object() ? j.find("id") : nullptr;
+	CHECK(out && status && status->is_string() && u && id && id->is_string(), what + ": response shape: " + http_body(r));
+	CHECK(s.error.empty(), what + ": " + s.error);
+	CHECK(output_without_ids(s.output) == output_without_ids(*out), what + ": streamed " + output_without_ids(s.output) + " vs " + http_body(r));
+	const std::string want_terminal = status->as_string() == "incomplete" ? "response.incomplete" : "response.completed";
+	CHECK(s.terminal == want_terminal && json_str_is(s.final_response.find("status"), status->as_string().c_str()) &&
+		      json_stringify(*s.final_response.find("incomplete_details")) == json_stringify(*j.find("incomplete_details")),
+	      what + ": terminal event " + s.terminal + " vs status " + status->as_string());
+	const JsonValue *su = s.final_response.find("usage");
+	CHECK(su && json_int_or(su->find("input_tokens")) == json_int_or(u->find("input_tokens")) &&
+		      json_int_or(su->find("output_tokens")) == json_int_or(u->find("output_tokens")) &&
+		      json_int_or(su->find("total_tokens")) == json_int_or(u->find("total_tokens")),
+	      what + ": usage " + (su ? json_stringify(*su) : std::string("missing")) + " vs " + json_stringify(*u));
+	const JsonValue *sid = s.final_response.find("id");
+	CHECK(sid && sid->is_string() && sid->as_string().rfind("resp_", 0u) == 0u && sid->as_string() != id->as_string() &&
+		      json_str_is(s.created.find("id"), sid->as_string().c_str()),
+	      what + ": response id");
+}
+
+void test_serve_responses_scripted(const fs::path &tmp_root)
+{
+	const std::string head = R"({"model":"gpt-test","max_output_tokens":16,"temperature":0,"input":"hello")";
+	/* 1. reasoning, then text */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_think_r", "scripted-think-r", {"<think>", "t", "</think>", "h", "i"}),
+		      "think/text scripted server");
+		const std::string chat = post_chat(s.port, R"({"model":"m","messages":[{"role":"system","content":"Be brief."},)"
+							   R"({"role":"user","content":"hello"}],"max_tokens":16,"temperature":0})");
+		const JsonValue cj = parse_resp_json(chat);
+		const JsonValue *cu = cj.find("usage");
+		CHECK(cu, "chat reference: " + http_body(chat));
+
+		const std::string r = post_path(s.port, "/v1/responses", head + R"(,"instructions":"Be brief."})");
+		CHECK(r.find("200 OK") != std::string::npos && r.find("application/json") != std::string::npos, http_body(r));
+		const JsonValue j  = parse_resp_json(r);
+		const JsonValue *o = j.is_object() ? j.find("output") : nullptr;
+		CHECK(json_str_is(j.find("object"), "response") && json_str_is(j.find("status"), "completed") && json_str_is(j.find("model"), "scripted-think-r") &&
+			      j.find("id") && j.find("id")->as_string().rfind("resp_", 0u) == 0u && json_int_or(j.find("created_at")) > 0 &&
+			      j.find("error") && j.find("error")->is_null() && j.find("incomplete_details") && j.find("incomplete_details")->is_null(),
+		      "response envelope: " + http_body(r));
+		CHECK(o && o->as_array().size() == 2u &&
+			      output_without_ids(*o) ==
+				      R"([{"content":[{"text":"t","type":"reasoning_text"}],"id":"ID","status":"completed","summary":[],"type":"reasoning"},)"
+				      R"({"content":[{"annotations":[],"logprobs":[],"text":"hi","type":"output_text"}],"id":"ID","role":"assistant","status":"completed","type":"message"}])",
+		      "reasoning item, then message item: " + http_body(r));
+		const JsonValue *u = j.find("usage");
+		const JsonValue *ind = u ? u->find("input_tokens_details") : nullptr, *outd = u ? u->find("output_tokens_details") : nullptr;
+		CHECK(u && cu && ind && outd && json_int_or(u->find("input_tokens")) == json_int_or(cu->find("prompt_tokens")) &&
+			      json_int_or(u->find("output_tokens")) == json_int_or(cu->find("completion_tokens")) &&
+			      json_int_or(u->find("total_tokens")) == json_int_or(u->find("input_tokens")) + json_int_or(u->find("output_tokens")) &&
+			      json_int_or(outd->find("reasoning_tokens")) == 1 && json_int_or(ind->find("cached_tokens")) >= 0,
+		      "usage matches the OpenAI path token for token: " + http_body(r));
+
+		/* reasoning.effort "none" turns thinking off: the model's <think> text is not split out. */
+		const JsonValue off = parse_resp_json(post_path(s.port, "/v1/responses", head + R"(,"reasoning":{"effort":"none"}})"));
+		const JsonValue *oo = off.is_object() ? off.find("output") : nullptr;
+		CHECK(oo && oo->as_array().size() == 1u &&
+			      output_without_ids(*oo) ==
+				      R"([{"content":[{"annotations":[],"logprobs":[],"text":"<think>t</think>hi","type":"output_text"}],"id":"ID","role":"assistant","status":"completed","type":"message"}])" &&
+			      json_int_or(off.find("usage")->find("output_tokens_details")->find("reasoning_tokens")) == 0,
+		      "effort none: " + json_stringify(off));
+		/* The same conversation through chat with thinking off: identical prompt. */
+		const JsonValue cn = parse_resp_json(post_chat(s.port, R"({"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":16,"temperature":0,)"
+								       R"("chat_template_kwargs":{"enable_thinking":false}})"));
+		CHECK(json_int_or(off.find("usage")->find("input_tokens")) == json_int_or(cn.find("usage")->find("prompt_tokens")),
+		      "effort none renders the thinking-off prompt");
+
+		check_responses_stream_matches(s.port, head + R"(,"instructions":"Be brief."})", "reasoning/text");
+		const ResponsesStream st = read_responses_stream(post_path(s.port, "/v1/responses", head + R"(,"stream":true})"));
+		const std::vector<std::string> want = {
+			"response.created", "response.in_progress", "response.output_item.added", "response.content_part.added",
+			"response.reasoning_text.delta", "response.reasoning_text.done", "response.content_part.done", "response.output_item.done",
+			"response.output_item.added", "response.content_part.added", "response.output_text.delta", "response.output_text.delta",
+			"response.output_text.done", "response.content_part.done", "response.output_item.done", "response.completed"};
+		CHECK(st.error.empty() && st.events == want, "streamed event sequence: " + st.error);
+
+		/* max_output_tokens cuts the response short: incomplete. */
+		const std::string cut = R"({"model":"m","max_output_tokens":3,"temperature":0,"input":"hello"})";
+		const JsonValue cj3   = parse_resp_json(post_path(s.port, "/v1/responses", cut));
+		const JsonValue *det  = cj3.is_object() ? cj3.find("incomplete_details") : nullptr;
+		CHECK(json_str_is(cj3.find("status"), "incomplete") && det && json_str_is(det->find("reason"), "max_output_tokens") &&
+			      json_int_or(cj3.find("usage")->find("output_tokens")) == 3,
+		      "max_output_tokens: " + json_stringify(cj3));
+		check_responses_stream_matches(s.port, cut, "max_output_tokens");
+		const ResponsesStream sc = read_responses_stream(post_path(s.port, "/v1/responses", cut.substr(0u, cut.size() - 1u) + R"(,"stream":true})"));
+		CHECK(sc.error.empty() && sc.terminal == "response.incomplete", "a cut-off stream ends with response.incomplete: " + sc.error);
+
+		/* A repeated long prompt is served from the prefix cache: cached_tokens. */
+		const std::string cached = R"({"model":"m","max_output_tokens":16,"temperature":0,"input":"hello","instructions":")" + std::string(160u, 'x') + R"("})";
+		const JsonValue first    = parse_resp_json(post_path(s.port, "/v1/responses", cached));
+		const JsonValue second   = parse_resp_json(post_path(s.port, "/v1/responses", cached));
+		const JsonValue *u1 = first.find("usage"), *u2 = second.find("usage");
+		CHECK(u1 && u2 && json_int_or(u1->find("input_tokens")) == json_int_or(u2->find("input_tokens")) &&
+			      json_int_or(u2->find("input_tokens_details")->find("cached_tokens")) > 0 &&
+			      json_int_or(u2->find("input_tokens_details")->find("cached_tokens")) <= json_int_or(u2->find("input_tokens")),
+		      "cached_tokens on a repeated prompt: " + json_stringify(*u1) + " then " + json_stringify(*u2));
+	}
+	std::printf("[PASS] serve_responses_scripted (reasoning, text, effort none, incomplete, usage, stream == non-stream)\n");
+}
+
+void test_serve_responses_scripted_tools(const fs::path &tmp_root)
+{
+	const std::string head = std::string(R"({"model":"gpt-test","max_output_tokens":64,"temperature":0,"input":"Weather in Paris?","tools":)") + kResponsesTools;
+	/* 1. text, then a call that arrives whole in one token */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_tool_r", "scripted-tool-r", {"o", "k", kCallParis}, {kCallParis}), "tool scripted server");
+		const uint64_t before = metric_u64(s.port, "cinder_serve_tool_calls_total");
+		const std::string r   = post_path(s.port, "/v1/responses", head + "}");
+		const JsonValue j     = parse_resp_json(r);
+		const JsonValue *o    = j.is_object() ? j.find("output") : nullptr;
+		CHECK(r.find("200 OK") != std::string::npos && o && o->as_array().size() == 2u &&
+			      json_stringify(*o->as_array()[0].find("content")) == R"([{"annotations":[],"logprobs":[],"text":"ok","type":"output_text"}])" &&
+			      function_call_item_ok(o->as_array()[1], "get_weather") && o->as_array()[1].find("arguments")->as_string() == R"({"city":"Paris"})" &&
+			      json_str_is(j.find("status"), "completed"),
+		      "message, then function_call: " + http_body(r));
+		check_responses_stream_matches(s.port, head + "}", "text + function call");
+		const ResponsesStream st = read_responses_stream(post_path(s.port, "/v1/responses", head + R"(,"stream":true})"));
+		const std::vector<std::string> want = {
+			"response.created", "response.in_progress", "response.output_item.added", "response.content_part.added",
+			"response.output_text.delta", "response.output_text.delta", "response.output_text.done", "response.content_part.done",
+			"response.output_item.done", "response.output_item.added", "response.function_call_arguments.delta",
+			"response.function_call_arguments.done", "response.output_item.done", "response.completed"};
+		CHECK(st.error.empty() && st.events == want, "streamed event sequence: " + st.error);
+		CHECK(metric_u64(s.port, "cinder_serve_tool_calls_total") == before + 4u, "tool call counter (4 responses, 1 call each)");
+
+		/* tool_choice none / no tools: the call text is plain output. */
+		const std::string none_body = std::string(R"({"model":"m","max_output_tokens":64,"temperature":0,"tool_choice":"none","input":"x","tools":)") +
+					      kResponsesTools + "}";
+		const JsonValue nj  = parse_resp_json(post_path(s.port, "/v1/responses", none_body));
+		const JsonValue *no = nj.is_object() ? nj.find("output") : nullptr;
+		CHECK(no && no->as_array().size() == 1u && json_str_is(no->as_array()[0].find("type"), "message") &&
+			      no->as_array()[0].find("content")->as_array()[0].find("text")->as_string() == std::string("ok") + kCallParis,
+		      "tool_choice none: " + json_stringify(nj));
+		const JsonValue nt = parse_resp_json(post_path(s.port, "/v1/responses", R"({"model":"m","max_output_tokens":64,"temperature":0,"input":"x"})"));
+		CHECK(nt.is_object() && nt.find("output")->as_array().size() == 1u && json_str_is(nt.find("output")->as_array()[0].find("type"), "message"),
+		      "no tools: the call text stays text");
+	}
+	/* 2. reasoning, text and a call split over several tokens */
+	{
+		ScriptedServer s;
+		const std::vector<std::string> extras = {"\n{\"name\": \"", "\", \"arguments\": {\"city\": \"", "\"}}\n"};
+		CHECK(start_scripted_server(s, tmp_root / "script_split_r", "scripted-split-r",
+					    {"<think>", "t", "</think>", "o", "k", "<tool_call>", extras[0], "get_weather", extras[1], "Paris", extras[2], "</tool_call>"},
+					    extras),
+		      "split-call scripted server");
+		const std::string body = head + "}";
+		const JsonValue j      = parse_resp_json(post_path(s.port, "/v1/responses", body));
+		const JsonValue *o     = j.is_object() ? j.find("output") : nullptr;
+		CHECK(o && o->as_array().size() == 3u && json_str_is(o->as_array()[0].find("type"), "reasoning") &&
+			      json_str_is(o->as_array()[1].find("type"), "message") && function_call_item_ok(o->as_array()[2], "get_weather") &&
+			      o->as_array()[2].find("arguments")->as_string() == R"({"city":"Paris"})",
+		      "reasoning, message, function_call in order: " + json_stringify(j));
+		check_responses_stream_matches(s.port, body, "reasoning + text + split function call");
+	}
+	/* 3. two calls in one turn; parallel_tool_calls false keeps the first */
+	{
+		ScriptedServer s;
+		CHECK(start_scripted_server(s, tmp_root / "script_two_r", "scripted-two-r", {kCallParis, kCallTime}, {kCallParis, kCallTime}), "two-call scripted server");
+		const JsonValue both = parse_resp_json(post_path(s.port, "/v1/responses", head + "}"));
+		const JsonValue *o   = both.is_object() ? both.find("output") : nullptr;
+		CHECK(o && o->as_array().size() == 2u && function_call_item_ok(o->as_array()[0], "get_weather") &&
+			      function_call_item_ok(o->as_array()[1], "get_time") &&
+			      o->as_array()[0].find("call_id")->as_string() != o->as_array()[1].find("call_id")->as_string(),
+		      "two function_call items with distinct call ids: " + json_stringify(both));
+		const std::string one_body = head + R"(,"parallel_tool_calls":false})";
+		const JsonValue one        = parse_resp_json(post_path(s.port, "/v1/responses", one_body));
+		CHECK(one.is_object() && one.find("output")->as_array().size() == 1u && function_call_item_ok(one.find("output")->as_array()[0], "get_weather"),
+		      "parallel_tool_calls false keeps one call: " + json_stringify(one));
+		check_responses_stream_matches(s.port, one_body, "parallel_tool_calls false");
+	}
+	std::printf("[PASS] serve_responses_scripted_tools (message + function_call, split calls, parallel, tool_choice none)\n");
+}
+
+void test_serve_responses_grammar(const fs::path &q3_dir, const fs::path &q35_dir)
+{
+	const std::string tools = std::string(R"("tools":)") + kResponsesTools;
+	auto request = [&](const std::string &choice, const std::string &input, const std::string &extra = "") {
+		return std::string(R"({"model":"gpt-test","max_output_tokens":160,"temperature":0,"reasoning":{"effort":"none"},)") + tools +
+		       R"(,"tool_choice":)" + choice + R"(,"input":)" + input + extra + "}";
+	};
+	const std::string weather_q = R"("Weather in Paris?")";
+	{
+		CinderServer srv;
+		std::string  err;
+		CHECK(srv.start(constrained_server_opts(q3_dir, "q3-responses"), &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+		const uint16_t port = srv.bound_port();
+
+		/* tool_choice required / a named function force a schema-valid call (Hermes format), streamed or not. */
+		const std::string required = request(R"("required")", weather_q, R"(,"parallel_tool_calls":false)");
+		const JsonValue j          = parse_resp_json(post_path(port, "/v1/responses", required));
+		const JsonValue *o         = j.is_object() ? j.find("output") : nullptr;
+		CHECK(o && o->as_array().size() == 1u && function_call_item_ok(o->as_array()[0]) && json_str_is(j.find("status"), "completed"),
+		      "tool_choice required: " + json_stringify(j));
+		check_responses_stream_matches(port, required, "tool_choice required");
+		const std::string named = request(R"({"type":"function","name":"get_time"})", weather_q, R"(,"parallel_tool_calls":false)");
+		const JsonValue nj      = parse_resp_json(post_path(port, "/v1/responses", named));
+		CHECK(nj.is_object() && nj.find("output")->as_array().size() == 1u && function_call_item_ok(nj.find("output")->as_array()[0], "get_time"),
+		      "tool_choice function: " + json_stringify(nj));
+		check_responses_stream_matches(port, named, "tool_choice function");
+		/* Parallel calls allowed: every completed call is valid. */
+		const JsonValue pj  = parse_resp_json(post_path(port, "/v1/responses", request(R"("required")", weather_q)));
+		const JsonValue *pc = pj.is_object() ? pj.find("output") : nullptr;
+		bool all_ok = pc && !pc->as_array().empty();
+		for (size_t i = 0u; pc && i < pc->as_array().size(); i++)
+			all_ok = all_ok && function_call_item_ok(pc->as_array()[i]);
+		CHECK(all_ok, "parallel forced calls: " + json_stringify(pj));
+
+		/* A multi-turn conversation of items renders exactly like its OpenAI chat equivalent: same prompt tokens. */
+		const std::string history = R"([{"role":"user","content":"Weather in Rome?"},)"
+					    R"({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]},)"
+					    R"({"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Rome\"}"},)"
+					    R"({"type":"function_call_output","call_id":"call_1","output":"{\"temp\":21}"}])";
+		const std::string mt = request(R"("required")", history, R"(,"instructions":"Be brief.","parallel_tool_calls":false)");
+		const std::string mr = post_path(port, "/v1/responses", mt);
+		const JsonValue mj   = parse_resp_json(mr);
+		CHECK(mr.find("200 OK") != std::string::npos && mj.find("output")->as_array().size() == 1u && function_call_item_ok(mj.find("output")->as_array()[0]),
+		      "multi-turn function_call_output conversation: " + http_body(mr));
+		const std::string chat_body =
+			std::string(R"({"model":"m","messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Rome?"},)"
+				    R"({"role":"assistant","content":"Checking.","tool_calls":[{"id":"call_1","type":"function","function":)"
+				    R"({"name":"get_weather","arguments":"{\"city\":\"Rome\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"{\"temp\":21}"}],)"
+				    R"("temperature":0,"max_tokens":160,"parallel_tool_calls":false,"tool_choice":"required","tools":)") +
+			kTestTools + R"(,"chat_template_kwargs":{"enable_thinking":false}})";
+		const JsonValue cj = parse_resp_json(post_chat(port, chat_body));
+		CHECK(mj.find("usage") && cj.find("usage") &&
+			      json_int_or(mj.find("usage")->find("input_tokens")) == json_int_or(cj.find("usage")->find("prompt_tokens")),
+		      "item conversation prompt == OpenAI chat prompt: " + json_stringify(mj) + " vs " + json_stringify(cj));
+		/* The input a client echoes back from an earlier response (reasoning item included) is accepted. */
+		const std::string echoed = R"([{"role":"user","content":"Weather in Rome?"},)"
+					   R"({"id":"rs_1","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"Use the tool."}],"status":"completed"},)"
+					   R"({"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Rome\"}"},)"
+					   R"({"type":"function_call_output","call_id":"call_1","output":"21 C"}])";
+		const JsonValue ej = parse_resp_json(post_path(port, "/v1/responses", request(R"("required")", echoed, R"(,"parallel_tool_calls":false)")));
+		CHECK(ej.is_object() && ej.find("output") && function_call_item_ok(ej.find("output")->as_array()[0]), "echoed response items as input: " + json_stringify(ej));
+
+		/* text.format json_schema / json_object: grammar-constrained output text. */
+		const std::string no_think = R"("reasoning":{"effort":"none"})";
+		auto schema_req = [&](const std::string &extra) {
+			return std::string(R"({"model":"gpt-test","max_output_tokens":512,"temperature":0,)") + no_think +
+			       R"(,"input":"Pick a color.","text":{"format":{"type":"json_schema","name":"pick","strict":true,"schema":)" + kTestSchema + "}}" + extra + "}";
+		};
+		const std::string sr = post_path(port, "/v1/responses", schema_req(""));
+		const JsonValue sj   = parse_resp_json(sr);
+		const JsonValue *so  = sj.is_object() ? sj.find("output") : nullptr;
+		CHECK(sr.find("200 OK") != std::string::npos && so && so->as_array().size() == 1u && json_str_is(sj.find("status"), "completed") &&
+			      json_str_is(so->as_array()[0].find("type"), "message") &&
+			      schema_output_ok(so->as_array()[0].find("content")->as_array()[0].find("text")->as_string()),
+		      "json_schema output satisfies the schema: " + http_body(sr));
+		check_responses_stream_matches(port, schema_req(""), "json_schema");
+		const std::string objr = post_path(port, "/v1/responses", R"({"model":"m","max_output_tokens":24,"temperature":0,)" + no_think +
+								      R"(,"input":"x","text":{"format":{"type":"json_object"}}})");
+		const JsonValue oj     = parse_resp_json(objr);
+		const JsonValue *oo    = oj.is_object() ? oj.find("output") : nullptr;
+		const std::string otext = (oo && !oo->as_array().empty() && oo->as_array()[0].find("content"))
+						  ? oo->as_array()[0].find("content")->as_array()[0].find("text")->as_string()
+						  : std::string();
+		const size_t first = otext.find_first_not_of(" \t\r\n");
+		CHECK(first != std::string::npos && otext[first] == '{', "json_object output starts an object: " + http_body(objr));
+
+		/* HTTP errors keep the OpenAI envelope. */
+		struct Err {
+			const char *name;
+			std::string body;
+			const char *needle;
+		};
+		const std::vector<Err> errs = {
+			{"malformed JSON", "{not json", ""},
+			{"missing input", R"({"model":"m"})", "input"},
+			{"hosted tool", R"({"model":"m","input":"x","tools":[{"type":"web_search"}]})", "web_search"},
+			{"previous_response_id", R"({"model":"m","input":"x","previous_response_id":"resp_1"})", "previous_response_id"},
+			{"image part", R"({"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"http://x/y.png"}]}]})", "input_image"},
+			{"unknown function in tool_choice", request(R"({"type":"function","name":"nope"})", weather_q), "nope"},
+			{"unsupported parameter schema",
+			 R"({"model":"m","input":"x","tool_choice":"required","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}]})",
+			 "uniqueItems"},
+			{"prompt beyond the context", R"({"model":"m","input":")" + std::string(5000u, 'x') + R"("})", "too long"},
+		};
+		for (const Err &e : errs) {
+			const std::string r = post_path(port, "/v1/responses", e.body);
+			const JsonValue ej2 = parse_resp_json(r);
+			const JsonValue *ee = ej2.is_object() ? ej2.find("error") : nullptr;
+			const JsonValue *em = ee ? ee->find("message") : nullptr;
+			CHECK(r.rfind("HTTP/1.1 400 ", 0u) == 0u && ee && json_str_is(ee->find("type"), "invalid_request_error") && em && em->is_string() &&
+				      em->as_string().find(e.needle) != std::string::npos,
+			      std::string(e.name) + ": " + r.substr(0u, 400u));
+		}
+		const std::string get = http_request(port, "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(get.rfind("HTTP/1.1 405 ", 0u) == 0u, "GET /v1/responses is a 405");
+		srv.stop();
+	}
+	/* Qwen XML family: a forced call is parsed into typed arguments. */
+	{
+		CinderServer srv;
+		std::string  err;
+		CHECK(srv.start(constrained_server_opts(q35_dir, "q35-responses"), &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+		const std::string required = request(R"("required")", R"("Time?")", R"(,"parallel_tool_calls":false)");
+		const JsonValue j          = parse_resp_json(post_path(srv.bound_port(), "/v1/responses", required));
+		CHECK(j.is_object() && j.find("output")->as_array().size() == 1u && function_call_item_ok(j.find("output")->as_array()[0]),
+		      "qwen xml tool_choice required: " + json_stringify(j));
+		check_responses_stream_matches(srv.bound_port(), required, "qwen xml tool_choice required");
+		srv.stop();
+	}
+	std::printf("[PASS] serve_responses_grammar (tool_choice required/function, parallel, multi-turn == chat prompt, text.format, Qwen XML, 400s)\n");
+}
+
+/* ---- Adapter robustness: UTF-8 on the wire, request limits, backpressure and disconnects ---- */
+
+/* An OpenAI error envelope: the HTTP status, error.type and a message containing needle. */
+bool openai_error_ok(const std::string &resp, int status, const char *type, const char *needle)
+{
+	if (resp.rfind("HTTP/1.1 " + std::to_string(status) + " ", 0u) != 0u)
+		return false;
+	const JsonValue j = parse_resp_json(resp);
+	const JsonValue *e = j.is_object() ? j.find("error") : nullptr;
+	if (!e || !e->is_object())
+		return false;
+	const JsonValue *msg = e->find("message");
+	return json_str_is(e->find("type"), type) && msg && msg->is_string() && msg->as_string().find(needle) != std::string::npos;
+}
+
+std::string raw_post(const char *path, const std::string &body)
+{
+	return std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: " +
+	       std::to_string(body.size()) + "\r\n\r\n" + body;
+}
+
+/* Connects to the loopback port and sends raw; the open socket, or -1. */
+int connect_and_send(uint16_t port, const std::string &raw)
+{
+	const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	struct sockaddr_in sa{};
+	sa.sin_family = AF_INET;
+	sa.sin_port   = htons(port);
+	inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+	if (::connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0) {
+		::close(fd);
+		return -1;
+	}
+	(void)::send(fd, raw.data(), raw.size(), 0);
+	return fd;
+}
+
+bool wait_until_idle(uint16_t port, int timeout_ms)
+{
+	for (int waited = 0; waited < timeout_ms; waited += 10) {
+		if (metric_u64(port, "cinder_serve_active_requests") == 0u && metric_u64(port, "cinder_serve_queued_requests") == 0u)
+			return true;
+		usleep(10000);
+	}
+	return false;
+}
+
+void test_serve_adapters_utf8(const fs::path &tmp_root)
+{
+	/* "é" arrives as two byte tokens, then a byte that is not UTF-8 at all, then "!". */
+	const std::string lead = "\xC3", cont = "\xA9", bad = "\xFF";
+	ScriptedServer s;
+	CHECK(start_scripted_server(s, tmp_root / "script_utf8", "scripted-utf8", {lead, cont, bad, "!"}, {lead, cont, bad}),
+	      "utf8 scripted server");
+	const std::string want = std::string("\xC3\xA9") + "\xEF\xBF\xBD" + "!";
+
+	const std::string amsg = R"({"model":"m","max_tokens":16,"temperature":0,"messages":[{"role":"user","content":"hello"}]})";
+	const std::string r    = post_messages(s.port, amsg);
+	const JsonValue j      = parse_resp_json(r);
+	const JsonValue *c     = j.is_object() ? j.find("content") : nullptr;
+	CHECK(is_valid_utf8(http_body(r)) && c && c->as_array().size() == 1u && json_str_is(c->as_array()[0].find("text"), want.c_str()),
+	      "Anthropic text is whole UTF-8, the stray byte is U+FFFD: " + http_body(r));
+	const AnthropicStream as = read_anthropic_stream(post_messages(s.port, amsg.substr(0u, amsg.size() - 1u) + R"(,"stream":true})"));
+	bool whole = as.error.empty();
+	for (const JsonValue &f : as.frames) {
+		const JsonValue *d = f.find("delta");
+		const JsonValue *t = d ? d->find("text") : nullptr;
+		whole = whole && (!t || (t->is_string() && is_valid_utf8(t->as_string())));
+	}
+	CHECK(whole && as.content.as_array().size() == 1u && json_str_is(as.content.as_array()[0].find("text"), want.c_str()),
+	      "every Anthropic text_delta is whole UTF-8: " + as.error + " " + json_stringify(as.content));
+
+	const std::string rmsg = R"({"model":"m","max_output_tokens":16,"temperature":0,"reasoning":{"effort":"none"},"input":"hello"})";
+	const std::string rr   = post_path(s.port, "/v1/responses", rmsg);
+	const JsonValue rj     = parse_resp_json(rr);
+	const JsonValue *ro    = rj.is_object() ? rj.find("output") : nullptr;
+	CHECK(is_valid_utf8(http_body(rr)) && ro && ro->as_array().size() == 1u &&
+		      json_str_is(ro->as_array()[0].find("content")->as_array()[0].find("text"), want.c_str()),
+	      "Responses text is whole UTF-8, the stray byte is U+FFFD: " + http_body(rr));
+	const ResponsesStream rs = read_responses_stream(post_path(s.port, "/v1/responses", rmsg.substr(0u, rmsg.size() - 1u) + R"(,"stream":true})"));
+	bool rwhole = rs.error.empty();
+	for (const JsonValue &f : rs.frames) {
+		const JsonValue *d = f.find("delta");
+		rwhole = rwhole && (!d || (d->is_string() && is_valid_utf8(d->as_string())));
+	}
+	CHECK(rwhole && rs.output.as_array().size() == 1u &&
+		      json_str_is(rs.output.as_array()[0].find("content")->as_array()[0].find("text"), want.c_str()),
+	      "every Responses output_text.delta is whole UTF-8: " + rs.error + " " + json_stringify(rs.output));
+	std::printf("[PASS] serve_adapters_utf8 (split characters stay whole in deltas, invalid bytes become U+FFFD, both protocols)\n");
+}
+
+void test_serve_adapters_limits(const fs::path &q35_dir)
+{
+	ServerOptions so = constrained_server_opts(q35_dir, "q35-limits");
+	so.engine.context_len        = 128u;
+	so.engine.kv_pool_tokens     = 32u; /* 2 blocks */
+	so.engine.prefix_cache_slots = 0u;
+	CinderServer srv;
+	std::string  err;
+	CHECK(srv.start(so, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+	const uint16_t port = srv.bound_port();
+	const std::string longer(60u, 'a'); /* over the 32-token pool, under the 128-token context */
+	const std::string beyond(200u, 'a'); /* over the context */
+	for (const std::string &text : {longer, beyond}) {
+		const char *needle = text.size() == longer.size() ? "kv-pool-tokens" : "context_len";
+		const std::string ra = post_messages(port, R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":")" + text + R"("}]})");
+		CHECK(anthropic_error_ok(ra, 400, "invalid_request_error", needle), std::string("Anthropic prompt limit (") + needle + "): " + ra.substr(0u, 300u));
+		const std::string rr = post_path(port, "/v1/responses", R"({"model":"m","max_output_tokens":4,"input":")" + text + R"("})");
+		CHECK(openai_error_ok(rr, 400, "invalid_request_error", needle), std::string("Responses prompt limit (") + needle + "): " + rr.substr(0u, 300u));
+	}
+	const std::string ok = post_messages(port, R"({"model":"m","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":"abc"}]})");
+	const std::string ok2 = post_path(port, "/v1/responses", R"({"model":"m","max_output_tokens":4,"temperature":0,"input":"abc"})");
+	CHECK(ok.rfind("HTTP/1.1 200 ", 0u) == 0u && ok2.rfind("HTTP/1.1 200 ", 0u) == 0u, "a small prompt still fits: " + http_body(ok) + http_body(ok2));
+	srv.stop();
+	std::printf("[PASS] serve_adapters_limits (prompt vs context_len and --kv-pool-tokens: 400 in each protocol's envelope)\n");
+}
+
+void test_serve_adapters_backpressure_and_disconnect(const fs::path &q3_dir)
+{
+	ServerOptions so = constrained_server_opts(q3_dir, "q3-bp");
+	so.max_queue                 = 1u;
+	so.engine.max_batch_size     = 1u;
+	so.engine.prefix_cache_slots = 0u;
+	CinderServer srv;
+	std::string  err;
+	CHECK(srv.start(so, &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+	const uint16_t port = srv.bound_port();
+
+	/* A forced call whose free-text argument never closes within 1500 tokens: the engine stays busy for a while. */
+	constexpr int kLong = 1500;
+	auto long_body = [&](bool anthropic, bool stream) {
+		const std::string tail = std::string(stream ? R"(,"stream":true})" : "}");
+		if (anthropic)
+			return std::string(R"({"model":"m","max_tokens":)") + std::to_string(kLong) +
+			       R"(,"temperature":0,"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"x"}],)"
+			       R"("tools":[{"name":"echo","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}])" + tail;
+		return std::string(R"({"model":"m","max_output_tokens":)") + std::to_string(kLong) +
+		       R"(,"temperature":0,"reasoning":{"effort":"none"},"tool_choice":"required","input":"x",)"
+		       R"("tools":[{"type":"function","name":"echo","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}])" + tail;
+	};
+	for (bool anthropic : {true, false}) {
+		const char *path = anthropic ? "/v1/messages" : "/v1/responses";
+		const std::string what = anthropic ? "Anthropic" : "Responses";
+
+		/* A burst beyond slot + queue is turned away with the protocol's own 503 envelope. */
+		constexpr size_t kN = 6u;
+		std::vector<std::string> resps(kN);
+		std::vector<std::thread> ths;
+		for (size_t i = 0u; i < kN; i++)
+			ths.emplace_back([&, i]() { resps[i] = post_path(port, path, long_body(anthropic, false)); });
+		for (auto &t : ths)
+			t.join();
+		size_t served = 0u, rejected = 0u;
+		for (const std::string &r : resps) {
+			if (r.rfind("HTTP/1.1 503 ", 0u) == 0u) {
+				CHECK(anthropic ? anthropic_error_ok(r, 503, "overloaded_error", "queue full")
+						: openai_error_ok(r, 503, "service_unavailable", "queue full"),
+				      what + " 503 envelope: " + r.substr(0u, 300u));
+				rejected++;
+				continue;
+			}
+			const JsonValue j  = parse_resp_json(r);
+			const JsonValue *u = j.is_object() ? j.find("usage") : nullptr;
+			const bool cut = anthropic ? json_str_is(j.find("stop_reason"), "max_tokens") : json_str_is(j.find("status"), "incomplete");
+			CHECK(r.rfind("HTTP/1.1 200 ", 0u) == 0u && cut && u && json_int_or(u->find("output_tokens")) == kLong,
+			      what + " admitted request runs to its token limit: " + r.substr(0u, 400u));
+			served++;
+		}
+		CHECK(served >= 1u && rejected >= 1u && served + rejected == kN,
+		      what + ": served " + std::to_string(served) + ", rejected " + std::to_string(rejected));
+		CHECK(wait_until_idle(port, 15000), what + ": idle after the burst");
+
+		/* A client that hangs up mid-generation cancels its request; the engine does not run it to the limit. */
+		const uint64_t before = metric_u64(port, "cinder_serve_output_tokens_total");
+		const int fd = connect_and_send(port, raw_post(path, long_body(anthropic, /*stream=*/true)));
+		CHECK(fd >= 0, what + ": connect");
+		for (int waited = 0; waited < 400 && metric_u64(port, "cinder_serve_active_requests") == 0u; waited++)
+			usleep(5000);
+		CHECK(metric_u64(port, "cinder_serve_active_requests") > 0u, what + ": the streamed request is admitted");
+		usleep(100000);
+		::close(fd);
+		CHECK(wait_until_idle(port, 15000), what + ": the engine is idle again after the client left");
+		const uint64_t generated = metric_u64(port, "cinder_serve_output_tokens_total") - before;
+		CHECK(generated < static_cast<uint64_t>(kLong), what + ": the cancelled request generated " + std::to_string(generated) +
+									" of " + std::to_string(kLong) + " tokens");
+		/* The server is still healthy. */
+		const std::string after = post_path(port, path, anthropic ? R"({"model":"m","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":"x"}]})"
+									 : R"({"model":"m","max_output_tokens":4,"temperature":0,"input":"x"})");
+		CHECK(after.rfind("HTTP/1.1 200 ", 0u) == 0u, what + ": serves requests after a disconnect: " + after.substr(0u, 200u));
+	}
+	srv.stop();
+	std::printf("[PASS] serve_adapters_backpressure_and_disconnect (503 envelopes, cancelled on hang-up, healthy afterwards)\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -5286,6 +7474,19 @@ int main(int argc, char **argv)
 	test_embed_sequence_inkling2(tmp_dir, cpu_only);
 	test_serve_embeddings(q35_dir, cpu_only);
 	test_embedding_telemetry_single_slot(tmp_dir);
+	test_anthropic_request_translation();
+	test_anthropic_message_builder();
+	test_serve_anthropic_scripted(tmp_dir);
+	test_serve_anthropic_scripted_tools(tmp_dir);
+	test_serve_anthropic_grammar(q3_json_dir, q35_json_dir);
+	test_responses_request_translation();
+	test_responses_builder();
+	test_serve_responses_scripted(tmp_dir);
+	test_serve_responses_scripted_tools(tmp_dir);
+	test_serve_responses_grammar(q3_json_dir, q35_json_dir);
+	test_serve_adapters_utf8(tmp_dir);
+	test_serve_adapters_limits(q35_dir);
+	test_serve_adapters_backpressure_and_disconnect(q3_json_dir);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);
