@@ -370,9 +370,9 @@ $(ASAN_DIR)/test_cinder_metal_ring: $(ASAN_OBJ_DIR)/test_c_test_cinder_metal_rin
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
-$(ASAN_DIR)/test_engine_gguf: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_STORE_OBJS)
+$(ASAN_DIR)/test_engine_gguf: $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $^ -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_gguf.o $(ASAN_ENGINE_CPU_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -o $@
 
 $(ASAN_DIR)/test_engine_mlx: $(ASAN_OBJ_DIR)/test_cpp_test_engine_mlx.o $(ASAN_ENGINE_CPU_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
@@ -1118,9 +1118,10 @@ build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/server.o $(ENGINE_OBJ_
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o
+build/test_engine_gguf: tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o $(METAL_DYLIB)
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o -o $@
+	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_gguf.cpp $(ENGINE_OBJ_DIR)/gguf.o $(ENGINE_OBJ_DIR)/ggml_dequant.o $(ENGINE_OBJ_DIR)/quant_format.o $(ENGINE_OBJ_DIR)/quant_exl3.o $(ENGINE_OBJ_DIR)/quant_fp4.o $(ENGINE_OBJ_DIR)/safetensors_hf.o $(ENGINE_OBJ_DIR)/mlx_safetensors.o $(ENGINE_OBJ_DIR)/fp8_safetensors.o $(ENGINE_OBJ_DIR)/fp4_safetensors.o $(ENGINE_OBJ_DIR)/exl3_safetensors.o $(ENGINE_OBJ_DIR)/model_store.o $(ENGINE_OBJ_DIR)/tokenizer.o $(ENGINE_OBJ_DIR)/json.o $(ENGINE_OBJ_DIR)/kv_block_pool.o $(ENGINE_OBJ_DIR)/backend_state_coordinator.o $(ENGINE_OBJ_DIR)/model_weight_manifest.o $(ENGINE_OBJ_DIR)/backend_cpu.o \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -lpthread -o $@
 	@echo "Built $@"
 
 build/test_engine_mlx: tests/test_engine_mlx.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB)
