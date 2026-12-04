@@ -1312,6 +1312,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	stop_requested_.store(false, std::memory_order_release);
 	phase_.store(Phase::Loading, std::memory_order_release);
 	init_error_.clear();
+	scope_server_ = std::make_unique<scope::ScopeServer>();
 
 	worker_thread_ = std::thread(&CinderServer::worker_loop, this);
 	accept_thread_ = std::thread(&CinderServer::accept_loop, this);
@@ -2019,8 +2020,9 @@ void CinderServer::handle_connection(int fd)
 	}
 	if (req.path.rfind("/scope/", 0u) == 0u) {
 		scope::ScopeStatusSnapshot snap;
-		snap.model_name = model_alias_;
-		snap.reasoning  = reasoning_enabled_for_model();
+		snap.model_name      = model_alias_;
+		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
+		snap.reasoning       = reasoning_enabled_for_model();
 		if (snap.reasoning)
 			snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
 		if (scope_server_)
@@ -2547,10 +2549,6 @@ void CinderServer::handle_chat_completions(int fd,
 	std::shared_ptr<TokenConstraint> constraint = gconstraint;
 
 	auto job = std::make_shared<PendingJob>();
-	auto scope_guard = scope_server_
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token)
-	    : scope::ScopeServer::RequestHookGuard{};
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/false, job->req, perr) != 0) {
 		send_json_error(fd, 400, perr);
@@ -2578,6 +2576,10 @@ void CinderServer::handle_chat_completions(int fd,
 
 	job->req.cancel_flag = &job->cancel_flag;
 	job->req.constraint  = constraint;
+	auto scope_guard = scope_server_
+	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
+						  job->req, job->on_scope_prefill, job->on_scope_token)
+	    : scope::ScopeServer::RequestHookGuard{};
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -2833,10 +2835,6 @@ void CinderServer::handle_completions(int fd,
 	}
 
 	auto job = std::make_shared<PendingJob>();
-	auto scope_guard = scope_server_
-	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
-						  job->req, job->on_scope_prefill, job->on_scope_token)
-	    : scope::ScopeServer::RequestHookGuard{};
 	parse_common_sampling(j, job->req, opts_.engine.max_tokens > 0u ? opts_.engine.max_tokens : 256u);
 	std::string sampling_err;
 	if (parse_sampling_controls(j, engine_.config().vocab_size, /*legacy_logprobs=*/true, job->req, sampling_err) != 0) {
@@ -2862,6 +2860,10 @@ void CinderServer::handle_completions(int fd,
 	}
 
 	job->req.cancel_flag = &job->cancel_flag;
+	auto scope_guard = scope_server_
+	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
+						  job->req, job->on_scope_prefill, job->on_scope_token)
+	    : scope::ScopeServer::RequestHookGuard{};
 
 	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));

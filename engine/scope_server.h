@@ -34,6 +34,7 @@ struct ScopeRequestHeaders {
 struct ScopeStatusSnapshot {
 	std::string version = "0.1.0";
 	std::string model_name;
+	uint64_t    active_requests = 0u;
 	bool        reasoning = false;
 	std::string thinking_format; /* "qwen", "deepseek", or empty for null */
 };

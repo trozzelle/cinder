@@ -273,8 +273,7 @@ void ScopeServer::handle_http(int                        fd,
 		root["engine"]  = JsonValue(std::string("cinder"));
 		root["version"] = JsonValue(snap.version);
 		root["caps"]    = JsonValue::make_array();
-		root["active"]  = JsonValue(static_cast<int64_t>(hub_.active_subscriber_count()));
-
+		root["active"]  = JsonValue(static_cast<int64_t>(snap.active_requests));
 		JsonValue models = JsonValue::make_array();
 		JsonValue chat   = JsonValue::make_object();
 		if (!snap.model_name.empty()) {
@@ -307,7 +306,19 @@ void ScopeServer::handle_http(int                        fd,
 		return;
 	}
 
-	send_json_response(fd, 404, "Not Found", make_detail_json("endpoint not implemented"));
+	if (path == "/scope/api/jobs" || path == "/scope/api/lens" || path == "/scope/api/lens/layers" ||
+	    path == "/scope/api/lens/use" || path == "/scope/api/lens/learn" || path == "/scope/api/concepts" ||
+	    path == "/scope/api/concept/learn" || path == "/scope/api/concept/calibrate" ||
+	    path == "/scope/api/concept/delete" || path == "/scope/api/steering" ||
+	    path.rfind("/scope/api/steering/", 0u) == 0u || path == "/scope/api/steer" ||
+	    path == "/scope/api/steer/words" || path == "/scope/api/model/link" || path == "/scope/api/lookup" ||
+	    path.rfind("/scope/api/experts/", 0u) == 0u || path.rfind("/scope/api/traces/", 0u) == 0u ||
+	    path.rfind("/scope/api/jobs/", 0u) == 0u) {
+		send_json_response(fd, 501, "Not Implemented", make_detail_json("not available in this build"));
+		return;
+	}
+
+	send_json_response(fd, 404, "Not Found", make_detail_json("unknown scope endpoint"));
 }
 
 ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
