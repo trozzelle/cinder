@@ -234,6 +234,11 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 		return cfg.mla.q_lora_rank;
 	if (ends_with(canon, ".attn_kv_b.weight"))
 		return cfg.mla.kv_lora_rank;
+	/* mlx-lm pre-split kv_b (MultiLinear): embed_q [H][kv_lora][nope], unembed_out [H][v][kv_lora]; quantized along the last axis. */
+	if (ends_with(canon, ".attn_k_b.weight"))
+		return cfg.mla.qk_nope_head_dim;
+	if (ends_with(canon, ".attn_v_b.weight"))
+		return cfg.mla.kv_lora_rank;
 	if (ends_with(canon, ".attn_output.weight")) {
 		return static_cast<uint64_t>(cfg.n_heads) *
 		       (cfg.is_deepseek_mla() ? cfg.mla.v_head_dim : cfg.head_dim);
@@ -330,6 +335,8 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (sub == "self_attn.kv_a_proj_with_mqa.bias")   { out_canon = pfx + "attn_kv_a_mqa.bias"; return true; }
 	if (sub == "self_attn.kv_a_layernorm.weight")     { out_canon = pfx + "attn_kv_a_norm.weight"; return true; }
 	if (sub == "self_attn.kv_b_proj.weight")          { out_canon = pfx + "attn_kv_b.weight"; return true; }
+	if (sub == "self_attn.embed_q.weight")            { out_canon = pfx + "attn_k_b.weight"; return true; }
+	if (sub == "self_attn.unembed_out.weight")        { out_canon = pfx + "attn_v_b.weight"; return true; }
 
 	if (sub == "linear_attn.in_proj_qkv.weight")  { out_canon = pfx + "attn_qkv.weight"; return true; }
 	if (sub == "linear_attn.in_proj_qkvz.weight") { out_canon = pfx + "attn_qkvz.weight"; return true; }

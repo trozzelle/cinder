@@ -672,6 +672,7 @@ struct SynthCfg {
 	float    swiglu_limit = 0.0f;
 	bool     mtp  = true;
 	bool     tied = false;
+	bool     presplit_kv_b = false; /* mlx-lm layout: 3D self_attn.embed_q / unembed_out instead of kv_b_proj */
 	float    yarn_factor = 1.0f, yarn_mscale = 1.0f;
 	uint32_t yarn_orig = 16u;
 	float    yarn_mscale_rope = 0.0f; /* YaRN "mscale" of the RoPE magnitude; 0: equals mscale_all_dim */
@@ -767,6 +768,7 @@ std::vector<float> norm_vec(std::mt19937 &rng, size_t n)
 struct SynthLayer {
 	std::vector<float> attn_norm, ffn_norm, q_a_norm, kv_a_norm;
 	Mat q_a, q_b, q, kv_a, kv_b, o;
+	Mat embed_q, unembed_out;                    /* mlx-lm pre-split kv_b (SynthCfg::presplit_kv_b) */
 	bool moe = false;
 	Mat gate, up, down;                          /* dense FFN */
 	Mat router;                                  /* [E][D], never quantized */
@@ -801,6 +803,22 @@ SynthLayer gen_layer(const SynthCfg &c, std::mt19937 &rng, QuantKind qk, bool mo
 	L.kv_a      = gen_mat(rng, c.row_elems(), c.D, amp(c.D), qk);
 	L.kv_a_norm = norm_vec(rng, c.kvl);
 	L.kv_b      = gen_mat(rng, c.H * (c.nope + c.v), c.kvl, amp(c.kvl), qk);
+	if (c.presplit_kv_b) {
+		/* mlx-lm splits kv_b per head: embed_q[h] = W_UK[h]^T ([kv_lora][nope]), unembed_out[h] = W_UV[h] ([v][kv_lora]).
+		 * The oracle reads kv_b, so rebuild it from the (possibly quantized) split matrices. */
+		L.embed_q     = gen_mat(rng, c.H * c.kvl, c.nope, amp(c.nope), qk);
+		L.unembed_out = gen_mat(rng, c.H * c.v, c.kvl, amp(c.kvl), qk);
+		for (uint32_t h = 0u; h < c.H; h++) {
+			for (uint32_t j = 0u; j < c.kvl; j++) {
+				for (uint32_t i = 0u; i < c.nope; i++)
+					L.kv_b.w[(static_cast<size_t>(h) * (c.nope + c.v) + i) * c.kvl + j] =
+						L.embed_q.w[(static_cast<size_t>(h) * c.kvl + j) * c.nope + i];
+				for (uint32_t i = 0u; i < c.v; i++)
+					L.kv_b.w[(static_cast<size_t>(h) * (c.nope + c.v) + c.nope + i) * c.kvl + j] =
+						L.unembed_out.w[(static_cast<size_t>(h) * c.v + i) * c.kvl + j];
+			}
+		}
+	}
 	L.o         = gen_mat(rng, c.D, c.H * c.v, amp(c.H * c.v), qk);
 	L.moe       = moe;
 	if (!moe) {
@@ -951,6 +969,7 @@ struct SynthOpts {
 	uint32_t    wrong_q_b_rows = 0u;  /* non-zero: emit q_b with this many output rows */
 	bool        legacy_key_length = false; /* pre-MLA-absorption key_length / value_length layout */
 	bool        omit_router_bias  = false;
+	bool        omit_gating_func  = false; /* no expert_gating_func key: the router bias decides sigmoid vs softmax */
 	bool        split_kv_b        = false; /* ship kv_b as per-head attn_k_b / attn_v_b (F32 weights only) */
 };
 
@@ -1076,7 +1095,8 @@ bool write_gguf(const SynthModel &m, const std::string &path, const SynthOpts &o
 	w.u32(a + "expert_shared_count", c.n_shared);
 	w.f32(a + "expert_weights_scale", c.routed_scale);
 	w.boolean(a + "expert_weights_norm", c.norm_topk);
-	w.u32(a + "expert_gating_func", c.sigmoid ? 2u : 1u);
+	if (!o.omit_gating_func)
+		w.u32(a + "expert_gating_func", c.sigmoid ? 2u : 1u);
 	if (c.n_group > 1u) {
 		w.u32(a + "expert_group_count", c.n_group);
 		w.u32(a + "expert_group_used_count", c.topk_group);
@@ -1193,6 +1213,36 @@ void sf_mat(std::vector<SfTensor> &ts, const std::string &stem, const Mat &m)
 	ts.push_back(std::move(w));
 }
 
+/* `heads` per-head matrices stacked as one 3D tensor [heads][rows / heads][cols] (mlx-lm MultiLinear). */
+void sf_mat3(std::vector<SfTensor> &ts, const std::string &stem, const Mat &m, uint32_t heads)
+{
+	const uint64_t per = m.rows / heads;
+	SfTensor w;
+	w.name = stem + ".weight";
+	if (m.kind == QuantKind::Mlx4) {
+		w.dtype = "U32";
+		w.shape = {heads, per, m.cols / 8u};
+		w.bytes.resize(m.mlx_w.size() * 4u);
+		std::memcpy(w.bytes.data(), m.mlx_w.data(), w.bytes.size());
+		ts.push_back(std::move(w));
+		for (int which = 0; which < 2; which++) {
+			const std::vector<uint16_t> &src = which == 0 ? m.mlx_s : m.mlx_b;
+			SfTensor t;
+			t.name = stem + (which == 0 ? ".scales" : ".biases");
+			t.dtype = "BF16";
+			t.shape = {heads, per, m.cols / 32u};
+			t.bytes.resize(src.size() * 2u);
+			std::memcpy(t.bytes.data(), src.data(), t.bytes.size());
+			ts.push_back(std::move(t));
+		}
+		return;
+	}
+	w.dtype = "F32";
+	w.shape = {heads, per, m.cols};
+	w.bytes = f32_bytes(m.w);
+	ts.push_back(std::move(w));
+}
+
 void sf_layer(std::vector<SfTensor> &ts, const SynthCfg &c, const SynthLayer &L, const std::string &p)
 {
 	sf_vec(ts, p + "input_layernorm.weight", L.attn_norm);
@@ -1205,7 +1255,12 @@ void sf_layer(std::vector<SfTensor> &ts, const SynthCfg &c, const SynthLayer &L,
 	}
 	sf_mat(ts, p + "self_attn.kv_a_proj_with_mqa", L.kv_a);
 	sf_vec(ts, p + "self_attn.kv_a_layernorm.weight", L.kv_a_norm);
-	sf_mat(ts, p + "self_attn.kv_b_proj", L.kv_b);
+	if (c.presplit_kv_b) {
+		sf_mat3(ts, p + "self_attn.embed_q", L.embed_q, c.H);
+		sf_mat3(ts, p + "self_attn.unembed_out", L.unembed_out, c.H);
+	} else {
+		sf_mat(ts, p + "self_attn.kv_b_proj", L.kv_b);
+	}
 	sf_mat(ts, p + "self_attn.o_proj", L.o);
 	sf_vec(ts, p + "post_attention_layernorm.weight", L.ffn_norm);
 	if (!L.moe) {
@@ -1476,10 +1531,110 @@ void test_gguf_meta_layouts()
 	std::printf("[PASS] GGUF deepseek2 metadata layouts (current / legacy / YaRN / V2-Lite / NoPE)\n");
 }
 
+void test_gating_function_resolution()
+{
+	ModelConfig base;
+	base.arch = ArchKind::DeepSeekMla;
+	base.n_heads = 4u;
+	base.n_experts = 8u;
+	base.n_experts_used = 2u;
+	base.d_ff_expert = 32u;
+	std::string err;
+
+	/* GGUF expert_gating_func: 1 softmax, 2 sigmoid; unset (0) follows the correction bias. */
+	MlaGgufMeta g;
+	g.kv_lora_rank = 32u;
+	g.key_length = 40u;
+	g.value_length = 32u;
+	g.key_length_mla = 24u;
+	g.value_length_mla = 16u;
+	g.rope_dim = 8u;
+	struct GgufCase {
+		uint32_t    func;
+		bool        bias;
+		int         rc;
+		bool        sigmoid;
+		const char *what;
+	};
+	const GgufCase gguf_cases[] = {
+		{0u, true,  0,        true,  "unset gating function + correction bias: sigmoid noaux_tc gate"},
+		{0u, false, 0,        false, "unset gating function, no bias: DeepSeek-V2 softmax"},
+		{2u, false, 0,        true,  "explicit sigmoid without a bias"},
+		{2u, true,  0,        true,  "explicit sigmoid with a bias"},
+		{1u, false, 0,        false, "explicit softmax"},
+		{1u, true,  -EINVAL,  false, "softmax cannot carry a correction bias"},
+		{3u, false, -ENOTSUP, false, "unknown gating function"},
+		{3u, true,  -ENOTSUP, false, "unknown gating function, even with a bias"},
+	};
+	for (const GgufCase &k : gguf_cases) {
+		MlaGgufMeta m = g;
+		m.expert_gating_func = k.func;
+		m.has_router_bias = k.bias;
+		ModelConfig out = base;
+		err.clear();
+		const int rc = mla_apply_gguf_meta(m, out, &err);
+		const bool bad = rc != k.rc || (rc == 0 && (out.moe_router_sigmoid != k.sigmoid || out.has_router_bias != k.bias)) ||
+				 (rc != 0 && err.empty());
+		if (bad) {
+			std::fprintf(stderr, "[FAIL] GGUF gating (%s): rc %d (want %d), sigmoid %d\n", k.what, rc, k.rc,
+				     out.moe_router_sigmoid ? 1 : 0);
+			g_fails++;
+			return;
+		}
+	}
+
+	/* HF: scoring_func names the activation; topk_method decides when it is absent. */
+	const JsonValue proto = hf_config_json(SynthCfg{}, QuantKind::None); /* sigmoid + noaux_tc */
+	struct HfCase {
+		const char *what;
+		const char *arch;
+		std::function<void(JsonValue &)> mutate;
+		int  rc;
+		bool sigmoid;
+		bool bias;
+	};
+	const auto no_scoring = [](JsonValue &j) { j.as_object().erase("scoring_func"); };
+	const std::vector<HfCase> hf_cases = {
+		{"sigmoid + noaux_tc", "deepseek_v3", [](JsonValue &) {}, 0, true, true},
+		{"softmax + greedy", "deepseek_v3",
+		 [](JsonValue &j) { j["scoring_func"] = "softmax"; j["topk_method"] = "greedy"; }, 0, false, false},
+		{"unknown scoring_func", "deepseek_v3", [](JsonValue &j) { j["scoring_func"] = "tanh"; }, -ENOTSUP, false, false},
+		{"softmax scoring combined with noaux_tc", "deepseek_v3",
+		 [](JsonValue &j) { j["scoring_func"] = "softmax"; }, -EINVAL, false, false},
+		{"no scoring_func + noaux_tc is the sigmoid gate", "deepseek_v3", no_scoring, 0, true, true},
+		{"an empty scoring_func counts as absent", "deepseek_v3",
+		 [](JsonValue &j) { j["scoring_func"] = ""; }, 0, true, true},
+		{"no scoring_func + group_limited_greedy is V2 softmax", "deepseek_v3",
+		 [](JsonValue &j) { j.as_object().erase("scoring_func"); j["topk_method"] = "group_limited_greedy"; }, 0, false, false},
+		{"unknown topk_method", "deepseek_v3", [](JsonValue &j) { j["topk_method"] = "magic"; }, -ENOTSUP, false, false},
+		{"bare deepseek_v2 config is softmax", "deepseek_v2",
+		 [](JsonValue &j) { j.as_object().erase("scoring_func"); j.as_object().erase("topk_method"); }, 0, false, false},
+		{"bare deepseek_v3 config is sigmoid with a bias", "deepseek_v3",
+		 [](JsonValue &j) { j.as_object().erase("scoring_func"); j.as_object().erase("topk_method"); }, 0, true, true},
+	};
+	for (const HfCase &k : hf_cases) {
+		JsonValue j = proto;
+		k.mutate(j);
+		ModelConfig out = base;
+		out.arch_name = k.arch;
+		err.clear();
+		const int rc = mla_apply_hf_config(&j, &j, out, &err);
+		const bool bad = rc != k.rc || (rc == 0 && (out.moe_router_sigmoid != k.sigmoid || out.has_router_bias != k.bias)) ||
+				 (rc != 0 && err.empty());
+		if (bad) {
+			std::fprintf(stderr, "[FAIL] HF gating (%s): rc %d (want %d), sigmoid %d bias %d\n", k.what, rc, k.rc,
+				     out.moe_router_sigmoid ? 1 : 0, out.has_router_bias ? 1 : 0);
+			g_fails++;
+			return;
+		}
+	}
+	std::printf("[PASS] expert gating resolution (GGUF expert_gating_func, HF scoring_func / topk_method)\n");
+}
+
 void test_gguf_config_end_to_end()
 {
 	TempDir td("gguf_cfg");
-	for (int variant = 0; variant < 4; variant++) {
+	for (int variant = 0; variant < 5; variant++) {
 		SynthCfg c;
 		SynthOpts o;
 		if (variant == 1) {
@@ -1497,6 +1652,8 @@ void test_gguf_config_end_to_end()
 			c.n_shared = 2u;
 			c.tied = true;
 			c.first_dense = 0u; /* every trunk layer is MoE */
+		} else if (variant == 4) {
+			o.omit_gating_func = true; /* no expert_gating_func key, but exp_probs_b.bias present: sigmoid */
 		}
 		const SynthModel m = gen_model(c, 900u + static_cast<uint32_t>(variant), QuantKind::None);
 		const std::string path = (td.path / ("m" + std::to_string(variant) + ".gguf")).string();
@@ -1512,7 +1669,7 @@ void test_gguf_config_end_to_end()
 			return;
 		CHECK(cfg.arch_name == "deepseek2", "arch_name");
 	}
-	std::printf("[PASS] GGUF deepseek2 config from synthetic checkpoints (4 variants)\n");
+	std::printf("[PASS] GGUF deepseek2 config from synthetic checkpoints (5 variants)\n");
 }
 
 void test_hf_config_end_to_end()
@@ -2282,7 +2439,57 @@ std::vector<E2eVariant> e2e_variants()
 		v.push_back({"MLX 4-bit affine: GLM-4.7-Flash layout, two shared experts", c, QuantKind::Mlx4, false, false,
 			     4e-3});
 	}
+	{
+		SynthCfg c;
+		c.nope = 32u; /* the 4-bit groups of embed_q run along the nope axis */
+		c.presplit_kv_b = true;
+		v.push_back({"HF F32 deepseek_v3: mlx-lm pre-split kv_b (3D embed_q / unembed_out)", c, QuantKind::None, false,
+			     false, 2e-3});
+	}
+	{
+		SynthCfg c;
+		c.hf_model_type = "glm4_moe_lite";
+		c.nope = 32u;
+		c.presplit_kv_b = true;
+		v.push_back({"MLX 4-bit affine: mlx-lm pre-split kv_b (3D quantized embed_q / unembed_out)", c,
+			     QuantKind::Mlx4, false, false, 4e-3});
+	}
 	return v;
+}
+
+void test_manifest_mlx_presplit_kv_b()
+{
+	TempDir td("presplit");
+	for (int q = 0; q < 2; q++) {
+		SynthCfg c;
+		c.nope = 32u;
+		c.presplit_kv_b = true;
+		const QuantKind qk = (q == 0) ? QuantKind::None : QuantKind::Mlx4;
+		const SynthModel m = gen_model(c, 440u + static_cast<uint32_t>(q), qk);
+		std::string path;
+		if (!materialize(m, false, qk, false, td, "p" + std::to_string(q), path))
+			return;
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(path, store, &err) == 0, err.c_str());
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0, err.c_str());
+		ExpertSlice slice;
+		slice.load_mtp = true;
+		WeightLoadPlan plan{0u, cfg.n_layers, true, true, slice};
+		ModelWeightManifest man;
+		CHECK(resolve_model_weights(*store, cfg, plan, man) == 0, "pre-split kv_b resolves");
+		auto split_ok = [&](const LayerWeightManifest &lw) {
+			const MlaAttnWeightManifest &a = lw.mla_attn;
+			return a.present && a.split_kv_b && !a.kv_b && a.k_b && a.v_b && a.k_b->ndims == 3u && a.v_b->ndims == 3u &&
+			       a.k_b->dims[0] == c.nope && a.k_b->dims[1] == c.kvl && a.k_b->dims[2] == c.H &&
+			       a.v_b->dims[0] == c.kvl && a.v_b->dims[1] == c.v && a.v_b->dims[2] == c.H;
+		};
+		for (const LayerWeightManifest &lw : man.layers)
+			CHECK(split_ok(lw), "embed_q / unembed_out resolve as the split per-head k_b / v_b");
+		CHECK(man.mtp.present && split_ok(man.mtp.layer), "the MTP layer is pre-split as well");
+	}
+	std::printf("[PASS] mlx-lm pre-split kv_b (embed_q / unembed_out) resolves as split k_b / v_b (F32 and 4-bit)\n");
 }
 
 void test_backend_matches_textbook_oracle()
@@ -2742,6 +2949,8 @@ int main()
 	test_hf_config_rejections();
 	test_manifest_gguf_and_mlx();
 	test_manifest_errors_and_expert_only();
+	test_gating_function_resolution();
+	test_manifest_mlx_presplit_kv_b();
 	test_backend_matches_textbook_oracle();
 	test_backend_decompressed_equals_absorbed();
 	test_backend_batched_slots_are_isolated();

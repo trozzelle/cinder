@@ -73,8 +73,9 @@ bool mla_hf_model_type_supported(const std::string &model_type,
  * Fill cfg.mla, the MoE routing fields and the attention geometry of an
  * ArchKind::DeepSeekMla ModelConfig from an HF / MLX config.json (text_cfg is
  * the text sub-config or the root, root_cfg the root). Returns 0, -EINVAL for
- * missing / inconsistent MLA hyperparameters, or -ENOTSUP for a RoPE scaling
- * the MLA path does not implement.
+ * missing / inconsistent MLA hyperparameters (including noaux_tc with a softmax
+ * scoring_func), or -ENOTSUP for a RoPE scaling, scoring_func or topk_method the
+ * MLA path does not implement.
  */
 int mla_apply_hf_config(const JsonValue *text_cfg,
 			const JsonValue *root_cfg,
@@ -102,7 +103,7 @@ struct MlaGgufMeta {
 	uint32_t expert_shared_count   = 0u;     /* expert_shared_count */
 	uint32_t expert_group_count    = 0u;     /* expert_group_count */
 	uint32_t expert_group_used     = 0u;     /* expert_group_used_count */
-	uint32_t expert_gating_func    = 0u;     /* 0 / 1: softmax, 2: sigmoid */
+	uint32_t expert_gating_func    = 0u;     /* 0: unset (sigmoid with a correction bias, else softmax), 1: softmax, 2: sigmoid */
 	float    expert_weights_scale  = 1.0f;   /* expert_weights_scale */
 	bool     expert_weights_norm   = false;  /* expert_weights_norm */
 	bool     has_router_bias       = false;  /* the first MoE layer carries exp_probs_b.bias */
@@ -114,7 +115,9 @@ struct MlaGgufMeta {
  * qk_nope + qk_rope, value_length = v_head_dim) and the current one
  * (key_length = kv_lora + qk_rope with key_length_mla / value_length_mla
  * carrying the per-head sizes). The caller has already read n_heads, n_experts
- * and the expert FFN widths into cfg. Returns 0 or a negative errno.
+ * and the expert FFN widths into cfg. Returns 0, -EINVAL for malformed or inconsistent
+ * metadata (e.g. a softmax expert_gating_func next to a correction bias), or -ENOTSUP
+ * for an unknown expert_gating_func.
  */
 int mla_apply_gguf_meta(const MlaGgufMeta &meta, ModelConfig &cfg, std::string *err);
 

@@ -333,17 +333,39 @@ int mla_apply_hf_config(const JsonValue *text_cfg,
 	cfg_bool(text_cfg, root_cfg, "norm_topk_prob", s.norm_topk);
 	cfg_f32(text_cfg, root_cfg, "swiglu_limit", s.swiglu_limit);
 
-	std::string scoring;
-	if (cfg_string(text_cfg, root_cfg, "scoring_func", scoring)) {
-		s.sigmoid = (scoring == "sigmoid");
+	/*
+	 * Gating: `scoring_func` names the activation outright. Without it the routing method decides:
+	 * noaux_tc is the sigmoid + correction-bias gate, the DeepSeek-V2 methods (greedy,
+	 * group_limited_greedy) are softmax, and a config naming neither keeps the family default.
+	 */
+	std::string scoring, topk_method;
+	const bool has_scoring = cfg_string(text_cfg, root_cfg, "scoring_func", scoring) && !scoring.empty();
+	const bool has_method  = cfg_string(text_cfg, root_cfg, "topk_method", topk_method) && !topk_method.empty();
+	if (has_method && topk_method != "noaux_tc" && topk_method != "greedy" &&
+	    topk_method != "group_limited_greedy") {
+		set_err(err, "unsupported topk_method '" + topk_method + "'");
+		return -ENOTSUP;
+	}
+	const bool noaux = has_method && topk_method == "noaux_tc";
+	if (has_scoring) {
+		if (scoring == "sigmoid") {
+			s.sigmoid = true;
+		} else if (scoring == "softmax") {
+			s.sigmoid = false;
+		} else {
+			set_err(err, "unsupported scoring_func '" + scoring + "' (expected sigmoid or softmax)");
+			return -ENOTSUP;
+		}
+	} else if (has_method) {
+		s.sigmoid = noaux;
 	} else {
 		s.sigmoid = (cfg.arch_name != "deepseek_v2"); /* V2 predates sigmoid gating */
 	}
-	std::string topk_method;
-	if (cfg_string(text_cfg, root_cfg, "topk_method", topk_method))
-		s.router_bias = (topk_method == "noaux_tc");
-	else
-		s.router_bias = s.sigmoid;
+	if (noaux && !s.sigmoid) {
+		set_err(err, "topk_method noaux_tc requires a sigmoid scoring_func");
+		return -EINVAL;
+	}
+	s.router_bias = has_method ? noaux : s.sigmoid;
 
 	uint32_t nextn = 0u;
 	cfg_u32(text_cfg, root_cfg, "num_nextn_predict_layers", nextn);
@@ -354,6 +376,19 @@ int mla_apply_hf_config(const JsonValue *text_cfg,
 
 int mla_apply_gguf_meta(const MlaGgufMeta &meta, ModelConfig &cfg, std::string *err)
 {
+	/*
+	 * expert_gating_func: 1 softmax, 2 sigmoid. Unset (0) is the sigmoid noaux_tc gate when the
+	 * checkpoint ships a correction bias and DeepSeek-V2 softmax otherwise.
+	 */
+	if (meta.expert_gating_func > 2u) {
+		set_err(err, "unsupported expert_gating_func " + std::to_string(meta.expert_gating_func));
+		return -ENOTSUP;
+	}
+	if (meta.expert_gating_func == 1u && meta.has_router_bias) {
+		set_err(err, "softmax expert_gating_func cannot carry an exp_probs_b correction bias");
+		return -EINVAL;
+	}
+
 	MlaSettings s;
 	s.q_lora_rank  = meta.q_lora_rank;
 	s.kv_lora_rank = meta.kv_lora_rank;
@@ -398,7 +433,8 @@ int mla_apply_gguf_meta(const MlaGgufMeta &meta, ModelConfig &cfg, std::string *
 	s.n_shared      = meta.expert_shared_count;
 	s.routed_scale  = meta.expert_weights_scale;
 	s.norm_topk     = meta.expert_weights_norm;
-	s.sigmoid       = (meta.expert_gating_func == 2u);
+	s.sigmoid       = (meta.expert_gating_func == 2u) ||
+			  (meta.expert_gating_func == 0u && meta.has_router_bias);
 	s.router_bias   = meta.has_router_bias;
 	return apply_settings(s, cfg, err);
 }

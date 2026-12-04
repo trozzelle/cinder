@@ -135,7 +135,8 @@ struct DenseFfnWeightManifest {
  * ([kv_lora_rank | rope] rows) whose first kv_lora_rank outputs are normalised
  * by kv_a_norm and expanded per head by kv_b ([n_heads * (nope + v)] rows).
  * Current GGUF checkpoints may ship kv_b already split per head as k_b / v_b
- * (3D tensors with one slice per head) instead.
+ * (3D tensors with one slice per head), and mlx-lm checkpoints as embed_q /
+ * unembed_out (the same two layouts under HF names), instead.
  */
 struct MlaAttnWeightManifest {
 	bool              present      = false;
