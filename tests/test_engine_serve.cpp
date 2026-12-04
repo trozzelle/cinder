@@ -9,14 +9,22 @@
  *   - Live loopback CinderServer (/health, /v1/models, /v1/status, /metrics,
  *     /v1/chat/completions streaming & non-streaming, /v1/completions, disconnect cancel, stop())
  */
+#include "backend.h"
+#include "inkling2_synth.h"
 #include "json.h"
+#include "model_config.h"
+#include "model_store.h"
 #include "prefix_cache.h"
+#include "quant_format.h"
 #include "reasoning_parser.h"
+#include "sampling.h"
 #include "scheduler.h"
 #include "server.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +39,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -3141,6 +3150,1928 @@ void test_constrained_requests_use_speculation(const fs::path &tmp_root)
 		    "json_schema + tool_choice over HTTP, 2 concurrent clients)\n");
 }
 
+/* ---- OpenAI sampling parity: frequency/presence penalties, logit_bias, logprobs ---- */
+
+constexpr float kInf = std::numeric_limits<float>::infinity();
+
+/* Reference log-softmax in double over the finite entries; every other entry is -inf. */
+std::vector<double> ref_log_softmax(const std::vector<float> &lg)
+{
+	double mx = -std::numeric_limits<double>::infinity();
+	for (float v : lg) {
+		if (std::isfinite(v))
+			mx = std::max(mx, static_cast<double>(v));
+	}
+	double sum = 0.0;
+	for (float v : lg) {
+		if (std::isfinite(v))
+			sum += std::exp(static_cast<double>(v) - mx);
+	}
+	std::vector<double> out(lg.size(), -std::numeric_limits<double>::infinity());
+	for (size_t i = 0; i < lg.size(); i++) {
+		if (std::isfinite(lg[i]))
+			out[i] = static_cast<double>(lg[i]) - mx - std::log(sum);
+	}
+	return out;
+}
+
+/* A grammar that only ever allows even token ids. */
+struct EvenOnlyConstraint final : TokenConstraint {
+	void mask_logits(float *logits, uint32_t vocab_size) override
+	{
+		for (uint32_t i = 1u; i < vocab_size; i += 2u)
+			logits[i] = -kInf;
+	}
+	bool accept_token(int32_t) override { return true; }
+	void save_checkpoint() override {}
+	void restore_checkpoint() override {}
+};
+
+void test_sampling_penalties_unit()
+{
+	/* 1. logit -= freq * count + pres for every generated token, then logit += bias. */
+	{
+		std::vector<float> lg = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
+		SamplingPenalties p;
+		p.frequency_penalty = 0.5f;
+		p.presence_penalty  = 0.25f;
+		p.logit_bias        = {{0, 1.5f}, {4, -2.0f}, {3, 0.75f}};
+		const std::unordered_map<int32_t, uint32_t> counts = {{1, 3u}, {3, 1u}};
+		apply_sampling_penalties_and_bias(lg.data(), 5u, p, counts);
+		const float want[5] = {2.5f, 0.25f, 3.0f, 4.0f, 3.0f};
+		for (size_t i = 0; i < 5u; i++)
+			CHECK(std::fabs(lg[i] - want[i]) < 1e-6f, "penalty arithmetic at id " + std::to_string(i));
+	}
+	/* 2. Without penalties or bias the row is untouched, whatever has been generated. */
+	{
+		std::vector<float> lg = {0.5f, -1.0f, 2.0f};
+		const std::vector<float> orig = lg;
+		apply_sampling_penalties_and_bias(lg.data(), 3u, SamplingPenalties{}, {{0, 5u}, {2, 1u}});
+		CHECK(lg == orig, "default penalties must leave the logits bit-identical");
+	}
+	/* 3. Ids outside the vocabulary are ignored instead of writing out of bounds. */
+	{
+		std::vector<float> lg = {0.5f, -1.0f, 2.0f};
+		const std::vector<float> orig = lg;
+		SamplingPenalties p;
+		p.frequency_penalty = 1.0f;
+		p.logit_bias        = {{-1, 5.0f}, {3, 5.0f}, {100, 5.0f}};
+		apply_sampling_penalties_and_bias(lg.data(), 3u, p, {{7, 2u}, {-4, 1u}});
+		CHECK(lg == orig, "out-of-range ids must be ignored");
+	}
+	/* 4. A masked (-inf) logit stays -inf under any penalty or bias. */
+	{
+		std::vector<float> lg = {-kInf, 1.0f};
+		SamplingPenalties p;
+		p.frequency_penalty = 1.0f;
+		p.logit_bias        = {{0, 100.0f}};
+		apply_sampling_penalties_and_bias(lg.data(), 2u, p, {{0, 2u}});
+		CHECK(lg[0] == -kInf && lg[1] == 1.0f, "-inf must stay -inf");
+	}
+	/* 5. Penalties run before the grammar mask, so a positive bias on a forbidden token cannot revive it. */
+	{
+		std::vector<float> lg(8, 0.0f);
+		lg[2] = 1.0f;
+		lg[3] = 0.5f;
+		SamplingPenalties p;
+		p.logit_bias = {{3, 100.0f}};
+		apply_sampling_penalties_and_bias(lg.data(), 8u, p, {});
+		CHECK(std::fabs(lg[3] - 100.5f) < 1e-4f, "bias is applied before the mask");
+		EvenOnlyConstraint c;
+		c.mask_logits(lg.data(), 8u);
+		CHECK(lg[3] == -kInf, "mask_logits must override a positive logit_bias");
+		CHECK(argmax_token(lg.data(), 8u) == 2, "the legal best token wins after masking");
+	}
+	std::printf("[PASS] sampling_penalties_unit (arithmetic, no-op, out-of-range, -inf, bias-vs-mask ordering)\n");
+}
+
+void test_sampling_validation_unit()
+{
+	const uint32_t V = 300u;
+	auto verdict = [&](const SamplingPenalties &p, std::string &msg) {
+		msg.clear();
+		return validate_sampling_penalties(p, V, &msg);
+	};
+	std::string msg;
+	{
+		SamplingPenalties p;
+		CHECK(verdict(p, msg) == 0, "defaults are valid");
+		p.frequency_penalty = 2.0f;
+		p.presence_penalty  = -2.0f;
+		CHECK(verdict(p, msg) == 0, "the +-2.0 penalty boundaries are valid: " + msg);
+		p.frequency_penalty = -2.0f;
+		p.presence_penalty  = 2.0f;
+		CHECK(verdict(p, msg) == 0, "the +-2.0 penalty boundaries are valid (swapped): " + msg);
+		p.logit_bias.clear();
+		for (int32_t i = 0; i < 256; i++)
+			p.logit_bias.emplace_back(i, (i & 1) ? 100.0f : -100.0f);
+		CHECK(verdict(p, msg) == 0, "256 entries with |bias| == 100 are valid: " + msg);
+		p.logit_bias = {{0, 0.0f}, {static_cast<int32_t>(V) - 1, 1.0f}};
+		CHECK(verdict(p, msg) == 0, "ids 0 and vocab-1 are valid: " + msg);
+	}
+	{
+		SamplingPenalties p;
+		p.frequency_penalty = 2.5f;
+		CHECK(verdict(p, msg) == -EINVAL && msg.find("frequency_penalty") != std::string::npos,
+		      "frequency_penalty 2.5 must be rejected: " + msg);
+		p.frequency_penalty = -2.01f;
+		CHECK(verdict(p, msg) == -EINVAL, "frequency_penalty -2.01 must be rejected");
+		p.frequency_penalty = std::nanf("");
+		CHECK(verdict(p, msg) == -EINVAL, "NaN frequency_penalty must be rejected");
+		p.frequency_penalty = kInf;
+		CHECK(verdict(p, msg) == -EINVAL, "inf frequency_penalty must be rejected");
+	}
+	{
+		SamplingPenalties p;
+		p.presence_penalty = -2.5f;
+		CHECK(verdict(p, msg) == -EINVAL && msg.find("presence_penalty") != std::string::npos,
+		      "presence_penalty -2.5 must be rejected: " + msg);
+		p.presence_penalty = 2.0001f;
+		CHECK(verdict(p, msg) == -EINVAL, "presence_penalty 2.0001 must be rejected");
+		p.presence_penalty = -kInf;
+		CHECK(verdict(p, msg) == -EINVAL, "-inf presence_penalty must be rejected");
+	}
+	{
+		SamplingPenalties p;
+		p.logit_bias = {{5, 100.5f}};
+		CHECK(verdict(p, msg) == -EINVAL && msg.find("logit_bias") != std::string::npos,
+		      "|bias| > 100 must be rejected: " + msg);
+		p.logit_bias = {{5, std::nanf("")}};
+		CHECK(verdict(p, msg) == -EINVAL, "NaN bias must be rejected");
+		p.logit_bias = {{-1, 1.0f}};
+		CHECK(verdict(p, msg) == -EINVAL && msg.find("logit_bias") != std::string::npos,
+		      "negative token id must be rejected: " + msg);
+		p.logit_bias = {{static_cast<int32_t>(V), 1.0f}};
+		CHECK(verdict(p, msg) == -EINVAL, "token id == vocab_size must be rejected");
+		p.logit_bias.clear();
+		for (int32_t i = 0; i < 257; i++)
+			p.logit_bias.emplace_back(i, 1.0f);
+		CHECK(verdict(p, msg) == -EINVAL && msg.find("256") != std::string::npos,
+		      "257 logit_bias entries must be rejected: " + msg);
+	}
+	/* top_logprobs is capped at 20 and only valid while logprobs are on. */
+	{
+		auto lp_verdict = [&](bool include, uint32_t top, std::string &m) {
+			m.clear();
+			return validate_logprobs_request(include, top, &m);
+		};
+		CHECK(lp_verdict(false, 0u, msg) == 0 && lp_verdict(true, 0u, msg) == 0 && lp_verdict(true, 20u, msg) == 0,
+		      "logprobs off, on, and on with top_logprobs == 20 are valid: " + msg);
+		CHECK(lp_verdict(true, 21u, msg) == -EINVAL && msg.find("top_logprobs") != std::string::npos,
+		      "top_logprobs 21 must be rejected: " + msg);
+		CHECK(lp_verdict(false, 1u, msg) == -EINVAL && msg.find("logprobs") != std::string::npos,
+		      "top_logprobs without logprobs must be rejected: " + msg);
+		CHECK(lp_verdict(false, 21u, msg) == -EINVAL, "top_logprobs 21 without logprobs must be rejected");
+	}
+	std::printf("[PASS] sampling_validation_unit (caps, boundaries, NaN/inf, ids)\n");
+}
+
+void test_sampling_logprob_unit()
+{
+	/* 1. Exact log-softmax of the chosen token and the sorted top-k against a double reference. */
+	{
+		const uint32_t V = 300u;
+		std::mt19937 rng(12345u);
+		std::uniform_real_distribution<float> dist(-8.0f, 8.0f);
+		std::vector<float> lg(V);
+		for (float &v : lg)
+			v = dist(rng);
+		const std::vector<double> ref = ref_log_softmax(lg);
+		const TokenLogprob lp         = compute_token_logprob(lg.data(), V, 17, 5u);
+		CHECK(lp.token_id == 17, "token id echoed");
+		CHECK(std::fabs(static_cast<double>(lp.logprob) - ref[17]) < 1e-5, "chosen logprob matches log_softmax");
+		CHECK(lp.top.size() == 5u, "top_k entries returned: " + std::to_string(lp.top.size()));
+
+		std::vector<int32_t> order(V);
+		for (uint32_t i = 0; i < V; i++)
+			order[i] = static_cast<int32_t>(i);
+		std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+			return lg[static_cast<size_t>(a)] != lg[static_cast<size_t>(b)]
+				       ? lg[static_cast<size_t>(a)] > lg[static_cast<size_t>(b)]
+				       : a < b;
+		});
+		for (size_t k = 0; k < lp.top.size(); k++) {
+			CHECK(lp.top[k].first == order[k], "top[" + std::to_string(k) + "] is the k-th most likely token");
+			CHECK(std::fabs(static_cast<double>(lp.top[k].second) - ref[static_cast<size_t>(order[k])]) < 1e-5,
+			      "top logprob matches log_softmax");
+			if (k > 0u)
+				CHECK(lp.top[k].second <= lp.top[k - 1u].second, "top is sorted descending");
+		}
+	}
+	/* 2. top_k == 0 keeps only the chosen token; top_k beyond the vocabulary returns every finite token. */
+	{
+		std::vector<float> lg = {0.5f, 1.5f, -0.5f, 2.5f};
+		const std::vector<double> ref = ref_log_softmax(lg);
+		TokenLogprob none = compute_token_logprob(lg.data(), 4u, 1, 0u);
+		CHECK(none.top.empty() && std::fabs(static_cast<double>(none.logprob) - ref[1]) < 1e-6,
+		      "top_k 0 returns no alternatives but the chosen logprob");
+		TokenLogprob all = compute_token_logprob(lg.data(), 4u, 3, 99u);
+		CHECK(all.top.size() == 4u && all.top[0].first == 3 && all.top[3].first == 2, "top_k > vocab returns all");
+		double mass = 0.0;
+		for (const auto &t : all.top)
+			mass += std::exp(static_cast<double>(t.second));
+		CHECK(std::fabs(mass - 1.0) < 1e-6, "probabilities of the full top list sum to 1");
+	}
+	/* 3. Masked (-inf) and NaN entries take no part in the normalizer or the top list. */
+	{
+		std::vector<float> lg(10, -kInf);
+		lg[2] = 1.0f;
+		lg[5] = 3.0f;
+		lg[7] = 2.0f;
+		const std::vector<double> ref = ref_log_softmax(lg);
+		TokenLogprob lp = compute_token_logprob(lg.data(), 10u, 5, 6u);
+		CHECK(lp.top.size() == 3u, "only the three finite tokens are listed: " + std::to_string(lp.top.size()));
+		CHECK(lp.top[0].first == 5 && lp.top[1].first == 7 && lp.top[2].first == 2, "finite tokens in order");
+		CHECK(std::fabs(static_cast<double>(lp.logprob) - ref[5]) < 1e-6, "chosen logprob normalizes over finite logits");
+		TokenLogprob masked = compute_token_logprob(lg.data(), 10u, 0, 3u);
+		CHECK(masked.logprob == -kInf, "a masked chosen token has logprob -inf, not NaN");
+
+		std::vector<float> nanrow = {0.0f, std::nanf(""), 1.0f};
+		TokenLogprob n = compute_token_logprob(nanrow.data(), 3u, 2, 3u);
+		CHECK(n.top.size() == 2u && n.top[0].first == 2 && n.top[1].first == 0, "NaN entries are skipped");
+		CHECK(compute_token_logprob(nanrow.data(), 3u, 1, 1u).logprob == -kInf, "NaN chosen logit -> -inf");
+	}
+	/* 4. Large logits stay numerically stable (max-subtracted), ties list the lower id first. */
+	{
+		std::vector<float> lg = {1000.0f, 1001.0f, -kInf};
+		TokenLogprob lp = compute_token_logprob(lg.data(), 3u, 1, 2u);
+		CHECK(std::fabs(static_cast<double>(lp.logprob) + std::log1p(std::exp(-1.0))) < 1e-6,
+		      "no overflow at logit 1000");
+		std::vector<float> ties(4, 0.0f);
+		TokenLogprob t = compute_token_logprob(ties.data(), 4u, 3, 2u);
+		CHECK(t.top.size() == 2u && t.top[0].first == 0 && t.top[1].first == 1, "ties: lower id first");
+		CHECK(std::fabs(static_cast<double>(t.logprob) + std::log(4.0)) < 1e-6, "uniform row -> -log(V)");
+	}
+	std::printf("[PASS] sampling_logprob_unit (exact log_softmax, sorted top-k, masked/NaN entries, stability)\n");
+}
+
+/* Everything a request produced through the batched API, in callback order. */
+struct RunCapture {
+	RunStats                                     stats;
+	std::vector<std::pair<int32_t, std::string>> pieces;
+	std::vector<TokenLogprob>                    lps;
+	std::vector<int32_t>                         lp_tokens; /* token id of every logprob call */
+	std::string                                  text;
+	std::vector<int>                             order;     /* 1 = logprob call, 0 = text call */
+	bool                                         done = false;
+	int                                          rc   = -1;
+	std::string                                  err;
+};
+
+bool submit_captured(DualGpuEngine &eng, GenerateRequest req, RunCapture &cap)
+{
+	BatchSubmitItem item{};
+	item.req      = std::move(req);
+	item.on_token = [&cap](int32_t id, const std::string &piece) {
+		cap.pieces.emplace_back(id, piece);
+		cap.text += piece;
+		cap.order.push_back(0);
+	};
+	item.on_logprob = [&cap](int32_t id, const TokenLogprob &lp) {
+		cap.lp_tokens.push_back(id);
+		cap.lps.push_back(lp);
+		cap.order.push_back(1);
+	};
+	item.on_done = [&cap](int rc, const RunStats &st, const std::string &e) {
+		cap.rc    = rc;
+		cap.stats = st;
+		cap.err   = e;
+		cap.done  = true;
+	};
+	return eng.submit_batch_request(std::move(item)) == 0;
+}
+
+bool drive_captured(DualGpuEngine &eng, std::initializer_list<RunCapture *> caps)
+{
+	std::string serr;
+	for (int guard = 0; guard < 200000; guard++) {
+		bool all_done = true;
+		for (const RunCapture *c : caps)
+			all_done = all_done && c->done;
+		if (all_done)
+			return true;
+		(void)eng.step_batch(&serr);
+	}
+	return false;
+}
+
+bool run_captured(DualGpuEngine &eng, GenerateRequest req, RunCapture &cap)
+{
+	return submit_captured(eng, std::move(req), cap) && drive_captured(eng, {&cap}) && cap.rc == 0;
+}
+
+/* Forces a scripted token at every step and records the logits row exactly as the engine hands it over. */
+struct ForcedSpyConstraint final : TokenConstraint {
+	std::vector<int32_t>            script;
+	std::vector<std::vector<float>> rows;
+	size_t                          step = 0u;
+
+	void mask_logits(float *logits, uint32_t vocab_size) override
+	{
+		rows.emplace_back(logits, logits + vocab_size);
+		const int32_t want = script[std::min(step, script.size() - 1u)];
+		for (uint32_t i = 0u; i < vocab_size; i++) {
+			if (static_cast<int32_t>(i) != want)
+				logits[i] = -kInf;
+		}
+	}
+	bool accept_token(int32_t) override
+	{
+		step++;
+		return true;
+	}
+	void save_checkpoint() override {}
+	void restore_checkpoint() override {}
+};
+
+EngineOptions sampling_engine_opts(const fs::path &dir, ExecMode mode)
+{
+	EngineOptions o;
+	o.model_path         = dir.string();
+	o.mode               = mode;
+	o.context_len        = 128u;
+	o.prefill_chunk      = 8u;
+	o.max_batch_size     = 2u;
+	o.temperature        = 0.0f;
+	o.dump_logits        = true;
+	o.prefix_cache_slots = 0u;
+	return o;
+}
+
+/* Tokens of a decode must differ from `ref` only through the request's own sampling controls. */
+void test_sampling_engine_parity(const fs::path &q35_dir, bool cpu_only)
+{
+	DualGpuEngine eng;
+	std::string   err;
+	CHECK(eng.init(sampling_engine_opts(q35_dir, ExecMode::SingleCpu), &err) == 0, err.c_str());
+	const uint32_t V = eng.config().vocab_size;
+
+	GenerateRequest base;
+	base.prompt_ids = {1, 2, 3, 4};
+	base.max_tokens = 6u;
+	RunCapture b0;
+	CHECK(run_captured(eng, base, b0), "baseline run: " + b0.err);
+	CHECK(b0.stats.generated_ids.size() >= 2u, "baseline must generate at least two tokens");
+	CHECK(b0.lps.empty() && b0.order == std::vector<int>(b0.pieces.size(), 0),
+	      "without include_logprobs the logprob callback is never called");
+
+	/* 1. logit_bias +100 forces every sampled token: the first one (prefill logits) and every decode step. */
+	{
+		GenerateRequest r = base;
+		r.logit_bias      = {{5, 100.0f}};
+		RunCapture c;
+		CHECK(run_captured(eng, r, c), "forced-bias run: " + c.err);
+		CHECK(c.stats.generated_ids == std::vector<int32_t>(6u, 5), "logit_bias +100 must force every token to id 5");
+		CHECK(c.text == "ffffff", "forced text: " + c.text);
+	}
+	/* 2. -100 on the baseline's first token bans it for the whole decode. */
+	{
+		const int32_t banned = b0.stats.generated_ids[0];
+		GenerateRequest r    = base;
+		r.logit_bias         = {{banned, -100.0f}};
+		RunCapture c;
+		CHECK(run_captured(eng, r, c), "banned-token run: " + c.err);
+		for (int32_t t : c.stats.generated_ids)
+			CHECK(t != banned, "banned token " + std::to_string(banned) + " must never be sampled");
+	}
+	/* 3. Two concurrent slots keep their own bias, counts and logprob stream. */
+	{
+		GenerateRequest ra = base, rb = base;
+		ra.logit_bias        = {{5, 100.0f}};
+		ra.include_logprobs  = true;
+		ra.top_logprobs      = 1u;
+		rb.logit_bias        = {{9, 100.0f}};
+		rb.frequency_penalty = 0.5f;
+		RunCapture ca, cb;
+		CHECK(submit_captured(eng, ra, ca) && submit_captured(eng, rb, cb), "submit two requests");
+		CHECK(drive_captured(eng, {&ca, &cb}) && ca.rc == 0 && cb.rc == 0, "both requests finish");
+		CHECK(ca.stats.generated_ids == std::vector<int32_t>(6u, 5), "slot A: every token is the +100 token");
+		CHECK(cb.stats.generated_ids == std::vector<int32_t>(6u, 9), "slot B: its own +100 token beats its small frequency penalty");
+		CHECK(ca.lps.size() == 6u && cb.lps.empty(), "only the request that asked for logprobs receives them");
+	}
+	/* 4. Exact penalty arithmetic on the row the grammar mask sees (prefill token + every decode token). */
+	{
+		const std::vector<int32_t> script = {3, 3, 7, 3, 7, 7, 9, 3};
+		GenerateRequest r                 = base;
+		r.max_tokens                      = static_cast<uint32_t>(script.size());
+
+		auto raw_spy    = std::make_shared<ForcedSpyConstraint>();
+		raw_spy->script = script;
+		GenerateRequest rr = r;
+		rr.constraint      = raw_spy;
+		RunCapture craw;
+		CHECK(run_captured(eng, rr, craw), "raw spy run: " + craw.err);
+		CHECK(craw.stats.generated_ids == script && raw_spy->rows.size() == script.size(), "raw spy forces the script");
+
+		const float freq = 0.75f, pres = 0.5f;
+		const std::unordered_map<int32_t, float> bias = {{3, 3.0f}, {20, -1.5f}, {41, 100.0f}};
+		auto pen_spy    = std::make_shared<ForcedSpyConstraint>();
+		pen_spy->script = script;
+		GenerateRequest rp   = r;
+		rp.constraint        = pen_spy;
+		rp.frequency_penalty = freq;
+		rp.presence_penalty  = pres;
+		rp.logit_bias        = {{3, 3.0f}, {20, -1.5f}, {41, 100.0f}};
+		rp.include_logprobs  = true;
+		rp.top_logprobs      = 3u;
+		RunCapture cpen;
+		CHECK(run_captured(eng, rp, cpen), "penalized spy run: " + cpen.err);
+		CHECK(cpen.stats.generated_ids == script,
+		      "the grammar mask must win over a +100 bias on a forbidden token");
+		CHECK(pen_spy->rows.size() == script.size(), "one masked row per sampled token");
+
+		std::unordered_map<int32_t, int> counts;
+		for (size_t k = 0; k < script.size(); k++) {
+			for (uint32_t id = 0u; id < V; id++) {
+				float want = raw_spy->rows[k][id];
+				if (auto it = counts.find(static_cast<int32_t>(id)); it != counts.end())
+					want -= freq * static_cast<float>(it->second) + pres;
+				if (auto bt = bias.find(static_cast<int32_t>(id)); bt != bias.end())
+					want += bt->second;
+				CHECK(std::fabs(pen_spy->rows[k][id] - want) < 1e-5f,
+				      "step " + std::to_string(k) + " id " + std::to_string(id) + ": got " +
+					      std::to_string(pen_spy->rows[k][id]) + " want " + std::to_string(want));
+			}
+			counts[script[k]]++;
+		}
+		/* Logprobs are computed after the mask: a single legal token has probability 1. */
+		CHECK(cpen.lps.size() == script.size(), "one logprob per sampled token");
+		for (size_t k = 0; k < script.size(); k++) {
+			CHECK(cpen.lps[k].token_id == script[k] && std::fabs(cpen.lps[k].logprob) < 1e-6f,
+			      "masked single-token row has logprob 0 at step " + std::to_string(k));
+			CHECK(cpen.lps[k].top.size() == 1u && cpen.lps[k].top[0].first == script[k],
+			      "grammar-forbidden tokens never appear in top_logprobs");
+		}
+	}
+	/* 5. Logprobs are the log-softmax of the sampled row; strictly before the text of their token. */
+	{
+		GenerateRequest r = base;
+		r.max_tokens      = 1u;
+		r.include_logprobs = true;
+		r.top_logprobs     = 3u;
+		RunCapture c;
+		CHECK(run_captured(eng, r, c), "first-token logprob run: " + c.err);
+		CHECK(c.lps.size() == 1u && c.stats.last_logits.size() == V, "one logprob for the prefill token");
+		const int32_t tok               = c.stats.generated_ids[0];
+		const std::vector<double> ref   = ref_log_softmax(c.stats.last_logits);
+		CHECK(c.lps[0].token_id == tok && std::fabs(static_cast<double>(c.lps[0].logprob) - ref[static_cast<size_t>(tok)]) < 1e-5,
+		      "prefill-token logprob equals log_softmax(last_logits)");
+		CHECK(c.lps[0].top.size() == 3u && c.lps[0].top[0].first == tok, "greedy token is the top-1 entry");
+		for (const auto &t : c.lps[0].top)
+			CHECK(std::fabs(static_cast<double>(t.second) - ref[static_cast<size_t>(t.first)]) < 1e-5, "top entry logprob");
+		CHECK(c.order.size() >= 2u && c.order[0] == 1 && c.order[1] == 0, "logprob call precedes its text call");
+	}
+	/* 6. Under penalties the reported logprob belongs to the penalized row of the final decode step. */
+	{
+		GenerateRequest r  = base;
+		r.max_tokens       = 5u;
+		r.frequency_penalty = 1.0f;
+		r.presence_penalty  = 0.5f;
+		r.include_logprobs  = true;
+		r.top_logprobs      = 2u;
+		RunCapture c;
+		CHECK(run_captured(eng, r, c), "penalized logprob run: " + c.err);
+		const auto &gen = c.stats.generated_ids;
+		const int32_t last = gen.back();
+		CHECK(!eng.tokenizer().is_eos(last) && c.lps.size() == gen.size(),
+		      "choose a prompt whose decode does not end on EOS");
+		std::vector<float> adj = c.stats.last_logits;
+		CHECK(adj.size() == V, "last_logits dumped");
+		std::unordered_map<int32_t, int> counts;
+		for (size_t i = 0; i + 1u < gen.size(); i++)
+			counts[gen[i]]++;
+		for (const auto &kv : counts)
+			adj[static_cast<size_t>(kv.first)] -= 1.0f * static_cast<float>(kv.second) + 0.5f;
+		const std::vector<double> ref = ref_log_softmax(adj);
+		CHECK(std::fabs(static_cast<double>(c.lps.back().logprob) - ref[static_cast<size_t>(last)]) < 1e-5,
+		      "logprob equals log_softmax of the penalized last row");
+		for (size_t i = 0; i < gen.size(); i++)
+			CHECK(c.order[2u * i] == 1 && c.order[2u * i + 1u] == 0, "logprob call precedes text call for every token");
+	}
+
+	if (!cpu_only) {
+		DualGpuEngine meng;
+		CHECK(meng.init(sampling_engine_opts(q35_dir, ExecMode::SingleMetal), &err) == 0, err.c_str());
+		GenerateRequest r  = base;
+		r.logit_bias       = {{5, 100.0f}};
+		r.include_logprobs = true;
+		r.top_logprobs     = 2u;
+		RunCapture c;
+		CHECK(run_captured(meng, r, c), "metal forced-bias run: " + c.err);
+		CHECK(c.stats.generated_ids == std::vector<int32_t>(6u, 5) && c.lps.size() == 6u,
+		      "Metal: bias forces every token and every token reports a logprob");
+		CHECK(std::fabs(static_cast<double>(c.lps.back().logprob)) < 1.0 && c.lps.back().top[0].first == 5,
+		      "Metal: the forced token is the top-1 entry");
+		meng.shutdown();
+	}
+	eng.shutdown();
+	std::printf("[PASS] sampling_engine_parity (%s): bias forces/bans, per-slot isolation, exact penalty rows, logprob reference\n",
+		    cpu_only ? "cpu" : "cpu+metal");
+}
+
+/* A stop sequence swallows tokens: only tokens that contribute visible text report a logprob. */
+void test_sampling_logprobs_with_stop_sequences(const fs::path &json_dir)
+{
+	auto piece_id = [](const std::string &piece) {
+		const auto &p = json_vocab_pieces();
+		for (size_t i = 0; i < p.size(); i++) {
+			if (p[i] == piece)
+				return static_cast<int32_t>(i);
+		}
+		return static_cast<int32_t>(-1);
+	};
+	DualGpuEngine eng;
+	std::string   err;
+	CHECK(eng.init(sampling_engine_opts(json_dir, ExecMode::SingleCpu), &err) == 0, err.c_str());
+
+	struct Case {
+		const char              *name;
+		std::vector<std::string> script;
+		std::string              stop;
+		std::string              want_text;
+		std::vector<std::string> want_lp;
+	};
+	const std::vector<Case> cases = {
+		{"stop after three visible tokens", {"a", "b", "c", "d", "e", "f", "g"}, "de", "abc", {"a", "b", "c"}},
+		{"no stop sequence", {"a", "b", "c", "d", "e"}, "", "abcde", {"a", "b", "c", "d", "e"}},
+		{"stop inside one multi-character token", {"true"}, "ue", "tr", {"true"}},
+		{"a held partial stop is released with its tokens", {"a", "b", "d", "c"}, "de", "abdc", {"a", "b", "d", "c"}},
+		{"held tail is released at max_tokens", {"a", "b", "d"}, "de", "abd", {"a", "b", "d"}},
+	};
+	for (const Case &cs : cases) {
+		GenerateRequest r;
+		r.prompt_ids       = {1, 2, 3};
+		r.max_tokens       = static_cast<uint32_t>(cs.script.size());
+		r.include_logprobs = true;
+		r.top_logprobs     = 1u;
+		if (!cs.stop.empty())
+			r.stop_strings = {cs.stop};
+		auto spy = std::make_shared<ForcedSpyConstraint>();
+		for (const std::string &p : cs.script) {
+			CHECK(piece_id(p) >= 0, "script piece must exist in the test vocabulary");
+			spy->script.push_back(piece_id(p));
+		}
+		r.constraint = spy;
+		RunCapture c;
+		CHECK(run_captured(eng, r, c), std::string(cs.name) + ": " + c.err);
+		CHECK(c.text == cs.want_text, std::string(cs.name) + ": text '" + c.text + "'");
+		CHECK(c.lp_tokens.size() == cs.want_lp.size(),
+		      std::string(cs.name) + ": logprob count " + std::to_string(c.lp_tokens.size()));
+		for (size_t i = 0; i < cs.want_lp.size(); i++)
+			CHECK(c.lp_tokens[i] == piece_id(cs.want_lp[i]), std::string(cs.name) + ": logprob token order");
+		/* Every logprob call is delivered before the text call that completes its token. */
+		size_t lps_seen = 0u, text_bytes = 0u;
+		for (size_t i = 0; i < c.order.size(); i++) {
+			if (c.order[i] == 1) {
+				lps_seen++;
+				continue;
+			}
+			text_bytes += c.pieces[i - lps_seen].second.size();
+			size_t fully_visible = 0u, cum = 0u;
+			for (const std::string &p : cs.script) {
+				cum += p.size();
+				if (cum > text_bytes)
+					break;
+				fully_visible++;
+			}
+			CHECK(lps_seen >= std::min(fully_visible, cs.want_lp.size()),
+			      std::string(cs.name) + ": text delivered before the logprob of a token it completes");
+		}
+	}
+	eng.shutdown();
+	std::printf("[PASS] sampling_logprobs_with_stop_sequences (swallowed, straddling, held and flushed tokens)\n");
+}
+
+/* Penalties and logprobs decode exactly through the standard path in every ExecMode. */
+void test_sampling_exact_in_every_mode(const fs::path &tmp_root, const fs::path &q35_dir)
+{
+	std::string err;
+
+	GenerateRequest pen;
+	pen.prompt_ids         = {1, 2, 3, 4, 5, 6};
+	pen.max_tokens         = 14u;
+	pen.frequency_penalty  = 1.0f;
+	pen.presence_penalty   = 0.5f;
+	pen.logit_bias         = {{9, 0.25f}};
+
+	/* Reference: single-CPU decode of the penalized request. */
+	RunCapture ref;
+	{
+		DualGpuEngine eng;
+		CHECK(eng.init(sampling_engine_opts(q35_dir, ExecMode::SingleCpu), &err) == 0, err.c_str());
+		CHECK(run_captured(eng, pen, ref), "reference run: " + ref.err);
+		CHECK(ref.stats.generated_ids.size() >= 4u, "reference decode produces several tokens");
+		RunCapture plain;
+		GenerateRequest p0 = pen;
+		p0.frequency_penalty = 0.0f;
+		p0.presence_penalty  = 0.0f;
+		p0.logit_bias.clear();
+		CHECK(run_captured(eng, p0, plain), "plain reference run: " + plain.err);
+		CHECK(plain.stats.generated_ids != ref.stats.generated_ids,
+		      "the penalties must actually change this decode (otherwise the check proves nothing)");
+		eng.shutdown();
+	}
+
+	/* LayerSplit across two CPU backends. */
+	{
+		EngineOptions o = sampling_engine_opts(q35_dir, ExecMode::LayerSplit);
+		o.split_layer   = 1u;
+		o.first_gpu     = GpuChoice::Cpu;
+		o.second_gpu    = GpuChoice::Cpu;
+		o.wire_f32      = true;
+		DualGpuEngine eng;
+		CHECK(eng.init(o, &err) == 0, err.c_str());
+		RunCapture c;
+		CHECK(run_captured(eng, pen, c), "layer-split run: " + c.err);
+		CHECK(c.stats.generated_ids == ref.stats.generated_ids, "layer-split penalized tokens equal single-CPU");
+		eng.shutdown();
+	}
+
+	/* Native-MTP speculative engine: requests that use penalties / bias / logprobs never take the solo speculative path. */
+	{
+		fs::path mtp_dir = tmp_root / "q35_mtp_sampling";
+		create_tiny_qwen35_mtp_dir(mtp_dir);
+		const EngineOptions mopts = constrained_mtp_options(mtp_dir);
+
+		GenerateRequest base;
+		base.prompt_ids = {1, 2, 3, 4, 5, 6};
+		base.max_tokens = 14u;
+
+		EngineOptions sopts = mopts;
+		sopts.mode          = ExecMode::SingleCpu;
+		sopts.dump_logits   = true;
+		RunCapture sref_pen, sref_lp, sref_bias;
+		GenerateRequest rpen = base, rlp = base, rbias = base;
+		rpen.frequency_penalty = 1.0f;
+		rlp.include_logprobs   = true;
+		rlp.top_logprobs       = 2u;
+		rbias.logit_bias       = {{7, 1.0f}};
+		{
+			DualGpuEngine eng;
+			CHECK(eng.init(sopts, &err) == 0, err.c_str());
+			CHECK(run_captured(eng, rpen, sref_pen) && run_captured(eng, rlp, sref_lp) &&
+				      run_captured(eng, rbias, sref_bias),
+			      "single-CPU MTP-model references");
+			eng.shutdown();
+		}
+
+		DualGpuEngine eng;
+		CHECK(eng.init(mopts, &err) == 0, err.c_str());
+		RunCapture plain;
+		CHECK(run_captured(eng, base, plain), "plain speculative run: " + plain.err);
+		CHECK(plain.stats.spec_drafted > 0u, "a plain request speculates (so the checks below are meaningful)");
+
+		RunCapture c_pen, c_lp, c_bias;
+		CHECK(run_captured(eng, rpen, c_pen) && run_captured(eng, rlp, c_lp) && run_captured(eng, rbias, c_bias),
+		      "speculative engine requests");
+		CHECK(c_pen.stats.spec_drafted == 0u && c_lp.stats.spec_drafted == 0u && c_bias.stats.spec_drafted == 0u,
+		      "penalty / logprob / bias requests decode through the standard batched path");
+		CHECK(c_pen.stats.generated_ids == sref_pen.stats.generated_ids, "penalized tokens equal single-CPU");
+		CHECK(c_bias.stats.generated_ids == sref_bias.stats.generated_ids, "biased tokens equal single-CPU");
+		CHECK(c_lp.stats.generated_ids == sref_lp.stats.generated_ids && c_lp.lps.size() == c_lp.stats.generated_ids.size(),
+		      "logprob request: same tokens, one logprob each");
+		for (size_t i = 0; i < c_lp.lps.size(); i++)
+			CHECK(std::fabs(c_lp.lps[i].logprob - sref_lp.lps[i].logprob) < 1e-4f,
+			      "speculative-engine logprob equals single-CPU at token " + std::to_string(i));
+		/* The engine keeps speculating for plain requests afterwards. */
+		RunCapture again;
+		CHECK(run_captured(eng, base, again) && again.stats.spec_drafted > 0u &&
+			      again.stats.generated_ids == plain.stats.generated_ids,
+		      "plain requests still speculate after sampling-control requests");
+		eng.shutdown();
+	}
+	std::printf("[PASS] sampling_exact_in_every_mode (layer-split == single-CPU; MTP engine routes penalties/bias/logprobs to standard decode)\n");
+}
+
+/* Out-of-range sampling controls are refused at admission for every caller of the batch API, not only over HTTP. */
+void test_sampling_engine_admission(const fs::path &q35_dir)
+{
+	DualGpuEngine eng;
+	std::string   err;
+	CHECK(eng.init(sampling_engine_opts(q35_dir, ExecMode::SingleCpu), &err) == 0, err.c_str());
+	const int32_t V = static_cast<int32_t>(eng.config().vocab_size);
+
+	GenerateRequest base;
+	base.prompt_ids = {1, 2, 3};
+	base.max_tokens = 3u;
+
+	struct Case {
+		std::string     name;
+		std::string     field;
+		GenerateRequest req;
+	};
+	std::vector<Case> bad;
+	auto add = [&](const char *name, const char *field, auto mutate) {
+		GenerateRequest r = base;
+		mutate(r);
+		bad.push_back({name, field, std::move(r)});
+	};
+	add("frequency_penalty above 2", "frequency_penalty", [](GenerateRequest &r) { r.frequency_penalty = 2.5f; });
+	add("presence_penalty below -2", "presence_penalty", [](GenerateRequest &r) { r.presence_penalty = -2.5f; });
+	add("NaN frequency_penalty", "frequency_penalty", [](GenerateRequest &r) { r.frequency_penalty = std::nanf(""); });
+	add("bias above 100", "logit_bias", [](GenerateRequest &r) { r.logit_bias = {{3, 101.0f}}; });
+	add("bias token outside the vocabulary", "logit_bias", [V](GenerateRequest &r) { r.logit_bias = {{V, 1.0f}}; });
+	add("257 bias entries", "logit_bias", [](GenerateRequest &r) {
+		for (int32_t i = 0; i < 257; i++)
+			r.logit_bias.emplace_back(i % 40, 1.0f);
+	});
+	add("top_logprobs above 20", "top_logprobs", [](GenerateRequest &r) {
+		r.include_logprobs = true;
+		r.top_logprobs     = 21u;
+	});
+	add("top_logprobs without logprobs", "top_logprobs", [](GenerateRequest &r) { r.top_logprobs = 2u; });
+
+	for (const Case &c : bad) {
+		RunCapture cap;
+		CHECK(submit_captured(eng, c.req, cap) && drive_captured(eng, {&cap}), c.name + ": request must complete");
+		CHECK(cap.rc == -EINVAL, c.name + ": must be refused with -EINVAL, rc=" + std::to_string(cap.rc));
+		CHECK(cap.err.find(c.field) != std::string::npos, c.name + ": the message must name '" + c.field + "': " + cap.err);
+		CHECK(cap.pieces.empty() && cap.lps.empty() && cap.stats.generated_ids.empty(),
+		      c.name + ": a refused request generates nothing");
+	}
+
+	/* The boundary values themselves are accepted, and refusals do not wedge the engine. */
+	GenerateRequest ok   = base;
+	ok.frequency_penalty = 2.0f;
+	ok.presence_penalty  = -2.0f;
+	for (int32_t i = 0; i < 256; i++)
+		ok.logit_bias.emplace_back(i % 40, (i & 1) ? 100.0f : -100.0f);
+	ok.include_logprobs = true;
+	ok.top_logprobs     = 20u;
+	RunCapture cok;
+	CHECK(run_captured(eng, ok, cok), "boundary-valid sampling controls must run: " + cok.err);
+	CHECK(!cok.stats.generated_ids.empty() && cok.lps.size() == cok.stats.generated_ids.size(),
+	      "boundary-valid request reports one logprob per token");
+	for (const TokenLogprob &lp : cok.lps)
+		CHECK(lp.top.size() == 20u, "top_logprobs == 20 returns 20 alternatives");
+	RunCapture plain;
+	CHECK(run_captured(eng, base, plain) && !plain.stats.generated_ids.empty(), "engine still serves plain requests");
+	eng.shutdown();
+	std::printf("[PASS] sampling_engine_admission (caps enforced for every batch-API caller, boundaries accepted)\n");
+}
+
+/* Penalty counts, logit_bias and the logprob stream survive KV preemption: a preempted request equals a solo one. */
+void test_sampling_survives_preemption(const fs::path &q35_dir)
+{
+	constexpr uint32_t kReqs = 4u, kGen = 28u;
+
+	EngineOptions solo_o     = sampling_engine_opts(q35_dir, ExecMode::SingleCpu);
+	solo_o.dump_logits       = false;
+	solo_o.prefill_chunk     = 32u;
+	solo_o.max_batch_size    = 1u;
+	EngineOptions tight_o    = solo_o;
+	tight_o.max_batch_size   = kReqs;
+	tight_o.kv_pool_tokens   = 96u; /* 6 blocks across 4 slots: concurrent decodes must preempt each other */
+
+	std::string err;
+	std::vector<GenerateRequest> reqs(kReqs);
+	std::vector<RunCapture>      ref(kReqs);
+	{
+		DualGpuEngine eng;
+		CHECK(eng.init(solo_o, &err) == 0, err.c_str());
+		int32_t eos = -1;
+		for (uint32_t id = 0u; id < eng.config().vocab_size && eos < 0; id++) {
+			if (eng.tokenizer().is_eos(static_cast<int32_t>(id)))
+				eos = static_cast<int32_t>(id);
+		}
+		CHECK(eos >= 0, "tiny model has an EOS token");
+		for (uint32_t r = 0u; r < kReqs; r++) {
+			GenerateRequest &q = reqs[r];
+			q.prompt_ids.resize(24u);
+			for (uint32_t i = 0u; i < 24u; i++)
+				q.prompt_ids[i] = static_cast<int32_t>((i * 7u + r * 11u + 1u) % 40u);
+			q.max_tokens        = kGen;
+			q.frequency_penalty = 0.6f;
+			q.presence_penalty  = 0.3f;
+			/* EOS is banned so every request runs to max_tokens and the pool is genuinely oversubscribed. */
+			q.logit_bias        = {{eos, -100.0f}, {static_cast<int32_t>(3u + r), 0.4f}};
+			q.include_logprobs  = true;
+			q.top_logprobs      = 2u;
+			CHECK(run_captured(eng, q, ref[r]), "solo reference " + std::to_string(r) + ": " + ref[r].err);
+			CHECK(ref[r].stats.generated_ids.size() == kGen && ref[r].lps.size() == kGen,
+			      "reference request generates all tokens, one logprob each");
+		}
+		eng.shutdown();
+	}
+
+	DualGpuEngine eng;
+	CHECK(eng.init(tight_o, &err) == 0, err.c_str());
+	CHECK(eng.kv_pool_stats().pool.total_blocks == 6u, "expected 6 pool blocks for kv_pool_tokens=96");
+	std::vector<RunCapture> got(kReqs);
+	for (uint32_t r = 0u; r < kReqs; r++)
+		CHECK(submit_captured(eng, reqs[r], got[r]), "submit under a tight pool");
+	CHECK(drive_captured(eng, {&got[0], &got[1], &got[2], &got[3]}), "tight-pool batch converges");
+	for (uint32_t r = 0u; r < kReqs; r++) {
+		const std::string tag = "request " + std::to_string(r) + ": ";
+		CHECK(got[r].rc == 0, tag + got[r].err);
+		CHECK(got[r].stats.generated_ids == ref[r].stats.generated_ids,
+		      tag + "penalized tokens after preemption must equal the solo decode");
+		CHECK(got[r].lp_tokens == ref[r].lp_tokens && got[r].lps.size() == ref[r].lps.size(),
+		      tag + "logprob stream keeps its tokens across preemption");
+		for (size_t i = 0; i < got[r].lps.size() && i < ref[r].lps.size(); i++) {
+			CHECK(std::fabs(got[r].lps[i].logprob - ref[r].lps[i].logprob) < 1e-3f,
+			      tag + "logprob drifted at token " + std::to_string(i));
+			CHECK(got[r].lps[i].top.size() == 2u, tag + "top_logprobs width survives preemption");
+		}
+		CHECK(got[r].order == ref[r].order, tag + "logprob/text callback order is unchanged by preemption");
+		CHECK(got[r].text == ref[r].text, tag + "streamed text is unchanged by preemption");
+	}
+	const KvPoolRuntimeStats kvs = eng.kv_pool_stats();
+	CHECK(kvs.preemptions >= 1u, "the tight pool must preempt at least once (otherwise the test proves nothing)");
+	CHECK(kvs.pool.used_blocks == 0u, "all KV blocks are returned after the batch");
+	eng.shutdown();
+	std::printf("[PASS] sampling_survives_preemption: preemptions=%llu, 4/4 penalized + logprob streams equal solo\n",
+		    static_cast<unsigned long long>(kvs.preemptions));
+}
+
+std::string post_path(uint16_t port, const char *path, const std::string &body)
+{
+	return http_request(port,
+			    std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+			    "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
+}
+
+/* Every parsed `data: {...}` event of an SSE response. */
+std::vector<JsonValue> sse_data_chunks(const std::string &raw)
+{
+	std::vector<JsonValue> out;
+	size_t pos = 0u;
+	while ((pos = raw.find("data: {", pos)) != std::string::npos) {
+		const size_t eol  = raw.find('\n', pos);
+		const std::string line = raw.substr(pos + 6u, eol == std::string::npos ? std::string::npos : eol - pos - 6u);
+		JsonValue j;
+		if (json_parse(line, j) == 0)
+			out.push_back(std::move(j));
+		if (eol == std::string::npos)
+			break;
+		pos = eol + 1u;
+	}
+	return out;
+}
+
+/* One OpenAI chat logprobs.content entry: token / logprob / bytes plus a sorted top_logprobs list. */
+bool chat_logprob_entry_ok(const JsonValue &e, size_t want_top)
+{
+	const JsonValue *tok = e.find("token"), *lp = e.find("logprob"), *bytes = e.find("bytes"),
+			*top = e.find("top_logprobs");
+	if (!tok || !tok->is_string() || !lp || !lp->is_number() || !std::isfinite(lp->as_double()) ||
+	    lp->as_double() > 1e-6 || !bytes || !bytes->is_array() || !top || !top->is_array() ||
+	    top->as_array().size() != want_top)
+		return false;
+	double prev = 1e9;
+	for (const JsonValue &t : top->as_array()) {
+		const JsonValue *tt = t.find("token"), *tl = t.find("logprob"), *tb = t.find("bytes");
+		if (!tt || !tt->is_string() || !tl || !tl->is_number() || !std::isfinite(tl->as_double()) ||
+		    tl->as_double() > prev + 1e-12 || !tb || !tb->is_array())
+			return false;
+		prev = tl->as_double();
+	}
+	return true;
+}
+
+/* choices[0].logprobs.content of a chat response or chunk (nullptr when absent). */
+const JsonValue *chat_logprob_content(const JsonValue &j)
+{
+	const JsonValue *ch = first_choice(j);
+	const JsonValue *lp = ch ? ch->find("logprobs") : nullptr;
+	const JsonValue *c  = (lp && lp->is_object()) ? lp->find("content") : nullptr;
+	return (c && c->is_array()) ? c : nullptr;
+}
+
+void test_serve_sampling_http(const fs::path &dir)
+{
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(constrained_server_opts(dir, "q35-sampling"), &err) == 0, err.c_str());
+	CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+	const std::string head =
+		R"({"model":"q35-sampling","messages":[{"role":"user","content":"abc"}],"max_tokens":4,"temperature":0)";
+	auto chat = [&](const std::string &extra) { return post_chat(port, head + extra + "}"); };
+	auto completion = [&](const std::string &extra) {
+		return post_path(port, "/v1/completions",
+				 R"({"model":"q35-sampling","prompt":"abc","max_tokens":4,"temperature":0)" + extra + "}");
+	};
+
+	/* 1. Out-of-range sampling controls are HTTP 400 on both endpoints and name the offending field. */
+	std::string bias257 = R"(,"logit_bias":{)";
+	for (int i = 0; i < 257; i++)
+		bias257 += (i ? "," : "") + std::string("\"") + std::to_string(i) + "\":1";
+	bias257 += "}";
+	struct Bad {
+		const char *extra;
+		const char *needle;
+	};
+	const std::vector<Bad> bad = {
+		{R"(,"frequency_penalty":3.0)", "frequency_penalty"},
+		{R"(,"frequency_penalty":-2.5)", "frequency_penalty"},
+		{R"(,"frequency_penalty":"high")", "frequency_penalty"},
+		{R"(,"presence_penalty":-2.5)", "presence_penalty"},
+		{R"(,"presence_penalty":2.01)", "presence_penalty"},
+		{R"(,"presence_penalty":true)", "presence_penalty"},
+		{R"(,"logprobs":true,"top_logprobs":21)", "top_logprobs"},
+		{R"(,"top_logprobs":5)", "top_logprobs"},
+		{R"(,"logprobs":false,"top_logprobs":2)", "top_logprobs"},
+		{R"(,"logprobs":true,"top_logprobs":-1)", "top_logprobs"},
+		{R"(,"logprobs":true,"top_logprobs":1.5)", "top_logprobs"},
+		{R"(,"logprobs":"yes")", "logprobs"},
+		{R"(,"logprobs":3)", "logprobs"},
+		{R"(,"logit_bias":{"999":1})", "logit_bias"},
+		{R"(,"logit_bias":{"5":101})", "logit_bias"},
+		{R"(,"logit_bias":{"5":-100.5})", "logit_bias"},
+		{R"(,"logit_bias":{"abc":1})", "logit_bias"},
+		{R"(,"logit_bias":{"05":1})", "logit_bias"},
+		{R"(,"logit_bias":{"-1":1})", "logit_bias"},
+		{R"(,"logit_bias":{"5":"x"})", "logit_bias"},
+		{R"(,"logit_bias":[1,2])", "logit_bias"},
+	};
+	for (const Bad &b : bad) {
+		const std::string r = chat(b.extra);
+		CHECK(r.find("400 Bad Request") != std::string::npos && http_body(r).find(b.needle) != std::string::npos,
+		      std::string("chat must reject ") + b.extra + ": " + http_body(r));
+		/* The legacy endpoint shares every cap except the chat-only logprobs spelling. */
+		if (std::strstr(b.extra, "logprobs") == nullptr) {
+			const std::string rc = completion(b.extra);
+			CHECK(rc.find("400 Bad Request") != std::string::npos && http_body(rc).find(b.needle) != std::string::npos,
+			      std::string("completions must reject ") + b.extra + ": " + http_body(rc));
+		}
+	}
+	{
+		const std::string r = chat(bias257);
+		CHECK(r.find("400 Bad Request") != std::string::npos && http_body(r).find("256") != std::string::npos,
+		      "257 logit_bias entries must be rejected: " + http_body(r));
+	}
+	for (const char *extra : {R"(,"logprobs":-1)", R"(,"logprobs":21)", R"(,"logprobs":"yes")", R"(,"logprobs":2.5)",
+				  R"(,"logprobs":true)", R"(,"logprobs":2,"echo":true)"}) {
+		const std::string r = completion(extra);
+		CHECK(r.find("400 Bad Request") != std::string::npos && http_body(r).find("logprobs") != std::string::npos,
+		      std::string("completions must reject ") + extra + ": " + http_body(r));
+	}
+
+	/* 2. The cap boundaries and JSON nulls are accepted. */
+	{
+		const std::string r = chat(R"(,"frequency_penalty":2.0,"presence_penalty":-2.0,"logit_bias":{"5":100,"6":-100},"logprobs":true,"top_logprobs":20)");
+		CHECK(r.find("200 OK") != std::string::npos, "boundary values must be accepted: " + http_body(r));
+		const std::string rn = chat(R"(,"frequency_penalty":null,"presence_penalty":null,"logit_bias":null,"logprobs":null,"top_logprobs":null)");
+		CHECK(rn.find("200 OK") != std::string::npos && http_body(rn).find("\"logprobs\"") == std::string::npos,
+		      "null controls behave as absent: " + http_body(rn));
+		const std::string rp = completion(R"(,"logprobs":20)");
+		CHECK(rp.find("200 OK") != std::string::npos, "completions logprobs 20 is accepted: " + http_body(rp));
+	}
+
+	/* 3. A plain request carries no logprobs field. */
+	{
+		const std::string r = chat("");
+		CHECK(r.find("200 OK") != std::string::npos && http_body(r).find("\"logprobs\"") == std::string::npos,
+		      "no logprobs unless requested");
+	}
+
+	/* 4. Non-streaming chat logprobs. */
+	JsonValue nonstream;
+	{
+		const std::string r = chat(R"(,"logprobs":true,"top_logprobs":3)");
+		CHECK(r.find("200 OK") != std::string::npos, "chat logprobs request: " + http_body(r));
+		nonstream             = parse_resp_json(r);
+		const JsonValue *cont = chat_logprob_content(nonstream);
+		CHECK(cont && !cont->as_array().empty(), "choices[0].logprobs.content must list the sampled tokens: " + http_body(r));
+		const JsonValue *ctok = nonstream.find("usage") ? nonstream.find("usage")->find("completion_tokens") : nullptr;
+		CHECK(ctok && cont->as_array().size() <= static_cast<size_t>(ctok->as_int()) &&
+			      cont->as_array().size() + 1u >= static_cast<size_t>(ctok->as_int()),
+		      "one entry per generated token (the closing EOS aside)");
+		for (const JsonValue &e : cont->as_array()) {
+			CHECK(chat_logprob_entry_ok(e, 3u), "valid logprobs entry: " + json_stringify(e));
+			const JsonValue &top0 = e.find("top_logprobs")->as_array()[0];
+			CHECK(std::fabs(top0.find("logprob")->as_double() - e.find("logprob")->as_double()) < 1e-6,
+			      "greedy decoding samples the top-1 token: " + json_stringify(e));
+		}
+		const JsonValue *rf = first_choice(nonstream)->find("logprobs")->find("refusal");
+		CHECK(rf && rf->is_null(), "refusal is null like OpenAI");
+	}
+	/* 5. Streaming chat logprobs carry the same entries, spread over the delta chunks. */
+	{
+		const std::string raw = chat(R"(,"logprobs":true,"top_logprobs":3,"stream":true)");
+		CHECK(raw.find("data: [DONE]") != std::string::npos, "stream completes");
+		std::vector<const JsonValue *> entries;
+		const std::vector<JsonValue> chunks = sse_data_chunks(raw);
+		for (const JsonValue &c : chunks) {
+			if (const JsonValue *cont = chat_logprob_content(c)) {
+				for (const JsonValue &e : cont->as_array())
+					entries.push_back(&e);
+			}
+		}
+		const JsonValue *want = chat_logprob_content(nonstream);
+		CHECK(entries.size() == want->as_array().size(), "streamed logprob count equals non-streaming: " +
+									 std::to_string(entries.size()) + " vs " +
+									 std::to_string(want->as_array().size()));
+		for (size_t i = 0; i < entries.size(); i++) {
+			CHECK(chat_logprob_entry_ok(*entries[i], 3u), "valid streamed entry");
+			CHECK(entries[i]->find("token")->as_string() == want->as_array()[i].find("token")->as_string() &&
+				      std::fabs(entries[i]->find("logprob")->as_double() -
+						want->as_array()[i].find("logprob")->as_double()) < 1e-6,
+			      "streamed entry " + std::to_string(i) + " equals the non-streaming one");
+		}
+	}
+
+	/* 6. Legacy completions logprobs: tokens / token_logprobs / top_logprobs / text_offset, streaming and not. */
+	std::vector<std::string> legacy_tokens;
+	{
+		const std::string r = completion(R"(,"logprobs":2)");
+		CHECK(r.find("200 OK") != std::string::npos, "completions logprobs request: " + http_body(r));
+		const JsonValue j       = parse_resp_json(r);
+		const JsonValue *ch     = first_choice(j);
+		const JsonValue *lp     = ch ? ch->find("logprobs") : nullptr;
+		const JsonValue *tokens = lp ? lp->find("tokens") : nullptr;
+		const JsonValue *tlp    = lp ? lp->find("token_logprobs") : nullptr;
+		const JsonValue *top    = lp ? lp->find("top_logprobs") : nullptr;
+		const JsonValue *offs   = lp ? lp->find("text_offset") : nullptr;
+		CHECK(tokens && tlp && top && offs && tokens->is_array() && tlp->is_array() && top->is_array() && offs->is_array(),
+		      "legacy logprobs object shape: " + http_body(r));
+		const size_t n = tokens->as_array().size();
+		CHECK(n >= 1u && tlp->as_array().size() == n && top->as_array().size() == n && offs->as_array().size() == n,
+		      "legacy logprobs arrays are parallel");
+		std::string joined;
+		int64_t prev_off = -1;
+		for (size_t i = 0; i < n; i++) {
+			CHECK(tokens->as_array()[i].is_string() && tlp->as_array()[i].is_number() &&
+				      std::isfinite(tlp->as_array()[i].as_double()) && tlp->as_array()[i].as_double() <= 1e-6,
+			      "legacy token / token_logprob entry");
+			CHECK(top->as_array()[i].is_object() && !top->as_array()[i].as_object().empty() &&
+				      top->as_array()[i].as_object().size() <= 3u,
+			      "legacy top_logprobs holds the top 2 plus the sampled token");
+			CHECK(offs->as_array()[i].is_int() && offs->as_array()[i].as_int() >= prev_off, "text_offset is non-decreasing");
+			prev_off = offs->as_array()[i].as_int();
+			joined += tokens->as_array()[i].as_string();
+			legacy_tokens.push_back(tokens->as_array()[i].as_string());
+		}
+		CHECK(offs->as_array()[0].as_int() == 0, "first text_offset is 0");
+		CHECK(joined == ch->find("text")->as_string(), "tokens concatenate to the completion text: " + joined);
+	}
+	{
+		const std::string raw = completion(R"(,"logprobs":2,"stream":true)");
+		CHECK(raw.find("data: [DONE]") != std::string::npos, "completion stream completes");
+		std::vector<std::string> streamed;
+		for (const JsonValue &c : sse_data_chunks(raw)) {
+			const JsonValue *ch = first_choice(c);
+			const JsonValue *lp = ch ? ch->find("logprobs") : nullptr;
+			const JsonValue *tk = (lp && lp->is_object()) ? lp->find("tokens") : nullptr;
+			if (tk && tk->is_array()) {
+				for (const JsonValue &t : tk->as_array())
+					streamed.push_back(t.as_string());
+			}
+		}
+		CHECK(streamed == legacy_tokens, "streamed completion logprob tokens equal the non-streaming ones");
+	}
+
+	/* 7. logit_bias reaches the sampler through HTTP: +100 forces the token. */
+	{
+		const std::string r = completion(R"(,"logit_bias":{"5":100})");
+		const JsonValue j   = parse_resp_json(r);
+		const JsonValue *ch = first_choice(j);
+		CHECK(r.find("200 OK") != std::string::npos && ch && ch->find("text") && ch->find("text")->as_string() == "ffff",
+		      "logit_bias +100 forces 'f': " + http_body(r));
+		const std::string rc = chat(R"(,"logit_bias":{"5":100},"chat_template_kwargs":{"enable_thinking":false})");
+		CHECK(first_content(parse_resp_json(rc)) == "ffff", "chat logit_bias forces 'f': " + http_body(rc));
+	}
+	srv.stop();
+	std::printf("[PASS] serve_sampling_http (400 caps, boundaries, chat + legacy logprobs streaming/non-streaming, bias over HTTP)\n");
+}
+
+/* ---- Hidden-state extraction, DualGpuEngine::embed_sequence() and POST /v1/embeddings ---- */
+
+float max_abs_diff(const std::vector<float> &a, const std::vector<float> &b)
+{
+	if (a.size() != b.size())
+		return 1e9f;
+	float m = 0.0f;
+	for (size_t i = 0; i < a.size(); i++)
+		m = std::max(m, std::fabs(a[i] - b[i]));
+	return m;
+}
+
+double vec_l2(const std::vector<float> &v)
+{
+	double s = 0.0;
+	for (float x : v)
+		s += static_cast<double>(x) * static_cast<double>(x);
+	return std::sqrt(s);
+}
+
+float bf16_to_f32(uint16_t b)
+{
+	const uint32_t u = static_cast<uint32_t>(b) << 16;
+	float f          = 0.0f;
+	std::memcpy(&f, &u, 4);
+	return f;
+}
+
+/*
+ * Pooled final hidden state straight from a standalone CPU backend: no engine, no slots, one forward pass.
+ * Also checks the backend contract of extract_last_hidden(): the rows are exactly lm_head's input (tied
+ * BF16 embedding => logit[v] = dot(row, embed[v])) and extraction leaves the logits path untouched.
+ */
+bool reference_embedding(const fs::path &dir,
+			 const std::vector<int32_t> &ids,
+			 EmbedPoolMode pool,
+			 std::vector<float> &out,
+			 std::string &err)
+{
+	std::unique_ptr<ModelStore> store;
+	if (open_model_store(dir.string(), store, &err) != 0)
+		return false;
+	ModelConfig cfg;
+	if (store->parse_model_config(cfg, &err) != 0)
+		return false;
+	auto cpu = create_cpu_backend();
+	if (cpu->load_model(*store, cfg, 0u, cfg.n_layers, true, true) != 0 || cpu->alloc_state(64u) != 0) {
+		err = "reference backend load";
+		return false;
+	}
+	const uint32_t n = static_cast<uint32_t>(ids.size());
+	const uint32_t D = cfg.d_model;
+	if (cpu->embed_tokens(ids.data(), n) != 0 || cpu->run_layer_range(0u, cfg.n_layers, 0u, n) != 0) {
+		err = "reference forward";
+		return false;
+	}
+	std::vector<float> logits_before(cfg.vocab_size), logits_after(cfg.vocab_size);
+	if (cpu->final_norm_and_lm_head(n, true, logits_before.data()) != 0) {
+		err = "reference logits";
+		return false;
+	}
+	std::vector<float> rows(static_cast<size_t>(n) * D);
+	const int rc = cpu->extract_last_hidden(n, rows.data());
+	if (rc != 0) {
+		err = "extract_last_hidden rc=" + std::to_string(rc);
+		return false;
+	}
+	if (cpu->final_norm_and_lm_head(n, true, logits_after.data()) != 0 || logits_before != logits_after) {
+		err = "extract_last_hidden must not disturb the logits path";
+		return false;
+	}
+
+	/* logit[v] must equal dot(last row, embed[v]) for the tied lm_head (the store's canonical tensor name). */
+	const TensorView *tv = store->find_tensor("token_embd.weight");
+	std::vector<uint8_t> scratch;
+	const uint8_t *ptr = nullptr;
+	size_t nbytes      = 0u;
+	if (!tv || store->materialize_tensor(*tv, scratch, &ptr, &nbytes, &err) != 0) {
+		err = "tied embedding materialize: " + err;
+		return false;
+	}
+	const size_t vd = static_cast<size_t>(cfg.vocab_size) * D;
+	if (!(tv->type == GgmlType::BF16 && nbytes == vd * 2u) && !(tv->type == GgmlType::F32 && nbytes == vd * 4u)) {
+		err = "unexpected token_embd layout (" + std::to_string(nbytes) + " bytes)";
+		return false;
+	}
+	const float *last = rows.data() + static_cast<size_t>(n - 1u) * D;
+	for (uint32_t v = 0u; v < cfg.vocab_size; v++) {
+		double dot = 0.0;
+		for (uint32_t d = 0u; d < D; d++) {
+			float w = 0.0f;
+			if (tv->type == GgmlType::BF16) {
+				uint16_t b = 0u;
+				std::memcpy(&b, ptr + (static_cast<size_t>(v) * D + d) * 2u, 2u);
+				w = bf16_to_f32(b);
+			} else {
+				std::memcpy(&w, ptr + (static_cast<size_t>(v) * D + d) * 4u, 4u);
+			}
+			dot += static_cast<double>(last[d]) * static_cast<double>(w);
+		}
+		if (std::fabs(dot - static_cast<double>(logits_before[v])) > 1e-3) {
+			err = "extract_last_hidden row is not lm_head's input at vocab id " + std::to_string(v);
+			return false;
+		}
+	}
+
+	out.assign(D, 0.0f);
+	if (pool == EmbedPoolMode::LastToken) {
+		std::copy(last, last + D, out.begin());
+	} else {
+		std::vector<double> acc(D, 0.0);
+		for (uint32_t t = 0u; t < n; t++) {
+			for (uint32_t d = 0u; d < D; d++)
+				acc[d] += static_cast<double>(rows[static_cast<size_t>(t) * D + d]);
+		}
+		for (uint32_t d = 0u; d < D; d++)
+			out[d] = static_cast<float>(acc[d] / static_cast<double>(n));
+	}
+	return true;
+}
+
+void test_embed_sequence_engine(const fs::path &q35_dir, const fs::path &tmp_root, bool cpu_only)
+{
+	std::string err;
+	const std::vector<int32_t> ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+
+	std::vector<float> ref_mean, ref_last;
+	CHECK(reference_embedding(q35_dir, ids, EmbedPoolMode::Mean, ref_mean, err), err);
+	CHECK(reference_embedding(q35_dir, ids, EmbedPoolMode::LastToken, ref_last, err), err);
+	CHECK(max_abs_diff(ref_mean, ref_last) > 1e-4f, "mean and last-token pooling differ on this model");
+
+	EngineOptions opts  = sampling_engine_opts(q35_dir, ExecMode::SingleCpu);
+	opts.prefill_chunk  = 4u; /* 10 tokens -> chunks of 4, 4, 2 */
+	DualGpuEngine eng;
+	CHECK(eng.init(opts, &err) == 0, err.c_str());
+	const uint32_t D = eng.config().d_model;
+
+	/* 1. Pooling math across chunk boundaries equals the single-pass reference. */
+	std::vector<float> mean_raw, mean_unit, last_raw, last_unit;
+	CHECK(eng.embed_sequence(ids, EmbedPoolMode::Mean, false, mean_raw, &err) == 0, err.c_str());
+	CHECK(eng.embed_sequence(ids, EmbedPoolMode::Mean, true, mean_unit, &err) == 0, err.c_str());
+	CHECK(eng.embed_sequence(ids, EmbedPoolMode::LastToken, false, last_raw, &err) == 0, err.c_str());
+	CHECK(eng.embed_sequence(ids, EmbedPoolMode::LastToken, true, last_unit, &err) == 0, err.c_str());
+	CHECK(mean_raw.size() == D && mean_unit.size() == D && last_raw.size() == D && last_unit.size() == D,
+	      "embeddings have d_model entries");
+	CHECK(max_abs_diff(mean_raw, ref_mean) < 1e-4f, "mean pooling equals the reference: " +
+								std::to_string(max_abs_diff(mean_raw, ref_mean)));
+	CHECK(max_abs_diff(last_raw, ref_last) < 1e-4f, "last-token pooling equals the reference: " +
+								std::to_string(max_abs_diff(last_raw, ref_last)));
+	CHECK(std::fabs(vec_l2(mean_unit) - 1.0) < 1e-5 && std::fabs(vec_l2(last_unit) - 1.0) < 1e-5,
+	      "l2_normalize yields unit vectors");
+	{
+		std::vector<float> scaled = mean_raw;
+		const double n            = vec_l2(mean_raw);
+		for (float &x : scaled)
+			x = static_cast<float>(static_cast<double>(x) / n);
+		CHECK(max_abs_diff(scaled, mean_unit) < 1e-5f, "normalized embedding is the raw one divided by its norm");
+	}
+
+	/* 2. Repeatable: the slot is reset after every call. */
+	{
+		std::vector<float> again;
+		CHECK(eng.embed_sequence(ids, EmbedPoolMode::Mean, false, again, &err) == 0 && again == mean_raw,
+		      "a second identical call returns bit-identical values");
+		std::vector<float> shorter, shorter_ref;
+		const std::vector<int32_t> prefix(ids.begin(), ids.begin() + 3);
+		CHECK(eng.embed_sequence(prefix, EmbedPoolMode::Mean, false, shorter, &err) == 0, err.c_str());
+		CHECK(reference_embedding(q35_dir, prefix, EmbedPoolMode::Mean, shorter_ref, err), err);
+		CHECK(max_abs_diff(shorter, shorter_ref) < 1e-4f, "a shorter input after a longer one carries no leftover state");
+	}
+
+	/* 3. Invalid input. */
+	{
+		std::vector<float> o;
+		CHECK(eng.embed_sequence({}, EmbedPoolMode::Mean, true, o, &err) == -EINVAL && o.empty(), "empty input");
+		const int32_t v = static_cast<int32_t>(eng.config().vocab_size);
+		CHECK(eng.embed_sequence({1, v}, EmbedPoolMode::Mean, true, o, &err) == -EINVAL, "id == vocab_size");
+		CHECK(eng.embed_sequence({1, -1}, EmbedPoolMode::Mean, true, o, &err) == -EINVAL, "negative id");
+		CHECK(eng.embed_sequence(std::vector<int32_t>(129u, 1), EmbedPoolMode::Mean, true, o, &err) == -EINVAL,
+		      "longer than context_len");
+		CHECK(eng.embed_sequence(ids, static_cast<EmbedPoolMode>(7u), true, o, &err) == -EINVAL, "unknown pooling mode");
+	}
+
+	/* 4. Never runs while a request is in flight. */
+	{
+		BatchSubmitItem item{};
+		item.req.prompt_ids = {1, 2, 3};
+		item.req.max_tokens = 2u;
+		bool finished       = false;
+		item.on_done        = [&](int, const RunStats &, const std::string &) { finished = true; };
+		CHECK(eng.submit_batch_request(std::move(item)) == 0, "submit");
+		std::vector<float> o;
+		CHECK(eng.embed_sequence(ids, EmbedPoolMode::Mean, true, o, &err) == -EBUSY && o.empty(),
+		      "embedding with a queued request must be refused with -EBUSY");
+		std::string serr;
+		for (int guard = 0; (eng.step_batch(&serr) || !finished) && guard < 1000; guard++) {
+		}
+		CHECK(finished && !eng.step_batch(&serr), "queued request drained");
+		CHECK(eng.embed_sequence(ids, EmbedPoolMode::Mean, false, o, &err) == 0 && o == mean_raw,
+		      "embedding works again once the engine is idle");
+	}
+	eng.shutdown();
+
+	/* 5. Embeddings never touch the prefix cache or leak into generation. */
+	{
+		EngineOptions copts = sampling_engine_opts(q35_dir, ExecMode::SingleCpu);
+		copts.prefix_cache_slots = 4u;
+		copts.prefix_cache_mb    = 64u;
+		GenerateRequest r;
+		r.prompt_ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+		r.max_tokens = 5u;
+		RunCapture fresh;
+		{
+			DualGpuEngine e;
+			CHECK(e.init(copts, &err) == 0, err.c_str());
+			CHECK(run_captured(e, r, fresh), "fresh generation: " + fresh.err);
+			e.shutdown();
+		}
+		DualGpuEngine e;
+		CHECK(e.init(copts, &err) == 0, err.c_str());
+		std::vector<float> o;
+		CHECK(e.embed_sequence(ids, EmbedPoolMode::Mean, true, o, &err) == 0, err.c_str());
+		RunCapture g1;
+		CHECK(run_captured(e, r, g1) && g1.stats.generated_ids == fresh.stats.generated_ids,
+		      "generation after an embedding equals a fresh engine's");
+		const PrefixCacheStats before = e.prefix_cache_stats();
+		CHECK(e.embed_sequence(r.prompt_ids, EmbedPoolMode::LastToken, true, o, &err) == 0, err.c_str());
+		const PrefixCacheStats after = e.prefix_cache_stats();
+		CHECK(after.entries == before.entries && after.hits == before.hits && after.misses == before.misses,
+		      "embed_sequence neither reads nor writes the prefix cache");
+		RunCapture g2;
+		CHECK(run_captured(e, r, g2) && g2.stats.generated_ids == fresh.stats.generated_ids,
+		      "generation after more embeddings (prefix-cache hit path) still equals a fresh engine's");
+		e.shutdown();
+	}
+
+	/* 6. Layer-split across two CPU backends: the head lives on the second backend. */
+	{
+		EngineOptions o = opts;
+		o.mode          = ExecMode::LayerSplit;
+		o.split_layer   = 1u;
+		o.first_gpu     = GpuChoice::Cpu;
+		o.second_gpu    = GpuChoice::Cpu;
+		o.wire_f32      = true;
+		DualGpuEngine e;
+		CHECK(e.init(o, &err) == 0, err.c_str());
+		std::vector<float> m, l;
+		CHECK(e.embed_sequence(ids, EmbedPoolMode::Mean, false, m, &err) == 0, err.c_str());
+		CHECK(e.embed_sequence(ids, EmbedPoolMode::LastToken, false, l, &err) == 0, err.c_str());
+		CHECK(max_abs_diff(m, ref_mean) < 1e-4f && max_abs_diff(l, ref_last) < 1e-4f,
+		      "layer-split embeddings equal the single-backend reference");
+		RunCapture g;
+		GenerateRequest r;
+		r.prompt_ids = {1, 2, 3, 4};
+		r.max_tokens = 3u;
+		CHECK(run_captured(e, r, g), "layer-split generation after embeddings: " + g.err);
+		e.shutdown();
+	}
+
+	/* 7. Native-MTP speculative engine: the target embeds, speculation keeps working afterwards. */
+	{
+		fs::path mtp_dir = tmp_root / "q35_mtp_embed";
+		create_tiny_qwen35_mtp_dir(mtp_dir);
+		DualGpuEngine e;
+		CHECK(e.init(constrained_mtp_options(mtp_dir), &err) == 0, err.c_str());
+		GenerateRequest r;
+		r.prompt_ids = {1, 2, 3, 4, 5, 6};
+		r.max_tokens = 10u;
+		RunCapture before, after;
+		CHECK(run_captured(e, r, before) && before.stats.spec_drafted > 0u, "speculative baseline");
+		std::vector<float> o;
+		CHECK(e.embed_sequence({1, 2, 3, 4, 5}, EmbedPoolMode::Mean, true, o, &err) == 0 &&
+			      o.size() == e.config().d_model && std::fabs(vec_l2(o) - 1.0) < 1e-5,
+		      "speculative engine embeds on its target");
+		CHECK(run_captured(e, r, after) && after.stats.generated_ids == before.stats.generated_ids &&
+			      after.stats.spec_drafted > 0u,
+		      "speculative generation after an embedding is unchanged");
+		e.shutdown();
+	}
+
+	/* 8. Metal 4: the same pooled vectors as the CPU reference. */
+	char metal_note[128] = "";
+	if (!cpu_only) {
+		EngineOptions mo = opts;
+		mo.mode          = ExecMode::SingleMetal;
+		DualGpuEngine e;
+		CHECK(e.init(mo, &err) == 0, err.c_str());
+		std::vector<float> m, l, mu;
+		CHECK(e.embed_sequence(ids, EmbedPoolMode::Mean, false, m, &err) == 0, err.c_str());
+		CHECK(e.embed_sequence(ids, EmbedPoolMode::LastToken, false, l, &err) == 0, err.c_str());
+		CHECK(e.embed_sequence(ids, EmbedPoolMode::Mean, true, mu, &err) == 0, err.c_str());
+		const float dm = max_abs_diff(m, mean_raw), dl = max_abs_diff(l, last_raw), du = max_abs_diff(mu, mean_unit);
+		CHECK(dm < 1e-3f && dl < 1e-3f && du < 1e-3f,
+		      "Metal vs CPU embedding parity: mean " + std::to_string(dm) + " last " + std::to_string(dl) + " unit " +
+			      std::to_string(du));
+		std::snprintf(metal_note, sizeof(metal_note), ", Metal parity max_abs mean %.2e last %.2e unit %.2e", dm, dl, du);
+		GenerateRequest r;
+		r.prompt_ids = {1, 2, 3, 4};
+		r.max_tokens = 3u;
+		RunCapture g;
+		CHECK(run_captured(e, r, g), "metal generation after embeddings: " + g.err);
+		e.shutdown();
+	}
+	std::printf("[PASS] embed_sequence_engine (%s): pooling, normalization, idempotence, -EBUSY, prefix-cache isolation, "
+		    "layer-split, MTP engine%s\n",
+		    cpu_only ? "cpu" : "cpu+metal", metal_note);
+}
+
+/*
+ * Inkling 2's output head is a depth mix of every block state, so "the hidden state before lm_head" is a
+ * model-specific computation on each backend. The rows must be lm_head's exact input, and the engine must pool the
+ * same rows in every topology: single device, both layer-split owners, expert split, and CPU vs Metal.
+ */
+void test_embed_sequence_inkling2(const fs::path &tmp_root, bool cpu_only)
+{
+	namespace ik           = ink2_synth;
+	const std::string path = (tmp_root / "ink2_embed.gguf").string();
+	/* The same non-default RMS epsilon as the Metal parity checkpoints: a head that used the wrong norm diverges. */
+	CHECK(!ik::write_model(path, 53u, false, ik::kPasses, false, 1e-2f).empty(), "write the synthetic Inkling 2 checkpoint");
+	const std::vector<int32_t> ids = {3, 17, 5, 29, 11, 2, 38, 7, 21};
+	const uint32_t T = static_cast<uint32_t>(ids.size()), D = ik::kD, V = ik::kVocab;
+	std::string err;
+
+	auto unit_of = [](std::vector<float> v) {
+		const double n = vec_l2(v);
+		for (float &x : v)
+			x = static_cast<float>(static_cast<double>(x) / n);
+		return v;
+	};
+	auto cosine = [](const std::vector<float> &a, const std::vector<float> &b) {
+		double dot = 0.0, na = 0.0, nb = 0.0;
+		for (size_t i = 0u; i < a.size() && i < b.size(); i++) {
+			dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+			na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+			nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+		}
+		return (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : 0.0;
+	};
+
+	/* 1. Backend contract on the standalone Inkling 2 CPU backend. */
+	std::vector<float> rows(static_cast<size_t>(T) * D);
+	{
+		std::unique_ptr<ModelStore> store;
+		ModelConfig cfg;
+		CHECK(open_model_store(path, store, &err) == 0 && store->parse_model_config(cfg, &err) == 0, "open: " + err);
+		auto be = create_inkling2_cpu_backend();
+		CHECK(be->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0, "load the Inkling 2 CPU backend");
+		KvPoolConfig kv{};
+		kv.max_seq_len = 64u;
+		kv.max_slots   = 1u;
+		CHECK(be->alloc_state_paged(kv) == 0, "allocate paged state");
+		CHECK(be->extract_last_hidden(T, rows.data()) == -EINVAL, "before any forward pass there is nothing to extract");
+		CHECK(be->embed_tokens(ids.data(), T) == 0 && be->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, T) == 0,
+		      "prefill the sequence");
+		CHECK(be->extract_last_hidden(T, rows.data()) == 0, "extract_last_hidden");
+		CHECK(be->extract_last_hidden(0u, rows.data()) == -EINVAL && be->extract_last_hidden(T + 1u, rows.data()) == -EINVAL &&
+			      be->extract_last_hidden(T, nullptr) == -EINVAL,
+		      "zero rows, rows beyond what ran, and a null buffer are refused");
+
+		std::vector<float> first_row(rows.begin(), rows.begin() + D), last_row(rows.end() - D, rows.end());
+		CHECK(max_abs_diff(first_row, last_row) > 1e-3f, "rows of different positions differ (non-degenerate stack)");
+
+		std::vector<float> logits(static_cast<size_t>(T) * V), again(rows.size());
+		CHECK(be->final_norm_and_lm_head(T, false, logits.data()) == 0, "lm_head over every row");
+		CHECK(be->extract_last_hidden(T, again.data()) == 0 && again == rows,
+		      "extraction is repeatable and leaves the finished stack intact");
+		std::vector<float> logits2(logits.size());
+		CHECK(be->final_norm_and_lm_head(T, false, logits2.data()) == 0 && logits2 == logits,
+		      "extraction does not disturb the logits path");
+
+		/* Softcapped lm_head applied to the extracted rows reproduces the backend's logits exactly. */
+		std::vector<float> head;
+		CHECK(load_weight_f32(store->find_tensor("output.weight"), head) == 0 && head.size() >= static_cast<size_t>(V) * D,
+		      "output.weight dequantizes");
+		const double cap = cfg.inkling2.final_logit_softcap;
+		CHECK(cap > 0.0, "the synthetic checkpoint softcaps its logits");
+		double worst = 0.0;
+		for (uint32_t t = 0u; t < T; t++) {
+			for (uint32_t v = 0u; v < V; v++) {
+				double z = 0.0;
+				for (uint32_t d = 0u; d < D; d++)
+					z += static_cast<double>(head[static_cast<size_t>(v) * D + d]) *
+					     static_cast<double>(rows[static_cast<size_t>(t) * D + d]);
+				const double want = std::tanh(z / cap) * cap;
+				worst             = std::max(worst, std::fabs(want - static_cast<double>(logits[static_cast<size_t>(t) * V + v])));
+			}
+		}
+		CHECK(worst < 1e-4, "softcap(lm_head . extracted row) must equal the logits; worst diff " + std::to_string(worst));
+	}
+
+	std::vector<float> want_mean(D, 0.0f), want_last(rows.end() - D, rows.end());
+	{
+		std::vector<double> acc(D, 0.0);
+		for (uint32_t t = 0u; t < T; t++)
+			for (uint32_t d = 0u; d < D; d++)
+				acc[d] += static_cast<double>(rows[static_cast<size_t>(t) * D + d]);
+		for (uint32_t d = 0u; d < D; d++)
+			want_mean[d] = static_cast<float>(acc[d] / static_cast<double>(T));
+	}
+	CHECK(max_abs_diff(want_mean, want_last) > 1e-3f, "mean and last-token pooling differ on this model");
+
+	auto make_opts = [&](ExecMode mode) {
+		EngineOptions o;
+		o.model_path         = path;
+		o.mode               = mode;
+		o.context_len        = 48u;
+		o.prefill_chunk      = 4u; /* nine tokens run as 4 + 4 + 1 */
+		o.prefix_cache_slots = 0u;
+		o.max_batch_size     = 2u;
+		o.temperature        = 0.0f;
+		o.matmul_path        = MatmulPath::Scalar;
+		return o;
+	};
+	struct Pooled {
+		std::vector<float> mean, last, unit_mean;
+		std::vector<int32_t> gen_after; /* greedy decode of the same prompt after the embeddings */
+	};
+	auto embed_all = [&](const EngineOptions &o, Pooled &p, std::string &why) -> bool {
+		DualGpuEngine e;
+		if (e.init(o, &why) != 0)
+			return false;
+		if (e.embed_sequence(ids, EmbedPoolMode::Mean, false, p.mean, &why) != 0 ||
+		    e.embed_sequence(ids, EmbedPoolMode::LastToken, false, p.last, &why) != 0 ||
+		    e.embed_sequence(ids, EmbedPoolMode::Mean, true, p.unit_mean, &why) != 0) {
+			e.shutdown();
+			return false;
+		}
+		GenerateRequest r;
+		r.prompt_ids = ids;
+		r.max_tokens = 4u;
+		RunCapture g;
+		const bool ok = run_captured(e, r, g);
+		why           = g.err;
+		p.gen_after   = g.stats.generated_ids;
+		e.shutdown();
+		return ok;
+	};
+	std::vector<int32_t> gen_plain;
+	{
+		DualGpuEngine e;
+		CHECK(e.init(make_opts(ExecMode::SingleCpu), &err) == 0, err.c_str());
+		GenerateRequest r;
+		r.prompt_ids = ids;
+		r.max_tokens = 4u;
+		RunCapture g;
+		CHECK(run_captured(e, r, g) && !g.stats.generated_ids.empty(), "plain Inkling 2 decode: " + g.err);
+		gen_plain = g.stats.generated_ids;
+		e.shutdown();
+	}
+
+	/* 2. Engine pooling over chunked prefill equals the pooled backend rows, and generation afterwards is unchanged. */
+	Pooled cpu;
+	CHECK(embed_all(make_opts(ExecMode::SingleCpu), cpu, err), "single-cpu engine embeddings: " + err);
+	CHECK(max_abs_diff(cpu.mean, want_mean) < 1e-4f && max_abs_diff(cpu.last, want_last) < 1e-4f,
+	      "engine mean/last pooling equals the pooled backend rows: mean " + std::to_string(max_abs_diff(cpu.mean, want_mean)) +
+		      " last " + std::to_string(max_abs_diff(cpu.last, want_last)));
+	CHECK(std::fabs(vec_l2(cpu.unit_mean) - 1.0) < 1e-5 && max_abs_diff(cpu.unit_mean, unit_of(want_mean)) < 1e-4f,
+	      "L2 normalization is applied to the mean-pooled vector");
+	CHECK(cpu.gen_after == gen_plain, "Inkling 2 decode after embeddings equals a decode on a fresh engine");
+
+	/* 3. CPU+CPU topologies hand the rows back from whichever device owns the head. */
+	struct Topo {
+		const char *name;
+		ExecMode    mode;
+		uint32_t    split_layer;
+	};
+	const Topo topos[] = {
+		{"layer-split at 0 (head owner holds every layer)", ExecMode::LayerSplit, 0u},
+		{"layer-split at loop start", ExecMode::LayerSplit, ik::kLoopStart},
+		{"layer-split mid-core (n_bank > 0 boundary)", ExecMode::LayerSplit, ik::kLoopStart + 1u},
+		{"layer-split after the loop", ExecMode::LayerSplit, ik::kLoopEnd},
+		{"expert-split", ExecMode::ExpertSplit, 0u},
+	};
+	for (const Topo &tp : topos) {
+		EngineOptions o = make_opts(tp.mode);
+		o.first_gpu     = GpuChoice::Cpu;
+		o.second_gpu    = GpuChoice::Cpu;
+		o.wire_f32      = true;
+		o.split_layer   = tp.split_layer;
+		o.expert_ratio  = 0.5f;
+		Pooled p;
+		CHECK(embed_all(o, p, err), std::string("cpu+cpu ") + tp.name + ": " + err);
+		CHECK(max_abs_diff(p.mean, cpu.mean) < 1e-4f && max_abs_diff(p.last, cpu.last) < 1e-4f &&
+			      max_abs_diff(p.unit_mean, cpu.unit_mean) < 1e-4f,
+		      std::string("cpu+cpu ") + tp.name + " embeddings equal single-cpu: mean " +
+			      std::to_string(max_abs_diff(p.mean, cpu.mean)) + " last " + std::to_string(max_abs_diff(p.last, cpu.last)));
+		CHECK(p.gen_after == gen_plain, std::string("cpu+cpu ") + tp.name + ": decode after embeddings is unchanged");
+	}
+
+	/* 4. Metal 4: the depth head runs on the GPU for single-Metal and for either layer-split owner. */
+	char metal_note[192] = "";
+	if (!cpu_only) {
+		struct MetalCase {
+			const char *name;
+			ExecMode    mode;
+			GpuChoice   first, second;
+			uint32_t    split_layer;
+		};
+		const MetalCase mcases[] = {
+			{"single-metal", ExecMode::SingleMetal, GpuChoice::Metal, GpuChoice::Cpu, 0u},
+			{"Metal+CPU layer-split mid-core", ExecMode::LayerSplit, GpuChoice::Metal, GpuChoice::Cpu, ik::kLoopStart + 1u},
+			{"CPU+Metal layer-split mid-core", ExecMode::LayerSplit, GpuChoice::Cpu, GpuChoice::Metal, ik::kLoopStart + 1u},
+			{"CPU+Metal layer-split at loop start", ExecMode::LayerSplit, GpuChoice::Cpu, GpuChoice::Metal, ik::kLoopStart},
+		};
+		double worst_raw = 0.0, worst_cos_gap = 0.0;
+		for (const MetalCase &mc : mcases) {
+			EngineOptions o = make_opts(mc.mode);
+			o.first_gpu     = mc.first;
+			o.second_gpu    = mc.second;
+			o.wire_f32      = true;
+			o.split_layer   = mc.split_layer;
+			Pooled p;
+			CHECK(embed_all(o, p, err), std::string(mc.name) + ": " + err);
+			const double dm = max_abs_diff(p.mean, cpu.mean), dl = max_abs_diff(p.last, cpu.last);
+			const double cm = cosine(p.mean, cpu.mean), cl = cosine(p.last, cpu.last);
+			worst_raw       = std::max({worst_raw, dm, dl});
+			worst_cos_gap   = std::max({worst_cos_gap, 1.0 - cm, 1.0 - cl});
+			CHECK(dm < 5e-3 && dl < 5e-3 && cm > 0.9999 && cl > 0.9999,
+			      std::string(mc.name) + " vs CPU: mean max_abs " + std::to_string(dm) + " last " + std::to_string(dl) +
+				      " cosine " + std::to_string(cm) + "/" + std::to_string(cl));
+			CHECK(std::fabs(vec_l2(p.unit_mean) - 1.0) < 1e-5, std::string(mc.name) + ": unit-length mean embedding");
+			CHECK(!p.gen_after.empty(), std::string(mc.name) + ": decode after embeddings runs");
+		}
+		std::snprintf(metal_note, sizeof(metal_note), ", Metal parity worst max_abs %.2e (cosine gap %.1e)", worst_raw,
+			      worst_cos_gap);
+	}
+	fs::remove(path);
+	std::printf("[PASS] embed_sequence_inkling2 (%s): rows == lm_head input, pooling, single/layer-split/expert-split%s\n",
+		    cpu_only ? "cpu" : "cpu+metal", metal_note);
+}
+
+bool base64_decode(const std::string &s, std::vector<uint8_t> &out)
+{
+	static const std::string tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	out.clear();
+	uint32_t acc = 0u;
+	int bits     = 0;
+	for (char c : s) {
+		if (c == '=')
+			break;
+		const size_t p = tbl.find(c);
+		if (p == std::string::npos)
+			return false;
+		acc = (acc << 6) | static_cast<uint32_t>(p);
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
+		}
+	}
+	return true;
+}
+
+/* data[i].embedding as floats, from either encoding_format. */
+bool embedding_of(const JsonValue &resp, size_t index, std::vector<float> &out)
+{
+	out.clear();
+	const JsonValue *data = resp.find("data");
+	if (!data || !data->is_array() || index >= data->as_array().size())
+		return false;
+	const JsonValue *e = data->as_array()[index].find("embedding");
+	if (!e)
+		return false;
+	if (e->is_string()) {
+		std::vector<uint8_t> bytes;
+		if (!base64_decode(e->as_string(), bytes) || bytes.size() % 4u != 0u)
+			return false;
+		for (size_t i = 0; i < bytes.size(); i += 4u) {
+			const uint32_t u = static_cast<uint32_t>(bytes[i]) | (static_cast<uint32_t>(bytes[i + 1u]) << 8) |
+					   (static_cast<uint32_t>(bytes[i + 2u]) << 16) | (static_cast<uint32_t>(bytes[i + 3u]) << 24);
+			float f = 0.0f;
+			std::memcpy(&f, &u, 4);
+			out.push_back(f);
+		}
+		return true;
+	}
+	if (!e->is_array())
+		return false;
+	for (const JsonValue &v : e->as_array()) {
+		if (!v.is_number() || !std::isfinite(v.as_double()))
+			return false;
+		out.push_back(static_cast<float>(v.as_double()));
+	}
+	return true;
+}
+
+void test_serve_embeddings(const fs::path &dir, bool cpu_only)
+{
+	ServerOptions so         = constrained_server_opts(dir, "q35-embed");
+	so.engine.prefill_chunk  = 4u;
+	so.engine.max_batch_size = 2u;
+	CinderServer srv;
+	std::string err;
+	CHECK(srv.start(so, &err) == 0, err.c_str());
+	CHECK(srv.wait_ready(15000u, &err) == 0, err.c_str());
+	const uint16_t port = srv.bound_port();
+	const uint32_t D    = 64u;
+	auto embed          = [&](const std::string &body) { return post_path(port, "/v1/embeddings", body); };
+	auto parsed         = [&](const std::string &body, JsonValue &j) {
+		const std::string r = embed(body);
+		j                   = parse_resp_json(r);
+		return r.find("200 OK") != std::string::npos && j.is_object();
+	};
+
+	/* 1. A string input: the OpenAI list shape, unit-norm d_model floats, usage counts. */
+	JsonValue single;
+	std::vector<float> single_vec;
+	{
+		CHECK(parsed(R"({"model":"x","input":"abcdef"})", single), "string input must succeed");
+		CHECK(single.find("object") && single.find("object")->as_string() == "list" &&
+			      single.find("model") && single.find("model")->as_string() == "q35-embed",
+		      "list envelope: " + json_stringify(single).substr(0, 120));
+		const JsonValue *data = single.find("data");
+		CHECK(data && data->as_array().size() == 1u && data->as_array()[0].find("object")->as_string() == "embedding" &&
+			      data->as_array()[0].find("index")->as_int() == 0,
+		      "data[0] shape");
+		CHECK(embedding_of(single, 0u, single_vec) && single_vec.size() == D, "embedding has d_model floats");
+		CHECK(std::fabs(vec_l2(single_vec) - 1.0) < 1e-4, "embeddings are unit length");
+		const JsonValue *usage = single.find("usage");
+		CHECK(usage && usage->find("prompt_tokens")->as_int() == 6 && usage->find("total_tokens")->as_int() == 6,
+		      "usage counts the six prompt tokens");
+	}
+	/* 2. An array of strings is a batch; equal text gives an equal vector. */
+	{
+		JsonValue j;
+		CHECK(parsed(R"({"input":["abc","def","abcdef"]})", j), "string array must succeed");
+		CHECK(j.find("data")->as_array().size() == 3u, "one embedding per input");
+		std::vector<float> a, b, c;
+		CHECK(embedding_of(j, 0u, a) && embedding_of(j, 1u, b) && embedding_of(j, 2u, c), "all three decode");
+		for (size_t i = 0; i < 3u; i++)
+			CHECK(j.find("data")->as_array()[i].find("index")->as_int() == static_cast<int64_t>(i), "indices count up");
+		CHECK(max_abs_diff(c, single_vec) < 1e-6f, "the same text embeds identically in a batch");
+		CHECK(max_abs_diff(a, b) > 1e-4f && max_abs_diff(a, c) > 1e-4f, "different texts embed differently");
+		CHECK(j.find("usage")->find("prompt_tokens")->as_int() == 12, "usage sums every input (3 + 3 + 6)");
+	}
+	/* 3. Token-id inputs: one flat array is one input, an array of arrays is a batch. */
+	{
+		JsonValue j;
+		std::vector<float> v;
+		CHECK(parsed(R"({"input":[0,1,2,3,4,5]})", j) && j.find("data")->as_array().size() == 1u, "token-id array");
+		CHECK(embedding_of(j, 0u, v) && max_abs_diff(v, single_vec) < 1e-6f,
+		      "ids 0..5 are the tokens of \"abcdef\" and give the same vector");
+		CHECK(parsed(R"({"input":[[0,1,2],[3,4,5]]})", j) && j.find("data")->as_array().size() == 2u,
+		      "array of token-id arrays");
+		CHECK(j.find("usage")->find("prompt_tokens")->as_int() == 6, "usage counts token ids");
+	}
+	/* 4. base64: little-endian IEEE-754 float32, identical values to the float encoding. */
+	{
+		JsonValue j;
+		std::vector<float> v;
+		CHECK(parsed(R"({"input":"abcdef","encoding_format":"base64"})", j), "base64 request");
+		CHECK(j.find("data")->as_array()[0].find("embedding")->is_string(), "embedding is a base64 string");
+		CHECK(embedding_of(j, 0u, v) && v.size() == D && max_abs_diff(v, single_vec) < 1e-7f,
+		      "base64 decodes to the float embedding");
+		CHECK(parsed(R"({"input":"abcdef","encoding_format":"float"})", j) &&
+			      j.find("data")->as_array()[0].find("embedding")->is_array(),
+		      "explicit float format");
+	}
+	/* 5. Matryoshka dimensions: a re-normalized prefix. */
+	{
+		JsonValue j;
+		std::vector<float> v;
+		CHECK(parsed(R"({"input":"abcdef","dimensions":16})", j), "dimensions request");
+		CHECK(embedding_of(j, 0u, v) && v.size() == 16u && std::fabs(vec_l2(v) - 1.0) < 1e-4,
+		      "16 dimensions, unit norm");
+		std::vector<float> prefix(single_vec.begin(), single_vec.begin() + 16);
+		const double n = vec_l2(prefix);
+		for (float &x : prefix)
+			x = static_cast<float>(static_cast<double>(x) / n);
+		CHECK(max_abs_diff(v, prefix) < 1e-5f, "the truncated vector is the re-normalized prefix");
+		CHECK(parsed(R"({"input":"abcdef","dimensions":64})", j) && embedding_of(j, 0u, v) &&
+			      max_abs_diff(v, single_vec) < 1e-6f,
+		      "dimensions == d_model changes nothing");
+	}
+	/* 6. Pooling mode. */
+	{
+		JsonValue j;
+		std::vector<float> last, mean;
+		CHECK(parsed(R"({"input":"abcdef","pooling":"last"})", j) && embedding_of(j, 0u, last) &&
+			      std::fabs(vec_l2(last) - 1.0) < 1e-4,
+		      "last-token pooling");
+		CHECK(max_abs_diff(last, single_vec) > 1e-4f, "last-token pooling differs from the default mean pooling");
+		CHECK(parsed(R"({"input":"abcdef","pooling":"mean"})", j) && embedding_of(j, 0u, mean) &&
+			      max_abs_diff(mean, single_vec) < 1e-6f,
+		      "explicit mean pooling is the default");
+		CHECK(parsed(R"({"input":"x","pooling":"last"})", j), "single-token input with last pooling");
+	}
+	/* 7. Rejected requests are HTTP 400. */
+	{
+		std::string many = R"({"input":[)";
+		for (int i = 0; i < 65; i++)
+			many += (i ? ",\"a\"" : "\"a\"");
+		many += "]}";
+		std::string sixty_four = R"({"input":[)";
+		for (int i = 0; i < 64; i++)
+			sixty_four += (i ? ",\"a\"" : "\"a\"");
+		sixty_four += "]}";
+		JsonValue j;
+		CHECK(parsed(sixty_four, j) && j.find("data")->as_array().size() == 64u, "exactly 64 inputs are accepted");
+		const std::string long_text = std::string(R"({"input":")") + std::string(5000u, 'a') + "\"}";
+		const std::vector<std::pair<std::string, const char *>> bad = {
+			{R"({"model":"x"})", "input"},
+			{R"({"input":""})", "input"},
+			{R"({"input":null})", "input"},
+			{R"({"input":[]})", "input"},
+			{R"({"input":[""]})", "input"},
+			{R"({"input":[[]]})", "input"},
+			{R"({"input":5})", "input"},
+			{R"({"input":[1,"a"]})", "input"},
+			{R"({"input":[-1]})", "token"},
+			{R"({"input":[999999]})", "token"},
+			{R"({"input":[1.5]})", "input"},
+			{many, "64"},
+			{R"({"input":"abc","dimensions":0})", "dimensions"},
+			{R"({"input":"abc","dimensions":-1})", "dimensions"},
+			{R"({"input":"abc","dimensions":65})", "dimensions"},
+			{R"({"input":"abc","dimensions":1.5})", "dimensions"},
+			{R"({"input":"abc","dimensions":"16"})", "dimensions"},
+			{R"({"input":"abc","encoding_format":"int8"})", "encoding_format"},
+			{R"({"input":"abc","encoding_format":5})", "encoding_format"},
+			{R"({"input":"abc","pooling":"max"})", "pooling"},
+			{long_text, "context"},
+		};
+		for (const auto &b : bad) {
+			const std::string r = embed(b.first);
+			CHECK(r.find("400 Bad Request") != std::string::npos && http_body(r).find(b.second) != std::string::npos,
+			      "must reject " + b.first.substr(0, 80) + ": " + http_body(r));
+		}
+		const std::string rg = http_request(port, "GET /v1/embeddings HTTP/1.1\r\nHost: localhost\r\n\r\n");
+		CHECK(rg.find("405 Method Not Allowed") != std::string::npos, "GET is a 405");
+		JsonValue ok;
+		CHECK(parsed(R"({"input":"abc","dimensions":null,"encoding_format":null,"pooling":null,"user":"u"})", ok),
+		      "null optional fields and user are accepted");
+	}
+	/* 8. Embeddings interleave with generation: neither corrupts the other, in both directions. */
+	{
+		const std::string chat_body =
+			R"({"model":"q35-embed","messages":[{"role":"user","content":"abcabc"}],"max_tokens":24,"temperature":0})";
+		const std::string want_chat = first_content(parse_resp_json(post_chat(port, chat_body)));
+		CHECK(!want_chat.empty(), "baseline chat content");
+		std::atomic<int> chat_bad{0}, embed_bad{0};
+		std::atomic<bool> stop_chat{false};
+		std::vector<std::thread> chats;
+		for (int t = 0; t < 2; t++) {
+			chats.emplace_back([&]() {
+				while (!stop_chat.load(std::memory_order_relaxed)) {
+					const std::string r = post_chat(port, chat_body);
+					if (r.find("200 OK") == std::string::npos || first_content(parse_resp_json(r)) != want_chat)
+						chat_bad.fetch_add(1);
+				}
+			});
+		}
+		std::thread embedder([&]() {
+			for (int i = 0; i < 12; i++) {
+				JsonValue j;
+				std::vector<float> v;
+				if (!parsed(R"({"input":"abcdef"})", j) || !embedding_of(j, 0u, v) || max_abs_diff(v, single_vec) > 1e-6f)
+					embed_bad.fetch_add(1);
+			}
+		});
+		embedder.join();
+		stop_chat.store(true, std::memory_order_relaxed);
+		for (auto &t : chats)
+			t.join();
+		CHECK(embed_bad.load() == 0, "embeddings under concurrent generation must equal the idle embedding");
+		CHECK(chat_bad.load() == 0, "generation under concurrent embeddings must equal the idle generation");
+
+		/* 8b. A flood of embeddings cannot starve generation: after every embedding generation gets a turn.
+		 * Each flood request is a 24-input batch, so the worker holds an embedding for far longer than a client
+		 * needs to send the next one and the embedding queue is never empty while the flood runs. */
+		std::string flood_body = R"({"input":[)";
+		for (int i = 0; i < 24; i++)
+			flood_body += std::string(i ? "," : "") + R"("abcdefghijklmnopqrstuvwxyzabcdefghijklmn")";
+		flood_body += "]}";
+		std::vector<float> flood_ref;
+		{
+			JsonValue j;
+			CHECK(parsed(flood_body, j) && embedding_of(j, 0u, flood_ref) && flood_ref.size() == D,
+			      "idle flood-batch embedding");
+		}
+		std::atomic<bool> flood_stop{false};
+		std::atomic<int> flood_bad{0};
+		std::vector<std::thread> flood;
+		for (int t = 0; t < 4; t++) {
+			flood.emplace_back([&]() {
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+				while (!flood_stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
+					JsonValue j;
+					std::vector<float> v;
+					if (!parsed(flood_body, j) || j.find("data")->as_array().size() != 24u ||
+					    !embedding_of(j, 23u, v) || max_abs_diff(v, flood_ref) > 1e-6f)
+						flood_bad.fetch_add(1);
+				}
+			});
+		}
+		/* Let the flood saturate the embedding queue before the first chat arrives. */
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		const auto chat_t0 = std::chrono::steady_clock::now();
+		int chats_ok       = 0;
+		for (int i = 0; i < 3; i++)
+			chats_ok += (first_content(parse_resp_json(post_chat(port, chat_body))) == want_chat) ? 1 : 0;
+		const double chat_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - chat_t0).count();
+		flood_stop.store(true, std::memory_order_relaxed);
+		for (auto &t : flood)
+			t.join();
+		CHECK(flood_bad.load() == 0, "embeddings during a flood still equal the idle embedding");
+		CHECK(chats_ok == 3, "chat requests during an embedding flood succeed with the idle output");
+		CHECK(chat_s < 4.0, "three chat requests took " + std::to_string(chat_s) +
+					    " s under an embedding flood: generation starved");
+	}
+	/* 9. Telemetry. */
+	CHECK(metric_u64(port, "cinder_serve_embedding_requests_total") >= 10u, "embedding request counter");
+	srv.stop();
+
+	/* 10. Metal 4 server vs CPU server: the same pooled vectors. */
+	if (!cpu_only) {
+		ServerOptions mo = so;
+		mo.engine.mode   = ExecMode::SingleMetal;
+		CinderServer msrv;
+		CHECK(msrv.start(mo, &err) == 0 && msrv.wait_ready(30000u, &err) == 0, err.c_str());
+		const uint16_t mport = msrv.bound_port();
+		for (const char *body : {R"({"input":"abcdef","pooling":"last"})", R"({"input":["abc","fedcba"],"dimensions":16})"}) {
+			const std::string mr = post_path(mport, "/v1/embeddings", body);
+			CHECK(mr.find("200 OK") != std::string::npos, "Metal embeddings: " + http_body(mr));
+		}
+		std::vector<float> mv;
+		const JsonValue mj = parse_resp_json(post_path(mport, "/v1/embeddings", R"({"input":"abcdef"})"));
+		CHECK(embedding_of(mj, 0u, mv) && max_abs_diff(mv, single_vec) < 1e-3f,
+		      "Metal server embedding matches the CPU server: " + std::to_string(max_abs_diff(mv, single_vec)));
+		msrv.stop();
+	}
+	std::printf("[PASS] serve_embeddings (%s): string/array/token-id inputs, base64, dimensions, pooling, 400s, "
+		    "interleaved generation%s\n",
+		    cpu_only ? "cpu" : "cpu+metal", cpu_only ? "" : ", Metal parity");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -3176,6 +5107,18 @@ int main(int argc, char **argv)
 	test_serve_structured_outputs(q3_json_dir);
 	test_serve_tool_calls(q3_json_dir, q35_json_dir);
 	test_constrained_requests_use_speculation(tmp_dir);
+	test_sampling_penalties_unit();
+	test_sampling_validation_unit();
+	test_sampling_logprob_unit();
+	test_sampling_engine_parity(q35_dir, cpu_only);
+	test_sampling_logprobs_with_stop_sequences(q35_json_dir);
+	test_sampling_exact_in_every_mode(tmp_dir, q35_dir);
+	test_sampling_engine_admission(q35_dir);
+	test_sampling_survives_preemption(q35_dir);
+	test_serve_sampling_http(q35_dir);
+	test_embed_sequence_engine(q35_dir, tmp_dir, cpu_only);
+	test_embed_sequence_inkling2(tmp_dir, cpu_only);
+	test_serve_embeddings(q35_dir, cpu_only);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);

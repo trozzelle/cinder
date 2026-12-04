@@ -3,7 +3,10 @@
  *
  * Shared hardened token sampling (double-precision softmax subtraction,
  * std::isfinite guards against NaN/Inf/subnormal temperatures) used by
- * DualGpuEngine's unified execution loop (engine/scheduler_exec.cpp).
+ * DualGpuEngine's unified execution loop (engine/scheduler_exec.cpp), plus the
+ * OpenAI sampling-parity helpers (frequency/presence penalties, logit_bias and
+ * per-token log-probabilities, implemented in engine/sampling.cpp). None of it
+ * touches a GPU.
  */
 #ifndef CINDER_ENGINE_SAMPLING_H
 #define CINDER_ENGINE_SAMPLING_H
@@ -16,10 +19,67 @@
 #include <cstdint>
 #include <limits>
 #include <random>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace cinder {
+
+/*
+ * Hard request caps; a request beyond any of them is rejected with HTTP 400:
+ * |frequency_penalty|, |presence_penalty| <= 2, logit_bias <= 256 entries with |bias| <= 100,
+ * top_logprobs <= 20.
+ */
+inline constexpr float    kMaxSamplingPenalty  = 2.0f;
+inline constexpr float    kMaxLogitBias        = 100.0f;
+inline constexpr size_t   kMaxLogitBiasEntries = 256u;
+inline constexpr uint32_t kMaxTopLogprobs      = 20u;
+
+struct SamplingPenalties {
+	float frequency_penalty = 0.0f;
+	float presence_penalty  = 0.0f;
+	std::vector<std::pair<int32_t, float>> logit_bias;
+
+	bool empty() const
+	{
+		return frequency_penalty == 0.0f && presence_penalty == 0.0f && logit_bias.empty();
+	}
+};
+
+/*
+ * Returns 0 when the penalties are within the request caps (finite values, ids in [0, vocab_size)),
+ * otherwise -EINVAL with a message naming the offending field in *err.
+ */
+int validate_sampling_penalties(const SamplingPenalties &p, uint32_t vocab_size, std::string *err);
+
+/*
+ * Returns 0 when top_logprobs <= 20 and, if non-zero, include_logprobs is set; otherwise -EINVAL with a
+ * message naming top_logprobs in *err.
+ */
+int validate_logprobs_request(bool include_logprobs, uint32_t top_logprobs, std::string *err);
+
+/*
+ * In place on the host logits row, strictly BEFORE TokenConstraint::mask_logits() so a grammar-forbidden
+ * token stays -inf: subtracts frequency_penalty * count + presence_penalty from every token of gen_counts
+ * (the tokens generated so far; the prompt does not count), then adds every logit_bias entry. Ids outside
+ * [0, vocab_size) are ignored and a -inf logit stays -inf.
+ */
+void apply_sampling_penalties_and_bias(float *logits,
+				       uint32_t vocab_size,
+				       const SamplingPenalties &p,
+				       const std::unordered_map<int32_t, uint32_t> &gen_counts);
+
+/*
+ * Exact log-softmax (max-subtracted, accumulated in double) of chosen_id and of the top_k most likely
+ * tokens over the finite entries of logits; -inf and NaN entries (grammar-masked tokens) take no part.
+ * top is sorted by descending logprob, lower token id first on ties, and holds fewer than top_k entries
+ * when fewer finite logits exist. Compute it only when a request asked for logprobs.
+ */
+TokenLogprob compute_token_logprob(const float *logits,
+				   uint32_t vocab_size,
+				   int32_t chosen_id,
+				   uint32_t top_k);
 
 inline bool is_stochastic_temperature(float temperature)
 {

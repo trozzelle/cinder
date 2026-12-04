@@ -685,7 +685,6 @@ public:
 		    depth_.visit_idx != static_cast<uint32_t>(schedule_.size()) ||
 		    depth_.nb == 0u || !lm_head_.valid())
 			return -EINVAL;
-		const uint32_t d = cfg_.d_model;
 		const uint32_t first = last_token_only ? n_tokens - 1u : 0u;
 		const uint32_t n_out = last_token_only ? 1u : n_tokens;
 		const uint32_t vocab = cfg_.vocab_size; /* unpadded rows only */
@@ -700,12 +699,7 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			/* Depth mix of the final residual stream with every block state, then output norm. */
-			encode_mix(enc, at(scratch_.blk), block_stride(), depth_.nb,
-				   at(scratch_.hidden), first, n_out, at(output_res_query_), 1u, nil,
-				   at(scratch_.head_h));
-			encode_rmsnorm(enc, at(scratch_.head_h), output_norm_w_, at(scratch_.head_h), n_out, d,
-				       cfg_.rms_eps);
+			encode_depth_head(enc, first, n_out);
 			mm(enc, at(scratch_.head_h), n_out, lm_head_, logits_buf_);
 			const float cap = cfg_.inkling2.final_logit_softcap;
 			if (cap > 0.0f) {
@@ -728,6 +722,49 @@ public:
 				std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
 		}
 		return rc;
+	}
+
+	/* Embedding rows: depth head and output norm of every token, before lm_head and the logit softcap. */
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!out_hidden || n_tokens == 0u || n_tokens > n_hidden_ ||
+		    n_tokens > depth_.n_tokens ||
+		    depth_.visit_idx != static_cast<uint32_t>(schedule_.size()) ||
+		    depth_.nb == 0u)
+			return -EINVAL;
+
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+			if (enc == nil)
+				return -ENOMEM;
+
+			encode_depth_head(enc, 0u, n_tokens);
+			[enc endEncoding];
+			if (enc_err_ != 0) {
+				rc = enc_err_;
+				enc_err_ = 0;
+				return rc;
+			}
+			rc = commit_and_wait(cb);
+			if (rc == 0)
+				std::memcpy(out_hidden, [scratch_.head_h contents],
+					    f32_bytes(static_cast<size_t>(n_tokens) * cfg_.d_model));
+		}
+		return rc;
+	}
+
+	/* Depth mix of the final residual stream with every block state, then the output norm, into scratch_.head_h. */
+	void encode_depth_head(id<MTLComputeCommandEncoder> enc, uint32_t first, uint32_t n_out)
+	{
+		encode_mix(enc, at(scratch_.blk), block_stride(), depth_.nb,
+			   at(scratch_.hidden), first, n_out, at(output_res_query_), 1u, nil,
+			   at(scratch_.head_h));
+		encode_rmsnorm(enc, at(scratch_.head_h), output_norm_w_, at(scratch_.head_h), n_out, cfg_.d_model,
+			       cfg_.rms_eps);
 	}
 
 	/*

@@ -1254,6 +1254,44 @@ public:
 		return rc;
 	}
 
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!has_head_ || !out_hidden || n_tokens == 0u)
+			return -EINVAL;
+		if (!hc_head_.valid && output_norm_w_ == nil)
+			return -EINVAL;
+		if (scratch_tokens_ < n_tokens || hidden_buf_ == nil || x_norm_buf_ == nil)
+			return -EINVAL;
+
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil)
+				return -ENOMEM;
+
+			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+			if (enc == nil)
+				return -ENOMEM;
+
+			if (hc_head_.valid) {
+				encode_mhc_pre_mix(enc, hidden_buf_, 0u, hc_head_, n_tokens, x_norm_buf_, nil);
+			} else {
+				encode_rmsnorm(enc, hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
+					       n_tokens, cfg_.d_model, cfg_.rms_eps);
+			}
+
+			[enc endEncoding];
+			rc = commit_and_wait(cb);
+			if (rc == 0) {
+				std::memcpy(out_hidden, [x_norm_buf_ contents],
+					    static_cast<size_t>(n_tokens) * cfg_.d_model * sizeof(float));
+				/* x_norm_buf_ now holds this head output, so any recorded MTP boundary state is stale. */
+				h_nextn_tokens_ = 0u;
+			}
+		}
+		return rc;
+	}
+
 	int write_hidden_to_shared(cinder_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,

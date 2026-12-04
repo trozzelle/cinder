@@ -5,6 +5,9 @@
  * (`cinder-serve`) wrapping DualGpuEngine with bounded FIFO queueing,
  * incremental <think> reasoning parsing, disconnect cancellation, clean
  * SIGTERM drain for llama-swap, and /v1/status + /metrics telemetry.
+ * Chat and text completions honour frequency/presence penalties, logit_bias and
+ * logprobs; /v1/embeddings pools the model's final hidden states (mean or last
+ * token) and runs between generation rounds on the same engine.
  */
 #ifndef CINDER_ENGINE_SERVER_H
 #define CINDER_ENGINE_SERVER_H
@@ -76,17 +79,45 @@ private:
 		Stopping = 3,
 	};
 
+	/*
+	 * One entry of PendingJob::token_queue, in the exact order the engine produced it: a text piece, or (for a
+	 * request with logprobs) the logprob of a token, which always precedes the text that completes the token.
+	 */
+	struct QueuedToken {
+		int32_t      id         = -1;
+		std::string  piece;
+		bool         is_logprob = false;
+		TokenLogprob logprob;
+	};
+
 	struct PendingJob {
 		GenerateRequest req;
 		RunStats        stats;
 		TokenCallback   on_token;
+		TokenLogprobCallback on_logprob;
 		std::atomic<bool> cancel_flag{false};
 		std::mutex      mu;
 		std::condition_variable cv;
-		std::deque<std::pair<int32_t, std::string>> token_queue;
+		std::deque<QueuedToken> token_queue;
 		bool            done = false;
 		int             rc   = 0;
 		std::string     err;
+	};
+
+	/*
+	 * One POST /v1/embeddings request. The worker thread runs it between generation steps, only once the
+	 * engine is idle, so it can never share a backend slot with an active request.
+	 */
+	struct EmbedJob {
+		std::vector<std::vector<int32_t>> inputs;
+		EmbedPoolMode                     pool = EmbedPoolMode::Mean;
+		std::vector<std::vector<float>>   out; /* one L2-normalized d_model vector per input */
+		std::atomic<bool>                 cancel_flag{false};
+		std::mutex                        mu;
+		std::condition_variable           cv;
+		bool                              done = false;
+		int                               rc   = 0;
+		std::string                       err;
 	};
 
 	ServerOptions            opts_;
@@ -107,6 +138,7 @@ private:
 	mutable std::mutex       queue_mu_;
 	std::condition_variable  queue_cv_;
 	std::deque<std::shared_ptr<PendingJob>> queue_;
+	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
 	std::atomic<bool>        stop_requested_{false};
 
 	/* Active HTTP client handler threads & sockets */
@@ -127,6 +159,7 @@ private:
 	std::atomic<uint64_t>    req_id_counter_{0u};
 	std::atomic<uint64_t>    constrained_requests_total_{0u};
 	std::atomic<uint64_t>    tool_calls_total_{0u};
+	std::atomic<uint64_t>    embedding_requests_total_{0u};
 
 	/* Shared token trie for grammar-constrained requests (built on first use). */
 	std::mutex                       trie_mu_;
@@ -145,15 +178,22 @@ private:
 
 	void fail_pending_jobs(std::deque<std::shared_ptr<PendingJob>> &jobs,
 			       const char *err_msg) const;
+	void fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
+				     const char *err_msg) const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
 
 	int enqueue_and_wait(int fd,
 			     const std::shared_ptr<PendingJob> &job,
 			     const char *&reject_msg);
+	int enqueue_embed_and_wait(int fd,
+				   const std::shared_ptr<EmbedJob> &job,
+				   const char *&reject_msg);
+	void run_embed_job(const std::shared_ptr<EmbedJob> &job);
 	bool parse_ready_json_request(int fd, const std::string &body, JsonValue &out);
 
 	void handle_chat_completions(int fd, const std::string &body);
 	void handle_completions(int fd, const std::string &body);
+	void handle_embeddings(int fd, const std::string &body);
 };
 
 } /* namespace cinder */

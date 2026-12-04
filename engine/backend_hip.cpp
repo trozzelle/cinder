@@ -1377,6 +1377,35 @@ public:
 		return sync();
 	}
 
+	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
+	{
+		if (!has_head_ || !out_hidden || n_tokens == 0u)
+			return -EINVAL;
+		if (!cfg_.has_mhc() && !output_norm_w_)
+			return -EINVAL;
+		if (cfg_.has_mhc() && !hc_head_.valid)
+			return -EINVAL;
+		if (scratch_tokens_ < n_tokens || !hidden_buf_ || !x_norm_buf_)
+			return -EINVAL;
+
+		int rc = 0;
+		if (cfg_.has_mhc()) {
+			rc = run_mhc_pre_mix(hidden_buf_, 0u, hc_head_, n_tokens, x_norm_buf_, nullptr);
+		} else {
+			rc = launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, x_norm_buf_,
+					    n_tokens, cfg_.d_model, cfg_.rms_eps);
+		}
+		if (rc != 0)
+			return rc;
+
+		rc = memcpy_async(out_hidden, x_norm_buf_,
+				  static_cast<size_t>(n_tokens) * cfg_.d_model * sizeof(float),
+				  kHipMemcpyDeviceToHost);
+		if (rc != 0)
+			return rc;
+		return sync();
+	}
+
 	int write_hidden_to_shared(cinder_metal_buf_t *shared,
 				   size_t byte_offset,
 				   uint32_t n_tokens,
