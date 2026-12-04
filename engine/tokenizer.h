@@ -25,12 +25,15 @@ namespace cinder {
  *   - Qwen XML (qwen35, qwen35moe, qwen4exp):
  *       <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
  *   - Llama 3.x JSON: {"name": ..., "parameters": {...}}
+ *   - Inkling 2 JSON (inkling2_loop):
+ *       <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
  */
 enum class ToolCallFormat : uint8_t {
 	None       = 0,
 	Hermes     = 1,
 	QwenXml    = 2,
 	Llama3Json = 3,
+	Inkling2   = 4,
 };
 
 ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens);
@@ -51,6 +54,7 @@ struct ChatMessage {
 	std::string reasoning_content{};        /* assistant history (optional) */
 	std::vector<ChatToolCall> tool_calls{}; /* assistant history (optional) */
 	std::string tool_call_id{};             /* tool role (optional) */
+	std::string name{};                     /* tool role: function name; assistant: participant name (optional) */
 };
 
 /*
@@ -126,7 +130,10 @@ public:
 	int32_t  eos_id() const { return eos_id_; }
 	bool     is_eos(int32_t id) const;
 	std::vector<int32_t> eos_token_ids() const;
-	/* Control tokens (chat-turn markers, BOS/EOS, ...) that grammar-constrained decoding never emits. */
+	/*
+	 * Control tokens (chat-turn markers, BOS/EOS, ...) that grammar-constrained decoding never emits. Inkling 2's
+	 * <|message_model|>, <|content_invoke_tool_json|> and <|end_message|> are not: its tool-call grammar spells them out.
+	 */
 	bool     is_control_token(int32_t id) const;
 	/* True for Llama 3.x header-token vocabularies (<|start_header_id|> chat format). */
 	bool     has_llama3_chat_tokens() const;

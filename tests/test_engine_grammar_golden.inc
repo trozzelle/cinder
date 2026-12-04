@@ -431,3 +431,92 @@ const char *const kGoldenQwen3EmptySystem =
 	"Hi<|im_end|>\n"
 	"<|im_start|>assistant\n";
 
+/*
+ * Golden renders of the Inkling 2 Mini chat template (the GGUF tokenizer.chat_template, rendered with the
+ * transformers Jinja environment: tojson sorts keys and uses compact separators, tool call arguments arrive
+ * parsed).
+ */
+const char *const kGoldenInkling2ToolCall =
+	"<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"description\":\"City name\",\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>"
+	"<|message_system|><|content_text|>You are helpful.<|end_message|>"
+	"<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+	"<|message_user|><|content_text|>Weather in Paris?<|end_message|>"
+	"<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":2,\"metric\":true,\"opts\":{\"unit\":\"C\"}}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>get_weather<|content_text|>{\"temp\": 20}<|end_message|>";
+
+const char *const kGoldenInkling2ParallelCalls =
+	"<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"description\":\"City name\",\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>"
+	"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	"<|message_user|><|content_text|>Compare Paris and Rome.<|end_message|>"
+	"<|message_model|><|content_text|>Let me check.<|end_message|>"
+	"<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}<|end_message|>"
+	"<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Rome\"}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>get_weather<|content_text|>sunny<|end_message|>"
+	"<|message_tool|>get_weather<|content_text|>rain<|end_message|>";
+
+const char *const kGoldenInkling2ReasoningHistory =
+	"<|message_system|><|content_text|>S1<|end_message|>"
+	"<|message_system|><|content_text|>S2<|end_message|>"
+	"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	"<|message_user|><|content_text|>Weather in Paris?<|end_message|>"
+	"<|message_model|><|content_thinking|>Need the weather tool.<|end_message|>"
+	"<|message_model|><|content_text|>Checking.<|end_message|>"
+	"<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"days\":1}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>get_weather<|content_text|>20C<|end_message|>"
+	"<|message_model|><|content_thinking|>Report it.<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_user|><|content_text|>Thanks<|end_message|>"
+	"<|message_system|><|content_text|>Late system<|end_message|>"
+	"<|message_model|><|content_text|><|end_message|>"
+	"<|content_model_end_sampling|>";
+
+const char *const kGoldenInkling2RichTools =
+	"<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Café \\\"quoted\\\" \\\\ back\\nline 日本\",\"name\":\"zeta_search\",\"parameters\":{\"properties\":{\"limit\":{\"default\":10,\"maximum\":50,\"minimum\":1,\"type\":\"integer\"},\"mode\":{\"enum\":[\"fast\",\"slow\",null,3,true,1.5]},\"opts\":{\"additionalProperties\":false,\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]},\"z\":{\"type\":\"boolean\"}},\"type\":\"object\"},\"query\":{\"minLength\":1,\"pattern\":\"^[a-z]+$\",\"type\":\"string\"},\"ratio\":{\"maximum\":1e-05,\"minimum\":0.5,\"multipleOf\":0.25,\"type\":\"number\"}},\"required\":[\"query\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"alpha_noop\",\"parameters\":{},\"type\":\"function\"},{\"description\":\"\",\"name\":\"mid_empty\",\"parameters\":{},\"type\":\"function\"}]<|end_message|>"
+	"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	"<|message_user|><|content_text|>Search.<|end_message|>"
+	"<|message_model|>zeta_search<|content_invoke_tool_json|>{\"name\":\"zeta_search\",\"args\":{\"limit\":3,\"list\":[{\"b\":1,\"a\":2},1.5,\"x\\\"y\"],\"opts\":{\"z\":true,\"a\":null},\"query\":\"café 日\",\"ratio\":0.5}}<|end_message|>"
+	"<|message_model|>alpha_noop<|content_invoke_tool_json|>{\"name\":\"alpha_noop\",\"args\":{}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>alpha_noop<|content_text|>ok<|end_message|>"
+	"<|message_tool|><|content_text|>orphan<|end_message|>"
+	"<|message_tool|><|content_text|>nameless<|end_message|>";
+
+const char *const kGoldenInkling2ToolsSystemOnly =
+	"<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"description\":\"City name\",\"type\":\"string\"},\"days\":{\"type\":\"integer\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|>"
+	"<|message_system|><|content_text|>S<|end_message|>"
+	"<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
+
+const char *const kGoldenInkling2ToolNames =
+	"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	"<|message_user|><|content_text|>Weather in Paris?<|end_message|>"
+	"<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>legacy_fn<|content_text|>x<|end_message|>"
+	"<|message_tool|>only_name<|content_text|>y<|end_message|>";
+
+const char *const kGoldenInkling2DuplicateCallIds =
+	"<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+	"<|message_user|><|content_text|>Go.<|end_message|>"
+	"<|message_model|>alpha<|content_invoke_tool_json|>{\"name\":\"alpha\",\"args\":{}}<|end_message|>"
+	"<|message_model|>beta<|content_invoke_tool_json|>{\"name\":\"beta\",\"args\":{\"k\":1}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>alphabeta<|content_text|>r<|end_message|>";
+
+const char *const kGoldenInkling2AssistantName =
+	"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	"<|message_user|><|content_text|>Hi<|end_message|>"
+	"<|message_model|>get_weather<|content_thinking|>r<|end_message|>"
+	"<|message_model|>get_weather<|content_text|>c<|end_message|>"
+	"<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"a\":1}}<|end_message|>"
+	"<|content_model_end_sampling|>"
+	"<|message_tool|>get_weather<|content_text|>res<|end_message|>"
+	"<|message_model|>bot<|content_text|>hello<|end_message|>"
+	"<|content_model_end_sampling|>";
+
+const char *const kGoldenInkling2FlatTools =
+	"<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Flat tool\",\"name\":\"flat\",\"parameters\":{\"properties\":{\"q\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"c2\",\"parameters\":{},\"type\":\"custom\"}]<|end_message|>"
+	"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	"<|message_user|><|content_text|>x<|end_message|>";

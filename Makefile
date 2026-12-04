@@ -1264,7 +1264,7 @@ build/test_engine_parity: tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) $(MET
 		-framework Metal -framework Foundation -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_serve: tests/test_engine_serve.cpp $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/server.o $(METAL_DYLIB)
+build/test_engine_serve: tests/test_engine_serve.cpp tests/inkling2_synth.h $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/server.o $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_serve.cpp $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/server.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \

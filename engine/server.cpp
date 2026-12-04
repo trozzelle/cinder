@@ -630,6 +630,10 @@ int parse_chat_messages(const JsonValue &msgs, std::vector<ChatMessage> &out, st
 			if (const JsonValue *id = mv.find("tool_call_id"); id && id->is_string())
 				cm.tool_call_id = id->as_string();
 		}
+		if (cm.role == "assistant" || cm.role == "tool") {
+			if (const JsonValue *nm = mv.find("name"); nm && nm->is_string())
+				cm.name = nm->as_string();
+		}
 		out.push_back(std::move(cm));
 	}
 	return 0;

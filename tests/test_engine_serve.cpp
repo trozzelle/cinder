@@ -9,6 +9,7 @@
  *   - Live loopback CinderServer (/health, /v1/models, /v1/status, /metrics,
  *     /v1/chat/completions streaming & non-streaming, /v1/completions, disconnect cancel, stop())
  */
+#include "inkling2_synth.h"
 #include "json.h"
 #include "prefix_cache.h"
 #include "reasoning_parser.h"
@@ -2822,6 +2823,338 @@ void test_serve_tool_calls(const fs::path &q3_dir, const fs::path &q35_dir)
 	std::printf("[PASS] serve_tool_calls (hermes + qwen-xml, required/named/parallel, SSE, multi-turn, none, 400s)\n");
 }
 
+/* The tokens of the Inkling 2 chat template; the end of sampling token is the EOS. */
+const char *const kInk2ChatTokens[] = {
+	"<|message_user|>",     "<|message_model|>",    "<|message_system|>", "<|message_tool|>",
+	"<|content_text|>",     "<|content_thinking|>", "<|content_xml|>",    "<|content_invoke_tool_json|>",
+	"<|end_message|>",      "<|content_model_end_sampling|>",
+};
+
+/*
+ * Synthetic inkling2_loop checkpoint (random weights, the ink2_synth recipe) whose tokenizer spells JSON and carries the Inkling 2
+ * chat tokens, so the server can constrain, parse and stream native tool calls. Returns the path ("" on failure).
+ */
+std::string write_ink2_tool_model(const std::string &path, uint32_t seed)
+{
+	using namespace ink2_synth;
+	std::vector<std::string> vocab;
+	std::vector<uint32_t>    types;
+	auto add = [&](const std::string &tok, uint32_t type) {
+		vocab.push_back(tok);
+		types.push_back(type);
+	};
+	for (int c = 0x20; c < 0x7F; c++)
+		add(gpt2_spell(std::string(1, static_cast<char>(c))), 1u);
+	add(gpt2_spell("\n"), 1u);
+	for (const char *piece : {"get_weather", "get_time", "Paris", "Rome", "city", "unit", "UTC"})
+		add(piece, 1u);
+	for (const char *marker : kInk2ChatTokens)
+		add(marker, 3u);
+	const uint32_t V    = static_cast<uint32_t>(vocab.size());
+	const uint32_t Vpad = (V + 31u) & ~31u;
+	const uint32_t eos  = V - 1u;
+
+	Synth s(seed);
+	GgufWriter w;
+	const std::string a = "inkling2_loop.";
+	w.str("general.architecture", "inkling2_loop");
+	w.u32(a + "block_count", kLayers);
+	w.u32(a + "context_length", 4096u);
+	w.u32(a + "embedding_length", kD);
+	w.u32(a + "feed_forward_length", kFf);
+	w.u32_arr(a + "attention.head_count", std::vector<uint32_t>(kLayers, kH));
+	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(kLayers, kHkv));
+	w.f32(a + "attention.layer_norm_rms_epsilon", 1e-6f);
+	w.u32(a + "expert_count", kExperts);
+	w.u32(a + "expert_used_count", kTopK);
+	w.u32(a + "attention.key_length", kHd);
+	w.u32(a + "attention.value_length", kHd);
+	w.u32(a + "attention.key_length_swa", kHd);
+	w.u32(a + "attention.value_length_swa", kHd);
+	w.u32(a + "loop.count", kPasses);
+	w.u32(a + "loop.start", kLoopStart);
+	w.u32(a + "loop.end", kLoopEnd);
+	w.u32(a + "loop.gate_rank", kRank);
+	w.boolean(a + "loop.varying", false);
+	w.u32(a + "vocab_size", Vpad);
+	w.u32(a + "vocab_size_unpadded", V);
+	w.u32(a + "expert_feed_forward_length", kFf);
+	w.u32(a + "rope.dimension_count", 0u);
+	w.u32(a + "attention.sliding_window", kWindow);
+	std::vector<bool> pattern;
+	for (uint32_t l = 0u; l < kLayers; l++)
+		pattern.push_back(is_swa_layer(l));
+	w.bool_arr(a + "attention.sliding_window_pattern", pattern);
+	w.u32(a + "shortconv.l_cache", kConv);
+	w.f32(a + "expert_weights_scale", 8.0f);
+	w.f32(a + "activation.situ_beta", 4.0f);
+	w.f32(a + "activation.situ_linear_beta", 25.0f);
+	w.u32(a + "attn_res.block_size", kBlock);
+	w.f32(a + "final_logit_softcapping", kSoftcap);
+	w.u32(a + "attention.relative_length", kRel);
+	w.u32(a + "attention.relative_extent", kExtent);
+	w.f32(a + "attention.qk_clip", kQkClip);
+	w.f32(a + "attention.relative_clip", kRelClip);
+	w.u32(a + "attention.log_scale_floor", kLogFloor);
+	w.f32(a + "attention.log_scale_alpha", kAlpha);
+	w.str("tokenizer.ggml.model", "gpt2");
+	w.str("tokenizer.ggml.pre", "inkling2");
+	w.str_arr("tokenizer.ggml.tokens", vocab);
+	w.u32_arr("tokenizer.ggml.token_type", types);
+	w.u32("tokenizer.ggml.eos_token_id", eos);
+
+	const uint32_t qd = kH * kHd, kvd = kHkv * kHd;
+	w.tensor("token_embd.weight", {kD, Vpad}, kTypeQ8_0, s.q8_0(kD * Vpad, 0.01f));
+	w.tensor("token_embd_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+	w.tensor("output.weight", {kD, Vpad}, kTypeQ8_0, s.q8_0(kD * Vpad, 0.004f));
+	w.tensor("output_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+	w.tensor("output_res_query.weight", {kD}, kTypeF32, s.f32(kD, 0.5f));
+	for (uint32_t l = 0u; l < kLayers; l++) {
+		const std::string b = "blk." + std::to_string(l) + ".";
+		const bool swa = is_swa_layer(l);
+		const uint32_t ext = swa ? kWindow : kExtent;
+		w.tensor(b + "attn_q.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		w.tensor(b + "attn_k.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
+		w.tensor(b + "attn_v.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
+		w.tensor(b + "attn_output.weight", {qd, kD}, kTypeQ8_0, s.q8_0(qd * kD, 0.003f));
+		w.tensor(b + "attn_gate.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		w.tensor(b + "attn_rel.weight", {kD, kH * kRel}, kTypeQ8_0, s.q8_0(kD * kH * kRel, 0.003f));
+		w.tensor(b + "attn_sink_proj.weight", {kD, kH}, kTypeBf16, s.bf16(kD * kH, 0.2f));
+		w.tensor(b + "attn_q_clip.weight", {kHd, kH}, kTypeF32, s.f32(kHd * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_rel_clip.weight", {kRel, kH}, kTypeF32, s.f32(kRel * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_rel_bias.weight", {kRel, ext}, kTypeF32, s.f32(kRel * ext, 0.8f));
+		w.tensor(b + "attn_k_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));
+		w.tensor(b + "attn_v_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));
+		w.tensor(b + "attn_post_conv.weight", {kConv, kD}, kTypeF32, s.f32(kConv * kD, 0.5f));
+		w.tensor(b + "ffn_post_conv.weight", {kConv, kD}, kTypeF32, s.f32(kConv * kD, 0.5f));
+		if (swa) {
+			w.tensor(b + "attn_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+		} else {
+			w.tensor(b + "attn_q_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_k_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_v_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_k_conv_proj.weight", {kD, kConv * kHkv}, kTypeBf16, s.bf16(kD * kConv * kHkv, 0.1f));
+			w.tensor(b + "attn_v_conv_proj.weight", {kD, kConv * kHkv}, kTypeBf16, s.bf16(kD * kConv * kHkv, 0.1f));
+		}
+		if (l > 0u) {
+			const uint32_t nq = swa ? 1u : 3u;
+			w.tensor(b + "attn_res_query.weight", {kD, nq}, kTypeF32, s.f32(kD * nq, 0.5f));
+		}
+		w.tensor(b + "ffn_res_query.weight", {kD}, kTypeF32, s.f32(kD, 0.5f));
+		w.tensor(b + "ffn_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+		w.tensor(b + "ffn_gate_inp.weight", {kD, kExperts}, kTypeF32, s.f32(kD * kExperts, 0.3f));
+		w.tensor(b + "exp_probs_b.bias", {kExperts}, kTypeF32, s.f32(kExperts, 0.2f));
+		if (l < 4u) {
+			w.tensor(b + "ffn_gate_up_exps.weight", {kD, 2u * kFf, kExperts}, kTypeNvfp4,
+				 s.nvfp4(static_cast<size_t>(kD) * 2u * kFf * kExperts));
+			w.tensor(b + "ffn_down_exps.weight", {kFf, kD, kExperts}, kTypeNvfp4, s.nvfp4(static_cast<size_t>(kFf) * kD * kExperts));
+			w.tensor(b + "ffn_gate_up_exps.scale", {kExperts}, kTypeF32, s.f32(kExperts, 0.3f, 1.0f));
+			w.tensor(b + "ffn_down_exps.scale", {kExperts}, kTypeF32, s.f32(kExperts, 0.3f, 1.0f));
+		} else {
+			w.tensor(b + "ffn_gate_up_exps.weight", {kD, 2u * kFf, kExperts}, kTypeQ8_0,
+				 s.q8_0(static_cast<size_t>(kD) * 2u * kFf * kExperts, 0.002f));
+			w.tensor(b + "ffn_down_exps.weight", {kFf, kD, kExperts}, kTypeQ8_0,
+				 s.q8_0(static_cast<size_t>(kFf) * kD * kExperts, 0.002f));
+		}
+		if (l >= kLoopStart && l < kLoopEnd) {
+			w.tensor(b + "loop_msg_query.weight", {kD, 4u}, kTypeF32, s.f32(kD * 4u, 0.5f));
+			for (const char *c : {"q", "k", "v", "ffn"}) {
+				const std::string cb = b + "loop_" + c + "_ctrl_";
+				w.tensor(cb + "down.weight", {2u * kD, kRank}, kTypeF32, s.f32(2u * kD * kRank, 0.2f));
+				w.tensor(cb + "gain.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
+				w.tensor(cb + "forget.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
+			}
+		}
+	}
+	return w.write(path) ? path : std::string();
+}
+
+/* choices[0].message.tool_calls of a chat completion (nullptr when absent). */
+const JsonValue *message_tool_calls(const JsonValue &j)
+{
+	const JsonValue *ch  = first_choice(j);
+	const JsonValue *msg = ch ? ch->find("message") : nullptr;
+	return msg ? msg->find("tool_calls") : nullptr;
+}
+
+int64_t usage_prompt_tokens(const JsonValue &j)
+{
+	const JsonValue *u = j.is_object() ? j.find("usage") : nullptr;
+	const JsonValue *p = u ? u->find("prompt_tokens") : nullptr;
+	return p ? p->as_int(-1) : -1;
+}
+
+/*
+ * Inkling 2 serves native tool calls: the prompt carries the declaration, calls and results in the chat template's markup,
+ * forced calls are constrained to the exact <|message_model|>NAME<|content_invoke_tool_json|>{...}<|end_message|> form (the
+ * marker tokens are emitted as single tokens) and parsed back into OpenAI tool_calls, whole or streamed.
+ */
+void test_serve_inkling2_tool_calls(const fs::path &tmp_root)
+{
+	const fs::path model = tmp_root / "ink2_tools.gguf";
+	CHECK(!write_ink2_tool_model(model.string(), 11u).empty(), "write the synthetic inkling2 checkpoint");
+	GgufFile gf;
+	Tokenizer tok;
+	std::string err;
+	CHECK(gf.open(model.string(), &err) == 0 && tok.load_from_gguf(gf, &err) == 0, err);
+
+	ServerOptions so             = constrained_server_opts(model, "ink2-tools");
+	so.engine.prefix_cache_slots = 0u;
+	CinderServer srv;
+	CHECK(srv.start(so, &err) == 0, err.c_str());
+	CHECK(srv.wait_ready(30000u, &err) == 0, err.c_str());
+	const uint16_t port        = srv.bound_port();
+	const std::string no_think = R"("chat_template_kwargs":{"enable_thinking":false})";
+	JsonValue tools_json;
+	CHECK(json_parse(kTestTools, tools_json) == 0, "tools JSON");
+
+	auto req = [&](const std::string &messages, const std::string &choice, const std::string &extra) {
+		return std::string(R"({"model":"ink2-tools","messages":)") + messages + "," + no_think +
+		       R"(,"temperature":0,"max_tokens":400,"tools":)" + kTestTools + R"(,"tool_choice":)" + choice + extra + "}";
+	};
+	auto prompt_len = [&](const std::vector<ChatMessage> &msgs, bool with_tools) {
+		std::vector<int32_t> ids;
+		tok.format_messages(ArchKind::Inkling2Loop, msgs, true, /*enable_thinking=*/false, ids, nullptr, with_tools ? &tools_json : nullptr);
+		return static_cast<int64_t>(ids.size());
+	};
+	auto user = [](const char *content) {
+		ChatMessage m;
+		m.role    = "user";
+		m.content = content;
+		return m;
+	};
+	const std::string weather_q = R"([{"role":"user","content":"Weather in Paris?"}])";
+
+	/* 1. Required, one call, non-streaming: schema-valid call, null content, and the prompt is the template's render. */
+	{
+		const std::string r = post_chat(port, req(weather_q, R"("required")", R"(,"parallel_tool_calls":false)"));
+		CHECK(r.find("200 OK") != std::string::npos, "required tool call request: " + http_body(r));
+		const JsonValue j    = parse_resp_json(r);
+		const JsonValue *chp = first_choice(j);
+		const JsonValue *tcs = message_tool_calls(j);
+		CHECK(chp && chp->find("finish_reason")->as_string() == "tool_calls" && chp->find("message")->find("content")->is_null() &&
+			      tcs && tcs->as_array().size() == 1u && tool_call_ok(tcs->as_array()[0]),
+		      "one schema-valid call with null content: " + http_body(r));
+		CHECK(usage_prompt_tokens(j) == prompt_len({user("Weather in Paris?")}, true),
+		      "the prompt carries the tool declaration: " + std::to_string(usage_prompt_tokens(j)) + " vs " +
+			      std::to_string(prompt_len({user("Weather in Paris?")}, true)));
+	}
+	/* 2. Named function, streaming: one complete tool_calls delta, no content leaks (markers and JSON are held back). */
+	{
+		const SseSummary s = summarize_sse(post_chat(port, req(weather_q, R"({"type":"function","function":{"name":"get_time"}})",
+								       R"(,"stream":true,"parallel_tool_calls":false)")));
+		CHECK(s.done && s.finish == "tool_calls" && s.tool_calls.size() == 1u && s.tool_calls[0].find("index")->as_int(-1) == 0 &&
+			      tool_call_ok(s.tool_calls[0], "get_time") && s.content.empty(),
+		      "streamed named tool call, content='" + s.content + "'");
+	}
+	/* 3. Required with parallel calls allowed: every completed call is valid. */
+	{
+		const JsonValue j    = parse_resp_json(post_chat(port, req(weather_q, R"("required")", "")));
+		const JsonValue *chp = first_choice(j);
+		const JsonValue *tcs = message_tool_calls(j);
+		CHECK(chp && chp->find("finish_reason") && tcs && !tcs->as_array().empty(), "parallel tool calls response");
+		const std::string fr = chp->find("finish_reason")->as_string();
+		CHECK(fr == "tool_calls" || fr == "length", "parallel tool calls finish: " + fr);
+		for (const JsonValue &tc : tcs->as_array())
+			CHECK(tool_call_ok(tc), "parallel tool call valid: " + json_stringify(tc));
+	}
+	/* 3b. Streaming parallel calls: indexed in order, each complete and valid. */
+	{
+		const SseSummary s = summarize_sse(post_chat(port, req(weather_q, R"("required")", R"(,"stream":true)")));
+		CHECK(s.done && !s.tool_calls.empty() && (s.finish == "tool_calls" || s.finish == "length"),
+		      "streamed parallel calls: finish=" + s.finish);
+		for (size_t i = 0; i < s.tool_calls.size(); i++)
+			CHECK(s.tool_calls[i].find("index")->as_int(-1) == static_cast<int64_t>(i) && tool_call_ok(s.tool_calls[i]),
+			      "streamed parallel call " + std::to_string(i) + ": " + json_stringify(s.tool_calls[i]));
+	}
+	/* 4. Multi-turn: assistant tool_calls, a tool result and a named tool result in the history render as the template does. */
+	{
+		const std::string msgs =
+			R"([{"role":"system","content":"Be brief."},{"role":"user","content":"Weather in Rome?"},)"
+			R"({"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather",)"
+			R"("arguments":"{\"city\":\"Rome\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"{\"temp\":21}"}])";
+		ChatMessage sys = user("Be brief.");
+		sys.role        = "system";
+		ChatMessage asst;
+		asst.role       = "assistant";
+		asst.tool_calls = {ChatToolCall{"call_1", "get_weather", "{\"city\":\"Rome\"}"}};
+		ChatMessage res;
+		res.role         = "tool";
+		res.content      = "{\"temp\":21}";
+		res.tool_call_id = "call_1";
+		const std::string r = post_chat(port, req(msgs, R"("required")", R"(,"parallel_tool_calls":false)"));
+		const JsonValue j    = parse_resp_json(r);
+		const JsonValue *tcs = message_tool_calls(j);
+		CHECK(r.find("200 OK") != std::string::npos && tcs && tcs->as_array().size() == 1u && tool_call_ok(tcs->as_array()[0]),
+		      "multi-turn tool conversation: " + http_body(r));
+		CHECK(usage_prompt_tokens(j) == prompt_len({sys, user("Weather in Rome?"), asst, res}, true),
+		      "history renders as the template does: " + std::to_string(usage_prompt_tokens(j)));
+		/* The prompt ids are the encoding of the rendered template text: no BPE restart at any joint of the markup. */
+		const std::vector<ChatMessage> convo = {sys, user("Weather in Rome?"), asst, res};
+		std::string rendered;
+		for (const ChatSegment &seg : tok.render_messages(ArchKind::Inkling2Loop, convo, true, /*enable_thinking=*/false, &tools_json))
+			rendered += seg.text;
+		std::vector<int32_t> convo_ids;
+		tok.format_messages(ArchKind::Inkling2Loop, convo, true, /*enable_thinking=*/false, convo_ids, nullptr, &tools_json);
+		CHECK(convo_ids == tok.encode(rendered, false, true), "prompt ids equal encode() of the rendered text");
+
+		/* An explicit name on the tool message wins over the call it answers; the legacy "function" role is a tool result. */
+		const std::string named =
+			R"([{"role":"user","content":"Weather in Rome?"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1",)"
+			R"("type":"function","function":{"name":"get_weather","arguments":"{}"}}]},)"
+			R"({"role":"tool","tool_call_id":"call_1","name":"legacy_fn","content":"x"},{"role":"function","name":"only_name","content":"y"}])";
+		ChatMessage asst2;
+		asst2.role       = "assistant";
+		asst2.tool_calls = {ChatToolCall{"call_1", "get_weather", "{}"}};
+		ChatMessage t1;
+		t1.role         = "tool";
+		t1.content      = "x";
+		t1.tool_call_id = "call_1";
+		t1.name         = "legacy_fn";
+		ChatMessage t2;
+		t2.role    = "tool";
+		t2.content = "y";
+		t2.name    = "only_name";
+		const JsonValue jn = parse_resp_json(post_chat(port, req(named, R"("required")", R"(,"parallel_tool_calls":false)")));
+		CHECK(usage_prompt_tokens(jn) == prompt_len({user("Weather in Rome?"), asst2, t1, t2}, true),
+		      "tool message names reach the prompt: " + std::to_string(usage_prompt_tokens(jn)));
+	}
+	/* 5. tool_choice "none": the declaration is left out and nothing is parsed. */
+	{
+		const JsonValue j = parse_resp_json(post_chat(port, req(weather_q, R"("none")", "")));
+		const JsonValue *chp = first_choice(j);
+		CHECK(chp && chp->find("finish_reason") && !message_tool_calls(j) && chp->find("finish_reason")->as_string() != "tool_calls",
+		      "tool_choice none yields no tool calls");
+		CHECK(usage_prompt_tokens(j) == prompt_len({user("Weather in Paris?")}, false), "tool_choice none leaves the declaration out");
+	}
+	/* 6. tool_choice "auto": the unconstrained reply of a random model is still parsed into a well-formed response. */
+	for (int seed = 1; seed <= 6; seed++) {
+		const std::string r = post_chat(port, req(weather_q, R"("auto")", R"(,"temperature":1.0,"max_tokens":120,"seed":)" + std::to_string(seed)));
+		const JsonValue j    = parse_resp_json(r);
+		const JsonValue *chp = first_choice(j);
+		CHECK(r.find("200 OK") != std::string::npos && chp && chp->find("finish_reason"), "auto reply shape: " + http_body(r));
+		const std::string fr = chp->find("finish_reason")->as_string();
+		CHECK(fr == "stop" || fr == "length" || fr == "tool_calls", "auto finish reason: " + fr);
+		if (const JsonValue *tcs = message_tool_calls(j)) {
+			CHECK(fr == "tool_calls" || fr == "length", "auto reply with calls: " + fr);
+			for (const JsonValue &tc : tcs->as_array())
+				CHECK(tc.find("id") && tc.find("function") && tc.find("function")->find("name") && tc.find("function")->find("arguments"),
+				      "auto call shape: " + json_stringify(tc));
+		}
+	}
+	/* 7. An unsupported parameter schema is rejected for this format too. */
+	{
+		const std::string bad = std::string(R"({"model":"ink2-tools","messages":[{"role":"user","content":"x"}],"tool_choice":"required",)") +
+					R"("tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}}]})";
+		const std::string r = post_chat(port, bad);
+		CHECK(r.find("400 Bad Request") != std::string::npos && http_body(r).find("uniqueItems") != std::string::npos,
+		      "unsupported tool schema: " + http_body(r));
+	}
+	CHECK(metric_u64(port, "cinder_serve_tool_calls_total") >= 4u, "tool call counter");
+	srv.stop();
+	std::printf("[PASS] serve_inkling2_tool_calls (required/named/parallel, SSE, prompt template, none, auto, 400)\n");
+}
+
 /* Thrown from a constraint callback to model an abrupt exit in the middle of a draft window. */
 struct InjectedWindowAbort {};
 
@@ -3175,6 +3508,7 @@ int main(int argc, char **argv)
 	test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/true);
 	test_serve_structured_outputs(q3_json_dir);
 	test_serve_tool_calls(q3_json_dir, q35_json_dir);
+	test_serve_inkling2_tool_calls(tmp_dir);
 	test_constrained_requests_use_speculation(tmp_dir);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);

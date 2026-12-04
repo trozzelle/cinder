@@ -11,6 +11,8 @@
  *   - Qwen XML (qwen35, qwen35moe, qwen4exp):
  *       <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>
  *   - Llama 3.x JSON: {"name": ..., "parameters": {...}}
+ *   - Inkling 2 JSON (inkling2_loop), one message per call, calls back to back:
+ *       <|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
  */
 #ifndef CINDER_ENGINE_TOOL_CALL_H
 #define CINDER_ENGINE_TOOL_CALL_H
@@ -68,6 +70,12 @@ struct ParsedToolCall {
  * calls are reported once their closing tag arrives. Malformed blocks fall back
  * to plain content. Whitespace-only text before, between or after tool calls
  * is dropped (held until real text arrives).
+ *
+ * Inkling 2: a call is a <|message_model|> message whose header names the function and whose
+ * <|content_invoke_tool_json|> payload is a JSON object {"name": the same name, "args": object}.
+ * Other messages (text, thinking) are no calls and stay in the content as written; the end of
+ * sampling marker is dropped. The payload ends where its object closes, not at the first
+ * <|end_message|>, which may be string text. A missing end marker does not make a call malformed.
  */
 class ToolCallStreamParser {
 public:
@@ -84,7 +92,8 @@ public:
 	 * (line-start openers ending a value, re-splitting a block at a skipped closing tag) are off.
 	 * A reply is either tool calls or one JSON answer: for Hermes / Qwen XML, a reply that does
 	 * not start with <tool_call> is all answer text (bare <function= blocks are ignored); for
-	 * Llama 3, only the exact call shape {"name": "<declared tool>", "parameters": ...} is a call.
+	 * Llama 3, only the exact call shape {"name": "<declared tool>", "parameters": ...} is a call;
+	 * for Inkling 2, a reply that does not start with <|message_model|> is all answer text.
 	 */
 	void set_well_formed(bool v) { well_formed_ = v; }
 
@@ -93,6 +102,8 @@ private:
 		Text,
 		InBlock,
 		Llama3Buffer,
+		Inkling2Header, /* after <|message_model|>: the function name, up to <|content_invoke_tool_json|> */
+		Inkling2Body,   /* after <|content_invoke_tool_json|>: the JSON payload, then <|end_message|> */
 	};
 
 	ToolCallFormat                   fmt_;
@@ -110,7 +121,25 @@ private:
 	bool                             well_formed_     = false;
 	bool                             answer_text_     = false; /* well formed: the answer is a JSON value, not calls */
 
+	/* Inkling 2: header text, function name, payload text and the incremental scan of the payload's JSON object. */
+	std::string                      header_;
+	std::string                      name_;
+	std::string                      body_;
+	size_t                           body_scanned_ = 0u;
+	size_t                           body_start_   = std::string::npos; /* index of the payload's opening brace */
+	size_t                           body_end_     = std::string::npos; /* one past its closing brace */
+	uint32_t                         body_depth_   = 0u;
+	bool                             body_in_str_  = false;
+	bool                             body_escape_  = false;
+
+	/* Content text with the whitespace policy shared by every format; a completed call, likewise. */
+	void emit_content(std::string_view t, std::string &out_content);
+	void record_calls(const std::vector<ParsedToolCall> &calls, std::vector<ParsedToolCall> &out_calls);
 	void drain(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
+	void drain_inkling2(std::string &out_content, std::vector<ParsedToolCall> &out_calls, bool final);
+	/* Inkling 2: advance the payload scan to the end of its JSON object; false when it cannot be an object. */
+	bool scan_inkling2_payload();
+	bool parse_inkling2(const std::string &name, std::string_view json, std::vector<ParsedToolCall> &out_calls) const;
 	bool parse_block(const std::string &open, const std::string &body, std::vector<ParsedToolCall> &out_calls,
 			 bool *clean = nullptr) const;
 	bool parse_hermes(const std::string &body, std::vector<ParsedToolCall> &out_calls) const;

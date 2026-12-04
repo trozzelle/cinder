@@ -1509,8 +1509,8 @@ ToolCallFormat tool_call_format_for(ArchKind arch, bool llama3_chat_tokens)
 		return ToolCallFormat::QwenXml;
 	case ArchKind::Llama:
 		return llama3_chat_tokens ? ToolCallFormat::Llama3Json : ToolCallFormat::None;
-	case ArchKind::Inkling2Loop: /* native Inkling 2 tool-call format not implemented */
-		return ToolCallFormat::None;
+	case ArchKind::Inkling2Loop:
+		return ToolCallFormat::Inkling2;
 	}
 	return ToolCallFormat::None;
 }
@@ -1521,6 +1521,7 @@ const char *tool_call_format_name(ToolCallFormat fmt)
 	case ToolCallFormat::Hermes:     return "hermes";
 	case ToolCallFormat::QwenXml:    return "qwen-xml";
 	case ToolCallFormat::Llama3Json: return "llama3-json";
+	case ToolCallFormat::Inkling2:   return "inkling2-json";
 	case ToolCallFormat::None:       break;
 	}
 	return "none";
@@ -1539,16 +1540,32 @@ std::vector<int32_t> Tokenizer::eos_token_ids() const
 	return ids;
 }
 
+namespace {
+
+/*
+ * Inkling 2 frames every message with single tokens, and its tool-call grammar spells three of them out. To a grammar
+ * <|message_model|>, <|content_invoke_tool_json|> and <|end_message|> are plain text (like Qwen's <tool_call>); the other
+ * chat markers are control tokens that grammars never emit.
+ */
+bool is_inkling2_framing_token(const std::string &t)
+{
+	return t == "<|message_model|>" || t == "<|content_invoke_tool_json|>" || t == "<|end_message|>";
+}
+
+} /* namespace */
+
 bool Tokenizer::is_control_token(int32_t id) const
 {
 	if (id < 0 || static_cast<size_t>(id) >= vocab_.size())
 		return false;
-	if (static_cast<size_t>(id) < token_types_.size() && token_types_[static_cast<size_t>(id)] == 3)
+	if (id == bos_id_ || is_eos(id))
 		return true;
 	const std::string &t = vocab_[static_cast<size_t>(id)];
-	if (special_tokens_.find(t) != special_tokens_.end() && is_special_pattern(t))
+	if (is_inkling2_framing_token(t))
+		return false;
+	if (static_cast<size_t>(id) < token_types_.size() && token_types_[static_cast<size_t>(id)] == 3)
 		return true;
-	return id == bos_id_ || is_eos(id);
+	return special_tokens_.find(t) != special_tokens_.end() && is_special_pattern(t);
 }
 
 namespace {
@@ -1744,8 +1761,166 @@ void append_assistant_tool_calls(ToolCallFormat fmt, const std::vector<ChatToolC
 			usr(args_obj ? dumps(args) : c.arguments);
 			lit("}");
 			break;
+		case ToolCallFormat::Inkling2: /* rendered by render_inkling2() */
 		case ToolCallFormat::None:
 			break;
+		}
+	}
+}
+
+/* ------------------------------------------------------------------------ */
+/* Inkling 2 chat template                                                  */
+/* ------------------------------------------------------------------------ */
+
+/* Compact JSON with Python's `separators=(",", ":")`. */
+std::string dumps_compact(const JsonValue &v)
+{
+	JsonDumpsOptions o;
+	o.compact = true;
+	return json_dumps_python(v, o);
+}
+
+/* Copy of v with every object's keys in sorted order, as `json.dumps(sort_keys=True)` writes them. */
+JsonValue sorted_keys_copy(const JsonValue &v)
+{
+	if (v.is_object()) {
+		JsonValue o = JsonValue::make_object();
+		for (const auto &kv : v.as_object()) /* map order: byte order, which is code point order for UTF-8 */
+			o[kv.first] = sorted_keys_copy(kv.second);
+		return o;
+	}
+	if (v.is_array()) {
+		JsonValue a = JsonValue::make_array();
+		for (const JsonValue &e : v.as_array())
+			a.push_back(sorted_keys_copy(e));
+		return a;
+	}
+	return v;
+}
+
+/* tool_declare payload: [{"description","name","parameters","type"}, ...], keys sorted at every level, compact. */
+std::string inkling2_tool_specs_json(const JsonValue &tools)
+{
+	auto text_or = [](const JsonValue *v, const char *fallback) {
+		return v && v->is_string() && !v->as_string().empty() ? v->as_string() : std::string(fallback);
+	};
+	JsonValue specs = JsonValue::make_array();
+	for (const JsonValue &t : tools.as_array()) {
+		const JsonValue *fn = t.find("function");
+		if (!fn || !fn->is_object())
+			fn = &t;
+		const JsonValue *name   = fn->find("name");
+		const JsonValue *params = fn->find("parameters");
+		JsonValue spec          = JsonValue::make_object();
+		spec["description"]     = text_or(fn->find("description"), "");
+		spec["name"]            = name ? *name : JsonValue("");
+		spec["parameters"]      = params && params->is_object() ? *params : JsonValue::make_object();
+		spec["type"]            = text_or(t.find("type"), "function");
+		specs.push_back(std::move(spec));
+	}
+	return dumps_compact(sorted_keys_copy(specs));
+}
+
+/* A tool call as the template writes it: {"name":NAME,"args":{...}} with the top-level arguments sorted by key. */
+std::string inkling2_call_json(const ChatToolCall &c)
+{
+	std::string out = "{\"name\":" + dumps_compact(JsonValue(c.name)) + ",\"args\":";
+	JsonValue args;
+	if (parse_ordered(c.arguments, args) && args.is_object()) {
+		std::vector<const std::string *> keys = args.ordered_keys();
+		std::sort(keys.begin(), keys.end(), [](const std::string *a, const std::string *b) { return *a < *b; });
+		out += '{';
+		for (size_t i = 0; i < keys.size(); i++) {
+			if (i > 0u)
+				out += ',';
+			out += dumps_compact(JsonValue(*keys[i])) + ':' + dumps_compact(*args.find(*keys[i]));
+		}
+		out += '}';
+	} else {
+		out += c.arguments; /* not a JSON object: nothing to normalize, keep the client's text */
+	}
+	return out + '}';
+}
+
+/* Function name in a tool message's header: its own name, else that of every assistant tool call carrying its id. */
+std::string inkling2_tool_header_name(const std::vector<ChatMessage> &messages, const ChatMessage &m)
+{
+	if (!m.name.empty())
+		return m.name;
+	std::string names;
+	if (m.tool_call_id.empty())
+		return names;
+	for (const ChatMessage &other : messages) { /* the template scans every message, not only the earlier ones */
+		if (other.role != "assistant")
+			continue;
+		for (const ChatToolCall &c : other.tool_calls) {
+			if (c.id == m.tool_call_id)
+				names += c.name;
+		}
+	}
+	return names;
+}
+
+/*
+ * Inkling 2 chat template: every message is <role marker>[name]<content marker>text<|end_message|>, assistant turns are
+ * followed by <|content_model_end_sampling|>, tool declarations come first as one system message, and the thinking-effort
+ * system message follows the leading system messages. No BOS and no generation prompt: the model starts its own turn.
+ * decl is the OpenAI `tools` array to declare (nullptr: none).
+ */
+void render_inkling2(const std::vector<ChatMessage> &messages, bool enable_thinking, const JsonValue *decl,
+		     std::vector<ChatSegment> &out, size_t *out_system_prefix_segments)
+{
+	auto lit = [&](std::string s) { out.push_back(ChatSegment{std::move(s), true, -1}); };
+	auto usr = [&](std::string s) {
+		if (!s.empty())
+			out.push_back(ChatSegment{std::move(s), false, -1});
+	};
+	auto message = [&](const char *role_marker, const std::string &name, const char *content_marker, const std::string &text) {
+		lit(role_marker);
+		usr(name);
+		lit(content_marker);
+		usr(text);
+		lit("<|end_message|>");
+	};
+
+	if (decl) {
+		lit("<|message_system|>tool_declare<|content_xml|>");
+		usr(inkling2_tool_specs_json(*decl));
+		lit("<|end_message|>");
+	}
+	size_t lead = 0;
+	while (lead < messages.size() && messages[lead].role == "system")
+		lead++;
+	for (size_t i = 0; i < lead; i++)
+		message("<|message_system|>", "", "<|content_text|>", messages[i].content);
+	if ((lead > 0u || decl) && out_system_prefix_segments)
+		*out_system_prefix_segments = out.size();
+	message("<|message_system|>", "", "<|content_text|>",
+		enable_thinking ? "Thinking effort level: 0.9" : "Thinking effort level: 0");
+
+	for (size_t i = lead; i < messages.size(); i++) {
+		const ChatMessage &m = messages[i];
+		if (m.role == "assistant") {
+			const bool has_reasoning = !m.reasoning_content.empty();
+			if (has_reasoning)
+				message("<|message_model|>", m.name, "<|content_thinking|>", m.reasoning_content);
+			/* The text message is left out when an empty answer only accompanies reasoning or tool calls. */
+			if (!m.content.empty() || !(has_reasoning || !m.tool_calls.empty()))
+				message("<|message_model|>", m.name, "<|content_text|>", m.content);
+			for (const ChatToolCall &c : m.tool_calls) {
+				lit("<|message_model|>");
+				usr(c.name);
+				lit("<|content_invoke_tool_json|>");
+				usr(inkling2_call_json(c));
+				lit("<|end_message|>");
+			}
+			lit("<|content_model_end_sampling|>");
+		} else if (m.role == "tool") {
+			message("<|message_tool|>", inkling2_tool_header_name(messages, m), "<|content_text|>", m.content);
+		} else if (m.role == "system") {
+			message("<|message_system|>", "", "<|content_text|>", m.content);
+		} else {
+			message("<|message_user|>", "", "<|content_text|>", m.content);
 		}
 	}
 }
@@ -1781,39 +1956,7 @@ std::vector<ChatSegment> Tokenizer::render_messages(ArchKind arch,
 	};
 
 	if (arch == ArchKind::Inkling2Loop) {
-		/* No BOS and no generation prompt. The thinking-effort system message
-		 * follows the leading system messages. Tool declarations are not rendered. */
-		auto append_inkling2 = [&](const char *role_tok, const std::string &content) {
-			lit(std::string(role_tok) + "<|content_text|>");
-			usr(content);
-			lit("<|end_message|>");
-		};
-
-		size_t lead = 0;
-		while (lead < messages.size() && messages[lead].role == "system")
-			lead++;
-		for (size_t i = 0; i < lead; i++)
-			append_inkling2("<|message_system|>", messages[i].content);
-		if (lead > 0 && out_system_prefix_segments)
-			*out_system_prefix_segments = out.size();
-
-		append_inkling2("<|message_system|>",
-				enable_thinking ? "Thinking effort level: 0.9"
-						: "Thinking effort level: 0");
-
-		for (size_t i = lead; i < messages.size(); i++) {
-			const ChatMessage &m = messages[i];
-			if (m.role == "system") {
-				append_inkling2("<|message_system|>", m.content);
-			} else if (m.role == "assistant") {
-				append_inkling2("<|message_model|>", m.content);
-				lit("<|content_model_end_sampling|>");
-			} else if (m.role == "tool") {
-				append_inkling2("<|message_tool|>", m.content);
-			} else {
-				append_inkling2("<|message_user|>", m.content);
-			}
-		}
+		render_inkling2(messages, enable_thinking, has_tools ? tools : nullptr, out, out_system_prefix_segments);
 		return out;
 	}
 
