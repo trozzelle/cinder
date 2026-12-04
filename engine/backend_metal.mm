@@ -3302,26 +3302,44 @@ private:
 
 		/* 16 latent values and 4 rope values per lane bound the decode kernels' registers. */
 		if (cfg_.n_heads == 0u || mp.kv_lora_rank == 0u || mp.kv_lora_rank > 512u || rope > 128u ||
-		    (rope & 1u) != 0u || mp.qk_nope_head_dim == 0u || dv == 0u ||
-		    4u * static_cast<size_t>(mp.kv_lora_rank) * sizeof(float) > max_tg_mem) {
+		    (rope & 1u) != 0u || mp.qk_nope_head_dim == 0u || dv == 0u) {
 			std::fprintf(stderr,
 				     "MetalBackend: unsupported MLA geometry (kv_lora_rank=%u, qk_nope=%u, rope=%u, v_head=%u)\n",
 				     mp.kv_lora_rank, mp.qk_nope_head_dim, rope, dv);
 			return -ENOTSUP;
 		}
-		if (cfg_.is_moe()) {
-			const size_t groups = std::max<size_t>(1u, cfg_.n_group);
-			const size_t router_tg = align16((2u * static_cast<size_t>(cfg_.n_experts) + 2u * groups) * sizeof(float));
-			if (cfg_.n_experts_used > 32u || router_tg > max_tg_mem) {
-				std::fprintf(stderr, "MetalBackend: unsupported MLA router (%u experts, top-%u)\n",
-					     cfg_.n_experts, cfg_.n_experts_used);
-				return -ENOTSUP;
-			}
+		if (cfg_.is_moe() && cfg_.n_experts_used > 32u) {
+			std::fprintf(stderr, "MetalBackend: unsupported MLA router (%u experts, top-%u)\n",
+				     cfg_.n_experts, cfg_.n_experts_used);
+			return -ENOTSUP;
 		}
 
 		int rc = ensure_mla_pipelines();
 		if (rc != 0)
 			return rc;
+
+		/*
+		 * Kernels that stage rows in threadgroup memory: the dynamic length the encoders request plus
+		 * the pipeline's own static allocation must fit what the device grants a threadgroup.
+		 */
+		auto tg_fits = [&](id<MTLComputePipelineState> pso, size_t dynamic_bytes) -> bool {
+			return align16(dynamic_bytes) + static_cast<size_t>([pso staticThreadgroupMemoryLength]) <= max_tg_mem;
+		};
+		const size_t kvl_bytes = static_cast<size_t>(mp.kv_lora_rank) * sizeof(float);
+		bool tg_ok = tg_fits(pso_mla_absorb_q_, static_cast<size_t>(mp.qk_nope_head_dim) * sizeof(float)) &&
+			     tg_fits(pso_mla_decode_p1_, 4u * kvl_bytes) && tg_fits(pso_mla_absorb_o_, kvl_bytes);
+		if (cfg_.is_moe()) {
+			const size_t groups = std::max<size_t>(1u, cfg_.n_group);
+			tg_ok = tg_ok && tg_fits(pso_mla_router_,
+						 (2u * static_cast<size_t>(cfg_.n_experts) + 2u * groups) * sizeof(float));
+		}
+		if (!tg_ok) {
+			std::fprintf(stderr,
+				     "MetalBackend: MLA kernels need more threadgroup memory than the device offers (%zu B): "
+				     "qk_nope=%u, kv_lora_rank=%u, %u experts\n",
+				     max_tg_mem, mp.qk_nope_head_dim, mp.kv_lora_rank, cfg_.n_experts);
+			return -ENOTSUP;
+		}
 		for (const auto &spec : mla_pso_table()) {
 			const bool flash_tile = (this->*(spec.slot) == pso_mla_flash_) ||
 						(this->*(spec.slot) == pso_mla_decompress_);
@@ -3331,7 +3349,8 @@ private:
 				return -ENOTSUP;
 			}
 		}
-		mla_flash_ok_ = dq <= 256u && dv <= 256u && mla_flash_tg_bytes(dq, dv) <= max_tg_mem &&
+		mla_flash_ok_ = dq <= 256u && dv <= 256u &&
+				mla_flash_tg_bytes(dq, dv) + static_cast<size_t>([pso_mla_flash_ staticThreadgroupMemoryLength]) <= max_tg_mem &&
 				[pso_mla_flash_ maxTotalThreadsPerThreadgroup] >= 128u &&
 				[pso_mla_decompress_ maxTotalThreadsPerThreadgroup] >= 128u;
 
@@ -6042,12 +6061,28 @@ private:
 		size_t   splitk_o_bytes   = 0u;
 		size_t   splitk_ml_bytes  = 0u;
 		uint32_t mla_splitk_cap_hs = 0u;
-		if (plan.has_paged_kv && cfg_.is_deepseek_mla()) {
-			/* Absorbed split-K partials: one kv_lora row per (item, head, split). */
-			mla_splitk_cap_hs = static_cast<uint32_t>(std::max<uint64_t>(
-				2ULL * kMetalTargetWg, static_cast<uint64_t>(kMlaAbsorbChunk) * cfg_.n_heads));
-			splitk_o_bytes  = static_cast<size_t>(mla_splitk_cap_hs) * cfg_.mla.kv_lora_rank * sizeof(float);
-			splitk_ml_bytes = static_cast<size_t>(mla_splitk_cap_hs) * 2u * sizeof(float);
+		/*
+		 * Absorbed MLA attention needs split-K partial scratch wherever it runs: over the paged trunk cache
+		 * and, for the embedded MTP block, over its contiguous cache. A standalone MTP-only slice owns no
+		 * trunk layers (so no paged cache) and still allocates it.
+		 */
+		const bool mla_scratch = cfg_.is_deepseek_mla() && (plan.has_paged_kv || mtp_.loaded);
+		if (mla_scratch) {
+			/* One kv_lora row per (item, head, split): a full chunk of items unsplit, or ~2 * kMetalTargetWg splits. */
+			uint64_t hs = 0u, sk_o = 0u, sk_ml = 0u;
+			if (__builtin_mul_overflow(static_cast<uint64_t>(kMlaAbsorbChunk),
+						   static_cast<uint64_t>(cfg_.n_heads), &hs))
+				return -EINVAL;
+			hs = std::max<uint64_t>(hs, 2ULL * kMetalTargetWg);
+			if (hs > std::numeric_limits<uint32_t>::max() ||
+			    __builtin_mul_overflow(hs, static_cast<uint64_t>(cfg_.mla.kv_lora_rank) * sizeof(float), &sk_o) ||
+			    __builtin_mul_overflow(hs, 2ULL * sizeof(float), &sk_ml) ||
+			    sk_o > std::numeric_limits<size_t>::max() ||
+			    sk_ml > std::numeric_limits<size_t>::max())
+				return -EINVAL;
+			mla_splitk_cap_hs = static_cast<uint32_t>(hs);
+			splitk_o_bytes    = static_cast<size_t>(sk_o);
+			splitk_ml_bytes   = static_cast<size_t>(sk_ml);
 		} else if (plan.has_paged_kv) {
 			const uint32_t nh_safe = std::max<uint32_t>(1u, cfg_.n_heads);
 			splitk_cap_items = std::max(
@@ -6087,13 +6122,15 @@ private:
 					std::memcpy([block_table_buf_ contents],
 						    initial_pool.block_table_data(), bt_bytes);
 				}
+			}
+			if (plan.has_paged_kv || mla_scratch) {
 				splitk_o_buf_  = alloc_zero_buf(splitk_o_bytes);
 				splitk_ml_buf_ = alloc_zero_buf(splitk_ml_bytes);
 				if (splitk_o_buf_ == nil || splitk_ml_buf_ == nil) {
 					clear_state();
 					return -ENOMEM;
 				}
-				splitk_cap_items_ = splitk_cap_items;
+				splitk_cap_items_  = splitk_cap_items;
 				mla_splitk_cap_hs_ = mla_splitk_cap_hs;
 			}
 

@@ -1796,9 +1796,12 @@ struct Rig {
 
 enum class Open { Ok, Skip, Fail };
 
-/* Opens `path` on a CPU or Metal backend; a matmul path the device cannot run (Mpp without the Metal 4 library) is a skip. */
+/*
+ * Opens `path` on a CPU or Metal backend; a matmul path the device cannot run (Mpp without the Metal 4 library) is a skip.
+ * mtp_only loads the standalone MTP slice a speculative draft backend owns: no trunk layers, only the embedded block.
+ */
 Open open_rig(const std::string &path, Rig &r, bool metal, MatmulPath mp, const ExpertSlice &slice = {}, bool embed = true,
-	      bool head = true)
+	      bool head = true, bool mtp_only = false)
 {
 	std::string err;
 	if (open_model_store(path, r.store, &err) != 0 || r.store->parse_model_config(r.cfg, &err) != 0) {
@@ -1814,7 +1817,7 @@ Open open_rig(const std::string &path, Rig &r, bool metal, MatmulPath mp, const 
 	}
 	if (metal && r.be->set_matmul_path(mp) != 0)
 		return Open::Skip;
-	const int rc = r.be->load_model(*r.store, r.cfg, 0u, r.cfg.n_layers, embed, head, slice);
+	const int rc = r.be->load_model(*r.store, r.cfg, 0u, mtp_only ? 0u : r.cfg.n_layers, embed, head, slice);
 	if (rc != 0) {
 		std::fprintf(stderr, "[FAIL] %s load_model('%s') -> %d\n", metal ? "MetalBackend" : "CpuRefBackend", path.c_str(), rc);
 		g_fails++;
@@ -2317,6 +2320,27 @@ void test_embedded_mtp()
 			if (!logits_match(clg.data(), cpu_clg.data(), V, tol, tag + " / chained draft", N))
 				return;
 
+			/*
+			 * Standalone MTP-only slice, as a speculative draft backend loads it: no trunk layers, hence no paged
+			 * cache, while the block's absorbed attention still needs its split-K scratch.
+			 */
+			{
+				Rig d;
+				if (open_rig(path, d, true, mp, mtp_slice, true, true, /*mtp_only=*/true) != Open::Ok || !alloc_rig(d, 64u, 1u))
+					return;
+				std::vector<float> dlg(static_cast<size_t>(N) * V), dclg(V);
+				CHECK(d.be->run_mtp_step(&toks[1], 0u, N, sh.buf(), 0u, true, dlg.data()) == 0,
+				      "MTP-only slice: MTP over the prefix");
+				for (uint32_t i = 0u; i < N; i++)
+					if (!logits_match(dlg.data() + static_cast<size_t>(i) * V, cpu_mlg.data() + static_cast<size_t>(i) * V, V, tol,
+							  tag + " / MTP-only slice position", i))
+						return;
+				CHECK(d.be->run_mtp_step(&draft, N, 1u, nullptr, 0u, true, dclg.data()) == 0,
+				      "MTP-only slice: chained draft step");
+				if (!logits_match(dclg.data(), cpu_clg.data(), V, tol, tag + " / MTP-only slice chained draft", N))
+					return;
+			}
+
 			/* Snapshot: the MTP cache travels as latent rows only. */
 			StateSnapshot snap;
 			CHECK(r.be->capture_state_snapshot_slot(0u, N, N - 1u, snap) == 0, "capture with MTP rows");
@@ -2573,7 +2597,31 @@ void test_kv_cache_types_and_limits()
 	CHECK(be != nullptr, "Metal backend");
 	CHECK(be->load_model(*store, cfg, 0u, cfg.n_layers, true, true, {}) == -ENOTSUP,
 	      "kv_lora_rank above 512 is rejected with -ENOTSUP");
-	std::printf("  [PASS] latent KV cache row-width validation and unsupported MLA geometry\n");
+
+	/*
+	 * A query nope width whose staged fp32 row alone exceeds the device's threadgroup memory passes the register-tile
+	 * limits, yet is refused at load (once the pipelines are compiled) instead of failing at the first forward.
+	 */
+	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	CHECK(dev != nil, "Metal device");
+	const uint32_t max_tg = dev != nil ? static_cast<uint32_t>([dev maxThreadgroupMemoryLength]) : 0u;
+	[dev release];
+	SynthCfg deep;
+	deep.mtp  = false;
+	deep.nope = max_tg / 4u + 16u;
+	const SynthModel md_deep = gen_model(deep, 6603u, QuantKind::None);
+	std::string path_deep;
+	if (!materialize(md_deep, true, QuantKind::None, false, td, "deep", path_deep))
+		return;
+	std::unique_ptr<ModelStore> store_deep;
+	ModelConfig cfg_deep;
+	CHECK(open_model_store(path_deep, store_deep, &err) == 0 && store_deep->parse_model_config(cfg_deep, &err) == 0,
+	      "deep checkpoint parses");
+	auto be_deep = create_metal_backend(nullptr);
+	CHECK(be_deep != nullptr, "Metal backend");
+	CHECK(be_deep->load_model(*store_deep, cfg_deep, 0u, cfg_deep.n_layers, true, true, {}) == -ENOTSUP,
+	      "an MLA row beyond the device's threadgroup memory is rejected with -ENOTSUP");
+	std::printf("  [PASS] latent KV cache row-width validation, unsupported MLA geometry and threadgroup-memory limit\n");
 }
 
 } /* namespace */
