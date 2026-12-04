@@ -8853,6 +8853,60 @@ void test_hip_mla(const std::string &mock_lib_path,
 			 sizeof(StateSnapshotHeader) + (2u * 2u + 2u) * mtp_cfg.mla.kv_row_elems() * sizeof(uint16_t));
 	}
 	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 7. A standalone MLA MTP block (no trunk layers, hence no paged KV pool) decodes one token through its own
+	 *    Split-K scratch: the absorbed kernels launch with valid partial buffers on the contiguous latent cache. */
+	reset_state();
+	{
+		auto mtp_only = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(mtp_only != nullptr);
+		ExpertSlice mtp_sl{};
+		mtp_sl.load_mtp = true;
+		CHECK(mtp_only->load_model(mtp_gguf, mtp_cfg, 0u, 0u, true, true, mtp_sl) == 0);
+		CHECK(mtp_only->alloc_state(64u) == 0);
+
+		cinder_metal_ctx_t *mctx   = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, mtp_only->hip_alloc_fns(), 65536u, CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		mock_hip_state *st = get_state();
+		const int32_t   tok = 3;
+		std::vector<float> logits(mtp_cfg.vocab_size, 0.0f);
+		st->launch_log_count = 0;
+		const int step_rc = mtp_only->run_mtp_step(&tok, 0u, 1u, shared, 0u, true, logits.data());
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+		CHECK_EQ(step_rc, 0);
+		CHECK(s1b_all_launches(st, "mla_absorb_q_proj", 1, H, 1u, 128u));
+		CHECK_EQ(s1b_count(st, "mla_decode_splitk_p2"), 1);
+		const mock_hip_launch_record *sp1 = mla_find(st, "mla_decode_splitk_p1");
+		CHECK(sp1 != nullptr);
+		CHECK(sp1->args[4] != 0u && sp1->args[5] != 0u); /* splitk_o / splitk_ml scratch */
+		CHECK_EQ(sp1->args[20], 1);                      /* contiguous latent cache */
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
+
+	/* 8. A routed-expert swiglu_limit is refused when only the MTP block holds routed experts (empty trunk slice):
+	 *    the MTP block always carries every expert. Nothing is allocated, and the same partition loads without it. */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		CHECK(hip != nullptr);
+		mock_hip_state *st      = get_state();
+		const int       mallocs = st->malloc_count;
+		const int       copies  = st->memcpy_count;
+		ExpertSlice     empty_trunk{};
+		empty_trunk.exp_start = 0u;
+		empty_trunk.exp_end   = 0u;
+		empty_trunk.load_mtp  = true;
+		ModelConfig limited   = mtp_cfg;
+		limited.swiglu_limit  = 4.0f;
+		CHECK(hip->load_model(mtp_gguf, limited, 0u, 0u, true, true, empty_trunk) == -ENOTSUP);
+		CHECK_EQ(st->malloc_count, mallocs);
+		CHECK_EQ(st->memcpy_count, copies);
+		CHECK(hip->load_model(mtp_gguf, mtp_cfg, 0u, 0u, true, true, empty_trunk) == 0);
+	}
+	CHECK_EQ(get_state()->active_allocs, 0);
 }
 
 void run_tests(const std::string &mock_lib_path)

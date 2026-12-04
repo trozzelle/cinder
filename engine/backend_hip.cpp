@@ -385,8 +385,15 @@ int validate_mla_support(const ModelConfig &cfg, const ModelWeightManifest &mani
 				return reject("n_group", cfg.n_group, kMlaRouterMaxGroups);
 		}
 	}
-	/* The fused routed-expert kernels of the quant registries cannot clamp the SwiGLU activation. */
-	if (cfg.swiglu_limit > 0.0f && manifest.has_any_moe && manifest.exp_end > manifest.exp_start) {
+	/*
+	 * The fused routed-expert kernels of the quant registries cannot clamp the SwiGLU activation: refuse a limit
+	 * whenever this partition runs routed experts, in its trunk expert slice or in the MTP block (which always
+	 * holds every expert, whatever the trunk slice).
+	 */
+	const bool trunk_routed = manifest.has_any_moe && manifest.exp_end > manifest.exp_start;
+	const bool mtp_routed   = manifest.mtp.present && manifest.mtp.layer.moe.present &&
+				  manifest.mtp.layer.moe.exp_end > manifest.mtp.layer.moe.exp_start;
+	if (cfg.swiglu_limit > 0.0f && (trunk_routed || mtp_routed)) {
 		std::fprintf(stderr, "HipBackend: MLA routed-expert swiglu_limit=%g is not supported\n",
 			     static_cast<double>(cfg.swiglu_limit));
 		return -ENOTSUP;
@@ -3240,6 +3247,7 @@ private:
 		host_block_table_.clear();
 		block_table_pending_ = false;
 		splitk_max_items_    = 0u;
+		mla_splitk_cap_      = 1u;
 		ple_token_history_slots_.clear();
 		max_seq_len_         = 0u;
 		max_slots_           = 0u;
@@ -6056,11 +6064,14 @@ private:
 	int alloc_device_state(const DeviceStateAllocPlan &plan,
 			       const KvBlockPool &initial_pool) override
 	{
+		/* A standalone MLA MTP block has no trunk layers, hence no paged KV, yet still decodes through the Split-K scratch. */
+		const bool want_splitk = plan.has_paged_kv || (cfg_.is_deepseek_mla() && mtp_.loaded);
 		size_t bt_bytes        = 0u;
 		size_t splitk_o_bytes  = 0u;
 		size_t splitk_ml_bytes = 0u;
-		if (plan.has_paged_kv) {
+		if (plan.has_paged_kv)
 			bt_bytes = initial_pool.block_table_count() * sizeof(uint32_t);
+		if (want_splitk) {
 			/*
 			 * Split-K decode scratch: one normalized partial per (item, head, split). GQA partials are
 			 * head_dim wide for plan.max_slots items and kMaxSplitK splits; MLA partials are kv_lora_rank
@@ -6107,7 +6118,8 @@ private:
 			if (rc != 0)
 				goto fail;
 			block_table_pending_ = true;
-
+		}
+		if (want_splitk) {
 			splitk_o_buf_ = alloc_dev(splitk_o_bytes);
 			if (!splitk_o_buf_) {
 				rc = -ENOMEM;
