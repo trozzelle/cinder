@@ -429,6 +429,22 @@ int read_chunked_body(int fd, std::string &buf, size_t &cursor, std::string &out
 	}
 }
 
+/*
+ * The path of the request target on the first line of the bytes received so far; "" while the line, or the end of its
+ * target, has not arrived. A request that is turned away before its headers are complete can still be answered in the
+ * error envelope of the endpoint it was addressed to.
+ */
+std::string peek_request_path(std::string_view received)
+{
+	const std::string_view line = received.substr(0u, received.find("\r\n"));
+	const size_t           sp   = line.find(' ');
+	if (sp == std::string_view::npos)
+		return {};
+	const std::string_view target = line.substr(sp + 1u);
+	const size_t           end    = target.find_first_of(" ?");
+	return end == std::string_view::npos ? std::string() : std::string(target.substr(0u, end));
+}
+
 /* Returns 0 on valid request, >0 HTTP error code on client error, -1 on EOF/IO error. */
 int read_http_request(int fd, HttpRequest &out)
 {
@@ -445,8 +461,10 @@ int read_http_request(int fd, HttpRequest &out)
 		buf.append(tmp, static_cast<size_t>(n));
 		hdr_end = buf.find("\r\n\r\n", search_from);
 		const size_t hdr_bytes = (hdr_end == std::string::npos) ? buf.size() : hdr_end;
-		if (hdr_bytes > kMaxHttpHeaderBytes)
+		if (hdr_bytes > kMaxHttpHeaderBytes) {
+			out.path = peek_request_path(buf);
 			return 413;
+		}
 	}
 
 	std::string_view hdr_block(buf.data(), hdr_end);
@@ -1940,7 +1958,11 @@ void CinderServer::handle_connection(int fd)
 	if (rrc < 0)
 		return;
 	if (rrc > 0) {
-		send_json_error(fd, rrc, http_status_text(rrc));
+		/* The request line may have named the endpoint already: its clients expect its own error envelope. */
+		if (req.path == "/v1/messages")
+			send_anthropic_error(fd, rrc, http_status_text(rrc));
+		else
+			send_json_error(fd, rrc, http_status_text(rrc));
 		return;
 	}
 

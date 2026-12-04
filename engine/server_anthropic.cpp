@@ -427,6 +427,12 @@ JsonValue tool_input_json(const std::string &text)
 	return v;
 }
 
+/* The same input as the compact JSON text a streamed block carries: the object, or {} when the arguments are not one. */
+std::string tool_input_text(const std::string &text)
+{
+	return dump_compact(tool_input_json(text));
+}
+
 /* A finished content block. */
 JsonValue block_json(const AnthropicBlock &b)
 {
@@ -732,7 +738,7 @@ std::string AnthropicMessageBuilder::add_tool_use(std::string id, std::string na
 	b.kind  = AnthropicBlock::Kind::ToolUse;
 	b.id    = std::move(id);
 	b.name  = std::move(name);
-	b.input = std::move(input);
+	b.input = tool_input_text(input);
 	blocks_.push_back(std::move(b));
 	if (stream_) {
 		const size_t index = blocks_.size() - 1u;

@@ -89,7 +89,7 @@ struct AnthropicBlock {
 	std::string text;  /* Thinking, Text */
 	std::string id;    /* ToolUse: toolu_... */
 	std::string name;  /* ToolUse */
-	std::string input; /* ToolUse: JSON object text */
+	std::string input; /* ToolUse: the input object as compact JSON text */
 };
 
 /* The non-streaming response: a complete Message object. */
@@ -116,7 +116,11 @@ public:
 
 	std::string add_thinking(std::string_view text);
 	std::string add_text(std::string_view text);
-	/* input is the tool call's arguments as JSON object text; a streamed block carries it as one input_json_delta. */
+	/*
+	 * input is the tool call's arguments as the model wrote them. The block holds the JSON object they spell, compact
+	 * and in the model's key order, or {} when they are not a JSON object; a streamed block carries exactly that as
+	 * its one input_json_delta.
+	 */
 	std::string add_tool_use(std::string id, std::string name, std::string input);
 
 	/* Streaming: closes the open block and ends the message (message_delta, message_stop). */

@@ -5849,6 +5849,41 @@ void test_anthropic_message_builder()
 			      json_str_is(stopped.find("stop_sequence"), "END") && stopped.find("content")->as_array().empty(),
 		      "stop_sequence is reported verbatim; no blocks is an empty content array");
 	}
+	/*
+	 * A call whose arguments are not a JSON object (an unconstrained Hermes call may carry any string) has an empty
+	 * input; an object keeps its key order and is written compactly. Streamed or not the input is the same, so a
+	 * strict stream consumer can always parse the input_json_delta.
+	 */
+	{
+		struct Args {
+			const char *what, *input, *want;
+		};
+		const std::vector<Args> cases = {
+			{"empty text", "", "{}"},
+			{"plain text", "Paris", "{}"},
+			{"an array", "[1]", "{}"},
+			{"null", "null", "{}"},
+			{"a JSON string", "\"{}\"", "{}"},
+			{"a truncated object", "{\"city\":", "{}"},
+			{"a spaced object", "{ \"b\": 1,\n  \"a\": [1, 2] }", "{\"b\":1,\"a\":[1,2]}"},
+		};
+		for (const Args &c : cases) {
+			AnthropicMessageBuilder xs("msg_x", "m", /*stream=*/true, 1u), xn("msg_x", "m", /*stream=*/false, 1u);
+			std::string             frames = xs.add_tool_use("toolu_1", "f", c.input);
+			frames += xs.finish("tool_use", "", usage);
+			(void)xn.add_tool_use("toolu_1", "f", c.input);
+			const AnthropicStream s     = read_anthropic_payload(frames);
+			const JsonValue      *delta = s.frames.size() > 2u ? s.frames[2].find("delta") : nullptr;
+			const JsonValue      *part  = delta ? delta->find("partial_json") : nullptr;
+			CHECK(s.error.empty() && part && part->is_string() && part->as_string() == c.want,
+			      std::string("input_json_delta for ") + c.what + ": " + s.error + " " +
+				      (part && part->is_string() ? part->as_string() : std::string("<none>")));
+			JsonValue msg;
+			CHECK(json_parse(format_anthropic_message_response("msg_x", "m", xn.blocks(), "tool_use", "", usage), msg) == 0 &&
+				      msg.is_object() && json_stringify(*msg.find("content")) == json_stringify(s.content),
+			      std::string("the same input without streaming for ") + c.what);
+		}
+	}
 	/* No blocks at all: the message still opens and ends; an error event is a bare frame. */
 	{
 		AnthropicMessageBuilder eb("msg_e", "m", /*stream=*/true, 5u);
@@ -6209,6 +6244,36 @@ void test_serve_anthropic_scripted_tools(const fs::path &tmp_root)
 			      anthropic_tool_use_ok(one.find("content")->as_array()[0], "get_weather"),
 		      "disable_parallel_tool_use keeps one call: " + json_stringify(one));
 		check_anthropic_stream_matches(s.port, one_body, "disable_parallel_tool_use");
+	}
+	/* 4. calls whose string arguments are no JSON object: the input is {} (or the object, compact, in the model's key order) */
+	{
+		ScriptedServer s;
+		auto call = [](const char *name, const std::string &arguments) {
+			return std::string("<tool_call>\n{\"name\": \"") + name + "\", \"arguments\": " + json_stringify(JsonValue(arguments)) +
+			       "}\n</tool_call>";
+		};
+		const std::vector<std::string> calls = {call("get_weather", "Paris"), call("get_time", "[1]"), call("get_time", ""),
+							call("get_weather", "{ \"unit\": \"C\",  \"city\": \"Paris\" }")};
+		CHECK(start_scripted_server(s, tmp_root / "script_args", "scripted-args", calls, calls), "string-arguments scripted server");
+		const JsonValue  j = parse_resp_json(post_messages(s.port, head + "}"));
+		const JsonValue *c = j.is_object() ? j.find("content") : nullptr;
+		const std::vector<std::string> want_input = {"{}", "{}", "{}", R"({"city":"Paris","unit":"C"})"};
+		bool shaped = c && c->as_array().size() == want_input.size() && json_str_is(j.find("stop_reason"), "tool_use");
+		for (size_t i = 0u; shaped && i < want_input.size(); i++) {
+			const JsonValue *in = c->as_array()[i].find("input");
+			shaped = json_str_is(c->as_array()[i].find("type"), "tool_use") && in && in->is_object() && json_stringify(*in) == want_input[i];
+		}
+		CHECK(shaped, "string arguments: a JSON object is the input, anything else is {}: " + json_stringify(j));
+		check_anthropic_stream_matches(s.port, head + "}", "string arguments");
+		const AnthropicStream st = read_anthropic_stream(post_messages(s.port, head + R"(,"stream":true})"));
+		std::vector<std::string> partials;
+		for (const JsonValue &f : st.frames) {
+			const JsonValue *d = f.find("delta");
+			if (d && json_str_is(d->find("type"), "input_json_delta") && d->find("partial_json"))
+				partials.push_back(d->find("partial_json")->as_string());
+		}
+		const std::vector<std::string> want_partials = {"{}", "{}", "{}", R"({"unit":"C","city":"Paris"})"};
+		CHECK(st.error.empty() && partials == want_partials, "every input_json_delta is an object, in the model's key order: " + st.error);
 	}
 	std::printf("[PASS] serve_anthropic_scripted_tools (text + tool_use, split calls, parallel, tool_choice none)\n");
 }
@@ -6643,6 +6708,14 @@ void test_responses_request_translation()
 	CHECK(translate_responses(R"({"model":"m","input":"x","text":{"format":{"type":"text"}}})", r, err) == 0 &&
 		      r.text_format.kind == ResponsesTextFormat::Kind::Text,
 	      "text format");
+	/* A json_schema format needs a name: 1 to 64 letters, digits, '_' or '-'. */
+	for (const std::string &n : {std::string("a"), std::string("weather_report-v2"), std::string(64u, 'n')}) {
+		CHECK(translate_responses(R"({"model":"m","input":"x","text":{"format":{"type":"json_schema","name":")" + n + R"(","schema":)" + schema +
+						  "}}}",
+					  r, err) == 0 &&
+			      r.text_format.name == n,
+		      "json_schema name '" + n + "': " + err);
+	}
 
 	/* tools, tool_choice and the chat-template `tools` array. */
 	const std::string with_tools = R"({"model":"m","input":"x","tools":)" + std::string(kResponsesTools);
@@ -6745,6 +6818,13 @@ void test_responses_request_translation()
 		{"unknown text format", with(R"("text":{"format":{"type":"xml"}})"), "text.format"},
 		{"json_schema without schema", with(R"("text":{"format":{"type":"json_schema","name":"x"}})"), "schema"},
 		{"json_schema schema is a string", with(R"("text":{"format":{"type":"json_schema","name":"x","schema":"s"}})"), "schema"},
+		{"json_schema without name", with(R"("text":{"format":{"type":"json_schema","schema":{"type":"object"}}})"), "text.format.name"},
+		{"json_schema name is null", with(R"("text":{"format":{"type":"json_schema","name":null,"schema":{"type":"object"}}})"), "text.format.name"},
+		{"json_schema name is empty", with(R"("text":{"format":{"type":"json_schema","name":"","schema":{"type":"object"}}})"), "text.format.name"},
+		{"json_schema name has a space", with(R"("text":{"format":{"type":"json_schema","name":"my schema","schema":{"type":"object"}}})"), "text.format.name"},
+		{"json_schema name is a number", with(R"("text":{"format":{"type":"json_schema","name":5,"schema":{"type":"object"}}})"), "text.format.name"},
+		{"json_schema name is 65 characters",
+		 with(R"("text":{"format":{"type":"json_schema","name":")" + std::string(65u, 'n') + R"(","schema":{"type":"object"}}})"), "text.format.name"},
 		{"reasoning is a string", with(R"("reasoning":"high")"), "reasoning"},
 		{"effort is a number", with(R"("reasoning":{"effort":3})"), "effort"},
 		{"max_output_tokens 0", with(R"("max_output_tokens":0)"), "max_output_tokens"},
@@ -7201,6 +7281,10 @@ void test_serve_responses_grammar(const fs::path &q3_dir, const fs::path &q35_di
 			 R"({"model":"m","input":"x","tool_choice":"required","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"a":{"type":"array","uniqueItems":true}}}}]})",
 			 "uniqueItems"},
 			{"prompt beyond the context", R"({"model":"m","input":")" + std::string(5000u, 'x') + R"("})", "too long"},
+			{"json_schema without a name", R"({"model":"m","input":"x","text":{"format":{"type":"json_schema","schema":{"type":"object"}}}})",
+			 "text.format.name"},
+			{"json_schema with a bad name", R"({"model":"m","input":"x","text":{"format":{"type":"json_schema","name":"my schema","schema":{"type":"object"}}}})",
+			 "text.format.name"},
 		};
 		for (const Err &e : errs) {
 			const std::string r = post_path(port, "/v1/responses", e.body);
@@ -7349,6 +7433,55 @@ void test_serve_adapters_limits(const fs::path &q35_dir)
 	std::printf("[PASS] serve_adapters_limits (prompt vs context_len and --kv-pool-tokens: 400 in each protocol's envelope)\n");
 }
 
+/*
+ * A request that is turned away before its body is read (too large, bad framing) is answered in the error envelope
+ * of the endpoint it was addressed to; the request line names the endpoint even when the headers never complete.
+ */
+void test_serve_adapters_http_framing(const fs::path &q35_dir)
+{
+	CinderServer srv;
+	std::string  err;
+	CHECK(srv.start(constrained_server_opts(q35_dir, "q35-framing"), &err) == 0 && srv.wait_ready(15000u, &err) == 0, err);
+	const uint16_t port = srv.bound_port();
+
+	struct Framing {
+		const char *what;
+		int         status;
+		std::string tail; /* the request after its first two lines */
+		const char *anthropic_type;
+		const char *message;
+	};
+	const std::string          pad(70000u, 'a'); /* more header bytes than the server reads (64 KiB) */
+	const std::vector<Framing> cases = {
+		{"Content-Length over the body limit", 413, "Content-Length: 99999999\r\n\r\n", "request_too_large", "Payload Too Large"},
+		{"headers over the limit", 413, "X-Pad: " + pad + "\r\n\r\n", "request_too_large", "Payload Too Large"},
+		{"chunk over the body limit", 413, "Transfer-Encoding: chunked\r\n\r\n2000000\r\n", "request_too_large", "Payload Too Large"},
+		{"duplicate Content-Length", 400, "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}", "invalid_request_error", "Bad Request"},
+		{"Content-Length with chunked", 400, "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "invalid_request_error",
+		 "Bad Request"},
+		{"header without a colon", 400, "Malformed\r\n\r\n", "invalid_request_error", "Bad Request"},
+		{"bad chunk size", 400, "Transfer-Encoding: chunked\r\n\r\nzz\r\n", "invalid_request_error", "Bad Request"},
+	};
+	for (const char *path : {"/v1/messages", "/v1/responses", "/v1/chat/completions"}) {
+		const bool anthropic = std::strcmp(path, "/v1/messages") == 0;
+		for (const Framing &f : cases) {
+			const std::string r = http_request(port, std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\n" + f.tail);
+			CHECK(anthropic ? anthropic_error_ok(r, f.status, f.anthropic_type, f.message)
+					: openai_error_ok(r, f.status, "invalid_request_error", f.message),
+			      std::string(path) + ", " + f.what + ": " + r.substr(0u, 300u));
+		}
+	}
+	/* The endpoint is found even in a request line whose target runs past the header limit. */
+	const std::string endless = http_request(port, "POST /v1/messages?" + pad + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+	CHECK(anthropic_error_ok(endless, 413, "request_too_large", "Payload Too Large"),
+	      "Anthropic envelope for an endless request line: " + endless.substr(0u, 300u));
+	/* The server carries on. */
+	const std::string ok = post_messages(port, R"({"model":"m","max_tokens":4,"temperature":0,"messages":[{"role":"user","content":"abc"}]})");
+	CHECK(ok.rfind("HTTP/1.1 200 ", 0u) == 0u, "a valid request is still served: " + ok.substr(0u, 200u));
+	srv.stop();
+	std::printf("[PASS] serve_adapters_http_framing (413 and framing 400s in the addressed endpoint's error envelope)\n");
+}
+
 void test_serve_adapters_backpressure_and_disconnect(const fs::path &q3_dir)
 {
 	ServerOptions so = constrained_server_opts(q3_dir, "q3-bp");
@@ -7486,6 +7619,7 @@ int main(int argc, char **argv)
 	test_serve_responses_grammar(q3_json_dir, q35_json_dir);
 	test_serve_adapters_utf8(tmp_dir);
 	test_serve_adapters_limits(q35_dir);
+	test_serve_adapters_http_framing(q35_dir);
 	test_serve_adapters_backpressure_and_disconnect(q3_json_dir);
 	if (!cpu_only) {
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);

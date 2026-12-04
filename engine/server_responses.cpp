@@ -55,6 +55,7 @@ void append_text(std::string &dst, std::string_view text)
 	dst.append(text);
 }
 
+/* A function name or a text.format name: 1 to 64 letters, digits, '_' or '-'. */
 bool valid_tool_name(const std::string &n)
 {
 	return !n.empty() && n.size() <= 64u && std::all_of(n.begin(), n.end(), [](char c) {
@@ -381,14 +382,16 @@ int parse_text_format(const JsonValue &text, ResponsesParseResult &out, std::str
 	} else if (t == "json_object") {
 		out.text_format.kind = ResponsesTextFormat::Kind::JsonObject;
 	} else if (t == "json_schema") {
+		/* The Response repeats text.format and clients validate it: a json_schema format always carries its name. */
+		const JsonValue *name = fmt->find("name");
+		if (!name || name->is_null())
+			return reject(err, "text.format.name: Field required");
+		if (!name->is_string() || !valid_tool_name(name->as_string()))
+			return reject(err, "text.format.name: must match ^[a-zA-Z0-9_-]{1,64}$");
 		const JsonValue *schema = fmt->find("schema");
 		if (!schema || !(schema->is_object() || schema->is_bool()))
 			return reject(err, "text.format.schema: must be a JSON schema object");
-		if (const JsonValue *name = fmt->find("name"); name && !name->is_null()) {
-			if (!name->is_string())
-				return reject(err, "text.format.name: must be a string");
-			out.text_format.name = name->as_string();
-		}
+		out.text_format.name   = name->as_string();
 		out.text_format.kind   = ResponsesTextFormat::Kind::JsonSchema;
 		out.text_format.schema = *schema;
 	} else {
