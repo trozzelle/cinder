@@ -24,6 +24,7 @@ struct StateLayerDesc {
 	size_t    conv_bytes     = 0u; /* LinearAttention conv1d state bytes per slot */
 	size_t    s_bytes        = 0u; /* LinearAttention DeltaNet S state bytes per slot */
 	size_t    ple_conv_bytes = 0u; /* PLE conv1d state bytes per slot (0 if none) */
+	uint32_t  dsa_idx_dim    = 0u; /* DsaMla: per-token indexer row of 2 * dsa_idx_dim floats ([key | pool gate]) */
 };
 
 /* Static model/partition geometry configured on load_model(). */
@@ -40,6 +41,7 @@ struct BackendStateGeometry {
 	bool     require_4b_align   = false; /* Metal shared-buffer offset alignment check */
 	bool     latent_kv          = false; /* MLA: one latent K row per token in the K pool, no V pool / plane */
 	bool     require_mtl_buffer = false; /* Metal requires info.mtl_buffer != nullptr */
+	uint32_t mtp_dsa_idx_dim    = 0u;    /* MTP block is a DSA layer: its per-token indexer row is 2 * this many floats */
 	std::vector<StateLayerDesc> layers;  /* size == layer_end - layer_start (empty if experts_only) */
 };
 
@@ -64,11 +66,13 @@ enum class StateAuxKind : uint8_t {
 	PleConv   = 3,
 	MtpK      = 4,
 	MtpV      = 5,
+	DsaIdx    = 6, /* DsaMla layer: per-token [indexer key | pool gate] rows, 2 * dsa_idx_dim floats each */
+	MtpDsaIdx = 7, /* the same rows of a DSA MTP block */
 };
 
 enum class StateTransferKind : uint8_t {
 	KvRange   = 0, /* Paged K+V blocks for [pos_start, pos_start + n_tokens) */
-	AuxSlice  = 1, /* Contiguous device slice (QSA idx_k, conv, delta_s, ple_conv, MTP K/V) */
+	AuxSlice  = 1, /* Contiguous device slice (QSA idx_k, DSA idx rows, conv, delta_s, ple_conv, MTP K/V) */
 	QsaRepool = 2, /* Post-write QSA indexer pool recomputation for [pool_start, pool_end) */
 };
 

@@ -1808,6 +1808,8 @@ void test_backend_state_coordinator_with_fake_adapter()
 						break;
 					case StateAuxKind::MtpK: vec = &mtp_k; break;
 					case StateAuxKind::MtpV: vec = &mtp_v; break;
+					case StateAuxKind::DsaIdx:
+					case StateAuxKind::MtpDsaIdx: break; /* this fake models no DSA indexer state */
 					}
 					if (!vec || !op.host_ptr || op.dev_byte_offset + op.bytes > vec->size())
 						return -EINVAL;

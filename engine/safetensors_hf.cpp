@@ -6,6 +6,7 @@
  */
 
 #include "safetensors_hf.h"
+#include "glm5_model.h"
 #include "mla_model.h"
 #include "tokenizer.h"
 
@@ -211,6 +212,24 @@ bool hf_split_quant_suffix(const std::string &name, std::string &stem, std::stri
 	return false;
 }
 
+/* Layer index of a canonical `blk.<n>.` name; false for other names. */
+bool canonical_layer(const std::string &canon, uint32_t &layer)
+{
+	if (!starts_with(canon, "blk."))
+		return false;
+	uint64_t v = 0u;
+	size_t i = 4u;
+	for (; i < canon.size() && canon[i] >= '0' && canon[i] <= '9'; i++) {
+		v = v * 10u + static_cast<uint64_t>(canon[i] - '0');
+		if (v > std::numeric_limits<uint32_t>::max())
+			return false;
+	}
+	if (i == 4u || i >= canon.size() || canon[i] != '.')
+		return false;
+	layer = static_cast<uint32_t>(v);
+	return true;
+}
+
 uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelConfig &cfg)
 {
 	if (canon == "token_embd.weight" || canon == "output.weight")
@@ -240,9 +259,24 @@ uint64_t hf_expected_in_dim_for_canonical(const std::string &canon, const ModelC
 	if (ends_with(canon, ".attn_v_b.weight"))
 		return cfg.mla.kv_lora_rank;
 	if (ends_with(canon, ".attn_output.weight")) {
+		uint32_t layer = 0u;
+		if (cfg.is_glm5() && canonical_layer(canon, layer) && layer < cfg.n_layers &&
+		    cfg.layer_kind(layer) == LayerKind::KdaLinearAttention) {
+			return cfg.glm5.kda.width(); /* a KDA layer's o_proj reads the heads' concatenated values */
+		}
 		return static_cast<uint64_t>(cfg.n_heads) *
-		       (cfg.is_deepseek_mla() ? cfg.mla.v_head_dim : cfg.head_dim);
+		       (cfg.uses_mla() ? cfg.mla.v_head_dim : cfg.head_dim);
 	}
+	if (ends_with(canon, ".kda_f_a.weight") || ends_with(canon, ".kda_g_a.weight") ||
+	    ends_with(canon, ".kda_b.weight") || ends_with(canon, ".indexer.wk.weight") ||
+	    ends_with(canon, ".indexer.weights_proj.weight") ||
+	    ends_with(canon, ".indexer.index_kpool_compress_gate.weight")) {
+		return cfg.d_model;
+	}
+	if (ends_with(canon, ".kda_f_b.weight") || ends_with(canon, ".kda_g_b.weight"))
+		return cfg.glm5.kda.head_dim;
+	if (ends_with(canon, ".indexer.wq_b.weight"))
+		return cfg.mla.q_lora_rank;
 	if (ends_with(canon, ".ssm_out.weight"))
 		return cfg.ssm_inner_dim;
 	if (ends_with(canon, ".ffn_down.weight"))
@@ -273,6 +307,13 @@ bool hf_map_to_canonical(const std::string &stripped,
 	if (starts_with(stripped, "mtp.")) {
 		std::string rest = stripped.substr(4u);
 		const std::string pfx = "blk." + std::to_string(cfg.n_layers) + ".";
+		if (cfg.is_glm5()) {
+			/* mlx-lm names the embedded block `mtp.0.block.<layer tensor>` next to `mtp.0.{eh_proj,enorm,hnorm,norm}`. */
+			if (starts_with(rest, "0."))
+				rest.erase(0, 2u);
+			if (starts_with(rest, "block."))
+				rest.erase(0, 6u);
+		}
 		if (rest == "enorm.weight" || rest == "pre_fc_norm_embedding.weight") {
 			out_canon = pfx + "nextn.enorm.weight"; return true;
 		}
@@ -311,6 +352,51 @@ bool hf_map_to_canonical(const std::string &stripped,
 	uint32_t layer = static_cast<uint32_t>(layer_u64);
 	std::string sub = stripped.substr(dot + 1u);
 	std::string pfx = "blk." + std::to_string(layer) + ".";
+
+	if (cfg.is_glm5()) {
+		/* mlx-lm groups the KDA decay gate under `forget_gate` and names the mHC sets `attn_hc.*` / `ffn_hc.*`. */
+		static const std::string kForget = "self_attn.forget_gate.";
+		if (starts_with(sub, kForget))
+			sub = "self_attn." + sub.substr(kForget.size());
+		for (const char *site : {"attn", "ffn"}) {
+			const std::string head = std::string(site) + "_hc.";
+			if (starts_with(sub, head)) {
+				out_canon = pfx + "hc_" + site + "_" + sub.substr(head.size());
+				return true;
+			}
+		}
+		/* Kimi Delta Attention (q / k / v / o reuse the generic attention names below). */
+		static const struct { const char *hf; const char *canon; } kKda[] = {
+			{"self_attn.q_conv1d.weight", "kda_q_conv1d.weight"},
+			{"self_attn.k_conv1d.weight", "kda_k_conv1d.weight"},
+			{"self_attn.v_conv1d.weight", "kda_v_conv1d.weight"},
+			{"self_attn.conv1d.weight",   "kda_conv1d.weight"},
+			{"self_attn.f_a_proj.weight", "kda_f_a.weight"},
+			{"self_attn.f_b_proj.weight", "kda_f_b.weight"},
+			{"self_attn.g_a_proj.weight", "kda_g_a.weight"},
+			{"self_attn.g_b_proj.weight", "kda_g_b.weight"},
+			{"self_attn.b_proj.weight",   "kda_b.weight"},
+			{"self_attn.A_log",           "kda_a_log"},
+			{"self_attn.dt_bias",         "kda_dt.bias"},
+			{"self_attn.o_norm.weight",   "kda_o_norm.weight"},
+			/* DeepSeek Sparse Attention indexer */
+			{"self_attn.indexer.wq_b.weight",         "indexer.wq_b.weight"},
+			{"self_attn.indexer.wk.weight",           "indexer.wk.weight"},
+			{"self_attn.indexer.weights_proj.weight", "indexer.weights_proj.weight"},
+			{"self_attn.indexer.k_norm.weight",       "indexer.k_norm.weight"},
+			{"self_attn.indexer.k_norm.bias",         "indexer.k_norm.bias"},
+			{"self_attn.indexer.index_kpool_compress_ape",         "indexer.index_kpool_compress_ape"},
+			{"self_attn.indexer.index_kpool_compress_ape.weight",  "indexer.index_kpool_compress_ape"},
+			{"self_attn.indexer.index_kpool_compress_gate",        "indexer.index_kpool_compress_gate"},
+			{"self_attn.indexer.index_kpool_compress_gate.weight", "indexer.index_kpool_compress_gate"},
+		};
+		for (const auto &m : kKda) {
+			if (sub == m.hf) {
+				out_canon = pfx + m.canon;
+				return true;
+			}
+		}
+	}
 
 	if (sub == "input_layernorm.weight")          { out_canon = pfx + "attn_norm.weight"; return true; }
 	if (sub == "post_attention_layernorm.weight") { out_canon = pfx + "post_attention_norm.weight"; return true; }
@@ -374,7 +460,7 @@ bool hf_map_to_canonical(const std::string &stripped,
 	 * usual transformer weights plus the nextn projections. Its embed_tokens / shared_head.head
 	 * duplicate the trunk tensors and are left unmapped.
 	 */
-	if (cfg.is_deepseek_mla() && layer == cfg.n_layers) {
+	if (cfg.uses_mla() && layer == cfg.n_layers) {
 		if (sub == "enorm.weight")             { out_canon = pfx + "nextn.enorm.weight"; return true; }
 		if (sub == "hnorm.weight")             { out_canon = pfx + "nextn.hnorm.weight"; return true; }
 		if (sub == "eh_proj.weight")           { out_canon = pfx + "nextn.eh_proj.weight"; return true; }
@@ -616,6 +702,8 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 		cfg_.arch = ArchKind::Qwen2;
 	else if (mtype == "llama")
 		cfg_.arch = ArchKind::Llama;
+	else if (glm5_hf_model_type_supported(mtype))
+		cfg_.arch = ArchKind::Glm5Next;
 	else if (mla_hf_model_type_supported(mtype, tc, rt))
 		cfg_.arch = ArchKind::DeepSeekMla;
 	else {
@@ -715,6 +803,10 @@ int SafetensorsHfArchive::build_config_from_json(std::string *err)
 		const int mrc = mla_apply_hf_config(tc, rt, cfg_, err);
 		if (mrc != 0)
 			return mrc;
+	} else if (cfg_.arch == ArchKind::Glm5Next) {
+		const int grc = glm5_apply_hf_config(tc, rt, cfg_, err);
+		if (grc != 0)
+			return grc;
 	}
 
 	if (cfg_.vocab_size == 0u || cfg_.n_layers == 0u || cfg_.d_model == 0u ||

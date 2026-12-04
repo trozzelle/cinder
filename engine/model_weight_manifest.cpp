@@ -47,16 +47,20 @@ int validate_conv1d_tensor_shape(const TensorView *conv, uint32_t conv_k, uint32
 	const uint64_t total = static_cast<uint64_t>(conv_k) * channels;
 	if (conv->nelements() != total)
 		return -EINVAL;
-	if (conv->ndims == 2u) {
-		const bool k_by_c = (conv->dims[0] == conv_k && conv->dims[1] == channels);
-		const bool c_by_k = (conv->dims[0] == channels && conv->dims[1] == conv_k);
-		if (!k_by_c && !c_by_k)
-			return -EINVAL;
-	} else if (conv->ndims == 3u) {
-		const bool ok_a = (conv->dims[0] == conv_k && conv->dims[1] == 1u && conv->dims[2] == channels);
-		const bool ok_b = (conv->dims[0] == channels && conv->dims[1] == 1u && conv->dims[2] == conv_k);
-		if (!ok_a && !ok_b)
-			return -EINVAL;
+	if (conv->ndims == 2u || conv->ndims == 3u) {
+		/* Singleton axes carry no layout: [C, 1, K] and [C, K, 1] both reduce to a 2D [K, C] / [C, K]. */
+		uint64_t d[3];
+		uint32_t n = 0u;
+		for (uint32_t i = 0u; i < conv->ndims; i++) {
+			if (conv->dims[i] != 1u)
+				d[n++] = conv->dims[i];
+		}
+		if (n == 2u) {
+			const bool k_by_c = (d[0] == conv_k && d[1] == channels);
+			const bool c_by_k = (d[0] == channels && d[1] == conv_k);
+			if (!k_by_c && !c_by_k)
+				return -EINVAL;
+		}
 	}
 	return 0;
 }
@@ -221,6 +225,151 @@ int resolve_mla_attention(const ModelStore &store,
 	return 0;
 }
 
+/* GLM-5.3 generalized mHC parameters of one sub-layer: fn [(2 + hc) * hc, hc * d_model], base, scale. */
+int resolve_glm5_hc_block(const ModelStore &store,
+			  const ModelConfig &cfg,
+			  const std::string &blk_pfx,
+			  const char *site,
+			  Glm5HcWeightManifest &out)
+{
+	out = Glm5HcWeightManifest{};
+	const std::string p = blk_pfx + "hc_" + site + "_";
+	const TensorView *fn    = store.find_tensor(p + "fn");
+	const TensorView *base  = store.find_tensor(p + "base");
+	const TensorView *scale = store.find_tensor(p + "scale");
+	if (!fn || !base || !scale)
+		return -ENOENT;
+	const uint64_t hc   = cfg.hc_mult;
+	const uint64_t rows = (2u + hc) * hc;
+	if (hc < 2u || validate_weight_matrix(fn, hc * cfg.d_model, rows) != 0 ||
+	    validate_f32_vector_tensor(base, rows) != 0 || validate_f32_vector_tensor(scale, 3u) != 0)
+		return -EINVAL;
+	out.fn    = fn;
+	out.base  = base;
+	out.scale = scale;
+	out.valid = true;
+	return 0;
+}
+
+/*
+ * Kimi Delta Attention projections of a GLM-5.3 linear-attention layer. q / k / v reuse the generic
+ * attention names; the causal convolutions are three tensors or one fused q | k | v tensor.
+ */
+int resolve_kda_attention(const ModelStore &store,
+			  const ModelConfig &cfg,
+			  const std::string &pfx,
+			  KdaAttnWeightManifest &out)
+{
+	out = KdaAttnWeightManifest{};
+	const KdaParams &kp = cfg.glm5.kda;
+	if (kp.num_heads == 0u || kp.head_dim == 0u || kp.conv_kernel == 0u)
+		return -EINVAL;
+	const uint64_t W = kp.width(), hd = kp.head_dim;
+
+	const TensorView *q    = store.find_tensor(pfx + "attn_q.weight");
+	const TensorView *k    = store.find_tensor(pfx + "attn_k.weight");
+	const TensorView *v    = store.find_tensor(pfx + "attn_v.weight");
+	const TensorView *f_a  = store.find_tensor(pfx + "kda_f_a.weight");
+	const TensorView *f_b  = store.find_tensor(pfx + "kda_f_b.weight");
+	const TensorView *g_a  = store.find_tensor(pfx + "kda_g_a.weight");
+	const TensorView *g_b  = store.find_tensor(pfx + "kda_g_b.weight");
+	const TensorView *b    = store.find_tensor(pfx + "kda_b.weight");
+	const TensorView *a_log = store.find_tensor(pfx + "kda_a_log");
+	const TensorView *dt    = store.find_tensor(pfx + "kda_dt.bias");
+	const TensorView *onorm = store.find_tensor(pfx + "kda_o_norm.weight");
+	const TensorView *wo    = store.find_tensor(pfx + "attn_output.weight");
+	if (!q || !k || !v || !f_a || !f_b || !g_a || !g_b || !b || !a_log || !dt || !onorm || !wo)
+		return -ENOENT;
+	if (validate_weight_matrix(q, cfg.d_model, W) != 0 || validate_weight_matrix(k, cfg.d_model, W) != 0 ||
+	    validate_weight_matrix(v, cfg.d_model, W) != 0 || validate_weight_matrix(f_a, cfg.d_model, hd) != 0 ||
+	    validate_weight_matrix(f_b, hd, W) != 0 || validate_weight_matrix(g_a, cfg.d_model, hd) != 0 ||
+	    validate_weight_matrix(g_b, hd, W) != 0 || validate_weight_matrix(b, cfg.d_model, kp.num_heads) != 0 ||
+	    validate_weight_matrix(wo, W, cfg.d_model) != 0)
+		return -EINVAL;
+	if (validate_f32_vector_tensor(a_log, kp.num_heads) != 0 || validate_f32_vector_tensor(dt, W) != 0 ||
+	    validate_f32_vector_tensor(onorm, hd) != 0)
+		return -EINVAL;
+
+	const TensorView *fused = store.find_tensor(pfx + "kda_conv1d.weight");
+	const TensorView *qc    = store.find_tensor(pfx + "kda_q_conv1d.weight");
+	const TensorView *kc    = store.find_tensor(pfx + "kda_k_conv1d.weight");
+	const TensorView *vc    = store.find_tensor(pfx + "kda_v_conv1d.weight");
+	if (fused) {
+		if (validate_conv1d_tensor_shape(fused, kp.conv_kernel, static_cast<uint32_t>(3u * W)) != 0)
+			return -EINVAL;
+		out.fused_conv = true;
+		out.conv       = fused;
+	} else {
+		if (!qc || !kc || !vc)
+			return -ENOENT;
+		if (validate_conv1d_tensor_shape(qc, kp.conv_kernel, static_cast<uint32_t>(W)) != 0 ||
+		    validate_conv1d_tensor_shape(kc, kp.conv_kernel, static_cast<uint32_t>(W)) != 0 ||
+		    validate_conv1d_tensor_shape(vc, kp.conv_kernel, static_cast<uint32_t>(W)) != 0)
+			return -EINVAL;
+		out.q_conv = qc;
+		out.k_conv = kc;
+		out.v_conv = vc;
+	}
+	out.q       = q;
+	out.k       = k;
+	out.v       = v;
+	out.f_a     = f_a;
+	out.f_b     = f_b;
+	out.g_a     = g_a;
+	out.g_b     = g_b;
+	out.b       = b;
+	out.a_log   = a_log;
+	out.dt_bias = dt;
+	out.o_norm  = onorm;
+	out.output  = wo;
+	out.present = true;
+	return 0;
+}
+
+/* GLM-5.3 DeepSeek Sparse Attention indexer: query / key projections, key LayerNorm, key-pool parameters. */
+int resolve_dsa_indexer(const ModelStore &store,
+			const ModelConfig &cfg,
+			const std::string &pfx,
+			DsaIndexerWeightManifest &out)
+{
+	out = DsaIndexerWeightManifest{};
+	const DsaIndexerParams &dp = cfg.glm5.dsa;
+	if (dp.n_heads == 0u || dp.head_dim == 0u || dp.kpool == 0u)
+		return -EINVAL;
+
+	const TensorView *wq_b = store.find_tensor(pfx + "indexer.wq_b.weight");
+	const TensorView *wk   = store.find_tensor(pfx + "indexer.wk.weight");
+	const TensorView *wp   = store.find_tensor(pfx + "indexer.weights_proj.weight");
+	const TensorView *kn   = store.find_tensor(pfx + "indexer.k_norm.weight");
+	const TensorView *knb  = store.find_tensor(pfx + "indexer.k_norm.bias");
+	const TensorView *ape  = find_tensor_any(store, pfx, {"indexer.index_kpool_compress_ape"});
+	const TensorView *gate = find_tensor_any(store, pfx, {"indexer.index_kpool_compress_gate"});
+	if (!wq_b || !wk || !wp || !kn || !ape || !gate)
+		return -ENOENT;
+
+	const uint64_t hd = dp.head_dim;
+	if (validate_weight_matrix(wq_b, cfg.mla.q_lora_rank, static_cast<uint64_t>(dp.n_heads) * hd) != 0 ||
+	    validate_weight_matrix(wk, cfg.d_model, hd) != 0 ||
+	    validate_weight_matrix(wp, cfg.d_model, dp.n_heads) != 0 ||
+	    validate_weight_matrix(gate, cfg.d_model, hd) != 0)
+		return -EINVAL;
+	if (validate_f32_vector_tensor(kn, hd) != 0 || (knb && validate_f32_vector_tensor(knb, hd) != 0))
+		return -EINVAL;
+	if (validate_f32_vector_tensor(ape, static_cast<uint64_t>(dp.kpool) * hd) != 0 || ape->ndims != 2u ||
+	    ape->dims[0] != hd || ape->dims[1] != dp.kpool)
+		return -EINVAL;
+
+	out.wq_b         = wq_b;
+	out.wk           = wk;
+	out.weights_proj = wp;
+	out.k_norm       = kn;
+	out.k_norm_bias  = knb;
+	out.pool_ape     = ape;
+	out.pool_gate    = gate;
+	out.present      = true;
+	return 0;
+}
+
 int resolve_moe_weights(const ModelStore &store,
 			const ModelConfig &cfg,
 			const std::string &pfx,
@@ -249,7 +398,7 @@ int resolve_moe_weights(const ModelStore &store,
 	}
 
 	/* DeepSeek noaux_tc: per-expert score correction added to the routing scores of the selection only. */
-	if (!experts_only && cfg.is_deepseek_mla()) {
+	if (!experts_only && cfg.uses_mla()) {
 		if (const TensorView *rb = store.find_tensor(pfx + "exp_probs_b.bias")) {
 			if (validate_f32_vector_tensor(rb, cfg.n_experts) != 0)
 				return -EINVAL;
@@ -334,7 +483,7 @@ int resolve_moe_weights(const ModelStore &store,
 			/* Partial shared-expert tensors or config-promised shared expert missing */
 			if (sg || su || sgu || sd)
 				return -ENOENT;
-			if (cfg.is_deepseek_mla() && cfg.has_shared_expert)
+			if (cfg.uses_mla() && cfg.has_shared_expert)
 				return -ENOENT;
 		}
 	}
@@ -355,14 +504,15 @@ int resolve_layer_weights(const ModelStore &store,
 {
 	lw = LayerWeightManifest{};
 	lw.layer_index  = layer_index;
-	lw.kind         = is_mtp_layer ? LayerKind::FullAttention : cfg.layer_kind(layer_index);
+	lw.kind         = is_mtp_layer ? (cfg.is_glm5() ? LayerKind::DsaMla : LayerKind::FullAttention)
+					 : cfg.layer_kind(layer_index);
 	lw.experts_only = experts_only;
 
 	if (experts_only) {
 		if (!cfg.is_moe())
 			return -EINVAL;
 		/* Leading dense layers (first_k_dense_replace) hold no experts for a worker to serve. */
-		if (cfg.is_deepseek_mla() && !store.find_tensor(pfx + "ffn_gate_inp.weight") &&
+		if (cfg.uses_mla() && !store.find_tensor(pfx + "ffn_gate_inp.weight") &&
 		    store.find_tensor(pfx + "ffn_gate.weight")) {
 			return 0;
 		}
@@ -371,7 +521,15 @@ int resolve_layer_weights(const ModelStore &store,
 	}
 
 	/* Pre-attention and pre-FFN norms (or mHC blocks) */
-	if (cfg.has_mhc()) {
+	if (cfg.is_glm5() && cfg.has_mhc() && !is_mtp_layer) {
+		/* The norms stay: the generalized mHC collapses the streams, then the usual RMSNorm runs. */
+		int rc = resolve_glm5_hc_block(store, cfg, pfx, "attn", lw.glm5_hc_attn);
+		if (rc != 0)
+			return rc;
+		rc = resolve_glm5_hc_block(store, cfg, pfx, "ffn", lw.glm5_hc_ffn);
+		if (rc != 0)
+			return rc;
+	} else if (cfg.has_mhc() && cfg.mhc_variant == MhcVariant::Qwen4Exp) {
 		int rc = resolve_mhc_block(store, cfg, pfx, "hc_attn_", true, lw.hc_attn);
 		if (rc == 0 && lw.hc_attn.valid) {
 			if (lw.hc_attn.low_rank > manifest.max_hc_low_rank)
@@ -487,13 +645,24 @@ int resolve_layer_weights(const ModelStore &store,
 		}
 	}
 
-	/* Attention vs LinearAttention (Gated DeltaNet) */
-	if (cfg.is_deepseek_mla()) {
+	/* Attention vs LinearAttention (Gated DeltaNet / Kimi Delta Attention) */
+	if (cfg.is_glm5() && lw.kind == LayerKind::KdaLinearAttention) {
+		manifest.has_any_kda = true;
+		const int krc = resolve_kda_attention(store, cfg, pfx, lw.kda_attn);
+		if (krc != 0)
+			return krc;
+	} else if (cfg.uses_mla()) {
 		manifest.has_any_full = true;
 		manifest.has_any_mla  = true;
 		const int mrc = resolve_mla_attention(store, cfg, pfx, lw.mla_attn);
 		if (mrc != 0)
 			return mrc;
+		if (cfg.is_glm5()) {
+			manifest.has_any_dsa = true;
+			const int drc = resolve_dsa_indexer(store, cfg, pfx, lw.dsa_indexer);
+			if (drc != 0)
+				return drc;
+		}
 	} else if (lw.kind == LayerKind::FullAttention) {
 		manifest.has_any_full = true;
 		if (cfg.n_heads == 0u || cfg.n_kv_heads == 0u || cfg.head_dim == 0u)
@@ -753,7 +922,7 @@ int resolve_mtp_block(const ModelStore &store,
 	if (shn && validate_f32_vector_tensor(shn, cfg.d_model) != 0)
 		return -EINVAL;
 
-	if (cfg.has_mhc()) {
+	if (cfg.has_mhc() && cfg.mhc_variant == MhcVariant::Qwen4Exp) {
 		int rc = resolve_mhc_block(store, cfg, blk_pfx, "nextn.hc_head_", false, mtp.hc_head);
 		if (rc == -ENOENT)
 			rc = resolve_mhc_block(store, cfg, "nextn.", "hc_head_", false, mtp.hc_head);
@@ -846,11 +1015,25 @@ int load_conv1d_f32_from_store(const ModelStore *store,
 	int rc = load_tensor_f32_from_store(store, conv, scratch, conv_raw);
 	if (rc != 0 || conv_raw.size() != static_cast<size_t>(conv_k) * channels)
 		return -EINVAL;
-	if (conv->dims[0] == conv_k) {
+	/* Collapse singleton axes: [C, 1, K] and [C, K, 1] checkpoint layouts reduce to [K, C] (innermost first). */
+	uint64_t inner = conv->dims[0], outer = conv->dims[1];
+	if (conv->ndims == 3u) {
+		uint64_t d[3];
+		uint32_t n = 0u;
+		for (uint32_t i = 0u; i < 3u; i++) {
+			if (conv->dims[i] != 1u)
+				d[n++] = conv->dims[i];
+		}
+		if (n == 2u) {
+			inner = d[0];
+			outer = d[1];
+		}
+	}
+	if (inner == conv_k) {
 		out = std::move(conv_raw);
 		return 0;
 	}
-	if (conv->dims[0] == channels && conv->dims[1] == conv_k) {
+	if (inner == channels && outer == conv_k) {
 		out.resize(conv_raw.size());
 		for (uint32_t c = 0u; c < channels; c++) {
 			for (uint32_t m = 0u; m < conv_k; m++) {
@@ -943,7 +1126,7 @@ int resolve_model_weights(const ModelStore &store,
 
 	if (out.has_head) {
 		bool loaded_head_norm = false;
-		if (cfg.has_mhc()) {
+		if (cfg.has_mhc() && cfg.mhc_variant == MhcVariant::Qwen4Exp) {
 			int rc = resolve_mhc_block(store, cfg, "", "output_hc_", false, out.hc_head);
 			if (rc == -ENOENT)
 				rc = resolve_mhc_block(store, cfg, "", "hc_head_", false, out.hc_head);

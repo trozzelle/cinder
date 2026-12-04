@@ -773,6 +773,9 @@ public:
 		       bool load_head,
 		       const ExpertSlice &slice = {}) override
 	{
+		/* GLM-5.3 (KDA / DSA / generalized mHC) has no GPU kernels yet. */
+		if (cfg.arch == ArchKind::Glm5Next)
+			return -ENOTSUP;
 		ModelWeightManifest manifest;
 		WeightLoadPlan plan{layer_start, layer_end, load_embed, load_head, slice};
 		int rc = resolve_model_weights(gguf, cfg, plan, manifest);
