@@ -13,6 +13,8 @@
 #include "scope_lens.h"
 #include "scope_store.h"
 
+#include <sqlite3.h>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -370,6 +372,129 @@ void test_metalscope_readonly_import()
 	      "source ~/.metalscope/ artifacts must remain untouched");
 }
 
+void test_store_hardening_regressions()
+{
+	ScopedTempDir dir("hardening");
+	ScopeStore store;
+	std::string err;
+	CHECK(store.open(dir.path().string(), &err) == 0, "open failed: " + err);
+	CHECK(store.root_dir() == dir.path().string(), "root_dir() must return opened path by value");
+
+	/* 1) Colliding trace IDs (req:1, req/1, req_1) must not clobber each other's slabs */
+	auto make_trace = [](const std::string &tid, const std::string &rid, uint16_t e0, uint16_t e1) {
+		ScopeTraceWrite tw;
+		tw.trace_id      = tid;
+		tw.rid           = rid;
+		tw.client_id     = "sess-h";
+		tw.model_id      = "moe-h";
+		tw.checkpoint_id = "ckpt-h";
+		tw.reply_tokens  = {10, 11};
+		tw.n_moe_layers  = 1u;
+		tw.expert_k      = 2u;
+		tw.routing_ids   = {e0, e1, e0, e1};
+		tw.routing_shares = {200u, 55u, 180u, 75u};
+		return tw;
+	};
+	CHECK(store.write_trace_sync(make_trace("req:1", "rid-1", 0u, 1u), &err) == 0, "write req:1 failed");
+	CHECK(store.write_trace_sync(make_trace("req/1", "rid-2", 2u, 3u), &err) == 0, "write req/1 failed");
+	CHECK(store.write_trace_sync(make_trace("req_1", "rid-3", 4u, 5u), &err) == 0, "write req_1 failed");
+
+	TraceRoutingSlice sl1, sl2, sl3;
+	CHECK(store.read_trace_routing("req:1", 0u, sl1) == 0 && sl1.ids[0] == 0u && sl1.ids[1] == 1u,
+	      "req:1 routing slab corrupted by colliding ID");
+	CHECK(store.read_trace_routing("req/1", 0u, sl2) == 0 && sl2.ids[0] == 2u && sl2.ids[1] == 3u,
+	      "req/1 routing slab corrupted by colliding ID");
+	CHECK(store.read_trace_routing("req_1", 0u, sl3) == 0 && sl3.ids[0] == 4u && sl3.ids[1] == 5u,
+	      "req_1 routing slab corrupted by colliding ID");
+
+	/* 2) Duplicate trace_id or rid must return -EEXIST without clobbering slab or double-counting */
+	CHECK(store.write_trace_sync(make_trace("req:1", "rid-dup-1", 6u, 7u), &err) == -EEXIST,
+	      "duplicate trace_id must return -EEXIST");
+	CHECK(store.write_trace_sync(make_trace("req-new", "rid-1", 6u, 7u), &err) == -EEXIST,
+	      "duplicate rid must return -EEXIST");
+	TraceRoutingSlice sl1_after;
+	CHECK(store.read_trace_routing("req:1", 0u, sl1_after) == 0 && sl1_after.ids[0] == 0u,
+	      "rejected duplicate must not clobber existing routing slab");
+	ExpertDetailResult det;
+	CHECK(store.query_expert_detail("ckpt-h", "", 0u, 0u,
+					[](int32_t t) { return "t" + std::to_string(t); }, det, 1u) == 0,
+	      "query_expert_detail failed");
+	CHECK(det.n == 2u && det.tokens == 6u,
+	      "rejected duplicate writes must not double-count expert_totals/token_totals");
+
+	/* 3) Auto-grid before upsert_model must not violate pos.size() == num_experts */
+	for (int i = 0; i < 8; i++) {
+		ScopeTraceWrite tw = make_trace("grid-pre-" + std::to_string(i),
+						"grid-rid-" + std::to_string(i), 0u, 2u);
+		CHECK(store.write_trace_sync(tw, &err) == 0, "grid pre-model trace failed");
+	}
+	ExpertGridResult g_grow;
+	CHECK(store.get_expert_grid("ckpt-h", 0u, 8u, 1u, g_grow) == 0, "get_expert_grid(8) failed");
+	CHECK(g_grow.pos.size() == 8u && g_grow.num_experts == 8u,
+	      "get_expert_grid must never return mismatched pos.size() != num_experts");
+
+	/* Register model with 8 experts and write one more trace: cached grid should update to 8 experts */
+	ScopeModelRecord mh;
+	mh.model_id      = "moe-h";
+	mh.checkpoint_id = "ckpt-h";
+	mh.n_layers      = 1u;
+	mh.d_model       = 16u;
+	mh.n_experts     = 8u;
+	mh.top_k         = 2u;
+	CHECK(store.upsert_model(mh, &err) == 0, "upsert moe-h failed");
+	CHECK(store.write_trace_sync(make_trace("grid-post-0", "grid-post-rid-0", 1u, 3u), &err) == 0,
+	      "grid post-model trace failed");
+	ExpertGridResult g_after;
+	CHECK(store.get_expert_grid("ckpt-h", 0u, 8u, 1u, g_after) == 0 &&
+		      g_after.pos.size() == 8u && g_after.sample_tokens >= 16u,
+	      "cached grid must refresh to 8 experts after model registration");
+
+	/* 4) Transitive linking keeps links flat (<= 1 hop) & acyclic; unknown updates return -ENOENT */
+	ScopeModelRecord mA, mB, mC;
+	mA.model_id = "mA"; mA.checkpoint_id = "cA"; mA.n_layers = 4u; mA.d_model = 32u;
+	mB.model_id = "mB"; mB.checkpoint_id = "cB"; mB.n_layers = 4u; mB.d_model = 32u;
+	mC.model_id = "mC"; mC.checkpoint_id = "cC"; mC.n_layers = 4u; mC.d_model = 32u;
+	CHECK(store.upsert_model(mA) == 0 && store.upsert_model(mB) == 0 && store.upsert_model(mC) == 0,
+	      "upsert mA/mB/mC failed");
+	CHECK(store.set_model_link("mA", "mB", &err) == 0, "link mA->mB failed");
+	CHECK(store.set_model_link("mB", "mC", &err) == 0, "link mB->mC failed");
+	CHECK(store.resolve_canonical_checkpoint("mA") == "cC" &&
+		      store.resolve_canonical_checkpoint("mB") == "cC" &&
+		      store.resolve_canonical_checkpoint("mC") == "cC",
+	      "transitive link mA->mB then mB->mC must repoint mA to cC");
+	CHECK(store.set_model_link("mC", "mA", &err) == 0, "link mC->mA cycle guard failed");
+	CHECK(store.resolve_canonical_checkpoint("mC") == "cC",
+	      "linking canonical target to its follower must not form a cycle");
+
+	CHECK(store.set_active_lens("no-such-model", "jlens", 1) == -ENOENT,
+	      "set_active_lens on unknown model must return -ENOENT");
+	CHECK(store.set_steer_enabled("no-such-model", true) == -ENOENT,
+	      "set_steer_enabled on unknown model must return -ENOENT");
+
+	/* 5) Tampered routing_file path traversal and negative reply_count rejected safely */
+	store.close();
+	{
+		sqlite3 *raw_db = nullptr;
+		const fs::path db_path = dir.path() / "scope.sqlite3";
+		CHECK(sqlite3_open(db_path.c_str(), &raw_db) == SQLITE_OK, "raw sqlite3_open failed");
+		const char *sql =
+			"UPDATE traces SET routing_file='../escape.bin' WHERE trace_id='req:1';"
+			"UPDATE traces SET routing_file='/etc/passwd' WHERE trace_id='req/1';"
+			"UPDATE traces SET reply_count=-5 WHERE trace_id='req_1';";
+		CHECK(sqlite3_exec(raw_db, sql, nullptr, nullptr, nullptr) == SQLITE_OK,
+		      "tamper SQL update failed");
+		sqlite3_close(raw_db);
+	}
+	CHECK(store.open(dir.path().string(), &err) == 0, "reopen after tamper failed");
+	TraceRoutingSlice bad_sl;
+	CHECK(store.read_trace_routing("req:1", 0u, bad_sl) == -EINVAL,
+	      "path traversal routing_file must return -EINVAL");
+	CHECK(store.read_trace_routing("req/1", 0u, bad_sl) == -EINVAL,
+	      "absolute routing_file must return -EINVAL");
+	CHECK(store.read_trace_routing("req_1", 0u, bad_sl) == -ENOENT,
+	      "negative reply_count clamped to 0 must return -ENOENT");
+}
+
 } /* namespace */
 
 int main()
@@ -377,6 +502,7 @@ int main()
 	test_base64_and_models_linking();
 	test_async_traces_routing_analytics_and_grid();
 	test_metalscope_readonly_import();
+	test_store_hardening_regressions();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_scope_store: %d failure(s)\n", g_fails);
 		return 1;

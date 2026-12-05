@@ -1148,9 +1148,15 @@ void DualGpuEngine::ExecState::finalize_scope_telemetry(ComputeBackend *head_bac
 	if (head_backend->bind_thread() != 0)
 		return;
 	const auto jlens = eng_.active_jlens();
+	const scope::LoadedJlens *active_jl =
+		(jlens && jlens->loaded() &&
+		 jlens->n_layers == scope_depth_count(eng_.cfg_) &&
+		 jlens->d_model == eng_.cfg_.d_model)
+			? jlens.get()
+			: nullptr;
 	(void)scope::compute_step_lens_rows(
 		*head_backend, eng_.cfg_.d_model, eng_.cfg_.residual_dim(), eng_.cfg_.vocab_size,
-		*plan, out.step, jlens.get(), out.lens_active, out.lens_logit, out.lens_is_jlens);
+		*plan, out.step, active_jl, out.lens_active, out.lens_logit, out.lens_is_jlens);
 }
 
 void DualGpuEngine::ExecState::emit_token(SlotCtx &slot,

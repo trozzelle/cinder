@@ -748,6 +748,160 @@ void test_multigpu_cpu_split_scope_capture()
 	verify_against_ref("LayerSplit(Cpu+Cpu)", ls_evs);
 	verify_against_ref("ExpertSplit(Cpu+Cpu)", es_evs);
 }
+
+void test_jlens_validation_and_inplace_safety()
+{
+	const fs::path base =
+		fs::temp_directory_path() / ("cinder_jlens_hardening_" + std::to_string(::getpid()));
+	std::error_code ec;
+	fs::remove_all(base, ec);
+	fs::create_directories(base, ec);
+	struct DirCleanup {
+		fs::path p;
+		~DirCleanup() { std::error_code e; fs::remove_all(p, e); }
+	} cleanup{base};
+
+	const uint32_t D = 4u;
+	const uint32_t L = 3u;
+
+	/* 1) Mid-loop shape mismatch must return -EINVAL and leave loaded() == false */
+	{
+		const fs::path dir = base / "partial_bad";
+		fs::create_directories(dir, ec);
+		std::map<std::string, scope::ScopeTensor> ts;
+		ts["layer_0.weight"] = scope::ScopeTensor{
+			{D, D},
+			{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}};
+		ts["layer_1.weight"] = scope::ScopeTensor{{D, D + 1u}, std::vector<float>(D * (D + 1u), 0.0f)};
+		CHECK(scope::write_scope_safetensors((dir / "jlens.safetensors").string(), ts) == 0,
+		      "write partial_bad jlens failed");
+		scope::LoadedJlens jl;
+		CHECK(jl.load_from_dir(dir.string(), L, D) == -EINVAL,
+		      "mid-loop bad weight shape must return -EINVAL");
+		CHECK(!jl.loaded() && jl.weights.empty(),
+		      "failed load_from_dir must not leave partial loaded() == true state");
+	}
+
+	/* 2) Deeper-model J-lens (layer_5 >= expected_n_layers) must be rejected, not silently truncated */
+	{
+		const fs::path dir = base / "too_deep";
+		fs::create_directories(dir, ec);
+		std::map<std::string, scope::ScopeTensor> ts;
+		ts["layer_0.weight"] = scope::ScopeTensor{{D, D}, std::vector<float>(D * D, 0.25f)};
+		ts["layer_5.weight"] = scope::ScopeTensor{{D, D}, std::vector<float>(D * D, 0.25f)};
+		CHECK(scope::write_scope_safetensors((dir / "jlens.safetensors").string(), ts) == 0,
+		      "write too_deep jlens failed");
+		scope::LoadedJlens jl;
+		CHECK(jl.load_from_dir(dir.string(), L, D) == -EINVAL,
+		      "layer index >= expected_n_layers must return -EINVAL");
+		CHECK(!jl.loaded(), "too_deep rejected load must stay unloaded");
+	}
+
+	/* 3) Mismatched meta.json n_layers must be rejected */
+	{
+		const fs::path dir = base / "meta_mismatch";
+		fs::create_directories(dir, ec);
+		std::map<std::string, scope::ScopeTensor> ts;
+		ts["layer_0.weight"] = scope::ScopeTensor{{D, D}, std::vector<float>(D * D, 0.5f)};
+		CHECK(scope::write_scope_safetensors((dir / "jlens.safetensors").string(), ts) == 0,
+		      "write meta_mismatch jlens failed");
+		std::ofstream ofs(dir / "meta.json");
+		ofs << "{\"name\":\"meta_mismatch\",\"n_layers\":12,\"d_model\":4}";
+		ofs.close();
+		scope::LoadedJlens jl;
+		CHECK(jl.load_from_dir(dir.string(), L, D) == -EINVAL,
+		      "meta.json n_layers mismatch must return -EINVAL");
+	}
+
+	/* 4) In-place apply_jlens_row matches out-of-place and handles malformed short weight safely */
+	{
+		scope::LoadedJlens jl;
+		jl.n_layers = 2u;
+		jl.d_model  = D;
+		jl.weights.resize(2u);
+		jl.biases.resize(2u);
+		jl.weights[0] = {
+			 0.5f, -1.0f,  2.0f,  0.25f,
+			 1.5f,  0.0f, -0.5f,  1.0f,
+			-0.25f, 3.0f,  1.0f, -2.0f,
+			 0.0f,  0.5f,  0.5f,  2.0f
+		};
+		jl.biases[0] = {0.1f, -0.2f, 0.3f, -0.4f};
+		jl.weights[1] = {1.0f, 2.0f}; /* intentionally malformed (< D*D) */
+
+		const std::vector<float> src = {1.2f, -0.7f, 0.4f, 2.1f};
+		std::vector<float> out_oop(D, 0.0f);
+		std::vector<float> buf_ip = src;
+		scope::apply_jlens_row(jl, 0u, src.data(), out_oop.data());
+		scope::apply_jlens_row(jl, 0u, buf_ip.data(), buf_ip.data());
+		for (uint32_t i = 0u; i < D; i++) {
+			CHECK(std::fabs(out_oop[i] - buf_ip[i]) < 1e-5f,
+			      "in-place apply_jlens_row must match out-of-place");
+		}
+
+		std::vector<float> fallback(D, 0.0f);
+		scope::apply_jlens_row(jl, 1u, src.data(), fallback.data());
+		for (uint32_t i = 0u; i < D; i++) {
+			CHECK(fallback[i] == src[i], "malformed short weight must fall back to identity");
+		}
+	}
+
+	/* 5) Active J-lens with mismatched n_layers (same d_model) is ignored by DualGpuEngine */
+	{
+		const std::string model_path = (base / "ink2_mismatch.gguf").string();
+		CHECK(!ink2_synth::write_model(model_path, 77u).empty(), "failed to write Inkling2 model");
+		EngineOptions opts;
+		opts.mode        = ExecMode::SingleCpu;
+		opts.model_path  = model_path;
+		opts.context_len = 32u;
+		opts.max_tokens  = 1u;
+		opts.temperature = 0.0f;
+		DualGpuEngine eng;
+		std::string err;
+		CHECK(eng.init(opts, &err) == 0, "DualGpuEngine init failed: " + err);
+
+		auto run_one = [&](std::shared_ptr<const scope::LoadedJlens> jl_ptr, scope::ScopeTokenEvent &ev_out) {
+			eng.set_active_jlens(std::move(jl_ptr));
+			auto plan = std::make_shared<scope::ScopePlan>();
+			plan->flags = scope::kScopeCaptureLens;
+			plan->lens_layers = {0u};
+			bool done = false;
+			BatchSubmitItem it;
+			it.req.prompt_ids  = {1, 2};
+			it.req.max_tokens  = 1u;
+			it.req.temperature = 0.0f;
+			it.req.scope_plan  = plan;
+			it.on_scope_token  = [&](const scope::ScopeTokenEvent &ev) { ev_out = ev; };
+			it.on_done         = [&](int, const RunStats &, const std::string &) { done = true; };
+			(void)eng.submit_batch_request(std::move(it));
+			while (!done)
+				(void)eng.step_batch(&err);
+		};
+
+		scope::ScopeTokenEvent base_ev, bad_ev;
+		run_one(nullptr, base_ev);
+
+		const uint32_t d_model = eng.config().d_model;
+		auto wrong_depth = std::make_shared<scope::LoadedJlens>();
+		wrong_depth->name     = "wrong_depth";
+		wrong_depth->n_layers = 2u; /* != n_visits (10) */
+		wrong_depth->d_model  = d_model;
+		wrong_depth->weights.resize(2u);
+		wrong_depth->weights[0].assign(static_cast<size_t>(d_model) * d_model, 0.0f);
+		wrong_depth->biases.resize(2u);
+		wrong_depth->biases[0].assign(d_model, 5.0f);
+		run_one(wrong_depth, bad_ev);
+
+		CHECK(!bad_ev.lens_is_jlens && base_ev.lens_active.size() == 1u && bad_ev.lens_active.size() == 1u,
+		      "mismatched-n_layers active J-lens must not set lens_is_jlens");
+		CHECK(base_ev.lens_active[0].top_k == bad_ev.lens_active[0].top_k &&
+			      std::memcmp(base_ev.lens_active[0].ids, bad_ev.lens_active[0].ids,
+					  sizeof(base_ev.lens_active[0].ids)) == 0 &&
+			      std::memcmp(base_ev.lens_active[0].prob_bytes, bad_ev.lens_active[0].prob_bytes,
+					  sizeof(base_ev.lens_active[0].prob_bytes)) == 0,
+		      "mismatched-n_layers active J-lens must be ignored in favor of logit lens");
+	}
+}
 } /* namespace */
 
 int main()
@@ -760,6 +914,7 @@ int main()
 	test_inkling2_scope_telemetry_and_jlens();
 	test_cpu_ref_scope_telemetry_and_head_parity();
 	test_multigpu_cpu_split_scope_capture();
+	test_jlens_validation_and_inplace_safety();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_scope: %d failure(s)\n", g_fails);
 		return 1;

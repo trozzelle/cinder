@@ -157,6 +157,71 @@ std::vector<int32_t> col_i32_blob(sqlite3_stmt *st, int col)
 	return out;
 }
 
+uint32_t col_u32_clamped(sqlite3_stmt *st, int col)
+{
+	const int64_t v = sqlite3_column_int64(st, col);
+	if (v <= 0)
+		return 0u;
+	if (v > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+		return std::numeric_limits<uint32_t>::max();
+	return static_cast<uint32_t>(v);
+}
+
+bool checked_mul_size(size_t a, size_t b, size_t &out)
+{
+	if (a != 0u && b > std::numeric_limits<size_t>::max() / a)
+		return false;
+	out = a * b;
+	return true;
+}
+
+std::string fnv1a_64_hex(const std::string &s)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (unsigned char c : s) {
+		h ^= static_cast<uint64_t>(c);
+		h *= 1099511628211ULL;
+	}
+	char buf[17];
+	std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+	return std::string(buf, 16u);
+}
+
+bool is_safe_routing_rel(const std::string &rel)
+{
+	constexpr const char kPrefix[] = "traces/";
+	constexpr size_t kPrefixLen    = sizeof(kPrefix) - 1u;
+	if (rel.size() <= kPrefixLen || rel.compare(0u, kPrefixLen, kPrefix) != 0)
+		return false;
+	const std::string name = rel.substr(kPrefixLen);
+	if (name.empty() || name == "." || name == "..")
+		return false;
+	for (char c : name) {
+		if (c == '/' || c == '\\' || c == '\0')
+			return false;
+	}
+	return true;
+}
+
+ScopeModelRecord hydrate_model_row(sqlite3_stmt *st)
+{
+	ScopeModelRecord r;
+	r.model_id         = col_text(st, 0);
+	r.checkpoint_id    = col_text(st, 1);
+	r.n_layers         = col_u32_clamped(st, 2);
+	r.d_model          = col_u32_clamped(st, 3);
+	r.n_experts        = col_u32_clamped(st, 4);
+	r.top_k            = col_u32_clamped(st, 5);
+	r.hc_mult          = std::max<uint32_t>(1u, col_u32_clamped(st, 6));
+	r.has_ple          = sqlite3_column_int(st, 7) != 0;
+	r.linked_to        = col_text(st, 8);
+	r.active_lens      = col_text(st, 9);
+	r.active_lens_step = sqlite3_column_int(st, 10);
+	r.steer_enabled    = sqlite3_column_int(st, 11) != 0;
+	r.updated_at       = sqlite3_column_int64(st, 12);
+	return r;
+}
+
 bool parse_concept_layer_key(const std::string &key, uint32_t &layer_out)
 {
 	if (key.size() <= 6u || key.compare(0u, 6u, "layer_") != 0)
@@ -586,6 +651,12 @@ bool ScopeStore::is_open() const
 	return db_ != nullptr;
 }
 
+std::string ScopeStore::root_dir() const
+{
+	std::lock_guard<std::mutex> lk(db_mu_);
+	return root_dir_;
+}
+
 void ScopeStore::flush()
 {
 	std::unique_lock<std::mutex> lk(q_mu_);
@@ -718,19 +789,7 @@ int ScopeStore::get_model(const std::string &model_id, ScopeModelRecord &out) co
 	if (sqlite3_step(st.get()) != SQLITE_ROW)
 		return -ENOENT;
 
-	out.model_id         = col_text(st.get(), 0);
-	out.checkpoint_id    = col_text(st.get(), 1);
-	out.n_layers         = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 2));
-	out.d_model          = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 3));
-	out.n_experts        = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 4));
-	out.top_k            = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 5));
-	out.hc_mult          = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 6));
-	out.has_ple          = sqlite3_column_int(st.get(), 7) != 0;
-	out.linked_to        = col_text(st.get(), 8);
-	out.active_lens      = col_text(st.get(), 9);
-	out.active_lens_step = sqlite3_column_int(st.get(), 10);
-	out.steer_enabled    = sqlite3_column_int(st.get(), 11) != 0;
-	out.updated_at       = sqlite3_column_int64(st.get(), 12);
+	out = hydrate_model_row(st.get());
 	return 0;
 }
 
@@ -742,17 +801,26 @@ int ScopeStore::set_model_link(const std::string &model_id,
 	if (!db_ || model_id.empty())
 		return -EINVAL;
 
+	int rc = exec_sql(db_, "BEGIN IMMEDIATE;", err);
+	if (rc != 0)
+		return rc;
+	auto rollback = [&]() { (void)exec_sql(db_, "ROLLBACK;"); };
+
 	SqlStmt q_self;
-	if (q_self.prepare(db_, "SELECT checkpoint_id, n_layers, d_model FROM models WHERE model_id=?1;", err) != 0)
+	if (q_self.prepare(db_, "SELECT checkpoint_id, n_layers, d_model FROM models WHERE model_id=?1;", err) != 0) {
+		rollback();
 		return -EIO;
+	}
 	sqlite3_bind_text(q_self.get(), 1, model_id.c_str(), -1, SQLITE_TRANSIENT);
 	if (sqlite3_step(q_self.get()) != SQLITE_ROW) {
+		rollback();
 		set_err(err, "model not registered: " + model_id);
 		return -ENOENT;
 	}
 	const std::string self_ckpt = col_text(q_self.get(), 0);
 	const int64_t self_layers   = sqlite3_column_int64(q_self.get(), 1);
 	const int64_t self_d        = sqlite3_column_int64(q_self.get(), 2);
+	q_self.reset_finalize();
 
 	std::string resolved_target;
 	if (!target_model_or_ckpt.empty()) {
@@ -760,10 +828,13 @@ int ScopeStore::set_model_link(const std::string &model_id,
 		if (q_tgt.prepare(db_,
 				  "SELECT checkpoint_id, linked_to, n_layers, d_model "
 				  "FROM models WHERE model_id=?1 OR checkpoint_id=?1 LIMIT 1;",
-				  err) != 0)
+				  err) != 0) {
+			rollback();
 			return -EIO;
+		}
 		sqlite3_bind_text(q_tgt.get(), 1, target_model_or_ckpt.c_str(), -1, SQLITE_TRANSIENT);
 		if (sqlite3_step(q_tgt.get()) != SQLITE_ROW) {
+			rollback();
 			set_err(err, "link target model not found: " + target_model_or_ckpt);
 			return -ENOENT;
 		}
@@ -772,6 +843,7 @@ int ScopeStore::set_model_link(const std::string &model_id,
 		const int64_t tgt_layers     = sqlite3_column_int64(q_tgt.get(), 2);
 		const int64_t tgt_d          = sqlite3_column_int64(q_tgt.get(), 3);
 		if (tgt_layers != self_layers || tgt_d != self_d) {
+			rollback();
 			set_err(err, "link target shape mismatch (n_layers, d_model)");
 			return -EINVAL;
 		}
@@ -780,15 +852,49 @@ int ScopeStore::set_model_link(const std::string &model_id,
 			resolved_target.clear();
 	}
 
-	SqlStmt upd;
-	if (upd.prepare(db_, "UPDATE models SET linked_to=?1, updated_at=?2 WHERE model_id=?3;", err) != 0)
-		return -EIO;
-	sqlite3_bind_text(upd.get(), 1, resolved_target.c_str(), -1, SQLITE_TRANSIENT);
-	sqlite3_bind_int64(upd.get(), 2, now_epoch_sec());
-	sqlite3_bind_text(upd.get(), 3, model_id.c_str(), -1, SQLITE_TRANSIENT);
-	if (sqlite3_step(upd.get()) != SQLITE_DONE) {
-		set_err(err, std::string("failed to update model link: ") + sqlite3_errmsg(db_));
-		return -EIO;
+	const int64_t ts = now_epoch_sec();
+	{
+		SqlStmt upd;
+		if (upd.prepare(db_, "UPDATE models SET linked_to=?1, updated_at=?2 WHERE model_id=?3;", err) != 0) {
+			rollback();
+			return -EIO;
+		}
+		sqlite3_bind_text(upd.get(), 1, resolved_target.c_str(), -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(upd.get(), 2, ts);
+		sqlite3_bind_text(upd.get(), 3, model_id.c_str(), -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+			rollback();
+			set_err(err, std::string("failed to update model link: ") + sqlite3_errmsg(db_));
+			return -EIO;
+		}
+	}
+
+	/* Re-point any followers previously linked to self_ckpt so links stay flat (<= 1 hop) and acyclic. */
+	if (!resolved_target.empty() && !self_ckpt.empty()) {
+		SqlStmt repoint;
+		if (repoint.prepare(db_,
+				    "UPDATE models "
+				    "SET linked_to = CASE WHEN checkpoint_id=?1 THEN '' ELSE ?1 END, "
+				    "    updated_at = ?2 "
+				    "WHERE linked_to=?3;",
+				    err) != 0) {
+			rollback();
+			return -EIO;
+		}
+		sqlite3_bind_text(repoint.get(), 1, resolved_target.c_str(), -1, SQLITE_TRANSIENT);
+		sqlite3_bind_int64(repoint.get(), 2, ts);
+		sqlite3_bind_text(repoint.get(), 3, self_ckpt.c_str(), -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(repoint.get()) != SQLITE_DONE) {
+			rollback();
+			set_err(err, std::string("failed to repoint linked followers: ") + sqlite3_errmsg(db_));
+			return -EIO;
+		}
+	}
+
+	rc = exec_sql(db_, "COMMIT;", err);
+	if (rc != 0) {
+		rollback();
+		return rc;
 	}
 	return 0;
 }
@@ -814,21 +920,7 @@ std::vector<ScopeModelRecord> ScopeStore::list_link_candidates(const std::string
 	sqlite3_bind_int64(st.get(), 2, self.n_layers);
 	sqlite3_bind_int64(st.get(), 3, self.d_model);
 	while (sqlite3_step(st.get()) == SQLITE_ROW) {
-		ScopeModelRecord r;
-		r.model_id         = col_text(st.get(), 0);
-		r.checkpoint_id    = col_text(st.get(), 1);
-		r.n_layers         = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 2));
-		r.d_model          = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 3));
-		r.n_experts        = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 4));
-		r.top_k            = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 5));
-		r.hc_mult          = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 6));
-		r.has_ple          = sqlite3_column_int(st.get(), 7) != 0;
-		r.linked_to        = col_text(st.get(), 8);
-		r.active_lens      = col_text(st.get(), 9);
-		r.active_lens_step = sqlite3_column_int(st.get(), 10);
-		r.steer_enabled    = sqlite3_column_int(st.get(), 11) != 0;
-		r.updated_at       = sqlite3_column_int64(st.get(), 12);
-		out.push_back(std::move(r));
+		out.push_back(hydrate_model_row(st.get()));
 	}
 	return out;
 }
@@ -847,7 +939,9 @@ int ScopeStore::set_active_lens(const std::string &model_id,
 	sqlite3_bind_int(st.get(), 2, lens_step);
 	sqlite3_bind_int64(st.get(), 3, now_epoch_sec());
 	sqlite3_bind_text(st.get(), 4, model_id.c_str(), -1, SQLITE_TRANSIENT);
-	return (sqlite3_step(st.get()) == SQLITE_DONE) ? 0 : -EIO;
+	if (sqlite3_step(st.get()) != SQLITE_DONE)
+		return -EIO;
+	return sqlite3_changes(db_) > 0 ? 0 : -ENOENT;
 }
 
 int ScopeStore::set_steer_enabled(const std::string &model_id, bool enabled)
@@ -861,7 +955,9 @@ int ScopeStore::set_steer_enabled(const std::string &model_id, bool enabled)
 	sqlite3_bind_int(st.get(), 1, enabled ? 1 : 0);
 	sqlite3_bind_int64(st.get(), 2, now_epoch_sec());
 	sqlite3_bind_text(st.get(), 3, model_id.c_str(), -1, SQLITE_TRANSIENT);
-	return (sqlite3_step(st.get()) == SQLITE_DONE) ? 0 : -EIO;
+	if (sqlite3_step(st.get()) != SQLITE_DONE)
+		return -EIO;
+	return sqlite3_changes(db_) > 0 ? 0 : -ENOENT;
 }
 
 bool ScopeStore::enqueue_trace(ScopeTraceWrite trace)
@@ -894,33 +990,41 @@ int ScopeStore::persist_trace_locked(const ScopeTraceWrite &trace, std::string *
 	const std::string raw_ckpt = trace.checkpoint_id.empty() ? trace.model_id : trace.checkpoint_id;
 	const std::string canon_ckpt = resolve_canonical_locked(raw_ckpt);
 	const uint32_t reply_count = static_cast<uint32_t>(trace.reply_tokens.size());
-	const size_t per_tok = static_cast<size_t>(trace.n_moe_layers) * trace.expert_k;
-	const bool has_routing = (per_tok > 0u && reply_count > 0u &&
-				  trace.routing_ids.size() == static_cast<size_t>(reply_count) * per_tok &&
-				  trace.routing_shares.size() == static_cast<size_t>(reply_count) * per_tok);
+	size_t per_tok          = 0u;
+	size_t expected_entries = 0u;
+	const bool has_routing  = (trace.n_moe_layers > 0u && trace.expert_k > 0u && reply_count > 0u &&
+				   checked_mul_size(static_cast<size_t>(trace.n_moe_layers),
+						    static_cast<size_t>(trace.expert_k), per_tok) &&
+				   checked_mul_size(static_cast<size_t>(reply_count), per_tok, expected_entries) &&
+				   trace.routing_ids.size() == expected_entries &&
+				   trace.routing_shares.size() == expected_entries);
 
 	std::string routing_rel;
+	fs::path routing_full_path;
 	if (has_routing) {
 		const std::string safe_id = sanitize_component(trace.trace_id);
-		routing_rel = "traces/" + safe_id + ".routing.bin";
-		const fs::path full_path = fs::path(root_dir_) / routing_rel;
-		int rc = write_routing_slab_atomic(full_path, trace.routing_ids, trace.routing_shares, err);
-		if (rc != 0)
-			return rc;
+		routing_rel = "traces/" + safe_id + "_" + fnv1a_64_hex(trace.trace_id) + ".routing.bin";
+		routing_full_path = fs::path(root_dir_) / routing_rel;
 	}
 
 	int rc = exec_sql(db_, "BEGIN IMMEDIATE;", err);
 	if (rc != 0)
 		return rc;
 
+	bool slab_written = false;
 	auto rollback = [&]() {
 		(void)exec_sql(db_, "ROLLBACK;");
+		if (slab_written) {
+			std::error_code ec;
+			fs::remove(routing_full_path, ec);
+			slab_written = false;
+		}
 	};
 
 	{
 		SqlStmt ins;
 		rc = ins.prepare(db_,
-				 "INSERT OR REPLACE INTO traces("
+				 "INSERT INTO traces("
 				 "trace_id, rid, client_id, model_id, checkpoint_id, created_at, "
 				 "prompt_tokens, reply_tokens, reply_count, capped_at, steer_label, "
 				 "edit_of, edit_at, routing_file, n_moe_layers, expert_k, lens_step, decode_tps) "
@@ -962,13 +1066,28 @@ int ScopeStore::persist_trace_locked(const ScopeTraceWrite &trace, std::string *
 		sqlite3_bind_int(ins.get(), 17, trace.lens_step);
 		sqlite3_bind_double(ins.get(), 18, trace.decode_tps);
 
-		if (sqlite3_step(ins.get()) != SQLITE_DONE) {
-			set_err(err, std::string("failed to insert trace: ") + sqlite3_errmsg(db_));
+		const int step_rc = sqlite3_step(ins.get());
+		if (step_rc != SQLITE_DONE) {
+			const int base_rc = step_rc & 0xFF;
+			const std::string msg = sqlite3_errmsg(db_);
 			rollback();
+			if (base_rc == SQLITE_CONSTRAINT) {
+				set_err(err, "duplicate trace_id or rid: " + trace.trace_id);
+				return -EEXIST;
+			}
+			set_err(err, std::string("failed to insert trace: ") + msg);
 			return -EIO;
 		}
 	}
 
+	if (has_routing) {
+		rc = write_routing_slab_atomic(routing_full_path, trace.routing_ids, trace.routing_shares, err);
+		if (rc != 0) {
+			rollback();
+			return rc;
+		}
+		slab_written = true;
+	}
 	uint32_t max_expert_seen = 0u;
 	if (has_routing) {
 		std::vector<std::string> sessions;
@@ -1121,7 +1240,7 @@ int ScopeStore::persist_trace_locked(const ScopeTraceWrite &trace, std::string *
 			sqlite3_bind_text(qm.get(), 1, canon_ckpt.c_str(), -1, SQLITE_TRANSIENT);
 			sqlite3_bind_text(qm.get(), 2, trace.model_id.c_str(), -1, SQLITE_TRANSIENT);
 			if (sqlite3_step(qm.get()) == SQLITE_ROW) {
-				const uint32_t model_e = static_cast<uint32_t>(sqlite3_column_int64(qm.get(), 0));
+				const uint32_t model_e = col_u32_clamped(qm.get(), 0);
 				if (model_e > num_experts)
 					num_experts = model_e;
 			}
@@ -1129,23 +1248,42 @@ int ScopeStore::persist_trace_locked(const ScopeTraceWrite &trace, std::string *
 
 		SqlStmt qtot, qgrid;
 		if (qtot.prepare(db_, "SELECT COALESCE(SUM(count), 0) FROM token_totals WHERE checkpoint_id=?1 AND session_id='';") == 0 &&
-		    qgrid.prepare(db_, "SELECT sample_tokens FROM expert_grids WHERE checkpoint_id=?1 AND layer=?2;") == 0) {
+		    qgrid.prepare(db_, "SELECT sample_tokens, pos_json FROM expert_grids WHERE checkpoint_id=?1 AND layer=?2;") == 0) {
 			sqlite3_bind_text(qtot.get(), 1, canon_ckpt.c_str(), -1, SQLITE_TRANSIENT);
 			uint64_t total_toks = 0u;
 			if (sqlite3_step(qtot.get()) == SQLITE_ROW)
 				total_toks = static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(qtot.get(), 0)));
 			if (total_toks >= kGridMinSampleTokens) {
+				std::vector<uint32_t> layers_to_update;
 				for (uint32_t l = 0u; l < trace.n_moe_layers; l++) {
 					qgrid.reset();
 					sqlite3_bind_text(qgrid.get(), 1, canon_ckpt.c_str(), -1, SQLITE_TRANSIENT);
 					sqlite3_bind_int64(qgrid.get(), 2, l);
-					uint64_t prev_sample = 0u;
-					if (sqlite3_step(qgrid.get()) == SQLITE_ROW)
-						prev_sample = static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(qgrid.get(), 0)));
-					if (prev_sample == 0u || total_toks >= prev_sample * 2u) {
-						ExpertGridResult ignored;
-						(void)recompute_expert_grid_locked(canon_ckpt, l, num_experts, ignored, nullptr);
+					uint64_t prev_sample  = 0u;
+					size_t   prev_experts = 0u;
+					if (sqlite3_step(qgrid.get()) == SQLITE_ROW) {
+						prev_sample = static_cast<uint64_t>(
+							std::max<int64_t>(0, sqlite3_column_int64(qgrid.get(), 0)));
+						JsonValue pj;
+						if (json_parse(col_text(qgrid.get(), 1), pj) == 0 && pj.is_array())
+							prev_experts = pj.as_array().size();
 					}
+					if (prev_sample == 0u || total_toks >= prev_sample * 2u ||
+					    prev_experts != num_experts) {
+						layers_to_update.push_back(l);
+					}
+				}
+				if (!layers_to_update.empty() && exec_sql(db_, "BEGIN IMMEDIATE;") == 0) {
+					bool grid_ok = true;
+					for (uint32_t l : layers_to_update) {
+						ExpertGridResult ignored;
+						if (recompute_expert_grid_locked(canon_ckpt, l, num_experts, ignored, nullptr) != 0) {
+							grid_ok = false;
+							break;
+						}
+					}
+					if (!grid_ok || exec_sql(db_, "COMMIT;") != 0)
+						(void)exec_sql(db_, "ROLLBACK;");
 				}
 			}
 		}
@@ -1180,14 +1318,14 @@ int ScopeStore::get_trace(const std::string &trace_id_or_rid, ScopeTraceRecord &
 	out.created_at    = sqlite3_column_int64(st.get(), 5);
 	out.prompt_tokens = col_i32_blob(st.get(), 6);
 	out.reply_tokens  = col_i32_blob(st.get(), 7);
-	out.reply_count   = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 8));
+	out.reply_count   = col_u32_clamped(st.get(), 8);
 	out.capped_at     = sqlite3_column_int(st.get(), 9);
 	out.steer_label   = col_text(st.get(), 10);
 	out.edit_of       = col_text(st.get(), 11);
 	out.edit_at       = sqlite3_column_int(st.get(), 12);
 	out.routing_file  = col_text(st.get(), 13);
-	out.n_moe_layers  = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 14));
-	out.expert_k      = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 15));
+	out.n_moe_layers  = col_u32_clamped(st.get(), 14);
+	out.expert_k      = col_u32_clamped(st.get(), 15);
 	out.lens_step     = sqlite3_column_int(st.get(), 16);
 	out.decode_tps    = sqlite3_column_double(st.get(), 17);
 	return 0;
@@ -1226,14 +1364,14 @@ std::vector<ScopeTraceRecord> ScopeStore::list_traces(const std::string &model_i
 		r.model_id      = col_text(st.get(), 3);
 		r.checkpoint_id = col_text(st.get(), 4);
 		r.created_at    = sqlite3_column_int64(st.get(), 5);
-		r.reply_count   = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 6));
+		r.reply_count   = col_u32_clamped(st.get(), 6);
 		r.capped_at     = sqlite3_column_int(st.get(), 7);
 		r.steer_label   = col_text(st.get(), 8);
 		r.edit_of       = col_text(st.get(), 9);
 		r.edit_at       = sqlite3_column_int(st.get(), 10);
 		r.routing_file  = col_text(st.get(), 11);
-		r.n_moe_layers  = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 12));
-		r.expert_k      = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 13));
+		r.n_moe_layers  = col_u32_clamped(st.get(), 12);
+		r.expert_k      = col_u32_clamped(st.get(), 13);
 		r.lens_step     = sqlite3_column_int(st.get(), 14);
 		r.decode_tps    = sqlite3_column_double(st.get(), 15);
 		out.push_back(std::move(r));
@@ -1246,45 +1384,80 @@ int ScopeStore::read_trace_routing(const std::string &trace_id_or_rid,
 				   TraceRoutingSlice &out) const
 {
 	out = TraceRoutingSlice{};
-	ScopeTraceRecord rec;
-	int rc = get_trace(trace_id_or_rid, rec);
-	if (rc != 0)
-		return rc;
-	if (rec.routing_file.empty() || rec.n_moe_layers == 0u || rec.expert_k == 0u || rec.reply_count == 0u)
-		return -ENOENT;
+	std::string root;
+	std::string routing_file;
+	uint32_t reply_count  = 0u;
+	uint32_t n_moe_layers = 0u;
+	uint32_t expert_k     = 0u;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (!db_ || trace_id_or_rid.empty())
+			return -EINVAL;
+		SqlStmt st;
+		if (st.prepare(db_,
+			       "SELECT reply_count, routing_file, n_moe_layers, expert_k "
+			       "FROM traces WHERE trace_id=?1 OR rid=?1 LIMIT 1;") != 0)
+			return -EIO;
+		sqlite3_bind_text(st.get(), 1, trace_id_or_rid.c_str(), -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(st.get()) != SQLITE_ROW)
+			return -ENOENT;
+		reply_count  = col_u32_clamped(st.get(), 0);
+		routing_file = col_text(st.get(), 1);
+		n_moe_layers = col_u32_clamped(st.get(), 2);
+		expert_k     = col_u32_clamped(st.get(), 3);
+		root         = root_dir_;
+	}
 
-	const fs::path full_path = fs::path(root_dir_) / rec.routing_file;
+	if (routing_file.empty() || n_moe_layers == 0u || expert_k == 0u || reply_count == 0u)
+		return -ENOENT;
+	if (root.empty() || !is_safe_routing_rel(routing_file))
+		return -EINVAL;
+
+	size_t per_tok       = 0u;
+	size_t total_entries = 0u;
+	size_t ids_total_sz  = 0u;
+	size_t expected_sz   = 0u;
+	if (!checked_mul_size(static_cast<size_t>(n_moe_layers), static_cast<size_t>(expert_k), per_tok) ||
+	    !checked_mul_size(static_cast<size_t>(reply_count), per_tok, total_entries) ||
+	    !checked_mul_size(total_entries, 2u, ids_total_sz) ||
+	    !checked_mul_size(total_entries, 3u, expected_sz) ||
+	    expected_sz > static_cast<size_t>(std::numeric_limits<std::streamoff>::max()))
+		return -EINVAL;
+
+	const fs::path full_path = fs::path(root) / routing_file;
+	std::error_code ec;
+	if (fs::is_symlink(full_path, ec))
+		return -EINVAL;
+
 	std::ifstream ifs(full_path, std::ios::binary | std::ios::ate);
 	if (!ifs)
 		return -ENOENT;
 
-	const size_t per_tok       = static_cast<size_t>(rec.n_moe_layers) * rec.expert_k;
-	const size_t total_entries = static_cast<size_t>(rec.reply_count) * per_tok;
-	const size_t expected_sz   = total_entries * 3u; /* 2 bytes u16 + 1 byte u8 */
-	const std::streamoff fsz   = ifs.tellg();
+	const std::streamoff fsz = ifs.tellg();
 	if (fsz < 0 || static_cast<size_t>(fsz) != expected_sz)
 		return -EINVAL;
 
-	const uint32_t want_n = (max_tokens == 0u || max_tokens >= rec.reply_count)
-					? rec.reply_count
+	const uint32_t want_n = (max_tokens == 0u || max_tokens >= reply_count)
+					? reply_count
 					: max_tokens;
-	const uint32_t start  = rec.reply_count - want_n;
+	const uint32_t start       = reply_count - want_n;
 	const size_t slice_entries = static_cast<size_t>(want_n) * per_tok;
+	const size_t start_entries = static_cast<size_t>(start) * per_tok;
 
 	std::vector<uint8_t> raw_ids(slice_entries * 2u);
 	std::vector<uint8_t> raw_shares(slice_entries);
 
-	ifs.seekg(static_cast<std::streamoff>(static_cast<size_t>(start) * per_tok * 2u), std::ios::beg);
+	ifs.seekg(static_cast<std::streamoff>(start_entries * 2u), std::ios::beg);
 	if (!ifs.read(reinterpret_cast<char *>(raw_ids.data()), static_cast<std::streamsize>(raw_ids.size())))
 		return -EIO;
-	ifs.seekg(static_cast<std::streamoff>(total_entries * 2u + static_cast<size_t>(start) * per_tok), std::ios::beg);
+	ifs.seekg(static_cast<std::streamoff>(ids_total_sz + start_entries), std::ios::beg);
 	if (!ifs.read(reinterpret_cast<char *>(raw_shares.data()), static_cast<std::streamsize>(raw_shares.size())))
 		return -EIO;
 
 	out.start = start;
 	out.n     = want_n;
-	out.L     = rec.n_moe_layers;
-	out.k     = rec.expert_k;
+	out.L     = n_moe_layers;
+	out.k     = expert_k;
 	out.ids.resize(slice_entries);
 	for (size_t i = 0u; i < slice_entries; i++) {
 		out.ids[i] = static_cast<uint16_t>(raw_ids[2u * i]) |
@@ -1755,18 +1928,25 @@ int ScopeStore::get_expert_grid(const std::string &checkpoint_or_model,
 	sqlite3_bind_text(st.get(), 1, canon.c_str(), -1, SQLITE_TRANSIENT);
 	sqlite3_bind_int64(st.get(), 2, layer);
 	if (sqlite3_step(st.get()) == SQLITE_ROW) {
-		out.cols          = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 0));
-		out.rows          = static_cast<uint32_t>(sqlite3_column_int64(st.get(), 1));
-		const std::string pos_json = col_text(st.get(), 2);
-		out.sample_tokens = static_cast<uint64_t>(std::max<int64_t>(0, sqlite3_column_int64(st.get(), 3)));
+		const uint32_t cached_cols      = col_u32_clamped(st.get(), 0);
+		const uint32_t cached_rows      = col_u32_clamped(st.get(), 1);
+		const std::string pos_json      = col_text(st.get(), 2);
+		const uint64_t cached_samples   = static_cast<uint64_t>(
+			std::max<int64_t>(0, sqlite3_column_int64(st.get(), 3)));
 		JsonValue pj;
 		if (json_parse(pos_json, pj) == 0 && pj.is_array()) {
-			out.pos.reserve(pj.as_array().size());
-			for (const auto &v : pj.as_array())
-				out.pos.push_back(static_cast<uint32_t>(std::max<int64_t>(0, v.as_int())));
-			if (out.num_experts == 0u)
-				out.num_experts = static_cast<uint32_t>(out.pos.size());
-			return 0;
+			const auto &arr = pj.as_array();
+			if (num_experts == 0u || arr.size() == num_experts) {
+				out.cols          = cached_cols;
+				out.rows          = cached_rows;
+				out.sample_tokens = cached_samples;
+				out.pos.reserve(arr.size());
+				for (const auto &v : arr)
+					out.pos.push_back(static_cast<uint32_t>(std::max<int64_t>(0, v.as_int())));
+				if (out.num_experts == 0u)
+					out.num_experts = static_cast<uint32_t>(out.pos.size());
+				return 0;
+			}
 		}
 	}
 

@@ -78,7 +78,7 @@ struct LoadedJlens {
 	/* 1 if layer l has a fitted Jacobian, 0 otherwise. */
 	std::vector<uint8_t>            has_layer;
 
-	bool loaded() const { return n_layers > 0u && d_model > 0u && !weights.empty(); }
+	bool loaded() const { return n_layers > 0u && d_model > 0u && fitted_layer_count() > 0u; }
 	uint32_t fitted_layer_count() const;
 
 	int load_from_dir(const std::string &dir,

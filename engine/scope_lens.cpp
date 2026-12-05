@@ -430,13 +430,14 @@ int LoadedJlens::load_from_dir(const std::string &dir,
 	if (rc != 0)
 		return rc;
 
-	name     = base.filename().string();
-	path     = dir;
-	n_layers = expected_n_layers;
-	d_model  = expected_d_model;
-	weights.assign(expected_n_layers, {});
-	biases.assign(expected_n_layers, {});
-	has_layer.assign(expected_n_layers, 0u);
+	LoadedJlens tmp;
+	tmp.name     = base.filename().string();
+	tmp.path     = dir;
+	tmp.n_layers = expected_n_layers;
+	tmp.d_model  = expected_d_model;
+	tmp.weights.assign(expected_n_layers, {});
+	tmp.biases.assign(expected_n_layers, {});
+	tmp.has_layer.assign(expected_n_layers, 0u);
 
 	/* Optional meta.json */
 	const fs::path meta_path = base / "meta.json";
@@ -447,23 +448,33 @@ int LoadedJlens::load_from_dir(const std::string &dir,
 			ss << mfs.rdbuf();
 			JsonValue mj;
 			if (json_parse(ss.str(), mj) == 0 && mj.is_object()) {
+				if (const auto *v = mj.find("n_layers");
+				    v && v->is_number() && v->as_int(-1) != static_cast<int64_t>(expected_n_layers)) {
+					set_err(err, "J-lens meta.json n_layers mismatch");
+					return -EINVAL;
+				}
+				if (const auto *v = mj.find("d_model");
+				    v && v->is_number() && v->as_int(-1) != static_cast<int64_t>(expected_d_model)) {
+					set_err(err, "J-lens meta.json d_model mismatch");
+					return -EINVAL;
+				}
 				if (const auto *v = mj.find("name"); v && v->is_string() && !v->as_string().empty())
-					name = v->as_string();
+					tmp.name = v->as_string();
 				if (const auto *v = mj.find("source"); v && v->is_string())
-					source = v->as_string();
+					tmp.source = v->as_string();
 				if (const auto *v = mj.find("hf_model"); v && v->is_string())
-					hf_model = v->as_string();
+					tmp.hf_model = v->as_string();
 				if (const auto *v = mj.find("n_prompts"); v && v->is_number() && v->as_int() >= 0)
-					n_prompts = static_cast<uint32_t>(v->as_int());
+					tmp.n_prompts = static_cast<uint32_t>(v->as_int());
 				if (const auto *v = mj.find("hit10"); v && v->is_number())
-					hit10 = static_cast<float>(v->as_double());
+					tmp.hit10 = static_cast<float>(v->as_double());
 				if (const auto *v = mj.find("edit_band"); v && v->is_array() && v->as_array().size() == 2u) {
 					const int64_t lo = v->as_array()[0].as_int(-1);
 					const int64_t hi = v->as_array()[1].as_int(-1);
 					if (lo >= 0 && hi >= lo && hi < static_cast<int64_t>(expected_n_layers)) {
-						has_edit_band = true;
-						edit_band_lo  = static_cast<uint32_t>(lo);
-						edit_band_hi  = static_cast<uint32_t>(hi);
+						tmp.has_edit_band = true;
+						tmp.edit_band_lo  = static_cast<uint32_t>(lo);
+						tmp.edit_band_hi  = static_cast<uint32_t>(hi);
 					}
 				}
 			}
@@ -473,50 +484,69 @@ int LoadedJlens::load_from_dir(const std::string &dir,
 	const uint64_t d = expected_d_model;
 	uint32_t loaded_layers = 0u;
 
-	/* Support stacked 3D weights [L, d, d] (+ optional biases [L, d]) */
-	auto load_stacked = [&](const std::string &w_key, const std::string &b_key) -> bool {
+	/* Support stacked 3D weights [L, d, d] (+ optional biases [L, d]).
+	 * Returns: 1 = loaded, 0 = key absent, <0 = present with invalid shape. */
+	auto load_stacked = [&](const std::string &w_key, const std::string &b_key) -> int {
 		auto wit = tensors.find(w_key);
 		if (wit == tensors.end())
-			return false;
+			return 0;
 		const auto &wt = wit->second;
-		if (wt.shape.size() != 3u || wt.shape[1] != d || wt.shape[2] != d ||
-		    wt.shape[0] > expected_n_layers)
-			return false;
+		if (wt.shape.size() != 3u || wt.shape[0] == 0u ||
+		    wt.shape[0] > expected_n_layers || wt.shape[1] != d || wt.shape[2] != d) {
+			set_err(err, "J-lens stacked tensor shape mismatch for " + w_key);
+			return -EINVAL;
+		}
 		const uint32_t L = static_cast<uint32_t>(wt.shape[0]);
 		const size_t stride = static_cast<size_t>(d) * static_cast<size_t>(d);
 		for (uint32_t l = 0u; l < L; l++) {
-			weights[l].assign(wt.data.begin() + static_cast<ptrdiff_t>(l * stride),
-					  wt.data.begin() + static_cast<ptrdiff_t>((l + 1u) * stride));
-			has_layer[l] = 1u;
+			tmp.weights[l].assign(wt.data.begin() + static_cast<ptrdiff_t>(l * stride),
+					      wt.data.begin() + static_cast<ptrdiff_t>((l + 1u) * stride));
+			tmp.has_layer[l] = 1u;
 			loaded_layers++;
 		}
 		auto bit = tensors.find(b_key);
-		if (bit != tensors.end() && bit->second.shape.size() == 2u &&
-		    bit->second.shape[0] == L && bit->second.shape[1] == d) {
+		if (bit != tensors.end()) {
+			if (bit->second.shape.size() != 2u || bit->second.shape[0] != L || bit->second.shape[1] != d) {
+				set_err(err, "J-lens stacked bias shape mismatch for " + b_key);
+				return -EINVAL;
+			}
 			for (uint32_t l = 0u; l < L; l++) {
-				biases[l].assign(
+				tmp.biases[l].assign(
 					bit->second.data.begin() + static_cast<ptrdiff_t>(l * d),
 					bit->second.data.begin() + static_cast<ptrdiff_t>((l + 1u) * d));
 			}
 		}
-		return true;
+		return 1;
 	};
 
-	if (!load_stacked("weights", "biases") && !load_stacked("jacobians", "biases")) {
+	int stacked_rc = load_stacked("weights", "biases");
+	if (stacked_rc < 0)
+		return stacked_rc;
+	if (stacked_rc == 0) {
+		stacked_rc = load_stacked("jacobians", "biases");
+		if (stacked_rc < 0)
+			return stacked_rc;
+	}
+	if (stacked_rc == 0) {
 		for (const auto &kv : tensors) {
 			uint32_t l = 0u;
 			bool is_bias = false;
-			if (!parse_layer_key(kv.first, l, is_bias) || l >= expected_n_layers)
+			if (!parse_layer_key(kv.first, l, is_bias))
 				continue;
+			if (l >= expected_n_layers) {
+				set_err(err, "J-lens layer index " + std::to_string(l) +
+						     " exceeds expected n_layers=" + std::to_string(expected_n_layers));
+				return -EINVAL;
+			}
 			const auto &t = kv.second;
 			if (!is_bias) {
 				if (t.shape.size() != 2u || t.shape[0] != d || t.shape[1] != d) {
 					set_err(err, "J-lens weight shape mismatch at layer " + std::to_string(l));
 					return -EINVAL;
 				}
-				weights[l] = t.data;
-				if (!has_layer[l]) {
-					has_layer[l] = 1u;
+				tmp.weights[l] = t.data;
+				if (!tmp.has_layer[l]) {
+					tmp.has_layer[l] = 1u;
 					loaded_layers++;
 				}
 			} else {
@@ -524,23 +554,23 @@ int LoadedJlens::load_from_dir(const std::string &dir,
 					set_err(err, "J-lens bias shape mismatch at layer " + std::to_string(l));
 					return -EINVAL;
 				}
-				biases[l] = t.data;
+				tmp.biases[l] = t.data;
 			}
 		}
 	}
 
 	if (loaded_layers == 0u) {
 		set_err(err, "no compatible J-lens layer matrices found in " + st_path.string());
-		*this = LoadedJlens{};
 		return -EINVAL;
 	}
 
 	/* Default edit band (middle third of fitted layers) if meta.json omitted it. */
-	if (!has_edit_band && expected_n_layers >= 3u) {
-		has_edit_band = true;
-		edit_band_lo  = expected_n_layers / 3u;
-		edit_band_hi  = std::min(expected_n_layers - 1u, (2u * expected_n_layers) / 3u);
+	if (!tmp.has_edit_band && expected_n_layers >= 3u) {
+		tmp.has_edit_band = true;
+		tmp.edit_band_lo  = expected_n_layers / 3u;
+		tmp.edit_band_hi  = std::min(expected_n_layers - 1u, (2u * expected_n_layers) / 3u);
 	}
+	*this = std::move(tmp);
 	return 0;
 }
 
@@ -632,23 +662,31 @@ void apply_jlens_row(const LoadedJlens &jlens,
 	if (!in_d || !out_d || jlens.d_model == 0u)
 		return;
 	const uint32_t d = jlens.d_model;
-	if (layer >= jlens.n_layers || layer >= jlens.has_layer.size() || !jlens.has_layer[layer]) {
+	const size_t expected_w = static_cast<size_t>(d) * static_cast<size_t>(d);
+	if (layer >= jlens.n_layers || layer >= jlens.has_layer.size() || !jlens.has_layer[layer] ||
+	    layer >= jlens.weights.size() || jlens.weights[layer].size() != expected_w) {
 		if (out_d != in_d)
 			std::memcpy(out_d, in_d, static_cast<size_t>(d) * sizeof(float));
 		return;
+	}
+	std::vector<float> aliased_in;
+	const float *src = in_d;
+	if (in_d == out_d) {
+		aliased_in.assign(in_d, in_d + d);
+		src = aliased_in.data();
 	}
 	const float *W = jlens.weights[layer].data();
 #ifdef __APPLE__
 	cblas_sgemv(CblasRowMajor, CblasNoTrans,
 		    static_cast<int>(d), static_cast<int>(d),
 		    1.0f, W, static_cast<int>(d),
-		    in_d, 1, 0.0f, out_d, 1);
+		    src, 1, 0.0f, out_d, 1);
 #else
 	for (uint32_t r = 0u; r < d; r++) {
 		const float *wr = W + static_cast<size_t>(r) * d;
 		float acc = 0.0f;
 		for (uint32_t c = 0u; c < d; c++)
-			acc += wr[c] * in_d[c];
+			acc += wr[c] * src[c];
 		out_d[r] = acc;
 	}
 #endif
@@ -701,7 +739,15 @@ int compute_step_lens_rows(ComputeBackend &head_backend,
 	if (rc != 0)
 		return rc;
 
-	const bool use_jlens = (jlens != nullptr && jlens->loaded() && jlens->d_model == d_model);
+	bool use_jlens = (jlens != nullptr && jlens->loaded() && jlens->d_model == d_model);
+	if (use_jlens) {
+		for (uint32_t layer : captured_layers) {
+			if (layer >= jlens->n_layers) {
+				use_jlens = false;
+				break;
+			}
+		}
+	}
 	const uint32_t proj_rows = use_jlens ? (2u * n_cap) : n_cap;
 	std::vector<float> proj_in;
 	if (use_jlens) {

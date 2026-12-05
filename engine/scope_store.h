@@ -183,7 +183,7 @@ public:
 	bool is_open() const;
 	void flush();
 
-	const std::string &root_dir() const { return root_dir_; }
+	std::string root_dir() const;
 
 	/* Model registry & checkpoint linking */
 	int                           upsert_model(const ScopeModelRecord &rec, std::string *err = nullptr);
