@@ -1,0 +1,276 @@
+/*
+ * Cinder Scope: engine/scope_store.h
+ *
+ * Native SQLite3 WAL persistence, bounded background writer, binary routing
+ * slabs, expert tally/lift analytics, Accelerate spectral 2D expert grids,
+ * checkpoint linking, and read-only ~/.metalscope/ artifact importer.
+ */
+#ifndef CINDER_ENGINE_SCOPE_STORE_H
+#define CINDER_ENGINE_SCOPE_STORE_H
+
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+struct sqlite3;
+
+namespace cinder::scope {
+
+/* Resolve default scope storage root: $CINDER_SCOPE_DIR or ~/.cache/cinder/scope. */
+std::string default_scope_dir();
+
+/* Standard RFC 4648 base64 encoder (used for binary routing slabs). */
+std::string base64_encode(const uint8_t *data, size_t len);
+
+struct ScopeModelRecord {
+	std::string model_id;
+	std::string checkpoint_id;
+	uint32_t    n_layers         = 0u;
+	uint32_t    d_model          = 0u;
+	uint32_t    n_experts        = 0u;
+	uint32_t    top_k            = 0u;
+	uint32_t    hc_mult          = 1u;
+	bool        has_ple          = false;
+	std::string linked_to;
+	std::string active_lens;
+	int32_t     active_lens_step = 0;
+	bool        steer_enabled    = false;
+	int64_t     updated_at       = 0;
+};
+
+struct ScopeTraceWrite {
+	std::string           trace_id;
+	std::string           rid;
+	std::string           client_id;
+	std::string           model_id;
+	std::string           checkpoint_id;
+	std::vector<int32_t>  prompt_tokens;
+	std::vector<int32_t>  reply_tokens;
+	int32_t               capped_at    = 0;
+	std::string           steer_label;
+	std::string           edit_of;
+	int32_t               edit_at      = -1;
+	uint32_t              n_moe_layers = 0u;
+	uint32_t              expert_k     = 0u;
+	int32_t               lens_step    = -1;
+	double                decode_tps   = 0.0;
+
+	/* Optional flattened routing for reply tokens: [reply_tokens.size() * n_moe_layers * expert_k]. */
+	std::vector<uint16_t> routing_ids;
+	std::vector<uint8_t>  routing_shares;
+};
+
+struct ScopeTraceRecord {
+	std::string          trace_id;
+	std::string          rid;
+	std::string          client_id;
+	std::string          model_id;
+	std::string          checkpoint_id;
+	int64_t              created_at   = 0;
+	std::vector<int32_t> prompt_tokens;
+	std::vector<int32_t> reply_tokens;
+	uint32_t             reply_count  = 0u;
+	int32_t              capped_at    = 0;
+	std::string          steer_label;
+	std::string          edit_of;
+	int32_t              edit_at      = -1;
+	std::string          routing_file;
+	uint32_t             n_moe_layers = 0u;
+	uint32_t             expert_k     = 0u;
+	int32_t              lens_step    = -1;
+	double               decode_tps   = 0.0;
+};
+
+struct TraceRoutingSlice {
+	uint32_t              start = 0u;
+	uint32_t              n     = 0u;
+	uint32_t              L     = 0u;
+	uint32_t              k     = 0u;
+	std::vector<uint16_t> ids;
+	std::vector<uint8_t>  shares;
+};
+
+struct LensStepTiming {
+	int32_t  step    = 0;
+	double   tps     = 0.0;
+	uint32_t replies = 0u;
+};
+
+struct ExpertSpecialistEntry {
+	uint32_t                 e = 0u;
+	std::vector<std::string> top;
+};
+
+struct ExpertSpecialistsResult {
+	std::string                        against; /* "tally", "session", or "" */
+	std::vector<ExpertSpecialistEntry> experts;
+};
+
+struct ExpertTopToken {
+	std::string text;
+	double      lift  = 0.0;
+	uint64_t    count = 0u;
+};
+
+struct ExpertOverlapEntry {
+	uint32_t                 e    = 0u;
+	double                   lift = 0.0;
+	uint64_t                 co   = 0u;
+	std::vector<std::string> top;
+};
+
+struct ExpertDetailResult {
+	uint64_t                        tokens  = 0u;
+	std::string                     against; /* "tally", "session", or "" */
+	uint32_t                        ranked  = 0u;
+	uint32_t                        e       = 0u;
+	uint64_t                        n       = 0u;
+	double                          share   = 0.0;
+	int32_t                         rank    = -1; /* 1-based, or -1 if under evidence floor */
+	std::vector<ExpertTopToken>     top;
+	std::vector<ExpertOverlapEntry> overlaps;
+};
+
+struct ExpertGridResult {
+	uint32_t              cols          = 0u;
+	uint32_t              rows          = 0u;
+	std::vector<uint32_t> pos; /* length == num_experts, pos[e] = r * cols + c */
+	uint32_t              num_experts   = 0u;
+	uint32_t              n_layers      = 0u;
+	uint64_t              sample_tokens = 0u;
+};
+
+struct LensCandidateInfo {
+	std::string name;
+	std::string dir;
+	std::string source;
+	std::string hf_model;
+	uint32_t    n_prompts     = 0u;
+	float       hit10         = -1.0f;
+	uint32_t    fitted_layers = 0u;
+	bool        has_edit_band = false;
+	uint32_t    edit_band_lo  = 0u;
+	uint32_t    edit_band_hi  = 0u;
+};
+
+struct MetalscopeImportReport {
+	uint32_t                 lenses_imported   = 0u;
+	uint32_t                 concepts_imported = 0u;
+	uint32_t                 skipped           = 0u;
+	std::vector<std::string> warnings;
+};
+
+class ScopeStore {
+public:
+	static constexpr size_t kMaxPendingWrites = 64u;
+
+	ScopeStore() = default;
+	~ScopeStore();
+
+	ScopeStore(const ScopeStore &)            = delete;
+	ScopeStore &operator=(const ScopeStore &) = delete;
+
+	int  open(const std::string &root_dir, std::string *err = nullptr);
+	void close();
+	bool is_open() const;
+	void flush();
+
+	std::string root_dir() const;
+
+	/* Model registry & checkpoint linking */
+	int                           upsert_model(const ScopeModelRecord &rec, std::string *err = nullptr);
+	int                           get_model(const std::string &model_id, ScopeModelRecord &out) const;
+	std::string                   resolve_canonical_checkpoint(const std::string &model_or_ckpt_id) const;
+	int                           set_model_link(const std::string &model_id,
+						     const std::string &target_model_or_ckpt,
+						     std::string *err = nullptr);
+	std::vector<ScopeModelRecord> list_link_candidates(const std::string &model_id) const;
+	int                           set_active_lens(const std::string &model_id,
+						      const std::string &lens_name,
+						      int32_t lens_step);
+	int                           set_steer_enabled(const std::string &model_id, bool enabled);
+
+	/* Traces & routing slabs */
+	bool                          enqueue_trace(ScopeTraceWrite trace);
+	int                           write_trace_sync(const ScopeTraceWrite &trace, std::string *err = nullptr);
+	int                           get_trace(const std::string &trace_id_or_rid, ScopeTraceRecord &out) const;
+	std::vector<ScopeTraceRecord> list_traces(const std::string &model_id = "", uint32_t limit = 50u) const;
+	int                           read_trace_routing(const std::string &trace_id_or_rid,
+							 uint32_t max_tokens,
+							 TraceRoutingSlice &out) const;
+	std::vector<LensStepTiming>   recent_lens_timings(const std::string &model_id, uint32_t window = 10u) const;
+
+	/* Expert analytics & spectral 2D grid */
+	int query_expert_specialists(const std::string &checkpoint_or_model,
+				     const std::string &session_id,
+				     uint32_t layer,
+				     const std::function<std::string(int32_t)> &decode_tok,
+				     ExpertSpecialistsResult &out,
+				     uint32_t min_tokens = 0u) const;
+
+	int query_expert_detail(const std::string &checkpoint_or_model,
+				const std::string &session_id,
+				uint32_t layer,
+				uint32_t expert_id,
+				const std::function<std::string(int32_t)> &decode_tok,
+				ExpertDetailResult &out,
+				uint32_t min_tokens = 0u) const;
+
+	int recompute_expert_grid(const std::string &checkpoint_or_model,
+				  uint32_t layer,
+				  uint32_t num_experts,
+				  ExpertGridResult &out,
+				  std::string *err = nullptr);
+
+	int get_expert_grid(const std::string &checkpoint_or_model,
+			    uint32_t layer,
+			    uint32_t num_experts,
+			    uint32_t n_layers,
+			    ExpertGridResult &out) const;
+
+	/* Checkpoint artifacts (lenses & read-only ~/.metalscope/ import) */
+	std::vector<LensCandidateInfo> list_lenses(const std::string &model_or_ckpt,
+						   uint32_t n_layers,
+						   uint32_t d_model) const;
+
+	int import_from_metalscope(const std::string &metalscope_home,
+				   const std::string &target_model_or_ckpt,
+				   uint32_t expected_n_layers,
+				   uint32_t expected_d_model,
+				   MetalscopeImportReport &report,
+				   std::string *err = nullptr);
+
+private:
+	void writer_loop();
+	int  persist_trace_locked(const ScopeTraceWrite &trace, std::string *err);
+	int  recompute_expert_grid_locked(const std::string &canon_ckpt,
+					  uint32_t layer,
+					  uint32_t num_experts,
+					  ExpertGridResult &out,
+					  std::string *err);
+	std::string resolve_canonical_locked(const std::string &model_or_ckpt_id) const;
+
+	std::string              root_dir_;
+	sqlite3                 *db_ = nullptr;
+	mutable std::mutex       db_mu_;
+
+	std::mutex               q_mu_;
+	std::condition_variable  q_cv_;
+	std::condition_variable  q_drained_cv_;
+	std::deque<ScopeTraceWrite> write_q_;
+	bool                     writer_stop_   = false;
+	bool                     writer_busy_   = false;
+	std::thread              writer_thread_;
+};
+
+} /* namespace cinder::scope */
+
+#endif /* CINDER_ENGINE_SCOPE_STORE_H */
