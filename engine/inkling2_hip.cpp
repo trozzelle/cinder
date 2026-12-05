@@ -1467,16 +1467,7 @@ public:
 		}
 		if (any_writes) {
 			const size_t elems = static_cast<size_t>(n_items) * cfg_.d_model;
-			split_pre_hidden_.resize(elems);
-			rc = memcpy_async(split_pre_hidden_.data(), s_.x,
-					  elems * sizeof(float), kHipMemcpyDeviceToHost);
-			if (rc != 0) {
-				(void)sync();
-				return rc;
-			}
-			rc = sync();
-			if (rc != 0)
-				return rc;
+			split_pre_hidden_.assign(elems, 0.0f);
 		}
 
 		HipDepthCursor end_cur{};
@@ -1486,16 +1477,27 @@ public:
 			scope::ScopeStepCapture *bcap =
 				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
 			const bool item_scope = scope_plan_active(bplan, bcap);
-			const float *h_before_row =
-				(!split_pre_hidden_.empty() &&
-				 (static_cast<size_t>(i) + 1u) * cfg_.d_model <= split_pre_hidden_.size())
-					? (split_pre_hidden_.data() + static_cast<size_t>(i) * cfg_.d_model)
-					: nullptr;
 			HipDepthCursor row_cur = (visit == 0u) ? HipDepthCursor{} : depth_cur_;
 			bool has_msgs = false;
 			rc = prepare_visit_boundary(row_cur, visit, 1u, i, has_msgs);
 			if (rc != 0)
 				return rc;
+			const float *h_before_row = nullptr;
+			if (item_scope && (bplan->flags & scope::kScopeCaptureWrites) != 0u) {
+				const uint32_t d    = cfg_.d_model;
+				const size_t   off  = static_cast<size_t>(i) * d;
+				float         *dst  = split_pre_hidden_.data() + off;
+				rc = memcpy_async(dst, s_.x + off, static_cast<size_t>(d) * sizeof(float),
+						  kHipMemcpyDeviceToHost);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				h_before_row = dst;
+			}
 			rc = run_visit_pre_moe(items[i].slot_id, items[i].pos, 1u, i, visit, row_cur.nb, has_msgs,
 					       false, item_scope ? bplan : nullptr, item_scope ? bcap : nullptr,
 					       h_before_row);

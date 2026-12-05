@@ -1279,6 +1279,62 @@ void test_inkling2_hip_scope_capture_and_head(const std::string &mock_lib, const
 		CHECK_EQ(bc1.writes.size(), V);
 		CHECK(bc0.lens_captured[0] == 1u && bc1.lens_captured[1] == 1u);
 
+		/* Regression: batched split-MoE across a loop re-entry visit (visit 4: pass 1, layer == loop_start)
+		 * must capture post-boundary s_.x (copied from s_.prelude_x) rather than stale end-of-pass s_.x. */
+		{
+			const BatchItem sbitems[2] = {{0u, 5u}, {1u, 1u}};
+			CHECK(hip->embed_tokens(toks2, 2u) == 0);
+			/* Run prelude visits 0..1 (layers 0..1). */
+			CHECK(hip->run_layer_range_batched(0u, 2u, sbitems, 2u) == 0);
+
+			/* Seed distinct prelude_x rows (2.0f and 3.0f) before visit 2 saves them into s_.prelude_x. */
+			std::fill_n(d_x, d, 2.0f);
+			std::fill_n(d_x + d, d, 3.0f);
+			uint32_t rem_act = 0u;
+			CHECK(hip->run_layer_split_moe_begin_batched(2u, sbitems, 2u, 4u, 8u,
+								     shared, 0u, 4096u, true, &rem_act) == 0);
+			CHECK(hip->run_layer_split_moe_local(2u, 2u) == 0);
+			CHECK(hip->run_layer_split_moe_finish(2u, 2u, shared, 8192u, false, true) == 0);
+
+			CHECK(hip->run_layer_split_moe_begin_batched(3u, sbitems, 2u, 4u, 8u,
+								     shared, 0u, 4096u, true, &rem_act) == 0);
+			CHECK(hip->run_layer_split_moe_local(3u, 2u) == 0);
+			CHECK(hip->run_layer_split_moe_finish(3u, 2u, shared, 8192u, false, true) == 0);
+
+			/* Overwrite s_.x with stale end-of-pass values (10.0f, 12.0f) before visit 4 re-entry. */
+			std::fill_n(d_x, d, 10.0f);
+			std::fill_n(d_x + d, d, 12.0f);
+			d_ids[0] = 2; d_ids[1] = 6; d_wts[0] = 0.75f; d_wts[1] = 0.25f;
+			d_ids[2] = 4; d_ids[3] = 7; d_wts[2] = 0.50f; d_wts[3] = 0.50f;
+
+			scope::ScopePlan sp4;
+			sp4.flags       = scope::kScopeCaptureWrites | scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
+			sp4.lens_layers = {4u};
+			scope::ScopeStepCapture sb0, sb1;
+			const scope::ScopePlan *sbplans[2] = {&sp4, &sp4};
+			scope::ScopeStepCapture *sbcaps[2] = {&sb0, &sb1};
+			hip->set_scope_context_batched(sbplans, sbcaps, 2u);
+			CHECK(hip->run_layer_split_moe_begin_batched(4u, sbitems, 2u, 4u, 8u,
+								     shared, 0u, 4096u, true, &rem_act) == 0);
+			CHECK(hip->run_layer_split_moe_local(4u, 2u) == 0);
+			/* Post-visit s_.x: 6.0f (item 0) and 9.0f (item 1). Visit 4 opens a new block
+			 * (layer 2 % 2 == 0), so writes = {6, 9}*sqrt(d) and shares = {6/2, 9/3} = {3.0, 3.0}
+			 * (stale pre-boundary s_.x would have produced 0.6 and 0.75). */
+			std::fill_n(d_x, d, 6.0f);
+			std::fill_n(d_x + d, d, 9.0f);
+			CHECK(hip->run_layer_split_moe_finish(4u, 2u, shared, 8192u, false, true) == 0);
+			hip->set_scope_context(nullptr, nullptr);
+
+			CHECK(std::fabs(sb0.writes[4] - 6.0f * std::sqrt(static_cast<float>(d))) < 1e-4f);
+			CHECK(std::fabs(sb1.writes[4] - 9.0f * std::sqrt(static_cast<float>(d))) < 1e-4f);
+			CHECK(std::fabs(sb0.shares[4] - 3.0f) < 1e-4f);
+			CHECK(std::fabs(sb1.shares[4] - 3.0f) < 1e-4f);
+			CHECK(sb0.lens_captured.size() == 1u && sb0.lens_captured[0] == 1u);
+			CHECK(sb1.lens_captured.size() == 1u && sb1.lens_captured[0] == 1u);
+			CHECK_EQ(sb0.expert_ids[4u * 2u + 0u], 2u);
+			CHECK_EQ(sb1.expert_ids[4u * 2u + 0u], 4u);
+		}
+
 		/* Inkling2 collapse_hc_hidden (memcpy) and project_hidden_to_logits (rmsnorm -> matmul -> softcap + chunking). */
 		std::vector<float> rows(150u * d, 1.25f);
 		std::vector<float> collapsed(150u * d, 0.0f);
