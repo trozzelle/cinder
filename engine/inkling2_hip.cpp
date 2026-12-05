@@ -27,6 +27,7 @@
 #include "inkling2_model.h"
 #include "moe_grouping.h"
 #include "quant_format.h"
+#include "scope_types.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -917,9 +918,14 @@ public:
 		/* The pass overwrites the scratch a pending expert-split visit still reads. */
 		clear_split_state();
 		HipDepthCursor cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
-		rc = graph_decode_eligible(n_tokens)
+		const bool want_scope = scope_plan_active(scope_plan_, scope_capture_);
+		if (want_scope)
+			scope_prepare_capture(*scope_plan_, *scope_capture_);
+		rc = (!want_scope && graph_decode_eligible(n_tokens))
 			     ? run_visit_range_graphed(slot_id, pos, v_start, v_end, cur)
-			     : run_visit_range(slot_id, pos, n_tokens, 0u, v_start, v_end, cur);
+			     : run_visit_range(slot_id, pos, n_tokens, 0u, v_start, v_end, cur, false,
+					       want_scope ? scope_plan_ : nullptr,
+					       want_scope ? scope_capture_ : nullptr);
 		if (rc != 0)
 			return rc;
 		n_hidden_        = n_tokens;
@@ -955,13 +961,32 @@ public:
 
 		/* The pass overwrites the scratch a pending expert-split visit still reads. */
 		clear_split_state();
+		bool any_scope = false;
+		for (uint32_t i = 0u; i < n_items; i++) {
+			const scope::ScopePlan *bplan =
+				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
+			scope::ScopeStepCapture *bcap =
+				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
+			if (scope_plan_active(bplan, bcap)) {
+				scope_prepare_capture(*bplan, *bcap);
+				any_scope = true;
+			}
+		}
 		HipDepthCursor end_cur{};
 		/* One single-token pass per item over its own scratch row; a single item replays as a graph. */
 		for (uint32_t i = 0u; i < n_items; i++) {
+			const scope::ScopePlan *bplan =
+				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
+			scope::ScopeStepCapture *bcap =
+				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
+			const bool item_scope = scope_plan_active(bplan, bcap);
 			HipDepthCursor row_cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
-			rc = (n_items == 1u && graph_decode_eligible(1u))
+			rc = (!any_scope && n_items == 1u && graph_decode_eligible(1u))
 				     ? run_visit_range_graphed(items[i].slot_id, items[i].pos, v_start, v_end, row_cur)
-				     : run_visit_range(items[i].slot_id, items[i].pos, 1u, i, v_start, v_end, row_cur);
+				     : run_visit_range(items[i].slot_id, items[i].pos, 1u, i, v_start, v_end, row_cur,
+						       false,
+						       item_scope ? bplan : nullptr,
+						       item_scope ? bcap : nullptr);
 			if (rc != 0)
 				return rc;
 			end_cur = row_cur;
@@ -1034,6 +1059,106 @@ public:
 			return rc;
 		}
 		return sync();
+	}
+
+	void set_scope_context(const scope::ScopePlan *plan,
+			       scope::ScopeStepCapture *capture) override
+	{
+		scope_plan_    = plan;
+		scope_capture_ = capture;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+	}
+
+	void set_scope_context_batched(const scope::ScopePlan *const *plans,
+				       scope::ScopeStepCapture *const *captures,
+				       uint32_t n_items) override
+	{
+		scope_plan_    = nullptr;
+		scope_capture_ = nullptr;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+		if (plans && captures && n_items > 0u) {
+			scope_batch_plans_.assign(plans, plans + n_items);
+			scope_batch_captures_.assign(captures, captures + n_items);
+		}
+	}
+
+	int collapse_hc_hidden(const float *res_rows,
+			       uint32_t n_rows,
+			       float *d_model_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!model_loaded_ || !res_rows || !d_model_out || n_rows == 0u)
+			return -EINVAL;
+		std::memcpy(d_model_out, res_rows,
+			    static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+		return 0;
+	}
+
+	int project_hidden_to_logits(const float *d_model_rows,
+				     uint32_t n_rows,
+				     float *logits_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!model_loaded_ || !d_model_rows || !logits_out || n_rows == 0u ||
+		    !output_norm_ || !lm_head_.valid())
+			return -EINVAL;
+		const uint32_t d     = cfg_.d_model;
+		const uint32_t vocab = cfg_.vocab_size;
+		if (d == 0u || vocab == 0u)
+			return -EINVAL;
+		if (s_.cap == 0u || !s_.o || !s_.f) {
+			const int rc = ensure_scratch(1u);
+			if (rc != 0)
+				return rc;
+		}
+		const uint32_t max_chunk = std::max<uint32_t>(1u, s_.cap);
+		const float    cap       = cfg_.inkling2.final_logit_softcap;
+		for (uint32_t row0 = 0u; row0 < n_rows; row0 += max_chunk) {
+			const uint32_t chunk        = std::min(max_chunk, n_rows - row0);
+			const size_t   in_bytes     = static_cast<size_t>(chunk) * d * sizeof(float);
+			const size_t   logits_bytes = static_cast<size_t>(chunk) * vocab * sizeof(float);
+			int rc = ensure_logits(logits_bytes);
+			if (rc != 0)
+				return rc;
+			rc = memcpy_async(s_.o, d_model_rows + static_cast<size_t>(row0) * d,
+					  in_bytes, kHipMemcpyHostToDevice);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = k_rmsnorm(s_.o, output_norm_, s_.f, chunk, d, cfg_.rms_eps);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = quant_registry_.launch_matmul(quant_launch_ctx(), s_.f, chunk, lm_head_,
+							   nullptr, logits_buf_);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			if (cap > 0.0f) {
+				rc = k_softcap(logits_buf_, static_cast<uint64_t>(chunk) * vocab, cap);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+			}
+			rc = memcpy_async(logits_out + static_cast<size_t>(row0) * vocab,
+					  logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
 	}
 
 	/* Depth mix of the final residual stream with every block state, with fused output RMSNorm, into s_.f. */
@@ -1255,7 +1380,29 @@ public:
 		rc = prepare_visit_boundary(cur, visit, n_tokens, 0u, has_msgs);
 		if (rc != 0)
 			return rc;
-		rc = run_visit_pre_moe(slot_id, pos, n_tokens, 0u, visit, cur.nb, has_msgs);
+		const bool want_scope = scope_plan_active(scope_plan_, scope_capture_);
+		if (want_scope) {
+			scope_prepare_capture(*scope_plan_, *scope_capture_);
+			if ((scope_plan_->flags & scope::kScopeCaptureWrites) != 0u) {
+				const uint32_t d = cfg_.d_model;
+				split_pre_hidden_.resize(d);
+				rc = memcpy_async(split_pre_hidden_.data(),
+						  s_.x + static_cast<size_t>(n_tokens - 1u) * d,
+						  static_cast<size_t>(d) * sizeof(float),
+						  kHipMemcpyDeviceToHost);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+			}
+		}
+		rc = run_visit_pre_moe(slot_id, pos, n_tokens, 0u, visit, cur.nb, has_msgs, false,
+				       want_scope ? scope_plan_ : nullptr,
+				       want_scope ? scope_capture_ : nullptr,
+				       split_pre_hidden_.empty() ? nullptr : split_pre_hidden_.data());
 		if (rc != 0)
 			return rc;
 		n_hidden_ = n_tokens;
@@ -1306,14 +1453,52 @@ public:
 		if (rc != 0)
 			return rc;
 
+		bool any_writes = false;
+		for (uint32_t i = 0u; i < n_items; i++) {
+			const scope::ScopePlan *bplan =
+				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
+			scope::ScopeStepCapture *bcap =
+				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
+			if (scope_plan_active(bplan, bcap)) {
+				scope_prepare_capture(*bplan, *bcap);
+				if ((bplan->flags & scope::kScopeCaptureWrites) != 0u)
+					any_writes = true;
+			}
+		}
+		if (any_writes) {
+			const size_t elems = static_cast<size_t>(n_items) * cfg_.d_model;
+			split_pre_hidden_.resize(elems);
+			rc = memcpy_async(split_pre_hidden_.data(), s_.x,
+					  elems * sizeof(float), kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+
 		HipDepthCursor end_cur{};
 		for (uint32_t i = 0u; i < n_items; i++) {
+			const scope::ScopePlan *bplan =
+				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
+			scope::ScopeStepCapture *bcap =
+				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
+			const bool item_scope = scope_plan_active(bplan, bcap);
+			const float *h_before_row =
+				(!split_pre_hidden_.empty() &&
+				 (static_cast<size_t>(i) + 1u) * cfg_.d_model <= split_pre_hidden_.size())
+					? (split_pre_hidden_.data() + static_cast<size_t>(i) * cfg_.d_model)
+					: nullptr;
 			HipDepthCursor row_cur = (visit == 0u) ? HipDepthCursor{} : depth_cur_;
 			bool has_msgs = false;
 			rc = prepare_visit_boundary(row_cur, visit, 1u, i, has_msgs);
 			if (rc != 0)
 				return rc;
-			rc = run_visit_pre_moe(items[i].slot_id, items[i].pos, 1u, i, visit, row_cur.nb, has_msgs);
+			rc = run_visit_pre_moe(items[i].slot_id, items[i].pos, 1u, i, visit, row_cur.nb, has_msgs,
+					       false, item_scope ? bplan : nullptr, item_scope ? bcap : nullptr,
+					       h_before_row);
 			if (rc != 0)
 				return rc;
 			end_cur = row_cur;
@@ -1446,7 +1631,63 @@ public:
 			rc = k_residual_merge(s_.x, s_.moe_out2, static_cast<uint32_t>(nd), 0u);
 		if (rc != 0)
 			return rc;
-
+		if (!split_batched_) {
+			if (scope_plan_active(scope_plan_, scope_capture_) && n_tokens > 0u &&
+			    ((scope_plan_->flags & scope::kScopeCaptureWrites) != 0u ||
+			     scope_wants_lens_for_visit(visit, *scope_plan_))) {
+				std::vector<float> h_after(d);
+				rc = memcpy_async(h_after.data(),
+						  s_.x + static_cast<size_t>(n_tokens - 1u) * d,
+						  static_cast<size_t>(d) * sizeof(float),
+						  kHipMemcpyDeviceToHost);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				scope_record_writes_and_lens(
+					visit, split_pre_hidden_.empty() ? nullptr : split_pre_hidden_.data(),
+					h_after.data(), *scope_plan_, *scope_capture_);
+			}
+		} else {
+			const size_t lim = std::min<size_t>(
+				n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+			bool need_after = false;
+			for (size_t i = 0u; i < lim; i++) {
+				if (scope_plan_active(scope_batch_plans_[i], scope_batch_captures_[i]) &&
+				    ((scope_batch_plans_[i]->flags & scope::kScopeCaptureWrites) != 0u ||
+				     scope_wants_lens_for_visit(visit, *scope_batch_plans_[i]))) {
+					need_after = true;
+					break;
+				}
+			}
+			if (need_after) {
+				std::vector<float> h_after(nd);
+				rc = memcpy_async(h_after.data(), s_.x,
+						  nd * sizeof(float), kHipMemcpyDeviceToHost);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				for (size_t i = 0u; i < lim; i++) {
+					if (!scope_plan_active(scope_batch_plans_[i], scope_batch_captures_[i]))
+						continue;
+					const size_t t_off = i * d;
+					const float *h_before =
+						(split_pre_hidden_.size() >= t_off + d)
+							? (split_pre_hidden_.data() + t_off)
+							: nullptr;
+					scope_record_writes_and_lens(visit, h_before, h_after.data() + t_off,
+								     *scope_batch_plans_[i],
+								     *scope_batch_captures_[i]);
+				}
+			}
+		}
 		const uint32_t next_v = visit + 1u;
 		depth_visit_idx_      = next_v;
 		depth_cur_            = split_depth_cur_;
@@ -2894,6 +3135,7 @@ private:
 		split_slot_id_     = 0u;
 		split_depth_cur_   = HipDepthCursor{};
 		split_batch_items_.clear();
+		split_pre_hidden_.clear();
 	}
 
 	/*
@@ -3100,6 +3342,23 @@ private:
 		rc = sync();
 		if (rc != 0)
 			return rc;
+		if (!split_batched_) {
+			if (scope_plan_active(scope_plan_, scope_capture_) && n_tokens > 0u) {
+				scope_record_routing(visit, host_moe_ids_, host_moe_weights_,
+						     n_tokens - 1u, *scope_plan_, *scope_capture_);
+			}
+		} else {
+			const size_t lim = std::min<size_t>(
+				n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+			for (size_t i = 0u; i < lim; i++) {
+				if (scope_plan_active(scope_batch_plans_[i], scope_batch_captures_[i])) {
+					scope_record_routing(visit, host_moe_ids_, host_moe_weights_,
+							     static_cast<uint32_t>(i),
+							     *scope_batch_plans_[i],
+							     *scope_batch_captures_[i]);
+				}
+			}
+		}
 
 		uint32_t remote_active = 0u;
 		for (int32_t eid : host_moe_ids_) {
@@ -3238,14 +3497,17 @@ private:
 	/* ------------------------------------------------------------------ */
 
 	int run_visit_range(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0,
-			    uint32_t v_start, uint32_t v_end, HipDepthCursor &cur, bool use_step_args = false)
+			    uint32_t v_start, uint32_t v_end, HipDepthCursor &cur,
+			    bool use_step_args = false,
+			    const scope::ScopePlan *plan = nullptr,
+			    scope::ScopeStepCapture *cap = nullptr)
 	{
 		for (uint32_t v = v_start; v < v_end; v++) {
 			bool has_msgs = false;
 			int rc = prepare_visit_boundary(cur, v, n, t0, has_msgs);
 			if (rc != 0)
 				return rc;
-			rc = run_visit(slot, pos, n, t0, v, cur.nb, has_msgs, use_step_args);
+			rc = run_visit(slot, pos, n, t0, v, cur.nb, has_msgs, use_step_args, plan, cap);
 			if (rc != 0)
 				return rc;
 		}
@@ -3275,7 +3537,10 @@ private:
 
 	/* Executes attention, residual update, and pre-MoE depth-mix/norm; leaves FFN input in row t0 of s_.f. */
 	int run_visit_pre_moe(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit,
-			      uint32_t &nb, bool msgs, bool use_step_args = false)
+			      uint32_t &nb, bool msgs, bool use_step_args = false,
+			      const scope::ScopePlan *plan = nullptr,
+			      scope::ScopeStepCapture *scope_cap = nullptr,
+			      const float *h_before_opt = nullptr)
 	{
 		const Inkling2Params &ik    = cfg_.inkling2;
 		const uint32_t        layer = schedule_[visit].layer;
@@ -3321,6 +3586,17 @@ private:
 		const uint32_t  krb = static_cast<uint32_t>(kv_.k_row_bytes());
 		const uint32_t  vrb = static_cast<uint32_t>(kv_.v_row_bytes());
 
+
+		const bool want_reads = (plan != nullptr && scope_cap != nullptr &&
+					 (plan->flags & scope::kScopeCaptureWrites) != 0u && n > 0u);
+		if (want_reads && lw.attn_res_nq > 0u) {
+			std::vector<float> read_w;
+			rc = scope_compute_attn_res_reads(nb, t0 + n - 1u, lw.attn_res_query,
+							  lw.attn_res_nq, h_before_opt, read_w);
+			if (rc != 0)
+				return rc;
+			scope_record_reads(static_cast<uint32_t>(visit), read_w, *plan, *scope_cap);
+		}
 		/* Attention inputs: one depth mix (sliding) or one each for Q, K, V (full). */
 		const uint32_t nq = lw.attn_res_nq;
 		float *in[3] = {rowp(s_.in, 0u, dsz), rowp(s_.in, 1u, dsz), rowp(s_.in, 2u, dsz)};
@@ -3513,6 +3789,15 @@ private:
 		if (rc != 0)
 			return rc;
 
+		if (want_reads && lw.attn_res_nq == 0u) {
+			std::vector<float> read_w;
+			rc = scope_compute_attn_res_reads(nb, t0 + n - 1u, lw.ffn_res_query,
+							  1u, nullptr, read_w);
+			if (rc != 0)
+				return rc;
+			scope_record_reads(static_cast<uint32_t>(visit), read_w, *plan, *scope_cap);
+		}
+
 		/* Pre-MoE depth mix, optional cross-pass controller, and RMSNorm (fused when !msgs). */
 		float *f = rowp(s_.f, 0u, dsz);
 		if (!msgs) {
@@ -3530,12 +3815,10 @@ private:
 	}
 
 	int run_visit(uint32_t slot, uint32_t pos, uint32_t n, uint32_t t0, size_t visit, uint32_t &nb,
-		      bool msgs, bool use_step_args = false)
+		      bool msgs, bool use_step_args = false,
+		      const scope::ScopePlan *plan = nullptr,
+		      scope::ScopeStepCapture *cap = nullptr)
 	{
-		int rc = run_visit_pre_moe(slot, pos, n, t0, visit, nb, msgs, use_step_args);
-		if (rc != 0)
-			return rc;
-
 		const Inkling2Params &ik    = cfg_.inkling2;
 		const uint32_t        layer = schedule_[visit].layer;
 		const HipInkLayer    &lw    = layers_[layer];
@@ -3549,11 +3832,11 @@ private:
 		const uint32_t E    = cfg_.n_experts;
 		const uint32_t topk = cfg_.n_experts_used;
 		const uint32_t ff   = cfg_.d_ff_expert;
-		const size_t   cap  = s_.cap;
-		const size_t   dsz  = d;
+		const size_t   cap_s = s_.cap;
+		const size_t   dsz   = d;
 
 		auto rowp = [&](float *base, size_t comp, size_t width) {
-			return base + (comp * cap + t0) * width;
+			return base + (comp * cap_s + t0) * width;
 		};
 		float   *x       = rowp(s_.x, 0u, dsz);
 		float   *hist    = reinterpret_cast<float *>(arena + vs.conv_off);
@@ -3564,13 +3847,102 @@ private:
 		float   *act     = s_.moe_act + static_cast<size_t>(t0) * topk * ff;
 		float   *moe_out = rowp(s_.moe_out, 0u, dsz);
 
+		const bool want_writes  = (plan != nullptr && cap != nullptr &&
+					   (plan->flags & scope::kScopeCaptureWrites) != 0u && n > 0u);
+		const bool want_lens    = (plan != nullptr && cap != nullptr && n > 0u &&
+					   scope_wants_lens_for_visit(static_cast<uint32_t>(visit), *plan));
+		const bool want_routing = (plan != nullptr && cap != nullptr &&
+					   (plan->flags & scope::kScopeCaptureRouting) != 0u &&
+					   n > 0u && cfg_.is_moe() && topk > 0u);
+
+		std::vector<float> h_before;
+		int rc = 0;
+		if (want_writes) {
+			h_before.resize(d);
+			rc = memcpy_async(h_before.data(), x + static_cast<size_t>(n - 1u) * d,
+					  static_cast<size_t>(d) * sizeof(float), kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+
+		rc = run_visit_pre_moe(slot, pos, n, t0, visit, nb, msgs, use_step_args, plan, cap,
+				       h_before.empty() ? nullptr : h_before.data());
+		if (rc != 0)
+			return rc;
+
+		if (moe_wts_pending_) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		const bool unscaled_router = (want_routing && !lw.down_scale_is_ones);
 		rc = mm(f, n, lw.router, logits);
 		if (rc == 0)
 			rc = launch(fn_router_, n, 1u, kAttnBlock, static_cast<const float *>(logits),
 				    static_cast<const float *>(lw.router_bias),
-				    static_cast<const float *>(lw.down_scale), ids, wts, E, topk,
+				    unscaled_router ? static_cast<const float *>(nullptr)
+						    : static_cast<const float *>(lw.down_scale),
+				    ids, wts, E, topk,
 				    static_cast<uint32_t>(cfg_.expert_weights_norm ? 1u : 0u),
 				    cfg_.expert_weights_scale);
+		if (rc == 0 && want_routing) {
+			if (unscaled_router) {
+				const size_t total_tk = static_cast<size_t>(n) * topk;
+				host_moe_ids_.resize(total_tk);
+				host_moe_weights_.resize(total_tk);
+				rc = memcpy_async(host_moe_ids_.data(), ids,
+						  total_tk * sizeof(int32_t), kHipMemcpyDeviceToHost);
+				if (rc == 0)
+					rc = memcpy_async(host_moe_weights_.data(), wts,
+							  total_tk * sizeof(float), kHipMemcpyDeviceToHost);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				scope_record_routing(static_cast<uint32_t>(visit), host_moe_ids_,
+						     host_moe_weights_, n - 1u, *plan, *cap);
+				for (size_t i = 0u; i < total_tk; i++) {
+					const int32_t eid = host_moe_ids_[i];
+					if (eid >= 0 && static_cast<size_t>(eid) < lw.host_down_scale.size())
+						host_moe_weights_[i] *= lw.host_down_scale[static_cast<size_t>(eid)];
+				}
+				rc = memcpy_async(wts, host_moe_weights_.data(),
+						  total_tk * sizeof(float), kHipMemcpyHostToDevice);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				moe_wts_pending_ = true;
+			} else {
+				std::vector<int32_t> tok_ids(topk);
+				std::vector<float>   tok_wts(topk);
+				const size_t last_off = static_cast<size_t>(n - 1u) * topk;
+				rc = memcpy_async(tok_ids.data(), ids + last_off,
+						  static_cast<size_t>(topk) * sizeof(int32_t),
+						  kHipMemcpyDeviceToHost);
+				if (rc == 0)
+					rc = memcpy_async(tok_wts.data(), wts + last_off,
+							  static_cast<size_t>(topk) * sizeof(float),
+							  kHipMemcpyDeviceToHost);
+				if (rc != 0) {
+					(void)sync();
+					return rc;
+				}
+				rc = sync();
+				if (rc != 0)
+					return rc;
+				scope_record_routing(static_cast<uint32_t>(visit), tok_ids, tok_wts,
+						     0u, *plan, *cap);
+			}
+		}
 		if (rc == 0)
 			rc = run_moe_local_experts(lw, n, f, ids, wts, act, moe_out);
 		float *moe_out2 = rowp(s_.moe_out2, 0u, dsz);
@@ -3579,7 +3951,25 @@ private:
 				    hist + (2u * static_cast<size_t>(kvd) + d) * P, moe_out2, n, d, K, 0u);
 		if (rc == 0)
 			rc = k_residual_merge(x, moe_out2, n * d, 0u);
-		return rc;
+		if (rc != 0)
+			return rc;
+
+		if (want_writes || want_lens) {
+			std::vector<float> h_after(d);
+			rc = memcpy_async(h_after.data(), x + static_cast<size_t>(n - 1u) * d,
+					  static_cast<size_t>(d) * sizeof(float), kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			rc = sync();
+			if (rc != 0)
+				return rc;
+			scope_record_writes_and_lens(static_cast<uint32_t>(visit),
+						     h_before.empty() ? nullptr : h_before.data(),
+						     h_after.data(), *plan, *cap);
+		}
+		return 0;
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -3697,6 +4087,252 @@ private:
 	std::vector<BatchItem> split_batch_items_;
 	std::vector<int32_t>   host_moe_ids_;
 	std::vector<float>     host_moe_weights_;
+
+	/* Cinder Scope capture helpers */
+	static constexpr uint32_t kInk2ScopeCaptureMask =
+		scope::kScopeCaptureWrites | scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
+
+	static bool scope_plan_active(const scope::ScopePlan *plan, const scope::ScopeStepCapture *cap)
+	{
+		return plan != nullptr && cap != nullptr && (plan->flags & kInk2ScopeCaptureMask) != 0u;
+	}
+
+	static bool scope_wants_lens_for_visit(uint32_t visit, const scope::ScopePlan &plan)
+	{
+		if ((plan.flags & scope::kScopeCaptureLens) == 0u || plan.lens_layers.empty())
+			return false;
+		auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
+		return it != plan.lens_layers.end() && *it == visit;
+	}
+
+	uint32_t scope_read_k() const
+	{
+		const uint32_t blk = std::max<uint32_t>(1u, cfg_.inkling2.attn_res_block);
+		return 1u + (cfg_.n_layers + blk - 1u) / blk;
+	}
+
+	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
+	{
+		const uint32_t V = static_cast<uint32_t>(schedule_.size());
+		if (V == 0u)
+			return;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
+			cap.write_k = 1u;
+			if (cap.writes.size() != V)
+				cap.writes.assign(V, 0.0f);
+			if (cap.shares.size() != V)
+				cap.shares.assign(V, 0.0f);
+			const uint32_t rk = scope_read_k();
+			cap.read_k = rk;
+			if (cap.reads.size() != static_cast<size_t>(V) * rk)
+				cap.reads.assign(static_cast<size_t>(V) * rk, 0.0f);
+		}
+		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
+			const uint32_t k = cfg_.n_experts_used;
+			cap.n_moe_layers = V;
+			cap.expert_k     = k;
+			const size_t tot = static_cast<size_t>(V) * k;
+			if (cap.expert_ids.size() != tot)
+				cap.expert_ids.assign(tot, 0u);
+			if (cap.expert_shares.size() != tot)
+				cap.expert_shares.assign(tot, 0u);
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			const size_t n_lens = plan.lens_layers.size();
+			const size_t d      = cfg_.d_model;
+			if (cap.lens_hidden.size() != n_lens * d)
+				cap.lens_hidden.assign(n_lens * d, 0.0f);
+			if (cap.lens_captured.size() != n_lens)
+				cap.lens_captured.assign(n_lens, 0u);
+		}
+	}
+
+	int scope_compute_attn_res_reads(uint32_t nb,
+					 uint32_t t_last,
+					 const float *queries_dev,
+					 uint32_t nq,
+					 const float *cur_host_opt,
+					 std::vector<float> &weights_out)
+	{
+		const uint32_t d = cfg_.d_model;
+		weights_out.assign(static_cast<size_t>(nb) + 1u, 0.0f);
+		if (nq == 0u || !queries_dev || d == 0u)
+			return 0;
+		if (nb == 0u) {
+			weights_out[0] = 1.0f;
+			return 0;
+		}
+		std::vector<float> cur_buf;
+		const float *cur = cur_host_opt;
+		if (!cur) {
+			cur_buf.resize(d);
+			int rc = memcpy_async(cur_buf.data(), s_.x + static_cast<size_t>(t_last) * d,
+					      static_cast<size_t>(d) * sizeof(float), kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+			cur = cur_buf.data();
+		}
+		std::vector<float> blk_buf(static_cast<size_t>(nb) * d);
+		for (uint32_t b = 0u; b < nb; b++) {
+			const float *src = s_.blocks + static_cast<size_t>(b) * blk_stride() +
+					   static_cast<size_t>(t_last) * d;
+			int rc = memcpy_async(blk_buf.data() + static_cast<size_t>(b) * d, src,
+					      static_cast<size_t>(d) * sizeof(float), kHipMemcpyDeviceToHost);
+			if (rc != 0) {
+				(void)sync();
+				return rc;
+			}
+		}
+		std::vector<float> q_buf(static_cast<size_t>(nq) * d);
+		int rc = memcpy_async(q_buf.data(), queries_dev,
+				      static_cast<size_t>(nq) * d * sizeof(float), kHipMemcpyDeviceToHost);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		rc = sync();
+		if (rc != 0)
+			return rc;
+
+		double ss = 0.0;
+		for (uint32_t i = 0u; i < d; i++) {
+			const double v = static_cast<double>(cur[i]);
+			ss += v * v;
+		}
+		const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(d)) + kMixNormEps);
+		std::vector<float> norm_cur(d);
+		for (uint32_t i = 0u; i < d; i++)
+			norm_cur[i] = cur[i] * inv;
+
+		const float    scale = 1.0f / std::sqrt(static_cast<float>(d));
+		const uint32_t ns    = nb + 1u;
+		std::vector<float> sc(ns);
+		for (uint32_t qi = 0u; qi < nq; qi++) {
+			const float *q = q_buf.data() + static_cast<size_t>(qi) * d;
+			float m = -std::numeric_limits<float>::infinity();
+			for (uint32_t j = 0u; j < ns; j++) {
+				const float *sj = (j < nb) ? (blk_buf.data() + static_cast<size_t>(j) * d) : norm_cur.data();
+				float dot = 0.0f;
+				for (uint32_t i = 0u; i < d; i++)
+					dot += q[i] * sj[i];
+				sc[j] = dot * scale;
+				m = std::max(m, sc[j]);
+			}
+			float den = 0.0f;
+			for (uint32_t j = 0u; j < ns; j++) {
+				sc[j] = std::exp(sc[j] - m);
+				den += sc[j];
+			}
+			for (uint32_t j = 0u; j < ns; j++)
+				weights_out[j] += (sc[j] / den) / static_cast<float>(nq);
+		}
+		return 0;
+	}
+
+	void scope_record_reads(uint32_t visit,
+				const std::vector<float> &weights,
+				const scope::ScopePlan &plan,
+				scope::ScopeStepCapture &cap) const
+	{
+		if ((plan.flags & scope::kScopeCaptureWrites) == 0u || cap.read_k == 0u ||
+		    visit >= schedule_.size())
+			return;
+		const size_t dst_off = static_cast<size_t>(visit) * cap.read_k;
+		if (dst_off + cap.read_k > cap.reads.size())
+			return;
+		std::fill_n(cap.reads.data() + dst_off, cap.read_k, 0.0f);
+		const size_t n_copy = std::min<size_t>(weights.size(), cap.read_k);
+		for (size_t j = 0u; j < n_copy; j++)
+			cap.reads[dst_off + j] = weights[j];
+	}
+
+	void scope_record_routing(uint32_t visit,
+				  const std::vector<int32_t> &exp_ids,
+				  const std::vector<float> &exp_weights,
+				  uint32_t tok_idx,
+				  const scope::ScopePlan &plan,
+				  scope::ScopeStepCapture &cap) const
+	{
+		if ((plan.flags & scope::kScopeCaptureRouting) == 0u || !cfg_.is_moe() ||
+		    cfg_.n_experts_used == 0u || visit >= cap.n_moe_layers)
+			return;
+		const uint32_t top_k = cfg_.n_experts_used;
+		const size_t src_off = static_cast<size_t>(tok_idx) * top_k;
+		const size_t dst_off = static_cast<size_t>(visit) * top_k;
+		if (src_off + top_k > exp_ids.size() || src_off + top_k > exp_weights.size() ||
+		    dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
+			return;
+		double sum_w = 0.0;
+		for (uint32_t k = 0u; k < top_k; k++) {
+			const float w = exp_weights[src_off + k];
+			if (std::isfinite(w) && w > 0.0f)
+				sum_w += static_cast<double>(w);
+		}
+		for (uint32_t k = 0u; k < top_k; k++) {
+			const int32_t eid = exp_ids[src_off + k];
+			cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
+			const float w = exp_weights[src_off + k];
+			if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
+				const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
+				cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
+			} else {
+				cap.expert_shares[dst_off + k] = 0u;
+			}
+		}
+	}
+
+	void scope_record_writes_and_lens(uint32_t visit,
+					  const float *h_before,
+					  const float *h_after,
+					  const scope::ScopePlan &plan,
+					  scope::ScopeStepCapture &cap) const
+	{
+		if (!h_after || visit >= schedule_.size())
+			return;
+		const uint32_t d = cfg_.d_model;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u && h_before &&
+		    visit < cap.writes.size() && visit < cap.shares.size()) {
+			const uint32_t phys = schedule_[visit].layer;
+			const bool new_block = (phys % cfg_.inkling2.attn_res_block == 0u);
+			double delta_sq = 0.0;
+			double base_sq  = 0.0;
+			for (uint32_t i = 0u; i < d; i++) {
+				const double b    = static_cast<double>(h_before[i]);
+				const double a    = static_cast<double>(h_after[i]);
+				const double diff = new_block ? a : (a - b);
+				delta_sq += diff * diff;
+				base_sq  += b * b;
+			}
+			cap.writes[visit] = static_cast<float>(std::sqrt(delta_sq));
+			if (visit == 0u) {
+				cap.shares[visit] = 0.0f;
+			} else {
+				const double denom = std::max(std::sqrt(base_sq), 1e-12);
+				cap.shares[visit]  = static_cast<float>(std::sqrt(delta_sq) / denom);
+			}
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
+			if (it != plan.lens_layers.end() && *it == visit) {
+				const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
+				if (slot_idx < cap.lens_captured.size() &&
+				    (slot_idx + 1u) * d <= cap.lens_hidden.size()) {
+					std::memcpy(cap.lens_hidden.data() + slot_idx * d,
+						    h_after, static_cast<size_t>(d) * sizeof(float));
+					cap.lens_captured[slot_idx] = 1u;
+				}
+			}
+		}
+	}
+
+	/* Cinder Scope capture context (non-owning; cleared by RAII guard after each step) */
+	const scope::ScopePlan                *scope_plan_    = nullptr;
+	scope::ScopeStepCapture               *scope_capture_ = nullptr;
+	std::vector<const scope::ScopePlan *>  scope_batch_plans_;
+	std::vector<scope::ScopeStepCapture *> scope_batch_captures_;
+	std::vector<float>                     split_pre_hidden_;
 };
 
 } /* anonymous namespace */
