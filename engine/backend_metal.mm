@@ -26,6 +26,7 @@
 #include "quant_format.h"
 #include "moe_grouping.h"
 #include "prefill_kernels.h"
+#include "scope_types.h"
 #include "kernels/metal_params.h"
 #include "metal_ops_embedded.inc"
 
@@ -1296,23 +1297,130 @@ public:
 		if (mrc != 0)
 			return mrc;
 
-		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			if (cb == nil)
-				return -ENOMEM;
+		const bool batched    = spec.is_batched();
+		const bool want_scope = scope_active_for_step(spec.n_tokens, batched);
+		if (!want_scope) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				if (cb == nil)
+					return -ENOMEM;
 
-			id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-			if (enc == nil)
-				return -ENOMEM;
+				id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+				if (enc == nil)
+					return -ENOMEM;
 
-			for (uint32_t l = layer_start; l < layer_end; l++) {
-				const size_t idx = l - layer_start_;
-				encode_full_layer_impl(enc, layers_[idx], states_[idx], spec);
+				for (uint32_t l = layer_start; l < layer_end; l++) {
+					const size_t idx = l - layer_start_;
+					encode_full_layer_impl(enc, layers_[idx], states_[idx], spec);
+				}
+
+				[enc endEncoding];
+				[cb commit];
+				track_cb(cb);
 			}
 
-			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
+			h_nextn_tokens_ = 0u;
+			return 0;
+		}
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		scope_prepare_step(spec.n_tokens, batched);
+		const bool want_writes  = scope_wants_writes(spec.n_tokens, batched);
+		const bool want_routing = scope_wants_routing(spec.n_tokens, batched);
+		const size_t h_elems    = static_cast<size_t>(spec.n_tokens) * cfg_.residual_dim();
+		std::vector<float> h_before;
+
+		for (uint32_t l = layer_start; l < layer_end; l++) {
+			const size_t idx = l - layer_start_;
+			const auto &lw = layers_[idx];
+			auto &st = states_[idx];
+
+			if (want_writes) {
+				const float *h_cur = static_cast<const float *>([hidden_buf_ contents]);
+				h_before.assign(h_cur, h_cur + h_elems);
+			}
+
+			if (want_writes && lw.hc_attn.valid) {
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					if (lw.has_ple)
+						encode_ple_block_impl(enc, lw, st, spec);
+					encode_attention_sublayer_impl(enc, lw, st, spec);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc != 0)
+						return rc;
+				}
+				scope_capture_mhc_reads(l, spec.n_tokens, batched);
+
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc != 0)
+						return rc;
+				}
+			} else if (want_writes && lw.glm5_hc_attn.valid) {
+				if (lw.has_ple) {
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+						if (enc == nil)
+							return -ENOMEM;
+						encode_ple_block_impl(enc, lw, st, spec);
+						[enc endEncoding];
+						rc = commit_and_wait(cb);
+						if (rc != 0)
+							return rc;
+					}
+				}
+				scope_capture_glm5_reads(l, lw.glm5_hc_attn,
+							 static_cast<const float *>([hidden_buf_ contents]),
+							 spec.n_tokens, batched);
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_attention_sublayer_impl(enc, lw, st, spec);
+					encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc != 0)
+						return rc;
+				}
+			} else {
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_full_layer_impl(enc, lw, st, spec);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc != 0)
+						return rc;
+				}
+			}
+
+			if (want_routing && lw.is_moe) {
+				const auto *eids = static_cast<const int32_t *>([moe_exp_ids_buf_ contents]);
+				const auto *ewts = static_cast<const float *>([moe_exp_weights_buf_ contents]);
+				scope_record_routing(l, eids, ewts, spec.n_tokens, batched);
+			}
+			scope_record_writes_and_lens(l, h_before,
+						     static_cast<const float *>([hidden_buf_ contents]),
+						     spec.n_tokens, batched);
 		}
 
 		h_nextn_tokens_ = 0u;
@@ -1417,6 +1525,172 @@ public:
 				/* x_norm_buf_ now holds this head output, so any recorded MTP boundary state is stale. */
 				h_nextn_tokens_ = 0u;
 			}
+		}
+		return rc;
+	}
+
+	void set_scope_context(const scope::ScopePlan *plan,
+			       scope::ScopeStepCapture *capture) override
+	{
+		scope_plan_    = plan;
+		scope_capture_ = capture;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+	}
+
+	void set_scope_context_batched(const scope::ScopePlan *const *plans,
+				       scope::ScopeStepCapture *const *captures,
+				       uint32_t n_items) override
+	{
+		scope_plan_    = nullptr;
+		scope_capture_ = nullptr;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+		if (plans && captures && n_items > 0u) {
+			scope_batch_plans_.assign(plans, plans + n_items);
+			scope_batch_captures_.assign(captures, captures + n_items);
+		}
+	}
+
+	int collapse_hc_hidden(const float *res_rows,
+			       uint32_t n_rows,
+			       float *d_model_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!res_rows || !d_model_out || n_rows == 0u)
+			return -EINVAL;
+		const uint32_t d = cfg_.d_model;
+		if (cfg_.is_glm5()) {
+			const uint32_t hc = cfg_.hc_mult;
+			for (uint32_t t = 0u; t < n_rows; t++) {
+				const float *src = res_rows + static_cast<size_t>(t) * hc * d;
+				float *dst       = d_model_out + static_cast<size_t>(t) * d;
+				for (uint32_t i = 0u; i < d; i++) {
+					float s = 0.0f;
+					for (uint32_t c = 0u; c < hc; c++)
+						s += src[static_cast<size_t>(c) * d + i];
+					dst[i] = s / static_cast<float>(hc);
+				}
+			}
+			return 0;
+		}
+		if (cfg_.has_mhc()) {
+			if (!hc_head_.valid)
+				return -EINVAL;
+			if (scratch_tokens_ == 0u || mhc_xn_buf_ == nil) {
+				int rc = ensure_scratch(std::min<uint32_t>(n_rows, 128u));
+				if (rc != 0)
+					return rc;
+			}
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+			const uint32_t chunk_cap = std::max<uint32_t>(1u, scratch_tokens_);
+			const uint32_t res_dim   = cfg_.residual_dim();
+			const uint32_t first_m   = std::min(n_rows, chunk_cap);
+			@autoreleasepool {
+				id<MTLBuffer> in_buf  = alloc_shared_buf(static_cast<size_t>(first_m) * res_dim * sizeof(float));
+				id<MTLBuffer> out_buf = alloc_shared_buf(static_cast<size_t>(first_m) * d * sizeof(float));
+				if (in_buf == nil || out_buf == nil) {
+					release_buf(in_buf);
+					release_buf(out_buf);
+					return -ENOMEM;
+				}
+				for (uint32_t row0 = 0u; row0 < n_rows && rc == 0; row0 += chunk_cap) {
+					const uint32_t m = std::min(chunk_cap, n_rows - row0);
+					std::memcpy([in_buf contents],
+						    res_rows + static_cast<size_t>(row0) * res_dim,
+						    static_cast<size_t>(m) * res_dim * sizeof(float));
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil) {
+						rc = -ENOMEM;
+						break;
+					}
+					encode_mhc_pre_mix(enc, in_buf, 0u, hc_head_, m, out_buf, nil);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc == 0) {
+						std::memcpy(d_model_out + static_cast<size_t>(row0) * d,
+							    [out_buf contents],
+							    static_cast<size_t>(m) * d * sizeof(float));
+					}
+				}
+				release_buf(in_buf);
+				release_buf(out_buf);
+			}
+			return rc;
+		}
+		std::memcpy(d_model_out, res_rows, static_cast<size_t>(n_rows) * d * sizeof(float));
+		return 0;
+	}
+
+	int project_hidden_to_logits(const float *d_model_rows,
+				     uint32_t n_rows,
+				     float *logits_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!d_model_rows || !logits_out || n_rows == 0u || !lm_head_.valid())
+			return -EINVAL;
+		const bool need_norm = !(cfg_.has_mhc() && !cfg_.is_glm5());
+		if (need_norm && output_norm_w_ == nil)
+			return -EINVAL;
+
+		const uint32_t d         = cfg_.d_model;
+		const uint32_t vocab     = cfg_.vocab_size;
+		const uint32_t out_cols  = std::max(vocab, lm_head_.R);
+		const uint32_t chunk_cap = std::min<uint32_t>(n_rows, 64u);
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLBuffer> in_buf   = alloc_shared_buf(static_cast<size_t>(chunk_cap) * d * sizeof(float));
+			id<MTLBuffer> norm_buf = need_norm
+							 ? alloc_shared_buf(static_cast<size_t>(chunk_cap) * d * sizeof(float))
+							 : nil;
+			id<MTLBuffer> out_buf  = alloc_shared_buf(static_cast<size_t>(chunk_cap) * out_cols * sizeof(float));
+			if (in_buf == nil || (need_norm && norm_buf == nil) || out_buf == nil) {
+				release_buf(in_buf);
+				release_buf(norm_buf);
+				release_buf(out_buf);
+				return -ENOMEM;
+			}
+			for (uint32_t row0 = 0u; row0 < n_rows && rc == 0; row0 += chunk_cap) {
+				const uint32_t m = std::min(chunk_cap, n_rows - row0);
+				std::memcpy([in_buf contents],
+					    d_model_rows + static_cast<size_t>(row0) * d,
+					    static_cast<size_t>(m) * d * sizeof(float));
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil) {
+					rc = -ENOMEM;
+					break;
+				}
+				id<MTLBuffer> mm_in = in_buf;
+				if (need_norm) {
+					encode_rmsnorm(enc, in_buf, 0u, output_norm_w_, norm_buf, m, d, cfg_.rms_eps);
+					mm_in = norm_buf;
+				}
+				encode_matmul(enc, mm_in, m, lm_head_, nil, out_buf);
+				[enc endEncoding];
+				rc = commit_and_wait(cb);
+				if (rc == 0) {
+					const float *src = static_cast<const float *>([out_buf contents]);
+					float       *dst = logits_out + static_cast<size_t>(row0) * vocab;
+					if (out_cols == vocab) {
+						std::memcpy(dst, src, static_cast<size_t>(m) * vocab * sizeof(float));
+					} else {
+						for (uint32_t r = 0u; r < m; r++) {
+							std::memcpy(dst + static_cast<size_t>(r) * vocab,
+								    src + static_cast<size_t>(r) * out_cols,
+								    static_cast<size_t>(vocab) * sizeof(float));
+						}
+					}
+				}
+			}
+			release_buf(in_buf);
+			release_buf(norm_buf);
+			release_buf(out_buf);
 		}
 		return rc;
 	}
@@ -1616,6 +1890,57 @@ public:
 		if (rc != 0)
 			return rc;
 
+		const bool batched     = spec.is_batched();
+		const bool want_scope  = scope_active_for_step(n_tokens, batched);
+		const bool want_writes = want_scope && scope_wants_writes(n_tokens, batched);
+		split_batched_ = batched;
+		split_pre_hidden_.clear();
+		if (want_scope) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+			scope_prepare_step(n_tokens, batched);
+			if (want_writes) {
+				const float *h_cur = static_cast<const float *>([hidden_buf_ contents]);
+				split_pre_hidden_.assign(
+					h_cur, h_cur + static_cast<size_t>(n_tokens) * cfg_.residual_dim());
+			}
+		}
+
+		if (want_writes && lw.hc_attn.valid) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil)
+					return -ENOMEM;
+				if (lw.has_ple)
+					encode_ple_block_impl(enc, lw, st, spec);
+				encode_attention_sublayer_impl(enc, lw, st, spec);
+				[enc endEncoding];
+				rc = commit_and_wait(cb);
+				if (rc != 0)
+					return rc;
+			}
+			scope_capture_mhc_reads(layer, n_tokens, batched);
+		} else if (want_writes && lw.glm5_hc_attn.valid) {
+			if (lw.has_ple) {
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_ple_block_impl(enc, lw, st, spec);
+					[enc endEncoding];
+					rc = commit_and_wait(cb);
+					if (rc != 0)
+						return rc;
+				}
+			}
+			scope_capture_glm5_reads(layer, lw.glm5_hc_attn,
+						 static_cast<const float *>([hidden_buf_ contents]),
+						 n_tokens, batched);
+		}
+
 		@autoreleasepool {
 			id<MTLBuffer> shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -1626,10 +1951,12 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			/* 1. Optional PLE + Attention / DeltaNet + Residual/mHC combine */
-			if (lw.has_ple)
-				encode_ple_block_impl(enc, lw, st, spec);
-			encode_attention_sublayer_impl(enc, lw, st, spec);
+			if (!(want_writes && lw.hc_attn.valid)) {
+				/* 1. Optional PLE + Attention / DeltaNet + Residual/mHC combine */
+				if (lw.has_ple && !(want_writes && lw.glm5_hc_attn.valid))
+					encode_ple_block_impl(enc, lw, st, spec);
+				encode_attention_sublayer_impl(enc, lw, st, spec);
+			}
 
 			/* 2. Pre-FFN Norm or mHC mix -> x_norm_buf_ (and mhc_inject_buf_) */
 			encode_pre_ffn_norm(enc, lw, n_tokens);
@@ -1678,6 +2005,9 @@ public:
 		const auto *eids = static_cast<const int32_t *>([moe_exp_ids_buf_ contents]);
 		const auto *ewts = static_cast<const float *>([moe_exp_weights_buf_ contents]);
 		const size_t total_tk = static_cast<size_t>(n_tokens) * top_k;
+
+		if (want_scope && scope_wants_routing(n_tokens, batched))
+			scope_record_routing(layer, eids, ewts, n_tokens, batched);
 
 		uint32_t n_remote = 0u;
 		for (size_t i = 0; i < total_tk; i++) {
@@ -1808,9 +2138,20 @@ public:
 			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
 
 			[enc endEncoding];
-			[cb commit];
-			track_cb(cb);
+			if (scope_wants_writes(n_tokens, split_batched_) ||
+			    scope_wants_lens(n_tokens, split_batched_)) {
+				const int rc = commit_and_wait(cb);
+				if (rc != 0)
+					return rc;
+				scope_record_writes_and_lens(layer, split_pre_hidden_,
+							     static_cast<const float *>([hidden_buf_ contents]),
+							     n_tokens, split_batched_);
+			} else {
+				[cb commit];
+				track_cb(cb);
+			}
 		}
+		split_pre_hidden_.clear();
 		h_nextn_tokens_ = 0u;
 		return 0;
 	}
@@ -3278,6 +3619,8 @@ private:
 		h_nextn_tokens_     = 0u;
 		h_nextn_first_t_    = 0u;
 		last_hidden_tokens_ = 0u;
+		split_pre_hidden_.clear();
+		split_batched_      = false;
 		release_buf(mtp_h_buf_);
 		mtp_h_cap_          = 0u;
 
@@ -6332,17 +6675,10 @@ private:
 		encode_full_layer_impl(enc, lw, st, SlotBatchSpec::single(slot_id, pos, n_tokens));
 	}
 
-	void encode_full_layer_impl(id<MTLComputeCommandEncoder> enc,
-				    const MetalLayerWeights &lw,
-				    MetalLayerState &st,
-				    const SlotBatchSpec &spec) const
+	void encode_ffn_sublayer_impl(id<MTLComputeCommandEncoder> enc,
+				      const MetalLayerWeights &lw,
+				      uint32_t n_tokens) const
 	{
-		const uint32_t n_tokens = spec.n_tokens;
-		if (lw.has_ple)
-			encode_ple_block_impl(enc, lw, st, spec);
-
-		encode_attention_sublayer_impl(enc, lw, st, spec);
-
 		encode_pre_ffn_norm(enc, lw, n_tokens);
 		if (lw.is_moe) {
 			encode_moe_route(enc, lw, n_tokens);
@@ -6353,6 +6689,17 @@ private:
 			encode_dense_swiglu_body(enc, lw, n_tokens, proj_buf_);
 		}
 		encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+	}
+
+	void encode_full_layer_impl(id<MTLComputeCommandEncoder> enc,
+				    const MetalLayerWeights &lw,
+				    MetalLayerState &st,
+				    const SlotBatchSpec &spec) const
+	{
+		if (lw.has_ple)
+			encode_ple_block_impl(enc, lw, st, spec);
+		encode_attention_sublayer_impl(enc, lw, st, spec);
+		encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -7511,6 +7858,304 @@ private:
 	}
 
 	/* ------------------------------------------------------------------ */
+	/* Cinder Scope capture helpers                                       */
+	/* ------------------------------------------------------------------ */
+
+	static constexpr uint32_t kMetalScopeCaptureMask =
+		scope::kScopeCaptureWrites | scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
+
+	bool scope_active_for_step(uint32_t n_tokens, bool batched) const
+	{
+		if (!batched)
+			return scope_plan_ != nullptr && scope_capture_ != nullptr &&
+			       (scope_plan_->flags & kMetalScopeCaptureMask) != 0u && n_tokens > 0u;
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i] &&
+			    (scope_batch_plans_[i]->flags & kMetalScopeCaptureMask) != 0u)
+				return true;
+		}
+		return false;
+	}
+
+	bool scope_wants_flag(uint32_t n_tokens, bool batched, uint32_t flag) const
+	{
+		if (!batched)
+			return scope_plan_ && scope_capture_ && (scope_plan_->flags & flag) != 0u;
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i] &&
+			    (scope_batch_plans_[i]->flags & flag) != 0u)
+				return true;
+		}
+		return false;
+	}
+
+	bool scope_wants_writes(uint32_t n_tokens, bool batched) const
+	{
+		return scope_wants_flag(n_tokens, batched, scope::kScopeCaptureWrites);
+	}
+
+	bool scope_wants_lens(uint32_t n_tokens, bool batched) const
+	{
+		return scope_wants_flag(n_tokens, batched, scope::kScopeCaptureLens);
+	}
+
+	bool scope_wants_routing(uint32_t n_tokens, bool batched) const
+	{
+		if (!cfg_.is_moe() || cfg_.n_experts_used == 0u)
+			return false;
+		return scope_wants_flag(n_tokens, batched, scope::kScopeCaptureRouting);
+	}
+
+	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
+	{
+		const uint32_t L = cfg_.n_layers;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
+			const uint32_t wk = std::max<uint32_t>(1u, cfg_.hc_mult);
+			cap.write_k = wk;
+			if (cap.writes.size() != static_cast<size_t>(L) * wk)
+				cap.writes.assign(static_cast<size_t>(L) * wk, 0.0f);
+			if (cap.shares.size() != L)
+				cap.shares.assign(L, 0.0f);
+			if (cfg_.has_mhc()) {
+				cap.read_k = cfg_.hc_mult;
+				if (cap.reads.size() != static_cast<size_t>(L) * cfg_.hc_mult)
+					cap.reads.assign(static_cast<size_t>(L) * cfg_.hc_mult, 0.0f);
+			} else {
+				cap.read_k = 0u;
+				cap.reads.clear();
+			}
+		}
+		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
+			const uint32_t l_moe = (L > cfg_.first_k_dense_replace) ? (L - cfg_.first_k_dense_replace) : 0u;
+			const uint32_t k     = cfg_.n_experts_used;
+			cap.n_moe_layers     = l_moe;
+			cap.expert_k         = k;
+			const size_t tot     = static_cast<size_t>(l_moe) * k;
+			if (cap.expert_ids.size() != tot)
+				cap.expert_ids.assign(tot, 0u);
+			if (cap.expert_shares.size() != tot)
+				cap.expert_shares.assign(tot, 0u);
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			const size_t n_lens = plan.lens_layers.size();
+			const size_t rdim   = cfg_.residual_dim();
+			if (cap.lens_hidden.size() != n_lens * rdim)
+				cap.lens_hidden.assign(n_lens * rdim, 0.0f);
+			if (cap.lens_captured.size() != n_lens)
+				cap.lens_captured.assign(n_lens, 0u);
+		}
+	}
+
+	void scope_prepare_step(uint32_t n_tokens, bool batched) const
+	{
+		if (!batched) {
+			if (scope_plan_ && scope_capture_)
+				scope_prepare_capture(*scope_plan_, *scope_capture_);
+			return;
+		}
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i])
+				scope_prepare_capture(*scope_batch_plans_[i], *scope_batch_captures_[i]);
+		}
+	}
+
+	template <typename Fn>
+	void for_each_scope_token(uint32_t n_tokens, bool batched, Fn &&fn) const
+	{
+		if (n_tokens == 0u)
+			return;
+		if (!batched) {
+			if (scope_plan_ && scope_capture_)
+				fn(n_tokens - 1u, *scope_plan_, *scope_capture_);
+			return;
+		}
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i])
+				fn(static_cast<uint32_t>(i), *scope_batch_plans_[i], *scope_batch_captures_[i]);
+		}
+	}
+
+	void scope_capture_mhc_reads(uint32_t layer, uint32_t n_tokens, bool batched) const
+	{
+		if (!cfg_.has_mhc() || mhc_gate_buf_ == nil || layer >= cfg_.n_layers)
+			return;
+		const uint32_t d     = cfg_.d_model;
+		const uint32_t mult  = cfg_.hc_mult;
+		const float    inv_h = 1.0f / static_cast<float>(mult);
+		const float   *gates = static_cast<const float *>([mhc_gate_buf_ contents]);
+		for_each_scope_token(n_tokens, batched,
+				     [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
+			if ((plan.flags & scope::kScopeCaptureWrites) == 0u || cap.read_k != mult)
+				return;
+			const size_t dst_off = static_cast<size_t>(layer) * mult;
+			if (dst_off + mult > cap.reads.size())
+				return;
+			float read_sum = 0.0f;
+			for (uint32_t c = 0u; c < mult; c++) {
+				const float *gc = gates + (static_cast<size_t>(t) * mult + c) * d;
+				float g_sum = 0.0f;
+				for (uint32_t i = 0u; i < d; i++)
+					g_sum += 1.0f / (1.0f + std::exp(-gc[i]));
+				const float gm = g_sum / static_cast<float>(d);
+				cap.reads[dst_off + c] = gm;
+				read_sum += gm;
+			}
+			if (read_sum > 0.0f) {
+				for (uint32_t c = 0u; c < mult; c++)
+					cap.reads[dst_off + c] /= read_sum;
+			} else {
+				for (uint32_t c = 0u; c < mult; c++)
+					cap.reads[dst_off + c] = inv_h;
+			}
+		});
+	}
+
+	void scope_capture_glm5_reads(uint32_t layer,
+				      const MetalGlm5Hc &hc,
+				      const float *hidden_ptr,
+				      uint32_t n_tokens,
+				      bool batched) const
+	{
+		if (!cfg_.has_mhc() || !hc.valid || !hidden_ptr || layer >= cfg_.n_layers)
+			return;
+		const uint32_t H = cfg_.hc_mult;
+		const uint32_t D = cfg_.d_model;
+		Glm5MhcParams p{};
+		p.hc             = H;
+		p.dim            = D;
+		p.sinkhorn_iters = cfg_.glm5.sinkhorn_iters;
+		p.eps            = cfg_.glm5.hc_eps;
+		p.rms_eps        = cfg_.rms_eps;
+		const float *fn_p   = static_cast<const float *>([hc.fn contents]);
+		const float *base_p = static_cast<const float *>([hc.base contents]);
+		std::vector<float> pre(H), post(H), comb(static_cast<size_t>(H) * H);
+		for_each_scope_token(n_tokens, batched,
+				     [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
+			if ((plan.flags & scope::kScopeCaptureWrites) == 0u || cap.read_k != H)
+				return;
+			const size_t dst_off = static_cast<size_t>(layer) * H;
+			if (dst_off + H > cap.reads.size())
+				return;
+			const float *x = hidden_ptr + static_cast<size_t>(t) * H * D;
+			glm5_mhc_mix_cpu(x, fn_p, base_p, hc.scale, p, pre.data(), post.data(), comb.data());
+			float sum = 0.0f;
+			for (uint32_t c = 0u; c < H; c++)
+				sum += std::max(0.0f, pre[c]);
+			if (sum > 0.0f) {
+				for (uint32_t c = 0u; c < H; c++)
+					cap.reads[dst_off + c] = std::max(0.0f, pre[c]) / sum;
+			} else {
+				for (uint32_t c = 0u; c < H; c++)
+					cap.reads[dst_off + c] = 1.0f / static_cast<float>(H);
+			}
+		});
+	}
+
+	void scope_record_routing(uint32_t layer,
+				  const int32_t *exp_ids,
+				  const float *exp_weights,
+				  uint32_t n_tokens,
+				  bool batched) const
+	{
+		if (!cfg_.is_moe() || cfg_.n_experts_used == 0u || layer < cfg_.first_k_dense_replace)
+			return;
+		const uint32_t moe_idx = layer - cfg_.first_k_dense_replace;
+		const uint32_t top_k   = cfg_.n_experts_used;
+		for_each_scope_token(n_tokens, batched,
+				     [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
+			if ((plan.flags & scope::kScopeCaptureRouting) == 0u ||
+			    moe_idx >= cap.n_moe_layers || cap.expert_k != top_k)
+				return;
+			const size_t src_off = static_cast<size_t>(t) * top_k;
+			const size_t dst_off = static_cast<size_t>(moe_idx) * top_k;
+			if (dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
+				return;
+			double sum_w = 0.0;
+			for (uint32_t k = 0u; k < top_k; k++) {
+				const float w = exp_weights[src_off + k];
+				if (std::isfinite(w) && w > 0.0f)
+					sum_w += static_cast<double>(w);
+			}
+			for (uint32_t k = 0u; k < top_k; k++) {
+				const int32_t eid = exp_ids[src_off + k];
+				cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
+				const float w = exp_weights[src_off + k];
+				if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
+					const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
+					cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
+				} else {
+					cap.expert_shares[dst_off + k] = 0u;
+				}
+			}
+		});
+	}
+
+	void scope_record_writes_and_lens(uint32_t layer,
+					  const std::vector<float> &h_before,
+					  const float *h_after_all,
+					  uint32_t n_tokens,
+					  bool batched) const
+	{
+		if (layer >= cfg_.n_layers || !h_after_all)
+			return;
+		const uint32_t d       = cfg_.d_model;
+		const uint32_t mult    = std::max<uint32_t>(1u, cfg_.hc_mult);
+		const uint32_t res_dim = cfg_.residual_dim();
+		for_each_scope_token(n_tokens, batched,
+				     [&](uint32_t t, const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) {
+			const float *after = h_after_all + static_cast<size_t>(t) * res_dim;
+			if ((plan.flags & scope::kScopeCaptureWrites) != 0u &&
+			    h_before.size() >= static_cast<size_t>(t + 1u) * res_dim &&
+			    cap.write_k == mult &&
+			    static_cast<size_t>(layer + 1u) * mult <= cap.writes.size() &&
+			    layer < cap.shares.size()) {
+				const float *before = h_before.data() + static_cast<size_t>(t) * res_dim;
+				double total_delta_sq = 0.0;
+				double total_base_sq  = 0.0;
+				for (uint32_t s = 0u; s < mult; s++) {
+					double s_delta_sq = 0.0;
+					const size_t s_off = static_cast<size_t>(s) * d;
+					for (uint32_t i = 0u; i < d; i++) {
+						const double b = static_cast<double>(before[s_off + i]);
+						const double diff = static_cast<double>(after[s_off + i]) - b;
+						s_delta_sq    += diff * diff;
+						total_base_sq += b * b;
+					}
+					total_delta_sq += s_delta_sq;
+					cap.writes[static_cast<size_t>(layer) * mult + s] =
+						static_cast<float>(std::sqrt(s_delta_sq));
+				}
+				if (layer == 0u) {
+					cap.shares[layer] = 0.0f;
+				} else {
+					const double denom = std::max(std::sqrt(total_base_sq), 1e-12);
+					cap.shares[layer]  = static_cast<float>(std::sqrt(total_delta_sq) / denom);
+				}
+			}
+			if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+				auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), layer);
+				if (it != plan.lens_layers.end() && *it == layer) {
+					const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
+					if (slot_idx < cap.lens_captured.size() &&
+					    (slot_idx + 1u) * res_dim <= cap.lens_hidden.size()) {
+						std::memcpy(cap.lens_hidden.data() + slot_idx * res_dim,
+							    after, static_cast<size_t>(res_dim) * sizeof(float));
+						cap.lens_captured[slot_idx] = 1u;
+					}
+				}
+			}
+		});
+	}
+
+	/* ------------------------------------------------------------------ */
 	/* Member fields                                                      */
 	/* ------------------------------------------------------------------ */
 
@@ -7804,6 +8449,14 @@ private:
 	size_t        dsa_scores_max_blk_  = 0u;
 	bool          mla_flash_ok_        = false;
 	id<MTLBuffer> logits_buf_          = nil;
+
+	/* Cinder Scope capture context & transient split-MoE pre-hidden state */
+	const scope::ScopePlan                *scope_plan_    = nullptr;
+	scope::ScopeStepCapture               *scope_capture_ = nullptr;
+	std::vector<const scope::ScopePlan *>  scope_batch_plans_;
+	std::vector<scope::ScopeStepCapture *> scope_batch_captures_;
+	bool                                   split_batched_ = false;
+	std::vector<float>                     split_pre_hidden_;
 };
 
 } /* anonymous namespace */
