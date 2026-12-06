@@ -148,10 +148,10 @@ static void test_formatters()
 	JsonValue rt_min;
 	assert(json_parse(format_token_event("rid-rich", rich, tok, false, false, false), rt_min) == 0);
 	assert(rt_min.find("experts") == nullptr);
-	assert(rt_min.find("lens") == nullptr);
+	assert(rt_min.find("lens") != nullptr && rt_min.find("lens_by") != nullptr);
+	assert(rt_min.find("lens10") == nullptr);
 	assert(rt_min.find("writes") == nullptr);
 	assert(rt_min.find("shares") == nullptr);
-
 	JsonValue cap;
 	assert(json_parse(format_capped_event("rid-cap", 128u), cap) == 0);
 	assert(cap["type"].as_string() == "capped");
@@ -348,13 +348,16 @@ static void test_flag_filtering_and_capped()
 
 	assert(out_min.find("\"token\"") != std::string::npos);
 	assert(out_min.find("\"experts\"") == std::string::npos);
-	assert(out_min.find("\"lens\"") == std::string::npos);
+	assert(out_min.find("\"lens\"") != std::string::npos);
+	assert(out_min.find("\"lens_by\"") != std::string::npos);
+	assert(out_min.find("\"lens10\"") == std::string::npos);
 	assert(out_min.find("\"writes\"") == std::string::npos);
 	assert(out_min.find("\"type\":\"capped\"") != std::string::npos);
 
 	assert(out_exp.find("\"experts\"") != std::string::npos);
 	assert(out_exp.find("\"expert_w\"") != std::string::npos);
-	assert(out_exp.find("\"lens\"") == std::string::npos);
+	assert(out_exp.find("\"lens\"") != std::string::npos);
+	assert(out_exp.find("\"lens10\"") == std::string::npos);
 	assert(out_exp.find("\"writes\"") == std::string::npos);
 	assert(out_exp.find("\"type\":\"capped\"") != std::string::npos);
 

@@ -135,24 +135,29 @@ std::string format_token_event(const std::string     &rid,
 	obj["alts"]     = std::move(alts);
 	obj["n_layers"] = JsonValue(static_cast<int64_t>(ev.n_layers));
 
-	if (include_lens && !ev.lens_active.empty()) {
+	if (!ev.lens_active.empty()) {
 		JsonValue lens_top1;
 		const bool has_top1 = pack_lens_top1(ev.lens_active, tok, lens_top1);
-		JsonValue lens10_val;
-		const bool has_lens10 = pack_lens10(ev.lens_active, tok, lens10_val);
+		bool has_lens10 = false;
 		if (has_top1)
 			obj["lens"] = std::move(lens_top1);
-		if (has_lens10)
-			obj["lens10"] = std::move(lens10_val);
+		if (include_lens) {
+			JsonValue lens10_val;
+			has_lens10 = pack_lens10(ev.lens_active, tok, lens10_val);
+			if (has_lens10)
+				obj["lens10"] = std::move(lens10_val);
+		}
 		if (has_top1 || has_lens10)
 			obj["lens_by"] = JsonValue(std::string(ev.lens_is_jlens ? "jlens" : "logit"));
 		if (ev.lens_is_jlens && !ev.lens_logit.empty()) {
 			JsonValue logit_top1;
 			if (pack_lens_top1(ev.lens_logit, tok, logit_top1))
 				obj["lens_logit"] = std::move(logit_top1);
-			JsonValue logit10_val;
-			if (pack_lens10(ev.lens_logit, tok, logit10_val))
-				obj["lens10_logit"] = std::move(logit10_val);
+			if (include_lens) {
+				JsonValue logit10_val;
+				if (pack_lens10(ev.lens_logit, tok, logit10_val))
+					obj["lens10_logit"] = std::move(logit10_val);
+			}
 		}
 	}
 

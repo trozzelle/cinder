@@ -590,33 +590,25 @@ void test_cmd_scope_import_end_to_end()
 		cinder::scope::ScopeStore verify_store;
 		std::string verr;
 		assert(verify_store.open(scope_dir.path().string(), &verr) == 0);
+		cinder::scope::ScopeModelRecord reg;
+		assert(verify_store.get_model("test-model", reg) == 0);
+		assert(reg.n_layers == L && reg.d_model == D);
 		auto lenses = verify_store.list_lenses("test-model", L, D);
 		assert(lenses.size() == 1u);
 		assert(verify_store.count_concepts("test-model") == 1u);
 	}
+
 	/* Unregistered model without dims must fail */
 	ScopeImportArgs imp_missing;
 	imp_missing.metalscope_dir = ms_dir.path().string();
 	imp_missing.model = "unregistered-model";
 	assert(cmd_scope_import(imp_missing) != 0);
 
-	/* Auto-resolved dims from registered ScopeModelRecord */
-	{
-		cinder::scope::ScopeStore store;
-		std::string err;
-		assert(store.open(scope_dir.path().string(), &err) == 0);
-		cinder::scope::ScopeModelRecord rec;
-		rec.model_id = "test-model";
-		rec.checkpoint_id = "ckpt-test";
-		rec.n_layers = L;
-		rec.d_model = D;
-		assert(store.upsert_model(rec, &err) == 0);
-	}
+	/* Re-importing for test-model without --layers/--d-model now auto-resolves from registered model */
 	ScopeImportArgs imp_auto;
 	imp_auto.metalscope_dir = ms_dir.path().string();
 	imp_auto.model = "test-model";
 	assert(cmd_scope_import(imp_auto) == 0);
-
 	::unsetenv("CINDER_SCOPE_DIR");
 }
 } /* namespace */

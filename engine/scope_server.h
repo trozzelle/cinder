@@ -130,12 +130,15 @@ private:
 	};
 
 	BoundSnapshot snapshot_bound() const;
-	void          reload_active_jlens_locked(const std::string &target_model);
+	void          reload_active_jlens(const std::string &target_model,
+	                                  bool               activate_best_if_logit,
+	                                  std::string       *warning_out = nullptr);
 
 	ScopeLiveHub                hub_;
 	std::atomic<uint64_t>       next_rid_{1u};
 	std::atomic<uint32_t>       trace_cap_tokens_{16384u};
 
+	std::mutex                  config_op_mu_;
 	mutable std::mutex          state_mu_;
 	DualGpuEngine              *engine_       = nullptr;
 	std::string                 model_name_;

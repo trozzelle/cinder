@@ -77,6 +77,7 @@ struct ScopeTraceRecord {
 	int64_t              created_at   = 0;
 	std::vector<int32_t> prompt_tokens;
 	std::vector<int32_t> reply_tokens;
+	uint32_t             prompt_count = 0u;
 	uint32_t             reply_count  = 0u;
 	int32_t              capped_at    = 0;
 	std::string          steer_label;

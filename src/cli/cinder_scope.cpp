@@ -1320,12 +1320,12 @@ int cmd_scope_traces(const ScopeTracesArgs &args)
 				o["client_id"] = cinder::JsonValue(r.client_id);
 				o["model_id"] = cinder::JsonValue(r.model_id);
 				o["checkpoint_id"] = cinder::JsonValue(r.checkpoint_id);
-				o["created_at"] = cinder::JsonValue(static_cast<double>(r.created_at));
-				o["prompt_count"] = cinder::JsonValue(static_cast<double>(r.prompt_tokens.size()));
-				o["reply_count"] = cinder::JsonValue(static_cast<double>(r.reply_count));
-				o["n_moe_layers"] = cinder::JsonValue(static_cast<double>(r.n_moe_layers));
-				o["expert_k"] = cinder::JsonValue(static_cast<double>(r.expert_k));
-				o["lens_step"] = cinder::JsonValue(static_cast<double>(r.lens_step));
+				o["created_at"] = cinder::JsonValue(static_cast<int64_t>(r.created_at));
+				o["prompt_count"] = cinder::JsonValue(static_cast<int64_t>(r.prompt_count));
+				o["reply_count"] = cinder::JsonValue(static_cast<int64_t>(r.reply_count));
+				o["n_moe_layers"] = cinder::JsonValue(static_cast<int64_t>(r.n_moe_layers));
+				o["expert_k"] = cinder::JsonValue(static_cast<int64_t>(r.expert_k));
+				o["lens_step"] = cinder::JsonValue(static_cast<int64_t>(r.lens_step));
 				o["decode_tps"] = cinder::JsonValue(r.decode_tps);
 				arr.push_back(cinder::JsonValue(std::move(o)));
 			}
@@ -1368,17 +1368,17 @@ int cmd_scope_traces(const ScopeTracesArgs &args)
 			o["client_id"] = cinder::JsonValue(r.client_id);
 			o["model_id"] = cinder::JsonValue(r.model_id);
 			o["checkpoint_id"] = cinder::JsonValue(r.checkpoint_id);
-			o["created_at"] = cinder::JsonValue(static_cast<double>(r.created_at));
-			o["prompt_count"] = cinder::JsonValue(static_cast<double>(r.prompt_tokens.size()));
-			o["reply_count"] = cinder::JsonValue(static_cast<double>(r.reply_count));
-			o["capped_at"] = cinder::JsonValue(static_cast<double>(r.capped_at));
+			o["created_at"] = cinder::JsonValue(static_cast<int64_t>(r.created_at));
+			o["prompt_count"] = cinder::JsonValue(static_cast<int64_t>(r.prompt_count));
+			o["reply_count"] = cinder::JsonValue(static_cast<int64_t>(r.reply_count));
+			o["capped_at"] = cinder::JsonValue(static_cast<int64_t>(r.capped_at));
 			o["steer_label"] = cinder::JsonValue(r.steer_label);
 			o["edit_of"] = cinder::JsonValue(r.edit_of);
-			o["edit_at"] = cinder::JsonValue(static_cast<double>(r.edit_at));
+			o["edit_at"] = cinder::JsonValue(static_cast<int64_t>(r.edit_at));
 			o["routing_file"] = cinder::JsonValue(r.routing_file);
-			o["n_moe_layers"] = cinder::JsonValue(static_cast<double>(r.n_moe_layers));
-			o["expert_k"] = cinder::JsonValue(static_cast<double>(r.expert_k));
-			o["lens_step"] = cinder::JsonValue(static_cast<double>(r.lens_step));
+			o["n_moe_layers"] = cinder::JsonValue(static_cast<int64_t>(r.n_moe_layers));
+			o["expert_k"] = cinder::JsonValue(static_cast<int64_t>(r.expert_k));
+			o["lens_step"] = cinder::JsonValue(static_cast<int64_t>(r.lens_step));
 			o["decode_tps"] = cinder::JsonValue(r.decode_tps);
 			std::printf("%s\n", cinder::json_stringify(cinder::JsonValue(std::move(o))).c_str());
 			return 0;
@@ -1576,12 +1576,24 @@ int cmd_scope_import(const ScopeImportArgs &args)
 		return 1;
 	}
 
+	cinder::scope::ScopeModelRecord existing;
+	if (store.get_model(args.model, existing) != 0) {
+		cinder::scope::ScopeModelRecord reg;
+		reg.model_id      = args.model;
+		reg.checkpoint_id = args.model;
+		reg.n_layers      = n_layers;
+		reg.d_model       = d_model;
+		std::string uerr;
+		if (store.upsert_model(reg, &uerr) != 0)
+			report.warnings.push_back("imported artifacts but failed to register model metadata: " + uerr);
+	}
+
 	if (args.json) {
 		cinder::JsonValue::Object o;
 		o["model"] = cinder::JsonValue(args.model);
-		o["lenses_imported"] = cinder::JsonValue(static_cast<double>(report.lenses_imported));
-		o["concepts_imported"] = cinder::JsonValue(static_cast<double>(report.concepts_imported));
-		o["skipped"] = cinder::JsonValue(static_cast<double>(report.skipped));
+		o["lenses_imported"] = cinder::JsonValue(static_cast<int64_t>(report.lenses_imported));
+		o["concepts_imported"] = cinder::JsonValue(static_cast<int64_t>(report.concepts_imported));
+		o["skipped"] = cinder::JsonValue(static_cast<int64_t>(report.skipped));
 		cinder::JsonValue::Array warns;
 		for (const auto &w : report.warnings)
 			warns.push_back(cinder::JsonValue(w));

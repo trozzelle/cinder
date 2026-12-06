@@ -741,6 +741,52 @@ static void test_wave2_dense_and_moe()
 		assert(saw_token && saw_capped && !trace_id.empty());
 		::close(sse_fd);
 
+		/* Dense model with no J-lenses: GET /scope/api/lens returns empty candidates (no bogus logit entry) */
+		{
+			JsonValue lj_dense;
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj_dense) == 200);
+			assert(lj_dense["installed"].as_bool() == false);
+			assert(lj_dense["candidates"].is_array() && lj_dense["candidates"].as_array().empty());
+		}
+
+		/* Dock-closed subscriber (no ?lens=1) still receives top-1 lens & records step timing */
+		{
+			int         min_fd  = connect_loopback(port);
+			const char *min_req = "GET /scope/api/live?client=cmin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+			assert(::send(min_fd, min_req, std::strlen(min_req), 0) > 0);
+			std::string min_buf;
+			for (int i = 0; i < 100; ++i) {
+				char    tmp[1024];
+				ssize_t n = ::recv(min_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+				if (n > 0) {
+					min_buf.append(tmp, static_cast<size_t>(n));
+					if (min_buf.find("\r\n\r\n") != std::string::npos)
+						break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			const std::string cbody = R"({"model":"synth-dense","max_tokens":3,"temperature":0,"messages":[{"role":"user","content":"ab"}]})";
+			std::string creq = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+			                   "Content-Type: application/json\r\nX-Scope-Trace: on\r\n"
+			                   "X-Scope-Trace-Client: cmin\r\nContent-Length: " +
+			                   std::to_string(cbody.size()) + "\r\nConnection: close\r\n\r\n" + cbody;
+			std::string cresp = http_request(port, creq);
+			assert(cresp.find("HTTP/1.1 200 OK") == 0u);
+			std::string raw_min = recv_sse_until(min_fd, "\"type\":\"end\"", min_buf, 5000);
+			auto        mevs    = parse_sse_events(raw_min);
+			bool        saw_top1_without_lens10 = false;
+			for (auto &ev : mevs) {
+				if (ev["type"].as_string() == "token") {
+					assert(ev.find("lens") != nullptr && ev["lens"].is_array());
+					assert(ev.find("lens_by") != nullptr && ev["lens_by"].as_string() == "logit");
+					assert(ev.find("lens10") == nullptr);
+					saw_top1_without_lens10 = true;
+				}
+			}
+			assert(saw_top1_without_lens10);
+			::close(min_fd);
+		}
+
 		/* Dense trace routing -> empty payload, missing trace -> 404 */
 		{
 			JsonValue rj;
@@ -775,12 +821,40 @@ static void test_wave2_dense_and_moe()
 			alt.top_k         = ink2_synth::kTopK;
 			assert(seed.upsert_model(alt) == 0);
 
+			/* Same-shape model with zero data (must be excluded from link candidates). */
+			ScopeModelRecord empty_alt = alt;
+			empty_alt.model_id         = "moe-empty";
+			empty_alt.checkpoint_id    = "ckpt-empty";
+			assert(seed.upsert_model(empty_alt) == 0);
+
+			/* Clean same-shape unlinked model to test successful link + auto-activation. */
+			ScopeModelRecord fresh_alt = alt;
+			fresh_alt.model_id         = "moe-fresh";
+			fresh_alt.checkpoint_id    = "ckpt-fresh";
+			assert(seed.upsert_model(fresh_alt) == 0);
+
 			ScopeModelRecord mis = alt;
 			mis.model_id         = "llama-mismatch";
 			mis.checkpoint_id    = "ckpt-mismatch";
 			mis.n_layers         = 32u;
 			mis.d_model          = 4096u;
 			assert(seed.upsert_model(mis) == 0);
+
+			/* Seed a valid J-lens on ckpt-alt and a trace tally on moe-alt to test non-served decode guard. */
+			write_synth_jlens_dir(moe_dir / "checkpoints" / "ckpt-alt" / "lenses" / "jlens-alt",
+			                      kDepth, kDim, 0.91f, false);
+			ScopeTraceWrite alt_tw;
+			alt_tw.trace_id      = "alt-trace-1";
+			alt_tw.rid           = "alt-rid-1";
+			alt_tw.model_id      = "moe-alt";
+			alt_tw.checkpoint_id = "ckpt-alt";
+			alt_tw.prompt_tokens = {1};
+			alt_tw.reply_tokens.assign(20u, 7);
+			alt_tw.n_moe_layers = kDepth;
+			alt_tw.expert_k     = ink2_synth::kTopK;
+			alt_tw.routing_ids.assign(20u * kDepth * ink2_synth::kTopK, 0u);
+			alt_tw.routing_shares.assign(20u * kDepth * ink2_synth::kTopK, 200u);
+			assert(seed.write_trace_sync(alt_tw) == 0);
 
 			const fs::path lenses_root = moe_dir / "checkpoints" / "synth-moe" / "lenses";
 			write_synth_jlens_dir(lenses_root / "jlens-v1", kDepth, kDim, 0.88f, false);
@@ -827,14 +901,20 @@ static void test_wave2_dense_and_moe()
 			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-v1"})", u200) == 200);
 			assert(u200["lens"].as_string() == "jlens-v1");
 			assert(u200["was"].as_string() == "logit");
-			assert(u200["live"].as_bool() == true);
+			assert(u200["live"].is_string() && u200["live"].as_string() == "jlens-v1");
 
 			JsonValue uauto;
 			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens"})", uauto) == 200);
 			assert(uauto["lens"].as_string() == "jlens-v1");
 			assert(uauto["was"].as_string() == "jlens-v1");
-			assert(uauto["live"].as_bool() == true);
+			assert(uauto["live"].is_string() && uauto["live"].as_string() == "jlens-v1");
 
+			/* Non-served model returns live: null */
+			JsonValue unon;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use",
+			                      R"({"model":"moe-alt","name":"jlens-alt"})", unon) == 200);
+			assert(unon["lens"].as_string() == "jlens-alt");
+			assert(unon["live"].is_null());
 			JsonValue lj2;
 			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj2) == 200);
 			assert(lj2["installed"].as_bool() == true);
@@ -1015,38 +1095,63 @@ static void test_wave2_dense_and_moe()
 			assert(ed["overlaps"].is_array());
 		}
 
-		/* 6. Model linking + 400/404/409 + persistence across restart */
+		/* 6. Non-served ?model= experts query must NOT decode with served model's tokenizer */
+		{
+			JsonValue alt_ed;
+			assert(http_json_call(port, "GET", "/scope/api/experts/expert?layer=0&e=0&model=moe-alt", "", alt_ed) == 200);
+			assert(alt_ed["top"].is_array() && !alt_ed["top"].as_array().empty());
+			assert(alt_ed["top"].as_array()[0].as_array()[0].as_string() == "#7");
+		}
+
+		/* 7. Model linking: boolean own, zero-data exclusion, 409 on own-data, link + auto-activate J-lens, persistence */
 		{
 			JsonValue gl;
 			assert(http_json_call(port, "GET", "/scope/api/model/link", "", gl) == 200);
 			assert(gl["linked"].as_bool() == false);
+			assert(gl["own"].is_bool() && gl["own"].as_bool() == true);
 			assert(gl["shape"]["n_layers"].as_int() == static_cast<int64_t>(kDepth));
 			assert(gl["shape"]["width"].as_int() == static_cast<int64_t>(kDim));
+			/* Only moe-alt has data; moe-empty and moe-fresh have 0 data and must be excluded. */
 			assert(gl["candidates"].is_array() && gl["candidates"].as_array().size() == 1u);
 			assert(gl["candidates"].as_array()[0]["name"].as_string() == "moe-alt");
+			assert(gl["candidates"].as_array()[0]["lenses"].as_int() == 1);
+
+			/* Linking a model that already has own data returns 409 Conflict. */
+			JsonValue own_conflict;
+			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":"moe-alt"})", own_conflict) == 409);
 
 			JsonValue bad_shape;
-			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":"llama-mismatch"})", bad_shape) == 400);
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"llama-mismatch"})", bad_shape) == 400);
 			JsonValue missing;
-			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":"no-ckpt"})", missing) == 404);
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"no-ckpt"})", missing) == 404);
+
+			JsonValue gl_fresh;
+			assert(http_json_call(port, "GET", "/scope/api/model/link?model=moe-fresh", "", gl_fresh) == 200);
+			assert(gl_fresh["own"].is_bool() && gl_fresh["own"].as_bool() == false);
+			assert(gl_fresh["candidates"].is_array() && gl_fresh["candidates"].as_array().size() == 2u);
 
 			JsonValue ok;
-			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":"moe-alt"})", ok) == 200);
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"moe-alt"})", ok) == 200);
 			assert(ok["checkpoint"].as_string() == "ckpt-alt");
-			assert(!ok["note"].as_string().empty());
+			assert(ok["lenses"].as_int() == 1);
+			assert(ok.find("note") == nullptr);
 
 			JsonValue conflict;
-			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":"moe-alt"})", conflict) == 409);
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"moe-alt"})", conflict) == 409);
 
 			JsonValue unlinked;
-			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":""})", unlinked) == 200);
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":""})", unlinked) == 200);
 
 			/* Switch to step 2 + jlens-v1 before stop to verify persistence on restart */
 			JsonValue s2, jv1;
 			assert(http_json_call(port, "POST", "/scope/api/lens/layers", R"({"step":2})", s2) == 200);
 			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-v1"})", jv1) == 200);
 		}
-
 		srv.stop();
 
 		/* Restart on same scope_dir and verify persisted step & active J-lens restored */
@@ -1062,6 +1167,31 @@ static void test_wave2_dense_and_moe()
 			assert(lj["installed"].as_bool() == true);
 		}
 		srv2.stop();
+
+		/* Serve clean alias moe-fresh (no own lenses), link to moe-alt, verify J-lens auto-activates live */
+		ServerOptions opts3 = opts;
+		opts3.model_alias   = "moe-fresh";
+		CinderServer srv3;
+		assert(srv3.start(opts3, &err) == 0);
+		assert(srv3.wait_ready(15000u, &err) == 0);
+		port = srv3.bound_port();
+		{
+			JsonValue lj_pre, link_ok, lj_post;
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj_pre) == 200);
+			assert(lj_pre["installed"].as_bool() == false);
+			assert(lj_pre["candidates"].is_array() && lj_pre["candidates"].as_array().empty());
+
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"checkpoint":"moe-alt"})", link_ok) == 200);
+			assert(link_ok["checkpoint"].as_string() == "ckpt-alt");
+			assert(link_ok["lenses"].as_int() == 1);
+			assert(link_ok.find("note") == nullptr);
+
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj_post) == 200);
+			assert(lj_post["installed"].as_bool() == true);
+			assert(lj_post["layers"].as_int() == static_cast<int64_t>(kDepth));
+		}
+		srv3.stop();
 	}
 
 	fs::remove_all(root, ec);

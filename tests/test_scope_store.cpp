@@ -544,6 +544,9 @@ void test_delete_trace_and_checkpoint_artifacts()
 
 	ScopeTraceRecord rec;
 	CHECK(store.get_trace("tr-del-1", rec) == 0, "get_trace before delete failed");
+	CHECK(rec.prompt_count == 1u, "get_trace prompt_count mismatch");
+	auto listed = store.list_traces("base-m", 10u);
+	CHECK(listed.size() == 1u && listed[0].prompt_count == 1u, "list_traces prompt_count mismatch");
 	const fs::path slab_path = dir.path() / rec.routing_file;
 	CHECK(fs::exists(slab_path), "routing slab must exist before delete");
 	CHECK(store.delete_trace("tr-del-1", &err) == 0, "delete_trace failed: " + err);

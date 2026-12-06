@@ -1326,6 +1326,7 @@ int ScopeStore::get_trace(const std::string &trace_id_or_rid, ScopeTraceRecord &
 	out.routing_file  = col_text(st.get(), 13);
 	out.n_moe_layers  = col_u32_clamped(st.get(), 14);
 	out.expert_k      = col_u32_clamped(st.get(), 15);
+	out.prompt_count  = static_cast<uint32_t>(out.prompt_tokens.size());
 	out.lens_step     = sqlite3_column_int(st.get(), 16);
 	out.decode_tps    = sqlite3_column_double(st.get(), 17);
 	return 0;
@@ -1342,11 +1343,13 @@ std::vector<ScopeTraceRecord> ScopeStore::list_traces(const std::string &model_i
 	const char *sql = model_id.empty()
 				  ? "SELECT trace_id, rid, client_id, model_id, checkpoint_id, created_at, "
 				    "reply_count, capped_at, steer_label, edit_of, edit_at, routing_file, "
-				    "n_moe_layers, expert_k, lens_step, decode_tps "
+				    "n_moe_layers, expert_k, lens_step, decode_tps, "
+				    "COALESCE(LENGTH(prompt_tokens), 0) / 4 "
 				    "FROM traces ORDER BY created_at DESC LIMIT ?1;"
 				  : "SELECT trace_id, rid, client_id, model_id, checkpoint_id, created_at, "
 				    "reply_count, capped_at, steer_label, edit_of, edit_at, routing_file, "
-				    "n_moe_layers, expert_k, lens_step, decode_tps "
+				    "n_moe_layers, expert_k, lens_step, decode_tps, "
+				    "COALESCE(LENGTH(prompt_tokens), 0) / 4 "
 				    "FROM traces WHERE model_id=?1 ORDER BY created_at DESC LIMIT ?2;";
 	if (st.prepare(db_, sql) != 0)
 		return out;
@@ -1374,6 +1377,7 @@ std::vector<ScopeTraceRecord> ScopeStore::list_traces(const std::string &model_i
 		r.expert_k      = col_u32_clamped(st.get(), 13);
 		r.lens_step     = sqlite3_column_int(st.get(), 14);
 		r.decode_tps    = sqlite3_column_double(st.get(), 15);
+		r.prompt_count  = col_u32_clamped(st.get(), 16);
 		out.push_back(std::move(r));
 	}
 	return out;
@@ -1423,10 +1427,15 @@ int ScopeStore::delete_trace(const std::string &trace_id_or_rid, std::string *er
 	}
 
 	if (!root.empty() && !routing_file.empty() && is_safe_routing_rel(routing_file)) {
-		const fs::path full_path = fs::path(root) / routing_file;
+		const fs::path traces_dir = fs::path(root) / "traces";
+		const fs::path full_path  = fs::path(root) / routing_file;
 		std::error_code ec;
-		if (!fs::is_symlink(full_path, ec))
-			(void)fs::remove(full_path, ec);
+		const bool dir_sym = fs::is_symlink(traces_dir, ec);
+		if (!ec && !dir_sym) {
+			const bool file_sym = fs::is_symlink(full_path, ec);
+			if (!ec && !file_sym)
+				(void)fs::remove(full_path, ec);
+		}
 	}
 	return 0;
 }

@@ -550,39 +550,74 @@ void ScopeServer::unbind_and_flush()
 	}
 }
 
-void ScopeServer::reload_active_jlens_locked(const std::string &target_model)
+void ScopeServer::reload_active_jlens(const std::string &target_model,
+                                      bool               activate_best_if_logit,
+                                      std::string       *warning_out)
 {
 	BoundSnapshot snap = snapshot_bound();
 	if (!snap.engine || !snap.store || target_model != snap.model_name)
 		return;
-	if (snap.active_lens_name.empty() || snap.active_lens_name == "logit") {
+
+	const bool wants_best = activate_best_if_logit &&
+	                        (snap.active_lens_name.empty() || snap.active_lens_name == "logit");
+	if ((snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
 		snap.engine->set_active_jlens(nullptr);
 		return;
 	}
 
 	std::shared_ptr<LoadedJlens> loaded;
 	std::string                  chosen = "logit";
+	std::string                  warn;
 	if (snap.n_layers > 0u && snap.d_model > 0u) {
 		const auto cands = snap.store->list_lenses(target_model, snap.n_layers, snap.d_model);
-		for (const auto &cand : cands) {
-			const std::string base = fs::path(cand.dir).filename().string();
-			if (cand.name != snap.active_lens_name && base != snap.active_lens_name)
-				continue;
-			auto jl = std::make_shared<LoadedJlens>();
-			if (jl->load_from_dir(cand.dir, snap.n_layers, snap.d_model) == 0) {
-				chosen = jl->name.empty() ? cand.name : jl->name;
-				loaded = std::move(jl);
+		if (wants_best) {
+			if (!cands.empty()) {
+				auto        jl = std::make_shared<LoadedJlens>();
+				std::string jerr;
+				if (jl->load_from_dir(cands.front().dir, snap.n_layers, snap.d_model, &jerr) == 0) {
+					chosen = jl->name.empty() ? cands.front().name : jl->name;
+					loaded = std::move(jl);
+				} else {
+					warn = "failed to load J-lens " + cands.front().name +
+					       (jerr.empty() ? "" : (": " + jerr));
+				}
+			}
+		} else {
+			bool found = false;
+			for (const auto &cand : cands) {
+				const std::string base = fs::path(cand.dir).filename().string();
+				if (cand.name != snap.active_lens_name && base != snap.active_lens_name)
+					continue;
+				found = true;
+				auto        jl = std::make_shared<LoadedJlens>();
+				std::string jerr;
+				if (jl->load_from_dir(cand.dir, snap.n_layers, snap.d_model, &jerr) == 0) {
+					chosen = jl->name.empty() ? cand.name : jl->name;
+					loaded = std::move(jl);
+				} else {
+					warn = "failed to reload J-lens " + snap.active_lens_name +
+					       (jerr.empty() ? "" : (": " + jerr));
+				}
 				break;
 			}
+			if (!found)
+				warn = "previous J-lens '" + snap.active_lens_name + "' not found; switched to logit";
 		}
 	}
 
 	snap.engine->set_active_jlens(loaded);
+	int32_t cur_step = snap.active_lens_step;
 	{
 		std::lock_guard<std::mutex> lk(state_mu_);
-		if (engine_ == snap.engine && model_name_ == target_model)
+		if (engine_ == snap.engine && model_name_ == target_model) {
 			active_lens_name_ = chosen;
+			cur_step          = active_lens_step_;
+		}
 	}
+	if (chosen != snap.active_lens_name)
+		(void)snap.store->set_active_lens(target_model, chosen, cur_step);
+	if (warning_out && !warn.empty())
+		*warning_out = std::move(warn);
 }
 
 void ScopeServer::handle_http(int                        fd,
@@ -653,7 +688,7 @@ void ScopeServer::handle_http(int                        fd,
 		return;
 	}
 
-	const BoundSnapshot bound = snapshot_bound();
+	BoundSnapshot bound = snapshot_bound();
 	auto resolve_model = [&](const std::string &req_model, std::string &target_out, ScopeModelRecord &mrec_out) -> bool {
 		target_out = req_model.empty() ? (!bound.model_name.empty() ? bound.model_name : snap.model_name) : req_model;
 		if (target_out.empty()) {
@@ -714,7 +749,7 @@ void ScopeServer::handle_http(int                        fd,
 			entry["logit"]   = JsonValue(false);
 			cand_arr.push_back(std::move(entry));
 		}
-		{
+		if (!cands.empty()) {
 			JsonValue logit_entry    = JsonValue::make_object();
 			logit_entry["name"]      = JsonValue(std::string("logit"));
 			logit_entry["in_use"]    = JsonValue(active_lens == "logit");
@@ -783,6 +818,16 @@ void ScopeServer::handle_http(int                        fd,
 				req_model = params.at("model");
 		}
 
+		std::unique_lock<std::mutex> op_lk(config_op_mu_, std::defer_lock);
+		if (is_post) {
+			op_lk.lock();
+			bound = snapshot_bound();
+			if (!bound.store || !bound.store->is_open()) {
+				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				return;
+			}
+		}
+
 		std::string      target_model;
 		ScopeModelRecord mrec;
 		if (!resolve_model(req_model, target_model, mrec))
@@ -814,6 +859,7 @@ void ScopeServer::handle_http(int                        fd,
 					active_lens_step_ = requested_step;
 			}
 			at_step = requested_step;
+			op_lk.unlock();
 		} else {
 			at_step = is_served ? bound.active_lens_step : mrec.active_lens_step;
 			if (steps.empty())
@@ -911,6 +957,13 @@ void ScopeServer::handle_http(int                        fd,
 		}
 		const std::string lens_req = nv->as_string();
 
+		std::lock_guard<std::mutex> op_lk(config_op_mu_);
+		bound = snapshot_bound();
+		if (!bound.store || !bound.store->is_open()) {
+			send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+			return;
+		}
+
 		std::string      target_model;
 		ScopeModelRecord mrec;
 		if (!resolve_model(req_model, target_model, mrec))
@@ -994,7 +1047,7 @@ void ScopeServer::handle_http(int                        fd,
 		root["model"]  = JsonValue(target_model);
 		root["lens"]   = JsonValue(chosen_name);
 		root["was"]    = JsonValue(was_lens);
-		root["live"]   = JsonValue(is_served);
+		root["live"]   = is_served ? JsonValue(chosen_name) : JsonValue(nullptr);
 		send_json_response(fd, 200, "OK", json_stringify(root));
 		return;
 	}
@@ -1164,7 +1217,9 @@ void ScopeServer::handle_http(int                        fd,
 		}
 
 		std::function<std::string(int32_t)> decode_fn;
-		if (bound.engine) {
+		if (bound.engine &&
+		    bound.store->resolve_canonical_checkpoint(target_model) ==
+		        bound.store->resolve_canonical_checkpoint(bound.model_name)) {
 			DualGpuEngine *eng = bound.engine;
 			decode_fn          = [eng](int32_t tid) { return eng->tokenizer().decode_token(tid); };
 		}
@@ -1233,7 +1288,9 @@ void ScopeServer::handle_http(int                        fd,
 		}
 
 		std::function<std::string(int32_t)> decode_fn;
-		if (bound.engine) {
+		if (bound.engine &&
+		    bound.store->resolve_canonical_checkpoint(target_model) ==
+		        bound.store->resolve_canonical_checkpoint(bound.model_name)) {
 			DualGpuEngine *eng = bound.engine;
 			decode_fn          = [eng](int32_t tid) { return eng->tokenizer().decode_token(tid); };
 		}
@@ -1290,24 +1347,50 @@ void ScopeServer::handle_http(int                        fd,
 			if (!resolve_model(req_model, target_model, self))
 				return;
 
-			const std::string own        = self.checkpoint_id.empty() ? self.model_id : self.checkpoint_id;
+			const std::string own_ckpt   = self.checkpoint_id.empty() ? self.model_id : self.checkpoint_id;
 			const bool        linked     = !self.linked_to.empty();
-			const std::string checkpoint = linked ? self.linked_to : own;
+			const std::string checkpoint = linked ? self.linked_to : own_ckpt;
+			const uint32_t    self_concepts = bound.store->count_concepts(target_model);
+			const uint32_t    self_lenses   = static_cast<uint32_t>(
+			    bound.store->list_lenses(target_model, self.n_layers, self.d_model).size());
+			const bool has_own = !linked && (self_concepts > 0u || self_lenses > 0u);
 
-			JsonValue shape     = JsonValue::make_object();
-			shape["n_layers"]   = JsonValue(static_cast<int64_t>(self.n_layers));
-			shape["width"]      = JsonValue(static_cast<int64_t>(self.d_model));
+			JsonValue shape   = JsonValue::make_object();
+			shape["n_layers"] = JsonValue(static_cast<int64_t>(self.n_layers));
+			shape["width"]    = JsonValue(static_cast<int64_t>(self.d_model));
 
-			const auto cands    = bound.store->list_link_candidates(target_model);
-			JsonValue  cand_arr = JsonValue::make_array();
-			for (const auto &c : cands) {
+			struct LinkCandRow {
+				std::string name;
+				uint32_t    concepts = 0u;
+				uint32_t    lenses   = 0u;
+			};
+			std::vector<LinkCandRow> filtered;
+			for (const auto &c : bound.store->list_link_candidates(target_model)) {
+				if (!c.linked_to.empty())
+					continue;
 				const uint32_t n_concepts = bound.store->count_concepts(c.model_id);
-				const uint32_t n_lenses = static_cast<uint32_t>(
+				const uint32_t n_lenses   = static_cast<uint32_t>(
 				    bound.store->list_lenses(c.model_id, c.n_layers, c.d_model).size());
+				if (n_concepts == 0u && n_lenses == 0u)
+					continue;
+				filtered.push_back(LinkCandRow{c.model_id, n_concepts, n_lenses});
+			}
+			std::sort(filtered.begin(), filtered.end(), [](const LinkCandRow &a, const LinkCandRow &b) {
+				const uint32_t ta = a.concepts + a.lenses;
+				const uint32_t tb = b.concepts + b.lenses;
+				if (ta != tb)
+					return ta > tb;
+				if (a.concepts != b.concepts)
+					return a.concepts > b.concepts;
+				return a.name < b.name;
+			});
+
+			JsonValue cand_arr = JsonValue::make_array();
+			for (const auto &c : filtered) {
 				JsonValue item   = JsonValue::make_object();
-				item["name"]     = JsonValue(c.model_id);
-				item["concepts"] = JsonValue(static_cast<int64_t>(n_concepts));
-				item["lenses"]   = JsonValue(static_cast<int64_t>(n_lenses));
+				item["name"]     = JsonValue(c.name);
+				item["concepts"] = JsonValue(static_cast<int64_t>(c.concepts));
+				item["lenses"]   = JsonValue(static_cast<int64_t>(c.lenses));
 				cand_arr.push_back(std::move(item));
 			}
 
@@ -1315,7 +1398,7 @@ void ScopeServer::handle_http(int                        fd,
 			root["model"]      = JsonValue(target_model);
 			root["linked"]     = JsonValue(linked);
 			root["checkpoint"] = JsonValue(checkpoint);
-			root["own"]        = JsonValue(own);
+			root["own"]        = JsonValue(has_own);
 			root["shape"]      = std::move(shape);
 			root["candidates"] = std::move(cand_arr);
 			send_json_response(fd, 200, "OK", json_stringify(root));
@@ -1343,17 +1426,36 @@ void ScopeServer::handle_http(int                        fd,
 			}
 			const std::string target_ckpt = cv->as_string();
 
+			std::lock_guard<std::mutex> op_lk(config_op_mu_);
+			bound = snapshot_bound();
+			if (!bound.store || !bound.store->is_open()) {
+				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				return;
+			}
+
 			std::string      target_model;
 			ScopeModelRecord self;
 			if (!resolve_model(req_model, target_model, self))
 				return;
 
-			if (!target_ckpt.empty() && !self.linked_to.empty()) {
-				send_json_response(fd,
-				                   409,
-				                   "Conflict",
-				                   make_detail_json("model is already linked to " + self.linked_to));
-				return;
+			if (!target_ckpt.empty()) {
+				if (!self.linked_to.empty()) {
+					send_json_response(fd,
+					                   409,
+					                   "Conflict",
+					                   make_detail_json("model is already linked to " + self.linked_to));
+					return;
+				}
+				const uint32_t self_concepts = bound.store->count_concepts(target_model);
+				const uint32_t self_lenses   = static_cast<uint32_t>(
+				    bound.store->list_lenses(target_model, self.n_layers, self.d_model).size());
+				if (self_concepts > 0u || self_lenses > 0u) {
+					send_json_response(fd,
+					                   409,
+					                   "Conflict",
+					                   make_detail_json("model already has its own concepts or lenses"));
+					return;
+				}
 			}
 
 			std::string link_err;
@@ -1371,25 +1473,24 @@ void ScopeServer::handle_http(int                        fd,
 				return;
 			}
 
-			reload_active_jlens_locked(target_model);
+			std::string reload_note;
+			reload_active_jlens(target_model, /*activate_best_if_logit=*/!target_ckpt.empty(), &reload_note);
 
 			ScopeModelRecord updated;
 			(void)bound.store->get_model(target_model, updated);
-			const std::string own = updated.checkpoint_id.empty() ? target_model : updated.checkpoint_id;
-			const std::string canon = updated.linked_to.empty() ? own : updated.linked_to;
+			const std::string own_ckpt   = updated.checkpoint_id.empty() ? target_model : updated.checkpoint_id;
+			const std::string canon      = updated.linked_to.empty() ? own_ckpt : updated.linked_to;
 			const uint32_t    n_concepts = bound.store->count_concepts(target_model);
-			const uint32_t    n_lenses = static_cast<uint32_t>(
+			const uint32_t    n_lenses   = static_cast<uint32_t>(
 			    bound.store->list_lenses(target_model, updated.n_layers, updated.d_model).size());
-			const std::string note = target_ckpt.empty()
-			                             ? ("unlinked " + target_model)
-			                             : ("linked " + target_model + " to " + canon);
 
 			JsonValue root     = JsonValue::make_object();
 			root["model"]      = JsonValue(target_model);
 			root["checkpoint"] = JsonValue(canon);
 			root["concepts"]   = JsonValue(static_cast<int64_t>(n_concepts));
 			root["lenses"]     = JsonValue(static_cast<int64_t>(n_lenses));
-			root["note"]       = JsonValue(note);
+			if (!reload_note.empty())
+				root["note"] = JsonValue(reload_note);
 			send_json_response(fd, 200, "OK", json_stringify(root));
 			return;
 		}
@@ -1439,8 +1540,7 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 
 	int32_t captured_lens_step = -1;
 	if (bound.active_lens_step >= 0 &&
-	    static_cast<size_t>(bound.active_lens_step) < bound.lens_steps.size() &&
-	    (sub_flags & kScopeCaptureLens) != 0u) {
+	    static_cast<size_t>(bound.active_lens_step) < bound.lens_steps.size()) {
 		plan->flags |= kScopeCaptureLens;
 		plan->lens_layers  = bound.lens_steps[static_cast<size_t>(bound.active_lens_step)].layers;
 		captured_lens_step = bound.active_lens_step;
