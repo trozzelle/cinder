@@ -1777,6 +1777,58 @@ static void test_concurrent_close_and_map_stress(void)
 	fake_pool_destroy(&pool);
 }
 
+static void test_power_wire_contracts(void)
+{
+	CHECK(CINDER_OP_POWER_GET == 0x11 && CINDER_OP_POWER_SET == 0x12, "power opcodes");
+	CHECK(sizeof(struct cinder_power_range_u32) == 12, "range size");
+	CHECK(sizeof(struct cinder_power_fan_curve_point) == 4, "curve point size");
+	CHECK(sizeof(struct cinder_power_state_resp) == 440, "state resp size");
+	CHECK(sizeof(struct cinder_power_set_req) == 80, "set req size");
+	CHECK(sizeof(struct cinder_telemetry_resp) == 376, "telemetry size");
+
+	const uint32_t caps[] = {
+		CINDER_POWER_CAP_POWER_LIMIT, CINDER_POWER_CAP_POWER_NOW, CINDER_POWER_CAP_FAN_RPM,
+		CINDER_POWER_CAP_FAN_PWM, CINDER_POWER_CAP_OVERDRIVE, CINDER_POWER_CAP_ACOUSTIC_LIMIT,
+		CINDER_POWER_CAP_ACOUSTIC_TARGET, CINDER_POWER_CAP_FAN_TARGET_TEMP,
+		CINDER_POWER_CAP_FAN_MIN_PWM, CINDER_POWER_CAP_ZERO_RPM, CINDER_POWER_CAP_FAN_CURVE };
+	uint32_t acc = 0;
+	for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+		CHECK(caps[i] == (1u << i) && !(acc & caps[i]), "cap bit %zu", i);
+		acc |= caps[i];
+	}
+	CHECK(acc == 0x7FFu, "caps complete");
+
+	const uint32_t fields[] = {
+		CINDER_POWER_FIELD_POWER_LIMIT, CINDER_POWER_FIELD_ACOUSTIC_LIMIT,
+		CINDER_POWER_FIELD_ACOUSTIC_TARGET, CINDER_POWER_FIELD_FAN_TARGET_TEMP,
+		CINDER_POWER_FIELD_FAN_MIN_PWM, CINDER_POWER_FIELD_ZERO_RPM, CINDER_POWER_FIELD_FAN_CURVE };
+	acc = 0;
+	for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+		CHECK(fields[i] == (1u << i) && !(acc & fields[i]), "field bit %zu", i);
+		acc |= fields[i];
+	}
+	CHECK(acc == CINDER_POWER_FIELD_ALL && acc == 0x7Fu, "fields complete");
+	CHECK(CINDER_POWER_FIELD_ALL_FAN == (CINDER_POWER_FIELD_ALL & ~CINDER_POWER_FIELD_POWER_LIMIT),
+	      "ALL_FAN excludes power limit");
+
+	CHECK((CINDER_POWER_SRC_BOOT_DEFAULT | CINDER_POWER_SRC_SAVED_CONFIG |
+	       CINDER_POWER_SRC_CLI_OVERRIDE | CINDER_POWER_SRC_LIVE_RPC) == 0xFu &&
+	      CINDER_POWER_SRC_BOOT_DEFAULT == 1u && CINDER_POWER_SRC_LIVE_RPC == 8u, "src bits");
+	CHECK((CINDER_POWER_SET_FLAG_PERSIST & CINDER_POWER_SET_FLAG_ALLOW_OVER_DEFAULT) == 0, "set flags");
+	CHECK(CINDER_POWER_MAX_FAN_CURVE_POINTS == 5u, "max curve points");
+
+	struct cinder_telemetry_resp t;
+	memset(&t, 0, sizeof(t));
+	t.sensor_valid_mask = CINDER_SENSOR_POWER_CAP_VALID | CINDER_SENSOR_FAN_VALID;
+	t.power_cap_w = 230;
+	t.power_cap_default_w = 300;
+	t.fan_rpm = 1650;
+	t.fan_pwm_pct = 42;
+	CHECK(t.power_cap_w == 230 && t.power_cap_default_w == 300, "power cap fields");
+	CHECK(t.fan_rpm == 1650 && t.fan_pwm_pct == 42, "fan fields");
+	CHECK(t.sensor_valid_mask == ((1u << 7) | (1u << 8)), "sensor valid bits");
+}
+
 int main(void)
 {
 	test_errno_and_strerror();
@@ -1790,9 +1842,10 @@ int main(void)
 	test_async_protocol_errors();
 	test_split_header_and_helpers();
 	test_concurrent_close_and_map_stress();
+	test_power_wire_contracts();
 
 	if (g_failures == 0) {
-		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (11/11 suites)\n");
+		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (12/12 suites)\n");
 		return 0;
 	}
 	fprintf(stderr, "CINDER WIRE v2 TESTS FAILED (%d failures)\n", g_failures);
