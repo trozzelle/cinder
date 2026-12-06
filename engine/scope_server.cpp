@@ -185,6 +185,100 @@ bool parse_trace_routing_id(const std::string &path, std::string &raw_id_out)
 	return true;
 }
 
+bool match_job_action_path(const std::string &path,
+                           std::string_view   suffix,
+                           std::string       &job_id_out,
+                           bool              &bad_id_out)
+{
+	static constexpr std::string_view kPrefix = "/scope/api/jobs/";
+	bad_id_out                                = false;
+	if (path.size() < kPrefix.size() + suffix.size())
+		return false;
+	if (path.compare(0u, kPrefix.size(), kPrefix) != 0)
+		return false;
+	if (path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0)
+		return false;
+	std::string_view mid(path.data() + kPrefix.size(), path.size() - kPrefix.size() - suffix.size());
+	if (mid.empty() || mid.find('/') != std::string_view::npos) {
+		bad_id_out = true;
+		return true;
+	}
+	std::string decoded = url_decode(mid, false);
+	if (decoded.empty() || decoded == "." || decoded == ".." ||
+	    decoded.find('/') != std::string::npos || decoded.find('\0') != std::string::npos) {
+		bad_id_out = true;
+		return true;
+	}
+	job_id_out = std::move(decoded);
+	return true;
+}
+
+void send_job_errno(int fd, int rc, const std::string &err, const char *fallback)
+{
+	const std::string msg = err.empty() ? std::string(fallback ? fallback : "scope job error") : err;
+	if (rc == -EINVAL)
+		send_json_response(fd, 400, "Bad Request", make_detail_json(msg));
+	else if (rc == -ENOENT)
+		send_json_response(fd, 404, "Not Found", make_detail_json(msg));
+	else if (rc == -EEXIST)
+		send_json_response(fd, 409, "Conflict", make_detail_json(msg));
+	else if (rc == -ENODEV)
+		send_json_response(fd, 503, "Service Unavailable", make_detail_json(msg));
+	else
+		send_json_response(fd, 500, "Internal Server Error", make_detail_json(msg));
+}
+
+bool parse_opt_string_field(const JsonValue &obj, const char *key, std::string &out, std::string &err_out)
+{
+	const JsonValue *v = obj.find(key);
+	if (!v || v->is_null())
+		return true;
+	if (!v->is_string()) {
+		err_out = std::string("'") + key + "' must be a string";
+		return false;
+	}
+	out = v->as_string();
+	return true;
+}
+
+bool parse_opt_u32_field(const JsonValue &obj, const char *key, bool positive_only, uint32_t &out, std::string &err_out)
+{
+	const JsonValue *v = obj.find(key);
+	if (!v || v->is_null())
+		return true;
+	if (!v->is_int()) {
+		err_out = std::string("'") + key + "' must be an integer";
+		return false;
+	}
+	const int64_t val = v->as_int();
+	const int64_t min_val = positive_only ? 1 : 0;
+	if (val < min_val || val > 0xFFFFFFFFll) {
+		err_out = std::string("'") + key + (positive_only ? "' must be a positive 32-bit integer"
+								 : "' must be a non-negative 32-bit integer");
+		return false;
+	}
+	out = static_cast<uint32_t>(val);
+	return true;
+}
+
+bool parse_opt_origin_field(const JsonValue &obj, std::string &out, std::string &err_out)
+{
+	const JsonValue *v = obj.find("origin");
+	if (!v || v->is_null())
+		return true;
+	if (!v->is_string()) {
+		err_out = "'origin' must be a string";
+		return false;
+	}
+	const std::string &s = v->as_string();
+	if (s != "pi" && s != "cli") {
+		err_out = "'origin' must be \"pi\" or \"cli\"";
+		return false;
+	}
+	out = s;
+	return true;
+}
+
 bool is_safe_lens_name(const std::string &name)
 {
 	if (name.empty() || name == "." || name == "..")
@@ -446,20 +540,26 @@ void ScopeServer::set_trace_cap_tokens(uint32_t cap)
 	trace_cap_tokens_.store(cap > 0u ? cap : 1u, std::memory_order_relaxed);
 }
 
-int ScopeServer::bind_engine(DualGpuEngine     *engine,
-                             const std::string &model_name,
-                             const std::string &scope_dir,
-                             std::string       *err,
-                             ExclusiveRunner    exclusive_runner)
+int ScopeServer::bind_engine(DualGpuEngine       *engine,
+                             const std::string   &model_name,
+                             const std::string   &scope_dir,
+                             std::string         *err,
+                             ExclusiveRunner      exclusive_runner,
+                             ExclusiveLeaseRunner exclusive_lease_runner,
+                             InternalGenerateFn   generate_runner)
 {
 	if (!engine) {
 		if (err)
 			*err = "null engine";
 		return -EINVAL;
 	}
+	if (shutdown_requested_.load(std::memory_order_acquire)) {
+		if (err)
+			*err = "scope server shutting down";
+		return -ECANCELED;
+	}
 
 	unbind_and_flush();
-
 	const ModelConfig &cfg          = engine->config();
 	const uint32_t     n_layers     = scope_depth_count_cfg(cfg);
 	const uint32_t     d_model      = cfg.d_model;
@@ -535,8 +635,19 @@ int ScopeServer::bind_engine(DualGpuEngine     *engine,
 		engine->set_active_jlens(nullptr);
 	}
 
+	std::shared_ptr<ScopeStore> bound_store = store;
 	{
 		std::lock_guard<std::mutex> lk(state_mu_);
+		if (shutdown_requested_.load(std::memory_order_acquire)) {
+			if (err)
+				*err = "scope server shutting down";
+			engine->set_active_jlens(nullptr);
+			if (bound_store) {
+				bound_store->flush();
+				bound_store->close();
+			}
+			return -ECANCELED;
+		}
 		engine_           = engine;
 		model_name_       = model_name;
 		n_layers_         = n_layers;
@@ -554,12 +665,38 @@ int ScopeServer::bind_engine(DualGpuEngine     *engine,
 		exclusive_runner_ = std::move(exclusive_runner);
 	}
 
+	auto on_lens_updated = [this, model_name]() {
+		std::string     preferred_lens;
+		const JsonValue jobs = job_manager_.get_jobs_json();
+		if (const JsonValue *latest = jobs.find("latest"); latest && latest->is_object()) {
+			if (const JsonValue *fit = latest->find("fit"); fit && fit->is_object()) {
+				if (const JsonValue *lv = fit->find("lens"); lv && lv->is_string() && !lv->as_string().empty())
+					preferred_lens = lv->as_string();
+			}
+		}
+		std::lock_guard<std::mutex> op_lk(config_op_mu_);
+		reload_active_jlens(model_name, /*activate_best_if_logit=*/true, nullptr, preferred_lens);
+	};
+	job_manager_.bind(engine,
+			  std::move(bound_store),
+			  model_name,
+			  std::move(exclusive_lease_runner),
+			  std::move(generate_runner),
+			  std::move(on_lens_updated));
+	if (shutdown_requested_.load(std::memory_order_acquire)) {
+		unbind_and_flush();
+		if (err)
+			*err = "scope server shutting down";
+		return -ECANCELED;
+	}
+
 	return open_rc;
 }
 
 void ScopeServer::unbind_and_flush()
 {
 	cancel_all_lookups();
+	job_manager_.unbind();
 	DualGpuEngine              *old_engine = nullptr;
 	std::shared_ptr<ScopeStore> old_store;
 	{
@@ -592,15 +729,18 @@ void ScopeServer::unbind_and_flush()
 
 void ScopeServer::reload_active_jlens(const std::string &target_model,
                                       bool               activate_best_if_logit,
-                                      std::string       *warning_out)
+                                      std::string       *warning_out,
+                                      const std::string &preferred_lens)
 {
 	BoundSnapshot snap = snapshot_bound();
 	if (!snap.engine || !snap.store || target_model != snap.model_name)
 		return;
 
+	const bool has_preferred = !preferred_lens.empty();
 	const bool wants_best = activate_best_if_logit &&
 	                        (snap.active_lens_name.empty() || snap.active_lens_name == "logit");
-	if ((snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
+	if (!has_preferred &&
+	    (snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
 		snap.engine->set_active_jlens(nullptr);
 		return;
 	}
@@ -608,40 +748,65 @@ void ScopeServer::reload_active_jlens(const std::string &target_model,
 	std::shared_ptr<LoadedJlens> loaded;
 	std::string                  chosen = "logit";
 	std::string                  warn;
+	bool                         matched_preferred = false;
 	if (snap.n_layers > 0u && snap.d_model > 0u) {
 		const auto cands = snap.store->list_lenses(target_model, snap.n_layers, snap.d_model);
-		if (wants_best) {
-			if (!cands.empty()) {
-				auto        jl = std::make_shared<LoadedJlens>();
-				std::string jerr;
-				if (jl->load_from_dir(cands.front().dir, snap.n_layers, snap.d_model, &jerr) == 0) {
-					chosen = jl->name.empty() ? cands.front().name : jl->name;
-					loaded = std::move(jl);
-				} else {
-					warn = "failed to load J-lens " + cands.front().name +
-					       (jerr.empty() ? "" : (": " + jerr));
-				}
-			}
-		} else {
-			bool found = false;
+		if (has_preferred) {
 			for (const auto &cand : cands) {
 				const std::string base = fs::path(cand.dir).filename().string();
-				if (cand.name != snap.active_lens_name && base != snap.active_lens_name)
+				if (cand.name != preferred_lens && base != preferred_lens)
 					continue;
-				found = true;
+				matched_preferred = true;
 				auto        jl = std::make_shared<LoadedJlens>();
 				std::string jerr;
 				if (jl->load_from_dir(cand.dir, snap.n_layers, snap.d_model, &jerr) == 0) {
 					chosen = jl->name.empty() ? cand.name : jl->name;
 					loaded = std::move(jl);
 				} else {
-					warn = "failed to reload J-lens " + snap.active_lens_name +
+					warn = "failed to load J-lens " + preferred_lens +
 					       (jerr.empty() ? "" : (": " + jerr));
 				}
 				break;
 			}
-			if (!found)
-				warn = "previous J-lens '" + snap.active_lens_name + "' not found; switched to logit";
+		}
+		if (!matched_preferred) {
+			if ((snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
+				snap.engine->set_active_jlens(nullptr);
+				return;
+			}
+			if (wants_best) {
+				if (!cands.empty()) {
+					auto        jl = std::make_shared<LoadedJlens>();
+					std::string jerr;
+					if (jl->load_from_dir(cands.front().dir, snap.n_layers, snap.d_model, &jerr) == 0) {
+						chosen = jl->name.empty() ? cands.front().name : jl->name;
+						loaded = std::move(jl);
+					} else {
+						warn = "failed to load J-lens " + cands.front().name +
+						       (jerr.empty() ? "" : (": " + jerr));
+					}
+				}
+			} else {
+				bool found = false;
+				for (const auto &cand : cands) {
+					const std::string base = fs::path(cand.dir).filename().string();
+					if (cand.name != snap.active_lens_name && base != snap.active_lens_name)
+						continue;
+					found = true;
+					auto        jl = std::make_shared<LoadedJlens>();
+					std::string jerr;
+					if (jl->load_from_dir(cand.dir, snap.n_layers, snap.d_model, &jerr) == 0) {
+						chosen = jl->name.empty() ? cand.name : jl->name;
+						loaded = std::move(jl);
+					} else {
+						warn = "failed to reload J-lens " + snap.active_lens_name +
+						       (jerr.empty() ? "" : (": " + jerr));
+					}
+					break;
+				}
+				if (!found)
+					warn = "previous J-lens '" + snap.active_lens_name + "' not found; switched to logit";
+			}
 		}
 	}
 
@@ -673,7 +838,7 @@ void ScopeServer::handle_http(int                        fd,
 		return;
 	}
 
-	if (!snap.ready) {
+	if (!snap.ready || shutdown_requested_.load(std::memory_order_acquire)) {
 		send_json_response(fd, 503, "Service Unavailable", make_detail_json("server not ready"));
 		return;
 	}
@@ -2274,9 +2439,241 @@ void ScopeServer::handle_http(int                        fd,
 		return;
 	}
 
-	if (path == "/scope/api/jobs" || path.rfind("/scope/api/jobs/", 0u) == 0u ||
-	    path == "/scope/api/lens/learn" || path == "/scope/api/concept/learn" ||
-	    path == "/scope/api/concept/calibrate" || path.rfind("/scope/api/traces/", 0u) == 0u) {
+	if (path == "/scope/api/jobs") {
+		if (method != "GET") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		send_json_response(fd, 200, "OK", json_stringify(job_manager_.get_jobs_json()));
+		return;
+	}
+
+	{
+		std::string job_id;
+		bool        bad_id = false;
+		if (match_job_action_path(path, "/cancel", job_id, bad_id)) {
+			if (method != "POST") {
+				send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+				return;
+			}
+			if (bad_id) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid job id"));
+				return;
+			}
+			if (!bound.store || !bound.store->is_open()) {
+				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				return;
+			}
+			bool        cancelled = false;
+			std::string jerr;
+			const int   rc = job_manager_.cancel_job(job_id, cancelled, &jerr);
+			if (rc != 0) {
+				send_job_errno(fd, rc, jerr, "failed to cancel job");
+				return;
+			}
+			JsonValue resp    = JsonValue::make_object();
+			resp["ok"]        = JsonValue(true);
+			resp["job"]       = JsonValue(job_id);
+			resp["cancelled"] = JsonValue(cancelled);
+			send_json_response(fd, 200, "OK", json_stringify(resp));
+			return;
+		}
+		if (match_job_action_path(path, "/seen", job_id, bad_id)) {
+			if (method != "POST") {
+				send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+				return;
+			}
+			if (bad_id) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid job id"));
+				return;
+			}
+			if (!bound.store || !bound.store->is_open()) {
+				send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+				return;
+			}
+			std::string jerr;
+			const int   rc = job_manager_.mark_seen(job_id, &jerr);
+			if (rc != 0) {
+				send_job_errno(fd, rc, jerr, "failed to mark job seen");
+				return;
+			}
+			JsonValue resp = JsonValue::make_object();
+			resp["ok"]     = JsonValue(true);
+			resp["job"]    = JsonValue(job_id);
+			send_json_response(fd, 200, "OK", json_stringify(resp));
+			return;
+		}
+	}
+
+	if (path == "/scope/api/concept/learn") {
+		if (method == "GET") {
+			const auto        params = parse_query_params(query);
+			const std::string name   = params.count("name") ? params.at("name") : "";
+			const std::string model  = params.count("model") ? params.at("model") : "";
+			const std::string corpus = params.count("corpus") ? params.at("corpus") : "";
+			JsonValue         plan;
+			std::string       jerr;
+			const int         rc = job_manager_.plan_concept_learn(name, model, corpus, plan, &jerr);
+			if (rc != 0) {
+				send_job_errno(fd, rc, jerr, "failed to plan concept learn");
+				return;
+			}
+			send_json_response(fd, 200, "OK", json_stringify(plan));
+			return;
+		}
+		if (method == "POST") {
+			JsonValue   jbody;
+			std::string jerr;
+			if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+				return;
+			}
+			const JsonValue *nv = jbody.find("name");
+			if (!nv || !nv->is_string() || nv->as_string().empty()) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("'name' string is required"));
+				return;
+			}
+			ConceptLearnRequest req;
+			req.name = nv->as_string();
+			std::string ferr;
+			if (!parse_opt_string_field(jbody, "description", req.description, ferr) ||
+			    !parse_opt_string_field(jbody, "corpus", req.corpus_path, ferr) ||
+			    !parse_opt_string_field(jbody, "model", req.model, ferr) ||
+			    !parse_opt_origin_field(jbody, req.origin, ferr)) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json(ferr));
+				return;
+			}
+			std::string job_id;
+			const int   rc = job_manager_.start_concept_learn(req, job_id, &jerr);
+			if (rc != 0) {
+				send_job_errno(fd, rc, jerr, "failed to start concept learn");
+				return;
+			}
+			JsonValue resp = JsonValue::make_object();
+			resp["job"]    = JsonValue(job_id);
+			resp["kind"]   = JsonValue(std::string("learn"));
+			resp["name"]   = JsonValue(req.name);
+			send_json_response(fd, 202, "Accepted", json_stringify(resp));
+			return;
+		}
+		send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+		return;
+	}
+
+	if (path == "/scope/api/concept/calibrate") {
+		if (method != "POST") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		JsonValue   jbody;
+		std::string jerr;
+		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			return;
+		}
+		const JsonValue *nv = jbody.find("name");
+		if (!nv || !nv->is_string() || nv->as_string().empty()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("'name' string is required"));
+			return;
+		}
+		ConceptCalibrateRequest req;
+		req.name = nv->as_string();
+		std::string ferr;
+		if (!parse_opt_string_field(jbody, "model", req.model, ferr) ||
+		    !parse_opt_origin_field(jbody, req.origin, ferr)) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json(ferr));
+			return;
+		}
+		std::string job_id;
+		const int   rc = job_manager_.start_concept_calibrate(req, job_id, &jerr);
+		if (rc != 0) {
+			send_job_errno(fd, rc, jerr, "failed to start concept calibration");
+			return;
+		}
+		JsonValue resp = JsonValue::make_object();
+		resp["job"]    = JsonValue(job_id);
+		resp["kind"]   = JsonValue(std::string("calibrate"));
+		resp["name"]   = JsonValue(req.name);
+		send_json_response(fd, 202, "Accepted", json_stringify(resp));
+		return;
+	}
+
+	if (path == "/scope/api/lens/learn") {
+		if (method == "GET") {
+			const auto        params = parse_query_params(query);
+			const std::string model  = params.count("model") ? params.at("model") : "";
+			const std::string source = params.count("source") ? params.at("source") : "";
+			const std::string until  = params.count("until") ? params.at("until") : "";
+			uint32_t          windows       = 0u;
+			uint32_t          window_tokens = 2048u;
+			if (auto it = params.find("windows"); it != params.end() && !it->second.empty()) {
+				if (!parse_nonneg_u32(it->second, windows)) {
+					send_json_response(fd, 400, "Bad Request",
+							   make_detail_json("'windows' must be a non-negative integer"));
+					return;
+				}
+			}
+			if (auto it = params.find("window_tokens"); it != params.end() && !it->second.empty()) {
+				if (!parse_nonneg_u32(it->second, window_tokens) || window_tokens == 0u) {
+					send_json_response(fd, 400, "Bad Request",
+							   make_detail_json("'window_tokens' must be a positive integer"));
+					return;
+				}
+			}
+			JsonValue   plan;
+			std::string jerr;
+			const int   rc = job_manager_.plan_lens_learn(model, source, until, windows, window_tokens,
+								      plan, &jerr);
+			if (rc != 0) {
+				send_job_errno(fd, rc, jerr, "failed to plan lens learn");
+				return;
+			}
+			send_json_response(fd, 200, "OK", json_stringify(plan));
+			return;
+		}
+		if (method == "POST") {
+			JsonValue   jbody;
+			std::string jerr;
+			if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+				return;
+			}
+			LensLearnRequest req;
+			std::string      ferr;
+			if (!parse_opt_string_field(jbody, "model", req.model, ferr) ||
+			    !parse_opt_string_field(jbody, "source", req.source_path, ferr) ||
+			    !parse_opt_string_field(jbody, "until", req.until_hhmm, ferr) ||
+			    !parse_opt_u32_field(jbody, "windows", false, req.windows, ferr) ||
+			    !parse_opt_u32_field(jbody, "window_tokens", true, req.window_tokens, ferr) ||
+			    !parse_opt_u32_field(jbody, "stride", true, req.stride, ferr) ||
+			    !parse_opt_origin_field(jbody, req.origin, ferr)) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json(ferr));
+				return;
+			}
+			if (const JsonValue *fv = jbody.find("fresh"); fv && !fv->is_null()) {
+				if (!fv->is_bool()) {
+					send_json_response(fd, 400, "Bad Request", make_detail_json("'fresh' must be a boolean"));
+					return;
+				}
+				req.fresh = fv->as_bool();
+			}
+			std::string job_id;
+			const int   rc = job_manager_.start_lens_learn(req, job_id, &jerr);
+			if (rc != 0) {
+				send_job_errno(fd, rc, jerr, "failed to start lens learn");
+				return;
+			}
+			JsonValue resp = JsonValue::make_object();
+			resp["job"]    = JsonValue(job_id);
+			resp["kind"]   = JsonValue(std::string("lens-learn"));
+			send_json_response(fd, 202, "Accepted", json_stringify(resp));
+			return;
+		}
+		send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+		return;
+	}
+
+	if (path.rfind("/scope/api/traces/", 0u) == 0u) {
 		send_json_response(fd, 501, "Not Implemented", make_detail_json("not available in this build"));
 		return;
 	}
@@ -2532,8 +2929,10 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 
 void ScopeServer::shutdown()
 {
+	shutdown_requested_.store(true, std::memory_order_release);
 	cancel_all_lookups();
 	hub_.shutdown();
+	job_manager_.unbind();
 }
 
 } /* namespace cinder::scope */

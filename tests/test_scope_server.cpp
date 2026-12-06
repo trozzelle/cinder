@@ -186,15 +186,18 @@ static void test_server_integration()
 		assert(j["chat"]["synth-scope"]["edit"].as_bool() == false);
 	}
 
-	/* 2. GET /scope/api/unknown -> 404, GET /scope/api/jobs -> 501 */
+	/* 2. GET /scope/api/unknown -> 404, GET /scope/api/jobs -> 200, GET /scope/api/traces/... -> 501 */
 	{
 		std::string resp = http_request(port, "GET /scope/api/unknown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
 		assert(resp.find("404 Not Found") != std::string::npos);
 		assert(resp.find("\"detail\"") != std::string::npos);
 
 		std::string jobs_resp = http_request(port, "GET /scope/api/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-		assert(jobs_resp.find("501 Not Implemented") != std::string::npos);
-		assert(jobs_resp.find("\"detail\"") != std::string::npos);
+		assert(jobs_resp.find("200 OK") != std::string::npos);
+		assert(jobs_resp.find("\"jobs\"") != std::string::npos);
+
+		std::string tr_resp = http_request(port, "GET /scope/api/traces/some-id HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+		assert(tr_resp.find("501 Not Implemented") != std::string::npos);
 	}
 
 	/* 3. GET /scope/api/live + real POST /v1/chat/completions with X-Scope-Trace: on and off */
@@ -697,13 +700,14 @@ static void test_wave2_dense_and_moe()
 			assert(http_json_call(port, "GET", "/scope/api/experts/grid?layer=-1", "", jbad) == 400);
 		}
 
-		/* Wave 4 routes still return 501; Wave 3 routes return 200 */
+		/* Wave 4 /scope/api/jobs returns 200; /scope/api/traces/:id still returns 501; Wave 3 routes return 200 */
 		{
-			JsonValue j501;
-			assert(http_json_call(port, "GET", "/scope/api/jobs", "", j501) == 501);
-			assert(j501["detail"].as_string() == "not available in this build");
+			JsonValue j200, j501;
+			assert(http_json_call(port, "GET", "/scope/api/jobs", "", j200) == 200);
+			assert(j200["latest"].is_null());
+			assert(j200["jobs"].is_array());
 			assert(http_json_call(port, "GET", "/scope/api/traces/some-id", "", j501) == 501);
-
+			assert(j501["detail"].as_string() == "not available in this build");
 			JsonValue jc, js;
 			assert(http_json_call(port, "GET", "/scope/api/concepts", "", jc) == 200);
 			assert(jc["steer_enabled"].as_bool() == false);
@@ -2172,6 +2176,456 @@ static void test_wave3_ple_lookup()
 	fs::remove_all(root, ec);
 }
 
+static void test_wave4_scope_jobs()
+{
+	const std::string pid_s = std::to_string(::getpid());
+	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w4_" + pid_s);
+	std::error_code   ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root, ec);
+
+	const fs::path model_path  = root / "synth_w4.gguf";
+	const fs::path scope_dir   = root / "scope_store";
+	const fs::path lens_corpus = root / "lens_corpus.txt";
+	const fs::path conc_corpus = root / "warm_corpus.json";
+	write_ascii_llama_gguf(model_path.string(), /*L=*/2u);
+
+	{
+		std::ofstream lf(lens_corpus);
+		for (int i = 0; i < 160; ++i)
+			lf << "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi ";
+	}
+	{
+		JsonValue cc       = JsonValue::make_object();
+		cc["name"]         = JsonValue(std::string("warm"));
+		cc["description"]  = JsonValue(std::string("warm conversational tone"));
+		JsonValue pairs    = JsonValue::make_array();
+		for (int i = 0; i < 4; ++i) {
+			JsonValue p = JsonValue::make_object();
+			p["prompt"] = JsonValue("prompt number " + std::to_string(i));
+			p["positive"] = JsonValue("warm friendly clear answer number " + std::to_string(i));
+			p["neutral"]  = JsonValue("cold clipped terse reply number " + std::to_string(i));
+			pairs.push_back(std::move(p));
+		}
+		cc["pairs"] = std::move(pairs);
+		std::ofstream cf(conc_corpus);
+		cf << json_stringify(cc);
+	}
+
+	ServerOptions sopts;
+	sopts.engine.model_path     = model_path.string();
+	sopts.engine.mode           = ExecMode::SingleCpu;
+	sopts.engine.max_batch_size = 2u;
+	sopts.engine.context_len    = 128u;
+	sopts.port                  = 0u;
+	sopts.model_alias           = "synth-w4";
+	sopts.scope_dir             = scope_dir.string();
+
+	CinderServer srv;
+	std::string  err;
+	assert(srv.start(sopts, &err) == 0);
+	assert(srv.wait_ready(15000u, &err) == 0);
+	const uint16_t port = srv.bound_port();
+
+	auto wait_job_done = [&](const std::string &job_id, JsonValue &out_latest) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (std::chrono::steady_clock::now() < deadline) {
+			JsonValue j;
+			assert(http_json_call(port, "GET", "/scope/api/jobs", "", j) == 200);
+			if (j["latest"].is_object() &&
+			    j["latest"]["job"].as_string() == job_id &&
+			    !j["latest"]["outcome"].is_null()) {
+				out_latest = j["latest"];
+				return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		}
+		assert(false && "timed out waiting for scope job");
+	};
+
+	/* 1. Empty jobs + method/id/body validation */
+	{
+		JsonValue j;
+		assert(http_json_call(port, "GET", "/scope/api/jobs", "", j) == 200);
+		assert(j["latest"].is_null());
+		assert(j["jobs"].is_array() && j["jobs"].as_array().empty());
+
+		assert(http_json_call(port, "POST", "/scope/api/jobs", "{}", j) == 405);
+		assert(http_json_call(port, "GET", "/scope/api/jobs/j1/cancel", "", j) == 405);
+		assert(http_json_call(port, "GET", "/scope/api/jobs/j1/seen", "", j) == 405);
+		assert(http_json_call(port, "POST", "/scope/api/jobs//cancel", "", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/jobs/a/b/cancel", "", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/jobs//seen", "", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/jobs/a/b/seen", "", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/jobs/no-such-job/cancel", "", j) == 404);
+		assert(http_json_call(port, "POST", "/scope/api/jobs/no-such-job/seen", "", j) == 404);
+
+		assert(http_json_call(port, "GET", "/scope/api/concept/learn", "", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/concept/learn", R"({"name":"warm","origin":"web"})", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/concept/learn", R"({"name":"warm","description":123})", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/concept/calibrate", R"({"name":"missing"})", j) == 404);
+		assert(http_json_call(port, "GET", "/scope/api/lens/learn?windows=-1", "", j) == 400);
+		assert(http_json_call(port, "GET", "/scope/api/lens/learn?window_tokens=0", "", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/lens/learn", R"({"windows":1,"stride":0})", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/lens/learn", R"({"windows":1.5})", j) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/lens/learn", R"({"windows":0})", j) == 400);
+	}
+
+	/* 2. Activate a prior J-lens first, then GET + POST /scope/api/lens/learn -> new lens becomes active */
+	std::string lens_job_id;
+	std::string learned_lens_name;
+	{
+		write_synth_jlens_dir(scope_dir / "checkpoints" / "synth-w4" / "lenses" / "jlens-prior",
+				      /*n_layers=*/2u, /*d_model=*/32u, 0.99f, false);
+		JsonValue use_prior;
+		assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-prior"})", use_prior) == 200);
+		assert(use_prior["lens"].as_string() == "jlens-prior");
+
+		JsonValue plan;
+		assert(http_json_call(port, "GET",
+				      "/scope/api/lens/learn?windows=1&window_tokens=16&source=" + lens_corpus.string(),
+				      "", plan) == 200);
+		assert(plan["model"].as_string() == "synth-w4");
+		assert(plan["windows"].as_int() == 1);
+		assert(plan["resume"].as_int() == 0);
+		assert(plan["kind"].as_string() == "txt");
+		learned_lens_name = plan["lens"].as_string();
+		assert(!learned_lens_name.empty());
+
+		JsonValue req = JsonValue::make_object();
+		req["source"]        = JsonValue(lens_corpus.string());
+		req["windows"]       = JsonValue(static_cast<int64_t>(1));
+		req["window_tokens"] = JsonValue(static_cast<int64_t>(16));
+		req["stride"]        = JsonValue(static_cast<int64_t>(2));
+		req["origin"]        = JsonValue(std::string("cli"));
+		JsonValue started;
+		assert(http_json_call(port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
+		assert(started["kind"].as_string() == "lens-learn");
+		lens_job_id = started["job"].as_string();
+		assert(!lens_job_id.empty());
+
+		JsonValue done_j;
+		wait_job_done(lens_job_id, done_j);
+		assert(done_j["outcome"].as_string() == "done");
+		assert(done_j["origin"].as_string() == "cli");
+		assert(done_j["result"]["lens"].as_string() == learned_lens_name);
+		assert(done_j["result"]["heldout"]["hit10"].is_number());
+
+		JsonValue lens_j;
+		assert(http_json_call(port, "GET", "/scope/api/lens", "", lens_j) == 200);
+		assert(lens_j["installed"].as_bool() == true);
+		bool found_cand  = false;
+		bool prior_inuse = true;
+		for (const auto &c : lens_j["candidates"].as_array()) {
+			if (c.find("name") && c.find("name")->as_string() == learned_lens_name) {
+				found_cand = true;
+				assert(c.find("in_use") && c.find("in_use")->as_bool() == true);
+			}
+			if (c.find("name") && c.find("name")->as_string() == "jlens-prior")
+				prior_inuse = c.find("in_use") && c.find("in_use")->as_bool();
+		}
+		assert(found_cand);
+		assert(!prior_inuse);
+
+		JsonValue st_j;
+		assert(http_json_call(port, "GET", "/scope/api/status", "", st_j) == 200);
+		assert(st_j["chat"]["synth-w4"]["edit"].as_bool() == true);
+
+		JsonValue seen_j;
+		assert(http_json_call(port, "POST", "/scope/api/jobs/" + lens_job_id + "/seen", "{}", seen_j) == 200);
+		assert(seen_j["ok"].as_bool() == true);
+		assert(seen_j["job"].as_string() == lens_job_id);
+		JsonValue jobs_j;
+		assert(http_json_call(port, "GET", "/scope/api/jobs", "", jobs_j) == 200);
+		assert(jobs_j["latest"]["seen"].as_bool() == true);
+	}
+
+	/* 3. GET + POST /scope/api/concept/learn + POST /scope/api/concept/calibrate + concurrent chat */
+	{
+		JsonValue cplan;
+		assert(http_json_call(port, "GET",
+				      "/scope/api/concept/learn?name=warm&corpus=" + conc_corpus.string(),
+				      "", cplan) == 200);
+		assert(cplan["name"].as_string() == "warm");
+		assert(cplan["source"].as_string() == "corpus");
+		assert(cplan["taken"].is_null());
+
+		JsonValue creq = JsonValue::make_object();
+		creq["name"]        = JsonValue(std::string("warm"));
+		creq["description"] = JsonValue(std::string("warm conversational tone"));
+		creq["corpus"]      = JsonValue(conc_corpus.string());
+		creq["origin"]      = JsonValue(std::string("pi"));
+		JsonValue cstart;
+		assert(http_json_call(port, "POST", "/scope/api/concept/learn", json_stringify(creq), cstart) == 202);
+		assert(cstart["kind"].as_string() == "learn");
+		assert(cstart["name"].as_string() == "warm");
+		const std::string learn_jid = cstart["job"].as_string();
+
+		JsonValue learn_done;
+		wait_job_done(learn_jid, learn_done);
+		assert(learn_done["outcome"].as_string() == "done");
+
+		JsonValue concepts_j;
+		assert(http_json_call(port, "GET", "/scope/api/concepts", "", concepts_j) == 200);
+		bool has_warm = false;
+		for (const auto &c : concepts_j["concepts"].as_array()) {
+			if (c.find("name") && c.find("name")->as_string() == "warm")
+				has_warm = true;
+		}
+		assert(has_warm);
+
+		JsonValue cal_req = JsonValue::make_object();
+		cal_req["name"]   = JsonValue(std::string("warm"));
+		cal_req["origin"] = JsonValue(std::string("cli"));
+		JsonValue cal_start;
+		assert(http_json_call(port, "POST", "/scope/api/concept/calibrate", json_stringify(cal_req), cal_start) == 202);
+		assert(cal_start["kind"].as_string() == "calibrate");
+		assert(cal_start["name"].as_string() == "warm");
+		const std::string cal_jid = cal_start["job"].as_string();
+
+		/* Concurrent chat must succeed (200) while non-exclusive calibration runs via continuous batching. */
+		JsonValue chat_j;
+		assert(http_json_call(port, "POST", "/v1/chat/completions",
+				      R"({"model":"synth-w4","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0})",
+				      chat_j) == 200);
+
+		JsonValue cal_done;
+		wait_job_done(cal_jid, cal_done);
+		assert(cal_done["outcome"].as_string() == "done");
+		assert(cal_done["result"]["calibration"]["version"].as_int() == kCalibrationVersion);
+
+		JsonValue seen_j;
+		assert(http_json_call(port, "POST", "/scope/api/jobs/" + cal_jid + "/seen", "{}", seen_j) == 200);
+		assert(seen_j["ok"].as_bool() == true);
+	}
+
+	/* 4. Exclusive lease pause (503 on inference, 200 on /scope/api/jobs, 409 on overlap) + cancel + resume */
+	{
+		JsonValue req = JsonValue::make_object();
+		req["source"]        = JsonValue(lens_corpus.string());
+		req["windows"]       = JsonValue(static_cast<int64_t>(1000));
+		req["window_tokens"] = JsonValue(static_cast<int64_t>(64));
+		req["stride"]        = JsonValue(static_cast<int64_t>(8));
+		req["fresh"]         = JsonValue(true);
+		req["origin"]        = JsonValue(std::string("cli"));
+		JsonValue started;
+		assert(http_json_call(port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
+		const std::string slow_jid = started["job"].as_string();
+
+		/* Wait until fitting phase is entered AND exclusive_lease_active_ is held (503 on /v1/embeddings). */
+		bool saw_fitting = false;
+		bool saw_lease   = false;
+		const auto dl    = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (std::chrono::steady_clock::now() < dl) {
+			JsonValue j;
+			assert(http_json_call(port, "GET", "/scope/api/jobs", "", j) == 200);
+			if (j["latest"].is_object() && j["latest"]["job"].as_string() == slow_jid) {
+				if (!j["latest"]["outcome"].is_null())
+					break;
+				if (j["latest"]["phase"].as_string() == "fitting") {
+					saw_fitting = true;
+					JsonValue probe503;
+					const int prc = http_json_call(port, "POST", "/v1/embeddings",
+								       R"({"input":"hello"})", probe503);
+					if (prc == 503) {
+						assert(probe503["error"]["message"].as_string().find(
+							   "cinder scope jlens learn is fitting") != std::string::npos);
+						saw_lease = true;
+						break;
+					}
+				}
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		assert(saw_fitting);
+		assert(saw_lease);
+
+		/* Overlap job -> 409 Conflict */
+		JsonValue j409;
+		assert(http_json_call(port, "POST", "/scope/api/concept/learn",
+				      R"({"name":"warm2","description":"test"})", j409) == 409);
+
+		/* /v1/chat/completions, /v1/completions, /v1/messages, /v1/responses -> 503 with pause reason */
+		JsonValue chat503;
+		assert(http_json_call(port, "POST", "/v1/chat/completions",
+				      R"({"model":"synth-w4","messages":[{"role":"user","content":"hi"}],"max_tokens":2})",
+				      chat503) == 503);
+		assert(chat503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
+		       std::string::npos);
+
+		JsonValue comp503;
+		assert(http_json_call(port, "POST", "/v1/completions",
+				      R"({"model":"synth-w4","prompt":"hello","max_tokens":2})", comp503) == 503);
+		assert(comp503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
+		       std::string::npos);
+
+		JsonValue ant503;
+		assert(http_json_call(port, "POST", "/v1/messages",
+				      R"({"model":"synth-w4","max_tokens":2,"messages":[{"role":"user","content":"hi"}]})",
+				      ant503) == 503);
+		assert(ant503["type"].as_string() == "error");
+		assert(ant503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
+		       std::string::npos);
+
+		JsonValue resp503;
+		assert(http_json_call(port, "POST", "/v1/responses",
+				      R"({"model":"synth-w4","input":"hello","max_output_tokens":2})", resp503) == 503);
+		assert(resp503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
+		       std::string::npos);
+
+		/* /scope/api/jobs, /health, /v1/models, /v1/status, /metrics still respond 200 OK during exclusive lease */
+		JsonValue jobs_during, health_during, models_during, status_during;
+		assert(http_json_call(port, "GET", "/scope/api/jobs", "", jobs_during) == 200);
+		assert(http_json_call(port, "GET", "/health", "", health_during) == 200);
+		assert(http_json_call(port, "GET", "/v1/models", "", models_during) == 200);
+		assert(http_json_call(port, "GET", "/v1/status", "", status_during) == 200);
+		std::string metrics_resp = http_request(port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+		assert(metrics_resp.find("200 OK") != std::string::npos);
+		/* Cooperative cancel */
+		JsonValue cancel_j;
+		assert(http_json_call(port, "POST", "/scope/api/jobs/" + slow_jid + "/cancel", "{}", cancel_j) == 200);
+		assert(cancel_j["ok"].as_bool() == true);
+		assert(cancel_j["job"].as_string() == slow_jid);
+		assert(cancel_j["cancelled"].as_bool() == true);
+
+		JsonValue slow_done;
+		wait_job_done(slow_jid, slow_done);
+		assert(slow_done["outcome"].as_string() == "interrupted");
+
+		/* Normal chat and embeddings resume (200 OK) after exclusive lease clears */
+		JsonValue chat_ok;
+		assert(http_json_call(port, "POST", "/v1/chat/completions",
+				      R"({"model":"synth-w4","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0})",
+				      chat_ok) == 200);
+		JsonValue emb_ok;
+		assert(http_json_call(port, "POST", "/v1/embeddings", R"({"input":"hello"})", emb_ok) == 200);
+	}
+
+	/* 5. Clean CinderServer::stop() while a job is running (zero deadlock) */
+	{
+		JsonValue req = JsonValue::make_object();
+		req["source"]        = JsonValue(lens_corpus.string());
+		req["windows"]       = JsonValue(static_cast<int64_t>(1000));
+		req["window_tokens"] = JsonValue(static_cast<int64_t>(64));
+		req["stride"]        = JsonValue(static_cast<int64_t>(8));
+		req["fresh"]         = JsonValue(true);
+		JsonValue started;
+		assert(http_json_call(port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+		srv.stop();
+	}
+
+	/* 6. POST /scope/api/lookup -> 503 while an exclusive lease is held */
+	{
+		const fs::path ple_model_path = root / "synth_ple_w4.gguf";
+		const fs::path ple_scope_dir  = root / "scope_ple_store";
+		assert(!write_ascii_qwen4exp_ple_gguf(ple_model_path.string(), 202u).empty());
+
+		ServerOptions popts;
+		popts.host                 = "127.0.0.1";
+		popts.port                 = 0u;
+		popts.model_alias          = "synth-ple-w4";
+		popts.engine.model_path    = ple_model_path.string();
+		popts.engine.mode          = ExecMode::SingleCpu;
+		popts.engine.context_len   = 128u;
+		popts.engine.prefill_chunk = 4u;
+		popts.engine.max_tokens    = 6u;
+		popts.scope_dir            = ple_scope_dir.string();
+
+		CinderServer srv_ple;
+		assert(srv_ple.start(popts, &err) == 0);
+		assert(srv_ple.wait_ready(15000u, &err) == 0);
+		const uint16_t ple_port = srv_ple.bound_port();
+
+		int         sse_fd  = connect_loopback(ple_port);
+		const char *sse_req = "GET /scope/api/live?client=cplew4 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		assert(::send(sse_fd, sse_req, std::strlen(sse_req), 0) > 0);
+		std::string sse_buf;
+		for (int i = 0; i < 100; ++i) {
+			char    tmp[1024];
+			ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+			if (n > 0) {
+				sse_buf.append(tmp, static_cast<size_t>(n));
+				if (sse_buf.find("\r\n\r\n") != std::string::npos)
+					break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		JsonValue jgen;
+		assert(http_json_call_hdrs(
+		           ple_port, "POST", "/v1/completions",
+		           R"({"model":"synth-ple-w4","prompt":"abcdef","max_tokens":5,"temperature":0})",
+		           {{"X-Scope-Trace", "on"}, {"X-Scope-Trace-Client", "cplew4"}}, jgen) == 200);
+		recv_sse_until(sse_fd, "\"type\":\"end\"", sse_buf);
+		std::string ple_tid;
+		for (const auto &ev : parse_sse_events(sse_buf)) {
+			if (ev.find("type") && ev.find("type")->as_string() == "end")
+				ple_tid = ev.find("trace_id")->as_string();
+		}
+		::close(sse_fd);
+		assert(!ple_tid.empty());
+
+		JsonValue req = JsonValue::make_object();
+		req["source"]        = JsonValue(lens_corpus.string());
+		req["windows"]       = JsonValue(static_cast<int64_t>(1000));
+		req["window_tokens"] = JsonValue(static_cast<int64_t>(32));
+		req["stride"]        = JsonValue(static_cast<int64_t>(8));
+		req["fresh"]         = JsonValue(true);
+		req["origin"]        = JsonValue(std::string("cli"));
+		JsonValue started;
+		assert(http_json_call(ple_port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
+		const std::string ple_jid = started["job"].as_string();
+
+		bool       saw_lease = false;
+		const auto dl        = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (std::chrono::steady_clock::now() < dl) {
+			JsonValue emb503;
+			if (http_json_call(ple_port, "POST", "/v1/embeddings", R"({"input":"hello"})", emb503) == 503) {
+				saw_lease = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		assert(saw_lease);
+
+		JsonValue lookup503;
+		assert(http_json_call(ple_port, "POST", "/scope/api/lookup",
+				      std::string(R"({"trace":")") + ple_tid + R"(","ask":"ask-lease"})",
+				      lookup503) == 503);
+		assert(lookup503["detail"].as_string().find("cinder scope jlens learn is fitting") !=
+		       std::string::npos);
+
+		JsonValue jobs_ok;
+		assert(http_json_call(ple_port, "GET", "/scope/api/jobs", "", jobs_ok) == 200);
+
+		JsonValue cancel_j;
+		assert(http_json_call(ple_port, "POST", "/scope/api/jobs/" + ple_jid + "/cancel", "{}", cancel_j) == 200);
+		const auto wdl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		bool       ple_done = false;
+		while (std::chrono::steady_clock::now() < wdl) {
+			JsonValue j;
+			assert(http_json_call(ple_port, "GET", "/scope/api/jobs", "", j) == 200);
+			if (j["latest"].is_object() &&
+			    j["latest"]["job"].as_string() == ple_jid &&
+			    !j["latest"]["outcome"].is_null()) {
+				assert(j["latest"]["outcome"].as_string() == "interrupted");
+				ple_done = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		}
+		assert(ple_done);
+
+		JsonValue lookup_ok;
+		assert(http_json_call(ple_port, "POST", "/scope/api/lookup",
+				      std::string(R"({"trace":")") + ple_tid + R"(","ask":"ask-after"})",
+				      lookup_ok) == 200);
+		srv_ple.stop();
+	}
+
+	fs::remove_all(root, ec);
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc >= 1 && argv[0] != nullptr);
@@ -2182,6 +2636,7 @@ int main(int argc, char **argv)
 	test_wave2_dense_and_moe();
 	test_wave3_steering_words_and_edit();
 	test_wave3_ple_lookup();
+	test_wave4_scope_jobs();
 	std::printf("test_scope_server: PASS\n");
 	return 0;
 }
