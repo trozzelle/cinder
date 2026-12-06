@@ -2864,20 +2864,19 @@ void CinderServer::handle_chat_completions(int fd,
 			sse.ok = false;
 			return;
 		}
-		if (stream) {
-			std::string safe = utf8_buf.feed(piece);
-			if (!safe.empty()) {
-				ReasoningDelta d = rparser.feed(safe);
+		std::string safe = utf8_buf.feed(piece);
+		if (!safe.empty()) {
+			ReasoningDelta d = rparser.feed(safe);
+			if (stream) {
 				std::string content;
 				route_content(d.content, content);
 				if (!d.reasoning.empty() || !content.empty())
 					send_sse_delta(d.reasoning, content, nullptr, nullptr);
 				flush_tool_calls();
+			} else {
+				full_reasoning.append(d.reasoning);
+				route_content(d.content, full_content);
 			}
-		} else {
-			ReasoningDelta d = rparser.feed(piece);
-			full_reasoning.append(d.reasoning);
-			route_content(d.content, full_content);
 		}
 	};
 
@@ -2920,7 +2919,7 @@ void CinderServer::handle_chat_completions(int fd,
 	}
 
 	ReasoningDelta tail;
-	if (stream) {
+	{
 		std::string u8_rem = utf8_buf.finish();
 		if (!u8_rem.empty()) {
 			ReasoningDelta d = rparser.feed(u8_rem);
