@@ -481,6 +481,55 @@ void test_doctor_portability_and_layout_hints()
 		none.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
 		auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", none);
 		assert(checks[2].status == CheckStatus::Warn);
+
+		/* (a) Bridge ports / HDMI audio are skipped; the last pci1002 token (primary id) wins
+		 * over the subsystem id that precedes it. */
+		const std::string mixed =
+			"    | |   \"compatible\" = <\"pci1002,1478\",\"pciclass,060400\",\"pciclass,0604\">\n"
+			"    | |   \"compatible\" = <\"pci1002,ab40\",\"pciclass,040300\",\"pciclass,0403\">\n"
+			"    | |   \"compatible\" = <\"pci1002,1234\",\"pci1002,7551\",\"pciclass,030000\",\"pciclass,0300\">\n";
+		DoctorProbes amd;
+		amd.is_arm64     = []() { return true; };
+		amd.file_exists  = [](const std::string &) { return true; };
+		amd.run_cmd      = base_run(mixed);
+		amd.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+		auto amd_checks = run_doctor_checks(installed, "/tmp/cinderd.sock", amd);
+		assert(amd_checks[2].status == CheckStatus::Pass);
+		assert(amd_checks[2].detail.find("R9700") != std::string::npos);
+
+		/* (b) Only non-display AMD functions and an IOReportLegend blob: no false match. */
+		const std::string noise =
+			"    | |   \"compatible\" = <\"pci1002,ab40\",\"pciclass,040300\">\n"
+			"    | |   \"compatible\" = <\"pci1002,1478\",\"pciclass,060400\">\n"
+			"    | |   \"IOReportLegend\" = ({\"IOReportChannels\"=((52912946451820051002,4295098369))})\n";
+		DoctorProbes nomatch = amd;
+		nomatch.run_cmd = base_run(noise);
+		auto nomatch_checks = run_doctor_checks(installed, "/tmp/cinderd.sock", nomatch);
+		assert(nomatch_checks[2].status == CheckStatus::Warn);
+
+		/* A known RDNA 4 id is preferred over an earlier unknown AMD display device. */
+		DoctorProbes pref = amd;
+		pref.run_cmd = base_run(
+			"\"compatible\" = <\"pci1002,744c\",\"pciclass,030000\">\n"
+			"\"compatible\" = <\"pci1002,7550\",\"pciclass,030000\">\n");
+		auto pref_checks = run_doctor_checks(installed, "/tmp/cinderd.sock", pref);
+		assert(pref_checks[2].detail.find("RX 9070") != std::string::npos);
+	}
+
+	/* 2b. Invalid CINDER_TINYGPU_APP values fail the check instead of probing a bogus path. */
+	{
+		for (const char *bad : {"/", "//", "/Contents/MacOS/TinyGPU", "/Contents/MacOS/TinyGPU/"}) {
+			::setenv("CINDER_TINYGPU_APP", bad, 1);
+			DoctorProbes probes;
+			probes.is_arm64     = []() { return true; };
+			probes.file_exists  = [](const std::string &) { return true; };
+			probes.run_cmd      = base_run("\"compatible\" = <\"pci1002,7551\">\n");
+			probes.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+			auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", probes);
+			assert(checks[1].name == "tinygpu_app" && checks[1].status == CheckStatus::Fail);
+			assert(checks[1].detail.find("CINDER_TINYGPU_APP") != std::string::npos);
+		}
+		::unsetenv("CINDER_TINYGPU_APP");
 	}
 
 	/* 3. Layout-aware fix hints. */
@@ -669,10 +718,48 @@ void test_hipcc_homebrew_prefix_and_path_lookup()
 		assert(plan.lld_bin_dir.empty());
 	}
 
+	/* (c) Trailing slash on a PATH entry cannot bypass the Apple clang++ filter. */
+	::setenv("PATH", "/usr/bin/:/custom/bin", 1);
+	{
+		auto exec = [](const std::string &p) {
+			return p == "/usr/bin/clang++" || p == "/custom/bin/clang++" || p == "/custom/bin/ld.lld";
+		};
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.clang_path == "/custom/bin/clang++");
+		assert(plan.lld_bin_dir == "/custom/bin");
+	}
+	/* Trailing-slash PATH entries are joined without a doubled separator. */
+	::setenv("PATH", "/custom/bin//", 1);
+	{
+		auto exec = [](const std::string &p) { return p == "/custom/bin/clang++" || p == "/custom/bin/ld.lld"; };
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.clang_path == "/custom/bin/clang++");
+		assert(plan.lld_bin_dir == "/custom/bin");
+	}
+
+	/* (d) HOMEBREW_PREFIX with trailing slash is normalized. */
+	::setenv("HOMEBREW_PREFIX", "/opt/custom/", 1);
+	::setenv("PATH", "/nowhere", 1);
+	{
+		auto exec = [](const std::string &p) {
+			return p == "/opt/custom/opt/llvm@22/bin/clang++" || p == "/opt/custom/opt/lld@22/bin/ld.lld";
+		};
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.clang_path == "/opt/custom/opt/llvm@22/bin/clang++");
+		assert(plan.lld_bin_dir == "/opt/custom/opt/lld@22/bin");
+	}
+
 	if (old_brew)
 		::setenv("HOMEBREW_PREFIX", saved_brew.c_str(), 1);
+	else
+		::unsetenv("HOMEBREW_PREFIX");
 	if (old_path)
 		::setenv("PATH", saved_path.c_str(), 1);
+	else
+		::unsetenv("PATH");
 	std::printf("  [PASS] cinder hipcc HOMEBREW_PREFIX & PATH toolchain lookup\n");
 }
 

@@ -133,7 +133,12 @@ constexpr const char *kTinyGpuBinSuffix = "/Contents/MacOS/TinyGPU";
 constexpr const char *kTinyGpuReleasesHint =
 	"unmodified Apple-signed TinyGPU.app from https://github.com/tinygrad/tinygpu_releases";
 
-/* TinyGPU.app bundle path: CINDER_TINYGPU_APP (bundle or its executable) or /Applications/TinyGPU.app. */
+/*
+ * TinyGPU.app bundle path: CINDER_TINYGPU_APP (bundle or its executable) or
+ * /Applications/TinyGPU.app. Returns "" when CINDER_TINYGPU_APP is set to
+ * something that cannot name a bundle ("/" or the bare executable suffix),
+ * matching the runtime bridge which refuses to start in that case.
+ */
 std::string tinygpu_app_path()
 {
 	const char *env = std::getenv("CINDER_TINYGPU_APP");
@@ -143,28 +148,73 @@ std::string tinygpu_app_path()
 	while (app.size() > 1u && app.back() == '/')
 		app.pop_back();
 	const std::string suffix = kTinyGpuBinSuffix;
+	if (app == "/" || app == suffix)
+		return {};
 	if (app.size() > suffix.size() && app.compare(app.size() - suffix.size(), suffix.size(), suffix) == 0)
 		app.resize(app.size() - suffix.size());
 	return app;
 }
 
-/* PCI device id following the first "pci1002," token, or 0 if none. */
-bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
+/* Lowercase device id of the `pci1002,<1..4 hex>` token that is last on `line`, or "" if none. */
+std::string last_amd_device_token(const std::string &line)
 {
+	static const std::string kTok = "\"pci1002,";
+	std::string found;
 	size_t pos = 0u;
-	while ((pos = ioreg_out.find("1002,", pos)) != std::string::npos) {
-		pos += 5u;
+	while ((pos = line.find(kTok, pos)) != std::string::npos) {
+		pos += kTok.size();
 		size_t n = 0u;
-		while (pos + n < ioreg_out.size() && n < 4u && std::isxdigit(static_cast<unsigned char>(ioreg_out[pos + n])))
+		while (pos + n < line.size() && std::isxdigit(static_cast<unsigned char>(line[pos + n])))
 			++n;
-		if (n == 4u) {
-			dev_hex = ioreg_out.substr(pos, 4u);
-			for (auto &ch : dev_hex)
+		if (n >= 1u && n <= 4u) {
+			found = std::string(4u - n, '0') + line.substr(pos, n);
+			for (auto &ch : found)
 				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-			return true;
 		}
 	}
-	return false;
+	return found;
+}
+
+/* True unless the line carries a pciclass token that is not a display controller (class 03xxxx). */
+bool compatible_is_display_class(const std::string &line)
+{
+	static const std::string kClass = "pciclass,";
+	const size_t at = line.find(kClass);
+	if (at == std::string::npos)
+		return true;
+	const size_t v = at + kClass.size();
+	return v + 1u < line.size() && line[v] == '0' && line[v + 1u] == '3';
+}
+
+/*
+ * Device id (4 lowercase hex digits) of an AMD display-class PCI device in
+ * `ioreg -r -c IOPCIDevice -l` output. Only `"compatible"` entries are read;
+ * on each, the last `pci1002,<id>` token is the primary vendor/device pair
+ * (earlier ones are subsystem ids). Bridges and HDMI audio functions are
+ * skipped by class. Known RDNA 4 ids win over other AMD display devices.
+ */
+bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
+{
+	std::string first;
+	std::istringstream iss(ioreg_out);
+	std::string line;
+	while (std::getline(iss, line)) {
+		if (line.find("\"compatible\"") == std::string::npos || !compatible_is_display_class(line))
+			continue;
+		const std::string id = last_amd_device_token(line);
+		if (id.empty())
+			continue;
+		if (id == "7551" || id == "7550") {
+			dev_hex = id;
+			return true;
+		}
+		if (first.empty())
+			first = id;
+	}
+	if (first.empty())
+		return false;
+	dev_hex = first;
+	return true;
 }
 
 } /* namespace */
@@ -217,8 +267,14 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 		const std::string app_dir = tinygpu_app_path();
 		const std::string app_bin = app_dir + kTinyGpuBinSuffix;
 		const bool installed_layout = (paths.mode == LayoutMode::Installed);
-		const bool exists = probes.file_exists && probes.file_exists(app_bin);
-		if (!exists) {
+		const bool valid  = !app_dir.empty();
+		const bool exists = valid && probes.file_exists && probes.file_exists(app_bin);
+		if (!valid) {
+			c.status = CheckStatus::Fail;
+			const char *env = std::getenv("CINDER_TINYGPU_APP");
+			c.detail = std::string("CINDER_TINYGPU_APP=") + (env ? env : "") + " does not name a TinyGPU.app";
+			c.fix    = "Set CINDER_TINYGPU_APP to the TinyGPU.app bundle (or its Contents/MacOS/TinyGPU), or unset it";
+		} else if (!exists) {
 			c.status = CheckStatus::Fail;
 			c.detail = app_dir + " is not installed";
 			c.fix    = installed_layout

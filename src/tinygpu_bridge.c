@@ -902,7 +902,9 @@ void cinder_bridge_stop_irq_poller(void)
 /*
  * Resolve the TinyGPU server executable. CINDER_TINYGPU_APP may name the
  * TinyGPU.app bundle (or the executable itself); trailing slashes are ignored.
- * Falls back to the stock /Applications location.
+ * Unset/empty falls back to the stock /Applications location. An explicit but
+ * invalid value ("/", the bare executable suffix, or one that does not fit
+ * `cap`) is an error: returns NULL rather than silently using another app.
  */
 static const char *tinygpu_bin_path(char *buf, size_t cap)
 {
@@ -915,27 +917,36 @@ static const char *tinygpu_bin_path(char *buf, size_t cap)
 		len--;
 
 	const size_t suffix_len = sizeof(TINYGPU_BIN_SUFFIX) - 1;
-	const char *suffix = (len >= suffix_len) ? env + len - suffix_len : NULL;
+	const bool has_suffix = len > suffix_len &&
+				memcmp(env + len - suffix_len, TINYGPU_BIN_SUFFIX, suffix_len) == 0;
+	if ((len == 1 && env[0] == '/') ||
+	    (len == suffix_len && memcmp(env, TINYGPU_BIN_SUFFIX, suffix_len) == 0)) {
+		fprintf(stderr, "[cinder] CINDER_TINYGPU_APP=%s is not a TinyGPU.app path\n", env);
+		return NULL;
+	}
 	int n;
-	if (suffix && memcmp(suffix, TINYGPU_BIN_SUFFIX, suffix_len) == 0)
+	if (has_suffix)
 		n = snprintf(buf, cap, "%.*s", (int)len, env);
 	else
 		n = snprintf(buf, cap, "%.*s%s", (int)len, env, TINYGPU_BIN_SUFFIX);
 	if (n < 0 || (size_t)n >= cap) {
-		fprintf(stderr, "[cinder] CINDER_TINYGPU_APP too long; using %s\n", TINYGPU_DEFAULT_BIN);
-		return TINYGPU_DEFAULT_BIN;
+		fprintf(stderr, "[cinder] CINDER_TINYGPU_APP too long (limit %zu bytes)\n", cap - 1);
+		return NULL;
 	}
 	return buf;
 }
 
 static int spawn_and_connect_tinygpu(void)
 {
+	char bin_buf[PATH_MAX];
+	const char *bin_path = tinygpu_bin_path(bin_buf, sizeof(bin_buf));
+	if (!bin_path)
+		return -1;
+
 	snprintf(g_sock_path, sizeof(g_sock_path), "/tmp/cinder-tinygpu-%d.sock", (int)getpid());
 	unlink(g_sock_path);
 	atomic_store_explicit(&g_sock_path_ready, true, memory_order_release);
 
-	char bin_buf[PATH_MAX];
-	const char *bin_path = tinygpu_bin_path(bin_buf, sizeof(bin_buf));
 	char *argv[] = { (char *)bin_path, (char *)"server", g_sock_path, NULL };
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);

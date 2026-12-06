@@ -605,6 +605,8 @@ std::string render_cinderd_plist(const InstallPaths &raw_paths,
 	}
 	if (cfg.no_overdrive)
 		spec.program_args.push_back("--no-overdrive");
+	if (const char *tg = std::getenv("CINDER_TINYGPU_APP"); tg && tg[0] != '\0')
+		spec.env_vars.emplace_back("CINDER_TINYGPU_APP", tg);
 	return render_plist_xml(spec);
 }
 

@@ -136,6 +136,22 @@ void test_plist_renderers()
 		assert(pp.find("<string>--no-overdrive</string>") != std::string::npos);
 	}
 
+	/* CINDER_TINYGPU_APP is forwarded to the daemon so it spawns the same TinyGPU.app as the CLI. */
+	{
+		const char *old_tg = std::getenv("CINDER_TINYGPU_APP");
+		const std::string saved_tg = old_tg ? old_tg : "";
+		::unsetenv("CINDER_TINYGPU_APP");
+		assert(render_cinderd_plist(paths, cfg, logs_dir).find("CINDER_TINYGPU_APP") == std::string::npos);
+		::setenv("CINDER_TINYGPU_APP", "/Volumes/Tools/Custom TinyGPU.app", 1);
+		const std::string pt = render_cinderd_plist(paths, cfg, logs_dir);
+		assert(pt.find("<key>CINDER_TINYGPU_APP</key>") != std::string::npos);
+		assert(pt.find("<string>/Volumes/Tools/Custom TinyGPU.app</string>") != std::string::npos);
+		if (old_tg)
+			::setenv("CINDER_TINYGPU_APP", saved_tg.c_str(), 1);
+		else
+			::unsetenv("CINDER_TINYGPU_APP");
+	}
+
 	/* 2. com.cinder.serve */
 	const std::string p_serve = render_cinder_serve_plist(paths, cfg, logs_dir);
 	assert(p_serve.find("<string>com.cinder.serve</string>") != std::string::npos);
