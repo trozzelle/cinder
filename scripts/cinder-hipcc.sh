@@ -30,16 +30,24 @@ find_clang() {
     echo "$CINDER_CLANG"
     return
   fi
-  for candidate in \
-    /opt/homebrew/opt/llvm@22/bin/clang++ \
-    /opt/homebrew/opt/llvm/bin/clang++ \
-    /usr/local/opt/llvm@22/bin/clang++ \
-    /usr/local/opt/llvm/bin/clang++; do
-    if [[ -x "$candidate" ]]; then
-      echo "$candidate"
+  local prefixes=()
+  [[ -n "${HOMEBREW_PREFIX:-}" ]] && prefixes+=("$HOMEBREW_PREFIX")
+  prefixes+=(/opt/homebrew /usr/local)
+  for prefix in "${prefixes[@]}"; do
+    for candidate in "$prefix/opt/llvm@22/bin/clang++" "$prefix/opt/llvm/bin/clang++"; do
+      if [[ -x "$candidate" ]]; then
+        echo "$candidate"
+        return
+      fi
+    done
+  done
+  local c
+  while IFS= read -r c; do
+    if [[ "$c" != /usr/bin/clang++ ]]; then
+      echo "$c"
       return
     fi
-  done
+  done < <(type -aP clang++ 2>/dev/null)
   command -v clang++
 }
 
