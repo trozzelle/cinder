@@ -496,12 +496,31 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 	return bytes;
 }
 
+/* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
+constexpr double kHipAutoBudgetShare  = 0.875;
+constexpr float  kHipFallbackBudgetGb = 28.0f;
+
+/* HIP VRAM reported by `b` when `choice` selects HIP; 0 otherwise or when the runtime cannot say. */
+uint64_t hip_total_vram_bytes(GpuChoice choice, const ComputeBackend *b)
+{
+	return (choice == GpuChoice::Hip && b) ? b->total_vram_bytes() : 0u;
+}
+
+/*
+ * Resolves an auto (0) hip_vram_budget_gb in place from the HIP backend's reported VRAM. Must run once the
+ * HIP backend exists and before any split / expert / KV pool sizing reads the budget.
+ */
+void resolve_auto_hip_budget(EngineOptions &opts, uint64_t hip_total_bytes)
+{
+	opts.hip_vram_budget_gb = resolve_auto_hip_budget_gb(opts.hip_vram_budget_gb, hip_total_bytes);
+}
+
 double resolve_hip_budget_bytes(const EngineOptions &opts)
 {
 	const float budget_gb =
 		(std::isfinite(opts.hip_vram_budget_gb) && opts.hip_vram_budget_gb > 0.0f)
 			? opts.hip_vram_budget_gb
-			: 28.0f;
+			: kHipFallbackBudgetGb;
 	return static_cast<double>(std::max(1.0f, budget_gb)) * 1e9 * 0.90;
 }
 
@@ -617,6 +636,16 @@ size_t compute_prefill_decode_slot_stride(const ModelConfig &cfg,
 }
 
 } /* anonymous namespace */
+
+float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes)
+{
+	if (requested_gb > 0.0f)
+		return requested_gb;
+	if (hip_total_vram_bytes == 0u)
+		return kHipFallbackBudgetGb;
+	return static_cast<float>(static_cast<double>(hip_total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
+				  kHipAutoBudgetShare);
+}
 
 uint32_t resolve_split_layer(const ModelStore &store,
 			     const ModelConfig &cfg,
@@ -1079,8 +1108,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "model_path is empty");
 		return -EINVAL;
 	}
-	if (!std::isfinite(opts_.hip_vram_budget_gb) || opts_.hip_vram_budget_gb <= 0.0f) {
-		set_err(err, "hip_vram_budget_gb must be finite and > 0");
+	if (!std::isfinite(opts_.hip_vram_budget_gb) || opts_.hip_vram_budget_gb < 0.0f) {
+		set_err(err, "hip_vram_budget_gb must be finite and >= 0 (0 = auto)");
 		return -EINVAL;
 	}
 	if (!std::isfinite(opts_.expert_ratio) || opts_.expert_ratio < 0.0f ||
@@ -1166,6 +1195,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EIO;
 		}
+		resolve_auto_hip_budget(opts_, hip_total_vram_bytes(choice, primary_.get()));
 		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "primary load_model failed (" + std::to_string(rc) + ")");
@@ -1197,6 +1227,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
+		/* The HIP backend is created first: the auto VRAM budget behind the split comes from its reported VRAM. */
+		primary_   = make_backend(opts_.first_gpu, err);
+		secondary_ = make_backend(opts_.second_gpu, err);
+		if (!primary_ || !secondary_) {
+			shutdown();
+			return -EIO;
+		}
+		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
+							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
+
 		resolved_split_layer_ = resolve_split_layer(*store_, cfg_, opts_);
 		inkling2_segments_.clear();
 		if (cfg_.is_inkling2()) {
@@ -1209,13 +1249,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 		const bool head_on_primary = cfg_.is_inkling2() && !inkling2_segments_.empty() &&
 					     inkling2_segments_.back().owner_gpu == 0u;
-
-		primary_   = make_backend(opts_.first_gpu, err);
-		secondary_ = make_backend(opts_.second_gpu, err);
-		if (!primary_ || !secondary_) {
-			shutdown();
-			return -EIO;
-		}
 
 		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true, head_on_primary);
 		if (rc != 0) {
@@ -1304,14 +1337,17 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EINVAL;
 		}
-		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
 
+		/* The HIP backend is created first: the auto VRAM budget behind the expert ratio comes from its reported VRAM. */
 		primary_   = make_backend(opts_.first_gpu, err);
 		secondary_ = make_backend(opts_.second_gpu, err);
 		if (!primary_ || !secondary_) {
 			shutdown();
 			return -EIO;
 		}
+		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.first_gpu, primary_.get()),
+							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
+		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
 
 		ExpertSlice primary_slice{};
 		primary_slice.exp_start    = resolved_hip_experts_;
@@ -1427,6 +1463,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				shutdown();
 				return -EIO;
 			}
+			resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
+								hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
 
 			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 			if (rc != 0) {
@@ -1514,6 +1552,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			shutdown();
 			return -EIO;
 		}
+		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
+							hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
 
 		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {

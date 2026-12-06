@@ -61,7 +61,7 @@ void print_usage(const char *prog)
 		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM aware)\n"
-		"  --hip-vram-budget-gb <GB>   R9700 VRAM budget for auto split (default: 28.0)\n"
+		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto split (default: auto from GPU VRAM, fallback 28.0)\n"
 		"  --expert-ratio <float>      Fraction of routed experts on worker GPU (0 = auto)\n"
 		"  --first-gpu / --second-gpu  cpu | metal | hip\n"
 		"  --prefill-gpu / --decode-gpu cpu | metal | hip\n"
@@ -81,7 +81,7 @@ void print_usage(const char *prog)
 		"  --force-staged              Force staged copy baseline (A/B test)\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
-		"  --no-hip-graph              Disable HIP Graph decode capture on R9700 (or CINDER_NO_HIP_GRAPH=1)\n"
+		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help\n",
 		prog ? prog : "cinder-serve");

@@ -9784,6 +9784,31 @@ void run_tests(const std::string &mock_lib_path)
 	CHECK(get_state()->module_load_count == 1);
 	CHECK(get_state()->module_unload_count == 1); /* cleanly unloaded in ~HipBackend */
 
+	/* Reported device memory and device-name fallback (hipMemGetInfo / hipDeviceGetName) */
+	reset_state();
+	{
+		auto hip = create_hip_backend(mock_lib_path, bundle_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->total_vram_bytes() == 0u); /* mock hipMemGetInfo fails until configured */
+	}
+	reset_state();
+	{
+		constexpr unsigned long long kSixteenGiB = 16ull * 1024ull * 1024ull * 1024ull;
+		get_state()->total_vram_bytes = kSixteenGiB;
+		auto hip = create_hip_backend(mock_lib_path, bundle_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->total_vram_bytes() == kSixteenGiB);
+		CHECK(hip->device_name() == "Mock R9700 (gfx1201)");
+	}
+	reset_state();
+	{
+		get_state()->device_name_empty = 1;
+		auto hip = create_hip_backend(mock_lib_path, bundle_hsaco.path);
+		CHECK(hip != nullptr);
+		CHECK(hip->device_name() == "AMD GPU (HIP)"); /* generic label, not a specific card */
+		CHECK(hip->total_vram_bytes() == 0u);
+	}
+
 	/* 5. Valid __CLANG_OFFLOAD_BUNDLE__ HSACO + alloc_state mid-way OOM rollback check */
 	reset_state();
 	TempFile model_tf;

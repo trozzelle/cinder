@@ -177,12 +177,21 @@ hipError_t hipDeviceGetName(char *name, int len, int dev)
 	(void)dev;
 	if (!name || len <= 0)
 		return 1;
-	const char *s = "Mock R9700 (gfx1201)";
+	const char *s = g_st.device_name_empty ? "" : "Mock R9700 (gfx1201)";
 	size_t n = strlen(s);
 	if (n >= (size_t)len)
 		n = (size_t)len - 1u;
 	memcpy(name, s, n);
 	name[n] = '\0';
+	return 0;
+}
+
+hipError_t hipMemGetInfo(size_t *free_bytes, size_t *total_bytes)
+{
+	if (!free_bytes || !total_bytes || g_st.total_vram_bytes == 0u)
+		return 1;
+	*free_bytes  = (size_t)g_st.total_vram_bytes;
+	*total_bytes = (size_t)g_st.total_vram_bytes;
 	return 0;
 }
 

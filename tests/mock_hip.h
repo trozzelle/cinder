@@ -157,6 +157,14 @@ struct mock_hip_state {
 	 */
 	int                          alloc_log_count;
 	struct mock_hip_alloc_record alloc_log[MOCK_HIP_ALLOC_LOG_CAP];
+
+	/*
+	 * Appended after alloc_log: device memory reporting. hipMemGetInfo returns total_vram_bytes as the total
+	 * (and free = total) when it is nonzero and otherwise fails, so an unconfigured mock models a runtime
+	 * that cannot report VRAM. device_name_empty nonzero makes hipDeviceGetName succeed with an empty name.
+	 */
+	unsigned long long total_vram_bytes;
+	int                device_name_empty;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);

@@ -37,7 +37,7 @@ void print_usage(const char *prog)
 		"                              (default: single-metal)\n\n"
 		"Multi-GPU Placement:\n"
 		"  --split-layer <N>           Layer split index (0 = auto VRAM/bandwidth aware)\n"
-		"  --hip-vram-budget-gb <GB>   R9700 VRAM budget for auto layer/expert split (default: 28.0)\n"
+		"  --hip-vram-budget-gb <GB>   HIP GPU VRAM budget for auto layer/expert split (default: auto from GPU VRAM, fallback 28.0)\n"
 		"  --expert-ratio <float>      Fraction of routed experts on worker GPU (0 = auto)\n"
 		"  --first-gpu <dev>           Primary/first GPU (cpu|metal|hip; default: hip for layer-split,\n"
 		"                              metal for expert-split)\n"
@@ -77,7 +77,7 @@ void print_usage(const char *prog)
 		"  --dump-logits               Print top-5 final step logits to stderr\n"
 		"  --hip-lib <path>            Path to libamdhip64.dylib (or CINDER_HIP_LIB)\n"
 		"  --matmul-path <path>        Matmul path: auto | scalar | wmma | mpp (default: auto)\n"
-		"  --no-hip-graph              Disable HIP Graph decode capture on R9700 (or CINDER_NO_HIP_GRAPH=1)\n"
+		"  --no-hip-graph              Disable HIP Graph decode capture on the HIP GPU (or CINDER_NO_HIP_GRAPH=1)\n"
 		"  --hsaco <path>              Path to r9700_ops.hsaco (or CINDER_HSACO)\n"
 		"  --help / -h                 Show this help message\n",
 		prog ? prog : "cinder-infer");

@@ -71,6 +71,7 @@ struct HipApi {
 	hipError_t (*hipGetDeviceCount)(int *) = nullptr;
 	hipError_t (*hipSetDevice)(int) = nullptr;
 	hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
+	hipError_t (*hipMemGetInfo)(size_t *, size_t *) = nullptr; /* optional: minimal runtimes may lack it */
 	const char *(*hipGetErrorName)(hipError_t) = nullptr;
 
 	hipError_t (*hipMalloc)(void **, size_t) = nullptr;
@@ -216,18 +217,15 @@ bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
 	return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), sz));
 }
 
-const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &device_name_out)
+const HipApi *acquire_hip_api(const std::string &hip_lib_path)
 {
 	static std::mutex g_mu;
 	static HipApi     g_api;
 	static bool       g_ready = false;
-	static std::string g_dev_name;
 
 	std::lock_guard<std::mutex> lk(g_mu);
-	if (g_ready) {
-		device_name_out = g_dev_name;
+	if (g_ready)
 		return &g_api;
-	}
 
 	std::string resolved = resolve_hip_lib_path(hip_lib_path);
 	if (resolved.empty()) {
@@ -252,6 +250,7 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 	ok &= load_sym(dl, "hipSetDevice",             api.hipSetDevice);
 	ok &= load_sym(dl, "hipDeviceGetName",         api.hipDeviceGetName);
 	(void)load_sym(dl, "hipGetErrorName",          api.hipGetErrorName, false);
+	(void)load_sym(dl, "hipMemGetInfo",            api.hipMemGetInfo, false);
 	ok &= load_sym(dl, "hipMalloc",                api.hipMalloc);
 	ok &= load_sym(dl, "hipFree",                  api.hipFree);
 	ok &= load_sym(dl, "hipHostMalloc",            api.hipHostMalloc);
@@ -299,21 +298,33 @@ const HipApi *acquire_hip_api(const std::string &hip_lib_path, std::string &devi
 		return nullptr;
 	}
 
-	char name[128];
-	std::memset(name, 0, sizeof(name));
-	if (api.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0) == kHipSuccess &&
-	    name[0] != '\0') {
-		g_dev_name = name;
-	} else {
-		g_dev_name = "AMD Radeon AI PRO R9700 (gfx1201)";
-	}
-
 	api.graph = load_hip_graph_api(dl);
 
 	g_api   = api;
 	g_ready = true;
-	device_name_out = g_dev_name;
 	return &g_api;
+}
+
+/* Device 0 marketing name, or a generic label when the runtime reports none. */
+std::string query_hip_device_name(const HipApi &api)
+{
+	char name[128];
+	std::memset(name, 0, sizeof(name));
+	if (api.hipDeviceGetName(name, static_cast<int>(sizeof(name)), 0) == kHipSuccess &&
+	    name[0] != '\0')
+		return std::string(name);
+	return "AMD GPU (HIP)";
+}
+
+/* Device 0 total memory in bytes via the optional hipMemGetInfo; 0 when unavailable or failed. */
+uint64_t query_hip_total_vram(const HipApi &api)
+{
+	if (!api.hipMemGetInfo)
+		return 0u;
+	size_t free_b = 0u, total_b = 0u;
+	if (api.hipMemGetInfo(&free_b, &total_b) != kHipSuccess)
+		return 0u;
+	return static_cast<uint64_t>(total_b);
 }
 
 inline unsigned int align16_u32(size_t n)
@@ -706,7 +717,7 @@ public:
 
 	int init(const std::string &hip_lib_path, const std::string &hsaco_path)
 	{
-		hip_ = acquire_hip_api(hip_lib_path, device_name_);
+		hip_ = acquire_hip_api(hip_lib_path);
 		if (!hip_)
 			return -ENODEV;
 
@@ -716,6 +727,8 @@ public:
 				     hrc, hip_err_str(hip_, hrc));
 			return -EIO;
 		}
+		device_name_      = query_hip_device_name(*hip_);
+		total_vram_bytes_ = query_hip_total_vram(*hip_);
 
 		hip_alloc_fns_.host_malloc             = hip_->hipHostMalloc;
 		hip_alloc_fns_.host_get_device_pointer = hip_->hipHostGetDevicePointer;
@@ -798,6 +811,7 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Hip; }
 	std::string device_name() const override { return device_name_; }
+	uint64_t total_vram_bytes() const override { return total_vram_bytes_; }
 
 	/*
 	 * HIP has no Metal 4 MPP path: Auto, Scalar and Wmma are accepted (Auto resolves to the RDNA 4
@@ -7925,6 +7939,7 @@ private:
 
 	const HipApi               *hip_ = nullptr;
 	std::string                 device_name_;
+	uint64_t                    total_vram_bytes_ = 0u;
 	struct cinder_metal_hip_fns hip_alloc_fns_{};
 
 	hipModule_t  module_       = nullptr;
