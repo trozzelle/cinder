@@ -10,10 +10,12 @@
 
 #include "cinder_gpu_host.h"
 #include "cinder_kfd_sysfs.h"
+#include "cinder_power_config.h"
 #include "cinder_slab_pool.h"
 #include "cinder_wire.h"
 #include "cinderd_device.h"
 #include "cinderd_hsa.h"
+#include "cinderd_power.h"
 #include "tinygpu_bridge.h"
 
 #include <errno.h>
@@ -53,6 +55,7 @@ CINDER_STATIC_ASSERT(CINDER_SLAB_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
 static struct pci_dev     *g_pdev = NULL;
 static struct rt_drm_info *g_drm_info = NULL;
 static pthread_mutex_t     g_drm_info_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cinderd_power *g_power = NULL;
 static uint64_t            g_start_ns = 0;
 static int                 g_listen_fd = -1;
 static int                 g_lock_fd = -1;
@@ -423,6 +426,25 @@ static void close_drm_info(void)
 	pthread_mutex_unlock(&g_drm_info_lock);
 }
 
+static void fill_power_telemetry(struct cinder_telemetry_resp *t)
+{
+	struct cinder_power_telemetry ptel;
+	if (!g_power)
+		return;
+	memset(&ptel, 0, sizeof(ptel));
+	cinderd_power_telemetry_snapshot(g_power, &ptel);
+	if (ptel.power_cap_valid) {
+		t->power_cap_w         = ptel.power_cap_w;
+		t->power_cap_default_w = ptel.power_cap_default_w;
+		t->sensor_valid_mask |= CINDER_SENSOR_POWER_CAP_VALID;
+	}
+	if (ptel.fan_valid) {
+		t->fan_rpm     = ptel.fan_rpm;
+		t->fan_pwm_pct = ptel.fan_pwm_pct;
+		t->sensor_valid_mask |= CINDER_SENSOR_FAN_VALID;
+	}
+}
+
 static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
 			     const struct cinder_msg_hdr *hdr)
 {
@@ -471,11 +493,15 @@ static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
 				snap.sensor_valid_mask |= CINDER_SENSOR_MEM_VALID;
 			}
 
+			fill_power_telemetry(&snap);
+
 			g_sensor_cache.snapshot = snap;
 			g_sensor_cache.timestamp_ns = monotonic_ns();
 			g_sensor_cache.valid = true;
 		}
 		resp = g_sensor_cache.snapshot;
+	} else {
+		fill_power_telemetry(&resp);
 	}
 	pthread_mutex_unlock(&g_drm_info_lock);
 
@@ -851,6 +877,46 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		handle_telemetry(conn, peer, hdr);
 		return;
 
+	case CINDER_OP_POWER_GET: {
+		struct cinder_power_state_resp resp;
+		if (!g_power) {
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+						       -CINDER_LX_ENODEV, NULL, 0);
+			return;
+		}
+		memset(&resp, 0, sizeof(resp));
+		int32_t r = cinderd_power_get(g_power, &resp);
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r,
+					       r == 0 ? &resp : NULL, r == 0 ? (uint32_t)sizeof(resp) : 0);
+		return;
+	}
+
+	case CINDER_OP_POWER_SET: {
+		struct cinder_power_set_req req;
+		struct cinder_power_state_resp resp;
+		if (hdr->payload_len != sizeof(req)) {
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+						       -CINDER_LX_EINVAL, NULL, 0);
+			return;
+		}
+		if (!g_power) {
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
+						       -CINDER_LX_ENODEV, NULL, 0);
+			return;
+		}
+		memcpy(&req, payload, sizeof(req));
+		memset(&resp, 0, sizeof(resp));
+		int32_t r = cinderd_power_apply(g_power, &req, &resp);
+		if (r == 0) {
+			pthread_mutex_lock(&g_drm_info_lock);
+			g_sensor_cache.valid = false;
+			pthread_mutex_unlock(&g_drm_info_lock);
+		}
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r,
+					       r == 0 ? &resp : NULL, r == 0 ? (uint32_t)sizeof(resp) : 0);
+		return;
+	}
+
 	default:
 		if (hdr->op >= CINDER_OP_HSA_INFO && hdr->op < CINDER_OP_IMPORT_IOSURF) {
 			cinderd_hsa_handle(peer, &g_dart_slabs, &conn->hsa, (int)conn->peer_pid,
@@ -1058,7 +1124,18 @@ static int open_listen_socket(void)
 static void usage(const char *argv0)
 {
 	fprintf(stderr,
-		"Usage: %s [--socket PATH] [--reset] [--slabs N] [--max-slabs M] [--slab-mib S] [--irq-poll-us U]\n",
+		"Usage: %s [options]\n"
+		"  --socket PATH        Unix socket path\n"
+		"  --reset | --no-reset reset GPU on open (default: reset)\n"
+		"  --slabs N            initial DART slabs\n"
+		"  --max-slabs M        maximum DART slabs\n"
+		"  --slab-mib S         slab size in MiB\n"
+		"  --irq-poll-us U      IRQ poll interval in microseconds\n"
+		"  --power-limit W      boot-time power cap override, 1..2000 W (not persisted)\n"
+		"  --power-config PATH  power.json path (default: $CINDER_POWER_CONFIG, XDG/HOME config)\n"
+		"  --no-power-config    do not load or save power.json\n"
+		"  --no-overdrive       do not enable SMU OverDrive (disables fan/acoustic tuning)\n"
+		"  -h, --help           show this help\n",
 		argv0);
 }
 
@@ -1072,6 +1149,11 @@ int main(int argc, char **argv)
 	hcfg.bridge.slab_size_bytes = 64ULL << 20;
 	hcfg.bridge.reset_on_open   = true;
 	hcfg.bridge.irq_poll_us     = 50;
+	hcfg.enable_overdrive       = true;
+
+	uint32_t cli_power_limit_w = 0;
+	bool     use_power_config  = true;
+	const char *power_config_arg = NULL;
 
 	struct cinder_gpu_host *host = NULL;
 
@@ -1094,6 +1176,27 @@ int main(int argc, char **argv)
 			hcfg.bridge.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
 		} else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc) {
 			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
+		} else if (strcmp(argv[i], "--power-limit") == 0 && i + 1 < argc) {
+			const char *a = argv[++i];
+			char *end = NULL;
+			unsigned long long v = 0;
+			errno = 0;
+			if (a[0] >= '0' && a[0] <= '9')
+				v = strtoull(a, &end, 10);
+			if (!end || *end != '\0' || errno != 0 || v < 1 || v > 2000) {
+				fprintf(stderr, "[cinderd] invalid --power-limit '%s' (expected 1..2000 W)\n", a);
+				return 2;
+			}
+			cli_power_limit_w = (uint32_t)v;
+		} else if (strcmp(argv[i], "--power-config") == 0 && i + 1 < argc) {
+			power_config_arg = argv[++i];
+		} else if (strcmp(argv[i], "--no-power-config") == 0) {
+			use_power_config = false;
+		} else if (strcmp(argv[i], "--no-overdrive") == 0) {
+			hcfg.enable_overdrive = false;
+		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			usage(argv[0]);
+			return 0;
 		} else {
 			usage(argv[0]);
 			return 2;
@@ -1128,6 +1231,32 @@ int main(int argc, char **argv)
 
 	if (cinderd_device_init(g_pdev) != 0) {
 		fprintf(stderr, "[cinderd] Warning: KFD compute device unavailable (DRM-only mode)\n");
+	} else if (cinderd_device_adev() != NULL) {
+		char cfg_path[1024];
+		const char *cfg = NULL;
+		cfg_path[0] = '\0';
+		if (use_power_config) {
+			if (power_config_arg) {
+				cfg = power_config_arg;
+			} else if (cinder_power_config_default_path(cfg_path, sizeof(cfg_path)) == 0) {
+				cfg = cfg_path;
+			} else {
+				fprintf(stderr, "[cinderd] Warning: no power config path; persistence disabled\n");
+			}
+		}
+		g_power = cinderd_power_create(cinderd_power_amdgpu_ops(), cinderd_device_adev(),
+					       cfg, cfg != NULL);
+		if (!g_power) {
+			fprintf(stderr, "[cinderd] Warning: power manager unavailable\n");
+		} else {
+			cinderd_power_apply_startup(g_power, cli_power_limit_w);
+			struct cinder_power_state_resp ps;
+			memset(&ps, 0, sizeof(ps));
+			if (cinderd_power_get(g_power, &ps) == 0)
+				fprintf(stderr, "[cinderd] Power cap %u W (default %u, range %u..%u W)\n",
+					ps.power_limit_current_w, ps.power_limit_default_w,
+					ps.power_limit_min_w, ps.power_limit_max_w);
+		}
 	}
 
 	if (rt_drm_info_open(g_pdev, &g_drm_info) != 0) {
@@ -1245,6 +1374,8 @@ int main(int argc, char **argv)
 
 	rt_lx_retire_drain();
 	close_drm_info();
+	cinderd_power_destroy(g_power);
+	g_power = NULL;
 	cinderd_device_shutdown();
 	cinder_gpu_host_dump_klog(host);
 
@@ -1265,6 +1396,8 @@ int main(int argc, char **argv)
 
 err_drm_info:
 	close_drm_info();
+	cinderd_power_destroy(g_power);
+	g_power = NULL;
 	cinderd_device_shutdown();
 	cinder_gpu_host_close(host);
 err_lock:

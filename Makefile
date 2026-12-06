@@ -739,7 +739,7 @@ build/cinderd_device.o: src/cinderd_device.c src/cinderd_device.h src/cinder_kfd
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/cinderd_device.c -o $@
 
-build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_kfd_sysfs.h src/cinder_slab_pool.h src/cinder_wire.h src/cinderd_device.h src/cinderd_hsa.h src/tinygpu_bridge.h
+build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_kfd_sysfs.h src/cinder_slab_pool.h src/cinder_wire.h src/cinderd_device.h src/cinderd_hsa.h src/cinder_power_config.h src/cinderd_power.h src/tinygpu_bridge.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/cinderd.c -o $@
 
