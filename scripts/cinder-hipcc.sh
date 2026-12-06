@@ -73,6 +73,10 @@ find_lld_bin() {
     echo "$CINDER_LLD_BIN"
     return
   fi
+  if [[ -n "${CINDER_CLANG:-}" && -x "$CLANG_BIN/ld.lld" ]]; then
+    echo "$CLANG_BIN"
+    return 0
+  fi
   local prefixes=() hp prefix candidate
   hp="$(homebrew_prefix)"
   [[ -n "$hp" ]] && prefixes+=("$hp")
@@ -93,8 +97,8 @@ find_lld_bin() {
 CLANG="$(find_clang || true)"
 [[ -n "$CLANG" && -x "$CLANG" ]] || { echo "cinder-hipcc: clang++ not found (brew install llvm@22 lld@22)" >&2; exit 1; }
 
-LLD_BIN="$(find_lld_bin || true)"
 CLANG_BIN="$(dirname "$CLANG")"
+LLD_BIN="$(find_lld_bin || true)"
 if [[ -n "$LLD_BIN" ]]; then
   export PATH="$LLD_BIN:$CLANG_BIN:$PATH"
 else

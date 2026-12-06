@@ -229,9 +229,9 @@ $(MLG_LIB):
 	@echo "error: $(MLG_LIB) not built; run 'make lib-cinder' first" >&2
 	@exit 1
 
-$(MLG_DRM_OBJS): | $(LINUX_DIR)/include/uapi/drm/drm.h
+$(MLG_DRM_OBJS) $(LIBDRM_MLG_HEADERS): | $(LINUX_DIR)/include/uapi/drm/drm.h
 
-$(LINUX_DIR)/include/uapi/drm/drm.h:
+$(LINUX_DIR)/include/uapi/%:
 	@echo "error: $(LINUX_DIR) headers missing; run 'scripts/fetch-mac-linuxgpu.sh' and 'make lib-cinder' (or '$(MLG_DIR)/scripts/bootstrap.sh --skip-firmware --from-make') first" >&2
 	@exit 1
 
