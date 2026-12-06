@@ -27,7 +27,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 is_apple_clang() {
   case "$1" in
-    /usr/bin/clang++|/Library/Developer/CommandLineTools/*|/Applications/Xcode*.app/*) return 0 ;;
+    /usr/bin/clang++|/Library/Developer/CommandLineTools/*|*.app/Contents/Developer/*) return 0 ;;
   esac
   return 1
 }
@@ -116,6 +116,7 @@ args=()
 saw_rocm_path=0
 saw_device_lib=0
 saw_opt=0
+device_compile=0
 want_rocm_arg=0
 want_devlib_arg=0
 
@@ -143,6 +144,7 @@ for arg in "$@"; do
 
   case "$arg" in
     --genco)
+      device_compile=1
       args+=(-x hip --cuda-device-only)
       ;;
     -O|-O0|-O1|-O2|-O3|-Os|-Oz|-Ofast|-Og)
@@ -179,13 +181,24 @@ for arg in "$@"; do
   esac
 done
 
+if (( device_compile )); then
+  [[ -n "$LLD_BIN" && -x "$LLD_BIN/ld.lld" ]] || [[ -x "$CLANG_BIN/ld.lld" ]] ||
+    command -v ld.lld >/dev/null 2>&1 ||
+    { echo "cinder-hipcc: ld.lld not found (brew install lld@22, or set CINDER_LLD_BIN)" >&2; exit 1; }
+fi
+
 # Match ROCm hipcc's default optimization level (-O3) when caller omits -O*.
 if (( ! saw_opt )); then
   args=(-O3 "${args[@]}")
 fi
 
-if (( ! saw_rocm_path )) && [[ -f "$ROCM_PATH/include/hip/hip_runtime.h" ]]; then
-  args+=("--rocm-path=$ROCM_PATH")
+if (( ! saw_rocm_path )); then
+  if [[ -f "$ROCM_PATH/include/hip/hip_runtime.h" ]]; then
+    args+=("--rocm-path=$ROCM_PATH")
+  elif (( device_compile )); then
+    echo "cinder-hipcc: $ROCM_PATH/include/hip/hip_runtime.h not found (run: make rocm-sysroot, or set CINDER_ROCM_PATH / pass --rocm-path)" >&2
+    exit 1
+  fi
 fi
 if (( ! saw_device_lib )) && [[ -f "$DEVICE_LIB/ocml.bc" ]]; then
   args+=("--rocm-device-lib-path=$DEVICE_LIB")

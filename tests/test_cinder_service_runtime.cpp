@@ -15,7 +15,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -433,6 +435,199 @@ void test_runtime_remove_and_path_traversal()
 	std::printf("  [PASS] runtime removal, shared-file preservation & path-traversal rejection\n");
 }
 
+/* Restores an environment variable (or its absence) when the scope ends. */
+struct EnvGuard {
+	std::string name;
+	bool        had = false;
+	std::string saved;
+
+	EnvGuard(const char *n, const char *value) : name(n)
+	{
+		if (const char *old = std::getenv(n)) {
+			had   = true;
+			saved = old;
+		}
+		if (value)
+			::setenv(n, value, 1);
+		else
+			::unsetenv(n);
+	}
+	~EnvGuard()
+	{
+		if (had)
+			::setenv(name.c_str(), saved.c_str(), 1);
+		else
+			::unsetenv(name.c_str());
+	}
+};
+
+/* Runs fn() while capturing everything it writes to stdout. */
+template <typename Fn>
+std::string capture_stdout(Fn &&fn)
+{
+	char tmpl[] = "/tmp/cinder_svcrt_test_out_XXXXXX";
+	const int fd = ::mkstemp(tmpl);
+	assert(fd >= 0);
+	std::fflush(stdout);
+	const int saved = ::dup(STDOUT_FILENO);
+	assert(saved >= 0);
+	assert(::dup2(fd, STDOUT_FILENO) >= 0);
+	fn();
+	std::fflush(stdout);
+	assert(::dup2(saved, STDOUT_FILENO) >= 0);
+	::close(saved);
+	::close(fd);
+	std::ifstream ifs(tmpl);
+	std::stringstream ss;
+	ss << ifs.rdbuf();
+	::unlink(tmpl);
+	return ss.str();
+}
+
+void write_exec_script(const std::string &path, const char *body)
+{
+	touch_file(path, std::string("#!/bin/sh\n") + body + "\n");
+	assert(::chmod(path.c_str(), 0755) == 0);
+}
+
+void test_service_plist_environment_and_path()
+{
+	const InstallPaths paths = make_fake_installed_paths("/opt/cinder");
+	const std::string logs_dir = "/tmp/CinderLogs";
+	ServiceInstallConfig cfg;
+	cfg.socket_path = "/tmp/cinderd.sock";
+	cfg.server_kind = ServiceServerKind::CinderServe;
+	cfg.model_path  = "/models/m.gguf";
+
+	/* LaunchAgent PATH: custom Homebrew prefix and the Cinder bin dir are searched. */
+	{
+		EnvGuard brew("HOMEBREW_PREFIX", "/custom/brew/");
+		const std::string pd = render_cinderd_plist(paths, cfg, logs_dir);
+		assert(pd.find("/custom/brew/bin:/opt/homebrew/bin:/usr/local/bin:/opt/cinder/bin:/usr/bin") != std::string::npos);
+	}
+	{
+		EnvGuard brew("HOMEBREW_PREFIX", nullptr);
+		const std::string pd = render_cinderd_plist(paths, cfg, logs_dir);
+		assert(pd.find("<string>/opt/homebrew/bin:/usr/local/bin:/opt/cinder/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>") !=
+		       std::string::npos);
+	}
+
+	/* Config-location overrides reach the daemon, which reads power.json itself. */
+	{
+		EnvGuard pc("CINDER_POWER_CONFIG", "/etc/cinder/power.json");
+		EnvGuard xdg("XDG_CONFIG_HOME", "/srv/test/.xdg");
+		const std::string pd = render_cinderd_plist(paths, cfg, logs_dir);
+		assert(pd.find("<key>CINDER_POWER_CONFIG</key>") != std::string::npos);
+		assert(pd.find("<string>/etc/cinder/power.json</string>") != std::string::npos);
+		assert(pd.find("<key>XDG_CONFIG_HOME</key>") != std::string::npos);
+		assert(pd.find("<string>/srv/test/.xdg</string>") != std::string::npos);
+	}
+	{
+		EnvGuard pc("CINDER_POWER_CONFIG", "");
+		EnvGuard xdg("XDG_CONFIG_HOME", nullptr);
+		const std::string pd = render_cinderd_plist(paths, cfg, logs_dir);
+		assert(pd.find("CINDER_POWER_CONFIG") == std::string::npos);
+		assert(pd.find("XDG_CONFIG_HOME") == std::string::npos);
+	}
+
+	/* Metalscope state dir follows the managed server. */
+	{
+		EnvGuard sd("CINDER_SCOPE_DIR", "/srv/test/scope-state");
+		const std::string ps = render_cinder_serve_plist(paths, cfg, logs_dir);
+		assert(ps.find("<key>CINDER_SCOPE_DIR</key>") != std::string::npos);
+		assert(ps.find("<string>/srv/test/scope-state</string>") != std::string::npos);
+	}
+	{
+		EnvGuard sd("CINDER_SCOPE_DIR", nullptr);
+		assert(render_cinder_serve_plist(paths, cfg, logs_dir).find("CINDER_SCOPE_DIR") == std::string::npos);
+	}
+	std::printf("  [PASS] LaunchAgent PATH and config environment forwarding\n");
+}
+
+void test_dock_agent_python_selection()
+{
+	const std::string tmp = make_temp_dir("py");
+	assert(::mkdir((tmp + "/brew").c_str(), 0755) == 0);
+	assert(::mkdir((tmp + "/brew/bin").c_str(), 0755) == 0);
+	write_exec_script(tmp + "/brew/bin/python3", "exit 0");
+	write_exec_script(tmp + "/broken-python", "exit 1");
+	write_exec_script(tmp + "/good-python", "exit 0");
+
+	const InstallPaths paths = make_fake_installed_paths("/opt/cinder");
+	ServiceInstallConfig cfg;
+	cfg.dock_host = "http://dock.local";
+
+	{
+		/* CINDER_PYTHON wins when it runs. */
+		EnvGuard py("CINDER_PYTHON", (tmp + "/good-python").c_str());
+		EnvGuard brew("HOMEBREW_PREFIX", (tmp + "/brew").c_str());
+		const std::string p = render_dock_agent_plist(paths, cfg, "/tmp/CinderLogs");
+		assert(p.find("<string>" + tmp + "/good-python</string>") != std::string::npos);
+	}
+	{
+		/* A candidate that exists but does not run is skipped for the next working one. */
+		EnvGuard py("CINDER_PYTHON", (tmp + "/broken-python").c_str());
+		EnvGuard brew("HOMEBREW_PREFIX", (tmp + "/brew").c_str());
+		const std::string p = render_dock_agent_plist(paths, cfg, "/tmp/CinderLogs");
+		assert(p.find("<string>" + tmp + "/brew/bin/python3</string>") != std::string::npos);
+		assert(p.find(tmp + "/broken-python") == std::string::npos);
+	}
+	rm_rf(tmp);
+	std::printf("  [PASS] dock-agent python3 selection skips non-running candidates\n");
+}
+
+void test_in_tree_runtime_manages_install_prefix()
+{
+	const std::string tmp    = make_temp_dir("intree");
+	const std::string prefix = tmp + "/home-prefix";
+	assert(::mkdir(prefix.c_str(), 0755) == 0);
+	assert(::mkdir((prefix + "/lib").c_str(), 0755) == 0);
+	assert(::mkdir((prefix + "/share").c_str(), 0755) == 0);
+	assert(::mkdir((prefix + "/share/cinder").c_str(), 0755) == 0);
+	touch_file(prefix + "/lib/libhsa-runtime64.dylib");
+
+	InstallManifest m;
+	m.version = "0.2.0";
+	m.runtimes.push_back(RuntimeRecord{"core", "0.2.0", {"bin/cinder"}});
+	m.runtimes.push_back(RuntimeRecord{"hsa", "0.2.0", {"lib/libhsa-runtime64.dylib"}});
+	std::string err;
+	assert(save_install_manifest(prefix + "/share/cinder/install.json", m, &err) == 0);
+
+	/* In-tree layout: <repo>/build has no manifest of its own. */
+	InstallPaths paths;
+	paths.mode          = LayoutMode::InTree;
+	paths.root          = tmp + "/repo";
+	paths.bin_dir       = tmp + "/repo/build";
+	paths.libexec_dir   = tmp + "/repo/build";
+	paths.lib_dir       = tmp + "/repo/build";
+	paths.share_dir     = tmp + "/repo/build";
+	paths.manifest_path = tmp + "/repo/build/install.json";
+
+	EnvGuard home("CINDER_HOME", prefix.c_str());
+
+	const std::string listed = capture_stdout([&] { assert(cmd_runtime(paths, {"list", "--json"}) == 0); });
+	cinder::JsonValue parsed;
+	assert(cinder::json_parse(listed, parsed) == 0);
+	assert(parsed.find("prefix")->as_string() == prefix);
+	assert(parsed.find("manifest_present")->as_bool(false));
+	bool hsa_installed = false;
+	for (const auto &r : parsed.find("runtimes")->as_array()) {
+		if (r.find("name")->as_string() == "hsa")
+			hsa_installed = r.find("installed")->as_bool(false);
+	}
+	assert(hsa_installed);
+
+	const std::string removed = capture_stdout([&] { assert(cmd_runtime(paths, {"remove", "hsa"}) == 0); });
+	assert(removed.find(prefix) != std::string::npos);
+	assert(!exists_path(prefix + "/lib/libhsa-runtime64.dylib"));
+	InstallManifest after;
+	assert(load_install_manifest(prefix + "/share/cinder/install.json", after, &err) == 0);
+	assert(after.runtimes.size() == 1u);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] in-tree `runtime list|remove` target the CINDER_HOME install prefix\n");
+}
+
 void test_stable_homebrew_opt_paths_in_plists()
 {
 	const std::string tmp = make_temp_dir("brew");
@@ -522,6 +717,9 @@ int main()
 	test_runtime_catalog_and_list();
 	test_runtime_remove_and_path_traversal();
 	test_stable_homebrew_opt_paths_in_plists();
+	test_service_plist_environment_and_path();
+	test_dock_agent_python_selection();
+	test_in_tree_runtime_manages_install_prefix();
 	std::printf("=== ALL test_cinder_service_runtime PASSED ===\n");
 	return 0;
 }

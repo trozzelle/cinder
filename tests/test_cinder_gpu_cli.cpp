@@ -433,6 +433,27 @@ void test_strict_fifo_both_reservation()
 	std::printf("  [PASS] strict_fifo_both_reservation\n");
 }
 
+void test_run_exports_selected_socket_to_child()
+{
+	const std::string root = make_temp_dir("run_sock");
+	const std::string state_dir = root + "/state";
+	FakeServiceFixture svc(root);
+	GpuPlatformOps ops = svc.make_ops();
+
+	/* The child sees the socket this scheduler was pointed at, not an ambient default. */
+	::setenv("CINDER_SOCKET", "/tmp/ambient.sock", 1);
+	auto res = run_gpu_captured(
+		{"run", "--device", "metal", "--socket", "/tmp/selected.sock", "--state-dir", state_dir, "--",
+		 "/bin/sh", "-c", "printf 'SOCK=%s\\n' \"$CINDER_SOCKET\""},
+		ops);
+	::unsetenv("CINDER_SOCKET");
+	assert(res.exit_code == 0);
+	assert(res.stdout_str.find("SOCK=/tmp/selected.sock\n") != std::string::npos);
+
+	rm_rf(root);
+	std::printf("  [PASS] run_exports_selected_socket_to_child\n");
+}
+
 void test_sync_run_stdin_exit_env_timeout_nowait()
 {
 	const std::string root = make_temp_dir("sync_run");
@@ -1073,6 +1094,7 @@ int main()
 	test_concurrent_metal_and_r9700_overlap();
 	test_strict_fifo_both_reservation();
 	test_sync_run_stdin_exit_env_timeout_nowait();
+	test_run_exports_selected_socket_to_child();
 	test_sigint_process_group_cleanup_and_reraise();
 	test_async_submit_wait_logs_and_cancel();
 	test_pause_resume_isolation_and_stop_services();

@@ -34,6 +34,11 @@
 #include <unistd.h>
 #include <vector>
 
+/* Defined in src/cli/cinder_models.cpp; not part of the public CLI header. */
+namespace cinder::cli {
+std::string resolve_hf_token(const std::string &cli_token);
+}
+
 using namespace cinder::cli;
 
 namespace {
@@ -267,6 +272,66 @@ void test_model_cache_list_resolve_remove()
 
 	rm_rf(tmp);
 	std::printf("  [PASS] cached model listing, resolution, removal & traversal guards\n");
+}
+
+void test_resolve_hf_token_precedence()
+{
+	const char *const kVars[] = {"HF_TOKEN", "HF_TOKEN_PATH", "HF_HOME", "XDG_CACHE_HOME", "HOME"};
+	std::vector<std::pair<std::string, std::string>> saved;
+	for (const char *v : kVars) {
+		const char *cur = std::getenv(v);
+		saved.emplace_back(v, cur ? std::string("1") + cur : std::string("0"));
+		::unsetenv(v);
+	}
+
+	const std::string tmp = make_temp_dir("hftok");
+	auto mk = [&](const std::string &rel) {
+		std::string cur = tmp;
+		size_t pos = 0u;
+		while (true) {
+			size_t slash = rel.find('/', pos);
+			if (slash == std::string::npos)
+				break;
+			cur += "/" + rel.substr(pos, slash - pos);
+			(void)::mkdir(cur.c_str(), 0755);
+			pos = slash + 1u;
+		}
+		return tmp + "/" + rel;
+	};
+	write_file_str(mk("home/.cache/huggingface/token"), "tok-home\n");
+	write_file_str(mk("xdg/huggingface/token"), "tok-xdg\n");
+	write_file_str(mk("hfhome/token"), "  tok-hfhome  \n");
+	write_file_str(mk("custom/tokenfile"), "tok-path\n");
+	write_file_str(mk("empty/token"), "\n");
+
+	::setenv("HOME", (tmp + "/home").c_str(), 1);
+	assert(resolve_hf_token("") == "tok-home");
+
+	::setenv("XDG_CACHE_HOME", (tmp + "/xdg").c_str(), 1);
+	assert(resolve_hf_token("") == "tok-xdg");
+
+	::setenv("HF_HOME", (tmp + "/hfhome").c_str(), 1);
+	assert(resolve_hf_token("") == "tok-hfhome");
+
+	::setenv("HF_TOKEN_PATH", (tmp + "/custom/tokenfile").c_str(), 1);
+	assert(resolve_hf_token("") == "tok-path");
+
+	/* An empty token file falls through to the next location. */
+	::setenv("HF_TOKEN_PATH", (tmp + "/empty/token").c_str(), 1);
+	assert(resolve_hf_token("") == "tok-hfhome");
+
+	::setenv("HF_TOKEN", "tok-env", 1);
+	assert(resolve_hf_token("") == "tok-env");
+	assert(resolve_hf_token("  tok-cli ") == "tok-cli");
+
+	for (const auto &kv : saved) {
+		if (kv.second[0] == '1')
+			::setenv(kv.first.c_str(), kv.second.c_str() + 1, 1);
+		else
+			::unsetenv(kv.first.c_str());
+	}
+	rm_rf(tmp);
+	std::printf("  [PASS] resolve_hf_token honors HF_TOKEN_PATH, HF_HOME and XDG_CACHE_HOME\n");
 }
 
 void test_parse_chat_args()
@@ -1118,6 +1183,7 @@ int main()
 	test_sse_stream_parser();
 	test_loopback_http_client();
 	test_pull_selects_hf_quant_config_and_detects_weight_format();
+	test_resolve_hf_token_precedence();
 	test_parse_chat_structured_tool_stats_flags();
 	test_chat_stats_footer_format();
 	test_chat_loopback_structured_tools_stats();

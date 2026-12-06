@@ -24,7 +24,7 @@ constexpr const char *kLabelServe     = "com.cinder.serve";
 constexpr const char *kLabelLoomServe = "com.cinder.loom-serve";
 constexpr const char *kLabelDockAgent = "com.cinder.dock-agent";
 
-constexpr const char *kDefaultLaunchPath =
+constexpr const char *kSystemLaunchPath =
 	"/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 constexpr const char *kWaitAndExecScript =
@@ -46,7 +46,41 @@ struct PlistSpec {
 	std::string                                     process_type = "Interactive";
 	uint32_t                                        exit_timeout = 30u;
 	std::string                                     log_path;
+	std::string                                     launch_path;
 };
+
+/*
+ * LaunchAgent PATH: a custom Homebrew prefix and the Cinder bin dir come
+ * ahead of the stock locations so the agent resolves the same tools as the CLI.
+ */
+std::string launch_agent_path(const InstallPaths &paths)
+{
+	std::string out;
+	auto add = [&out](const std::string &dir) {
+		if (dir.empty())
+			return;
+		const std::string padded_out = ":" + out + ":";
+		if (padded_out.find(":" + dir + ":") != std::string::npos)
+			return;
+		if (!out.empty())
+			out += ':';
+		out += dir;
+	};
+	if (const char *hb = std::getenv("HOMEBREW_PREFIX"); hb && hb[0] != '\0') {
+		std::string prefix = hb;
+		while (prefix.size() > 1u && prefix.back() == '/')
+			prefix.pop_back();
+		add(prefix + "/bin");
+	}
+	add("/opt/homebrew/bin");
+	add("/usr/local/bin");
+	add(paths.bin_dir);
+	add("/usr/bin");
+	add("/bin");
+	add("/usr/sbin");
+	add("/sbin");
+	return out;
+}
 
 std::string render_plist_xml(const PlistSpec &spec)
 {
@@ -66,7 +100,8 @@ std::string render_plist_xml(const PlistSpec &spec)
 	    << "\t<key>EnvironmentVariables</key>\n"
 	    << "\t<dict>\n"
 	    << "\t\t<key>PATH</key>\n"
-	    << "\t\t<string>" << xml_escape(kDefaultLaunchPath) << "</string>\n";
+	    << "\t\t<string>" << xml_escape(spec.launch_path.empty() ? kSystemLaunchPath : spec.launch_path)
+	    << "</string>\n";
 	for (const auto &kv : spec.env_vars) {
 		oss << "\t\t<key>" << xml_escape(kv.first) << "</key>\n"
 		    << "\t\t<string>" << xml_escape(kv.second) << "</string>\n";
@@ -104,13 +139,73 @@ std::string cinder_cli_binary_path(const InstallPaths &paths)
 	return "cinder";
 }
 
+/* True when `bin -c 'import sys'` exits 0 (rejects dangling shims and unlicensed stubs). */
+bool python3_runs(const std::string &bin)
+{
+	const pid_t pid = ::fork();
+	if (pid < 0)
+		return false;
+	if (pid == 0) {
+		const int devnull = ::open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			::dup2(devnull, STDIN_FILENO);
+			::dup2(devnull, STDOUT_FILENO);
+			::dup2(devnull, STDERR_FILENO);
+			::close(devnull);
+		}
+		::execl(bin.c_str(), bin.c_str(), "-c", "import sys", static_cast<char *>(nullptr));
+		_exit(127);
+	}
+	int status = 0;
+	while (::waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return false;
+	}
+	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/*
+ * python3 for the dock agent: $CINDER_PYTHON, then Homebrew, then PATH, then
+ * /usr/bin. Returns the first candidate that executes, else the first
+ * executable one, else /usr/bin/python3.
+ */
 std::string find_python3_bin()
 {
-	for (const char *cand : {"/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"}) {
-		if (::access(cand, X_OK) == 0)
-			return std::string(cand);
+	std::vector<std::string> cands;
+	if (const char *env = std::getenv("CINDER_PYTHON"); env && env[0] != '\0')
+		cands.emplace_back(env);
+	if (const char *hb = std::getenv("HOMEBREW_PREFIX"); hb && hb[0] != '\0') {
+		std::string prefix = hb;
+		while (prefix.size() > 1u && prefix.back() == '/')
+			prefix.pop_back();
+		cands.push_back(prefix + "/bin/python3");
 	}
-	return "/usr/bin/python3";
+	cands.emplace_back("/opt/homebrew/bin/python3");
+	cands.emplace_back("/usr/local/bin/python3");
+	if (const char *path = std::getenv("PATH"); path && path[0] != '\0') {
+		const std::string all = path;
+		size_t pos = 0u;
+		while (pos <= all.size()) {
+			size_t end = all.find(':', pos);
+			if (end == std::string::npos)
+				end = all.size();
+			if (end > pos && all[pos] == '/')
+				cands.push_back(all.substr(pos, end - pos) + "/python3");
+			pos = end + 1u;
+		}
+	}
+	cands.emplace_back("/usr/bin/python3");
+
+	std::string first_exec;
+	for (const auto &cand : cands) {
+		if (::access(cand.c_str(), X_OK) != 0)
+			continue;
+		if (first_exec.empty())
+			first_exec = cand;
+		if (python3_runs(cand))
+			return cand;
+	}
+	return first_exec.empty() ? std::string("/usr/bin/python3") : first_exec;
 }
 
 std::string format_host_port(const std::string &host, uint16_t port)
@@ -589,6 +684,7 @@ std::string render_cinderd_plist(const InstallPaths &raw_paths,
 	PlistSpec spec;
 	spec.label        = kLabelCinderd;
 	spec.working_dir  = paths.root;
+	spec.launch_path  = launch_agent_path(paths);
 	spec.process_type = "Interactive";
 	spec.exit_timeout = 30u;
 	spec.log_path     = logs_dir + "/cinderd.log";
@@ -605,8 +701,10 @@ std::string render_cinderd_plist(const InstallPaths &raw_paths,
 	}
 	if (cfg.no_overdrive)
 		spec.program_args.push_back("--no-overdrive");
-	if (const char *tg = std::getenv("CINDER_TINYGPU_APP"); tg && tg[0] != '\0')
-		spec.env_vars.emplace_back("CINDER_TINYGPU_APP", tg);
+	for (const char *name : {"CINDER_TINYGPU_APP", "CINDER_POWER_CONFIG", "XDG_CONFIG_HOME"}) {
+		if (const char *val = std::getenv(name); val && val[0] != '\0')
+			spec.env_vars.emplace_back(name, val);
+	}
 	return render_plist_xml(spec);
 }
 
@@ -618,6 +716,7 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 	PlistSpec spec;
 	spec.label        = kLabelServe;
 	spec.working_dir  = paths.root;
+	spec.launch_path  = launch_agent_path(paths);
 	spec.process_type = "Interactive";
 	spec.exit_timeout = 30u;
 	spec.log_path     = logs_dir + "/cinder-serve.log";
@@ -628,6 +727,8 @@ std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 	const std::string hsaco = find_hsaco_file(paths);
 	if (!hsaco.empty())
 		spec.env_vars.emplace_back("CINDER_HSACO", hsaco);
+	if (const char *scope_dir = std::getenv("CINDER_SCOPE_DIR"); scope_dir && scope_dir[0] != '\0')
+		spec.env_vars.emplace_back("CINDER_SCOPE_DIR", scope_dir);
 
 	std::vector<std::string> serve_flags = {"--model", cfg.model_path};
 	if (!cfg.serve_mode.empty()) {
@@ -669,6 +770,7 @@ std::string render_loom_serve_plist(const InstallPaths &raw_paths,
 	PlistSpec spec;
 	spec.label        = kLabelLoomServe;
 	spec.working_dir  = paths.root;
+	spec.launch_path  = launch_agent_path(paths);
 	spec.process_type = "Interactive";
 	spec.exit_timeout = 30u;
 	spec.log_path     = logs_dir + "/loom-serve.log";
@@ -703,6 +805,7 @@ std::string render_dock_agent_plist(const InstallPaths &raw_paths,
 	PlistSpec spec;
 	spec.label        = kLabelDockAgent;
 	spec.working_dir  = paths.root;
+	spec.launch_path  = launch_agent_path(paths);
 	spec.process_type = "Background";
 	spec.exit_timeout = 10u;
 	spec.log_path     = logs_dir + "/dock-agent.log";
@@ -892,6 +995,14 @@ int cmd_service(const InstallPaths &paths, const std::vector<std::string> &args)
 					     "cinder service install: cinder_dock_agent.py not found at %s "
 					     "(install with: cinder runtime install dock-agent)\n",
 					     dock_script.c_str());
+				return 1;
+			}
+			const std::string python_bin = find_python3_bin();
+			if (!python3_runs(python_bin)) {
+				std::fprintf(stderr,
+					     "cinder service install: python3 at %s does not run "
+					     "(install Python 3 or set CINDER_PYTHON)\n",
+					     python_bin.c_str());
 				return 1;
 			}
 		}

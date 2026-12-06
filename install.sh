@@ -9,6 +9,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ORIG_ARGS=("$@")
 
 PREFIX="${CINDER_HOME:-$HOME/.local/cinder}"
 BIN_DIR="$HOME/.local/bin"
@@ -23,6 +24,15 @@ TINYGPU_PINNED_COMMIT="c0d024f9ff0e1dc8fdf217f255da7101d91e8323"
 TINYGPU_ZIP_URL="https://github.com/tinygrad/tinygpu_releases/raw/${TINYGPU_PINNED_COMMIT}/TinyGPU.zip"
 TINYGPU_TEAM_ID="9YG3G8543N"
 TINYGPU_APP="/Applications/TinyGPU.app"
+if [[ -n "${CINDER_TINYGPU_APP:-}" ]]; then
+  # Accept the bundle or its Contents/MacOS/TinyGPU executable (matches `cinder doctor`).
+  TINYGPU_APP="$CINDER_TINYGPU_APP"
+  while [[ "$TINYGPU_APP" == */ && "$TINYGPU_APP" != "/" ]]; do TINYGPU_APP="${TINYGPU_APP%/}"; done
+  TINYGPU_APP="${TINYGPU_APP%/Contents/MacOS/TinyGPU}"
+  case "$TINYGPU_APP" in
+    /|"") printf 'install.sh: error: CINDER_TINYGPU_APP does not name a TinyGPU.app\n' >&2; exit 1 ;;
+  esac
+fi
 
 usage() {
   cat <<EOF
@@ -238,10 +248,12 @@ install_tinygpu_app() {
     die "TinyGPU.app TeamIdentifier mismatch (expected ${TINYGPU_TEAM_ID}); refusing to install"
   fi
 
-  if [[ -w "/Applications" ]]; then
+  local app_parent
+  app_parent="$(dirname "$TINYGPU_APP")"
+  if [[ -w "$app_parent" ]]; then
     /usr/bin/ditto "$staged_app" "$TINYGPU_APP"
   else
-    echo "    Copying TinyGPU.app into /Applications (sudo required)..."
+    echo "    Copying TinyGPU.app into $app_parent (sudo required)..."
     sudo /usr/bin/ditto "$staged_app" "$TINYGPU_APP"
   fi
 
@@ -262,17 +274,39 @@ install_tinygpu_app() {
 
 if (( NO_DEPS == 0 )); then
   # 1. Xcode Command Line Tools
-  if ! command -v clang >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! xcode-select -p >/dev/null 2>&1; then
+  # `clang --version` rejects the /usr/bin stub shim and unaccepted Xcode licenses.
+  if ! command -v make >/dev/null 2>&1 || ! xcode-select -p >/dev/null 2>&1 || ! clang --version >/dev/null 2>&1; then
     step "Xcode Command Line Tools not detected"
     xcode-select --install || true
+    rerun="$0"
+    for _arg in "${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}"; do
+      rerun+=" $(printf '%q' "$_arg")"
+    done
     cat <<EOF >&2
 
 Xcode Command Line Tools installation has been triggered.
-Wait for the macOS installer dialog to finish, then re-run:
-  $0 $*
+Wait for the macOS installer dialog to finish (or accept the Xcode license with
+'sudo xcodebuild -license'), then re-run:
+  $rerun
 EOF
     exit 1
   fi
+
+  # A full Xcode toolchain needs the separate MetalToolchain component before
+  # 'xcrun metal' can compile; without it Cinder uses its runtime MSL fallback.
+  case "$(xcode-select -p 2>/dev/null)" in
+    *.app/Contents/Developer)
+      if ! printf '' | xcrun metal -std=metal3.1 -x metal -c - -o /dev/null >/dev/null 2>&1; then
+        cat <<'EOF' >&2
+
+Note: the selected Xcode cannot compile Metal shaders (MetalToolchain component missing).
+Cinder falls back to compiling Metal kernels at runtime. To build the precompiled
+.metallib kernels, run:
+  xcodebuild -downloadComponent MetalToolchain
+EOF
+      fi
+      ;;
+  esac
 
   # 2. Homebrew
   if ! command -v brew >/dev/null 2>&1; then

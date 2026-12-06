@@ -151,6 +151,9 @@ int build_hipcc_plan(const InstallPaths &paths,
 		out.lld_bin_dir = env;
 	} else {
 		std::vector<std::string> cands;
+		/* An explicit CINDER_CLANG toolchain usually ships its own ld.lld next to clang++. */
+		if (const char *clang_env = std::getenv("CINDER_CLANG"); clang_env && clang_env[0] != '\0')
+			cands.push_back(dirname_of(out.clang_path));
 		if (const char *brew = std::getenv("HOMEBREW_PREFIX"); brew && brew[0] != '\0') {
 			const std::string prefix = normalize_prefix(brew);
 			cands.push_back(prefix + "/opt/lld@22/bin");

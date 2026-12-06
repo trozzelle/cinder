@@ -763,6 +763,145 @@ void test_hipcc_homebrew_prefix_and_path_lookup()
 	std::printf("  [PASS] cinder hipcc HOMEBREW_PREFIX & PATH toolchain lookup\n");
 }
 
+/* RAII env override for one test scope: restores the prior value (or unsets) on exit. */
+struct EnvGuard {
+	std::string name;
+	bool        had = false;
+	std::string saved;
+
+	EnvGuard(const char *n, const char *value) : name(n)
+	{
+		if (const char *old = std::getenv(n)) {
+			had   = true;
+			saved = old;
+		}
+		if (value)
+			::setenv(n, value, 1);
+		else
+			::unsetenv(n);
+	}
+	~EnvGuard()
+	{
+		if (had)
+			::setenv(name.c_str(), saved.c_str(), 1);
+		else
+			::unsetenv(name.c_str());
+	}
+};
+
+void test_hipcc_clang_env_probes_sibling_lld()
+{
+	InstallPaths paths;
+	paths.mode = LayoutMode::Installed;
+	auto no_file = [](const std::string &) { return false; };
+	auto exec    = [](const std::string &p) {
+		return p == "/custom/llvm/bin/clang++" || p == "/custom/llvm/bin/ld.lld" ||
+		       p == "/opt/homebrew/opt/lld@22/bin/ld.lld";
+	};
+	std::string err;
+
+	EnvGuard clang("CINDER_CLANG", "/custom/llvm/bin/clang++");
+	EnvGuard lld("CINDER_LLD_BIN", nullptr);
+	EnvGuard brew("HOMEBREW_PREFIX", nullptr);
+	EnvGuard rocm("CINDER_ROCM_PATH", nullptr);
+	EnvGuard devlib("CINDER_DEVICE_LIB", nullptr);
+
+	/* An explicit CINDER_CLANG toolchain's own ld.lld wins over the Homebrew lld@22 keg. */
+	HipccPlan plan;
+	assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+	assert(plan.clang_path == "/custom/llvm/bin/clang++");
+	assert(plan.lld_bin_dir == "/custom/llvm/bin");
+
+	/* Without a sibling ld.lld the Homebrew keg is still found. */
+	auto exec_no_sibling = [](const std::string &p) {
+		return p == "/custom/llvm/bin/clang++" || p == "/opt/homebrew/opt/lld@22/bin/ld.lld";
+	};
+	HipccPlan plan2;
+	assert(build_hipcc_plan(paths, {"--genco"}, plan2, err, exec_no_sibling, no_file) == 0);
+	assert(plan2.lld_bin_dir == "/opt/homebrew/opt/lld@22/bin");
+	std::printf("  [PASS] cinder hipcc CINDER_CLANG sibling ld.lld probe\n");
+}
+
+void test_doctor_prefix_honors_hip_overrides()
+{
+	InstallPaths paths;
+	paths.mode        = LayoutMode::InTree;
+	paths.root        = "/repo";
+	paths.bin_dir     = "/repo/build";
+	paths.libexec_dir = "/repo/build";
+	paths.lib_dir     = "/repo/build";
+	paths.share_dir   = "/repo/build";
+
+	DoctorProbes probes;
+	probes.is_arm64    = []() { return true; };
+	probes.file_exists = [](const std::string &p) {
+		if (p == "/custom/libamdhip64.dylib" || p == "/custom/ops.hsaco")
+			return true;
+		/* Default in-tree HIP artifacts are absent. */
+		return p.find("libamdhip64") == std::string::npos && p.find("r9700_ops.hsaco") == std::string::npos;
+	};
+	probes.run_cmd = [](const std::vector<std::string> &, std::string &out) {
+		out.clear();
+		return 1;
+	};
+	probes.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -1; };
+
+	auto prefix_status = [&](void) {
+		for (const auto &c : run_doctor_checks(paths, "/tmp/cinderd.sock", probes)) {
+			if (c.name == "prefix")
+				return c.status;
+		}
+		assert(!"prefix check missing");
+		return CheckStatus::Fail;
+	};
+
+	{
+		EnvGuard hip("CINDER_HIP_LIB", nullptr);
+		EnvGuard hsaco("CINDER_HSACO", nullptr);
+		assert(prefix_status() == CheckStatus::Warn);
+	}
+	{
+		EnvGuard hip("CINDER_HIP_LIB", "/custom/libamdhip64.dylib");
+		EnvGuard hsaco("CINDER_HSACO", "/custom/ops.hsaco");
+		assert(prefix_status() == CheckStatus::Pass);
+	}
+	{
+		/* An override that does not exist is reported, not silently replaced by the layout default. */
+		EnvGuard hip("CINDER_HIP_LIB", "/custom/missing/libamdhip64.dylib");
+		EnvGuard hsaco("CINDER_HSACO", "/custom/ops.hsaco");
+		assert(prefix_status() == CheckStatus::Warn);
+	}
+	std::printf("  [PASS] cinder doctor prefix honors CINDER_HIP_LIB / CINDER_HSACO\n");
+}
+
+void test_in_tree_llama_vulkan_binary_lookup()
+{
+	const std::string root = make_temp_dir("llama");
+	const std::string bin  = root + "/build";
+	assert(::mkdir(bin.c_str(), 0755) == 0);
+	assert(::mkdir((bin + "/llama-vulkan").c_str(), 0755) == 0);
+	assert(::mkdir((bin + "/llama-vulkan/bin").c_str(), 0755) == 0);
+	for (const char *name : {"llama-completion", "llama-bench", "test-backend-ops", "test-backend-sched-inputs"}) {
+		const std::string f = bin + "/llama-vulkan/bin/" + name;
+		touch_file(f, "#!/bin/sh\n");
+		assert(::chmod(f.c_str(), 0755) == 0);
+	}
+
+	InstallPaths paths;
+	paths.mode        = LayoutMode::InTree;
+	paths.root        = root;
+	paths.bin_dir     = bin;
+	paths.libexec_dir = bin;
+
+	for (const char *name : {"llama-completion", "llama-bench", "test-backend-ops", "test-backend-sched-inputs"})
+		assert(find_libexec_binary(paths, name) == bin + "/llama-vulkan/bin/" + name);
+	/* Binaries the llama-vulkan build does not produce are not mapped into that directory. */
+	assert(find_libexec_binary(paths, "llama-server") == bin + "/llama-server");
+
+	rm_rf(root);
+	std::printf("  [PASS] in-tree llama-vulkan binary lookup\n");
+}
+
 } /* namespace */
 
 int main()
@@ -775,6 +914,9 @@ int main()
 	test_doctor_portability_and_layout_hints();
 	test_stable_service_paths();
 	test_hipcc_homebrew_prefix_and_path_lookup();
+	test_hipcc_clang_env_probes_sibling_lld();
+	test_doctor_prefix_honors_hip_overrides();
+	test_in_tree_llama_vulkan_binary_lookup();
 	std::printf("=== ALL test_cinder_cli PASSED ===\n");
 	return 0;
 }

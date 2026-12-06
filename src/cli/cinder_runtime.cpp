@@ -170,6 +170,33 @@ void print_runtime_usage()
 	}
 }
 
+/*
+ * Prefix that `runtime list|install|remove` operate on. An installed layout
+ * manages itself; an in-tree build has no manifest of its own, so it manages
+ * the prefix `install.sh` targets ($CINDER_HOME, else ~/.local/cinder), which
+ * is where `runtime install` stages files.
+ */
+InstallPaths runtime_target_paths(const InstallPaths &paths)
+{
+	if (paths.mode == LayoutMode::Installed)
+		return paths;
+
+	InstallPaths target = paths;
+	if (const char *env = std::getenv("CINDER_HOME"); env && env[0] != '\0')
+		target.root = strip_trailing_slashes(env);
+	else if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+		target.root = std::string(home) + "/.local/cinder";
+	else
+		target.root = "/tmp/cinder";
+	target.mode          = LayoutMode::Installed;
+	target.bin_dir       = target.root + "/bin";
+	target.libexec_dir   = target.root + "/libexec/cinder";
+	target.lib_dir       = target.root + "/lib";
+	target.share_dir     = target.root + "/share/cinder";
+	target.manifest_path = target.share_dir + "/install.json";
+	return target;
+}
+
 } /* namespace */
 
 const std::vector<RuntimeCatalogEntry> &known_optional_runtimes()
@@ -401,6 +428,7 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 	}
 
 	const std::string &sub = args[0];
+	const InstallPaths target = runtime_target_paths(paths);
 
 	if (sub == "list") {
 		bool json_out = false;
@@ -416,10 +444,10 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 			}
 		}
 		InstallManifest manifest;
-		const bool has_manifest = (load_install_manifest(paths.manifest_path, manifest) == 0);
+		const bool has_manifest = (load_install_manifest(target.manifest_path, manifest) == 0);
 		std::string out = json_out
-					  ? format_runtime_list_json(paths, has_manifest ? &manifest : nullptr)
-					  : format_runtime_list_text(paths, has_manifest ? &manifest : nullptr);
+					  ? format_runtime_list_json(target, has_manifest ? &manifest : nullptr)
+					  : format_runtime_list_text(target, has_manifest ? &manifest : nullptr);
 		std::fwrite(out.data(), 1u, out.size(), stdout);
 		return 0;
 	}
@@ -461,7 +489,7 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		}
 
 		InstallManifest manifest;
-		const bool has_manifest = (load_install_manifest(paths.manifest_path, manifest) == 0);
+		const bool has_manifest = (load_install_manifest(target.manifest_path, manifest) == 0);
 
 		std::string source_root = source_override;
 		if (source_root.empty() && has_manifest && !manifest.source_root.empty())
@@ -486,16 +514,7 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 1;
 		}
 
-		std::string target_prefix;
-		if (paths.mode == LayoutMode::Installed) {
-			target_prefix = paths.root;
-		} else if (const char *env = std::getenv("CINDER_HOME"); env && env[0] != '\0') {
-			target_prefix = env;
-		} else if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
-			target_prefix = std::string(home) + "/.local/cinder";
-		} else {
-			target_prefix = "/tmp/cinder";
-		}
+		const std::string &target_prefix = target.root;
 
 		std::string csv;
 		for (size_t i = 0u; i < names.size(); ++i) {
@@ -538,12 +557,12 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 
 		for (const auto &name : names) {
 			std::string err;
-			int rc = remove_runtime_from_prefix(paths.root, paths.manifest_path, name, &err);
+			int rc = remove_runtime_from_prefix(target.root, target.manifest_path, name, &err);
 			if (rc != 0) {
 				std::fprintf(stderr, "cinder runtime remove: %s\n", err.c_str());
 				return 1;
 			}
-			std::printf("Removed runtime '%s' from %s\n", name.c_str(), paths.root.c_str());
+			std::printf("Removed runtime '%s' from %s\n", name.c_str(), target.root.c_str());
 		}
 		return 0;
 	}

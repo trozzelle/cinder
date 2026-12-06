@@ -8,7 +8,7 @@ Apple Silicon Macs support Thunderbolt 5 (`80 Gb/s`) but do not include a native
 
 On top of `cinderd`, Cinder provides:
 
-- **Unified Native CLI & Relocatable Packaging (`cinder`, `./install.sh`):** Zero-dependency C++20 entrypoint (`serve`, `chat`, `infer`, `scope`, `pull`, `models`, `daemon`, `gpu`, `status`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `version`) with executable-relative prefix resolution (`~/.local/cinder`), automatic prerequisite installation, and relocatable release archives (`make dist`).
+- **Unified Native CLI & Relocatable Packaging (`cinder`, `./install.sh`):** Zero-dependency C++20 entrypoint (`serve`, `chat`, `infer`, `scope`, `pull`, `models`, `daemon`, `gpu`, `status`, `power`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `version`) with executable-relative prefix resolution (`~/.local/cinder`), automatic prerequisite installation, and relocatable release archives (`make dist`).
 - **Persistent GPU Daemon & Telemetry (`cinderd`, `cinder-stat`):** Single-GPU ownership with per-client crash isolation, zero-copy `MAP_SHARED` DART slab transport, zero-leak client teardown, live GPU sensors/memory/DART telemetry, `launchd` background services, and optional Negent Dockr telemetry integration.
 - **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside an N-slot cross-GPU FIFO handoff ring (`cinder_metal_ring`) with ARM64 coherence barriers for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
 - **Heterogeneous Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`):** Self-contained C++20/ObjC++ LLM runtime with symmetric CPU, Metal 4 MSL, and AMD `gfx1201` HIP 7 backends:
@@ -25,7 +25,8 @@ On top of `cinderd`, Cinder provides:
 
 ## Requirements
 
-- **Host:** Apple Silicon Mac with Thunderbolt 5, macOS with **SIP enabled**, Xcode Command Line Tools, and Homebrew (`/opt/homebrew/bin`).
+- **Host:** Apple Silicon Mac with Thunderbolt 5, **macOS 15.0+** with **SIP enabled**, Xcode Command Line Tools, and Homebrew (`${HOMEBREW_PREFIX:-/opt/homebrew}/bin`).
+- **Metal toolchain (optional):** Command Line Tools alone cannot compile Metal shaders, so Cinder falls back to compiling its compiled-in MSL source at runtime. A full Xcode install plus its MetalToolchain component (`xcodebuild -downloadComponent MetalToolchain`) lets `make` precompile `metal_ops.metallib`; `metal4_ops.metallib` (Metal 4 MPP matmul) additionally needs a toolchain that supports `-std=metal4.0`, an `Apple10`-class GPU, and macOS 26+ at runtime.
 - **eGPU:** AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`, 32 GB GDDR6) in a Thunderbolt 5 eGPU enclosure.
 - **PCIe Transport:** Unmodified Apple-signed `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) installed in `/Applications/TinyGPU.app` (override with `CINDER_TINYGPU_APP`) and approved in System Settings.
 - **Optional toolchains:** Homebrew `llvm@22`, `lld@22`, `cmake`, and `ninja` (for HIP 7 / `loom-serve` builds); `meson`, `pkg-config`, `glslang`, `shaderc`, `vulkan-headers`, and `vulkan-loader` (for Mesa RADV / `llama.cpp` Vulkan builds).
@@ -197,7 +198,7 @@ cinder service install --model /path/to/model.gguf --mode layer-split --port 180
 # Daemon + loom-serve + Negent Dockr telemetry
 cinder service install --server loom-serve --model /path/to/loom-model \
   --preset chat-r9700 --listen 127.0.0.1:18080 \
-  --dock-host http://negent-dockr.local --dock-fallback-host http://<dock-ip>
+  --dock-host http://<dock-host>.local --dock-fallback-host http://<dock-ip>
 
 # Daemon only (when driving inference interactively or via llama-swap)
 cinder service install --no-server
@@ -246,15 +247,14 @@ cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
 
 #### Running External HIP 7 Applications
 
-With `make hip` complete (and Homebrew `llvm@22` and `lld@22` installed), compile device code objects with `cinder hipcc --genco` and run host code against Cinder's `libamdhip64.dylib`. `cinder hipcc` only builds device code (HSACO); host programs load it at runtime via `dlopen` of `libamdhip64.dylib` and `hipModuleLoadData`:
+With the HIP runtime installed (the `./install.sh` default, `cinder runtime install hip`, or `make hip` in a source checkout) and an AMDGPU-capable LLVM/LLD toolchain available, compile device code objects with `cinder hipcc --genco` and run host code against Cinder's `libamdhip64.dylib`. `cinder hipcc` only builds device code (HSACO); host programs load it at runtime via `dlopen` of `libamdhip64.dylib` and `hipModuleLoadData`:
 
 ```sh
-export CINDER_SOCKET=/tmp/cinderd.sock
-export CINDER_HIP_LIB="$PWD/build/hip/libamdhip64.dylib"   # override HIP runtime location if needed
-
 cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
 cinder exec hip -- ./your-hip-app [args...]
 ```
+
+`cinder exec hip` locates the HIP runtime in the installed prefix (or `build/hip/` in a source checkout) and exports `CINDER_SOCKET`, `CINDER_HIP_LIB`, `CINDER_ROCM_PATH`, and `CINDER_HSACO` to the child. Values you already exported are preserved, so `CINDER_HIP_LIB=/path/to/libamdhip64.dylib cinder exec hip -- ./your-hip-app` runs against a custom build. `cinder hipcc` finds Homebrew `llvm@22`/`lld@22` or the unversioned `llvm`/`lld` formulae (under `HOMEBREW_PREFIX` when set); set `CINDER_CLANG` to use another AMDGPU-capable `clang++` (its directory is also searched for `ld.lld` unless `CINDER_LLD_BIN` is set).
 
 > **Note:** Wrap R9700 commands with `cinder gpu run --device r9700 -- ...` (or run `cinder gpu pause r9700 --stop-services`) so managed resident VRAM consumers (`com.cinder.loom-serve`, `com.cinder.serve`) are yielded cleanly before launching another large HIP/Vulkan/engine client.
 
@@ -270,7 +270,7 @@ make engine-hsaco   # Compile R9700 gfx1201 inference kernels (build/engine/r970
 make test-engine-prefill-math  # Offline FlashAttention / Chunked DeltaNet eligibility, scratch sizing, and WY-vs-recurrence checks
 make exact-gate     # Layer 2 kernel exactness gate across scalar / WMMA / Metal 4 MPP paths (GEMM, MoE, FlashAttention, Chunked DeltaNet)
 make perf-gate      # Layer 2 dense, grouped-MoE, FlashAttention & Chunked DeltaNet microbenchmark (TFLOP/s, tok/s & speedups)
-make test-asan-cpu  # Format seam checks + headless ASan/UBSan offline suite (CPU, mock-HIP, grammar, server, CLI; no GPU required)
+make test-asan-cpu  # Format seam checks + headless ASan/UBSan offline suite (CPU, mock-HIP, grammar, server, CLI; no eGPU required)
 make test-asan      # test-asan-cpu plus the Metal ASan suites (quant, FP8, FP4, EXL3, Inkling 2, MLA, Glm5Next)
 make test-cinder-install  # Offline staging, otool -L relocatability, and dist archive checks
 make install        # Stage into relocatable prefix (PREFIX=..., EXTRA=..., NO_HIP=1)
@@ -279,7 +279,7 @@ make dist           # Produce relocatable macOS arm64 release tarball + SHA256SU
 
 ### Continuous Integration & Releases
 
-- **CI (`.github/workflows/ci.yml`):** Every push and pull request to `main` runs on a GitHub-hosted macOS `arm64` runner: `make check-format-seams`, `make cli`, the headless `make test-asan-cpu` suite (no GPU, `cinderd`, or `TinyGPU.app` required), and `make test-cinder-install` (staging, relocatability, `dist` archive, and Homebrew formula rendering).
+- **CI (`.github/workflows/ci.yml`):** Every push and pull request to `main` runs on a GitHub-hosted macOS `arm64` runner: `make check-format-seams`, `make cli`, the headless `make test-asan-cpu` suite (no eGPU, `cinderd`, or `TinyGPU.app` required), and `make test-cinder-install` (staging, relocatability, `dist` archive, and Homebrew formula rendering).
 - **Release (`.github/workflows/release.yml`):** Pushing a `vX.Y.Z` tag (or dispatching the workflow manually, where `dry_run` defaults to on and skips publishing) builds the macOS `arm64` release archive targeting macOS `15.0` (`MACOS_MIN_VERSION=15.0`, `cinder-<ver>-macos-arm64.tar.gz` with `SHA256SUMS`), verifies checksums, `otool -L` relocatability, and `minos 15.0` across staged artifacts, runs `make test-cinder-install`, renders the Homebrew formula with `scripts/render-homebrew-formula.sh` from `packaging/homebrew/cinder.rb.in`, and publishes the GitHub Release with the rendered `cinder.rb` attached; for stable (non-prerelease) versions it also opens a Homebrew tap formula pull request when a tap repository and token are configured. The R9700 HIP 7 runtime and `r9700_ops.hsaco` are included on all tagged releases and by default on manual dispatches (pass `include_hip: false` to omit).
 
 ## Documentation & Contributor Guides

@@ -4,7 +4,7 @@
 # Used by com.cinder.loom-serve LaunchAgent so boot/login startup never races cinderd.
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
