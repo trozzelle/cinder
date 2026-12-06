@@ -29,6 +29,7 @@
 #include "metal_quant_ops.h"
 #include "moe_grouping.h"
 #include "quant_format.h"
+#include "scope_types.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -779,7 +780,7 @@ public:
 		pass.pos  = pos;
 		pass.n    = n_tokens;
 		pass.row0 = 0u;
-		return run_visit_range_passes(&pass, 1u, v_start, v_end, n_tokens);
+		return run_visit_range_passes(&pass, 1u, v_start, v_end, n_tokens, /*is_batched=*/false);
 	}
 
 	int run_layer_range_batched(uint32_t layer_start,
@@ -813,7 +814,7 @@ public:
 			passes[i].n    = 1u;
 			passes[i].row0 = i;
 		}
-		return run_visit_range_passes(passes, n_items, v_start, v_end, n_items);
+		return run_visit_range_passes(passes, n_items, v_start, v_end, n_items, /*is_batched=*/true);
 	}
 
 	int final_norm_and_lm_head(uint32_t n_tokens, bool last_token_only, float *logits_out) override
@@ -893,6 +894,108 @@ public:
 			if (rc == 0)
 				std::memcpy(out_hidden, [scratch_.head_h contents],
 					    f32_bytes(static_cast<size_t>(n_tokens) * cfg_.d_model));
+		}
+		return rc;
+	}
+
+	void set_scope_context(const scope::ScopePlan *plan,
+			       scope::ScopeStepCapture *capture) override
+	{
+		scope_plan_    = plan;
+		scope_capture_ = capture;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+	}
+
+	void set_scope_context_batched(const scope::ScopePlan *const *plans,
+				       scope::ScopeStepCapture *const *captures,
+				       uint32_t n_items) override
+	{
+		scope_plan_    = nullptr;
+		scope_capture_ = nullptr;
+		scope_batch_plans_.clear();
+		scope_batch_captures_.clear();
+		if (plans && captures && n_items > 0u) {
+			scope_batch_plans_.assign(plans, plans + n_items);
+			scope_batch_captures_.assign(captures, captures + n_items);
+		}
+	}
+
+	int collapse_hc_hidden(const float *res_rows,
+			       uint32_t n_rows,
+			       float *d_model_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!res_rows || !d_model_out || n_rows == 0u)
+			return -EINVAL;
+		std::memcpy(d_model_out, res_rows,
+			    static_cast<size_t>(n_rows) * cfg_.d_model * sizeof(float));
+		return 0;
+	}
+
+	int project_hidden_to_logits(const float *d_model_rows,
+				     uint32_t n_rows,
+				     float *logits_out) override
+	{
+		if (!has_head_ || experts_only_)
+			return -ENOTSUP;
+		if (!d_model_rows || !logits_out || n_rows == 0u ||
+		    !lm_head_.valid() || output_norm_w_ == nil)
+			return -EINVAL;
+		const uint32_t d         = cfg_.d_model;
+		const uint32_t vocab     = cfg_.vocab_size;
+		const uint32_t chunk_cap = std::min<uint32_t>(n_rows, 64u);
+		const float    cap       = cfg_.inkling2.final_logit_softcap;
+		int rc = 0;
+		@autoreleasepool {
+			id<MTLBuffer> in_buf   = alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * d));
+			id<MTLBuffer> norm_buf = alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * d));
+			id<MTLBuffer> out_buf  = alloc_buf(f32_bytes(static_cast<size_t>(chunk_cap) * vocab));
+			if (in_buf == nil || norm_buf == nil || out_buf == nil) {
+				release_buf(in_buf);
+				release_buf(norm_buf);
+				release_buf(out_buf);
+				return -ENOMEM;
+			}
+			for (uint32_t row0 = 0u; row0 < n_rows && rc == 0; row0 += chunk_cap) {
+				const uint32_t m = std::min(chunk_cap, n_rows - row0);
+				std::memcpy([in_buf contents],
+					    d_model_rows + static_cast<size_t>(row0) * d,
+					    f32_bytes(static_cast<size_t>(m) * d));
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil) {
+					rc = -ENOMEM;
+					break;
+				}
+				encode_rmsnorm(enc, at(in_buf), output_norm_w_, at(norm_buf), m, d, cfg_.rms_eps);
+				mm(enc, at(norm_buf), m, lm_head_, out_buf);
+				if (cap > 0.0f) {
+					Ink2SoftcapParams sp{};
+					sp.count = m * vocab;
+					sp.cap   = cap;
+					[enc setComputePipelineState:pso_softcap_];
+					[enc setBuffer:out_buf offset:0 atIndex:0];
+					[enc setBytes:&sp length:sizeof(sp) atIndex:1];
+					dispatch_1d(enc, pso_softcap_, sp.count);
+				}
+				[enc endEncoding];
+				if (enc_err_ != 0) {
+					rc = enc_err_;
+					enc_err_ = 0;
+					break;
+				}
+				rc = commit_and_wait(cb);
+				if (rc == 0) {
+					std::memcpy(logits_out + static_cast<size_t>(row0) * vocab,
+						    [out_buf contents],
+						    f32_bytes(static_cast<size_t>(m) * vocab));
+				}
+			}
+			release_buf(in_buf);
+			release_buf(norm_buf);
+			release_buf(out_buf);
 		}
 		return rc;
 	}
@@ -1283,8 +1386,45 @@ public:
 				enc_err_ = 0;
 				return rc;
 			}
-			[cb commit];
-			track_cb(cb);
+			const bool need_post_read =
+				scope_wants_writes(n_tokens, split_batched_) ||
+				scope_wants_lens(n_tokens, split_batched_);
+			if (need_post_read) {
+				rc = commit_and_wait(cb);
+				if (rc != 0)
+					return rc;
+				const auto *h_after = static_cast<const float *>([scratch_.hidden contents]);
+				if (!split_batched_) {
+					if (scope_plan_ && scope_capture_ && n_tokens > 0u) {
+						const size_t t_off = static_cast<size_t>(n_tokens - 1u) * d;
+						const float *h_before =
+							(split_pre_hidden_.size() >= t_off + d)
+								? (split_pre_hidden_.data() + t_off)
+								: nullptr;
+						scope_record_writes_and_lens(visit, h_before, h_after + t_off,
+									     *scope_plan_, *scope_capture_);
+					}
+				} else {
+					const size_t lim = std::min<size_t>(
+						n_tokens, std::min(scope_batch_plans_.size(),
+								   scope_batch_captures_.size()));
+					for (size_t i = 0u; i < lim; i++) {
+						if (!scope_batch_plans_[i] || !scope_batch_captures_[i])
+							continue;
+						const size_t t_off = i * d;
+						const float *h_before =
+							(split_pre_hidden_.size() >= t_off + d)
+								? (split_pre_hidden_.data() + t_off)
+								: nullptr;
+						scope_record_writes_and_lens(visit, h_before, h_after + t_off,
+									     *scope_batch_plans_[i],
+									     *scope_batch_captures_[i]);
+					}
+				}
+			} else {
+				[cb commit];
+				track_cb(cb);
+			}
 		}
 
 		depth_.visit_idx = visit + 1u;
@@ -2601,6 +2741,7 @@ private:
 		split_slot_id_  = 0u;
 		split_local_ready_ = false;
 		split_batch_items_.clear();
+		split_pre_hidden_.clear();
 	}
 
 	int resolve_visit_range(uint32_t arg_start, uint32_t arg_end,
@@ -2982,7 +3123,10 @@ private:
 		}
 	}
 
-	void encode_visit(id<MTLComputeCommandEncoder> enc, uint32_t v, const Pass &ps, bool msgs, DepthMeta &dm)
+	void encode_visit_post_moe(id<MTLComputeCommandEncoder> enc,
+				   uint32_t v,
+				   const Pass &ps,
+				   uint32_t x_mid_idx)
 	{
 		const uint32_t l   = schedule_[v].layer;
 		const LayerGpu &lw = layers_[l];
@@ -2994,25 +3138,35 @@ private:
 		const uint32_t P   = cfg_.inkling2.shortconv_kernel - 1u;
 		const size_t nd    = static_cast<size_t>(n) * d;
 
-		encode_visit_pre_moe(enc, v, ps, msgs, dm, at(s.in_buf));
-
-		const Ref x_mid = at(s.x[cur_]);
-		mm(enc, at(s.in_buf), n, lw.router, s.router_logits);
-		encode_router(enc, lw, n, /*fold_down_scale=*/true);
-
-		const uint32_t m_idx = (cur_ + 1u) % 3u;
+		const uint32_t m_idx = (x_mid_idx + 1u) % 3u;
 		encode_moe_experts(enc, lw, s.in_buf, n, s.x[m_idx]);
 		encode_conv(enc, at(s.x[m_idx]), d, n, lw.ffn_post_conv,
 			    at(vst.conv, f32_bytes((2u * static_cast<size_t>(kvd) + d) * P)), Ref{}, 0u);
-		encode_add(enc, at(s.x[m_idx]), x_mid, nd);
+		encode_add(enc, at(s.x[m_idx]), at(s.x[x_mid_idx]), nd);
 		cur_ = m_idx;
+	}
+
+	void encode_visit(id<MTLComputeCommandEncoder> enc, uint32_t v, const Pass &ps, bool msgs, DepthMeta &dm)
+	{
+		const uint32_t l   = schedule_[v].layer;
+		const LayerGpu &lw = layers_[l];
+		const Scratch &s   = scratch_;
+		const uint32_t n   = ps.n;
+
+		encode_visit_pre_moe(enc, v, ps, msgs, dm, at(s.in_buf));
+
+		const uint32_t x_mid_idx = cur_;
+		mm(enc, at(s.in_buf), n, lw.router, s.router_logits);
+		encode_router(enc, lw, n, /*fold_down_scale=*/true);
+		encode_visit_post_moe(enc, v, ps, x_mid_idx);
 	}
 
 	int run_visit_range_passes(const Pass *passes,
 				   uint32_t count,
 				   uint32_t v_start,
 				   uint32_t v_end,
-				   uint32_t total_tokens)
+				   uint32_t total_tokens,
+				   bool is_batched)
 	{
 		const uint32_t d = cfg_.d_model;
 		DepthMeta init_dm{};
@@ -3028,46 +3182,286 @@ private:
 				return src;
 		}
 
-		int rc = 0;
-		DepthMeta final_dm = init_dm;
-		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
-			if (enc == nil)
-				return -ENOMEM;
+		const bool want_scope = scope_active_for_step(total_tokens, is_batched);
+		if (!want_scope) {
+			int rc = 0;
+			DepthMeta final_dm = init_dm;
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil)
+					return -ENOMEM;
 
-			for (uint32_t i = 0u; i < count && rc == 0; i++) {
-				const Pass &ps = passes[i];
-				const size_t nd = static_cast<size_t>(ps.n) * d;
-				const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
-				DepthMeta dm = init_dm;
-				cur_ = 0u;
-				encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd);
-				for (uint32_t v = v_start; v < v_end; v++) {
-					bool has_msgs = false;
-					rc = encode_prepare_visit_boundary(enc, v, ps, dm, has_msgs);
-					if (rc != 0)
-						break;
-					encode_visit(enc, v, ps, has_msgs, dm);
+				for (uint32_t i = 0u; i < count && rc == 0; i++) {
+					const Pass &ps = passes[i];
+					const size_t nd = static_cast<size_t>(ps.n) * d;
+					const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
+					DepthMeta dm = init_dm;
+					cur_ = 0u;
+					encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd);
+					for (uint32_t v = v_start; v < v_end; v++) {
+						bool has_msgs = false;
+						rc = encode_prepare_visit_boundary(enc, v, ps, dm, has_msgs);
+						if (rc != 0)
+							break;
+						encode_visit(enc, v, ps, has_msgs, dm);
+					}
+					if (rc == 0) {
+						encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd);
+						final_dm = dm;
+					}
 				}
-				if (rc == 0) {
-					encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd);
-					final_dm = dm;
+				[enc endEncoding];
+				if (rc != 0 || enc_err_ != 0) {
+					rc = rc != 0 ? rc : enc_err_;
+					enc_err_ = 0;
+					return rc;
 				}
+				[cb commit];
+				track_cb(cb);
 			}
-			[enc endEncoding];
-			if (rc != 0 || enc_err_ != 0) {
-				rc = rc != 0 ? rc : enc_err_;
-				enc_err_ = 0;
-				return rc;
-			}
-			[cb commit];
-			track_cb(cb);
+			final_dm.visit_idx = v_end;
+			final_dm.n_tokens  = total_tokens;
+			prune_dead_loop_state(final_dm, v_end);
+			depth_ = final_dm;
+			n_hidden_ = total_tokens;
+			clear_split_state();
+			return 0;
 		}
+
+		scope_prepare_step(total_tokens, is_batched);
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		DepthMeta final_dm = init_dm;
+		for (uint32_t i = 0u; i < count && rc == 0; i++) {
+			const Pass &ps       = passes[i];
+			const size_t nd      = static_cast<size_t>(ps.n) * d;
+			const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
+			DepthMeta dm         = init_dm;
+			cur_                 = 0u;
+
+			const scope::ScopePlan *bplan = nullptr;
+			scope::ScopeStepCapture *bcap = nullptr;
+			if (!is_batched) {
+				bplan = scope_plan_;
+				bcap  = scope_capture_;
+			} else if (i < scope_batch_plans_.size() && i < scope_batch_captures_.size()) {
+				bplan = scope_batch_plans_[i];
+				bcap  = scope_batch_captures_[i];
+			}
+			const bool item_scope =
+				(bplan != nullptr && bcap != nullptr &&
+				 (bplan->flags & kInk2ScopeCaptureMask) != 0u && ps.n > 0u);
+			if (!item_scope) {
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd);
+					for (uint32_t v = v_start; v < v_end; v++) {
+						bool has_msgs = false;
+						rc = encode_prepare_visit_boundary(enc, v, ps, dm, has_msgs);
+						if (rc != 0)
+							break;
+						encode_visit(enc, v, ps, has_msgs, dm);
+					}
+					if (rc == 0)
+						encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd);
+					[enc endEncoding];
+					if (rc != 0 || enc_err_ != 0) {
+						rc = rc != 0 ? rc : enc_err_;
+						enc_err_ = 0;
+						return rc;
+					}
+					[cb commit];
+					track_cb(cb);
+				}
+				final_dm = dm;
+				continue;
+			}
+
+			const bool item_writes = (bplan->flags & scope::kScopeCaptureWrites) != 0u;
+			const bool item_route  = (bplan->flags & scope::kScopeCaptureRouting) != 0u &&
+						 cfg_.is_moe() && cfg_.n_experts_used > 0u;
+			const bool item_lens   = (bplan->flags & scope::kScopeCaptureLens) != 0u;
+			std::vector<float> h_before;
+
+			for (uint32_t v = v_start; v < v_end; v++) {
+				const LayerGpu &lw = layers_[schedule_[v].layer];
+				bool has_msgs = false;
+
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					if (v == v_start)
+						encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd);
+					rc = encode_prepare_visit_boundary(enc, v, ps, dm, has_msgs);
+					if (rc != 0) {
+						[enc endEncoding];
+						return rc;
+					}
+					if (item_writes) {
+						[enc endEncoding];
+						if (enc_err_ != 0) {
+							rc = enc_err_;
+							enc_err_ = 0;
+							return rc;
+						}
+						rc = commit_and_wait(cb);
+						if (rc != 0)
+							return rc;
+
+						const size_t t_off = static_cast<size_t>(ps.n - 1u) * d;
+						const float *x_ptr =
+							static_cast<const float *>([scratch_.x[cur_] contents]) + t_off;
+						h_before.assign(x_ptr, x_ptr + d);
+						if (lw.attn_res_nq > 0u) {
+							std::vector<float> read_w;
+							const float *blk_ptr =
+								static_cast<const float *>([scratch_.blk contents]) +
+								static_cast<size_t>(ps.row0 + ps.n - 1u) * d;
+							const float *q_ptr =
+								static_cast<const float *>([lw.attn_res_query contents]);
+							compute_ink2_mix_weights_cpu(blk_ptr, block_stride(), dm.nb,
+										     x_ptr, q_ptr, lw.attn_res_nq, d,
+										     read_w);
+							scope_record_reads(v, read_w, *bplan, *bcap);
+						}
+					} else {
+						/* Keep boundary prep inside the visit CB below. */
+						[enc endEncoding];
+						if (enc_err_ != 0) {
+							rc = enc_err_;
+							enc_err_ = 0;
+							return rc;
+						}
+						[cb commit];
+						track_cb(cb);
+					}
+				}
+
+				uint32_t x_mid_idx = cur_;
+				if (item_route) {
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+						if (enc == nil)
+							return -ENOMEM;
+						encode_visit_pre_moe(enc, v, ps, has_msgs, dm, at(scratch_.in_buf));
+						x_mid_idx = cur_;
+						mm(enc, at(scratch_.in_buf), ps.n, lw.router, scratch_.router_logits);
+						encode_router(enc, lw, ps.n, /*fold_down_scale=*/false);
+						[enc endEncoding];
+						if (enc_err_ != 0) {
+							rc = enc_err_;
+							enc_err_ = 0;
+							return rc;
+						}
+						rc = commit_and_wait(cb);
+						if (rc != 0)
+							return rc;
+					}
+
+					const auto *eids = static_cast<const int32_t *>([scratch_.expert_ids contents]);
+					auto       *ewts = static_cast<float *>([scratch_.expert_weights contents]);
+					scope_record_routing(v, eids, ewts, ps.n - 1u, *bplan, *bcap);
+					const size_t total_tk = static_cast<size_t>(ps.n) * cfg_.n_experts_used;
+					for (size_t tk = 0u; tk < total_tk; tk++) {
+						const int32_t eid = eids[tk];
+						if (eid >= 0 && static_cast<size_t>(eid) < lw.host_down_scale.size())
+							ewts[tk] *= lw.host_down_scale[static_cast<size_t>(eid)];
+					}
+
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+						if (enc == nil)
+							return -ENOMEM;
+						encode_visit_post_moe(enc, v, ps, x_mid_idx);
+						if (v + 1u == v_end)
+							encode_copy(enc, at(scratch_.x[cur_]),
+								    at(scratch_.hidden, row_off), nd);
+						[enc endEncoding];
+						if (enc_err_ != 0) {
+							rc = enc_err_;
+							enc_err_ = 0;
+							return rc;
+						}
+						if (item_writes || item_lens) {
+							rc = commit_and_wait(cb);
+							if (rc != 0)
+								return rc;
+						} else {
+							[cb commit];
+							track_cb(cb);
+						}
+					}
+				} else {
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+						id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+						if (enc == nil)
+							return -ENOMEM;
+						encode_visit_pre_moe(enc, v, ps, has_msgs, dm, at(scratch_.in_buf));
+						x_mid_idx = cur_;
+						mm(enc, at(scratch_.in_buf), ps.n, lw.router, scratch_.router_logits);
+						encode_router(enc, lw, ps.n, /*fold_down_scale=*/true);
+						encode_visit_post_moe(enc, v, ps, x_mid_idx);
+						if (v + 1u == v_end)
+							encode_copy(enc, at(scratch_.x[cur_]),
+								    at(scratch_.hidden, row_off), nd);
+						[enc endEncoding];
+						if (enc_err_ != 0) {
+							rc = enc_err_;
+							enc_err_ = 0;
+							return rc;
+						}
+						if (item_writes || item_lens) {
+							rc = commit_and_wait(cb);
+							if (rc != 0)
+								return rc;
+						} else {
+							[cb commit];
+							track_cb(cb);
+						}
+					}
+				}
+
+				if (item_writes || item_lens) {
+					const size_t t_off = static_cast<size_t>(ps.n - 1u) * d;
+					if (item_writes && lw.attn_res_nq == 0u) {
+						std::vector<float> read_w;
+						const float *blk_ptr =
+							static_cast<const float *>([scratch_.blk contents]) +
+							static_cast<size_t>(ps.row0 + ps.n - 1u) * d;
+						const float *x_mid_ptr =
+							static_cast<const float *>([scratch_.x[x_mid_idx] contents]) +
+							t_off;
+						const float *q_ptr =
+							static_cast<const float *>([lw.ffn_res_query contents]);
+						compute_ink2_mix_weights_cpu(blk_ptr, block_stride(), dm.nb,
+									     x_mid_ptr, q_ptr, 1u, d, read_w);
+						scope_record_reads(v, read_w, *bplan, *bcap);
+					}
+					const float *x_after =
+						static_cast<const float *>([scratch_.x[cur_] contents]) + t_off;
+					scope_record_writes_and_lens(
+						v, h_before.empty() ? nullptr : h_before.data(),
+						x_after, *bplan, *bcap);
+				}
+			}
+			final_dm = dm;
+		}
+
 		final_dm.visit_idx = v_end;
 		final_dm.n_tokens  = total_tokens;
 		prune_dead_loop_state(final_dm, v_end);
-		depth_ = final_dm;
+		depth_    = final_dm;
 		n_hidden_ = total_tokens;
 		clear_split_state();
 		return 0;
@@ -3126,80 +3520,254 @@ private:
 		if (!wire_f32 && (in_offset & 1u) != 0u)
 			return -EINVAL;
 
+		const bool want_scope  = scope_active_for_step(n_tokens, is_batched);
+		const bool want_writes = want_scope && scope_wants_writes(n_tokens, is_batched);
+		split_pre_hidden_.clear();
+		if (want_scope) {
+			scope_prepare_step(n_tokens, is_batched);
+			rc = sync();
+			if (rc != 0)
+				return rc;
+			if (want_writes)
+				split_pre_hidden_.assign(nd, 0.0f);
+		}
+
 		const LayerGpu &lw = layers_[phys];
 		id<MTLBuffer> shared_mtl = static_cast<id<MTLBuffer>>(info.mtl_buffer);
 		DepthMeta post_dm = depth_;
 
-		@autoreleasepool {
-			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-			id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
-			if (enc == nil)
-				return -ENOMEM;
-
+		if (want_writes) {
 			for (uint32_t i = 0u; i < count && rc == 0; i++) {
 				const Pass &ps = passes[i];
 				const size_t nd_i = static_cast<size_t>(ps.n) * d;
 				const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
 				DepthMeta dm = depth_;
 				cur_ = 0u;
-				encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd_i);
 				bool has_msgs = false;
-				rc = encode_prepare_visit_boundary(enc, visit, ps, dm, has_msgs);
-				if (rc != 0)
-					break;
-				encode_visit_pre_moe(enc, visit, ps, has_msgs, dm,
-						     at(scratch_.split_ffn_in, row_off));
-				encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd_i);
-				post_dm = dm;
-			}
 
-			if (rc == 0) {
-				mm(enc, at(scratch_.split_ffn_in), n_tokens, lw.router, scratch_.router_logits);
-				/* Leave router weights unscaled for wire parity with Inkling2CpuBackend. */
-				encode_router(enc, lw, n_tokens, /*fold_down_scale=*/false);
-				if (!wire_f32 && shared_mtl != nil) {
-					CastWireParams cp{};
-					cp.half_offset = static_cast<uint64_t>(in_offset >> 1);
-					cp.count       = static_cast<uint32_t>(nd);
-					cp.pad         = 0u;
-					[enc setComputePipelineState:pso_pack_f16_];
-					[enc setBuffer:scratch_.split_ffn_in offset:0 atIndex:0];
-					[enc setBuffer:shared_mtl offset:0 atIndex:1];
-					[enc setBytes:&cp length:sizeof(cp) atIndex:2];
-					dispatch_1d(enc, pso_pack_f16_, cp.count);
+				const scope::ScopePlan *bplan = nullptr;
+				scope::ScopeStepCapture *bcap = nullptr;
+				if (!is_batched) {
+					bplan = scope_plan_;
+					bcap  = scope_capture_;
+				} else if (i < scope_batch_plans_.size() && i < scope_batch_captures_.size()) {
+					bplan = scope_batch_plans_[i];
+					bcap  = scope_batch_captures_[i];
+				}
+				const bool item_writes = (bplan != nullptr && bcap != nullptr &&
+							  (bplan->flags & scope::kScopeCaptureWrites) != 0u &&
+							  ps.n > 0u);
+
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd_i);
+					rc = encode_prepare_visit_boundary(enc, visit, ps, dm, has_msgs);
+					[enc endEncoding];
+					if (rc != 0 || enc_err_ != 0) {
+						rc = rc != 0 ? rc : enc_err_;
+						enc_err_ = 0;
+						return rc;
+					}
+					if (item_writes) {
+						rc = commit_and_wait(cb);
+						if (rc != 0)
+							return rc;
+						const float *x_ptr = static_cast<const float *>([scratch_.x[cur_] contents]);
+						std::memcpy(split_pre_hidden_.data() + static_cast<size_t>(ps.row0) * d,
+							    x_ptr, nd_i * sizeof(float));
+						if (lw.attn_res_nq > 0u) {
+							std::vector<float> read_w;
+							const float *blk_ptr =
+								static_cast<const float *>([scratch_.blk contents]) +
+								static_cast<size_t>(ps.row0 + ps.n - 1u) * d;
+							const float *x_tok = x_ptr + static_cast<size_t>(ps.n - 1u) * d;
+							const float *q_ptr =
+								static_cast<const float *>([lw.attn_res_query contents]);
+							compute_ink2_mix_weights_cpu(blk_ptr, block_stride(), dm.nb,
+										     x_tok, q_ptr, lw.attn_res_nq, d,
+										     read_w);
+							scope_record_reads(visit, read_w, *bplan, *bcap);
+						}
+					} else {
+						[cb commit];
+						track_cb(cb);
+					}
+				}
+
+				@autoreleasepool {
+					id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+					id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+					if (enc == nil)
+						return -ENOMEM;
+					encode_visit_pre_moe(enc, visit, ps, has_msgs, dm,
+							     at(scratch_.split_ffn_in, row_off));
+					encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd_i);
+					post_dm = dm;
+					if (i + 1u == count) {
+						mm(enc, at(scratch_.split_ffn_in), n_tokens, lw.router, scratch_.router_logits);
+						encode_router(enc, lw, n_tokens, /*fold_down_scale=*/false);
+						if (!wire_f32 && shared_mtl != nil) {
+							CastWireParams cp{};
+							cp.half_offset = static_cast<uint64_t>(in_offset >> 1);
+							cp.count       = static_cast<uint32_t>(nd);
+							cp.pad         = 0u;
+							[enc setComputePipelineState:pso_pack_f16_];
+							[enc setBuffer:scratch_.split_ffn_in offset:0 atIndex:0];
+							[enc setBuffer:shared_mtl offset:0 atIndex:1];
+							[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+							dispatch_1d(enc, pso_pack_f16_, cp.count);
+						}
+					}
+					[enc endEncoding];
+					if (enc_err_ != 0) {
+						rc = enc_err_;
+						enc_err_ = 0;
+						return rc;
+					}
+					if (i + 1u == count) {
+						if (wire_f32 && shared_mtl != nil) {
+							id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+							if (blit == nil)
+								return -ENOMEM;
+							[blit copyFromBuffer:scratch_.split_ffn_in
+								sourceOffset:0u
+								    toBuffer:shared_mtl
+							   destinationOffset:static_cast<NSUInteger>(in_offset)
+									size:static_cast<NSUInteger>(in_bytes)];
+							[blit endEncoding];
+						}
+						rc = commit_and_wait(cb);
+						if (rc != 0)
+							return rc;
+					} else {
+						[cb commit];
+						track_cb(cb);
+					}
 				}
 			}
-
-			[enc endEncoding];
-			if (rc != 0 || enc_err_ != 0) {
-				rc = rc != 0 ? rc : enc_err_;
-				enc_err_ = 0;
-				return rc;
-			}
-
-			if (wire_f32 && shared_mtl != nil) {
-				id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-				if (blit == nil)
+		} else {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+				id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+				if (enc == nil)
 					return -ENOMEM;
-				[blit copyFromBuffer:scratch_.split_ffn_in
-					sourceOffset:0u
-					    toBuffer:shared_mtl
-				   destinationOffset:static_cast<NSUInteger>(in_offset)
-						size:static_cast<NSUInteger>(in_bytes)];
-				[blit endEncoding];
-			}
 
-			rc = commit_and_wait(cb);
-			if (rc != 0)
-				return rc;
+				for (uint32_t i = 0u; i < count && rc == 0; i++) {
+					const Pass &ps = passes[i];
+					const size_t nd_i = static_cast<size_t>(ps.n) * d;
+					const size_t row_off = f32_bytes(static_cast<size_t>(ps.row0) * d);
+					DepthMeta dm = depth_;
+					cur_ = 0u;
+					encode_copy(enc, at(scratch_.hidden, row_off), at(scratch_.x[cur_]), nd_i);
+					bool has_msgs = false;
+					rc = encode_prepare_visit_boundary(enc, visit, ps, dm, has_msgs);
+					if (rc != 0)
+						break;
+					encode_visit_pre_moe(enc, visit, ps, has_msgs, dm,
+							     at(scratch_.split_ffn_in, row_off));
+					encode_copy(enc, at(scratch_.x[cur_]), at(scratch_.hidden, row_off), nd_i);
+					post_dm = dm;
+				}
+
+				if (rc == 0) {
+					mm(enc, at(scratch_.split_ffn_in), n_tokens, lw.router, scratch_.router_logits);
+					/* Leave router weights unscaled for wire parity with Inkling2CpuBackend. */
+					encode_router(enc, lw, n_tokens, /*fold_down_scale=*/false);
+					if (!wire_f32 && shared_mtl != nil) {
+						CastWireParams cp{};
+						cp.half_offset = static_cast<uint64_t>(in_offset >> 1);
+						cp.count       = static_cast<uint32_t>(nd);
+						cp.pad         = 0u;
+						[enc setComputePipelineState:pso_pack_f16_];
+						[enc setBuffer:scratch_.split_ffn_in offset:0 atIndex:0];
+						[enc setBuffer:shared_mtl offset:0 atIndex:1];
+						[enc setBytes:&cp length:sizeof(cp) atIndex:2];
+						dispatch_1d(enc, pso_pack_f16_, cp.count);
+					}
+				}
+
+				[enc endEncoding];
+				if (rc != 0 || enc_err_ != 0) {
+					rc = rc != 0 ? rc : enc_err_;
+					enc_err_ = 0;
+					return rc;
+				}
+
+				if (wire_f32 && shared_mtl != nil) {
+					id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+					if (blit == nil)
+						return -ENOMEM;
+					[blit copyFromBuffer:scratch_.split_ffn_in
+						sourceOffset:0u
+						    toBuffer:shared_mtl
+					   destinationOffset:static_cast<NSUInteger>(in_offset)
+							size:static_cast<NSUInteger>(in_bytes)];
+					[blit endEncoding];
+				}
+
+				rc = commit_and_wait(cb);
+				if (rc != 0)
+					return rc;
+			}
 		}
 
 		depth_           = post_dm;
 		depth_.visit_idx = visit;
 		depth_.n_tokens  = n_tokens;
 
+		if (want_writes && lw.attn_res_nq == 0u) {
+			const float *h_mid = static_cast<const float *>([scratch_.hidden contents]);
+			const float *q_ptr = static_cast<const float *>([lw.ffn_res_query contents]);
+			if (!is_batched) {
+				if (scope_plan_ && scope_capture_ &&
+				    (scope_plan_->flags & scope::kScopeCaptureWrites) != 0u && n_tokens > 0u) {
+					std::vector<float> read_w;
+					const size_t tok = static_cast<size_t>(n_tokens - 1u);
+					const float *blk_ptr =
+						static_cast<const float *>([scratch_.blk contents]) + tok * d;
+					compute_ink2_mix_weights_cpu(blk_ptr, block_stride(), post_dm.nb,
+								     h_mid + tok * d, q_ptr, 1u, d, read_w);
+					scope_record_reads(visit, read_w, *scope_plan_, *scope_capture_);
+				}
+			} else {
+				const size_t lim = std::min<size_t>(
+					n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+				for (size_t i = 0u; i < lim; i++) {
+					if (!scope_batch_plans_[i] || !scope_batch_captures_[i] ||
+					    (scope_batch_plans_[i]->flags & scope::kScopeCaptureWrites) == 0u)
+						continue;
+					std::vector<float> read_w;
+					const float *blk_ptr =
+						static_cast<const float *>([scratch_.blk contents]) + i * d;
+					compute_ink2_mix_weights_cpu(blk_ptr, block_stride(), post_dm.nb,
+								     h_mid + i * d, q_ptr, 1u, d, read_w);
+					scope_record_reads(visit, read_w,
+							   *scope_batch_plans_[i], *scope_batch_captures_[i]);
+				}
+			}
+		}
+
 		const auto *eids = static_cast<const int32_t *>([scratch_.expert_ids contents]);
 		auto       *ewts = static_cast<float *>([scratch_.expert_weights contents]);
+		if (want_scope && scope_wants_routing(n_tokens, is_batched)) {
+			if (!is_batched) {
+				if (scope_plan_ && scope_capture_ && n_tokens > 0u)
+					scope_record_routing(visit, eids, ewts, n_tokens - 1u,
+							     *scope_plan_, *scope_capture_);
+			} else {
+				const size_t lim = std::min<size_t>(
+					n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+				for (size_t i = 0u; i < lim; i++) {
+					if (scope_batch_plans_[i] && scope_batch_captures_[i])
+						scope_record_routing(visit, eids, ewts, static_cast<uint32_t>(i),
+								     *scope_batch_plans_[i],
+								     *scope_batch_captures_[i]);
+				}
+			}
+		}
 		uint32_t remote_active = 0u;
 		for (size_t i = 0u; i < total_tk; i++) {
 			const int32_t eid = eids[i];
@@ -3247,6 +3815,256 @@ private:
 		else
 			split_batch_items_.clear();
 		return 0;
+	}
+
+	/* ------------------------------------------------------------------ */
+	/* Cinder Scope capture helpers                                       */
+	/* ------------------------------------------------------------------ */
+
+	static constexpr uint32_t kInk2ScopeCaptureMask =
+		scope::kScopeCaptureWrites | scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
+
+	bool scope_active_for_step(uint32_t n_tokens, bool batched) const
+	{
+		if (!batched)
+			return scope_plan_ != nullptr && scope_capture_ != nullptr &&
+			       (scope_plan_->flags & kInk2ScopeCaptureMask) != 0u && n_tokens > 0u;
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i] &&
+			    (scope_batch_plans_[i]->flags & kInk2ScopeCaptureMask) != 0u)
+				return true;
+		}
+		return false;
+	}
+
+	bool scope_wants_flag(uint32_t n_tokens, bool batched, uint32_t flag) const
+	{
+		if (!batched)
+			return scope_plan_ && scope_capture_ && (scope_plan_->flags & flag) != 0u;
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i] &&
+			    (scope_batch_plans_[i]->flags & flag) != 0u)
+				return true;
+		}
+		return false;
+	}
+
+	bool scope_wants_writes(uint32_t n_tokens, bool batched) const
+	{
+		return scope_wants_flag(n_tokens, batched, scope::kScopeCaptureWrites);
+	}
+
+	bool scope_wants_lens(uint32_t n_tokens, bool batched) const
+	{
+		return scope_wants_flag(n_tokens, batched, scope::kScopeCaptureLens);
+	}
+
+	bool scope_wants_routing(uint32_t n_tokens, bool batched) const
+	{
+		if (!cfg_.is_moe() || cfg_.n_experts_used == 0u)
+			return false;
+		return scope_wants_flag(n_tokens, batched, scope::kScopeCaptureRouting);
+	}
+
+	uint32_t scope_read_k() const
+	{
+		const uint32_t blk = std::max<uint32_t>(1u, cfg_.inkling2.attn_res_block);
+		return 1u + (cfg_.n_layers + blk - 1u) / blk;
+	}
+
+	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
+	{
+		const uint32_t V = static_cast<uint32_t>(schedule_.size());
+		if (V == 0u)
+			return;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u) {
+			cap.write_k = 1u;
+			if (cap.writes.size() != V)
+				cap.writes.assign(V, 0.0f);
+			if (cap.shares.size() != V)
+				cap.shares.assign(V, 0.0f);
+			const uint32_t rk = scope_read_k();
+			cap.read_k = rk;
+			if (cap.reads.size() != static_cast<size_t>(V) * rk)
+				cap.reads.assign(static_cast<size_t>(V) * rk, 0.0f);
+		}
+		if ((plan.flags & scope::kScopeCaptureRouting) != 0u && cfg_.is_moe() && cfg_.n_experts_used > 0u) {
+			const uint32_t k = cfg_.n_experts_used;
+			cap.n_moe_layers = V;
+			cap.expert_k     = k;
+			const size_t tot = static_cast<size_t>(V) * k;
+			if (cap.expert_ids.size() != tot)
+				cap.expert_ids.assign(tot, 0u);
+			if (cap.expert_shares.size() != tot)
+				cap.expert_shares.assign(tot, 0u);
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			const size_t n_lens = plan.lens_layers.size();
+			const size_t d      = cfg_.d_model;
+			if (cap.lens_hidden.size() != n_lens * d)
+				cap.lens_hidden.assign(n_lens * d, 0.0f);
+			if (cap.lens_captured.size() != n_lens)
+				cap.lens_captured.assign(n_lens, 0u);
+		}
+	}
+
+	void scope_prepare_step(uint32_t n_tokens, bool batched) const
+	{
+		if (!batched) {
+			if (scope_plan_ && scope_capture_)
+				scope_prepare_capture(*scope_plan_, *scope_capture_);
+			return;
+		}
+		const size_t n = std::min<size_t>(
+			n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_captures_[i])
+				scope_prepare_capture(*scope_batch_plans_[i], *scope_batch_captures_[i]);
+		}
+	}
+
+	static void compute_ink2_mix_weights_cpu(const float *blocks,
+						 size_t block_stride,
+						 uint32_t nb,
+						 const float *cur,
+						 const float *queries,
+						 uint32_t nq,
+						 uint32_t d,
+						 std::vector<float> &weights_out)
+	{
+		const size_t n_states = static_cast<size_t>(nb) + 1u;
+		weights_out.assign(n_states, 0.0f);
+		if (nq == 0u || d == 0u)
+			return;
+
+		std::vector<float> nc(d);
+		float ss = 0.0f;
+		for (uint32_t i = 0u; i < d; i++)
+			ss += cur[i] * cur[i];
+		const float inv = 1.0f / std::sqrt(ss / static_cast<float>(d) + kMixNormEps);
+		for (uint32_t i = 0u; i < d; i++)
+			nc[i] = cur[i] * inv;
+
+		const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+		std::vector<float> sc(n_states);
+		for (uint32_t qi = 0u; qi < nq; qi++) {
+			const float *q = queries + static_cast<size_t>(qi) * d;
+			float m = -INFINITY;
+			for (size_t j = 0u; j < n_states; j++) {
+				const float *sj = (j < nb) ? (blocks + j * block_stride) : nc.data();
+				float dot = 0.0f;
+				for (uint32_t i = 0u; i < d; i++)
+					dot += q[i] * sj[i];
+				sc[j] = dot * scale;
+				m = std::max(m, sc[j]);
+			}
+			float den = 0.0f;
+			for (size_t j = 0u; j < n_states; j++) {
+				sc[j] = std::exp(sc[j] - m);
+				den += sc[j];
+			}
+			for (size_t j = 0u; j < n_states; j++)
+				weights_out[j] += (sc[j] / den) / static_cast<float>(nq);
+		}
+	}
+
+	void scope_record_reads(uint32_t visit,
+				const std::vector<float> &weights,
+				const scope::ScopePlan &plan,
+				scope::ScopeStepCapture &cap) const
+	{
+		if ((plan.flags & scope::kScopeCaptureWrites) == 0u || cap.read_k == 0u ||
+		    visit >= schedule_.size())
+			return;
+		const size_t dst_off = static_cast<size_t>(visit) * cap.read_k;
+		if (dst_off + cap.read_k > cap.reads.size())
+			return;
+		std::fill_n(cap.reads.data() + dst_off, cap.read_k, 0.0f);
+		const size_t n_copy = std::min<size_t>(weights.size(), cap.read_k);
+		for (size_t j = 0u; j < n_copy; j++)
+			cap.reads[dst_off + j] = weights[j];
+	}
+
+	void scope_record_routing(uint32_t visit,
+				  const int32_t *exp_ids,
+				  const float *exp_weights,
+				  uint32_t tok_idx,
+				  const scope::ScopePlan &plan,
+				  scope::ScopeStepCapture &cap) const
+	{
+		if ((plan.flags & scope::kScopeCaptureRouting) == 0u || !cfg_.is_moe() ||
+		    cfg_.n_experts_used == 0u || visit >= cap.n_moe_layers)
+			return;
+		const uint32_t top_k   = cfg_.n_experts_used;
+		const size_t   src_off = static_cast<size_t>(tok_idx) * top_k;
+		const size_t   dst_off = static_cast<size_t>(visit) * top_k;
+		if (dst_off + top_k > cap.expert_ids.size() || dst_off + top_k > cap.expert_shares.size())
+			return;
+		double sum_w = 0.0;
+		for (uint32_t k = 0u; k < top_k; k++) {
+			const float w = exp_weights[src_off + k];
+			if (std::isfinite(w) && w > 0.0f)
+				sum_w += static_cast<double>(w);
+		}
+		for (uint32_t k = 0u; k < top_k; k++) {
+			const int32_t eid = exp_ids[src_off + k];
+			cap.expert_ids[dst_off + k] = (eid >= 0 && eid <= 0xFFFF) ? static_cast<uint16_t>(eid) : 0u;
+			const float w = exp_weights[src_off + k];
+			if (sum_w > 0.0 && std::isfinite(w) && w > 0.0f) {
+				const long q = std::lround((static_cast<double>(w) / sum_w) * 255.0);
+				cap.expert_shares[dst_off + k] = static_cast<uint8_t>(std::clamp<long>(q, 0L, 255L));
+			} else {
+				cap.expert_shares[dst_off + k] = 0u;
+			}
+		}
+	}
+
+	void scope_record_writes_and_lens(uint32_t visit,
+					  const float *h_before,
+					  const float *h_after,
+					  const scope::ScopePlan &plan,
+					  scope::ScopeStepCapture &cap) const
+	{
+		if (!h_after || visit >= schedule_.size())
+			return;
+		const uint32_t d = cfg_.d_model;
+		if ((plan.flags & scope::kScopeCaptureWrites) != 0u && h_before &&
+		    visit < cap.writes.size() && visit < cap.shares.size()) {
+			const uint32_t phys      = schedule_[visit].layer;
+			const bool     new_block = (phys % cfg_.inkling2.attn_res_block == 0u);
+			double delta_sq = 0.0;
+			double base_sq  = 0.0;
+			for (uint32_t i = 0u; i < d; i++) {
+				const double b    = static_cast<double>(h_before[i]);
+				const double a    = static_cast<double>(h_after[i]);
+				const double diff = new_block ? a : (a - b);
+				delta_sq += diff * diff;
+				base_sq  += b * b;
+			}
+			cap.writes[visit] = static_cast<float>(std::sqrt(delta_sq));
+			if (visit == 0u) {
+				cap.shares[visit] = 0.0f;
+			} else {
+				const double denom = std::max(std::sqrt(base_sq), 1e-12);
+				cap.shares[visit]  = static_cast<float>(std::sqrt(delta_sq) / denom);
+			}
+		}
+		if ((plan.flags & scope::kScopeCaptureLens) != 0u && !plan.lens_layers.empty()) {
+			auto it = std::lower_bound(plan.lens_layers.begin(), plan.lens_layers.end(), visit);
+			if (it != plan.lens_layers.end() && *it == visit) {
+				const size_t slot_idx = static_cast<size_t>(it - plan.lens_layers.begin());
+				if (slot_idx < cap.lens_captured.size() &&
+				    (slot_idx + 1u) * d <= cap.lens_hidden.size()) {
+					std::memcpy(cap.lens_hidden.data() + slot_idx * d,
+						    h_after, static_cast<size_t>(d) * sizeof(float));
+					cap.lens_captured[slot_idx] = 1u;
+				}
+			}
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -3330,6 +4148,13 @@ private:
 
 	std::vector<id<MTLCommandBuffer>> pending_cbs_;
 	bool                              pending_error_ = false;
+	std::vector<float>     split_pre_hidden_;
+
+	/* Cinder Scope capture context (non-owning; cleared by RAII guard after each step) */
+	const scope::ScopePlan                *scope_plan_    = nullptr;
+	scope::ScopeStepCapture               *scope_capture_ = nullptr;
+	std::vector<const scope::ScopePlan *>  scope_batch_plans_;
+	std::vector<scope::ScopeStepCapture *> scope_batch_captures_;
 };
 
 } /* anonymous namespace */
