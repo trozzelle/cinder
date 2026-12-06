@@ -1258,6 +1258,8 @@ public:
 		if (max_slots_ == 0u || slot_id >= max_slots() ||
 		    pos > max_seq_len_ || n_tokens > max_seq_len_ - pos)
 			return -EINVAL;
+		if (scope_disable_lookup_slot())
+			return 0;
 		if (n_tokens <= kMaxBatchSlots) {
 			BatchItem items[kMaxBatchSlots];
 			for (uint32_t t = 0u; t < n_tokens; t++)
@@ -1285,6 +1287,17 @@ public:
 		int vrc = validate_batch_items(items, n_items, max_slots_, max_seq_len_, false);
 		if (vrc != 0)
 			return vrc;
+		if (scope_disable_lookup_slot())
+			return 0;
+		bool any_lookup = false;
+		for (uint32_t t = 0u; t < n_items; t++) {
+			if (!scope_disable_lookup_item(t)) {
+				any_lookup = true;
+				break;
+			}
+		}
+		if (!any_lookup)
+			return 0;
 
 		int rc = ensure_scratch(n_items);
 		if (rc != 0)
@@ -1299,6 +1312,8 @@ public:
 			ple_token_history_slots_.resize(max_slots_, std::vector<int32_t>(max_seq_len_, eos));
 
 		for (uint32_t t = 0u; t < n_items; t++) {
+			if (scope_disable_lookup_item(t))
+				continue;
 			const uint32_t sid = items[t].slot_id;
 			const uint32_t p   = items[t].pos;
 			if (ple_token_history_slots_[sid].size() <= p)
@@ -1322,6 +1337,8 @@ public:
 				float *layer_dst = host_ple_emb_.data() +
 						   pl_idx * static_cast<size_t>(scratch_tokens_) * emb_dim;
 				for (uint32_t t = 0u; t < n_items; t++) {
+					if (scope_disable_lookup_item(t))
+						continue;
 					rc = gather_ple_ngram_embeddings(
 						cfg_, ple_token_history_slots_[items[t].slot_id],
 						items[t].pos, 1u, pl_idx, ple_table_type_, ple_table_data_,
@@ -1646,9 +1663,12 @@ public:
 		scope_capture_ = nullptr;
 		scope_batch_plans_.clear();
 		scope_batch_captures_.clear();
-		if (plans && captures && n_items > 0u) {
+		if (plans && n_items > 0u) {
 			scope_batch_plans_.assign(plans, plans + n_items);
-			scope_batch_captures_.assign(captures, captures + n_items);
+			if (captures)
+				scope_batch_captures_.assign(captures, captures + n_items);
+			else
+				scope_batch_captures_.assign(n_items, nullptr);
 		}
 	}
 
@@ -1986,7 +2006,11 @@ public:
 		}
 		h_nextn_tokens_ = 0u;
 		split_batched_  = batched;
+		split_pos_      = pos;
 		split_pre_hidden_.clear();
+		split_batch_items_.clear();
+		if (batched)
+			split_batch_items_.assign(items, items + n_tokens);
 		const bool want_scope = scope_active_for_step(n_tokens, batched);
 		HipScopeLayerCtx scope_ctx{};
 		if (want_scope) {
@@ -2180,6 +2204,11 @@ public:
 
 		int rc = run_post_ffn_residual(lw, n_tokens, proj_buf_);
 		if (rc == 0) {
+			rc = scope_apply_steering(layer, split_pos_,
+						  split_batched_ ? split_batch_items_.data() : nullptr,
+						  n_tokens, split_batched_);
+			if (rc != 0)
+				return rc;
 			if (scope_active_for_step(n_tokens, split_batched_) &&
 			    (scope_wants_writes(n_tokens, split_batched_) ||
 			     scope_wants_lens_for_layer(layer, n_tokens, split_batched_))) {
@@ -2193,6 +2222,8 @@ public:
 			h_nextn_tokens_ = 0u;
 			split_pre_hidden_.clear();
 			split_batched_ = false;
+			split_pos_ = 0u;
+			split_batch_items_.clear();
 		}
 		return rc;
 	}
@@ -2618,6 +2649,7 @@ public:
 		batch_meta_pending_  = false;
 		block_table_pending_ = false;
 		step_args_pending_   = false;
+		steer_pending_       = false;
 		return 0;
 	}
 
@@ -2876,6 +2908,7 @@ private:
 			{"glm5_moe_gather_rows",              &HipBackend::fn_glm5_moe_gather_},
 			{"glm5_moe_scatter_add",              &HipBackend::fn_glm5_moe_scatter_},
 			{"glm5_swiglu_limit_fused",           &HipBackend::fn_glm5_swiglu_fused_},
+			{"scope_steer_apply_row",             &HipBackend::fn_scope_steer_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -4096,18 +4129,24 @@ private:
 		free_dev(logits_buf_);
 		free_dev(wire_f16_buf_);
 		free_dev(scope_res_buf_);
+		free_dev(scope_steer_buf_);
 		logits_cap_    = 0u;
 		wire_f16_cap_  = 0u;
 		scope_res_cap_ = 0u;
+		scope_steer_cap_ = 0u;
 		host_token_ids_.clear();
 		host_ple_emb_.clear();
 		host_moe_ids_.clear();
 		host_moe_weights_.clear();
+		host_steer_buf_.clear();
 		token_ids_pending_   = false;
 		batch_meta_pending_  = false;
 		batch_meta_cached_n_ = 0u;
+		steer_pending_       = false;
 		split_batched_ = false;
+		split_pos_ = 0u;
 		split_pre_hidden_.clear();
+		split_batch_items_.clear();
 	}
 
 	int ensure_mtp_h_buf(uint32_t n_tokens, bool preserve)
@@ -4512,6 +4551,24 @@ private:
 		if (!scope_res_buf_)
 			return -ENOMEM;
 		scope_res_cap_ = needed_bytes;
+		return 0;
+	}
+
+	int ensure_scope_steer_buf(size_t needed_bytes)
+	{
+		if (needed_bytes <= scope_steer_cap_ && scope_steer_buf_ != nullptr)
+			return 0;
+
+		int rc = sync_impl();
+		if (rc != 0)
+			return rc;
+
+		free_dev(scope_steer_buf_);
+		scope_steer_cap_ = 0u;
+		scope_steer_buf_ = alloc_dev(needed_bytes);
+		if (!scope_steer_buf_)
+			return -ENOMEM;
+		scope_steer_cap_ = needed_bytes;
 		return 0;
 	}
 
@@ -5158,18 +5215,11 @@ private:
 				     256u, 1u, 1u, 0u, params);
 	}
 
-	int run_ple_block_impl(const HipLayerWeights &lw, HipLayerState &st,
-			       uint32_t n_tokens, uint32_t slot_id,
-			       const uint32_t *batch_slot_ids) const
+	int run_ple_block_range(const HipLayerWeights &lw, HipLayerState &st,
+				void *ple_in, void *hidden_ptr,
+				uint32_t n_tokens, uint32_t slot_id,
+				const uint32_t *batch_slot_ids) const
 	{
-		if (!lw.has_ple || !ple_emb_buf_)
-			return 0;
-
-		const size_t emb_dim = static_cast<size_t>(cfg_.ple_n_heads) * cfg_.ple_head_dim;
-		void *ple_in = ptr_add_bytes(ple_emb_buf_,
-					     static_cast<size_t>(lw.ple_layer_idx) *
-					     static_cast<size_t>(scratch_tokens_) * emb_dim * sizeof(float));
-
 		int rc = launch_matmul(ple_in, n_tokens, lw.ple_key, nullptr, ple_key_buf_);
 		if (rc != 0)
 			return rc;
@@ -5183,7 +5233,7 @@ private:
 			const uint32_t gdim = cfg_.d_model / ng;
 			const unsigned int block = (gdim <= 128u) ? 128u : 256u;
 			rc = launch(fn_ple_gate_value_, cfg_.hc_mult * ng, n_tokens, block, 0u,
-				    ple_key_buf_, ple_val_buf_, hidden_buf_,
+				    ple_key_buf_, ple_val_buf_, hidden_ptr,
 				    lw.ple_key_norm_w ? lw.ple_key_norm_w : dummy_buf_,
 				    lw.ple_hidden_norm_w ? lw.ple_hidden_norm_w : dummy_buf_,
 				    ple_gated_buf_, n_tokens, cfg_.hc_mult, cfg_.d_model, ng,
@@ -5251,11 +5301,52 @@ private:
 
 			const uint32_t total = n_tokens * cfg_.hc_mult * cfg_.d_model;
 			return launch(fn_ple_add_res_, (total + 255u) / 256u, 1u, 256u, 0u,
-				      hidden_buf_, ple_gated_buf_, ple_conv_out_buf_,
+				      hidden_ptr, ple_gated_buf_, ple_conv_out_buf_,
 				      n_tokens, cfg_.hc_mult, cfg_.d_model, lw.ple_conv_streams);
 		}
 
-		return launch_add_residual(hidden_buf_, ple_gated_buf_, n_tokens * cfg_.residual_dim());
+		return launch_add_residual(hidden_ptr, ple_gated_buf_, n_tokens * cfg_.residual_dim());
+	}
+
+	int run_ple_block_impl(const HipLayerWeights &lw, HipLayerState &st,
+			       uint32_t n_tokens, uint32_t slot_id,
+			       const uint32_t *batch_slot_ids) const
+	{
+		if (!lw.has_ple || !ple_emb_buf_)
+			return 0;
+		if (scope_disable_lookup_slot())
+			return 0;
+
+		const size_t emb_dim = static_cast<size_t>(cfg_.ple_n_heads) * cfg_.ple_head_dim;
+		void *ple_in = ptr_add_bytes(ple_emb_buf_,
+					     static_cast<size_t>(lw.ple_layer_idx) *
+					     static_cast<size_t>(scratch_tokens_) * emb_dim * sizeof(float));
+
+		if (batch_slot_ids) {
+			uint32_t n_enabled = 0u;
+			for (uint32_t i = 0u; i < n_tokens; i++) {
+				if (!scope_disable_lookup_item(i))
+					n_enabled++;
+			}
+			if (n_enabled == 0u)
+				return 0;
+			if (n_enabled < n_tokens) {
+				const size_t res_dim = cfg_.residual_dim();
+				for (uint32_t i = 0u; i < n_tokens; i++) {
+					if (scope_disable_lookup_item(i))
+						continue;
+					void *ple_i = ptr_add_bytes(ple_in, static_cast<size_t>(i) * emb_dim * sizeof(float));
+					void *hid_i = ptr_add_bytes(hidden_buf_, static_cast<size_t>(i) * res_dim * sizeof(float));
+					int rc = run_ple_block_range(lw, st, ple_i, hid_i, 1u,
+								     batch_slot_ids[i], &batch_slot_ids[i]);
+					if (rc != 0)
+						return rc;
+				}
+				return 0;
+			}
+		}
+
+		return run_ple_block_range(lw, st, ple_in, hidden_buf_, n_tokens, slot_id, batch_slot_ids);
 	}
 
 	bool should_run_qsa_sparse(const HipLayerWeights &lw, uint32_t end_pos) const
@@ -7210,7 +7301,7 @@ private:
 				   const uint32_t *batch_positions,
 				   const GraphDecodeStep *ind,
 				   bool capture_scope,
-				   bool batched) const
+				   bool batched)
 	{
 		if (!capture_scope) {
 			return run_full_layer_impl(lw, st, pos, n_tokens, slot_id,
@@ -7235,6 +7326,9 @@ private:
 
 		rc = run_full_layer_impl(lw, st, pos, n_tokens, slot_id,
 					 batch_slots, batch_positions, false, ind, &scope_ctx);
+		if (rc != 0)
+			return rc;
+		rc = scope_apply_steering_positions(layer, pos, batch_positions, n_tokens, batched);
 		if (rc != 0)
 			return rc;
 		if (scope_ctx.want_reads && !scope_ctx.reads.empty())
@@ -7879,6 +7973,7 @@ private:
 	hipFunction_t fn_ple_gate_value_    = nullptr;
 	hipFunction_t fn_ple_conv1d_        = nullptr;
 	hipFunction_t fn_ple_add_res_       = nullptr;
+	hipFunction_t fn_scope_steer_       = nullptr;
 	hipFunction_t fn_rope_batched_      = nullptr;
 	hipFunction_t fn_kv_write_paged_    = nullptr;
 	hipFunction_t fn_gqa_paged_         = nullptr;
@@ -8058,6 +8153,10 @@ private:
 	void *logits_buf_          = nullptr;
 	void *wire_f16_buf_        = nullptr;
 	void *scope_res_buf_       = nullptr;
+	void *scope_steer_buf_     = nullptr;
+	size_t scope_steer_cap_    = 0u;
+	mutable std::vector<float> host_steer_buf_;
+	mutable bool steer_pending_ = false;
 
 	/* DeepSeek-family MLA scratch (see ensure_scratch): projections, absorbed decode, decompressed prefill chunk */
 	void    *mla_inv_freq_buf_ = nullptr; /* float [rope_dim / 2]: YaRN-aware RoPE pair frequencies (weights-level) */
@@ -8152,7 +8251,7 @@ private:
 		return it != plan.lens_layers.end() && *it == layer;
 	}
 
-	bool scope_active_for_step(uint32_t n_tokens, bool batched) const
+	bool scope_capture_for_step(uint32_t n_tokens, bool batched) const
 	{
 		if (n_tokens == 0u)
 			return false;
@@ -8168,6 +8267,186 @@ private:
 				return true;
 		}
 		return false;
+	}
+
+	bool scope_has_intervention_for_step(uint32_t n_tokens, bool batched) const
+	{
+		if (n_tokens == 0u)
+			return false;
+		if (!batched)
+			return scope_plan_ != nullptr && scope_plan_->has_intervention();
+		const size_t n = std::min<size_t>(n_tokens, scope_batch_plans_.size());
+		for (size_t i = 0u; i < n; i++) {
+			if (scope_batch_plans_[i] && scope_batch_plans_[i]->has_intervention())
+				return true;
+		}
+		return false;
+	}
+
+	bool scope_active_for_step(uint32_t n_tokens, bool batched) const
+	{
+		return scope_capture_for_step(n_tokens, batched) ||
+		       scope_has_intervention_for_step(n_tokens, batched);
+	}
+
+	bool scope_disable_lookup_slot() const
+	{
+		return scope_plan_ != nullptr && scope_plan_->disable_lookup;
+	}
+
+	bool scope_disable_lookup_item(uint32_t item_idx) const
+	{
+		return item_idx < scope_batch_plans_.size() &&
+		       scope_batch_plans_[item_idx] != nullptr &&
+		       scope_batch_plans_[item_idx]->disable_lookup;
+	}
+
+	int scope_apply_steering_positions(uint32_t layer,
+					   uint32_t pos_base,
+					   const uint32_t *batch_positions,
+					   uint32_t n_tokens,
+					   bool batched)
+	{
+		if (n_tokens == 0u || layer >= cfg_.n_layers || !hidden_buf_)
+			return 0;
+		const uint32_t d    = cfg_.d_model;
+		const uint32_t mult = std::max<uint32_t>(1u, cfg_.hc_mult);
+		if (d == 0u)
+			return 0;
+
+		struct SteerLaunch {
+			uint32_t token_row;
+			size_t   remove_off_floats;
+			size_t   add_off_floats;
+			uint32_t n_remove;
+			uint32_t has_add;
+		};
+		std::vector<SteerLaunch> launches;
+		std::vector<float>       staged;
+
+		auto pack_op = [&](const scope::SteerOp &op,
+				   size_t &remove_off,
+				   uint32_t &n_remove,
+				   size_t &add_off,
+				   uint32_t &has_add) {
+			remove_off = staged.size();
+			n_remove   = 0u;
+			for (const auto &u : op.remove_basis) {
+				if (u.size() != d)
+					continue;
+				staged.insert(staged.end(), u.begin(), u.end());
+				n_remove++;
+			}
+			add_off = staged.size();
+			has_add = (op.add_vec.size() == d) ? 1u : 0u;
+			if (has_add != 0u)
+				staged.insert(staged.end(), op.add_vec.begin(), op.add_vec.end());
+			return n_remove > 0u || has_add != 0u;
+		};
+
+		if (!batched) {
+			if (!scope_plan_ || scope_plan_->steer_ops.empty())
+				return 0;
+			for (const auto &op : scope_plan_->steer_ops) {
+				if (op.layer != layer)
+					continue;
+				std::vector<uint32_t> matched_tokens;
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					const int64_t seq_pos = static_cast<int64_t>(pos_base) + static_cast<int64_t>(t);
+					if (op.only_at_pos < 0 || op.only_at_pos == seq_pos)
+						matched_tokens.push_back(t);
+				}
+				if (matched_tokens.empty())
+					continue;
+				size_t remove_off = 0u, add_off = 0u;
+				uint32_t n_remove = 0u, has_add = 0u;
+				if (!pack_op(op, remove_off, n_remove, add_off, has_add))
+					continue;
+				for (uint32_t t : matched_tokens)
+					launches.push_back(SteerLaunch{t, remove_off, add_off, n_remove, has_add});
+			}
+		} else {
+			if (!batch_positions)
+				return 0;
+			const size_t n = std::min<size_t>(n_tokens, scope_batch_plans_.size());
+			for (size_t i = 0u; i < n; i++) {
+				const scope::ScopePlan *plan = scope_batch_plans_[i];
+				if (!plan || plan->steer_ops.empty())
+					continue;
+				const int64_t seq_pos = static_cast<int64_t>(batch_positions[i]);
+				for (const auto &op : plan->steer_ops) {
+					if (op.layer != layer)
+						continue;
+					if (op.only_at_pos >= 0 && op.only_at_pos != seq_pos)
+						continue;
+					size_t remove_off = 0u, add_off = 0u;
+					uint32_t n_remove = 0u, has_add = 0u;
+					if (!pack_op(op, remove_off, n_remove, add_off, has_add))
+						continue;
+					launches.push_back(SteerLaunch{
+						static_cast<uint32_t>(i), remove_off, add_off, n_remove, has_add});
+				}
+			}
+		}
+
+		if (launches.empty())
+			return 0;
+
+		if (steer_pending_) {
+			int rc = sync_impl();
+			if (rc != 0)
+				return rc;
+		}
+		host_steer_buf_ = std::move(staged);
+		const size_t bytes = host_steer_buf_.size() * sizeof(float);
+		int rc = ensure_scope_steer_buf(bytes);
+		if (rc != 0)
+			return rc;
+		rc = memcpy_async(scope_steer_buf_, host_steer_buf_.data(), bytes, kHipMemcpyHostToDevice);
+		if (rc != 0) {
+			(void)sync_impl();
+			return rc;
+		}
+		steer_pending_ = true;
+
+		for (const auto &item : launches) {
+			const float *rb_ptr = (item.n_remove > 0u)
+						      ? static_cast<const float *>(ptr_add_bytes(
+							    scope_steer_buf_, item.remove_off_floats * sizeof(float)))
+						      : static_cast<const float *>(dummy_buf_);
+			const float *av_ptr = (item.has_add != 0u)
+						      ? static_cast<const float *>(ptr_add_bytes(
+							    scope_steer_buf_, item.add_off_floats * sizeof(float)))
+						      : static_cast<const float *>(dummy_buf_);
+			rc = launch(fn_scope_steer_, mult, 1u, 256u, 0u,
+				    hidden_buf_, rb_ptr, av_ptr,
+				    d, mult, item.n_remove, item.has_add, item.token_row);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	int scope_apply_steering(uint32_t layer,
+				 uint32_t pos_base,
+				 const BatchItem *items,
+				 uint32_t n_tokens,
+				 bool batched)
+	{
+		if (!batched)
+			return scope_apply_steering_positions(layer, pos_base, nullptr, n_tokens, false);
+		if (!items || n_tokens == 0u)
+			return 0;
+		uint32_t stack_pos[kMaxBatchSlots];
+		if (n_tokens <= kMaxBatchSlots) {
+			for (uint32_t i = 0u; i < n_tokens; i++)
+				stack_pos[i] = items[i].pos;
+			return scope_apply_steering_positions(layer, 0u, stack_pos, n_tokens, true);
+		}
+		std::vector<uint32_t> vec_pos(n_tokens);
+		for (uint32_t i = 0u; i < n_tokens; i++)
+			vec_pos[i] = items[i].pos;
+		return scope_apply_steering_positions(layer, 0u, vec_pos.data(), n_tokens, true);
 	}
 
 	bool scope_wants_writes(uint32_t n_tokens, bool batched) const
@@ -8585,7 +8864,9 @@ private:
 	std::vector<const scope::ScopePlan *>  scope_batch_plans_;
 	std::vector<scope::ScopeStepCapture *> scope_batch_captures_;
 	bool                                   split_batched_ = false;
+	uint32_t                               split_pos_     = 0u;
 	std::vector<float>                     split_pre_hidden_;
+	std::vector<BatchItem>                 split_batch_items_;
 };
 
 } /* anonymous namespace */

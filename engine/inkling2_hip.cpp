@@ -341,6 +341,7 @@ public:
 			/* Handlers release their device tables in reset(); those live in registry_pool_, which goes last. */
 			quant_registry_.reset();
 			free_pool(wire_pool_);
+			free_pool(steer_pool_);
 			free_pool(logits_pool_);
 			free_pool(scratch_pool_);
 			free_pool(state_pool_);
@@ -919,13 +920,13 @@ public:
 		clear_split_state();
 		HipDepthCursor cur = (v_start == 0u) ? HipDepthCursor{} : depth_cur_;
 		const bool want_scope = scope_plan_active(scope_plan_, scope_capture_);
-		if (want_scope)
+		if (scope_capture_active(scope_plan_, scope_capture_))
 			scope_prepare_capture(*scope_plan_, *scope_capture_);
 		rc = (!want_scope && graph_decode_eligible(n_tokens))
 			     ? run_visit_range_graphed(slot_id, pos, v_start, v_end, cur)
 			     : run_visit_range(slot_id, pos, n_tokens, 0u, v_start, v_end, cur, false,
 					       want_scope ? scope_plan_ : nullptr,
-					       want_scope ? scope_capture_ : nullptr);
+					       scope_capture_);
 		if (rc != 0)
 			return rc;
 		n_hidden_        = n_tokens;
@@ -967,10 +968,10 @@ public:
 				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
 			scope::ScopeStepCapture *bcap =
 				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
-			if (scope_plan_active(bplan, bcap)) {
+			if (scope_capture_active(bplan, bcap))
 				scope_prepare_capture(*bplan, *bcap);
+			if (scope_plan_active(bplan, bcap))
 				any_scope = true;
-			}
 		}
 		HipDepthCursor end_cur{};
 		/* One single-token pass per item over its own scratch row; a single item replays as a graph. */
@@ -1078,9 +1079,12 @@ public:
 		scope_capture_ = nullptr;
 		scope_batch_plans_.clear();
 		scope_batch_captures_.clear();
-		if (plans && captures && n_items > 0u) {
+		if (plans && n_items > 0u) {
 			scope_batch_plans_.assign(plans, plans + n_items);
-			scope_batch_captures_.assign(captures, captures + n_items);
+			if (captures)
+				scope_batch_captures_.assign(captures, captures + n_items);
+			else
+				scope_batch_captures_.assign(n_items, nullptr);
 		}
 	}
 
@@ -1381,7 +1385,7 @@ public:
 		if (rc != 0)
 			return rc;
 		const bool want_scope = scope_plan_active(scope_plan_, scope_capture_);
-		if (want_scope) {
+		if (scope_capture_active(scope_plan_, scope_capture_)) {
 			scope_prepare_capture(*scope_plan_, *scope_capture_);
 			if ((scope_plan_->flags & scope::kScopeCaptureWrites) != 0u) {
 				const uint32_t d = cfg_.d_model;
@@ -1401,7 +1405,7 @@ public:
 		}
 		rc = run_visit_pre_moe(slot_id, pos, n_tokens, 0u, visit, cur.nb, has_msgs, false,
 				       want_scope ? scope_plan_ : nullptr,
-				       want_scope ? scope_capture_ : nullptr,
+				       scope_capture_,
 				       split_pre_hidden_.empty() ? nullptr : split_pre_hidden_.data());
 		if (rc != 0)
 			return rc;
@@ -1410,6 +1414,7 @@ public:
 		split_depth_cur_ = cur;
 		split_batched_   = false;
 		split_slot_id_ = slot_id;
+		split_pos_     = pos;
 		split_batch_items_.clear();
 		return finish_split_moe_route(visit, phys, n_tokens, remote_exp_start, remote_exp_end,
 					      info, in_offset, route_offset, wire_f32, out_remote_active);
@@ -1459,7 +1464,7 @@ public:
 				(i < scope_batch_plans_.size()) ? scope_batch_plans_[i] : nullptr;
 			scope::ScopeStepCapture *bcap =
 				(i < scope_batch_captures_.size()) ? scope_batch_captures_[i] : nullptr;
-			if (scope_plan_active(bplan, bcap)) {
+			if (scope_capture_active(bplan, bcap)) {
 				scope_prepare_capture(*bplan, *bcap);
 				if ((bplan->flags & scope::kScopeCaptureWrites) != 0u)
 					any_writes = true;
@@ -1483,7 +1488,7 @@ public:
 			if (rc != 0)
 				return rc;
 			const float *h_before_row = nullptr;
-			if (item_scope && (bplan->flags & scope::kScopeCaptureWrites) != 0u) {
+			if (scope_capture_active(bplan, bcap) && (bplan->flags & scope::kScopeCaptureWrites) != 0u) {
 				const uint32_t d    = cfg_.d_model;
 				const size_t   off  = static_cast<size_t>(i) * d;
 				float         *dst  = split_pre_hidden_.data() + off;
@@ -1634,7 +1639,12 @@ public:
 		if (rc != 0)
 			return rc;
 		if (!split_batched_) {
-			if (scope_plan_active(scope_plan_, scope_capture_) && n_tokens > 0u &&
+			if (scope_plan_ && !scope_plan_->steer_ops.empty()) {
+				rc = scope_apply_steering_slot(visit, split_pos_, 0u, n_tokens, *scope_plan_);
+				if (rc != 0)
+					return rc;
+			}
+			if (scope_capture_active(scope_plan_, scope_capture_) && n_tokens > 0u &&
 			    ((scope_plan_->flags & scope::kScopeCaptureWrites) != 0u ||
 			     scope_wants_lens_for_visit(visit, *scope_plan_))) {
 				std::vector<float> h_after(d);
@@ -1654,11 +1664,14 @@ public:
 					h_after.data(), *scope_plan_, *scope_capture_);
 			}
 		} else {
+			rc = scope_apply_steering_batched(visit, split_batch_items_.data(), n_tokens);
+			if (rc != 0)
+				return rc;
 			const size_t lim = std::min<size_t>(
 				n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
 			bool need_after = false;
 			for (size_t i = 0u; i < lim; i++) {
-				if (scope_plan_active(scope_batch_plans_[i], scope_batch_captures_[i]) &&
+				if (scope_capture_active(scope_batch_plans_[i], scope_batch_captures_[i]) &&
 				    ((scope_batch_plans_[i]->flags & scope::kScopeCaptureWrites) != 0u ||
 				     scope_wants_lens_for_visit(visit, *scope_batch_plans_[i]))) {
 					need_after = true;
@@ -1677,7 +1690,7 @@ public:
 				if (rc != 0)
 					return rc;
 				for (size_t i = 0u; i < lim; i++) {
-					if (!scope_plan_active(scope_batch_plans_[i], scope_batch_captures_[i]))
+					if (!scope_capture_active(scope_batch_plans_[i], scope_batch_captures_[i]))
 						continue;
 					const size_t t_off = i * d;
 					const float *h_before =
@@ -1826,6 +1839,7 @@ public:
 		moe_wts_pending_     = false;
 		step_args_pending_   = false;
 		block_table_pending_ = false;
+		steer_pending_       = false;
 		return 0;
 	}
 
@@ -2190,6 +2204,7 @@ private:
 			{"unpack_fp16_to_fp32",         &Inkling2HipBackend::fn_unpack_f16_},
 			{"add_fp16_to_fp32",            &Inkling2HipBackend::fn_add_f16_},
 			{"add_residual",                &Inkling2HipBackend::fn_add_residual_},
+			{"scope_steer_apply_row",        &Inkling2HipBackend::fn_scope_steer_},
 		};
 		for (const auto &spec : kSpecs) {
 			if (get_kernel(spec.name, this->*(spec.slot)) != 0)
@@ -2832,9 +2847,14 @@ private:
 		invalidate_graphs();
 		free_pool(scratch_pool_);
 		free_pool(wire_pool_);
+		free_pool(steer_pool_);
 		s_ = HipScratch{};
 		wire_f16_buf_    = nullptr;
 		wire_f16_bytes_  = 0u;
+		steer_buf_       = nullptr;
+		steer_bytes_     = 0u;
+		host_steer_buf_.clear();
+		steer_pending_   = false;
 		n_hidden_        = 0u;
 		final_blocks_    = 0u;
 		depth_visit_idx_ = 0u;
@@ -2858,6 +2878,24 @@ private:
 			return -ENOMEM;
 		wire_f16_buf_   = p;
 		wire_f16_bytes_ = bytes;
+		return 0;
+	}
+
+	int ensure_steer_buf(size_t bytes)
+	{
+		if (steer_buf_ && bytes <= steer_bytes_)
+			return 0;
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		free_pool(steer_pool_);
+		steer_buf_   = nullptr;
+		steer_bytes_ = 0u;
+		void *p = alloc_in(steer_pool_, bytes);
+		if (!p)
+			return -ENOMEM;
+		steer_buf_   = p;
+		steer_bytes_ = bytes;
 		return 0;
 	}
 
@@ -3135,6 +3173,7 @@ private:
 		split_batched_     = false;
 		split_local_ready_ = false;
 		split_slot_id_     = 0u;
+		split_pos_         = 0u;
 		split_depth_cur_   = HipDepthCursor{};
 		split_batch_items_.clear();
 		split_pre_hidden_.clear();
@@ -3345,7 +3384,7 @@ private:
 		if (rc != 0)
 			return rc;
 		if (!split_batched_) {
-			if (scope_plan_active(scope_plan_, scope_capture_) && n_tokens > 0u) {
+			if (scope_capture_active(scope_plan_, scope_capture_) && n_tokens > 0u) {
 				scope_record_routing(visit, host_moe_ids_, host_moe_weights_,
 						     n_tokens - 1u, *scope_plan_, *scope_capture_);
 			}
@@ -3353,7 +3392,7 @@ private:
 			const size_t lim = std::min<size_t>(
 				n_tokens, std::min(scope_batch_plans_.size(), scope_batch_captures_.size()));
 			for (size_t i = 0u; i < lim; i++) {
-				if (scope_plan_active(scope_batch_plans_[i], scope_batch_captures_[i])) {
+				if (scope_capture_active(scope_batch_plans_[i], scope_batch_captures_[i])) {
 					scope_record_routing(visit, host_moe_ids_, host_moe_weights_,
 							     static_cast<uint32_t>(i),
 							     *scope_batch_plans_[i],
@@ -3955,6 +3994,11 @@ private:
 			rc = k_residual_merge(x, moe_out2, n * d, 0u);
 		if (rc != 0)
 			return rc;
+		if (plan && !plan->steer_ops.empty()) {
+			rc = scope_apply_steering_slot(static_cast<uint32_t>(visit), pos, t0, n, *plan);
+			if (rc != 0)
+				return rc;
+		}
 
 		if (want_writes || want_lens) {
 			std::vector<float> h_after(d);
@@ -4022,6 +4066,7 @@ private:
 	hipFunction_t fn_unpack_f16_     = nullptr;
 	hipFunction_t fn_add_f16_        = nullptr;
 	hipFunction_t fn_add_residual_   = nullptr;
+	hipFunction_t fn_scope_steer_    = nullptr;
 	hipFunction_t fn_qkrv_kv_commit_ind_ = nullptr;
 	hipFunction_t fn_attention_ind_      = nullptr;
 
@@ -4030,6 +4075,7 @@ private:
 	DevPool state_pool_;
 	DevPool scratch_pool_;
 	DevPool wire_pool_;
+	DevPool steer_pool_;
 	DevPool logits_pool_;
 	DevPool registry_pool_; /* handler-owned device tables (ADR 0002 section 7), outside the weight teardown */
 	void   *dummy_buf_ = nullptr;
@@ -4070,6 +4116,10 @@ private:
 	HipScratch     s_;
 	void          *wire_f16_buf_   = nullptr;
 	size_t         wire_f16_bytes_ = 0u;
+	void          *steer_buf_      = nullptr;
+	size_t         steer_bytes_    = 0u;
+	std::vector<float> host_steer_buf_;
+	bool           steer_pending_  = false;
 	uint32_t       n_hidden_        = 0u;
 	uint32_t       final_blocks_    = 0u;
 	uint32_t       depth_visit_idx_ = 0u;
@@ -4085,6 +4135,7 @@ private:
 	bool                   split_batched_     = false;
 	bool                   split_local_ready_ = false; /* the experts of split_visit_ have run on this backend */
 	uint32_t               split_slot_id_     = 0u;
+	uint32_t               split_pos_         = 0u;
 	HipDepthCursor         split_depth_cur_{}; /* cursor after the pending visit's attention half; committed by finish */
 	std::vector<BatchItem> split_batch_items_;
 	std::vector<int32_t>   host_moe_ids_;
@@ -4094,9 +4145,136 @@ private:
 	static constexpr uint32_t kInk2ScopeCaptureMask =
 		scope::kScopeCaptureWrites | scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
 
-	static bool scope_plan_active(const scope::ScopePlan *plan, const scope::ScopeStepCapture *cap)
+	static bool scope_capture_active(const scope::ScopePlan *plan, const scope::ScopeStepCapture *cap)
 	{
 		return plan != nullptr && cap != nullptr && (plan->flags & kInk2ScopeCaptureMask) != 0u;
+	}
+
+	static bool scope_plan_active(const scope::ScopePlan *plan, const scope::ScopeStepCapture *cap)
+	{
+		return scope_capture_active(plan, cap) || (plan != nullptr && plan->has_intervention());
+	}
+
+	int scope_apply_steering_launches(const std::vector<std::pair<uint32_t, const scope::SteerOp *>> &items,
+					  uint32_t visit)
+	{
+		const uint32_t d = cfg_.d_model;
+		if (d == 0u || items.empty() || !s_.x)
+			return 0;
+
+		struct SteerLaunch {
+			uint32_t token_row;
+			size_t   remove_off_floats;
+			size_t   add_off_floats;
+			uint32_t n_remove;
+			uint32_t has_add;
+		};
+		std::vector<SteerLaunch> launches;
+		std::vector<float>       staged;
+		launches.reserve(items.size());
+
+		for (const auto &entry : items) {
+			const uint32_t        token_row = entry.first;
+			const scope::SteerOp *op        = entry.second;
+			if (!op || op->layer != visit)
+				continue;
+			const size_t   remove_off = staged.size();
+			uint32_t       n_remove   = 0u;
+			for (const auto &u : op->remove_basis) {
+				if (u.size() != d)
+					continue;
+				staged.insert(staged.end(), u.begin(), u.end());
+				n_remove++;
+			}
+			const size_t   add_off = staged.size();
+			const uint32_t has_add = (op->add_vec.size() == d) ? 1u : 0u;
+			if (has_add != 0u)
+				staged.insert(staged.end(), op->add_vec.begin(), op->add_vec.end());
+			if (n_remove == 0u && has_add == 0u)
+				continue;
+			launches.push_back(SteerLaunch{token_row, remove_off, add_off, n_remove, has_add});
+		}
+		if (launches.empty())
+			return 0;
+
+		if (steer_pending_) {
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		host_steer_buf_ = std::move(staged);
+		const size_t bytes = host_steer_buf_.size() * sizeof(float);
+		int rc = ensure_steer_buf(bytes);
+		if (rc != 0)
+			return rc;
+		rc = memcpy_async(steer_buf_, host_steer_buf_.data(), bytes, kHipMemcpyHostToDevice);
+		if (rc != 0) {
+			(void)sync();
+			return rc;
+		}
+		steer_pending_ = true;
+
+		for (const auto &item : launches) {
+			const float *rb_ptr = (item.n_remove > 0u)
+						      ? (static_cast<const float *>(steer_buf_) +
+							 item.remove_off_floats)
+						      : static_cast<const float *>(dummy_buf_);
+			const float *av_ptr = (item.has_add != 0u)
+						      ? (static_cast<const float *>(steer_buf_) +
+							 item.add_off_floats)
+						      : static_cast<const float *>(dummy_buf_);
+			rc = launch(fn_scope_steer_, 1u, 1u, 256u,
+				    s_.x, rb_ptr, av_ptr,
+				    d, 1u, item.n_remove, item.has_add, item.token_row);
+			if (rc != 0)
+				return rc;
+		}
+		return 0;
+	}
+
+	int scope_apply_steering_slot(uint32_t visit,
+				      uint32_t pos_base,
+				      uint32_t row_base,
+				      uint32_t n_tokens,
+				      const scope::ScopePlan &plan)
+	{
+		if (n_tokens == 0u || plan.steer_ops.empty())
+			return 0;
+		std::vector<std::pair<uint32_t, const scope::SteerOp *>> items;
+		for (const auto &op : plan.steer_ops) {
+			if (op.layer != visit)
+				continue;
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				const int64_t seq_pos = static_cast<int64_t>(pos_base) + static_cast<int64_t>(t);
+				if (op.only_at_pos < 0 || op.only_at_pos == seq_pos)
+					items.emplace_back(row_base + t, &op);
+			}
+		}
+		return scope_apply_steering_launches(items, visit);
+	}
+
+	int scope_apply_steering_batched(uint32_t visit,
+					 const BatchItem *batch_items,
+					 uint32_t n_tokens)
+	{
+		if (!batch_items || n_tokens == 0u)
+			return 0;
+		const size_t n = std::min<size_t>(n_tokens, scope_batch_plans_.size());
+		std::vector<std::pair<uint32_t, const scope::SteerOp *>> items;
+		for (size_t i = 0u; i < n; i++) {
+			const scope::ScopePlan *plan = scope_batch_plans_[i];
+			if (!plan || plan->steer_ops.empty())
+				continue;
+			const int64_t seq_pos = static_cast<int64_t>(batch_items[i].pos);
+			for (const auto &op : plan->steer_ops) {
+				if (op.layer != visit)
+					continue;
+				if (op.only_at_pos >= 0 && op.only_at_pos != seq_pos)
+					continue;
+				items.emplace_back(static_cast<uint32_t>(i), &op);
+			}
+		}
+		return scope_apply_steering_launches(items, visit);
 	}
 
 	static bool scope_wants_lens_for_visit(uint32_t visit, const scope::ScopePlan &plan)
