@@ -2271,10 +2271,16 @@ static void test_wave4_scope_jobs()
 		assert(http_json_call(port, "POST", "/scope/api/lens/learn", R"({"windows":0})", j) == 400);
 	}
 
-	/* 2. GET + POST /scope/api/lens/learn -> active lens reloaded & GET /scope/api/lens lists it */
+	/* 2. Activate a prior J-lens first, then GET + POST /scope/api/lens/learn -> new lens becomes active */
 	std::string lens_job_id;
 	std::string learned_lens_name;
 	{
+		write_synth_jlens_dir(scope_dir / "checkpoints" / "synth-w4" / "lenses" / "jlens-prior",
+				      /*n_layers=*/2u, /*d_model=*/32u, 0.99f, false);
+		JsonValue use_prior;
+		assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-prior"})", use_prior) == 200);
+		assert(use_prior["lens"].as_string() == "jlens-prior");
+
 		JsonValue plan;
 		assert(http_json_call(port, "GET",
 				      "/scope/api/lens/learn?windows=1&window_tokens=16&source=" + lens_corpus.string(),
@@ -2308,14 +2314,18 @@ static void test_wave4_scope_jobs()
 		JsonValue lens_j;
 		assert(http_json_call(port, "GET", "/scope/api/lens", "", lens_j) == 200);
 		assert(lens_j["installed"].as_bool() == true);
-		bool found_cand = false;
+		bool found_cand  = false;
+		bool prior_inuse = true;
 		for (const auto &c : lens_j["candidates"].as_array()) {
 			if (c.find("name") && c.find("name")->as_string() == learned_lens_name) {
 				found_cand = true;
 				assert(c.find("in_use") && c.find("in_use")->as_bool() == true);
 			}
+			if (c.find("name") && c.find("name")->as_string() == "jlens-prior")
+				prior_inuse = c.find("in_use") && c.find("in_use")->as_bool();
 		}
 		assert(found_cand);
+		assert(!prior_inuse);
 
 		JsonValue st_j;
 		assert(http_json_call(port, "GET", "/scope/api/status", "", st_j) == 200);
@@ -2393,50 +2403,54 @@ static void test_wave4_scope_jobs()
 	{
 		JsonValue req = JsonValue::make_object();
 		req["source"]        = JsonValue(lens_corpus.string());
-		req["windows"]       = JsonValue(static_cast<int64_t>(200));
+		req["windows"]       = JsonValue(static_cast<int64_t>(1000));
 		req["window_tokens"] = JsonValue(static_cast<int64_t>(64));
-		req["stride"]        = JsonValue(static_cast<int64_t>(1));
+		req["stride"]        = JsonValue(static_cast<int64_t>(8));
 		req["fresh"]         = JsonValue(true);
 		req["origin"]        = JsonValue(std::string("cli"));
 		JsonValue started;
 		assert(http_json_call(port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
 		const std::string slow_jid = started["job"].as_string();
 
-		/* Wait until exclusive lease is active in fitting phase (or job finishes). */
+		/* Wait until fitting phase is entered AND exclusive_lease_active_ is held (503 on /v1/embeddings). */
 		bool saw_fitting = false;
+		bool saw_lease   = false;
 		const auto dl    = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		while (std::chrono::steady_clock::now() < dl) {
 			JsonValue j;
 			assert(http_json_call(port, "GET", "/scope/api/jobs", "", j) == 200);
 			if (j["latest"].is_object() && j["latest"]["job"].as_string() == slow_jid) {
-				if (j["latest"]["phase"].as_string() == "fitting" && j["latest"]["outcome"].is_null()) {
-					saw_fitting = true;
-					break;
-				}
 				if (!j["latest"]["outcome"].is_null())
 					break;
+				if (j["latest"]["phase"].as_string() == "fitting") {
+					saw_fitting = true;
+					JsonValue probe503;
+					const int prc = http_json_call(port, "POST", "/v1/embeddings",
+								       R"({"input":"hello"})", probe503);
+					if (prc == 503) {
+						assert(probe503["error"]["message"].as_string().find(
+							   "cinder scope jlens learn is fitting") != std::string::npos);
+						saw_lease = true;
+						break;
+					}
+				}
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 		assert(saw_fitting);
+		assert(saw_lease);
 
 		/* Overlap job -> 409 Conflict */
 		JsonValue j409;
 		assert(http_json_call(port, "POST", "/scope/api/concept/learn",
 				      R"({"name":"warm2","description":"test"})", j409) == 409);
 
-		/* /v1/chat/completions, /v1/embeddings, /v1/messages -> 503 with pause reason */
+		/* /v1/chat/completions, /v1/completions, /v1/messages, /v1/responses -> 503 with pause reason */
 		JsonValue chat503;
 		assert(http_json_call(port, "POST", "/v1/chat/completions",
 				      R"({"model":"synth-w4","messages":[{"role":"user","content":"hi"}],"max_tokens":2})",
 				      chat503) == 503);
 		assert(chat503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
-		       std::string::npos);
-
-		JsonValue emb503;
-		assert(http_json_call(port, "POST", "/v1/embeddings",
-				      R"({"input":"hello"})", emb503) == 503);
-		assert(emb503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
 		       std::string::npos);
 
 		JsonValue comp503;
@@ -2449,6 +2463,7 @@ static void test_wave4_scope_jobs()
 		assert(http_json_call(port, "POST", "/v1/messages",
 				      R"({"model":"synth-w4","max_tokens":2,"messages":[{"role":"user","content":"hi"}]})",
 				      ant503) == 503);
+		assert(ant503["type"].as_string() == "error");
 		assert(ant503["error"]["message"].as_string().find("cinder scope jlens learn is fitting") !=
 		       std::string::npos);
 
@@ -2490,14 +2505,122 @@ static void test_wave4_scope_jobs()
 	{
 		JsonValue req = JsonValue::make_object();
 		req["source"]        = JsonValue(lens_corpus.string());
-		req["windows"]       = JsonValue(static_cast<int64_t>(200));
+		req["windows"]       = JsonValue(static_cast<int64_t>(1000));
 		req["window_tokens"] = JsonValue(static_cast<int64_t>(64));
-		req["stride"]        = JsonValue(static_cast<int64_t>(1));
+		req["stride"]        = JsonValue(static_cast<int64_t>(8));
 		req["fresh"]         = JsonValue(true);
 		JsonValue started;
 		assert(http_json_call(port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 		srv.stop();
+	}
+
+	/* 6. POST /scope/api/lookup -> 503 while an exclusive lease is held */
+	{
+		const fs::path ple_model_path = root / "synth_ple_w4.gguf";
+		const fs::path ple_scope_dir  = root / "scope_ple_store";
+		assert(!write_ascii_qwen4exp_ple_gguf(ple_model_path.string(), 202u).empty());
+
+		ServerOptions popts;
+		popts.host                 = "127.0.0.1";
+		popts.port                 = 0u;
+		popts.model_alias          = "synth-ple-w4";
+		popts.engine.model_path    = ple_model_path.string();
+		popts.engine.mode          = ExecMode::SingleCpu;
+		popts.engine.context_len   = 128u;
+		popts.engine.prefill_chunk = 4u;
+		popts.engine.max_tokens    = 6u;
+		popts.scope_dir            = ple_scope_dir.string();
+
+		CinderServer srv_ple;
+		assert(srv_ple.start(popts, &err) == 0);
+		assert(srv_ple.wait_ready(15000u, &err) == 0);
+		const uint16_t ple_port = srv_ple.bound_port();
+
+		int         sse_fd  = connect_loopback(ple_port);
+		const char *sse_req = "GET /scope/api/live?client=cplew4 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		assert(::send(sse_fd, sse_req, std::strlen(sse_req), 0) > 0);
+		std::string sse_buf;
+		for (int i = 0; i < 100; ++i) {
+			char    tmp[1024];
+			ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+			if (n > 0) {
+				sse_buf.append(tmp, static_cast<size_t>(n));
+				if (sse_buf.find("\r\n\r\n") != std::string::npos)
+					break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		JsonValue jgen;
+		assert(http_json_call_hdrs(
+		           ple_port, "POST", "/v1/completions",
+		           R"({"model":"synth-ple-w4","prompt":"abcdef","max_tokens":5,"temperature":0})",
+		           {{"X-Scope-Trace", "on"}, {"X-Scope-Trace-Client", "cplew4"}}, jgen) == 200);
+		recv_sse_until(sse_fd, "\"type\":\"end\"", sse_buf);
+		std::string ple_tid;
+		for (const auto &ev : parse_sse_events(sse_buf)) {
+			if (ev.find("type") && ev.find("type")->as_string() == "end")
+				ple_tid = ev.find("trace_id")->as_string();
+		}
+		::close(sse_fd);
+		assert(!ple_tid.empty());
+
+		JsonValue req = JsonValue::make_object();
+		req["source"]        = JsonValue(lens_corpus.string());
+		req["windows"]       = JsonValue(static_cast<int64_t>(1000));
+		req["window_tokens"] = JsonValue(static_cast<int64_t>(32));
+		req["stride"]        = JsonValue(static_cast<int64_t>(8));
+		req["fresh"]         = JsonValue(true);
+		req["origin"]        = JsonValue(std::string("cli"));
+		JsonValue started;
+		assert(http_json_call(ple_port, "POST", "/scope/api/lens/learn", json_stringify(req), started) == 202);
+		const std::string ple_jid = started["job"].as_string();
+
+		bool       saw_lease = false;
+		const auto dl        = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (std::chrono::steady_clock::now() < dl) {
+			JsonValue emb503;
+			if (http_json_call(ple_port, "POST", "/v1/embeddings", R"({"input":"hello"})", emb503) == 503) {
+				saw_lease = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		assert(saw_lease);
+
+		JsonValue lookup503;
+		assert(http_json_call(ple_port, "POST", "/scope/api/lookup",
+				      std::string(R"({"trace":")") + ple_tid + R"(","ask":"ask-lease"})",
+				      lookup503) == 503);
+		assert(lookup503["detail"].as_string().find("cinder scope jlens learn is fitting") !=
+		       std::string::npos);
+
+		JsonValue jobs_ok;
+		assert(http_json_call(ple_port, "GET", "/scope/api/jobs", "", jobs_ok) == 200);
+
+		JsonValue cancel_j;
+		assert(http_json_call(ple_port, "POST", "/scope/api/jobs/" + ple_jid + "/cancel", "{}", cancel_j) == 200);
+		const auto wdl = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		bool       ple_done = false;
+		while (std::chrono::steady_clock::now() < wdl) {
+			JsonValue j;
+			assert(http_json_call(ple_port, "GET", "/scope/api/jobs", "", j) == 200);
+			if (j["latest"].is_object() &&
+			    j["latest"]["job"].as_string() == ple_jid &&
+			    !j["latest"]["outcome"].is_null()) {
+				assert(j["latest"]["outcome"].as_string() == "interrupted");
+				ple_done = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		}
+		assert(ple_done);
+
+		JsonValue lookup_ok;
+		assert(http_json_call(ple_port, "POST", "/scope/api/lookup",
+				      std::string(R"({"trace":")") + ple_tid + R"(","ask":"ask-after"})",
+				      lookup_ok) == 200);
+		srv_ple.stop();
 	}
 
 	fs::remove_all(root, ec);

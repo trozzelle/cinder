@@ -160,7 +160,8 @@ private:
 	BoundSnapshot snapshot_bound() const;
 	void          reload_active_jlens(const std::string &target_model,
 	                                  bool               activate_best_if_logit,
-	                                  std::string       *warning_out = nullptr);
+	                                  std::string       *warning_out    = nullptr,
+	                                  const std::string &preferred_lens = "");
 	struct LookupRun {
 		std::string             trace_id;
 		std::string             rid;

@@ -1513,7 +1513,7 @@ void CinderServer::worker_loop()
 		int src = scope_server_->bind_engine(&engine_, model_alias_, opts_.scope_dir,
 						     &scope_err, std::move(runner),
 						     std::move(lease_runner), std::move(gen_runner));
-		if (src != 0) {
+		if (src != 0 && !(src == -ECANCELED && stop_requested_.load(std::memory_order_acquire))) {
 			std::fprintf(stderr, "cinder-serve: scope bind warning (%d): %s\n",
 				     src, scope_err.c_str());
 		}
@@ -1560,7 +1560,8 @@ void CinderServer::worker_loop()
 	/* Logprob entries ride the same ordered queue so the HTTP thread sees each one before its text. */
 	auto make_queued_on_logprob = [](const std::shared_ptr<PendingJob> &job) -> TokenLogprobCallback {
 		return [job](int32_t tok_id, const TokenLogprob &lp) {
-			if (job->cancel_flag.load(std::memory_order_relaxed))
+			if (job->cancel_flag.load(std::memory_order_relaxed) ||
+			    (job->req.cancel_flag && job->req.cancel_flag->load(std::memory_order_relaxed)))
 				return;
 			{
 				std::lock_guard<std::mutex> jlk(job->mu);
@@ -1649,8 +1650,9 @@ void CinderServer::worker_loop()
 				    exclusive_lease_task_->cancel_flag->load(std::memory_order_relaxed)) {
 					cancelled_exclusive.push_back(std::move(exclusive_lease_task_));
 				}
-				/* An exclusive lease drains queued generation/embedding rounds, then holds the engine. */
-				if (exclusive_lease_task_ && queue_.empty() && embed_queue_.empty()) {
+				/* An exclusive lease drains queued generation/embedding/lookup rounds, then holds the engine. */
+				if (exclusive_lease_task_ && queue_.empty() && embed_queue_.empty() &&
+				    exclusive_queue_.empty()) {
 					free_slots = 0u;
 					if (engine_idle)
 						exclusive_task = std::move(exclusive_lease_task_);
@@ -2483,6 +2485,14 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 				*err = "server shutting down";
 			return -ECANCELED;
 		}
+		if (exclusive_lease_active_) {
+			if (err) {
+				*err = !exclusive_pause_reason_.empty()
+					       ? exclusive_pause_reason_
+					       : "server paused for background scope job";
+			}
+			return -EBUSY;
+		}
 		if (exclusive_queue_.size() >= opts_.max_queue) {
 			if (err)
 				*err = "server busy: lookup queue full";
@@ -2606,8 +2616,7 @@ int CinderServer::run_internal_generate(const GenerateRequest &req,
 
 	auto job = std::make_shared<PendingJob>();
 	job->req = req;
-	if (!job->req.cancel_flag)
-		job->req.cancel_flag = &job->cancel_flag;
+	job->req.cancel_flag = &job->cancel_flag;
 
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
@@ -2616,6 +2625,14 @@ int CinderServer::run_internal_generate(const GenerateRequest &req,
 			if (err)
 				*err = "server shutting down";
 			return -ECANCELED;
+		}
+		if (exclusive_lease_active_) {
+			if (err) {
+				*err = !exclusive_pause_reason_.empty()
+					       ? exclusive_pause_reason_
+					       : "server is paused for an exclusive scope job";
+			}
+			return -EBUSY;
 		}
 		queue_.push_back(job);
 	}
@@ -2658,12 +2675,18 @@ int CinderServer::run_internal_generate(const GenerateRequest &req,
 			*err = job->err;
 		return job->rc;
 	}
-	if (job->stats.cancelled ||
+	const bool caller_cancelled =
 	    stop_requested_.load(std::memory_order_acquire) ||
-	    (req.cancel_flag && req.cancel_flag->load(std::memory_order_relaxed))) {
+	    (req.cancel_flag && req.cancel_flag->load(std::memory_order_relaxed));
+	if (job->stats.cancelled || caller_cancelled) {
 		if (err)
 			*err = "generation cancelled";
 		return -ECANCELED;
+	}
+	if (job->cancel_flag.load(std::memory_order_relaxed)) {
+		if (err)
+			*err = "internal generation token queue overflow";
+		return -EIO;
 	}
 	return 0;
 }

@@ -666,8 +666,16 @@ int ScopeServer::bind_engine(DualGpuEngine       *engine,
 	}
 
 	auto on_lens_updated = [this, model_name]() {
+		std::string     preferred_lens;
+		const JsonValue jobs = job_manager_.get_jobs_json();
+		if (const JsonValue *latest = jobs.find("latest"); latest && latest->is_object()) {
+			if (const JsonValue *fit = latest->find("fit"); fit && fit->is_object()) {
+				if (const JsonValue *lv = fit->find("lens"); lv && lv->is_string() && !lv->as_string().empty())
+					preferred_lens = lv->as_string();
+			}
+		}
 		std::lock_guard<std::mutex> op_lk(config_op_mu_);
-		reload_active_jlens(model_name, /*activate_best_if_logit=*/true);
+		reload_active_jlens(model_name, /*activate_best_if_logit=*/true, nullptr, preferred_lens);
 	};
 	job_manager_.bind(engine,
 			  std::move(bound_store),
@@ -721,15 +729,18 @@ void ScopeServer::unbind_and_flush()
 
 void ScopeServer::reload_active_jlens(const std::string &target_model,
                                       bool               activate_best_if_logit,
-                                      std::string       *warning_out)
+                                      std::string       *warning_out,
+                                      const std::string &preferred_lens)
 {
 	BoundSnapshot snap = snapshot_bound();
 	if (!snap.engine || !snap.store || target_model != snap.model_name)
 		return;
 
+	const bool has_preferred = !preferred_lens.empty();
 	const bool wants_best = activate_best_if_logit &&
 	                        (snap.active_lens_name.empty() || snap.active_lens_name == "logit");
-	if ((snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
+	if (!has_preferred &&
+	    (snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
 		snap.engine->set_active_jlens(nullptr);
 		return;
 	}
@@ -737,40 +748,65 @@ void ScopeServer::reload_active_jlens(const std::string &target_model,
 	std::shared_ptr<LoadedJlens> loaded;
 	std::string                  chosen = "logit";
 	std::string                  warn;
+	bool                         matched_preferred = false;
 	if (snap.n_layers > 0u && snap.d_model > 0u) {
 		const auto cands = snap.store->list_lenses(target_model, snap.n_layers, snap.d_model);
-		if (wants_best) {
-			if (!cands.empty()) {
-				auto        jl = std::make_shared<LoadedJlens>();
-				std::string jerr;
-				if (jl->load_from_dir(cands.front().dir, snap.n_layers, snap.d_model, &jerr) == 0) {
-					chosen = jl->name.empty() ? cands.front().name : jl->name;
-					loaded = std::move(jl);
-				} else {
-					warn = "failed to load J-lens " + cands.front().name +
-					       (jerr.empty() ? "" : (": " + jerr));
-				}
-			}
-		} else {
-			bool found = false;
+		if (has_preferred) {
 			for (const auto &cand : cands) {
 				const std::string base = fs::path(cand.dir).filename().string();
-				if (cand.name != snap.active_lens_name && base != snap.active_lens_name)
+				if (cand.name != preferred_lens && base != preferred_lens)
 					continue;
-				found = true;
+				matched_preferred = true;
 				auto        jl = std::make_shared<LoadedJlens>();
 				std::string jerr;
 				if (jl->load_from_dir(cand.dir, snap.n_layers, snap.d_model, &jerr) == 0) {
 					chosen = jl->name.empty() ? cand.name : jl->name;
 					loaded = std::move(jl);
 				} else {
-					warn = "failed to reload J-lens " + snap.active_lens_name +
+					warn = "failed to load J-lens " + preferred_lens +
 					       (jerr.empty() ? "" : (": " + jerr));
 				}
 				break;
 			}
-			if (!found)
-				warn = "previous J-lens '" + snap.active_lens_name + "' not found; switched to logit";
+		}
+		if (!matched_preferred) {
+			if ((snap.active_lens_name.empty() || snap.active_lens_name == "logit") && !wants_best) {
+				snap.engine->set_active_jlens(nullptr);
+				return;
+			}
+			if (wants_best) {
+				if (!cands.empty()) {
+					auto        jl = std::make_shared<LoadedJlens>();
+					std::string jerr;
+					if (jl->load_from_dir(cands.front().dir, snap.n_layers, snap.d_model, &jerr) == 0) {
+						chosen = jl->name.empty() ? cands.front().name : jl->name;
+						loaded = std::move(jl);
+					} else {
+						warn = "failed to load J-lens " + cands.front().name +
+						       (jerr.empty() ? "" : (": " + jerr));
+					}
+				}
+			} else {
+				bool found = false;
+				for (const auto &cand : cands) {
+					const std::string base = fs::path(cand.dir).filename().string();
+					if (cand.name != snap.active_lens_name && base != snap.active_lens_name)
+						continue;
+					found = true;
+					auto        jl = std::make_shared<LoadedJlens>();
+					std::string jerr;
+					if (jl->load_from_dir(cand.dir, snap.n_layers, snap.d_model, &jerr) == 0) {
+						chosen = jl->name.empty() ? cand.name : jl->name;
+						loaded = std::move(jl);
+					} else {
+						warn = "failed to reload J-lens " + snap.active_lens_name +
+						       (jerr.empty() ? "" : (": " + jerr));
+					}
+					break;
+				}
+				if (!found)
+					warn = "previous J-lens '" + snap.active_lens_name + "' not found; switched to logit";
+			}
 		}
 	}
 
