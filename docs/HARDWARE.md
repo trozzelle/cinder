@@ -38,7 +38,7 @@ Platform constraints, supported GPU hardware, Thunderbolt 5 enclosure notes, and
 
 Cinder uses the unmodified, Apple-signed, notarized `TinyGPU.app` PCIDriverKit extension (`TeamIdentifier=9YG3G8543N`), which matches PCI class `0x03000000` (`IOPCITunnelCompatible = true`) and registers IOService `"tinygpu"`.
 
-Direct `IOServiceOpen("tinygpu")` calls from other processes fail with `kIOReturnNotPermitted` (`0xe00002e2`) because `TinyGPU.app` holds `com.apple.developer.driverkit.userclient-access` for its own bundle. Instead, `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` and communicates over its local Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ`/`WRITE`, `CMD_RESET`, `CMD_MMIO_READ`/`WRITE`).
+Direct `IOServiceOpen("tinygpu")` calls from other processes fail with `kIOReturnNotPermitted` (`0xe00002e2`) because `TinyGPU.app` holds `com.apple.developer.driverkit.userclient-access` for its own bundle. Instead, `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` (overridable via `CINDER_TINYGPU_APP`) and communicates over its local Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ`/`WRITE`, `CMD_RESET`, `CMD_MMIO_READ`/`WRITE`).
 
 ### Underlying `IOUserClient` Capabilities
 
