@@ -454,11 +454,12 @@ static int od_restore_one(struct cinderd_power *m, uint32_t cmd)
 	return r;
 }
 
-/* A failed staging/commit leaves uncommitted edits behind; undo them when no
- * earlier customization could be lost. */
+/* A failed staging/commit leaves uncommitted edits behind in the SMU OD table;
+ * undo them unless a committed OD customization could be lost. The power limit
+ * (PPT0) lives outside the OD table, so it never affects this decision. */
 static void od_rollback_if_pristine(struct cinderd_power *m)
 {
-	if (!m->od_dirty && m->saved_cfg.present_mask == 0)
+	if (!m->od_dirty)
 		(void)od_restore_all(m);
 }
 

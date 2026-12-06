@@ -547,7 +547,8 @@ struct mock_hw {
 	uint32_t fan_rpm, fan_pwm_raw, power_now;
 	bool     sup_al, sup_at, sup_ftt, sup_mpwm, sup_zr, sup_curve;
 	struct od_vals live, stage, boot;
-	int      fail_stage;       /* negated errno to return from any stage call */
+	int      fail_stage;       /* negated errno to return from stage calls */
+	uint32_t fail_after;       /* stage calls allowed to succeed before fail_stage */
 	uint32_t commits, restore_all, restore_one, stage_calls;
 	uint32_t set_power_calls, od_emit_calls;
 	long     last_restore_one;
@@ -707,7 +708,7 @@ static int m_od_edit(void *ctx, uint32_t cmd, long *in, uint32_t count)
 	}
 
 	h->stage_calls++;
-	if (h->fail_stage)
+	if (h->fail_stage && h->stage_calls > h->fail_after)
 		return h->fail_stage;
 	switch (cmd) {
 	case CINDER_OD_CMD_FAN_CURVE:
@@ -1182,6 +1183,39 @@ static void test_power_unsupported_and_failures(void)
 	assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
 	assert(hw.restore_all == base_all && hw.live.al == 1800);
 	cinderd_power_destroy(m);
+
+	/* A persisted power limit is not an OD customization: a mid-stage failure
+	 * must still unwind the staged OD edits and leave the cap alone. */
+	{
+		char dir[256], path[512];
+		struct cinder_power_config back;
+
+		make_tmpdir(dir, sizeof(dir));
+		snprintf(path, sizeof(path), "%s/power.json", dir);
+		mock_init(&hw);
+		m = cinderd_power_create(&k_mock_ops, &hw, path, false);
+		req_init(&rq, PERSIST);
+		rq.set_mask = CINDER_POWER_FIELD_POWER_LIMIT;
+		rq.power_limit_w = 230;
+		assert(cinderd_power_apply(m, &rq, &st) == 0 && st.persisted_mask == CINDER_POWER_FIELD_POWER_LIMIT);
+
+		hw.fail_stage = -CINDER_LX_EIO;
+		hw.fail_after = 1; /* first knob stages, second fails */
+		req_init(&rq, PERSIST);
+		rq.set_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_ZERO_RPM;
+		rq.acoustic_limit_rpm = 1800;
+		rq.zero_rpm_enable = 0;
+		base_all = hw.restore_all;
+		assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
+		assert(hw.stage_calls == 2);
+		assert(hw.restore_all == base_all + 1 && hw.commits == 0);
+		assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0); /* staged 1800 did not leak */
+		assert(hw.cur == 230);
+		assert(cinder_power_config_load(path, &back) == 0 &&
+		       back.present_mask == CINDER_POWER_FIELD_POWER_LIMIT);
+		cinderd_power_destroy(m);
+		rm_tree(dir);
+	}
 }
 
 static void test_power_startup_replay(void)
