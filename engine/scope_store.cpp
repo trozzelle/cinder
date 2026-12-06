@@ -2957,6 +2957,17 @@ std::string ScopeStore::checkpoint_dir(const std::string &model_or_ckpt) const
 	return (fs::path(root_dir_) / "checkpoints" / sanitize_component(canon)).string();
 }
 
+bool ScopeStore::has_word_vectors(const std::string &model_or_ckpt, const std::string &name) const
+{
+	if (!is_valid_steer_name(name))
+		return false;
+	const std::string cdir_s = checkpoint_dir(model_or_ckpt);
+	if (cdir_s.empty())
+		return false;
+	std::error_code ec;
+	return fs::exists(fs::path(cdir_s) / "words" / name, ec);
+}
+
 int ScopeStore::save_concept_artifacts(const std::string &model_or_ckpt,
 				       const std::string &name,
 				       const std::map<std::string, ScopeTensor> &vectors,
@@ -2984,6 +2995,13 @@ int ScopeStore::save_concept_artifacts(const std::string &model_or_ckpt,
 		return -ENOENT;
 	}
 	const std::string safe_ckpt = sanitize_component(canon);
+	{
+		std::error_code wec;
+		if (fs::exists(fs::path(root) / "checkpoints" / safe_ckpt / "words" / name, wec)) {
+			set_err(err, "a word steer with the same name already exists: " + name);
+			return -EEXIST;
+		}
+	}
 	if (!ensure_non_symlink_dir_chain(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name})) {
 		set_err(err, "failed to create safe concept directory");
 		return -EIO;

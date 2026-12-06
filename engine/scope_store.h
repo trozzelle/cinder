@@ -330,6 +330,8 @@ public:
 						      const std::string &meta_json,
 						      std::string *err = nullptr);
 	std::string                 checkpoint_dir(const std::string &model_or_ckpt) const;
+	bool                        has_word_vectors(const std::string &model_or_ckpt,
+						     const std::string &name) const;
 
 	int import_from_metalscope(const std::string &metalscope_home,
 				   const std::string &target_model_or_ckpt,

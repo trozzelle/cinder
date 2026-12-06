@@ -693,6 +693,350 @@ static void test_job_manager_jlens_and_concept_lifecycle()
 	fs::remove_all(root, ec);
 	std::printf("[PASS] test_job_manager_jlens_and_concept_lifecycle\n");
 }
+static void test_scope_jobs_review_regressions()
+{
+	const fs::path  root = fs::temp_directory_path() / ("cinder_scope_regress_" + std::to_string(::getpid()));
+	std::error_code ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root, ec);
+
+	const fs::path gguf_path = root / "synth.gguf";
+	const fs::path scope_dir = root / "scope_home";
+	write_synth_llama_gguf(gguf_path.string(), 4u, 77u);
+
+	DualGpuEngine eng;
+	EngineOptions eopts;
+	eopts.model_path    = gguf_path.string();
+	eopts.mode          = ExecMode::SingleCpu;
+	eopts.context_len   = 64u;
+	eopts.prefill_chunk = 8u;
+	std::string err;
+	assert(eng.init(eopts, &err) == 0);
+	auto store = std::make_shared<ScopeStore>();
+	assert(store->open(scope_dir.string(), &err) == 0);
+
+	/* Finding 7: Path-like >128-char model name produces valid <=128-char lens slug with no leading '-' */
+	const std::string long_path_model =
+	    "/very/deep/directory/structure/" + std::string(110u, 'a') + "/---weird.model.gguf";
+	ScopeModelRecord mrec;
+	mrec.model_id      = long_path_model;
+	mrec.checkpoint_id = long_path_model;
+	mrec.n_layers      = eng.config().n_layers;
+	mrec.d_model       = eng.config().d_model;
+	assert(store->upsert_model(mrec, &err) == 0);
+
+	/* Finding 4: Disjoint train/held-out split even when corpus fits inside window_tokens */
+	{
+		std::vector<std::vector<int32_t>> train_w, held_w;
+		std::string                       kind;
+		uint64_t                          chash = 0u;
+		assert(load_corpus_train_heldout_windows("", eng.tokenizer(), 2048u,
+							 train_w, held_w, kind, chash, &err) == 0);
+		assert(kind == "default");
+		assert(!train_w.empty());
+		assert(held_w.size() == 1u);
+		assert(train_w != held_w);
+	}
+
+	/* Finding 5: Long prompts exceeding context_len preserve contrastive answer tokens */
+	{
+		std::string long_prompt;
+		for (int i = 0; i < 40; ++i)
+			long_prompt += "hello world ";
+		std::vector<ContrastivePair> pairs = {
+		    {long_prompt, "warm friendly bright", "cold terse flat"},
+		    {long_prompt, "kind helpful glad", "no end stop"},
+		    {long_prompt, "cheerful kind smile", "plain dull neutral"},
+		    {long_prompt, "gentle sunny care", "brief dry bare"},
+		};
+		std::map<std::string, ScopeTensor> vecs;
+		assert(harvest_concept_vectors(eng, pairs, vecs, nullptr, nullptr, &err) == 0);
+		assert(!vecs.empty());
+		bool any_nonzero = false;
+		for (const auto &kv : vecs) {
+			for (float v : kv.second.data) {
+				if (std::fabs(v) > 1e-6f)
+					any_nonzero = true;
+			}
+		}
+		assert(any_nonzero);
+		ConceptReaderSweepResult sw;
+		assert(sweep_concept_reader_layer(eng, vecs, pairs, sw, nullptr, nullptr, &err) == 0);
+	}
+
+	/* Finding 2: run_concept_calibration emits calibration.json v4 + chats.json nested schema + canonical by_dose keys */
+	{
+		std::map<std::string, ScopeTensor> vecs;
+		for (uint32_t l = 0u; l < eng.config().n_layers; ++l) {
+			ScopeTensor t;
+			t.shape = {eng.config().d_model};
+			t.data.assign(eng.config().d_model, 0.0f);
+			t.data[0] = 1.0f; /* unit norm */
+			vecs["layer_" + std::to_string(l)] = std::move(t);
+		}
+		auto mock_gen = [&](const GenerateRequest &req, std::string &text_out, std::string *) -> int {
+			if (!req.scope_plan) {
+				const std::string decoded = eng.tokenizer().decode(req.prompt_ids);
+				if (decoded.find("strict JSON") != std::string::npos) {
+					text_out = R"({"style":3,"coherence":3,"useful":true})";
+				} else {
+					text_out = "short plain reply.";
+				}
+				return 0;
+			}
+			/* L2 norm of add_vec equals the dose (unit vector, no layer_norms) */
+			double dose_sq = 0.0;
+			for (const auto &op : req.scope_plan->steer_ops) {
+				for (float v : op.add_vec)
+					dose_sq += static_cast<double>(v) * static_cast<double>(v);
+			}
+			const double dose = std::sqrt(dose_sq);
+			if (dose >= 0.9)
+				text_out = std::string(200u, 'x'); /* runaway (>3x plain_len & degenerate) */
+			else
+				text_out = "warm helpful reply.";
+			return 0;
+		};
+		ConceptCalibrationResult cal;
+		assert(run_concept_calibration(eng, "warm", "warm tone", vecs, 1u, 1.0f,
+					       mock_gen, cal, nullptr, nullptr, &err) == 0);
+
+		JsonValue cal_j;
+		assert(json_parse(cal.calibration_json, cal_j) == 0 && cal_j.is_object());
+		assert(cal_j["version"].as_int() == kCalibrationVersion);
+		assert(cal_j["plain"].is_object());
+		assert(cal_j["plain"]["dose"].as_double() == 0.0);
+		assert(cal_j["plain"]["good"].is_int());
+		assert(cal_j["plain"]["turns"].as_int() == 6);
+		assert(cal_j["plain"]["style"].is_number());
+		assert(cal_j["plain"]["coherence"].is_number());
+
+		bool saw_graded_dose  = false;
+		bool saw_runaway_dose = false;
+		for (const auto &sj : cal_j["strengths"].as_array()) {
+			const JsonValue *dv = sj.find("dose");
+			const JsonValue *sv = sj.find("style");
+			const JsonValue *cv = sj.find("coherence");
+			const JsonValue *rv = sj.find("runaway");
+			assert(dv && dv->is_number());
+			if (dv->as_double() >= 0.9) {
+				saw_runaway_dose = true;
+				assert(sv && sv->is_null());
+				assert(cv && cv->is_null());
+				assert(rv && rv->is_number() && rv->as_double() >= 2.0);
+			} else {
+				saw_graded_dose = true;
+				assert(sv && sv->is_number());
+				assert(cv && cv->is_number());
+				assert(!rv);
+			}
+		}
+		assert(saw_graded_dose && saw_runaway_dose);
+
+		JsonValue chats_j;
+		assert(json_parse(cal.chats_json, chats_j) == 0 && chats_j.is_object());
+		assert(chats_j["by_dose"].is_object());
+		assert(chats_j["by_dose"].find("0.5") != nullptr);
+		assert(chats_j["by_dose"].find("1") != nullptr);
+		assert(chats_j["by_dose"].find("0.50") == nullptr);
+		assert(chats_j["conversations"].is_array() && !chats_j["conversations"].as_array().empty());
+		const JsonValue &c0 = chats_j["conversations"].as_array()[0];
+		assert(c0.find("title") && c0.find("title")->is_string() && !c0.find("title")->as_string().empty());
+		assert(c0.find("turns") && c0.find("turns")->is_array() && !c0.find("turns")->as_array().empty());
+		const JsonValue &t0 = c0.find("turns")->as_array()[0];
+		assert(t0.find("turn") && t0.find("turn")->as_int() == 1);
+		assert(t0.find("user") && t0.find("user")->is_string());
+		const JsonValue *pl = t0.find("plain");
+		const JsonValue *st = t0.find("steered");
+		assert(pl && pl->is_object() && pl->find("text")->is_string() &&
+		       pl->find("grade")->is_object() && pl->find("good")->is_bool() &&
+		       pl->find("why_not")->is_array());
+		assert(st && st->is_object() && st->find("text")->is_string() &&
+		       st->find("good")->is_bool() && st->find("why_not")->is_array());
+	}
+
+	/* Findings 3, 4, 6, 7: Model validation, words collision, GPU_PHASES, unique window cap, eta=null on done */
+	std::mutex               eng_mu;
+	std::vector<std::string> observed_phases;
+	ScopeJobManager          mgr;
+	auto                     excl_runner = [&](const std::string &,
+				     std::function<int(DualGpuEngine &, std::string *)> fn,
+				     std::atomic<bool> *,
+				     std::string *rerr) -> int {
+		JsonValue snap = mgr.get_jobs_json();
+		if (snap["latest"].is_object() && snap["latest"]["phase"].is_string())
+			observed_phases.push_back(snap["latest"]["phase"].as_string());
+		std::lock_guard<std::mutex> lk(eng_mu);
+		return fn(eng, rerr);
+	};
+	auto gen_runner = [&](const GenerateRequest &req, std::string &text_out, std::string *rerr) -> int {
+		std::lock_guard<std::mutex> lk(eng_mu);
+		text_out.clear();
+		RunStats st;
+		return eng.generate(
+		    req, st,
+		    [&](int32_t, const std::string &piece) { text_out.append(piece); },
+		    rerr);
+	};
+	mgr.bind(&eng, store, long_path_model, excl_runner, gen_runner);
+
+	/* Finding 6: Reject mismatched model across plan & start entry points */
+	JsonValue bad_plan;
+	assert(mgr.plan_concept_learn("c1", "other-model", "", bad_plan, &err) == -EINVAL);
+	assert(mgr.plan_lens_learn("other-model", "", "", 1u, 16u, bad_plan, &err) == -EINVAL);
+	ConceptLearnRequest bad_creq;
+	bad_creq.name  = "c1";
+	bad_creq.model = "other-model";
+	std::string bad_jid;
+	assert(mgr.start_concept_learn(bad_creq, bad_jid, &err) == -EINVAL);
+	LensLearnRequest bad_lreq;
+	bad_lreq.model   = "other-model";
+	bad_lreq.windows = 1u;
+	assert(mgr.start_lens_learn(bad_lreq, bad_jid, &err) == -EINVAL);
+	ConceptCalibrateRequest bad_cal;
+	bad_cal.name  = "c1";
+	bad_cal.model = "other-model";
+	assert(mgr.start_concept_calibrate(bad_cal, bad_jid, &err) == -EINVAL);
+
+	/* Finding 6: words/<name> collision in plan, start, and ScopeStore::save_concept_artifacts */
+	{
+		std::map<std::string, ScopeTensor> wvecs;
+		ScopeTensor                        wt;
+		wt.shape = {eng.config().d_model};
+		wt.data.assign(eng.config().d_model, 0.5f);
+		wvecs["layer_0"] = std::move(wt);
+		assert(store->save_word_vectors(long_path_model, "collide_word", "hello", 1, 0u, 1u, wvecs, &err) == 0);
+
+		JsonValue cplan;
+		assert(mgr.plan_concept_learn("collide_word", long_path_model, "", cplan, &err) == 0);
+		assert(cplan["taken"].is_string() && !cplan["taken"].as_string().empty());
+
+		ConceptLearnRequest col_req;
+		col_req.name        = "collide_word";
+		col_req.model       = long_path_model;
+		col_req.description = "desc";
+		assert(mgr.start_concept_learn(col_req, bad_jid, &err) == -EEXIST);
+		assert(store->save_concept_artifacts(long_path_model, "collide_word", wvecs, "{}", "", &err) == -EEXIST);
+	}
+
+	/* Findings 3, 4, 7: Long path model lens plan & learn with large window_tokens caps unique passes */
+	const fs::path tiny_corpus = root / "tiny_corpus.txt";
+	{
+		std::ofstream ofs(tiny_corpus);
+		ofs << "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi";
+	}
+	JsonValue lplan;
+	assert(mgr.plan_lens_learn(long_path_model, tiny_corpus.string(), "", 10u, 64u, lplan, &err) == 0);
+	const std::string slug_lens = lplan["lens"].as_string();
+	assert(is_valid_steer_name(slug_lens));
+	assert(slug_lens.size() <= 128u);
+	assert(slug_lens[0] != '-' && slug_lens[0] != '.');
+	assert(lplan["windows_estimate"].as_int() == 1);
+
+	LensLearnRequest lreq;
+	lreq.model         = long_path_model;
+	lreq.source_path   = tiny_corpus.string();
+	lreq.windows       = 10u; /* Larger than 1 train window * stride(2) = 2 unique passes */
+	lreq.window_tokens = 64u;
+	lreq.stride        = 2u;
+	std::string ljid;
+	assert(mgr.start_lens_learn(lreq, ljid, &err) == 0);
+	mgr.wait_idle();
+	JsonValue lsnap = mgr.get_jobs_json();
+	assert(lsnap["latest"]["outcome"].as_string() == "done");
+	assert(lsnap["latest"]["eta"].is_null());
+	assert(lsnap["latest"]["result"]["lens"].as_string() == slug_lens);
+	assert(lsnap["latest"]["result"]["windows"].as_int() == 2); /* capped at 1 train window * stride 2 */
+	assert(!observed_phases.empty() && observed_phases.back() == "fitting");
+
+	/* Finding 8: Fresh cancel before any window saved emits outcome="interrupted" and result=null */
+	{
+		std::atomic<bool> entered_cancel{false};
+		auto              cancel_in_loop = [&](const std::string &,
+					  std::function<int(DualGpuEngine &, std::string *)> fn,
+					  std::atomic<bool> *cf,
+					  std::string *rerr) -> int {
+			entered_cancel.store(true, std::memory_order_release);
+			while (!(cf && cf->load(std::memory_order_relaxed)))
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			/* Invoke fn after cancel_flag is set to test in-loop zero-saved-window cancel */
+			return fn(eng, rerr);
+		};
+		ScopeJobManager mgr_c;
+		mgr_c.bind(&eng, store, long_path_model, cancel_in_loop, gen_runner);
+		LensLearnRequest creq_fresh;
+		creq_fresh.model         = long_path_model;
+		creq_fresh.source_path   = tiny_corpus.string();
+		creq_fresh.windows       = 2u;
+		creq_fresh.window_tokens = 64u;
+		creq_fresh.fresh         = true;
+		std::string cjid;
+		assert(mgr_c.start_lens_learn(creq_fresh, cjid, &err) == 0);
+		while (!entered_cancel.load(std::memory_order_acquire))
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		bool cancelled = false;
+		assert(mgr_c.cancel_job(cjid, cancelled, &err) == 0 && cancelled);
+		mgr_c.wait_idle();
+		JsonValue csnap = mgr_c.get_jobs_json();
+		assert(csnap["latest"]["job"].as_string() == cjid);
+		assert(csnap["latest"]["outcome"].as_string() == "interrupted");
+		assert(csnap["latest"]["result"].is_null());
+		assert(csnap["latest"]["eta"].is_null());
+		mgr_c.unbind();
+	}
+
+	/* Finding 1: Concurrent wait_idle() + unbind() wait for worker exit before either returns */
+	{
+		std::atomic<bool> worker_started{false};
+		std::atomic<bool> worker_exited{false};
+		auto              delayed_excl = [&](const std::string &,
+					std::function<int(DualGpuEngine &, std::string *)>,
+					std::atomic<bool> *,
+					std::string *rerr) -> int {
+			worker_started.store(true, std::memory_order_release);
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			worker_exited.store(true, std::memory_order_release);
+			if (rerr)
+				*rerr = "cancelled";
+			return -ECANCELED;
+		};
+		ScopeJobManager mgr_race;
+		mgr_race.bind(&eng, store, long_path_model, delayed_excl, gen_runner);
+		LensLearnRequest rreq;
+		rreq.model         = long_path_model;
+		rreq.source_path   = tiny_corpus.string();
+		rreq.windows       = 1u;
+		rreq.window_tokens = 64u;
+		rreq.fresh         = true;
+		std::string rjid;
+		assert(mgr_race.start_lens_learn(rreq, rjid, &err) == 0);
+		while (!worker_started.load(std::memory_order_acquire))
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+		std::atomic<bool> waiter_saw_exit{false};
+		std::atomic<bool> unbinder_saw_exit{false};
+		std::thread       t_wait([&]() {
+			mgr_race.wait_idle();
+			waiter_saw_exit.store(worker_exited.load(std::memory_order_acquire), std::memory_order_release);
+		});
+		std::thread t_unbind([&]() {
+			mgr_race.unbind();
+			unbinder_saw_exit.store(worker_exited.load(std::memory_order_acquire), std::memory_order_release);
+		});
+		t_wait.join();
+		t_unbind.join();
+		assert(waiter_saw_exit.load(std::memory_order_acquire));
+		assert(unbinder_saw_exit.load(std::memory_order_acquire));
+		/* After unbind, starting a job must fail cleanly with -ENODEV */
+		assert(mgr_race.start_lens_learn(rreq, bad_jid, &err) == -ENODEV);
+	}
+
+	mgr.unbind();
+	store->close();
+	eng.shutdown();
+	fs::remove_all(root, ec);
+	std::printf("[PASS] test_scope_jobs_review_regressions\n");
+}
 
 int main()
 {
@@ -700,6 +1044,7 @@ int main()
 	test_harvest_hidden_and_project_multi_topology();
 	test_scope_store_jobs_and_crash_recovery();
 	test_job_manager_jlens_and_concept_lifecycle();
+	test_scope_jobs_review_regressions();
 	std::printf("test_scope_jobs: ALL TESTS PASSED\n");
 	return 0;
 }

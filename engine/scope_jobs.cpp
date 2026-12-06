@@ -100,17 +100,70 @@ double deadline_epoch_for_hhmm(const std::string &hhmm)
 	return static_cast<double>(target);
 }
 
+uint64_t fnv1a_slug_hash(const std::string &s)
+{
+	uint64_t h = 14695981039346656037ull;
+	for (unsigned char c : s) {
+		h ^= static_cast<uint64_t>(c);
+		h *= 1099511628211ull;
+	}
+	return h;
+}
+
 std::string sanitize_lens_slug(const std::string &model_name)
 {
+	std::string base    = model_name;
+	const bool  is_path = (base.find('/') != std::string::npos || base.find('\\') != std::string::npos);
+	if (is_path) {
+		std::string trimmed = base;
+		while (trimmed.size() > 1u && (trimmed.back() == '/' || trimmed.back() == '\\'))
+			trimmed.pop_back();
+		std::string fname = fs::path(trimmed).filename().string();
+		if (fname.size() > 5u && fname.compare(fname.size() - 5u, 5u, ".gguf") == 0)
+			fname.resize(fname.size() - 5u);
+		if (!fname.empty())
+			base = std::move(fname);
+	}
+
 	std::string out;
-	out.reserve(model_name.size());
-	for (char c : model_name) {
+	out.reserve(base.size());
+	for (char c : base) {
 		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 				(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
-		out.push_back(ok ? c : '-');
+		const char mapped = ok ? c : '-';
+		if (mapped == '-' && !out.empty() && out.back() == '-')
+			continue;
+		out.push_back(mapped);
 	}
+	auto is_leading_ok = [](char c) -> bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		       (c >= '0' && c <= '9') || c == '_';
+	};
+	size_t lead = 0u;
+	while (lead < out.size() && !is_leading_ok(out[lead]))
+		lead++;
+	if (lead > 0u)
+		out.erase(0u, lead);
+	while (!out.empty() && (out.back() == '-' || out.back() == '.'))
+		out.pop_back();
 	if (out.empty())
 		out = "model";
+
+	/* Reserve space for "-learned-YYYY-MM-DD" (19 chars) inside 128-char steer/lens name limit. */
+	constexpr size_t kMaxSlug  = 96u;
+	const bool       need_hash = is_path || out.size() > kMaxSlug;
+	if (need_hash) {
+		char hbuf[16];
+		std::snprintf(hbuf, sizeof(hbuf), "-%08x",
+			      static_cast<unsigned>(fnv1a_slug_hash(model_name) & 0xffffffffu));
+		const size_t keep = std::min(out.size(), kMaxSlug - 9u);
+		out.resize(keep);
+		while (!out.empty() && (out.back() == '-' || out.back() == '.'))
+			out.pop_back();
+		if (out.empty())
+			out = "model";
+		out += hbuf;
+	}
 	return out;
 }
 
@@ -191,17 +244,28 @@ void ScopeJobManager::bind(DualGpuEngine *engine,
 
 void ScopeJobManager::unbind()
 {
-	std::thread to_join;
-	{
-		std::lock_guard<std::mutex> lk(mu_);
+	std::unique_lock<std::mutex> lk(mu_);
+	while (unbinding_)
+		idle_cv_.wait(lk);
+	unbinding_ = true;
+	for (;;) {
 		if (active_)
 			active_->cancel_flag.store(true, std::memory_order_relaxed);
-		if (worker_.joinable())
-			to_join = std::move(worker_);
-	}
-	if (to_join.joinable())
+		if (worker_joining_) {
+			idle_cv_.wait(lk);
+			continue;
+		}
+		if (!worker_.joinable())
+			break;
+		std::thread to_join = std::move(worker_);
+		worker_joining_     = true;
+		lk.unlock();
 		to_join.join();
-	std::lock_guard<std::mutex> lk(mu_);
+		lk.lock();
+		worker_joining_ = false;
+		worker_done_    = true;
+		idle_cv_.notify_all();
+	}
 	active_.reset();
 	worker_done_      = true;
 	engine_           = nullptr;
@@ -210,20 +274,31 @@ void ScopeJobManager::unbind()
 	exclusive_runner_ = nullptr;
 	generate_runner_  = nullptr;
 	on_lens_updated_  = nullptr;
+	unbinding_        = false;
+	idle_cv_.notify_all();
 }
 
 void ScopeJobManager::wait_idle()
 {
-	std::thread to_join;
-	{
-		std::lock_guard<std::mutex> lk(mu_);
-		if (worker_.joinable())
-			to_join = std::move(worker_);
-	}
-	if (to_join.joinable())
+	std::unique_lock<std::mutex> lk(mu_);
+	for (;;) {
+		if (worker_joining_) {
+			idle_cv_.wait(lk);
+			continue;
+		}
+		if (!worker_.joinable())
+			break;
+		std::thread to_join = std::move(worker_);
+		worker_joining_     = true;
+		lk.unlock();
 		to_join.join();
-	std::lock_guard<std::mutex> lk(mu_);
-	worker_done_ = true;
+		lk.lock();
+		worker_joining_ = false;
+		if (!worker_.joinable())
+			worker_done_ = true;
+		idle_cv_.notify_all();
+		break;
+	}
 }
 
 bool ScopeJobManager::has_active_job() const
@@ -232,12 +307,47 @@ bool ScopeJobManager::has_active_job() const
 	return active_ != nullptr && active_->outcome.empty();
 }
 
-void ScopeJobManager::join_finished_worker_locked()
+void ScopeJobManager::join_finished_worker_locked(std::unique_lock<std::mutex> &lk)
 {
-	if (worker_.joinable() && worker_done_)
-		worker_.join();
+	for (;;) {
+		if (worker_joining_) {
+			idle_cv_.wait(lk);
+			continue;
+		}
+		if (worker_.joinable() && worker_done_) {
+			std::thread to_join = std::move(worker_);
+			worker_joining_     = true;
+			lk.unlock();
+			to_join.join();
+			lk.lock();
+			worker_joining_ = false;
+			idle_cv_.notify_all();
+			continue;
+		}
+		break;
+	}
 }
 
+int ScopeJobManager::validate_target_model_locked(const std::string &req_model,
+						  std::string &target_model_out,
+						  std::string *err) const
+{
+	if (!store_ || !store_->is_open() || model_name_.empty()) {
+		set_err(err, "scope job runner is not bound");
+		return -ENODEV;
+	}
+	if (!req_model.empty() && req_model != model_name_) {
+		set_err(err, "model '" + req_model + "' does not match served model '" + model_name_ + "'");
+		return -EINVAL;
+	}
+	target_model_out = model_name_;
+	ScopeModelRecord mrec;
+	if (store_->get_model(target_model_out, mrec) != 0) {
+		set_err(err, "unknown model: " + target_model_out);
+		return -ENOENT;
+	}
+	return 0;
+}
 JsonValue ScopeJobManager::serialize_job_state_locked(const ActiveJob &j) const
 {
 	JsonValue root    = JsonValue::make_object();
@@ -248,7 +358,7 @@ JsonValue ScopeJobManager::serialize_job_state_locked(const ActiveJob &j) const
 	root["progress"]  = JsonValue(j.progress);
 	root["started"]   = JsonValue(j.started);
 	root["updated"]   = JsonValue(j.updated);
-	root["eta"]       = (j.eta >= 0.0) ? JsonValue(j.eta) : JsonValue(nullptr);
+	root["eta"]       = (j.eta > 0.0) ? JsonValue(j.eta) : JsonValue(nullptr);
 	root["warning"]   = j.warning.empty() ? JsonValue(nullptr) : JsonValue(j.warning);
 	root["outcome"]   = j.outcome.empty() ? JsonValue(nullptr) : JsonValue(j.outcome);
 	root["error"]     = j.error.empty() ? JsonValue(nullptr) : JsonValue(j.error);
@@ -328,7 +438,8 @@ void ScopeJobManager::update_step(const std::shared_ptr<ActiveJob> &job,
 				  const std::string &detail,
 				  int64_t n,
 				  int64_t total,
-				  double progress_override)
+				  double progress_override,
+				  const std::string &phase_override)
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	if (!job || idx >= job->steps.size())
@@ -346,7 +457,7 @@ void ScopeJobManager::update_step(const std::shared_ptr<ActiveJob> &job,
 	s.n      = n;
 	s.total  = total;
 
-	job->phase   = s.label;
+	job->phase   = phase_override.empty() ? s.label : phase_override;
 	job->updated = now;
 	if (progress_override >= 0.0) {
 		job->progress = std::clamp(progress_override, 0.0, 1.0);
@@ -360,9 +471,14 @@ void ScopeJobManager::update_step(const std::shared_ptr<ActiveJob> &job,
 		}
 		job->progress = std::clamp(done_f / static_cast<double>(job->steps.size()), 0.0, 1.0);
 	}
-	if (job->progress > 0.05 && job->progress < 1.0) {
+	if (job->progress > 0.02 && job->progress < 0.999) {
 		const double elapsed = std::max(0.0, now - job->started);
-		job->eta             = elapsed * (1.0 - job->progress) / job->progress;
+		if (elapsed > 0.1)
+			job->eta = now + elapsed * (1.0 - job->progress) / job->progress;
+		else
+			job->eta = -1.0;
+	} else {
+		job->eta = -1.0;
 	}
 	persist_job_locked(*job);
 }
@@ -380,7 +496,7 @@ void ScopeJobManager::finish_job(const std::shared_ptr<ActiveJob> &job,
 	job->error       = err_msg;
 	job->result      = std::move(result_obj);
 	job->updated     = now;
-	job->eta         = 0.0;
+	job->eta         = -1.0;
 	if (outcome == "done") {
 		job->phase    = "done";
 		job->progress = 1.0;
@@ -396,7 +512,9 @@ void ScopeJobManager::finish_job(const std::shared_ptr<ActiveJob> &job,
 		}
 	}
 	persist_job_locked(*job);
-	worker_done_ = true;
+	if (active_ == job)
+		worker_done_ = true;
+	idle_cv_.notify_all();
 }
 
 int ScopeJobManager::plan_concept_learn(const std::string &name,
@@ -413,12 +531,10 @@ int ScopeJobManager::plan_concept_learn(const std::string &name,
 	std::string                 target_model;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
-		store        = store_;
-		target_model = model.empty() ? model_name_ : model;
-	}
-	if (!store || !store->is_open()) {
-		set_err(err, "scope store unavailable");
-		return -ENODEV;
+		int mrc = validate_target_model_locked(model, target_model, err);
+		if (mrc != 0)
+			return mrc;
+		store = store_;
 	}
 
 	std::string source = "write";
@@ -427,12 +543,16 @@ int ScopeJobManager::plan_concept_learn(const std::string &name,
 	std::string taken;
 	JsonValue   notes = JsonValue::make_array();
 
+	if (store->has_word_vectors(target_model, name))
+		taken = "a word steer with the same name already exists";
+
 	const std::string cdir_s = store->checkpoint_dir(target_model);
 	if (!corpus_path.empty()) {
 		ConceptCorpus cc;
 		std::string   cerr;
 		if (load_concept_corpus(corpus_path, cc, &cerr) != 0) {
-			taken = cerr.empty() ? "invalid --corpus path" : cerr;
+			if (taken.empty())
+				taken = cerr.empty() ? "invalid --corpus path" : cerr;
 		} else {
 			source     = "corpus";
 			texts      = std::to_string(cc.pairs.size()) + " contrastive pairs from " + corpus_path;
@@ -487,13 +607,15 @@ int ScopeJobManager::plan_lens_learn(const std::string &model,
 	std::string                 target_model;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
-		eng          = engine_;
-		store        = store_;
-		target_model = model.empty() ? model_name_ : model;
-	}
-	if (!eng || !store || !store->is_open()) {
-		set_err(err, "engine or scope store unavailable");
-		return -ENODEV;
+		if (!engine_) {
+			set_err(err, "engine unavailable");
+			return -ENODEV;
+		}
+		int mrc = validate_target_model_locked(model, target_model, err);
+		if (mrc != 0)
+			return mrc;
+		eng   = engine_;
+		store = store_;
 	}
 	if (!until_hhmm.empty()) {
 		int h = 0, m = 0;
@@ -503,19 +625,21 @@ int ScopeJobManager::plan_lens_learn(const std::string &model,
 		}
 	}
 
-	const uint32_t eff_win_toks = std::max<uint32_t>(16u, std::min<uint32_t>(
+	const uint32_t eff_win_toks = std::max<uint32_t>(8u, std::min<uint32_t>(
 	    window_tokens > 0u ? window_tokens : 2048u,
 	    std::min(eng->options().context_len, eng->effective_kv_seq_limit())));
-	std::vector<std::vector<int32_t>> wins;
+	std::vector<std::vector<int32_t>> train_wins;
+	std::vector<std::vector<int32_t>> heldout_wins;
 	std::string                       kind;
 	uint64_t                          chash = 0u;
-	int rc = load_corpus_windows(source_path, eng->tokenizer(), eff_win_toks, 0u, wins, kind, chash, err);
+	int rc = load_corpus_train_heldout_windows(source_path, eng->tokenizer(), eff_win_toks,
+						   train_wins, heldout_wins, kind, chash, err);
 	if (rc != 0)
 		return rc;
 
-	const ModelConfig &cfg     = eng->config();
-	const uint32_t     n_depth = cfg.is_inkling2() ? cfg.inkling2.n_visits(cfg.n_layers) : cfg.n_layers;
-	const uint32_t     d_model = cfg.d_model;
+	const ModelConfig &cfg       = eng->config();
+	const uint32_t     n_depth   = cfg.is_inkling2() ? cfg.inkling2.n_visits(cfg.n_layers) : cfg.n_layers;
+	const uint32_t     d_model   = cfg.d_model;
 	const std::string  lens_name = sanitize_lens_slug(target_model) + "-learned-" + today_yyyymmdd();
 	const std::string  cdir_s    = store->checkpoint_dir(target_model);
 
@@ -527,6 +651,7 @@ int ScopeJobManager::plan_lens_learn(const std::string &model,
 
 	const double min_per_win  = std::max(0.1, (static_cast<double>(eff_win_toks) * static_cast<double>(n_depth)) / 40000.0);
 	const double overhead_min = 0.25;
+	const int64_t max_train   = static_cast<int64_t>(train_wins.size());
 	int64_t      win_est      = static_cast<int64_t>(windows);
 	if (win_est <= 0 && !until_hhmm.empty()) {
 		const double dl  = deadline_epoch_for_hhmm(until_hhmm);
@@ -534,8 +659,9 @@ int ScopeJobManager::plan_lens_learn(const std::string &model,
 		win_est          = std::max<int64_t>(1, static_cast<int64_t>(rem / min_per_win));
 	}
 	if (win_est <= 0)
-		win_est = static_cast<int64_t>(std::min<size_t>(wins.size(), 8u));
-
+		win_est = std::min<int64_t>(max_train, 8);
+	else
+		win_est = std::min<int64_t>(win_est, max_train);
 	JsonValue est       = JsonValue::make_object();
 	est["d_model"]      = JsonValue(static_cast<int64_t>(d_model));
 	est["layers"]       = JsonValue(static_cast<int64_t>(n_depth));
@@ -563,15 +689,27 @@ int ScopeJobManager::start_concept_learn(const ConceptLearnRequest &req,
 		set_err(err, "invalid concept name");
 		return -EINVAL;
 	}
-	std::lock_guard<std::mutex> lk(mu_);
-	join_finished_worker_locked();
+	std::unique_lock<std::mutex> lk(mu_);
+	if (unbinding_) {
+		set_err(err, "scope job runner is shutting down");
+		return -ENODEV;
+	}
+	join_finished_worker_locked(lk);
+	if (unbinding_ || !engine_ || !store_ || !store_->is_open() || !exclusive_runner_ || !generate_runner_) {
+		set_err(err, "scope job runner is not bound");
+		return -ENODEV;
+	}
 	if (active_ && active_->outcome.empty()) {
 		set_err(err, "another scope job is already running: " + active_->job_id);
 		return -EEXIST;
 	}
-	if (!engine_ || !store_ || !store_->is_open() || !exclusive_runner_ || !generate_runner_) {
-		set_err(err, "scope job runner is not bound");
-		return -ENODEV;
+	std::string target_model;
+	int         mrc = validate_target_model_locked(req.model, target_model, err);
+	if (mrc != 0)
+		return mrc;
+	if (store_->has_word_vectors(target_model, req.name)) {
+		set_err(err, "a word steer with the same name already exists: " + req.name);
+		return -EEXIST;
 	}
 
 	const double now = now_epoch_f64();
@@ -579,10 +717,9 @@ int ScopeJobManager::start_concept_learn(const ConceptLearnRequest &req,
 	job->job_id      = make_unique_job_id(now);
 	job->kind        = "learn";
 	job->name        = req.name;
-	job->model_id    = req.model.empty() ? model_name_ : req.model;
+	job->model_id    = target_model;
 	job->origin      = req.origin.empty() ? "pi" : req.origin;
 	job->phase       = "corpus";
-	job->started     = now;
 	job->updated     = now;
 	job->description = req.description;
 	job->supplied    = req.corpus_path;
@@ -611,17 +748,24 @@ int ScopeJobManager::start_concept_calibrate(const ConceptCalibrateRequest &req,
 		set_err(err, "invalid concept name");
 		return -EINVAL;
 	}
-	std::lock_guard<std::mutex> lk(mu_);
-	join_finished_worker_locked();
+	std::unique_lock<std::mutex> lk(mu_);
+	if (unbinding_) {
+		set_err(err, "scope job runner is shutting down");
+		return -ENODEV;
+	}
+	join_finished_worker_locked(lk);
+	if (unbinding_ || !engine_ || !store_ || !store_->is_open() || !generate_runner_) {
+		set_err(err, "scope job runner is not bound");
+		return -ENODEV;
+	}
 	if (active_ && active_->outcome.empty()) {
 		set_err(err, "another scope job is already running: " + active_->job_id);
 		return -EEXIST;
 	}
-	if (!engine_ || !store_ || !store_->is_open() || !generate_runner_) {
-		set_err(err, "scope job runner is not bound");
-		return -ENODEV;
-	}
-	const std::string target_model = req.model.empty() ? model_name_ : req.model;
+	std::string target_model;
+	int         mrc = validate_target_model_locked(req.model, target_model, err);
+	if (mrc != 0)
+		return mrc;
 	std::map<std::string, ScopeTensor> probe_vecs;
 	bool                               is_word = false;
 	if (store_->load_steer_vectors(target_model, req.name, probe_vecs, is_word) != 0 || is_word) {
@@ -668,23 +812,31 @@ int ScopeJobManager::start_lens_learn(const LensLearnRequest &req,
 		return -EINVAL;
 	}
 
-	std::lock_guard<std::mutex> lk(mu_);
-	join_finished_worker_locked();
+	std::unique_lock<std::mutex> lk(mu_);
+	if (unbinding_) {
+		set_err(err, "scope job runner is shutting down");
+		return -ENODEV;
+	}
+	join_finished_worker_locked(lk);
+	if (unbinding_ || !engine_ || !store_ || !store_->is_open() || !exclusive_runner_) {
+		set_err(err, "scope job runner is not bound");
+		return -ENODEV;
+	}
 	if (active_ && active_->outcome.empty()) {
 		set_err(err, "another scope job is already running: " + active_->job_id);
 		return -EEXIST;
 	}
-	if (!engine_ || !store_ || !store_->is_open() || !exclusive_runner_) {
-		set_err(err, "scope job runner is not bound");
-		return -ENODEV;
-	}
+	std::string target_model;
+	int         mrc = validate_target_model_locked(req.model, target_model, err);
+	if (mrc != 0)
+		return mrc;
 
 	const double now = now_epoch_f64();
 	auto         job = std::make_shared<ActiveJob>();
 	job->job_id      = make_unique_job_id(now);
 	job->kind        = "lens-learn";
-	job->name        = req.model.empty() ? model_name_ : req.model;
-	job->model_id    = job->name;
+	job->name        = target_model;
+	job->model_id    = target_model;
 	job->origin      = req.origin.empty() ? "pi" : req.origin;
 	job->phase       = "corpus";
 	job->started     = now;
@@ -829,7 +981,7 @@ void ScopeJobManager::run_concept_learn_worker(std::shared_ptr<ActiveJob> job,
 	ConceptReaderSweepResult           sweep;
 	const std::string                  pause_msg = "cinder scope concept learn '" + req.name + "' is measuring the model";
 
-	update_step(job, 1u, "running", "", "harvesting residual activations");
+	update_step(job, 1u, "running", "", "harvesting residual activations", -1, -1, -1.0, "measuring the items");
 	rc = excl(
 	    pause_msg,
 	    [&](DualGpuEngine &e, std::string *rerr) -> int {
@@ -837,19 +989,23 @@ void ScopeJobManager::run_concept_learn_worker(std::shared_ptr<ActiveJob> job,
 			e, corpus.pairs, vectors, &job->cancel_flag,
 			[&](uint32_t d, uint32_t tot) {
 				update_step(job, 1u, "running", "", "harvesting pairs",
-					    static_cast<int64_t>(d), static_cast<int64_t>(tot));
+					    static_cast<int64_t>(d), static_cast<int64_t>(tot),
+					    -1.0, "measuring the items");
 			},
 			rerr);
 		    if (hrc != 0)
 			    return hrc;
-		    update_step(job, 1u, "done", std::to_string(vectors.size()) + " tensors");
+		    update_step(job, 1u, "done", std::to_string(vectors.size()) + " tensors",
+				"", -1, -1, -1.0, "selection sweep");
 
-		    update_step(job, 2u, "running", "", "sweeping candidate layers");
+		    update_step(job, 2u, "running", "", "sweeping candidate layers",
+				-1, -1, -1.0, "selection sweep");
 		    int src = sweep_concept_reader_layer(
 			e, vectors, corpus.pairs, sweep, &job->cancel_flag,
 			[&](uint32_t d, uint32_t tot) {
 				update_step(job, 2u, "running", "", "scoring layers",
-					    static_cast<int64_t>(d), static_cast<int64_t>(tot));
+					    static_cast<int64_t>(d), static_cast<int64_t>(tot),
+					    -1.0, "selection sweep");
 			},
 			rerr);
 		    return src;
@@ -1083,25 +1239,17 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 	    req.window_tokens > 0u ? req.window_tokens : 2048u, ctx_lim));
 	const uint32_t     stride       = std::max<uint32_t>(1u, req.stride);
 
-	/* Step 0: Load corpus windows + reserve 1 held-out window */
+	/* Step 0: Load corpus windows with strictly disjoint held-out tail slice */
 	update_step(job, 0u, "running", "", "tokenizing corpus windows");
-	std::vector<std::vector<int32_t>> all_wins;
+	std::vector<std::vector<int32_t>> train_wins;
+	std::vector<std::vector<int32_t>> heldout_wins;
 	std::string                       kind;
 	uint64_t                          chash = 0u;
-	int rc = load_corpus_windows(req.source_path, eng->tokenizer(), win_toks, 0u, all_wins, kind, chash, &err);
+	int rc = load_corpus_train_heldout_windows(req.source_path, eng->tokenizer(), win_toks,
+						   train_wins, heldout_wins, kind, chash, &err);
 	if (rc != 0) {
 		finish_job(job, "failed", err.empty() ? "failed to load corpus" : err, JsonValue(nullptr));
 		return;
-	}
-
-	std::vector<std::vector<int32_t>> heldout_wins;
-	std::vector<std::vector<int32_t>> train_wins;
-	if (all_wins.size() >= 2u) {
-		heldout_wins.push_back(all_wins.back());
-		train_wins.assign(all_wins.begin(), all_wins.end() - 1);
-	} else {
-		heldout_wins = all_wins;
-		train_wins   = all_wins;
 	}
 
 	const std::string lens_name  = sanitize_lens_slug(target_model) + "-learned-" + today_yyyymmdd();
@@ -1109,14 +1257,37 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 	const fs::path    lens_dir   = cdir_s.empty() ? fs::path{} : (fs::path(cdir_s) / "lenses" / lens_name);
 	const fs::path    ckpt_path  = lens_dir.empty() ? fs::path{} : (lens_dir / "resume.gram.bin");
 	const double      deadline   = req.until_hhmm.empty() ? -1.0 : deadline_epoch_for_hhmm(req.until_hhmm);
-	const uint32_t    target_win = (req.windows > 0u) ? req.windows : static_cast<uint32_t>(std::max<size_t>(1u, train_wins.size()));
+
+	/* Enumerate unique (train_window, stride_phase) passes so deterministic windows are never duplicated. */
+	struct PassSpec {
+		size_t   win_idx = 0u;
+		uint32_t phase   = 0u;
+	};
+	std::vector<PassSpec> passes;
+	for (uint32_t ph = 0u; ph < stride; ++ph) {
+		for (size_t wi = 0u; wi < train_wins.size(); ++wi) {
+			if (ph < train_wins[wi].size())
+				passes.push_back({wi, ph});
+		}
+	}
+	if (passes.empty()) {
+		finish_job(job, "failed", "no valid training passes available for corpus", JsonValue(nullptr));
+		return;
+	}
+	const uint32_t max_unique = static_cast<uint32_t>(passes.size());
+	const uint32_t target_win = (req.windows > 0u) ? std::min(req.windows, max_unique) : max_unique;
 
 	JlensGramAccumulator acc;
-	uint32_t             windows_done = 0u;
+	uint32_t             windows_done   = 0u;
+	bool                 has_saved_lens = false;
 	if (!req.fresh && !ckpt_path.empty()) {
 		uint32_t resumed = 0u;
-		if (acc.load_checkpoint(ckpt_path.string(), n_depth, d_model, chash, resumed) == 0)
+		if (acc.load_checkpoint(ckpt_path.string(), n_depth, d_model, chash, resumed) == 0) {
 			windows_done = resumed;
+			std::error_code lec;
+			if (windows_done > 0u && fs::is_regular_file(lens_dir / "jlens.safetensors", lec))
+				has_saved_lens = true;
+		}
 	}
 	if (!acc.initialized()) {
 		rc = acc.init(n_depth, d_model, chash);
@@ -1125,38 +1296,45 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 			return;
 		}
 	}
-	update_step(job, 0u, "done", std::to_string(train_wins.size()) + " train / 1 held-out (" + kind + ")");
+	update_step(job, 0u, "done",
+		    std::to_string(train_wins.size()) + " train / " +
+			std::to_string(heldout_wins.size()) + " held-out (" + kind + ")");
 
-	/* Step 1 & 2: Exclusive engine lease to stream windows, solve Cholesky ridge, and evaluate held-out hit@10 */
+	/* Step 1 & 2: Exclusive engine lease to stream unique passes, solve Cholesky ridge, and evaluate held-out hit@10 */
 	std::map<std::string, ScopeTensor> fitted_tensors;
 	JlensEvalMetrics                   eval_m;
 	bool                               saved_any    = false;
 	bool                               was_canceled = false;
+	bool                               hit_deadline = false;
 	const std::string                  pause_msg    = "cinder scope jlens learn is fitting " + lens_name;
 	const std::shared_ptr<const LoadedJlens> prev_lens = eng->active_jlens();
 
 	update_step(job, 1u, "running", "", "harvesting windows",
-		    static_cast<int64_t>(windows_done), static_cast<int64_t>(target_win));
+		    static_cast<int64_t>(windows_done), static_cast<int64_t>(target_win),
+		    -1.0, "fitting");
 
 	rc = excl(
 	    pause_msg,
 	    [&](DualGpuEngine &e, std::string *rerr) -> int {
-		    const uint32_t total_goal = std::max(windows_done + 1u, target_win);
+		    const uint32_t total_goal = std::min(max_unique, std::max(windows_done, target_win));
 		    for (uint32_t w = windows_done; w < total_goal; ++w) {
 			    if (job->cancel_flag.load(std::memory_order_relaxed)) {
 				    was_canceled = true;
 				    break;
 			    }
-			    if (deadline > 0.0 && now_epoch_f64() >= deadline)
+			    if (deadline > 0.0 && now_epoch_f64() >= deadline) {
+				    hit_deadline = true;
 				    break;
+			    }
 
-			    const auto &win = train_wins[w % train_wins.size()];
+			    const PassSpec &ps  = passes[w];
+			    const auto     &win = train_wins[ps.win_idx];
 			    std::vector<float> batch_h;
 			    std::vector<float> batch_y;
 			    uint32_t           n_toks = 0u;
 
 			    DualGpuEngine::HarvestHiddenOptions hopts;
-			    hopts.harvest_start_pos = 0u;
+			    hopts.harvest_start_pos = ps.phase;
 			    hopts.stride            = stride;
 			    hopts.need_logits       = false;
 			    hopts.cancel_flag       = &job->cancel_flag;
@@ -1209,9 +1387,9 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 			    meta["hit10"]       = JsonValue(static_cast<double>(eval_m.hit10));
 			    meta["logit_hit10"] = JsonValue(static_cast<double>(eval_m.logit_hit10));
 			    if (eval_m.has_compared) {
-				    JsonValue cmp  = JsonValue::make_object();
-				    cmp["lens"]    = JsonValue(eval_m.compared_lens);
-				    cmp["hit10"]   = JsonValue(static_cast<double>(eval_m.compared_hit10));
+				    JsonValue cmp    = JsonValue::make_object();
+				    cmp["lens"]      = JsonValue(eval_m.compared_lens);
+				    cmp["hit10"]     = JsonValue(static_cast<double>(eval_m.compared_hit10));
 				    meta["compared"] = std::move(cmp);
 			    }
 			    JsonValue eb = JsonValue::make_array();
@@ -1223,7 +1401,8 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 							       json_stringify(meta), rerr);
 			    if (wrc != 0)
 				    return wrc;
-			    saved_any = true;
+			    saved_any      = true;
+			    has_saved_lens = true;
 			    if (!ckpt_path.empty())
 				    (void)acc.save_checkpoint(ckpt_path.string(), windows_done);
 
@@ -1240,15 +1419,28 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 					  static_cast<double>(eval_m.hit10),
 					  static_cast<double>(eval_m.logit_hit10));
 			    update_step(job, 1u, "running", wsum, wsum,
-					static_cast<int64_t>(windows_done), static_cast<int64_t>(total_goal));
+					static_cast<int64_t>(windows_done), static_cast<int64_t>(total_goal),
+					-1.0, "fitting");
 		    }
 		    return 0;
 	    },
 	    &job->cancel_flag, &err);
 
-	if (rc != 0 && !(rc == -ECANCELED && saved_any)) {
+	if (rc == -ECANCELED)
+		was_canceled = true;
+	if (rc != 0 && !(rc == -ECANCELED && has_saved_lens)) {
 		finish_job(job, rc == -ECANCELED ? "interrupted" : "failed",
 			   err.empty() ? "jlens learn failed" : err, JsonValue(nullptr));
+		return;
+	}
+	if (!has_saved_lens) {
+		if (was_canceled) {
+			finish_job(job, "interrupted", "cancelled by user", JsonValue(nullptr));
+		} else if (hit_deadline) {
+			finish_job(job, "failed", "deadline reached before any window was saved", JsonValue(nullptr));
+		} else {
+			finish_job(job, "failed", "no lens windows were saved", JsonValue(nullptr));
+		}
 		return;
 	}
 
@@ -1259,11 +1451,11 @@ void ScopeJobManager::run_lens_learn_worker(std::shared_ptr<ActiveJob> job,
 	char esum[96];
 	std::snprintf(esum, sizeof(esum), "hit@10 %.3f vs logit %.3f",
 		      static_cast<double>(eval_m.hit10), static_cast<double>(eval_m.logit_hit10));
-	update_step(job, 2u, saved_any ? "done" : "skipped", saved_any ? esum : "no windows finished");
+	update_step(job, 2u, saved_any ? "done" : "skipped", saved_any ? esum : "resumed from existing lens");
 
-	JsonValue res    = JsonValue::make_object();
-	res["lens"]      = JsonValue(lens_name);
-	res["windows"]   = JsonValue(static_cast<int64_t>(windows_done));
+	JsonValue res  = JsonValue::make_object();
+	res["lens"]    = JsonValue(lens_name);
+	res["windows"] = JsonValue(static_cast<int64_t>(windows_done));
 	if (saved_any) {
 		JsonValue ho      = JsonValue::make_object();
 		ho["hit10"]       = JsonValue(static_cast<double>(eval_m.hit10));

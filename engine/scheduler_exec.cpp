@@ -4304,10 +4304,25 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 					    static_cast<size_t>(n) * eng_.cfg_.vocab_size * sizeof(float));
 			}
 			if (rc == 0 && want_cap) {
-				merge_split_step_captures(primary_cap, secondary_cap,
-							  0u, eng_.resolved_split_layer_,
-							  eng_.resolved_split_layer_, eng_.cfg_.n_layers,
-							  eng_.cfg_, *capture_out);
+				if (eng_.inkling2_segments_.empty()) {
+					merge_split_step_captures(primary_cap, secondary_cap,
+								  0u, eng_.resolved_split_layer_,
+								  eng_.resolved_split_layer_,
+								  scope_depth_count(eng_.cfg_),
+								  eng_.cfg_, *capture_out);
+				} else {
+					*capture_out = primary_cap;
+					for (const auto &seg : eng_.inkling2_segments_) {
+						if (seg.owner_gpu != 1u)
+							continue;
+						scope::ScopeStepCapture next;
+						merge_split_step_captures(*capture_out, secondary_cap,
+									  0u, 0u,
+									  seg.visit_start, seg.visit_end,
+									  eng_.cfg_, next);
+						*capture_out = std::move(next);
+					}
+				}
 			}
 			return rc;
 		}
@@ -4720,7 +4735,13 @@ int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t>
 			set_err(err, cerr.empty() ? "harvest step forward failed" : cerr);
 			break;
 		}
-		if (cap.lens_hidden.size() < static_cast<size_t>(layers.size()) * rdim) {
+		bool all_captured = (cap.lens_hidden.size() >= static_cast<size_t>(layers.size()) * rdim) &&
+				    (cap.lens_captured.size() >= layers.size());
+		for (size_t i = 0u; all_captured && i < layers.size(); ++i) {
+			if (cap.lens_captured[i] == 0u)
+				all_captured = false;
+		}
+		if (!all_captured) {
 			set_err(err, "backend did not capture expected lens_hidden layers");
 			rc = -EIO;
 			break;

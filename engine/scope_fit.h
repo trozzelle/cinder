@@ -55,6 +55,21 @@ int load_corpus_windows(const std::string &path_or_empty,
 			uint64_t &corpus_hash_out,
 			std::string *err = nullptr);
 
+/*
+ * Tokenize `path_or_empty` and split into strictly disjoint `train_windows_out`
+ * and `heldout_windows_out` (reserving a held-out tail slice even when total
+ * tokens fit within a single `window_tokens` window so held-out eval never
+ * leaks training tokens).
+ */
+int load_corpus_train_heldout_windows(const std::string &path_or_empty,
+				      const Tokenizer &tok,
+				      uint32_t window_tokens,
+				      std::vector<std::vector<int32_t>> &train_windows_out,
+				      std::vector<std::vector<int32_t>> &heldout_windows_out,
+				      std::string &kind_out,
+				      uint64_t &corpus_hash_out,
+				      std::string *err = nullptr);
+
 /* -------------------------------------------------------------------------- */
 /* FP64 Gram Accumulator & Cholesky Ridge J-Lens Solver                       */
 /* -------------------------------------------------------------------------- */
@@ -221,19 +236,24 @@ int probe_concept_generation_edge(const DualGpuEngine &eng,
 				  std::string *err = nullptr);
 
 struct CalibrationDoseSummary {
-	float    dose      = 0.0f;
-	uint32_t good      = 0u;
-	uint32_t turns     = 0u;
-	float    coherence = 0.0f;
-	uint32_t runaway   = 0u;
+	float    dose         = 0.0f;
+	uint32_t good         = 0u;
+	uint32_t turns        = 0u;
+	float    style        = 0.0f;
+	float    coherence    = 0.0f;
+	bool     has_grade    = false;
+	uint32_t runaway      = 0u;
+	float    runaway_mult = 0.0f;
 };
 
 struct ConceptCalibrationResult {
-	uint32_t                            layer        = 0u;
-	float                               default_dose = 0.0f;
-	uint32_t                            good         = 0u;
-	uint32_t                            turns        = 0u;
-	uint32_t                            plain        = 0u;
+	uint32_t                            layer           = 0u;
+	float                               default_dose    = 0.0f;
+	uint32_t                            good            = 0u;
+	uint32_t                            turns           = 0u;
+	uint32_t                            plain           = 0u;
+	float                               plain_style     = 0.0f;
+	float                               plain_coherence = 0.0f;
 	std::vector<CalibrationDoseSummary> strengths;
 	std::string                         calibration_json;
 	std::string                         chats_json;

@@ -13,6 +13,7 @@
 #include "scope_store.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -160,17 +161,20 @@ private:
 	void      update_step(const std::shared_ptr<ActiveJob> &job,
 			      size_t idx,
 			      const std::string &status,
-			      const std::string &summary = "",
-			      const std::string &detail  = "",
-			      int64_t n                  = -1,
-			      int64_t total              = -1,
-			      double progress_override   = -1.0);
+			      const std::string &summary        = "",
+			      const std::string &detail         = "",
+			      int64_t n                         = -1,
+			      int64_t total                     = -1,
+			      double progress_override          = -1.0,
+			      const std::string &phase_override = "");
 	void      finish_job(const std::shared_ptr<ActiveJob> &job,
 			     const std::string &outcome,
 			     const std::string &err_msg,
 			     JsonValue result_obj);
-	void      join_finished_worker_locked();
-
+	void      join_finished_worker_locked(std::unique_lock<std::mutex> &lk);
+	int       validate_target_model_locked(const std::string &req_model,
+					       std::string &target_model_out,
+					       std::string *err) const;
 	void run_concept_learn_worker(std::shared_ptr<ActiveJob> job,
 				      ConceptLearnRequest req,
 				      DualGpuEngine *eng,
@@ -189,17 +193,20 @@ private:
 				   ExclusiveLeaseRunner excl,
 				   std::function<void()> on_lens_updated);
 
-	mutable std::mutex          mu_;
-	DualGpuEngine              *engine_ = nullptr;
-	std::shared_ptr<ScopeStore> store_;
-	std::string                 model_name_;
-	ExclusiveLeaseRunner        exclusive_runner_;
-	InternalGenerateFn          generate_runner_;
-	std::function<void()>       on_lens_updated_;
+	mutable std::mutex              mu_;
+	mutable std::condition_variable idle_cv_;
+	DualGpuEngine                  *engine_ = nullptr;
+	std::shared_ptr<ScopeStore>     store_;
+	std::string                     model_name_;
+	ExclusiveLeaseRunner            exclusive_runner_;
+	InternalGenerateFn              generate_runner_;
+	std::function<void()>           on_lens_updated_;
 
-	std::shared_ptr<ActiveJob>  active_;
-	std::thread                 worker_;
-	bool                        worker_done_ = true;
+	std::shared_ptr<ActiveJob>      active_;
+	std::thread                     worker_;
+	bool                            worker_done_    = true;
+	bool                            worker_joining_ = false;
+	bool                            unbinding_      = false;
 };
 
 } /* namespace cinder::scope */

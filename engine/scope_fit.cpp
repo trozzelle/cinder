@@ -308,22 +308,18 @@ const std::vector<std::string> &default_jlens_corpus()
 	return kCorpus;
 }
 
-int load_corpus_windows(const std::string &path_or_empty,
-			const Tokenizer &tok,
-			uint32_t window_tokens,
-			uint32_t max_windows,
-			std::vector<std::vector<int32_t>> &windows_out,
-			std::string &kind_out,
-			uint64_t &corpus_hash_out,
-			std::string *err)
+namespace {
+
+int load_corpus_token_stream(const std::string &path_or_empty,
+			     const Tokenizer &tok,
+			     std::vector<int32_t> &stream_out,
+			     std::string &kind_out,
+			     uint64_t &corpus_hash_out,
+			     std::string *err)
 {
-	windows_out.clear();
+	stream_out.clear();
 	kind_out.clear();
 	corpus_hash_out = 0u;
-	if (window_tokens < 4u) {
-		set_err(err, "window_tokens must be >= 4");
-		return -EINVAL;
-	}
 
 	std::vector<std::string> texts;
 	uint64_t                 chash = 14695981039346656037ull;
@@ -384,20 +380,61 @@ int load_corpus_windows(const std::string &path_or_empty,
 		}
 	}
 
-	std::vector<int32_t> stream;
 	for (const auto &t : texts) {
 		if (t.empty())
 			continue;
 		chash = fnv1a_str(t, chash);
 		std::vector<int32_t> enc = tok.encode(t, false);
-		stream.insert(stream.end(), enc.begin(), enc.end());
+		stream_out.insert(stream_out.end(), enc.begin(), enc.end());
 	}
+	corpus_hash_out = chash;
+	return 0;
+}
+
+std::string format_dose_key(float d)
+{
+	char buf[32];
+	std::snprintf(buf, sizeof(buf), "%.4f", static_cast<double>(d));
+	std::string s(buf);
+	if (s.find('.') != std::string::npos) {
+		while (!s.empty() && s.back() == '0')
+			s.pop_back();
+		if (!s.empty() && s.back() == '.')
+			s.pop_back();
+	}
+	if (s == "-0" || s.empty())
+		s = "0";
+	return s;
+}
+
+} /* namespace */
+
+int load_corpus_windows(const std::string &path_or_empty,
+			const Tokenizer &tok,
+			uint32_t window_tokens,
+			uint32_t max_windows,
+			std::vector<std::vector<int32_t>> &windows_out,
+			std::string &kind_out,
+			uint64_t &corpus_hash_out,
+			std::string *err)
+{
+	windows_out.clear();
+	kind_out.clear();
+	corpus_hash_out = 0u;
+	if (window_tokens < 4u) {
+		set_err(err, "window_tokens must be >= 4");
+		return -EINVAL;
+	}
+
+	std::vector<int32_t> stream;
+	int rc = load_corpus_token_stream(path_or_empty, tok, stream, kind_out, corpus_hash_out, err);
+	if (rc != 0)
+		return rc;
 	if (stream.size() < 4u) {
 		set_err(err, "corpus tokenized to fewer than 4 tokens");
 		return -EINVAL;
 	}
 
-	/* If requested max_windows exceeds available unique tokens, cycle cleanly so small corpora still work. */
 	const size_t step = std::max<size_t>(4u, std::min<size_t>(window_tokens, stream.size()));
 	size_t       off  = 0u;
 	while (off + 4u <= stream.size()) {
@@ -412,8 +449,61 @@ int load_corpus_windows(const std::string &path_or_empty,
 		set_err(err, "failed to slice any token windows from corpus");
 		return -EINVAL;
 	}
+	return 0;
+}
 
-	corpus_hash_out = chash;
+int load_corpus_train_heldout_windows(const std::string &path_or_empty,
+				      const Tokenizer &tok,
+				      uint32_t window_tokens,
+				      std::vector<std::vector<int32_t>> &train_windows_out,
+				      std::vector<std::vector<int32_t>> &heldout_windows_out,
+				      std::string &kind_out,
+				      uint64_t &corpus_hash_out,
+				      std::string *err)
+{
+	train_windows_out.clear();
+	heldout_windows_out.clear();
+	kind_out.clear();
+	corpus_hash_out = 0u;
+	if (window_tokens < 4u) {
+		set_err(err, "window_tokens must be >= 4");
+		return -EINVAL;
+	}
+
+	std::vector<int32_t> stream;
+	int rc = load_corpus_token_stream(path_or_empty, tok, stream, kind_out, corpus_hash_out, err);
+	if (rc != 0)
+		return rc;
+	if (stream.size() < 8u) {
+		set_err(err, "corpus tokenized to fewer than 8 tokens (cannot form disjoint train/held-out split)");
+		return -EINVAL;
+	}
+
+	/* Always reserve a strictly disjoint held-out tail slice before slicing train windows. */
+	size_t heldout_len = 0u;
+	if (stream.size() >= static_cast<size_t>(window_tokens) * 2u) {
+		heldout_len = window_tokens;
+	} else {
+		heldout_len = std::max<size_t>(4u, stream.size() / 5u);
+		if (stream.size() - heldout_len < 4u)
+			heldout_len = stream.size() - 4u;
+	}
+	const size_t train_len = stream.size() - heldout_len;
+
+	heldout_windows_out.emplace_back(stream.begin() + static_cast<ptrdiff_t>(train_len), stream.end());
+
+	const size_t step = std::max<size_t>(4u, std::min<size_t>(window_tokens, train_len));
+	size_t       off  = 0u;
+	while (off + 4u <= train_len) {
+		const size_t take = std::min<size_t>(window_tokens, train_len - off);
+		train_windows_out.emplace_back(stream.begin() + static_cast<ptrdiff_t>(off),
+					       stream.begin() + static_cast<ptrdiff_t>(off + take));
+		off += step;
+	}
+	if (train_windows_out.empty() || heldout_windows_out.empty()) {
+		set_err(err, "failed to slice disjoint train/held-out token windows from corpus");
+		return -EINVAL;
+	}
 	return 0;
 }
 
@@ -1094,18 +1184,14 @@ int harvest_concept_vectors(DualGpuEngine &eng,
 		std::vector<int32_t> a_ids       = tok.encode(answer, false);
 		if (a_ids.empty())
 			return 0;
-		std::vector<int32_t> seq = p_ids;
-		uint32_t             start_pos = static_cast<uint32_t>(p_ids.size());
+		if (a_ids.size() > ctx_lim)
+			a_ids.resize(ctx_lim);
+		const size_t max_p = ctx_lim - a_ids.size();
+		if (p_ids.size() > max_p)
+			p_ids.erase(p_ids.begin(), p_ids.end() - static_cast<ptrdiff_t>(max_p));
+		std::vector<int32_t> seq       = p_ids;
+		const uint32_t       start_pos = static_cast<uint32_t>(p_ids.size());
 		seq.insert(seq.end(), a_ids.begin(), a_ids.end());
-		if (seq.size() > ctx_lim) {
-			if (start_pos + 2u >= ctx_lim) {
-				start_pos = (ctx_lim > a_ids.size()) ? (ctx_lim - static_cast<uint32_t>(a_ids.size())) : 0u;
-			}
-			seq.resize(ctx_lim);
-		}
-		if (start_pos >= seq.size())
-			start_pos = 0u;
-
 		DualGpuEngine::HarvestHiddenOptions hopts;
 		hopts.harvest_start_pos = start_pos;
 		hopts.stride            = 1u;
@@ -1238,18 +1324,23 @@ int sweep_concept_reader_layer(DualGpuEngine &eng,
 			pids.push_back(0);
 		if (aids.empty() || bids.empty())
 			continue;
+		if (ctx_lim < 2u)
+			continue;
+		if (aids.size() > ctx_lim - 1u)
+			aids.resize(ctx_lim - 1u);
+		if (bids.size() > ctx_lim - 1u)
+			bids.resize(ctx_lim - 1u);
+		const size_t max_p = ctx_lim - std::max(aids.size(), bids.size());
+		if (pids.size() > max_p)
+			pids.erase(pids.begin(), pids.end() - static_cast<ptrdiff_t>(max_p));
 		EvalSeq es;
 		es.pos_toks  = pids;
 		es.pos_start = static_cast<uint32_t>(pids.size() - 1u);
 		es.pos_toks.insert(es.pos_toks.end(), aids.begin(), aids.end());
-		if (es.pos_toks.size() > ctx_lim)
-			es.pos_toks.resize(ctx_lim);
 
 		es.neg_toks  = pids;
 		es.neg_start = static_cast<uint32_t>(pids.size() - 1u);
 		es.neg_toks.insert(es.neg_toks.end(), bids.begin(), bids.end());
-		if (es.neg_toks.size() > ctx_lim)
-			es.neg_toks.resize(ctx_lim);
 
 		if (es.pos_toks.size() >= es.pos_start + 2u && es.neg_toks.size() >= es.neg_start + 2u)
 			evals.push_back(std::move(es));
@@ -1443,6 +1534,11 @@ int run_concept_calibration(const DualGpuEngine &eng,
 	const Tokenizer &tok = eng.tokenizer();
 
 	/* 3 standardized short conversations (2 turns each => 6 graded turns per dose for fast deterministic runs). */
+	static const std::vector<std::string> kTitles = {
+	    "Everyday Organization",
+	    "Structural Explanation",
+	    "Colleague Note",
+	};
 	static const std::vector<std::vector<std::string>> kPrompts = {
 	    {"Give me a quick tip for staying organized during a busy week.",
 	     "How would you adapt that advice for a small team?"},
@@ -1451,7 +1547,6 @@ int run_concept_calibration(const DualGpuEngine &eng,
 	    {"Help me write a brief note thanking a colleague for reviewing my draft.",
 	     "Now make it a little shorter for chat."},
 	};
-
 	const float safe_edge = (std::isfinite(edge) && edge > 0.1f) ? edge : 1.0f;
 	std::vector<float> doses;
 	for (float frac : {0.25f, 0.5f, 0.75f, 1.0f}) {
@@ -1536,23 +1631,65 @@ int run_concept_calibration(const DualGpuEngine &eng,
 		return 0;
 	};
 
-	/* Grade plain baseline */
-	uint32_t plain_good = 0u;
+	auto build_side_json = [](const std::string &text, bool has_grade, int st, int coh, bool useful,
+				  bool runaway) -> JsonValue {
+		JsonValue side = JsonValue::make_object();
+		side["text"]   = JsonValue(text);
+		JsonValue why  = JsonValue::make_array();
+		if (runaway || !has_grade) {
+			side["grade"] = JsonValue(nullptr);
+			side["good"]  = JsonValue(false);
+			if (runaway)
+				why.push_back(JsonValue(std::string("runaway")));
+		} else {
+			JsonValue gj    = JsonValue::make_object();
+			gj["style"]     = JsonValue(static_cast<int64_t>(st));
+			gj["coherence"] = JsonValue(static_cast<int64_t>(coh));
+			side["grade"]   = std::move(gj);
+			const bool good = (st >= 2 && coh >= 2 && useful);
+			side["good"]    = JsonValue(good);
+			if (!good) {
+				if (st < 2)
+					why.push_back(JsonValue(std::string("low style")));
+				if (coh < 2)
+					why.push_back(JsonValue(std::string("low coherence")));
+				if (!useful)
+					why.push_back(JsonValue(std::string("not useful")));
+			}
+		}
+		side["why_not"] = std::move(why);
+		return side;
+	};
+
+	/* Grade plain baseline and keep per-turn plain side records for chats.json */
+	struct PlainGrade {
+		int  style     = 0;
+		int  coherence = 0;
+		bool useful    = false;
+	};
+	std::vector<std::vector<PlainGrade>> plain_grades(kPrompts.size());
+	uint32_t                             plain_good      = 0u;
+	double                               plain_style_sum = 0.0;
+	double                               plain_coh_sum   = 0.0;
 	for (size_t c = 0u; c < kPrompts.size(); ++c) {
+		plain_grades[c].resize(kPrompts[c].size());
 		for (size_t t = 0u; t < kPrompts[c].size(); ++t) {
 			int  st = 0, coh = 0;
 			bool use = false;
 			int  rc  = grade_reply(kPrompts[c][t], plain_replies[c][t], st, coh, use);
 			if (rc != 0)
 				return rc;
+			plain_grades[c][t] = {st, coh, use};
+			plain_style_sum += static_cast<double>(st);
+			plain_coh_sum += static_cast<double>(coh);
 			if (st >= 2 && coh >= 2 && use)
 				plain_good++;
 		}
 	}
 
-	JsonValue by_dose = JsonValue::make_object();
-	float     best_dose = doses.front();
-	uint32_t  best_good = 0u;
+	JsonValue by_dose    = JsonValue::make_object();
+	float     best_dose  = doses.front();
+	uint32_t  best_good  = 0u;
 	bool      picked_any = false;
 
 	for (float dose : doses) {
@@ -1561,11 +1698,13 @@ int run_concept_calibration(const DualGpuEngine &eng,
 		if (rc != 0)
 			return rc;
 
-		uint32_t  dose_good    = 0u;
-		uint32_t  dose_runaway = 0u;
-		double    dose_coh_sum = 0.0;
-		uint32_t  dose_graded  = 0u;
-		JsonValue convs        = JsonValue::make_array();
+		uint32_t  dose_good         = 0u;
+		uint32_t  dose_runaway      = 0u;
+		double    dose_runaway_mult = 0.0;
+		double    dose_style_sum    = 0.0;
+		double    dose_coh_sum      = 0.0;
+		uint32_t  dose_graded       = 0u;
+		JsonValue convs             = JsonValue::make_array();
 
 		for (size_t c = 0u; c < kPrompts.size(); ++c) {
 			std::string history;
@@ -1591,6 +1730,7 @@ int run_concept_calibration(const DualGpuEngine &eng,
 				history += reply + "\n";
 
 				const size_t plain_len = std::max<size_t>(1u, plain_replies[c][t].size());
+				const double ratio     = static_cast<double>(reply.size()) / static_cast<double>(plain_len);
 				const bool   runaway   = (reply.size() >= plain_len * 3u && reply.size() > 64u) ||
 							 is_degenerate_reply(reply);
 				int  st  = 0;
@@ -1598,24 +1738,25 @@ int run_concept_calibration(const DualGpuEngine &eng,
 				bool use = false;
 				if (runaway) {
 					dose_runaway++;
+					dose_runaway_mult = std::max(dose_runaway_mult, std::max(2.0, ratio));
 				} else {
 					rc = grade_reply(kPrompts[c][t], reply, st, coh, use);
 					if (rc != 0)
 						return rc;
+					dose_style_sum += static_cast<double>(st);
 					dose_coh_sum += static_cast<double>(coh);
 					dose_graded++;
 					if (st >= 2 && coh >= 2 && use)
 						dose_good++;
 				}
 
-				JsonValue tj   = JsonValue::make_object();
-				tj["prompt"]   = JsonValue(kPrompts[c][t]);
-				tj["plain"]    = JsonValue(plain_replies[c][t]);
-				tj["reply"]    = JsonValue(reply);
-				tj["style"]    = JsonValue(static_cast<int64_t>(st));
-				tj["coherence"] = JsonValue(static_cast<int64_t>(coh));
-				tj["useful"]   = JsonValue(use);
-				tj["runaway"]  = JsonValue(runaway);
+				const PlainGrade &pg = plain_grades[c][t];
+				JsonValue         tj = JsonValue::make_object();
+				tj["turn"]           = JsonValue(static_cast<int64_t>(t + 1u));
+				tj["user"]           = JsonValue(kPrompts[c][t]);
+				tj["plain"]          = build_side_json(plain_replies[c][t], true, pg.style,
+								       pg.coherence, pg.useful, false);
+				tj["steered"]        = build_side_json(reply, !runaway, st, coh, use, runaway);
 				turns_arr.push_back(std::move(tj));
 
 				done_steps++;
@@ -1623,16 +1764,20 @@ int run_concept_calibration(const DualGpuEngine &eng,
 					on_progress(done_steps, total_steps);
 			}
 			JsonValue cj = JsonValue::make_object();
+			cj["title"]  = JsonValue(kTitles[c]);
 			cj["turns"]  = std::move(turns_arr);
 			convs.push_back(std::move(cj));
 		}
 
 		CalibrationDoseSummary ds;
-		ds.dose      = dose;
-		ds.good      = dose_good;
-		ds.turns     = turns_per_dose;
-		ds.coherence = (dose_graded > 0u) ? static_cast<float>(dose_coh_sum / static_cast<double>(dose_graded)) : 0.0f;
-		ds.runaway   = dose_runaway;
+		ds.dose         = dose;
+		ds.good         = dose_good;
+		ds.turns        = turns_per_dose;
+		ds.has_grade    = (dose_graded > 0u);
+		ds.style        = ds.has_grade ? static_cast<float>(dose_style_sum / static_cast<double>(dose_graded)) : 0.0f;
+		ds.coherence    = ds.has_grade ? static_cast<float>(dose_coh_sum / static_cast<double>(dose_graded)) : 0.0f;
+		ds.runaway      = dose_runaway;
+		ds.runaway_mult = (dose_runaway > 0u) ? static_cast<float>(dose_runaway_mult) : 0.0f;
 		out.strengths.push_back(ds);
 
 		if (!picked_any || ds.good > best_good || (ds.good == best_good && ds.dose < best_dose)) {
@@ -1641,19 +1786,27 @@ int run_concept_calibration(const DualGpuEngine &eng,
 			best_dose  = ds.dose;
 		}
 
-		char dkey[32];
-		std::snprintf(dkey, sizeof(dkey), "%.2f", static_cast<double>(dose));
-		JsonValue de        = JsonValue::make_object();
-		de["dose"]          = JsonValue(static_cast<double>(dose));
-		de["conversations"] = std::move(convs);
-		by_dose[dkey]       = std::move(de);
+		const std::string dkey = format_dose_key(dose);
+		JsonValue         de   = JsonValue::make_object();
+		de["dose"]             = JsonValue(static_cast<double>(dose));
+		de["conversations"]    = std::move(convs);
+		by_dose[dkey]          = std::move(de);
 	}
 
-	out.layer        = layer;
-	out.default_dose = best_dose;
-	out.good         = best_good;
-	out.turns        = turns_per_dose;
-	out.plain        = plain_good;
+	out.layer           = layer;
+	out.default_dose    = best_dose;
+	out.good            = best_good;
+	out.turns           = turns_per_dose;
+	out.plain           = plain_good;
+	out.plain_style     = (turns_per_dose > 0u) ? static_cast<float>(plain_style_sum / static_cast<double>(turns_per_dose)) : 0.0f;
+	out.plain_coherence = (turns_per_dose > 0u) ? static_cast<float>(plain_coh_sum / static_cast<double>(turns_per_dose)) : 0.0f;
+
+	JsonValue plain_obj    = JsonValue::make_object();
+	plain_obj["dose"]      = JsonValue(0.0);
+	plain_obj["good"]      = JsonValue(static_cast<int64_t>(plain_good));
+	plain_obj["turns"]     = JsonValue(static_cast<int64_t>(turns_per_dose));
+	plain_obj["style"]     = JsonValue(static_cast<double>(out.plain_style));
+	plain_obj["coherence"] = JsonValue(static_cast<double>(out.plain_coherence));
 
 	JsonValue cal       = JsonValue::make_object();
 	cal["version"]      = JsonValue(static_cast<int64_t>(kCalibrationVersion));
@@ -1661,25 +1814,25 @@ int run_concept_calibration(const DualGpuEngine &eng,
 	cal["default_dose"] = JsonValue(static_cast<double>(best_dose));
 	cal["good"]         = JsonValue(static_cast<int64_t>(best_good));
 	cal["turns"]        = JsonValue(static_cast<int64_t>(turns_per_dose));
-	cal["plain"]        = JsonValue(static_cast<int64_t>(plain_good));
+	cal["plain"]        = std::move(plain_obj);
 	JsonValue sarr      = JsonValue::make_array();
 	for (const auto &ds : out.strengths) {
 		JsonValue sj    = JsonValue::make_object();
 		sj["dose"]      = JsonValue(static_cast<double>(ds.dose));
 		sj["good"]      = JsonValue(static_cast<int64_t>(ds.good));
 		sj["turns"]     = JsonValue(static_cast<int64_t>(ds.turns));
-		sj["coherence"] = JsonValue(static_cast<double>(ds.coherence));
-		if (ds.runaway > 0u)
-			sj["runaway"] = JsonValue(static_cast<int64_t>(ds.runaway));
+		sj["style"]     = ds.has_grade ? JsonValue(static_cast<double>(ds.style)) : JsonValue(nullptr);
+		sj["coherence"] = ds.has_grade ? JsonValue(static_cast<double>(ds.coherence)) : JsonValue(nullptr);
+		if (ds.runaway_mult >= 2.0f)
+			sj["runaway"] = JsonValue(static_cast<double>(ds.runaway_mult));
 		sarr.push_back(std::move(sj));
 	}
 	cal["strengths"]     = std::move(sarr);
 	out.calibration_json = json_stringify(cal);
 
-	char best_key[32];
-	std::snprintf(best_key, sizeof(best_key), "%.2f", static_cast<double>(best_dose));
-	JsonValue chats = JsonValue::make_object();
-	chats["dose"]   = JsonValue(static_cast<double>(best_dose));
+	const std::string best_key = format_dose_key(best_dose);
+	JsonValue         chats    = JsonValue::make_object();
+	chats["dose"]              = JsonValue(static_cast<double>(best_dose));
 	if (const JsonValue *be = by_dose.find(best_key); be && be->is_object()) {
 		if (const JsonValue *cv = be->find("conversations"))
 			chats["conversations"] = *cv;
