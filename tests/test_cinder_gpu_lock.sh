@@ -3,7 +3,8 @@
 
 set -euo pipefail
 
-LOCK_SH="scripts/cinder-gpu-lock.sh"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOCK_SH="$ROOT/scripts/cinder-gpu-lock.sh"
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cinder_gpu_lock_test.XXXXXX")"
 RO_DIR=""
 
