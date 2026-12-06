@@ -1249,6 +1249,15 @@ static void test_power_startup_replay(void)
 	assert(st.source_mask & CINDER_POWER_SRC_SAVED_CONFIG);
 	assert(!(st.source_mask & CINDER_POWER_SRC_CLI_OVERRIDE));
 	assert(st.persisted_mask == cfg.present_mask); /* file is untouched by replay */
+	/* A live reset of everything supersedes the replayed saved config. */
+	{
+		struct cinder_power_set_req rq;
+
+		req_init(&rq, 0);
+		rq.reset_mask = CINDER_POWER_FIELD_ALL;
+		assert(cinderd_power_apply(m, &rq, &st) == 0);
+		assert(!(st.source_mask & CINDER_POWER_SRC_SAVED_CONFIG));
+	}
 	cinderd_power_destroy(m);
 
 	/* CLI override wins over the saved cap without rewriting power.json. */

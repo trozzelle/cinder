@@ -22,7 +22,9 @@ struct amdgpu_device;
 #define CINDER_SMU_DEFAULT_PPT_LIMIT      0u
 #define CINDER_PP_SENSOR_GPU_AVG_POWER    15 /* AMDGPU_PP_SENSOR_GPU_AVG_POWER */
 #define CINDER_PP_SENSOR_GPU_INPUT_POWER  16 /* AMDGPU_PP_SENSOR_GPU_INPUT_POWER */
-#define CINDER_OD_PAGE_SIZE               4096
+#define CINDER_OD_PAGE_SIZE               16384 /* Apple Silicon arm64 PAGE_SIZE (linuxu shims/sysfs.c) */
+#define CINDER_DPM_ENOTSUPP_LINUXU        62    /* linuxu headers ENOTSUPP */
+#define CINDER_DPM_ENOTSUPP_KERNEL        524   /* Linux kernel-internal ENOTSUPP */
 
 extern int amdgpu_dpm_get_power_limit(struct amdgpu_device *adev,
 				      uint32_t *limit,
@@ -34,7 +36,7 @@ extern int amdgpu_dpm_set_power_limit(struct amdgpu_device *adev,
 extern int amdgpu_dpm_read_sensor(struct amdgpu_device *adev,
 				  int sensor,
 				  void *data,
-				  int *size);
+				  uint32_t *size);
 extern int amdgpu_dpm_get_fan_speed_rpm(struct amdgpu_device *adev,
 					uint32_t *speed);
 extern int amdgpu_dpm_get_fan_speed_pwm(struct amdgpu_device *adev,
@@ -49,37 +51,47 @@ extern int amdgpu_dpm_odn_edit_dpm_table(struct amdgpu_device *adev,
 					 long *input,
 					 uint32_t size);
 
+/* Map both ENOTSUPP values to EOPNOTSUPP; -62 would otherwise read as -ETIME. */
+static int normalize_dpm_err(int ret)
+{
+	if (ret == -CINDER_DPM_ENOTSUPP_LINUXU || ret == -CINDER_DPM_ENOTSUPP_KERNEL)
+		return -CINDER_LX_EOPNOTSUPP;
+	return ret;
+}
+
 static int hw_get_power_limit(void *ctx, int level, uint32_t *watts_out)
 {
 	if (!ctx)
 		return -CINDER_LX_ENODEV;
-	return amdgpu_dpm_get_power_limit((struct amdgpu_device *)ctx, watts_out,
-					  level, CINDER_PP_PWR_TYPE_SUSTAINED);
+	return normalize_dpm_err(amdgpu_dpm_get_power_limit((struct amdgpu_device *)ctx,
+							    watts_out, level,
+							    CINDER_PP_PWR_TYPE_SUSTAINED));
 }
 
 static int hw_set_power_limit(void *ctx, uint32_t watts)
 {
 	if (!ctx)
 		return -CINDER_LX_ENODEV;
-	return amdgpu_dpm_set_power_limit((struct amdgpu_device *)ctx,
-					  CINDER_SMU_DEFAULT_PPT_LIMIT, watts);
+	return normalize_dpm_err(amdgpu_dpm_set_power_limit((struct amdgpu_device *)ctx,
+							    CINDER_SMU_DEFAULT_PPT_LIMIT, watts));
 }
 
 static int hw_get_power_now(void *ctx, uint32_t *watts_out)
 {
 	struct amdgpu_device *adev = ctx;
 	uint32_t raw = 0;
-	int sz = (int)sizeof(raw);
+	uint32_t sz = (uint32_t)sizeof(raw);
 	int r;
 
 	if (!adev)
 		return -CINDER_LX_ENODEV;
-	r = amdgpu_dpm_read_sensor(adev, CINDER_PP_SENSOR_GPU_AVG_POWER, &raw, &sz);
+	r = normalize_dpm_err(amdgpu_dpm_read_sensor(adev, CINDER_PP_SENSOR_GPU_AVG_POWER,
+							&raw, &sz));
 	if (r != 0) {
 		raw = 0;
-		sz = (int)sizeof(raw);
-		r = amdgpu_dpm_read_sensor(adev, CINDER_PP_SENSOR_GPU_INPUT_POWER,
-					   &raw, &sz);
+		sz = (uint32_t)sizeof(raw);
+		r = normalize_dpm_err(amdgpu_dpm_read_sensor(adev, CINDER_PP_SENSOR_GPU_INPUT_POWER,
+							     &raw, &sz));
 	}
 	if (r != 0)
 		return r;
@@ -91,21 +103,22 @@ static int hw_get_fan_rpm(void *ctx, uint32_t *rpm_out)
 {
 	if (!ctx)
 		return -CINDER_LX_ENODEV;
-	return amdgpu_dpm_get_fan_speed_rpm((struct amdgpu_device *)ctx, rpm_out);
+	return normalize_dpm_err(amdgpu_dpm_get_fan_speed_rpm((struct amdgpu_device *)ctx, rpm_out));
 }
 
 static int hw_get_fan_pwm(void *ctx, uint32_t *pwm_raw_out)
 {
 	if (!ctx)
 		return -CINDER_LX_ENODEV;
-	return amdgpu_dpm_get_fan_speed_pwm((struct amdgpu_device *)ctx, pwm_raw_out);
+	return normalize_dpm_err(amdgpu_dpm_get_fan_speed_pwm((struct amdgpu_device *)ctx,
+							      pwm_raw_out));
 }
 
 static bool hw_is_overdrive_supported(void *ctx)
 {
 	if (!ctx)
 		return false;
-	return amdgpu_dpm_is_overdrive_supported((struct amdgpu_device *)ctx) > 0;
+	return normalize_dpm_err(amdgpu_dpm_is_overdrive_supported((struct amdgpu_device *)ctx)) > 0;
 }
 
 static int hw_emit_od_text(void *ctx, int od_clk_type, char *buf, size_t buf_size)
@@ -123,8 +136,8 @@ static int hw_emit_od_text(void *ctx, int od_clk_type, char *buf, size_t buf_siz
 	if (posix_memalign(&page, CINDER_OD_PAGE_SIZE, CINDER_OD_PAGE_SIZE) != 0)
 		return -CINDER_LX_ENOMEM;
 	memset(page, 0, CINDER_OD_PAGE_SIZE);
-	r = amdgpu_dpm_emit_clock_levels((struct amdgpu_device *)ctx, od_clk_type,
-					 (char *)page, &offset);
+	r = normalize_dpm_err(amdgpu_dpm_emit_clock_levels((struct amdgpu_device *)ctx,
+							   od_clk_type, (char *)page, &offset));
 	if (r != 0) {
 		free(page);
 		return r;
@@ -146,8 +159,8 @@ static int hw_od_edit(void *ctx, uint32_t od_cmd, long *inputs, uint32_t count)
 {
 	if (!ctx)
 		return -CINDER_LX_ENODEV;
-	return amdgpu_dpm_odn_edit_dpm_table((struct amdgpu_device *)ctx, od_cmd,
-					     inputs, count);
+	return normalize_dpm_err(amdgpu_dpm_odn_edit_dpm_table((struct amdgpu_device *)ctx,
+							       od_cmd, inputs, count));
 }
 
 static const struct cinder_power_hw_ops g_amdgpu_ops = {

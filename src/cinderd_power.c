@@ -40,6 +40,7 @@ struct cinderd_power {
 	bool                               od_dirty;   /* an OD commit has landed since boot */
 	struct cinder_power_config         saved_cfg;  /* mirrors power.json on disk */
 	uint32_t                           source_mask;
+	uint32_t                           startup_saved_mask; /* fields replayed from power.json */
 };
 
 /* ------------------------------------------------------------------------- */
@@ -729,6 +730,15 @@ static int32_t apply_locked(struct cinderd_power *m, const struct cinder_power_s
 	m->source_mask &= ~CINDER_POWER_SRC_BOOT_DEFAULT;
 	if ((set | req->reset_mask) & CINDER_POWER_FIELD_POWER_LIMIT)
 		m->source_mask &= ~CINDER_POWER_SRC_CLI_OVERRIDE;
+	m->startup_saved_mask &= ~(set | req->reset_mask);
+	if (set & k_fan_group_curve)
+		m->startup_saved_mask &= ~(k_fan_group_legacy | k_fan_group_auto);
+	else if (set & k_fan_group_legacy)
+		m->startup_saved_mask &= ~(k_fan_group_curve | k_fan_group_auto);
+	else if (set & k_fan_group_auto)
+		m->startup_saved_mask &= ~(k_fan_group_curve | k_fan_group_legacy);
+	if (m->startup_saved_mask == 0)
+		m->source_mask &= ~CINDER_POWER_SRC_SAVED_CONFIG;
 
 	if ((req->flags & CINDER_POWER_SET_FLAG_PERSIST) && m->config_enabled) {
 		struct cinder_power_config next = m->saved_cfg;
@@ -769,11 +779,11 @@ int32_t cinderd_power_apply(struct cinderd_power *m, const struct cinder_power_s
 /* Startup replay                                                            */
 /* ------------------------------------------------------------------------- */
 
-static bool replay_saved_od(struct cinderd_power *m, const struct cinder_power_state_resp *hw)
+static uint32_t replay_saved_od(struct cinderd_power *m, const struct cinder_power_state_resp *hw)
 {
 	struct cinder_power_config *cfg = &m->saved_cfg;
 	uint32_t want = cfg->present_mask & CINDER_POWER_FIELD_ALL_FAN;
-	uint32_t staged = 0;
+	uint32_t staged = 0, done = 0;
 
 	/* One fan mode only; a hand-edited file with several keeps curve > legacy > auto. */
 	if ((want & k_fan_group_curve) && (want & (k_fan_group_legacy | k_fan_group_auto))) {
@@ -811,6 +821,7 @@ static bool replay_saved_od(struct cinderd_power *m, const struct cinder_power_s
 			continue;
 		}
 		staged++;
+		done |= d->field;
 	}
 	if (want & CINDER_POWER_FIELD_FAN_CURVE) {
 		if (!(hw->caps_mask & CINDER_POWER_CAP_FAN_CURVE)) {
@@ -822,22 +833,23 @@ static bool replay_saved_od(struct cinderd_power *m, const struct cinder_power_s
 			/* Some points may already be staged; they are flushed by the commit below. */
 		} else {
 			staged++;
+			done |= CINDER_POWER_FIELD_FAN_CURVE;
 		}
 	}
 	if (staged == 0)
-		return false;
+		return 0;
 	if (od_commit(m) < 0) {
 		fprintf(stderr, "cinderd: power: failed to commit saved OverDrive settings\n");
 		od_rollback_if_pristine(m);
-		return false;
+		return 0;
 	}
-	return true;
+	return done;
 }
 
 void cinderd_power_apply_startup(struct cinderd_power *m, uint32_t cli_power_limit_w)
 {
 	struct cinder_power_state_resp hw;
-	bool from_saved = false;
+	uint32_t from_saved = 0;
 
 	if (!m)
 		return;
@@ -863,16 +875,17 @@ void cinderd_power_apply_startup(struct cinderd_power *m, uint32_t cli_power_lim
 				fprintf(stderr, "cinderd: power: failed to apply saved power_limit_w=%u (%d)\n",
 					w, r);
 			else
-				from_saved = true;
+				from_saved |= CINDER_POWER_FIELD_POWER_LIMIT;
 		}
 	}
 	if ((m->saved_cfg.present_mask & CINDER_POWER_FIELD_ALL_FAN) != 0) {
 		if (!(hw.caps_mask & CINDER_POWER_CAP_OVERDRIVE))
 			fprintf(stderr, "cinderd: power: skipping saved fan settings: OverDrive unavailable\n");
-		else if (replay_saved_od(m, &hw))
-			from_saved = true;
+		else
+			from_saved |= replay_saved_od(m, &hw);
 	}
 	if (from_saved) {
+		m->startup_saved_mask = from_saved;
 		m->source_mask |= CINDER_POWER_SRC_SAVED_CONFIG;
 		m->source_mask &= ~CINDER_POWER_SRC_BOOT_DEFAULT;
 	}
