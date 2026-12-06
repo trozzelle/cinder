@@ -379,6 +379,43 @@ public:
 			   const ScoreSequenceOptions &opts,
 			   ScoreSequenceResult &out,
 			   std::string *err = nullptr);
+	/*
+	 * Teacher-forced hidden-state harvesting for offline concept learning and Jacobian
+	 * lens fitting. Prefills `[0, opts.harvest_start_pos)` in chunks without capture,
+	 * then captures collapsed `d_model`-wide post-layer hidden states at each harvested
+	 * position `pos` (every `opts.stride` tokens) across `opts.layers` (default all
+	 * depth layers `[0..n_depth-1]`), plus optional final-layer logits when
+	 * `opts.need_logits` is true. Runs on slot 0 while the engine is idle (-EBUSY
+	 * otherwise) without polluting the prefix cache.
+	 */
+	struct HarvestHiddenOptions {
+		uint32_t                                harvest_start_pos = 0u;
+		uint32_t                                stride            = 1u;
+		std::vector<uint32_t>                   layers; /* empty => all depth layers */
+		bool                                    need_logits       = false;
+		std::shared_ptr<const scope::ScopePlan> base_plan; /* optional steering / disable_lookup */
+		std::atomic<bool>                      *cancel_flag       = nullptr;
+		std::function<void(uint32_t done, uint32_t total)> on_progress;
+	};
+	using HarvestTokenCallback = std::function<bool(uint32_t pos,
+							int32_t next_token_id,
+							const float *layer_hidden_d,
+							const float *final_logits)>;
+	int harvest_hidden_sequence(const std::vector<int32_t> &all_tokens,
+				    const HarvestHiddenOptions &opts,
+				    const HarvestTokenCallback &on_token,
+				    std::string *err = nullptr);
+
+	/*
+	 * Batched projection of `n_rows` collapsed `d_model`-wide hidden states through
+	 * the head backend's final output norm and `lm_head` into `[n_rows, vocab_size]`
+	 * FP32 logits (used for held-out J-lens `hit@10` evaluation).
+	 */
+	int project_hidden_to_logits(const float *d_model_rows,
+				     uint32_t n_rows,
+				     float *logits_out,
+				     std::string *err = nullptr);
+
 
 	/*
 	 * Format-agnostic single-row extraction of the output projection (`output.weight` or
