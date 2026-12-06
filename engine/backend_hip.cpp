@@ -660,8 +660,11 @@ public:
 		}
 	}
 
-	int init(const std::string &hip_lib_path, const std::string &hsaco_path)
+	int init(const std::string &hip_lib_path, const std::string &hsaco_path, const HipQuantOps *extra_ops,
+		 void *extra_state)
 	{
+		extra_ops_   = extra_ops;
+		extra_state_ = extra_state;
 		hip_ = acquire_hip_api(hip_lib_path);
 		if (!hip_)
 			return -ENODEV;
@@ -2786,6 +2789,8 @@ private:
 	{
 		if (get_kernel("rmsnorm", fn_rmsnorm_) != 0)
 			return -EINVAL;
+		if (extra_ops_ && quant_registry_.register_ops(*extra_ops_, extra_state_) != 0)
+			return -EINVAL;
 		HipQuantDeviceOps dev_ops{};
 		dev_ops.ctx          = this;
 		dev_ops.alloc_upload = &HipBackend::alloc_upload_thunk;
@@ -2979,16 +2984,22 @@ private:
 		void *ptr = alloc_dev(bytes);
 		if (!ptr)
 			return -ENOMEM;
-		int rc = memcpy_async(ptr, data, bytes, kHipMemcpyHostToDevice);
-		if (rc != 0) {
-			(void)sync();
-			free_dev(ptr);
-			return rc;
-		}
-		rc = sync();
-		if (rc != 0) {
-			free_dev(ptr);
-			return rc;
+		/* Stream in <= 128 MiB synchronized chunks so large weight planes stay within the host-to-device staging window. */
+		constexpr size_t kHipH2DChunkBytes = 128u << 20;
+		auto       *dst = static_cast<uint8_t *>(ptr);
+		const auto *src = static_cast<const uint8_t *>(data);
+		for (size_t off = 0u; off < bytes;) {
+			const size_t chunk = std::min(bytes - off, kHipH2DChunkBytes);
+			int rc = memcpy_async(dst + off, src + off, chunk, kHipMemcpyHostToDevice);
+			if (rc == 0)
+				rc = sync();
+			if (rc != 0) {
+				/* Drain the stream before the allocation an in-flight chunk may target is released. */
+				(void)sync();
+				free_dev(ptr);
+				return rc;
+			}
+			off += chunk;
 		}
 		out_ptr = ptr;
 		return 0;
@@ -7904,6 +7915,8 @@ private:
 
 	/* Resolved HSACO kernel functions (format-specific quant kernels live in quant_registry_) */
 	HipQuantRegistry quant_registry_;
+	const HipQuantOps *extra_ops_   = nullptr; /* optional additional handler, registered before the kernels load */
+	void              *extra_state_ = nullptr;
 	hipFunction_t fn_rmsnorm_           = nullptr;
 	hipFunction_t fn_split_q_           = nullptr;
 	hipFunction_t fn_rope_              = nullptr;
@@ -8832,10 +8845,12 @@ private:
 } /* anonymous namespace */
 
 std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_path,
-						   const std::string &hsaco_path)
+						   const std::string &hsaco_path,
+						   const HipQuantOps *extra_ops,
+						   void *extra_state)
 {
 	auto backend = std::make_unique<HipBackend>();
-	if (backend->init(hip_lib_path, hsaco_path) != 0)
+	if (backend->init(hip_lib_path, hsaco_path, extra_ops, extra_state) != 0)
 		return nullptr;
 	return backend;
 }

@@ -252,6 +252,12 @@ public:
 	/* Total device memory in bytes as reported by the runtime; 0 when unknown or not a discrete-VRAM device. */
 	virtual uint64_t total_vram_bytes() const { return 0u; }
 
+	/* Metal recommendedMaxWorkingSetSize in bytes; 0 when unknown or not a Metal device. */
+	virtual uint64_t recommended_working_set_bytes() const { return 0u; }
+
+	/* Largest single device buffer the runtime allows (Metal maxBufferLength) in bytes; 0 when unknown. */
+	virtual uint64_t max_buffer_length() const { return 0u; }
+
 	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
 	 * load_embed == true and output_norm/hc_head + lm_head if load_head == true.
@@ -725,9 +731,15 @@ std::unique_ptr<ComputeBackend> create_inkling2_cpu_backend();
 /* Inkling 2 (inkling2_loop) Metal backend; validated against the CPU oracle above. */
 std::unique_ptr<ComputeBackend> create_inkling2_metal_backend(cinder_metal_ctx_t *mctx);
 std::unique_ptr<ComputeBackend> create_metal_backend(cinder_metal_ctx_t *mctx);
-std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_path,
-						   const std::string &hsaco_path);
 struct HipQuantOps;
+/*
+ * R9700 HIP backend. `extra_ops` optionally registers one more weight-format handler next to the built-in
+ * ones before the kernels load; the caller keeps it, and `extra_state`, alive for the backend's lifetime.
+ */
+std::unique_ptr<ComputeBackend> create_hip_backend(const std::string &hip_lib_path,
+						   const std::string &hsaco_path,
+						   const HipQuantOps *extra_ops = nullptr,
+						   void *extra_state = nullptr);
 /*
  * Inkling 2 (inkling2_loop) R9700 HIP backend (single-hip topology). `extra_ops` optionally registers one
  * more weight-format handler next to the built-in ones before the kernels load; the caller keeps it, and

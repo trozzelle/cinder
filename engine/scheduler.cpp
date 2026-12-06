@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -83,7 +84,8 @@ bool has_dsa_layers(const ModelConfig &cfg)
 	return false;
 }
 
-std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
+/* Stored bytes of every tensor under each "blk.<n>." prefix, as the checkpoint ships them. */
+std::vector<uint64_t> estimate_raw_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
 {
 	const uint32_t n_layers = cfg.n_layers;
 	std::vector<uint64_t> per_layer(n_layers, 0u);
@@ -104,6 +106,14 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelC
 		}
 		per_layer[static_cast<size_t>(l)] += tv.total_nbytes();
 	});
+	return per_layer;
+}
+
+/* Raw layer bytes with the R9700's dense FP32 MLA kv_b expansion substituted where it applies. */
+std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
+{
+	const uint32_t n_layers = cfg.n_layers;
+	std::vector<uint64_t> per_layer = estimate_raw_layer_bytes(store, cfg);
 
 	if (cfg.uses_mla()) {
 		/*
@@ -136,7 +146,8 @@ std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelC
 	return per_layer;
 }
 
-uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
+/* Routed-expert weight bytes of layers [layer_start, layer_end). */
+uint64_t estimate_expert_bytes_in_layers(const ModelStore &store, uint32_t layer_start, uint32_t layer_end)
 {
 	static const char *const kExpSuffixes[] = {
 		"ffn_gate_exps.weight",
@@ -145,7 +156,7 @@ uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
 		"ffn_down_exps.weight",
 	};
 	uint64_t total = 0u;
-	for (uint32_t l = 0; l < n_layers; l++) {
+	for (uint32_t l = layer_start; l < layer_end; l++) {
 		const std::string pfx = "blk." + std::to_string(l) + ".";
 		for (const char *suf : kExpSuffixes) {
 			if (const TensorView *tv = store.find_tensor(pfx + suf))
@@ -153,6 +164,11 @@ uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
 		}
 	}
 	return total;
+}
+
+uint64_t estimate_total_expert_bytes(const ModelStore &store, uint32_t n_layers)
+{
+	return estimate_expert_bytes_in_layers(store, 0u, n_layers);
 }
 
 uint32_t effective_context_len(const ModelConfig &cfg, const EngineOptions &opts)
@@ -606,6 +622,126 @@ uint32_t resolve_auto_kv_pool_tokens(const ModelStore &store,
 	return static_cast<uint32_t>(std::min<uint64_t>(desired, 0xFFFFFFFFULL));
 }
 
+/* The slice of a model one backend owns, for sizing its Metal working set before any weight upload. */
+struct MetalSideSpec {
+	const ModelStore *store          = nullptr;
+	const ModelConfig *cfg           = nullptr;
+	uint32_t          layer_start    = 0u;
+	uint32_t          layer_end      = 0u;
+	bool              has_embed      = false;
+	bool              has_head       = false;
+	uint32_t          exp_start      = 0u; /* owned routed experts [exp_start, exp_end) of every owned layer */
+	uint32_t          exp_end        = 0u; /* 0 with exp_start == 0: all experts */
+	bool              experts_only   = false;
+	uint32_t          n_slots        = 1u;
+	uint32_t          hist_slots     = 0u;
+	uint32_t          kv_pool_tokens = 0u;
+};
+
+/* Weights + per-layer state (including the paged KV pool) + scratch the described slice keeps resident. */
+uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpec &spec)
+{
+	const ModelConfig &cfg = *spec.cfg;
+	const ModelStore &store = *spec.store;
+	const uint32_t ctx_len = effective_context_len(cfg, opts);
+	const uint32_t layer_end = std::min(spec.layer_end, cfg.n_layers);
+
+	double owned_experts = 1.0;
+	if (cfg.n_experts > 0u && !(spec.exp_start == 0u && spec.exp_end == 0u)) {
+		const uint32_t end = std::min(spec.exp_end, cfg.n_experts);
+		owned_experts = (end > spec.exp_start)
+					? static_cast<double>(end - spec.exp_start) / static_cast<double>(cfg.n_experts)
+					: 0.0;
+	}
+
+	EngineOptions sized = opts;
+	sized.kv_pool_tokens = spec.kv_pool_tokens;
+
+	const std::vector<uint64_t> per_layer_w = estimate_raw_layer_bytes(store, cfg);
+	uint64_t bytes = 0u;
+	for (uint32_t l = spec.layer_start; l < layer_end; l++) {
+		const uint64_t exp_b = std::min(per_layer_w[l], estimate_expert_bytes_in_layers(store, l, l + 1u));
+		bytes += static_cast<uint64_t>(static_cast<double>(exp_b) * owned_experts);
+		if (spec.experts_only)
+			continue;
+		bytes += per_layer_w[l] - exp_b;
+		bytes += estimate_layer_state_vram_bytes(cfg, l, ctx_len, spec.hist_slots, spec.n_slots, sized);
+	}
+	if (!spec.experts_only) {
+		if (spec.has_embed) {
+			if (const TensorView *emb = store.find_tensor("token_embd.weight"))
+				bytes += emb->total_nbytes();
+		}
+		if (spec.has_head)
+			bytes += estimate_head_weight_bytes(store, cfg, spec.has_embed);
+	}
+	bytes += estimate_scratch_vram_bytes(cfg, opts, spec.experts_only, spec.has_head && !spec.experts_only,
+					     ctx_len);
+	return bytes;
+}
+
+/* A side that owns the whole model: every layer, the embedding, the head and all experts. */
+MetalSideSpec full_model_side(const ModelStore &store,
+			      const ModelConfig &cfg,
+			      uint32_t n_slots,
+			      uint32_t hist_slots,
+			      uint32_t kv_pool_tokens)
+{
+	MetalSideSpec spec;
+	spec.store          = &store;
+	spec.cfg            = &cfg;
+	spec.layer_end      = cfg.n_layers;
+	spec.has_embed      = true;
+	spec.has_head       = true;
+	spec.n_slots        = n_slots;
+	spec.hist_slots     = hist_slots;
+	spec.kv_pool_tokens = kv_pool_tokens;
+	return spec;
+}
+
+/* Budget in bytes `b` must keep its Metal footprint under; 0 when `choice` is not Metal or nothing bounds it. */
+uint64_t metal_budget_bytes_for(const EngineOptions &opts, GpuChoice choice, const ComputeBackend *b)
+{
+	if (choice != GpuChoice::Metal || !b)
+		return 0u;
+	return resolve_metal_budget_bytes(opts.metal_vram_budget_gb, b->recommended_working_set_bytes());
+}
+
+/* Smallest non-zero limit of `a` and `b`; 0 when neither is bounded. */
+uint64_t tighter_limit(uint64_t a, uint64_t b)
+{
+	return (a == 0u) ? b : (b == 0u) ? a : std::min(a, b);
+}
+
+/*
+ * Caps `pool_tokens` so the largest single K or V plane of a layer's paged pool stays within
+ * `max_buffer_bytes` (Metal maxBufferLength); 0 leaves the pool unchanged.
+ */
+uint32_t clamp_kv_pool_to_buffer_limit(const ModelConfig &cfg,
+				       const EngineOptions &opts,
+				       uint32_t pool_tokens,
+				       uint64_t max_buffer_bytes)
+{
+	if (max_buffer_bytes == 0u)
+		return pool_tokens;
+	const uint64_t k_bytes = cfg.uses_mla() ? kv_row_bytes(opts.kv_type_k, kv_cache_row_elems(cfg))
+						: static_cast<uint64_t>(cfg.n_kv_heads) *
+							  kv_row_bytes(opts.kv_type_k, cfg.head_dim);
+	const uint64_t v_bytes = cfg.uses_mla() ? 0u
+						: static_cast<uint64_t>(cfg.n_kv_heads) *
+							  kv_row_bytes(opts.kv_type_v, cfg.head_dim);
+	const uint64_t per_token = std::max<uint64_t>(1u, std::max(k_bytes, v_bytes));
+	const uint64_t blocks = std::max<uint64_t>(1u, max_buffer_bytes / (per_token * kKvBlockSize));
+	const uint64_t cap = blocks * kKvBlockSize;
+	if (pool_tokens <= cap)
+		return pool_tokens;
+	std::fprintf(stderr,
+		     "DualGpuEngine: kv pool limited to %llu tokens (largest KV buffer would exceed the "
+		     "device maxBufferLength of %llu bytes)\n",
+		     static_cast<unsigned long long>(cap), static_cast<unsigned long long>(max_buffer_bytes));
+	return static_cast<uint32_t>(cap);
+}
+
 bool store_has_mtp_block(const ModelStore &store, const ModelConfig &cfg)
 {
 	if (cfg.has_mtp())
@@ -647,6 +783,36 @@ float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_byt
 		return kHipFallbackBudgetGb;
 	return static_cast<float>(static_cast<double>(hip_total_vram_bytes) / (1024.0 * 1024.0 * 1024.0) *
 				  kHipAutoBudgetShare);
+}
+
+uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
+{
+	if (std::isfinite(requested_gb) && requested_gb > 0.0f)
+		return static_cast<uint64_t>(static_cast<double>(requested_gb) * 1e9);
+	if (recommended_ws_bytes > 0u)
+		return static_cast<uint64_t>(static_cast<double>(recommended_ws_bytes) * 0.90);
+	return 0u;
+}
+
+int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
+				      uint64_t metal_budget_bytes,
+				      ExecMode mode,
+				      uint32_t split_layer,
+				      float expert_ratio,
+				      std::string *err)
+{
+	if (metal_budget_bytes == 0u || estimated_metal_bytes <= metal_budget_bytes)
+		return 0;
+	constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+	char msg[512];
+	std::snprintf(msg, sizeof(msg),
+		      "Metal side needs %.2f GiB, budget is %.2f GiB; try --split-layer / --expert-ratio / "
+		      "--context-len or --metal-vram-budget-gb (mode=%s split_layer=%u expert_ratio=%.2f)",
+		      static_cast<double>(estimated_metal_bytes) / kGiB,
+		      static_cast<double>(metal_budget_bytes) / kGiB, exec_mode_name(mode),
+		      static_cast<unsigned>(split_layer), static_cast<double>(expert_ratio));
+	set_err(err, msg);
+	return -ENOMEM;
 }
 
 uint32_t resolve_split_layer(const ModelStore &store,
@@ -1114,6 +1280,10 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		set_err(err, "hip_vram_budget_gb must be finite and >= 0 (0 = auto)");
 		return -EINVAL;
 	}
+	if (!std::isfinite(opts_.metal_vram_budget_gb) || opts_.metal_vram_budget_gb < 0.0f) {
+		set_err(err, "metal_vram_budget_gb must be finite and >= 0 (0 = auto)");
+		return -EINVAL;
+	}
 	if (!std::isfinite(opts_.expert_ratio) || opts_.expert_ratio < 0.0f ||
 	    opts_.expert_ratio > 1.0f) {
 		set_err(err, "expert_ratio must be finite and in [0, 1]");
@@ -1198,15 +1368,28 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EIO;
 		}
 		resolve_auto_hip_budget(opts_, hip_total_vram_bytes(choice, primary_.get()));
+		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+						    choice == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
+			choice == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		rc = check_metal_working_set_preflight(
+			choice == GpuChoice::Metal
+				? estimate_metal_side_bytes(opts_, full_model_side(*store_, cfg_, effective_slots_, 0u,
+										  pool_tokens))
+				: 0u,
+			metal_budget_bytes_for(opts_, choice, primary_.get()), opts_.mode, opts_.split_layer,
+			opts_.expert_ratio, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
 		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "primary load_model failed (" + std::to_string(rc) + ")");
 			shutdown();
 			return rc;
 		}
-		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
-			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-			choice == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v};
 		rc = primary_->alloc_state_paged(kv_cfg);
@@ -1251,6 +1434,45 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		const bool head_on_primary = cfg_.is_inkling2() && !inkling2_segments_.empty() &&
 					     inkling2_segments_.back().owner_gpu == 0u;
 
+		const bool hip_first  = (opts_.first_gpu == GpuChoice::Hip);
+		const bool hip_second = (opts_.second_gpu == GpuChoice::Hip);
+		const bool hip_owns   = hip_first || hip_second;
+		const uint32_t hip_l0 = hip_first ? 0u : resolved_split_layer_;
+		const uint32_t hip_l1 = hip_second ? cfg_.n_layers : resolved_split_layer_;
+		const uint64_t metal_buffer_limit = tighter_limit(
+			opts_.first_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u,
+			opts_.second_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u);
+		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+						    hip_owns, hip_l0, hip_l1, hip_first, hip_second),
+			metal_buffer_limit);
+
+		MetalSideSpec primary_side = full_model_side(*store_, cfg_, effective_slots_, 0u, pool_tokens);
+		primary_side.layer_end = resolved_split_layer_;
+		primary_side.has_head  = head_on_primary;
+		MetalSideSpec secondary_side = primary_side;
+		secondary_side.layer_start = resolved_split_layer_;
+		secondary_side.layer_end   = cfg_.n_layers;
+		secondary_side.has_embed   = false;
+		secondary_side.has_head    = !head_on_primary;
+		uint64_t metal_estimate = 0u;
+		uint64_t metal_budget   = 0u;
+		if (opts_.first_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(opts_, primary_side);
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.first_gpu, primary_.get()));
+		}
+		if (opts_.second_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(opts_, secondary_side);
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.second_gpu, secondary_.get()));
+		}
+		rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode,
+						       resolved_split_layer_, opts_.expert_ratio, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+
 		rc = primary_->load_model(*store_, cfg_, 0u, resolved_split_layer_, true, head_on_primary);
 		if (rc != 0) {
 			set_err(err, "layer-split primary load_model failed (" + std::to_string(rc) + ")");
@@ -1264,14 +1486,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		const bool hip_first  = (opts_.first_gpu == GpuChoice::Hip);
-		const bool hip_second = (opts_.second_gpu == GpuChoice::Hip);
-		const bool hip_owns   = hip_first || hip_second;
-		const uint32_t hip_l0 = hip_first ? 0u : resolved_split_layer_;
-		const uint32_t hip_l1 = hip_second ? cfg_.n_layers : resolved_split_layer_;
-		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
-			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-			hip_owns, hip_l0, hip_l1, hip_first, hip_second);
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v};
 		rc = primary_->alloc_state_paged(kv_cfg);
@@ -1349,6 +1563,39 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 							hip_total_vram_bytes(opts_.second_gpu, secondary_.get())));
 		resolved_hip_experts_ = resolve_hip_experts(*store_, cfg_, opts_);
 
+		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+						    opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
+						    resolved_hip_experts_),
+			opts_.first_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+
+		MetalSideSpec trunk_side = full_model_side(*store_, cfg_, effective_slots_, 0u, pool_tokens);
+		trunk_side.exp_start = resolved_hip_experts_;
+		trunk_side.exp_end   = cfg_.n_experts;
+		MetalSideSpec worker_side = full_model_side(*store_, cfg_, 1u, 0u, 0u);
+		worker_side.has_embed    = false;
+		worker_side.has_head     = false;
+		worker_side.experts_only = true;
+		worker_side.exp_end      = resolved_hip_experts_;
+		uint64_t metal_estimate = 0u;
+		uint64_t metal_budget   = 0u;
+		if (opts_.first_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(opts_, trunk_side);
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.first_gpu, primary_.get()));
+		}
+		if (opts_.second_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(opts_, worker_side);
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.second_gpu, secondary_.get()));
+		}
+		rc = check_metal_working_set_preflight(
+			metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
+			static_cast<float>(resolved_hip_experts_) / static_cast<float>(cfg_.n_experts), err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+
 		ExpertSlice primary_slice{};
 		primary_slice.exp_start    = resolved_hip_experts_;
 		primary_slice.exp_end      = cfg_.n_experts;
@@ -1374,10 +1621,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
-			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-			opts_.first_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true,
-			resolved_hip_experts_);
 		const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 					  opts_.kv_type_k, opts_.kv_type_v};
 		rc = primary_->alloc_state_paged(kv_cfg);
@@ -1466,6 +1709,26 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
 								hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
 
+			/* The MTP draft block is a single layer sharing the target's embedding; only the target is sized. */
+			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+				cfg_, opts_,
+				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+							    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
+							    true),
+				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+			rc = check_metal_working_set_preflight(
+				opts_.target_gpu == GpuChoice::Metal
+					? estimate_metal_side_bytes(
+						  opts_, full_model_side(*store_, cfg_, effective_slots_,
+									 opts_.draft_tokens + 1u, pool_tokens))
+					: 0u,
+				metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()), opts_.mode,
+				opts_.split_layer, opts_.expert_ratio, err);
+			if (rc != 0) {
+				shutdown();
+				return rc;
+			}
+
 			rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 			if (rc != 0) {
 				set_err(err, "speculative MTP target load_model failed (" + std::to_string(rc) + ")");
@@ -1482,9 +1745,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 				return rc;
 			}
 
-			const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
-				*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-				opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
 			const KvPoolConfig kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						  opts_.kv_type_k, opts_.kv_type_v};
 			rc = primary_->alloc_state_paged(kv_cfg);
@@ -1555,6 +1815,31 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
 							hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
 
+		const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_,
+			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
+						    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
+			opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		uint64_t metal_estimate = 0u;
+		uint64_t metal_budget   = 0u;
+		if (opts_.target_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(
+				opts_, full_model_side(*store_, cfg_, effective_slots_, opts_.draft_tokens + 1u,
+						       pool_tokens));
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()));
+		}
+		if (opts_.draft_gpu == GpuChoice::Metal) {
+			metal_estimate += estimate_metal_side_bytes(
+				opts_, full_model_side(*draft_store_, draft_cfg_, 1u, 0u, opts_.context_len));
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.draft_gpu, secondary_.get()));
+		}
+		rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
+						       opts_.expert_ratio, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+
 		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "speculative target load_model failed (" + std::to_string(rc) + ")");
@@ -1568,9 +1853,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		const uint32_t pool_tokens = resolve_auto_kv_pool_tokens(
-			*store_, cfg_, opts_, opts_.context_len, effective_slots_,
-			opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true);
 		const KvPoolConfig target_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						 opts_.kv_type_k, opts_.kv_type_v};
 		const bool draft_quant_ok = kv_type_valid_for_head_dim(KvCacheType::Q8_0, kv_cache_row_elems(draft_cfg_));
@@ -1602,6 +1884,29 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EIO;
 		}
 
+		const uint32_t pd_pool_tokens = clamp_kv_pool_to_buffer_limit(
+			cfg_, opts_, (opts_.kv_pool_tokens > 0u) ? opts_.kv_pool_tokens : opts_.context_len,
+			tighter_limit(opts_.prefill_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u,
+				      opts_.decode_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u));
+		const uint64_t pd_side_bytes = estimate_metal_side_bytes(
+			opts_, full_model_side(*store_, cfg_, 1u, 0u, pd_pool_tokens));
+		uint64_t metal_estimate = 0u;
+		uint64_t metal_budget   = 0u;
+		if (opts_.prefill_gpu == GpuChoice::Metal) {
+			metal_estimate += pd_side_bytes;
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.prefill_gpu, primary_.get()));
+		}
+		if (opts_.decode_gpu == GpuChoice::Metal) {
+			metal_estimate += pd_side_bytes;
+			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.decode_gpu, secondary_.get()));
+		}
+		rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
+						       opts_.expert_ratio, err);
+		if (rc != 0) {
+			shutdown();
+			return rc;
+		}
+
 		rc = primary_->load_model(*store_, cfg_, 0u, cfg_.n_layers, true, true);
 		if (rc != 0) {
 			set_err(err, "prefill-decode primary load_model failed (" + std::to_string(rc) + ")");
@@ -1615,9 +1920,6 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return rc;
 		}
 
-		const uint32_t pd_pool_tokens = (opts_.kv_pool_tokens > 0u)
-							? opts_.kv_pool_tokens
-							: opts_.context_len;
 		const KvPoolConfig pd_kv_cfg{opts_.context_len, 1u, pd_pool_tokens,
 					     opts_.kv_type_k, opts_.kv_type_v};
 		rc = primary_->alloc_state_paged(pd_kv_cfg);

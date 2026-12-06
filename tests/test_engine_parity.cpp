@@ -2502,6 +2502,121 @@ static void test_qwen4exp_all_modes()
 		std::printf("[PASS] auto HIP VRAM budget resolution\n");
 	}
 
+	/* Metal working-set budget: explicit GB wins, otherwise 90% of the reported working set, 0 when unknown */
+	{
+		constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+		if (EngineOptions{}.metal_vram_budget_gb != 0.0f)
+			fail("EngineOptions::metal_vram_budget_gb must default to 0 (auto)");
+		if (resolve_metal_budget_bytes(8.0f, 16ull * kGiB) != 8'000'000'000ull)
+			fail("explicit metal_vram_budget_gb must override the reported working set");
+		if (resolve_metal_budget_bytes(8.0f, 0u) != 8'000'000'000ull)
+			fail("explicit metal_vram_budget_gb must apply when the device reports no working set");
+		if (resolve_metal_budget_bytes(0.0f, 16ull * kGiB) != static_cast<uint64_t>(16.0 * kGiB * 0.90))
+			fail("auto Metal budget expected 90% of the recommended working set");
+		if (resolve_metal_budget_bytes(0.0f, 0u) != 0u)
+			fail("unknown Metal working set expected no budget (0)");
+		if (resolve_metal_budget_bytes(std::numeric_limits<float>::quiet_NaN(), 16ull * kGiB) !=
+		    static_cast<uint64_t>(16.0 * kGiB * 0.90))
+			fail("non-finite metal_vram_budget_gb must fall back to the auto budget");
+		if (resolve_metal_budget_bytes(-2.0f, 0u) != 0u)
+			fail("negative metal_vram_budget_gb must not become a budget");
+
+		std::string pf_err = "stale";
+		if (check_metal_working_set_preflight(10ull * kGiB, 16ull * kGiB, ExecMode::LayerSplit, 12u, 0.0f,
+						      &pf_err) != 0 || pf_err != "stale")
+			fail("preflight within budget must pass without touching err");
+		if (check_metal_working_set_preflight(16ull * kGiB, 16ull * kGiB, ExecMode::SingleMetal, 0u, 0.0f,
+						      &pf_err) != 0)
+			fail("preflight equal to budget must pass");
+		if (check_metal_working_set_preflight(1000ull * kGiB, 0u, ExecMode::SingleMetal, 0u, 0.0f, &pf_err) != 0)
+			fail("preflight with an unknown (0) budget must be a no-op");
+		if (check_metal_working_set_preflight(1000ull * kGiB, 0u, ExecMode::SingleMetal, 0u, 0.0f, nullptr) != 0)
+			fail("unknown-budget preflight must accept a null err");
+		if (check_metal_working_set_preflight(40ull * kGiB, 20ull * kGiB, ExecMode::LayerSplit, 12u, 0.0f,
+						      &pf_err) != -ENOMEM)
+			fail("preflight over budget expected -ENOMEM");
+		for (const char *want : {"Metal side needs 40.00 GiB", "budget is 20.00 GiB", "--split-layer",
+					 "--expert-ratio", "--context-len", "--metal-vram-budget-gb"}) {
+			if (pf_err.find(want) == std::string::npos)
+				fail(std::string("preflight message missing '") + want + "': " + pf_err);
+		}
+		if (check_metal_working_set_preflight(40ull * kGiB, 20ull * kGiB, ExecMode::ExpertSplit, 0u, 0.5f,
+						      nullptr) != -ENOMEM)
+			fail("preflight over budget expected -ENOMEM with a null err");
+
+		/* --hip-vram-budget-gb accepts 0 (auto); --metal-vram-budget-gb parses the same way */
+		auto parse_budget_args = [](std::vector<std::string> args, EngineOptions &out) -> int {
+			std::vector<char *> argv;
+			argv.reserve(args.size());
+			for (auto &a : args)
+				argv.push_back(a.data());
+			cli::EngineCliState st{};
+			for (int i = 1; i < static_cast<int>(argv.size()); i++) {
+				const int rc = cli::try_parse_engine_flag(static_cast<int>(argv.size()), argv.data(), i, out, st);
+				if (rc <= 0)
+					return rc;
+			}
+			return 1;
+		};
+		EngineOptions bo{};
+		bo.hip_vram_budget_gb   = 5.0f;
+		bo.metal_vram_budget_gb = 5.0f;
+		if (parse_budget_args({"prog", "--hip-vram-budget-gb", "0", "--metal-vram-budget-gb", "0"}, bo) != 1 ||
+		    bo.hip_vram_budget_gb != 0.0f || bo.metal_vram_budget_gb != 0.0f)
+			fail("CLI --hip-vram-budget-gb 0 / --metal-vram-budget-gb 0 (auto) parsing failed");
+		if (parse_budget_args({"prog", "--hip-vram-budget-gb", "20.5", "--metal-vram-budget-gb", "12"}, bo) != 1 ||
+		    bo.hip_vram_budget_gb != 20.5f || bo.metal_vram_budget_gb != 12.0f)
+			fail("CLI --hip-vram-budget-gb / --metal-vram-budget-gb value parsing failed");
+		EngineOptions bad_bo{};
+		if (parse_budget_args({"prog", "--hip-vram-budget-gb", "-1"}, bad_bo) != -1 ||
+		    parse_budget_args({"prog", "--metal-vram-budget-gb", "-0.5"}, bad_bo) != -1 ||
+		    parse_budget_args({"prog", "--metal-vram-budget-gb", "nan"}, bad_bo) != -1 ||
+		    parse_budget_args({"prog", "--metal-vram-budget-gb", "abc"}, bad_bo) != -1 ||
+		    parse_budget_args({"prog", "--metal-vram-budget-gb"}, bad_bo) != -1)
+			fail("CLI invalid --hip-vram-budget-gb / --metal-vram-budget-gb values must return -1");
+
+		/* EngineOptions validation of metal_vram_budget_gb */
+		ScopedFile mo_sf(write_synthetic_qwen4exp(5151u, false));
+		EngineOptions mo = base;
+		mo.mode       = ExecMode::SingleCpu;
+		mo.model_path = mo_sf.path;
+		DualGpuEngine mo_eng;
+		std::string mo_err;
+		for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -1.0f}) {
+			mo.metal_vram_budget_gb = bad;
+			if (mo_eng.init(mo, &mo_err) != -EINVAL)
+				fail("expected -EINVAL for non-finite or negative metal_vram_budget_gb");
+		}
+		mo.metal_vram_budget_gb = 0.0f;
+		if (mo_eng.init(mo, &mo_err) != 0)
+			fail("expected metal_vram_budget_gb = 0 (auto) to be accepted: " + mo_err);
+		mo_eng.shutdown();
+
+		/* A Metal side larger than the budget fails before any weight is uploaded */
+		if (!g_cpu_only) {
+			EngineOptions tight = base;
+			tight.model_path           = mo_sf.path;
+			tight.mode                 = ExecMode::SingleMetal;
+			tight.metal_vram_budget_gb = 1e-6f; /* 1 kB */
+			mo_err.clear();
+			if (mo_eng.init(tight, &mo_err) != -ENOMEM ||
+			    mo_err.find("Metal side needs") == std::string::npos ||
+			    mo_err.find("--metal-vram-budget-gb") == std::string::npos)
+				fail("single-metal over a tiny Metal budget expected -ENOMEM with actionable message: " + mo_err);
+			tight.mode         = ExecMode::LayerSplit;
+			tight.first_gpu    = GpuChoice::Cpu;
+			tight.second_gpu   = GpuChoice::Metal;
+			mo_err.clear();
+			if (mo_eng.init(tight, &mo_err) != -ENOMEM || mo_err.find("Metal side needs") == std::string::npos)
+				fail("layer-split Metal side over a tiny Metal budget expected -ENOMEM: " + mo_err);
+			tight.metal_vram_budget_gb = 4096.0f; /* ample: placement proceeds */
+			if (mo_eng.init(tight, &mo_err) != 0)
+				fail("layer-split Metal side within an ample Metal budget expected success: " + mo_err);
+			mo_eng.shutdown();
+		}
+		std::printf("[PASS] Metal working-set budget resolution, preflight, and CLI parsing\n");
+	}
+
 	/* Fused weight tensors (ffn_gate_up_exps, attn_qkvz, ssm_ba, hc_*_down_inject, ple_scale) + PLE boundary tokens */
 	{
 		ScopedFile fused_sf(write_synthetic_qwen4exp(5150u, false, true));
