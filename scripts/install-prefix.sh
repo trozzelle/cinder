@@ -290,7 +290,6 @@ stage_libdrm_mlg_for() {
 relocate_macho() {
   local target="$1"
   local kind="$2"               # bin | libexec | dylib
-  local allow_vk="${3:-0}"
 
   [[ -f "$target" && ! -L "$target" ]] || return 0
   if ! file -b "$target" | grep -q "Mach-O"; then
@@ -386,9 +385,6 @@ relocate_macho() {
         continue
         ;;
     esac
-    if (( allow_vk )) && [[ "$dep" =~ ^(/opt/homebrew/|/usr/local/).*/libvulkan(\.[0-9]+)?\.dylib$ ]]; then
-      continue
-    fi
     bad+="${dep}"$'\n'
   done < <(otool -L "$target" | awk -v s="$start_line" 'NR >= s { print $1 }')
 
@@ -417,9 +413,50 @@ relocate_macho() {
   fi
 }
 
+# Bundle the Vulkan loader a staged llama-vulkan binary links against (Homebrew,
+# /usr/local, or $VULKAN_SDK) into $PREFIX/lib so the prefix stays relocatable.
+# relocate_macho later rewrites the load command to @rpath/<basename>.
+stage_vulkan_loader_for() {
+  local target="$1"
+  local dep base resolved rp candidate
+  local -a rpaths=()
+  while IFS= read -r rp; do
+    [[ -n "$rp" ]] && rpaths+=("$rp")
+  done < <(otool -l "$target" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{print $2; f=0}')
+
+  while IFS= read -r dep; do
+    [[ -n "$dep" ]] || continue
+    resolved=""
+    case "$dep" in
+      @rpath/libvulkan*.dylib)
+        base="$(basename "$dep")"
+        [[ -f "$PREFIX/lib/$base" ]] && continue
+        for rp in "${rpaths[@]+"${rpaths[@]}"}"; do
+          candidate="$rp/$base"
+          if [[ -f "$candidate" ]]; then resolved="$candidate"; break; fi
+        done
+        ;;
+      /opt/homebrew/*/libvulkan*.dylib|/usr/local/*/libvulkan*.dylib)
+        resolved="$dep"
+        ;;
+      *)
+        if [[ -n "${VULKAN_SDK:-}" && "$dep" == "$VULKAN_SDK"/*/libvulkan*.dylib ]]; then
+          resolved="$dep"
+        fi
+        ;;
+    esac
+    [[ -n "$resolved" ]] || continue
+    base="$(basename "$dep")"
+    [[ -f "$resolved" ]] || die "Vulkan loader $dep (needed by $(basename "$target")) not found"
+    if [[ ! -e "$PREFIX/lib/$base" ]]; then
+      stage_exec "llama-vulkan" "$resolved" "lib/$base"
+      RELOC_DYLIBS+=("$PREFIX/lib/$base")
+    fi
+  done < <(otool -L "$target" | awk 'NR >= 2 { print $1 }')
+}
+
 RELOC_BINS=()
 RELOC_LIBEXEC=()
-RELOC_LIBEXEC_VK=()
 RELOC_DYLIBS=()
 
 if (( STAGE_CORE )); then
@@ -557,7 +594,8 @@ if has_extra "llama-vulkan"; then
   for b in llama-bench llama-completion test-backend-ops test-backend-sched-inputs; do
     if [[ -x "$lv_bin/$b" ]]; then
       stage_exec "llama-vulkan" "$lv_bin/$b" "libexec/cinder/$b"
-      RELOC_LIBEXEC_VK+=("$PREFIX/libexec/cinder/$b")
+      RELOC_LIBEXEC+=("$PREFIX/libexec/cinder/$b")
+      stage_vulkan_loader_for "$PREFIX/libexec/cinder/$b"
     elif (( STAGE_EXISTING == 0 )); then
       die "llama-vulkan binary missing: $lv_bin/$b"
     fi
@@ -599,16 +637,13 @@ fi
 # ---------------------------------------------------------------------------
 step "Relocating Mach-O rpaths, ad-hoc signing, and verifying otool -L"
 for dylib in "${RELOC_DYLIBS[@]+"${RELOC_DYLIBS[@]}"}"; do
-  relocate_macho "$dylib" "dylib" 0
+  relocate_macho "$dylib" "dylib"
 done
 for bin in "${RELOC_BINS[@]+"${RELOC_BINS[@]}"}"; do
-  relocate_macho "$bin" "bin" 0
+  relocate_macho "$bin" "bin"
 done
 for bin in "${RELOC_LIBEXEC[@]+"${RELOC_LIBEXEC[@]}"}"; do
-  relocate_macho "$bin" "libexec" 0
-done
-for bin in "${RELOC_LIBEXEC_VK[@]+"${RELOC_LIBEXEC_VK[@]}"}"; do
-  relocate_macho "$bin" "libexec" 1
+  relocate_macho "$bin" "libexec"
 done
 echo "    all staged Mach-O artifacts verified relocatable"
 

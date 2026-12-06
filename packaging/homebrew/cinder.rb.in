@@ -1,7 +1,7 @@
 class Cinder < Formula
   desc "Zero-SIP userspace AMD RDNA 4 runtime and dual-GPU Metal 4 + R9700 LLM engine for macOS"
-  homepage "https://github.com/trozzelle/cinder"
-  url "https://github.com/trozzelle/cinder/releases/download/v@VERSION@/cinder-@VERSION@-macos-arm64.tar.gz"
+  homepage "https://github.com/@GITHUB_REPO@"
+  url "https://github.com/@GITHUB_REPO@/releases/download/v@VERSION@/cinder-@VERSION@-macos-arm64.tar.gz"
   sha256 "@MACOS_ARM64_SHA256@"
   version "@VERSION@"
   license "MIT"

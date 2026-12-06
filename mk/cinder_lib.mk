@@ -1,5 +1,7 @@
 include Makefile
 
+MACOS_MIN_VERSION ?= 15.0
+
 CINDER_BUILD := build-cinder
 CINDER_DRIVER_OBJS := $(call upstream_objs,$(CINDER_BUILD))
 CINDER_LINUXU_SRCS := $(filter-out \
@@ -18,7 +20,8 @@ CINDER_CFLAGS := $(KERNEL_OPTFLAGS) -std=gnu11 -D__KERNEL__ \
 	-DCONFIG_DRM_FBDEV_OVERALLOC=0 -DLINUXU_DEXT_DK=1 \
 	-include linux/autoconf.h -ftrivial-auto-var-init=zero \
 	-w -MMD -MP -Wno-incompatible-function-pointer-types \
-	-include rt/device_string.h -mstrict-align
+	-include rt/device_string.h -mstrict-align \
+	-mmacosx-version-min=$(MACOS_MIN_VERSION)
 
 $(CINDER_DRIVER_OBJS) $(CINDER_LINUXU_OBJS): linuxu/headers/rt/device_string.h
 $(eval $(call compile_rules,$(CINDER_BUILD),CINDER_CFLAGS))
