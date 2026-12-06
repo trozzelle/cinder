@@ -29,18 +29,21 @@ permissions:
   contents: read
 
 jobs:
-  build-and-release:
+  # Built on macos-26 so the Xcode 26 SDK compiles the Metal 4 MPP paths
+  # (`__MAC_26_0`) and metal4_ops.metallib; every binary still targets the
+  # macOS 15.0 floor via MACOS_MIN_VERSION, which verify-macos-15 re-checks on
+  # a real Sequoia runner before anything is published.
+  build:
     name: Build macOS arm64 release archive
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
-    permissions:
-      contents: write
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       sha256: ${{ steps.formula.outputs.sha256 }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      include_hip: ${{ steps.meta.outputs.include_hip }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -103,6 +106,18 @@ jobs:
           python3 --version
           ruby --version
           echo "hw.ncpu=$(sysctl -n hw.ncpu)"
+          xcode-select -p
+          xcodebuild -version
+          xcrun --show-sdk-version
+
+      - name: Ensure Metal toolchain
+        run: |
+          set -euo pipefail
+          if ! printf '' | xcrun metal -std=metal3.1 -x metal -c - -o /dev/null >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          printf '' | xcrun metal -std=metal3.1 -x metal -c - -o /dev/null
+          printf '' | xcrun metal -std=metal4.0 -x metal -c - -o /dev/null
 
       - name: Install optional HIP build dependencies
         if: steps.meta.outputs.include_hip == 'true'
@@ -126,6 +141,7 @@ jobs:
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           INCLUDE_HIP: ${{ steps.meta.outputs.include_hip }}
+          MACOS_MIN_VERSION: "15.0"
         run: |
           set -euo pipefail
           if [[ "$INCLUDE_HIP" == "true" ]]; then
@@ -160,9 +176,18 @@ jobs:
               "$EXTRACTED/lib/libamdhip64.dylib"
               "$EXTRACTED/lib/libmlg_drm.dylib"
               "$EXTRACTED/lib/libdrm_mlg.dylib"
+              "$EXTRACTED/libexec/cinder/hrx-info"
             )
             test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
           fi
+
+          # Both Metal libraries must ship: the Xcode 26 toolchain is part of the build image.
+          for metallib in metal_ops.metallib metal4_ops.metallib; do
+            if [[ ! -s "$EXTRACTED/share/cinder/$metallib" ]]; then
+              echo "error: release archive is missing or has an empty share/cinder/$metallib" >&2
+              exit 1
+            fi
+          done
 
           for artifact in "${ARTIFACTS[@]}"; do
             test -f "$artifact"
@@ -175,8 +200,8 @@ jobs:
 
           for artifact in "${ARTIFACTS[@]}"; do
             minos="$(otool -l "$artifact" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
-            if [[ "$minos" != "15.0" ]]; then
-              echo "error: $artifact minos is '${minos:-unset}', expected 15.0" >&2
+            if [[ "$minos" != "$MACOS_MIN_VERSION" ]]; then
+              echo "error: $artifact minos is '${minos:-unset}', expected $MACOS_MIN_VERSION" >&2
               exit 1
             fi
           done
@@ -213,14 +238,121 @@ jobs:
             dist/cinder.rb
           if-no-files-found: error
 
+  verify-macos-15:
+    name: Verify release archive on macOS 15
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      INCLUDE_HIP: ${{ needs.build.outputs.include_hip }}
+      MACOS_MIN_VERSION: "15.0"
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cinder-${{ needs.build.outputs.version }}-macos-arm64
+          path: dist
+
+      - name: Verify checksums and extract
+        run: |
+          set -euo pipefail
+          sw_vers
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          mkdir -p verify
+          tar -xzf "dist/cinder-${VERSION}-macos-arm64.tar.gz" -C verify
+
+      - name: Verify deployment target and relocatability of every Mach-O
+        run: |
+          set -euo pipefail
+          EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
+          version_le() {
+            awk -v a="$1" -v b="$2" 'BEGIN {
+              split(a, x, "."); split(b, y, ".")
+              if (x[1] + 0 != y[1] + 0) exit !(x[1] + 0 < y[1] + 0)
+              exit !(x[2] + 0 <= y[2] + 0)
+            }'
+          }
+          count=0
+          while IFS= read -r -d '' f; do
+            file -b "$f" | grep -q 'Mach-O' || continue
+            count=$((count + 1))
+            minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
+            if [[ -z "$minos" ]] || ! version_le "$minos" "$MACOS_MIN_VERSION"; then
+              echo "error: $f minos is '${minos:-unset}', above macOS $MACOS_MIN_VERSION" >&2
+              exit 1
+            fi
+            bad="$(otool -L "$f" | sed -n '2,$p' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
+            if [[ -n "$bad" ]]; then
+              echo "error: non-relocatable otool -L in $f: $bad" >&2
+              exit 1
+            fi
+          done < <(find "$EXTRACTED" -type f ! -name '*.metallib' -print0)
+          test "$count" -gt 0
+          echo "verified $count Mach-O files (minos <= $MACOS_MIN_VERSION)"
+          for metallib in metal_ops.metallib metal4_ops.metallib; do
+            test -s "$EXTRACTED/share/cinder/$metallib"
+          done
+
+      - name: Smoke test on macOS 15
+        run: |
+          set -euo pipefail
+          EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
+          (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
+          (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
+          LIBS=("$EXTRACTED/lib/libcinder_metal.dylib")
+          if [[ "$INCLUDE_HIP" == "true" ]]; then
+            LIBS+=("$EXTRACTED/lib/libamdhip64.dylib" "$EXTRACTED/lib/libamdhip64.7.dylib")
+          fi
+          for lib in "${LIBS[@]}"; do
+            python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)' "$lib"
+          done
+
+      - name: Load metal_ops.metallib when a Metal device is available
+        run: |
+          set -euo pipefail
+          EXTRACTED="$PWD/verify/cinder-${VERSION}-macos-arm64"
+          cat > metallib_probe.m <<'EOF'
+          #import <Foundation/Foundation.h>
+          #import <Metal/Metal.h>
+          int main(int argc, char **argv) {
+            @autoreleasepool {
+              id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+              if (!dev) { puts("no Metal device on this runner; skipping metallib load"); return 0; }
+              NSError *err = nil;
+              id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];
+              if (!lib) { fprintf(stderr, "metallib load failed: %s\n", err.localizedDescription.UTF8String); return 1; }
+              printf("loaded %s: %lu functions\n", argv[1], (unsigned long)lib.functionNames.count);
+            }
+            return 0;
+          }
+          EOF
+          clang -fobjc-arc -framework Foundation -framework Metal metallib_probe.m -o metallib_probe
+          ./metallib_probe "$EXTRACTED/share/cinder/metal_ops.metallib"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build, verify-macos-15]
+    if: needs.build.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cinder-${{ needs.build.outputs.version }}-macos-arm64
+          path: dist
+
       - name: Publish GitHub Release
-        if: steps.meta.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           ASSETS=(
@@ -247,8 +379,8 @@ jobs:
 
   update-homebrew-tap:
     name: Open Homebrew tap formula PR
-    needs: build-and-release
-    if: needs.build-and-release.outputs.should_publish == 'true' && needs.build-and-release.outputs.is_prerelease != 'true' && vars.HOMEBREW_TAP_REPO != ''
+    needs: [build, publish-release]
+    if: needs.build.outputs.should_publish == 'true' && needs.build.outputs.is_prerelease != 'true' && vars.HOMEBREW_TAP_REPO != ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -268,7 +400,7 @@ jobs:
         if: steps.tap_auth.outputs.enabled == 'true'
         uses: actions/download-artifact@v4
         with:
-          name: cinder-${{ needs.build-and-release.outputs.version }}-macos-arm64
+          name: cinder-${{ needs.build.outputs.version }}-macos-arm64
           path: dist
 
       - name: Checkout Homebrew tap repository
@@ -284,8 +416,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
-          VERSION: ${{ needs.build-and-release.outputs.version }}
-          TAG: ${{ needs.build-and-release.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           cd tap-repo

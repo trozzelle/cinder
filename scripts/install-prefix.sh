@@ -11,7 +11,14 @@
 #   share/vulkan/icd.d/radeon_icd.json
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+# Homebrew tools are found for non-interactive shells, but append them so a
+# user's virtualenv or custom toolchain earlier on PATH still wins.
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
+
+# Deployment-target floor: every staged Mach-O must run on this macOS or newer.
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}"
+export MACOS_MIN_VERSION
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -157,9 +164,8 @@ if [[ -n "$DIST_DIR" ]]; then
   PREFIX="$DIST_TMP/cinder-${VERSION}-macos-arm64"
 fi
 
-# Optionally ensure Homebrew packages when building extras standalone.
+# Ensure Homebrew packages needed by the selected extras before building them.
 ensure_brew_formulas() {
-  (( NO_DEPS == 0 && STAGE_EXISTING == 0 )) || return 0
   command -v brew >/dev/null 2>&1 || return 0
   local wanted=()
   if has_extra "hip"; then
@@ -197,7 +203,7 @@ ensure_brew_formulas() {
   fi
 }
 
-if [[ -n "$ONLY_EXTRA_CSV" ]]; then
+if (( NO_DEPS == 0 && STAGE_EXISTING == 0 )); then
   ensure_brew_formulas
 fi
 
@@ -206,6 +212,14 @@ fi
 # ---------------------------------------------------------------------------
 if (( STAGE_EXISTING == 0 )); then
   bash "$ROOT/scripts/fetch-mac-linuxgpu.sh"
+  # --only-extra skips the core build, which is what normally bootstraps the
+  # mac_linuxgpu DRM UAPI headers the extras compile against.
+  if (( STAGE_CORE == 0 )) &&
+     { has_extra "hip" || has_extra "radv" || has_extra "llama-vulkan" || has_extra "loom-serve"; } &&
+     [[ ! -f "$ROOT/third_party/mac_linuxgpu/third_party/linux/include/uapi/drm/drm.h" ]]; then
+    step "Bootstrapping mac_linuxgpu DRM UAPI headers"
+    bash "$ROOT/third_party/mac_linuxgpu/scripts/bootstrap.sh" --skip-firmware --from-make
+  fi
   NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
   if (( STAGE_CORE )); then
     step "Building core Cinder binaries and libraries"
@@ -287,6 +301,46 @@ stage_libdrm_mlg_for() {
   fi
 }
 
+# Print each LC_RPATH of a Mach-O, one per line. Paths may contain spaces, so
+# only the trailing " (offset N)" is stripped.
+macho_rpaths() {
+  otool -l "$1" | awk '
+    /cmd LC_RPATH/ { f = 1; next }
+    f && /^[[:space:]]*path / {
+      sub(/^[[:space:]]*path /, "")
+      sub(/ \(offset [0-9]+\)$/, "")
+      print
+      f = 0
+    }'
+}
+
+# Print each library a Mach-O links, one per line, starting at otool -L line
+# $2 (default 2: the first line is the file name; for dylibs line 2 is the
+# dylib's own install name). Paths may contain spaces, so only the trailing
+# " (compatibility version ...)" is stripped.
+macho_deps() {
+  otool -L "$1" | sed -n "${2:-2},\$p" | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//'
+}
+
+# Print the minimum macOS version a Mach-O declares (LC_BUILD_VERSION minos or
+# legacy LC_VERSION_MIN_MACOSX version); empty when it declares none.
+macho_minos() {
+  otool -l "$1" | awk '
+    /cmd LC_BUILD_VERSION/ { b = 1; next }
+    /cmd LC_VERSION_MIN_MACOSX/ { v = 1; next }
+    b && $1 == "minos" { print $2; exit }
+    v && $1 == "version" { print $2; exit }'
+}
+
+# True when dotted version $1 <= $2, comparing major.minor numerically.
+version_le() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    if (x[1] + 0 != y[1] + 0) exit !(x[1] + 0 < y[1] + 0)
+    exit !(x[2] + 0 <= y[2] + 0)
+  }'
+}
+
 relocate_macho() {
   local target="$1"
   local kind="$2"               # bin | libexec | dylib
@@ -320,7 +374,7 @@ relocate_macho() {
     fi
     install_name_tool -delete_rpath "$rpath" "$target" 2>/dev/null || true
     modified=1
-  done < <(otool -l "$target" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{print $2; f=0}')
+  done < <(macho_rpaths "$target")
 
   # Rewrite any non-system, non-@ library load paths that match a dylib in $PREFIX/lib.
   local dep dep_base
@@ -346,7 +400,7 @@ relocate_macho() {
       uses_rpath=1
       modified=1
     fi
-  done < <(otool -L "$target" | awk -v s="$start_dep_line" 'NR >= s { print $1 }')
+  done < <(macho_deps "$target" "$start_dep_line")
 
   if [[ "$kind" == "dylib" ]]; then
     local desired_id="@rpath/$base"
@@ -354,7 +408,7 @@ relocate_macho() {
       desired_id="@rpath/libhsa-runtime64.1.dylib"
     fi
     local current_id
-    current_id="$(otool -D "$target" | awk 'NR == 2 { print $1 }')"
+    current_id="$(otool -D "$target" | sed -n '2p')"
     if [[ "$current_id" != "$desired_id" ]]; then
       install_name_tool -id "$desired_id" "$target"
       modified=1
@@ -386,7 +440,7 @@ relocate_macho() {
         ;;
     esac
     bad+="${dep}"$'\n'
-  done < <(otool -L "$target" | awk -v s="$start_line" 'NR >= s { print $1 }')
+  done < <(macho_deps "$target" "$start_line")
 
   if [[ -n "$bad" ]]; then
     printf 'install-prefix: foreign/build-tree library paths in %s:\n%s' "$target" "$bad" >&2
@@ -411,19 +465,17 @@ relocate_macho() {
     printf 'install-prefix: non-relocatable LC_RPATH in %s:\n%s' "$target" "$bad_rpath" >&2
     exit 1
   fi
-}
 
-# Print each LC_RPATH of a Mach-O, one per line. Paths may contain spaces, so
-# only the trailing " (offset N)" is stripped.
-macho_rpaths() {
-  otool -l "$1" | awk '
-    /cmd LC_RPATH/ { f = 1; next }
-    f && /^[[:space:]]*path / {
-      sub(/^[[:space:]]*path /, "")
-      sub(/ \(offset [0-9]+\)$/, "")
-      print
-      f = 0
-    }'
+  # Verify the binary still loads on the deployment-target floor: a build
+  # against a newer SDK without an explicit target records that SDK as minos.
+  if [[ "${CINDER_SKIP_MINOS_CHECK:-0}" != "1" ]]; then
+    local minos
+    minos="$(macho_minos "$target")"
+    [[ -n "$minos" ]] ||
+      die "$target declares no minimum macOS version (expected <= $MACOS_MIN_VERSION)"
+    version_le "$minos" "$MACOS_MIN_VERSION" ||
+      die "$target requires macOS $minos, above the deployment target $MACOS_MIN_VERSION (stale build? rebuild it with MACOS_MIN_VERSION=$MACOS_MIN_VERSION, or set CINDER_SKIP_MINOS_CHECK=1 to bypass)"
+  fi
 }
 
 # Vulkan loader basenames already staged during this run (reinstalling into an
@@ -438,8 +490,8 @@ vk_loader_staged() {
   return 1
 }
 
-# Bundle the Vulkan loader a staged llama-vulkan binary links against (Homebrew,
-# /usr/local, or $VULKAN_SDK) into $PREFIX/lib so the prefix stays relocatable.
+# Bundle the Vulkan loader a staged llama-vulkan binary links against (any
+# Homebrew prefix, /usr/local, or $VULKAN_SDK) into $PREFIX/lib so the prefix stays relocatable.
 # relocate_macho later rewrites the load command to @rpath/<basename>.
 # $2 is the directory of the original (pre-staging) binary, against which
 # @executable_path / @loader_path rpaths are expanded.
@@ -449,6 +501,11 @@ stage_vulkan_loader_for() {
   local sdk="${VULKAN_SDK:-}"
   sdk="${sdk%/}"
   local dep base resolved rp candidate
+  local hb="${HOMEBREW_PREFIX:-}"
+  hb="${hb%/}"
+  if [[ -z "$hb" ]] && command -v brew >/dev/null 2>&1; then
+    hb="$(brew --prefix 2>/dev/null || true)"
+  fi
   local -a rpaths=()
   while IFS= read -r rp; do
     [[ -n "$rp" ]] || continue
@@ -475,7 +532,9 @@ stage_vulkan_loader_for() {
         resolved="$dep"
         ;;
       *)
-        if [[ -n "$sdk" && "$dep" == "$sdk"/*/libvulkan*.dylib ]]; then
+        if [[ -n "$hb" && "$dep" == "$hb"/*/libvulkan*.dylib ]]; then
+          resolved="$dep"
+        elif [[ -n "$sdk" && "$dep" == "$sdk"/*/libvulkan*.dylib ]]; then
           resolved="$dep"
         fi
         ;;
@@ -487,7 +546,7 @@ stage_vulkan_loader_for() {
     stage_exec "llama-vulkan" "$resolved" "lib/$base"
     RELOC_DYLIBS+=("$PREFIX/lib/$base")
     STAGED_VK_LOADERS+=("$base")
-  done < <(otool -L "$target" | awk 'NR >= 2 { print $1 }')
+  done < <(macho_deps "$target")
 }
 
 RELOC_BINS=()
@@ -537,6 +596,8 @@ if has_extra "hip"; then
   [[ -e "$hip_lib" ]] || hip_lib="$ROOT/third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib"
   if [[ -e "$hip_lib" ]]; then
     stage_exec "hip" "$hip_lib" "lib/libamdhip64.dylib"
+    ln -sf "libamdhip64.dylib" "$PREFIX/lib/libamdhip64.7.dylib"
+    record_file "hip" "lib/libamdhip64.7.dylib"
     RELOC_DYLIBS+=("$PREFIX/lib/libamdhip64.dylib")
   elif (( STAGE_EXISTING == 0 )); then
     die "libamdhip64.dylib not found"
@@ -563,7 +624,17 @@ if has_extra "hip"; then
     rm -f "$hipcc_shim"
     cat > "$hipcc_shim" <<'SHIM'
 #!/usr/bin/env bash
-PREFIX_DIR="$(cd "$(dirname "$0")/../../../../../.." && pwd)"
+# Resolve the prefix even when invoked through a symlink to this shim.
+SELF="$0"
+while [[ -L "$SELF" ]]; do
+  TARGET="$(readlink "$SELF")"
+  if [[ "$TARGET" == /* ]]; then
+    SELF="$TARGET"
+  else
+    SELF="$(dirname "$SELF")/$TARGET"
+  fi
+done
+PREFIX_DIR="$(cd "$(dirname "$SELF")/../../../../../.." && pwd)"
 exec "$PREFIX_DIR/bin/cinder" hipcc "$@"
 SHIM
     chmod 755 "$hipcc_shim"

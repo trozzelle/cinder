@@ -5,7 +5,13 @@
 # on Cinder's zero-SIP RADV Vulkan ICD over cinderd.
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+# Homebrew tools are found for non-interactive shells, but append them so a
+# user's virtualenv or custom toolchain earlier on PATH still wins.
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
+
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}"
+export MACOS_MIN_VERSION
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
@@ -30,6 +36,15 @@ done
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nbuild-llama-vulkan: error: %s\n' "$*" >&2; exit 1; }
+
+# True when an existing CMake cache was configured for a different deployment
+# target than the one requested now.
+cache_target_mismatch() {
+  local cache="$1" cached
+  [[ -f "$cache" ]] || return 1
+  cached="$(sed -n 's/^CMAKE_OSX_DEPLOYMENT_TARGET:STRING=//p' "$cache" | head -n 1)"
+  [[ "$cached" != "$MACOS_MIN_VERSION" ]]
+}
 
 SRC="$MLG/third_party/llama.cpp"
 BUILD="$ROOT/build/llama-vulkan"
@@ -62,11 +77,16 @@ if [[ ! -f "$ICD" ]]; then
 fi
 
 step "Configuring llama.cpp (GGML_VULKAN=ON, GGML_METAL=OFF)"
-if [[ ! -f "$BUILD/CMakeCache.txt" ]] || (( reconfigure )); then
+need_configure=0
+if [[ ! -f "$BUILD/CMakeCache.txt" ]] || (( reconfigure )) ||
+   cache_target_mismatch "$BUILD/CMakeCache.txt"; then
+  need_configure=1
+fi
+if (( need_configure )); then
   cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DGGML_VULKAN=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_NATIVE="$GGML_NATIVE" \
     -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" \
     -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_SERVER=OFF -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$BUILD/bin" \
     "${vk_args[@]}"
