@@ -50,6 +50,15 @@ InstallPaths resolve_install_paths_from_exe(const std::string &canonical_exe_pat
 /* Resolve from the current process executable (_NSGetExecutablePath + realpath). */
 InstallPaths resolve_current_install_paths();
 
+/*
+ * Rewrite a Homebrew Cellar-rooted Installed layout onto its version-stable
+ * <prefix>/opt/<formula>[/libexec] symlink so LaunchAgents survive
+ * `brew upgrade`. Returns `paths` unchanged unless mode is Installed, root is
+ * <prefix>/Cellar/<formula>/<ver>[/libexec], and the opt/ path exists and
+ * resolves (realpath) to the same directory as root.
+ */
+InstallPaths resolve_stable_service_paths(const InstallPaths &paths);
+
 /* Resolve individual executables and runtime assets with environment overrides. */
 std::string find_libexec_binary(const InstallPaths &p, const std::string &name);
 std::string find_hip_library(const InstallPaths &p);

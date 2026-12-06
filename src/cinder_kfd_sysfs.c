@@ -64,8 +64,17 @@ void cinder_kfd_facts_normalize(struct cinder_kfd_device_facts *f)
 		f->scratch_slots_per_cu = 32u;
 	if (f->gtt_total_bytes == 0u)
 		f->gtt_total_bytes = 512ULL << 20;
-	if (!f->product_name[0])
-		snprintf(f->product_name, sizeof(f->product_name), "AMD Radeon AI PRO R9700");
+	if (!f->product_name[0]) {
+		if (f->vendor_id == 0x1002u && f->device_id == 0x7551u)
+			snprintf(f->product_name, sizeof(f->product_name), "AMD Radeon AI PRO R9700");
+		else if (f->vendor_id == 0x1002u && f->device_id == 0x7550u)
+			snprintf(f->product_name, sizeof(f->product_name), "AMD Radeon RX 9070");
+		else if (f->vendor_id != 0u || f->device_id != 0u)
+			snprintf(f->product_name, sizeof(f->product_name), "AMD GPU (%04x:%04x)",
+				 (unsigned)f->vendor_id, (unsigned)f->device_id);
+		else
+			snprintf(f->product_name, sizeof(f->product_name), "AMD GPU");
+	}
 	f->product_name[sizeof(f->product_name) - 1] = '\0';
 }
 

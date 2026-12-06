@@ -417,6 +417,83 @@ void test_runtime_remove_and_path_traversal()
 	std::printf("  [PASS] runtime removal, shared-file preservation & path-traversal rejection\n");
 }
 
+void test_stable_homebrew_opt_paths_in_plists()
+{
+	const std::string tmp = make_temp_dir("brew");
+	const std::string cellar = tmp + "/Cellar/cinder/1.2.3";
+	for (const char *d : {"/Cellar", "/Cellar/cinder", "/Cellar/cinder/1.2.3", "/Cellar/cinder/1.2.3/bin",
+			      "/Cellar/cinder/1.2.3/libexec", "/Cellar/cinder/1.2.3/libexec/cinder",
+			      "/Cellar/cinder/1.2.3/share", "/Cellar/cinder/1.2.3/share/cinder", "/opt"})
+		assert(::mkdir((tmp + d).c_str(), 0755) == 0);
+	assert(::symlink("../Cellar/cinder/1.2.3", (tmp + "/opt/cinder").c_str()) == 0);
+
+	ServiceInstallConfig cfg;
+	cfg.socket_path = "/tmp/cinderd.sock";
+	const std::string logs_dir = "/tmp/CinderLogs";
+	const std::string stable = tmp + "/opt/cinder";
+
+	/* Cellar-rooted layout is rewritten onto opt/ in every rendered plist. */
+	const InstallPaths cellar_paths = make_fake_installed_paths(cellar);
+	const InstallPaths resolved = resolve_stable_service_paths(cellar_paths);
+	assert(resolved.root == stable);
+	assert(resolved.bin_dir == stable + "/bin");
+	assert(resolved.libexec_dir == stable + "/libexec/cinder");
+	assert(resolved.exe_path == stable + "/bin/cinder");
+	assert(resolved.manifest_path == stable + "/share/cinder/install.json");
+	assert(resolved.rocm_sysroot == stable + "/share/cinder/rocm-sysroot/opt/rocm-7.0.0");
+
+	const std::string p_cinderd = render_cinderd_plist(cellar_paths, cfg, logs_dir);
+	assert(p_cinderd.find("<string>" + stable + "/libexec/cinder/cinderd</string>") != std::string::npos);
+	assert(p_cinderd.find("<string>" + stable + "</string>") != std::string::npos);
+	assert(p_cinderd.find("/Cellar/") == std::string::npos);
+
+	ServiceInstallConfig scfg = cfg;
+	scfg.model_path   = "/models/m.gguf";
+	scfg.serve_mode   = "single-hip";
+	scfg.server_kind  = ServiceServerKind::CinderServe;
+	scfg.listen_host  = "127.0.0.1";
+	scfg.listen_port  = 8080;
+	scfg.dock_host    = "http://dock.example";
+	const std::string p_serve = render_cinder_serve_plist(cellar_paths, scfg, logs_dir);
+	assert(p_serve.find("<string>" + stable + "/bin/cinder</string>") != std::string::npos);
+	assert(p_serve.find("/Cellar/") == std::string::npos);
+	const std::string p_loom = render_loom_serve_plist(cellar_paths, scfg, logs_dir);
+	assert(p_loom.find("<string>" + stable + "/libexec/cinder/loom-serve</string>") != std::string::npos);
+	assert(p_loom.find("/Cellar/") == std::string::npos);
+	const std::string p_dock = render_dock_agent_plist(cellar_paths, scfg, logs_dir);
+	assert(p_dock.find("<string>" + stable + "/libexec/cinder/cinder_dock_agent.py</string>") != std::string::npos);
+	assert(p_dock.find("/Cellar/") == std::string::npos);
+
+	/* opt/ pointing at a different version (upgrade in flight) must not be used. */
+	assert(::mkdir((tmp + "/Cellar/cinder/1.2.4").c_str(), 0755) == 0);
+	assert(::unlink((tmp + "/opt/cinder").c_str()) == 0);
+	assert(::symlink("../Cellar/cinder/1.2.4", (tmp + "/opt/cinder").c_str()) == 0);
+	assert(resolve_stable_service_paths(cellar_paths).root == cellar);
+	assert(render_cinderd_plist(cellar_paths, cfg, logs_dir).find(cellar + "/libexec/cinder/cinderd") != std::string::npos);
+
+	/* Missing opt/ entry leaves paths untouched. */
+	assert(::unlink((tmp + "/opt/cinder").c_str()) == 0);
+	assert(resolve_stable_service_paths(cellar_paths).root == cellar);
+
+	/* <prefix>/Cellar/<formula>/<ver>/libexec root maps to opt/<formula>/libexec. */
+	assert(::mkdir((tmp + "/Cellar/cinder/1.2.4/libexec").c_str(), 0755) == 0);
+	assert(::symlink("../Cellar/cinder/1.2.4", (tmp + "/opt/cinder").c_str()) == 0);
+	InstallPaths libexec_paths = make_fake_installed_paths(tmp + "/Cellar/cinder/1.2.4/libexec");
+	const InstallPaths libexec_resolved = resolve_stable_service_paths(libexec_paths);
+	assert(libexec_resolved.root == tmp + "/opt/cinder/libexec");
+	assert(libexec_resolved.libexec_dir == tmp + "/opt/cinder/libexec/libexec/cinder");
+
+	/* Non-Cellar installed prefixes and in-tree layouts are never rewritten. */
+	const InstallPaths plain = make_fake_installed_paths("/opt/cinder");
+	assert(resolve_stable_service_paths(plain).root == "/opt/cinder");
+	InstallPaths tree = cellar_paths;
+	tree.mode = LayoutMode::InTree;
+	assert(resolve_stable_service_paths(tree).root == cellar);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] stable Homebrew opt/ paths in LaunchAgent plists\n");
+}
+
 } /* namespace */
 
 int main()
@@ -428,6 +505,7 @@ int main()
 	test_service_install_arg_parsing();
 	test_runtime_catalog_and_list();
 	test_runtime_remove_and_path_traversal();
+	test_stable_homebrew_opt_paths_in_plists();
 	std::printf("=== ALL test_cinder_service_runtime PASSED ===\n");
 	return 0;
 }

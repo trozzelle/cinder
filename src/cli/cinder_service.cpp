@@ -581,10 +581,11 @@ int parse_service_install_args(const std::vector<std::string> &args,
 	return 0;
 }
 
-std::string render_cinderd_plist(const InstallPaths &paths,
+std::string render_cinderd_plist(const InstallPaths &raw_paths,
 				 const ServiceInstallConfig &cfg,
 				 const std::string &logs_dir)
 {
+	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
 	PlistSpec spec;
 	spec.label        = kLabelCinderd;
 	spec.working_dir  = paths.root;
@@ -607,10 +608,11 @@ std::string render_cinderd_plist(const InstallPaths &paths,
 	return render_plist_xml(spec);
 }
 
-std::string render_cinder_serve_plist(const InstallPaths &paths,
+std::string render_cinder_serve_plist(const InstallPaths &raw_paths,
 				      const ServiceInstallConfig &cfg,
 				      const std::string &logs_dir)
 {
+	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
 	PlistSpec spec;
 	spec.label        = kLabelServe;
 	spec.working_dir  = paths.root;
@@ -657,10 +659,11 @@ std::string render_cinder_serve_plist(const InstallPaths &paths,
 	return render_plist_xml(spec);
 }
 
-std::string render_loom_serve_plist(const InstallPaths &paths,
+std::string render_loom_serve_plist(const InstallPaths &raw_paths,
 				    const ServiceInstallConfig &cfg,
 				    const std::string &logs_dir)
 {
+	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
 	PlistSpec spec;
 	spec.label        = kLabelLoomServe;
 	spec.working_dir  = paths.root;
@@ -690,10 +693,11 @@ std::string render_loom_serve_plist(const InstallPaths &paths,
 	return render_plist_xml(spec);
 }
 
-std::string render_dock_agent_plist(const InstallPaths &paths,
+std::string render_dock_agent_plist(const InstallPaths &raw_paths,
 				    const ServiceInstallConfig &cfg,
 				    const std::string &logs_dir)
 {
+	const InstallPaths paths = resolve_stable_service_paths(raw_paths);
 	PlistSpec spec;
 	spec.label        = kLabelDockAgent;
 	spec.working_dir  = paths.root;

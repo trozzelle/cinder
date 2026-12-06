@@ -523,6 +523,9 @@ static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
 	if (st.vendor_id == 0x1002 && st.device_id == 0x7551) {
 		snprintf(resp.product_name, sizeof(resp.product_name),
 			 "AMD Radeon AI PRO R9700");
+	} else if (st.vendor_id == 0x1002 && st.device_id == 0x7550) {
+		snprintf(resp.product_name, sizeof(resp.product_name),
+			 "AMD Radeon RX 9070");
 	} else {
 		snprintf(resp.product_name, sizeof(resp.product_name),
 			 "AMD GPU (%04x:%04x)", st.vendor_id, st.device_id);

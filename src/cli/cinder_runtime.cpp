@@ -472,9 +472,17 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		const std::string script = source_root.empty() ? std::string{} : (source_root + "/scripts/install-prefix.sh");
 		if (script.empty() || !path_exists_file(script)) {
 			std::fprintf(stderr,
-				     "cinder runtime install: Cinder source tree not found (checked '%s').\n"
-				     "Re-run with: cinder runtime install <name> --source /path/to/cinder\n",
+				     "cinder runtime install: Cinder source tree not found (checked '%s').\n",
 				     script.empty() ? "<unset>" : script.c_str());
+			if (paths.mode == LayoutMode::Installed) {
+				std::fprintf(stderr,
+					     "This packaged/Homebrew install does not ship the source tree used to build runtimes\n"
+					     "and install.json records no usable source_root. Install a release that bundles the\n"
+					     "runtime, or point at a checkout with:\n");
+			} else {
+				std::fprintf(stderr, "Re-run with:\n");
+			}
+			std::fprintf(stderr, "  cinder runtime install <name> --source /path/to/cinder\n");
 			return 1;
 		}
 

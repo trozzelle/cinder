@@ -158,6 +158,7 @@ void test_daemon_check_modes()
 
 void test_doctor_all_pass_and_failures()
 {
+	::unsetenv("CINDER_TINYGPU_APP");
 	InstallPaths paths;
 	paths.mode        = LayoutMode::Installed;
 	paths.root        = "/opt/cinder";
@@ -372,6 +373,309 @@ void test_hipcc_plan()
 	std::printf("  [PASS] cinder hipcc plan & flag translation\n");
 }
 
+void test_doctor_portability_and_layout_hints()
+{
+	::unsetenv("CINDER_TINYGPU_APP");
+
+	InstallPaths installed;
+	installed.mode          = LayoutMode::Installed;
+	installed.root          = "/opt/cinder";
+	installed.bin_dir       = "/opt/cinder/bin";
+	installed.libexec_dir   = "/opt/cinder/libexec/cinder";
+	installed.lib_dir       = "/opt/cinder/lib";
+	installed.share_dir     = "/opt/cinder/share/cinder";
+	installed.manifest_path = "/tmp/cinder_cli_test_nonexistent_manifest/install.json";
+
+	InstallPaths intree = installed;
+	intree.mode = LayoutMode::InTree;
+
+	auto base_run = [](const std::string &ioreg_pci) {
+		return [ioreg_pci](const std::vector<std::string> &argv, std::string &out) {
+			if (argv[0] == "/usr/bin/csrutil") {
+				out = "System Integrity Protection status: enabled.\n";
+				return 0;
+			}
+			if (argv[0] == "/usr/bin/codesign") {
+				out = "TeamIdentifier=9YG3G8543N\n";
+				return 0;
+			}
+			if (argv[0] == "/usr/bin/systemextensionsctl") {
+				out = "9YG3G8543N org.tinygrad.tinygpu.driver2 (1.0/1) [activated enabled]\n";
+				return 0;
+			}
+			if (argv[0] == "/usr/sbin/ioreg" && argv.size() >= 4u && argv[3] == "IOPCIDevice") {
+				out = ioreg_pci;
+				return 0;
+			}
+			out.clear();
+			return 0;
+		};
+	};
+
+	/* 1. CINDER_TINYGPU_APP drives the file probe and both codesign invocations. */
+	{
+		::setenv("CINDER_TINYGPU_APP", "/Volumes/Tools/Custom TinyGPU.app/", 1);
+		std::vector<std::string> probed, codesigned;
+		DoctorProbes probes;
+		probes.is_arm64    = []() { return true; };
+		probes.file_exists = [&probed](const std::string &p) {
+			probed.push_back(p);
+			return true;
+		};
+		auto inner = base_run("\"compatible\" = <\"pci1002,7551\">\n");
+		probes.run_cmd = [&codesigned, inner](const std::vector<std::string> &argv, std::string &out) {
+			if (argv[0] == "/usr/bin/codesign")
+				codesigned.push_back(argv.back());
+			return inner(argv, out);
+		};
+		probes.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+		auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", probes);
+		assert(checks[1].name == "tinygpu_app" && checks[1].status == CheckStatus::Pass);
+		bool saw_bin = false;
+		for (const auto &p : probed)
+			if (p == "/Volumes/Tools/Custom TinyGPU.app/Contents/MacOS/TinyGPU")
+				saw_bin = true;
+		assert(saw_bin);
+		assert(codesigned.size() == 2u);
+		for (const auto &c : codesigned)
+			assert(c == "/Volumes/Tools/Custom TinyGPU.app");
+
+		/* Executable path form is accepted too and normalized to the bundle. */
+		::setenv("CINDER_TINYGPU_APP", "/Volumes/Tools/Custom TinyGPU.app/Contents/MacOS/TinyGPU", 1);
+		codesigned.clear();
+		auto checks2 = run_doctor_checks(installed, "/tmp/cinderd.sock", probes);
+		assert(checks2[1].status == CheckStatus::Pass);
+		assert(codesigned.size() == 2u && codesigned[0] == "/Volumes/Tools/Custom TinyGPU.app");
+
+		/* Missing custom app: detail names the custom location. */
+		probes.file_exists = [](const std::string &) { return false; };
+		auto checks3 = run_doctor_checks(installed, "/tmp/cinderd.sock", probes);
+		assert(checks3[1].status == CheckStatus::Fail);
+		assert(checks3[1].detail.find("/Volumes/Tools/Custom TinyGPU.app") != std::string::npos);
+		::unsetenv("CINDER_TINYGPU_APP");
+	}
+
+	/* 2. Generic AMD GPU detection on PCIe. */
+	{
+		struct Case { const char *ioreg; const char *expect; };
+		const Case cases[] = {
+			{"\"compatible\" = <\"pci1002,7551\">", "R9700"},
+			{"\"compatible\" = <\"pci1002,7550\">", "RX 9070"},
+			{"\"compatible\" = <\"pci1002,744c\",\"pciclass,030000\">", "1002:744c"},
+		};
+		for (const auto &cs : cases) {
+			DoctorProbes probes;
+			probes.is_arm64     = []() { return true; };
+			probes.file_exists  = [](const std::string &) { return true; };
+			probes.run_cmd      = base_run(cs.ioreg);
+			probes.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+			auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", probes);
+			assert(checks[2].name == "egpu_hardware" && checks[2].status == CheckStatus::Pass);
+			assert(checks[2].detail.find(cs.expect) != std::string::npos);
+		}
+		/* No AMD device (and non-AMD vendor) stays a warning. */
+		DoctorProbes none;
+		none.is_arm64     = []() { return true; };
+		none.file_exists  = [](const std::string &) { return true; };
+		none.run_cmd      = base_run("\"compatible\" = <\"pci10de,2204\">");
+		none.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+		auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", none);
+		assert(checks[2].status == CheckStatus::Warn);
+	}
+
+	/* 3. Layout-aware fix hints. */
+	{
+		DoctorProbes probes;
+		probes.is_arm64     = []() { return true; };
+		probes.run_cmd      = base_run("\"compatible\" = <\"pci1002,7551\">");
+		probes.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+
+		/* Missing TinyGPU and missing core artifacts. */
+		probes.file_exists = [](const std::string &p) {
+			return p.find("TinyGPU") == std::string::npos && p.find("/cinderd") == std::string::npos;
+		};
+		auto inst = run_doctor_checks(installed, "/tmp/cinderd.sock", probes);
+		auto tree = run_doctor_checks(intree, "/tmp/cinderd.sock", probes);
+		assert(inst[1].status == CheckStatus::Fail && tree[1].status == CheckStatus::Fail);
+		assert(inst[1].fix.find("github.com/tinygrad/tinygpu_releases") != std::string::npos);
+		assert(inst[1].fix.find("install.sh") == std::string::npos);
+		assert(tree[1].fix.find("./install.sh") != std::string::npos);
+		assert(inst[4].name == "prefix" && inst[4].status == CheckStatus::Fail);
+		assert(inst[4].fix.find("install.sh") == std::string::npos);
+		assert(inst[4].fix.find("make all") == std::string::npos);
+		assert(inst[4].fix.find("Reinstall Cinder") != std::string::npos);
+		assert(tree[4].fix.find("./install.sh") != std::string::npos);
+		assert(tree[4].fix.find("make all") != std::string::npos);
+
+		/* TinyGPU unverifiable (codesign fails). */
+		DoctorProbes unsigned_probes = probes;
+		unsigned_probes.file_exists = [](const std::string &) { return true; };
+		auto inner = base_run("\"compatible\" = <\"pci1002,7551\">");
+		unsigned_probes.run_cmd = [inner](const std::vector<std::string> &argv, std::string &out) {
+			if (argv[0] == "/usr/bin/codesign") {
+				out = "invalid signature\n";
+				return 1;
+			}
+			return inner(argv, out);
+		};
+		auto u_inst = run_doctor_checks(installed, "/tmp/cinderd.sock", unsigned_probes);
+		auto u_tree = run_doctor_checks(intree, "/tmp/cinderd.sock", unsigned_probes);
+		assert(u_inst[1].status == CheckStatus::Warn);
+		assert(u_inst[1].fix.find("install.sh") == std::string::npos);
+		assert(u_inst[1].fix.find("tinygpu_releases") != std::string::npos);
+		assert(u_tree[1].fix.find("./install.sh") != std::string::npos);
+
+		/* Missing HIP: install.json without source_root vs with source_root. */
+		const std::string tmp = make_temp_dir("doctor");
+		DoctorProbes hip_probes = probes;
+		hip_probes.file_exists = [](const std::string &p) {
+			return p.find("libamdhip64") == std::string::npos && p.find("r9700_ops.hsaco") == std::string::npos;
+		};
+		InstallPaths hip_paths = installed;
+		hip_paths.manifest_path = tmp + "/install.json";
+
+		auto no_manifest = run_doctor_checks(hip_paths, "/tmp/cinderd.sock", hip_probes);
+		assert(no_manifest[4].status == CheckStatus::Warn);
+		assert(no_manifest[4].fix.find("--source /path/to/cinder") != std::string::npos);
+		assert(no_manifest[4].fix.find("HIP-enabled") != std::string::npos);
+		assert(no_manifest[4].fix.find("make hip") == std::string::npos);
+
+		InstallManifest m;
+		m.version = "0.2.0";
+		std::string err;
+		assert(save_install_manifest(hip_paths.manifest_path, m, &err) == 0);
+		auto empty_src = run_doctor_checks(hip_paths, "/tmp/cinderd.sock", hip_probes);
+		assert(empty_src[4].fix.find("--source /path/to/cinder") != std::string::npos);
+
+		m.source_root = "/opt/repo/cinder";
+		assert(save_install_manifest(hip_paths.manifest_path, m, &err) == 0);
+		auto with_src = run_doctor_checks(hip_paths, "/tmp/cinderd.sock", hip_probes);
+		assert(with_src[4].fix.find("cinder runtime install hip") != std::string::npos);
+		assert(with_src[4].fix.find("--source") == std::string::npos);
+		assert(with_src[4].fix.find("make hip") == std::string::npos);
+
+		auto tree_hip = run_doctor_checks(intree, "/tmp/cinderd.sock", hip_probes);
+		assert(tree_hip[4].fix.find("make hip engine-hsaco") != std::string::npos);
+		rm_rf(tmp);
+	}
+
+	std::printf("  [PASS] doctor TINYGPU override, generic AMD PCIe & layout-aware hints\n");
+}
+
+void test_stable_service_paths()
+{
+	const std::string tmp = make_temp_dir("stable");
+	for (const char *d : {"/Cellar", "/Cellar/cinder", "/Cellar/cinder/0.5.0", "/Cellar/cinder/0.5.0/bin",
+			      "/Cellar/cinder/0.5.0/libexec", "/Cellar/cinder/0.5.0/libexec/cinder",
+			      "/Cellar/cinder/0.5.0/share", "/Cellar/cinder/0.5.0/share/cinder", "/opt"})
+		assert(::mkdir((tmp + d).c_str(), 0755) == 0);
+	assert(::symlink("../Cellar/cinder/0.5.0", (tmp + "/opt/cinder").c_str()) == 0);
+
+	InstallPaths inst = resolve_install_paths_from_exe(tmp + "/Cellar/cinder/0.5.0/bin/cinder");
+	assert(inst.mode == LayoutMode::Installed);
+	assert(inst.root == tmp + "/Cellar/cinder/0.5.0");
+
+	InstallPaths stable = resolve_stable_service_paths(inst);
+	assert(stable.mode == LayoutMode::Installed);
+	assert(stable.root == tmp + "/opt/cinder");
+	assert(stable.exe_path == tmp + "/opt/cinder/bin/cinder");
+	assert(stable.bin_dir == tmp + "/opt/cinder/bin");
+	assert(stable.libexec_dir == tmp + "/opt/cinder/libexec/cinder");
+	assert(stable.lib_dir == tmp + "/opt/cinder/lib");
+	assert(stable.share_dir == tmp + "/opt/cinder/share/cinder");
+	assert(stable.manifest_path == tmp + "/opt/cinder/share/cinder/install.json");
+	assert(stable.vulkan_icd == tmp + "/opt/cinder/share/vulkan/icd.d/radeon_icd.json");
+
+	/* In-tree and non-Cellar layouts are returned unchanged. */
+	InstallPaths tree = resolve_install_paths_from_exe("/opt/repo/cinder/build/cinder");
+	assert(resolve_stable_service_paths(tree).root == tree.root);
+	InstallPaths plain = resolve_install_paths_from_exe(tmp + "/bin/cinder");
+	assert(resolve_stable_service_paths(plain).root == plain.root);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] stable Homebrew opt/ service path resolution\n");
+}
+
+void test_hipcc_homebrew_prefix_and_path_lookup()
+{
+	InstallPaths paths;
+	paths.mode         = LayoutMode::Installed;
+	paths.rocm_sysroot = "/opt/cinder/share/cinder/rocm-sysroot/opt/rocm-7.0.0";
+	auto no_file = [](const std::string &) { return false; };
+
+	::unsetenv("CINDER_CLANG");
+	::unsetenv("CINDER_LLD_BIN");
+	::unsetenv("CINDER_ROCM_PATH");
+	::unsetenv("CINDER_DEVICE_LIB");
+
+	const char *old_brew = std::getenv("HOMEBREW_PREFIX");
+	const std::string saved_brew = old_brew ? old_brew : "";
+	const char *old_path = std::getenv("PATH");
+	const std::string saved_path = old_path ? old_path : "";
+
+	std::string err;
+
+	/* HOMEBREW_PREFIX wins over hardcoded prefixes and PATH. */
+	::setenv("HOMEBREW_PREFIX", "/custom/brew", 1);
+	::setenv("PATH", "/some/bin:/usr/bin", 1);
+	{
+		auto exec = [](const std::string &p) {
+			return p == "/custom/brew/opt/llvm@22/bin/clang++" ||
+			       p == "/custom/brew/opt/lld@22/bin/ld.lld" ||
+			       p == "/opt/homebrew/opt/llvm@22/bin/clang++" ||
+			       p == "/opt/homebrew/opt/lld@22/bin/ld.lld" ||
+			       p == "/some/bin/clang++" || p == "/some/bin/ld.lld";
+		};
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.clang_path == "/custom/brew/opt/llvm@22/bin/clang++");
+		assert(plan.lld_bin_dir == "/custom/brew/opt/lld@22/bin");
+	}
+	/* Unversioned HOMEBREW_PREFIX llvm / lld formulae are found too. */
+	{
+		auto exec = [](const std::string &p) {
+			return p == "/custom/brew/opt/llvm/bin/clang++" || p == "/custom/brew/opt/lld/bin/ld.lld";
+		};
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.clang_path == "/custom/brew/opt/llvm/bin/clang++");
+		assert(plan.lld_bin_dir == "/custom/brew/opt/lld/bin");
+	}
+
+	/* PATH fallback; Apple's /usr/bin/clang++ is skipped, lld found on PATH. */
+	::unsetenv("HOMEBREW_PREFIX");
+	::setenv("PATH", "/usr/bin:/CommandLineTools/usr/bin:relative/bin::/toolchain/bin", 1);
+	{
+		auto exec = [](const std::string &p) {
+			return p == "/usr/bin/clang++" || p == "/toolchain/bin/clang++" || p == "/toolchain/bin/ld.lld";
+		};
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.clang_path == "/toolchain/bin/clang++");
+		assert(plan.lld_bin_dir == "/toolchain/bin");
+	}
+	/* Only Apple's clang++ available: not usable. */
+	{
+		auto exec = [](const std::string &p) { return p == "/usr/bin/clang++"; };
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == -ENOENT);
+		assert(err.find("PATH") != std::string::npos);
+	}
+	/* Clang found but no lld anywhere: plan still succeeds with empty lld dir. */
+	{
+		auto exec = [](const std::string &p) { return p == "/toolchain/bin/clang++"; };
+		HipccPlan plan;
+		assert(build_hipcc_plan(paths, {"--genco"}, plan, err, exec, no_file) == 0);
+		assert(plan.lld_bin_dir.empty());
+	}
+
+	if (old_brew)
+		::setenv("HOMEBREW_PREFIX", saved_brew.c_str(), 1);
+	if (old_path)
+		::setenv("PATH", saved_path.c_str(), 1);
+	std::printf("  [PASS] cinder hipcc HOMEBREW_PREFIX & PATH toolchain lookup\n");
+}
+
 } /* namespace */
 
 int main()
@@ -381,6 +685,9 @@ int main()
 	test_daemon_check_modes();
 	test_doctor_all_pass_and_failures();
 	test_hipcc_plan();
+	test_doctor_portability_and_layout_hints();
+	test_stable_service_paths();
+	test_hipcc_homebrew_prefix_and_path_lookup();
 	std::printf("=== ALL test_cinder_cli PASSED ===\n");
 	return 0;
 }

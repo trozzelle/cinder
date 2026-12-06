@@ -13,6 +13,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
@@ -72,7 +73,8 @@ typedef struct __attribute__((packed)) {
 #define CINDER_PAGE_SIZE      CINDER_SLAB_PAGE_SIZE
 #define CINDER_MAX_VMAPS      1024
 #define CINDER_BAR0_SYNTH_VA  0x0000600000000000ULL
-#define TINYGPU_BIN_PATH      "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"
+#define TINYGPU_DEFAULT_BIN   "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU"
+#define TINYGPU_BIN_SUFFIX    "/Contents/MacOS/TinyGPU"
 
 /* Symbols provided by libmacamgdu-cinder.a */
 extern int  rt_mmio_slot_info(uint32_t token, uint8_t *mem_index, uint64_t *size);
@@ -897,22 +899,53 @@ void cinder_bridge_stop_irq_poller(void)
 /* Spawn / Connect to Apple-signed TinyGPU.app server                        */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Resolve the TinyGPU server executable. CINDER_TINYGPU_APP may name the
+ * TinyGPU.app bundle (or the executable itself); trailing slashes are ignored.
+ * Falls back to the stock /Applications location.
+ */
+static const char *tinygpu_bin_path(char *buf, size_t cap)
+{
+	const char *env = getenv("CINDER_TINYGPU_APP");
+	if (!env || !env[0])
+		return TINYGPU_DEFAULT_BIN;
+
+	size_t len = strlen(env);
+	while (len > 1 && env[len - 1] == '/')
+		len--;
+
+	const size_t suffix_len = sizeof(TINYGPU_BIN_SUFFIX) - 1;
+	const char *suffix = (len >= suffix_len) ? env + len - suffix_len : NULL;
+	int n;
+	if (suffix && memcmp(suffix, TINYGPU_BIN_SUFFIX, suffix_len) == 0)
+		n = snprintf(buf, cap, "%.*s", (int)len, env);
+	else
+		n = snprintf(buf, cap, "%.*s%s", (int)len, env, TINYGPU_BIN_SUFFIX);
+	if (n < 0 || (size_t)n >= cap) {
+		fprintf(stderr, "[cinder] CINDER_TINYGPU_APP too long; using %s\n", TINYGPU_DEFAULT_BIN);
+		return TINYGPU_DEFAULT_BIN;
+	}
+	return buf;
+}
+
 static int spawn_and_connect_tinygpu(void)
 {
 	snprintf(g_sock_path, sizeof(g_sock_path), "/tmp/cinder-tinygpu-%d.sock", (int)getpid());
 	unlink(g_sock_path);
 	atomic_store_explicit(&g_sock_path_ready, true, memory_order_release);
 
-	char *argv[] = { (char *)TINYGPU_BIN_PATH, (char *)"server", g_sock_path, NULL };
+	char bin_buf[PATH_MAX];
+	const char *bin_path = tinygpu_bin_path(bin_buf, sizeof(bin_buf));
+	char *argv[] = { (char *)bin_path, (char *)"server", g_sock_path, NULL };
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
 	posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
 	pid_t child_pid = -1;
-	int rc = posix_spawn(&child_pid, TINYGPU_BIN_PATH, &fa, NULL, argv, environ);
+	int rc = posix_spawn(&child_pid, bin_path, &fa, NULL, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	if (rc != 0) {
-		fprintf(stderr, "[cinder] posix_spawn(%s) failed: %s\n", TINYGPU_BIN_PATH, strerror(rc));
+		fprintf(stderr, "[cinder] posix_spawn(%s) failed: %s\n", bin_path, strerror(rc));
 		return -1;
 	}
 	atomic_store_explicit(&g_server_pid, child_pid, memory_order_release);

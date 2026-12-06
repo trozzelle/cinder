@@ -1,18 +1,18 @@
 /*
  * Cinder Stage 2a: test_cinder_metal_dual.c
  *
- * Live M5 Ultra (Metal 4) + AMD Radeon AI PRO R9700 (gfx1201) zero-copy
+ * Live Apple Silicon (Metal 4) + AMD Radeon AI PRO R9700 (gfx1201) zero-copy
  * dual-GPU verification and Stage 2b proxy benchmarks over cinderd (SIP ON):
  *   - Gate 0: prove newBufferWithBytesNoCopy: succeeds (is_zero_copy == true)
  *     on 16 KiB-aligned Cinder DART slabs from BOTH HIP 7 (hipHostMallocMapped)
  *     and HSA (hsa_amd_memory_pool_allocate).
  *   - Bit-exact cross-GPU sweep (16 KiB, 256 KiB, 4 MiB, 16 MiB):
- *     M5 Ultra Metal shader -> R9700 gfx1201 shader -> M5 Ultra Metal shader
+ *     Apple Silicon Metal shader -> R9700 gfx1201 shader -> Apple Silicon Metal shader
  *     with zero CPU memcpy and zero hipMemcpy.
  *   - Proxy A (Drafter/Target Ping-Pong): round-trip Metal <-> R9700 latency
  *     (min / median / p95 us) on 16 KiB and 64 KiB packets (zero-copy vs --staged).
  *   - Proxy B (Layer/MoE Overlapped Ring): 4-slot cinder_metal_ring overlapping
- *     M5 Ultra Metal producer with R9700 async hipStreamNonBlocking consumer
+ *     Apple Silicon Metal producer with R9700 async hipStreamNonBlocking consumer
  *     across 1 MiB, 4 MiB, and 8 MiB tiles (serialized vs overlapped GB/s).
  */
 
@@ -507,7 +507,7 @@ static int run_hip_suite(cinder_metal_ctx_t *mctx,
 		}
 		double ser_s = (now_us() - ts0) * 1e-6;
 
-		/* 3b: Overlapped 4-slot ring (M5 Ultra producer thread || R9700 consumer thread) */
+		/* 3b: Overlapped 4-slot ring (Apple Silicon producer thread || R9700 consumer thread) */
 		struct proxy_b_consumer_ctx cctx = {
 			.hip            = &hip,
 			.fn             = fn,

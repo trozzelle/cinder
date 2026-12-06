@@ -7,7 +7,9 @@
 #include "json.h"
 
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <iomanip>
@@ -127,6 +129,44 @@ std::string trim_single_line(const std::string &s)
 	return out;
 }
 
+constexpr const char *kTinyGpuBinSuffix = "/Contents/MacOS/TinyGPU";
+constexpr const char *kTinyGpuReleasesHint =
+	"unmodified Apple-signed TinyGPU.app from https://github.com/tinygrad/tinygpu_releases";
+
+/* TinyGPU.app bundle path: CINDER_TINYGPU_APP (bundle or its executable) or /Applications/TinyGPU.app. */
+std::string tinygpu_app_path()
+{
+	const char *env = std::getenv("CINDER_TINYGPU_APP");
+	if (!env || env[0] == '\0')
+		return "/Applications/TinyGPU.app";
+	std::string app = env;
+	while (app.size() > 1u && app.back() == '/')
+		app.pop_back();
+	const std::string suffix = kTinyGpuBinSuffix;
+	if (app.size() > suffix.size() && app.compare(app.size() - suffix.size(), suffix.size(), suffix) == 0)
+		app.resize(app.size() - suffix.size());
+	return app;
+}
+
+/* PCI device id following the first "pci1002," token, or 0 if none. */
+bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
+{
+	size_t pos = 0u;
+	while ((pos = ioreg_out.find("1002,", pos)) != std::string::npos) {
+		pos += 5u;
+		size_t n = 0u;
+		while (pos + n < ioreg_out.size() && n < 4u && std::isxdigit(static_cast<unsigned char>(ioreg_out[pos + n])))
+			++n;
+		if (n == 4u) {
+			dev_hex = ioreg_out.substr(pos, 4u);
+			for (auto &ch : dev_hex)
+				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			return true;
+		}
+	}
+	return false;
+}
+
 } /* namespace */
 
 DoctorProbes make_default_doctor_probes()
@@ -174,23 +214,28 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 	{
 		DoctorCheck c;
 		c.name = "tinygpu_app";
-		const std::string app_bin = "/Applications/TinyGPU.app/Contents/MacOS/TinyGPU";
+		const std::string app_dir = tinygpu_app_path();
+		const std::string app_bin = app_dir + kTinyGpuBinSuffix;
+		const bool installed_layout = (paths.mode == LayoutMode::Installed);
 		const bool exists = probes.file_exists && probes.file_exists(app_bin);
 		if (!exists) {
 			c.status = CheckStatus::Fail;
-			c.detail = "/Applications/TinyGPU.app is not installed";
-			c.fix    = "Run ./install.sh to install stock Apple-signed TinyGPU.app";
+			c.detail = app_dir + " is not installed";
+			c.fix    = installed_layout
+					   ? std::string("Install the ") + kTinyGpuReleasesHint +
+						     " (or set CINDER_TINYGPU_APP to its location)"
+					   : "Run ./install.sh to install stock Apple-signed TinyGPU.app";
 		} else {
 			std::string verify_out;
 			int verify_rc = probes.run_cmd
 						? probes.run_cmd({"/usr/bin/codesign", "--verify", "--deep", "--strict",
-								  "/Applications/TinyGPU.app"},
+								  app_dir},
 								 verify_out)
 						: -1;
 			std::string sig_out;
 			int sig_rc = probes.run_cmd
 					     ? probes.run_cmd({"/usr/bin/codesign", "-dv", "--verbose=2",
-							       "/Applications/TinyGPU.app"},
+							       app_dir},
 							      sig_out)
 					     : -1;
 			const bool team_ok =
@@ -216,11 +261,13 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 			if (!team_ok) {
 				c.status = CheckStatus::Warn;
 				c.detail = "TinyGPU.app present, could not verify Apple TeamIdentifier=9YG3G8543N";
-				c.fix    = "Reinstall unmodified stock TinyGPU.app via ./install.sh";
+				c.fix    = installed_layout
+						   ? std::string("Reinstall the ") + kTinyGpuReleasesHint
+						   : "Reinstall unmodified stock TinyGPU.app via ./install.sh";
 			} else if (!dext_active) {
 				c.status = CheckStatus::Warn;
 				c.detail = "TinyGPU.app signed (9YG3G8543N), DriverKit extension not activated";
-				c.fix    = "Run '/Applications/TinyGPU.app/Contents/MacOS/TinyGPU install' and enable it in System Settings > General > Login Items & Extensions > Driver Extensions";
+				c.fix    = "Run '" + app_bin + " install' and enable it in System Settings > General > Login Items & Extensions > Driver Extensions";
 			} else {
 				c.status = CheckStatus::Pass;
 				c.detail = "TinyGPU.app verified (9YG3G8543N), org.tinygrad.tinygpu.driver2 activated enabled";
@@ -237,12 +284,16 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 		int pci_rc = probes.run_cmd
 				     ? probes.run_cmd({"/usr/sbin/ioreg", "-r", "-c", "IOPCIDevice", "-l"}, pci_out)
 				     : -1;
-		const bool has_r9700 = (pci_rc == 0 &&
-					(pci_out.find("pci1002,7551") != std::string::npos ||
-					 pci_out.find("1002,7551") != std::string::npos));
-		if (has_r9700) {
+		std::string amd_dev;
+		const bool has_amd = (pci_rc == 0 && find_amd_pci_device(pci_out, amd_dev));
+		if (has_amd) {
 			c.status = CheckStatus::Pass;
-			c.detail = "AMD Radeon AI PRO R9700 (1002:7551 / gfx1201) detected on PCIe/TB5";
+			if (amd_dev == "7551")
+				c.detail = "AMD Radeon AI PRO R9700 (1002:7551 / gfx1201) detected on PCIe/TB5";
+			else if (amd_dev == "7550")
+				c.detail = "AMD Radeon RX 9070 (1002:7550 / gfx1201) detected on PCIe/TB5";
+			else
+				c.detail = "AMD GPU (1002:" + amd_dev + ") detected on PCIe/TB5";
 		} else {
 			std::string usb_out;
 			int usb_rc = probes.run_cmd
@@ -253,10 +304,10 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 						    usb_out.find("7406") != std::string::npos);
 			c.status = CheckStatus::Warn;
 			if (has_anx_latch) {
-				c.detail = "R9700 not visible on PCIe; ANX7415 USB Billboard (1f29:7406) detected";
+				c.detail = "AMD GPU not visible on PCIe; ANX7415 USB Billboard (1f29:7406) detected";
 				c.fix    = "Unplug and replug the dock end of the Thunderbolt 5 cable (or power cycle dock with TB5 cable unplugged)";
 			} else {
-				c.detail = "AMD R9700 (1002:7551) not detected (Metal/CPU-only modes remain available)";
+				c.detail = "No AMD GPU (e.g. R9700 1002:7551, RX 9070 1002:7550) detected on PCIe (Metal/CPU-only modes remain available)";
 				c.fix    = "Connect Thunderbolt 5 eGPU dock and confirm power";
 			}
 		}
@@ -330,12 +381,24 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 				oss << missing[i];
 			}
 			c.detail = oss.str();
-			c.fix    = "Run ./install.sh (or 'make all' in a source checkout)";
+			c.fix    = (paths.mode == LayoutMode::Installed)
+					   ? "Reinstall Cinder (reinstall the package or re-extract the release archive)"
+					   : "Run ./install.sh (or 'make all' in a source checkout)";
 		} else if (!has_hip || !has_hsaco) {
 			c.status = CheckStatus::Warn;
 			c.detail = "Core Metal/CPU binaries ready under " + paths.root +
 				   " (R9700 HIP runtime/HSACO not installed)";
-			c.fix    = "Run 'cinder runtime install hip' (or 'make hip engine-hsaco') to enable R9700 HIP acceleration";
+			if (paths.mode == LayoutMode::Installed) {
+				InstallManifest manifest;
+				const bool has_source = (load_install_manifest(paths.manifest_path, manifest) == 0 &&
+							 !manifest.source_root.empty());
+				c.fix = has_source
+						? "Run 'cinder runtime install hip' to enable R9700 HIP acceleration"
+						: "Install a HIP-enabled Cinder release, or run 'cinder runtime install hip "
+						  "--source /path/to/cinder' from a Cinder source checkout";
+			} else {
+				c.fix = "Run 'cinder runtime install hip' (or 'make hip engine-hsaco') to enable R9700 HIP acceleration";
+			}
 		} else {
 			c.status = CheckStatus::Pass;
 			c.detail = std::string(paths.mode == LayoutMode::Installed ? "Installed prefix " : "In-tree build ") +

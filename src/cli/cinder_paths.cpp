@@ -149,6 +149,68 @@ InstallPaths resolve_install_paths_from_exe(const std::string &canonical_exe_pat
 	return p;
 }
 
+InstallPaths resolve_stable_service_paths(const InstallPaths &paths)
+{
+	if (paths.mode != LayoutMode::Installed)
+		return paths;
+
+	std::string root = paths.root;
+	while (root.size() > 1u && root.back() == '/')
+		root.pop_back();
+
+	static const std::string kCellar = "/Cellar/";
+	const size_t cellar_pos = root.find(kCellar);
+	if (cellar_pos == std::string::npos || cellar_pos == 0u)
+		return paths;
+
+	const std::string prefix = root.substr(0u, cellar_pos);
+	const std::string rest   = root.substr(cellar_pos + kCellar.size());
+
+	/* <formula>/<version>[/libexec] */
+	std::vector<std::string> parts;
+	size_t pos = 0u;
+	while (pos <= rest.size()) {
+		size_t next = rest.find('/', pos);
+		std::string part = (next == std::string::npos) ? rest.substr(pos) : rest.substr(pos, next - pos);
+		if (part.empty())
+			return paths;
+		parts.push_back(std::move(part));
+		if (next == std::string::npos)
+			break;
+		pos = next + 1u;
+	}
+	if (parts.size() < 2u || parts.size() > 3u || (parts.size() == 3u && parts[2] != "libexec"))
+		return paths;
+
+	std::string stable = prefix + "/opt/" + parts[0];
+	if (parts.size() == 3u)
+		stable += "/libexec";
+
+	char real_stable[PATH_MAX];
+	char real_root[PATH_MAX];
+	if (::realpath(stable.c_str(), real_stable) == nullptr || ::realpath(root.c_str(), real_root) == nullptr)
+		return paths;
+	if (std::strcmp(real_stable, real_root) != 0)
+		return paths;
+
+	auto rebase = [&](std::string &field) {
+		if (field.size() >= root.size() && field.compare(0u, root.size(), root) == 0 &&
+		    (field.size() == root.size() || field[root.size()] == '/'))
+			field = stable + field.substr(root.size());
+	};
+	InstallPaths out = paths;
+	rebase(out.exe_path);
+	rebase(out.bin_dir);
+	rebase(out.libexec_dir);
+	rebase(out.lib_dir);
+	rebase(out.share_dir);
+	rebase(out.vulkan_icd);
+	rebase(out.rocm_sysroot);
+	rebase(out.manifest_path);
+	out.root = stable;
+	return out;
+}
+
 InstallPaths resolve_current_install_paths()
 {
 	std::string exe_path;

@@ -282,7 +282,6 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 			return 1;
 		}
 		::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
-		::setenv("TENSORFOLD_HIP", hip.c_str(), 1);
 		::setenv("CINDER_ROCM_PATH", paths.rocm_sysroot.c_str(), 1);
 		const std::string hsaco = find_hsaco_file(paths);
 		if (!hsaco.empty())
