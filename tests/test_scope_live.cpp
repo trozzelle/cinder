@@ -43,7 +43,25 @@ static void test_formatters()
 	assert(s["type"].as_string() == "start");
 	assert(s["rid"].as_string() == "rid-1");
 	assert(s["model"].as_string() == "test-model");
+	assert(s.find("edit") == nullptr);
 
+	JsonValue se;
+	assert(json_parse(format_start_event("rid-2", "test-model", "rid-1", 4), se) == 0);
+	assert(se["type"].as_string() == "start");
+	assert(se["rid"].as_string() == "rid-2");
+	assert(se["edit"].is_object());
+	assert(se["edit"]["of"].as_string() == "rid-1");
+	assert(se["edit"]["at"].as_int() == 4);
+
+	JsonValue lk;
+	assert(json_parse(format_lookup_event("ask-7", 1u, 0.25, 0.5, 1.25, 4.5), lk) == 0);
+	assert(lk["type"].as_string() == "lookup");
+	assert(lk["ask"].as_string() == "ask-7");
+	assert(lk["reading"].as_int() == 1);
+	assert(lk["done"].as_double() > 0.24 && lk["done"].as_double() < 0.26);
+	assert(lk["next"].as_double() > 0.49 && lk["next"].as_double() < 0.51);
+	assert(lk["elapsed"].as_double() > 1.24 && lk["elapsed"].as_double() < 1.26);
+	assert(lk["expect"].as_double() > 4.49 && lk["expect"].as_double() < 4.51);
 	JsonValue p;
 	assert(json_parse(format_prefill_event("rid-1", 42u), p) == 0);
 	assert(p["type"].as_string() == "prefill");
@@ -180,7 +198,8 @@ static void test_hub_fanout_and_isolation()
 
 	std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-	hub.broadcast_start("c1", "r1", "m1");
+	hub.broadcast_start("c1", "r1", "m1", "r0", 2);
+	hub.broadcast_lookup("c1", "ask-1", 0u, 0.5, 1.0, 0.2, 0.4);
 	ScopeTokenEvent ev;
 	ev.index    = 0u;
 	ev.token_id = 1;
@@ -195,11 +214,15 @@ static void test_hub_fanout_and_isolation()
 	std::string out2 = read_nonblocking_until(fds2[1], "\"end\"");
 	if (out1.find("\"start\"") == std::string::npos) { std::fprintf(stderr, "out1(%zu)=[%s]\n", out1.size(), out1.c_str()); }
 	assert(out1.find("\"start\"") != std::string::npos);
+	assert(out1.find("\"edit\":{\"at\":2,\"of\":\"r0\"}") != std::string::npos);
+	assert(out1.find("\"type\":\"lookup\"") != std::string::npos);
+	assert(out1.find("\"ask\":\"ask-1\"") != std::string::npos);
 	assert(out1.find("\"token\"") != std::string::npos);
 	assert(out1.find("\"end\"") != std::string::npos);
 	assert(out2.find("\"end\"") != std::string::npos);
 	std::string out3 = read_nonblocking_until(fds_other[1], ": ping", 300);
 	assert(out3.find("\"start\"") == std::string::npos);
+	assert(out3.find("\"lookup\"") == std::string::npos);
 	hub.shutdown();
 	t1.join();
 	t2.join();

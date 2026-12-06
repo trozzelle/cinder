@@ -8,11 +8,14 @@
 
 #include "cli_options.h"
 #include "scheduler.h"
+#include "scope_steer.h"
+#include "scope_store.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -61,6 +64,10 @@ void print_usage(const char *prog)
 		"  --prefix-cache-slots <N>    Max prefix cache entries (0 disables, default: 0)\n"
 		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
 		"  --kv-type <type>            KV cache format for K and V: f16 | q8_0 | q4_0 (default: f16)\n"
+		"  --steer <spec>              Apply Cinder Scope activation steering spec (e.g. concept@0.4/24)\n"
+		"  --scope-dir <path>          Cinder Scope store directory for --steer (default: ~/.cache/cinder/scope)\n"
+		"  --scope-model <id>          Model/checkpoint id in ScopeStore for --steer (default: model filename)\n"
+		"  --disable-lookup            Disable PLE/Engram n-gram lookup layers during inference\n"
 		"  --kv-type-k <type>          Override K cache format: f16 | q8_0 | q4_0\n"
 		"  --kv-type-v <type>          Override V cache format: f16 | q8_0 | q4_0\n"
 		"  --kv-pool-tokens <N>        Paged KV pool capacity per backend in tokens (0 = auto)\n\n"
@@ -106,6 +113,10 @@ int main(int argc, char **argv)
 	std::string prompt = "Hello";
 	std::string system_prompt;
 	bool use_chat = true;
+	std::string steer_spec;
+	std::string scope_dir;
+	std::string scope_model;
+	bool        disable_lookup = false;
 
 	auto require_arg = [&](int &i, const char *flag) -> const char * {
 		if (i + 1 >= argc) {
@@ -165,6 +176,20 @@ int main(int argc, char **argv)
 			}
 		} else if (arg == "--dump-logits") {
 			opts.dump_logits = true;
+		} else if (arg == "--steer") {
+			const char *v = require_arg(i, "--steer");
+			if (!v) return 2;
+			steer_spec = v;
+		} else if (arg == "--scope-dir") {
+			const char *v = require_arg(i, "--scope-dir");
+			if (!v) return 2;
+			scope_dir = v;
+		} else if (arg == "--scope-model") {
+			const char *v = require_arg(i, "--scope-model");
+			if (!v) return 2;
+			scope_model = v;
+		} else if (arg == "--disable-lookup") {
+			disable_lookup = true;
 		} else {
 			std::fprintf(stderr, "Error: unknown argument '%s'\n", arg.c_str());
 			print_usage(argv[0]);
@@ -202,10 +227,57 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	GenerateRequest req;
+	req.prompt_ids = prompt_ids;
+	req.max_tokens = opts.max_tokens;
+	if (!steer_spec.empty() || disable_lookup) {
+		auto plan            = std::make_shared<scope::ScopePlan>();
+		plan->disable_lookup = disable_lookup;
+		if (!steer_spec.empty()) {
+			scope::ParsedSteerSpec parsed;
+			std::string            perr;
+			if (scope::parse_steer_header(steer_spec, parsed, &perr) != 0) {
+				std::fprintf(stderr, "Error: invalid --steer spec: %s\n", perr.c_str());
+				engine.shutdown();
+				return 2;
+			}
+			if (!parsed.clauses.empty()) {
+				scope::ScopeStore store;
+				const std::string sdir = scope_dir.empty() ? scope::default_scope_dir() : scope_dir;
+				std::string       serr;
+				if (store.open(sdir, &serr) != 0) {
+					std::fprintf(stderr, "Error: failed to open scope store '%s': %s\n",
+						     sdir.c_str(), serr.c_str());
+					engine.shutdown();
+					return 1;
+				}
+				const std::string smodel =
+					scope_model.empty()
+						? std::filesystem::path(opts.model_path).filename().string()
+						: scope_model;
+				const uint32_t n_depth = cfg.is_inkling2()
+								 ? cfg.inkling2.n_visits(cfg.n_layers)
+								 : cfg.n_layers;
+				if (scope::compile_steer_spec(store, smodel, n_depth, cfg.d_model,
+							      parsed, /*only_at_pos=*/-1,
+							      plan->steer_ops, &serr) != 0) {
+					std::fprintf(stderr, "Error: failed to compile --steer '%s': %s\n",
+						     steer_spec.c_str(), serr.c_str());
+					store.close();
+					engine.shutdown();
+					return 1;
+				}
+				store.close();
+			}
+		}
+		plan->steer_signature = scope::compute_steer_signature(plan->steer_ops, plan->disable_lookup);
+		req.scope_plan        = std::move(plan);
+	}
+
 	RunStats stats;
 	bool printed_any = false;
 	rc = engine.generate(
-		prompt_ids, opts.max_tokens, stats,
+		req, stats,
 		[&](int32_t token_id, const std::string &piece) {
 			(void)token_id;
 			if (!piece.empty()) {

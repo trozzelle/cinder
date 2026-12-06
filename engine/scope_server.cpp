@@ -9,6 +9,7 @@
 #include "json.h"
 #include "scheduler.h"
 #include "scope_store.h"
+#include "scope_steer.h"
 #include "tokenizer.h"
 
 #include <algorithm>
@@ -22,6 +23,8 @@
 #include <filesystem>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <cmath>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -288,11 +291,22 @@ ScopeRequestHeaders parse_scope_headers(const std::unordered_map<std::string, st
 	auto                it = headers.find("x-scope-trace");
 	if (it != headers.end()) {
 		std::string v = to_lower_ascii(it->second);
-		out.trace     = (v == "on" || v == "1" || v == "true");
+		if (!v.empty() && v != "off" && v != "0" && v != "false")
+			out.trace = true;
 	}
 	auto cit = headers.find("x-scope-trace-client");
 	if (cit != headers.end())
 		out.client_id = cit->second;
+	auto sit = headers.find("x-scope-steer");
+	if (sit != headers.end()) {
+		out.has_steer = true;
+		out.steer     = sit->second;
+	}
+	auto eit = headers.find("x-scope-edit");
+	if (eit != headers.end()) {
+		out.has_edit = true;
+		out.edit     = eit->second;
+	}
 	return out;
 }
 
@@ -391,21 +405,40 @@ ScopeServer::~ScopeServer()
 ScopeServer::BoundSnapshot ScopeServer::snapshot_bound() const
 {
 	std::lock_guard<std::mutex> lk(state_mu_);
-	BoundSnapshot snap;
-	snap.engine           = engine_;
-	snap.model_name       = model_name_;
-	snap.n_layers         = n_layers_;
-	snap.d_model          = d_model_;
-	snap.n_experts        = n_experts_;
-	snap.top_k            = top_k_;
-	snap.n_moe_layers     = n_moe_layers_;
-	snap.hc_mult          = hc_mult_;
-	snap.has_ple          = has_ple_;
-	snap.lens_steps       = lens_steps_;
-	snap.active_lens_step = active_lens_step_;
-	snap.active_lens_name = active_lens_name_;
-	snap.store            = store_;
-	return snap;
+	BoundSnapshot               b;
+	b.engine           = engine_;
+	b.model_name       = model_name_;
+	b.n_layers         = n_layers_;
+	b.d_model          = d_model_;
+	b.n_experts        = n_experts_;
+	b.top_k            = top_k_;
+	b.n_moe_layers     = n_moe_layers_;
+	b.hc_mult          = hc_mult_;
+	b.has_ple          = has_ple_;
+	b.ple_ngram_size   = ple_ngram_size_;
+	b.lens_steps       = lens_steps_;
+	b.active_lens_step = active_lens_step_;
+	b.active_lens_name = active_lens_name_;
+	b.store            = store_;
+	b.exclusive_runner = exclusive_runner_;
+	return b;
+}
+
+void ScopeServer::cancel_all_lookups()
+{
+	std::vector<std::shared_ptr<LookupRun>> runs;
+	{
+		std::lock_guard<std::mutex> lk(lookup_mu_);
+		runs.reserve(active_lookups_.size());
+		for (auto &[k, r] : active_lookups_) {
+			(void)k;
+			runs.push_back(r);
+		}
+	}
+	for (const auto &r : runs) {
+		r->cancel_flag.store(true, std::memory_order_relaxed);
+		r->cv.notify_all();
+	}
 }
 
 void ScopeServer::set_trace_cap_tokens(uint32_t cap)
@@ -416,7 +449,8 @@ void ScopeServer::set_trace_cap_tokens(uint32_t cap)
 int ScopeServer::bind_engine(DualGpuEngine     *engine,
                              const std::string &model_name,
                              const std::string &scope_dir,
-                             std::string       *err)
+                             std::string       *err,
+                             ExclusiveRunner    exclusive_runner)
 {
 	if (!engine) {
 		if (err)
@@ -434,6 +468,7 @@ int ScopeServer::bind_engine(DualGpuEngine     *engine,
 	const uint32_t     n_moe_layers = scope_moe_layer_count_cfg(cfg, n_layers);
 	const uint32_t     hc_mult      = std::max<uint32_t>(1u, cfg.hc_mult);
 	const bool         has_ple      = cfg.has_ple();
+	const uint32_t     ple_ngram_size = has_ple ? std::max<uint32_t>(1u, cfg.ple_ngram_size) : 0u;
 	std::vector<LensStepSpec> lens_steps = build_lens_steps(n_layers);
 
 	auto store = std::make_shared<ScopeStore>();
@@ -511,10 +546,12 @@ int ScopeServer::bind_engine(DualGpuEngine     *engine,
 		n_moe_layers_     = n_moe_layers;
 		hc_mult_          = hc_mult;
 		has_ple_          = has_ple;
+		ple_ngram_size_   = ple_ngram_size;
 		lens_steps_       = std::move(lens_steps);
 		active_lens_step_ = restored_step;
 		active_lens_name_ = std::move(restored_lens);
 		store_            = std::move(store);
+		exclusive_runner_ = std::move(exclusive_runner);
 	}
 
 	return open_rc;
@@ -522,6 +559,7 @@ int ScopeServer::bind_engine(DualGpuEngine     *engine,
 
 void ScopeServer::unbind_and_flush()
 {
+	cancel_all_lookups();
 	DualGpuEngine              *old_engine = nullptr;
 	std::shared_ptr<ScopeStore> old_store;
 	{
@@ -537,6 +575,8 @@ void ScopeServer::unbind_and_flush()
 		n_moe_layers_     = 0u;
 		hc_mult_          = 1u;
 		has_ple_          = false;
+		ple_ngram_size_   = 0u;
+		exclusive_runner_ = nullptr;
 		lens_steps_.clear();
 		active_lens_step_ = 0;
 		active_lens_name_ = "logit";
@@ -643,11 +683,22 @@ void ScopeServer::handle_http(int                        fd,
 			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
 			return;
 		}
+		const BoundSnapshot b = snapshot_bound();
+		std::shared_ptr<const LoadedJlens> active_jl;
+		if (b.engine)
+			active_jl = b.engine->active_jlens();
+		const bool can_edit_at = (active_jl && active_jl->loaded() && active_jl->has_edit_band);
+
 		JsonValue root  = JsonValue::make_object();
 		root["engine"]  = JsonValue(std::string("cinder"));
 		root["version"] = JsonValue(snap.version);
-		root["caps"]    = JsonValue::make_array();
-		root["active"]  = JsonValue(static_cast<int64_t>(snap.active_requests));
+		JsonValue caps  = JsonValue::make_array();
+		if (b.has_ple)
+			caps.push_back(JsonValue(std::string("lookup")));
+		if (can_edit_at)
+			caps.push_back(JsonValue(std::string("edit_at")));
+		root["caps"]   = std::move(caps);
+		root["active"] = JsonValue(static_cast<int64_t>(snap.active_requests));
 		JsonValue models = JsonValue::make_array();
 		JsonValue chat   = JsonValue::make_object();
 		if (!snap.model_name.empty()) {
@@ -659,7 +710,7 @@ void ScopeServer::handle_http(int                        fd,
 			c["reasoning"]       = JsonValue(snap.reasoning);
 			c["thinking_format"] = snap.thinking_format.empty() ? JsonValue(nullptr) : JsonValue(snap.thinking_format);
 			c["tested"]          = JsonValue(true);
-			c["edit"]            = JsonValue(false);
+			c["edit"]            = JsonValue(can_edit_at);
 			chat[snap.model_name] = std::move(c);
 		}
 		root["models"] = std::move(models);
@@ -1499,13 +1550,675 @@ void ScopeServer::handle_http(int                        fd,
 		return;
 	}
 
+	if (path == "/scope/api/concepts") {
+		if (method != "GET") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		const auto        params    = parse_query_params(query);
+		const std::string req_model = params.count("model") ? params.at("model") : "";
+		std::string       target_model;
+		ScopeModelRecord  mrec;
+		if (!resolve_model(req_model, target_model, mrec))
+			return;
+
+		bool missing_norms = false;
+		auto summaries     = bound.store->list_concepts(target_model, &missing_norms);
+		JsonValue arr      = JsonValue::make_array();
+		for (const auto &s : summaries) {
+			JsonValue item       = JsonValue::make_object();
+			item["name"]         = JsonValue(s.name);
+			item["title"]        = JsonValue(s.title);
+			item["description"]  = JsonValue(s.description);
+			item["model"]        = JsonValue(s.model);
+			item["reader"]       = JsonValue(nullptr);
+			item["generation"]   = JsonValue(nullptr);
+			item["steer"]        = JsonValue(nullptr);
+			item["calibration"]  = JsonValue(nullptr);
+			item["texts"]        = s.texts.empty() ? JsonValue(nullptr) : JsonValue(s.texts);
+			if (!s.error.empty())
+				item["error"] = JsonValue(s.error);
+
+			if (!s.profile_json.empty()) {
+				JsonValue pj;
+				if (json_parse(s.profile_json, pj) == 0 && pj.is_object()) {
+					for (const char *k : {"reader", "generation", "steer", "calibration"}) {
+						if (const JsonValue *v = pj.find(k))
+							item[k] = *v;
+					}
+				}
+			}
+			if (!s.calibration_json.empty()) {
+				JsonValue cj;
+				if (json_parse(s.calibration_json, cj) == 0 && cj.is_object())
+					item["calibration"] = std::move(cj);
+			}
+			arr.push_back(std::move(item));
+		}
+
+		JsonValue root        = JsonValue::make_object();
+		root["model"]         = JsonValue(target_model);
+		root["steer_enabled"] = JsonValue(mrec.steer_enabled);
+		root["norms_note"]    = missing_norms
+					        ? JsonValue(std::string("some concepts lack layer_norms; doses use raw vector scale"))
+					        : JsonValue(nullptr);
+		root["concepts"]      = std::move(arr);
+		root["library"]       = JsonValue::make_array();
+		send_json_response(fd, 200, "OK", json_stringify(root));
+		return;
+	}
+
+	if (path == "/scope/api/steering") {
+		if (method != "GET") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		const auto        params    = parse_query_params(query);
+		const std::string req_model = params.count("model") ? params.at("model")
+								    : (params.count("served") ? params.at("served") : "");
+		std::string       target_model;
+		ScopeModelRecord  mrec;
+		if (!resolve_model(req_model, target_model, mrec))
+			return;
+
+		const std::string canon     = bound.store->resolve_canonical_checkpoint(target_model);
+		auto              summaries = bound.store->list_concepts(target_model);
+		JsonValue         arr       = JsonValue::make_array();
+		for (const auto &s : summaries) {
+			JsonValue item      = JsonValue::make_object();
+			item["name"]        = JsonValue(s.name);
+			item["title"]       = JsonValue(s.title);
+			item["description"] = JsonValue(s.description);
+			if (!s.error.empty())
+				item["error"] = JsonValue(s.error);
+
+			int64_t reader_layer = -1;
+			if (!s.profile_json.empty()) {
+				JsonValue pj;
+				if (json_parse(s.profile_json, pj) == 0 && pj.is_object()) {
+					if (const JsonValue *r = pj.find("reader"); r && r->is_object()) {
+						const JsonValue *l = r->find("layer");
+						if (!l || !l->is_number())
+							l = r->find("best_layer");
+						if (l && l->is_number())
+							reader_layer = l->as_int();
+					}
+				}
+			}
+
+			bool      chat_stale = false;
+			JsonValue cal_obj;
+			bool      has_cal = false;
+			if (!s.calibration_json.empty() && json_parse(s.calibration_json, cal_obj) == 0 && cal_obj.is_object())
+				has_cal = true;
+			if (has_cal) {
+				if (const JsonValue *l = cal_obj.find("layer");
+				    l && l->is_number() && reader_layer >= 0 && l->as_int() != reader_layer)
+					chat_stale = true;
+				JsonValue chat = JsonValue::make_object();
+				if (const JsonValue *v = cal_obj.find("layer"))
+					chat["layer"] = *v;
+				if (const JsonValue *v = cal_obj.find("turns"))
+					chat["turns"] = *v;
+				if (const JsonValue *v = cal_obj.find("default_dose"))
+					chat["default_dose"] = *v;
+				else if (const JsonValue *v = cal_obj.find("dose"))
+					chat["default_dose"] = *v;
+				if (const JsonValue *v = cal_obj.find("good"))
+					chat["good"] = *v;
+				if (const JsonValue *v = cal_obj.find("plain"))
+					chat["plain"] = *v;
+				if (const JsonValue *v = cal_obj.find("strengths"))
+					chat["strengths"] = *v;
+				item["chat"] = std::move(chat);
+			}
+			item["chat_stale"] = JsonValue(chat_stale);
+			arr.push_back(std::move(item));
+		}
+
+		JsonValue root     = JsonValue::make_object();
+		root["checkpoint"] = JsonValue(canon);
+		root["concepts"]   = std::move(arr);
+		send_json_response(fd, 200, "OK", json_stringify(root));
+		return;
+	}
+
+	if (path.rfind("/scope/api/steering/", 0u) == 0u &&
+	    path.size() > std::strlen("/scope/api/steering/") + std::strlen("/chats") &&
+	    path.compare(path.size() - 6u, 6u, "/chats") == 0) {
+		if (method != "GET") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		const std::string raw_name =
+		    path.substr(std::strlen("/scope/api/steering/"),
+				path.size() - std::strlen("/scope/api/steering/") - 6u);
+		const std::string cname = url_decode(raw_name, false);
+		if (!is_valid_steer_name(cname)) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid concept name"));
+			return;
+		}
+		const auto        params    = parse_query_params(query);
+		const std::string req_model = params.count("model") ? params.at("model") : "";
+		std::string       target_model;
+		ScopeModelRecord  mrec;
+		if (!resolve_model(req_model, target_model, mrec))
+			return;
+
+		std::string chats_json;
+		std::string cerr;
+		int         rc = bound.store->get_concept_chats_json(target_model, cname, chats_json, &cerr);
+		if (rc != 0) {
+			send_json_response(fd, 404, "Not Found", make_detail_json(cerr.empty() ? "chats not found" : cerr));
+			return;
+		}
+		JsonValue parsed;
+		if (json_parse(chats_json, parsed) != 0 || !parsed.is_object()) {
+			send_json_response(fd, 500, "Internal Server Error", make_detail_json("corrupt chats.json"));
+			return;
+		}
+		if (params.count("dose")) {
+			if (const JsonValue *by_dose = parsed.find("by_dose"); by_dose && by_dose->is_object()) {
+				if (const JsonValue *entry = by_dose->find(params.at("dose")); entry && entry->is_object()) {
+					send_json_response(fd, 200, "OK", json_stringify(*entry));
+					return;
+				}
+			}
+		}
+		send_json_response(fd, 200, "OK", json_stringify(parsed));
+		return;
+	}
+
+	if (path == "/scope/api/steer") {
+		if (method != "POST") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		JsonValue   jbody;
+		std::string jerr;
+		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			return;
+		}
+		const JsonValue *en = jbody.find("enabled");
+		if (!en || !en->is_bool()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("boolean 'enabled' field is required"));
+			return;
+		}
+		const JsonValue  *mj        = jbody.find("model");
+		const std::string req_model = (mj && mj->is_string()) ? mj->as_string() : "";
+		const bool        enabled   = en->as_bool();
+
+		std::lock_guard<std::mutex> op_lk(config_op_mu_);
+		bound = snapshot_bound();
+		std::string      target_model;
+		ScopeModelRecord mrec;
+		if (!resolve_model(req_model, target_model, mrec))
+			return;
+		if (bound.store->set_steer_enabled(target_model, enabled) != 0) {
+			send_json_response(fd, 500, "Internal Server Error", make_detail_json("failed to persist steer_enabled"));
+			return;
+		}
+		JsonValue root        = JsonValue::make_object();
+		root["model"]         = JsonValue(target_model);
+		root["steer_enabled"] = JsonValue(enabled);
+		send_json_response(fd, 200, "OK", json_stringify(root));
+		return;
+	}
+
+	if (path == "/scope/api/steer/words") {
+		if (method != "POST") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		JsonValue   jbody;
+		std::string jerr;
+		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			return;
+		}
+		const JsonValue *name_v  = jbody.find("name");
+		const JsonValue *words_v = jbody.find("words");
+		const JsonValue *ids_v   = jbody.find("ids");
+		const JsonValue *model_v = jbody.find("model");
+		if (!name_v || !name_v->is_string() || !is_valid_steer_name(name_v->as_string())) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("valid 'name' is required"));
+			return;
+		}
+		if (!words_v || !words_v->is_array()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("non-empty 'words' string array is required"));
+			return;
+		}
+		const auto &words_arr = words_v->as_array();
+		if (words_arr.empty() || !words_arr[0].is_string()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("non-empty 'words' string array is required"));
+			return;
+		}
+		const std::string wname     = name_v->as_string();
+		const std::string word_text = words_arr[0].as_string();
+		const std::string req_model = (model_v && model_v->is_string()) ? model_v->as_string() : "";
+
+		std::lock_guard<std::mutex> op_lk(config_op_mu_);
+		bound = snapshot_bound();
+		std::string      target_model;
+		ScopeModelRecord mrec;
+		if (!resolve_model(req_model, target_model, mrec))
+			return;
+		if (!bound.engine || target_model != bound.model_name) {
+			send_json_response(fd, 503, "Service Unavailable",
+					   make_detail_json("word vector synthesis requires the active served model"));
+			return;
+		}
+		std::shared_ptr<const LoadedJlens> jlens = bound.engine->active_jlens();
+		if (!jlens || !jlens->loaded() || !jlens->has_edit_band) {
+			send_json_response(fd, 400, "Bad Request",
+					   make_detail_json("an active J-lens with an edit band is required for word edits"));
+			return;
+		}
+
+		const uint32_t           vocab_size = bound.engine->config().vocab_size;
+		int32_t                  tok_id     = -1;
+		std::vector<std::string> cut_words;
+		if (ids_v && ids_v->is_array() && !ids_v->as_array().empty()) {
+			const auto &ids_arr = ids_v->as_array();
+			if (!ids_arr[0].is_int()) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid token id in 'ids'"));
+				return;
+			}
+			const int64_t raw_id = ids_arr[0].as_int();
+			if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= vocab_size) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("token id out of vocabulary range"));
+				return;
+			}
+			tok_id = static_cast<int32_t>(raw_id);
+		} else {
+			std::vector<int32_t> enc = bound.engine->tokenizer().encode(word_text, false);
+			if (enc.empty()) {
+				send_json_response(fd, 400, "Bad Request", make_detail_json("word tokenized to zero tokens"));
+				return;
+			}
+			if (enc.size() > 1u) {
+				std::vector<int32_t> sp_enc = bound.engine->tokenizer().encode(" " + word_text, false);
+				if (sp_enc.size() == 1u) {
+					enc = std::move(sp_enc);
+				} else {
+					cut_words.push_back(word_text);
+				}
+			}
+			tok_id = enc[0];
+		}
+
+		std::vector<float> lm_row;
+		std::vector<float> onorm_w;
+		std::string        serr;
+		int                rc = bound.engine->extract_lm_head_row(tok_id, lm_row, onorm_w, &serr);
+		if (rc != 0) {
+			send_json_response(fd, 500, "Internal Server Error",
+					   make_detail_json(serr.empty() ? "failed to extract lm_head row" : serr));
+			return;
+		}
+
+		std::map<std::string, ScopeTensor> tensors;
+		std::pair<uint32_t, uint32_t>      band{};
+		rc = synthesize_word_vectors(*jlens, lm_row.data(),
+					     onorm_w.empty() ? nullptr : onorm_w.data(),
+					     bound.d_model, tensors, band, &serr);
+		if (rc != 0) {
+			send_json_response(fd, 400, "Bad Request",
+					   make_detail_json(serr.empty() ? "word vector synthesis failed" : serr));
+			return;
+		}
+
+		rc = bound.store->save_word_vectors(target_model, wname, word_text, tok_id,
+						    band.first, band.second, tensors, &serr);
+		if (rc == -EEXIST) {
+			send_json_response(fd, 409, "Conflict",
+					   make_detail_json(serr.empty() ? "concept already exists with that name" : serr));
+			return;
+		}
+		if (rc != 0) {
+			send_json_response(fd, 500, "Internal Server Error",
+					   make_detail_json(serr.empty() ? "failed to save word vectors" : serr));
+			return;
+		}
+
+		JsonValue root  = JsonValue::make_object();
+		root["name"]    = JsonValue(wname);
+		root["model"]   = JsonValue(target_model);
+		JsonValue jband = JsonValue::make_array();
+		jband.push_back(JsonValue(static_cast<int64_t>(band.first)));
+		jband.push_back(JsonValue(static_cast<int64_t>(band.second)));
+		root["band"]   = std::move(jband);
+		JsonValue jcut = JsonValue::make_array();
+		for (const auto &cw : cut_words)
+			jcut.push_back(JsonValue(cw));
+		root["cut"] = std::move(jcut);
+		send_json_response(fd, 200, "OK", json_stringify(root));
+		return;
+	}
+
+	if (path == "/scope/api/concept/delete") {
+		if (method != "POST") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		JsonValue   jbody;
+		std::string jerr;
+		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			return;
+		}
+		const JsonValue *name_v  = jbody.find("name");
+		const JsonValue *model_v = jbody.find("model");
+		if (!name_v || !name_v->is_string() || !is_valid_steer_name(name_v->as_string())) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("valid concept 'name' is required"));
+			return;
+		}
+		const std::string cname     = name_v->as_string();
+		const std::string req_model = (model_v && model_v->is_string()) ? model_v->as_string() : "";
+
+		std::lock_guard<std::mutex> op_lk(config_op_mu_);
+		bound = snapshot_bound();
+		std::string      target_model;
+		ScopeModelRecord mrec;
+		if (!resolve_model(req_model, target_model, mrec))
+			return;
+
+		std::string canon;
+		std::string derr;
+		int         rc = bound.store->delete_concept(target_model, cname, &canon, &derr);
+		if (rc == -ENOENT) {
+			send_json_response(fd, 404, "Not Found", make_detail_json(derr.empty() ? "concept not found" : derr));
+			return;
+		}
+		if (rc == -EINVAL) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json(derr));
+			return;
+		}
+		if (rc == -EPERM) {
+			send_json_response(fd, 403, "Forbidden", make_detail_json(derr));
+			return;
+		}
+		if (rc != 0) {
+			send_json_response(fd, 500, "Internal Server Error",
+					   make_detail_json(derr.empty() ? "failed to delete concept" : derr));
+			return;
+		}
+		JsonValue root     = JsonValue::make_object();
+		root["definition"] = JsonValue(false);
+		root["checkpoint"] = JsonValue(canon);
+		send_json_response(fd, 200, "OK", json_stringify(root));
+		return;
+	}
+
+	if (path == "/scope/api/lookup") {
+		if (method != "POST") {
+			send_json_response(fd, 405, "Method Not Allowed", make_detail_json("method not allowed"));
+			return;
+		}
+		JsonValue   jbody;
+		std::string jerr;
+		if (json_parse(body, jbody, &jerr) != 0 || !jbody.is_object()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("invalid JSON body"));
+			return;
+		}
+		const JsonValue  *trace_v  = jbody.find("trace");
+		const JsonValue  *client_v = jbody.find("client");
+		const JsonValue  *ask_v    = jbody.find("ask");
+		const JsonValue  *again_v  = jbody.find("again");
+		const JsonValue  *stop_v   = jbody.find("stop");
+		const std::string trace_id = (trace_v && trace_v->is_string()) ? trace_v->as_string() : "";
+		const std::string client   = (client_v && client_v->is_string()) ? client_v->as_string() : "";
+		const std::string ask_id   = (ask_v && ask_v->is_string()) ? ask_v->as_string() : "";
+		const bool        is_again = (again_v && again_v->is_bool() && again_v->as_bool());
+		const bool        is_stop  = (stop_v && stop_v->is_bool() && stop_v->as_bool());
+
+		if (is_stop) {
+			bool stopped = false;
+			std::lock_guard<std::mutex> lk(lookup_mu_);
+			for (auto &[tid, run] : active_lookups_) {
+				if ((!trace_id.empty() && tid == trace_id) ||
+				    (!ask_id.empty() && run->ask_id == ask_id)) {
+					run->cancel_flag.store(true, std::memory_order_relaxed);
+					stopped = true;
+				}
+			}
+			JsonValue resp  = JsonValue::make_object();
+			resp["stopped"] = JsonValue(stopped);
+			send_json_response(fd, 200, "OK", json_stringify(resp));
+			return;
+		}
+
+		if (trace_id.empty()) {
+			send_json_response(fd, 400, "Bad Request", make_detail_json("'trace' id is required"));
+			return;
+		}
+		if (!bound.store || !bound.store->is_open()) {
+			send_json_response(fd, 503, "Service Unavailable", make_detail_json("scope store unavailable"));
+			return;
+		}
+		if (!bound.has_ple) {
+			send_json_response(fd, 400, "Bad Request",
+					   make_detail_json("active model does not have PLE/Engram lookup layers"));
+			return;
+		}
+
+		uint32_t    cached_ng = 0u;
+		std::string cached_payload;
+		if (bound.store->get_lookup_cache(trace_id, cached_ng, cached_payload) == 0 && !cached_payload.empty()) {
+			send_json_response(fd, 200, "OK", cached_payload);
+			return;
+		}
+
+		std::shared_ptr<LookupRun> run;
+		bool                       is_owner = false;
+		{
+			std::lock_guard<std::mutex> lk(lookup_mu_);
+			auto                        it = active_lookups_.find(trace_id);
+			if (it != active_lookups_.end()) {
+				run = it->second;
+			} else if (!is_again) {
+				run           = std::make_shared<LookupRun>();
+				run->trace_id = trace_id;
+				run->ask_id   = ask_id;
+				active_lookups_.emplace(trace_id, run);
+				is_owner = true;
+			}
+		}
+
+		if (!run) {
+			send_json_response(fd, 404, "Not Found", make_detail_json("no active lookup for trace: " + trace_id));
+			return;
+		}
+
+		if (!is_owner) {
+			std::unique_lock<std::mutex> rlk(run->mu);
+			while (!run->done && !stop_requested.load(std::memory_order_acquire) &&
+			       !is_fd_disconnected(fd))
+				run->cv.wait_for(rlk, std::chrono::milliseconds(100));
+			if (!run->done) {
+				if (!is_fd_disconnected(fd))
+					send_json_response(fd, 503, "Service Unavailable", make_detail_json("server stopping"));
+				return;
+			}
+			const char *reason = (run->http_status == 200) ? "OK"
+							       : (run->http_status == 400 ? "Bad Request"
+											  : (run->http_status == 404 ? "Not Found"
+														     : (run->http_status == 409 ? "Conflict"
+																		: (run->http_status == 503 ? "Service Unavailable"
+																					   : "Internal Server Error"))));
+			send_json_response(fd, run->http_status, reason, run->body);
+			return;
+		}
+
+		auto finish_run = [&](int status, std::string payload) {
+			{
+				std::lock_guard<std::mutex> rlk(run->mu);
+				run->http_status = status;
+				run->body        = payload;
+				run->done        = true;
+			}
+			run->cv.notify_all();
+			{
+				std::lock_guard<std::mutex> lk(lookup_mu_);
+				auto                        it = active_lookups_.find(trace_id);
+				if (it != active_lookups_.end() && it->second == run)
+					active_lookups_.erase(it);
+			}
+			const char *reason = (status == 200) ? "OK"
+							     : (status == 400 ? "Bad Request"
+									      : (status == 404 ? "Not Found"
+											       : (status == 409 ? "Conflict"
+														: (status == 503 ? "Service Unavailable"
+																 : "Internal Server Error"))));
+			send_json_response(fd, status, reason, payload);
+		};
+
+		ScopeTraceRecord trec;
+		if (bound.store->get_trace(trace_id, trec) != 0) {
+			finish_run(404, make_detail_json("trace not found: " + trace_id));
+			return;
+		}
+		if (!trec.model_id.empty() && trec.model_id != bound.model_name) {
+			finish_run(400, make_detail_json("trace belongs to a different model: " + trec.model_id));
+			return;
+		}
+		if (trec.prompt_tokens.empty() || trec.reply_tokens.empty()) {
+			finish_run(400, make_detail_json("trace has no prompt/reply tokens to score"));
+			return;
+		}
+		if (!bound.engine || !bound.exclusive_runner) {
+			finish_run(503, make_detail_json("engine exclusive runner unavailable"));
+			return;
+		}
+
+		std::vector<int32_t> all_tokens;
+		all_tokens.reserve(trec.prompt_tokens.size() + trec.reply_tokens.size());
+		all_tokens.insert(all_tokens.end(), trec.prompt_tokens.begin(), trec.prompt_tokens.end());
+		all_tokens.insert(all_tokens.end(), trec.reply_tokens.begin(), trec.reply_tokens.end());
+		const uint32_t score_start = static_cast<uint32_t>(trec.prompt_tokens.size() - 1u);
+
+		ScoreSequenceResult res_on;
+		ScoreSequenceResult res_off;
+		std::string         run_err;
+		int                 run_rc = bound.exclusive_runner(
+		    [&](DualGpuEngine &eng, std::string *rerr) -> int {
+			    auto make_progress = [&](uint32_t reading,
+						     std::chrono::steady_clock::time_point t0) {
+				    return [&, reading, t0](uint32_t done_t, uint32_t next_t, uint32_t total_t) {
+					    if (client.empty() || total_t == 0u)
+						    return;
+					    const double elapsed =
+						std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+					    const double done_f = static_cast<double>(done_t) / static_cast<double>(total_t);
+					    const double next_f = static_cast<double>(next_t) / static_cast<double>(total_t);
+					    const double expect = (done_f > 0.05) ? (elapsed / done_f) : 0.0;
+					    hub_.broadcast_lookup(client, ask_id, reading, done_f, next_f, elapsed, expect);
+				    };
+			    };
+
+			    ScoreSequenceOptions opt_on;
+			    opt_on.score_start_pos = score_start;
+			    opt_on.top_k           = 10u;
+			    opt_on.cancel_flag     = &run->cancel_flag;
+			    opt_on.on_progress     = make_progress(0u, std::chrono::steady_clock::now());
+			    int rc = eng.score_sequence(all_tokens, opt_on, res_on, rerr);
+			    if (rc != 0)
+				    return rc;
+
+			    auto off_plan             = std::make_shared<ScopePlan>();
+			    off_plan->disable_lookup  = true;
+			    off_plan->steer_signature = compute_steer_signature({}, true);
+			    ScoreSequenceOptions opt_off;
+			    opt_off.scope_plan      = std::move(off_plan);
+			    opt_off.score_start_pos = score_start;
+			    opt_off.top_k           = 10u;
+			    opt_off.cancel_flag     = &run->cancel_flag;
+			    opt_off.on_progress     = make_progress(1u, std::chrono::steady_clock::now());
+			    return eng.score_sequence(all_tokens, opt_off, res_off, rerr);
+		    },
+		    &run->cancel_flag, &run_err);
+
+		if (run_rc == -ECANCELED) {
+			finish_run(409, make_detail_json("lookup cancelled"));
+			return;
+		}
+		if (run_rc == -EINVAL) {
+			finish_run(400, make_detail_json(run_err.empty() ? "invalid lookup sequence" : run_err));
+			return;
+		}
+		if (run_rc == -ENOSPC) {
+			finish_run(503, make_detail_json(run_err.empty() ? "insufficient KV capacity for lookup" : run_err));
+			return;
+		}
+		if (run_rc != 0) {
+			finish_run(500, make_detail_json(run_err.empty() ? "lookup scoring failed" : run_err));
+			return;
+		}
+
+		const uint32_t    ngram = std::max<uint32_t>(1u, bound.ple_ngram_size);
+		JsonValue         ans   = JsonValue::make_object();
+		ans["trace"]            = JsonValue(trace_id);
+		ans["ngram"]            = JsonValue(static_cast<int64_t>(ngram));
+		JsonValue j_ids         = JsonValue::make_array();
+		JsonValue j_lp_on       = JsonValue::make_array();
+		JsonValue j_lp_off      = JsonValue::make_array();
+		JsonValue j_top_ids_on  = JsonValue::make_array();
+		JsonValue j_top_lp_on   = JsonValue::make_array();
+		JsonValue j_top_ids_off = JsonValue::make_array();
+		JsonValue j_top_lp_off  = JsonValue::make_array();
+		std::set<int32_t> vocab_ids;
+
+		const size_t n_rows = std::min(res_on.target_ids.size(), res_off.target_ids.size());
+		for (size_t i = 0u; i < n_rows; i++) {
+			j_ids.push_back(JsonValue(static_cast<int64_t>(res_on.target_ids[i])));
+			vocab_ids.insert(res_on.target_ids[i]);
+			j_lp_on.push_back(JsonValue(static_cast<double>(res_on.target_logprobs[i])));
+			j_lp_off.push_back(JsonValue(static_cast<double>(res_off.target_logprobs[i])));
+
+			JsonValue tion = JsonValue::make_array();
+			JsonValue tlon = JsonValue::make_array();
+			for (size_t k = 0u; k < res_on.top_ids[i].size(); k++) {
+				tion.push_back(JsonValue(static_cast<int64_t>(res_on.top_ids[i][k])));
+				tlon.push_back(JsonValue(static_cast<double>(res_on.top_logprobs[i][k])));
+				vocab_ids.insert(res_on.top_ids[i][k]);
+			}
+			j_top_ids_on.push_back(std::move(tion));
+			j_top_lp_on.push_back(std::move(tlon));
+
+			JsonValue tioff = JsonValue::make_array();
+			JsonValue tloff = JsonValue::make_array();
+			for (size_t k = 0u; k < res_off.top_ids[i].size(); k++) {
+				tioff.push_back(JsonValue(static_cast<int64_t>(res_off.top_ids[i][k])));
+				tloff.push_back(JsonValue(static_cast<double>(res_off.top_logprobs[i][k])));
+				vocab_ids.insert(res_off.top_ids[i][k]);
+			}
+			j_top_ids_off.push_back(std::move(tioff));
+			j_top_lp_off.push_back(std::move(tloff));
+		}
+
+		JsonValue j_vocab = JsonValue::make_object();
+		for (int32_t tid : vocab_ids)
+			j_vocab[std::to_string(tid)] = JsonValue(bound.engine->tokenizer().decode_token(tid));
+
+		ans["ids"]         = std::move(j_ids);
+		ans["lp_on"]       = std::move(j_lp_on);
+		ans["lp_off"]      = std::move(j_lp_off);
+		ans["top_ids_on"]  = std::move(j_top_ids_on);
+		ans["top_lp_on"]   = std::move(j_top_lp_on);
+		ans["top_ids_off"] = std::move(j_top_ids_off);
+		ans["top_lp_off"]  = std::move(j_top_lp_off);
+		ans["vocab"]       = std::move(j_vocab);
+
+		const std::string payload = json_stringify(ans);
+		(void)bound.store->put_lookup_cache(trace_id, ngram, payload);
+		finish_run(200, payload);
+		return;
+	}
+
 	if (path == "/scope/api/jobs" || path.rfind("/scope/api/jobs/", 0u) == 0u ||
-	    path == "/scope/api/lens/learn" || path == "/scope/api/concepts" ||
-	    path == "/scope/api/concept/learn" || path == "/scope/api/concept/calibrate" ||
-	    path == "/scope/api/concept/delete" || path == "/scope/api/steering" ||
-	    path.rfind("/scope/api/steering/", 0u) == 0u || path == "/scope/api/steer" ||
-	    path == "/scope/api/steer/words" || path == "/scope/api/lookup" ||
-	    path.rfind("/scope/api/traces/", 0u) == 0u) {
+	    path == "/scope/api/lens/learn" || path == "/scope/api/concept/learn" ||
+	    path == "/scope/api/concept/calibrate" || path.rfind("/scope/api/traces/", 0u) == 0u) {
 		send_json_response(fd, 501, "Not Implemented", make_detail_json("not available in this build"));
 		return;
 	}
@@ -1520,18 +2233,138 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
     GenerateRequest                                    &req,
     std::function<void(uint32_t)>                      &on_prefill,
     std::function<void(const ScopeTokenEvent &)>       &on_token,
-    bool                                                peer_is_loopback)
+    bool                                                peer_is_loopback,
+    ScopeHookError                                     *hook_err)
 {
+	if (hook_err)
+		*hook_err = ScopeHookError{};
 	if (!peer_is_loopback)
 		return RequestHookGuard{};
-	ScopeRequestHeaders hdrs = parse_scope_headers(headers);
-	if (!hdrs.trace)
+
+	ScopeRequestHeaders hdrs      = parse_scope_headers(headers);
+	const BoundSnapshot bound     = snapshot_bound();
+	const std::string   eff_model = model_name.empty() ? bound.model_name : model_name;
+
+	ParsedEditHeader parsed_edit;
+	bool             has_edit_active = false;
+	ParsedSteerSpec  parsed_steer;
+	bool             has_steer_active = false;
+	std::string      steer_label;
+	std::string      edit_of;
+	int32_t          edit_at = -1;
+
+	auto fail_hook = [&](int code, const std::string &msg) -> RequestHookGuard {
+		if (hook_err) {
+			hook_err->http_status = code;
+			hook_err->detail      = msg;
+		}
+		return RequestHookGuard{};
+	};
+
+	if (hdrs.has_edit && !hdrs.edit.empty()) {
+		std::string perr;
+		if (parse_edit_header(hdrs.edit, parsed_edit, &perr) != 0)
+			return fail_hook(400, perr.empty() ? "invalid X-Scope-Edit header" : perr);
+		has_edit_active = true;
+	}
+	if (hdrs.has_steer && !hdrs.steer.empty()) {
+		std::string perr;
+		if (parse_steer_header(hdrs.steer, parsed_steer, &perr) != 0)
+			return fail_hook(400, perr.empty() ? "invalid X-Scope-Steer header" : perr);
+		has_steer_active = !parsed_steer.clauses.empty();
+	}
+
+	std::vector<SteerOp> compiled_ops;
+	if (has_edit_active || has_steer_active) {
+		if (!bound.store || !bound.store->is_open())
+			return fail_hook(503, "scope store unavailable");
+		ScopeModelRecord mrec;
+		if (bound.store->get_model(eff_model, mrec) != 0)
+			return fail_hook(404, "unknown model: " + eff_model);
+		if (!mrec.steer_enabled)
+			return fail_hook(403, "steering is disabled on this server (POST /scope/api/steer to enable)");
+
+		if (has_edit_active) {
+			ScopeTraceRecord base_trace;
+			if (bound.store->get_trace(parsed_edit.rid, base_trace) != 0)
+				return fail_hook(404, "edit base trace not found: " + parsed_edit.rid);
+			if (!base_trace.model_id.empty() && base_trace.model_id != eff_model)
+				return fail_hook(400, "edit base trace belongs to a different model: " + base_trace.model_id);
+			if (parsed_edit.at > base_trace.reply_tokens.size())
+				return fail_hook(400, "edit token index out of range for trace " + parsed_edit.rid);
+			std::vector<int32_t> spliced = base_trace.prompt_tokens;
+			spliced.insert(spliced.end(), base_trace.reply_tokens.begin(),
+				       base_trace.reply_tokens.begin() + static_cast<ptrdiff_t>(parsed_edit.at));
+			if (spliced.empty())
+				return fail_hook(400, "edited prompt is empty");
+			if (bound.engine) {
+				const uint32_t vocab_size = bound.engine->config().vocab_size;
+				for (int32_t tid : spliced) {
+					if (tid < 0 || static_cast<uint64_t>(tid) >= vocab_size)
+						return fail_hook(400, "edited prompt contains out-of-range token id");
+				}
+				if (spliced.size() > bound.engine->options().context_len)
+					return fail_hook(400, "edited prompt exceeds server context_len");
+				if (spliced.size() > bound.engine->effective_kv_seq_limit())
+					return fail_hook(400, "edited prompt exceeds --kv-pool-tokens capacity");
+			}
+			std::vector<SteerOp> edit_ops;
+			std::string          cerr;
+			const int64_t        edit_pos = static_cast<int64_t>(spliced.size()) - 1;
+			int                  rc = compile_steer_spec(*bound.store, eff_model, bound.n_layers,
+								     bound.d_model, parsed_edit.steer, edit_pos,
+								     edit_ops, &cerr);
+			if (rc != 0)
+				return fail_hook(rc == -ENOENT ? 404 : 400,
+						 cerr.empty() ? "failed to compile X-Scope-Edit" : cerr);
+			req.prompt_ids            = std::move(spliced);
+			req.prefix_checkpoint_pos = 0u;
+			edit_of        = parsed_edit.rid;
+			edit_at        = static_cast<int32_t>(parsed_edit.at);
+			steer_label    = parsed_edit.steer.canonical_label;
+			compiled_ops.insert(compiled_ops.end(),
+					    std::make_move_iterator(edit_ops.begin()),
+					    std::make_move_iterator(edit_ops.end()));
+		}
+		if (has_steer_active) {
+			std::vector<SteerOp> steer_ops;
+			std::string          cerr;
+			int                  rc = compile_steer_spec(*bound.store, eff_model, bound.n_layers,
+								     bound.d_model, parsed_steer, /*only_at_pos=*/-1,
+								     steer_ops, &cerr);
+			if (rc != 0)
+				return fail_hook(rc == -ENOENT ? 404 : 400,
+						 cerr.empty() ? "failed to compile X-Scope-Steer" : cerr);
+			if (!steer_label.empty())
+				steer_label += "+";
+			steer_label += parsed_steer.canonical_label;
+			compiled_ops.insert(compiled_ops.end(),
+					    std::make_move_iterator(steer_ops.begin()),
+					    std::make_move_iterator(steer_ops.end()));
+		}
+		std::stable_sort(compiled_ops.begin(), compiled_ops.end(),
+				 [](const SteerOp &a, const SteerOp &b) { return a.layer < b.layer; });
+	}
+
+	if (!hdrs.trace && compiled_ops.empty())
 		return RequestHookGuard{};
 
-	const BoundSnapshot bound     = snapshot_bound();
-	const uint32_t      sub_flags = hub_.client_capture_flags(hdrs.client_id);
-
 	auto plan = req.scope_plan ? std::make_shared<ScopePlan>(*req.scope_plan) : std::make_shared<ScopePlan>();
+	if (!compiled_ops.empty()) {
+		plan->steer_ops.insert(plan->steer_ops.end(),
+				       std::make_move_iterator(compiled_ops.begin()),
+				       std::make_move_iterator(compiled_ops.end()));
+		std::stable_sort(plan->steer_ops.begin(), plan->steer_ops.end(),
+				 [](const SteerOp &a, const SteerOp &b) { return a.layer < b.layer; });
+		plan->steer_signature = compute_steer_signature(plan->steer_ops, plan->disable_lookup);
+	}
+
+	if (!hdrs.trace) {
+		req.scope_plan = std::move(plan);
+		return RequestHookGuard{};
+	}
+
+	const uint32_t sub_flags = hub_.client_capture_flags(hdrs.client_id);
 	plan->flags |= kScopeCaptureTokenStats;
 	if (bound.n_experts > 0u && bound.top_k > 0u)
 		plan->flags |= kScopeCaptureRouting;
@@ -1547,22 +2380,23 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 	}
 	req.scope_plan = std::move(plan);
 
-	const std::string rid        = "cinder-" + std::to_string(next_rid_.fetch_add(1u, std::memory_order_relaxed));
-	const std::string client_id  = hdrs.client_id;
-	const std::string eff_model  = model_name.empty() ? bound.model_name : model_name;
+	const std::string rid       = "cinder-" + std::to_string(next_rid_.fetch_add(1u, std::memory_order_relaxed));
+	const std::string client_id = hdrs.client_id;
 
-	auto state                     = std::make_shared<RequestHookGuard::TraceState>();
-	state->cap_tokens              = trace_cap_tokens_.load(std::memory_order_relaxed);
-	state->trace.trace_id          = rid;
-	state->trace.rid               = rid;
-	state->trace.client_id         = client_id;
-	state->trace.model_id          = eff_model;
-	state->trace.checkpoint_id     = eff_model;
-	state->trace.prompt_tokens     = req.prompt_ids;
-	state->trace.lens_step         = captured_lens_step;
+	auto state                 = std::make_shared<RequestHookGuard::TraceState>();
+	state->cap_tokens          = trace_cap_tokens_.load(std::memory_order_relaxed);
+	state->trace.trace_id      = rid;
+	state->trace.rid           = rid;
+	state->trace.client_id     = client_id;
+	state->trace.model_id      = eff_model;
+	state->trace.checkpoint_id = eff_model;
+	state->trace.prompt_tokens = req.prompt_ids;
+	state->trace.steer_label   = steer_label;
+	state->trace.edit_of       = edit_of;
+	state->trace.edit_at       = edit_at;
+	state->trace.lens_step     = captured_lens_step;
 
-	hub_.broadcast_start(client_id, rid, eff_model);
-
+	hub_.broadcast_start(client_id, rid, eff_model, edit_of, edit_at);
 	ScopeLiveHub *hub_ptr = &hub_;
 	on_prefill            = [hub_ptr, client_id, rid](uint32_t read) {
         hub_ptr->broadcast_prefill(client_id, rid, read);
@@ -1621,6 +2455,7 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 
 void ScopeServer::shutdown()
 {
+	cancel_all_lookups();
 	hub_.shutdown();
 }
 

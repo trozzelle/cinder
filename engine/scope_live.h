@@ -25,8 +25,13 @@ class Tokenizer;
 }
 
 namespace cinder::scope {
+bool is_fd_disconnected(int fd);
 
-std::string format_start_event(const std::string &rid, const std::string &model);
+
+std::string format_start_event(const std::string &rid,
+                               const std::string &model,
+                               const std::string &edit_of = "",
+                               int32_t            edit_at = -1);
 std::string format_prefill_event(const std::string &rid, uint32_t read);
 std::string format_token_event(const std::string     &rid,
                                const ScopeTokenEvent &ev,
@@ -36,6 +41,12 @@ std::string format_token_event(const std::string     &rid,
                                bool                   include_writes  = true);
 std::string format_end_event(const std::string &rid, uint32_t n_tokens, const std::string &trace_id);
 std::string format_capped_event(const std::string &rid, uint32_t tokens);
+std::string format_lookup_event(const std::string &ask,
+                                uint32_t           reading,
+                                double             done,
+                                double             next,
+                                double             elapsed,
+                                double             expect);
 
 class ScopeLiveHub {
 public:
@@ -57,7 +68,11 @@ public:
 	void serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_stop);
 	void unsubscribe(uint64_t sub_id);
 
-	void broadcast_start(const std::string &client_id, const std::string &rid, const std::string &model);
+	void broadcast_start(const std::string &client_id,
+	                     const std::string &rid,
+	                     const std::string &model,
+	                     const std::string &edit_of = "",
+	                     int32_t            edit_at = -1);
 	void broadcast_prefill(const std::string &client_id, const std::string &rid, uint32_t read);
 	void broadcast_token(const std::string     &client_id,
 	                     const std::string     &rid,
@@ -68,6 +83,13 @@ public:
 	                   uint32_t           n_tokens,
 	                   const std::string &trace_id);
 	void broadcast_capped(const std::string &client_id, const std::string &rid, uint32_t tokens);
+	void broadcast_lookup(const std::string &client_id,
+	                      const std::string &ask,
+	                      uint32_t           reading,
+	                      double             done,
+	                      double             next,
+	                      double             elapsed,
+	                      double             expect);
 
 	void   shutdown();
 	size_t active_subscriber_count() const;

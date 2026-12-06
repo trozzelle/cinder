@@ -1262,7 +1262,7 @@ $(ENGINE_OBJ_DIR)/sampling.o: engine/sampling.cpp engine/sampling.h engine/sched
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/scheduler.h engine/scope_types.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1300,11 +1300,11 @@ $(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engin
 
 -include $(ENGINE_DEPS)
 
-build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o $(METAL_DYLIB)
+build/cinder-infer: $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o $(METAL_DYLIB)
 	@mkdir -p build
-	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/main.o \
+	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_CORE_OBJS) $(ENGINE_OBJ_DIR)/scope_store.o $(ENGINE_OBJ_DIR)/scope_steer.o $(ENGINE_OBJ_DIR)/main.o \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal -Wl,-rpath,@executable_path/../../lib \
-		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+		-framework Metal -framework Foundation -framework Accelerate -lsqlite3 -lpthread -ldl -o $@
 	@echo "Built $@"
 
 build/cinder-serve: $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(ENGINE_OBJ_DIR)/serve_main.o $(METAL_DYLIB)

@@ -132,6 +132,21 @@ private:
 		std::string                       err;
 	};
 
+	/*
+	 * Exclusive idle-engine task (used by Cinder Scope counterfactual lookup scoring).
+	 * Runs on the worker thread once active generation slots drain, alternating with
+	 * generation rounds so chat requests cannot be starved.
+	 */
+	struct ExclusiveTask {
+		std::function<int(DualGpuEngine &, std::string *)> fn;
+		std::atomic<bool>                                 *cancel_flag = nullptr;
+		std::mutex                                         mu;
+		std::condition_variable                            cv;
+		bool                                               done = false;
+		int                                                rc   = 0;
+		std::string                                        err;
+	};
+
 	ServerOptions            opts_;
 	std::string              model_alias_;
 	int                      listen_fd_   = -1;
@@ -152,6 +167,7 @@ private:
 	std::condition_variable  queue_cv_;
 	std::deque<std::shared_ptr<PendingJob>> queue_;
 	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
+	std::deque<std::shared_ptr<ExclusiveTask>> exclusive_queue_; /* guarded by queue_mu_ */
 	std::atomic<bool>        stop_requested_{false};
 
 	/* Active HTTP client handler threads & sockets */
@@ -193,6 +209,8 @@ private:
 			       const char *err_msg) const;
 	void fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>> &jobs,
 				     const char *err_msg) const;
+	void fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
+					  const char *err_msg) const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
 
 	int enqueue_and_wait(int fd,
@@ -202,6 +220,10 @@ private:
 				   const std::shared_ptr<EmbedJob> &job,
 				   const char *&reject_msg);
 	void run_embed_job(const std::shared_ptr<EmbedJob> &job);
+	int  run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
+				       std::atomic<bool> *cancel_flag,
+				       std::string *err);
+	void execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &task);
 	/*
 	 * Shared by /v1/messages and /v1/responses: a protocol request translated into engine terms (AdapterJobSpec),
 	 * and the engine job built from it (PreparedAdapterJob: prompt tokens, sampling, grammar constraint).

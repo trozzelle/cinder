@@ -1368,6 +1368,19 @@ void CinderServer::fail_pending_embed_jobs(std::deque<std::shared_ptr<EmbedJob>>
 	jobs.clear();
 }
 
+void CinderServer::fail_pending_exclusive_tasks(std::deque<std::shared_ptr<ExclusiveTask>> &tasks,
+						const char *err_msg) const
+{
+	for (auto &t : tasks) {
+		std::lock_guard<std::mutex> tlk(t->mu);
+		t->rc   = -ECANCELED;
+		t->err  = err_msg ? err_msg : "task cancelled";
+		t->done = true;
+		t->cv.notify_all();
+	}
+	tasks.clear();
+}
+
 void CinderServer::record_job_metrics(const RunStats &st, uint64_t dur_us)
 {
 	prompt_tokens_total_.fetch_add(st.prompt_tokens, std::memory_order_relaxed);
@@ -1401,13 +1414,16 @@ void CinderServer::stop()
 		engine_.cancel_all_batch_requests();
 	std::deque<std::shared_ptr<PendingJob>> drained_queue;
 	std::deque<std::shared_ptr<EmbedJob>>   drained_embeds;
+	std::deque<std::shared_ptr<ExclusiveTask>> drained_exclusive;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
 		drained_queue.swap(queue_);
 		drained_embeds.swap(embed_queue_);
+		drained_exclusive.swap(exclusive_queue_);
 	}
 	fail_pending_jobs(drained_queue, "server shutting down");
 	fail_pending_embed_jobs(drained_embeds, "server shutting down");
+	fail_pending_exclusive_tasks(drained_exclusive, "server shutting down");
 	queue_cv_.notify_all();
 
 	if (accept_thread_.joinable())
@@ -1454,7 +1470,13 @@ void CinderServer::worker_loop()
 	int rc = engine_.init(opts_.engine, &err);
 	if (rc == 0 && !stop_requested_.load(std::memory_order_acquire) && scope_server_) {
 		std::string scope_err;
-		int src = scope_server_->bind_engine(&engine_, model_alias_, opts_.scope_dir, &scope_err);
+		auto        runner = [this](std::function<int(DualGpuEngine &, std::string *)> fn,
+					    std::atomic<bool> *cf,
+					    std::string *rerr) -> int {
+			return run_exclusive_engine_task(std::move(fn), cf, rerr);
+		};
+		int src = scope_server_->bind_engine(&engine_, model_alias_, opts_.scope_dir,
+						     &scope_err, std::move(runner));
 		if (src != 0) {
 			std::fprintf(stderr, "cinder-serve: scope bind warning (%d): %s\n",
 				     src, scope_err.c_str());
@@ -1527,6 +1549,8 @@ void CinderServer::worker_loop()
 		std::deque<std::shared_ptr<PendingJob>> cancelled_queued;
 		std::deque<std::shared_ptr<EmbedJob>>   cancelled_embeds;
 		std::shared_ptr<EmbedJob>               embed_job;
+		std::deque<std::shared_ptr<ExclusiveTask>> cancelled_exclusive;
+		std::shared_ptr<ExclusiveTask>             exclusive_task;
 		bool has_external_waiters = false;
 		const BatchRuntimeStatus bstat = engine_.batch_status();
 		const uint32_t cur_active = bstat.active_slots;
@@ -1536,17 +1560,18 @@ void CinderServer::worker_loop()
 					      : 0u;
 		{
 			std::unique_lock<std::mutex> lk(queue_mu_);
-			if (!more_work && queue_.empty() && embed_queue_.empty() &&
+			if (!more_work && queue_.empty() && embed_queue_.empty() && exclusive_queue_.empty() &&
 			    !stop_requested_.load(std::memory_order_acquire)) {
 				queue_cv_.wait(lk, [&]() {
 					return stop_requested_.load(std::memory_order_acquire) ||
-					       !queue_.empty() || !embed_queue_.empty();
+					       !queue_.empty() || !embed_queue_.empty() || !exclusive_queue_.empty();
 				});
 			}
 			if (stop_requested_.load(std::memory_order_acquire)) {
 				engine_.cancel_all_batch_requests();
 				cancelled_queued.swap(queue_);
 				cancelled_embeds.swap(embed_queue_);
+				cancelled_exclusive.swap(exclusive_queue_);
 			} else {
 				/* Sweep cancelled jobs directly from queue_ so disconnected
 				 * queued clients never stall holding sockets or queue slots. */
@@ -1571,14 +1596,28 @@ void CinderServer::worker_loop()
 						++eit;
 					}
 				}
+				for (auto xit = exclusive_queue_.begin(); xit != exclusive_queue_.end();) {
+					if ((*xit)->cancel_flag &&
+					    (*xit)->cancel_flag->load(std::memory_order_relaxed)) {
+						cancelled_exclusive.push_back(*xit);
+						xit = exclusive_queue_.erase(xit);
+					} else {
+						++xit;
+					}
+				}
 				/* An embedding needs the engine to itself: admit nothing new while one waits, and run it
 				 * as soon as the requests already in flight have drained. After each embedding the next
 				 * round belongs to generation, so a flood of embeddings cannot starve chat requests. */
-				if (!embed_queue_.empty() && !generation_turn) {
+				if ((!embed_queue_.empty() || !exclusive_queue_.empty()) && !generation_turn) {
 					free_slots = 0u;
 					if (engine_idle) {
-						embed_job = std::move(embed_queue_.front());
-						embed_queue_.pop_front();
+						if (!embed_queue_.empty()) {
+							embed_job = std::move(embed_queue_.front());
+							embed_queue_.pop_front();
+						} else if (!exclusive_queue_.empty()) {
+							exclusive_task = std::move(exclusive_queue_.front());
+							exclusive_queue_.pop_front();
+						}
 					}
 				}
 
@@ -1601,8 +1640,17 @@ void CinderServer::worker_loop()
 					stop_requested_.load(std::memory_order_acquire)
 						? "server shutting down"
 						: "request cancelled while queued");
+		fail_pending_exclusive_tasks(cancelled_exclusive,
+					     stop_requested_.load(std::memory_order_acquire)
+						     ? "server shutting down"
+						     : "task cancelled while queued");
 		if (embed_job) {
 			run_embed_job(embed_job);
+			generation_turn = true;
+			continue;
+		}
+		if (exclusive_task) {
+			execute_exclusive_task(exclusive_task);
 			generation_turn = true;
 			continue;
 		}
@@ -1817,7 +1865,7 @@ std::string CinderServer::format_status_json() const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size() + embed_queue_.size();
+		queued = queue_.size() + embed_queue_.size() + exclusive_queue_.size();
 	}
 
 	PrefixCacheStats pcs{};
@@ -1902,7 +1950,7 @@ std::string CinderServer::format_metrics() const
 	size_t queued = 0u;
 	{
 		std::lock_guard<std::mutex> lk(queue_mu_);
-		queued = queue_.size() + embed_queue_.size();
+		queued = queue_.size() + embed_queue_.size() + exclusive_queue_.size();
 	}
 	PrefixCacheStats pcs{};
 	BatchRuntimeStatus bs{};
@@ -2331,6 +2379,78 @@ void CinderServer::run_embed_job(const std::shared_ptr<EmbedJob> &job)
 	job->cv.notify_all();
 }
 
+int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
+					    std::atomic<bool> *cancel_flag,
+					    std::string *err)
+{
+	if (!fn) {
+		if (err)
+			*err = "null exclusive task";
+		return -EINVAL;
+	}
+	if (stop_requested_.load(std::memory_order_acquire) ||
+	    phase_.load(std::memory_order_acquire) != Phase::Ready) {
+		if (err)
+			*err = "server not ready";
+		return -ECANCELED;
+	}
+	if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+		if (err)
+			*err = "task cancelled";
+		return -ECANCELED;
+	}
+
+	auto task         = std::make_shared<ExclusiveTask>();
+	task->fn          = std::move(fn);
+	task->cancel_flag = cancel_flag;
+	{
+		std::lock_guard<std::mutex> lk(queue_mu_);
+		if (stop_requested_.load(std::memory_order_acquire)) {
+			if (err)
+				*err = "server shutting down";
+			return -ECANCELED;
+		}
+		exclusive_queue_.push_back(task);
+	}
+	queue_cv_.notify_one();
+
+	std::unique_lock<std::mutex> tlk(task->mu);
+	while (!task->done) {
+		if (stop_requested_.load(std::memory_order_acquire) ||
+		    (cancel_flag && cancel_flag->load(std::memory_order_relaxed))) {
+			queue_cv_.notify_one();
+		}
+		task->cv.wait_for(tlk, std::chrono::milliseconds(50));
+	}
+	if (err && !task->err.empty())
+		*err = task->err;
+	return task->rc;
+}
+
+void CinderServer::execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &task)
+{
+	active_requests_.store(1u, std::memory_order_relaxed);
+	int         rc = 0;
+	std::string err;
+	if (stop_requested_.load(std::memory_order_acquire)) {
+		rc  = -ECANCELED;
+		err = "server shutting down";
+	} else if (task->cancel_flag && task->cancel_flag->load(std::memory_order_relaxed)) {
+		rc  = -ECANCELED;
+		err = "task cancelled";
+	} else {
+		rc = task->fn(engine_, &err);
+	}
+	active_requests_.store(0u, std::memory_order_relaxed);
+	{
+		std::lock_guard<std::mutex> lk(task->mu);
+		task->rc   = rc;
+		task->err  = std::move(err);
+		task->done = true;
+	}
+	task->cv.notify_all();
+}
+
 void CinderServer::handle_embeddings(int fd, const std::string &body)
 {
 	JsonValue j;
@@ -2591,11 +2711,16 @@ void CinderServer::handle_chat_completions(int fd,
 
 	job->req.cancel_flag = &job->cancel_flag;
 	job->req.constraint  = constraint;
+	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
 						  job->req, job->on_scope_prefill, job->on_scope_token,
-						  scope::is_loopback_peer(fd))
+						  scope::is_loopback_peer(fd), &scope_err)
 	    : scope::ScopeServer::RequestHookGuard{};
+	if (scope_err.http_status != 0) {
+		send_json_error(fd, scope_err.http_status, scope_err.detail);
+		return;
+	}
 
 	const std::string comp_id = "chatcmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -2876,11 +3001,16 @@ void CinderServer::handle_completions(int fd,
 	}
 
 	job->req.cancel_flag = &job->cancel_flag;
+	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
 						  job->req, job->on_scope_prefill, job->on_scope_token,
-						  scope::is_loopback_peer(fd))
+						  scope::is_loopback_peer(fd), &scope_err)
 	    : scope::ScopeServer::RequestHookGuard{};
+	if (scope_err.http_status != 0) {
+		send_json_error(fd, scope_err.http_status, scope_err.detail);
+		return;
+	}
 
 	const std::string comp_id = "cmpl-" + std::to_string(++req_id_counter_);
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
@@ -3048,11 +3178,16 @@ void CinderServer::handle_anthropic_messages(int fd,
 		return;
 	}
 	const std::shared_ptr<PendingJob> job = prep.job;
+	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
 						  job->req, job->on_scope_prefill, job->on_scope_token,
-						  scope::is_loopback_peer(fd))
+						  scope::is_loopback_peer(fd), &scope_err)
 	    : scope::ScopeServer::RequestHookGuard{};
+	if (scope_err.http_status != 0) {
+		send_anthropic_error(fd, scope_err.http_status, scope_err.detail);
+		return;
+	}
 
 	AnthropicMessageBuilder builder(make_anthropic_message_id(), model_alias_, p.stream,
 					static_cast<uint32_t>(job->req.prompt_ids.size()));
@@ -3171,11 +3306,16 @@ void CinderServer::handle_responses(int fd,
 		send_json_error(fd, code, perr);
 		return;
 	}
+	scope::ScopeHookError scope_err;
 	auto scope_guard = scope_server_
 	    ? scope_server_->attach_request_hooks(headers, model_alias_, engine_.tokenizer(),
 						  prep.job->req, prep.job->on_scope_prefill, prep.job->on_scope_token,
-						  scope::is_loopback_peer(fd))
+						  scope::is_loopback_peer(fd), &scope_err)
 	    : scope::ScopeServer::RequestHookGuard{};
+	if (scope_err.http_status != 0) {
+		send_json_error(fd, scope_err.http_status, scope_err.detail);
+		return;
+	}
 	const std::shared_ptr<PendingJob> job = prep.job;
 
 	ResponsesBuilder builder(make_responses_id("resp_"), model_alias_, static_cast<int64_t>(std::time(nullptr)), p.echo,
