@@ -6,11 +6,22 @@
 set -euo pipefail
 export PATH="/opt/homebrew/bin:$PATH"
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SOCK="${CINDER_SOCKET:-/tmp/cinderd.sock}"
 WAIT_SECS="${CINDER_WAIT_SECS:-60}"
-STAT_BIN="${CINDER_STAT_BIN:-$ROOT/build/cinder-stat}"
-BIN="${LOOM_SERVE_BIN:-$ROOT/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve}"
+if [[ -x "$SCRIPT_DIR/cinder-stat" ]]; then
+  DEFAULT_STAT="$SCRIPT_DIR/cinder-stat"
+else
+  DEFAULT_STAT="$ROOT/build/cinder-stat"
+fi
+if [[ -x "$SCRIPT_DIR/loom-serve" ]]; then
+  DEFAULT_LOOM="$SCRIPT_DIR/loom-serve"
+else
+  DEFAULT_LOOM="$ROOT/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve"
+fi
+STAT_BIN="${CINDER_STAT_BIN:-$DEFAULT_STAT}"
+BIN="${LOOM_SERVE_BIN:-$DEFAULT_LOOM}"
 
 cinderd_ready() {
   if [[ -x "$STAT_BIN" ]]; then

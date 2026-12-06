@@ -244,19 +244,16 @@ cinder exec loom -- amdf-info --activate --details
 cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
 ```
 
-#### Running External HIP 7 Applications (e.g., TensorFold)
+#### Running External HIP 7 Applications
 
-With `make hip` complete (and Homebrew `llvm@22`, `lld@22`, and `zig` installed), unmodified HIP 7 projects can build and run against Cinder's `libamdhip64.dylib`:
+With `make hip` complete (and Homebrew `llvm@22` and `lld@22` installed), compile device code objects with `cinder hipcc --genco` and run host code against Cinder's `libamdhip64.dylib`. `cinder hipcc` only builds device code (HSACO); host programs load it at runtime via `dlopen` of `libamdhip64.dylib` and `hipModuleLoadData`:
 
 ```sh
-ROCM_ROOT="$PWD/build/rocm-sysroot/opt/rocm-7.0.0"
-export TENSORFOLD_HIP="$PWD/build/hip/libamdhip64.dylib"
 export CINDER_SOCKET=/tmp/cinderd.sock
+export CINDER_HIP_LIB="$PWD/build/hip/libamdhip64.dylib"   # override HIP runtime location if needed
 
-zig build native-hip -Dhip=true -Dhip-arch=gfx1201 -Doptimize=ReleaseFast \
-  -Dhipcc="$ROCM_ROOT/bin/hipcc" -Dhip-include="$ROCM_ROOT/include" -Dhip-device-lib="$ROCM_ROOT/amdgcn/bitcode"
-
-./zig-out/native-hip/bin/tensorfold-native serve /path/to/model-dir --host 127.0.0.1 --port 18099 --context 4096
+cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
+cinder exec hip -- ./your-hip-app [args...]
 ```
 
 > **Note:** Wrap R9700 commands with `cinder gpu run --device r9700 -- ...` (or run `cinder gpu pause r9700 --stop-services`) so managed resident VRAM consumers (`com.cinder.loom-serve`, `com.cinder.serve`) are yielded cleanly before launching another large HIP/Vulkan/engine client.

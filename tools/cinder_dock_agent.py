@@ -18,6 +18,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -30,6 +31,18 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def default_cinder_stat_bin() -> str:
+    """Locate cinder-stat: installed sibling (libexec/cinder), in-tree build, then PATH."""
+    sibling = Path(__file__).resolve().parent / "cinder-stat"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    in_tree = ROOT / "build" / "cinder-stat"
+    if in_tree.is_file() and os.access(in_tree, os.X_OK):
+        return str(in_tree)
+    found = shutil.which("cinder-stat")
+    return found if found else str(in_tree)
 DEFAULT_HOST = "http://negent-dockr.local"
 DEFAULT_SOCKET = "/tmp/cinderd.sock"
 DEFAULT_LOOM_URL = "http://127.0.0.1:18080"
@@ -156,17 +169,31 @@ def _tb_marker_window(tb_text: str, idx: int, radius: int = 200) -> str:
 
 def parse_tb_and_pcie(tb_text: str, pci_text: str) -> dict[str, Any]:
     tb_speed = ""
-    for marker in ("TBT5 eGPU", "NEGENT", "JH-9001", "TBGAA", "80 Gb/s"):
-        if marker in tb_text:
-            idx = tb_text.find(marker)
-            window = _tb_marker_window(tb_text, idx, radius=200)
-            m = re.search(r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
-            tb_speed = m.group(1) if m else "TB5"
+    specific = ("TBT5 eGPU", "NEGENT", "JH-9001", "TBGAA")
+    generic = ("Thunderbolt 5", "80 Gb/s")
+    for markers, skip_idle in ((specific, False), (generic, True)):
+        for marker in markers:
+            start = 0
+            while not tb_speed:
+                idx = tb_text.find(marker, start)
+                if idx < 0:
+                    break
+                start = idx + len(marker)
+                window = _tb_marker_window(tb_text, idx, radius=200)
+                if skip_idle and "No device connected" in window:
+                    continue
+                m = re.search(r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
+                tb_speed = m.group(1) if m else "TB5"
+            if tb_speed:
+                break
+        if tb_speed:
             break
 
     pcie_dev = ""
     if re.search(r"\b0x7551\b", pci_text, re.IGNORECASE) or "Radeon AI PRO R9700" in pci_text:
         pcie_dev = "Radeon R9700"
+    elif re.search(r"\b0x7550\b", pci_text, re.IGNORECASE):
+        pcie_dev = "Radeon RX 9070"
     elif "Thunderbolt@" in pci_text:
         m = re.search(
             r"^\s{2,8}([^\n:]+):\s*\n(?:[^\n]*\n){1,12}\s*Slot:\s*Thunderbolt@",
@@ -647,7 +674,7 @@ class CinderDockCollector:
             cinder_m = parse_cinder_stat_json(raw)
             metrics.update(cinder_m)
             if cinder_m and "host.pcie_dev" not in metrics:
-                metrics["host.pcie_dev"] = "Radeon R9700"
+                metrics["host.pcie_dev"] = str(cinder_m.get("gpu.name") or "AMD GPU")
 
         if self.loom_url:
             st_raw = _http_get_text(self.loom_url + "/v1/status", timeout=1.5)
@@ -671,7 +698,7 @@ def main(argv=None) -> None:
     p.add_argument("--fallback-host", default=os.environ.get("NEGENT_FALLBACK_HOST", ""))
     p.add_argument("--token", default=os.environ.get("NEGENT_TOKEN", ""))
     p.add_argument("--socket", default=os.environ.get("CINDER_SOCKET", DEFAULT_SOCKET))
-    p.add_argument("--cinder-stat", default=str(ROOT / "build" / "cinder-stat"))
+    p.add_argument("--cinder-stat", default=default_cinder_stat_bin())
     p.add_argument("--loom-url", default=os.environ.get("CINDER_LOOM_URL", DEFAULT_LOOM_URL))
     p.add_argument("--interval", type=int, default=2, help="Push interval in seconds")
     p.add_argument("--ttl", type=int, default=10, help="Metric TTL in seconds")

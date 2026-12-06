@@ -146,11 +146,11 @@ metric_inf Inf
             "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
             "/dev/disk3s1s1 971350180 10996528 323456780 4% /\n"
             "devfs 205 205 0 100% /dev\n"
-            "/dev/disk6s1 3906984960 1234567890 2672417070 32% /Volumes/Moloch\n"
+            "/dev/disk6s1 3906984960 1234567890 2672417070 32% /Volumes/ExternalSSD\n"
         )
         # Default auto-picks first /Volumes/* mount
         name, free_gb = agent.parse_df_volume(df_out)
-        self.assertEqual(name, "Moloch")
+        self.assertEqual(name, "ExternalSSD")
         self.assertAlmostEqual(free_gb, round(2672417070 / (1024 * 1024), 1), places=1)
 
         # Explicit root volume "/"
@@ -442,7 +442,7 @@ metric_inf Inf
             if cmd[:2] == ["sysctl", "-n"]:
                 return str(64 * (1024**3))
             if cmd[:2] == ["df", "-Pk"]:
-                return "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk6s1 1000 100 10485760 1% /Volumes/Moloch\n"
+                return "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk6s1 1000 100 10485760 1% /Volumes/ExternalSSD\n"
             if cmd[:2] == ["top", "-l"]:
                 return "CPU usage: 90.0% user, 5.0% sys, 5.0% idle\nCPU usage: 10.0% user, 2.5% sys, 87.5% idle\n"
             return ""
@@ -467,8 +467,70 @@ metric_inf Inf
         self.assertIn(["df", "-Pk"], calls)
         self.assertIn(["top", "-l", "2", "-n", "0", "-s", "0"], calls)
         self.assertEqual(m["host.cpu_pct"], 12.5)
-        self.assertEqual(m["host.disk_name"], "Moloch")
+        self.assertEqual(m["host.disk_name"], "ExternalSSD")
         self.assertEqual(captured_loom_now, [9.5])
+
+    def test_default_cinder_stat_bin_prefers_sibling_then_in_tree(self):
+        real_is_file = Path.is_file
+        sibling = Path(agent.__file__).resolve().parent / "cinder-stat"
+        in_tree = agent.ROOT / "build" / "cinder-stat"
+
+        def only(paths):
+            return lambda self: self in paths
+
+        with mock.patch.object(Path, "is_file", only({sibling, in_tree})), mock.patch.object(
+            agent.os, "access", return_value=True
+        ):
+            self.assertEqual(agent.default_cinder_stat_bin(), str(sibling))
+        with mock.patch.object(Path, "is_file", only({in_tree})), mock.patch.object(
+            agent.os, "access", return_value=True
+        ):
+            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
+        # Non-executable placeholder sibling is skipped.
+        with mock.patch.object(Path, "is_file", only({sibling, in_tree})), mock.patch.object(
+            agent.os, "access", side_effect=lambda p, m: Path(p) != sibling
+        ):
+            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
+        with mock.patch.object(Path, "is_file", only(set())), mock.patch.object(
+            agent.shutil, "which", return_value="/opt/bin/cinder-stat"
+        ):
+            self.assertEqual(agent.default_cinder_stat_bin(), "/opt/bin/cinder-stat")
+        with mock.patch.object(Path, "is_file", only(set())), mock.patch.object(
+            agent.shutil, "which", return_value=None
+        ):
+            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
+        self.assertIs(Path.is_file, real_is_file)
+
+    def test_parse_tb_and_pcie_generic_thunderbolt5_and_rx9070(self):
+        res = agent.parse_tb_and_pcie("Thunderbolt 5 Bus\n  Speed: Up to 80 Gb/s\n", "Device ID: 0x7550\n")
+        self.assertEqual(res, {"host.tb_speed": "80 Gb/s", "host.pcie_dev": "Radeon RX 9070"})
+
+    def test_parse_tb_idle_host_port_does_not_mask_egpu(self):
+        idle = (
+            "Thunderbolt/USB4:\n\n"
+            "    Thunderbolt 5 Bus 0:\n\n"
+            "      Port:\n"
+            "        Status: No device connected\n"
+            "        Speed: Up to 80 Gb/s\n\n"
+        )
+        self.assertEqual(agent.parse_tb_and_pcie(idle, ""), {})
+        connected = idle + (
+            "    Thunderbolt/USB4 Bus 1:\n\n"
+            "      TBT5 eGPU:\n\n"
+            "        Vendor Name: NEGENT\n"
+            "        Port:\n"
+            "          Speed: 40 Gb/s\n"
+        )
+        self.assertEqual(agent.parse_tb_and_pcie(connected, "")["host.tb_speed"], "40 Gb/s")
+
+    def test_collector_pcie_dev_uses_gpu_name(self):
+        for name, expected in (("Radeon RX 9070", "Radeon RX 9070"), (None, "AMD GPU")):
+            stat = {"gpu.name": name} if name else {"gpu.util_pct": 1.0}
+            with mock.patch.object(agent, "_run", return_value=""), mock.patch.object(
+                agent.os.path, "exists", return_value=True
+            ), mock.patch.object(agent, "parse_cinder_stat_json", return_value=stat):
+                m = agent.CinderDockCollector(cinder_stat_bin="/x/cinder-stat").sample()
+            self.assertEqual(m["host.pcie_dev"], expected)
 
     def test_parse_df_volume_spaces_in_filesystem_and_mount(self):
         df_out = (
@@ -731,7 +793,7 @@ metric_inf Inf
             if cmd[:2] == ["system_profiler", "SPPCIDataType"]:
                 return ""
             if cmd[:2] == ["df", "-Pk"]:
-                return "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk6s1 1000 100 10485760 1% /Volumes/Moloch\n"
+                return "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk6s1 1000 100 10485760 1% /Volumes/ExternalSSD\n"
             if cmd and cmd[0] == "/fake/cinder-stat":
                 return json.dumps({
                     "ok": True,
@@ -758,11 +820,11 @@ metric_inf Inf
 
         mock_http.assert_not_called()
         self.assertEqual(m1["host.tb_speed"], "80 Gb/s")
-        self.assertEqual(m1["host.pcie_dev"], "Radeon R9700")
+        self.assertEqual(m1["host.pcie_dev"], "AMD GPU")
         self.assertEqual(m1["inf.vram_pct"], 62.5)
         self.assertEqual(m1["gpu.power_w"], 210)
         self.assertEqual(m2["host.tb_speed"], "80 Gb/s")
-        self.assertEqual(m2["host.pcie_dev"], "Radeon R9700")
+        self.assertEqual(m2["host.pcie_dev"], "AMD GPU")
         self.assertEqual(calls.count(["system_profiler", "SPThunderboltDataType"]), 1)
         self.assertEqual(calls.count(["system_profiler", "SPPCIDataType"]), 1)
         self.assertEqual(calls.count(["/fake/cinder-stat", "--socket", "/tmp/test.sock", "--json"]), 2)

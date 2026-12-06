@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# scripts/cinder-service.sh — install and manage macOS launchd LaunchAgents for:
+# scripts/cinder-service.sh — repo-local helper; `cinder service` is the primary
+# user-facing command. Installs and manage macOS launchd LaunchAgents for:
 #   - com.cinder.cinderd     (zero-SIP AMD RDNA 4 userspace GPU daemon)
 #   - com.cinder.loom-serve  (optional local loom-serve HTTP inference server)
 #   - com.cinder.dock-agent  (optional Negent Dockr ESP32 telemetry publisher)
@@ -61,7 +62,7 @@ Install options:
   --listen ADDR              loom-serve listen host:port (default: $LOOM_LISTEN)
   --no-loom                  Install cinderd without com.cinder.loom-serve
   --dock-host URL            Primary Negent Dockr URL (default: $DOCK_HOST)
-  --dock-fallback-host URL   Fallback Negent Dockr URL (e.g. http://192.168.0.182)
+  --dock-fallback-host URL   Fallback Negent Dockr URL (e.g. http://192.0.2.10)
   --dock-interval SEC        Telemetry push interval (default: $DOCK_INTERVAL)
   --dock-volume PATH         Specific /Volumes/<name> mount to report
   --no-dock                  Do not install com.cinder.dock-agent
