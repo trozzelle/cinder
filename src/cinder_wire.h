@@ -124,6 +124,8 @@ enum cinder_op {
 
 	/* Daemon telemetry & introspection (AMDGPU_INFO + bridge stats + clients) */
 	CINDER_OP_TELEMETRY         = 0x10,
+	CINDER_OP_POWER_GET         = 0x11,
+	CINDER_OP_POWER_SET         = 0x12,
 
 	/* Path 2: Native Compute / HSA (rt/kfd_session.h / libhsa-runtime64) */
 	CINDER_OP_HSA_INFO          = 0x100,
@@ -305,6 +307,8 @@ struct cinder_sysfs_entry_hdr {
 #define CINDER_SENSOR_MCLK_VALID   (1u << 4)
 #define CINDER_SENSOR_VDDGFX_VALID (1u << 5)
 #define CINDER_SENSOR_MEM_VALID    (1u << 6)
+#define CINDER_SENSOR_POWER_CAP_VALID (1u << 7)
+#define CINDER_SENSOR_FAN_VALID       (1u << 8)
 
 struct cinder_telemetry_resp {
 	uint16_t vendor_id;
@@ -335,11 +339,126 @@ struct cinder_telemetry_resp {
 	uint64_t irq_handled_count;
 	char     product_name[64];
 	char     client_names[128];  /* comma-separated active client comms */
-	uint64_t reserved_tail[4];
+	uint16_t power_cap_w;         /* active sustained PPT limit (W) */
+	uint16_t power_cap_default_w; /* stock VBIOS sustained PPT limit (W) */
+	uint16_t fan_rpm;             /* current fan speed (RPM) */
+	uint8_t  fan_pwm_pct;         /* current fan PWM duty (0..100%) */
+	uint8_t  reserved_tail_pad;
+	uint64_t reserved_tail[3];
 };
 
 CINDER_STATIC_ASSERT(sizeof(struct cinder_telemetry_resp) == 376,
 		     "cinder_telemetry_resp size must be 376 bytes");
+
+/* ------------------------------------------------------------------------- */
+/* Daemon power & acoustic management payloads (CINDER_OP_POWER_GET / SET)   */
+/* ------------------------------------------------------------------------- */
+
+#define CINDER_POWER_MAX_FAN_CURVE_POINTS 5u
+
+/* Hardware capability bits (cinder_power_state_resp.caps_mask) */
+#define CINDER_POWER_CAP_POWER_LIMIT      (1u << 0)
+#define CINDER_POWER_CAP_POWER_NOW        (1u << 1)
+#define CINDER_POWER_CAP_FAN_RPM          (1u << 2)
+#define CINDER_POWER_CAP_FAN_PWM          (1u << 3)
+#define CINDER_POWER_CAP_OVERDRIVE        (1u << 4)
+#define CINDER_POWER_CAP_ACOUSTIC_LIMIT   (1u << 5)
+#define CINDER_POWER_CAP_ACOUSTIC_TARGET  (1u << 6)
+#define CINDER_POWER_CAP_FAN_TARGET_TEMP  (1u << 7)
+#define CINDER_POWER_CAP_FAN_MIN_PWM      (1u << 8)
+#define CINDER_POWER_CAP_ZERO_RPM         (1u << 9)
+#define CINDER_POWER_CAP_FAN_CURVE        (1u << 10)
+
+/* Controllable field bits (set_mask / reset_mask / persisted_mask) */
+#define CINDER_POWER_FIELD_POWER_LIMIT     (1u << 0)
+#define CINDER_POWER_FIELD_ACOUSTIC_LIMIT  (1u << 1)
+#define CINDER_POWER_FIELD_ACOUSTIC_TARGET (1u << 2)
+#define CINDER_POWER_FIELD_FAN_TARGET_TEMP (1u << 3)
+#define CINDER_POWER_FIELD_FAN_MIN_PWM     (1u << 4)
+#define CINDER_POWER_FIELD_ZERO_RPM        (1u << 5)
+#define CINDER_POWER_FIELD_FAN_CURVE       (1u << 6)
+#define CINDER_POWER_FIELD_ALL_FAN         (CINDER_POWER_FIELD_ACOUSTIC_LIMIT | \
+					    CINDER_POWER_FIELD_ACOUSTIC_TARGET | \
+					    CINDER_POWER_FIELD_FAN_TARGET_TEMP | \
+					    CINDER_POWER_FIELD_FAN_MIN_PWM | \
+					    CINDER_POWER_FIELD_ZERO_RPM | \
+					    CINDER_POWER_FIELD_FAN_CURVE)
+#define CINDER_POWER_FIELD_ALL             (CINDER_POWER_FIELD_POWER_LIMIT | \
+					    CINDER_POWER_FIELD_ALL_FAN)
+
+/* Active configuration source bits (cinder_power_state_resp.source_mask) */
+#define CINDER_POWER_SRC_BOOT_DEFAULT      (1u << 0)
+#define CINDER_POWER_SRC_SAVED_CONFIG      (1u << 1)
+#define CINDER_POWER_SRC_CLI_OVERRIDE      (1u << 2)
+#define CINDER_POWER_SRC_LIVE_RPC          (1u << 3)
+
+/* POWER_SET request flags */
+#define CINDER_POWER_SET_FLAG_PERSIST            (1u << 0)
+#define CINDER_POWER_SET_FLAG_ALLOW_OVER_DEFAULT (1u << 1)
+
+struct cinder_power_range_u32 {
+	uint32_t current;
+	uint32_t min;
+	uint32_t max;
+};
+
+struct cinder_power_fan_curve_point {
+	uint16_t temp_c;
+	uint16_t pwm_pct;
+};
+
+struct cinder_power_state_resp {
+	uint32_t caps_mask;
+	uint32_t source_mask;
+	uint32_t persisted_mask;
+	int32_t  persist_err;            /* 0 or -CINDER_LX_* if save failed */
+	uint32_t power_now_w;
+	uint32_t power_limit_current_w;
+	uint32_t power_limit_default_w;
+	uint32_t power_limit_min_w;
+	uint32_t power_limit_max_w;
+	uint32_t fan_rpm;
+	uint32_t fan_pwm_pct;            /* 0..100 */
+	uint32_t fan_pwm_raw;            /* 0..255 */
+	struct cinder_power_range_u32 acoustic_limit_rpm;
+	struct cinder_power_range_u32 acoustic_target_rpm;
+	struct cinder_power_range_u32 fan_target_temp_c;
+	struct cinder_power_range_u32 fan_min_pwm_pct;
+	struct cinder_power_range_u32 zero_rpm_enable;
+	uint32_t fan_curve_count;        /* 0..5 */
+	uint32_t fan_curve_temp_min;
+	uint32_t fan_curve_temp_max;
+	uint32_t fan_curve_pwm_min;
+	uint32_t fan_curve_pwm_max;
+	uint32_t reserved0;
+	struct cinder_power_fan_curve_point fan_curve[CINDER_POWER_MAX_FAN_CURVE_POINTS];
+	char     config_path[256];       /* NUL-terminated active power.json path, or "" */
+	uint64_t reserved_tail[4];
+};
+
+struct cinder_power_set_req {
+	uint32_t set_mask;
+	uint32_t reset_mask;
+	uint32_t flags;
+	uint32_t power_limit_w;
+	uint32_t acoustic_limit_rpm;
+	uint32_t acoustic_target_rpm;
+	uint32_t fan_target_temp_c;
+	uint32_t fan_min_pwm_pct;
+	uint32_t zero_rpm_enable;
+	uint32_t fan_curve_count;
+	struct cinder_power_fan_curve_point fan_curve[CINDER_POWER_MAX_FAN_CURVE_POINTS];
+	uint32_t reserved[5];
+};
+
+CINDER_STATIC_ASSERT(sizeof(struct cinder_power_range_u32) == 12,
+		     "cinder_power_range_u32 must be 12 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_power_fan_curve_point) == 4,
+		     "cinder_power_fan_curve_point must be 4 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_power_state_resp) == 440,
+		     "cinder_power_state_resp must be 440 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_power_set_req) == 80,
+		     "cinder_power_set_req must be 80 bytes");
 
 /* ------------------------------------------------------------------------- */
 /* Path 2: Native Compute / HSA payloads                                     */

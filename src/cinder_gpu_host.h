@@ -26,6 +26,7 @@ extern "C" {
 #endif
 
 #define CINDER_PP_PCIE_DPM_MASK 0x4u
+#define CINDER_PP_OVERDRIVE_MASK 0x4000u
 
 struct pci_dev;
 struct cinder_gpu_host;
@@ -34,6 +35,7 @@ struct cinder_gpu_host_config {
 	struct cinder_bridge_config bridge;
 	const char  *tag;                    /* stderr log prefix (default "cinder") */
 	bool         allow_pcie_dpm;         /* false => clear PP_PCIE_DPM_MASK (TB5 invariant) */
+	bool         enable_overdrive;       /* true => set PP_OVERDRIVE_MASK (power/fan tuning) */
 	bool         override_pp_mask;       /* true => set amdgpu_pp_feature_mask = pp_feature_mask */
 	unsigned int pp_feature_mask;        /* used only when override_pp_mask is true */
 	bool         enable_display;         /* false => linuxu_driver_set_display(0) */

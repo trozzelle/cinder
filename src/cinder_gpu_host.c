@@ -195,6 +195,7 @@ void cinder_gpu_host_config_init(struct cinder_gpu_host_config *cfg)
 	cfg->bridge.irq_poll_us     = 200;
 	cfg->tag                    = "cinder";
 	cfg->allow_pcie_dpm         = false;
+	cfg->enable_overdrive       = false;
 	cfg->override_pp_mask       = false;
 	cfg->pp_feature_mask        = 0;
 	cfg->enable_display         = false;
@@ -275,8 +276,11 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 	(void)linuxu_driver_set_display(eff.enable_display ? 1 : 0);
 	if (eff.override_pp_mask) {
 		amdgpu_pp_feature_mask = eff.pp_feature_mask;
-	} else if (!eff.allow_pcie_dpm) {
-		amdgpu_pp_feature_mask &= ~CINDER_PP_PCIE_DPM_MASK;
+	} else {
+		if (eff.enable_overdrive)
+			amdgpu_pp_feature_mask |= CINDER_PP_OVERDRIVE_MASK;
+		if (!eff.allow_pcie_dpm)
+			amdgpu_pp_feature_mask &= ~CINDER_PP_PCIE_DPM_MASK;
 	}
 	local_info.pp_feature_mask = amdgpu_pp_feature_mask;
 
