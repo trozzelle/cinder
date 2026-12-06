@@ -75,6 +75,88 @@ static void test_formatters()
 	assert(e["rid"].as_string() == "rid-1");
 	assert(e["n_tokens"].as_int() == 10);
 	assert(e["trace_id"].as_string() == "rid-1");
+
+	/* Rich Wave 2 token fields + selective formatting */
+	ScopeTokenEvent rich;
+	rich.index         = 5u;
+	rich.token_id      = 17;
+	rich.text          = "hello";
+	rich.prob          = 0.8f;
+	rich.entropy       = 0.3f;
+	rich.n_layers      = 4u;
+	rich.lens_is_jlens = true;
+
+	TokenLensRow lr0{};
+	lr0.layer         = 0u;
+	lr0.top_k         = 2u;
+	lr0.ids[0]        = 1;
+	lr0.ids[1]        = 2;
+	lr0.prob_bytes[0] = 10u;
+	lr0.prob_bytes[1] = 40u;
+	TokenLensRow lr3{};
+	lr3.layer         = 3u;
+	lr3.top_k         = 1u;
+	lr3.ids[0]        = 5;
+	lr3.prob_bytes[0] = 0u;
+	rich.lens_active.push_back(lr0);
+	rich.lens_active.push_back(lr3);
+
+	TokenLensRow ll0{};
+	ll0.layer         = 0u;
+	ll0.top_k         = 1u;
+	ll0.ids[0]        = 4;
+	ll0.prob_bytes[0] = 20u;
+	rich.lens_logit.push_back(ll0);
+
+	rich.step.write_k       = 2u;
+	rich.step.writes        = {0.1f, 0.2f, 0.3f, 0.4f};
+	rich.step.shares        = {0.25f, 0.75f};
+	rich.step.read_k        = 2u;
+	rich.step.reads         = {0.5f, 0.5f, 0.6f, 0.4f};
+	rich.step.n_moe_layers  = 2u;
+	rich.step.expert_k      = 2u;
+	rich.step.expert_ids    = {1, 3, 0, 2};
+	rich.step.expert_shares = {200, 55, 180, 75};
+
+	JsonValue rt;
+	assert(json_parse(format_token_event("rid-rich", rich, tok), rt) == 0);
+	assert(rt["lens_by"].as_string() == "jlens");
+	assert(rt["lens"].is_array() && rt["lens"].as_array().size() == 2u);
+	assert(rt["lens10"].is_object() && rt["lens10"]["k"].as_int() == 2);
+	assert(rt["lens10"]["l"].is_array() && rt["lens10"]["l"].as_array().size() == 2u);
+	assert(rt["lens_logit"].is_array() && rt["lens_logit"].as_array().size() == 1u);
+	assert(rt["lens10_logit"].is_object() && rt["lens10_logit"]["k"].as_int() == 1);
+	assert(rt["experts"].is_array() && rt["experts"].as_array().size() == 4u);
+	assert(rt["expert_w"].is_array() && rt["expert_w"].as_array().size() == 4u);
+	assert(rt["expert_k"].as_int() == 2);
+	assert(rt["writes"].is_array() && rt["writes"].as_array().size() == 4u);
+	assert(rt["write_k"].as_int() == 2);
+	assert(rt["shares"].is_array() && rt["shares"].as_array().size() == 2u);
+	assert(rt["reads"].is_array() && rt["reads"].as_array().size() == 4u);
+	assert(rt["read_k"].as_int() == 2);
+
+	/* Logit-only mode omits lens_logit/lens10_logit */
+	rich.lens_is_jlens = false;
+	rich.lens_logit.clear();
+	JsonValue rt_logit;
+	assert(json_parse(format_token_event("rid-rich", rich, tok), rt_logit) == 0);
+	assert(rt_logit["lens_by"].as_string() == "logit");
+	assert(rt_logit.find("lens_logit") == nullptr);
+	assert(rt_logit.find("lens10_logit") == nullptr);
+
+	/* Flag omissions */
+	JsonValue rt_min;
+	assert(json_parse(format_token_event("rid-rich", rich, tok, false, false, false), rt_min) == 0);
+	assert(rt_min.find("experts") == nullptr);
+	assert(rt_min.find("lens") == nullptr);
+	assert(rt_min.find("writes") == nullptr);
+	assert(rt_min.find("shares") == nullptr);
+
+	JsonValue cap;
+	assert(json_parse(format_capped_event("rid-cap", 128u), cap) == 0);
+	assert(cap["type"].as_string() == "capped");
+	assert(cap["rid"].as_string() == "rid-cap");
+	assert(cap["tokens"].as_int() == 128);
 }
 
 static void test_hub_fanout_and_isolation()
@@ -209,6 +291,95 @@ static void test_fast_disconnect()
 	::close(fds[0]);
 }
 
+static void test_flag_filtering_and_capped()
+{
+	ScopeLiveHub      hub(100u);
+	std::atomic<bool> stop{false};
+	Tokenizer         tok;
+
+	int fds_min[2]{-1, -1}, fds_exp[2]{-1, -1}, fds_lw[2]{-1, -1};
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds_min) == 0);
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds_exp) == 0);
+	assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds_lw) == 0);
+
+	uint64_t s_min = hub.subscribe("c-filt", false, false, false, fds_min[0]);
+	uint64_t s_exp = hub.subscribe("c-filt", true, false, false, fds_exp[0]);
+	uint64_t s_lw  = hub.subscribe("c-filt", false, true, true, fds_lw[0]);
+	assert(s_min != 0u && s_exp != 0u && s_lw != 0u);
+
+	assert(hub.client_capture_flags("c-filt") ==
+	       (kScopeCaptureRouting | kScopeCaptureLens | kScopeCaptureWrites));
+	assert(hub.client_capture_flags("missing") == kScopeCaptureNone);
+
+	std::thread t1([&] { hub.serve_sse_loop(s_min, stop); });
+	std::thread t2([&] { hub.serve_sse_loop(s_exp, stop); });
+	std::thread t3([&] { hub.serve_sse_loop(s_lw, stop); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+	ScopeTokenEvent ev;
+	ev.index    = 0u;
+	ev.token_id = 3;
+	ev.text     = "ok";
+	ev.prob     = 0.9f;
+	ev.entropy  = 0.1f;
+	ev.n_layers = 2u;
+	TokenLensRow lr{};
+	lr.layer         = 0u;
+	lr.top_k         = 1u;
+	lr.ids[0]        = 3;
+	lr.prob_bytes[0] = 2u;
+	ev.lens_active.push_back(lr);
+	ev.step.write_k       = 1u;
+	ev.step.writes        = {0.4f, 0.6f};
+	ev.step.shares        = {0.4f, 0.6f};
+	ev.step.n_moe_layers  = 1u;
+	ev.step.expert_k      = 2u;
+	ev.step.expert_ids    = {0, 1};
+	ev.step.expert_shares = {200, 55};
+
+	hub.broadcast_start("c-filt", "r-filt", "m-filt");
+	hub.broadcast_token("c-filt", "r-filt", ev, tok);
+	hub.broadcast_capped("c-filt", "r-filt", 10u);
+	hub.broadcast_end("c-filt", "r-filt", 11u, "r-filt");
+
+	std::string out_min = read_nonblocking_until(fds_min[1], "\"end\"");
+	std::string out_exp = read_nonblocking_until(fds_exp[1], "\"end\"");
+	std::string out_lw  = read_nonblocking_until(fds_lw[1], "\"end\"");
+
+	assert(out_min.find("\"token\"") != std::string::npos);
+	assert(out_min.find("\"experts\"") == std::string::npos);
+	assert(out_min.find("\"lens\"") == std::string::npos);
+	assert(out_min.find("\"writes\"") == std::string::npos);
+	assert(out_min.find("\"type\":\"capped\"") != std::string::npos);
+
+	assert(out_exp.find("\"experts\"") != std::string::npos);
+	assert(out_exp.find("\"expert_w\"") != std::string::npos);
+	assert(out_exp.find("\"lens\"") == std::string::npos);
+	assert(out_exp.find("\"writes\"") == std::string::npos);
+	assert(out_exp.find("\"type\":\"capped\"") != std::string::npos);
+
+	assert(out_lw.find("\"lens\"") != std::string::npos);
+	assert(out_lw.find("\"lens10\"") != std::string::npos);
+	assert(out_lw.find("\"writes\"") != std::string::npos);
+	assert(out_lw.find("\"shares\"") != std::string::npos);
+	assert(out_lw.find("\"experts\"") == std::string::npos);
+	assert(out_lw.find("\"type\":\"capped\"") != std::string::npos);
+
+	hub.unsubscribe(s_exp);
+	assert(hub.client_capture_flags("c-filt") == (kScopeCaptureLens | kScopeCaptureWrites));
+
+	hub.shutdown();
+	t1.join();
+	t2.join();
+	t3.join();
+	::close(fds_min[0]);
+	::close(fds_min[1]);
+	::close(fds_exp[0]);
+	::close(fds_exp[1]);
+	::close(fds_lw[0]);
+	::close(fds_lw[1]);
+}
+
 int main()
 {
 	std::signal(SIGPIPE, SIG_IGN);
@@ -217,6 +388,7 @@ int main()
 	test_hub_backpressure();
 	test_subscriber_cap();
 	test_fast_disconnect();
+	test_flag_filtering_and_capped();
 	std::printf("test_scope_live: PASS\n");
 	return 0;
 }

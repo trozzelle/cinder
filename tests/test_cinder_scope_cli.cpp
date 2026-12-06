@@ -7,6 +7,7 @@
  */
 
 #include "cli/cinder_scope.h"
+#include "scope_store.h"
 #include "json.h"
 
 #include <arpa/inet.h>
@@ -16,6 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <netinet/in.h>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -299,6 +302,323 @@ void test_chat_map_entry_path_fallback()
 	assert(m.find("thinking_format") && m.find("thinking_format")->as_string() == "qwen3");
 	assert(m.find("edit") && m.find("edit")->as_bool() == true);
 }
+
+class ScopedTempDir {
+public:
+	explicit ScopedTempDir(const std::string &prefix)
+	{
+		static uint64_t seq = 0u;
+		path_ = std::filesystem::temp_directory_path() /
+			(prefix + "_" + std::to_string(::getpid()) + "_" + std::to_string(++seq));
+		std::error_code ec;
+		std::filesystem::remove_all(path_, ec);
+		std::filesystem::create_directories(path_, ec);
+	}
+	~ScopedTempDir()
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(path_, ec);
+	}
+	const std::filesystem::path &path() const { return path_; }
+
+private:
+	std::filesystem::path path_;
+};
+
+void write_minimal_safetensors(const std::filesystem::path &path,
+			       const std::string &tensor_name,
+			       const std::string &dtype,
+			       const std::vector<size_t> &shape,
+			       const std::vector<uint8_t> &data)
+{
+	cinder::JsonValue::Object hdr;
+	cinder::JsonValue::Object t;
+	t["dtype"] = cinder::JsonValue(dtype);
+	cinder::JsonValue::Array sh;
+	for (size_t d : shape)
+		sh.push_back(cinder::JsonValue(static_cast<double>(d)));
+	t["shape"] = cinder::JsonValue(std::move(sh));
+	cinder::JsonValue::Array offs;
+	offs.push_back(cinder::JsonValue(0.0));
+	offs.push_back(cinder::JsonValue(static_cast<double>(data.size())));
+	t["data_offsets"] = cinder::JsonValue(std::move(offs));
+	hdr[tensor_name] = cinder::JsonValue(std::move(t));
+	std::string hdr_str = cinder::json_stringify(cinder::JsonValue(std::move(hdr)));
+	uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+
+	std::ofstream ofs(path, std::ios::binary);
+	ofs.write(reinterpret_cast<const char *>(&hdr_len), 8);
+	ofs.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+	ofs.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+void test_parse_wave2_scope_cli_args()
+{
+	ScopeCliArgs out;
+	std::string err;
+
+	/* traces */
+	assert(parse_scope_cli_args({"traces"}, out, err) == 0);
+	assert(out.subcommand == ScopeSubcommand::Traces);
+	assert(out.traces.action == ScopeTracesAction::List);
+	assert(out.traces.limit == 50u);
+
+	assert(parse_scope_cli_args({"traces", "list", "--model", "qwen", "--limit=10", "--json"}, out, err) == 0);
+	assert(out.traces.action == ScopeTracesAction::List);
+	assert(out.traces.model == "qwen");
+	assert(out.traces.limit == 10u);
+	assert(out.traces.json);
+
+	assert(parse_scope_cli_args({"traces", "show", "tr-1", "--json"}, out, err) == 0);
+	assert(out.traces.action == ScopeTracesAction::Show);
+	assert(out.traces.trace_id == "tr-1");
+	assert(out.traces.json);
+
+	assert(parse_scope_cli_args({"traces", "rm", "tr-1"}, out, err) == 0);
+	assert(out.traces.action == ScopeTracesAction::Rm);
+	assert(out.traces.trace_id == "tr-1");
+
+	assert(parse_scope_cli_args({"traces", "show"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"traces", "rm"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"traces", "bogus"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"traces", "list", "--limit", "0"}, out, err) == -EINVAL);
+
+	/* experts */
+	assert(parse_scope_cli_args({"experts", "specialists", "--layer", "3", "--model", "m", "--client=c", "--json"}, out, err) == 0);
+	assert(out.subcommand == ScopeSubcommand::Experts);
+	assert(out.experts.action == ScopeExpertsAction::Specialists);
+	assert(out.experts.has_layer && out.experts.layer == 3u);
+	assert(out.experts.model == "m" && out.experts.client == "c" && out.experts.json);
+
+	assert(parse_scope_cli_args({"experts", "specialists", "5"}, out, err) == 0);
+	assert(out.experts.has_layer && out.experts.layer == 5u);
+
+	assert(parse_scope_cli_args({"experts", "expert", "2", "17", "--url", "http://127.0.0.1:18080"}, out, err) == 0);
+	assert(out.experts.action == ScopeExpertsAction::Expert);
+	assert(out.experts.has_layer && out.experts.layer == 2u);
+	assert(out.experts.has_expert && out.experts.expert_id == 17u);
+
+	assert(parse_scope_cli_args({"experts", "grid", "4", "--json"}, out, err) == 0);
+	assert(out.experts.action == ScopeExpertsAction::Grid);
+	assert(out.experts.has_layer && out.experts.layer == 4u);
+
+	assert(parse_scope_cli_args({"experts", "specialists"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"experts", "expert", "2"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"experts", "grid"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"experts", "unknown"}, out, err) == -EINVAL);
+
+	/* import */
+	assert(parse_scope_cli_args({"import", "/tmp/ms", "--model", "qwen", "--layers", "24", "--d-model=2048", "--json"}, out, err) == 0);
+	assert(out.subcommand == ScopeSubcommand::Import);
+	assert(out.import_args.metalscope_dir == "/tmp/ms");
+	assert(out.import_args.model == "qwen");
+	assert(out.import_args.n_layers == 24u);
+	assert(out.import_args.d_model == 2048u);
+	assert(out.import_args.json);
+
+	assert(parse_scope_cli_args({"import", "/tmp/ms"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"import", "--model", "qwen"}, out, err) == -EINVAL);
+}
+
+void test_cmd_scope_traces_end_to_end()
+{
+	ScopedTempDir dir("cinder_cli_traces");
+	::setenv("CINDER_SCOPE_DIR", dir.path().c_str(), 1);
+
+	{
+		cinder::scope::ScopeStore store;
+		std::string err;
+		assert(store.open(dir.path().string(), &err) == 0);
+
+		cinder::scope::ScopeTraceWrite tw;
+		tw.trace_id = "tr-cli-1";
+		tw.rid = "rid-cli-1";
+		tw.model_id = "test-model";
+		tw.prompt_tokens = {1, 2};
+		tw.reply_tokens = {3, 4, 5};
+		tw.decode_tps = 25.0;
+		assert(store.write_trace_sync(tw, &err) == 0);
+	}
+
+	ScopeTracesArgs list_args;
+	list_args.action = ScopeTracesAction::List;
+	list_args.json = true;
+	assert(cmd_scope_traces(list_args) == 0);
+
+	ScopeTracesArgs show_args;
+	show_args.action = ScopeTracesAction::Show;
+	show_args.trace_id = "tr-cli-1";
+	assert(cmd_scope_traces(show_args) == 0);
+
+	ScopeTracesArgs rm_args;
+	rm_args.action = ScopeTracesAction::Rm;
+	rm_args.trace_id = "tr-cli-1";
+	assert(cmd_scope_traces(rm_args) == 0);
+
+	/* Missing trace returns non-zero */
+	assert(cmd_scope_traces(show_args) != 0);
+	assert(cmd_scope_traces(rm_args) != 0);
+
+	::unsetenv("CINDER_SCOPE_DIR");
+}
+
+void test_cmd_scope_experts_end_to_end()
+{
+	int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+	assert(lfd >= 0);
+	int one = 1;
+	::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+	struct sockaddr_in addr {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = 0;
+	assert(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+	socklen_t alen = sizeof(addr);
+	assert(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+	uint16_t port = ntohs(addr.sin_port);
+	assert(::listen(lfd, 8) == 0);
+
+	std::vector<std::string> seen_paths;
+	std::thread srv([&]() {
+		for (int req_idx = 0; req_idx < 4; ++req_idx) {
+			int cfd = ::accept(lfd, nullptr, nullptr);
+			if (cfd < 0)
+				break;
+			char buf[2048];
+			ssize_t rn = ::recv(cfd, buf, sizeof(buf) - 1, 0);
+			std::string req(buf, rn > 0 ? static_cast<size_t>(rn) : 0u);
+			size_t sp1 = req.find(' ');
+			size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1u) : std::string::npos;
+			std::string path = (sp1 != std::string::npos && sp2 != std::string::npos)
+				? req.substr(sp1 + 1u, sp2 - sp1 - 1u) : "";
+			seen_paths.push_back(path);
+
+			std::string body;
+			std::string status_line = "HTTP/1.1 200 OK\r\n";
+			if (req_idx == 0) {
+				body = R"({"against":"tally","experts":[{"e":0,"top":["foo","bar"]}]})";
+			} else if (req_idx == 1) {
+				body = R"({"tokens":100,"against":"tally","ranked":4,"e":3,"n":42,"share":0.25,"rank":1,"top":[["foo",3.1,10]],"overlaps":[]})";
+			} else if (req_idx == 2) {
+				body = R"({"cols":4,"rows":4,"num_experts":16,"sample_tokens":100,"pos":[0,1]})";
+			} else {
+				status_line = "HTTP/1.1 404 Not Found\r\n";
+				body = R"({"detail":"layer out of range"})";
+			}
+			std::string resp = status_line +
+				"Content-Type: application/json\r\n"
+				"Content-Length: " + std::to_string(body.size()) + "\r\n"
+				"Connection: close\r\n\r\n" + body;
+			ssize_t wn = ::send(cfd, resp.data(), resp.size(), 0);
+			(void)wn;
+			::close(cfd);
+		}
+	});
+
+	const std::string base_url = "http://127.0.0.1:" + std::to_string(port);
+
+	ScopeExpertsArgs a0;
+	a0.action = ScopeExpertsAction::Specialists;
+	a0.layer = 1u;
+	a0.model = "qwen/30b";
+	a0.url = base_url;
+	assert(cmd_scope_experts(a0) == 0);
+
+	ScopeExpertsArgs a1;
+	a1.action = ScopeExpertsAction::Expert;
+	a1.layer = 1u;
+	a1.expert_id = 3u;
+	a1.url = base_url;
+	a1.json = false;
+	assert(cmd_scope_experts(a1) == 0);
+
+	ScopeExpertsArgs a2;
+	a2.action = ScopeExpertsAction::Grid;
+	a2.layer = 2u;
+	a2.url = base_url;
+	assert(cmd_scope_experts(a2) == 0);
+
+	ScopeExpertsArgs a3 = a2;
+	assert(cmd_scope_experts(a3) != 0);
+
+	srv.join();
+	::close(lfd);
+
+	assert(seen_paths.size() == 4u);
+	assert(seen_paths[0] == "/scope/api/experts/specialists?layer=1&model=qwen%2F30b");
+	assert(seen_paths[1] == "/scope/api/experts/expert?layer=1&e=3");
+	assert(seen_paths[2] == "/scope/api/experts/grid?layer=2");
+}
+
+void test_cmd_scope_import_end_to_end()
+{
+	ScopedTempDir scope_dir("cinder_cli_import_store");
+	ScopedTempDir ms_dir("cinder_cli_import_ms");
+	::setenv("CINDER_SCOPE_DIR", scope_dir.path().c_str(), 1);
+
+	const uint32_t L = 2u;
+	const uint32_t D = 4u;
+	const std::filesystem::path lens_dir = ms_dir.path() / "lenses" / "test_ckpt" / "jlens-v1";
+	const std::filesystem::path concept_dir = ms_dir.path() / "concepts" / "test_ckpt" / "truth";
+	std::filesystem::create_directories(lens_dir);
+	std::filesystem::create_directories(concept_dir);
+
+	std::vector<uint8_t> jlens_bytes(L * D * D * sizeof(float), 0u);
+	write_minimal_safetensors(lens_dir / "jlens.safetensors", "weights", "F32", {L, D, D}, jlens_bytes);
+	{
+		std::ofstream mf(lens_dir / "meta.json");
+		mf << R"({"hf_model":"test-model","n_prompts":10,"hit10":0.5,"fitted_layers":2})";
+	}
+
+	std::vector<uint8_t> vec_bytes(D * sizeof(float), 0u);
+	write_minimal_safetensors(concept_dir / "vectors.safetensors", "layer_0", "F32", {D}, vec_bytes);
+	{
+		std::ofstream pf(concept_dir / "profile.json");
+		pf << R"({"name":"truth","layers":[0,1]})";
+	}
+
+	/* Explicit --layers and --d-model */
+	ScopeImportArgs imp_explicit;
+	imp_explicit.metalscope_dir = ms_dir.path().string();
+	imp_explicit.model = "test-model";
+	imp_explicit.n_layers = L;
+	imp_explicit.d_model = D;
+	imp_explicit.json = true;
+	assert(cmd_scope_import(imp_explicit) == 0);
+	{
+		cinder::scope::ScopeStore verify_store;
+		std::string verr;
+		assert(verify_store.open(scope_dir.path().string(), &verr) == 0);
+		auto lenses = verify_store.list_lenses("test-model", L, D);
+		assert(lenses.size() == 1u);
+		assert(verify_store.count_concepts("test-model") == 1u);
+	}
+	/* Unregistered model without dims must fail */
+	ScopeImportArgs imp_missing;
+	imp_missing.metalscope_dir = ms_dir.path().string();
+	imp_missing.model = "unregistered-model";
+	assert(cmd_scope_import(imp_missing) != 0);
+
+	/* Auto-resolved dims from registered ScopeModelRecord */
+	{
+		cinder::scope::ScopeStore store;
+		std::string err;
+		assert(store.open(scope_dir.path().string(), &err) == 0);
+		cinder::scope::ScopeModelRecord rec;
+		rec.model_id = "test-model";
+		rec.checkpoint_id = "ckpt-test";
+		rec.n_layers = L;
+		rec.d_model = D;
+		assert(store.upsert_model(rec, &err) == 0);
+	}
+	ScopeImportArgs imp_auto;
+	imp_auto.metalscope_dir = ms_dir.path().string();
+	imp_auto.model = "test-model";
+	assert(cmd_scope_import(imp_auto) == 0);
+
+	::unsetenv("CINDER_SCOPE_DIR");
+}
 } /* namespace */
 
 int main()
@@ -311,6 +631,10 @@ int main()
 	test_ipv6_base_url();
 	test_chunked_http_get_loopback();
 	test_chat_map_entry_path_fallback();
+	test_parse_wave2_scope_cli_args();
+	test_cmd_scope_traces_end_to_end();
+	test_cmd_scope_experts_end_to_end();
+	test_cmd_scope_import_end_to_end();
 	std::printf("test_cinder_scope_cli: all tests passed\n");
 	return 0;
 }

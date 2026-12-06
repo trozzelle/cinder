@@ -495,6 +495,87 @@ void test_store_hardening_regressions()
 	      "negative reply_count clamped to 0 must return -ENOENT");
 }
 
+void test_delete_trace_and_checkpoint_artifacts()
+{
+	ScopedTempDir dir("cinder_scope_store_del");
+	ScopedTempDir outside("cinder_scope_store_outside");
+	ScopeStore store;
+	std::string err;
+	CHECK(store.open(dir.path().string(), &err) == 0, "open failed: " + err);
+
+	ScopeModelRecord base;
+	base.model_id = "base-m";
+	base.checkpoint_id = "ckpt-base";
+	base.n_layers = 2u;
+	base.d_model = 4u;
+	CHECK(store.upsert_model(base, &err) == 0, "upsert base failed");
+
+	ScopeModelRecord linked = base;
+	linked.model_id = "linked-m";
+	linked.checkpoint_id = "ckpt-linked";
+	CHECK(store.upsert_model(linked, &err) == 0, "upsert linked failed");
+	CHECK(store.set_model_link("linked-m", "base-m", &err) == 0, "link failed");
+
+	/* lenses_dir_for_model resolves canonical link */
+	CHECK(store.lenses_dir_for_model("linked-m") == store.lenses_dir_for_model("base-m"),
+	      "lenses_dir_for_model must resolve canonical linked checkpoint");
+	CHECK(store.count_concepts("linked-m") == 0u, "initial concept count must be 0");
+	fs::create_directories(dir.path() / "checkpoints" / "ckpt-base" / "concepts" / "c1");
+	{
+		std::ofstream ofs(dir.path() / "checkpoints" / "ckpt-base" / "concepts" / "c1" / "vectors.safetensors", std::ios::binary);
+		ofs << "stub";
+	}
+	CHECK(store.count_concepts("linked-m") == 1u, "count_concepts must follow canonical link");
+
+	/* delete_trace removes DB row + routing slab, and returns -ENOENT on unknown id */
+	CHECK(store.delete_trace("missing-id", &err) == -ENOENT, "unknown id must return -ENOENT");
+
+	ScopeTraceWrite tw;
+	tw.trace_id = "tr-del-1";
+	tw.rid = "rid-del-1";
+	tw.model_id = "base-m";
+	tw.prompt_tokens = {1};
+	tw.reply_tokens = {2, 3};
+	tw.n_moe_layers = 1u;
+	tw.expert_k = 1u;
+	tw.routing_ids = {0u, 1u};
+	tw.routing_shares = {255u, 255u};
+	CHECK(store.write_trace_sync(tw, &err) == 0, "write_trace_sync failed");
+
+	ScopeTraceRecord rec;
+	CHECK(store.get_trace("tr-del-1", rec) == 0, "get_trace before delete failed");
+	const fs::path slab_path = dir.path() / rec.routing_file;
+	CHECK(fs::exists(slab_path), "routing slab must exist before delete");
+	CHECK(store.delete_trace("tr-del-1", &err) == 0, "delete_trace failed: " + err);
+	CHECK(store.get_trace("tr-del-1", rec) == -ENOENT, "get_trace after delete must return -ENOENT");
+	CHECK(!fs::exists(slab_path), "routing slab must be removed by delete_trace");
+
+	/* Symlink slab must NOT delete external target */
+	ScopeTraceWrite tw2;
+	tw2.trace_id = "tr-del-sym";
+	tw2.rid = "rid-del-sym";
+	tw2.model_id = "base-m";
+	tw2.prompt_tokens = {1};
+	tw2.reply_tokens = {2};
+	tw2.n_moe_layers = 1u;
+	tw2.expert_k = 1u;
+	tw2.routing_ids = {0u};
+	tw2.routing_shares = {255u};
+	CHECK(store.write_trace_sync(tw2, &err) == 0, "write_trace_sync tw2 failed");
+	CHECK(store.get_trace("tr-del-sym", rec) == 0, "get_trace tw2 failed");
+
+	const fs::path sym_slab = dir.path() / rec.routing_file;
+	const fs::path target_file = outside.path() / "precious.bin";
+	{
+		std::ofstream ofs(target_file, std::ios::binary);
+		ofs << "keep";
+	}
+	fs::remove(sym_slab);
+	fs::create_symlink(target_file, sym_slab);
+	CHECK(store.delete_trace("tr-del-sym", &err) == 0, "delete_trace with symlink slab should succeed");
+	CHECK(fs::exists(target_file), "symlink target outside store must NOT be deleted");
+}
+
 } /* namespace */
 
 int main()
@@ -503,6 +584,7 @@ int main()
 	test_async_traces_routing_analytics_and_grid();
 	test_metalscope_readonly_import();
 	test_store_hardening_regressions();
+	test_delete_trace_and_checkpoint_artifacts();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_scope_store: %d failure(s)\n", g_fails);
 		return 1;

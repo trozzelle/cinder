@@ -28,8 +28,14 @@ namespace cinder::scope {
 
 std::string format_start_event(const std::string &rid, const std::string &model);
 std::string format_prefill_event(const std::string &rid, uint32_t read);
-std::string format_token_event(const std::string &rid, const ScopeTokenEvent &ev, const Tokenizer &tok);
+std::string format_token_event(const std::string     &rid,
+                               const ScopeTokenEvent &ev,
+                               const Tokenizer       &tok,
+                               bool                   include_experts = true,
+                               bool                   include_lens    = true,
+                               bool                   include_writes  = true);
 std::string format_end_event(const std::string &rid, uint32_t n_tokens, const std::string &trace_id);
+std::string format_capped_event(const std::string &rid, uint32_t tokens);
 
 class ScopeLiveHub {
 public:
@@ -61,9 +67,11 @@ public:
 	                   const std::string &rid,
 	                   uint32_t           n_tokens,
 	                   const std::string &trace_id);
+	void broadcast_capped(const std::string &client_id, const std::string &rid, uint32_t tokens);
 
 	void   shutdown();
 	size_t active_subscriber_count() const;
+	uint32_t client_capture_flags(const std::string &client_id) const;
 
 private:
 	struct PendingFrame {
@@ -84,7 +92,8 @@ private:
 		bool                     closed = false;
 	};
 
-	void enqueue_to_client(const std::string &client_id, std::string json, bool lifecycle);
+	static void enqueue_to_subscriber(const std::shared_ptr<Subscriber> &sub, std::string json, bool lifecycle);
+	void        enqueue_to_client(const std::string &client_id, const std::string &json, bool lifecycle);
 
 	uint32_t                                              heartbeat_ms_ = 15000u;
 	std::atomic<bool>                                     stop_requested_{false};

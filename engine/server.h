@@ -52,6 +52,7 @@ struct ServerOptions {
 	uint32_t        max_queue               = 16u;
 	ReasoningFormat reasoning_format        = ReasoningFormat::Auto;
 	bool            default_enable_thinking = true;
+	std::string     scope_dir;
 };
 
 class CinderServer {
@@ -78,6 +79,7 @@ public:
 	uint16_t    bound_port() const { return bound_port_; }
 	bool        is_ready() const { return phase_.load(std::memory_order_acquire) == Phase::Ready; }
 	std::string model_alias() const { return model_alias_; }
+	scope::ScopeServer *scope_server() const { return scope_server_.get(); }
 
 private:
 	enum class Phase : uint8_t {

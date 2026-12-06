@@ -206,6 +206,8 @@ public:
 	int                           read_trace_routing(const std::string &trace_id_or_rid,
 							 uint32_t max_tokens,
 							 TraceRoutingSlice &out) const;
+	int                           delete_trace(const std::string &trace_id_or_rid,
+						   std::string *err = nullptr);
 	std::vector<LensStepTiming>   recent_lens_timings(const std::string &model_id, uint32_t window = 10u) const;
 
 	/* Expert analytics & spectral 2D grid */
@@ -240,6 +242,8 @@ public:
 	std::vector<LensCandidateInfo> list_lenses(const std::string &model_or_ckpt,
 						   uint32_t n_layers,
 						   uint32_t d_model) const;
+	std::string                    lenses_dir_for_model(const std::string &model_or_ckpt) const;
+	uint32_t                       count_concepts(const std::string &model_or_ckpt) const;
 
 	int import_from_metalscope(const std::string &metalscope_home,
 				   const std::string &target_model_or_ckpt,

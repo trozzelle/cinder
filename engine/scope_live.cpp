@@ -7,6 +7,7 @@
 #include "scope_live.h"
 
 #include "json.h"
+#include "scope_lens.h"
 #include "tokenizer.h"
 
 #include <cerrno>
@@ -108,7 +109,12 @@ std::string format_prefill_event(const std::string &rid, uint32_t read)
 	return json_stringify(obj);
 }
 
-std::string format_token_event(const std::string &rid, const ScopeTokenEvent &ev, const Tokenizer &tok)
+std::string format_token_event(const std::string     &rid,
+                               const ScopeTokenEvent &ev,
+                               const Tokenizer       &tok,
+                               bool                   include_experts,
+                               bool                   include_lens,
+                               bool                   include_writes)
 {
 	JsonValue obj  = JsonValue::make_object();
 	obj["type"]    = JsonValue(std::string("token"));
@@ -128,6 +134,69 @@ std::string format_token_event(const std::string &rid, const ScopeTokenEvent &ev
 	}
 	obj["alts"]     = std::move(alts);
 	obj["n_layers"] = JsonValue(static_cast<int64_t>(ev.n_layers));
+
+	if (include_lens && !ev.lens_active.empty()) {
+		JsonValue lens_top1;
+		const bool has_top1 = pack_lens_top1(ev.lens_active, tok, lens_top1);
+		JsonValue lens10_val;
+		const bool has_lens10 = pack_lens10(ev.lens_active, tok, lens10_val);
+		if (has_top1)
+			obj["lens"] = std::move(lens_top1);
+		if (has_lens10)
+			obj["lens10"] = std::move(lens10_val);
+		if (has_top1 || has_lens10)
+			obj["lens_by"] = JsonValue(std::string(ev.lens_is_jlens ? "jlens" : "logit"));
+		if (ev.lens_is_jlens && !ev.lens_logit.empty()) {
+			JsonValue logit_top1;
+			if (pack_lens_top1(ev.lens_logit, tok, logit_top1))
+				obj["lens_logit"] = std::move(logit_top1);
+			JsonValue logit10_val;
+			if (pack_lens10(ev.lens_logit, tok, logit10_val))
+				obj["lens10_logit"] = std::move(logit10_val);
+		}
+	}
+
+	if (include_experts && ev.step.expert_k > 0u && !ev.step.expert_ids.empty() &&
+	    ev.step.expert_ids.size() == ev.step.expert_shares.size()) {
+		JsonValue exp_ids = JsonValue::make_array();
+		exp_ids.as_array().reserve(ev.step.expert_ids.size());
+		for (uint16_t eid : ev.step.expert_ids)
+			exp_ids.push_back(JsonValue(static_cast<int64_t>(eid)));
+		JsonValue exp_w = JsonValue::make_array();
+		exp_w.as_array().reserve(ev.step.expert_shares.size());
+		for (uint8_t w : ev.step.expert_shares)
+			exp_w.push_back(JsonValue(static_cast<int64_t>(w)));
+		obj["experts"]  = std::move(exp_ids);
+		obj["expert_w"] = std::move(exp_w);
+		obj["expert_k"] = JsonValue(static_cast<int64_t>(ev.step.expert_k));
+	}
+
+	if (include_writes) {
+		if (ev.step.write_k > 0u && !ev.step.writes.empty()) {
+			JsonValue wr = JsonValue::make_array();
+			wr.as_array().reserve(ev.step.writes.size());
+			for (float v : ev.step.writes)
+				wr.push_back(JsonValue(static_cast<double>(v)));
+			obj["writes"]  = std::move(wr);
+			obj["write_k"] = JsonValue(static_cast<int64_t>(ev.step.write_k));
+		}
+		if (!ev.step.shares.empty()) {
+			JsonValue sh = JsonValue::make_array();
+			sh.as_array().reserve(ev.step.shares.size());
+			for (float v : ev.step.shares)
+				sh.push_back(JsonValue(static_cast<double>(v)));
+			obj["shares"] = std::move(sh);
+		}
+		if (ev.step.read_k > 0u && !ev.step.reads.empty()) {
+			JsonValue rd = JsonValue::make_array();
+			rd.as_array().reserve(ev.step.reads.size());
+			for (float v : ev.step.reads)
+				rd.push_back(JsonValue(static_cast<double>(v)));
+			obj["reads"]  = std::move(rd);
+			obj["read_k"] = JsonValue(static_cast<int64_t>(ev.step.read_k));
+		}
+	}
+
 	return json_stringify(obj);
 }
 
@@ -138,6 +207,15 @@ std::string format_end_event(const std::string &rid, uint32_t n_tokens, const st
 	obj["rid"]      = JsonValue(rid);
 	obj["n_tokens"] = JsonValue(static_cast<int64_t>(n_tokens));
 	obj["trace_id"] = JsonValue(trace_id);
+	return json_stringify(obj);
+}
+
+std::string format_capped_event(const std::string &rid, uint32_t tokens)
+{
+	JsonValue obj = JsonValue::make_object();
+	obj["type"]   = JsonValue(std::string("capped"));
+	obj["rid"]    = JsonValue(rid);
+	obj["tokens"] = JsonValue(static_cast<int64_t>(tokens));
 	return json_stringify(obj);
 }
 
@@ -268,7 +346,32 @@ void ScopeLiveHub::unsubscribe(uint64_t sub_id)
 	}
 }
 
-void ScopeLiveHub::enqueue_to_client(const std::string &client_id, std::string json, bool lifecycle)
+void ScopeLiveHub::enqueue_to_subscriber(const std::shared_ptr<Subscriber> &sub, std::string json, bool lifecycle)
+{
+	{
+		std::lock_guard<std::mutex> slk(sub->mu);
+		if (sub->closed)
+			return;
+		if (sub->queue.size() >= kMaxPendingFrames) {
+			bool dropped = false;
+			for (auto it = sub->queue.begin(); it != sub->queue.end(); ++it) {
+				if (!it->lifecycle) {
+					sub->queue.erase(it);
+					dropped = true;
+					break;
+				}
+			}
+			if (!dropped && !lifecycle)
+				return;
+			if (!dropped && lifecycle && !sub->queue.empty())
+				sub->queue.pop_front();
+		}
+		sub->queue.push_back(PendingFrame{std::move(json), lifecycle});
+	}
+	sub->cv.notify_one();
+}
+
+void ScopeLiveHub::enqueue_to_client(const std::string &client_id, const std::string &json, bool lifecycle)
 {
 	std::vector<std::shared_ptr<Subscriber>> targets;
 	{
@@ -280,29 +383,8 @@ void ScopeLiveHub::enqueue_to_client(const std::string &client_id, std::string j
 		}
 	}
 
-	for (const auto &sub : targets) {
-		{
-			std::lock_guard<std::mutex> slk(sub->mu);
-			if (sub->closed)
-				continue;
-			if (sub->queue.size() >= kMaxPendingFrames) {
-				bool dropped = false;
-				for (auto it = sub->queue.begin(); it != sub->queue.end(); ++it) {
-					if (!it->lifecycle) {
-						sub->queue.erase(it);
-						dropped = true;
-						break;
-					}
-				}
-				if (!dropped && !lifecycle)
-					continue;
-				if (!dropped && lifecycle && !sub->queue.empty())
-					sub->queue.pop_front();
-			}
-			sub->queue.push_back(PendingFrame{json, lifecycle});
-		}
-		sub->cv.notify_one();
-	}
+	for (const auto &sub : targets)
+		enqueue_to_subscriber(sub, json, lifecycle);
 }
 
 void ScopeLiveHub::broadcast_start(const std::string &client_id, const std::string &rid, const std::string &model)
@@ -320,7 +402,30 @@ void ScopeLiveHub::broadcast_token(const std::string     &client_id,
                                    const ScopeTokenEvent &ev,
                                    const Tokenizer       &tok)
 {
-	enqueue_to_client(client_id, format_token_event(rid, ev, tok), false);
+	std::vector<std::shared_ptr<Subscriber>> targets;
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		for (const auto &[id, sub] : subscribers_) {
+			(void)id;
+			if (sub->client_id == client_id)
+				targets.push_back(sub);
+		}
+	}
+	if (targets.empty())
+		return;
+
+	std::string cache[8];
+	bool        cached[8]{};
+	for (const auto &sub : targets) {
+		const uint8_t mask = (sub->want_experts ? 1u : 0u) |
+		                     (sub->want_lens    ? 2u : 0u) |
+		                     (sub->want_writes  ? 4u : 0u);
+		if (!cached[mask]) {
+			cache[mask]  = format_token_event(rid, ev, tok, sub->want_experts, sub->want_lens, sub->want_writes);
+			cached[mask] = true;
+		}
+		enqueue_to_subscriber(sub, cache[mask], false);
+	}
 }
 
 void ScopeLiveHub::broadcast_end(const std::string &client_id,
@@ -329,6 +434,11 @@ void ScopeLiveHub::broadcast_end(const std::string &client_id,
                                  const std::string &trace_id)
 {
 	enqueue_to_client(client_id, format_end_event(rid, n_tokens, trace_id), true);
+}
+
+void ScopeLiveHub::broadcast_capped(const std::string &client_id, const std::string &rid, uint32_t tokens)
+{
+	enqueue_to_client(client_id, format_capped_event(rid, tokens), true);
 }
 
 void ScopeLiveHub::shutdown()
@@ -356,6 +466,26 @@ size_t ScopeLiveHub::active_subscriber_count() const
 {
 	std::lock_guard<std::mutex> lk(mu_);
 	return subscribers_.size();
+}
+
+uint32_t ScopeLiveHub::client_capture_flags(const std::string &client_id) const
+{
+	if (stop_requested_.load(std::memory_order_acquire))
+		return kScopeCaptureNone;
+	uint32_t flags = kScopeCaptureNone;
+	std::lock_guard<std::mutex> lk(mu_);
+	for (const auto &[id, sub] : subscribers_) {
+		(void)id;
+		if (sub->client_id != client_id)
+			continue;
+		if (sub->want_experts)
+			flags |= kScopeCaptureRouting;
+		if (sub->want_lens)
+			flags |= kScopeCaptureLens;
+		if (sub->want_writes)
+			flags |= kScopeCaptureWrites;
+	}
+	return flags;
 }
 
 } /* namespace cinder::scope */

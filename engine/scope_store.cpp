@@ -1379,6 +1379,58 @@ std::vector<ScopeTraceRecord> ScopeStore::list_traces(const std::string &model_i
 	return out;
 }
 
+int ScopeStore::delete_trace(const std::string &trace_id_or_rid, std::string *err)
+{
+	if (trace_id_or_rid.empty()) {
+		set_err(err, "trace id is empty");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string trace_id;
+	std::string routing_file;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (!db_) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		SqlStmt sel;
+		if (sel.prepare(db_,
+				"SELECT trace_id, routing_file FROM traces WHERE trace_id=?1 OR rid=?1 LIMIT 1;",
+				err) != 0)
+			return -EIO;
+		sqlite3_bind_text(sel.get(), 1, trace_id_or_rid.c_str(), -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(sel.get()) != SQLITE_ROW) {
+			set_err(err, "trace not found: " + trace_id_or_rid);
+			return -ENOENT;
+		}
+		trace_id     = col_text(sel.get(), 0);
+		routing_file = col_text(sel.get(), 1);
+		root         = root_dir_;
+
+		SqlStmt del;
+		if (del.prepare(db_, "DELETE FROM traces WHERE trace_id=?1;", err) != 0)
+			return -EIO;
+		sqlite3_bind_text(del.get(), 1, trace_id.c_str(), -1, SQLITE_TRANSIENT);
+		if (sqlite3_step(del.get()) != SQLITE_DONE) {
+			set_err(err, std::string("failed to delete trace: ") + sqlite3_errmsg(db_));
+			return -EIO;
+		}
+		if (sqlite3_changes(db_) == 0) {
+			set_err(err, "trace not found: " + trace_id_or_rid);
+			return -ENOENT;
+		}
+	}
+
+	if (!root.empty() && !routing_file.empty() && is_safe_routing_rel(routing_file)) {
+		const fs::path full_path = fs::path(root) / routing_file;
+		std::error_code ec;
+		if (!fs::is_symlink(full_path, ec))
+			(void)fs::remove(full_path, ec);
+	}
+	return 0;
+}
+
 int ScopeStore::read_trace_routing(const std::string &trace_id_or_rid,
 				   uint32_t max_tokens,
 				   TraceRoutingSlice &out) const
@@ -2037,6 +2089,45 @@ std::vector<LensCandidateInfo> ScopeStore::list_lenses(const std::string &model_
 		return a.name < b.name;
 	});
 	return out;
+}
+
+std::string ScopeStore::lenses_dir_for_model(const std::string &model_or_ckpt) const
+{
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (root_dir_.empty())
+		return "";
+	const std::string canon = resolve_canonical_locked(model_or_ckpt);
+	if (canon.empty())
+		return "";
+	return (fs::path(root_dir_) / "checkpoints" / sanitize_component(canon) / "lenses").string();
+}
+
+uint32_t ScopeStore::count_concepts(const std::string &model_or_ckpt) const
+{
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty())
+			return 0u;
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty())
+		return 0u;
+	const fs::path cdir = fs::path(root) / "checkpoints" / sanitize_component(canon) / "concepts";
+	std::error_code ec;
+	if (!fs::exists(cdir, ec) || !fs::is_directory(cdir, ec))
+		return 0u;
+	uint32_t count = 0u;
+	for (const auto &ent : fs::directory_iterator(cdir, ec)) {
+		if (ec || !ent.is_directory())
+			continue;
+		const fs::path dir = ent.path();
+		if (fs::exists(dir / "vectors.safetensors", ec) || fs::exists(dir / "profile.json", ec))
+			count++;
+	}
+	return count;
 }
 
 int ScopeStore::import_from_metalscope(const std::string &metalscope_home,
