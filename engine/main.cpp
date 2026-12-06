@@ -205,6 +205,15 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+	scope::ParsedSteerSpec parsed_steer;
+	if (!steer_spec.empty()) {
+		std::string perr;
+		if (scope::parse_steer_header(steer_spec, parsed_steer, &perr) != 0) {
+			std::fprintf(stderr, "Error: invalid --steer spec: %s\n", perr.c_str());
+			return 2;
+		}
+	}
+
 	DualGpuEngine engine;
 	std::string err;
 	int rc = engine.init(opts, &err);
@@ -233,42 +242,36 @@ int main(int argc, char **argv)
 	if (!steer_spec.empty() || disable_lookup) {
 		auto plan            = std::make_shared<scope::ScopePlan>();
 		plan->disable_lookup = disable_lookup;
-		if (!steer_spec.empty()) {
-			scope::ParsedSteerSpec parsed;
-			std::string            perr;
-			if (scope::parse_steer_header(steer_spec, parsed, &perr) != 0) {
-				std::fprintf(stderr, "Error: invalid --steer spec: %s\n", perr.c_str());
+		if (!parsed_steer.clauses.empty()) {
+			scope::ScopeStore store;
+			const std::string sdir = scope_dir.empty() ? scope::default_scope_dir() : scope_dir;
+			std::string       serr;
+			if (store.open(sdir, &serr) != 0) {
+				std::fprintf(stderr, "Error: failed to open scope store '%s': %s\n",
+					     sdir.c_str(), serr.c_str());
 				engine.shutdown();
-				return 2;
+				return 1;
 			}
-			if (!parsed.clauses.empty()) {
-				scope::ScopeStore store;
-				const std::string sdir = scope_dir.empty() ? scope::default_scope_dir() : scope_dir;
-				std::string       serr;
-				if (store.open(sdir, &serr) != 0) {
-					std::fprintf(stderr, "Error: failed to open scope store '%s': %s\n",
-						     sdir.c_str(), serr.c_str());
-					engine.shutdown();
-					return 1;
-				}
-				const std::string smodel =
-					scope_model.empty()
-						? std::filesystem::path(opts.model_path).filename().string()
-						: scope_model;
-				const uint32_t n_depth = cfg.is_inkling2()
-								 ? cfg.inkling2.n_visits(cfg.n_layers)
-								 : cfg.n_layers;
-				if (scope::compile_steer_spec(store, smodel, n_depth, cfg.d_model,
-							      parsed, /*only_at_pos=*/-1,
-							      plan->steer_ops, &serr) != 0) {
-					std::fprintf(stderr, "Error: failed to compile --steer '%s': %s\n",
-						     steer_spec.c_str(), serr.c_str());
-					store.close();
-					engine.shutdown();
-					return 1;
-				}
+			std::string smodel = scope_model;
+			if (smodel.empty()) {
+				std::string trimmed = opts.model_path;
+				while (trimmed.size() > 1u && trimmed.back() == '/')
+					trimmed.pop_back();
+				smodel = std::filesystem::path(trimmed).filename().string();
+			}
+			const uint32_t n_depth = cfg.is_inkling2()
+							 ? cfg.inkling2.n_visits(cfg.n_layers)
+							 : cfg.n_layers;
+			if (scope::compile_steer_spec(store, smodel, n_depth, cfg.d_model,
+						      parsed_steer, /*only_at_pos=*/-1,
+						      plan->steer_ops, &serr) != 0) {
+				std::fprintf(stderr, "Error: failed to compile --steer '%s': %s\n",
+					     steer_spec.c_str(), serr.c_str());
 				store.close();
+				engine.shutdown();
+				return 1;
 			}
+			store.close();
 		}
 		plan->steer_signature = scope::compute_steer_signature(plan->steer_ops, plan->disable_lookup);
 		req.scope_plan        = std::move(plan);

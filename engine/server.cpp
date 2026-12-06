@@ -1151,6 +1151,28 @@ public:
 		calls_parser_.set_well_formed(well_formed);
 	}
 
+	/*
+	 * Advance UTF-8, reasoning, and tool-call stream parsers across a prefilled
+	 * assistant reply prefix (used by X-Scope-Edit) without emitting output or
+	 * counting those pre-edit tokens toward new reply stats.
+	 */
+	void prime(const Tokenizer &tok, const std::vector<int32_t> &reply_prefix)
+	{
+		for (int32_t tid : reply_prefix) {
+			if (tid >= 0 && tok.is_eos(tid))
+				continue;
+			const std::string whole = utf8_.feed(tok.decode_token(tid));
+			if (whole.empty())
+				continue;
+			const ReasoningDelta d = reasoning_.feed(whole);
+			if (tools_active_ && !d.content.empty()) {
+				std::string                 discard_text;
+				std::vector<ParsedToolCall> discard_calls;
+				calls_parser_.feed(d.content, discard_text, discard_calls);
+			}
+		}
+	}
+
 	/* The text of one generated token. */
 	void feed(const std::string &piece)
 	{
@@ -2410,6 +2432,11 @@ int CinderServer::run_exclusive_engine_task(std::function<int(DualGpuEngine &, s
 				*err = "server shutting down";
 			return -ECANCELED;
 		}
+		if (exclusive_queue_.size() >= opts_.max_queue) {
+			if (err)
+				*err = "server busy: lookup queue full";
+			return -EBUSY;
+		}
 		exclusive_queue_.push_back(task);
 	}
 	queue_cv_.notify_one();
@@ -2746,6 +2773,21 @@ void CinderServer::handle_chat_completions(int fd,
 
 	ReasoningStreamParser rparser(split_reason, false);
 	Utf8StreamBuffer utf8_buf;
+	if (!scope_err.edit_reply_prefix.empty()) {
+		for (int32_t tid : scope_err.edit_reply_prefix) {
+			if (tid >= 0 && engine_.tokenizer().is_eos(tid))
+				continue;
+			const std::string whole = utf8_buf.feed(engine_.tokenizer().decode_token(tid));
+			if (whole.empty())
+				continue;
+			const ReasoningDelta d = rparser.feed(whole);
+			if (tools_active && !d.content.empty()) {
+				std::string                 discard_text;
+				std::vector<ParsedToolCall> discard_calls;
+				tparser.feed(d.content, discard_text, discard_calls);
+			}
+		}
+	}
 	std::string full_reasoning;
 	std::string full_content;
 	bool sent_role = false;
@@ -3016,7 +3058,8 @@ void CinderServer::handle_completions(int fd,
 	const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 
 	Utf8StreamBuffer utf8_buf;
-	std::string full_text = echo ? prompt_text : "";
+	const std::string echo_prompt = echo ? (scope_err.edited ? engine_.tokenizer().decode(job->req.prompt_ids) : prompt_text) : "";
+	std::string       full_text   = echo_prompt;
 	bool echo_sent = false;
 	SseStream sse{fd, job->cancel_flag};
 	std::vector<TokenLogprob> lp_all;
@@ -3070,7 +3113,7 @@ void CinderServer::handle_completions(int fd,
 		if (stream) {
 			if (echo && !echo_sent) {
 				echo_sent = true;
-				send_sse_text(prompt_text, nullptr, nullptr);
+				send_sse_text(echo_prompt, nullptr, nullptr);
 			}
 			std::string safe = utf8_buf.feed(piece);
 			if (!safe.empty())
@@ -3113,7 +3156,7 @@ void CinderServer::handle_completions(int fd,
 	if (stream) {
 		if (echo && !echo_sent) {
 			echo_sent = true;
-			send_sse_text(prompt_text, nullptr, nullptr);
+			send_sse_text(echo_prompt, nullptr, nullptr);
 		}
 		std::string u8_rem = utf8_buf.finish();
 		if (!u8_rem.empty())
@@ -3212,6 +3255,8 @@ void CinderServer::handle_anthropic_messages(int fd,
 			     [&](const ParsedToolCall &c) {
 				     emit(builder.add_tool_use(make_anthropic_tool_use_id(), c.name, c.arguments));
 			     }});
+	if (!scope_err.edit_reply_prefix.empty())
+		router.prime(engine_.tokenizer(), scope_err.edit_reply_prefix);
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))
@@ -3341,6 +3386,8 @@ void CinderServer::handle_responses(int fd,
 			    {[&](const std::string &t) { emit(builder.add_reasoning(t)); },
 			     [&](const std::string &t) { emit(builder.add_text(t)); },
 			     [&](const ParsedToolCall &c) { emit(builder.add_function_call(make_tool_call_id(), c.name, c.arguments)); }});
+	if (!scope_err.edit_reply_prefix.empty())
+		router.prime(engine_.tokenizer(), scope_err.edit_reply_prefix);
 
 	job->on_token = [&](int32_t tok_id, const std::string &piece) {
 		if (tok_id >= 0 && engine_.tokenizer().is_eos(tok_id))

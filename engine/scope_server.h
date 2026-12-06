@@ -32,8 +32,10 @@ class ScopeStore;
 
 
 struct ScopeHookError {
-	int         http_status = 0; /* 0 = ok, else 400 / 403 / 404 / 503 */
-	std::string detail;
+	int                  http_status = 0; /* 0 = ok, else 400 / 403 / 404 / 503 */
+	std::string          detail;
+	bool                 edited = false;
+	std::vector<int32_t> edit_reply_prefix; /* base_trace.reply_tokens[0..at) when X-Scope-Edit is active */
 };
 
 struct ScopeRequestHeaders {
@@ -158,6 +160,7 @@ private:
 	                                  std::string       *warning_out = nullptr);
 	struct LookupRun {
 		std::string             trace_id;
+		std::string             rid;
 		std::string             ask_id;
 		std::atomic<bool>       cancel_flag{false};
 		std::mutex              mu;

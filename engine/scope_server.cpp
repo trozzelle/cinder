@@ -1790,13 +1790,28 @@ void ScopeServer::handle_http(int                        fd,
 			return;
 		}
 		const auto &words_arr = words_v->as_array();
-		if (words_arr.empty() || !words_arr[0].is_string()) {
+		if (words_arr.empty()) {
 			send_json_response(fd, 400, "Bad Request", make_detail_json("non-empty 'words' string array is required"));
 			return;
 		}
+		std::vector<std::string> word_list;
+		word_list.reserve(words_arr.size());
+		for (const auto &wv : words_arr) {
+			if (!wv.is_string() || wv.as_string().empty()) {
+				send_json_response(fd, 400, "Bad Request",
+						   make_detail_json("every entry in 'words' must be a non-empty string"));
+				return;
+			}
+			word_list.push_back(wv.as_string());
+		}
 		const std::string wname     = name_v->as_string();
-		const std::string word_text = words_arr[0].as_string();
 		const std::string req_model = (model_v && model_v->is_string()) ? model_v->as_string() : "";
+		std::string       joined_words;
+		for (size_t i = 0u; i < word_list.size(); ++i) {
+			if (i > 0u)
+				joined_words += ", ";
+			joined_words += word_list[i];
+		}
 
 		std::lock_guard<std::mutex> op_lk(config_op_mu_);
 		bound = snapshot_bound();
@@ -1817,59 +1832,91 @@ void ScopeServer::handle_http(int                        fd,
 		}
 
 		const uint32_t           vocab_size = bound.engine->config().vocab_size;
-		int32_t                  tok_id     = -1;
+		std::vector<int32_t>     tok_ids;
 		std::vector<std::string> cut_words;
-		if (ids_v && ids_v->is_array() && !ids_v->as_array().empty()) {
+		if (ids_v && !ids_v->is_null()) {
+			if (!ids_v->is_array() || ids_v->as_array().empty()) {
+				send_json_response(fd, 400, "Bad Request",
+						   make_detail_json("'ids' must be a non-empty array of integer token IDs"));
+				return;
+			}
 			const auto &ids_arr = ids_v->as_array();
-			if (!ids_arr[0].is_int()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("invalid token id in 'ids'"));
-				return;
-			}
-			const int64_t raw_id = ids_arr[0].as_int();
-			if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= vocab_size) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("token id out of vocabulary range"));
-				return;
-			}
-			tok_id = static_cast<int32_t>(raw_id);
-		} else {
-			std::vector<int32_t> enc = bound.engine->tokenizer().encode(word_text, false);
-			if (enc.empty()) {
-				send_json_response(fd, 400, "Bad Request", make_detail_json("word tokenized to zero tokens"));
-				return;
-			}
-			if (enc.size() > 1u) {
-				std::vector<int32_t> sp_enc = bound.engine->tokenizer().encode(" " + word_text, false);
-				if (sp_enc.size() == 1u) {
-					enc = std::move(sp_enc);
-				} else {
-					cut_words.push_back(word_text);
+			tok_ids.reserve(ids_arr.size());
+			for (const auto &iv : ids_arr) {
+				if (!iv.is_int()) {
+					send_json_response(fd, 400, "Bad Request", make_detail_json("invalid token id in 'ids'"));
+					return;
 				}
+				const int64_t raw_id = iv.as_int();
+				if (raw_id < 0 || static_cast<uint64_t>(raw_id) >= vocab_size) {
+					send_json_response(fd, 400, "Bad Request", make_detail_json("token id out of vocabulary range"));
+					return;
+				}
+				tok_ids.push_back(static_cast<int32_t>(raw_id));
 			}
-			tok_id = enc[0];
+		} else {
+			tok_ids.reserve(word_list.size());
+			for (const auto &wt : word_list) {
+				std::vector<int32_t> enc = bound.engine->tokenizer().encode(wt, false);
+				if (enc.empty()) {
+					send_json_response(fd, 400, "Bad Request", make_detail_json("word tokenized to zero tokens"));
+					return;
+				}
+				if (enc.size() > 1u) {
+					std::vector<int32_t> sp_enc = bound.engine->tokenizer().encode(" " + wt, false);
+					if (sp_enc.size() == 1u) {
+						enc = std::move(sp_enc);
+					} else {
+						cut_words.push_back(wt);
+					}
+				}
+				tok_ids.push_back(enc[0]);
+			}
 		}
 
 		std::vector<float> lm_row;
 		std::vector<float> onorm_w;
 		std::string        serr;
-		int                rc = bound.engine->extract_lm_head_row(tok_id, lm_row, onorm_w, &serr);
-		if (rc != 0) {
-			send_json_response(fd, 500, "Internal Server Error",
-					   make_detail_json(serr.empty() ? "failed to extract lm_head row" : serr));
-			return;
+		for (size_t i = 0u; i < tok_ids.size(); ++i) {
+			std::vector<float> cur_row;
+			std::vector<float> cur_onorm;
+			int                erc = bound.engine->extract_lm_head_row(tok_ids[i], cur_row, cur_onorm, &serr);
+			if (erc != 0) {
+				send_json_response(fd, 500, "Internal Server Error",
+						   make_detail_json(serr.empty() ? "failed to extract lm_head row" : serr));
+				return;
+			}
+			if (i == 0u) {
+				lm_row  = std::move(cur_row);
+				onorm_w = std::move(cur_onorm);
+			} else {
+				if (cur_row.size() != lm_row.size()) {
+					send_json_response(fd, 500, "Internal Server Error",
+							   make_detail_json("inconsistent lm_head row dimension"));
+					return;
+				}
+				for (size_t j = 0u; j < lm_row.size(); ++j)
+					lm_row[j] += cur_row[j];
+			}
+		}
+		if (tok_ids.size() > 1u) {
+			const float inv = 1.0f / static_cast<float>(tok_ids.size());
+			for (float &x : lm_row)
+				x *= inv;
 		}
 
 		std::map<std::string, ScopeTensor> tensors;
 		std::pair<uint32_t, uint32_t>      band{};
-		rc = synthesize_word_vectors(*jlens, lm_row.data(),
-					     onorm_w.empty() ? nullptr : onorm_w.data(),
-					     bound.d_model, tensors, band, &serr);
+		int rc = synthesize_word_vectors(*jlens, lm_row.data(),
+						 onorm_w.empty() ? nullptr : onorm_w.data(),
+						 bound.d_model, tensors, band, &serr);
 		if (rc != 0) {
 			send_json_response(fd, 400, "Bad Request",
 					   make_detail_json(serr.empty() ? "word vector synthesis failed" : serr));
 			return;
 		}
 
-		rc = bound.store->save_word_vectors(target_model, wname, word_text, tok_id,
+		rc = bound.store->save_word_vectors(target_model, wname, joined_words, tok_ids[0],
 						    band.first, band.second, tensors, &serr);
 		if (rc == -EEXIST) {
 			send_json_response(fd, 409, "Conflict",
@@ -1977,7 +2024,7 @@ void ScopeServer::handle_http(int                        fd,
 			bool stopped = false;
 			std::lock_guard<std::mutex> lk(lookup_mu_);
 			for (auto &[tid, run] : active_lookups_) {
-				if ((!trace_id.empty() && tid == trace_id) ||
+				if ((!trace_id.empty() && (tid == trace_id || run->rid == trace_id)) ||
 				    (!ask_id.empty() && run->ask_id == ask_id)) {
 					run->cancel_flag.store(true, std::memory_order_relaxed);
 					stopped = true;
@@ -2002,10 +2049,27 @@ void ScopeServer::handle_http(int                        fd,
 					   make_detail_json("active model does not have PLE/Engram lookup layers"));
 			return;
 		}
+		bound.store->flush();
+		ScopeTraceRecord trec;
+		if (bound.store->get_trace(trace_id, trec) != 0) {
+			send_json_response(fd, 404, "Not Found", make_detail_json("trace not found: " + trace_id));
+			return;
+		}
+		if (!trec.model_id.empty() && trec.model_id != bound.model_name) {
+			send_json_response(fd, 400, "Bad Request",
+					   make_detail_json("trace belongs to a different model: " + trec.model_id));
+			return;
+		}
+		if (trec.prompt_tokens.empty() || trec.reply_tokens.empty()) {
+			send_json_response(fd, 400, "Bad Request",
+					   make_detail_json("trace has no prompt/reply tokens to score"));
+			return;
+		}
+		const std::string canon_trace_id = trec.trace_id.empty() ? trace_id : trec.trace_id;
 
 		uint32_t    cached_ng = 0u;
 		std::string cached_payload;
-		if (bound.store->get_lookup_cache(trace_id, cached_ng, cached_payload) == 0 && !cached_payload.empty()) {
+		if (bound.store->get_lookup_cache(canon_trace_id, cached_ng, cached_payload) == 0 && !cached_payload.empty()) {
 			send_json_response(fd, 200, "OK", cached_payload);
 			return;
 		}
@@ -2014,20 +2078,21 @@ void ScopeServer::handle_http(int                        fd,
 		bool                       is_owner = false;
 		{
 			std::lock_guard<std::mutex> lk(lookup_mu_);
-			auto                        it = active_lookups_.find(trace_id);
+			auto                        it = active_lookups_.find(canon_trace_id);
 			if (it != active_lookups_.end()) {
 				run = it->second;
 			} else if (!is_again) {
 				run           = std::make_shared<LookupRun>();
-				run->trace_id = trace_id;
+				run->trace_id = canon_trace_id;
+				run->rid      = trec.rid;
 				run->ask_id   = ask_id;
-				active_lookups_.emplace(trace_id, run);
+				active_lookups_.emplace(canon_trace_id, run);
 				is_owner = true;
 			}
 		}
 
 		if (!run) {
-			send_json_response(fd, 404, "Not Found", make_detail_json("no active lookup for trace: " + trace_id));
+			send_json_response(fd, 404, "Not Found", make_detail_json("no active lookup for trace: " + canon_trace_id));
 			return;
 		}
 
@@ -2061,7 +2126,7 @@ void ScopeServer::handle_http(int                        fd,
 			run->cv.notify_all();
 			{
 				std::lock_guard<std::mutex> lk(lookup_mu_);
-				auto                        it = active_lookups_.find(trace_id);
+				auto                        it = active_lookups_.find(canon_trace_id);
 				if (it != active_lookups_.end() && it->second == run)
 					active_lookups_.erase(it);
 			}
@@ -2074,24 +2139,10 @@ void ScopeServer::handle_http(int                        fd,
 			send_json_response(fd, status, reason, payload);
 		};
 
-		ScopeTraceRecord trec;
-		if (bound.store->get_trace(trace_id, trec) != 0) {
-			finish_run(404, make_detail_json("trace not found: " + trace_id));
-			return;
-		}
-		if (!trec.model_id.empty() && trec.model_id != bound.model_name) {
-			finish_run(400, make_detail_json("trace belongs to a different model: " + trec.model_id));
-			return;
-		}
-		if (trec.prompt_tokens.empty() || trec.reply_tokens.empty()) {
-			finish_run(400, make_detail_json("trace has no prompt/reply tokens to score"));
-			return;
-		}
 		if (!bound.engine || !bound.exclusive_runner) {
 			finish_run(503, make_detail_json("engine exclusive runner unavailable"));
 			return;
 		}
-
 		std::vector<int32_t> all_tokens;
 		all_tokens.reserve(trec.prompt_tokens.size() + trec.reply_tokens.size());
 		all_tokens.insert(all_tokens.end(), trec.prompt_tokens.begin(), trec.prompt_tokens.end());
@@ -2140,7 +2191,14 @@ void ScopeServer::handle_http(int                        fd,
 		    &run->cancel_flag, &run_err);
 
 		if (run_rc == -ECANCELED) {
-			finish_run(409, make_detail_json("lookup cancelled"));
+			if (stop_requested.load(std::memory_order_acquire))
+				finish_run(503, make_detail_json("server stopping"));
+			else
+				finish_run(409, make_detail_json("lookup cancelled"));
+			return;
+		}
+		if (run_rc == -EBUSY || run_rc == -EAGAIN) {
+			finish_run(503, make_detail_json(run_err.empty() ? "server busy: lookup queue full" : run_err));
 			return;
 		}
 		if (run_rc == -EINVAL) {
@@ -2158,7 +2216,7 @@ void ScopeServer::handle_http(int                        fd,
 
 		const uint32_t    ngram = std::max<uint32_t>(1u, bound.ple_ngram_size);
 		JsonValue         ans   = JsonValue::make_object();
-		ans["trace"]            = JsonValue(trace_id);
+		ans["trace"]            = JsonValue(canon_trace_id);
 		ans["ngram"]            = JsonValue(static_cast<int64_t>(ngram));
 		JsonValue j_ids         = JsonValue::make_array();
 		JsonValue j_lp_on       = JsonValue::make_array();
@@ -2211,7 +2269,7 @@ void ScopeServer::handle_http(int                        fd,
 		ans["vocab"]       = std::move(j_vocab);
 
 		const std::string payload = json_stringify(ans);
-		(void)bound.store->put_lookup_cache(trace_id, ngram, payload);
+		(void)bound.store->put_lookup_cache(canon_trace_id, ngram, payload);
 		finish_run(200, payload);
 		return;
 	}
@@ -2238,10 +2296,22 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 {
 	if (hook_err)
 		*hook_err = ScopeHookError{};
-	if (!peer_is_loopback)
-		return RequestHookGuard{};
 
-	ScopeRequestHeaders hdrs      = parse_scope_headers(headers);
+	auto fail_hook = [&](int code, const std::string &msg) -> RequestHookGuard {
+		if (hook_err) {
+			hook_err->http_status = code;
+			hook_err->detail      = msg;
+		}
+		return RequestHookGuard{};
+	};
+
+	ScopeRequestHeaders hdrs = parse_scope_headers(headers);
+	if (!peer_is_loopback) {
+		if ((hdrs.has_steer && !hdrs.steer.empty()) || (hdrs.has_edit && !hdrs.edit.empty()))
+			return fail_hook(403, "scope steering is loopback-only");
+		return RequestHookGuard{};
+	}
+
 	const BoundSnapshot bound     = snapshot_bound();
 	const std::string   eff_model = model_name.empty() ? bound.model_name : model_name;
 
@@ -2252,15 +2322,6 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 	std::string      steer_label;
 	std::string      edit_of;
 	int32_t          edit_at = -1;
-
-	auto fail_hook = [&](int code, const std::string &msg) -> RequestHookGuard {
-		if (hook_err) {
-			hook_err->http_status = code;
-			hook_err->detail      = msg;
-		}
-		return RequestHookGuard{};
-	};
-
 	if (hdrs.has_edit && !hdrs.edit.empty()) {
 		std::string perr;
 		if (parse_edit_header(hdrs.edit, parsed_edit, &perr) != 0)
@@ -2285,6 +2346,7 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 			return fail_hook(403, "steering is disabled on this server (POST /scope/api/steer to enable)");
 
 		if (has_edit_active) {
+			bound.store->flush();
 			ScopeTraceRecord base_trace;
 			if (bound.store->get_trace(parsed_edit.rid, base_trace) != 0)
 				return fail_hook(404, "edit base trace not found: " + parsed_edit.rid);
@@ -2293,8 +2355,10 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 			if (parsed_edit.at > base_trace.reply_tokens.size())
 				return fail_hook(400, "edit token index out of range for trace " + parsed_edit.rid);
 			std::vector<int32_t> spliced = base_trace.prompt_tokens;
-			spliced.insert(spliced.end(), base_trace.reply_tokens.begin(),
-				       base_trace.reply_tokens.begin() + static_cast<ptrdiff_t>(parsed_edit.at));
+			std::vector<int32_t> reply_prefix(
+			    base_trace.reply_tokens.begin(),
+			    base_trace.reply_tokens.begin() + static_cast<ptrdiff_t>(parsed_edit.at));
+			spliced.insert(spliced.end(), reply_prefix.begin(), reply_prefix.end());
 			if (spliced.empty())
 				return fail_hook(400, "edited prompt is empty");
 			if (bound.engine) {
@@ -2317,11 +2381,24 @@ ScopeServer::RequestHookGuard ScopeServer::attach_request_hooks(
 			if (rc != 0)
 				return fail_hook(rc == -ENOENT ? 404 : 400,
 						 cerr.empty() ? "failed to compile X-Scope-Edit" : cerr);
+			if (req.constraint && !reply_prefix.empty()) {
+				ScopedConstraintCheckpoint ckpt(req.constraint.get());
+				for (int32_t tid : reply_prefix) {
+					if (!req.constraint->accept_token(tid))
+						return fail_hook(400, "edited reply prefix is incompatible with request grammar constraint");
+				}
+				/* Keep the advanced grammar state: consume the checkpoint without restoring. */
+				req.constraint->save_checkpoint();
+			}
 			req.prompt_ids            = std::move(spliced);
 			req.prefix_checkpoint_pos = 0u;
-			edit_of        = parsed_edit.rid;
-			edit_at        = static_cast<int32_t>(parsed_edit.at);
-			steer_label    = parsed_edit.steer.canonical_label;
+			if (hook_err) {
+				hook_err->edited            = true;
+				hook_err->edit_reply_prefix = std::move(reply_prefix);
+			}
+			edit_of     = parsed_edit.rid;
+			edit_at     = static_cast<int32_t>(parsed_edit.at);
+			steer_label = parsed_edit.steer.canonical_label;
 			compiled_ops.insert(compiled_ops.end(),
 					    std::make_move_iterator(edit_ops.begin()),
 					    std::make_move_iterator(edit_ops.end()));
