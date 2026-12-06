@@ -157,9 +157,9 @@ Returns server identity, capabilities, active request count, and chat/edit metad
 Opens a chunked Server-Sent Events (`text/event-stream; charset=utf-8`) stream for a client ID.
 - **Query params:**
   - `client` (string, default `""`): Matches `X-Scope-Trace-Client`.
-  - `experts` (truthy `1`/`true`/`on`/`yes`): Include `experts`, `expert_w`, `expert_k` on `token` events and activate `kScopeCaptureRouting`.
-  - `lens` (truthy): Include `lens10` (and `lens10_logit` when J-lens is active) on `token` events and activate `kScopeCaptureLens`.
-  - `writes` (truthy): Include `writes`, `write_k`, `shares`, `reads`, `read_k` on `token` events and activate `kScopeCaptureWrites`.
+  - `experts` (truthy; any non-empty value except `0`/`false`/`off`/`no`, case-insensitive): Include `experts`, `expert_w`, `expert_k` on subscriber `token` frames (MoE routing capture is always active on traced MoE requests regardless of SSE subscribers).
+  - `lens` (truthy): Include top-10 `lens10` (and `lens10_logit` when J-lens is active) alongside top-1 `lens` (and `lens_by` / `lens_logit`) on `token` events when `/scope/api/lens/layers` has `step >= 0` (connecting with `?lens=1` does not activate `kScopeCaptureLens` when `step == -1`).
+  - `writes` (truthy): Include `writes`, `write_k`, `shares`, `reads`, `read_k` on `token` events and dynamically activate `kScopeCaptureWrites` on traced requests for that client.
 - **Limits & keepalive:** Up to `16` concurrent subscribers (`503` when full); bounded queue of `512` frames per subscriber (drops non-lifecycle frames first under backpressure); `: ping\n\n` keepalive every `15000 ms`.
 - **SSE `data:` JSON event types:**
   - `start`: `{"type":"start","rid":"cinder-1","model":"...","edit":{"of":"...","at":12}}` (`edit` omitted unless `X-Scope-Edit` is active)
@@ -173,7 +173,7 @@ Opens a chunked Server-Sent Events (`text/event-stream; charset=utf-8`) stream f
 ### Traces
 
 #### `GET /scope/api/traces/:id/routing`
-Reads the packed MoE expert routing slice from the trace's binary slab (`traces/<hash>.bin`).
+Reads the packed MoE expert routing slice from the trace's binary slab (`traces/<sanitized_trace_id>_<fnv1a_64_hex(trace_id)>.routing.bin`).
 - **Query params:** `last` (integer `1..16384`, default `512`) — trailing reply tokens to return.
 - **200 OK:** `{"start": 0, "n": 128, "L": 32, "k": 8, "ids": "<base64>", "w": "<base64>"}`
   - `ids`: Base64-encoded little-endian `uint16_t[n * L * k]` expert IDs.
@@ -199,7 +199,7 @@ Returns the 2D spectral layout mapping experts to grid cells for a given MoE lay
   }
   ```
   - For non-MoE models (`n_experts == 0`), returns `cols: 32`, `sample_tokens: 0`, and `null` for `rows`/`pos`/`num_experts`/`n_layers`.
-  - Grid width is `32` columns when `num_experts > 32` (or `ceil(sqrt(num_experts))` for `<= 32`), automatically recomputed via `Accelerate` `dsyevr_` over expert co-occurrence cosine similarity after `16` tokens and at subsequent `2x` token doublings.
+  - Grid width is `32` columns when `num_experts > 32` (or `ceil(sqrt(num_experts))` for `<= 32`), automatically recomputed via `Accelerate` `dsyevr_` over expert co-occurrence positive pointwise mutual information (PPMI) after `16` tokens and at subsequent `2x` token doublings.
 
 #### `GET /scope/api/experts/specialists`
 Returns top specialist tokens (ranked by lift) for every active expert on a layer.
@@ -503,13 +503,13 @@ By default, Scope stores all state under `$CINDER_SCOPE_DIR` or `~/.cache/cinder
 
 ```text
 $CINDER_SCOPE_DIR/
-├── scope.sqlite3                         # SQLite WAL database (models, traces, expert_*, lookup_cache, jobs)
+├── scope.sqlite3                         # SQLite WAL database (models, traces, token_totals, expert_*, lookup_cache, jobs)
 ├── scope.sqlite3-wal / -shm
 ├── serving.json                          # PID/model/URL written by `cinder scope switch`
 ├── cinder-serve.log                      # Log for `cinder scope switch`
-├── cinder-serve-standalone-<pid>.log     # Log for ephemeral `--standalone` runs
+├── cinder-serve-standalone-<pid>.log     # Log for ephemeral `--standalone` runs (unlinked on exit)
 ├── traces/
-│   └── <fnv1a_64_hex(trace_id)>.bin      # Little-endian uint16_t[n*L*k] ids + uint8_t[n*L*k] shares
+│   └── <sanitized_trace_id>_<fnv1a_64_hex(trace_id)>.routing.bin  # Little-endian uint16_t[n*L*k] ids + uint8_t[n*L*k] shares
 └── checkpoints/
     └── <sanitized_checkpoint>/
         ├── lenses/<lens_name>/
@@ -524,7 +524,7 @@ $CINDER_SCOPE_DIR/
         │   └── chats.json
         └── words/<word_name>/
             ├── vectors.safetensors
-            └── meta.json
+            └── word.json
 ```
 
 ### Security & Integrity Invariants
