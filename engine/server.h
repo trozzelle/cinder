@@ -168,6 +168,9 @@ private:
 	std::deque<std::shared_ptr<PendingJob>> queue_;
 	std::deque<std::shared_ptr<EmbedJob>> embed_queue_; /* guarded by queue_mu_ */
 	std::deque<std::shared_ptr<ExclusiveTask>> exclusive_queue_; /* guarded by queue_mu_ */
+	std::shared_ptr<ExclusiveTask> exclusive_lease_task_; /* guarded by queue_mu_ */
+	bool        exclusive_lease_active_ = false;           /* guarded by queue_mu_ */
+	std::string exclusive_pause_reason_;                   /* guarded by queue_mu_ */
 	std::atomic<bool>        stop_requested_{false};
 
 	/* Active HTTP client handler threads & sockets */
@@ -213,16 +216,23 @@ private:
 					  const char *err_msg) const;
 	void record_job_metrics(const RunStats &st, uint64_t dur_us);
 
-	int enqueue_and_wait(int fd,
+	int  enqueue_and_wait(int fd,
 			     const std::shared_ptr<PendingJob> &job,
-			     const char *&reject_msg);
-	int enqueue_embed_and_wait(int fd,
+			     std::string &reject_msg);
+	int  enqueue_embed_and_wait(int fd,
 				   const std::shared_ptr<EmbedJob> &job,
-				   const char *&reject_msg);
+				   std::string &reject_msg);
 	void run_embed_job(const std::shared_ptr<EmbedJob> &job);
 	int  run_exclusive_engine_task(std::function<int(DualGpuEngine &, std::string *)> fn,
 				       std::atomic<bool> *cancel_flag,
 				       std::string *err);
+	int  run_exclusive_lease_task(const std::string &pause_reason,
+				      std::function<int(DualGpuEngine &, std::string *)> fn,
+				      std::atomic<bool> *cancel_flag,
+				      std::string *err);
+	int  run_internal_generate(const GenerateRequest &req,
+				   std::string &text_out,
+				   std::string *err);
 	void execute_exclusive_task(const std::shared_ptr<ExclusiveTask> &task);
 	/*
 	 * Shared by /v1/messages and /v1/responses: a protocol request translated into engine terms (AdapterJobSpec),

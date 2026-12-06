@@ -8,6 +8,7 @@
 #define CINDER_ENGINE_SCOPE_SERVER_H
 
 #include "scope_live.h"
+#include "scope_jobs.h"
 #include "scope_lens.h"
 #include "scope_types.h"
 
@@ -128,7 +129,9 @@ public:
 	                 const std::string &model_name,
 	                 const std::string &scope_dir,
 	                 std::string *err = nullptr,
-	                 ExclusiveRunner exclusive_runner = nullptr);
+	                 ExclusiveRunner exclusive_runner = nullptr,
+	                 ExclusiveLeaseRunner exclusive_lease_runner = nullptr,
+	                 InternalGenerateFn generate_runner = nullptr);
 	void unbind_and_flush();
 	void set_trace_cap_tokens(uint32_t cap);
 
@@ -195,6 +198,8 @@ private:
 	ExclusiveRunner             exclusive_runner_;
 	std::mutex                  lookup_mu_;
 	std::unordered_map<std::string, std::shared_ptr<LookupRun>> active_lookups_;
+	std::atomic<bool>           shutdown_requested_{false};
+	ScopeJobManager             job_manager_;
 };
 
 } /* namespace cinder::scope */
