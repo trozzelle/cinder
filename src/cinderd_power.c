@@ -435,16 +435,10 @@ static int od_commit(struct cinderd_power *m)
 	return r;
 }
 
-static int od_restore_all(struct cinderd_power *m)
-{
-	int r = m->ops->od_edit(m->hw_ctx, CINDER_OD_CMD_RESTORE_DEFAULT, NULL, 0);
-
-	if (r >= 0)
-		m->od_dirty = false;
-	return r;
-}
-
-/* Single-knob restore; the SMU commits it itself. */
+/* Single-knob restore; the SMU commits it itself. Whole-table restores
+ * (size == 0) are never issued: smu_v14_0_2 clears FeatureCtrlMask after each
+ * commit, so PMFW ignores the uploaded boot defaults, and the table upload
+ * clobbers OverDriveTable.Ppt while an over-default power cap is active. */
 static int od_restore_one(struct cinderd_power *m, uint32_t cmd)
 {
 	long in = (long)cmd;
@@ -455,13 +449,30 @@ static int od_restore_one(struct cinderd_power *m, uint32_t cmd)
 	return r;
 }
 
-/* A failed staging/commit leaves uncommitted edits behind in the SMU OD table;
- * undo them unless a committed OD customization could be lost. The power limit
- * (PPT0) lives outside the OD table, so it never affects this decision. */
-static void od_rollback_if_pristine(struct cinderd_power *m)
+/* Undo one uncommitted knob edit; the table is still pristine afterwards. */
+static int od_unwind_one(struct cinderd_power *m, uint32_t cmd)
 {
-	if (!m->od_dirty)
-		(void)od_restore_all(m);
+	bool was_dirty = m->od_dirty;
+	int r = od_restore_one(m, cmd);
+
+	if (r >= 0)
+		m->od_dirty = was_dirty;
+	return r;
+}
+
+/* A failed staging/commit leaves uncommitted edits behind in the SMU OD table;
+ * undo the knobs that were staged unless a committed OD customization could be
+ * lost. The power limit (PPT0) lives outside the OD table, so it never affects
+ * this decision. */
+static void od_rollback_staged_if_pristine(struct cinderd_power *m, uint32_t staged_mask)
+{
+	if (m->od_dirty || staged_mask == 0)
+		return;
+	for (size_t i = 0; i < N_SCALARS; i++)
+		if (staged_mask & k_scalars[i].field)
+			(void)od_unwind_one(m, k_scalars[i].cmd);
+	if (staged_mask & CINDER_POWER_FIELD_FAN_CURVE)
+		(void)od_unwind_one(m, CINDER_OD_CMD_FAN_CURVE);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -689,38 +700,41 @@ static int32_t apply_locked(struct cinderd_power *m, const struct cinder_power_s
 			return hw_err(r);
 	}
 
-	/* --- OverDrive resets --- */
-	if ((req->reset_mask & CINDER_POWER_FIELD_ALL_FAN) == CINDER_POWER_FIELD_ALL_FAN &&
-	    od_set == 0 && (hw.caps_mask & CINDER_POWER_CAP_OVERDRIVE)) {
-		r = od_restore_all(m);
+	/* --- OverDrive resets: per knob, so OverDriveTable.Ppt is never touched --- */
+	for (size_t i = 0; i < N_SCALARS; i++) {
+		if (!(reset_eff & k_scalars[i].field))
+			continue;
+		r = od_restore_one(m, k_scalars[i].cmd);
 		if (r < 0)
 			return hw_err(r);
-	} else {
-		for (size_t i = 0; i < N_SCALARS; i++) {
-			if (!(reset_eff & k_scalars[i].field))
-				continue;
-			r = od_restore_one(m, k_scalars[i].cmd);
-			if (r < 0)
-				return hw_err(r);
-		}
-		if (reset_eff & CINDER_POWER_FIELD_FAN_CURVE) {
-			r = od_restore_one(m, CINDER_OD_CMD_FAN_CURVE);
-			if (r < 0)
-				return hw_err(r);
-		}
 	}
+	if (reset_eff & CINDER_POWER_FIELD_FAN_CURVE) {
+		r = od_restore_one(m, CINDER_OD_CMD_FAN_CURVE);
+		if (r < 0)
+			return hw_err(r);
+	}
+	if ((req->reset_mask & CINDER_POWER_FIELD_ALL_FAN) == CINDER_POWER_FIELD_ALL_FAN && od_set == 0)
+		m->od_dirty = false; /* every supported fan knob is back at its boot default */
 
 	/* --- OverDrive sets: stage everything, commit once --- */
 	if (od_set != 0) {
-		for (size_t i = 0; i < N_SCALARS && r >= 0; i++)
-			if (od_set & k_scalars[i].field)
-				r = od_stage_scalar(m, &k_scalars[i], req_value(req, &k_scalars[i]));
-		if (r >= 0 && (od_set & CINDER_POWER_FIELD_FAN_CURVE))
+		uint32_t staged_mask = 0;
+
+		for (size_t i = 0; i < N_SCALARS && r >= 0; i++) {
+			if (!(od_set & k_scalars[i].field))
+				continue;
+			r = od_stage_scalar(m, &k_scalars[i], req_value(req, &k_scalars[i]));
+			if (r >= 0)
+				staged_mask |= k_scalars[i].field;
+		}
+		if (r >= 0 && (od_set & CINDER_POWER_FIELD_FAN_CURVE)) {
+			staged_mask |= CINDER_POWER_FIELD_FAN_CURVE; /* may stage a partial curve */
 			r = od_stage_curve(m, req->fan_curve, req->fan_curve_count);
+		}
 		if (r >= 0)
 			r = od_commit(m);
 		if (r < 0) {
-			od_rollback_if_pristine(m);
+			od_rollback_staged_if_pristine(m, staged_mask);
 			return hw_err(r);
 		}
 	}
@@ -783,7 +797,7 @@ static uint32_t replay_saved_od(struct cinderd_power *m, const struct cinder_pow
 {
 	struct cinder_power_config *cfg = &m->saved_cfg;
 	uint32_t want = cfg->present_mask & CINDER_POWER_FIELD_ALL_FAN;
-	uint32_t staged = 0, done = 0;
+	uint32_t staged_mask = 0;
 
 	/* One fan mode only; a hand-edited file with several keeps curve > legacy > auto. */
 	if ((want & k_fan_group_curve) && (want & (k_fan_group_legacy | k_fan_group_auto))) {
@@ -792,6 +806,25 @@ static uint32_t replay_saved_od(struct cinderd_power *m, const struct cinder_pow
 	} else if ((want & k_fan_group_legacy) && (want & k_fan_group_auto)) {
 		fprintf(stderr, "cinderd: power: saved config mixes fan modes; keeping fan_min_pwm_pct only\n");
 		want &= ~k_fan_group_auto;
+	}
+
+	/* The curve goes first: a rejected mid-curve point is unwound on its own,
+	 * before any other knob is staged, so the commit below never carries it. */
+	if (want & CINDER_POWER_FIELD_FAN_CURVE) {
+		if (!(hw->caps_mask & CINDER_POWER_CAP_FAN_CURVE)) {
+			fprintf(stderr, "cinderd: power: skipping saved fan_curve: not supported by this GPU\n");
+		} else if (check_fan_curve(hw, cfg->fan_curve, cfg->fan_curve_count) != 0) {
+			fprintf(stderr, "cinderd: power: skipping saved fan_curve: invalid for this GPU\n");
+		} else if (od_stage_curve(m, cfg->fan_curve, cfg->fan_curve_count) < 0) {
+			fprintf(stderr, "cinderd: power: skipping saved fan_curve: rejected\n");
+			if (od_unwind_one(m, CINDER_OD_CMD_FAN_CURVE) < 0) {
+				fprintf(stderr, "cinderd: power: failed to unwind partial saved fan_curve; "
+					"skipping saved OverDrive settings\n");
+				return 0;
+			}
+		} else {
+			staged_mask |= CINDER_POWER_FIELD_FAN_CURVE;
+		}
 	}
 
 	for (size_t i = 0; i < N_SCALARS; i++) {
@@ -816,34 +849,21 @@ static uint32_t replay_saved_od(struct cinderd_power *m, const struct cinder_pow
 		}
 		r = od_stage_scalar(m, d, v);
 		if (r < 0) {
-			fprintf(stderr, "cinderd: power: skipping saved %s=%u: rejected (%d)\n",
+			fprintf(stderr, "cinderd: power: skipping saved OverDrive settings: %s=%u rejected (%d)\n",
 				d->name, v, r);
-			continue;
+			od_rollback_staged_if_pristine(m, staged_mask);
+			return 0;
 		}
-		staged++;
-		done |= d->field;
+		staged_mask |= d->field;
 	}
-	if (want & CINDER_POWER_FIELD_FAN_CURVE) {
-		if (!(hw->caps_mask & CINDER_POWER_CAP_FAN_CURVE)) {
-			fprintf(stderr, "cinderd: power: skipping saved fan_curve: not supported by this GPU\n");
-		} else if (check_fan_curve(hw, cfg->fan_curve, cfg->fan_curve_count) != 0) {
-			fprintf(stderr, "cinderd: power: skipping saved fan_curve: invalid for this GPU\n");
-		} else if (od_stage_curve(m, cfg->fan_curve, cfg->fan_curve_count) < 0) {
-			fprintf(stderr, "cinderd: power: skipping saved fan_curve: rejected\n");
-			/* Some points may already be staged; they are flushed by the commit below. */
-		} else {
-			staged++;
-			done |= CINDER_POWER_FIELD_FAN_CURVE;
-		}
-	}
-	if (staged == 0)
+	if (staged_mask == 0)
 		return 0;
 	if (od_commit(m) < 0) {
 		fprintf(stderr, "cinderd: power: failed to commit saved OverDrive settings\n");
-		od_rollback_if_pristine(m);
+		od_rollback_staged_if_pristine(m, staged_mask);
 		return 0;
 	}
-	return done;
+	return staged_mask;
 }
 
 void cinderd_power_apply_startup(struct cinderd_power *m, uint32_t cli_power_limit_w)

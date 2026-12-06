@@ -552,6 +552,7 @@ struct mock_hw {
 	uint32_t commits, restore_all, restore_one, stage_calls;
 	uint32_t set_power_calls, od_emit_calls;
 	long     last_restore_one;
+	uint32_t reject_curve_pt;  /* 1-based fan-curve point index to reject (0 = none) */
 };
 
 static const struct cinder_power_range_u32 k_rng_al   = { 0, 500, 3500 };
@@ -685,8 +686,12 @@ static int m_od_edit(void *ctx, uint32_t cmd, long *in, uint32_t count)
 		return 0;
 	case CINDER_OD_CMD_RESTORE_DEFAULT:
 		if (count == 0) {
+			/* Whole-table restore: the SMU clears FeatureCtrlMask after every commit,
+			 * so the reset is ignored, and the upload clobbers OverDriveTable.Ppt. */
 			h->restore_all++;
 			h->stage = h->boot;
+			if (h->cur > h->def)
+				h->cur = h->def;
 		} else {
 			assert(count == 1 && in != NULL);
 			h->restore_one++;
@@ -717,6 +722,8 @@ static int m_od_edit(void *ctx, uint32_t cmd, long *in, uint32_t count)
 		if (count != 3 || in[0] < 0 || in[0] >= 5 ||
 		    !in_range(in[1], MOCK_CURVE_TMIN, MOCK_CURVE_TMAX) ||
 		    !in_range(in[2], MOCK_CURVE_PMIN, MOCK_CURVE_PMAX))
+			return -CINDER_LX_EINVAL;
+		if (h->reject_curve_pt && in[0] == (long)h->reject_curve_pt - 1)
 			return -CINDER_LX_EINVAL;
 		s->curve[in[0]].temp_c = (uint16_t)in[1];
 		s->curve[in[0]].pwm_pct = (uint16_t)in[2];
@@ -1055,7 +1062,7 @@ static void test_power_state_machine_mock(void)
 	base_stage = hw.restore_one;
 	assert(cinderd_power_apply(m, &rq, &st) == 0);
 	assert(hw.cur == 300 && st.power_limit_current_w == 300);
-	assert(hw.restore_all == 1 && hw.restore_one == base_stage);
+	assert(hw.restore_all == 0 && hw.restore_one == base_stage + 6); /* 5 scalars + curve */
 	assert(memcmp(&hw.live, &hw.boot, sizeof(hw.live)) == 0);
 	assert(st.persisted_mask == 0 && st.persist_err == 0);
 	assert(!file_exists(path));
@@ -1065,8 +1072,9 @@ static void test_power_state_machine_mock(void)
 	rq.reset_mask = CINDER_POWER_FIELD_ALL_FAN;
 	rq.set_mask = CINDER_POWER_FIELD_POWER_LIMIT;
 	rq.power_limit_w = 270;
+	base_stage = hw.restore_one;
 	assert(cinderd_power_apply(m, &rq, &st) == 0);
-	assert(hw.cur == 270 && hw.restore_all == 2);
+	assert(hw.cur == 270 && hw.restore_all == 0 && hw.restore_one == base_stage + 6);
 	assert(cinder_power_config_load(path, &cfg) == 0 && cfg.power_limit_w == 270);
 
 	/* --- persist failure: hardware change stands, error reported --- */
@@ -1131,9 +1139,9 @@ static void test_power_unsupported_and_failures(void)
 	assert(hw.restore_one == 0 && hw.restore_all == 0);
 	/* Bulk resets still work. */
 	rq.reset_mask = CINDER_POWER_FIELD_ALL;
-	assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.restore_all == 1);
+	assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.restore_all == 0 && hw.restore_one == 5);
 	rq.reset_mask = CINDER_POWER_FIELD_ALL_FAN;
-	assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.restore_all == 2);
+	assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.restore_all == 0 && hw.restore_one == 10);
 	cinderd_power_destroy(m);
 
 	/* OverDrive disabled entirely. */
@@ -1166,22 +1174,26 @@ static void test_power_unsupported_and_failures(void)
 	mock_init(&hw);
 	m = cinderd_power_create(&k_mock_ops, &hw, NULL, false);
 	hw.fail_stage = -CINDER_LX_EIO;
+	hw.fail_after = 1; /* first knob stages, second fails */
 	req_init(&rq, 0);
 	rq.set_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_ZERO_RPM;
 	rq.acoustic_limit_rpm = 1800;
 	rq.zero_rpm_enable = 0;
-	base_all = hw.restore_all;
+	base_all = hw.restore_one;
 	assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
-	assert(hw.commits == 0 && hw.restore_all == base_all + 1);
+	assert(hw.commits == 0 && hw.restore_all == 0 && hw.restore_one == base_all + 1);
+	assert(hw.last_restore_one == CINDER_OD_CMD_ACOUSTIC_LIMIT);
+	assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
 	assert(memcmp(&hw.live, &hw.boot, sizeof(hw.live)) == 0);
 	hw.fail_stage = 0;
 	/* After a successful customization the unwind must not wipe it. */
 	assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.live.al == 1800);
 	hw.fail_stage = -CINDER_LX_EIO;
+	hw.fail_after = hw.stage_calls + 1;
 	rq.acoustic_limit_rpm = 1900;
-	base_all = hw.restore_all;
+	base_all = hw.restore_one;
 	assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
-	assert(hw.restore_all == base_all && hw.live.al == 1800);
+	assert(hw.restore_one == base_all && hw.restore_all == 0 && hw.live.al == 1800);
 	cinderd_power_destroy(m);
 
 	/* A persisted power limit is not an OD customization: a mid-stage failure
@@ -1205,10 +1217,11 @@ static void test_power_unsupported_and_failures(void)
 		rq.set_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_ZERO_RPM;
 		rq.acoustic_limit_rpm = 1800;
 		rq.zero_rpm_enable = 0;
-		base_all = hw.restore_all;
+		base_all = hw.restore_one;
 		assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
 		assert(hw.stage_calls == 2);
-		assert(hw.restore_all == base_all + 1 && hw.commits == 0);
+		assert(hw.restore_all == 0 && hw.restore_one == base_all + 1 && hw.commits == 0);
+		assert(hw.last_restore_one == CINDER_OD_CMD_ACOUSTIC_LIMIT);
 		assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0); /* staged 1800 did not leak */
 		assert(hw.cur == 230);
 		assert(cinder_power_config_load(path, &back) == 0 &&
@@ -1216,6 +1229,106 @@ static void test_power_unsupported_and_failures(void)
 		cinderd_power_destroy(m);
 		rm_tree(dir);
 	}
+}
+
+/* Per-knob OD restores: whole-table (size == 0) resets must never be issued. */
+static void test_power_od_per_knob_restores(void)
+{
+	static const uint32_t caps_w[2] = { 230, 315 };
+	char dir[256], path[512];
+	struct mock_hw hw;
+	struct cinderd_power *m;
+	struct cinder_power_state_resp st;
+	struct cinder_power_set_req rq;
+	struct cinder_power_config cfg;
+	uint32_t base;
+
+	make_tmpdir(dir, sizeof(dir));
+	snprintf(path, sizeof(path), "%s/power.json", dir);
+
+	/* (a) Over-default cap + fan settings, then reset all fan knobs: the cap survives. */
+	mock_init(&hw);
+	m = cinderd_power_create(&k_mock_ops, &hw, path, false);
+	req_init(&rq, PERSIST | ALLOW_OD);
+	rq.set_mask = CINDER_POWER_FIELD_POWER_LIMIT;
+	rq.power_limit_w = 315;
+	assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.cur == 315);
+	req_init(&rq, PERSIST);
+	rq.set_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_FAN_TARGET_TEMP |
+		      CINDER_POWER_FIELD_ZERO_RPM;
+	rq.acoustic_limit_rpm = 1800;
+	rq.fan_target_temp_c = 75;
+	rq.zero_rpm_enable = 0;
+	assert(cinderd_power_apply(m, &rq, &st) == 0);
+	assert(hw.live.al == 1800 && hw.live.ftt == 75 && hw.live.zr == 0);
+
+	req_init(&rq, PERSIST);
+	rq.reset_mask = CINDER_POWER_FIELD_ALL_FAN;
+	base = hw.restore_one;
+	assert(cinderd_power_apply(m, &rq, &st) == 0);
+	assert(hw.restore_all == 0 && hw.restore_one == base + 6);
+	assert(memcmp(&hw.live, &hw.boot, sizeof(hw.live)) == 0);
+	assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
+	assert(hw.cur == 315 && st.power_limit_current_w == 315);
+	assert(st.persisted_mask == CINDER_POWER_FIELD_POWER_LIMIT);
+	assert(cinder_power_config_load(path, &cfg) == 0 && cfg.power_limit_w == 315 &&
+	       cfg.allow_over_default);
+	/* All fan knobs are back at defaults, so the OD table is pristine again:
+	 * a failed 2-knob stage unwinds its staged knob per knob. */
+	hw.fail_stage = -CINDER_LX_EIO;
+	hw.fail_after = hw.stage_calls + 1;
+	req_init(&rq, 0);
+	rq.set_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_ZERO_RPM;
+	rq.acoustic_limit_rpm = 1700;
+	rq.zero_rpm_enable = 0;
+	base = hw.restore_one;
+	assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
+	assert(hw.restore_all == 0 && hw.restore_one == base + 1);
+	assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
+	assert(hw.cur == 315);
+	cinderd_power_destroy(m);
+
+	/* (b) Pristine rollback after a persisted cap, with and without over-default. */
+	for (size_t c = 0; c < 2; c++) {
+		mock_init(&hw);
+		m = cinderd_power_create(&k_mock_ops, &hw, path, false);
+		req_init(&rq, PERSIST | ALLOW_OD);
+		rq.set_mask = CINDER_POWER_FIELD_POWER_LIMIT;
+		rq.power_limit_w = caps_w[c];
+		assert(cinderd_power_apply(m, &rq, &st) == 0 && hw.cur == caps_w[c]);
+
+		hw.fail_stage = -CINDER_LX_EIO;
+		hw.fail_after = 1;
+		req_init(&rq, PERSIST);
+		rq.set_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_ZERO_RPM;
+		rq.acoustic_limit_rpm = 1800;
+		rq.zero_rpm_enable = 0;
+		assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EIO);
+		assert(hw.restore_all == 0 && hw.restore_one == 1 && hw.commits == 0);
+		assert(hw.last_restore_one == CINDER_OD_CMD_ACOUSTIC_LIMIT);
+		assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
+		assert(memcmp(&hw.live, &hw.boot, sizeof(hw.live)) == 0);
+		assert(hw.cur == caps_w[c]);
+		cinderd_power_destroy(m);
+	}
+
+	/* A fan curve rejected mid-way through a live request unwinds the partial points. */
+	mock_init(&hw);
+	m = cinderd_power_create(&k_mock_ops, &hw, NULL, false);
+	hw.reject_curve_pt = 2;
+	req_init(&rq, 0);
+	rq.set_mask = CINDER_POWER_FIELD_FAN_CURVE;
+	rq.fan_curve_count = 3;
+	rq.fan_curve[0] = (struct cinder_power_fan_curve_point){ 40, 20 };
+	rq.fan_curve[1] = (struct cinder_power_fan_curve_point){ 55, 40 };
+	rq.fan_curve[2] = (struct cinder_power_fan_curve_point){ 70, 80 };
+	assert(cinderd_power_apply(m, &rq, &st) == -CINDER_LX_EINVAL);
+	assert(hw.restore_all == 0 && hw.restore_one == 1 && hw.commits == 0);
+	assert(hw.last_restore_one == CINDER_OD_CMD_FAN_CURVE);
+	assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
+	cinderd_power_destroy(m);
+
+	rm_tree(dir);
 }
 
 static void test_power_startup_replay(void)
@@ -1534,6 +1647,76 @@ static void test_power_wire_rpc_socketpair(void)
 	rm_tree(dir);
 }
 
+/* Startup replay must never commit or leave staged a partially staged fan curve. */
+static void test_power_startup_od_unwind(void)
+{
+	char dir[256], path[512];
+	struct mock_hw hw;
+	struct cinderd_power *m;
+	struct cinder_power_state_resp st;
+	struct cinder_power_config cfg;
+
+	make_tmpdir(dir, sizeof(dir));
+	snprintf(path, sizeof(path), "%s/power.json", dir);
+
+	/* (c) fan_curve + zero_rpm_enable; point 2 of the curve is rejected. */
+	cinder_power_config_init(&cfg);
+	cfg.present_mask = CINDER_POWER_FIELD_FAN_CURVE | CINDER_POWER_FIELD_ZERO_RPM;
+	cfg.fan_curve_count = 3;
+	cfg.fan_curve[0] = (struct cinder_power_fan_curve_point){ 40, 20 };
+	cfg.fan_curve[1] = (struct cinder_power_fan_curve_point){ 55, 40 };
+	cfg.fan_curve[2] = (struct cinder_power_fan_curve_point){ 70, 80 };
+	cfg.zero_rpm_enable = 0;
+	assert(cinder_power_config_save(path, &cfg) == 0);
+	mock_init(&hw);
+	hw.reject_curve_pt = 3;
+	m = cinderd_power_create(&k_mock_ops, &hw, path, true);
+	assert(m != NULL);
+	cinderd_power_apply_startup(m, 0);
+	assert(hw.restore_all == 0 && hw.restore_one == 1);
+	assert(hw.last_restore_one == CINDER_OD_CMD_FAN_CURVE);
+	assert(hw.commits == 1 && hw.live.zr == 0);
+	assert(memcmp(hw.live.curve, hw.boot.curve, sizeof(hw.live.curve)) == 0);
+	assert(memcmp(hw.stage.curve, hw.boot.curve, sizeof(hw.stage.curve)) == 0);
+	assert(cinderd_power_get(m, &st) == 0);
+	assert(st.source_mask & CINDER_POWER_SRC_SAVED_CONFIG);
+	assert(st.persisted_mask == cfg.present_mask); /* file untouched */
+	cinderd_power_destroy(m);
+
+	/* (d) fan_curve is the only saved fan knob: nothing is committed or left staged. */
+	cfg.present_mask = CINDER_POWER_FIELD_FAN_CURVE;
+	assert(cinder_power_config_save(path, &cfg) == 0);
+	mock_init(&hw);
+	hw.reject_curve_pt = 2;
+	m = cinderd_power_create(&k_mock_ops, &hw, path, true);
+	cinderd_power_apply_startup(m, 0);
+	assert(hw.restore_all == 0 && hw.restore_one == 1 && hw.commits == 0);
+	assert(hw.last_restore_one == CINDER_OD_CMD_FAN_CURVE);
+	assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
+	assert(memcmp(&hw.live, &hw.boot, sizeof(hw.live)) == 0);
+	assert(cinderd_power_get(m, &st) == 0);
+	assert(!(st.source_mask & CINDER_POWER_SRC_SAVED_CONFIG));
+	cinderd_power_destroy(m);
+
+	/* A scalar rejected mid-replay unwinds the knobs staged before it. */
+	cinder_power_config_init(&cfg);
+	cfg.present_mask = CINDER_POWER_FIELD_ACOUSTIC_LIMIT | CINDER_POWER_FIELD_FAN_TARGET_TEMP;
+	cfg.acoustic_limit_rpm = 1800;
+	cfg.fan_target_temp_c = 70;
+	assert(cinder_power_config_save(path, &cfg) == 0);
+	mock_init(&hw);
+	hw.fail_stage = -CINDER_LX_EIO;
+	hw.fail_after = 1;
+	m = cinderd_power_create(&k_mock_ops, &hw, path, true);
+	cinderd_power_apply_startup(m, 0);
+	assert(hw.restore_all == 0 && hw.restore_one == 1 && hw.commits == 0);
+	assert(hw.last_restore_one == CINDER_OD_CMD_ACOUSTIC_LIMIT);
+	assert(memcmp(&hw.stage, &hw.boot, sizeof(hw.stage)) == 0);
+	cinderd_power_destroy(m);
+
+	rm_tree(dir);
+}
+
 int main(void)
 {
 	test_config_default_path();
@@ -1546,7 +1729,9 @@ int main(void)
 	test_power_get_reports_hw();
 	test_power_state_machine_mock();
 	test_power_unsupported_and_failures();
+	test_power_od_per_knob_restores();
 	test_power_startup_replay();
+	test_power_startup_od_unwind();
 	test_power_telemetry_snapshot();
 	test_power_wire_rpc_socketpair();
 	printf("test_cinder_power: all tests passed\n");
