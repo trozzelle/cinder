@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -109,23 +110,27 @@ std::vector<uint64_t> estimate_raw_layer_bytes(const ModelStore &store, const Mo
 	return per_layer;
 }
 
-/* Raw layer bytes with the R9700's dense FP32 MLA kv_b expansion substituted where it applies. */
-std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store, const ModelConfig &cfg)
+/*
+ * Raw layer bytes with dense MLA kv_b expansion substituted where it applies (`kv_b_elem_bytes`:
+ * FP32 on R9700, FP16 on Metal).
+ */
+std::vector<uint64_t> estimate_layer_bytes(const ModelStore &store,
+					   const ModelConfig &cfg,
+					   size_t kv_b_elem_bytes = sizeof(float))
 {
 	const uint32_t n_layers = cfg.n_layers;
 	std::vector<uint64_t> per_layer = estimate_raw_layer_bytes(store, cfg);
 
-	if (cfg.uses_mla()) {
+	if (cfg.uses_mla() && kv_b_elem_bytes > 0u) {
 		/*
-		 * The R9700 keeps each MLA layer's kv_b as one dense FP32 matrix [n_heads * (nope + v)][kv_lora_rank]
-		 * (the absorbed W_UK / W_UV and the decompression matrix), dequantized once from whatever the
-		 * checkpoint ships. It replaces the stored kv_b, or the split per-head k_b / v_b, in the layer's
-		 * footprint (KDA layers of Glm5Next have no kv_b).
+		 * Each MLA layer's kv_b is expanded into one dense [n_heads * (nope + v)][kv_lora_rank]
+		 * matrix (FP32 on R9700, FP16 on Metal), replacing the stored kv_b or split k_b / v_b in
+		 * the layer's footprint (KDA layers of Glm5Next have no kv_b).
 		 */
 		const MlaParams &mp = cfg.mla;
 		const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
 				       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
-				       mp.kv_lora_rank * sizeof(float);
+				       mp.kv_lora_rank * kv_b_elem_bytes;
 		for (uint32_t l = 0u; l < n_layers; l++) {
 			if (!layer_kind_has_kv(cfg.layer_kind(l)))
 				continue;
@@ -657,7 +662,7 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 	EngineOptions sized = opts;
 	sized.kv_pool_tokens = spec.kv_pool_tokens;
 
-	const std::vector<uint64_t> per_layer_w = estimate_raw_layer_bytes(store, cfg);
+	const std::vector<uint64_t> per_layer_w = estimate_layer_bytes(store, cfg, sizeof(uint16_t));
 	uint64_t bytes = 0u;
 	for (uint32_t l = spec.layer_start; l < layer_end; l++) {
 		const uint64_t exp_b = std::min(per_layer_w[l], estimate_expert_bytes_in_layers(store, l, l + 1u));
@@ -677,6 +682,79 @@ uint64_t estimate_metal_side_bytes(const EngineOptions &opts, const MetalSideSpe
 	}
 	bytes += estimate_scratch_vram_bytes(cfg, opts, spec.experts_only, spec.has_head && !spec.experts_only,
 					     ctx_len);
+	return bytes;
+}
+
+/* Metal footprint of a standalone MTP draft backend (embed + head + MTP block + 1-slot state + scratch). */
+uint64_t estimate_mtp_metal_side_bytes(const ModelStore &store,
+				       const ModelConfig &cfg,
+				       const EngineOptions &opts)
+{
+	const uint32_t ctx_len = effective_context_len(cfg, opts);
+	uint32_t mtp_l = cfg.mtp_layer_idx();
+	if (!store.find_tensor("blk." + std::to_string(mtp_l) + ".nextn.eh_proj.weight") &&
+	    store.find_tensor("blk.0.nextn.eh_proj.weight")) {
+		mtp_l = 0u;
+	}
+	const std::string blk_pfx       = "blk." + std::to_string(mtp_l) + ".";
+	const std::string blk_nextn_pfx = blk_pfx + "nextn.";
+	const bool blk_has_attn = store.find_tensor(blk_pfx + "attn_q.weight") != nullptr ||
+				  store.find_tensor(blk_pfx + "attn_kv_a_mqa.weight") != nullptr;
+
+	uint64_t bytes = 0u;
+	if (const TensorView *emb = store.find_tensor("token_embd.weight"))
+		bytes += emb->total_nbytes();
+	bytes += estimate_head_weight_bytes(store, cfg, /*has_embed=*/true);
+
+	uint64_t mtp_w = 0u;
+	store.for_each_tensor([&](const std::string &name, const TensorView &tv) {
+		if ((blk_has_attn && name.compare(0u, blk_pfx.size(), blk_pfx) == 0) ||
+		    (!blk_has_attn && name.compare(0u, blk_nextn_pfx.size(), blk_nextn_pfx) == 0) ||
+		    name.compare(0u, 6u, "nextn.") == 0 ||
+		    name.compare(0u, 4u, "mtp.") == 0) {
+			mtp_w += tv.total_nbytes();
+		}
+	});
+	if (cfg.uses_mla()) {
+		const std::string layer_pfx = blk_has_attn ? blk_pfx : std::string("nextn.");
+		uint64_t stored = 0u;
+		bool has_kvb = false;
+		if (const TensorView *kvb = store.find_tensor(layer_pfx + "attn_kv_b.weight")) {
+			stored = kvb->total_nbytes();
+			has_kvb = true;
+		} else {
+			const TensorView *kb = store.find_tensor(layer_pfx + "attn_k_b.weight");
+			const TensorView *vb = store.find_tensor(layer_pfx + "attn_v_b.weight");
+			if (kb && vb) {
+				stored = kb->total_nbytes() + vb->total_nbytes();
+				has_kvb = true;
+			}
+		}
+		if (has_kvb) {
+			const MlaParams &mp = cfg.mla;
+			const uint64_t dense = static_cast<uint64_t>(cfg.n_heads) *
+					       (static_cast<uint64_t>(mp.qk_nope_head_dim) + mp.v_head_dim) *
+					       mp.kv_lora_rank * sizeof(uint16_t);
+			mtp_w = mtp_w - std::min(mtp_w, stored) + dense;
+		}
+	}
+	bytes += mtp_w;
+
+	/* Contiguous 1-slot FP16 MTP KV cache (+ DSA indexer state for GLM-5.3). */
+	const uint64_t seq = static_cast<uint64_t>(ctx_len);
+	if (cfg.uses_mla()) {
+		bytes += seq * static_cast<uint64_t>(mla_compressed_kv_row_elems(cfg.mla)) * sizeof(uint16_t);
+	} else {
+		bytes += 2ull * seq * static_cast<uint64_t>(cfg.n_kv_heads) * cfg.head_dim * sizeof(uint16_t);
+	}
+	if (cfg.is_glm5() && cfg.glm5.dsa.head_dim > 0u) {
+		const DsaIndexerParams &dp = cfg.glm5.dsa;
+		bytes += seq * 2ull * dp.head_dim * sizeof(float);
+		if (dp.kpool > 0u)
+			bytes += ((seq / dp.kpool) + 2ull) * dp.head_dim * sizeof(float);
+	}
+
+	bytes += estimate_scratch_vram_bytes(cfg, opts, /*experts_only=*/false, /*has_head=*/true, ctx_len);
 	return bytes;
 }
 
@@ -787,10 +865,16 @@ float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_byt
 
 uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes)
 {
-	if (std::isfinite(requested_gb) && requested_gb > 0.0f)
-		return static_cast<uint64_t>(static_cast<double>(requested_gb) * 1e9);
-	if (recommended_ws_bytes > 0u)
-		return static_cast<uint64_t>(static_cast<double>(recommended_ws_bytes) * 0.90);
+	if (std::isfinite(requested_gb) && requested_gb > 0.0f) {
+		const double raw = static_cast<double>(requested_gb) * 1e9;
+		if (raw >= 0x1p64)
+			return std::numeric_limits<uint64_t>::max();
+		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+	}
+	if (recommended_ws_bytes > 0u) {
+		const double raw = static_cast<double>(recommended_ws_bytes) * 0.90;
+		return std::max<uint64_t>(1u, static_cast<uint64_t>(raw));
+	}
 	return 0u;
 }
 
@@ -1709,21 +1793,28 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_hip_budget(opts_, std::max(hip_total_vram_bytes(opts_.target_gpu, primary_.get()),
 								hip_total_vram_bytes(opts_.draft_gpu, secondary_.get())));
 
-			/* The MTP draft block is a single layer sharing the target's embedding; only the target is sized. */
 			const uint32_t pool_tokens = clamp_kv_pool_to_buffer_limit(
 				cfg_, opts_,
 				resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 							    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true,
 							    true),
 				opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
-			rc = check_metal_working_set_preflight(
-				opts_.target_gpu == GpuChoice::Metal
-					? estimate_metal_side_bytes(
-						  opts_, full_model_side(*store_, cfg_, effective_slots_,
-									 opts_.draft_tokens + 1u, pool_tokens))
-					: 0u,
-				metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()), opts_.mode,
-				opts_.split_layer, opts_.expert_ratio, err);
+			uint64_t metal_estimate = 0u;
+			uint64_t metal_budget   = 0u;
+			if (opts_.target_gpu == GpuChoice::Metal) {
+				metal_estimate += estimate_metal_side_bytes(
+					opts_, full_model_side(*store_, cfg_, effective_slots_,
+							       opts_.draft_tokens + 1u, pool_tokens));
+				metal_budget = std::max(
+					metal_budget, metal_budget_bytes_for(opts_, opts_.target_gpu, primary_.get()));
+			}
+			if (opts_.draft_gpu == GpuChoice::Metal) {
+				metal_estimate += estimate_mtp_metal_side_bytes(*mtp_store, draft_cfg_, opts_);
+				metal_budget = std::max(
+					metal_budget, metal_budget_bytes_for(opts_, opts_.draft_gpu, secondary_.get()));
+			}
+			rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode,
+							       opts_.split_layer, opts_.expert_ratio, err);
 			if (rc != 0) {
 				shutdown();
 				return rc;
@@ -1820,6 +1911,16 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			resolve_auto_kv_pool_tokens(*store_, cfg_, opts_, opts_.context_len, effective_slots_,
 						    opts_.target_gpu == GpuChoice::Hip, 0u, cfg_.n_layers, true, true),
 			opts_.target_gpu == GpuChoice::Metal ? primary_->max_buffer_length() : 0u);
+		const bool draft_quant_ok =
+			kv_type_valid_for_head_dim(KvCacheType::Q8_0, kv_cache_row_elems(draft_cfg_));
+		EngineOptions draft_opts = opts_;
+		if (!draft_quant_ok) {
+			draft_opts.kv_type_k = KvCacheType::F16;
+			draft_opts.kv_type_v = KvCacheType::F16;
+		}
+		const uint32_t draft_pool_tokens = clamp_kv_pool_to_buffer_limit(
+			draft_cfg_, draft_opts, opts_.context_len,
+			opts_.draft_gpu == GpuChoice::Metal ? secondary_->max_buffer_length() : 0u);
 		uint64_t metal_estimate = 0u;
 		uint64_t metal_budget   = 0u;
 		if (opts_.target_gpu == GpuChoice::Metal) {
@@ -1830,7 +1931,7 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 		if (opts_.draft_gpu == GpuChoice::Metal) {
 			metal_estimate += estimate_metal_side_bytes(
-				opts_, full_model_side(*draft_store_, draft_cfg_, 1u, 0u, opts_.context_len));
+				draft_opts, full_model_side(*draft_store_, draft_cfg_, 1u, 0u, draft_pool_tokens));
 			metal_budget = std::max(metal_budget, metal_budget_bytes_for(opts_, opts_.draft_gpu, secondary_.get()));
 		}
 		rc = check_metal_working_set_preflight(metal_estimate, metal_budget, opts_.mode, opts_.split_layer,
@@ -1855,10 +1956,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 
 		const KvPoolConfig target_kv_cfg{opts_.context_len, effective_slots_, pool_tokens,
 						 opts_.kv_type_k, opts_.kv_type_v};
-		const bool draft_quant_ok = kv_type_valid_for_head_dim(KvCacheType::Q8_0, kv_cache_row_elems(draft_cfg_));
-		const KvPoolConfig draft_kv_cfg{opts_.context_len, 1u, opts_.context_len,
-						draft_quant_ok ? opts_.kv_type_k : KvCacheType::F16,
-						draft_quant_ok ? opts_.kv_type_v : KvCacheType::F16};
+		const KvPoolConfig draft_kv_cfg{opts_.context_len, 1u, draft_pool_tokens,
+						draft_opts.kv_type_k, draft_opts.kv_type_v};
 		rc = primary_->alloc_state_paged(target_kv_cfg);
 		if (rc == 0)
 			rc = secondary_->alloc_state_paged(draft_kv_cfg);

@@ -2520,6 +2520,12 @@ static void test_qwen4exp_all_modes()
 			fail("non-finite metal_vram_budget_gb must fall back to the auto budget");
 		if (resolve_metal_budget_bytes(-2.0f, 0u) != 0u)
 			fail("negative metal_vram_budget_gb must not become a budget");
+		if (resolve_metal_budget_bytes(1e20f, 0u) != std::numeric_limits<uint64_t>::max())
+			fail("huge metal_vram_budget_gb must saturate to UINT64_MAX without UB");
+		if (resolve_metal_budget_bytes(1e-12f, 0u) != 1u)
+			fail("tiny positive metal_vram_budget_gb must clamp to 1 byte rather than disabling preflight");
+		if (resolve_metal_budget_bytes(0.0f, 1u) != 1u)
+			fail("tiny positive working set must clamp to 1 byte rather than disabling preflight");
 
 		std::string pf_err = "stale";
 		if (check_metal_working_set_preflight(10ull * kGiB, 16ull * kGiB, ExecMode::LayerSplit, 12u, 0.0f,
@@ -2613,6 +2619,38 @@ static void test_qwen4exp_all_modes()
 			if (mo_eng.init(tight, &mo_err) != 0)
 				fail("layer-split Metal side within an ample Metal budget expected success: " + mo_err);
 			mo_eng.shutdown();
+
+			/* Speculative MTP draft on Metal must be sized even when target is non-Metal */
+			ScopedFile mtp_budget_sf(write_synthetic_qwen35moe(1338u, false, false, true));
+			EngineOptions mtp_tight = base;
+			mtp_tight.model_path           = mtp_budget_sf.path;
+			mtp_tight.mode                 = ExecMode::Speculative;
+			mtp_tight.draft_mode           = DraftMode::Mtp;
+			mtp_tight.target_gpu           = GpuChoice::Cpu;
+			mtp_tight.draft_gpu            = GpuChoice::Metal;
+			mtp_tight.metal_vram_budget_gb = 1e-6f;
+			mo_err.clear();
+			if (mo_eng.init(mtp_tight, &mo_err) != -ENOMEM ||
+			    mo_err.find("Metal side needs") == std::string::npos)
+				fail("speculative MTP Metal draft over a tiny budget expected -ENOMEM: " + mo_err);
+			mtp_tight.metal_vram_budget_gb = 4096.0f;
+			if (mo_eng.init(mtp_tight, &mo_err) != 0)
+				fail("speculative MTP Metal draft within ample budget expected success: " + mo_err);
+			mo_eng.shutdown();
+
+			/* Speculative external draft on Metal must also enforce preflight */
+			EngineOptions ext_tight = base;
+			ext_tight.model_path           = mo_sf.path;
+			ext_tight.draft_model_path     = mo_sf.path;
+			ext_tight.mode                 = ExecMode::Speculative;
+			ext_tight.draft_mode           = DraftMode::External;
+			ext_tight.target_gpu           = GpuChoice::Cpu;
+			ext_tight.draft_gpu            = GpuChoice::Metal;
+			ext_tight.metal_vram_budget_gb = 1e-6f;
+			mo_err.clear();
+			if (mo_eng.init(ext_tight, &mo_err) != -ENOMEM ||
+			    mo_err.find("Metal side needs") == std::string::npos)
+				fail("speculative external Metal draft over a tiny budget expected -ENOMEM: " + mo_err);
 		}
 		std::printf("[PASS] Metal working-set budget resolution, preflight, and CLI parsing\n");
 	}
