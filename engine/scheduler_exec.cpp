@@ -3738,6 +3738,22 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 				dec_cap_ptrs[i] = &dec_caps[i];
 		}
 	}
+	auto set_batched_ple = [&](ComputeBackend *be) -> int {
+		if (!eng_.cfg_.has_ple() || !be)
+			return 0;
+		BatchItem ple_items[kMaxBatchSlots]{};
+		int32_t   ple_toks[kMaxBatchSlots]{};
+		uint32_t  n_ple = 0u;
+		for (uint32_t i = 0u; i < B; i++) {
+			if (dec_plans[i] && dec_plans[i]->disable_lookup)
+				continue;
+			ple_items[n_ple] = items[i];
+			ple_toks[n_ple]  = toks[i];
+			n_ple++;
+		}
+		return (n_ple > 0u) ? be->set_ple_tokens_batched(ple_items, ple_toks, n_ple) : 0;
+	};
+
 
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
@@ -3746,8 +3762,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	case ExecMode::Speculative: {
 		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
-		if (eng_.cfg_.has_ple())
-			rc = eng_.primary_->set_ple_tokens_batched(items, toks, B);
+		rc = set_batched_ple(eng_.primary_.get());
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(toks, B);
 		if (rc == 0)
@@ -3770,8 +3785,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 				true, false, items[0].pos, dec_slots, err);
 			break;
 		}
-		if (eng_.cfg_.has_ple())
-			rc = eng_.primary_->set_ple_tokens_batched(items, toks, B);
+		rc = set_batched_ple(eng_.primary_.get());
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(toks, B);
 		if (rc == 0)
@@ -3787,8 +3801,8 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 				}
 			}
 		}
-		if (rc == 0 && eng_.cfg_.has_ple())
-			rc = eng_.secondary_->set_ple_tokens_batched(items, toks, B);
+		if (rc == 0)
+			rc = set_batched_ple(eng_.secondary_.get());
 		if (rc == 0)
 			rc = eng_.secondary_->run_layer_range_batched(
 				eng_.resolved_split_layer_, eng_.cfg_.n_layers, items, B);
@@ -3802,8 +3816,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	case ExecMode::ExpertSplit: {
 		ScopedBackendScope p_scope(any_dec_scope ? eng_.primary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
-		if (eng_.cfg_.has_ple())
-			rc = eng_.primary_->set_ple_tokens_batched(items, toks, B);
+		rc = set_batched_ple(eng_.primary_.get());
 		if (rc == 0)
 			rc = eng_.primary_->embed_tokens(toks, B);
 		if (rc == 0)
@@ -3818,8 +3831,7 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 	case ExecMode::PrefillDecode: {
 		ScopedBackendScope s_scope(any_dec_scope ? eng_.secondary_.get() : nullptr,
 					   dec_plans, dec_cap_ptrs, B);
-		if (eng_.cfg_.has_ple())
-			rc = eng_.secondary_->set_ple_tokens_batched(items, toks, B);
+		rc = set_batched_ple(eng_.secondary_.get());
 		if (rc == 0)
 			rc = eng_.secondary_->embed_tokens(toks, B);
 		if (rc == 0)
@@ -4522,30 +4534,56 @@ int DualGpuEngine::extract_lm_head_row(int32_t token_id,
 		return -EINVAL;
 	}
 	const TensorView *head = store_->find_tensor("output.weight");
-	if (!head)
+	if (!head && cfg_.tied_embeddings)
 		head = store_->find_tensor("token_embd.weight");
 	if (!head) {
-		set_err(err, "model has neither output.weight nor token_embd.weight");
+		set_err(err, "model has no output.weight (and embeddings are not tied)");
 		return -ENOENT;
+	}
+
+	const uint64_t expected_rows =
+		(cfg_.is_inkling2() && cfg_.inkling2.vocab_padded > 0u)
+			? static_cast<uint64_t>(cfg_.inkling2.vocab_padded)
+			: static_cast<uint64_t>(cfg_.vocab_size);
+	int rc = validate_weight_matrix(head, cfg_.d_model, expected_rows);
+	if (rc != 0) {
+		set_err(err, "lm_head tensor validation failed");
+		return rc;
 	}
 
 	std::vector<std::vector<uint8_t>> plane_scratch;
 	WeightBundle                      bundle{};
-	int rc = store_->materialize_bundle(*head, plane_scratch, bundle, err);
+	rc = store_->materialize_bundle(*head, plane_scratch, bundle, err);
 	if (rc != 0)
 		return rc;
+	const QuantCpuOps *head_ops = find_quant_cpu_ops(bundle.format);
+	if (!head_ops || !head_ops->dequant_row) {
+		set_err(err, "unsupported lm_head weight format for row extraction");
+		return -ENOTSUP;
+	}
 
 	lm_row_out.assign(cfg_.d_model, 0.0f);
 	dequant_weight_row(bundle, static_cast<uint64_t>(token_id), cfg_.d_model, lm_row_out.data());
 
-	if (!cfg_.has_mhc()) {
+	/* Only Qwen4Exp mHC omits output_norm.weight; GLM-5.3 and standard/Inkling2 models apply it. */
+	const bool uses_output_norm = !(cfg_.has_mhc() && cfg_.mhc_variant == MhcVariant::Qwen4Exp);
+	if (uses_output_norm) {
 		const TensorView *onorm = store_->find_tensor("output_norm.weight");
-		if (onorm && onorm->dims[0] == cfg_.d_model) {
+		if (onorm) {
+			if (onorm->dims[0] != cfg_.d_model || onorm->nelements() != cfg_.d_model) {
+				set_err(err, "output_norm.weight shape mismatch");
+				return -EINVAL;
+			}
 			std::vector<std::vector<uint8_t>> norm_scratch;
 			WeightBundle                      norm_bundle{};
 			rc = store_->materialize_bundle(*onorm, norm_scratch, norm_bundle, err);
 			if (rc != 0)
 				return rc;
+			const QuantCpuOps *norm_ops = find_quant_cpu_ops(norm_bundle.format);
+			if (!norm_ops || !norm_ops->dequant_row) {
+				set_err(err, "unsupported output_norm.weight format");
+				return -ENOTSUP;
+			}
 			output_norm_out.assign(cfg_.d_model, 0.0f);
 			dequant_weight_row(norm_bundle, 0u, cfg_.d_model, output_norm_out.data());
 		}

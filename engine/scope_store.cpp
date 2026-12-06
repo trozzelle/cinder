@@ -2323,6 +2323,30 @@ bool path_chain_has_no_symlink(const fs::path &root, const std::vector<std::stri
 	return true;
 }
 
+bool ensure_non_symlink_dir_chain(const fs::path &root, const std::vector<std::string> &parts)
+{
+	fs::path cur = root;
+	for (const std::string &part : parts) {
+		cur /= part;
+		std::error_code       ec;
+		const fs::file_status st = fs::symlink_status(cur, ec);
+		if (ec) {
+			if (ec == std::errc::no_such_file_or_directory) {
+				if (!fs::create_directory(cur, ec) && ec)
+					return false;
+				const fs::file_status st2 = fs::symlink_status(cur, ec);
+				if (ec || st2.type() != fs::file_type::directory)
+					return false;
+			} else {
+				return false;
+			}
+		} else if (st.type() == fs::file_type::symlink || st.type() != fs::file_type::directory) {
+			return false;
+		}
+	}
+	return true;
+}
+
 } /* anonymous namespace */
 
 std::vector<ScopeConceptSummary> ScopeStore::list_concepts(const std::string &model_or_ckpt,
@@ -2437,7 +2461,12 @@ int ScopeStore::get_concept_chats_json(const std::string &model_or_ckpt,
 		set_err(err, "unknown model or checkpoint");
 		return -ENOENT;
 	}
-	const fs::path chats_path = fs::path(root) / "checkpoints" / sanitize_component(canon) /
+	const std::string safe_ckpt = sanitize_component(canon);
+	if (!path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name, "chats.json"})) {
+		set_err(err, "no saved calibration chats for concept: " + name);
+		return -ENOENT;
+	}
+	const fs::path chats_path = fs::path(root) / "checkpoints" / safe_ckpt /
 				    "concepts" / name / "chats.json";
 	if (!read_small_text_file(chats_path, chats_json_out)) {
 		set_err(err, "no saved calibration chats for concept: " + name);
@@ -2484,19 +2513,29 @@ int ScopeStore::delete_concept(const std::string &model_or_ckpt,
 		return -ENOENT;
 	}
 
-	/* Remove only regular files inside target (no symlink traversal). */
-	std::error_code ec;
+	/* Remove only regular files inside target (refuse symlinks or nested subdirectories). */
+	std::error_code       ec;
+	std::vector<fs::path> files_to_remove;
 	for (const auto &ent : fs::directory_iterator(target, ec)) {
 		if (ec) {
 			set_err(err, "failed to enumerate concept directory: " + ec.message());
 			return -EIO;
 		}
-		if (ent.is_symlink(ec) || ec) {
-			set_err(err, "refusing to follow symlink inside concept directory");
+		const fs::file_status st = ent.symlink_status(ec);
+		if (ec || st.type() == fs::file_type::symlink || st.type() != fs::file_type::regular) {
+			set_err(err, "refusing to delete non-regular entry inside concept directory");
 			return -EPERM;
 		}
+		files_to_remove.push_back(ent.path());
 	}
-	fs::remove_all(target, ec);
+	for (const fs::path &fp : files_to_remove) {
+		(void)fs::remove(fp, ec);
+		if (ec) {
+			set_err(err, "failed to delete concept file: " + ec.message());
+			return -EIO;
+		}
+	}
+	(void)fs::remove(target, ec);
 	if (ec) {
 		set_err(err, "failed to delete concept directory: " + ec.message());
 		return -EIO;
@@ -2533,21 +2572,21 @@ int ScopeStore::save_word_vectors(const std::string &model_or_ckpt,
 		return -ENOENT;
 	}
 
-	const std::string safe_ckpt = sanitize_component(canon);
-	const fs::path    ckpt_dir  = fs::path(root) / "checkpoints" / safe_ckpt;
+	const std::string safe_ckpt         = sanitize_component(canon);
+	const fs::path    ckpt_dir          = fs::path(root) / "checkpoints" / safe_ckpt;
 	const fs::path    concept_collision = ckpt_dir / "concepts" / name;
 	std::error_code   ec;
-	if (fs::exists(concept_collision, ec) && !ec) {
+	const fs::file_status col_st = fs::symlink_status(concept_collision, ec);
+	if (!ec && col_st.type() != fs::file_type::not_found) {
 		set_err(err, "concept '" + name + "' already exists for this checkpoint");
 		return -EEXIST;
 	}
 
-	const fs::path word_dir = ckpt_dir / "words" / name;
-	fs::create_directories(word_dir, ec);
-	if (ec || !path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "words", name})) {
-		set_err(err, "failed to create word vector directory");
+	if (!ensure_non_symlink_dir_chain(fs::path(root), {"checkpoints", safe_ckpt, "words", name})) {
+		set_err(err, "failed to create safe word vector directory");
 		return -EIO;
 	}
+	const fs::path word_dir = ckpt_dir / "words" / name;
 
 	const fs::path vec_tmp  = word_dir / "vectors.safetensors.tmp";
 	const fs::path vec_dst  = word_dir / "vectors.safetensors";
@@ -2627,12 +2666,11 @@ int ScopeStore::load_steer_vectors(const std::string &model_or_ckpt,
 	const fs::path    ckpt_dir     = fs::path(root) / "checkpoints" / safe_ckpt;
 	const fs::path    concept_vecs = ckpt_dir / "concepts" / name / "vectors.safetensors";
 	const fs::path    word_vecs    = ckpt_dir / "words" / name / "vectors.safetensors";
-	std::error_code   ec;
-	if (fs::exists(concept_vecs, ec) && !ec && !fs::is_symlink(concept_vecs, ec)) {
+	if (path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name, "vectors.safetensors"})) {
 		is_word_vector_out = false;
 		return read_scope_safetensors(concept_vecs.string(), out_tensors, err);
 	}
-	if (fs::exists(word_vecs, ec) && !ec && !fs::is_symlink(word_vecs, ec)) {
+	if (path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "words", name, "vectors.safetensors"})) {
 		is_word_vector_out = true;
 		return read_scope_safetensors(word_vecs.string(), out_tensors, err);
 	}

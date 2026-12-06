@@ -593,9 +593,12 @@ public:
 		scope_capture_ = nullptr;
 		scope_batch_plans_.clear();
 		scope_batch_captures_.clear();
-		if (plans && captures && n_items > 0u) {
+		if (plans && n_items > 0u) {
 			scope_batch_plans_.assign(plans, plans + n_items);
-			scope_batch_captures_.assign(captures, captures + n_items);
+			if (captures)
+				scope_batch_captures_.assign(captures, captures + n_items);
+			else
+				scope_batch_captures_.assign(n_items, nullptr);
 		}
 	}
 

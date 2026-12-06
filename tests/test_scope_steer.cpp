@@ -986,6 +986,123 @@ void test_engine_kv_isolation_score_sequence_and_lm_head()
 	std::printf("[PASS] test_engine_kv_isolation_score_sequence_and_lm_head\n");
 }
 
+void test_round1_regressions()
+{
+	/* 1. Signed / scientific doses with '+' inside dose do not split clauses */
+	scope::ParsedSteerSpec parsed;
+	std::string            err;
+	CHECK(scope::parse_steer_header("alpha@+0.5/1+beta@1e+2/2", parsed, &err) == 0,
+	      "signed/scientific '+' dose must parse: " + err);
+	CHECK(parsed.clauses.size() == 2u &&
+	      std::fabs(parsed.clauses[0].dose - 0.5f) < 1e-6f &&
+	      std::fabs(parsed.clauses[1].dose - 100.0f) < 1e-4f,
+	      "parsed signed/scientific doses mismatch");
+
+	/* 2. random~<nonexistent> must succeed without polluting *err */
+	ScopedTempDir     tmp("reg");
+	scope::ScopeStore store;
+	CHECK(store.open(tmp.path().string(), &err) == 0, "store open failed");
+	scope::ScopeModelRecord m;
+	m.model_id      = "m";
+	m.checkpoint_id = "ckpt";
+	m.n_layers      = 4u;
+	m.d_model       = 4u;
+	CHECK(store.upsert_model(m, &err) == 0, "upsert failed");
+
+	scope::ParsedSteerSpec rspec;
+	CHECK(scope::parse_steer_header("random~ghost@0.5/1", rspec, &err) == 0, "parse random failed");
+	std::vector<scope::SteerOp> rops;
+	err.clear();
+	CHECK(scope::compile_steer_spec(store, "m", 4u, 4u, rspec, -1, rops, &err) == 0,
+	      "random~ghost must succeed");
+	CHECK(err.empty(), "random~ghost must not pollute err, got: " + err);
+	CHECK(rops.size() == 1u && rops[0].add_vec.size() == 4u, "random~ghost op missing");
+
+	/* 3. delete_concept refuses nested subdirectory; save_word_vectors refuses symlinked words dir */
+	const fs::path nested_cdir = tmp.path() / "checkpoints" / "ckpt" / "concepts" / "nested";
+	fs::create_directories(nested_cdir / "subdir");
+	CHECK(store.delete_concept("m", "nested", nullptr, &err) == -EPERM,
+	      "delete_concept must refuse nested subdirectories");
+
+	const fs::path outside_dir = tmp.path() / "outside";
+	fs::create_directories(outside_dir);
+	const fs::path words_link = tmp.path() / "checkpoints" / "ckpt" / "words";
+	std::error_code ec;
+	fs::create_directory_symlink(outside_dir, words_link, ec);
+	CHECK(!ec, "failed to create test symlink");
+	std::map<std::string, scope::ScopeTensor> wvec;
+	wvec["layer_1"] = {{4u}, {1.0f, 0.0f, 0.0f, 0.0f}};
+	CHECK(store.save_word_vectors("m", "tok1", "a", 1, 1u, 1u, wvec, &err) != 0,
+	      "save_word_vectors must refuse symlinked words directory");
+	CHECK(!fs::exists(outside_dir / "tok1", ec),
+	      "save_word_vectors must not create directories through symlink");
+	store.close();
+
+	/* 4. set_scope_context_batched(plans, nullptr, 2) applies steering & skips PLE history for disable_lookup */
+	const std::string qpath = (tmp.path() / "qwen4exp.gguf").string();
+	CHECK(!write_qwen4exp_ple_gguf(qpath, 91u).empty(), "write qwen4exp failed");
+	std::unique_ptr<ModelStore> mstore;
+	CHECK(open_model_store(qpath, mstore, &err) == 0, "open qwen4exp failed");
+	ModelConfig cfg;
+	CHECK(mstore->parse_model_config(cfg, &err) == 0, "parse cfg failed");
+	auto cpu = create_cpu_backend();
+	CHECK(cpu->load_model(*mstore, cfg, 0u, cfg.n_layers, true, true) == 0, "load failed");
+	CHECK(cpu->alloc_state_slots(64u, 2u) == 0, "alloc_state_slots failed");
+
+	/* Seed slot 0 & slot 1 identically; step 0 sets token 5 on slot 0 (lookup ON) and skips slot 1 (disable_lookup) */
+	const BatchItem items0[2] = {{0u, 0u}, {1u, 0u}};
+	const int32_t   toks0[2]  = {5, 5};
+	CHECK(cpu->reserve_batch_kv_blocks(items0, 2u) == 0, "reserve 0 failed");
+	scope::ScopePlan dl_plan;
+	dl_plan.disable_lookup = true;
+	scope::ScopePlan steer_plan;
+	scope::SteerOp   sop;
+	sop.layer = 0u;
+	sop.add_vec.assign(cfg.d_model, 0.0f);
+	sop.add_vec[0] = 4.0f;
+	steer_plan.steer_ops.push_back(sop);
+	const scope::ScopePlan *bplans_nullcap[2] = {&steer_plan, &dl_plan};
+	/* Explicitly pass nullptr for captures to test Major #2 */
+	cpu->set_scope_context_batched(bplans_nullcap, nullptr, 2u);
+	CHECK(cpu->set_ple_tokens_batched(items0, toks0, 2u) == 0, "set_ple_tokens_batched failed");
+	CHECK(cpu->embed_tokens(toks0, 2u) == 0, "embed 0 failed");
+	CHECK(cpu->run_layer_range_batched(0u, cfg.n_layers, items0, 2u) == 0, "run batched nullcap failed");
+	std::vector<float> logits_nullcap(2u * cfg.vocab_size);
+	CHECK(cpu->final_norm_and_lm_head(2u, false, logits_nullcap.data()) == 0, "head 0 failed");
+	cpu->set_scope_context(nullptr, nullptr);
+
+	/* Compare slot 0 against unsteered baseline on slot 0 */
+	cpu->reset_slot(0u);
+	const BatchItem bi0{0u, 0u};
+	CHECK(cpu->reserve_batch_kv_blocks(&bi0, 1u) == 0, "reserve base failed");
+	CHECK(cpu->set_ple_tokens_slot(0u, &toks0[0], 0u, 1u) == 0, "ple base failed");
+	CHECK(cpu->embed_tokens(&toks0[0], 1u) == 0, "embed base failed");
+	CHECK(cpu->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0, "run base failed");
+	std::vector<float> logits_base(cfg.vocab_size);
+	CHECK(cpu->final_norm_and_lm_head(1u, true, logits_base.data()) == 0, "head base failed");
+	std::vector<float> row0_nullcap(logits_nullcap.begin(), logits_nullcap.begin() + cfg.vocab_size);
+	CHECK(max_abs_diff(row0_nullcap, logits_base) > 1e-2f,
+	      "set_scope_context_batched(plans, nullptr, n) must still apply steering");
+
+	/* 5. Inkling2 extract_lm_head_row works with vocab_padded + output_norm */
+	const std::string ipath = (tmp.path() / "ink2.gguf").string();
+	CHECK(!ink2_synth::write_model(ipath, 55u).empty(), "write ink2 failed");
+	EngineOptions iopts;
+	iopts.mode        = ExecMode::SingleCpu;
+	iopts.model_path  = ipath;
+	iopts.context_len = 64u;
+	DualGpuEngine ieng;
+	CHECK(ieng.init(iopts, &err) == 0, "ink2 engine init failed: " + err);
+	std::vector<float> ilm, inorm;
+	CHECK(ieng.extract_lm_head_row(2, ilm, inorm, &err) == 0,
+	      "ink2 extract_lm_head_row failed: " + err);
+	CHECK(ilm.size() == ieng.config().d_model && inorm.size() == ieng.config().d_model,
+	      "ink2 extracted row/norm size mismatch");
+	ieng.shutdown();
+
+	std::printf("[PASS] test_round1_regressions\n");
+}
+
 } /* anonymous namespace */
 
 int main()
@@ -997,6 +1114,7 @@ int main()
 	test_cpu_steering_and_disable_lookup_qwen4exp();
 	test_inkling2_cpu_steering();
 	test_engine_kv_isolation_score_sequence_and_lm_head();
+	test_round1_regressions();
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_scope_steer: %d failure(s)\n", g_fails);

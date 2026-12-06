@@ -137,6 +137,28 @@ double uniform01(uint64_t &state)
 	return (static_cast<double>(r) + 0.5) * (1.0 / 9007199254740992.0);
 }
 
+/* Find the next '+' clause delimiter, skipping '+' inside signed/scientific doses (e.g. @+0.5 or @1e+2). */
+size_t find_next_clause_plus(std::string_view spec, size_t start)
+{
+	bool after_at = false;
+	for (size_t i = start; i < spec.size(); i++) {
+		const char c = spec[i];
+		if (c == '@') {
+			after_at = true;
+		} else if (c == '/' || std::isspace(static_cast<unsigned char>(c))) {
+			after_at = false;
+		} else if (c == '+') {
+			if (after_at && i > start) {
+				const char prev = spec[i - 1u];
+				if (prev == '@' || prev == 'e' || prev == 'E')
+					continue;
+			}
+			return i;
+		}
+	}
+	return std::string_view::npos;
+}
+
 } /* anonymous namespace */
 
 int parse_steer_header(std::string_view spec,
@@ -150,7 +172,7 @@ int parse_steer_header(std::string_view spec,
 
 	size_t pos = 0u;
 	while (pos <= spec.size()) {
-		const size_t next = spec.find('+', pos);
+		const size_t next = find_next_clause_plus(spec, pos);
 		std::string_view raw = (next == std::string_view::npos)
 					       ? spec.substr(pos)
 					       : spec.substr(pos, next - pos);
@@ -533,14 +555,16 @@ int compile_steer_spec(const ScopeStore &store,
 	};
 	std::map<std::string, CachedVecSet> cache;
 
-	auto load_vec_set = [&](const std::string &name, const CachedVecSet *&out_set) -> int {
+	auto load_vec_set = [&](const std::string &name,
+				const CachedVecSet *&out_set,
+				std::string *load_err) -> int {
 		auto it = cache.find(name);
 		if (it != cache.end()) {
 			out_set = &it->second;
 			return 0;
 		}
 		CachedVecSet loaded;
-		int rc = store.load_steer_vectors(model_or_ckpt, name, loaded.tensors, loaded.is_word, err);
+		int rc = store.load_steer_vectors(model_or_ckpt, name, loaded.tensors, loaded.is_word, load_err);
 		if (rc != 0)
 			return rc;
 		auto [ins_it, _] = cache.emplace(name, std::move(loaded));
@@ -574,7 +598,7 @@ int compile_steer_spec(const ScopeStore &store,
 				return -EINVAL;
 			}
 			const CachedVecSet *vs = nullptr;
-			int rc = load_vec_set(cl.name, vs);
+			int rc = load_vec_set(cl.name, vs, err);
 			if (rc != 0)
 				return rc;
 
@@ -608,7 +632,7 @@ int compile_steer_spec(const ScopeStore &store,
 				make_random_control_vec(cl.name, cl.layer, d_model, dir);
 				const CachedVecSet *vs = nullptr;
 				std::string         ignored_err;
-				if (load_vec_set(cl.name, vs) == 0 && vs) {
+				if (load_vec_set(cl.name, vs, &ignored_err) == 0 && vs) {
 					bool        has_n = false;
 					const float ln    = layer_norm_at(vs->tensors, cl.layer, has_n);
 					if (has_n)
@@ -616,7 +640,7 @@ int compile_steer_spec(const ScopeStore &store,
 				}
 			} else {
 				const CachedVecSet *vs = nullptr;
-				int rc = load_vec_set(cl.name, vs);
+				int rc = load_vec_set(cl.name, vs, err);
 				if (rc != 0)
 					return rc;
 				const std::string key = "layer_" + std::to_string(cl.layer);
