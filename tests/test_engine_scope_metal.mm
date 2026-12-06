@@ -37,8 +37,12 @@
 #include "scheduler.h"
 #include "scope_lens.h"
 #include "scope_types.h"
+#include "scope_fit.h"
+#include "scope_jobs.h"
+#include "scope_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -48,6 +52,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -1781,6 +1786,495 @@ void test_error_paths_and_batched_lens()
 	std::printf("[PASS] test_error_paths_and_batched_lens\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* Test 8: Wave 4 harvest_hidden_sequence & project_hidden_to_logits        */
+/*         across Metal 4 topologies (Dense, MoE ExpertSplit, Inkling2)     */
+/* ------------------------------------------------------------------------ */
+
+bool write_gpt2_llama_gguf(const std::string &path, uint32_t n_layers, uint32_t seed)
+{
+	using namespace ink2_synth;
+	const uint32_t D = 32u, H = 2u, Hkv = 2u, FF = 64u;
+	std::vector<std::string> vocab;
+	for (char c = 'a'; c <= 'z'; ++c)
+		vocab.emplace_back(1u, c);
+	for (char c = '0'; c <= '9'; ++c)
+		vocab.emplace_back(1u, c);
+	vocab.push_back("\xC4\xA0");
+	vocab.push_back("\xC4\x8A");
+	vocab.push_back(":");
+	vocab.push_back(".");
+	vocab.push_back(",");
+	vocab.push_back("<|eos|>");
+	const uint32_t V = static_cast<uint32_t>(vocab.size());
+
+	Synth      s(seed);
+	GgufWriter w;
+	w.str("general.architecture", "llama");
+	w.u32("llama.block_count", n_layers);
+	w.u32("llama.context_length", 256u);
+	w.u32("llama.embedding_length", D);
+	w.u32("llama.feed_forward_length", FF);
+	w.u32("llama.attention.head_count", H);
+	w.u32("llama.attention.head_count_kv", Hkv);
+	w.f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+	w.str("tokenizer.ggml.model", "gpt2");
+	w.str_arr("tokenizer.ggml.tokens", vocab);
+	w.u32("tokenizer.ggml.eos_token_id", V - 1u);
+
+	w.tensor("token_embd.weight", {D, V}, kTypeF32, s.f32(D * V, 0.25f));
+	w.tensor("output_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
+	w.tensor("output.weight", {D, V}, kTypeF32, s.f32(D * V, 0.25f));
+	for (uint32_t l = 0u; l < n_layers; ++l) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.tensor(p + "attn_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
+		w.tensor(p + "attn_q.weight", {D, D}, kTypeF32, s.f32(D * D, 0.12f));
+		w.tensor(p + "attn_k.weight", {D, D}, kTypeF32, s.f32(D * D, 0.12f));
+		w.tensor(p + "attn_v.weight", {D, D}, kTypeF32, s.f32(D * D, 0.12f));
+		w.tensor(p + "attn_output.weight", {D, D}, kTypeF32, s.f32(D * D, 0.12f));
+		w.tensor(p + "ffn_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
+		w.tensor(p + "ffn_gate.weight", {D, FF}, kTypeF32, s.f32(D * FF, 0.12f));
+		w.tensor(p + "ffn_up.weight", {D, FF}, kTypeF32, s.f32(D * FF, 0.12f));
+		w.tensor(p + "ffn_down.weight", {FF, D}, kTypeF32, s.f32(FF * D, 0.12f));
+	}
+	return w.write(path);
+}
+
+void test_metal_harvest_and_project_multi_topology()
+{
+	ScopedTempDir tmp(fs::temp_directory_path() / ("cinder_scope_metal_harvest_" + std::to_string(::getpid())));
+	const std::string llama_path = (tmp.path() / "llama.gguf").string();
+	const std::string moe_path   = (tmp.path() / "moe.gguf").string();
+	const std::string ink2_path  = (tmp.path() / "ink2.gguf").string();
+	CHECK(!write_mini_llama_gguf(llama_path, 101u).empty(), "write llama failed");
+	CHECK(!write_qwen_scope_gguf(moe_path, false, 102u).empty(), "write moe failed");
+	CHECK(!ink2_synth::write_model(ink2_path, 103u).empty(), "write ink2 failed");
+
+	struct HarvestOut {
+		uint32_t                        n_depth = 0u;
+		uint32_t                        d_model = 0u;
+		uint32_t                        vocab   = 0u;
+		std::vector<uint32_t>           pos;
+		std::vector<std::vector<float>> h;
+		std::vector<std::vector<float>> logits;
+		std::vector<float>              proj;
+	};
+
+	auto run_harvest = [&](const char *label,
+			       const EngineOptions &base_opts,
+			       const std::string &model_path,
+			       const std::vector<int32_t> &seq,
+			       uint32_t start_pos,
+			       uint32_t stride,
+			       HarvestOut &out) {
+		out = HarvestOut{};
+		EngineOptions opts  = base_opts;
+		opts.model_path     = model_path;
+		opts.context_len    = 64u;
+		opts.prefill_chunk  = 4u;
+		opts.kv_pool_tokens = 64u;
+
+		DualGpuEngine eng;
+		std::string   err;
+		CHECK(eng.init(opts, &err) == 0, std::string(label) + ": init failed: " + err);
+		out.n_depth = eng.config().is_inkling2()
+				  ? eng.config().inkling2.n_visits(eng.config().n_layers)
+				  : eng.config().n_layers;
+		out.d_model = eng.config().d_model;
+		out.vocab   = eng.config().vocab_size;
+
+		DualGpuEngine::HarvestHiddenOptions hopts;
+		hopts.harvest_start_pos = start_pos;
+		hopts.stride            = stride;
+		hopts.need_logits       = true;
+
+		int rc = eng.harvest_hidden_sequence(
+		    seq, hopts,
+		    [&](uint32_t pos, int32_t, const float *h_ld, const float *logits) -> bool {
+			    out.pos.push_back(pos);
+			    out.h.emplace_back(h_ld, h_ld + static_cast<size_t>(out.n_depth) * out.d_model);
+			    if (logits)
+				    out.logits.emplace_back(logits, logits + out.vocab);
+			    return true;
+		    },
+		    &err);
+		CHECK(rc == 0, std::string(label) + ": harvest_hidden_sequence failed: " + err);
+		CHECK(!out.pos.empty(), std::string(label) + ": empty harvest output");
+		CHECK(out.logits.size() == out.pos.size(), std::string(label) + ": missing logits");
+
+		/* Project all harvested final-layer rows in one batch and verify against step logits */
+		const uint32_t     n_rows = static_cast<uint32_t>(out.h.size());
+		std::vector<float> last_rows(static_cast<size_t>(n_rows) * out.d_model, 0.0f);
+		for (uint32_t r = 0u; r < n_rows; ++r) {
+			const float *src = out.h[r].data() + static_cast<size_t>(out.n_depth - 1u) * out.d_model;
+			std::memcpy(last_rows.data() + static_cast<size_t>(r) * out.d_model,
+				    src, static_cast<size_t>(out.d_model) * sizeof(float));
+		}
+		out.proj.assign(static_cast<size_t>(n_rows) * out.vocab, 0.0f);
+		CHECK(eng.project_hidden_to_logits(last_rows.data(), n_rows, out.proj.data(), &err) == 0,
+		      std::string(label) + ": project_hidden_to_logits failed: " + err);
+		if (!eng.config().is_inkling2()) {
+			for (uint32_t r = 0u; r < n_rows; ++r) {
+				std::vector<float> got_row(out.proj.begin() + static_cast<ptrdiff_t>(r * out.vocab),
+							   out.proj.begin() + static_cast<ptrdiff_t>((r + 1u) * out.vocab));
+				const double diff = max_rel_diff(got_row, out.logits[r]);
+				CHECK(diff < 1e-4, std::string(label) + ": project vs harvest logits rel_diff=" + std::to_string(diff));
+			}
+		}
+		eng.shutdown();
+	};
+
+	auto check_harvest_parity = [&](const char *label, const HarvestOut &got, const HarvestOut &ref) {
+		CHECK(got.n_depth == ref.n_depth, std::string(label) + ": n_depth mismatch");
+		CHECK(got.pos == ref.pos, std::string(label) + ": harvested positions mismatch");
+		CHECK(got.h.size() == ref.h.size(), std::string(label) + ": row count mismatch");
+		double worst_h = 0.0, worst_l = 0.0;
+		for (size_t i = 0u; i < got.h.size(); ++i) {
+			worst_h = std::max(worst_h, max_rel_diff(got.h[i], ref.h[i]));
+			worst_l = std::max(worst_l, max_rel_diff(got.logits[i], ref.logits[i]));
+		}
+		const double worst_p = max_rel_diff(got.proj, ref.proj);
+		CHECK(worst_h < 1e-3, std::string(label) + ": hidden rel_diff=" + std::to_string(worst_h));
+		CHECK(worst_l < 1e-3, std::string(label) + ": logits rel_diff=" + std::to_string(worst_l));
+		CHECK(worst_p < 1e-3, std::string(label) + ": project rel_diff=" + std::to_string(worst_p));
+	};
+
+	EngineOptions cpu_opts;
+	cpu_opts.mode = ExecMode::SingleCpu;
+	EngineOptions mtl_opts;
+	mtl_opts.mode = ExecMode::SingleMetal;
+	EngineOptions ls_opts;
+	ls_opts.mode        = ExecMode::LayerSplit;
+	ls_opts.first_gpu   = GpuChoice::Metal;
+	ls_opts.second_gpu  = GpuChoice::Cpu;
+	ls_opts.split_layer = 1u;
+	ls_opts.wire_f32    = true;
+	EngineOptions es_opts;
+	es_opts.mode         = ExecMode::ExpertSplit;
+	es_opts.first_gpu    = GpuChoice::Metal;
+	es_opts.second_gpu   = GpuChoice::Cpu;
+	es_opts.expert_ratio = 0.5f;
+	es_opts.wire_f32     = true;
+	EngineOptions pd_opts;
+	pd_opts.mode        = ExecMode::PrefillDecode;
+	pd_opts.prefill_gpu = GpuChoice::Metal;
+	pd_opts.decode_gpu  = GpuChoice::Cpu;
+
+	/* 1. Dense Llama across SingleMetal, LayerSplit, PrefillDecode + stride=2 */
+	{
+		const std::vector<int32_t> seq = {1, 3, 5, 7, 9, 11, 13, 15};
+		HarvestOut c1, m1, l1, p1;
+		run_harvest("llama_cpu", cpu_opts, llama_path, seq, 2u, 1u, c1);
+		run_harvest("llama_metal", mtl_opts, llama_path, seq, 2u, 1u, m1);
+		run_harvest("llama_layersplit", ls_opts, llama_path, seq, 2u, 1u, l1);
+		run_harvest("llama_prefilldecode", pd_opts, llama_path, seq, 2u, 1u, p1);
+		CHECK(c1.pos == std::vector<uint32_t>({2u, 3u, 4u, 5u, 6u, 7u}), "llama stride=1 positions");
+		check_harvest_parity("llama_SingleMetal", m1, c1);
+		check_harvest_parity("llama_LayerSplit", l1, c1);
+		check_harvest_parity("llama_PrefillDecode", p1, c1);
+
+		HarvestOut c2, m2;
+		run_harvest("llama_cpu_s2", cpu_opts, llama_path, seq, 2u, 2u, c2);
+		run_harvest("llama_metal_s2", mtl_opts, llama_path, seq, 2u, 2u, m2);
+		CHECK(c2.pos == std::vector<uint32_t>({2u, 4u, 6u}), "llama stride=2 positions");
+		check_harvest_parity("llama_SingleMetal_stride2", m2, c2);
+		for (size_t i = 0u; i < m2.h.size(); ++i)
+			CHECK(max_rel_diff(m2.h[i], c1.h[i * 2u]) < 1e-3, "stride=2 hidden vs stride=1 slice");
+	}
+
+	/* 2. MoE ExpertSplit (Metal + CPU) + stride=2 */
+	{
+		const std::vector<int32_t> seq = {2, 4, 6, 8, 10, 12, 14, 16};
+		HarvestOut c1, e1, c2, e2;
+		run_harvest("moe_cpu", cpu_opts, moe_path, seq, 2u, 1u, c1);
+		run_harvest("moe_expertsplit", es_opts, moe_path, seq, 2u, 1u, e1);
+		check_harvest_parity("moe_ExpertSplit", e1, c1);
+		run_harvest("moe_cpu_s2", cpu_opts, moe_path, seq, 2u, 2u, c2);
+		run_harvest("moe_expertsplit_s2", es_opts, moe_path, seq, 2u, 2u, e2);
+		CHECK(c2.pos == std::vector<uint32_t>({2u, 4u, 6u}), "moe stride=2 positions");
+		check_harvest_parity("moe_ExpertSplit_stride2", e2, c2);
+	}
+
+	/* 3. Inkling2 (SingleMetal & LayerSplit) verifying depth visits n_depth = n_visits(n_layers) */
+	{
+		const std::vector<int32_t> seq = {0, 1, 2, 3, 4, 5, 6, 7};
+		EngineOptions ink_ls = ls_opts;
+		ink_ls.split_layer   = 2u;
+		HarvestOut c1, m1, l1, c2, m2;
+		run_harvest("ink2_cpu", cpu_opts, ink2_path, seq, 3u, 1u, c1);
+		run_harvest("ink2_metal", mtl_opts, ink2_path, seq, 3u, 1u, m1);
+		run_harvest("ink2_layersplit", ink_ls, ink2_path, seq, 3u, 1u, l1);
+		CHECK(c1.n_depth == ink2_synth::kLayers + (ink2_synth::kPasses - 1u) * (ink2_synth::kLoopEnd - ink2_synth::kLoopStart),
+		      "ink2 unexpected depth visit count");
+		CHECK(c1.pos == std::vector<uint32_t>({3u, 4u, 5u, 6u, 7u}), "ink2 positions");
+		check_harvest_parity("ink2_SingleMetal", m1, c1);
+		check_harvest_parity("ink2_LayerSplit", l1, c1);
+
+		run_harvest("ink2_cpu_s2", cpu_opts, ink2_path, seq, 2u, 2u, c2);
+		run_harvest("ink2_metal_s2", mtl_opts, ink2_path, seq, 2u, 2u, m2);
+		CHECK(c2.pos == std::vector<uint32_t>({2u, 4u, 6u}), "ink2 stride=2 positions");
+		check_harvest_parity("ink2_SingleMetal_stride2", m2, c2);
+	}
+
+	std::printf("[PASS] test_metal_harvest_and_project_multi_topology\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* Test 9: Wave 4 live Metal 4 J-lens learn + Concept learn/calibrate jobs  */
+/* ------------------------------------------------------------------------ */
+
+void test_metal_wave4_jlens_and_concept_jobs()
+{
+	ScopedTempDir tmp(fs::temp_directory_path() / ("cinder_scope_metal_wave4_" + std::to_string(::getpid())));
+	const fs::path model_p   = tmp.path() / "llama2.gguf";
+	const fs::path scope_mtl = tmp.path() / "scope_mtl";
+	const fs::path scope_cpu = tmp.path() / "scope_cpu";
+	CHECK(write_gpt2_llama_gguf(model_p.string(), 2u, 33u), "write_gpt2_llama_gguf failed");
+
+	auto init_env = [&](ExecMode mode, const fs::path &scope_dir, const std::string &model_id,
+			    DualGpuEngine &eng, std::shared_ptr<scope::ScopeStore> &store,
+			    std::mutex &mu, scope::ScopeJobManager &mgr) {
+		EngineOptions eopts;
+		eopts.model_path     = model_p.string();
+		eopts.mode           = mode;
+		eopts.context_len    = 128u;
+		eopts.prefill_chunk  = 8u;
+		eopts.kv_pool_tokens = 128u;
+		std::string err;
+		CHECK(eng.init(eopts, &err) == 0, "DualGpuEngine::init failed: " + err);
+
+		store = std::make_shared<scope::ScopeStore>();
+		CHECK(store->open(scope_dir.string(), &err) == 0, "ScopeStore::open failed: " + err);
+		scope::ScopeModelRecord mrec;
+		mrec.model_id      = model_id;
+		mrec.checkpoint_id = model_id;
+		mrec.n_layers      = eng.config().n_layers;
+		mrec.d_model       = eng.config().d_model;
+		CHECK(store->upsert_model(mrec, &err) == 0, "upsert_model failed: " + err);
+
+		auto excl = [&](const std::string &,
+				std::function<int(DualGpuEngine &, std::string *)> fn,
+				std::atomic<bool> *,
+				std::string *rerr) -> int {
+			std::lock_guard<std::mutex> lk(mu);
+			return fn(eng, rerr);
+		};
+		auto gen = [&](const GenerateRequest &req, std::string &text_out, std::string *rerr) -> int {
+			std::lock_guard<std::mutex> lk(mu);
+			text_out.clear();
+			RunStats st;
+			return eng.generate(
+			    req, st,
+			    [&](int32_t, const std::string &piece) { text_out.append(piece); },
+			    rerr);
+		};
+		mgr.bind(&eng, store, model_id, excl, gen);
+	};
+
+	DualGpuEngine                      eng_mtl, eng_cpu;
+	std::shared_ptr<scope::ScopeStore> store_mtl, store_cpu;
+	std::mutex                         mu_mtl, mu_cpu;
+	scope::ScopeJobManager             mgr_mtl, mgr_cpu;
+	const int fails_before_init = g_fails;
+	init_env(ExecMode::SingleMetal, scope_mtl, "synth-w4-mtl", eng_mtl, store_mtl, mu_mtl, mgr_mtl);
+	init_env(ExecMode::SingleCpu, scope_cpu, "synth-w4-cpu", eng_cpu, store_cpu, mu_cpu, mgr_cpu);
+	if (g_fails != fails_before_init)
+		return;
+
+	std::string err;
+
+	/* 1. plan_lens_learn + start_lens_learn (2 windows, stride 2) on Metal 4 vs CPU */
+	JsonValue jplan_mtl, jplan_cpu;
+	CHECK(mgr_mtl.plan_lens_learn("synth-w4-mtl", "", "", 2u, 16u, jplan_mtl, &err) == 0,
+	      "plan_lens_learn(metal) failed: " + err);
+	CHECK(mgr_cpu.plan_lens_learn("synth-w4-cpu", "", "", 2u, 16u, jplan_cpu, &err) == 0,
+	      "plan_lens_learn(cpu) failed: " + err);
+	CHECK(jplan_mtl["kind"].as_string() == "default" && jplan_mtl["resume"].as_int() == 0,
+	      "unexpected plan_lens_learn metadata");
+
+	scope::LensLearnRequest lreq_mtl, lreq_cpu;
+	lreq_mtl.model         = "synth-w4-mtl";
+	lreq_mtl.windows       = 2u;
+	lreq_mtl.window_tokens = 16u;
+	lreq_mtl.stride        = 2u;
+	lreq_cpu.model         = "synth-w4-cpu";
+	lreq_cpu.windows       = 2u;
+	lreq_cpu.window_tokens = 16u;
+	lreq_cpu.stride        = 2u;
+
+	std::string jid_mtl, jid_cpu;
+	CHECK(mgr_mtl.start_lens_learn(lreq_mtl, jid_mtl, &err) == 0, "start_lens_learn(metal) failed: " + err);
+	mgr_mtl.wait_idle();
+	CHECK(mgr_cpu.start_lens_learn(lreq_cpu, jid_cpu, &err) == 0, "start_lens_learn(cpu) failed: " + err);
+	mgr_cpu.wait_idle();
+
+	JsonValue snap_mtl = mgr_mtl.get_jobs_json();
+	CHECK(snap_mtl["latest"].is_object() && snap_mtl["latest"]["job"].as_string() == jid_mtl,
+	      "latest metal jlens job mismatch");
+	CHECK(snap_mtl["latest"]["outcome"].as_string() == "done", "metal jlens outcome != done");
+	CHECK(snap_mtl["latest"]["eta"].is_null(), "metal jlens completed job eta must be null");
+	CHECK(snap_mtl["latest"]["result"]["windows"].as_int() == 2, "metal jlens windows != 2");
+	CHECK(snap_mtl["latest"]["result"]["heldout"]["hit10"].is_number(), "metal jlens missing hit10");
+	const double hit10 = snap_mtl["latest"]["result"]["heldout"]["hit10"].as_double();
+	CHECK(std::isfinite(hit10) && hit10 >= 0.0 && hit10 <= 1.0, "metal jlens hit10 out of [0,1]");
+
+	const auto lenses_mtl = store_mtl->list_lenses("synth-w4-mtl", eng_mtl.config().n_layers, eng_mtl.config().d_model);
+	const auto lenses_cpu = store_cpu->list_lenses("synth-w4-cpu", eng_cpu.config().n_layers, eng_cpu.config().d_model);
+	CHECK(!lenses_mtl.empty() && !lenses_cpu.empty(), "missing saved learned lenses");
+	CHECK(fs::is_regular_file(fs::path(lenses_mtl.front().dir) / "jlens.safetensors"),
+	      "jlens.safetensors missing on disk");
+
+	scope::LoadedJlens jl_mtl, jl_cpu;
+	CHECK(jl_mtl.load_from_dir(lenses_mtl.front().dir, eng_mtl.config().n_layers, eng_mtl.config().d_model, &err) == 0,
+	      "jl_mtl load_from_dir failed: " + err);
+	CHECK(jl_cpu.load_from_dir(lenses_cpu.front().dir, eng_cpu.config().n_layers, eng_cpu.config().d_model, &err) == 0,
+	      "jl_cpu load_from_dir failed: " + err);
+	CHECK(jl_mtl.has_edit_band, "jl_mtl missing edit_band");
+	CHECK(jl_mtl.fitted_layer_count() == eng_mtl.config().n_layers, "jl_mtl incomplete layer fit");
+
+	/* Compare fitted J-lens matrices and transformed predictions against CPU-fitted oracle */
+	const uint32_t L = eng_mtl.config().n_layers;
+	const uint32_t D = eng_mtl.config().d_model;
+	const uint32_t V = eng_mtl.config().vocab_size;
+	for (uint32_t l = 0u; l < L; ++l) {
+		const double wdiff = max_rel_diff(jl_mtl.weights[l], jl_cpu.weights[l]);
+		CHECK(wdiff < 5e-3, "J-lens matrix layer " + std::to_string(l) + " rel_diff=" + std::to_string(wdiff));
+	}
+	std::vector<float> probe_h_mtl, probe_h_cpu;
+	DualGpuEngine::HarvestHiddenOptions hopts;
+	hopts.harvest_start_pos = 3u;
+	CHECK(eng_mtl.harvest_hidden_sequence({0, 1, 2, 3}, hopts,
+					      [&](uint32_t, int32_t, const float *h_ld, const float *) {
+						      probe_h_mtl.assign(h_ld, h_ld + static_cast<size_t>(L) * D);
+						      return true;
+					      },
+					      &err) == 0,
+	      "probe harvest metal failed");
+	CHECK(eng_cpu.harvest_hidden_sequence({0, 1, 2, 3}, hopts,
+					      [&](uint32_t, int32_t, const float *h_ld, const float *) {
+						      probe_h_cpu.assign(h_ld, h_ld + static_cast<size_t>(L) * D);
+						      return true;
+					      },
+					      &err) == 0,
+	      "probe harvest cpu failed");
+	std::vector<float> pred_h_mtl(static_cast<size_t>(L) * D, 0.0f);
+	std::vector<float> pred_h_cpu(static_cast<size_t>(L) * D, 0.0f);
+	for (uint32_t l = 0u; l < L; ++l) {
+		scope::apply_jlens_row(jl_mtl, l, probe_h_mtl.data() + static_cast<size_t>(l) * D,
+				       pred_h_mtl.data() + static_cast<size_t>(l) * D);
+		scope::apply_jlens_row(jl_cpu, l, probe_h_cpu.data() + static_cast<size_t>(l) * D,
+				       pred_h_cpu.data() + static_cast<size_t>(l) * D);
+	}
+	CHECK(max_rel_diff(pred_h_mtl, pred_h_cpu) < 5e-3,
+	      "J-lens hidden prediction rel_diff=" + std::to_string(max_rel_diff(pred_h_mtl, pred_h_cpu)));
+	std::vector<float> pred_logits_mtl(static_cast<size_t>(L) * V, 0.0f);
+	std::vector<float> pred_logits_cpu(static_cast<size_t>(L) * V, 0.0f);
+	CHECK(eng_mtl.project_hidden_to_logits(pred_h_mtl.data(), L, pred_logits_mtl.data(), &err) == 0,
+	      "metal J-lens project failed");
+	CHECK(eng_cpu.project_hidden_to_logits(pred_h_cpu.data(), L, pred_logits_cpu.data(), &err) == 0,
+	      "cpu J-lens project failed");
+	CHECK(max_rel_diff(pred_logits_mtl, pred_logits_cpu) < 5e-3,
+	      "J-lens logit prediction rel_diff=" + std::to_string(max_rel_diff(pred_logits_mtl, pred_logits_cpu)));
+	CHECK(std::fabs(jl_mtl.hit10 - jl_cpu.hit10) < 1e-3f, "J-lens heldout hit10 mismatch vs CPU");
+
+	/* 2. plan_concept_learn + start_concept_learn + standalone start_concept_calibrate on live Metal 4 */
+	const fs::path corpus_file = tmp.path() / "warm_corpus.json";
+	{
+		std::ofstream ofs(corpus_file);
+		ofs << R"({"description":"warm friendly tone","pairs":[)"
+		    << R"({"prompt":"hello","positive":"hello warm friend glad to help","neutral":"ok done"},)"
+		    << R"({"prompt":"thanks","positive":"so happy to assist you warmly","neutral":"acknowledged"},)"
+		    << R"({"prompt":"help","positive":"gladly here with warm care","neutral":"proceed"},)"
+		    << R"({"prompt":"bye","positive":"wishing you a wonderful bright day","neutral":"end"}]})";
+	}
+	JsonValue cplan;
+	CHECK(mgr_mtl.plan_concept_learn("warm", "synth-w4-mtl", corpus_file.string(), cplan, &err) == 0,
+	      "plan_concept_learn(metal) failed: " + err);
+	CHECK(cplan["source"].as_string() == "corpus", "expected source=corpus");
+	CHECK(cplan["taken"].is_null(), "expected taken=null");
+
+	scope::ConceptLearnRequest creq;
+	creq.name        = "warm";
+	creq.description = "warm friendly tone";
+	creq.model       = "synth-w4-mtl";
+	creq.corpus_path = corpus_file.string();
+	std::string cid;
+	CHECK(mgr_mtl.start_concept_learn(creq, cid, &err) == 0, "start_concept_learn(metal) failed: " + err);
+	mgr_mtl.wait_idle();
+
+	JsonValue csnap = mgr_mtl.get_jobs_json();
+	CHECK(csnap["latest"]["job"].as_string() == cid, "concept learn latest job id mismatch");
+	CHECK(csnap["latest"]["outcome"].as_string() == "done", "concept learn outcome != done");
+	CHECK(csnap["latest"]["eta"].is_null(), "concept learn completed job eta must be null");
+	CHECK(csnap["latest"]["result"]["steerable"].is_bool(), "concept learn steerable must be bool");
+
+	const fs::path cdir = fs::path(store_mtl->checkpoint_dir("synth-w4-mtl")) / "concepts" / "warm";
+	CHECK(csnap["latest"]["result"]["steerable"].as_bool(), "expected synthetic concept to be steerable");
+	{
+		CHECK(fs::is_regular_file(cdir / "vectors.safetensors"), "vectors.safetensors missing");
+		CHECK(fs::is_regular_file(cdir / "profile.json"), "profile.json missing");
+		CHECK(fs::is_regular_file(cdir / "calibration.json"), "calibration.json missing");
+		CHECK(fs::is_regular_file(cdir / "chats.json"), "chats.json missing");
+		CHECK(csnap["latest"]["result"]["calibration"]["version"].as_int() == scope::kCalibrationVersion,
+		      "concept learn calibration version mismatch");
+
+		std::map<std::string, scope::ScopeTensor> vecs;
+		CHECK(scope::read_scope_safetensors((cdir / "vectors.safetensors").string(), vecs, &err) == 0,
+		      "read_scope_safetensors failed: " + err);
+		CHECK(vecs.count("layer_0") == 1u && vecs.count("layer_norms") == 1u,
+		      "vectors.safetensors missing expected tensors");
+
+		std::ifstream pifs(cdir / "profile.json");
+		std::string   pstr((std::istreambuf_iterator<char>(pifs)), std::istreambuf_iterator<char>());
+		JsonValue     pjson;
+		CHECK(json_parse(pstr, pjson) == 0 && pjson.is_object() && pjson["name"].as_string() == "warm",
+		      "invalid profile.json");
+		{
+			std::ifstream cifs(cdir / "calibration.json");
+			std::string   cstr((std::istreambuf_iterator<char>(cifs)), std::istreambuf_iterator<char>());
+			JsonValue     cjson;
+			CHECK(json_parse(cstr, cjson) == 0 && cjson.is_object() &&
+			      cjson["version"].as_int() == 4,
+			      "calibration.json version != 4");
+		}
+		{
+			std::ifstream chifs(cdir / "chats.json");
+			std::string   chstr((std::istreambuf_iterator<char>(chifs)), std::istreambuf_iterator<char>());
+			JsonValue     chjson;
+			CHECK(json_parse(chstr, chjson) == 0 && chjson.is_object() &&
+			      chjson["by_dose"].is_object(),
+			      "chats.json missing by_dose object");
+		}
+
+		scope::ConceptCalibrateRequest cal_req;
+		cal_req.name  = "warm";
+		cal_req.model = "synth-w4-mtl";
+		std::string cal_jid;
+		CHECK(mgr_mtl.start_concept_calibrate(cal_req, cal_jid, &err) == 0,
+		      "start_concept_calibrate(metal) failed: " + err);
+		mgr_mtl.wait_idle();
+		JsonValue calsnap = mgr_mtl.get_jobs_json();
+		CHECK(calsnap["latest"]["job"].as_string() == cal_jid, "concept calibrate job id mismatch");
+		CHECK(calsnap["latest"]["outcome"].as_string() == "done", "concept calibrate outcome != done");
+		CHECK(calsnap["latest"]["eta"].is_null(), "concept calibrate completed job eta must be null");
+		CHECK(calsnap["latest"]["result"]["calibration"]["version"].as_int() == scope::kCalibrationVersion,
+		      "concept calibrate version != 4");
+
+		std::string chats_json;
+		CHECK(store_mtl->get_concept_chats_json("synth-w4-mtl", "warm", chats_json, &err) == 0,
+		      "get_concept_chats_json failed: " + err);
+		CHECK(chats_json.find("by_dose") != std::string::npos, "chats.json missing by_dose");
+	}
+
+	mgr_mtl.unbind();
+	mgr_cpu.unbind();
+	store_mtl->close();
+	store_cpu->close();
+	eng_mtl.shutdown();
+	eng_cpu.shutdown();
+	std::printf("[PASS] test_metal_wave4_jlens_and_concept_jobs\n");
+}
+
 } /* namespace */
 
 int main()
@@ -1794,6 +2288,8 @@ int main()
 	test_dual_gpu_engine_multi_topology_scope();
 	test_dual_gpu_engine_multi_topology_steer_and_lookup();
 	test_error_paths_and_batched_lens();
+	test_metal_harvest_and_project_multi_topology();
+	test_metal_wave4_jlens_and_concept_jobs();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_scope_metal: %d failure(s)\n", g_fails);
 		return 1;
