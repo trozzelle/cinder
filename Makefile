@@ -1330,11 +1330,11 @@ $(ENGINE_OBJ_DIR)/sampling.o: engine/sampling.cpp engine/sampling.h engine/sched
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/main.o: engine/main.cpp engine/cli_options.h engine/model_alias.h engine/scheduler.h engine/scope_types.h engine/scope_steer.h engine/scope_store.h engine/backend.h engine/model_store.h engine/gguf.h engine/tokenizer.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/server_anthropic.h engine/server_responses.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h
+$(ENGINE_OBJ_DIR)/server.o: engine/server.cpp engine/server.h engine/model_alias.h engine/server_anthropic.h engine/server_responses.h engine/scheduler.h engine/scope_types.h engine/sampling.h engine/json.h engine/reasoning_parser.h engine/tokenizer.h engine/grammar.h engine/tool_call.h engine/token_constraint.h engine/model_config.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1370,7 +1370,7 @@ $(ENGINE_OBJ_DIR)/server_responses.o: engine/server_responses.cpp engine/server_
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engine/server.h engine/scheduler.h engine/scope_types.h
+$(ENGINE_OBJ_DIR)/serve_main.o: engine/serve_main.cpp engine/cli_options.h engine/model_alias.h engine/server.h engine/scheduler.h engine/scope_types.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1590,7 +1590,7 @@ build/test_engine_parity: tests/test_engine_parity.cpp $(ENGINE_CORE_OBJS) $(MET
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
 
-build/test_engine_serve: tests/test_engine_serve.cpp tests/inkling2_synth.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(METAL_DYLIB)
+build/test_engine_serve: tests/test_engine_serve.cpp tests/inkling2_synth.h engine/model_alias.h $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) $(METAL_DYLIB)
 	@mkdir -p build
 	$(CXX) $(ENGINE_CXXFLAGS) tests/test_engine_serve.cpp $(ENGINE_CORE_OBJS) $(ENGINE_SERVER_OBJS) \
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \

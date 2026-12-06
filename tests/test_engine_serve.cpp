@@ -12,6 +12,7 @@
 #include "backend.h"
 #include "inkling2_synth.h"
 #include "json.h"
+#include "model_alias.h"
 #include "model_config.h"
 #include "model_store.h"
 #include "prefix_cache.h"
@@ -296,6 +297,78 @@ void create_tiny_qwen35_dir(const fs::path &dir, bool json_vocab = false)
 	add_bf16(ts, p1 + "mlp.down_proj.weight", {D, FF}, rvec(D * FF));
 
 	write_sf(dir / "model.safetensors", ts);
+}
+
+void test_default_model_alias(const fs::path &tmp_root)
+{
+	using cinder::engine::derive_default_model_alias;
+
+	/* Regular GGUF files and local model directories keep their leaf name. */
+	CHECK(derive_default_model_alias("/path/to/qwen3-8b.gguf") == "qwen3-8b.gguf", "alias: gguf file");
+	CHECK(derive_default_model_alias("qwen3-8b.gguf") == "qwen3-8b.gguf", "alias: bare gguf name");
+	CHECK(derive_default_model_alias("/path/to/MyModel") == "MyModel", "alias: directory");
+	CHECK(derive_default_model_alias("/path/to/MyModel/") == "MyModel", "alias: directory trailing slash");
+	CHECK(derive_default_model_alias("/path/to/MyModel///") == "MyModel", "alias: directory trailing slashes");
+	CHECK(derive_default_model_alias("") == "cinder-model", "alias: empty path");
+	CHECK(derive_default_model_alias("/") == "cinder-model", "alias: root");
+
+	/* Hugging Face Hub cache snapshots resolve to org/repo, or repo alone. */
+	const std::string hub = "/home/u/.cache/huggingface/hub/";
+	CHECK(derive_default_model_alias(hub + "models--mlx-community--Qwen3-8B-4bit/snapshots/8f3a1b9c0d2e4f5a6b7c8d9e0f1a2b3c4d5e6f70") ==
+		      "mlx-community/Qwen3-8B-4bit",
+	      "alias: HF snapshot org/repo");
+	CHECK(derive_default_model_alias(hub + "models--mlx-community--Qwen3-8B-4bit/snapshots/8f3a1b9c/") ==
+		      "mlx-community/Qwen3-8B-4bit",
+	      "alias: HF snapshot trailing slash");
+	CHECK(derive_default_model_alias(hub + "models--gpt2/snapshots/abc123") == "gpt2", "alias: HF snapshot single segment");
+	CHECK(derive_default_model_alias("~/.cache/huggingface/hub/models--a--b/snapshots/rev") == "a/b",
+	      "alias: HF snapshot tilde path");
+
+	/* Layouts that merely resemble the Hub cache keep the leaf name. */
+	CHECK(derive_default_model_alias("/path/custom/snapshots/v1") == "v1", "alias: non-HF snapshots dir");
+	CHECK(derive_default_model_alias("/path/notmodels--a--b/snapshots/v1") == "v1", "alias: prefix must start the dir name");
+	CHECK(derive_default_model_alias("/path/models--/snapshots/v1") == "v1", "alias: empty HF repo");
+	CHECK(derive_default_model_alias("/path/models----b/snapshots/v1") == "v1", "alias: empty HF org");
+	CHECK(derive_default_model_alias("/path/models--a--/snapshots/v1") == "v1", "alias: empty HF repo after org");
+	CHECK(derive_default_model_alias("/path/models--a--b/other/v1") == "v1", "alias: HF repo without snapshots dir");
+	CHECK(derive_default_model_alias("/path/models--a--b/snapshots/rev/model.gguf") == "model.gguf",
+	      "alias: file inside HF snapshot keeps filename");
+
+	/* Relative "." / ".." resolve to the real directory name. */
+	const fs::path base = tmp_root / "alias_cwd" / "outer" / "inner";
+	fs::create_directories(base);
+	const fs::path hf_snap = tmp_root / "alias_cwd" / "models--org--repo" / "snapshots" / "rev1";
+	fs::create_directories(hf_snap);
+	std::error_code ec;
+	const fs::path saved_cwd = fs::current_path(ec);
+	CHECK(!ec, "alias: read cwd");
+	fs::current_path(base, ec);
+	CHECK(!ec, "alias: chdir inner");
+	const std::string dot       = derive_default_model_alias(".");
+	const std::string dot_slash = derive_default_model_alias("./");
+	const std::string dotdot    = derive_default_model_alias("..");
+	const std::string trailing  = derive_default_model_alias("../inner/.");
+	fs::current_path(hf_snap, ec);
+	CHECK(!ec, "alias: chdir HF snapshot");
+	const std::string hf_dot = derive_default_model_alias(".");
+	fs::current_path(saved_cwd, ec);
+	CHECK(!ec, "alias: restore cwd");
+	CHECK(dot == "inner", "alias: '.' resolves to directory name");
+	CHECK(dot_slash == "inner", "alias: './' resolves to directory name");
+	CHECK(dotdot == "outer", "alias: '..' resolves to parent directory name");
+	CHECK(trailing == "inner", "alias: trailing '.' component resolves");
+	CHECK(hf_dot == "org/repo", "alias: '.' inside HF snapshot resolves to org/repo");
+
+	/* A symlinked .gguf leaf keeps its own (lexical) name rather than its target's. */
+	const fs::path link_dir = tmp_root / "alias_link";
+	fs::create_directories(link_dir);
+	{
+		std::ofstream(link_dir / "real-weights.gguf") << "x";
+	}
+	fs::create_symlink(link_dir / "real-weights.gguf", link_dir / "friendly.gguf", ec);
+	CHECK(!ec, "alias: create symlink");
+	CHECK(derive_default_model_alias((link_dir / "friendly.gguf").string()) == "friendly.gguf",
+	      "alias: symlinked gguf leaf is not dereferenced");
 }
 
 void test_json()
@@ -7920,6 +7993,7 @@ int main(int argc, char **argv)
 	const fs::path scope_dir = tmp_dir / "scope";
 	fs::create_directories(scope_dir);
 	::setenv("CINDER_SCOPE_DIR", scope_dir.c_str(), 1);
+	test_default_model_alias(tmp_dir);
 	fs::path q35_dir = tmp_dir / "q35";
 	create_tiny_qwen35_dir(q35_dir);
 	fs::path q3_json_dir = tmp_dir / "q3_json";

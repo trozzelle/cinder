@@ -6,6 +6,7 @@
  */
 #include "server.h"
 #include "json.h"
+#include "model_alias.h"
 #include "reasoning_parser.h"
 #include "sampling.h"
 #include "scope_server.h"
@@ -42,17 +43,6 @@ void set_err(std::string *err, const std::string &msg)
 {
 	if (err)
 		*err = msg;
-}
-
-std::string basename_of(const std::string &path)
-{
-	std::string s = path;
-	while (s.size() > 1u && s.back() == '/')
-		s.pop_back();
-	size_t slash = s.find_last_of('/');
-	if (slash != std::string::npos)
-		s = s.substr(slash + 1u);
-	return s.empty() ? "cinder-model" : s;
 }
 
 std::string lower_ascii(std::string_view s)
@@ -1264,7 +1254,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 
 	opts_        = opts;
 	model_alias_ = opts_.model_alias.empty()
-		       ? basename_of(opts_.engine.model_path)
+		       ? engine::derive_default_model_alias(opts_.engine.model_path)
 		       : opts_.model_alias;
 	if (opts_.max_queue == 0u)
 		opts_.max_queue = 16u;

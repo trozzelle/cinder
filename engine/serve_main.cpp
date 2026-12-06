@@ -50,6 +50,8 @@ void print_usage(const char *prog)
 		"  --host <addr>               Listen address (default: 127.0.0.1)\n"
 		"  --port <port>               Listen port (default: 18080)\n"
 		"  --model-alias <name>        Model ID advertised in /v1/models and /v1/status\n"
+		"                              (default: model filename; HF cache snapshots use org/repo)\n"
+		"  --scope-dir <path>          Cinder Scope store directory (default: $CINDER_SCOPE_DIR or ~/.cache/cinder/scope)\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for prefill-decode)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
@@ -134,6 +136,10 @@ int main(int argc, char **argv)
 			const char *v = req_arg(i, "--model-alias");
 			if (!v) return 2;
 			sopts.model_alias = v;
+		} else if (a == "--scope-dir") {
+			const char *v = req_arg(i, "--scope-dir");
+			if (!v) return 2;
+			sopts.scope_dir = v;
 		} else if (a == "--max-queue") {
 			const char *v = req_arg(i, "--max-queue");
 			if (!v || !cli::parse_u32(v, sopts.max_queue) || sopts.max_queue == 0u) {
