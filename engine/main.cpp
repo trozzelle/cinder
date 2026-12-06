@@ -8,6 +8,7 @@
 
 #include "cli_options.h"
 #include "scheduler.h"
+#include "model_alias.h"
 #include "scope_steer.h"
 #include "scope_store.h"
 
@@ -65,8 +66,8 @@ void print_usage(const char *prog)
 		"  --prefix-cache-mb <M>       Prefix cache host RAM cap in MiB (default: 4096)\n"
 		"  --kv-type <type>            KV cache format for K and V: f16 | q8_0 | q4_0 (default: f16)\n"
 		"  --steer <spec>              Apply Cinder Scope activation steering spec (e.g. concept@0.4/24)\n"
-		"  --scope-dir <path>          Cinder Scope store directory for --steer (default: ~/.cache/cinder/scope)\n"
-		"  --scope-model <id>          Model/checkpoint id in ScopeStore for --steer (default: model filename)\n"
+		"  --scope-dir <path>          Cinder Scope store directory for --steer (default: $CINDER_SCOPE_DIR or ~/.cache/cinder/scope)\n"
+		"  --scope-model <id>          Model/checkpoint id in ScopeStore for --steer (default: model filename; HF cache snapshots use org/repo)\n"
 		"  --disable-lookup            Disable PLE/Engram n-gram lookup layers during inference\n"
 		"  --kv-type-k <type>          Override K cache format: f16 | q8_0 | q4_0\n"
 		"  --kv-type-v <type>          Override V cache format: f16 | q8_0 | q4_0\n"
@@ -253,12 +254,8 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			std::string smodel = scope_model;
-			if (smodel.empty()) {
-				std::string trimmed = opts.model_path;
-				while (trimmed.size() > 1u && trimmed.back() == '/')
-					trimmed.pop_back();
-				smodel = std::filesystem::path(trimmed).filename().string();
-			}
+			if (smodel.empty())
+				smodel = cinder::engine::derive_default_model_alias(opts.model_path);
 			const uint32_t n_depth = cfg.is_inkling2()
 							 ? cfg.inkling2.n_visits(cfg.n_layers)
 							 : cfg.n_layers;

@@ -33,7 +33,7 @@ _Avoid_: MMIO emulator, page-fault shim
 ### Daemon & Wire Protocol
 
 **`cinderd`**:
-The persistent macOS userspace daemon that holds an exclusive per-GPU lockfile (`/tmp/cinderd.sock.lock`), owns the single live `amdgpu` + `amdkfd` instance, and serves client processes over a `0600` Unix domain socket (`/tmp/cinderd.sock`) with crash isolation and zero-byte DART leak teardown.
+The persistent macOS userspace daemon that holds an exclusive single-GPU hardware-reset lockfile (`$CINDER_LOCK_PATH`, else `~/.cache/cinder/cinderd.lock` in a private `0700` directory, else `/tmp/cinderd-<uid>.lock`; independent of `--socket`), owns the single live `amdgpu` + `amdkfd` instance, and serves client processes over a `0600` Unix domain socket (`/tmp/cinderd.sock`) that checks each accepted peer with `getpeereid()`, with crash isolation and zero-byte DART leak teardown. Its internal `TinyGPU` bridge socket lives in a private `0700` `mkdtemp()` directory.
 _Avoid_: GPU server, driver service
 
 **Cinder Wire**:
