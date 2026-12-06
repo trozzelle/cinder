@@ -1508,6 +1508,181 @@ void test_dual_gpu_engine_multi_topology_scope()
 	std::printf("[PASS] test_dual_gpu_engine_multi_topology_scope\n");
 }
 
+void test_dual_gpu_engine_multi_topology_steer_and_lookup()
+{
+	ScopedTempDir tmp(fs::temp_directory_path() / ("cinder_scope_metal_w3topo_" + std::to_string(::getpid())));
+	const std::string moe_path = (tmp.path() / "qwen35moe.gguf").string();
+	const std::string ple_path = (tmp.path() / "qwen4exp.gguf").string();
+	CHECK(!write_qwen_scope_gguf(moe_path, false, 83u).empty(), "write qwen35moe failed");
+	CHECK(!write_qwen_scope_gguf(ple_path, true, 89u).empty(), "write qwen4exp failed");
+
+	/* 1. Multi-topology steering parity (whole-reply + single-token only_at_pos) */
+	auto make_steer_plan = [&](int64_t only_at) {
+		auto plan = std::make_shared<scope::ScopePlan>();
+		std::mt19937 rng(42u);
+		for (uint32_t l = 0u; l < 2u; ++l) {
+			scope::SteerOp op;
+			op.layer       = l;
+			op.only_at_pos = only_at;
+			op.add_vec     = rand_f32(rng, 64u, 0.35f);
+			std::vector<float> rem = rand_f32(rng, 64u, 1.0f);
+			float n2 = 0.0f;
+			for (float x : rem)
+				n2 += x * x;
+			float inv = 1.0f / std::sqrt(n2);
+			for (float &x : rem)
+				x *= inv;
+			op.remove_basis.push_back(std::move(rem));
+			plan->steer_ops.push_back(std::move(op));
+		}
+		plan->steer_signature = 0xA5A5ull ^ static_cast<uint64_t>(only_at + 1);
+		return plan;
+	};
+
+	auto run_steer_topo = [&](const char *label, const EngineOptions &base_opts, int64_t only_at,
+				  std::vector<int32_t> &toks_out, std::vector<float> &probs_out) {
+		EngineOptions opts = base_opts;
+		opts.model_path    = moe_path;
+		opts.context_len   = 64u;
+		opts.max_tokens    = 4u;
+		opts.temperature   = 0.0f;
+
+		DualGpuEngine eng;
+		std::string   err;
+		CHECK(eng.init(opts, &err) == 0, std::string(label) + ": init failed: " + err);
+		auto plan = make_steer_plan(only_at);
+		plan->flags = scope::kScopeCaptureTokenStats;
+
+		bool            done = false;
+		int             drc  = -1;
+		BatchSubmitItem it;
+		it.req.prompt_ids  = {3, 5, 7, 9};
+		it.req.max_tokens  = 4u;
+		it.req.temperature = 0.0f;
+		it.req.scope_plan  = plan;
+		it.on_token        = [&](int32_t tid, const std::string &) {
+			if (tid >= 0 && !eng.tokenizer().is_eos(tid))
+				toks_out.push_back(tid);
+		};
+		it.on_scope_token = [&](const scope::ScopeTokenEvent &ev) { probs_out.push_back(ev.prob); };
+		it.on_done        = [&](int rc, const RunStats &, const std::string &e) {
+			done = true;
+			drc  = rc;
+			if (rc != 0)
+				err = e;
+		};
+		CHECK(eng.submit_batch_request(std::move(it)) == 0, std::string(label) + ": submit failed");
+		while (!done)
+			(void)eng.step_batch(&err);
+		CHECK(drc == 0, std::string(label) + ": gen failed: " + err);
+	};
+
+	EngineOptions cpu_opts;
+	cpu_opts.mode = ExecMode::SingleCpu;
+	EngineOptions mtl_opts;
+	mtl_opts.mode = ExecMode::SingleMetal;
+	EngineOptions ls_opts;
+	ls_opts.mode        = ExecMode::LayerSplit;
+	ls_opts.first_gpu   = GpuChoice::Metal;
+	ls_opts.second_gpu  = GpuChoice::Cpu;
+	ls_opts.split_layer = 1u;
+	ls_opts.wire_f32    = true;
+	EngineOptions es_opts;
+	es_opts.mode         = ExecMode::ExpertSplit;
+	es_opts.first_gpu    = GpuChoice::Metal;
+	es_opts.second_gpu   = GpuChoice::Cpu;
+	es_opts.expert_ratio = 0.5f;
+	es_opts.wire_f32     = true;
+	EngineOptions pd_opts;
+	pd_opts.mode        = ExecMode::PrefillDecode;
+	pd_opts.prefill_gpu = GpuChoice::Metal;
+	pd_opts.decode_gpu  = GpuChoice::Cpu;
+
+	for (int64_t only_at : {int64_t(-1), int64_t(3)}) {
+		std::vector<int32_t> c_t, m_t, l_t, e_t, p_t;
+		std::vector<float>   c_p, m_p, l_p, e_p, p_p;
+		run_steer_topo("SingleCpu", cpu_opts, only_at, c_t, c_p);
+		run_steer_topo("SingleMetal", mtl_opts, only_at, m_t, m_p);
+		run_steer_topo("LayerSplit", ls_opts, only_at, l_t, l_p);
+		run_steer_topo("ExpertSplit", es_opts, only_at, e_t, e_p);
+		run_steer_topo("PrefillDecode", pd_opts, only_at, p_t, p_p);
+		auto check_sp = [&](const char *lbl, const std::vector<int32_t> &t, const std::vector<float> &p) {
+			CHECK(t == c_t, std::string(lbl) + ": steered tokens mismatch vs SingleCpu");
+			CHECK(p.size() == c_p.size(), std::string(lbl) + ": steered prob count mismatch");
+			for (size_t i = 0u; i < p.size(); ++i)
+				CHECK(std::fabs(p[i] - c_p[i]) < 1e-3f, std::string(lbl) + ": steered prob mismatch");
+		};
+		check_sp("SingleMetal", m_t, m_p);
+		check_sp("LayerSplit", l_t, l_p);
+		check_sp("ExpertSplit", e_t, e_p);
+		check_sp("PrefillDecode", p_t, p_p);
+	}
+
+	/* 2. Multi-topology PLE score_sequence (disable_lookup=false & true) parity */
+	auto run_score_topo = [&](const char *label, const EngineOptions &base_opts,
+				  ScoreSequenceResult &on_out, ScoreSequenceResult &off_out) {
+		EngineOptions opts = base_opts;
+		opts.model_path    = ple_path;
+		opts.context_len   = 64u;
+		opts.prefill_chunk = 4u;
+		opts.kv_pool_tokens = 64u;
+		DualGpuEngine eng;
+		std::string   err;
+		CHECK(eng.init(opts, &err) == 0, std::string(label) + ": ple init failed: " + err);
+		const std::vector<int32_t> seq = {3, 4, 5, 6, 7, 8, 9, 10};
+		ScoreSequenceOptions o_on;
+		o_on.score_start_pos = 3u;
+		o_on.top_k           = 5u;
+		CHECK(eng.score_sequence(seq, o_on, on_out, &err) == 0,
+		      std::string(label) + ": score_sequence(on) failed: " + err);
+		auto off_plan             = std::make_shared<scope::ScopePlan>();
+		off_plan->disable_lookup  = true;
+		off_plan->steer_signature = 0xB6B6ull;
+		ScoreSequenceOptions o_off;
+		o_off.scope_plan      = std::move(off_plan);
+		o_off.score_start_pos = 3u;
+		o_off.top_k           = 5u;
+		CHECK(eng.score_sequence(seq, o_off, off_out, &err) == 0,
+		      std::string(label) + ": score_sequence(off) failed: " + err);
+	};
+
+	ScoreSequenceResult c_on, c_off, m_on, m_off, l_on, l_off, e_on, e_off, p_on, p_off;
+	run_score_topo("SingleCpu", cpu_opts, c_on, c_off);
+	run_score_topo("SingleMetal", mtl_opts, m_on, m_off);
+	run_score_topo("LayerSplit", ls_opts, l_on, l_off);
+	run_score_topo("ExpertSplit", es_opts, e_on, e_off);
+	run_score_topo("PrefillDecode", pd_opts, p_on, p_off);
+
+	CHECK(c_on.target_logprobs.size() == 4u && c_off.target_logprobs.size() == 4u,
+	      "score_sequence expected 4 rows");
+	float ple_delta = 0.0f;
+	for (size_t i = 0u; i < c_on.target_logprobs.size(); ++i)
+		ple_delta = std::max(ple_delta, std::fabs(c_on.target_logprobs[i] - c_off.target_logprobs[i]));
+	CHECK(ple_delta > 1e-4f, "PLE disable_lookup produced no delta on qwen4exp");
+
+	auto check_sc = [&](const char *lbl, const ScoreSequenceResult &got, const ScoreSequenceResult &ref) {
+		CHECK(got.target_ids == ref.target_ids, std::string(lbl) + ": target_ids mismatch");
+		CHECK(got.target_logprobs.size() == ref.target_logprobs.size(), std::string(lbl) + ": lp size mismatch");
+		for (size_t i = 0u; i < got.target_logprobs.size(); ++i) {
+			CHECK(std::fabs(got.target_logprobs[i] - ref.target_logprobs[i]) < 2e-3f,
+			      std::string(lbl) + ": target_logprobs mismatch vs SingleCpu");
+			CHECK(got.top_ids[i].size() == ref.top_ids[i].size() &&
+			      got.top_ids[i][0] == ref.top_ids[i][0],
+			      std::string(lbl) + ": top-1 id mismatch vs SingleCpu");
+		}
+	};
+	check_sc("SingleMetal(on)", m_on, c_on);
+	check_sc("SingleMetal(off)", m_off, c_off);
+	check_sc("LayerSplit(on)", l_on, c_on);
+	check_sc("LayerSplit(off)", l_off, c_off);
+	check_sc("ExpertSplit(on)", e_on, c_on);
+	check_sc("ExpertSplit(off)", e_off, c_off);
+	check_sc("PrefillDecode(on)", p_on, c_on);
+	check_sc("PrefillDecode(off)", p_off, c_off);
+
+	std::printf("[PASS] test_dual_gpu_engine_multi_topology_steer_and_lookup\n");
+}
+
 /* ------------------------------------------------------------------------ */
 /* Test 7: Error paths & batched lens projection (>1 row)                   */
 /* ------------------------------------------------------------------------ */
@@ -1617,6 +1792,7 @@ int main()
 	test_inkling2_metal_vs_cpu();
 	test_dual_gpu_engine_single_metal_scope();
 	test_dual_gpu_engine_multi_topology_scope();
+	test_dual_gpu_engine_multi_topology_steer_and_lookup();
 	test_error_paths_and_batched_lens();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_scope_metal: %d failure(s)\n", g_fails);

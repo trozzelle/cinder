@@ -65,6 +65,7 @@ bool send_sse_headers(int fd)
 	    "\r\n";
 	return write_all_fd(fd, kHdr, sizeof(kHdr) - 1u);
 }
+} /* namespace */
 
 bool is_fd_disconnected(int fd)
 {
@@ -89,14 +90,21 @@ bool is_fd_disconnected(int fd)
 	return false;
 }
 
-} /* namespace */
-
-std::string format_start_event(const std::string &rid, const std::string &model)
+std::string format_start_event(const std::string &rid,
+                               const std::string &model,
+                               const std::string &edit_of,
+                               int32_t            edit_at)
 {
 	JsonValue obj = JsonValue::make_object();
 	obj["type"]   = JsonValue(std::string("start"));
 	obj["rid"]    = JsonValue(rid);
 	obj["model"]  = JsonValue(model);
+	if (!edit_of.empty() && edit_at >= 0) {
+		JsonValue ed = JsonValue::make_object();
+		ed["of"]     = JsonValue(edit_of);
+		ed["at"]     = JsonValue(static_cast<int64_t>(edit_at));
+		obj["edit"]  = std::move(ed);
+	}
 	return json_stringify(obj);
 }
 
@@ -221,6 +229,24 @@ std::string format_capped_event(const std::string &rid, uint32_t tokens)
 	obj["type"]   = JsonValue(std::string("capped"));
 	obj["rid"]    = JsonValue(rid);
 	obj["tokens"] = JsonValue(static_cast<int64_t>(tokens));
+	return json_stringify(obj);
+}
+
+std::string format_lookup_event(const std::string &ask,
+                                uint32_t           reading,
+                                double             done,
+                                double             next,
+                                double             elapsed,
+                                double             expect)
+{
+	JsonValue obj  = JsonValue::make_object();
+	obj["type"]    = JsonValue(std::string("lookup"));
+	obj["ask"]     = JsonValue(ask);
+	obj["reading"] = JsonValue(static_cast<int64_t>(reading));
+	obj["done"]    = JsonValue(done);
+	obj["next"]    = JsonValue(next);
+	obj["elapsed"] = JsonValue(elapsed);
+	obj["expect"]  = JsonValue(expect);
 	return json_stringify(obj);
 }
 
@@ -392,9 +418,13 @@ void ScopeLiveHub::enqueue_to_client(const std::string &client_id, const std::st
 		enqueue_to_subscriber(sub, json, lifecycle);
 }
 
-void ScopeLiveHub::broadcast_start(const std::string &client_id, const std::string &rid, const std::string &model)
+void ScopeLiveHub::broadcast_start(const std::string &client_id,
+                                   const std::string &rid,
+                                   const std::string &model,
+                                   const std::string &edit_of,
+                                   int32_t            edit_at)
 {
-	enqueue_to_client(client_id, format_start_event(rid, model), true);
+	enqueue_to_client(client_id, format_start_event(rid, model, edit_of, edit_at), true);
 }
 
 void ScopeLiveHub::broadcast_prefill(const std::string &client_id, const std::string &rid, uint32_t read)
@@ -444,6 +474,17 @@ void ScopeLiveHub::broadcast_end(const std::string &client_id,
 void ScopeLiveHub::broadcast_capped(const std::string &client_id, const std::string &rid, uint32_t tokens)
 {
 	enqueue_to_client(client_id, format_capped_event(rid, tokens), true);
+}
+
+void ScopeLiveHub::broadcast_lookup(const std::string &client_id,
+                                    const std::string &ask,
+                                    uint32_t           reading,
+                                    double             done,
+                                    double             next,
+                                    double             elapsed,
+                                    double             expect)
+{
+	enqueue_to_client(client_id, format_lookup_event(ask, reading, done, next, elapsed, expect), false);
 }
 
 void ScopeLiveHub::shutdown()

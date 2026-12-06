@@ -8,11 +8,14 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <set>
 #include <netinet/in.h>
 #include <string>
@@ -24,6 +27,8 @@
 using namespace cinder;
 using namespace cinder::scope;
 namespace fs = std::filesystem;
+static fs::path g_self_dir;
+
 
 static int connect_loopback(uint16_t port)
 {
@@ -58,10 +63,10 @@ static std::string http_request(uint16_t port, const std::string &raw_req)
 	return resp;
 }
 
-static void write_ascii_llama_gguf(const std::string &path)
+static void write_ascii_llama_gguf(const std::string &path, uint32_t L = 1u, bool with_think_tokens = false)
 {
 	using namespace ink2_synth;
-	const uint32_t D = 32u, H = 2u, Hkv = 2u, FF = 64u, L = 1u;
+	const uint32_t D = 32u, H = 2u, Hkv = 2u, FF = 64u;
 	std::vector<std::string> vocab;
 	for (char c = 'a'; c <= 'z'; ++c)
 		vocab.emplace_back(1u, c);
@@ -70,6 +75,11 @@ static void write_ascii_llama_gguf(const std::string &path)
 	vocab.push_back("\xC4\xA0"); /* GPT-2 byte-level space */
 	vocab.push_back("\xC4\x8A"); /* GPT-2 byte-level newline */
 	vocab.push_back(":");
+	if (with_think_tokens) {
+		vocab.push_back("<think>");
+		vocab.push_back("</think>");
+		vocab.push_back("\xC3\x83"); /* GPT-2 byte-level 0xC3 (incomplete 2-byte UTF-8 lead byte) */
+	}
 	vocab.push_back("<|eos|>");
 	const uint32_t V = static_cast<uint32_t>(vocab.size());
 
@@ -90,15 +100,18 @@ static void write_ascii_llama_gguf(const std::string &path)
 	w.tensor("token_embd.weight", {D, V}, kTypeF32, s.f32(D * V, 0.2f));
 	w.tensor("output_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
 	w.tensor("output.weight", {D, V}, kTypeF32, s.f32(D * V, 0.2f));
-	w.tensor("blk.0.attn_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
-	w.tensor("blk.0.attn_q.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
-	w.tensor("blk.0.attn_k.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
-	w.tensor("blk.0.attn_v.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
-	w.tensor("blk.0.attn_output.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
-	w.tensor("blk.0.ffn_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
-	w.tensor("blk.0.ffn_gate.weight", {D, FF}, kTypeF32, s.f32(D * FF, 0.1f));
-	w.tensor("blk.0.ffn_up.weight", {D, FF}, kTypeF32, s.f32(D * FF, 0.1f));
-	w.tensor("blk.0.ffn_down.weight", {FF, D}, kTypeF32, s.f32(FF * D, 0.1f));
+	for (uint32_t l = 0u; l < L; ++l) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.tensor(p + "attn_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
+		w.tensor(p + "attn_q.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
+		w.tensor(p + "attn_k.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
+		w.tensor(p + "attn_v.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
+		w.tensor(p + "attn_output.weight", {D, D}, kTypeF32, s.f32(D * D, 0.1f));
+		w.tensor(p + "ffn_norm.weight", {D}, kTypeF32, s.f32(D, 0.05f, 1.0f));
+		w.tensor(p + "ffn_gate.weight", {D, FF}, kTypeF32, s.f32(D * FF, 0.1f));
+		w.tensor(p + "ffn_up.weight", {D, FF}, kTypeF32, s.f32(D * FF, 0.1f));
+		w.tensor(p + "ffn_down.weight", {FF, D}, kTypeF32, s.f32(FF * D, 0.1f));
+	}
 	assert(w.write(path));
 }
 
@@ -483,11 +496,13 @@ static void write_synth_jlens_dir(const fs::path &dir,
                                   uint32_t        n_layers,
                                   uint32_t        d_model,
                                   float           hit10,
-                                  bool            corrupt)
+                                  bool            corrupt,
+                                  uint32_t        band_lo = 2u,
+                                  uint32_t        band_hi = 5u)
 {
 	std::error_code ec;
 	fs::create_directories(dir, ec);
-	const uint32_t                  dim = corrupt ? (d_model + 4u) : d_model;
+	const uint32_t                     dim = corrupt ? (d_model + 4u) : d_model;
 	std::map<std::string, ScopeTensor> tensors;
 	for (uint32_t l = 0u; l < n_layers; ++l) {
 		ScopeTensor w;
@@ -501,7 +516,7 @@ static void write_synth_jlens_dir(const fs::path &dir,
 	std::ofstream mf(dir / "meta.json");
 	mf << R"({"name":")" << dir.filename().string()
 	   << R"(","source":"cinder-test","hf_model":"synth/test","n_prompts":64,"hit10":)"
-	   << hit10 << R"(,"edit_band":[2,5]})";
+	   << hit10 << R"(,"edit_band":[)" << band_lo << "," << band_hi << R"(]})";
 }
 
 static void write_ascii_ink2_moe_gguf(const std::string &path, uint32_t seed)
@@ -682,13 +697,17 @@ static void test_wave2_dense_and_moe()
 			assert(http_json_call(port, "GET", "/scope/api/experts/grid?layer=-1", "", jbad) == 400);
 		}
 
-		/* Wave 3/4 routes still return 501 */
+		/* Wave 4 routes still return 501; Wave 3 routes return 200 */
 		{
 			JsonValue j501;
-			assert(http_json_call(port, "GET", "/scope/api/concepts", "", j501) == 501);
+			assert(http_json_call(port, "GET", "/scope/api/jobs", "", j501) == 501);
 			assert(j501["detail"].as_string() == "not available in this build");
-			assert(http_json_call(port, "GET", "/scope/api/steering", "", j501) == 501);
 			assert(http_json_call(port, "GET", "/scope/api/traces/some-id", "", j501) == 501);
+
+			JsonValue jc, js;
+			assert(http_json_call(port, "GET", "/scope/api/concepts", "", jc) == 200);
+			assert(jc["steer_enabled"].as_bool() == false);
+			assert(http_json_call(port, "GET", "/scope/api/steering", "", js) == 200);
 		}
 
 		/* SSE with lens=1&writes=1 + cap exceeded */
@@ -1197,12 +1216,972 @@ static void test_wave2_dense_and_moe()
 	fs::remove_all(root, ec);
 }
 
-int main()
+static std::string write_ascii_qwen4exp_ple_gguf(const std::string &path, uint32_t seed)
 {
+	const uint32_t NH = 4u, NKV = 2u, HD = 16u, D = NH * HD;
+	const uint32_t conv_k = 4u, ssm_kh = 2u, ssm_vh = 2u, ssm_kd = HD, ssm_vd = HD;
+	const uint32_t ssm_in = ssm_vh * ssm_vd, ssm_qkv = 2u * ssm_kh * ssm_kd + ssm_in;
+	const uint32_t NE = 4u, TOPK = 2u, DFF_E = 32u, DFF_S = 32u;
+	const uint32_t hc_mult = 2u, hc_lr = 16u, hc_dim = D * hc_mult;
+	const uint32_t idx_nh = 2u, idx_hd = 16u, idx_topk = 2u, idx_kpool = 2u;
+	const uint32_t ple_ng = 3u, ple_nh = 4u, ple_hd = 16u, ple_in = ple_nh * ple_hd;
+	const uint32_t ple_ck = 4u, ple_rows = 128u;
+	const float    s = 1.0f / std::sqrt(static_cast<float>(D));
+
+	std::vector<std::string> vocab;
+	for (char c = 'a'; c <= 'z'; ++c)
+		vocab.emplace_back(1u, c);
+	for (char c = '0'; c <= '9'; ++c)
+		vocab.emplace_back(1u, c);
+	vocab.push_back("\xC4\xA0");
+	vocab.push_back("\xC4\x8A");
+	vocab.push_back(":");
+	vocab.push_back("<|eos|>");
+	const uint32_t V = static_cast<uint32_t>(vocab.size());
+
+	struct QWriter {
+		struct Kv {
+			std::string          key;
+			uint32_t             type;
+			std::vector<uint8_t> val;
+		};
+		struct Ten {
+			std::string           name;
+			std::vector<uint64_t> dims;
+			std::vector<uint8_t>  data;
+		};
+		std::vector<Kv>  kvs;
+		std::vector<Ten> tens;
+		static void pod(std::vector<uint8_t> &b, uint32_t v)
+		{
+			const auto *p = reinterpret_cast<const uint8_t *>(&v);
+			b.insert(b.end(), p, p + sizeof(v));
+		}
+		static void pod(std::vector<uint8_t> &b, uint64_t v)
+		{
+			const auto *p = reinterpret_cast<const uint8_t *>(&v);
+			b.insert(b.end(), p, p + sizeof(v));
+		}
+		static void pod(std::vector<uint8_t> &b, float v)
+		{
+			const auto *p = reinterpret_cast<const uint8_t *>(&v);
+			b.insert(b.end(), p, p + sizeof(v));
+		}
+		static void astr(std::vector<uint8_t> &b, const std::string &x)
+		{
+			pod(b, uint64_t(x.size()));
+			b.insert(b.end(), x.begin(), x.end());
+		}
+		void u32(const std::string &k, uint32_t v)
+		{
+			Kv kv{k, 4u, {}};
+			pod(kv.val, v);
+			kvs.push_back(std::move(kv));
+		}
+		void f32(const std::string &k, float v)
+		{
+			Kv kv{k, 6u, {}};
+			pod(kv.val, v);
+			kvs.push_back(std::move(kv));
+		}
+		void str(const std::string &k, const std::string &v)
+		{
+			Kv kv{k, 8u, {}};
+			astr(kv.val, v);
+			kvs.push_back(std::move(kv));
+		}
+		void str_arr(const std::string &k, const std::vector<std::string> &v)
+		{
+			Kv kv{k, 9u, {}};
+			pod(kv.val, uint32_t(8u));
+			pod(kv.val, uint64_t(v.size()));
+			for (const auto &x : v)
+				astr(kv.val, x);
+			kvs.push_back(std::move(kv));
+		}
+		void u32_arr(const std::string &k, const std::vector<uint32_t> &v)
+		{
+			Kv kv{k, 9u, {}};
+			pod(kv.val, uint32_t(4u));
+			pod(kv.val, uint64_t(v.size()));
+			for (uint32_t x : v)
+				pod(kv.val, x);
+			kvs.push_back(std::move(kv));
+		}
+		void u64_arr(const std::string &k, const std::vector<uint64_t> &v)
+		{
+			Kv kv{k, 9u, {}};
+			pod(kv.val, uint32_t(10u));
+			pod(kv.val, uint64_t(v.size()));
+			for (uint64_t x : v)
+				pod(kv.val, x);
+			kvs.push_back(std::move(kv));
+		}
+		void f32_ten(const std::string &n, std::vector<uint64_t> dims, const std::vector<float> &vals)
+		{
+			Ten t{n, std::move(dims), {}};
+			t.data.resize(vals.size() * sizeof(float));
+			std::memcpy(t.data.data(), vals.data(), t.data.size());
+			tens.push_back(std::move(t));
+		}
+		bool write(const std::string &p) const
+		{
+			std::vector<uint8_t> b{'G', 'G', 'U', 'F'};
+			pod(b, uint32_t(3u));
+			pod(b, uint64_t(tens.size()));
+			pod(b, uint64_t(kvs.size()));
+			for (const auto &kv : kvs) {
+				astr(b, kv.key);
+				pod(b, kv.type);
+				b.insert(b.end(), kv.val.begin(), kv.val.end());
+			}
+			uint64_t off = 0u;
+			for (const auto &t : tens) {
+				astr(b, t.name);
+				pod(b, uint32_t(t.dims.size()));
+				for (uint64_t d : t.dims)
+					pod(b, d);
+				pod(b, uint32_t(0u));
+				pod(b, off);
+				off = (off + t.data.size() + 31u) & ~uint64_t(31u);
+			}
+			while ((b.size() & 31u) != 0u)
+				b.push_back(0u);
+			for (const auto &t : tens) {
+				b.insert(b.end(), t.data.begin(), t.data.end());
+				while ((b.size() & 31u) != 0u)
+					b.push_back(0u);
+			}
+			std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+			ofs.write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size()));
+			return ofs.good();
+		}
+	} w;
+
+	std::mt19937 rng(seed);
+	auto rf = [&](size_t n, float sc) {
+		std::uniform_real_distribution<float> d(-sc, sc);
+		std::vector<float>                    out(n);
+		for (float &x : out)
+			x = d(rng);
+		return out;
+	};
+	auto nf = [&](size_t n) {
+		std::uniform_real_distribution<float> d(0.8f, 1.2f);
+		std::vector<float>                    out(n);
+		for (float &x : out)
+			x = d(rng);
+		return out;
+	};
+
+	const std::string a = "qwen4exp";
+	w.str("general.architecture", a);
+	w.str("tokenizer.ggml.model", "gpt2");
+	w.str_arr("tokenizer.ggml.tokens", vocab);
+	w.u32("tokenizer.ggml.eos_token_id", V - 1u);
+	w.u32(a + ".block_count", 2u);
+	w.u32(a + ".embedding_length", D);
+	w.u32(a + ".attention.head_count", NH);
+	w.u32(a + ".attention.head_count_kv", NKV);
+	w.u32(a + ".attention.key_length", HD);
+	w.u32(a + ".rope.dimension_count", HD / 2u);
+	w.u32(a + ".context_length", 128u);
+	w.f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
+	w.f32(a + ".rope.freq_base", 10000.0f);
+	w.u32(a + ".expert_count", NE);
+	w.u32(a + ".expert_used_count", TOPK);
+	w.u32(a + ".expert_feed_forward_length", DFF_E);
+	w.u32(a + ".expert_shared_feed_forward_length", DFF_S);
+	w.u32(a + ".full_attention_interval", 2u);
+	w.u32(a + ".ssm.conv_kernel", conv_k);
+	w.u32(a + ".ssm.state_size", ssm_kd);
+	w.u32(a + ".ssm.group_count", ssm_kh);
+	w.u32(a + ".ssm.time_step_rank", ssm_vh);
+	w.u32(a + ".ssm.inner_size", ssm_in);
+	w.u32(a + ".hyper_connection.count", hc_mult);
+	w.u32(a + ".hyper_connection.low_rank", hc_lr);
+	w.u32(a + ".attention.indexer.head_count", idx_nh);
+	w.u32(a + ".attention.indexer.key_length", idx_hd);
+	w.u32(a + ".attention.indexer.top_k", idx_topk);
+	w.u32_arr(a + ".attention.compress_ratios", {0u, idx_kpool});
+	w.u32_arr(a + ".ple.layers", {0u});
+	w.u32(a + ".ple.ngram_size", ple_ng);
+	w.u32(a + ".ple.heads_per_ngram", 2u);
+	w.u32(a + ".ple.conv_kernel", ple_ck);
+	w.u32(a + ".ple.eos_token_id", V - 1u);
+	w.u32(a + ".ple.image_token_id", V - 2u);
+	w.u32(a + ".embedding_length_per_layer_input", ple_hd);
+	w.u64_arr(a + ".ple.layer_multipliers", {23703573157769ull, 20109073645365ull, 8052911324071ull});
+	w.u64_arr(a + ".ple.head_offsets", {0ull, 31ull, 61ull, 91ull});
+	w.u64_arr(a + ".ple.head_vocab_sizes", {31ull, 29ull, 29ull, 31ull});
+
+	const float shc = 1.0f / std::sqrt(static_cast<float>(hc_dim));
+	w.f32_ten("token_embd.weight", {D, V}, rf(static_cast<size_t>(D) * V, 0.25f));
+	w.f32_ten("output_hc_norm.weight", {hc_dim}, nf(hc_dim));
+	w.f32_ten("output_hc_down.weight", {hc_dim, hc_lr}, rf(hc_dim * hc_lr, shc));
+	w.f32_ten("output_hc_up.weight", {hc_lr, hc_dim}, rf(hc_lr * hc_dim, 0.15f));
+	w.f32_ten("output.weight", {D, V}, rf(static_cast<size_t>(D) * V, s * 2.0f));
+	w.f32_ten("per_layer_token_embd.weight", {ple_hd, ple_rows}, rf(ple_hd * ple_rows, 0.65f));
+
+	for (uint32_t l = 0u; l < 2u; ++l) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		w.f32_ten(p + "hc_attn_norm.weight", {hc_dim}, nf(hc_dim));
+		w.f32_ten(p + "hc_attn_down.weight", {hc_dim, hc_lr}, rf(hc_dim * hc_lr, shc));
+		w.f32_ten(p + "hc_attn_up.weight", {hc_lr, hc_dim}, rf(hc_lr * hc_dim, 0.15f));
+		w.f32_ten(p + "hc_attn_inject.weight", {hc_dim, hc_mult}, rf(hc_dim * hc_mult, shc));
+		w.f32_ten(p + "hc_ffn_norm.weight", {hc_dim}, nf(hc_dim));
+		w.f32_ten(p + "hc_ffn_down.weight", {hc_dim, hc_lr}, rf(hc_dim * hc_lr, shc));
+		w.f32_ten(p + "hc_ffn_up.weight", {hc_lr, hc_dim}, rf(hc_lr * hc_dim, 0.15f));
+		w.f32_ten(p + "hc_ffn_inject.weight", {hc_dim, hc_mult}, rf(hc_dim * hc_mult, shc));
+		if (l == 0u) {
+			w.f32_ten(p + "ple_key.weight", {ple_in, hc_dim}, rf(ple_in * hc_dim, s * 2.0f));
+			w.f32_ten(p + "ple_value.weight", {ple_in, D}, rf(ple_in * D, s * 2.0f));
+			w.f32_ten(p + "ple_norm_key.weight", {hc_dim}, nf(hc_dim));
+			w.f32_ten(p + "ple_norm_query.weight", {hc_dim}, nf(hc_dim));
+			w.f32_ten(p + "ple_norm_conv.weight", {hc_dim}, nf(hc_dim));
+			w.f32_ten(p + "ple_conv1d.weight", {ple_ck, hc_dim}, rf(ple_ck * hc_dim, 0.35f));
+			w.f32_ten(p + "attn_qkv.weight", {D, ssm_qkv}, rf(D * ssm_qkv, s));
+			w.f32_ten(p + "attn_gate.weight", {D, ssm_in}, rf(D * ssm_in, s));
+			w.f32_ten(p + "ssm_alpha.weight", {D, ssm_vh}, rf(D * ssm_vh, s));
+			w.f32_ten(p + "ssm_beta.weight", {D, ssm_vh}, rf(D * ssm_vh, s));
+			w.f32_ten(p + "ssm_dt.bias", {ssm_vh}, rf(ssm_vh, 0.2f));
+			w.f32_ten(p + "ssm_a", {ssm_vh}, {-0.35f, -0.50f});
+			w.f32_ten(p + "ssm_conv1d.weight", {conv_k, ssm_qkv}, rf(conv_k * ssm_qkv, 0.25f));
+			w.f32_ten(p + "ssm_norm.weight", {ssm_vd}, nf(ssm_vd));
+			w.f32_ten(p + "ssm_out.weight", {ssm_in, D}, rf(ssm_in * D, s * 2.0f));
+		} else {
+			w.f32_ten(p + "attn_q_norm.weight", {HD}, nf(HD));
+			w.f32_ten(p + "attn_k_norm.weight", {HD}, nf(HD));
+			w.f32_ten(p + "attn_q.weight", {D, 2u * NH * HD}, rf(D * 2u * NH * HD, s));
+			w.f32_ten(p + "attn_k.weight", {D, NKV * HD}, rf(D * NKV * HD, s));
+			w.f32_ten(p + "attn_v.weight", {D, NKV * HD}, rf(D * NKV * HD, s));
+			w.f32_ten(p + "attn_output.weight", {NH * HD, D}, rf(NH * HD * D, s * 2.0f));
+			w.f32_ten(p + "indexer.q_proj.weight", {D, idx_nh * idx_hd}, rf(D * idx_nh * idx_hd, s));
+			w.f32_ten(p + "indexer.k_proj.weight", {D, idx_hd}, rf(D * idx_hd, s));
+			w.f32_ten(p + "indexer.q_norm.weight", {idx_hd}, nf(idx_hd));
+			w.f32_ten(p + "indexer.k_norm.weight", {idx_hd}, nf(idx_hd));
+		}
+		w.f32_ten(p + "ffn_gate_inp.weight", {D, NE}, rf(D * NE, 0.25f));
+		w.f32_ten(p + "ffn_gate_exps.weight", {D, DFF_E, NE}, rf(D * DFF_E * NE, s));
+		w.f32_ten(p + "ffn_up_exps.weight", {D, DFF_E, NE}, rf(D * DFF_E * NE, s));
+		w.f32_ten(p + "ffn_down_exps.weight", {DFF_E, D, NE}, rf(DFF_E * D * NE, s * 2.0f));
+		w.f32_ten(p + "ffn_gate_inp_shexp.weight", {D}, rf(D, 0.2f));
+		w.f32_ten(p + "ffn_gate_shexp.weight", {D, DFF_S}, rf(D * DFF_S, s));
+		w.f32_ten(p + "ffn_up_shexp.weight", {D, DFF_S}, rf(D * DFF_S, s));
+		w.f32_ten(p + "ffn_down_shexp.weight", {DFF_S, D}, rf(DFF_S * D, s * 2.0f));
+	}
+	return w.write(path) ? path : "";
+}
+
+static int http_json_call_hdrs(uint16_t                                                port,
+                               const std::string                                      &method,
+                               const std::string                                      &path,
+                               const std::string                                      &body,
+                               const std::vector<std::pair<std::string, std::string>> &extra_hdrs,
+                               JsonValue                                              &out)
+{
+	std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+	for (const auto &kv : extra_hdrs)
+		req += kv.first + ": " + kv.second + "\r\n";
+	if (!body.empty()) {
+		req += "Content-Type: application/json\r\nContent-Length: " +
+		       std::to_string(body.size()) + "\r\n";
+	}
+	req += "Connection: close\r\n\r\n" + body;
+	std::string resp = http_request(port, req);
+	size_t      sp1  = resp.find(' ');
+	assert(sp1 != std::string::npos);
+	int    status = std::atoi(resp.c_str() + sp1 + 1u);
+	size_t hdr    = resp.find("\r\n\r\n");
+	assert(hdr != std::string::npos);
+	std::string rbody = resp.substr(hdr + 4u);
+	if (!rbody.empty()) {
+		int rc = json_parse(rbody, out);
+		assert(rc == 0);
+	}
+	return status;
+}
+
+static void test_wave3_steering_words_and_edit()
+{
+	const std::string pid_s = std::to_string(::getpid());
+	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w3_" + pid_s);
+	std::error_code   ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root, ec);
+
+	const fs::path model_path = root / "dense2.gguf";
+	const fs::path scope_dir  = root / "scope";
+	write_ascii_llama_gguf(model_path.string(), 2u, /*with_think_tokens=*/true);
+
+	/* Install J-lens with edit_band [0, 1] + 2 concepts ('warm' with norms/profile/cal/chats, 'bare' without norms) */
+	write_synth_jlens_dir(scope_dir / "checkpoints" / "synth-steer" / "lenses" / "jlens-edit",
+	                      2u, 32u, 0.85f, false, 0u, 1u);
+	{
+		const fs::path warm_dir = scope_dir / "checkpoints" / "synth-steer" / "concepts" / "warm";
+		fs::create_directories(warm_dir, ec);
+		std::map<std::string, ScopeTensor> wt;
+		ScopeTensor v0;
+		v0.shape = {32u};
+		v0.data.assign(32u, 0.0f);
+		v0.data[0] = 1.0f;
+		wt["layer_0"] = v0;
+		ScopeTensor v1;
+		v1.shape = {32u};
+		v1.data.assign(32u, 0.0f);
+		v1.data[1] = 1.0f;
+		wt["layer_1"] = v1;
+		ScopeTensor ln;
+		ln.shape = {2u};
+		ln.data  = {5.0f, 5.0f};
+		wt["layer_norms"] = ln;
+		assert(write_scope_safetensors((warm_dir / "vectors.safetensors").string(), wt) == 0);
+		std::ofstream(warm_dir / "profile.json")
+		    << R"({"title":"Warmth","description":"Warm tone","reader":{"best_layer":0},"steer":{"layer":0,"default_dose":0.5}})";
+		std::ofstream(warm_dir / "calibration.json")
+		    << R"({"layer":0,"turns":3,"default_dose":0.5,"good":0.9,"plain":0.1,"strengths":[0.25,0.5,1.0]})";
+		std::ofstream(warm_dir / "chats.json")
+		    << R"({"dose":0.5,"conversations":[{"prompt":"hi","reply":"warm hi"}],"by_dose":{"0.25":{"dose":0.25,"conversations":[{"prompt":"hi","reply":"mild hi"}]}}})";
+
+		const fs::path bare_dir = scope_dir / "checkpoints" / "synth-steer" / "concepts" / "bare";
+		fs::create_directories(bare_dir, ec);
+		std::map<std::string, ScopeTensor> bt;
+		bt["layer_0"] = v0;
+		assert(write_scope_safetensors((bare_dir / "vectors.safetensors").string(), bt) == 0);
+	}
+
+	ServerOptions opts;
+	opts.host                    = "127.0.0.1";
+	opts.port                    = 0;
+	opts.model_alias             = "synth-steer";
+	opts.engine.model_path       = model_path.string();
+	opts.engine.mode             = ExecMode::SingleCpu;
+	opts.engine.context_len      = 128u;
+	opts.engine.max_tokens       = 8u;
+	opts.reasoning_format        = ReasoningFormat::DeepSeek;
+	opts.scope_dir               = scope_dir.string();
+
+	CinderServer srv;
+	std::string  err;
+	assert(srv.start(opts, &err) == 0);
+	assert(srv.wait_ready(15000u, &err) == 0);
+	const uint16_t port = srv.bound_port();
+
+	/* 1. Status caps: edit_at is false before J-lens activation, true after activating jlens-edit */
+	{
+		JsonValue st0;
+		assert(http_json_call(port, "GET", "/scope/api/status", "", st0) == 200);
+		assert(st0["chat"]["synth-steer"]["edit"].as_bool() == false);
+		JsonValue juse;
+		assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-edit"})", juse) == 200);
+
+		JsonValue st;
+		assert(http_json_call(port, "GET", "/scope/api/status", "", st) == 200);
+		assert(st["caps"].is_array());
+		bool has_edit_at = false, has_lookup = false;
+		for (const auto &c : st["caps"].as_array()) {
+			if (c.as_string() == "edit_at")
+				has_edit_at = true;
+			if (c.as_string() == "lookup")
+				has_lookup = true;
+		}
+		assert(has_edit_at);
+		assert(!has_lookup);
+		assert(st["chat"]["synth-steer"]["edit"].as_bool() == true);
+	}
+
+	/* 2. GET /scope/api/concepts, /scope/api/steering, /scope/api/steering/warm/chats */
+	{
+		JsonValue jc;
+		assert(http_json_call(port, "GET", "/scope/api/concepts", "", jc) == 200);
+		assert(jc["model"].as_string() == "synth-steer");
+		assert(jc["steer_enabled"].as_bool() == false);
+		assert(jc["norms_note"].is_string());
+		assert(jc["concepts"].is_array() && jc["concepts"].as_array().size() == 2u);
+		assert(jc["library"].is_array() && jc["library"].as_array().empty());
+
+		JsonValue js;
+		assert(http_json_call(port, "GET", "/scope/api/steering", "", js) == 200);
+		assert(js["checkpoint"].as_string() == "synth-steer");
+		assert(js["concepts"].is_array() && js["concepts"].as_array().size() == 2u);
+		bool found_warm = false;
+		for (const auto &c : js["concepts"].as_array()) {
+			if (c.find("name") && c.find("name")->as_string() == "warm") {
+				found_warm = true;
+				assert(c.find("chat_stale")->as_bool() == false);
+				const JsonValue *chat = c.find("chat");
+				assert(chat != nullptr && chat->is_object());
+				assert(chat->find("layer")->as_int() == 0);
+				assert(chat->find("turns")->as_int() == 3);
+				assert(chat->find("strengths")->is_array() &&
+				       chat->find("strengths")->as_array().size() == 3u);
+			}
+		}
+		assert(found_warm);
+
+		JsonValue jch, jch_d, jch_404;
+		assert(http_json_call(port, "GET", "/scope/api/steering/warm/chats", "", jch) == 200);
+		assert(std::fabs(jch["dose"].as_double() - 0.5) < 1e-6);
+		assert(http_json_call(port, "GET", "/scope/api/steering/warm/chats?dose=0.25", "", jch_d) == 200);
+		assert(std::fabs(jch_d["dose"].as_double() - 0.25) < 1e-6);
+		assert(http_json_call(port, "GET", "/scope/api/steering/nope/chats", "", jch_404) == 404);
+	}
+
+	/* 3. Lookup on dense non-PLE model -> 400 */
+	{
+		JsonValue jlk;
+		assert(http_json_call(port, "POST", "/scope/api/lookup",
+		                      R"({"trace":"any","client":"c","ask":"a1"})", jlk) == 400);
+	}
+
+	/* 4. Steering disabled -> 403 across all 4 generation endpoints */
+	{
+		JsonValue j403;
+		assert(http_json_call_hdrs(
+		           port, "POST", "/v1/chat/completions",
+		           R"({"model":"synth-steer","messages":[{"role":"user","content":"abc"}],"max_tokens":4,"temperature":0})",
+		           {{"X-Scope-Steer", "warm@2.0/0"}}, j403) == 403);
+		assert(http_json_call_hdrs(
+		           port, "POST", "/v1/completions",
+		           R"({"model":"synth-steer","prompt":"abc","max_tokens":4,"temperature":0})",
+		           {{"X-Scope-Steer", "warm@2.0/0"}}, j403) == 403);
+		assert(http_json_call_hdrs(
+		           port, "POST", "/v1/messages",
+		           R"({"model":"synth-steer","messages":[{"role":"user","content":"abc"}],"max_tokens":4,"temperature":0})",
+		           {{"X-Scope-Steer", "warm@2.0/0"}}, j403) == 403);
+		assert(http_json_call_hdrs(
+		           port, "POST", "/v1/responses",
+		           R"({"model":"synth-steer","input":"abc","max_tokens":4,"temperature":0})",
+		           {{"X-Scope-Steer", "warm@2.0/0"}}, j403) == 403);
+	}
+
+	/* 5. Enable steering via POST /scope/api/steer */
+	{
+		JsonValue jst;
+		assert(http_json_call(port, "POST", "/scope/api/steer", R"({"enabled":true})", jst) == 200);
+		assert(jst["steer_enabled"].as_bool() == true);
+	}
+
+	/* 6. Baseline vs Steered vs Baseline (KV / PrefixCache isolation) + untraced steer */
+	std::string base_rid;
+	double      base_lp0  = 0.0;
+	std::string base_text;
+	{
+		int         sse_fd  = connect_loopback(port);
+		const char *sse_req = "GET /scope/api/live?client=csteer HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		assert(::send(sse_fd, sse_req, std::strlen(sse_req), 0) > 0);
+		std::string sse_buf;
+		for (int i = 0; i < 100; ++i) {
+			char    tmp[1024];
+			ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+			if (n > 0) {
+				sse_buf.append(tmp, static_cast<size_t>(n));
+				if (sse_buf.find("\r\n\r\n") != std::string::npos)
+					break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+
+		const std::string cbody =
+		    R"({"model":"synth-steer","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0,"logprobs":true})";
+		JsonValue jbase;
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody,
+		                           {{"X-Scope-Trace", "on"}, {"X-Scope-Trace-Client", "csteer"}},
+		                           jbase) == 200);
+		base_text = jbase["choices"].as_array()[0]["message"]["content"].as_string();
+		base_lp0  = jbase["choices"].as_array()[0]["logprobs"]["content"].as_array()[0]["logprob"].as_double();
+
+		recv_sse_until(sse_fd, "\"type\":\"end\"", sse_buf);
+		auto evs = parse_sse_events(sse_buf);
+		for (const auto &ev : evs) {
+			if (ev.find("type") && ev.find("type")->as_string() == "end")
+				base_rid = ev.find("trace_id")->as_string();
+		}
+		assert(!base_rid.empty());
+
+		/* Steered request changes output/logprobs */
+		JsonValue jsteer;
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody,
+		                           {{"X-Scope-Steer", "warm@8.0/0"}}, jsteer) == 200);
+		const double      steer_lp0  = jsteer["choices"].as_array()[0]["logprobs"]["content"].as_array()[0]["logprob"].as_double();
+		const std::string steer_text = jsteer["choices"].as_array()[0]["message"]["content"].as_string();
+		assert(steer_text != base_text || std::fabs(steer_lp0 - base_lp0) > 1e-4);
+
+		/* Immediate unsteered repeat matches baseline identically (no KV contamination) */
+		JsonValue jbase2;
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody, {}, jbase2) == 200);
+		assert(jbase2["choices"].as_array()[0]["message"]["content"].as_string() == base_text);
+		assert(std::fabs(jbase2["choices"].as_array()[0]["logprobs"]["content"].as_array()[0]["logprob"].as_double() - base_lp0) < 1e-5);
+
+		/* 6b. Non-loopback X-Scope-Steer / X-Scope-Edit rejected with 403 */
+		{
+			GenerateRequest       dummy_req;
+			dummy_req.prompt_ids = {0, 1};
+			std::function<void(uint32_t)>                op;
+			std::function<void(const ScopeTokenEvent &)> ot;
+			ScopeHookError                               herr;
+			Tokenizer                                    empty_tok;
+			(void)srv.scope_server()->attach_request_hooks(
+			    {{"x-scope-steer", "warm@1.0/0"}}, "synth-steer", empty_tok, dummy_req, op, ot,
+			    /*peer_is_loopback=*/false, &herr);
+			assert(herr.http_status == 403);
+			herr = ScopeHookError{};
+			(void)srv.scope_server()->attach_request_hooks(
+			    {{"x-scope-edit", base_rid + "@1 warm@1.0/0"}}, "synth-steer", empty_tok, dummy_req, op, ot,
+			    /*peer_is_loopback=*/false, &herr);
+			assert(herr.http_status == 403);
+		}
+
+		/* 6c. Steered 200 OK on /v1/completions, /v1/messages, and /v1/responses */
+		{
+			JsonValue jcomp, jmsg, jresp;
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/completions",
+			           R"({"model":"synth-steer","prompt":"abc","max_tokens":3,"temperature":0})",
+			           {{"X-Scope-Steer", "warm@4.0/0"}}, jcomp) == 200);
+			assert(jcomp["choices"].is_array() && !jcomp["choices"].as_array().empty());
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/messages",
+			           R"({"model":"synth-steer","messages":[{"role":"user","content":"abc"}],"max_tokens":3,"temperature":0})",
+			           {{"X-Scope-Steer", "warm@4.0/0"}}, jmsg) == 200);
+			assert(jmsg["content"].is_array());
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/responses",
+			           R"({"model":"synth-steer","input":"abc","max_tokens":3,"temperature":0})",
+			           {{"X-Scope-Steer", "warm@4.0/0"}}, jresp) == 200);
+			assert(jresp["output"].is_array());
+		}
+
+		/* 7. POST /scope/api/steer/words: 409 collision, 400 malformed ids, multi-id/multi-word */
+		JsonValue j409, jw_bad1, jw_bad2, jw_id, jw_multi_id, jw_cut;
+		assert(http_json_call(port, "POST", "/scope/api/steer/words",
+		                      R"({"model":"synth-steer","name":"warm","words":["a"],"ids":[0]})", j409) == 409);
+		assert(http_json_call(port, "POST", "/scope/api/steer/words",
+		                      R"({"model":"synth-steer","name":"bad1","words":["a"],"ids":3})", jw_bad1) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/steer/words",
+		                      R"({"model":"synth-steer","name":"bad2","words":["a"],"ids":[]})", jw_bad2) == 400);
+		assert(http_json_call(port, "POST", "/scope/api/steer/words",
+		                      R"({"model":"synth-steer","name":"tok3","words":["d"],"ids":[3]})", jw_id) == 200);
+		assert(jw_id["name"].as_string() == "tok3");
+		assert(jw_id["band"].as_array().size() == 2u &&
+		       jw_id["band"].as_array()[0].as_int() == 0 && jw_id["band"].as_array()[1].as_int() == 1);
+		assert(jw_id["cut"].as_array().empty());
+		assert(http_json_call(port, "POST", "/scope/api/steer/words",
+		                      R"({"model":"synth-steer","name":"tok03","words":["a","d"],"ids":[0,3]})", jw_multi_id) == 200);
+		assert(jw_multi_id["name"].as_string() == "tok03");
+
+		assert(http_json_call(port, "POST", "/scope/api/steer/words",
+		                      R"({"model":"synth-steer","name":"multi","words":["a","hello","world"]})", jw_cut) == 200);
+		assert(jw_cut["cut"].as_array().size() == 2u &&
+		       jw_cut["cut"].as_array()[0].as_string() == "hello" &&
+		       jw_cut["cut"].as_array()[1].as_string() == "world");
+
+		/* 8. X-Scope-Edit: splice prefix + emit start.edit + persist edit_of/edit_at */
+		sse_buf.clear();
+		JsonValue jedit;
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody,
+		                           {{"X-Scope-Trace", "on"},
+		                            {"X-Scope-Trace-Client", "csteer"},
+		                            {"X-Scope-Edit", base_rid + "@2 tok3@6.0/1"}},
+		                           jedit) == 200);
+		recv_sse_until(sse_fd, "\"type\":\"end\"", sse_buf);
+		auto        edit_evs = parse_sse_events(sse_buf);
+		bool        saw_edit_start = false;
+		std::string edit_rid;
+		for (const auto &ev : edit_evs) {
+			if (ev.find("type") && ev.find("type")->as_string() == "start" &&
+			    ev.find("edit") != nullptr && ev.find("edit")->is_object()) {
+				assert(ev.find("edit")->find("of")->as_string() == base_rid);
+				assert(ev.find("edit")->find("at")->as_int() == 2);
+				saw_edit_start = true;
+			}
+			if (ev.find("type") && ev.find("type")->as_string() == "end")
+				edit_rid = ev.find("trace_id")->as_string();
+		}
+		assert(saw_edit_start);
+		assert(!edit_rid.empty());
+		::close(sse_fd);
+
+		/* Verify persisted edit_of, edit_at, and spliced prompt_tokens in SQLite */
+		ScopeStore verify_store;
+		assert(verify_store.open(scope_dir.string(), &err) == 0);
+		ScopeTraceRecord base_rec, edit_rec;
+		assert(verify_store.get_trace(base_rid, base_rec) == 0);
+		assert(verify_store.get_trace(edit_rid, edit_rec) == 0);
+		assert(edit_rec.edit_of == base_rid);
+		assert(edit_rec.edit_at == 2);
+		assert(edit_rec.prompt_tokens.size() == base_rec.prompt_tokens.size() + 2u);
+		assert(edit_rec.prompt_tokens[base_rec.prompt_tokens.size()] == base_rec.reply_tokens[0]);
+		assert(edit_rec.prompt_tokens[base_rec.prompt_tokens.size() + 1u] == base_rec.reply_tokens[1]);
+
+		/* 8b. /v1/completions with echo=true + X-Scope-Edit echoes spliced prompt, not original body prompt */
+		{
+			JsonValue jecho;
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/completions",
+			           R"({"model":"synth-steer","prompt":"zzz","echo":true,"max_tokens":2,"temperature":0})",
+			           {{"X-Scope-Edit", base_rid + "@1 tok3@1.0/1"}}, jecho) == 200);
+			const std::string echoed = jecho["choices"].as_array()[0]["text"].as_string();
+			assert(echoed.find("zzz") == std::string::npos);
+			assert(echoed.find("hello") != std::string::npos);
+		}
+
+		/* 8c. Mid-<think> X-Scope-Edit primes ReasoningStreamParser & OutputRouter */
+		{
+			/* Vocab layout: a..z(26), 0..9(10), space(36), nl(37), ':'(38), '<think>'(39), '</think>'(40), eos(41) */
+			ScopeTraceWrite think_tr;
+			think_tr.trace_id      = "tr-think-edit";
+			think_tr.rid           = "tr-think-edit";
+			think_tr.model_id      = "synth-steer";
+			think_tr.checkpoint_id = "synth-steer";
+			think_tr.prompt_tokens = {0, 1, 2};
+			think_tr.reply_tokens  = {39, 3, 4, 40, 5}; /* <think> d e </think> f */
+			assert(verify_store.enqueue_trace(std::move(think_tr)));
+			verify_store.flush();
+
+			JsonValue jchat_th;
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/chat/completions",
+			           R"({"model":"synth-steer","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0})",
+			           {{"X-Scope-Edit", "tr-think-edit@2 tok3@1.0/1"}}, jchat_th) == 200);
+			const JsonValue &msg_obj = jchat_th["choices"].as_array()[0]["message"];
+			const JsonValue *rc_v    = msg_obj.find("reasoning_content");
+			assert(rc_v != nullptr && rc_v->is_string() && !rc_v->as_string().empty());
+
+			/* Same mid-<think> edit on /v1/messages produces a thinking block */
+			JsonValue jmsg_th;
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/messages",
+			           R"({"model":"synth-steer","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0,"thinking":{"type":"enabled"}})",
+			           {{"X-Scope-Edit", "tr-think-edit@2 tok3@1.0/1"}}, jmsg_th) == 200);
+			bool saw_thinking_block = false;
+			for (const auto &blk : jmsg_th["content"].as_array()) {
+				if (blk.find("type") && blk.find("type")->as_string() == "thinking")
+					saw_thinking_block = true;
+			}
+			assert(saw_thinking_block);
+
+		/* 8d. Non-streaming /v1/chat/completions X-Scope-Edit ending mid-UTF-8 routes through utf8_buf */
+		{
+			/* Token 41 is GPT-2 byte-level 0xC3 (incomplete UTF-8 lead byte). */
+			ScopeTraceWrite u8_tr;
+			u8_tr.trace_id      = "tr-utf8-edit";
+			u8_tr.rid           = "tr-utf8-edit";
+			u8_tr.model_id      = "synth-steer";
+			u8_tr.checkpoint_id = "synth-steer";
+			u8_tr.prompt_tokens = {0, 1, 2};
+			u8_tr.reply_tokens  = {41, 0}; /* lead byte 0xC3, then 'a' */
+			assert(verify_store.enqueue_trace(std::move(u8_tr)));
+			verify_store.flush();
+
+			JsonValue jchat_u8;
+			assert(http_json_call_hdrs(
+			           port, "POST", "/v1/chat/completions",
+			           R"({"model":"synth-steer","messages":[{"role":"user","content":"hi"}],"max_tokens":2,"temperature":0})",
+			           {{"X-Scope-Edit", "tr-utf8-edit@1 tok3@1.0/1"}}, jchat_u8) == 200);
+			const std::string out_c = jchat_u8["choices"].as_array()[0]["message"]["content"].as_string();
+			/* utf8_buf must carry the primed 0xC3 lead byte into non-streaming output rather than stranding it */
+			assert(!out_c.empty() && static_cast<unsigned char>(out_c[0]) == 0xC3u);
+		}
+		}
+
+		/* X-Scope-Edit error paths: unknown trace -> 404, out-of-range at -> 400, malformed -> 400 */
+		JsonValue je;
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody,
+		                           {{"X-Scope-Edit", "no-such-trace@1 tok3@1.0/1"}}, je) == 404);
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody,
+		                           {{"X-Scope-Edit", base_rid + "@999 tok3@1.0/1"}}, je) == 400);
+		assert(http_json_call_hdrs(port, "POST", "/v1/chat/completions", cbody,
+		                           {{"X-Scope-Edit", "not-valid-header"}}, je) == 400);
+	}
+
+	/* 9. POST /scope/api/concept/delete */
+	{
+		JsonValue jd, jd404, jd400;
+		assert(http_json_call(port, "POST", "/scope/api/concept/delete",
+		                      R"({"model":"synth-steer","name":"bare"})", jd) == 200);
+		assert(jd["definition"].as_bool() == false);
+		assert(jd["checkpoint"].as_string() == "synth-steer");
+		assert(http_json_call(port, "POST", "/scope/api/concept/delete",
+		                      R"({"model":"synth-steer","name":"bare"})", jd404) == 404);
+		assert(http_json_call(port, "POST", "/scope/api/concept/delete",
+		                      R"({"model":"synth-steer","name":"../bad"})", jd400) == 400);
+	}
+
+	srv.stop();
+
+	/* 10. cinder-infer --steer CLI smoke test (resolved relative to test binary; always runs) */
+	{
+		const fs::path infer_bin = g_self_dir / "cinder-infer";
+		assert(fs::exists(infer_bin));
+		const std::string cmd =
+		    infer_bin.string() + " --mode cpu --model " + model_path.string() +
+		    " --scope-dir " + scope_dir.string() +
+		    " --scope-model synth-steer --steer warm@2.0/0 --max-tokens 2 --temp 0 --prompt abc >/dev/null 2>&1";
+		int rc = std::system(cmd.c_str());
+		assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+
+		/* Invalid --steer syntax fails fast (exit 2) before loading --model */
+		const std::string bad_cmd =
+		    infer_bin.string() +
+		    " --mode cpu --model /nonexistent/model.gguf --steer invalid@@@spec >/dev/null 2>&1";
+		int bad_rc = std::system(bad_cmd.c_str());
+		assert(WIFEXITED(bad_rc) && WEXITSTATUS(bad_rc) == 2);
+	}
+
+	fs::remove_all(root, ec);
+}
+
+static void test_wave3_ple_lookup()
+{
+	const std::string pid_s = std::to_string(::getpid());
+	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w3_ple_" + pid_s);
+	std::error_code   ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root, ec);
+
+	const fs::path model_path = root / "qwen4exp.gguf";
+	const fs::path scope_dir  = root / "scope";
+	assert(!write_ascii_qwen4exp_ple_gguf(model_path.string(), 101u).empty());
+
+	ServerOptions opts;
+	opts.host                    = "127.0.0.1";
+	opts.port                    = 0;
+	opts.model_alias             = "synth-ple";
+	opts.engine.model_path       = model_path.string();
+	opts.engine.mode             = ExecMode::SingleCpu;
+	opts.engine.context_len      = 128u;
+	opts.engine.prefill_chunk    = 4u;
+	opts.engine.max_tokens       = 6u;
+	opts.scope_dir               = scope_dir.string();
+
+	CinderServer srv;
+	std::string  err;
+	assert(srv.start(opts, &err) == 0);
+	assert(srv.wait_ready(15000u, &err) == 0);
+	const uint16_t port = srv.bound_port();
+
+	/* 1. Status caps includes "lookup" */
+	{
+		JsonValue st;
+		assert(http_json_call(port, "GET", "/scope/api/status", "", st) == 200);
+		bool has_lookup = false;
+		for (const auto &c : st["caps"].as_array()) {
+			if (c.as_string() == "lookup")
+				has_lookup = true;
+		}
+		assert(has_lookup);
+	}
+
+	/* 2. Generate a traced reply, then run POST /scope/api/lookup and check SSE + SQLite cache */
+	int         sse_fd  = connect_loopback(port);
+	const char *sse_req = "GET /scope/api/live?client=cple HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+	assert(::send(sse_fd, sse_req, std::strlen(sse_req), 0) > 0);
+	std::string sse_buf;
+	for (int i = 0; i < 100; ++i) {
+		char    tmp[1024];
+		ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+		if (n > 0) {
+			sse_buf.append(tmp, static_cast<size_t>(n));
+			if (sse_buf.find("\r\n\r\n") != std::string::npos)
+				break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+
+	JsonValue jgen;
+	assert(http_json_call_hdrs(
+	           port, "POST", "/v1/completions",
+	           R"({"model":"synth-ple","prompt":"abcdef","max_tokens":5,"temperature":0})",
+	           {{"X-Scope-Trace", "on"}, {"X-Scope-Trace-Client", "cple"}}, jgen) == 200);
+	recv_sse_until(sse_fd, "\"type\":\"end\"", sse_buf);
+	std::string ple_rid;
+	for (const auto &ev : parse_sse_events(sse_buf)) {
+		if (ev.find("type") && ev.find("type")->as_string() == "end")
+			ple_rid = ev.find("trace_id")->as_string();
+	}
+	assert(!ple_rid.empty());
+
+	sse_buf.clear();
+	JsonValue ans1;
+	assert(http_json_call(port, "POST", "/scope/api/lookup",
+	                      std::string(R"({"trace":")") + ple_rid + R"(","client":"cple","ask":"ask-ple-1"})",
+	                      ans1) == 200);
+	assert(ans1["trace"].as_string() == ple_rid);
+	assert(ans1["ngram"].as_int() == 3);
+	const size_t n_ids = ans1["ids"].as_array().size();
+	assert(n_ids >= 1u);
+	assert(ans1["lp_on"].as_array().size() == n_ids);
+	assert(ans1["lp_off"].as_array().size() == n_ids);
+	assert(ans1["top_ids_on"].as_array().size() == n_ids);
+	assert(ans1["top_lp_on"].as_array().size() == n_ids);
+	assert(ans1["top_ids_off"].as_array().size() == n_ids);
+	assert(ans1["top_lp_off"].as_array().size() == n_ids);
+	assert(ans1["vocab"].is_object());
+	bool any_delta = false;
+	for (size_t i = 0u; i < n_ids; ++i) {
+		if (std::fabs(ans1["lp_on"].as_array()[i].as_double() - ans1["lp_off"].as_array()[i].as_double()) > 1e-4)
+			any_delta = true;
+	}
+	assert(any_delta);
+
+	/* Verify SSE received lookup progress events for both readings 0 and 1 */
+	recv_sse_until(sse_fd, "\"reading\":1", sse_buf, 1000);
+	bool saw_r0 = false, saw_r1 = false;
+	for (const auto &ev : parse_sse_events(sse_buf)) {
+		if (ev.find("type") && ev.find("type")->as_string() == "lookup" &&
+		    ev.find("ask") && ev.find("ask")->as_string() == "ask-ple-1") {
+			if (ev.find("reading")->as_int() == 0)
+				saw_r0 = true;
+			if (ev.find("reading")->as_int() == 1)
+				saw_r1 = true;
+		}
+	}
+	assert(saw_r0 && saw_r1);
+	::close(sse_fd);
+
+	/* Second lookup hits SQLite lookup_cache and returns identical answer */
+	JsonValue ans2;
+	assert(http_json_call(port, "POST", "/scope/api/lookup",
+	                      std::string(R"({"trace":")") + ple_rid + R"(","client":"cple","ask":"ask-ple-2"})",
+	                      ans2) == 200);
+	assert(json_stringify(ans1) == json_stringify(ans2));
+	/* Deleting the trace invalidates cached lookup hits -> 404 */
+	{
+		ScopeStore del_store;
+		assert(del_store.open(scope_dir.string(), &err) == 0);
+		assert(del_store.delete_trace(ple_rid, &err) == 0);
+		JsonValue jgone;
+		assert(http_json_call(port, "POST", "/scope/api/lookup",
+		                      std::string(R"({"trace":")") + ple_rid + R"(","client":"cple","ask":"ask-gone"})",
+		                      jgone) == 404);
+	}
+
+	/* again=true on uncached inactive trace -> 404; stop=true -> 200 */
+	JsonValue jagain, jstop;
+	assert(http_json_call(port, "POST", "/scope/api/lookup",
+	                      R"({"trace":"no-active-trace","again":true})", jagain) == 404);
+	assert(http_json_call(port, "POST", "/scope/api/lookup",
+	                      R"({"trace":"no-active-trace","ask":"x","stop":true})", jstop) == 200);
+	assert(jstop["stopped"].as_bool() == false);
+
+	srv.stop();
+
+	/* 3. Deterministic single-flight lookup join (again=true) + stop=true -> 409 cancellation */
+	{
+		EngineOptions eopts;
+		eopts.model_path    = model_path.string();
+		eopts.mode          = ExecMode::SingleCpu;
+		eopts.context_len   = 64u;
+		eopts.prefill_chunk = 4u;
+		DualGpuEngine eng;
+		assert(eng.init(eopts, &err) == 0);
+
+		std::atomic<bool> entered{false};
+		std::atomic<bool> stop_flag{false};
+		ScopeServer       sf_srv(100u);
+		auto              latched_runner = [&](std::function<int(DualGpuEngine &, std::string *)>,
+						       std::atomic<bool> *cf,
+						       std::string       *rerr) -> int {
+			entered.store(true, std::memory_order_release);
+			while (!(cf && cf->load(std::memory_order_relaxed)) &&
+			       !stop_flag.load(std::memory_order_acquire)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			if (rerr)
+				*rerr = "cancelled";
+			return -ECANCELED;
+		};
+		const fs::path sf_dir = root / "scope_sf";
+		assert(sf_srv.bind_engine(&eng, "synth-ple", sf_dir.string(), &err, latched_runner) == 0);
+		{
+			ScopeStore st;
+			assert(st.open(sf_dir.string(), &err) == 0);
+			ScopeTraceWrite tr;
+			tr.trace_id      = "tr-sf-1";
+			tr.rid           = "rid-sf-1";
+			tr.model_id      = "synth-ple";
+			tr.checkpoint_id = "synth-ple";
+			tr.prompt_tokens = {0, 1, 2};
+			tr.reply_tokens  = {3, 4};
+			assert(st.enqueue_trace(std::move(tr)));
+			st.flush();
+		}
+		ScopeStatusSnapshot snap;
+		snap.ready      = true;
+		snap.model_name = "synth-ple";
+
+		auto call_direct = [&](const std::string &body_s, int &out_status) -> std::string {
+			int sv[2] = {-1, -1};
+			assert(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+			/* Use loopback TCP pair so is_loopback_peer() returns true */
+			::close(sv[0]);
+			::close(sv[1]);
+			int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+			assert(lfd >= 0);
+			struct sockaddr_in sin {};
+			sin.sin_family = AF_INET;
+			sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+			sin.sin_port = 0;
+			assert(::bind(lfd, reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)) == 0);
+			assert(::listen(lfd, 1) == 0);
+			socklen_t slen = sizeof(sin);
+			assert(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&sin), &slen) == 0);
+			int cfd = connect_loopback(ntohs(sin.sin_port));
+			int sfd = ::accept(lfd, nullptr, nullptr);
+			assert(sfd >= 0);
+			::close(lfd);
+			sf_srv.handle_http(sfd, "POST", "/scope/api/lookup", "", body_s, snap, stop_flag);
+			::shutdown(sfd, SHUT_WR);
+			::close(sfd);
+			std::string resp;
+			char        buf[1024];
+			for (;;) {
+				ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+				if (n <= 0)
+					break;
+				resp.append(buf, static_cast<size_t>(n));
+			}
+			::close(cfd);
+			out_status = 0;
+			std::sscanf(resp.c_str(), "HTTP/1.1 %d", &out_status);
+			return resp;
+		};
+
+		int         owner_status = 0, join_status = 0, stop_status = 0;
+		std::thread t_owner([&]() {
+			(void)call_direct(R"({"trace":"tr-sf-1","client":"c","ask":"ask-sf"})", owner_status);
+		});
+		while (!entered.load(std::memory_order_acquire))
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		std::thread t_join([&]() {
+			(void)call_direct(R"({"trace":"rid-sf-1","again":true})", join_status);
+		});
+		std::this_thread::sleep_for(std::chrono::milliseconds(30));
+		std::string stop_resp = call_direct(R"({"trace":"rid-sf-1","stop":true})", stop_status);
+		t_owner.join();
+		t_join.join();
+		assert(stop_status == 200 && stop_resp.find("\"stopped\":true") != std::string::npos);
+		assert(owner_status == 409);
+		assert(join_status == 409);
+
+		sf_srv.unbind_and_flush();
+		eng.shutdown();
+	}
+
+	fs::remove_all(root, ec);
+}
+
+int main(int argc, char **argv)
+{
+	assert(argc >= 1 && argv[0] != nullptr);
+	g_self_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
 	test_helpers();
 	test_server_integration();
 	test_non_loopback_trace_and_not_ready();
 	test_wave2_dense_and_moe();
+	test_wave3_steering_words_and_edit();
+	test_wave3_ple_lookup();
 	std::printf("test_scope_server: PASS\n");
 	return 0;
 }
