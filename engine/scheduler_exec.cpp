@@ -755,7 +755,16 @@ struct DualGpuEngine::ExecState {
 			   std::string *err);
 	int run_score_chunk(const int32_t *ids, uint32_t p, uint32_t n,
 			    const scope::ScopePlan *scope_plan,
-			    float *logits_out, std::string *err);
+			    float *logits_out, std::string *err,
+			    scope::ScopeStepCapture *capture_out = nullptr);
+	int harvest_hidden_sequence(const std::vector<int32_t> &all_tokens,
+				    const DualGpuEngine::HarvestHiddenOptions &opts,
+				    const DualGpuEngine::HarvestTokenCallback &on_token,
+				    std::string *err);
+	int project_hidden_to_logits(const float *d_model_rows,
+				     uint32_t n_rows,
+				     float *logits_out,
+				     std::string *err);
 };
 
 struct DualGpuEngine::ExecState::SlotCtx {
@@ -4245,7 +4254,8 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 					      uint32_t n,
 					      const scope::ScopePlan *scope_plan,
 					      float *logits_out,
-					      std::string *err)
+					      std::string *err,
+					      scope::ScopeStepCapture *capture_out)
 {
 	constexpr uint32_t kSlot = 0u;
 	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
@@ -4255,11 +4265,17 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 		return rc;
 	}
 	ComputeBackend *head = eng_.primary_.get();
-	ScopedBackendScope p_scope(scope_plan ? eng_.primary_.get() : nullptr, scope_plan, nullptr);
+	scope::ScopeStepCapture primary_cap;
+	scope::ScopeStepCapture secondary_cap;
+	const bool want_cap = (scope_plan != nullptr && capture_out != nullptr);
+	ScopedBackendScope p_scope(scope_plan ? eng_.primary_.get() : nullptr,
+				   scope_plan,
+				   want_cap ? &primary_cap : nullptr);
 	ScopedBackendScope s_scope((scope_plan && eng_.opts_.mode == ExecMode::LayerSplit)
 					   ? eng_.secondary_.get()
 					   : nullptr,
-				   scope_plan, nullptr);
+				   scope_plan,
+				   (want_cap && eng_.opts_.mode == ExecMode::LayerSplit) ? &secondary_cap : nullptr);
 
 	switch (eng_.opts_.mode) {
 	case ExecMode::SingleCpu:
@@ -4286,6 +4302,27 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 			if (rc == 0 && logits_out) {
 				std::memcpy(logits_out, batch_logits_.data(),
 					    static_cast<size_t>(n) * eng_.cfg_.vocab_size * sizeof(float));
+			}
+			if (rc == 0 && want_cap) {
+				if (eng_.inkling2_segments_.empty()) {
+					merge_split_step_captures(primary_cap, secondary_cap,
+								  0u, eng_.resolved_split_layer_,
+								  eng_.resolved_split_layer_,
+								  scope_depth_count(eng_.cfg_),
+								  eng_.cfg_, *capture_out);
+				} else {
+					*capture_out = primary_cap;
+					for (const auto &seg : eng_.inkling2_segments_) {
+						if (seg.owner_gpu != 1u)
+							continue;
+						scope::ScopeStepCapture next;
+						merge_split_step_captures(*capture_out, secondary_cap,
+									  0u, 0u,
+									  seg.visit_start, seg.visit_end,
+									  eng_.cfg_, next);
+						*capture_out = std::move(next);
+					}
+				}
 			}
 			return rc;
 		}
@@ -4328,6 +4365,16 @@ int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
 	}
 	if (rc == 0)
 		rc = head->sync();
+	if (rc == 0 && want_cap) {
+		if (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_) {
+			merge_split_step_captures(primary_cap, secondary_cap,
+						  0u, eng_.resolved_split_layer_,
+						  eng_.resolved_split_layer_, eng_.cfg_.n_layers,
+						  eng_.cfg_, *capture_out);
+		} else {
+			*capture_out = std::move(primary_cap);
+		}
+	}
 	return rc;
 }
 
@@ -4516,6 +4563,263 @@ int DualGpuEngine::score_sequence(const std::vector<int32_t> &all_tokens,
 		return -EINVAL;
 	}
 	return exec_->score_sequence(all_tokens, opts, out, err);
+}
+
+int DualGpuEngine::ExecState::harvest_hidden_sequence(const std::vector<int32_t> &all_tokens,
+						      const DualGpuEngine::HarvestHiddenOptions &opts,
+						      const DualGpuEngine::HarvestTokenCallback &on_token,
+						      std::string *err)
+{
+	if (has_work()) {
+		set_err(err, "engine has active batch work");
+		return -EBUSY;
+	}
+	if (all_tokens.empty()) {
+		set_err(err, "harvest_hidden_sequence requires at least 1 token");
+		return -EINVAL;
+	}
+	const uint32_t n_tokens = static_cast<uint32_t>(all_tokens.size());
+	if (opts.harvest_start_pos >= n_tokens) {
+		set_err(err, "harvest_start_pos out of range");
+		return -EINVAL;
+	}
+	if (n_tokens > eng_.opts_.context_len) {
+		set_err(err, "harvest_hidden_sequence input exceeds context_len");
+		return -EINVAL;
+	}
+	if (n_tokens > eng_.effective_kv_seq_limit()) {
+		set_err(err, "harvest_hidden_sequence input exceeds --kv-pool-tokens capacity");
+		return -ENOSPC;
+	}
+	const uint32_t vocab = eng_.cfg_.vocab_size;
+	for (int32_t id : all_tokens) {
+		if (id < 0 || static_cast<uint32_t>(id) >= vocab) {
+			set_err(err, "harvest_hidden_sequence token id outside vocabulary");
+			return -EINVAL;
+		}
+	}
+	if (!on_token) {
+		set_err(err, "harvest_hidden_sequence requires a non-null callback");
+		return -EINVAL;
+	}
+
+	const uint32_t n_depth = eng_.cfg_.is_inkling2()
+					 ? eng_.cfg_.inkling2.n_visits(eng_.cfg_.n_layers)
+					 : eng_.cfg_.n_layers;
+	std::vector<uint32_t> layers = opts.layers;
+	if (layers.empty()) {
+		layers.resize(n_depth);
+		for (uint32_t l = 0u; l < n_depth; l++)
+			layers[l] = l;
+	} else {
+		for (uint32_t l : layers) {
+			if (l >= n_depth) {
+				set_err(err, "harvest_hidden_sequence layer index out of range");
+				return -EINVAL;
+			}
+		}
+		std::sort(layers.begin(), layers.end());
+		layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+	}
+	const uint32_t stride    = std::max<uint32_t>(1u, opts.stride);
+	const uint32_t chunk_cap = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const bool     dual_kv   = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	ComputeBackend *head     = dual_kv ? eng_.secondary_.get() : eng_.primary_.get();
+	const uint32_t d_model   = eng_.cfg_.d_model;
+	const uint32_t rdim      = eng_.cfg_.residual_dim();
+
+	scope::ScopePlan cap_plan;
+	if (opts.base_plan)
+		cap_plan = *opts.base_plan;
+	cap_plan.flags |= scope::kScopeCaptureLens;
+	cap_plan.lens_layers = layers;
+
+	auto reset_slot0 = [&]() {
+		if (eng_.primary_->bind_thread() == 0)
+			eng_.primary_->reset_slot(0u);
+		if (dual_kv && eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(0u);
+	};
+	reset_slot0();
+
+	auto reserve_up_to = [&](uint32_t end_pos) -> int {
+		const BatchItem item{0u, end_pos};
+		int r = eng_.primary_->bind_thread();
+		if (r == 0)
+			r = eng_.primary_->reserve_batch_kv_blocks(&item, 1u);
+		if (r == 0 && dual_kv) {
+			r = eng_.secondary_->bind_thread();
+			if (r == 0)
+				r = eng_.secondary_->reserve_batch_kv_blocks(&item, 1u);
+		}
+		if (r != 0) {
+			set_err(err, r == -ENOSPC ? "harvest_hidden_sequence exceeds KV pool capacity"
+						  : "reserve_batch_kv_blocks failed (" + std::to_string(r) + ")");
+		}
+		return r;
+	};
+
+	std::vector<float> logits_buf;
+	if (opts.need_logits)
+		logits_buf.resize(vocab);
+	std::vector<float> collapsed(static_cast<size_t>(layers.size()) * d_model);
+
+	int      rc      = 0;
+	uint32_t p       = 0u;
+	auto check_cancel = [&]() -> bool {
+		if ((opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) ||
+		    cancel_all_flag_.load(std::memory_order_acquire)) {
+			set_err(err, "harvest_hidden_sequence cancelled");
+			rc = -ECANCELED;
+			return true;
+		}
+		return false;
+	};
+
+	/* Chunk-prefill unharvested prefix [0, harvest_start_pos) without capture. */
+	while (p < opts.harvest_start_pos && rc == 0) {
+		if (check_cancel())
+			break;
+		const uint32_t n = std::min(chunk_cap, opts.harvest_start_pos - p);
+		rc = reserve_up_to(p + n - 1u);
+		if (rc != 0)
+			break;
+		std::string cerr;
+		rc = run_score_chunk(all_tokens.data() + p, p, n,
+				     opts.base_plan ? opts.base_plan.get() : nullptr,
+				     nullptr, &cerr, nullptr);
+		if (rc != 0) {
+			set_err(err, cerr.empty() ? "harvest prefix forward failed" : cerr);
+			break;
+		}
+		p += n;
+		if (opts.on_progress)
+			opts.on_progress(p, n_tokens);
+	}
+
+	/* Step through harvested region [harvest_start_pos, n_tokens). */
+	while (p < n_tokens && rc == 0) {
+		if (check_cancel())
+			break;
+		const bool want_this = (((p - opts.harvest_start_pos) % stride) == 0u);
+		if (!want_this) {
+			const uint32_t rem_to_next = stride - ((p - opts.harvest_start_pos) % stride);
+			const uint32_t n = std::min(chunk_cap, std::min(rem_to_next, n_tokens - p));
+			rc = reserve_up_to(p + n - 1u);
+			if (rc != 0)
+				break;
+			std::string cerr;
+			rc = run_score_chunk(all_tokens.data() + p, p, n,
+					     opts.base_plan ? opts.base_plan.get() : nullptr,
+					     nullptr, &cerr, nullptr);
+			if (rc != 0) {
+				set_err(err, cerr.empty() ? "harvest skip forward failed" : cerr);
+				break;
+			}
+			p += n;
+			if (opts.on_progress)
+				opts.on_progress(p, n_tokens);
+			continue;
+		}
+
+		rc = reserve_up_to(p);
+		if (rc != 0)
+			break;
+		scope::ScopeStepCapture cap;
+		std::string             cerr;
+		rc = run_score_chunk(all_tokens.data() + p, p, 1u,
+				     &cap_plan,
+				     opts.need_logits ? logits_buf.data() : nullptr,
+				     &cerr, &cap);
+		if (rc != 0) {
+			set_err(err, cerr.empty() ? "harvest step forward failed" : cerr);
+			break;
+		}
+		bool all_captured = (cap.lens_hidden.size() >= static_cast<size_t>(layers.size()) * rdim) &&
+				    (cap.lens_captured.size() >= layers.size());
+		for (size_t i = 0u; all_captured && i < layers.size(); ++i) {
+			if (cap.lens_captured[i] == 0u)
+				all_captured = false;
+		}
+		if (!all_captured) {
+			set_err(err, "backend did not capture expected lens_hidden layers");
+			rc = -EIO;
+			break;
+		}
+		const float *row_ptr = cap.lens_hidden.data();
+		if (rdim != d_model) {
+			rc = head->bind_thread();
+			if (rc == 0)
+				rc = head->collapse_hc_hidden(cap.lens_hidden.data(),
+							      static_cast<uint32_t>(layers.size()),
+							      collapsed.data());
+			if (rc != 0) {
+				set_err(err, "collapse_hc_hidden failed during harvest");
+				break;
+			}
+			row_ptr = collapsed.data();
+		}
+		const int32_t next_tok = (p + 1u < n_tokens) ? all_tokens[p + 1u] : -1;
+		const bool    keep_going = on_token(p, next_tok, row_ptr,
+						    opts.need_logits ? logits_buf.data() : nullptr);
+		p += 1u;
+		if (opts.on_progress)
+			opts.on_progress(p, n_tokens);
+		if (!keep_going)
+			break;
+	}
+
+	reset_slot0();
+	eng_.refresh_kv_pool_stats();
+	return rc;
+}
+
+int DualGpuEngine::ExecState::project_hidden_to_logits(const float *d_model_rows,
+						       uint32_t n_rows,
+						       float *logits_out,
+						       std::string *err)
+{
+	if (!d_model_rows || !logits_out || n_rows == 0u) {
+		set_err(err, "project_hidden_to_logits requires non-null buffers and n_rows > 0");
+		return -EINVAL;
+	}
+	if (has_work()) {
+		set_err(err, "engine has active batch work");
+		return -EBUSY;
+	}
+	ComputeBackend *head = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_)
+				       ? eng_.secondary_.get()
+				       : eng_.primary_.get();
+	int rc = head->bind_thread();
+	if (rc == 0)
+		rc = head->project_hidden_to_logits(d_model_rows, n_rows, logits_out);
+	if (rc != 0)
+		set_err(err, "project_hidden_to_logits failed (" + std::to_string(rc) + ")");
+	return rc;
+}
+
+int DualGpuEngine::harvest_hidden_sequence(const std::vector<int32_t> &all_tokens,
+					   const HarvestHiddenOptions &opts,
+					   const HarvestTokenCallback &on_token,
+					   std::string *err)
+{
+	if (!primary_ || !exec_) {
+		set_err(err, "engine not initialized");
+		return -EINVAL;
+	}
+	return exec_->harvest_hidden_sequence(all_tokens, opts, on_token, err);
+}
+
+int DualGpuEngine::project_hidden_to_logits(const float *d_model_rows,
+					    uint32_t n_rows,
+					    float *logits_out,
+					    std::string *err)
+{
+	if (!primary_ || !exec_) {
+		set_err(err, "engine not initialized");
+		return -EINVAL;
+	}
+	return exec_->project_hidden_to_logits(d_model_rows, n_rows, logits_out, err);
 }
 
 int DualGpuEngine::extract_lm_head_row(int32_t token_id,

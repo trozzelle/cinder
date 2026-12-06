@@ -34,6 +34,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <signal.h>
 
 namespace cinder::scope {
 
@@ -2723,6 +2724,409 @@ int ScopeStore::put_lookup_cache(const std::string &trace_id,
 	sqlite3_bind_text(st.get(), 3, payload_json.c_str(), -1, SQLITE_TRANSIENT);
 	sqlite3_bind_int64(st.get(), 4, now_epoch_sec());
 	return (sqlite3_step(st.get()) == SQLITE_DONE) ? 0 : -EIO;
+}
+
+static int write_text_file_atomic(const fs::path &dst, const std::string &content, std::string *err)
+{
+	std::error_code ec;
+	const fs::path  tmp = dst.string() + ".tmp";
+	{
+		std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+		if (!ofs) {
+			set_err(err, "failed to open " + tmp.string());
+			return -EIO;
+		}
+		ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+		if (!ofs.good()) {
+			set_err(err, "failed to flush " + tmp.string());
+			return -EIO;
+		}
+	}
+	fs::rename(tmp, dst, ec);
+	if (ec) {
+		(void)fs::remove(tmp, ec);
+		set_err(err, "failed to commit " + dst.string());
+		return -EIO;
+	}
+	return 0;
+}
+
+int ScopeStore::upsert_job(const ScopeJobRecord &rec, std::string *err)
+{
+	if (rec.job_id.empty() || rec.kind.empty()) {
+		set_err(err, "job_id and kind are required");
+		return -EINVAL;
+	}
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_) {
+		set_err(err, "scope store is not open");
+		return -EINVAL;
+	}
+	const int64_t now     = now_epoch_sec();
+	const int64_t started = rec.started_at > 0 ? rec.started_at : now;
+	const int64_t updated = rec.updated_at > 0 ? rec.updated_at : now;
+	SqlStmt       st;
+	if (st.prepare(db_,
+		       "INSERT INTO jobs(job_id, kind, name, model_id, origin, state_json, "
+		       "started_at, updated_at, finished_at, outcome) "
+		       "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) "
+		       "ON CONFLICT(job_id) DO UPDATE SET kind=excluded.kind, name=excluded.name, "
+		       "model_id=excluded.model_id, origin=excluded.origin, state_json=excluded.state_json, "
+		       "updated_at=excluded.updated_at, finished_at=excluded.finished_at, "
+		       "outcome=excluded.outcome;") != 0) {
+		set_err(err, "failed to prepare jobs upsert");
+		return -EIO;
+	}
+	sqlite3_bind_text(st.get(), 1, rec.job_id.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st.get(), 2, rec.kind.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st.get(), 3, rec.name.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st.get(), 4, rec.model_id.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st.get(), 5, rec.origin.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st.get(), 6, rec.state_json.empty() ? "{}" : rec.state_json.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(st.get(), 7, started);
+	sqlite3_bind_int64(st.get(), 8, updated);
+	sqlite3_bind_int64(st.get(), 9, rec.finished_at);
+	sqlite3_bind_text(st.get(), 10, rec.outcome.c_str(), -1, SQLITE_TRANSIENT);
+	if (sqlite3_step(st.get()) != SQLITE_DONE) {
+		set_err(err, "failed to persist job row");
+		return -EIO;
+	}
+	return 0;
+}
+
+static ScopeJobRecord read_job_row(sqlite3_stmt *st)
+{
+	ScopeJobRecord r;
+	r.job_id      = col_text(st, 0);
+	r.kind        = col_text(st, 1);
+	r.name        = col_text(st, 2);
+	r.model_id    = col_text(st, 3);
+	r.origin      = col_text(st, 4);
+	r.state_json  = col_text(st, 5);
+	r.started_at  = sqlite3_column_int64(st, 6);
+	r.updated_at  = sqlite3_column_int64(st, 7);
+	r.finished_at = sqlite3_column_int64(st, 8);
+	r.outcome     = col_text(st, 9);
+	return r;
+}
+
+int ScopeStore::get_job(const std::string &job_id, ScopeJobRecord &out) const
+{
+	out = ScopeJobRecord{};
+	if (job_id.empty())
+		return -EINVAL;
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_)
+		return -EINVAL;
+	SqlStmt st;
+	if (st.prepare(db_,
+		       "SELECT job_id, kind, name, model_id, origin, state_json, "
+		       "started_at, updated_at, finished_at, outcome "
+		       "FROM jobs WHERE job_id=?1 LIMIT 1;") != 0)
+		return -EIO;
+	sqlite3_bind_text(st.get(), 1, job_id.c_str(), -1, SQLITE_TRANSIENT);
+	if (sqlite3_step(st.get()) != SQLITE_ROW)
+		return -ENOENT;
+	out = read_job_row(st.get());
+	return 0;
+}
+
+std::vector<ScopeJobRecord> ScopeStore::list_recent_jobs(uint32_t limit) const
+{
+	std::vector<ScopeJobRecord> out;
+	if (limit == 0u)
+		return out;
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_)
+		return out;
+	SqlStmt st;
+	if (st.prepare(db_,
+		       "SELECT job_id, kind, name, model_id, origin, state_json, "
+		       "started_at, updated_at, finished_at, outcome "
+		       "FROM jobs ORDER BY started_at DESC, rowid DESC LIMIT ?1;") != 0)
+		return out;
+	sqlite3_bind_int64(st.get(), 1, static_cast<int64_t>(limit));
+	while (sqlite3_step(st.get()) == SQLITE_ROW)
+		out.push_back(read_job_row(st.get()));
+	/* omp-metalscope expects `jobs` oldest-first of the last N. */
+	std::reverse(out.begin(), out.end());
+	return out;
+}
+
+int ScopeStore::mark_job_seen(const std::string &job_id, std::string *err)
+{
+	if (job_id.empty()) {
+		set_err(err, "job_id is required");
+		return -EINVAL;
+	}
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_) {
+		set_err(err, "scope store is not open");
+		return -EINVAL;
+	}
+	SqlStmt sel;
+	if (sel.prepare(db_, "SELECT state_json FROM jobs WHERE job_id=?1 LIMIT 1;") != 0) {
+		set_err(err, "failed to prepare job lookup");
+		return -EIO;
+	}
+	sqlite3_bind_text(sel.get(), 1, job_id.c_str(), -1, SQLITE_TRANSIENT);
+	if (sqlite3_step(sel.get()) != SQLITE_ROW) {
+		set_err(err, "job not found: " + job_id);
+		return -ENOENT;
+	}
+	const std::string raw = col_text(sel.get(), 0);
+	JsonValue         st_obj;
+	if (json_parse(raw, st_obj) != 0 || !st_obj.is_object())
+		st_obj = JsonValue::make_object();
+	st_obj["seen"] = JsonValue(true);
+	const std::string updated_json = json_stringify(st_obj);
+
+	SqlStmt upd;
+	if (upd.prepare(db_, "UPDATE jobs SET state_json=?1, updated_at=?2 WHERE job_id=?3;") != 0) {
+		set_err(err, "failed to prepare job seen update");
+		return -EIO;
+	}
+	sqlite3_bind_text(upd.get(), 1, updated_json.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(upd.get(), 2, now_epoch_sec());
+	sqlite3_bind_text(upd.get(), 3, job_id.c_str(), -1, SQLITE_TRANSIENT);
+	if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+		set_err(err, "failed to mark job seen");
+		return -EIO;
+	}
+	return 0;
+}
+
+int ScopeStore::recover_stale_jobs(int64_t self_pid, std::string *err)
+{
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_) {
+		set_err(err, "scope store is not open");
+		return -EINVAL;
+	}
+	std::vector<std::pair<std::string, std::string>> running;
+	{
+		SqlStmt sel;
+		if (sel.prepare(db_, "SELECT job_id, state_json FROM jobs WHERE outcome='';") != 0) {
+			set_err(err, "failed to query running jobs");
+			return -EIO;
+		}
+		while (sqlite3_step(sel.get()) == SQLITE_ROW)
+			running.emplace_back(col_text(sel.get(), 0), col_text(sel.get(), 1));
+	}
+	const int64_t now = now_epoch_sec();
+	for (const auto &[jid, raw] : running) {
+		JsonValue st_obj;
+		if (json_parse(raw, st_obj) != 0 || !st_obj.is_object())
+			st_obj = JsonValue::make_object();
+		int64_t owner_pid = 0;
+		if (const JsonValue *pv = st_obj.find("pid"); pv && pv->is_int())
+			owner_pid = pv->as_int();
+		bool alive = false;
+		if (owner_pid > 0 && owner_pid != self_pid) {
+			if (::kill(static_cast<pid_t>(owner_pid), 0) == 0 || errno == EPERM)
+				alive = true;
+		}
+		if (alive)
+			continue;
+		st_obj["outcome"] = JsonValue(std::string("interrupted"));
+		st_obj["phase"]   = JsonValue(std::string("interrupted"));
+		st_obj["error"]   = JsonValue(std::string("interrupted by server restart or process exit"));
+		st_obj["updated"] = JsonValue(static_cast<double>(now));
+		const std::string patched = json_stringify(st_obj);
+		SqlStmt           upd;
+		if (upd.prepare(db_,
+				"UPDATE jobs SET state_json=?1, updated_at=?2, finished_at=?2, "
+				"outcome='interrupted' WHERE job_id=?3;") == 0) {
+			sqlite3_bind_text(upd.get(), 1, patched.c_str(), -1, SQLITE_TRANSIENT);
+			sqlite3_bind_int64(upd.get(), 2, now);
+			sqlite3_bind_text(upd.get(), 3, jid.c_str(), -1, SQLITE_TRANSIENT);
+			(void)sqlite3_step(upd.get());
+		}
+	}
+	return 0;
+}
+
+std::string ScopeStore::checkpoint_dir(const std::string &model_or_ckpt) const
+{
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (root_dir_.empty())
+		return "";
+	const std::string canon = resolve_canonical_locked(model_or_ckpt);
+	if (canon.empty())
+		return "";
+	return (fs::path(root_dir_) / "checkpoints" / sanitize_component(canon)).string();
+}
+
+bool ScopeStore::has_word_vectors(const std::string &model_or_ckpt, const std::string &name) const
+{
+	if (!is_valid_steer_name(name))
+		return false;
+	const std::string cdir_s = checkpoint_dir(model_or_ckpt);
+	if (cdir_s.empty())
+		return false;
+	std::error_code ec;
+	return fs::exists(fs::path(cdir_s) / "words" / name, ec);
+}
+
+int ScopeStore::save_concept_artifacts(const std::string &model_or_ckpt,
+				       const std::string &name,
+				       const std::map<std::string, ScopeTensor> &vectors,
+				       const std::string &profile_json,
+				       const std::string &corpus_json,
+				       std::string *err)
+{
+	if (!is_valid_steer_name(name)) {
+		set_err(err, "invalid concept name");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+	const std::string safe_ckpt = sanitize_component(canon);
+	{
+		std::error_code wec;
+		if (fs::exists(fs::path(root) / "checkpoints" / safe_ckpt / "words" / name, wec)) {
+			set_err(err, "a word steer with the same name already exists: " + name);
+			return -EEXIST;
+		}
+	}
+	if (!ensure_non_symlink_dir_chain(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name})) {
+		set_err(err, "failed to create safe concept directory");
+		return -EIO;
+	}
+	const fs::path  cdir = fs::path(root) / "checkpoints" / safe_ckpt / "concepts" / name;
+	std::error_code ec;
+	if (!vectors.empty()) {
+		const fs::path vtmp = cdir / "vectors.safetensors.tmp";
+		const fs::path vdst = cdir / "vectors.safetensors";
+		int rc = write_scope_safetensors(vtmp.string(), vectors, err);
+		if (rc != 0)
+			return rc;
+		fs::rename(vtmp, vdst, ec);
+		if (ec) {
+			(void)fs::remove(vtmp, ec);
+			set_err(err, "failed to commit concept vectors.safetensors");
+			return -EIO;
+		}
+	}
+	if (!profile_json.empty()) {
+		int rc = write_text_file_atomic(cdir / "profile.json", profile_json, err);
+		if (rc != 0)
+			return rc;
+	}
+	if (!corpus_json.empty()) {
+		int rc = write_text_file_atomic(cdir / "corpus.json", corpus_json, err);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+int ScopeStore::save_concept_calibration(const std::string &model_or_ckpt,
+					 const std::string &name,
+					 const std::string &calibration_json,
+					 const std::string &chats_json,
+					 std::string *err)
+{
+	if (!is_valid_steer_name(name)) {
+		set_err(err, "invalid concept name");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+	const std::string safe_ckpt = sanitize_component(canon);
+	if (!ensure_non_symlink_dir_chain(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name})) {
+		set_err(err, "failed to create safe concept directory");
+		return -EIO;
+	}
+	const fs::path cdir = fs::path(root) / "checkpoints" / safe_ckpt / "concepts" / name;
+	if (!calibration_json.empty()) {
+		int rc = write_text_file_atomic(cdir / "calibration.json", calibration_json, err);
+		if (rc != 0)
+			return rc;
+	}
+	if (!chats_json.empty()) {
+		int rc = write_text_file_atomic(cdir / "chats.json", chats_json, err);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+int ScopeStore::save_learned_lens(const std::string &model_or_ckpt,
+				  const std::string &lens_name,
+				  const std::map<std::string, ScopeTensor> &tensors,
+				  const std::string &meta_json,
+				  std::string *err)
+{
+	if (!is_valid_steer_name(lens_name)) {
+		set_err(err, "invalid lens name");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+	const std::string safe_ckpt = sanitize_component(canon);
+	if (!ensure_non_symlink_dir_chain(fs::path(root), {"checkpoints", safe_ckpt, "lenses", lens_name})) {
+		set_err(err, "failed to create safe lens directory");
+		return -EIO;
+	}
+	const fs::path  ldir = fs::path(root) / "checkpoints" / safe_ckpt / "lenses" / lens_name;
+	std::error_code ec;
+	const fs::path  jtmp = ldir / "jlens.safetensors.tmp";
+	const fs::path  jdst = ldir / "jlens.safetensors";
+	int rc = write_scope_safetensors(jtmp.string(), tensors, err);
+	if (rc != 0)
+		return rc;
+	fs::rename(jtmp, jdst, ec);
+	if (ec) {
+		(void)fs::remove(jtmp, ec);
+		set_err(err, "failed to commit jlens.safetensors");
+		return -EIO;
+	}
+	if (!meta_json.empty()) {
+		rc = write_text_file_atomic(ldir / "meta.json", meta_json, err);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
 }
 
 } /* namespace cinder::scope */

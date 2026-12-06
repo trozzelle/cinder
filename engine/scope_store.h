@@ -185,6 +185,19 @@ struct ScopeConceptSummary {
 	bool        has_vectors     = false;
 	bool        has_layer_norms = false;
 };
+struct ScopeJobRecord {
+	std::string job_id;
+	std::string kind;       /* "learn" | "calibrate" | "lens-learn" */
+	std::string name;
+	std::string model_id;
+	std::string origin;     /* "pi" | "cli" */
+	std::string state_json; /* serialized LearnState JSON */
+	int64_t     started_at  = 0;
+	int64_t     updated_at  = 0;
+	int64_t     finished_at = 0;
+	std::string outcome;    /* "" while running, else "done" | "failed" | "interrupted" */
+};
+
 
 class ScopeStore {
 public:
@@ -293,6 +306,32 @@ public:
 	int                              put_lookup_cache(const std::string &trace_id,
 							  uint32_t ngram,
 							  const std::string &payload_json);
+
+	/* Offline training/calibration jobs & artifact writers (Wave 4) */
+	int                         upsert_job(const ScopeJobRecord &rec, std::string *err = nullptr);
+	int                         get_job(const std::string &job_id, ScopeJobRecord &out) const;
+	std::vector<ScopeJobRecord> list_recent_jobs(uint32_t limit = 10u) const;
+	int                         mark_job_seen(const std::string &job_id, std::string *err = nullptr);
+	int                         recover_stale_jobs(int64_t self_pid, std::string *err = nullptr);
+	int                         save_concept_artifacts(const std::string &model_or_ckpt,
+							   const std::string &name,
+							   const std::map<std::string, ScopeTensor> &vectors,
+							   const std::string &profile_json,
+							   const std::string &corpus_json,
+							   std::string *err = nullptr);
+	int                         save_concept_calibration(const std::string &model_or_ckpt,
+							     const std::string &name,
+							     const std::string &calibration_json,
+							     const std::string &chats_json,
+							     std::string *err = nullptr);
+	int                         save_learned_lens(const std::string &model_or_ckpt,
+						      const std::string &lens_name,
+						      const std::map<std::string, ScopeTensor> &tensors,
+						      const std::string &meta_json,
+						      std::string *err = nullptr);
+	std::string                 checkpoint_dir(const std::string &model_or_ckpt) const;
+	bool                        has_word_vectors(const std::string &model_or_ckpt,
+						     const std::string &name) const;
 
 	int import_from_metalscope(const std::string &metalscope_home,
 				   const std::string &target_model_or_ckpt,
