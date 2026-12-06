@@ -3045,11 +3045,11 @@ private:
 	/*
 	 * Optional Metal 4 companion library (metal4_ops.metallib, -std=metal4.0) with the
 	 * MetalPerformancePrimitives matmul2d kernels. Only attempted on macOS 26+ with an
-	 * Apple10-class GPU; the search order is CINDER_METAL4_METALLIB, then locations
-	 * derived from the executable directory (never the working
-	 * directory); an explicit CINDER_METAL4_METALLIB is the only candidate tried. A missing or unloadable library
-	 * is not an error: the registry falls back to Metal 3.1 simdgroup_matrix kernels
-	 * and set_matmul_path(Mpp) reports -ENOTSUP with metal4_status_.
+	 * Apple10-class GPU; uses CINDER_METAL4_METALLIB exclusively when set, otherwise
+	 * probes locations derived from the executable directory (never the working
+	 * directory). A missing or unloadable library is not an error: the registry falls
+	 * back to Metal 3.1 simdgroup_matrix kernels and set_matmul_path(Mpp) reports
+	 * -ENOTSUP with metal4_status_.
 	 */
 	void load_metal4_library()
 	{

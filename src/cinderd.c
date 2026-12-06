@@ -1097,7 +1097,7 @@ static int resolve_lock_path(char *out, size_t cap)
 		return (n > 0 && (size_t)n < cap) ? 0 : -1;
 	}
 
-	int n = snprintf(out, cap, CINDER_LOCK_FALLBACK_FMT, (unsigned)getuid());
+	int n = snprintf(out, cap, CINDER_LOCK_FALLBACK_FMT, (unsigned)geteuid());
 	return (n > 0 && (size_t)n < cap) ? 0 : -1;
 }
 
@@ -1121,13 +1121,13 @@ static int acquire_instance_lock(void)
 		g_lock_fd = -1;
 		return -1;
 	}
-	if (!S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1) {
+	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
 		fprintf(stderr,
 			"[cinderd] Refusing unsafe lockfile %s (mode=0%o uid=%u nlink=%u): it must be a "
 			"regular file owned by uid %u with a single link. Remove it or set %s to a path "
 			"you own.\n",
 			g_lock_path, (unsigned)st.st_mode, (unsigned)st.st_uid, (unsigned)st.st_nlink,
-			(unsigned)getuid(), CINDER_LOCK_PATH_ENV);
+			(unsigned)geteuid(), CINDER_LOCK_PATH_ENV);
 		close(g_lock_fd);
 		g_lock_fd = -1;
 		return -1;

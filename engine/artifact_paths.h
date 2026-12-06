@@ -56,21 +56,34 @@ inline std::string executable_dir()
 
 namespace artifact_paths_detail {
 
+inline std::string strip_trailing_slashes(const std::string &p)
+{
+	size_t n = p.size();
+	while (n > 1u && p[n - 1u] == '/')
+		--n;
+	return p.substr(0, n);
+}
+
 inline bool ends_with(const std::string &s, const char *suffix)
 {
 	const size_t n = std::strlen(suffix);
 	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
 }
 
+inline std::string join_rel(const std::string &base, const std::string &rel)
+{
+	return (base == "/") ? ("/" + rel) : (base + "/" + rel);
+}
 inline const char kHipLibName[] = "libamdhip64.dylib";
 inline const char kHsacoName[]  = "r9700_ops.hsaco";
 inline const char kHrxHipDir[]  = "third_party/hrx-system/build-cinder/libhrx/src/binding/hip";
 
 } // namespace artifact_paths_detail
 
-inline ExeLayout classify_exe_dir(const std::string &exe_dir)
+inline ExeLayout classify_exe_dir(const std::string &raw_exe_dir)
 {
 	using artifact_paths_detail::ends_with;
+	const std::string exe_dir = artifact_paths_detail::strip_trailing_slashes(raw_exe_dir);
 	if (ends_with(exe_dir, "/libexec/cinder"))
 		return ExeLayout::Installed;
 	if (ends_with(exe_dir, "/build"))
@@ -83,58 +96,61 @@ inline ExeLayout classify_exe_dir(const std::string &exe_dir)
 }
 
 /* Candidate libamdhip64.dylib paths in probe order; empty when exe_dir is empty. */
-inline std::vector<std::string> hip_lib_candidates(const std::string &exe_dir)
+inline std::vector<std::string> hip_lib_candidates(const std::string &raw_exe_dir)
 {
 	using namespace artifact_paths_detail;
 	std::vector<std::string> out;
-	if (exe_dir.empty())
+	if (raw_exe_dir.empty())
 		return out;
+	const std::string exe_dir = strip_trailing_slashes(raw_exe_dir);
 	const std::string lib = kHipLibName;
 	const std::string hrx = std::string(kHrxHipDir) + "/" + lib;
 	switch (classify_exe_dir(exe_dir)) {
 	case ExeLayout::Installed:
-		out.push_back(exe_dir + "/../../lib/" + lib);
+		out.push_back(join_rel(exe_dir, "../../lib/" + lib));
 		break;
 	case ExeLayout::InTreeBuild:
-		out.push_back(exe_dir + "/hip/" + lib);
-		out.push_back(exe_dir + "/" + lib);
-		out.push_back(exe_dir + "/../" + hrx);
+		out.push_back(join_rel(exe_dir, "hip/" + lib));
+		out.push_back(join_rel(exe_dir, lib));
+		out.push_back(join_rel(exe_dir, "../" + hrx));
 		break;
 	case ExeLayout::InTreeBuildSubdir:
-		out.push_back(exe_dir + "/../hip/" + lib);
-		out.push_back(exe_dir + "/../../" + hrx);
+		out.push_back(join_rel(exe_dir, "../hip/" + lib));
+		out.push_back(join_rel(exe_dir, "../../" + hrx));
 		break;
 	case ExeLayout::Other:
-		out.push_back(exe_dir + "/" + lib);
-		out.push_back(exe_dir + "/../lib/" + lib);
-		out.push_back(exe_dir + "/hip/" + lib);
+		out.push_back(join_rel(exe_dir, lib));
+		out.push_back(join_rel(exe_dir, "../lib/" + lib));
+		out.push_back(join_rel(exe_dir, "hip/" + lib));
 		break;
 	}
 	return out;
 }
 
 /* Candidate Metal library paths for `filename` (e.g. "metal_ops.metallib") in probe order. */
-inline std::vector<std::string> metallib_candidates(const std::string &exe_dir, const char *filename)
+inline std::vector<std::string> metallib_candidates(const std::string &raw_exe_dir, const char *filename)
 {
+	using namespace artifact_paths_detail;
 	std::vector<std::string> out;
-	if (exe_dir.empty() || filename == nullptr || filename[0] == '\0')
+	if (raw_exe_dir.empty() || filename == nullptr || filename[0] == '\0')
 		return out;
+	const std::string exe_dir = strip_trailing_slashes(raw_exe_dir);
 	const std::string f = filename;
 	switch (classify_exe_dir(exe_dir)) {
 	case ExeLayout::Installed:
-		out.push_back(exe_dir + "/../../share/cinder/" + f);
+		out.push_back(join_rel(exe_dir, "../../share/cinder/" + f));
 		break;
 	case ExeLayout::InTreeBuild:
-		out.push_back(exe_dir + "/engine/" + f);
-		out.push_back(exe_dir + "/" + f);
+		out.push_back(join_rel(exe_dir, "engine/" + f));
+		out.push_back(join_rel(exe_dir, f));
 		break;
 	case ExeLayout::InTreeBuildSubdir:
-		out.push_back(exe_dir + "/../engine/" + f);
+		out.push_back(join_rel(exe_dir, "../engine/" + f));
 		break;
 	case ExeLayout::Other:
-		out.push_back(exe_dir + "/" + f);
-		out.push_back(exe_dir + "/../share/cinder/" + f);
-		out.push_back(exe_dir + "/engine/" + f);
+		out.push_back(join_rel(exe_dir, f));
+		out.push_back(join_rel(exe_dir, "../share/cinder/" + f));
+		out.push_back(join_rel(exe_dir, "engine/" + f));
 		break;
 	}
 	return out;

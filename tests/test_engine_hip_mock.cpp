@@ -9734,9 +9734,15 @@ void test_artifact_path_layouts()
 	CHECK(engine::classify_exe_dir(kBuild) == ExeLayout::InTreeBuild);
 	CHECK(engine::classify_exe_dir(kAsan) == ExeLayout::InTreeBuildSubdir);
 	CHECK(engine::classify_exe_dir(kOther) == ExeLayout::Other);
+	CHECK(engine::classify_exe_dir(kInstalled + "/") == ExeLayout::Installed);
+	CHECK(engine::classify_exe_dir(kBuild + "///") == ExeLayout::InTreeBuild);
+	CHECK(engine::classify_exe_dir(kAsan + "/") == ExeLayout::InTreeBuildSubdir);
+	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kBuild + "/")),
+		     join_paths(engine::hip_lib_candidates(kBuild)));
+	CHECK_EQ_STR(join_paths(engine::metallib_candidates(kInstalled + "/", "metal_ops.metallib")),
+		     join_paths(engine::metallib_candidates(kInstalled, "metal_ops.metallib")));
 	CHECK(engine::classify_exe_dir("/tmp/myrepo/build/asan/deeper") == ExeLayout::Other);
 	CHECK(engine::classify_exe_dir("/tmp/myrepo/rebuild") == ExeLayout::Other);
-
 	const std::string hrx =
 		"third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib";
 
