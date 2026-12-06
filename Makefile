@@ -255,6 +255,9 @@ dist:
 	bash scripts/install-prefix.sh --dist-dir "$(if $(DIST_DIR),$(DIST_DIR),dist)" $(if $(VERSION),--version "$(VERSION)") $(if $(EXTRA),--extra "$(EXTRA)") $(if $(NO_HIP),--no-hip) $(if $(NO_DEPS),--no-deps) $(if $(STAGE_EXISTING),--stage-existing)
 test-wire: build/test_cinder_wire
 	./build/test_cinder_wire
+.PHONY: test-power
+test-power: build/test_cinder_power
+	./build/test_cinder_power
 test-bar-trap: build/test_cinder_bar_trap
 	./build/test_cinder_bar_trap
 test-slab-pool: build/test_cinder_slab_pool
@@ -394,6 +397,10 @@ $(ASAN_OBJ_DIR)/test_cpp_test_engine_batch.o: tests/test_engine_batch.cpp
 $(ASAN_DIR)/test_cinder_wire: $(ASAN_OBJ_DIR)/test_c_test_cinder_wire.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
+$(ASAN_DIR)/test_cinder_power: $(ASAN_OBJ_DIR)/test_c_test_cinder_power.o $(ASAN_OBJ_DIR)/src_cinder_power_config.o
+	@mkdir -p $(ASAN_DIR)
+	$(CC) $(ASAN_LDFLAGS) $^ -o $@
 
 $(ASAN_DIR)/test_cinder_bar_trap: tests/test_cinder_bar_trap.c src/cinder_bar_trap.c src/cinder_bar_trap.h
 	@mkdir -p $(ASAN_DIR)
@@ -580,6 +587,7 @@ $(ASAN_DIR)/test_cinder_gpu_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_gpu_cli.o 
 
 ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_wire \
+	$(ASAN_DIR)/test_cinder_power \
 	$(ASAN_DIR)/test_cinder_bar_trap \
 	$(ASAN_DIR)/test_cinder_slab_pool \
 	$(ASAN_DIR)/test_cinder_kfd_sysfs \
@@ -632,6 +640,7 @@ ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
 test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_wire
+	./$(ASAN_DIR)/test_cinder_power
 	./$(ASAN_DIR)/test_cinder_bar_trap
 	./$(ASAN_DIR)/test_cinder_slab_pool
 	./$(ASAN_DIR)/test_cinder_kfd_sysfs
@@ -706,6 +715,10 @@ build/cinder_wire.o: src/cinder_wire.c src/cinder_wire.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_wire.c -o $@
 
+build/cinder_power_config.o: src/cinder_power_config.c src/cinder_power_config.h src/cinder_wire.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_power_config.c -o $@
+
 build/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_bar_trap.c -o $@
@@ -749,6 +762,11 @@ build/cinder-stat: src/cinder_stat.c build/cinder_wire.o src/cinder_wire.h
 build/test_cinder_wire: tests/test_cinder_wire.c build/cinder_wire.o src/cinder_wire.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_wire.c build/cinder_wire.o -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_power: tests/test_cinder_power.c build/cinder_power_config.o src/cinder_power_config.h src/cinder_wire.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_power.c build/cinder_power_config.o -o $@
 	@echo "Built $@"
 
 build/test_cinder_bar_trap: tests/test_cinder_bar_trap.c build/cinder_bar_trap.o src/cinder_bar_trap.h
