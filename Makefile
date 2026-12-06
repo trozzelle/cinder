@@ -398,9 +398,9 @@ $(ASAN_DIR)/test_cinder_wire: $(ASAN_OBJ_DIR)/test_c_test_cinder_wire.o $(ASAN_O
 	@mkdir -p $(ASAN_DIR)
 	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
-$(ASAN_DIR)/test_cinder_power: $(ASAN_OBJ_DIR)/test_c_test_cinder_power.o $(ASAN_OBJ_DIR)/src_cinder_power_config.o
+$(ASAN_DIR)/test_cinder_power: $(ASAN_OBJ_DIR)/test_c_test_cinder_power.o $(ASAN_OBJ_DIR)/src_cinder_power_config.o $(ASAN_OBJ_DIR)/src_cinderd_power.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
 	@mkdir -p $(ASAN_DIR)
-	$(CC) $(ASAN_LDFLAGS) $^ -o $@
+	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
 $(ASAN_DIR)/test_cinder_bar_trap: tests/test_cinder_bar_trap.c src/cinder_bar_trap.c src/cinder_bar_trap.h
 	@mkdir -p $(ASAN_DIR)
@@ -719,6 +719,10 @@ build/cinder_power_config.o: src/cinder_power_config.c src/cinder_power_config.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_power_config.c -o $@
 
+build/cinderd_power.o: src/cinderd_power.c src/cinderd_power.h src/cinder_power_config.h src/cinder_wire.h
+	@mkdir -p build
+	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinderd_power.c -o $@
+
 build/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
 	@mkdir -p build
 	$(CC) $(CINDER_MOD_CFLAGS) -c src/cinder_bar_trap.c -o $@
@@ -764,9 +768,9 @@ build/test_cinder_wire: tests/test_cinder_wire.c build/cinder_wire.o src/cinder_
 	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_wire.c build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
-build/test_cinder_power: tests/test_cinder_power.c build/cinder_power_config.o src/cinder_power_config.h src/cinder_wire.h
+build/test_cinder_power: tests/test_cinder_power.c build/cinder_power_config.o build/cinderd_power.o build/cinder_wire.o src/cinder_power_config.h src/cinderd_power.h src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_power.c build/cinder_power_config.o -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) tests/test_cinder_power.c build/cinder_power_config.o build/cinderd_power.o build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_bar_trap: tests/test_cinder_bar_trap.c build/cinder_bar_trap.o src/cinder_bar_trap.h
