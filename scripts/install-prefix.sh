@@ -326,10 +326,11 @@ macho_deps() {
 # legacy LC_VERSION_MIN_MACOSX version); empty when it declares none.
 macho_minos() {
   otool -l "$1" | awk '
-    /cmd LC_BUILD_VERSION/ { b = 1; next }
-    /cmd LC_VERSION_MIN_MACOSX/ { v = 1; next }
-    b && $1 == "minos" { print $2; exit }
-    v && $1 == "version" { print $2; exit }'
+    /cmd LC_BUILD_VERSION/ { b = 1; v = 0; next }
+    /cmd LC_VERSION_MIN_MACOSX/ { v = 1; b = 0; next }
+    b && !found && $1 == "minos" { found = $2 }
+    v && !found && $1 == "version" { found = $2 }
+    END { if (found) print found }'
 }
 
 # True when dotted version $1 <= $2, comparing major.minor numerically.
@@ -344,7 +345,7 @@ version_le() {
 relocate_macho() {
   local target="$1"
   local kind="$2"               # bin | libexec | dylib
-
+  local is_external="${3:-0}"   # 1 for prebuilt third-party loaders (Homebrew/VULKAN_SDK)
   [[ -f "$target" && ! -L "$target" ]] || return 0
   if ! file -b "$target" | grep -q "Mach-O"; then
     return 0
@@ -468,13 +469,17 @@ relocate_macho() {
 
   # Verify the binary still loads on the deployment-target floor: a build
   # against a newer SDK without an explicit target records that SDK as minos.
-  if [[ "${CINDER_SKIP_MINOS_CHECK:-0}" != "1" ]]; then
+  if [[ "${CINDER_SKIP_MINOS_CHECK:-0}" != "1" ]] && (( is_external == 0 || IS_DIST == 1 )); then
     local minos
     minos="$(macho_minos "$target")"
     [[ -n "$minos" ]] ||
       die "$target declares no minimum macOS version (expected <= $MACOS_MIN_VERSION)"
-    version_le "$minos" "$MACOS_MIN_VERSION" ||
+    if ! version_le "$minos" "$MACOS_MIN_VERSION"; then
+      if (( is_external )); then
+        die "$target (prebuilt external library) requires macOS $minos, above release target $MACOS_MIN_VERSION (set CINDER_SKIP_MINOS_CHECK=1 to bypass)"
+      fi
       die "$target requires macOS $minos, above the deployment target $MACOS_MIN_VERSION (stale build? rebuild it with MACOS_MIN_VERSION=$MACOS_MIN_VERSION, or set CINDER_SKIP_MINOS_CHECK=1 to bypass)"
+    fi
   fi
 }
 
@@ -544,7 +549,7 @@ stage_vulkan_loader_for() {
     vk_loader_staged "$base" && continue
     [[ -f "$resolved" ]] || die "Vulkan loader $dep (needed by $(basename "$target")) not found"
     stage_exec "llama-vulkan" "$resolved" "lib/$base"
-    RELOC_DYLIBS+=("$PREFIX/lib/$base")
+    RELOC_EXTERNAL_DYLIBS+=("$PREFIX/lib/$base")
     STAGED_VK_LOADERS+=("$base")
   done < <(macho_deps "$target")
 }
@@ -552,6 +557,7 @@ stage_vulkan_loader_for() {
 RELOC_BINS=()
 RELOC_LIBEXEC=()
 RELOC_DYLIBS=()
+RELOC_EXTERNAL_DYLIBS=()
 
 if (( STAGE_CORE )); then
   step "Staging core Cinder into $PREFIX"
@@ -624,17 +630,18 @@ if has_extra "hip"; then
     rm -f "$hipcc_shim"
     cat > "$hipcc_shim" <<'SHIM'
 #!/usr/bin/env bash
-# Resolve the prefix even when invoked through a symlink to this shim.
+# Resolve the prefix even when invoked through chained relative symlinks.
 SELF="$0"
 while [[ -L "$SELF" ]]; do
+  DIR="$(cd -P "$(dirname "$SELF")" && pwd)"
   TARGET="$(readlink "$SELF")"
   if [[ "$TARGET" == /* ]]; then
     SELF="$TARGET"
   else
-    SELF="$(dirname "$SELF")/$TARGET"
+    SELF="$DIR/$TARGET"
   fi
 done
-PREFIX_DIR="$(cd "$(dirname "$SELF")/../../../../../.." && pwd)"
+PREFIX_DIR="$(cd -P "$(dirname "$SELF")/../../../../../.." && pwd)"
 exec "$PREFIX_DIR/bin/cinder" hipcc "$@"
 SHIM
     chmod 755 "$hipcc_shim"
@@ -743,7 +750,10 @@ fi
 # ---------------------------------------------------------------------------
 step "Relocating Mach-O rpaths, ad-hoc signing, and verifying otool -L"
 for dylib in "${RELOC_DYLIBS[@]+"${RELOC_DYLIBS[@]}"}"; do
-  relocate_macho "$dylib" "dylib"
+  relocate_macho "$dylib" "dylib" 0
+done
+for dylib in "${RELOC_EXTERNAL_DYLIBS[@]+"${RELOC_EXTERNAL_DYLIBS[@]}"}"; do
+  relocate_macho "$dylib" "dylib" 1
 done
 for bin in "${RELOC_BINS[@]+"${RELOC_BINS[@]}"}"; do
   relocate_macho "$bin" "bin"

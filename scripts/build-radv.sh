@@ -93,13 +93,21 @@ export PKG_CONFIG_PATH="$LIBDRM/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PAT
 echo "    libdrm $(pkg-config --modversion libdrm) from $(pkg-config --variable=prefix libdrm)"
 
 step "Configuring Mesa RADV ($buildtype)"
+min_flag="-mmacosx-version-min=$MACOS_MIN_VERSION"
 options=(
   --buildtype="$buildtype" --prefix="$PREFIX" --libdir=lib
+  -Dc_args="$min_flag" -Dcpp_args="$min_flag" -Dobjc_args="$min_flag"
+  -Dc_link_args="$min_flag" -Dcpp_link_args="$min_flag" -Dobjc_link_args="$min_flag"
   -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=macos -Dllvm=disabled
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled
   -Dgbm=disabled -Dvulkan-layers= -Dtools= -Dvideo-codecs= -Dbuild-tests=false
   -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dspirv-tools=disabled
 )
+if [[ -f "$BUILD/build.ninja" ]] && (( ! reconfigure )); then
+  if ! grep -qF -- "$min_flag" "$BUILD/meson-private/cmd_line.txt" 2>/dev/null; then
+    reconfigure=1
+  fi
+fi
 if [[ ! -f "$BUILD/build.ninja" ]]; then
   meson setup "$BUILD" "$MLG/third_party/mesa" "${options[@]}"
 elif (( reconfigure )); then
