@@ -40,6 +40,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <string>
 #include <unistd.h>
@@ -9807,6 +9808,154 @@ void test_artifact_path_layouts()
 	CHECK(engine::metallib_candidates(kBuild, "").empty());
 }
 
+/*
+ * A weight plane above 128 MiB reaches the device in synchronized chunks of at most 128 MiB: one device
+ * allocation, consecutive source / destination offsets, every chunk synchronized before the next is queued, and
+ * a failing chunk drains the stream and leaks nothing.
+ */
+struct BigUploadState {
+	const uint8_t *host          = nullptr;
+	size_t         bytes         = 0u;
+	void          *dev           = nullptr;
+	int            rc            = 1;
+	int            log_first     = 0;  /* [log_first, log_last): the copy log entries of the upload */
+	int            log_last      = 0;
+	int            copies_before = 0;  /* hipMemcpyAsync calls issued before the upload */
+	int            mallocs       = 0;  /* device allocations made by the upload */
+	int            syncs         = 0;  /* event synchronizations inside the upload */
+	int            pending       = -1; /* asynchronous operations still in flight when the upload returned */
+	int            live_before   = -1; /* device allocations alive before the upload ... */
+	int            live_after    = -1; /* ... and the moment it returned, before any backend teardown */
+};
+
+mock_hip_state *g_big_upload_mock_state = nullptr;
+
+HipQuantOps big_upload_ops()
+{
+	HipQuantOps ops{};
+	ops.format         = static_cast<WeightFormat>(98u);
+	ops.name           = "big_upload_handler";
+	ops.load_functions = [](void *state, void *, HipQuantGetFn, const HipQuantDeviceOps *dev_ops) -> int {
+		auto *u = static_cast<BigUploadState *>(state);
+		if (!dev_ops || !dev_ops->alloc_upload)
+			return -EINVAL;
+		const mock_hip_state *s = g_big_upload_mock_state;
+		u->log_first            = s->copy_log_count;
+		u->copies_before        = s->memcpy_count;
+		const int mallocs       = s->malloc_count;
+		const int syncs         = s->event_sync_count;
+		u->live_before          = s->active_allocs;
+		u->rc                   = dev_ops->alloc_upload(dev_ops->ctx, u->host, u->bytes, u->dev);
+		u->log_last             = s->copy_log_count;
+		u->pending              = s->pending_async_ops;
+		u->live_after           = s->active_allocs;
+		u->mallocs              = s->malloc_count - mallocs;
+		u->syncs                = s->event_sync_count - syncs;
+		return u->rc;
+	};
+	ops.reset = [](void *state, const HipQuantDeviceOps *dev_ops) {
+		auto *u = static_cast<BigUploadState *>(state);
+		if (u->dev && dev_ops && dev_ops->free_dev)
+			dev_ops->free_dev(dev_ops->ctx, u->dev);
+		u->dev = nullptr;
+	};
+	ops.validate_bundle = [](const WeightBundle &, uint32_t, uint32_t, bool) -> int { return 0; };
+	ops.launch_embed    = [](const void *, const HipQuantLaunchCtx &, const HipWeight &, void *, void *,
+				 uint32_t, uint32_t, int32_t) -> int { return 0; };
+	ops.launch_matmul   = [](const void *, const HipQuantLaunchCtx &, void *, uint32_t, const HipWeight &,
+				 void *, void *) -> int { return 0; };
+	ops.launch_moe_gate_up = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &,
+				    const HipExpertWeight &, bool, void *, void *, uint32_t, uint32_t, uint32_t,
+				    uint32_t, uint32_t, uint32_t) -> int { return 0; };
+	ops.launch_moe_down    = [](const void *, const HipQuantLaunchCtx &, void *, const HipExpertWeight &, void *,
+				    void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+				    uint32_t) -> int { return 0; };
+	return ops;
+}
+
+void test_hip_chunked_h2d_upload(const std::string &mock_lib_path,
+				 const std::string &hsaco_path,
+				 mock_hip_state *(*get_state)(),
+				 void (*reset_state)())
+{
+	constexpr size_t kChunk    = 128u * 1024u * 1024u;
+	constexpr size_t kBigPlane = kChunk + kChunk / 2u + 4097u; /* 192 MiB + 4097 B: two chunks, the second short */
+	g_big_upload_mock_state    = get_state();
+	/* Never read: with copy_skip_h2d_data the mock logs host-to-device copies without moving bytes, so no
+	 * page of this buffer or of the mock's device allocation is ever touched. */
+	std::unique_ptr<uint8_t[]> host(new uint8_t[kBigPlane]);
+
+	struct Case {
+		size_t bytes;
+		size_t chunks;
+	};
+	const Case cases[] = {
+		{64u, 1u},                /* a small tensor is one copy */
+		{kChunk - 1u, 1u},
+		{kChunk, 1u},             /* exactly one full chunk */
+		{kChunk + 1u, 2u},        /* one byte more: a second, one-byte chunk */
+		{kBigPlane, 2u},
+	};
+	int copies_before_upload = -1;
+	for (const Case &c : cases) {
+		reset_state();
+		get_state()->copy_skip_h2d_data = 1;
+		BigUploadState u;
+		u.host  = host.get();
+		u.bytes = c.bytes;
+		HipQuantOps ops = big_upload_ops();
+		{
+			auto be = create_hip_backend(mock_lib_path, hsaco_path, &ops, &u);
+			CHECK(be != nullptr);
+			CHECK_EQ(u.rc, 0);
+			CHECK(u.dev != nullptr);
+			CHECK_EQ(u.mallocs, 1); /* one device allocation holds the whole plane */
+			CHECK_EQ(u.log_last - u.log_first, static_cast<int>(c.chunks));
+			CHECK_EQ(u.syncs, static_cast<int>(c.chunks)); /* every chunk is synchronized before the next */
+			size_t copied = 0u;
+			for (size_t k = 0u; k < c.chunks; k++) {
+				const mock_hip_copy_record &r = get_state()->copy_log[u.log_first + static_cast<int>(k)];
+				const size_t want = std::min(kChunk, c.bytes - k * kChunk);
+				CHECK_EQ(r.kind, MOCK_HIP_COPY_H2D);
+				CHECK(r.dst == static_cast<uint8_t *>(u.dev) + k * kChunk); /* consecutive destination offsets */
+				CHECK(r.src == host.get() + k * kChunk);
+				CHECK_EQ(r.bytes, want);
+				CHECK(r.bytes <= kChunk);
+				copied += r.bytes;
+			}
+			CHECK_EQ(copied, c.bytes); /* nothing lost, nothing copied twice */
+			CHECK_EQ(u.pending, 0);    /* the host source is releasable on return */
+			copies_before_upload = u.copies_before;
+		}
+		CHECK_EQ(get_state()->active_allocs, 0);
+		CHECK_EQ(get_state()->free_while_async_pending, 0);
+	}
+
+	/* A failing chunk fails the upload and the backend, drains the stream before any buffer is freed and leaks
+	 * nothing: the first and the last chunk of the two-chunk plane in turn. */
+	CHECK(copies_before_upload >= 0);
+	for (int fail_chunk = 0; fail_chunk < 2; fail_chunk++) {
+		reset_state();
+		mock_hip_state *st = get_state();
+		st->copy_skip_h2d_data = 1;
+		st->fail_memcpy_after  = copies_before_upload + fail_chunk;
+		BigUploadState u;
+		u.host  = host.get();
+		u.bytes = kBigPlane;
+		HipQuantOps ops = big_upload_ops();
+		CHECK(create_hip_backend(mock_lib_path, hsaco_path, &ops, &u) == nullptr);
+		CHECK_EQ(u.rc, -EIO);
+		CHECK(u.dev == nullptr);
+		CHECK_EQ(u.mallocs, 1);
+		CHECK_EQ(u.live_after, u.live_before); /* the failed plane is freed on return, not at backend teardown */
+		CHECK_EQ(u.log_last - u.log_first, fail_chunk); /* the chunks before the failing one went through */
+		CHECK_EQ(st->active_allocs, 0);
+		CHECK_EQ(st->free_while_async_pending, 0);
+		CHECK_EQ(st->pending_async_ops, 0);
+	}
+	std::printf("  [PASS] HipBackend weight planes upload in <= 128 MiB synchronized chunks\n");
+}
+
 void run_tests(const std::string &mock_lib_path)
 {
 	test_artifact_path_layouts();
@@ -11189,6 +11338,7 @@ void run_tests(const std::string &mock_lib_path)
 	/* 13. Direct HipQuantRegistry vtable/dispatch + native 3-plane MLX Affine HipBackend tests */
 	test_hip_quant_registry();
 	test_hip_mlx_end_to_end(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_chunked_h2d_upload(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 14. Direct FP8 HipQuantRegistry vtable/dispatch + native 2-plane FP8 HipBackend tests */
 	test_hip_fp8_quant_registry();

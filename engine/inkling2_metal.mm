@@ -34,15 +34,19 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 namespace cinder {
@@ -101,6 +105,143 @@ bool ends_with(const std::string &s, const char *suffix)
 {
 	const size_t n = std::strlen(suffix);
 	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool read_file_to_string(const std::string &path, std::string &out)
+{
+	std::ifstream ifs(path, std::ios::in | std::ios::binary);
+	if (!ifs.is_open())
+		return false;
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	out = oss.str();
+	return !out.empty();
+}
+
+bool path_within_dir(const std::string &path, const std::string &root)
+{
+	if (root == "/")
+		return !path.empty() && path[0] == '/';
+	return path.size() > root.size() && path.compare(0u, root.size(), root) == 0 &&
+	       path[root.size()] == '/';
+}
+
+/*
+ * Expands local `#include "x"` lines of a .metal source in place. Includes resolve relative to the including
+ * file and must stay inside `root` (the directory of the top-level kernel file); cycles and nesting beyond
+ * 16 levels are rejected. `active` holds the canonical files currently being expanded.
+ */
+int expand_local_metal_includes(const std::string &src,
+				const std::string &canonical_file,
+				const std::string &root,
+				std::unordered_set<std::string> &active,
+				std::string &out,
+				uint32_t depth)
+{
+	if (depth >= 16u) {
+		std::fprintf(stderr, "Inkling2MetalBackend: local #include nesting depth exceeded in '%s'\n",
+			     canonical_file.c_str());
+		return -ELOOP;
+	}
+	const std::string dir = canonical_file.substr(0u, canonical_file.find_last_of('/') + 1u);
+	out.clear();
+	out.reserve(src.size());
+
+	size_t pos = 0u;
+	while (pos < src.size()) {
+		const size_t nl       = src.find('\n', pos);
+		const size_t line_end = (nl == std::string::npos) ? src.size() : nl;
+		const std::string line = src.substr(pos, line_end - pos);
+
+		size_t i = line.find_first_not_of(" \t");
+		bool inlined = false;
+		static constexpr char kInc[] = "#include";
+		if (i != std::string::npos && line.compare(i, sizeof(kInc) - 1u, kInc) == 0) {
+			size_t j = line.find_first_not_of(" \t", i + sizeof(kInc) - 1u);
+			if (j != std::string::npos && line[j] == '"') {
+				const size_t q_end = line.find('"', j + 1u);
+				if (q_end == std::string::npos) {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: malformed #include directive in '%s'\n",
+						     canonical_file.c_str());
+					return -EINVAL;
+				}
+				const std::string rel = line.substr(j + 1u, q_end - j - 1u);
+				if (rel.empty() || rel[0] == '/') {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: rejected empty or absolute #include \"%s\" in '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -EACCES;
+				}
+				char resolved[PATH_MAX];
+				if (::realpath((dir + rel).c_str(), resolved) == nullptr) {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: cannot resolve local #include \"%s\" from '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -ENOENT;
+				}
+				const std::string canonical_inc(resolved);
+				if (!path_within_dir(canonical_inc, root)) {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: local #include \"%s\" escapes kernel root '%s'\n",
+						     rel.c_str(), root.c_str());
+					return -EACCES;
+				}
+				if (active.count(canonical_inc) != 0u) {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: cyclic local #include \"%s\" in '%s'\n",
+						     rel.c_str(), canonical_file.c_str());
+					return -ELOOP;
+				}
+				std::string inc_src;
+				if (!read_file_to_string(canonical_inc, inc_src)) {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: failed reading local #include '%s'\n",
+						     canonical_inc.c_str());
+					return -ENOENT;
+				}
+				active.insert(canonical_inc);
+				std::string inc_expanded;
+				const int rc = expand_local_metal_includes(inc_src, canonical_inc, root, active,
+									   inc_expanded, depth + 1u);
+				active.erase(canonical_inc);
+				if (rc != 0)
+					return rc;
+				out.append(inc_expanded);
+				if (!out.empty() && out.back() != '\n')
+					out.push_back('\n');
+				inlined = true;
+			}
+		}
+		if (!inlined) {
+			out.append(line);
+			if (nl != std::string::npos)
+				out.push_back('\n');
+		}
+		if (nl == std::string::npos)
+			break;
+		pos = nl + 1u;
+	}
+	return 0;
+}
+
+int inline_local_metal_includes(const std::string &src, const std::string &source_path, std::string &out)
+{
+	char resolved[PATH_MAX];
+	if (::realpath(source_path.c_str(), resolved) == nullptr) {
+		std::fprintf(stderr, "Inkling2MetalBackend: cannot resolve kernel source path '%s'\n",
+			     source_path.c_str());
+		return -ENOENT;
+	}
+	const std::string canonical_src(resolved);
+	const size_t slash = canonical_src.find_last_of('/');
+	const std::string root = (slash == std::string::npos) ? std::string{}
+				 : (slash == 0u)              ? std::string("/")
+							      : canonical_src.substr(0u, slash);
+	if (root.empty())
+		return -EINVAL;
+	std::unordered_set<std::string> active{canonical_src};
+	return expand_local_metal_includes(src, canonical_src, root, active, out, 0u);
 }
 
 /* A byte window into a Metal buffer. */
@@ -338,7 +479,11 @@ public:
 
 		struct cinder_metal_device_info dinfo;
 		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0 && dinfo.name[0] != '\0')
+		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0) {
+			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
+			max_buffer_length_             = dinfo.max_buffer_length;
+		}
+		if (dinfo.name[0] != '\0')
 			device_name_ = dinfo.name;
 		else
 			device_name_ = "Apple Silicon Metal";
@@ -364,6 +509,8 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Metal; }
 	std::string device_name() const override { return device_name_; }
+	uint64_t recommended_working_set_bytes() const override { return recommended_working_set_bytes_; }
+	uint64_t max_buffer_length() const override { return max_buffer_length_; }
 
 	/*
 	 * Auto / Scalar / Wmma are always accepted. Mpp needs the Metal 4 companion library on an
@@ -1687,10 +1834,10 @@ private:
 		return 0;
 	}
 
-	int compile_embedded_source()
+	int compile_msl_source(const std::string &source, const std::string &label)
 	{
-		NSString *src = [[NSString alloc] initWithBytes:kEmbeddedMetalOpsSource
-							 length:sizeof(kEmbeddedMetalOpsSource) - 1u
+		NSString *src = [[NSString alloc] initWithBytes:source.data()
+							 length:source.size()
 						       encoding:NSUTF8StringEncoding];
 		if (src == nil)
 			return -EINVAL;
@@ -1703,11 +1850,19 @@ private:
 		if (library_ == nil) {
 			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
 						      : "Metal library compile failed";
-			std::fprintf(stderr, "Inkling2MetalBackend: compiling <embedded metal_ops.metal> failed:\n%s\n",
-				     desc);
+			std::fprintf(stderr, "Inkling2MetalBackend: compiling %s failed:\n%s\n",
+				     label.c_str(), desc);
 			return -EINVAL;
 		}
 		return 0;
+	}
+
+	int compile_embedded_source()
+	{
+		return compile_msl_source(
+			std::string(reinterpret_cast<const char *>(kEmbeddedMetalOpsSource),
+				    sizeof(kEmbeddedMetalOpsSource) - 1u),
+			"<embedded metal_ops.metal>");
 	}
 
 	int compile_pipelines()
@@ -1716,13 +1871,21 @@ private:
 		const char *env_path = std::getenv("CINDER_METAL_KERNELS_PATH");
 		if (env_path && env_path[0] != '\0') {
 			const std::string p(env_path);
-			if (!ends_with(p, ".metallib")) {
-				std::fprintf(stderr,
-					     "Inkling2MetalBackend: CINDER_METAL_KERNELS_PATH must name a "
-					     ".metallib (got '%s')\n", p.c_str());
-				return -EINVAL;
+			if (ends_with(p, ".metallib")) {
+				rc = load_metallib_file(p);
+			} else {
+				std::string src;
+				if (!read_file_to_string(p, src)) {
+					std::fprintf(stderr,
+						     "Inkling2MetalBackend: failed reading CINDER_METAL_KERNELS_PATH '%s'\n",
+						     p.c_str());
+					return -ENOENT;
+				}
+				std::string expanded;
+				rc = inline_local_metal_includes(src, p, expanded);
+				if (rc == 0)
+					rc = compile_msl_source(expanded, p);
 			}
-			rc = load_metallib_file(p);
 			if (rc != 0)
 				return rc;
 		} else {
@@ -4326,6 +4489,8 @@ private:
 	id<MTLLibrary>      metal4_library_ = nil;
 	id<MTLBuffer>       dummy_buf_ = nil;
 	std::string         device_name_;
+	uint64_t            recommended_working_set_bytes_ = 0u;
+	uint64_t            max_buffer_length_             = 0u;
 	std::string         metal4_status_;
 	MetalQuantRegistry  quant_reg_;
 	MatmulPath          matmul_path_ = MatmulPath::Auto;

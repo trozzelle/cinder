@@ -178,8 +178,16 @@ inline int try_parse_engine_flag(int argc, char **argv, int &i,
 	}
 	if (arg == "--hip-vram-budget-gb") {
 		const char *v = require_arg("--hip-vram-budget-gb");
-		if (!v || !parse_f32(v, opts.hip_vram_budget_gb) || opts.hip_vram_budget_gb <= 0.0f) {
-			std::fprintf(stderr, "Error: invalid --hip-vram-budget-gb\n");
+		if (!v || !parse_f32(v, opts.hip_vram_budget_gb) || opts.hip_vram_budget_gb < 0.0f) {
+			std::fprintf(stderr, "Error: invalid --hip-vram-budget-gb (must be >= 0; 0 = auto)\n");
+			return -1;
+		}
+		return 1;
+	}
+	if (arg == "--metal-vram-budget-gb") {
+		const char *v = require_arg("--metal-vram-budget-gb");
+		if (!v || !parse_f32(v, opts.metal_vram_budget_gb) || opts.metal_vram_budget_gb < 0.0f) {
+			std::fprintf(stderr, "Error: invalid --metal-vram-budget-gb (must be >= 0; 0 = auto)\n");
 			return -1;
 		}
 		return 1;

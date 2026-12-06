@@ -91,6 +91,7 @@ struct EngineOptions {
 	/* Layer-split options */
 	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
 	float     hip_vram_budget_gb = 0.0f;  /* HIP VRAM cap (GB) for auto layer/expert split and KV pool; 0 = auto (87.5% of reported VRAM, 28.0 if unreported) */
+	float     metal_vram_budget_gb = 0.0f; /* Metal working-set preflight cap (GB); 0 = auto from device recommendedMaxWorkingSetSize (0 if unreported = no check) */
 	GpuChoice first_gpu          = GpuChoice::Hip;
 	GpuChoice second_gpu         = GpuChoice::Metal;
 
@@ -274,6 +275,25 @@ using ScopeTokenCallback   = std::function<void(const scope::ScopeTokenEvent &ev
  * (GiB), or 28.0 when the runtime reports none (hip_total_vram_bytes == 0).
  */
 float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes);
+
+/*
+ * Metal working-set budget in bytes for the placement preflight: `requested_gb` (GB) when finite and > 0,
+ * otherwise 90% of the device's recommendedMaxWorkingSetSize (headroom for the OS, host allocations and DMA
+ * slabs), or 0 when the device reports none (no preflight clamp).
+ */
+uint64_t resolve_metal_budget_bytes(float requested_gb, uint64_t recommended_ws_bytes);
+
+/*
+ * Fails with -ENOMEM and an actionable message in `err` when a nonzero Metal budget is smaller than the Metal
+ * side's estimated weights + state + scratch; a zero budget (unknown) or an estimate within it returns 0.
+ * `mode`, `split_layer` and `expert_ratio` give the message the placement that produced the estimate.
+ */
+int check_metal_working_set_preflight(uint64_t estimated_metal_bytes,
+				      uint64_t metal_budget_bytes,
+				      ExecMode mode,
+				      uint32_t split_layer,
+				      float expert_ratio,
+				      std::string *err);
 
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,

@@ -565,7 +565,11 @@ public:
 
 		struct cinder_metal_device_info dinfo;
 		std::memset(&dinfo, 0, sizeof(dinfo));
-		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0 && dinfo.name[0] != '\0')
+		if (cinder_metal_get_device_info(mctx_, &dinfo) == 0) {
+			recommended_working_set_bytes_ = dinfo.recommended_max_working_set_bytes;
+			max_buffer_length_             = dinfo.max_buffer_length;
+		}
+		if (dinfo.name[0] != '\0')
 			device_name_ = dinfo.name;
 		else
 			device_name_ = "Apple Silicon Metal";
@@ -593,6 +597,8 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Metal; }
 	std::string device_name() const override { return device_name_; }
+	uint64_t recommended_working_set_bytes() const override { return recommended_working_set_bytes_; }
+	uint64_t max_buffer_length() const override { return max_buffer_length_; }
 
 	/*
 	 * Auto / Scalar / Wmma are always accepted. Mpp needs the Metal 4 companion library on an
@@ -8434,6 +8440,8 @@ private:
 	cinder_metal_ctx_t               *mctx_         = nullptr;
 	bool                              owns_mctx_    = false;
 	std::string                       device_name_;
+	uint64_t                          recommended_working_set_bytes_ = 0u;
+	uint64_t                          max_buffer_length_             = 0u;
 	const ModelStore                 *active_store_ = nullptr;
 	std::vector<uint8_t>              upload_scratch_;
 	std::vector<std::vector<uint8_t>> plane_scratch_;
