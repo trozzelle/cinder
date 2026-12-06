@@ -1,5 +1,7 @@
 #include "inkling2_synth.h"
 #include "json.h"
+#include "scope_lens.h"
+#include "scope_store.h"
 #include "scope_server.h"
 #include "server.h"
 
@@ -9,9 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <set>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -133,6 +139,9 @@ static void test_helpers()
 static void test_server_integration()
 {
 	const fs::path gguf_path = fs::temp_directory_path() / "cinder_test_scope_server.gguf";
+	const fs::path scope_dir = fs::temp_directory_path() / ("cinder_test_scope_dir_" + std::to_string(::getpid()));
+	std::error_code ec;
+	fs::remove_all(scope_dir, ec);
 	fs::remove(gguf_path);
 	write_ascii_llama_gguf(gguf_path.string());
 	ServerOptions sopts;
@@ -140,6 +149,7 @@ static void test_server_integration()
 	sopts.engine.mode       = ExecMode::SingleCpu;
 	sopts.port             = 0u;
 	sopts.model_alias      = "synth-scope";
+	sopts.scope_dir        = scope_dir.string();
 
 	CinderServer srv;
 	std::string  err;
@@ -268,6 +278,7 @@ static void test_server_integration()
 	}
 	srv.stop();
 	fs::remove(gguf_path);
+	fs::remove_all(scope_dir, ec);
 
 	/* 4. ScopeServer::attach_request_hooks -> start, prefill, token, end over SSE */
 	{
@@ -371,11 +382,827 @@ static void test_non_loopback_trace_and_not_ready()
 	ss.shutdown();
 }
 
+static int http_json_call(uint16_t           port,
+                          const std::string &method,
+                          const std::string &target,
+                          const std::string &body,
+                          JsonValue         &out_json)
+{
+	std::string raw = method + " " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+	if (!body.empty()) {
+		raw += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+	}
+	raw += "Connection: close\r\n\r\n" + body;
+	std::string resp = http_request(port, raw);
+	size_t      sp1  = resp.find(' ');
+	if (sp1 == std::string::npos)
+		return -1;
+	int    status   = std::atoi(resp.c_str() + sp1 + 1u);
+	size_t body_pos = resp.find("\r\n\r\n");
+	if (body_pos != std::string::npos) {
+		std::string b = resp.substr(body_pos + 4u);
+		if (!b.empty())
+			(void)json_parse(b, out_json);
+	}
+	return status;
+}
+
+static std::vector<uint8_t> b64_decode(const std::string &s)
+{
+	static const int kDec[256] = {
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+	    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+	    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+	    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+	    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+	    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+	std::vector<uint8_t> out;
+	uint32_t             val  = 0u;
+	int                  valb = -8;
+	for (unsigned char c : s) {
+		if (c == '=')
+			break;
+		int d = kDec[c];
+		if (d < 0)
+			continue;
+		val = (val << 6) | static_cast<uint32_t>(d);
+		valb += 6;
+		if (valb >= 0) {
+			out.push_back(static_cast<uint8_t>((val >> valb) & 0xFFu));
+			valb -= 8;
+		}
+	}
+	return out;
+}
+
+static std::string recv_sse_until(int fd, const std::string &needle, std::string &buf, int timeout_ms = 5000)
+{
+	char       tmp[4096];
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (std::chrono::steady_clock::now() < deadline) {
+		ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+		if (n > 0)
+			buf.append(tmp, static_cast<size_t>(n));
+		size_t pos = buf.find(needle);
+		if (pos != std::string::npos && buf.find("\n\n\r\n", pos) != std::string::npos)
+			break;
+		if (n <= 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	return buf;
+}
+
+static std::vector<JsonValue> parse_sse_events(const std::string &raw)
+{
+	std::vector<JsonValue> out;
+	size_t                 pos = 0u;
+	while ((pos = raw.find("data: ", pos)) != std::string::npos) {
+		pos += 6u;
+		size_t end = raw.find("\n\n", pos);
+		if (end == std::string::npos)
+			break;
+		JsonValue j;
+		if (json_parse(raw.substr(pos, end - pos), j) == 0 && j.is_object())
+			out.push_back(std::move(j));
+		pos = end + 2u;
+	}
+	return out;
+}
+
+static void write_synth_jlens_dir(const fs::path &dir,
+                                  uint32_t        n_layers,
+                                  uint32_t        d_model,
+                                  float           hit10,
+                                  bool            corrupt)
+{
+	std::error_code ec;
+	fs::create_directories(dir, ec);
+	const uint32_t                  dim = corrupt ? (d_model + 4u) : d_model;
+	std::map<std::string, ScopeTensor> tensors;
+	for (uint32_t l = 0u; l < n_layers; ++l) {
+		ScopeTensor w;
+		w.shape = {dim, dim};
+		w.data.assign(static_cast<size_t>(dim) * dim, 0.0f);
+		for (uint32_t i = 0u; i < dim; ++i)
+			w.data[static_cast<size_t>(i) * dim + i] = 1.0f;
+		tensors["J_" + std::to_string(l)] = std::move(w);
+	}
+	assert(write_scope_safetensors((dir / "jlens.safetensors").string(), tensors) == 0);
+	std::ofstream mf(dir / "meta.json");
+	mf << R"({"name":")" << dir.filename().string()
+	   << R"(","source":"cinder-test","hf_model":"synth/test","n_prompts":64,"hit10":)"
+	   << hit10 << R"(,"edit_band":[2,5]})";
+}
+
+static void write_ascii_ink2_moe_gguf(const std::string &path, uint32_t seed)
+{
+	using namespace ink2_synth;
+	Synth             s(seed);
+	GgufWriter        w;
+	const std::string a = "inkling2_loop.";
+	w.str("general.architecture", "inkling2_loop");
+	w.u32(a + "block_count", kLayers);
+	w.u32(a + "context_length", 4096u);
+	w.u32(a + "embedding_length", kD);
+	w.u32(a + "feed_forward_length", kFf);
+	w.u32_arr(a + "attention.head_count", std::vector<uint32_t>(kLayers, kH));
+	w.u32_arr(a + "attention.head_count_kv", std::vector<uint32_t>(kLayers, kHkv));
+	w.f32(a + "attention.layer_norm_rms_epsilon", 1e-6f);
+	w.u32(a + "expert_count", kExperts);
+	w.u32(a + "expert_used_count", kTopK);
+	w.u32(a + "attention.key_length", kHd);
+	w.u32(a + "attention.value_length", kHd);
+	w.u32(a + "attention.key_length_swa", kHd);
+	w.u32(a + "attention.value_length_swa", kHd);
+	w.u32(a + "loop.count", kPasses);
+	w.u32(a + "loop.start", kLoopStart);
+	w.u32(a + "loop.end", kLoopEnd);
+	w.u32(a + "loop.gate_rank", kRank);
+	w.boolean(a + "loop.varying", false);
+	w.u32(a + "vocab_size", kVocabPad);
+	w.u32(a + "vocab_size_unpadded", kVocab);
+	w.u32(a + "expert_feed_forward_length", kFf);
+	w.u32(a + "rope.dimension_count", 0u);
+	w.u32(a + "attention.sliding_window", kWindow);
+	std::vector<bool> pattern;
+	for (uint32_t l = 0u; l < kLayers; l++)
+		pattern.push_back(is_swa_layer(l));
+	w.bool_arr(a + "attention.sliding_window_pattern", pattern);
+	w.u32(a + "shortconv.l_cache", kConv);
+	w.f32(a + "expert_weights_scale", 8.0f);
+	w.f32(a + "activation.situ_beta", 4.0f);
+	w.f32(a + "activation.situ_linear_beta", 25.0f);
+	w.u32(a + "attn_res.block_size", kBlock);
+	w.f32(a + "final_logit_softcapping", kSoftcap);
+	w.u32(a + "attention.relative_length", kRel);
+	w.u32(a + "attention.relative_extent", kExtent);
+	w.f32(a + "attention.qk_clip", kQkClip);
+	w.f32(a + "attention.relative_clip", kRelClip);
+	w.u32(a + "attention.log_scale_floor", kLogFloor);
+	w.f32(a + "attention.log_scale_alpha", kAlpha);
+	w.str("tokenizer.ggml.model", "gpt2");
+	w.str("tokenizer.ggml.pre", "inkling2");
+	std::vector<std::string> vocab;
+	for (char c = 'a'; c <= 'z'; ++c)
+		vocab.emplace_back(1u, c);
+	for (char c = '0'; c <= '9'; ++c)
+		vocab.emplace_back(1u, c);
+	vocab.push_back("\xC4\xA0");
+	vocab.push_back("\xC4\x8A");
+	vocab.push_back(":");
+	vocab.push_back("<|eos|>");
+	assert(vocab.size() == kVocab);
+	w.str_arr("tokenizer.ggml.tokens", vocab);
+	w.u32("tokenizer.ggml.eos_token_id", kVocab - 1u);
+
+	const uint32_t qd = kH * kHd, kvd = kHkv * kHd;
+	w.tensor("token_embd.weight", {kD, kVocabPad}, kTypeQ8_0, s.q8_0(kD * kVocabPad, 0.01f));
+	w.tensor("token_embd_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+	w.tensor("output.weight", {kD, kVocabPad}, kTypeQ8_0, s.q8_0(kD * kVocabPad, 0.004f));
+	w.tensor("output_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+	w.tensor("output_res_query.weight", {kD}, kTypeF32, s.f32(kD, 0.5f));
+	for (uint32_t l = 0u; l < kLayers; l++) {
+		const std::string b   = "blk." + std::to_string(l) + ".";
+		const bool        swa = is_swa_layer(l);
+		const uint32_t    ext = swa ? kWindow : kExtent;
+		w.tensor(b + "attn_q.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		w.tensor(b + "attn_k.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
+		w.tensor(b + "attn_v.weight", {kD, kvd}, kTypeQ8_0, s.q8_0(kD * kvd, 0.003f));
+		w.tensor(b + "attn_output.weight", {qd, kD}, kTypeQ8_0, s.q8_0(qd * kD, 0.003f));
+		w.tensor(b + "attn_gate.weight", {kD, qd}, kTypeQ8_0, s.q8_0(kD * qd, 0.003f));
+		w.tensor(b + "attn_rel.weight", {kD, kH * kRel}, kTypeQ8_0, s.q8_0(kD * kH * kRel, 0.003f));
+		w.tensor(b + "attn_sink_proj.weight", {kD, kH}, kTypeBf16, s.bf16(kD * kH, 0.2f));
+		w.tensor(b + "attn_q_clip.weight", {kHd, kH}, kTypeF32, s.f32(kHd * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_rel_clip.weight", {kRel, kH}, kTypeF32, s.f32(kRel * kH, 0.3f, 1.0f));
+		w.tensor(b + "attn_rel_bias.weight", {kRel, ext}, kTypeF32, s.f32(kRel * ext, 0.8f));
+		w.tensor(b + "attn_k_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));
+		w.tensor(b + "attn_v_conv.weight", {kConv, kvd}, kTypeF32, s.f32(kConv * kvd, 0.5f));
+		w.tensor(b + "attn_post_conv.weight", {kConv, kD}, kTypeF32, s.f32(kConv * kD, 0.5f));
+		w.tensor(b + "ffn_post_conv.weight", {kConv, kD}, kTypeF32, s.f32(kConv * kD, 0.5f));
+		if (swa) {
+			w.tensor(b + "attn_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+		} else {
+			w.tensor(b + "attn_q_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_k_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_v_inp_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+			w.tensor(b + "attn_k_conv_proj.weight", {kD, kConv * kHkv}, kTypeBf16, s.bf16(kD * kConv * kHkv, 0.1f));
+			w.tensor(b + "attn_v_conv_proj.weight", {kD, kConv * kHkv}, kTypeBf16, s.bf16(kD * kConv * kHkv, 0.1f));
+		}
+		if (l > 0u) {
+			const uint32_t nq = swa ? 1u : 3u;
+			w.tensor(b + "attn_res_query.weight", {kD, nq}, kTypeF32, s.f32(kD * nq, 0.5f));
+		}
+		w.tensor(b + "ffn_res_query.weight", {kD}, kTypeF32, s.f32(kD, 0.5f));
+		w.tensor(b + "ffn_norm.weight", {kD}, kTypeF32, s.f32(kD, 0.1f, 1.0f));
+		w.tensor(b + "ffn_gate_inp.weight", {kD, kExperts}, kTypeF32, s.f32(kD * kExperts, 0.3f));
+		w.tensor(b + "exp_probs_b.bias", {kExperts}, kTypeF32, s.f32(kExperts, 0.2f));
+		if (l < 4u) {
+			w.tensor(b + "ffn_gate_up_exps.weight", {kD, 2u * kFf, kExperts}, kTypeNvfp4,
+			         s.nvfp4(static_cast<size_t>(kD) * 2u * kFf * kExperts));
+			w.tensor(b + "ffn_down_exps.weight", {kFf, kD, kExperts}, kTypeNvfp4,
+			         s.nvfp4(static_cast<size_t>(kFf) * kD * kExperts));
+			w.tensor(b + "ffn_gate_up_exps.scale", {kExperts}, kTypeF32, s.f32(kExperts, 0.3f, 1.0f));
+			w.tensor(b + "ffn_down_exps.scale", {kExperts}, kTypeF32, s.f32(kExperts, 0.3f, 1.0f));
+		} else {
+			w.tensor(b + "ffn_gate_up_exps.weight", {kD, 2u * kFf, kExperts}, kTypeQ8_0,
+			         s.q8_0(static_cast<size_t>(kD) * 2u * kFf * kExperts, 0.002f));
+			w.tensor(b + "ffn_down_exps.weight", {kFf, kD, kExperts}, kTypeQ8_0,
+			         s.q8_0(static_cast<size_t>(kFf) * kD * kExperts, 0.002f));
+		}
+		if (l >= kLoopStart && l < kLoopEnd) {
+			w.tensor(b + "loop_msg_query.weight", {kD, 4u}, kTypeF32, s.f32(kD * 4u, 0.5f));
+			for (const char *c : {"q", "k", "v", "ffn"}) {
+				const std::string cb = b + "loop_" + c + "_ctrl_";
+				w.tensor(cb + "down.weight", {2u * kD, kRank}, kTypeF32, s.f32(2u * kD * kRank, 0.2f));
+				w.tensor(cb + "gain.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
+				w.tensor(cb + "forget.weight", {kRank, kD}, kTypeF32, s.f32(kRank * kD, 0.3f));
+			}
+		}
+	}
+	assert(w.write(path));
+}
+
+static void test_wave2_dense_and_moe()
+{
+	const std::string pid_s = std::to_string(::getpid());
+	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w2_" + pid_s);
+	std::error_code   ec;
+	fs::remove_all(root, ec);
+	fs::create_directories(root, ec);
+
+	/* ---- Part A: Dense Llama (writes/lens/capped/dense routing/405) ---- */
+	{
+		const fs::path dense_gguf = root / "dense.gguf";
+		const fs::path dense_dir  = root / "store_dense";
+		write_ascii_llama_gguf(dense_gguf.string());
+
+		ServerOptions opts;
+		opts.engine.model_path = dense_gguf.string();
+		opts.engine.mode       = ExecMode::SingleCpu;
+		opts.port              = 0u;
+		opts.model_alias       = "synth-dense";
+		opts.scope_dir         = dense_dir.string();
+
+		CinderServer srv;
+		std::string  err;
+		assert(srv.start(opts, &err) == 0);
+		assert(srv.wait_ready(15000u, &err) == 0);
+		srv.scope_server()->set_trace_cap_tokens(2u);
+		const uint16_t port = srv.bound_port();
+
+		/* 405 on wrong HTTP method */
+		{
+			JsonValue j;
+			int       st = http_json_call(port, "POST", "/scope/api/status", "{}", j);
+			assert(st == 405);
+			assert(j["detail"].as_string() == "method not allowed");
+		}
+
+		/* Dense experts/grid returns null geometry, negative layer -> 400 */
+		{
+			JsonValue j;
+			assert(http_json_call(port, "GET", "/scope/api/experts/grid?layer=0", "", j) == 200);
+			assert(j["cols"].as_int() == 32);
+			assert(j["rows"].is_null());
+			assert(j["pos"].is_null());
+			assert(j["num_experts"].is_null());
+			assert(j["n_layers"].is_null());
+
+			JsonValue jbad;
+			assert(http_json_call(port, "GET", "/scope/api/experts/grid?layer=-1", "", jbad) == 400);
+		}
+
+		/* Wave 3/4 routes still return 501 */
+		{
+			JsonValue j501;
+			assert(http_json_call(port, "GET", "/scope/api/concepts", "", j501) == 501);
+			assert(j501["detail"].as_string() == "not available in this build");
+			assert(http_json_call(port, "GET", "/scope/api/steering", "", j501) == 501);
+			assert(http_json_call(port, "GET", "/scope/api/traces/some-id", "", j501) == 501);
+		}
+
+		/* SSE with lens=1&writes=1 + cap exceeded */
+		int         sse_fd  = connect_loopback(port);
+		const char *sse_req = "GET /scope/api/live?client=cdense&lens=1&writes=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		assert(::send(sse_fd, sse_req, std::strlen(sse_req), 0) > 0);
+		std::string sse_buf;
+		for (int i = 0; i < 100; ++i) {
+			char    tmp[1024];
+			ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+			if (n > 0) {
+				sse_buf.append(tmp, static_cast<size_t>(n));
+				if (sse_buf.find("\r\n\r\n") != std::string::npos)
+					break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		assert(sse_buf.find("200 OK") != std::string::npos);
+
+		const std::string chat_body =
+		    R"({"model":"synth-dense","messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0})";
+		const std::string chat_req =
+		    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+		    "Content-Type: application/json\r\nX-Scope-Trace: on\r\nX-Scope-Trace-Client: cdense\r\n"
+		    "Content-Length: " +
+		    std::to_string(chat_body.size()) + "\r\nConnection: close\r\n\r\n" + chat_body;
+		std::string chat_resp = http_request(port, chat_req);
+		assert(chat_resp.find("200 OK") != std::string::npos);
+
+		recv_sse_until(sse_fd, "\"type\":\"end\"", sse_buf);
+		auto evs = parse_sse_events(sse_buf);
+		bool saw_token = false, saw_capped = false;
+		std::string trace_id;
+		for (auto &ev : evs) {
+			const std::string ty = ev["type"].as_string();
+			if (ty == "token") {
+				saw_token = true;
+				assert(ev["writes"].is_array() && !ev["writes"].as_array().empty());
+				assert(ev["shares"].is_array() && !ev["shares"].as_array().empty());
+				assert(ev["lens"].is_array() && !ev["lens"].as_array().empty());
+				assert(ev["lens10"].is_object());
+				assert(ev["lens_by"].as_string() == "logit");
+			} else if (ty == "capped") {
+				saw_capped = true;
+				assert(ev["tokens"].as_int() == 2);
+			} else if (ty == "end") {
+				trace_id = ev["trace_id"].as_string();
+			}
+		}
+		assert(saw_token && saw_capped && !trace_id.empty());
+		::close(sse_fd);
+
+		/* Dense model with no J-lenses: GET /scope/api/lens returns empty candidates (no bogus logit entry) */
+		{
+			JsonValue lj_dense;
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj_dense) == 200);
+			assert(lj_dense["installed"].as_bool() == false);
+			assert(lj_dense["candidates"].is_array() && lj_dense["candidates"].as_array().empty());
+		}
+
+		/* Dock-closed subscriber (no ?lens=1) still receives top-1 lens & records step timing */
+		{
+			int         min_fd  = connect_loopback(port);
+			const char *min_req = "GET /scope/api/live?client=cmin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+			assert(::send(min_fd, min_req, std::strlen(min_req), 0) > 0);
+			std::string min_buf;
+			for (int i = 0; i < 100; ++i) {
+				char    tmp[1024];
+				ssize_t n = ::recv(min_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+				if (n > 0) {
+					min_buf.append(tmp, static_cast<size_t>(n));
+					if (min_buf.find("\r\n\r\n") != std::string::npos)
+						break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			const std::string cbody = R"({"model":"synth-dense","max_tokens":3,"temperature":0,"messages":[{"role":"user","content":"ab"}]})";
+			std::string creq = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+			                   "Content-Type: application/json\r\nX-Scope-Trace: on\r\n"
+			                   "X-Scope-Trace-Client: cmin\r\nContent-Length: " +
+			                   std::to_string(cbody.size()) + "\r\nConnection: close\r\n\r\n" + cbody;
+			std::string cresp = http_request(port, creq);
+			assert(cresp.find("HTTP/1.1 200 OK") == 0u);
+			std::string raw_min = recv_sse_until(min_fd, "\"type\":\"end\"", min_buf, 5000);
+			auto        mevs    = parse_sse_events(raw_min);
+			bool        saw_top1_without_lens10 = false;
+			for (auto &ev : mevs) {
+				if (ev["type"].as_string() == "token") {
+					assert(ev.find("lens") != nullptr && ev["lens"].is_array());
+					assert(ev.find("lens_by") != nullptr && ev["lens_by"].as_string() == "logit");
+					assert(ev.find("lens10") == nullptr);
+					saw_top1_without_lens10 = true;
+				}
+			}
+			assert(saw_top1_without_lens10);
+			::close(min_fd);
+		}
+
+		/* Dense trace routing -> empty payload, missing trace -> 404 */
+		{
+			JsonValue rj;
+			assert(http_json_call(port, "GET", "/scope/api/traces/" + trace_id + "/routing", "", rj) == 200);
+			assert(rj["n"].as_int() == 0 && rj["L"].as_int() == 0 && rj["ids"].as_string().empty());
+
+			JsonValue r404;
+			assert(http_json_call(port, "GET", "/scope/api/traces/no-such-trace/routing", "", r404) == 404);
+		}
+
+		srv.stop();
+	}
+
+	/* ---- Part B: MoE Inkling-2 (J-lens hot-switch, layers, routing slabs, experts, model/link) ---- */
+	{
+		const fs::path moe_gguf = root / "moe.gguf";
+		const fs::path moe_dir  = root / "store_moe";
+		write_ascii_ink2_moe_gguf(moe_gguf.string(), 77u);
+		const uint32_t kDepth = 10u; /* ink2_synth: 6 layers, loop [2,4) x 3 passes -> 10 visits */
+		const uint32_t kDim   = ink2_synth::kD;
+
+		/* Pre-seed synthetic J-lenses (valid + corrupt) & link candidates in ScopeStore */
+		{
+			ScopeStore seed;
+			assert(seed.open(moe_dir.string()) == 0);
+			ScopeModelRecord alt;
+			alt.model_id      = "moe-alt";
+			alt.checkpoint_id = "ckpt-alt";
+			alt.n_layers      = kDepth;
+			alt.d_model       = kDim;
+			alt.n_experts     = ink2_synth::kExperts;
+			alt.top_k         = ink2_synth::kTopK;
+			assert(seed.upsert_model(alt) == 0);
+
+			/* Same-shape model with zero data (must be excluded from link candidates). */
+			ScopeModelRecord empty_alt = alt;
+			empty_alt.model_id         = "moe-empty";
+			empty_alt.checkpoint_id    = "ckpt-empty";
+			assert(seed.upsert_model(empty_alt) == 0);
+
+			/* Clean same-shape unlinked model to test successful link + auto-activation. */
+			ScopeModelRecord fresh_alt = alt;
+			fresh_alt.model_id         = "moe-fresh";
+			fresh_alt.checkpoint_id    = "ckpt-fresh";
+			assert(seed.upsert_model(fresh_alt) == 0);
+
+			ScopeModelRecord mis = alt;
+			mis.model_id         = "llama-mismatch";
+			mis.checkpoint_id    = "ckpt-mismatch";
+			mis.n_layers         = 32u;
+			mis.d_model          = 4096u;
+			assert(seed.upsert_model(mis) == 0);
+
+			/* Seed a valid J-lens on ckpt-alt and a trace tally on moe-alt to test non-served decode guard. */
+			write_synth_jlens_dir(moe_dir / "checkpoints" / "ckpt-alt" / "lenses" / "jlens-alt",
+			                      kDepth, kDim, 0.91f, false);
+			ScopeTraceWrite alt_tw;
+			alt_tw.trace_id      = "alt-trace-1";
+			alt_tw.rid           = "alt-rid-1";
+			alt_tw.model_id      = "moe-alt";
+			alt_tw.checkpoint_id = "ckpt-alt";
+			alt_tw.prompt_tokens = {1};
+			alt_tw.reply_tokens.assign(20u, 7);
+			alt_tw.n_moe_layers = kDepth;
+			alt_tw.expert_k     = ink2_synth::kTopK;
+			alt_tw.routing_ids.assign(20u * kDepth * ink2_synth::kTopK, 0u);
+			alt_tw.routing_shares.assign(20u * kDepth * ink2_synth::kTopK, 200u);
+			assert(seed.write_trace_sync(alt_tw) == 0);
+
+			const fs::path lenses_root = moe_dir / "checkpoints" / "synth-moe" / "lenses";
+			write_synth_jlens_dir(lenses_root / "jlens-v1", kDepth, kDim, 0.88f, false);
+			write_synth_jlens_dir(lenses_root / "bad-jlens", kDepth, kDim, 0.10f, true);
+			seed.close();
+		}
+
+		ServerOptions opts;
+		opts.engine.model_path = moe_gguf.string();
+		opts.engine.mode       = ExecMode::SingleCpu;
+		opts.port              = 0u;
+		opts.model_alias       = "synth-moe";
+		opts.scope_dir         = moe_dir.string();
+
+		CinderServer srv;
+		std::string  err;
+		assert(srv.start(opts, &err) == 0);
+		assert(srv.wait_ready(15000u, &err) == 0);
+		uint16_t port = srv.bound_port();
+
+		/* 1. GET /scope/api/lens & /scope/api/lens/layers */
+		{
+			JsonValue lj;
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj) == 200);
+			assert(lj["model"].as_string() == "synth-moe");
+			assert(lj["installed"].as_bool() == false);
+			assert(lj["candidates"].is_array() && lj["candidates"].as_array().size() == 2u);
+
+			JsonValue step_bad;
+			assert(http_json_call(port, "POST", "/scope/api/lens/layers", R"({"step":99})", step_bad) == 400);
+			JsonValue step_ok;
+			assert(http_json_call(port, "POST", "/scope/api/lens/layers", R"({"step":1})", step_ok) == 200);
+			assert(step_ok["at"].as_int() == 1);
+			assert(step_ok["steps"].is_array() && step_ok["steps"].as_array().size() == 3u);
+		}
+
+		/* 2. POST /scope/api/lens/use: 404 unknown, 400 corrupt, 200 valid hot-switch */
+		{
+			JsonValue u404;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"nope"})", u404) == 404);
+			JsonValue u400;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"bad-jlens"})", u400) == 400);
+			JsonValue u200;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-v1"})", u200) == 200);
+			assert(u200["lens"].as_string() == "jlens-v1");
+			assert(u200["was"].as_string() == "logit");
+			assert(u200["live"].is_string() && u200["live"].as_string() == "jlens-v1");
+
+			JsonValue uauto;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens"})", uauto) == 200);
+			assert(uauto["lens"].as_string() == "jlens-v1");
+			assert(uauto["was"].as_string() == "jlens-v1");
+			assert(uauto["live"].is_string() && uauto["live"].as_string() == "jlens-v1");
+
+			/* Non-served model returns live: null */
+			JsonValue unon;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use",
+			                      R"({"model":"moe-alt","name":"jlens-alt"})", unon) == 200);
+			assert(unon["lens"].as_string() == "jlens-alt");
+			assert(unon["live"].is_null());
+			JsonValue lj2;
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj2) == 200);
+			assert(lj2["installed"].as_bool() == true);
+			assert(lj2["layers"].as_int() == static_cast<int64_t>(kDepth));
+
+			JsonValue lyr;
+			assert(http_json_call(port, "GET", "/scope/api/lens/layers", "", lyr) == 200);
+			assert(lyr["edit_band"].is_array() && lyr["edit_band"].as_array().size() == 2u);
+			assert(lyr["edit_band"].as_array()[0].as_int() == 2);
+			assert(lyr["edit_band"].as_array()[1].as_int() == 5);
+		}
+
+		/* 3. Live MoE SSE + persist >= 18 tokens so spectral 2D grid computes */
+		std::string last_trace_id;
+		{
+			int         sse_fd  = connect_loopback(port);
+			const char *sse_req = "GET /scope/api/live?client=cmoe&experts=1&lens=1&writes=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+			assert(::send(sse_fd, sse_req, std::strlen(sse_req), 0) > 0);
+			std::string sse_buf;
+			for (int i = 0; i < 100; ++i) {
+				char    tmp[1024];
+				ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+				if (n > 0) {
+					sse_buf.append(tmp, static_cast<size_t>(n));
+					if (sse_buf.find("\r\n\r\n") != std::string::npos)
+						break;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+
+			bool verified_jlens_sse = false;
+			for (int round = 0; round < 5; ++round) {
+				const size_t      prev_sz = sse_buf.size();
+				const std::string body =
+				    R"({"model":"synth-moe","prompt":"hello","max_tokens":8,"temperature":0})";
+				const std::string req =
+				    "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+				    "Content-Type: application/json\r\nX-Scope-Trace: on\r\nX-Scope-Trace-Client: cmoe\r\n"
+				    "Content-Length: " +
+				    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+				std::string resp = http_request(port, req);
+				if (resp.find("200 OK") == std::string::npos) {
+					std::fprintf(stderr, "unexpected completions resp:\n%s\n", resp.c_str());
+					assert(false);
+				}
+
+				std::string slice;
+				{
+					char       tmp[4096];
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (std::chrono::steady_clock::now() < deadline) {
+						ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+						if (n > 0)
+							sse_buf.append(tmp, static_cast<size_t>(n));
+						size_t ep = sse_buf.find("\"type\":\"end\"", prev_sz);
+						if (ep != std::string::npos && sse_buf.find("\n\n\r\n", ep) != std::string::npos)
+							break;
+						if (n <= 0)
+							std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
+					slice = sse_buf.substr(prev_sz);
+				}
+				auto evs = parse_sse_events(slice);
+				for (auto &ev : evs) {
+					if (ev["type"].as_string() == "token") {
+						assert(ev["lens_by"].as_string() == "jlens");
+						assert(ev["lens10_logit"].is_object());
+						assert(ev["experts"].is_array() &&
+						       ev["experts"].as_array().size() == kDepth * ink2_synth::kTopK);
+						assert(ev["expert_w"].is_array() &&
+						       ev["expert_w"].as_array().size() == kDepth * ink2_synth::kTopK);
+						assert(ev["expert_k"].as_int() == ink2_synth::kTopK);
+						verified_jlens_sse = true;
+					} else if (ev["type"].as_string() == "end") {
+						last_trace_id = ev["trace_id"].as_string();
+					}
+				}
+			}
+			assert(verified_jlens_sse && !last_trace_id.empty());
+
+			/* Verify step 1 rolling tps/replies */
+			JsonValue lyr;
+			assert(http_json_call(port, "GET", "/scope/api/lens/layers", "", lyr) == 200);
+			auto &st1 = lyr["steps"].as_array()[1];
+			assert(st1["replies"].as_int() >= 3);
+			assert(st1["tps"].is_number() && st1["tps"].as_double() > 0.0);
+
+			/* Switch to LENS_OFF (-1) and logit, verify lens omitted from SSE */
+			JsonValue off_j;
+			assert(http_json_call(port, "POST", "/scope/api/lens/layers", R"({"step":-1})", off_j) == 200);
+			assert(off_j["at"].as_int() == -1);
+			JsonValue lg_j;
+			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"logit"})", lg_j) == 200);
+			assert(lg_j["lens"].as_string() == "logit");
+
+			const size_t      prev_sz = sse_buf.size();
+			const std::string body = R"({"model":"synth-moe","prompt":"world","max_tokens":2,"temperature":0})";
+			const std::string req =
+			    "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+			    "Content-Type: application/json\r\nX-Scope-Trace: on\r\nX-Scope-Trace-Client: cmoe\r\n"
+			    "Content-Length: " +
+			    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+			assert(http_request(port, req).find("200 OK") != std::string::npos);
+			{
+				char       tmp[4096];
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (std::chrono::steady_clock::now() < deadline) {
+					ssize_t n = ::recv(sse_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+					if (n > 0)
+						sse_buf.append(tmp, static_cast<size_t>(n));
+					size_t ep = sse_buf.find("\"type\":\"end\"", prev_sz);
+					if (ep != std::string::npos && sse_buf.find("\n\n\r\n", ep) != std::string::npos)
+						break;
+					if (n <= 0)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+			}
+			auto evs_off = parse_sse_events(sse_buf.substr(prev_sz));
+			for (auto &ev : evs_off) {
+				if (ev["type"].as_string() == "token")
+					assert(ev.find("lens") == nullptr);
+			}
+			::close(sse_fd);
+		}
+
+		/* 4. GET /scope/api/traces/:id/routing?last=4 */
+		{
+			JsonValue rj;
+			assert(http_json_call(port, "GET", "/scope/api/traces/" + last_trace_id + "/routing?last=4", "", rj) == 200);
+			/* Also verify URL-decoded trace ID (%2D -> '-') */
+			std::string enc_id = last_trace_id;
+			if (size_t dash = enc_id.find('-'); dash != std::string::npos)
+				enc_id.replace(dash, 1u, "%2D");
+			JsonValue rj_enc;
+			assert(http_json_call(port, "GET", "/scope/api/traces/" + enc_id + "/routing?last=4", "", rj_enc) == 200);
+			assert(rj_enc["ids"].as_string() == rj["ids"].as_string());
+			assert(rj["n"].as_int() == 4);
+			assert(rj["L"].as_int() == static_cast<int64_t>(kDepth));
+			assert(rj["k"].as_int() == static_cast<int64_t>(ink2_synth::kTopK));
+			auto ids_raw = b64_decode(rj["ids"].as_string());
+			auto w_raw   = b64_decode(rj["w"].as_string());
+			const size_t expected_entries = 4u * kDepth * ink2_synth::kTopK;
+			assert(ids_raw.size() == expected_entries * 2u);
+			assert(w_raw.size() == expected_entries);
+			uint16_t first_expert = static_cast<uint16_t>(ids_raw[0]) |
+			                        static_cast<uint16_t>(static_cast<uint16_t>(ids_raw[1]) << 8);
+			assert(first_expert < ink2_synth::kExperts);
+
+			/* 5. Experts grid, specialists, expert detail (global & session) */
+			JsonValue gj;
+			assert(http_json_call(port, "GET", "/scope/api/experts/grid?layer=0", "", gj) == 200);
+			assert(gj["num_experts"].as_int() == static_cast<int64_t>(ink2_synth::kExperts));
+			assert(gj["n_layers"].as_int() == static_cast<int64_t>(kDepth));
+			if (!gj["pos"].is_array() || gj["pos"].as_array().size() != ink2_synth::kExperts) {
+				std::fprintf(stderr, "unexpected grid resp: %s\n", json_stringify(gj).c_str());
+				assert(false);
+			}
+
+			JsonValue sp_all;
+			assert(http_json_call(port, "GET", "/scope/api/experts/specialists?layer=0", "", sp_all) == 200);
+			assert(sp_all["against"].as_string() == "tally");
+			assert(sp_all["experts"].is_array() && !sp_all["experts"].as_array().empty());
+
+			JsonValue sp_sess;
+			assert(http_json_call(port, "GET", "/scope/api/experts/specialists?layer=0&client=cmoe", "", sp_sess) == 200);
+			assert(sp_sess["against"].as_string() == "session");
+
+			const int active_e = static_cast<int>(sp_all["experts"].as_array()[0]["e"].as_int());
+			JsonValue ed;
+			assert(http_json_call(port, "GET", "/scope/api/experts/expert?layer=0&e=" + std::to_string(active_e), "", ed) == 200);
+			assert(ed["e"].as_int() == active_e);
+			assert(ed["tokens"].as_int() >= 18);
+			assert(ed["against"].as_string() == "tally");
+			assert(ed["n"].as_int() > 0);
+			assert(ed["share"].as_double() > 0.0);
+			assert(ed["top"].is_array() && !ed["top"].as_array().empty());
+			assert(ed["top"].as_array()[0].is_array() && ed["top"].as_array()[0].as_array().size() == 3u);
+			assert(ed["overlaps"].is_array());
+		}
+
+		/* 6. Non-served ?model= experts query must NOT decode with served model's tokenizer */
+		{
+			JsonValue alt_ed;
+			assert(http_json_call(port, "GET", "/scope/api/experts/expert?layer=0&e=0&model=moe-alt", "", alt_ed) == 200);
+			assert(alt_ed["top"].is_array() && !alt_ed["top"].as_array().empty());
+			assert(alt_ed["top"].as_array()[0].as_array()[0].as_string() == "#7");
+		}
+
+		/* 7. Model linking: boolean own, zero-data exclusion, 409 on own-data, link + auto-activate J-lens, persistence */
+		{
+			JsonValue gl;
+			assert(http_json_call(port, "GET", "/scope/api/model/link", "", gl) == 200);
+			assert(gl["linked"].as_bool() == false);
+			assert(gl["own"].is_bool() && gl["own"].as_bool() == true);
+			assert(gl["shape"]["n_layers"].as_int() == static_cast<int64_t>(kDepth));
+			assert(gl["shape"]["width"].as_int() == static_cast<int64_t>(kDim));
+			/* Only moe-alt has data; moe-empty and moe-fresh have 0 data and must be excluded. */
+			assert(gl["candidates"].is_array() && gl["candidates"].as_array().size() == 1u);
+			assert(gl["candidates"].as_array()[0]["name"].as_string() == "moe-alt");
+			assert(gl["candidates"].as_array()[0]["lenses"].as_int() == 1);
+
+			/* Linking a model that already has own data returns 409 Conflict. */
+			JsonValue own_conflict;
+			assert(http_json_call(port, "POST", "/scope/api/model/link", R"({"checkpoint":"moe-alt"})", own_conflict) == 409);
+
+			JsonValue bad_shape;
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"llama-mismatch"})", bad_shape) == 400);
+			JsonValue missing;
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"no-ckpt"})", missing) == 404);
+
+			JsonValue gl_fresh;
+			assert(http_json_call(port, "GET", "/scope/api/model/link?model=moe-fresh", "", gl_fresh) == 200);
+			assert(gl_fresh["own"].is_bool() && gl_fresh["own"].as_bool() == false);
+			assert(gl_fresh["candidates"].is_array() && gl_fresh["candidates"].as_array().size() == 2u);
+
+			JsonValue ok;
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"moe-alt"})", ok) == 200);
+			assert(ok["checkpoint"].as_string() == "ckpt-alt");
+			assert(ok["lenses"].as_int() == 1);
+			assert(ok.find("note") == nullptr);
+
+			JsonValue conflict;
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":"moe-alt"})", conflict) == 409);
+
+			JsonValue unlinked;
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"model":"moe-fresh","checkpoint":""})", unlinked) == 200);
+
+			/* Switch to step 2 + jlens-v1 before stop to verify persistence on restart */
+			JsonValue s2, jv1;
+			assert(http_json_call(port, "POST", "/scope/api/lens/layers", R"({"step":2})", s2) == 200);
+			assert(http_json_call(port, "POST", "/scope/api/lens/use", R"({"name":"jlens-v1"})", jv1) == 200);
+		}
+		srv.stop();
+
+		/* Restart on same scope_dir and verify persisted step & active J-lens restored */
+		CinderServer srv2;
+		assert(srv2.start(opts, &err) == 0);
+		assert(srv2.wait_ready(15000u, &err) == 0);
+		port = srv2.bound_port();
+		{
+			JsonValue lyr, lj;
+			assert(http_json_call(port, "GET", "/scope/api/lens/layers", "", lyr) == 200);
+			assert(lyr["at"].as_int() == 2);
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj) == 200);
+			assert(lj["installed"].as_bool() == true);
+		}
+		srv2.stop();
+
+		/* Serve clean alias moe-fresh (no own lenses), link to moe-alt, verify J-lens auto-activates live */
+		ServerOptions opts3 = opts;
+		opts3.model_alias   = "moe-fresh";
+		CinderServer srv3;
+		assert(srv3.start(opts3, &err) == 0);
+		assert(srv3.wait_ready(15000u, &err) == 0);
+		port = srv3.bound_port();
+		{
+			JsonValue lj_pre, link_ok, lj_post;
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj_pre) == 200);
+			assert(lj_pre["installed"].as_bool() == false);
+			assert(lj_pre["candidates"].is_array() && lj_pre["candidates"].as_array().empty());
+
+			assert(http_json_call(port, "POST", "/scope/api/model/link",
+			                      R"({"checkpoint":"moe-alt"})", link_ok) == 200);
+			assert(link_ok["checkpoint"].as_string() == "ckpt-alt");
+			assert(link_ok["lenses"].as_int() == 1);
+			assert(link_ok.find("note") == nullptr);
+
+			assert(http_json_call(port, "GET", "/scope/api/lens", "", lj_post) == 200);
+			assert(lj_post["installed"].as_bool() == true);
+			assert(lj_post["layers"].as_int() == static_cast<int64_t>(kDepth));
+		}
+		srv3.stop();
+	}
+
+	fs::remove_all(root, ec);
+}
+
 int main()
 {
 	test_helpers();
 	test_server_integration();
 	test_non_loopback_trace_and_not_ready();
+	test_wave2_dense_and_moe();
 	std::printf("test_scope_server: PASS\n");
 	return 0;
 }

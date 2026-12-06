@@ -9,6 +9,7 @@
 #include "cli/cinder_service.h"
 #include "cli/cinder_daemon_check.h"
 #include "json.h"
+#include "scope_store.h"
 
 #include <algorithm>
 #include <cctype>
@@ -61,6 +62,42 @@ bool parse_port_str(const std::string &s, uint16_t &out_port)
 	return true;
 }
 
+bool parse_u32(const std::string &s, uint32_t &out_val)
+{
+	if (s.empty())
+		return false;
+	uint64_t v = 0u;
+	for (char c : s) {
+		if (!std::isdigit(static_cast<unsigned char>(c)))
+			return false;
+		v = v * 10u + static_cast<uint64_t>(c - '0');
+		if (v > 0xffffffffu)
+			return false;
+	}
+	out_val = static_cast<uint32_t>(v);
+	return true;
+}
+
+std::string url_encode(const std::string &s)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	std::string out;
+	out.reserve(s.size());
+	for (unsigned char c : s) {
+		if ((c >= 'A' && c <= 'Z') ||
+		    (c >= 'a' && c <= 'z') ||
+		    (c >= '0' && c <= '9') ||
+		    c == '-' || c == '_' || c == '.' || c == '~') {
+			out.push_back(static_cast<char>(c));
+		} else {
+			out.push_back('%');
+			out.push_back(hex[(c >> 4u) & 0xfu]);
+			out.push_back(hex[c & 0xfu]);
+		}
+	}
+	return out;
+}
+
 void print_scope_usage()
 {
 	std::printf(
@@ -70,7 +107,15 @@ void print_scope_usage()
 		"  status [--url URL] [--json]\n"
 		"      Inspect local cached models and live Cinder server status\n"
 		"  switch <MODEL> [--url URL] [--mode MODE] [--ctx N] [--timeout SECS]\n"
-		"      Switch the served model and wait for /health 200 OK\n");
+		"      Switch the served model and wait for /health 200 OK\n"
+		"  traces [list [--model M] [--limit N] [--json] | show <id> [--json] | rm <id>]\n"
+		"      List, inspect, or delete persisted Scope traces\n"
+		"  experts <specialists --layer L [--model M] [--client C] [--url URL] [--json] |\n"
+		"           expert <L> <E> [--model M] [--client C] [--url URL] [--json] |\n"
+		"           grid <L> [--model M] [--url URL] [--json]>\n"
+		"      Query live MoE expert specialists, detail, or 2D spectral grid\n"
+		"  import <metalscope_dir> --model <MODEL> [--layers L] [--d-model D] [--json]\n"
+		"      Import read-only ~/.metalscope/ J-lenses and concepts into ScopeStore\n");
 }
 
 std::string scope_state_dir()
@@ -385,6 +430,248 @@ int parse_scope_cli_args(const std::vector<std::string> &args,
 		if (!out.sw.help && out.sw.model.empty()) {
 			err = "`cinder scope switch` requires <MODEL>";
 			return -EINVAL;
+		}
+		return 0;
+	}
+
+	if (sub == "traces") {
+		out.subcommand = ScopeSubcommand::Traces;
+		out.traces.action = ScopeTracesAction::List;
+		if (args.size() == 1u)
+			return 0;
+		size_t idx = 1u;
+		if (args[1] == "-h" || args[1] == "--help") {
+			out.traces.help = true;
+			return 0;
+		}
+		if (args[1] == "list") {
+			out.traces.action = ScopeTracesAction::List;
+			idx = 2u;
+		} else if (args[1] == "show") {
+			out.traces.action = ScopeTracesAction::Show;
+			idx = 2u;
+		} else if (args[1] == "rm") {
+			out.traces.action = ScopeTracesAction::Rm;
+			idx = 2u;
+		} else if (!args[1].empty() && args[1][0] != '-') {
+			err = "unknown action for `cinder scope traces`: " + args[1];
+			return -EINVAL;
+		}
+		for (size_t i = idx; i < args.size(); ++i) {
+			const std::string &a = args[i];
+			if (a == "-h" || a == "--help") {
+				out.traces.help = true;
+				return 0;
+			}
+			if (a == "--json" && out.traces.action != ScopeTracesAction::Rm) {
+				out.traces.json = true;
+			} else if (a == "--model" && out.traces.action == ScopeTracesAction::List) {
+				if (i + 1u >= args.size()) {
+					err = "--model requires a value";
+					return -EINVAL;
+				}
+				out.traces.model = args[++i];
+			} else if (a.rfind("--model=", 0u) == 0u && out.traces.action == ScopeTracesAction::List) {
+				out.traces.model = a.substr(8u);
+			} else if (a == "--limit" && out.traces.action == ScopeTracesAction::List) {
+				if (i + 1u >= args.size()) {
+					err = "--limit requires a value";
+					return -EINVAL;
+				}
+				if (!parse_u32(args[++i], out.traces.limit) || out.traces.limit == 0u) {
+					err = "--limit must be a positive integer";
+					return -EINVAL;
+				}
+			} else if (a.rfind("--limit=", 0u) == 0u && out.traces.action == ScopeTracesAction::List) {
+				if (!parse_u32(a.substr(8u), out.traces.limit) || out.traces.limit == 0u) {
+					err = "--limit must be a positive integer";
+					return -EINVAL;
+				}
+			} else if (!a.empty() && a[0] == '-') {
+				err = "unknown option for `cinder scope traces`: " + a;
+				return -EINVAL;
+			} else if (out.traces.action != ScopeTracesAction::List && out.traces.trace_id.empty()) {
+				out.traces.trace_id = a;
+			} else {
+				err = "unexpected positional argument: " + a;
+				return -EINVAL;
+			}
+		}
+		if (!out.traces.help &&
+		    out.traces.action != ScopeTracesAction::List &&
+		    out.traces.trace_id.empty()) {
+			err = "`cinder scope traces` requires <id>";
+			return -EINVAL;
+		}
+		return 0;
+	}
+
+	if (sub == "experts") {
+		out.subcommand = ScopeSubcommand::Experts;
+		if (args.size() == 1u || args[1] == "-h" || args[1] == "--help") {
+			out.experts.help = true;
+			return 0;
+		}
+		if (args[1] == "specialists") {
+			out.experts.action = ScopeExpertsAction::Specialists;
+		} else if (args[1] == "expert") {
+			out.experts.action = ScopeExpertsAction::Expert;
+		} else if (args[1] == "grid") {
+			out.experts.action = ScopeExpertsAction::Grid;
+		} else {
+			err = "unknown action for `cinder scope experts`: " + args[1];
+			return -EINVAL;
+		}
+		for (size_t i = 2u; i < args.size(); ++i) {
+			const std::string &a = args[i];
+			if (a == "-h" || a == "--help") {
+				out.experts.help = true;
+				return 0;
+			}
+			if (a == "--json") {
+				out.experts.json = true;
+			} else if (a == "--layer") {
+				if (i + 1u >= args.size()) {
+					err = "--layer requires a value";
+					return -EINVAL;
+				}
+				if (!parse_u32(args[++i], out.experts.layer)) {
+					err = "--layer must be a non-negative integer";
+					return -EINVAL;
+				}
+				out.experts.has_layer = true;
+			} else if (a.rfind("--layer=", 0u) == 0u) {
+				if (!parse_u32(a.substr(8u), out.experts.layer)) {
+					err = "--layer must be a non-negative integer";
+					return -EINVAL;
+				}
+				out.experts.has_layer = true;
+			} else if (a == "--model") {
+				if (i + 1u >= args.size()) {
+					err = "--model requires a value";
+					return -EINVAL;
+				}
+				out.experts.model = args[++i];
+			} else if (a.rfind("--model=", 0u) == 0u) {
+				out.experts.model = a.substr(8u);
+			} else if (a == "--client" && out.experts.action != ScopeExpertsAction::Grid) {
+				if (i + 1u >= args.size()) {
+					err = "--client requires a value";
+					return -EINVAL;
+				}
+				out.experts.client = args[++i];
+			} else if (a.rfind("--client=", 0u) == 0u && out.experts.action != ScopeExpertsAction::Grid) {
+				out.experts.client = a.substr(9u);
+			} else if (a == "--url") {
+				if (i + 1u >= args.size()) {
+					err = "--url requires a value";
+					return -EINVAL;
+				}
+				out.experts.url = args[++i];
+			} else if (a.rfind("--url=", 0u) == 0u) {
+				out.experts.url = a.substr(6u);
+			} else if (!a.empty() && a[0] == '-') {
+				err = "unknown option for `cinder scope experts`: " + a;
+				return -EINVAL;
+			} else if (!out.experts.has_layer) {
+				if (!parse_u32(a, out.experts.layer)) {
+					err = "layer must be a non-negative integer: " + a;
+					return -EINVAL;
+				}
+				out.experts.has_layer = true;
+			} else if (out.experts.action == ScopeExpertsAction::Expert && !out.experts.has_expert) {
+				if (!parse_u32(a, out.experts.expert_id)) {
+					err = "expert id must be a non-negative integer: " + a;
+					return -EINVAL;
+				}
+				out.experts.has_expert = true;
+			} else {
+				err = "unexpected positional argument: " + a;
+				return -EINVAL;
+			}
+		}
+		if (!out.experts.help) {
+			if (!out.experts.has_layer) {
+				err = "`cinder scope experts` requires a layer (--layer L or positional <L>)";
+				return -EINVAL;
+			}
+			if (out.experts.action == ScopeExpertsAction::Expert && !out.experts.has_expert) {
+				err = "`cinder scope experts expert` requires <L> <E>";
+				return -EINVAL;
+			}
+		}
+		return 0;
+	}
+
+	if (sub == "import") {
+		out.subcommand = ScopeSubcommand::Import;
+		if (args.size() == 1u) {
+			out.import_args.help = true;
+			return 0;
+		}
+		for (size_t i = 1u; i < args.size(); ++i) {
+			const std::string &a = args[i];
+			if (a == "-h" || a == "--help") {
+				out.import_args.help = true;
+				return 0;
+			}
+			if (a == "--json") {
+				out.import_args.json = true;
+			} else if (a == "--model") {
+				if (i + 1u >= args.size()) {
+					err = "--model requires a value";
+					return -EINVAL;
+				}
+				out.import_args.model = args[++i];
+			} else if (a.rfind("--model=", 0u) == 0u) {
+				out.import_args.model = a.substr(8u);
+			} else if (a == "--layers") {
+				if (i + 1u >= args.size()) {
+					err = "--layers requires a value";
+					return -EINVAL;
+				}
+				if (!parse_u32(args[++i], out.import_args.n_layers) || out.import_args.n_layers == 0u) {
+					err = "--layers must be a positive integer";
+					return -EINVAL;
+				}
+			} else if (a.rfind("--layers=", 0u) == 0u) {
+				if (!parse_u32(a.substr(9u), out.import_args.n_layers) || out.import_args.n_layers == 0u) {
+					err = "--layers must be a positive integer";
+					return -EINVAL;
+				}
+			} else if (a == "--d-model") {
+				if (i + 1u >= args.size()) {
+					err = "--d-model requires a value";
+					return -EINVAL;
+				}
+				if (!parse_u32(args[++i], out.import_args.d_model) || out.import_args.d_model == 0u) {
+					err = "--d-model must be a positive integer";
+					return -EINVAL;
+				}
+			} else if (a.rfind("--d-model=", 0u) == 0u) {
+				if (!parse_u32(a.substr(10u), out.import_args.d_model) || out.import_args.d_model == 0u) {
+					err = "--d-model must be a positive integer";
+					return -EINVAL;
+				}
+			} else if (!a.empty() && a[0] == '-') {
+				err = "unknown option for `cinder scope import`: " + a;
+				return -EINVAL;
+			} else if (out.import_args.metalscope_dir.empty()) {
+				out.import_args.metalscope_dir = a;
+			} else {
+				err = "unexpected positional argument: " + a;
+				return -EINVAL;
+			}
+		}
+		if (!out.import_args.help) {
+			if (out.import_args.metalscope_dir.empty()) {
+				err = "`cinder scope import` requires <metalscope_dir>";
+				return -EINVAL;
+			}
+			if (out.import_args.model.empty()) {
+				err = "`cinder scope import` requires --model <MODEL>";
+				return -EINVAL;
+			}
 		}
 		return 0;
 	}
@@ -1008,6 +1295,323 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 	return 1;
 }
 
+int cmd_scope_traces(const ScopeTracesArgs &args)
+{
+	if (args.help) {
+		print_scope_usage();
+		return 0;
+	}
+
+	cinder::scope::ScopeStore store;
+	std::string err;
+	if (store.open(cinder::scope::default_scope_dir(), &err) != 0) {
+		std::fprintf(stderr, "cinder scope traces: failed to open scope store: %s\n", err.c_str());
+		return 1;
+	}
+
+	if (args.action == ScopeTracesAction::List) {
+		auto rows = store.list_traces(args.model, args.limit);
+		if (args.json) {
+			cinder::JsonValue::Array arr;
+			for (const auto &r : rows) {
+				cinder::JsonValue::Object o;
+				o["trace_id"] = cinder::JsonValue(r.trace_id);
+				o["rid"] = cinder::JsonValue(r.rid);
+				o["client_id"] = cinder::JsonValue(r.client_id);
+				o["model_id"] = cinder::JsonValue(r.model_id);
+				o["checkpoint_id"] = cinder::JsonValue(r.checkpoint_id);
+				o["created_at"] = cinder::JsonValue(static_cast<int64_t>(r.created_at));
+				o["prompt_count"] = cinder::JsonValue(static_cast<int64_t>(r.prompt_count));
+				o["reply_count"] = cinder::JsonValue(static_cast<int64_t>(r.reply_count));
+				o["n_moe_layers"] = cinder::JsonValue(static_cast<int64_t>(r.n_moe_layers));
+				o["expert_k"] = cinder::JsonValue(static_cast<int64_t>(r.expert_k));
+				o["lens_step"] = cinder::JsonValue(static_cast<int64_t>(r.lens_step));
+				o["decode_tps"] = cinder::JsonValue(r.decode_tps);
+				arr.push_back(cinder::JsonValue(std::move(o)));
+			}
+			std::printf("%s\n", cinder::json_stringify(cinder::JsonValue(std::move(arr))).c_str());
+			return 0;
+		}
+		if (rows.empty()) {
+			std::printf("No traces found.\n");
+			return 0;
+		}
+		std::printf("%-20s  %-28s  %6s  %6s  %9s  %8s\n",
+			    "ID", "MODEL", "TOKENS", "MOE", "LENS_STEP", "TPS");
+		for (const auto &r : rows) {
+			std::string moe = (r.n_moe_layers > 0u)
+				? (std::to_string(r.n_moe_layers) + "x" + std::to_string(r.expert_k))
+				: "-";
+			std::printf("%-20s  %-28s  %6u  %6s  %9d  %8.1f\n",
+				    r.trace_id.c_str(),
+				    r.model_id.c_str(),
+				    r.reply_count,
+				    moe.c_str(),
+				    r.lens_step,
+				    r.decode_tps);
+		}
+		return 0;
+	}
+
+	if (args.action == ScopeTracesAction::Show) {
+		cinder::scope::ScopeTraceRecord r;
+		int rc = store.get_trace(args.trace_id, r);
+		if (rc != 0) {
+			std::fprintf(stderr, "cinder scope traces show: trace '%s' not found\n",
+				     args.trace_id.c_str());
+			return 1;
+		}
+		if (args.json) {
+			cinder::JsonValue::Object o;
+			o["trace_id"] = cinder::JsonValue(r.trace_id);
+			o["rid"] = cinder::JsonValue(r.rid);
+			o["client_id"] = cinder::JsonValue(r.client_id);
+			o["model_id"] = cinder::JsonValue(r.model_id);
+			o["checkpoint_id"] = cinder::JsonValue(r.checkpoint_id);
+			o["created_at"] = cinder::JsonValue(static_cast<int64_t>(r.created_at));
+			o["prompt_count"] = cinder::JsonValue(static_cast<int64_t>(r.prompt_count));
+			o["reply_count"] = cinder::JsonValue(static_cast<int64_t>(r.reply_count));
+			o["capped_at"] = cinder::JsonValue(static_cast<int64_t>(r.capped_at));
+			o["steer_label"] = cinder::JsonValue(r.steer_label);
+			o["edit_of"] = cinder::JsonValue(r.edit_of);
+			o["edit_at"] = cinder::JsonValue(static_cast<int64_t>(r.edit_at));
+			o["routing_file"] = cinder::JsonValue(r.routing_file);
+			o["n_moe_layers"] = cinder::JsonValue(static_cast<int64_t>(r.n_moe_layers));
+			o["expert_k"] = cinder::JsonValue(static_cast<int64_t>(r.expert_k));
+			o["lens_step"] = cinder::JsonValue(static_cast<int64_t>(r.lens_step));
+			o["decode_tps"] = cinder::JsonValue(r.decode_tps);
+			std::printf("%s\n", cinder::json_stringify(cinder::JsonValue(std::move(o))).c_str());
+			return 0;
+		}
+		std::printf("trace_id:      %s\n", r.trace_id.c_str());
+		if (!r.rid.empty())
+			std::printf("rid:           %s\n", r.rid.c_str());
+		std::printf("model_id:      %s\n", r.model_id.c_str());
+		if (!r.checkpoint_id.empty())
+			std::printf("checkpoint_id: %s\n", r.checkpoint_id.c_str());
+		if (!r.client_id.empty())
+			std::printf("client_id:     %s\n", r.client_id.c_str());
+		std::printf("prompt_tokens: %zu\n", r.prompt_tokens.size());
+		std::printf("reply_tokens:  %u\n", r.reply_count);
+		std::printf("lens_step:     %d\n", r.lens_step);
+		std::printf("decode_tps:    %.2f\n", r.decode_tps);
+		std::printf("moe:           %u layers, top-%u\n", r.n_moe_layers, r.expert_k);
+		if (!r.routing_file.empty())
+			std::printf("routing_file:  %s\n", r.routing_file.c_str());
+		return 0;
+	}
+
+	/* Rm */
+	int rc = store.delete_trace(args.trace_id, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder scope traces rm: %s\n",
+			     err.empty() ? std::strerror(-rc) : err.c_str());
+		return 1;
+	}
+	std::printf("Deleted trace %s\n", args.trace_id.c_str());
+	return 0;
+}
+
+int cmd_scope_experts(const ScopeExpertsArgs &args)
+{
+	if (args.help) {
+		print_scope_usage();
+		return 0;
+	}
+
+	ParsedLoopbackUrl pu;
+	std::string err;
+	if (parse_base_url(args.url, pu, err) != 0) {
+		std::fprintf(stderr, "cinder scope experts: %s\n", err.c_str());
+		return 1;
+	}
+
+	std::string path;
+	if (args.action == ScopeExpertsAction::Specialists) {
+		path = "/scope/api/experts/specialists?layer=" + std::to_string(args.layer);
+		if (!args.model.empty())
+			path += "&model=" + url_encode(args.model);
+		if (!args.client.empty())
+			path += "&client=" + url_encode(args.client);
+	} else if (args.action == ScopeExpertsAction::Expert) {
+		path = "/scope/api/experts/expert?layer=" + std::to_string(args.layer) +
+		       "&e=" + std::to_string(args.expert_id);
+		if (!args.model.empty())
+			path += "&model=" + url_encode(args.model);
+		if (!args.client.empty())
+			path += "&client=" + url_encode(args.client);
+	} else {
+		path = "/scope/api/experts/grid?layer=" + std::to_string(args.layer);
+		if (!args.model.empty())
+			path += "&model=" + url_encode(args.model);
+	}
+
+	int status = 0;
+	std::string body;
+	int rc = http_get_loopback(pu.host, pu.port, path, 5000, status, body, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder scope experts: request failed: %s\n", err.c_str());
+		return 1;
+	}
+
+	if (status != 200) {
+		std::string detail = body;
+		cinder::JsonValue ej;
+		if (cinder::json_parse(body, ej) == 0 && ej.is_object()) {
+			if (const auto *d = ej.find("detail"); d && d->is_string())
+				detail = d->as_string();
+		}
+		std::fprintf(stderr, "cinder scope experts: HTTP %d: %s\n", status, detail.c_str());
+		return 1;
+	}
+
+	if (args.json) {
+		std::printf("%s\n", body.c_str());
+		return 0;
+	}
+
+	cinder::JsonValue root;
+	if (cinder::json_parse(body, root) != 0 || !root.is_object()) {
+		std::printf("%s\n", body.c_str());
+		return 0;
+	}
+
+	if (args.action == ScopeExpertsAction::Specialists) {
+		const char *against = "";
+		if (const auto *a = root.find("against"); a && a->is_string())
+			against = a->as_string().c_str();
+		std::printf("Layer %u specialists (against=%s):\n", args.layer, against);
+		if (const auto *exps = root.find("experts"); exps && exps->is_array()) {
+			for (const auto &item : exps->as_array()) {
+				if (!item.is_object())
+					continue;
+				int eid = item.find("e") ? item.find("e")->as_int(-1) : -1;
+				std::printf("  E%-4d:", eid);
+				if (const auto *top = item.find("top"); top && top->is_array()) {
+					for (const auto &tok : top->as_array()) {
+						if (tok.is_string())
+							std::printf(" %s", tok.as_string().c_str());
+					}
+				}
+				std::printf("\n");
+			}
+		}
+	} else if (args.action == ScopeExpertsAction::Expert) {
+		uint64_t n = root.find("n") ? static_cast<uint64_t>(root.find("n")->as_int(0)) : 0u;
+		double share = root.find("share") ? root.find("share")->as_double(0.0) : 0.0;
+		int rank = root.find("rank") ? root.find("rank")->as_int(-1) : -1;
+		std::printf("Layer %u Expert %u: n=%llu share=%.4f rank=%d\n",
+			    args.layer, args.expert_id,
+			    static_cast<unsigned long long>(n), share, rank);
+		if (const auto *top = root.find("top"); top && top->is_array() && !top->as_array().empty()) {
+			std::printf("  Top tokens:\n");
+			for (const auto &t : top->as_array()) {
+				std::string txt;
+				double lift = 0.0;
+				int64_t cnt = 0;
+				if (t.is_array() && t.as_array().size() >= 3u) {
+					const auto &arr = t.as_array();
+					if (arr[0].is_string())
+						txt = arr[0].as_string();
+					lift = arr[1].as_double(0.0);
+					cnt  = arr[2].as_int(0);
+				} else if (t.is_object()) {
+					txt  = t.find("text") ? t.find("text")->as_string() : "";
+					lift = t.find("lift") ? t.find("lift")->as_double(0.0) : 0.0;
+					cnt  = t.find("count") ? t.find("count")->as_int(0) : 0;
+				} else {
+					continue;
+				}
+				std::printf("    %-16s lift=%.2f count=%lld\n",
+					    txt.c_str(), lift, static_cast<long long>(cnt));
+			}
+		}
+	} else {
+		int cols = root.find("cols") ? root.find("cols")->as_int(0) : 0;
+		int rows = root.find("rows") ? root.find("rows")->as_int(0) : 0;
+		int num_e = root.find("num_experts") ? root.find("num_experts")->as_int(0) : 0;
+		int toks = root.find("sample_tokens") ? root.find("sample_tokens")->as_int(0) : 0;
+		std::printf("Layer %u expert grid: %dx%d (%d experts, %d sample tokens)\n",
+			    args.layer, cols, rows, num_e, toks);
+	}
+	return 0;
+}
+
+int cmd_scope_import(const ScopeImportArgs &args)
+{
+	if (args.help) {
+		print_scope_usage();
+		return 0;
+	}
+
+	cinder::scope::ScopeStore store;
+	std::string err;
+	if (store.open(cinder::scope::default_scope_dir(), &err) != 0) {
+		std::fprintf(stderr, "cinder scope import: failed to open scope store: %s\n", err.c_str());
+		return 1;
+	}
+
+	uint32_t n_layers = args.n_layers;
+	uint32_t d_model = args.d_model;
+	if (n_layers == 0u || d_model == 0u) {
+		cinder::scope::ScopeModelRecord rec;
+		if (store.get_model(args.model, rec) != 0 || rec.n_layers == 0u || rec.d_model == 0u) {
+			std::fprintf(stderr,
+				     "cinder scope import: model '%s' not registered; pass --layers and --d-model\n",
+				     args.model.c_str());
+			return 1;
+		}
+		if (n_layers == 0u)
+			n_layers = rec.n_layers;
+		if (d_model == 0u)
+			d_model = rec.d_model;
+	}
+
+	cinder::scope::MetalscopeImportReport report;
+	int rc = store.import_from_metalscope(args.metalscope_dir, args.model,
+					      n_layers, d_model, report, &err);
+	if (rc != 0) {
+		std::fprintf(stderr, "cinder scope import: %s\n",
+			     err.empty() ? std::strerror(-rc) : err.c_str());
+		return 1;
+	}
+
+	cinder::scope::ScopeModelRecord existing;
+	if (store.get_model(args.model, existing) != 0) {
+		cinder::scope::ScopeModelRecord reg;
+		reg.model_id      = args.model;
+		reg.checkpoint_id = args.model;
+		reg.n_layers      = n_layers;
+		reg.d_model       = d_model;
+		std::string uerr;
+		if (store.upsert_model(reg, &uerr) != 0)
+			report.warnings.push_back("imported artifacts but failed to register model metadata: " + uerr);
+	}
+
+	if (args.json) {
+		cinder::JsonValue::Object o;
+		o["model"] = cinder::JsonValue(args.model);
+		o["lenses_imported"] = cinder::JsonValue(static_cast<int64_t>(report.lenses_imported));
+		o["concepts_imported"] = cinder::JsonValue(static_cast<int64_t>(report.concepts_imported));
+		o["skipped"] = cinder::JsonValue(static_cast<int64_t>(report.skipped));
+		cinder::JsonValue::Array warns;
+		for (const auto &w : report.warnings)
+			warns.push_back(cinder::JsonValue(w));
+		o["warnings"] = cinder::JsonValue(std::move(warns));
+		std::printf("%s\n", cinder::json_stringify(cinder::JsonValue(std::move(o))).c_str());
+		return 0;
+	}
+
+	std::printf("Imported for %s: %u lenses, %u concepts (%u skipped)\n",
+		    args.model.c_str(),
+		    report.lenses_imported,
+		    report.concepts_imported,
+		    report.skipped);
+	for (const auto &w : report.warnings)
+		std::fprintf(stderr, "  warning: %s\n", w.c_str());
+	return 0;
+}
+
 int cmd_scope(const InstallPaths &paths, const std::vector<std::string> &args)
 {
 	ScopeCliArgs parsed;
@@ -1025,6 +1629,12 @@ int cmd_scope(const InstallPaths &paths, const std::vector<std::string> &args)
 		return cmd_scope_status(paths, parsed.status);
 	case ScopeSubcommand::Switch:
 		return cmd_scope_switch(paths, parsed.sw);
+	case ScopeSubcommand::Traces:
+		return cmd_scope_traces(parsed.traces);
+	case ScopeSubcommand::Experts:
+		return cmd_scope_experts(parsed.experts);
+	case ScopeSubcommand::Import:
+		return cmd_scope_import(parsed.import_args);
 	}
 	return 1;
 }

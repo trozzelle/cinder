@@ -1399,6 +1399,115 @@ void test_dual_gpu_engine_single_metal_scope()
 	std::printf("[PASS] test_dual_gpu_engine_single_metal_scope\n");
 }
 
+void test_dual_gpu_engine_multi_topology_scope()
+{
+	ScopedTempDir tmp(fs::temp_directory_path() / ("cinder_scope_metal_topo_" + std::to_string(::getpid())));
+	const std::string moe_path = (tmp.path() / "qwen35moe.gguf").string();
+	CHECK(!write_qwen_scope_gguf(moe_path, false, 79u).empty(), "write_qwen_scope_gguf failed");
+
+	auto run_topo = [&](const char                          *label,
+	                    const EngineOptions                 &base_opts,
+	                    std::vector<int32_t>                &toks_out,
+	                    std::vector<scope::ScopeTokenEvent> &evs_out) {
+		EngineOptions opts = base_opts;
+		opts.model_path    = moe_path;
+		opts.context_len   = 64u;
+		opts.max_tokens    = 4u;
+		opts.temperature   = 0.0f;
+
+		DualGpuEngine eng;
+		std::string   err;
+		CHECK(eng.init(opts, &err) == 0, std::string(label) + ": DualGpuEngine::init failed: " + err);
+
+		auto plan         = std::make_shared<scope::ScopePlan>();
+		plan->flags       = scope::kScopeCaptureTokenStats | scope::kScopeCaptureWrites |
+		                    scope::kScopeCaptureRouting | scope::kScopeCaptureLens;
+		plan->lens_layers = {0u, 1u};
+
+		bool            done = false;
+		int             drc  = -1;
+		BatchSubmitItem it;
+		it.req.prompt_ids  = {3, 5, 7, 9};
+		it.req.max_tokens  = 4u;
+		it.req.temperature = 0.0f;
+		it.req.scope_plan  = plan;
+		it.on_token        = [&](int32_t tid, const std::string &) {
+			if (tid >= 0 && !eng.tokenizer().is_eos(tid))
+				toks_out.push_back(tid);
+		};
+		it.on_scope_token = [&](const scope::ScopeTokenEvent &ev) { evs_out.push_back(ev); };
+		it.on_done        = [&](int rc, const RunStats &, const std::string &e) {
+			done = true;
+			drc  = rc;
+			if (rc != 0)
+				err = e;
+		};
+		CHECK(eng.submit_batch_request(std::move(it)) == 0, std::string(label) + ": submit failed");
+		while (!done)
+			(void)eng.step_batch(&err);
+		CHECK(drc == 0, std::string(label) + ": generation failed: " + err);
+	};
+
+	EngineOptions cpu_opts;
+	cpu_opts.mode = ExecMode::SingleCpu;
+
+	EngineOptions ls_opts;
+	ls_opts.mode        = ExecMode::LayerSplit;
+	ls_opts.first_gpu   = GpuChoice::Metal;
+	ls_opts.second_gpu  = GpuChoice::Cpu;
+	ls_opts.split_layer = 1u;
+	ls_opts.wire_f32    = true;
+
+	EngineOptions es_opts;
+	es_opts.mode         = ExecMode::ExpertSplit;
+	es_opts.first_gpu    = GpuChoice::Metal;
+	es_opts.second_gpu   = GpuChoice::Cpu;
+	es_opts.expert_ratio = 0.5f;
+	es_opts.wire_f32     = true;
+
+	EngineOptions pd_opts;
+	pd_opts.mode        = ExecMode::PrefillDecode;
+	pd_opts.prefill_gpu = GpuChoice::Metal;
+	pd_opts.decode_gpu  = GpuChoice::Cpu;
+
+	std::vector<int32_t>                cpu_toks, ls_toks, es_toks, pd_toks;
+	std::vector<scope::ScopeTokenEvent> cpu_evs, ls_evs, es_evs, pd_evs;
+	run_topo("SingleCpu", cpu_opts, cpu_toks, cpu_evs);
+	run_topo("LayerSplit", ls_opts, ls_toks, ls_evs);
+	run_topo("ExpertSplit", es_opts, es_toks, es_evs);
+	run_topo("PrefillDecode", pd_opts, pd_toks, pd_evs);
+
+	CHECK(!cpu_evs.empty(), "expected non-empty SingleCpu scope events");
+
+	auto verify_topo = [&](const char                                *label,
+	                       const std::vector<int32_t>                &toks,
+	                       const std::vector<scope::ScopeTokenEvent> &evs) {
+		CHECK(toks == cpu_toks, std::string(label) + ": greedy tokens mismatch vs SingleCpu");
+		CHECK(evs.size() == cpu_evs.size(), std::string(label) + ": scope event count mismatch");
+		for (size_t i = 0u; i < evs.size(); ++i) {
+			const auto &got = evs[i];
+			const auto &ref = cpu_evs[i];
+			CHECK(got.token_id == ref.token_id, std::string(label) + ": token_id mismatch");
+			CHECK(std::fabs(got.prob - ref.prob) < 1e-3f, std::string(label) + ": prob mismatch");
+			CHECK(std::fabs(got.entropy - ref.entropy) < 1e-3f, std::string(label) + ": entropy mismatch");
+			check_captures_match(label, got.step, ref.step);
+			CHECK(got.lens_active.size() == 2u && ref.lens_active.size() == 2u,
+			      std::string(label) + ": lens_active size mismatch");
+			for (size_t li = 0u; li < got.lens_active.size(); ++li) {
+				CHECK(got.lens_active[li].layer == ref.lens_active[li].layer &&
+				      got.lens_active[li].ids[0] == ref.lens_active[li].ids[0],
+				      std::string(label) + ": lens_active top-1 mismatch");
+			}
+		}
+	};
+
+	verify_topo("LayerSplit", ls_toks, ls_evs);
+	verify_topo("ExpertSplit", es_toks, es_evs);
+	verify_topo("PrefillDecode", pd_toks, pd_evs);
+
+	std::printf("[PASS] test_dual_gpu_engine_multi_topology_scope\n");
+}
+
 /* ------------------------------------------------------------------------ */
 /* Test 7: Error paths & batched lens projection (>1 row)                   */
 /* ------------------------------------------------------------------------ */
@@ -1507,6 +1616,7 @@ int main()
 	test_glm5_metal_vs_cpu();
 	test_inkling2_metal_vs_cpu();
 	test_dual_gpu_engine_single_metal_scope();
+	test_dual_gpu_engine_multi_topology_scope();
 	test_error_paths_and_batched_lens();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_scope_metal: %d failure(s)\n", g_fails);

@@ -8,6 +8,7 @@
 #define CINDER_ENGINE_SCOPE_SERVER_H
 
 #include "scope_live.h"
+#include "scope_lens.h"
 #include "scope_types.h"
 
 #include <atomic>
@@ -20,11 +21,14 @@
 #include <unordered_map>
 
 namespace cinder {
+class DualGpuEngine;
 struct GenerateRequest;
 class Tokenizer;
 }
 
 namespace cinder::scope {
+class ScopeStore;
+
 
 struct ScopeRequestHeaders {
 	bool        trace = false;
@@ -49,11 +53,14 @@ class ScopeServer {
 public:
 	class RequestHookGuard {
 	public:
+		struct TraceState;
+
 		RequestHookGuard() = default;
-		RequestHookGuard(ScopeLiveHub                       *hub,
-		                 std::string                         client_id,
-		                 std::string                         rid,
-		                 std::shared_ptr<std::atomic<uint32_t>> token_count);
+		RequestHookGuard(ScopeLiveHub                *hub,
+		                 std::string                  client_id,
+		                 std::string                  rid,
+		                 std::shared_ptr<TraceState>  trace_state,
+		                 std::weak_ptr<ScopeStore>    store);
 		~RequestHookGuard();
 
 		RequestHookGuard(const RequestHookGuard &)            = delete;
@@ -65,11 +72,12 @@ public:
 		bool active() const { return active_; }
 
 	private:
-		ScopeLiveHub                          *hub_ = nullptr;
-		std::string                            client_id_;
-		std::string                            rid_;
-		std::shared_ptr<std::atomic<uint32_t>> token_count_;
-		bool                                   active_ = false;
+		ScopeLiveHub                *hub_ = nullptr;
+		std::string                  client_id_;
+		std::string                  rid_;
+		std::shared_ptr<TraceState>  trace_state_;
+		std::weak_ptr<ScopeStore>    store_;
+		bool                         active_ = false;
 	};
 
 	explicit ScopeServer(uint32_t heartbeat_ms = 15000u);
@@ -94,12 +102,57 @@ public:
 	                                      std::function<void(const ScopeTokenEvent &)>       &on_token,
 	                                      bool                                                peer_is_loopback = true);
 
+	int  bind_engine(DualGpuEngine *engine,
+	                 const std::string &model_name,
+	                 const std::string &scope_dir,
+	                 std::string *err = nullptr);
+	void unbind_and_flush();
+	void set_trace_cap_tokens(uint32_t cap);
+
 	void          shutdown();
 	ScopeLiveHub &hub() { return hub_; }
 
 private:
-	ScopeLiveHub          hub_;
-	std::atomic<uint64_t> next_rid_{1u};
+	struct BoundSnapshot {
+		DualGpuEngine              *engine       = nullptr;
+		std::string                 model_name;
+		uint32_t                    n_layers     = 0u;
+		uint32_t                    d_model      = 0u;
+		uint32_t                    n_experts    = 0u;
+		uint32_t                    top_k        = 0u;
+		uint32_t                    n_moe_layers = 0u;
+		uint32_t                    hc_mult      = 1u;
+		bool                        has_ple      = false;
+		std::vector<LensStepSpec>   lens_steps;
+		int32_t                     active_lens_step = 0;
+		std::string                 active_lens_name = "logit";
+		std::shared_ptr<ScopeStore> store;
+	};
+
+	BoundSnapshot snapshot_bound() const;
+	void          reload_active_jlens(const std::string &target_model,
+	                                  bool               activate_best_if_logit,
+	                                  std::string       *warning_out = nullptr);
+
+	ScopeLiveHub                hub_;
+	std::atomic<uint64_t>       next_rid_{1u};
+	std::atomic<uint32_t>       trace_cap_tokens_{16384u};
+
+	std::mutex                  config_op_mu_;
+	mutable std::mutex          state_mu_;
+	DualGpuEngine              *engine_       = nullptr;
+	std::string                 model_name_;
+	uint32_t                    n_layers_     = 0u;
+	uint32_t                    d_model_      = 0u;
+	uint32_t                    n_experts_    = 0u;
+	uint32_t                    top_k_        = 0u;
+	uint32_t                    n_moe_layers_ = 0u;
+	uint32_t                    hc_mult_      = 1u;
+	bool                        has_ple_      = false;
+	std::vector<LensStepSpec>   lens_steps_;
+	int32_t                     active_lens_step_ = 0;
+	std::string                 active_lens_name_ = "logit";
+	std::shared_ptr<ScopeStore> store_;
 };
 
 } /* namespace cinder::scope */

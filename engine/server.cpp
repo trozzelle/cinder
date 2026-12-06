@@ -1423,6 +1423,9 @@ void CinderServer::stop()
 
 	if (worker_thread_.joinable())
 		worker_thread_.join();
+	if (scope_server_)
+		scope_server_->unbind_and_flush();
+
 
 	/* All HTTP and worker threads are stopped: safe to shut down engine now. */
 	engine_.shutdown();
@@ -1449,6 +1452,14 @@ void CinderServer::worker_loop()
 {
 	std::string err;
 	int rc = engine_.init(opts_.engine, &err);
+	if (rc == 0 && !stop_requested_.load(std::memory_order_acquire) && scope_server_) {
+		std::string scope_err;
+		int src = scope_server_->bind_engine(&engine_, model_alias_, opts_.scope_dir, &scope_err);
+		if (src != 0) {
+			std::fprintf(stderr, "cinder-serve: scope bind warning (%d): %s\n",
+				     src, scope_err.c_str());
+		}
+	}
 	{
 		std::lock_guard<std::mutex> lk(phase_mu_);
 		if (rc == 0 && !stop_requested_.load(std::memory_order_acquire)) {
