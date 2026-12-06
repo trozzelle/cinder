@@ -8,7 +8,13 @@
 # Vulkan ICD into build/radv/install.
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+# Homebrew tools are found for non-interactive shells, but append them so a
+# user's virtualenv or custom toolchain earlier on PATH still wins.
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
+
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}"
+export MACOS_MIN_VERSION
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
@@ -33,6 +39,25 @@ done
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nbuild-radv: error: %s\n' "$*" >&2; exit 1; }
+
+# Mach-O load-command helpers. Paths may contain spaces, so only the trailing
+# " (offset N)" / " (compatibility version ...)" annotations are stripped.
+macho_rpaths() {
+  otool -l "$1" | awk '
+    /cmd LC_RPATH/ { f = 1; next }
+    f && /^[[:space:]]*path / {
+      sub(/^[[:space:]]*path /, "")
+      sub(/ \(offset [0-9]+\)$/, "")
+      print
+      f = 0
+    }'
+}
+
+# Print each linked library of a Mach-O, one per line (the first otool -L line
+# is the file name; for dylibs the second is its own install name).
+macho_deps() {
+  otool -L "$1" | sed -n '2,$p' | sed -E 's/^[[:space:]]+//; s/ \(compatibility version .*$//'
+}
 
 OUT="$ROOT/build/radv"
 BUILD="$OUT/build"
@@ -68,13 +93,21 @@ export PKG_CONFIG_PATH="$LIBDRM/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PAT
 echo "    libdrm $(pkg-config --modversion libdrm) from $(pkg-config --variable=prefix libdrm)"
 
 step "Configuring Mesa RADV ($buildtype)"
+min_flag="-mmacosx-version-min=$MACOS_MIN_VERSION"
 options=(
   --buildtype="$buildtype" --prefix="$PREFIX" --libdir=lib
+  -Dc_args="$min_flag" -Dcpp_args="$min_flag" -Dobjc_args="$min_flag"
+  -Dc_link_args="$min_flag" -Dcpp_link_args="$min_flag" -Dobjc_link_args="$min_flag"
   -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=macos -Dllvm=disabled
   -Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dglx=disabled -Degl=disabled
   -Dgbm=disabled -Dvulkan-layers= -Dtools= -Dvideo-codecs= -Dbuild-tests=false
   -Dvalgrind=disabled -Dlibunwind=disabled -Dzstd=disabled -Dspirv-tools=disabled
 )
+if [[ -f "$BUILD/build.ninja" ]] && (( ! reconfigure )); then
+  if ! grep -qF -- "$min_flag" "$BUILD/meson-private/cmd_line.txt" 2>/dev/null; then
+    reconfigure=1
+  fi
+fi
 if [[ ! -f "$BUILD/build.ninja" ]]; then
   meson setup "$BUILD" "$MLG/third_party/mesa" "${options[@]}"
 elif (( reconfigure )); then
@@ -90,9 +123,10 @@ install -m 755 "$BUILD/src/amd/vulkan/libvulkan_radeon.dylib" "$PREFIX/lib/"
 install -m 755 "$LIBDRM/lib/libdrm_mlg.dylib" "$LIBDRM/lib/libmlg_drm.dylib" "$PREFIX/lib/"
 
 lib="$PREFIX/lib/libvulkan_radeon.dylib"
-while read -r rpath; do
+while IFS= read -r rpath; do
+  [[ -n "$rpath" ]] || continue
   install_name_tool -delete_rpath "$rpath" "$lib" 2>/dev/null || true
-done < <(otool -l "$lib" | awk '/LC_RPATH/ { getline; getline; print $2 }')
+done < <(macho_rpaths "$lib")
 install_name_tool -add_rpath @loader_path "$lib" 2>/dev/null
 for dylib in "$lib" "$PREFIX/lib/libdrm_mlg.dylib" "$PREFIX/lib/libmlg_drm.dylib"; do
   codesign --force --sign - "$dylib" 2>/dev/null
@@ -119,7 +153,7 @@ EOF
 step "Verifying symbols and dylib links"
 unresolved=$(nm -mu "$lib" | grep 'dynamically looked up' | grep -v ' weak ' || true)
 [[ -z "$unresolved" ]] || { echo "$unresolved" >&2; die "libvulkan_radeon.dylib has unresolved symbols"; }
-foreign=$(otool -L "$lib" | awk 'NR > 1 { print $1 }' | grep -v -e '^/usr/lib/' -e '^/System/' \
+foreign=$(macho_deps "$lib" | grep -v -e '^/usr/lib/' -e '^/System/' \
   -e '^@rpath/libvulkan_radeon' -e '^@rpath/libdrm_mlg.dylib' || true)
 [[ -z "$foreign" ]] || { echo "$foreign" >&2; die "libvulkan_radeon.dylib links foreign libraries"; }
 echo "    every symbol resolves; links only Apple system frameworks and Cinder libdrm_mlg"

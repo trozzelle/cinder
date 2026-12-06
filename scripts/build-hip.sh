@@ -6,7 +6,13 @@
 # the ROCm 7.0.51831 header/bitcode sysroot for scripts/cinder-hipcc.sh.
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+# Homebrew tools are found for non-interactive shells, but append them so a
+# user's virtualenv or custom toolchain earlier on PATH still wins.
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
+
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}"
+export MACOS_MIN_VERSION
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
@@ -38,6 +44,15 @@ done
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nbuild-hip: error: %s\n' "$*" >&2; exit 1; }
+
+# True when an existing CMake cache was configured for a different deployment
+# target than the one requested now.
+cache_target_mismatch() {
+  local cache="$1" cached
+  [[ -f "$cache" ]] || return 1
+  cached="$(sed -n 's/^CMAKE_OSX_DEPLOYMENT_TARGET:STRING=//p' "$cache" | head -n 1)"
+  [[ "$cached" != "$MACOS_MIN_VERSION" ]]
+}
 
 command -v git >/dev/null || die "git not found"
 command -v cmake >/dev/null || die "cmake not found (brew install cmake)"
@@ -78,7 +93,8 @@ need_configure=0
 if [[ ! -f "$BUILD/CMakeCache.txt" ]] || (( reconfigure )); then
   need_configure=1
 elif ! grep -q '^LIBHRX_BUILD:BOOL=ON$' "$BUILD/CMakeCache.txt" 2>/dev/null ||
-     ! grep -q '^LIBHRX_BUILD_HIP_BINDING:BOOL=ON$' "$BUILD/CMakeCache.txt" 2>/dev/null; then
+     ! grep -q '^LIBHRX_BUILD_HIP_BINDING:BOOL=ON$' "$BUILD/CMakeCache.txt" 2>/dev/null ||
+     cache_target_mismatch "$BUILD/CMakeCache.txt"; then
   need_configure=1
 fi
 
@@ -87,6 +103,7 @@ if (( need_configure )); then
   cmake_args=(
     -G Ninja -S "$SRC" -B "$BUILD"
     -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
     -DIREE_HAL_DRIVER_DEFAULTS=OFF
     -DIREE_HAL_DRIVER_AMD=ON
     -DIREE_HAL_DRIVER_AMD_GPU=ON
@@ -123,6 +140,7 @@ HRX_INFO="$BUILD/libhrx/tools/hrx-info"
 
 mkdir -p "$HIP_OUT"
 ln -sf "$HIP_DYLIB" "$HIP_OUT/libamdhip64.dylib"
+ln -sf "libamdhip64.dylib" "$HIP_OUT/libamdhip64.7.dylib"
 ln -sf "$HRX_INFO" "$HIP_OUT/hrx-info"
 
 if (( fetch_sysroot )); then
@@ -131,7 +149,7 @@ if (( fetch_sysroot )); then
 fi
 
 step "Cinder macOS HIP 7 runtime ready"
-echo "    $HIP_OUT/libamdhip64.dylib"
+echo "    $HIP_OUT/libamdhip64.dylib (+ libamdhip64.7.dylib)"
 echo "    $HIP_OUT/hrx-info"
 echo "    run: CINDER_SOCKET=/tmp/cinderd.sock $HIP_OUT/hrx-info"
 echo "    run: CINDER_SOCKET=/tmp/cinderd.sock ./build/test_cinder_hip"

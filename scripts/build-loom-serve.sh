@@ -5,7 +5,13 @@
 # Cinder's zero-SIP libmlg_drm + cinderd transport.
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+# Homebrew tools are found for non-interactive shells, but append them so a
+# user's virtualenv or custom toolchain earlier on PATH still wins.
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
+
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}"
+export MACOS_MIN_VERSION
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION"
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
@@ -35,6 +41,15 @@ done
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nbuild-loom-serve: error: %s\n' "$*" >&2; exit 1; }
+
+# True when an existing CMake cache was configured for a different deployment
+# target than the one requested now.
+cache_target_mismatch() {
+  local cache="$1" cached
+  [[ -f "$cache" ]] || return 1
+  cached="$(sed -n 's/^CMAKE_OSX_DEPLOYMENT_TARGET:STRING=//p' "$cache" | head -n 1)"
+  [[ "$cached" != "$MACOS_MIN_VERSION" ]]
+}
 
 command -v git >/dev/null || die "git not found"
 command -v cmake >/dev/null || die "cmake not found (brew install cmake)"
@@ -78,14 +93,22 @@ if [[ -z "$PNPM_BIN" ]]; then
     command -v npm >/dev/null || die "neither pnpm nor npm found (brew install node)"
     step "Installing local pnpm for loom-serve web dashboard"
     mkdir -p "$TOOLS_DIR/pnpm"
-    npm --prefix "$TOOLS_DIR/pnpm" install --no-audit --no-fund pnpm
+    npm --prefix "$TOOLS_DIR/pnpm" install --no-audit --no-fund pnpm@10
   fi
 fi
 
 step "Configuring hrx-system (libamdf + IREE AMD GPU HAL + loom-serve)"
+need_configure=0
 if [[ ! -f "$BUILD/CMakeCache.txt" ]] || (( reconfigure )); then
+  need_configure=1
+elif ! grep -q '^LOOM_BUILD:BOOL=ON$' "$BUILD/CMakeCache.txt" 2>/dev/null ||
+     cache_target_mismatch "$BUILD/CMakeCache.txt"; then
+  need_configure=1
+fi
+if (( need_configure )); then
   cmake -G Ninja -S "$SRC" -B "$BUILD" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_MIN_VERSION" \
     -DIREE_HAL_DRIVER_DEFAULTS=OFF \
     -DIREE_HAL_DRIVER_AMD=ON \
     -DIREE_HAL_DRIVER_AMD_GPU=ON \

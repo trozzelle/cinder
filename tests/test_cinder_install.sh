@@ -97,10 +97,27 @@ for artifact in \
   [[ -z "$bad" ]] || fail "non-relocatable otool -L in $artifact: $bad"
 done
 
-# Deployment target must be the explicit macOS 15.0 floor, not the build host's SDK.
+# Deployment target must be the explicit floor, not the build host's SDK.
+EXPECT_MINOS="${MACOS_MIN_VERSION:-15.0}"
 for artifact in "$TMP_PREFIX/bin/cinder" "$TMP_PREFIX/lib/libcinder_metal.dylib"; do
   minos="$(otool -l "$artifact" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
-  [[ "$minos" == "15.0" ]] || fail "expected minos 15.0 in $artifact, got '${minos:-unset}'"
+  [[ "$minos" == "$EXPECT_MINOS" ]] || fail "expected minos $EXPECT_MINOS in $artifact, got '${minos:-unset}'"
+done
+
+# The staged hipcc shim must find its prefix when invoked through a symlink.
+SHIM_PREFIX="$TMP_ROOT/shim_prefix"
+SHIM_PATH="$SHIM_PREFIX/share/cinder/rocm-sysroot/opt/rocm-7.0.0/bin/hipcc"
+mkdir -p "$(dirname "$SHIM_PATH")" "$SHIM_PREFIX/bin" "$TMP_ROOT/shim_links"
+sed -n "/<<'SHIM'/,/^SHIM\$/p" "$ROOT/scripts/install-prefix.sh" | sed '1d;$d' > "$SHIM_PATH"
+[[ -s "$SHIM_PATH" ]] || fail "could not extract hipcc shim from install-prefix.sh"
+chmod 755 "$SHIM_PATH"
+printf '#!/usr/bin/env bash\necho "stub-cinder $*"\n' > "$SHIM_PREFIX/bin/cinder"
+chmod 755 "$SHIM_PREFIX/bin/cinder"
+ln -s "$SHIM_PATH" "$TMP_ROOT/shim_links/hipcc"
+ln -s "$TMP_ROOT/shim_links/hipcc" "$TMP_ROOT/shim_links/hipcc-chain"
+for invoke in "$SHIM_PATH" "$TMP_ROOT/shim_links/hipcc" "$TMP_ROOT/shim_links/hipcc-chain"; do
+  shim_out="$(cd /tmp && "$invoke" --version)"
+  [[ "$shim_out" == "stub-cinder hipcc --version" ]] || fail "hipcc shim via $invoke produced: $shim_out"
 done
 
 # 5. Invoke staged binary directly and via symlink from /tmp
@@ -166,12 +183,12 @@ printf 'all:
 	@true
 ' > "$MOCK_UPSTREAM/Makefile"
 git -C "$MOCK_UPSTREAM" add Makefile
-git -C "$MOCK_UPSTREAM" commit -q -m "c1"
+git -C "$MOCK_UPSTREAM" -c commit.gpgsign=false commit -q -m "c1"
 PIN_SHA="$(git -C "$MOCK_UPSTREAM" rev-parse HEAD)"
 printf '# second
 ' >> "$MOCK_UPSTREAM/Makefile"
 git -C "$MOCK_UPSTREAM" add Makefile
-git -C "$MOCK_UPSTREAM" commit -q -m "c2"
+git -C "$MOCK_UPSTREAM" -c commit.gpgsign=false commit -q -m "c2"
 OTHER_SHA="$(git -C "$MOCK_UPSTREAM" rev-parse HEAD)"
 
 MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$PIN_SHA" MLG_DIR="$MOCK_MLG_DEST"   bash "$ROOT/scripts/fetch-mac-linuxgpu.sh" >/dev/null
@@ -205,6 +222,7 @@ fi
 grep -q 'version "0.1.0-test"' "$RENDERED_FORMULA" || fail "rendered formula missing version"
 grep -q 'releases/download/v0.1.0-test/cinder-0.1.0-test-macos-arm64.tar.gz' "$RENDERED_FORMULA" || fail "rendered formula missing expected release url"
 grep -q "sha256 \"${DIST_SHA256}\"" "$RENDERED_FORMULA" || fail "rendered formula missing lowercase sha256"
+grep -q 'depends_on macos: :sequoia' "$RENDERED_FORMULA" || fail "rendered formula missing depends_on macos: :sequoia"
 grep -q 'cinder gpu --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder gpu --help smoke test"
 
 if command -v ruby >/dev/null 2>&1; then
