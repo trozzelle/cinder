@@ -18,7 +18,7 @@ on:
       include_hip:
         description: 'Include ROCm HIP 7 runtime and R9700 HSACO kernels in the release tarball'
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -79,8 +79,9 @@ jobs:
             is_prerelease="true"
           fi
 
+          # Tagged releases always ship HIP 7 + r9700_ops.hsaco; manual runs follow the input.
           include_hip="false"
-          if [[ "$INPUT_INCLUDE_HIP" == "true" ]]; then
+          if [[ "$EVENT_NAME" == "push" || "$INPUT_INCLUDE_HIP" == "true" ]]; then
             include_hip="true"
           fi
 
@@ -110,14 +111,15 @@ jobs:
       - name: Build release binaries
         env:
           INCLUDE_HIP: ${{ steps.meta.outputs.include_hip }}
+          MACOS_MIN_VERSION: "15.0"
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
-          make -j"$NCPU" lib-cinder
-          make -j"$NCPU" cli cinderd cinder-stat metal engine serve
+          make -j"$NCPU" lib-cinder MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
+          make -j"$NCPU" cli cinderd cinder-stat metal engine serve MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           if [[ "$INCLUDE_HIP" == "true" ]]; then
-            make hip
-            make engine-hsaco
+            make hip MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
+            make engine-hsaco MACOS_MIN_VERSION="$MACOS_MIN_VERSION"
           fi
 
       - name: Package release archive and verify checksums and relocatability
@@ -171,6 +173,14 @@ jobs:
             fi
           done
 
+          for artifact in "${ARTIFACTS[@]}"; do
+            minos="$(otool -l "$artifact" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
+            if [[ "$minos" != "15.0" ]]; then
+              echo "error: $artifact minos is '${minos:-unset}', expected 15.0" >&2
+              exit 1
+            fi
+          done
+
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
           (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")
 
@@ -180,6 +190,7 @@ jobs:
         id: formula
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           SHA256="$(awk '{print $1}' "dist/cinder-${VERSION}-macos-arm64.tar.gz.sha256")"
@@ -187,6 +198,7 @@ jobs:
             --version "$VERSION" \
             --sha256 "$SHA256" \
             --template packaging/homebrew/cinder.rb.in \
+            --repo "$GITHUB_REPO" \
             --output dist/cinder.rb
           echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
 

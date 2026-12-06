@@ -1,5 +1,10 @@
 CC ?= clang
 CXX ?= clang++
+MACOS_MIN_VERSION ?= 15.0
+MACOS_MIN_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+# Propagate the deployment target to CMake/Meson sub-builds (hip, radv, llama-vulkan, loom-serve).
+MACOSX_DEPLOYMENT_TARGET ?= $(MACOS_MIN_VERSION)
+export MACOSX_DEPLOYMENT_TARGET
 MLG_DIR ?= third_party/mac_linuxgpu
 LINUX_DIR := $(MLG_DIR)/third_party/linux
 MLG_LIB := $(MLG_DIR)/build-cinder/libmacamgdu-cinder.a
@@ -9,11 +14,11 @@ HSA_PUB := $(MLG_DIR)/hsa/include
 HSA_SRC := $(MLG_DIR)/hsa/src
 AMDGPU_INC := $(MLG_DIR)/dext/amdgpu
 
-CFLAGS := -O2 -g -Wall -Wextra -std=gnu11 -Isrc -I$(MLG_INC)
-CXXFLAGS := -O2 -g -Wall -Wextra -std=c++20 -Isrc -I$(MLG_INC) -I$(HSA_INC) -I$(HSA_SRC) -I$(AMDGPU_INC)
+CFLAGS := $(MACOS_MIN_FLAG) -O2 -g -Wall -Wextra -std=gnu11 -Isrc -I$(MLG_INC)
+CXXFLAGS := $(MACOS_MIN_FLAG) -O2 -g -Wall -Wextra -std=c++20 -Isrc -I$(MLG_INC) -I$(HSA_INC) -I$(HSA_SRC) -I$(AMDGPU_INC)
 LDFLAGS := -framework IOKit -framework CoreFoundation -lpthread
 
-CINDER_MOD_CFLAGS := -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc
+CINDER_MOD_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 -g -Isrc
 
 # libhsa-runtime64.dylib backed by Cinder (zero-SIP cinderd transport)
 HSA_OUT_DIR := build/hsa
@@ -27,15 +32,15 @@ HSA_RT_SRCS := \
 	allocation_census.cpp ipc_memory.cpp ipc_signal.cpp \
 	platform_extensions.cpp transport_fake.cpp
 HSA_RT_OBJS := $(addprefix $(HSA_OBJ_DIR)/,$(HSA_RT_SRCS:.cpp=.o)) $(HSA_OBJ_DIR)/transport_cinder.o $(HSA_OBJ_DIR)/cinder_wire.o $(HSA_OBJ_DIR)/cinder_bar_trap.o
-HSA_RT_CXXFLAGS := -std=c++20 -O2 -g -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
+HSA_RT_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
 	-Wall -Wextra -Werror -DHSA_EXPORT \
 	-Isrc -I$(HSA_PUB) -I$(HSA_INC) -I$(HSA_SRC) -I$(MLG_DIR)/host -I$(MLG_DIR)/dext/sources
-HSA_RT_CFLAGS := -std=gnu11 -O2 -g -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Isrc
+HSA_RT_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -O2 -g -fPIC -fvisibility=hidden -Wall -Wextra -Werror -Isrc
 
 # libmlg_drm + libdrm_mlg backed by Cinder (zero-SIP Unix socket transport)
 LIBDRM_MLG := build/libdrm-mlg
 MLG_DRM_OBJ_DIR := build/libmlg_drm
-MLG_DRM_CFLAGS := -std=gnu11 -Wall -Wextra -Werror -O2 -g -fPIC -DMLG_LX_CLIENT_BUILD \
+MLG_DRM_CFLAGS := $(MACOS_MIN_FLAG) -std=gnu11 -Wall -Wextra -Werror -O2 -g -fPIC -DMLG_LX_CLIENT_BUILD \
 	-Isrc \
 	-I$(MLG_DIR)/host \
 	-I$(MLG_DIR)/libmlg_drm/include \
@@ -69,7 +74,7 @@ LIBDRM_MLG_HEADERS := \
 	$(LIBDRM_MLG)/include/rt/lx_abi.h \
 	$(CINDER_UAPI_HEADERS)
 
-LIBDRM_MLG_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
+LIBDRM_MLG_CFLAGS := $(MACOS_MIN_FLAG) -std=c11 -Wall -Wextra -Werror -O2 -g -fPIC \
 	-I$(MLG_DIR)/libmlg_drm/libdrm/include \
 	-I$(MLG_DIR)/libmlg_drm/libdrm/src \
 	-I$(MLG_DIR)/libmlg_drm/include \
@@ -132,7 +137,7 @@ ENGINE_HIP_KERNEL_SRCS := \
 	engine/kernels/quant_exl3.hip \
 	engine/kernels/inkling2_ops.hip \
 	engine/kernels/r9700_ops.hip
-ENGINE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+ENGINE_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
 ENGINE_DEPFLAGS := -MMD -MP
 ENGINE_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ENGINE_CXXFLAGS) -Ibuild/engine
 ENGINE_STORE_OBJS := \
@@ -193,7 +198,7 @@ ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OB
 
 # Unified native C++20 cinder CLI
 CLI_OBJ_DIR := build/cli/obj
-CLI_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
+CLI_CXXFLAGS := $(MACOS_MIN_FLAG) -std=c++20 -O2 -g -Wall -Wextra -Werror -Isrc -Iengine
 CLI_CORE_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_paths.o \
 	$(CLI_OBJ_DIR)/cinder_daemon_check.o \
@@ -216,7 +221,7 @@ all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat
 
 lib-cinder:
 	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
-	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) -j$$(sysctl -n hw.ncpu) lib-cinder
+	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) MACOS_MIN_VERSION=$(MACOS_MIN_VERSION) -j$$(sysctl -n hw.ncpu) lib-cinder
 
 radv:
 	bash scripts/build-radv.sh
@@ -279,9 +284,9 @@ check-format-seams:
 ASAN_DIR         := build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
 ASAN_CFLAGS      := $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
-ASAN_CXXFLAGS    := -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
+ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
-ASAN_LDFLAGS     := -fsanitize=address,undefined
+ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) -fsanitize=address,undefined
 
 ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_json.o \
@@ -768,7 +773,7 @@ build/cinder_compute_smoke: src/cinder_compute_smoke.cpp src/cinder_gpu_host.h s
 
 build/cinderd: build/cinderd.o build/cinder_power_config.o build/cinderd_power.o build/cinderd_power_hw.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB)
 	@mkdir -p build
-	$(CXX) build/cinderd.o build/cinder_power_config.o build/cinderd_power.o build/cinderd_power_hw.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
+	$(CXX) $(MACOS_MIN_FLAG) build/cinderd.o build/cinder_power_config.o build/cinderd_power.o build/cinderd_power_hw.o build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o build/cinder_kfd_sysfs.o build/cinder_wire.o build/cinder_bar_trap.o build/cinder_slab_pool.o build/tinygpu_bridge.o $(MLG_LIB) $(LDFLAGS) -o $@
 	@echo "Built $@"
 
 build/cinder-stat: src/cinder_stat.c build/cinder_wire.o src/cinder_wire.h
@@ -819,7 +824,7 @@ $(HSA_OBJ_DIR)/cinder_bar_trap.o: src/cinder_bar_trap.c src/cinder_bar_trap.h
 
 $(HSA_DYLIB): $(HSA_RT_OBJS)
 	@mkdir -p $(HSA_OUT_DIR)
-	$(CXX) -dynamiclib -install_name @rpath/libhsa-runtime64.1.dylib $(HSA_RT_OBJS) \
+	$(CXX) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libhsa-runtime64.1.dylib $(HSA_RT_OBJS) \
 		-compatibility_version 1.0 -current_version 0.1.0 -lpthread -o $@
 	ln -sf libhsa-runtime64.0.1.0.dylib $(HSA_OUT_DIR)/libhsa-runtime64.1.dylib
 	ln -sf libhsa-runtime64.1.dylib $(HSA_OUT_DIR)/libhsa-runtime64.dylib
@@ -864,7 +869,7 @@ $(MLG_DRM_OBJ_DIR)/lx_describe.o: $(MLG_DIR)/linuxu/src/amdgpu-rt/lx_describe.c
 $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib: $(MLG_DRM_OBJS)
 	@rm -f $(MLG_DRM_OBJ_DIR)/libmlg_drm.a
 	ar rcs $(MLG_DRM_OBJ_DIR)/libmlg_drm.a $(MLG_DRM_OBJS)
-	$(CC) -dynamiclib -install_name @rpath/libmlg_drm.dylib $(MLG_DRM_OBJS) \
+	$(CC) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libmlg_drm.dylib $(MLG_DRM_OBJS) \
 		-compatibility_version $(MLG_LX_ABI).0 -current_version $(MLG_LX_ABI).0 \
 		-lpthread -o $@
 	@echo "Built $@ (ABI $(MLG_LX_ABI), zero-SIP cinderd transport)"
@@ -920,7 +925,7 @@ $(LIBDRM_MLG)/obj/%.o: $(MLG_DIR)/libmlg_drm/libdrm/src/%.c $(LIBDRM_MLG_HEADERS
 $(LIBDRM_MLG)/lib/libdrm_mlg.dylib: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib $(LIBDRM_MLG_HEADERS) $(LIBDRM_MLG_OBJS)
 	@mkdir -p $(LIBDRM_MLG)/lib/pkgconfig $(LIBDRM_MLG)/include/libdrm
 	cp $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib $(LIBDRM_MLG)/lib/
-	$(CC) -dynamiclib -install_name @rpath/libdrm_mlg.dylib $(LIBDRM_MLG_OBJS) \
+	$(CC) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libdrm_mlg.dylib $(LIBDRM_MLG_OBJS) \
 		-L$(LIBDRM_MLG)/lib -lmlg_drm -Wl,-rpath,@loader_path -framework CoreGraphics \
 		-o $@
 	cp $(MLG_DIR)/libmlg_drm/libdrm/include/xf86drm.h $(LIBDRM_MLG)/include/
@@ -976,11 +981,11 @@ $(METAL_OUT_DIR)/cinder_metal_ring.o: src/cinder_metal_ring.c src/cinder_metal_r
 
 $(METAL_OUT_DIR)/cinder_metal.o: src/cinder_metal.mm src/cinder_metal.h src/cinder_metal_ring.h
 	@mkdir -p $(METAL_OUT_DIR)
-	$(CXX) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -fPIC -O2 -g -Isrc -c src/cinder_metal.mm -o $@
+	$(CXX) $(MACOS_MIN_FLAG) -ObjC++ -fno-objc-arc -std=c++20 -Wall -Wextra -Werror -fPIC -O2 -g -Isrc -c src/cinder_metal.mm -o $@
 
 $(METAL_DYLIB): $(METAL_OUT_DIR)/cinder_metal.o $(METAL_OUT_DIR)/cinder_metal_ring.o
 	@mkdir -p $(METAL_OUT_DIR)
-	$(CXX) -dynamiclib -install_name @rpath/libcinder_metal.dylib \
+	$(CXX) $(MACOS_MIN_FLAG) -dynamiclib -install_name @rpath/libcinder_metal.dylib \
 		$(METAL_OUT_DIR)/cinder_metal.o $(METAL_OUT_DIR)/cinder_metal_ring.o \
 		-framework Metal -framework Foundation -o $@
 	codesign --force --sign - $@ 2>/dev/null || true
@@ -1033,7 +1038,7 @@ $(ENGINE_METAL_EMBED): $(ENGINE_METAL_KERNEL_SRCS)
 $(ENGINE_METALLIB): $(ENGINE_METAL_KERNEL_SRCS)
 	@mkdir -p build/engine
 	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then \
-		xcrun metal -std=metal3.1 -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal_ops.metal -o build/engine/metal_ops.air && \
+		xcrun metal -std=metal3.1 $(MACOS_MIN_FLAG) -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal_ops.metal -o build/engine/metal_ops.air && \
 		xcrun metallib build/engine/metal_ops.air -o $@ && \
 		rm -f build/engine/metal_ops.air && \
 		echo "Built $@ (Metal 4 MSL kernels)"; \

@@ -10,9 +10,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cinder_install_test.XXXXXX")"
+METAL_PLACEHOLDER=""
 METAL4_PLACEHOLDER=""
 cleanup() {
   rm -rf "$TMP_ROOT"
+  [[ -z "$METAL_PLACEHOLDER" ]] || rm -f "$METAL_PLACEHOLDER"
   [[ -z "$METAL4_PLACEHOLDER" ]] || rm -f "$METAL4_PLACEHOLDER"
 }
 trap cleanup EXIT
@@ -43,8 +45,14 @@ grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
 echo "  [3/8] building cli, cinder-stat, and libcinder_metal.dylib"
 make -C "$ROOT" -s cli cinder-stat metal
 
-# The Metal 4 library is optional (built only when the toolchain supports it); make sure
-# one exists so staging of share/cinder/metal4_ops.metallib is always exercised.
+# The metallibs are optional (built only when the toolchain supports them); make sure
+# each exists so staging of share/cinder/{metal_ops,metal4_ops}.metallib is always exercised.
+METAL_LIB="$ROOT/build/engine/metal_ops.metallib"
+if [[ ! -f "$METAL_LIB" ]]; then
+  mkdir -p "$(dirname "$METAL_LIB")"
+  : > "$METAL_LIB"
+  METAL_PLACEHOLDER="$METAL_LIB"
+fi
 METAL4_LIB="$ROOT/build/engine/metal4_ops.metallib"
 if [[ ! -f "$METAL4_LIB" ]]; then
   mkdir -p "$(dirname "$METAL4_LIB")"
@@ -68,12 +76,14 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -f "$TMP_PREFIX/lib/libcinder_metal.dylib" ]] || fail "missing staged lib/libcinder_metal.dylib"
 [[ -f "$TMP_PREFIX/share/cinder/VERSION" ]] || fail "missing staged share/cinder/VERSION"
 [[ -f "$TMP_PREFIX/share/cinder/install.json" ]] || fail "missing staged share/cinder/install.json"
+[[ -f "$TMP_PREFIX/share/cinder/metal_ops.metallib" ]] || fail "missing staged share/cinder/metal_ops.metallib"
 [[ -f "$TMP_PREFIX/share/cinder/metal4_ops.metallib" ]] || fail "missing staged share/cinder/metal4_ops.metallib"
 python3 - "$TMP_PREFIX/share/cinder/install.json" <<'PYEOF'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     doc = json.load(fh)
 files = doc["runtimes"]["core"]["files"]
+assert "share/cinder/metal_ops.metallib" in files, files
 assert "share/cinder/metal4_ops.metallib" in files, files
 PYEOF
 [[ -L "$TMP_BIN/cinder" ]] || fail "missing symlink $TMP_BIN/cinder"
@@ -85,6 +95,12 @@ for artifact in \
   "$TMP_PREFIX/lib/libcinder_metal.dylib"; do
   bad="$(otool -L "$artifact" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
   [[ -z "$bad" ]] || fail "non-relocatable otool -L in $artifact: $bad"
+done
+
+# Deployment target must be the explicit macOS 15.0 floor, not the build host's SDK.
+for artifact in "$TMP_PREFIX/bin/cinder" "$TMP_PREFIX/lib/libcinder_metal.dylib"; do
+  minos="$(otool -l "$artifact" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
+  [[ "$minos" == "15.0" ]] || fail "expected minos 15.0 in $artifact, got '${minos:-unset}'"
 done
 
 # 5. Invoke staged binary directly and via symlink from /tmp
@@ -201,6 +217,25 @@ bash "$ROOT/scripts/render-homebrew-formula.sh" \
   --version "0.1.0-test" \
   --sha256 "$DIST_SHA256" > "$RENDERED_STDOUT"
 cmp -s "$RENDERED_FORMULA" "$RENDERED_STDOUT" || fail "stdout render differs from --output file"
+
+# --repo substitutes the GitHub owner/repo in homepage and url
+REPO_FORMULA="$TMP_ROOT/cinder_repo.rb"
+bash "$ROOT/scripts/render-homebrew-formula.sh" \
+  --version "0.1.0-test" --sha256 "$DIST_SHA256" --repo "example-org/cinder" > "$REPO_FORMULA"
+grep -q 'homepage "https://github.com/example-org/cinder"' "$REPO_FORMULA" || fail "--repo missing from homepage"
+grep -q 'url "https://github.com/example-org/cinder/releases/download/v0.1.0-test/' "$REPO_FORMULA" || fail "--repo missing from url"
+if grep -q 'trozzelle' "$REPO_FORMULA"; then
+  fail "--repo render still references the default repository"
+fi
+grep -q 'homepage "https://github.com/trozzelle/cinder"' "$RENDERED_FORMULA" || fail "default render missing default repository"
+
+# Invalid --repo inputs must fail
+for bad_repo in "cinder" "a/b/c" "../foo" "owner/.." "/cinder" "owner/" "ow ner/cinder" 'owner/ci|nder' 'owner/ci&nder' 'own"er/cinder' ""; do
+  if bash "$ROOT/scripts/render-homebrew-formula.sh" \
+      --version "0.1.0" --sha256 "$DIST_SHA256" --repo "$bad_repo" >/dev/null 2>&1; then
+    fail "render-homebrew-formula should reject invalid repo '$bad_repo'"
+  fi
+done
 
 # Invalid version inputs must fail
 for bad_ver in "v0.1.0" "0.1" "not-a-version" "1.2.3+build" "1.2.3-." "1.2.3-.." "1.2.3-" ""; do

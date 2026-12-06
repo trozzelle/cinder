@@ -10,6 +10,8 @@ export PATH="/opt/homebrew/bin:$PATH"
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 MLG="$ROOT/third_party/mac_linuxgpu"
+# Portable by default; set GGML_NATIVE=ON for a host-tuned local build.
+GGML_NATIVE="${GGML_NATIVE:-OFF}"
 
 reconfigure=0
 for arg in "$@"; do
@@ -62,8 +64,10 @@ fi
 step "Configuring llama.cpp (GGML_VULKAN=ON, GGML_METAL=OFF)"
 if [[ ! -f "$BUILD/CMakeCache.txt" ]] || (( reconfigure )); then
   cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-    -DGGML_VULKAN=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_NATIVE=ON \
-    -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DGGML_VULKAN=ON -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_NATIVE="$GGML_NATIVE" \
+    -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOS_MIN_VERSION:-${MACOSX_DEPLOYMENT_TARGET:-15.0}}" \
+    -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_SERVER=OFF -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$BUILD/bin" \
     "${vk_args[@]}"
 fi
