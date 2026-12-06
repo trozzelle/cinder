@@ -221,7 +221,7 @@ static void test_helpers()
 static void test_server_integration()
 {
 	const fs::path gguf_path = g_tmp_root / "model.gguf";
-	const fs::path scope_dir = fs::temp_directory_path() / ("cinder_test_scope_dir_" + std::to_string(::getpid()));
+	const fs::path scope_dir = g_tmp_root / "scope_dir";
 	std::error_code ec;
 	fs::remove_all(scope_dir, ec);
 	fs::remove(gguf_path);
@@ -722,8 +722,7 @@ static void write_ascii_ink2_moe_gguf(const std::string &path, uint32_t seed)
 
 static void test_wave2_dense_and_moe()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w2_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w2";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -1578,8 +1577,7 @@ static int http_json_call_hdrs(uint16_t                                         
 
 static void test_wave3_steering_words_and_edit()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w3_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w3";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -2005,8 +2003,7 @@ static void test_wave3_steering_words_and_edit()
 
 static void test_wave3_ple_lookup()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w3_ple_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w3_ple";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -2245,8 +2242,7 @@ static void test_wave3_ple_lookup()
 
 static void test_wave4_scope_jobs()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w4_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w4";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -2698,7 +2694,7 @@ int main(int argc, char **argv)
 	assert(argc >= 1 && argv[0] != nullptr);
 	g_self_dir = resolve_self_dir(argv[0]);
 	g_tmp_root = fs::temp_directory_path() / ("cinder_scope_srv_" + std::to_string(::getpid()));
-	TmpRootGuard tmp_guard;
+	static TmpRootGuard tmp_guard;
 	{
 		std::error_code ec;
 		fs::remove_all(g_tmp_root, ec);

@@ -422,6 +422,11 @@ struct ScratchDir {
 		std::error_code ec;
 		std::filesystem::remove_all(dir, ec);
 		std::filesystem::create_directories(dir, ec);
+		if (ec || !std::filesystem::is_directory(dir, ec)) {
+			std::fprintf(stderr, "FAIL: create scratch dir %s: %s\n",
+				     dir.c_str(), ec.message().c_str());
+			std::exit(1);
+		}
 	}
 	~ScratchDir()
 	{
