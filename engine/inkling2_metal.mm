@@ -1743,6 +1743,8 @@ private:
 			const std::string exe_dir = executable_dir();
 			if (!exe_dir.empty()) {
 				const std::string candidates[] = {
+					exe_dir + "/../../share/cinder/metal_ops.metallib",
+					exe_dir + "/../share/cinder/metal_ops.metallib",
 					exe_dir + "/engine/metal_ops.metallib",
 					exe_dir + "/metal_ops.metallib",
 				};
@@ -1812,19 +1814,22 @@ private:
 		metal4_status_ = "built with macOS SDK older than 26.0";
 		return;
 #endif
-		std::vector<std::string> candidates;
+		std::string candidates[6];
+		size_t n_candidates = 0u;
 		const char *env_path = std::getenv("CINDER_METAL4_METALLIB");
 		if (env_path && env_path[0] != '\0')
-			candidates.emplace_back(env_path);
+			candidates[n_candidates++] = env_path;
 		const std::string exe_dir = executable_dir();
 		if (!exe_dir.empty()) {
-			candidates.push_back(exe_dir + "/../../share/cinder/metal4_ops.metallib");
-			candidates.push_back(exe_dir + "/engine/metal4_ops.metallib");
-			candidates.push_back(exe_dir + "/metal4_ops.metallib");
+			candidates[n_candidates++] = exe_dir + "/../../share/cinder/metal4_ops.metallib";
+			candidates[n_candidates++] = exe_dir + "/../share/cinder/metal4_ops.metallib";
+			candidates[n_candidates++] = exe_dir + "/engine/metal4_ops.metallib";
+			candidates[n_candidates++] = exe_dir + "/metal4_ops.metallib";
 		}
-		candidates.emplace_back("build/engine/metal4_ops.metallib");
+		candidates[n_candidates++] = "build/engine/metal4_ops.metallib";
 
-		for (const auto &path : candidates) {
+		for (size_t ci = 0u; ci < n_candidates; ++ci) {
+			const std::string &path = candidates[ci];
 			if (access(path.c_str(), R_OK) != 0)
 				continue;
 			NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];

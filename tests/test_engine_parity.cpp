@@ -2461,6 +2461,22 @@ static void test_qwen4exp_all_modes()
 			fail("expected -EINVAL for Inf hip_vram_budget_gb");
 		nan_opts = base;
 		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.hip_vram_budget_gb = -std::numeric_limits<float>::infinity();
+		if (bad_eng.init(nan_opts, &err) != -EINVAL)
+			fail("expected -EINVAL for -Inf hip_vram_budget_gb");
+		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.hip_vram_budget_gb = -1.0f;
+		if (bad_eng.init(nan_opts, &err) != -EINVAL)
+			fail("expected -EINVAL for negative hip_vram_budget_gb");
+		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
+		nan_opts.hip_vram_budget_gb = 0.0f; /* 0 = auto-detect, accepted */
+		if (bad_eng.init(nan_opts, &err) != 0)
+			fail("expected hip_vram_budget_gb = 0 (auto) to be accepted: " + err);
+		bad_eng.shutdown();
+		nan_opts = base;
+		nan_opts.mode = ExecMode::SingleCpu;
 		nan_opts.expert_ratio = std::numeric_limits<float>::quiet_NaN();
 		if (bad_eng.init(nan_opts, &err) != -EINVAL)
 			fail("expected -EINVAL for NaN expert_ratio");
@@ -2470,6 +2486,20 @@ static void test_qwen4exp_all_modes()
 		if (bad_eng.init(nan_opts, &err) != -EINVAL)
 			fail("expected -EINVAL for out-of-range expert_ratio");
 		std::printf("[PASS] EngineOptions NaN/Inf/out-of-range validation (-EINVAL)\n");
+
+		/* Auto HIP VRAM budget: 87.5% of the reported VRAM (GiB), 28.0 when unreported, explicit value wins */
+		constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+		if (EngineOptions{}.hip_vram_budget_gb != 0.0f)
+			fail("EngineOptions::hip_vram_budget_gb must default to 0 (auto)");
+		if (resolve_auto_hip_budget_gb(0.0f, 16ull * kGiB) != 14.0f)
+			fail("auto HIP budget for 16 GiB expected 14.0 GB");
+		if (resolve_auto_hip_budget_gb(0.0f, 32ull * kGiB) != 28.0f)
+			fail("auto HIP budget for 32 GiB expected 28.0 GB");
+		if (resolve_auto_hip_budget_gb(0.0f, 0u) != 28.0f)
+			fail("auto HIP budget with unreported VRAM expected the 28.0 GB fallback");
+		if (resolve_auto_hip_budget_gb(10.0f, 16ull * kGiB) != 10.0f)
+			fail("explicit hip_vram_budget_gb must override the reported VRAM");
+		std::printf("[PASS] auto HIP VRAM budget resolution\n");
 	}
 
 	/* Fused weight tensors (ffn_gate_up_exps, attn_qkvz, ssm_ba, hc_*_down_inject, ple_scale) + PLE boundary tokens */

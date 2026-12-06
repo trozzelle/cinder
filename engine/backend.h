@@ -249,6 +249,9 @@ public:
 	virtual BackendKind kind() const = 0;
 	virtual std::string device_name() const = 0;
 
+	/* Total device memory in bytes as reported by the runtime; 0 when unknown or not a discrete-VRAM device. */
+	virtual uint64_t total_vram_bytes() const { return 0u; }
+
 	/*
 	 * Upload weights for layers [layer_start, layer_end), plus token_embd if
 	 * load_embed == true and output_norm/hc_head + lm_head if load_head == true.

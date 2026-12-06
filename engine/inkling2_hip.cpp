@@ -67,6 +67,7 @@ struct HipApi {
 	hipError_t (*hipGetDeviceCount)(int *) = nullptr;
 	hipError_t (*hipSetDevice)(int) = nullptr;
 	hipError_t (*hipDeviceGetName)(char *, int, int) = nullptr;
+	hipError_t (*hipMemGetInfo)(size_t *, size_t *) = nullptr; /* optional: minimal runtimes may lack it */
 	const char *(*hipGetErrorName)(hipError_t) = nullptr;
 
 	hipError_t (*hipMalloc)(void **, size_t) = nullptr;
@@ -391,6 +392,7 @@ public:
 		ok &= load_sym(dl, "hipSetDevice",             api.hipSetDevice);
 		ok &= load_sym(dl, "hipDeviceGetName",         api.hipDeviceGetName);
 		(void)load_sym(dl, "hipGetErrorName",          api.hipGetErrorName, false);
+		(void)load_sym(dl, "hipMemGetInfo",            api.hipMemGetInfo, false);
 		ok &= load_sym(dl, "hipMalloc",                api.hipMalloc);
 		ok &= load_sym(dl, "hipFree",                  api.hipFree);
 		ok &= load_sym(dl, "hipHostMalloc",            api.hipHostMalloc);
@@ -439,7 +441,12 @@ public:
 		    name[0] != '\0')
 			device_name_ = name;
 		else
-			device_name_ = "AMD Radeon AI PRO R9700 (gfx1201)";
+			device_name_ = "AMD GPU (HIP)";
+		if (api.hipMemGetInfo) {
+			size_t free_b = 0u, total_b = 0u;
+			if (api.hipMemGetInfo(&free_b, &total_b) == kHipSuccess)
+				total_vram_bytes_ = static_cast<uint64_t>(total_b);
+		}
 		api.graph = load_hip_graph_api(dl);
 		api_ = api;
 		hip_alloc_fns_.host_malloc             = api_.hipHostMalloc;
@@ -518,6 +525,7 @@ public:
 
 	BackendKind kind() const override { return BackendKind::Hip; }
 	std::string device_name() const override { return device_name_ + " (Inkling 2)"; }
+	uint64_t total_vram_bytes() const override { return total_vram_bytes_; }
 
 	/* HIP has no Metal 4 MPP path: Auto, Scalar and Wmma are accepted, Mpp fails fast. */
 	int set_matmul_path(MatmulPath path) override
@@ -4025,6 +4033,7 @@ private:
 	HipApi        api_{};
 	struct cinder_metal_hip_fns hip_alloc_fns_{};
 	std::string   device_name_;
+	uint64_t      total_vram_bytes_ = 0u;
 	hipModule_t   module_   = nullptr;
 	hipStream_t   stream_   = nullptr;
 	hipEvent_t    sync_ev_  = nullptr;

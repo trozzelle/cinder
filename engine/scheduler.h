@@ -90,7 +90,7 @@ struct EngineOptions {
 
 	/* Layer-split options */
 	uint32_t  split_layer        = 0;     /* 0 = auto VRAM + bandwidth aware */
-	float     hip_vram_budget_gb = 28.0f; /* R9700 VRAM cap for auto layer/expert split */
+	float     hip_vram_budget_gb = 0.0f;  /* HIP VRAM cap (GB) for auto layer/expert split and KV pool; 0 = auto (87.5% of reported VRAM, 28.0 if unreported) */
 	GpuChoice first_gpu          = GpuChoice::Hip;
 	GpuChoice second_gpu         = GpuChoice::Metal;
 
@@ -268,6 +268,12 @@ using TokenLogprobCallback = std::function<void(int32_t token_id, const TokenLog
 /* Optional per-request interpretability observers (active when req.scope_plan is active). */
 using ScopePrefillCallback = std::function<void(uint32_t tokens_read)>;
 using ScopeTokenCallback   = std::function<void(const scope::ScopeTokenEvent &ev)>;
+
+/*
+ * HIP VRAM budget in GB for auto placement: `requested_gb` when > 0, otherwise 87.5% of the reported HIP VRAM
+ * (GiB), or 28.0 when the runtime reports none (hip_total_vram_bytes == 0).
+ */
+float resolve_auto_hip_budget_gb(float requested_gb, uint64_t hip_total_vram_bytes);
 
 /* Auto-placement resolvers (exposed for unit testing). */
 uint32_t resolve_split_layer(const ModelStore &store,
