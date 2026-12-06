@@ -496,6 +496,8 @@ uint64_t estimate_scratch_vram_bytes(const ModelConfig &cfg,
 	return bytes;
 }
 
+/* Two-stage scaling: 0.875 * GiB gives 28.0 for 32 GiB; resolve_hip_budget_bytes then applies its 0.90 * 1e9
+ * usable share, preserving the exact legacy 32 GiB split. */
 /* Share of the reported HIP VRAM an auto budget claims, and the budget used when the runtime reports none. */
 constexpr double kHipAutoBudgetShare  = 0.875;
 constexpr float  kHipFallbackBudgetGb = 28.0f;
@@ -1228,9 +1230,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 			return -EINVAL;
 		}
 		/* The HIP backend is created first: the auto VRAM budget behind the split comes from its reported VRAM. */
-		primary_   = make_backend(opts_.first_gpu, err);
-		secondary_ = make_backend(opts_.second_gpu, err);
-		if (!primary_ || !secondary_) {
+		if (!(primary_ = make_backend(opts_.first_gpu, err)) ||
+		    !(secondary_ = make_backend(opts_.second_gpu, err))) {
 			shutdown();
 			return -EIO;
 		}
@@ -1339,9 +1340,8 @@ int DualGpuEngine::init(const EngineOptions &opts, std::string *err)
 		}
 
 		/* The HIP backend is created first: the auto VRAM budget behind the expert ratio comes from its reported VRAM. */
-		primary_   = make_backend(opts_.first_gpu, err);
-		secondary_ = make_backend(opts_.second_gpu, err);
-		if (!primary_ || !secondary_) {
+		if (!(primary_ = make_backend(opts_.first_gpu, err)) ||
+		    !(secondary_ = make_backend(opts_.second_gpu, err))) {
 			shutdown();
 			return -EIO;
 		}
