@@ -207,11 +207,12 @@ CLI_ALL_OBJS := \
 	$(CLI_OBJ_DIR)/cinder_runtime.o \
 	$(CLI_OBJ_DIR)/cinder_gpu_state.o \
 	$(CLI_OBJ_DIR)/cinder_gpu.o \
-	$(CLI_OBJ_DIR)/cinder_scope.o
+	$(CLI_OBJ_DIR)/cinder_scope.o \
+	$(CLI_OBJ_DIR)/cinder_power.o
 
-.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-scope-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-power test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
+.PHONY: all cli test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-scope-cli test-cinder-power-cli test-cinder-install install dist lib-cinder probe smoke cinderd cinder-stat test-wire test-power test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring test-metal-offline test-metal-adapters test-metal-dual check-format-seams test-asan-cpu test-asan libmlg-drm libdrm-mlg test-drm test-kfd-lx hsa test-hsa hip rocm-sysroot test-hip metal engine serve engine-hsaco test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-mla-hip test-engine-glm5-hip test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-scope-steer test-scope-jobs test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar exact-gate perf-gate radv llama-vulkan loom-serve clean
 
-all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-scope-cli test-wire test-power test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar
+all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat test-cinder-service-runtime test-cinder-gpu-state test-cinder-gpu-cli test-cinder-scope-cli test-cinder-power-cli test-wire test-power test-bar-trap test-slab-pool test-kfd-sysfs test-metal-ring libdrm-mlg test-drm test-kfd-lx hsa test-hsa test-hip metal test-metal-offline test-metal-adapters test-metal-dual engine serve test-engine-gguf test-engine-mlx test-engine-fp8 test-engine-fp8-metal test-engine-fp4 test-engine-fp4-metal test-engine-compressed-tensors test-engine-exl3 test-engine-exl3-metal test-engine-inkling2 test-engine-inkling2-metal test-engine-mla test-engine-glm5 test-engine-mla-metal test-engine-glm5-metal test-engine-moe-grouping test-engine-prefill-math test-engine-kv-pool test-engine-batch test-engine-scope test-engine-scope-metal test-engine-scope-steer-metal test-scope-store test-engine-parity test-engine-hip-mock test-engine-inkling2-hip-mock test-engine-scope-hip-mock test-engine-serve test-engine-grammar
 
 lib-cinder:
 	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
@@ -245,6 +246,8 @@ test-cinder-service-runtime: build/test_cinder_service_runtime
 	./build/test_cinder_service_runtime
 test-cinder-gpu-state: build/test_cinder_gpu_state
 	./build/test_cinder_gpu_state
+test-cinder-power-cli: build/test_cinder_power_cli
+	./build/test_cinder_power_cli
 test-cinder-gpu-cli: build/test_cinder_gpu_cli
 	./build/test_cinder_gpu_cli
 test-cinder-install:
@@ -579,6 +582,10 @@ $(ASAN_DIR)/test_cinder_gpu_state: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_gpu_stat
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
+$(ASAN_DIR)/test_cinder_power_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_power_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_power.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/src_cinder_wire.o $(ASAN_OBJ_DIR)/src_cinder_power_config.o $(ASAN_OBJ_DIR)/src_cinderd_power.o
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
+
 $(ASAN_DIR)/test_cinder_gpu_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_gpu_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_service.o $(ASAN_OBJ_DIR)/cli_cinder_gpu_state.o $(ASAN_OBJ_DIR)/cli_cinder_gpu.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
@@ -588,6 +595,7 @@ $(ASAN_DIR)/test_cinder_gpu_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_gpu_cli.o 
 ASAN_CPU_TEST_BINS := \
 	$(ASAN_DIR)/test_cinder_wire \
 	$(ASAN_DIR)/test_cinder_power \
+	$(ASAN_DIR)/test_cinder_power_cli \
 	$(ASAN_DIR)/test_cinder_bar_trap \
 	$(ASAN_DIR)/test_cinder_slab_pool \
 	$(ASAN_DIR)/test_cinder_kfd_sysfs \
@@ -641,6 +649,7 @@ ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_wire
 	./$(ASAN_DIR)/test_cinder_power
+	./$(ASAN_DIR)/test_cinder_power_cli
 	./$(ASAN_DIR)/test_cinder_bar_trap
 	./$(ASAN_DIR)/test_cinder_slab_pool
 	./$(ASAN_DIR)/test_cinder_kfd_sysfs
@@ -739,7 +748,7 @@ build/cinderd_device.o: src/cinderd_device.c src/cinderd_device.h src/cinder_kfd
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/cinderd_device.c -o $@
 
-build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_kfd_sysfs.h src/cinder_slab_pool.h src/cinder_wire.h src/cinderd_device.h src/cinderd_hsa.h src/tinygpu_bridge.h
+build/cinderd.o: src/cinderd.c src/cinder_gpu_host.h src/cinder_kfd_sysfs.h src/cinder_slab_pool.h src/cinder_wire.h src/cinderd_device.h src/cinderd_hsa.h src/cinder_power_config.h src/cinderd_power.h src/tinygpu_bridge.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c src/cinderd.c -o $@
 
@@ -1644,6 +1653,11 @@ build/test_cinder_service_runtime: tests/test_cinder_service_runtime.cpp $(CLI_O
 build/test_cinder_gpu_state: tests/test_cinder_gpu_state.cpp $(CLI_OBJ_DIR)/cinder_gpu_state.o $(ENGINE_OBJ_DIR)/json.o
 	@mkdir -p build
 	$(CXX) $(CLI_CXXFLAGS) tests/test_cinder_gpu_state.cpp $(CLI_OBJ_DIR)/cinder_gpu_state.o $(ENGINE_OBJ_DIR)/json.o -lpthread -o $@
+	@echo "Built $@"
+
+build/test_cinder_power_cli: tests/test_cinder_power_cli.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_power.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o build/cinder_power_config.o build/cinderd_power.o src/cli/cinder_power.h src/cinderd_power.h
+	@mkdir -p build
+	$(CXX) $(CLI_CXXFLAGS) tests/test_cinder_power_cli.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_power.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o build/cinder_power_config.o build/cinderd_power.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_gpu_cli: tests/test_cinder_gpu_cli.cpp $(CLI_OBJ_DIR)/cinder_paths.o $(CLI_OBJ_DIR)/cinder_daemon_check.o $(CLI_OBJ_DIR)/cinder_service.o $(CLI_OBJ_DIR)/cinder_gpu_state.o $(CLI_OBJ_DIR)/cinder_gpu.o $(ENGINE_OBJ_DIR)/json.o build/cinder_wire.o

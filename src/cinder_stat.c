@@ -91,6 +91,10 @@ static void print_json(const struct cinder_telemetry_resp *t)
 	print_json_opt_u32("gpu_power_w", (mask & CINDER_SENSOR_POWER_VALID) != 0, t->gpu_power_w);
 	print_json_opt_u32("gfx_sclk_mhz", (mask & CINDER_SENSOR_SCLK_VALID) != 0, t->gfx_sclk_mhz);
 	print_json_opt_u32("gfx_mclk_mhz", (mask & CINDER_SENSOR_MCLK_VALID) != 0, t->gfx_mclk_mhz);
+	print_json_opt_u32("power_cap_w", (mask & CINDER_SENSOR_POWER_CAP_VALID) != 0, t->power_cap_w);
+	print_json_opt_u32("power_cap_default_w", (mask & CINDER_SENSOR_POWER_CAP_VALID) != 0, t->power_cap_default_w);
+	print_json_opt_u32("fan_rpm", (mask & CINDER_SENSOR_FAN_VALID) != 0, t->fan_rpm);
+	print_json_opt_u32("fan_pwm_pct", (mask & CINDER_SENSOR_FAN_VALID) != 0, t->fan_pwm_pct);
 	print_json_opt_u32("vddgfx_mv", (mask & CINDER_SENSOR_VDDGFX_VALID) != 0, t->vddgfx_mv);
 
 	print_json_opt_u64("vram_total_bytes", mem_valid, t->vram_total_bytes);
@@ -142,6 +146,8 @@ static void print_human(const struct cinder_telemetry_resp *t)
 			   (double)t->gpu_temp_mc / 1000.0, " C");
 	printf(" | ");
 	print_human_opt_u32((mask & CINDER_SENSOR_POWER_VALID) != 0, t->gpu_power_w, " W");
+	if (mask & CINDER_SENSOR_POWER_CAP_VALID)
+		printf(" (cap %u W)", t->power_cap_w);
 	printf(" | load ");
 	print_human_opt_u32((mask & CINDER_SENSOR_LOAD_VALID) != 0, t->gpu_load_pct, "%");
 	printf(" | sclk ");
@@ -150,6 +156,8 @@ static void print_human(const struct cinder_telemetry_resp *t)
 	print_human_opt_u32((mask & CINDER_SENSOR_MCLK_VALID) != 0, t->gfx_mclk_mhz, " MHz");
 	if (mask & CINDER_SENSOR_VDDGFX_VALID)
 		printf(" | vddgfx %u mV", t->vddgfx_mv);
+	if (mask & CINDER_SENSOR_FAN_VALID)
+		printf(" | fan %u RPM (%u%%)", t->fan_rpm, t->fan_pwm_pct);
 	printf("\n");
 
 	if (mask & CINDER_SENSOR_MEM_VALID) {

@@ -39,6 +39,8 @@ struct ServiceInstallConfig {
 	std::string              dock_fallback_host;
 	std::string              dock_volume;
 	uint32_t                 dock_interval   = 2u;
+	uint32_t                 power_limit_w   = 0u;
+	bool                     no_overdrive    = false;
 };
 
 /* Escape XML special characters for Apple plist string values. */

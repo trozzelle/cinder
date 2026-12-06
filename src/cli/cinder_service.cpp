@@ -404,6 +404,8 @@ void print_service_usage()
 		"  --slabs N                  Initial DART slabs (default: 8)\n"
 		"  --max-slabs M              Max dynamic DART slabs (default: 16)\n"
 		"  --slab-mib S               Slab size in MiB (default: 64)\n"
+		"  --power-limit W            GPU power limit in watts for cinderd (1-2000)\n"
+		"  --no-overdrive             Do not enable GPU overdrive in cinderd\n"
 		"  --server KIND              Model server: cinder-serve | loom-serve | none\n"
 		"  --no-server                Install cinderd without a model server\n"
 		"  --model PATH               Model file/dir for cinder-serve or loom-serve\n"
@@ -487,6 +489,15 @@ int parse_service_install_args(const std::vector<std::string> &args,
 				err = "invalid --max-slabs value: " + v;
 				return -EINVAL;
 			}
+		} else if (a == "--power-limit") {
+			std::string v;
+			if (!need_val("--power-limit", v)) return -EINVAL;
+			if (!parse_u32_range(v, 1u, 2000u, cfg.power_limit_w)) {
+				err = "invalid --power-limit value: " + v;
+				return -EINVAL;
+			}
+		} else if (a == "--no-overdrive") {
+			cfg.no_overdrive = true;
 		} else if (a == "--slab-mib") {
 			std::string v;
 			if (!need_val("--slab-mib", v)) return -EINVAL;
@@ -587,6 +598,12 @@ std::string render_cinderd_plist(const InstallPaths &paths,
 		"--max-slabs", std::to_string(cfg.max_slabs),
 		"--slab-mib",  std::to_string(cfg.slab_mib),
 	};
+	if (cfg.power_limit_w > 0u) {
+		spec.program_args.push_back("--power-limit");
+		spec.program_args.push_back(std::to_string(cfg.power_limit_w));
+	}
+	if (cfg.no_overdrive)
+		spec.program_args.push_back("--no-overdrive");
 	return render_plist_xml(spec);
 }
 

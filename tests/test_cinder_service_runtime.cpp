@@ -124,6 +124,18 @@ void test_plist_renderers()
 	assert(p_cinderd.find("<string>16</string>") != std::string::npos);
 	assert(p_cinderd.find("<string>/tmp/CinderLogs/cinderd.log</string>") != std::string::npos);
 
+	assert(p_cinderd.find("--power-limit") == std::string::npos);
+	assert(p_cinderd.find("--no-overdrive") == std::string::npos);
+	{
+		ServiceInstallConfig pcfg = cfg;
+		pcfg.power_limit_w = 230u;
+		pcfg.no_overdrive  = true;
+		const std::string pp = render_cinderd_plist(paths, pcfg, logs_dir);
+		assert(pp.find("<string>--power-limit</string>") != std::string::npos);
+		assert(pp.find("<string>230</string>") != std::string::npos);
+		assert(pp.find("<string>--no-overdrive</string>") != std::string::npos);
+	}
+
 	/* 2. com.cinder.serve */
 	const std::string p_serve = render_cinder_serve_plist(paths, cfg, logs_dir);
 	assert(p_serve.find("<string>com.cinder.serve</string>") != std::string::npos);
@@ -247,6 +259,17 @@ void test_service_install_arg_parsing()
 	{
 		ServiceInstallConfig cfg;
 		assert(parse_service_install_args({"--bogus-flag"}, cfg, err) == -EINVAL);
+	}
+
+	/* --power-limit / --no-overdrive */
+	{
+		ServiceInstallConfig cfg;
+		assert(parse_service_install_args({"--power-limit", "230", "--no-overdrive"}, cfg, err) == 0);
+		assert(cfg.power_limit_w == 230u && cfg.no_overdrive);
+		ServiceInstallConfig c0, c1, c2;
+		assert(parse_service_install_args({"--power-limit", "0"}, c0, err) == -EINVAL);
+		assert(parse_service_install_args({"--power-limit", "2001"}, c1, err) == -EINVAL);
+		assert(parse_service_install_args({"--power-limit"}, c2, err) == -EINVAL);
 	}
 
 	std::printf("  [PASS] service install CLI argument parsing\n");

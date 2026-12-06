@@ -60,7 +60,7 @@ Optional GPU runtimes (`hip`, `hsa`, `radv`, `llama-vulkan`, `loom-serve`, `dock
 ```sh
 cinder doctor                  # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and prefix (--json supported)
 cinder daemon                  # Start cinderd in the foreground (or use `cinder service install` for login startup)
-cinder status                  # Live temp, power, clocks, VRAM/GTT, DART pool, active clients (--watch / --json)
+cinder status                  # Live temp, power, active power cap, fan RPM/PWM, clocks, VRAM/GTT, DART pool, active clients (--watch / --json)
 ```
 
 > **Safety note:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk). Restarting `cinderd` is safe; `TinyGPU.app` cleans up client DMA handles automatically on disconnect.
@@ -209,6 +209,23 @@ cinder service uninstall
 ```
 
 Keep models used by `launchd` agents on internal storage rather than `/Volumes/*` to avoid headless macOS TCC prompts (`cinder service install` warns if a `/Volumes/*` path is configured).
+
+### R9700 Power Limit & Acoustic Management (`cinder power`)
+
+Inspect and tune the R9700 power cap and OverDrive fan/acoustic settings through `cinderd`:
+
+```sh
+cinder power [--json]                      # Show cap, limits, fan and acoustic state
+cinder power set 250                       # Cap in watts
+cinder power set quiet|balanced|full       # Named presets
+cinder power set balanced --acoustic-limit <RPM> --acoustic-target <RPM> \
+  --fan-target-temp <C> --fan-min-pwm <PCT> --zero-rpm on|off --fan-curve <SPEC>
+cinder power set 300 --allow-over-default  # Permit a cap above the VBIOS default
+cinder power set quiet --no-save           # Apply without persisting
+cinder power reset [target]                # Restore VBIOS defaults (optionally one target)
+```
+
+Settings are saved automatically to `~/.config/cinder/power.json` (override with `$CINDER_POWER_CONFIG`) and reapplied when `cinderd` starts. Startup precedence is `--power-limit` > `power.json` > VBIOS defaults. `cinder daemon`, `cinderd`, and `cinder service install` accept `--power-limit <WATTS>` and `--no-overdrive` (skip OverDrive fan/acoustic control).
 
 ### 7. Optional Compatibility Runtimes & `cinder exec`
 

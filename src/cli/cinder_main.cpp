@@ -12,6 +12,7 @@
 #include "cli/cinder_hipcc.h"
 #include "cli/cinder_models.h"
 #include "cli/cinder_paths.h"
+#include "cli/cinder_power.h"
 #include "cli/cinder_runtime.h"
 #include "cli/cinder_scope.h"
 #include "cli/cinder_service.h"
@@ -49,6 +50,7 @@ void print_usage()
 		"  daemon  [flags...]            Run cinderd userspace GPU daemon in foreground\n"
 		"  gpu     <status|run|submit|...> Schedule Metal & R9700 GPU workloads (FIFO + auto-yield)\n"
 		"  status  [flags...]            Show live GPU sensors, VRAM, DART & clients (alias: stat)\n"
+		"  power   [show|set|reset] ...  View or set R9700 power cap and OverDrive fan/acoustic limits\n"
 		"  doctor  [--json]              Verify SIP, TinyGPU.app, R9700, cinderd, and prefix\n"
 		"  service <install|status|...>  Manage macOS launchd LaunchAgents\n"
 		"  logs    [service] [-n N] [-f] View LaunchAgent logs under ~/Library/Logs/Cinder\n"
@@ -368,6 +370,8 @@ int main(int argc, char **argv)
 		}
 		return exec_binary(find_libexec_binary(paths, "cinder-stat"), sub_args);
 	}
+	if (cmd == "power")
+		return cmd_power(paths, sub_args);
 	if (cmd == "serve")
 		return cmd_engine_passthrough(paths, "cinder-serve", sub_args);
 	if (cmd == "chat")

@@ -48,6 +48,14 @@ _Avoid_: fd trailer, mmap header
 The shared zero-dependency C11 module (`src/cinder_kfd_sysfs.h/.c`) owning the normalized `cinder_kfd_device_facts` model plus both halves of `CINDER_OP_LX_KFD_TOPOLOGY` (daemon TLV encode and client path-validated materialization/cleanup), paired with `cinderd_device` (`src/cinderd_device.h/.c`) so Path 1 (`cinderd.c` / `libmlg_drm`) and Path 2 (`cinderd_hsa.cpp`) share one device-facts snapshot without cross-path coupling.
 _Avoid_: sysfs helper, topology serializer
 
+**Daemon Power Control**:
+The `cinderd_power` module (`src/cinderd_power.h/.c`, hardware access in `src/cinderd_power_hw.c`) applying and reading the R9700 power cap and OverDrive fan/acoustic settings inside `cinderd`, with startup precedence `--power-limit` > persisted config > VBIOS defaults.
+_Avoid_: power daemon, fan script
+
+**Power Config**:
+The `cinder_power_config` module (`src/cinder_power_config.h/.c`) persisting power and acoustic settings to `~/.config/cinder/power.json` (or `$CINDER_POWER_CONFIG`) for `cinder power` and `cinderd` startup.
+_Avoid_: power profile file
+
 ### Client Paths & Operations
 
 **Path 1 (LX DRM/KFD)**:
