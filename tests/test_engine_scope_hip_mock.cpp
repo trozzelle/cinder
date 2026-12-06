@@ -424,6 +424,105 @@ void write_qwen4exp_mhc_gguf(const TempFile &tf)
 	(void)w.write(tf.path);
 }
 
+void write_qwen4exp_ple_gguf(const TempFile &tf)
+{
+	const uint32_t d = 32u, nh = 2u, nkv = 2u, hd = 16u, vocab = 16u;
+	const uint32_t hc = 2u, hc_lr = 16u, hc_dim = d * hc;
+	const uint32_t n_exp = 4u, top_k = 2u, d_ff_exp = 32u, d_ff_sh = 32u;
+	const uint32_t ple_ng = 2u, ple_nh = 2u, ple_hd = 8u, ple_in = ple_nh * ple_hd, ple_ck = 2u;
+	const uint32_t ple_rows = 128u;
+	ink2_synth::GgufWriter w;
+	w.str("general.architecture", "qwen4exp");
+	w.u32("qwen4exp.block_count", 2u);
+	w.u32("qwen4exp.embedding_length", d);
+	w.u32("qwen4exp.attention.head_count", nh);
+	w.u32("qwen4exp.attention.head_count_kv", nkv);
+	w.u32("qwen4exp.attention.key_length", hd);
+	w.u32("qwen4exp.full_attention_interval", 1u);
+	w.u32("qwen4exp.hyper_connection.count", hc);
+	w.u32("qwen4exp.hyper_connection.low_rank", hc_lr);
+	w.u32("qwen4exp.expert_count", n_exp);
+	w.u32("qwen4exp.expert_used_count", top_k);
+	w.u32("qwen4exp.expert_feed_forward_length", d_ff_exp);
+	w.u32("qwen4exp.expert_shared_feed_forward_length", d_ff_sh);
+	w.u32_arr("qwen4exp.ple.layers", {0u});
+	w.u32("qwen4exp.ple.ngram_size", ple_ng);
+	w.u32("qwen4exp.ple.heads_per_ngram", 2u);
+	w.u32("qwen4exp.ple.conv_kernel", ple_ck);
+	w.u32("qwen4exp.ple.eos_token_id", 1u);
+	w.u32("qwen4exp.ple.image_token_id", 2u);
+	w.u32("qwen4exp.embedding_length_per_layer_input", ple_hd);
+	w.u32_arr("qwen4exp.ple.layer_multipliers", {23703573u, 20109073u});
+	w.u32_arr("qwen4exp.ple.head_offsets", {0u, 64u});
+	w.u32_arr("qwen4exp.ple.head_vocab_sizes", {64u, 64u});
+
+	auto zeros = [&](size_t elems) { return std::vector<uint8_t>(elems * sizeof(float), 0); };
+	auto filled = [&](size_t elems, float v) {
+		std::vector<uint8_t> buf(elems * sizeof(float));
+		for (size_t i = 0u; i < elems; i++)
+			std::memcpy(buf.data() + i * sizeof(float), &v, sizeof(float));
+		return buf;
+	};
+	w.tensor("token_embd.weight", {d, vocab}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(d) * vocab));
+	w.tensor("output.weight", {d, vocab}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(d) * vocab));
+	w.tensor("output_hc_norm.weight", {hc_dim}, ink2_synth::kTypeF32, zeros(hc_dim));
+	w.tensor("output_hc_down.weight", {hc_dim, hc_lr}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_dim) * hc_lr));
+	w.tensor("output_hc_up.weight", {hc_lr, hc_dim}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_lr) * hc_dim));
+
+	/* Non-uniform PLE rows so distinct token histories yield distinct gathered embeddings. */
+	std::vector<uint8_t> ple_bytes(static_cast<size_t>(ple_hd) * ple_rows * sizeof(float));
+	for (uint32_t r = 0u; r < ple_rows; r++) {
+		for (uint32_t c = 0u; c < ple_hd; c++) {
+			const float val = static_cast<float>(r + 1u) * 0.1f + static_cast<float>(c) * 0.01f;
+			std::memcpy(ple_bytes.data() + (static_cast<size_t>(r) * ple_hd + c) * sizeof(float),
+				    &val, sizeof(float));
+		}
+	}
+	w.tensor("per_layer_token_embd.weight", {ple_hd, ple_rows}, ink2_synth::kTypeF32, ple_bytes);
+
+	for (uint32_t l = 0u; l < 2u; l++) {
+		const std::string p = "blk." + std::to_string(l) + ".";
+		if (l == 0u) {
+			w.tensor(p + "ple_key.weight", {ple_in, hc_dim}, ink2_synth::kTypeF32,
+				 filled(static_cast<size_t>(ple_in) * hc_dim, 0.25f));
+			w.tensor(p + "ple_value.weight", {ple_in, d}, ink2_synth::kTypeF32,
+				 filled(static_cast<size_t>(ple_in) * d, 0.25f));
+			w.tensor(p + "ple_norm_key.weight", {hc_dim}, ink2_synth::kTypeF32, filled(hc_dim, 1.0f));
+			w.tensor(p + "ple_norm_query.weight", {hc_dim}, ink2_synth::kTypeF32, filled(hc_dim, 1.0f));
+			w.tensor(p + "ple_norm_conv.weight", {hc_dim}, ink2_synth::kTypeF32, filled(hc_dim, 1.0f));
+			w.tensor(p + "ple_conv1d.weight", {ple_ck, hc_dim}, ink2_synth::kTypeF32,
+				 filled(static_cast<size_t>(ple_ck) * hc_dim, 0.5f));
+		}
+		w.tensor(p + "hc_attn_norm.weight", {hc_dim}, ink2_synth::kTypeF32, zeros(hc_dim));
+		w.tensor(p + "hc_attn_down.weight", {hc_dim, hc_lr}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_dim) * hc_lr));
+		w.tensor(p + "hc_attn_up.weight", {hc_lr, hc_dim}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_lr) * hc_dim));
+		w.tensor(p + "hc_attn_inject.weight", {hc_dim, hc}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_dim) * hc));
+		w.tensor(p + "hc_ffn_norm.weight", {hc_dim}, ink2_synth::kTypeF32, zeros(hc_dim));
+		w.tensor(p + "hc_ffn_down.weight", {hc_dim, hc_lr}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_dim) * hc_lr));
+		w.tensor(p + "hc_ffn_up.weight", {hc_lr, hc_dim}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_lr) * hc_dim));
+		w.tensor(p + "hc_ffn_inject.weight", {hc_dim, hc}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(hc_dim) * hc));
+		w.tensor(p + "attn_q.weight", {d, nh * hd}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(d) * nh * hd));
+		w.tensor(p + "attn_k.weight", {d, nkv * hd}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(d) * nkv * hd));
+		w.tensor(p + "attn_v.weight", {d, nkv * hd}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(d) * nkv * hd));
+		w.tensor(p + "attn_output.weight", {nh * hd, d}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(nh * hd) * d));
+		w.tensor(p + "ffn_gate_inp.weight", {d, n_exp}, ink2_synth::kTypeF32, zeros(static_cast<size_t>(d) * n_exp));
+		w.tensor(p + "ffn_gate_exps.weight", {d, d_ff_exp, n_exp}, ink2_synth::kTypeF32,
+			 zeros(static_cast<size_t>(d) * d_ff_exp * n_exp));
+		w.tensor(p + "ffn_up_exps.weight", {d, d_ff_exp, n_exp}, ink2_synth::kTypeF32,
+			 zeros(static_cast<size_t>(d) * d_ff_exp * n_exp));
+		w.tensor(p + "ffn_down_exps.weight", {d_ff_exp, d, n_exp}, ink2_synth::kTypeF32,
+			 zeros(static_cast<size_t>(d_ff_exp) * d * n_exp));
+		w.tensor(p + "ffn_gate_inp_shexp.weight", {d}, ink2_synth::kTypeF32, zeros(d));
+		w.tensor(p + "ffn_gate_shexp.weight", {d, d_ff_sh}, ink2_synth::kTypeF32,
+			 zeros(static_cast<size_t>(d) * d_ff_sh));
+		w.tensor(p + "ffn_up_shexp.weight", {d, d_ff_sh}, ink2_synth::kTypeF32,
+			 zeros(static_cast<size_t>(d) * d_ff_sh));
+		w.tensor(p + "ffn_down_shexp.weight", {d_ff_sh, d}, ink2_synth::kTypeF32,
+			 zeros(static_cast<size_t>(d_ff_sh) * d));
+	}
+	(void)w.write(tf.path);
+}
+
 void write_glm5_checkpoint(const fs::path &dir)
 {
 	const uint32_t D = 64u, vocab = 48u, layers = 2u, first_dense = 1u, hc = 4u, sinkhorn = 4u;
@@ -611,6 +710,11 @@ void register_signatures()
 		{"moe_router_topk", "pppuuuuf"},
 		{"moe_router_noaux_tc", "ppppuuuuuuuuf"},
 		{"matmul_f32", "ppppuuuuu"},
+		{"scope_steer_apply_row", "pppuuuuu"},
+		{"ple_gate_value", "ppppppuuuuuuuuuf"},
+		{"ple_dilated_conv1d_silu", "pppppuuuuuuu"},
+		{"ple_add_residual", "pppuuuu"},
+		{"ink2_residual_merge", "ppuu"},
 	};
 	for (const auto &s : kSigs) {
 		if (g_mock.set_signature(s.name, s.sig) != 0)
@@ -709,9 +813,49 @@ void test_hip_graph_bypass_and_resume_std(const std::string &mock_lib, const std
 		CHECK_EQ(st()->graph_launches, 4);
 		CHECK_EQ(count_d2h_copies(), 0);
 
+
+		/* 4b. Steering-only and disable_lookup-only (capture == nullptr) bypass HIP Graph with 0 D2H copies. */
+		scope::ScopePlan steer_only;
+		scope::SteerOp st_op;
+		st_op.layer   = 1u;
+		st_op.add_vec = std::vector<float>(cfg.d_model, 0.25f);
+		steer_only.steer_ops.push_back(st_op);
+		clear_logs();
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		hip->set_scope_context(&steer_only, nullptr);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 6u, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(st()->captures, 1);
+		CHECK_EQ(st()->graph_launches, 4);
+		CHECK_EQ(st()->live_graph_execs, 1);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+
+		scope::ScopePlan dl_only;
+		dl_only.disable_lookup = true;
+		clear_logs();
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		hip->set_scope_context(&dl_only, nullptr);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 7u, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(st()->captures, 1);
+		CHECK_EQ(st()->graph_launches, 4);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 0);
+
+		const BatchItem b_steer{0u, 8u};
+		const scope::ScopePlan *stplans[1] = {&steer_only};
+		clear_logs();
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		hip->set_scope_context_batched(stplans, nullptr, 1u);
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b_steer, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(st()->graph_launches, 4);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		/* 5. Subsequent untraced decode resumes HIP Graph replay cleanly. */
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 6u, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 9u, 1u) == 0);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 5);
 	}
@@ -791,9 +935,48 @@ void test_hip_graph_bypass_and_resume_inkling2(const std::string &mock_lib, cons
 		CHECK_EQ(st()->graph_launches, 2);
 		CHECK_EQ(st()->live_graph_execs, 1);
 
+
+		/* Steering-only and disable_lookup-only (capture == nullptr) bypass graph with 0 D2H copies. */
+		scope::ScopePlan steer_only;
+		scope::SteerOp ink_op;
+		ink_op.layer   = V - 1u;
+		ink_op.add_vec = std::vector<float>(cfg.d_model, 0.5f);
+		steer_only.steer_ops.push_back(ink_op);
+		clear_logs();
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		hip->set_scope_context(&steer_only, nullptr);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(st()->captures, 1);
+		CHECK_EQ(st()->graph_launches, 2);
+		CHECK_EQ(st()->live_graph_execs, 1);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+
+		scope::ScopePlan dl_only;
+		dl_only.disable_lookup = true;
+		clear_logs();
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		hip->set_scope_context(&dl_only, nullptr);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 5u, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(st()->captures, 1);
+		CHECK_EQ(st()->graph_launches, 2);
+		CHECK_EQ(count_d2h_copies(), 0);
+
+		const BatchItem b_steer{0u, 6u};
+		const scope::ScopePlan *stplans[1] = {&steer_only};
+		clear_logs();
+		CHECK(hip->embed_tokens(&tok, 1u) == 0);
+		hip->set_scope_context_batched(stplans, nullptr, 1u);
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, &b_steer, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(st()->graph_launches, 2);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
 		/* Subsequent untraced decode resumes graph replay. */
 		CHECK(hip->embed_tokens(&tok, 1u) == 0);
-		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 1u) == 0);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 7u, 1u) == 0);
 		CHECK_EQ(st()->captures, 1);
 		CHECK_EQ(st()->graph_launches, 3);
 	}
@@ -1442,6 +1625,462 @@ void test_head_chunking_state_preservation_and_errors(const std::string &mock_li
 	std::printf("  [PASS] Head chunking (n_rows > scratch_tokens_), state preservation, errors, zero leaks\n");
 }
 
+void test_hip_steering_and_disable_lookup(const std::string &mock_lib, const std::string &hsaco)
+{
+	::setenv(kHipGraphDisableEnv, "1", 1);
+
+	/* 1. HipBackend mHC (hc_mult=2): prefill only_at_pos, multi-stream steering, lens placement,
+	 *    and batched null-capture set_scope_context_batched. */
+	{
+		TempFile tf;
+		write_qwen4exp_mhc_gguf(tf);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(tf.path, store, &err) == 0);
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0);
+		const uint32_t d       = cfg.d_model;
+		const uint32_t hc      = cfg.hc_mult;
+		const uint32_t res_dim = cfg.residual_dim();
+		CHECK_EQ(hc, 2u);
+
+		reset_mock();
+		auto hip = create_hip_backend(mock_lib, hsaco);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{32u, 4u, 64u}) == 0);
+
+		const int32_t toks3[3] = {1, 2, 3};
+		CHECK(hip->embed_tokens(toks3, 3u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0);
+		const mock_hip_launch_record *mhc0 = find_launch("mhc_rmsnorm", 0);
+		CHECK(mhc0 != nullptr);
+		float *d_hidden = arg_ptr<float>(mhc0, 0);
+		CHECK(d_hidden != nullptr);
+
+		/* Unit basis vector u along dim 0, plus non-uniform add_vec. */
+		std::vector<float> u0(d, 0.0f);
+		u0[0] = 1.0f;
+		std::vector<float> add_v(d, 0.0f);
+		for (uint32_t i = 0u; i < d; i++)
+			add_v[i] = 0.25f + static_cast<float>(i) * 0.01f;
+
+		scope::SteerOp op_pos11;
+		op_pos11.layer       = 1u;
+		op_pos11.only_at_pos = 11; /* matches token 1 at pos=10..12 */
+		op_pos11.remove_basis.push_back(u0);
+
+		scope::SteerOp op_all;
+		op_all.layer       = 1u;
+		op_all.only_at_pos = -1;
+		op_all.add_vec     = add_v;
+
+		scope::ScopePlan plan;
+		plan.flags       = scope::kScopeCaptureWrites | scope::kScopeCaptureLens;
+		plan.lens_layers = {1u};
+		plan.steer_ops   = {op_pos11, op_all};
+		scope::ScopeStepCapture cap;
+
+		/* Seed distinct per-stream hidden values; weights are 0 so residual adds 0 before steering. */
+		CHECK(hip->embed_tokens(toks3, 3u) == 0);
+		std::vector<float> expected_row2(res_dim, 0.0f);
+		for (uint32_t s = 0u; s < hc; s++) {
+			for (uint32_t i = 0u; i < d; i++) {
+				const float v = static_cast<float>(s + 1u) * 2.0f + static_cast<float>(i) * 0.1f;
+				d_hidden[2u * res_dim + s * d + i] = v;
+				expected_row2[s * d + i] = v;
+			}
+		}
+		/* Token 1 (pos=11) also seeded so op_pos11 removes dim 0 across both streams. */
+		for (uint32_t s = 0u; s < hc; s++)
+			d_hidden[1u * res_dim + s * d + 0u] = 7.5f;
+
+		clear_logs();
+		hip->set_scope_context(&plan, &cap);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 10u, 3u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+
+		/* op_pos11 launches 1 time (row_offset=1) + op_all launches 3 times (row_offset=0,1,2) = 4 launches. */
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 4);
+		const mock_hip_launch_record *sl0 = find_launch("scope_steer_apply_row", 0);
+		CHECK(sl0 != nullptr);
+		CHECK_EQ(sl0->gx, hc);
+		CHECK_EQ(sl0->args[3], d);
+		CHECK_EQ(sl0->args[4], hc);
+		CHECK_EQ(sl0->args[5], 1u);
+		CHECK_EQ(sl0->args[6], 0u);
+		CHECK_EQ(sl0->args[7], 1u);
+
+		/* Token 1 had dim 0 removed (7.5 -> 0.0) then add_v[0] added across both streams. */
+		for (uint32_t s = 0u; s < hc; s++)
+			CHECK(std::fabs(d_hidden[1u * res_dim + s * d + 0u] - add_v[0]) < 1e-5f);
+
+		/* Token 2 (pos=12, last token) captured in cap.lens_hidden must match CPU oracle. */
+		scope::apply_steer_ops_cpu(plan.steer_ops, 1u, 12, d, hc, expected_row2.data());
+		CHECK(cap.lens_captured.size() == 1u && cap.lens_captured[0] == 1u);
+		for (uint32_t idx = 0u; idx < res_dim; idx++)
+			CHECK(std::fabs(cap.lens_hidden[idx] - expected_row2[idx]) < 1e-5f);
+
+		/* Batched null-capture: set_scope_context_batched(plans, nullptr, 2u). */
+		scope::ScopePlan bp0, bp1;
+		scope::SteerOp b_op0;
+		b_op0.layer       = 0u;
+		b_op0.only_at_pos = 5;
+		b_op0.remove_basis.push_back(u0);
+		b_op0.add_vec     = add_v;
+		bp0.steer_ops.push_back(b_op0);
+
+		scope::SteerOp b_op1;
+		b_op1.layer       = 0u;
+		b_op1.only_at_pos = 99; /* filtered out at pos 6 */
+		b_op1.add_vec     = add_v;
+		bp1.steer_ops.push_back(b_op1);
+
+		const BatchItem bitems[2] = {{0u, 5u}, {1u, 6u}};
+		const scope::ScopePlan *bplans[2] = {&bp0, &bp1};
+		CHECK(hip->embed_tokens(toks3, 2u) == 0);
+		std::vector<float> exp_b0(res_dim, 0.0f);
+		for (uint32_t s = 0u; s < hc; s++) {
+			for (uint32_t i = 0u; i < d; i++) {
+				const float v = static_cast<float>(s + 1u) + static_cast<float>(i) * 0.05f;
+				d_hidden[0u * res_dim + s * d + i] = v;
+				d_hidden[1u * res_dim + s * d + i] = 3.0f;
+				exp_b0[s * d + i] = v;
+			}
+		}
+		scope::apply_steer_ops_cpu(bp0.steer_ops, 0u, 5, d, hc, exp_b0.data());
+		clear_logs();
+		hip->set_scope_context_batched(bplans, nullptr, 2u);
+		CHECK(hip->run_layer_range_batched(0u, 1u, bitems, 2u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+		for (uint32_t idx = 0u; idx < res_dim; idx++) {
+			CHECK(std::fabs(d_hidden[idx] - exp_b0[idx]) < 1e-5f);
+			CHECK(std::fabs(d_hidden[res_dim + idx] - 3.0f) < 1e-5f);
+		}
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+
+	/* 2. HipBackend split-MoE steering (slot + batched) observes steered hidden in writes/lens. */
+	{
+		TempFile tf;
+		write_qwen35moe_gguf(tf, 2u, 0u);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(tf.path, store, &err) == 0);
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0);
+		const uint32_t d = cfg.d_model;
+
+		reset_mock();
+		auto hip = create_hip_backend(mock_lib, hsaco);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{32u, 4u, 64u}) == 0);
+
+		cinder_metal_ctx_t *mctx   = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		const int32_t toks2[2] = {1, 2};
+		CHECK(hip->embed_tokens(toks2, 2u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 2u) == 0);
+		const mock_hip_launch_record *norm0 = find_launch("rmsnorm", 0);
+		CHECK(norm0 != nullptr);
+		float *d_hidden = arg_ptr<float>(norm0, 0);
+
+		std::vector<float> add_v(d, 1.5f);
+		scope::SteerOp sop;
+		sop.layer       = 1u;
+		sop.only_at_pos = 7;
+		sop.add_vec     = add_v;
+		scope::ScopePlan sp;
+		sp.flags       = scope::kScopeCaptureWrites | scope::kScopeCaptureLens;
+		sp.lens_layers = {1u};
+		sp.steer_ops.push_back(sop);
+		scope::ScopeStepCapture sc;
+
+		CHECK(hip->embed_tokens(toks2, 2u) == 0);
+		std::fill_n(d_hidden, d, 2.0f);
+		clear_logs();
+		hip->set_scope_context(&sp, &sc);
+		uint32_t rem = 0u;
+		CHECK(hip->run_layer_split_moe_begin_slot(1u, 0u, 7u, 1u, 2u, 4u, shared, 0u, 4096u, true, &rem) == 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 0);
+		CHECK(hip->run_layer_split_moe_local(1u, 1u) == 0);
+		CHECK(hip->run_layer_split_moe_finish(1u, 1u, shared, 8192u, false, true) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+		CHECK(sc.lens_captured.size() == 1u && sc.lens_captured[0] == 1u);
+		CHECK(std::fabs(sc.lens_hidden[0] - 3.5f) < 1e-5f);
+		CHECK(std::fabs(sc.writes[1] - 1.5f * std::sqrt(static_cast<float>(d))) < 1e-4f);
+
+		/* Batched split-MoE steering with null captures. */
+		const BatchItem sbitems[2] = {{0u, 7u}, {1u, 8u}};
+		const scope::ScopePlan *sbplans[2] = {&sp, &sp};
+		CHECK(hip->embed_tokens(toks2, 2u) == 0);
+		std::fill_n(d_hidden, 2u * d, 2.0f);
+		clear_logs();
+		hip->set_scope_context_batched(sbplans, nullptr, 2u);
+		CHECK(hip->run_layer_split_moe_begin_batched(1u, sbitems, 2u, 2u, 4u, shared, 0u, 4096u, true, &rem) == 0);
+		CHECK(hip->run_layer_split_moe_local(1u, 2u) == 0);
+		CHECK_EQ(count_d2h_copies(), 2); /* routing IDs/weights only; zero scope hidden readbacks */
+		clear_logs();
+		CHECK(hip->run_layer_split_moe_finish(1u, 2u, shared, 8192u, false, true) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+		CHECK(std::fabs(d_hidden[0] - 3.5f) < 1e-5f);
+		CHECK(std::fabs(d_hidden[d] - 2.0f) < 1e-5f);
+
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+
+	/* 3. Inkling2HipBackend: prefill, batched null-capture, and split-MoE steering. */
+	{
+		TempFile model_tf;
+		CHECK(!ink2_synth::write_model(model_tf.path, 19u).empty());
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(model_tf.path, store, &err) == 0);
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0);
+		const uint32_t d = cfg.d_model;
+		const uint32_t V = cfg.inkling2.n_visits(cfg.n_layers);
+
+		reset_mock();
+		auto hip = create_inkling2_hip_backend(mock_lib, hsaco);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{64u, 4u, 64u}) == 0);
+
+		cinder_metal_ctx_t *mctx   = nullptr;
+		cinder_metal_buf_t *shared = nullptr;
+		CHECK(cinder_metal_ctx_create(&mctx) == 0);
+		CHECK(cinder_metal_hip_alloc(mctx, hip->hip_alloc_fns(), 65536u,
+					     CINDER_METAL_FLAG_ALLOW_STAGED, &shared) == 0);
+		const int32_t toks3[3] = {1, 2, 3};
+		CHECK(hip->embed_tokens(toks3, 3u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 3u) == 0);
+		const mock_hip_launch_record *rm0 = find_launch("ink2_residual_merge", 0);
+		CHECK(rm0 != nullptr);
+		float *d_x = arg_ptr<float>(rm0, 0);
+
+		/* Prefill with only_at_pos on visit 1 and broadcast on visit V-1. */
+		std::vector<float> u0(d, 0.0f);
+		u0[0] = 1.0f;
+		std::vector<float> add_v(d, 0.5f);
+		scope::SteerOp v1_op;
+		v1_op.layer       = 1u;
+		v1_op.only_at_pos = 5; /* token 1 in pos=4..6 */
+		v1_op.remove_basis.push_back(u0);
+		scope::SteerOp v_last_op;
+		v_last_op.layer       = V - 1u;
+		v_last_op.only_at_pos = -1;
+		v_last_op.add_vec     = add_v;
+
+		scope::ScopePlan sp;
+		sp.flags       = scope::kScopeCaptureLens;
+		sp.lens_layers = {V - 1u};
+		sp.steer_ops   = {v1_op, v_last_op};
+		scope::ScopeStepCapture sc;
+
+		CHECK(hip->embed_tokens(toks3, 3u) == 0);
+		clear_logs();
+		hip->set_scope_context(&sp, &sc);
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 4u, 3u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		/* 1 launch at visit 1 (row_offset=1) + 3 launches at visit V-1 (row_offset=0,1,2) = 4 launches. */
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 4);
+		CHECK(sc.lens_captured.size() == 1u && sc.lens_captured[0] == 1u);
+		/* Last visit had no residual update in mock (d_x is 0) except v_last_op added 0.5f. */
+		CHECK(std::fabs(sc.lens_hidden[0] - 0.5f) < 1e-5f);
+
+		/* Batched null-capture on Inkling2 (n_items=2). */
+		scope::ScopePlan bp0, bp1;
+		scope::SteerOp bop0;
+		bop0.layer       = 0u;
+		bop0.only_at_pos = 7;
+		bop0.add_vec     = add_v;
+		bp0.steer_ops.push_back(bop0);
+		scope::SteerOp bop1;
+		bop1.layer       = 0u;
+		bop1.only_at_pos = 99;
+		bop1.add_vec     = add_v;
+		bp1.steer_ops.push_back(bop1);
+		const BatchItem bitems[2] = {{0u, 7u}, {1u, 8u}};
+		const scope::ScopePlan *bplans[2] = {&bp0, &bp1};
+		CHECK(hip->embed_tokens(toks3, 2u) == 0);
+		std::fill_n(d_x, 2u * d, 1.0f);
+		clear_logs();
+		hip->set_scope_context_batched(bplans, nullptr, 2u);
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, bitems, 2u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_d2h_copies(), 0);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+		CHECK(std::fabs(d_x[0] - 1.5f) < 1e-5f);
+		CHECK(std::fabs(d_x[d] - 1.0f) < 1e-5f);
+
+		/* Inkling2 split-MoE batched steering + writes/lens verification on visit 3 (non-block-opening). */
+		CHECK(hip->embed_tokens(toks3, 2u) == 0);
+		CHECK(hip->run_layer_range_batched(0u, 3u, bitems, 2u) == 0); /* visits 0..2 */
+		scope::ScopePlan sp3;
+		sp3.flags       = scope::kScopeCaptureWrites | scope::kScopeCaptureLens;
+		sp3.lens_layers = {3u};
+		scope::SteerOp op3;
+		op3.layer       = 3u;
+		op3.only_at_pos = 8; /* matches item 1 at pos 8 */
+		op3.add_vec     = add_v;
+		sp3.steer_ops.push_back(op3);
+		scope::ScopeStepCapture sc3_0, sc3_1;
+		const scope::ScopePlan *sp3_arr[2] = {&sp3, &sp3};
+		scope::ScopeStepCapture *sc3_arr[2] = {&sc3_0, &sc3_1};
+		std::fill_n(d_x, 2u * d, 2.0f);
+		clear_logs();
+		hip->set_scope_context_batched(sp3_arr, sc3_arr, 2u);
+		uint32_t rem = 0u;
+		CHECK(hip->run_layer_split_moe_begin_batched(3u, bitems, 2u, 4u, 8u, shared, 0u, 4096u, true, &rem) == 0);
+		CHECK(hip->run_layer_split_moe_local(3u, 2u) == 0);
+		std::fill_n(d_x, 2u * d, 2.0f); /* restore pre-finish values so steered delta is exact */
+		CHECK(hip->run_layer_split_moe_finish(3u, 2u, shared, 8192u, false, true) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_launches_named("scope_steer_apply_row"), 1);
+		/* Item 0 untouched (write=0), item 1 steered by +0.5f across d elements. */
+		CHECK(std::fabs(sc3_0.writes[3]) < 1e-5f);
+		CHECK(std::fabs(sc3_1.writes[3] - 0.5f * std::sqrt(static_cast<float>(d))) < 1e-4f);
+		CHECK(sc3_1.lens_captured[0] == 1u && std::fabs(sc3_1.lens_hidden[0] - 2.5f) < 1e-5f);
+
+		CHECK(cinder_metal_buf_destroy(shared) == 0);
+		cinder_metal_ctx_destroy(mctx);
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+
+	/* 4. PLE disable_lookup: slot and batched (mixed & all-disabled) skip PLE kernels and history updates. */
+	{
+		TempFile tf;
+		write_qwen4exp_ple_gguf(tf);
+		std::unique_ptr<ModelStore> store;
+		std::string err;
+		CHECK(open_model_store(tf.path, store, &err) == 0);
+		ModelConfig cfg;
+		CHECK(store->parse_model_config(cfg, &err) == 0);
+		CHECK(cfg.has_ple());
+
+		reset_mock();
+		auto hip = create_hip_backend(mock_lib, hsaco);
+		CHECK(hip != nullptr);
+		CHECK(hip->load_model(*store, cfg, 0u, cfg.n_layers, true, true) == 0);
+		CHECK(hip->alloc_state_paged(KvPoolConfig{32u, 4u, 64u}) == 0);
+
+		/* Baseline PLE run on slot 0 pos 0. */
+		const int32_t tok_a = 5;
+		clear_logs();
+		CHECK(hip->set_ple_tokens_slot(0u, &tok_a, 0u, 1u) == 0);
+		CHECK(st()->h2d_memcpy_count > 0);
+		CHECK(hip->embed_tokens(&tok_a, 1u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 0u, 1u) == 0);
+		CHECK(count_launches_named("ple_gate_value") == 1);
+		CHECK(count_launches_named("ple_dilated_conv1d_silu") == 1);
+		CHECK(count_launches_named("ple_add_residual") == 1);
+
+		/* Slot disable_lookup: skips PLE upload in set_ple_tokens_slot and skips PLE kernels in run_layer_range_slot. */
+		scope::ScopePlan dl_plan;
+		dl_plan.disable_lookup = true;
+		const int32_t tok_poison = 12;
+		clear_logs();
+		const int h2d_before = st()->h2d_memcpy_count;
+		hip->set_scope_context(&dl_plan, nullptr);
+		CHECK(hip->set_ple_tokens_slot(0u, &tok_poison, 1u, 1u) == 0);
+		CHECK_EQ(st()->h2d_memcpy_count, h2d_before);
+		CHECK(hip->embed_tokens(&tok_poison, 1u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_slot(0u, cfg.n_layers, 0u, 1u, 1u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_launches_named("ple_gate_value"), 0);
+		CHECK_EQ(count_launches_named("ple_dilated_conv1d_silu"), 0);
+		CHECK_EQ(count_launches_named("ple_add_residual"), 0);
+
+		/* Verify tok_poison was NOT written into slot 0's PLE history at pos 1:
+		 * seed slot 1 with tok_a at pos 0 and nothing (eos=1) at pos 1, then compare uploaded
+		 * PLE embeddings at pos 2 for slot 0 vs slot 1. */
+		CHECK(hip->set_ple_tokens_slot(1u, &tok_a, 0u, 1u) == 0);
+		const int32_t tok_c = 7;
+		clear_logs();
+		CHECK(hip->set_ple_tokens_slot(0u, &tok_c, 2u, 1u) == 0);
+		const mock_hip_copy_record *ple_up0 = nullptr;
+		for (int i = st()->copy_log_count - 1; i >= 0; i--) {
+			if (st()->copy_log[i].kind == MOCK_HIP_COPY_H2D) {
+				ple_up0 = &st()->copy_log[i];
+				break;
+			}
+		}
+		CHECK(ple_up0 != nullptr && ple_up0->bytes == cfg.ple_n_heads * cfg.ple_head_dim * sizeof(float));
+		std::vector<float> emb0(cfg.ple_n_heads * cfg.ple_head_dim);
+		std::memcpy(emb0.data(), ple_up0->dst, ple_up0->bytes);
+
+		clear_logs();
+		CHECK(hip->set_ple_tokens_slot(1u, &tok_c, 2u, 1u) == 0);
+		const mock_hip_copy_record *ple_up1 = nullptr;
+		for (int i = st()->copy_log_count - 1; i >= 0; i--) {
+			if (st()->copy_log[i].kind == MOCK_HIP_COPY_H2D) {
+				ple_up1 = &st()->copy_log[i];
+				break;
+			}
+		}
+		CHECK(ple_up1 != nullptr && ple_up1->bytes == emb0.size() * sizeof(float));
+		std::vector<float> emb1(emb0.size());
+		std::memcpy(emb1.data(), ple_up1->dst, ple_up1->bytes);
+		for (size_t i = 0u; i < emb0.size(); i++)
+			CHECK(emb0[i] == emb1[i]);
+
+		/* Batched mixed disable_lookup: slot 0 disabled, slot 1 enabled. */
+		scope::ScopePlan en_plan;
+		const scope::ScopePlan *mix_plans[2] = {&dl_plan, &en_plan};
+		const BatchItem mix_items[2]         = {{0u, 3u}, {1u, 3u}};
+		const int32_t mix_toks[2]            = {13, 9};
+		hip->set_scope_context_batched(mix_plans, nullptr, 2u);
+		clear_logs();
+		CHECK(hip->set_ple_tokens_batched(mix_items, mix_toks, 2u) == 0);
+		CHECK(hip->embed_tokens(mix_toks, 2u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, mix_items, 2u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		/* Mixed batch runs PLE only for the 1 enabled item: gy == 1 on ple_gate_value and 1 conv1d launch. */
+		const mock_hip_launch_record *pgv = find_launch("ple_gate_value", 0);
+		CHECK(pgv != nullptr);
+		CHECK_EQ(pgv->gy, 1u);
+		CHECK_EQ(count_launches_named("ple_gate_value"), 1);
+		CHECK_EQ(count_launches_named("ple_dilated_conv1d_silu"), 1);
+		CHECK_EQ(count_launches_named("ple_add_residual"), 1);
+
+		/* Batched all-disabled: skips upload and skips all PLE kernels. */
+		const scope::ScopePlan *all_dl_plans[2] = {&dl_plan, &dl_plan};
+		const BatchItem dl_items[2]             = {{0u, 4u}, {1u, 4u}};
+		hip->set_scope_context_batched(all_dl_plans, nullptr, 2u);
+		const int h2d_all_before = st()->h2d_memcpy_count;
+		CHECK(hip->set_ple_tokens_batched(dl_items, mix_toks, 2u) == 0);
+		CHECK_EQ(st()->h2d_memcpy_count, h2d_all_before);
+		CHECK(hip->embed_tokens(mix_toks, 2u) == 0);
+		clear_logs();
+		CHECK(hip->run_layer_range_batched(0u, cfg.n_layers, dl_items, 2u) == 0);
+		hip->set_scope_context(nullptr, nullptr);
+		CHECK_EQ(count_launches_named("ple_gate_value"), 0);
+		CHECK_EQ(count_launches_named("ple_dilated_conv1d_silu"), 0);
+		CHECK_EQ(count_launches_named("ple_add_residual"), 0);
+	}
+	CHECK_EQ(st()->active_allocs, 0);
+	CHECK_EQ(st()->host_malloc_count, st()->host_free_count);
+	std::printf("  [PASS] HipBackend & Inkling2HipBackend: steering, null-capture batched, split-MoE, PLE disable_lookup\n");
+}
+
 } /* namespace */
 
 int main(int argc, char **argv)
@@ -1475,6 +2114,7 @@ int main(int argc, char **argv)
 	test_hip_backend_mhc_and_glm5_reads_and_head(mock_path, elf_hsaco.path);
 	test_inkling2_hip_scope_capture_and_head(mock_path, elf_hsaco.path);
 	test_head_chunking_state_preservation_and_errors(mock_path, elf_hsaco.path);
+	test_hip_steering_and_disable_lookup(mock_path, elf_hsaco.path);
 
 	if (g_failures > 0) {
 		std::fprintf(stderr, "test_engine_scope_hip_mock: %d FAILED\n", g_failures);

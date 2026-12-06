@@ -2587,3 +2587,67 @@ extern "C" __global__ __launch_bounds__(256) void ple_add_residual(float       *
 			       : (static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model) + d);
 	hidden[gid] += gated[gid] + conv_out[c_idx];
 }
+
+/* -------------------------------------------------------------------------- */
+/* Cinder Scope: scope_steer_apply_row                                        */
+/*   Applies orthonormal projection removal (k < n_remove) and optional       */
+/*   additive shift to every stream s in [0, hc_mult) of token `row_offset`.  */
+/*   Grid: (hc_mult, 1, 1), Block: (256, 1, 1)                                */
+/* -------------------------------------------------------------------------- */
+
+extern "C" __global__ __launch_bounds__(256) void scope_steer_apply_row(
+	float       *hidden,
+	const float *remove_basis,
+	const float *add_vec,
+	uint32_t     d_model,
+	uint32_t     hc_mult,
+	uint32_t     n_remove,
+	uint32_t     has_add,
+	uint32_t     row_offset)
+{
+	const uint32_t s       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (s >= hc_mult || d_model == 0u)
+		return;
+
+	float *row = hidden +
+		     (static_cast<uint64_t>(row_offset) * static_cast<uint64_t>(hc_mult) +
+		      static_cast<uint64_t>(s)) *
+			     static_cast<uint64_t>(d_model);
+
+	__shared__ float sh_sum[32];
+
+	for (uint32_t k = 0u; k < n_remove; k++) {
+		const float *u = remove_basis + static_cast<uint64_t>(k) * static_cast<uint64_t>(d_model);
+		float acc = 0.0f;
+		for (uint32_t i = tid; i < d_model; i += tg_size)
+			acc = fmaf(row[i], u[i], acc);
+		acc = wave32_sum(acc);
+		if (lane == 0u)
+			sh_sum[warp] = acc;
+		__syncthreads();
+
+		if (warp == 0u) {
+			float v = (lane < n_warps) ? sh_sum[lane] : 0.0f;
+			v = wave32_sum(v);
+			if (lane == 0u)
+				sh_sum[0] = v;
+		}
+		__syncthreads();
+
+		const float proj = sh_sum[0];
+		for (uint32_t i = tid; i < d_model; i += tg_size)
+			row[i] = fmaf(-proj, u[i], row[i]);
+		__syncthreads();
+	}
+
+	if (has_add != 0u) {
+		for (uint32_t i = tid; i < d_model; i += tg_size)
+			row[i] += add_vec[i];
+	}
+}

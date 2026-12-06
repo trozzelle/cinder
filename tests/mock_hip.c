@@ -442,6 +442,37 @@ hipError_t hipModuleLaunchKernel(hipFunction_t fn,
 			g_st.launch_kv_write_legacy++;
 		else if (strcmp(nm, "gqa_attention") == 0)
 			g_st.launch_gqa_legacy++;
+		else if (strcmp(nm, "scope_steer_apply_row") == 0 && params != NULL) {
+			float       *hidden       = *(float **)params[0];
+			const float *remove_basis = *(const float **)params[1];
+			const float *add_vec      = *(const float **)params[2];
+			const uint32_t d_model    = *(const uint32_t *)params[3];
+			const uint32_t hc_mult    = *(const uint32_t *)params[4];
+			const uint32_t n_remove   = *(const uint32_t *)params[5];
+			const uint32_t has_add    = *(const uint32_t *)params[6];
+			const uint32_t row_offset = *(const uint32_t *)params[7];
+			if (hidden && d_model > 0u && hc_mult > 0u) {
+				const uint32_t n_streams = (gx < hc_mult) ? gx : hc_mult;
+				for (uint32_t s = 0u; s < n_streams; s++) {
+					float *row = hidden +
+						     ((size_t)row_offset * (size_t)hc_mult + (size_t)s) *
+							     (size_t)d_model;
+					for (uint32_t k = 0u; k < n_remove && remove_basis != NULL; k++) {
+						const float *u = remove_basis + (size_t)k * (size_t)d_model;
+						double dot = 0.0;
+						for (uint32_t i = 0u; i < d_model; i++)
+							dot += (double)row[i] * (double)u[i];
+						const float proj = (float)dot;
+						for (uint32_t i = 0u; i < d_model; i++)
+							row[i] -= proj * u[i];
+					}
+					if (has_add != 0u && add_vec != NULL) {
+						for (uint32_t i = 0u; i < d_model; i++)
+							row[i] += add_vec[i];
+					}
+				}
+			}
+		}
 	}
 	g_st.launch_count++;
 	g_st.pending_async_ops++;
