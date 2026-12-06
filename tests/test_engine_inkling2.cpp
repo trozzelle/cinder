@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -411,9 +412,35 @@ struct Loaded {
 	std::unique_ptr<ComputeBackend> be;
 };
 
+/* Per-process scratch directory; removed at exit so a CHECK that returns early
+ * (skipping its own unlink) cannot leave model files behind. */
+struct ScratchDir {
+	std::filesystem::path dir;
+	ScratchDir()
+	{
+		dir = std::filesystem::temp_directory_path() / ("cinder_inkling2_" + std::to_string(getpid()));
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+		std::filesystem::create_directories(dir, ec);
+		if (ec || !std::filesystem::is_directory(dir, ec)) {
+			std::fprintf(stderr, "FAIL: create scratch dir %s: %s\n",
+				     dir.c_str(), ec.message().c_str());
+			std::exit(1);
+		}
+	}
+	~ScratchDir()
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(dir, ec);
+	}
+	ScratchDir(const ScratchDir &) = delete;
+	ScratchDir &operator=(const ScratchDir &) = delete;
+};
+
 std::string tmp_path(const char *tag)
 {
-	return "/tmp/cinder_inkling2_" + std::string(tag) + "_" + std::to_string(getpid()) + ".gguf";
+	static ScratchDir scratch;
+	return (scratch.dir / (std::string(tag) + ".gguf")).string();
 }
 
 int load(const std::string &path, Loaded &m, uint32_t slots = 2u)

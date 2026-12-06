@@ -7,11 +7,14 @@
 
 #include <arpa/inet.h>
 #include <cassert>
+#include <climits>
 #include <chrono>
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -23,11 +26,77 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 using namespace cinder;
 using namespace cinder::scope;
 namespace fs = std::filesystem;
 static fs::path g_self_dir;
+static fs::path g_tmp_root;
+
+/* Removes the per-process scratch directory (model files and scope state) on
+ * every normal exit path, including early returns and exit(). */
+struct TmpRootGuard {
+	~TmpRootGuard()
+	{
+		std::error_code ec;
+		if (!g_tmp_root.empty())
+			fs::remove_all(g_tmp_root, ec);
+	}
+};
+
+/* Directory holding the running binary, so sibling tools resolve even when the
+ * test is launched through PATH (where argv[0] has no directory component). */
+static fs::path resolve_self_dir(const char *argv0)
+{
+#ifdef __APPLE__
+	uint32_t size = 0;
+	_NSGetExecutablePath(nullptr, &size);
+	std::vector<char> buf(size + 1u, '\0');
+	if (size > 0 && _NSGetExecutablePath(buf.data(), &size) == 0) {
+		char resolved[PATH_MAX];
+		if (::realpath(buf.data(), resolved) != nullptr)
+			return fs::path(resolved).parent_path();
+	}
+#endif
+	return fs::weakly_canonical(fs::path(argv0)).parent_path();
+}
+
+/* Runs argv[0] with the given arguments, discarding its output, and returns its
+ * exit status (or -1 if it did not exit normally). No shell is involved, so
+ * paths containing spaces or metacharacters are passed through verbatim. */
+static int run_quiet(const std::vector<std::string> &args)
+{
+	std::vector<char *> argv;
+	argv.reserve(args.size() + 1u);
+	for (const std::string &a : args)
+		argv.push_back(const_cast<char *>(a.c_str()));
+	argv.push_back(nullptr);
+
+	pid_t pid = ::fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		int devnull = ::open("/dev/null", O_WRONLY);
+		if (devnull >= 0) {
+			::dup2(devnull, STDOUT_FILENO);
+			::dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO)
+				::close(devnull);
+		}
+		::execv(argv[0], argv.data());
+		::_exit(127);
+	}
+	int status = 0;
+	while (::waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
 
 
 static int connect_loopback(uint16_t port)
@@ -151,11 +220,12 @@ static void test_helpers()
 
 static void test_server_integration()
 {
-	const fs::path gguf_path = fs::temp_directory_path() / "cinder_test_scope_server.gguf";
-	const fs::path scope_dir = fs::temp_directory_path() / ("cinder_test_scope_dir_" + std::to_string(::getpid()));
+	const fs::path gguf_path = g_tmp_root / "model.gguf";
+	const fs::path scope_dir = g_tmp_root / "scope_dir";
 	std::error_code ec;
 	fs::remove_all(scope_dir, ec);
 	fs::remove(gguf_path);
+	fs::create_directories(gguf_path.parent_path(), ec);
 	write_ascii_llama_gguf(gguf_path.string());
 	ServerOptions sopts;
 	sopts.engine.model_path = gguf_path.string();
@@ -652,8 +722,7 @@ static void write_ascii_ink2_moe_gguf(const std::string &path, uint32_t seed)
 
 static void test_wave2_dense_and_moe()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w2_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w2";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -1508,8 +1577,7 @@ static int http_json_call_hdrs(uint16_t                                         
 
 static void test_wave3_steering_words_and_edit()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w3_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w3";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -1918,19 +1986,16 @@ static void test_wave3_steering_words_and_edit()
 	{
 		const fs::path infer_bin = g_self_dir / "cinder-infer";
 		assert(fs::exists(infer_bin));
-		const std::string cmd =
-		    infer_bin.string() + " --mode cpu --model " + model_path.string() +
-		    " --scope-dir " + scope_dir.string() +
-		    " --scope-model synth-steer --steer warm@2.0/0 --max-tokens 2 --temp 0 --prompt abc >/dev/null 2>&1";
-		int rc = std::system(cmd.c_str());
-		assert(WIFEXITED(rc) && WEXITSTATUS(rc) == 0);
+		const int rc = run_quiet({infer_bin.string(), "--mode", "cpu", "--model", model_path.string(),
+		                          "--scope-dir", scope_dir.string(), "--scope-model", "synth-steer",
+		                          "--steer", "warm@2.0/0", "--max-tokens", "2", "--temp", "0",
+		                          "--prompt", "abc"});
+		assert(rc == 0);
 
 		/* Invalid --steer syntax fails fast (exit 2) before loading --model */
-		const std::string bad_cmd =
-		    infer_bin.string() +
-		    " --mode cpu --model /nonexistent/model.gguf --steer invalid@@@spec >/dev/null 2>&1";
-		int bad_rc = std::system(bad_cmd.c_str());
-		assert(WIFEXITED(bad_rc) && WEXITSTATUS(bad_rc) == 2);
+		const int bad_rc = run_quiet({infer_bin.string(), "--mode", "cpu", "--model",
+		                              "/nonexistent/model.gguf", "--steer", "invalid@@@spec"});
+		assert(bad_rc == 2);
 	}
 
 	fs::remove_all(root, ec);
@@ -1938,8 +2003,7 @@ static void test_wave3_steering_words_and_edit()
 
 static void test_wave3_ple_lookup()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w3_ple_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w3_ple";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -2178,8 +2242,7 @@ static void test_wave3_ple_lookup()
 
 static void test_wave4_scope_jobs()
 {
-	const std::string pid_s = std::to_string(::getpid());
-	const fs::path    root  = fs::temp_directory_path() / ("cinder_scope_w4_" + pid_s);
+	const fs::path    root  = g_tmp_root / "w4";
 	std::error_code   ec;
 	fs::remove_all(root, ec);
 	fs::create_directories(root, ec);
@@ -2629,7 +2692,17 @@ static void test_wave4_scope_jobs()
 int main(int argc, char **argv)
 {
 	assert(argc >= 1 && argv[0] != nullptr);
-	g_self_dir = fs::weakly_canonical(fs::path(argv[0])).parent_path();
+	g_self_dir = resolve_self_dir(argv[0]);
+	g_tmp_root = fs::temp_directory_path() / ("cinder_scope_srv_" + std::to_string(::getpid()));
+	static TmpRootGuard tmp_guard;
+	{
+		std::error_code ec;
+		fs::remove_all(g_tmp_root, ec);
+		fs::create_directories(g_tmp_root, ec);
+		assert(!ec);
+	}
+	/* Anything that falls back to the default scope location stays inside the scratch tree. */
+	::setenv("CINDER_SCOPE_DIR", (g_tmp_root / "default_scope").c_str(), 1);
 	test_helpers();
 	test_server_integration();
 	test_non_loopback_trace_and_not_ready();

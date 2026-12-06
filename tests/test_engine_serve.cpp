@@ -7906,6 +7906,20 @@ int main(int argc, char **argv)
 
 	fs::path tmp_dir = fs::temp_directory_path() / ("cinder_serve_test_" + std::to_string(getpid()));
 	fs::remove_all(tmp_dir);
+	/* Removes the scratch tree (models and scope state) on every return path. */
+	struct TmpDirGuard {
+		const fs::path &dir;
+		~TmpDirGuard()
+		{
+			std::error_code ec;
+			fs::remove_all(dir, ec);
+		}
+	} tmp_guard{tmp_dir};
+
+	/* Keep every CinderServer/ScopeServer off the user's live scope store. */
+	const fs::path scope_dir = tmp_dir / "scope";
+	fs::create_directories(scope_dir);
+	::setenv("CINDER_SCOPE_DIR", scope_dir.c_str(), 1);
 	fs::path q35_dir = tmp_dir / "q35";
 	create_tiny_qwen35_dir(q35_dir);
 	fs::path q3_json_dir = tmp_dir / "q3_json";
@@ -7958,8 +7972,6 @@ int main(int argc, char **argv)
 		test_serve_kv_pool_quant_and_enospc(q35_dir, /*cpu_only=*/false);
 		test_serve_single_slot_kv_pool_cap_and_cleanup(q35_dir, /*cpu_only=*/false);
 	}
-
-	fs::remove_all(tmp_dir);
 
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_engine_serve: %d FAILURES\n", g_fails);
