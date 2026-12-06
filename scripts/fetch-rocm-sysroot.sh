@@ -22,18 +22,18 @@ if [[ -f "$ROCM_DIR/include/hip/hip_runtime.h" ]] &&
   echo "fetch-rocm-sysroot: already present at $ROCM_DIR"
 else
   mkdir -p "$SYSROOT"
-  TMPDIR="$(mktemp -d)"
-  trap 'rm -rf "$TMPDIR"' EXIT
+  WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cinder-rocm.XXXXXX")"
+  trap 'rm -rf "$WORK_DIR"' EXIT
 
   for spec in "h/hip-dev/$HIP_DEV_DEB" "r/rocm-device-libs/$DEV_LIBS_DEB"; do
     deb_name="$(basename "$spec")"
     echo "==> Downloading $deb_name"
-    curl -fSL "$ROCM_APT_BASE/$spec" -o "$TMPDIR/$deb_name"
-    extract_dir="$TMPDIR/extract-${deb_name%.deb}"
+    curl -fSL "$ROCM_APT_BASE/$spec" -o "$WORK_DIR/$deb_name"
+    extract_dir="$WORK_DIR/extract-${deb_name%.deb}"
     mkdir -p "$extract_dir"
     (
       cd "$extract_dir"
-      ar x "$TMPDIR/$deb_name"
+      ar x "$WORK_DIR/$deb_name"
       shopt -s nullglob
       for archive in data.tar.*; do
         tar -xf "$archive" -C "$SYSROOT"
@@ -51,7 +51,15 @@ fi
 # Provide <rocm>/bin/hipcc pointing at scripts/cinder-hipcc.sh so tools that
 # derive ROCM_PATH from dirname(dirname(hipcc)) find headers and bitcode.
 mkdir -p "$ROCM_DIR/bin"
-ln -sf "$ROOT/scripts/cinder-hipcc.sh" "$ROCM_DIR/bin/hipcc"
+if [[ "$SYSROOT" == "$ROOT/build" || "$SYSROOT" == "$ROOT/build/"* ]]; then
+  # Relative link keeps an in-tree sysroot valid if the checkout is moved.
+  rel_dir="${ROCM_DIR#"$ROOT/"}/bin"
+  up=""
+  while [[ "$rel_dir" == */* ]]; do rel_dir="${rel_dir%/*}"; up="../$up"; done
+  ln -sf "../${up}scripts/cinder-hipcc.sh" "$ROCM_DIR/bin/hipcc"
+else
+  ln -sf "$ROOT/scripts/cinder-hipcc.sh" "$ROCM_DIR/bin/hipcc"
+fi
 
 [[ -f "$ROCM_DIR/include/hip/hip_runtime.h" ]] || { echo "fetch-rocm-sysroot: missing hip_runtime.h" >&2; exit 1; }
 [[ -f "$ROCM_DIR/amdgcn/bitcode/ocml.bc" ]] || { echo "fetch-rocm-sysroot: missing ocml.bc" >&2; exit 1; }

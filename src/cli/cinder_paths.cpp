@@ -250,7 +250,8 @@ std::string find_libexec_binary(const InstallPaths &p, const std::string &name)
 			candidates.push_back(p.root + "/third_party/hrx-system/build-cinder/libamdf/tool/amdf-info/amdf-info");
 		if (name == "loom-serve")
 			candidates.push_back(p.root + "/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve/loom-serve");
-		if (name == "llama-server" || name == "llama-bench" || name == "llama-cli")
+		if (name == "llama-completion" || name == "llama-bench" || name == "test-backend-ops" ||
+		    name == "test-backend-sched-inputs")
 			candidates.push_back(p.bin_dir + "/llama-vulkan/bin/" + name);
 		if (name == "cinder_dock_agent.py")
 			candidates.push_back(p.root + "/tools/cinder_dock_agent.py");

@@ -4,11 +4,12 @@
 # user-facing command. Installs and manage macOS launchd LaunchAgents for:
 #   - com.cinder.cinderd     (zero-SIP AMD RDNA 4 userspace GPU daemon)
 #   - com.cinder.loom-serve  (optional local loom-serve HTTP inference server)
-#   - com.cinder.dock-agent  (optional Negent Dockr ESP32 telemetry publisher)
+#   - com.cinder.dock-agent  (optional Negent Dockr ESP32 telemetry publisher;
+#                             installed only when --dock-host is given)
 
 set -euo pipefail
 shopt -u patsub_replacement 2>/dev/null || true
-export PATH="/opt/homebrew/bin:$PATH"
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
@@ -21,7 +22,7 @@ LABEL_DOCK="com.cinder.dock-agent"
 SERVICES_UP=("$LABEL_CINDERD" "$LABEL_LOOM" "$LABEL_DOCK")
 SERVICES_DOWN=("$LABEL_DOCK" "$LABEL_LOOM" "$LABEL_CINDERD")
 
-SOCK="/tmp/cinderd.sock"
+SOCK="${CINDER_SOCKET:-/tmp/cinderd.sock}"
 SLABS="8"
 MAX_SLABS="16"
 SLAB_MIB="64"
@@ -33,8 +34,8 @@ LOOM_LISTEN="127.0.0.1:18080"
 LOOM_POOL_BACKING="fixed"
 LOOM_SPIN_NS="4294967295"
 
-ENABLE_DOCK=1
-DOCK_HOST="http://negent-dockr.local"
+ENABLE_DOCK=0
+DOCK_HOST=""
 DOCK_FALLBACK_HOST=""
 DOCK_INTERVAL="2"
 DOCK_VOLUME=""
@@ -61,11 +62,12 @@ Install options:
   --preset NAME              loom-serve preset (default: $LOOM_PRESET)
   --listen ADDR              loom-serve listen host:port (default: $LOOM_LISTEN)
   --no-loom                  Install cinderd without com.cinder.loom-serve
-  --dock-host URL            Primary Negent Dockr URL (default: $DOCK_HOST)
+  --dock-host URL            Primary Negent Dockr URL; installs com.cinder.dock-agent
+                             (omitted by default: no dock-agent)
   --dock-fallback-host URL   Fallback Negent Dockr URL (e.g. http://192.0.2.10)
   --dock-interval SEC        Telemetry push interval (default: $DOCK_INTERVAL)
   --dock-volume PATH         Specific /Volumes/<name> mount to report
-  --no-dock                  Do not install com.cinder.dock-agent
+  --no-dock                  Do not install com.cinder.dock-agent (default)
 EOF
 }
 
@@ -79,8 +81,8 @@ require_arg() {
 
 find_python3() {
   local cand
-  for cand in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-    if [[ -x "$cand" ]]; then
+  for cand in "${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin/python3}" /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
       printf '%s' "$cand"
       return 0
     fi
@@ -181,7 +183,7 @@ EOF
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>$(xml_escape "${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")</string>
 EOF
     if [[ ${#env_pairs[@]} -gt 0 ]]; then
       for pair in "${env_pairs[@]}"; do
@@ -234,7 +236,7 @@ while [[ $# -gt 0 ]]; do
     --preset) require_arg "$1" $#; LOOM_PRESET="$2"; shift 2 ;;
     --listen) require_arg "$1" $#; LOOM_LISTEN="$2"; shift 2 ;;
     --no-loom) ENABLE_LOOM=0; shift ;;
-    --dock-host) require_arg "$1" $#; DOCK_HOST="$2"; shift 2 ;;
+    --dock-host) require_arg "$1" $#; DOCK_HOST="$2"; ENABLE_DOCK=1; shift 2 ;;
     --dock-fallback-host) require_arg "$1" $#; DOCK_FALLBACK_HOST="$2"; shift 2 ;;
     --dock-interval) require_arg "$1" $#; DOCK_INTERVAL="$2"; shift 2 ;;
     --dock-volume) require_arg "$1" $#; DOCK_VOLUME="$2"; shift 2 ;;
@@ -266,7 +268,12 @@ case "$cmd" in
       bootout_label "$lbl"
     done
 
-    write_plist "$LABEL_CINDERD" "Interactive" "30" "$LOGS_DIR/cinderd.log" -- \
+    cinderd_env=()
+    if [[ -n "${CINDER_TINYGPU_APP:-}" ]]; then
+      cinderd_env+=("CINDER_TINYGPU_APP=$CINDER_TINYGPU_APP")
+    fi
+    write_plist "$LABEL_CINDERD" "Interactive" "30" "$LOGS_DIR/cinderd.log" \
+      ${cinderd_env[@]+"${cinderd_env[@]}"} -- \
       "$ROOT/build/cinderd" \
       --socket "$SOCK" \
       --slabs "$SLABS" \
@@ -378,7 +385,10 @@ case "$cmd" in
       echo "=== loom-serve ==="
       echo "  not installed"
     else
-      loom_url="$(listen_to_client_url "$LOOM_LISTEN")"
+      loom_listen="$LOOM_LISTEN"
+      installed_listen="$(sed -n 's|.*<string>--listen=\(.*\)</string>.*|\1|p' "$(plist_path "$LABEL_LOOM")" | head -n 1)"
+      [[ -z "$installed_listen" ]] || loom_listen="$installed_listen"
+      loom_url="$(listen_to_client_url "$loom_listen")"
       echo "=== loom-serve ($loom_url) ==="
       if loom_json="$(curl -fsS -m 2 "${loom_url}/v1/status" 2>/dev/null)"; then
         if pybin="$(find_python3)"; then

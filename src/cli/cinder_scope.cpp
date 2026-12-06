@@ -1612,10 +1612,11 @@ int cmd_scope_switch(const InstallPaths &paths, const ScopeSwitchArgs &args)
 		return 1;
 	}
 
-	if (is_managed_service_loaded("com.cinder.serve")) {
-		std::printf("Stopping managed com.cinder.serve LaunchAgent...\n");
+	/* Either managed server (cinder-serve or loom-serve) would hold the port / GPU being switched. */
+	for (const std::string &label : list_running_managed_servers()) {
+		std::printf("Stopping managed %s LaunchAgent...\n", label.c_str());
 		std::fflush(stdout);
-		stop_managed_service("com.cinder.serve");
+		stop_managed_service(label);
 	}
 	if (!stop_recorded_cinder_serve()) {
 		std::fprintf(stderr, "cinder scope switch: failed to stop previous cinder-serve\n");

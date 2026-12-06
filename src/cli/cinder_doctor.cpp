@@ -419,12 +419,17 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 		if (!probes.file_exists || !probes.file_exists(metal_lib))
 			missing.push_back("libcinder_metal.dylib");
 
-		const std::string hip_lib = (paths.mode == LayoutMode::Installed)
-						    ? (paths.lib_dir + "/libamdhip64.dylib")
-						    : (paths.bin_dir + "/hip/libamdhip64.dylib");
-		const std::string hsaco = (paths.mode == LayoutMode::Installed)
-						  ? (paths.share_dir + "/r9700_ops.hsaco")
-						  : (paths.bin_dir + "/engine/r9700_ops.hsaco");
+		/* CINDER_HIP_LIB / CINDER_HSACO overrides win; otherwise the layout default is probed. */
+		std::string hip_lib = find_hip_library(paths);
+		if (hip_lib.empty())
+			hip_lib = (paths.mode == LayoutMode::Installed)
+					  ? (paths.lib_dir + "/libamdhip64.dylib")
+					  : (paths.bin_dir + "/hip/libamdhip64.dylib");
+		std::string hsaco = find_hsaco_file(paths);
+		if (hsaco.empty())
+			hsaco = (paths.mode == LayoutMode::Installed)
+					? (paths.share_dir + "/r9700_ops.hsaco")
+					: (paths.bin_dir + "/engine/r9700_ops.hsaco");
 		const bool has_hip   = probes.file_exists && probes.file_exists(hip_lib);
 		const bool has_hsaco = probes.file_exists && probes.file_exists(hsaco);
 

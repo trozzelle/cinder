@@ -503,6 +503,7 @@ struct ChildExecOutcome {
 /* Spawn argv in its own process group, wait while monitoring signals & cancel_requested,
  * and escalate SIGTERM -> SIGKILL to the entire process group on abort. */
 ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
+				     const std::string &sock_path,
 				     const GpuJobRecord &job,
 				     const GpuPlatformOps &ops,
 				     bool detached_stdio)
@@ -565,6 +566,8 @@ ChildExecOutcome run_child_in_pgroup(const std::string &state_dir,
 
 		::setenv("CINDER_GPU_DEVICES", dev_env.c_str(), 1);
 		::setenv("CINDER_GPU_JOB_ID", job.id.c_str(), 1);
+		if (!sock_path.empty())
+			::setenv("CINDER_SOCKET", sock_path.c_str(), 1);
 
 		std::vector<char *> cargv;
 		cargv.reserve(job.argv.size() + 1u);
@@ -793,7 +796,7 @@ int run_gpu_worker_loop(const std::string &state_dir,
 		return 0;
 	}
 
-	ChildExecOutcome outcome = run_child_in_pgroup(state_dir, acquired_job, ops, /*detached_stdio=*/true);
+	ChildExecOutcome outcome = run_child_in_pgroup(state_dir, sock_path, acquired_job, ops, /*detached_stdio=*/true);
 
 	{
 		std::string err;
@@ -1260,7 +1263,7 @@ int cmd_gpu_run(const std::vector<std::string> &args, const GpuPlatformOps &ops)
 		return 128 + sig;
 	}
 
-	ChildExecOutcome outcome = run_child_in_pgroup(state_dir, job, ops, /*detached_stdio=*/false);
+	ChildExecOutcome outcome = run_child_in_pgroup(state_dir, sock_path, job, ops, /*detached_stdio=*/false);
 
 	{
 		std::string ignore_err;

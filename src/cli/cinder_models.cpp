@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cerrno>
 #include <climits>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -580,14 +581,58 @@ int run_subprocess_capture(const std::vector<std::string> &argv,
 	return 128;
 }
 
+/*
+ * Path of the live temp header file, readable from signal handlers so an
+ * interrupted `cinder pull` never leaves a bearer token behind.
+ */
+char g_hdr_cleanup_path[PATH_MAX];
+struct sigaction g_hdr_old_int;
+struct sigaction g_hdr_old_term;
+struct sigaction g_hdr_old_hup;
+
+void hdr_cleanup_signal_handler(int sig)
+{
+	if (g_hdr_cleanup_path[0] != '\0')
+		::unlink(g_hdr_cleanup_path);
+	struct sigaction dfl {};
+	dfl.sa_handler = SIG_DFL;
+	sigemptyset(&dfl.sa_mask);
+	::sigaction(sig, &dfl, nullptr);
+	::raise(sig);
+}
+
 /* RAII temporary 0600 header file for curl (-H @<path>) so HF tokens never appear in argv. */
 struct TempHeaderFile {
 	std::string path;
+	bool        handlers_installed = false;
 
 	~TempHeaderFile()
 	{
 		if (!path.empty())
 			::unlink(path.c_str());
+		release_handlers();
+	}
+
+	void install_handlers()
+	{
+		struct sigaction act {};
+		act.sa_handler = hdr_cleanup_signal_handler;
+		sigemptyset(&act.sa_mask);
+		::sigaction(SIGINT, &act, &g_hdr_old_int);
+		::sigaction(SIGTERM, &act, &g_hdr_old_term);
+		::sigaction(SIGHUP, &act, &g_hdr_old_hup);
+		handlers_installed = true;
+	}
+
+	void release_handlers()
+	{
+		if (!handlers_installed)
+			return;
+		::sigaction(SIGINT, &g_hdr_old_int, nullptr);
+		::sigaction(SIGTERM, &g_hdr_old_term, nullptr);
+		::sigaction(SIGHUP, &g_hdr_old_hup, nullptr);
+		g_hdr_cleanup_path[0] = '\0';
+		handlers_installed = false;
 	}
 
 	int create_auth(const std::string &token, std::string &err)
@@ -598,7 +643,16 @@ struct TempHeaderFile {
 				return -EINVAL;
 			}
 		}
-		std::string tmpl = "/tmp/cinder_hf_hdr_XXXXXX";
+		std::string tmp_dir = "/tmp";
+		if (const char *env = std::getenv("TMPDIR"); env && env[0] != '\0')
+			tmp_dir = env;
+		while (tmp_dir.size() > 1u && tmp_dir.back() == '/')
+			tmp_dir.pop_back();
+		std::string tmpl = tmp_dir + "/cinder_hf_hdr_XXXXXX";
+		if (tmpl.size() >= sizeof(g_hdr_cleanup_path)) {
+			err = "TMPDIR path is too long for the temp header file";
+			return -ENAMETOOLONG;
+		}
 		std::vector<char> buf(tmpl.begin(), tmpl.end());
 		buf.push_back('\0');
 		int fd = ::mkstemp(buf.data());
@@ -607,11 +661,14 @@ struct TempHeaderFile {
 			return -errno;
 		}
 		path = buf.data();
+		std::memcpy(g_hdr_cleanup_path, buf.data(), buf.size());
+		install_handlers();
 		if (::fchmod(fd, 0600) != 0) {
 			int e = errno;
 			::close(fd);
 			::unlink(path.c_str());
 			path.clear();
+			release_handlers();
 			err = std::string("failed to chmod temp header file: ") + std::strerror(e);
 			return -e;
 		}
@@ -626,6 +683,7 @@ struct TempHeaderFile {
 				::close(fd);
 				::unlink(path.c_str());
 				path.clear();
+				release_handlers();
 				err = std::string("failed writing temp header file: ") + std::strerror(e);
 				return -e;
 			}
@@ -636,22 +694,40 @@ struct TempHeaderFile {
 	}
 };
 
+} /* namespace */
+
+/* Token precedence: --token, $HF_TOKEN, $HF_TOKEN_PATH, $HF_HOME/token, $XDG_CACHE_HOME/huggingface/token, ~/.cache/huggingface/token. */
 std::string resolve_hf_token(const std::string &cli_token)
 {
 	if (!cli_token.empty())
 		return trim_ws(cli_token);
 	if (const char *env = std::getenv("HF_TOKEN"); env && env[0] != '\0')
 		return trim_ws(env);
-	if (const char *home = std::getenv("HOME"); home && home[0] != '\0') {
-		std::ifstream ifs(std::string(home) + "/.cache/huggingface/token");
-		if (ifs.is_open()) {
-			std::ostringstream oss;
-			oss << ifs.rdbuf();
-			return trim_ws(oss.str());
-		}
+
+	std::vector<std::string> token_files;
+	if (const char *p = std::getenv("HF_TOKEN_PATH"); p && p[0] != '\0')
+		token_files.emplace_back(p);
+	if (const char *hf_home = std::getenv("HF_HOME"); hf_home && hf_home[0] != '\0')
+		token_files.push_back(std::string(hf_home) + "/token");
+	if (const char *xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0')
+		token_files.push_back(std::string(xdg) + "/huggingface/token");
+	if (const char *home = std::getenv("HOME"); home && home[0] != '\0')
+		token_files.push_back(std::string(home) + "/.cache/huggingface/token");
+
+	for (const auto &file : token_files) {
+		std::ifstream ifs(file);
+		if (!ifs.is_open())
+			continue;
+		std::ostringstream oss;
+		oss << ifs.rdbuf();
+		std::string tok = trim_ws(oss.str());
+		if (!tok.empty())
+			return tok;
 	}
 	return {};
 }
+
+namespace {
 
 int compute_file_sha256(const std::string &path, std::string &out_hex, std::string &err)
 {

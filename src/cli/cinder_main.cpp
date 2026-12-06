@@ -235,6 +235,29 @@ int cmd_engine_passthrough(const InstallPaths &paths,
 	return exec_binary(find_libexec_binary(paths, bin_name), args);
 }
 
+/* Set `name` to `value` unless the caller already exported a non-empty value. */
+void setenv_keep_caller(const char *name, const std::string &value)
+{
+	if (const char *cur = std::getenv(name); cur && cur[0] != '\0')
+		return;
+	::setenv(name, value.c_str(), 1);
+}
+
+/* Directories searched by name for `cinder exec` children, in lookup order. */
+std::vector<std::string> exec_path_dirs(const InstallPaths &paths)
+{
+	std::vector<std::string> dirs;
+	if (paths.mode == LayoutMode::InTree) {
+		dirs.push_back(paths.bin_dir + "/hip");
+		dirs.push_back(paths.bin_dir + "/llama-vulkan/bin");
+		dirs.push_back(paths.root + "/third_party/hrx-system/build-cinder/loom/src/loom/tools/loom-serve");
+		dirs.push_back(paths.root + "/third_party/hrx-system/build-cinder/libamdf/tool/amdf-info");
+	}
+	if (!paths.libexec_dir.empty())
+		dirs.push_back(paths.libexec_dir);
+	return dirs;
+}
+
 int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 {
 	if (args.empty() || args[0] == "-h" || args[0] == "--help") {
@@ -281,11 +304,11 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 					     "Install it with: cinder runtime install hip  (or 'make hip')\n");
 			return 1;
 		}
-		::setenv("CINDER_HIP_LIB", hip.c_str(), 1);
-		::setenv("CINDER_ROCM_PATH", paths.rocm_sysroot.c_str(), 1);
+		setenv_keep_caller("CINDER_HIP_LIB", hip);
+		setenv_keep_caller("CINDER_ROCM_PATH", paths.rocm_sysroot);
 		const std::string hsaco = find_hsaco_file(paths);
 		if (!hsaco.empty())
-			::setenv("CINDER_HSACO", hsaco.c_str(), 1);
+			setenv_keep_caller("CINDER_HSACO", hsaco);
 	} else if (runtime == "hsa") {
 		const std::string hsa = find_hsa_library(paths);
 		if (hsa.empty()) {
@@ -293,7 +316,7 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 					     "Install it with: cinder runtime install hsa  (or 'make hsa')\n");
 			return 1;
 		}
-		::setenv("CINDER_HSA_LIB", hsa.c_str(), 1);
+		setenv_keep_caller("CINDER_HSA_LIB", hsa);
 		size_t slash = hsa.rfind('/');
 		if (slash != std::string::npos) {
 			std::string dir = hsa.substr(0u, slash);
@@ -309,12 +332,21 @@ int cmd_exec(const InstallPaths &paths, const std::vector<std::string> &args)
 		return 2;
 	}
 
-	/* Prepend libexec_dir to PATH so bundled tools (hrx-info, llama-bench, loom-serve, amdf-info) resolve by name. */
-	if (!paths.libexec_dir.empty()) {
-		std::string new_path = paths.libexec_dir;
-		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0')
-			new_path += std::string(":") + cur;
-		::setenv("PATH", new_path.c_str(), 1);
+	/* Prepend bundled tool dirs (hrx-info, llama-bench, loom-serve, amdf-info) to PATH so they resolve by name. */
+	{
+		std::string new_path;
+		for (const auto &dir : exec_path_dirs(paths)) {
+			if (!new_path.empty())
+				new_path += ':';
+			new_path += dir;
+		}
+		if (const char *cur = std::getenv("PATH"); cur && cur[0] != '\0') {
+			if (!new_path.empty())
+				new_path += ':';
+			new_path += cur;
+		}
+		if (!new_path.empty())
+			::setenv("PATH", new_path.c_str(), 1);
 	}
 
 	std::vector<char *> cargv;

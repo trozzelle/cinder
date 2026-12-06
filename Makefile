@@ -221,7 +221,19 @@ all: cli probe smoke cinderd cinder-stat test-cinder-cli test-cinder-models-chat
 
 lib-cinder:
 	@MLG_DIR="$(MLG_DIR)" bash scripts/fetch-mac-linuxgpu.sh
-	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) MACOS_MIN_VERSION=$(MACOS_MIN_VERSION) -j$$(sysctl -n hw.ncpu) lib-cinder
+	$(MAKE) -C $(MLG_DIR) -f $(abspath mk/cinder_lib.mk) CC="$(CC)" MACOS_MIN_VERSION=$(MACOS_MIN_VERSION) -j$$(sysctl -n hw.ncpu) lib-cinder
+
+# Fail-fast guards: MLG_LX_ABI and LIBDRM_MLG_SRCS are evaluated at parse time,
+# so the upstream checkout cannot be fetched inside the same make run.
+$(MLG_LIB):
+	@echo "error: $(MLG_LIB) not built; run 'make lib-cinder' first" >&2
+	@exit 1
+
+$(MLG_DRM_OBJS) $(LIBDRM_MLG_HEADERS): | $(LINUX_DIR)/include/uapi/drm/drm.h
+
+$(LINUX_DIR)/include/uapi/%:
+	@echo "error: $(LINUX_DIR) headers missing; run 'scripts/fetch-mac-linuxgpu.sh' and 'make lib-cinder' (or '$(MLG_DIR)/scripts/bootstrap.sh --skip-firmware --from-make') first" >&2
+	@exit 1
 
 radv:
 	bash scripts/build-radv.sh
@@ -1037,7 +1049,7 @@ $(ENGINE_METAL_EMBED): $(ENGINE_METAL_KERNEL_SRCS)
 
 $(ENGINE_METALLIB): $(ENGINE_METAL_KERNEL_SRCS)
 	@mkdir -p build/engine
-	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1; then \
+	@if xcrun -f metal >/dev/null 2>&1 && xcrun -f metallib >/dev/null 2>&1 && printf '' | xcrun metal -std=metal3.1 $(MACOS_MIN_FLAG) -x metal -c - -o /dev/null >/dev/null 2>&1; then \
 		xcrun metal -std=metal3.1 $(MACOS_MIN_FLAG) -O2 -Wall -Wextra -Werror -Iengine/kernels -c engine/kernels/metal_ops.metal -o build/engine/metal_ops.air && \
 		xcrun metallib build/engine/metal_ops.air -o $@ && \
 		rm -f build/engine/metal_ops.air && \
@@ -1063,6 +1075,10 @@ $(ENGINE_METAL4_METALLIB): $(ENGINE_METAL4_KERNEL_SRCS)
 
 build/engine/r9700_ops.hsaco: $(ENGINE_HIP_KERNEL_SRCS) scripts/cinder-hipcc.sh
 	@mkdir -p build/engine
+	@if [ -z "$$CINDER_ROCM_PATH" ] && [ ! -f build/rocm-sysroot/opt/rocm-7.0.0/include/hip/hip_runtime.h ]; then \
+		echo "error: ROCm HIP headers missing (build/rocm-sysroot); run 'make rocm-sysroot' or 'make hip' first, or set CINDER_ROCM_PATH" >&2; \
+		exit 1; \
+	fi
 	bash scripts/cinder-hipcc.sh --genco --offload-arch=gfx1201 -O3 -Wall -Wextra -Werror \
 		-Iengine/kernels engine/kernels/r9700_ops.hip -o $@
 	@echo "Built $@ (R9700 gfx1201 HIP kernels)"

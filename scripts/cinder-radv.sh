@@ -4,13 +4,13 @@
 # RADV ICD (excluding MoltenVK) connected to cinderd.
 
 set -euo pipefail
-export PATH="/opt/homebrew/bin:$PATH"
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-ICD="$ROOT/build/radv/install/share/vulkan/icd.d/radeon_icd.json"
+ICD="${CINDER_VULKAN_ICD:-$ROOT/build/radv/install/share/vulkan/icd.d/radeon_icd.json}"
 
 if [[ ! -f "$ICD" ]]; then
-  echo "cinder-radv: RADV ICD not found at $ICD (run: make radv)" >&2
+  echo "cinder-radv: RADV ICD not found at $ICD (run: make radv, or set CINDER_VULKAN_ICD)" >&2
   exit 1
 fi
 
