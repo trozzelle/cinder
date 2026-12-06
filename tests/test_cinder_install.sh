@@ -230,7 +230,7 @@ fi
 grep -q 'homepage "https://github.com/trozzelle/cinder"' "$RENDERED_FORMULA" || fail "default render missing default repository"
 
 # Invalid --repo inputs must fail
-for bad_repo in "cinder" "a/b/c" "/cinder" "owner/" "ow ner/cinder" 'owner/ci|nder' 'owner/ci&nder' 'own"er/cinder' ""; do
+for bad_repo in "cinder" "a/b/c" "../foo" "owner/.." "/cinder" "owner/" "ow ner/cinder" 'owner/ci|nder' 'owner/ci&nder' 'own"er/cinder' ""; do
   if bash "$ROOT/scripts/render-homebrew-formula.sh" \
       --version "0.1.0" --sha256 "$DIST_SHA256" --repo "$bad_repo" >/dev/null 2>&1; then
     fail "render-homebrew-formula should reject invalid repo '$bad_repo'"

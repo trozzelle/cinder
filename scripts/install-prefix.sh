@@ -405,7 +405,7 @@ relocate_macho() {
         bad_rpath+="${rpath}"$'\n'
         ;;
     esac
-  done < <(otool -l "$target" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{print $2; f=0}')
+  done < <(macho_rpaths "$target")
 
   if [[ -n "$bad_rpath" ]]; then
     printf 'install-prefix: non-relocatable LC_RPATH in %s:\n%s' "$target" "$bad_rpath" >&2
@@ -413,16 +413,52 @@ relocate_macho() {
   fi
 }
 
+# Print each LC_RPATH of a Mach-O, one per line. Paths may contain spaces, so
+# only the trailing " (offset N)" is stripped.
+macho_rpaths() {
+  otool -l "$1" | awk '
+    /cmd LC_RPATH/ { f = 1; next }
+    f && /^[[:space:]]*path / {
+      sub(/^[[:space:]]*path /, "")
+      sub(/ \(offset [0-9]+\)$/, "")
+      print
+      f = 0
+    }'
+}
+
+# Vulkan loader basenames already staged during this run (reinstalling into an
+# existing prefix must restage, record, and relocate them again).
+STAGED_VK_LOADERS=()
+
+vk_loader_staged() {
+  local want="$1" have
+  for have in "${STAGED_VK_LOADERS[@]+"${STAGED_VK_LOADERS[@]}"}"; do
+    [[ "$have" == "$want" ]] && return 0
+  done
+  return 1
+}
+
 # Bundle the Vulkan loader a staged llama-vulkan binary links against (Homebrew,
 # /usr/local, or $VULKAN_SDK) into $PREFIX/lib so the prefix stays relocatable.
 # relocate_macho later rewrites the load command to @rpath/<basename>.
+# $2 is the directory of the original (pre-staging) binary, against which
+# @executable_path / @loader_path rpaths are expanded.
 stage_vulkan_loader_for() {
   local target="$1"
+  local src_dir="$2"
+  local sdk="${VULKAN_SDK:-}"
+  sdk="${sdk%/}"
   local dep base resolved rp candidate
   local -a rpaths=()
   while IFS= read -r rp; do
-    [[ -n "$rp" ]] && rpaths+=("$rp")
-  done < <(otool -l "$target" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{print $2; f=0}')
+    [[ -n "$rp" ]] || continue
+    case "$rp" in
+      @executable_path|@loader_path) rp="$src_dir" ;;
+      @executable_path/*) rp="$src_dir/${rp#@executable_path/}" ;;
+      @loader_path/*) rp="$src_dir/${rp#@loader_path/}" ;;
+    esac
+    rpaths+=("$rp")
+  done < <(macho_rpaths "$target")
 
   while IFS= read -r dep; do
     [[ -n "$dep" ]] || continue
@@ -430,7 +466,6 @@ stage_vulkan_loader_for() {
     case "$dep" in
       @rpath/libvulkan*.dylib)
         base="$(basename "$dep")"
-        [[ -f "$PREFIX/lib/$base" ]] && continue
         for rp in "${rpaths[@]+"${rpaths[@]}"}"; do
           candidate="$rp/$base"
           if [[ -f "$candidate" ]]; then resolved="$candidate"; break; fi
@@ -440,18 +475,18 @@ stage_vulkan_loader_for() {
         resolved="$dep"
         ;;
       *)
-        if [[ -n "${VULKAN_SDK:-}" && "$dep" == "$VULKAN_SDK"/*/libvulkan*.dylib ]]; then
+        if [[ -n "$sdk" && "$dep" == "$sdk"/*/libvulkan*.dylib ]]; then
           resolved="$dep"
         fi
         ;;
     esac
     [[ -n "$resolved" ]] || continue
     base="$(basename "$dep")"
+    vk_loader_staged "$base" && continue
     [[ -f "$resolved" ]] || die "Vulkan loader $dep (needed by $(basename "$target")) not found"
-    if [[ ! -e "$PREFIX/lib/$base" ]]; then
-      stage_exec "llama-vulkan" "$resolved" "lib/$base"
-      RELOC_DYLIBS+=("$PREFIX/lib/$base")
-    fi
+    stage_exec "llama-vulkan" "$resolved" "lib/$base"
+    RELOC_DYLIBS+=("$PREFIX/lib/$base")
+    STAGED_VK_LOADERS+=("$base")
   done < <(otool -L "$target" | awk 'NR >= 2 { print $1 }')
 }
 
@@ -595,7 +630,7 @@ if has_extra "llama-vulkan"; then
     if [[ -x "$lv_bin/$b" ]]; then
       stage_exec "llama-vulkan" "$lv_bin/$b" "libexec/cinder/$b"
       RELOC_LIBEXEC+=("$PREFIX/libexec/cinder/$b")
-      stage_vulkan_loader_for "$PREFIX/libexec/cinder/$b"
+      stage_vulkan_loader_for "$PREFIX/libexec/cinder/$b" "$lv_bin"
     elif (( STAGE_EXISTING == 0 )); then
       die "llama-vulkan binary missing: $lv_bin/$b"
     fi

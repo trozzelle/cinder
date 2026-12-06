@@ -173,11 +173,13 @@ jobs:
             fi
           done
 
-          minos="$(otool -l "$EXTRACTED/bin/cinder" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
-          if [[ "$minos" != "15.0" ]]; then
-            echo "error: bin/cinder minos is '${minos:-unset}', expected 15.0" >&2
-            exit 1
-          fi
+          for artifact in "${ARTIFACTS[@]}"; do
+            minos="$(otool -l "$artifact" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
+            if [[ "$minos" != "15.0" ]]; then
+              echo "error: $artifact minos is '${minos:-unset}', expected 15.0" >&2
+              exit 1
+            fi
+          done
 
           (cd /tmp && "$EXTRACTED/bin/cinder" --version | grep -qF "$VERSION")
           (cd /tmp && "$EXTRACTED/bin/cinder" gpu --help | grep -qF "Usage: cinder gpu")

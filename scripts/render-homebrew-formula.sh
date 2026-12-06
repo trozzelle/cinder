@@ -61,8 +61,8 @@ SHA256_RE='^[0-9A-Fa-f]{64}$'
 if [[ ! "$SHA256" =~ $SHA256_RE ]]; then
   die "invalid --sha256 '$SHA256' (expected 64 hexadecimal characters)"
 fi
-REPO_RE='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
-if [[ ! "$REPO" =~ $REPO_RE ]]; then
+REPO_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$'
+if [[ ! "$REPO" =~ $REPO_RE || "$REPO" == *..* ]]; then
   die "invalid --repo '$REPO' (expected OWNER/REPO)"
 fi
 

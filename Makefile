@@ -2,6 +2,9 @@ CC ?= clang
 CXX ?= clang++
 MACOS_MIN_VERSION ?= 15.0
 MACOS_MIN_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+# Propagate the deployment target to CMake/Meson sub-builds (hip, radv, llama-vulkan, loom-serve).
+MACOSX_DEPLOYMENT_TARGET ?= $(MACOS_MIN_VERSION)
+export MACOSX_DEPLOYMENT_TARGET
 MLG_DIR ?= third_party/mac_linuxgpu
 LINUX_DIR := $(MLG_DIR)/third_party/linux
 MLG_LIB := $(MLG_DIR)/build-cinder/libmacamgdu-cinder.a
@@ -281,9 +284,9 @@ check-format-seams:
 ASAN_DIR         := build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
 ASAN_CFLAGS      := $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
-ASAN_CXXFLAGS    := -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
+ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
-ASAN_LDFLAGS     := -fsanitize=address,undefined
+ASAN_LDFLAGS     := $(MACOS_MIN_FLAG) -fsanitize=address,undefined
 
 ASAN_ENGINE_STORE_OBJS := \
 	$(ASAN_OBJ_DIR)/engine_json.o \
@@ -775,7 +778,7 @@ build/cinderd: build/cinderd.o build/cinder_power_config.o build/cinderd_power.o
 
 build/cinder-stat: src/cinder_stat.c build/cinder_wire.o src/cinder_wire.h
 	@mkdir -p build
-	$(CC) $(MACOS_MIN_FLAG) $(CINDER_MOD_CFLAGS) src/cinder_stat.c build/cinder_wire.o -lpthread -o $@
+	$(CC) $(CINDER_MOD_CFLAGS) src/cinder_stat.c build/cinder_wire.o -lpthread -o $@
 	@echo "Built $@"
 
 build/test_cinder_wire: tests/test_cinder_wire.c build/cinder_wire.o src/cinder_wire.h
