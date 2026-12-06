@@ -2281,4 +2281,448 @@ int ScopeStore::import_from_metalscope(const std::string &metalscope_home,
 	return 0;
 }
 
+namespace {
+
+bool read_small_text_file(const fs::path &p, std::string &out)
+{
+	out.clear();
+	std::error_code ec;
+	if (!fs::exists(p, ec) || ec || fs::is_symlink(p, ec) || ec || !fs::is_regular_file(p, ec) || ec)
+		return false;
+	std::ifstream ifs(p, std::ios::binary);
+	if (!ifs)
+		return false;
+	std::ostringstream oss;
+	oss << ifs.rdbuf();
+	if (ifs.bad())
+		return false;
+	out = oss.str();
+	return true;
+}
+
+bool is_non_symlink_dir(const fs::path &p)
+{
+	std::error_code ec;
+	if (fs::is_symlink(p, ec) || ec)
+		return false;
+	return fs::is_directory(p, ec) && !ec;
+}
+
+bool path_chain_has_no_symlink(const fs::path &root, const std::vector<std::string> &parts)
+{
+	fs::path cur = root;
+	for (const std::string &part : parts) {
+		cur /= part;
+		std::error_code ec;
+		const fs::file_status st = fs::symlink_status(cur, ec);
+		if (ec)
+			return false;
+		if (st.type() == fs::file_type::symlink)
+			return false;
+	}
+	return true;
+}
+
+bool ensure_non_symlink_dir_chain(const fs::path &root, const std::vector<std::string> &parts)
+{
+	fs::path cur = root;
+	for (const std::string &part : parts) {
+		cur /= part;
+		std::error_code       ec;
+		const fs::file_status st = fs::symlink_status(cur, ec);
+		if (ec) {
+			if (ec == std::errc::no_such_file_or_directory) {
+				if (!fs::create_directory(cur, ec) && ec)
+					return false;
+				const fs::file_status st2 = fs::symlink_status(cur, ec);
+				if (ec || st2.type() != fs::file_type::directory)
+					return false;
+			} else {
+				return false;
+			}
+		} else if (st.type() == fs::file_type::symlink || st.type() != fs::file_type::directory) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} /* anonymous namespace */
+
+std::vector<ScopeConceptSummary> ScopeStore::list_concepts(const std::string &model_or_ckpt,
+							   bool *missing_norms_out) const
+{
+	if (missing_norms_out)
+		*missing_norms_out = false;
+	std::vector<ScopeConceptSummary> out;
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty())
+			return out;
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty())
+		return out;
+
+	const fs::path cdir = fs::path(root) / "checkpoints" / sanitize_component(canon) / "concepts";
+	if (!is_non_symlink_dir(cdir))
+		return out;
+
+	std::error_code ec;
+	for (const auto &ent : fs::directory_iterator(cdir, ec)) {
+		if (ec)
+			break;
+		if (ent.is_symlink(ec) || ec || !ent.is_directory(ec) || ec)
+			continue;
+		const fs::path    dir  = ent.path();
+		const std::string name = dir.filename().string();
+		if (!is_valid_steer_name(name))
+			continue;
+		const fs::path vec_path  = dir / "vectors.safetensors";
+		const fs::path prof_path = dir / "profile.json";
+		const bool     has_vec   = fs::exists(vec_path, ec) && !ec && !fs::is_symlink(vec_path, ec);
+		const bool     has_prof  = fs::exists(prof_path, ec) && !ec && !fs::is_symlink(prof_path, ec);
+		if (!has_vec && !has_prof)
+			continue;
+
+		ScopeConceptSummary s;
+		s.name        = name;
+		s.title       = name;
+		s.model       = canon;
+		s.has_vectors = has_vec;
+
+		if (has_prof && read_small_text_file(prof_path, s.profile_json)) {
+			JsonValue pj;
+			std::string perr;
+			if (json_parse(s.profile_json, pj, &perr) == 0 && pj.is_object()) {
+				if (const JsonValue *v = pj.find("title"); v && v->is_string() && !v->as_string().empty())
+					s.title = v->as_string();
+				if (const JsonValue *v = pj.find("description"); v && v->is_string())
+					s.description = v->as_string();
+				if (const JsonValue *v = pj.find("model"); v && v->is_string() && !v->as_string().empty())
+					s.model = v->as_string();
+				if (const JsonValue *v = pj.find("texts"); v && v->is_string())
+					s.texts = v->as_string();
+				if (const JsonValue *v = pj.find("error"); v && v->is_string())
+					s.error = v->as_string();
+			} else {
+				s.error = perr.empty() ? "invalid profile.json" : perr;
+			}
+		}
+
+		(void)read_small_text_file(dir / "calibration.json", s.calibration_json);
+		(void)read_small_text_file(dir / "chats.json", s.chats_json);
+
+		if (has_vec) {
+			std::map<std::string, ScopeTensor> tensors;
+			std::string                        terr;
+			if (read_scope_safetensors(vec_path.string(), tensors, &terr) == 0) {
+				s.has_layer_norms = (tensors.find("layer_norms") != tensors.end());
+				if (!s.has_layer_norms && missing_norms_out)
+					*missing_norms_out = true;
+			} else if (s.error.empty()) {
+				s.error = terr.empty() ? "invalid vectors.safetensors" : terr;
+			}
+		}
+
+		out.push_back(std::move(s));
+	}
+
+	std::sort(out.begin(), out.end(),
+		  [](const ScopeConceptSummary &a, const ScopeConceptSummary &b) { return a.name < b.name; });
+	return out;
+}
+
+int ScopeStore::get_concept_chats_json(const std::string &model_or_ckpt,
+				       const std::string &name,
+				       std::string &chats_json_out,
+				       std::string *err) const
+{
+	chats_json_out.clear();
+	if (!is_valid_steer_name(name)) {
+		set_err(err, "invalid concept name");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+	const std::string safe_ckpt = sanitize_component(canon);
+	if (!path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name, "chats.json"})) {
+		set_err(err, "no saved calibration chats for concept: " + name);
+		return -ENOENT;
+	}
+	const fs::path chats_path = fs::path(root) / "checkpoints" / safe_ckpt /
+				    "concepts" / name / "chats.json";
+	if (!read_small_text_file(chats_path, chats_json_out)) {
+		set_err(err, "no saved calibration chats for concept: " + name);
+		return -ENOENT;
+	}
+	return 0;
+}
+
+int ScopeStore::delete_concept(const std::string &model_or_ckpt,
+			       const std::string &name,
+			       std::string *canonical_ckpt_out,
+			       std::string *err)
+{
+	if (!is_valid_steer_name(name)) {
+		set_err(err, "invalid concept name");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+	if (canonical_ckpt_out)
+		*canonical_ckpt_out = canon;
+
+	const std::string safe_ckpt = sanitize_component(canon);
+	if (!path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name})) {
+		set_err(err, "concept not found: " + name);
+		return -ENOENT;
+	}
+	const fs::path target = fs::path(root) / "checkpoints" / safe_ckpt / "concepts" / name;
+	if (!is_non_symlink_dir(target)) {
+		set_err(err, "concept not found: " + name);
+		return -ENOENT;
+	}
+
+	/* Remove only regular files inside target (refuse symlinks or nested subdirectories). */
+	std::error_code       ec;
+	std::vector<fs::path> files_to_remove;
+	for (const auto &ent : fs::directory_iterator(target, ec)) {
+		if (ec) {
+			set_err(err, "failed to enumerate concept directory: " + ec.message());
+			return -EIO;
+		}
+		const fs::file_status st = ent.symlink_status(ec);
+		if (ec || st.type() == fs::file_type::symlink || st.type() != fs::file_type::regular) {
+			set_err(err, "refusing to delete non-regular entry inside concept directory");
+			return -EPERM;
+		}
+		files_to_remove.push_back(ent.path());
+	}
+	for (const fs::path &fp : files_to_remove) {
+		(void)fs::remove(fp, ec);
+		if (ec) {
+			set_err(err, "failed to delete concept file: " + ec.message());
+			return -EIO;
+		}
+	}
+	(void)fs::remove(target, ec);
+	if (ec) {
+		set_err(err, "failed to delete concept directory: " + ec.message());
+		return -EIO;
+	}
+	return 0;
+}
+
+int ScopeStore::save_word_vectors(const std::string &model_or_ckpt,
+				  const std::string &name,
+				  const std::string &word,
+				  int32_t token_id,
+				  uint32_t band_lo,
+				  uint32_t band_hi,
+				  const std::map<std::string, ScopeTensor> &tensors,
+				  std::string *err)
+{
+	if (!is_valid_steer_name(name) || tensors.empty()) {
+		set_err(err, "invalid word vector name or empty tensors");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+
+	const std::string safe_ckpt         = sanitize_component(canon);
+	const fs::path    ckpt_dir          = fs::path(root) / "checkpoints" / safe_ckpt;
+	const fs::path    concept_collision = ckpt_dir / "concepts" / name;
+	std::error_code   ec;
+	const fs::file_status col_st = fs::symlink_status(concept_collision, ec);
+	if (!ec && col_st.type() != fs::file_type::not_found) {
+		set_err(err, "concept '" + name + "' already exists for this checkpoint");
+		return -EEXIST;
+	}
+
+	if (!ensure_non_symlink_dir_chain(fs::path(root), {"checkpoints", safe_ckpt, "words", name})) {
+		set_err(err, "failed to create safe word vector directory");
+		return -EIO;
+	}
+	const fs::path word_dir = ckpt_dir / "words" / name;
+
+	const fs::path vec_tmp  = word_dir / "vectors.safetensors.tmp";
+	const fs::path vec_dst  = word_dir / "vectors.safetensors";
+	int rc = write_scope_safetensors(vec_tmp.string(), tensors, err);
+	if (rc != 0)
+		return rc;
+	fs::rename(vec_tmp, vec_dst, ec);
+	if (ec) {
+		(void)fs::remove(vec_tmp, ec);
+		set_err(err, "failed to commit word vectors.safetensors");
+		return -EIO;
+	}
+
+	JsonValue meta = JsonValue::make_object();
+	meta["name"]     = name;
+	meta["source"]   = "words";
+	meta["word"]     = word;
+	meta["token_id"] = static_cast<int64_t>(token_id);
+	meta["model"]    = canon;
+	JsonValue band   = JsonValue::make_array();
+	band.push_back(JsonValue(static_cast<int64_t>(band_lo)));
+	band.push_back(JsonValue(static_cast<int64_t>(band_hi)));
+	meta["band"] = std::move(band);
+
+	const fs::path meta_tmp = word_dir / "word.json.tmp";
+	const fs::path meta_dst = word_dir / "word.json";
+	{
+		std::ofstream ofs(meta_tmp, std::ios::binary | std::ios::trunc);
+		if (!ofs) {
+			set_err(err, "failed to write word.json");
+			return -EIO;
+		}
+		ofs << json_stringify(meta);
+		if (!ofs.good()) {
+			set_err(err, "failed to flush word.json");
+			return -EIO;
+		}
+	}
+	fs::rename(meta_tmp, meta_dst, ec);
+	if (ec) {
+		(void)fs::remove(meta_tmp, ec);
+		set_err(err, "failed to commit word.json");
+		return -EIO;
+	}
+	return 0;
+}
+
+int ScopeStore::load_steer_vectors(const std::string &model_or_ckpt,
+				   const std::string &name,
+				   std::map<std::string, ScopeTensor> &out_tensors,
+				   bool &is_word_vector_out,
+				   std::string *err) const
+{
+	out_tensors.clear();
+	is_word_vector_out = false;
+	if (!is_valid_steer_name(name)) {
+		set_err(err, "invalid steer vector name");
+		return -EINVAL;
+	}
+	std::string root;
+	std::string canon;
+	{
+		std::lock_guard<std::mutex> lk(db_mu_);
+		if (root_dir_.empty()) {
+			set_err(err, "scope store is not open");
+			return -EINVAL;
+		}
+		root  = root_dir_;
+		canon = resolve_canonical_locked(model_or_ckpt);
+	}
+	if (canon.empty()) {
+		set_err(err, "unknown model or checkpoint");
+		return -ENOENT;
+	}
+
+	const std::string safe_ckpt    = sanitize_component(canon);
+	const fs::path    ckpt_dir     = fs::path(root) / "checkpoints" / safe_ckpt;
+	const fs::path    concept_vecs = ckpt_dir / "concepts" / name / "vectors.safetensors";
+	const fs::path    word_vecs    = ckpt_dir / "words" / name / "vectors.safetensors";
+	if (path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "concepts", name, "vectors.safetensors"})) {
+		is_word_vector_out = false;
+		return read_scope_safetensors(concept_vecs.string(), out_tensors, err);
+	}
+	if (path_chain_has_no_symlink(fs::path(root), {"checkpoints", safe_ckpt, "words", name, "vectors.safetensors"})) {
+		is_word_vector_out = true;
+		return read_scope_safetensors(word_vecs.string(), out_tensors, err);
+	}
+	set_err(err, "steer vector not found: " + name);
+	return -ENOENT;
+}
+
+int ScopeStore::get_lookup_cache(const std::string &trace_id,
+				 uint32_t &ngram_out,
+				 std::string &payload_json_out) const
+{
+	ngram_out = 0u;
+	payload_json_out.clear();
+	if (trace_id.empty())
+		return -EINVAL;
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_)
+		return -EINVAL;
+
+	SqlStmt st;
+	if (st.prepare(db_, "SELECT ngram, payload_json FROM lookup_cache WHERE trace_id=?1 LIMIT 1;") != 0)
+		return -EIO;
+	sqlite3_bind_text(st.get(), 1, trace_id.c_str(), -1, SQLITE_TRANSIENT);
+	if (sqlite3_step(st.get()) != SQLITE_ROW)
+		return -ENOENT;
+	ngram_out        = col_u32_clamped(st.get(), 0);
+	payload_json_out = col_text(st.get(), 1);
+	return 0;
+}
+
+int ScopeStore::put_lookup_cache(const std::string &trace_id,
+				 uint32_t ngram,
+				 const std::string &payload_json)
+{
+	if (trace_id.empty() || payload_json.empty())
+		return -EINVAL;
+	std::lock_guard<std::mutex> lk(db_mu_);
+	if (!db_)
+		return -EINVAL;
+
+	SqlStmt st;
+	if (st.prepare(db_,
+		       "INSERT INTO lookup_cache(trace_id, ngram, payload_json, created_at) "
+		       "VALUES(?1, ?2, ?3, ?4) "
+		       "ON CONFLICT(trace_id) DO UPDATE SET ngram=excluded.ngram, "
+		       "payload_json=excluded.payload_json, created_at=excluded.created_at;") != 0)
+		return -EIO;
+	sqlite3_bind_text(st.get(), 1, trace_id.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(st.get(), 2, static_cast<int64_t>(ngram));
+	sqlite3_bind_text(st.get(), 3, payload_json.c_str(), -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(st.get(), 4, now_epoch_sec());
+	return (sqlite3_step(st.get()) == SQLITE_DONE) ? 0 : -EIO;
+}
+
 } /* namespace cinder::scope */

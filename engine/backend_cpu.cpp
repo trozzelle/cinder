@@ -581,6 +581,8 @@ public:
 		if (vrc != 0)
 			return vrc;
 		for (uint32_t i = 0u; i < n_items; i++) {
+			if (scope_disable_lookup_item(i))
+				continue;
 			int rc = set_ple_tokens_slot(items[i].slot_id, &token_ids[i], items[i].pos, 1u);
 			if (rc != 0)
 				return rc;
@@ -666,6 +668,7 @@ public:
 				return rc;
 			run_layer_post_attn_and_ffn(l, layers_[idx], n_tokens, /*batched=*/false,
 						    x_norm, block_out, inject);
+			scope_apply_steering(l, pos, nullptr, n_tokens, /*batched=*/false);
 			if (want_scope) {
 				if (reads_ptr)
 					scope_record_reads(l, reads_ptr, n_tokens, /*batched=*/false);
@@ -734,6 +737,7 @@ public:
 				return rc;
 			run_layer_post_attn_and_ffn(l, layers_[idx], n_items, /*batched=*/true,
 						    x_norm, block_out, inject);
+			scope_apply_steering(l, 0u, items, n_items, /*batched=*/true);
 			if (want_scope) {
 				if (reads_ptr)
 					scope_record_reads(l, reads_ptr, n_items, /*batched=*/true);
@@ -819,9 +823,12 @@ public:
 		scope_capture_ = nullptr;
 		scope_batch_plans_.clear();
 		scope_batch_captures_.clear();
-		if (plans && captures && n_items > 0u) {
+		if (plans && n_items > 0u) {
 			scope_batch_plans_.assign(plans, plans + n_items);
-			scope_batch_captures_.assign(captures, captures + n_items);
+			if (captures)
+				scope_batch_captures_.assign(captures, captures + n_items);
+			else
+				scope_batch_captures_.assign(n_items, nullptr);
 		}
 	}
 
@@ -1021,6 +1028,8 @@ public:
 
 		const bool want_scope = scope_active_for_step(n_tokens, /*batched=*/false);
 		split_batched_ = false;
+		split_pos_ = pos;
+		split_batch_items_.clear();
 		split_pre_hidden_.clear();
 		std::vector<float> attn_reads;
 		float *reads_ptr = nullptr;
@@ -1103,6 +1112,8 @@ public:
 
 		const bool want_scope = scope_active_for_step(n_items, /*batched=*/true);
 		split_batched_ = true;
+		split_pos_ = 0u;
+		split_batch_items_.assign(items, items + n_items);
 		split_pre_hidden_.clear();
 		std::vector<float> attn_reads;
 		float *reads_ptr = nullptr;
@@ -1207,6 +1218,9 @@ public:
 			for (size_t i = 0; i < n_elems; i++)
 				hidden_[i] += split_local_out_[i];
 		}
+		scope_apply_steering(layer, split_pos_,
+				     split_batched_ ? split_batch_items_.data() : nullptr,
+				     n_tokens, split_batched_);
 		if (scope_active_for_step(n_tokens, split_batched_))
 			scope_record_writes_and_lens(layer, split_pre_hidden_, n_tokens, split_batched_);
 		h_nextn_tokens_ = 0u;
@@ -1214,6 +1228,7 @@ public:
 		split_n_tokens_ = 0u;
 		split_local_out_.clear();
 		split_pre_hidden_.clear();
+		split_batch_items_.clear();
 		return 0;
 	}
 
@@ -1881,7 +1896,7 @@ private:
 		const uint32_t d = cfg_.d_model;
 		const bool record_history = recurrent_history_enabled_ && (slot_id == 0u);
 
-		if (lw.has_ple) {
+		if (lw.has_ple && !scope_disable_lookup_slot()) {
 			int rc = run_ple(lw, st, slot_ple_tok_hist_[slot_id],
 					 hidden_.data(), pos, n_tokens, record_history);
 			if (rc != 0)
@@ -1927,6 +1942,8 @@ private:
 
 		if (lw.has_ple) {
 			for (uint32_t i = 0u; i < n_items; i++) {
+				if (scope_disable_lookup_item(i))
+					continue;
 				const uint32_t sid = items[i].slot_id;
 				int rc = run_ple(lw, slot_states_[sid][idx],
 						 slot_ple_tok_hist_[sid],
@@ -4606,6 +4623,56 @@ private:
 		return false;
 	}
 
+	bool scope_disable_lookup_slot() const
+	{
+		return scope_plan_ != nullptr && scope_plan_->disable_lookup;
+	}
+
+	bool scope_disable_lookup_item(uint32_t item_idx) const
+	{
+		return item_idx < scope_batch_plans_.size() &&
+		       scope_batch_plans_[item_idx] != nullptr &&
+		       scope_batch_plans_[item_idx]->disable_lookup;
+	}
+
+	void scope_apply_steering(uint32_t layer,
+				  uint32_t pos_base,
+				  const BatchItem *items,
+				  uint32_t n_tokens,
+				  bool batched)
+	{
+		if (n_tokens == 0u || layer >= cfg_.n_layers)
+			return;
+		const uint32_t d       = cfg_.d_model;
+		const uint32_t mult    = std::max<uint32_t>(1u, cfg_.hc_mult);
+		const uint32_t res_dim = cfg_.residual_dim();
+		if (hidden_.size() < static_cast<size_t>(n_tokens) * res_dim)
+			return;
+		if (!batched) {
+			if (!scope_plan_ || scope_plan_->steer_ops.empty())
+				return;
+			for (uint32_t t = 0u; t < n_tokens; t++) {
+				scope::apply_steer_ops_cpu(scope_plan_->steer_ops, layer,
+							   static_cast<int64_t>(pos_base) + static_cast<int64_t>(t),
+							   d, mult,
+							   hidden_.data() + static_cast<size_t>(t) * res_dim);
+			}
+			return;
+		}
+		if (!items)
+			return;
+		const size_t n = std::min<size_t>(n_tokens, scope_batch_plans_.size());
+		for (size_t i = 0u; i < n; i++) {
+			const scope::ScopePlan *plan = scope_batch_plans_[i];
+			if (!plan || plan->steer_ops.empty())
+				continue;
+			scope::apply_steer_ops_cpu(plan->steer_ops, layer,
+						   static_cast<int64_t>(items[i].pos),
+						   d, mult,
+						   hidden_.data() + i * res_dim);
+		}
+	}
+
 	void scope_prepare_capture(const scope::ScopePlan &plan, scope::ScopeStepCapture &cap) const
 	{
 		const uint32_t L = cfg_.n_layers;
@@ -4828,6 +4895,8 @@ private:
 	std::vector<float>   split_exp_weights_;
 	std::vector<float>   split_local_out_;
 	bool                 split_batched_ = false;
+	uint32_t               split_pos_ = 0u;
+	std::vector<BatchItem> split_batch_items_;
 	std::vector<float>   split_pre_hidden_;
 
 	/* Cinder Scope capture context (non-owning; cleared by RAII guard after each step) */

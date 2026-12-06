@@ -8,6 +8,8 @@
 #define CINDER_ENGINE_SCOPE_TYPES_H
 
 #include <cstdint>
+#include <algorithm>
+#include <string_view>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,6 +81,63 @@ struct ScopeTokenEvent {
 	bool                                   lens_is_jlens = false;
 	ScopeStepCapture                       step;
 };
+
+/* Validate concept / word vector name: [A-Za-z0-9._-], 1..128 chars, not "." or "..". */
+inline bool is_valid_steer_name(std::string_view name)
+{
+	if (name.empty() || name.size() > 128u || name == "." || name == "..")
+		return false;
+	for (char c : name) {
+		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+		if (!ok)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * CPU reference oracle for residual-stream steering at layer `layer` and sequence
+ * position `seq_pos`. For `hc_mult > 1`, applies identical removal projections and
+ * additive shifts to every stream `0..hc_mult-1` in `[hc_mult, d_model]` layout.
+ */
+inline void apply_steer_ops_cpu(const std::vector<SteerOp> &ops,
+				uint32_t layer,
+				int64_t seq_pos,
+				uint32_t d_model,
+				uint32_t hc_mult,
+				float *hidden_row)
+{
+	if (!hidden_row || d_model == 0u || ops.empty())
+		return;
+	const uint32_t mult = std::max<uint32_t>(1u, hc_mult);
+
+	for (const auto &op : ops) {
+		if (op.layer != layer)
+			continue;
+		if (op.only_at_pos >= 0 && op.only_at_pos != seq_pos)
+			continue;
+
+		const bool has_add = (op.add_vec.size() == d_model);
+		for (uint32_t s = 0u; s < mult; s++) {
+			float *row = hidden_row + static_cast<size_t>(s) * d_model;
+			for (const auto &u : op.remove_basis) {
+				if (u.size() != d_model)
+					continue;
+				double dot = 0.0;
+				for (uint32_t i = 0u; i < d_model; i++)
+					dot += static_cast<double>(row[i]) * static_cast<double>(u[i]);
+				const float proj = static_cast<float>(dot);
+				for (uint32_t i = 0u; i < d_model; i++)
+					row[i] -= proj * u[i];
+			}
+			if (has_add) {
+				for (uint32_t i = 0u; i < d_model; i++)
+					row[i] += op.add_vec[i];
+			}
+		}
+	}
+}
 
 } /* namespace cinder::scope */
 
