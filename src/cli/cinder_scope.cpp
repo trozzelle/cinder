@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <libproc.h>
 #include <limits>
@@ -122,7 +123,7 @@ void print_scope_usage()
 		"      Import read-only ~/.metalscope/ J-lenses and concepts into ScopeStore\n"
 		"  concept <list|learn|calibrate|delete> [options]\n"
 		"      List, learn, calibrate, or delete Scope steering concepts\n"
-		"  jlens <status|use|learn> [options]\n"
+		"  jlens <status | use <NAME|logit|jlens> | learn [PATH] <--windows N | --until HH:MM>> [options]\n"
 		"      Inspect, switch, or train Scope J-lens projections\n"
 		"  jobs [list | cancel [JOB_ID]] [--url URL] [--json]\n"
 		"      Inspect or cancel active and recent Scope background jobs\n");
@@ -150,7 +151,7 @@ void print_jlens_usage()
 		"Actions:\n"
 		"  status [--model M] [--url U] [--json]\n"
 		"  use <NAME|logit|jlens> [--model M] [--url U] [--json]\n"
-		"  learn [PATH] [--windows N] [--until HH:MM] [--window-tokens N] [--stride N]\n"
+		"  learn [PATH] <--windows N | --until HH:MM> [--window-tokens N] [--stride N]\n"
 		"        [--fresh] [--model M] [--url U] [--wait] [--standalone]\n"
 		"        [--mode MODE] [--ctx N] [--json]\n");
 }
@@ -885,6 +886,15 @@ int parse_scope_cli_args(const std::vector<std::string> &args,
 				err = "`cinder scope concept " + args[1] + "` requires <NAME>";
 				return -EINVAL;
 			}
+			if (out.concept_args.standalone && !out.concept_args.url.empty()) {
+				err = "--standalone cannot be combined with --url";
+				return -EINVAL;
+			}
+			if (!out.concept_args.standalone &&
+			    (!out.concept_args.mode.empty() || out.concept_args.ctx > 0)) {
+				err = "--mode and --ctx require --standalone";
+				return -EINVAL;
+			}
 			if (out.concept_args.standalone && out.concept_args.model.empty()) {
 				err = "--standalone requires --model <MODEL>";
 				return -EINVAL;
@@ -983,6 +993,20 @@ int parse_scope_cli_args(const std::vector<std::string> &args,
 		if (!out.jlens.help) {
 			if (out.jlens.action == ScopeJlensAction::Use && out.jlens.name.empty()) {
 				err = "`cinder scope jlens use` requires <NAME|logit|jlens>";
+				return -EINVAL;
+			}
+			if (out.jlens.action == ScopeJlensAction::Learn &&
+			    out.jlens.windows == 0u && out.jlens.until.empty()) {
+				err = "`cinder scope jlens learn` requires --windows <N> or --until <HH:MM>";
+				return -EINVAL;
+			}
+			if (out.jlens.standalone && !out.jlens.url.empty()) {
+				err = "--standalone cannot be combined with --url";
+				return -EINVAL;
+			}
+			if (!out.jlens.standalone &&
+			    (!out.jlens.mode.empty() || out.jlens.ctx > 0)) {
+				err = "--mode and --ctx require --standalone";
 				return -EINVAL;
 			}
 			if (out.jlens.standalone && out.jlens.model.empty()) {
@@ -1123,6 +1147,57 @@ int parse_base_url(const std::string &raw_url,
 }
 
 namespace {
+volatile sig_atomic_t g_scope_signal = 0;
+
+void scope_signal_handler(int sig)
+{
+	g_scope_signal = sig;
+}
+
+class ScopeSignalGuard {
+public:
+	ScopeSignalGuard()
+	{
+		g_scope_signal = 0;
+		struct sigaction sa {};
+		sa.sa_handler = scope_signal_handler;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = 0;
+		if (::sigaction(SIGINT, &sa, &old_int_) == 0)
+			has_int_ = true;
+		if (::sigaction(SIGTERM, &sa, &old_term_) == 0)
+			has_term_ = true;
+	}
+
+	~ScopeSignalGuard()
+	{
+		if (has_int_)
+			::sigaction(SIGINT, &old_int_, nullptr);
+		if (has_term_)
+			::sigaction(SIGTERM, &old_term_, nullptr);
+		g_scope_signal = 0;
+	}
+
+	ScopeSignalGuard(const ScopeSignalGuard &) = delete;
+	ScopeSignalGuard &operator=(const ScopeSignalGuard &) = delete;
+
+private:
+	struct sigaction old_int_ {};
+	struct sigaction old_term_ {};
+	bool has_int_ = false;
+	bool has_term_ = false;
+};
+
+void interruptible_sleep_ms(int ms)
+{
+	if (ms <= 0)
+		return;
+	struct timespec ts {};
+	ts.tv_sec = ms / 1000;
+	ts.tv_nsec = static_cast<long>(ms % 1000) * 1000000L;
+	::nanosleep(&ts, nullptr);
+}
+
 
 int http_request_loopback(const std::string &method,
 			  const std::string &host,
@@ -1140,6 +1215,10 @@ int http_request_loopback(const std::string &method,
 
 	if (!is_loopback_host(host)) {
 		set_err(err, "refusing non-loopback host: " + host);
+		return -EINVAL;
+	}
+	if (path.empty() || path[0] != '/' || path.find_first_of(" \t\r\n") != std::string::npos) {
+		set_err(err, "invalid HTTP request path");
 		return -EINVAL;
 	}
 
@@ -1230,7 +1309,15 @@ int http_request_loopback(const std::string &method,
 		}
 		ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
 		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN)
+			if (errno == EINTR) {
+				if (g_scope_signal != 0) {
+					::close(fd);
+					set_err(err, "interrupted");
+					return -EINTR;
+				}
+				continue;
+			}
+			if (errno == EAGAIN)
 				continue;
 			int e = errno;
 			::close(fd);
@@ -1248,8 +1335,14 @@ int http_request_loopback(const std::string &method,
 		pfd.events = POLLIN;
 		int pr = ::poll(&pfd, 1, timeout_ms);
 		if (pr < 0) {
-			if (errno == EINTR)
+			if (errno == EINTR) {
+				if (g_scope_signal != 0) {
+					::close(fd);
+					set_err(err, "interrupted");
+					return -EINTR;
+				}
 				continue;
+			}
 			int e = errno;
 			::close(fd);
 			set_err(err, std::string("poll failed: ") + std::strerror(e));
@@ -1262,7 +1355,15 @@ int http_request_loopback(const std::string &method,
 		}
 		ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
 		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN)
+			if (errno == EINTR) {
+				if (g_scope_signal != 0) {
+					::close(fd);
+					set_err(err, "interrupted");
+					return -EINTR;
+				}
+				continue;
+			}
+			if (errno == EAGAIN)
 				continue;
 			int e = errno;
 			::close(fd);
@@ -2071,37 +2172,62 @@ public:
 	StandaloneServeGuard(const StandaloneServeGuard &) = delete;
 	StandaloneServeGuard &operator=(const StandaloneServeGuard &) = delete;
 
-	void reset(pid_t pid)
+	void reset(pid_t pid, std::string log_path = {})
 	{
 		stop();
 		pid_ = pid;
+		if (pid_ > 0)
+			log_path_ = std::move(log_path);
+		else
+			log_path_.clear();
 	}
 
 	pid_t pid() const { return pid_; }
 
 	void stop()
 	{
-		if (pid_ <= 0)
-			return;
-		::kill(pid_, SIGTERM);
-		int ws = 0;
-		bool reaped = false;
-		for (int i = 0; i < 30; ++i) {
-			if (::waitpid(pid_, &ws, WNOHANG) == pid_) {
-				reaped = true;
-				break;
+		if (pid_ > 0) {
+			int ws = 0;
+			pid_t w0 = ::waitpid(pid_, &ws, WNOHANG);
+			if (w0 == pid_ || (w0 < 0 && errno != EINTR)) {
+				pid_ = -1;
+			} else {
+				if (::kill(-pid_, SIGTERM) != 0 && errno == ESRCH)
+					::kill(pid_, SIGTERM);
+				bool reaped = false;
+				for (int i = 0; i < 30; ++i) {
+					pid_t w = ::waitpid(pid_, &ws, WNOHANG);
+					if (w == pid_ || (w < 0 && errno != EINTR)) {
+						reaped = true;
+						break;
+					}
+					if (w < 0 && errno == EINTR) {
+						--i;
+						continue;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+				}
+				if (!reaped) {
+					if (::kill(-pid_, SIGKILL) != 0 && errno == ESRCH)
+						::kill(pid_, SIGKILL);
+					for (;;) {
+						pid_t w = ::waitpid(pid_, &ws, 0);
+						if (w == pid_ || (w < 0 && errno != EINTR))
+							break;
+					}
+				}
+				pid_ = -1;
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
-		if (!reaped) {
-			::kill(pid_, SIGKILL);
-			::waitpid(pid_, &ws, 0);
+		if (!log_path_.empty()) {
+			::unlink(log_path_.c_str());
+			log_path_.clear();
 		}
-		pid_ = -1;
 	}
 
 private:
 	pid_t pid_ = -1;
+	std::string log_path_;
 };
 
 int launch_standalone_serve(const InstallPaths &paths,
@@ -2172,6 +2298,7 @@ int launch_standalone_serve(const InstallPaths &paths,
 		return 1;
 	}
 	if (pid == 0) {
+		::setpgid(0, 0);
 		int devnull = ::open("/dev/null", O_RDONLY);
 		if (devnull >= 0) {
 			::dup2(devnull, STDIN_FILENO);
@@ -2211,9 +2338,8 @@ int launch_standalone_serve(const InstallPaths &paths,
 		::execv(serve_bin.c_str(), cargv.data());
 		::_exit(127);
 	}
-
-	guard_out.reset(pid);
-
+	::setpgid(pid, pid);
+	guard_out.reset(pid, log_path);
 	auto print_log_tail = [&]() {
 		std::string log_data;
 		if (read_file_str(log_path, log_data) && !log_data.empty()) {
@@ -2225,11 +2351,17 @@ int launch_standalone_serve(const InstallPaths &paths,
 
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
 	while (std::chrono::steady_clock::now() < deadline) {
+		if (g_scope_signal != 0) {
+			int sig = static_cast<int>(g_scope_signal);
+			std::fprintf(stderr, "%s: interrupted by signal %d\n", cmd_label, sig);
+			return (sig > 0) ? (128 + sig) : 130;
+		}
 		int wstatus = 0;
-		if (::waitpid(pid, &wstatus, WNOHANG) == pid) {
-			guard_out.reset(-1);
+		pid_t wp = ::waitpid(pid, &wstatus, WNOHANG);
+		if (wp == pid || (wp < 0 && errno != EINTR)) {
 			std::fprintf(stderr, "%s: standalone cinder-serve exited prematurely\n", cmd_label);
 			print_log_tail();
+			guard_out.reset(-1);
 			return 1;
 		}
 		int status = 0;
@@ -2245,9 +2377,13 @@ int launch_standalone_serve(const InstallPaths &paths,
 			if (status == 200)
 				return 0;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		if (g_scope_signal != 0) {
+			int sig = static_cast<int>(g_scope_signal);
+			std::fprintf(stderr, "%s: interrupted by signal %d\n", cmd_label, sig);
+			return (sig > 0) ? (128 + sig) : 130;
+		}
+		interruptible_sleep_ms(250);
 	}
-
 	std::fprintf(stderr, "%s: timed out waiting for standalone cinder-serve /health\n", cmd_label);
 	print_log_tail();
 	return 1;
@@ -2298,23 +2434,47 @@ std::string format_job_progress_line(const cinder::JsonValue &job_obj)
 int wait_for_scope_job(const ParsedLoopbackUrl &pu,
 		       const std::string &job_id,
 		       bool json_out,
-		       pid_t child_pid,
+		       StandaloneServeGuard &guard,
 		       const char *cmd_label)
 {
 	static constexpr int kPollRampMs[] = {0, 50, 100, 250, 500};
 	size_t iter = 0u;
 	int consecutive_errors = 0;
+	int consecutive_misses = 0;
 	std::string last_line;
 
+	auto handle_interrupt = [&]() -> int {
+		const int sig = static_cast<int>(g_scope_signal);
+		std::fprintf(stderr, "%s: interrupted by signal %d", cmd_label, sig);
+		if (guard.pid() <= 0) {
+			std::fprintf(stderr, "; cancelling job %s...\n", job_id.c_str());
+			int cstatus = 0;
+			std::string cbody;
+			const std::string cancel_path = "/scope/api/jobs/" + url_encode(job_id) + "/cancel";
+			(void)http_post_loopback(pu.host, pu.port, cancel_path, "{}", 2000, cstatus, cbody);
+		} else {
+			std::fprintf(stderr, "; stopping standalone cinder-serve...\n");
+		}
+		return (sig > 0) ? (128 + sig) : 130;
+	};
+
 	for (;;) {
+		if (g_scope_signal != 0)
+			return handle_interrupt();
+
 		const int delay_ms = kPollRampMs[std::min(iter, sizeof(kPollRampMs) / sizeof(kPollRampMs[0]) - 1u)];
-		if (delay_ms > 0)
-			std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+		if (delay_ms > 0) {
+			interruptible_sleep_ms(delay_ms);
+			if (g_scope_signal != 0)
+				return handle_interrupt();
+		}
 		++iter;
 
-		if (child_pid > 0) {
+		if (guard.pid() > 0) {
 			int ws = 0;
-			if (::waitpid(child_pid, &ws, WNOHANG) == child_pid) {
+			pid_t wp = ::waitpid(guard.pid(), &ws, WNOHANG);
+			if (wp == guard.pid() || (wp < 0 && errno != EINTR)) {
+				guard.reset(-1);
 				std::fprintf(stderr, "%s: standalone cinder-serve exited while waiting for job %s\n",
 					     cmd_label, job_id.c_str());
 				return 1;
@@ -2325,6 +2485,8 @@ int wait_for_scope_job(const ParsedLoopbackUrl &pu,
 		std::string body;
 		std::string herr;
 		int rc = http_get_loopback(pu.host, pu.port, "/scope/api/jobs", 5000, status, body, &herr);
+		if (g_scope_signal != 0)
+			return handle_interrupt();
 		if (rc != 0 || status != 200) {
 			++consecutive_errors;
 			if (consecutive_errors >= 10) {
@@ -2347,10 +2509,13 @@ int wait_for_scope_job(const ParsedLoopbackUrl &pu,
 		}
 		consecutive_errors = 0;
 
+		bool found = false;
 		if (const cinder::JsonValue *latest = root.find("latest");
 		    latest && latest->is_object()) {
 			const cinder::JsonValue *jv = latest->find("job");
 			if (jv && jv->is_string() && jv->as_string() == job_id) {
+				found = true;
+				consecutive_misses = 0;
 				const cinder::JsonValue *ov = latest->find("outcome");
 				std::string outcome = (ov && ov->is_string()) ? ov->as_string() : "";
 				if (!json_out) {
@@ -2387,6 +2552,8 @@ int wait_for_scope_job(const ParsedLoopbackUrl &pu,
 				const cinder::JsonValue *jv = entry.find("job");
 				if (!jv || !jv->is_string() || jv->as_string() != job_id)
 					continue;
+				found = true;
+				consecutive_misses = 0;
 				const cinder::JsonValue *ov = entry.find("outcome");
 				std::string outcome = (ov && ov->is_string()) ? ov->as_string() : "";
 				if (!outcome.empty()) {
@@ -2401,6 +2568,15 @@ int wait_for_scope_job(const ParsedLoopbackUrl &pu,
 					return (outcome == "done") ? 0 : 1;
 				}
 				break;
+			}
+		}
+
+		if (!found) {
+			++consecutive_misses;
+			if (consecutive_misses >= 3) {
+				std::fprintf(stderr, "%s: job %s no longer present on server\n",
+					     cmd_label, job_id.c_str());
+				return 1;
 			}
 		}
 	}
@@ -2419,11 +2595,13 @@ int submit_scope_job_and_wait(const InstallPaths &paths,
 			      const char *cmd_label,
 			      const std::string &start_label)
 {
+	ScopeSignalGuard sig_guard;
 	ParsedLoopbackUrl pu;
 	StandaloneServeGuard guard;
 	if (standalone) {
-		if (launch_standalone_serve(paths, model, mode, ctx, pu, guard, cmd_label) != 0)
-			return 1;
+		int lrc = launch_standalone_serve(paths, model, mode, ctx, pu, guard, cmd_label);
+		if (lrc != 0)
+			return lrc;
 	} else {
 		std::string err;
 		if (parse_base_url(url, pu, err) != 0) {
@@ -2438,11 +2616,15 @@ int submit_scope_job_and_wait(const InstallPaths &paths,
 	int rc = http_post_loopback(pu.host, pu.port, api_path, cinder::json_stringify(req_obj),
 				    10000, status, body, &herr);
 	if (rc != 0) {
+		if (g_scope_signal != 0) {
+			int sig = static_cast<int>(g_scope_signal);
+			std::fprintf(stderr, "%s: interrupted by signal %d\n", cmd_label, sig);
+			return (sig > 0) ? (128 + sig) : 130;
+		}
 		std::fprintf(stderr, "%s: failed to reach %s: %s\n",
 			     cmd_label, pu.base_url.c_str(), herr.c_str());
 		return 1;
 	}
-
 	if (status == 202) {
 		cinder::JsonValue resp;
 		std::string job_id;
@@ -2459,7 +2641,7 @@ int submit_scope_job_and_wait(const InstallPaths &paths,
 				std::printf("Started %s (job %s)\n", start_label.c_str(), job_id.c_str());
 				std::fflush(stdout);
 			}
-			return wait_for_scope_job(pu, job_id, json_out, guard.pid(), cmd_label);
+			return wait_for_scope_job(pu, job_id, json_out, guard, cmd_label);
 		}
 		if (json_out) {
 			std::printf("%s\n", body.c_str());
@@ -2493,6 +2675,10 @@ int build_local_concepts_json(const std::string &model, std::string &json_out, s
 
 	bool missing_norms = false;
 	auto summaries = store.list_concepts(model, &missing_norms);
+	if (!has_mrec && summaries.empty()) {
+		err = "unknown model: " + model;
+		return -ENOENT;
+	}
 	cinder::JsonValue arr = cinder::JsonValue::make_array();
 	for (const auto &s : summaries) {
 		cinder::JsonValue item = cinder::JsonValue::make_object();
@@ -2570,6 +2756,8 @@ int render_concepts_output(const std::string &raw_json, bool json_out, const cha
 		if (const cinder::JsonValue *sv = c.find("steer"); sv && sv->is_object()) {
 			if (const cinder::JsonValue *ok = sv->find("steerable"); ok && ok->is_bool())
 				steer_s = ok->as_bool() ? "yes" : "no";
+			else if (const cinder::JsonValue *lv = sv->find("layer"); lv && lv->is_number())
+				steer_s = "yes";
 		}
 		if (const cinder::JsonValue *ev = c.find("error"); ev && ev->is_string() && !ev->as_string().empty())
 			steer_s = "error";
@@ -2764,9 +2952,15 @@ int cmd_scope_concept(const InstallPaths &paths, const ScopeConceptArgs &args)
 		if (args.url.empty() && !args.model.empty()) {
 			std::string local_json;
 			std::string serr;
-			if (build_local_concepts_json(args.model, local_json, serr) != 0) {
-				std::fprintf(stderr, "cinder scope concept list: failed to open local ScopeStore: %s\n",
-					     serr.c_str());
+			int lrc = build_local_concepts_json(args.model, local_json, serr);
+			if (lrc != 0) {
+				if (lrc == -ENOENT) {
+					std::fprintf(stderr, "cinder scope concept list: %s\n",
+						     serr.c_str());
+				} else {
+					std::fprintf(stderr, "cinder scope concept list: failed to open local ScopeStore: %s\n",
+						     serr.c_str());
+				}
 				return 1;
 			}
 			return render_concepts_output(local_json, args.json, "cinder scope concept list");

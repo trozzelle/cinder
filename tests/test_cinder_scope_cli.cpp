@@ -12,6 +12,9 @@
 #include "scope_lens.h"
 
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -22,6 +25,7 @@
 #include <iterator>
 #include <netinet/in.h>
 #include <filesystem>
+#include <pthread.h>
 #include <fstream>
 #include <string>
 #include <sys/socket.h>
@@ -762,12 +766,18 @@ void test_parse_wave4_scope_cli_args()
 	assert(parse_scope_cli_args({"concept", "learn"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "learn", "honesty", "desc", "extra"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--standalone"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--model", "qwen", "--standalone", "--url", "http://127.0.0.1:18080"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--model", "qwen", "--mode", "single-metal"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--model", "qwen", "--ctx", "4096"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--ctx", "0"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--ctx", "12abc"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--bogus"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "learn", "honesty", "--corpus"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "calibrate"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "calibrate", "honesty", "--standalone"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"concept", "calibrate", "honesty", "--model", "qwen", "--standalone", "--url", "http://127.0.0.1:18080"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"concept", "calibrate", "honesty", "--model", "qwen", "--mode", "single-metal"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"concept", "calibrate", "honesty", "--model", "qwen", "--ctx", "4096"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "calibrate", "honesty", "--corpus", "/tmp/c.json"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "delete"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"concept", "delete", "honesty", "--wait"}, out, err) == -EINVAL);
@@ -794,8 +804,10 @@ void test_parse_wave4_scope_cli_args()
 	assert(out.jlens.wait && out.jlens.standalone);
 	assert(out.jlens.mode == "single-metal" && out.jlens.ctx == 2048);
 
-	assert(parse_scope_cli_args({"jlens", "learn"}, out, err) == 0);
-	assert(out.jlens.action == ScopeJlensAction::Learn && out.jlens.source_path.empty());
+	assert(parse_scope_cli_args({"jlens", "learn", "--windows", "4"}, out, err) == 0);
+	assert(out.jlens.action == ScopeJlensAction::Learn && out.jlens.source_path.empty() && out.jlens.windows == 4u);
+	assert(parse_scope_cli_args({"jlens", "learn", "--until", "09:30"}, out, err) == 0);
+	assert(out.jlens.action == ScopeJlensAction::Learn && out.jlens.until == "09:30");
 
 	/* jlens rejections */
 	assert(parse_scope_cli_args({"jlens", "bogus"}, out, err) == -EINVAL);
@@ -812,6 +824,11 @@ void test_parse_wave4_scope_cli_args()
 	assert(parse_scope_cli_args({"jlens", "learn", "--until", "nope"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"jlens", "learn", "--standalone"}, out, err) == -EINVAL);
 	assert(parse_scope_cli_args({"jlens", "learn", "--url", "https://localhost:18080"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"jlens", "learn"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"jlens", "learn", "/tmp/corpus.txt", "--model", "qwen"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"jlens", "learn", "--windows", "4", "--model", "qwen", "--standalone", "--url", "http://127.0.0.1:18080"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"jlens", "learn", "--windows", "4", "--mode", "single-metal"}, out, err) == -EINVAL);
+	assert(parse_scope_cli_args({"jlens", "learn", "--windows", "4", "--ctx", "2048"}, out, err) == -EINVAL);
 
 	/* jobs */
 	assert(parse_scope_cli_args({"jobs"}, out, err) == 0);
@@ -909,6 +926,13 @@ void test_http_post_loopback()
 	assert(http_post_loopback("192.168.1.50", port, "/x", "{}", 1000, status, body, &err) == -EINVAL);
 	/* Closed port returns negative errno */
 	assert(http_post_loopback("127.0.0.1", port, "/x", "{}", 1000, status, body, &err) < 0);
+	/* Invalid HTTP paths rejected before connecting */
+	assert(http_get_loopback("127.0.0.1", port, "", 1000, status, body, &err) == -EINVAL);
+	assert(http_get_loopback("127.0.0.1", port, "no-leading-slash", 1000, status, body, &err) == -EINVAL);
+	assert(http_get_loopback("127.0.0.1", port, "/bad path", 1000, status, body, &err) == -EINVAL);
+	assert(http_get_loopback("127.0.0.1", port, "/bad\tpath", 1000, status, body, &err) == -EINVAL);
+	assert(http_get_loopback("127.0.0.1", port, "/bad\r\nInjected: 1", 1000, status, body, &err) == -EINVAL);
+	assert(http_post_loopback("127.0.0.1", port, "/bad\npath", "{}", 1000, status, body, &err) == -EINVAL);
 }
 
 void test_cmd_scope_concept_end_to_end()
@@ -932,7 +956,7 @@ void test_cmd_scope_concept_end_to_end()
 
 	std::vector<MockHttpRequest> reqs;
 	std::thread srv([&]() {
-		for (int i = 0; i < 9; ++i) {
+		for (int i = 0; i < 10; ++i) {
 			int cfd = ::accept(lfd, nullptr, nullptr);
 			if (cfd < 0)
 				break;
@@ -942,8 +966,8 @@ void test_cmd_scope_concept_end_to_end()
 
 			std::string status_line = "HTTP/1.1 200 OK\r\n";
 			std::string body;
-			if (i == 0) {
-				body = R"({"model":"qwen","steer_enabled":true,"norms_note":null,"concepts":[{"name":"truth","description":"honesty","calibration":null,"steer":{"steerable":true}}],"library":[]})";
+			if (i == 0 || i == 9) {
+				body = R"({"model":"qwen","steer_enabled":true,"norms_note":null,"concepts":[{"name":"truth","description":"honesty","calibration":null,"steer":{"layer":12,"strength":1.0,"basis":"chat"}}],"library":[]})";
 			} else if (i == 1) {
 				status_line = "HTTP/1.1 202 Accepted\r\n";
 				body = R"({"job":"job-learn-1","kind":"learn","name":"truth"})";
@@ -1040,10 +1064,25 @@ void test_cmd_scope_concept_end_to_end()
 		assert(cmd_scope_concept(paths, a) == 0);
 	}
 
+	/* 9: concept list non-JSON table rendering with real steer schema */
+	{
+		ScopeConceptArgs a;
+		a.action = ScopeConceptAction::List;
+		a.model = "qwen";
+		a.url = base_url;
+		a.json = false;
+		ScopedStdoutCapture cap(tmp.path() / "out_table.txt");
+		assert(cmd_scope_concept(paths, a) == 0);
+		std::string tbl = cap.finish();
+		assert(tbl.find("STEER") != std::string::npos);
+		assert(tbl.find("truth") != std::string::npos);
+		assert(tbl.find("yes") != std::string::npos);
+	}
+
 	srv.join();
 	::close(lfd);
 
-	assert(reqs.size() == 9u);
+	assert(reqs.size() == 10u);
 	assert(reqs[0].path == "/scope/api/concepts?model=qwen");
 	assert(reqs[1].path == "/scope/api/concept/learn");
 	{
@@ -1096,6 +1135,13 @@ void test_cmd_scope_concept_end_to_end()
 		a.action = ScopeConceptAction::List;
 		a.model = "local-qwen";
 		a.url = base_url;
+		assert(cmd_scope_concept(paths, a) != 0);
+	}
+	/* Unknown offline model must fail with non-zero */
+	{
+		ScopeConceptArgs a;
+		a.action = ScopeConceptAction::List;
+		a.model = "unknown-offline-model";
 		assert(cmd_scope_concept(paths, a) != 0);
 	}
 	::unsetenv("CINDER_URL");
@@ -1375,7 +1421,7 @@ void test_cmd_scope_standalone_lifecycle()
 		   << "args = sys.argv[1:]\n"
 		   << "port = int(args[args.index('--port') + 1])\n"
 		   << "with open(" << cinder::json_stringify(cinder::JsonValue(marker_args.string())) << ", 'w') as f:\n"
-		   << "    f.write(json.dumps({'argv': args, 'scope_dir': os.environ.get('CINDER_SCOPE_DIR', '')}))\n"
+		   << "    f.write(json.dumps({'argv': args, 'scope_dir': os.environ.get('CINDER_SCOPE_DIR', ''), 'pid': os.getpid(), 'pgid': os.getpgrp()}))\n"
 		   << "def on_term(signum, frame):\n"
 		   << "    with open(" << cinder::json_stringify(cinder::JsonValue(marker_sig.string())) << ", 'w') as f:\n"
 		   << "        f.write('sigterm')\n"
@@ -1434,8 +1480,314 @@ void test_cmd_scope_standalone_lifecycle()
 	assert(cinder::json_parse(args_raw, aj) == 0);
 	assert(aj["scope_dir"].as_string() == scope_dir.path().string());
 	assert(std::filesystem::exists(marker_sig));
+	assert(aj["pgid"].as_int() == aj["pid"].as_int());
+	assert(aj["pgid"].as_int() != static_cast<int64_t>(::getpgrp()));
+	const std::filesystem::path standalone_log =
+		scope_dir.path() / ("cinder-serve-standalone-" + std::to_string(static_cast<long>(::getpid())) + ".log");
+	assert(!std::filesystem::exists(standalone_log));
 
 	::unsetenv("CINDER_SCOPE_DIR");
+}
+
+void test_wait_missing_job_bounded_exit()
+{
+	InstallPaths paths;
+	int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+	assert(lfd >= 0);
+	int one = 1;
+	::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in addr {};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = 0;
+	assert(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+	socklen_t alen = sizeof(addr);
+	assert(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+	uint16_t port = ntohs(addr.sin_port);
+	assert(::listen(lfd, 8) == 0);
+
+	std::vector<MockHttpRequest> reqs;
+	std::thread srv([&]() {
+		for (int i = 0; i < 4; ++i) {
+			int cfd = ::accept(lfd, nullptr, nullptr);
+			if (cfd < 0)
+				break;
+			MockHttpRequest req;
+			assert(recv_http_request(cfd, req));
+			reqs.push_back(req);
+			std::string status_line = (i == 0) ? "HTTP/1.1 202 Accepted\r\n" : "HTTP/1.1 200 OK\r\n";
+			std::string body = (i == 0)
+				? R"({"job":"job-gone-1","kind":"learn","name":"truth"})"
+				: R"({"latest":{"job":"other-job","outcome":"done"},"jobs":[]})";
+			std::string resp = status_line +
+				"Content-Type: application/json\r\n"
+				"Content-Length: " + std::to_string(body.size()) + "\r\n"
+				"Connection: close\r\n\r\n" + body;
+			ssize_t wn = ::send(cfd, resp.data(), resp.size(), 0);
+			(void)wn;
+			::close(cfd);
+		}
+	});
+
+	ScopeConceptArgs a;
+	a.action = ScopeConceptAction::Learn;
+	a.name = "truth";
+	a.model = "qwen";
+	a.url = "http://127.0.0.1:" + std::to_string(port);
+	a.wait = true;
+	assert(cmd_scope_concept(paths, a) != 0);
+
+	srv.join();
+	::close(lfd);
+	assert(reqs.size() == 4u);
+	assert(reqs[0].method == "POST");
+	assert(reqs[1].path == "/scope/api/jobs");
+	assert(reqs[2].path == "/scope/api/jobs");
+	assert(reqs[3].path == "/scope/api/jobs");
+}
+
+void test_standalone_crash_mid_wait_fast_and_log_cleanup()
+{
+	ScopedTempDir tmp("cinder_cli_sa_crash");
+	ScopedTempDir scope_dir("cinder_cli_sa_crash_scope");
+	::setenv("CINDER_SCOPE_DIR", scope_dir.path().c_str(), 1);
+
+	const std::filesystem::path model_file = tmp.path() / "tiny.gguf";
+	{
+		std::ofstream mf(model_file);
+		mf << "GGUF";
+	}
+	const std::filesystem::path marker_crash = tmp.path() / "crash_now.txt";
+	const std::filesystem::path serve_bin = tmp.path() / "cinder-serve";
+	{
+		std::ofstream sf(serve_bin);
+		sf << "#!/usr/bin/env python3\n"
+		   << "import http.server, os, sys\n"
+		   << "args = sys.argv[1:]\n"
+		   << "port = int(args[args.index('--port') + 1])\n"
+		   << "class H(http.server.BaseHTTPRequestHandler):\n"
+		   << "    def log_message(self, *a): pass\n"
+		   << "    def do_GET(self):\n"
+		   << "        if self.path == '/health':\n"
+		   << "            b = b'{\"status\":\"ok\"}'\n"
+		   << "            self.send_response(200)\n"
+		   << "            self.send_header('Content-Length', str(len(b)))\n"
+		   << "            self.end_headers()\n"
+		   << "            self.wfile.write(b)\n"
+		   << "        elif self.path == '/scope/api/jobs':\n"
+		   << "            with open(" << cinder::json_stringify(cinder::JsonValue(marker_crash.string())) << ", 'w') as f:\n"
+		   << "                f.write('1')\n"
+		   << "            os._exit(1)\n"
+		   << "    def do_POST(self):\n"
+		   << "        n = int(self.headers.get('Content-Length', '0'))\n"
+		   << "        _ = self.rfile.read(n)\n"
+		   << "        b = b'{\"job\":\"sa-crash-1\",\"kind\":\"learn\",\"name\":\"truth\"}'\n"
+		   << "        self.send_response(202)\n"
+		   << "        self.send_header('Content-Length', str(len(b)))\n"
+		   << "        self.end_headers()\n"
+		   << "        self.wfile.write(b)\n"
+		   << "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n";
+	}
+	assert(::chmod(serve_bin.c_str(), 0755) == 0);
+
+	std::atomic<bool> watch_done{false};
+	std::atomic<bool> saw_crash{false};
+	std::chrono::steady_clock::time_point t_crash;
+	std::thread watcher([&]() {
+		while (!watch_done.load()) {
+			if (std::filesystem::exists(marker_crash)) {
+				t_crash = std::chrono::steady_clock::now();
+				saw_crash.store(true);
+				return;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+	});
+
+	InstallPaths paths;
+	paths.libexec_dir = tmp.path().string();
+	ScopeConceptArgs a;
+	a.action = ScopeConceptAction::Learn;
+	a.name = "truth";
+	a.model = model_file.string();
+	a.standalone = true;
+
+	int rc = cmd_scope_concept(paths, a);
+	const auto t_end = std::chrono::steady_clock::now();
+	watch_done.store(true);
+	watcher.join();
+
+	assert(rc != 0);
+	assert(saw_crash.load());
+	const auto post_crash_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_crash).count();
+	assert(post_crash_ms < 1500);
+	const std::filesystem::path standalone_log =
+		scope_dir.path() / ("cinder-serve-standalone-" + std::to_string(static_cast<long>(::getpid())) + ".log");
+	assert(!std::filesystem::exists(standalone_log));
+	::unsetenv("CINDER_SCOPE_DIR");
+}
+
+void test_signal_interrupt_cancellation_forwarding()
+{
+	/* Non-standalone SIGINT sends best-effort cancel POST */
+	{
+		InstallPaths paths;
+		int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(lfd >= 0);
+		int one = 1;
+		::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in addr {};
+		addr.sin_family = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port = 0;
+		assert(::bind(lfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(lfd, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+		uint16_t port = ntohs(addr.sin_port);
+		assert(::listen(lfd, 8) == 0);
+
+		pthread_t main_tid = ::pthread_self();
+		std::vector<MockHttpRequest> reqs;
+		std::thread srv([&]() {
+			bool signaled = false;
+			for (int i = 0; i < 16; ++i) {
+				int cfd = ::accept(lfd, nullptr, nullptr);
+				if (cfd < 0)
+					break;
+				MockHttpRequest req;
+				assert(recv_http_request(cfd, req));
+				reqs.push_back(req);
+
+				std::string status_line = "HTTP/1.1 200 OK\r\n";
+				std::string body;
+				bool done = false;
+				if (req.path == "/scope/api/concept/learn") {
+					status_line = "HTTP/1.1 202 Accepted\r\n";
+					body = R"({"job":"job-sig-1","kind":"learn","name":"truth"})";
+				} else if (req.path == "/scope/api/jobs") {
+					body = R"({"latest":{"job":"job-sig-1","kind":"learn","name":"truth","phase":"probe","progress":0.3,"outcome":null},"jobs":[]})";
+				} else if (req.path == "/scope/api/jobs/job-sig-1/cancel") {
+					body = R"({"ok":true,"job":"job-sig-1","cancelled":true})";
+					done = true;
+				} else {
+					body = "{}";
+				}
+				std::string resp = status_line +
+					"Content-Type: application/json\r\n"
+					"Content-Length: " + std::to_string(body.size()) + "\r\n"
+					"Connection: close\r\n\r\n" + body;
+				ssize_t wn = ::send(cfd, resp.data(), resp.size(), 0);
+				(void)wn;
+				::close(cfd);
+				if (!signaled && req.path == "/scope/api/jobs") {
+					signaled = true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(15));
+					::pthread_kill(main_tid, SIGINT);
+				}
+				if (done)
+					break;
+			}
+		});
+
+		ScopeConceptArgs a;
+		a.action = ScopeConceptAction::Learn;
+		a.name = "truth";
+		a.model = "qwen";
+		a.url = "http://127.0.0.1:" + std::to_string(port);
+		a.wait = true;
+		int rc = cmd_scope_concept(paths, a);
+		assert(rc == 130);
+
+		srv.join();
+		::close(lfd);
+		assert(!reqs.empty());
+		assert(reqs.back().method == "POST");
+		assert(reqs.back().path == "/scope/api/jobs/job-sig-1/cancel");
+	}
+
+	/* Standalone SIGTERM tears down standalone child and cleans up log */
+	{
+		ScopedTempDir tmp("cinder_cli_sa_sig");
+		ScopedTempDir scope_dir("cinder_cli_sa_sig_scope");
+		::setenv("CINDER_SCOPE_DIR", scope_dir.path().c_str(), 1);
+
+		const std::filesystem::path model_file = tmp.path() / "tiny.gguf";
+		{
+			std::ofstream mf(model_file);
+			mf << "GGUF";
+		}
+		const std::filesystem::path marker_poll = tmp.path() / "poll_started.txt";
+		const std::filesystem::path marker_sig = tmp.path() / "serve_sigterm.txt";
+		const std::filesystem::path serve_bin = tmp.path() / "cinder-serve";
+		{
+			std::ofstream sf(serve_bin);
+			sf << "#!/usr/bin/env python3\n"
+			   << "import http.server, signal, sys\n"
+			   << "args = sys.argv[1:]\n"
+			   << "port = int(args[args.index('--port') + 1])\n"
+			   << "def on_term(signum, frame):\n"
+			   << "    with open(" << cinder::json_stringify(cinder::JsonValue(marker_sig.string())) << ", 'w') as f:\n"
+			   << "        f.write('sigterm')\n"
+			   << "    sys.exit(0)\n"
+			   << "signal.signal(signal.SIGTERM, on_term)\n"
+			   << "class H(http.server.BaseHTTPRequestHandler):\n"
+			   << "    def log_message(self, *a): pass\n"
+			   << "    def do_GET(self):\n"
+			   << "        if self.path == '/health':\n"
+			   << "            b = b'{\"status\":\"ok\"}'\n"
+			   << "            self.send_response(200)\n"
+			   << "        elif self.path == '/scope/api/jobs':\n"
+			   << "            with open(" << cinder::json_stringify(cinder::JsonValue(marker_poll.string())) << ", 'w') as f:\n"
+			   << "                f.write('1')\n"
+			   << "            b = b'{\"latest\":{\"job\":\"sa-sig-1\",\"kind\":\"learn\",\"name\":\"truth\",\"phase\":\"probe\",\"progress\":0.2,\"outcome\":null},\"jobs\":[]}'\n"
+			   << "            self.send_response(200)\n"
+			   << "        else:\n"
+			   << "            b = b'{}'\n"
+			   << "            self.send_response(404)\n"
+			   << "        self.send_header('Content-Length', str(len(b)))\n"
+			   << "        self.end_headers()\n"
+			   << "        self.wfile.write(b)\n"
+			   << "    def do_POST(self):\n"
+			   << "        n = int(self.headers.get('Content-Length', '0'))\n"
+			   << "        _ = self.rfile.read(n)\n"
+			   << "        b = b'{\"job\":\"sa-sig-1\",\"kind\":\"learn\",\"name\":\"truth\"}'\n"
+			   << "        self.send_response(202)\n"
+			   << "        self.send_header('Content-Length', str(len(b)))\n"
+			   << "        self.end_headers()\n"
+			   << "        self.wfile.write(b)\n"
+			   << "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n";
+		}
+		assert(::chmod(serve_bin.c_str(), 0755) == 0);
+
+		pthread_t main_tid = ::pthread_self();
+		std::thread killer([&]() {
+			for (int i = 0; i < 200; ++i) {
+				if (std::filesystem::exists(marker_poll)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(15));
+					::pthread_kill(main_tid, SIGTERM);
+					return;
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+		});
+
+		InstallPaths paths;
+		paths.libexec_dir = tmp.path().string();
+		ScopeConceptArgs a;
+		a.action = ScopeConceptAction::Learn;
+		a.name = "truth";
+		a.model = model_file.string();
+		a.standalone = true;
+		int rc = cmd_scope_concept(paths, a);
+		killer.join();
+
+		assert(rc == 128 + SIGTERM);
+		assert(std::filesystem::exists(marker_sig));
+		const std::filesystem::path standalone_log =
+			scope_dir.path() / ("cinder-serve-standalone-" + std::to_string(static_cast<long>(::getpid())) + ".log");
+		assert(!std::filesystem::exists(standalone_log));
+		::unsetenv("CINDER_SCOPE_DIR");
+	}
 }
 } /* namespace */
 
@@ -1459,6 +1811,9 @@ int main()
 	test_cmd_scope_jlens_end_to_end();
 	test_cmd_scope_jobs_end_to_end();
 	test_cmd_scope_standalone_lifecycle();
+	test_wait_missing_job_bounded_exit();
+	test_standalone_crash_mid_wait_fast_and_log_cleanup();
+	test_signal_interrupt_cancellation_forwarding();
 	std::printf("test_cinder_scope_cli: all tests passed\n");
 	return 0;
 }
