@@ -21,6 +21,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "artifact_paths.h"
 #include "backend.h"
 #include "ggml_dequant.h"
 #include "inkling2_model.h"
@@ -39,7 +40,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <mach-o/dyld.h>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -101,23 +101,6 @@ bool ends_with(const std::string &s, const char *suffix)
 {
 	const size_t n = std::strlen(suffix);
 	return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
-}
-
-std::string executable_dir()
-{
-	uint32_t sz = 0u;
-	(void)_NSGetExecutablePath(nullptr, &sz);
-	if (sz == 0u)
-		return {};
-	std::string buf(sz, '\0');
-	if (_NSGetExecutablePath(buf.data(), &sz) != 0)
-		return {};
-	buf.resize(std::strlen(buf.c_str()));
-	char resolved[PATH_MAX];
-	if (::realpath(buf.c_str(), resolved) != nullptr)
-		buf = resolved;
-	const size_t slash = buf.find_last_of('/');
-	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
 }
 
 /* A byte window into a Metal buffer. */
@@ -1712,7 +1695,10 @@ private:
 		if (src == nil)
 			return -EINVAL;
 		NSError *err = nil;
-		library_ = [device_ newLibraryWithSource:src options:nil error:&err];
+		MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+		opts.languageVersion = MTLLanguageVersion3_1;
+		library_ = [device_ newLibraryWithSource:src options:opts error:&err];
+		[opts release];
 		[src release];
 		if (library_ == nil) {
 			const char *desc = err != nil ? [[err localizedDescription] UTF8String]
@@ -1740,19 +1726,11 @@ private:
 			if (rc != 0)
 				return rc;
 		} else {
-			const std::string exe_dir = executable_dir();
-			if (!exe_dir.empty()) {
-				const std::string candidates[] = {
-					exe_dir + "/../../share/cinder/metal_ops.metallib",
-					exe_dir + "/../share/cinder/metal_ops.metallib",
-					exe_dir + "/engine/metal_ops.metallib",
-					exe_dir + "/metal_ops.metallib",
-				};
-				for (const auto &p : candidates) {
-					if (access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0) {
-						rc = 0;
-						break;
-					}
+			for (const auto &p : engine::metallib_candidates(engine::executable_dir(),
+									"metal_ops.metallib")) {
+				if (access(p.c_str(), R_OK) == 0 && load_metallib_file(p) == 0) {
+					rc = 0;
+					break;
 				}
 			}
 			if (rc != 0) {
@@ -1814,24 +1792,23 @@ private:
 		metal4_status_ = "built with macOS SDK older than 26.0";
 		return;
 #endif
-		std::string candidates[6];
-		size_t n_candidates = 0u;
+		/* An explicit CINDER_METAL4_METALLIB is the only candidate: a bad path is reported, never
+		 * silently replaced by a library found elsewhere. */
+		std::vector<std::string> candidates;
 		const char *env_path = std::getenv("CINDER_METAL4_METALLIB");
-		if (env_path && env_path[0] != '\0')
-			candidates[n_candidates++] = env_path;
-		const std::string exe_dir = executable_dir();
-		if (!exe_dir.empty()) {
-			candidates[n_candidates++] = exe_dir + "/../../share/cinder/metal4_ops.metallib";
-			candidates[n_candidates++] = exe_dir + "/../share/cinder/metal4_ops.metallib";
-			candidates[n_candidates++] = exe_dir + "/engine/metal4_ops.metallib";
-			candidates[n_candidates++] = exe_dir + "/metal4_ops.metallib";
-		}
-		candidates[n_candidates++] = "build/engine/metal4_ops.metallib";
+		const bool explicit_path = env_path && env_path[0] != '\0';
+		if (explicit_path)
+			candidates.emplace_back(env_path);
+		else
+			candidates = engine::metallib_candidates(engine::executable_dir(),
+								 "metal4_ops.metallib");
 
-		for (size_t ci = 0u; ci < n_candidates; ++ci) {
-			const std::string &path = candidates[ci];
-			if (access(path.c_str(), R_OK) != 0)
+		for (const std::string &path : candidates) {
+			if (access(path.c_str(), R_OK) != 0) {
+				if (explicit_path)
+					metal4_status_ = "CINDER_METAL4_METALLIB '" + path + "' is not readable";
 				continue;
+			}
 			NSString *ns_path = [NSString stringWithUTF8String:path.c_str()];
 			NSURL *url = (ns_path != nil) ? [NSURL fileURLWithPath:ns_path] : nil;
 			if (url == nil)

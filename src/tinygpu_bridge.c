@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #include <sys/un.h>
@@ -130,7 +131,8 @@ static pthread_mutex_t g_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
 static int             g_sock = -1;
 static _Atomic pid_t   g_server_pid = -1;
 static atomic_bool     g_sock_path_ready = false;
-static char            g_sock_path[128];
+static char            g_sock_dir[128];   /* private 0700 directory holding the socket */
+static char            g_sock_path[128];  /* <g_sock_dir>/s */
 
 static struct bar_info_rec g_bars[6];
 static uint16_t g_vendor_id, g_device_id, g_subsys_vendor, g_subsys_device;
@@ -936,6 +938,59 @@ static const char *tinygpu_bin_path(char *buf, size_t cap)
 	return buf;
 }
 
+/*
+ * Create the private directory that holds the TinyGPU server socket. A socket placed directly in a
+ * world-writable directory such as /tmp can be pre-created or swapped by another local user, so
+ * the socket lives inside a fresh 0700 directory owned by this user instead. Prefers $TMPDIR when
+ * the resulting socket path fits in sockaddr_un.sun_path, else /tmp.
+ */
+static int make_private_sock_dir(void)
+{
+	struct sockaddr_un probe;
+	const size_t sun_cap = sizeof(probe.sun_path);
+	char dir_tmpl[sizeof(g_sock_dir)];
+	bool have_tmpl = false;
+
+	const char *tmpdir = getenv("TMPDIR");
+	if (tmpdir && tmpdir[0] != '\0') {
+		size_t len = strlen(tmpdir);
+		while (len > 1 && tmpdir[len - 1] == '/')
+			len--;
+		int n = snprintf(dir_tmpl, sizeof(dir_tmpl), "%.*s/cinder-tgpu.XXXXXX", (int)len, tmpdir);
+		/* "<dir>/s" adds two characters plus the terminating NUL. */
+		if (n > 0 && (size_t)n < sizeof(dir_tmpl) && (size_t)n + 3 <= sun_cap)
+			have_tmpl = true;
+	}
+	if (!have_tmpl)
+		snprintf(dir_tmpl, sizeof(dir_tmpl), "/tmp/cinder-tgpu.XXXXXX");
+
+	if (!mkdtemp(dir_tmpl)) {
+		fprintf(stderr, "[cinder] mkdtemp(%s) failed: %s\n", dir_tmpl, strerror(errno));
+		return -1;
+	}
+
+	struct stat st;
+	if (lstat(dir_tmpl, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+	    (st.st_mode & 0077) != 0) {
+		fprintf(stderr, "[cinder] %s is not a private directory owned by this user\n", dir_tmpl);
+		(void)rmdir(dir_tmpl);
+		return -1;
+	}
+
+	memcpy(g_sock_dir, dir_tmpl, strlen(dir_tmpl) + 1);
+	snprintf(g_sock_path, sizeof(g_sock_path), "%s/s", g_sock_dir);
+	return 0;
+}
+
+/* Remove the socket and its private directory; async-signal-safe. */
+static void remove_sock_dir(void)
+{
+	if (g_sock_path[0])
+		(void)unlink(g_sock_path);
+	if (g_sock_dir[0])
+		(void)rmdir(g_sock_dir);
+}
+
 static int spawn_and_connect_tinygpu(void)
 {
 	char bin_buf[PATH_MAX];
@@ -943,8 +998,9 @@ static int spawn_and_connect_tinygpu(void)
 	if (!bin_path)
 		return -1;
 
-	snprintf(g_sock_path, sizeof(g_sock_path), "/tmp/cinder-tinygpu-%d.sock", (int)getpid());
-	unlink(g_sock_path);
+	if (make_private_sock_dir() != 0)
+		return -1;
+	/* Both paths are stored before the flag is published so the crash handler never sees a partial pair. */
 	atomic_store_explicit(&g_sock_path_ready, true, memory_order_release);
 
 	char *argv[] = { (char *)bin_path, (char *)"server", g_sock_path, NULL };
@@ -1187,10 +1243,9 @@ void cinder_bridge_close(void)
 		waitpid(pid, NULL, 0);
 	}
 	atomic_store_explicit(&g_sock_path_ready, false, memory_order_release);
-	if (g_sock_path[0]) {
-		unlink(g_sock_path);
-		g_sock_path[0] = '\0';
-	}
+	remove_sock_dir();
+	g_sock_path[0] = '\0';
+	g_sock_dir[0]  = '\0';
 }
 
 void cinder_bridge_crash_cleanup_async_safe(void)
@@ -1198,7 +1253,6 @@ void cinder_bridge_crash_cleanup_async_safe(void)
 	pid_t pid = atomic_exchange_explicit(&g_server_pid, -1, memory_order_acq_rel);
 	if (pid > 0)
 		(void)kill(pid, SIGTERM);
-	if (atomic_exchange_explicit(&g_sock_path_ready, false, memory_order_acq_rel) &&
-	    g_sock_path[0])
-		(void)unlink(g_sock_path);
+	if (atomic_exchange_explicit(&g_sock_path_ready, false, memory_order_acq_rel))
+		remove_sock_dir();
 }

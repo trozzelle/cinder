@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -59,6 +60,7 @@ static struct cinderd_power *g_power = NULL;
 static uint64_t            g_start_ns = 0;
 static int                 g_listen_fd = -1;
 static int                 g_lock_fd = -1;
+static char                g_lock_path[PATH_MAX];
 static int                 g_stop_pipe[2] = { -1, -1 };
 static char                g_sock_path[256] = CINDER_DEFAULT_SOCK_PATH;
 static atomic_bool         g_stopping = false;
@@ -1044,31 +1046,94 @@ static void close_stop_pipe(void)
 	}
 }
 
+/*
+ * Make sure `path` is a directory this user owns that is not a symlink and not writable by anyone
+ * else, creating it 0700 when missing.
+ */
+static int ensure_private_dir(const char *path)
+{
+	if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+		fprintf(stderr, "[cinderd] cannot create %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	struct stat st;
+	if (lstat(path, &st) != 0) {
+		fprintf(stderr, "[cinderd] cannot stat %s: %s\n", path, strerror(errno));
+		return -1;
+	}
+	if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022) != 0) {
+		fprintf(stderr,
+			"[cinderd] Refusing %s: it must be a real directory owned by uid %u and not "
+			"writable by others (set %s to use a different lockfile)\n",
+			path, (unsigned)geteuid(), CINDER_LOCK_PATH_ENV);
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * Resolve the single-GPU lockfile. It is independent of --socket: the lock guards the hardware
+ * reset that happens before the listen socket exists. Order: $CINDER_LOCK_PATH, then
+ * $HOME/.cache/cinder/cinderd.lock, then /tmp/cinderd-<uid>.lock.
+ */
+static int resolve_lock_path(char *out, size_t cap)
+{
+	const char *env = getenv(CINDER_LOCK_PATH_ENV);
+	if (env && env[0] != '\0') {
+		int n = snprintf(out, cap, "%s", env);
+		return (n > 0 && (size_t)n < cap) ? 0 : -1;
+	}
+
+	const char *home = getenv("HOME");
+	if (home && home[0] != '\0') {
+		char dir[PATH_MAX];
+		int n = snprintf(dir, sizeof(dir), "%s/.cache", home);
+		if (n <= 0 || (size_t)n >= sizeof(dir) || ensure_private_dir(dir) != 0)
+			return -1;
+		n = snprintf(dir, sizeof(dir), "%s/.cache/cinder", home);
+		if (n <= 0 || (size_t)n >= sizeof(dir) || ensure_private_dir(dir) != 0)
+			return -1;
+		n = snprintf(out, cap, "%s/cinderd.lock", dir);
+		return (n > 0 && (size_t)n < cap) ? 0 : -1;
+	}
+
+	int n = snprintf(out, cap, CINDER_LOCK_FALLBACK_FMT, (unsigned)geteuid());
+	return (n > 0 && (size_t)n < cap) ? 0 : -1;
+}
+
 static int acquire_instance_lock(void)
 {
-	g_lock_fd = open(CINDER_DEFAULT_LOCK_PATH,
-			 O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (resolve_lock_path(g_lock_path, sizeof(g_lock_path)) != 0) {
+		fprintf(stderr, "[cinderd] cannot resolve a lockfile path (set %s to a file you own)\n",
+			CINDER_LOCK_PATH_ENV);
+		return -1;
+	}
+	g_lock_fd = open(g_lock_path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (g_lock_fd < 0) {
-		perror("[cinderd] open lockfile");
+		fprintf(stderr, "[cinderd] cannot open lockfile %s: %s (set %s to a writable path)\n",
+			g_lock_path, strerror(errno), CINDER_LOCK_PATH_ENV);
 		return -1;
 	}
 	struct stat st;
 	if (fstat(g_lock_fd, &st) != 0) {
-		perror("[cinderd] fstat lockfile");
+		fprintf(stderr, "[cinderd] cannot stat lockfile %s: %s\n", g_lock_path, strerror(errno));
 		close(g_lock_fd);
 		g_lock_fd = -1;
 		return -1;
 	}
-	if (!S_ISREG(st.st_mode) || st.st_uid != getuid()) {
-		fprintf(stderr, "[cinderd] Refusing unsafe lockfile %s (mode=0%o uid=%u)\n",
-			CINDER_DEFAULT_LOCK_PATH, (unsigned)st.st_mode, (unsigned)st.st_uid);
+	if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+		fprintf(stderr,
+			"[cinderd] Refusing unsafe lockfile %s (mode=0%o uid=%u nlink=%u): it must be a "
+			"regular file owned by uid %u with a single link. Remove it or set %s to a path "
+			"you own.\n",
+			g_lock_path, (unsigned)st.st_mode, (unsigned)st.st_uid, (unsigned)st.st_nlink,
+			(unsigned)geteuid(), CINDER_LOCK_PATH_ENV);
 		close(g_lock_fd);
 		g_lock_fd = -1;
 		return -1;
 	}
 	if (flock(g_lock_fd, LOCK_EX | LOCK_NB) != 0) {
-		fprintf(stderr, "[cinderd] Another cinderd instance holds %s\n",
-			CINDER_DEFAULT_LOCK_PATH);
+		fprintf(stderr, "[cinderd] Another cinderd instance holds %s\n", g_lock_path);
 		close(g_lock_fd);
 		g_lock_fd = -1;
 		return -1;
@@ -1311,6 +1376,20 @@ int main(int argc, char **argv)
 				break;
 			perror("[cinderd] accept");
 			break;
+		}
+		/* Defense in depth next to the 0600 socket mode: only this user may talk to the daemon. */
+		uid_t peer_euid = (uid_t)-1;
+		gid_t peer_egid = (gid_t)-1;
+		if (getpeereid(cfd, &peer_euid, &peer_egid) != 0) {
+			perror("[cinderd] getpeereid");
+			close(cfd);
+			continue;
+		}
+		if (peer_euid != geteuid()) {
+			fprintf(stderr, "[cinderd] Rejecting connection from uid %u\n",
+				(unsigned)peer_euid);
+			close(cfd);
+			continue;
 		}
 		struct cinder_conn *conn = (struct cinder_conn *)calloc(1, sizeof(*conn));
 		if (!conn) {

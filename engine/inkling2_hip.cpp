@@ -21,6 +21,7 @@
  * window. One in-order stream carries the forward pass.
  */
 
+#include "artifact_paths.h"
 #include "backend.h"
 #include "hip_graph_cache.h"
 #include "hip_quant_ops.h"
@@ -39,7 +40,6 @@
 #include <dlfcn.h>
 #include <fstream>
 #include <limits>
-#include <mach-o/dyld.h>
 #include <memory>
 #include <string>
 #include <unistd.h>
@@ -113,23 +113,6 @@ bool load_sym(void *dl, const char *name, FnPtr &out, bool required = true)
 	return true;
 }
 
-std::string executable_dir()
-{
-	uint32_t sz = 0u;
-	(void)_NSGetExecutablePath(nullptr, &sz);
-	if (sz == 0u)
-		return {};
-	std::string buf(sz, '\0');
-	if (_NSGetExecutablePath(buf.data(), &sz) != 0)
-		return {};
-	buf.resize(std::strlen(buf.c_str()));
-	char resolved[PATH_MAX];
-	if (::realpath(buf.c_str(), resolved) != nullptr)
-		buf = resolved;
-	const size_t slash = buf.find_last_of('/');
-	return (slash != std::string::npos) ? buf.substr(0, slash) : std::string{};
-}
-
 /* An explicit path is used verbatim (never falls back to a different library). */
 std::string resolve_hip_lib_path(const std::string &explicit_path)
 {
@@ -138,25 +121,7 @@ std::string resolve_hip_lib_path(const std::string &explicit_path)
 	if (const char *env = std::getenv("CINDER_HIP_LIB"); env && env[0] != '\0')
 		return std::string(env);
 
-	std::vector<std::string> candidates;
-	const std::string exe_dir = executable_dir();
-	if (!exe_dir.empty()) {
-		candidates.emplace_back(exe_dir + "/../../lib/libamdhip64.dylib");
-		candidates.emplace_back(exe_dir + "/../lib/libamdhip64.dylib");
-		candidates.emplace_back(exe_dir + "/hip/libamdhip64.dylib");
-		candidates.emplace_back(exe_dir + "/libamdhip64.dylib");
-		candidates.emplace_back(exe_dir + "/../build/hip/libamdhip64.dylib");
-		candidates.emplace_back(exe_dir + "/../third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib");
-	}
-	candidates.emplace_back("./build/hip/libamdhip64.dylib");
-	candidates.emplace_back("../build/hip/libamdhip64.dylib");
-	candidates.emplace_back("third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib");
-	candidates.emplace_back("../third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib");
-	for (const auto &p : candidates) {
-		if (access(p.c_str(), R_OK) == 0)
-			return p;
-	}
-	return {};
+	return engine::first_readable(engine::hip_lib_candidates(engine::executable_dir()));
 }
 
 std::string resolve_hsaco_path(const std::string &explicit_path)
@@ -166,23 +131,7 @@ std::string resolve_hsaco_path(const std::string &explicit_path)
 	if (const char *env = std::getenv("CINDER_HSACO"); env && env[0] != '\0')
 		return std::string(env);
 
-	std::vector<std::string> candidates;
-	const std::string exe_dir = executable_dir();
-	if (!exe_dir.empty()) {
-		candidates.emplace_back(exe_dir + "/../../share/cinder/r9700_ops.hsaco");
-		candidates.emplace_back(exe_dir + "/../share/cinder/r9700_ops.hsaco");
-		candidates.emplace_back(exe_dir + "/engine/r9700_ops.hsaco");
-		candidates.emplace_back(exe_dir + "/r9700_ops.hsaco");
-		candidates.emplace_back(exe_dir + "/../build/engine/r9700_ops.hsaco");
-	}
-	candidates.emplace_back("./build/engine/r9700_ops.hsaco");
-	candidates.emplace_back("../build/engine/r9700_ops.hsaco");
-	candidates.emplace_back("../../build/engine/r9700_ops.hsaco");
-	for (const auto &p : candidates) {
-		if (access(p.c_str(), R_OK) == 0)
-			return p;
-	}
-	return {};
+	return engine::first_readable(engine::hsaco_candidates(engine::executable_dir()));
 }
 
 bool read_binary_file(const std::string &path, std::vector<uint8_t> &out)
