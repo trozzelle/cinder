@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,6 +24,8 @@
 struct sqlite3;
 
 namespace cinder::scope {
+struct ScopeTensor;
+
 
 /* Resolve default scope storage root: $CINDER_SCOPE_DIR or ~/.cache/cinder/scope. */
 std::string default_scope_dir();
@@ -169,6 +172,20 @@ struct MetalscopeImportReport {
 	std::vector<std::string> warnings;
 };
 
+struct ScopeConceptSummary {
+	std::string name;
+	std::string title;
+	std::string description;
+	std::string model;
+	std::string texts;
+	std::string error;
+	std::string profile_json;
+	std::string calibration_json;
+	std::string chats_json;
+	bool        has_vectors     = false;
+	bool        has_layer_norms = false;
+};
+
 class ScopeStore {
 public:
 	static constexpr size_t kMaxPendingWrites = 64u;
@@ -245,6 +262,37 @@ public:
 						   uint32_t d_model) const;
 	std::string                    lenses_dir_for_model(const std::string &model_or_ckpt) const;
 	uint32_t                       count_concepts(const std::string &model_or_ckpt) const;
+
+	/* Concepts, synthesized word vectors & lookup cache (Wave 3) */
+	std::vector<ScopeConceptSummary> list_concepts(const std::string &model_or_ckpt,
+						       bool *missing_norms_out = nullptr) const;
+	int                              get_concept_chats_json(const std::string &model_or_ckpt,
+								const std::string &name,
+								std::string &chats_json_out,
+								std::string *err = nullptr) const;
+	int                              delete_concept(const std::string &model_or_ckpt,
+							const std::string &name,
+							std::string *canonical_ckpt_out = nullptr,
+							std::string *err = nullptr);
+	int                              save_word_vectors(const std::string &model_or_ckpt,
+							   const std::string &name,
+							   const std::string &word,
+							   int32_t token_id,
+							   uint32_t band_lo,
+							   uint32_t band_hi,
+							   const std::map<std::string, ScopeTensor> &tensors,
+							   std::string *err = nullptr);
+	int                              load_steer_vectors(const std::string &model_or_ckpt,
+							    const std::string &name,
+							    std::map<std::string, ScopeTensor> &out_tensors,
+							    bool &is_word_vector_out,
+							    std::string *err = nullptr) const;
+	int                              get_lookup_cache(const std::string &trace_id,
+							  uint32_t &ngram_out,
+							  std::string &payload_json_out) const;
+	int                              put_lookup_cache(const std::string &trace_id,
+							  uint32_t ngram,
+							  const std::string &payload_json);
 
 	int import_from_metalscope(const std::string &metalscope_home,
 				   const std::string &target_model_or_ckpt,

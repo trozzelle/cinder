@@ -895,6 +895,7 @@ public:
 
 		split_batched_ = false;
 		split_slot_id_ = slot_id;
+		split_pos_ = pos;
 		split_batch_items_.clear();
 		return finish_split_moe_route(visit, phys, std::move(ffn_in), n_tokens,
 					      remote_exp_start, remote_exp_end, info,
@@ -1087,6 +1088,27 @@ public:
 				convolve(row, d, lw.ffn_post_conv, nullptr, 0u, hist, 1u);
 				for (uint32_t j = 0u; j < d; j++)
 					hidden_[off + j] += row[j];
+			}
+		}
+		if (!split_batched_) {
+			if (scope_plan_ && !scope_plan_->steer_ops.empty()) {
+				for (uint32_t t = 0u; t < n_tokens; t++) {
+					scope::apply_steer_ops_cpu(
+						scope_plan_->steer_ops, visit,
+						static_cast<int64_t>(split_pos_) + static_cast<int64_t>(t),
+						d, 1u, hidden_.data() + static_cast<size_t>(t) * d);
+				}
+			}
+		} else {
+			const size_t lim = std::min<size_t>(
+				n_tokens, std::min(scope_batch_plans_.size(), split_batch_items_.size()));
+			for (size_t i = 0u; i < lim; i++) {
+				const scope::ScopePlan *bp = scope_batch_plans_[i];
+				if (!bp || bp->steer_ops.empty())
+					continue;
+				scope::apply_steer_ops_cpu(bp->steer_ops, visit,
+							   static_cast<int64_t>(split_batch_items_[i].pos),
+							   d, 1u, hidden_.data() + i * d);
 			}
 		}
 		if (!split_batched_) {
@@ -1918,6 +1940,14 @@ private:
 		convolve(moe_out, d, lw.ffn_post_conv, nullptr, 0u, hist, c.n);
 		for (size_t i = 0u; i < nd; i++)
 			c.x[i] += moe_out[i];
+		if (plan && !plan->steer_ops.empty()) {
+			for (uint32_t t = 0u; t < c.n; t++) {
+				scope::apply_steer_ops_cpu(
+					plan->steer_ops, static_cast<uint32_t>(v),
+					static_cast<int64_t>(c.pos) + static_cast<int64_t>(t),
+					d, 1u, c.x.data() + static_cast<size_t>(t) * d);
+			}
+		}
 
 		if (plan && cap && c.n > 0u) {
 			const size_t t_off = static_cast<size_t>(c.n - 1u) * d;
@@ -2205,6 +2235,7 @@ private:
 	uint32_t               split_n_tokens_ = 0u;
 	bool                   split_batched_  = false;
 	uint32_t               split_slot_id_  = 0u;
+	uint32_t               split_pos_     = 0u;
 	std::vector<BatchItem> split_batch_items_;
 	std::vector<float>     split_ffn_in_;
 	std::vector<int32_t>   split_exp_ids_;

@@ -13,6 +13,7 @@
 #include "reasoning_parser.h"
 #include "sampling.h"
 #include "scope_lens.h"
+#include "quant_format.h"
 
 #include <algorithm>
 #include <atomic>
@@ -216,7 +217,7 @@ public:
 			   scope::ScopeStepCapture *cap)
 	    : backend_(backend)
 	{
-		if (backend_ && plan && cap)
+		if (backend_ && plan)
 			backend_->set_scope_context(plan, cap);
 		else
 			backend_ = nullptr;
@@ -227,7 +228,7 @@ public:
 			   uint32_t n_items)
 	    : backend_(backend)
 	{
-		if (backend_ && plans && caps && n_items > 0u)
+		if (backend_ && plans && n_items > 0u)
 			backend_->set_scope_context_batched(plans, caps, n_items);
 		else
 			backend_ = nullptr;
@@ -572,8 +573,13 @@ int prefill_chunks_slot0(ComputeBackend *backend,
 			return -ECANCELED;
 		const uint32_t n = std::min(chunk, end_pos - pos);
 		const bool is_last = (pos + n == end_pos);
-		ScopedBackendScope scope_guard(is_last ? backend : nullptr, scope_plan, scope_cap);
-		int rc = cfg.has_ple()
+		const bool bind_scope = (scope_plan != nullptr) &&
+					(is_last || scope_plan->has_intervention());
+		ScopedBackendScope scope_guard(bind_scope ? backend : nullptr,
+					       scope_plan,
+					       is_last ? scope_cap : nullptr);
+		const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
+		int rc = (cfg.has_ple() && !skip_ple)
 				 ? backend->set_ple_tokens_slot(0u, prompt_ids.data() + pos, pos, n)
 				 : 0;
 		if (rc == 0)
@@ -743,6 +749,13 @@ struct DualGpuEngine::ExecState {
 	int embed_sequence(const std::vector<int32_t> &ids, EmbedPoolMode pool, bool l2_normalize,
 			   std::vector<float> &out, std::string *err);
 	int run_embed_chunk(const int32_t *ids, uint32_t p, uint32_t n, float *hidden_out, std::string *err);
+	int score_sequence(const std::vector<int32_t> &all_tokens,
+			   const ScoreSequenceOptions &opts,
+			   ScoreSequenceResult &out,
+			   std::string *err);
+	int run_score_chunk(const int32_t *ids, uint32_t p, uint32_t n,
+			    const scope::ScopePlan *scope_plan,
+			    float *logits_out, std::string *err);
 };
 
 struct DualGpuEngine::ExecState::SlotCtx {
@@ -2497,7 +2510,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 		std::thread producer([&]() {
 			int rc = eng_.primary_->bind_thread();
 			ScopedBackendScope pd_scope_guard(eng_.primary_.get(), scope_plan, scope_cap);
-			if (rc == 0 && eng_.cfg_.has_ple())
+			if (rc == 0 && eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup))
 				rc = eng_.primary_->set_ple_tokens_slot(0u, prompt_ids.data(), 0u, prompt_len);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data(), prompt_len);
@@ -2768,7 +2781,7 @@ int DualGpuEngine::ExecState::run_prefill_decode_prefill(SlotCtx &slot,
 		slot.stats.handoff_count        = jobs.size();
 	}
 
-	if (eng_.cfg_.has_ple()) {
+	if (eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup)) {
 		int rc = eng_.secondary_->bind_thread();
 		if (rc == 0)
 			rc = eng_.secondary_->set_ple_tokens_slot(0u, prompt_ids.data(), 0u, prompt_len);
@@ -2834,10 +2847,11 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			const uint32_t p = seg_start + c * chunk;
 			const uint32_t n = std::min(chunk, seg_end - p);
 			rc = 0;
-			const bool cap_this = do_scope_cap && (c + 1u == n_chunks);
-			ScopedBackendScope p_scope_guard(cap_this ? eng_.primary_.get() : nullptr,
-							 scope_plan, &cap_primary);
-			if (eng_.cfg_.has_ple())
+			const bool cap_this  = do_scope_cap && (c + 1u == n_chunks);
+			const bool bind_this = cap_this || (scope_plan && scope_plan->has_intervention());
+			ScopedBackendScope p_scope_guard(bind_this ? eng_.primary_.get() : nullptr,
+							 scope_plan, cap_this ? &cap_primary : nullptr);
+			if (eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup))
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -2922,10 +2936,11 @@ int DualGpuEngine::ExecState::run_layer_split_solo_prefill(SlotCtx &slot,
 			if (rc == 0 && rel_rc != 0)
 				rc = rel_rc;
 
-			const bool cap_this = do_scope_cap && (c + 1u == n_chunks);
-			ScopedBackendScope s_scope_guard(cap_this ? eng_.secondary_.get() : nullptr,
-							 scope_plan, &cap_secondary);
-			if (rc == 0 && eng_.cfg_.has_ple())
+			const bool cap_this  = do_scope_cap && (c + 1u == n_chunks);
+			const bool bind_this = cap_this || (scope_plan && scope_plan->has_intervention());
+			ScopedBackendScope s_scope_guard(bind_this ? eng_.secondary_.get() : nullptr,
+							 scope_plan, cap_this ? &cap_secondary : nullptr);
+			if (rc == 0 && eng_.cfg_.has_ple() && !(scope_plan && scope_plan->disable_lookup))
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.secondary_->run_layer_range_slot(v1_start, v1_end, slot.id, p, n);
@@ -3106,13 +3121,16 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 	bool cancelled_mid_prefill = false;
 	int rc = 0;
 
-	const scope::ScopePlan *pf_scope_plan =
+	const bool want_pf_intervene =
+		(slot.item.req.scope_plan && slot.item.req.scope_plan->has_intervention());
+	const bool want_pf_capture =
 		(is_last_chunk && slot.item.on_scope_token && slot.item.req.scope_plan &&
-		 slot.item.req.scope_plan->active())
-			? slot.item.req.scope_plan.get()
-			: nullptr;
+		 slot.item.req.scope_plan->active());
+	const scope::ScopePlan *pf_scope_plan =
+		(want_pf_capture || want_pf_intervene) ? slot.item.req.scope_plan.get() : nullptr;
+	const bool pf_skip_ple = (pf_scope_plan && pf_scope_plan->disable_lookup);
 	scope::ScopeStepCapture pf_scope_cap;
-	scope::ScopeStepCapture *pf_scope_cap_ptr = pf_scope_plan ? &pf_scope_cap : nullptr;
+	scope::ScopeStepCapture *pf_scope_cap_ptr = want_pf_capture ? &pf_scope_cap : nullptr;
 
 	if (use_pd_prefill) {
 		rc = run_prefill_decode_prefill(slot, cancelled_mid_prefill, err, pf_scope_plan, pf_scope_cap_ptr);
@@ -3134,7 +3152,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 		case ExecMode::SingleMetal:
 		case ExecMode::SingleHip: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple())
+			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -3156,7 +3174,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 					is_last_chunk, true, p, {slot.id}, err);
 				break;
 			}
-			if (eng_.cfg_.has_ple())
+			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -3165,7 +3183,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 			if (rc == 0)
 				rc = run_layer_split_handoff(n, p, slot.stats.handoff_total_us,
 							     slot.stats.handoff_count, err);
-			if (rc == 0 && eng_.cfg_.has_ple())
+			if (rc == 0 && eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.secondary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.secondary_->run_layer_range_slot(
@@ -3179,7 +3197,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 
 		case ExecMode::ExpertSplit: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple())
+			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -3194,7 +3212,7 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 
 		case ExecMode::Speculative: {
 			ScopedBackendScope p_scope(eng_.primary_.get(), pf_scope_plan, pf_scope_cap_ptr);
-			if (eng_.cfg_.has_ple())
+			if (eng_.cfg_.has_ple() && !pf_skip_ple)
 				rc = eng_.primary_->set_ple_tokens_slot(slot.id, prompt_ids.data() + p, p, n);
 			if (rc == 0)
 				rc = eng_.primary_->embed_tokens(prompt_ids.data() + p, n);
@@ -3287,11 +3305,11 @@ int DualGpuEngine::ExecState::run_prefill_chunk(SlotCtx &slot,
 						       first_need_lp ? &first_lp : nullptr,
 						       first_wants_scope ? 11u : 0u);
 	ScopeStepTelemetry pf_telemetry;
-	if (pf_scope_plan)
+	if (pf_scope_cap_ptr)
 		finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/true), pf_scope_plan,
 					 std::move(pf_scope_cap), pf_telemetry);
 	emit_token(slot, first_tok, first_need_lp ? &first_lp : nullptr,
-		   pf_scope_plan ? &pf_telemetry : nullptr);
+		   pf_scope_cap_ptr ? &pf_telemetry : nullptr);
 	slot.cur_tok = first_tok;
 
 	if (should_stop_slot(slot, first_tok, /*check_context=*/true)) {
@@ -3693,21 +3711,30 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 		return rc;
 	}
 
-	bool any_dec_scope = false;
+	bool any_dec_scope   = false;
+	bool any_dec_capture = false;
 	const scope::ScopePlan *dec_plans[kMaxBatchSlots]{};
 	scope::ScopeStepCapture *dec_cap_ptrs[kMaxBatchSlots]{};
 	std::vector<scope::ScopeStepCapture> dec_caps;
 	for (uint32_t i = 0u; i < B; i++) {
 		const auto &slot = *slots_[dec_slots[i]];
-		if (slot.item.on_scope_token && slot.item.req.scope_plan && slot.item.req.scope_plan->active()) {
+		if (!slot.item.req.scope_plan)
+			continue;
+		const bool item_cap = static_cast<bool>(slot.item.on_scope_token) &&
+				      slot.item.req.scope_plan->active();
+		const bool item_int = slot.item.req.scope_plan->has_intervention();
+		if (item_cap || item_int) {
 			any_dec_scope = true;
 			dec_plans[i]  = slot.item.req.scope_plan.get();
 		}
+		if (item_cap)
+			any_dec_capture = true;
 	}
-	if (any_dec_scope) {
+	if (any_dec_capture) {
 		dec_caps.resize(B);
 		for (uint32_t i = 0u; i < B; i++) {
-			if (dec_plans[i])
+			const auto &slot = *slots_[dec_slots[i]];
+			if (slot.item.on_scope_token && dec_plans[i] && dec_plans[i]->active())
 				dec_cap_ptrs[i] = &dec_caps[i];
 		}
 	}
@@ -3839,12 +3866,12 @@ int DualGpuEngine::ExecState::run_decode_batch(const std::vector<uint32_t> &dec_
 							      need_lp ? &next_lp : nullptr,
 							      wants_scope ? 11u : 0u);
 		ScopeStepTelemetry dec_telemetry;
-		if (any_dec_scope && dec_plans[i]) {
+		if (any_dec_capture && dec_cap_ptrs[i]) {
 			finalize_scope_telemetry(head_backend_for_step(/*is_prefill=*/false), dec_plans[i],
 						 std::move(dec_caps[i]), dec_telemetry);
 		}
 		emit_token(slot, next_tok, need_lp ? &next_lp : nullptr,
-			   (any_dec_scope && dec_plans[i]) ? &dec_telemetry : nullptr);
+			   (any_dec_capture && dec_cap_ptrs[i]) ? &dec_telemetry : nullptr);
 		slot.cur_tok = next_tok;
 
 		if (should_stop_slot(slot, next_tok, /*check_context=*/true)) {
@@ -4199,6 +4226,331 @@ int DualGpuEngine::embed_sequence(const std::vector<int32_t> &ids,
 		return -EINVAL;
 	}
 	return exec_->embed_sequence(ids, pool, l2_normalize, out, err);
+}
+
+int DualGpuEngine::ExecState::run_score_chunk(const int32_t *ids,
+					      uint32_t p,
+					      uint32_t n,
+					      const scope::ScopePlan *scope_plan,
+					      float *logits_out,
+					      std::string *err)
+{
+	constexpr uint32_t kSlot = 0u;
+	const bool skip_ple = (scope_plan != nullptr && scope_plan->disable_lookup);
+	int rc = eng_.primary_->bind_thread();
+	if (rc != 0) {
+		set_err(err, "score_sequence primary bind_thread failed");
+		return rc;
+	}
+	ComputeBackend *head = eng_.primary_.get();
+	ScopedBackendScope p_scope(scope_plan ? eng_.primary_.get() : nullptr, scope_plan, nullptr);
+	ScopedBackendScope s_scope((scope_plan && eng_.opts_.mode == ExecMode::LayerSplit)
+					   ? eng_.secondary_.get()
+					   : nullptr,
+				   scope_plan, nullptr);
+
+	switch (eng_.opts_.mode) {
+	case ExecMode::SingleCpu:
+	case ExecMode::SingleMetal:
+	case ExecMode::SingleHip:
+	case ExecMode::Speculative:
+	case ExecMode::PrefillDecode:
+		if (eng_.cfg_.has_ple() && !skip_ple)
+			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(ids, n);
+		if (rc == 0)
+			rc = eng_.primary_->run_layer_range_slot(0u, eng_.cfg_.n_layers, kSlot, p, n);
+		break;
+
+	case ExecMode::LayerSplit: {
+		head = eng_.secondary_.get();
+		if (eng_.cfg_.is_inkling2()) {
+			if (logits_out)
+				batch_logits_.resize(static_cast<size_t>(n) * eng_.cfg_.vocab_size);
+			rc = run_inkling2_layer_split_step(nullptr, kSlot, p, n, ids,
+							   logits_out != nullptr, /*last_token_only=*/false,
+							   p, {kSlot}, err, nullptr);
+			if (rc == 0 && logits_out) {
+				std::memcpy(logits_out, batch_logits_.data(),
+					    static_cast<size_t>(n) * eng_.cfg_.vocab_size * sizeof(float));
+			}
+			return rc;
+		}
+		double   h_us  = 0.0;
+		uint64_t h_cnt = 0u;
+		if (eng_.cfg_.has_ple() && !skip_ple)
+			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(ids, n);
+		if (rc == 0)
+			rc = eng_.primary_->run_layer_range_slot(0u, eng_.resolved_split_layer_, kSlot, p, n);
+		if (rc == 0)
+			rc = run_layer_split_handoff(n, p, h_us, h_cnt, err);
+		if (rc == 0 && eng_.cfg_.has_ple() && !skip_ple)
+			rc = eng_.secondary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.secondary_->run_layer_range_slot(eng_.resolved_split_layer_, eng_.cfg_.n_layers,
+								   kSlot, p, n);
+		break;
+	}
+
+	case ExecMode::ExpertSplit:
+		if (eng_.cfg_.has_ple() && !skip_ple)
+			rc = eng_.primary_->set_ple_tokens_slot(kSlot, ids, p, n);
+		if (rc == 0)
+			rc = eng_.primary_->embed_tokens(ids, n);
+		if (rc == 0)
+			rc = run_expert_split_layers(nullptr, kSlot, p, n, {kSlot}, err);
+		break;
+
+	default:
+		set_err(err, "unsupported ExecMode in score_sequence");
+		return -EINVAL;
+	}
+
+	if (rc == 0 && logits_out) {
+		rc = head->bind_thread();
+		if (rc == 0)
+			rc = head->final_norm_and_lm_head(n, /*last_token_only=*/false, logits_out);
+	}
+	if (rc == 0)
+		rc = head->sync();
+	return rc;
+}
+
+int DualGpuEngine::ExecState::score_sequence(const std::vector<int32_t> &all_tokens,
+					     const ScoreSequenceOptions &opts,
+					     ScoreSequenceResult &out,
+					     std::string *err)
+{
+	out = ScoreSequenceResult{};
+	if (has_work()) {
+		set_err(err, "engine has active batch work");
+		return -EBUSY;
+	}
+	if (all_tokens.size() < 2u) {
+		set_err(err, "score_sequence requires at least 2 tokens");
+		return -EINVAL;
+	}
+	const uint32_t feed_len = static_cast<uint32_t>(all_tokens.size() - 1u);
+	if (opts.score_start_pos >= feed_len) {
+		set_err(err, "score_start_pos out of range");
+		return -EINVAL;
+	}
+	if (feed_len > eng_.opts_.context_len) {
+		set_err(err, "score_sequence input exceeds context_len");
+		return -EINVAL;
+	}
+	if (feed_len > eng_.effective_kv_seq_limit()) {
+		set_err(err, "score_sequence input exceeds --kv-pool-tokens capacity");
+		return -ENOSPC;
+	}
+	const uint32_t vocab = eng_.cfg_.vocab_size;
+	for (int32_t id : all_tokens) {
+		if (id < 0 || static_cast<uint32_t>(id) >= vocab) {
+			set_err(err, "score_sequence token id outside vocabulary");
+			return -EINVAL;
+		}
+	}
+
+	const uint32_t top_k      = std::min<uint32_t>(opts.top_k, std::min<uint32_t>(10u, vocab));
+	const uint32_t chunk_cap  = std::max<uint32_t>(1u, eng_.opts_.prefill_chunk);
+	const bool     dual_kv    = (eng_.opts_.mode == ExecMode::LayerSplit && eng_.secondary_ != nullptr);
+	const uint32_t n_scored   = feed_len - opts.score_start_pos;
+	out.target_ids.reserve(n_scored);
+	out.target_logprobs.reserve(n_scored);
+	out.top_ids.reserve(n_scored);
+	out.top_logprobs.reserve(n_scored);
+
+	auto reset_slot0 = [&]() {
+		if (eng_.primary_->bind_thread() == 0)
+			eng_.primary_->reset_slot(0u);
+		if (dual_kv && eng_.secondary_->bind_thread() == 0)
+			eng_.secondary_->reset_slot(0u);
+	};
+	reset_slot0();
+
+	std::vector<float> chunk_logits;
+	int                rc = 0;
+	for (uint32_t p = 0u; p < feed_len && rc == 0;) {
+		if ((opts.cancel_flag && opts.cancel_flag->load(std::memory_order_relaxed)) ||
+		    cancel_all_flag_.load(std::memory_order_acquire)) {
+			set_err(err, "score_sequence cancelled");
+			rc = -ECANCELED;
+			break;
+		}
+		const uint32_t n = std::min(chunk_cap, feed_len - p);
+		if (opts.on_progress)
+			opts.on_progress(p, p + n, feed_len);
+
+		const BatchItem item{0u, p + n - 1u};
+		rc = eng_.primary_->bind_thread();
+		if (rc == 0)
+			rc = eng_.primary_->reserve_batch_kv_blocks(&item, 1u);
+		if (rc == 0 && dual_kv) {
+			rc = eng_.secondary_->bind_thread();
+			if (rc == 0)
+				rc = eng_.secondary_->reserve_batch_kv_blocks(&item, 1u);
+		}
+		if (rc != 0) {
+			set_err(err, rc == -ENOSPC ? "score_sequence exceeds KV pool capacity"
+						   : "reserve_batch_kv_blocks failed (" + std::to_string(rc) + ")");
+			break;
+		}
+
+		const bool chunk_scored = (p + n > opts.score_start_pos);
+		if (chunk_scored)
+			chunk_logits.resize(static_cast<size_t>(n) * vocab);
+
+		std::string chunk_err;
+		rc = run_score_chunk(all_tokens.data() + p, p, n,
+				     opts.scope_plan ? opts.scope_plan.get() : nullptr,
+				     chunk_scored ? chunk_logits.data() : nullptr,
+				     &chunk_err);
+		if (rc != 0) {
+			set_err(err, chunk_err.empty() ? "score_sequence forward failed (" + std::to_string(rc) + ")" : chunk_err);
+			break;
+		}
+
+		if (chunk_scored) {
+			const uint32_t first_t = (p < opts.score_start_pos) ? (opts.score_start_pos - p) : 0u;
+			for (uint32_t t = first_t; t < n; t++) {
+				const uint32_t seq_pos   = p + t;
+				const int32_t  target_id = all_tokens[seq_pos + 1u];
+				const float   *row       = chunk_logits.data() + static_cast<size_t>(t) * vocab;
+
+				float max_v = -std::numeric_limits<float>::infinity();
+				for (uint32_t v = 0u; v < vocab; v++) {
+					if (std::isfinite(row[v]) && row[v] > max_v)
+						max_v = row[v];
+				}
+				double sum_exp = 0.0;
+				if (std::isfinite(max_v)) {
+					for (uint32_t v = 0u; v < vocab; v++) {
+						if (std::isfinite(row[v]))
+							sum_exp += std::exp(static_cast<double>(row[v] - max_v));
+					}
+				}
+				const double lse = (sum_exp > 0.0 && std::isfinite(max_v))
+							   ? (static_cast<double>(max_v) + std::log(sum_exp))
+							   : 0.0;
+				const float target_lp =
+					(sum_exp > 0.0 && std::isfinite(row[target_id]))
+						? static_cast<float>(static_cast<double>(row[target_id]) - lse)
+						: -std::numeric_limits<float>::infinity();
+
+				out.target_ids.push_back(target_id);
+				out.target_logprobs.push_back(target_lp);
+
+				std::vector<int32_t> tids;
+				std::vector<float>   tlps;
+				if (top_k > 0u && sum_exp > 0.0) {
+					/* Maintain small sorted top-K list in O(V * K) without sorting full vocab. */
+					struct Cand {
+						int32_t id;
+						float   logit;
+					};
+					std::vector<Cand> best;
+					best.reserve(top_k + 1u);
+					for (uint32_t v = 0u; v < vocab; v++) {
+						const float lv = row[v];
+						if (!std::isfinite(lv))
+							continue;
+						if (best.size() < top_k || lv > best.back().logit) {
+							Cand c{static_cast<int32_t>(v), lv};
+							auto it = std::lower_bound(
+								best.begin(), best.end(), c,
+								[](const Cand &a, const Cand &b) {
+									return (a.logit != b.logit) ? (a.logit > b.logit) : (a.id < b.id);
+								});
+							best.insert(it, c);
+							if (best.size() > top_k)
+								best.pop_back();
+						}
+					}
+					tids.reserve(best.size());
+					tlps.reserve(best.size());
+					for (const auto &c : best) {
+						tids.push_back(c.id);
+						tlps.push_back(static_cast<float>(static_cast<double>(c.logit) - lse));
+					}
+				}
+				out.top_ids.push_back(std::move(tids));
+				out.top_logprobs.push_back(std::move(tlps));
+			}
+		}
+
+		p += n;
+	}
+
+	if (rc == 0 && opts.on_progress)
+		opts.on_progress(feed_len, feed_len, feed_len);
+	reset_slot0();
+	eng_.refresh_kv_pool_stats();
+	if (rc != 0)
+		out = ScoreSequenceResult{};
+	return rc;
+}
+
+int DualGpuEngine::score_sequence(const std::vector<int32_t> &all_tokens,
+				  const ScoreSequenceOptions &opts,
+				  ScoreSequenceResult &out,
+				  std::string *err)
+{
+	out = ScoreSequenceResult{};
+	if (!primary_ || !exec_) {
+		set_err(err, "engine not initialized");
+		return -EINVAL;
+	}
+	return exec_->score_sequence(all_tokens, opts, out, err);
+}
+
+int DualGpuEngine::extract_lm_head_row(int32_t token_id,
+				       std::vector<float> &lm_row_out,
+				       std::vector<float> &output_norm_out,
+				       std::string *err) const
+{
+	lm_row_out.clear();
+	output_norm_out.clear();
+	if (!store_) {
+		set_err(err, "engine model store is not initialized");
+		return -EINVAL;
+	}
+	if (token_id < 0 || static_cast<uint32_t>(token_id) >= cfg_.vocab_size) {
+		set_err(err, "token_id out of vocabulary range");
+		return -EINVAL;
+	}
+	const TensorView *head = store_->find_tensor("output.weight");
+	if (!head)
+		head = store_->find_tensor("token_embd.weight");
+	if (!head) {
+		set_err(err, "model has neither output.weight nor token_embd.weight");
+		return -ENOENT;
+	}
+
+	std::vector<std::vector<uint8_t>> plane_scratch;
+	WeightBundle                      bundle{};
+	int rc = store_->materialize_bundle(*head, plane_scratch, bundle, err);
+	if (rc != 0)
+		return rc;
+
+	lm_row_out.assign(cfg_.d_model, 0.0f);
+	dequant_weight_row(bundle, static_cast<uint64_t>(token_id), cfg_.d_model, lm_row_out.data());
+
+	if (!cfg_.has_mhc()) {
+		const TensorView *onorm = store_->find_tensor("output_norm.weight");
+		if (onorm && onorm->dims[0] == cfg_.d_model) {
+			std::vector<std::vector<uint8_t>> norm_scratch;
+			WeightBundle                      norm_bundle{};
+			rc = store_->materialize_bundle(*onorm, norm_scratch, norm_bundle, err);
+			if (rc != 0)
+				return rc;
+			output_norm_out.assign(cfg_.d_model, 0.0f);
+			dequant_weight_row(norm_bundle, 0u, cfg_.d_model, output_norm_out.data());
+		}
+	}
+	return 0;
 }
 
 } /* namespace cinder */

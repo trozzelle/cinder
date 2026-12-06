@@ -300,6 +300,22 @@ struct KvPoolRuntimeStats {
 	uint64_t    preemptions = 0u;
 };
 
+struct ScoreSequenceOptions {
+	std::shared_ptr<const scope::ScopePlan> scope_plan;
+	uint32_t                                score_start_pos = 0u; /* first token position in [0, all_tokens.size()-1) whose logits are scored */
+	uint32_t                                top_k           = 10u; /* 0..10 top choices per scored position */
+	const std::atomic<bool>                *cancel_flag     = nullptr;
+	/* Invoked before and after each chunk with (done_tokens, next_tokens, total_feed_tokens). */
+	std::function<void(uint32_t done_tokens, uint32_t next_tokens, uint32_t total_tokens)> on_progress;
+};
+
+struct ScoreSequenceResult {
+	std::vector<int32_t>              target_ids;      /* all_tokens[pos + 1] for each scored position */
+	std::vector<float>                target_logprobs; /* exact log-softmax probability of target_ids[j] */
+	std::vector<std::vector<int32_t>> top_ids;         /* [j][<=top_k], descending logprob */
+	std::vector<std::vector<float>>   top_logprobs;    /* [j][<=top_k], descending logprob */
+};
+
 class DualGpuEngine {
 public:
 	DualGpuEngine();
@@ -351,6 +367,28 @@ public:
 			   bool l2_normalize,
 			   std::vector<float> &out,
 			   std::string *err = nullptr);
+
+	/*
+	 * Teacher-forced chunked sequence scoring for PLE/Engram counterfactual lookup
+	 * (POST /scope/api/lookup) and offline concept reader sweeps. Feeds `all_tokens[0..N-2]`
+	 * on slot 0 (idle engine, zero prefix-cache pollution) with optional `opts.scope_plan`
+	 * (e.g. `disable_lookup = true`), scoring `all_tokens[pos + 1]` for every position
+	 * `pos` in `[opts.score_start_pos, N - 1)`.
+	 */
+	int score_sequence(const std::vector<int32_t> &all_tokens,
+			   const ScoreSequenceOptions &opts,
+			   ScoreSequenceResult &out,
+			   std::string *err = nullptr);
+
+	/*
+	 * Format-agnostic single-row extraction of the output projection (`output.weight` or
+	 * tied `token_embd.weight`) plus optional `output_norm.weight` (when !cfg_.has_mhc())
+	 * for J-lens word-vector synthesis. Routes through QuantCpuOps::dequant_row.
+	 */
+	int extract_lm_head_row(int32_t token_id,
+				std::vector<float> &lm_row_out,
+				std::vector<float> &output_norm_out,
+				std::string *err = nullptr) const;
 
 	/* Stage 2b.3b continuous batching API */
 	int                submit_batch_request(BatchSubmitItem item);
