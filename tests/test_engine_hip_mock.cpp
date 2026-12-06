@@ -13,6 +13,7 @@
  *   8. Native EXL3 (3-plane trellis + Hadamard) registry: symbol rollback, bundle validation, embedding
  *      rejection, GEMV / WMMA / MoE decode / token-grouped MoE routing, grid geometry and grouped veto
  */
+#include "artifact_paths.h"
 #include "backend.h"
 #include "cinder_metal.h"
 #include "cinder_metal_hip.h"
@@ -9692,8 +9693,117 @@ void test_hip_glm5(const std::string &mock_lib_path,
 	CHECK_EQ(get_state()->active_allocs, 0);
 }
 
+/* ------------------------------------------------------------------------------------------------
+ * Executable-relative artifact resolution (engine/artifact_paths.h)
+ * ---------------------------------------------------------------------------------------------- */
+
+std::string join_paths(const std::vector<std::string> &v)
+{
+	std::string out;
+	for (const auto &p : v) {
+		out += p;
+		out += '\n';
+	}
+	return out;
+}
+
+/* Every candidate must be rooted at the executable directory (no working-directory probes) and must
+ * stay inside the layout's root after lexical normalization (no escape to a sibling such as /tmp/lib). */
+bool candidates_confined(const std::vector<std::string> &cands, const std::string &exe_dir,
+			 const std::string &confine_root)
+{
+	for (const auto &c : cands) {
+		if (c.compare(0, exe_dir.size() + 1u, exe_dir + "/") != 0)
+			return false;
+		const std::string norm = std::filesystem::path(c).lexically_normal().string();
+		if (norm.compare(0, confine_root.size(), confine_root) != 0)
+			return false;
+	}
+	return true;
+}
+
+void test_artifact_path_layouts()
+{
+	using engine::ExeLayout;
+	const std::string kInstalled = "/opt/homebrew/Cellar/cinder/0.1.0/libexec/libexec/cinder";
+	const std::string kBuild     = "/tmp/myrepo/build";
+	const std::string kAsan      = "/tmp/myrepo/build/asan";
+	const std::string kOther     = "/custom/dir";
+
+	CHECK(engine::classify_exe_dir(kInstalled) == ExeLayout::Installed);
+	CHECK(engine::classify_exe_dir(kBuild) == ExeLayout::InTreeBuild);
+	CHECK(engine::classify_exe_dir(kAsan) == ExeLayout::InTreeBuildSubdir);
+	CHECK(engine::classify_exe_dir(kOther) == ExeLayout::Other);
+	CHECK(engine::classify_exe_dir("/tmp/myrepo/build/asan/deeper") == ExeLayout::Other);
+	CHECK(engine::classify_exe_dir("/tmp/myrepo/rebuild") == ExeLayout::Other);
+
+	const std::string hrx =
+		"third_party/hrx-system/build-cinder/libhrx/src/binding/hip/libamdhip64.dylib";
+
+	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kInstalled)),
+		     kInstalled + "/../../lib/libamdhip64.dylib\n");
+	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kBuild)),
+		     kBuild + "/hip/libamdhip64.dylib\n" + kBuild + "/libamdhip64.dylib\n" + kBuild +
+			     "/../" + hrx + "\n");
+	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kAsan)),
+		     kAsan + "/../hip/libamdhip64.dylib\n" + kAsan + "/../../" + hrx + "\n");
+	CHECK_EQ_STR(join_paths(engine::hip_lib_candidates(kOther)),
+		     kOther + "/libamdhip64.dylib\n" + kOther + "/../lib/libamdhip64.dylib\n" + kOther +
+			     "/hip/libamdhip64.dylib\n");
+
+	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kInstalled)),
+		     kInstalled + "/../../share/cinder/r9700_ops.hsaco\n");
+	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kBuild)),
+		     kBuild + "/engine/r9700_ops.hsaco\n" + kBuild + "/r9700_ops.hsaco\n");
+	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kAsan)),
+		     kAsan + "/../engine/r9700_ops.hsaco\n");
+	CHECK_EQ_STR(join_paths(engine::hsaco_candidates(kOther)),
+		     kOther + "/r9700_ops.hsaco\n" + kOther + "/../share/cinder/r9700_ops.hsaco\n" +
+			     kOther + "/engine/r9700_ops.hsaco\n");
+
+	for (const char *name : {"metal_ops.metallib", "metal4_ops.metallib"}) {
+		const std::string n = name;
+		CHECK_EQ_STR(join_paths(engine::metallib_candidates(kInstalled, name)),
+			     kInstalled + "/../../share/cinder/" + n + "\n");
+		CHECK_EQ_STR(join_paths(engine::metallib_candidates(kBuild, name)),
+			     kBuild + "/engine/" + n + "\n" + kBuild + "/" + n + "\n");
+		CHECK_EQ_STR(join_paths(engine::metallib_candidates(kAsan, name)),
+			     kAsan + "/../engine/" + n + "\n");
+		CHECK_EQ_STR(join_paths(engine::metallib_candidates(kOther, name)),
+			     kOther + "/" + n + "\n" + kOther + "/../share/cinder/" + n + "\n" + kOther +
+				     "/engine/" + n + "\n");
+	}
+
+	/* No candidate probes the working directory or escapes its layout root (e.g. build/../../lib -> /tmp/lib). */
+	struct Case { const std::string *dir; std::string root; };
+	const Case cases[] = {
+		{&kInstalled, "/opt/homebrew/Cellar/cinder/0.1.0/"},
+		{&kBuild, "/tmp/myrepo/"},
+		{&kAsan, "/tmp/myrepo/"},
+		{&kOther, "/custom/"},
+	};
+	for (const Case &c : cases) {
+		CHECK(candidates_confined(engine::hip_lib_candidates(*c.dir), *c.dir, c.root));
+		CHECK(candidates_confined(engine::hsaco_candidates(*c.dir), *c.dir, c.root));
+		CHECK(candidates_confined(engine::metallib_candidates(*c.dir, "metal_ops.metallib"), *c.dir,
+					  c.root));
+		CHECK(candidates_confined(engine::metallib_candidates(*c.dir, "metal4_ops.metallib"), *c.dir,
+					  c.root));
+	}
+	for (const auto &p : engine::hip_lib_candidates(kBuild))
+		CHECK(std::filesystem::path(p).lexically_normal().string().compare(0, 8u, "/tmp/lib") != 0);
+	for (const auto &p : engine::hip_lib_candidates(kAsan))
+		CHECK(std::filesystem::path(p).lexically_normal().string().compare(0, 8u, "/tmp/lib") != 0);
+
+	CHECK(engine::hip_lib_candidates("").empty());
+	CHECK(engine::hsaco_candidates("").empty());
+	CHECK(engine::metallib_candidates("", "metal_ops.metallib").empty());
+	CHECK(engine::metallib_candidates(kBuild, "").empty());
+}
+
 void run_tests(const std::string &mock_lib_path)
 {
+	test_artifact_path_layouts();
 	/* Load mock dylib in test harness so we can inspect/control mock state */
 	void *dl = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
 	CHECK(dl != nullptr);

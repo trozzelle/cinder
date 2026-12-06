@@ -33,7 +33,9 @@ extern "C" {
 #define CINDER_WIRE_MAGIC        0x434E4452u /* "CNDR" */
 #define CINDER_WIRE_VERSION      2u
 #define CINDER_DEFAULT_SOCK_PATH "/tmp/cinderd.sock"
-#define CINDER_DEFAULT_LOCK_PATH "/tmp/cinderd.sock.lock"
+#define CINDER_LOCK_PATH_ENV     "CINDER_LOCK_PATH"
+/* Last-resort lockfile location when neither CINDER_LOCK_PATH nor HOME is set; %u is the user id. */
+#define CINDER_LOCK_FALLBACK_FMT "/tmp/cinderd-%u.lock"
 #define CINDER_MAX_WIRE_SLABS    16u
 #define CINDER_MAX_MMAP_EXTENTS  4096u
 #define CINDER_MAX_PAYLOAD_BYTES (20u * 1024u * 1024u)
