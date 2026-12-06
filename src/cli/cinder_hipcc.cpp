@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
+#include <utility>
 #include <unistd.h>
 
 namespace cinder::cli {
@@ -42,6 +43,63 @@ bool is_opt_flag(const std::string &a)
 	       a == "-Os" || a == "-Oz" || a == "-Ofast" || a == "-Og";
 }
 
+/* Drop trailing slashes, keeping a lone "/". */
+std::string strip_trailing_slashes(std::string p)
+{
+	while (p.size() > 1u && p.back() == '/')
+		p.pop_back();
+	return p;
+}
+
+/* Prefix used as `prefix + "/opt/..."`: trailing slashes dropped, a lone "/" becomes "". */
+std::string normalize_prefix(const char *raw)
+{
+	std::string p = strip_trailing_slashes(raw);
+	if (p == "/")
+		p.clear();
+	return p;
+}
+
+/* Join a directory and a leaf without doubling the separator ("/" + "x" -> "/x"). */
+std::string join_dir(const std::string &dir, const char *leaf)
+{
+	return dir == "/" ? "/" + std::string(leaf) : dir + "/" + leaf;
+}
+
+/* Apple's Xcode/CLT clang++ lacks the AMDGPU backend and must never be selected from PATH. */
+bool is_apple_toolchain_path(const std::string &p)
+{
+	return p == "/usr/bin/clang++" ||
+	       p.find("/CommandLineTools/") != std::string::npos ||
+	       p.find(".app/Contents/Developer/") != std::string::npos;
+}
+
+/* First PATH entry holding an executable `name`, as a directory ("" if none). */
+std::string find_in_path_dir(const char *name,
+			     const std::function<bool(const std::string &)> &check_exec,
+			     bool skip_apple)
+{
+	const char *path_env = std::getenv("PATH");
+	if (!path_env || path_env[0] == '\0')
+		return {};
+	const std::string path = path_env;
+	size_t pos = 0u;
+	while (pos <= path.size()) {
+		size_t next = path.find(':', pos);
+		std::string dir = (next == std::string::npos) ? path.substr(pos) : path.substr(pos, next - pos);
+		if (!dir.empty() && dir[0] == '/') {
+			dir = strip_trailing_slashes(std::move(dir));
+			const std::string cand = join_dir(dir, name);
+			if (!(skip_apple && is_apple_toolchain_path(cand)) && check_exec(cand))
+				return dir;
+		}
+		if (next == std::string::npos)
+			break;
+		pos = next + 1u;
+	}
+	return {};
+}
+
 } /* namespace */
 
 int build_hipcc_plan(const InstallPaths &paths,
@@ -59,37 +117,60 @@ int build_hipcc_plan(const InstallPaths &paths,
 	if (const char *env = std::getenv("CINDER_CLANG"); env && env[0] != '\0') {
 		out.clang_path = env;
 	} else {
+		std::vector<std::string> cands;
+		if (const char *brew = std::getenv("HOMEBREW_PREFIX"); brew && brew[0] != '\0') {
+			const std::string prefix = normalize_prefix(brew);
+			cands.push_back(prefix + "/opt/llvm@22/bin/clang++");
+			cands.push_back(prefix + "/opt/llvm/bin/clang++");
+		}
 		for (const char *cand : {
 			     "/opt/homebrew/opt/llvm@22/bin/clang++",
 			     "/opt/homebrew/opt/llvm/bin/clang++",
 			     "/usr/local/opt/llvm@22/bin/clang++",
 			     "/usr/local/opt/llvm/bin/clang++",
-		     }) {
+		     })
+			cands.push_back(cand);
+		for (const auto &cand : cands) {
 			if (check_exec(cand)) {
 				out.clang_path = cand;
 				break;
 			}
 		}
+		if (out.clang_path.empty()) {
+			const std::string dir = find_in_path_dir("clang++", check_exec, true);
+			if (!dir.empty())
+				out.clang_path = join_dir(dir, "clang++");
+		}
 	}
 	if (out.clang_path.empty() || !check_exec(out.clang_path)) {
-		err = "AMDGPU-capable clang++ not found (run 'brew install llvm@22 lld@22' or set CINDER_CLANG)";
+		err = "AMDGPU-capable clang++ not found (run 'brew install llvm@22 lld@22', put an AMDGPU-capable clang++ on PATH, or set CINDER_CLANG)";
 		return -ENOENT;
 	}
 
 	if (const char *env = std::getenv("CINDER_LLD_BIN"); env && env[0] != '\0') {
 		out.lld_bin_dir = env;
 	} else {
+		std::vector<std::string> cands;
+		if (const char *brew = std::getenv("HOMEBREW_PREFIX"); brew && brew[0] != '\0') {
+			const std::string prefix = normalize_prefix(brew);
+			cands.push_back(prefix + "/opt/lld@22/bin");
+			cands.push_back(prefix + "/opt/lld/bin");
+		}
 		for (const char *cand : {
 			     "/opt/homebrew/opt/lld@22/bin",
 			     "/opt/homebrew/opt/lld/bin",
 			     "/usr/local/opt/lld@22/bin",
 			     "/usr/local/opt/lld/bin",
-		     }) {
-			if (check_exec(std::string(cand) + "/ld.lld")) {
+		     })
+			cands.push_back(cand);
+		for (const auto &cand : cands) {
+			if (check_exec(cand + "/ld.lld")) {
 				out.lld_bin_dir = cand;
 				break;
 			}
 		}
+		if (out.lld_bin_dir.empty())
+			out.lld_bin_dir = find_in_path_dir("ld.lld", check_exec, false);
 	}
 
 	if (const char *env = std::getenv("CINDER_ROCM_PATH"); env && env[0] != '\0')

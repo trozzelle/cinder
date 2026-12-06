@@ -182,6 +182,8 @@ static int test_normalize_defaults(void)
 	memset(&f, 0, sizeof(f));
 	f.compute_units = 64;
 	f.shader_engines = 4;
+	f.vendor_id = 0x1002;
+	f.device_id = 0x7551;
 	cinder_kfd_facts_normalize(&f);
 
 	CHECK(f.host_cpu_cores >= 1);
@@ -197,6 +199,35 @@ static int test_normalize_defaults(void)
 	CHECK(f.xcc_count == 1);
 	CHECK(f.gtt_total_bytes == (512ULL << 20));
 	CHECK(strcmp(f.product_name, "AMD Radeon AI PRO R9700") == 0);
+	return 0;
+}
+
+/* Suite 2b: product-name derivation is device-ID aware, not R9700-only */
+static int test_normalize_product_names(void)
+{
+	static const struct {
+		uint16_t vendor, device;
+		const char *preset;
+		const char *expect;
+	} cases[] = {
+		{ 0x1002, 0x7551, "",           "AMD Radeon AI PRO R9700" },
+		{ 0x1002, 0x7550, "",           "AMD Radeon RX 9070" },
+		{ 0x1002, 0x744c, "",           "AMD GPU (1002:744c)" },
+		{ 0x10de, 0x2204, "",           "AMD GPU (10de:2204)" },
+		{ 0x0000, 0x0000, "",           "AMD GPU" },
+		{ 0x1002, 0x7551, "Custom GPU", "Custom GPU" },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		struct cinder_kfd_device_facts f;
+		memset(&f, 0, sizeof(f));
+		f.vendor_id = cases[i].vendor;
+		f.device_id = cases[i].device;
+		snprintf(f.product_name, sizeof(f.product_name), "%s", cases[i].preset);
+		cinder_kfd_facts_normalize(&f);
+		if (strcmp(f.product_name, cases[i].expect) != 0)
+			fprintf(stderr, "case %zu: got '%s' want '%s'\n", i, f.product_name, cases[i].expect);
+		CHECK(strcmp(f.product_name, cases[i].expect) == 0);
+	}
 	return 0;
 }
 
@@ -407,6 +438,7 @@ int main(void)
 	} suites[] = {
 		{ "roundtrip_materialize",           test_roundtrip_materialize },
 		{ "normalize_defaults",              test_normalize_defaults },
+		{ "normalize_product_names",         test_normalize_product_names },
 		{ "malformed_traversal_rejected",    test_malformed_and_traversal_rejected },
 		{ "cleanup_traversal_and_symlink",   test_cleanup_traversal_and_symlink_rejected },
 		{ "mid_materialize_rollback",        test_mid_materialize_failure_rollback },
