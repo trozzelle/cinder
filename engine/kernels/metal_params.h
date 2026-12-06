@@ -1239,6 +1239,21 @@ struct Glm5DsaSparseDecodeParams {
 /* dsa_select_blocks writes this instead of a block count when a query attends every key. */
 #define GLM5_DSA_DENSE_SENTINEL 0xFFFFFFFFu
 
+/* -------------------------------------------------------------------------- */
+/* Cinder Scope residual-stream activation steering                           */
+/* -------------------------------------------------------------------------- */
+
+struct ScopeSteerParams {
+	cinder_u32 d_model;
+	cinder_u32 hc_mult;
+	cinder_u32 n_remove;
+	cinder_u32 has_add;
+	cinder_u32 row_offset;
+	cinder_u32 pad0;
+	cinder_u32 pad1;
+	cinder_u32 pad2;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(MetalMoeTileDesc) == 16u, "MetalMoeTileDesc must stay layout-identical to MoeGroupTileDesc");
 static_assert(sizeof(MetalMoeIndirectArgs) == 32u, "MetalMoeIndirectArgs holds two 16-byte dispatch records");
@@ -1287,6 +1302,7 @@ static_assert(sizeof(Glm5DsaIdxParams) % 16u == 0u, "Glm5DsaIdxParams must be 16
 static_assert(sizeof(Glm5DsaPoolParams) % 16u == 0u, "Glm5DsaPoolParams must be 16-byte multiple");
 static_assert(sizeof(Glm5DsaSelectParams) % 16u == 0u, "Glm5DsaSelectParams must be 16-byte multiple");
 static_assert(sizeof(Glm5DsaSparseDecodeParams) % 16u == 0u, "Glm5DsaSparseDecodeParams must be 16-byte multiple");
+static_assert(sizeof(ScopeSteerParams) % 16u == 0u, "ScopeSteerParams must be 16-byte multiple");
 #endif
 
 #endif /* CINDER_ENGINE_METAL_PARAMS_H */
