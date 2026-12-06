@@ -36,10 +36,10 @@ ROOT = Path(__file__).resolve().parent.parent
 def default_cinder_stat_bin() -> str:
     """Locate cinder-stat: installed sibling (libexec/cinder), in-tree build, then PATH."""
     sibling = Path(__file__).resolve().parent / "cinder-stat"
-    if sibling.is_file():
+    if sibling.is_file() and os.access(sibling, os.X_OK):
         return str(sibling)
     in_tree = ROOT / "build" / "cinder-stat"
-    if in_tree.is_file():
+    if in_tree.is_file() and os.access(in_tree, os.X_OK):
         return str(in_tree)
     found = shutil.which("cinder-stat")
     return found if found else str(in_tree)
@@ -169,12 +169,24 @@ def _tb_marker_window(tb_text: str, idx: int, radius: int = 200) -> str:
 
 def parse_tb_and_pcie(tb_text: str, pci_text: str) -> dict[str, Any]:
     tb_speed = ""
-    for marker in ("Thunderbolt 5", "80 Gb/s", "TBT5 eGPU", "NEGENT", "JH-9001", "TBGAA"):
-        if marker in tb_text:
-            idx = tb_text.find(marker)
-            window = _tb_marker_window(tb_text, idx, radius=200)
-            m = re.search(r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
-            tb_speed = m.group(1) if m else "TB5"
+    specific = ("TBT5 eGPU", "NEGENT", "JH-9001", "TBGAA")
+    generic = ("Thunderbolt 5", "80 Gb/s")
+    for markers, skip_idle in ((specific, False), (generic, True)):
+        for marker in markers:
+            start = 0
+            while not tb_speed:
+                idx = tb_text.find(marker, start)
+                if idx < 0:
+                    break
+                start = idx + len(marker)
+                window = _tb_marker_window(tb_text, idx, radius=200)
+                if skip_idle and "No device connected" in window:
+                    continue
+                m = re.search(r"Speed:\s*(?:Up to\s+)?([0-9]+(?:\.[0-9]+)?\s*Gb/s)", window)
+                tb_speed = m.group(1) if m else "TB5"
+            if tb_speed:
+                break
+        if tb_speed:
             break
 
     pcie_dev = ""

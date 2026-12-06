@@ -478,9 +478,18 @@ metric_inf Inf
         def only(paths):
             return lambda self: self in paths
 
-        with mock.patch.object(Path, "is_file", only({sibling, in_tree})):
+        with mock.patch.object(Path, "is_file", only({sibling, in_tree})), mock.patch.object(
+            agent.os, "access", return_value=True
+        ):
             self.assertEqual(agent.default_cinder_stat_bin(), str(sibling))
-        with mock.patch.object(Path, "is_file", only({in_tree})):
+        with mock.patch.object(Path, "is_file", only({in_tree})), mock.patch.object(
+            agent.os, "access", return_value=True
+        ):
+            self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
+        # Non-executable placeholder sibling is skipped.
+        with mock.patch.object(Path, "is_file", only({sibling, in_tree})), mock.patch.object(
+            agent.os, "access", side_effect=lambda p, m: Path(p) != sibling
+        ):
             self.assertEqual(agent.default_cinder_stat_bin(), str(in_tree))
         with mock.patch.object(Path, "is_file", only(set())), mock.patch.object(
             agent.shutil, "which", return_value="/opt/bin/cinder-stat"
@@ -495,6 +504,24 @@ metric_inf Inf
     def test_parse_tb_and_pcie_generic_thunderbolt5_and_rx9070(self):
         res = agent.parse_tb_and_pcie("Thunderbolt 5 Bus\n  Speed: Up to 80 Gb/s\n", "Device ID: 0x7550\n")
         self.assertEqual(res, {"host.tb_speed": "80 Gb/s", "host.pcie_dev": "Radeon RX 9070"})
+
+    def test_parse_tb_idle_host_port_does_not_mask_egpu(self):
+        idle = (
+            "Thunderbolt/USB4:\n\n"
+            "    Thunderbolt 5 Bus 0:\n\n"
+            "      Port:\n"
+            "        Status: No device connected\n"
+            "        Speed: Up to 80 Gb/s\n\n"
+        )
+        self.assertEqual(agent.parse_tb_and_pcie(idle, ""), {})
+        connected = idle + (
+            "    Thunderbolt/USB4 Bus 1:\n\n"
+            "      TBT5 eGPU:\n\n"
+            "        Vendor Name: NEGENT\n"
+            "        Port:\n"
+            "          Speed: 40 Gb/s\n"
+        )
+        self.assertEqual(agent.parse_tb_and_pcie(connected, "")["host.tb_speed"], "40 Gb/s")
 
     def test_collector_pcie_dev_uses_gpu_name(self):
         for name, expected in (("Radeon RX 9070", "Radeon RX 9070"), (None, "AMD GPU")):

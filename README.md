@@ -27,7 +27,7 @@ On top of `cinderd`, Cinder provides:
 
 - **Host:** Apple Silicon Mac with Thunderbolt 5, macOS with **SIP enabled**, Xcode Command Line Tools, and Homebrew (`/opt/homebrew/bin`).
 - **eGPU:** AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`, 32 GB GDDR6) in a Thunderbolt 5 eGPU enclosure.
-- **PCIe Transport:** Unmodified Apple-signed `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) installed in `/Applications/TinyGPU.app` (override the location with `CINDER_TINYGPU_APP`) and approved in System Settings.
+- **PCIe Transport:** Unmodified Apple-signed `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) installed in `/Applications/TinyGPU.app` and approved in System Settings.
 - **Optional toolchains:** Homebrew `llvm@22`, `lld@22`, `cmake`, and `ninja` (for HIP 7 / `loom-serve` builds); `meson`, `pkg-config`, `glslang`, `shaderc`, `vulkan-headers`, and `vulkan-loader` (for Mesa RADV / `llama.cpp` Vulkan builds).
 
 See [docs/HARDWARE.md](docs/HARDWARE.md) for Thunderbolt 5 constraints, dock notes, and troubleshooting.
@@ -246,14 +246,14 @@ cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
 
 #### Running External HIP 7 Applications
 
-With `make hip` complete (and Homebrew `llvm@22` and `lld@22` installed), unmodified HIP 7 projects can build with `cinder hipcc` and run against Cinder's `libamdhip64.dylib`:
+With `make hip` complete (and Homebrew `llvm@22` and `lld@22` installed), compile device code objects with `cinder hipcc --genco` and run host code against Cinder's `libamdhip64.dylib`. `cinder hipcc` only builds device code (HSACO); host programs load it at runtime via `dlopen` of `libamdhip64.dylib` and `hipModuleLoadData`:
 
 ```sh
 export CINDER_SOCKET=/tmp/cinderd.sock
 export CINDER_HIP_LIB="$PWD/build/hip/libamdhip64.dylib"   # override HIP runtime location if needed
 
-cinder hipcc --offload-arch=gfx1201 -O3 -o app app.hip
-cinder exec hip -- ./app [args...]
+cinder hipcc --genco --offload-arch=gfx1201 -o kernel.hsaco kernel.hip
+cinder exec hip -- ./your-hip-app [args...]
 ```
 
 > **Note:** Wrap R9700 commands with `cinder gpu run --device r9700 -- ...` (or run `cinder gpu pause r9700 --stop-services`) so managed resident VRAM consumers (`com.cinder.loom-serve`, `com.cinder.serve`) are yielded cleanly before launching another large HIP/Vulkan/engine client.

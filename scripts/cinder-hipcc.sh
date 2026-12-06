@@ -25,30 +25,47 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+is_apple_clang() {
+  case "$1" in
+    /usr/bin/clang++|/Library/Developer/CommandLineTools/*|/Applications/Xcode*.app/*) return 0 ;;
+  esac
+  return 1
+}
+
+homebrew_prefix() {
+  local p="${HOMEBREW_PREFIX:-}"
+  while [[ "$p" == */ && "$p" != "/" ]]; do p="${p%/}"; done
+  [[ -n "$p" ]] && echo "$p"
+  return 0
+}
+
 find_clang() {
   if [[ -n "${CINDER_CLANG:-}" ]]; then
     echo "$CINDER_CLANG"
     return
   fi
-  local prefixes=()
-  [[ -n "${HOMEBREW_PREFIX:-}" ]] && prefixes+=("$HOMEBREW_PREFIX")
+  local prefixes=() hp prefix candidate c dir
+  hp="$(homebrew_prefix)"
+  [[ -n "$hp" ]] && prefixes+=("$hp")
   prefixes+=(/opt/homebrew /usr/local)
   for prefix in "${prefixes[@]}"; do
     for candidate in "$prefix/opt/llvm@22/bin/clang++" "$prefix/opt/llvm/bin/clang++"; do
       if [[ -x "$candidate" ]]; then
         echo "$candidate"
-        return
+        return 0
       fi
     done
   done
-  local c
   while IFS= read -r c; do
-    if [[ "$c" != /usr/bin/clang++ ]]; then
+    dir="$(dirname "$c")"
+    while [[ "$dir" == */ && "$dir" != "/" ]]; do dir="${dir%/}"; done
+    c="$dir/clang++"
+    if ! is_apple_clang "$c" && [[ -x "$c" ]]; then
       echo "$c"
-      return
+      return 0
     fi
   done < <(type -aP clang++ 2>/dev/null)
-  command -v clang++
+  return 1
 }
 
 find_lld_bin() {
@@ -56,23 +73,25 @@ find_lld_bin() {
     echo "$CINDER_LLD_BIN"
     return
   fi
-  for candidate in \
-    /opt/homebrew/opt/lld@22/bin \
-    /opt/homebrew/opt/lld/bin \
-    /usr/local/opt/lld@22/bin \
-    /usr/local/opt/lld/bin; do
-    if [[ -x "$candidate/ld.lld" ]]; then
-      echo "$candidate"
-      return
-    fi
+  local prefixes=() hp prefix candidate
+  hp="$(homebrew_prefix)"
+  [[ -n "$hp" ]] && prefixes+=("$hp")
+  prefixes+=(/opt/homebrew /usr/local)
+  for prefix in "${prefixes[@]}"; do
+    for candidate in "$prefix/opt/lld@22/bin" "$prefix/opt/lld/bin"; do
+      if [[ -x "$candidate/ld.lld" ]]; then
+        echo "$candidate"
+        return 0
+      fi
+    done
   done
   if command -v ld.lld >/dev/null 2>&1; then
     dirname "$(command -v ld.lld)"
   fi
 }
 
-CLANG="$(find_clang)"
-[[ -x "$CLANG" ]] || { echo "cinder-hipcc: clang++ not found (brew install llvm@22 lld@22)" >&2; exit 1; }
+CLANG="$(find_clang || true)"
+[[ -n "$CLANG" && -x "$CLANG" ]] || { echo "cinder-hipcc: clang++ not found (brew install llvm@22 lld@22)" >&2; exit 1; }
 
 LLD_BIN="$(find_lld_bin || true)"
 CLANG_BIN="$(dirname "$CLANG")"
