@@ -5,7 +5,7 @@ Operational reference for `cinder` CLI commands: single-shot inference, interact
 ## Model Cache & Interactive Chat (`pull`, `models`, `chat`)
 
 ```sh
-# Pull safetensors (MLX/FP8/NVFP4/compressed-tensors/EXL3) or a specific GGUF quant
+# Pull safetensors (MLX/FP8/NVFP4/MXFP4/compressed-tensors/EXL3) or a specific GGUF quant
 cinder pull owner/model-mlx
 cinder pull owner/model-gguf --file Q4_K_M
 
@@ -28,7 +28,7 @@ cinder chat --url http://127.0.0.1:18080 --json-schema schema.json --tools tools
 # Single-GPU inference (Metal 4 or AMD R9700 HIP 7; accepts a local path or cached model ID)
 cinder infer /path/to/model.gguf --mode single-hip --prompt "Explain Thunderbolt 5." --max-tokens 128
 
-# Native zero-copy safetensors directory (MLX, FP8, NVFP4, compressed-tensors, or EXL3)
+# Native zero-copy safetensors directory (MLX, FP8, NVFP4, MXFP4, compressed-tensors, or EXL3)
 cinder infer /path/to/safetensors-model-dir --mode single-metal --prompt "Hello" --max-tokens 64
 
 # Heterogeneous MoE expert-split (Apple Silicon trunk + R9700 routed experts)
@@ -82,14 +82,15 @@ Inspect and tune the R9700 power cap and SMU OverDrive fan/acoustic limits throu
 cinder power [--json]                      # Show cap, limits, fan, and acoustic state
 cinder power set 250                       # Cap in watts
 cinder power set quiet|balanced|full       # Named presets
-cinder power set balanced --acoustic-limit <RPM> --acoustic-target <RPM> \
-  --fan-target-temp <C> --fan-min-pwm <PCT> --zero-rpm on|off --fan-curve <SPEC>
+cinder power set balanced --acoustic-limit 1800 --acoustic-target 1500 --fan-target-temp 80 --zero-rpm on
+cinder power set --fan-min-pwm 25 --zero-rpm on
+cinder power set --fan-curve 50:30,65:45,80:70 --zero-rpm off
 cinder power set 300 --allow-over-default  # Permit a cap above the VBIOS default
 cinder power set quiet --no-save           # Apply without persisting
 cinder power reset [target]                # Restore VBIOS defaults (optionally one target)
 ```
 
-Settings save automatically to `~/.config/cinder/power.json` (override with `$CINDER_POWER_CONFIG`) and reapply when `cinderd` starts. Startup precedence is `--power-limit` > `power.json` > VBIOS defaults. `cinder daemon`, `cinderd`, and `cinder service install` accept `--power-limit <WATTS>` and `--no-overdrive` (skip OverDrive fan/acoustic control). See [docs/HARDWARE.md](HARDWARE.md) for thermal and PSU safety notes.
+The three SMU fan modes (auto acoustic/temp target, `--fan-min-pwm`, and `--fan-curve`) are mutually exclusive per request; `--zero-rpm on|off` can be combined with any of them. Settings save automatically to `~/.config/cinder/power.json` (override with `$CINDER_POWER_CONFIG`) and reapply when `cinderd` starts. Startup precedence is `--power-limit` > `power.json` > VBIOS defaults. `cinder daemon`, `cinderd`, and `cinder service install` accept `--power-limit <WATTS>` and `--no-overdrive` (skip OverDrive fan/acoustic control). See [docs/HARDWARE.md](HARDWARE.md) for thermal and PSU safety notes.
 
 ## Background Services (`launchd`)
 
@@ -123,12 +124,13 @@ Cinder can build, stage, and run optional GPU runtimes on top of `cinderd`:
 - **ROCm `loom-serve` (`loom-serve`):** Native macOS `arm64` build of `ROCm/hrx-system` (`libamdf` + `loom-serve`).
 - **Mesa RADV Vulkan (`radv`) & `llama.cpp` Vulkan (`llama-vulkan`):** `libvulkan_radeon.dylib` ICD over `cinderd`.
 - **Native HSA (`hsa`):** `libhsa-runtime64.dylib` for ROCm/HSA clients.
+- **Dock telemetry (`dock-agent`):** Optional telemetry publisher (`tools/cinder_dock_agent.py`) for Negent Console v1.
 
 ```sh
 # Inspect, install, or remove optional runtimes in your prefix
+# (pass --source /path/to/cinder when installing into a prebuilt or Homebrew prefix)
 cinder runtime list
 cinder runtime install radv llama-vulkan hsa
-
 # Run external commands with Cinder's GPU runtime environment auto-configured
 cinder exec vulkan -- vulkaninfo --summary
 cinder exec hip -- hrx-info

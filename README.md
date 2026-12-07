@@ -68,7 +68,7 @@ tar -xzf "cinder-${VERSION}-macos-arm64.tar.gz" --strip-components=1 -C ~/.local
 ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 ```
 
-> Release archives are ad-hoc signed rather than notarized with a Developer ID certificate. Downloading via `curl` or Homebrew does not attach a quarantine attribute; if you download via a web browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`.
+> Release archives are ad-hoc signed rather than notarized with a Developer ID certificate. Downloading via `curl` or Homebrew does not attach a quarantine attribute; if you download via a web browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately; R9700 eGPU modes require unmodified Apple-signed `TinyGPU.app` in `/Applications/TinyGPU.app` (verified by `cinder doctor`).
 
 ### Homebrew
 
@@ -161,7 +161,7 @@ All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time
 | **MLX Safetensors** | Native 3-plane 4-bit and 8-bit affine (`group_size` 32 / 64 / 128) |
 | **FP8 Safetensors** | Hugging Face `fp8` E4M3FN (2D block-scaled `weight_scale_inv`, per-channel, per-tensor) |
 | **Compressed-Tensors** | `compressed-tensors` FP8 and NVFP4 safetensors |
-| **NVFP4 Safetensors** | Native 4-bit floating-point safetensors |
+| **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
 
 ## HTTP API
@@ -206,7 +206,7 @@ Run `cinder <command> --help` or see [docs/CLI.md](docs/CLI.md) for full usage.
 - [docs/CLI.md](docs/CLI.md) — Multi-GPU tuning, `cinder gpu` scheduler, `cinder power`, `launchd` services, and compatibility runtimes (`hip`, `radv`, `hsa`, `loom-serve`).
 - [docs/HARDWARE.md](docs/HARDWARE.md) — Apple Silicon Thunderbolt 5 limits, R9700 profile, OverDrive safety, dock notes, and `TinyGPU.app` transport.
 - [docs/SCOPE.md](docs/SCOPE.md) — Cinder Scope API, CLI, offline fitting/calibration jobs, and security invariants.
-- [docs/DESIGN.md](docs/DESIGN.md) & [docs/DESIGN_AMDF.md](docs/DESIGN_AMDF.md) — Architecture of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, and `libamdf`/`libhrx`.
+- [docs/DESIGN.md](docs/DESIGN.md), [docs/DESIGN_AMDF.md](docs/DESIGN_AMDF.md) & [docs/adr/](docs/adr/) — Architecture of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, `libamdf`/`libhrx`, and ADRs.
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md)
 
 ## Building from Source (Development)
