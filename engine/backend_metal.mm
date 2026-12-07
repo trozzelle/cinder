@@ -96,6 +96,14 @@ struct PendingCb {
 	CbMeta               meta;
 };
 
+struct MetalGpuSampleParams {
+	uint32_t vocab_size = 0u;
+	uint32_t out_tokens = 0u;
+	uint32_t pad0       = 0u;
+	uint32_t pad1       = 0u;
+};
+static_assert(sizeof(MetalGpuSampleParams) == 16u, "MetalGpuSampleParams matches Metal layout");
+
 /* Threadgroup bytes of mla_prefill_flash (layout documented in mla_ops.metal). */
 inline size_t mla_flash_tg_bytes(uint32_t dq, uint32_t dv)
 {
@@ -1284,6 +1292,29 @@ public:
 		return 0;
 	}
 
+	int encode_embed_into(id<MTLComputeCommandEncoder> enc,
+			      const int32_t *token_ids,
+			      uint32_t n_tokens,
+			      bool use_inline_bytes) const
+	{
+		id<MTLBuffer> embed_dst = cfg_.has_mhc() ? x_norm_buf_ : hidden_buf_;
+		int rc = quant_reg_.encode_embed(enc, token_embd_,
+						 use_inline_bytes ? token_ids : nullptr,
+						 use_inline_bytes ? nil : token_ids_buf_,
+						 embed_dst, n_tokens, cfg_.d_model);
+		if (rc != 0)
+			return rc;
+		if (cfg_.has_mhc()) {
+			MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
+			[enc setComputePipelineState:pso_mhc_broadcast_];
+			[enc setBuffer:embed_dst offset:0 atIndex:0];
+			[enc setBuffer:hidden_buf_ offset:0 atIndex:1];
+			[enc setBytes:&bp length:sizeof(bp) atIndex:2];
+			dispatch_1d(enc, pso_mhc_broadcast_, n_tokens * cfg_.residual_dim());
+		}
+		return 0;
+	}
+
 	int embed_tokens(const int32_t *token_ids, uint32_t n_tokens) override
 	{
 		if (!has_embed_ || !token_ids || n_tokens == 0u || !token_embd_.valid())
@@ -1320,27 +1351,11 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			id<MTLBuffer> embed_dst = cfg_.has_mhc() ? x_norm_buf_ : hidden_buf_;
-
-			rc = quant_reg_.encode_embed(enc, token_embd_,
-						     use_inline_bytes ? token_ids : nullptr,
-						     use_inline_bytes ? nil : token_ids_buf_,
-						     embed_dst, n_tokens, cfg_.d_model);
-			if (rc != 0) {
-				[enc endEncoding];
-				return rc;
-			}
-
-			if (cfg_.has_mhc()) {
-				MhcBroadcastParams bp{n_tokens, cfg_.hc_mult, cfg_.d_model};
-				[enc setComputePipelineState:pso_mhc_broadcast_];
-				[enc setBuffer:embed_dst offset:0 atIndex:0];
-				[enc setBuffer:hidden_buf_ offset:0 atIndex:1];
-				[enc setBytes:&bp length:sizeof(bp) atIndex:2];
-				dispatch_1d(enc, pso_mhc_broadcast_, n_tokens * cfg_.residual_dim());
-			}
-
+			rc = encode_embed_into(enc, token_ids, n_tokens, use_inline_bytes);
 			[enc endEncoding];
+			if (rc != 0)
+				return rc;
+
 			[cb commit];
 			track_cb(cb, CbMeta{"embed", n_tokens, 1u, 0u, 0u, 1u, n_tokens > 1u});
 		}
@@ -1582,11 +1597,71 @@ public:
 		return 0;
 	}
 
-	int final_norm_and_lm_head(uint32_t n_tokens,
-				   bool last_token_only,
-				   float *logits_out) override
+	void encode_lm_head_into(id<MTLComputeCommandEncoder> enc,
+				 uint32_t first_t,
+				 uint32_t out_tokens) const
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
+		const uint32_t x_off = first_t * cfg_.residual_dim();
+		if (hc_head_.valid) {
+			encode_mhc_pre_mix(enc, hidden_buf_, x_off, hc_head_, out_tokens, x_norm_buf_, nil);
+		} else if (cfg_.is_glm5()) {
+			encode_glm5_head_norm(enc, first_t, out_tokens, x_norm_buf_);
+		} else {
+			encode_rmsnorm(enc,
+				       hidden_buf_,
+				       x_off,
+				       output_norm_w_,
+				       x_norm_buf_,
+				       out_tokens,
+				       cfg_.d_model,
+				       cfg_.rms_eps);
+		}
+
+		encode_matmul(enc, x_norm_buf_, out_tokens, lm_head_, nil, logits_buf_);
+	}
+
+	void encode_gpu_sample_into(id<MTLComputeCommandEncoder> enc,
+				    uint32_t out_tokens) const
+	{
+		MetalGpuSampleParams sp{};
+		sp.vocab_size = cfg_.vocab_size;
+		sp.out_tokens = out_tokens;
+
+		[enc setComputePipelineState:pso_gpu_sample_pass1_];
+		[enc setBuffer:logits_buf_ offset:0 atIndex:0];
+		[enc setBuffer:sample_specs_buf_ offset:0 atIndex:1];
+		[enc setBuffer:sample_blk_max_buf_ offset:0 atIndex:2];
+		[enc setBuffer:sample_blk_sum_buf_ offset:0 atIndex:3];
+		[enc setBuffer:sample_blk_vals_buf_ offset:0 atIndex:4];
+		[enc setBuffer:sample_blk_ids_buf_ offset:0 atIndex:5];
+		[enc setBytes:&sp length:sizeof(sp) atIndex:6];
+		[enc dispatchThreadgroups:MTLSizeMake(64u, out_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+
+		[enc setComputePipelineState:pso_gpu_sample_pass2_];
+		[enc setBuffer:sample_specs_buf_ offset:0 atIndex:0];
+		[enc setBuffer:sample_blk_max_buf_ offset:0 atIndex:1];
+		[enc setBuffer:sample_blk_sum_buf_ offset:0 atIndex:2];
+		[enc setBuffer:sample_blk_vals_buf_ offset:0 atIndex:3];
+		[enc setBuffer:sample_blk_ids_buf_ offset:0 atIndex:4];
+		[enc setBuffer:sample_out_buf_ offset:0 atIndex:5];
+		[enc setBytes:&sp length:sizeof(sp) atIndex:6];
+		[enc dispatchThreadgroups:MTLSizeMake(1u, out_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+	}
+
+	int final_norm_head_impl(uint32_t n_tokens,
+				 bool last_token_only,
+				 const GpuSampleSpec *specs,
+				 int32_t *tokens_out,
+				 float *logits_out)
+	{
+		const bool want_sample = (tokens_out != nullptr);
+		if (want_sample && !supports_gpu_sample())
+			return -ENOTSUP;
+		if (!has_head_ || n_tokens == 0u || !lm_head_.valid())
+			return -EINVAL;
+		if (want_sample ? (!specs || logits_out != nullptr) : (!logits_out || specs != nullptr))
 			return -EINVAL;
 		if (!hc_head_.valid && output_norm_w_ == nil)
 			return -EINVAL;
@@ -1600,12 +1675,29 @@ public:
 		const uint64_t x_off64    = static_cast<uint64_t>(first_t) * cfg_.residual_dim();
 		if (x_off64 > std::numeric_limits<uint32_t>::max())
 			return -EINVAL;
+
+		if (want_sample) {
+			for (uint32_t i = 0u; i < out_tokens; i++) {
+				if (!gpu_sample_spec_supported(specs[i]))
+					return -ENOTSUP;
+			}
+		}
+
 		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
 					    cfg_.vocab_size * sizeof(float);
-
 		int rc = ensure_logits_buf(logits_bytes);
 		if (rc != 0)
 			return rc;
+		if (want_sample) {
+			rc = ensure_sample_bufs(out_tokens);
+			if (rc != 0)
+				return rc;
+			rc = sync();
+			if (rc != 0)
+				return rc;
+			std::memcpy([sample_specs_buf_ contents], specs,
+				    static_cast<size_t>(out_tokens) * sizeof(GpuSampleSpec));
+		}
 
 		@autoreleasepool {
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
@@ -1616,37 +1708,238 @@ public:
 			if (enc == nil)
 				return -ENOMEM;
 
-			if (hc_head_.valid) {
-				encode_mhc_pre_mix(enc, hidden_buf_,
-						   static_cast<uint32_t>(x_off64),
-						   hc_head_, out_tokens, x_norm_buf_, nil);
-			} else if (cfg_.is_glm5()) {
-				encode_glm5_head_norm(enc, first_t, out_tokens, x_norm_buf_);
-			} else {
-				encode_rmsnorm(enc,
-					       hidden_buf_,
-					       static_cast<uint32_t>(x_off64),
-					       output_norm_w_,
-					       x_norm_buf_,
-					       out_tokens,
-					       cfg_.d_model,
-					       cfg_.rms_eps);
-			}
-
-			encode_matmul(enc, x_norm_buf_, out_tokens, lm_head_, nil, logits_buf_);
+			encode_lm_head_into(enc, first_t, out_tokens);
+			if (want_sample)
+				encode_gpu_sample_into(enc, out_tokens);
 
 			[enc endEncoding];
-			rc = commit_and_wait(cb, CbMeta{"lm_head", n_tokens, batch_sz, 0u, 0u, 1u, is_prefill});
+			rc = commit_and_wait(cb, CbMeta{want_sample ? "lm_head_sample" : "lm_head",
+							n_tokens, batch_sz, 0u, 0u, 1u, is_prefill});
 			if (rc == 0) {
-				const uint64_t cp_t0 = (profiler_ != nullptr) ? profiler_->now_ns() : 0u;
-				std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
-				if (profiler_ != nullptr) {
-					profiler_->add_metal_logits_memcpy(logits_bytes);
-					profiler_->add_stage_ns(is_prefill ? PerfPhase::Prefill : PerfPhase::Decode,
-								PerfStage::D2hLogits, profiler_->now_ns() - cp_t0);
+				if (want_sample) {
+					std::memcpy(tokens_out, [sample_out_buf_ contents],
+						    static_cast<size_t>(out_tokens) * sizeof(int32_t));
+				} else {
+					const uint64_t cp_t0 = (profiler_ != nullptr) ? profiler_->now_ns() : 0u;
+					std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
+					if (profiler_ != nullptr) {
+						profiler_->add_metal_logits_memcpy(logits_bytes);
+						profiler_->add_stage_ns(is_prefill ? PerfPhase::Prefill : PerfPhase::Decode,
+									PerfStage::D2hLogits, profiler_->now_ns() - cp_t0);
+					}
 				}
 				h_nextn_first_t_ = first_t;
 				h_nextn_tokens_  = out_tokens;
+			}
+		}
+		capture_end_step();
+		return rc;
+	}
+
+	int final_norm_and_lm_head(uint32_t n_tokens,
+				   bool last_token_only,
+				   float *logits_out) override
+	{
+		return final_norm_head_impl(n_tokens, last_token_only, nullptr, nullptr, logits_out);
+	}
+
+	bool supports_gpu_sample() const override
+	{
+		return pso_gpu_sample_pass1_ != nil && pso_gpu_sample_pass2_ != nil;
+	}
+
+	int final_norm_and_sample(uint32_t n_tokens,
+				  bool last_token_only,
+				  const GpuSampleSpec *specs,
+				  int32_t *tokens_out) override
+	{
+		return final_norm_head_impl(n_tokens, last_token_only, specs, tokens_out, nullptr);
+	}
+
+	int run_decode_step_batched(const int32_t *token_ids,
+				    const BatchItem *items,
+				    uint32_t n_items,
+				    const GpuSampleSpec *sample_specs,
+				    int32_t *tokens_out,
+				    float *logits_out) override
+	{
+		const bool want_sample = (tokens_out != nullptr);
+		if (want_sample) {
+			if (!sample_specs || logits_out != nullptr)
+				return -EINVAL;
+		} else {
+			if (!logits_out || sample_specs != nullptr)
+				return -EINVAL;
+		}
+		if (n_items == 0u)
+			return 0;
+		if (!has_embed_ || !has_head_ || experts_only_ ||
+		    !token_embd_.valid() || !lm_head_.valid() ||
+		    (!hc_head_.valid && output_norm_w_ == nil) ||
+		    max_slots_ == 0u || max_seq_len_ == 0u ||
+		    states_.size() != layers_.size() || !token_ids)
+			return -EINVAL;
+
+		int vrc = validate_batch_items(items, n_items, max_slots(), max_seq_len_,
+					       /*require_unique_slots=*/true);
+		if (vrc != 0)
+			return vrc;
+
+		for (uint32_t i = 0u; i < n_items; i++) {
+			const int32_t id = token_ids[i];
+			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
+				return -EINVAL;
+		}
+
+		if (scope_active_for_step(n_items, true) || cfg_.has_ple() ||
+		    layer_start_ != 0u || layer_end_ != cfg_.n_layers)
+			return -ENOTSUP;
+
+		if (want_sample) {
+			if (!supports_gpu_sample())
+				return -ENOTSUP;
+			for (uint32_t i = 0u; i < n_items; i++) {
+				if (!gpu_sample_spec_supported(sample_specs[i]))
+					return -ENOTSUP;
+			}
+		}
+
+		if (static_cast<uint64_t>(n_items) * cfg_.residual_dim() > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_items) * cfg_.d_model > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_items) * cfg_.d_ff > std::numeric_limits<uint32_t>::max() ||
+		    static_cast<uint64_t>(n_items) * cfg_.n_heads * cfg_.head_dim >
+			    std::numeric_limits<uint32_t>::max())
+			return -EINVAL;
+
+		uint32_t slot_ids[kMaxBatchSlots]{};
+		uint32_t positions[kMaxBatchSlots]{};
+		unpack_batch_items(items, n_items, slot_ids, positions);
+		const SlotBatchSpec spec = SlotBatchSpec::batched(slot_ids, positions, n_items);
+
+		if (state_coord_.has_paged_kv() && range_has_full_attn(0u, cfg_.n_layers)) {
+			int erc = ensure_writable_spec_kv_blocks(spec);
+			if (erc != 0)
+				return erc;
+			int brc = sync_block_tables();
+			if (brc != 0)
+				return brc;
+		}
+
+		int rc = ensure_mla_kvb(spec);
+		if (rc != 0)
+			return rc;
+		rc = ensure_scratch(n_items);
+		if (rc != 0)
+			return rc;
+
+		const size_t logits_bytes = static_cast<size_t>(n_items) * cfg_.vocab_size * sizeof(float);
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+
+		if (want_sample) {
+			rc = ensure_sample_bufs(n_items);
+			if (rc != 0)
+				return rc;
+			rc = sync();
+			if (rc != 0)
+				return rc;
+			std::memcpy([sample_specs_buf_ contents], sample_specs,
+				    static_cast<size_t>(n_items) * sizeof(GpuSampleSpec));
+		}
+
+		PackedSteerMap packed_steer;
+		rc = prepare_steer_staging(0u, cfg_.n_layers, spec, packed_steer);
+		if (rc != 0)
+			return rc;
+
+		capture_decode_step_begin();
+
+		const size_t ids_bytes = static_cast<size_t>(n_items) * sizeof(int32_t);
+		const bool use_inline_bytes = (ids_bytes <= 4096u);
+		if (!use_inline_bytes) {
+			rc = sync();
+			if (rc != 0) {
+				capture_end_step();
+				return rc;
+			}
+		}
+
+		@autoreleasepool {
+			if (!use_inline_bytes)
+				std::memcpy([token_ids_buf_ contents], token_ids, ids_bytes);
+
+			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
+			if (cb == nil) {
+				capture_end_step();
+				return -ENOMEM;
+			}
+
+			id<MTLComputeCommandEncoder> enc = nil;
+			uint32_t encoders = 0u;
+			ts_begin_cb(cb);
+			if (ts_cb_state_ == 1u) {
+				perf_mark(enc, PerfOpBucket::LayerGlue);
+			} else {
+				enc = [cb computeCommandEncoder];
+				if (enc != nil)
+					encoders = 1u;
+				else
+					ts_encoder_failed_ = true;
+			}
+
+			int enc_rc = 0;
+			if (!ts_encoder_failed_ && enc != nil)
+				enc_rc = encode_embed_into(enc, token_ids, n_items, use_inline_bytes);
+
+			if (enc_rc == 0 && !ts_encoder_failed_) {
+				for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
+					encode_full_layer_impl(enc, layers_[l], states_[l], spec);
+					if (ts_encoder_failed_)
+						break;
+					if (!packed_steer.empty())
+						encode_scope_steering(enc, l, spec, packed_steer);
+				}
+			}
+
+			if (enc_rc == 0 && !ts_encoder_failed_ && enc != nil) {
+				perf_mark(enc, PerfOpBucket::LayerGlue);
+				if (!ts_encoder_failed_ && enc != nil) {
+					encode_lm_head_into(enc, 0u, n_items);
+					if (want_sample)
+						encode_gpu_sample_into(enc, n_items);
+				}
+			}
+
+			const bool enc_failed = ts_encoder_failed_ || enc == nil;
+			const CbTsRange ts = ts_end_cb();
+			if (enc != nil)
+				[enc endEncoding];
+			if (enc_rc != 0 || enc_failed) {
+				capture_end_step();
+				return (enc_rc != 0) ? enc_rc : -ENOMEM;
+			}
+
+			const CbMeta meta{"decode_step", n_items, n_items, 0u, cfg_.n_layers,
+					  encoders + ts.encoders, /*is_prefill=*/false,
+					  ts.base, ts.count};
+			rc = commit_and_wait(cb, meta);
+			if (rc == 0) {
+				if (want_sample) {
+					std::memcpy(tokens_out, [sample_out_buf_ contents],
+						    static_cast<size_t>(n_items) * sizeof(int32_t));
+				} else {
+					const uint64_t cp_t0 = (profiler_ != nullptr) ? profiler_->now_ns() : 0u;
+					std::memcpy(logits_out, [logits_buf_ contents], logits_bytes);
+					if (profiler_ != nullptr) {
+						profiler_->add_metal_logits_memcpy(logits_bytes);
+						profiler_->add_stage_ns(PerfPhase::Decode, PerfStage::D2hLogits,
+									profiler_->now_ns() - cp_t0);
+					}
+				}
+				last_hidden_tokens_ = n_items;
+				h_nextn_first_t_    = 0u;
+				h_nextn_tokens_     = n_items;
 			}
 		}
 		capture_end_step();
@@ -2982,10 +3275,16 @@ public:
 
 	int sync() override
 	{
+		if (pending_cbs_.empty()) {
+			const int rc = pending_error_ ? -EIO : 0;
+			pending_error_ = false;
+			ts_cursor_ = 0u;
+			return rc;
+		}
+
 		int rc = pending_error_ ? -EIO : 0;
 		pending_error_ = false;
 		@autoreleasepool {
-			const bool had_pending = !pending_cbs_.empty();
 			uint64_t wait_ns = 0u;
 			for (const PendingCb &p : pending_cbs_) {
 				id<MTLCommandBuffer> cb = p.cb;
@@ -3011,7 +3310,7 @@ public:
 			}
 			pending_cbs_.clear();
 			ts_cursor_ = 0u;
-			if (profiler_ != nullptr && had_pending)
+			if (profiler_ != nullptr)
 				profiler_->add_metal_sync(wait_ns);
 		}
 		return rc;
@@ -3077,6 +3376,8 @@ private:
 			{"moe_gather_sorted_x",              &MetalBackend::pso_moe_gather_},
 			{"moe_ungroup_weighted_reduce",      &MetalBackend::pso_moe_ungroup_},
 			{"scope_steer_apply_row",            &MetalBackend::pso_scope_steer_},
+			{"gpu_sample_pass1",                 &MetalBackend::pso_gpu_sample_pass1_},
+			{"gpu_sample_pass2",                 &MetalBackend::pso_gpu_sample_pass2_},
 		};
 		return kTable;
 	}
@@ -3983,6 +4284,7 @@ private:
 		mtp_h_cap_    = 0u;
 		mtp_h_tokens_ = 0u;
 		release_buf(logits_buf_);
+		release_sample_bufs();
 		logits_cap_ = 0u;
 		release_buf(steer_staging_buf_);
 		steer_staging_cap_ = 0u;
@@ -4708,6 +5010,52 @@ private:
 			if (logits_buf_ == nil)
 				return -ENOMEM;
 			logits_cap_ = needed_bytes;
+		}
+		return 0;
+	}
+
+	void release_sample_bufs()
+	{
+		release_buf(sample_blk_max_buf_);
+		release_buf(sample_blk_sum_buf_);
+		release_buf(sample_blk_vals_buf_);
+		release_buf(sample_blk_ids_buf_);
+		release_buf(sample_specs_buf_);
+		release_buf(sample_out_buf_);
+		sample_cap_tokens_ = 0u;
+	}
+
+	int ensure_sample_bufs(uint32_t out_tokens)
+	{
+		if (out_tokens == 0u)
+			return -EINVAL;
+		if (out_tokens <= sample_cap_tokens_ &&
+		    sample_blk_max_buf_ != nil && sample_blk_sum_buf_ != nil &&
+		    sample_blk_vals_buf_ != nil && sample_blk_ids_buf_ != nil &&
+		    sample_specs_buf_ != nil && sample_out_buf_ != nil)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+
+		@autoreleasepool {
+			release_sample_bufs();
+			const size_t n_blk  = static_cast<size_t>(out_tokens) * 64u;
+			const size_t n_cand = n_blk * 64u;
+			sample_blk_max_buf_  = alloc_shared_buf(n_blk * sizeof(float));
+			sample_blk_sum_buf_  = alloc_shared_buf(n_blk * sizeof(float));
+			sample_blk_vals_buf_ = alloc_shared_buf(n_cand * sizeof(float));
+			sample_blk_ids_buf_  = alloc_shared_buf(n_cand * sizeof(uint32_t));
+			sample_specs_buf_    = alloc_shared_buf(static_cast<size_t>(out_tokens) * sizeof(GpuSampleSpec));
+			sample_out_buf_      = alloc_shared_buf(static_cast<size_t>(out_tokens) * sizeof(int32_t));
+			if (sample_blk_max_buf_ == nil || sample_blk_sum_buf_ == nil ||
+			    sample_blk_vals_buf_ == nil || sample_blk_ids_buf_ == nil ||
+			    sample_specs_buf_ == nil || sample_out_buf_ == nil) {
+				release_sample_bufs();
+				return -ENOMEM;
+			}
+			sample_cap_tokens_ = out_tokens;
 		}
 		return 0;
 	}
@@ -5480,6 +5828,25 @@ private:
 		}
 		if (batched || (!first && n_tokens == 1u))
 			capture_count_decode_step();
+	}
+
+	void capture_decode_step_begin()
+	{
+		if (capture_path_.empty() || capture_done_)
+			return;
+		if (capture_active_) {
+			capture_end_step();
+			return;
+		}
+		capture_embed_pending_ = false;
+		const bool first = !capture_seen_step_;
+		capture_seen_step_ = true;
+		if (capture_step_ < 0) {
+			if (first)
+				capture_start_trace();
+			return;
+		}
+		capture_count_decode_step();
 	}
 
 	/* The layers up to layer_end are encoded: close a first-prefill-chunk trace, or a headless decode trace. */
@@ -9009,6 +9376,8 @@ private:
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k64_  = nil;
 	id<MTLComputePipelineState> pso_dn_chunk_state_out_k128_ = nil;
 	id<MTLComputePipelineState> pso_dn_rms_norm_gate_        = nil;
+	id<MTLComputePipelineState> pso_gpu_sample_pass1_        = nil;
+	id<MTLComputePipelineState> pso_gpu_sample_pass2_        = nil;
 
 	/* DeepSeek-family MLA pipelines (compiled by the first MLA load_model) */
 	id<MTLComputePipelineState> pso_mla_rope_       = nil;
@@ -9219,6 +9588,13 @@ private:
 	size_t        dsa_scores_max_blk_  = 0u;
 	bool          mla_flash_ok_        = false;
 	id<MTLBuffer> logits_buf_          = nil;
+	id<MTLBuffer> sample_blk_max_buf_  = nil;
+	id<MTLBuffer> sample_blk_sum_buf_  = nil;
+	id<MTLBuffer> sample_blk_vals_buf_ = nil;
+	id<MTLBuffer> sample_blk_ids_buf_  = nil;
+	id<MTLBuffer> sample_specs_buf_    = nil;
+	id<MTLBuffer> sample_out_buf_      = nil;
+	uint32_t      sample_cap_tokens_   = 0u;
 	id<MTLBuffer> steer_staging_buf_   = nil;
 	size_t        steer_staging_cap_   = 0u;
 
