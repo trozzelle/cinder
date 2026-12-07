@@ -99,6 +99,59 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
 		yr[i] = xr[i] * inv * w[i];
 }
 
+/*
+ * add_rmsnorm: fused residual add + RMSNorm.
+ *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
+ */
+extern "C" __global__ __launch_bounds__(256) void add_rmsnorm(float       *hidden,
+							      const float *proj,
+							      const float *w,
+							      float       *x_norm,
+							      uint32_t     n_tokens,
+							      uint32_t     dim,
+							      float        eps)
+{
+	const uint32_t t       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (t >= n_tokens)
+		return;
+
+	const uint64_t row = static_cast<uint64_t>(t) * static_cast<uint64_t>(dim);
+	float         *hr  = hidden + row;
+	const float   *pr  = proj + row;
+	float         *xr  = x_norm + row;
+
+	float ss = 0.0f;
+	for (uint32_t i = tid; i < dim; i += tg_size) {
+		const float v = hr[i] + pr[i];
+		hr[i] = v;
+		ss = fmaf(v, v, ss);
+	}
+
+	ss = wave32_sum(ss);
+	__shared__ float sh_sum[32];
+	if (lane == 0u)
+		sh_sum[warp] = ss;
+	__syncthreads();
+
+	if (warp == 0u) {
+		float val = (lane < n_warps) ? sh_sum[lane] : 0.0f;
+		val = wave32_sum(val);
+		if (lane == 0u)
+			sh_sum[0] = rsqrtf(val / static_cast<float>(dim) + eps);
+	}
+	__syncthreads();
+
+	const float inv = sh_sum[0];
+	for (uint32_t i = tid; i < dim; i += tg_size)
+		xr[i] = hr[i] * inv * w[i];
+}
+
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */
 /* -------------------------------------------------------------------------- */
@@ -221,6 +274,203 @@ extern "C" __global__ __launch_bounds__(256) void rope_apply_batched(float      
 	const uint32_t h  = th % n_heads;
 
 	rope_apply_pair(vec, t, h, i, positions[t], n_heads, head_dim, rotary_dim, rope_theta, rope_neox);
+}
+
+/*
+ * qk_norm_rope_impl: fused optional Q/gate split, optional per-head Q/K RMSNorm, and NeoX/interleaved RoPE.
+ *   Grid: (nh + nkvh, n_tokens, 1), Block: (128 or 256, 1, 1), Shared: hd * sizeof(float)
+ */
+__device__ __forceinline__ void qk_norm_rope_impl(const float *q_raw,
+						  float       *q_out,
+						  float       *gate_out,
+						  float       *k_buf,
+						  const float *q_norm_w,
+						  const float *k_norm_w,
+						  uint32_t     n_tokens,
+						  uint32_t     nh,
+						  uint32_t     nkvh,
+						  uint32_t     hd,
+						  uint32_t     rot_dim,
+						  uint32_t     pos,
+						  uint32_t     has_output_gate,
+						  uint32_t     has_q_norm,
+						  uint32_t     has_k_norm,
+						  uint32_t     rope_neox,
+						  float        eps,
+						  float        rope_theta)
+{
+	const uint32_t hk = blockIdx.x;
+	const uint32_t t  = blockIdx.y;
+	if (hk >= nh + nkvh || t >= n_tokens || hd == 0u)
+		return;
+
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	const bool     is_k = (hk >= nh);
+	const uint32_t h    = is_k ? (hk - nh) : hk;
+
+	extern __shared__ float sh_vec[];
+	__shared__ float sh_sum[32];
+
+	const float *src      = nullptr;
+	float       *dst      = nullptr;
+	float       *gate_dst = nullptr;
+	const float *norm_w   = nullptr;
+	bool         do_norm  = false;
+
+	if (!is_k) {
+		const uint64_t q_base   = (static_cast<uint64_t>(t) * static_cast<uint64_t>(nh) +
+					   static_cast<uint64_t>(h)) * static_cast<uint64_t>(hd);
+		const uint64_t src_base = (has_output_gate != 0u)
+						  ? ((static_cast<uint64_t>(t) * static_cast<uint64_t>(nh) +
+						      static_cast<uint64_t>(h)) * static_cast<uint64_t>(2u * hd))
+						  : q_base;
+		src      = q_raw + src_base;
+		dst      = q_out + q_base;
+		gate_dst = (has_output_gate != 0u) ? (gate_out + q_base) : nullptr;
+		do_norm  = (has_q_norm != 0u);
+		norm_w   = q_norm_w;
+	} else {
+		const uint64_t k_base = (static_cast<uint64_t>(t) * static_cast<uint64_t>(nkvh) +
+					 static_cast<uint64_t>(h)) * static_cast<uint64_t>(hd);
+		src     = k_buf + k_base;
+		dst     = k_buf + k_base;
+		do_norm = (has_k_norm != 0u);
+		norm_w  = k_norm_w;
+	}
+
+	float ss = 0.0f;
+	for (uint32_t d = tid; d < hd; d += tg_size) {
+		const float v = src[d];
+		sh_vec[d] = v;
+		if (gate_dst != nullptr)
+			gate_dst[d] = src[hd + d];
+		if (do_norm)
+			ss = fmaf(v, v, ss);
+	}
+
+	if (do_norm) {
+		ss = wave32_sum(ss);
+		if (lane == 0u)
+			sh_sum[warp] = ss;
+		__syncthreads();
+
+		if (warp == 0u) {
+			float val = (lane < n_warps) ? sh_sum[lane] : 0.0f;
+			val = wave32_sum(val);
+			if (lane == 0u)
+				sh_sum[0] = rsqrtf(val / static_cast<float>(hd) + eps);
+		}
+		__syncthreads();
+
+		const float inv = sh_sum[0];
+		for (uint32_t d = tid; d < hd; d += tg_size)
+			sh_vec[d] = sh_vec[d] * inv * norm_w[d];
+	}
+	__syncthreads();
+
+	const uint32_t eff_rdim = (rot_dim <= hd) ? rot_dim : hd;
+	const uint32_t half_r   = (eff_rdim >= 2u) ? (eff_rdim >> 1) : 0u;
+	if (half_r > 0u) {
+		for (uint32_t i = tid; i < half_r; i += tg_size) {
+			const float freq = 1.0f / powf(rope_theta,
+						       2.0f * static_cast<float>(i) / static_cast<float>(eff_rdim));
+			const float ang  = static_cast<float>(pos) * freq;
+			const float c    = cosf(ang);
+			const float s    = sinf(ang);
+
+			const uint32_t idx0 = (rope_neox != 0u) ? i : (2u * i);
+			const uint32_t idx1 = (rope_neox != 0u) ? (i + half_r) : (2u * i + 1u);
+
+			const float x0 = sh_vec[idx0];
+			const float x1 = sh_vec[idx1];
+			sh_vec[idx0] = x0 * c - x1 * s;
+			sh_vec[idx1] = x0 * s + x1 * c;
+		}
+		__syncthreads();
+	}
+
+	for (uint32_t d = tid; d < hd; d += tg_size)
+		dst[d] = sh_vec[d];
+}
+
+extern "C" __global__ __launch_bounds__(256) void qk_norm_rope(const float *q_raw,
+								float       *q_out,
+								float       *gate_out,
+								float       *k_buf,
+								const float *q_norm_w,
+								const float *k_norm_w,
+								uint32_t     n_tokens,
+								uint32_t     nh,
+								uint32_t     nkvh,
+								uint32_t     hd,
+								uint32_t     rot_dim,
+								uint32_t     pos_base,
+								uint32_t     has_output_gate,
+								uint32_t     has_q_norm,
+								uint32_t     has_k_norm,
+								uint32_t     rope_neox,
+								float        eps,
+								float        rope_theta)
+{
+	qk_norm_rope_impl(q_raw, q_out, gate_out, k_buf, q_norm_w, k_norm_w,
+			  n_tokens, nh, nkvh, hd, rot_dim, pos_base + blockIdx.y,
+			  has_output_gate, has_q_norm, has_k_norm, rope_neox, eps, rope_theta);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qk_norm_rope_ind(const float    *q_raw,
+								    float          *q_out,
+								    float          *gate_out,
+								    float          *k_buf,
+								    const float    *q_norm_w,
+								    const float    *k_norm_w,
+								    uint32_t        n_tokens,
+								    uint32_t        nh,
+								    uint32_t        nkvh,
+								    uint32_t        hd,
+								    uint32_t        rot_dim,
+								    const uint32_t *d_step_args,
+								    uint32_t        has_output_gate,
+								    uint32_t        has_q_norm,
+								    uint32_t        has_k_norm,
+								    uint32_t        rope_neox,
+								    float           eps,
+								    float           rope_theta)
+{
+	qk_norm_rope_impl(q_raw, q_out, gate_out, k_buf, q_norm_w, k_norm_w,
+			  n_tokens, nh, nkvh, hd, rot_dim, d_step_args[DECODE_STEP_ARG_POS] + blockIdx.y,
+			  has_output_gate, has_q_norm, has_k_norm, rope_neox, eps, rope_theta);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qk_norm_rope_batched(const float    *q_raw,
+									float          *q_out,
+									float          *gate_out,
+									float          *k_buf,
+									const float    *q_norm_w,
+									const float    *k_norm_w,
+									uint32_t        n_tokens,
+									uint32_t        nh,
+									uint32_t        nkvh,
+									uint32_t        hd,
+									uint32_t        rot_dim,
+									const uint32_t *positions,
+									uint32_t        has_output_gate,
+									uint32_t        has_q_norm,
+									uint32_t        has_k_norm,
+									uint32_t        rope_neox,
+									float           eps,
+									float           rope_theta)
+{
+	const uint32_t t = blockIdx.y;
+	if (t >= n_tokens)
+		return;
+	qk_norm_rope_impl(q_raw, q_out, gate_out, k_buf, q_norm_w, k_norm_w,
+			  n_tokens, nh, nkvh, hd, rot_dim, positions[t],
+			  has_output_gate, has_q_norm, has_k_norm, rope_neox, eps, rope_theta);
 }
 
 extern "C" __global__ __launch_bounds__(256) void kv_cache_write(const float *k_in,
@@ -1651,6 +1901,43 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 }
 
 /*
+ * shared_expert_gate_weight: sigmoid(dot(x_norm[t], gate_w)) for blockIdx.x = token t.
+ */
+__device__ __forceinline__ float shared_expert_gate_weight(const float *x_norm,
+							   const float *gate_w,
+							   uint64_t     base,
+							   uint32_t     d_model,
+							   uint32_t     has_gate)
+{
+	if (has_gate == 0u)
+		return 1.0f;
+
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	__shared__ float sh_red[32];
+	float d_acc = 0.0f;
+	for (uint32_t i = tid; i < d_model; i += tg_size)
+		d_acc = fmaf(x_norm[base + i], gate_w[i], d_acc);
+	d_acc = wave32_sum(d_acc);
+	if (lane == 0u)
+		sh_red[warp] = d_acc;
+	__syncthreads();
+
+	if (warp == 0u) {
+		float v = (lane < n_warps) ? sh_red[lane] : 0.0f;
+		v = wave32_sum(v);
+		if (lane == 0u)
+			sh_red[0] = sigmoid_f32(v);
+	}
+	__syncthreads();
+	return sh_red[0];
+}
+
+/*
  * shared_expert_gate_add:
  *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
  */
@@ -1665,38 +1952,43 @@ extern "C" __global__ __launch_bounds__(256) void shared_expert_gate_add(const f
 	const uint32_t t       = blockIdx.x;
 	const uint32_t tid     = threadIdx.x;
 	const uint32_t tg_size = blockDim.x;
-	const uint32_t warp    = tid >> 5;
-	const uint32_t lane    = tid & 31u;
-	const uint32_t n_warps = tg_size >> 5;
 
 	if (t >= n_tokens)
 		return;
 
-	__shared__ float sh_red[32];
 	const uint64_t base = static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model);
-	float g = 1.0f;
-
-	if (has_gate != 0u) {
-		float d_acc = 0.0f;
-		for (uint32_t i = tid; i < d_model; i += tg_size)
-			d_acc = fmaf(x_norm[base + i], gate_w[i], d_acc);
-		d_acc = wave32_sum(d_acc);
-		if (lane == 0u)
-			sh_red[warp] = d_acc;
-		__syncthreads();
-
-		if (warp == 0u) {
-			float v = (lane < n_warps) ? sh_red[lane] : 0.0f;
-			v = wave32_sum(v);
-			if (lane == 0u)
-				sh_red[0] = sigmoid_f32(v);
-		}
-		__syncthreads();
-		g = sh_red[0];
-	}
+	const float    g    = shared_expert_gate_weight(x_norm, gate_w, base, d_model, has_gate);
 
 	for (uint32_t i = tid; i < d_model; i += tg_size)
 		moe_out[base + i] = fmaf(g, shexp_out[base + i], moe_out[base + i]);
+}
+
+/*
+ * shared_expert_gate_add_res:
+ *   Fused shared_expert_gate_add + add_residual into hidden.
+ *   Grid: (n_tokens, 1, 1), Block: (256, 1, 1)
+ */
+extern "C" __global__ __launch_bounds__(256) void shared_expert_gate_add_res(const float *x_norm,
+							      const float *gate_w,
+							      const float *shexp_out,
+							      const float *moe_out,
+							      float       *hidden,
+							      uint32_t     n_tokens,
+							      uint32_t     d_model,
+							      uint32_t     has_gate)
+{
+	const uint32_t t       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+
+	if (t >= n_tokens)
+		return;
+
+	const uint64_t base = static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model);
+	const float    g    = shared_expert_gate_weight(x_norm, gate_w, base, d_model, has_gate);
+
+	for (uint32_t i = tid; i < d_model; i += tg_size)
+		hidden[base + i] += fmaf(g, shexp_out[base + i], moe_out[base + i]);
 }
 
 /* -------------------------------------------------------------------------- */
