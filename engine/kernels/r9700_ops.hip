@@ -2651,3 +2651,467 @@ extern "C" __global__ __launch_bounds__(256) void scope_steer_apply_row(
 			row[i] += add_vec[i];
 	}
 }
+
+/* -------------------------------------------------------------------------- */
+/* Ring 1: On-Device Token Sampling (gpu_sample_pass1 / gpu_sample_pass2)     */
+/* -------------------------------------------------------------------------- */
+
+struct GpuSampleSpecDev {
+	float    temperature;
+	uint32_t top_k;
+	float    top_p;
+	float    u;
+};
+static_assert(sizeof(GpuSampleSpecDev) == 16u, "GpuSampleSpecDev must match 16-byte GpuSampleSpec");
+
+static constexpr uint32_t GPU_SAMPLE_BLOCKS   = 64u;
+static constexpr uint32_t GPU_SAMPLE_MAX_TOPK = 64u;
+static constexpr uint32_t GPU_SAMPLE_INVALID  = 0xFFFFFFFFu;
+
+__device__ __forceinline__ bool gpu_sample_is_better(float a_val, uint32_t a_id,
+						     float b_val, uint32_t b_id)
+{
+	if (a_id == GPU_SAMPLE_INVALID)
+		return false;
+	if (b_id == GPU_SAMPLE_INVALID)
+		return true;
+	if (a_val != b_val)
+		return a_val > b_val;
+	return a_id < b_id;
+}
+
+extern "C" __global__ __launch_bounds__(256) void gpu_sample_pass1(
+	const float            *logits,
+	const GpuSampleSpecDev *specs,
+	float                  *blk_max,
+	float                  *blk_sum,
+	float                  *blk_vals,
+	uint32_t               *blk_ids,
+	uint32_t                vocab_size,
+	uint32_t                out_tokens)
+{
+	const uint32_t b   = blockIdx.x;
+	const uint32_t r   = blockIdx.y;
+	const uint32_t tid = threadIdx.x;
+	if (r >= out_tokens || b >= GPU_SAMPLE_BLOCKS)
+		return;
+
+	const uint64_t blk_slot = static_cast<uint64_t>(r) * GPU_SAMPLE_BLOCKS + b;
+	const uint64_t out_base = blk_slot * GPU_SAMPLE_MAX_TOPK;
+
+	if (vocab_size == 0u) {
+		if (tid == 0u) {
+			blk_max[blk_slot]  = -INFINITY;
+			blk_sum[blk_slot]  = 0.0f;
+			blk_vals[out_base] = -INFINITY;
+			blk_ids[out_base]  = GPU_SAMPLE_INVALID;
+		}
+		return;
+	}
+
+	const GpuSampleSpecDev spec        = specs[r];
+	const bool             is_greedy   = !(isfinite(spec.temperature) && spec.temperature > 0.0f);
+	const float           *row_logits  = logits + static_cast<uint64_t>(r) * static_cast<uint64_t>(vocab_size);
+	const uint32_t         stride_grid = GPU_SAMPLE_BLOCKS * 256u;
+
+	__shared__ float    sh_val[256];
+	__shared__ uint32_t sh_id[256];
+	__shared__ uint32_t sh_picked_id[GPU_SAMPLE_MAX_TOPK];
+
+	if (is_greedy) {
+		float    best_v  = -INFINITY;
+		uint32_t best_id = GPU_SAMPLE_INVALID;
+		for (uint32_t i = b * 256u + tid; i < vocab_size; i += stride_grid) {
+			const float v = row_logits[i];
+			if (isnan(v))
+				continue;
+			if (best_id == GPU_SAMPLE_INVALID || v > best_v) {
+				best_v  = v;
+				best_id = i;
+			}
+		}
+		sh_val[tid] = best_v;
+		sh_id[tid]  = best_id;
+		__syncthreads();
+
+		for (uint32_t s = 128u; s > 0u; s >>= 1) {
+			if (tid < s) {
+				if (gpu_sample_is_better(sh_val[tid + s], sh_id[tid + s],
+							 sh_val[tid], sh_id[tid])) {
+					sh_val[tid] = sh_val[tid + s];
+					sh_id[tid]  = sh_id[tid + s];
+				}
+			}
+			__syncthreads();
+		}
+		if (tid == 0u) {
+			blk_vals[out_base] = sh_val[0];
+			blk_ids[out_base]  = sh_id[0];
+		}
+		return;
+	}
+
+	uint32_t k_cap = spec.top_k;
+	if (k_cap < 1u)
+		k_cap = 1u;
+	if (k_cap > GPU_SAMPLE_MAX_TOPK)
+		k_cap = GPU_SAMPLE_MAX_TOPK;
+	if (k_cap > vocab_size)
+		k_cap = vocab_size;
+
+	/* 1. Per-block finite max (or +inf if any +inf exists; -inf if none). */
+	float t_max       = -INFINITY;
+	bool  t_has_fin   = false;
+	bool  t_has_pinf  = false;
+	for (uint32_t i = b * 256u + tid; i < vocab_size; i += stride_grid) {
+		const float v = row_logits[i];
+		if (isinf(v) && v > 0.0f) {
+			t_has_pinf = true;
+		} else if (isfinite(v)) {
+			if (!t_has_fin || v > t_max) {
+				t_max     = v;
+				t_has_fin = true;
+			}
+		}
+	}
+	if (t_has_pinf)
+		t_max = INFINITY;
+	sh_val[tid] = t_max;
+	__syncthreads();
+
+	for (uint32_t s = 128u; s > 0u; s >>= 1) {
+		if (tid < s)
+			sh_val[tid] = fmaxf(sh_val[tid], sh_val[tid + s]);
+		__syncthreads();
+	}
+	const float b_max = sh_val[0];
+
+	/* 2. Per-block exp-sum relative to b_max (or +inf count). */
+	float t_sum = 0.0f;
+	if (isinf(b_max) && b_max > 0.0f) {
+		for (uint32_t i = b * 256u + tid; i < vocab_size; i += stride_grid) {
+			const float v = row_logits[i];
+			if (isinf(v) && v > 0.0f)
+				t_sum += 1.0f;
+		}
+	} else if (isfinite(b_max)) {
+		const float inv_t = 1.0f / spec.temperature;
+		for (uint32_t i = b * 256u + tid; i < vocab_size; i += stride_grid) {
+			const float v = row_logits[i];
+			if (isfinite(v)) {
+				const float e = expf((v - b_max) * inv_t);
+				if (isfinite(e) && e > 0.0f)
+					t_sum += e;
+			}
+		}
+	}
+	sh_val[tid] = t_sum;
+	__syncthreads();
+
+	for (uint32_t s = 128u; s > 0u; s >>= 1) {
+		if (tid < s)
+			sh_val[tid] += sh_val[tid + s];
+		__syncthreads();
+	}
+	if (tid == 0u) {
+		blk_max[blk_slot] = b_max;
+		blk_sum[blk_slot] = sh_val[0];
+	}
+
+	/* 3. Iterative masked block-argmax for top k_cap candidates in block b. */
+	uint64_t picked_mask = 0ull;
+	for (uint32_t m = 0u; m < k_cap; m++) {
+		float    cand_v  = -INFINITY;
+		uint32_t cand_id = GPU_SAMPLE_INVALID;
+		uint32_t step    = 0u;
+		for (uint32_t i = b * 256u + tid; i < vocab_size; i += stride_grid, step++) {
+			if (step < 64u) {
+				if ((picked_mask & (1ull << step)) != 0ull)
+					continue;
+			} else {
+				bool seen = false;
+				for (uint32_t p = 0u; p < m; p++) {
+					if (sh_picked_id[p] == i) {
+						seen = true;
+						break;
+					}
+				}
+				if (seen)
+					continue;
+			}
+			const float v = row_logits[i];
+			if (isnan(v))
+				continue;
+			if (cand_id == GPU_SAMPLE_INVALID || v > cand_v) {
+				cand_v  = v;
+				cand_id = i;
+			}
+		}
+		sh_val[tid] = cand_v;
+		sh_id[tid]  = cand_id;
+		__syncthreads();
+
+		for (uint32_t s = 128u; s > 0u; s >>= 1) {
+			if (tid < s) {
+				if (gpu_sample_is_better(sh_val[tid + s], sh_id[tid + s],
+							 sh_val[tid], sh_id[tid])) {
+					sh_val[tid] = sh_val[tid + s];
+					sh_id[tid]  = sh_id[tid + s];
+				}
+			}
+			__syncthreads();
+		}
+
+		if (tid == 0u)
+			sh_picked_id[m] = sh_id[0];
+		__syncthreads();
+
+		const uint32_t win_id = sh_picked_id[m];
+		if (win_id == GPU_SAMPLE_INVALID) {
+			if (tid == 0u) {
+				for (uint32_t mm = m; mm < k_cap; mm++) {
+					blk_vals[out_base + mm] = -INFINITY;
+					blk_ids[out_base + mm]  = GPU_SAMPLE_INVALID;
+				}
+			}
+			break;
+		}
+		if (tid == 0u) {
+			blk_vals[out_base + m] = sh_val[0];
+			blk_ids[out_base + m]  = win_id;
+		}
+		if ((win_id & (stride_grid - 1u)) == (b * 256u + tid)) {
+			const uint32_t win_step = win_id >> 14;
+			if (win_step < 64u)
+				picked_mask |= (1ull << win_step);
+		}
+		__syncthreads();
+	}
+}
+
+extern "C" __global__ __launch_bounds__(64) void gpu_sample_pass2(
+	const GpuSampleSpecDev *specs,
+	const float            *blk_max,
+	const float            *blk_sum,
+	const float            *blk_vals,
+	const uint32_t         *blk_ids,
+	int32_t                *out_tokens,
+	uint32_t                vocab_size,
+	uint32_t                n_out_tokens)
+{
+	const uint32_t r = blockIdx.y;
+	const uint32_t b = threadIdx.x;
+	if (r >= n_out_tokens || b >= GPU_SAMPLE_BLOCKS)
+		return;
+
+	if (vocab_size == 0u) {
+		if (b == 0u)
+			out_tokens[r] = 0;
+		return;
+	}
+
+	const GpuSampleSpecDev spec     = specs[r];
+	const bool             is_greedy = !(isfinite(spec.temperature) && spec.temperature > 0.0f);
+	const uint64_t         blk_slot = static_cast<uint64_t>(r) * GPU_SAMPLE_BLOCKS + b;
+	const uint64_t         in_base  = blk_slot * GPU_SAMPLE_MAX_TOPK;
+
+	__shared__ float    sh_max[GPU_SAMPLE_BLOCKS];
+	__shared__ float    sh_sum[GPU_SAMPLE_BLOCKS];
+	__shared__ float    sh_mval[GPU_SAMPLE_BLOCKS];
+	__shared__ uint32_t sh_mid[GPU_SAMPLE_BLOCKS];
+	__shared__ uint32_t sh_msrc[GPU_SAMPLE_BLOCKS];
+	__shared__ float    top_w[GPU_SAMPLE_MAX_TOPK];
+	__shared__ uint32_t top_id[GPU_SAMPLE_MAX_TOPK];
+	__shared__ uint32_t sh_keep_count;
+
+	float g_max = -INFINITY;
+	float g_sum = 0.0f;
+	bool  fallback_greedy = is_greedy;
+
+	if (!is_greedy) {
+		const float my_max = blk_max[blk_slot];
+		const float my_sum = blk_sum[blk_slot];
+		sh_max[b] = my_max;
+		__syncthreads();
+
+		for (uint32_t s = 32u; s > 0u; s >>= 1) {
+			if (b < s)
+				sh_max[b] = fmaxf(sh_max[b], sh_max[b + s]);
+			__syncthreads();
+		}
+		g_max = sh_max[0];
+
+		float contrib = 0.0f;
+		if (isinf(g_max) && g_max > 0.0f) {
+			if (isinf(my_max) && my_max > 0.0f)
+				contrib = my_sum;
+		} else if (isfinite(g_max) && isfinite(my_max) && my_sum > 0.0f) {
+			contrib = my_sum * expf((my_max - g_max) / spec.temperature);
+		}
+		sh_sum[b] = contrib;
+		__syncthreads();
+
+		for (uint32_t s = 32u; s > 0u; s >>= 1) {
+			if (b < s)
+				sh_sum[b] += sh_sum[b + s];
+			__syncthreads();
+		}
+		g_sum = sh_sum[0];
+		if (!(g_sum > 0.0f) || !isfinite(g_sum))
+			fallback_greedy = true;
+	}
+
+	if (fallback_greedy) {
+		sh_mval[b] = blk_vals[in_base];
+		sh_mid[b]  = blk_ids[in_base];
+		__syncthreads();
+
+		for (uint32_t s = 32u; s > 0u; s >>= 1) {
+			if (b < s) {
+				if (gpu_sample_is_better(sh_mval[b + s], sh_mid[b + s],
+							 sh_mval[b], sh_mid[b])) {
+					sh_mval[b] = sh_mval[b + s];
+					sh_mid[b]  = sh_mid[b + s];
+				}
+			}
+			__syncthreads();
+		}
+		if (b == 0u)
+			out_tokens[r] = (sh_mid[0] == GPU_SAMPLE_INVALID) ? 0 : static_cast<int32_t>(sh_mid[0]);
+		return;
+	}
+
+	uint32_t k_cap = spec.top_k;
+	if (k_cap < 1u)
+		k_cap = 1u;
+	if (k_cap > GPU_SAMPLE_MAX_TOPK)
+		k_cap = GPU_SAMPLE_MAX_TOPK;
+	if (k_cap > vocab_size)
+		k_cap = vocab_size;
+
+	const float inv_g_sum    = 1.0f / g_sum;
+	const float inv_t        = 1.0f / spec.temperature;
+	const bool  pos_inf_mode = isinf(g_max) && g_max > 0.0f;
+
+	uint32_t ptr     = 0u;
+	float    cur_val = blk_vals[in_base];
+	uint32_t cur_id  = blk_ids[in_base];
+	if (b == 0u)
+		sh_keep_count = 0u;
+	__syncthreads();
+
+	/* Exact 64-way k-merge across per-block sorted candidate lists. */
+	for (uint32_t m = 0u; m < k_cap; m++) {
+		sh_mval[b] = cur_val;
+		sh_mid[b]  = cur_id;
+		sh_msrc[b] = b;
+		__syncthreads();
+
+		for (uint32_t s = 32u; s > 0u; s >>= 1) {
+			if (b < s) {
+				if (gpu_sample_is_better(sh_mval[b + s], sh_mid[b + s],
+							 sh_mval[b], sh_mid[b])) {
+					sh_mval[b] = sh_mval[b + s];
+					sh_mid[b]  = sh_mid[b + s];
+					sh_msrc[b] = sh_msrc[b + s];
+				}
+			}
+			__syncthreads();
+		}
+
+		const uint32_t win_id  = sh_mid[0];
+		const uint32_t win_src = sh_msrc[0];
+		if (win_id == GPU_SAMPLE_INVALID)
+			break;
+
+		if (b == 0u) {
+			const float win_val = sh_mval[0];
+			float w = 0.0f;
+			if (pos_inf_mode) {
+				w = (isinf(win_val) && win_val > 0.0f) ? 1.0f : 0.0f;
+			} else if (isfinite(win_val)) {
+				const float e = expf((win_val - g_max) * inv_t);
+				if (isfinite(e) && e > 0.0f)
+					w = e;
+			}
+			top_w[m]      = w * inv_g_sum;
+			top_id[m]     = win_id;
+			sh_keep_count = m + 1u;
+		}
+		if (b == win_src) {
+			ptr++;
+			if (ptr < k_cap) {
+				cur_val = blk_vals[in_base + ptr];
+				cur_id  = blk_ids[in_base + ptr];
+			} else {
+				cur_val = -INFINITY;
+				cur_id  = GPU_SAMPLE_INVALID;
+			}
+		}
+		__syncthreads();
+	}
+
+	if (b != 0u)
+		return;
+
+	uint32_t keep = sh_keep_count;
+	if (keep == 0u) {
+		out_tokens[r] = 0;
+		return;
+	}
+
+	/* top_p nucleus cutoff against pre-top-k softmax mass. */
+	if (isfinite(spec.top_p) && spec.top_p > 0.0f && spec.top_p < 1.0f && keep > 1u) {
+		float    cum      = 0.0f;
+		uint32_t new_keep = 0u;
+		for (uint32_t i = 0u; i < keep; i++) {
+			cum += top_w[i];
+			new_keep = i + 1u;
+			if (cum >= spec.top_p)
+				break;
+		}
+		keep = (new_keep > 1u) ? new_keep : 1u;
+	}
+
+	float norm_sum = 0.0f;
+	for (uint32_t i = 0u; i < keep; i++)
+		norm_sum += top_w[i];
+	if (!(norm_sum > 0.0f) || !isfinite(norm_sum)) {
+		out_tokens[r] = static_cast<int32_t>(top_id[0]);
+		return;
+	}
+
+	/* Ascending-ID insertion sort over surviving candidates. */
+	for (uint32_t i = 1u; i < keep; i++) {
+		const float    w_key  = top_w[i];
+		const uint32_t id_key = top_id[i];
+		uint32_t       j      = i;
+		while (j > 0u && top_id[j - 1u] > id_key) {
+			top_w[j]  = top_w[j - 1u];
+			top_id[j] = top_id[j - 1u];
+			j--;
+		}
+		top_w[j]  = w_key;
+		top_id[j] = id_key;
+	}
+
+	/* spec.u CDF draw. */
+	const float inv_norm     = 1.0f / norm_sum;
+	float       cum          = 0.0f;
+	int32_t     last_nonzero = static_cast<int32_t>(top_id[0]);
+	int32_t     chosen       = last_nonzero;
+	bool        picked       = false;
+	for (uint32_t i = 0u; i < keep; i++) {
+		const float p = top_w[i] * inv_norm;
+		if (p > 0.0f) {
+			last_nonzero = static_cast<int32_t>(top_id[i]);
+			cum += p;
+			if (spec.u < cum) {
+				chosen = last_nonzero;
+				picked = true;
+				break;
+			}
+		}
+	}
+	out_tokens[r] = picked ? chosen : last_nonzero;
+}

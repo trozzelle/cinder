@@ -744,6 +744,7 @@ public:
 		int rc = resolve_kernels();
 		if (rc != 0)
 			return rc;
+		resolve_sample_kernels();
 
 		dummy_buf_           = alloc_zero_dev(16u);
 		batch_slots_buf_     = alloc_zero_dev(static_cast<size_t>(kMaxBatchSlots) * sizeof(uint32_t));
@@ -1444,7 +1445,7 @@ public:
 		if (want_scope)
 			scope_prepare_step(n_tokens, /*batched=*/false);
 		h_nextn_tokens_ = 0u;
-		if (!want_scope && graph_decode_eligible(layer_start, layer_end, n_tokens))
+		if (!want_scope && n_tokens == 1u && graph_decode_eligible(layer_start, layer_end, 1u))
 			return run_layers_graphed(layer_start, layer_end, slot_id, pos);
 		if (profiler_)
 			profiler_->add_hip_step(/*graph_replay=*/false, /*graph_capture=*/false);
@@ -1526,88 +1527,36 @@ public:
 		return 0;
 	}
 
+	bool supports_gpu_sample() const override
+	{
+		return fn_gpu_sample_pass1_ != nullptr && fn_gpu_sample_pass2_ != nullptr;
+	}
+
 	int final_norm_and_lm_head(uint32_t n_tokens,
 				   bool last_token_only,
 				   float *logits_out) override
 	{
-		if (!has_head_ || !logits_out || n_tokens == 0u || !lm_head_.valid())
+		if (!logits_out)
 			return -EINVAL;
-		const bool glm5_head = cfg_.is_glm5();
-		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
-			return -EINVAL;
-		if (cfg_.has_mhc() && !glm5_head && !hc_head_.valid)
-			return -EINVAL;
-		if (scratch_tokens_ < n_tokens || !hidden_buf_)
-			return -EINVAL;
-
-		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
-		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
-		/* A batched decode step (B > 1) emits every row (last_token_only == false) yet is still a decode step. */
-		const bool      is_prefill = last_token_only && n_tokens > 1u;
-		const PerfPhase phase      = is_prefill ? PerfPhase::Prefill : PerfPhase::Decode;
-		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
-					    cfg_.vocab_size * sizeof(float);
-
-		int rc = ensure_logits_buf(logits_bytes);
+		int rc = validate_head_args(n_tokens);
 		if (rc != 0)
 			return rc;
-		HipSpanScope lm_span(this, "lm_head", phase, out_tokens, 1u);
 
-		void *lm_in = x_norm_buf_;
-		if (glm5_head) {
-			/*
-			 * GLM-5.3 head: the mean of the hc streams, RMS-normalized. With an MTP block the normalized rows of every token
-			 * stay in h_nextn_buf_ ([n_tokens][d_model]): the first draft's h is the trunk's head-normed hidden.
-			 */
-			const uint32_t rows = h_nextn_buf_ ? n_tokens : out_tokens;
-			const uint32_t row0 = h_nextn_buf_ ? 0u : first_t;
-			void *src = ptr_add_bytes(hidden_buf_, static_cast<size_t>(row0) * cfg_.residual_dim() * sizeof(float));
-			rc = launch_mhc_mean_collapse(src, x_norm_buf_, rows);
-			if (rc != 0)
-				return rc;
-			rc = launch_rmsnorm(x_norm_buf_, 0u, output_norm_w_, h_nextn_buf_ ? h_nextn_buf_ : x_norm_buf_,
-					    rows, cfg_.d_model, cfg_.rms_eps);
-			if (rc != 0)
-				return rc;
-			if (h_nextn_buf_) {
-				h_nextn_tokens_ = n_tokens;
-				lm_in = ptr_add_bytes(h_nextn_buf_, static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
-			}
-		} else if (cfg_.has_mhc()) {
-			/* Save pre-output_hc 4-stream residual for MTP */
-			if (h_nextn_buf_) {
-				const size_t h_bytes = static_cast<size_t>(n_tokens) *
-						       cfg_.residual_dim() * sizeof(float);
-				rc = memcpy_async(h_nextn_buf_, hidden_buf_, h_bytes,
-						  kHipMemcpyDeviceToDevice);
-				if (rc != 0)
-					return rc;
-				h_nextn_tokens_ = n_tokens;
-			}
-			rc = run_mhc_pre_mix(hidden_buf_, first_t * cfg_.residual_dim(),
-					     hc_head_, out_tokens, x_norm_buf_, nullptr);
-			if (rc != 0)
-				return rc;
-		} else if (h_nextn_buf_) {
-			rc = launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, h_nextn_buf_,
-					    n_tokens, cfg_.d_model, cfg_.rms_eps);
-			if (rc != 0)
-				return rc;
-			h_nextn_tokens_ = n_tokens;
-			lm_in = ptr_add_bytes(h_nextn_buf_,
-					      static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
-		} else {
-			rc = launch_rmsnorm(hidden_buf_, first_t * cfg_.d_model,
-					    output_norm_w_, x_norm_buf_,
-					    out_tokens, cfg_.d_model, cfg_.rms_eps);
+		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		/* A batched decode step (B > 1) emits every row (last_token_only == false) yet is still a decode step. */
+		const bool      is_prefill   = last_token_only && n_tokens > 1u;
+		const PerfPhase phase        = is_prefill ? PerfPhase::Prefill : PerfPhase::Decode;
+		const size_t    logits_bytes = static_cast<size_t>(out_tokens) * cfg_.vocab_size * sizeof(float);
+
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+		{
+			HipSpanScope lm_span(this, "lm_head", phase, out_tokens, 1u);
+			rc = launch_lm_head(n_tokens, last_token_only);
 			if (rc != 0)
 				return rc;
 		}
-
-		rc = launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
-		if (rc != 0)
-			return rc;
-		lm_span.end();
 
 		/*
 		 * Without GPU event timing the D2H stage degrades to host wall time: drain the compute first so only the
@@ -1631,6 +1580,266 @@ public:
 		rc = sync();
 		if (profiler_ && !hip_gpu_timing_ok_ && rc == 0)
 			profiler_->add_stage_ns(phase, PerfStage::D2hLogits, profiler_->now_ns() - d2h_t0);
+		return rc;
+	}
+
+	int final_norm_and_sample(uint32_t n_tokens,
+				  bool last_token_only,
+				  const GpuSampleSpec *specs,
+				  int32_t *tokens_out) override
+	{
+		if (!specs || !tokens_out)
+			return -EINVAL;
+		int rc = validate_head_args(n_tokens);
+		if (rc != 0)
+			return rc;
+		if (!supports_gpu_sample())
+			return -ENOTSUP;
+
+		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		for (uint32_t i = 0u; i < out_tokens; i++) {
+			if (!gpu_sample_spec_supported(specs[i]))
+				return -ENOTSUP;
+		}
+
+		const bool      is_prefill   = last_token_only && n_tokens > 1u;
+		const PerfPhase phase        = is_prefill ? PerfPhase::Prefill : PerfPhase::Decode;
+		const size_t    logits_bytes = static_cast<size_t>(out_tokens) * cfg_.vocab_size * sizeof(float);
+		const size_t    sample_bytes = static_cast<size_t>(out_tokens) * sizeof(int32_t);
+
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+		rc = ensure_sample_bufs(out_tokens);
+		if (rc != 0)
+			return rc;
+		rc = upload_sample_specs(specs, out_tokens);
+		if (rc != 0)
+			return rc;
+
+		{
+			HipSpanScope lm_span(this, "lm_head", phase, out_tokens, 1u);
+			rc = launch_lm_head(n_tokens, last_token_only);
+			if (rc != 0)
+				return rc;
+		}
+		{
+			HipSpanScope samp_span(this, "gpu_sample", phase, out_tokens, 1u);
+			rc = launch_gpu_sample(out_tokens);
+			if (rc != 0)
+				return rc;
+		}
+
+		const bool wall_d2h = profiler_ != nullptr && !hip_gpu_timing_ok_;
+		if (wall_d2h) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		const uint64_t d2h_t0 = profiler_ ? profiler_->now_ns() : 0u;
+
+		{
+			HipSpanScope d2h_span(this, "d2h_sample", phase, out_tokens, 1u, 0u, 0u, sample_bytes);
+			rc = memcpy_async(tokens_out, sample_out_buf_, sample_bytes, kHipMemcpyDeviceToHost);
+			if (rc != 0)
+				return rc;
+		}
+
+		rc = sync();
+		if (profiler_ && !hip_gpu_timing_ok_ && rc == 0)
+			profiler_->add_stage_ns(phase, PerfStage::Sample, profiler_->now_ns() - d2h_t0);
+		return rc;
+	}
+
+	int run_decode_step_batched(const int32_t *token_ids,
+				    const BatchItem *items,
+				    uint32_t n_items,
+				    const GpuSampleSpec *sample_specs,
+				    int32_t *tokens_out,
+				    float *logits_out) override
+	{
+		if ((tokens_out != nullptr) == (logits_out != nullptr))
+			return -EINVAL;
+		const bool want_sample = (tokens_out != nullptr);
+		if (want_sample && !sample_specs)
+			return -EINVAL;
+		if (n_items == 0u)
+			return 0;
+		if (experts_only_ || !has_embed_ || !has_head_ || !token_embd_.valid() || !lm_head_.valid())
+			return -EINVAL;
+		const bool glm5_head = cfg_.is_glm5();
+		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
+			return -EINVAL;
+		if (cfg_.has_mhc() && !glm5_head && !hc_head_.valid)
+			return -EINVAL;
+		if (states_.size() != layers_.size() || max_slots_ == 0u || max_seq_len_ == 0u)
+			return -EINVAL;
+		if (layer_start_ != 0u || layer_end_ != cfg_.n_layers)
+			return -ENOTSUP;
+		int vrc = validate_batch_items(items, n_items, max_slots_, max_seq_len_, true);
+		if (vrc != 0)
+			return vrc;
+		if (!token_ids)
+			return -EINVAL;
+		for (uint32_t i = 0u; i < n_items; i++) {
+			const int32_t id = token_ids[i];
+			if (id < 0 || static_cast<uint32_t>(id) >= cfg_.vocab_size)
+				return -EINVAL;
+		}
+		if (cfg_.has_ple() || scope_active_for_step(n_items, /*batched=*/true) ||
+		    (n_items == 1u && scope_active_for_step(1u, /*batched=*/false)))
+			return -ENOTSUP;
+		if (want_sample) {
+			if (!supports_gpu_sample())
+				return -ENOTSUP;
+			for (uint32_t i = 0u; i < n_items; i++) {
+				if (!gpu_sample_spec_supported(sample_specs[i]))
+					return -ENOTSUP;
+			}
+		}
+
+		int rc = ensure_scratch(n_items);
+		if (rc != 0)
+			return rc;
+		const size_t logits_bytes = static_cast<size_t>(n_items) * cfg_.vocab_size * sizeof(float);
+		rc = ensure_logits_buf(logits_bytes);
+		if (rc != 0)
+			return rc;
+		if (want_sample) {
+			rc = ensure_sample_bufs(n_items);
+			if (rc != 0)
+				return rc;
+		}
+
+		const bool need_paged = state_coord_.has_paged_kv() && range_has_full_attn(0u, cfg_.n_layers);
+		if (need_paged) {
+			rc = state_coord_.ensure_writable_batch_blocks(items, n_items);
+			if (rc != 0)
+				return rc;
+			rc = sync_block_tables();
+			if (rc != 0)
+				return rc;
+		}
+
+		uint32_t slot_ids[kMaxBatchSlots]{};
+		uint32_t positions[kMaxBatchSlots]{};
+		uint32_t max_seq = 0u;
+		for (uint32_t i = 0u; i < n_items; i++) {
+			slot_ids[i]  = items[i].slot_id;
+			positions[i] = items[i].pos;
+			max_seq      = std::max(max_seq, items[i].pos + 1u);
+		}
+
+		if (token_ids_pending_) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		host_token_ids_.assign(token_ids, token_ids + n_items);
+		rc = memcpy_async(token_ids_buf_, host_token_ids_.data(),
+				  static_cast<size_t>(n_items) * sizeof(int32_t), kHipMemcpyHostToDevice);
+		if (rc != 0)
+			return rc;
+		token_ids_pending_ = true;
+
+		if (n_items == 1u)
+			rc = upload_step_args(items[0].pos, items[0].slot_id);
+		else
+			rc = upload_batch_meta(slot_ids, positions, n_items);
+		if (rc != 0)
+			return rc;
+
+		if (want_sample) {
+			rc = upload_sample_specs(sample_specs, n_items);
+			if (rc != 0)
+				return rc;
+		}
+
+		if (graph_decode_eligible(0u, cfg_.n_layers, n_items)) {
+			const uint32_t n_splits = range_has_full_attn(0u, cfg_.n_layers)
+							  ? attention_split_count(n_items, max_seq)
+							  : 1u;
+			const GraphDecodeStep mode{n_splits};
+			HipGraphKey key{};
+			key.v_start     = 0u;
+			key.v_end       = cfg_.n_layers;
+			key.slot_id     = (n_items == 1u) ? items[0].slot_id : 0u;
+			key.matmul_path = static_cast<uint32_t>(active_matmul_path());
+			key.kv_gen      = graph_gen_;
+			key.shape       = mode.n_splits;
+			key.batch_size  = n_items;
+			key.step_kind   = static_cast<uint32_t>(want_sample ? HipGraphStepKind::FullStepSample
+									    : HipGraphStepKind::FullStepLogits);
+
+			if (stream_dirty_ && graph_cache_.needs_capture(key)) {
+				rc = sync();
+				if (rc != 0)
+					return rc;
+			}
+
+			const bool capturing    = graph_cache_.needs_capture(key);
+			bool       used_graph   = false;
+			uint32_t   record_calls = 0u;
+			HipSpanScope step_span(this,
+					       want_sample ? "decode_step_sample" : "decode_step_logits",
+					       PerfPhase::Decode, n_items, n_items, 0u, cfg_.n_layers);
+			rc = graph_cache_.run_or_capture(
+				key, stream_,
+				[this, n_items, &slot_ids, &positions, &mode, want_sample, &record_calls, capturing]() {
+					hip_capturing_ = capturing && (++record_calls == 1u);
+					return run_decode_step_body(n_items, slot_ids, positions, &mode, want_sample);
+				},
+				&used_graph);
+			hip_capturing_ = false;
+			step_span.end();
+			stream_dirty_ = true;
+			if (profiler_ && rc == 0) {
+				profiler_->add_hip_step(/*graph_replay=*/used_graph && !capturing,
+							/*graph_capture=*/used_graph && capturing);
+			}
+		} else {
+			HipSpanScope step_span(this,
+					       want_sample ? "decode_step_sample" : "decode_step_logits",
+					       PerfPhase::Decode, n_items, n_items, 0u, cfg_.n_layers);
+			if (profiler_)
+				profiler_->add_hip_step(/*graph_replay=*/false, /*graph_capture=*/false);
+			rc = run_decode_step_body(n_items, slot_ids, positions, nullptr, want_sample);
+			step_span.end();
+		}
+		if (rc != 0)
+			return rc;
+
+		last_hidden_tokens_ = n_items;
+		if (h_nextn_buf_)
+			h_nextn_tokens_ = n_items;
+
+		const size_t d2h_bytes = want_sample ? (static_cast<size_t>(n_items) * sizeof(int32_t)) : logits_bytes;
+		const bool   wall_d2h  = profiler_ != nullptr && !hip_gpu_timing_ok_;
+		if (wall_d2h) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		const uint64_t d2h_t0 = profiler_ ? profiler_->now_ns() : 0u;
+
+		{
+			HipSpanScope d2h_span(this,
+					      want_sample ? "d2h_sample" : "d2h_logits",
+					      PerfPhase::Decode, n_items, n_items, 0u, 0u, d2h_bytes);
+			rc = memcpy_async(want_sample ? static_cast<void *>(tokens_out)
+						      : static_cast<void *>(logits_out),
+					  want_sample ? sample_out_buf_ : logits_buf_,
+					  d2h_bytes, kHipMemcpyDeviceToHost);
+			if (rc != 0)
+				return rc;
+		}
+
+		rc = sync();
+		if (profiler_ && !hip_gpu_timing_ok_ && rc == 0) {
+			profiler_->add_stage_ns(PerfPhase::Decode,
+						want_sample ? PerfStage::Sample : PerfStage::D2hLogits,
+						profiler_->now_ns() - d2h_t0);
+		}
 		return rc;
 	}
 
@@ -2680,6 +2889,7 @@ public:
 		block_table_pending_ = false;
 		step_args_pending_   = false;
 		steer_pending_       = false;
+		sample_specs_pending_ = false;
 		if (profiler_) {
 			profiler_->add_hip_sync(profiler_->now_ns() - wait_t0);
 			drain_hip_spans();
@@ -2976,6 +3186,23 @@ private:
 			}
 		}
 		return true;
+	}
+
+	/*
+	 * Optional Ring 1 on-device token sampling kernels: non-fatal if absent from an older HSACO.
+	 */
+	void resolve_sample_kernels()
+	{
+		hipFunction_t f1 = nullptr;
+		hipFunction_t f2 = nullptr;
+		if (hip_->hipModuleGetFunction(&f1, module_, "gpu_sample_pass1") == kHipSuccess && f1 &&
+		    hip_->hipModuleGetFunction(&f2, module_, "gpu_sample_pass2") == kHipSuccess && f2) {
+			fn_gpu_sample_pass1_ = f1;
+			fn_gpu_sample_pass2_ = f2;
+		} else {
+			fn_gpu_sample_pass1_ = nullptr;
+			fn_gpu_sample_pass2_ = nullptr;
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -3329,12 +3556,15 @@ private:
 	 */
 	bool graph_decode_eligible(uint32_t layer_start, uint32_t layer_end, uint32_t n_tokens) const
 	{
-		if (!graph_enabled() || n_tokens != 1u || !state_coord_.has_paged_kv() || rec_history_enabled_ ||
+		if (!graph_enabled() || n_tokens == 0u || n_tokens > kMaxBatchSlots ||
+		    !state_coord_.has_paged_kv() || rec_history_enabled_ ||
 		    cfg_.uses_mla() || (profiler_ && profiler_->profile_ops()))
 			return false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const HipLayerWeights &lw = layers_[l - layer_start_];
 			if (lw.has_qsa || lw.has_ple)
+				return false;
+			if (lw.is_moe && (n_tokens >= kMoeGroupMinTokens || cfg_.swiglu_limit > 0.0f))
 				return false;
 		}
 		return true;
@@ -4384,6 +4614,9 @@ private:
 		wire_f16_cap_  = 0u;
 		scope_res_cap_ = 0u;
 		scope_steer_cap_ = 0u;
+		free_sample_bufs();
+		host_sample_specs_.clear();
+		sample_specs_pending_ = false;
 		host_token_ids_.clear();
 		host_ple_emb_.clear();
 		host_moe_ids_.clear();
@@ -4758,14 +4991,215 @@ private:
 		int rc = sync();
 		if (rc != 0)
 			return rc;
-
-		free_dev(logits_buf_);
+		if (logits_buf_ != nullptr) {
+			invalidate_graphs();
+			free_dev(logits_buf_);
+		}
 		logits_cap_ = 0u;
 		logits_buf_ = alloc_dev(needed_bytes);
 		if (!logits_buf_)
 			return -ENOMEM;
 		logits_cap_ = needed_bytes;
 		return 0;
+	}
+
+	void free_sample_bufs()
+	{
+		free_dev(sample_blk_max_buf_);
+		free_dev(sample_blk_sum_buf_);
+		free_dev(sample_blk_vals_buf_);
+		free_dev(sample_blk_ids_buf_);
+		free_dev(sample_specs_buf_);
+		free_dev(sample_out_buf_);
+		sample_cap_tokens_    = 0u;
+		sample_specs_pending_ = false;
+	}
+
+	int ensure_sample_bufs(uint32_t out_tokens)
+	{
+		if (out_tokens == 0u)
+			return -EINVAL;
+		if (out_tokens <= sample_cap_tokens_ &&
+		    sample_blk_max_buf_ && sample_blk_sum_buf_ &&
+		    sample_blk_vals_buf_ && sample_blk_ids_buf_ &&
+		    sample_specs_buf_ && sample_out_buf_)
+			return 0;
+
+		int rc = sync();
+		if (rc != 0)
+			return rc;
+		if (sample_blk_max_buf_ != nullptr)
+			invalidate_graphs();
+		free_sample_bufs();
+		const uint32_t cap = std::max<uint32_t>(kMaxBatchSlots, out_tokens);
+		sample_blk_max_buf_  = alloc_dev(static_cast<size_t>(cap) * 64u * sizeof(float));
+		sample_blk_sum_buf_  = alloc_dev(static_cast<size_t>(cap) * 64u * sizeof(float));
+		sample_blk_vals_buf_ = alloc_dev(static_cast<size_t>(cap) * 64u * kGpuSampleMaxTopK * sizeof(float));
+		sample_blk_ids_buf_  = alloc_dev(static_cast<size_t>(cap) * 64u * kGpuSampleMaxTopK * sizeof(uint32_t));
+		sample_specs_buf_    = alloc_dev(static_cast<size_t>(cap) * sizeof(GpuSampleSpec));
+		sample_out_buf_      = alloc_dev(static_cast<size_t>(cap) * sizeof(int32_t));
+		if (!sample_blk_max_buf_ || !sample_blk_sum_buf_ ||
+		    !sample_blk_vals_buf_ || !sample_blk_ids_buf_ ||
+		    !sample_specs_buf_ || !sample_out_buf_) {
+			free_sample_bufs();
+			return -ENOMEM;
+		}
+		sample_cap_tokens_ = cap;
+		return 0;
+	}
+
+	int upload_sample_specs(const GpuSampleSpec *specs, uint32_t out_tokens)
+	{
+		if (out_tokens == 0u)
+			return 0;
+		if (!specs || !sample_specs_buf_)
+			return -EINVAL;
+		if (sample_specs_pending_) {
+			int rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		host_sample_specs_.assign(specs, specs + out_tokens);
+		const size_t bytes = static_cast<size_t>(out_tokens) * sizeof(GpuSampleSpec);
+		int rc = memcpy_async(sample_specs_buf_, host_sample_specs_.data(),
+				      bytes, kHipMemcpyHostToDevice);
+		if (rc == 0)
+			sample_specs_pending_ = true;
+		return rc;
+	}
+
+	int validate_head_args(uint32_t n_tokens) const
+	{
+		if (!has_head_ || n_tokens == 0u || !lm_head_.valid())
+			return -EINVAL;
+		const bool glm5_head = cfg_.is_glm5();
+		if ((!cfg_.has_mhc() || glm5_head) && !output_norm_w_)
+			return -EINVAL;
+		if (cfg_.has_mhc() && !glm5_head && !hc_head_.valid)
+			return -EINVAL;
+		if (scratch_tokens_ < n_tokens || !hidden_buf_)
+			return -EINVAL;
+		return 0;
+	}
+
+	int launch_lm_head(uint32_t n_tokens, bool last_token_only)
+	{
+		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
+		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		const bool     glm5_head  = cfg_.is_glm5();
+		void          *lm_in      = x_norm_buf_;
+		int            rc         = 0;
+
+		if (glm5_head) {
+			/*
+			 * GLM-5.3 head: the mean of the hc streams, RMS-normalized. With an MTP block the normalized rows of every token
+			 * stay in h_nextn_buf_ ([n_tokens][d_model]): the first draft's h is the trunk's head-normed hidden.
+			 */
+			const uint32_t rows = h_nextn_buf_ ? n_tokens : out_tokens;
+			const uint32_t row0 = h_nextn_buf_ ? 0u : first_t;
+			void *src = ptr_add_bytes(hidden_buf_,
+						  static_cast<size_t>(row0) * cfg_.residual_dim() * sizeof(float));
+			rc = launch_mhc_mean_collapse(src, x_norm_buf_, rows);
+			if (rc != 0)
+				return rc;
+			rc = launch_rmsnorm(x_norm_buf_, 0u, output_norm_w_,
+					    h_nextn_buf_ ? h_nextn_buf_ : x_norm_buf_,
+					    rows, cfg_.d_model, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			if (h_nextn_buf_) {
+				h_nextn_tokens_ = n_tokens;
+				lm_in = ptr_add_bytes(h_nextn_buf_,
+						      static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+			}
+		} else if (cfg_.has_mhc()) {
+			/* Save pre-output_hc 4-stream residual for MTP */
+			if (h_nextn_buf_) {
+				const size_t h_bytes = static_cast<size_t>(n_tokens) *
+						       cfg_.residual_dim() * sizeof(float);
+				rc = memcpy_async(h_nextn_buf_, hidden_buf_, h_bytes,
+						  kHipMemcpyDeviceToDevice);
+				if (rc != 0)
+					return rc;
+				h_nextn_tokens_ = n_tokens;
+			}
+			rc = run_mhc_pre_mix(hidden_buf_, first_t * cfg_.residual_dim(),
+					     hc_head_, out_tokens, x_norm_buf_, nullptr);
+			if (rc != 0)
+				return rc;
+		} else if (h_nextn_buf_) {
+			rc = launch_rmsnorm(hidden_buf_, 0u, output_norm_w_, h_nextn_buf_,
+					    n_tokens, cfg_.d_model, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+			h_nextn_tokens_ = n_tokens;
+			lm_in = ptr_add_bytes(h_nextn_buf_,
+					      static_cast<size_t>(first_t) * cfg_.d_model * sizeof(float));
+		} else {
+			rc = launch_rmsnorm(hidden_buf_, first_t * cfg_.d_model,
+					    output_norm_w_, x_norm_buf_,
+					    out_tokens, cfg_.d_model, cfg_.rms_eps);
+			if (rc != 0)
+				return rc;
+		}
+
+		return launch_matmul(lm_in, out_tokens, lm_head_, nullptr, logits_buf_);
+	}
+
+	int launch_gpu_sample(uint32_t out_tokens) const
+	{
+		if (out_tokens == 0u || !fn_gpu_sample_pass1_ || !fn_gpu_sample_pass2_)
+			return -ENOTSUP;
+		if (!logits_buf_ || !sample_specs_buf_ || !sample_blk_max_buf_ ||
+		    !sample_blk_sum_buf_ || !sample_blk_vals_buf_ || !sample_blk_ids_buf_ ||
+		    !sample_out_buf_)
+			return -EINVAL;
+		int rc = launch(fn_gpu_sample_pass1_, 64u, out_tokens, 256u, 0u,
+				logits_buf_, sample_specs_buf_, sample_blk_max_buf_, sample_blk_sum_buf_,
+				sample_blk_vals_buf_, sample_blk_ids_buf_, cfg_.vocab_size, out_tokens);
+		if (rc != 0)
+			return rc;
+		return launch(fn_gpu_sample_pass2_, 1u, out_tokens, 64u, 0u,
+			      sample_specs_buf_, sample_blk_max_buf_, sample_blk_sum_buf_,
+			      sample_blk_vals_buf_, sample_blk_ids_buf_, sample_out_buf_,
+			      cfg_.vocab_size, out_tokens);
+	}
+
+	int run_decode_step_body(uint32_t n_items,
+				 const uint32_t *slot_ids,
+				 const uint32_t *positions,
+				 const GraphDecodeStep *ind,
+				 bool want_sample)
+	{
+		void *emb_dst = cfg_.has_mhc() ? x_norm_buf_ : hidden_buf_;
+		int rc = launch_embed(emb_dst, n_items, /*single_tok_id=*/-1);
+		if (rc != 0)
+			return rc;
+		if (cfg_.has_mhc()) {
+			rc = launch_mhc_broadcast(x_norm_buf_, hidden_buf_, n_items);
+			if (rc != 0)
+				return rc;
+		}
+		h_nextn_tokens_ = 0u;
+		if (n_items == 1u) {
+			rc = run_layer_loop(0u, cfg_.n_layers, positions[0], 1u, slot_ids[0], ind);
+		} else {
+			for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
+				const size_t idx = l - layer_start_;
+				rc = run_full_layer_impl(layers_[idx], states_[idx], 0u, n_items, 0u,
+							 slot_ids, positions, false, ind, nullptr);
+				if (rc != 0)
+					return rc;
+			}
+		}
+		if (rc != 0)
+			return rc;
+		rc = launch_lm_head(n_items, /*last_token_only=*/false);
+		if (rc != 0)
+			return rc;
+		if (want_sample)
+			rc = launch_gpu_sample(n_items);
+		return rc;
 	}
 
 	int ensure_wire_f16_buf(size_t needed_bytes)
@@ -5789,11 +6223,16 @@ private:
 			}
 		}
 
-		/* A graph step uses the split count it was keyed with; the indirect kernels read slot and KV rows from DecodeStepArgs. */
+		/*
+		 * A graph step uses the split count it was keyed with; single-item indirect kernels read slot
+		 * and KV rows from DecodeStepArgs, while batched graph steps keep is_batched = true so the
+		 * batched kernels read batch_slots_buf_ and batch_positions_buf_ on-device.
+		 */
+		const bool     use_ind  = (ind != nullptr) && !is_batched;
 		const uint32_t n_splits = ind ? ind->n_splits : attention_split_count(n_items, max_seq);
 
 		if (n_splits <= 1u) {
-			if (ind)
+			if (use_ind)
 				return launch(fn_gqa_paged_ind_, nh, n_items, 128u, sh,
 					      q_in, k_pool, v_pool, block_table_buf_,
 					      gate_p, out_buf, d_step_args_,
@@ -5808,18 +6247,18 @@ private:
 				      has_gate, batched_u, attn_scale);
 		}
 
-		int rc = ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u, sh,
-					q_in, k_pool, v_pool, block_table_buf_,
-					splitk_o_buf_, splitk_ml_buf_, d_step_args_,
-					n_items, nh, nkvh, hd,
-					max_blks, kv_tk, kv_tv, k_rb, v_rb,
-					n_splits, attn_scale)
-			     : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
-					q_in, k_pool, v_pool, block_table_buf_,
-					splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
-					n_items, nh, nkvh, hd, slot_id, pos_base,
-					max_blks, kv_tk, kv_tv, k_rb, v_rb,
-					batched_u, n_splits, attn_scale);
+		int rc = use_ind ? launch3d(fn_gqa_paged_splitk_ind_, nh, n_items, n_splits, 128u, sh,
+					    q_in, k_pool, v_pool, block_table_buf_,
+					    splitk_o_buf_, splitk_ml_buf_, d_step_args_,
+					    n_items, nh, nkvh, hd,
+					    max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					    n_splits, attn_scale)
+				 : launch3d(fn_gqa_paged_splitk_, nh, n_items, n_splits, 128u, sh,
+					    q_in, k_pool, v_pool, block_table_buf_,
+					    splitk_o_buf_, splitk_ml_buf_, slots_p, pos_p,
+					    n_items, nh, nkvh, hd, slot_id, pos_base,
+					    max_blks, kv_tk, kv_tv, k_rb, v_rb,
+					    batched_u, n_splits, attn_scale);
 		if (rc != 0)
 			return rc;
 		return launch(fn_gqa_splitk_reduce_, nh, n_items, 128u, 0u,
@@ -5994,7 +6433,8 @@ private:
 				       HipLayerState &st,
 				       const uint32_t *slot_ids,
 				       const uint32_t *positions,
-				       uint32_t n_items) const
+				       uint32_t n_items,
+				       const GraphDecodeStep *ind = nullptr) const
 	{
 		const uint32_t nh   = cfg_.n_heads;
 		const uint32_t nkvh = cfg_.n_kv_heads;
@@ -6151,7 +6591,7 @@ private:
 			rc = launch_gqa_paged_or_splitk(q_active, st.k_pool, st.v_pool,
 							gate_buf_, attn_out_buf_,
 							n_items, 0u, 0u, max_seq,
-							lw.has_output_gate, /*is_batched=*/true);
+							lw.has_output_gate, /*is_batched=*/true, ind);
 			if (rc != 0)
 				return rc;
 		}
@@ -7032,7 +7472,7 @@ private:
 
 		/* GQA full attention splits itself into QKV projection / core / output projection; every other kind is one core span. */
 		if (lw.kind == LayerKind::FullAttention && !lw.has_dsa && !lw.is_mla) {
-			rc = batch_slots ? run_full_attention_batched(lw, st, batch_slots, batch_positions, n_tokens)
+			rc = batch_slots ? run_full_attention_batched(lw, st, batch_slots, batch_positions, n_tokens, ind)
 					 : run_full_attention(lw, st, pos, n_tokens, slot_id, is_mtp, ind);
 		} else {
 			HipSpanScope core(this, PerfOpBucket::AttnCore, ph, n_tokens);
@@ -8312,6 +8752,8 @@ private:
 	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
 	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
+	hipFunction_t fn_gpu_sample_pass1_         = nullptr;
+	hipFunction_t fn_gpu_sample_pass2_         = nullptr;
 
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;
@@ -8468,6 +8910,15 @@ private:
 	void *mtp_eh_buf_          = nullptr;
 	void *mtp_hidden_buf_      = nullptr;
 	void *logits_buf_          = nullptr;
+	void    *sample_blk_max_buf_  = nullptr;
+	void    *sample_blk_sum_buf_  = nullptr;
+	void    *sample_blk_vals_buf_ = nullptr;
+	void    *sample_blk_ids_buf_  = nullptr;
+	void    *sample_specs_buf_    = nullptr;
+	void    *sample_out_buf_      = nullptr;
+	uint32_t sample_cap_tokens_   = 0u;
+	std::vector<GpuSampleSpec> host_sample_specs_;
+	mutable bool sample_specs_pending_ = false;
 	void *wire_f16_buf_        = nullptr;
 	void *scope_res_buf_       = nullptr;
 	void *scope_steer_buf_     = nullptr;
