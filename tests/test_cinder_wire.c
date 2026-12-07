@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -1829,6 +1830,116 @@ static void test_power_wire_contracts(void)
 	CHECK(t.sensor_valid_mask == ((1u << 7) | (1u << 8)), "sensor valid bits");
 }
 
+static void test_listen_unix_hardening(void)
+{
+	char dir_tmpl[] = "/tmp/cinder_wire_sock_XXXXXX";
+	char *dir = mkdtemp(dir_tmpl);
+	CHECK(dir != NULL, "mkdtemp failed: %s", strerror(errno));
+
+	char sock_path[104];
+	char reg_path[104];
+	char sym_path[104];
+	snprintf(sock_path, sizeof(sock_path), "%s/c.sock", dir);
+	snprintf(reg_path, sizeof(reg_path), "%s/regular", dir);
+	snprintf(sym_path, sizeof(sym_path), "%s/link", dir);
+
+	mode_t orig_umask = umask(0002);
+	int lfd = cinder_wire_listen_unix(sock_path, 16);
+	mode_t after_umask = umask(orig_umask);
+	CHECK(lfd >= 0, "cinder_wire_listen_unix failed: %s", strerror(errno));
+	CHECK(after_umask == 0002, "umask not restored on success (got %04o)", (unsigned)after_umask);
+	CHECK((fcntl(lfd, F_GETFD) & FD_CLOEXEC) != 0, "listen fd must have FD_CLOEXEC");
+
+	struct stat st;
+	CHECK(lstat(sock_path, &st) == 0 && S_ISSOCK(st.st_mode), "bound path is not a socket");
+	CHECK((st.st_mode & 0777) == 0600, "socket mode expected 0600, got %04o", (unsigned)(st.st_mode & 0777));
+
+	/* Verify a client can connect and be accepted. */
+	int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	CHECK(cfd >= 0, "client socket failed");
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+	CHECK(connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) == 0, "connect failed: %s", strerror(errno));
+	int afd = accept(lfd, NULL, NULL);
+	CHECK(afd >= 0, "accept failed: %s", strerror(errno));
+	close(afd);
+	close(cfd);
+	close(lfd);
+
+	/* Re-binding over a stale Unix socket succeeds. */
+	lfd = cinder_wire_listen_unix(sock_path, 16);
+	CHECK(lfd >= 0, "stale socket rebind failed: %s", strerror(errno));
+	close(lfd);
+	unlink(sock_path);
+
+	/* Existing regular file and symlink must NOT be unlinked. */
+	int rfd = open(reg_path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+	CHECK(rfd >= 0, "create regular file failed");
+	close(rfd);
+	CHECK(symlink(reg_path, sym_path) == 0, "create symlink failed");
+
+	orig_umask = umask(0002);
+	errno = 0;
+	int bad1 = cinder_wire_listen_unix(reg_path, 16);
+	int err1 = errno;
+	after_umask = umask(orig_umask);
+	CHECK(bad1 < 0 && err1 == EEXIST, "expected EEXIST on regular file (got rc=%d errno=%d)", bad1, err1);
+	CHECK(after_umask == 0002, "umask not restored on regular-file failure");
+	CHECK(lstat(reg_path, &st) == 0 && S_ISREG(st.st_mode), "regular file must remain intact");
+
+	errno = 0;
+	int bad2 = cinder_wire_listen_unix(sym_path, 16);
+	int err2 = errno;
+	CHECK(bad2 < 0 && err2 == EEXIST, "expected EEXIST on symlink (got rc=%d errno=%d)", bad2, err2);
+	CHECK(lstat(sym_path, &st) == 0 && S_ISLNK(st.st_mode), "symlink must remain intact");
+
+	/* Symlink pointing to an existing Unix socket must fail with EEXIST without unlinking either. */
+	lfd = cinder_wire_listen_unix(sock_path, 16);
+	CHECK(lfd >= 0, "create target socket failed: %s", strerror(errno));
+	char sock_sym[104];
+	snprintf(sock_sym, sizeof(sock_sym), "%s/sock_link", dir);
+	CHECK(symlink(sock_path, sock_sym) == 0, "create symlink-to-socket failed");
+	errno = 0;
+	int bad_sym_sock = cinder_wire_listen_unix(sock_sym, 16);
+	int err_sym_sock = errno;
+	CHECK(bad_sym_sock < 0 && err_sym_sock == EEXIST,
+	      "expected EEXIST on symlink-to-socket (got rc=%d errno=%d)", bad_sym_sock, err_sym_sock);
+	CHECK(lstat(sock_sym, &st) == 0 && S_ISLNK(st.st_mode), "symlink-to-socket must remain intact");
+	CHECK(lstat(sock_path, &st) == 0 && S_ISSOCK(st.st_mode), "target socket must remain intact");
+	close(lfd);
+	unlink(sock_sym);
+	unlink(sock_path);
+
+	/* bind() failure path (ENOENT) must restore caller umask and preserve errno. */
+	char missing_path[104];
+	snprintf(missing_path, sizeof(missing_path), "%s/no_such_dir/c.sock", dir);
+	orig_umask = umask(0002);
+	errno = 0;
+	int bad_bind = cinder_wire_listen_unix(missing_path, 16);
+	int err_bind = errno;
+	after_umask = umask(orig_umask);
+	CHECK(bad_bind < 0 && err_bind == ENOENT,
+	      "expected ENOENT on missing parent dir (got rc=%d errno=%d)", bad_bind, err_bind);
+	CHECK(after_umask == 0002, "umask not restored on bind() failure (got %04o)", (unsigned)after_umask);
+
+	/* Invalid path inputs (NULL, empty, overlong) return -1 with EINVAL. */
+	errno = 0;
+	CHECK(cinder_wire_listen_unix(NULL, 16) < 0 && errno == EINVAL, "NULL path must return EINVAL");
+	errno = 0;
+	CHECK(cinder_wire_listen_unix("", 16) < 0 && errno == EINVAL, "empty path must return EINVAL");
+	char overlong[256];
+	memset(overlong, 'a', sizeof(overlong) - 1);
+	overlong[sizeof(overlong) - 1] = '\0';
+	errno = 0;
+	CHECK(cinder_wire_listen_unix(overlong, 16) < 0 && errno == EINVAL, "overlong path must return EINVAL");
+
+	unlink(sym_path);
+	unlink(reg_path);
+	rmdir(dir);
+}
+
 int main(void)
 {
 	test_errno_and_strerror();
@@ -1843,9 +1954,10 @@ int main(void)
 	test_split_header_and_helpers();
 	test_concurrent_close_and_map_stress();
 	test_power_wire_contracts();
+	test_listen_unix_hardening();
 
 	if (g_failures == 0) {
-		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (12/12 suites)\n");
+		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (13/13 suites)\n");
 		return 0;
 	}
 	fprintf(stderr, "CINDER WIRE v2 TESTS FAILED (%d failures)\n", g_failures);

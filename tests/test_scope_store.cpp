@@ -22,6 +22,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -579,6 +580,166 @@ void test_delete_trace_and_checkpoint_artifacts()
 	CHECK(fs::exists(target_file), "symlink target outside store must NOT be deleted");
 }
 
+void test_default_dir_and_tmp_hardening()
+{
+	/* Verify UID-scoped fallback when CINDER_SCOPE_DIR and HOME are unset. */
+	struct EnvGuard {
+		const char *name;
+		bool        had = false;
+		std::string old;
+		explicit EnvGuard(const char *n) : name(n)
+		{
+			if (const char *v = std::getenv(n)) {
+				had = true;
+				old = v;
+			}
+		}
+		~EnvGuard()
+		{
+			if (had)
+				::setenv(name, old.c_str(), 1);
+			else
+				::unsetenv(name);
+		}
+	};
+	{
+		EnvGuard g_scope("CINDER_SCOPE_DIR");
+		EnvGuard g_home("HOME");
+		::unsetenv("CINDER_SCOPE_DIR");
+		::unsetenv("HOME");
+		const std::string expected =
+			"/tmp/cinder-scope-" + std::to_string(static_cast<unsigned long>(::geteuid()));
+		CHECK(default_scope_dir() == expected, "UID-scoped fallback mismatch: " + default_scope_dir());
+	}
+
+	/* Direct shared temp roots (including unnormalized / dot-segment spellings) must be rejected. */
+	{
+		ScopeStore store;
+		std::string err;
+		for (const char *bad_root : {"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
+					     "//tmp", "//private/tmp", "/private//tmp", "/tmp/.",
+					     "/private/tmp/.", "/tmp/foo/..", "/var/../tmp"}) {
+			CHECK(store.open(bad_root, &err) == -EACCES,
+			      std::string("opening shared temp root '") + bad_root + "' must fail with -EACCES");
+		}
+	}
+
+	/* Under /tmp, ScopeStore::open creates with 0700 and tightens overly broad permissions. */
+	const fs::path tmp_root = fs::path("/tmp") / ("cinder-scope-test-" + std::to_string(::getpid()));
+	struct Cleanup {
+		fs::path p;
+		~Cleanup()
+		{
+			std::error_code ec;
+			fs::remove_all(p, ec);
+		}
+	} cleanup{tmp_root};
+	{
+		std::error_code ec;
+		fs::remove_all(tmp_root, ec);
+	}
+
+	{
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open(tmp_root.string(), &err) == 0, "open in /tmp failed: " + err);
+		struct stat st{};
+		CHECK(::lstat(tmp_root.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "new /tmp scope dir must have 0700 permissions");
+		CHECK(::lstat((tmp_root / "traces").c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "new /tmp traces dir must have 0700 permissions");
+		store.close();
+
+		CHECK(::chmod(tmp_root.c_str(), 0755) == 0, "chmod 0755 failed");
+		CHECK(store.open(tmp_root.string(), &err) == 0, "reopen after chmod failed: " + err);
+		CHECK(::lstat(tmp_root.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "reopen in /tmp must tighten mode back to 0700");
+		store.close();
+	}
+
+	/* Unnormalized paths resolving into /tmp must still receive 0700 hardening. */
+	{
+		const std::string sub = "cinder-scope-norm-" + std::to_string(::getpid());
+		const fs::path norm_real = fs::path("/tmp") / sub;
+		Cleanup norm_cleanup{norm_real};
+		std::error_code ec;
+		fs::remove_all(norm_real, ec);
+
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open("//tmp/" + sub, &err) == 0, "open //tmp/<sub> failed: " + err);
+		struct stat st{};
+		CHECK(::lstat(norm_real.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "//tmp/<sub> must have 0700 permissions");
+		store.close();
+
+		CHECK(::chmod(norm_real.c_str(), 0755) == 0, "chmod 0755 failed");
+		CHECK(store.open("/var/../tmp/" + sub, &err) == 0, "open /var/../tmp/<sub> failed: " + err);
+		CHECK(::lstat(norm_real.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "/var/../tmp/<sub> must tighten back to 0700");
+		store.close();
+
+		CHECK(::chmod(norm_real.c_str(), 0755) == 0, "chmod 0755 failed");
+		CHECK(store.open("/private//tmp/" + sub, &err) == 0, "open /private//tmp/<sub> failed: " + err);
+		CHECK(::lstat(norm_real.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "/private//tmp/<sub> must tighten back to 0700");
+		store.close();
+	}
+
+	/* Symlink root (with and without trailing slash), nested symlink in /tmp, and symlink db must be rejected. */
+	{
+		ScopedTempDir target("cinder_scope_sym_target");
+		const fs::path sym_root = fs::path("/tmp") / ("cinder-scope-sym-" + std::to_string(::getpid()));
+		Cleanup sym_cleanup{sym_root};
+		std::error_code ec;
+		fs::remove_all(sym_root, ec);
+		fs::create_symlink(target.path(), sym_root);
+
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open(sym_root.string(), &err) == -EACCES, "symlink root_dir must be rejected");
+		CHECK(store.open(sym_root.string() + "/", &err) == -EACCES,
+		      "symlink root_dir with trailing slash must be rejected");
+		CHECK(store.open((sym_root / "nested").string(), &err) == -EACCES,
+		      "nested path through symlink in /tmp must be rejected");
+	}
+	{
+		ScopedTempDir base("cinder_scope_sym_child");
+		ScopedTempDir outside("cinder_scope_sym_out");
+		fs::create_symlink(outside.path(), base.path() / "traces");
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open(base.path().string(), &err) == -EACCES, "symlink traces dir must be rejected");
+	}
+	{
+		ScopedTempDir base("cinder_scope_sym_db");
+		ScopedTempDir outside("cinder_scope_sym_db_out");
+		const fs::path ext_db = outside.path() / "ext.sqlite3";
+		{
+			std::ofstream ofs(ext_db);
+			ofs << "";
+		}
+		fs::create_symlink(ext_db, base.path() / "scope.sqlite3");
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open(base.path().string(), &err) == -EACCES, "symlink scope.sqlite3 must be rejected");
+	}
+	for (const char *sidecar : {"scope.sqlite3-wal", "scope.sqlite3-shm"}) {
+		ScopedTempDir base("cinder_scope_sym_sidecar");
+		ScopedTempDir outside("cinder_scope_sym_sidecar_out");
+		const fs::path ext_file = outside.path() / "ext.bin";
+		{
+			std::ofstream ofs(ext_file);
+			ofs << "";
+		}
+		fs::create_symlink(ext_file, base.path() / sidecar);
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open(base.path().string(), &err) == -EACCES,
+		      std::string("symlink ") + sidecar + " must be rejected");
+	}
+}
+
 } /* namespace */
 
 int main()
@@ -588,6 +749,7 @@ int main()
 	test_metalscope_readonly_import();
 	test_store_hardening_regressions();
 	test_delete_trace_and_checkpoint_artifacts();
+	test_default_dir_and_tmp_hardening();
 	if (g_fails != 0) {
 		std::fprintf(stderr, "test_scope_store: %d failure(s)\n", g_fails);
 		return 1;
