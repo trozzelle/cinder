@@ -608,6 +608,9 @@ $(ASAN_DIR)/test_engine_scope_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_scope_m
 $(ASAN_DIR)/test_engine_scope_steer_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_scope_steer_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_scope_steer_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+$(ASAN_DIR)/test_engine_perf_metal: $(ASAN_OBJ_DIR)/test_mm_test_engine_perf_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
+	@mkdir -p $(ASAN_DIR)
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_mm_test_engine_perf_metal.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 $(ASAN_DIR)/test_cinder_cli: $(ASAN_OBJ_DIR)/test_cpp_test_cinder_cli.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_daemon_check.o $(ASAN_OBJ_DIR)/cli_cinder_doctor.o $(ASAN_OBJ_DIR)/cli_cinder_hipcc.o $(ASAN_OBJ_DIR)/engine_json.o $(ASAN_OBJ_DIR)/src_cinder_wire.o
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $^ -lpthread -o $@
@@ -690,7 +693,8 @@ ASAN_METAL_TEST_BINS := \
 	$(ASAN_DIR)/test_engine_mla_metal \
 	$(ASAN_DIR)/test_engine_glm5_metal \
 	$(ASAN_DIR)/test_engine_scope_metal \
-	$(ASAN_DIR)/test_engine_scope_steer_metal
+	$(ASAN_DIR)/test_engine_scope_steer_metal \
+	$(ASAN_DIR)/test_engine_perf_metal
 
 ASAN_TEST_BINS := $(ASAN_CPU_TEST_BINS) $(ASAN_METAL_TEST_BINS)
 
@@ -748,6 +752,7 @@ test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_glm5_metal
 	./$(ASAN_DIR)/test_engine_scope_metal
 	./$(ASAN_DIR)/test_engine_scope_steer_metal
+	./$(ASAN_DIR)/test_engine_perf_metal
 
 libmlg-drm: $(MLG_DRM_OBJ_DIR)/libmlg_drm.dylib
 libdrm-mlg: $(LIBDRM_MLG)/lib/libdrm_mlg.dylib
