@@ -9,7 +9,7 @@ Apple Silicon Macs support Thunderbolt 5 (`80 Gb/s`) but do not include a native
 On top of `cinderd`, Cinder provides:
 
 - **Unified Native CLI & Relocatable Packaging (`cinder`, `./install.sh`):** Zero-dependency C++20 entrypoint (`serve`, `chat`, `infer`, `scope`, `pull`, `models`, `daemon`, `gpu`, `status`, `power`, `doctor`, `service`, `logs`, `runtime`, `exec`, `hipcc`, `version`) with executable-relative prefix resolution (`~/.local/cinder`), automatic prerequisite installation, and relocatable release archives (`make dist`).
-- **Persistent GPU Daemon & Telemetry (`cinderd`, `cinder-stat`):** Single-GPU ownership with per-client crash isolation, zero-copy `MAP_SHARED` DART slab transport, zero-leak client teardown, live GPU sensors/memory/DART telemetry, `launchd` background services, and optional Negent Dockr telemetry integration.
+- **Persistent GPU Daemon & Telemetry (`cinderd`, `cinder-stat`):** Single-GPU ownership with per-client crash isolation, zero-copy `MAP_SHARED` DART slab transport, zero-leak client teardown, live GPU sensors/memory/DART telemetry, `launchd` background services, and optional telemetry publishing for [Negent Dockr](tools/cinder_dock_agent.py) (an optional third-party hardware desk dock).
 - **Zero-Copy Metal ↔ R9700 Fabric (`libcinder_metal.dylib`):** Wraps `16 KiB`-aligned Cinder DART `MAP_SHARED` slabs as `MTLBuffer`s (`newBufferWithBytesNoCopy:`) alongside an N-slot cross-GPU FIFO handoff ring (`cinder_metal_ring`) with ARM64 coherence barriers for low-latency Apple Silicon Metal 4 ↔ AMD R9700 data exchange.
 - **Heterogeneous Dual-GPU Inference Engine (`cinder-infer` & `cinder-serve`):** Self-contained C++20/ObjC++ LLM runtime with symmetric CPU, Metal 4 MSL, and AMD `gfx1201` HIP 7 backends:
   - **Architectures:** `llama`, `qwen2`, `qwen3`, `qwen35` (hybrid Gated DeltaNet + Full Attention), `qwen35moe` (MoE + embedded MTP), `qwen4exp` (mHC + QSA + PLE + MoE + standalone/embedded MTP), `inkling2_loop` (Inkling 2 Mini looped transformer with depth attention residuals, cross-pass message controllers, short convolutions, relative-bias + sink attention, and softcapped SiTU MoE), `deepseek2` (DeepSeek-family Multi-head Latent Attention: DeepSeek-V2/V3/R1, GLM-4.7-Flash, and Kimi-K2 with a compressed K-only latent KV cache, absorbed decode, `noaux_tc` / group-limited MoE, YaRN RoPE, and embedded or standalone native MTP), and `glm5_next` (GLM-5.3-Flash: generalized 4-stream mHC, `3:1` Kimi Delta Attention with chunked WY prefill + DeepSeek Sparse Attention over absorbed NoPE/RoPE MLA, 288-expert clamped-SwiGLU `noaux_tc` MoE, and embedded or standalone native MTP).
@@ -25,15 +25,50 @@ On top of `cinderd`, Cinder provides:
 
 ## Requirements
 
-- **Host:** Apple Silicon Mac with Thunderbolt 5, **macOS 15.0+** with **SIP enabled**, Xcode Command Line Tools, and Homebrew (`${HOMEBREW_PREFIX:-/opt/homebrew}/bin`).
+- **Apple Silicon Metal-only mode (no eGPU required):** Any Apple Silicon Mac running **macOS 15.0+** with **SIP enabled** can run `cinder infer`, `cinder serve`, `cinder chat`, and `cinder scope` in `--mode single-metal` or `--mode single-cpu` without an AMD eGPU or `TinyGPU.app` (install with `./install.sh --no-hip --no-deps`, a prebuilt release tarball, or Homebrew).
+- **Host (source builds):** Xcode Command Line Tools (`clang`, `make`) and Homebrew (`${HOMEBREW_PREFIX:-/opt/homebrew}/bin`).
 - **Metal toolchain (optional):** Command Line Tools alone cannot compile Metal shaders, so Cinder falls back to compiling its compiled-in MSL source at runtime. A full Xcode install plus its MetalToolchain component (`xcodebuild -downloadComponent MetalToolchain`) lets `make` precompile `metal_ops.metallib`; `metal4_ops.metallib` (Metal 4 MPP matmul) additionally needs a toolchain that supports `-std=metal4.0`, an `Apple10`-class GPU, and macOS 26+ at runtime.
-- **eGPU:** AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`, 32 GB GDDR6) in a Thunderbolt 5 eGPU enclosure.
-- **PCIe Transport:** Unmodified Apple-signed `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) installed in `/Applications/TinyGPU.app` (override with `CINDER_TINYGPU_APP`) and approved in System Settings.
-- **Optional toolchains:** Homebrew `llvm@22`, `lld@22`, `cmake`, and `ninja` (for HIP 7 / `loom-serve` builds); `meson`, `pkg-config`, `glslang`, `shaderc`, `vulkan-headers`, and `vulkan-loader` (for Mesa RADV / `llama.cpp` Vulkan builds).
+- **AMD eGPU (optional, for R9700 HIP 7 / Vulkan / HSA / dual-GPU modes):** AMD Radeon AI PRO R9700 (`1002:7551` / `gfx1201`, 32 GB GDDR6) in a Thunderbolt 5 eGPU enclosure.
+- **PCIe Transport (optional, required for eGPU modes):** Unmodified Apple-signed `TinyGPU.app` (`org.tinygrad.tinygpu.driver2`) installed in `/Applications/TinyGPU.app` (override with `CINDER_TINYGPU_APP`) and approved in System Settings.
+- **Optional toolchains (source builds):** Homebrew `llvm@22`, `lld@22`, `cmake`, and `ninja` (for HIP 7 / `loom-serve` builds); `meson`, `pkg-config`, `glslang`, `shaderc`, `vulkan-headers`, and `vulkan-loader` (for Mesa RADV / `llama.cpp` Vulkan builds).
 
-See [docs/HARDWARE.md](docs/HARDWARE.md) for Thunderbolt 5 constraints, dock notes, and troubleshooting.
+See [docs/HARDWARE.md](docs/HARDWARE.md) for Thunderbolt 5 constraints, dock notes, OverDrive safety, and troubleshooting.
 
 ## Installation
+
+### Option A — Prebuilt GitHub Release Archive (macOS `arm64`, macOS 15.0+)
+
+Download the release tarball and `SHA256SUMS` from [GitHub Releases](https://github.com/trozzelle/cinder/releases) with `curl`, verify the checksum, and extract into a relocatable prefix:
+
+```sh
+VERSION="0.1.0"
+curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/cinder-${VERSION}-macos-arm64.tar.gz"
+curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v${VERSION}/SHA256SUMS"
+shasum -a 256 -c SHA256SUMS --ignore-missing
+
+mkdir -p ~/.local/cinder ~/.local/bin
+tar -xzf "cinder-${VERSION}-macos-arm64.tar.gz" --strip-components=1 -C ~/.local/cinder
+ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
+```
+
+> **macOS Gatekeeper / Quarantine note:** Release archives are ad-hoc signed rather than notarized with a Developer ID certificate. Downloading via `curl` or Homebrew does not attach a `com.apple.quarantine` attribute. If you download the tarball in a web browser, macOS Gatekeeper may block the extracted binaries until you clear the quarantine attribute on the extracted directory:
+>
+> ```sh
+> xattr -dr com.apple.quarantine ~/.local/cinder
+> ```
+>
+> For R9700 eGPU modes, install the unmodified Apple-signed `TinyGPU.app` (verified via SHA-256 + Apple codesign by `./install.sh`) and run `cinder runtime install hip` from a source checkout if you also want the HIP 7 runtime.
+
+### Option B — Homebrew
+
+Each GitHub Release attaches a rendered `cinder.rb` Homebrew formula (and stable releases can also be published to a tap when configured):
+
+```sh
+curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v0.1.0/cinder.rb"
+brew install --formula ./cinder.rb
+```
+
+### Option C — Build & Install from Source (`./install.sh`)
 
 Install Cinder into a relocatable prefix (`~/.local/cinder` by default, symlinked at `~/.local/bin/cinder`) with one command:
 
@@ -41,19 +76,19 @@ Install Cinder into a relocatable prefix (`~/.local/cinder` by default, symlinke
 ./install.sh
 ```
 
-`./install.sh` automatically checks and installs missing prerequisites (Xcode Command Line Tools, Homebrew, required build formulas, and unmodified Apple-signed `TinyGPU.app` verified via `codesign --verify --deep --strict` + `TeamIdentifier=9YG3G8543N`), builds Cinder Core + Metal 4 + HIP 7 (`gfx1201` HSACO), stages a relocatable prefix, and validates Mach-O load paths with `otool -L`.
+`./install.sh` automatically checks and installs missing prerequisites (Xcode Command Line Tools, Homebrew, required build formulas, and unmodified Apple-signed `TinyGPU.app` verified via pinned SHA-256 + `codesign --verify --deep --strict` + `TeamIdentifier=9YG3G8543N`), builds Cinder Core + Metal 4 + HIP 7 (`gfx1201` HSACO), stages a relocatable prefix, and validates Mach-O load paths with `otool -L`.
 
 Common installer options:
 
 ```sh
 ./install.sh --dry-run                       # Preview prerequisites and planned build/staging steps
 ./install.sh --no-hip                        # Core + Metal 4 / CPU only (skip ROCm HIP 7 runtime)
+./install.sh --no-hip --no-deps              # Metal-only build without installing TinyGPU.app or extra formulas
 ./install.sh --extra radv,llama-vulkan,hsa   # Also build and stage optional compatibility runtimes
 ./install.sh --prefix /opt/cinder            # Custom relocatable installation prefix (or set CINDER_HOME)
 ```
 
 Optional GPU runtimes (`hip`, `hsa`, `radv`, `llama-vulkan`, `loom-serve`, `dock-agent`) can also be listed, installed, or removed after installation with `cinder runtime list|install|remove`.
-
 ## Quick Start
 
 ### 1. Check Environment & Start `cinderd`
@@ -228,6 +263,7 @@ cinder power reset [target]                # Restore VBIOS defaults (optionally 
 
 Settings are saved automatically to `~/.config/cinder/power.json` (override with `$CINDER_POWER_CONFIG`) and reapplied when `cinderd` starts. Startup precedence is `--power-limit` > `power.json` > VBIOS defaults. `cinder daemon`, `cinderd`, and `cinder service install` accept `--power-limit <WATTS>` and `--no-overdrive` (skip OverDrive fan/acoustic control).
 
+> **Hardware & OverDrive Safety Disclaimer:** Cinder drives an AMD eGPU directly from macOS userspace via `amdgpu` and enables SMU OverDrive fan/acoustic control by default (disable with `--no-overdrive`). Adjusting power caps (especially raising limits with `--allow-over-default`), disabling zero-RPM, or applying aggressive custom fan curves can increase heat, noise, power draw across your eGPU PSU/enclosure, or cause thermal throttling and instability. Monitor GPU temperatures and power via `cinder status` when changing limits, verify your enclosure's power supply rating before exceeding VBIOS defaults, and never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk). You use userspace GPU control and OverDrive features at your own risk.
 ### 7. Optional Compatibility Runtimes & `cinder exec`
 
 ```sh
@@ -284,12 +320,15 @@ make dist           # Produce relocatable macOS arm64 release tarball + SHA256SU
 
 ## Documentation & Contributor Guides
 
-- [docs/HARDWARE.md](docs/HARDWARE.md) — Apple Silicon Thunderbolt 5 constraints, R9700 profile, dock troubleshooting, and `TinyGPU.app` transport ABI.
+- [docs/HARDWARE.md](docs/HARDWARE.md) — Apple Silicon Thunderbolt 5 constraints, R9700 profile, OverDrive safety, dock troubleshooting, and `TinyGPU.app` transport ABI.
 - [docs/DESIGN.md](docs/DESIGN.md) — System architecture (`cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, and the dual-GPU inference engine).
 - [docs/DESIGN_AMDF.md](docs/DESIGN_AMDF.md) — Native macOS `libamdf`, `loom-serve`, and `libhrx` HIP 7 integration reference.
 - [docs/SCOPE.md](docs/SCOPE.md) — Cinder Scope mechanistic interpretability, `/scope/api/*` HTTP/SSE reference, `cinder scope` CLI, offline fitting/calibration jobs, and storage/security invariants.
 - [docs/adr/0001-uniform-slab-bundle-wire-v2.md](docs/adr/0001-uniform-slab-bundle-wire-v2.md) — Cinder Wire v2 uniform Slab Bundle framing contract.
 - [docs/adr/0002-weight-format-encapsulation-contract.md](docs/adr/0002-weight-format-encapsulation-contract.md) — Binding weight-format encapsulation contract and contributor checklist (`make check-format-seams`).
+- [SECURITY.md](SECURITY.md) — Vulnerability reporting policy and security hardening boundaries (`cinderd`, `cinder-serve`, Cinder Scope, `TinyGPU.app`).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contributor setup, verification gates, and pull request workflow.
+- [CHANGELOG.md](CHANGELOG.md) — Release history.
 - [CONTEXT.md](CONTEXT.md) — Canonical project terminology, component boundaries, and non-negotiable invariants.
 - [AGENTS.md](AGENTS.md) — Contributor engineering standards, verification discipline, and PR review workflow.
 
@@ -302,5 +341,21 @@ make dist           # Produce relocatable macOS arm64 release tarball + SHA256SU
 - `packaging/` — Release distribution templates (`packaging/homebrew/cinder.rb.in`).
 - `.github/workflows/` — macOS `arm64` CI (`ci.yml`) and tagged release / Homebrew formula workflow (`release.yml`).
 - `patches/` — Pinned macOS arm64 patchset for `ROCm/hrx-system`.
-- `tools/` — `cinder_dock_agent.py` telemetry publisher for Negent Console v1.
+- `tools/` — `cinder_dock_agent.py` optional telemetry publisher for Negent Console v1 (third-party desk dock companion).
 - `tests/` — Offline C/C++/ObjC++ unit, CLI, GPU scheduler, installer/relocation, grammar/tool-calling, Inkling 2, DeepSeek MLA, GLM-5.3-Flash, parity, KV-pool, batching, server, mock-HIP, and Python tests.
+
+## License
+
+Cinder's original source code is licensed under the [MIT License](LICENSE).
+
+Prebuilt release distributions and certain built components (`cinderd`, AMD GPU firmware, `ROCm/hrx-system`, ROCm Device Libs, and optional Mesa/llama.cpp runtimes) incorporate upstream open-source and redistributable components governed by their respective licenses (`GPL-2.0-only`, `Apache-2.0 WITH LLVM-exception`, `NCSA`, `MIT`, and `LICENSE.amdgpu`). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and the verbatim notices under [`LICENSES/`](LICENSES/) for full details.
+
+## Acknowledgments
+
+Cinder builds on and integrates with several open-source projects:
+
+- [lemonade-sdk/mac_linuxgpu](https://github.com/lemonade-sdk/mac_linuxgpu) — userspace Linux `amdgpu`/`amdkfd` + DRM/TTM + HSA host runtime for macOS.
+- [tinygrad/TinyGPU.app](https://github.com/tinygrad/tinygpu_releases) — unmodified Apple-signed PCIDriverKit PCIe/BAR/DMA transport.
+- [ROCm/hrx-system](https://github.com/ROCm/hrx-system) & ROCm Device Libs — `libamdf`, `libhrx` HIP 7 runtime, and AMDGPU device bitcode.
+- Upstream Linux kernel `amdgpu`/`amdkfd` drivers, Mesa RADV, and `llama.cpp`.
+- Optional companion integrations: **Negent Dockr / Negent Console v1** (external Thunderbolt 5 desk dock telemetry display) and **omp-metalscope** (external mechanistic interpretability UI consuming Cinder Scope's `/scope/api/*` API).
