@@ -12,6 +12,7 @@
 #ifndef CINDER_ENGINE_PERF_PROFILER_H
 #define CINDER_ENGINE_PERF_PROFILER_H
 
+#include <atomic>
 #include "json.h"
 
 #include <array>
@@ -199,7 +200,8 @@ public:
 			    double decode_ms,
 			    double ttft_ms,
 			    uint32_t prompt_tokens,
-			    uint32_t generated_tokens);
+			    uint32_t generated_tokens,
+			    int32_t decode_tokens_override = -1);
 
 	JsonValue   to_json() const;
 	std::string format_terminal_summary() const;
@@ -207,13 +209,10 @@ public:
 	int         write_trace_json(const std::string &path, std::string *err = nullptr) const;
 
 	static const char *op_bucket_name(PerfOpBucket b);
-
 private:
-	using SteadyClock = std::chrono::steady_clock;
-
 	bool                     profile_ops_ = false;
 	size_t                   max_events_  = kDefaultPerfMaxEvents;
-	SteadyClock::time_point  t0_;
+	std::atomic<int64_t>     t0_ns_{0};
 
 	mutable std::mutex       mu_;
 	bool                     cf_epoch_set_   = false;
@@ -221,12 +220,12 @@ private:
 	uint64_t                 cf_epoch_ns_    = 0u;
 
 	PerfRunMetadata          meta_{};
-	double                   prefill_ms_        = 0.0;
-	double                   decode_ms_         = 0.0;
-	double                   ttft_ms_           = 0.0;
-	uint32_t                 prompt_tokens_     = 0u;
-	uint32_t                 generated_tokens_  = 0u;
-
+	double                   prefill_ms_             = 0.0;
+	double                   decode_ms_              = 0.0;
+	double                   ttft_ms_                = 0.0;
+	uint32_t                 prompt_tokens_          = 0u;
+	uint32_t                 generated_tokens_       = 0u;
+	int32_t                  decode_tokens_override_ = -1;
 	std::array<std::array<uint64_t, static_cast<size_t>(PerfStage::Count)>, 2u>    stage_ns_{};
 	std::array<std::array<uint64_t, static_cast<size_t>(PerfOpBucket::Count)>, 2u> op_bucket_ns_{};
 

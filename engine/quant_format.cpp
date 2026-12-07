@@ -1853,9 +1853,14 @@ std::string describe_tensor_format(const TensorView &tv)
 		return "fp4:nvfp4";
 	}
 	case WeightFormat::Exl3: {
-		const uint32_t halves = tv.bundle.bits; /* stored as half-bits or integer bits */
-		if (halves > 0u)
-			return "exl3:" + std::to_string(halves) + "b";
+		const uint32_t halves = tv.bundle.format_meta[0];
+		if (halves > 0u) {
+			if ((halves & 1u) != 0u)
+				return "exl3:" + std::to_string(halves / 2u) + ".5b";
+			return "exl3:" + std::to_string(halves / 2u) + "b";
+		}
+		if (tv.bundle.bits > 0u)
+			return "exl3:" + std::to_string(tv.bundle.bits) + "b";
 		return "exl3";
 	}
 	case WeightFormat::Unknown:

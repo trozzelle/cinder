@@ -110,10 +110,22 @@ def test_invalid_schema_rejected() -> None:
         assert "unsupported schema_version" in res.stderr
 
 
+def test_disjoint_suites_fail_gate() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        b = Path(td) / "before.json"
+        a = Path(td) / "after.json"
+        b.write_text(json.dumps({"schema_version": 1, "suite": "s", "cases": [{"name": "c1", **make_run("single-metal", "d", 100.0, 10.0, 1.0)}]}), encoding="utf-8")
+        a.write_text(json.dumps({"schema_version": 1, "suite": "s", "cases": [{"name": "c2", **make_run("single-metal", "d", 100.0, 10.0, 1.0)}]}), encoding="utf-8")
+        res = run_diff(str(b), str(a), "--fail-regression-pct", "5.0")
+        assert res.returncode == 1
+        assert "no matching cases" in res.stdout
+
+
 def main() -> int:
     test_single_run_improvement_and_stage_driver()
     test_suite_matching_and_regression_gate()
     test_invalid_schema_rejected()
+    test_disjoint_suites_fail_gate()
     print("[PASS] test_diff_perf_report")
     return 0
 

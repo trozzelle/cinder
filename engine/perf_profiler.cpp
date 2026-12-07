@@ -11,6 +11,9 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#ifdef __APPLE__
+#include <time.h>
+#endif
 #include <cstring>
 
 namespace cinder {
@@ -21,6 +24,22 @@ double ns_to_ms(uint64_t ns)
 {
 	return static_cast<double>(ns) * 1e-6;
 }
+int64_t steady_now_ns()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		       std::chrono::steady_clock::now().time_since_epoch())
+		.count();
+}
+
+double uptime_now_sec()
+{
+#ifdef __APPLE__
+	return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9;
+#else
+	return static_cast<double>(steady_now_ns()) * 1e-9;
+#endif
+}
+
 
 double ns_to_us(uint64_t ns)
 {
@@ -123,7 +142,10 @@ const char *PerfProfiler::op_bucket_name(PerfOpBucket b)
 PerfProfiler::PerfProfiler(bool profile_ops, size_t max_events)
 	: profile_ops_(profile_ops),
 	  max_events_(max_events),
-	  t0_(SteadyClock::now())
+	  t0_ns_(steady_now_ns()),
+	  cf_epoch_set_(true),
+	  cf_epoch_sec_(uptime_now_sec()),
+	  cf_epoch_ns_(0u)
 {
 	if (max_events_ > 0u)
 		events_.reserve(std::min<size_t>(max_events_, 4096u));
@@ -132,17 +154,17 @@ PerfProfiler::PerfProfiler(bool profile_ops, size_t max_events)
 void PerfProfiler::reset()
 {
 	std::lock_guard<std::mutex> lk(mu_);
-	t0_           = SteadyClock::now();
-	cf_epoch_set_ = false;
-	cf_epoch_sec_ = 0.0;
+	t0_ns_.store(steady_now_ns(), std::memory_order_release);
+	cf_epoch_set_ = true;
+	cf_epoch_sec_ = uptime_now_sec();
 	cf_epoch_ns_  = 0u;
 
-	prefill_ms_       = 0.0;
-	decode_ms_        = 0.0;
-	ttft_ms_          = 0.0;
-	prompt_tokens_    = 0u;
-	generated_tokens_ = 0u;
-
+	prefill_ms_             = 0.0;
+	decode_ms_              = 0.0;
+	ttft_ms_                = 0.0;
+	prompt_tokens_          = 0u;
+	generated_tokens_       = 0u;
+	decode_tokens_override_ = -1;
 	for (auto &row : stage_ns_)
 		row.fill(0u);
 	for (auto &row : op_bucket_ns_)
@@ -176,21 +198,17 @@ void PerfProfiler::reset()
 
 uint64_t PerfProfiler::now_ns() const
 {
-	const auto now = SteadyClock::now();
-	if (now <= t0_)
-		return 0u;
-	return static_cast<uint64_t>(
-		std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0_).count());
+	const int64_t now = steady_now_ns();
+	const int64_t t0  = t0_ns_.load(std::memory_order_acquire);
+	return (now > t0) ? static_cast<uint64_t>(now - t0) : 0u;
 }
 
 void PerfProfiler::set_cf_epoch(double cf_media_time_sec)
 {
 	std::lock_guard<std::mutex> lk(mu_);
-	if (!cf_epoch_set_) {
-		cf_epoch_set_ = true;
-		cf_epoch_sec_ = cf_media_time_sec;
-		cf_epoch_ns_  = now_ns();
-	}
+	cf_epoch_set_ = true;
+	cf_epoch_sec_ = cf_media_time_sec;
+	cf_epoch_ns_  = now_ns();
 }
 
 uint64_t PerfProfiler::cf_time_to_ns(double cf_sec) const
@@ -411,14 +429,16 @@ void PerfProfiler::set_throughput(double prefill_ms,
 				  double decode_ms,
 				  double ttft_ms,
 				  uint32_t prompt_tokens,
-				  uint32_t generated_tokens)
+				  uint32_t generated_tokens,
+				  int32_t decode_tokens_override)
 {
 	std::lock_guard<std::mutex> lk(mu_);
-	prefill_ms_       = prefill_ms;
-	decode_ms_        = decode_ms;
-	ttft_ms_          = ttft_ms;
-	prompt_tokens_    = prompt_tokens;
-	generated_tokens_ = generated_tokens;
+	prefill_ms_             = prefill_ms;
+	decode_ms_              = decode_ms;
+	ttft_ms_                = ttft_ms;
+	prompt_tokens_          = prompt_tokens;
+	generated_tokens_       = generated_tokens;
+	decode_tokens_override_ = decode_tokens_override;
 }
 
 JsonValue PerfProfiler::to_json() const
@@ -446,13 +466,14 @@ JsonValue PerfProfiler::to_json() const
 
 	const double prefill_tok_s =
 		(prefill_ms_ > 0.0) ? (static_cast<double>(prompt_tokens_) * 1e3 / prefill_ms_) : 0.0;
+	const uint32_t eff_dec_toks =
+		(decode_tokens_override_ >= 0)
+			? static_cast<uint32_t>(decode_tokens_override_)
+			: ((generated_tokens_ > 1u) ? (generated_tokens_ - 1u) : 0u);
 	const double decode_tok_s =
-		(decode_ms_ > 0.0 && generated_tokens_ > 1u)
-			? (static_cast<double>(generated_tokens_ - 1u) * 1e3 / decode_ms_)
-			: ((decode_ms_ > 0.0 && generated_tokens_ == 1u)
-				   ? (1e3 / decode_ms_)
-				   : 0.0);
-
+		(decode_ms_ > 0.0 && eff_dec_toks > 0u)
+			? (static_cast<double>(eff_dec_toks) * 1e3 / decode_ms_)
+			: 0.0;
 	JsonValue tp = JsonValue::make_object();
 	tp["prefill_ms"]         = prefill_ms_;
 	tp["decode_ms"]          = decode_ms_;
@@ -545,21 +566,28 @@ std::string PerfProfiler::format_terminal_summary() const
 
 	const double prefill_tok_s =
 		(prefill_ms_ > 0.0) ? (static_cast<double>(prompt_tokens_) * 1e3 / prefill_ms_) : 0.0;
+	const uint32_t eff_dec_toks =
+		(decode_tokens_override_ >= 0)
+			? static_cast<uint32_t>(decode_tokens_override_)
+			: ((generated_tokens_ > 1u) ? (generated_tokens_ - 1u) : 0u);
 	const double decode_tok_s =
-		(decode_ms_ > 0.0 && generated_tokens_ > 1u)
-			? (static_cast<double>(generated_tokens_ - 1u) * 1e3 / decode_ms_)
-			: ((decode_ms_ > 0.0 && generated_tokens_ == 1u) ? (1e3 / decode_ms_) : 0.0);
+		(decode_ms_ > 0.0 && eff_dec_toks > 0u)
+			? (static_cast<double>(eff_dec_toks) * 1e3 / decode_ms_)
+			: 0.0;
 	const double p50 = percentile_ns(decode_step_ns_, 0.50) * 1e-6;
 	const double p95 = percentile_ns(decode_step_ns_, 0.95) * 1e-6;
 	const double p99 = percentile_ns(decode_step_ns_, 0.99) * 1e-6;
 
+	out += "\n[cinder-profile] mode=";
+	out += meta_.mode.empty() ? "unknown" : meta_.mode;
+	out += " model=";
+	out += meta_.model.empty() ? "unknown" : meta_.model;
+	out += " format=";
+	out += meta_.format.empty() ? "unknown" : meta_.format;
 	std::snprintf(buf, sizeof(buf),
-		      "\n[cinder-profile] mode=%s model=%s format=%s batch=%u prompt=%u gen=%u\n"
+		      " batch=%u prompt=%u gen=%u\n"
 		      "  throughput: prefill=%.2f tok/s (%.2f ms)  decode=%.2f tok/s (%.2f ms)  "
 		      "ttft=%.2f ms  step_ms(p50=%.2f p95=%.2f p99=%.2f)\n",
-		      meta_.mode.empty() ? "unknown" : meta_.mode.c_str(),
-		      meta_.model.empty() ? "unknown" : meta_.model.c_str(),
-		      meta_.format.empty() ? "unknown" : meta_.format.c_str(),
 		      meta_.batch_size,
 		      prompt_tokens_,
 		      generated_tokens_,
@@ -567,7 +595,6 @@ std::string PerfProfiler::format_terminal_summary() const
 		      decode_tok_s, decode_ms_,
 		      ttft_ms_, p50, p95, p99);
 	out += buf;
-
 	auto append_stage_block = [&](const char *title, PerfPhase phase, double denom_ms, size_t n_steps) {
 		const size_t pi = static_cast<size_t>(phase);
 		uint64_t sum_ns = 0u;
@@ -750,7 +777,6 @@ int PerfProfiler::write_trace_json(const std::string &path, std::string *err) co
 
 	std::string esc_name;
 	std::string esc_cat;
-	char line[512];
 
 	for (const PerfEvent &ev : snapshot) {
 		if (!ok)
@@ -764,24 +790,22 @@ int PerfProfiler::write_trace_json(const std::string &path, std::string *err) co
 		const double ts_us = ns_to_us(ev.ts_ns);
 
 		if (ev.kind == PerfEventKind::Counter) {
-			std::snprintf(line, sizeof(line),
-				      ",\n{\"ph\":\"C\",\"pid\":1,\"tid\":%u,\"ts\":%.3f,"
-				      "\"name\":%s,\"args\":{\"value\":%llu}}",
-				      tid, ts_us, esc_name.c_str(),
-				      static_cast<unsigned long long>(ev.bytes));
+			ok = (std::fprintf(fp,
+					   ",\n{\"ph\":\"C\",\"pid\":1,\"tid\":%u,\"ts\":%.3f,"
+					   "\"name\":%s,\"args\":{\"value\":%llu}}",
+					   tid, ts_us, esc_name.c_str(),
+					   static_cast<unsigned long long>(ev.bytes)) > 0);
 		} else {
 			const double dur_us = ns_to_us(ev.dur_ns);
-			std::snprintf(line, sizeof(line),
-				      ",\n{\"ph\":\"X\",\"pid\":1,\"tid\":%u,\"ts\":%.3f,\"dur\":%.3f,"
-				      "\"cat\":%s,\"name\":%s,\"args\":{\"tokens\":%u,\"batch\":%u,"
-				      "\"aux0\":%u,\"aux1\":%u,\"bytes\":%llu}}",
-				      tid, ts_us, dur_us, esc_cat.c_str(), esc_name.c_str(),
-				      ev.n_tokens, ev.batch_size, ev.aux0, ev.aux1,
-				      static_cast<unsigned long long>(ev.bytes));
+			ok = (std::fprintf(fp,
+					   ",\n{\"ph\":\"X\",\"pid\":1,\"tid\":%u,\"ts\":%.3f,\"dur\":%.3f,"
+					   "\"cat\":%s,\"name\":%s,\"args\":{\"tokens\":%u,\"batch\":%u,"
+					   "\"aux0\":%u,\"aux1\":%u,\"bytes\":%llu}}",
+					   tid, ts_us, dur_us, esc_cat.c_str(), esc_name.c_str(),
+					   ev.n_tokens, ev.batch_size, ev.aux0, ev.aux1,
+					   static_cast<unsigned long long>(ev.bytes)) > 0);
 		}
-		ok = write_str(line);
 	}
-
 	ok = ok && write_str("\n]}\n");
 	const int close_rc = std::fclose(fp);
 	if (!ok || close_rc != 0) {

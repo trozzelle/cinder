@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 
-def load_cases(path: Path) -> dict[str, dict[str, Any]]:
+def load_cases(path: Path) -> tuple[dict[str, dict[str, Any]], bool]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -37,12 +37,11 @@ def load_cases(path: Path) -> dict[str, dict[str, Any]]:
                 raise ValueError(f"'{path}': cases[{idx}] must be an object")
             name = str(item.get("name") or f"case_{idx}")
             out[name] = item
-        return out
+        return out, True
 
     run = raw.get("run") or {}
     default_name = f"{run.get('mode', 'unknown')}:{run.get('model', path.stem)}"
-    return {default_name: raw}
-
+    return {default_name: raw}, False
 
 def pct_delta(before: float, after: float) -> float | None:
     if before == 0.0:
@@ -91,10 +90,10 @@ def compare_reports(
     after_path: Path,
     fail_regression_pct: float | None = None,
 ) -> tuple[dict[str, Any], list[str], int]:
-    before_cases = load_cases(before_path)
-    after_cases = load_cases(after_path)
+    before_cases, b_is_suite = load_cases(before_path)
+    after_cases, a_is_suite = load_cases(after_path)
 
-    if len(before_cases) == 1 and len(after_cases) == 1:
+    if not b_is_suite and not a_is_suite and len(before_cases) == 1 and len(after_cases) == 1:
         b_key = next(iter(before_cases))
         a_key = next(iter(after_cases))
         matched_names = [(b_key, a_key, a_key)]
@@ -171,6 +170,8 @@ def compare_reports(
             }
         )
 
+    if not matched_names:
+        regressions.append("no matching cases between before and after reports")
     if unmatched_before:
         lines.append(f"Warning: cases only in before: {', '.join(unmatched_before)}")
     if unmatched_after:
