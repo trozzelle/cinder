@@ -8068,6 +8068,7 @@ void test_hip_profiler_timing_degrades(const std::string &mock_lib_path,
 		CHECK(h->find("d2h_bytes")->as_int() > 0);
 		/* The D2H stage degrades to host wall time instead of reading 0. */
 		CHECK(json_number(j, "stages_decode", "d2h_logits_ms") > 0.0);
+		CHECK(json_number(j, "stages_prefill", "d2h_logits_ms") > 0.0);
 
 		/* With timing off a step records no span events: only the sync before and the sync after the timed logits copy. */
 		CHECK(fx.decode(*hip, 0u, 6u) == 0);

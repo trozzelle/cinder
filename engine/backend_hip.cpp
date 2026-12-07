@@ -815,6 +815,7 @@ public:
 		pending_spans_.clear();
 		open_spans_         = 0u;
 		timing_pool_cursor_ = 0u; /* every slot is free again once the stream has drained */
+		last_lane_end_ns_   = 0u;
 		if (!p)
 			return;
 		hip_gpu_timing_ok_ = hip_ && hip_->hipEventElapsedTime != nullptr && hip_->hipEventCreateWithFlags != nullptr &&
@@ -1618,7 +1619,7 @@ public:
 			if (rc != 0)
 				return rc;
 		}
-		const uint64_t d2h_t0 = wall_d2h ? profiler_->now_ns() : 0u;
+		const uint64_t d2h_t0 = profiler_ ? profiler_->now_ns() : 0u;
 
 		{
 			HipSpanScope d2h_span(this, "d2h_logits", phase, out_tokens, 1u, 0u, 0u, logits_bytes);
@@ -1628,7 +1629,7 @@ public:
 		}
 
 		rc = sync();
-		if (wall_d2h && rc == 0)
+		if (profiler_ && !hip_gpu_timing_ok_ && rc == 0)
 			profiler_->add_stage_ns(phase, PerfStage::D2hLogits, profiler_->now_ns() - d2h_t0);
 		return rc;
 	}
@@ -3108,29 +3109,33 @@ private:
 			 */
 			uint64_t cursor = (t_sync_ns > sum_top_ns) ? std::max(earliest_submit_ns, t_sync_ns - sum_top_ns)
 								    : earliest_submit_ns;
+			cursor = std::max(cursor, last_lane_end_ns_);
 			size_t   op_first = 0u;
 			for (size_t i = 0; i < pending_spans_.size(); ++i) {
 				const PendingHipSpan &s = pending_spans_[i];
 				if (s.op_bucket >= 0)
 					continue;
-				uint64_t op_ts = cursor;
-				for (size_t j = op_first; j < i; ++j) {
-					const PendingHipSpan &o = pending_spans_[j];
-					profiler_->record_span(PerfLane::GpuHip, "op", o.name, op_ts, o.dur_ns, o.n_tokens,
-							       o.batch_size, o.aux0, o.aux1, o.bytes);
-					profiler_->add_op_bucket_ns(o.phase, static_cast<PerfOpBucket>(o.op_bucket), o.dur_ns);
-					op_ts += o.dur_ns;
-				}
-				op_first = i + 1u;
 				profiler_->record_span(PerfLane::GpuHip, "hip", s.name, cursor, s.dur_ns, s.n_tokens,
 						       s.batch_size, s.aux0, s.aux1, s.bytes);
 				profiler_->add_hip_gpu_active_ns(s.dur_ns);
 				if (std::strcmp(s.name, "d2h_logits") == 0)
 					profiler_->add_stage_ns(s.phase, PerfStage::D2hLogits, s.dur_ns);
-				cursor += s.dur_ns;
+				const uint64_t stage_end = cursor + s.dur_ns;
+				uint64_t op_ts = cursor;
+				for (size_t j = op_first; j < i; ++j) {
+					const PendingHipSpan &o = pending_spans_[j];
+					const uint64_t clamped_ts  = std::min(op_ts, stage_end);
+					const uint64_t clamped_dur = std::min(o.dur_ns, stage_end - clamped_ts);
+					profiler_->record_span(PerfLane::GpuHip, "op", o.name, clamped_ts, clamped_dur,
+							       o.n_tokens, o.batch_size, o.aux0, o.aux1, o.bytes);
+					profiler_->add_op_bucket_ns(o.phase, static_cast<PerfOpBucket>(o.op_bucket), o.dur_ns);
+					op_ts = clamped_ts + clamped_dur;
+				}
+				op_first = i + 1u;
+				cursor = stage_end;
 			}
-			/* Op buckets whose parent stage is still open (a sync inside it) wait for its own window. */
-			uint64_t op_ts = earliest_submit_ns;
+			/* Op buckets whose parent stage is still open (a sync inside it) follow monotonically. */
+			uint64_t op_ts = std::max(cursor, last_lane_end_ns_);
 			for (size_t j = op_first; j < pending_spans_.size(); ++j) {
 				const PendingHipSpan &o = pending_spans_[j];
 				profiler_->record_span(PerfLane::GpuHip, "op", o.name, op_ts, o.dur_ns, o.n_tokens,
@@ -3138,6 +3143,7 @@ private:
 				profiler_->add_op_bucket_ns(o.phase, static_cast<PerfOpBucket>(o.op_bucket), o.dur_ns);
 				op_ts += o.dur_ns;
 			}
+			last_lane_end_ns_ = std::max(cursor, op_ts);
 		}
 		pending_spans_.clear();
 		/* A span still open holds events recorded before this drain: keep the pool intact until it closes. */
@@ -8249,6 +8255,7 @@ private:
 	mutable size_t                        timing_pool_cursor_  = 0u;
 	mutable uint32_t                      open_spans_          = 0u;
 	mutable std::vector<PendingHipSpan>   pending_spans_;
+	mutable uint64_t                      last_lane_end_ns_    = 0u;
 
 	/* Resolved HSACO kernel functions (format-specific quant kernels live in quant_registry_) */
 	HipQuantRegistry quant_registry_;
