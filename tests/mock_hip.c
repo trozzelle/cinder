@@ -143,6 +143,7 @@ void mock_hip_reset_state(void)
 	g_st.fail_memcpy_after = -1;
 	g_st.fail_launch_after = -1;
 	g_st.fail_event_sync_after = -1;
+	g_st.mock_event_elapsed_ms = 0.25f;
 }
 
 const char *mock_hip_function_name(int idx)
@@ -506,6 +507,8 @@ hipError_t hipStreamDestroy(hipStream_t stream)
 hipError_t hipEventCreateWithFlags(hipEvent_t *ev, unsigned int flags)
 {
 	g_st.last_event_flags = flags;
+	if (flags == 0u)
+		g_st.timed_event_create_count++;
 	if (!ev)
 		return 1;
 	*ev = (hipEvent_t)(uintptr_t)0x4000u;
@@ -521,9 +524,21 @@ hipError_t hipEventDestroy(hipEvent_t ev)
 hipError_t hipEventRecord(hipEvent_t ev, hipStream_t stream)
 {
 	(void)ev; (void)stream;
-	if (g_capture)
+	if (g_capture) {
 		g_st.illegal_capture_ops++;
+		g_st.event_record_inside_capture_count++;
+	}
 	g_st.event_record_count++;
+	return 0;
+}
+
+hipError_t hipEventElapsedTime(float *ms, hipEvent_t start, hipEvent_t stop)
+{
+	(void)start; (void)stop;
+	g_st.event_elapsed_calls++;
+	if (g_st.fail_event_elapsed || !ms)
+		return 1;
+	*ms = g_st.mock_event_elapsed_ms;
 	return 0;
 }
 

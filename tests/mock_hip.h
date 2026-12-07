@@ -165,6 +165,19 @@ struct mock_hip_state {
 	 */
 	unsigned long long total_vram_bytes;
 	int                device_name_empty;
+
+	/*
+	 * Appended after device_name_empty: hipEventElapsedTime emulation. A successful call writes
+	 * mock_event_elapsed_ms (reset default 0.25) and bumps event_elapsed_calls; fail_event_elapsed nonzero
+	 * makes it return an error. timed_event_create_count counts hipEventCreateWithFlags calls with
+	 * flags == 0 (timing-enabled events); event_record_inside_capture_count counts hipEventRecord calls
+	 * issued while a stream capture was open.
+	 */
+	float mock_event_elapsed_ms;
+	int   fail_event_elapsed;
+	int   event_elapsed_calls;
+	int   timed_event_create_count;
+	int   event_record_inside_capture_count;
 };
 
 struct mock_hip_state *mock_hip_get_state(void);
