@@ -6807,6 +6807,12 @@ void test_serve_anthropic_grammar(const fs::path &q3_dir, const fs::path &q35_di
 		CHECK(rebind_get.rfind("HTTP/1.1 403 ", 0u) == 0u &&
 			      rebind_get.find("Access-Control-Allow-Origin") == std::string::npos,
 		      "DNS-rebinding Host header rejected on loopback listener: " + rebind_get);
+		const std::string dup_host = http_request(port, "GET /v1/models HTTP/1.1\r\nHost: evil.example\r\nHost: localhost\r\n\r\n");
+		CHECK(dup_host.rfind("HTTP/1.1 400 ", 0u) == 0u,
+		      "Duplicate Host header rejected with 400: " + dup_host);
+		const std::string dup_origin = http_request(port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nOrigin: http://localhost:3000\r\n\r\n");
+		CHECK(dup_origin.rfind("HTTP/1.1 400 ", 0u) == 0u,
+		      "Duplicate Origin header rejected with 400: " + dup_origin);
 		srv.stop();
 	}
 	/* Qwen XML family: a forced call is parsed into typed input. */

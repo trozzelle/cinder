@@ -644,6 +644,9 @@ int read_http_request(int fd, HttpRequest &out)
 				return 400;
 			std::string k = lower_ascii(raw_name);
 			std::string v = trim_ws(line.substr(colon + 1u));
+			if ((k == "host" || k == "origin" || k == "sec-fetch-site") &&
+			    out.headers.find(k) != out.headers.end())
+				return 400;
 			out.headers[k] = v;
 			if (k == "content-length") {
 				if (has_content_len || v.empty())
@@ -1395,8 +1398,16 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	stop();
 
 	opts_ = opts;
-	bound_loopback_ = opts_.host.empty() || opts_.host == "::1" ||
-			  scope::is_loopback_host_header(opts_.host);
+	{
+		std::string h = trim_ws(opts_.host);
+		if (h.empty()) {
+			bound_loopback_ = true;
+		} else if (h.find(':') != std::string::npos && h.front() != '[') {
+			bound_loopback_ = scope::is_loopback_host_header("[" + h + "]");
+		} else {
+			bound_loopback_ = scope::is_loopback_host_header(h);
+		}
+	}
 	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err); crc != 0)
 		return crc;
 	model_alias_ = opts_.model_alias.empty()
