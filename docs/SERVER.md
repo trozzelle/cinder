@@ -1,0 +1,102 @@
+# HTTP & SSE Server Reference (`cinder serve`)
+
+`cinder serve` (running `cinder-serve`) exposes an OpenAI- and Anthropic-compatible HTTP/SSE server with continuous batching, paged KV caching, grammar-constrained tool calling and structured outputs, and optional API key authentication.
+
+## Starting the Server
+
+```sh
+cinder serve /path/to/model.gguf \
+  --model-alias my-model \
+  --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2 \
+  --max-batch-size 4 --context-len 8192 \
+  --kv-type q8_0 --kv-pool-tokens 16384 \
+  --prefix-cache-slots 4 --prefix-cache-mb 4096 \
+  --host 127.0.0.1 --port 18080
+```
+
+`cinder serve` accepts a local model path or a Hugging Face repo spec (`owner/repo[@rev][:quant]`), automatically pulling uncached models into `~/.cache/cinder/models` unless `--no-pull` or `CINDER_NO_AUTO_PULL=1` is set.
+
+Common server flags:
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--host <addr>` | `127.0.0.1` | Listen address. Logs a startup warning if non-loopback without an API key. |
+| `--port <port>` | `18080` | Listen port. |
+| `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer <key>` or `X-Api-Key: <key>` (prefer `$CINDER_API_KEY` so secrets stay out of `ps`). |
+| `--cors-origin <origins>` | `$CINDER_CORS_ORIGIN` or loopback only | Allowed CORS origin(s) for `/v1/*`: `*` or comma-separated `http(s)` origins. Never applies to `/scope/*`. |
+| `--max-batch-size <N>` | `4` (`1` for `prefill-decode`) | Concurrent batch slots (`1..16`). |
+| `--max-queue <N>` | `16` | Maximum queued HTTP requests before returning `503`. |
+| `--context-len <N>` | `4096` | KV cache context length per sequence. |
+| `--kv-type <type>` | `f16` | KV cache format for K and V (`f16`, `q8_0`, `q4_0`); override individually with `--kv-type-k` / `--kv-type-v`. |
+| `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens. |
+| `--prefix-cache-slots <N>` | `4` | Host-RAM prefix cache snapshots (`0` disables). |
+| `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB. |
+| `--reasoning-format <fmt>` | `auto` | `<think>` reasoning parser (`auto`, `deepseek`, `none`). |
+| `--default-enable-thinking <bool>` | `true` | Default thinking toggle when omitted by client. |
+
+Run `cinder serve --help` for the complete flag list.
+
+## Endpoints
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /health` | Returns `503` while loading and `200` once ready (always public). |
+| `GET /v1/models` | OpenAI model listing. |
+| `POST /v1/chat/completions` | Streaming SSE and non-streaming chat completions (`<think>` → `reasoning_content`, `stream_options.include_usage`, `frequency_penalty`, `presence_penalty`, `logit_bias`, `logprobs`/`top_logprobs`, tool calling, structured outputs). |
+| `POST /v1/completions` | Text completions (`frequency_penalty`, `presence_penalty`, `logit_bias`, integer `logprobs`). |
+| `POST /v1/embeddings` | Single or batched (up to 64) string or token-ID embeddings across all backends and execution modes (`mean`/`last` pooling, optional Matryoshka `dimensions`, `float`/`base64` encoding). |
+| `POST /v1/messages` | Anthropic Messages API adapter (streaming SSE and non-streaming, thinking blocks, tool definitions and `tool_use`/`tool_result` mapping). |
+| `POST /v1/responses` | Stateless OpenAI Responses API adapter (streaming SSE and non-streaming, `instructions`, multi-item `input` with `reasoning` and `function_call`/`function_call_output`, function tools, structured outputs; `previous_response_id` is not stored). |
+| `GET /v1/status` | Runtime status including `cinder.batch` and `cinder.kv_pool`. |
+| `GET /metrics` | Prometheus metrics (`cinder_serve_batch_size`, `cinder_serve_kv_blocks_*`, `cinder_serve_kv_shared_hits_total`, `cinder_serve_kv_preemptions_total`, `cinder_serve_constrained_requests_total`, `cinder_serve_tool_calls_total`, and more). |
+| `/scope/api/*` | Loopback-only Cinder Scope interpretability API (see [docs/SCOPE.md](SCOPE.md)). |
+
+## Authentication & Browser-Origin Security
+
+- **API keys:** When `CINDER_API_KEY` or `--api-key` is configured, all `/v1/*` endpoints and `/metrics` require a matching key via `Authorization: Bearer <key>` or `X-Api-Key: <key>` (checked in constant time). `GET /health` and CORS `OPTIONS` preflights remain accessible without a key.
+- **CORS & DNS rebinding:** Wildcard CORS is off by default. Loopback listeners only allow loopback browser origins unless `--cors-origin` is set, reject non-loopback `Host` headers, block cross-origin/cross-site browser `POST` requests without explicit CORS opt-in, and reject duplicate `Host`, `Origin`, or `Sec-Fetch-Site` headers (`400 Bad Request`). See [SECURITY.md](../SECURITY.md).
+
+## Tool Calling & Structured Outputs
+
+`/v1/chat/completions` accepts OpenAI `tools`, `tool_choice` (`"auto"`, `"none"`, `"required"`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls`, and `response_format`:
+
+```sh
+curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+  "tools": [{"type": "function", "function": {"name": "get_weather",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}],
+  "tool_choice": "required"
+}'
+```
+
+### Tool-Call Formats & Parsing
+
+- **Native chat templates:** Tool-call framing matches each model family: Hermes JSON `<tool_call>` blocks for `qwen2` / `qwen3`, Qwen XML `<tool_call><function=…><parameter=…>` blocks for `qwen35` / `qwen35moe` / `qwen4exp`, Llama 3.x JSON calls for Llama 3 vocabularies, and `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{…}}<|end_message|>` messages for `inkling2_loop`. Tool definitions, assistant `tool_calls` history, and `tool` role results are rendered in the model's native format (for Inkling 2: one `tool_declare` system message with compact, key-sorted specs ahead of the system messages, sorted top-level call arguments, and tool results named after the call they answer or by their own `name`). Generated calls are returned as `message.tool_calls` with `finish_reason: "tool_calls"`; when streaming, each call arrives as one complete `delta.tool_calls` entry once it closes.
+- **`tool_choice: "auto"`:** Lets the model decide and parses calls from its output with malformed-output recovery: an unclosed Qwen XML parameter value ends at the next line starting with `<parameter=`, `<function=`, or `<tool_call>` (outside a JSON string for JSON-typed parameters), and an Inkling 2 call missing `<|end_message|>` is still parsed while invalid JSON or mismatched function names stay in `content`. With `"auto"` plus `response_format`, Hermes and Qwen XML replies not starting with `<tool_call>` return JSON content; Llama 3 replies parse as a call only when matching `{"name": "<tool>", "parameters": {…}}` with a declared tool and no trailing text; Inkling 2 replies not starting with `<|message_model|>` return JSON content.
+- **`tool_choice: "required"` & named functions:** Constrain decoding via grammar so every emitted call satisfies the function's `parameters` schema. In Qwen XML format, string parameters are written raw: `minLength`/`maxLength` are enforced (bounded values cannot contain `<`), `pattern` runs over raw UTF-8/ASCII bytes without allowing `</parameter>`, and `if`/`then`/`else` on a string parameter returns `400`.
+- **`tool_choice: "none"`:** Omits tool definitions from the prompt.
+- **Inkling 2 framing:** `<|message_model|>`, `<|content_invoke_tool_json|>`, and `<|end_message|>` are emitted as single chat-marker tokens, parallel calls follow back to back, forced replies open directly with the call, and replies are not split into `reasoning_content`.
+
+### Structured Outputs & Supported JSON Schema Subset
+
+- **`response_format`:** `{"type": "json_object"}` constrains output to a JSON object; `{"type": "json_schema", "json_schema": {"name": ..., "schema": {...}}}` constrains output to the schema. When thinking is enabled, the answer may follow one `<think>…</think>` block and is constrained whether or not the model opens it.
+- **Supported JSON Schema subset:** `type` (including type arrays), `properties` / `required` / `additionalProperties`, `items` / `prefixItems` / `minItems` / `maxItems`, `enum` / `const`, `anyOf` / `oneOf` (treated as `anyOf`, up to 256 branches; sibling keywords apply to every branch), `allOf` (merged: types intersected, bounds tightened), local `$ref` (including recursive `#/$defs/...`), `nullable`, string `minLength` / `maxLength` and `pattern` (a bounded ECMA-262 regular subset with unanchored JSON Schema semantics; backreferences, lookarounds, and `\b` / `\B` are rejected), integer and `number` `minimum` / `maximum` / `exclusiveMinimum` / `exclusiveMaximum` (Draft-04 boolean and Draft-07+ numeric forms) as exact fixed-decimal bounds within ±9e15 and up to 12 fractional digits, bounded rational or decimal `multipleOf` (`p / 10^s` with `p <= 1000` and `s <= 6`), object constraints `propertyNames`, `patternProperties` (up to 8 patterns), `minProperties` / `maxProperties` (`0..32`), and `dependentRequired`, array `contains` / `minContains` / `maxContains` (`0..16`), and discriminated `if` / `then` / `else` (the `if` schema must be a discriminable object test on `properties` / `required`).
+- **Property ordering & rejection:** Properties are generated in schema order, and objects declaring `properties` allow no extra keys unless `additionalProperties` permits them. `format` and annotations are ignored. Unenforceable or over-ambiguous schemas (`uniqueItems: true`, `not`, `dependentSchemas`, `unevaluatedItems`, non-discriminable `if`/`then`/`else`, or excessive ambiguous `anyOf` branches) are rejected with `400`. Schemas that exceed the decoder's parse-state limit during generation fail with `500` (streaming ends without `[DONE]`).
+- **Speculation & batching:** Constrained requests support both solo speculative decoding (with zero-allocation grammar checkpoint rollback) and concurrent batched decode (auto-switching when concurrency `>= 2`), preserving grammar state through preemption and releasing it on completion or cancellation.
+
+## Example `llama-swap` Configuration
+
+`cinder serve` drains cleanly on `SIGTERM`, making it straightforward to manage with model-switching proxies such as `llama-swap`:
+
+```yaml
+models:
+  "qwen3.6-35b-a3b":
+    cmd: >
+      cinder serve
+      --model /path/to/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+      --model-alias qwen3.6-35b-a3b
+      --mode speculative --draft-mode mtp --draft-gpu hip --target-gpu metal --draft-tokens 2
+      --context-len 8192 --prefix-cache-slots 4 --prefix-cache-mb 4096
+      --host 127.0.0.1 --port ${PORT}
+    checkEndpoint: /health
+```

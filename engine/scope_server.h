@@ -60,6 +60,13 @@ struct ScopeStatusSnapshot {
 std::unordered_map<std::string, std::string> parse_query_params(std::string_view query);
 bool                                         is_loopback_peer_addr(const struct sockaddr *sa, socklen_t len);
 bool                                         is_loopback_peer(int fd);
+bool                                         is_loopback_host_header(std::string_view host);
+bool                                         is_loopback_origin(std::string_view origin);
+bool                                         is_cross_site_fetch(const std::unordered_map<std::string, std::string> &headers);
+bool                                         validate_scope_request_headers(
+                                                 const std::unordered_map<std::string, std::string> &headers,
+                                                 std::string *err_out = nullptr,
+                                                 std::string *allowed_origin_out = nullptr);
 ScopeRequestHeaders                          parse_scope_headers(const std::unordered_map<std::string, std::string> &headers);
 
 class ScopeServer {
@@ -114,7 +121,8 @@ public:
 	                 const std::string         &query,
 	                 const std::string         &body,
 	                 const ScopeStatusSnapshot &snap,
-	                 std::atomic<bool>         &stop_requested);
+	                 std::atomic<bool>         &stop_requested,
+	                 const std::unordered_map<std::string, std::string> &headers = {});
 
 	RequestHookGuard attach_request_hooks(const std::unordered_map<std::string, std::string> &headers,
 	                                      const std::string                                  &model_name,
