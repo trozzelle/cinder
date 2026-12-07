@@ -1,61 +1,25 @@
 # Cinder
 
-**Local LLM inference for Apple Silicon and Thunderbolt 5 AMD eGPUs on macOS — with SIP enabled.**
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/trozzelle/cinder/actions/workflows/ci.yml/badge.svg)](https://github.com/trozzelle/cinder/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/platform-macOS%2015%2B%20%7C%20Apple%20Silicon-black.svg)
 ![SIP: Enabled](https://img.shields.io/badge/SIP-enabled-brightgreen.svg)
 
-[Quick Start](#quick-start) · [Installation](#installation) · [Dual-GPU & eGPU](#dual-gpu-and-amd-r9700-egpu) · [Models & Formats](#supported-models-and-formats) · [HTTP API](#http-api) · [Documentation](#documentation)
+**Local LLM inference for Apple Silicon and Thunderbolt 5 AMD eGPUs on macOS, with SIP enabled.**
+
+Cinder is a native C++20/Metal/HIP inference engine and userspace AMD RDNA 4 runtime. It runs models directly on Apple Silicon with Metal 4 (no Python, MLX, or eGPU required), or pairs your Mac with an AMD Radeon AI PRO R9700 over Thunderbolt 5 using stock Apple-signed `TinyGPU.app` so System Integrity Protection stays enabled. Models can run on either GPU or split across both over zero-copy shared memory, served through OpenAI and Anthropic APIs with built-in mechanistic interpretability.
+
+[Quick start](#quick-start) · [Use the API](#use-the-api) · [Dual-GPU and eGPU](#dual-gpu-and-amd-r9700-egpu) · [Models and formats](#models-and-formats) · [Settings](#settings) · [Documentation](#documentation)
 
 ---
 
-Cinder is a native C++20/Metal/HIP inference engine and zero-SIP userspace AMD RDNA 4 runtime for macOS.
-
-- **Apple Silicon out of the box:** Run models locally on any Apple Silicon Mac via Metal 4 with no eGPU, Python runtime, or extra drivers.
-- **AMD R9700 over Thunderbolt 5 with SIP enabled:** Host upstream Linux `amdgpu` and `amdkfd` in a persistent userspace daemon (`cinderd`) over stock Apple-signed `TinyGPU.app`.
-- **Heterogeneous dual-GPU execution:** Split models across Apple Silicon and an AMD R9700 over zero-copy shared memory (`layer-split`, `expert-split`, `prefill-decode`, or cross-GPU speculative decoding).
-- **Drop-in HTTP APIs & interpretability:** OpenAI and Anthropic endpoints with continuous batching, paged quantized KV cache, grammar-constrained tool calling and JSON Schema outputs, plus built-in mechanistic interpretability ([Cinder Scope](docs/SCOPE.md)).
-
-## Quick Start
-
-Install Cinder (see [Installation](#installation)), then pull a model and chat or serve:
-
-```sh
-# Pull an MLX, GGUF, FP8, NVFP4, or EXL3 model from Hugging Face
-cinder pull mlx-community/Qwen3-8B-4bit
-
-# Interactive streaming chat
-cinder chat mlx-community/Qwen3-8B-4bit
-
-# Start an OpenAI- and Anthropic-compatible API server on http://127.0.0.1:18080
-cinder serve mlx-community/Qwen3-8B-4bit
-```
-
-Query the server with any OpenAI or Anthropic client, or with `curl`:
-
-```sh
-curl http://127.0.0.1:18080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "messages": [{"role": "user", "content": "Explain Thunderbolt 5 in two sentences."}]
-  }'
-```
-
-To pull a specific GGUF quantization from a repository instead of safetensors:
-
-```sh
-cinder pull owner/model-gguf --file Q4_K_M
-```
-
-## Installation
+## Quick start
 
 Requires an Apple Silicon Mac running **macOS 15.0+** with **SIP enabled**.
 
-### Prebuilt Release
+### Install
 
-Download a release archive and `SHA256SUMS` from [GitHub Releases](https://github.com/trozzelle/cinder/releases):
+**Prebuilt release** (macOS `arm64`, [GitHub Releases](https://github.com/trozzelle/cinder/releases)):
 
 ```sh
 VERSION="0.1.0"
@@ -68,16 +32,15 @@ tar -xzf "cinder-${VERSION}-macos-arm64.tar.gz" --strip-components=1 -C ~/.local
 ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 ```
 
-> Release archives are ad-hoc signed rather than notarized with a Developer ID certificate. Downloading via `curl` or Homebrew does not attach a quarantine attribute; if you download via a web browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately; R9700 eGPU modes require unmodified Apple-signed `TinyGPU.app` in `/Applications/TinyGPU.app` (verified by `cinder doctor`).
-
-### Homebrew
+**Homebrew:**
 
 ```sh
 curl -fSLO "https://github.com/trozzelle/cinder/releases/download/v0.1.0/cinder.rb"
 brew install --formula ./cinder.rb
 ```
 
-### Build from Source
+<details>
+<summary>Build from source (<code>./install.sh</code>)</summary>
 
 ```sh
 ./install.sh                     # Core + Metal 4 + R9700 HIP 7 (auto-installs prerequisites)
@@ -85,9 +48,44 @@ brew install --formula ./cinder.rb
 ./install.sh --dry-run           # Preview prerequisites and planned steps
 ```
 
-`./install.sh` installs missing prerequisites (Xcode Command Line Tools, Homebrew formulas, and unmodified Apple-signed `TinyGPU.app` verified by pinned SHA-256 and `TeamIdentifier=9YG3G8543N`), stages a relocatable prefix under `~/.local/cinder`, and checks Mach-O load paths with `otool -L`.
+`./install.sh` verifies unmodified Apple-signed `TinyGPU.app` by pinned SHA-256 and `TeamIdentifier=9YG3G8543N`, stages a relocatable prefix in `~/.local/cinder`, and validates Mach-O load paths with `otool -L`.
 
-## How It Works
+</details>
+
+> Release archives are ad-hoc signed rather than notarized with a Developer ID certificate. Downloading with `curl` or Homebrew avoids macOS quarantine; if you download via a browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately; R9700 eGPU modes require unmodified Apple-signed `TinyGPU.app` in `/Applications/TinyGPU.app` (verified by `cinder doctor`).
+
+### Pull, chat, or serve
+
+```sh
+# Pull an MLX, GGUF, FP8, FP4, or EXL3 checkpoint from Hugging Face
+cinder pull mlx-community/Qwen3-8B-4bit
+# Or pull a specific GGUF quant from a repository:
+# cinder pull owner/model-gguf --file Q4_K_M
+
+# Chat in the terminal (starts a temporary local server and stops it on exit)
+cinder chat mlx-community/Qwen3-8B-4bit
+
+# Or run a persistent HTTP server on http://127.0.0.1:18080
+cinder serve mlx-community/Qwen3-8B-4bit
+```
+
+## Use the API
+
+`cinder serve` exposes OpenAI Chat Completions (`/v1/chat/completions`), Completions (`/v1/completions`), Embeddings (`/v1/embeddings`), Responses (`/v1/responses`), Models (`/v1/models`), and Anthropic Messages (`/v1/messages`), plus `/health`, `/v1/status`, and Prometheus `/metrics`.
+
+```sh
+curl http://127.0.0.1:18080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages": [{"role": "user", "content": "Explain Thunderbolt 5 in one sentence."}]
+  }'
+```
+
+Point any OpenAI- or Anthropic-compatible client or coding agent at `http://127.0.0.1:18080`. The server supports streaming, `<think>` reasoning extraction, continuous batching (up to 16 slots), paged quantized KV cache with Copy-on-Write prefix sharing, and grammar-constrained tool calling and JSON Schema structured outputs.
+
+The server listens on localhost without authentication by default. For LAN access, set `CINDER_API_KEY` (or `--api-key`) and configure `--cors-origin` as needed. See [docs/SERVER.md](docs/SERVER.md) for endpoints, auth/CORS, schema limits, and `llama-swap` configuration.
+
+## Dual-GPU and AMD R9700 eGPU
 
 ```text
   cinder serve / infer / chat / scope
@@ -100,11 +98,7 @@ brew install --formula ./cinder.rb
                                                        AMD Radeon AI PRO R9700 (32 GB GDDR6)
 ```
 
-In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not require `cinderd` or `TinyGPU.app`. When an AMD R9700 is attached over Thunderbolt 5, `cinderd` manages the GPU in userspace and exposes `16 KiB`-aligned `MAP_SHARED` DART slabs that both Metal (`MTLBuffer`) and the R9700 access without host staging copies.
-
-## Dual-GPU and AMD R9700 eGPU
-
-Start `cinderd` and check hardware status:
+In Metal-only mode (`--mode single-metal`), Cinder talks directly to Metal and does not need `cinderd` or `TinyGPU.app`. With an AMD R9700 attached over Thunderbolt 5, `cinderd` runs upstream Linux `amdgpu` and `amdkfd` in userspace and shares `16 KiB`-aligned `MAP_SHARED` DART slabs directly with Metal (`MTLBuffer`) without host staging copies.
 
 ```sh
 cinder doctor     # Verify SIP, TinyGPU.app, R9700 PCIe/TB5, cinderd, and install prefix
@@ -112,9 +106,9 @@ cinder daemon     # Run cinderd in foreground (or `cinder service install` for l
 cinder status     # Live temps, power cap, fan RPM, clocks, VRAM/GTT, and active clients
 ```
 
-Select single-GPU or dual-GPU execution with `--mode`:
+Choose single-GPU or dual-GPU execution with `--mode`:
 
-| Mode | Devices | Use case |
+| Mode | Devices | When to use |
 | --- | --- | --- |
 | `single-metal` | Apple Silicon | Default on any Mac; no eGPU required |
 | `single-hip` | AMD R9700 | Models fitting in 32 GB GDDR6 with HIP Graph decode |
@@ -125,7 +119,7 @@ Select single-GPU or dual-GPU execution with `--mode`:
 | `single-cpu` | CPU | Reference parity checks and headless testing |
 
 ```sh
-# Split an MoE model across Apple Silicon and R9700
+# MoE expert-split: Apple Silicon trunk + R9700 routed experts
 cinder serve owner/moe-model --mode expert-split --first-gpu metal --second-gpu hip
 
 # Native MTP speculative decoding across both GPUs
@@ -133,25 +127,25 @@ cinder serve owner/model-with-mtp --mode speculative --draft-mode mtp \
   --draft-gpu hip --target-gpu metal --draft-tokens 2
 ```
 
-Cinder also runs optional compatibility runtimes over `cinderd` — native macOS **HIP 7** (`cinder hipcc` + `libamdhip64.dylib`), **Mesa RADV Vulkan** (`llama.cpp` Vulkan), **HSA**, and **ROCm `loom-serve`** — managed with `cinder runtime` and `cinder exec`. See [docs/CLI.md](docs/CLI.md).
+Cinder also runs optional compatibility runtimes over `cinderd` — native macOS **HIP 7** (`cinder hipcc` + `libamdhip64.dylib`), **Mesa RADV Vulkan** (`llama.cpp` Vulkan), **HSA**, and **ROCm `loom-serve`** — managed via `cinder runtime` and `cinder exec` ([docs/CLI.md](docs/CLI.md)).
 
-> **Hardware & OverDrive safety:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe. `cinderd` enables SMU OverDrive fan/acoustic control by default (pass `--no-overdrive` to disable). Raising power caps with `cinder power set <W> --allow-over-default` or lowering fan curves increases heat and PSU draw — check your enclosure's PSU rating and watch temps with `cinder status`. See [docs/HARDWARE.md](docs/HARDWARE.md).
+> **Hardware & OverDrive safety:** Never kill the `TinyGPU.app` DriverKit `.dext` process directly (`IOPCIFamily` panic risk); restarting `cinderd` is safe. `cinderd` enables SMU OverDrive fan/acoustic control by default (pass `--no-overdrive` to disable). Raising power caps with `cinder power set <W> --allow-over-default` or lowering fan curves increases heat and PSU draw — check your enclosure's PSU rating and monitor temps with `cinder status`. See [docs/HARDWARE.md](docs/HARDWARE.md).
 
-## Supported Models and Formats
+## Models and formats
 
-### Model Architectures
+### Supported model families
 
-| Family | Models & capabilities |
+| Family | Examples & features |
 | --- | --- |
-| `llama` | Llama 2 / 3 / 3.x dense models |
-| `qwen2`, `qwen3` | Qwen2, Qwen2.5, Qwen3 dense models |
-| `qwen35`, `qwen35moe` | Hybrid Gated DeltaNet + Full Attention, MoE, embedded MTP |
-| `qwen4exp` | mHC, QSA, PLE, MoE, standalone or embedded MTP |
-| `deepseek2` | DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2 (MLA latent KV, absorbed decode, MTP) |
-| `glm5_next` | GLM-5.3-Flash (4-stream mHC, KDA + DeepSeek Sparse Attention, MoE, MTP) |
-| `inkling2_loop` | Inkling 2 Mini looped transformer (depth residuals, SiTU MoE) |
+| **Llama** | Llama 2 / 3 / 3.x dense models |
+| **Qwen 2 / 2.5 / 3** | Dense Qwen2, Qwen2.5, and Qwen3 models |
+| **Qwen 3.5 / 3.6** | Hybrid Gated DeltaNet + Full Attention, MoE, embedded MTP |
+| **Qwen 4** | mHC, QSA, PLE, MoE, standalone or embedded MTP |
+| **DeepSeek / GLM-4.7 / Kimi-K2** | DeepSeek-V2/V3/R1, GLM-4.7-Flash, Kimi-K2 (MLA latent KV, absorbed decode, MTP) |
+| **GLM-5.3-Flash** | 4-stream mHC, KDA + DeepSeek Sparse Attention, MoE, MTP |
+| **Inkling 2 Mini** | Looped transformer (depth residuals, SiTU MoE) |
 
-### Weight Formats
+### Weight formats
 
 All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time repacking:
 
@@ -164,66 +158,44 @@ All formats load natively across CPU, Metal 4, and R9700 HIP 7 with no boot-time
 | **FP4 Safetensors** | Native 4-bit floating-point safetensors (ModelOpt/HF NVFP4 and OCP MXFP4) |
 | **EXL3 Safetensors** | ExLlamaV3 (`3inst`, `mcg`, `mul1` codebooks; integer `1..8` bpw and half-bit rates) |
 
-## HTTP API
+## Settings
 
-`cinder serve` listens on `127.0.0.1:18080` by default and exposes:
+Common `cinder serve` options (run `cinder serve --help` or see [docs/SERVER.md](docs/SERVER.md) for the full set):
 
-- **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/models`
-- **Anthropic:** `/v1/messages`
-- **Operations:** `/health`, `/v1/status`, Prometheus `/metrics`
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--mode <mode>` | `single-metal` | Execution mode (`single-metal`, `single-hip`, `layer-split`, `expert-split`, `prefill-decode`, `speculative`, `single-cpu`) |
+| `--context-len <N>` | `4096` | KV cache context window per sequence |
+| `--kv-type <fmt>` | `f16` | Paged KV cache format (`f16`, `q8_0`, `q4_0`); override K/V individually with `--kv-type-k` / `--kv-type-v` |
+| `--kv-pool-tokens <N>` | `0` (auto) | Paged KV pool capacity per backend in tokens |
+| `--max-batch-size <N>` | `4` | Concurrent batch slots (`1..16`; `1` for `prefill-decode`) |
+| `--prefix-cache-mb <M>` | `4096` | Host-RAM prefix cache cap in MiB (`--prefix-cache-slots 0` disables) |
+| `--api-key <secret>` | `$CINDER_API_KEY` | Require `Authorization: Bearer` or `X-Api-Key` (prefer `$CINDER_API_KEY`) |
+| `--cors-origin <origins>` | loopback only | Explicit browser CORS origins for `/v1/*` (never applies to `/scope/*`) |
 
-Server features include continuous batching (up to 16 slots) with chunked prefill, paged KV cache (`f16` / `q8_0` / `q4_0`) with Copy-on-Write prefix sharing and host-RAM prefix cache, grammar-constrained tool calling and JSON Schema structured outputs, `<think>` reasoning extraction, constant-time API key authentication (`$CINDER_API_KEY` / `--api-key`), and loopback-only CORS defaults (`--cors-origin`). See [docs/SERVER.md](docs/SERVER.md) for endpoint details, schema limits, and `llama-swap` configuration.
+## Interpretability (Cinder Scope)
 
-## Mechanistic Interpretability (Cinder Scope)
-
-Cinder ships with native, zero-Python live interpretability and activation steering:
+Cinder includes native, zero-Python live interpretability and activation steering backed by macOS `Accelerate` FP64 linear algebra:
 
 ```sh
 cinder scope status                                       # Inspect Scope server & models
-cinder scope jlens learn --windows 12 --wait              # Fit a Jacobian lens (Accelerate FP64)
+cinder scope jlens learn --windows 12 --wait              # Fit a Jacobian lens
 cinder scope concept learn concise "Be direct." --wait    # Learn & calibrate a steering vector
 ```
 
 Supports live token telemetry (`X-Scope-Trace`), logit-lens and J-lens decoding, MoE expert routing analytics, multi-clause residual steering (`X-Scope-Steer`), and single-token causal edits (`X-Scope-Edit`) over a strictly loopback-only `/scope/api/*` API. See [docs/SCOPE.md](docs/SCOPE.md).
 
-## CLI Overview
-
-| Command | Purpose |
-| --- | --- |
-| `cinder pull` / `models` | Download models from Hugging Face and manage the local cache |
-| `cinder chat` / `infer` / `serve` | Interactive chat, single-shot CLI inference, and HTTP/SSE server |
-| `cinder scope` | Interpretability traces, expert grids, J-lens, concept learning, and jobs |
-| `cinder daemon` / `status` / `doctor` | Run `cinderd`, monitor live GPU sensors, and check environment health |
-| `cinder power` / `gpu` | Tune R9700 power/fan limits and schedule concurrent Metal & R9700 jobs |
-| `cinder service` / `logs` | Manage `launchd` background agents and inspect logs |
-| `cinder runtime` / `exec` / `hipcc` | Manage optional GPU runtimes, run external GPU apps, and compile `gfx1201` HSACO |
-
-Run `cinder <command> --help` or see [docs/CLI.md](docs/CLI.md) for full usage.
-
 ## Documentation
 
-- [docs/SERVER.md](docs/SERVER.md) — HTTP/SSE API reference, auth/CORS, tool calling, structured outputs, and `llama-swap` configuration.
-- [docs/CLI.md](docs/CLI.md) — Multi-GPU tuning, `cinder gpu` scheduler, `cinder power`, `launchd` services, and compatibility runtimes (`hip`, `radv`, `hsa`, `loom-serve`).
-- [docs/HARDWARE.md](docs/HARDWARE.md) — Apple Silicon Thunderbolt 5 limits, R9700 profile, OverDrive safety, dock notes, and `TinyGPU.app` transport.
-- [docs/SCOPE.md](docs/SCOPE.md) — Cinder Scope API, CLI, offline fitting/calibration jobs, and security invariants.
-- [docs/DESIGN.md](docs/DESIGN.md), [docs/DESIGN_AMDF.md](docs/DESIGN_AMDF.md) & [docs/adr/](docs/adr/) — Architecture of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, `libamdf`/`libhrx`, and ADRs.
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md)
-
-## Building from Source (Development)
-
-```sh
-make cli engine serve            # Core CLI, inference engine, and server (no eGPU required)
-make lib-cinder && make cinderd  # Userspace AMD GPU daemon
-make test-asan-cpu               # Format seam checks + headless ASan/UBSan suite (matches CI)
-make test-cinder-install         # Relocatable prefix staging, otool -L, and dist archive checks
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full build/test matrix and contributor guidelines.
+- [Server & HTTP API](docs/SERVER.md) — endpoints, auth/CORS, tool calling, JSON Schema subset, and `llama-swap` configuration.
+- [CLI, multi-GPU & runtimes](docs/CLI.md) — `cinder` commands, kernel tuning, `cinder gpu` scheduling, `cinder power`, `launchd` services, and optional runtimes (`hip`, `radv`, `hsa`, `loom-serve`).
+- [Hardware & transport](docs/HARDWARE.md) — Thunderbolt 5 limits, R9700 profile, OverDrive safety, dock notes, and `TinyGPU.app` transport.
+- [Cinder Scope](docs/SCOPE.md) — `/scope/api/*` reference, CLI, offline fitting/calibration jobs, and security invariants.
+- [Architecture](docs/DESIGN.md) · [AMDF / HIP 7](docs/DESIGN_AMDF.md) · [ADRs](docs/adr/) — internal design of `cinderd`, Cinder Wire v2, Metal ↔ R9700 fabric, dual-GPU engine, and weight-format encapsulation.
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) — building from source, tests, coding-agent conventions, and disclosure policy.
 
 ## License
 
-Cinder's original source code is licensed under the [MIT License](LICENSE). Prebuilt distributions and built components incorporate upstream open-source and redistributable components (`GPL-2.0-only`, `Apache-2.0 WITH LLVM-exception`, `NCSA`, `MIT`, and `LICENSE.amdgpu`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/).
-
-## Acknowledgments
+Cinder's original source code is [MIT-licensed](LICENSE). Prebuilt distributions and built components incorporate upstream open-source and redistributable components (`GPL-2.0-only`, `Apache-2.0 WITH LLVM-exception`, `NCSA`, `MIT`, and `LICENSE.amdgpu`); see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/). Model weights keep their own licenses.
 
 Built on [mac_linuxgpu](https://github.com/lemonade-sdk/mac_linuxgpu), stock Apple-signed [TinyGPU.app](https://github.com/tinygrad/tinygpu_releases), [ROCm/hrx-system](https://github.com/ROCm/hrx-system), ROCm Device Libs, upstream Linux `amdgpu`/`amdkfd`, Mesa RADV, and `llama.cpp`.
