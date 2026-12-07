@@ -34,6 +34,29 @@ using namespace metal;
 /*    Grid: (n_rows, 1, 1) threadgroups, <= 256 threads per threadgroup       */
 /* -------------------------------------------------------------------------- */
 
+inline float tg_inv_rms(float ss,
+			uint dim,
+			float eps,
+			uint sg,
+			uint lane,
+			uint n_sg,
+			threadgroup float *tg_sum)
+{
+	ss = simd_sum(ss);
+	if (lane == 0u)
+		tg_sum[sg] = ss;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	if (sg == 0u) {
+		float val = (lane < n_sg) ? tg_sum[lane] : 0.0f;
+		val = simd_sum(val);
+		if (lane == 0u)
+			tg_sum[0] = rsqrt(val / float(dim) + eps);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	return tg_sum[0];
+}
+
 kernel void rmsnorm(device const float    *x   [[buffer(0)]],
 		    device const float    *w   [[buffer(1)]],
 		    device float          *out [[buffer(2)]],
@@ -57,25 +80,50 @@ kernel void rmsnorm(device const float    *x   [[buffer(0)]],
 		ss = fma(v, v, ss);
 	}
 
-	ss = simd_sum(ss);
 	threadgroup float tg_sum[32];
-	if (lane == 0u)
-		tg_sum[sg] = ss;
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-
-	if (sg == 0u) {
-		float val = (lane < n_sg) ? tg_sum[lane] : 0.0f;
-		val = simd_sum(val);
-		if (lane == 0u)
-			tg_sum[0] = rsqrt(val / float(p.dim) + p.eps);
-	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-
-	const float inv = tg_sum[0];
+	const float inv = tg_inv_rms(ss, p.dim, p.eps, sg, lane, n_sg, tg_sum);
 	for (uint i = tid; i < p.dim; i += tg_size)
 		yr[i] = xr[i] * inv * w[i];
 }
 
+/*
+ * add_rmsnorm: fused residual add + RMSNorm.
+ *   Grid: (n_tokens, 1, 1) TGs, 256 threads
+ *   hidden[row + i] += proj[row + i];
+ *   x_norm[row + i]  = hidden[row + i] * inv_rms * w[i].
+ */
+kernel void add_rmsnorm(device float          *hidden [[buffer(0)]],
+			device const float    *proj   [[buffer(1)]],
+			device const float    *w      [[buffer(2)]],
+			device float          *x_norm [[buffer(3)]],
+			constant RmsNormParams &p     [[buffer(4)]],
+			uint tgid                     [[threadgroup_position_in_grid]],
+			uint tid                      [[thread_index_in_threadgroup]],
+			uint tg_size                  [[threads_per_threadgroup]],
+			uint sg                       [[simdgroup_index_in_threadgroup]],
+			uint lane                     [[thread_index_in_simdgroup]],
+			uint n_sg                     [[simdgroups_per_threadgroup]])
+{
+	if (tgid >= p.n_rows)
+		return;
+
+	const ulong off = ulong(p.x_elem_offset) + ulong(tgid) * ulong(p.dim);
+	device float *hr = hidden + off;
+	device const float *pr = proj + off;
+	device float *xr = x_norm + ulong(tgid) * ulong(p.dim);
+
+	float ss = 0.0f;
+	for (uint i = tid; i < p.dim; i += tg_size) {
+		const float v = hr[i] + pr[i];
+		hr[i] = v;
+		ss = fma(v, v, ss);
+	}
+
+	threadgroup float tg_sum[32];
+	const float inv = tg_inv_rms(ss, p.dim, p.eps, sg, lane, n_sg, tg_sum);
+	for (uint i = tid; i < p.dim; i += tg_size)
+		xr[i] = hr[i] * inv * w[i];
+}
 
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */
@@ -153,6 +201,147 @@ kernel void rope_apply_batched(device float        *vec       [[buffer(0)]],
 	const uint t  = th / p.n_heads;
 	const uint h  = th % p.n_heads;
 	rope_apply_pair(vec, t, h, i, positions[t], p);
+}
+
+struct QkNormRopeParams {
+	uint  n_tokens;
+	uint  n_heads;
+	uint  n_kv_heads;
+	uint  head_dim;
+	uint  rotary_dim;
+	uint  pos_base;
+	float rope_theta;
+	uint  rope_neox;
+	uint  has_output_gate;
+	uint  has_q_norm;
+	uint  has_k_norm;
+	float rms_eps;
+};
+
+inline void qk_norm_rope_impl(device const float        *q_in,
+			      device float              *q_out,
+			      device float              *gate_out,
+			      device float              *k_buf,
+			      device const float        *q_norm_w,
+			      device const float        *k_norm_w,
+			      constant QkNormRopeParams &p,
+			      uint                       h,
+			      uint                       t,
+			      uint                       pos_t,
+			      uint                       tid,
+			      uint                       tg_size,
+			      uint                       sg,
+			      uint                       lane,
+			      uint                       n_sg,
+			      threadgroup float         *smem,
+			      threadgroup float         *tg_sum)
+{
+	const uint hd = p.head_dim;
+	const bool is_q = (h < p.n_heads);
+	const bool has_gate = is_q && (p.has_output_gate != 0u);
+	const bool do_norm = is_q ? (p.has_q_norm != 0u) : (p.has_k_norm != 0u);
+
+	const uint local_h = is_q ? h : (h - p.n_heads);
+	const uint n_h_buf = is_q ? p.n_heads : p.n_kv_heads;
+	const ulong dst_base = (ulong(t) * ulong(n_h_buf) + ulong(local_h)) * ulong(hd);
+
+	float ss = 0.0f;
+	if (is_q) {
+		const ulong src_base = has_gate ? (dst_base * 2ul) : dst_base;
+		for (uint i = tid; i < hd; i += tg_size) {
+			const float v = q_in[src_base + i];
+			smem[i] = v;
+			if (has_gate)
+				gate_out[dst_base + i] = q_in[src_base + hd + i];
+			if (do_norm)
+				ss = fma(v, v, ss);
+		}
+	} else {
+		for (uint i = tid; i < hd; i += tg_size) {
+			const float v = k_buf[dst_base + i];
+			smem[i] = v;
+			if (do_norm)
+				ss = fma(v, v, ss);
+		}
+	}
+
+	if (do_norm) {
+		const float inv = tg_inv_rms(ss, hd, p.rms_eps, sg, lane, n_sg, tg_sum);
+		device const float *nw = is_q ? q_norm_w : k_norm_w;
+		for (uint i = tid; i < hd; i += tg_size)
+			smem[i] = smem[i] * inv * nw[i];
+	}
+
+	if (p.rotary_dim >= 2u) {
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		const uint half_r = p.rotary_dim >> 1;
+		for (uint i = tid; i < half_r; i += tg_size) {
+			const float freq = 1.0f / pow(p.rope_theta, 2.0f * float(i) / float(p.rotary_dim));
+			const float ang  = float(pos_t) * freq;
+			const float c    = cos(ang);
+			const float s    = sin(ang);
+			const uint idx0  = (p.rope_neox != 0u) ? i : (2u * i);
+			const uint idx1  = (p.rope_neox != 0u) ? (i + half_r) : (2u * i + 1u);
+			const float x0   = smem[idx0];
+			const float x1   = smem[idx1];
+			smem[idx0] = x0 * c - x1 * s;
+			smem[idx1] = x0 * s + x1 * c;
+		}
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+	}
+
+	device float *out_ptr = is_q ? (q_out + dst_base) : (k_buf + dst_base);
+	for (uint i = tid; i < hd; i += tg_size)
+		out_ptr[i] = smem[i];
+}
+
+kernel void qk_norm_rope(device const float        *q_in     [[buffer(0)]],
+			 device float              *q_out    [[buffer(1)]],
+			 device float              *gate_out [[buffer(2)]],
+			 device float              *k_buf    [[buffer(3)]],
+			 device const float        *q_norm_w [[buffer(4)]],
+			 device const float        *k_norm_w [[buffer(5)]],
+			 constant QkNormRopeParams &p        [[buffer(6)]],
+			 uint2 tgid                          [[threadgroup_position_in_grid]],
+			 uint tid                            [[thread_index_in_threadgroup]],
+			 uint2 tg_size2                      [[threads_per_threadgroup]],
+			 uint sg                             [[simdgroup_index_in_threadgroup]],
+			 uint lane                           [[thread_index_in_simdgroup]],
+			 uint n_sg                           [[simdgroups_per_threadgroup]])
+{
+	const uint h = tgid.x;
+	const uint t = tgid.y;
+	if (t >= p.n_tokens || h >= p.n_heads + p.n_kv_heads)
+		return;
+	threadgroup float smem[256];
+	threadgroup float tg_sum[32];
+	qk_norm_rope_impl(q_in, q_out, gate_out, k_buf, q_norm_w, k_norm_w, p,
+			  h, t, p.pos_base + t, tid, tg_size2.x, sg, lane, n_sg, smem, tg_sum);
+}
+
+kernel void qk_norm_rope_batched(device const float        *q_in      [[buffer(0)]],
+				 device float              *q_out     [[buffer(1)]],
+				 device float              *gate_out  [[buffer(2)]],
+				 device float              *k_buf     [[buffer(3)]],
+				 device const float        *q_norm_w  [[buffer(4)]],
+				 device const float        *k_norm_w  [[buffer(5)]],
+				 constant uint             *positions [[buffer(6)]],
+				 constant QkNormRopeParams &p         [[buffer(7)]],
+				 uint2 tgid                           [[threadgroup_position_in_grid]],
+				 uint tid                             [[thread_index_in_threadgroup]],
+				 uint2 tg_size2                       [[threads_per_threadgroup]],
+				 uint sg                              [[simdgroup_index_in_threadgroup]],
+				 uint lane                            [[thread_index_in_simdgroup]],
+				 uint n_sg                            [[simdgroups_per_threadgroup]])
+{
+	const uint h = tgid.x;
+	const uint t = tgid.y;
+	if (t >= p.n_tokens || h >= p.n_heads + p.n_kv_heads)
+		return;
+	threadgroup float smem[256];
+	threadgroup float tg_sum[32];
+	qk_norm_rope_impl(q_in, q_out, gate_out, k_buf, q_norm_w, k_norm_w, p,
+			  h, t, positions[t], tid, tg_size2.x, sg, lane, n_sg, smem, tg_sum);
 }
 
 kernel void kv_cache_write(device const float    *k_in    [[buffer(0)]],
@@ -1457,6 +1646,38 @@ kernel void moe_ungroup_weighted_reduce(device const float            *sorted_ou
  *   g = has_gate ? sigmoid(dot(x_norm[t], gate_w)) : 1.0f
  *   moe_out[t, d] += g * shexp_out[t, d]
  */
+inline float shexp_compute_gate(device const float *x_norm,
+				device const float *gate_w,
+				ulong base,
+				uint d_model,
+				uint has_gate,
+				uint tid,
+				uint tg_size,
+				uint sg,
+				uint lane,
+				uint n_sg,
+				threadgroup float *tg_red)
+{
+	if (has_gate == 0u)
+		return 1.0f;
+	float d_acc = 0.0f;
+	for (uint i = tid; i < d_model; i += tg_size)
+		d_acc = fma(x_norm[base + i], gate_w[i], d_acc);
+	d_acc = simd_sum(d_acc);
+	if (lane == 0u)
+		tg_red[sg] = d_acc;
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+
+	if (sg == 0u) {
+		float v = (lane < n_sg) ? tg_red[lane] : 0.0f;
+		v = simd_sum(v);
+		if (lane == 0u)
+			tg_red[0] = sigmoid_f32(v);
+	}
+	threadgroup_barrier(mem_flags::mem_threadgroup);
+	return tg_red[0];
+}
+
 kernel void shared_expert_gate_add(device const float           *x_norm    [[buffer(0)]],
 				   device const float           *gate_w    [[buffer(1)]],
 				   device const float           *shexp_out [[buffer(2)]],
@@ -1474,29 +1695,42 @@ kernel void shared_expert_gate_add(device const float           *x_norm    [[buf
 
 	threadgroup float tg_red[32];
 	const ulong base = ulong(t) * ulong(p.d_model);
-	float g = 1.0f;
-
-	if (p.has_gate != 0u) {
-		float d_acc = 0.0f;
-		for (uint i = tid; i < p.d_model; i += tg_size)
-			d_acc = fma(x_norm[base + i], gate_w[i], d_acc);
-		d_acc = simd_sum(d_acc);
-		if (lane == 0u)
-			tg_red[sg] = d_acc;
-		threadgroup_barrier(mem_flags::mem_threadgroup);
-
-		if (sg == 0u) {
-			float v = (lane < n_sg) ? tg_red[lane] : 0.0f;
-			v = simd_sum(v);
-			if (lane == 0u)
-				tg_red[0] = sigmoid_f32(v);
-		}
-		threadgroup_barrier(mem_flags::mem_threadgroup);
-		g = tg_red[0];
-	}
+	const float g = shexp_compute_gate(x_norm, gate_w, base, p.d_model, p.has_gate,
+					   tid, tg_size, sg, lane, n_sg, tg_red);
 
 	for (uint i = tid; i < p.d_model; i += tg_size)
 		moe_out[base + i] = fma(g, shexp_out[base + i], moe_out[base + i]);
+}
+
+/*
+ * shexp_gate_add_res:
+ *   Grid: (n_tokens, 1, 1) TGs, 256 threads
+ *   g = has_gate ? sigmoid(dot(x_norm[t], gate_w)) : 1.0f
+ *   hidden[t, d] += moe_out[t, d] + g * shexp_out[t, d]
+ */
+kernel void shexp_gate_add_res(device const float           *x_norm    [[buffer(0)]],
+			       device const float           *gate_w    [[buffer(1)]],
+			       device const float           *shexp_out [[buffer(2)]],
+			       device const float           *moe_out   [[buffer(3)]],
+			       device float                 *hidden    [[buffer(4)]],
+			       constant SharedExpGateParams &p         [[buffer(5)]],
+			       uint t                                  [[threadgroup_position_in_grid]],
+			       uint tid                                [[thread_index_in_threadgroup]],
+			       uint tg_size                            [[threads_per_threadgroup]],
+			       uint sg                                 [[simdgroup_index_in_threadgroup]],
+			       uint lane                               [[thread_index_in_simdgroup]],
+			       uint n_sg                               [[simdgroups_per_threadgroup]])
+{
+	if (t >= p.n_tokens)
+		return;
+
+	threadgroup float tg_red[32];
+	const ulong base = ulong(t) * ulong(p.d_model);
+	const float g = shexp_compute_gate(x_norm, gate_w, base, p.d_model, p.has_gate,
+					   tid, tg_size, sg, lane, n_sg, tg_red);
+
+	for (uint i = tid; i < p.d_model; i += tg_size)
+		hidden[base + i] += fma(g, shexp_out[base + i], moe_out[base + i]);
 }
 
 /* -------------------------------------------------------------------------- */

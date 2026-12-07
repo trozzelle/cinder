@@ -59,6 +59,22 @@ inline size_t align16(size_t n)
 	return (n + 15u) & ~size_t{15u};
 }
 
+struct QkNormRopeParams {
+	uint32_t n_tokens;
+	uint32_t n_heads;
+	uint32_t n_kv_heads;
+	uint32_t head_dim;
+	uint32_t rotary_dim;
+	uint32_t pos_base;
+	float    rope_theta;
+	uint32_t rope_neox;
+	uint32_t has_output_gate;
+	uint32_t has_q_norm;
+	uint32_t has_k_norm;
+	float    rms_eps;
+};
+static_assert(sizeof(QkNormRopeParams) % 16u == 0u, "QkNormRopeParams must be 16-byte multiple");
+
 /*
  * Monotonic uptime in the mach_absolute_time domain (no sleep): the time base of
  * -[MTLCommandBuffer GPUStartTime] / CACurrentMediaTime(), so it needs no extra framework.
@@ -1457,13 +1473,31 @@ public:
 					encoders = 1u;
 				}
 
+				bool pending_ffn_res = false;
 				for (uint32_t l = layer_start; l < layer_end; l++) {
 					const size_t idx = l - layer_start_;
-					encode_full_layer_impl(enc, layers_[idx], states_[idx], spec);
+					const auto &lw = layers_[idx];
+					const bool has_steer_l = !packed_steer.empty() &&
+								 packed_steer_has_layer(packed_steer, l);
+					const bool can_defer_next =
+						!has_steer_l && is_std_ffn(lw) &&
+						(l + 1u < layer_end) &&
+						!layers_[idx + 1u].has_ple &&
+						is_std_attn_res(layers_[idx + 1u]);
+					encode_full_layer_impl(enc, lw, states_[idx], spec,
+							       /*consume_pending_res=*/pending_ffn_res,
+							       /*defer_ffn_res=*/can_defer_next);
+					pending_ffn_res = can_defer_next;
 					if (ts_encoder_failed_)
 						break;
-					if (!packed_steer.empty())
+					if (has_steer_l)
 						encode_scope_steering(enc, l, spec, packed_steer);
+				}
+				if (pending_ffn_res && !ts_encoder_failed_ && enc != nil) {
+					perf_mark(enc, PerfOpBucket::LayerGlue);
+					if (!ts_encoder_failed_ && enc != nil)
+						encode_add_residual(enc, hidden_buf_, proj_buf_,
+								    spec.n_tokens * cfg_.d_model);
 				}
 
 				const bool enc_failed = ts_encoder_failed_ || (layer_start < layer_end && enc == nil);
@@ -1599,22 +1633,47 @@ public:
 
 	void encode_lm_head_into(id<MTLComputeCommandEncoder> enc,
 				 uint32_t first_t,
-				 uint32_t out_tokens) const
+				 uint32_t out_tokens,
+				 bool *pending_ffn_res = nullptr) const
 	{
 		const uint32_t x_off = first_t * cfg_.residual_dim();
+		const bool consume_res = (pending_ffn_res != nullptr && *pending_ffn_res);
 		if (hc_head_.valid) {
+			if (consume_res) {
+				encode_add_residual(enc, hidden_buf_, proj_buf_,
+						    (first_t + out_tokens) * cfg_.d_model);
+				*pending_ffn_res = false;
+			}
 			encode_mhc_pre_mix(enc, hidden_buf_, x_off, hc_head_, out_tokens, x_norm_buf_, nil);
 		} else if (cfg_.is_glm5()) {
+			if (consume_res) {
+				encode_add_residual(enc, hidden_buf_, proj_buf_,
+						    (first_t + out_tokens) * cfg_.d_model);
+				*pending_ffn_res = false;
+			}
 			encode_glm5_head_norm(enc, first_t, out_tokens, x_norm_buf_);
 		} else {
-			encode_rmsnorm(enc,
-				       hidden_buf_,
-				       x_off,
-				       output_norm_w_,
-				       x_norm_buf_,
-				       out_tokens,
-				       cfg_.d_model,
-				       cfg_.rms_eps);
+			if (consume_res) {
+				encode_add_rmsnorm(enc,
+						   hidden_buf_,
+						   proj_buf_,
+						   x_off,
+						   output_norm_w_,
+						   x_norm_buf_,
+						   out_tokens,
+						   cfg_.d_model,
+						   cfg_.rms_eps);
+				*pending_ffn_res = false;
+			} else {
+				encode_rmsnorm(enc,
+					       hidden_buf_,
+					       x_off,
+					       output_norm_w_,
+					       x_norm_buf_,
+					       out_tokens,
+					       cfg_.d_model,
+					       cfg_.rms_eps);
+			}
 		}
 
 		encode_matmul(enc, x_norm_buf_, out_tokens, lm_head_, nil, logits_buf_);
@@ -1892,12 +1951,30 @@ public:
 			if (!ts_encoder_failed_ && enc != nil)
 				enc_rc = encode_embed_into(enc, token_ids, n_items, use_inline_bytes);
 
+			bool pending_ffn_res = false;
 			if (enc_rc == 0 && !ts_encoder_failed_) {
 				for (uint32_t l = 0u; l < cfg_.n_layers; l++) {
-					encode_full_layer_impl(enc, layers_[l], states_[l], spec);
+					const auto &lw = layers_[l];
+					const bool has_steer_l = !packed_steer.empty() &&
+								 packed_steer_has_layer(packed_steer, l);
+					const bool next_is_std_layer =
+						(l + 1u < cfg_.n_layers) &&
+						!layers_[l + 1u].has_ple &&
+						is_std_attn_res(layers_[l + 1u]);
+					const bool next_is_std_head =
+						(l + 1u == cfg_.n_layers) &&
+						!hc_head_.valid && !cfg_.is_glm5() &&
+						output_norm_w_ != nil;
+					const bool can_defer_next =
+						!has_steer_l && is_std_ffn(lw) &&
+						(next_is_std_layer || next_is_std_head);
+					encode_full_layer_impl(enc, lw, states_[l], spec,
+							       /*consume_pending_res=*/pending_ffn_res,
+							       /*defer_ffn_res=*/can_defer_next);
+					pending_ffn_res = can_defer_next;
 					if (ts_encoder_failed_)
 						break;
-					if (!packed_steer.empty())
+					if (has_steer_l)
 						encode_scope_steering(enc, l, spec, packed_steer);
 				}
 			}
@@ -1905,7 +1982,10 @@ public:
 			if (enc_rc == 0 && !ts_encoder_failed_ && enc != nil) {
 				perf_mark(enc, PerfOpBucket::LayerGlue);
 				if (!ts_encoder_failed_ && enc != nil) {
-					encode_lm_head_into(enc, 0u, n_items);
+					encode_lm_head_into(enc, 0u, n_items, &pending_ffn_res);
+					if (pending_ffn_res)
+						encode_add_residual(enc, hidden_buf_, proj_buf_,
+								    n_items * cfg_.d_model);
 					if (want_sample)
 						encode_gpu_sample_into(enc, n_items);
 				}
@@ -3330,8 +3410,11 @@ private:
 	{
 		static const std::vector<PsoSpec> kTable = {
 			{"rmsnorm",                          &MetalBackend::pso_rmsnorm_},
+			{"add_rmsnorm",                      &MetalBackend::pso_add_rmsnorm_},
 			{"split_q_gate",                     &MetalBackend::pso_split_q_},
 			{"rope_apply",                       &MetalBackend::pso_rope_},
+			{"qk_norm_rope",                     &MetalBackend::pso_qk_norm_rope_},
+			{"qk_norm_rope_batched",             &MetalBackend::pso_qk_norm_rope_batched_},
 			{"kv_cache_write",                   &MetalBackend::pso_kv_write_},
 			{"gqa_attention",                    &MetalBackend::pso_gqa_attn_},
 			{"swiglu_mul",                       &MetalBackend::pso_swiglu_},
@@ -3345,6 +3428,7 @@ private:
 			{"add_fp16_to_fp32",                 &MetalBackend::pso_add_f16_},
 			{"moe_router_topk",                  &MetalBackend::pso_moe_router_},
 			{"shared_expert_gate_add",           &MetalBackend::pso_shexp_gate_add_},
+			{"shexp_gate_add_res",               &MetalBackend::pso_shexp_gate_add_res_},
 			{"mhc_broadcast_embed",              &MetalBackend::pso_mhc_broadcast_},
 			{"mhc_rmsnorm",                      &MetalBackend::pso_mhc_rmsnorm_},
 			{"mhc_split_scale_silu",             &MetalBackend::pso_mhc_split_silu_},
@@ -5948,6 +6032,34 @@ private:
 		    threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
 	}
 
+	void encode_add_rmsnorm(id<MTLComputeCommandEncoder> enc,
+				id<MTLBuffer> hidden,
+				id<MTLBuffer> proj,
+				uint32_t x_elem_offset,
+				id<MTLBuffer> w,
+				id<MTLBuffer> x_norm,
+				uint32_t n_rows,
+				uint32_t dim,
+				float eps) const
+	{
+		if (n_rows == 0u || dim == 0u)
+			return;
+		RmsNormParams p{};
+		p.n_rows        = n_rows;
+		p.dim           = dim;
+		p.eps           = eps;
+		p.x_elem_offset = x_elem_offset;
+
+		[enc setComputePipelineState:pso_add_rmsnorm_];
+		[enc setBuffer:hidden offset:0 atIndex:0];
+		[enc setBuffer:proj offset:0 atIndex:1];
+		[enc setBuffer:w offset:0 atIndex:2];
+		[enc setBuffer:x_norm offset:0 atIndex:3];
+		[enc setBytes:&p length:sizeof(p) atIndex:4];
+		[enc dispatchThreadgroups:MTLSizeMake(n_rows, 1u, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+	}
+
 	void encode_matmul(id<MTLComputeCommandEncoder> enc,
 			   id<MTLBuffer> x,
 			   uint32_t n_tokens,
@@ -6707,6 +6819,65 @@ private:
 		    threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
 	}
 
+	void encode_qk_norm_rope(id<MTLComputeCommandEncoder> enc,
+				 id<MTLBuffer> q_in,
+				 id<MTLBuffer> q_out,
+				 id<MTLBuffer> gate_out,
+				 id<MTLBuffer> k_buf,
+				 id<MTLBuffer> q_norm_w,
+				 id<MTLBuffer> k_norm_w,
+				 uint32_t n_tokens,
+				 uint32_t nh,
+				 uint32_t nkvh,
+				 uint32_t hd,
+				 uint32_t rot_dim,
+				 uint32_t pos_base,
+				 const uint32_t *batch_positions,
+				 bool rope_neox,
+				 bool has_output_gate) const
+	{
+		if (n_tokens == 0u || nh + nkvh == 0u || hd == 0u)
+			return;
+		QkNormRopeParams p{};
+		p.n_tokens        = n_tokens;
+		p.n_heads         = nh;
+		p.n_kv_heads      = nkvh;
+		p.head_dim        = hd;
+		p.rotary_dim      = rot_dim;
+		p.pos_base        = batch_positions ? 0u : pos_base;
+		p.rope_theta      = cfg_.rope_theta;
+		p.rope_neox       = rope_neox ? 1u : 0u;
+		p.has_output_gate = has_output_gate ? 1u : 0u;
+		p.has_q_norm      = (q_norm_w != nil) ? 1u : 0u;
+		p.has_k_norm      = (k_norm_w != nil) ? 1u : 0u;
+		p.rms_eps         = cfg_.rms_eps;
+
+		const NSUInteger tg = (hd <= 128u) ? 128u : 256u;
+		if (batch_positions != nullptr) {
+			const NSUInteger meta_bytes = static_cast<NSUInteger>(n_tokens) * sizeof(uint32_t);
+			[enc setComputePipelineState:pso_qk_norm_rope_batched_];
+			[enc setBuffer:q_in offset:0 atIndex:0];
+			[enc setBuffer:q_out offset:0 atIndex:1];
+			[enc setBuffer:(gate_out != nil ? gate_out : dummy_buf_) offset:0 atIndex:2];
+			[enc setBuffer:k_buf offset:0 atIndex:3];
+			[enc setBuffer:(q_norm_w != nil ? q_norm_w : dummy_buf_) offset:0 atIndex:4];
+			[enc setBuffer:(k_norm_w != nil ? k_norm_w : dummy_buf_) offset:0 atIndex:5];
+			[enc setBytes:batch_positions length:meta_bytes atIndex:6];
+			[enc setBytes:&p length:sizeof(p) atIndex:7];
+		} else {
+			[enc setComputePipelineState:pso_qk_norm_rope_];
+			[enc setBuffer:q_in offset:0 atIndex:0];
+			[enc setBuffer:q_out offset:0 atIndex:1];
+			[enc setBuffer:(gate_out != nil ? gate_out : dummy_buf_) offset:0 atIndex:2];
+			[enc setBuffer:k_buf offset:0 atIndex:3];
+			[enc setBuffer:(q_norm_w != nil ? q_norm_w : dummy_buf_) offset:0 atIndex:4];
+			[enc setBuffer:(k_norm_w != nil ? k_norm_w : dummy_buf_) offset:0 atIndex:5];
+			[enc setBytes:&p length:sizeof(p) atIndex:6];
+		}
+		[enc dispatchThreadgroups:MTLSizeMake(nh + nkvh, n_tokens, 1u)
+		    threadsPerThreadgroup:MTLSizeMake(tg, 1u, 1u)];
+	}
+
 	void encode_full_attention_impl(id<MTLComputeCommandEncoder> &enc,
 					const MetalLayerWeights &lw,
 					MetalLayerState &st,
@@ -6725,32 +6896,50 @@ private:
 		encode_matmul(enc, x_norm_buf_, n_tokens, lw.attn_v, lw.attn_v_bias, v_buf_);
 		perf_mark(enc, PerfOpBucket::AttnCore);
 
-		id<MTLBuffer> q_active = q_raw_buf_;
-		if (lw.has_output_gate) {
-			SplitQGateParams sp{n_tokens, nh, hd};
-			[enc setComputePipelineState:pso_split_q_];
-			[enc setBuffer:q_raw_buf_ offset:0 atIndex:0];
-			[enc setBuffer:q_buf_ offset:0 atIndex:1];
-			[enc setBuffer:gate_buf_ offset:0 atIndex:2];
-			[enc setBytes:&sp length:sizeof(sp) atIndex:3];
-			dispatch_1d(enc, pso_split_q_, n_tokens * nh * hd);
-			q_active = q_buf_;
-		}
+		id<MTLBuffer> q_active = lw.has_output_gate ? q_buf_ : q_raw_buf_;
+		if (hd <= 256u) {
+			encode_qk_norm_rope(enc,
+					    q_raw_buf_,
+					    q_active,
+					    gate_buf_,
+					    k_buf_,
+					    lw.attn_q_norm_w,
+					    lw.attn_k_norm_w,
+					    n_tokens,
+					    nh,
+					    nkvh,
+					    hd,
+					    rdim,
+					    spec.pos,
+					    spec.batch_positions,
+					    cfg_.rope_neox,
+					    lw.has_output_gate);
+		} else {
+			if (lw.has_output_gate) {
+				SplitQGateParams sp{n_tokens, nh, hd};
+				[enc setComputePipelineState:pso_split_q_];
+				[enc setBuffer:q_raw_buf_ offset:0 atIndex:0];
+				[enc setBuffer:q_buf_ offset:0 atIndex:1];
+				[enc setBuffer:gate_buf_ offset:0 atIndex:2];
+				[enc setBytes:&sp length:sizeof(sp) atIndex:3];
+				dispatch_1d(enc, pso_split_q_, n_tokens * nh * hd);
+			}
 
-		if (lw.attn_q_norm_w != nil) {
-			encode_rmsnorm(enc, q_active, 0u, lw.attn_q_norm_w, q_active,
-				       n_tokens * nh, hd, cfg_.rms_eps);
-		}
-		if (lw.attn_k_norm_w != nil) {
-			encode_rmsnorm(enc, k_buf_, 0u, lw.attn_k_norm_w, k_buf_,
-				       n_tokens * nkvh, hd, cfg_.rms_eps);
-		}
+			if (lw.attn_q_norm_w != nil) {
+				encode_rmsnorm(enc, q_active, 0u, lw.attn_q_norm_w, q_active,
+					       n_tokens * nh, hd, cfg_.rms_eps);
+			}
+			if (lw.attn_k_norm_w != nil) {
+				encode_rmsnorm(enc, k_buf_, 0u, lw.attn_k_norm_w, k_buf_,
+					       n_tokens * nkvh, hd, cfg_.rms_eps);
+			}
 
-		if (rdim >= 2u) {
-			encode_rope(enc, q_active, n_tokens, nh, hd, rdim,
-				    spec.pos, spec.batch_positions, cfg_.rope_neox);
-			encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim,
-				    spec.pos, spec.batch_positions, cfg_.rope_neox);
+			if (rdim >= 2u) {
+				encode_rope(enc, q_active, n_tokens, nh, hd, rdim,
+					    spec.pos, spec.batch_positions, cfg_.rope_neox);
+				encode_rope(enc, k_buf_, n_tokens, nkvh, hd, rdim,
+					    spec.pos, spec.batch_positions, cfg_.rope_neox);
+			}
 		}
 
 		const NSUInteger meta_bytes = static_cast<NSUInteger>(n_tokens) * sizeof(uint32_t);
@@ -7222,10 +7411,22 @@ private:
 		encode_matmul(enc, kda_y_buf_, n, lw.attn_output, nil, proj_buf_);
 	}
 
+	static bool is_std_attn_res(const MetalLayerWeights &lw)
+	{
+		return !lw.hc_attn.valid && !lw.glm5_hc_attn.valid;
+	}
+
+	static bool is_std_ffn(const MetalLayerWeights &lw)
+	{
+		return !lw.hc_ffn.valid && !lw.glm5_hc_ffn.valid;
+	}
+
 	void encode_attention_sublayer_impl(id<MTLComputeCommandEncoder> &enc,
 					    const MetalLayerWeights &lw,
 					    MetalLayerState &st,
-					    const SlotBatchSpec &spec) const
+					    const SlotBatchSpec &spec,
+					    bool consume_pending_res = false,
+					    bool skip_post_residual = false) const
 	{
 		const uint32_t n_tokens = spec.n_tokens;
 		perf_mark(enc, PerfOpBucket::LayerGlue);
@@ -7234,6 +7435,9 @@ private:
 					   n_tokens, x_norm_buf_, mhc_inject_buf_);
 		} else if (lw.glm5_hc_attn.valid) {
 			encode_glm5_mhc_pre(enc, lw.glm5_hc_attn, lw.attn_norm_w, n_tokens);
+		} else if (consume_pending_res) {
+			encode_add_rmsnorm(enc, hidden_buf_, proj_buf_, 0u, lw.attn_norm_w,
+					   x_norm_buf_, n_tokens, cfg_.d_model, cfg_.rms_eps);
 		} else {
 			encode_rmsnorm(enc, hidden_buf_, 0u, lw.attn_norm_w, x_norm_buf_,
 				       n_tokens, cfg_.d_model, cfg_.rms_eps);
@@ -7252,13 +7456,15 @@ private:
 		else
 			encode_linear_attention_impl(enc, lw, st, spec);
 
-		perf_mark(enc, PerfOpBucket::LayerGlue);
-		if (lw.hc_attn.valid)
-			encode_mhc_post_combine(enc, hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
-		else if (lw.glm5_hc_attn.valid)
-			encode_glm5_mhc_post(enc, proj_buf_, n_tokens);
-		else
-			encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+		if (!skip_post_residual) {
+			perf_mark(enc, PerfOpBucket::LayerGlue);
+			if (lw.hc_attn.valid)
+				encode_mhc_post_combine(enc, hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
+			else if (lw.glm5_hc_attn.valid)
+				encode_glm5_mhc_post(enc, proj_buf_, n_tokens);
+			else
+				encode_add_residual(enc, hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
+		}
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -7546,10 +7752,11 @@ private:
 		}
 	}
 
-	void encode_shared_expert_add(id<MTLComputeCommandEncoder> enc,
+	void encode_shared_expert_add(id<MTLComputeCommandEncoder> &enc,
 				      const MetalLayerWeights &lw,
 				      uint32_t n_tokens,
-				      id<MTLBuffer> moe_out_buf) const
+				      id<MTLBuffer> moe_out_buf,
+				      id<MTLBuffer> fuse_res_hidden = nil) const
 	{
 		const uint32_t d_sh = lw.ffn_gate_shexp.R;
 		const uint32_t n_sh = n_tokens * d_sh;
@@ -7581,13 +7788,25 @@ private:
 		gp.n_tokens = n_tokens;
 		gp.d_model  = cfg_.d_model;
 		gp.has_gate = (lw.ffn_gate_inp_shexp != nil) ? 1u : 0u;
+		id<MTLBuffer> gate_w_buf = (lw.ffn_gate_inp_shexp != nil) ? lw.ffn_gate_inp_shexp : dummy_buf_;
 
-		[enc setComputePipelineState:pso_shexp_gate_add_];
-		[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
-		[enc setBuffer:(lw.ffn_gate_inp_shexp != nil ? lw.ffn_gate_inp_shexp : dummy_buf_) offset:0 atIndex:1];
-		[enc setBuffer:shexp_out_buf_ offset:0 atIndex:2];
-		[enc setBuffer:moe_out_buf offset:0 atIndex:3];
-		[enc setBytes:&gp length:sizeof(gp) atIndex:4];
+		if (fuse_res_hidden != nil) {
+			perf_mark(enc, PerfOpBucket::LayerGlue);
+			[enc setComputePipelineState:pso_shexp_gate_add_res_];
+			[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+			[enc setBuffer:gate_w_buf offset:0 atIndex:1];
+			[enc setBuffer:shexp_out_buf_ offset:0 atIndex:2];
+			[enc setBuffer:moe_out_buf offset:0 atIndex:3];
+			[enc setBuffer:fuse_res_hidden offset:0 atIndex:4];
+			[enc setBytes:&gp length:sizeof(gp) atIndex:5];
+		} else {
+			[enc setComputePipelineState:pso_shexp_gate_add_];
+			[enc setBuffer:x_norm_buf_ offset:0 atIndex:0];
+			[enc setBuffer:gate_w_buf offset:0 atIndex:1];
+			[enc setBuffer:shexp_out_buf_ offset:0 atIndex:2];
+			[enc setBuffer:moe_out_buf offset:0 atIndex:3];
+			[enc setBytes:&gp length:sizeof(gp) atIndex:4];
+		}
 		[enc dispatchThreadgroups:MTLSizeMake(n_tokens, 1u, 1u)
 		    threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
 	}
@@ -7604,36 +7823,58 @@ private:
 
 	void encode_ffn_sublayer_impl(id<MTLComputeCommandEncoder> &enc,
 				      const MetalLayerWeights &lw,
-				      uint32_t n_tokens) const
+				      uint32_t n_tokens,
+				      bool skip_pre_norm = false,
+				      bool defer_ffn_res = false) const
 	{
-		perf_mark(enc, PerfOpBucket::LayerGlue);
-		encode_pre_ffn_norm(enc, lw, n_tokens);
+		if (!skip_pre_norm) {
+			perf_mark(enc, PerfOpBucket::LayerGlue);
+			encode_pre_ffn_norm(enc, lw, n_tokens);
+		}
+		const bool fuse_shexp_res =
+			lw.is_moe && lw.has_shared_expert && !defer_ffn_res && is_std_ffn(lw);
 		if (lw.is_moe) {
 			perf_mark(enc, PerfOpBucket::FfnRouter);
 			encode_moe_route(enc, lw, n_tokens);
 			perf_mark(enc, PerfOpBucket::FfnMlpOrExperts);
 			encode_moe_local_experts(enc, lw, n_tokens, proj_buf_);
-			if (lw.has_shared_expert)
-				encode_shared_expert_add(enc, lw, n_tokens, proj_buf_);
+			if (lw.has_shared_expert) {
+				encode_shared_expert_add(enc, lw, n_tokens, proj_buf_,
+							 fuse_shexp_res ? hidden_buf_ : nil);
+			}
 		} else {
 			perf_mark(enc, PerfOpBucket::FfnMlpOrExperts);
 			encode_dense_swiglu_body(enc, lw, n_tokens, proj_buf_);
 		}
-		perf_mark(enc, PerfOpBucket::LayerGlue);
-		encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+		if (!defer_ffn_res && !fuse_shexp_res) {
+			perf_mark(enc, PerfOpBucket::LayerGlue);
+			encode_post_ffn_residual(enc, lw, n_tokens, proj_buf_);
+		}
 	}
 
 	void encode_full_layer_impl(id<MTLComputeCommandEncoder> &enc,
 				    const MetalLayerWeights &lw,
 				    MetalLayerState &st,
-				    const SlotBatchSpec &spec) const
+				    const SlotBatchSpec &spec,
+				    bool consume_pending_res = false,
+				    bool defer_ffn_res = false) const
 	{
 		if (lw.has_ple) {
 			perf_mark(enc, PerfOpBucket::LayerGlue);
 			encode_ple_block_impl(enc, lw, st, spec);
 		}
-		encode_attention_sublayer_impl(enc, lw, st, spec);
-		encode_ffn_sublayer_impl(enc, lw, spec.n_tokens);
+		const bool fuse_intra_layer = is_std_attn_res(lw) && is_std_ffn(lw);
+		encode_attention_sublayer_impl(enc, lw, st, spec,
+					       /*consume_pending_res=*/consume_pending_res,
+					       /*skip_post_residual=*/fuse_intra_layer);
+		if (fuse_intra_layer) {
+			perf_mark(enc, PerfOpBucket::LayerGlue);
+			encode_add_rmsnorm(enc, hidden_buf_, proj_buf_, 0u, lw.ffn_norm_w,
+					   x_norm_buf_, spec.n_tokens, cfg_.d_model, cfg_.rms_eps);
+		}
+		encode_ffn_sublayer_impl(enc, lw, spec.n_tokens,
+					 /*skip_pre_norm=*/fuse_intra_layer,
+					 /*defer_ffn_res=*/defer_ffn_res);
 	}
 
 	/* ------------------------------------------------------------------ */
@@ -8968,6 +9209,15 @@ private:
 		return 0;
 	}
 
+	static bool packed_steer_has_layer(const PackedSteerMap &packed_steer, uint32_t layer)
+	{
+		for (const auto &kv : packed_steer) {
+			if (kv.first != nullptr && kv.first->layer == layer)
+				return true;
+		}
+		return false;
+	}
+
 	void encode_scope_steering(id<MTLComputeCommandEncoder> enc,
 				   uint32_t layer,
 				   const SlotBatchSpec &spec,
@@ -9323,8 +9573,11 @@ private:
 
 	/* Format-agnostic core compute pipelines */
 	id<MTLComputePipelineState> pso_rmsnorm_          = nil;
+	id<MTLComputePipelineState> pso_add_rmsnorm_          = nil;
 	id<MTLComputePipelineState> pso_split_q_          = nil;
 	id<MTLComputePipelineState> pso_rope_             = nil;
+	id<MTLComputePipelineState> pso_qk_norm_rope_         = nil;
+	id<MTLComputePipelineState> pso_qk_norm_rope_batched_ = nil;
 	id<MTLComputePipelineState> pso_kv_write_         = nil;
 	id<MTLComputePipelineState> pso_gqa_attn_         = nil;
 	id<MTLComputePipelineState> pso_swiglu_           = nil;
@@ -9338,6 +9591,7 @@ private:
 	id<MTLComputePipelineState> pso_add_f16_          = nil;
 	id<MTLComputePipelineState> pso_moe_router_       = nil;
 	id<MTLComputePipelineState> pso_shexp_gate_add_   = nil;
+	id<MTLComputePipelineState> pso_shexp_gate_add_res_   = nil;
 	id<MTLComputePipelineState> pso_moe_group_        = nil;
 	id<MTLComputePipelineState> pso_moe_gather_       = nil;
 	id<MTLComputePipelineState> pso_moe_ungroup_      = nil;
