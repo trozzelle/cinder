@@ -54,6 +54,8 @@ Prebuilt Cinder binary distributions (`cinder-<version>-macos-arm64.tar.gz`) and
 - **Mesa RADV (`radv` optional runtime):** Built on demand from Mesa via `scripts/build-radv.sh` (**MIT** and component licenses in Mesa's `licenses/` directory).
 - **`llama.cpp` Vulkan (`llama-vulkan` optional runtime):** Built on demand via `scripts/build-llama-vulkan.sh` (**MIT License**).
 - **HSA Runtime (`hsa` optional runtime):** Built on demand from `mac_linuxgpu` HSA headers (`hsa/third_party/hsa/LICENSE.txt`, **NCSA**).
+- **`Davinchy/macuda` (`libtinynv`, optional CUDA backend):** Fetched unmodified at pinned commit via `scripts/fetch-macuda.sh` (**MIT License**, `LICENSES/macuda-LICENSE.txt`, Copyright (c) 2026 Antonio Torres; C userspace NVIDIA driver ported from MIT-licensed `tinygrad`).
+- **NVIDIA GSP Firmware (`linux-firmware`, optional CUDA backend):** External runtime data files staged under `share/cinder/firmware/nvidia/<chip>/gsp/` (or `third_party/macuda/cuda-shim/libtinynv/third_party/firmware/nvidia/<chip>/gsp/`), SHA-256 verified at fetch and load time. Never statically embedded into `cinderd`; governed by NVIDIA's redistributable unmodified firmware license in `linux-firmware`.
 
 ---
 
