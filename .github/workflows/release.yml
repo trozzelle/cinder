@@ -270,6 +270,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
           KC_PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::$KC_PASS"
           P12_PATH="$SIGN_TMP/devid.p12"
           printf '%s' "$CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
           chmod 600 "$P12_PATH"
@@ -314,6 +315,7 @@ jobs:
             --keychain "$KC_PATH"
             --entitlements packaging/macos/entitlements.plist
           )
+          NOTARY_KEY_PATH=""
           if (( DO_NOTARIZE )); then
             NOTARY_KEY_PATH="$SIGN_TMP/AuthKey.p8"
             printf '%s' "$NOTARY_KEY_BASE64" | base64 --decode > "$NOTARY_KEY_PATH"
@@ -329,7 +331,7 @@ jobs:
           fi
 
           bash scripts/sign-release.sh "${SIGN_ARGS[@]}"
-
+          rm -f "${NOTARY_KEY_PATH:-}"
           echo "signed=true" >> "$GITHUB_OUTPUT"
           if (( DO_NOTARIZE )); then
             echo "notarized=true" >> "$GITHUB_OUTPUT"
@@ -422,7 +424,7 @@ jobs:
           }
           count=0
           while IFS= read -r -d '' f; do
-            file -b "$f" | grep -q 'Mach-O' || continue
+            file -b -- "$f" | grep -q 'Mach-O' || continue
             count=$((count + 1))
             minos="$(otool -l "$f" | awk '/LC_BUILD_VERSION/{f=1} f && $1 == "minos" {print $2; exit}')"
             if [[ -z "$minos" ]] || ! version_le "$minos" "$MACOS_MIN_VERSION"; then

@@ -257,12 +257,15 @@ fi
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cinder-sign-release.XXXXXX")"
 chmod 700 "$WORK_TMP"
 TMP_ARCHIVE=""
+TMP_SHA=""
 TMP_SUMS=""
 cleanup() {
-  rm -f "${TMP_ARCHIVE:-}" "${TMP_SUMS:-}"
+  rm -f "${TMP_ARCHIVE:-}" "${TMP_SHA:-}" "${TMP_SUMS:-}"
   rm -rf "$WORK_TMP"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 STAGE_ROOT=""
 ARCHIVE_DIR=""
@@ -331,6 +334,9 @@ if (( NOTARIZE )); then
   notary_auth=()
   if [[ -n "$NOTARY_PROFILE" ]]; then
     notary_auth=(--keychain-profile "$NOTARY_PROFILE")
+    if [[ -n "$KEYCHAIN" ]]; then
+      notary_auth+=(--keychain "$KEYCHAIN")
+    fi
   else
     notary_auth=(--key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID")
     if [[ -n "$NOTARY_ISSUER" ]]; then
@@ -338,26 +344,52 @@ if (( NOTARIZE )); then
     fi
   fi
 
+  submit_rc=0
   "$XCRUN_BIN" notarytool submit "$NOTARY_ZIP" \
     "${notary_auth[@]}" \
     --wait \
     --timeout "$NOTARY_TIMEOUT" \
-    --output-format json > "$NOTARY_JSON"
+    --output-format json > "$NOTARY_JSON" || submit_rc=$?
 
   notary_parsed="$(python3 - "$NOTARY_JSON" <<'PYEOF'
 import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-status = str(data.get("status", "")).strip()
-sub_id = str(data.get("id", "")).strip()
-msg = str(data.get("message", "")).strip()
-print(f"{status}\t{sub_id}\t{msg}")
+
+def clean(val):
+    return " ".join(str(val or "").split())
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+except OSError as exc:
+    print(f"io_error\n\n{clean(exc)}")
+    sys.exit(0)
+
+if not raw.strip():
+    print("empty_output\n\nnotarytool produced no output")
+    sys.exit(0)
+
+try:
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object")
+except Exception:
+    print(f"parse_error\n\n{clean(raw[:400])}")
+    sys.exit(0)
+
+print(f"{clean(data.get('status', ''))}\n{clean(data.get('id', ''))}\n{clean(data.get('message', ''))}")
 PYEOF
 )"
-  IFS=$'\t' read -r notary_status notary_id notary_msg <<<"$notary_parsed"
-  if [[ "$notary_status" != "Accepted" ]]; then
-    printf 'sign-release: notarization failed (status=%s, id=%s): %s\n' \
-      "${notary_status:-unknown}" "${notary_id:-unknown}" "${notary_msg:-no message}" >&2
+  notary_status=""
+  notary_id=""
+  notary_msg=""
+  {
+    IFS= read -r notary_status || true
+    IFS= read -r notary_id || true
+    IFS= read -r notary_msg || true
+  } <<<"$notary_parsed"
+  if (( submit_rc != 0 )) || [[ "$notary_status" != "Accepted" ]]; then
+    printf 'sign-release: notarization failed (rc=%s, status=%s, id=%s): %s\n' \
+      "$submit_rc" "${notary_status:-unknown}" "${notary_id:-unknown}" "${notary_msg:-no message}" >&2
     if [[ -n "$notary_id" ]]; then
       "$XCRUN_BIN" notarytool log "$notary_id" "${notary_auth[@]}" >&2 || true
     fi
@@ -369,26 +401,32 @@ fi
 
 if [[ -n "$ARCHIVE" ]]; then
   step "Repacking signed release archive and refreshing checksums"
-  TMP_ARCHIVE="$ARCHIVE_DIR/.${ARCHIVE_NAME}.tmp.$$"
+  TMP_ARCHIVE="$(mktemp "$ARCHIVE_DIR/.${ARCHIVE_NAME}.tmp.XXXXXX")"
   COPYFILE_DISABLE=1 tar -czf "$TMP_ARCHIVE" -C "$WORK_TMP/extract" "$TOP_DIR"
+  chmod 0644 "$TMP_ARCHIVE"
   mv -f "$TMP_ARCHIVE" "$ARCHIVE"
   TMP_ARCHIVE=""
 
-  TMP_SUMS="$ARCHIVE_DIR/.SHA256SUMS.tmp.$$"
+  TMP_SHA="$(mktemp "$ARCHIVE_DIR/.${ARCHIVE_NAME}.sha256.tmp.XXXXXX")"
+  TMP_SUMS="$(mktemp "$ARCHIVE_DIR/.SHA256SUMS.tmp.XXXXXX")"
   (
     cd "$ARCHIVE_DIR"
-    shasum -a 256 "$ARCHIVE_NAME" > "${ARCHIVE_NAME}.sha256"
+    shasum -a 256 "$ARCHIVE_NAME" > "$TMP_SHA"
+    chmod 0644 "$TMP_SHA"
+    mv -f "$TMP_SHA" "${ARCHIVE_NAME}.sha256"
     new_line="$(cat "${ARCHIVE_NAME}.sha256")"
     if [[ -f "SHA256SUMS" ]]; then
-      awk -v name="$ARCHIVE_NAME" '$2 != name' SHA256SUMS > "$TMP_SUMS"
+      awk -v name="$ARCHIVE_NAME" '$2 != name && $2 != "*" name' SHA256SUMS > "$TMP_SUMS"
       printf '%s\n' "$new_line" >> "$TMP_SUMS"
-      mv -f "$TMP_SUMS" "SHA256SUMS"
     else
-      printf '%s\n' "$new_line" > "SHA256SUMS"
+      printf '%s\n' "$new_line" > "$TMP_SUMS"
     fi
+    chmod 0644 "$TMP_SUMS"
+    mv -f "$TMP_SUMS" "SHA256SUMS"
     shasum -a 256 -c "${ARCHIVE_NAME}.sha256" >/dev/null
     shasum -a 256 -c "SHA256SUMS" >/dev/null
   )
+  TMP_SHA=""
   TMP_SUMS=""
 fi
 

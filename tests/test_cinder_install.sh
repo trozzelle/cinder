@@ -458,9 +458,14 @@ cat > "$SIGN_STUB_DIR/fake-xcrun" <<'STUBEOF'
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_XCRUN_LOG"
 if [[ "$1" == "notarytool" && "$2" == "submit" ]]; then
+  if [[ -n "${FAKE_NOTARY_RAW_OUTPUT:-}" ]]; then
+    printf '%s\n' "$FAKE_NOTARY_RAW_OUTPUT"
+    exit "${FAKE_NOTARY_EXIT:-1}"
+  fi
   status="${FAKE_NOTARY_STATUS:-Accepted}"
   printf '{"id":"sub-test-123","status":"%s","message":"mock result"}\n' "$status"
-  exit 0
+  [[ "$status" == "Accepted" ]] && exit 0
+  exit "${FAKE_NOTARY_EXIT:-1}"
 fi
 if [[ "$1" == "notarytool" && "$2" == "log" ]]; then
   printf '{"issues":[{"severity":"Error","message":"mock rejection"}]}\n'
@@ -516,7 +521,7 @@ assert len(xc_lines) == 1 and "notarytool submit" in xc_lines[0], f"unexpected x
 assert "--key-id TESTKEY123" in xc_lines[0] and "--issuer" not in xc_lines[0], f"unexpected notary args: {xc_lines[0]}"
 PYEOF
 
-# Invalid notarization status must fail non-zero, invoke notarytool log, and leak zero temp dirs
+# Invalid notarization status (non-zero notarytool exit) must fail, invoke notarytool log, and leak zero temp dirs
 : > "$XCRUN_LOG"
 if TMPDIR="$SIGN_TMP_SANDBOX" \
     CINDER_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" \
@@ -536,5 +541,32 @@ fi
 grep -q "notarytool log sub-test-123" "$XCRUN_LOG" || fail "sign-release.sh did not fetch notarytool log on Invalid status"
 grep -q -- "--issuer 00000000-0000-0000-0000-000000000000" "$XCRUN_LOG" || fail "sign-release.sh did not forward --notary-issuer"
 [[ -z "$(ls -A "$SIGN_TMP_SANDBOX")" ]] || fail "sign-release.sh leaked temp dir after Invalid notarization"
+
+# Non-JSON notarytool transport/auth error must fail cleanly (no Python traceback) and leak zero temp dirs
+: > "$XCRUN_LOG"
+FAKE_KEYCHAIN="$SIGN_STUB_DIR/fake.keychain-db"
+: > "$FAKE_KEYCHAIN"
+raw_err_out="$TMP_ROOT/notary_raw_err.log"
+if TMPDIR="$SIGN_TMP_SANDBOX" \
+    CINDER_CODESIGN_BIN="$SIGN_STUB_DIR/fake-codesign" \
+    CINDER_XCRUN_BIN="$SIGN_STUB_DIR/fake-xcrun" \
+    FAKE_CODESIGN_LOG="$CODESIGN_LOG" \
+    FAKE_XCRUN_LOG="$XCRUN_LOG" \
+    FAKE_NOTARY_RAW_OUTPUT="Error: HTTP 401 unauthorized" \
+    bash "$ROOT/scripts/sign-release.sh" \
+      --archive "$SIGN_DIST/cinder-0.1.0-test-macos-arm64.tar.gz" \
+      --identity "Developer ID Application: Test Signer (TEAM123456)" \
+      --notarize \
+      --notary-profile "cinder-notary" \
+      --keychain "$FAKE_KEYCHAIN" >"$raw_err_out" 2>&1; then
+  fail "sign-release.sh must fail when notarytool returns non-JSON error"
+fi
+grep -q "status=parse_error, id=unknown): Error: HTTP 401 unauthorized" "$raw_err_out" || \
+  fail "sign-release.sh did not report parse_error cleanly on non-JSON notarytool output"
+! grep -q "Traceback" "$raw_err_out" || fail "sign-release.sh leaked a Python traceback on non-JSON notarytool output"
+! grep -q "notarytool log" "$XCRUN_LOG" || fail "sign-release.sh unexpectedly called notarytool log without submission id"
+grep -q -- "--keychain-profile cinder-notary --keychain $FAKE_KEYCHAIN" "$XCRUN_LOG" || \
+  fail "sign-release.sh did not forward --keychain with --notary-profile"
+[[ -z "$(ls -A "$SIGN_TMP_SANDBOX")" ]] || fail "sign-release.sh leaked temp dir after non-JSON notarization failure"
 
 echo "=== ALL test_cinder_install.sh PASSED ==="
