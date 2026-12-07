@@ -153,6 +153,30 @@ enum cinder_op {
 
 	/* Reserved for Stage 2 (IOSurface zero-copy) */
 	CINDER_OP_IMPORT_IOSURF     = 0x200,
+
+	/* Path 3: Native Compute / CUDA (libtinynv via cinderd_cuda) */
+	CINDER_OP_CUDA_INFO           = 0x300,
+	CINDER_OP_CUDA_MEM_INFO       = 0x301,
+	CINDER_OP_CUDA_MALLOC         = 0x302,
+	CINDER_OP_CUDA_FREE           = 0x303,
+	CINDER_OP_CUDA_MEMCPY_HTOD    = 0x304,
+	CINDER_OP_CUDA_MEMCPY_DTOH    = 0x305,
+	CINDER_OP_CUDA_MEMCPY_DTOD    = 0x306,
+	CINDER_OP_CUDA_MEMSET         = 0x307,
+	CINDER_OP_CUDA_MODULE_LOAD    = 0x308,
+	CINDER_OP_CUDA_MODULE_UNLOAD  = 0x309,
+	CINDER_OP_CUDA_GET_KERNEL     = 0x30A,
+	CINDER_OP_CUDA_LAUNCH         = 0x30B,
+	CINDER_OP_CUDA_STREAM_CREATE  = 0x30C,
+	CINDER_OP_CUDA_STREAM_DESTROY = 0x30D,
+	CINDER_OP_CUDA_EVENT_CREATE   = 0x30E,
+	CINDER_OP_CUDA_EVENT_DESTROY  = 0x30F,
+	CINDER_OP_CUDA_EVENT_RECORD   = 0x310,
+	CINDER_OP_CUDA_EVENT_SYNC     = 0x311,
+	CINDER_OP_CUDA_GRAPH_BEGIN    = 0x312,
+	CINDER_OP_CUDA_GRAPH_END      = 0x313,
+	CINDER_OP_CUDA_GRAPH_LAUNCH   = 0x314,
+	CINDER_OP_CUDA_GRAPH_DESTROY  = 0x315,
 };
 
 struct cinder_msg_hdr {
@@ -660,6 +684,189 @@ struct cinder_hsa_bo_map_cpu_resp {
 	uint32_t nextents;
 	uint32_t reserved;
 };
+
+/* ------------------------------------------------------------------------- */
+/* Path 3: Native Compute / CUDA payloads (0x300..0x315)                     */
+/* ------------------------------------------------------------------------- */
+
+#define CINDER_CUDA_MAX_KERNEL_PARAMS 64u
+#define CINDER_CUDA_MAX_CHUNK_BYTES   (16u * 1024u * 1024u)
+
+struct cinder_cuda_info_resp {
+	uint16_t vendor_id;
+	uint16_t device_id;
+	uint8_t  revision_id;
+	uint8_t  reserved0[3];
+	uint32_t cc_major;
+	uint32_t cc_minor;
+	uint32_t sm_count;
+	uint32_t warp_size;
+	uint32_t max_threads_per_block;
+	uint32_t max_shared_per_block;
+	uint32_t max_shared_per_sm;
+	uint32_t reserved1;
+	uint64_t total_mem;
+	uint64_t reserved_tail[2];
+	char     name[256];
+};
+
+struct cinder_cuda_mem_info_resp {
+	uint64_t free_bytes;
+	uint64_t total_bytes;
+};
+
+struct cinder_cuda_malloc_req {
+	uint64_t nbytes;
+};
+
+struct cinder_cuda_malloc_resp {
+	uint64_t devptr;
+};
+
+struct cinder_cuda_free_req {
+	uint64_t devptr;
+};
+
+struct cinder_cuda_handle_req {
+	uint64_t handle;
+};
+
+struct cinder_cuda_handle_resp {
+	uint64_t handle;
+};
+
+struct cinder_cuda_create_req {
+	uint32_t flags;
+	uint32_t reserved;
+};
+
+/* Followed by `nbytes` bytes of host data (<= CINDER_CUDA_MAX_CHUNK_BYTES). */
+struct cinder_cuda_memcpy_htod_req {
+	uint64_t stream_id;
+	uint64_t dst_devptr;
+	uint64_t nbytes;
+};
+
+/* Reply payload is `nbytes` raw bytes (<= CINDER_CUDA_MAX_CHUNK_BYTES). */
+struct cinder_cuda_memcpy_dtoh_req {
+	uint64_t stream_id;
+	uint64_t src_devptr;
+	uint64_t nbytes;
+};
+
+struct cinder_cuda_memcpy_dtod_req {
+	uint64_t stream_id;
+	uint64_t dst_devptr;
+	uint64_t src_devptr;
+	uint64_t nbytes;
+};
+
+struct cinder_cuda_memset_req {
+	uint64_t stream_id;
+	uint64_t dst_devptr;
+	uint64_t nbytes;
+	uint32_t value;
+	uint32_t reserved;
+};
+
+/* Followed by `nbytes` bytes of raw cubin ELF (<= CINDER_CUDA_MAX_CHUNK_BYTES). */
+struct cinder_cuda_module_load_req {
+	uint64_t nbytes;
+};
+
+/* Followed by `name_len` UTF-8 bytes (no trailing NUL required). */
+struct cinder_cuda_get_kernel_req {
+	uint64_t module_id;
+	uint32_t name_len;
+	uint32_t reserved;
+};
+
+struct cinder_cuda_param_desc {
+	uint32_t offset;
+	uint32_t size;
+};
+
+struct cinder_cuda_get_kernel_resp {
+	uint64_t                      kernel_id;
+	uint32_t                      num_params;
+	uint32_t                      param_base;
+	uint32_t                      regs;
+	uint32_t                      static_smem;
+	uint32_t                      max_threads;
+	uint32_t                      reserved;
+	struct cinder_cuda_param_desc params[CINDER_CUDA_MAX_KERNEL_PARAMS];
+};
+
+/* Followed by `params_len` bytes of packed kernel arguments. */
+struct cinder_cuda_launch_req {
+	uint64_t stream_id;
+	uint64_t kernel_id;
+	uint32_t gx;
+	uint32_t gy;
+	uint32_t gz;
+	uint32_t bx;
+	uint32_t by;
+	uint32_t bz;
+	uint32_t dyn_smem;
+	uint32_t params_len;
+};
+
+struct cinder_cuda_event_record_req {
+	uint64_t event_id;
+	uint64_t stream_id;
+};
+
+struct cinder_cuda_graph_begin_req {
+	uint64_t stream_id;
+	uint32_t mode;
+	uint32_t reserved;
+};
+
+struct cinder_cuda_graph_launch_req {
+	uint64_t graph_id;
+	uint64_t stream_id;
+};
+
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_info_resp) == 320,
+		     "cinder_cuda_info_resp must be 320 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_mem_info_resp) == 16,
+		     "cinder_cuda_mem_info_resp must be 16 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_malloc_req) == 8,
+		     "cinder_cuda_malloc_req must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_malloc_resp) == 8,
+		     "cinder_cuda_malloc_resp must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_free_req) == 8,
+		     "cinder_cuda_free_req must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_handle_req) == 8,
+		     "cinder_cuda_handle_req must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_handle_resp) == 8,
+		     "cinder_cuda_handle_resp must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_create_req) == 8,
+		     "cinder_cuda_create_req must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_memcpy_htod_req) == 24,
+		     "cinder_cuda_memcpy_htod_req must be 24 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_memcpy_dtoh_req) == 24,
+		     "cinder_cuda_memcpy_dtoh_req must be 24 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_memcpy_dtod_req) == 32,
+		     "cinder_cuda_memcpy_dtod_req must be 32 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_memset_req) == 32,
+		     "cinder_cuda_memset_req must be 32 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_module_load_req) == 8,
+		     "cinder_cuda_module_load_req must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_get_kernel_req) == 16,
+		     "cinder_cuda_get_kernel_req must be 16 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_param_desc) == 8,
+		     "cinder_cuda_param_desc must be 8 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_get_kernel_resp) == 544,
+		     "cinder_cuda_get_kernel_resp must be 544 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_launch_req) == 48,
+		     "cinder_cuda_launch_req must be 48 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_event_record_req) == 16,
+		     "cinder_cuda_event_record_req must be 16 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_graph_begin_req) == 16,
+		     "cinder_cuda_graph_begin_req must be 16 bytes");
+CINDER_STATIC_ASSERT(sizeof(struct cinder_cuda_graph_launch_req) == 16,
+		     "cinder_cuda_graph_launch_req must be 16 bytes");
 
 /* ------------------------------------------------------------------------- */
 /* Cinder Wire Module Interface: Codec & Inline-16 Extent Coalescer (5)      */

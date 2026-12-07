@@ -1829,6 +1829,84 @@ static void test_power_wire_contracts(void)
 	CHECK(t.sensor_valid_mask == ((1u << 7) | (1u << 8)), "sensor valid bits");
 }
 
+static void cuda_wire_mock_on_request(struct cinder_peer *peer,
+				      const struct cinder_msg_hdr *hdr,
+				      const uint8_t *payload,
+				      void *user_ctx)
+{
+	(void)payload;
+	(void)user_ctx;
+	if (hdr->op == CINDER_OP_CUDA_INFO) {
+		struct cinder_cuda_info_resp resp;
+		memset(&resp, 0, sizeof(resp));
+		resp.vendor_id             = 0x10deu;
+		resp.device_id             = 0x2204u;
+		resp.revision_id           = 0xa1u;
+		resp.cc_major              = 8u;
+		resp.cc_minor              = 6u;
+		resp.sm_count              = 82u;
+		resp.warp_size             = 32u;
+		resp.max_threads_per_block = 1024u;
+		resp.max_shared_per_block  = 49152u;
+		resp.max_shared_per_sm     = 101376u;
+		resp.total_mem             = 24ULL << 30;
+		snprintf(resp.name, sizeof(resp.name), "NVIDIA GeForce RTX 3090");
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0,
+					       &resp, (uint32_t)sizeof(resp));
+		return;
+	}
+	(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOSYS, NULL, 0u);
+}
+
+struct cuda_peer_thr_arg { int fd; };
+
+static void *cuda_peer_thread_fn(void *arg)
+{
+	struct cuda_peer_thr_arg *a = (struct cuda_peer_thr_arg *)arg;
+	struct cinder_peer_callbacks cb = { .on_request = cuda_wire_mock_on_request };
+	(void)cinder_peer_serve(a->fd, NULL, &cb, NULL);
+	return NULL;
+}
+
+static void test_cuda_wire_contracts(void)
+{
+	CHECK(CINDER_OP_CUDA_INFO == 0x300u, "CUDA_INFO opcode mismatch");
+	CHECK(CINDER_OP_CUDA_GRAPH_DESTROY == 0x315u, "CUDA_GRAPH_DESTROY opcode mismatch");
+	CHECK(CINDER_OP_IMPORT_IOSURF == 0x200u, "IMPORT_IOSURF must stay at 0x200");
+	CHECK(CINDER_CUDA_MAX_CHUNK_BYTES <= CINDER_MAX_PAYLOAD_BYTES,
+	      "CUDA chunk size must fit inside CINDER_MAX_PAYLOAD_BYTES");
+
+	int sv[2] = { -1, -1 };
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair failed");
+
+	struct cuda_peer_thr_arg targ = { .fd = sv[1] };
+	pthread_t thr;
+	CHECK(pthread_create(&thr, NULL, cuda_peer_thread_fn, &targ) == 0, "pthread_create failed");
+
+	struct cinder_client_opts opts = {
+		.adopted_fd = sv[0],
+		.flags      = CINDER_CLIENT_ADOPT_FD | CINDER_CLIENT_SYNC_ONLY,
+		.timeout_ms = 2000u,
+	};
+	struct cinder_client *cli = NULL;
+	CHECK(cinder_client_open(&opts, &cli) == 0 && cli != NULL, "cinder_client_open failed");
+
+	struct cinder_cuda_info_resp got;
+	memset(&got, 0, sizeof(got));
+	CHECK(cinder_client_call(cli, CINDER_OP_CUDA_INFO, NULL, 0u,
+				 &got, (uint32_t)sizeof(got)) == 0,
+	      "CUDA_INFO call failed");
+	CHECK(got.vendor_id == 0x10deu && got.device_id == 0x2204u &&
+	      got.revision_id == 0xa1u && got.cc_major == 8u && got.cc_minor == 6u &&
+	      got.sm_count == 82u && got.warp_size == 32u &&
+	      got.total_mem == (24ULL << 30) &&
+	      strcmp(got.name, "NVIDIA GeForce RTX 3090") == 0,
+	      "CUDA_INFO payload round-trip mismatch");
+
+	cinder_client_close(cli);
+	pthread_join(thr, NULL);
+}
+
 int main(void)
 {
 	test_errno_and_strerror();
@@ -1843,9 +1921,10 @@ int main(void)
 	test_split_header_and_helpers();
 	test_concurrent_close_and_map_stress();
 	test_power_wire_contracts();
+	test_cuda_wire_contracts();
 
 	if (g_failures == 0) {
-		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (12/12 suites)\n");
+		printf("ALL CINDER WIRE v2 OFFLINE TESTS PASSED (13/13 suites)\n");
 		return 0;
 	}
 	fprintf(stderr, "CINDER WIRE v2 TESTS FAILED (%d failures)\n", g_failures);
