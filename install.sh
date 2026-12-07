@@ -22,7 +22,7 @@ STAGE_EXISTING=0
 
 TINYGPU_PINNED_COMMIT="c0d024f9ff0e1dc8fdf217f255da7101d91e8323"
 TINYGPU_ZIP_SHA256="0c47285e2232643210555cf30ce08289b9e55da261c300e0c82e8448a359a21f"
-TINYGPU_ZIP_URL="https://github.com/tinygrad/tinygpu_releases/raw/${TINYGPU_PINNED_COMMIT}/TinyGPU.zip"
+TINYGPU_ZIP_URL="${CINDER_TINYGPU_ZIP_URL:-https://github.com/tinygrad/tinygpu_releases/raw/${TINYGPU_PINNED_COMMIT}/TinyGPU.zip}"
 TINYGPU_TEAM_ID="9YG3G8543N"
 TINYGPU_APP="/Applications/TinyGPU.app"
 if [[ -n "${CINDER_TINYGPU_APP:-}" ]]; then
@@ -237,8 +237,7 @@ install_tinygpu_app() {
 
   step "Installing unmodified Apple-signed TinyGPU.app"
   _TINYGPU_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cinder-tinygpu.XXXXXX")"
-  trap cleanup_tinygpu_tmp RETURN EXIT
-
+  trap cleanup_tinygpu_tmp EXIT
   local zip_path="$_TINYGPU_TMP_DIR/TinyGPU.zip"
   local stage_dir="$_TINYGPU_TMP_DIR/stage"
   mkdir -p "$stage_dir"
@@ -284,6 +283,7 @@ install_tinygpu_app() {
   else
     echo "    Warning: TinyGPU install returned exit code $rc (continuing; check with 'cinder doctor')." >&2
   fi
+  cleanup_tinygpu_tmp
 }
 
 if (( NO_DEPS == 0 )); then

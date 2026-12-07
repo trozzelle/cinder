@@ -10,8 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
 SYSROOT="${CINDER_ROCM_SYSROOT:-$ROOT/build/rocm-sysroot}"
+while [[ "$SYSROOT" == */ && "$SYSROOT" != "/" ]]; do SYSROOT="${SYSROOT%/}"; done
 ROCM_DIR="$SYSROOT/opt/rocm-7.0.0"
-
 ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/7.0/pool/main}"
 HIP_DEV_DEB="hip-dev_7.0.51831.70000-38~24.04_amd64.deb"
 HIP_DEV_SHA256="6b4695f295c94efd1e19d0507d4a1523e4589dfda903977bca6a058dd3f21288"
@@ -43,7 +43,12 @@ if [[ -f "$ROCM_DIR/include/hip/hip_runtime.h" ]] &&
   echo "fetch-rocm-sysroot: already present at $ROCM_DIR"
 else
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cinder-rocm.XXXXXX")"
-  trap 'rm -rf "$WORK_DIR"' EXIT
+  STAGE_SYSROOT=""
+  cleanup_rocm_work() {
+    rm -rf "$WORK_DIR"
+    [[ -z "$STAGE_SYSROOT" ]] || rm -rf "$STAGE_SYSROOT"
+  }
+  trap cleanup_rocm_work EXIT
 
   # Download and verify every package before creating or mutating $SYSROOT.
   for entry in \
@@ -58,7 +63,10 @@ else
     verify_sha256 "$WORK_DIR/$deb_name" "$expected_sha256"
   done
 
-  mkdir -p "$SYSROOT"
+  mkdir -p "$(dirname "$SYSROOT")"
+  STAGE_SYSROOT="${SYSROOT}.tmp.$$"
+  rm -rf "$STAGE_SYSROOT"
+  mkdir -p "$STAGE_SYSROOT"
   for deb_name in "$HIP_DEV_DEB" "$DEV_LIBS_DEB"; do
     extract_dir="$WORK_DIR/extract-${deb_name%.deb}"
     mkdir -p "$extract_dir"
@@ -67,10 +75,14 @@ else
       ar x "$WORK_DIR/$deb_name"
       shopt -s nullglob
       for archive in data.tar.*; do
-        tar -xf "$archive" -C "$SYSROOT"
+        tar -xf "$archive" -C "$STAGE_SYSROOT"
       done
     )
   done
+
+  rm -rf "$SYSROOT"
+  mv "$STAGE_SYSROOT" "$SYSROOT"
+  STAGE_SYSROOT=""
 fi
 
 # Ensure both <rocm>/amdgcn/bitcode and <rocm>/lib/llvm/amdgcn/bitcode resolve.

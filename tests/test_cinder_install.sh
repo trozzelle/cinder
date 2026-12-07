@@ -295,7 +295,7 @@ if bash "$ROOT/scripts/render-homebrew-formula.sh" \
 fi
 
 # 9. Supply-chain pinning and SHA-256 tamper rejection (offline)
-echo "  [9/9] testing supply-chain pins and fetch-rocm-sysroot SHA-256 rejection"
+echo "  [9/9] testing supply-chain pins and SHA-256 tamper rejection"
 for script in \
   "$ROOT/install.sh" \
   "$ROOT/scripts/fetch-rocm-sysroot.sh" \
@@ -316,11 +316,30 @@ fi
 grep -q "SHA-256 mismatch" <<<"$tamper_out" || fail "expected SHA-256 mismatch message, got: $tamper_out"
 [[ ! -e "$TAMPER_SYSROOT" ]] || fail "fetch-rocm-sysroot.sh must not create sysroot on SHA-256 mismatch"
 
+FAKE_TINYGPU_ZIP="$TMP_ROOT/fake-TinyGPU.zip"
+printf 'tampered TinyGPU.zip payload\n' > "$FAKE_TINYGPU_ZIP"
+TINYGPU_TMP_SANDBOX="$TMP_ROOT/tinygpu-tmp"
+mkdir -p "$TINYGPU_TMP_SANDBOX"
+TAMPER_TINYGPU_APP="$TMP_ROOT/TamperTinyGPU.app"
+if tiny_out="$(TMPDIR="$TINYGPU_TMP_SANDBOX" \
+    CINDER_TINYGPU_APP="$TAMPER_TINYGPU_APP" \
+    CINDER_TINYGPU_ZIP_URL="file://$FAKE_TINYGPU_ZIP" \
+    bash "$ROOT/install.sh" --no-hip --no-symlink --prefix "$TMP_ROOT/tiny-prefix" 2>&1)"; then
+  fail "install.sh should reject tampered TinyGPU.zip payload"
+fi
+grep -q "TinyGPU.zip SHA-256 mismatch" <<<"$tiny_out" || fail "expected TinyGPU.zip SHA-256 mismatch, got: $tiny_out"
+[[ ! -e "$TAMPER_TINYGPU_APP" ]] || fail "install.sh must not install TinyGPU.app on SHA-256 mismatch"
+[[ -z "$(ls -A "$TINYGPU_TMP_SANDBOX")" ]] || fail "install.sh leaked temp dir on TinyGPU.zip SHA-256 mismatch"
+
 grep -q 'PNPM_VERSION="10\.30\.3"' "$ROOT/scripts/build-loom-serve.sh" ||
   fail "build-loom-serve.sh must pin exact pnpm version"
 grep -q '"Mako==\$MAKO_VERSION"' "$ROOT/scripts/build-radv.sh" ||
   fail "build-radv.sh must pin exact Mako version"
 grep -q -- '--no-deps' "$ROOT/scripts/build-radv.sh" ||
   fail "build-radv.sh must pass --no-deps for pinned Python closure"
+grep -q 'find_python310' "$ROOT/scripts/build-radv.sh" ||
+  fail "build-radv.sh must select Python >= 3.10 for pinned generators"
+grep -q 'venv_matches_pins' "$ROOT/scripts/build-radv.sh" ||
+  fail "build-radv.sh must verify cached venv package versions"
 
 echo "=== ALL test_cinder_install.sh PASSED ==="

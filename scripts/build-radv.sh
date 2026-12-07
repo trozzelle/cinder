@@ -78,18 +78,64 @@ MARKUPSAFE_VERSION="3.0.4"
 PYYAML_VERSION="6.0.4"
 PACKAGING_VERSION="26.4"
 
+find_python310() {
+  local cand
+  for cand in \
+    python3.16 python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 \
+    /opt/homebrew/opt/python@3/bin/python3 \
+    /usr/local/opt/python@3/bin/python3 \
+    python3; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      if "$cand" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        command -v "$cand"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+venv_matches_pins() {
+  local py="$1"
+  [[ -x "$py" ]] || return 1
+  "$py" - "$MAKO_VERSION" "$MARKUPSAFE_VERSION" "$PYYAML_VERSION" "$PACKAGING_VERSION" <<'PYEOF' 2>/dev/null
+import importlib.metadata as md
+import sys
+
+if sys.version_info < (3, 10):
+    sys.exit(1)
+
+import mako, markupsafe, yaml, packaging
+
+want = {
+    "Mako": sys.argv[1],
+    "MarkupSafe": sys.argv[2],
+    "PyYAML": sys.argv[3],
+    "packaging": sys.argv[4],
+}
+for pkg, ver in want.items():
+    if md.version(pkg) != ver:
+        sys.exit(1)
+PYEOF
+}
+
 step "Python generators environment (mako, PyYAML, packaging)"
-python=python3
-if ! python3 -c 'import mako, yaml, packaging' 2>/dev/null; then
-  if [[ ! -x "$OUT/venv/bin/python" ]] || ! "$OUT/venv/bin/python" -c 'import mako, yaml, packaging' 2>/dev/null; then
+base_python="$(find_python310)" || die "Python >= 3.10 not found (brew install python)"
+python="$base_python"
+if ! "$base_python" -c 'import mako, markupsafe, yaml, packaging' 2>/dev/null; then
+  if ! venv_matches_pins "$OUT/venv/bin/python"; then
     echo "    creating $OUT/venv with Mako==$MAKO_VERSION, MarkupSafe==$MARKUPSAFE_VERSION, PyYAML==$PYYAML_VERSION, packaging==$PACKAGING_VERSION"
     mkdir -p "$OUT"
-    python3 -m venv "$OUT/venv"
+    rm -rf "$OUT/venv"
+    trap 'rm -rf "$OUT/venv"' EXIT
+    "$base_python" -m venv "$OUT/venv"
     "$OUT/venv/bin/pip" install --quiet --no-deps \
       "Mako==$MAKO_VERSION" \
       "MarkupSafe==$MARKUPSAFE_VERSION" \
       "PyYAML==$PYYAML_VERSION" \
       "packaging==$PACKAGING_VERSION"
+    venv_matches_pins "$OUT/venv/bin/python" || die "pinned Python generators check failed in $OUT/venv"
+    trap - EXIT
   fi
   python="$OUT/venv/bin/python"
   export PATH="$OUT/venv/bin:$PATH"
