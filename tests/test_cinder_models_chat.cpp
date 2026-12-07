@@ -1363,6 +1363,9 @@ void test_parse_hf_model_ref()
 		"owner/repo:Q4/K",                    /* slash in quant */
 		"owner/repo:-Q4",                     /* flag-like quant */
 		"owner/repo:Q4*",                     /* glob in quant */
+		"owner/repo:.",                       /* dot quant */
+		"owner/repo:.gguf",                   /* bare .gguf suffix */
+		"owner/repo:.GGUF",
 		"owner\\repo",                        /* backslash */
 		"owner/re po",                        /* whitespace */
 		"owner/repo\n",                       /* control char */
@@ -1529,6 +1532,11 @@ void test_resolve_or_pull_model_arg()
 	/* The cached quant now resolves by its plain id without another pull. */
 	const size_t after_q4 = srv.request_count();
 	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF:Q4_K_M", models_dir, true, &attempted, &err) == q4);
+	assert(!attempted && srv.request_count() == after_q4);
+	/* Single-quant repo pinned at the matching @rev also resolves unambiguously (zero network). */
+	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF@dev", models_dir, false, &attempted, &err) == q4);
+	assert(!attempted && srv.request_count() == after_q4);
+	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF@other", models_dir, false, &attempted, &err).empty());
 	assert(!attempted && srv.request_count() == after_q4);
 
 	/* 7b. A ":quant" carrying the .gguf filename resolves to the cached tag-id entry, both right

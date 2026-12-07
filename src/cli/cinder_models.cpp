@@ -1332,7 +1332,8 @@ bool parse_hf_model_ref(const std::string &arg,
 			return false;
 		head  = arg.substr(0u, colon);
 		quant = arg.substr(colon + 1u);
-		if (quant.empty() || quant.front() == '-')
+		if (quant.empty() || quant.front() == '-' || quant == "." || quant == ".." ||
+		    (ends_with_ci(quant, ".gguf") && quant.size() == 5u))
 			return false;
 		for (char c : quant) {
 			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-'))
@@ -1371,7 +1372,7 @@ bool auto_pull_disabled_by_env()
 std::string normalize_quant_selector(const std::string &quant)
 {
 	std::string q = quant;
-	if (ends_with_ci(q, ".gguf"))
+	if (q.size() > 5u && ends_with_ci(q, ".gguf"))
 		q.resize(q.size() - 5u);
 	return q;
 }
@@ -1382,10 +1383,26 @@ std::string find_cached_at_revision(const std::string &models_dir,
 				    const std::string &quant,
 				    const std::string &rev)
 {
+	const auto cached = list_cached_models(models_dir);
 	const std::string want = lower_ascii(quant.empty() ? repo : repo + ":" + quant);
-	for (const auto &m : list_cached_models(models_dir)) {
+	for (const auto &m : cached) {
 		if (m.revision == rev && lower_ascii(m.id) == want)
 			return m.entry_path;
+	}
+	/* Mirror resolve_model_arg()'s unambiguous single-quant fallback when no :quant was given. */
+	if (quant.empty()) {
+		const std::string prefix = lower_ascii(repo) + ":";
+		std::string hit;
+		size_t count = 0u;
+		for (const auto &m : cached) {
+			if (starts_with_ci(m.id, prefix)) {
+				if (m.revision == rev)
+					hit = m.entry_path;
+				++count;
+			}
+		}
+		if (count == 1u && !hit.empty())
+			return hit;
 	}
 	return {};
 }
