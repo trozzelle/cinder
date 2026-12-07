@@ -382,6 +382,17 @@ bool validate_repo_and_rev(const std::string &spec,
 	return true;
 }
 
+/* Hub base URL: $HF_ENDPOINT (HF tooling convention, e.g. a mirror) or https://huggingface.co. */
+std::string hf_endpoint()
+{
+	std::string base = "https://huggingface.co";
+	if (const char *env = std::getenv("HF_ENDPOINT"); env && env[0] != '\0')
+		base = env;
+	while (base.size() > 1u && base.back() == '/')
+		base.pop_back();
+	return base;
+}
+
 std::string url_encode_path(std::string_view rel_path)
 {
 	static const char kHex[] = "0123456789ABCDEF";
@@ -1293,6 +1304,143 @@ std::string resolve_model_arg(const std::string &model_arg, const std::string &m
 	return {};
 }
 
+bool parse_hf_model_ref(const std::string &arg,
+			std::string &out_repo,
+			std::string &out_rev,
+			std::string &out_file_filter)
+{
+	out_repo.clear();
+	out_rev.clear();
+	out_file_filter.clear();
+
+	if (arg.empty() || arg.front() == '/' || arg.front() == '~' || arg.front() == '-' ||
+	    arg.rfind("./", 0u) == 0u || arg.rfind("../", 0u) == 0u)
+		return false;
+	if (arg.find("..") != std::string::npos || arg.find('\\') != std::string::npos ||
+	    arg.find("://") != std::string::npos)
+		return false;
+	for (unsigned char c : arg) {
+		if (c < 0x20u || c == 0x7fu || std::isspace(c))
+			return false;
+	}
+
+	/* owner/repo[@rev][:quant]: the quant selector follows the only ':'. */
+	std::string head = arg;
+	std::string quant;
+	if (const size_t colon = arg.find(':'); colon != std::string::npos) {
+		if (arg.find(':', colon + 1u) != std::string::npos)
+			return false;
+		head  = arg.substr(0u, colon);
+		quant = arg.substr(colon + 1u);
+		if (quant.empty() || quant.front() == '-')
+			return false;
+		for (char c : quant) {
+			if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-'))
+				return false;
+		}
+	}
+
+	std::string repo;
+	std::string rev;
+	std::string verr;
+	if (!validate_repo_and_rev(head, repo, rev, verr))
+		return false;
+	const std::string name = repo.substr(repo.find('/') + 1u);
+	if (ends_with_ci(name, ".gguf") || ends_with_ci(name, ".safetensors") || ends_with_ci(name, ".bin"))
+		return false;
+
+	out_repo        = repo;
+	out_rev         = (head.find('@') != std::string::npos) ? rev : std::string();
+	out_file_filter = quant;
+	return true;
+}
+
+namespace {
+
+bool auto_pull_disabled_by_env()
+{
+	const char *env = std::getenv("CINDER_NO_AUTO_PULL");
+	if (!env || env[0] == '\0')
+		return false;
+	const std::string v = lower_ascii(env);
+	return v == "1" || v == "true" || v == "yes";
+}
+
+/* Runs cmd_pull with its progress/summary output redirected to stderr so it never mixes with the
+ * stdout of the command that triggered the pull (e.g. `cinder infer`). */
+int run_pull_stdout_to_stderr(const InstallPaths &paths, const std::vector<std::string> &pull_args)
+{
+	std::fflush(stdout);
+	std::fflush(stderr);
+	const int saved = ::dup(STDOUT_FILENO);
+	if (saved >= 0 && ::dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+		::close(saved);
+		return cmd_pull(paths, pull_args);
+	}
+	const int rc = cmd_pull(paths, pull_args);
+	std::fflush(stdout);
+	if (saved >= 0) {
+		::dup2(saved, STDOUT_FILENO);
+		::close(saved);
+	}
+	return rc;
+}
+
+} /* namespace */
+
+std::string resolve_or_pull_model_arg(const InstallPaths &paths,
+				      const std::string &model_arg,
+				      const std::string &models_dir,
+				      bool allow_auto_pull,
+				      bool *out_pull_attempted,
+				      std::string *err)
+{
+	if (out_pull_attempted)
+		*out_pull_attempted = false;
+	set_err(err, std::string());
+
+	std::string resolved = resolve_model_arg(model_arg, models_dir);
+	if (!resolved.empty())
+		return resolved;
+	if (!allow_auto_pull || models_dir.empty() || auto_pull_disabled_by_env())
+		return {};
+
+	std::string repo;
+	std::string rev;
+	std::string quant;
+	if (!parse_hf_model_ref(model_arg, repo, rev, quant))
+		return {};
+
+	if (out_pull_attempted)
+		*out_pull_attempted = true;
+	std::fprintf(stderr,
+		     "cinder: model '%s' is not cached; pulling from Hugging Face "
+		     "(disable with --no-pull or CINDER_NO_AUTO_PULL=1)\n",
+		     model_arg.c_str());
+
+	std::vector<std::string> pull_args;
+	pull_args.push_back(rev.empty() ? repo : repo + "@" + rev);
+	pull_args.push_back("--dir");
+	pull_args.push_back(models_dir);
+	if (!quant.empty()) {
+		pull_args.push_back("--file");
+		pull_args.push_back(quant);
+	}
+	const int rc = run_pull_stdout_to_stderr(paths, pull_args);
+	if (rc != 0) {
+		set_err(err, "failed to pull '" + model_arg + "' from Hugging Face (exit " +
+				     std::to_string(rc) + ")");
+		return {};
+	}
+
+	resolved = resolve_model_arg(model_arg, models_dir);
+	if (resolved.empty())
+		resolved = resolve_model_arg(quant.empty() ? repo : repo + ":" + quant, models_dir);
+	if (resolved.empty())
+		set_err(err, "pulled '" + model_arg + "' but could not locate it in " + models_dir);
+	return resolved;
+}
+
 int remove_cached_model(const std::string &models_dir,
 			const std::string &id,
 			std::string *err)
@@ -1440,7 +1588,7 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 
 	/* 1. Fetch repository tree JSON from Hugging Face API. */
 	const std::string tree_url =
-		"https://huggingface.co/api/models/" + repo + "/tree/" + url_encode_path(rev) + "?recursive=1";
+		hf_endpoint() + "/api/models/" + repo + "/tree/" + url_encode_path(rev) + "?recursive=1";
 
 	std::vector<std::string> tree_argv = {"/usr/bin/curl", "-fsSL", "--retry", "3"};
 	if (!auth_hdr.path.empty()) {
@@ -1550,7 +1698,7 @@ int cmd_pull(const InstallPaths &paths, const std::vector<std::string> &args)
 				     format_human_bytes(f.size).c_str());
 
 			const std::string file_url =
-				"https://huggingface.co/" + repo + "/resolve/" +
+				hf_endpoint() + "/" + repo + "/resolve/" +
 				url_encode_path(rev) + "/" + url_encode_path(f.path);
 
 			auto run_curl_download = [&](bool resume) -> int {

@@ -59,6 +59,28 @@ std::string detect_cached_model_format(const std::string &model_dir,
 /* Resolve user MODEL argument: local file/dir -> cached model ID -> empty if not found. */
 std::string resolve_model_arg(const std::string &model_arg, const std::string &models_dir);
 
+/* Parse a Hugging Face model reference: owner/repo, owner/repo@rev, owner/repo:quant or
+ * owner/repo@rev:quant. out_rev is empty when no @rev was given; out_file_filter is the quant
+ * selector (passed to `cinder pull --file`) or empty. Rejects local-path look-alikes (leading
+ * '/', './', '../', '~', '..', '\\', '://', whitespace/control chars) and repos ending in
+ * .gguf/.safetensors/.bin. Outputs are cleared on failure. */
+bool parse_hf_model_ref(const std::string &arg,
+			std::string &out_repo,
+			std::string &out_rev,
+			std::string &out_file_filter);
+
+/* resolve_model_arg(), then — when nothing local/cached matches, allow_auto_pull is true,
+ * $CINDER_NO_AUTO_PULL is not 1/true/yes and the argument parses as a Hugging Face reference —
+ * pull it into models_dir (progress on stderr) and resolve it again. Returns the resolved path, or
+ * empty when not found / pull failed. *out_pull_attempted reports whether a pull was started;
+ * *err receives the failure reason when a pull was attempted and failed. */
+std::string resolve_or_pull_model_arg(const InstallPaths &paths,
+				      const std::string &model_arg,
+				      const std::string &models_dir,
+				      bool allow_auto_pull,
+				      bool *out_pull_attempted = nullptr,
+				      std::string *err = nullptr);
+
 /* Scan models_dir for cached models (sorted by id). */
 std::vector<CachedModel> list_cached_models(const std::string &models_dir);
 
