@@ -1853,15 +1853,13 @@ public:
 		if (rc != 0)
 			return rc;
 
-		capture_embed_begin(n_items);
-		capture_layers_begin(0u, cfg_.n_layers, n_items, true);
+		capture_decode_step_begin();
 
 		const size_t ids_bytes = static_cast<size_t>(n_items) * sizeof(int32_t);
 		const bool use_inline_bytes = (ids_bytes <= 4096u);
 		if (!use_inline_bytes) {
 			rc = sync();
 			if (rc != 0) {
-				capture_layers_done(cfg_.n_layers);
 				capture_end_step();
 				return rc;
 			}
@@ -1873,7 +1871,6 @@ public:
 
 			id<MTLCommandBuffer> cb = [queue_ commandBuffer];
 			if (cb == nil) {
-				capture_layers_done(cfg_.n_layers);
 				capture_end_step();
 				return -ENOMEM;
 			}
@@ -1919,7 +1916,6 @@ public:
 			if (enc != nil)
 				[enc endEncoding];
 			if (enc_rc != 0 || enc_failed) {
-				capture_layers_done(cfg_.n_layers);
 				capture_end_step();
 				return (enc_rc != 0) ? enc_rc : -ENOMEM;
 			}
@@ -1946,7 +1942,6 @@ public:
 				h_nextn_tokens_     = n_items;
 			}
 		}
-		capture_layers_done(cfg_.n_layers);
 		capture_end_step();
 		return rc;
 	}
@@ -5833,6 +5828,25 @@ private:
 		}
 		if (batched || (!first && n_tokens == 1u))
 			capture_count_decode_step();
+	}
+
+	void capture_decode_step_begin()
+	{
+		if (capture_path_.empty() || capture_done_)
+			return;
+		if (capture_active_) {
+			capture_end_step();
+			return;
+		}
+		capture_embed_pending_ = false;
+		const bool first = !capture_seen_step_;
+		capture_seen_step_ = true;
+		if (capture_step_ < 0) {
+			if (first)
+				capture_start_trace();
+			return;
+		}
+		capture_count_decode_step();
 	}
 
 	/* The layers up to layer_end are encoded: close a first-prefill-chunk trace, or a headless decode trace. */
