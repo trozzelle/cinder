@@ -6,6 +6,7 @@
  */
 
 #include "cinder_gpu_host.h"
+#include "cinder_firmware.h"
 
 #include <errno.h>
 #include <execinfo.h>
@@ -27,6 +28,7 @@ extern void              rt_device_free(struct rt_device *dev);
 extern struct pci_dev   *rt_device_get_pdev(struct rt_device *dev);
 extern int               rt_pci_probe_result(struct pci_dev *dev);
 extern int               fw_table_register_embedded(void);
+extern int               fw_table_adopt(const char *name, uint8_t *blob, size_t size);
 extern size_t            fw_table_count(void);
 extern unsigned int      amdgpu_pp_feature_mask;
 
@@ -291,12 +293,26 @@ int cinder_gpu_host_open(const struct cinder_gpu_host_config *cfg,
 	}
 	host->klog_cur = 0;
 
-	/* 7. Register embedded Linux firmware images */
-	local_info.fw_errs  = fw_table_register_embedded();
+	/* 7. Load external AMD firmware images from disk (plus any embedded fallback if compiled in) */
+	int emb_errs = fw_table_register_embedded();
+	struct cinder_firmware_load_stats fw_stats;
+	const char *env_fw = getenv("CINDER_FIRMWARE_DIR");
+	const bool explicit_fw = (eff.firmware_dir && eff.firmware_dir[0]) || (env_fw && env_fw[0]);
+	int fw_rc = cinder_firmware_load_default(eff.firmware_dir, fw_table_adopt, &fw_stats);
+	local_info.fw_errs  = emb_errs + fw_stats.errs;
 	local_info.fw_count = fw_table_count();
-	fprintf(stderr, "[%s] Registered %zu embedded firmware images (errs=%d)\n",
-		host->tag, local_info.fw_count, local_info.fw_errs);
-
+	if (fw_rc == 0) {
+		fprintf(stderr, "[%s] Loaded %zu external firmware images from %s\n",
+			host->tag, fw_stats.loaded, fw_stats.resolved_dir);
+	} else if (explicit_fw || local_info.fw_count == 0u || fw_stats.errs > 0) {
+		fprintf(stderr,
+			"[%s] Failed to load AMD firmware images (%s); set CINDER_FIRMWARE_DIR or pass --firmware-dir (or run 'make lib-cinder')\n",
+			host->tag, strerror(-fw_rc));
+		goto err;
+	} else {
+		fprintf(stderr, "[%s] Using %zu pre-registered firmware images (external lookup: %s)\n",
+			host->tag, local_info.fw_count, strerror(-fw_rc));
+	}
 	/* 8. Boot upstream amdgpu + amdkfd driver and check probe result */
 	local_info.boot_rc = linuxu_driver_bootstrap();
 	host->bootstrapped = (local_info.boot_rc == 0);

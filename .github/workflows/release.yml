@@ -181,6 +181,18 @@ jobs:
             test -s "$EXTRACTED/share/cinder/r9700_ops.hsaco"
           fi
 
+          # Verify license notices, external AMD firmware, and firmware-free cinderd binary.
+          for lic in LICENSE THIRD_PARTY_LICENSES.md GPL-2.0-only.txt Apache-2.0-WITH-LLVM-exception.txt NCSA-ROCm-Device-Libs.txt mac_linuxgpu-LICENSE.txt LICENSE.amdgpu.txt; do
+            test -s "$EXTRACTED/share/cinder/licenses/$lic"
+          done
+          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/LICENSE.amdgpu"
+          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/WHENCE"
+          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/gc_12_0_1_pfp.bin"
+          if nm "$EXTRACTED/libexec/cinder/cinderd" | grep -q 'fwblob_'; then
+            echo "error: cinderd unexpectedly embeds proprietary firmware rodata" >&2
+            exit 1
+          fi
+
           # Both Metal libraries must ship: the Xcode 26 toolchain is part of the build image.
           for metallib in metal_ops.metallib metal4_ops.metallib; do
             if [[ ! -s "$EXTRACTED/share/cinder/$metallib" ]]; then
@@ -188,7 +200,6 @@ jobs:
               exit 1
             fi
           done
-
           for artifact in "${ARTIFACTS[@]}"; do
             test -f "$artifact"
             bad="$(otool -L "$artifact" | awk 'NR > 1 { print $1 }' | grep -v -E '^(/usr/lib/|/System/|@rpath/|@loader_path/|@executable_path/)' || true)"
@@ -293,7 +304,11 @@ jobs:
           for metallib in metal_ops.metallib metal4_ops.metallib; do
             test -s "$EXTRACTED/share/cinder/$metallib"
           done
-
+          for lic in LICENSE THIRD_PARTY_LICENSES.md GPL-2.0-only.txt Apache-2.0-WITH-LLVM-exception.txt NCSA-ROCm-Device-Libs.txt mac_linuxgpu-LICENSE.txt LICENSE.amdgpu.txt; do
+            test -s "$EXTRACTED/share/cinder/licenses/$lic"
+          done
+          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/LICENSE.amdgpu"
+          test -s "$EXTRACTED/share/cinder/firmware/amdgpu/gc_12_0_1_pfp.bin"
       - name: Smoke test on macOS 15
         run: |
           set -euo pipefail

@@ -4,7 +4,10 @@ class Cinder < Formula
   url "https://github.com/@GITHUB_REPO@/releases/download/v@VERSION@/cinder-@VERSION@-macos-arm64.tar.gz"
   sha256 "@MACOS_ARM64_SHA256@"
   version "@VERSION@"
-  license "MIT"
+  # Original Cinder source is MIT; prebuilt archive bundles GPL-2.0-only cinderd,
+  # Apache-2.0 WITH LLVM-exception libamdhip64, NCSA ROCm device libs, and
+  # redistributable AMD microcode firmware (LICENSE.amdgpu). See share/cinder/licenses/.
+  license :cannot_represent
 
   depends_on macos: :sequoia
   depends_on arch: :arm64

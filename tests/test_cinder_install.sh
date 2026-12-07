@@ -78,6 +78,14 @@ bash "$ROOT/scripts/install-prefix.sh" \
 [[ -f "$TMP_PREFIX/share/cinder/install.json" ]] || fail "missing staged share/cinder/install.json"
 [[ -f "$TMP_PREFIX/share/cinder/metal_ops.metallib" ]] || fail "missing staged share/cinder/metal_ops.metallib"
 [[ -f "$TMP_PREFIX/share/cinder/metal4_ops.metallib" ]] || fail "missing staged share/cinder/metal4_ops.metallib"
+for lic in LICENSE THIRD_PARTY_LICENSES.md GPL-2.0-only.txt Apache-2.0-WITH-LLVM-exception.txt NCSA-ROCm-Device-Libs.txt mac_linuxgpu-LICENSE.txt LICENSE.amdgpu.txt; do
+  [[ -s "$TMP_PREFIX/share/cinder/licenses/$lic" ]] || fail "missing staged license: $lic"
+done
+if [[ -d "$ROOT/third_party/mac_linuxgpu/build/firmware/amdgpu" ]]; then
+  [[ -s "$TMP_PREFIX/share/cinder/firmware/amdgpu/LICENSE.amdgpu" ]] || fail "missing staged firmware LICENSE.amdgpu"
+  [[ -s "$TMP_PREFIX/share/cinder/firmware/amdgpu/WHENCE" ]] || fail "missing staged firmware WHENCE"
+  find "$TMP_PREFIX/share/cinder/firmware/amdgpu" -type f -name '*.bin' | grep -q '.' || fail "missing staged firmware .bin files"
+fi
 python3 - "$TMP_PREFIX/share/cinder/install.json" <<'PYEOF'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -85,6 +93,8 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 files = doc["runtimes"]["core"]["files"]
 assert "share/cinder/metal_ops.metallib" in files, files
 assert "share/cinder/metal4_ops.metallib" in files, files
+assert "share/cinder/licenses/LICENSE" in files, files
+assert "share/cinder/licenses/THIRD_PARTY_LICENSES.md" in files, files
 PYEOF
 [[ -L "$TMP_BIN/cinder" ]] || fail "missing symlink $TMP_BIN/cinder"
 
@@ -158,7 +168,9 @@ mkdir -p "$TMP_EXTRACT"
 tar -xzf "$ARCHIVE" -C "$TMP_EXTRACT"
 EXTRACTED_ROOT="$TMP_EXTRACT/cinder-0.1.0-test-macos-arm64"
 [[ -x "$EXTRACTED_ROOT/bin/cinder" ]] || fail "extracted archive missing bin/cinder"
-
+for lic in LICENSE THIRD_PARTY_LICENSES.md GPL-2.0-only.txt Apache-2.0-WITH-LLVM-exception.txt NCSA-ROCm-Device-Libs.txt mac_linuxgpu-LICENSE.txt LICENSE.amdgpu.txt; do
+  [[ -s "$EXTRACTED_ROOT/share/cinder/licenses/$lic" ]] || fail "extracted archive missing license: $lic"
+done
 python3 - "$EXTRACTED_ROOT/share/cinder/install.json" <<'PYEOF'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -223,6 +235,7 @@ grep -q 'version "0.1.0-test"' "$RENDERED_FORMULA" || fail "rendered formula mis
 grep -q 'releases/download/v0.1.0-test/cinder-0.1.0-test-macos-arm64.tar.gz' "$RENDERED_FORMULA" || fail "rendered formula missing expected release url"
 grep -q "sha256 \"${DIST_SHA256}\"" "$RENDERED_FORMULA" || fail "rendered formula missing lowercase sha256"
 grep -q 'depends_on macos: :sequoia' "$RENDERED_FORMULA" || fail "rendered formula missing depends_on macos: :sequoia"
+grep -q 'license :cannot_represent' "$RENDERED_FORMULA" || fail "rendered formula missing license :cannot_represent"
 grep -q 'cinder gpu --help' "$RENDERED_FORMULA" || fail "rendered formula missing cinder gpu --help smoke test"
 
 if command -v ruby >/dev/null 2>&1; then

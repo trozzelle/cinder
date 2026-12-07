@@ -17,7 +17,7 @@
 static void usage(const char *argv0)
 {
 	fprintf(stderr,
-		"Usage: %s [--reset] [--no-pcie-dpm] [--pp-mask HEX] [--slabs N] [--slab-mib M] [--irq-poll-us U]\n",
+		"Usage: %s [--reset] [--no-pcie-dpm] [--pp-mask HEX] [--slabs N] [--slab-mib M] [--irq-poll-us U] [--firmware-dir PATH]\n",
 		argv0);
 }
 
@@ -43,6 +43,8 @@ int main(int argc, char **argv)
 			hcfg.bridge.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
 		} else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc) {
 			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
+		} else if (strcmp(argv[i], "--firmware-dir") == 0 && i + 1 < argc) {
+			hcfg.firmware_dir = argv[++i];
 		} else {
 			usage(argv[0]);
 			return 2;

@@ -7,7 +7,7 @@
 #   bin/cinder
 #   libexec/cinder/{cinderd,cinder-stat,cinder-infer,cinder-serve,...}
 #   lib/{libcinder_metal.dylib,libmlg_drm.dylib,libdrm_mlg.dylib,libamdhip64.dylib,...}
-#   share/cinder/{VERSION,install.json,metal_ops.metallib,metal4_ops.metallib,r9700_ops.hsaco,rocm-sysroot/}
+#   share/cinder/{VERSION,install.json,licenses/,firmware/amdgpu/,metal_ops.metallib,metal4_ops.metallib,r9700_ops.hsaco,rocm-sysroot/}
 #   share/vulkan/icd.d/radeon_icd.json
 
 set -euo pipefail
@@ -586,6 +586,47 @@ if (( STAGE_CORE )); then
   fi
   if [[ -f "$ROOT/build/engine/metal4_ops.metallib" ]]; then
     stage_file "core" "$ROOT/build/engine/metal4_ops.metallib" "share/cinder/metal4_ops.metallib"
+  fi
+
+  rm -rf "$PREFIX/share/cinder/licenses"
+  mkdir -p "$PREFIX/share/cinder/licenses"
+  if [[ -f "$ROOT/LICENSE" ]]; then
+    stage_file "core" "$ROOT/LICENSE" "share/cinder/licenses/LICENSE"
+  else
+    die "missing repository LICENSE file: $ROOT/LICENSE"
+  fi
+  if [[ -f "$ROOT/THIRD_PARTY_LICENSES.md" ]]; then
+    stage_file "core" "$ROOT/THIRD_PARTY_LICENSES.md" "share/cinder/licenses/THIRD_PARTY_LICENSES.md"
+  else
+    die "missing THIRD_PARTY_LICENSES.md: $ROOT/THIRD_PARTY_LICENSES.md"
+  fi
+  if [[ -d "$ROOT/LICENSES" ]]; then
+    for lf in "$ROOT/LICENSES"/*; do
+      [[ -f "$lf" ]] || continue
+      stage_file "core" "$lf" "share/cinder/licenses/$(basename "$lf")"
+    done
+  fi
+
+  fw_src="$ROOT/third_party/mac_linuxgpu/build/firmware/amdgpu"
+  if [[ -d "$fw_src" ]]; then
+    fw_staged=0
+    rm -rf "$PREFIX/share/cinder/firmware/amdgpu"
+    mkdir -p "$PREFIX/share/cinder/firmware/amdgpu"
+    while IFS= read -r -d '' f; do
+      rel="${f#"$fw_src/"}"
+      stage_file "core" "$f" "share/cinder/firmware/amdgpu/$rel"
+      fw_staged=$((fw_staged + 1))
+    done < <(find "$fw_src" -type f -name '*.bin' -print0)
+    for meta_f in LICENSE.amdgpu WHENCE; do
+      if [[ -f "$fw_src/$meta_f" ]]; then
+        stage_file "core" "$fw_src/$meta_f" "share/cinder/firmware/amdgpu/$meta_f"
+      fi
+    done
+    if (( fw_staged == 0 )) && { (( STAGE_EXISTING == 0 )) || [[ -x "$ROOT/build/cinderd" ]]; }; then
+      die "no AMD firmware .bin files found in $fw_src (run 'make lib-cinder')"
+    fi
+  elif (( STAGE_EXISTING == 0 )) || [[ -x "$ROOT/build/cinderd" ]]; then
+    die "AMD firmware directory missing: $fw_src (run 'make lib-cinder')"
   fi
 
   printf '%s\n' "$VERSION" > "$PREFIX/share/cinder/VERSION"
