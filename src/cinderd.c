@@ -1570,6 +1570,7 @@ int main(int argc, char **argv)
 
 	if (acquire_instance_lock() != 0)
 		goto err_stop_pipe;
+	atexit(release_instance_lock);
 
 	char tgpu_sock[128];
 	if (cinder_bridge_spawn_server(tgpu_sock, sizeof(tgpu_sock)) != 0) {
@@ -1664,8 +1665,9 @@ int main(int argc, char **argv)
 		/* Never issue CMD_RESET (PCI FLR) on NVIDIA; libtinynv handles GSP boot/unload. */
 		if (selected.dev_id != 0) {
 			fprintf(stderr,
-				"[cinderd] Warning: libtinynv uses TinyGPU dev_id=0 (probed dev_id=%u)\n",
+				"[cinderd] Error: CUDA mode requires TinyGPU dev_id=0 (selected dev_id=%u)\n",
 				selected.dev_id);
+			goto err_tgpu;
 		}
 		struct cinderd_cuda_config ccfg = {
 			.tinygpu_sock = tgpu_sock,
@@ -1840,7 +1842,6 @@ int main(int argc, char **argv)
 		g_backend->shutdown();
 	g_backend = NULL;
 
-	release_instance_lock();
 	close_stop_pipe();
 	fprintf(stderr, "[cinderd] Exited cleanly.\n");
 	return 0;
@@ -1850,9 +1851,7 @@ err_backend:
 		g_backend->shutdown();
 	g_backend = NULL;
 err_tgpu:
-	cinder_bridge_stop_server();
 err_lock:
-	release_instance_lock();
 err_stop_pipe:
 	close_stop_pipe();
 	return 1;

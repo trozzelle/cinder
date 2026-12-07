@@ -77,31 +77,19 @@ build/cinderd_cuda.o: src/cinderd_cuda.c src/cinderd_cuda.h src/cinder_firmware.
 	@mkdir -p build
 	$(CC) $(CINDERD_CUDA_CFLAGS) -c src/cinderd_cuda.c -o $@
 
-CINDERD_UNIFIED_OBJS := $(CINDERD_UNIFIED_OBJ) $(CINDERD_BRIDGE_OBJ) build/cinder_wire.o
+CINDERD_UNIFIED_OBJS := $(CINDERD_UNIFIED_OBJ) $(CINDERD_BRIDGE_OBJ) build/cinder_wire.o build/cinder_firmware.o
 ifeq ($(WITH_AMD),1)
 CINDERD_UNIFIED_OBJS += \
 	build/cinder_power_config.o build/cinderd_power.o build/cinderd_power_hw.o \
 	build/cinderd_device.o build/cinderd_hsa.o build/cinder_gpu_host.o \
-	build/cinder_firmware.o build/cinder_kfd_sysfs.o build/cinder_bar_trap.o \
+	build/cinder_kfd_sysfs.o build/cinder_bar_trap.o \
 	build/cinder_slab_pool.o $(MLG_LIB)
 endif
 ifeq ($(WITH_CUDA),1)
-CINDERD_UNIFIED_OBJS += build/cinderd_cuda.o build/cinder_firmware.o $(LIBTINYNV_LIB)
+CINDERD_UNIFIED_OBJS += build/cinderd_cuda.o $(LIBTINYNV_LIB)
 endif
 
-ifeq ($(WITH_AMD),0)
-# Suppress Makefile's AMD-only object/archive recipes when building CUDA-only cinderd.
-build/cinderd.o build/tinygpu_bridge.o build/cinder_gpu_host.o build/cinderd_device.o build/cinderd_hsa.o build/cinderd_power_hw.o $(MLG_LIB):
-	@:
-endif
-
-ifneq ($(WITH_AMD)-$(WITH_CUDA),1-0)
-build/cinderd: $(CINDERD_UNIFIED_OBJS)
-	@mkdir -p build
-	$(CXX) $(MACOS_MIN_FLAG) $(CINDERD_UNIFIED_OBJS) $(LDFLAGS) -o $@
-	@echo "Built $@ (WITH_AMD=$(WITH_AMD) WITH_CUDA=$(WITH_CUDA))"
-endif
-
+.PHONY: cinderd-cuda
 ifeq ($(WITH_CUDA),1)
 cinderd-cuda: $(CINDERD_UNIFIED_OBJS)
 	@mkdir -p build
@@ -127,7 +115,7 @@ $(ASAN_DIR)/test_cinder_cuda_wire: $(ASAN_OBJ_DIR)/test_c_test_cinder_cuda_wire.
 	$(CC) $(ASAN_LDFLAGS) $^ -lpthread -o $@
 
 ASAN_TEST_BINS += $(ASAN_DIR)/test_cinder_cuda_wire
-test-asan-cpu: $(ASAN_DIR)/test_cinder_cuda_wire
+test-asan-cpu: test-cinder-cuda-wire
 
 test-cinder-cuda-wire: $(ASAN_DIR)/test_cinder_cuda_wire
 	./$(ASAN_DIR)/test_cinder_cuda_wire

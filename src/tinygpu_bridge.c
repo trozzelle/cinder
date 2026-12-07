@@ -1047,28 +1047,38 @@ static void remove_sock_dir(void)
 
 static int connect_sock_path(const char *sock_path, uint32_t timeout_ms)
 {
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0)
-		return -1;
-	if (timeout_ms > 0) {
-		struct timeval tv = {
-			.tv_sec  = (time_t)(timeout_ms / 1000u),
-			.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u),
-		};
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	}
 	struct sockaddr_un addr = {0};
 	addr.sun_family = AF_UNIX;
-	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
-	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-		close(fd);
+	if (!sock_path || strlen(sock_path) >= sizeof(addr.sun_path))
 		return -1;
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+
+	/* TinyGPU server accepts sequentially and may briefly refuse while listening or closing. */
+	for (int attempt = 0; attempt < 25; attempt++) {
+		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (fd < 0)
+			return -1;
+		if (timeout_ms > 0) {
+			struct timeval tv = {
+				.tv_sec  = (time_t)(timeout_ms / 1000u),
+				.tv_usec = (suseconds_t)((timeout_ms % 1000u) * 1000u),
+			};
+			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+			setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		}
+		if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+			int bufsize = 4 << 20;
+			setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
+			setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+			return fd;
+		}
+		int err = errno;
+		close(fd);
+		if (err != ECONNREFUSED && err != ENOENT && err != EINTR && err != EAGAIN)
+			break;
+		usleep(20000);
 	}
-	int bufsize = 4 << 20;
-	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
-	setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
-	return fd;
+	return -1;
 }
 
 int cinder_bridge_spawn_server(char *sock_path_out, size_t sock_path_cap)
@@ -1107,7 +1117,7 @@ int cinder_bridge_spawn_server(char *sock_path_out, size_t sock_path_cap)
 	}
 	atomic_store_explicit(&g_server_pid, child_pid, memory_order_release);
 
-	/* Wait up to 3s for TinyGPU server to bind & listen */
+	/* Wait up to 3s for TinyGPU server to create the listening socket without connect+close churn. */
 	for (int attempt = 0; attempt < 150; attempt++) {
 		int st = 0;
 		pid_t wr = waitpid(child_pid, &st, WNOHANG);
@@ -1117,9 +1127,8 @@ int cinder_bridge_spawn_server(char *sock_path_out, size_t sock_path_cap)
 			cinder_bridge_stop_server();
 			return -1;
 		}
-		int fd = connect_sock_path(g_sock_path, 0);
-		if (fd >= 0) {
-			close(fd);
+		struct stat sst;
+		if (lstat(g_sock_path, &sst) == 0 && S_ISSOCK(sst.st_mode)) {
 			if (sock_path_out && sock_path_cap > 0) {
 				if (snprintf(sock_path_out, sock_path_cap, "%s", g_sock_path) >= (int)sock_path_cap) {
 					cinder_bridge_stop_server();
@@ -1131,7 +1140,7 @@ int cinder_bridge_spawn_server(char *sock_path_out, size_t sock_path_cap)
 		usleep(20000);
 	}
 
-	fprintf(stderr, "[cinder] Timed out connecting to TinyGPU server at %s\n", g_sock_path);
+	fprintf(stderr, "[cinder] Timed out waiting for TinyGPU socket at %s\n", g_sock_path);
 	cinder_bridge_stop_server();
 	return -1;
 }
@@ -1178,13 +1187,22 @@ int cinder_bridge_probe_device(int sock_fd, uint32_t dev_id,
 	if (vendor == 0x0000u || vendor == 0xFFFFu)
 		return -1;
 
-	uint32_t class_reg = 0, subsys_reg = 0;
+	uint32_t class_reg = 0, subsys_reg = 0, bar0_lo = 0, bar0_hi = 0;
 	req.arg0 = 0x08;
 	if (rpc_call_fd(sock_fd, &req, &resp, NULL) == 0)
 		class_reg = (uint32_t)resp.resp0;
 	req.arg0 = 0x2C;
 	if (rpc_call_fd(sock_fd, &req, &resp, NULL) == 0)
 		subsys_reg = (uint32_t)resp.resp0;
+	req.arg0 = 0x10;
+	if (rpc_call_fd(sock_fd, &req, &resp, NULL) == 0) {
+		bar0_lo = (uint32_t)resp.resp0;
+		if (bar0_lo != 0 && !(bar0_lo & 1u) && ((bar0_lo >> 1) & 0x3u) == 0x2u) {
+			req.arg0 = 0x14;
+			if (rpc_call_fd(sock_fd, &req, &resp, NULL) == 0)
+				bar0_hi = (uint32_t)resp.resp0;
+		}
+	}
 
 	out->dev_id       = dev_id;
 	out->vendor_id    = vendor;
@@ -1193,6 +1211,7 @@ int cinder_bridge_probe_device(int sock_fd, uint32_t dev_id,
 	out->class_code   = class_reg >> 8;
 	out->subvendor_id = (uint16_t)(subsys_reg & 0xFFFFu);
 	out->subdevice_id = (uint16_t)(subsys_reg >> 16);
+	out->bar0         = (uint64_t)(bar0_lo & ~0xFULL) | ((uint64_t)bar0_hi << 32);
 	return 0;
 }
 
@@ -1206,21 +1225,48 @@ int cinder_bridge_probe_pci_on_sock(const char *sock_path,
 	if (!sock_path || !sock_path[0])
 		return -1;
 
-	int fd = connect_sock_path(sock_path, 3000);
-	if (fd < 0)
-		return -1;
+	int fd = -1;
+	struct cinder_bridge_probe_entry first = {0};
+	bool have_first = false;
+
+	/* Retry briefly if TinyGPU server hits EOF while finishing startup or prior Stop_Impl. */
+	for (int attempt = 0; attempt < 15; attempt++) {
+		fd = connect_sock_path(sock_path, 3000);
+		if (fd < 0)
+			return -1;
+		if (cinder_bridge_probe_device(fd, 0, &first) == 0) {
+			have_first = true;
+			break;
+		}
+		close(fd);
+		fd = -1;
+		usleep(20000);
+	}
+	if (!have_first)
+		return 0;
 
 	size_t found = 0;
-	for (uint32_t d = 0; d < CINDER_BRIDGE_MAX_PROBE_DEVS; d++) {
+	if (out && found < max_entries)
+		out[found] = first;
+	found++;
+
+	for (uint32_t d = 1; d < CINDER_BRIDGE_MAX_PROBE_DEVS; d++) {
 		struct cinder_bridge_probe_entry entry;
-		if (cinder_bridge_probe_device(fd, d, &entry) == 0) {
-			/* Record every responding PCI device index 0..7. */
-			if (out && found < max_entries)
-				out[found] = entry;
-			found++;
+		if (cinder_bridge_probe_device(fd, d, &entry) != 0)
+			continue;
+		/* Stock single-GPU TinyGPU.app ignores dev_id and echoes device 0 on every index. */
+		if (entry.vendor_id == first.vendor_id &&
+		    entry.device_id == first.device_id &&
+		    entry.bar0 == first.bar0) {
+			break;
 		}
+		if (out && found < max_entries)
+			out[found] = entry;
+		found++;
 	}
 	close(fd);
+	/* Give TinyGPU.app's Stop_Impl a brief settle window to release _g_client_active. */
+	usleep(50000);
 	if (count_out)
 		*count_out = found;
 	return 0;
@@ -1270,7 +1316,6 @@ int cinder_bridge_open(const struct cinder_bridge_config *cfg)
 	pthread_mutex_lock(&g_rpc_lock);
 	g_sock = fd;
 	pthread_mutex_unlock(&g_rpc_lock);
-
 	if (cfg && cfg->reset_on_open) {
 		fprintf(stderr, "[cinder] Issuing TinyGPU CMD_RESET...\n");
 		if (dext_pci_function_reset() != 0)

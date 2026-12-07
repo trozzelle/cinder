@@ -39,34 +39,62 @@ struct cinder_cuda_kernel {
 	struct cinder_cuda_kernel    *next;
 };
 
-struct captured_launch {
-	uint64_t kernel_id;
-	uint32_t gx, gy, gz;
-	uint32_t bx, by, bz;
-	uint32_t dyn_smem;
-	uint32_t params_len;
-	uint8_t *params;
+enum captured_node_kind {
+	NODE_LAUNCH      = 0,
+	NODE_MEMCPY_DTOD = 1,
+	NODE_MEMSET      = 2,
+};
+
+struct captured_node {
+	enum captured_node_kind kind;
+	union {
+		struct {
+			uint64_t kernel_id;
+			uint32_t gx, gy, gz;
+			uint32_t bx, by, bz;
+			uint32_t dyn_smem;
+			uint32_t params_len;
+			uint8_t *params;
+		} launch;
+		struct {
+			uint64_t dst;
+			uint64_t src;
+			uint64_t nbytes;
+		} dtod;
+		struct {
+			uint64_t dst;
+			uint64_t nbytes;
+			uint32_t value;
+		} memset_op;
+	} u;
 };
 
 struct cinder_cuda_stream {
-	uint64_t                stream_id;
-	bool                    capturing;
-	bool                    fallback_capture;
-	struct captured_launch *launches;
-	size_t                  nlaunches;
-	size_t                  cap_launches;
+	uint64_t                   stream_id;
+	bool                       capturing;
+	bool                       capture_invalid;
+	uint32_t                   capture_mode;
+	struct captured_node      *nodes;
+	size_t                     nnodes;
+	size_t                     cap_nodes;
+	struct cinder_cuda_stream *next;
 };
 
 struct cinder_cuda_event {
 	uint64_t event_id;
+	uint64_t last_stream_id;
 };
 
 struct cinder_cuda_graph {
-	bool                    is_driver;
-	uint64_t                daemon_graph_id;
-	struct captured_launch *launches;
-	size_t                  nlaunches;
-	size_t                  refcount;
+	bool                  initialized;
+	bool                  can_driver_capture;
+	bool                  use_driver;
+	uint32_t              capture_mode;
+	uint64_t              daemon_graph_id;
+	size_t                leading_count;
+	struct captured_node *nodes;
+	size_t                nnodes;
+	size_t                refcount;
 };
 
 struct cinder_cuda_graph_exec {
@@ -81,7 +109,7 @@ static struct cinder_cuda_info_resp g_info;
 static size_t                      g_chunk_bytes = CINDER_CUDA_MAX_CHUNK_BYTES;
 static struct cinder_cuda_module  *g_modules     = NULL;
 static struct cinder_cuda_kernel  *g_kernels     = NULL;
-
+static struct cinder_cuda_stream  *g_streams     = NULL;
 /* ------------------------------------------------------------------------- */
 /* Internal helpers                                                          */
 /* ------------------------------------------------------------------------- */
@@ -90,9 +118,8 @@ static int ensure_connected(struct cinder_client **cli_out)
 {
 	pthread_mutex_lock(&g_lock);
 	if (g_cli && cinder_client_is_gone(g_cli)) {
-		cinder_client_close(g_cli);
-		g_cli      = NULL;
-		g_has_info = false;
+		pthread_mutex_unlock(&g_lock);
+		return -CINDER_LX_ENODEV;
 	}
 	if (!g_cli) {
 		struct cinder_client_opts opts;
@@ -216,13 +243,92 @@ static int compute_elf64_size(const uint8_t *img, size_t *len_out)
 	return 0;
 }
 
-static void free_captured_launches(struct captured_launch *launches, size_t n)
+static void free_captured_nodes(struct captured_node *nodes, size_t n)
 {
-	if (!launches)
+	if (!nodes)
 		return;
-	for (size_t i = 0; i < n; i++)
-		free(launches[i].params);
-	free(launches);
+	for (size_t i = 0; i < n; i++) {
+		if (nodes[i].kind == NODE_LAUNCH)
+			free(nodes[i].u.launch.params);
+	}
+	free(nodes);
+}
+
+static int append_captured_node(struct cinder_cuda_stream *s,
+				const struct captured_node *node)
+{
+	if (s->nnodes == s->cap_nodes) {
+		size_t ncap = s->cap_nodes ? (s->cap_nodes * 2u) : 16u;
+		struct captured_node *arr = (struct captured_node *)realloc(
+			s->nodes, ncap * sizeof(*arr));
+		if (!arr)
+			return -CINDER_LX_ENOMEM;
+		s->nodes     = arr;
+		s->cap_nodes = ncap;
+	}
+	s->nodes[s->nnodes++] = *node;
+	return 0;
+}
+
+static int send_captured_node_noreply(struct cinder_client *cli,
+				      uint64_t sid,
+				      const struct captured_node *node)
+{
+	if (node->kind == NODE_LAUNCH) {
+		struct cinder_cuda_launch_req req = {
+			.stream_id  = sid,
+			.kernel_id  = node->u.launch.kernel_id,
+			.gx         = node->u.launch.gx,
+			.gy         = node->u.launch.gy,
+			.gz         = node->u.launch.gz,
+			.bx         = node->u.launch.bx,
+			.by         = node->u.launch.by,
+			.bz         = node->u.launch.bz,
+			.dyn_smem   = node->u.launch.dyn_smem,
+			.params_len = node->u.launch.params_len,
+		};
+		struct cinder_rpc_req rpc = {
+			.op        = CINDER_OP_CUDA_LAUNCH,
+			.flags     = CINDER_FLAG_NOREPLY,
+			.part0     = &req,
+			.part0_len = sizeof(req),
+			.part1     = node->u.launch.params_len ? node->u.launch.params : NULL,
+			.part1_len = node->u.launch.params_len,
+		};
+		return cinder_client_call_ex(cli, &rpc, NULL);
+	}
+	if (node->kind == NODE_MEMCPY_DTOD) {
+		struct cinder_cuda_memcpy_dtod_req req = {
+			.stream_id  = sid,
+			.dst_devptr = node->u.dtod.dst,
+			.src_devptr = node->u.dtod.src,
+			.nbytes     = node->u.dtod.nbytes,
+		};
+		struct cinder_rpc_req rpc = {
+			.op        = CINDER_OP_CUDA_MEMCPY_DTOD,
+			.flags     = CINDER_FLAG_NOREPLY,
+			.part0     = &req,
+			.part0_len = sizeof(req),
+		};
+		return cinder_client_call_ex(cli, &rpc, NULL);
+	}
+	if (node->kind == NODE_MEMSET) {
+		struct cinder_cuda_memset_req req = {
+			.stream_id  = sid,
+			.dst_devptr = node->u.memset_op.dst,
+			.nbytes     = node->u.memset_op.nbytes,
+			.value      = node->u.memset_op.value,
+			.reserved   = 0,
+		};
+		struct cinder_rpc_req rpc = {
+			.op        = CINDER_OP_CUDA_MEMSET,
+			.flags     = CINDER_FLAG_NOREPLY,
+			.part0     = &req,
+			.part0_len = sizeof(req),
+		};
+		return cinder_client_call_ex(cli, &rpc, NULL);
+	}
+	return -CINDER_LX_EINVAL;
 }
 
 static int graph_release(struct cinder_cuda_graph *g)
@@ -239,15 +345,14 @@ static int graph_release(struct cinder_cuda_graph *g)
 	pthread_mutex_unlock(&g_lock);
 
 	int rc = 0;
-	if (g->is_driver) {
+	if (g->use_driver && g->daemon_graph_id != 0) {
 		if (cli && !cinder_client_is_gone(cli)) {
 			struct cinder_cuda_handle_req req = { .handle = g->daemon_graph_id };
 			rc = cinder_client_call(cli, CINDER_OP_CUDA_GRAPH_DESTROY,
 						&req, sizeof(req), NULL, 0);
 		}
-	} else {
-		free_captured_launches(g->launches, g->nlaunches);
 	}
+	free_captured_nodes(g->nodes, g->nnodes);
 	free(g);
 	return rc;
 }
@@ -295,6 +400,12 @@ void cinder_cuda_client_reset(void)
 		struct cinder_cuda_module *m = g_modules;
 		g_modules = m->next;
 		free(m);
+	}
+	while (g_streams) {
+		struct cinder_cuda_stream *s = g_streams;
+		g_streams = s->next;
+		free_captured_nodes(s->nodes, s->nnodes);
+		free(s);
 	}
 	g_has_info    = false;
 	g_chunk_bytes = CINDER_CUDA_MAX_CHUNK_BYTES;
@@ -469,6 +580,23 @@ CINDER_CUDA_EXPORT int cinder_cuda_memcpy_async(void *dst, const void *src,
 	if (!dst || !src)
 		return -CINDER_LX_EINVAL;
 
+	struct cinder_cuda_stream *s = (struct cinder_cuda_stream *)stream;
+	if (s && s->capturing) {
+		if (kind == 1 || kind == 2) {
+			s->capture_invalid = true;
+			return -CINDER_LX_EOPNOTSUPP;
+		}
+		if (kind != 3)
+			return -CINDER_LX_EINVAL;
+		if (s->capture_invalid)
+			return -CINDER_LX_EOPNOTSUPP;
+		struct captured_node node = { .kind = NODE_MEMCPY_DTOD };
+		node.u.dtod.dst    = (uint64_t)(uintptr_t)dst;
+		node.u.dtod.src    = (uint64_t)(uintptr_t)src;
+		node.u.dtod.nbytes = (uint64_t)size;
+		return append_captured_node(s, &node);
+	}
+
 	struct cinder_client *cli = NULL;
 	int rc = ensure_connected(&cli);
 	if (rc != 0)
@@ -567,11 +695,21 @@ CINDER_CUDA_EXPORT int cinder_cuda_memset_async(void *dst, int value,
 	if (!dst)
 		return -CINDER_LX_EINVAL;
 
+	struct cinder_cuda_stream *s = (struct cinder_cuda_stream *)stream;
+	if (s && s->capturing) {
+		if (s->capture_invalid)
+			return -CINDER_LX_EOPNOTSUPP;
+		struct captured_node node = { .kind = NODE_MEMSET };
+		node.u.memset_op.dst    = (uint64_t)(uintptr_t)dst;
+		node.u.memset_op.nbytes = (uint64_t)size;
+		node.u.memset_op.value  = (uint32_t)(uint8_t)value;
+		return append_captured_node(s, &node);
+	}
+
 	struct cinder_client *cli = NULL;
 	int rc = ensure_connected(&cli);
 	if (rc != 0)
 		return rc;
-
 	uint64_t stream_id = stream ? ((struct cinder_cuda_stream *)stream)->stream_id : 0u;
 	struct cinder_cuda_memset_req req = {
 		.stream_id  = stream_id,
@@ -813,18 +951,11 @@ CINDER_CUDA_EXPORT int cinder_cuda_module_launch_kernel(void *fn,
 	}
 
 	struct cinder_cuda_stream *s = (struct cinder_cuda_stream *)stream;
-	if (s && s->capturing && s->fallback_capture) {
-		if (s->nlaunches == s->cap_launches) {
-			size_t ncap = s->cap_launches ? (s->cap_launches * 2u) : 16u;
-			struct captured_launch *arr = (struct captured_launch *)realloc(
-				s->launches, ncap * sizeof(*arr));
-			if (!arr) {
-				if (packed != stack_buf)
-					free(packed);
-				return -CINDER_LX_ENOMEM;
-			}
-			s->launches     = arr;
-			s->cap_launches = ncap;
+	if (s && s->capturing) {
+		if (s->capture_invalid) {
+			if (packed != stack_buf)
+				free(packed);
+			return -CINDER_LX_EOPNOTSUPP;
 		}
 		uint8_t *copy = NULL;
 		if (k->params_len > 0) {
@@ -836,19 +967,24 @@ CINDER_CUDA_EXPORT int cinder_cuda_module_launch_kernel(void *fn,
 			}
 			memcpy(copy, packed, k->params_len);
 		}
-		struct captured_launch *cl = &s->launches[s->nlaunches++];
-		cl->kernel_id  = k->kernel_id;
-		cl->gx         = gx;
-		cl->gy         = gy;
-		cl->gz         = gz;
-		cl->bx         = bx;
-		cl->by         = by;
-		cl->bz         = bz;
-		cl->dyn_smem   = shared_bytes;
-		cl->params_len = k->params_len;
-		cl->params     = copy;
 		if (packed != stack_buf)
 			free(packed);
+		struct captured_node node = { .kind = NODE_LAUNCH };
+		node.u.launch.kernel_id  = k->kernel_id;
+		node.u.launch.gx         = gx;
+		node.u.launch.gy         = gy;
+		node.u.launch.gz         = gz;
+		node.u.launch.bx         = bx;
+		node.u.launch.by         = by;
+		node.u.launch.bz         = bz;
+		node.u.launch.dyn_smem   = shared_bytes;
+		node.u.launch.params_len = k->params_len;
+		node.u.launch.params     = copy;
+		int nrc = append_captured_node(s, &node);
+		if (nrc != 0) {
+			free(copy);
+			return nrc;
+		}
 		return 0;
 	}
 
@@ -913,6 +1049,10 @@ CINDER_CUDA_EXPORT int cinder_cuda_stream_create_with_flags(void **stream, unsig
 		return -CINDER_LX_ENOMEM;
 	}
 	s->stream_id = resp.handle;
+	pthread_mutex_lock(&g_lock);
+	s->next   = g_streams;
+	g_streams = s;
+	pthread_mutex_unlock(&g_lock);
 	*stream = s;
 	return 0;
 }
@@ -923,6 +1063,15 @@ CINDER_CUDA_EXPORT int cinder_cuda_stream_destroy(void *stream)
 		return -CINDER_LX_EINVAL;
 	struct cinder_cuda_stream *s = (struct cinder_cuda_stream *)stream;
 
+	pthread_mutex_lock(&g_lock);
+	for (struct cinder_cuda_stream **ls = &g_streams; *ls; ls = &(*ls)->next) {
+		if (*ls == s) {
+			*ls = s->next;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_lock);
+
 	struct cinder_client *cli = NULL;
 	int rc = ensure_connected(&cli);
 	if (rc == 0) {
@@ -930,7 +1079,7 @@ CINDER_CUDA_EXPORT int cinder_cuda_stream_destroy(void *stream)
 		rc = cinder_client_call(cli, CINDER_OP_CUDA_STREAM_DESTROY,
 					&req, sizeof(req), NULL, 0);
 	}
-	free_captured_launches(s->launches, s->nlaunches);
+	free_captured_nodes(s->nodes, s->nnodes);
 	free(s);
 	return rc;
 }
@@ -990,6 +1139,13 @@ CINDER_CUDA_EXPORT int cinder_cuda_event_record(void *event, void *stream)
 	struct cinder_cuda_event *e  = (struct cinder_cuda_event *)event;
 	struct cinder_cuda_stream *s = (struct cinder_cuda_stream *)stream;
 
+	pthread_mutex_lock(&g_lock);
+	e->last_stream_id = s ? s->stream_id : 0u;
+	pthread_mutex_unlock(&g_lock);
+
+	if (s && s->capturing)
+		return s->capture_invalid ? -CINDER_LX_EOPNOTSUPP : 0;
+
 	struct cinder_client *cli = NULL;
 	int rc = ensure_connected(&cli);
 	if (rc != 0)
@@ -1014,6 +1170,19 @@ CINDER_CUDA_EXPORT int cinder_cuda_event_synchronize(void *event)
 		return -CINDER_LX_EINVAL;
 	struct cinder_cuda_event *e = (struct cinder_cuda_event *)event;
 
+	pthread_mutex_lock(&g_lock);
+	uint64_t sid = e->last_stream_id;
+	if (sid != 0) {
+		for (struct cinder_cuda_stream *cs = g_streams; cs; cs = cs->next) {
+			if (cs->stream_id == sid && cs->capturing) {
+				cs->capture_invalid = true;
+				pthread_mutex_unlock(&g_lock);
+				return -CINDER_LX_EOPNOTSUPP;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_lock);
+
 	struct cinder_client *cli = NULL;
 	int rc = ensure_connected(&cli);
 	if (rc != 0)
@@ -1032,33 +1201,14 @@ CINDER_CUDA_EXPORT int cinder_cuda_stream_begin_capture(void *stream, int mode)
 	if (s->capturing)
 		return -CINDER_LX_EINVAL;
 
-	struct cinder_client *cli = NULL;
-	int rc = ensure_connected(&cli);
-	if (rc != 0)
-		return rc;
-
-	struct cinder_cuda_graph_begin_req req = {
-		.stream_id = s->stream_id,
-		.mode      = (uint32_t)mode,
-		.reserved  = 0,
-	};
-	rc = cinder_client_call(cli, CINDER_OP_CUDA_GRAPH_BEGIN,
-				&req, sizeof(req), NULL, 0);
-	if (rc == 0) {
-		s->capturing        = true;
-		s->fallback_capture = false;
-		return 0;
-	}
-	if (rc == -CINDER_LX_EOPNOTSUPP) {
-		free_captured_launches(s->launches, s->nlaunches);
-		s->launches         = NULL;
-		s->nlaunches        = 0;
-		s->cap_launches     = 0;
-		s->capturing        = true;
-		s->fallback_capture = true;
-		return 0;
-	}
-	return rc;
+	free_captured_nodes(s->nodes, s->nnodes);
+	s->nodes           = NULL;
+	s->nnodes          = 0;
+	s->cap_nodes       = 0;
+	s->capturing       = true;
+	s->capture_invalid = false;
+	s->capture_mode    = (uint32_t)mode;
+	return 0;
 }
 
 CINDER_CUDA_EXPORT int cinder_cuda_stream_end_capture(void *stream, void **graph)
@@ -1070,44 +1220,47 @@ CINDER_CUDA_EXPORT int cinder_cuda_stream_end_capture(void *stream, void **graph
 	if (!s->capturing)
 		return -CINDER_LX_EINVAL;
 
+	if (s->capture_invalid) {
+		free_captured_nodes(s->nodes, s->nnodes);
+		s->nodes           = NULL;
+		s->nnodes          = 0;
+		s->cap_nodes       = 0;
+		s->capturing       = false;
+		s->capture_invalid = false;
+		return -CINDER_LX_EOPNOTSUPP;
+	}
+
 	struct cinder_cuda_graph *g =
 		(struct cinder_cuda_graph *)calloc(1, sizeof(*g));
 	if (!g)
 		return -CINDER_LX_ENOMEM;
 
-	if (s->fallback_capture) {
-		g->is_driver        = false;
-		g->launches         = s->launches;
-		g->nlaunches        = s->nlaunches;
-		g->refcount         = 1;
-		s->launches         = NULL;
-		s->nlaunches        = 0;
-		s->cap_launches     = 0;
-		s->capturing        = false;
-		s->fallback_capture = false;
-		*graph = g;
-		return 0;
+	size_t leading = 0;
+	while (leading < s->nnodes && s->nodes[leading].kind != NODE_LAUNCH)
+		leading++;
+	bool has_launch = (leading < s->nnodes);
+	bool post_launch_nonlaunch = false;
+	for (size_t i = leading; i < s->nnodes; i++) {
+		if (s->nodes[i].kind != NODE_LAUNCH) {
+			post_launch_nonlaunch = true;
+			break;
+		}
 	}
 
-	s->capturing = false;
-	struct cinder_client *cli = NULL;
-	int rc = ensure_connected(&cli);
-	if (rc != 0) {
-		free(g);
-		return rc;
-	}
+	g->initialized        = false;
+	g->can_driver_capture = has_launch && !post_launch_nonlaunch;
+	g->use_driver         = false;
+	g->capture_mode       = s->capture_mode;
+	g->leading_count      = leading;
+	g->nodes              = s->nodes;
+	g->nnodes             = s->nnodes;
+	g->refcount           = 1;
 
-	struct cinder_cuda_handle_req req = { .handle = s->stream_id };
-	struct cinder_cuda_handle_resp resp = {0};
-	rc = cinder_client_call(cli, CINDER_OP_CUDA_GRAPH_END,
-				&req, sizeof(req), &resp, sizeof(resp));
-	if (rc != 0) {
-		free(g);
-		return rc;
-	}
-	g->is_driver       = true;
-	g->daemon_graph_id = resp.handle;
-	g->refcount        = 1;
+	s->nodes           = NULL;
+	s->nnodes          = 0;
+	s->cap_nodes       = 0;
+	s->capturing       = false;
+	s->capture_invalid = false;
 	*graph = g;
 	return 0;
 }
@@ -1155,38 +1308,57 @@ CINDER_CUDA_EXPORT int cinder_cuda_graph_launch(void *exec, void *stream)
 		return rc;
 
 	uint64_t sid = stream ? ((struct cinder_cuda_stream *)stream)->stream_id : 0u;
-	if (g->is_driver) {
-		struct cinder_cuda_graph_launch_req req = {
+
+	if (!g->initialized) {
+		if (g->can_driver_capture) {
+			struct cinder_cuda_graph_begin_req breq = {
+				.stream_id = sid,
+				.mode      = g->capture_mode,
+				.reserved  = 0,
+			};
+			rc = cinder_client_call(cli, CINDER_OP_CUDA_GRAPH_BEGIN,
+						&breq, sizeof(breq), NULL, 0);
+			if (rc == 0) {
+				for (size_t i = 0; i < g->nnodes; i++) {
+					rc = send_captured_node_noreply(cli, sid, &g->nodes[i]);
+					if (rc != 0)
+						return rc;
+				}
+				struct cinder_cuda_handle_req ereq = { .handle = sid };
+				struct cinder_cuda_handle_resp eresp = {0};
+				rc = cinder_client_call(cli, CINDER_OP_CUDA_GRAPH_END,
+							&ereq, sizeof(ereq),
+							&eresp, sizeof(eresp));
+				if (rc != 0)
+					return rc;
+				g->use_driver      = true;
+				g->daemon_graph_id = eresp.handle;
+				g->initialized     = true;
+				return 0;
+			}
+			if (rc != -CINDER_LX_EOPNOTSUPP)
+				return rc;
+		}
+		g->use_driver  = false;
+		g->initialized = true;
+	}
+
+	if (g->use_driver) {
+		for (size_t i = 0; i < g->leading_count; i++) {
+			rc = send_captured_node_noreply(cli, sid, &g->nodes[i]);
+			if (rc != 0)
+				return rc;
+		}
+		struct cinder_cuda_graph_launch_req lreq = {
 			.graph_id  = g->daemon_graph_id,
 			.stream_id = sid,
 		};
 		return cinder_client_call(cli, CINDER_OP_CUDA_GRAPH_LAUNCH,
-					  &req, sizeof(req), NULL, 0);
+					  &lreq, sizeof(lreq), NULL, 0);
 	}
 
-	for (size_t i = 0; i < g->nlaunches; i++) {
-		const struct captured_launch *cl = &g->launches[i];
-		struct cinder_cuda_launch_req req = {
-			.stream_id  = sid,
-			.kernel_id  = cl->kernel_id,
-			.gx         = cl->gx,
-			.gy         = cl->gy,
-			.gz         = cl->gz,
-			.bx         = cl->bx,
-			.by         = cl->by,
-			.bz         = cl->bz,
-			.dyn_smem   = cl->dyn_smem,
-			.params_len = cl->params_len,
-		};
-		struct cinder_rpc_req rpc = {
-			.op        = CINDER_OP_CUDA_LAUNCH,
-			.flags     = CINDER_FLAG_NOREPLY,
-			.part0     = &req,
-			.part0_len = sizeof(req),
-			.part1     = cl->params_len ? cl->params : NULL,
-			.part1_len = cl->params_len,
-		};
-		rc = cinder_client_call_ex(cli, &rpc, NULL);
+	for (size_t i = 0; i < g->nnodes; i++) {
+		rc = send_captured_node_noreply(cli, sid, &g->nodes[i]);
 		if (rc != 0)
 			return rc;
 	}

@@ -245,14 +245,22 @@ static int setup_tinynv_env(const struct cinderd_cuda_config *cfg)
 					  : NULL;
 	const char *env_nv_fw = getenv("CINDER_NVIDIA_FIRMWARE_DIR");
 	char fw_dir[1024];
-	int frc = cinder_nvidia_firmware_resolve_dir(override_fw, env_nv_fw, NULL,
-						     fw_dir, sizeof(fw_dir));
-	if (frc != 0 && !override_fw && (!env_nv_fw || !env_nv_fw[0])) {
+	int frc = -ENOENT;
+	if (override_fw) {
+		frc = cinder_nvidia_firmware_resolve_dir(override_fw, NULL, NULL,
+							 fw_dir, sizeof(fw_dir));
+	} else if (env_nv_fw && env_nv_fw[0]) {
+		frc = cinder_nvidia_firmware_resolve_dir(NULL, env_nv_fw, NULL,
+							 fw_dir, sizeof(fw_dir));
+	} else {
 		const char *env_shared_fw = getenv("CINDER_FIRMWARE_DIR");
 		if (env_shared_fw && env_shared_fw[0]) {
-			if (cinder_nvidia_firmware_resolve_dir(NULL, env_shared_fw, NULL,
-							       fw_dir, sizeof(fw_dir)) == 0)
-				frc = 0;
+			frc = cinder_nvidia_firmware_resolve_dir(env_shared_fw, NULL, NULL,
+								 fw_dir, sizeof(fw_dir));
+		}
+		if (frc != 0) {
+			frc = cinder_nvidia_firmware_resolve_dir(NULL, NULL, NULL,
+								 fw_dir, sizeof(fw_dir));
 		}
 	}
 	if (frc != 0) {
@@ -397,8 +405,7 @@ static int tnv_op_get_kernel(void *ctx, void *mod, const char *name,
 	tinynv_kernel_t k = NULL;
 	tinynv_status_t st = tinynv_get_kernel((tinynv_module_t)mod, name, &k);
 	if (st != TINYNV_OK)
-		return tinynv_status_to_lx(st);
-
+		return (st == TINYNV_ERR_INVALID) ? -CINDER_LX_ENOENT : tinynv_status_to_lx(st);
 	tinynv_kernel_info_t ki;
 	st = tinynv_kernel_info(k, &ki);
 	if (st != TINYNV_OK)
@@ -1350,9 +1357,25 @@ void cinderd_cuda_handle(struct cinderd_cuda_device *dev,
 		    !grow_array((void **)&c->graphs, &c->cap_graphs, sizeof(*c->graphs)))
 			rc = -CINDER_LX_ENOMEM;
 
+		int32_t latched = 0;
+		if (!(hdr->flags & CINDER_FLAG_NOREPLY)) {
+			latched = c->latched_err;
+			c->latched_err = 0;
+		}
+
 		void *drv_graph = NULL;
 		if (rc == 0)
 			rc = ops->graph_end(ops->ctx, stream, &drv_graph);
+
+		if (latched != 0) {
+			if (drv_graph)
+				(void)ops->graph_destroy(ops->ctx, stream, drv_graph);
+			if (rc == 0)
+				rc = latched;
+			pthread_mutex_unlock(&dev->lock);
+			finish_op(peer, c, hdr, rc, NULL, 0);
+			return;
+		}
 
 		uint64_t gid = 0;
 		if (rc == 0) {
@@ -1361,12 +1384,6 @@ void cinderd_cuda_handle(struct cinderd_cuda_device *dev,
 			c->graphs[c->ngraphs].stream_id = req.handle;
 			c->graphs[c->ngraphs].drv_graph = drv_graph;
 			c->ngraphs++;
-		}
-		if (!(hdr->flags & CINDER_FLAG_NOREPLY)) {
-			int32_t latched = c->latched_err;
-			c->latched_err = 0;
-			if (rc == 0 && latched != 0)
-				rc = latched;
 		}
 		pthread_mutex_unlock(&dev->lock);
 		struct cinder_cuda_handle_resp resp = { .handle = gid };

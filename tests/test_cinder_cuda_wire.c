@@ -121,12 +121,18 @@ struct mock_driver {
 
 	int                    htod_calls;
 	int                    dtoh_calls;
+	int                    dtod_calls;
+	int                    memset_calls;
 	int                    stream_sync_calls;
+	int                    graph_begin_calls;
+	int                    graph_end_calls;
 	int                    graph_launch_calls;
 
 	bool                   graph_supported;
 	bool                   capturing;
 	struct mock_graph     *cur_graph;
+	size_t                 nop_seq;
+	int                    op_seq[MOCK_MAX_LAUNCHES];
 
 	bool                   fail_next_launch;
 	int                    fail_launch_err;
@@ -275,6 +281,9 @@ static int mock_dtod(void *ctx, void *stream, uint64_t dst, uint64_t src, size_t
 {
 	(void)stream;
 	struct mock_driver *m = (struct mock_driver *)ctx;
+	m->dtod_calls++;
+	if (m->nop_seq < MOCK_MAX_LAUNCHES)
+		m->op_seq[m->nop_seq++] = 2;
 	size_t doff = 0, soff = 0;
 	struct mock_alloc *da = mock_find_span(m, dst, nbytes, &doff);
 	struct mock_alloc *sa = mock_find_span(m, src, nbytes, &soff);
@@ -288,6 +297,9 @@ static int mock_memset(void *ctx, void *stream, uint64_t dst, uint32_t val, size
 {
 	(void)stream;
 	struct mock_driver *m = (struct mock_driver *)ctx;
+	m->memset_calls++;
+	if (m->nop_seq < MOCK_MAX_LAUNCHES)
+		m->op_seq[m->nop_seq++] = 3;
 	size_t off = 0;
 	struct mock_alloc *a = mock_find_span(m, dst, nbytes, &off);
 	if (!a)
@@ -400,6 +412,8 @@ static int mock_launch(void *ctx, void *stream, void *kernel_ptr,
 	}
 	if (m->nlaunches < MOCK_MAX_LAUNCHES)
 		m->launches[m->nlaunches++] = rec;
+	if (m->nop_seq < MOCK_MAX_LAUNCHES)
+		m->op_seq[m->nop_seq++] = 1;
 	return 0;
 }
 
@@ -471,6 +485,7 @@ static int mock_graph_begin(void *ctx, void *stream, uint32_t mode)
 	(void)stream;
 	(void)mode;
 	struct mock_driver *m = (struct mock_driver *)ctx;
+	m->graph_begin_calls++;
 	if (!m->graph_supported)
 		return -CINDER_LX_EOPNOTSUPP;
 	if (m->capturing)
@@ -489,6 +504,14 @@ static int mock_graph_end(void *ctx, void *stream, void **graph_out)
 	if (!m->capturing || !m->cur_graph)
 		return -CINDER_LX_EINVAL;
 	m->capturing = false;
+	m->graph_end_calls++;
+	/* Mirror libtinynv: tinynv_graph_end seals AND executes launch #1 once. */
+	for (size_t i = 0; i < m->cur_graph->nlaunches; i++) {
+		if (m->nlaunches < MOCK_MAX_LAUNCHES)
+			m->launches[m->nlaunches++] = m->cur_graph->launches[i];
+		if (m->nop_seq < MOCK_MAX_LAUNCHES)
+			m->op_seq[m->nop_seq++] = 1;
+	}
 	*graph_out = m->cur_graph;
 	m->cur_graph = NULL;
 	m->live_graphs++;
@@ -504,6 +527,8 @@ static int mock_graph_launch(void *ctx, void *stream, void *graph_ptr)
 	for (size_t i = 0; i < g->nlaunches; i++) {
 		if (m->nlaunches < MOCK_MAX_LAUNCHES)
 			m->launches[m->nlaunches++] = g->launches[i];
+		if (m->nop_seq < MOCK_MAX_LAUNCHES)
+			m->op_seq[m->nop_seq++] = 1;
 	}
 	return 0;
 }
@@ -870,13 +895,19 @@ static void run_graph_test(bool driver_supported)
 	uint8_t elf[160];
 	size_t elf_len = 0;
 	build_synthetic_elf64(elf, &elf_len);
+	void *d_src = NULL, *d_dst = NULL;
 	void *mod = NULL, *fn = NULL, *stream = NULL, *ev = NULL;
+	CHECK(cinder_cuda_malloc(&d_src, 256) == 0, "malloc d_src");
+	CHECK(cinder_cuda_malloc(&d_dst, 256) == 0, "malloc d_dst");
 	CHECK(cinder_cuda_module_load_data_ex(&mod, elf, elf_len) == 0, "module_load_data_ex");
 	CHECK(cinder_cuda_module_get_function(&fn, mod, "decode_step") == 0, "get_function");
 	CHECK(cinder_cuda_stream_create_with_flags(&stream, 0) == 0, "stream_create");
 	CHECK(cinder_cuda_event_create_with_flags(&ev, 0) == 0, "event_create");
 
 	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture");
+	/* Leading MEMSET + DTOD before first LAUNCH */
+	CHECK(cinder_cuda_memset_async(d_src, 0x2B, 64, stream) == 0, "captured leading memset");
+	CHECK(cinder_cuda_memcpy_async(d_dst, d_src, 64, 3, stream) == 0, "captured leading dtod");
 	for (uint32_t step = 0; step < 3; step++) {
 		uint64_t p = 0xABC000ULL + step;
 		uint32_t n = 100u + step;
@@ -886,36 +917,216 @@ static void run_graph_test(bool driver_supported)
 						       stream, params, NULL) == 0,
 		      "captured launch");
 	}
-	/* Capture must not have executed eagerly before launch */
-	CHECK(drv.nlaunches == 0, "no eager launches during capture");
+	/* Capture must execute zero daemon RPCs before first graph_launch */
+	CHECK(drv.nlaunches == 0 && drv.graph_begin_calls == 0 &&
+	      drv.graph_end_calls == 0 && drv.dtod_calls == 0 && drv.memset_calls == 0,
+	      "zero daemon RPCs during capture");
 
 	void *graph = NULL, *exec = NULL;
 	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == 0 && graph != NULL, "end_capture");
+	CHECK(drv.graph_begin_calls == 0 && drv.graph_end_calls == 0, "zero daemon RPCs at end_capture");
 	CHECK(cinder_cuda_graph_instantiate(&exec, graph, NULL, NULL, 0) == 0 && exec != NULL,
 	      "graph_instantiate");
 	/* Destroy source graph right after instantiate (exact HipGraphDecodeCache pattern) */
 	CHECK(cinder_cuda_graph_destroy(graph) == 0, "graph_destroy before launch");
-	if (driver_supported)
-		CHECK(drv.live_graphs == 1, "driver graph stays alive while exec holds ref");
 
+	/* Launch #1: seals via GRAPH_END (executes launch #1 ONCE, zero GRAPH_LAUNCH RPCs) */
 	CHECK(cinder_cuda_graph_launch(exec, stream) == 0, "graph_launch 1");
+	CHECK(cinder_cuda_event_record(ev, stream) == 0, "event_record after launch 1");
+	CHECK(cinder_cuda_event_synchronize(ev) == 0, "event_sync after launch 1");
+	CHECK(drv.nlaunches == 3, "launch 1 executed exactly once (got %zu)", drv.nlaunches);
+	CHECK(drv.memset_calls == 1 && drv.dtod_calls == 1, "leading ops ran once on launch 1");
+	if (driver_supported) {
+		CHECK(drv.graph_begin_calls == 1 && drv.graph_end_calls == 1,
+		      "driver graph begin/end once on launch 1");
+		CHECK(drv.graph_launch_calls == 0, "no extra GRAPH_LAUNCH on launch 1");
+		CHECK(drv.live_graphs == 1, "driver graph stays alive while exec holds ref");
+	} else {
+		CHECK(drv.graph_begin_calls == 1 && drv.graph_end_calls == 0,
+		      "fallback probed GRAPH_BEGIN once");
+		CHECK(drv.live_graphs == 0, "fallback has no live driver graph");
+	}
+
+	/* Launch #2: leading ops + GRAPH_LAUNCH (driver) or NOREPLY burst (fallback) */
 	CHECK(cinder_cuda_graph_launch(exec, stream) == 0, "graph_launch 2");
 	CHECK(cinder_cuda_event_record(ev, stream) == 0, "event_record");
 	CHECK(cinder_cuda_event_synchronize(ev) == 0, "event_sync");
 
-	CHECK(drv.nlaunches == 6, "expected 6 replayed launches (got %zu)", drv.nlaunches);
+	CHECK(drv.nlaunches == 6, "expected 6 total launches (got %zu)", drv.nlaunches);
+	CHECK(drv.memset_calls == 2 && drv.dtod_calls == 2, "leading ops ran on launch 2");
 	for (size_t i = 0; i < 6; i++)
 		CHECK(drv.launches[i].gx == 1u + (uint32_t)(i % 3u), "replay %zu gx", i);
 	if (driver_supported)
-		CHECK(drv.graph_launch_calls == 2, "driver graph_launch_calls == 2");
+		CHECK(drv.graph_launch_calls == 1, "driver graph_launch_calls == 1 after 2 launches");
+
+	uint8_t out[64] = {0};
+	CHECK(cinder_cuda_memcpy_async(out, d_dst, 64, 2, stream) == 0, "dtoh verify");
+	CHECK(out[0] == 0x2Bu && out[63] == 0x2Bu, "leading memset+dtod reached dst");
 
 	CHECK(cinder_cuda_graph_exec_destroy(exec) == 0, "graph_exec_destroy");
 	CHECK(cinder_cuda_event_destroy(ev) == 0, "event_destroy");
 	CHECK(cinder_cuda_stream_destroy(stream) == 0, "stream_destroy");
 	CHECK(cinder_cuda_module_unload(mod) == 0, "module_unload");
+	CHECK(cinder_cuda_free(d_dst) == 0, "free d_dst");
+	CHECK(cinder_cuda_free(d_src) == 0, "free d_src");
 
 	stop_harness(dev, thr);
 	CHECK(drv.live_graphs == 0 && drv.live_modules == 0, "graph/module cleanup");
+}
+
+static void test_graph_interleaved_and_invalid_capture(void)
+{
+	struct mock_driver drv;
+	struct cinderd_cuda_ops ops;
+	init_mock_ops(&drv, &ops);
+	drv.graph_supported = true;
+
+	struct cinderd_cuda_device *dev = NULL;
+	struct srv_ctx sc;
+	pthread_t thr;
+	CHECK(start_harness(&drv, &ops, &dev, &sc, &thr) == 0, "start_harness");
+
+	uint8_t elf[160];
+	size_t elf_len = 0;
+	build_synthetic_elf64(elf, &elf_len);
+	void *d_a = NULL, *d_b = NULL, *mod = NULL, *fn = NULL, *stream = NULL, *ev = NULL;
+	CHECK(cinder_cuda_malloc(&d_a, 256) == 0, "malloc d_a");
+	CHECK(cinder_cuda_malloc(&d_b, 256) == 0, "malloc d_b");
+	CHECK(cinder_cuda_module_load_data(&mod, elf) == 0, "module_load");
+	CHECK(cinder_cuda_module_get_function(&fn, mod, "step") == 0, "get_function");
+	CHECK(cinder_cuda_stream_create_with_flags(&stream, 0) == 0, "stream_create");
+	CHECK(cinder_cuda_event_create_with_flags(&ev, 0) == 0, "event_create");
+
+	/* (a) Interleaved LAUNCH + MEMSET + LAUNCH + DTOD + LAUNCH forces client replay */
+	uint64_t p = 0x1000ULL;
+	uint32_t n = 42u;
+	float    s = 1.5f;
+	void *params[] = { &p, &n, &s };
+	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture interleaved");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 1, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "launch 1");
+	CHECK(cinder_cuda_memset_async(d_a, 0x7Cu, 64, stream) == 0, "interleaved memset");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 2, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "launch 2");
+	CHECK(cinder_cuda_memcpy_async(d_b, d_a, 64, 3, stream) == 0, "interleaved dtod");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 3, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "launch 3");
+	CHECK(drv.nop_seq == 0, "zero daemon ops during interleaved capture");
+
+	void *graph = NULL, *exec = NULL;
+	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == 0 && graph != NULL, "end_capture interleaved");
+	CHECK(cinder_cuda_graph_instantiate(&exec, graph, NULL, NULL, 0) == 0, "instantiate interleaved");
+	CHECK(cinder_cuda_graph_destroy(graph) == 0, "destroy graph interleaved");
+
+	CHECK(cinder_cuda_graph_launch(exec, stream) == 0, "interleaved launch 1");
+	CHECK(cinder_cuda_graph_launch(exec, stream) == 0, "interleaved launch 2");
+	CHECK(cinder_cuda_event_record(ev, stream) == 0, "event_record");
+	CHECK(cinder_cuda_event_synchronize(ev) == 0, "event_sync");
+
+	CHECK(drv.graph_begin_calls == 0 && drv.live_graphs == 0,
+	      "interleaved graph skipped driver capture");
+	CHECK(drv.nlaunches == 6 && drv.memset_calls == 2 && drv.dtod_calls == 2,
+	      "interleaved replay executed all ops twice");
+	const int expected_seq[5] = { 1, 3, 1, 2, 1 };
+	CHECK(drv.nop_seq == 10, "expected 10 ops (got %zu)", drv.nop_seq);
+	for (size_t i = 0; i < 10; i++)
+		CHECK(drv.op_seq[i] == expected_seq[i % 5u], "op_seq[%zu] mismatch", i);
+
+	uint8_t out[64] = {0};
+	CHECK(cinder_cuda_memcpy_async(out, d_b, 64, 2, stream) == 0, "dtoh interleaved");
+	CHECK(out[0] == 0x7Cu && out[63] == 0x7Cu, "interleaved memset+dtod content");
+	CHECK(cinder_cuda_graph_exec_destroy(exec) == 0, "destroy exec interleaved");
+
+	/* (b) Unsupported H2D / D2H / event_synchronize mid-capture invalidates capture */
+	uint8_t host_buf[32] = {1};
+	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture h2d");
+	CHECK(cinder_cuda_memcpy_async(d_a, host_buf, sizeof(host_buf), 1, stream) == -CINDER_LX_EOPNOTSUPP,
+	      "h2d rejected during capture");
+	graph = NULL;
+	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == -CINDER_LX_EOPNOTSUPP && graph == NULL,
+	      "end_capture fails cleanly after h2d");
+
+	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture dtoh");
+	CHECK(cinder_cuda_memcpy_async(host_buf, d_a, sizeof(host_buf), 2, stream) == -CINDER_LX_EOPNOTSUPP,
+	      "dtoh rejected during capture");
+	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == -CINDER_LX_EOPNOTSUPP && graph == NULL,
+	      "end_capture fails cleanly after dtoh");
+
+	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture evsync");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 1, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "launch before evsync");
+	CHECK(cinder_cuda_event_record(ev, stream) == 0, "event_record during capture");
+	CHECK(cinder_cuda_event_synchronize(ev) == -CINDER_LX_EOPNOTSUPP,
+	      "event_synchronize rejected mid-capture");
+	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == -CINDER_LX_EOPNOTSUPP && graph == NULL,
+	      "end_capture fails cleanly after event_synchronize");
+
+	/* Stream must remain clean and reusable after invalidated capture */
+	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture after invalid");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 1, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "launch after invalid");
+	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == 0 && graph != NULL, "end_capture clean");
+	CHECK(cinder_cuda_graph_destroy(graph) == 0, "destroy clean graph");
+
+	CHECK(cinder_cuda_event_destroy(ev) == 0, "event_destroy");
+	CHECK(cinder_cuda_stream_destroy(stream) == 0, "stream_destroy");
+	CHECK(cinder_cuda_module_unload(mod) == 0, "module_unload");
+	CHECK(cinder_cuda_free(d_b) == 0, "free d_b");
+	CHECK(cinder_cuda_free(d_a) == 0, "free d_a");
+
+	stop_harness(dev, thr);
+	CHECK(drv.live_graphs == 0 && drv.live_modules == 0, "cleanup");
+}
+
+static void test_graph_end_latched_error_no_leak(void)
+{
+	struct mock_driver drv;
+	struct cinderd_cuda_ops ops;
+	init_mock_ops(&drv, &ops);
+	drv.graph_supported = true;
+
+	struct cinderd_cuda_device *dev = NULL;
+	struct srv_ctx sc;
+	pthread_t thr;
+	CHECK(start_harness(&drv, &ops, &dev, &sc, &thr) == 0, "start_harness");
+
+	uint8_t elf[160];
+	size_t elf_len = 0;
+	build_synthetic_elf64(elf, &elf_len);
+	void *mod = NULL, *fn = NULL, *stream = NULL;
+	CHECK(cinder_cuda_module_load_data(&mod, elf) == 0, "module_load");
+	CHECK(cinder_cuda_module_get_function(&fn, mod, "k") == 0, "get_function");
+	void *ev = NULL;
+	CHECK(cinder_cuda_stream_create_with_flags(&stream, 0) == 0, "stream_create");
+	CHECK(cinder_cuda_event_create_with_flags(&ev, 0) == 0, "event_create");
+
+	uint64_t p = 0x1234ULL;
+	uint32_t n = 8u;
+	float    s = 1.0f;
+	void *params[] = { &p, &n, &s };
+	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 1, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "captured launch");
+	void *graph = NULL, *exec = NULL;
+	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == 0, "end_capture");
+	CHECK(cinder_cuda_graph_instantiate(&exec, graph, NULL, NULL, 0) == 0, "instantiate");
+	CHECK(cinder_cuda_graph_destroy(graph) == 0, "destroy graph");
+
+	/* Force NOREPLY launch failure inside first graph_launch capture */
+	drv.fail_next_launch = true;
+	drv.fail_launch_err  = -CINDER_LX_EIO;
+	CHECK(cinder_cuda_graph_launch(exec, stream) == -CINDER_LX_EIO,
+	      "GRAPH_END surfaces latched NOREPLY error");
+	CHECK(drv.live_graphs == 0, "GRAPH_END did not leak driver graph on latched error");
+	CHECK(cinder_cuda_event_record(ev, stream) == 0, "event_record");
+	CHECK(cinder_cuda_event_synchronize(ev) == 0, "latched_err was drained by GRAPH_END");
+
+	CHECK(cinder_cuda_graph_exec_destroy(exec) == 0, "exec_destroy");
+	CHECK(cinder_cuda_event_destroy(ev) == 0, "event_destroy");
+	CHECK(cinder_cuda_stream_destroy(stream) == 0, "stream_destroy");
+	CHECK(cinder_cuda_module_unload(mod) == 0, "module_unload");
+
+	stop_harness(dev, thr);
 }
 
 static void test_disconnect_leak_cleanup(void)
@@ -931,7 +1142,7 @@ static void test_disconnect_leak_cleanup(void)
 	CHECK(start_harness(&drv, &ops, &dev, &sc, &thr) == 0, "start_harness");
 
 	void *d_a = NULL, *mod = NULL, *fn = NULL, *stream = NULL, *ev = NULL;
-	void *graph = NULL;
+	void *graph = NULL, *exec = NULL;
 	uint8_t elf[160];
 	size_t elf_len = 0;
 	build_synthetic_elf64(elf, &elf_len);
@@ -941,8 +1152,17 @@ static void test_disconnect_leak_cleanup(void)
 	CHECK(cinder_cuda_module_get_function(&fn, mod, "k") == 0, "get_function");
 	CHECK(cinder_cuda_stream_create_with_flags(&stream, 0) == 0, "stream_create");
 	CHECK(cinder_cuda_event_create_with_flags(&ev, 0) == 0, "event_create");
+	uint64_t p = 0x1000ULL;
+	uint32_t n = 4u;
+	float    s = 1.0f;
+	void *params[] = { &p, &n, &s };
 	CHECK(cinder_cuda_stream_begin_capture(stream, 1) == 0, "begin_capture");
+	CHECK(cinder_cuda_module_launch_kernel(fn, 1, 1, 1, 32, 1, 1, 0,
+					       stream, params, NULL) == 0, "capture launch");
 	CHECK(cinder_cuda_stream_end_capture(stream, &graph) == 0, "end_capture");
+	CHECK(cinder_cuda_graph_instantiate(&exec, graph, NULL, NULL, 0) == 0, "instantiate");
+	CHECK(cinder_cuda_graph_destroy(graph) == 0, "graph_destroy");
+	CHECK(cinder_cuda_graph_launch(exec, stream) == 0, "graph_launch");
 
 	CHECK(drv.live_allocs == 1 && drv.live_modules == 1 &&
 	      drv.live_kernels == 1 && drv.live_events == 1 && drv.live_graphs == 1,
@@ -950,6 +1170,7 @@ static void test_disconnect_leak_cleanup(void)
 
 	/* Abruptly drop client socket without freeing any handle */
 	stop_harness(dev, thr);
+	cinder_cuda_graph_exec_destroy(exec);
 
 	CHECK(drv.stream_sync_calls >= 2, "client_destroy synced default + client streams");
 	CHECK(drv.live_allocs == 0 && drv.live_modules == 0 && drv.live_kernels == 0 &&
@@ -1090,6 +1311,8 @@ int main(void)
 	test_module_kernel_pack_and_latched_error();
 	run_graph_test(false);
 	run_graph_test(true);
+	test_graph_interleaved_and_invalid_capture();
+	test_graph_end_latched_error_no_leak();
 	test_disconnect_leak_cleanup();
 	test_telemetry_power_and_bounds();
 

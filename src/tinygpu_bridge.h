@@ -28,6 +28,7 @@ struct cinder_bridge_probe_entry {
 	uint16_t subdevice_id;
 	uint32_t class_code;
 	uint8_t  revision_id;
+	uint64_t bar0;
 };
 
 struct cinder_pci_identity {
