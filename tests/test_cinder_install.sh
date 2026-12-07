@@ -27,7 +27,7 @@ fail() {
 echo "=== test_cinder_install.sh ==="
 
 # 1. ./install.sh --dry-run (default)
-echo "  [1/9] testing ./install.sh --dry-run (default)"
+echo "  [1/10] testing ./install.sh --dry-run (default)"
 dry_default="$(bash "$ROOT/install.sh" --dry-run)"
 grep -q "TinyGPU.app" <<<"$dry_default" || fail "default dry-run missing TinyGPU.app"
 grep -q "llvm@22" <<<"$dry_default" || fail "default dry-run missing llvm@22"
@@ -36,7 +36,7 @@ grep -q "Pinned SHA-256: 0c47285e2232643210555cf30ce08289b9e55da261c300e0c82e844
   fail "default dry-run missing pinned TinyGPU.zip SHA-256"
 
 # 2. ./install.sh --dry-run --extra radv,llama-vulkan
-echo "  [2/9] testing ./install.sh --dry-run --extra radv,llama-vulkan"
+echo "  [2/10] testing ./install.sh --dry-run --extra radv,llama-vulkan"
 dry_extra="$(bash "$ROOT/install.sh" --dry-run --extra radv,llama-vulkan)"
 grep -q "radv" <<<"$dry_extra" || fail "extra dry-run missing radv"
 grep -q "llama-vulkan" <<<"$dry_extra" || fail "extra dry-run missing llama-vulkan"
@@ -44,7 +44,7 @@ grep -q "meson" <<<"$dry_extra" || fail "extra dry-run missing meson"
 grep -q "shaderc" <<<"$dry_extra" || fail "extra dry-run missing shaderc"
 
 # 3. Build fast offline core artifacts needed for staging check
-echo "  [3/9] building cli, cinder-stat, and libcinder_metal.dylib"
+echo "  [3/10] building cli, cinder-stat, and libcinder_metal.dylib"
 make -C "$ROOT" -s cli cinder-stat metal
 
 # The metallibs are optional (built only when the toolchain supports them); make sure
@@ -65,7 +65,7 @@ fi
 # 4. Stage into temp prefix + temp bin-dir using --stage-existing --no-hip
 TMP_PREFIX="$TMP_ROOT/prefix"
 TMP_BIN="$TMP_ROOT/bin"
-echo "  [4/9] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
+echo "  [4/10] staging into temp prefix via scripts/install-prefix.sh --stage-existing"
 bash "$ROOT/scripts/install-prefix.sh" \
   --prefix "$TMP_PREFIX" \
   --bin-dir "$TMP_BIN" \
@@ -133,7 +133,7 @@ for invoke in "$SHIM_PATH" "$TMP_ROOT/shim_links/hipcc" "$TMP_ROOT/shim_links/hi
 done
 
 # 5. Invoke staged binary directly and via symlink from /tmp
-echo "  [5/9] invoking staged cinder and symlink from /tmp"
+echo "  [5/10] invoking staged cinder and symlink from /tmp"
 ver_out="$(cd /tmp && "$TMP_PREFIX/bin/cinder" --version)"
 grep -q "0.1.0-test" <<<"$ver_out" || fail "cinder --version output unexpected: $ver_out"
 
@@ -151,7 +151,7 @@ PYEOF
 # 6. Verify release archive generation (--dist-dir --stage-existing)
 TMP_DIST="$TMP_ROOT/dist"
 TMP_EXTRACT="$TMP_ROOT/extract"
-echo "  [6/9] verifying --dist-dir release archive + SHA256SUMS"
+echo "  [6/10] verifying --dist-dir release archive + SHA256SUMS"
 bash "$ROOT/scripts/install-prefix.sh" \
   --dist-dir "$TMP_DIST" \
   --version "0.1.0-test" \
@@ -186,7 +186,7 @@ dist_ver_json="$(cd /tmp && "$EXTRACTED_ROOT/bin/cinder" version --json)"
 grep -q '"layout":"installed"' <<<"$dist_ver_json" || fail "extracted archive cinder version --json failed: $dist_ver_json"
 
 # 7. Verify scripts/fetch-mac-linuxgpu.sh against a temporary local git repo
-echo "  [7/9] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
+echo "  [7/10] testing scripts/fetch-mac-linuxgpu.sh (fresh clone, idempotent re-run, pin mismatch)"
 MOCK_UPSTREAM="$TMP_ROOT/mock_mlg_upstream"
 MOCK_MLG_DEST="$TMP_ROOT/mock_mlg_dest"
 mkdir -p "$MOCK_UPSTREAM"
@@ -218,7 +218,7 @@ if MLG_URL="file://$MOCK_UPSTREAM" MLG_COMMIT="$OTHER_SHA" MLG_DIR="$MOCK_MLG_DE
 fi
 
 # 8. Verify scripts/render-homebrew-formula.sh (valid render, placeholder check, ruby -c, negative inputs)
-echo "  [8/9] testing scripts/render-homebrew-formula.sh"
+echo "  [8/10] testing scripts/render-homebrew-formula.sh"
 DIST_SHA256="$(awk '{print $1}' "${ARCHIVE}.sha256")"
 DIST_SHA256_UPPER="$(printf '%s' "$DIST_SHA256" | tr '[:lower:]' '[:upper:]')"
 RENDERED_FORMULA="$TMP_ROOT/Formula/cinder.rb"
@@ -295,7 +295,7 @@ if bash "$ROOT/scripts/render-homebrew-formula.sh" \
 fi
 
 # 9. Supply-chain pinning and SHA-256 tamper rejection (offline)
-echo "  [9/9] testing supply-chain pins and SHA-256 tamper rejection"
+echo "  [9/10] testing supply-chain pins and SHA-256 tamper rejection"
 for script in \
   "$ROOT/install.sh" \
   "$ROOT/scripts/fetch-rocm-sysroot.sh" \
@@ -341,5 +341,46 @@ grep -q 'find_python310' "$ROOT/scripts/build-radv.sh" ||
   fail "build-radv.sh must select Python >= 3.10 for pinned generators"
 grep -q 'venv_matches_pins' "$ROOT/scripts/build-radv.sh" ||
   fail "build-radv.sh must verify cached venv package versions"
+
+# 10. Binary release installer (scripts/install-release.sh) offline tests
+echo "  [10/10] testing scripts/install-release.sh (dry-run, valid install, upgrade, tamper rejection)"
+sh -n "$ROOT/scripts/install-release.sh" || fail "POSIX sh syntax error in scripts/install-release.sh"
+
+REL_DRY="$(sh "$ROOT/scripts/install-release.sh" --version 0.1.0-test --dry-run)"
+grep -q "cinder-0.1.0-test-macos-arm64.tar.gz" <<<"$REL_DRY" || fail "install-release dry-run missing archive name"
+
+REL_PREFIX="$TMP_ROOT/rel_prefix"
+REL_BIN="$TMP_ROOT/rel_bin"
+CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
+  sh "$ROOT/scripts/install-release.sh" --version "0.1.0-test" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
+[[ -L "$REL_BIN/cinder" ]] || fail "install-release.sh did not create symlink"
+rel_ver="$(cd /tmp && "$REL_BIN/cinder" --version)"
+grep -q "0.1.0-test" <<<"$rel_ver" || fail "installed release binary --version mismatch: $rel_ver"
+
+# Re-running install-release.sh upgrades cleanly in place
+CINDER_RELEASE_BASE_URL="file://$TMP_DIST" \
+  sh "$ROOT/scripts/install-release.sh" --version "0.1.0-test" --prefix "$REL_PREFIX" --bin-dir "$REL_BIN" >/dev/null
+[[ -x "$REL_PREFIX/bin/cinder" ]] || fail "in-place upgrade lost bin/cinder"
+
+# Tampered tarball must fail SHA-256 check and leave prefix untouched
+TAMPER_DIST="$TMP_ROOT/tamper_dist"
+mkdir -p "$TAMPER_DIST"
+cp "$TMP_DIST/SHA256SUMS" "$TAMPER_DIST/SHA256SUMS"
+printf 'tampered release archive\n' > "$TAMPER_DIST/cinder-0.1.0-test-macos-arm64.tar.gz"
+TAMPER_REL_PREFIX="$TMP_ROOT/tamper_rel_prefix"
+if rel_bad_out="$(CINDER_RELEASE_BASE_URL="file://$TAMPER_DIST" \
+    sh "$ROOT/scripts/install-release.sh" --version "0.1.0-test" --prefix "$TAMPER_REL_PREFIX" --no-symlink 2>&1)"; then
+  fail "install-release.sh should reject tampered archive"
+fi
+grep -q "SHA-256 mismatch" <<<"$rel_bad_out" || fail "expected SHA-256 mismatch from install-release.sh, got: $rel_bad_out"
+[[ ! -e "$TAMPER_REL_PREFIX" ]] || fail "install-release.sh must not create prefix on SHA-256 mismatch"
+
+# Invalid version / repo inputs must fail
+if sh "$ROOT/scripts/install-release.sh" --version "../bad" --dry-run >/dev/null 2>&1; then
+  fail "install-release.sh should reject invalid version"
+fi
+if CINDER_REPO="../evil" sh "$ROOT/scripts/install-release.sh" --version "0.1.0" --dry-run >/dev/null 2>&1; then
+  fail "install-release.sh should reject invalid CINDER_REPO"
+fi
 
 echo "=== ALL test_cinder_install.sh PASSED ==="
