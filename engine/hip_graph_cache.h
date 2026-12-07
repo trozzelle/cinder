@@ -80,6 +80,12 @@ HipGraphApi load_hip_graph_api(void *dl);
  *   shape           caller-defined static-shape discriminator: any host-side value that changes the
  *                   recorded launch grid or the kernel sequence (e.g. an attention split count).
  */
+enum class HipGraphStepKind : uint32_t {
+	LayersOnly     = 0u,
+	FullStepLogits = 1u,
+	FullStepSample = 2u,
+};
+
 struct HipGraphKey {
 	uint32_t v_start     = 0u;
 	uint32_t v_end       = 0u;
@@ -87,6 +93,8 @@ struct HipGraphKey {
 	uint32_t matmul_path = 0u;
 	uint32_t kv_gen      = 0u;
 	uint32_t shape       = 0u;
+	uint32_t batch_size  = 1u;
+	uint32_t step_kind   = static_cast<uint32_t>(HipGraphStepKind::LayersOnly);
 
 	bool operator==(const HipGraphKey &) const = default;
 };

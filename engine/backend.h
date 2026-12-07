@@ -16,6 +16,7 @@
 #include "model_store.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -49,6 +50,36 @@ struct BatchItem {
 	uint32_t slot_id = 0u;
 	uint32_t pos     = 0u;
 };
+
+/*
+ * Per-row on-device token sampling descriptor (16 bytes, uploaded verbatim to GPU buffers).
+ * When temperature <= 0 or non-finite, the sampler runs exact greedy argmax (NaN skipped,
+ * lowest token ID wins ties). Stochastic GPU sampling supports top_k in [1, kGpuSampleMaxTopK]
+ * with optional top_p nucleus truncation using a host-drawn uniform `u` in [0, 1).
+ */
+struct GpuSampleSpec {
+	float    temperature = 0.0f;
+	uint32_t top_k       = 0u;
+	float    top_p       = 1.0f;
+	float    u           = 0.0f;
+};
+static_assert(sizeof(GpuSampleSpec) == 16u, "GpuSampleSpec matches 16-byte device layout");
+
+inline constexpr uint32_t kGpuSampleMaxTopK = 64u;
+inline constexpr float    kGpuSampleMinTemp = 1e-4f;
+
+inline bool gpu_sample_spec_is_greedy(const GpuSampleSpec &spec)
+{
+	return !(std::isfinite(spec.temperature) && spec.temperature > 0.0f);
+}
+
+inline bool gpu_sample_spec_supported(const GpuSampleSpec &spec)
+{
+	if (gpu_sample_spec_is_greedy(spec))
+		return true;
+	return spec.temperature >= kGpuSampleMinTemp &&
+	       spec.top_k >= 1u && spec.top_k <= kGpuSampleMaxTopK;
+}
 
 /*
  * Validate a BatchItem[0..n_items) span against active slot capacity and context length.
@@ -496,6 +527,49 @@ public:
 	virtual int final_norm_and_lm_head(uint32_t n_tokens,
 					   bool last_token_only,
 					   float *logits_out) = 0;
+
+	/*
+	 * On-device sampling capability and primitives (Ring 1):
+	 *   - supports_gpu_sample(): true when final_norm_and_sample() is implemented on this backend.
+	 *   - final_norm_and_sample(): runs final norm + lm_head + on-device sampling for `out_tokens`
+	 *     rows (1 if last_token_only, else n_tokens), returning only int32_t token IDs in
+	 *     tokens_out[0..out_tokens) without copying float logits to host memory.
+	 *   - run_decode_step_batched(): optional fused decode step combining embed_tokens +
+	 *     run_layer_range_batched(0, n_layers) + final_norm_and_{lm_head|sample} + synchronization
+	 *     inside a single GPU submission (1 Metal CB or 1 HIP Graph launch). Exactly one of
+	 *     logits_out or (sample_specs + tokens_out) must be non-null.
+	 * Backends that do not implement these fast paths return -ENOTSUP and callers fall back
+	 * transparently to the separate primitives.
+	 */
+	virtual bool supports_gpu_sample() const { return false; }
+
+	virtual int final_norm_and_sample(uint32_t n_tokens,
+					  bool last_token_only,
+					  const GpuSampleSpec *specs,
+					  int32_t *tokens_out)
+	{
+		(void)n_tokens;
+		(void)last_token_only;
+		(void)specs;
+		(void)tokens_out;
+		return -ENOTSUP;
+	}
+
+	virtual int run_decode_step_batched(const int32_t *token_ids,
+					    const BatchItem *items,
+					    uint32_t n_items,
+					    const GpuSampleSpec *sample_specs,
+					    int32_t *tokens_out,
+					    float *logits_out)
+	{
+		(void)token_ids;
+		(void)items;
+		(void)n_items;
+		(void)sample_specs;
+		(void)tokens_out;
+		(void)logits_out;
+		return -ENOTSUP;
+	}
 
 	/*
 	 * Final normalized hidden states for embeddings: runs the same output RMSNorm (or the mHC / Inkling 2
