@@ -71,7 +71,7 @@ WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "hip_quant_*.cpp",
 )
 
-RAW_HIP_SHFL_PAT = re.compile(r"\b__shfl_(?:down|xor)(?:_sync)?\b")
+RAW_HIP_SHFL_PAT = re.compile(r"\b__shfl(?:_(?:up|down|xor))?(?:_sync)?\b")
 
 NON_FN_KEYWORDS = frozenset(
     {
@@ -606,9 +606,11 @@ def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
     """ADR 0002 Invariant 7: shared helpers live only in their owner files.
 
     Owners (Metal): metal_common.metal (required), metal_mma.metal (optional matrix-core
-    primitives). Owners (HIP): hip_common.hip (required), hip_wmma.hip (optional).
+    primitives). Owners (HIP/CUDA): hip_common.hip (required), hip_wmma.hip (optional),
+    cuda_wmma.cuh (optional, paired with hip_wmma.hip and #included solely by it).
     metal4_mpp.metal (optional) additionally owns helpers that metal4_quant_*.metal must
-    not redefine. Every other kernel file is checked against every owner except itself.
+    not redefine. Every other kernel file is checked against every owner except itself
+    (and paired hip_wmma.hip <-> cuda_wmma.cuh definitions).
     """
     errs: list[str] = []
     kdir = root / "engine/kernels"
@@ -631,7 +633,9 @@ def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
     hip_owners = {
         "hip_common.hip": fns_of("hip_common.hip", True),
         "hip_wmma.hip": fns_of("hip_wmma.hip", False),
+        "cuda_wmma.cuh": fns_of("cuda_wmma.cuh", False),
     }
+    hip_paired = {("hip_wmma.hip", "cuda_wmma.cuh"), ("cuda_wmma.cuh", "hip_wmma.hip")}
     mpp_fns = fns_of("metal4_mpp.metal", False)
 
     for path in sorted(kdir.glob("*.metal")):
@@ -645,14 +649,14 @@ def check_shared_kernel_primitives(root: pathlib.Path) -> list[str]:
                 continue
             errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"engine/kernels/{oname}"))
 
-    for path in sorted(kdir.glob("*.hip")):
+    for path in sorted([*kdir.glob("*.hip"), *kdir.glob("*.cuh")]):
         rel = path.relative_to(root).as_posix()
         src = path.read_text(encoding="utf-8")
         for oname, fns in hip_owners.items():
-            if path.name == oname:
+            if path.name == oname or (path.name, oname) in hip_paired:
                 continue
             errs.extend(check_no_duplicated_common_helpers(rel, src, fns, f"engine/kernels/{oname}"))
-        if path.name.startswith("quant_"):
+        if path.name.startswith("quant_") and path.suffix == ".hip":
             errs.extend(check_no_raw_hip_shuffles(rel, src))
     return errs
 
@@ -855,6 +859,11 @@ def run_repo_checks(root: pathlib.Path) -> list[str]:
         if path.name not in hip_ops_includes:
             errors.append(f"{rel}: not #included by engine/kernels/r9700_ops.hip")
 
+    for path in sorted([*kernels_dir.glob("*.hip"), *kernels_dir.glob("*.cuh")]):
+        if path.name == "hip_wmma.hip":
+            continue
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_forbidden_includes(rel, path.read_text(encoding="utf-8"), ["cuda_wmma.cuh"]))
     # 6. Companion Metal 4 kernel seam (vacuous until metal4_ops.metal / metal4_quant_*.metal exist).
     errors.extend(check_metal4_kernel_seams(root, makefile_src))
 
@@ -969,10 +978,12 @@ def run_self_tests() -> None:
     ) == 4
     assert check_no_raw_hip_shuffles("quant_exl3.hip", "// __shfl_down(v, 16, 32)\nfloat s = wave32_sum(v);\n") == []
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v += __shfl_down(v, 16, 32);\nv += __shfl_xor_sync(0xffffffffu, v, 8, 32);\n")) == 2
+    assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_sync(0xffffffffu, v, 0, 32);\n")) == 1
+    assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_up(v, 1, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32);\n")) == 2
 
     # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
     run_metal4_self_tests()
-
+    run_cuda_self_tests()
 
 def _write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
     for rel, text in files.items():
@@ -1114,6 +1125,63 @@ def run_metal4_self_tests() -> None:
     # Missing required owner files are reported (metal_common/hip_common are mandatory).
     errs = run({"Makefile": ""})
     assert len(errs) == 2 and all("missing expected file" in e for e in errs)
+
+
+def run_cuda_self_tests() -> None:
+    K = "engine/kernels/"
+    base = {
+        K + "metal_common.metal": "inline float f16_bits_to_f32(ushort b) { return 0.0f; }\n",
+        K + "hip_common.hip": "__device__ __forceinline__ float wave32_sum(float v) { return v; }\n",
+        K + "hip_wmma.hip": (
+            '#ifdef __CUDACC__\n#include "cuda_wmma.cuh"\n#else\n'
+            "__device__ __forceinline__ float wmma_step_f16(float a) { return a; }\n"
+            "#endif\n"
+        ),
+        K + "cuda_wmma.cuh": "__device__ __forceinline__ float wmma_step_f16(float a) { return a; }\n",
+        K + "quant_ggml.hip": "__device__ void ok_ggml() {}\n",
+        K + "r9700_ops.hip": '#include "hip_common.hip"\n#include "quant_ggml.hip"\n',
+    }
+
+    def run_cuda_tree(files: dict[str, str]) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write_tree(root, files)
+            errs = check_shared_kernel_primitives(root)
+            for path in sorted([*(root / "engine/kernels").glob("*.hip"), *(root / "engine/kernels").glob("*.cuh")]):
+                if path.name == "hip_wmma.hip":
+                    continue
+                errs.extend(
+                    check_forbidden_includes(
+                        path.relative_to(root).as_posix(),
+                        path.read_text(encoding="utf-8"),
+                        ["cuda_wmma.cuh"],
+                    )
+                )
+            return errs
+
+    assert run_cuda_tree(base) == []
+    # cuda_wmma.cuh may not be included outside hip_wmma.hip.
+    for bad_inc in (K + "quant_ggml.hip", K + "r9700_ops.hip", K + "hip_common.hip"):
+        bad = dict(base)
+        bad[bad_inc] = '#include "cuda_wmma.cuh"\n' + bad[bad_inc]
+        errs = run_cuda_tree(bad)
+        assert len(errs) == 1 and "cuda_wmma.cuh" in errs[0], (bad_inc, errs)
+    # Other kernel files may not redefine cuda_wmma.cuh helpers.
+    for bad_dup in (K + "quant_ggml.hip", K + "r9700_ops.hip"):
+        bad = dict(base)
+        bad[bad_dup] = bad[bad_dup] + "__device__ float wmma_step_f16(float a) { return a; }\n"
+        errs = run_cuda_tree(bad)
+        assert any("owned by engine/kernels/cuda_wmma.cuh" in e for e in errs), (bad_dup, errs)
+    # cuda_wmma.cuh may not redefine hip_common.hip helpers.
+    bad_cuh = dict(base)
+    bad_cuh[K + "cuda_wmma.cuh"] += "__device__ float wave32_sum(float v) { return v; }\n"
+    errs = run_cuda_tree(bad_cuh)
+    assert any("cuda_wmma.cuh:" in e and "owned by engine/kernels/hip_common.hip" in e for e in errs), errs
+    # Raw __shfl*_sync in quant_*.hip is forbidden.
+    bad_shfl = dict(base)
+    bad_shfl[K + "quant_ggml.hip"] = "void f(float v) { v = __shfl_sync(0xffffffffu, v, 0, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32); }\n"
+    errs = run_cuda_tree(bad_shfl)
+    assert len(errs) == 2 and all("raw wave shuffle forbidden" in e for e in errs), errs
 
 
 if SELF_TEST:

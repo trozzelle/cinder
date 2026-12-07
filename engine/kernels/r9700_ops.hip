@@ -1619,8 +1619,8 @@ extern "C" __global__ __launch_bounds__(128) void moe_router_topk(const float *l
 				}
 			}
 			for (uint32_t delta = 16u; delta > 0u; delta >>= 1) {
-				const float    ov = __shfl_down(best_v, delta, 32);
-				const uint32_t oe = __shfl_down(best_e, delta, 32);
+				const float    ov = gpu_shfl_down(best_v, static_cast<int>(delta));
+				const uint32_t oe = gpu_shfl_down(best_e, static_cast<int>(delta));
 				if (ov > best_v || (ov == best_v && oe < best_e)) {
 					best_v = ov;
 					best_e = oe;
@@ -1720,7 +1720,11 @@ static constexpr uint32_t MOE_INVALID_SORTED_IDX = 0xFFFFFFFFu;
 /* Workgroup-scope LDS atomic add returning the previous value. */
 __device__ __forceinline__ uint32_t lds_atomic_add_u32(uint32_t *lds_addr, uint32_t v)
 {
+#ifdef __CUDACC__
+	return atomicAdd_block(lds_addr, v);
+#else
 	return __hip_atomic_fetch_add(lds_addr, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#endif
 }
 
 /*
@@ -2242,8 +2246,8 @@ extern "C" __global__ __launch_bounds__(256) void qsa_select_blocks(const float 
 				}
 			}
 			for (uint32_t delta = 16u; delta > 0u; delta >>= 1) {
-				const float    ov = __shfl_down(best_v, delta, 32);
-				const uint32_t ob = __shfl_down(best_b, delta, 32);
+				const float    ov = gpu_shfl_down(best_v, static_cast<int>(delta));
+				const uint32_t ob = gpu_shfl_down(best_b, static_cast<int>(delta));
 				if (ov > best_v || (ov == best_v && ob < best_b)) {
 					best_v = ov;
 					best_b = ob;
@@ -2650,4 +2654,32 @@ extern "C" __global__ __launch_bounds__(256) void scope_steer_apply_row(
 		for (uint32_t i = tid; i < d_model; i += tg_size)
 			row[i] += add_vec[i];
 	}
+}
+
+/*
+ * Diagnostic single-warp 16x16x16 Tensor Core / WMMA lane-map probe:
+ * computes C[16x16] = A[16x16] * B[16x16]^T (A, B, C row-major FP32).
+ * Launch: grid (1, 1, 1), block (32, 1, 1).
+ */
+extern "C" __global__ __launch_bounds__(32) void wmma_lane_probe_f16(const float *A,
+								     const float *B,
+								     float       *C)
+{
+	__shared__ gpu_f16 sh_A[16u * WMMA_LDS] __attribute__((aligned(16)));
+	__shared__ gpu_f16 sh_B[16u * WMMA_LDS] __attribute__((aligned(16)));
+
+	const uint32_t lane = threadIdx.x & 31u;
+	for (uint32_t idx = lane; idx < 16u * 16u; idx += 32u) {
+		const uint32_t r = idx >> 4;
+		const uint32_t k = idx & 15u;
+		sh_A[r * WMMA_LDS + k] = gpu_f16_from_f32(A[idx]);
+		sh_B[r * WMMA_LDS + k] = gpu_f16_from_f32(B[idx]);
+	}
+	__syncthreads();
+
+	const f16x8 a = wmma_load_a_16x16<f16x8>(sh_A, WMMA_LDS, 0u, 0u, lane);
+	const f16x8 b = wmma_load_b_16x16<f16x8>(sh_B, WMMA_LDS, 0u, 0u, lane);
+	f32x8       c = wmma_zero_acc();
+	c             = wmma_step(a, b, c);
+	wmma_store_c_16x16(C, 16u, 0u, 0u, 16u, 16u, nullptr, c, lane);
 }

@@ -54,7 +54,7 @@ static constexpr uint32_t EXL3_XLD        = 128u; /* LDS row pitch (elements) of
  * When CB < EXL3_CB_GENERIC, the branch collapses at compile time.
  */
 template <uint32_t CB>
-__device__ __forceinline__ _Float16 exl3_codebook_f16_t(uint32_t s, uint32_t runtime_cb)
+__device__ __forceinline__ gpu_f16 exl3_codebook_f16_t(uint32_t s, uint32_t runtime_cb)
 {
 	const uint32_t cb = (CB < EXL3_CB_GENERIC) ? CB : runtime_cb;
 	if (cb == EXL3_CB_MUL1) {
@@ -62,12 +62,12 @@ __device__ __forceinline__ _Float16 exl3_codebook_f16_t(uint32_t s, uint32_t run
 		const uint32_t h  = 1024u + (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24);
 		const float    f0 = f16_bits_to_f32(0x1EEEu);
 		const float    f1 = f16_bits_to_f32(0xC931u);
-		return __builtin_bit_cast(_Float16, f32_to_f16_bits(static_cast<float>(h) * f0 + f1));
+		return gpu_f16_from_bits(f32_to_f16_bits(static_cast<float>(h) * f0 + f1));
 	}
 	const uint32_t x = (cb == EXL3_CB_MCG) ? (s * 0xCBAC1FEDu) : (s * 89226354u + 64248484u);
 	const uint32_t m = (x & 0x8FFF8FFFu) ^ 0x3B603B60u;
-	return __builtin_bit_cast(_Float16, static_cast<uint16_t>(m & 0xFFFFu)) +
-	       __builtin_bit_cast(_Float16, static_cast<uint16_t>(m >> 16));
+	return gpu_f16_add(gpu_f16_from_bits(static_cast<uint16_t>(m & 0xFFFFu)),
+			   gpu_f16_from_bits(static_cast<uint16_t>(m >> 16)));
 }
 
 /*
@@ -191,32 +191,32 @@ __device__ __forceinline__ void exl3_dq8_tile_fma(const uint32_t     *tile_w32,
 #pragma unroll
 		for (uint32_t j = 0u; j < 4u; j++) {
 			const uint32_t bp = (j * h + (j & 1u)) >> 1;
-			const _Float16 w  = exl3_codebook_f16_t<CB>(
+			const gpu_f16 w   = exl3_codebook_f16_t<CB>(
 				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
-			acc_lo = fmaf(static_cast<float>(w), xs[j], acc_lo);
+			acc_lo = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
 		}
 #pragma unroll
 		for (uint32_t j = 0u; j < 4u; j++) {
 			const uint32_t jj = j + 4u;
 			const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
-			const _Float16 w  = exl3_codebook_f16_t<CB>(
+			const gpu_f16 w   = exl3_codebook_f16_t<CB>(
 				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
-			acc_hi = fmaf(static_cast<float>(w), xs[j], acc_hi);
+			acc_hi = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
 		}
 		return;
 	}
 #pragma unroll
 	for (uint32_t j = 0u; j < 4u; j++) {
 		const uint32_t bp = (j * h + (j & 1u)) >> 1;
-		const _Float16 w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
-		acc_lo            = fmaf(static_cast<float>(w), xs[j], acc_lo);
+		const gpu_f16  w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
+		acc_lo            = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
 	}
 #pragma unroll
 	for (uint32_t j = 0u; j < 4u; j++) {
 		const uint32_t jj = j + 4u;
 		const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
-		const _Float16 w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
-		acc_hi            = fmaf(static_cast<float>(w), xs[j], acc_hi);
+		const gpu_f16  w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
+		acc_hi            = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
 	}
 }
 
@@ -360,7 +360,7 @@ __device__ __forceinline__ void exl3_fwht_128_lds_pair(float *buf0, float *buf1,
  * stores 4 packed FP16 pairs (4-byte aligned uint32_t writes) per lane.
  */
 template <uint32_t HALVES, uint32_t CB>
-__device__ __forceinline__ void exl3_decode_tile_strip_64(_Float16           *sh_W,
+__device__ __forceinline__ void exl3_decode_tile_strip_64(gpu_f16            *sh_W,
 							  const Exl3Op       &op,
 							  const Exl3LaneDesc &desc,
 							  uint32_t            kt,
@@ -398,21 +398,21 @@ __device__ __forceinline__ void exl3_decode_tile_strip_64(_Float16           *sh
 				st0 = exl3_extract_u16(s0, s1, s2, bp0);
 				st1 = exl3_extract_u16(s0, s1, s2, bp1);
 			}
-			const uint16_t w0 = __builtin_bit_cast(uint16_t, exl3_codebook_f16_t<CB>(st0, op.codebook));
-			const uint16_t w1 = __builtin_bit_cast(uint16_t, exl3_codebook_f16_t<CB>(st1, op.codebook));
+			const uint16_t w0 = gpu_f16_to_bits(exl3_codebook_f16_t<CB>(st0, op.codebook));
+			const uint16_t w1 = gpu_f16_to_bits(exl3_codebook_f16_t<CB>(st1, op.codebook));
 			return static_cast<uint32_t>(w0) | (static_cast<uint32_t>(w1) << 16);
 		};
 
-		_Float16 *dst_lo = sh_W + (nt_off * 16u + tn_lo) * WMMA_LDS + kt_off * 16u + tk_base;
-		_Float16 *dst_hi = sh_W + (nt_off * 16u + tn_hi) * WMMA_LDS + kt_off * 16u + tk_base;
+		gpu_f16 *dst_lo = sh_W + (nt_off * 16u + tn_lo) * WMMA_LDS + kt_off * 16u + tk_base;
+		gpu_f16 *dst_hi = sh_W + (nt_off * 16u + tn_hi) * WMMA_LDS + kt_off * 16u + tk_base;
 		const uint32_t pk0 = decode_pair(0u);
-		__builtin_memcpy(dst_lo, &pk0, sizeof(pk0));
+		gpu_memcpy(dst_lo, &pk0, sizeof(pk0));
 		const uint32_t pk1 = decode_pair(2u);
-		__builtin_memcpy(dst_lo + 8u, &pk1, sizeof(pk1));
+		gpu_memcpy(dst_lo + 8u, &pk1, sizeof(pk1));
 		const uint32_t pk2 = decode_pair(4u);
-		__builtin_memcpy(dst_hi, &pk2, sizeof(pk2));
+		gpu_memcpy(dst_hi, &pk2, sizeof(pk2));
 		const uint32_t pk3 = decode_pair(6u);
-		__builtin_memcpy(dst_hi + 8u, &pk3, sizeof(pk3));
+		gpu_memcpy(dst_hi + 8u, &pk3, sizeof(pk3));
 	}
 }
 
@@ -506,12 +506,12 @@ __device__ __forceinline__ void exl3_gemv_block_range(const float *xrow,
 template <uint32_t NOP>
 union Exl3WmmaLds {
 	struct {
-		_Float16 x[NOP][WMMA_BM * EXL3_XLD];
-		_Float16 w[NOP][WMMA_BN * WMMA_LDS];
+		gpu_f16 x[NOP][WMMA_BM * EXL3_XLD];
+		gpu_f16 w[NOP][WMMA_BN * WMMA_LDS];
 	} mma;
 	float c[NOP][(WMMA_BM / 2u) * EXL3_HAD];
 };
-static_assert(sizeof(float) * (WMMA_BM / 2u) * EXL3_HAD == sizeof(_Float16) * WMMA_BM * EXL3_XLD,
+static_assert(sizeof(float) * (WMMA_BM / 2u) * EXL3_HAD == sizeof(gpu_f16) * WMMA_BM * EXL3_XLD,
 	      "the FP32 epilogue tile must exactly overlay the rotated activation tile");
 
 template <uint32_t NOP, uint32_t HALVES, uint32_t CB, typename Epi>
@@ -574,7 +574,7 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 #pragma unroll
 				for (uint32_t i = 0u; i < 4u; i++)
 					hbits[i] = f32_to_f16_bits(v[i]);
-				__builtin_memcpy(lds.mma.x[o] + row * EXL3_XLD + 4u * lane, hbits, sizeof(hbits));
+				gpu_memcpy(lds.mma.x[o] + row * EXL3_XLD + 4u * lane, hbits, sizeof(hbits));
 			}
 		}
 		__syncthreads();
@@ -640,10 +640,10 @@ __device__ __forceinline__ void exl3_wmma_block(const float *X,
 					for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
 						for (uint32_t fj = 0u; fj < 2u; fj++) {
-							const uint32_t col = h * 64u + wn * 32u + fj * 16u +
-									     wmma_c_col(lane);
 #pragma unroll
 							for (uint32_t e = 0u; e < 8u; e++) {
+								const uint32_t col = h * 64u + wn * 32u + fj * 16u +
+										     wmma_c_col(lane, e);
 								const uint32_t r = fi * 16u + wmma_c_row(lane, e);
 								lds.c[o][r * EXL3_HAD + col] = c[o][h][fi][fj][e];
 							}
