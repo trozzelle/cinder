@@ -1778,7 +1778,9 @@ int main(int argc, char **argv)
 			fprintf(stderr,
 				"[cinderd] Rejecting connection from %s (pid %d): max connections (%u) reached\n",
 				conn->peer_comm, (int)conn->peer_pid, CINDERD_MAX_CONNS);
+#if CINDER_WITH_AMD
 			pthread_mutex_destroy(&conn->lx_lock);
+#endif
 			close(cfd);
 			free(conn);
 			continue;
