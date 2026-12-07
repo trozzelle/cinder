@@ -172,6 +172,14 @@ int run_subprocess_capture(const std::vector<std::string> &argv, std::string *ou
 	}
 	if (pid == 0) {
 		::close(fds[0]);
+		int devnull = ::open("/dev/null", O_RDONLY);
+		if (devnull >= 0) {
+			::dup2(devnull, STDIN_FILENO);
+			if (devnull != STDIN_FILENO)
+				::close(devnull);
+		} else {
+			::close(STDIN_FILENO);
+		}
 		::dup2(fds[1], STDOUT_FILENO);
 		::dup2(fds[1], STDERR_FILENO);
 		::close(fds[1]);
@@ -215,7 +223,8 @@ constexpr const char *kTinyGpuTeamId = "9YG3G8543N";
 /*
  * TinyGPU.app bundle path: CINDER_TINYGPU_APP (bundle or its executable) or
  * /Applications/TinyGPU.app. Returns "" when CINDER_TINYGPU_APP cannot name a
- * bundle ("/" or the bare executable suffix). Mirrors cinder_doctor.cpp and install.sh.
+ * bundle: not an absolute path (relative and dash-prefixed values would be
+ * parsed as options by the system tools), "/" or the bare executable suffix.
  */
 std::string tinygpu_app_path()
 {
@@ -223,6 +232,8 @@ std::string tinygpu_app_path()
 	if (!env || env[0] == '\0')
 		return "/Applications/TinyGPU.app";
 	std::string app = env;
+	if (app[0] != '/')
+		return {};
 	while (app.size() > 1u && app.back() == '/')
 		app.pop_back();
 	const std::string suffix = kTinyGpuBinSuffix;
@@ -248,6 +259,8 @@ std::string tinygpu_zip_url()
 }
 
 /* Lowercase hex SHA-256 of a file; "" on read failure. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 std::string sha256_file_hex(const std::string &path)
 {
 	int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -281,6 +294,7 @@ std::string sha256_file_hex(const std::string &path)
 	}
 	return hex;
 }
+#pragma clang diagnostic pop
 
 /* Private temp directory removed (without following symlinks) on every exit path. */
 class ScopedTempDir {
@@ -369,7 +383,7 @@ int install_tinygpu_runtime(std::string *err)
 	std::fflush(stdout);
 	{
 		std::string out;
-		int rc = run_subprocess_capture({"/usr/bin/curl", "-fsSL", url, "-o", zip_path}, &out);
+		int rc = run_subprocess_capture({"/usr/bin/curl", "-fsSL", "-o", zip_path, "--", url}, &out);
 		if (rc != 0)
 			return fail("download of " + url + " failed (exit " + std::to_string(rc) + ")" +
 				    (out.empty() ? std::string{} : ": " + out));
@@ -386,7 +400,7 @@ int install_tinygpu_runtime(std::string *err)
 
 	{
 		std::string out;
-		int rc = run_subprocess_capture({"/usr/bin/ditto", "-xk", zip_path, stage_dir}, &out);
+		int rc = run_subprocess_capture({"/usr/bin/ditto", "-xk", "--", zip_path, stage_dir}, &out);
 		if (rc != 0)
 			return fail("failed to extract TinyGPU.zip (ditto exit " + std::to_string(rc) + ")" +
 				    (out.empty() ? std::string{} : ": " + out));
@@ -401,7 +415,7 @@ int install_tinygpu_runtime(std::string *err)
 	std::printf("Verifying Apple code signature and TeamIdentifier=%s...\n", kTinyGpuTeamId);
 	{
 		std::string out;
-		int rc = run_subprocess_capture({"/usr/bin/codesign", "--verify", "--deep", "--strict", staged_app},
+		int rc = run_subprocess_capture({"/usr/bin/codesign", "--verify", "--deep", "--strict", "--", staged_app},
 						&out);
 		if (rc != 0)
 			return fail("TinyGPU.app failed codesign --verify --deep --strict" +
@@ -409,13 +423,15 @@ int install_tinygpu_runtime(std::string *err)
 	}
 	{
 		std::string out;
-		int rc = run_subprocess_capture({"/usr/bin/codesign", "-dv", "--verbose=2", staged_app}, &out);
+		int rc = run_subprocess_capture({"/usr/bin/codesign", "-dv", "--verbose=2", "--", staged_app}, &out);
 		bool team_ok = false;
 		if (rc == 0) {
 			std::istringstream iss(out);
 			std::string line;
 			const std::string want = std::string("TeamIdentifier=") + kTinyGpuTeamId;
 			while (std::getline(iss, line)) {
+				if (!line.empty() && line.back() == '\r')
+					line.pop_back();
 				if (line == want) {
 					team_ok = true;
 					break;
@@ -430,11 +446,11 @@ int install_tinygpu_runtime(std::string *err)
 	const std::string app_parent = parent_dir(app);
 	std::vector<std::string> copy_cmd;
 	if (nearest_existing_dir_writable(app_parent)) {
-		copy_cmd = {"/usr/bin/ditto", staged_app, app};
+		copy_cmd = {"/usr/bin/ditto", "--", staged_app, app};
 	} else {
 		std::printf("Copying TinyGPU.app into %s (sudo required)...\n", app_parent.c_str());
 		std::fflush(stdout);
-		copy_cmd = {"/usr/bin/sudo", "/usr/bin/ditto", staged_app, app};
+		copy_cmd = {"/usr/bin/sudo", "/usr/bin/ditto", "--", staged_app, app};
 	}
 	{
 		/* sudo may prompt: inherit the terminal rather than capturing. */
@@ -629,14 +645,11 @@ std::string format_runtime_list_text(const InstallPaths &paths, const InstallMan
 	return oss.str();
 }
 
-int remove_runtime_from_prefix(const std::string &prefix,
-			       const std::string &manifest_path,
-			       const std::string &name,
-			       std::string *err)
-{
-	if (err)
-		err->clear();
+namespace {
 
+/* 0 when `name` may be removed from a prefix; otherwise -errno with a user-facing message in *err. */
+int check_removable_runtime(const std::string &name, std::string *err)
+{
 	if (name == "core") {
 		if (err)
 			*err = "cannot remove core runtime; remove the installation prefix directory directly instead";
@@ -657,6 +670,22 @@ int remove_runtime_from_prefix(const std::string &prefix,
 			*err = "unknown optional runtime: " + name;
 		return -EINVAL;
 	}
+	return 0;
+}
+
+} /* namespace */
+
+int remove_runtime_from_prefix(const std::string &prefix,
+			       const std::string &manifest_path,
+			       const std::string &name,
+			       std::string *err)
+{
+	if (err)
+		err->clear();
+
+	int vrc = check_removable_runtime(name, err);
+	if (vrc != 0)
+		return vrc;
 	if (prefix.empty()) {
 		if (err)
 			*err = "install prefix path is empty";
@@ -910,6 +939,16 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		if (names.empty()) {
 			std::fprintf(stderr, "cinder runtime remove: specify at least one runtime name\n");
 			return 2;
+		}
+
+		/* Validate every name before removing anything so a mixed invocation is all-or-nothing. */
+		for (const auto &name : names) {
+			std::string err;
+			int rc = check_removable_runtime(name, &err);
+			if (rc != 0) {
+				std::fprintf(stderr, "cinder runtime remove: %s\n", err.c_str());
+				return 1;
+			}
 		}
 
 		for (const auto &name : names) {

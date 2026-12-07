@@ -764,7 +764,7 @@ void make_fake_tinygpu_app(const std::string &app, const std::string &marker)
 	assert(::mkdir(app.substr(0u, app.rfind('/')).c_str(), 0755) == 0 || errno == EEXIST);
 	for (const char *d : {"", "/Contents", "/Contents/MacOS"})
 		assert(::mkdir((app + d).c_str(), 0755) == 0 || errno == EEXIST);
-	write_exec_script(app + "/Contents/MacOS/TinyGPU", ("#!/bin/sh\necho \"$@\" >> '" + marker + "'\nexit 0\n").c_str());
+	write_exec_script(app + "/Contents/MacOS/TinyGPU", ("echo \"$@\" >> '" + marker + "'\nexit 0").c_str());
 }
 
 bool runtime_row_installed(const std::string &json_str, const char *name)
@@ -828,10 +828,52 @@ void test_tinygpu_runtime_list_and_idempotent_install()
 		});
 		assert(err.find("source tree not found") != std::string::npos);
 		assert(!exists_path(marker));
+
+		/* A duplicated name installs (here: detects) TinyGPU exactly once. */
+		const std::string dup_out = capture_stdout([&] {
+			assert(cmd_runtime(paths, {"install", "tinygpu", "tinygpu"}) == 0);
+		});
+		const size_t first = dup_out.find("already present");
+		assert(first != std::string::npos);
+		assert(dup_out.find("already present", first + 1u) == std::string::npos);
+		assert(!exists_path(marker));
 	}
 
 	rm_rf(tmp);
 	std::printf("  [PASS] tinygpu in runtime list; install is idempotent and needs no source tree\n");
+}
+
+/* Relative and dash-prefixed CINDER_TINYGPU_APP values would be parsed as options by ditto/codesign. */
+void test_tinygpu_rejects_relative_and_dash_app_paths()
+{
+	const std::string tmp    = make_temp_dir("tgrel");
+	const std::string marker = tmp + "/tinygpu-invoked";
+	const std::string prefix = tmp + "/prefix";
+	assert(::mkdir(prefix.c_str(), 0755) == 0);
+	const InstallPaths paths = make_fake_installed_paths(prefix);
+	EnvGuard url("CINDER_TINYGPU_ZIP_URL", "file:///nonexistent/TinyGPU.zip");
+	EnvGuard tdir("TMPDIR", tmp.c_str());
+
+	/* A relative bundle that really exists under cwd must still not count as installed. */
+	char cwd[PATH_MAX];
+	assert(::getcwd(cwd, sizeof(cwd)) != nullptr);
+	assert(::chdir(tmp.c_str()) == 0);
+	make_fake_tinygpu_app(tmp + "/rel/TinyGPU.app", marker);
+	make_fake_tinygpu_app(tmp + "/-dash/TinyGPU.app", marker);
+
+	for (const char *bad : {"rel/TinyGPU.app", "./rel/TinyGPU.app", "-dash/TinyGPU.app", "-xk", "--", "TinyGPU.app"}) {
+		EnvGuard env("CINDER_TINYGPU_APP", bad);
+		assert(!runtime_row_installed(format_runtime_list_json(paths, nullptr), "tinygpu"));
+		std::string err = capture_stderr([&] {
+			capture_stdout([&] { assert(cmd_runtime(paths, {"install", "tinygpu"}) == 1); });
+		});
+		assert(err.find("CINDER_TINYGPU_APP") != std::string::npos);
+	}
+	assert(!exists_path(marker));
+
+	assert(::chdir(cwd) == 0);
+	rm_rf(tmp);
+	std::printf("  [PASS] relative and dash-prefixed CINDER_TINYGPU_APP are rejected\n");
 }
 
 void test_tinygpu_install_rejects_tampered_zip()
@@ -906,6 +948,42 @@ void test_tinygpu_remove_is_manual_only()
 	std::printf("  [PASS] `runtime remove tinygpu` prints manual instructions and removes nothing\n");
 }
 
+void test_runtime_remove_validates_all_names_first()
+{
+	const std::string tmp    = make_temp_dir("rmmix");
+	const std::string prefix = tmp + "/prefix";
+	assert(::mkdir(prefix.c_str(), 0755) == 0);
+	assert(::mkdir((prefix + "/lib").c_str(), 0755) == 0);
+	assert(::mkdir((prefix + "/share").c_str(), 0755) == 0);
+	assert(::mkdir((prefix + "/share/cinder").c_str(), 0755) == 0);
+	touch_file(prefix + "/lib/libhsa-runtime64.dylib");
+
+	InstallManifest m;
+	m.version = "0.2.0";
+	m.runtimes.push_back(RuntimeRecord{"core", "0.2.0", {"bin/cinder"}});
+	m.runtimes.push_back(RuntimeRecord{"hsa", "0.2.0", {"lib/libhsa-runtime64.dylib"}});
+	std::string err;
+	const std::string manifest_path = prefix + "/share/cinder/install.json";
+	assert(save_install_manifest(manifest_path, m, &err) == 0);
+
+	InstallPaths paths = make_fake_installed_paths(prefix);
+	paths.manifest_path = manifest_path;
+
+	for (const std::vector<std::string> &bad : {std::vector<std::string>{"remove", "hsa", "tinygpu"},
+						    std::vector<std::string>{"remove", "hsa", "core"},
+						    std::vector<std::string>{"remove", "hsa", "bogus"}}) {
+		std::string e = capture_stderr([&] { assert(cmd_runtime(paths, bad) == 1); });
+		assert(e.find("cinder runtime remove:") != std::string::npos);
+		assert(exists_path(prefix + "/lib/libhsa-runtime64.dylib"));
+		InstallManifest after;
+		assert(load_install_manifest(manifest_path, after, &err) == 0);
+		assert(after.runtimes.size() == 2u);
+	}
+
+	rm_rf(tmp);
+	std::printf("  [PASS] `runtime remove` rejects the whole invocation before removing anything\n");
+}
+
 } /* namespace */
 
 int main()
@@ -922,8 +1000,10 @@ int main()
 	test_dock_agent_python_selection();
 	test_in_tree_runtime_manages_install_prefix();
 	test_tinygpu_runtime_list_and_idempotent_install();
+	test_tinygpu_rejects_relative_and_dash_app_paths();
 	test_tinygpu_install_rejects_tampered_zip();
 	test_tinygpu_remove_is_manual_only();
+	test_runtime_remove_validates_all_names_first();
 	std::printf("=== ALL test_cinder_service_runtime PASSED ===\n");
 	return 0;
 }
