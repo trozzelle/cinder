@@ -646,7 +646,7 @@ DEFINE_MOE_DOWN_MLX_HIP(moe_down_weighted_reduce_mlx_q8_g128, 128u, true)
  * so a BK step never straddles a group. Rows >= n_valid are zero.
  */
 template <uint32_t G, bool IS_Q8>
-__device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
+__device__ __forceinline__ void mlx_wmma_load_b_tile(gpu_f16        *sh_B,
 						     const uint32_t *w_u32,
 						     const uint8_t  *scales,
 						     const uint8_t  *biases,
@@ -664,11 +664,11 @@ __device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
 {
 	const uint32_t row = tid >> 1;
 	const uint32_t kh  = tid & 1u;
-	_Float16      *dst = sh_B + row * WMMA_LDS + kh * 16u;
+	gpu_f16       *dst = sh_B + row * WMMA_LDS + kh * 16u;
 	const uint32_t n   = n0 + row;
 	const uint32_t kb  = k0 + kh * 16u;
 	if (n >= n_valid || kb >= K) {
-		wmma_zero16<_Float16>(dst);
+		wmma_zero16<gpu_f16>(dst);
 		return;
 	}
 	const uint64_t  nr = static_cast<uint64_t>(n) + static_cast<uint64_t>(row_off);
@@ -697,7 +697,7 @@ __device__ __forceinline__ void mlx_wmma_load_b_tile(_Float16       *sh_B,
 				v[8u * j + b] = fmaf(sc, static_cast<float>((wd >> (4u * b)) & 0xFu), bi);
 		}
 	}
-	wmma_store_f32x16<_Float16>(dst, v);
+	wmma_store_f32x16<gpu_f16>(dst, v);
 }
 
 template <uint32_t G, bool IS_Q8>
@@ -722,9 +722,9 @@ __device__ __forceinline__ void matmul_mlx_wmma_impl(const float    *X,
 	if (n0 >= R || m0 >= n_tokens)
 		return;
 	const uint32_t rows_valid = (n_tokens - m0 < WMMA_BM) ? (n_tokens - m0) : WMMA_BM;
-	hip_wmma_gemm_block<_Float16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
-				      Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
-				      [&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+	hip_wmma_gemm_block<gpu_f16>(X + static_cast<uint64_t>(m0) * K, rows_valid, K,
+				     Y + static_cast<uint64_t>(m0) * R, R, bias, has_bias, n0, R,
+				     [&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 					      mlx_wmma_load_b_tile<G, IS_Q8>(
 						      sh_B, W_u32, scales, biases, w_row_bytes,
 						      s_row_bytes, b_row_bytes, scale_dtype, bias_dtype,
@@ -776,15 +776,16 @@ __device__ __forceinline__ void moe_grouped_gate_up_mlx_wmma_impl(const float   
 	const uint32_t *uw = u_w + ((le * u_w_exp_stride) >> 2);
 	const uint8_t  *us = u_s + le * u_s_exp_stride;
 	const uint8_t  *ub = u_b + le * u_b_exp_stride;
-	hip_wmma_gemm2_swiglu_block<_Float16>(
+	hip_wmma_gemm2_swiglu_block<gpu_f16>(
 		sorted_x + static_cast<uint64_t>(tile.m_start) * d_model, tile.m_len, d_model,
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, d_ff_exp, n0, d_ff_exp,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
-			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, gw, gs, gb, g_w_row_bytes, g_s_row_bytes,
-						       g_b_row_bytes, g_scale_dtype, g_bias_dtype, 0u,
-						       n0, d_ff_exp, k0, d_model, tid);
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
+			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, gw, gs, gb, g_w_row_bytes,
+						       g_s_row_bytes, g_b_row_bytes, g_scale_dtype,
+						       g_bias_dtype, 0u, n0, d_ff_exp, k0, d_model,
+						       tid);
 		},
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, uw, us, ub, u_w_row_bytes, u_s_row_bytes,
 						       u_b_row_bytes, u_scale_dtype, u_bias_dtype,
 						       up_row_offset, n0, d_ff_exp, k0, d_model, tid);
@@ -820,11 +821,11 @@ __device__ __forceinline__ void moe_grouped_down_mlx_wmma_impl(const float      
 	const uint32_t *dw = d_w + ((le * w_exp_stride) >> 2);
 	const uint8_t  *ds = d_s + le * s_exp_stride;
 	const uint8_t  *db = d_b + le * b_exp_stride;
-	hip_wmma_gemm_block<_Float16>(
+	hip_wmma_gemm_block<gpu_f16>(
 		sorted_act + static_cast<uint64_t>(tile.m_start) * d_ff_exp, tile.m_len, d_ff_exp,
-		sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr, 0u,
-		n0, d_model,
-		[&](_Float16 *sh_B, uint32_t k0, uint32_t tid) {
+		sorted_out + static_cast<uint64_t>(tile.m_start) * d_model, d_model, nullptr, 0u, n0,
+		d_model,
+		[&](gpu_f16 *sh_B, uint32_t k0, uint32_t tid) {
 			mlx_wmma_load_b_tile<G, IS_Q8>(sh_B, dw, ds, db, w_row_bytes, s_row_bytes,
 						       b_row_bytes, scale_dtype, bias_dtype, 0u,
 						       n0, d_model, k0, d_ff_exp, tid);

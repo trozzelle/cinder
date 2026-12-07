@@ -32,19 +32,24 @@
 #define CINDER_HIP_WMMA_HIP
 
 #include "hip_common.hip"
-
+#ifdef __CUDACC__
+static constexpr uint32_t WMMA_PAD = 8u; /* 16-byte aligned LDS rows for ldmatrix */
+#include "cuda_wmma.cuh"
+#else
+static constexpr uint32_t WMMA_PAD = 4u; /* LDS row padding (elements) */
 typedef _Float16 f16x8  __attribute__((ext_vector_type(8)));
 typedef __bf16   bf16x8 __attribute__((ext_vector_type(8)));
 typedef float    f32x8  __attribute__((ext_vector_type(8)));
+#if CINDER_HAS_NATIVE_FP8_WMMA
 typedef int      i32x2  __attribute__((ext_vector_type(2)));
+#endif
+#endif
 
 static constexpr uint32_t WMMA_BM      = 64u; /* output tile rows (tokens)        */
 static constexpr uint32_t WMMA_BN      = 64u; /* output tile cols (weight rows)   */
 static constexpr uint32_t WMMA_BK      = 32u; /* K elements staged per LDS step   */
-static constexpr uint32_t WMMA_PAD     = 4u;  /* LDS row padding (elements)       */
 static constexpr uint32_t WMMA_LDS     = WMMA_BK + WMMA_PAD;
 static constexpr uint32_t WMMA_THREADS = 128u;
-
 /* One grouped-MoE work tile: sorted rows [m_start, m_start + m_len) owned by local_exp.
  * Layout-identical to cinder::MoeGroupTileDesc (engine/moe_grouping.h); m_len <= WMMA_BM. */
 struct HipMoeTile {
@@ -59,18 +64,19 @@ static_assert(sizeof(HipMoeTile) == 16u, "HipMoeTile must be 16 bytes");
 template <typename T>
 struct WmmaVec;
 template <>
-struct WmmaVec<_Float16> {
+struct WmmaVec<gpu_f16> {
 	typedef f16x8 type;
 };
 template <>
-struct WmmaVec<__bf16> {
+struct WmmaVec<gpu_bf16> {
 	typedef bf16x8 type;
 };
 
 /* -------------------------------------------------------------------------- */
-/* Fragment layout helpers (the only code that knows the gfx1201 lane mapping) */
+/* Fragment layout helpers (gfx1201 inline under HIP; Ampere via cuda_wmma)   */
 /* -------------------------------------------------------------------------- */
 
+#ifndef __CUDACC__
 /* A fragment: lane -> A[row_base + (lane & 15)][k_base + (lane >> 4) * 8 + i], i = 0..7 */
 template <typename V, typename T>
 __device__ __forceinline__ V wmma_load_a_16x16(const T *sh,
@@ -82,7 +88,7 @@ __device__ __forceinline__ V wmma_load_a_16x16(const T *sh,
 	const T *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
 		     (k_base + ((lane >> 4) << 3));
 	V v;
-	__builtin_memcpy(&v, p, sizeof(V));
+	gpu_memcpy(&v, p, sizeof(V));
 	return v;
 }
 
@@ -97,10 +103,11 @@ __device__ __forceinline__ V wmma_load_b_16x16(const T *sh,
 	const T *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
 		     (k_base + ((lane >> 4) << 3));
 	V v;
-	__builtin_memcpy(&v, p, sizeof(V));
+	gpu_memcpy(&v, p, sizeof(V));
 	return v;
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 /* FP8 A/B fragment: 8 consecutive K bytes of row (lane & 15) starting at k_base + (lane >> 4) * 8 */
 __device__ __forceinline__ i32x2 wmma_load_fp8_16x16(const uint8_t *sh,
 						     uint32_t       ld,
@@ -111,13 +118,15 @@ __device__ __forceinline__ i32x2 wmma_load_fp8_16x16(const uint8_t *sh,
 	const uint8_t *p = sh + static_cast<size_t>(row_base + (lane & 15u)) * ld +
 			   (k_base + ((lane >> 4) << 3));
 	i32x2 v;
-	__builtin_memcpy(&v, p, sizeof(v));
+	gpu_memcpy(&v, p, sizeof(v));
 	return v;
 }
+#endif
 
-/* C/D fragment coordinates: lane holds column wmma_c_col(lane); VGPR e holds row wmma_c_row(lane, e). */
-__device__ __forceinline__ uint32_t wmma_c_col(uint32_t lane)
+/* C/D fragment coordinates: lane holds column wmma_c_col(lane, e); VGPR e holds row wmma_c_row(lane, e). */
+__device__ __forceinline__ uint32_t wmma_c_col(uint32_t lane, uint32_t e)
 {
+	(void)e;
 	return lane & 15u;
 }
 
@@ -126,26 +135,46 @@ __device__ __forceinline__ uint32_t wmma_c_row(uint32_t lane, uint32_t e)
 	return ((lane >> 4) << 3) + e;
 }
 
-/* Bounds-checked store of one 16x16 C/D fragment (optionally adding bias[col]). */
-__device__ __forceinline__ void wmma_store_c_16x16(float       *dst,
-						   uint32_t     ld,
-						   uint32_t     row_base,
-						   uint32_t     col_base,
-						   uint32_t     rows_valid,
-						   uint32_t     cols_valid,
-						   const float *bias,
-						   const f32x8 &c,
-						   uint32_t     lane)
+/*
+ * Online softmax across one 16 x 16 score fragment `sv` on RDNA 4's 16-lane-per-row layout:
+ * each lane holds 1 column (lane & 15) for 8 rows (e = 0..7) inside its half-wave (xor 8,4,2,1).
+ */
+template <uint32_t MAX_DT>
+__device__ __forceinline__ void wmma_flash_softmax_16x16(const f32x8 &sv,
+							 float (&m_reg)[8],
+							 float (&l_reg)[8],
+							 f32x8 (&o)[MAX_DT],
+							 uint32_t     n_dt,
+							 gpu_f16     *sh_P_wave,
+							 uint32_t     p_ld,
+							 uint32_t     lane)
 {
-	const uint32_t col = col_base + wmma_c_col(lane);
-	if (col >= cols_valid)
-		return;
-	const float bv = (bias != nullptr) ? bias[col] : 0.0f;
+	const uint32_t col = wmma_c_col(lane, 0u);
 #pragma unroll
 	for (uint32_t e = 0u; e < 8u; e++) {
-		const uint32_t row = row_base + wmma_c_row(lane, e);
-		if (row < rows_valid)
-			dst[static_cast<uint64_t>(row) * ld + col] = c[e] + bv;
+		const uint32_t row   = wmma_c_row(lane, e);
+		const float    s_val = sv[e];
+		float          m_blk = s_val;
+		m_blk = fmaxf(m_blk, gpu_shfl_xor(m_blk, 8));
+		m_blk = fmaxf(m_blk, gpu_shfl_xor(m_blk, 4));
+		m_blk = fmaxf(m_blk, gpu_shfl_xor(m_blk, 2));
+		m_blk = fmaxf(m_blk, gpu_shfl_xor(m_blk, 1));
+		const float m_new = fmaxf(m_reg[e], m_blk);
+		const float alpha = (l_reg[e] > 0.0f) ? expf(m_reg[e] - m_new) : 0.0f;
+		const float p_val = (s_val > -1e30f) ? expf(s_val - m_new) : 0.0f;
+		float       l_blk = p_val;
+		l_blk += gpu_shfl_xor(l_blk, 8);
+		l_blk += gpu_shfl_xor(l_blk, 4);
+		l_blk += gpu_shfl_xor(l_blk, 2);
+		l_blk += gpu_shfl_xor(l_blk, 1);
+		l_reg[e] = l_reg[e] * alpha + l_blk;
+		m_reg[e] = m_new;
+#pragma unroll
+		for (uint32_t dt = 0u; dt < MAX_DT; dt++) {
+			if (dt < n_dt)
+				o[dt][e] *= alpha;
+		}
+		sh_P_wave[row * p_ld + col] = gpu_f16_from_f32(p_val);
 	}
 }
 
@@ -163,9 +192,34 @@ __device__ __forceinline__ f32x8 wmma_step_bf16(const bf16x8 &a, const bf16x8 &b
 	return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 __device__ __forceinline__ f32x8 wmma_step_fp8_fp8(const i32x2 &a, const i32x2 &b, const f32x8 &c)
 {
 	return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
+}
+#endif
+#endif /* !__CUDACC__ */
+
+/* Bounds-checked store of one 16x16 C/D fragment (optionally adding bias[col]). */
+__device__ __forceinline__ void wmma_store_c_16x16(float       *dst,
+						   uint32_t     ld,
+						   uint32_t     row_base,
+						   uint32_t     col_base,
+						   uint32_t     rows_valid,
+						   uint32_t     cols_valid,
+						   const float *bias,
+						   const f32x8 &c,
+						   uint32_t     lane)
+{
+#pragma unroll
+	for (uint32_t e = 0u; e < 8u; e++) {
+		const uint32_t col = col_base + wmma_c_col(lane, e);
+		const uint32_t row = row_base + wmma_c_row(lane, e);
+		if (col < cols_valid && row < rows_valid) {
+			const float bv = (bias != nullptr) ? bias[col] : 0.0f;
+			dst[static_cast<uint64_t>(row) * ld + col] = c[e] + bv;
+		}
+	}
 }
 
 /* Operand-type overloads so templated K-steps pick the right instruction. */
@@ -179,10 +233,12 @@ __device__ __forceinline__ f32x8 wmma_step(const bf16x8 &a, const bf16x8 &b, con
 	return wmma_step_bf16(a, b, c);
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 __device__ __forceinline__ f32x8 wmma_step(const i32x2 &a, const i32x2 &b, const f32x8 &c)
 {
 	return wmma_step_fp8_fp8(a, b, c);
 }
+#endif
 
 __device__ __forceinline__ f32x8 wmma_zero_acc()
 {
@@ -198,9 +254,16 @@ __device__ __forceinline__ f32x8 wmma_zero_acc()
 /* -------------------------------------------------------------------------- */
 
 template <typename T>
-__device__ __forceinline__ uint16_t wmma_f32_to_bits(float v)
+__device__ __forceinline__ uint16_t wmma_f32_to_bits(float v);
+template <>
+__device__ __forceinline__ uint16_t wmma_f32_to_bits<gpu_f16>(float v)
 {
-	return __builtin_bit_cast(uint16_t, static_cast<T>(v));
+	return gpu_f16_to_bits(gpu_f16_from_f32(v));
+}
+template <>
+__device__ __forceinline__ uint16_t wmma_f32_to_bits<gpu_bf16>(float v)
+{
+	return gpu_bf16_to_bits(gpu_bf16_from_f32(v));
 }
 
 template <typename T>
@@ -219,7 +282,7 @@ __device__ __forceinline__ void wmma_store_pk16(T *dst, const uint32_t (&pk)[8])
 		uint2 w;
 		w.x = pk[2u * j];
 		w.y = pk[2u * j + 1u];
-		__builtin_memcpy(dst + 4u * j, &w, sizeof(w));
+		gpu_memcpy(dst + 4u * j, &w, sizeof(w));
 	}
 }
 
@@ -291,7 +354,7 @@ __device__ __forceinline__ void hip_wmma_load_a_tile(T           *sh_A,
 		uint2 w;
 		w.x = wmma_pack2<T>(v0, v1);
 		w.y = wmma_pack2<T>(v2, v3);
-		__builtin_memcpy(dst + 4u * c, &w, sizeof(w));
+		gpu_memcpy(dst + 4u * c, &w, sizeof(w));
 	}
 }
 
@@ -352,42 +415,42 @@ __device__ __forceinline__ void hip_wmma_kstep2(const T *sh_A,
 }
 
 /* Named f16 / bf16 entry points (plain overloads for readability at call sites). */
-__device__ __forceinline__ void hip_wmma_load_a_tile_f16(_Float16    *sh_A,
+__device__ __forceinline__ void hip_wmma_load_a_tile_f16(gpu_f16     *sh_A,
 							 const float *X,
 							 uint32_t     rows_valid,
 							 uint32_t     k0,
 							 uint32_t     K,
 							 uint32_t     tid)
 {
-	hip_wmma_load_a_tile<_Float16>(sh_A, X, rows_valid, k0, K, tid);
+	hip_wmma_load_a_tile<gpu_f16>(sh_A, X, rows_valid, k0, K, tid);
 }
 
-__device__ __forceinline__ void hip_wmma_load_a_tile_bf16(__bf16      *sh_A,
+__device__ __forceinline__ void hip_wmma_load_a_tile_bf16(gpu_bf16    *sh_A,
 							  const float *X,
 							  uint32_t     rows_valid,
 							  uint32_t     k0,
 							  uint32_t     K,
 							  uint32_t     tid)
 {
-	hip_wmma_load_a_tile<__bf16>(sh_A, X, rows_valid, k0, K, tid);
+	hip_wmma_load_a_tile<gpu_bf16>(sh_A, X, rows_valid, k0, K, tid);
 }
 
-__device__ __forceinline__ void hip_wmma_kstep_f16(const _Float16 *sh_A,
-						   const _Float16 *sh_B,
+__device__ __forceinline__ void hip_wmma_kstep_f16(const gpu_f16 *sh_A,
+						   const gpu_f16 *sh_B,
 						   f32x8 (&c)[2][2],
 						   uint32_t wave,
 						   uint32_t lane)
 {
-	hip_wmma_kstep<_Float16>(sh_A, sh_B, c, wave, lane);
+	hip_wmma_kstep<gpu_f16>(sh_A, sh_B, c, wave, lane);
 }
 
-__device__ __forceinline__ void hip_wmma_kstep_bf16(const __bf16 *sh_A,
-						    const __bf16 *sh_B,
+__device__ __forceinline__ void hip_wmma_kstep_bf16(const gpu_bf16 *sh_A,
+						    const gpu_bf16 *sh_B,
 						    f32x8 (&c)[2][2],
 						    uint32_t wave,
 						    uint32_t lane)
 {
-	hip_wmma_kstep<__bf16>(sh_A, sh_B, c, wave, lane);
+	hip_wmma_kstep<gpu_bf16>(sh_A, sh_B, c, wave, lane);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -440,13 +503,11 @@ __device__ __forceinline__ void hip_wmma_epilogue_swiglu_store(float       *Out,
 	for (uint32_t fi = 0u; fi < 2u; fi++) {
 #pragma unroll
 		for (uint32_t fj = 0u; fj < 2u; fj++) {
-			const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
-			if (col >= n_valid)
-				continue;
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane, e);
 				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
-				if (row < rows_valid)
+				if (col < n_valid && row < rows_valid)
 					Out[static_cast<uint64_t>(row) * ldo + col] =
 						silu_f32(cg[fi][fj][e]) * cu[fi][fj][e];
 			}
@@ -577,6 +638,7 @@ __device__ __forceinline__ uint8_t f32_to_fp8_e4m3fn(float v)
 	return static_cast<uint8_t>(sign | code);
 }
 
+#if CINDER_HAS_NATIVE_FP8_WMMA
 /*
  * Clamp finite/infinite values to [-448, 448] while preserving NaN (both comparisons are
  * false for NaN), so hardware v_cvt_pk_fp8_f32 saturates finite overflow to 0x7E / 0xFE
@@ -666,23 +728,26 @@ __device__ __forceinline__ void hip_wmma_row_amax_partial(float       *sh_part,
 							  uint32_t     tid)
 {
 	const uint32_t row  = tid >> 1;
-	const uint32_t kh   = tid & 1u;
+	const uint32_t half = tid & 1u;
 	float          amax = 0.0f;
 	if (row < rows_valid) {
-		const float *src = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
-		if (((K | k_begin) & 3u) == 0u) {
-			for (uint32_t k = k_begin + 4u * kh; k < k_end; k += 8u) {
-				if (k + 4u <= k_end) {
-					const float4 f = *reinterpret_cast<const float4 *>(src + k);
-					amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)),
-								 fmaxf(fabsf(f.z), fabsf(f.w))));
-				} else {
-					for (uint32_t kk = k; kk < k_end; kk++)
-						amax = fmaxf(amax, fabsf(src[kk]));
-				}
+		const float   *src   = X + static_cast<uint64_t>(row) * static_cast<uint64_t>(K);
+		const uint32_t len   = (k_end > k_begin) ? (k_end - k_begin) : 0u;
+		const uint32_t mid   = k_begin + ((len >> 1) & ~3u);
+		const uint32_t lo    = (half == 0u) ? k_begin : mid;
+		const uint32_t hi    = (half == 0u) ? mid : k_end;
+		const bool     align = (((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) && (((K | lo) & 3u) == 0u));
+		if (align) {
+			uint32_t k = lo;
+			for (; k + 4u <= hi; k += 4u) {
+				const float4 f = *reinterpret_cast<const float4 *>(src + k);
+				amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)),
+							 fmaxf(fabsf(f.z), fabsf(f.w))));
 			}
+			for (; k < hi; k++)
+				amax = fmaxf(amax, fabsf(src[k]));
 		} else {
-			for (uint32_t k = k_begin + kh; k < k_end; k += 2u)
+			for (uint32_t k = lo; k < hi; k++)
 				amax = fmaxf(amax, fabsf(src[k]));
 		}
 	}
@@ -727,7 +792,7 @@ __device__ __forceinline__ void hip_wmma_pack_a_tile_fp8(uint8_t     *sh_A8,
 			}
 		}
 	}
-	__builtin_memcpy(dst, pk, sizeof(pk));
+	gpu_memcpy(dst, pk, sizeof(pk));
 }
 
 /*
@@ -790,9 +855,10 @@ __device__ __forceinline__ void hip_wmma_stage_a_block128_fp8(uint8_t      sh_A8
 		for (uint32_t s = 0u; s < 4u; s++) {
 			const uint32_t pk = f32x4_to_fp8_e4m3fn_pk(fv[s].x * inv, fv[s].y * inv,
 								   fv[s].z * inv, fv[s].w * inv);
-			__builtin_memcpy(sh_A8[s] + row * WMMA_LDS + k_lane * 4u, &pk, sizeof(pk));
+			gpu_memcpy(sh_A8[s] + row * WMMA_LDS + k_lane * 4u, &pk, sizeof(pk));
 		}
 	}
 }
+#endif /* CINDER_HAS_NATIVE_FP8_WMMA */
 
 #endif /* CINDER_HIP_WMMA_HIP */

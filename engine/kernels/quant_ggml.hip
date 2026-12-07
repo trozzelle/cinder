@@ -2487,11 +2487,11 @@ DEFINE_MOE_DOWN_HIP(moe_down_weighted_reduce_iq4_xs,  GGML_IQ4_XS)
 
 template <uint32_t QTYPE>
 struct GgmlWmmaElem {
-	typedef _Float16 type;
+	typedef gpu_f16 type;
 };
 template <>
 struct GgmlWmmaElem<GGML_BF16> {
-	typedef __bf16 type;
+	typedef gpu_bf16 type;
 };
 
 /* 16 consecutive u16 elements at p, of which `avail` are valid; the rest read as 0. */
@@ -2851,15 +2851,12 @@ __device__ __forceinline__ void ggml_wmma_epilogue_situ_store(float       *Out,
 	const uint32_t wn = wave & 1u;
 #pragma unroll
 	for (uint32_t fi = 0u; fi < 2u; fi++) {
-#pragma unroll
 		for (uint32_t fj = 0u; fj < 2u; fj++) {
-			const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane);
-			if (col >= n_valid)
-				continue;
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
+				const uint32_t col = n0 + wn * 32u + fj * 16u + wmma_c_col(lane, e);
 				const uint32_t row = wm * 32u + fi * 16u + wmma_c_row(lane, e);
-				if (row < rows_valid) {
+				if (col < n_valid && row < rows_valid) {
 					const float g = cg[fi][fj][e] * expert_scale;
 					const float u = cu[fi][fj][e] * expert_scale;
 					const float a = beta * tanhf(g / beta) * sigmoid_f32(g);

@@ -248,7 +248,7 @@ extern "C" __global__ __launch_bounds__(128) void deltanet_chunk_wy_prep(
 /* -------------------------------------------------------------------------- */
 
 template <uint32_t K_DIM>
-__device__ __forceinline__ void dn_stage_row32_f16(_Float16    *sh_dst,
+__device__ __forceinline__ void dn_stage_row32_f16(gpu_f16     *sh_dst,
 						   const float *src_chunk,
 						   uint32_t     rows_valid,
 						   uint32_t     k0,
@@ -265,16 +265,16 @@ __device__ __forceinline__ void dn_stage_row32_f16(_Float16    *sh_dst,
 		if (r < rows_valid) {
 			const float4 f = *reinterpret_cast<const float4 *>(
 				src_chunk + static_cast<uint64_t>(r) * K_DIM + k0 + kk);
-			w.x = wmma_pack2<_Float16>(f.x, f.y);
-			w.y = wmma_pack2<_Float16>(f.z, f.w);
+			w.x = wmma_pack2<gpu_f16>(f.x, f.y);
+			w.y = wmma_pack2<gpu_f16>(f.z, f.w);
 		}
-		__builtin_memcpy(sh_dst + r * WMMA_LDS + kk, &w, sizeof(w));
+		gpu_memcpy(sh_dst + r * WMMA_LDS + kk, &w, sizeof(w));
 	}
 }
 
 /* Stage transposed S[k0..k0+31, 0..31]^T -> sh_dst[n, kk] for WMMA B operand
  * (wmma_load_b_16x16 expects B row-major [N, K]). */
-__device__ __forceinline__ void dn_stage_s_trans_f16(_Float16    *sh_dst,
+__device__ __forceinline__ void dn_stage_s_trans_f16(gpu_f16     *sh_dst,
 						     const float *sh_S,
 						     uint32_t     k0,
 						     uint32_t     tid)
@@ -284,7 +284,7 @@ __device__ __forceinline__ void dn_stage_s_trans_f16(_Float16    *sh_dst,
 		const uint32_t kk = idx >> 5;
 		const uint32_t n  = idx & 31u;
 		sh_dst[n * WMMA_LDS + kk] =
-			static_cast<_Float16>(sh_S[(k0 + kk) * DN_CHUNK_BV + n]);
+			gpu_f16_from_f32(sh_S[(k0 + kk) * DN_CHUNK_BV + n]);
 	}
 }
 
@@ -308,10 +308,10 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 		return;
 
 	alignas(16) __shared__ float    sh_S[K_DIM * DN_CHUNK_BV];
-	alignas(16) __shared__ _Float16 sh_Vnew_T[DN_CHUNK_BV * WMMA_LDS];
-	alignas(16) __shared__ _Float16 sh_A[DN_CHUNK_C * WMMA_LDS];
-	alignas(16) __shared__ _Float16 sh_B[DN_CHUNK_C * WMMA_LDS];
-	alignas(16) __shared__ _Float16 sh_M[DN_CHUNK_C * WMMA_LDS];
+	alignas(16) __shared__ gpu_f16 sh_Vnew_T[DN_CHUNK_BV * WMMA_LDS];
+	alignas(16) __shared__ gpu_f16 sh_A[DN_CHUNK_C * WMMA_LDS];
+	alignas(16) __shared__ gpu_f16 sh_B[DN_CHUNK_C * WMMA_LDS];
+	alignas(16) __shared__ gpu_f16 sh_M[DN_CHUNK_C * WMMA_LDS];
 	alignas(16) __shared__ float    sh_G[DN_CHUNK_C];
 	alignas(16) __shared__ float    sh_eG[DN_CHUNK_C];
 	alignas(16) __shared__ float    sh_eLast_G[DN_CHUNK_C];
@@ -323,7 +323,6 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 	const uint32_t wn     = wave & 1u;
 	const uint32_t m_base = wm * 16u;
 	const uint32_t n_base = wn * 16u;
-	const uint32_t col    = n_base + wmma_c_col(lane);
 
 	const uint64_t head_tok_base = static_cast<uint64_t>(vh) * n_tokens;
 	const uint64_t head_s_base   = static_cast<uint64_t>(vh) * K_DIM * v_dim;
@@ -383,13 +382,14 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 #pragma unroll
 		for (uint32_t e = 0u; e < 8u; e++) {
 			const uint32_t row  = m_base + wmma_c_row(lane, e);
+			const uint32_t col  = n_base + wmma_c_col(lane, e);
 			float          vnew = 0.0f;
 			if (row < L && v0 + col < v_dim) {
 				const float u_val =
 					dn_u[(head_tok_base + c0 + row) * v_dim + (v0 + col)];
 				vnew = u_val - acc_ws[e];
 			}
-			sh_Vnew_T[col * WMMA_LDS + row] = static_cast<_Float16>(vnew);
+			sh_Vnew_T[col * WMMA_LDS + row] = gpu_f16_from_f32(vnew);
 		}
 
 		/* 2. Fused Q @ K^T (for causal M) and Q @ S (reusing Q in sh_A once per k0).
@@ -418,14 +418,15 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 
 		/* Build causal M[i, j] = (j <= i && i < L) ? (q_i . k_j) * exp(G[i] - G[j]) : 0
 		 * and scale acc_qs by exp(G[row]) in-place before adding M @ V_new. */
-		const float g_col = sh_G[col];
 #pragma unroll
 		for (uint32_t e = 0u; e < 8u; e++) {
-			const uint32_t row = m_base + wmma_c_row(lane, e);
-			float          mv  = 0.0f;
+			const uint32_t row   = m_base + wmma_c_row(lane, e);
+			const uint32_t col   = n_base + wmma_c_col(lane, e);
+			const float    g_col = sh_G[col];
+			float          mv    = 0.0f;
 			if (row < L && col <= row)
 				mv = acc_qk[e] * expf(sh_G[row] - g_col);
-			sh_M[row * WMMA_LDS + col] = static_cast<_Float16>(mv);
+			sh_M[row * WMMA_LDS + col] = gpu_f16_from_f32(mv);
 			acc_qs[e] *= sh_eG[row];
 		}
 		__syncthreads();
@@ -438,13 +439,12 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 		const f16x8 v1f = wmma_load_b_16x16<f16x8>(sh_Vnew_T, WMMA_LDS, n_base, 16u, lane);
 		acc_qs         = wmma_step(m1, v1f, acc_qs);
 
-		if (v0 + col < v_dim) {
 #pragma unroll
-			for (uint32_t e = 0u; e < 8u; e++) {
-				const uint32_t row = m_base + wmma_c_row(lane, e);
-				if (row < L)
-					dn_y_raw[(head_tok_base + c0 + row) * v_dim + (v0 + col)] = acc_qs[e];
-			}
+		for (uint32_t e = 0u; e < 8u; e++) {
+			const uint32_t row = m_base + wmma_c_row(lane, e);
+			const uint32_t col = n_base + wmma_c_col(lane, e);
+			if (v0 + col < v_dim && row < L)
+				dn_y_raw[(head_tok_base + c0 + row) * v_dim + (v0 + col)] = acc_qs[e];
 		}
 
 		/* 4. Update on-chip FP32 sh_S[K_DIM x 32]:
@@ -456,18 +456,18 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 #pragma unroll
 			for (uint32_t p = 0u; p < 2u; p++) {
 				const uint32_t r  = r0 + p * 16u;
-				_Float16       h0 = static_cast<_Float16>(0.0f);
-				_Float16       h1 = static_cast<_Float16>(0.0f);
-				_Float16       h2 = static_cast<_Float16>(0.0f);
-				_Float16       h3 = static_cast<_Float16>(0.0f);
+				gpu_f16        h0 = gpu_f16_from_f32(0.0f);
+				gpu_f16        h1 = gpu_f16_from_f32(0.0f);
+				gpu_f16        h2 = gpu_f16_from_f32(0.0f);
+				gpu_f16        h3 = gpu_f16_from_f32(0.0f);
 				if (r < L) {
 					const float  sc = sh_eLast_G[r];
 					const float4 f  = *reinterpret_cast<const float4 *>(
 						k_chunk + static_cast<uint64_t>(r) * K_DIM + k0 + kk);
-					h0 = static_cast<_Float16>(sc * f.x);
-					h1 = static_cast<_Float16>(sc * f.y);
-					h2 = static_cast<_Float16>(sc * f.z);
-					h3 = static_cast<_Float16>(sc * f.w);
+					h0 = gpu_f16_from_f32(sc * f.x);
+					h1 = gpu_f16_from_f32(sc * f.y);
+					h2 = gpu_f16_from_f32(sc * f.z);
+					h3 = gpu_f16_from_f32(sc * f.w);
 				}
 				sh_A[(kk + 0u) * WMMA_LDS + r] = h0;
 				sh_A[(kk + 1u) * WMMA_LDS + r] = h1;
@@ -480,6 +480,7 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
 				const uint32_t k_row = m_base + wmma_c_row(lane, e);
+				const uint32_t col   = n_base + wmma_c_col(lane, e);
 				acc_s[e] = e_last * sh_S[(k0 + k_row) * DN_CHUNK_BV + col];
 			}
 
@@ -493,6 +494,7 @@ __device__ __forceinline__ void deltanet_chunk_state_out_impl(
 #pragma unroll
 			for (uint32_t e = 0u; e < 8u; e++) {
 				const uint32_t k_row = m_base + wmma_c_row(lane, e);
+				const uint32_t col   = n_base + wmma_c_col(lane, e);
 				sh_S[(k0 + k_row) * DN_CHUNK_BV + col] = acc_s[e];
 			}
 			__syncthreads();
