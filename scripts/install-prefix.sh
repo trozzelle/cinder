@@ -622,10 +622,10 @@ if (( STAGE_CORE )); then
         stage_file "core" "$fw_src/$meta_f" "share/cinder/firmware/amdgpu/$meta_f"
       fi
     done
-    if (( fw_staged == 0 && STAGE_EXISTING == 0 )); then
+    if (( fw_staged == 0 )) && { (( STAGE_EXISTING == 0 )) || [[ -x "$ROOT/build/cinderd" ]]; }; then
       die "no AMD firmware .bin files found in $fw_src (run 'make lib-cinder')"
     fi
-  elif (( STAGE_EXISTING == 0 )); then
+  elif (( STAGE_EXISTING == 0 )) || [[ -x "$ROOT/build/cinderd" ]]; then
     die "AMD firmware directory missing: $fw_src (run 'make lib-cinder')"
   fi
 

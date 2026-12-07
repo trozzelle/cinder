@@ -277,10 +277,17 @@ static void test_load_filtering_and_errors(const char *root)
 
 int main(void)
 {
-	char tmpl[] = "/tmp/cinder_fw_test_XXXXXX";
+	const char *tmp = getenv("TMPDIR");
+	if (!tmp || !tmp[0])
+		tmp = "/tmp";
+	char tmpl[PATH_MAX];
+	size_t tlen = strlen(tmp);
+	while (tlen > 1u && tmp[tlen - 1u] == '/')
+		tlen--;
+	int n = snprintf(tmpl, sizeof(tmpl), "%.*s/cinder_fw_test_XXXXXX", (int)tlen, tmp);
+	assert(n > 0 && (size_t)n < sizeof(tmpl));
 	char *root = mkdtemp(tmpl);
 	assert(root != NULL);
-
 	printf("=== test_cinder_firmware ===\n");
 	test_resolve_layouts(root);
 	test_load_filtering_and_errors(root);

@@ -52,8 +52,8 @@ static bool join_path(char *dst, size_t dst_sz, const char *base, size_t base_le
 	return n > 0 && (size_t)n < dst_sz;
 }
 
-/* Returns true if dir_fd contains at least one regular *.bin file (up to depth). */
-static bool dir_has_bin_files_at(int dir_fd, unsigned int depth)
+/* Returns true if dir_fd contains at least one regular .bin file (recursing when recurse is true). */
+static bool dir_has_bin_files_at(int dir_fd, unsigned int depth, bool recurse)
 {
 	if (depth > CINDER_FW_MAX_DEPTH)
 		return false;
@@ -79,11 +79,11 @@ static bool dir_has_bin_files_at(int dir_fd, unsigned int depth)
 			found = true;
 			break;
 		}
-		if (S_ISDIR(st.st_mode) && depth < CINDER_FW_MAX_DEPTH) {
+		if (recurse && S_ISDIR(st.st_mode) && depth < CINDER_FW_MAX_DEPTH) {
 			int sub_fd = openat(dir_fd, de->d_name,
 					    O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 			if (sub_fd >= 0) {
-				bool sub_found = dir_has_bin_files_at(sub_fd, depth + 1u);
+				bool sub_found = dir_has_bin_files_at(sub_fd, depth + 1u, true);
 				close(sub_fd);
 				if (sub_found) {
 					found = true;
@@ -103,7 +103,7 @@ static bool dir_has_direct_bin_files(const char *path)
 	int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0)
 		return false;
-	bool found = dir_has_bin_files_at(fd, CINDER_FW_MAX_DEPTH);
+	bool found = dir_has_bin_files_at(fd, 0u, false);
 	close(fd);
 	return found;
 }
@@ -115,7 +115,7 @@ static bool dir_has_bin_files(const char *path)
 	int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (fd < 0)
 		return false;
-	bool found = dir_has_bin_files_at(fd, 0u);
+	bool found = dir_has_bin_files_at(fd, 0u, true);
 	close(fd);
 	return found;
 }
@@ -314,8 +314,11 @@ static int load_one_file(int dir_fd,
 		close(fd);
 		return -EINVAL;
 	}
-	if (st.st_size < (off_t)CINDER_FW_MIN_BYTES ||
-	    (uint64_t)st.st_size > (uint64_t)CINDER_FW_MAX_BYTES) {
+	if (st.st_size < (off_t)CINDER_FW_MIN_BYTES) {
+		close(fd);
+		return -EINVAL;
+	}
+	if ((uint64_t)st.st_size > (uint64_t)CINDER_FW_MAX_BYTES) {
 		close(fd);
 		return -EFBIG;
 	}
