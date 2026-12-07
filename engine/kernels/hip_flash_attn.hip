@@ -148,16 +148,32 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 		const uint32_t d    = (pair % HALF_D) * 2u;  /* even head-dim column     */
 		const uint8_t *row  = pool + kv_pool_row_offset(phys, kvh, (k < n_valid) ? k : last,
 								n_kv_heads, row_bytes);
-		const float l0 = kv_load_elem(KV_TYPE, row, d);
-		const float l1 = kv_load_elem(KV_TYPE, row, d + 1u);
-		const float v0 = (k < n_valid) ? l0 : 0.0f;
-		const float v1 = (k < n_valid) ? l1 : 0.0f;
-		if constexpr (TRANSPOSED) {
-			sh[d * FA_P_LD + k]        = static_cast<_Float16>(v0);
-			sh[(d + 1u) * FA_P_LD + k] = static_cast<_Float16>(v1);
+		if constexpr (KV_TYPE == KV_TYPE_F16) {
+			/* Direct 32-bit raw copy of two adjacent fp16 lanes: avoids fp16->fp32->fp16
+			 * round-trips while keeping VGPR pressure and LDS bank stride identical to baseline. */
+			uint32_t raw;
+			__builtin_memcpy(&raw, row + static_cast<uint64_t>(d) * 2ull, sizeof(raw));
+			const uint32_t pk = (k < n_valid) ? raw : 0u;
+			if constexpr (TRANSPOSED) {
+				const uint16_t h0 = static_cast<uint16_t>(pk & 0xFFFFu);
+				const uint16_t h1 = static_cast<uint16_t>(pk >> 16);
+				__builtin_memcpy(sh + d * FA_P_LD + k, &h0, sizeof(h0));
+				__builtin_memcpy(sh + (d + 1u) * FA_P_LD + k, &h1, sizeof(h1));
+			} else {
+				__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			}
 		} else {
-			const uint32_t pk = wmma_pack2<_Float16>(v0, v1);
-			__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			const float l0 = kv_load_elem(KV_TYPE, row, d);
+			const float l1 = kv_load_elem(KV_TYPE, row, d + 1u);
+			const float v0 = (k < n_valid) ? l0 : 0.0f;
+			const float v1 = (k < n_valid) ? l1 : 0.0f;
+			if constexpr (TRANSPOSED) {
+				sh[d * FA_P_LD + k]        = static_cast<_Float16>(v0);
+				sh[(d + 1u) * FA_P_LD + k] = static_cast<_Float16>(v1);
+			} else {
+				const uint32_t pk = wmma_pack2<_Float16>(v0, v1);
+				__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+			}
 		}
 	}
 }
