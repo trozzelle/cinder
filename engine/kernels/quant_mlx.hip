@@ -25,6 +25,143 @@
 /* Wave32 3-plane MLX Affine dot-product primitives (valid in lane 0)         */
 /* -------------------------------------------------------------------------- */
 
+template <uint32_t SB_MODE>
+__device__ __forceinline__ void read_mlx_sb(const uint8_t *s_row,
+					    const uint8_t *b_row,
+					    uint32_t       scale_dtype,
+					    uint32_t       bias_dtype,
+					    uint64_t       grp,
+					    float         &sc,
+					    float         &bi)
+{
+	if constexpr (SB_MODE == PLANE_BF16) {
+		(void)scale_dtype;
+		(void)bias_dtype;
+		sc = bf16_bits_to_f32(reinterpret_cast<const uint16_t *>(s_row)[grp]);
+		bi = bf16_bits_to_f32(reinterpret_cast<const uint16_t *>(b_row)[grp]);
+	} else if constexpr (SB_MODE == PLANE_F16) {
+		(void)scale_dtype;
+		(void)bias_dtype;
+		sc = f16_bits_to_f32(reinterpret_cast<const uint16_t *>(s_row)[grp]);
+		bi = f16_bits_to_f32(reinterpret_cast<const uint16_t *>(b_row)[grp]);
+	} else {
+		sc = read_plane_scalar_f32(s_row, scale_dtype, grp);
+		bi = read_plane_scalar_f32(b_row, bias_dtype, grp);
+	}
+}
+
+__device__ __forceinline__ void mlx_q4_u32_acc(uint32_t      w,
+					       const float4 &x0,
+					       const float4 &x1,
+					       float        &acc_q,
+					       float        &acc_x)
+{
+	acc_q = fmaf(x0.x, static_cast<float>( w         & 0xFu), acc_q);
+	acc_q = fmaf(x0.y, static_cast<float>((w >>  4u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.z, static_cast<float>((w >>  8u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.w, static_cast<float>((w >> 12u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.x, static_cast<float>((w >> 16u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.y, static_cast<float>((w >> 20u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.z, static_cast<float>((w >> 24u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.w, static_cast<float>((w >> 28u) & 0xFu), acc_q);
+	acc_x += (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
+}
+
+__device__ __forceinline__ void mlx_q8_u32_acc(uint32_t      w,
+					       const float4 &x0,
+					       float        &acc_q,
+					       float        &acc_x)
+{
+	acc_q = fmaf(x0.x, static_cast<float>( w         & 0xFFu), acc_q);
+	acc_q = fmaf(x0.y, static_cast<float>((w >>  8u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.z, static_cast<float>((w >> 16u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.w, static_cast<float>((w >> 24u) & 0xFFu), acc_q);
+	acc_x += (x0.x + x0.y) + (x0.z + x0.w);
+}
+
+template <uint32_t G, uint32_t SB_MODE>
+__device__ __forceinline__ float dot_mlx_3plane_q4_wave32_mode(const float    *x,
+							       const uint32_t *w_row,
+							       const uint8_t  *s_row,
+							       const uint8_t  *b_row,
+							       uint32_t        K,
+							       uint32_t        scale_dtype,
+							       uint32_t        bias_dtype,
+							       uint32_t        lane)
+{
+	constexpr uint32_t kGrpShift = (G == 32u) ? 5u : ((G == 64u) ? 6u : 7u);
+	float sum = 0.0f;
+	uint32_t k0 = 0u;
+
+	/* G = 64/128: each lane reads 1 uint2 (16 nibbles = 8 bytes) -> 256B coalesced warp load
+	 * covering 512 elements per iteration; both words stay inside a single quantization group. */
+	if constexpr (G >= 64u) {
+		constexpr uint32_t kLaneShift512 = (G == 64u) ? 2u : 3u;
+		for (; k0 + 512u <= K; k0 += 512u) {
+			const uint2   w2 = reinterpret_cast<const uint2 *>(w_row + (k0 >> 3))[lane];
+			const float4 *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 2);
+			const float4  x0 = x4[0];
+			const float4  x1 = x4[1];
+			const float4  x2 = x4[2];
+			const float4  x3 = x4[3];
+
+			float sc, bi;
+			const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift512));
+			read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
+
+			float acc_q = 0.0f;
+			float acc_x = 0.0f;
+			mlx_q4_u32_acc(w2.x, x0, x1, acc_q, acc_x);
+			mlx_q4_u32_acc(w2.y, x2, x3, acc_q, acc_x);
+			sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+		}
+	}
+
+	/* 256-element step: 1 uint32_t per lane (128B coalesced warp load) + 2x float4 X loads. */
+	{
+		constexpr uint32_t kLaneShift256 = (G == 32u) ? 2u : ((G == 64u) ? 3u : 4u);
+		for (; k0 + 256u <= K; k0 += 256u) {
+			const uint32_t w  = w_row[(k0 >> 3) + lane];
+			const float4  *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 1);
+			const float4   x0 = x4[0];
+			const float4   x1 = x4[1];
+
+			float sc, bi;
+			const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift256));
+			read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
+
+			float acc_q = 0.0f;
+			float acc_x = 0.0f;
+			mlx_q4_u32_acc(w, x0, x1, acc_q, acc_x);
+			sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+		}
+	}
+
+	/* Scalar-group tail when K % 256 != 0. */
+	const uint32_t nb             = K >> kGrpShift;
+	const uint32_t words_per_g    = G >> 3;
+	const uint32_t elems_per_lane = G >> 5;
+	for (uint32_t g = (k0 >> kGrpShift); g < nb; g++) {
+		float sc, bi;
+		read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, static_cast<uint64_t>(g), sc, bi);
+		const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
+		const float    *xb = x     + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
+
+		float acc_q = 0.0f;
+		float acc_x = 0.0f;
+		for (uint32_t e = 0u; e < elems_per_lane; e++) {
+			const uint32_t i  = e * 32u + lane;
+			const uint32_t w  = wg[i >> 3];
+			const uint32_t q  = (w >> ((i & 7u) * 4u)) & 0xFu;
+			const float    xv = xb[i];
+			acc_q = fmaf(xv, static_cast<float>(q), acc_q);
+			acc_x += xv;
+		}
+		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+	}
+	return wave32_sum(sum);
+}
+
 template <uint32_t G>
 __device__ __forceinline__ float dot_mlx_3plane_q4_wave32(const float    *x,
 							  const uint32_t *w_row,
@@ -35,24 +172,66 @@ __device__ __forceinline__ float dot_mlx_3plane_q4_wave32(const float    *x,
 							  uint32_t        bias_dtype,
 							  uint32_t        lane)
 {
-	const uint32_t nb             = K / G;
-	const uint32_t words_per_g    = G >> 3;
-	const uint32_t elems_per_lane = G >> 5;
-	float sum = 0.0f;
+	if (scale_dtype == PLANE_BF16 && bias_dtype == PLANE_BF16)
+		return dot_mlx_3plane_q4_wave32_mode<G, PLANE_BF16>(
+			x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+	if (scale_dtype == PLANE_F16 && bias_dtype == PLANE_F16)
+		return dot_mlx_3plane_q4_wave32_mode<G, PLANE_F16>(
+			x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+	return dot_mlx_3plane_q4_wave32_mode<G, 0u>(
+		x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+}
 
-	for (uint32_t g = 0u; g < nb; g++) {
-		const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
-		const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
+template <uint32_t G, uint32_t SB_MODE>
+__device__ __forceinline__ float dot_mlx_3plane_q8_wave32_mode(const float    *x,
+							       const uint32_t *w_row,
+							       const uint8_t  *s_row,
+							       const uint8_t  *b_row,
+							       uint32_t        K,
+							       uint32_t        scale_dtype,
+							       uint32_t        bias_dtype,
+							       uint32_t        lane)
+{
+	constexpr uint32_t kGrpShift     = (G == 32u) ? 5u : ((G == 64u) ? 6u : 7u);
+	constexpr uint32_t kLaneShift256 = (G == 32u) ? 2u : ((G == 64u) ? 3u : 4u);
+	float sum = 0.0f;
+	uint32_t k0 = 0u;
+
+	/* 256-element step: 1 uint2 (8 bytes) per lane -> 256B coalesced warp load + 2x float4 X loads. */
+	for (; k0 + 256u <= K; k0 += 256u) {
+		const uint2   w2 = reinterpret_cast<const uint2 *>(w_row + (k0 >> 2))[lane];
+		const float4 *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 1);
+		const float4  x0 = x4[0];
+		const float4  x1 = x4[1];
+
+		float sc, bi;
+		const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift256));
+		read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
+
+		float acc_q = 0.0f;
+		float acc_x = 0.0f;
+		mlx_q8_u32_acc(w2.x, x0, acc_q, acc_x);
+		mlx_q8_u32_acc(w2.y, x1, acc_q, acc_x);
+		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+	}
+
+	/* Scalar-group tail when K % 256 != 0. */
+	const uint32_t nb             = K >> kGrpShift;
+	const uint32_t words_per_g    = G >> 2;
+	const uint32_t elems_per_lane = G >> 5;
+	for (uint32_t g = (k0 >> kGrpShift); g < nb; g++) {
+		float sc, bi;
+		read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, static_cast<uint64_t>(g), sc, bi);
 		const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
 		const float    *xb = x     + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
 
 		float acc_q = 0.0f;
 		float acc_x = 0.0f;
 		for (uint32_t e = 0u; e < elems_per_lane; e++) {
-			const uint32_t i = e * 32u + lane;
-			const uint32_t w = wg[i >> 3];
-			const uint32_t q = (w >> ((i & 7u) * 4u)) & 0xFu;
-			const float xv = xb[i];
+			const uint32_t i  = e * 32u + lane;
+			const uint32_t w  = wg[i >> 2];
+			const uint32_t q  = (w >> ((i & 3u) * 8u)) & 0xFFu;
+			const float    xv = xb[i];
 			acc_q = fmaf(xv, static_cast<float>(q), acc_q);
 			acc_x += xv;
 		}
@@ -71,30 +250,14 @@ __device__ __forceinline__ float dot_mlx_3plane_q8_wave32(const float    *x,
 							  uint32_t        bias_dtype,
 							  uint32_t        lane)
 {
-	const uint32_t nb             = K / G;
-	const uint32_t words_per_g    = G >> 2;
-	const uint32_t elems_per_lane = G >> 5;
-	float sum = 0.0f;
-
-	for (uint32_t g = 0u; g < nb; g++) {
-		const float sc = read_plane_scalar_f32(s_row, scale_dtype, static_cast<uint64_t>(g));
-		const float bi = read_plane_scalar_f32(b_row, bias_dtype, static_cast<uint64_t>(g));
-		const uint32_t *wg = w_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
-		const float    *xb = x     + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
-
-		float acc_q = 0.0f;
-		float acc_x = 0.0f;
-		for (uint32_t e = 0u; e < elems_per_lane; e++) {
-			const uint32_t i = e * 32u + lane;
-			const uint32_t w = wg[i >> 2];
-			const uint32_t q = (w >> ((i & 3u) * 8u)) & 0xFFu;
-			const float xv = xb[i];
-			acc_q = fmaf(xv, static_cast<float>(q), acc_q);
-			acc_x += xv;
-		}
-		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
-	}
-	return wave32_sum(sum);
+	if (scale_dtype == PLANE_BF16 && bias_dtype == PLANE_BF16)
+		return dot_mlx_3plane_q8_wave32_mode<G, PLANE_BF16>(
+			x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+	if (scale_dtype == PLANE_F16 && bias_dtype == PLANE_F16)
+		return dot_mlx_3plane_q8_wave32_mode<G, PLANE_F16>(
+			x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+	return dot_mlx_3plane_q8_wave32_mode<G, 0u>(
+		x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
 }
 
 __device__ __forceinline__ float dot_mlx_3plane_any_wave32(uint32_t        bits,
