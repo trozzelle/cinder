@@ -8,15 +8,30 @@
  * slab shared memory (SCM_RIGHTS).
  */
 
+#ifndef CINDER_WITH_AMD
+#define CINDER_WITH_AMD 1
+#endif
+#ifndef CINDER_WITH_CUDA
+#define CINDER_WITH_CUDA 0
+#endif
+#if !CINDER_WITH_AMD && !CINDER_WITH_CUDA
+#error "At least one of CINDER_WITH_AMD or CINDER_WITH_CUDA must be enabled"
+#endif
+
+#include "cinder_wire.h"
+#include "tinygpu_bridge.h"
+#if CINDER_WITH_AMD
 #include "cinder_gpu_host.h"
 #include "cinder_kfd_sysfs.h"
 #include "cinder_power_config.h"
 #include "cinder_slab_pool.h"
-#include "cinder_wire.h"
 #include "cinderd_device.h"
 #include "cinderd_hsa.h"
 #include "cinderd_power.h"
-#include "tinygpu_bridge.h"
+#endif
+#if CINDER_WITH_CUDA
+#include "cinderd_cuda.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -38,26 +53,35 @@
 #include <time.h>
 #include <unistd.h>
 
+#if CINDER_WITH_AMD
 #include <rt/drm_info.h>
 #include <rt/lx_abi.h>
 #include <rt/lx_files.h>
-
+#endif
 #define CINDER_SYNTH_HDP_HANDLE 0xC1D3484450000001ULL
 #define CINDER_KFD_MMAP_TYPE_MASK (0x3ULL << 62)
 #define CINDER_KFD_MMAP_TYPE_MMIO (0x0ULL << 62)
 
+#if CINDER_WITH_AMD
 CINDER_STATIC_ASSERT(CINDER_SLAB_MAX_SLABS <= CINDER_MAX_WIRE_SLABS,
 		     "CINDER_SLAB_MAX_SLABS must not exceed CINDER_MAX_WIRE_SLABS");
+#endif
 
 /* ------------------------------------------------------------------------- */
 /* Global daemon state                                                       */
 /* ------------------------------------------------------------------------- */
 
-static struct pci_dev     *g_pdev = NULL;
-static struct rt_drm_info *g_drm_info = NULL;
-static pthread_mutex_t     g_drm_info_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct cinderd_power *g_power = NULL;
-static uint64_t            g_start_ns = 0;
+#if CINDER_WITH_AMD
+static struct pci_dev         *g_pdev = NULL;
+static struct rt_drm_info     *g_drm_info = NULL;
+static pthread_mutex_t         g_drm_info_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cinderd_power   *g_power = NULL;
+static struct cinder_gpu_host *g_amd_host = NULL;
+#endif
+#if CINDER_WITH_CUDA
+static struct cinderd_cuda_device *g_cuda_dev = NULL;
+#endif
+static uint64_t                g_start_ns = 0;
 static int                 g_listen_fd = -1;
 static int                 g_lock_fd = -1;
 static char                g_lock_path[PATH_MAX];
@@ -65,6 +89,7 @@ static int                 g_stop_pipe[2] = { -1, -1 };
 static char                g_sock_path[256] = CINDER_DEFAULT_SOCK_PATH;
 static atomic_bool         g_stopping = false;
 
+#if CINDER_WITH_AMD
 #define CINDER_TELEMETRY_CACHE_NS (250ULL * 1000000ULL)
 
 struct cinder_sensor_cache {
@@ -74,7 +99,7 @@ struct cinder_sensor_cache {
 };
 
 static struct cinder_sensor_cache g_sensor_cache = {0};
-
+#endif
 static uint64_t monotonic_ns(void)
 {
 	struct timespec ts;
@@ -82,6 +107,41 @@ static uint64_t monotonic_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+struct cinder_conn {
+	struct cinder_conn         *next;
+	int                         initial_fd;
+	struct cinder_peer         *peer;
+	pid_t                       peer_pid;
+	char                        peer_comm[32];
+#if CINDER_WITH_AMD
+	struct rt_lx_client        *lx;
+	struct cinder_hsa_client   *hsa;
+	pthread_mutex_t             lx_lock;
+#endif
+#if CINDER_WITH_CUDA
+	struct cinder_cuda_client  *cuda;
+#endif
+	atomic_bool                 closed;
+	atomic_bool                 has_gpu_session;
+	pthread_t                   thread;
+};
+
+struct cinderd_backend_ops {
+	const char *name;
+	const struct cinder_slab_ops *slab_ops;
+	void    (*conn_cleanup)(struct cinder_conn *conn);
+	void    (*handle_op)(struct cinder_conn *conn, struct cinder_peer *peer,
+			     const struct cinder_msg_hdr *hdr, const uint8_t *payload);
+	void    (*fill_telemetry)(struct cinder_telemetry_resp *resp);
+	int32_t (*handle_power_get)(struct cinder_power_state_resp *resp);
+	int32_t (*handle_power_set)(const struct cinder_power_set_req *req,
+				    struct cinder_power_state_resp *resp);
+	void    (*shutdown)(void);
+};
+
+static const struct cinderd_backend_ops *g_backend = NULL;
+
+#if CINDER_WITH_AMD
 /* Matches Linux UAPI drm/amdgpu_drm.h query IDs and memory_info layout */
 #define CINDER_AMDGPU_INFO_MEMORY            0x19u
 #define CINDER_AMDGPU_INFO_SENSOR            0x1Du
@@ -105,21 +165,7 @@ struct cinder_amdgpu_memory_info {
 	struct cinder_amdgpu_heap_info cpu_accessible_vram;
 	struct cinder_amdgpu_heap_info gtt;
 };
-
-struct cinder_conn {
-	struct cinder_conn       *next;
-	int                       initial_fd;
-	struct cinder_peer       *peer;
-	pid_t                     peer_pid;
-	char                      peer_comm[32];
-	struct rt_lx_client      *lx;
-	struct cinder_hsa_client *hsa;
-	pthread_mutex_t           lx_lock;
-	atomic_bool               closed;
-	atomic_bool               has_gpu_session;
-	pthread_t                 thread;
-};
-
+#endif
 static pthread_mutex_t    g_conns_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t     g_conns_cv   = PTHREAD_COND_INITIALIZER;
 static struct cinder_conn *g_conns     = NULL;
@@ -136,6 +182,7 @@ static void stop_signal_handler(int sig)
 	}
 }
 
+#if CINDER_WITH_AMD
 /* ------------------------------------------------------------------------- */
 /* DART Slab Pool adapter & Cinder Wire reply helper                         */
 /* ------------------------------------------------------------------------- */
@@ -447,12 +494,28 @@ static void fill_power_telemetry(struct cinder_telemetry_resp *t)
 	}
 }
 
-static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
-			     const struct cinder_msg_hdr *hdr)
+static void amd_conn_cleanup(struct cinder_conn *conn)
 {
-	struct cinder_telemetry_resp resp;
-	memset(&resp, 0, sizeof(resp));
+	pthread_mutex_lock(&conn->lx_lock);
+	struct rt_lx_client *lx = conn->lx;
+	conn->lx = NULL;
+	pthread_mutex_unlock(&conn->lx_lock);
 
+	if (lx) {
+		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down rt_lx_client\n",
+			(int)conn->peer_pid, conn->peer_comm);
+		rt_lx_client_destroy(lx);
+	}
+	if (conn->hsa) {
+		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down KFD session\n",
+			(int)conn->peer_pid, conn->peer_comm);
+		cinderd_hsa_destroy(conn->hsa);
+		conn->hsa = NULL;
+	}
+}
+
+static void amd_fill_telemetry(struct cinder_telemetry_resp *resp)
+{
 	pthread_mutex_lock(&g_drm_info_lock);
 	if (g_drm_info) {
 		uint64_t cache_now_ns = monotonic_ns();
@@ -501,80 +564,61 @@ static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
 			g_sensor_cache.timestamp_ns = monotonic_ns();
 			g_sensor_cache.valid = true;
 		}
-		resp = g_sensor_cache.snapshot;
+		*resp = g_sensor_cache.snapshot;
 	} else {
-		fill_power_telemetry(&resp);
+		fill_power_telemetry(resp);
 	}
 	pthread_mutex_unlock(&g_drm_info_lock);
 
 	struct cinder_bridge_stats st;
 	cinder_bridge_get_stats(&st);
-	resp.vendor_id         = st.vendor_id;
-	resp.device_id         = st.device_id;
-	resp.revision_id       = st.revision_id;
-	resp.dart_pool_bytes   = st.dart_pool_bytes;
-	resp.dart_used_bytes   = st.dart_used_bytes;
-	resp.dart_peak_bytes   = st.dart_peak_bytes;
-	resp.dart_alloc_count  = st.dart_alloc_count;
-	resp.dart_free_count   = st.dart_free_count;
-	resp.irq_handled_count = st.irq_handled_count;
-
-	uint64_t now_ns = monotonic_ns();
-	resp.uptime_ms = (now_ns >= g_start_ns) ? ((now_ns - g_start_ns) / 1000000ULL) : 0;
+	resp->vendor_id         = st.vendor_id;
+	resp->device_id         = st.device_id;
+	resp->revision_id       = st.revision_id;
+	resp->dart_pool_bytes   = st.dart_pool_bytes;
+	resp->dart_used_bytes   = st.dart_used_bytes;
+	resp->dart_peak_bytes   = st.dart_peak_bytes;
+	resp->dart_alloc_count  = st.dart_alloc_count;
+	resp->dart_free_count   = st.dart_free_count;
+	resp->irq_handled_count = st.irq_handled_count;
 
 	if (st.vendor_id == 0x1002 && st.device_id == 0x7551) {
-		snprintf(resp.product_name, sizeof(resp.product_name),
+		snprintf(resp->product_name, sizeof(resp->product_name),
 			 "AMD Radeon AI PRO R9700");
 	} else if (st.vendor_id == 0x1002 && st.device_id == 0x7550) {
-		snprintf(resp.product_name, sizeof(resp.product_name),
+		snprintf(resp->product_name, sizeof(resp->product_name),
 			 "AMD Radeon RX 9070");
 	} else {
-		snprintf(resp.product_name, sizeof(resp.product_name),
+		snprintf(resp->product_name, sizeof(resp->product_name),
 			 "AMD GPU (%04x:%04x)", st.vendor_id, st.device_id);
 	}
-
-	/* Count and list active GPU clients (exclude telemetry-only connections) */
-	size_t pos = 0;
-	pthread_mutex_lock(&g_conns_lock);
-	for (struct cinder_conn *c = g_conns; c; c = c->next) {
-		if (c == conn || atomic_load(&c->closed))
-			continue;
-		if (!atomic_load_explicit(&c->has_gpu_session, memory_order_acquire))
-			continue;
-		resp.active_clients++;
-		const char *name = c->peer_comm[0] ? c->peer_comm : "client";
-		if (pos + 2 < sizeof(resp.client_names)) {
-			int w = snprintf(resp.client_names + pos,
-					 sizeof(resp.client_names) - pos,
-					 "%s%s", pos ? "," : "", name);
-			if (w > 0) {
-				size_t adv = (size_t)w;
-				if (pos + adv >= sizeof(resp.client_names))
-					pos = sizeof(resp.client_names) - 1;
-				else
-					pos += adv;
-			}
-		}
-	}
-	pthread_mutex_unlock(&g_conns_lock);
-
-	(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
 }
 
-/* ------------------------------------------------------------------------- */
-/* Request dispatcher                                                        */
-/* ------------------------------------------------------------------------- */
-
-static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr *hdr,
-			   const uint8_t *payload, void *user_ctx)
+static int32_t amd_handle_power_get(struct cinder_power_state_resp *resp)
 {
-	struct cinder_conn *conn = (struct cinder_conn *)user_ctx;
+	if (!g_power)
+		return -CINDER_LX_ENODEV;
+	return cinderd_power_get(g_power, resp);
+}
 
+static int32_t amd_handle_power_set(const struct cinder_power_set_req *req,
+				    struct cinder_power_state_resp *resp)
+{
+	if (!g_power)
+		return -CINDER_LX_ENODEV;
+	int32_t r = cinderd_power_apply(g_power, req, resp);
+	if (r == 0) {
+		pthread_mutex_lock(&g_drm_info_lock);
+		g_sensor_cache.valid = false;
+		pthread_mutex_unlock(&g_drm_info_lock);
+	}
+	return r;
+}
+
+static void amd_handle_op(struct cinder_conn *conn, struct cinder_peer *peer,
+			  const struct cinder_msg_hdr *hdr, const uint8_t *payload)
+{
 	switch (hdr->op) {
-	case CINDER_OP_PING:
-		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
-		return;
-
 	case CINDER_OP_LX_IDENTITY: {
 		struct cinder_pci_identity id = {0};
 		cinder_bridge_get_identity(&id);
@@ -878,21 +922,181 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 		return;
 	}
 
+	default:
+		if (hdr->op >= CINDER_OP_HSA_INFO && hdr->op < CINDER_OP_IMPORT_IOSURF) {
+			cinderd_hsa_handle(peer, &g_dart_slabs, &conn->hsa, (int)conn->peer_pid,
+					   conn->peer_comm, hdr, payload);
+			if (conn->hsa != NULL)
+				atomic_store_explicit(&conn->has_gpu_session, true,
+						      memory_order_release);
+			return;
+		}
+		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, NULL, 0);
+		return;
+	}
+}
+
+static void amd_shutdown(void)
+{
+	rt_lx_retire_drain();
+	close_drm_info();
+	cinderd_power_destroy(g_power);
+	g_power = NULL;
+	cinderd_device_shutdown();
+	cinder_gpu_host_dump_klog(g_amd_host);
+
+	struct cinder_bridge_stats st;
+	cinder_bridge_get_stats(&st);
+	fprintf(stderr,
+		"[cinderd] Final stats: DART used=%llu KiB / peak=%llu KiB (allocs=%llu frees=%llu), IH=%llu\n",
+		(unsigned long long)(st.dart_used_bytes >> 10),
+		(unsigned long long)(st.dart_peak_bytes >> 10),
+		(unsigned long long)st.dart_alloc_count,
+		(unsigned long long)st.dart_free_count,
+		(unsigned long long)st.irq_handled_count);
+
+	cinder_gpu_host_close(g_amd_host);
+	g_amd_host = NULL;
+}
+
+static const struct cinderd_backend_ops g_amd_backend = {
+	.name             = "amd",
+	.slab_ops         = &g_dart_slabs,
+	.conn_cleanup     = amd_conn_cleanup,
+	.handle_op        = amd_handle_op,
+	.fill_telemetry   = amd_fill_telemetry,
+	.handle_power_get = amd_handle_power_get,
+	.handle_power_set = amd_handle_power_set,
+	.shutdown         = amd_shutdown,
+};
+#endif /* CINDER_WITH_AMD */
+
+#if CINDER_WITH_CUDA
+static void cuda_conn_cleanup(struct cinder_conn *conn)
+{
+	if (conn->cuda) {
+		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down CUDA session\n",
+			(int)conn->peer_pid, conn->peer_comm);
+		cinderd_cuda_client_destroy(conn->cuda);
+		conn->cuda = NULL;
+	}
+}
+
+static void cuda_handle_op(struct cinder_conn *conn, struct cinder_peer *peer,
+			   const struct cinder_msg_hdr *hdr, const uint8_t *payload)
+{
+	if (hdr->op >= CINDER_OP_CUDA_INFO && hdr->op <= CINDER_OP_CUDA_GRAPH_DESTROY) {
+		cinderd_cuda_handle(g_cuda_dev, peer, &conn->cuda, hdr, payload);
+		if (conn->cuda != NULL)
+			atomic_store_explicit(&conn->has_gpu_session, true, memory_order_release);
+		return;
+	}
+	if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, -CINDER_LX_ENOTTY, NULL, 0);
+}
+
+static void cuda_fill_telemetry(struct cinder_telemetry_resp *resp)
+{
+	cinderd_cuda_fill_telemetry(g_cuda_dev, resp);
+}
+
+static int32_t cuda_handle_power_get(struct cinder_power_state_resp *resp)
+{
+	return cinderd_cuda_power_get(g_cuda_dev, resp);
+}
+
+static int32_t cuda_handle_power_set(const struct cinder_power_set_req *req,
+				     struct cinder_power_state_resp *resp)
+{
+	(void)req;
+	(void)resp;
+	return -CINDER_LX_EOPNOTSUPP;
+}
+
+static void cuda_shutdown(void)
+{
+	if (g_cuda_dev) {
+		cinderd_cuda_destroy(g_cuda_dev);
+		g_cuda_dev = NULL;
+	}
+}
+
+static const struct cinderd_backend_ops g_cuda_backend = {
+	.name             = "cuda",
+	.slab_ops         = NULL,
+	.conn_cleanup     = cuda_conn_cleanup,
+	.handle_op        = cuda_handle_op,
+	.fill_telemetry   = cuda_fill_telemetry,
+	.handle_power_get = cuda_handle_power_get,
+	.handle_power_set = cuda_handle_power_set,
+	.shutdown         = cuda_shutdown,
+};
+#endif /* CINDER_WITH_CUDA */
+
+static void handle_telemetry(struct cinder_conn *conn, struct cinder_peer *peer,
+			     const struct cinder_msg_hdr *hdr)
+{
+	struct cinder_telemetry_resp resp;
+	memset(&resp, 0, sizeof(resp));
+	if (g_backend && g_backend->fill_telemetry)
+		g_backend->fill_telemetry(&resp);
+
+	uint64_t now_ns = monotonic_ns();
+	resp.uptime_ms = (now_ns >= g_start_ns) ? ((now_ns - g_start_ns) / 1000000ULL) : 0;
+
+	/* Count and list active GPU clients (exclude telemetry-only connections) */
+	size_t pos = 0;
+	pthread_mutex_lock(&g_conns_lock);
+	for (struct cinder_conn *c = g_conns; c; c = c->next) {
+		if (c == conn || atomic_load(&c->closed))
+			continue;
+		if (!atomic_load_explicit(&c->has_gpu_session, memory_order_acquire))
+			continue;
+		resp.active_clients++;
+		const char *name = c->peer_comm[0] ? c->peer_comm : "client";
+		if (pos + 2 < sizeof(resp.client_names)) {
+			int w = snprintf(resp.client_names + pos,
+					 sizeof(resp.client_names) - pos,
+					 "%s%s", pos ? "," : "", name);
+			if (w > 0) {
+				size_t adv = (size_t)w;
+				if (pos + adv >= sizeof(resp.client_names))
+					pos = sizeof(resp.client_names) - 1;
+				else
+					pos += adv;
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_conns_lock);
+
+	(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, &resp, sizeof(resp));
+}
+
+static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr *hdr,
+			   const uint8_t *payload, void *user_ctx)
+{
+	struct cinder_conn *conn = (struct cinder_conn *)user_ctx;
+
+	switch (hdr->op) {
+	case CINDER_OP_PING:
+		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
+			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, 0, NULL, 0);
+		return;
+
 	case CINDER_OP_TELEMETRY:
 		handle_telemetry(conn, peer, hdr);
 		return;
 
 	case CINDER_OP_POWER_GET: {
 		struct cinder_power_state_resp resp;
-		if (!g_power) {
-			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
-						       -CINDER_LX_ENODEV, NULL, 0);
-			return;
-		}
 		memset(&resp, 0, sizeof(resp));
-		int32_t r = cinderd_power_get(g_power, &resp);
+		int32_t r = (g_backend && g_backend->handle_power_get)
+				    ? g_backend->handle_power_get(&resp)
+				    : -CINDER_LX_ENODEV;
 		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r,
-					       r == 0 ? &resp : NULL, r == 0 ? (uint32_t)sizeof(resp) : 0);
+					       r == 0 ? &resp : NULL,
+					       r == 0 ? (uint32_t)sizeof(resp) : 0);
 		return;
 	}
 
@@ -904,31 +1108,20 @@ static void handle_request(struct cinder_peer *peer, const struct cinder_msg_hdr
 						       -CINDER_LX_EINVAL, NULL, 0);
 			return;
 		}
-		if (!g_power) {
-			(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id,
-						       -CINDER_LX_ENODEV, NULL, 0);
-			return;
-		}
 		memcpy(&req, payload, sizeof(req));
 		memset(&resp, 0, sizeof(resp));
-		int32_t r = cinderd_power_apply(g_power, &req, &resp);
-		if (r == 0) {
-			pthread_mutex_lock(&g_drm_info_lock);
-			g_sensor_cache.valid = false;
-			pthread_mutex_unlock(&g_drm_info_lock);
-		}
+		int32_t r = (g_backend && g_backend->handle_power_set)
+				    ? g_backend->handle_power_set(&req, &resp)
+				    : -CINDER_LX_ENODEV;
 		(void)cinder_peer_reply_simple(peer, hdr->op, hdr->req_id, r,
-					       r == 0 ? &resp : NULL, r == 0 ? (uint32_t)sizeof(resp) : 0);
+					       r == 0 ? &resp : NULL,
+					       r == 0 ? (uint32_t)sizeof(resp) : 0);
 		return;
 	}
 
 	default:
-		if (hdr->op >= CINDER_OP_HSA_INFO && hdr->op < CINDER_OP_IMPORT_IOSURF) {
-			cinderd_hsa_handle(peer, &g_dart_slabs, &conn->hsa, (int)conn->peer_pid,
-					   conn->peer_comm, hdr, payload);
-			if (conn->hsa != NULL)
-				atomic_store_explicit(&conn->has_gpu_session, true,
-						      memory_order_release);
+		if (g_backend && g_backend->handle_op) {
+			g_backend->handle_op(conn, peer, hdr, payload);
 			return;
 		}
 		if (!(hdr->flags & CINDER_FLAG_NOREPLY))
@@ -966,27 +1159,8 @@ static void on_peer_disconnect(struct cinder_peer *peer, int32_t reason, void *u
 	atomic_store_explicit(&conn->has_gpu_session, false, memory_order_release);
 	pthread_mutex_unlock(&g_conns_lock);
 
-	/*
-	 * Destroy rt_lx_client and cinderd_hsa synchronously while cinder_peer_serve
-	 * holds the peer alive (marked closed + SHUT_RDWR): joins all async workers
-	 * before cinder_peer_serve closes the fd and destroys write_lock.
-	 */
-	pthread_mutex_lock(&conn->lx_lock);
-	struct rt_lx_client *lx = conn->lx;
-	conn->lx = NULL;
-	pthread_mutex_unlock(&conn->lx_lock);
-
-	if (lx) {
-		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down rt_lx_client\n",
-			(int)conn->peer_pid, conn->peer_comm);
-		rt_lx_client_destroy(lx);
-	}
-	if (conn->hsa) {
-		fprintf(stderr, "[cinderd] client pid=%d (%s) disconnected; tearing down KFD session\n",
-			(int)conn->peer_pid, conn->peer_comm);
-		cinderd_hsa_destroy(conn->hsa);
-		conn->hsa = NULL;
-	}
+	if (g_backend && g_backend->conn_cleanup)
+		g_backend->conn_cleanup(conn);
 }
 
 static void *conn_thread_main(void *arg)
@@ -998,7 +1172,9 @@ static void *conn_thread_main(void *arg)
 		.on_disconnect = on_peer_disconnect,
 	};
 
-	(void)cinder_peer_serve(conn->initial_fd, &g_dart_slabs, &cb, conn);
+	(void)cinder_peer_serve(conn->initial_fd,
+				g_backend ? g_backend->slab_ops : NULL,
+				&cb, conn);
 
 	pthread_mutex_lock(&g_conns_lock);
 	for (struct cinder_conn **link = &g_conns; *link; link = &(*link)->next) {
@@ -1012,7 +1188,9 @@ static void *conn_thread_main(void *arg)
 		pthread_cond_broadcast(&g_conns_cv);
 	pthread_mutex_unlock(&g_conns_lock);
 
+#if CINDER_WITH_AMD
 	pthread_mutex_destroy(&conn->lx_lock);
+#endif
 	free(conn);
 	return NULL;
 }
@@ -1189,42 +1367,93 @@ static int open_listen_socket(void)
 	return 0;
 }
 
+enum cinderd_backend_mode {
+	BACKEND_AUTO = 0,
+	BACKEND_AMD  = 1,
+	BACKEND_CUDA = 2,
+};
+
 static void usage(const char *argv0)
 {
 	fprintf(stderr,
 		"Usage: %s [options]\n"
 		"  --socket PATH        Unix socket path\n"
-		"  --reset | --no-reset reset GPU on open (default: reset)\n"
-		"  --slabs N            initial DART slabs\n"
-		"  --max-slabs M        maximum DART slabs\n"
-		"  --slab-mib S         slab size in MiB\n"
-		"  --irq-poll-us U      IRQ poll interval in microseconds\n"
-		"  --firmware-dir PATH  external amdgpu firmware directory (default: $CINDER_FIRMWARE_DIR or prefix)\n"
-		"  --power-limit W      boot-time power cap override, 1..2000 W (not persisted)\n"
-		"  --power-config PATH  power.json path (default: $CINDER_POWER_CONFIG, XDG/HOME config)\n"
-		"  --no-power-config    do not load or save power.json\n"
-		"  --no-overdrive       do not enable SMU OverDrive (disables fan/acoustic tuning)\n"
+		"  --backend MODE       GPU backend: auto|amd|cuda (default: auto)\n"
+		"  --dev-id N           TinyGPU PCI device index 0..7 (default: auto)\n"
+		"  --reset | --no-reset reset AMD GPU on open (default: reset)\n"
+		"  --slabs N            initial DART slabs (AMD)\n"
+		"  --max-slabs M        maximum DART slabs (AMD)\n"
+		"  --slab-mib S         slab size in MiB (AMD)\n"
+		"  --irq-poll-us U      IRQ poll interval in microseconds (AMD)\n"
+		"  --firmware-dir PATH  external GPU firmware directory (default: env or prefix)\n"
+		"  --power-limit W      boot-time power cap override, 1..2000 W (AMD, not persisted)\n"
+		"  --power-config PATH  power.json path (AMD)\n"
+		"  --no-power-config    do not load or save power.json (AMD)\n"
+		"  --no-overdrive       do not enable SMU OverDrive (AMD)\n"
 		"  -h, --help           show this help\n",
 		argv0);
 }
 
+static int select_pci_device(const struct cinder_bridge_probe_entry *entries, size_t count,
+			     enum cinderd_backend_mode mode, bool dev_id_explicit, uint32_t req_dev_id,
+			     struct cinder_bridge_probe_entry *selected_out,
+			     enum cinderd_backend_mode *resolved_mode_out)
+{
+	for (size_t i = 0; i < count; i++) {
+		const struct cinder_bridge_probe_entry *e = &entries[i];
+		if (dev_id_explicit && e->dev_id != req_dev_id)
+			continue;
+
+		bool is_amd  = (e->vendor_id == 0x1002u);
+		bool is_cuda = (e->vendor_id == 0x10deu);
+
+		if (mode == BACKEND_AMD) {
+			if (is_amd && CINDER_WITH_AMD) {
+				*selected_out      = *e;
+				*resolved_mode_out = BACKEND_AMD;
+				return 0;
+			}
+			if (dev_id_explicit)
+				break;
+		} else if (mode == BACKEND_CUDA) {
+			if (is_cuda && CINDER_WITH_CUDA) {
+				*selected_out      = *e;
+				*resolved_mode_out = BACKEND_CUDA;
+				return 0;
+			}
+			if (dev_id_explicit)
+				break;
+		} else { /* BACKEND_AUTO */
+			if (is_amd && CINDER_WITH_AMD) {
+				*selected_out      = *e;
+				*resolved_mode_out = BACKEND_AMD;
+				return 0;
+			}
+			if (is_cuda && CINDER_WITH_CUDA) {
+				*selected_out      = *e;
+				*resolved_mode_out = BACKEND_CUDA;
+				return 0;
+			}
+		}
+	}
+	return -1;
+}
+
 int main(int argc, char **argv)
 {
-	struct cinder_gpu_host_config hcfg;
-	cinder_gpu_host_config_init(&hcfg);
-	hcfg.tag                    = "cinderd";
-	hcfg.bridge.slab_count      = 8;
-	hcfg.bridge.max_slab_count  = 16;
-	hcfg.bridge.slab_size_bytes = 64ULL << 20;
-	hcfg.bridge.reset_on_open   = true;
-	hcfg.bridge.irq_poll_us     = 50;
-	hcfg.enable_overdrive       = true;
-
+	enum cinderd_backend_mode backend_mode = BACKEND_AUTO;
+	bool     dev_id_explicit  = false;
+	uint32_t req_dev_id       = 0;
+	bool     reset_on_open    = true;
+	size_t   slabs            = 8;
+	size_t   max_slabs        = 16;
+	size_t   slab_bytes       = 64ULL << 20;
+	unsigned int irq_poll_us  = 50;
+	const char *firmware_dir  = NULL;
 	uint32_t cli_power_limit_w = 0;
 	bool     use_power_config  = true;
 	const char *power_config_arg = NULL;
-
-	struct cinder_gpu_host *host = NULL;
+	bool     enable_overdrive  = true;
 
 	const char *env_sock = getenv("CINDER_SOCKET");
 	if (env_sock && env_sock[0])
@@ -1233,20 +1462,54 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
 			snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+			const char *m = argv[++i];
+			if (strcmp(m, "auto") == 0) {
+				backend_mode = BACKEND_AUTO;
+			} else if (strcmp(m, "amd") == 0) {
+				if (!CINDER_WITH_AMD) {
+					fprintf(stderr, "[cinderd] --backend amd requested, but built with CINDER_WITH_AMD=0\n");
+					return 2;
+				}
+				backend_mode = BACKEND_AMD;
+			} else if (strcmp(m, "cuda") == 0) {
+				if (!CINDER_WITH_CUDA) {
+					fprintf(stderr, "[cinderd] --backend cuda requested, but built with CINDER_WITH_CUDA=0\n");
+					return 2;
+				}
+				backend_mode = BACKEND_CUDA;
+			} else {
+				fprintf(stderr, "[cinderd] invalid --backend '%s' (expected auto|amd|cuda)\n", m);
+				return 2;
+			}
+		} else if (strcmp(argv[i], "--dev-id") == 0 && i + 1 < argc) {
+			const char *a = argv[++i];
+			char *end = NULL;
+			unsigned long v = 0;
+			errno = 0;
+			if (a[0] >= '0' && a[0] <= '9')
+				v = strtoul(a, &end, 10);
+			if (!end || *end != '\0' || errno != 0 || v >= CINDER_BRIDGE_MAX_PROBE_DEVS) {
+				fprintf(stderr, "[cinderd] invalid --dev-id '%s' (expected 0..%u)\n",
+					a, CINDER_BRIDGE_MAX_PROBE_DEVS - 1u);
+				return 2;
+			}
+			dev_id_explicit = true;
+			req_dev_id = (uint32_t)v;
 		} else if (strcmp(argv[i], "--reset") == 0) {
-			hcfg.bridge.reset_on_open = true;
+			reset_on_open = true;
 		} else if (strcmp(argv[i], "--no-reset") == 0) {
-			hcfg.bridge.reset_on_open = false;
+			reset_on_open = false;
 		} else if (strcmp(argv[i], "--slabs") == 0 && i + 1 < argc) {
-			hcfg.bridge.slab_count = (size_t)strtoull(argv[++i], NULL, 0);
+			slabs = (size_t)strtoull(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--max-slabs") == 0 && i + 1 < argc) {
-			hcfg.bridge.max_slab_count = (size_t)strtoull(argv[++i], NULL, 0);
+			max_slabs = (size_t)strtoull(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--slab-mib") == 0 && i + 1 < argc) {
-			hcfg.bridge.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
+			slab_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
 		} else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc) {
-			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
+			irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
 		} else if (strcmp(argv[i], "--firmware-dir") == 0 && i + 1 < argc) {
-			hcfg.firmware_dir = argv[++i];
+			firmware_dir = argv[++i];
 		} else if (strcmp(argv[i], "--power-limit") == 0 && i + 1 < argc) {
 			const char *a = argv[++i];
 			char *end = NULL;
@@ -1264,7 +1527,7 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--no-power-config") == 0) {
 			use_power_config = false;
 		} else if (strcmp(argv[i], "--no-overdrive") == 0) {
-			hcfg.enable_overdrive = false;
+			enable_overdrive = false;
 		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
 			usage(argv[0]);
 			return 0;
@@ -1280,6 +1543,18 @@ int main(int argc, char **argv)
 		return 2;
 	}
 
+#if !CINDER_WITH_AMD
+	(void)reset_on_open;
+	(void)slabs;
+	(void)max_slabs;
+	(void)slab_bytes;
+	(void)irq_poll_us;
+	(void)cli_power_limit_w;
+	(void)use_power_config;
+	(void)power_config_arg;
+	(void)enable_overdrive;
+#endif
+
 	if (open_stop_pipe() != 0)
 		return 1;
 
@@ -1291,61 +1566,161 @@ int main(int argc, char **argv)
 	sigaction(SIGINT, &sa_stop, NULL);
 	sigaction(SIGTERM, &sa_stop, NULL);
 
-	fprintf(stderr, "=== cinderd (Zero-SIP AMD RDNA 4 Userspace Daemon) ===\n");
+	fprintf(stderr, "=== cinderd (Zero-SIP Userspace GPU Daemon) ===\n");
 
 	if (acquire_instance_lock() != 0)
 		goto err_stop_pipe;
 
-	if (cinder_gpu_host_open(&hcfg, &host, NULL) != 0)
+	char tgpu_sock[128];
+	if (cinder_bridge_spawn_server(tgpu_sock, sizeof(tgpu_sock)) != 0) {
+		fprintf(stderr, "[cinderd] Failed to start TinyGPU server\n");
 		goto err_lock;
-	g_pdev = cinder_gpu_host_pdev(host);
+	}
+	/* Registered before libtinynv boots so atexit LIFO runs put_the_card_down() first. */
+	atexit(cinder_bridge_stop_server);
 
-	if (cinderd_device_init(g_pdev) != 0) {
-		fprintf(stderr, "[cinderd] Warning: KFD compute device unavailable (DRM-only mode)\n");
-	} else if (cinderd_device_adev() != NULL) {
-		char cfg_path[1024];
-		const char *cfg = NULL;
-		cfg_path[0] = '\0';
-		if (use_power_config) {
-			if (power_config_arg) {
-				cfg = power_config_arg;
-			} else if (cinder_power_config_default_path(cfg_path, sizeof(cfg_path)) == 0) {
-				cfg = cfg_path;
+	struct cinder_bridge_probe_entry probed[CINDER_BRIDGE_MAX_PROBE_DEVS];
+	size_t nprobed = 0;
+	if (cinder_bridge_probe_pci_on_sock(tgpu_sock, probed,
+					    CINDER_BRIDGE_MAX_PROBE_DEVS, &nprobed) != 0 ||
+	    nprobed == 0) {
+		fprintf(stderr, "[cinderd] No PCI GPU found on TinyGPU server\n");
+		goto err_tgpu;
+	}
+	for (size_t i = 0; i < nprobed; i++) {
+		fprintf(stderr,
+			"[cinderd] Probed PCI dev_id=%u: %04x:%04x rev 0x%02x (class 0x%06x)\n",
+			probed[i].dev_id, probed[i].vendor_id, probed[i].device_id,
+			probed[i].revision_id, probed[i].class_code);
+	}
+
+	struct cinder_bridge_probe_entry selected;
+	enum cinderd_backend_mode resolved_mode = BACKEND_AUTO;
+	if (select_pci_device(probed, nprobed, backend_mode, dev_id_explicit, req_dev_id,
+			      &selected, &resolved_mode) != 0) {
+		fprintf(stderr, "[cinderd] No matching supported GPU found (mode=%d, dev_id=%s%u)\n",
+			(int)backend_mode, dev_id_explicit ? "" : "auto/", req_dev_id);
+		goto err_tgpu;
+	}
+
+#if CINDER_WITH_AMD
+	if (resolved_mode == BACKEND_AMD) {
+		struct cinder_gpu_host_config hcfg;
+		cinder_gpu_host_config_init(&hcfg);
+		hcfg.tag                    = "cinderd";
+		hcfg.bridge.slab_count      = slabs;
+		hcfg.bridge.max_slab_count  = max_slabs;
+		hcfg.bridge.slab_size_bytes = slab_bytes;
+		hcfg.bridge.reset_on_open   = reset_on_open;
+		hcfg.bridge.irq_poll_us     = irq_poll_us;
+		hcfg.bridge.dev_id          = selected.dev_id;
+		hcfg.firmware_dir           = firmware_dir;
+		hcfg.enable_overdrive       = enable_overdrive;
+
+		if (cinder_gpu_host_open(&hcfg, &g_amd_host, NULL) != 0)
+			goto err_tgpu;
+		g_pdev = cinder_gpu_host_pdev(g_amd_host);
+
+		if (cinderd_device_init(g_pdev) != 0) {
+			fprintf(stderr, "[cinderd] Warning: KFD compute device unavailable (DRM-only mode)\n");
+		} else if (cinderd_device_adev() != NULL) {
+			char cfg_path[1024];
+			const char *cfg = NULL;
+			cfg_path[0] = '\0';
+			if (use_power_config) {
+				if (power_config_arg) {
+					cfg = power_config_arg;
+				} else if (cinder_power_config_default_path(cfg_path, sizeof(cfg_path)) == 0) {
+					cfg = cfg_path;
+				} else {
+					fprintf(stderr, "[cinderd] Warning: no power config path; persistence disabled\n");
+				}
+			}
+			g_power = cinderd_power_create(cinderd_power_amdgpu_ops(), cinderd_device_adev(),
+						       cfg, cfg != NULL);
+			if (!g_power) {
+				fprintf(stderr, "[cinderd] Warning: power manager unavailable\n");
 			} else {
-				fprintf(stderr, "[cinderd] Warning: no power config path; persistence disabled\n");
+				cinderd_power_apply_startup(g_power, cli_power_limit_w);
+				struct cinder_power_state_resp ps;
+				memset(&ps, 0, sizeof(ps));
+				if (cinderd_power_get(g_power, &ps) == 0)
+					fprintf(stderr, "[cinderd] Power cap %u W (default %u, range %u..%u W)\n",
+						ps.power_limit_current_w, ps.power_limit_default_w,
+						ps.power_limit_min_w, ps.power_limit_max_w);
 			}
 		}
-		g_power = cinderd_power_create(cinderd_power_amdgpu_ops(), cinderd_device_adev(),
-					       cfg, cfg != NULL);
-		if (!g_power) {
-			fprintf(stderr, "[cinderd] Warning: power manager unavailable\n");
-		} else {
-			cinderd_power_apply_startup(g_power, cli_power_limit_w);
-			struct cinder_power_state_resp ps;
-			memset(&ps, 0, sizeof(ps));
-			if (cinderd_power_get(g_power, &ps) == 0)
-				fprintf(stderr, "[cinderd] Power cap %u W (default %u, range %u..%u W)\n",
-					ps.power_limit_current_w, ps.power_limit_default_w,
-					ps.power_limit_min_w, ps.power_limit_max_w);
+
+		if (rt_drm_info_open(g_pdev, &g_drm_info) != 0) {
+			fprintf(stderr, "[cinderd] Warning: rt_drm_info_open failed; sensor telemetry limited\n");
+			g_drm_info = NULL;
 		}
+		g_backend = &g_amd_backend;
+	}
+#endif /* CINDER_WITH_AMD */
+
+#if CINDER_WITH_CUDA
+	if (resolved_mode == BACKEND_CUDA) {
+		/* Never issue CMD_RESET (PCI FLR) on NVIDIA; libtinynv handles GSP boot/unload. */
+		if (selected.dev_id != 0) {
+			fprintf(stderr,
+				"[cinderd] Warning: libtinynv uses TinyGPU dev_id=0 (probed dev_id=%u)\n",
+				selected.dev_id);
+		}
+		struct cinderd_cuda_config ccfg = {
+			.tinygpu_sock = tgpu_sock,
+			.firmware_dir = firmware_dir,
+			.vendor_id    = selected.vendor_id,
+			.device_id    = selected.device_id,
+			.revision_id  = selected.revision_id,
+		};
+		int crc = cinderd_cuda_create(cinderd_cuda_tinynv_ops(), &ccfg, &g_cuda_dev);
+		if (crc != 0) {
+			fprintf(stderr, "[cinderd] Failed to initialize NVIDIA CUDA backend (%d)\n", crc);
+			goto err_tgpu;
+		}
+		/* Re-arm cinderd's self-pipe SIGINT/SIGTERM handler after libtinynv device_boot()
+		 * so clients drain cleanly before exit() runs atexit(put_the_card_down).
+		 */
+		sigaction(SIGINT, &sa_stop, NULL);
+		sigaction(SIGTERM, &sa_stop, NULL);
+		g_backend = &g_cuda_backend;
+	}
+#endif /* CINDER_WITH_CUDA */
+
+	if (!g_backend) {
+		fprintf(stderr, "[cinderd] Internal error: no backend initialized\n");
+		goto err_tgpu;
 	}
 
-	if (rt_drm_info_open(g_pdev, &g_drm_info) != 0) {
-		fprintf(stderr, "[cinderd] Warning: rt_drm_info_open failed; sensor telemetry limited\n");
-		g_drm_info = NULL;
-	}
 	g_start_ns = monotonic_ns();
 
 	if (open_listen_socket() != 0)
-		goto err_drm_info;
+		goto err_backend;
 
-	struct cinder_bridge_stats st;
-	cinder_bridge_get_stats(&st);
-	fprintf(stderr,
-		"[cinderd] READY on %s (PCI %04x:%04x rev 0x%02x, DART pool=%llu MiB, used=%llu KiB)\n",
-		g_sock_path, st.vendor_id, st.device_id, st.revision_id,
-		(unsigned long long)(st.dart_pool_bytes >> 20),
-		(unsigned long long)(st.dart_used_bytes >> 10));
+#if CINDER_WITH_AMD
+	if (resolved_mode == BACKEND_AMD) {
+		struct cinder_bridge_stats st;
+		cinder_bridge_get_stats(&st);
+		fprintf(stderr,
+			"[cinderd] READY on %s [amd] (PCI %04x:%04x rev 0x%02x, DART pool=%llu MiB, used=%llu KiB)\n",
+			g_sock_path, st.vendor_id, st.device_id, st.revision_id,
+			(unsigned long long)(st.dart_pool_bytes >> 20),
+			(unsigned long long)(st.dart_used_bytes >> 10));
+	}
+#endif
+#if CINDER_WITH_CUDA
+	if (resolved_mode == BACKEND_CUDA) {
+		struct cinder_cuda_info_resp cinfo;
+		memset(&cinfo, 0, sizeof(cinfo));
+		(void)cinderd_cuda_get_info(g_cuda_dev, &cinfo);
+		fprintf(stderr,
+			"[cinderd] READY on %s [cuda] (%s, PCI %04x:%04x rev 0x%02x, sm_%u%u, VRAM=%llu MiB)\n",
+			g_sock_path, cinfo.name, cinfo.vendor_id, cinfo.device_id,
+			cinfo.revision_id, cinfo.cc_major, cinfo.cc_minor,
+			(unsigned long long)(cinfo.total_mem >> 20));
+	}
+#endif
 	fflush(stderr);
 
 	while (!atomic_load(&g_stopping)) {
@@ -1408,7 +1783,9 @@ int main(int argc, char **argv)
 		if (!conn->peer_comm[0])
 			snprintf(conn->peer_comm, sizeof(conn->peer_comm), "pid-%d", (int)conn->peer_pid);
 
+#if CINDER_WITH_AMD
 		pthread_mutex_init(&conn->lx_lock, NULL);
+#endif
 		atomic_store(&conn->closed, false);
 		atomic_store(&conn->has_gpu_session, false);
 
@@ -1431,7 +1808,9 @@ int main(int argc, char **argv)
 			}
 			g_conn_count--;
 			pthread_mutex_unlock(&g_conns_lock);
+#if CINDER_WITH_AMD
 			pthread_mutex_destroy(&conn->lx_lock);
+#endif
 			close(cfd);
 			free(conn);
 		}
@@ -1457,34 +1836,21 @@ int main(int argc, char **argv)
 		pthread_cond_wait(&g_conns_cv, &g_conns_lock);
 	pthread_mutex_unlock(&g_conns_lock);
 
-	rt_lx_retire_drain();
-	close_drm_info();
-	cinderd_power_destroy(g_power);
-	g_power = NULL;
-	cinderd_device_shutdown();
-	cinder_gpu_host_dump_klog(host);
+	if (g_backend && g_backend->shutdown)
+		g_backend->shutdown();
+	g_backend = NULL;
 
-	cinder_bridge_get_stats(&st);
-	fprintf(stderr,
-		"[cinderd] Final stats: DART used=%llu KiB / peak=%llu KiB (allocs=%llu frees=%llu), IH=%llu\n",
-		(unsigned long long)(st.dart_used_bytes >> 10),
-		(unsigned long long)(st.dart_peak_bytes >> 10),
-		(unsigned long long)st.dart_alloc_count,
-		(unsigned long long)st.dart_free_count,
-		(unsigned long long)st.irq_handled_count);
-
-	cinder_gpu_host_close(host);
 	release_instance_lock();
 	close_stop_pipe();
 	fprintf(stderr, "[cinderd] Exited cleanly.\n");
 	return 0;
 
-err_drm_info:
-	close_drm_info();
-	cinderd_power_destroy(g_power);
-	g_power = NULL;
-	cinderd_device_shutdown();
-	cinder_gpu_host_close(host);
+err_backend:
+	if (g_backend && g_backend->shutdown)
+		g_backend->shutdown();
+	g_backend = NULL;
+err_tgpu:
+	cinder_bridge_stop_server();
 err_lock:
 	release_instance_lock();
 err_stop_pipe:
