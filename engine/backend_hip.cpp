@@ -5290,6 +5290,8 @@ private:
 		if (rc != 0)
 			return rc;
 		rc = launch_lm_head(n_items, /*last_token_only=*/false, pending_ffn_res);
+		if (rc != 0)
+			return rc;
 		if (want_sample)
 			rc = launch_gpu_sample(n_items);
 		return rc;
