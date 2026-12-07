@@ -473,14 +473,24 @@ void test_doctor_portability_and_layout_hints()
 			assert(checks[2].name == "egpu_hardware" && checks[2].status == CheckStatus::Pass);
 			assert(checks[2].detail.find(cs.expect) != std::string::npos);
 		}
-		/* No AMD device (and non-AMD vendor) stays a warning. */
+		/* No supported GPU device (unsupported vendor) stays a warning. */
 		DoctorProbes none;
 		none.is_arm64     = []() { return true; };
 		none.file_exists  = [](const std::string &) { return true; };
-		none.run_cmd      = base_run("\"compatible\" = <\"pci10de,2204\">");
+		none.run_cmd      = base_run("\"compatible\" = <\"pci8086,56a0\">");
 		none.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
 		auto checks = run_doctor_checks(installed, "/tmp/cinderd.sock", none);
 		assert(checks[2].status == CheckStatus::Warn);
+
+		/* NVIDIA RTX 3090 (10de:2204) is recognized as supported hardware. */
+		DoctorProbes nv;
+		nv.is_arm64     = []() { return true; };
+		nv.file_exists  = [](const std::string &) { return true; };
+		nv.run_cmd      = base_run("\"compatible\" = <\"pci10de,2204\",\"pciclass,030000\">");
+		nv.query_daemon = [](const std::string &, struct cinder_telemetry_resp *) { return -ENOENT; };
+		auto nv_checks = run_doctor_checks(installed, "/tmp/cinderd.sock", nv);
+		assert(nv_checks[2].name == "egpu_hardware" && nv_checks[2].status == CheckStatus::Pass);
+		assert(nv_checks[2].detail.find("RTX 3090") != std::string::npos);
 
 		/* (a) Bridge ports / HDMI audio are skipped; the last pci1002 token (primary id) wins
 		 * over the subsystem id that precedes it. */

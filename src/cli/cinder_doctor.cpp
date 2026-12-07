@@ -4,6 +4,7 @@
 
 #include "cli/cinder_doctor.h"
 #include "cli/cinder_daemon_check.h"
+#include "cinder_firmware.h"
 #include "json.h"
 
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <iomanip>
 #include <sstream>
@@ -155,14 +157,13 @@ std::string tinygpu_app_path()
 	return app;
 }
 
-/* Lowercase device id of the `pci1002,<1..4 hex>` token that is last on `line`, or "" if none. */
-std::string last_amd_device_token(const std::string &line)
+/* Lowercase device id of the `<vendor_tok><1..4 hex>` token that is last on `line`, or "" if none. */
+std::string last_pci_device_token(const std::string &line, const std::string &vendor_tok)
 {
-	static const std::string kTok = "\"pci1002,";
 	std::string found;
 	size_t pos = 0u;
-	while ((pos = line.find(kTok, pos)) != std::string::npos) {
-		pos += kTok.size();
+	while ((pos = line.find(vendor_tok, pos)) != std::string::npos) {
+		pos += vendor_tok.size();
 		size_t n = 0u;
 		while (pos + n < line.size() && std::isxdigit(static_cast<unsigned char>(line[pos + n])))
 			++n;
@@ -187,13 +188,14 @@ bool compatible_is_display_class(const std::string &line)
 }
 
 /*
- * Device id (4 lowercase hex digits) of an AMD display-class PCI device in
- * `ioreg -r -c IOPCIDevice -l` output. Only `"compatible"` entries are read;
- * on each, the last `pci1002,<id>` token is the primary vendor/device pair
- * (earlier ones are subsystem ids). Bridges and HDMI audio functions are
- * skipped by class. Known RDNA 4 ids win over other AMD display devices.
+ * Device id (4 lowercase hex digits) of a display-class PCI device for `vendor_tok`
+ * (e.g. `"\"pci1002,"` or `"\"pci10de,"`) in `ioreg -r -c IOPCIDevice -l` output.
  */
-bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
+bool find_vendor_pci_device(const std::string &ioreg_out,
+			    const std::string &vendor_tok,
+			    const char *const *preferred_ids,
+			    size_t n_preferred,
+			    std::string &dev_hex)
 {
 	std::string first;
 	std::istringstream iss(ioreg_out);
@@ -201,12 +203,14 @@ bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
 	while (std::getline(iss, line)) {
 		if (line.find("\"compatible\"") == std::string::npos || !compatible_is_display_class(line))
 			continue;
-		const std::string id = last_amd_device_token(line);
+		const std::string id = last_pci_device_token(line, vendor_tok);
 		if (id.empty())
 			continue;
-		if (id == "7551" || id == "7550") {
-			dev_hex = id;
-			return true;
+		for (size_t i = 0u; i < n_preferred; ++i) {
+			if (id == preferred_ids[i]) {
+				dev_hex = id;
+				return true;
+			}
 		}
 		if (first.empty())
 			first = id;
@@ -215,6 +219,44 @@ bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
 		return false;
 	dev_hex = first;
 	return true;
+}
+
+bool find_amd_pci_device(const std::string &ioreg_out, std::string &dev_hex)
+{
+	static const char *const kAmdPref[] = {"7551", "7550"};
+	return find_vendor_pci_device(ioreg_out, "\"pci1002,", kAmdPref, 2u, dev_hex);
+}
+
+bool find_nvidia_pci_device(const std::string &ioreg_out, std::string &dev_hex)
+{
+	static const char *const kNvPref[] = {"2204"};
+	return find_vendor_pci_device(ioreg_out, "\"pci10de,", kNvPref, 1u, dev_hex);
+}
+
+bool dir_has_cubin(const std::string &dir, const DoctorProbes &probes)
+{
+	if (dir.empty())
+		return false;
+	for (const char *name : {"cuda_sm86_ops.cubin", "cuda_sm89_ops.cubin",
+				 "cuda_sm90_ops.cubin", "cuda_sm120_ops.cubin"}) {
+		if (probes.file_exists && probes.file_exists(dir + "/" + name))
+			return true;
+	}
+	DIR *dp = ::opendir(dir.c_str());
+	if (!dp)
+		return false;
+	bool found = false;
+	while (struct dirent *de = ::readdir(dp)) {
+		const std::string fn(de->d_name);
+		if (fn.size() > 17u && fn.rfind("cuda_sm", 0u) == 0u &&
+		    fn.compare(fn.size() - 10u, 10u, "_ops.cubin") == 0 &&
+		    probes.file_exists && probes.file_exists(dir + "/" + fn)) {
+			found = true;
+			break;
+		}
+	}
+	::closedir(dp);
+	return found;
 }
 
 } /* namespace */
@@ -333,6 +375,8 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 	}
 
 	/* 3. Thunderbolt / R9700 PCIe visibility */
+	bool has_amd = false;
+	bool has_nvidia = false;
 	{
 		DoctorCheck c;
 		c.name = "egpu_hardware";
@@ -341,7 +385,9 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 				     ? probes.run_cmd({"/usr/sbin/ioreg", "-r", "-c", "IOPCIDevice", "-l"}, pci_out)
 				     : -1;
 		std::string amd_dev;
-		const bool has_amd = (pci_rc == 0 && find_amd_pci_device(pci_out, amd_dev));
+		std::string nv_dev;
+		has_amd = (pci_rc == 0 && find_amd_pci_device(pci_out, amd_dev));
+		has_nvidia = (pci_rc == 0 && find_nvidia_pci_device(pci_out, nv_dev));
 		if (has_amd) {
 			c.status = CheckStatus::Pass;
 			if (amd_dev == "7551")
@@ -350,6 +396,12 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 				c.detail = "AMD Radeon RX 9070 (1002:7550 / gfx1201) detected on PCIe/TB5";
 			else
 				c.detail = "AMD GPU (1002:" + amd_dev + ") detected on PCIe/TB5";
+		} else if (has_nvidia) {
+			c.status = CheckStatus::Pass;
+			if (nv_dev == "2204")
+				c.detail = "NVIDIA GeForce RTX 3090 (10de:2204) detected on PCIe/TB5";
+			else
+				c.detail = "NVIDIA GPU (10de:" + nv_dev + ") detected on PCIe/TB5";
 		} else {
 			std::string usb_out;
 			int usb_rc = probes.run_cmd
@@ -363,7 +415,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 				c.detail = "AMD GPU not visible on PCIe; ANX7415 USB Billboard (1f29:7406) detected";
 				c.fix    = "Unplug and replug the dock end of the Thunderbolt 5 cable (or power cycle dock with TB5 cable unplugged)";
 			} else {
-				c.detail = "No AMD GPU (e.g. R9700 1002:7551, RX 9070 1002:7550) detected on PCIe (Metal/CPU-only modes remain available)";
+				c.detail = "No AMD GPU (e.g. R9700 1002:7551, RX 9070 1002:7550) or NVIDIA GPU (e.g. RTX 3090 10de:2204) detected on PCIe (Metal/CPU-only modes remain available)";
 				c.fix    = "Connect Thunderbolt 5 eGPU dock and confirm power";
 			}
 		}
@@ -371,12 +423,16 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 	}
 
 	/* 4. cinderd daemon reachability & live telemetry */
+	bool daemon_is_nvidia = false;
+	bool daemon_is_amd = false;
 	{
 		DoctorCheck c;
 		c.name = "cinderd";
 		struct cinder_telemetry_resp resp{};
 		int rc = probes.query_daemon ? probes.query_daemon(sock_path, &resp) : -ENOENT;
 		if (rc == 0) {
+			daemon_is_nvidia = (resp.vendor_id == 0x10deu);
+			daemon_is_amd    = (resp.vendor_id == 0x1002u);
 			c.status = CheckStatus::Pass;
 			std::ostringstream oss;
 			oss << "Running on " << sock_path;
@@ -419,19 +475,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 		if (!probes.file_exists || !probes.file_exists(metal_lib))
 			missing.push_back("libcinder_metal.dylib");
 
-		/* CINDER_HIP_LIB / CINDER_HSACO overrides win; otherwise the layout default is probed. */
-		std::string hip_lib = find_hip_library(paths);
-		if (hip_lib.empty())
-			hip_lib = (paths.mode == LayoutMode::Installed)
-					  ? (paths.lib_dir + "/libamdhip64.dylib")
-					  : (paths.bin_dir + "/hip/libamdhip64.dylib");
-		std::string hsaco = find_hsaco_file(paths);
-		if (hsaco.empty())
-			hsaco = (paths.mode == LayoutMode::Installed)
-					? (paths.share_dir + "/r9700_ops.hsaco")
-					: (paths.bin_dir + "/engine/r9700_ops.hsaco");
-		const bool has_hip   = probes.file_exists && probes.file_exists(hip_lib);
-		const bool has_hsaco = probes.file_exists && probes.file_exists(hsaco);
+		const bool check_nvidia = daemon_is_nvidia || (!daemon_is_amd && !has_amd && has_nvidia);
 
 		if (!missing.empty()) {
 			c.status = CheckStatus::Fail;
@@ -445,25 +489,94 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 			c.fix    = (paths.mode == LayoutMode::Installed)
 					   ? "Reinstall Cinder (reinstall the package or re-extract the release archive)"
 					   : "Run ./install.sh (or 'make all' in a source checkout)";
-		} else if (!has_hip || !has_hsaco) {
-			c.status = CheckStatus::Warn;
-			c.detail = "Core Metal/CPU binaries ready under " + paths.root +
-				   " (R9700 HIP runtime/HSACO not installed)";
-			if (paths.mode == LayoutMode::Installed) {
-				InstallManifest manifest;
-				const bool has_source = (load_install_manifest(paths.manifest_path, manifest) == 0 &&
-							 !manifest.source_root.empty());
-				c.fix = has_source
-						? "Run 'cinder runtime install hip' to enable R9700 HIP acceleration"
-						: "Install a HIP-enabled Cinder release, or run 'cinder runtime install hip "
-						  "--source /path/to/cinder' from a Cinder source checkout";
+		} else if (check_nvidia) {
+			char nv_fw_dir[1024];
+			const bool has_nv_fw =
+				cinder_nvidia_firmware_resolve_dir(nullptr,
+								   std::getenv("CINDER_NVIDIA_FIRMWARE_DIR"),
+								   paths.bin_dir.c_str(),
+								   nv_fw_dir, sizeof(nv_fw_dir)) == 0;
+			std::string cuda_lib;
+			if (const char *env = std::getenv("CINDER_CUDA_LIB"); env && env[0] != '\0') {
+				cuda_lib = env;
+			} else if (paths.mode == LayoutMode::Installed) {
+				cuda_lib = paths.lib_dir + "/libcinder_cuda.dylib";
 			} else {
-				c.fix = "Run 'cinder runtime install hip' (or 'make hip engine-hsaco') to enable R9700 HIP acceleration";
+				cuda_lib = paths.bin_dir + "/lib/libcinder_cuda.dylib";
+			}
+			const bool has_cuda_lib =
+				probes.file_exists &&
+				(probes.file_exists(cuda_lib) ||
+				 (paths.mode == LayoutMode::InTree &&
+				  probes.file_exists(paths.bin_dir + "/libcinder_cuda.dylib")));
+
+			bool has_cubin = false;
+			if (const char *env = std::getenv("CINDER_CUBIN"); env && env[0] != '\0') {
+				has_cubin = probes.file_exists && probes.file_exists(env);
+			} else if (paths.mode == LayoutMode::Installed) {
+				has_cubin = dir_has_cubin(paths.share_dir, probes);
+			} else {
+				has_cubin = dir_has_cubin(paths.bin_dir + "/engine", probes) ||
+					    dir_has_cubin(paths.bin_dir, probes);
+			}
+
+			if (!has_nv_fw || !has_cuda_lib || !has_cubin) {
+				std::vector<std::string> nv_missing;
+				if (!has_nv_fw)    nv_missing.push_back("NVIDIA GSP firmware");
+				if (!has_cuda_lib) nv_missing.push_back("libcinder_cuda.dylib");
+				if (!has_cubin)    nv_missing.push_back("cuda_sm*_ops.cubin");
+				std::ostringstream miss_oss;
+				for (size_t i = 0u; i < nv_missing.size(); ++i) {
+					if (i > 0u) miss_oss << ", ";
+					miss_oss << nv_missing[i];
+				}
+				c.status = CheckStatus::Warn;
+				c.detail = "Core Metal/CPU binaries ready under " + paths.root +
+					   " (missing CUDA assets: " + miss_oss.str() + ")";
+				c.fix = (paths.mode == LayoutMode::Installed)
+						? "Install NVIDIA GSP firmware and CUDA runtime/cubin under " + paths.root +
+							  " (or set CINDER_NVIDIA_FIRMWARE_DIR / CINDER_CUDA_LIB / CINDER_CUBIN)"
+						: "Run './scripts/fetch-macuda.sh', 'make cuda', and 'make engine-cubin' to enable NVIDIA CUDA acceleration";
+			} else {
+				c.status = CheckStatus::Pass;
+				c.detail = std::string(paths.mode == LayoutMode::Installed ? "Installed prefix " : "In-tree build ") +
+					   paths.root + " complete (Core + NVIDIA CUDA + GSP firmware + cubin)";
 			}
 		} else {
-			c.status = CheckStatus::Pass;
-			c.detail = std::string(paths.mode == LayoutMode::Installed ? "Installed prefix " : "In-tree build ") +
-				   paths.root + " complete (Core + HIP 7 + gfx1201 HSACO)";
+			/* CINDER_HIP_LIB / CINDER_HSACO overrides win; otherwise the layout default is probed. */
+			std::string hip_lib = find_hip_library(paths);
+			if (hip_lib.empty())
+				hip_lib = (paths.mode == LayoutMode::Installed)
+						  ? (paths.lib_dir + "/libamdhip64.dylib")
+						  : (paths.bin_dir + "/hip/libamdhip64.dylib");
+			std::string hsaco = find_hsaco_file(paths);
+			if (hsaco.empty())
+				hsaco = (paths.mode == LayoutMode::Installed)
+						? (paths.share_dir + "/r9700_ops.hsaco")
+						: (paths.bin_dir + "/engine/r9700_ops.hsaco");
+			const bool has_hip   = probes.file_exists && probes.file_exists(hip_lib);
+			const bool has_hsaco = probes.file_exists && probes.file_exists(hsaco);
+
+			if (!has_hip || !has_hsaco) {
+				c.status = CheckStatus::Warn;
+				c.detail = "Core Metal/CPU binaries ready under " + paths.root +
+					   " (R9700 HIP runtime/HSACO not installed)";
+				if (paths.mode == LayoutMode::Installed) {
+					InstallManifest manifest;
+					const bool has_source = (load_install_manifest(paths.manifest_path, manifest) == 0 &&
+								 !manifest.source_root.empty());
+					c.fix = has_source
+							? "Run 'cinder runtime install hip' to enable R9700 HIP acceleration"
+							: "Install a HIP-enabled Cinder release, or run 'cinder runtime install hip "
+							  "--source /path/to/cinder' from a Cinder source checkout";
+				} else {
+					c.fix = "Run 'cinder runtime install hip' (or 'make hip engine-hsaco') to enable R9700 HIP acceleration";
+				}
+			} else {
+				c.status = CheckStatus::Pass;
+				c.detail = std::string(paths.mode == LayoutMode::Installed ? "Installed prefix " : "In-tree build ") +
+					   paths.root + " complete (Core + HIP 7 + gfx1201 HSACO)";
+			}
 		}
 		checks.push_back(std::move(c));
 	}
