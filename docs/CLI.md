@@ -4,18 +4,21 @@ Operational reference for `cinder` CLI commands: single-shot inference, interact
 
 ## Model Cache & Interactive Chat (`pull`, `models`, `chat`)
 
+`cinder chat`, `cinder serve`, and `cinder infer` accept either a local model path or a Hugging Face repo spec (`owner/repo[@rev][:quant]`) and automatically pull uncached models into `~/.cache/cinder/models` (override via `$CINDER_MODELS_DIR`; opt out with `--no-pull` or `CINDER_NO_AUTO_PULL=1`).
+
 ```sh
-# Pull safetensors (MLX/FP8/NVFP4/MXFP4/compressed-tensors/EXL3) or a specific GGUF quant
+# Interactive streaming chat (auto-pulls if uncached and manages a loopback cinder-serve)
+cinder chat mlx-community/Qwen3-8B-4bit
+cinder chat owner/model-gguf:Q4_K_M -- --mode layer-split --kv-type q8_0
+
+# Explicitly pull safetensors (MLX/FP8/NVFP4/MXFP4/compressed-tensors/EXL3) or a specific GGUF quant
 cinder pull owner/model-mlx
 cinder pull owner/model-gguf --file Q4_K_M
 
-# Inspect or remove cached models (~/.cache/cinder/models, override via $CINDER_MODELS_DIR)
+# Inspect or remove cached models
 cinder models
 cinder models path owner/model-mlx
 cinder models rm owner/model-mlx
-
-# Interactive streaming chat (auto-spawns managed cinder-serve on an ephemeral loopback port)
-cinder chat owner/model-gguf:Q4_K_M -- --mode layer-split --kv-type q8_0
 
 # Attach to an existing OpenAI-compatible server with schema/tool options or stats
 cinder chat --url http://127.0.0.1:18080 --prompt "Explain Thunderbolt 5." --stats
@@ -25,7 +28,7 @@ cinder chat --url http://127.0.0.1:18080 --json-schema schema.json --tools tools
 ## Single-Shot Inference & Kernel Tuning (`infer`)
 
 ```sh
-# Single-GPU inference (Metal 4 or AMD R9700 HIP 7; accepts a local path or cached model ID)
+# Single-GPU inference (Metal 4 or AMD R9700 HIP 7; accepts a local path or HF repo spec)
 cinder infer /path/to/model.gguf --mode single-hip --prompt "Explain Thunderbolt 5." --max-tokens 128
 
 # Native zero-copy safetensors directory (MLX, FP8, NVFP4, MXFP4, compressed-tensors, or EXL3)
@@ -118,8 +121,9 @@ Store models used by `launchd` agents on internal storage rather than `/Volumes/
 
 ## Optional Compatibility Runtimes (`runtime`, `exec`, `hipcc`)
 
-Cinder can build, stage, and run optional GPU runtimes on top of `cinderd`:
+Cinder can install, stage, and run optional GPU runtimes:
 
+- **`TinyGPU.app` (`tinygpu`):** Stock Apple-signed `TinyGPU.app` PCIDriverKit host for R9700 eGPU access with SIP enabled. Downloads a pinned binary release, verifies SHA-256 and `codesign` (`TeamIdentifier=9YG3G8543N`), and installs to `/Applications/TinyGPU.app` (or `$CINDER_TINYGPU_APP`). Works directly from prebuilt or Homebrew installs without a source checkout; not removed automatically by `cinder runtime remove` because it is a system DriverKit extension.
 - **HIP 7 (`hip`):** Native macOS `libamdhip64.dylib` + `cinder hipcc` + ROCm 7.0 header/bitcode sysroot.
 - **ROCm `loom-serve` (`loom-serve`):** Native macOS `arm64` build of `ROCm/hrx-system` (`libamdf` + `loom-serve`).
 - **Mesa RADV Vulkan (`radv`) & `llama.cpp` Vulkan (`llama-vulkan`):** `libvulkan_radeon.dylib` ICD over `cinderd`.
@@ -127,8 +131,11 @@ Cinder can build, stage, and run optional GPU runtimes on top of `cinderd`:
 - **Dock telemetry (`dock-agent`):** Optional telemetry publisher (`tools/cinder_dock_agent.py`) for Negent Console v1.
 
 ```sh
-# Inspect, install, or remove optional runtimes in your prefix
-# (pass --source /path/to/cinder when installing into a prebuilt or Homebrew prefix)
+# Install Apple-signed TinyGPU.app (no source checkout required)
+cinder runtime install tinygpu
+
+# Inspect, install, or remove source-built optional runtimes in your prefix
+# (pass --source /path/to/cinder when building from a prebuilt or Homebrew prefix)
 cinder runtime list
 cinder runtime install radv llama-vulkan hsa
 # Run external commands with Cinder's GPU runtime environment auto-configured

@@ -14,6 +14,8 @@ cinder serve /path/to/model.gguf \
   --host 127.0.0.1 --port 18080
 ```
 
+`cinder serve` accepts a local model path or a Hugging Face repo spec (`owner/repo[@rev][:quant]`), automatically pulling uncached models into `~/.cache/cinder/models` unless `--no-pull` or `CINDER_NO_AUTO_PULL=1` is set.
+
 Common server flags:
 
 | Flag | Default | Description |
