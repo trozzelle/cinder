@@ -257,13 +257,12 @@ bool is_valid_api_key(std::string_view key)
 	return true;
 }
 
-bool constant_time_equals(std::string_view a, std::string_view b)
+bool constant_time_equals(std::string_view input, std::string_view expected)
 {
-	const size_t max_len = std::max(a.size(), b.size());
-	volatile uint8_t diff = (a.size() == b.size()) ? 0u : 1u;
-	for (size_t i = 0u; i < max_len; i++) {
-		const uint8_t ca = (i < a.size()) ? static_cast<uint8_t>(a[i]) : 0u;
-		const uint8_t cb = (i < b.size()) ? static_cast<uint8_t>(b[i]) : 0u;
+	volatile uint8_t diff = (input.size() == expected.size()) ? 0u : 1u;
+	for (size_t i = 0u; i < expected.size(); i++) {
+		const uint8_t ca = (i < input.size()) ? static_cast<uint8_t>(input[i]) : 0u;
+		const uint8_t cb = static_cast<uint8_t>(expected[i]);
 		diff = static_cast<uint8_t>(diff | static_cast<uint8_t>(ca ^ cb));
 	}
 	return diff == 0u;
@@ -1468,7 +1467,7 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err); crc != 0)
 		return crc;
 	if (!is_valid_api_key(opts_.api_key)) {
-		set_err(err, "invalid --api-key (must contain printable non-whitespace ASCII characters)");
+		set_err(err, "invalid --api-key / $CINDER_API_KEY (must contain printable non-whitespace ASCII characters)");
 		return -EINVAL;
 	}
 	model_alias_ = opts_.model_alias.empty()

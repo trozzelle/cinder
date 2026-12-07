@@ -847,8 +847,9 @@ bool cinder_client_is_gone(const struct cinder_client *cli);
  *     wait for active callers to drain, close cached slab fds, and free client. Safe with NULL. */
 void cinder_client_close(struct cinder_client *cli);
 
-/* 16. Bind and listen on an AF_UNIX SOCK_STREAM socket with mode 0600 created under
- *     umask(0077) (refuses to unlink existing non-socket paths). Returns fd >= 0 or -1 with errno. */
+/* 16. Bind and listen on an AF_UNIX SOCK_STREAM socket with mode 0600 created under a
+ *     mutex-serialized temporary process-wide umask(0077) (refuses to unlink existing non-socket
+ *     paths or sockets owned by another UID). Returns fd >= 0 or -1 with errno. */
 int cinder_wire_listen_unix(const char *sock_path, int backlog);
 
 #ifdef __cplusplus

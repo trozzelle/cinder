@@ -8185,6 +8185,30 @@ int main(int argc, char **argv)
 			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cinder-secret-key-01\r\n"
 			"X-Api-Key: wrong-key\r\n\r\n");
 		CHECK(mixed_bad.rfind("HTTP/1.1 401 ", 0u) == 0u, "mismatched Authorization+X-Api-Key returns 401: " + mixed_bad);
+		const std::string mixed_bad_rev = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-key\r\n"
+			"X-Api-Key: cinder-secret-key-01\r\n\r\n");
+		CHECK(mixed_bad_rev.rfind("HTTP/1.1 401 ", 0u) == 0u,
+		      "wrong Authorization + valid X-Api-Key returns 401: " + mixed_bad_rev);
+		const std::string empty_bearer = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer\r\n\r\n");
+		CHECK(empty_bearer.rfind("HTTP/1.1 401 ", 0u) == 0u, "empty Bearer returns 401: " + empty_bearer);
+		const std::string empty_xkey = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Api-Key:\r\n\r\n");
+		CHECK(empty_xkey.rfind("HTTP/1.1 401 ", 0u) == 0u, "empty X-Api-Key returns 401: " + empty_xkey);
+
+		/* CORS headers on 401: allowed loopback Origin receives ACAO+Vary, disallowed Origin does not. */
+		const std::string cors_401_ok = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n\r\n");
+		CHECK(cors_401_ok.rfind("HTTP/1.1 401 ", 0u) == 0u &&
+			      cors_401_ok.find("Access-Control-Allow-Origin: http://localhost:3000\r\n") != std::string::npos &&
+			      cors_401_ok.find("Vary: Origin\r\n") != std::string::npos,
+		      "allowed Origin gets CORS headers on 401: " + cors_401_ok);
+		const std::string cors_401_deny = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\r\n");
+		CHECK(cors_401_deny.rfind("HTTP/1.1 401 ", 0u) == 0u &&
+			      cors_401_deny.find("Access-Control-Allow-Origin") == std::string::npos,
+		      "disallowed Origin gets no ACAO header on 401: " + cors_401_deny);
 
 		/* Anthropic /v1/messages returns Anthropic authentication_error envelope on 401. */
 		const std::string msg_body = R"({"model":"auth-ok","max_tokens":1,"messages":[{"role":"user","content":"hi"}]})";
@@ -8214,6 +8238,16 @@ int main(int argc, char **argv)
 		const std::string ok_xkey = http_request(port,
 			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: cinder-secret-key-01\r\n\r\n");
 		CHECK(ok_xkey.rfind("HTTP/1.1 200 ", 0u) == 0u, "valid X-Api-Key succeeds: " + ok_xkey);
+		const std::string ok_both = http_request(port,
+			"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer cinder-secret-key-01\r\n"
+			"X-Api-Key: cinder-secret-key-01\r\n\r\n");
+		CHECK(ok_both.rfind("HTTP/1.1 200 ", 0u) == 0u, "matching Authorization+X-Api-Key succeeds: " + ok_both);
+		const std::string ok_anth_xkey = http_request(port,
+			"POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: cinder-secret-key-01\r\n"
+			"Content-Type: application/json\r\nContent-Length: " +
+			std::to_string(msg_body.size()) + "\r\n\r\n" + msg_body);
+		CHECK(ok_anth_xkey.rfind("HTTP/1.1 200 ", 0u) == 0u,
+		      "POST /v1/messages with valid X-Api-Key succeeds: " + ok_anth_xkey);
 
 		const std::string chat_body = R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1})";
 		const std::string ok_chat = http_request(port,

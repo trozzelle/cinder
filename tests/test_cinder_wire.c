@@ -1895,6 +1895,46 @@ static void test_listen_unix_hardening(void)
 	CHECK(bad2 < 0 && err2 == EEXIST, "expected EEXIST on symlink (got rc=%d errno=%d)", bad2, err2);
 	CHECK(lstat(sym_path, &st) == 0 && S_ISLNK(st.st_mode), "symlink must remain intact");
 
+	/* Symlink pointing to an existing Unix socket must fail with EEXIST without unlinking either. */
+	lfd = cinder_wire_listen_unix(sock_path, 16);
+	CHECK(lfd >= 0, "create target socket failed: %s", strerror(errno));
+	char sock_sym[104];
+	snprintf(sock_sym, sizeof(sock_sym), "%s/sock_link", dir);
+	CHECK(symlink(sock_path, sock_sym) == 0, "create symlink-to-socket failed");
+	errno = 0;
+	int bad_sym_sock = cinder_wire_listen_unix(sock_sym, 16);
+	int err_sym_sock = errno;
+	CHECK(bad_sym_sock < 0 && err_sym_sock == EEXIST,
+	      "expected EEXIST on symlink-to-socket (got rc=%d errno=%d)", bad_sym_sock, err_sym_sock);
+	CHECK(lstat(sock_sym, &st) == 0 && S_ISLNK(st.st_mode), "symlink-to-socket must remain intact");
+	CHECK(lstat(sock_path, &st) == 0 && S_ISSOCK(st.st_mode), "target socket must remain intact");
+	close(lfd);
+	unlink(sock_sym);
+	unlink(sock_path);
+
+	/* bind() failure path (ENOENT) must restore caller umask and preserve errno. */
+	char missing_path[104];
+	snprintf(missing_path, sizeof(missing_path), "%s/no_such_dir/c.sock", dir);
+	orig_umask = umask(0002);
+	errno = 0;
+	int bad_bind = cinder_wire_listen_unix(missing_path, 16);
+	int err_bind = errno;
+	after_umask = umask(orig_umask);
+	CHECK(bad_bind < 0 && err_bind == ENOENT,
+	      "expected ENOENT on missing parent dir (got rc=%d errno=%d)", bad_bind, err_bind);
+	CHECK(after_umask == 0002, "umask not restored on bind() failure (got %04o)", (unsigned)after_umask);
+
+	/* Invalid path inputs (NULL, empty, overlong) return -1 with EINVAL. */
+	errno = 0;
+	CHECK(cinder_wire_listen_unix(NULL, 16) < 0 && errno == EINVAL, "NULL path must return EINVAL");
+	errno = 0;
+	CHECK(cinder_wire_listen_unix("", 16) < 0 && errno == EINVAL, "empty path must return EINVAL");
+	char overlong[256];
+	memset(overlong, 'a', sizeof(overlong) - 1);
+	overlong[sizeof(overlong) - 1] = '\0';
+	errno = 0;
+	CHECK(cinder_wire_listen_unix(overlong, 16) < 0 && errno == EINVAL, "overlong path must return EINVAL");
+
 	unlink(sym_path);
 	unlink(reg_path);
 	rmdir(dir);

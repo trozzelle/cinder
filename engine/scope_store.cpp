@@ -35,6 +35,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <signal.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -523,34 +524,76 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 )SQL";
 
-
-std::string strip_trailing_slashes(std::string p)
+int normalize_scope_root(const std::string &raw, std::string &out, std::string *err)
 {
-	while (p.size() > 1u && p.back() == '/')
-		p.pop_back();
-	return p;
+	std::error_code ec;
+	fs::path abs_p = fs::absolute(fs::path(raw), ec);
+	if (ec) {
+		set_err(err, "failed to resolve scope directory path '" + raw + "': " + ec.message());
+		return -EINVAL;
+	}
+	std::string norm = abs_p.lexically_normal().string();
+	while (norm.size() > 1u && norm.back() == '/')
+		norm.pop_back();
+	while (norm.size() >= 2u && norm[0] == '/' && norm[1] == '/')
+		norm.erase(norm.begin());
+	if (norm.empty()) {
+		set_err(err, "scope store root directory is empty");
+		return -EINVAL;
+	}
+	out = std::move(norm);
+	return 0;
 }
 
 size_t shared_tmp_prefix_len(const std::string &p)
 {
-	if (p == "/tmp" || p.rfind("/tmp/", 0u) == 0u)
-		return 4u;
-	if (p == "/private/tmp" || p.rfind("/private/tmp/", 0u) == 0u)
-		return 12u;
+	static constexpr const char *kPrefixes[] = {
+		"/private/var/tmp",
+		"/private/tmp",
+		"/var/tmp",
+		"/tmp",
+	};
+	for (const char *pfx : kPrefixes) {
+		const size_t n = std::strlen(pfx);
+		if (p == pfx || (p.size() > n && p.compare(0u, n, pfx) == 0 && p[n] == '/'))
+			return n;
+	}
 	return 0u;
+}
+
+int open_nofollow_dir_fd(const std::string &path, int &fd_out, std::string *err)
+{
+	fd_out = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd_out >= 0)
+		return 0;
+	const int e = errno;
+	if (e == ENOENT)
+		return -ENOENT;
+	if (e == ELOOP) {
+		set_err(err, "refusing to use symlink for scope directory: " + path);
+		return -EACCES;
+	}
+	if (e == ENOTDIR) {
+		struct stat st{};
+		if (::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) {
+			set_err(err, "refusing to use symlink for scope directory: " + path);
+			return -EACCES;
+		}
+		set_err(err, "scope directory path is not a directory: " + path);
+		return -ENOTDIR;
+	}
+	set_err(err, "failed to open scope directory '" + path + "': " + std::strerror(e));
+	return -e;
 }
 
 int ensure_safe_scope_dir_single(const std::string &path, bool shared_tmp, std::string *err)
 {
-	struct stat st{};
-	if (::lstat(path.c_str(), &st) != 0) {
-		if (errno != ENOENT) {
-			set_err(err, "failed to stat scope directory '" + path + "': " + std::strerror(errno));
-			return -errno;
-		}
+	int fd = -1;
+	int orc = open_nofollow_dir_fd(path, fd, err);
+	if (orc == -ENOENT) {
 		if (shared_tmp) {
 			if (::mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) {
-				int e = errno;
+				const int e = errno;
 				set_err(err, "failed to create scope directory '" + path + "': " + std::strerror(e));
 				return -e;
 			}
@@ -562,35 +605,40 @@ int ensure_safe_scope_dir_single(const std::string &path, bool shared_tmp, std::
 				return -EIO;
 			}
 		}
-		if (::lstat(path.c_str(), &st) != 0) {
-			int e = errno;
-			set_err(err, "failed to stat scope directory '" + path + "': " + std::strerror(e));
-			return -e;
-		}
+		orc = open_nofollow_dir_fd(path, fd, err);
 	}
+	if (orc != 0)
+		return orc;
 
-	if (S_ISLNK(st.st_mode)) {
-		set_err(err, "refusing to use symlink for scope directory: " + path);
-		return -EACCES;
+	struct stat st{};
+	if (::fstat(fd, &st) != 0) {
+		const int e = errno;
+		::close(fd);
+		set_err(err, "failed to stat scope directory '" + path + "': " + std::strerror(e));
+		return -e;
 	}
 	if (!S_ISDIR(st.st_mode)) {
+		::close(fd);
 		set_err(err, "scope directory path is not a directory: " + path);
 		return -ENOTDIR;
 	}
 	if (shared_tmp) {
 		if (st.st_uid != ::geteuid()) {
+			::close(fd);
 			set_err(err, "scope directory in shared /tmp is not owned by current user: " + path);
 			return -EACCES;
 		}
 		if ((st.st_mode & 0077) != 0) {
-			if (::chmod(path.c_str(), 0700) != 0) {
-				int e = errno;
+			if (::fchmod(fd, 0700) != 0) {
+				const int e = errno;
+				::close(fd);
 				set_err(err, "failed to tighten permissions on scope directory '" + path + "': " +
 						     std::strerror(e));
 				return -e;
 			}
 		}
 	}
+	::close(fd);
 	return 0;
 }
 
@@ -601,10 +649,10 @@ int ensure_safe_scope_root(const std::string &clean_root, bool &shared_tmp_out, 
 	if (!shared_tmp_out)
 		return ensure_safe_scope_dir_single(clean_root, false, err);
 	if (clean_root.size() == tmp_prefix) {
-		set_err(err, "refusing to use shared /tmp root directly as scope directory");
+		set_err(err, "refusing to use shared temp root directly as scope directory: " + clean_root);
 		return -EACCES;
 	}
-	/* Validate/create every component below /tmp (or /private/tmp) so no intermediate symlink can hijack it. */
+	/* Validate/create every component below the shared temp root so no intermediate symlink can hijack it. */
 	size_t pos = tmp_prefix + 1u;
 	while (pos <= clean_root.size()) {
 		size_t slash = clean_root.find('/', pos);
@@ -681,7 +729,9 @@ int ScopeStore::open(const std::string &root_dir, std::string *err)
 		return -EINVAL;
 	}
 
-	const std::string clean_root = strip_trailing_slashes(root_dir);
+	std::string clean_root;
+	if (int rc = normalize_scope_root(root_dir, clean_root, err); rc != 0)
+		return rc;
 	bool shared_tmp = false;
 	if (int rc = ensure_safe_scope_root(clean_root, shared_tmp, err); rc != 0)
 		return rc;
@@ -692,21 +742,23 @@ int ScopeStore::open(const std::string &root_dir, std::string *err)
 		return rc;
 
 	const fs::path db_path = fs::path(clean_root) / "scope.sqlite3";
-	{
+	for (const char *db_file : {"scope.sqlite3", "scope.sqlite3-wal", "scope.sqlite3-shm"}) {
+		const fs::path fpath = fs::path(clean_root) / db_file;
 		struct stat db_st{};
-		if (::lstat(db_path.c_str(), &db_st) == 0) {
+		if (::lstat(fpath.c_str(), &db_st) == 0) {
 			if (S_ISLNK(db_st.st_mode) || !S_ISREG(db_st.st_mode)) {
-				set_err(err, "refusing to open non-regular scope.sqlite3: " + db_path.string());
+				set_err(err, std::string("refusing to open non-regular ") + db_file + ": " +
+						     fpath.string());
 				return -EACCES;
 			}
 			if (shared_tmp && db_st.st_uid != ::geteuid()) {
-				set_err(err, "scope.sqlite3 in shared /tmp is not owned by current user: " +
-						     db_path.string());
+				set_err(err, std::string(db_file) + " in shared temp dir is not owned by current user: " +
+						     fpath.string());
 				return -EACCES;
 			}
 		} else if (errno != ENOENT) {
-			int e = errno;
-			set_err(err, "failed to stat scope.sqlite3: " + std::string(std::strerror(e)));
+			const int e = errno;
+			set_err(err, std::string("failed to stat ") + db_file + ": " + std::strerror(e));
 			return -e;
 		}
 	}

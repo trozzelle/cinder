@@ -612,12 +612,16 @@ void test_default_dir_and_tmp_hardening()
 		CHECK(default_scope_dir() == expected, "UID-scoped fallback mismatch: " + default_scope_dir());
 	}
 
-	/* Direct /tmp root must be rejected. */
+	/* Direct shared temp roots (including unnormalized / dot-segment spellings) must be rejected. */
 	{
 		ScopeStore store;
 		std::string err;
-		CHECK(store.open("/tmp", &err) == -EACCES, "opening /tmp directly must fail with -EACCES");
-		CHECK(store.open("/private/tmp", &err) == -EACCES, "opening /private/tmp directly must fail with -EACCES");
+		for (const char *bad_root : {"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
+					     "//tmp", "//private/tmp", "/private//tmp", "/tmp/.",
+					     "/private/tmp/.", "/tmp/foo/..", "/var/../tmp"}) {
+			CHECK(store.open(bad_root, &err) == -EACCES,
+			      std::string("opening shared temp root '") + bad_root + "' must fail with -EACCES");
+		}
 	}
 
 	/* Under /tmp, ScopeStore::open creates with 0700 and tightens overly broad permissions. */
@@ -650,6 +654,35 @@ void test_default_dir_and_tmp_hardening()
 		CHECK(store.open(tmp_root.string(), &err) == 0, "reopen after chmod failed: " + err);
 		CHECK(::lstat(tmp_root.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
 		      "reopen in /tmp must tighten mode back to 0700");
+		store.close();
+	}
+
+	/* Unnormalized paths resolving into /tmp must still receive 0700 hardening. */
+	{
+		const std::string sub = "cinder-scope-norm-" + std::to_string(::getpid());
+		const fs::path norm_real = fs::path("/tmp") / sub;
+		Cleanup norm_cleanup{norm_real};
+		std::error_code ec;
+		fs::remove_all(norm_real, ec);
+
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open("//tmp/" + sub, &err) == 0, "open //tmp/<sub> failed: " + err);
+		struct stat st{};
+		CHECK(::lstat(norm_real.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "//tmp/<sub> must have 0700 permissions");
+		store.close();
+
+		CHECK(::chmod(norm_real.c_str(), 0755) == 0, "chmod 0755 failed");
+		CHECK(store.open("/var/../tmp/" + sub, &err) == 0, "open /var/../tmp/<sub> failed: " + err);
+		CHECK(::lstat(norm_real.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "/var/../tmp/<sub> must tighten back to 0700");
+		store.close();
+
+		CHECK(::chmod(norm_real.c_str(), 0755) == 0, "chmod 0755 failed");
+		CHECK(store.open("/private//tmp/" + sub, &err) == 0, "open /private//tmp/<sub> failed: " + err);
+		CHECK(::lstat(norm_real.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700,
+		      "/private//tmp/<sub> must tighten back to 0700");
 		store.close();
 	}
 
@@ -690,6 +723,20 @@ void test_default_dir_and_tmp_hardening()
 		ScopeStore store;
 		std::string err;
 		CHECK(store.open(base.path().string(), &err) == -EACCES, "symlink scope.sqlite3 must be rejected");
+	}
+	for (const char *sidecar : {"scope.sqlite3-wal", "scope.sqlite3-shm"}) {
+		ScopedTempDir base("cinder_scope_sym_sidecar");
+		ScopedTempDir outside("cinder_scope_sym_sidecar_out");
+		const fs::path ext_file = outside.path() / "ext.bin";
+		{
+			std::ofstream ofs(ext_file);
+			ofs << "";
+		}
+		fs::create_symlink(ext_file, base.path() / sidecar);
+		ScopeStore store;
+		std::string err;
+		CHECK(store.open(base.path().string(), &err) == -EACCES,
+		      std::string("symlink ") + sidecar + " must be rejected");
 	}
 }
 

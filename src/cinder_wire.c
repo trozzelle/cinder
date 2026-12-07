@@ -1701,6 +1701,8 @@ void cinder_client_close(struct cinder_client *cli)
 	free(cli);
 }
 
+static pthread_mutex_t g_listen_umask_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int cinder_wire_listen_unix(const char *sock_path, int backlog)
 {
 	struct sockaddr_un addr;
@@ -1719,6 +1721,10 @@ int cinder_wire_listen_unix(const char *sock_path, int backlog)
 			errno = EEXIST;
 			return -1;
 		}
+		if (st.st_uid != geteuid()) {
+			errno = EACCES;
+			return -1;
+		}
 		if (unlink(sock_path) != 0 && errno != ENOENT)
 			return -1;
 	} else if (errno != ENOENT) {
@@ -1731,10 +1737,12 @@ int cinder_wire_listen_unix(const char *sock_path, int backlog)
 	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 
 	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+	pthread_mutex_lock(&g_listen_umask_lock);
 	mode_t prev_umask = umask(0077);
 	int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
 	int berr = errno;
 	umask(prev_umask);
+	pthread_mutex_unlock(&g_listen_umask_lock);
 	if (brc != 0) {
 		close(fd);
 		errno = berr;
