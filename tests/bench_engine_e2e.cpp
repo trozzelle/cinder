@@ -565,8 +565,23 @@ bool build_moe_qwen35moe(const std::string &path,
 	return w.write(path);
 }
 
+std::vector<int32_t> make_cold_prompt(uint32_t prompt_len, uint32_t vocab, uint32_t salt)
+{
+	const uint32_t span = (vocab > 2u) ? (vocab - 2u) : 1u;
+	std::vector<int32_t> prompt(prompt_len);
+	for (uint32_t t = 0u; t < prompt_len; t++) {
+		const uint32_t raw = (t == 0u)
+					     ? salt
+					     : (t * 131u + salt * 17u);
+		prompt[t] = static_cast<int32_t>(raw % span) + 2;
+	}
+	return prompt;
+}
+
 int run_one_iteration(DualGpuEngine &eng,
-		      const std::vector<int32_t> &prompt_ids,
+		      uint32_t prompt_len,
+		      uint32_t vocab,
+		      uint32_t iter_salt_base,
 		      uint32_t gen_tokens,
 		      uint32_t batch_size,
 		      JsonValue &out_case_json,
@@ -575,15 +590,20 @@ int run_one_iteration(DualGpuEngine &eng,
 	if (PerfProfiler *p = eng.perf_profiler_mut())
 		p->reset();
 
-	GenerateRequest req;
-	req.prompt_ids = prompt_ids;
-	req.max_tokens = gen_tokens;
-
 	if (batch_size <= 1u) {
+		GenerateRequest req;
+		req.prompt_ids = make_cold_prompt(prompt_len, vocab, iter_salt_base);
+		req.max_tokens = gen_tokens;
 		RunStats st{};
 		int rc = eng.generate(req, st, nullptr, err);
 		if (rc != 0)
 			return rc;
+		if (st.prefix_cache_hit || st.cached_prompt_tokens > 0u) {
+			if (err)
+				*err = "unexpected prefix cache hit during cold prefill (" +
+				       std::to_string(st.cached_prompt_tokens) + " cached tokens)";
+			return -EIO;
+		}
 	} else {
 		double batch_pre_ms = 0.0;
 		double batch_dec_ms = 0.0;
@@ -594,12 +614,17 @@ int run_one_iteration(DualGpuEngine &eng,
 		uint32_t total_p = 0u, total_g = 0u, total_dec = 0u;
 		for (uint32_t b = 0u; b < batch_size; b++) {
 			BatchSubmitItem item{};
-			item.req = req;
+			item.req.prompt_ids = make_cold_prompt(prompt_len, vocab, iter_salt_base + b);
+			item.req.max_tokens = gen_tokens;
 			item.on_done = [&](int slot_rc, const RunStats &st, const std::string &serr) {
 				completed++;
 				if (slot_rc != 0 && first_rc == 0) {
 					first_rc  = slot_rc;
 					first_err = serr;
+				} else if ((st.prefix_cache_hit || st.cached_prompt_tokens > 0u) && first_rc == 0) {
+					first_rc  = -EIO;
+					first_err = "unexpected prefix cache hit during cold batched prefill (" +
+						    std::to_string(st.cached_prompt_tokens) + " cached tokens)";
 				}
 				max_pre  = std::max(max_pre, st.prefill_ms);
 				total_p += st.prompt_tokens;
@@ -643,11 +668,13 @@ int run_one_iteration(DualGpuEngine &eng,
 	out_case_json = prof->to_json();
 	return 0;
 }
+
 int run_self_test()
 {
 	ScopedTempDir td;
 	const std::string model_path = td.path + "/tiny_dense.gguf";
-	if (!build_dense_qwen3(model_path, GgmlType::F32, 2u, 32u, 2u, 2u, 16u, 64u, 32u, 64u, 42u)) {
+	constexpr uint32_t kSelfVocab = 32u;
+	if (!build_dense_qwen3(model_path, GgmlType::F32, 2u, 32u, 2u, 2u, 16u, 64u, kSelfVocab, 64u, 42u)) {
 		std::fprintf(stderr, "bench_engine_e2e --self-test: failed to write tiny GGUF\n");
 		return 1;
 	}
@@ -656,6 +683,7 @@ int run_self_test()
 	opts.model_path         = model_path;
 	opts.context_len        = 64u;
 	opts.max_tokens         = 4u;
+	opts.max_batch_size     = 2u;
 	opts.temperature        = 0.0f;
 	opts.prefix_cache_slots = 0u;
 	opts.profile            = true;
@@ -666,15 +694,16 @@ int run_self_test()
 		std::fprintf(stderr, "bench_engine_e2e --self-test: init failed: %s\n", err.c_str());
 		return 1;
 	}
-	JsonValue cj;
-	std::vector<int32_t> prompt = {2, 3, 4, 5, 6, 7};
-	if (run_one_iteration(eng, prompt, 4u, 1u, cj, &err) != 0) {
+	/* Prompt length 24 > kKvBlockSize (16) exercises CoW KV-block pinning across repeats/slots. */
+	JsonValue warmup_j, cj, cj_b2;
+	if (run_one_iteration(eng, 24u, kSelfVocab, 0u, 4u, 1u, warmup_j, &err) != 0 ||
+	    run_one_iteration(eng, 24u, kSelfVocab, 1u, 4u, 1u, cj, &err) != 0 ||
+	    run_one_iteration(eng, 24u, kSelfVocab, 2u, 4u, 2u, cj_b2, &err) != 0) {
 		std::fprintf(stderr, "bench_engine_e2e --self-test: run failed: %s\n", err.c_str());
 		eng.shutdown();
 		return 1;
 	}
 	eng.shutdown();
-
 	cj["name"] = "selftest_dense_cpu_b1";
 	JsonValue suite = JsonValue::make_object();
 	suite["schema_version"] = static_cast<int64_t>(1);
@@ -1014,13 +1043,12 @@ int main(int argc, char **argv)
 							return 1;
 						}
 
-						std::vector<int32_t> prompt(prompt_len);
-						for (uint32_t t = 0; t < prompt_len; t++)
-							prompt[t] = static_cast<int32_t>((t * 131u) % 30000u) + 2;
+						constexpr uint32_t kBenchVocab = 32768u;
+						const uint32_t salt_stride = std::max<uint32_t>(1u, B);
 
-						/* 1 warmup iteration */
+						/* 1 warmup iteration (distinct prompt salt so measured runs stay cold) */
 						JsonValue warmup_j;
-						rc = run_one_iteration(eng, prompt, 8u, B, warmup_j, &err);
+						rc = run_one_iteration(eng, prompt_len, kBenchVocab, 0u, 8u, B, warmup_j, &err);
 						if (rc != 0) {
 							std::fprintf(stderr, "[FAIL] %s: warmup failed (%d): %s\n",
 								     cname.c_str(), rc, err.c_str());
@@ -1034,7 +1062,9 @@ int main(int argc, char **argv)
 						std::vector<std::string> run_traces;
 						for (uint32_t r = 0; r < n_measured; r++) {
 							JsonValue rj;
-							rc = run_one_iteration(eng, prompt, gen_tokens, B, rj, &err);
+							rc = run_one_iteration(eng, prompt_len, kBenchVocab,
+									       (r + 1u) * salt_stride,
+									       gen_tokens, B, rj, &err);
 							if (rc != 0) {
 								std::fprintf(stderr, "[FAIL] %s: run %u failed (%d): %s\n",
 									     cname.c_str(), r, rc, err.c_str());
