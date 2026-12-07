@@ -1704,3 +1704,7 @@ build/test_cinder_gpu_cli: tests/test_cinder_gpu_cli.cpp $(CLI_OBJ_DIR)/cinder_p
 
 clean:
 	rm -rf build
+
+# Optional NVIDIA CUDA daemon/runtime and kernel build rules
+-include mk/cinder_cuda.mk
+-include mk/engine_cubin.mk
