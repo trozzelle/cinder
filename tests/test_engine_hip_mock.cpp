@@ -6414,22 +6414,42 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 	/* 2. Every kernel symbol is required: a missing one (any of the 223 quant symbols, including the
 	 *    *_wmma / grouped ones, the 34 SiTU ones and the 30 EXL3 ones, or the three MoE grouping kernels) fails creation with the module unloaded */
 	reset_state();
+	void *wmma_mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(wmma_mock != nullptr);
+	auto wmma_fn_name = reinterpret_cast<const char *(*)(int)>(dlsym(wmma_mock, "mock_hip_function_name"));
+	CHECK(wmma_fn_name != nullptr);
 	int n_symbols = 0;
+	std::vector<int> opt_sample_slots;
 	{
 		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
 		CHECK(hip != nullptr);
+		CHECK(hip->supports_gpu_sample());
 		n_symbols = get_state()->get_fn_calls;
+		for (int i = 0; i < n_symbols; i++) {
+			const std::string nm = wmma_fn_name(i);
+			if (nm == "gpu_sample_pass1" || nm == "gpu_sample_pass2")
+				opt_sample_slots.push_back(i);
+		}
 	}
+	CHECK(opt_sample_slots.size() == 2u);
 	CHECK(n_symbols > static_cast<int>(kSymTotal) + 3);
 	for (int k = 0; k < n_symbols; k++) {
 		reset_state();
 		get_state()->fail_get_fn_index = k;
-		CHECK(create_hip_backend(mock_lib_path, hsaco_path) == nullptr);
-		CHECK(get_state()->module_load_count == 1);
-		CHECK(get_state()->module_unload_count == 1);
+		const bool is_opt = std::find(opt_sample_slots.begin(), opt_sample_slots.end(), k) !=
+				    opt_sample_slots.end();
+		auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+		if (is_opt) {
+			CHECK(hip != nullptr);
+			CHECK(!hip->supports_gpu_sample());
+			hip.reset();
+		} else {
+			CHECK(hip == nullptr);
+			CHECK(get_state()->module_load_count == 1);
+			CHECK(get_state()->module_unload_count == 1);
+		}
 		CHECK(get_state()->active_allocs == 0);
 	}
-
 	/* 3. Dense prefill (Qwen3, F16 weights): n_tokens < 8 stays on the scalar kernels, n_tokens >= 8 takes the
 	 *    matrix-core kernels, and an explicit Scalar selection pins the scalar kernels again */
 	TempFile q3_tf;
@@ -8537,6 +8557,469 @@ void test_hip_graph_per_backend_option(const std::string &mock_lib_path,
 	CHECK_EQ(s->live_graphs, 0);
 	CHECK_EQ(s->graph_bad_destroys, 0);
 	CHECK_EQ(s->active_allocs, 0);
+}
+
+/*
+ * Ring 1: On-device GPU sampling (final_norm_and_sample) and full-step HIP Graph capture/replay
+ * (run_decode_step_batched) for B=1 and B=4 across dense, hybrid, and MoE models, plus eager
+ * fallbacks (--no-hip-graph, --profile-ops, and MoE B >= kMoeGroupMinTokens).
+ */
+void test_hip_ring1_gpu_sample_and_full_graph(const std::string &mock_lib_path,
+					      const std::string &hsaco_path,
+					      mock_hip_state *(*get_state)(),
+					      void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	CHECK(register_graph_signatures(mock));
+	auto set_signature =
+		reinterpret_cast<int (*)(const char *, const char *)>(dlsym(mock, "mock_hip_set_signature"));
+	CHECK(set_signature != nullptr);
+	CHECK(set_signature("gpu_sample_pass1", "ppppppuu") == 0);
+	CHECK(set_signature("gpu_sample_pass2", "ppppppuu") == 0);
+
+	mock_hip_state *s = get_state();
+	ScopedGraphEnv on(nullptr);
+
+	/* 1. final_norm_and_sample: d2h_bytes == 4 * out_tokens (vs 4 * V * out_tokens) and -ENOTSUP guards. */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open());
+		reset_state();
+		PerfProfiler prof(false);
+		auto hip = fx.backend(64u, 4u);
+		CHECK(hip != nullptr);
+		CHECK(hip->supports_gpu_sample());
+		hip->set_perf_profiler(&prof);
+
+		const int32_t prompt[4] = {1, 2, 3, 4};
+		CHECK_EQ(hip->embed_tokens(prompt, 4u), 0);
+		CHECK_EQ(hip->run_layer_range_slot(0u, fx.cfg.n_layers, 0u, 0u, 4u), 0);
+
+		/* Unsupported stochastic top_k == 0 returns -ENOTSUP without launching sampling. */
+		const GpuSampleSpec bad_spec{0.8f, 0u, 0.95f, 0.5f};
+		int32_t bad_tok = -1;
+		CHECK_EQ(hip->final_norm_and_sample(4u, true, &bad_spec, &bad_tok), -ENOTSUP);
+		const GpuSampleSpec bad_topk65{0.8f, kGpuSampleMaxTopK + 1u, 1.0f, 0.5f};
+		CHECK_EQ(hip->final_norm_and_sample(4u, true, &bad_topk65, &bad_tok), -ENOTSUP);
+		const GpuSampleSpec bad_temp{1e-5f, 4u, 1.0f, 0.5f};
+		CHECK_EQ(hip->final_norm_and_sample(4u, true, &bad_temp, &bad_tok), -ENOTSUP);
+
+		/* Greedy single output row (last_token_only == true): d2h_bytes == 4. */
+		s->launch_log_count = 0;
+		const GpuSampleSpec greedy_spec{0.0f, 0u, 1.0f, 0.0f};
+		int32_t out_tok = -1;
+		CHECK_EQ(hip->final_norm_and_sample(4u, true, &greedy_spec, &out_tok), 0);
+		const int syncs_after_sample = s->event_sync_count;
+		CHECK_EQ(hip->sync(), 0);
+		CHECK_EQ(s->event_sync_count, syncs_after_sample);
+		{
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "gpu_sample_pass1"), 1);
+			CHECK_EQ(count_kernel(launches, "gpu_sample_pass2"), 1);
+			for (const auto &n : launches) {
+				if (n.name == "gpu_sample_pass1") {
+					CHECK_EQ(n.g[0], 64u);
+					CHECK_EQ(n.g[1], 1u);
+					CHECK_EQ(n.b[0], 256u);
+					CHECK_EQ(n.a[6], fx.cfg.vocab_size);
+					CHECK_EQ(n.a[7], 1u);
+				} else if (n.name == "gpu_sample_pass2") {
+					CHECK_EQ(n.g[0], 1u);
+					CHECK_EQ(n.g[1], 1u);
+					CHECK_EQ(n.b[0], 64u);
+					CHECK_EQ(n.a[6], fx.cfg.vocab_size);
+					CHECK_EQ(n.a[7], 1u);
+				}
+			}
+		}
+		{
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), 4);
+		}
+
+		/* Stochastic batched output rows (last_token_only == false): d2h_bytes adds 4 * 4 = 16. */
+		prof.reset();
+		s->launch_log_count = 0;
+		const GpuSampleSpec stoch_specs[4] = {
+			{0.8f, 8u, 0.9f, 0.1f},
+			{1.0f, 16u, 1.0f, 0.4f},
+			{0.0f, 0u, 1.0f, 0.0f},
+			{0.5f, 64u, 0.95f, 0.75f},
+		};
+		int32_t out_toks[4] = {-1, -1, -1, -1};
+		CHECK_EQ(hip->final_norm_and_sample(4u, false, stoch_specs, out_toks), 0);
+		{
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "gpu_sample_pass1"), 1);
+			CHECK_EQ(count_kernel(launches, "gpu_sample_pass2"), 1);
+			for (const auto &n : launches) {
+				if (n.name == "gpu_sample_pass1" || n.name == "gpu_sample_pass2")
+					CHECK_EQ(n.a[7], 4u);
+			}
+		}
+		{
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), 16);
+		}
+
+		/* Contrast against final_norm_and_lm_head: d2h_bytes == 4 * V * out_tokens. */
+		prof.reset();
+		std::vector<float> logits(static_cast<size_t>(4u) * fx.cfg.vocab_size, 0.0f);
+		CHECK_EQ(hip->final_norm_and_lm_head(4u, false, logits.data()), 0);
+		{
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), static_cast<int64_t>(4u * fx.cfg.vocab_size * 4u));
+		}
+		hip.reset();
+	}
+	CHECK_EQ(s->active_allocs, 0);
+
+	/* 2. Dense run_decode_step_batched: B=1 and B=4 full-step HIP Graph capture & replay + logits vs sample. */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open());
+
+		/* 2a. B=1 full-step sample graph */
+		reset_state();
+		{
+			PerfProfiler prof(false);
+			auto hip = fx.backend(64u, 4u);
+			CHECK(hip != nullptr);
+			hip->set_perf_profiler(&prof);
+
+			const GpuSampleSpec spec{0.8f, 8u, 0.9f, 0.25f};
+			for (uint32_t pos = 0u; pos < 4u; pos++) {
+				const int32_t   tok  = static_cast<int32_t>((pos + 1u) % fx.cfg.vocab_size);
+				const BatchItem item = {0u, pos};
+				int32_t out_tok      = -1;
+				if (pos == 1u) {
+					s->launch_log_count = 0;
+					s->event_sync_count = 0;
+				}
+				CHECK_EQ(hip->run_decode_step_batched(&tok, &item, 1u, &spec, &out_tok, nullptr), 0);
+				if (pos == 1u) {
+					/* Replayed step enqueues 0 host kernels and performs 1 end-of-step sync. */
+					CHECK_EQ(host_launches(s).size(), 0u);
+					CHECK_EQ(s->event_sync_count, 1);
+				}
+			}
+			CHECK_EQ(s->illegal_capture_ops, 0);
+			CHECK_EQ(s->event_record_inside_capture_count, 0);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "embed_lookup"), 1);
+			CHECK_EQ(count_kernel(nodes, "rope_apply_ind"), 4);
+			CHECK_EQ(count_kernel(nodes, "kv_cache_write_paged_ind"), 2);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_ind"), 2);
+			CHECK_EQ(count_kernel(nodes, "gpu_sample_pass1"), 1);
+			CHECK_EQ(count_kernel(nodes, "gpu_sample_pass2"), 1);
+
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 1);
+			CHECK_EQ(h->find("graph_replays")->as_int(), 3);
+			CHECK_EQ(h->find("eager_steps")->as_int(), 0);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), 16);
+
+			/* Validation guards on run_decode_step_batched. */
+			const int32_t   tok0  = 1;
+			const BatchItem item0 = {0u, 4u};
+			int32_t out_tok       = -1;
+			std::vector<float> logits(fx.cfg.vocab_size, 0.0f);
+			CHECK_EQ(hip->run_decode_step_batched(&tok0, &item0, 1u, &spec, &out_tok, logits.data()), -EINVAL);
+			CHECK_EQ(hip->run_decode_step_batched(&tok0, &item0, 1u, nullptr, nullptr, nullptr), -EINVAL);
+			const GpuSampleSpec bad_spec{0.8f, 0u, 1.0f, 0.5f};
+			CHECK_EQ(hip->run_decode_step_batched(&tok0, &item0, 1u, &bad_spec, &out_tok, nullptr), -ENOTSUP);
+
+			/* FullStepLogits captures its own graph (distinct step_kind). */
+			prof.reset();
+			CHECK_EQ(hip->run_decode_step_batched(&tok0, &item0, 1u, nullptr, nullptr, logits.data()), 0);
+			const BatchItem item1 = {0u, 5u};
+			CHECK_EQ(hip->run_decode_step_batched(&tok0, &item1, 1u, nullptr, nullptr, logits.data()), 0);
+			const JsonValue jl = prof.to_json();
+			const JsonValue *hl = jl.find("hip");
+			CHECK(hl != nullptr);
+			CHECK_EQ(hl->find("graph_captures")->as_int(), 1);
+			CHECK_EQ(hl->find("graph_replays")->as_int(), 1);
+			CHECK_EQ(hl->find("d2h_bytes")->as_int(), static_cast<int64_t>(2u * 4u * fx.cfg.vocab_size));
+		}
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* 2b. B=4 full-step sample graph on dense model */
+		reset_state();
+		{
+			PerfProfiler prof(false);
+			auto hip = fx.backend(64u, 4u);
+			CHECK(hip != nullptr);
+			hip->set_perf_profiler(&prof);
+
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.7f, 4u, 0.9f, 0.1f},
+				{1.0f, 16u, 0.95f, 0.5f},
+				{0.5f, 32u, 1.0f, 0.9f},
+			};
+			for (uint32_t pos = 0u; pos < 4u; pos++) {
+				const int32_t toks[4] = {1, 2, 3, 4};
+				const BatchItem items[4] = {{0u, pos}, {1u, pos}, {2u, pos}, {3u, pos}};
+				int32_t out_toks[4] = {-1, -1, -1, -1};
+				if (pos == 1u) {
+					s->launch_log_count = 0;
+					s->event_sync_count = 0;
+				}
+				CHECK_EQ(hip->run_decode_step_batched(toks, items, 4u, specs, out_toks, nullptr), 0);
+				if (pos == 1u) {
+					CHECK_EQ(host_launches(s).size(), 0u);
+					CHECK_EQ(s->event_sync_count, 1);
+				}
+			}
+			CHECK_EQ(s->illegal_capture_ops, 0);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "embed_lookup"), 1);
+			CHECK_EQ(count_kernel(nodes, "rope_apply_batched"), 4);
+			CHECK_EQ(count_kernel(nodes, "kv_cache_write_paged"), 2);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged"), 2);
+			CHECK_EQ(count_kernel(nodes, "gpu_sample_pass1"), 1);
+			CHECK_EQ(count_kernel(nodes, "gpu_sample_pass2"), 1);
+
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 1);
+			CHECK_EQ(h->find("graph_replays")->as_int(), 3);
+			CHECK_EQ(h->find("eager_steps")->as_int(), 0);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), 4 * 16);
+		}
+		CHECK_EQ(s->live_graph_execs, 0);
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 3. Hybrid Qwen3.5 (LinearAttention + FullAttention): B=1 and B=4 full-step graph capture & replay. */
+	{
+		TempFile q35_tf;
+		write_minimal_qwen35_gguf(q35_tf, 64u, 64u, 32u);
+		GgufFile    q35_gguf;
+		ModelConfig q35_cfg;
+		CHECK(q35_gguf.open(q35_tf.path) == 0);
+		CHECK(q35_gguf.parse_model_config(q35_cfg) == 0);
+
+		for (uint32_t B : {1u, 4u}) {
+			reset_state();
+			PerfProfiler prof(false);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(q35_gguf, q35_cfg, 0u, q35_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 4u, 256u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+			hip->set_perf_profiler(&prof);
+
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.8f, 8u, 0.9f, 0.2f},
+				{0.8f, 8u, 0.9f, 0.4f},
+				{0.8f, 8u, 0.9f, 0.6f},
+			};
+			for (uint32_t pos = 0u; pos < 3u; pos++) {
+				const int32_t toks[4] = {1, 2, 3, 4};
+				const BatchItem items[4] = {{0u, pos}, {1u, pos}, {2u, pos}, {3u, pos}};
+				int32_t out_toks[4] = {-1, -1, -1, -1};
+				CHECK_EQ(hip->run_decode_step_batched(toks, items, B, specs, out_toks, nullptr), 0);
+			}
+			CHECK_EQ(s->illegal_capture_ops, 0);
+			const auto nodes = graph_nodes(s);
+			if (B == 1u) {
+				CHECK_EQ(count_kernel(nodes, "deltanet_conv1d_silu"), 1);
+				CHECK_EQ(count_kernel(nodes, "deltanet_recurrence_norm"), 1);
+				CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_ind"), 1);
+			} else {
+				CHECK_EQ(count_kernel(nodes, "deltanet_conv1d_silu_batched"), 1);
+				CHECK_EQ(count_kernel(nodes, "deltanet_recurrence_norm_batched"), 1);
+				CHECK_EQ(count_kernel(nodes, "gqa_attention_paged"), 1);
+			}
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 1);
+			CHECK_EQ(h->find("graph_replays")->as_int(), 2);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), static_cast<int64_t>(3u * 4u * B));
+			hip.reset();
+			CHECK_EQ(s->active_allocs, 0);
+		}
+	}
+
+	/* 4. MoE Qwen3.5-MoE: B=1 and B=4 (< kMoeGroupMinTokens) capture & replay; B=8 falls back to eager. */
+	{
+		TempFile moe_tf;
+		write_minimal_qwen35moe_gguf(moe_tf);
+		GgufFile    moe_gguf;
+		ModelConfig moe_cfg;
+		CHECK(moe_gguf.open(moe_tf.path) == 0);
+		CHECK(moe_gguf.parse_model_config(moe_cfg) == 0);
+
+		for (uint32_t B : {1u, 4u}) {
+			reset_state();
+			PerfProfiler prof(false);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 4u, 256u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+			hip->set_perf_profiler(&prof);
+
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.8f, 4u, 0.9f, 0.2f},
+				{0.8f, 4u, 0.9f, 0.4f},
+				{0.8f, 4u, 0.9f, 0.6f},
+			};
+			for (uint32_t pos = 0u; pos < 3u; pos++) {
+				const int32_t toks[4] = {1, 2, 3, 4};
+				const BatchItem items[4] = {{0u, pos}, {1u, pos}, {2u, pos}, {3u, pos}};
+				int32_t out_toks[4] = {-1, -1, -1, -1};
+				CHECK_EQ(hip->run_decode_step_batched(toks, items, B, specs, out_toks, nullptr), 0);
+			}
+			CHECK_EQ(s->illegal_capture_ops, 0);
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 1);
+			CHECK_EQ(h->find("graph_replays")->as_int(), 2);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), static_cast<int64_t>(3u * 4u * B));
+			hip.reset();
+			CHECK_EQ(s->active_allocs, 0);
+		}
+
+		/* MoE B=8 >= kMoeGroupMinTokens: ineligible for graph capture, runs eagerly cleanly. */
+		reset_state();
+		{
+			PerfProfiler prof(false);
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK_EQ(hip->load_model(moe_gguf, moe_cfg, 0u, moe_cfg.n_layers, true, true), 0);
+			CHECK_EQ(hip->alloc_state_paged(
+					 KvPoolConfig{64u, 8u, 512u, KvCacheType::F16, KvCacheType::F16}),
+				 0);
+			hip->set_perf_profiler(&prof);
+
+			std::vector<GpuSampleSpec> specs(8u, GpuSampleSpec{0.0f, 0u, 1.0f, 0.0f});
+			std::vector<int32_t>       toks(8u, 2);
+			std::vector<BatchItem>     items(8u);
+			for (uint32_t i = 0u; i < 8u; i++)
+				items[i] = BatchItem{i, 0u};
+			std::vector<int32_t> out_toks(8u, -1);
+			CHECK_EQ(hip->run_decode_step_batched(toks.data(), items.data(), 8u,
+							      specs.data(), out_toks.data(), nullptr),
+				 0);
+			CHECK_EQ(s->captures, 0);
+			CHECK_EQ(s->graph_launches, 0);
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 0);
+			CHECK_EQ(h->find("eager_steps")->as_int(), 1);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), 32);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* 5. Graceful eager fallback under --no-hip-graph (set_hip_graph_enabled(false)) and --profile-ops. */
+	{
+		GraphDecodeFixture fx;
+		fx.lib   = mock_lib_path;
+		fx.hsaco = hsaco_path;
+		CHECK(fx.open());
+
+		/* 5a. --no-hip-graph */
+		reset_state();
+		{
+			PerfProfiler prof(false);
+			auto hip = fx.backend(64u, 4u);
+			CHECK(hip != nullptr);
+			hip->set_hip_graph_enabled(false);
+			hip->set_perf_profiler(&prof);
+
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.8f, 8u, 0.9f, 0.2f},
+				{0.8f, 8u, 0.9f, 0.4f},
+				{0.8f, 8u, 0.9f, 0.6f},
+			};
+			const int32_t toks[4] = {1, 2, 3, 4};
+			const BatchItem items1[1] = {{0u, 0u}};
+			const BatchItem items4[4] = {{0u, 1u}, {1u, 0u}, {2u, 0u}, {3u, 0u}};
+			int32_t out_toks[4] = {-1, -1, -1, -1};
+			CHECK_EQ(hip->run_decode_step_batched(toks, items1, 1u, specs, out_toks, nullptr), 0);
+			CHECK_EQ(hip->run_decode_step_batched(toks, items4, 4u, specs, out_toks, nullptr), 0);
+			CHECK_EQ(s->capture_begin_calls, 0);
+			CHECK_EQ(s->captures, 0);
+			CHECK_EQ(s->graph_launches, 0);
+
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 0);
+			CHECK_EQ(h->find("graph_replays")->as_int(), 0);
+			CHECK_EQ(h->find("eager_steps")->as_int(), 2);
+			CHECK_EQ(h->find("d2h_bytes")->as_int(), 4 + 16);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+
+		/* 5b. --profile-ops */
+		reset_state();
+		{
+			PerfProfiler prof(true);
+			auto hip = fx.backend(64u, 4u);
+			CHECK(hip != nullptr);
+			hip->set_perf_profiler(&prof);
+
+			const GpuSampleSpec specs[4] = {
+				{0.0f, 0u, 1.0f, 0.0f},
+				{0.8f, 8u, 0.9f, 0.2f},
+				{0.8f, 8u, 0.9f, 0.4f},
+				{0.8f, 8u, 0.9f, 0.6f},
+			};
+			const int32_t toks[4] = {1, 2, 3, 4};
+			const BatchItem items1[1] = {{0u, 0u}};
+			const BatchItem items4[4] = {{0u, 1u}, {1u, 0u}, {2u, 0u}, {3u, 0u}};
+			int32_t out_toks[4] = {-1, -1, -1, -1};
+			CHECK_EQ(hip->run_decode_step_batched(toks, items1, 1u, specs, out_toks, nullptr), 0);
+			CHECK_EQ(hip->run_decode_step_batched(toks, items4, 4u, specs, out_toks, nullptr), 0);
+			CHECK_EQ(s->capture_begin_calls, 0);
+			CHECK_EQ(s->captures, 0);
+			CHECK_EQ(s->graph_launches, 0);
+
+			const JsonValue j = prof.to_json();
+			const JsonValue *h = j.find("hip");
+			CHECK(h != nullptr);
+			CHECK_EQ(h->find("graph_captures")->as_int(), 0);
+			CHECK_EQ(h->find("graph_replays")->as_int(), 0);
+			CHECK_EQ(h->find("eager_steps")->as_int(), 2);
+			CHECK(h->find("gpu_active_ms")->as_double() > 0.0);
+			CHECK(json_number(j, "op_buckets_decode", "attn_qkv_proj_ms") > 0.0);
+			CHECK(json_number(j, "op_buckets_decode", "attn_core_ms") > 0.0);
+			CHECK(json_number(j, "op_buckets_decode", "attn_out_proj_ms") > 0.0);
+			CHECK(json_number(j, "op_buckets_decode", "ffn_mlp_or_experts_ms") > 0.0);
+			CHECK(json_number(j, "op_buckets_decode", "layer_glue_ms") > 0.0);
+			hip.reset();
+		}
+		CHECK_EQ(s->active_allocs, 0);
+	}
 }
 
 /* -------------------------------------------------------------------------- */
@@ -11544,6 +12027,7 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_graph_eager_fallback(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_disabled_and_ineligible(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_graph_per_backend_option(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_ring1_gpu_sample_and_full_graph(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 16. Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) registry, multi-plane accounting, GEMV/WMMA & MoE */
 	test_hip_fp4_registry();
