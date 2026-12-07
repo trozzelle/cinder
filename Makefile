@@ -1676,8 +1676,19 @@ build/test_engine_scope_hip_mock: tests/test_engine_scope_hip_mock.cpp tests/moc
 $(CINDER_VERSION_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@if ! printf '%s\n' '$(CINDER_VERSION)' | cmp -s - $@ 2>/dev/null; then \
+		max_m=0; \
+		for f in $@ $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o build/cinder build/test_cinder_cli $(ASAN_DIR)/test_cinder_cli; do \
+			if [ -e "$$f" ]; then \
+				m=$$(/usr/bin/stat -f %m "$$f" 2>/dev/null || echo 0); \
+				[ "$$m" -gt "$$max_m" ] && max_m=$$m; \
+			fi; \
+		done; \
+		n=0; \
+		while [ "$$n" -lt 15 ] && [ "$$(date +%s)" -le "$$max_m" ]; do \
+			sleep 0.1; \
+			n=$$((n + 1)); \
+		done; \
 		printf '%s\n' '$(CINDER_VERSION)' > $@; \
-		rm -f $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o; \
 	fi
 $(CLI_OBJ_DIR)/cinder_paths.o: src/cli/cinder_paths.cpp $(CINDER_VERSION_STAMP)
 	@mkdir -p $(CLI_OBJ_DIR)
