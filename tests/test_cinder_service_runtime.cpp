@@ -154,6 +154,21 @@ void test_plist_renderers()
 			::unsetenv("CINDER_TINYGPU_APP");
 	}
 
+	/* CINDER_FIRMWARE_DIR is forwarded to the daemon so it uses the same external firmware directory. */
+	{
+		const char *old_fw = std::getenv("CINDER_FIRMWARE_DIR");
+		const std::string saved_fw = old_fw ? old_fw : "";
+		::unsetenv("CINDER_FIRMWARE_DIR");
+		assert(render_cinderd_plist(paths, cfg, logs_dir).find("CINDER_FIRMWARE_DIR") == std::string::npos);
+		::setenv("CINDER_FIRMWARE_DIR", "/opt/cinder/share/cinder/firmware/amdgpu", 1);
+		const std::string pf = render_cinderd_plist(paths, cfg, logs_dir);
+		assert(pf.find("<key>CINDER_FIRMWARE_DIR</key>") != std::string::npos);
+		assert(pf.find("<string>/opt/cinder/share/cinder/firmware/amdgpu</string>") != std::string::npos);
+		if (old_fw)
+			::setenv("CINDER_FIRMWARE_DIR", saved_fw.c_str(), 1);
+		else
+			::unsetenv("CINDER_FIRMWARE_DIR");
+	}
 	/* 2. com.cinder.serve */
 	const std::string p_serve = render_cinder_serve_plist(paths, cfg, logs_dir);
 	assert(p_serve.find("<string>com.cinder.serve</string>") != std::string::npos);

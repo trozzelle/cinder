@@ -701,7 +701,7 @@ std::string render_cinderd_plist(const InstallPaths &raw_paths,
 	}
 	if (cfg.no_overdrive)
 		spec.program_args.push_back("--no-overdrive");
-	for (const char *name : {"CINDER_TINYGPU_APP", "CINDER_POWER_CONFIG", "XDG_CONFIG_HOME"}) {
+	for (const char *name : {"CINDER_TINYGPU_APP", "CINDER_FIRMWARE_DIR", "CINDER_POWER_CONFIG", "XDG_CONFIG_HOME"}) {
 		if (const char *val = std::getenv(name); val && val[0] != '\0')
 			spec.env_vars.emplace_back(name, val);
 	}

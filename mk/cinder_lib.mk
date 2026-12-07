@@ -1,3 +1,4 @@
+EMBED_FIRMWARE := 0
 include Makefile
 
 MACOS_MIN_VERSION ?= 15.0

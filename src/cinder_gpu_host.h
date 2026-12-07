@@ -8,7 +8,7 @@
  * Encapsulates:
  *   - BAR0-trapping SIGSEGV/SIGBUS/SIGABRT crash handler install/restore
  *   - 9-step bring-up ordering (TinyGPU bridge -> rt_device -> IH-ring poller
- *     -> display=0 & TB5 PP_PCIE_DPM_MASK clear -> klog sink -> embedded FW
+ *     -> display=0 & TB5 PP_PCIE_DPM_MASK clear -> klog sink -> external FW
  *     -> linuxu_driver_bootstrap -> rt_pci_probe_result)
  *   - Linux klog draining
  *   - Exact reverse 5-step teardown on both error paths and normal shutdown
@@ -34,6 +34,7 @@ struct cinder_gpu_host;
 struct cinder_gpu_host_config {
 	struct cinder_bridge_config bridge;
 	const char  *tag;                    /* stderr log prefix (default "cinder") */
+	const char  *firmware_dir;           /* optional amdgpu firmware dir override (NULL => env/default) */
 	bool         allow_pcie_dpm;         /* false => clear PP_PCIE_DPM_MASK (TB5 invariant) */
 	bool         enable_overdrive;       /* true => set PP_OVERDRIVE_MASK (power/fan tuning) */
 	bool         override_pp_mask;       /* true => set amdgpu_pp_feature_mask = pp_feature_mask */

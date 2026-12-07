@@ -1199,6 +1199,7 @@ static void usage(const char *argv0)
 		"  --max-slabs M        maximum DART slabs\n"
 		"  --slab-mib S         slab size in MiB\n"
 		"  --irq-poll-us U      IRQ poll interval in microseconds\n"
+		"  --firmware-dir PATH  external amdgpu firmware directory (default: $CINDER_FIRMWARE_DIR or prefix)\n"
 		"  --power-limit W      boot-time power cap override, 1..2000 W (not persisted)\n"
 		"  --power-config PATH  power.json path (default: $CINDER_POWER_CONFIG, XDG/HOME config)\n"
 		"  --no-power-config    do not load or save power.json\n"
@@ -1244,6 +1245,8 @@ int main(int argc, char **argv)
 			hcfg.bridge.slab_size_bytes = (size_t)strtoull(argv[++i], NULL, 0) << 20;
 		} else if (strcmp(argv[i], "--irq-poll-us") == 0 && i + 1 < argc) {
 			hcfg.bridge.irq_poll_us = (unsigned int)strtoul(argv[++i], NULL, 0);
+		} else if (strcmp(argv[i], "--firmware-dir") == 0 && i + 1 < argc) {
+			hcfg.firmware_dir = argv[++i];
 		} else if (strcmp(argv[i], "--power-limit") == 0 && i + 1 < argc) {
 			const char *a = argv[++i];
 			char *end = NULL;
