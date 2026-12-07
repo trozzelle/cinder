@@ -73,14 +73,23 @@ bash "$ROOT/scripts/fetch-mac-linuxgpu.sh"
 step "Mesa 26.2.4 sparse checkout + Apple Silicon patches"
 bash "$MLG/scripts/bootstrap.sh" --mesa-only
 
+MAKO_VERSION="1.4.3"
+MARKUPSAFE_VERSION="3.0.4"
+PYYAML_VERSION="6.0.4"
+PACKAGING_VERSION="26.4"
+
 step "Python generators environment (mako, PyYAML, packaging)"
 python=python3
 if ! python3 -c 'import mako, yaml, packaging' 2>/dev/null; then
   if [[ ! -x "$OUT/venv/bin/python" ]] || ! "$OUT/venv/bin/python" -c 'import mako, yaml, packaging' 2>/dev/null; then
-    echo "    creating $OUT/venv with mako, PyYAML and packaging"
+    echo "    creating $OUT/venv with Mako==$MAKO_VERSION, MarkupSafe==$MARKUPSAFE_VERSION, PyYAML==$PYYAML_VERSION, packaging==$PACKAGING_VERSION"
     mkdir -p "$OUT"
     python3 -m venv "$OUT/venv"
-    "$OUT/venv/bin/pip" install --quiet mako pyyaml packaging
+    "$OUT/venv/bin/pip" install --quiet --no-deps \
+      "Mako==$MAKO_VERSION" \
+      "MarkupSafe==$MARKUPSAFE_VERSION" \
+      "PyYAML==$PYYAML_VERSION" \
+      "packaging==$PACKAGING_VERSION"
   fi
   python="$OUT/venv/bin/python"
   export PATH="$OUT/venv/bin:$PATH"
