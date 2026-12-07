@@ -63,7 +63,7 @@ ln -sf ~/.local/cinder/bin/cinder ~/.local/bin/cinder
 
 </details>
 
-> Installing via `install.sh` (`curl`) or Homebrew avoids macOS browser quarantine; if you download an ad-hoc signed release tarball through a browser, clear quarantine with `xattr -dr com.apple.quarantine ~/.local/cinder`. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, install unmodified Apple-signed `TinyGPU.app` with `cinder runtime install tinygpu` and verify with `cinder doctor`.
+> Official release binaries are Developer ID signed (Hardened Runtime) and Apple notarized. Metal-only inference works immediately. For Thunderbolt 5 AMD R9700 eGPU modes, install unmodified Apple-signed `TinyGPU.app` with `cinder runtime install tinygpu` and verify with `cinder doctor`.
 
 ### Chat or serve
 
