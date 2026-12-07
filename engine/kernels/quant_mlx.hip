@@ -50,11 +50,6 @@ __device__ __forceinline__ void read_mlx_sb(const uint8_t *s_row,
 	}
 }
 
-__device__ __forceinline__ float mlx_u8_to_f32(uint32_t q)
-{
-	return static_cast<float>(q);
-}
-
 __device__ __forceinline__ float mlx_sum_x8(const float4 &x0, const float4 &x1)
 {
 	return (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
@@ -70,14 +65,14 @@ __device__ __forceinline__ void mlx_q4_u32_acc_q(uint32_t      w,
 						 const float4 &x1,
 						 float        &acc_q)
 {
-	acc_q = fmaf(x0.x, mlx_u8_to_f32( w         & 0xFu), acc_q);
-	acc_q = fmaf(x0.y, mlx_u8_to_f32((w >>  4u) & 0xFu), acc_q);
-	acc_q = fmaf(x0.z, mlx_u8_to_f32((w >>  8u) & 0xFu), acc_q);
-	acc_q = fmaf(x0.w, mlx_u8_to_f32((w >> 12u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.x, mlx_u8_to_f32((w >> 16u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.y, mlx_u8_to_f32((w >> 20u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.z, mlx_u8_to_f32((w >> 24u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.w, mlx_u8_to_f32((w >> 28u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.x, static_cast<float>( w         & 0xFu), acc_q);
+	acc_q = fmaf(x0.y, static_cast<float>((w >>  4u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.z, static_cast<float>((w >>  8u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.w, static_cast<float>((w >> 12u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.x, static_cast<float>((w >> 16u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.y, static_cast<float>((w >> 20u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.z, static_cast<float>((w >> 24u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.w, static_cast<float>((w >> 28u) & 0xFu), acc_q);
 }
 
 __device__ __forceinline__ void mlx_q4_u32_acc(uint32_t      w,
@@ -94,10 +89,10 @@ __device__ __forceinline__ void mlx_q8_u32_acc_q(uint32_t      w,
 						 const float4 &x0,
 						 float        &acc_q)
 {
-	acc_q = fmaf(x0.x, mlx_u8_to_f32( w         & 0xFFu), acc_q);
-	acc_q = fmaf(x0.y, mlx_u8_to_f32((w >>  8u) & 0xFFu), acc_q);
-	acc_q = fmaf(x0.z, mlx_u8_to_f32((w >> 16u) & 0xFFu), acc_q);
-	acc_q = fmaf(x0.w, mlx_u8_to_f32((w >> 24u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.x, static_cast<float>( w         & 0xFFu), acc_q);
+	acc_q = fmaf(x0.y, static_cast<float>((w >>  8u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.z, static_cast<float>((w >> 16u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.w, static_cast<float>((w >> 24u) & 0xFFu), acc_q);
 }
 
 __device__ __forceinline__ void mlx_q8_u32_acc(uint32_t      w,
@@ -379,8 +374,8 @@ __device__ __forceinline__ void dot_mlx_3plane_q4_pair_wave32_mode(const float  
 			const uint32_t i  = e * 32u + lane;
 			const uint32_t sh = (i & 7u) * 4u;
 			const float    xv = xb[i];
-			gq    = fmaf(xv, mlx_u8_to_f32((gwg[i >> 3] >> sh) & 0xFu), gq);
-			uq    = fmaf(xv, mlx_u8_to_f32((uwg[i >> 3] >> sh) & 0xFu), uq);
+			gq    = fmaf(xv, static_cast<float>((gwg[i >> 3] >> sh) & 0xFu), gq);
+			uq    = fmaf(xv, static_cast<float>((uwg[i >> 3] >> sh) & 0xFu), uq);
 			acc_x += xv;
 		}
 		g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));
@@ -452,8 +447,8 @@ __device__ __forceinline__ void dot_mlx_3plane_q8_pair_wave32_mode(const float  
 			const uint32_t i  = e * 32u + lane;
 			const uint32_t sh = (i & 3u) * 8u;
 			const float    xv = xb[i];
-			gq    = fmaf(xv, mlx_u8_to_f32((gwg[i >> 2] >> sh) & 0xFFu), gq);
-			uq    = fmaf(xv, mlx_u8_to_f32((uwg[i >> 2] >> sh) & 0xFFu), uq);
+			gq    = fmaf(xv, static_cast<float>((gwg[i >> 2] >> sh) & 0xFFu), gq);
+			uq    = fmaf(xv, static_cast<float>((uwg[i >> 2] >> sh) & 0xFFu), uq);
 			acc_x += xv;
 		}
 		g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));

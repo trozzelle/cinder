@@ -82,9 +82,10 @@ __device__ __forceinline__ float2 exl3_codebook_pair_f32_t(uint32_t s0, uint32_t
 	asm("lop3.b32 %0, %1, 0x8fff8fff, 0x3b603b60, 0x6a;" : "=r"(m1) : "r"(x1));
 	const uint32_t a   = __byte_perm(m0, m1, 0x5410u);
 	const uint32_t b   = __byte_perm(m0, m1, 0x7632u);
-	const __half2  h01 = __hadd2(*reinterpret_cast<const __half2 *>(&a),
-				     *reinterpret_cast<const __half2 *>(&b));
-	return __half22float2(h01);
+	__half2 ha, hb;
+	gpu_memcpy(&ha, &a, sizeof(ha));
+	gpu_memcpy(&hb, &b, sizeof(hb));
+	return __half22float2(__hadd2(ha, hb));
 }
 #endif
 

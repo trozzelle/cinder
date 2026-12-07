@@ -413,7 +413,9 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_F32>(const float   *x
 __device__ __forceinline__ void f16_u32_to_f32_pair(uint32_t w, float &f0, float &f1)
 {
 #ifdef __CUDACC__
-	const float2 p = __half22float2(*reinterpret_cast<const __half2 *>(&w));
+	__half2 h2;
+	gpu_memcpy(&h2, &w, sizeof(h2));
+	const float2 p = __half22float2(h2);
 	f0 = p.x;
 	f1 = p.y;
 #else
@@ -436,7 +438,7 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_F16>(const float   *x
 {
 	const uint16_t *wh = reinterpret_cast<const uint16_t *>(wr);
 	float sum = 0.0f;
-	if ((K & 7u) == 0u && (reinterpret_cast<uintptr_t>(wr) & 15u) == 0u) {
+	if ((K & 7u) == 0u && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wr)) & 15u) == 0u) {
 		const uint32_t K8 = K >> 3;
 		const float4  *x4 = reinterpret_cast<const float4 *>(x);
 		const uint4   *w8 = reinterpret_cast<const uint4 *>(wr);
@@ -485,7 +487,7 @@ __device__ __forceinline__ float dot_quant_row_wave32<GGML_BF16>(const float   *
 {
 	const uint16_t *wb = reinterpret_cast<const uint16_t *>(wr);
 	float sum = 0.0f;
-	if ((K & 7u) == 0u && (reinterpret_cast<uintptr_t>(wr) & 15u) == 0u) {
+	if ((K & 7u) == 0u && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wr)) & 15u) == 0u) {
 		const uint32_t K8 = K >> 3;
 		const float4  *x4 = reinterpret_cast<const float4 *>(x);
 		const uint4   *w8 = reinterpret_cast<const uint4 *>(wr);
@@ -536,7 +538,7 @@ __device__ __forceinline__ void dot_fp16_pair_wave32(const float   *x,
 						     float         &u_out)
 {
 	if ((K & 7u) == 0u &&
-	    ((reinterpret_cast<uintptr_t>(gr) | reinterpret_cast<uintptr_t>(ur)) & 15u) == 0u) {
+	    ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(gr) | reinterpret_cast<uintptr_t>(ur)) & 15u) == 0u) {
 		const uint32_t K8 = K >> 3;
 		const float4  *x4 = reinterpret_cast<const float4 *>(x);
 		const uint4   *gw = reinterpret_cast<const uint4 *>(gr);
@@ -1463,7 +1465,7 @@ __device__ __forceinline__ void matmul_fp16_narrow_impl(const float   *X,
 	const uint8_t *wraw = W + static_cast<uint64_t>(r) * static_cast<uint64_t>(row_bytes);
 
 	float sum = 0.0f;
-	if ((K & 7u) == 0u && (reinterpret_cast<uintptr_t>(wraw) & 15u) == 0u) {
+	if ((K & 7u) == 0u && ((reinterpret_cast<uintptr_t>(X) | reinterpret_cast<uintptr_t>(wraw)) & 15u) == 0u) {
 		const uint32_t K8 = K >> 3;
 		const float4  *x4 = reinterpret_cast<const float4 *>(X);
 		const uint4   *w8 = reinterpret_cast<const uint4 *>(wraw);
