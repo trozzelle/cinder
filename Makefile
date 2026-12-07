@@ -736,6 +736,7 @@ test-asan-cpu: check-format-seams $(ASAN_TEST_BINS)
 	./$(ASAN_DIR)/test_cinder_gpu_cli
 	./$(ASAN_DIR)/test_cinder_scope_cli
 	bash tests/test_cinder_gpu_lock.sh
+	python3 tests/test_diff_perf_report.py
 
 test-asan: test-asan-cpu
 	./$(ASAN_DIR)/test_engine_metal_quant
