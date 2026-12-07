@@ -90,19 +90,20 @@ int g_failures = 0;
 /*
  * Symbol-table layout of HipQuantRegistry::load_functions: every handler requests its names in
  * order, scalar kernels first, then the matrix-core (WMMA / grouped) ones.
- *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU, MLX 20 + 18, FP8 5 + 6, EXL3 30, FP4 6 = 223 symbols.
+ *   GGML 53 scalar + 51 WMMA + 17 SiTU + 17 grouped SiTU + 9 decode-opt, MLX 20 + 18 + 6, FP8 5 + 6, EXL3 55, FP4 6 = 263 symbols.
  */
-constexpr size_t kSymGgmlWmma     = 53u;
-constexpr size_t kSymGgmlSitu     = 104u;
-constexpr size_t kSymGgmlSituWmma = 121u;
-constexpr size_t kSymMlx          = 138u;
-constexpr size_t kSymMlxWmma      = 158u;
-constexpr size_t kSymFp8          = 176u;
-constexpr size_t kSymFp8Wmma      = 181u;
-constexpr size_t kSymExl3         = 187u;
-constexpr size_t kSymFp4          = 242u;
-constexpr size_t kSymTotal        = 248u;
-
+constexpr size_t kSymGgmlWmma      = 53u;
+constexpr size_t kSymGgmlSitu      = 104u;
+constexpr size_t kSymGgmlSituWmma  = 121u;
+constexpr size_t kSymGgmlDecodeOpt = 138u;
+constexpr size_t kSymMlx           = 147u;
+constexpr size_t kSymMlxWmma       = 167u;
+constexpr size_t kSymMlxGateUp     = 185u;
+constexpr size_t kSymFp8           = 191u;
+constexpr size_t kSymFp8Wmma       = 196u;
+constexpr size_t kSymExl3          = 202u;
+constexpr size_t kSymFp4           = 257u;
+constexpr size_t kSymTotal         = 263u;
 struct TempFile {
 	std::string path;
 	TempFile()
@@ -1134,11 +1135,16 @@ void test_hip_quant_registry()
 	CHECK(loader.names[kSymGgmlSitu] == "moe_gate_up_situ_f32");
 	CHECK(loader.names[kSymGgmlSituWmma - 1u] == "moe_gate_up_situ_iq4_xs");
 	CHECK(loader.names[kSymGgmlSituWmma] == "moe_grouped_gate_up_situ_f32_wmma");
-	CHECK(loader.names[kSymMlx - 1u] == "moe_grouped_gate_up_situ_iq4_xs_wmma");
+	CHECK(loader.names[kSymGgmlDecodeOpt - 1u] == "moe_grouped_gate_up_situ_iq4_xs_wmma");
+	CHECK(loader.names[kSymGgmlDecodeOpt] == "matmul_f16_narrow");
+	CHECK(loader.names[kSymGgmlDecodeOpt + 1u] == "matmul_bf16_narrow");
+	CHECK(loader.names[kSymGgmlDecodeOpt + 2u] == "matmul_gate_up_swiglu_f32");
+	CHECK(loader.names[kSymMlx - 1u] == "matmul_gate_up_swiglu_q6_k");
 	CHECK(loader.names[kSymMlx] == "embed_lookup_mlx");
 	CHECK(loader.names[kSymMlxWmma] == "matmul_mlx_q4_g32_wmma");
+	CHECK(loader.names[kSymMlxGateUp] == "matmul_mlx_gate_up_swiglu_q4_g32");
+	CHECK(loader.names[kSymFp8 - 1u] == "matmul_mlx_gate_up_swiglu_q8_g128");
 	CHECK(loader.names[kSymFp8] == "embed_lookup_fp8");
-	CHECK(loader.names[kSymFp8 + 1u] == "matmul_fp8_gemv");
 	CHECK(loader.names[kSymFp8 + 2u] == "matmul_fp8_gemm");
 	CHECK(loader.names[kSymFp8 + 3u] == "moe_gate_up_swiglu_fp8");
 	CHECK(loader.names[kSymFp8 + 4u] == "moe_down_weighted_reduce_fp8");
@@ -1371,6 +1377,117 @@ void test_hip_quant_registry()
 		CHECK(reg.launch_moe_gate_up(lc, fake_ptr(0x10u), gg, u, false,
 					     fake_ptr(0x20u), fake_ptr(0x30u),
 					     1u, 128u, 64u, 2u, 0u, 2u) == -ENOTSUP);
+	}
+
+	/* 3b. Fused dense gate+up+SwiGLU for MLX Affine + GGML and narrow-R BF16/F16 dispatch */
+	{
+		cap.mode = 0;
+		static const char *const kMlxGuNames[6] = {
+			"matmul_mlx_gate_up_swiglu_q4_g32",
+			"matmul_mlx_gate_up_swiglu_q4_g64",
+			"matmul_mlx_gate_up_swiglu_q4_g128",
+			"matmul_mlx_gate_up_swiglu_q8_g32",
+			"matmul_mlx_gate_up_swiglu_q8_g64",
+			"matmul_mlx_gate_up_swiglu_q8_g128",
+		};
+		for (size_t vi = 0u; vi < 6u; vi++) {
+			const auto &vs = kVariants[vi];
+			const uint32_t K = 256u, R = 17u;
+			HipWeight gw{}, uw{};
+			gw.format = uw.format = WeightFormat::MlxAffine;
+			gw.n_planes = uw.n_planes = 3u;
+			gw.bits = uw.bits = vs.bits;
+			gw.group_size = uw.group_size = vs.gs;
+			gw.plane_dtypes[0] = uw.plane_dtypes[0] = PlaneDtype::U32;
+			gw.plane_dtypes[1] = vs.s_dt; gw.plane_dtypes[2] = vs.b_dt;
+			uw.plane_dtypes[1] = vs.b_dt; uw.plane_dtypes[2] = vs.s_dt;
+			gw.bufs[0] = fake_ptr(0x3100u); gw.bufs[1] = fake_ptr(0x3200u); gw.bufs[2] = fake_ptr(0x3300u);
+			uw.bufs[0] = fake_ptr(0x4100u); uw.bufs[1] = fake_ptr(0x4200u); uw.bufs[2] = fake_ptr(0x4300u);
+			gw.row_bytes[0] = uw.row_bytes[0] = (K / (32u / vs.bits)) * 4u;
+			gw.row_bytes[1] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.s_dt));
+			gw.row_bytes[2] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
+			uw.row_bytes[1] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.b_dt));
+			uw.row_bytes[2] = (K / vs.gs) * static_cast<uint32_t>(plane_dtype_bytes(vs.s_dt));
+			gw.K = uw.K = K;
+			gw.R = uw.R = R;
+
+			CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 1u, gw, uw, fake_ptr(0xC000u)) == 0);
+			CHECK_EQ_STR(cap.fn_name, kMlxGuNames[vi]);
+			CHECK(cap.gx == (R + 3u) / 4u && cap.gy == 1u && cap.bx == 128u);
+
+			/* WMMA prefill (nt=8) defers to tensor cores via -ENOTSUP */
+			CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 8u, gw, uw, fake_ptr(0xC000u)) == -ENOTSUP);
+		}
+
+		/* GGML dense gate+up+SwiGLU for supported types + fallbacks */
+		const struct { GgmlType t; const char *name; uint32_t rb; } kGgmlGu[] = {
+			{GgmlType::F32,  "matmul_gate_up_swiglu_f32",  256u * 4u},
+			{GgmlType::F16,  "matmul_gate_up_swiglu_f16",  256u * 2u},
+			{GgmlType::BF16, "matmul_gate_up_swiglu_bf16", 256u * 2u},
+			{GgmlType::Q4_0, "matmul_gate_up_swiglu_q4_0", 8u * 18u},
+			{GgmlType::Q8_0, "matmul_gate_up_swiglu_q8_0", 8u * 34u},
+			{GgmlType::Q4_K, "matmul_gate_up_swiglu_q4_k", 144u},
+			{GgmlType::Q6_K, "matmul_gate_up_swiglu_q6_k", 210u},
+		};
+		for (const auto &gs : kGgmlGu) {
+			HipWeight gw{}, uw{};
+			gw.format = uw.format = WeightFormat::GgmlBlock;
+			gw.type = uw.type = gs.t;
+			gw.n_planes = uw.n_planes = 1u;
+			gw.bufs[0] = fake_ptr(0x5100u);
+			uw.bufs[0] = fake_ptr(0x5200u);
+			gw.row_bytes[0] = uw.row_bytes[0] = gs.rb;
+			gw.K = uw.K = 256u;
+			gw.R = uw.R = 64u;
+			CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 1u, gw, uw, fake_ptr(0xC000u)) == 0);
+			CHECK_EQ_STR(cap.fn_name, gs.name);
+			CHECK(cap.gx == 16u && cap.gy == 1u && cap.bx == 128u);
+			CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 8u, gw, uw, fake_ptr(0xC000u)) == -ENOTSUP);
+		}
+		/* Unsupported GGML type (Q2_K) and mismatched types return -ENOTSUP */
+		HipWeight w_q2k{}, w_bf16{};
+		w_q2k.format = w_bf16.format = WeightFormat::GgmlBlock;
+		w_q2k.type = GgmlType::Q2_K; w_bf16.type = GgmlType::BF16;
+		w_q2k.n_planes = w_bf16.n_planes = 1u;
+		w_q2k.bufs[0] = fake_ptr(0x5300u); w_bf16.bufs[0] = fake_ptr(0x5400u);
+		w_q2k.row_bytes[0] = 84u; w_bf16.row_bytes[0] = 512u;
+		w_q2k.K = w_bf16.K = 256u; w_q2k.R = w_bf16.R = 64u;
+		CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 1u, w_q2k, w_q2k, fake_ptr(0xC000u)) == -ENOTSUP);
+		CHECK(reg.launch_gate_up_swiglu(lc, fake_ptr(0xA000u), 1u, w_q2k, w_bf16, fake_ptr(0xC000u)) == -ENOTSUP);
+
+		/* Narrow-R multi-warp BF16/F16 dispatch (nt==1, R<=512, K>=512, K%8==0) */
+		for (const auto &ns : std::vector<std::pair<GgmlType, std::pair<const char *, const char *>>>{
+			     {GgmlType::BF16, {"matmul_bf16_narrow", "matmul_bf16"}},
+			     {GgmlType::F16,  {"matmul_f16_narrow",  "matmul_f16"}}}) {
+			HipWeight wn{};
+			wn.format = WeightFormat::GgmlBlock;
+			wn.type = ns.first;
+			wn.n_planes = 1u;
+			wn.bufs[0] = fake_ptr(0x6100u);
+			wn.K = 2048u;
+			wn.R = 32u;
+			wn.row_bytes[0] = wn.K * 2u;
+			CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, wn, nullptr, fake_ptr(0xC000u)) == 0);
+			CHECK_EQ_STR(cap.fn_name, ns.second.first);
+			CHECK(cap.gx == 32u && cap.gy == 1u && cap.bx == 128u);
+
+			/* R=512 still qualifies; R=516 falls back to standard 4-row matmul */
+			wn.R = 512u;
+			CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, wn, nullptr, fake_ptr(0xC000u)) == 0);
+			CHECK_EQ_STR(cap.fn_name, ns.second.first);
+			CHECK(cap.gx == 512u && cap.gy == 1u);
+
+			wn.R = 516u;
+			CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 1u, wn, nullptr, fake_ptr(0xC000u)) == 0);
+			CHECK_EQ_STR(cap.fn_name, ns.second.second);
+			CHECK(cap.gx == 129u && cap.gy == 1u);
+
+			/* nt=2 falls back to standard matmul */
+			wn.R = 32u;
+			CHECK(reg.launch_matmul(lc, fake_ptr(0xA000u), 2u, wn, nullptr, fake_ptr(0xC000u)) == 0);
+			CHECK_EQ_STR(cap.fn_name, ns.second.second);
+			CHECK(cap.gx == 8u && cap.gy == 1u);
+		}
 	}
 
 	/* 4. Invalid plane descriptors, dtypes, alignments, minimum widths, null pointers, and validate_bundle */
@@ -3907,15 +4024,23 @@ void test_hip_wmma_registry()
 	};
 
 	/* 2. A load failure at ANY of the 75 *_wmma / grouped symbols or 34 SiTU symbols rolls the whole registry back */
-	size_t n_wmma_slots = 0u;
-	size_t n_situ_slots = 0u;
+	size_t n_wmma_slots       = 0u;
+	size_t n_situ_slots       = 0u;
+	size_t n_decode_opt_slots = 0u;
 	for (size_t slot = 0u; slot < kSymExl3; slot++) {
-		const bool is_wmma = (slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
-				     (slot >= kSymMlxWmma && slot < kSymFp8) || slot >= kSymFp8Wmma;
-		const bool is_situ = slot >= kSymGgmlSitu && slot < kSymMlx;
-		if (!is_wmma && !is_situ)
+		const bool is_wmma       = (slot >= kSymGgmlWmma && slot < kSymGgmlSitu) ||
+					   (slot >= kSymMlxWmma && slot < kSymMlxGateUp) || slot >= kSymFp8Wmma;
+		const bool is_situ       = slot >= kSymGgmlSitu && slot < kSymGgmlDecodeOpt;
+		const bool is_decode_opt = (slot >= kSymGgmlDecodeOpt && slot < kSymMlx) ||
+					   (slot >= kSymMlxGateUp && slot < kSymFp8);
+		if (!is_wmma && !is_situ && !is_decode_opt)
 			continue;
-		(is_wmma ? n_wmma_slots : n_situ_slots)++;
+		if (is_wmma)
+			n_wmma_slots++;
+		else if (is_situ)
+			n_situ_slots++;
+		else
+			n_decode_opt_slots++;
 		HipQuantRegistry r;
 		MockLoader       fl;
 		fl.fail_at = static_cast<int>(slot);
@@ -3925,7 +4050,7 @@ void test_hip_wmma_registry()
 	}
 	CHECK(n_wmma_slots == 75u);
 	CHECK(n_situ_slots == 34u);
-
+	CHECK(n_decode_opt_slots == 15u);
 	/* reset() drops every handle and a reload restores them */
 	reg.reset();
 	CHECK(all_unloaded(reg));
@@ -5506,14 +5631,13 @@ void test_hip_exl3_registry()
 			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 8u, w_gate, w_up, y_ptr) == -ENOTSUP);
 			CHECK(cap.launches.empty());
 
-			/* Non-EXL3 weights return -ENOTSUP; shape mismatch returns -EINVAL */
-			HipWeight w_ggml{};
-			w_ggml.format  = WeightFormat::GgmlBlock;
-			w_ggml.type    = GgmlType::F16;
-			w_ggml.K       = 2048u;
-			w_ggml.R       = 512u;
-			w_ggml.bufs[0] = reinterpret_cast<void *>(static_cast<uintptr_t>(0x9000u));
-			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_ggml, w_ggml, y_ptr) == -ENOTSUP);
+			/* Unsupported format (FP8 has no fused dense gate+up) returns -ENOTSUP; shape mismatch returns -EINVAL */
+			HipWeight w_fp8{};
+			w_fp8.format  = WeightFormat::Fp8Block2D;
+			w_fp8.K       = 2048u;
+			w_fp8.R       = 512u;
+			w_fp8.bufs[0] = reinterpret_cast<void *>(static_cast<uintptr_t>(0x9000u));
+			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_fp8, w_fp8, y_ptr) == -ENOTSUP);
 			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_gate, w_uk128, y_ptr) == -EINVAL);
 		}
 

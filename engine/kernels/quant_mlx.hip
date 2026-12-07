@@ -50,21 +50,54 @@ __device__ __forceinline__ void read_mlx_sb(const uint8_t *s_row,
 	}
 }
 
+__device__ __forceinline__ float mlx_u8_to_f32(uint32_t q)
+{
+	return static_cast<float>(q);
+}
+
+__device__ __forceinline__ float mlx_sum_x8(const float4 &x0, const float4 &x1)
+{
+	return (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
+}
+
+__device__ __forceinline__ float mlx_sum_x4(const float4 &x0)
+{
+	return (x0.x + x0.y) + (x0.z + x0.w);
+}
+
+__device__ __forceinline__ void mlx_q4_u32_acc_q(uint32_t      w,
+						 const float4 &x0,
+						 const float4 &x1,
+						 float        &acc_q)
+{
+	acc_q = fmaf(x0.x, mlx_u8_to_f32( w         & 0xFu), acc_q);
+	acc_q = fmaf(x0.y, mlx_u8_to_f32((w >>  4u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.z, mlx_u8_to_f32((w >>  8u) & 0xFu), acc_q);
+	acc_q = fmaf(x0.w, mlx_u8_to_f32((w >> 12u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.x, mlx_u8_to_f32((w >> 16u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.y, mlx_u8_to_f32((w >> 20u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.z, mlx_u8_to_f32((w >> 24u) & 0xFu), acc_q);
+	acc_q = fmaf(x1.w, mlx_u8_to_f32((w >> 28u) & 0xFu), acc_q);
+}
+
 __device__ __forceinline__ void mlx_q4_u32_acc(uint32_t      w,
 					       const float4 &x0,
 					       const float4 &x1,
 					       float        &acc_q,
 					       float        &acc_x)
 {
-	acc_q = fmaf(x0.x, static_cast<float>( w         & 0xFu), acc_q);
-	acc_q = fmaf(x0.y, static_cast<float>((w >>  4u) & 0xFu), acc_q);
-	acc_q = fmaf(x0.z, static_cast<float>((w >>  8u) & 0xFu), acc_q);
-	acc_q = fmaf(x0.w, static_cast<float>((w >> 12u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.x, static_cast<float>((w >> 16u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.y, static_cast<float>((w >> 20u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.z, static_cast<float>((w >> 24u) & 0xFu), acc_q);
-	acc_q = fmaf(x1.w, static_cast<float>((w >> 28u) & 0xFu), acc_q);
-	acc_x += (x0.x + x0.y) + (x0.z + x0.w) + (x1.x + x1.y) + (x1.z + x1.w);
+	mlx_q4_u32_acc_q(w, x0, x1, acc_q);
+	acc_x += mlx_sum_x8(x0, x1);
+}
+
+__device__ __forceinline__ void mlx_q8_u32_acc_q(uint32_t      w,
+						 const float4 &x0,
+						 float        &acc_q)
+{
+	acc_q = fmaf(x0.x, mlx_u8_to_f32( w         & 0xFFu), acc_q);
+	acc_q = fmaf(x0.y, mlx_u8_to_f32((w >>  8u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.z, mlx_u8_to_f32((w >> 16u) & 0xFFu), acc_q);
+	acc_q = fmaf(x0.w, mlx_u8_to_f32((w >> 24u) & 0xFFu), acc_q);
 }
 
 __device__ __forceinline__ void mlx_q8_u32_acc(uint32_t      w,
@@ -72,11 +105,8 @@ __device__ __forceinline__ void mlx_q8_u32_acc(uint32_t      w,
 					       float        &acc_q,
 					       float        &acc_x)
 {
-	acc_q = fmaf(x0.x, static_cast<float>( w         & 0xFFu), acc_q);
-	acc_q = fmaf(x0.y, static_cast<float>((w >>  8u) & 0xFFu), acc_q);
-	acc_q = fmaf(x0.z, static_cast<float>((w >> 16u) & 0xFFu), acc_q);
-	acc_q = fmaf(x0.w, static_cast<float>((w >> 24u) & 0xFFu), acc_q);
-	acc_x += (x0.x + x0.y) + (x0.z + x0.w);
+	mlx_q8_u32_acc_q(w, x0, acc_q);
+	acc_x += mlx_sum_x4(x0);
 }
 
 template <uint32_t G, uint32_t SB_MODE>
@@ -97,23 +127,21 @@ __device__ __forceinline__ float dot_mlx_3plane_q4_wave32_mode(const float    *x
 	 * covering 512 elements per iteration; both words stay inside a single quantization group. */
 	if constexpr (G >= 64u) {
 		constexpr uint32_t kLaneShift512 = (G == 64u) ? 2u : 3u;
-		for (; k0 + 512u <= K; k0 += 512u) {
-			const uint2   w2 = reinterpret_cast<const uint2 *>(w_row + (k0 >> 3))[lane];
-			const float4 *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 2);
-			const float4  x0 = x4[0];
-			const float4  x1 = x4[1];
-			const float4  x2 = x4[2];
-			const float4  x3 = x4[3];
+		if ((reinterpret_cast<uintptr_t>(w_row) & 7u) == 0u) {
+			for (; k0 + 512u <= K; k0 += 512u) {
+				const uint2   w2 = reinterpret_cast<const uint2 *>(w_row + (k0 >> 3))[lane];
+				const float4 *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 2);
 
-			float sc, bi;
-			const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift512));
-			read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
+				float sc, bi;
+				const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift512));
+				read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
 
-			float acc_q = 0.0f;
-			float acc_x = 0.0f;
-			mlx_q4_u32_acc(w2.x, x0, x1, acc_q, acc_x);
-			mlx_q4_u32_acc(w2.y, x2, x3, acc_q, acc_x);
-			sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+				float acc_q = 0.0f;
+				float acc_x = 0.0f;
+				mlx_q4_u32_acc(w2.x, x4[0], x4[1], acc_q, acc_x);
+				mlx_q4_u32_acc(w2.y, x4[2], x4[3], acc_q, acc_x);
+				sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+			}
 		}
 	}
 
@@ -198,21 +226,21 @@ __device__ __forceinline__ float dot_mlx_3plane_q8_wave32_mode(const float    *x
 	uint32_t k0 = 0u;
 
 	/* 256-element step: 1 uint2 (8 bytes) per lane -> 256B coalesced warp load + 2x float4 X loads. */
-	for (; k0 + 256u <= K; k0 += 256u) {
-		const uint2   w2 = reinterpret_cast<const uint2 *>(w_row + (k0 >> 2))[lane];
-		const float4 *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 1);
-		const float4  x0 = x4[0];
-		const float4  x1 = x4[1];
+	if ((reinterpret_cast<uintptr_t>(w_row) & 7u) == 0u) {
+		for (; k0 + 256u <= K; k0 += 256u) {
+			const uint2   w2 = reinterpret_cast<const uint2 *>(w_row + (k0 >> 2))[lane];
+			const float4 *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 1);
 
-		float sc, bi;
-		const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift256));
-		read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
+			float sc, bi;
+			const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift256));
+			read_mlx_sb<SB_MODE>(s_row, b_row, scale_dtype, bias_dtype, grp, sc, bi);
 
-		float acc_q = 0.0f;
-		float acc_x = 0.0f;
-		mlx_q8_u32_acc(w2.x, x0, acc_q, acc_x);
-		mlx_q8_u32_acc(w2.y, x1, acc_q, acc_x);
-		sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+			float acc_q = 0.0f;
+			float acc_x = 0.0f;
+			mlx_q8_u32_acc(w2.x, x4[0], acc_q, acc_x);
+			mlx_q8_u32_acc(w2.y, x4[1], acc_q, acc_x);
+			sum = fmaf(sc, acc_q, fmaf(bi, acc_x, sum));
+		}
 	}
 
 	/* Scalar-group tail when K % 256 != 0. */
@@ -258,6 +286,235 @@ __device__ __forceinline__ float dot_mlx_3plane_q8_wave32(const float    *x,
 			x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
 	return dot_mlx_3plane_q8_wave32_mode<G, 0u>(
 		x, w_row, s_row, b_row, K, scale_dtype, bias_dtype, lane);
+}
+
+template <uint32_t G, uint32_t SB_MODE>
+__device__ __forceinline__ void dot_mlx_3plane_q4_pair_wave32_mode(const float    *x,
+								   const uint32_t *gw_row,
+								   const uint8_t  *gs_row,
+								   const uint8_t  *gb_row,
+								   const uint32_t *uw_row,
+								   const uint8_t  *us_row,
+								   const uint8_t  *ub_row,
+								   uint32_t        K,
+								   uint32_t        g_scale_dtype,
+								   uint32_t        g_bias_dtype,
+								   uint32_t        u_scale_dtype,
+								   uint32_t        u_bias_dtype,
+								   uint32_t        lane,
+								   float          &g_out,
+								   float          &u_out)
+{
+	constexpr uint32_t kGrpShift = (G == 32u) ? 5u : ((G == 64u) ? 6u : 7u);
+	float g_sum = 0.0f;
+	float u_sum = 0.0f;
+	uint32_t k0 = 0u;
+
+	if constexpr (G >= 64u) {
+		constexpr uint32_t kLaneShift512 = (G == 64u) ? 2u : 3u;
+		if (((reinterpret_cast<uintptr_t>(gw_row) | reinterpret_cast<uintptr_t>(uw_row)) & 7u) == 0u) {
+			for (; k0 + 512u <= K; k0 += 512u) {
+				const uint2   gw2 = reinterpret_cast<const uint2 *>(gw_row + (k0 >> 3))[lane];
+				const uint2   uw2 = reinterpret_cast<const uint2 *>(uw_row + (k0 >> 3))[lane];
+				const float4 *x4  = reinterpret_cast<const float4 *>(x + k0) + (lane << 2);
+
+				float gq = 0.0f, uq = 0.0f, acc_x = 0.0f;
+				{
+					const float4 xa = x4[0], xb = x4[1];
+					acc_x += mlx_sum_x8(xa, xb);
+					mlx_q4_u32_acc_q(gw2.x, xa, xb, gq);
+					mlx_q4_u32_acc_q(uw2.x, xa, xb, uq);
+				}
+				{
+					const float4 xa = x4[2], xb = x4[3];
+					acc_x += mlx_sum_x8(xa, xb);
+					mlx_q4_u32_acc_q(gw2.y, xa, xb, gq);
+					mlx_q4_u32_acc_q(uw2.y, xa, xb, uq);
+				}
+				float gsc, gbi, usc, ubi;
+				const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift512));
+				read_mlx_sb<SB_MODE>(gs_row, gb_row, g_scale_dtype, g_bias_dtype, grp, gsc, gbi);
+				read_mlx_sb<SB_MODE>(us_row, ub_row, u_scale_dtype, u_bias_dtype, grp, usc, ubi);
+				g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));
+				u_sum = fmaf(usc, uq, fmaf(ubi, acc_x, u_sum));
+			}
+		}
+	}
+
+	{
+		constexpr uint32_t kLaneShift256 = (G == 32u) ? 2u : ((G == 64u) ? 3u : 4u);
+		for (; k0 + 256u <= K; k0 += 256u) {
+			const uint32_t gw = gw_row[(k0 >> 3) + lane];
+			const uint32_t uw = uw_row[(k0 >> 3) + lane];
+			const float4  *x4 = reinterpret_cast<const float4 *>(x + k0) + (lane << 1);
+			const float4   x0 = x4[0], x1 = x4[1];
+
+			float gsc, gbi, usc, ubi;
+			const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift256));
+			read_mlx_sb<SB_MODE>(gs_row, gb_row, g_scale_dtype, g_bias_dtype, grp, gsc, gbi);
+			read_mlx_sb<SB_MODE>(us_row, ub_row, u_scale_dtype, u_bias_dtype, grp, usc, ubi);
+
+			float gq = 0.0f, uq = 0.0f;
+			const float acc_x = mlx_sum_x8(x0, x1);
+			mlx_q4_u32_acc_q(gw, x0, x1, gq);
+			mlx_q4_u32_acc_q(uw, x0, x1, uq);
+			g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));
+			u_sum = fmaf(usc, uq, fmaf(ubi, acc_x, u_sum));
+		}
+	}
+
+	const uint32_t nb             = K >> kGrpShift;
+	const uint32_t words_per_g    = G >> 3;
+	const uint32_t elems_per_lane = G >> 5;
+	for (uint32_t g = (k0 >> kGrpShift); g < nb; g++) {
+		float gsc, gbi, usc, ubi;
+		read_mlx_sb<SB_MODE>(gs_row, gb_row, g_scale_dtype, g_bias_dtype, static_cast<uint64_t>(g), gsc, gbi);
+		read_mlx_sb<SB_MODE>(us_row, ub_row, u_scale_dtype, u_bias_dtype, static_cast<uint64_t>(g), usc, ubi);
+		const uint32_t *gwg = gw_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
+		const uint32_t *uwg = uw_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
+		const float    *xb  = x      + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
+
+		float gq = 0.0f, uq = 0.0f, acc_x = 0.0f;
+		for (uint32_t e = 0u; e < elems_per_lane; e++) {
+			const uint32_t i  = e * 32u + lane;
+			const uint32_t sh = (i & 7u) * 4u;
+			const float    xv = xb[i];
+			gq    = fmaf(xv, mlx_u8_to_f32((gwg[i >> 3] >> sh) & 0xFu), gq);
+			uq    = fmaf(xv, mlx_u8_to_f32((uwg[i >> 3] >> sh) & 0xFu), uq);
+			acc_x += xv;
+		}
+		g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));
+		u_sum = fmaf(usc, uq, fmaf(ubi, acc_x, u_sum));
+	}
+	g_out = wave32_sum(g_sum);
+	u_out = wave32_sum(u_sum);
+}
+
+template <uint32_t G, uint32_t SB_MODE>
+__device__ __forceinline__ void dot_mlx_3plane_q8_pair_wave32_mode(const float    *x,
+								   const uint32_t *gw_row,
+								   const uint8_t  *gs_row,
+								   const uint8_t  *gb_row,
+								   const uint32_t *uw_row,
+								   const uint8_t  *us_row,
+								   const uint8_t  *ub_row,
+								   uint32_t        K,
+								   uint32_t        g_scale_dtype,
+								   uint32_t        g_bias_dtype,
+								   uint32_t        u_scale_dtype,
+								   uint32_t        u_bias_dtype,
+								   uint32_t        lane,
+								   float          &g_out,
+								   float          &u_out)
+{
+	constexpr uint32_t kGrpShift     = (G == 32u) ? 5u : ((G == 64u) ? 6u : 7u);
+	constexpr uint32_t kLaneShift256 = (G == 32u) ? 2u : ((G == 64u) ? 3u : 4u);
+	float g_sum = 0.0f;
+	float u_sum = 0.0f;
+	uint32_t k0 = 0u;
+
+	if (((reinterpret_cast<uintptr_t>(gw_row) | reinterpret_cast<uintptr_t>(uw_row)) & 7u) == 0u) {
+		for (; k0 + 256u <= K; k0 += 256u) {
+			const uint2   gw2 = reinterpret_cast<const uint2 *>(gw_row + (k0 >> 2))[lane];
+			const uint2   uw2 = reinterpret_cast<const uint2 *>(uw_row + (k0 >> 2))[lane];
+			const float4 *x4  = reinterpret_cast<const float4 *>(x + k0) + (lane << 1);
+			const float4  x0  = x4[0], x1 = x4[1];
+
+			float gsc, gbi, usc, ubi;
+			const uint64_t grp = static_cast<uint64_t>((k0 >> kGrpShift) + (lane >> kLaneShift256));
+			read_mlx_sb<SB_MODE>(gs_row, gb_row, g_scale_dtype, g_bias_dtype, grp, gsc, gbi);
+			read_mlx_sb<SB_MODE>(us_row, ub_row, u_scale_dtype, u_bias_dtype, grp, usc, ubi);
+
+			float gq = 0.0f, uq = 0.0f;
+			const float acc_x = mlx_sum_x4(x0) + mlx_sum_x4(x1);
+			mlx_q8_u32_acc_q(gw2.x, x0, gq);
+			mlx_q8_u32_acc_q(gw2.y, x1, gq);
+			mlx_q8_u32_acc_q(uw2.x, x0, uq);
+			mlx_q8_u32_acc_q(uw2.y, x1, uq);
+			g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));
+			u_sum = fmaf(usc, uq, fmaf(ubi, acc_x, u_sum));
+		}
+	}
+
+	const uint32_t nb             = K >> kGrpShift;
+	const uint32_t words_per_g    = G >> 2;
+	const uint32_t elems_per_lane = G >> 5;
+	for (uint32_t g = (k0 >> kGrpShift); g < nb; g++) {
+		float gsc, gbi, usc, ubi;
+		read_mlx_sb<SB_MODE>(gs_row, gb_row, g_scale_dtype, g_bias_dtype, static_cast<uint64_t>(g), gsc, gbi);
+		read_mlx_sb<SB_MODE>(us_row, ub_row, u_scale_dtype, u_bias_dtype, static_cast<uint64_t>(g), usc, ubi);
+		const uint32_t *gwg = gw_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
+		const uint32_t *uwg = uw_row + static_cast<uint64_t>(g) * static_cast<uint64_t>(words_per_g);
+		const float    *xb  = x      + static_cast<uint64_t>(g) * static_cast<uint64_t>(G);
+
+		float gq = 0.0f, uq = 0.0f, acc_x = 0.0f;
+		for (uint32_t e = 0u; e < elems_per_lane; e++) {
+			const uint32_t i  = e * 32u + lane;
+			const uint32_t sh = (i & 3u) * 8u;
+			const float    xv = xb[i];
+			gq    = fmaf(xv, mlx_u8_to_f32((gwg[i >> 2] >> sh) & 0xFFu), gq);
+			uq    = fmaf(xv, mlx_u8_to_f32((uwg[i >> 2] >> sh) & 0xFFu), uq);
+			acc_x += xv;
+		}
+		g_sum = fmaf(gsc, gq, fmaf(gbi, acc_x, g_sum));
+		u_sum = fmaf(usc, uq, fmaf(ubi, acc_x, u_sum));
+	}
+	g_out = wave32_sum(g_sum);
+	u_out = wave32_sum(u_sum);
+}
+
+template <uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void dot_mlx_3plane_pair_wave32(const float    *x,
+							   const uint32_t *gw_row,
+							   const uint8_t  *gs_row,
+							   const uint8_t  *gb_row,
+							   const uint32_t *uw_row,
+							   const uint8_t  *us_row,
+							   const uint8_t  *ub_row,
+							   uint32_t        K,
+							   uint32_t        g_scale_dtype,
+							   uint32_t        g_bias_dtype,
+							   uint32_t        u_scale_dtype,
+							   uint32_t        u_bias_dtype,
+							   uint32_t        lane,
+							   float          &g_out,
+							   float          &u_out)
+{
+	if (g_scale_dtype == PLANE_BF16 && g_bias_dtype == PLANE_BF16 &&
+	    u_scale_dtype == PLANE_BF16 && u_bias_dtype == PLANE_BF16) {
+		if constexpr (IS_Q8) {
+			dot_mlx_3plane_q8_pair_wave32_mode<G, PLANE_BF16>(
+				x, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+				g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, lane, g_out, u_out);
+		} else {
+			dot_mlx_3plane_q4_pair_wave32_mode<G, PLANE_BF16>(
+				x, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+				g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, lane, g_out, u_out);
+		}
+		return;
+	}
+	if (g_scale_dtype == PLANE_F16 && g_bias_dtype == PLANE_F16 &&
+	    u_scale_dtype == PLANE_F16 && u_bias_dtype == PLANE_F16) {
+		if constexpr (IS_Q8) {
+			dot_mlx_3plane_q8_pair_wave32_mode<G, PLANE_F16>(
+				x, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+				g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, lane, g_out, u_out);
+		} else {
+			dot_mlx_3plane_q4_pair_wave32_mode<G, PLANE_F16>(
+				x, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+				g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, lane, g_out, u_out);
+		}
+		return;
+	}
+	if constexpr (IS_Q8) {
+		dot_mlx_3plane_q8_pair_wave32_mode<G, 0u>(
+			x, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+			g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, lane, g_out, u_out);
+	} else {
+		dot_mlx_3plane_q4_pair_wave32_mode<G, 0u>(
+			x, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+			g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype, lane, g_out, u_out);
+	}
 }
 
 __device__ __forceinline__ float dot_mlx_3plane_any_wave32(uint32_t        bits,
@@ -490,6 +747,100 @@ DEFINE_MATMUL_MLX_3PLANE_HIP(matmul_mlx_q8_g128, 128u, true)
 #undef DEFINE_MATMUL_MLX_3PLANE_HIP
 
 /* -------------------------------------------------------------------------- */
+/* 2b. matmul_mlx_gate_up_swiglu_q{4,8}_g{32,64,128}: fused dense SwiGLU      */
+/*     Grid: (ceil(R / 4), n_tokens, 1), Block: (128, 1, 1)                   */
+/* -------------------------------------------------------------------------- */
+
+template <uint32_t G, bool IS_Q8>
+__device__ __forceinline__ void matmul_mlx_gate_up_swiglu_impl(const float    *X,
+							       const uint32_t *g_w,
+							       const uint8_t  *g_s,
+							       const uint8_t  *g_b,
+							       const uint32_t *u_w,
+							       const uint8_t  *u_s,
+							       const uint8_t  *u_b,
+							       float          *Y,
+							       uint32_t        n_tokens,
+							       uint32_t        K,
+							       uint32_t        R,
+							       uint32_t        g_scale_dtype,
+							       uint32_t        g_bias_dtype,
+							       uint32_t        u_scale_dtype,
+							       uint32_t        u_bias_dtype,
+							       uint32_t        g_w_row_bytes,
+							       uint32_t        g_s_row_bytes,
+							       uint32_t        g_b_row_bytes,
+							       uint32_t        u_w_row_bytes,
+							       uint32_t        u_s_row_bytes,
+							       uint32_t        u_b_row_bytes)
+{
+	const uint32_t n_sg = blockDim.x >> 5;
+	const uint32_t sg   = threadIdx.x >> 5;
+	const uint32_t lane = threadIdx.x & 31u;
+	const uint32_t r    = blockIdx.x * n_sg + sg;
+	const uint32_t t    = blockIdx.y;
+	if (r >= R || t >= n_tokens)
+		return;
+
+	const uint64_t  r64    = static_cast<uint64_t>(r);
+	const float    *xt     = X + static_cast<uint64_t>(t) * static_cast<uint64_t>(K);
+	const uint32_t *gw_row = g_w + ((r64 * static_cast<uint64_t>(g_w_row_bytes)) >> 2);
+	const uint8_t  *gs_row = g_s +   r64 * static_cast<uint64_t>(g_s_row_bytes);
+	const uint8_t  *gb_row = g_b +   r64 * static_cast<uint64_t>(g_b_row_bytes);
+	const uint32_t *uw_row = u_w + ((r64 * static_cast<uint64_t>(u_w_row_bytes)) >> 2);
+	const uint8_t  *us_row = u_s +   r64 * static_cast<uint64_t>(u_s_row_bytes);
+	const uint8_t  *ub_row = u_b +   r64 * static_cast<uint64_t>(u_b_row_bytes);
+
+	float g, u;
+	dot_mlx_3plane_pair_wave32<G, IS_Q8>(xt, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, K,
+					     g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype,
+					     lane, g, u);
+	if (lane == 0u)
+		Y[static_cast<uint64_t>(t) * static_cast<uint64_t>(R) + r64] = silu_f32(g) * u;
+}
+
+#define DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(NAME, G, IS_Q8)                             \
+extern "C" __global__ __launch_bounds__(128) void NAME(const float    *X,                \
+						       const uint32_t *g_w,              \
+						       const uint8_t  *g_s,              \
+						       const uint8_t  *g_b,              \
+						       const uint32_t *u_w,              \
+						       const uint8_t  *u_s,              \
+						       const uint8_t  *u_b,              \
+						       float          *Y,                \
+						       uint32_t        n_tokens,         \
+						       uint32_t        K,                \
+						       uint32_t        R,                \
+						       uint32_t        g_scale_dtype,    \
+						       uint32_t        g_bias_dtype,     \
+						       uint32_t        u_scale_dtype,    \
+						       uint32_t        u_bias_dtype,     \
+						       uint32_t        g_w_row_bytes,    \
+						       uint32_t        g_s_row_bytes,    \
+						       uint32_t        g_b_row_bytes,    \
+						       uint32_t        u_w_row_bytes,    \
+						       uint32_t        u_s_row_bytes,    \
+						       uint32_t        u_b_row_bytes)    \
+{                                                                                        \
+	matmul_mlx_gate_up_swiglu_impl<G, IS_Q8>(X, g_w, g_s, g_b, u_w, u_s, u_b, Y,     \
+						 n_tokens, K, R,                         \
+						 g_scale_dtype, g_bias_dtype,            \
+						 u_scale_dtype, u_bias_dtype,            \
+						 g_w_row_bytes, g_s_row_bytes,           \
+						 g_b_row_bytes, u_w_row_bytes,           \
+						 u_s_row_bytes, u_b_row_bytes);          \
+}
+
+DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(matmul_mlx_gate_up_swiglu_q4_g32,  32u,  false)
+DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(matmul_mlx_gate_up_swiglu_q4_g64,  64u,  false)
+DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(matmul_mlx_gate_up_swiglu_q4_g128, 128u, false)
+DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(matmul_mlx_gate_up_swiglu_q8_g32,  32u,  true)
+DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(matmul_mlx_gate_up_swiglu_q8_g64,  64u,  true)
+DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP(matmul_mlx_gate_up_swiglu_q8_g128, 128u, true)
+
+#undef DEFINE_MATMUL_MLX_GATE_UP_SWIGLU_HIP
+
+/* -------------------------------------------------------------------------- */
 /* 3. MoE Expert Gate+Up SwiGLU (fused via up_row_offset, split, & mixed)     */
 /*    Grid: (ceil(d_ff_exp / 4), n_tokens * top_k, 1), Block: (128, 1, 1)     */
 /* -------------------------------------------------------------------------- */
@@ -554,12 +905,10 @@ __device__ __forceinline__ void moe_gate_up_swiglu_mlx_impl(const float    *X,
 	const uint8_t  *us_row = u_s +   le * u_s_exp_stride + ur * static_cast<uint64_t>(u_s_row_bytes);
 	const uint8_t  *ub_row = u_b +   le * u_b_exp_stride + ur * static_cast<uint64_t>(u_b_row_bytes);
 
-	const float g = IS_Q8
-		? dot_mlx_3plane_q8_wave32<G>(xt, gw_row, gs_row, gb_row, d_model, g_scale_dtype, g_bias_dtype, lane)
-		: dot_mlx_3plane_q4_wave32<G>(xt, gw_row, gs_row, gb_row, d_model, g_scale_dtype, g_bias_dtype, lane);
-	const float u = IS_Q8
-		? dot_mlx_3plane_q8_wave32<G>(xt, uw_row, us_row, ub_row, d_model, u_scale_dtype, u_bias_dtype, lane)
-		: dot_mlx_3plane_q4_wave32<G>(xt, uw_row, us_row, ub_row, d_model, u_scale_dtype, u_bias_dtype, lane);
+	float g, u;
+	dot_mlx_3plane_pair_wave32<G, IS_Q8>(xt, gw_row, gs_row, gb_row, uw_row, us_row, ub_row, d_model,
+					     g_scale_dtype, g_bias_dtype, u_scale_dtype, u_bias_dtype,
+					     lane, g, u);
 	if (lane == 0u)
 		moe_act[static_cast<uint64_t>(tk) * static_cast<uint64_t>(d_ff_exp) + gr] = silu_f32(g) * u;
 }
