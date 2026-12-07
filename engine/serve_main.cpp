@@ -61,7 +61,7 @@ void print_usage(const char *prog)
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
 		"  --default-enable-thinking <bool>  true | false (default: true)\n\n"
 		"Model & Dual-GPU Options:\n"
-		"  --model <path>              GGUF file or MLX safetensors directory (required)\n"
+		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
 		"  --mode <mode>               single-cpu | single-metal | single-hip |\n"
