@@ -293,7 +293,7 @@ inline void *slot_ptr(void *base, uint32_t slot_id, size_t stride)
 }
 
 constexpr uint32_t kMaxSplitK         = 32u;
-constexpr uint32_t kSplitKMinSeq      = 512u;
+constexpr uint32_t kSplitKMinSeq      = 128u;
 constexpr uint32_t kHipSplitKTargetWg = 128u; /* 2x 64 R9700 CUs */
 constexpr uint32_t kHipFlashAttnTileQ = 64u; /* query rows per gqa_paged_flash_* workgroup */
 
@@ -407,7 +407,7 @@ inline uint32_t choose_split_k(uint32_t max_seq,
 	if (active_wg >= target_wg)
 		return 1u;
 	const uint32_t want   = static_cast<uint32_t>((target_wg + active_wg - 1u) / active_wg);
-	const uint32_t by_seq = max_seq / 256u;
+	const uint32_t by_seq = max_seq / 64u;
 	return std::clamp(std::min(want, by_seq), 2u, kMaxSplitK);
 }
 
@@ -6794,6 +6794,13 @@ private:
 		       dn_q_norm_buf_ && dn_k_norm_buf_ && dn_w_buf_ &&
 		       dn_u_buf_ && dn_g_cum_buf_ && dn_y_raw_buf_;
 	}
+	uint32_t deltanet_block_threads() const
+	{
+		return (cfg_.ssm_key_dim > 0u && cfg_.ssm_val_dim > 0u &&
+			cfg_.ssm_key_dim <= 128u && cfg_.ssm_val_dim <= 128u)
+			       ? 512u
+			       : 128u;
+	}
 
 	int run_linear_attention(const HipLayerWeights &lw,
 				 HipLayerState &st,
@@ -6867,7 +6874,8 @@ private:
 				const unsigned int shared_bytes = align16_u32(
 					(2u * static_cast<size_t>(cfg_.ssm_key_dim) +
 					 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
-				rc = launch(fn_deltanet_, cfg_.ssm_val_heads, 1u, 128u, shared_bytes,
+				rc = launch(fn_deltanet_, cfg_.ssm_val_heads, 1u, deltanet_block_threads(),
+					    shared_bytes,
 					    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
 					    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, delta_s_slot, lin_y_buf_,
 					    st.hist_s ? st.hist_s : dummy_buf_,
@@ -6920,7 +6928,8 @@ private:
 				 static_cast<size_t>(cfg_.ssm_val_dim)) * sizeof(float));
 			const uint32_t g_sig  = cfg_.ssm_gate_sigmoid ? 1u : 0u;
 			const uint32_t vh_int = cfg_.ssm_v_head_interleaved ? 1u : 0u;
-			rc = launch(fn_deltanet_batched_, cfg_.ssm_val_heads, n_items, 128u, shared_bytes,
+			rc = launch(fn_deltanet_batched_, cfg_.ssm_val_heads, n_items, deltanet_block_threads(),
+				    shared_bytes,
 				    lin_qkv_conv_buf_, lin_z_buf_, lin_a_buf_, lin_b_buf_,
 				    lw.ssm_dt_bias, lw.ssm_a, lw.ssm_norm_w, st.delta_s, lin_y_buf_,
 				    batch_slots_buf_, n_items, cfg_.ssm_qkv_dim, cfg_.ssm_inner_dim,

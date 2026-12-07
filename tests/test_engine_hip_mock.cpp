@@ -8134,7 +8134,7 @@ void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 	auto hip = fx.backend(1024u, 1u);
 	CHECK(hip != nullptr);
 
-	/* Fewer than 512 KV rows: one attention pass. */
+	/* Fewer than 128 KV rows: one attention pass. */
 	s->graph_node_log_count = 0;
 	CHECK_EQ(fx.decode(*hip, 0u, 10u), 0);
 	CHECK_EQ(s->captures, 1);
@@ -8145,7 +8145,7 @@ void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 		CHECK_EQ(count_kernel(nodes, "gqa_splitk_reduce"), 0);
 	}
 
-	/* 601 KV rows: two attention splits (grid z) merged by the reduce kernel. */
+	/* 601 KV rows: floor(601 / 64) = 9 attention splits (grid z) merged by the reduce kernel. */
 	s->graph_node_log_count = 0;
 	s->copy_log_count       = 0;
 	CHECK_EQ(fx.decode(*hip, 0u, 600u), 0);
@@ -8160,8 +8160,8 @@ void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 		for (const NodeView &n : nodes) {
 			if (n.name != "gqa_attention_paged_splitk_ind")
 				continue;
-			CHECK_EQ(n.g[2], 2u);
-			CHECK_EQ(n.a[16], 2u); /* n_splits */
+			CHECK_EQ(n.g[2], 9u);
+			CHECK_EQ(n.a[16], 9u); /* n_splits */
 			CHECK_EQ(n.a[kAttnStepArg], reinterpret_cast<uintptr_t>(dev));
 		}
 	}
@@ -8173,7 +8173,7 @@ void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 	CHECK_EQ(s->graph_launches, 4);
 	CHECK_EQ(s->live_graph_execs, 2);
 
-	/* 801 KV rows: three splits. */
+	/* 801 KV rows: floor(801 / 64) = 12 splits. */
 	s->graph_node_log_count = 0;
 	CHECK_EQ(fx.decode(*hip, 0u, 800u), 0);
 	CHECK_EQ(s->captures, 3);
@@ -8183,8 +8183,8 @@ void test_hip_graph_split_k_shapes(const std::string &mock_lib_path,
 		CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_splitk_ind"), 2);
 		for (const NodeView &n : nodes) {
 			if (n.name == "gqa_attention_paged_splitk_ind") {
-				CHECK_EQ(n.g[2], 3u);
-				CHECK_EQ(n.a[16], 3u);
+				CHECK_EQ(n.g[2], 12u);
+				CHECK_EQ(n.a[16], 12u);
 			}
 		}
 	}
@@ -9344,6 +9344,156 @@ void test_hip_ring2_glue_fusion(const std::string &mock_lib_path,
 			hip.reset();
 		}
 		CHECK_EQ(s->active_allocs, 0);
+	}
+}
+
+/* Ring 3: Split-K threshold lowered to 128 (eager & HIP Graph *_ind) and DeltaNet 512-thread register-tiled fast path. */
+void test_hip_ring3_attn_and_deltanet_dispatch(const std::string &mock_lib_path,
+						  const std::string &hsaco_path,
+						  mock_hip_state *(*get_state)(),
+						  void (*reset_state)())
+{
+	void *mock = dlopen(mock_lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+	CHECK(mock != nullptr);
+	CHECK(register_graph_signatures(mock));
+
+	/* (a) Split-K activates at seq_len=128..256 on B=1 (eager and HIP Graph *_ind), single-pass below 128. */
+	GraphDecodeFixture fx;
+	fx.lib   = mock_lib_path;
+	fx.hsaco = hsaco_path;
+	CHECK(fx.open());
+
+	/* Eager path */
+	{
+		ScopedGraphEnv off("1");
+		reset_state();
+		mock_hip_state *s = get_state();
+		auto hip = fx.backend(512u, 1u);
+		CHECK(hip != nullptr);
+
+		s->launch_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 126u), 0); /* seq_len=127 < 128 -> single-pass */
+		{
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "gqa_attention_paged"), 2);
+			CHECK_EQ(count_kernel(launches, "gqa_attention_paged_splitk"), 0);
+			CHECK_EQ(count_kernel(launches, "gqa_splitk_reduce"), 0);
+		}
+
+		for (const auto &tc : std::array<std::pair<uint32_t, uint32_t>, 2>{{{127u, 2u}, {255u, 4u}}}) {
+			s->launch_log_count = 0;
+			CHECK_EQ(fx.decode(*hip, 0u, tc.first), 0);
+			const auto launches = host_launches(s);
+			CHECK_EQ(count_kernel(launches, "gqa_attention_paged"), 0);
+			CHECK_EQ(count_kernel(launches, "gqa_attention_paged_splitk"), 2);
+			CHECK_EQ(count_kernel(launches, "gqa_splitk_reduce"), 2);
+			for (const NodeView &n : launches) {
+				if (n.name == "gqa_attention_paged_splitk")
+					CHECK_EQ(n.g[2], tc.second);
+			}
+		}
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* HIP Graph *_ind path */
+	{
+		ScopedGraphEnv on(nullptr);
+		reset_state();
+		mock_hip_state *s = get_state();
+		auto hip = fx.backend(512u, 1u);
+		CHECK(hip != nullptr);
+
+		s->graph_node_log_count = 0;
+		CHECK_EQ(fx.decode(*hip, 0u, 126u), 0); /* seq_len=127 < 128 */
+		{
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_ind"), 2);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_splitk_ind"), 0);
+			CHECK_EQ(count_kernel(nodes, "gqa_splitk_reduce"), 0);
+		}
+
+		for (const auto &tc : std::array<std::pair<uint32_t, uint32_t>, 3>{{{127u, 2u}, {191u, 3u}, {255u, 4u}}}) {
+			s->graph_node_log_count = 0;
+			CHECK_EQ(fx.decode(*hip, 0u, tc.first), 0);
+			const auto nodes = graph_nodes(s);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_ind"), 0);
+			CHECK_EQ(count_kernel(nodes, "gqa_attention_paged_splitk_ind"), 2);
+			CHECK_EQ(count_kernel(nodes, "gqa_splitk_reduce"), 2);
+			for (const NodeView &n : nodes) {
+				if (n.name == "gqa_attention_paged_splitk_ind")
+					CHECK_EQ(n.g[2], tc.second);
+			}
+		}
+		hip.reset();
+		CHECK_EQ(s->active_allocs, 0);
+	}
+
+	/* (b) DeltaNet decode launches blockDim.x == 512 for k_dim <= 128 && v_dim <= 128 (single & batched)
+	 *     and falls back to blockDim.x == 128 when either k_dim > 128 or v_dim > 128. */
+	struct DeltaNetCase {
+		uint32_t kd;
+		uint32_t vd;
+		unsigned expected_bx;
+	};
+	const DeltaNetCase dn_cases[] = {
+		{128u, 128u, 512u},
+		{64u,  64u,  512u},
+		{160u, 128u, 128u},
+		{128u, 160u, 128u},
+	};
+	for (const DeltaNetCase &dc : dn_cases) {
+		TempFile tf;
+		write_minimal_qwen35_gguf(tf, 64u, dc.kd, dc.vd);
+		GgufFile    g;
+		ModelConfig c;
+		CHECK(g.open(tf.path) == 0);
+		CHECK(g.parse_model_config(c) == 0);
+
+		ScopedGraphEnv off("1");
+		reset_state();
+		mock_hip_state *s = get_state();
+		{
+			auto hip = create_hip_backend(mock_lib_path, hsaco_path);
+			CHECK(hip != nullptr);
+			CHECK(hip->load_model(g, c, 0u, c.n_layers, true, true) == 0);
+			CHECK(hip->alloc_state_slots(32u, 2u) == 0);
+
+			const int32_t tok = 2;
+			CHECK(hip->embed_tokens(&tok, 1u) == 0);
+			s->launch_log_count = 0;
+			CHECK(hip->run_layer_range_slot(0u, c.n_layers, 0u, 0u, 1u) == 0);
+			{
+				const auto launches = host_launches(s);
+				int found = 0;
+				for (const NodeView &n : launches) {
+					if (n.name == "deltanet_recurrence_norm") {
+						CHECK_EQ(n.b[0], dc.expected_bx);
+						found++;
+					}
+				}
+				CHECK_EQ(found, 1);
+			}
+
+			const BatchItem items[2] = {{0u, 1u}, {1u, 0u}};
+			const int32_t   btoks[2] = {3, 4};
+			CHECK(hip->reserve_batch_kv_blocks(items, 2u) == 0);
+			CHECK(hip->embed_tokens(btoks, 2u) == 0);
+			s->launch_log_count = 0;
+			CHECK(hip->run_layer_range_batched(0u, c.n_layers, items, 2u) == 0);
+			{
+				const auto launches = host_launches(s);
+				int found = 0;
+				for (const NodeView &n : launches) {
+					if (n.name == "deltanet_recurrence_norm_batched") {
+						CHECK_EQ(n.b[0], dc.expected_bx);
+						found++;
+					}
+				}
+				CHECK_EQ(found, 1);
+			}
+		}
+		CHECK_EQ(get_state()->active_allocs, 0);
 	}
 }
 
@@ -11775,7 +11925,7 @@ void run_tests(const std::string &mock_lib_path)
 				CHECK(hip->layer_state_bytes(0u, 10u) == exp_bytes);
 			}
 
-			/* 12c. Dirty block-table H2D sync ONLY on block boundaries + Adaptive Split-K (< 512 vs >= 512) */
+			/* 12c. Dirty block-table H2D sync ONLY on block boundaries + Adaptive Split-K (< 128 vs >= 128) */
 			KvPoolConfig long_cfg{768u, 2u, 1536u, KvCacheType::Q8_0, KvCacheType::Q8_0};
 			CHECK(hip->alloc_state_paged(long_cfg) == 0);
 
@@ -11831,17 +11981,17 @@ void run_tests(const std::string &mock_lib_path)
 			st->fail_memcpy_after = -1;
 			CHECK(hip->run_layer_range_batched(0u, q3_hd64_cfg.n_layers, grow_both, 2u) == 0);
 
-			/* Boundary check: pos=510 (seq_len=511 < 512) stays single-pass gqa_attention_paged */
+			/* Boundary check: pos=126 (seq_len=127 < 128) stays single-pass gqa_attention_paged */
 			CHECK(hip->embed_tokens(&tok, 1u) == 0);
 			st->launch_gqa_paged = 0;
 			st->launch_gqa_paged_splitk = 0;
 			st->launch_gqa_splitk_reduce = 0;
-			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 510u, 1u) == 0);
+			CHECK(hip->run_layer_range_slot(0u, q3_hd64_cfg.n_layers, 0u, 126u, 1u) == 0);
 			CHECK(st->launch_gqa_paged == 2);
 			CHECK(st->launch_gqa_paged_splitk == 0);
 			CHECK(st->launch_gqa_splitk_reduce == 0);
 
-			/* Long sequence pos=600 (seq_len=601 >= 512): dispatches gqa_attention_paged_splitk + gqa_splitk_reduce! */
+			/* Long sequence pos=600 (seq_len=601 >= 128): dispatches gqa_attention_paged_splitk + gqa_splitk_reduce! */
 			st->launch_gqa_paged = 0;
 			st->launch_gqa_paged_splitk = 0;
 			st->launch_gqa_splitk_reduce = 0;
@@ -12354,6 +12504,7 @@ void run_tests(const std::string &mock_lib_path)
 	test_hip_graph_per_backend_option(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_ring1_gpu_sample_and_full_graph(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 	test_hip_ring2_glue_fusion(mock_lib_path, elf_hsaco.path, get_state, reset_state);
+	test_hip_ring3_attn_and_deltanet_dispatch(mock_lib_path, elf_hsaco.path, get_state, reset_state);
 
 	/* 16. Native FP4 (NVFP4 block-16 & OCP MXFP4 block-32) registry, multi-plane accounting, GEMV/WMMA & MoE */
 	test_hip_fp4_registry();

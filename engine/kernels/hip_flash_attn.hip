@@ -138,9 +138,39 @@ __device__ __forceinline__ void fa_stage_kv_rows(_Float16      *sh,
 						 uint32_t       n_valid,
 						 uint32_t       tid)
 {
+	const uint32_t last = n_valid - 1u; /* n_valid >= 1 */
+	if constexpr (KV_TYPE == KV_TYPE_F16 && (D & 3u) == 0u) {
+		if (((reinterpret_cast<uintptr_t>(pool) & 7u) == 0u) && ((row_bytes & 7u) == 0u)) {
+			constexpr uint32_t QUADS_D = D / 4u;
+			constexpr uint32_t QITERS  = (FA_BC * QUADS_D) / FA_THREADS; /* D / 32 */
+#pragma unroll
+			for (uint32_t i = 0u; i < QITERS; i++) {
+				const uint32_t quad = tid + i * FA_THREADS;
+				const uint32_t k    = quad / QUADS_D;         /* key row inside the block */
+				const uint32_t d    = (quad % QUADS_D) * 4u;  /* 4-aligned head-dim col   */
+				const uint8_t *row  = pool + kv_pool_row_offset(phys, kvh, (k < n_valid) ? k : last,
+										n_kv_heads, row_bytes);
+				const uint2 raw = *reinterpret_cast<const uint2 *>(row + static_cast<uint64_t>(d) * 2ull);
+				const uint2 pk  = (k < n_valid) ? raw : make_uint2(0u, 0u);
+				if constexpr (TRANSPOSED) {
+					const uint16_t h0 = static_cast<uint16_t>(pk.x & 0xFFFFu);
+					const uint16_t h1 = static_cast<uint16_t>(pk.x >> 16);
+					const uint16_t h2 = static_cast<uint16_t>(pk.y & 0xFFFFu);
+					const uint16_t h3 = static_cast<uint16_t>(pk.y >> 16);
+					__builtin_memcpy(sh + (d + 0u) * FA_P_LD + k, &h0, sizeof(h0));
+					__builtin_memcpy(sh + (d + 1u) * FA_P_LD + k, &h1, sizeof(h1));
+					__builtin_memcpy(sh + (d + 2u) * FA_P_LD + k, &h2, sizeof(h2));
+					__builtin_memcpy(sh + (d + 3u) * FA_P_LD + k, &h3, sizeof(h3));
+				} else {
+					__builtin_memcpy(sh + k * (D + 8u) + d, &pk, sizeof(pk));
+				}
+			}
+			return;
+		}
+	}
+
 	constexpr uint32_t HALF_D = D / 2u;
 	constexpr uint32_t ITERS  = (FA_BC * HALF_D) / FA_THREADS; /* D / 16 */
-	const uint32_t     last   = n_valid - 1u;                  /* n_valid >= 1 */
 #pragma unroll
 	for (uint32_t i = 0u; i < ITERS; i++) {
 		const uint32_t pair = tid + i * FA_THREADS;
