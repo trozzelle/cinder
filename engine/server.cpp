@@ -119,12 +119,140 @@ bool peer_disconnected(int fd)
 	return false;
 }
 
+struct CorsReplyPolicy {
+	std::string allow_origin;
+	bool        vary            = false;
+	bool        allow_scope_hdr = false;
+	bool        is_preflight    = false;
+};
+
+thread_local CorsReplyPolicy g_cors_reply_policy;
+
+struct ScopedCorsReplyPolicy {
+	CorsReplyPolicy prev;
+	explicit ScopedCorsReplyPolicy(CorsReplyPolicy next) : prev(std::move(g_cors_reply_policy))
+	{
+		g_cors_reply_policy = std::move(next);
+	}
+	~ScopedCorsReplyPolicy() { g_cors_reply_policy = std::move(prev); }
+	ScopedCorsReplyPolicy(const ScopedCorsReplyPolicy &)            = delete;
+	ScopedCorsReplyPolicy &operator=(const ScopedCorsReplyPolicy &) = delete;
+};
+
+bool is_valid_http_origin_literal(std::string_view origin)
+{
+	if (origin.empty())
+		return false;
+	for (unsigned char c : origin) {
+		if (c <= 0x20u || c >= 0x7Fu)
+			return false;
+	}
+	const size_t sep = origin.find("://");
+	if (sep == std::string_view::npos)
+		return false;
+	const std::string scheme = lower_ascii(origin.substr(0u, sep));
+	if (scheme != "http" && scheme != "https")
+		return false;
+	const std::string_view auth = origin.substr(sep + 3u);
+	if (auth.empty() ||
+	    auth.find('/') != std::string_view::npos ||
+	    auth.find('?') != std::string_view::npos ||
+	    auth.find('#') != std::string_view::npos ||
+	    auth.find('@') != std::string_view::npos)
+		return false;
+	return true;
+}
+
+int parse_cors_origin_config(const std::string &raw,
+			     bool &wildcard_out,
+			     std::vector<std::string> &allowed_out,
+			     std::string *err)
+{
+	wildcard_out = false;
+	allowed_out.clear();
+	std::string trimmed = trim_ws(raw);
+	if (trimmed.empty())
+		return 0;
+	if (trimmed == "*") {
+		wildcard_out = true;
+		return 0;
+	}
+	size_t pos = 0u;
+	while (pos <= trimmed.size()) {
+		size_t comma = trimmed.find(',', pos);
+		std::string tok = trim_ws(comma == std::string::npos
+						  ? std::string_view(trimmed).substr(pos)
+						  : std::string_view(trimmed).substr(pos, comma - pos));
+		if (!is_valid_http_origin_literal(tok)) {
+			set_err(err, "invalid --cors-origin entry '" + tok +
+				     "' (expected '*' or comma-separated http(s)://<host>[:port] origins)");
+			return -EINVAL;
+		}
+		allowed_out.push_back(std::move(tok));
+		if (comma == std::string::npos)
+			break;
+		pos = comma + 1u;
+	}
+	return 0;
+}
+
+void evaluate_cors_policy(const std::unordered_map<std::string, std::string> &headers,
+			  bool cors_wildcard,
+			  const std::vector<std::string> &cors_allowed,
+			  CorsReplyPolicy &policy_out,
+			  bool &origin_rejected_out)
+{
+	policy_out          = CorsReplyPolicy{};
+	origin_rejected_out = false;
+
+	auto oit = headers.find("origin");
+	if (oit == headers.end()) {
+		if (cors_wildcard)
+			policy_out.allow_origin = "*";
+		return;
+	}
+
+	const std::string &req_origin = oit->second;
+	if (req_origin.find('\r') != std::string::npos || req_origin.find('\n') != std::string::npos) {
+		origin_rejected_out = true;
+		return;
+	}
+	const bool loopback_origin = scope::is_loopback_origin(req_origin);
+	if (cors_wildcard) {
+		policy_out.allow_origin    = "*";
+		policy_out.allow_scope_hdr = loopback_origin;
+		return;
+	}
+	if (!cors_allowed.empty()) {
+		for (const auto &allowed : cors_allowed) {
+			if (allowed == req_origin) {
+				policy_out.allow_origin    = req_origin;
+				policy_out.vary            = true;
+				policy_out.allow_scope_hdr = loopback_origin;
+				return;
+			}
+		}
+		origin_rejected_out = true;
+		return;
+	}
+	/* Default policy: allow loopback browser origins only, never external origins. */
+	if (loopback_origin) {
+		policy_out.allow_origin    = req_origin;
+		policy_out.vary            = true;
+		policy_out.allow_scope_hdr = true;
+		return;
+	}
+	origin_rejected_out = true;
+}
+
 const char *http_status_text(int code)
 {
 	switch (code) {
 	case 200: return "OK";
 	case 204: return "No Content";
 	case 400: return "Bad Request";
+	case 401: return "Unauthorized";
+	case 403: return "Forbidden";
 	case 404: return "Not Found";
 	case 405: return "Method Not Allowed";
 	case 413: return "Payload Too Large";
@@ -143,12 +271,21 @@ void send_http_response(int fd,
 	std::ostringstream ss;
 	ss << "HTTP/1.1 " << code << " " << http_status_text(code) << "\r\n"
 	   << "Content-Type: " << content_type << "\r\n"
-	   << "Content-Length: " << body.size() << "\r\n"
-	   << "Access-Control-Allow-Origin: *\r\n"
-	   << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, "
-	      "Anthropic-Dangerous-Direct-Browser-Access, X-Scope-Trace, X-Scope-Trace-Client, X-Scope-Steer, X-Scope-Edit\r\n"
-	   << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-	   << "Connection: close\r\n\r\n";
+	   << "Content-Length: " << body.size() << "\r\n";
+	if (!g_cors_reply_policy.allow_origin.empty()) {
+		ss << "Access-Control-Allow-Origin: " << g_cors_reply_policy.allow_origin << "\r\n";
+		if (g_cors_reply_policy.vary)
+			ss << "Vary: Origin\r\n";
+		if (g_cors_reply_policy.is_preflight) {
+			ss << "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Anthropic-Version, "
+			      "Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access";
+			if (g_cors_reply_policy.allow_scope_hdr)
+				ss << ", X-Scope-Trace, X-Scope-Trace-Client, X-Scope-Steer, X-Scope-Edit";
+			ss << "\r\n";
+			ss << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+		}
+	}
+	ss << "Connection: close\r\n\r\n";
 	std::string hdr = ss.str();
 	(void)send_all(fd, hdr.data(), hdr.size());
 	if (!body.empty())
@@ -167,14 +304,19 @@ void send_json_error(int fd, int code, const std::string &msg, const char *err_t
 
 bool start_sse_response(int fd)
 {
-	const char *hdr =
-		"HTTP/1.1 200 OK\r\n"
-		"Content-Type: text/event-stream; charset=utf-8\r\n"
-		"Cache-Control: no-cache\r\n"
-		"Transfer-Encoding: chunked\r\n"
-		"Access-Control-Allow-Origin: *\r\n"
-		"Connection: close\r\n\r\n";
-	return send_all(fd, hdr, std::strlen(hdr));
+	std::ostringstream ss;
+	ss << "HTTP/1.1 200 OK\r\n"
+	   << "Content-Type: text/event-stream; charset=utf-8\r\n"
+	   << "Cache-Control: no-cache\r\n"
+	   << "Transfer-Encoding: chunked\r\n";
+	if (!g_cors_reply_policy.allow_origin.empty()) {
+		ss << "Access-Control-Allow-Origin: " << g_cors_reply_policy.allow_origin << "\r\n";
+		if (g_cors_reply_policy.vary)
+			ss << "Vary: Origin\r\n";
+	}
+	ss << "Connection: close\r\n\r\n";
+	std::string hdr = ss.str();
+	return send_all(fd, hdr.data(), hdr.size());
 }
 
 struct SseStream {
@@ -502,6 +644,9 @@ int read_http_request(int fd, HttpRequest &out)
 				return 400;
 			std::string k = lower_ascii(raw_name);
 			std::string v = trim_ws(line.substr(colon + 1u));
+			if ((k == "host" || k == "origin" || k == "sec-fetch-site") &&
+			    out.headers.find(k) != out.headers.end())
+				return 400;
 			out.headers[k] = v;
 			if (k == "content-length") {
 				if (has_content_len || v.empty())
@@ -1252,14 +1397,25 @@ int CinderServer::start(const ServerOptions &opts, std::string *err)
 {
 	stop();
 
-	opts_        = opts;
+	opts_ = opts;
+	{
+		std::string h = trim_ws(opts_.host);
+		if (h.empty()) {
+			bound_loopback_ = true;
+		} else if (h.find(':') != std::string::npos && h.front() != '[') {
+			bound_loopback_ = scope::is_loopback_host_header("[" + h + "]");
+		} else {
+			bound_loopback_ = scope::is_loopback_host_header(h);
+		}
+	}
+	if (int crc = parse_cors_origin_config(opts_.cors_origin, cors_wildcard_, cors_allowed_origins_, err); crc != 0)
+		return crc;
 	model_alias_ = opts_.model_alias.empty()
 		       ? engine::derive_default_model_alias(opts_.engine.model_path)
 		       : opts_.model_alias;
 	if (opts_.max_queue == 0u)
 		opts_.max_queue = 16u;
 	max_conns_ = std::max<uint32_t>(64u, opts_.max_queue * 4u + 16u);
-
 	if (::pipe(wake_pipe_) != 0) {
 		set_err(err, "pipe() failed");
 		return -errno;
@@ -2068,6 +2224,7 @@ std::shared_ptr<const TokenTrie> CinderServer::token_trie()
 
 void CinderServer::handle_connection(int fd)
 {
+	ScopedCorsReplyPolicy cors_guard{CorsReplyPolicy{}};
 	HttpRequest req;
 	int rrc = read_http_request(fd, req);
 	if (rrc < 0)
@@ -2081,6 +2238,67 @@ void CinderServer::handle_connection(int fd)
 		return;
 	}
 
+	/* Scope routes enforce their own strict loopback peer + Host + Origin + Sec-Fetch-Site gate
+	 * (including OPTIONS preflight) and never inherit --cors-origin. */
+	if (req.path.rfind("/scope/", 0u) == 0u) {
+		const Phase p = phase_.load(std::memory_order_acquire);
+		scope::ScopeStatusSnapshot snap;
+		snap.ready           = (p == Phase::Ready);
+		snap.model_name      = model_alias_;
+		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
+		if (snap.ready) {
+			snap.reasoning = reasoning_enabled_for_model();
+			if (snap.reasoning)
+				snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
+		}
+		if (scope_server_)
+			scope_server_->handle_http(fd, req.method, req.path, req.query, req.body, snap, stop_requested_, req.headers);
+		return;
+	}
+
+	CorsReplyPolicy cors_pol{};
+	bool            origin_rejected = false;
+	evaluate_cors_policy(req.headers, cors_wildcard_, cors_allowed_origins_, cors_pol, origin_rejected);
+	g_cors_reply_policy = cors_pol;
+
+	auto send_forbidden = [&](const std::string &msg) {
+		g_cors_reply_policy = CorsReplyPolicy{};
+		if (req.path == "/v1/messages")
+			send_anthropic_error(fd, 403, msg);
+		else
+			send_json_error(fd, 403, msg, "forbidden");
+	};
+	/* Block DNS rebinding on loopback listeners (when a non-loopback Host header is sent). */
+	if (bound_loopback_) {
+		if (auto hit = req.headers.find("host"); hit != req.headers.end() &&
+		    !scope::is_loopback_host_header(hit->second)) {
+			send_forbidden("non-loopback Host header rejected on loopback listener");
+			return;
+		}
+	}
+
+	if (req.method == "OPTIONS") {
+		if (origin_rejected) {
+			send_forbidden("origin not allowed by CORS policy");
+			return;
+		}
+		g_cors_reply_policy.is_preflight = true;
+		send_http_response(fd, 204, "text/plain", "");
+		return;
+	}
+
+	/* Reject cross-origin/cross-site browser POSTs (stops simple-request CSRF even without preflight). */
+	if (req.method == "POST") {
+		if (origin_rejected) {
+			send_forbidden("origin not allowed by CORS policy");
+			return;
+		}
+		if (!cors_wildcard_ && cors_allowed_origins_.empty() && scope::is_cross_site_fetch(req.headers)) {
+			send_forbidden("cross-site browser POST rejected");
+			return;
+		}
+	}
+
 	auto require_method = [&](const char *expected) -> bool {
 		if (req.method != expected) {
 			send_json_error(fd, 405, "method not allowed");
@@ -2089,10 +2307,6 @@ void CinderServer::handle_connection(int fd)
 		return true;
 	};
 
-	if (req.method == "OPTIONS") {
-		send_http_response(fd, 204, "text/plain", "");
-		return;
-	}
 	if (req.path == "/health" || req.path == "/v1/health") {
 		if (!require_method("GET"))
 			return;
@@ -2117,21 +2331,6 @@ void CinderServer::handle_connection(int fd)
 		if (!require_method("GET"))
 			return;
 		send_http_response(fd, 200, "text/plain; version=0.0.4; charset=utf-8", format_metrics());
-		return;
-	}
-	if (req.path.rfind("/scope/", 0u) == 0u) {
-		const Phase p = phase_.load(std::memory_order_acquire);
-		scope::ScopeStatusSnapshot snap;
-		snap.ready           = (p == Phase::Ready);
-		snap.model_name      = model_alias_;
-		snap.active_requests = active_requests_.load(std::memory_order_relaxed);
-		if (snap.ready) {
-			snap.reasoning = reasoning_enabled_for_model();
-			if (snap.reasoning)
-				snap.thinking_format = (opts_.reasoning_format == ReasoningFormat::DeepSeek) ? "deepseek" : "qwen";
-		}
-		if (scope_server_)
-			scope_server_->handle_http(fd, req.method, req.path, req.query, req.body, snap, stop_requested_);
 		return;
 	}
 	if (req.path == "/v1/chat/completions") {

@@ -53,17 +53,22 @@ bool send_sse_chunk(int fd, const std::string &payload)
 	return write_all_fd(fd, "\r\n", 2u);
 }
 
-bool send_sse_headers(int fd)
+bool send_sse_headers(int fd, const std::string &cors_origin)
 {
-	static constexpr const char kHdr[] =
+	std::string hdr =
 	    "HTTP/1.1 200 OK\r\n"
 	    "Content-Type: text/event-stream; charset=utf-8\r\n"
 	    "Cache-Control: no-cache\r\n"
 	    "Connection: close\r\n"
-	    "Transfer-Encoding: chunked\r\n"
-	    "Access-Control-Allow-Origin: *\r\n"
-	    "\r\n";
-	return write_all_fd(fd, kHdr, sizeof(kHdr) - 1u);
+	    "Transfer-Encoding: chunked\r\n";
+	if (!cors_origin.empty() &&
+	    cors_origin.find('\r') == std::string::npos &&
+	    cors_origin.find('\n') == std::string::npos) {
+		hdr += "Access-Control-Allow-Origin: " + cors_origin + "\r\n";
+		hdr += "Vary: Origin\r\n";
+	}
+	hdr += "\r\n";
+	return write_all_fd(fd, hdr.data(), hdr.size());
 }
 } /* namespace */
 
@@ -284,7 +289,7 @@ uint64_t ScopeLiveHub::subscribe(const std::string &client_id,
 	return id;
 }
 
-void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_stop)
+void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_stop, const std::string &cors_origin)
 {
 	std::shared_ptr<Subscriber> sub;
 	{
@@ -295,7 +300,7 @@ void ScopeLiveHub::serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_sto
 		sub = it->second;
 	}
 
-	if (!send_sse_headers(sub->fd)) {
+	if (!send_sse_headers(sub->fd, cors_origin)) {
 		unsubscribe(sub_id);
 		return;
 	}

@@ -216,8 +216,63 @@ static void test_helpers()
 	hdrs["x-scope-trace"] = "off";
 	parsed                = parse_scope_headers(hdrs);
 	assert(!parsed.trace);
-}
 
+	/* Loopback Host / Origin / Sec-Fetch-Site validation */
+	assert(is_loopback_host_header("localhost"));
+	assert(is_loopback_host_header("LOCALHOST:18080"));
+	assert(is_loopback_host_header("127.0.0.1"));
+	assert(is_loopback_host_header("127.0.0.1:8080"));
+	assert(is_loopback_host_header("127.1.2.3:9"));
+	assert(is_loopback_host_header("[::1]"));
+	assert(is_loopback_host_header("[::1]:18080"));
+	assert(is_loopback_host_header("[::ffff:127.0.0.1]:18080"));
+	assert(!is_loopback_host_header(""));
+	assert(!is_loopback_host_header("evil.example"));
+	assert(!is_loopback_host_header("evil.example:18080"));
+	assert(!is_loopback_host_header("localhost.evil.example"));
+	assert(!is_loopback_host_header("127.0.0.1.evil.example"));
+	assert(!is_loopback_host_header("192.168.1.10:18080"));
+	assert(!is_loopback_host_header("[::2]:18080"));
+	assert(!is_loopback_host_header("localhost:0"));
+	assert(!is_loopback_host_header("localhost:70000"));
+	assert(!is_loopback_host_header("user@127.0.0.1"));
+	assert(!is_loopback_host_header("127.0.0.1/path"));
+
+	assert(is_loopback_origin("http://localhost"));
+	assert(is_loopback_origin("http://localhost:3000"));
+	assert(is_loopback_origin("https://127.0.0.1:8443"));
+	assert(is_loopback_origin("http://[::1]:5173"));
+	assert(!is_loopback_origin(""));
+	assert(!is_loopback_origin("null"));
+	assert(!is_loopback_origin("https://evil.example"));
+	assert(!is_loopback_origin("http://localhost:3000/extra"));
+	assert(!is_loopback_origin("file:///etc/passwd"));
+	assert(!is_loopback_origin("http://localhost.evil.example"));
+
+	{
+		std::unordered_map<std::string, std::string> h;
+		std::string err_s, ao;
+		h["host"] = "127.0.0.1:18080";
+		assert(validate_scope_request_headers(h, &err_s, &ao));
+		assert(ao.empty());
+
+		h["origin"] = "http://localhost:3000";
+		assert(validate_scope_request_headers(h, &err_s, &ao));
+		assert(ao == "http://localhost:3000");
+
+		h["origin"] = "https://evil.example";
+		assert(!validate_scope_request_headers(h, &err_s, &ao));
+		assert(ao.empty());
+
+		h.erase("origin");
+		h["sec-fetch-site"] = "cross-site";
+		assert(!validate_scope_request_headers(h, &err_s, &ao));
+
+		h.erase("sec-fetch-site");
+		h["host"] = "rebind.evil.example:18080";
+		assert(!validate_scope_request_headers(h, &err_s, &ao));
+	}
+}
 static void test_server_integration()
 {
 	const fs::path gguf_path = g_tmp_root / "model.gguf";
@@ -247,6 +302,7 @@ static void test_server_integration()
 		assert(resp.find("200 OK") != std::string::npos);
 		size_t body_pos = resp.find("\r\n\r\n");
 		assert(body_pos != std::string::npos);
+		assert(resp.find("Access-Control-Allow-Origin") == std::string::npos);
 		JsonValue j;
 		assert(json_parse(resp.substr(body_pos + 4u), j) == 0);
 		assert(j["engine"].as_string() == "cinder");
@@ -254,6 +310,59 @@ static void test_server_integration()
 		assert(j["models"].as_array()[0]["name"].as_string() == "synth-scope");
 		assert(j["chat"]["synth-scope"]["tested"].as_bool() == true);
 		assert(j["chat"]["synth-scope"]["edit"].as_bool() == false);
+	}
+
+	/* 1b. Browser-origin, DNS-rebinding Host, Sec-Fetch-Site, and OPTIONS guards on /scope/api/ */
+	{
+		/* Loopback Origin is allowed and reflected with Vary: Origin */
+		std::string ok_orig = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n");
+		assert(ok_orig.find("200 OK") != std::string::npos);
+		assert(ok_orig.find("Access-Control-Allow-Origin: http://localhost:3000\r\n") != std::string::npos);
+		assert(ok_orig.find("Vary: Origin\r\n") != std::string::npos);
+
+		/* Non-loopback Origin is rejected with 403 and no ACAO */
+		std::string bad_orig = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n");
+		assert(bad_orig.find("403 Forbidden") != std::string::npos);
+		assert(bad_orig.find("Access-Control-Allow-Origin") == std::string::npos);
+
+		/* Sandboxed Origin: null is rejected with 403 */
+		std::string null_orig = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: null\r\nConnection: close\r\n\r\n");
+		assert(null_orig.find("403 Forbidden") != std::string::npos);
+		assert(null_orig.find("Access-Control-Allow-Origin") == std::string::npos);
+
+		/* DNS-rebinding Host header is rejected with 403 */
+		std::string bad_host = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: evil.example:18080\r\nConnection: close\r\n\r\n");
+		assert(bad_host.find("403 Forbidden") != std::string::npos);
+		assert(bad_host.find("Access-Control-Allow-Origin") == std::string::npos);
+
+		/* Cross-site fetch metadata is rejected with 403 */
+		std::string xsite = http_request(port,
+			"GET /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n");
+		assert(xsite.find("403 Forbidden") != std::string::npos);
+
+		/* Mutating/file-probing POST with non-loopback Origin is rejected before touching filesystem */
+		const std::string learn_body = R"({"source":"/etc/passwd"})";
+		std::string bad_post = http_request(port,
+			"POST /scope/api/lens/learn HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n"
+			"Content-Type: application/json\r\nContent-Length: " + std::to_string(learn_body.size()) +
+			"\r\nConnection: close\r\n\r\n" + learn_body);
+		assert(bad_post.find("403 Forbidden") != std::string::npos);
+		assert(bad_post.find("Access-Control-Allow-Origin") == std::string::npos);
+
+		/* OPTIONS preflight on /scope/api/ reflects loopback Origin and rejects external Origin */
+		std::string opt_ok = http_request(port,
+			"OPTIONS /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:5173\r\nConnection: close\r\n\r\n");
+		assert(opt_ok.find("204 No Content") != std::string::npos);
+		assert(opt_ok.find("Access-Control-Allow-Origin: http://127.0.0.1:5173\r\n") != std::string::npos);
+
+		std::string opt_bad = http_request(port,
+			"OPTIONS /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n");
+		assert(opt_bad.find("403 Forbidden") != std::string::npos);
+		assert(opt_bad.find("Access-Control-Allow-Origin") == std::string::npos);
 	}
 
 	/* 2. GET /scope/api/unknown -> 404, GET /scope/api/jobs -> 200, GET /scope/api/traces/... -> 501 */
@@ -289,7 +398,7 @@ static void test_server_integration()
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 		assert(sse_buf.find("200 OK") != std::string::npos);
-
+		assert(sse_buf.find("Access-Control-Allow-Origin") == std::string::npos);
 		/* Verify status.active stays 0 while an SSE subscriber is idle (tracks replies, not subscribers). */
 		{
 			std::string st_resp = http_request(port, "GET /scope/api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");

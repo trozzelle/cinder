@@ -65,7 +65,7 @@ public:
 	                   bool               want_writes,
 	                   int                fd);
 
-	void serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_stop);
+	void serve_sse_loop(uint64_t sub_id, std::atomic<bool> &server_stop, const std::string &cors_origin = "");
 	void unsubscribe(uint64_t sub_id);
 
 	void broadcast_start(const std::string &client_id,
