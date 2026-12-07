@@ -30,13 +30,14 @@ Platform constraints, supported GPU hardware, Thunderbolt 5 enclosure notes, and
 
 ## 3. Thunderbolt 5 Dock Notes (`Negent Dockr`)
 
+The notes below apply to the optional **Negent Dockr** Thunderbolt 5 desk dock (an external hardware enclosure/dock; Cinder also works with other Thunderbolt 5 eGPU enclosures and ships an optional telemetry publisher in `tools/cinder_dock_agent.py` for its Negent Console v1 display):
+
 - **Controller stack:** Intel `JHL9480` Thunderbolt 5 controller + Analogix `ANX7415`/`ANX7406` USB-PD controller.
 - **Upstream host port:** Bottom rear USB-C port (closest to USB-A).
 - **Troubleshooting — `ANX7415` boot-latch quirk:** Powering the dock on with a Thunderbolt 5 cable attached while no host completes USB-PD negotiation can wedge `ANX7415` (enumerating as Billboard device `1f29:7406` without PCIe tunneling). Always power the dock on with the dock-side TB5 port empty, or unplug and replug the dock end of the TB5 cable.
-
 ## 4. Stock Apple-Signed `TinyGPU.app` Transport (`org.tinygrad.tinygpu.driver2`)
 
-Cinder uses the unmodified, Apple-signed, notarized `TinyGPU.app` PCIDriverKit extension (`TeamIdentifier=9YG3G8543N`), which matches PCI class `0x03000000` (`IOPCITunnelCompatible = true`) and registers IOService `"tinygpu"`.
+Cinder uses the unmodified, Apple-signed, notarized `TinyGPU.app` PCIDriverKit extension (`TeamIdentifier=9YG3G8543N`), which matches PCI class `0x03000000` (`IOPCITunnelCompatible = true`) and registers IOService `"tinygpu"`. Install and activate it directly via `cinder runtime install tinygpu` (pinned download verified by SHA-256 and `codesign`, installed to `/Applications/TinyGPU.app` or `$CINDER_TINYGPU_APP`; approve in System Settings → General → Login Items & Extensions → Driver Extensions if prompted) and confirm with `cinder doctor`.
 
 Direct `IOServiceOpen("tinygpu")` calls from other processes fail with `kIOReturnNotPermitted` (`0xe00002e2`) because `TinyGPU.app` holds `com.apple.developer.driverkit.userclient-access` for its own bundle. Instead, `src/tinygpu_bridge.c` spawns `/Applications/TinyGPU.app/Contents/MacOS/TinyGPU server <sock>` (overridable via `CINDER_TINYGPU_APP`) and communicates over its local Unix socket protocol (`CMD_MAP_BAR`, `CMD_MAP_SYSMEM_FD` via `SCM_RIGHTS` `MAP_SHARED`, `CMD_CFG_READ`/`WRITE`, `CMD_RESET`, `CMD_MMIO_READ`/`WRITE`).
 
@@ -52,6 +53,8 @@ Direct `IOServiceOpen("tinygpu")` calls from other processes fail with `kIORetur
 1. **No `UnprepareDMA` / `FreeDMA`:** DMA mappings stay alive in `TinyGPU.app` until the user client disconnects (`Stop_Impl`). Cinder prevents Apple DART IOVA exhaustion by suballocating all coherent/GTT buffers from a persistent, growable **DART Slab Pool** (`src/cinder_slab_pool.c`, `8 × 64 MiB` initial, growable up to `16 × 64 MiB = 1 GiB`).
 2. **No MSI-X / `IOInterruptDispatchSource`:** `tinygpu_bridge` polls the GPU's GTT Interrupt Handler (IH) ring (`50 µs` default in `cinderd`) and invokes `amdgpu`'s IRQ handler directly via `linuxu_rt_inject_irq(0)`.
 
-### Operational Safety
+### Operational Safety, Power Limits & Multi-User Hosts
 
-Never kill the `TinyGPU.app` DriverKit `.dext` process directly, as terminating a `.dext` owning a live PCIe device can trigger an `IOPCIFamily` kernel panic. Stopping or restarting `cinderd` is safe because `TinyGPU.app` remains intact and releases client DMA records cleanly on socket disconnect.
+- **Never kill `TinyGPU.app` `.dext` directly:** Terminating a DriverKit `.dext` owning a live PCIe device can trigger an `IOPCIFamily` kernel panic. Stopping or restarting `cinderd` is safe because `TinyGPU.app` remains intact and releases client DMA records cleanly on socket disconnect.
+- **SMU OverDrive & Power Cap Warning:** `cinderd` enables SMU OverDrive (`PP_OVERDRIVE_MASK`) by default so `cinder power` can adjust power caps, fan curves, and acoustic limits (pass `--no-overdrive` to disable OverDrive control). Raising power caps above the VBIOS default (`cinder power set <W> --allow-over-default`) or applying low fan curves increases thermal and PSU load on your eGPU enclosure. Verify enclosure PSU headroom and monitor junction/memory temperatures with `cinder status` after any change; persistent settings live in `~/.config/cinder/power.json` (`$CINDER_POWER_CONFIG`).
+- **Multi-user `$CINDER_SOCKET` guidance:** By default, `cinderd` binds `/tmp/cinderd.sock` with mode `0600` (under a serialized `umask(0077)`), refuses to unlink non-sockets or sockets owned by another UID, and enforces same-UID access on every accepted client via `getpeereid()`. On shared multi-user Macs, set `CINDER_SOCKET` to a path inside a private `0700` directory (for example `$HOME/.cache/cinder/cinderd.sock`) so another local user cannot pre-create `/tmp/cinderd.sock`.

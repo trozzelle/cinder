@@ -30,8 +30,8 @@ void print_usage(const char *prog)
 	std::fprintf(stderr,
 		"Usage: %s --model <path> [options]\n\n"
 		"Model & Mode:\n"
-		"  --model <path>              GGUF file or MLX safetensors directory path (required)\n"
-		"  --draft-model <path>        Draft model path (GGUF or MLX, speculative external mode)\n"
+		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
+		"  --draft-model <path>        Draft model path (speculative external mode)\n"
 		"  --mtp-model <path>          Optional separate MTP model path (--draft-mode mtp)\n"
 		"  --mode <mode>               single-cpu | single-metal | single-hip | single-cuda |\n"
 		"                              layer-split | expert-split | speculative | prefill-decode\n"

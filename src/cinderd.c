@@ -124,6 +124,7 @@ static pthread_mutex_t    g_conns_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t     g_conns_cv   = PTHREAD_COND_INITIALIZER;
 static struct cinder_conn *g_conns     = NULL;
 static unsigned int       g_conn_count = 0;
+#define CINDERD_MAX_CONNS 128u
 
 static void stop_signal_handler(int sig)
 {
@@ -1159,30 +1160,10 @@ static void release_instance_lock(void)
 
 static int open_listen_socket(void)
 {
-	struct sockaddr_un addr = {0};
-	addr.sun_family = AF_UNIX;
-	if (!g_sock_path[0] || strlen(g_sock_path) >= sizeof(addr.sun_path)) {
-		fprintf(stderr, "[cinderd] invalid socket path: %s\n", g_sock_path);
-		return -1;
-	}
-	unlink(g_sock_path);
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = cinder_wire_listen_unix(g_sock_path, 32);
 	if (fd < 0) {
-		perror("[cinderd] socket");
-		return -1;
-	}
-	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-	strncpy(addr.sun_path, g_sock_path, sizeof(addr.sun_path) - 1);
-	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-		perror("[cinderd] bind");
-		close(fd);
-		return -1;
-	}
-	(void)chmod(g_sock_path, 0600);
-	if (listen(fd, 32) != 0) {
-		perror("[cinderd] listen");
-		close(fd);
-		unlink(g_sock_path);
+		fprintf(stderr, "[cinderd] failed to listen on %s: %s\n",
+			g_sock_path, strerror(errno));
 		return -1;
 	}
 	g_listen_fd = fd;
@@ -1413,6 +1394,16 @@ int main(int argc, char **argv)
 		atomic_store(&conn->has_gpu_session, false);
 
 		pthread_mutex_lock(&g_conns_lock);
+		if (g_conn_count >= CINDERD_MAX_CONNS) {
+			pthread_mutex_unlock(&g_conns_lock);
+			fprintf(stderr,
+				"[cinderd] Rejecting connection from %s (pid %d): max connections (%u) reached\n",
+				conn->peer_comm, (int)conn->peer_pid, CINDERD_MAX_CONNS);
+			pthread_mutex_destroy(&conn->lx_lock);
+			close(cfd);
+			free(conn);
+			continue;
+		}
 		conn->next = g_conns;
 		g_conns = conn;
 		g_conn_count++;

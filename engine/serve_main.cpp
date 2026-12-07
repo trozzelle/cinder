@@ -52,12 +52,16 @@ void print_usage(const char *prog)
 		"  --model-alias <name>        Model ID advertised in /v1/models and /v1/status\n"
 		"                              (default: model filename; HF cache snapshots use org/repo)\n"
 		"  --scope-dir <path>          Cinder Scope store directory (default: $CINDER_SCOPE_DIR or ~/.cache/cinder/scope)\n"
+		"  --cors-origin <origins>     Allowed CORS origin(s) for /v1/*: '*' or comma-separated http(s) origins\n"
+		"                              (default: $CINDER_CORS_ORIGIN or loopback browser origins only)\n"
+		"  --api-key <secret>          Require API key via Authorization: Bearer or X-Api-Key\n"
+		"                              (prefer $CINDER_API_KEY env var so secrets stay out of ps)\n"
 		"  --max-queue <N>             Max queued HTTP requests before 503 (default: 16)\n"
 		"  --max-batch-size <N>        Concurrent batch slots 1..16 (default: 4; 1 for prefill-decode)\n"
 		"  --reasoning-format <fmt>    auto | deepseek | none (default: auto)\n"
 		"  --default-enable-thinking <bool>  true | false (default: true)\n\n"
 		"Model & Dual-GPU Options:\n"
-		"  --model <path>              GGUF file or MLX safetensors directory (required)\n"
+		"  --model <path>              GGUF file or safetensors directory (MLX/FP8/NVFP4/compressed-tensors/EXL3) (required)\n"
 		"  --draft-model <path>        External draft model path (speculative mode)\n"
 		"  --mtp-model <path>          Separate MTP model path (--draft-mode mtp)\n"
 		"  --mode <mode>               single-cpu | single-metal | single-hip | single-cuda |\n"
@@ -103,6 +107,10 @@ int main(int argc, char **argv)
 	sopts.engine.max_tokens     = 512u;
 	sopts.engine.max_batch_size = 0u; /* 0 = auto default (4; 1 for prefill-decode) */
 	cli::apply_engine_env_defaults(sopts.engine);
+	if (const char *env_cors = std::getenv("CINDER_CORS_ORIGIN"); env_cors && env_cors[0] != '\0')
+		sopts.cors_origin = env_cors;
+	if (const char *env_key = std::getenv("CINDER_API_KEY"); env_key && env_key[0] != '\0')
+		sopts.api_key = env_key;
 	cli::EngineCliState cli_state;
 
 	auto req_arg = [&](int &i, const char *flag) -> const char * {
@@ -145,6 +153,18 @@ int main(int argc, char **argv)
 			const char *v = req_arg(i, "--scope-dir");
 			if (!v) return 2;
 			sopts.scope_dir = v;
+		} else if (a == "--cors-origin") {
+			const char *v = req_arg(i, "--cors-origin");
+			if (!v) return 2;
+			sopts.cors_origin = v;
+		} else if (a == "--api-key") {
+			const char *v = req_arg(i, "--api-key");
+			if (!v) return 2;
+			if (v[0] == '\0') {
+				std::fprintf(stderr, "Error: --api-key must not be empty\n");
+				return 2;
+			}
+			sopts.api_key = v;
 		} else if (a == "--max-queue") {
 			const char *v = req_arg(i, "--max-queue");
 			if (!v || !cli::parse_u32(v, sopts.max_queue) || sopts.max_queue == 0u) {
