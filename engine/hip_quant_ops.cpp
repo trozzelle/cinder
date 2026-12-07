@@ -2359,6 +2359,23 @@ int HipQuantRegistry::launch_matmul(const HipQuantLaunchCtx &lc,
 	return e->ops.launch_matmul(e->state, lc, x, n_tokens, w, bias, y);
 }
 
+int HipQuantRegistry::launch_gate_up_swiglu(const HipQuantLaunchCtx &lc,
+					    void *x,
+					    uint32_t n_tokens,
+					    const HipWeight &gate,
+					    const HipWeight &up,
+					    void *out) const
+{
+	if (!lc.launch_kernel)
+		return -EINVAL;
+	if (gate.format != up.format)
+		return -ENOTSUP;
+	const auto *e = impl_->lookup(gate.format);
+	if (!e || !e->ops.launch_gate_up_swiglu)
+		return -ENOTSUP;
+	return e->ops.launch_gate_up_swiglu(e->state, lc, x, n_tokens, gate, up, out);
+}
+
 int HipQuantRegistry::launch_moe_gate_up(const HipQuantLaunchCtx &lc,
 					 void *x,
 					 const HipExpertWeight &gate,

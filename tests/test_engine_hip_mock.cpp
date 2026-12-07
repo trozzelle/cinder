@@ -100,8 +100,8 @@ constexpr size_t kSymMlxWmma      = 158u;
 constexpr size_t kSymFp8          = 176u;
 constexpr size_t kSymFp8Wmma      = 181u;
 constexpr size_t kSymExl3         = 187u;
-constexpr size_t kSymFp4          = 229u;
-constexpr size_t kSymTotal        = 235u;
+constexpr size_t kSymFp4          = 242u;
+constexpr size_t kSymTotal        = 248u;
 
 struct TempFile {
 	std::string path;
@@ -2034,11 +2034,29 @@ void test_hip_mlx_end_to_end(const std::string &mock_lib_path,
 			CHECK(hip->alloc_state(32u) == 0);
 			const int32_t toks[4] = {2, 4, 6, 8};
 			std::vector<float> logits(V, 0.0f);
-			const int launches_before = get_state()->launch_count;
+			mock_hip_state *st = get_state();
+			const int launches_before = st->launch_count;
+			st->launch_log_count = 0;
 			CHECK(hip->embed_tokens(toks, 4u) == 0);
 			CHECK(hip->run_layer_range(0u, 2u, 0u, 4u) == 0);
+			auto count_k = [&](const char *name) -> int {
+				int n = 0;
+				for (int i = 0; i < st->launch_log_count; i++) {
+					if (std::strcmp(st->launch_log[i].name, name) == 0)
+						n++;
+				}
+				return n;
+			};
+			/* 2-layer Qwen3.5 MoE with shared expert fuses pre-FFN residual+norm, inter-layer shexp+res+norm,
+			 * and final-layer shexp+res (leaving layer 0 pre-attn rmsnorm + 2 full-attn QK-norm launches). */
+			CHECK_EQ(count_k("rmsnorm"), 3);
+			CHECK_EQ(count_k("add_residual_rmsnorm"), 2);
+			CHECK_EQ(count_k("shared_expert_gate_add_residual_rmsnorm"), 1);
+			CHECK_EQ(count_k("shared_expert_gate_add_residual"), 1);
+			CHECK_EQ(count_k("shared_expert_gate_add"), 0);
+			CHECK_EQ(count_k("add_residual"), 0);
 			CHECK(hip->final_norm_and_lm_head(4u, true, logits.data()) == 0);
-			CHECK(get_state()->launch_count > launches_before);
+			CHECK(st->launch_count > launches_before);
 		}
 		CHECK(get_state()->active_allocs == 0);
 
@@ -4607,7 +4625,7 @@ void test_hip_exl3_registry()
 	CHECK(reg.load_functions(&loader, mock_get_fn) == 0);
 	CHECK(loader.names.size() == kSymTotal);
 	cap.names = &loader.names;
-	static const char *const kExl3Symbols[42] = {
+	static const char *const kExl3Symbols[55] = {
 		"matmul_exl3_gemv",
 		"matmul_exl3_wmma",
 		"moe_gate_up_swiglu_exl3",
@@ -4620,38 +4638,51 @@ void test_hip_exl3_registry()
 		"moe_gate_up_exl3_reduce_swiglu",
 		"moe_down_exl3_partial",
 		"moe_down_exl3_reduce",
+		"matmul_exl3_gate_up_swiglu",
+		"matmul_exl3_gate_up_splitk",
+		"matmul_exl3_gate_up_reduce_swiglu",
 		"matmul_exl3_gemv_h8_mcg",
 		"matmul_exl3_gemv_splitk_h8_mcg",
 		"matmul_exl3_wmma_h8_mcg",
 		"moe_gate_up_swiglu_exl3_h8_mcg",
 		"moe_gate_up_exl3_partial_h8_mcg",
 		"moe_down_exl3_partial_h8_mcg",
+		"matmul_exl3_gate_up_swiglu_h8_mcg",
+		"matmul_exl3_gate_up_splitk_h8_mcg",
 		"matmul_exl3_gemv_h6_mcg",
 		"matmul_exl3_gemv_splitk_h6_mcg",
 		"matmul_exl3_wmma_h6_mcg",
 		"moe_gate_up_swiglu_exl3_h6_mcg",
 		"moe_gate_up_exl3_partial_h6_mcg",
 		"moe_down_exl3_partial_h6_mcg",
+		"matmul_exl3_gate_up_swiglu_h6_mcg",
+		"matmul_exl3_gate_up_splitk_h6_mcg",
 		"matmul_exl3_gemv_h5_mul1",
 		"matmul_exl3_gemv_splitk_h5_mul1",
 		"matmul_exl3_wmma_h5_mul1",
 		"moe_gate_up_swiglu_exl3_h5_mul1",
 		"moe_gate_up_exl3_partial_h5_mul1",
 		"moe_down_exl3_partial_h5_mul1",
+		"matmul_exl3_gate_up_swiglu_h5_mul1",
+		"matmul_exl3_gate_up_splitk_h5_mul1",
 		"matmul_exl3_gemv_h4_mcg",
 		"matmul_exl3_gemv_splitk_h4_mcg",
 		"matmul_exl3_wmma_h4_mcg",
 		"moe_gate_up_swiglu_exl3_h4_mcg",
 		"moe_gate_up_exl3_partial_h4_mcg",
 		"moe_down_exl3_partial_h4_mcg",
+		"matmul_exl3_gate_up_swiglu_h4_mcg",
+		"matmul_exl3_gate_up_splitk_h4_mcg",
 		"matmul_exl3_gemv_h12_mcg",
 		"matmul_exl3_gemv_splitk_h12_mcg",
 		"matmul_exl3_wmma_h12_mcg",
 		"moe_gate_up_swiglu_exl3_h12_mcg",
 		"moe_gate_up_exl3_partial_h12_mcg",
 		"moe_down_exl3_partial_h12_mcg",
+		"matmul_exl3_gate_up_swiglu_h12_mcg",
+		"matmul_exl3_gate_up_splitk_h12_mcg",
 	};
-	for (size_t i = 0u; i < 42u; i++)
+	for (size_t i = 0u; i < 55u; i++)
 		CHECK_EQ_STR(loader.names[kSymExl3 + i], kExl3Symbols[i]);
 	{
 		std::vector<std::string> sorted = loader.names;
@@ -5162,12 +5193,14 @@ void test_hip_exl3_registry()
 			if (s.fn_gemv || s.fn_wmma || s.fn_moe_gu || s.fn_moe_down || s.fn_moe_grouped_gu_wmma ||
 			    s.fn_moe_grouped_down_wmma || s.fn_gemv_splitk || s.fn_splitk_reduce ||
 			    s.fn_moe_gu_partial || s.fn_moe_gu_reduce || s.fn_moe_down_partial ||
-			    s.fn_moe_down_reduce || s.scratch_dev || s.scratch_bytes != 0u)
+			    s.fn_moe_down_reduce || s.fn_gate_up_swiglu || s.fn_gate_up_splitk ||
+			    s.fn_gate_up_reduce || s.scratch_dev || s.scratch_bytes != 0u)
 				return false;
 			for (uint32_t i = 0u; i < kExl3HipHotCombos; i++) {
 				if (s.spec[i].fn_gemv || s.spec[i].fn_gemv_splitk || s.spec[i].fn_wmma ||
 				    s.spec[i].fn_moe_gu || s.spec[i].fn_moe_gu_partial ||
-				    s.spec[i].fn_moe_down_partial)
+				    s.spec[i].fn_moe_down_partial || s.spec[i].fn_gate_up_swiglu ||
+				    s.spec[i].fn_gate_up_splitk)
 					return false;
 			}
 			return true;
@@ -5175,8 +5208,8 @@ void test_hip_exl3_registry()
 		Exl3HipState st{};
 		MockLoader   ok;
 		CHECK(ops.load_functions(&st, &ok, mock_get_fn, nullptr) == 0);
-		CHECK(ok.names.size() == 42u);
-		for (size_t i = 0u; i < 42u; i++)
+		CHECK(ok.names.size() == 55u);
+		for (size_t i = 0u; i < 55u; i++)
 			CHECK_EQ_STR(ok.names[i], kExl3Symbols[i]);
 		auto handle = [](uintptr_t i) -> hipFunction_t { return reinterpret_cast<hipFunction_t>(i); };
 		CHECK(st.fn_gemv == handle(1u));
@@ -5191,9 +5224,12 @@ void test_hip_exl3_registry()
 		CHECK(st.fn_moe_gu_reduce == handle(10u));
 		CHECK(st.fn_moe_down_partial == handle(11u));
 		CHECK(st.fn_moe_down_reduce == handle(12u));
-		CHECK(st.spec[0].fn_gemv == handle(13u));
-		CHECK(st.spec[4].fn_moe_down_partial == handle(42u));
-		for (int slot = 0; slot < 42; slot++) {
+		CHECK(st.fn_gate_up_swiglu == handle(13u));
+		CHECK(st.fn_gate_up_splitk == handle(14u));
+		CHECK(st.fn_gate_up_reduce == handle(15u));
+		CHECK(st.spec[0].fn_gemv == handle(16u));
+		CHECK(st.spec[4].fn_gate_up_splitk == handle(55u));
+		for (int slot = 0; slot < 55; slot++) {
 			MockLoader   fl;
 			Exl3HipState again = st; /* a previously loaded table must not survive a failed reload */
 			fl.fail_at         = slot;
@@ -5422,12 +5458,71 @@ void test_hip_exl3_registry()
 		CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, w_lm_head, nullptr, y_ptr) == 0);
 		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gemv_h12_mcg");
 
+		/* Fused dense EXL3 gate+up+SwiGLU: Split-K 2-pass for K=2048, R=512 (M=1), single-pass for K=128,
+		 * -ENOTSUP on WMMA prefill (M=8) and non-EXL3 weights, -EINVAL on shape mismatch */
+		{
+			constexpr const char *kSigExl3DenseGuSingle = "pppppppp" "uuuuuuuuuuuu";
+			constexpr const char *kSigExl3DenseGuSplitK = "pppppp"   "uuuuuuuuuu";
+			constexpr const char *kSigExl3DenseGuReduce = "pppp"     "uuuuuu";
+			const HipWeight w_gate = exl3_test_weight(s_h6, 2048u, 512u, 0x3000u);
+			const HipWeight w_up   = exl3_test_weight(s_h6, 2048u, 512u, 0x4000u);
+			cap.sig  = kSigExl3DenseGuSplitK;
+			cap.sig2 = kSigExl3DenseGuReduce;
+			cap.launches.clear();
+			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_gate, w_up, y_ptr) == 0);
+			CHECK(cap.launches.size() == 2u);
+			const auto &p1 = cap.launches[0];
+			const auto &p2 = cap.launches[1];
+			CHECK_EQ_STR(p1.name, "matmul_exl3_gate_up_splitk_h6_mcg");
+			CHECK(p1.gx == 4u && p1.gy == 1u && p1.gz == 8u && p1.bx == 128u);
+			const std::vector<uint64_t> want_p1 = {
+				0xA000u, 0x3000u, 0x3100u, 0x4000u, 0x4100u, scratch_p,
+				1u, 2048u, 512u,
+				6u, static_cast<uint64_t>(Exl3Codebook::Mcg), static_cast<uint64_t>(PlaneDtype::F16),
+				6u, static_cast<uint64_t>(Exl3Codebook::Mcg), static_cast<uint64_t>(PlaneDtype::F16),
+				8u
+			};
+			CHECK(p1.args == want_p1);
+			CHECK_EQ_STR(p2.name, "matmul_exl3_gate_up_reduce_swiglu");
+			CHECK(p2.gx == 4u && p2.gy == 1u && p2.gz == 1u && p2.bx == 32u);
+			const std::vector<uint64_t> want_p2 = {
+				scratch_p, 0x3200u, 0x4200u, 0xC000u,
+				1u, 512u, 512u,
+				static_cast<uint64_t>(PlaneDtype::BF16), static_cast<uint64_t>(PlaneDtype::BF16), 8u
+			};
+			CHECK(p2.args == want_p2);
+
+			/* Single-pass when K=128 (cannot Split-K) */
+			const HipWeight w_gk128 = exl3_test_weight(s_h6, 128u, 512u, 0x3000u);
+			const HipWeight w_uk128 = exl3_test_weight(s_h6, 128u, 512u, 0x4000u);
+			cap.sig  = kSigExl3DenseGuSingle;
+			cap.sig2 = nullptr;
+			cap.launches.clear();
+			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_gk128, w_uk128, y_ptr) == 0);
+			CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gate_up_swiglu_h6_mcg");
+
+			/* WMMA prefill (n_tokens=8) returns -ENOTSUP so callers stay on WMMA tensor cores */
+			cap.launches.clear();
+			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 8u, w_gate, w_up, y_ptr) == -ENOTSUP);
+			CHECK(cap.launches.empty());
+
+			/* Non-EXL3 weights return -ENOTSUP; shape mismatch returns -EINVAL */
+			HipWeight w_ggml{};
+			w_ggml.format  = WeightFormat::GgmlBlock;
+			w_ggml.type    = GgmlType::F16;
+			w_ggml.K       = 2048u;
+			w_ggml.R       = 512u;
+			w_ggml.bufs[0] = reinterpret_cast<void *>(static_cast<uintptr_t>(0x9000u));
+			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_ggml, w_ggml, y_ptr) == -ENOTSUP);
+			CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_gate, w_uk128, y_ptr) == -EINVAL);
+		}
+
 		/* reset() frees the pre-allocated scratch (zero leaks) */
 		reg_sk.reset();
 		CHECK(fctx.allocs == 1 && fctx.frees == 1);
 
 		/* Symbol-load failure sweep with dev_ops allocates nothing when any EXL3 symbol fails */
-		for (int slot = 0; slot < 42; slot++) {
+		for (int slot = 0; slot < 55; slot++) {
 			Exl3HipState bad_st{};
 			MockLoader   fl;
 			fl.fail_at = slot;
@@ -5444,6 +5539,12 @@ void test_hip_exl3_registry()
 		cap.launches.clear();
 		CHECK(reg_sk.launch_matmul(lc, x_ptr, 1u, w_big, nullptr, y_ptr) == 0);
 		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gemv_h8_mcg");
+		cap.sig   = "pppppppp" "uuuuuuuuuuuu";
+		cap.launches.clear();
+		const HipWeight w_gate_oom = exl3_test_weight(s_h6, 2048u, 512u, 0x3000u);
+		const HipWeight w_up_oom   = exl3_test_weight(s_h6, 2048u, 512u, 0x4000u);
+		CHECK(reg_sk.launch_gate_up_swiglu(lc, x_ptr, 1u, w_gate_oom, w_up_oom, y_ptr) == 0);
+		CHECK(cap.launches.size() == 1u && cap.launches[0].name == "matmul_exl3_gate_up_swiglu_h6_mcg");
 		cap.sig = kSigExl3Down;
 		cap.launches.clear();
 		CHECK(reg_sk.launch_moe_down(lc, act, d_moe, ids, wts, out, 1u, 2048u, 1024u, 8u, 0u, 4u) == 0);
@@ -6543,6 +6644,18 @@ void test_hip_wmma_backend(const std::string &mock_lib_path,
 		CHECK(prefill(7u) == 0);
 		CHECK_EQ(matmuls(true), 0);
 		CHECK(matmuls(false) > 0);
+		auto count_k = [&](const char *name) -> int {
+			int count = 0;
+			for (int i = 0; i < st->launch_log_count; i++) {
+				if (std::strcmp(st->launch_log[i].name, name) == 0)
+					count++;
+			}
+			return count;
+		};
+		/* 2-layer dense model fuses pre-FFN + inter-layer residual+norm (leaving layer 0 rmsnorm & last add_residual). */
+		CHECK_EQ(count_k("rmsnorm"), 1);
+		CHECK_EQ(count_k("add_residual_rmsnorm"), static_cast<int>(2u * q3_cfg.n_layers - 1u));
+		CHECK_EQ(count_k("add_residual"), 1);
 		CHECK(prefill(8u) == 0);
 		CHECK(matmuls(true) > 0);
 		CHECK_EQ(matmuls(false), 0);

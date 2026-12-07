@@ -783,6 +783,101 @@ __device__ __forceinline__ void matmul_exl3_gemv_splitk_impl(const float   *X,
 }
 
 template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void matmul_exl3_gate_up_swiglu_impl(const float   *X,
+								const uint8_t *g_trellis,
+								const uint8_t *g_suh,
+								const uint8_t *g_svh,
+								const uint8_t *u_trellis,
+								const uint8_t *u_suh,
+								const uint8_t *u_svh,
+								float         *Y,
+								uint32_t       n_tokens,
+								uint32_t       K,
+								uint32_t       R,
+								uint32_t       n_pad,
+								uint32_t       g_halves,
+								uint32_t       g_codebook,
+								uint32_t       g_suh_dtype,
+								uint32_t       g_svh_dtype,
+								uint32_t       u_halves,
+								uint32_t       u_codebook,
+								uint32_t       u_suh_dtype,
+								uint32_t       u_svh_dtype)
+{
+	__shared__ float sh_z[2][EXL3_HAD];
+
+	const uint32_t n0  = blockIdx.x * EXL3_HAD;
+	const uint32_t t   = blockIdx.y;
+	const uint32_t tid = threadIdx.x;
+	if (n0 >= n_pad || t >= n_tokens)
+		return;
+
+	const Exl3Op op[2] = {
+		exl3_make_op(g_trellis, g_suh, g_svh, 0ull, 0ull, 0ull, 0ull, n_pad,
+			     (HALVES != 0u) ? HALVES : g_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : g_codebook,
+			     g_suh_dtype, g_svh_dtype, 0u, 0u),
+		exl3_make_op(u_trellis, u_suh, u_svh, 0ull, 0ull, 0ull, 0ull, n_pad,
+			     (HALVES != 0u) ? HALVES : u_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : u_codebook,
+			     u_suh_dtype, u_svh_dtype, 0u, 0u)};
+	float *dst[2] = {sh_z[0], sh_z[1]};
+	exl3_gemv_block_range<2u, HALVES, CB>(X + static_cast<uint64_t>(t) * K, op, 0u, K, n0, dst, tid);
+
+	exl3_fwht_128_lds_pair(sh_z[0], sh_z[1], tid);
+	const uint32_t col = n0 + tid;
+	if (col < R) {
+		const float g = sh_z[0][tid] * read_plane_scalar_f32(op[0].svh, op[0].svh_dtype, col);
+		const float u = sh_z[1][tid] * read_plane_scalar_f32(op[1].svh, op[1].svh_dtype, col);
+		Y[static_cast<uint64_t>(t) * R + col] = silu_f32(g) * u;
+	}
+}
+
+template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void matmul_exl3_gate_up_splitk_impl(const float   *X,
+								const uint8_t *g_trellis,
+								const uint8_t *g_suh,
+								const uint8_t *u_trellis,
+								const uint8_t *u_suh,
+								float         *partial,
+								uint32_t       n_tokens,
+								uint32_t       K,
+								uint32_t       n_pad,
+								uint32_t       g_halves,
+								uint32_t       g_codebook,
+								uint32_t       g_suh_dtype,
+								uint32_t       u_halves,
+								uint32_t       u_codebook,
+								uint32_t       u_suh_dtype,
+								uint32_t       split_k)
+{
+	const uint32_t n0  = blockIdx.x * EXL3_HAD;
+	const uint32_t t   = blockIdx.y;
+	const uint32_t sk  = blockIdx.z;
+	const uint32_t tid = threadIdx.x;
+	if (n0 >= n_pad || t >= n_tokens || sk >= split_k)
+		return;
+
+	const uint32_t k_chunks = K >> 7;
+	const uint32_t c_begin  = (sk * k_chunks) / split_k;
+	const uint32_t c_end    = ((sk + 1u) * k_chunks) / split_k;
+
+	const Exl3Op op[2] = {
+		exl3_make_op(g_trellis, g_suh, nullptr, 0ull, 0ull, 0ull, 0ull, n_pad,
+			     (HALVES != 0u) ? HALVES : g_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : g_codebook,
+			     g_suh_dtype, PLANE_F32, 0u, 0u),
+		exl3_make_op(u_trellis, u_suh, nullptr, 0ull, 0ull, 0ull, 0ull, n_pad,
+			     (HALVES != 0u) ? HALVES : u_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : u_codebook,
+			     u_suh_dtype, PLANE_F32, 0u, 0u)};
+	const uint64_t slot_base = (static_cast<uint64_t>(t) * split_k + sk) * 2ull * n_pad + n0;
+	float         *dst[2]    = {partial + slot_base, partial + slot_base + n_pad};
+	exl3_gemv_block_range<2u, HALVES, CB>(X + static_cast<uint64_t>(t) * K, op,
+					      c_begin * EXL3_HAD, c_end * EXL3_HAD, n0, dst, tid);
+}
+
+template <uint32_t HALVES, uint32_t CB>
 __device__ __forceinline__ void matmul_exl3_wmma_impl(const float   *X,
 						      const uint8_t *trellis,
 						      const uint8_t *suh,
@@ -1039,6 +1134,53 @@ extern "C" __global__ __launch_bounds__(32) void matmul_exl3_splitk_reduce(
 			if (has_bias != 0u)
 				y += bias[col];
 			Y[static_cast<uint64_t>(t) * R + col] = y;
+		}
+	}
+}
+
+extern "C" __global__ __launch_bounds__(32) void matmul_exl3_gate_up_reduce_swiglu(
+	const float   *partial,
+	const uint8_t *g_svh,
+	const uint8_t *u_svh,
+	float         *Y,
+	uint32_t       n_tokens,
+	uint32_t       R,
+	uint32_t       n_pad,
+	uint32_t       g_svh_dtype,
+	uint32_t       u_svh_dtype,
+	uint32_t       split_k)
+{
+	const uint32_t n0   = blockIdx.x * EXL3_HAD;
+	const uint32_t t    = blockIdx.y;
+	const uint32_t lane = threadIdx.x;
+	if (n0 >= n_pad || t >= n_tokens)
+		return;
+
+	float vg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	float vu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	for (uint32_t sk = 0u; sk < split_k; sk++) {
+		const uint64_t base = (static_cast<uint64_t>(t) * split_k + sk) * 2ull * n_pad + n0 + 4u * lane;
+		const float4   pg   = *reinterpret_cast<const float4 *>(partial + base);
+		const float4   pu   = *reinterpret_cast<const float4 *>(partial + base + n_pad);
+		vg[0] += pg.x;
+		vg[1] += pg.y;
+		vg[2] += pg.z;
+		vg[3] += pg.w;
+		vu[0] += pu.x;
+		vu[1] += pu.y;
+		vu[2] += pu.z;
+		vu[3] += pu.w;
+	}
+	wave32_fwht_128(vg);
+	wave32_fwht_128(vu);
+
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t col = n0 + 4u * lane + i;
+		if (col < R) {
+			const float g = vg[i] * read_plane_scalar_f32(g_svh, g_svh_dtype, col);
+			const float u = vu[i] * read_plane_scalar_f32(u_svh, u_svh_dtype, col);
+			Y[static_cast<uint64_t>(t) * R + col] = silu_f32(g) * u;
 		}
 	}
 }
@@ -1377,6 +1519,29 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_exl3_partial##SFX(
 					     fused_gate_up, g_n_pad, g_halves, g_codebook, g_suh_dtype,       \
 					     u_n_pad, u_halves, u_codebook, u_suh_dtype, split_k,             \
 					     g_trellis_stride, g_suh_stride, u_trellis_stride, u_suh_stride); \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gate_up_swiglu##SFX(                            \
+	const float *X, const uint8_t *g_trellis, const uint8_t *g_suh, const uint8_t *g_svh,                 \
+	const uint8_t *u_trellis, const uint8_t *u_suh, const uint8_t *u_svh, float *Y, uint32_t n_tokens,    \
+	uint32_t K, uint32_t R, uint32_t n_pad, uint32_t g_halves, uint32_t g_codebook, uint32_t g_suh_dtype, \
+	uint32_t g_svh_dtype, uint32_t u_halves, uint32_t u_codebook, uint32_t u_suh_dtype,                   \
+	uint32_t u_svh_dtype)                                                                                 \
+{                                                                                                             \
+	matmul_exl3_gate_up_swiglu_impl<H, CB>(X, g_trellis, g_suh, g_svh, u_trellis, u_suh, u_svh, Y,        \
+					       n_tokens, K, R, n_pad, g_halves, g_codebook, g_suh_dtype,      \
+					       g_svh_dtype, u_halves, u_codebook, u_suh_dtype, u_svh_dtype);  \
+}                                                                                                             \
+                                                                                                              \
+extern "C" __global__ __launch_bounds__(128) void matmul_exl3_gate_up_splitk##SFX(                            \
+	const float *X, const uint8_t *g_trellis, const uint8_t *g_suh, const uint8_t *u_trellis,             \
+	const uint8_t *u_suh, float *partial, uint32_t n_tokens, uint32_t K, uint32_t n_pad,                  \
+	uint32_t g_halves, uint32_t g_codebook, uint32_t g_suh_dtype, uint32_t u_halves, uint32_t u_codebook, \
+	uint32_t u_suh_dtype, uint32_t split_k)                                                               \
+{                                                                                                             \
+	matmul_exl3_gate_up_splitk_impl<H, CB>(X, g_trellis, g_suh, u_trellis, u_suh, partial, n_tokens, K,   \
+					       n_pad, g_halves, g_codebook, g_suh_dtype, u_halves,            \
+					       u_codebook, u_suh_dtype, split_k);                             \
 }                                                                                                             \
                                                                                                               \
 extern "C" __global__ __launch_bounds__(128) void moe_down_exl3_partial##SFX(                                 \

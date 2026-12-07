@@ -99,6 +99,55 @@ extern "C" __global__ __launch_bounds__(256) void rmsnorm(const float *x,
 		yr[i] = xr[i] * inv * w[i];
 }
 
+extern "C" __global__ __launch_bounds__(256) void add_residual_rmsnorm(float       *h,
+								       const float *delta,
+								       const float *w,
+								       float       *out,
+								       uint32_t     n_rows,
+								       uint32_t     dim,
+								       float        eps)
+{
+	const uint32_t tgid    = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (tgid >= n_rows)
+		return;
+
+	const uint64_t row_off = static_cast<uint64_t>(tgid) * static_cast<uint64_t>(dim);
+	float         *hr      = h + row_off;
+	const float   *dr      = delta + row_off;
+	float         *yr      = out + row_off;
+
+	float ss = 0.0f;
+	for (uint32_t i = tid; i < dim; i += tg_size) {
+		const float v = hr[i] + dr[i];
+		hr[i] = v;
+		ss = fmaf(v, v, ss);
+	}
+
+	ss = wave32_sum(ss);
+	__shared__ float sh_sum[32];
+	if (lane == 0u)
+		sh_sum[warp] = ss;
+	__syncthreads();
+
+	if (warp == 0u) {
+		float val = (lane < n_warps) ? sh_sum[lane] : 0.0f;
+		val = wave32_sum(val);
+		if (lane == 0u)
+			sh_sum[0] = rsqrtf(val / static_cast<float>(dim) + eps);
+	}
+	__syncthreads();
+
+	const float inv = sh_sum[0];
+	for (uint32_t i = tid; i < dim; i += tg_size)
+		yr[i] = hr[i] * inv * w[i];
+}
+
 /* -------------------------------------------------------------------------- */
 /* 4. Full-attention prep: split_q_gate, rope_apply, kv_cache_write           */
 /* -------------------------------------------------------------------------- */
@@ -2426,6 +2475,120 @@ extern "C" __global__ __launch_bounds__(256) void shared_expert_gate_add(const f
 
 	for (uint32_t i = tid; i < d_model; i += tg_size)
 		moe_out[base + i] = fmaf(g, shexp_out[base + i], moe_out[base + i]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void shared_expert_gate_add_residual(const float *x_norm,
+										  const float *gate_w,
+										  const float *shexp_out,
+										  const float *moe_out,
+										  float       *hidden,
+										  uint32_t     n_tokens,
+										  uint32_t     d_model,
+										  uint32_t     has_gate)
+{
+	const uint32_t t       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (t >= n_tokens)
+		return;
+
+	__shared__ float sh_red[32];
+	const uint64_t base = static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model);
+	float g = 1.0f;
+
+	if (has_gate != 0u) {
+		float d_acc = 0.0f;
+		for (uint32_t i = tid; i < d_model; i += tg_size)
+			d_acc = fmaf(x_norm[base + i], gate_w[i], d_acc);
+		d_acc = wave32_sum(d_acc);
+		if (lane == 0u)
+			sh_red[warp] = d_acc;
+		__syncthreads();
+
+		if (warp == 0u) {
+			float v = (lane < n_warps) ? sh_red[lane] : 0.0f;
+			v = wave32_sum(v);
+			if (lane == 0u)
+				sh_red[0] = sigmoid_f32(v);
+		}
+		__syncthreads();
+		g = sh_red[0];
+	}
+
+	for (uint32_t i = tid; i < d_model; i += tg_size)
+		hidden[base + i] += fmaf(g, shexp_out[base + i], moe_out[base + i]);
+}
+
+extern "C" __global__ __launch_bounds__(256) void shared_expert_gate_add_residual_rmsnorm(float       *x_norm,
+											  const float *gate_w,
+											  const float *shexp_out,
+											  const float *moe_out,
+											  float       *hidden,
+											  const float *next_norm_w,
+											  uint32_t     n_tokens,
+											  uint32_t     d_model,
+											  uint32_t     has_gate,
+											  float        eps)
+{
+	const uint32_t t       = blockIdx.x;
+	const uint32_t tid     = threadIdx.x;
+	const uint32_t tg_size = blockDim.x;
+	const uint32_t warp    = tid >> 5;
+	const uint32_t lane    = tid & 31u;
+	const uint32_t n_warps = tg_size >> 5;
+
+	if (t >= n_tokens)
+		return;
+
+	__shared__ float sh_red[32];
+	const uint64_t base = static_cast<uint64_t>(t) * static_cast<uint64_t>(d_model);
+	float g = 1.0f;
+
+	if (has_gate != 0u) {
+		float d_acc = 0.0f;
+		for (uint32_t i = tid; i < d_model; i += tg_size)
+			d_acc = fmaf(x_norm[base + i], gate_w[i], d_acc);
+		d_acc = wave32_sum(d_acc);
+		if (lane == 0u)
+			sh_red[warp] = d_acc;
+		__syncthreads();
+
+		if (warp == 0u) {
+			float v = (lane < n_warps) ? sh_red[lane] : 0.0f;
+			v = wave32_sum(v);
+			if (lane == 0u)
+				sh_red[0] = sigmoid_f32(v);
+		}
+		__syncthreads();
+		g = sh_red[0];
+	}
+
+	float ss = 0.0f;
+	for (uint32_t i = tid; i < d_model; i += tg_size) {
+		const float h = hidden[base + i] + fmaf(g, shexp_out[base + i], moe_out[base + i]);
+		hidden[base + i] = h;
+		ss = fmaf(h, h, ss);
+	}
+	ss = wave32_sum(ss);
+	if (lane == 0u)
+		sh_red[warp] = ss;
+	__syncthreads();
+
+	if (warp == 0u) {
+		float val = (lane < n_warps) ? sh_red[lane] : 0.0f;
+		val = wave32_sum(val);
+		if (lane == 0u)
+			sh_red[0] = rsqrtf(val / static_cast<float>(d_model) + eps);
+	}
+	__syncthreads();
+
+	const float inv = sh_red[0];
+	for (uint32_t i = tid; i < d_model; i += tg_size)
+		x_norm[base + i] = hidden[base + i] * inv * next_norm_w[i];
 }
 
 /* -------------------------------------------------------------------------- */

@@ -259,6 +259,18 @@ struct HipQuantOps {
 	bool (*supports_grouped_moe_situ_layer)(const void *state,
 						const HipExpertWeight &gate_up,
 						const HipExpertWeight &down) = nullptr;
+
+	/*
+	 * Optional fused dense gate + up + SwiGLU projection (nullable; returns -ENOTSUP when null or
+	 * ineligible for the current route). Computes out[t, r] = silu((x @ gate^T)[t, r]) * (x @ up^T)[t, r].
+	 */
+	int (*launch_gate_up_swiglu)(const void *state,
+				     const HipQuantLaunchCtx &lc,
+				     void *x,
+				     uint32_t n_tokens,
+				     const HipWeight &gate,
+				     const HipWeight &up,
+				     void *out) = nullptr;
 };
 
 class HipQuantRegistry {
@@ -381,6 +393,14 @@ public:
 					    uint32_t exp_start,
 					    float beta,
 					    float linear_beta) const;
+
+	/* Fused dense gate + up + SwiGLU; -ENOTSUP when the format has no fused decode handler. */
+	int launch_gate_up_swiglu(const HipQuantLaunchCtx &lc,
+				  void *x,
+				  uint32_t n_tokens,
+				  const HipWeight &gate,
+				  const HipWeight &up,
+				  void *out) const;
 
 private:
 	struct Impl;

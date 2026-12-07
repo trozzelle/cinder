@@ -31,10 +31,12 @@ struct Exl3HipSpecKernels {
 	hipFunction_t fn_moe_gu           = nullptr; /* moe_gate_up_swiglu_exl3_<tag> */
 	hipFunction_t fn_moe_gu_partial   = nullptr; /* moe_gate_up_exl3_partial_<tag> */
 	hipFunction_t fn_moe_down_partial = nullptr; /* moe_down_exl3_partial_<tag> */
+	hipFunction_t fn_gate_up_swiglu   = nullptr; /* matmul_exl3_gate_up_swiglu_<tag> */
+	hipFunction_t fn_gate_up_splitk   = nullptr; /* matmul_exl3_gate_up_splitk_<tag> */
 };
 
-/* Kernel handles resolved from the HSACO by load_functions (all 42 or none) plus bounded
- * pre-allocated device scratch for deterministic Split-K GEMV and MoE gate+up / down. */
+/* Kernel handles resolved from the HSACO by load_functions (all 55 required or none)
+ * and bounded device scratch for Split-K GEMV / MoE / fused gate+up passes. */
 struct Exl3HipState {
 	hipFunction_t fn_gemv                  = nullptr; /* matmul_exl3_gemv */
 	hipFunction_t fn_wmma                  = nullptr; /* matmul_exl3_wmma */
@@ -48,6 +50,9 @@ struct Exl3HipState {
 	hipFunction_t fn_moe_gu_reduce         = nullptr; /* moe_gate_up_exl3_reduce_swiglu */
 	hipFunction_t fn_moe_down_partial      = nullptr; /* moe_down_exl3_partial */
 	hipFunction_t fn_moe_down_reduce       = nullptr; /* moe_down_exl3_reduce */
+	hipFunction_t fn_gate_up_swiglu        = nullptr; /* matmul_exl3_gate_up_swiglu */
+	hipFunction_t fn_gate_up_splitk        = nullptr; /* matmul_exl3_gate_up_splitk */
+	hipFunction_t fn_gate_up_reduce        = nullptr; /* matmul_exl3_gate_up_reduce_swiglu */
 
 	Exl3HipSpecKernels spec[kExl3HipHotCombos] = {};
 

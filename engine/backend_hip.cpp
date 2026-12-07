@@ -1647,13 +1647,21 @@ public:
 		}
 
 		h_nextn_tokens_ = 0u;
+		bool pre_attn_norm_done = false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
 			const auto &lw   = layers_[idx];
 			auto &st         = states_[idx];
 
-			rc = run_instrumented_layer(l, lw, st, 0u, n_items, 0u, slot_ids, positions, nullptr, want_scope,
-						    /*batched=*/true);
+			if (want_scope) {
+				rc = run_instrumented_layer(l, lw, st, 0u, n_items, 0u, slot_ids, positions, nullptr,
+							    true, /*batched=*/true);
+			} else {
+				void *next_norm_w = next_layer_fused_norm_w(l, layer_end, lw);
+				rc = run_full_layer_impl(lw, st, 0u, n_items, 0u, slot_ids, positions, false, nullptr,
+							 nullptr, pre_attn_norm_done, next_norm_w);
+				pre_attn_norm_done = (next_norm_w != nullptr);
+			}
 			if (rc != 0)
 				return rc;
 		}
@@ -3063,7 +3071,10 @@ private:
 			{"glm5_moe_gather_rows",              &HipBackend::fn_glm5_moe_gather_},
 			{"glm5_moe_scatter_add",              &HipBackend::fn_glm5_moe_scatter_},
 			{"glm5_swiglu_limit_fused",           &HipBackend::fn_glm5_swiglu_fused_},
-			{"scope_steer_apply_row",             &HipBackend::fn_scope_steer_},
+			{"scope_steer_apply_row",                 &HipBackend::fn_scope_steer_},
+			{"add_residual_rmsnorm",                  &HipBackend::fn_add_res_rmsnorm_},
+			{"shared_expert_gate_add_residual",       &HipBackend::fn_shexp_gate_add_res_},
+			{"shared_expert_gate_add_residual_rmsnorm", &HipBackend::fn_shexp_gate_add_res_rmsnorm_},
 		};
 		for (const auto &spec : kSpecs) {
 			const int krc = get_kernel(spec.name, this->*(spec.slot));
@@ -3311,6 +3322,18 @@ private:
 		return 0;
 	}
 
+	void *next_layer_fused_norm_w(uint32_t l, uint32_t layer_end, const HipLayerWeights &lw) const
+	{
+		if (l + 1u >= layer_end || lw.glm5_hc_ffn.valid || lw.hc_ffn.valid)
+			return nullptr;
+		const HipLayerWeights &nlw = layers_[(l + 1u) - layer_start_];
+		if (nlw.has_ple || nlw.glm5_hc_attn.valid || nlw.hc_attn.valid || !nlw.attn_norm_w)
+			return nullptr;
+		if (lw.is_moe && lw.has_shared_expert)
+			return fn_shexp_gate_add_res_rmsnorm_ ? nlw.attn_norm_w : nullptr;
+		return fn_add_res_rmsnorm_ ? nlw.attn_norm_w : nullptr;
+	}
+
 	int run_layer_loop(uint32_t layer_start,
 			   uint32_t layer_end,
 			   uint32_t pos,
@@ -3319,13 +3342,21 @@ private:
 			   const GraphDecodeStep *ind,
 			   bool capture_scope = false)
 	{
+		bool pre_attn_norm_done = false;
 		for (uint32_t l = layer_start; l < layer_end; l++) {
 			const size_t idx = l - layer_start_;
-			int rc = capture_scope
-					 ? run_instrumented_layer(l, layers_[idx], states_[idx], pos, n_tokens, slot_id,
-								  nullptr, nullptr, ind, /*capture_scope=*/true,
-								  /*batched=*/false)
-					 : run_full_layer(layers_[idx], states_[idx], pos, n_tokens, slot_id, false, ind);
+			int rc = 0;
+			if (capture_scope) {
+				rc = run_instrumented_layer(l, layers_[idx], states_[idx], pos, n_tokens, slot_id,
+							    nullptr, nullptr, ind, /*capture_scope=*/true,
+							    /*batched=*/false);
+			} else {
+				void *next_norm_w = next_layer_fused_norm_w(l, layer_end, layers_[idx]);
+				rc = run_full_layer_impl(layers_[idx], states_[idx], pos, n_tokens, slot_id,
+							 nullptr, nullptr, false, ind, nullptr,
+							 pre_attn_norm_done, next_norm_w);
+				pre_attn_norm_done = (next_norm_w != nullptr);
+			}
 			if (rc != 0)
 				return rc;
 		}
@@ -5243,6 +5274,15 @@ private:
 		return launch(fn_add_res_, (count + 255u) / 256u, 1u, 256u, 0u, h, delta, count);
 	}
 
+	int launch_add_residual_rmsnorm(void *h, void *delta, void *w, void *out,
+					uint32_t n_rows, uint32_t dim, float eps) const
+	{
+		if (n_rows == 0u)
+			return 0;
+		const unsigned int block = (dim <= 128u) ? 128u : 256u;
+		return launch(fn_add_res_rmsnorm_, n_rows, 1u, block, 0u, h, delta, w, out, n_rows, dim, eps);
+	}
+
 	int launch_zero_f32(void *dst, uint32_t count) const
 	{
 		if (count == 0u)
@@ -6947,7 +6987,9 @@ private:
 					const uint32_t *batch_positions,
 					bool is_mtp = false,
 					const GraphDecodeStep *ind = nullptr,
-					HipScopeLayerCtx *scope_ctx = nullptr) const
+					HipScopeLayerCtx *scope_ctx = nullptr,
+					bool pre_attn_norm_done = false,
+					bool defer_post_residual = false) const
 	{
 		int rc = 0;
 		if (lw.glm5_hc_attn.valid) {
@@ -6955,7 +6997,7 @@ private:
 		} else if (lw.hc_attn.valid) {
 			rc = run_mhc_pre_mix(hidden_buf_, 0u, lw.hc_attn,
 					     n_tokens, x_norm_buf_, mhc_inject_buf_);
-		} else {
+		} else if (!pre_attn_norm_done) {
 			rc = launch_rmsnorm(hidden_buf_, 0u, lw.attn_norm_w, x_norm_buf_,
 					    n_tokens, cfg_.d_model, cfg_.rms_eps);
 		}
@@ -6997,6 +7039,8 @@ private:
 			return run_glm5_hc_post(proj_buf_, n_tokens);
 		if (lw.hc_attn.valid)
 			return run_mhc_post_combine(hidden_buf_, proj_buf_, mhc_inject_buf_, n_tokens);
+		if (defer_post_residual)
+			return 0;
 		return launch_add_residual(hidden_buf_, proj_buf_, n_tokens * cfg_.d_model);
 	}
 
@@ -7025,25 +7069,33 @@ private:
 	{
 		const uint32_t d_ff = lw.ffn_gate.R;
 		const uint32_t n_ff = n_tokens * d_ff;
-
-		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate, nullptr, ffn_gate_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up, nullptr, ffn_up_buf_);
-		if (rc != 0)
-			return rc;
-
-		if (n_ff > 0u) {
-			if (cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
-				/* GLM-5.3 clamps its dense SwiGLU like the experts': silu(min(gate, L)) * clamp(up, -L, L) */
-				rc = launch(fn_mla_swiglu_limit_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
-					    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff, cfg_.swiglu_limit);
-			} else {
-				rc = launch(fn_swiglu_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
-					    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff);
-			}
+		int rc = -ENOTSUP;
+		if (cfg_.swiglu_limit <= 0.0f && n_ff > 0u) {
+			rc = quant_registry_.launch_gate_up_swiglu(
+				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate, lw.ffn_up, ffn_gate_buf_);
+		}
+		if (rc == -ENOTSUP) {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate, nullptr, ffn_gate_buf_);
 			if (rc != 0)
 				return rc;
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up, nullptr, ffn_up_buf_);
+			if (rc != 0)
+				return rc;
+
+			if (n_ff > 0u) {
+				if (cfg_.is_glm5() && cfg_.swiglu_limit > 0.0f) {
+					/* GLM-5.3 clamps its dense SwiGLU like the experts': silu(min(gate, L)) * clamp(up, -L, L) */
+					rc = launch(fn_mla_swiglu_limit_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
+						    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff, cfg_.swiglu_limit);
+				} else {
+					rc = launch(fn_swiglu_, (n_ff + 255u) / 256u, 1u, 256u, 0u,
+						    ffn_gate_buf_, ffn_up_buf_, ffn_gate_buf_, n_ff);
+				}
+				if (rc != 0)
+					return rc;
+			}
+		} else if (rc != 0) {
+			return rc;
 		}
 
 		return launch_matmul(ffn_gate_buf_, n_tokens, lw.ffn_down, nullptr, out_buf);
@@ -7392,33 +7444,47 @@ private:
 				     256u, 1u, 1u, 0u, params);
 	}
 
-	int run_shared_expert_add(const HipLayerWeights &lw, uint32_t n_tokens, void *moe_out) const
+	int run_shared_expert_add(const HipLayerWeights &lw,
+				  uint32_t n_tokens,
+				  void *moe_out,
+				  bool fuse_hidden_residual = false,
+				  void *next_norm_w = nullptr) const
 	{
 		const uint32_t d_sh = lw.ffn_gate_shexp.R;
 		const uint32_t n_sh = n_tokens * d_sh;
 
-		int rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_shexp, nullptr, shexp_gate_buf_);
-		if (rc != 0)
-			return rc;
-		rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up_shexp, nullptr, shexp_up_buf_);
-		if (rc != 0)
-			return rc;
-		if (n_sh > 0u) {
-			void    *gp = shexp_gate_buf_;
-			void    *up = shexp_up_buf_;
-			void    *op = shexp_gate_buf_;
-			uint32_t c  = n_sh;
-			if (cfg_.swiglu_limit > 0.0f) {
-				/* DeepSeek-family activation limit: silu(min(gate, L)) * clamp(up, -L, L) */
-				float limit = cfg_.swiglu_limit;
-				void *limit_params[] = { &gp, &up, &op, &c, &limit };
-				rc = launch_kernel(fn_mla_swiglu_limit_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, limit_params);
-			} else {
-				void *params[] = { &gp, &up, &op, &c };
-				rc = launch_kernel(fn_swiglu_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, params);
-			}
+		int rc = -ENOTSUP;
+		if (cfg_.swiglu_limit <= 0.0f && n_sh > 0u) {
+			rc = quant_registry_.launch_gate_up_swiglu(
+				quant_launch_ctx(), x_norm_buf_, n_tokens, lw.ffn_gate_shexp, lw.ffn_up_shexp,
+				shexp_gate_buf_);
+		}
+		if (rc == -ENOTSUP) {
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_shexp, nullptr, shexp_gate_buf_);
 			if (rc != 0)
 				return rc;
+			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_up_shexp, nullptr, shexp_up_buf_);
+			if (rc != 0)
+				return rc;
+			if (n_sh > 0u) {
+				void    *gp = shexp_gate_buf_;
+				void    *up = shexp_up_buf_;
+				void    *op = shexp_gate_buf_;
+				uint32_t c  = n_sh;
+				if (cfg_.swiglu_limit > 0.0f) {
+					/* DeepSeek-family activation limit: silu(min(gate, L)) * clamp(up, -L, L) */
+					float limit = cfg_.swiglu_limit;
+					void *limit_params[] = { &gp, &up, &op, &c, &limit };
+					rc = launch_kernel(fn_mla_swiglu_limit_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, limit_params);
+				} else {
+					void *params[] = { &gp, &up, &op, &c };
+					rc = launch_kernel(fn_swiglu_, (c + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, 0u, params);
+				}
+				if (rc != 0)
+					return rc;
+			}
+		} else if (rc != 0) {
+			return rc;
 		}
 		rc = launch_matmul(shexp_gate_buf_, n_tokens, lw.ffn_down_shexp, nullptr, shexp_out_buf_);
 		if (rc != 0)
@@ -7429,6 +7495,17 @@ private:
 		void    *so   = shexp_out_buf_;
 		uint32_t dm   = cfg_.d_model;
 		uint32_t hgat = lw.ffn_gate_inp_shexp ? 1u : 0u;
+		if (fuse_hidden_residual && next_norm_w && fn_shexp_gate_add_res_rmsnorm_) {
+			void *hid = hidden_buf_;
+			float eps = cfg_.rms_eps;
+			void *params[] = { &xn, &gw, &so, &moe_out, &hid, &next_norm_w, &n_tokens, &dm, &hgat, &eps };
+			return launch_kernel(fn_shexp_gate_add_res_rmsnorm_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		}
+		if (fuse_hidden_residual && fn_shexp_gate_add_res_) {
+			void *hid = hidden_buf_;
+			void *params[] = { &xn, &gw, &so, &moe_out, &hid, &n_tokens, &dm, &hgat };
+			return launch_kernel(fn_shexp_gate_add_res_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
+		}
 		void *params[] = { &xn, &gw, &so, &moe_out, &n_tokens, &dm, &hgat };
 		return launch_kernel(fn_shexp_gate_add_, n_tokens, 1u, 1u, 256u, 1u, 1u, 0u, params);
 	}
@@ -7442,7 +7519,9 @@ private:
 				const uint32_t *batch_positions,
 				bool is_mtp = false,
 				const GraphDecodeStep *ind = nullptr,
-				HipScopeLayerCtx *scope_ctx = nullptr) const
+				HipScopeLayerCtx *scope_ctx = nullptr,
+				bool pre_attn_norm_done = false,
+				void *next_norm_w = nullptr) const
 	{
 		int rc = 0;
 		if (lw.has_ple) {
@@ -7450,14 +7529,24 @@ private:
 			if (rc != 0)
 				return rc;
 		}
+		const bool fuse_pre_ffn = !lw.glm5_hc_attn.valid && !lw.hc_attn.valid &&
+					  !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
+					  lw.ffn_norm_w != nullptr && fn_add_res_rmsnorm_ != nullptr;
 		rc = run_attention_sublayer_impl(lw, st, pos, n_tokens, slot_id,
-						 batch_slots, batch_positions, is_mtp, ind, scope_ctx);
+						 batch_slots, batch_positions, is_mtp, ind, scope_ctx,
+						 pre_attn_norm_done, fuse_pre_ffn);
 		if (rc != 0)
 			return rc;
-		rc = run_pre_ffn_norm(lw, n_tokens);
+		if (fuse_pre_ffn) {
+			rc = launch_add_residual_rmsnorm(hidden_buf_, proj_buf_, lw.ffn_norm_w, x_norm_buf_,
+							 n_tokens, cfg_.d_model, cfg_.rms_eps);
+		} else {
+			rc = run_pre_ffn_norm(lw, n_tokens);
+		}
 		if (rc != 0)
 			return rc;
 
+		bool post_ffn_done = false;
 		if (lw.is_moe) {
 			rc = launch_matmul(x_norm_buf_, n_tokens, lw.ffn_gate_inp, nullptr, moe_logits_buf_);
 			if (rc != 0)
@@ -7475,9 +7564,14 @@ private:
 			if (rc != 0)
 				return rc;
 			if (lw.has_shared_expert) {
-				rc = run_shared_expert_add(lw, n_tokens, proj_buf_);
+				const bool can_fuse_shexp = !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid &&
+							    (fn_shexp_gate_add_res_ != nullptr ||
+							     (next_norm_w && fn_shexp_gate_add_res_rmsnorm_ != nullptr));
+				rc = run_shared_expert_add(lw, n_tokens, proj_buf_, can_fuse_shexp,
+							   can_fuse_shexp ? next_norm_w : nullptr);
 				if (rc != 0)
 					return rc;
+				post_ffn_done = can_fuse_shexp;
 			}
 		} else {
 			rc = run_dense_swiglu_body(lw, n_tokens, proj_buf_);
@@ -7485,6 +7579,12 @@ private:
 				return rc;
 		}
 
+		if (post_ffn_done)
+			return 0;
+		if (next_norm_w && !lw.glm5_hc_ffn.valid && !lw.hc_ffn.valid && fn_add_res_rmsnorm_) {
+			return launch_add_residual_rmsnorm(hidden_buf_, proj_buf_, next_norm_w, x_norm_buf_,
+							   n_tokens, cfg_.d_model, cfg_.rms_eps);
+		}
 		return run_post_ffn_residual(lw, n_tokens, proj_buf_);
 	}
 
@@ -8207,9 +8307,11 @@ private:
 	hipFunction_t fn_rope_ind_                 = nullptr;
 	hipFunction_t fn_kv_write_paged_ind_       = nullptr;
 	hipFunction_t fn_gqa_paged_ind_            = nullptr;
-	hipFunction_t fn_gqa_paged_splitk_ind_     = nullptr;
-	hipFunction_t fn_gqa_paged_splitk_gqa_ind_ = nullptr;
-
+	hipFunction_t fn_gqa_paged_splitk_ind_        = nullptr;
+	hipFunction_t fn_gqa_paged_splitk_gqa_ind_    = nullptr;
+	hipFunction_t fn_add_res_rmsnorm_             = nullptr;
+	hipFunction_t fn_shexp_gate_add_res_          = nullptr;
+	hipFunction_t fn_shexp_gate_add_res_rmsnorm_  = nullptr;
 	/* DeepSeek-family MLA (mla_ops.hip): rope, compressed-KV commit / gather, absorbed Split-K decode, flash prefill, routing */
 	hipFunction_t fn_mla_rope_                 = nullptr;
 	hipFunction_t fn_mla_kv_commit_            = nullptr;
