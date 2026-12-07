@@ -809,11 +809,12 @@ public:
 	 */
 	void set_perf_profiler(PerfProfiler *p) override
 	{
-		if (profiler_ != p && hip_ && stream_ && sync_ev_)
+		if (hip_ && stream_ && sync_ev_ && (profiler_ != p || stream_dirty_ || timing_pool_cursor_ > 0u))
 			(void)sync_impl(); /* drain the earlier profiler's spans before it goes away */
 		profiler_ = p;
 		pending_spans_.clear();
-		open_spans_ = 0u;
+		open_spans_         = 0u;
+		timing_pool_cursor_ = 0u; /* every slot is free again once the stream has drained */
 		if (!p)
 			return;
 		hip_gpu_timing_ok_ = hip_ && hip_->hipEventElapsedTime != nullptr && hip_->hipEventCreateWithFlags != nullptr &&
@@ -1540,13 +1541,16 @@ public:
 
 		const uint32_t first_t    = last_token_only ? (n_tokens - 1u) : 0u;
 		const uint32_t out_tokens = last_token_only ? 1u : n_tokens;
+		/* A batched decode step (B > 1) emits every row (last_token_only == false) yet is still a decode step. */
+		const bool      is_prefill = last_token_only && n_tokens > 1u;
+		const PerfPhase phase      = is_prefill ? PerfPhase::Prefill : PerfPhase::Decode;
 		const size_t logits_bytes = static_cast<size_t>(out_tokens) *
 					    cfg_.vocab_size * sizeof(float);
 
 		int rc = ensure_logits_buf(logits_bytes);
 		if (rc != 0)
 			return rc;
-		HipSpanScope lm_span(this, "lm_head", hip_phase(n_tokens), out_tokens, 1u);
+		HipSpanScope lm_span(this, "lm_head", phase, out_tokens, 1u);
 
 		void *lm_in = x_norm_buf_;
 		if (glm5_head) {
@@ -1604,14 +1608,29 @@ public:
 			return rc;
 		lm_span.end();
 
+		/*
+		 * Without GPU event timing the D2H stage degrades to host wall time: drain the compute first so only the
+		 * copy and its wait are measured.
+		 */
+		const bool wall_d2h = profiler_ != nullptr && !hip_gpu_timing_ok_;
+		if (wall_d2h) {
+			rc = sync();
+			if (rc != 0)
+				return rc;
+		}
+		const uint64_t d2h_t0 = wall_d2h ? profiler_->now_ns() : 0u;
+
 		{
-			HipSpanScope d2h_span(this, "d2h_logits", hip_phase(n_tokens), out_tokens, 1u, 0u, 0u, logits_bytes);
+			HipSpanScope d2h_span(this, "d2h_logits", phase, out_tokens, 1u, 0u, 0u, logits_bytes);
 			rc = memcpy_async(logits_out, logits_buf_, logits_bytes, kHipMemcpyDeviceToHost);
 			if (rc != 0)
 				return rc;
 		}
 
-		return sync();
+		rc = sync();
+		if (wall_d2h && rc == 0)
+			profiler_->add_stage_ns(phase, PerfStage::D2hLogits, profiler_->now_ns() - d2h_t0);
+		return rc;
 	}
 
 	int extract_last_hidden(uint32_t n_tokens, float *out_hidden) override
@@ -1801,6 +1820,7 @@ public:
 				   uint32_t n_tokens,
 				   bool wire_f32) override
 	{
+		HipSpanScope xfer(this, "write_hidden_to_shared", hip_phase(n_tokens), n_tokens, 1u);
 		if (!shared || n_tokens == 0u || cfg_.d_model == 0u)
 			return -EINVAL;
 		if (scratch_tokens_ < n_tokens || !hidden_buf_)
@@ -1821,6 +1841,7 @@ public:
 		int rc = ensure_scratch(n_tokens);
 		if (rc != 0)
 			return rc;
+		HipSpanScope xfer(this, "read_hidden_from_shared", hip_phase(n_tokens), n_tokens, 1u);
 
 		const size_t n_elems = static_cast<size_t>(n_tokens) * cfg_.residual_dim();
 		rc = import_f32_buf_from_shared(shared, byte_offset, hidden_buf_, n_elems, wire_f32);
@@ -1889,6 +1910,7 @@ public:
 					   bool wire_f32,
 					   uint32_t *out_remote_active) override
 	{
+		HipSpanScope split(this, "split_moe_begin", hip_phase(n_tokens), n_tokens, 1u);
 		return run_layer_split_moe_begin_impl(layer, slot_id, pos, n_tokens,
 						      nullptr,
 						      remote_exp_start, remote_exp_end,
@@ -1913,6 +1935,7 @@ public:
 			return 0;
 		if (!items)
 			return -EINVAL;
+		HipSpanScope split(this, "split_moe_begin_batched", PerfPhase::Decode, n_items, n_items);
 		return run_layer_split_moe_begin_impl(layer, 0u, 0u, n_items,
 						      items,
 						      remote_exp_start, remote_exp_end,
@@ -2110,6 +2133,7 @@ public:
 
 	int run_layer_split_moe_local(uint32_t layer, uint32_t n_tokens) override
 	{
+		HipSpanScope split(this, "split_moe_local", hip_phase(n_tokens), n_tokens, 1u);
 		if (experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -2136,6 +2160,7 @@ public:
 				       bool has_remote,
 				       bool wire_f32) override
 	{
+		HipSpanScope split(this, "split_moe_finish", hip_phase(n_tokens), n_tokens, 1u);
 		if (experts_only_ || n_tokens == 0u)
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -2238,6 +2263,7 @@ public:
 					size_t out_offset,
 					bool wire_f32) override
 	{
+		HipSpanScope split(this, "moe_experts_from_shared", hip_phase(n_tokens), n_tokens, 1u);
 		if (!shared || n_tokens == 0u || !cfg_.is_moe())
 			return -EINVAL;
 		if (layer < layer_start_ || layer >= layer_end_)
@@ -3046,7 +3072,7 @@ private:
 			return;
 		stream_dirty_ = true; /* the stop event is only complete after the next sync */
 		pending_spans_.push_back(PendingHipSpan{t.ev0, t.ev1, name, phase, op_bucket, n_tokens, batch_size,
-							 aux0, aux1, bytes, t.submit_ns});
+							 aux0, aux1, bytes, t.submit_ns, 0u});
 	}
 
 	/*
@@ -3056,25 +3082,62 @@ private:
 	 */
 	void drain_hip_spans() const
 	{
-		for (const PendingHipSpan &s : pending_spans_) {
+		const uint64_t t_sync_ns = profiler_->now_ns();
+		uint64_t       earliest_submit_ns = std::numeric_limits<uint64_t>::max();
+		uint64_t       sum_top_ns         = 0u;
+		bool           timing_ok          = true;
+		for (PendingHipSpan &s : pending_spans_) {
 			float ms = 0.0f;
 			if (hip_->hipEventElapsedTime(&ms, s.ev0, s.ev1) != kHipSuccess) {
 				hip_gpu_timing_ok_ = false;
 				profiler_->set_hip_capabilities(/*active=*/true, /*gpu_timing=*/false, profiler_->profile_ops());
+				timing_ok = false;
 				break;
 			}
-			const uint64_t dur_ns = ms > 0.0f ? static_cast<uint64_t>(static_cast<double>(ms) * 1.0e6 + 0.5) : 0u;
-			if (s.op_bucket >= 0) {
-				profiler_->record_span(PerfLane::GpuHip, "op", s.name, s.submit_ns, dur_ns, s.n_tokens,
+			s.dur_ns           = ms > 0.0f ? static_cast<uint64_t>(static_cast<double>(ms) * 1.0e6 + 0.5) : 0u;
+			earliest_submit_ns = std::min(earliest_submit_ns, s.submit_ns);
+			if (s.op_bucket < 0)
+				sum_top_ns += s.dur_ns;
+		}
+		if (timing_ok && !pending_spans_.empty()) {
+			/*
+			 * Host submit times of async work are not GPU start times, so lay the stage spans end to end,
+			 * ending at the sync, and nest each op bucket inside its parent stage (a stage span closes after
+			 * its op buckets, so the buckets pending before it belong to it). The lane then never overlaps
+			 * itself, whatever the launch pipelining did.
+			 */
+			uint64_t cursor = (t_sync_ns > sum_top_ns) ? std::max(earliest_submit_ns, t_sync_ns - sum_top_ns)
+								    : earliest_submit_ns;
+			size_t   op_first = 0u;
+			for (size_t i = 0; i < pending_spans_.size(); ++i) {
+				const PendingHipSpan &s = pending_spans_[i];
+				if (s.op_bucket >= 0)
+					continue;
+				uint64_t op_ts = cursor;
+				for (size_t j = op_first; j < i; ++j) {
+					const PendingHipSpan &o = pending_spans_[j];
+					profiler_->record_span(PerfLane::GpuHip, "op", o.name, op_ts, o.dur_ns, o.n_tokens,
+							       o.batch_size, o.aux0, o.aux1, o.bytes);
+					profiler_->add_op_bucket_ns(o.phase, static_cast<PerfOpBucket>(o.op_bucket), o.dur_ns);
+					op_ts += o.dur_ns;
+				}
+				op_first = i + 1u;
+				profiler_->record_span(PerfLane::GpuHip, "hip", s.name, cursor, s.dur_ns, s.n_tokens,
 						       s.batch_size, s.aux0, s.aux1, s.bytes);
-				profiler_->add_op_bucket_ns(s.phase, static_cast<PerfOpBucket>(s.op_bucket), dur_ns);
-				continue;
+				profiler_->add_hip_gpu_active_ns(s.dur_ns);
+				if (std::strcmp(s.name, "d2h_logits") == 0)
+					profiler_->add_stage_ns(s.phase, PerfStage::D2hLogits, s.dur_ns);
+				cursor += s.dur_ns;
 			}
-			profiler_->record_span(PerfLane::GpuHip, "hip", s.name, s.submit_ns, dur_ns, s.n_tokens,
-					       s.batch_size, s.aux0, s.aux1, s.bytes);
-			profiler_->add_hip_gpu_active_ns(dur_ns);
-			if (std::strcmp(s.name, "d2h_logits") == 0)
-				profiler_->add_stage_ns(s.phase, PerfStage::D2hLogits, dur_ns);
+			/* Op buckets whose parent stage is still open (a sync inside it) wait for its own window. */
+			uint64_t op_ts = earliest_submit_ns;
+			for (size_t j = op_first; j < pending_spans_.size(); ++j) {
+				const PendingHipSpan &o = pending_spans_[j];
+				profiler_->record_span(PerfLane::GpuHip, "op", o.name, op_ts, o.dur_ns, o.n_tokens,
+						       o.batch_size, o.aux0, o.aux1, o.bytes);
+				profiler_->add_op_bucket_ns(o.phase, static_cast<PerfOpBucket>(o.op_bucket), o.dur_ns);
+				op_ts += o.dur_ns;
+			}
 		}
 		pending_spans_.clear();
 		/* A span still open holds events recorded before this drain: keep the pool intact until it closes. */
@@ -3355,8 +3418,10 @@ private:
 		/* No profiler event may be recorded into the capture: spans bracket the whole step from outside. */
 		const bool capturing = graph_cache_.needs_capture(key);
 		bool       used_graph = false;
-		hip_capturing_        = capturing;
-		rc = graph_cache_.run_or_capture(key, stream_, [&step]() {
+		uint32_t   record_calls = 0u;
+		rc = graph_cache_.run_or_capture(key, stream_, [&step, &record_calls, capturing]() {
+			/* The capture attempt is the first call; an eager fallback after a failed capture is the second. */
+			step.self->hip_capturing_ = capturing && ++record_calls == 1u;
 			return step.self->run_layer_loop(step.layer_start, step.layer_end, step.pos, 1u,
 							 step.slot_id, step.mode);
 		}, &used_graph);
@@ -8175,6 +8240,7 @@ private:
 		uint32_t     aux1;
 		uint64_t     bytes;
 		uint64_t     submit_ns;
+		uint64_t     dur_ns;
 	};
 	PerfProfiler                         *profiler_            = nullptr;
 	mutable bool                          hip_gpu_timing_ok_   = false;
