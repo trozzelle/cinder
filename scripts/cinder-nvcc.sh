@@ -20,6 +20,8 @@
 
 set -euo pipefail
 
+export PATH="$PATH:${HOMEBREW_PREFIX:+$HOMEBREW_PREFIX/bin:}/opt/homebrew/bin:/usr/local/bin"
+
 SELF="$0"
 while [[ -L "$SELF" ]]; do
   TARGET="$(readlink "$SELF")"
@@ -29,22 +31,26 @@ while [[ -L "$SELF" ]]; do
     SELF="$(dirname "$SELF")/$TARGET"
   fi
 done
-SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
 detect_cuda_arch() {
-  local ioreg_out=""
+  local ioreg_cmd=""
   if [[ -x /usr/sbin/ioreg ]]; then
-    ioreg_out="$(/usr/sbin/ioreg -r -c IOPCIDevice -l 2>/dev/null || true)"
+    ioreg_cmd="/usr/sbin/ioreg"
   elif command -v ioreg >/dev/null 2>&1; then
-    ioreg_out="$(ioreg -r -c IOPCIDevice -l 2>/dev/null || true)"
+    ioreg_cmd="ioreg"
   fi
 
-  python3 - "$ioreg_out" <<'PYEOF'
+  {
+    if [[ -n "$ioreg_cmd" ]]; then
+      "$ioreg_cmd" -r -c IOPCIDevice -l 2>/dev/null || true
+    fi
+  } | python3 - <<'PYEOF'
 import re
 import sys
 
-text = sys.argv[1]
+text = sys.stdin.read()
 ARCH_MAP = {
     "2204": "sm_86",  # RTX 3090
     "2206": "sm_86",  # RTX 3080
@@ -90,20 +96,31 @@ normalize_arch() {
 
 abspath() {
   local p="$1"
-  if [[ "$p" = /* ]]; then
-    echo "$p"
-  else
-    echo "$PWD/$p"
+  local d b
+  d="$(dirname "$p")"
+  b="$(basename "$p")"
+  if [[ -d "$d" ]]; then
+    if [[ "$b" == "." || "$b" == ".." ]]; then
+      (cd "$p" && pwd -P) 2>/dev/null && return
+    fi
+    (cd "$d" && printf '%s/%s\n' "$(pwd -P)" "$b")
+    return
   fi
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$p"
 }
 
-to_repo_rel_if_inside() {
-  local p
-  p="$(abspath "$1")"
-  if [[ "$p" == "$REPO_ROOT/"* ]]; then
-    echo "${p#"$REPO_ROOT"/}"
+is_inside_kernels_dir() {
+  local abs="$1"
+  local kernels_dir="$REPO_ROOT/engine/kernels"
+  [[ "$abs" == "$kernels_dir" || "$abs" == "$kernels_dir/"* ]]
+}
+
+to_kernels_rel() {
+  local abs="$1"
+  if [[ "$abs" == "$REPO_ROOT/engine/kernels" ]]; then
+    echo "engine/kernels"
   else
-    echo "$1"
+    echo "${abs#"$REPO_ROOT"/}"
   fi
 }
 
@@ -131,6 +148,34 @@ saw_inc=0
 saw_input=0
 expect_arg=""
 
+# Track out-of-tree inputs / include dirs so both container and SSH runners stage them cleanly.
+ext_host_paths=()
+ext_rel_names=()
+ext_is_dir=()
+ext_idx=0
+REGISTERED_PATH=""
+register_path_arg() {
+  local raw="$1"
+  local is_dir="$2"
+  local abs
+  abs="$(abspath "$raw")"
+  if is_inside_kernels_dir "$abs"; then
+    REGISTERED_PATH="$(to_kernels_rel "$abs")"
+    return
+  fi
+  if (( is_dir )); then
+    [[ -d "$abs" ]] || { echo "cinder-nvcc: include directory not found: $raw" >&2; exit 1; }
+  else
+    [[ -f "$abs" ]] || { echo "cinder-nvcc: input file not found: $raw" >&2; exit 1; }
+  fi
+  local rel="_ext/item_${ext_idx}_$(basename "$abs")"
+  ext_host_paths+=("$abs")
+  ext_rel_names+=("$rel")
+  ext_is_dir+=("$is_dir")
+  ext_idx=$((ext_idx + 1))
+  REGISTERED_PATH="$rel"
+}
+
 for arg in "$@"; do
   if [[ -n "$expect_arg" ]]; then
     case "$expect_arg" in
@@ -146,7 +191,8 @@ for arg in "$@"; do
         saw_x=1
         ;;
       inc)
-        args+=("-I$(to_repo_rel_if_inside "$arg")")
+        register_path_arg "$arg" 1
+        args+=("-I${REGISTERED_PATH}")
         saw_inc=1
         ;;
     esac
@@ -195,11 +241,13 @@ for arg in "$@"; do
       expect_arg="inc"
       ;;
     -I*)
-      args+=("-I$(to_repo_rel_if_inside "${arg#-I}")")
+      register_path_arg "${arg#-I}" 1
+      args+=("-I${REGISTERED_PATH}")
       saw_inc=1
       ;;
     *.hip|*.cu|*.c|*.cc|*.cpp)
-      args+=("$(to_repo_rel_if_inside "$arg")")
+      register_path_arg "$arg" 0
+      args+=("$REGISTERED_PATH")
       saw_input=1
       ;;
     *)
@@ -251,10 +299,14 @@ out_base="$(basename "$out_abs")"
 mkdir -p "$out_dir"
 
 local_tmp=""
+stage_dir=""
 remote_dir=""
 cleanup() {
   if [[ -n "$local_tmp" && -f "$local_tmp" ]]; then
     rm -f "$local_tmp"
+  fi
+  if [[ -n "$stage_dir" && -d "$stage_dir" ]]; then
+    rm -rf "$stage_dir"
   fi
   if [[ -n "$remote_dir" && -n "${CINDER_NVCC_SSH:-}" ]]; then
     ssh "$CINDER_NVCC_SSH" "rm -rf '$remote_dir'" >/dev/null 2>&1 || true
@@ -268,6 +320,19 @@ if [[ -n "${CINDER_NVCC_SSH:-}" ]]; then
   nvcc_remote="${CINDER_NVCC_REMOTE_BIN:-nvcc}"
   remote_dir="$(ssh "$CINDER_NVCC_SSH" "mktemp -d /tmp/cinder-nvcc.XXXXXX")"
   tar -C "$REPO_ROOT" -cf - engine/kernels | ssh "$CINDER_NVCC_SSH" "tar -xf - -C '$remote_dir'"
+  if (( ${#ext_host_paths[@]} > 0 )); then
+    stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/cinder-nvcc-stage.XXXXXX")"
+    for ((i = 0; i < ${#ext_host_paths[@]}; i++)); do
+      dst="$stage_dir/${ext_rel_names[$i]}"
+      mkdir -p "$(dirname "$dst")"
+      if (( ext_is_dir[i] )); then
+        cp -R "${ext_host_paths[$i]}" "$dst"
+      else
+        cp "${ext_host_paths[$i]}" "$dst"
+      fi
+    done
+    tar -C "$stage_dir" -cf - _ext | ssh "$CINDER_NVCC_SSH" "tar -xf - -C '$remote_dir'"
+  fi
 
   quoted_args=""
   for a in "${cmd_args[@]}"; do
@@ -304,6 +369,11 @@ fi
 run_args+=(
   -v "$REPO_ROOT/engine/kernels:/work/engine/kernels:ro"
   -v "$out_dir:/out:rw"
+)
+for ((i = 0; i < ${#ext_host_paths[@]}; i++)); do
+  run_args+=(-v "${ext_host_paths[$i]}:/work/${ext_rel_names[$i]}:ro")
+done
+run_args+=(
   -w /work
   "$cuda_image"
   nvcc "${cmd_args[@]}" -o "/out/$tmp_name"

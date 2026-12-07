@@ -569,12 +569,10 @@ extern "C" __global__ __launch_bounds__(256) void kda_chunk_wy_prep(const float 
 	const uint32_t L = (n_tokens - c0 < KDA_CHUNK) ? (n_tokens - c0) : KDA_CHUNK;
 
 	__shared__ float sh_k[KDA_CHUNK * KDA_HD_LDS];
-	__shared__ float sh_q[KDA_CHUNK * KDA_HD_LDS];
 	__shared__ float sh_G[KDA_CHUNK * KDA_HD_LDS];
 	__shared__ float sh_A[KDA_CHUNK * KDA_A_LDS];
 	__shared__ float sh_Aq[KDA_CHUNK * KDA_A_LDS];
 	__shared__ float sh_beta[KDA_CHUNK];
-
 	const uint32_t tid   = threadIdx.x;
 	const uint32_t warp  = tid >> 5;
 	const uint32_t lane  = tid & 31u;
@@ -582,8 +580,10 @@ extern "C" __global__ __launch_bounds__(256) void kda_chunk_wy_prep(const float 
 	const uint64_t hcol  = static_cast<uint64_t>(h) * static_cast<uint64_t>(head_dim);
 	const uint64_t head_tok = static_cast<uint64_t>(h) * static_cast<uint64_t>(n_tokens);
 
+	float q_hat[4][4] = {};
+
 	/* 1. L2-normalize q (scaled) and k, one wave per token. */
-	for (uint32_t i = warp; i < L; i += 8u) {
+	for (uint32_t m = 0u, i = warp; i < L; i += 8u, m++) {
 		const uint64_t row = static_cast<uint64_t>(c0 + i) * static_cast<uint64_t>(width) + hcol;
 		float qv[4];
 		float kv[4];
@@ -605,12 +605,11 @@ extern "C" __global__ __launch_bounds__(256) void kda_chunk_wy_prep(const float 
 		for (uint32_t s = 0u; s < 4u; s++) {
 			const uint32_t d = lane + 32u * s;
 			if (d < head_dim) {
-				sh_q[i * KDA_HD_LDS + d] = qv[s] * q_inv;
+				q_hat[m][s]              = qv[s] * q_inv;
 				sh_k[i * KDA_HD_LDS + d] = kv[s] * k_inv;
 			}
 		}
 	}
-
 	/* 2. Cumulative log-decay per key channel, beta per token. */
 	if (tid < head_dim) {
 		float run = 0.0f;
@@ -623,8 +622,15 @@ extern "C" __global__ __launch_bounds__(256) void kda_chunk_wy_prep(const float 
 		sh_beta[tid] = (tid < L) ? beta[static_cast<uint64_t>(c0 + tid) * n_heads + h] : 0.0f;
 	__syncthreads();
 
-	/* 3. The decayed Gram matrices, one wave per (t, i) pair. */
-	for (uint32_t t = warp; t < L; t += 8u) {
+	/* 3. The decayed Gram matrices, one wave per (t, i) pair, and qd_out = q^_t * exp(G_t). */
+	for (uint32_t m = 0u, t = warp; t < L; t += 8u, m++) {
+		const uint64_t row_out = (head_tok + c0 + t) * static_cast<uint64_t>(head_dim);
+#pragma unroll
+		for (uint32_t s = 0u; s < 4u; s++) {
+			const uint32_t d = lane + 32u * s;
+			if (d < head_dim)
+				qd_out[row_out + d] = q_hat[m][s] * expf(sh_G[t * KDA_HD_LDS + d]);
+		}
 		for (uint32_t i = 0u; i <= t; i++) {
 			float a  = 0.0f;
 			float aq = 0.0f;
@@ -635,7 +641,7 @@ extern "C" __global__ __launch_bounds__(256) void kda_chunk_wy_prep(const float 
 					const float e  = expf(sh_G[t * KDA_HD_LDS + d] - sh_G[i * KDA_HD_LDS + d]);
 					const float ki = sh_k[i * KDA_HD_LDS + d] * e;
 					a  = fmaf(sh_k[t * KDA_HD_LDS + d], ki, a);
-					aq = fmaf(sh_q[t * KDA_HD_LDS + d], ki, aq);
+					aq = fmaf(q_hat[m][s], ki, aq);
 				}
 			}
 			a  = wave32_sum(a);
@@ -675,7 +681,6 @@ extern "C" __global__ __launch_bounds__(256) void kda_chunk_wy_prep(const float 
 				const uint64_t o = (head_tok + c0 + t) * static_cast<uint64_t>(head_dim) + d;
 				w_out[o]  = wreg[t];
 				u_out[o]  = ureg[t];
-				qd_out[o] = sh_q[t * KDA_HD_LDS + d] * eg;
 				kd_out[o] = sh_k[t * KDA_HD_LDS + d] * expf(g_last - sh_G[t * KDA_HD_LDS + d]);
 			}
 		}

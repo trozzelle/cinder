@@ -71,7 +71,7 @@ WEIGHT_FORMAT_ALLOWLIST_PATTERNS = (
     "hip_quant_*.cpp",
 )
 
-RAW_HIP_SHFL_PAT = re.compile(r"\b__shfl(?:_(?:down|xor))?(?:_sync)?\b")
+RAW_HIP_SHFL_PAT = re.compile(r"\b__shfl(?:_(?:up|down|xor))?(?:_sync)?\b")
 
 NON_FN_KEYWORDS = frozenset(
     {
@@ -979,6 +979,7 @@ def run_self_tests() -> None:
     assert check_no_raw_hip_shuffles("quant_exl3.hip", "// __shfl_down(v, 16, 32)\nfloat s = wave32_sum(v);\n") == []
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v += __shfl_down(v, 16, 32);\nv += __shfl_xor_sync(0xffffffffu, v, 8, 32);\n")) == 2
     assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_sync(0xffffffffu, v, 0, 32);\n")) == 1
+    assert len(check_no_raw_hip_shuffles("quant_exl3.hip", "v = __shfl_up(v, 1, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32);\n")) == 2
 
     # 6. Metal 4 companion seam + shared matrix-core primitive owners (temp-tree fixtures).
     run_metal4_self_tests()
@@ -1178,9 +1179,9 @@ def run_cuda_self_tests() -> None:
     assert any("cuda_wmma.cuh:" in e and "owned by engine/kernels/hip_common.hip" in e for e in errs), errs
     # Raw __shfl*_sync in quant_*.hip is forbidden.
     bad_shfl = dict(base)
-    bad_shfl[K + "quant_ggml.hip"] = "void f(float v) { v = __shfl_sync(0xffffffffu, v, 0, 32); }\n"
+    bad_shfl[K + "quant_ggml.hip"] = "void f(float v) { v = __shfl_sync(0xffffffffu, v, 0, 32);\nv = __shfl_up_sync(0xffffffffu, v, 1, 32); }\n"
     errs = run_cuda_tree(bad_shfl)
-    assert len(errs) == 1 and "raw wave shuffle forbidden" in errs[0], errs
+    assert len(errs) == 2 and all("raw wave shuffle forbidden" in e for e in errs), errs
 
 
 if SELF_TEST:
