@@ -1330,7 +1330,7 @@ $(ENGINE_OBJ_DIR)/metal_quant_fp4.o: engine/metal_quant_fp4.mm engine/metal_quan
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/artifact_paths.h engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/metal_quant_ops.h engine/quant_format.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_metal.o: engine/backend_metal.mm engine/artifact_paths.h engine/backend.h engine/perf_profiler.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/metal_quant_ops.h engine/quant_format.h engine/ggml_dequant.h engine/model_store.h engine/gguf.h engine/model_config.h engine/kernels/metal_params.h $(ENGINE_METAL_EMBED) src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1354,7 +1354,7 @@ $(ENGINE_OBJ_DIR)/hip_graph_cache.o: engine/hip_graph_cache.cpp engine/hip_graph
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
-$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/artifact_paths.h engine/backend.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/mla_model.h engine/glm5_model.h engine/ggml_dequant.h engine/quant_format.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
+$(ENGINE_OBJ_DIR)/backend_hip.o: engine/backend_hip.cpp engine/artifact_paths.h engine/backend.h engine/perf_profiler.h engine/kv_block_pool.h engine/backend_state_coordinator.h engine/model_weight_manifest.h engine/mla_model.h engine/glm5_model.h engine/ggml_dequant.h engine/quant_format.h engine/hip_graph_cache.h engine/hip_quant_ops.h engine/model_store.h engine/gguf.h engine/model_config.h src/cinder_metal.h src/cinder_metal_ring.h src/cinder_metal_hip.h
 	@mkdir -p $(ENGINE_OBJ_DIR)
 	$(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
 
@@ -1691,6 +1691,17 @@ build/test_engine_scope_hip_mock: tests/test_engine_scope_hip_mock.cpp tests/moc
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
+
+build/bench_engine_e2e: tests/bench_engine_e2e.cpp $(ENGINE_CORE_OBJS) $(METAL_DYLIB) $(ENGINE_METALLIB) $(ENGINE_METAL4_METALLIB)
+	@mkdir -p build
+	$(CXX) $(ENGINE_CXXFLAGS) tests/bench_engine_e2e.cpp $(ENGINE_CORE_OBJS) \
+		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
+		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+	@echo "Built $@"
+
+.PHONY: bench-e2e
+bench-e2e: build/bench_engine_e2e
+	./build/bench_engine_e2e --self-test
 .PHONY: FORCE
 $(CINDER_VERSION_STAMP): FORCE
 	@mkdir -p $(dir $@)

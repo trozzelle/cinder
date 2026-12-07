@@ -132,12 +132,56 @@ def test_duplicate_case_names_rejected() -> None:
         assert res.returncode == 2
         assert "duplicate case name" in res.stderr
 
+
+def test_bench_cinder_models_dry_run_and_manifest() -> None:
+    bench_script = REPO_ROOT / "scripts" / "bench-cinder-models.py"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(bench_script),
+            "--model",
+            "/tmp/fake.gguf",
+            "--mode",
+            "single-metal,layer-split",
+            "--prompt-len",
+            "128,2048",
+            "--batch",
+            "1,4",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    dry_lines = [ln for ln in res.stdout.splitlines() if ln.startswith("[DRY-RUN]")]
+    assert len(dry_lines) == 8, f"expected 8 planned runs, got {len(dry_lines)}"
+
+    with tempfile.TemporaryDirectory() as td:
+        m = Path(td) / "manifest.json"
+        m.write_text(
+            json.dumps([{"name": "m1", "model": "/tmp/a.gguf", "modes": ["prefill-decode"], "batches": [1, 4]}]),
+            encoding="utf-8",
+        )
+        res_m = subprocess.run(
+            [sys.executable, str(bench_script), "--manifest", str(m), "--prompt-len", "128", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_m.returncode == 0, res_m.stderr
+        m_lines = [ln for ln in res_m.stdout.splitlines() if ln.startswith("[DRY-RUN]")]
+        # prefill-decode skips batch > 1 cleanly
+        assert len(m_lines) == 1
+
+
 def main() -> int:
     test_single_run_improvement_and_stage_driver()
     test_suite_matching_and_regression_gate()
     test_invalid_schema_rejected()
     test_disjoint_suites_fail_gate()
     test_duplicate_case_names_rejected()
+    test_bench_cinder_models_dry_run_and_manifest()
     print("[PASS] test_diff_perf_report")
     return 0
 
