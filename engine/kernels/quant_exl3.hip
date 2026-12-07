@@ -70,6 +70,25 @@ __device__ __forceinline__ gpu_f16 exl3_codebook_f16_t(uint32_t s, uint32_t runt
 			   gpu_f16_from_bits(static_cast<uint16_t>(m >> 16)));
 }
 
+#ifdef __CUDACC__
+template <uint32_t CB>
+__device__ __forceinline__ float2 exl3_codebook_pair_f32_t(uint32_t s0, uint32_t s1)
+{
+	static_assert(CB == EXL3_CB_MCG || CB == EXL3_CB_INST3, "paired half2 decode is for mcg/3inst");
+	const uint32_t x0 = (CB == EXL3_CB_MCG) ? (s0 * 0xCBAC1FEDu) : (s0 * 89226354u + 64248484u);
+	const uint32_t x1 = (CB == EXL3_CB_MCG) ? (s1 * 0xCBAC1FEDu) : (s1 * 89226354u + 64248484u);
+	uint32_t       m0, m1;
+	asm("lop3.b32 %0, %1, 0x8fff8fff, 0x3b603b60, 0x6a;" : "=r"(m0) : "r"(x0));
+	asm("lop3.b32 %0, %1, 0x8fff8fff, 0x3b603b60, 0x6a;" : "=r"(m1) : "r"(x1));
+	const uint32_t a   = __byte_perm(m0, m1, 0x5410u);
+	const uint32_t b   = __byte_perm(m0, m1, 0x7632u);
+	__half2 ha, hb;
+	gpu_memcpy(&ha, &a, sizeof(ha));
+	gpu_memcpy(&hb, &b, sizeof(hb));
+	return __half22float2(__hadd2(ha, hb));
+}
+#endif
+
 /*
  * Precomputed per-lane bitstream descriptor for one 16 x 16 tile:
  * Stream position p = (lane << 3) | j (lane = 0..31, j = 0..7) maps to
@@ -112,6 +131,17 @@ __device__ __forceinline__ void exl3_dq8_load_bits(const uint32_t     *tile_w32,
 						   uint32_t           &s1,
 						   uint32_t           &s2)
 {
+	if constexpr (HALVES == 8u) {
+		/* 4.00 bpw: n32 == 32, bit_off == 20, w0 == (lane - 1) & 31, w1 == lane, a2 unused. */
+		(void)runtime_halves;
+		(void)d;
+		const uint32_t raw = tile_w32[lane];
+		const uint32_t a0  = wave32_shfl(raw, static_cast<int>((lane - 1u) & 31u));
+		s0 = (a0 << 20u) | (raw >> 12u);
+		s1 = raw << 20u;
+		s2 = 0u;
+		return;
+	}
 	const uint32_t h   = (HALVES != 0u) ? HALVES : runtime_halves;
 	const uint32_t n32 = 4u * h;
 	uint32_t       a0, a1, a2, a3;
@@ -188,20 +218,37 @@ __device__ __forceinline__ void exl3_dq8_tile_fma(const uint32_t     *tile_w32,
 	const float xs[4] = {x0, x1, x2, x3};
 	if constexpr (HALVES != 0u && HALVES <= 12u) {
 		const uint64_t buf64 = (static_cast<uint64_t>(s0) << 32) | static_cast<uint64_t>(s1);
+#ifdef __CUDACC__
+		if constexpr (CB == EXL3_CB_MCG || CB == EXL3_CB_INST3) {
 #pragma unroll
-		for (uint32_t j = 0u; j < 4u; j++) {
-			const uint32_t bp = (j * HALVES + (j & 1u)) >> 1;
-			const gpu_f16  w  = exl3_codebook_f16_t<CB>(
-				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
-			acc_lo = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
-		}
+			for (uint32_t j = 0u; j < 4u; j++) {
+				const uint32_t jj    = j + 4u;
+				const uint32_t bp_lo = (j * HALVES + (j & 1u)) >> 1;
+				const uint32_t bp_hi = (jj * HALVES + (jj & 1u)) >> 1;
+				const uint32_t st_lo = static_cast<uint32_t>((buf64 >> (48u - bp_lo)) & 0xFFFFull);
+				const uint32_t st_hi = static_cast<uint32_t>((buf64 >> (48u - bp_hi)) & 0xFFFFull);
+				const float2   wf    = exl3_codebook_pair_f32_t<CB>(st_lo, st_hi);
+				acc_lo = fmaf(wf.x, xs[j], acc_lo);
+				acc_hi = fmaf(wf.y, xs[j], acc_hi);
+			}
+		} else
+#endif
+		{
 #pragma unroll
-		for (uint32_t j = 0u; j < 4u; j++) {
-			const uint32_t jj = j + 4u;
-			const uint32_t bp = (jj * HALVES + (jj & 1u)) >> 1;
-			const gpu_f16  w  = exl3_codebook_f16_t<CB>(
-				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
-			acc_hi = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
+			for (uint32_t j = 0u; j < 4u; j++) {
+				const uint32_t bp = (j * HALVES + (j & 1u)) >> 1;
+				const gpu_f16  w  = exl3_codebook_f16_t<CB>(
+					static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
+				acc_lo = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
+			}
+#pragma unroll
+			for (uint32_t j = 0u; j < 4u; j++) {
+				const uint32_t jj = j + 4u;
+				const uint32_t bp = (jj * HALVES + (jj & 1u)) >> 1;
+				const gpu_f16  w  = exl3_codebook_f16_t<CB>(
+					static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
+				acc_hi = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
+			}
 		}
 	} else {
 		if (h <= 12u) {
@@ -327,10 +374,30 @@ __device__ __forceinline__ void exl3_load_rot_input(float         (&v)[4],
 						    uint32_t       k)
 {
 	const float4 xv = *reinterpret_cast<const float4 *>(xrow + k);
-	v[0]            = xv.x * read_plane_scalar_f32(suh, suh_dtype, k + 0u);
-	v[1]            = xv.y * read_plane_scalar_f32(suh, suh_dtype, k + 1u);
-	v[2]            = xv.z * read_plane_scalar_f32(suh, suh_dtype, k + 2u);
-	v[3]            = xv.w * read_plane_scalar_f32(suh, suh_dtype, k + 3u);
+	if (suh_dtype == PLANE_F16 && (reinterpret_cast<uintptr_t>(suh) & 7u) == 0u) {
+		const ushort4 sv = *reinterpret_cast<const ushort4 *>(suh + static_cast<uint64_t>(k) * 2ull);
+		v[0] = xv.x * f16_bits_to_f32(sv.x);
+		v[1] = xv.y * f16_bits_to_f32(sv.y);
+		v[2] = xv.z * f16_bits_to_f32(sv.z);
+		v[3] = xv.w * f16_bits_to_f32(sv.w);
+	} else if (suh_dtype == PLANE_BF16 && (reinterpret_cast<uintptr_t>(suh) & 7u) == 0u) {
+		const ushort4 sv = *reinterpret_cast<const ushort4 *>(suh + static_cast<uint64_t>(k) * 2ull);
+		v[0] = xv.x * bf16_bits_to_f32(sv.x);
+		v[1] = xv.y * bf16_bits_to_f32(sv.y);
+		v[2] = xv.z * bf16_bits_to_f32(sv.z);
+		v[3] = xv.w * bf16_bits_to_f32(sv.w);
+	} else if (suh_dtype == PLANE_F32 && (reinterpret_cast<uintptr_t>(suh) & 15u) == 0u) {
+		const float4 sv = *reinterpret_cast<const float4 *>(suh + static_cast<uint64_t>(k) * 4ull);
+		v[0] = xv.x * sv.x;
+		v[1] = xv.y * sv.y;
+		v[2] = xv.z * sv.z;
+		v[3] = xv.w * sv.w;
+	} else {
+		v[0] = xv.x * read_plane_scalar_f32(suh, suh_dtype, k + 0u);
+		v[1] = xv.y * read_plane_scalar_f32(suh, suh_dtype, k + 1u);
+		v[2] = xv.z * read_plane_scalar_f32(suh, suh_dtype, k + 2u);
+		v[3] = xv.w * read_plane_scalar_f32(suh, suh_dtype, k + 3u);
+	}
 }
 
 /*
