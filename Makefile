@@ -199,6 +199,15 @@ ENGINE_DEPS := $(ENGINE_CORE_OBJS:.o=.d) $(ENGINE_SERVER_OBJS:.o=.d) $(ENGINE_OB
 # Unified native C++20 cinder CLI
 CINDER_GIT_VERSION := $(shell git describe --tags --always 2>/dev/null | sed 's/^v//')
 CINDER_VERSION ?= $(if $(CINDER_GIT_VERSION),$(CINDER_GIT_VERSION),0.1.0-dev)
+_CINDER_VER_OK_CHARS := 0 1 2 3 4 5 6 7 8 9 a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z . _ + -
+_CINDER_VER_CHECK := $(CINDER_VERSION)
+$(foreach _c,$(_CINDER_VER_OK_CHARS),$(eval _CINDER_VER_CHECK := $(subst $(_c),,$(_CINDER_VER_CHECK))))
+ifneq ($(strip $(_CINDER_VER_CHECK)),)
+$(error Invalid CINDER_VERSION '$(CINDER_VERSION)': allowed characters are [0-9A-Za-z._+-])
+endif
+ifneq ($(words $(CINDER_VERSION)),1)
+$(error Invalid CINDER_VERSION '$(CINDER_VERSION)': must be a single non-empty token)
+endif
 CINDER_VERSION_FLAG := -DCINDER_VERSION_STRING=\"$(CINDER_VERSION)\"
 CINDER_VERSION_STAMP := build/cli/version.stamp
 CLI_OBJ_DIR := build/cli/obj
@@ -301,11 +310,6 @@ check-format-seams:
 
 ASAN_DIR         := build/asan
 ASAN_OBJ_DIR     := $(ASAN_DIR)/obj
-ifeq ($(filter clean% check-format-seams,$(MAKECMDGOALS)),)
-ifneq ($(strip $(shell cat $(CINDER_VERSION_STAMP) 2>/dev/null)),$(strip $(CINDER_VERSION)))
-$(shell mkdir -p $(dir $(CINDER_VERSION_STAMP)) && printf '%s\n' '$(CINDER_VERSION)' > $(CINDER_VERSION_STAMP) && rm -f $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o)
-endif
-endif
 ASAN_CFLAGS      := $(CINDER_MOD_CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -MMD -MP
 ASAN_CXXFLAGS    := $(MACOS_MIN_FLAG) -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iengine -MMD -MP
 ASAN_OBJCXXFLAGS := -ObjC++ -fno-objc-arc $(ASAN_CXXFLAGS) -Ibuild/engine
@@ -1668,6 +1672,13 @@ build/test_engine_scope_hip_mock: tests/test_engine_scope_hip_mock.cpp tests/moc
 		-L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/metal \
 		-framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 	@echo "Built $@"
+.PHONY: FORCE
+$(CINDER_VERSION_STAMP): FORCE
+	@mkdir -p $(dir $@)
+	@if ! printf '%s\n' '$(CINDER_VERSION)' | cmp -s - $@ 2>/dev/null; then \
+		printf '%s\n' '$(CINDER_VERSION)' > $@; \
+		rm -f $(CLI_OBJ_DIR)/cinder_paths.o $(ASAN_OBJ_DIR)/cli_cinder_paths.o; \
+	fi
 $(CLI_OBJ_DIR)/cinder_paths.o: src/cli/cinder_paths.cpp $(CINDER_VERSION_STAMP)
 	@mkdir -p $(CLI_OBJ_DIR)
 	$(CXX) $(CLI_CXXFLAGS) $(CINDER_VERSION_FLAG) -MMD -MP -c $< -o $@
