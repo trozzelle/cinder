@@ -514,9 +514,9 @@ $(ASAN_DIR)/test_engine_perf_profiler: $(ASAN_OBJ_DIR)/test_cpp_test_engine_perf
 	@mkdir -p $(ASAN_DIR)
 	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_perf_profiler.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
 
-$(ASAN_DIR)/test_engine_ring1_contracts: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ring1_contracts.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
+$(ASAN_DIR)/test_engine_ring1_contracts: $(ASAN_OBJ_DIR)/test_cpp_test_engine_ring1_contracts.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_hip_graph_cache.o $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)
-	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ring1_contracts.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -framework Metal -framework Foundation -framework Accelerate -lpthread -ldl -o $@
+	$(CXX) $(ASAN_LDFLAGS) $(ASAN_OBJ_DIR)/test_cpp_test_engine_ring1_contracts.o $(ASAN_ENGINE_CPU_OBJS) $(ASAN_OBJ_DIR)/engine_hip_graph_cache.o -L$(METAL_OUT_DIR) -lcinder_metal -Wl,-rpath,@executable_path/../metal -lpthread -ldl -o $@
 
 $(ASAN_DIR)/test_engine_kv_pool: $(ASAN_OBJ_DIR)/test_cpp_test_engine_kv_pool.o $(ASAN_ENGINE_FULL_OBJS) $(ASAN_REL_METAL_OBJS) $(METAL_DYLIB)
 	@mkdir -p $(ASAN_DIR)

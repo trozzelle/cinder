@@ -4,7 +4,7 @@
  * Offline CPU unit tests for Ring 1 contracts:
  *   - GpuSampleSpec layout, greedy/stochastic eligibility predicates
  *   - gpu_sample_reference() exact parity against sample_token_u() / sample_token()
- *   - HipGraphKey batch_size & step_kind discrimination and 16-entry LRU cache
+ *   - HipGraphKey batch_size & step_kind discrimination and LRU cache eviction
  *   - ComputeBackend default -ENOTSUP contracts on CpuRefBackend
  */
 #include "backend.h"
@@ -197,9 +197,11 @@ void test_hip_graph_key_and_lru_capacity()
 	k2.step_kind  = static_cast<uint32_t>(HipGraphStepKind::FullStepSample);
 	CHECK(!(k1 == k2));
 
-	/* Verify 16-entry LRU cache holds 16 distinct keys and evicts cleanly at 17. */
+	/* Verify LRU cache holds HipGraphDecodeCache::kMaxEntries (8) distinct keys and evicts cleanly. */
 	static uint64_t next_handle = 1u;
 	static uint32_t destroyed   = 0u;
+	next_handle = 1u;
+	destroyed   = 0u;
 	HipGraphApi api{};
 	api.stream_begin_capture = [](void *, int) -> int { return 0; };
 	api.stream_end_capture   = [](void *, void **g) -> int {

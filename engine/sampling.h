@@ -324,8 +324,8 @@ inline int32_t gpu_sample_reference(const float *logits,
 	std::vector<std::pair<float, uint32_t>> top;
 	top.reserve(k_cap + 1u);
 	double sum_exp = 0.0;
-	const double inv_t = 1.0 / static_cast<double>(spec.temperature);
-	const double max_d = static_cast<double>(max_val);
+	const double temp_d = static_cast<double>(spec.temperature);
+	const double max_d  = static_cast<double>(max_val);
 
 	auto better = [](const std::pair<float, uint32_t> &a, const std::pair<float, uint32_t> &b) {
 		if (a.first != b.first)
@@ -339,7 +339,7 @@ inline int32_t gpu_sample_reference(const float *logits,
 		if (pos_inf_count > 0u) {
 			weight = (std::isinf(v) && v > 0.0f) ? 1.0f : 0.0f;
 		} else if (std::isfinite(v)) {
-			const double e = std::exp((static_cast<double>(v) - max_d) * inv_t);
+			const double e = std::exp((static_cast<double>(v) - max_d) / temp_d);
 			if (std::isfinite(e) && e > 0.0)
 				weight = static_cast<float>(e);
 		}
