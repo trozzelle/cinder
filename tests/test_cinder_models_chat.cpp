@@ -25,7 +25,10 @@
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <sys/socket.h>
@@ -1170,6 +1173,448 @@ void test_chat_loopback_structured_tools_stats()
 	std::printf("  [PASS] chat loopback wires response_format, tools, tool_choice and --stats footer\n");
 }
 
+/* Sets (or unsets, when value == nullptr) an environment variable for one scope. */
+struct ScopedEnv {
+	std::string name;
+	std::string old_value;
+	bool        had_old = false;
+	ScopedEnv(const char *n, const char *value) : name(n)
+	{
+		if (const char *cur = std::getenv(n)) {
+			had_old   = true;
+			old_value = cur;
+		}
+		if (value)
+			::setenv(n, value, 1);
+		else
+			::unsetenv(n);
+	}
+	~ScopedEnv()
+	{
+		if (had_old)
+			::setenv(name.c_str(), old_value.c_str(), 1);
+		else
+			::unsetenv(name.c_str());
+	}
+};
+
+/* Minimal loopback Hugging Face Hub: serves fixed routes (path incl. query -> body), 404 otherwise,
+ * and records every request path. Endpoint is injected through $HF_ENDPOINT. */
+class MockHfServer {
+public:
+	MockHfServer()
+	{
+		listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+		assert(listen_fd_ >= 0);
+		int one = 1;
+		(void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+		struct sockaddr_in addr{};
+		addr.sin_family      = AF_INET;
+		addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		addr.sin_port        = htons(0);
+		assert(::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+		assert(::listen(listen_fd_, 16) == 0);
+		socklen_t alen = sizeof(addr);
+		assert(::getsockname(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr), &alen) == 0);
+		endpoint_ = "http://127.0.0.1:" + std::to_string(ntohs(addr.sin_port));
+		thread_   = std::thread([this]() { serve(); });
+	}
+	~MockHfServer()
+	{
+		stop_.store(true);
+		thread_.join();
+		::close(listen_fd_);
+	}
+	MockHfServer(const MockHfServer &)            = delete;
+	MockHfServer &operator=(const MockHfServer &) = delete;
+
+	const std::string &endpoint() const { return endpoint_; }
+	void add_route(const std::string &path, const std::string &body)
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		routes_[path] = body;
+	}
+	std::vector<std::string> requests()
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		return requests_;
+	}
+	size_t request_count() { return requests().size(); }
+
+private:
+	void serve()
+	{
+		while (!stop_.load()) {
+			struct pollfd pfd{listen_fd_, POLLIN, 0};
+			if (::poll(&pfd, 1, 50) <= 0)
+				continue;
+			int cfd = ::accept(listen_fd_, nullptr, nullptr);
+			if (cfd < 0)
+				continue;
+			/* A client that connects but never sends a full request must not wedge the server. */
+			struct timeval rcv_to{};
+			rcv_to.tv_sec = 2;
+			(void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+			handle(cfd);
+			::close(cfd);
+		}
+	}
+	void handle(int cfd)
+	{
+		std::string req;
+		char buf[4096];
+		while (req.find("\r\n\r\n") == std::string::npos) {
+			ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+			if (n <= 0)
+				return;
+			req.append(buf, static_cast<size_t>(n));
+		}
+		const size_t sp1 = req.find(' ');
+		const size_t sp2 = req.find(' ', sp1 + 1u);
+		if (sp1 == std::string::npos || sp2 == std::string::npos)
+			return;
+		const std::string path = req.substr(sp1 + 1u, sp2 - sp1 - 1u);
+		std::string body;
+		bool found = false;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			requests_.push_back(path);
+			if (auto it = routes_.find(path); it != routes_.end()) {
+				body  = it->second;
+				found = true;
+			}
+		}
+		const std::string head = found ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 404 Not Found\r\n";
+		const std::string resp = head + "Content-Type: application/octet-stream\r\nContent-Length: " +
+					 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+		(void)send_all_raw(cfd, resp);
+	}
+
+	int                                listen_fd_ = -1;
+	std::string                        endpoint_;
+	std::atomic<bool>                  stop_{false};
+	std::thread                        thread_;
+	std::mutex                         mu_;
+	std::map<std::string, std::string> routes_;
+	std::vector<std::string>           requests_;
+};
+
+void add_mock_mlx_repo(MockHfServer &srv, const std::string &repo, const std::string &rev)
+{
+	srv.add_route("/api/models/" + repo + "/tree/" + rev + "?recursive=1",
+		      R"([{"type":"file","path":"config.json","size":2},)"
+		      R"({"type":"file","path":"model.safetensors","size":8},)"
+		      R"({"type":"file","path":"tokenizer.json","size":2}])");
+	srv.add_route("/" + repo + "/resolve/" + rev + "/config.json", "{}");
+	srv.add_route("/" + repo + "/resolve/" + rev + "/model.safetensors", "12345678");
+	srv.add_route("/" + repo + "/resolve/" + rev + "/tokenizer.json", "{}");
+}
+
+void add_mock_multi_gguf_repo(MockHfServer &srv, const std::string &repo, const std::string &rev)
+{
+	srv.add_route("/api/models/" + repo + "/tree/" + rev + "?recursive=1",
+		      R"([{"type":"file","path":"m-Q4_K_M.gguf","size":4},)"
+		      R"({"type":"file","path":"m-Q8_0.gguf","size":4}])");
+	srv.add_route("/" + repo + "/resolve/" + rev + "/m-Q4_K_M.gguf", "Q4Q4");
+	srv.add_route("/" + repo + "/resolve/" + rev + "/m-Q8_0.gguf", "Q8Q8");
+}
+
+void test_parse_hf_model_ref()
+{
+	std::string repo;
+	std::string rev;
+	std::string quant;
+
+	assert(parse_hf_model_ref("owner/repo", repo, rev, quant));
+	assert(repo == "owner/repo" && rev.empty() && quant.empty());
+
+	assert(parse_hf_model_ref("mlx-community/Qwen3.5-0.8B-4bit@abc123", repo, rev, quant));
+	assert(repo == "mlx-community/Qwen3.5-0.8B-4bit" && rev == "abc123" && quant.empty());
+
+	assert(parse_hf_model_ref("bartowski/Llama-3.2-1B-GGUF:Q4_K_M", repo, rev, quant));
+	assert(repo == "bartowski/Llama-3.2-1B-GGUF" && rev.empty() && quant == "Q4_K_M");
+
+	assert(parse_hf_model_ref("owner/repo@refs/pr/7:UD-Q4_K_XL", repo, rev, quant));
+	assert(repo == "owner/repo" && rev == "refs/pr/7" && quant == "UD-Q4_K_XL");
+
+	/* Outputs are cleared when parsing fails. */
+	repo = "stale";
+	rev = "stale";
+	quant = "stale";
+	assert(!parse_hf_model_ref("./owner/repo", repo, rev, quant));
+	assert(repo.empty() && rev.empty() && quant.empty());
+
+	const char *const bad[] = {
+		"",                                   /* empty */
+		"repo",                               /* no owner */
+		"owner/repo/extra",                   /* too many segments */
+		"/owner/repo",                        /* absolute path */
+		"./owner/repo",                       /* relative path */
+		"../owner/repo",                      /* parent traversal */
+		"~/owner/repo",                       /* home */
+		"~owner/repo",
+		"-owner/repo",                        /* looks like a flag */
+		"owner/../repo",                      /* embedded .. */
+		"owner/repo@..",                      /* bad revision */
+		"owner/repo@",                        /* empty revision */
+		"owner/repo@a@b",                     /* multiple @ */
+		"owner/repo:",                        /* empty quant */
+		"owner/repo:Q4:K",                    /* multiple : */
+		"owner/repo:Q4/K",                    /* slash in quant */
+		"owner/repo:-Q4",                     /* flag-like quant */
+		"owner/repo:Q4*",                     /* glob in quant */
+		"owner/repo:.",                       /* dot quant */
+		"owner/repo:.gguf",                   /* bare .gguf suffix */
+		"owner/repo:.GGUF",
+		"owner\\repo",                        /* backslash */
+		"owner/re po",                        /* whitespace */
+		"owner/repo\n",                       /* control char */
+		"https://huggingface.co/owner/repo",  /* URL */
+		"owner/model.gguf",                   /* file, not repo */
+		"owner/model.GGUF:Q4_K_M",
+		"owner/weights.safetensors",
+		"owner/pytorch_model.bin",
+		"models/llama.gguf",
+	};
+	for (const char *b : bad) {
+		assert(!parse_hf_model_ref(b, repo, rev, quant));
+		assert(repo.empty() && rev.empty() && quant.empty());
+	}
+
+	std::printf("  [PASS] parse_hf_model_ref accepts owner/repo[@rev][:quant] and rejects path look-alikes\n");
+}
+
+void test_chat_no_pull_flag_parsing()
+{
+	ChatOptions opts;
+	std::string err;
+	assert(parse_chat_args({"owner/repo:Q4_K_M"}, opts, err) == 0);
+	assert(!opts.no_pull);
+	assert(parse_chat_args({"owner/repo", "--no-pull"}, opts, err) == 0);
+	assert(opts.no_pull && opts.model == "owner/repo");
+	/* After `--` the flag belongs to cinder-serve, not chat. */
+	assert(parse_chat_args({"m", "--", "--no-pull"}, opts, err) == 0);
+	assert(!opts.no_pull && opts.serve_args.size() == 1u);
+	std::printf("  [PASS] chat --no-pull flag parsing\n");
+}
+
+void test_resolve_or_pull_model_arg()
+{
+	const std::string tmp = make_temp_dir("autopull");
+	const std::string models_dir = tmp + "/models";
+	assert(::mkdir(models_dir.c_str(), 0755) == 0);
+
+	MockHfServer srv;
+	ScopedEnv e_endpoint("HF_ENDPOINT", srv.endpoint().c_str());
+	ScopedEnv e_np1("NO_PROXY", "*");
+	ScopedEnv e_np2("no_proxy", "*");
+	ScopedEnv e_tok("HF_TOKEN", nullptr);
+	ScopedEnv e_optout("CINDER_NO_AUTO_PULL", nullptr);
+	add_mock_mlx_repo(srv, "acme/tiny-mlx", "main");
+	add_mock_mlx_repo(srv, "acme/pinned-mlx", "v1");
+	add_mock_multi_gguf_repo(srv, "acme/multi-GGUF", "dev");
+
+	const InstallPaths paths{};
+	bool attempted = true;
+	std::string err = "stale";
+
+	/* 1. Existing local path: returned as-is, never pulled. */
+	const std::string local = tmp + "/local.gguf";
+	write_file_str(local, "GGUF");
+	assert(resolve_or_pull_model_arg(paths, local, models_dir, true, &attempted, &err) == local);
+	assert(!attempted && err.empty());
+
+	/* 2. Not-a-HF-reference arguments are never pulled even when auto-pull is allowed. */
+	for (const char *arg : {"./missing/model", "/no/such/model", "missing-model.gguf", "owner/model.gguf", "plainname"}) {
+		assert(resolve_or_pull_model_arg(paths, arg, models_dir, true, &attempted, &err).empty());
+		assert(!attempted);
+	}
+	assert(srv.request_count() == 0u);
+
+	/* 3. Opt-outs: allow_auto_pull=false (--no-pull) and CINDER_NO_AUTO_PULL=1/true/yes. */
+	assert(resolve_or_pull_model_arg(paths, "acme/tiny-mlx", models_dir, false, &attempted, &err).empty());
+	assert(!attempted);
+	for (const char *v : {"1", "true", "YES"}) {
+		ScopedEnv e(("CINDER_NO_AUTO_PULL"), v);
+		assert(resolve_or_pull_model_arg(paths, "acme/tiny-mlx", models_dir, true, &attempted, &err).empty());
+		assert(!attempted);
+	}
+	assert(srv.request_count() == 0u);
+	assert(list_cached_models(models_dir).empty());
+
+	/* 4. Uncached MLX repo is pulled; CINDER_NO_AUTO_PULL=0 does not disable it. Pull summary goes to
+	 *    stderr so stdout stays clean for the caller. */
+	std::string mlx_path;
+	std::string out;
+	std::string errs;
+	{
+		ScopedEnv e("CINDER_NO_AUTO_PULL", "0");
+		run_captured([&]() {
+			mlx_path = resolve_or_pull_model_arg(paths, "acme/tiny-mlx", models_dir, true, &attempted, &err);
+			return 0;
+		}, out, errs);
+	}
+	assert(attempted && err.empty());
+	assert(mlx_path == models_dir + "/acme--tiny-mlx");
+	assert(read_file_str(mlx_path + "/model.safetensors") == "12345678");
+	assert(out.empty());
+	assert(errs.find("acme/tiny-mlx") != std::string::npos);
+	assert(errs.find("--no-pull") != std::string::npos);
+	const size_t after_first = srv.request_count();
+	assert(after_first >= 4u); /* tree + 3 files */
+
+	/* 5. Now cached: resolves without any network request or pull attempt. */
+	assert(resolve_or_pull_model_arg(paths, "acme/tiny-mlx", models_dir, true, &attempted, &err) == mlx_path);
+	assert(!attempted && err.empty());
+	assert(srv.request_count() == after_first);
+
+	/* 6. @rev is honoured and resolves through the base repo id. */
+	const std::string pinned = resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, true, &attempted, &err);
+	assert(attempted && err.empty());
+	assert(pinned == models_dir + "/acme--pinned-mlx");
+	{
+		const auto reqs = srv.requests();
+		bool saw_tree_v1 = false;
+		for (const auto &r : reqs)
+			saw_tree_v1 = saw_tree_v1 || r == "/api/models/acme/pinned-mlx/tree/v1?recursive=1";
+		assert(saw_tree_v1);
+	}
+
+	/* 6b. A repeated pinned ref is a zero-network cache hit, and still works under --no-pull. */
+	{
+		const size_t before = srv.request_count();
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, true, &attempted, &err) == pinned);
+		assert(!attempted && err.empty());
+		assert(srv.request_count() == before);
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, false, &attempted, &err) == pinned);
+		assert(!attempted && err.empty());
+		assert(srv.request_count() == before);
+
+		/* 6c. A different revision is never served from the @v1 copy: --no-pull yields nothing,
+		 *     auto-pull re-pulls @v2 (new content, different sizes). */
+		srv.add_route("/api/models/acme/pinned-mlx/tree/v2?recursive=1",
+			      R"([{"type":"file","path":"config.json","size":2},)"
+			      R"({"type":"file","path":"model.safetensors","size":10},)"
+			      R"({"type":"file","path":"tokenizer.json","size":2}])");
+		srv.add_route("/acme/pinned-mlx/resolve/v2/config.json", "{}");
+		srv.add_route("/acme/pinned-mlx/resolve/v2/model.safetensors", "ABCDEFGHIJ");
+		srv.add_route("/acme/pinned-mlx/resolve/v2/tokenizer.json", "{}");
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v2", models_dir, false, &attempted, &err).empty());
+		assert(!attempted && srv.request_count() == before);
+
+		const std::string v2 = resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v2", models_dir, true, &attempted, &err);
+		assert(attempted && err.empty());
+		assert(v2 == pinned);
+		assert(read_file_str(v2 + "/model.safetensors") == "ABCDEFGHIJ");
+		bool saw_tree_v2 = false;
+		for (const auto &r : srv.requests())
+			saw_tree_v2 = saw_tree_v2 || r == "/api/models/acme/pinned-mlx/tree/v2?recursive=1";
+		assert(saw_tree_v2);
+
+		/* The cache now holds @v2, so @v1 is no longer a hit while @v2 is. */
+		const size_t after_v2 = srv.request_count();
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v2", models_dir, false, &attempted, &err) == v2);
+		assert(!attempted && srv.request_count() == after_v2);
+		assert(resolve_or_pull_model_arg(paths, "acme/pinned-mlx@v1", models_dir, false, &attempted, &err).empty());
+		assert(!attempted && srv.request_count() == after_v2);
+	}
+
+	/* 7. :quant selects one GGUF from a multi-quant repo (with @rev). */
+	const std::string q4 = resolve_or_pull_model_arg(paths, "acme/multi-GGUF@dev:Q4_K_M", models_dir, true, &attempted, &err);
+	assert(attempted && err.empty());
+	assert(q4 == models_dir + "/acme--multi-GGUF--Q4_K_M/m-Q4_K_M.gguf");
+	assert(read_file_str(q4) == "Q4Q4");
+	{
+		const auto reqs = srv.requests();
+		for (const auto &r : reqs)
+			assert(r.find("m-Q8_0.gguf") == std::string::npos);
+	}
+	/* The cached quant now resolves by its plain id without another pull. */
+	const size_t after_q4 = srv.request_count();
+	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF:Q4_K_M", models_dir, true, &attempted, &err) == q4);
+	assert(!attempted && srv.request_count() == after_q4);
+	/* Single-quant repo pinned at the matching @rev also resolves unambiguously (zero network). */
+	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF@dev", models_dir, false, &attempted, &err) == q4);
+	assert(!attempted && srv.request_count() == after_q4);
+	assert(resolve_or_pull_model_arg(paths, "acme/multi-GGUF@other", models_dir, false, &attempted, &err).empty());
+	assert(!attempted && srv.request_count() == after_q4);
+
+	/* 7b. A ":quant" carrying the .gguf filename resolves to the cached tag-id entry, both right
+	 *     after the pull and on every later run (no network). */
+	add_mock_multi_gguf_repo(srv, "owner/repo", "main");
+	const std::string fq = resolve_or_pull_model_arg(paths, "owner/repo:m-Q4_K_M.gguf", models_dir, true, &attempted, &err);
+	assert(attempted && err.empty());
+	assert(fq == models_dir + "/owner--repo--m-Q4_K_M/m-Q4_K_M.gguf");
+	assert(read_file_str(fq) == "Q4Q4");
+	const size_t after_fq = srv.request_count();
+	assert(resolve_or_pull_model_arg(paths, "owner/repo:M-q4_k_m.GGUF", models_dir, false, &attempted, &err) == fq);
+	assert(!attempted && srv.request_count() == after_fq);
+
+	/* 8. Failures: unknown repo (404) and ambiguous multi-quant repo without :quant. */
+	assert(resolve_or_pull_model_arg(paths, "acme/ghost", models_dir, true, &attempted, &err).empty());
+	assert(attempted && !err.empty());
+	assert(err.find("acme/ghost") != std::string::npos);
+	err.clear();
+	add_mock_multi_gguf_repo(srv, "acme/other-GGUF", "main");
+	assert(resolve_or_pull_model_arg(paths, "acme/other-GGUF", models_dir, true, &attempted, &err).empty());
+	assert(attempted && !err.empty());
+	assert(list_cached_models(models_dir).size() == 4u);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] resolve_or_pull_model_arg: cache hit, opt-outs, loopback auto-pull (MLX, @rev, :quant) and failures\n");
+}
+
+void test_chat_auto_pull_managed_mode()
+{
+	const std::string tmp = make_temp_dir("chatpull");
+	const std::string models_dir = tmp + "/models";
+	assert(::mkdir(models_dir.c_str(), 0755) == 0);
+
+	MockHfServer srv;
+	ScopedEnv e_models("CINDER_MODELS_DIR", models_dir.c_str());
+	ScopedEnv e_endpoint("HF_ENDPOINT", srv.endpoint().c_str());
+	ScopedEnv e_np1("NO_PROXY", "*");
+	ScopedEnv e_np2("no_proxy", "*");
+	ScopedEnv e_tok("HF_TOKEN", nullptr);
+	ScopedEnv e_optout("CINDER_NO_AUTO_PULL", nullptr);
+	add_mock_mlx_repo(srv, "acme/chat-mlx", "main");
+
+	std::string out;
+	std::string errs;
+
+	/* --no-pull: model-not-found, no network. */
+	int rc = run_captured([&]() { return cmd_chat(InstallPaths{}, {"acme/chat-mlx", "--no-pull"}); }, out, errs);
+	assert(rc == 1);
+	assert(errs.find("model not found: acme/chat-mlx") != std::string::npos);
+	assert(srv.request_count() == 0u);
+
+	/* CINDER_NO_AUTO_PULL=1: same. */
+	{
+		ScopedEnv e("CINDER_NO_AUTO_PULL", "1");
+		rc = run_captured([&]() { return cmd_chat(InstallPaths{}, {"acme/chat-mlx"}); }, out, errs);
+		assert(rc == 1);
+		assert(errs.find("model not found: acme/chat-mlx") != std::string::npos);
+		assert(srv.request_count() == 0u);
+	}
+
+	/* Failed pull is reported as such (not as a generic not-found hint). */
+	rc = run_captured([&]() { return cmd_chat(InstallPaths{}, {"acme/ghost"}); }, out, errs);
+	assert(rc == 1);
+	assert(errs.find("failed to pull 'acme/ghost'") != std::string::npos);
+
+	/* Default: the model is pulled, then chat proceeds to launch cinder-serve (absent here). */
+	rc = run_captured([&]() { return cmd_chat(InstallPaths{}, {"acme/chat-mlx"}); }, out, errs);
+	assert(rc != 0);
+	assert(errs.find("model not found") == std::string::npos);
+	assert(srv.request_count() >= 4u);
+	assert(resolve_model_arg("acme/chat-mlx", models_dir) == models_dir + "/acme--chat-mlx");
+	assert(out.find("Pulled") == std::string::npos);
+
+	rm_rf(tmp);
+	std::printf("  [PASS] chat managed mode auto-pulls uncached model; --no-pull and CINDER_NO_AUTO_PULL=1 opt out\n");
+}
+
+
 } /* namespace */
 
 int main()
@@ -1187,6 +1632,10 @@ int main()
 	test_parse_chat_structured_tool_stats_flags();
 	test_chat_stats_footer_format();
 	test_chat_loopback_structured_tools_stats();
+	test_parse_hf_model_ref();
+	test_chat_no_pull_flag_parsing();
+	test_resolve_or_pull_model_arg();
+	test_chat_auto_pull_managed_mode();
 	std::printf("All Cinder CLI models & chat tests PASSED.\n");
 	return 0;
 }

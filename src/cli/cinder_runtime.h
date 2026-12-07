@@ -2,7 +2,9 @@
  * Cinder CLI: src/cli/cinder_runtime.h
  *
  * Post-install optional runtime manager (hip, hsa, radv, llama-vulkan,
- * loom-serve, dock-agent) tracked in <prefix>/share/cinder/install.json.
+ * loom-serve, dock-agent) tracked in <prefix>/share/cinder/install.json, plus
+ * tinygpu (pinned, signature-verified Apple-signed TinyGPU.app download, detected
+ * from the app bundle rather than the manifest).
  */
 #ifndef CINDER_CLI_RUNTIME_H
 #define CINDER_CLI_RUNTIME_H
