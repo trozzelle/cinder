@@ -5,12 +5,14 @@
 #include "cli/cinder_runtime.h"
 #include "json.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <dirent.h>
 #include <set>
 #include <sstream>
@@ -153,6 +155,333 @@ int run_subprocess_inherit(const std::vector<std::string> &argv)
 	return 128;
 }
 
+/* Runs argv (absolute path) with stdout+stderr merged into *out; returns exit status or -errno. */
+int run_subprocess_capture(const std::vector<std::string> &argv, std::string *out)
+{
+	if (argv.empty())
+		return -EINVAL;
+	int fds[2];
+	if (::pipe(fds) != 0)
+		return -errno;
+	pid_t pid = ::fork();
+	if (pid < 0) {
+		int e = errno;
+		::close(fds[0]);
+		::close(fds[1]);
+		return -e;
+	}
+	if (pid == 0) {
+		::close(fds[0]);
+		::dup2(fds[1], STDOUT_FILENO);
+		::dup2(fds[1], STDERR_FILENO);
+		::close(fds[1]);
+		std::vector<char *> cargv;
+		cargv.reserve(argv.size() + 1u);
+		for (const auto &s : argv)
+			cargv.push_back(const_cast<char *>(s.c_str()));
+		cargv.push_back(nullptr);
+		::execv(cargv[0], cargv.data());
+		_exit(127);
+	}
+	::close(fds[1]);
+	char buf[4096];
+	for (;;) {
+		ssize_t n = ::read(fds[0], buf, sizeof(buf));
+		if (n > 0) {
+			if (out)
+				out->append(buf, static_cast<size_t>(n));
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else {
+			break;
+		}
+	}
+	::close(fds[0]);
+	int status = 0;
+	while (::waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -errno;
+	}
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	return 128;
+}
+
+constexpr const char *kTinyGpuBinSuffix = "/Contents/MacOS/TinyGPU";
+constexpr const char *kTinyGpuPinnedCommit = "c0d024f9ff0e1dc8fdf217f255da7101d91e8323";
+constexpr const char *kTinyGpuZipSha256 = "0c47285e2232643210555cf30ce08289b9e55da261c300e0c82e8448a359a21f";
+constexpr const char *kTinyGpuTeamId = "9YG3G8543N";
+
+/*
+ * TinyGPU.app bundle path: CINDER_TINYGPU_APP (bundle or its executable) or
+ * /Applications/TinyGPU.app. Returns "" when CINDER_TINYGPU_APP cannot name a
+ * bundle ("/" or the bare executable suffix). Mirrors cinder_doctor.cpp and install.sh.
+ */
+std::string tinygpu_app_path()
+{
+	const char *env = std::getenv("CINDER_TINYGPU_APP");
+	if (!env || env[0] == '\0')
+		return "/Applications/TinyGPU.app";
+	std::string app = env;
+	while (app.size() > 1u && app.back() == '/')
+		app.pop_back();
+	const std::string suffix = kTinyGpuBinSuffix;
+	if (app == "/" || app == suffix)
+		return {};
+	if (app.size() > suffix.size() && app.compare(app.size() - suffix.size(), suffix.size(), suffix) == 0)
+		app.resize(app.size() - suffix.size());
+	return app;
+}
+
+bool tinygpu_binary_present(const std::string &app)
+{
+	return !app.empty() && path_exists_file(app + kTinyGpuBinSuffix);
+}
+
+std::string tinygpu_zip_url()
+{
+	const char *env = std::getenv("CINDER_TINYGPU_ZIP_URL");
+	if (env && env[0] != '\0')
+		return env;
+	return std::string("https://github.com/tinygrad/tinygpu_releases/raw/") + kTinyGpuPinnedCommit +
+	       "/TinyGPU.zip";
+}
+
+/* Lowercase hex SHA-256 of a file; "" on read failure. */
+std::string sha256_file_hex(const std::string &path)
+{
+	int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return {};
+	CC_SHA256_CTX ctx;
+	CC_SHA256_Init(&ctx);
+	std::vector<unsigned char> buf(1u << 16);
+	for (;;) {
+		ssize_t n = ::read(fd, buf.data(), buf.size());
+		if (n > 0) {
+			CC_SHA256_Update(&ctx, buf.data(), static_cast<CC_LONG>(n));
+		} else if (n < 0 && errno == EINTR) {
+			continue;
+		} else if (n < 0) {
+			::close(fd);
+			return {};
+		} else {
+			break;
+		}
+	}
+	::close(fd);
+	unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256_Final(digest, &ctx);
+	static const char kHex[] = "0123456789abcdef";
+	std::string hex;
+	hex.reserve(sizeof(digest) * 2u);
+	for (unsigned char b : digest) {
+		hex.push_back(kHex[b >> 4]);
+		hex.push_back(kHex[b & 0xfu]);
+	}
+	return hex;
+}
+
+/* Private temp directory removed (without following symlinks) on every exit path. */
+class ScopedTempDir {
+public:
+	ScopedTempDir() = default;
+	ScopedTempDir(const ScopedTempDir &) = delete;
+	ScopedTempDir &operator=(const ScopedTempDir &) = delete;
+	~ScopedTempDir()
+	{
+		if (!path_.empty()) {
+			std::string ignored;
+			(void)remove_dir_tree_nofollow(path_, &ignored);
+		}
+	}
+
+	bool create(const char *prefix_name)
+	{
+		const char *tmp = std::getenv("TMPDIR");
+		std::string base = (tmp && tmp[0] != '\0') ? strip_trailing_slashes(tmp) : std::string("/tmp");
+		std::string tmpl = base + "/" + prefix_name + ".XXXXXX";
+		std::vector<char> buf(tmpl.begin(), tmpl.end());
+		buf.push_back('\0');
+		if (!::mkdtemp(buf.data()))
+			return false;
+		path_ = buf.data();
+		return true;
+	}
+	const std::string &path() const { return path_; }
+
+private:
+	std::string path_;
+};
+
+/* Nearest existing ancestor (or the path itself) is writable by this user. */
+bool nearest_existing_dir_writable(std::string dir)
+{
+	for (;;) {
+		struct stat st{};
+		if (::stat(dir.c_str(), &st) == 0)
+			return S_ISDIR(st.st_mode) && ::access(dir.c_str(), W_OK) == 0;
+		std::string up = parent_dir(dir);
+		if (up.empty() || up == dir)
+			return false;
+		dir = up;
+	}
+}
+
+/*
+ * Install the pinned, unmodified Apple-signed TinyGPU.app (same flow and
+ * constants as install.sh). Idempotent when the app executable already exists.
+ * The SHA-256 and Team ID are compiled in and never environment-overridable.
+ */
+int install_tinygpu_runtime(std::string *err)
+{
+	auto fail = [&](const std::string &msg) {
+		if (err)
+			*err = msg;
+		return 1;
+	};
+
+	const std::string app = tinygpu_app_path();
+	if (app.empty()) {
+		const char *env = std::getenv("CINDER_TINYGPU_APP");
+		return fail(std::string("CINDER_TINYGPU_APP=") + (env ? env : "") + " does not name a TinyGPU.app");
+	}
+	if (tinygpu_binary_present(app)) {
+		std::printf("TinyGPU.app already present at %s\n", app.c_str());
+		return 0;
+	}
+	struct stat app_st{};
+	if (::lstat(app.c_str(), &app_st) == 0) {
+		return fail(app + " exists but has no Contents/MacOS/TinyGPU; remove it and re-run "
+				  "'cinder runtime install tinygpu'");
+	}
+
+	ScopedTempDir tmp;
+	if (!tmp.create("cinder-tinygpu"))
+		return fail(std::string("failed to create temporary directory: ") + std::strerror(errno));
+	const std::string zip_path  = tmp.path() + "/TinyGPU.zip";
+	const std::string stage_dir = tmp.path() + "/stage";
+	if (::mkdir(stage_dir.c_str(), 0700) != 0)
+		return fail(std::string("failed to create staging directory: ") + std::strerror(errno));
+
+	const std::string url = tinygpu_zip_url();
+	std::printf("Downloading pinned TinyGPU.zip (%s)...\n", kTinyGpuPinnedCommit);
+	std::fflush(stdout);
+	{
+		std::string out;
+		int rc = run_subprocess_capture({"/usr/bin/curl", "-fsSL", url, "-o", zip_path}, &out);
+		if (rc != 0)
+			return fail("download of " + url + " failed (exit " + std::to_string(rc) + ")" +
+				    (out.empty() ? std::string{} : ": " + out));
+	}
+
+	std::printf("Verifying TinyGPU.zip SHA-256...\n");
+	const std::string actual = sha256_file_hex(zip_path);
+	if (actual.empty())
+		return fail("could not read downloaded TinyGPU.zip to verify its SHA-256");
+	if (actual != kTinyGpuZipSha256) {
+		return fail(std::string("TinyGPU.zip SHA-256 mismatch (expected ") + kTinyGpuZipSha256 + ", got " +
+			    actual + "); refusing to extract");
+	}
+
+	{
+		std::string out;
+		int rc = run_subprocess_capture({"/usr/bin/ditto", "-xk", zip_path, stage_dir}, &out);
+		if (rc != 0)
+			return fail("failed to extract TinyGPU.zip (ditto exit " + std::to_string(rc) + ")" +
+				    (out.empty() ? std::string{} : ": " + out));
+	}
+	const std::string staged_app = stage_dir + "/TinyGPU.app";
+	struct stat sst{};
+	if (::lstat(staged_app.c_str(), &sst) != 0 || !S_ISDIR(sst.st_mode))
+		return fail("TinyGPU.zip did not contain TinyGPU.app");
+	if (!tinygpu_binary_present(staged_app))
+		return fail("TinyGPU.zip's TinyGPU.app has no Contents/MacOS/TinyGPU");
+
+	std::printf("Verifying Apple code signature and TeamIdentifier=%s...\n", kTinyGpuTeamId);
+	{
+		std::string out;
+		int rc = run_subprocess_capture({"/usr/bin/codesign", "--verify", "--deep", "--strict", staged_app},
+						&out);
+		if (rc != 0)
+			return fail("TinyGPU.app failed codesign --verify --deep --strict" +
+				    (out.empty() ? std::string{} : ": " + out));
+	}
+	{
+		std::string out;
+		int rc = run_subprocess_capture({"/usr/bin/codesign", "-dv", "--verbose=2", staged_app}, &out);
+		bool team_ok = false;
+		if (rc == 0) {
+			std::istringstream iss(out);
+			std::string line;
+			const std::string want = std::string("TeamIdentifier=") + kTinyGpuTeamId;
+			while (std::getline(iss, line)) {
+				if (line == want) {
+					team_ok = true;
+					break;
+				}
+			}
+		}
+		if (!team_ok)
+			return fail(std::string("TinyGPU.app TeamIdentifier mismatch (expected ") + kTinyGpuTeamId +
+				    "); refusing to install");
+	}
+
+	const std::string app_parent = parent_dir(app);
+	std::vector<std::string> copy_cmd;
+	if (nearest_existing_dir_writable(app_parent)) {
+		copy_cmd = {"/usr/bin/ditto", staged_app, app};
+	} else {
+		std::printf("Copying TinyGPU.app into %s (sudo required)...\n", app_parent.c_str());
+		std::fflush(stdout);
+		copy_cmd = {"/usr/bin/sudo", "/usr/bin/ditto", staged_app, app};
+	}
+	{
+		/* sudo may prompt: inherit the terminal rather than capturing. */
+		int rc = run_subprocess_inherit(copy_cmd);
+		if (rc != 0)
+			return fail("failed to copy TinyGPU.app to " + app + " (exit " + std::to_string(rc) + ")");
+	}
+	if (!tinygpu_binary_present(app))
+		return fail("copy completed but " + app + kTinyGpuBinSuffix + " is missing");
+
+	std::printf("Activating TinyGPU DriverKit extension...\n");
+	std::fflush(stdout);
+	const int rc = run_subprocess_inherit({app + kTinyGpuBinSuffix, "install"});
+	if (rc == 0) {
+		std::printf("TinyGPU DriverKit extension installed and activated\n");
+	} else if (rc == 4) {
+		std::printf("TinyGPU DriverKit extension requires user approval (exit code 4: needsApproval).\n"
+			    "  Approve it in System Settings > General > Login Items & Extensions > Driver Extensions > TinyGPU,\n"
+			    "  then re-run 'cinder doctor' to verify.\n");
+	} else {
+		std::fprintf(stderr,
+			     "cinder runtime install: TinyGPU install returned exit code %d "
+			     "(app installed; check with 'cinder doctor').\n",
+			     rc);
+	}
+	std::printf("Installed TinyGPU.app at %s\n", app.c_str());
+	return 0;
+}
+
+/* Display path for TinyGPU.app in messages (the default when the env override is invalid). */
+std::string tinygpu_app_display_path()
+{
+	const std::string app = tinygpu_app_path();
+	return app.empty() ? std::string("/Applications/TinyGPU.app") : app;
+}
+
+/*
+ * Manifest-tracked runtimes are installed iff recorded; tinygpu has no manifest
+ * record and is installed iff its app executable exists.
+ */
+bool runtime_installed(const char *name, const RuntimeRecord *rec)
+{
+	if (std::strcmp(name, "tinygpu") == 0)
+		return tinygpu_binary_present(tinygpu_app_path());
+	return rec != nullptr;
+}
+
 void print_runtime_usage()
 {
 	std::printf(
@@ -208,6 +537,7 @@ const std::vector<RuntimeCatalogEntry> &known_optional_runtimes()
 		{"llama-vulkan", "llama.cpp Vulkan binaries (llama-bench, llama-completion) over RADV",             "cmake shaderc vulkan-headers vulkan-loader"},
 		{"loom-serve",   "ROCm/hrx-system Loom JIT inference server (loom-serve, amdf-info)",               "cmake ninja node"},
 		{"dock-agent",   "Negent Dockr ESP32 telemetry publisher (cinder_dock_agent.py)",                   ""},
+		{"tinygpu",      "Stock Apple-signed TinyGPU.app DriverKit host (pinned download, SHA-256 + codesign verified)", ""},
 	};
 	return kCatalog;
 }
@@ -246,7 +576,7 @@ std::string format_runtime_list_json(const InstallPaths &paths, const InstallMan
 		const RuntimeRecord *rec = find_manifest_runtime(manifest, entry.name);
 		JsonValue obj = JsonValue::make_object();
 		obj["name"]        = entry.name;
-		obj["installed"]   = (rec != nullptr);
+		obj["installed"]   = runtime_installed(entry.name, rec);
 		obj["optional"]    = true;
 		obj["version"]     = rec ? rec->version : std::string{};
 		obj["file_count"]  = static_cast<int64_t>(rec ? rec->files.size() : 0u);
@@ -267,17 +597,17 @@ std::string format_runtime_list_text(const InstallPaths &paths, const InstallMan
 		oss << "Source: " << manifest->source_root << "\n";
 	oss << "\n";
 
-	auto append_row = [&](const char *name, const RuntimeRecord *rec, const char *desc) {
+	auto append_row = [&](const char *name, bool installed, const std::string &version, const char *desc) {
 		oss << "  " << name;
 		size_t name_len = std::strlen(name);
 		if (name_len < 14u)
 			oss << std::string(14u - name_len, ' ');
 		else
 			oss << ' ';
-		if (rec) {
+		if (installed) {
 			std::string st = "installed";
-			if (!rec->version.empty())
-				st += " (" + rec->version + ")";
+			if (!version.empty())
+				st += " (" + version + ")";
 			oss << st;
 			if (st.size() < 22u)
 				oss << std::string(22u - st.size(), ' ');
@@ -290,9 +620,11 @@ std::string format_runtime_list_text(const InstallPaths &paths, const InstallMan
 	};
 
 	if (const RuntimeRecord *core = find_manifest_runtime(manifest, "core"))
-		append_row("core", core, "Core Cinder daemon, inference engine, and CLI");
+		append_row("core", true, core->version, "Core Cinder daemon, inference engine, and CLI");
 	for (const auto &entry : known_optional_runtimes()) {
-		append_row(entry.name, find_manifest_runtime(manifest, entry.name), entry.description);
+		const RuntimeRecord *rec = find_manifest_runtime(manifest, entry.name);
+		append_row(entry.name, runtime_installed(entry.name, rec), rec ? rec->version : std::string{},
+			   entry.description);
 	}
 	return oss.str();
 }
@@ -309,6 +641,16 @@ int remove_runtime_from_prefix(const std::string &prefix,
 		if (err)
 			*err = "cannot remove core runtime; remove the installation prefix directory directly instead";
 		return -EINVAL;
+	}
+	if (name == "tinygpu") {
+		if (err)
+			*err = "tinygpu is a system DriverKit extension and is not removed automatically.\n"
+			       "To uninstall it manually:\n"
+			       "  1. Open System Settings > General > Login Items & Extensions > Driver Extensions\n"
+			       "     and turn off / remove the TinyGPU extension.\n"
+			       "  2. Quit TinyGPU and move the app bundle (" + tinygpu_app_display_path() +
+			       ") to the Trash (may require sudo).";
+		return -EPERM;
 	}
 	if (!is_known_runtime(name)) {
 		if (err)
@@ -486,6 +828,21 @@ int cmd_runtime(const InstallPaths &paths, const std::vector<std::string> &args)
 		if (names.empty()) {
 			std::fprintf(stderr, "cinder runtime install: specify at least one runtime name\n");
 			return 2;
+		}
+
+		/*
+		 * TinyGPU.app is a signed binary download, not built from source: handle it
+		 * first so prebuilt/Homebrew installs work without a source tree.
+		 */
+		if (std::find(names.begin(), names.end(), "tinygpu") != names.end()) {
+			std::string err;
+			if (install_tinygpu_runtime(&err) != 0) {
+				std::fprintf(stderr, "cinder runtime install: tinygpu: %s\n", err.c_str());
+				return 1;
+			}
+			names.erase(std::remove(names.begin(), names.end(), std::string("tinygpu")), names.end());
+			if (names.empty())
+				return 0;
 		}
 
 		InstallManifest manifest;

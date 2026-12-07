@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
 #include <sstream>
@@ -311,13 +312,14 @@ void test_service_install_arg_parsing()
 void test_runtime_catalog_and_list()
 {
 	const auto &cat = known_optional_runtimes();
-	assert(cat.size() == 6u);
+	assert(cat.size() == 7u);
 	assert(is_known_runtime("hip"));
 	assert(is_known_runtime("hsa"));
 	assert(is_known_runtime("radv"));
 	assert(is_known_runtime("llama-vulkan"));
 	assert(is_known_runtime("loom-serve"));
 	assert(is_known_runtime("dock-agent"));
+	assert(is_known_runtime("tinygpu"));
 	assert(!is_known_runtime("core"));
 	assert(!is_known_runtime("unknown-stack"));
 
@@ -335,7 +337,7 @@ void test_runtime_catalog_and_list()
 	assert(parsed.find("prefix")->as_string() == "/opt/cinder");
 	assert(parsed.find("manifest_present")->as_bool() == true);
 	const auto &rts = parsed.find("runtimes")->as_array();
-	assert(rts.size() == 7u); /* core + 6 optional */
+	assert(rts.size() == 8u); /* core + 7 optional */
 
 	bool saw_radv_installed = false;
 	bool saw_hsa_uninstalled = false;
@@ -720,6 +722,190 @@ void test_stable_homebrew_opt_paths_in_plists()
 	std::printf("  [PASS] stable Homebrew opt/ paths in LaunchAgent plists\n");
 }
 
+/* Runs fn() while capturing everything it writes to stderr. */
+template <typename Fn>
+std::string capture_stderr(Fn &&fn)
+{
+	char tmpl[] = "/tmp/cinder_svcrt_test_err_XXXXXX";
+	const int fd = ::mkstemp(tmpl);
+	assert(fd >= 0);
+	std::fflush(stderr);
+	const int saved = ::dup(STDERR_FILENO);
+	assert(saved >= 0);
+	assert(::dup2(fd, STDERR_FILENO) >= 0);
+	fn();
+	std::fflush(stderr);
+	assert(::dup2(saved, STDERR_FILENO) >= 0);
+	::close(saved);
+	::close(fd);
+	std::ifstream ifs(tmpl);
+	std::stringstream ss;
+	ss << ifs.rdbuf();
+	::unlink(tmpl);
+	return ss.str();
+}
+
+size_t dir_entry_count(const std::string &dir)
+{
+	size_t n = 0u;
+	DIR *dp = ::opendir(dir.c_str());
+	assert(dp != nullptr);
+	while (struct dirent *ent = ::readdir(dp)) {
+		if (std::string(ent->d_name) != "." && std::string(ent->d_name) != "..")
+			++n;
+	}
+	::closedir(dp);
+	return n;
+}
+
+/* Creates <app>/Contents/MacOS/TinyGPU as a script that records any invocation in `marker`. */
+void make_fake_tinygpu_app(const std::string &app, const std::string &marker)
+{
+	assert(::mkdir(app.substr(0u, app.rfind('/')).c_str(), 0755) == 0 || errno == EEXIST);
+	for (const char *d : {"", "/Contents", "/Contents/MacOS"})
+		assert(::mkdir((app + d).c_str(), 0755) == 0 || errno == EEXIST);
+	write_exec_script(app + "/Contents/MacOS/TinyGPU", ("#!/bin/sh\necho \"$@\" >> '" + marker + "'\nexit 0\n").c_str());
+}
+
+bool runtime_row_installed(const std::string &json_str, const char *name)
+{
+	cinder::JsonValue parsed;
+	assert(cinder::json_parse(json_str, parsed) == 0);
+	for (const auto &r : parsed.find("runtimes")->as_array()) {
+		if (r.find("name")->as_string() == name)
+			return r.find("installed")->as_bool(false);
+	}
+	assert(!"runtime row missing");
+	return false;
+}
+
+void test_tinygpu_runtime_list_and_idempotent_install()
+{
+	const std::string tmp    = make_temp_dir("tgpu");
+	const std::string prefix = tmp + "/prefix"; /* installed layout with no manifest and no source tree */
+	assert(::mkdir(prefix.c_str(), 0755) == 0);
+	const InstallPaths paths = make_fake_installed_paths(prefix);
+	const std::string app    = tmp + "/apps/TinyGPU.app";
+	const std::string marker = tmp + "/tinygpu-invoked";
+
+	EnvGuard url("CINDER_TINYGPU_ZIP_URL", "file:///nonexistent/TinyGPU.zip"); /* any download would fail */
+	EnvGuard tdir("TMPDIR", tmp.c_str());
+
+	/* Not installed: reported absent from list without install.json. */
+	{
+		EnvGuard env("CINDER_TINYGPU_APP", app.c_str());
+		assert(!runtime_row_installed(format_runtime_list_json(paths, nullptr), "tinygpu"));
+		assert(format_runtime_list_text(paths, nullptr).find("tinygpu       not installed") != std::string::npos);
+	}
+
+	make_fake_tinygpu_app(app, marker);
+
+	/* Installed: detected from the app executable, via bundle path or executable path. */
+	for (const std::string &env_val : {app, app + "/", app + "/Contents/MacOS/TinyGPU"}) {
+		EnvGuard env("CINDER_TINYGPU_APP", env_val.c_str());
+		assert(runtime_row_installed(format_runtime_list_json(paths, nullptr), "tinygpu"));
+		assert(format_runtime_list_text(paths, nullptr).find("tinygpu       installed") != std::string::npos);
+	}
+
+	/* Invalid CINDER_TINYGPU_APP never reports installed and install refuses it. */
+	{
+		EnvGuard env("CINDER_TINYGPU_APP", "/Contents/MacOS/TinyGPU");
+		assert(!runtime_row_installed(format_runtime_list_json(paths, nullptr), "tinygpu"));
+		std::string rc_err = capture_stderr([&] { assert(cmd_runtime(paths, {"install", "tinygpu"}) == 1); });
+		assert(rc_err.find("CINDER_TINYGPU_APP") != std::string::npos);
+	}
+
+	/* Already installed: succeeds without a source tree, download, or running the app. */
+	{
+		EnvGuard env("CINDER_TINYGPU_APP", app.c_str());
+		const std::string out = capture_stdout([&] { assert(cmd_runtime(paths, {"install", "tinygpu"}) == 0); });
+		assert(out.find("already present") != std::string::npos);
+		assert(!exists_path(marker));
+
+		/* tinygpu is installed first; the remaining runtime then needs the (absent) source tree. */
+		std::string err = capture_stderr([&] {
+			capture_stdout([&] { assert(cmd_runtime(paths, {"install", "tinygpu", "hsa"}) == 1); });
+		});
+		assert(err.find("source tree not found") != std::string::npos);
+		assert(!exists_path(marker));
+	}
+
+	rm_rf(tmp);
+	std::printf("  [PASS] tinygpu in runtime list; install is idempotent and needs no source tree\n");
+}
+
+void test_tinygpu_install_rejects_tampered_zip()
+{
+	const std::string tmp    = make_temp_dir("tgzip");
+	const std::string work   = tmp + "/work";
+	const std::string tdir   = tmp + "/tmpdir";
+	const std::string app    = tmp + "/apps/TinyGPU.app";
+	const std::string marker = tmp + "/tinygpu-invoked";
+	assert(::mkdir(work.c_str(), 0755) == 0);
+	assert(::mkdir(tdir.c_str(), 0755) == 0);
+
+	/* A well-formed TinyGPU.app zip whose digest is not the pinned one. */
+	make_fake_tinygpu_app(work + "/TinyGPU.app", marker);
+	const std::string zip = tmp + "/TinyGPU.zip";
+	const std::string cmd = "/usr/bin/ditto -ck --keepParent '" + work + "/TinyGPU.app' '" + zip + "'";
+	assert(std::system(cmd.c_str()) == 0);
+	assert(exists_path(zip));
+
+	const InstallPaths paths = make_fake_installed_paths(tmp + "/prefix");
+	const std::string file_url = "file://" + zip;
+	EnvGuard url("CINDER_TINYGPU_ZIP_URL", file_url.c_str());
+	EnvGuard env("CINDER_TINYGPU_APP", app.c_str());
+	EnvGuard td("TMPDIR", tdir.c_str());
+
+	std::string err = capture_stderr([&] {
+		capture_stdout([&] { assert(cmd_runtime(paths, {"install", "tinygpu"}) == 1); });
+	});
+	assert(err.find("SHA-256 mismatch") != std::string::npos);
+	assert(err.find("0c47285e2232643210555cf30ce08289b9e55da261c300e0c82e8448a359a21f") != std::string::npos);
+	assert(!exists_path(app));
+	assert(!exists_path(marker));
+	assert(dir_entry_count(tdir) == 0u); /* private temp dir removed on the failure path */
+
+	/* A download failure also leaves nothing behind. */
+	{
+		EnvGuard bad("CINDER_TINYGPU_ZIP_URL", ("file://" + tmp + "/missing.zip").c_str());
+		std::string derr = capture_stderr([&] {
+			capture_stdout([&] { assert(cmd_runtime(paths, {"install", "tinygpu"}) == 1); });
+		});
+		assert(derr.find("download") != std::string::npos);
+		assert(!exists_path(app));
+		assert(dir_entry_count(tdir) == 0u);
+	}
+
+	rm_rf(tmp);
+	std::printf("  [PASS] tinygpu install rejects tampered zip (SHA-256) and leaks no temp dirs\n");
+}
+
+void test_tinygpu_remove_is_manual_only()
+{
+	const std::string tmp    = make_temp_dir("tgrm");
+	const std::string app    = tmp + "/apps/TinyGPU.app";
+	const std::string marker = tmp + "/tinygpu-invoked";
+	const std::string prefix = tmp + "/prefix";
+	assert(::mkdir(prefix.c_str(), 0755) == 0);
+	make_fake_tinygpu_app(app, marker);
+	EnvGuard env("CINDER_TINYGPU_APP", app.c_str());
+	const InstallPaths paths = make_fake_installed_paths(prefix);
+
+	std::string err = capture_stderr([&] { assert(cmd_runtime(paths, {"remove", "tinygpu"}) == 1); });
+	assert(err.find("System Settings") != std::string::npos);
+	assert(err.find(app) != std::string::npos);
+	assert(exists_path(app + "/Contents/MacOS/TinyGPU")); /* bundle untouched */
+	assert(!exists_path(marker));                         /* nothing was executed */
+
+	std::string rerr;
+	assert(remove_runtime_from_prefix(prefix, paths.manifest_path, "tinygpu", &rerr) == -EPERM);
+	assert(exists_path(app + "/Contents/MacOS/TinyGPU"));
+
+	rm_rf(tmp);
+	std::printf("  [PASS] `runtime remove tinygpu` prints manual instructions and removes nothing\n");
+}
+
 } /* namespace */
 
 int main()
@@ -735,6 +921,9 @@ int main()
 	test_service_plist_environment_and_path();
 	test_dock_agent_python_selection();
 	test_in_tree_runtime_manages_install_prefix();
+	test_tinygpu_runtime_list_and_idempotent_install();
+	test_tinygpu_install_rejects_tampered_zip();
+	test_tinygpu_remove_is_manual_only();
 	std::printf("=== ALL test_cinder_service_runtime PASSED ===\n");
 	return 0;
 }

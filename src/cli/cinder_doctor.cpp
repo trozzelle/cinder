@@ -278,7 +278,7 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 			c.status = CheckStatus::Fail;
 			c.detail = app_dir + " is not installed";
 			c.fix    = installed_layout
-					   ? std::string("Install the ") + kTinyGpuReleasesHint +
+					   ? std::string("Run 'cinder runtime install tinygpu' to install the ") + kTinyGpuReleasesHint +
 						     " (or set CINDER_TINYGPU_APP to its location)"
 					   : "Run ./install.sh to install stock Apple-signed TinyGPU.app";
 		} else {
@@ -318,7 +318,8 @@ std::vector<DoctorCheck> run_doctor_checks(const InstallPaths &paths,
 				c.status = CheckStatus::Warn;
 				c.detail = "TinyGPU.app present, could not verify Apple TeamIdentifier=9YG3G8543N";
 				c.fix    = installed_layout
-						   ? std::string("Reinstall the ") + kTinyGpuReleasesHint
+						   ? "Remove " + app_dir + ", then run 'cinder runtime install tinygpu' to reinstall the " +
+							     kTinyGpuReleasesHint
 						   : "Reinstall unmodified stock TinyGPU.app via ./install.sh";
 			} else if (!dext_active) {
 				c.status = CheckStatus::Warn;
