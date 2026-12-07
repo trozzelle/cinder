@@ -68,6 +68,8 @@ int exl3_hot_combo_index(uint32_t halves, uint32_t codebook)
 		return 2;
 	if (halves == 4u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
 		return 3;
+	if (halves == 12u && codebook == static_cast<uint32_t>(Exl3Codebook::Mcg))
+		return 4;
 	return -1;
 }
 
@@ -173,6 +175,8 @@ int exl3_hip_load_functions(void *state,
 		{"moe_grouped_down_exl3_wmma",           &Exl3HipState::fn_moe_grouped_down_wmma},
 		{"matmul_exl3_gemv_splitk",              &Exl3HipState::fn_gemv_splitk},
 		{"matmul_exl3_splitk_reduce",            &Exl3HipState::fn_splitk_reduce},
+		{"moe_gate_up_exl3_partial",             &Exl3HipState::fn_moe_gu_partial},
+		{"moe_gate_up_exl3_reduce_swiglu",       &Exl3HipState::fn_moe_gu_reduce},
 		{"moe_down_exl3_partial",                &Exl3HipState::fn_moe_down_partial},
 		{"moe_down_exl3_reduce",                 &Exl3HipState::fn_moe_down_reduce},
 	};
@@ -181,6 +185,7 @@ int exl3_hip_load_functions(void *state,
 		const char *gemv_splitk;
 		const char *wmma;
 		const char *moe_gu;
+		const char *moe_gu_partial;
 		const char *moe_down_partial;
 	};
 	static const HotSpec kHotSpecs[kExl3HipHotCombos] = {
@@ -189,6 +194,7 @@ int exl3_hip_load_functions(void *state,
 			"matmul_exl3_gemv_splitk_h8_mcg",
 			"matmul_exl3_wmma_h8_mcg",
 			"moe_gate_up_swiglu_exl3_h8_mcg",
+			"moe_gate_up_exl3_partial_h8_mcg",
 			"moe_down_exl3_partial_h8_mcg",
 		},
 		{
@@ -196,6 +202,7 @@ int exl3_hip_load_functions(void *state,
 			"matmul_exl3_gemv_splitk_h6_mcg",
 			"matmul_exl3_wmma_h6_mcg",
 			"moe_gate_up_swiglu_exl3_h6_mcg",
+			"moe_gate_up_exl3_partial_h6_mcg",
 			"moe_down_exl3_partial_h6_mcg",
 		},
 		{
@@ -203,6 +210,7 @@ int exl3_hip_load_functions(void *state,
 			"matmul_exl3_gemv_splitk_h5_mul1",
 			"matmul_exl3_wmma_h5_mul1",
 			"moe_gate_up_swiglu_exl3_h5_mul1",
+			"moe_gate_up_exl3_partial_h5_mul1",
 			"moe_down_exl3_partial_h5_mul1",
 		},
 		{
@@ -210,11 +218,20 @@ int exl3_hip_load_functions(void *state,
 			"matmul_exl3_gemv_splitk_h4_mcg",
 			"matmul_exl3_wmma_h4_mcg",
 			"moe_gate_up_swiglu_exl3_h4_mcg",
+			"moe_gate_up_exl3_partial_h4_mcg",
 			"moe_down_exl3_partial_h4_mcg",
+		},
+		{
+			"matmul_exl3_gemv_h12_mcg",
+			"matmul_exl3_gemv_splitk_h12_mcg",
+			"matmul_exl3_wmma_h12_mcg",
+			"moe_gate_up_swiglu_exl3_h12_mcg",
+			"moe_gate_up_exl3_partial_h12_mcg",
+			"moe_down_exl3_partial_h12_mcg",
 		},
 	};
 
-	/* All 30 symbols or none: a partial load never leaves a half-populated table behind. */
+	/* All 42 symbols or none: a partial load never leaves a half-populated table behind. */
 	Exl3HipState loaded{};
 	for (const auto &sp : kBaseSpecs) {
 		const int rc = get_fn(loader_ctx, sp.name, loaded.*(sp.slot));
@@ -234,13 +251,14 @@ int exl3_hip_load_functions(void *state,
 		if (rc == 0)
 			rc = get_fn(loader_ctx, hs.moe_gu, sk.fn_moe_gu);
 		if (rc == 0)
+			rc = get_fn(loader_ctx, hs.moe_gu_partial, sk.fn_moe_gu_partial);
+		if (rc == 0)
 			rc = get_fn(loader_ctx, hs.moe_down_partial, sk.fn_moe_down_partial);
 		if (rc != 0) {
 			exl3_hip_reset(state, dev_ops);
 			return rc;
 		}
 	}
-
 	/* Release any previous scratch before allocating a fresh bounded scratch buffer. */
 	exl3_hip_reset(state, dev_ops);
 	if (dev_ops && dev_ops->alloc_upload && dev_ops->free_dev) {
@@ -500,16 +518,51 @@ int exl3_hip_launch_moe_gate_up(const void *state,
 	int hot = -1;
 	if (gg.halves == ug.halves && gg.codebook == ug.codebook)
 		hot = exl3_hot_combo_index(gg.halves, gg.codebook);
+
+	void              *g_trellis   = gate.bufs[0];
+	void              *g_suh       = gate.bufs[1];
+	void              *g_svh       = gate.bufs[2];
+	void              *u_trellis   = u_ref.bufs[0];
+	void              *u_suh       = u_ref.bufs[1];
+	void              *u_svh       = u_ref.bufs[2];
+	uint32_t           fused_u32   = fused_gate_up ? 1u : 0u;
+	const unsigned int gx          = exl3_blocks(d_ff_exp);
+	const uint32_t     total_slots = n_tokens * top_k;
+	const uint32_t     out_pad     = gx * kExl3Cols;
+
+	/* Split-K two-pass MoE gate+up when bounded scratch fits and base grid under-fills the GPU. */
+	if (st.scratch_dev && st.fn_moe_gu_partial && st.fn_moe_gu_reduce &&
+	    out_pad <= std::numeric_limits<uint32_t>::max() / 2u) {
+		uint32_t split_k = exl3_pick_split_k(gx, total_slots, d_model, 2u * out_pad, st.scratch_bytes);
+		if (split_k >= 2u) {
+			hipFunction_t fn_part = (hot >= 0 && st.spec[hot].fn_moe_gu_partial)
+							? st.spec[hot].fn_moe_gu_partial
+							: st.fn_moe_gu_partial;
+			void *partial = st.scratch_dev;
+			void *p1[]    = {
+				&x, &g_trellis, &g_suh, &u_trellis, &u_suh, &expert_ids, &partial,
+				&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
+				&gg.n_pad, &gg.halves, &gg.codebook, &gg.suh_dtype,
+				&ug.n_pad, &ug.halves, &ug.codebook, &ug.suh_dtype, &split_k,
+				&gg.trellis_stride, &gg.suh_stride, &ug.trellis_stride, &ug.suh_stride
+			};
+			const int rc1 = lc.launch_kernel(lc.ctx, fn_part, gx, total_slots, split_k,
+							 kExl3Threads, 1u, 1u, 0u, p1);
+			if (rc1 != 0)
+				return rc1;
+
+			void *p2[] = {
+				&partial, &g_svh, &u_svh, &expert_ids, &moe_act,
+				&n_tokens, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
+				&gg.svh_dtype, &ug.svh_dtype, &split_k,
+				&gg.svh_stride, &ug.svh_stride
+			};
+			return lc.launch_kernel(lc.ctx, st.fn_moe_gu_reduce, gx, total_slots, 1u,
+						kExl3ReduceThreads, 1u, 1u, 0u, p2);
+		}
+	}
+
 	hipFunction_t fn = (hot >= 0 && st.spec[hot].fn_moe_gu) ? st.spec[hot].fn_moe_gu : st.fn_moe_gu;
-
-	void    *g_trellis = gate.bufs[0];
-	void    *g_suh     = gate.bufs[1];
-	void    *g_svh     = gate.bufs[2];
-	void    *u_trellis = u_ref.bufs[0];
-	void    *u_suh     = u_ref.bufs[1];
-	void    *u_svh     = u_ref.bufs[2];
-	uint32_t fused_u32 = fused_gate_up ? 1u : 0u;
-
 	void *params[] = {
 		&x, &g_trellis, &g_suh, &g_svh, &u_trellis, &u_suh, &u_svh, &expert_ids, &moe_act,
 		&n_tokens, &d_model, &d_ff_exp, &top_k, &exp_start, &exp_end, &fused_u32,
@@ -518,7 +571,7 @@ int exl3_hip_launch_moe_gate_up(const void *state,
 		&gg.trellis_stride, &gg.suh_stride, &gg.svh_stride,
 		&ug.trellis_stride, &ug.suh_stride, &ug.svh_stride
 	};
-	return lc.launch_kernel(lc.ctx, fn, exl3_blocks(d_ff_exp), n_tokens * top_k, 1u,
+	return lc.launch_kernel(lc.ctx, fn, gx, total_slots, 1u,
 				kExl3Threads, 1u, 1u, 0u, params);
 }
 

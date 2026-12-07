@@ -186,37 +186,56 @@ __device__ __forceinline__ void exl3_dq8_tile_fma(const uint32_t     *tile_w32,
 	uint32_t       s0, s1, s2;
 	exl3_dq8_load_bits<HALVES>(tile_w32, h, lane, desc, s0, s1, s2);
 	const float xs[4] = {x0, x1, x2, x3};
-	if (h <= 12u) {
+	if constexpr (HALVES != 0u && HALVES <= 12u) {
 		const uint64_t buf64 = (static_cast<uint64_t>(s0) << 32) | static_cast<uint64_t>(s1);
 #pragma unroll
 		for (uint32_t j = 0u; j < 4u; j++) {
-			const uint32_t bp = (j * h + (j & 1u)) >> 1;
-			const gpu_f16 w   = exl3_codebook_f16_t<CB>(
+			const uint32_t bp = (j * HALVES + (j & 1u)) >> 1;
+			const gpu_f16  w  = exl3_codebook_f16_t<CB>(
 				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
 			acc_lo = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
 		}
 #pragma unroll
 		for (uint32_t j = 0u; j < 4u; j++) {
 			const uint32_t jj = j + 4u;
-			const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
-			const gpu_f16 w   = exl3_codebook_f16_t<CB>(
+			const uint32_t bp = (jj * HALVES + (jj & 1u)) >> 1;
+			const gpu_f16  w  = exl3_codebook_f16_t<CB>(
 				static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
 			acc_hi = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
 		}
-		return;
-	}
+	} else {
+		if (h <= 12u) {
+			const uint64_t buf64 = (static_cast<uint64_t>(s0) << 32) | static_cast<uint64_t>(s1);
 #pragma unroll
-	for (uint32_t j = 0u; j < 4u; j++) {
-		const uint32_t bp = (j * h + (j & 1u)) >> 1;
-		const gpu_f16  w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
-		acc_lo            = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
-	}
+			for (uint32_t j = 0u; j < 4u; j++) {
+				const uint32_t bp = (j * h + (j & 1u)) >> 1;
+				const gpu_f16  w  = exl3_codebook_f16_t<CB>(
+					static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
+				acc_lo = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
+			}
 #pragma unroll
-	for (uint32_t j = 0u; j < 4u; j++) {
-		const uint32_t jj = j + 4u;
-		const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
-		const gpu_f16  w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
-		acc_hi            = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
+			for (uint32_t j = 0u; j < 4u; j++) {
+				const uint32_t jj = j + 4u;
+				const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
+				const gpu_f16  w  = exl3_codebook_f16_t<CB>(
+					static_cast<uint32_t>((buf64 >> (48u - bp)) & 0xFFFFull), runtime_cb);
+				acc_hi = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
+			}
+			return;
+		}
+#pragma unroll
+		for (uint32_t j = 0u; j < 4u; j++) {
+			const uint32_t bp = (j * h + (j & 1u)) >> 1;
+			const gpu_f16  w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
+			acc_lo            = fmaf(gpu_f16_to_f32(w), xs[j], acc_lo);
+		}
+#pragma unroll
+		for (uint32_t j = 0u; j < 4u; j++) {
+			const uint32_t jj = j + 4u;
+			const uint32_t bp = (jj * h + (jj & 1u)) >> 1;
+			const gpu_f16  w  = exl3_codebook_f16_t<CB>(exl3_extract_u16(s0, s1, s2, bp), runtime_cb);
+			acc_hi            = fmaf(gpu_f16_to_f32(w), xs[j], acc_hi);
+		}
 	}
 }
 
@@ -871,6 +890,70 @@ __device__ __forceinline__ void moe_gate_up_swiglu_exl3_impl(const float   *X,
 }
 
 template <uint32_t HALVES, uint32_t CB>
+__device__ __forceinline__ void moe_gate_up_exl3_partial_impl(const float   *X,
+							      const uint8_t *g_trellis,
+							      const uint8_t *g_suh,
+							      const uint8_t *u_trellis,
+							      const uint8_t *u_suh,
+							      const int32_t *expert_ids,
+							      float         *partial,
+							      uint32_t       n_tokens,
+							      uint32_t       d_model,
+							      uint32_t       d_ff_exp,
+							      uint32_t       top_k,
+							      uint32_t       exp_start,
+							      uint32_t       exp_end,
+							      uint32_t       fused_gate_up,
+							      uint32_t       g_n_pad,
+							      uint32_t       g_halves,
+							      uint32_t       g_codebook,
+							      uint32_t       g_suh_dtype,
+							      uint32_t       u_n_pad,
+							      uint32_t       u_halves,
+							      uint32_t       u_codebook,
+							      uint32_t       u_suh_dtype,
+							      uint32_t       split_k,
+							      uint64_t       g_trellis_stride,
+							      uint64_t       g_suh_stride,
+							      uint64_t       u_trellis_stride,
+							      uint64_t       u_suh_stride)
+{
+	const uint32_t n0  = blockIdx.x * EXL3_HAD;
+	const uint32_t tk  = blockIdx.y;
+	const uint32_t sk  = blockIdx.z;
+	const uint32_t tid = threadIdx.x;
+	if (n0 >= d_ff_exp || tk >= n_tokens * top_k || sk >= split_k)
+		return;
+
+	const int32_t eid = expert_ids[tk];
+	if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
+		return;
+
+	const uint64_t le       = static_cast<uint64_t>(static_cast<uint32_t>(eid) - exp_start);
+	const uint32_t t        = tk / top_k;
+	const uint32_t u_nt_off = (fused_gate_up != 0u) ? (d_ff_exp >> 4) : 0u;
+	const uint32_t u_colo   = (fused_gate_up != 0u) ? d_ff_exp : 0u;
+	const uint32_t out_pad  = ((d_ff_exp + EXL3_HAD - 1u) / EXL3_HAD) * EXL3_HAD;
+	const uint32_t k_chunks = d_model >> 7;
+	const uint32_t c_begin  = (sk * k_chunks) / split_k;
+	const uint32_t c_end    = ((sk + 1u) * k_chunks) / split_k;
+
+	const Exl3Op op[2] = {
+		exl3_make_op(g_trellis, g_suh, nullptr, le, g_trellis_stride, g_suh_stride, 0ull, g_n_pad,
+			     (HALVES != 0u) ? HALVES : g_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : g_codebook,
+			     g_suh_dtype, PLANE_F32, 0u, 0u),
+		exl3_make_op(u_trellis, u_suh, nullptr, le, u_trellis_stride, u_suh_stride, 0ull, u_n_pad,
+			     (HALVES != 0u) ? HALVES : u_halves,
+			     (CB < EXL3_CB_GENERIC) ? CB : u_codebook,
+			     u_suh_dtype, PLANE_F32, u_nt_off, u_colo)};
+	const uint64_t slot_base = (static_cast<uint64_t>(tk) * split_k + sk) * 2ull * out_pad + n0;
+	float         *dst[2]    = {partial + slot_base, partial + slot_base + out_pad};
+	exl3_gemv_block_range<2u, HALVES, CB>(X + static_cast<uint64_t>(t) * d_model, op,
+					      c_begin * EXL3_HAD, c_end * EXL3_HAD, n0, dst, tid);
+}
+
+template <uint32_t HALVES, uint32_t CB>
 __device__ __forceinline__ void moe_down_exl3_partial_impl(const float   *moe_act,
 							   const uint8_t *d_trellis,
 							   const uint8_t *d_suh,
@@ -956,6 +1039,69 @@ extern "C" __global__ __launch_bounds__(32) void matmul_exl3_splitk_reduce(
 			if (has_bias != 0u)
 				y += bias[col];
 			Y[static_cast<uint64_t>(t) * R + col] = y;
+		}
+	}
+}
+
+extern "C" __global__ __launch_bounds__(32) void moe_gate_up_exl3_reduce_swiglu(
+	const float   *partial,
+	const uint8_t *g_svh,
+	const uint8_t *u_svh,
+	const int32_t *expert_ids,
+	float         *moe_act,
+	uint32_t       n_tokens,
+	uint32_t       d_ff_exp,
+	uint32_t       top_k,
+	uint32_t       exp_start,
+	uint32_t       exp_end,
+	uint32_t       fused_gate_up,
+	uint32_t       g_svh_dtype,
+	uint32_t       u_svh_dtype,
+	uint32_t       split_k,
+	uint64_t       g_svh_stride,
+	uint64_t       u_svh_stride)
+{
+	const uint32_t n0   = blockIdx.x * EXL3_HAD;
+	const uint32_t tk   = blockIdx.y;
+	const uint32_t lane = threadIdx.x;
+	if (n0 >= d_ff_exp || tk >= n_tokens * top_k)
+		return;
+
+	const int32_t eid = expert_ids[tk];
+	if (eid < static_cast<int32_t>(exp_start) || eid >= static_cast<int32_t>(exp_end))
+		return;
+
+	const uint64_t le      = static_cast<uint64_t>(static_cast<uint32_t>(eid) - exp_start);
+	const uint32_t out_pad = ((d_ff_exp + EXL3_HAD - 1u) / EXL3_HAD) * EXL3_HAD;
+	const uint32_t u_colo  = (fused_gate_up != 0u) ? d_ff_exp : 0u;
+
+	float vg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	float vu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+	for (uint32_t sk = 0u; sk < split_k; sk++) {
+		const uint64_t base = (static_cast<uint64_t>(tk) * split_k + sk) * 2ull * out_pad + n0 + 4u * lane;
+		const float4   pg   = *reinterpret_cast<const float4 *>(partial + base);
+		const float4   pu   = *reinterpret_cast<const float4 *>(partial + base + out_pad);
+		vg[0] += pg.x;
+		vg[1] += pg.y;
+		vg[2] += pg.z;
+		vg[3] += pg.w;
+		vu[0] += pu.x;
+		vu[1] += pu.y;
+		vu[2] += pu.z;
+		vu[3] += pu.w;
+	}
+	wave32_fwht_128(vg);
+	wave32_fwht_128(vu);
+
+	const uint8_t *g_svh_e = g_svh + le * g_svh_stride;
+	const uint8_t *u_svh_e = u_svh + le * u_svh_stride;
+#pragma unroll
+	for (uint32_t i = 0u; i < 4u; i++) {
+		const uint32_t col = n0 + 4u * lane + i;
+		if (col < d_ff_exp) {
+			const float g = vg[i] * read_plane_scalar_f32(g_svh_e, g_svh_dtype, col);
+			const float u = vu[i] * read_plane_scalar_f32(u_svh_e, u_svh_dtype, u_colo + col);
+			moe_act[static_cast<uint64_t>(tk) * d_ff_exp + col] = silu_f32(g) * u;
 		}
 	}
 }
@@ -1218,6 +1364,21 @@ extern "C" __global__ __launch_bounds__(128) void moe_gate_up_swiglu_exl3##SFX( 
 					    u_trellis_stride, u_suh_stride, u_svh_stride);                    \
 }                                                                                                             \
                                                                                                               \
+extern "C" __global__ __launch_bounds__(128) void moe_gate_up_exl3_partial##SFX(                              \
+	const float *X, const uint8_t *g_trellis, const uint8_t *g_suh, const uint8_t *u_trellis,             \
+	const uint8_t *u_suh, const int32_t *expert_ids, float *partial, uint32_t n_tokens, uint32_t d_model, \
+	uint32_t d_ff_exp, uint32_t top_k, uint32_t exp_start, uint32_t exp_end, uint32_t fused_gate_up,      \
+	uint32_t g_n_pad, uint32_t g_halves, uint32_t g_codebook, uint32_t g_suh_dtype, uint32_t u_n_pad,     \
+	uint32_t u_halves, uint32_t u_codebook, uint32_t u_suh_dtype, uint32_t split_k,                       \
+	uint64_t g_trellis_stride, uint64_t g_suh_stride, uint64_t u_trellis_stride, uint64_t u_suh_stride)   \
+{                                                                                                             \
+	moe_gate_up_exl3_partial_impl<H, CB>(X, g_trellis, g_suh, u_trellis, u_suh, expert_ids, partial,      \
+					     n_tokens, d_model, d_ff_exp, top_k, exp_start, exp_end,          \
+					     fused_gate_up, g_n_pad, g_halves, g_codebook, g_suh_dtype,       \
+					     u_n_pad, u_halves, u_codebook, u_suh_dtype, split_k,             \
+					     g_trellis_stride, g_suh_stride, u_trellis_stride, u_suh_stride); \
+}                                                                                                             \
+                                                                                                              \
 extern "C" __global__ __launch_bounds__(128) void moe_down_exl3_partial##SFX(                                 \
 	const float *moe_act, const uint8_t *d_trellis, const uint8_t *d_suh, const int32_t *expert_ids,      \
 	float *partial, uint32_t n_tokens, uint32_t d_ff_exp, uint32_t top_k, uint32_t exp_start,             \
@@ -1229,13 +1390,13 @@ extern "C" __global__ __launch_bounds__(128) void moe_down_exl3_partial##SFX(   
 					  split_k, trellis_stride, suh_stride);                               \
 }
 
-/* Generic runtime-parameterized fallback + 4 hot production (halves, codebook) combos */
-DEFINE_EXL3_KERNEL_FAMILY(,         0u, EXL3_CB_GENERIC)
-DEFINE_EXL3_KERNEL_FAMILY(_h8_mcg,  8u, EXL3_CB_MCG)
-DEFINE_EXL3_KERNEL_FAMILY(_h6_mcg,  6u, EXL3_CB_MCG)
-DEFINE_EXL3_KERNEL_FAMILY(_h5_mul1, 5u, EXL3_CB_MUL1)
-DEFINE_EXL3_KERNEL_FAMILY(_h4_mcg,  4u, EXL3_CB_MCG)
-
+/* Generic runtime-parameterized fallback + 5 hot production (halves, codebook) combos */
+DEFINE_EXL3_KERNEL_FAMILY(,          0u, EXL3_CB_GENERIC)
+DEFINE_EXL3_KERNEL_FAMILY(_h8_mcg,   8u, EXL3_CB_MCG)
+DEFINE_EXL3_KERNEL_FAMILY(_h6_mcg,   6u, EXL3_CB_MCG)
+DEFINE_EXL3_KERNEL_FAMILY(_h5_mul1,  5u, EXL3_CB_MUL1)
+DEFINE_EXL3_KERNEL_FAMILY(_h4_mcg,   4u, EXL3_CB_MCG)
+DEFINE_EXL3_KERNEL_FAMILY(_h12_mcg, 12u, EXL3_CB_MCG)
 #undef DEFINE_EXL3_KERNEL_FAMILY
 
 #endif /* CINDER_QUANT_EXL3_HIP */
