@@ -1445,12 +1445,18 @@ public:
 				for (uint32_t l = layer_start; l < layer_end; l++) {
 					const size_t idx = l - layer_start_;
 					encode_full_layer_impl(enc, layers_[idx], states_[idx], spec);
+					if (ts_encoder_failed_)
+						break;
 					if (!packed_steer.empty())
 						encode_scope_steering(enc, l, spec, packed_steer);
 				}
 
+				const bool enc_failed = ts_encoder_failed_ || (layer_start < layer_end && enc == nil);
 				const CbTsRange ts = ts_end_cb();
-				[enc endEncoding];
+				if (enc != nil)
+					[enc endEncoding];
+				if (enc_failed)
+					return -ENOMEM;
 				[cb commit];
 				track_cb(cb, CbMeta{"layers", spec.n_tokens, batched ? spec.n_tokens : 1u,
 						    layer_start, layer_end, encoders + ts.encoders,
@@ -5348,6 +5354,7 @@ private:
 	{
 		ts_cb_state_        = 0u;
 		ts_encoders_opened_ = 0u;
+		ts_encoder_failed_  = false;
 		if (ts_sample_buf_ == nil)
 			return;
 		prune_completed_cbs();
@@ -5382,6 +5389,8 @@ private:
 			enc = [ts_cb_ computeCommandEncoder];
 			if (enc != nil)
 				ts_encoders_opened_++;
+			else
+				ts_encoder_failed_ = true;
 			return;
 		}
 		ts_encoders_opened_++;
@@ -5402,6 +5411,7 @@ private:
 		}
 		ts_cb_state_ = 0u;
 		ts_cb_       = nil;
+		ts_encoder_failed_ = false;
 		return r;
 	}
 
@@ -5422,8 +5432,7 @@ private:
 		if (capture_path_.empty() || capture_done_)
 			return;
 		if (capture_active_) { /* a new step begins before the traced one was closed */
-			if (capture_step_ < 0)
-				capture_end_step();
+			capture_end_step();
 			return;
 		}
 		capture_embed_pending_ = false;
@@ -5460,8 +5469,7 @@ private:
 		if (!new_step)
 			return;
 		if (capture_active_) {
-			if (capture_step_ < 0)
-				capture_end_step();
+			capture_end_step();
 			return;
 		}
 		capture_seen_step_ = true;
@@ -8922,6 +8930,7 @@ private:
 	mutable uint32_t                  ts_encoders_opened_ = 0u; /* compute encoders perf_mark opened for the current command buffer */
 	mutable uint8_t                   ts_last_tag_   = kTsTagEnd;
 	mutable id<MTLCommandBuffer>      ts_cb_         = nil; /* borrowed: the command buffer being encoded */
+	mutable bool                      ts_encoder_failed_ = false;
 
 	/* Programmatic GPU trace capture (--metal-capture) */
 	std::string                       capture_path_;
