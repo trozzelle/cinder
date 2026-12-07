@@ -156,6 +156,21 @@ def test_bench_cinder_models_dry_run_and_manifest() -> None:
     assert res.returncode == 0, res.stderr
     dry_lines = [ln for ln in res.stdout.splitlines() if ln.startswith("[DRY-RUN]")]
     assert len(dry_lines) == 8, f"expected 8 planned runs, got {len(dry_lines)}"
+    b4_lines = [ln for ln in dry_lines if "_b4:" in ln]
+    b1_lines = [ln for ln in dry_lines if "_b1:" in ln]
+    assert len(b4_lines) == 4 and all("--bench-batch-cold" in ln for ln in b4_lines)
+    assert len(b1_lines) == 4 and all("--bench-batch-cold" not in ln for ln in b1_lines)
+
+    res_shared = subprocess.run(
+        [
+            sys.executable, str(bench_script),
+            "--model", "/tmp/fake.gguf", "--mode", "single-metal",
+            "--prompt-len", "128", "--batch", "4", "--shared-prefix", "--dry-run",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert res_shared.returncode == 0, res_shared.stderr
+    assert "--bench-batch-cold" not in res_shared.stdout
 
     with tempfile.TemporaryDirectory() as td:
         m = Path(td) / "manifest.json"
@@ -175,6 +190,77 @@ def test_bench_cinder_models_dry_run_and_manifest() -> None:
         assert len(m_lines) == 1
         assert "/tmp/traces/Qwen_Qwen3-8B_prefill-decode_p128_b1.trace.json" in m_lines[0]
 
+
+def test_bench_cinder_models_validation_errors() -> None:
+    bench_script = REPO_ROOT / "scripts" / "bench-cinder-models.py"
+
+    def run_bench(*extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(bench_script), *extra, "--dry-run"],
+            capture_output=True, text=True, check=False,
+        )
+
+    # Empty filtered plan (prefill-decode only supports batch 1)
+    r_empty = run_bench("--model", "/tmp/a.gguf", "--mode", "prefill-decode", "--batch", "4")
+    assert r_empty.returncode == 2
+    assert "no benchmark cases planned" in r_empty.stderr
+
+    # Duplicate CSV entries
+    r_dup_csv = run_bench("--model", "/tmp/a.gguf", "--mode", "single-metal,single-metal", "--prompt-len", "128")
+    assert r_dup_csv.returncode == 2
+    assert "duplicate benchmark case name" in r_dup_csv.stderr
+
+    # Non-positive numeric CLI options
+    for bad_args in (
+        ("--model", "/tmp/a.gguf", "--prompt-len", "0"),
+        ("--model", "/tmp/a.gguf", "--batch", "0"),
+        ("--model", "/tmp/a.gguf", "--gen", "0"),
+        ("--model", "/tmp/a.gguf", "--prefill-chunk", "0"),
+        ("--model", "/tmp/a.gguf", "--runs", "0"),
+        ("--model", "/tmp/a.gguf", "--warmup", "-1"),
+    ):
+        r_bad = run_bench(*bad_args)
+        assert r_bad.returncode == 2, f"expected rc=2 for {bad_args}, got {r_bad.returncode}"
+        assert "Error:" in r_bad.stderr
+
+    # Missing manifest file exits cleanly with rc=2 (no traceback)
+    r_missing = run_bench("--manifest", "/tmp/definitely_nonexistent_cinder_manifest_999.json")
+    assert r_missing.returncode == 2
+    assert "Traceback" not in r_missing.stderr
+
+    with tempfile.TemporaryDirectory() as td:
+        # Duplicate default basenames across two manifest entries
+        m_dup = Path(td) / "dup.json"
+        m_dup.write_text(json.dumps([{"model": "/a/model.gguf"}, {"model": "/b/model.gguf"}]), encoding="utf-8")
+        r_mdup = run_bench("--manifest", str(m_dup), "--prompt-len", "128")
+        assert r_mdup.returncode == 2
+        assert "duplicate benchmark case name" in r_mdup.stderr
+
+        # Colliding sanitized trace filenames
+        m_col = Path(td) / "col.json"
+        m_col.write_text(
+            json.dumps([{"name": "org/m", "model": "/a.gguf"}, {"name": "org:m", "model": "/b.gguf"}]),
+            encoding="utf-8",
+        )
+        r_mcol = run_bench("--manifest", str(m_col), "--prompt-len", "128")
+        assert r_mcol.returncode == 2
+        assert "collide on sanitized filename" in r_mcol.stderr
+
+        # Bad manifest field types (string instead of list, null, bool, non-positive)
+        for idx, bad_payload in enumerate([
+            [{"model": "/a.gguf", "modes": "single-metal"}],
+            [{"model": "/a.gguf", "prompt_lens": [None]}],
+            [{"model": "/a.gguf", "prompt_lens": [0]}],
+            [{"model": "/a.gguf", "batches": [True]}],
+            [{"model": "/a.gguf", "extra_args": "--raw"}],
+        ]):
+            mp = Path(td) / f"bad_{idx}.json"
+            mp.write_text(json.dumps(bad_payload), encoding="utf-8")
+            r_badm = run_bench("--manifest", str(mp))
+            assert r_badm.returncode == 2, f"expected rc=2 for bad manifest {idx}, got {r_badm.returncode}: {r_badm.stderr}"
+            assert "Traceback" not in r_badm.stderr
+
+
 def main() -> int:
     test_single_run_improvement_and_stage_driver()
     test_suite_matching_and_regression_gate()
@@ -182,9 +268,9 @@ def main() -> int:
     test_disjoint_suites_fail_gate()
     test_duplicate_case_names_rejected()
     test_bench_cinder_models_dry_run_and_manifest()
+    test_bench_cinder_models_validation_errors()
     print("[PASS] test_diff_perf_report")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

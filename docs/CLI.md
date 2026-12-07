@@ -66,8 +66,8 @@ cinder infer /path/to/model.gguf --mode single-metal --prompt "Explain Thunderbo
 cinder infer /path/to/model.gguf --mode layer-split --prompt "Hello" \
   --profile-json before.json --trace timeline.json
 
-# Benchmark continuous batching (B identical prompt copies) from cinder-infer directly
-cinder infer /path/to/model.gguf --mode single-metal --raw --prompt "Hello" --bench-batch 4 --profile-json batch4.json
+# Benchmark continuous batching (add --bench-batch-cold to salt per-slot prompts for cold prefill)
+cinder infer /path/to/model.gguf --mode single-metal --raw --prompt "Hello" --bench-batch 4 --bench-batch-cold --profile-json batch4.json
 
 # Capture a single Metal prefill or decode step into an Xcode .gputrace bundle
 MTL_CAPTURE_ENABLED=1 cinder infer /path/to/model.gguf --mode single-metal --prompt "Hello" \

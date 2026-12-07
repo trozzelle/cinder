@@ -36,27 +36,60 @@ def synthesize_prompt(target_tokens: int) -> str:
     return " ".join(words[i % len(words)] for i in range(n))
 
 
+def _parse_pos_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be a positive integer (got {value!r})")
+    if value <= 0:
+        raise ValueError(f"{label} must be > 0 (got {value})")
+    return value
+
+
+def _parse_csv_strings(raw: str, flag: str) -> list[str]:
+    items = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if not items:
+        raise ValueError(f"{flag} must contain at least one value")
+    return items
+
+
+def _parse_csv_pos_ints(raw: str, flag: str) -> list[int]:
+    toks = _parse_csv_strings(raw, flag)
+    out: list[int] = []
+    for tok in toks:
+        try:
+            val = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"invalid integer {tok!r} in {flag}") from exc
+        out.append(_parse_pos_int(val, flag))
+    return out
+
+
 def load_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
     if args.manifest is not None:
         raw = json.loads(args.manifest.read_text(encoding="utf-8"))
-        if not isinstance(raw, list):
-            raise ValueError("manifest JSON must be an array of model entries")
+        if not isinstance(raw, list) or not raw:
+            raise ValueError("manifest JSON must be a non-empty array of model entries")
         specs: list[dict[str, Any]] = []
         for idx, entry in enumerate(raw):
-            if not isinstance(entry, dict) or not entry.get("model"):
-                raise ValueError(f"manifest[{idx}] must be an object with a 'model' field")
+            if not isinstance(entry, dict):
+                raise ValueError(f"manifest[{idx}] must be an object")
+            model = entry.get("model")
+            if not isinstance(model, str) or not model.strip():
+                raise ValueError(f"manifest[{idx}].model must be a non-empty string")
+            if "name" in entry and entry["name"] is not None:
+                if not isinstance(entry["name"], str) or not entry["name"].strip():
+                    raise ValueError(f"manifest[{idx}].name must be a non-empty string")
             specs.append(entry)
         return specs
 
-    if not args.model:
+    if not args.model or not args.model.strip():
         raise ValueError("either --manifest or --model is required")
     return [
         {
             "name": Path(args.model).name,
             "model": args.model,
-            "modes": [m for m in args.mode.split(",") if m],
-            "prompt_lens": [int(x) for x in args.prompt_len.split(",") if x],
-            "batches": [int(x) for x in args.batch.split(",") if x],
+            "modes": _parse_csv_strings(args.mode, "--mode"),
+            "prompt_lens": _parse_csv_pos_ints(args.prompt_len, "--prompt-len"),
+            "batches": _parse_csv_pos_ints(args.batch, "--batch"),
             "extra_args": list(args.extra_arg or []),
         }
     ]
@@ -75,6 +108,7 @@ def build_command(
     profile_json_path: str,
     trace_path: str | None,
     extra_args: list[str],
+    cold_batch: bool = True,
 ) -> list[str]:
     ctx_len = max(2048, prompt_len + gen_tokens + 256)
     cmd = [
@@ -91,6 +125,8 @@ def build_command(
         "--bench-batch", str(batch_size),
         "--profile-json", profile_json_path,
     ]
+    if batch_size > 1 and cold_batch:
+        cmd.append("--bench-batch-cold")
     if profile_ops:
         cmd.append("--profile-ops")
     if trace_path:
@@ -100,34 +136,90 @@ def build_command(
 
 
 def expand_plan(args: argparse.Namespace) -> list[dict[str, Any]]:
+    _parse_pos_int(args.gen, "--gen")
+    _parse_pos_int(args.prefill_chunk, "--prefill-chunk")
+    if args.warmup < 0:
+        raise ValueError(f"--warmup must be >= 0 (got {args.warmup})")
+    _parse_pos_int(args.runs, "--runs")
+
     specs = load_specs(args)
-    default_modes = [m for m in args.mode.split(",") if m]
-    default_prompts = [int(x) for x in args.prompt_len.split(",") if x]
-    default_batches = [int(x) for x in args.batch.split(",") if x]
+    default_modes = _parse_csv_strings(args.mode, "--mode")
+    default_prompts = _parse_csv_pos_ints(args.prompt_len, "--prompt-len")
+    default_batches = _parse_csv_pos_ints(args.batch, "--batch")
 
     planned: list[dict[str, Any]] = []
-    for sp in specs:
+    seen_names: set[str] = set()
+    seen_fnames: dict[str, str] = {}
+    for idx, sp in enumerate(specs):
         label = str(sp.get("name") or Path(sp["model"]).name)
-        modes = sp.get("modes") or default_modes
-        prompts = sp.get("prompt_lens") or default_prompts
-        batches = sp.get("batches") or default_batches
-        extra = [str(x) for x in (sp.get("extra_args") or [])]
+
+        raw_modes = sp.get("modes")
+        if raw_modes is None:
+            modes = default_modes
+        else:
+            if not isinstance(raw_modes, list) or not raw_modes:
+                raise ValueError(f"manifest[{idx}].modes must be a non-empty list of strings")
+            modes = []
+            for m in raw_modes:
+                if not isinstance(m, str) or not m.strip():
+                    raise ValueError(f"manifest[{idx}].modes entries must be non-empty strings")
+                modes.append(m.strip())
+
+        raw_prompts = sp.get("prompt_lens")
+        if raw_prompts is None:
+            prompts = default_prompts
+        else:
+            if not isinstance(raw_prompts, list) or not raw_prompts:
+                raise ValueError(f"manifest[{idx}].prompt_lens must be a non-empty list of positive integers")
+            prompts = [_parse_pos_int(p, f"manifest[{idx}].prompt_lens") for p in raw_prompts]
+
+        raw_batches = sp.get("batches")
+        if raw_batches is None:
+            batches = default_batches
+        else:
+            if not isinstance(raw_batches, list) or not raw_batches:
+                raise ValueError(f"manifest[{idx}].batches must be a non-empty list of positive integers")
+            batches = [_parse_pos_int(b, f"manifest[{idx}].batches") for b in raw_batches]
+
+        raw_extra = sp.get("extra_args")
+        if raw_extra is None:
+            extra = list(args.extra_arg or [])
+        else:
+            if not isinstance(raw_extra, list) or any(not isinstance(x, str) for x in raw_extra):
+                raise ValueError(f"manifest[{idx}].extra_args must be a list of strings")
+            extra = list(raw_extra)
+
         for mode in modes:
             for plen in prompts:
                 for batch in batches:
-                    if mode in ("prefill-decode", "speculative") and int(batch) > 1:
+                    if mode in ("prefill-decode", "speculative") and batch > 1:
                         continue
                     cname = f"{label}_{mode}_p{plen}_b{batch}"
+                    if cname in seen_names:
+                        raise ValueError(
+                            f"duplicate benchmark case name {cname!r}; "
+                            "disambiguate manifest entry 'name' fields or remove duplicate mode/prompt/batch entries"
+                        )
+                    fname = safe_filename(cname)
+                    if fname in seen_fnames:
+                        raise ValueError(
+                            f"benchmark case names {seen_fnames[fname]!r} and {cname!r} "
+                            f"collide on sanitized filename {fname!r}"
+                        )
+                    seen_names.add(cname)
+                    seen_fnames[fname] = cname
                     planned.append(
                         {
                             "name": cname,
                             "model": str(sp["model"]),
-                            "mode": str(mode),
-                            "prompt_len": int(plen),
-                            "batch": int(batch),
+                            "mode": mode,
+                            "prompt_len": plen,
+                            "batch": batch,
                             "extra_args": extra,
                         }
                     )
+    if not planned:
+        raise ValueError("no benchmark cases planned after mode/batch filtering")
     return planned
 
 
@@ -144,6 +236,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prefill-chunk", type=int, default=128, help="Prefill chunk size (default: 128)")
     parser.add_argument("--kv-type", type=str, default="f16", help="KV cache format (f16|q8_0|q4_0)")
     parser.add_argument("--profile-ops", action="store_true", help="Enable --profile-ops breakdown")
+    parser.add_argument(
+        "--shared-prefix",
+        action="store_true",
+        help="Benchmark identical shared-prefix prompts at batch > 1 instead of cold per-slot salting",
+    )
     parser.add_argument("--trace-dir", type=Path, default=None, help="Directory to store per-case Perfetto traces")
     parser.add_argument("--warmup", type=int, default=1, help="Warmup runs per case (default: 1)")
     parser.add_argument("--runs", type=int, default=3, help="Measured runs per case (default: 3)")
@@ -155,10 +252,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         planned = expand_plan(args)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-
     if args.dry_run:
         for item in planned:
             fname = safe_filename(item["name"])
@@ -175,6 +271,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"/tmp/{fname}.profile.json",
                 str(args.trace_dir / f"{fname}.trace.json") if args.trace_dir else None,
                 item["extra_args"],
+                cold_batch=not args.shared_prefix,
             )
             display = []
             skip_prompt = False
@@ -212,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
                     str(wjson),
                     None,
                     item["extra_args"],
+                    cold_batch=not args.shared_prefix,
                 )
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 if res.returncode != 0:
@@ -235,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
                     str(rjson),
                     str(tpath) if tpath is not None else None,
                     item["extra_args"],
+                    cold_batch=not args.shared_prefix,
                 )
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 if res.returncode != 0:
