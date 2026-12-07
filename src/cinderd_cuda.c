@@ -278,6 +278,10 @@ static int setup_tinynv_env(const struct cinderd_cuda_config *cfg)
 		if (setenv("TINYNV_SOCKET", cfg->tinygpu_sock, 1) != 0)
 			return -CINDER_LX_ENOMEM;
 	}
+	if (!getenv("TINYNV_GRAPH_RESIDENT")) {
+		if (setenv("TINYNV_GRAPH_RESIDENT", "1", 0) != 0)
+			return -CINDER_LX_ENOMEM;
+	}
 	return 0;
 }
 
